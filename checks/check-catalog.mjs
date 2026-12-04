@@ -1,0 +1,216 @@
+// Read-only validator for the Kaizen catalog. No dependencies.
+// KAIZEN_ROOT overrides the repo root (default: the parent of this folder).
+// KAIZEN_CATALOG_DIR overrides the catalog folder (used for mutation tests on a copy).
+// KAIZEN_THIRD_PARTY_JSON (optional) points at an external third-party skills list; unset skips that comparison.
+// When it is set, that file and the companion plugins list (KAIZEN_PLUGINS_JSON, default <list dir>/../config/claude/plugins.json) must load.
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const home = os.homedir();
+const root = process.env.KAIZEN_ROOT || path.resolve(fileURLToPath(new URL("..", import.meta.url)));
+const dir = process.env.KAIZEN_CATALOG_DIR || path.join(root, "catalog");
+const thirdPartyJson = process.env.KAIZEN_THIRD_PARTY_JSON;
+const pluginsJson = process.env.KAIZEN_PLUGINS_JSON || (thirdPartyJson ? path.join(path.dirname(thirdPartyJson), "..", "config", "claude", "plugins.json") : "");
+const files = ["skills", "plugins", "agents", "mcp", "hooks", "tools"];
+const read = (p) => fs.readFileSync(p, "utf8");
+let failed = false;
+const report = (ok, msg) => {
+  console.log(`${ok ? "PASS" : "FAIL"} ${msg}`);
+  if (!ok) failed = true;
+};
+
+// Owner decision map: every name -> expected decision, per file.
+const mk = (decision, names) => Object.fromEntries(names.split(/\s+/).filter(Boolean).map((n) => [n, decision]));
+const DECISIONS = {
+  skills: {
+    ...mk("own", "grilling writing-plans executing-plans plan-feature table-tasks table-audit handoff requesting-code-review verification-before-completion systematic-debugging simplify work-unit-commits chained-pr judgment-day writing-for-agents skill-creator skill-improver skill-registry cognitive-doc-design backend-check frontend-check go-testing"),
+    ...mk("exclude", "grill-me finishing-a-development-branch security-audit using-git-worktrees web-design-reviewer learned"),
+    ...mk("own-new", "tdd discovery docs"),
+    ...mk("replace", "test-driven-development brainstorming"),
+    ...mk("untouched", "synced"),
+    ...mk("keep", "api-security-best-practices cron-scheduling error-handling-patterns error-pattern-safety frontend-design javascript-testing-patterns job-queues nestjs-best-practices nestjs-code-review nestjs-expert nestjs-testing nestjs-typeorm-integration nestjs-websocket nextjs-best-practices nodejs-backend-patterns postman postman-api-readiness prisma-cli prisma-client-api prisma-mongodb-upgrade prisma-upgrade-v7 react-hook-form-zod react-performance shadcn tailwind-design-system tanstack-query-best-practices typescript-advanced-types vercel-composition-patterns vercel-react-best-practices web-design-guidelines"),
+  },
+  plugins: {
+    ...mk("keep", "ponytail@ponytail codex@openai-codex"),
+    ...mk("exclude", "ecc@ecc egm@egm claude-code-setup@claude-plugins-official"),
+  },
+  agents: {
+    ...mk("keep", "gentle-ai-worker gentle-ai-verify finding-verifier gentle-ai-explore review-validator qa-runner-haiku"),
+    ...mk("exclude", "jd-judge-a jd-judge-b jd-fix-agent review-risk review-readability review-reliability review-resilience review-refuter"),
+  },
+  mcp: {
+    ...mk("keep", "engram chrome-qa context7 graphify"),
+    ...mk("replace", "codegraph"),
+  },
+  hooks: {
+    "rtk hook claude": "keep",
+    "skill-router": "keep",
+    "item-context": "keep",
+    "prompt-cache-control": "keep",
+    "gentle-ai review stop-hook": "replace",
+    "ecc GateGuard": "exclude",
+    "gentle-ai skill-registry refresh": "exclude",
+    "codegraph prompt-hook": "exclude",
+    "gentle-ai telemetry runtime": "exclude",
+    "memcheck hook": "own-new",
+    "task-close check": "own-new",
+    "watchdog auto-start": "own-new",
+  },
+  tools: { ...mk("keep", "codex-audit finding-verifier memcheck watchdog item-context"), "db read-only helper": "keep" },
+};
+
+// Parse the first contiguous table of a file: cells split on " | " after trimming outer pipes.
+const rowsOf = (name) => {
+  const lines = read(`${dir}/${name}.md`).split(/\r?\n/);
+  const start = lines.findIndex((l) => l.startsWith("|"));
+  const rows = [];
+  for (let i = start; i >= 0 && i < lines.length && lines[i].startsWith("|"); i++)
+    rows.push(lines[i].replace(/^\|\s*/, "").replace(/\s*\|$/, "").split(/\s\|\s/).map((c) => c.trim()));
+  return rows.filter((c) => c[0] !== "Name" && !/^-+$/.test(c[0]));
+};
+const first = (r) => r[0].replace(/`/g, "");
+const table = Object.fromEntries(files.map((f) => [f, rowsOf(f)]));
+const count = (f, key) => table[f].filter((r) => first(r) === key).length;
+
+function expectOne(label, f, keys) {
+  const missing = keys.filter((k) => count(f, k) === 0);
+  const dup = keys.filter((k) => count(f, k) > 1);
+  report(!missing.length && !dup.length, `${label}: ${keys.length} expected, ${missing.length} missing${missing.length ? " [" + missing.join(", ") + "]" : ""}, ${dup.length} duplicated${dup.length ? " [" + dup.join(", ") + "]" : ""}`);
+}
+
+// Shape: 7 columns everywhere
+const badShape = [];
+for (const f of files) for (const r of table[f]) if (r.length !== 7) badShape.push(`${f}:${first(r)}(${r.length})`);
+report(!badShape.length, `table shape: every row has 7 cells${badShape.length ? " bad: " + badShape.join(", ") : ""}`);
+
+// 1. skills on disk
+const skillsDir = path.join(home, ".claude", "skills");
+const skillNames = fs.readdirSync(skillsDir).filter((d) => {
+  try { return fs.statSync(path.join(skillsDir, d)).isDirectory() && fs.existsSync(path.join(skillsDir, d, "SKILL.md")); } catch { return false; }
+});
+expectOne("skills", "skills", [...new Set([...skillNames, "learned", "synced", "tdd", "discovery", "docs"])]);
+
+// 2. plugins
+const settings = JSON.parse(read(path.join(home, ".claude", "settings.json")));
+expectOne("plugins", "plugins", Object.keys(settings.enabledPlugins || {}));
+
+// 3. agents
+expectOne("agents", "agents", fs.readdirSync(path.join(home, ".claude", "agents")).filter((f) => f.endsWith(".md")).map((f) => f.slice(0, -3)));
+
+// 4. mcp
+const claudeJson = JSON.parse(read(path.join(home, ".claude.json")));
+expectOne("mcp", "mcp", [...new Set([...Object.keys(claudeJson.mcpServers || {}), "codegraph", "graphify"])]);
+
+// (b) extra rows: names not in the owner decision map
+const extra = [];
+for (const f of files) for (const r of table[f]) if (!(first(r) in DECISIONS[f])) extra.push(`${f}:${first(r)}`);
+const mapMissing = [];
+for (const f of files) for (const n of Object.keys(DECISIONS[f])) if (count(f, n) !== 1) mapMissing.push(`${f}:${n}`);
+report(!extra.length && !mapMissing.length, `row set: ${extra.length} extra rows${extra.length ? " [" + extra.join(", ") + "]" : ""}, ${mapMissing.length} map names not exactly once${mapMissing.length ? " [" + mapMissing.join(", ") + "]" : ""}`);
+
+// 5 (a). each real hook command must be matched by a hooks.md table row (Name or How cell)
+const distinctive = ["rtk hook claude", "router.mjs", "review stop-hook", "telemetry runtime", "skill-registry refresh", "codegraph", "item-context"];
+const cmds = [];
+for (const [ev, groups] of Object.entries(settings.hooks || {}))
+  for (const g of groups) for (const h of g.hooks || []) cmds.push({ ev, cmd: h.command || "" });
+const unknown = [];
+const absent = [];
+for (const { ev, cmd } of cmds) {
+  const key = distinctive.find((d) => cmd.includes(d));
+  if (!key) { unknown.push(`${ev}: ${cmd.slice(0, 40)}`); continue; }
+  const hit = table.hooks.some((r) => r[0].toLowerCase().includes(key.toLowerCase()) || (r[3] || "").toLowerCase().includes(key.toLowerCase()));
+  if (!hit) absent.push(key);
+}
+report(!unknown.length && !absent.length, `hooks: ${cmds.length} commands, ${unknown.length} without a known name${unknown.length ? " [" + unknown.join("; ") + "]" : ""}, ${absent.length} not in a hooks.md row${absent.length ? " [" + absent.join(", ") + "]" : ""}`);
+
+// 6 (c). keep rows need Source, When to use and How
+const keepBad = [];
+let keepTotal = 0;
+for (const f of files)
+  for (const r of table[f])
+    if (r[5] === "keep") {
+      keepTotal++;
+      if (!r[1] || !r[2] || !r[3]) keepBad.push(`${f}:${first(r)}`);
+    }
+report(!keepBad.length, `keep rows: ${keepTotal} checked, ${keepBad.length} with empty Source, When to use or How${keepBad.length ? " [" + keepBad.join(", ") + "]" : ""}`);
+
+// (d) decisions equal the owner map
+const decBad = [];
+for (const f of files) for (const r of table[f]) {
+  const want = DECISIONS[f][first(r)];
+  if (want && r[5] !== want) decBad.push(`${f}:${first(r)} is ${r[5]}, expected ${want}`);
+}
+report(!decBad.length, `decisions: every row matches the owner map${decBad.length ? " mismatches: " + decBad.join("; ") : ""}`);
+
+// (e) same item in two files -> same decision
+const seen = {};
+for (const f of files) for (const r of table[f]) (seen[first(r)] ||= []).push({ f, d: r[5] });
+const cross = Object.entries(seen).filter(([, v]) => v.length > 1);
+const crossBad = cross.filter(([, v]) => new Set(v.map((x) => x.d)).size > 1).map(([n, v]) => `${n}: ${v.map((x) => x.f + "=" + x.d).join(", ")}`);
+report(!crossBad.length, `cross-file: ${cross.length} items in two files, ${crossBad.length} with different decisions${crossBad.length ? " [" + crossBad.join("; ") + "]" : ""}`);
+
+// (f) Source says own but the item is third-party. Optional: unset KAIZEN_THIRD_PARTY_JSON skips it; a set but unusable path fails.
+const loadList = (p, label) => {
+  try {
+    const v = JSON.parse(read(p));
+    if (!Array.isArray(v) || !v.length) throw new Error("not a non-empty JSON array");
+    return v;
+  } catch (e) {
+    report(false, `third-party list: cannot use ${label} "${p}": ${e.message}`);
+    return null;
+  }
+};
+if (thirdPartyJson === undefined) console.log("SKIP third-party comparison (set KAIZEN_THIRD_PARTY_JSON)");
+else {
+  const skillsList = loadList(thirdPartyJson, "KAIZEN_THIRD_PARTY_JSON");
+  const pluginsList = loadList(pluginsJson, "plugins list (KAIZEN_PLUGINS_JSON)");
+  if (skillsList && pluginsList) {
+    const third = new Set();
+    for (const e of skillsList) third.add(e.name);
+    for (const e of pluginsList) third.add(e.name);
+    for (const d of fs.readdirSync(skillsDir)) {
+      const pj = path.join(skillsDir, d, ".claude-plugin", "plugin.json");
+      if (fs.existsSync(pj)) { try { if (JSON.parse(read(pj)).repository) third.add(d); } catch {} }
+  }
+  const ownBad = [];
+  for (const f of files) for (const r of table[f]) {
+    if (!/^own\b/.test(r[1])) continue;
+    const base = first(r).split("@")[0];
+    if (third.has(base)) ownBad.push(`${f}:${first(r)} is third-party`);
+    else if (/https:\/\/github\.com/.test(r[1])) ownBad.push(`${f}:${first(r)} own source holds a GitHub link`);
+  }
+  report(!ownBad.length, `own vs third-party: ${third.size} third-party names known, ${ownBad.length} conflicts${ownBad.length ? " [" + ownBad.join("; ") + "]" : ""}`);
+  }
+}
+
+// (g) own and own-new rows: either unpublished (current, planned, availability) or published (Kaizen path plus installed copy)
+const provBad = [];
+for (const f of files) for (const r of table[f]) {
+  if (!/^own\b/.test(r[1])) continue;
+  const s = r[1];
+  const avail = r[5] === "own-new" ? /to create/.test(s) : /not published yet/.test(s);
+  const unpublished = /current:/.test(s) && /planned:/.test(s) && avail;
+  const published = /published: Kaizen /.test(s) && /installed copy: (~\/|none yet)/.test(s) && !/not published yet|to create/.test(s);
+  if (!unpublished && !published) provBad.push(`${f}:${first(r)}`);
+}
+report(!provBad.length, `own provenance: ${provBad.length} own rows with neither unpublished nor published provenance${provBad.length ? " [" + provBad.join(", ") + "]" : ""}`);
+
+// (h) every published Kaizen skill row has its folder with a SKILL.md
+const pubBad = [];
+let pubCount = 0;
+for (const f of files) for (const r of table[f]) {
+  const m = r[1].match(/published: Kaizen skills\/([A-Za-z0-9._-]+)/);
+  if (!m) continue;
+  pubCount++;
+  if (!fs.existsSync(path.join(dir, "..", "skills", m[1], "SKILL.md"))) pubBad.push(`${f}:${first(r)} -> skills/${m[1]}/SKILL.md`);
+}
+report(!pubBad.length, `published rows: ${pubCount} checked, ${pubBad.length} without skills/<name>/SKILL.md${pubBad.length ? " [" + pubBad.join("; ") + "]" : ""}`);
+
+// CRLF only
+const lf = files.filter((f) => /(^|[^\r])\n/.test(read(`${dir}/${f}.md`)));
+report(!lf.length, `CRLF: ${files.length - lf.length}/${files.length} files without bare LF${lf.length ? " bad: " + lf.join(", ") : ""}`);
+
+console.log(failed ? "CATALOG FAIL" : "CATALOG OK");
+process.exit(failed ? 1 : 0);

@@ -1,0 +1,281 @@
+// Kaizen step 5 validator: method docs, templates, ROADMAP, CHANGELOG, usage evidence. Read-only, no deps.
+// Usage: node checks/check-method.mjs [kaizenRoot]   (else KAIZEN_ROOT, else the parent of this folder)
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+// Private names (company, client, person) live in an untracked local file, one term per line.
+const termsFile = path.join(path.dirname(fileURLToPath(import.meta.url)), 'private-terms.local.txt');
+const PRIVATE_TERMS = fs.existsSync(termsFile)
+  ? fs.readFileSync(termsFile, 'utf8').split(/\r?\n/).map((l) => l.trim().toLowerCase()).filter((l) => l && !l.startsWith('#'))
+  : [];
+if (!PRIVATE_TERMS.length) {
+  if (process.env.KAIZEN_ALLOW_NO_PRIVATE_TERMS === '1') console.log('NOTE no private-terms.local.txt: name scan uses generic patterns only');
+  else {
+    console.log('FAIL private-terms.local.txt missing or empty (set KAIZEN_ALLOW_NO_PRIVATE_TERMS=1 to run with generic patterns only)');
+    console.log('METHOD FAIL');
+    process.exit(1);
+  }
+}
+const hasPrivate = (s) => PRIVATE_TERMS.some((t) => s.toLowerCase().includes(t));
+
+const ROOT = process.argv[2] || process.env.KAIZEN_ROOT || path.resolve(fileURLToPath(new URL('..', import.meta.url)));
+const FILES = {
+  'method/lanes.md': ['Pick a lane', 'Answer', 'Change', 'Item', 'Switching lanes', 'Examples'],
+  'method/discovery.md': ['Clean goal', 'Research first', 'Business brief', 'Claim tags', 'Gap register', 'Teach-back', 'Question rounds', 'Exit criteria'],
+  'method/planning.md': ['Feature document', 'Task table', 'Validators', 'Plan judge rubric', 'Audit table', 'Changing a plan'],
+  'method/execution.md': ['Roles and models', 'Worker brief', 'Test-first', 'Code rules', 'Commits', 'Skills precedence'],
+  'method/judges.md': ['Hidden judge', 'Hidden score', 'Two auditors', 'Finding verifier', 'Corrections and recheck', 'Unavailable auditors'],
+  'method/improve-loop.md': ['Signals', 'Trace', 'Editors', 'Probe', 'Compose', 'Library', 'Ladder', 'Cost'],
+  'method/brain.md': ['Memory', 'Brain first', 'Graph queries', 'Inbox and gaps', 'Domain docs', 'Resume'],
+  'method/safety.md': ['Git and accounts', 'Branches and commits', 'Merge and close', 'Secrets', 'Destructive actions', 'Internal ids'],
+  'method/runtime.md': ['Memory checks', 'Watchdog', 'Quota', 'Handoff', 'Windows and macOS'],
+  'method/docs.md': ['Two docs per topic', 'Domain axes', 'Technical doc', 'Business doc', 'Where docs live', 'Sharing'],
+  'templates/goal.md': ['Goal', 'Done means', 'Out of scope', 'Owner words'],
+  'templates/brief.md': ['Topic', 'Rules with evidence', 'Claim tags', 'Open questions'],
+  'templates/gaps.md': ['Gap register'],
+  'templates/tasks.md': ['Task table'],
+  'templates/audit.md': ['Final review'],
+  'ROADMAP.md': ['Stage 1', 'Stage 2', 'Owner words'],
+  'CHANGELOG.md': ['2026-12-04'],
+  'evidence/usage-2026-12-04.md': ['Method', 'Totals', 'Top skills', 'Agents', 'MCP servers', 'Hooks and commands'],
+};
+const TABLES = {
+  'templates/gaps.md': ['ID', 'Question', 'Why it matters', 'How to close', 'Blocks', 'State'],
+  'templates/tasks.md': ['Task', 'State', 'Validator', 'Expected', 'Detail', 'Updated'],
+  'templates/audit.md': ['Task', 'State', 'Validator', 'Expected', 'Updated'],
+};
+// Decisions that must stay written down (substring, case-sensitive).
+const PHRASES = {
+  'method/planning.md': ['Hard gates', '## Risks', '## Final review', 'Detail: `S#; worker; depends on Tn; commit or RED/GREEN evidence`', 'STATUS.md', 'codex-audit', 'At most 2 rescore rounds', 'squash commit per repo', 'Full / half / zero'],
+  'method/judges.md': ['~/.kaizen/judge/<project>/<task>/', '~/.kaizen/scores/<project>.md', 'not by file permissions', 'codex-audit.sh', 'passed hidden assertions / total hidden assertions x 100', 'test-writer', 'results, not task states'],
+  'method/execution.md': ['Change-lane variant', 'Test-writer', '`tdd` (published in skills/tdd)'],
+  'method/runtime.md': ['usage card', 'assume it is high and hand off', 'about 60% of the window', '`D--Workspace`'],
+  'method/brain.md': ['rsc-harness', '`index.md`', '`faq.md`', '`inbox/`', '`gaps.md`', 'first task of the first Item'],
+  'method/safety.md': ['local work-unit commits', 'Push only on the owner\'s order', 'history bundle'],
+  'method/discovery.md': ['is a spec, not a claim', 'published in skills/discovery', 'report research in chat only'],
+  'method/lanes.md': ['moved to Change lane', 'Create no new Item artifacts', 'Reports research in chat only'],
+  'method/improve-loop.md': ['method lessons only'],
+};
+const NO_LINE2 = (f) => f.startsWith('evidence/');
+const MAX = (f) => (f.startsWith('templates/') ? 3072 : 8192);
+
+let fails = 0;
+const out = [];
+function rec(ok, file, check, detail = '') {
+  if (!ok) fails++;
+  out.push(`${ok ? 'PASS' : 'FAIL'} ${file} | ${check}${detail ? ' | ' + detail : ''}`);
+}
+
+// ---- catalog: excluded or replaced names (Decision column) ----
+function excludedNames() {
+  const dir = path.join(ROOT, 'catalog');
+  const names = new Set();
+  if (!fs.existsSync(dir)) return names;
+  for (const f of fs.readdirSync(dir).filter((x) => x.endsWith('.md'))) {
+    const lines = fs.readFileSync(path.join(dir, f), 'utf8').split(/\r?\n/);
+    let col = -1;
+    for (const l of lines) {
+      if (!l.trim().startsWith('|')) { col = -1; continue; }
+      if (/^\|?[\s:|-]+\|?$/.test(l.trim())) continue;
+      const cells = l.split('|').slice(1, -1).map((c) => c.trim());
+      const hi = cells.findIndex((c) => c.toLowerCase() === 'decision');
+      if (hi >= 0) { col = hi; continue; }
+      if (col < 0 || cells.length <= col) continue;
+      if (/^(exclude|replace)/i.test(cells[col])) {
+        const n = cells[0].replace(/`/g, '').trim();
+        if (n) { names.add(n); if (n.includes('@')) names.add(n.split('@')[0]); }
+      }
+    }
+  }
+  return names;
+}
+const EXCL = excludedNames();
+const norm = (s) => s.toLowerCase().replace(/[-_\s]+/g, ' ').trim();
+const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+// An excluded name is allowed only when the line says it is excluded, replaced or not to be used,
+// with the name as the object: "replaces X", "instead of X", "excluded: A, X", "X is excluded".
+const VERB = '(?:replaces?|replacing|replaced|instead of|in place of|exclud(?:es|ed|e|ing)|drops?|dropped|never use|do not use|don\'?t use|not to be used)';
+const BAD_BETWEEN = /\b(use|uses|using|used|instead|than|where|when|is|are|run|install|call|invoke|apply)\b/;
+function allowedLine(nl, nn) {
+  const n = esc(nn);
+  const after = new RegExp(`${VERB}\\b([^.;]{0,60}?)(?<![a-z0-9])${n}(?![a-z0-9])`, 'g');
+  for (const m of nl.matchAll(after)) if (!BAD_BETWEEN.test(m[1])) return true;
+  const before = new RegExp(`(?<![a-z0-9])${n}(?![a-z0-9])\\s*(?:\\(\\s*)?(?:(?:is|are|was|were)\\s+(?:now\\s+|being\\s+)?)?(?:excluded|replaced|dropped|not used|not to be used)`);
+  return before.test(nl);
+}
+function excludedHits(lines) {
+  const hits = [];
+  for (const raw of lines) {
+    const nl = norm(raw.replace(/`/g, ' '));
+    for (const n of EXCL) {
+      const nn = norm(n);
+      const tick = raw.includes('`' + n + '`');
+      const loose = /[-:@\s]/.test(n) && new RegExp(`(?<![a-z0-9])${esc(nn)}(?![a-z0-9])`).test(nl);
+      if ((tick || loose) && !allowedLine(nl, nn)) hits.push(`${n} in "${raw.trim().slice(0, 60)}"`);
+    }
+  }
+  return hits;
+}
+
+// ---- CORE pointer triggers (method/*, templates/*, ROADMAP, CHANGELOG) ----
+const coreTrig = {};
+const corePath = path.join(ROOT, 'CORE.md');
+if (fs.existsSync(corePath)) {
+  for (const l of fs.readFileSync(corePath, 'utf8').split(/\r?\n/)) {
+    const m = l.match(/^\|\s*(.+?)\s*\|\s*`((?:method\/[^`]+|templates\/|ROADMAP\.md|CHANGELOG\.md))`\s*\|\s*$/);
+    if (m) coreTrig[m[2]] = m[1];
+  }
+}
+const trigFor = (f) => (f.startsWith('templates/') ? coreTrig['templates/'] : coreTrig[f]);
+
+const WORDS = '(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred)';
+const NUM = `(?:\\d+(?:\\.\\d+)?|${WORDS}(?:[- ]${WORDS})?)`;
+
+for (const [file, heads] of Object.entries(FILES)) {
+  const p = path.join(ROOT, file);
+  if (!fs.existsSync(p)) { rec(false, file, 'exists'); continue; }
+  rec(true, file, 'exists');
+  const buf = fs.readFileSync(p);
+  const text = buf.toString('utf8');
+  const lines = text.split('\r\n');
+
+  rec(buf.length <= MAX(file), file, `size <= ${MAX(file)}`, `${buf.length} bytes`);
+  const bareLF = /(^|[^\r])\n/.test(text);
+  const bareCR = /\r(?!\n)/.test(text);
+  rec(!bareLF && !bareCR && text.includes('\r\n'), file, 'CRLF only', bareLF ? 'bare LF found' : bareCR ? 'bare CR found' : '');
+  rec(lines[0].startsWith('# ') && !lines[0].startsWith('## '), file, 'line 1 is "# "', lines[0].slice(0, 40));
+  if (!NO_LINE2(file)) {
+    const l2 = lines[1] || '';
+    rec(l2.startsWith('Read when: '), file, 'line 2 "Read when: "', l2.slice(0, 60));
+    const tr = trigFor(file);
+    if (tr) rec(l2.slice('Read when: '.length).trim() === tr, file, 'trigger equals CORE pointer row', `core="${tr}"`);
+    else rec(false, file, 'CORE pointer row found for trigger');
+  }
+
+  // headings in order, each with non-empty body
+  const secs = [];
+  lines.forEach((l, i) => { if (/^## /.test(l)) secs.push({ name: l.slice(3).trim(), start: i }); });
+  secs.forEach((s, i) => { s.end = i + 1 < secs.length ? secs[i + 1].start : lines.length; });
+  let pos = -1, orderOk = true;
+  const missing = [], empty = [];
+  for (const h of heads) {
+    const j = secs.findIndex((s) => s.name === h);
+    if (j < 0) { missing.push(h); continue; }
+    if (j < pos) orderOk = false;
+    pos = Math.max(pos, j);
+    if (!lines.slice(secs[j].start + 1, secs[j].end).join('\n').trim()) empty.push(h);
+  }
+  rec(missing.length === 0, file, 'required headings present', missing.join('; '));
+  rec(orderOk, file, 'headings in order');
+  rec(empty.length === 0, file, 'headings have non-empty body', empty.join('; '));
+
+  if (TABLES[file]) {
+    const s = secs.find((x) => x.name === heads[0]);
+    let cells = null;
+    if (s) {
+      const hl = lines.slice(s.start + 1, s.end).find((l) => l.trim().startsWith('|'));
+      if (hl) cells = hl.split('|').slice(1, -1).map((c) => c.trim());
+    }
+    rec(!!cells && JSON.stringify(cells) === JSON.stringify(TABLES[file]), file, 'table columns exact', cells ? cells.join(' / ') : 'no table');
+  }
+
+  if (file === 'method/planning.md') {
+    const s = secs.find((x) => x.name === 'Plan judge rubric');
+    let sum = 0, total = null, rows = 0;
+    if (s) {
+      const tl = lines.slice(s.start + 1, s.end).filter((l) => l.trim().startsWith('|') && !/^\|[\s:|-]+\|?$/.test(l.trim()));
+      const head = tl[0] ? tl[0].split('|').slice(1, -1).map((x) => x.trim()) : [];
+      const pc = head.findIndex((c) => /^points$/i.test(c));
+      if (pc >= 0) {
+        for (const l of tl.slice(1)) {
+          const c = l.split('|').slice(1, -1).map((x) => x.trim());
+          const n = Number(c[pc]);
+          if (Number.isNaN(n)) continue;
+          if (/^total$/i.test(c[0])) total = n; else { sum += n; rows++; }
+        }
+      }
+    }
+    rec(rows >= 8 && sum === 100 && total === 100, file, 'rubric rows sum to 100', `rows=${rows} sum=${sum} total=${total}`);
+  }
+
+  // scope scan
+  const scans = [
+    ['email', /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+\.[A-Za-z]{2,}/],
+    ['secret pattern', /\bsk-|ghp_|AKIA|-----BEGIN/],
+    ['drive-letter path', /(?<![A-Za-z0-9])[A-Za-z]:[\\/]/],
+    ['/Users/ path', /\/Users\//i],
+    ['private term', { test: hasPrivate }],
+    ['private workspace path', /\bInitial[\\/]|workspace[\\/](brain|items?|NNN)|brain[\\/]tools|\.claude[\\/](?!projects)|setup-agent|Documents[\\/]claude-code/i],
+  ];
+  for (const [label, re] of scans) {
+    const bad = lines.map((l, i) => [l, i + 1]).filter(([l]) => re.test(l)).map(([l, n]) => `L${n}: ${l.trim().slice(0, 50)}`);
+    rec(bad.length === 0, file, `scope scan: ${label}`, bad.slice(0, 3).join(' || '));
+  }
+
+  const eh = excludedHits(lines);
+  rec(eh.length === 0, file, 'no excluded/replaced catalog names (unless stated as excluded or replaced)', eh.slice(0, 3).join(' || '));
+
+  // internal links
+  const linkRe = /(?<![\w.\/~-])((?:method|templates|catalog|evidence|lessons)\/[\w.*\/-]*)/g;
+  const badLinks = [];
+  for (const m of text.matchAll(linkRe)) {
+    const t = m[1].replace(/[.,;:)]+$/, '');
+    const abs = path.join(ROOT, t);
+    let ok;
+    if (t.includes('*')) ok = fs.existsSync(path.dirname(abs)) && fs.readdirSync(path.dirname(abs)).length > 0;
+    else if (t.endsWith('/')) ok = fs.existsSync(abs);
+    else ok = fs.existsSync(abs);
+    if (!ok) badLinks.push(t);
+  }
+  rec(badLinks.length === 0, file, 'internal links exist', [...new Set(badLinks)].slice(0, 4).join(', '));
+
+  // consistency numbers
+  const thrBad = [];
+  lines.forEach((l, i) => {
+    const gate = /approv\w*\s+(?:only\s+)?(?:at|above|from)\b|threshold/i.test(l);
+    const thr = gate || /plan judge|rubric|approv\w*\s+(?:only\s+)?(?:with|when|if|below|score|needs|requires)\b/i.test(l);
+    if (!thr) return;
+    if (gate && !/\b90\/100\b/.test(l)) thrBad.push(`L${i + 1}: no 90/100`);
+    for (const m of l.matchAll(new RegExp(`\\b(${NUM})\\s*(?:\\/|out of)\\s*(${NUM})`, 'gi'))) if (!(m[1] === '90' && m[2] === '100')) thrBad.push(`L${i + 1}: ${m[0]}`);
+    for (const m of l.matchAll(new RegExp(`\\b${NUM}\\s*(?:points?|pts|percent|%)`, 'gi'))) thrBad.push(`L${i + 1}: ${m[0]}`);
+    for (const m of l.matchAll(/approv\w*\s+(?:only\s+)?(?:at|above|from)\s+(?!90\/100\b)(\S+)/gi)) thrBad.push(`L${i + 1}: approve at ${m[1]}`);
+  });
+  rec(thrBad.length === 0, file, 'plan judge threshold is exactly 90/100', thrBad.slice(0, 3).join(' || '));
+
+  const qBad = [];
+  lines.forEach((l, i) => {
+    if (!/quota|5-hour|five-hour|weekly/i.test(l)) return;
+    for (const m of l.matchAll(/(\d+)\s*%/g)) {
+      const rest = l.slice(m.index + m[0].length);
+      const w = rest.match(/^[^%]{0,50}?(5-hour|five-hour|weekly)/i);
+      if (!w) { qBad.push(`L${i + 1}: ${m[0]} has no window`); continue; }
+      const want = /weekly/i.test(w[1]) ? 96 : 90;
+      if (Number(m[1]) !== want) qBad.push(`L${i + 1}: ${m[0]} with ${w[1]}`);
+    }
+  });
+  rec(qBad.length === 0, file, 'quota: 90% goes with 5-hour, 96% with weekly', qBad.slice(0, 3).join(' || '));
+
+  if (PHRASES[file]) {
+    const miss = PHRASES[file].filter((p) => !text.includes(p));
+    rec(miss.length === 0, file, 'decision phrases present', miss.join(' || '));
+  }
+  if (/^(method|templates)\//.test(file) || file === 'ROADMAP.md') {
+    const routeBad = lines.map((l, i) => [l, i + 1]).filter(([l]) => /\binline or delegated\b|\broute\b/i.test(l));
+    rec(routeBad.length === 0, file, 'no inline/delegated route', routeBad.slice(0, 2).map(([l, n]) => `L${n}`).join(','));
+  }
+
+  if (file === 'CHANGELOG.md') {
+    const missingSteps = [0, 1, 2, 3, 4, 5].filter((n) => !new RegExp(`step\\s*${n}\\b`, 'i').test(text));
+    rec(missingSteps.length === 0, file, 'entries for steps 0-5', missingSteps.length ? 'missing step ' + missingSteps.join(',') : '');
+    const w = (text.match(/\bWhat\b/g) || []).length, y = (text.match(/\bWhy\b/g) || []).length;
+    rec(w >= 6 && y >= 6, file, 'each entry has What and Why', `What=${w} Why=${y}`);
+    rec(!/in progress/i.test(text), file, 'no entry marked in progress');
+    rec(['ecc', 'egm', 'claude-code-setup', 'evidence/usage-2026-12-04.md', 'local work-unit commits'].every((x) => text.includes(x)), file, 'names cleanup plugins, usage evidence and commit policy');
+  }
+}
+
+console.log(out.join('\n'));
+console.log(`catalog excluded/replaced names parsed: ${EXCL.size}; CORE triggers parsed: ${Object.keys(coreTrig).length}`);
+console.log(fails === 0 ? 'METHOD OK' : `METHOD FAIL (${fails} failing checks)`);
+process.exit(fails === 0 ? 0 : 1);
