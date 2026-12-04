@@ -1,0 +1,42 @@
+# Runtime
+Read when: Free-RAM checks, watchdog, quota, handoff, Windows and macOS
+Core rule: see CORE.md, Safety. This file holds the detail.
+
+## Memory checks
+Heavy work: test suites, builds, type checks, and every subagent launch.
+1. Run the memcheck tool first (`--need <GB>`; default 6, enough for one large test run plus margin). See `catalog/tools.md`.
+2. OK: go on.
+3. Low: if it lists orphans (node, test, build processes whose parent died), run it again with `--kill-orphans`. No question needed.
+4. Still low: do not start. Tell the owner the free GB and the heaviest processes. Never kill a process that is not an orphan (browser, containers, owner apps, a live worker) unless the owner says so.
+5. One test suite at a time. Worker checks and auditor checks run one after the other, never in parallel or in the background.
+
+## Watchdog
+- Every background worker gets a watchdog the moment it starts. Never poll with the model: each poll rereads the whole context.
+- Watch the live transcript: `~/.claude/projects/<cwd-slug>/<session-id>/subagents/agent-<id>.jsonl`. `<cwd-slug>` is the working directory with the drive colon and every slash turned into a dash (a folder named Workspace on drive D gives `D--Workspace`).
+- Do not watch `tasks/<id>.output`: it stays at 0 bytes, so it always looks stalled.
+- Confirm the file: `grep -c "<unique phrase of the brief>" <file>` must be 1 or more. The id shown by the tool is not the file name.
+- Run the watchdog tool as a background job: transcript, check every 5 minutes, stalled after 300 seconds. Add the task's output folders as extra paths so a long foreground run is not read as a stall.
+- Worker finished: stop the watchdog.
+- On STALLED: one status check first. If it advanced, relaunch only the watchdog. If not, cancel the worker and relaunch the task, telling it to resume from the files already written, with its own watchdog.
+
+## Quota
+- Two usage windows exist: the 5-hour quota and the weekly quota.
+- Read both from the app's usage card or the app's built-in usage tool (a desktop app built-in; the catalog does not touch it). If neither is available, ask the owner. If a window cannot be read, assume it is high and hand off.
+- Check at every task close and before launching a worker.
+- Stop at 90% of the 5-hour quota or 96% of the weekly quota, if work is not finished. Launch no more workers; ask running ones to stop at a safe point and report.
+
+## Handoff
+Write one when the owner announces a session change, or when the context reaches about 60% of the window. A stop on the usage limits (see above) also needs one.
+- File content: goal, current state, decisions and rules agreed, tasks done, in progress and pending (each with its exact resume point), blockers, next steps, key paths.
+- Save the same summary to memory. Point the item's resume note at the file.
+- Do not leave a worker half-way: wait for it to close or record it.
+- Give the owner the exact prompt to paste in the new session, for example: `Resume <item>: read <handoff file> and the feature document, then continue with <task>.`
+- Only the orchestrator chat writes handoffs, not workers.
+
+## Windows and macOS
+- Git Bash on Windows rewrites arguments that look like Unix paths. Set `MSYS_NO_PATHCONV=1` before commands that take Windows-style flags (for example `/c`).
+- Paths: use forward slashes or `~`. `/tmp` in Git Bash is not the Windows temp folder.
+- `sed -i` strips CRLF on Windows files. Edit with the editor tool, or a script that keeps line endings.
+- Inside double-quoted shell text, backticks run commands. Use single quotes.
+- A background `codex exec` needs stdin closed (`< /dev/null`) or it waits forever.
+- On macOS, set shell variables in the shell profile; there is no user registry.

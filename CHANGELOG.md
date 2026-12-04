@@ -1,0 +1,30 @@
+# Changelog
+Read when: Why the method changed
+
+## 2026-12-04
+
+### Step 0: decisions
+- **What:** Chose three lanes (Answer, Change, Item), a planning gate for Items, independent judges, an improvement loop, a project brain, the name Kaizen, and a personal repo.
+- **Why:** The old setup had one heavy flow for every request and rules spread across many files. Lanes size the process to the request; the gate and judges catch wrong plans and wrong work early.
+
+### Step 1: usage evidence
+- **What:** Measured 767 transcripts from the last 60 days. 394 skills were installed and 62 were used; about 316 skills from one bundle were never used. A guard hook interrupted 2537 times. memcheck was run by hand 547 times and the watchdog 472 times. Full numbers and method: `evidence/usage-2026-12-04.md`.
+- **Why:** Decide what to keep from use, not from guesses. Unused tools cost context and noise; manual runs of memcheck and the watchdog show they should be reminded or automated.
+
+### Step 2: structure and local git
+- **What:** Created the Kaizen repo layout (core, method, templates, catalog, lessons, evidence) with local git on a feature branch.
+- **Why:** One small always-on core plus on-demand docs keeps every session cheap and the method easy to change.
+
+### Step 3: catalog
+- **What:** Catalogued every skill, plugin, agent, MCP server, hook and tool with a keep, replace or exclude decision. Audit: 23 findings reported, 15 unique, 8 confirmed, all fixed. Cleanup: 6 skills, 8 agents and 3 hooks removed; the excluded plugins ecc, egm and claude-code-setup moved to backup; the Codex stop review gate turned off.
+- **Why:** The method only uses tools it names. The Codex stop gate drained the default account on every turn. Moved, not deleted, so it can be undone.
+
+### Step 4: CORE.md
+- **What:** Wrote the always-on core at about 2.7k tokens, down from about 31k. Audit: 33 findings reported, 23 unique, 12 confirmed, all fixed.
+- **Why:** Always-on text is paid on every request. Detail now loads only when a pointer row says so.
+
+### Step 5: method docs, templates, roadmap and changelog
+- **What:** Wrote the ten method docs, five templates, ROADMAP.md and this file, then fixed them after two auditors and a skeptical verifier confirmed 16 serious findings. Added hard gates and anchored scores to the plan judge (Codex, read-only), a risks section, one source of truth for the task tables, a hidden-test writer and an orchestrator-only score file, and stricter validators. CORE.md status is now v1.
+- **Why:** The core points to these docs; without them its rules have no detail behind them. The audit showed the first draft let a plan pass on score alone, left the hidden judge and score open to the worker, and kept the same rule in several places.
+- **Decision:** Once the owner approves a Change or Item plan, the orchestrator makes local work-unit commits on the feature branch after both auditors pass. Push, merging into a shared branch and closing an item stay on the owner's explicit order. CORE.md commit bullet updated.
+- **Why:** A plan the owner approved already covers its commits; asking again for each one only slows the work, while push and merge keep their own gate.
