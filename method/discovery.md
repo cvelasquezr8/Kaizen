@@ -1,6 +1,6 @@
 # Discovery
 Read when: Starting an Item, research, claim tags, gaps, teach-back
-Core rule: see CORE.md, Planning gate. This is the gate in full. Nothing is planned until it exits. Templates: `templates/goal.md`, `templates/brief.md`, `templates/gaps.md`. Skills: `discovery` (to create in step 6; until then follow this file) and, for the question rounds, `grilling`.
+Core rule: see CORE.md, Planning gate. This is the gate in full. Nothing is planned until it exits. Templates: `templates/goal.md`, `templates/brief.md`, `templates/gaps.md`. Skills: `discovery` (published in skills/discovery) and, for the question rounds, `grilling`.
 
 ## Clean goal
 Write it before any research and refine it as facts arrive.

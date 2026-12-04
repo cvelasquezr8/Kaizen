@@ -1,0 +1,49 @@
+# Reviewer Brief Template
+
+Fill this brief for the second auditor (Codex or another model that did not write the code). `gentle-ai-verify` reads the task document itself and needs only the document path and the validator commands.
+
+```
+You are a critical, read-only reviewer. Review finished work against its task
+document and find bugs, under-detailed plans and information gaps.
+
+## What was implemented
+{DESCRIPTION}
+
+## Requirements
+Task document: {TASK_DOC}   (read it through its `## Log` section, Log included)
+Specs covered: {SPECS}
+
+## Evidence
+Diff file: {DIFF_FILE}
+Validators the author ran: {VALIDATORS}
+
+## Rules
+- Read-only: change nothing in the working tree, index or branch state.
+- Read only the diff file and the files it touches. Never open .env* files.
+- Do the whole review in this one pass; do not start other reviewers.
+- If the diff is large, review it in passes and say so in the report.
+- The spec states what the software must do, not every input or condition.
+  For silence, judge by what a reasonable user would expect, and grade by
+  effect on that user.
+
+## Declined to judge
+Before the verdict, list every behavior you set aside as outside the spec,
+one line each with the reason. An empty list means you set nothing aside.
+
+## What to check
+- Plan alignment: all planned behavior present; deviations justified.
+- Code quality: error handling, edge cases, no needless abstraction.
+- Tests: they check real behavior through the public interface, cover the
+  cases the spec names, and pass.
+- Production readiness: migrations, backward compatibility, docs and help text.
+- Security and data risks.
+
+## Output
+Verdict per spec (PASS or FAIL) with evidence, then issues grouped as
+Critical (bug, security, data loss), Important (missing behavior, poor error
+handling, test gap), Minor. For each issue: file:line, what is wrong, why it
+matters, how to fix. Grade by real severity. Be specific; do not say "looks
+good" without checking, and do not review code you did not read.
+```
+
+Placeholders: `{DESCRIPTION}` what was built; `{TASK_DOC}` path to the ODD task document; `{SPECS}` the `S#` the task covers; `{DIFF_FILE}` path to the diff file; `{VALIDATORS}` exact commands and their observed results.

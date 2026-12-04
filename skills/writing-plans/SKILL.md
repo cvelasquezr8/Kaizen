@@ -1,0 +1,68 @@
+---
+name: writing-plans
+description: Use when a spec or requirements exist for multi-step work, before touching code. The plan is the ODD feature document (header, Specs, Tasks with validators, Log), executed through executing-plans.
+license: MIT
+source: https://github.com/obra/superpowers
+---
+
+# Writing plans
+
+The plan is the feature document: one file per item, kept in the project's item folder and never committed to the company repo (`method/planning.md`), not a separate plan file. Workers read it by reference, so write what a worker who has not seen this codebase or conversation cannot know: which files, names and signatures, which exact values, which test proves each task. Settle every choice in the plan; a worker that hits an open choice stops and asks the orchestrator, who answers it.
+
+Announce: "Using writing-plans to write the plan."
+
+Method: `method/planning.md`; templates: `templates/tasks.md`, `templates/audit.md`.
+
+## Document layout
+
+Fixed order, stable content first, growing log last:
+
+1. Header, three lines: goal; branch; delivery strategy and test runner.
+2. `## Specs`: numbered `S1`..`Sn`. Quote the user's exact strings, error messages and examples verbatim, never summarized. Add no requirement the user did not ask for; mark assumptions as assumptions.
+3. `## Risks`: risks, pre-mortem answers (assume the plan failed; why?), rollback per risky task.
+4. `## Tasks`: the task table (`templates/tasks.md`): columns Task, State, Validator, Expected, Detail, Updated. Detail is `S#; worker (or inline); depends on Tn; commit or RED/GREEN evidence`.
+5. `## Final review`: the audit table (`templates/audit.md`), created in the same change as the task table.
+6. `## Log`: `L1` is the user's original request, verbatim. Later user corrections go in verbatim with the date. Append rationale and evidence as work moves.
+
+The document is the source of truth; `STATUS.md` and `AUDIT.md` (`table-tasks`, `table-audit`) are views copied from its tables. Update the document first.
+
+A requirement change appends its verbatim Log entry, rewrites only the affected `S#`, and reopens only the linked task.
+
+When a memory tool exists, mirror the document under topic `odd/<feature-name>/tasks` at each task transition.
+
+## Tasks
+
+A task is the smallest unit that carries its own test cycle and is worth a separate review. Fold setup, configuration and docs into the task whose deliverable needs them. Split only where a reviewer could reject one task and approve its neighbor. Plan around 400 authored changed lines per task as a heuristic, not a cap.
+
+Route: a worker writes any code, tests or fixes (Sonnet at high effort today); the orchestrator never does. Mark Detail `inline` only for work with no code (plans, docs, config text, git state).
+
+Each task states:
+
+- Files to create or modify, and the tests that cover them.
+- Interfaces: what it consumes from earlier tasks and what later tasks rely on, with exact names, parameters and return types. A worker sees only its own task, so this is how it learns the neighbors' names.
+- The test, as a test name and its assertions with the spec's exact values. Tests assert every observable effect (output, exit code, persisted data) through the public interface.
+- The code step, as the signature and file, plus the spec values it must honor. Include a body only for an algorithm the signature and tests do not determine, or for exact copy the spec fixes.
+- One runnable validator command and an `Expected:` line with the output that means pass (the table's Validator and Expected cells). The command can fail; no `echo ok`. Example: Validator `npm test -- user.spec.ts`, Expected `5 passed, 0 failed`.
+- The existing helpers it must reuse for shared state, and the invariants they keep (ordering, uniqueness, validation).
+
+Test-first: the worker writes the failing test, runs it to see the failure, implements the minimum, runs it to see it pass. When no runnable test applies, the task says why and names a structural check instead.
+
+Workers never commit. The orchestrator owns git and records the commit id as task evidence.
+
+Every task closes with its own two audits: the independent validator plus a second auditor, then merge duplicate findings and send serious ones to the finding verifier; only confirmed findings reopen a task. A final whole-feature audit before merge is extra, never a replacement.
+
+## Self-review
+
+Check the finished plan against the specs. This is a checklist you run, not a subagent.
+
+1. Spec coverage: every `S#` maps to a task. Add a task for any gap.
+2. Step scan: each task lets the worker write exactly one reasonable thing. A line that decides nothing ("TBD", "handle edge cases", "write tests for the above") is a gap. A body the signature and tests already determine is a transcript. Fix both.
+3. Type consistency: names and signatures in later tasks match earlier ones.
+4. Uncovered inputs: list the few inputs or failure modes the specs imply but no task tests, most likely to bite first, and add a test for each to the task that owns the code.
+5. Proportion: a plan several times longer than its specs is a transcript of the program. Replace bodies with signatures, test names and assertions.
+
+Fix what you find inline and move on.
+
+## Handoff
+
+In the Item lane, a model that did not write the plan scores it first (`method/planning.md`, Plan judge rubric); approve only at 90/100 or more. Then show the owner the plan and ask whether it captures what they want. Wait for their review. Execution then goes through `executing-plans`: the orchestrator hands each task to a worker by reference (`Spec: <feature document>, T2, S3-S4`), checks the result against its validator, and checks the task off only after observing the outcome.

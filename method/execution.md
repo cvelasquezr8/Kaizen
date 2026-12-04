@@ -29,7 +29,7 @@ Reference, never paraphrase. An Item brief holds:
 Change-lane variant: no feature document, no spec ids. The brief holds the owner's request verbatim, the short plan, allowed paths, acceptance criteria, and the validator command with its `Expected:` line, plus the return format.
 
 ## Test-first
-Skill: `tdd` (to create in step 6; until then this section is the rule).
+Skill: `tdd` (published in skills/tdd). This section is the rule it implements.
 - Runnable deterministic test and clear expected result: RED first (observe the failure), then GREEN with the minimum change, then refactor while green.
 - One RED test per requested rule. Assert every observable effect: output, exit code, persisted data, and that rejected input changes nothing. Go through the public interface. Cover the cases the rule names (examples, boundaries, errors).
 - One test per existing behavior the change touches (it shares the code you changed). Add no other cases.

@@ -14,6 +14,12 @@ Core rule: see CORE.md, Never and Safety. This file adds only what CORE.md does 
 - Delivery follows the strategy in the feature-document header. Default: one squash commit per repo on a separate delivery branch, plus a history bundle of the work commits, verified before any branch is deleted. Chained PRs only when the owner picks them.
 - Push and pull request creation are the owner's order, never a default step.
 
+## Worktrees
+- Work in another repository goes in a fresh worktree based on that repository's main, never in a checkout someone else may be using.
+- Parallel units in the same repository share the tree only with declared disjoint edit surfaces. The orchestrator owns git; workers run no repository-wide formatters, generators or installs; a shared file has one owner, or the orchestrator edits it at the end.
+- Units that need the same file use isolated worktrees.
+- Remove a worktree only after its work is committed and verified, and only with the owner's OK.
+
 ## Merge and close
 - Merge into a shared branch and closing an item need the owner's explicit order in chat (CORE.md, Never). Never offer either.
 - Everything else in the normal flow continues without asking.
