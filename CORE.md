@@ -1,7 +1,7 @@
 # Kaizen core
 Always-on core of the Kaizen working method. Information only: it installs and runs nothing.
 Adopt it by copying this file into `~/.claude/CLAUDE.md`. Everything not here loads on demand through the last table.
-Status: draft until the method docs, templates, ROADMAP and CHANGELOG exist.
+Status: v1 (method docs, templates, roadmap and changelog exist).
 Every path in the last table is relative to the Kaizen repo root. Whoever adopts this file clones the repo and writes its local path in place of the placeholder below.
 KAIZEN_ROOT=<local path of your Kaizen clone>
 
@@ -23,7 +23,7 @@ Pick one lane per request. Name it in one line before acting (`Lane: Answer`, `L
 
 ## Never
 - Never merge into a shared target branch, or close a work item, without the owner's explicit order. Never offer either as an option or next step.
-- Never commit or push unless the owner asks or the project's own rules say so.
+- Never push, and never commit outside an approved plan's local work-unit commits on the feature branch, unless the owner asks.
 - Never add Co-Authored-By or any AI attribution to a commit. Commits use Conventional Commits.
 - Never clone, commit or push in a new project before the owner says which GitHub account to use. Set that identity per folder; never change the global identity or remove other credentials.
 - Never read, print or commit secrets (`.env*`, tokens, keys, credentials).
