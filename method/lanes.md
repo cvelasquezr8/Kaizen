@@ -1,0 +1,42 @@
+# Lanes
+Read when: Unsure which lane fits
+Core rule: see CORE.md, Lanes. This file adds the decision steps and the edge cases.
+
+## Pick a lane
+Ask in this order. Stop at the first yes.
+1. Does the request ask to change anything (files, data, settings)? No: Answer. Hedged wording ("could we", "what if") is Answer until the owner clearly asks for the change.
+2. Is the change understood (what and where are known, no open product or business decision), contained, and resumable from the request and `git diff` alone? Yes: Change.
+3. Otherwise: Item. Typical triggers: several sessions, waiting on something external, an open business rule nobody verified, deliverables the owner wants apart, requirements too long to survive compaction.
+File, command or test counts never decide the lane.
+Name the lane in one line before acting. If two lanes fit, take the lighter one and say what would move you up. If intent is unclear, ask one question and stay in Answer.
+
+## Answer
+Does: read code, brain and read-only data; explain, investigate, review, compare, propose.
+Writes: nothing in the project. Memory saves are always allowed.
+Does not write: files, plans, tables, brain docs, branches.
+Reports research in chat only. Brain inbox writes happen inside an approved Change or Item. A research answer tags its claims and cites evidence (`method/discovery.md`, Claim tags).
+
+## Change
+Does: one understood change, any number of files. Short plan in chat first: one validator command and one `Expected:` line. Explore in proportion, observe RED when a runnable test exists, then GREEN, then the focused test and the suite once each. A worker writes the code and tests; the orchestrator plans and owns git.
+Writes: the code, tests and docs of that change; one line in memory.
+Does not write: a feature document, a task table, discovery docs, a brain brief.
+Names a risk in the plan when the change touches stored data, security, a public contract, concurrency or deploy, and says how to roll it back.
+Closes with Done means (see CORE.md). After the owner approves the plan and both auditors pass, the orchestrator makes a local work-unit commit on the feature branch (`method/safety.md`).
+
+## Item
+Does: discovery gate, then specs in the owner's exact words, then a task table with an audit table, then task-by-task execution. Each task closes with Done means.
+Writes: goal, brief, gap register and teach-back (brain), the feature document with its log, the task table, the audit table, lessons only through the improve loop.
+Read next: `method/discovery.md`, then `method/planning.md`.
+
+## Switching lanes
+Say the switch in one line: `Lane: Item (was Change): <reason>`. Never switch silently.
+- Change to Item: a second session is needed; a business rule is unverified; no validator can be written yet; the scope grew past one understood change; a worker asks a design question the evidence cannot answer. Stop writing. Keep the valid diff. Start discovery. Log the owner's request verbatim as L1. Mark a finished part done only if its validator was observed.
+- Answer to Change or Item: only after the owner clearly orders the change.
+- Item to Change: discovery shows one understood change. Keep the existing task table and its evidence. Mark the remaining rows `dropped` with the reason "moved to Change lane". Create no new Item artifacts.
+- Never move up to skip a check, or down to skip discovery.
+
+## Examples
+- "Why does the export drop the last row?" Answer. Read, explain with file:line, write nothing.
+- "Fix the off-by-one in the export." Change. Validator: the export test; `Expected:` the row count matches the input.
+- "Add multi-currency to quoting; I do not know the pricing rules yet." Item. Business rules must be found and verified first.
+- "Rename a config key." Starts as Change. It turns out two services read it and deploy separately: switch to Item, log the request, plan one task per service.
