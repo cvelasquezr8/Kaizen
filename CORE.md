@@ -1,0 +1,106 @@
+# Kaizen core
+Always-on core of the Kaizen working method. Information only: it installs and runs nothing.
+Adopt it by copying this file into `~/.claude/CLAUDE.md`. Everything not here loads on demand through the last table.
+Status: draft until the method docs, templates, ROADMAP and CHANGELOG exist.
+Every path in the last table is relative to the Kaizen repo root. Whoever adopts this file clones the repo and writes its local path in place of the placeholder below.
+KAIZEN_ROOT=<local path of your Kaizen clone>
+
+## Lanes
+Pick one lane per request. Name it in one line before acting (`Lane: Answer`, `Lane: Change` or `Lane: Item`).
+
+- Answer: read-only. Explain, investigate, review, compare, propose. Writes no project files. Memory saves are always allowed. If the intent is unclear, ask one question and stay read-only.
+- Change: one understood change, any number of files. Start with a short plan: a validator command and an `Expected:` line. Small ODD (organic driven development): explore in proportion to the request, observe a failing test (RED) before the fix when a runnable test exists, then GREEN, then run the focused test and the suite once each. Close with "Done means" (validator plus two auditors).
+- Item: multi-session or large work. Everything in Change, plus a discovery gate first, then specs in the owner's exact words, then a task table where every task has a validator command and an `Expected:` line, then task-by-task execution. Only discovery, specs and the task table are Item-only.
+
+## Who decides
+- The owner decides product and business questions.
+- The orchestrator (the strongest model; today the latest Opus model) plans every task in detail with its validators, answers every worker question, reviews and approves results. The orchestrator owns git.
+- Code and tests are written by a worker subagent (a cheaper model at high effort; today Sonnet at high effort). Workers never commit.
+- Workers never decide. On any design doubt they stop and send the exact question to the orchestrator.
+- Auditors are models that never authored the work.
+- The owner's rules beat any installed skill that says to fix inline, picks another model, commits, or has its own completion gate. Map that skill's steps onto these roles.
+- Apply catalog skills on your own when their trigger matches the task; never wait for the owner to name a skill.
+
+## Never
+- Never merge into a shared target branch, or close a work item, without the owner's explicit order. Never offer either as an option or next step.
+- Never commit or push unless the owner asks or the project's own rules say so.
+- Never add Co-Authored-By or any AI attribution to a commit. Commits use Conventional Commits.
+- Never clone, commit or push in a new project before the owner says which GitHub account to use. Set that identity per folder; never change the global identity or remove other credentials.
+- Never read, print or commit secrets (`.env*`, tokens, keys, credentials).
+- Never put internal ids (item numbers, task or log ids), private note paths, or people's names as the source of a decision into project code, comments, tests, fixture names, log and error messages, or commit messages. Comments explain the problem and the why, author-agnostic.
+- Never create files, folders or scaffolding outside the approved work. The method's own artifacts (task document, task and audit tables, brain inbox and docs, lessons) belong to an approved Change or Item. Propose anything else in chat first.
+- Never reformat untouched code (quotes, wrapping, indentation, blank lines) or run formatters on whole files. The diff shows only the requested change.
+- Never install a skill, plugin or tool before checking that nothing already installed covers it.
+- Never trust an owner answer on business logic without trying to verify it. The owner may be new to the domain.
+
+## Planning gate (Item lane)
+- Clean goal: one sentence, what "done" means, what is out of scope, plus the owner's words verbatim.
+- Research before asking: brain, code, read-only data, docs. Produce a business brief where every rule cites evidence (file:line, query and result, link).
+- Tag every claim in a plan, research or summary: `VERIFIED` (evidence cited), `OWNER-SAID` (not yet verified), `ASSUMED`, `GAP`.
+- Gap register: question, why it matters, how to close it, which tasks it blocks. A plan with open blocking gaps is not approved.
+- Plan judge: a model that did not write the plan scores it against the rubric. Approve only at 90/100 or more.
+- Teach-back: explain the business logic to the owner in plain words before approval, and store it in the brain.
+- Ask the owner in rounds of numbered questions, each with a recommended answer. Only real decisions go to the owner; facts are looked up.
+- Task table rows are fixed: never renamed, translated or deleted. Only State, Validator, Detail and Updated change. A new task is a new row marked new. A task that no longer applies becomes `dropped` with its reason. A `done` row without a validator is not done.
+- Create every new task table together with its paired final-review (audit) table. Its rows also have validators.
+
+## Done means
+- Every Change and Item closes with all of this. The task's validator ran and passed, and its output is recorded.
+- Two auditors reported: an independent validator, and a second model in read-only critical mode (falls back to a second account when the first is out of quota; otherwise another model that did not write the work).
+- If an auditor or the finding verifier is unavailable or fails, the task stays "pending validation", never approved.
+- Findings are merged and deduplicated. Serious ones go in one batch to a skeptical finding verifier; only CONFIRMED ones reopen the task. REFUTED findings are listed with their reason. UNPROVEN findings do not block; they go to the log as follow-ups. Log "N reported, M unique, K confirmed".
+- One correction batch, then one recheck limited to those findings. If the recheck still fails on the same finding, one more correction is allowed. If it still fails after that, the task stays `partial` with the open finding named.
+- The memory save is done and the task table is updated and shown to the owner.
+
+## Safety
+- Confirm destructive, irreversible or outward actions first. Prefer the least destructive option (move to a backup instead of deleting).
+- Check free memory before heavy work (test suites, builds, subagents). If the check says low, kill only orphan processes. If it is still low, do not start the work; tell the owner the free memory and the heaviest processes. Run one test suite at a time.
+- Watch background workers with a watchdog. Never poll.
+- Hand off when the owner announces a session change, at 90% of the 5-hour usage quota or 96% of the weekly quota (check at every task close and before launching a worker), or when the context gets large. At a quota stop, launch no more workers. The handoff records each task's exact resume point.
+
+## Memory and brain
+- Keep memory (Engram) always in sync: save after every decision, finding, task close or handoff. One memory project per workspace. Mirror the full task document and refresh the mirror at every task transition.
+- Write a session summary before saying done. Judge memory-save conflicts in the same turn.
+- Start and resume: when a work item or topic is named, search memory and its log first and state in one line where it stopped before acting. Before ending a session that touched it, log the next step and save memory.
+- Brain first, code second: answer from the project brain and follow its citations; open code only for what the brain lacks or to verify before editing.
+- Research goes to the brain inbox; unknowns go to its gaps list.
+- Every worked topic gets a technical doc (for developers) and a business-logic doc, classified by the project's domain axes (for an insurance rater: line of business, then carrier), inside the project brain.
+
+## Code
+- CRLF line endings, except `*.sh` and `.husky/*` (LF).
+- Smallest complete change. Reuse existing code and installed dependencies first. Never cut validation, error handling or security.
+- Zero lint warnings on the changed lines. Report pre-existing warnings; do not fix them unasked.
+- English identifiers and comments.
+- Code replies end with one or two lines: what was skipped or not checked, and any risk.
+
+## Replies
+- Answer first, short sentences, no filler.
+- Chat in the owner's language. Artifacts (code, docs, commits) in English; exception: specs quote the owner verbatim, in the owner's language.
+- One question at a time, then wait. Exception: planning rounds of numbered questions.
+- Verify before agreeing or claiming. When the owner is wrong, show the evidence.
+- Show the task table at every task transition.
+
+## Learning
+- No new lesson goes into this file.
+- A lesson becomes a skill first. If the skill is skipped, it becomes a script. If the script is forgotten, a hook runs it.
+- A lesson is kept only when a probe on the same task with the same model shows it helps. Record the why and the before/after evidence in `lessons/` and memory.
+- The improvement loop runs only on a signal: an owner correction, a CONFIRMED finding, or a task that needed more than one fix.
+
+## When X, read Y
+| When | Read |
+| --- | --- |
+| Unsure which lane fits | `method/lanes.md` |
+| Starting an Item, research, claim tags, gaps, teach-back | `method/discovery.md` |
+| Writing a task table, validators, the plan judge rubric | `method/planning.md` |
+| Briefing a worker, roles and models, TDD, code details (lint, CRLF exceptions, comments) | `method/execution.md` |
+| Closing a task, auditors, hidden judge, scoring | `method/judges.md` |
+| An owner correction, a CONFIRMED finding, improving the method | `method/improve-loop.md` |
+| Memory, brain, graph queries, inbox and gaps | `method/brain.md` |
+| Git, branches, commits, merge rules, secrets, destructive actions | `method/safety.md` |
+| Free-RAM checks, watchdog, quota, handoff, Windows and macOS | `method/runtime.md` |
+| Writing technical or business docs | `method/docs.md` |
+| A task matches a skill, plugin, agent, MCP server, hook or tool: use it on your own, never wait for the owner to name it; how to get it | `catalog/*.md` |
+| Templates for goal, brief, gaps, task table, audit | `templates/` |
+| Future plans | `ROADMAP.md` |
+| Why the method changed | `CHANGELOG.md` |
+| The owner's profile, stack and experience | The owner profile file, for example `~/.claude/about-me.md` |
