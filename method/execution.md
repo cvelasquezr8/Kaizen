@@ -1,0 +1,55 @@
+# Execution
+Read when: Briefing a worker, roles and models, TDD, code details (lint, CRLF exceptions, comments)
+Core rule: see CORE.md, Who decides and Code. This file adds only what CORE.md does not say.
+
+## Roles and models
+| Role | Model | Does | Never |
+| --- | --- | --- | --- |
+| Owner | person | product and business decisions | - |
+| Orchestrator | latest Opus | plans each task with validators, briefs workers, answers every worker question, checks diffs, owns git, decides on findings | writes code or tests |
+| Worker | Sonnet, high effort (`gentle-ai-worker`) | code, tests, fixes, focused checks for one bounded task | decide, commit, stage, push, delegate |
+| Test-writer | Sonnet, high effort, a different worker | hidden judge tests from the specs, before the worker starts (`method/judges.md`) | touch product code |
+| Auditors | any model that did not author the work | `method/judges.md` | audit own work |
+
+- A worker with a design doubt, a spec conflict or a plan defect stops and sends the exact question, with options, to the orchestrator.
+- After an auditor asks for corrections, the worker reports the full finding (check, evidence, `file:line`, suggested fix) and waits for the exact instruction.
+- Map an installed skill's status words onto the worker statuses below.
+
+## Worker brief
+Reference, never paraphrase. An Item brief holds:
+- Feature document path, task id and linked specs (`Spec: <feature doc>, T2, S3-S4`). The worker reads down to the Log heading, not past it.
+- Allowed edit surfaces: exact repo-relative paths, one per line, nothing wider. Never the hidden judge path.
+- Existing helpers to reuse for shared state (a record, list entry, file or setting other commands also touch) and the invariants they keep (ordering, uniqueness, validation, normalization). Never re-implement that step inline.
+- Acceptance criteria, quoted from the specs.
+- Validation commands, exact, run in the foreground, each with its `Expected:` result.
+- Known environmental failures: exact test names or command lines that already fail on the base. Any other failure forces `partial`.
+- Skill paths to load, only those that match the task. Planning advice: about 400 changed lines per task, never a hard cap.
+- "One test suite at a time, never in the background or in parallel."
+- Return format: `status` (completed, partial or blocked; a human choice is `blocked` with a closed list of options); specs covered and not satisfied; files changed, one line each; `<command>: <result>` per command; risks and the paths of any scratch folder made outside the repo. The orchestrator removes scratch; the worker never does.
+Change-lane variant: no feature document, no spec ids. The brief holds the owner's request verbatim, the short plan, allowed paths, acceptance criteria, and the validator command with its `Expected:` line, plus the return format.
+
+## Test-first
+Skill: `tdd` (to create in step 6; until then this section is the rule).
+- Runnable deterministic test and clear expected result: RED first (observe the failure), then GREEN with the minimum change, then refactor while green.
+- One RED test per requested rule. Assert every observable effect: output, exit code, persisted data, and that rejected input changes nothing. Go through the public interface. Cover the cases the rule names (examples, boundaries, errors).
+- One test per existing behavior the change touches (it shares the code you changed). Add no other cases.
+- Differential check when shared code changed and a sibling command the request never named uses it: run that command with the new input on a copy of the base commit (temp folder, never committed) and on the change; compare stdout, stderr and exit code. Any unrequested difference is a regression: fix it and pin it with a test.
+- A new or changed command, option or message updates its help text and docs.
+- Scratch lives in a system temp folder, never inside the repo. If it must be inside, use an ignored path and remove it.
+- Exception (passive docs, no runner, no meaningful RED): say which, then run proportionate checks. Never claim RED or GREEN that was not observed.
+
+## Code rules
+CORE.md, Code, is the base. Also:
+- Run the linter on the changed files; report old warnings, do not fix them unasked.
+- After editing, check `git diff --stat` and revert formatting noise.
+- Comments state the problem, the solution, what was seen, and why a choice was made. No ids or names (`method/safety.md`, Internal ids).
+- `sed -i` strips CRLF (`method/runtime.md`); use the edit tool.
+
+## Commits
+- Who commits, when, branch and size: `method/safety.md`, Branches and commits.
+- Record the commit that holds each task in its Detail cell.
+
+## Skills precedence
+- Map an installed skill's steps onto these roles: its "implementer" is the worker, its "reviewer" an auditor, its "controller" the orchestrator.
+- A skill's reviewer never replaces the two auditors. Plans live in the feature document.
+- A verifier's probes are test requirements; the worker writes the test code.

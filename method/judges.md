@@ -1,0 +1,53 @@
+# Judges
+Read when: Closing a task, auditors, hidden judge, scoring
+Core rule: see CORE.md, Done means. This file adds the detail.
+
+## Hidden judge
+- The judge is a set of tests the implementation worker cannot read. The validators in the task table are the visible part; the judge is the held-back part.
+- A separate test-writer worker (Sonnet, high effort) writes it from the specs. The orchestrator briefs that worker with the specs quoted, before the implementation worker starts. The orchestrator never writes the tests. The implementation worker never writes, sees, edits or is told about them.
+- Location: `~/.kaizen/judge/<project>/<task>/`, outside the project worktree. The implementation worker's brief and edit surfaces never name that path.
+- Hiding is enforced by not telling the worker the path, not by file permissions. If a worker names or opens that path, the run is contaminated: rewrite the tests and run again.
+- To run: the orchestrator copies the tests into a temporary copy of the worker's result, runs them there, and removes the copy afterwards.
+- Cover each spec rule, including a case where plain tests pass but the behavior is wrong. Skip what the worker's own tests already cover.
+
+## Hidden score
+- Score = passed hidden assertions / total hidden assertions x 100, per task and per probe run. Same formula everywhere, so scores compare.
+- It lives only in an orchestrator-only file outside the project and outside memory mirrors: `~/.kaizen/scores/<project>.md`, one row per run (date, task, passed, total, score). Never in the task log, the feature document or memory.
+- Only the orchestrator reads it. Workers and editors never see it.
+- Use: decide which tasks trigger a lesson (`method/improve-loop.md`) and compare a probe before and after, same task and same model.
+- The score is not the verdict. Done still needs Done means.
+
+## Two auditors
+Every task closes with two reports. Neither auditor authored the work.
+1. Independent validator (`gentle-ai-verify`, read-only). It reads the whole feature document through the Log, runs the validators the orchestrator authorized, and returns PASS or FAIL per check and per spec.
+2. Codex, read-only and critical, through the `codex-audit` tool (`catalog/tools.md`). It hunts bugs, under-detailed plans and information gaps. It never edits and never reads `.env*`. The tool takes the arguments of `codex exec`:
+   `codex-audit.sh -c model_reasoning_effort=high -s read-only -C <workspace> --skip-git-repo-check -o <report> "<brief>" < /dev/null`
+   - Give the diff as a file kept outside the worktree, new untracked files included, no secrets.
+   - The tool uses the default account and retries once on the second account only when the first is out of quota. The report says which account ran.
+   - `< /dev/null` is required in background runs, or the command hangs.
+   - If both accounts are out of quota or Codex is unavailable, the second auditor is another model that did not write the work; the report says which.
+- Each brief names: document path, specs covered, validator commands, baseline commit, new files.
+- One report per auditor per task, sent to the orchestrator, who decides and logs why. Auditors report any scratch folder they made; the orchestrator removes it.
+
+## Finding verifier
+Agent `finding-verifier`, read-only, starts from "each finding is false".
+1. Merge duplicates (one defect, many wordings).
+2. Send the serious findings (would reopen or block the task) in one batch.
+3. Verdicts: CONFIRMED (reproduced with a command and its output, or traced to `file:line`; only this reopens), REFUTED (listed with its reason), UNPROVEN (does not block; logged as a follow-up).
+4. An auditor FAIL is input, not a verdict: it becomes findings.
+5. Log the count: `N reported, M unique, K confirmed`.
+6. If the auditors disagree with the plan or specs, the orchestrator rules and logs why.
+
+## Corrections and recheck
+- One correction batch fixes every CONFIRMED finding. The worker is told which findings to fix and nothing else.
+- One recheck, limited to those findings (`review-validator` fits). No new full sweep.
+- A second correction runs only when the same finding still fails. A new finding never earns one.
+- Still open after that: the open finding is named and any real owner decision is asked. Independent work continues.
+- Probes an auditor returns are test requirements; the worker adds them as regression tests.
+
+## Unavailable auditors
+- Validator, second auditor or finding verifier unavailable or failed: the task is pending validation, never approved. Tell the owner.
+- `partial` and `pending validation` are results, not task states. In the task table show the row as `blocked` (waiting on an auditor, or on an open finding) or `in progress` (checks still running), with the result and its reason in Detail.
+- Serious findings that were not verified keep the task pending.
+- Never write PASS that nobody observed. Never retry without end.
+- Partial proof forbids claiming the affected work done; independent tasks go on.
