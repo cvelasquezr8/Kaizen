@@ -1,0 +1,100 @@
+---
+name: executing-plans
+description: Use when executing an approved feature document task by task, whether the tasks run one at a time or in parallel. The orchestrator briefs a worker per task, two auditors and a finding verifier close it, and the orchestrator makes the local work-unit commit.
+license: MIT
+source: https://github.com/obra/superpowers
+---
+
+# Executing Plans
+
+Method: `method/execution.md` (roles, brief, test-first), `method/judges.md` (closing a task), `method/safety.md` (git), `method/planning.md` (document and delivery).
+Execute the feature document one task at a time. The orchestrator plans, briefs, checks and commits. A worker writes all code and tests. Two independent auditors close every task.
+
+The document is the plan and the ledger. Its `## Specs` are the authority, `## Tasks` is the progress record, `## Final review` holds the last checks, `## Log` holds decisions and evidence. There is no separate plan file.
+
+## Roles
+
+| Role | Who | Does | Never |
+|---|---|---|---|
+| Orchestrator | the planning model (latest Opus) | plans each task with validators, briefs workers, answers their questions, checks diffs, commits work units, decides on findings | writes code or tests, even small fixes |
+| Worker | `gentle-ai-worker` (Sonnet, high effort) | one bounded task: code, tests, focused checks; returns observed evidence | commit, stage, push, delegate, decide scope |
+| Auditors | `gentle-ai-verify`, plus Codex read-only (or another model that did not write the work) | read the diff and the document, report findings | edit anything |
+| Skeptic | `finding-verifier` | tries to prove each serious finding false | edit anything |
+
+Workers never decide. A question, a spec conflict or a plan defect goes back to the orchestrator, who answers it or, for a real product choice, asks the owner one question and waits.
+
+## Setup
+
+1. Read the whole document, `## Log` included. A task without a validator command and an `Expected:` line gets one before dispatch.
+2. Work on a feature branch, never on the default branch (`method/safety.md`, Branches and commits). Delivery follows the strategy in the document header; default is one squash commit per repo on a delivery branch plus a history bundle.
+3. Resume from the document: `done` rows stay done. After compaction trust the table and `git log` over memory; never redo committed work.
+4. Order tasks that consume what another produces (interface, helper, shared state); log the ruling when a spec and a task disagree. Only tasks with disjoint edit surfaces and no shared interface run in parallel; tasks that need the same file run one after the other or in isolated worktrees. Worktree rule: `method/safety.md`, Worktrees.
+
+## The task loop
+
+1. **Plan.** Set the row to `in progress`. Fix the allowed edit surfaces, the existing helpers to reuse for shared state (with their invariants: ordering, uniqueness, validation, normalization), and the validator with its `Expected:` line. Run the memory check and the quota check first (`method/runtime.md`).
+2. **Brief by reference**, never paraphrased:
+
+   ```
+   Spec: <feature document>, T<N>, S<a>-S<b>
+   Read the document until `## Log` before any edit. Report which S# you covered.
+
+   ## Skills to load before work
+   - <absolute path of tdd/SKILL.md>
+
+   ## Allowed edit surfaces
+   - <exact repo-relative paths>
+
+   ## Verification
+   - <command>   Expected: <line>
+
+   ## Known environmental failures
+   - <exact test names or command lines that already fail on the base, or none>
+
+   Reuse: <helper and its invariants>
+   One test suite at a time, never in the background or in parallel.
+   Do not commit, stage, push or delegate. Questions go back to me.
+   ```
+
+   Test-first is `tdd`: RED observed, then GREEN, then one test per touched existing behavior. Never name a hidden judge path in the brief.
+   Launch independent units together in one turn. Give each background worker a watchdog; never poll (`method/runtime.md`).
+3. **Hidden judge**, only if the plan names one (`method/judges.md`): brief the test-writer from the specs before the worker starts; run the tests on a temporary copy of the result; keep the score in the orchestrator-only file.
+4. **Handle the report** with the table below. Read the diff, check it against the allowed surfaces and `git diff --stat` (revert formatting noise), re-run one reported command.
+5. **Audit** the working-tree diff. See "Closing a task".
+6. **Commit** after both auditors pass and every confirmed finding is fixed: a local work-unit commit on the feature branch, about 400 changed lines with its tests and docs. A unit that touches data, security, a public contract, concurrency or delivery gets its own commit. Conventional Commit message; no AI attribution; no internal ids. Never push; push and PR only on the owner's order.
+7. **Record.** Update the task row (state, validator result, commit in Detail) and add a `## Log` entry with the evidence. Update the document first, then the views (`table-tasks`), refresh the memory mirror, and show the table to the owner.
+
+## Worker statuses
+
+| Worker status | Task row | Orchestrator action |
+|---|---|---|
+| `completed` | `in progress` (Detail: awaiting audit) | check diff and one command, run the auditors |
+| `partial` | `in progress` | read the failing command and output; one correction brief, or split the task. A failing check is never waved through |
+| `blocked` | `blocked` | technical blocker: fix or reroute; continue independent tasks |
+| `interaction_required` | `question` | answer from the specs if they decide it; otherwise ask the owner one question and continue independent tasks |
+| any, with a failing check not listed as a known environmental failure | `in progress` | not complete, whatever the status says |
+
+`partial` and `pending validation` are results, not states. Show them as `blocked` or `in progress` with the reason in Detail (`method/planning.md`).
+
+## Closing a task
+
+Done means (CORE.md): the validator ran and its output matched `Expected:` (see `verification-before-completion`), and both auditors reported (`method/judges.md`).
+
+1. Run `gentle-ai-verify` (independent, never the author) and Codex through the `codex-audit` tool, read-only, with the diff as a file kept outside the worktree (new files included, no secrets). Name in each brief: document path, specs covered, validator commands, baseline commit, new files. Without Codex quota, another model that did not write the work. If an auditor is unavailable the task stays `pending validation`: row `blocked`, owner told.
+2. Merge duplicate findings. Send every serious one (it would reopen or block the task) in one batch to `finding-verifier`.
+3. Only CONFIRMED reopens the task. REFUTED goes in the Log with its reason. UNPROVEN does not block and goes to the Log as a follow-up.
+4. One correction batch by the worker fixes every CONFIRMED finding (one brief, same surfaces, nothing else). One recheck limited to those findings (`review-validator` fits). A second correction runs only when the same finding still fails; a new finding never earns one. Still open after that: the task stays `partial` with the finding named; ask the owner only for a real decision.
+5. Log `N reported, M unique, K confirmed`, the decisions and why. Then mark the row `done`.
+
+Every task gets its own two audits, small tasks included. A whole-feature audit is extra, never a replacement.
+
+## Finish
+
+When every task is `done`, run the full suite once and record it. Work the `## Final review` rows in order (`table-audit`), following the delivery strategy. Default: final tests, squash to the delivery branch, history bundle verified before any branch is deleted, live checks on that branch, final audit, publish only on the owner's order.
+Report: verified outcome, every failed, skipped or pending check, next step. Never merge into a shared branch or close the item without the owner's explicit order in chat, and never offer either.
+
+## Stop and ask
+
+Stop, ask the owner one question and wait for: a destructive or irreversible action, a security-sensitive action, a push or publish, and a real product decision the specs do not settle. Independent tasks keep running meanwhile.
+
+A requirement change from the owner is appended verbatim to `## Log`, rewrites only the affected `S#`, and reopens only its task.
