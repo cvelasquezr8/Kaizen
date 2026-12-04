@@ -4,7 +4,7 @@ Core rule: see CORE.md, Safety. This file holds the detail.
 
 ## Memory checks
 Heavy work: test suites, builds, type checks, and every subagent launch.
-1. Run the memcheck tool first (`--need <GB>`; default 6, enough for one large test run plus margin). See `catalog/tools.md`.
+1. Run the memcheck tool first (`--need <GB>`; default 6, enough for one large test run plus margin). See `catalog/tools.md`. Once the memcheck hook is installed it does this automatically before every subagent launch and heavy command; the manual steps below remain the fallback.
 2. OK: go on.
 3. Low: if it lists orphans (node, test, build processes whose parent died), run it again with `--kill-orphans`. No question needed.
 4. Still low: do not start. Tell the owner the free GB and the heaviest processes. Never kill a process that is not an orphan (browser, containers, owner apps, a live worker) unless the owner says so.
@@ -12,10 +12,10 @@ Heavy work: test suites, builds, type checks, and every subagent launch.
 
 ## Watchdog
 - Every background worker gets a watchdog the moment it starts. Never poll with the model: each poll rereads the whole context.
-- Watch the live transcript: `~/.claude/projects/<cwd-slug>/<session-id>/subagents/agent-<id>.jsonl`. `<cwd-slug>` is the working directory with the drive colon and every slash turned into a dash (a folder named Workspace on drive D gives `D--Workspace`).
+- Watch the live transcript: `~/.claude/projects/<cwd-slug>/<session-id>/subagents/agent-<id>.jsonl`. `<cwd-slug>` is the working directory with the drive colon and every slash turned into a dash (a folder `work/app` on drive C gives `C--work-app`).
 - Do not watch `tasks/<id>.output`: it stays at 0 bytes, so it always looks stalled.
 - Confirm the file: `grep -c "<unique phrase of the brief>" <file>` must be 1 or more. The id shown by the tool is not the file name.
-- Run the watchdog tool as a background job: transcript, check every 5 minutes, stalled after 300 seconds. Add the task's output folders as extra paths so a long foreground run is not read as a stall.
+- Once the watchdog auto-start hook is installed it starts the watchdog on every background launch; the manual steps below remain the fallback. Run the watchdog tool as a background job: transcript, check every 5 minutes, stalled after 300 seconds. Add the task's output folders as extra paths so a long foreground run is not read as a stall.
 - Worker finished: stop the watchdog.
 - On STALLED: one status check first. If it advanced, relaunch only the watchdog. If not, cancel the worker and relaunch the task, telling it to resume from the files already written, with its own watchdog.
 

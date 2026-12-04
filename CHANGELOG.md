@@ -28,3 +28,7 @@ Read when: Why the method changed
 - **Why:** The core points to these docs; without them its rules have no detail behind them. The audit showed the first draft let a plan pass on score alone, left the hidden judge and score open to the worker, and kept the same rule in several places.
 - **Decision:** Once the owner approves a Change or Item plan, the orchestrator makes local work-unit commits on the feature branch after both auditors pass. Push, merging into a shared branch and closing an item stay on the owner's explicit order. CORE.md commit bullet updated.
 - **Why:** A plan the owner approved already covers its commits; asking again for each one only slows the work, while push and merge keep their own gate.
+
+### Step 6b: hooks and tools
+- **What:** Published the memcheck and watchdog tools (rewritten in Node, same behavior) and three hooks that use them: a PreToolUse memory check before subagent launches and heavy commands, a PostToolUse watchdog on every background subagent, and a Stop check that reports a done task without its two audit reports or without a memory save. Added `hooks/settings.snippet.json` and install notes; the runtime doc and the catalog rows now point to them.
+- **Why:** The manual memcheck (547 runs) and watchdog (472 runs) steps depended on remembering them, and the old stop-hook failed and flooded the screen. The hooks run the same steps automatically, speak only on a real problem, and never block on their own failure.

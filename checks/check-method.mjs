@@ -50,7 +50,7 @@ const PHRASES = {
   'method/planning.md': ['Hard gates', '## Risks', '## Final review', 'Detail: `S#; worker; depends on Tn; commit or RED/GREEN evidence`', 'STATUS.md', 'codex-audit', 'At most 2 rescore rounds', 'squash commit per repo', 'Full / half / zero'],
   'method/judges.md': ['~/.kaizen/judge/<project>/<task>/', '~/.kaizen/scores/<project>.md', 'not by file permissions', 'codex-audit.sh', 'passed hidden assertions / total hidden assertions x 100', 'test-writer', 'results, not task states'],
   'method/execution.md': ['Change-lane variant', 'Test-writer', '`tdd` (published in skills/tdd)'],
-  'method/runtime.md': ['usage card', 'assume it is high and hand off', 'about 60% of the window', '`D--Workspace`'],
+  'method/runtime.md': ['usage card', 'assume it is high and hand off', 'about 60% of the window', '`C--work-app`'],
   'method/brain.md': ['rsc-harness', '`index.md`', '`faq.md`', '`inbox/`', '`gaps.md`', 'first task of the first Item'],
   'method/safety.md': ['local work-unit commits', 'Push only on the owner\'s order', 'history bundle'],
   'method/discovery.md': ['is a spec, not a claim', 'published in skills/discovery', 'report research in chat only'],
@@ -132,6 +132,17 @@ const trigFor = (f) => (f.startsWith('templates/') ? coreTrig['templates/'] : co
 const WORDS = '(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred)';
 const NUM = `(?:\\d+(?:\\.\\d+)?|${WORDS}(?:[- ]${WORDS})?)`;
 
+// Scope scans shared by the docs and the hooks/tools files.
+const SCANS = [
+  ['email', /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+\.[A-Za-z]{2,}/],
+  ['secret pattern', /\bsk-|ghp_|AKIA|-----BEGIN/],
+  ['drive-letter path', /(?<![A-Za-z0-9])[A-Za-z]:[\\/]/],
+  ['/Users/ path', /\/Users\//i],
+  ['private term', { test: hasPrivate }],
+  ['private workspace path', /\bInitial[\\/]|workspace[\\/](brain|items?|NNN)|brain[\\/]tools|setup-agent|Documents[\\/]claude-code/i],
+  ['agent home path', /\.claude[\\/](?!projects)/i],
+];
+
 for (const [file, heads] of Object.entries(FILES)) {
   const p = path.join(ROOT, file);
   if (!fs.existsSync(p)) { rec(false, file, 'exists'); continue; }
@@ -200,15 +211,7 @@ for (const [file, heads] of Object.entries(FILES)) {
   }
 
   // scope scan
-  const scans = [
-    ['email', /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+\.[A-Za-z]{2,}/],
-    ['secret pattern', /\bsk-|ghp_|AKIA|-----BEGIN/],
-    ['drive-letter path', /(?<![A-Za-z0-9])[A-Za-z]:[\\/]/],
-    ['/Users/ path', /\/Users\//i],
-    ['private term', { test: hasPrivate }],
-    ['private workspace path', /\bInitial[\\/]|workspace[\\/](brain|items?|NNN)|brain[\\/]tools|\.claude[\\/](?!projects)|setup-agent|Documents[\\/]claude-code/i],
-  ];
-  for (const [label, re] of scans) {
+  for (const [label, re] of SCANS) {
     const bad = lines.map((l, i) => [l, i + 1]).filter(([l]) => re.test(l)).map(([l, n]) => `L${n}: ${l.trim().slice(0, 50)}`);
     rec(bad.length === 0, file, `scope scan: ${label}`, bad.slice(0, 3).join(' || '));
   }
@@ -272,6 +275,21 @@ for (const [file, heads] of Object.entries(FILES)) {
     rec(w >= 6 && y >= 6, file, 'each entry has What and Why', `What=${w} Why=${y}`);
     rec(!/in progress/i.test(text), file, 'no entry marked in progress');
     rec(['ecc', 'egm', 'claude-code-setup', 'evidence/usage-2026-12-04.md', 'local work-unit commits'].every((x) => text.includes(x)), file, 'names cleanup plugins, usage evidence and commit policy');
+  }
+}
+
+// ---- hooks/ and tools/ files: CRLF only and the scope scans ----
+const walk = (d) => (fs.existsSync(d) ? fs.readdirSync(d, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(path.join(d, e.name)) : [path.join(d, e.name)])) : []);
+for (const abs of ['hooks', 'tools'].flatMap((d) => walk(path.join(ROOT, d))).filter((p) => /\.(mjs|md|json)$/.test(p))) {
+  const file = path.relative(ROOT, abs).split(path.sep).join('/');
+  const text = fs.readFileSync(abs, 'utf8');
+  const bareLF = /(^|[^\r])\n/.test(text);
+  const bareCR = /\r(?!\n)/.test(text);
+  rec(!bareLF && !bareCR && text.includes('\r\n'), file, 'CRLF only', bareLF ? 'bare LF found' : bareCR ? 'bare CR found' : '');
+  const lines = text.split(/\r?\n/);
+  for (const [label, re] of SCANS.filter(([l]) => l !== 'agent home path')) {
+    const bad = lines.map((l, i) => [l, i + 1]).filter(([l]) => re.test(l)).map(([l, n]) => `L${n}: ${l.trim().slice(0, 50)}`);
+    rec(bad.length === 0, file, `scope scan: ${label}`, bad.slice(0, 3).join(' || '));
   }
 }
 
