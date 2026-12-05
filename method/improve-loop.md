@@ -31,6 +31,7 @@ Two editors read the trace and the final result, then propose harness changes.
 - Process editor: how the agent worked (order of steps, skipped checks, wasted reads).
 - Domain editor: business logic and brain (a missing rule, a wrong doc, a gap that should have been registered).
 - Both are blind to the hidden score and to the judge's tests (`method/judges.md`). They are never given the orchestrator-only score file.
+- Editors never receive the final diff or any file that contains the judge's tests; give them the trace and the brief only.
 - They propose harness edits only: a skill text, a script, a hook, a brain page. They never edit product code and never decide.
 - Each proposal states the failure it fixes and the evidence from the trace.
 
