@@ -32,3 +32,21 @@ Read when: Why the method changed
 ### Step 6b: hooks and tools
 - **What:** Published the memcheck and watchdog tools (rewritten in Node, same behavior) and three hooks that use them: a PreToolUse memory check before subagent launches and heavy commands, a PostToolUse watchdog on every background subagent, and a Stop check that reports a done task without its two audit reports or without a memory save. Added `hooks/settings.snippet.json` and install notes; the runtime doc and the catalog rows now point to them.
 - **Why:** The manual memcheck (547 runs) and watchdog (472 runs) steps depended on remembering them, and the old stop-hook failed and flooded the screen. The hooks run the same steps automatically, speak only on a real problem, and never block on their own failure.
+
+## 2026-12-05
+
+### Step 6b fixes and install
+- **What:** Installed the three hooks and their tools in the user config folder (copied next to it and merged into its `settings.json`). The task-close check now counts a task only when its current row in the real table says done (reopened tasks, example tables and repeated ids no longer hide or invent a closure), and an unreadable board file is skipped with one plain line. The catalog check knows the three hook names. A live run proved the STALLED wake: a stalled background subagent woke the model with the full transcript path and the relaunch command.
+- **Why:** The first build passed its own tests but the audit found closures counted from stale or wrong rows. The live wake was the one hook behavior no test could prove.
+
+### Step 7: first improvement-loop pilot
+- **What:** Ran the loop on the task-close-check fix: a trace, two editors, one probe of an "inherited input rules" change to the tdd skill on the same task and model, with and without the change. The run with the change did better, but the decision is deferred and the skill is unchanged: the editors had been given the final diff, which held the hidden checks' tests. The method now keeps editors blind to them (`method/improve-loop.md`, Editors). Lesson: `lessons/2026-12-05-inherited-input-rules.md`.
+- **Why:** A change proposed by editors who saw the hidden checks may be tuned to them, so its gain is not clean evidence.
+
+### C1: workspace instructions not slimmed
+- **What:** Mapped all 140 rule lines of the workspace instructions against Kaizen. Only 7 were true duplicates; the rest are workspace-specific or stricter than the method. An `@` import of `CORE.md` from outside the project loads only after an interactive approval, and would make startup larger. The workspace file was left unchanged.
+- **Why:** Pointers would have dropped stricter rules or saved almost nothing. Follow-up: move the stricter workspace wording into the method first, then slim the workspace file with pointers.
+
+### Step 8: install guide and portability check
+- **What:** Added `README.md` with a rerun-safe install (timestamped backups, marked core block, per-folder skills copy, merged hooks) and an uninstall that works with and without backups. Walked it through in an isolated project-scope install outside the home folder: the core loaded, the Kaizen skills were found, the three hooks fired, and startup with only Kaizen was about 30k tokens. The simplify skill's license now says its source is unverified.
+- **Why:** The method has to install on a clean machine from its own docs, and a second install or an uninstall must never lose the owner's settings.
