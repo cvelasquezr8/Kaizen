@@ -1,7 +1,7 @@
 ---
 name: simplify
 description: Refine the code changed in the current task for clarity and consistency without changing behavior. Use after a task's code is written and its tests pass, when the orchestrator asks for a simplification pass.
-license: NOASSERTION
+license: see source, unverified (upstream unavailable 2026-12-05)
 source: https://github.com/brianlovin/claude-config
 ---
 
