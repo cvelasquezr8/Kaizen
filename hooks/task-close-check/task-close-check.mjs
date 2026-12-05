@@ -1,9 +1,14 @@
 #!/usr/bin/env node
 // Stop hook: stay silent unless a task was closed without its two audit reports or without a memory save.
 // It looks at the STATUS.md files this session edited (found in the transcript) and only at the rows those edits
-// set to `done`: an old done row that was not touched this session is never reported. Each such row needs
-// audits/<id>-validator.md and audits/<id>-codex.md next to the STATUS.md, unless its Validator cell holds
-// `audit: n/a`. It also requires an mcp__engram__mem_save call after the last STATUS.md edit.
+// set to `done`: an old done row that was not touched this session is never reported. A task counts only if its
+// current row in the real table (the first table with Task and State columns; fenced examples and other tables
+// are ignored) still says done: a task reopened to pending after the edit does not count. An id that appears
+// in several rows counts if any of them is done, is exempt only if every done row says `audit: n/a`, and gets one
+// stderr line (that line alone never causes exit 2). Each counted task needs audits/<id>-validator.md and
+// audits/<id>-codex.md next to the STATUS.md, unless the Validator cell of its done row(s) holds `audit: n/a`. An
+// mcp__engram__mem_save call after the last STATUS.md edit is required only when at least one task counts. A
+// STATUS.md that cannot be read (for example deleted) is skipped with one stderr line and never causes exit 2 by itself.
 // Exit 2 with one gap per stderr line makes the agent keep working; it nudges once (stop_hook_active ends the loop).
 // Any failure of the hook itself exits 0 with a message on stderr: it never blocks on its own error.
 import fs from 'node:fs';
@@ -30,11 +35,10 @@ function writtenText(name, toolInput) {
   return strings.filter((x) => typeof x === 'string');
 }
 
-// Tool calls in transcript order: the text written to each STATUS.md, and the positions of the last edit and last mem_save.
+// Tool calls in transcript order: the text written to each STATUS.md, the position of the last edit of each file and of the last mem_save.
 const statusEdits = new Map();
+const lastEditAt = new Map();
 let lastSave = -1;
-let lastEdit = -1;
-let lastEditFile = '';
 const malformed = [];
 try {
   let pos = 0;
@@ -52,8 +56,7 @@ try {
       if (written) {
         const key = path.resolve(input.cwd ?? '.', file);
         statusEdits.set(key, [...(statusEdits.get(key) ?? []), ...written]);
-        lastEdit = pos;
-        lastEditFile = key;
+        lastEditAt.set(key, pos);
       } else if (item.name === MEM_SAVE) lastSave = pos;
     }
   });
@@ -68,8 +71,9 @@ if (!statusEdits.size) process.exit(0);
 const cells = (l) => l.trim().replace(/^\|/, '').replace(/\|$/, '').split(/(?<!\\)\|/).map((c) => c.trim());
 const plain = (c) => c.replace(/[`*]/g, '').trim();
 
-// Column positions of the first table that has Task and State columns. A table is a header row plus a delimiter
-// row of the same width (cells of ---, optional colons); outer pipes are optional; fenced code blocks are skipped.
+// Column positions and data rows (cells) of the first table that has Task and State columns. A table is a header row
+// plus a delimiter row of the same width (cells of ---, optional colons); outer pipes are optional; fenced code
+// blocks are skipped. The data rows run until the first line that is not a table row (blank or without a pipe).
 function findColumns(text) {
   const lines = text.split(/\r?\n/);
   let fence = '';
@@ -85,7 +89,11 @@ function findColumns(text) {
     if (head.length < 2 || delim.length !== head.length || !delim.every((c) => /^:?-{3,}:?$/.test(c))) continue;
     const names = head.map((c) => plain(c).toLowerCase());
     const [task, state, validator] = ['task', 'state', 'validator'].map((n) => names.indexOf(n));
-    if (task >= 0 && state >= 0) return { task, state, validator };
+    if (task >= 0 && state >= 0) {
+      const rows = [];
+      for (let j = i + 2; j < lines.length && lines[j].trim() && lines[j].includes('|'); j++) rows.push(cells(lines[j]));
+      return { task, state, validator, rows };
+    }
   }
   return null;
 }
@@ -106,37 +114,51 @@ function wholeLines(text, piece) {
 }
 
 const gaps = [];
+const counted = [];
 for (const [file, pieces] of statusEdits) {
   let text;
   try {
     text = fs.readFileSync(file, 'utf8');
-  } catch (e) {
-    console.error(`task-close-check: cannot read ${file}: ${e.message}`);
+  } catch {
+    // The raw error text is left out: it adds nothing the hook can act on.
+    console.error(`task-close-check: cannot read ${file}, skipped`);
     continue;
   }
   const cols = findColumns(text);
   if (!cols) continue;
-  // id -> true when its row opts out of the audit reports. A later edit of the same id wins.
-  const done = new Map();
+  const isDone = (c) => plain(c[cols.state] ?? '').replace(/[^A-Za-z]/g, '').toLowerCase() === 'done';
+  // Ids whose row, as an edit wrote it, said done.
+  const candidates = new Set();
   for (const piece of pieces) {
     for (const line of wholeLines(text, piece).split(/\r?\n/)) {
       if (!line.includes('|')) continue;
       const c = cells(line);
       const id = taskId(c[cols.task] ?? '');
-      if (id && plain(c[cols.state] ?? '').replace(/[^A-Za-z]/g, '').toLowerCase() === 'done') {
-        done.set(id, cols.validator >= 0 && /audit:\s*n\/a/i.test(c[cols.validator] ?? ''));
-      }
+      if (id && isDone(c)) candidates.add(id);
     }
   }
-  for (const [id, exempt] of done) {
-    if (exempt) continue;
+  // id -> cells of all its current rows in the real table.
+  const current = new Map();
+  for (const c of cols.rows) {
+    const id = taskId(c[cols.task] ?? '');
+    if (id) current.set(id, [...(current.get(id) ?? []), c]);
+  }
+  for (const id of candidates) {
+    const rows = current.get(id) ?? [];
+    const doneRows = rows.filter(isDone);
+    if (!doneRows.length) continue;
+    if (rows.length > 1) console.error(`task-close-check: ${file}: task ${id} appears in ${rows.length} rows`);
+    counted.push(file);
+    if (cols.validator >= 0 && doneRows.every((c) => /audit:\s*n\/a/i.test(c[cols.validator] ?? ''))) continue;
     for (const kind of ['validator', 'codex']) {
       const report = `audits/${id}-${kind}.md`;
       if (!fs.existsSync(path.join(path.dirname(file), report))) gaps.push(`${file}: task ${id} is done but ${report} is missing`);
     }
   }
 }
-if (lastSave < lastEdit) gaps.push(`${lastEditFile}: no ${MEM_SAVE} call after the last STATUS.md edit`);
+// Use the file with the latest edit among those that have a counted task.
+const saveFile = counted.reduce((best, f) => (best === undefined || lastEditAt.get(f) > lastEditAt.get(best) ? f : best), undefined);
+if (saveFile !== undefined && lastSave < lastEditAt.get(saveFile)) gaps.push(`${saveFile}: no ${MEM_SAVE} call after the last STATUS.md edit`);
 
 if (gaps.length) {
   console.error([...gaps, 'Before stopping: write each missing audit report (or put `audit: n/a` in the row\'s Validator cell if no audit applies), save the task close with mem_save, then stop.'].join('\n'));
