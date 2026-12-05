@@ -1,0 +1,158 @@
+# Kaizen
+
+Kaizen is a working method for Claude Code: an always-on core (`CORE.md`), method docs loaded on demand (`method/`), skills, hooks and small tools. It installs nothing by itself: you copy the parts you want into your Claude Code configuration with the commands below.
+
+The repository has no LICENSE file yet (the license decision is pending).
+
+## Folders
+| Folder | What it holds |
+| --- | --- |
+| `CORE.md` | The always-on core. The last table says which method doc to read for what. |
+| `method/` | Method detail, read on demand. |
+| `skills/` | Skills, one folder each with a `SKILL.md`. |
+| `hooks/` | Claude Code hooks (memory check, watchdog auto-start, task-close check). See `hooks/README.md`. |
+| `tools/` | Helper tools the hooks use (memcheck, watchdog). |
+| `catalog/` | What is kept, replaced or excluded from the setup, and why. |
+| `templates/`, `evidence/`, `lessons/` | Templates, usage evidence and improvement-loop lessons. |
+| `checks/` | `node` scripts that validate the repository. |
+
+## Requirements
+- Claude Code (CLI or the desktop app).
+- Node 20 or newer (`node --version`).
+- Git Bash on Windows for the shell commands below.
+
+## Install on Windows (CLI)
+Pick a scope. User scope applies to every project (`~/.claude`). Project scope applies to one project (`<project>/.claude`). Run the blocks in order in one Git Bash window. They are safe to run again: a second run makes no new backups, does not add the core twice and replaces only the Kaizen skills and hooks.
+
+```bash
+KAIZEN_ROOT="<path of your Kaizen clone>"
+TARGET="$HOME/.claude"                  # user scope; for project scope: "<project>/.claude"
+STAMP=$(date +%Y%m%d-%H%M%S)
+mkdir -p "$TARGET"
+```
+
+### 1. Core
+The core is appended to `$TARGET/CLAUDE.md` between the lines `<!-- kaizen-core:start -->` and `<!-- kaizen-core:end -->`, with `KAIZEN_ROOT` filled in. An existing file is backed up first and never overwritten; the step is skipped when the start line is already there.
+
+```bash
+C="$TARGET/CLAUDE.md"; B="$C.bak-$STAMP"
+{ [ ! -f "$C" ] || grep -q "kaizen-core:start" "$C" || { [ ! -e "$B" ] && cp "$C" "$B"; }; } && node -e '
+const fs = require("fs"); const [root, file] = process.argv.slice(1);
+const old = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
+if (old.includes("<!-- kaizen-core:start -->")) { console.log("core already present, skipped"); process.exit(0); }
+const core = fs.readFileSync(root + "/CORE.md", "utf8").replace(/^KAIZEN_ROOT=[^\r\n]*/m, () => "KAIZEN_ROOT=" + root);
+const nl = core.includes("\r\n") ? "\r\n" : "\n";
+const sep = old === "" ? "" : (old.endsWith("\n") ? "" : nl) + nl;
+const body = core.endsWith("\n") ? core : core + nl;
+fs.writeFileSync(file, old + sep + "<!-- kaizen-core:start -->" + nl + body + "<!-- kaizen-core:end -->" + nl);
+console.log("core appended");' "$KAIZEN_ROOT" "$C"
+```
+
+A project-level `CLAUDE.md` may instead import the core with a line `@<path>/CORE.md`. When that path is outside the project folder, Claude Code loads it only after you approve it once in an interactive session in that project; headless `claude -p` runs skip it until then.
+
+### 2. Skills
+Each Kaizen skill folder is copied into `$TARGET/skills`. A skill folder of yours with the same name and different content is first moved into `$TARGET/skills.bak-$STAMP`.
+
+```bash
+mkdir -p "$TARGET/skills" && for s in "$KAIZEN_ROOT"/skills/*/; do
+  n=$(basename "$s"); d="$TARGET/skills/$n"
+  if [ -d "$d" ] && ! diff -rq "$s" "$d" > /dev/null; then
+    mkdir -p "$TARGET/skills.bak-$STAMP" && [ ! -e "$TARGET/skills.bak-$STAMP/$n" ] && mv "$d" "$TARGET/skills.bak-$STAMP/$n" || { echo "backup of $n failed, stopped"; break; }
+  fi
+  rm -rf "$d" && cp -r "$s" "$d" || { echo "copy of $n failed, stopped"; break; }
+done
+```
+
+### 3. Hooks
+The hooks import the tools by relative path, so `hooks/` and `tools/` are copied side by side into `$TARGET/kaizen`. `$TARGET/settings.json` is backed up (unless it already holds the Kaizen hooks) and the three hook entries of `hooks/settings.snippet.json` are merged in. Everything else in the file is kept; the file is rewritten as formatted JSON.
+
+```bash
+mkdir -p "$TARGET/kaizen" && cp -r "$KAIZEN_ROOT/hooks" "$KAIZEN_ROOT/tools" "$TARGET/kaizen/"
+S="$TARGET/settings.json"; B="$S.bak-$STAMP"
+{ [ ! -f "$S" ] || grep -q "kaizen/hooks/" "$S" || { [ ! -e "$B" ] && cp "$S" "$B"; }; } && node -e '
+const fs = require("fs"); const path = require("path"); const [root, target] = process.argv.slice(1);
+const home = path.resolve(target, "kaizen").replace(/\\/g, "/");
+const snippet = JSON.parse(fs.readFileSync(root + "/hooks/settings.snippet.json", "utf8").split("<KAIZEN_HOME>").join(home));
+const file = path.join(target, "settings.json");
+const settings = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : {};
+settings.hooks = settings.hooks || {};
+for (const [event, groups] of Object.entries(snippet.hooks)) {
+  const list = settings.hooks[event] = settings.hooks[event] || [];
+  for (const g of groups) {
+    const cmd = g.hooks[0].command;
+    if (!list.some((x) => (x.hooks || []).some((h) => h.command === cmd))) list.push(g);
+  }
+}
+fs.writeFileSync(file, JSON.stringify(settings, null, 2) + "\n");
+console.log("hooks merged into " + file);' "$KAIZEN_ROOT" "$TARGET"
+```
+
+If your settings run `gentle-ai review stop-hook`, remove those entries: the task-close check replaces them (see `hooks/README.md`).
+
+### 4. Start
+Start a new Claude Code session. After changing hooks, restart the session.
+
+## Install on Windows (desktop app)
+Documented, not walked through. The desktop app's Claude Code sessions read the same `~/.claude` folder: run the CLI steps with user scope, then start a new session in the app. Project scope works the same when the app session opens that project folder.
+
+## macOS
+Pending. The steps should be the same with the macOS paths, but they have not been walked through yet.
+
+## Verify
+The checks scan for private names listed in `checks/private-terms.local.txt` (one name per line). That file is kept out of git, so a fresh clone does not have it: create it, or set `KAIZEN_ALLOW_NO_PRIVATE_TERMS=1` to run only the generic scans.
+
+```bash
+cd "$KAIZEN_ROOT"
+KAIZEN_ALLOW_NO_PRIVATE_TERMS=1 node checks/check-core.mjs --strict
+KAIZEN_ALLOW_NO_PRIVATE_TERMS=1 node checks/check-method.mjs
+KAIZEN_ALLOW_NO_PRIVATE_TERMS=1 node checks/check-skills.mjs
+```
+
+Without the file and without the variable, each check prints `FAIL private-terms.local.txt missing or empty (set KAIZEN_ALLOW_NO_PRIVATE_TERMS=1 to run with generic patterns only)`. `checks/check-catalog.mjs` compares the catalog with the author's own setup, so on another machine it can fail where the setups differ.
+
+Then, from the folder where Kaizen should be active (the project folder for project scope):
+
+```bash
+MSYS_NO_PATHCONV=1 claude -p "/context"
+```
+
+`/context` lists the memory files (your `CLAUDE.md` with the core) and the skills. In Git Bash, `MSYS_NO_PATHCONV=1` stops `/context` from being turned into a Windows path. To see the hooks fire, add `--debug-file <log>` to a `claude -p` run that uses Bash or launches a subagent: the log has one `Hooks:` line per hook it runs.
+
+To test a project-scope install in isolation, run `claude -p` with `--setting-sources project` from a folder outside your home folder. Claude Code also reads `CLAUDE.md` files in parent folders, so a test folder under your home folder picks up `~/.claude/CLAUDE.md`.
+
+## Uninstall
+Use the same `KAIZEN_ROOT` and `TARGET` as the install. For `CLAUDE.md` and `settings.json`, the newest install backup is restored when one exists. Without a backup (the file did not exist before the install), the core block and the three Kaizen hook entries are removed and the rest is kept. Kaizen skill folders are removed (and `skills/` itself when it is left empty), your backed-up skills are put back, and `$TARGET/kaizen` is deleted.
+
+```bash
+node -e '
+const fs = require("fs"); const path = require("path"); const [root, t] = process.argv.slice(1);
+const newest = (f) => fs.readdirSync(t).filter((n) => n.startsWith(f + ".bak-")).sort().pop();
+const c = path.join(t, "CLAUDE.md"); let b = newest("CLAUDE.md");
+if (b) fs.copyFileSync(path.join(t, b), c);
+else if (fs.existsSync(c)) {
+  const s = fs.readFileSync(c, "utf8").replace(/(\r?\n)?<!-- kaizen-core:start -->[\s\S]*?<!-- kaizen-core:end -->\r?\n?/, "");
+  if (s.trim()) fs.writeFileSync(c, s); else fs.rmSync(c);
+}
+const sp = path.join(t, "settings.json"); b = newest("settings.json");
+if (b) fs.copyFileSync(path.join(t, b), sp);
+else if (fs.existsSync(sp)) {
+  const s = JSON.parse(fs.readFileSync(sp, "utf8"));
+  for (const [ev, gs] of Object.entries(s.hooks || {})) {
+    s.hooks[ev] = gs.map((g) => ({ ...g, hooks: (g.hooks || []).filter((h) => !/kaizen\/hooks\//.test(h.command || "")) })).filter((g) => g.hooks.length);
+    if (!s.hooks[ev].length) delete s.hooks[ev];
+  }
+  if (s.hooks && !Object.keys(s.hooks).length) delete s.hooks;
+  if (Object.keys(s).length) fs.writeFileSync(sp, JSON.stringify(s, null, 2) + "\n"); else fs.rmSync(sp);
+}
+for (const n of fs.readdirSync(path.join(root, "skills"))) fs.rmSync(path.join(t, "skills", n), { recursive: true, force: true });
+const sb = newest("skills");
+if (sb) for (const n of fs.readdirSync(path.join(t, sb))) fs.cpSync(path.join(t, sb, n), path.join(t, "skills", n), { recursive: true });
+const sd = path.join(t, "skills"); if (fs.existsSync(sd) && !fs.readdirSync(sd).length) fs.rmdirSync(sd);
+fs.rmSync(path.join(t, "kaizen"), { recursive: true, force: true });
+console.log("Kaizen removed from " + t);' "$KAIZEN_ROOT" "$TARGET"
+```
+
+The backups stay in place; delete them yourself once you are happy.
+
+## Known limits
+- Watchdog limits: see `hooks/README.md`, Known limits.
