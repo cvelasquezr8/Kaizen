@@ -18,6 +18,7 @@ Heavy work: test suites, builds, type checks, and every subagent launch.
 - Once the watchdog auto-start hook is installed it starts the watchdog on every background launch; the manual steps below remain the fallback. Run the watchdog tool as a background job: transcript, check every 5 minutes, stalled after 300 seconds. Add the task's output folders as extra paths so a long foreground run is not read as a stall.
 - Worker finished: stop the watchdog.
 - On STALLED: one status check first. If it advanced, relaunch only the watchdog. If not, cancel the worker and relaunch the task, telling it to resume from the files already written, with its own watchdog.
+- Known limits: a command that Claude Code moves to the background inside a subagent (after about 180 s) is outside the watchdog's view: the subagent is marked finished while the command still runs, so the watchdog exits silently. A subagent marked finished can write to its transcript again later; the watchdog has already exited by then and does not watch that later work.
 
 ## Quota
 - Two usage windows exist: the 5-hour quota and the weekly quota.

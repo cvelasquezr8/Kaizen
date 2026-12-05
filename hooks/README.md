@@ -13,4 +13,9 @@ Hooks for Claude Code, plain Node 20+ with no dependencies. They import the help
 3. Remove the two `gentle-ai review stop-hook` entries (the Stop one and the SessionStart one); `task-close-check` replaces them.
 4. Restart the agent.
 
+## Known limits
+The `watchdog-auto-start` hook watches a subagent transcript only while the subagent is running:
+- A command that Claude Code moves to the background inside a subagent (after about 180 s) is outside the watchdog's view: the subagent is marked finished while the command still runs, so the watchdog exits silently.
+- A subagent marked finished can write to its transcript again later; the watchdog has already exited by then and does not watch that later work.
+
 Each hook also has its own README. The helpers are described in `tools/memcheck/README.md` and `tools/watchdog/README.md`.
