@@ -111,7 +111,7 @@ for (const f of files) for (const n of Object.keys(DECISIONS[f])) if (count(f, n
 report(!extra.length && !mapMissing.length, `row set: ${extra.length} extra rows${extra.length ? " [" + extra.join(", ") + "]" : ""}, ${mapMissing.length} map names not exactly once${mapMissing.length ? " [" + mapMissing.join(", ") + "]" : ""}`);
 
 // 5 (a). each real hook command must be matched by a hooks.md table row (Name or How cell)
-const distinctive = ["rtk hook claude", "router.mjs", "review stop-hook", "telemetry runtime", "skill-registry refresh", "codegraph", "item-context"];
+const distinctive = ["rtk hook claude", "router.mjs", "review stop-hook", "telemetry runtime", "skill-registry refresh", "codegraph", "item-context", "memcheck-hook.mjs", "watchdog-auto-start.mjs", "task-close-check.mjs"];
 const cmds = [];
 for (const [ev, groups] of Object.entries(settings.hooks || {}))
   for (const g of groups) for (const h of g.hooks || []) cmds.push({ ev, cmd: h.command || "" });
