@@ -50,3 +50,11 @@ Read when: Why the method changed
 ### Step 8: install guide and portability check
 - **What:** Added `README.md` with a rerun-safe install (timestamped backups, marked core block, per-folder skills copy, merged hooks) and an uninstall that works with and without backups. Walked it through in an isolated project-scope install outside the home folder: the core loaded, the Kaizen skills were found, the three hooks fired, and startup with only Kaizen was about 30k tokens. The simplify skill's license now says its source is unverified.
 - **Why:** The method has to install on a clean machine from its own docs, and a second install or an uninstall must never lose the owner's settings.
+
+## 2026-12-07
+- **R18:** the generic part of the stricter workspace rules moved into the core and method docs. **Why:** a file can be slimmed only once its rules have a loaded home.
+- **Core install:** the core block went into the global `CLAUDE.md`; before that no session loaded it. **Why:** rules removed elsewhere must point to loaded text.
+- **R19, R20:** the workspace and global instructions dropped text the core already holds (about 79k to 72k and 53k to 51k startup tokens); managed blocks untouched; applied on owner approval with backups. **Why:** one rule in one place.
+- **R21:** the inherited-input-rules bullet was dropped after a blind re-probe showed no clear difference. **Why:** keep only what a probe shows helps.
+- **R22:** `go-testing` is offered only after a `*_test.go` or `go.mod` file is read; noted in the catalog. **Why:** say when a skill becomes available.
+- **R23:** the README core step refreshes an installed block on rerun and writes nothing when current (no-op on the user scope); two generic rules ported to the setup repo; the user-scope skill switch moved to R24. **Why:** the installed core is a copy.
