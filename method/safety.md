@@ -11,7 +11,10 @@ Core rule: see CORE.md, Never and Safety. This file adds only what CORE.md does 
 - Once the owner approves a Change or Item plan, the orchestrator makes local work-unit commits on the feature branch after both auditors pass. Push only on the owner's order. Without an approved plan, commit only when the owner asks.
 - Work unit: about 400 changed lines (additions plus deletions, generated files excluded), with its tests and docs. A unit that touches data, security, a public contract, concurrency or delivery gets its own commit.
 - Check `git diff --stat` before each commit; revert formatting noise.
+- Stage only the paths you changed; never `git add -A` blindly.
 - Delivery follows the strategy in the feature-document header. Default: one squash commit per repo on a separate delivery branch, plus a history bundle of the work commits, verified before any branch is deleted. Chained PRs only when the owner picks them.
+- History before deleting work branches or worktrees: the item folder gets `history/` with one `git bundle` per repo holding only the item's commits (`git bundle create history/<repo>.bundle <branches> ^<merge-base>`), a readable `HISTORY.md` (each commit with hash, date, author, full message and files, oldest first), a `README.md` with the restore command (`git fetch <bundle> 'refs/heads/*:refs/heads/*'`) and, when needed, uncommitted changes as a `.patch`. Test it first (`git bundle verify`, then fetch into temporary refs and compare each branch hash), commit it, and only then delete branches and worktrees, with the owner's OK.
+- Tests after delivery run on the target branch, not on the feature branches.
 - Push and pull request creation are the owner's order, never a default step.
 
 ## Worktrees

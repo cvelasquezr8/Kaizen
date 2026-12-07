@@ -9,6 +9,7 @@ Core rule: see CORE.md, Memory and brain. This file holds the detail.
 - Mirror the full feature document under its feature topic; split it (`tasks-1`, `tasks-2`) when too large.
 - A failed or slow memory call never blocks the reply: answer, retry later.
 - Archiving or moving files only frees space. Memory must already hold the content.
+- Before archiving a session, save its summary to memory: what it did, its outputs, its decisions and where it stopped.
 
 ## Brain first
 The brain is the project's markdown knowledge base. Query it before the code.

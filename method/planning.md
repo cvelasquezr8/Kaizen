@@ -5,13 +5,15 @@ Core rule: see CORE.md, Planning gate and Done means. Plan only after `method/di
 ## Feature document
 One file per Item, in the item folder: the folder that holds a work item's feature document, as the project decides. It stays outside the company repo's commits because it holds task ids. Mirror it in memory under `odd/<feature>/tasks`, refreshed at every task transition.
 Source of truth: its `## Tasks` table and its `## Final review` table. STATUS.md and AUDIT.md (skills `table-tasks`, `table-audit`) are views copied from them into the item folder. Update the document first, then the views.
+Everything about the item is written down in the item folder and in memory: changes, decisions, plans, tasks, tests, requests (messages to third parties, sent or drafted, and their replies), support scripts and tests. Nothing stays only in chat. At every task close, update the task row, the Log and the item's resume note, commit the item folder locally when it is versioned, and save memory.
+The item folder holds only the item's own information: never dependency folders, clones or worktrees of project repos. Project code lives in its own repo.
 Order, stable parts first:
 1. Header, 3 lines: goal; branch; delivery strategy and test runner. Delivery default: one squash commit per repo on a separate delivery branch plus a history bundle of the work commits. Chained PRs only when the owner picks them.
 2. `## Specs`: S1..Sn. Quote the owner's strings, errors, commands and examples verbatim, in the owner's language. Never summarize. Add nothing the owner did not ask for.
 3. `## Risks`: risks, pre-mortem answers (assume the plan failed; why?), rollback per risky task.
 4. `## Tasks`: the task table.
 5. `## Final review`: the audit table.
-6. `## Log`: last. L1 is the owner's request verbatim. Corrections are appended verbatim with their date, then decisions with the why, evidence and the next step.
+6. `## Log`: last. L1 is the owner's request verbatim. Corrections are appended verbatim with their date, then decisions with the why, evidence and the next step. Append entries as things happen, never from memory at the end.
 Workers read down to `## Log` and report which S# they covered. Auditors read through the Log.
 
 ## Task table
