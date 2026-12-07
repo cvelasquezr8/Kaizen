@@ -32,34 +32,34 @@ mkdir -p "$TARGET"
 ```
 
 ### 1. Core
-The core sits in `$TARGET/CLAUDE.md` between the lines `<!-- kaizen-core:start -->` and `<!-- kaizen-core:end -->`, with `KAIZEN_ROOT` filled in. On a rerun the text between those lines is replaced with the current `CORE.md`; everything outside them stays as it is. When that text is already current, nothing is written and the step prints `core up to date`. A file without the block gets it appended; a missing file is created. Before any write to an existing file a backup `CLAUDE.md.bak-$STAMP` is made and never overwritten.
+The core sits in `$TARGET/CLAUDE.md` between the lines `<!-- kaizen-core:start -->` and `<!-- kaizen-core:end -->`, with `KAIZEN_ROOT` filled in. A marker counts only when it is the whole line; the same text inside a longer line is plain text. With one start line followed by one end line, the text between them is replaced with the current `CORE.md`; everything outside them stays byte for byte, and the file keeps its line endings. With no marker lines the block is appended, in the line ending of the file (of `CORE.md` for an empty or missing file). Any other layout (two blocks, a lone marker, the end line first) prints `core markers must be one start line followed by one end line, stopped` and exits 1 without a write or a backup. When the text is already current, nothing is written and the step prints `core up to date`. A missing file is created. Before any write to an existing file a backup `CLAUDE.md.bak-$STAMP` is made and never overwritten. `node --test checks/install-core.test.mjs` runs this step in temporary folders.
 
 ```bash
 C="$TARGET/CLAUDE.md"
 node -e '
-const fs = require("fs"); const [root, file, stamp] = process.argv.slice(1);
+const fs = require("fs"); const [rootArg, file, stamp] = process.argv.slice(1);
+// Files are handled as latin1 text, which maps bytes 1:1, so bytes outside the block are never altered.
+const root = Buffer.from(rootArg, "utf8").toString("latin1");
 const S = "<!-- kaizen-core:start -->", E = "<!-- kaizen-core:end -->";
-const old = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
-const core = fs.readFileSync(root + "/CORE.md", "utf8").replace(/^KAIZEN_ROOT=[^\r\n]*/m, () => "KAIZEN_ROOT=" + root);
+const old = fs.existsSync(file) ? fs.readFileSync(file, "latin1") : "";
+const core = fs.readFileSync(rootArg + "/CORE.md", "latin1").replace(/^KAIZEN_ROOT=[^\r\n]*/m, () => "KAIZEN_ROOT=" + root);
 const save = (text) => {
   const bak = file + ".bak-" + stamp;
   if (fs.existsSync(file)) { if (fs.existsSync(bak)) { console.log("backup " + bak + " already exists, stopped"); process.exit(1); } fs.copyFileSync(file, bak); }
-  fs.writeFileSync(file, text);
+  fs.writeFileSync(file, Buffer.from(text, "latin1"));
 };
-const i = old.indexOf(S);
-if (i >= 0) {
-  const j = old.indexOf(E, i + S.length);
-  if (j < 0) { console.log("start line without end line, stopped"); process.exit(1); }
-  const nl = old.includes("\r\n") ? "\r\n" : "\n";
-  const body = core.replace(/\r\n/g, "\n").replace(/\n?$/, "\n").replace(/\n/g, nl);
-  const next = old.slice(0, i + S.length) + nl + body + old.slice(j);
-  if (next === old) { console.log("core up to date"); process.exit(0); }
-  save(next); console.log("core refreshed"); process.exit(0);
+const at = (m) => [...old.matchAll(new RegExp("(?<![^\\n])" + m + "(?=\\r?(?:\\n|$))", "g"))].map((x) => x.index);
+const [s, e] = [at(S), at(E)];
+const nl = (old === "" ? core : old).includes("\r\n") ? "\r\n" : "\n";
+const body = core.replace(/\r\n/g, "\n").replace(/\n?$/, "\n").replace(/\n/g, nl);
+if (s.length + e.length === 0) {
+  const sep = old === "" ? "" : (old.endsWith("\n") ? "" : nl) + nl;
+  save(old + sep + S + nl + body + E + nl); console.log("core appended"); process.exit(0);
 }
-const nl = core.includes("\r\n") ? "\r\n" : "\n";
-const sep = old === "" ? "" : (old.endsWith("\n") ? "" : nl) + nl;
-const body = core.endsWith("\n") ? core : core + nl;
-save(old + sep + S + nl + body + E + nl); console.log("core appended");' "$KAIZEN_ROOT" "$C" "$STAMP"
+if (s.length !== 1 || e.length !== 1 || e[0] < s[0]) { console.log("core markers must be one start line followed by one end line, stopped"); process.exit(1); }
+const next = old.slice(0, s[0] + S.length) + nl + body + old.slice(e[0]);
+if (next === old) { console.log("core up to date"); process.exit(0); }
+save(next); console.log("core refreshed");' "$KAIZEN_ROOT" "$C" "$STAMP"
 ```
 
 A project-level `CLAUDE.md` may instead import the core with a line `@<path>/CORE.md`. When that path is outside the project folder, Claude Code loads it only after you approve it once in an interactive session in that project; headless `claude -p` runs skip it until then.
@@ -120,6 +120,7 @@ cd "$KAIZEN_ROOT"
 KAIZEN_ALLOW_NO_PRIVATE_TERMS=1 node checks/check-core.mjs --strict
 KAIZEN_ALLOW_NO_PRIVATE_TERMS=1 node checks/check-method.mjs
 KAIZEN_ALLOW_NO_PRIVATE_TERMS=1 node checks/check-skills.mjs
+node --test checks/install-core.test.mjs
 ```
 
 Without the file and without the variable, each check prints `FAIL private-terms.local.txt missing or empty (set KAIZEN_ALLOW_NO_PRIVATE_TERMS=1 to run with generic patterns only)`. `checks/check-catalog.mjs` compares the catalog with the author's own setup, so on another machine it can fail where the setups differ.
