@@ -10,6 +10,7 @@ Core rule: see CORE.md, Memory and brain. This file holds the detail.
 - A failed or slow memory call never blocks the reply: answer, retry later.
 - Archiving or moving files only frees space. Memory must already hold the content.
 - Before archiving a session, save its summary to memory: what it did, its outputs, its decisions and where it stopped.
+- Never archive a session that still owns background servers in use.
 
 ## Brain first
 The brain is the project's markdown knowledge base. Query it before the code.

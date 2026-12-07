@@ -3,12 +3,13 @@ Read when: Writing a task table, validators, the plan judge rubric
 Core rule: see CORE.md, Planning gate and Done means. Plan only after `method/discovery.md` exits. Templates: `templates/tasks.md`, `templates/audit.md`. Skill: `writing-plans`.
 
 ## Feature document
-One file per Item, in the item folder: the folder that holds a work item's feature document, as the project decides. It stays outside the company repo's commits because it holds task ids. Mirror it in memory under `odd/<feature>/tasks`, refreshed at every task transition.
+One file per Item, in the item folder: the folder that holds a work item's feature document, as the project decides. It stays outside the company repo's commits because it holds task ids. Mirror it in memory under `odd/<feature>/tasks`, refreshed at every task transition and at session close.
 Source of truth: its `## Tasks` table and its `## Final review` table. STATUS.md and AUDIT.md (skills `table-tasks`, `table-audit`) are views copied from them into the item folder. Update the document first, then the views.
 Everything about the item is written down in the item folder and in memory: changes, decisions, plans, tasks, tests, requests (messages to third parties, sent or drafted, and their replies), support scripts and tests. Nothing stays only in chat. At every task close, update the task row, the Log and the item's resume note, commit the item folder locally when it is versioned, and save memory.
-The item folder holds only the item's own information: never dependency folders, clones or worktrees of project repos. Project code lives in its own repo.
+The notes repo that holds the item folders keeps only item information: never dependency folders, clones or worktrees of project repos, anywhere in it. Project code lives in its own repo.
+Evidence: every document, capture, email or file the owner gives for an item is saved in the item's evidence folder and registered in the same turn in an evidence table (file, what it is, date, task). Files that already live elsewhere in the item keep their path, because other notes cite them.
 Order, stable parts first:
-1. Header, 3 lines: goal; branch; delivery strategy and test runner. Delivery default: one squash commit per repo on a separate delivery branch plus a history bundle of the work commits. Chained PRs only when the owner picks them.
+1. Header, 3 lines: goal; the base branch of each repo (also recorded in the item README, Rules); delivery strategy and test runner. Delivery default: one squash commit per repo on a separate delivery branch plus a history bundle of the work commits. Chained PRs only when the owner picks them.
 2. `## Specs`: S1..Sn. Quote the owner's strings, errors, commands and examples verbatim, in the owner's language. Never summarize. Add nothing the owner did not ask for.
 3. `## Risks`: risks, pre-mortem answers (assume the plan failed; why?), rollback per risky task.
 4. `## Tasks`: the task table.
@@ -65,3 +66,6 @@ Created with every new task table (`templates/audit.md`), in the same change. Ro
 - New work is a new row (`new` in Detail) with its validator. An obsolete task is `dropped`.
 - A finding or verifier result alone never adds scope; the owner decides business scope.
 - Rerun the plan judge when rows are added or reopened.
+
+## Closing an item
+Only on the owner's order (CORE.md, Never). Write a final report in the item folder, detailed enough that another agent understands the whole item without opening anything else: goal; what was done and how it works; changes (repos, branches, commits, pull requests, files); decisions and why; tests and evidence; problems and how they were fixed; pending work; how to resume.

@@ -28,7 +28,7 @@ Heavy work: test suites, builds, type checks, and every subagent launch.
 - Stop at 90% of the 5-hour quota or 96% of the weekly quota, if work is not finished. Launch no more workers; ask running ones to stop at a safe point and report.
 
 ## Handoff
-Write one when the owner announces a session change, or when the context reaches about 60% of the window. A stop on the usage limits (see above) also needs one.
+Write one when the owner announces a session change, or when the context reaches about 60% of the window, capped at 600k tokens. A stop on the usage limits (see above) also needs one.
 - File content: goal, current state, decisions and rules agreed, tasks done, in progress and pending (each with its exact resume point), blockers, next steps, key paths.
 - Save the same summary to memory. Point the item's resume note at the file.
 - Do not leave a worker half-way: wait for it to close or record it.

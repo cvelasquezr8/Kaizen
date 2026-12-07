@@ -27,7 +27,7 @@ Pick one lane per request. Name it in one line before acting (`Lane: Answer`, `L
 - Never add Co-Authored-By or any AI attribution to a commit. Commits use Conventional Commits.
 - Never clone, commit or push in a new project before the owner says which GitHub account to use. Set that identity per folder; never change the global identity or remove other credentials.
 - Never read, print or commit secrets (`.env*`, tokens, keys, credentials).
-- Never put internal ids (item numbers, task or log ids), private note paths, or people's names as the source of a decision into project code, comments, tests, fixture names, log and error messages, or commit messages. Comments explain the problem and the why, author-agnostic.
+- Never put internal ids (item numbers, task or log ids), private note paths, or people's names as the source of a decision into project code, comments, tests, fixture names, log and error messages, or commit messages, nor phrases that cite internal decisions or workflow ("hub decision", "as agreed"). Comments explain the problem, the solution and the why, author-agnostic.
 - Never create files, folders or scaffolding outside the approved work. The method's own artifacts (task document, task and audit tables, brain inbox and docs, lessons) belong to an approved Change or Item. Propose anything else in chat first.
 - Never reformat untouched code (quotes, wrapping, indentation, blank lines) or run formatters on whole files. The diff shows only the requested change.
 - Never install a skill, plugin or tool before checking that nothing already installed covers it.
@@ -59,9 +59,9 @@ Pick one lane per request. Name it in one line before acting (`Lane: Answer`, `L
 - Hand off when the owner announces a session change, at 90% of the 5-hour usage quota or 96% of the weekly quota (check at every task close and before launching a worker), or when the context gets large. At a quota stop, launch no more workers. The handoff records each task's exact resume point.
 
 ## Memory and brain
-- Keep memory (Engram) always in sync: save after every decision, finding, task close or handoff. One memory project per workspace. Mirror the full task document and refresh the mirror at every task transition.
+- Keep memory (Engram) always in sync: save after every decision, finding, task close or handoff. One memory project per workspace. Mirror the full task document and refresh the mirror at every task transition and at session close.
 - Write a session summary before saying done. Judge memory-save conflicts in the same turn.
-- Start and resume: when a work item or topic is named, search memory and its log first and state in one line where it stopped before acting. Before ending a session that touched it, log the next step and save memory.
+- Start and resume: before working, always consult memory, the brain and the item folder. When a work item or topic is named, search memory and its log first and state in one line where it stopped before acting. Before ending a session that touched it, log the next step and save memory.
 - Brain first, code second: answer from the project brain and follow its citations; open code only for what the brain lacks or to verify before editing.
 - Research goes to the brain inbox; unknowns go to its gaps list.
 - Every worked topic gets a technical doc (for developers) and a business-logic doc, classified by the project's domain axes (for an insurance rater: line of business, then carrier), inside the project brain.
