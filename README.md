@@ -22,7 +22,7 @@ The repository has no LICENSE file yet (the license decision is pending).
 - Git Bash on Windows for the shell commands below.
 
 ## Install on Windows (CLI)
-Pick a scope. User scope applies to every project (`~/.claude`). Project scope applies to one project (`<project>/.claude`). Run the blocks in order in one Git Bash window. They are safe to run again: a second run makes no new backups, does not add the core twice and replaces only the Kaizen skills and hooks.
+Pick a scope. User scope applies to every project (`~/.claude`). Project scope applies to one project (`<project>/.claude`). Run the blocks in order in one Git Bash window. They are safe to run again: a second run makes no new backups when nothing changed, does not add the core twice and replaces only the Kaizen core block, skills and hooks.
 
 ```bash
 KAIZEN_ROOT="<path of your Kaizen clone>"
@@ -32,20 +32,34 @@ mkdir -p "$TARGET"
 ```
 
 ### 1. Core
-The core is appended to `$TARGET/CLAUDE.md` between the lines `<!-- kaizen-core:start -->` and `<!-- kaizen-core:end -->`, with `KAIZEN_ROOT` filled in. An existing file is backed up first and never overwritten; the step is skipped when the start line is already there.
+The core sits in `$TARGET/CLAUDE.md` between the lines `<!-- kaizen-core:start -->` and `<!-- kaizen-core:end -->`, with `KAIZEN_ROOT` filled in. On a rerun the text between those lines is replaced with the current `CORE.md`; everything outside them stays as it is. When that text is already current, nothing is written and the step prints `core up to date`. A file without the block gets it appended; a missing file is created. Before any write to an existing file a backup `CLAUDE.md.bak-$STAMP` is made and never overwritten.
 
 ```bash
-C="$TARGET/CLAUDE.md"; B="$C.bak-$STAMP"
-{ [ ! -f "$C" ] || grep -q "kaizen-core:start" "$C" || { [ ! -e "$B" ] && cp "$C" "$B"; }; } && node -e '
-const fs = require("fs"); const [root, file] = process.argv.slice(1);
+C="$TARGET/CLAUDE.md"
+node -e '
+const fs = require("fs"); const [root, file, stamp] = process.argv.slice(1);
+const S = "<!-- kaizen-core:start -->", E = "<!-- kaizen-core:end -->";
 const old = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
-if (old.includes("<!-- kaizen-core:start -->")) { console.log("core already present, skipped"); process.exit(0); }
 const core = fs.readFileSync(root + "/CORE.md", "utf8").replace(/^KAIZEN_ROOT=[^\r\n]*/m, () => "KAIZEN_ROOT=" + root);
+const save = (text) => {
+  const bak = file + ".bak-" + stamp;
+  if (fs.existsSync(file)) { if (fs.existsSync(bak)) { console.log("backup " + bak + " already exists, stopped"); process.exit(1); } fs.copyFileSync(file, bak); }
+  fs.writeFileSync(file, text);
+};
+const i = old.indexOf(S);
+if (i >= 0) {
+  const j = old.indexOf(E, i + S.length);
+  if (j < 0) { console.log("start line without end line, stopped"); process.exit(1); }
+  const nl = old.includes("\r\n") ? "\r\n" : "\n";
+  const body = core.replace(/\r\n/g, "\n").replace(/\n?$/, "\n").replace(/\n/g, nl);
+  const next = old.slice(0, i + S.length) + nl + body + old.slice(j);
+  if (next === old) { console.log("core up to date"); process.exit(0); }
+  save(next); console.log("core refreshed"); process.exit(0);
+}
 const nl = core.includes("\r\n") ? "\r\n" : "\n";
 const sep = old === "" ? "" : (old.endsWith("\n") ? "" : nl) + nl;
 const body = core.endsWith("\n") ? core : core + nl;
-fs.writeFileSync(file, old + sep + "<!-- kaizen-core:start -->" + nl + body + "<!-- kaizen-core:end -->" + nl);
-console.log("core appended");' "$KAIZEN_ROOT" "$C"
+save(old + sep + S + nl + body + E + nl); console.log("core appended");' "$KAIZEN_ROOT" "$C" "$STAMP"
 ```
 
 A project-level `CLAUDE.md` may instead import the core with a line `@<path>/CORE.md`. When that path is outside the project folder, Claude Code loads it only after you approve it once in an interactive session in that project; headless `claude -p` runs skip it until then.
