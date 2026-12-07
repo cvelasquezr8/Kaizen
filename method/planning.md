@@ -1,5 +1,5 @@
 # Planning
-Read when: Writing a task table, validators, the plan judge rubric
+Read when: Writing a task table, validators, the plan judge rubric, receiving owner evidence, closing an item, notes-repo hygiene
 Core rule: see CORE.md, Planning gate and Done means. Plan only after `method/discovery.md` exits. Templates: `templates/tasks.md`, `templates/audit.md`. Skill: `writing-plans`.
 
 ## Feature document

@@ -3,7 +3,7 @@ Read when: Free-RAM checks, watchdog, quota, handoff, Windows and macOS
 Core rule: see CORE.md, Safety. This file holds the detail.
 
 ## Memory checks
-Heavy work: test suites, builds, type checks, and every subagent launch.
+Heavy work: test suites, builds, type checks, browser QA runners, and every subagent launch.
 1. Run the memcheck tool first (`--need <GB>`; default 6, enough for one large test run plus margin). See `catalog/tools.md`. Once the memcheck hook is installed it does this automatically before every subagent launch and heavy command; the manual steps below remain the fallback.
 2. OK: go on.
 3. Low: if it lists orphans (node, test, build processes whose parent died), run it again with `--kill-orphans`. No question needed.

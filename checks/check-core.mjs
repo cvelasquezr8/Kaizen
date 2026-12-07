@@ -106,7 +106,7 @@ for (const b of noNegation) console.log(`  no negative word: ${b.slice(0, 70)}`)
 const canonical = [
   ["Unsure which lane fits", "`method/lanes.md`"],
   ["Starting an Item, research, claim tags, gaps, teach-back", "`method/discovery.md`"],
-  ["Writing a task table, validators, the plan judge rubric", "`method/planning.md`"],
+  ["Writing a task table, validators, the plan judge rubric, receiving owner evidence, closing an item, notes-repo hygiene", "`method/planning.md`"],
   ["Briefing a worker, roles and models, TDD, code details (lint, CRLF exceptions, comments)", "`method/execution.md`"],
   ["Closing a task, auditors, hidden judge, scoring", "`method/judges.md`"],
   ["An owner correction, a CONFIRMED finding, improving the method", "`method/improve-loop.md`"],
