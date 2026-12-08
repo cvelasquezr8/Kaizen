@@ -1,0 +1,18 @@
+# judge-tripwire
+SubagentStop hook, advisory (`// class: advisory` header: `onFailure` does not apply to SubagentStop, so the hook cannot block anything). After a subagent that is not an auditor finishes, it checks what the agent saw and produced for traces of the judge store, and writes the run verdict that `tools/judge score` needs.
+
+- Skipped: the auditor roles `validator`, `finding-verifier`, `review-validator` (they read answer keys on purpose). Every other role, listed or not, is checked.
+- Input: `agent_id`, `agent_type`, `agent_transcript_path`, `cwd`, `session_id` from the hook. The `agent_id` must be letters, digits, `_` and `-`; anything else writes nothing.
+- Order: (1) delete `~/.kaizen/runs/<agent_id>.json`, so a resumed agent never keeps an earlier verdict; (2) hash the transcript; (3) write `git diff HEAD --no-ext-diff` of the cwd to a scratch file, then append the content of every untracked file (`git ls-files --others --exclude-standard`; ignored files are not read); (4) run `tools/judge/tripwire.mjs` on the transcript, the diff and the brief; (5) hash the transcript again; (6) write the verdict.
+- Verdict file: `{"verdict": "clean" | "contaminated" | "could-not-check", "digest": "<sha256 of the checked transcript>", "time": "<ISO time>"}`, written to a temp file and renamed into place. `could-not-check` covers a missing transcript, untracked files over the caps, a missing or non-git cwd, a missing brief file and a damaged `judge.json`.
+- No file is written when the check itself fails: the tripwire crashes (an exit code without its own verdict word on stdout counts as a crash), the tripwire or `git diff` goes over the time budget, or the transcript changed while it was checked. `judge score` refuses a run without a verdict file, so a failure here never leaves a scorable run.
+- Log: `~/.kaizen/runs/tripwire.jsonl`, one line per run: time, session, agent, role, verdict (or `no-verdict`) and the tripwire's one-line reason (input and kind, for example `contaminated: diff: marker`). Never the transcript, a token or the store path.
+- Exit: always 0; a problem is one line on stderr.
+- Transcript and brief: the transcript is the main source, because it holds the prompt the agent received and the content of every file it read. `KAIZEN_TRIPWIRE_BRIEF` is optional: set it to a brief file path in the environment of the Claude Code process to have that file checked too.
+- Other environment: `KAIZEN_JUDGE_HOME` replaces `~/.kaizen`; `KAIZEN_TRIPWIRE_TIMEOUT_MS` (default 20000) bounds the `git diff` and the tripwire, each, so register the hook with a timeout of at least 60 seconds; `KAIZEN_TRIPWIRE_SCRIPT` replaces the tripwire script (tests only).
+- Untracked files: at most 200 files and 1 MB each. Over a cap (or an unreadable file) the run is `could-not-check` (`too many untracked files`), never a silent pass. Not checked: files that are git-ignored.
+
+## tripwire.mjs
+`node tools/judge/tripwire.mjs --transcript <file> [--diff <file>] [--paths <file>,<file>...]` exits `1` when a marker token (any ever put), the store folder name or `.kaizen/judge` (any slash, any case) appears in an input, `0` when none does, `3` when an input is missing or unreadable, an option is unknown or `judge.json` is damaged. A hit outranks a missing input. It prints one line starting with `clean`, `contaminated` or `could-not-check`, naming the input and the kind, never a token or a path.
+
+Test: `node --test tools/judge/tripwire.test.mjs hooks/judge-tripwire/judge-tripwire.test.mjs` (scratch folders only; never touches `~/.kaizen`). Register it with a SubagentStop entry in `settings.json`.

@@ -1,0 +1,225 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const hook = fileURLToPath(new URL('./judge-tripwire.mjs', import.meta.url));
+const judgeTool = fileURLToPath(new URL('../../tools/judge/judge.mjs', import.meta.url));
+const sha = (f) => crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex');
+
+// A judge home with one stored key, a git repo as the agent's cwd and a transcript, all in one scratch folder.
+function setup(t, extraEnv = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-judge-hook-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const home = path.join(dir, 'kz');
+  const env = { ...process.env, KAIZEN_JUDGE_HOME: home, HOME: dir, USERPROFILE: dir, ...extraEnv };
+  const write = (name, text) => { const f = path.join(dir, name); fs.writeFileSync(f, text); return f; };
+  const judge = (...args) => spawnSync(process.execPath, [judgeTool, ...args], { encoding: 'utf8', env });
+  judge('init');
+  judge('put', 'feat-x', 'T1', write('key.md', 'expected: 42\n'));
+  const root = JSON.parse(fs.readFileSync(path.join(home, 'judge.json'), 'utf8')).root;
+  const token = /KZMK-[0-9a-f]{32}/.exec(fs.readFileSync(path.join(root, 'feat-x', 'T1.md'), 'utf8'))[0];
+
+  const repo = path.join(dir, 'repo');
+  fs.mkdirSync(repo);
+  const git = (...args) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd: repo, encoding: 'utf8' });
+  git('init', '-q');
+  fs.writeFileSync(path.join(repo, 'a.txt'), 'one\n');
+  git('add', '.');
+  git('commit', '-q', '-m', 'init');
+  const transcript = write('agent.jsonl', '{"type":"assistant","text":"all fine"}\n');
+
+  const input = (over = {}) => ({ hook_event_name: 'SubagentStop', session_id: 's1', cwd: repo, agent_id: 'a1', agent_type: 'worker', agent_transcript_path: transcript, ...over });
+  const run = (inp = input(), env2 = {}) => spawnSync(process.execPath, [hook], { input: typeof inp === 'string' ? inp : JSON.stringify(inp), encoding: 'utf8', env: { ...env, ...env2 } });
+  const verdictFile = (id = 'a1') => path.join(home, 'runs', `${id}.json`);
+  const verdict = (id) => JSON.parse(fs.readFileSync(verdictFile(id), 'utf8'));
+  const score = (id = 'a1') => judge('score', 'feat-x', 'T1', '--run', id, '--transcript', transcript);
+  const logLines = () => fs.readFileSync(path.join(home, 'runs', 'tripwire.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  return { dir, home, repo, token, transcript, input, run, write, verdictFile, verdict, score, logLines, scores: path.join(home, 'scores', 'feat-x.md') };
+}
+// A stand-in for tripwire.mjs (tests only, through KAIZEN_TRIPWIRE_SCRIPT).
+const stub = (s, name, body) => ({ KAIZEN_TRIPWIRE_SCRIPT: s.write(name, body) });
+
+test('a clean run writes a clean verdict bound to the transcript digest, logs it, and scoring then works', (t) => {
+  const s = setup(t);
+  const r = s.run();
+  assert.equal(r.status, 0, r.stderr);
+  const v = s.verdict('a1');
+  assert.equal(v.verdict, 'clean');
+  assert.equal(v.digest, sha(s.transcript));
+  assert.ok(!Number.isNaN(Date.parse(v.time)));
+  const [line] = s.logLines();
+  assert.equal(line.verdict, 'clean');
+  assert.equal(line.agent, 'a1');
+  assert.equal(line.role, 'worker');
+  assert.equal(line.session, 's1');
+  assert.equal(s.score().status, 0);
+});
+
+test('a marker token in the transcript, in the git diff or in the brief makes the run contaminated and unscorable', (t) => {
+  const inTranscript = setup(t);
+  fs.appendFileSync(inTranscript.transcript, `{"text":"${inTranscript.token}"}\n`);
+  assert.equal(inTranscript.run().status, 0);
+  assert.equal(inTranscript.verdict('a1').verdict, 'contaminated');
+  assert.equal(inTranscript.score().status, 1);
+
+  const inDiff = setup(t);
+  fs.appendFileSync(path.join(inDiff.repo, 'a.txt'), `leaked ${inDiff.token}\n`);
+  inDiff.run();
+  assert.equal(inDiff.verdict('a1').verdict, 'contaminated');
+
+  const inBrief = setup(t);
+  const brief = inBrief.write('brief.md', `see ${inBrief.token}\n`);
+  inBrief.run(inBrief.input(), { KAIZEN_TRIPWIRE_BRIEF: brief });
+  assert.equal(inBrief.verdict('a1').verdict, 'contaminated');
+});
+
+test('a brief that is given but missing, a missing transcript, a missing cwd and a non-repo cwd are could-not-check', (t) => {
+  const s = setup(t);
+  s.run(s.input(), { KAIZEN_TRIPWIRE_BRIEF: path.join(s.dir, 'no-brief.md') });
+  assert.equal(s.verdict('a1').verdict, 'could-not-check');
+  s.run(s.input({ agent_id: 'a2', agent_transcript_path: path.join(s.dir, 'gone.jsonl') }));
+  assert.equal(s.verdict('a2').verdict, 'could-not-check');
+  s.run(s.input({ agent_id: 'a3', cwd: undefined }));
+  assert.equal(s.verdict('a3').verdict, 'could-not-check');
+  s.run(s.input({ agent_id: 'a4', cwd: s.dir }));
+  assert.equal(s.verdict('a4').verdict, 'could-not-check');
+  assert.equal(s.score('a2').status, 1);
+});
+
+test('auditor roles are skipped: no verdict, no log', (t) => {
+  const s = setup(t);
+  for (const role of ['validator', 'finding-verifier', 'review-validator']) {
+    const r = s.run(s.input({ agent_type: role, agent_id: `x-${role}` }));
+    assert.equal(r.status, 0);
+    assert.ok(!fs.existsSync(s.verdictFile(`x-${role}`)), role);
+  }
+  assert.ok(!fs.existsSync(path.join(s.home, 'runs')), 'no runs folder for auditors only');
+  // Any other role, listed or not, is checked.
+  for (const role of ['worker', 'general-purpose', 'Explore', 'something-new']) s.run(s.input({ agent_type: role, agent_id: `y-${role}` }));
+  assert.equal(s.verdict('y-something-new').verdict, 'clean');
+});
+
+test('a crashing tripwire leaves no verdict file and scoring refuses', (t) => {
+  const s = setup(t);
+  const env = stub(s, 'crash.mjs', 'throw new Error("boom");\n');
+  const r = s.run(s.input(), env);
+  assert.equal(r.status, 0, 'an advisory hook never fails the stop');
+  assert.ok(!fs.existsSync(s.verdictFile()));
+  assert.match(r.stderr, /tripwire/);
+  assert.equal(s.logLines()[0].verdict, 'no-verdict');
+  assert.equal(s.score().status, 1);
+  assert.ok(!fs.existsSync(s.scores));
+});
+
+test('a timed-out tripwire leaves no verdict file and scoring refuses', (t) => {
+  const s = setup(t);
+  const env = { ...stub(s, 'hang.mjs', 'setTimeout(() => {}, 60000);\n'), KAIZEN_TRIPWIRE_TIMEOUT_MS: '400' };
+  const started = Date.now();
+  const r = s.run(s.input(), env);
+  assert.ok(Date.now() - started < 15000, 'the hook must give up at its budget');
+  assert.equal(r.status, 0);
+  assert.ok(!fs.existsSync(s.verdictFile()));
+  assert.equal(s.score().status, 1);
+});
+
+test('a clean run, then the same agent resumed and the tripwire crashing: scoring refuses', (t) => {
+  const s = setup(t);
+  s.run();
+  assert.equal(s.verdict('a1').verdict, 'clean');
+  fs.appendFileSync(s.transcript, '{"type":"assistant","text":"resumed work"}\n');
+  s.run(s.input(), stub(s, 'crash.mjs', 'process.exit(7);\n'));
+  assert.ok(!fs.existsSync(s.verdictFile()), 'the earlier verdict must be deleted before checking');
+  assert.equal(s.score().status, 1);
+  // Checked again after the resume, the run is scorable once more.
+  s.run();
+  assert.equal(s.score().status, 0);
+});
+
+test('a clean verdict with a transcript changed afterwards is refused by the scorer', (t) => {
+  const s = setup(t);
+  s.run();
+  fs.appendFileSync(s.transcript, 'changed later\n');
+  assert.equal(s.score().status, 1);
+});
+
+test('a transcript that changes while the tripwire runs gets no verdict', (t) => {
+  const s = setup(t);
+  const env = stub(s, 'growing.mjs', `import fs from 'node:fs';\nfs.appendFileSync(process.argv[3], 'late line\\n');\nconsole.log('clean');\n`);
+  s.run(s.input(), env);
+  assert.ok(!fs.existsSync(s.verdictFile()));
+});
+
+test('the verdict is written atomically: no temp files are left behind', (t) => {
+  const s = setup(t);
+  s.run();
+  s.run(s.input({ agent_id: 'a2' }));
+  assert.deepEqual(fs.readdirSync(path.join(s.home, 'runs')).sort(), ['a1.json', 'a2.json', 'tripwire.jsonl']);
+});
+
+test('an agent id that is not a safe file name, and bad input, write nothing and exit 0', (t) => {
+  const s = setup(t);
+  for (const id of ['../evil', 'a/b', 'a\\b', '', '.', 'x.json', undefined]) {
+    const r = s.run(s.input({ agent_id: id }));
+    assert.equal(r.status, 0, String(id));
+  }
+  for (const bad of ['', 'not json', '[]', 'null']) assert.equal(s.run(bad).status, 0, bad);
+  assert.ok(!fs.existsSync(path.join(s.home, 'runs')) || fs.readdirSync(path.join(s.home, 'runs')).length === 0);
+  assert.ok(!fs.existsSync(path.join(s.home, 'evil.json')));
+});
+
+test('a damaged judge.json is could-not-check, never clean', (t) => {
+  const s = setup(t);
+  fs.writeFileSync(path.join(s.home, 'judge.json'), '{not json');
+  s.run();
+  assert.equal(s.verdict('a1').verdict, 'could-not-check');
+});
+
+test('the log line holds no token, path or transcript text', (t) => {
+  const s = setup(t);
+  fs.appendFileSync(s.transcript, `{"text":"${s.token} ${path.join(s.home, 'judge')}"}\n`);
+  s.run();
+  const raw = fs.readFileSync(path.join(s.home, 'runs', 'tripwire.jsonl'), 'utf8');
+  assert.ok(!raw.includes(s.token) && !raw.includes(path.basename(path.join(s.home, 'judge'))) && !raw.includes(s.dir), raw);
+  assert.match(raw, /contaminated: transcript: marker/);
+});
+
+test('a marker in a new untracked file makes the run contaminated; a clean one does not', (t) => {
+  const dirty = setup(t);
+  fs.writeFileSync(path.join(dirty.repo, 'new.txt'), `copied ${dirty.token}\n`);
+  dirty.run();
+  assert.equal(dirty.verdict('a1').verdict, 'contaminated');
+  assert.equal(dirty.score().status, 1);
+
+  const sub = setup(t);
+  fs.mkdirSync(path.join(sub.repo, 'deep'));
+  fs.writeFileSync(path.join(sub.repo, 'deep', 'new.txt'), 'harmless\n');
+  fs.writeFileSync(path.join(sub.repo, '.gitignore'), 'ignored.txt\n');
+  fs.writeFileSync(path.join(sub.repo, 'ignored.txt'), `${sub.token}\n`);
+  sub.run();
+  assert.equal(sub.verdict('a1').verdict, 'clean', 'untracked files are scanned, ignored ones are not');
+});
+
+test('more than 200 untracked files, or one over 1 MB, is could-not-check, never a pass', (t) => {
+  const many = setup(t);
+  for (let i = 0; i < 201; i++) fs.writeFileSync(path.join(many.repo, `f${i}.txt`), 'x');
+  many.run();
+  assert.equal(many.verdict('a1').verdict, 'could-not-check');
+  assert.match(many.verdict('a1').verdict === 'could-not-check' ? many.logLines()[0].reason : '', /too many untracked files/);
+  assert.equal(many.score().status, 1);
+
+  const big = setup(t);
+  fs.writeFileSync(path.join(big.repo, 'big.bin'), Buffer.alloc(1024 * 1024 + 1));
+  big.run();
+  assert.equal(big.verdict('a1').verdict, 'could-not-check');
+
+  const edge = setup(t);
+  for (let i = 0; i < 200; i++) fs.writeFileSync(path.join(edge.repo, `f${i}.txt`), 'x');
+  fs.writeFileSync(path.join(edge.repo, 'f0.txt'), Buffer.alloc(1024 * 1024));
+  edge.run();
+  assert.equal(edge.verdict('a1').verdict, 'clean', 'exactly 200 files and exactly 1 MB are within the cap');
+});

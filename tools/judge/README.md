@@ -15,5 +15,6 @@ node tools/judge/judge.mjs rotate
 - `rotate` renames the store folder to a new random root and updates `judge.json`; keys and `markers.txt` move with it, the old root is gone. A failed update puts the folder back.
 - Names (item, task) allow letters, digits, `.`, `_`, `-` and spaces; they refuse `/`, `\`, `:`, `..`, a trailing dot or space and Windows reserved names (`con`, `nul`, `com1`...). An agent id allows letters, digits, `_`, `-`.
 - Exit: `0` ok, `1` refused or a read/write error, `2` usage error or an invalid name.
+- `tripwire.mjs --transcript <file> [--diff <file>] [--paths <file>,...]` looks for a marker token, the store folder name or `.kaizen/judge` in those files: exit `1` contaminated, `0` clean, `3` could not check. The SubagentStop hook `hooks/judge-tripwire` runs it and writes the run verdict file that `score` reads; see its README.
 
-Test: `node --test tools/judge/judge.test.mjs` (scratch folders only; never touches `~/.kaizen`).
+Test: `node --test tools/judge/judge.test.mjs tools/judge/tripwire.test.mjs` (scratch folders only; never touches `~/.kaizen`).
