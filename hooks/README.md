@@ -3,7 +3,7 @@ Hooks for Claude Code, plain Node 20+ with no dependencies. They import the help
 
 | Hook | Event | Matcher | What it does | How to test |
 | --- | --- | --- | --- | --- |
-| `memcheck-hook` | PreToolUse | `Agent\|Task\|Bash` | Denies a subagent launch or heavy Bash command (tests, builds) when free memory is below the need (default 6 GB), after cleaning orphan processes. Silent otherwise. | `node --test hooks/memcheck-hook/memcheck-hook.test.mjs` |
+| `memcheck-hook` | PreToolUse | `Agent\|Task\|Bash` | Denies a subagent launch or heavy Bash command (tests, builds) when free memory is below the need (default 6 GB); the deny reason lists orphan candidates (name, PID, MB) and the hook never kills. Silent otherwise. | `node --test hooks/memcheck-hook/memcheck-hook.test.mjs` |
 | `watchdog-auto-start` | PostToolUse | `Agent\|Task` | Watches each background subagent's transcript; wakes the model only when it stalls (300 s without a write). | `node --test hooks/watchdog-auto-start/watchdog-auto-start.test.mjs` |
 | `task-close-check` | Stop | none | Reports a `done` task row without its two audit reports, or no `mem_save` after the last `STATUS.md` edit. Silent when nothing is missing. | `node --test hooks/task-close-check/task-close-check.test.mjs` |
 | `judge-tripwire` | SubagentStop | none | After a non-auditor subagent finishes, checks its transcript, git diff and untracked files for judge-store traces and writes the run verdict `~/.kaizen/runs/<agent_id>.json` that `tools/judge score` requires. Advisory; never blocks. | `node --test tools/judge/tripwire.test.mjs hooks/judge-tripwire/judge-tripwire.test.mjs` |

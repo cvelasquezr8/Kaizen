@@ -1,21 +1,26 @@
 #!/usr/bin/env node
 // Memory gate before heavy work. Running two large test suites plus several subagents at once can exhaust the
-// machine and kill the agent session, so check free memory first and clean up leftovers if it is low.
+// machine and kill the agent session, so check free memory first and list the leftovers that could be cleaned up.
 //
-// Usage: node memcheck.mjs [--need <GB>] [--kill-orphans]
-//   --need <GB>      memory the next heavy task needs (default 6: one test run with a 4 GB heap plus margin).
-//   --kill-orphans   kill the orphan candidates and measure again.
-// Exit: 0 OK (free >= need), 2 LOW (free < need, also after cleanup), 1 error (including a measurement error:
-// a timed-out command or an implausible reading).
+// Usage: node memcheck.mjs [--need <GB>] [--kill <pid>,<pid>]
+//   --need <GB>        memory the next heavy task needs (default 6: one test run with a 4 GB heap plus margin).
+//   --kill <pids>      kill the listed orphans and nothing else (see below); it does not measure memory.
+// Exit: 0 OK (free >= need; with --kill, every PID killed), 2 LOW (free < need), 1 error (including a measurement
+// error: a timed-out command or an implausible reading, and a --kill that refused any PID).
 // Windows measures free commit (the limit that ran out in a crash), not free RAM. macOS has no commit limit, so it
 // measures available RAM (free + inactive + speculative + purgeable pages).
 // Orphan candidate = a node, jest, tsc, npm or npx process whose parent no longer exists (left behind by a crashed
-// session or a killed worker). Nothing else is ever killed: other heavy processes are only listed.
-// KAIZEN_MEMCHECK_DRY=1 lists orphans but never kills (used by tests).
+// session or a killed worker). Kaizen did not start those processes, so it cannot know whose they are: a listing never
+// kills. Every listing is saved (pid, name, start time; never a command line) in <guard home>/state/memcheck-listing.json,
+// and --kill kills a PID only when it is in the last listing and, read again right now, it still has a dead parent, the
+// same name and the same start time. A reused PID (new start time) or a process with a live parent is never killed. One
+// process per PID: no process tree, no kill by image name.
+// KAIZEN_MEMCHECK_DRY=1: --kill says what it would kill but never kills (used by tests).
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { guardHome } from '../../hooks/lib/guard-core.mjs';
 
 const GB = 1024 ** 3;
 // Every measurement or kill command gets at most this long, and never more than the caller's total budget.
@@ -34,20 +39,30 @@ export function runMeasure(cmd, args, timeout = MEASURE_TIMEOUT_MS, deadline = I
   }
 }
 
-// Pure: turns the PowerShell JSON into a snapshot. validateSnapshot checks the numbers.
+// Pure: turns the PowerShell JSON into a snapshot. validateSnapshot checks the numbers. A process keeps only its
+// pid, parent, name, memory and start time: command lines can hold secrets and are never read.
 export function parseWindowsSnapshot(raw) {
   let j;
   try {
-    // Windows PowerShell 5.1 leaves some control characters of process command lines unescaped: blank them before parsing.
+    // Windows PowerShell 5.1 leaves some control characters unescaped: blank them before parsing.
     j = JSON.parse(raw.replace(/[\u0000-\u001f]/g, ' '));
   } catch (e) {
     throw new Error(`measurement error: unreadable PowerShell output: ${e.message}`);
   }
   const procs = Array.isArray(j?.procs)
-    ? j.procs.map((p) => ({ pid: p.ProcessId, ppid: p.ParentProcessId, name: p.Name || '', cmd: p.CommandLine || '', bytes: Number(p.PrivatePageCount) || 0 }))
+    ? j.procs.map((p) => ({ pid: p.ProcessId, ppid: p.ParentProcessId, name: p.Name || '', start: String(p.Start ?? ''), bytes: Number(p.PrivatePageCount) || 0 }))
     : null;
   const alive = new Set((procs ?? []).map((p) => p.pid));
   return { kind: 'free commit (Windows)', total: Number(j?.limit), free: Number(j?.free), procs, isOrphan: (p) => !alive.has(p.ppid) };
+}
+
+// Pure: turns `ps -axo pid=,ppid=,rss=,lstart=,command=` into process records. Only the program name is kept from the
+// command, never its arguments.
+export function parseMacPs(out) {
+  return out.trim().split('\n').map((l) => {
+    const m = l.trim().match(/^(\d+)\s+(\d+)\s+(\d+)\s+(\w{3} \w{3}\s+\d+ [0-9]{2}:[0-9]{2}:[0-9]{2} \d{4})\s+(\S+)/);
+    return m && { pid: +m[1], ppid: +m[2], name: m[5].split('/').pop(), start: m[4], bytes: +m[3] * 1024 };
+  }).filter(Boolean);
 }
 
 // A wrong reading must never look like "plenty of memory" or "none left": reject it.
@@ -67,9 +82,10 @@ export function powershellCommand(env = process.env) {
 }
 
 function windowsSnapshot(deadline) {
+  // Start = the creation time in ticks, as a string (a number this size loses digits in JSON). Empty when Windows hides it.
   const script = [
     '$os=Get-CimInstance Win32_OperatingSystem',
-    '$p=Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,CommandLine,PrivatePageCount',
+    '$p=Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,PrivatePageCount,@{n=\'Start\';e={[string]$_.CreationDate.Ticks}}',
     '@{limit=$os.TotalVirtualMemorySize*1024;free=$os.FreeVirtualMemory*1024;procs=$p} | ConvertTo-Json -Depth 3 -Compress',
   ].join(';');
   return parseWindowsSnapshot(runMeasure(powershellCommand(), ['-NoProfile', '-NonInteractive', '-Command', script], MEASURE_TIMEOUT_MS, deadline));
@@ -81,17 +97,18 @@ function macSnapshot(deadline) {
   const page = Number((vm.match(/page size of (\d+)/) || [])[1] || 4096);
   const pages = (k) => Number((vm.match(new RegExp(`${k}:\\s+(\\d+)`)) || [])[1] || 0);
   const free = (pages('Pages free') + pages('Pages inactive') + pages('Pages speculative') + pages('Pages purgeable')) * page;
-  const out = runMeasure('ps', ['-axo', 'pid=,ppid=,rss=,command='], MEASURE_TIMEOUT_MS, deadline);
-  const procs = out.trim().split('\n').map((l) => {
-    const m = l.trim().match(/^(\d+)\s+(\d+)\s+(\d+)\s+(.*)$/);
-    return m && { pid: +m[1], ppid: +m[2], name: m[4].split(' ')[0].split('/').pop(), cmd: m[4], bytes: +m[3] * 1024 };
-  }).filter(Boolean);
+  const procs = parseMacPs(runMeasure('ps', ['-axo', 'pid=,ppid=,rss=,lstart=,command='], MEASURE_TIMEOUT_MS, deadline));
   // A process whose parent died is re-parented to launchd (pid 1).
   return { kind: 'available RAM (macOS)', total, free, procs, isOrphan: (p) => p.ppid === 1 };
 }
 
+// One validated reading of the machine: memory and the process list.
+export function takeSnapshot(deadline = Infinity) {
+  return validateSnapshot(process.platform === 'win32' ? windowsSnapshot(deadline) : macSnapshot(deadline));
+}
+
 const gb = (b) => Math.round((b / GB) * 10) / 10;
-const brief = (p) => ({ pid: p.pid, name: p.name, mb: Math.round(p.bytes / 2 ** 20), cmd: p.cmd.replace(/\s+/g, ' ').slice(0, 140) });
+const brief = (p) => ({ pid: p.pid, name: p.name, mb: Math.round(p.bytes / 2 ** 20) });
 
 // Pure selection, exported so tests can feed a fake snapshot.
 export function selectOrphans(snapshot, selfPid = process.pid) {
@@ -101,7 +118,7 @@ export function selectOrphans(snapshot, selfPid = process.pid) {
 // Throws a "measurement error" when a command fails or times out, the budget (deadline, absolute ms) is spent,
 // or the reading is implausible.
 export function measure(needGb = 6, deadline = Infinity) {
-  const s = validateSnapshot(process.platform === 'win32' ? windowsSnapshot(deadline) : macSnapshot(deadline));
+  const s = takeSnapshot(deadline);
   const top = [...s.procs].sort((a, b) => b.bytes - a.bytes).slice(0, 8);
   return {
     ok: s.free >= needGb * GB,
@@ -109,34 +126,87 @@ export function measure(needGb = 6, deadline = Infinity) {
     freeGb: gb(s.free),
     totalGb: gb(s.total),
     needGb,
-    orphans: selectOrphans(s).map(brief),
+    orphans: selectOrphans(s).map((p) => ({ ...brief(p), start: p.start })),
     top: top.map(brief),
   };
 }
 
-// Kills the given orphans, then waits for the system to release their memory. Stops as soon as the budget
-// (deadline, absolute ms) is spent. Returns the processes it killed.
-export async function killOrphans(orphans, deadline = Infinity) {
-  if (process.env.KAIZEN_MEMCHECK_DRY === '1') return [];
+export const listingFile = () => path.join(guardHome(), 'state', 'memcheck-listing.json');
+
+// Saves the latest listing (replacing the previous one) through a temp file and a rename, so a reader never sees half of it.
+export function recordListing(orphans) {
+  const file = listingFile();
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify({ time: new Date().toISOString(), orphans: orphans.map((o) => ({ pid: o.pid, name: o.name, mb: o.mb, start: o.start })) }));
+  fs.renameSync(tmp, file);
+}
+
+// The last saved listing, or null when there is none or it is unreadable (a kill then refuses everything).
+export function readListing() {
+  try {
+    const l = JSON.parse(fs.readFileSync(listingFile(), 'utf8'));
+    return Array.isArray(l?.orphans) ? l : null;
+  } catch {
+    return null;
+  }
+}
+
+// Pure: which of the requested PIDs may be killed now. A PID passes only when the last listing has it and the
+// current process table (snapshot) still shows an orphan of a tool with the same name and the same, known start time.
+export function selectKillable(listing, pids, snapshot, selfPid = process.pid) {
+  const killable = [];
+  const skipped = [];
+  for (const pid of pids) {
+    const refuse = (reason) => skipped.push({ pid, reason });
+    const was = listing?.orphans.find((o) => o.pid === pid);
+    const now = snapshot.procs.find((p) => p.pid === pid);
+    if (!listing) refuse('no listing: run memcheck first');
+    else if (pid === selfPid) refuse('this process');
+    else if (!was) refuse('not in the last listing');
+    else if (!now) refuse('no longer running');
+    else if (now.name !== was.name) refuse('name changed since the listing');
+    else if (!was.start || !now.start) refuse('start time unknown');
+    else if (now.start !== was.start) refuse('start time changed since the listing (PID reused)');
+    else if (!TOOL.test(now.name)) refuse('not a node, jest, tsc, npm or npx process');
+    else if (!snapshot.isOrphan(now)) refuse('parent is alive');
+    else killable.push(now);
+  }
+  return { killable, skipped };
+}
+
+// Windows: one process by PID. Never /T (its children may belong to a live session) and never an image name.
+export const taskkillArgs = (pid) => ['/F', '/PID', String(pid)];
+
+function killPid(pid, timeout) {
+  if (process.platform === 'win32') execFileSync('taskkill', taskkillArgs(pid), { stdio: 'ignore', timeout });
+  else process.kill(pid, 'SIGKILL');
+}
+
+// Kills the listed PIDs that pass selectKillable against a fresh process table, one process each, and stops when the
+// budget (deadline, absolute ms) is spent. In dry mode nothing is killed and wouldKill says what would be.
+// listing, snapshot and kill are replaceable for tests. Returns { killed, skipped, wouldKill }.
+export async function killListed(pids, { deadline = Infinity, listing = readListing(), snapshot, kill = killPid } = {}) {
+  const { killable, skipped } = selectKillable(listing, pids, snapshot ?? takeSnapshot(deadline));
+  if (process.env.KAIZEN_MEMCHECK_DRY === '1') return { killed: [], skipped, wouldKill: killable };
   const killed = [];
-  for (const o of orphans) {
+  for (const p of killable) {
     const timeout = Math.min(MEASURE_TIMEOUT_MS, deadline - Date.now());
     if (timeout <= 0) break;
     try {
-      if (process.platform === 'win32') execFileSync('taskkill', ['/F', '/T', '/PID', String(o.pid)], { stdio: 'ignore', timeout });
-      else process.kill(o.pid, 'SIGKILL');
-      killed.push(o);
-    } catch { /* already gone or not allowed: not counted as killed */ }
+      await kill(p.pid, timeout);
+      killed.push(p);
+    } catch (e) {
+      skipped.push({ pid: p.pid, reason: `kill failed: ${e.code ?? e.message}` });
+    }
   }
-  const wait = Math.min(1500, deadline - Date.now());
-  if (killed.length && wait > 0) await new Promise((r) => setTimeout(r, wait));
-  return killed;
+  return { killed, skipped, wouldKill: [] };
 }
 
 function parseArgs(argv) {
-  const opts = { need: 6, kill: false };
+  const opts = { need: 6, kill: null };
   for (let i = 0; i < argv.length; i++) {
-    if (argv[i] === '--kill-orphans') opts.kill = true;
+    if (argv[i] === '--kill' && /^[1-9]\d*(,[1-9]\d*)*$/.test(argv[i + 1] ?? '')) opts.kill = argv[++i].split(',').map(Number);
     else if (argv[i] === '--need' && /^\d+(\.\d+)?$/.test(argv[i + 1] ?? '')) opts.need = Number(argv[++i]);
     else return null;
   }
@@ -146,24 +216,29 @@ function parseArgs(argv) {
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   if (!opts) {
-    console.error('usage: node memcheck.mjs [--need <GB>] [--kill-orphans]');
+    console.error('usage: node memcheck.mjs [--need <GB>] [--kill <pid>,<pid>]');
     return 1;
   }
-  let r = measure(opts.need);
-  const before = r.freeGb;
-  let killed = [];
-  if (opts.kill && r.orphans.length) {
-    killed = await killOrphans(r.orphans);
-    if (killed.length) r = measure(opts.need);
+  if (opts.kill) {
+    const r = await killListed(opts.kill);
+    for (const k of r.killed) console.log(`killed ${k.pid} ${k.name}`);
+    for (const k of r.wouldKill) console.log(`would kill ${k.pid} ${k.name} (dry run)`);
+    for (const s of r.skipped) console.log(`skipped ${s.pid}: ${s.reason}`);
+    return r.skipped.length ? 1 : 0;
+  }
+  const r = measure(opts.need);
+  try {
+    recordListing(r.orphans);
+  } catch (e) {
+    console.error(`cannot save the orphan listing, --kill will refuse: ${e.message}`);
   }
   console.log(`${r.ok ? 'OK' : 'LOW'}: ${r.freeGb} GB free of ${r.totalGb} GB (${r.measure}); next task needs ${opts.need} GB`);
-  if (killed.length) console.log(`killed ${killed.length} orphan(s), freed ~${Math.round((r.freeGb - before) * 10) / 10} GB: ${killed.map((k) => `${k.pid} ${k.name}`).join(', ')}`);
   if (r.orphans.length) {
-    console.log(`orphan candidates (${r.orphans.length})${opts.kill ? '' : ', rerun with --kill-orphans to kill them'}:`);
-    for (const o of r.orphans) console.log(`  ${o.pid} ${o.name} ${o.mb} MB ${o.cmd}`);
+    console.log(`orphan candidates (${r.orphans.length}): node, jest, tsc, npm or npx processes whose parent is gone. Nothing was killed. If you are sure they are leftovers of a dead session, run: node ${fileURLToPath(import.meta.url)} --kill <pid>,<pid>`);
+    for (const o of r.orphans) console.log(`  ${o.pid} ${o.name} ${o.mb} MB`);
   } else console.log('orphan candidates: none');
   console.log('top processes by private memory:');
-  for (const t of r.top) console.log(`  ${String(t.pid).padStart(6)} ${t.name.padEnd(24)} ${String(t.mb).padStart(6)} MB  ${t.cmd.slice(0, 80)}`);
+  for (const t of r.top) console.log(`  ${String(t.pid).padStart(6)} ${t.name.padEnd(24)} ${String(t.mb).padStart(6)} MB`);
   return r.ok ? 0 : 2;
 }
 

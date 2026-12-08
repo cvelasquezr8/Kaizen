@@ -1,4 +1,4 @@
-import { test } from 'node:test';
+import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -7,8 +7,11 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const script = fileURLToPath(new URL('./memcheck-hook.mjs', import.meta.url));
+// The hook saves its orphan listing under the guard home: point it at a temp folder, never the real profile.
+const guardHome = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-memcheck-hook-guard-'));
+after(() => fs.rmSync(guardHome, { recursive: true, force: true }));
 // Dry mode is always on: no test may kill a real process.
-const env = { ...process.env, KAIZEN_MEMCHECK_DRY: '1' };
+const env = { ...process.env, KAIZEN_MEMCHECK_DRY: '1', KAIZEN_GUARD_HOME: guardHome };
 const run = (input, args = [], extraEnv = env) => spawnSync(process.execPath, [script, ...args], { input: typeof input === 'string' ? input : JSON.stringify(input), encoding: 'utf8', env: extraEnv });
 const bash = (command) => ({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command } });
 const agent = { tool_name: 'Agent', tool_input: {} };
@@ -88,7 +91,33 @@ test('the whole run is one budget: a tiny deadline fails open within it instead 
   const elapsed = Date.now() - started;
   assert.equal(r.status, 0);
   assert.equal(r.stdout, '');
-  assert.match(r.stderr, /^memcheck-hook: (measurement failed, not blocking: measurement error: .*|out of time for a second measurement, not blocking)/);
+  assert.match(r.stderr, /^memcheck-hook: measurement failed, not blocking: measurement error: /);
   // Budget plus node start-up and process teardown; a command allowed its full 10 s would take far longer.
   assert.ok(elapsed < budget + 3000, `took ${elapsed} ms`);
+});
+
+const isAlive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+
+test('the hook never kills: it lists orphans with name, PID and MB, writes the listing, and leaves them running', (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-memcheck-hook-home-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  // A node process whose parent already exited: a real orphan candidate, held by PID and removed when the test ends.
+  const marker = 'kaizen-cmdline-marker-77c1';
+  const inner = "const c = require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 120000)', '" + marker + "'], { detached: true, stdio: 'ignore' }); c.unref(); console.log(c.pid);";
+  const pid = Number(spawnSync(process.execPath, ['-e', inner], { encoding: 'utf8' }).stdout.trim());
+  assert.ok(pid > 0);
+  t.after(() => { try { process.kill(pid); } catch { /* already gone */ } });
+
+  const live = { ...env, KAIZEN_GUARD_HOME: home };
+  delete live.KAIZEN_MEMCHECK_DRY; // the hook has no kill path, so dry mode must not be what protects the orphan
+  const r = run(agent, ['--need', '100000'], live);
+  assert.equal(r.status, 0, r.stderr);
+  const reason = JSON.parse(r.stdout).hookSpecificOutput.permissionDecisionReason;
+  assert.match(reason, /Orphan candidates[^:]*: /);
+  assert.match(reason.slice(reason.indexOf('Orphan candidates')), new RegExp(`node(\\.exe)? \\(pid ${pid}, \\d+ MB\\)`));
+  assert.match(reason, /memcheck\.mjs --kill <pid>,<pid>/);
+  assert.doesNotMatch(reason, new RegExp(marker));
+  assert.equal(isAlive(pid), true, 'the orphan is still running');
+  const saved = JSON.parse(fs.readFileSync(path.join(home, 'state', 'memcheck-listing.json'), 'utf8'));
+  assert.ok(saved.orphans.some((o) => o.pid === pid && o.start), 'the listing has the orphan with its start time');
 });

@@ -6,8 +6,8 @@ Core rule: see CORE.md, Safety. This file holds the detail.
 Heavy work: test suites, builds, type checks, browser QA runners, and every subagent launch.
 1. Run the memcheck tool first (`--need <GB>`; default 6, enough for one large test run plus margin). See `catalog/tools.md`. Once the memcheck hook is installed it does this automatically before every subagent launch and heavy command; the manual steps below remain the fallback.
 2. OK: go on.
-3. Low: if it lists orphans (node, test, build processes whose parent died), run it again with `--kill-orphans`. No question needed.
-4. Still low: do not start. Tell the owner the free GB and the heaviest processes. Never kill a process that is not an orphan (browser, containers, owner apps, a live worker) unless the owner says so.
+3. Low: if it lists orphan candidates (node, test, build processes whose parent died), the orchestrator may run `node tools/memcheck/memcheck.mjs --kill <pid>,<pid>` for those listed orphans only; the tool revalidates each against the last listing (dead parent, same name, same start time) and refuses the rest. CORE already authorizes killing orphans, so no owner question is needed for them. Then measure again.
+4. Still low: do not start. Tell the owner the free GB and the heaviest processes. Never kill anything that is not a listed orphan (browser, containers, owner apps, a live worker) unless the owner says so.
 5. One test suite at a time. Worker checks and auditor checks run one after the other, never in parallel or in the background.
 
 ## Watchdog
