@@ -12,6 +12,11 @@ Core rule: see CORE.md, Memory and brain. This file holds the detail.
 - Before archiving a session, save its summary to memory: what it did, its outputs, its decisions and where it stopped.
 - Never archive a session that still owns background servers in use.
 
+## Memory project
+- Resolve the project from the working directory before the first memory read, and use only the project it returns.
+- If the resolver reports alternatives, an ambiguous source or an empty project, skip those reads and ask the owner to pick one. Never invent a name, and never fall back to all projects unless the owner asks.
+- On an ambiguous-project error from a write, ask the owner to choose, then retry once with the recovery values the error returned.
+
 ## Brain first
 The brain is the project's markdown knowledge base. Query it before the code.
 1. Read the index, then the FAQ, then the topic page.

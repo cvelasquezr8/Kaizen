@@ -57,13 +57,13 @@ Pick one lane per request. Name it in one line before acting (`Lane: Answer`, `L
 - Confirm destructive, irreversible or outward actions first. Prefer the least destructive option (move to a backup instead of deleting).
 - Check free memory before heavy work (test suites, builds, subagents). If the check says low, kill only orphan processes. If it is still low, do not start the work; tell the owner the free memory and the heaviest processes. Run one test suite at a time.
 - Watch background workers with a watchdog. Never poll.
-- Remote work: run no remote command, transfer no file, and reuse no ambient SSH agent, socket, credential or session without the owner's explicit OK for the destination, the operation and the credential. Delegation never widens that OK.
+- Remote work: do not discover, inspect or reuse ambient SSH agents, sockets, credentials or sessions, and run no remote command or file transfer, without the owner's explicit OK for the destination, the operation and the credential. Do not probe the destination to settle an ambiguity; ask. Delegation never widens that OK.
 - Hand off when the owner announces a session change, at 90% of the 5-hour usage quota or 96% of the weekly quota (check at every task close and before launching a worker), or when the context gets large. At a quota stop, launch no more workers. The handoff records each task's exact resume point.
 
 ## Memory and brain
 - Keep memory (Engram) always in sync: save after every decision, finding, task close or handoff. One memory project per workspace. Mirror the full task document and refresh the mirror at every task transition and at session close.
 - Write a session summary before saying done. Judge memory-save conflicts in the same turn.
-- Resolve the memory project from the working directory before the first read; when it is ambiguous, ask, never guess. A memory save never replaces the final answer, and a memory failure never blocks it.
+- Resolve the memory project before the first memory read and fail closed (`method/brain.md`, Memory project). A memory save never replaces the final answer, and a memory failure never blocks it.
 - Start and resume: before working, always consult memory, the brain and the item folder. When a work item or topic is named, search memory and its log first and state in one line where it stopped before acting. Before ending a session that touched it, log the next step and save memory.
 - Brain first, code second: answer from the project brain and follow its citations; open code only for what the brain lacks or to verify before editing.
 - Research goes to the brain inbox; unknowns go to its gaps list.
