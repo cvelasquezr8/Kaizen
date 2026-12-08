@@ -58,3 +58,4 @@ Read when: Why the method changed
 - **R21:** the inherited-input-rules bullet was dropped after a blind re-probe showed no clear difference. **Why:** keep only what a probe shows helps.
 - **R22:** `go-testing` is offered only after a `*_test.go` or `go.mod` file is read; noted in the catalog. **Why:** say when a skill becomes available.
 - **R23:** the README core step refreshes an installed block on rerun and writes nothing when current (no-op on the user scope); it matches whole-line markers only, keeps the target's bytes and line endings, and has a committed test (`checks/install-core.test.mjs`); two generic rules ported to the setup repo; the user-scope skill switch moved to R24. **Why:** the installed core is a copy.
+- **R24:** Kaizen is the only harness: gentle-ai blocks out, skills from Kaizen, Haiku only for local docs. **Why:** one method.

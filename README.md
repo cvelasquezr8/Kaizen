@@ -22,6 +22,8 @@ The repository has no LICENSE file yet (the license decision is pending).
 - Git Bash on Windows for the shell commands below.
 
 ## Install on Windows (CLI)
+Kaizen is the working method; it replaces other harness instructions. Remove other harnesses' instruction blocks from the target `CLAUDE.md` (keep a backup) so only the Kaizen core gives workflow rules.
+
 Pick a scope. User scope applies to every project (`~/.claude`). Project scope applies to one project (`<project>/.claude`). Run the blocks in order in one Git Bash window. They are safe to run again: a second run makes no new backups when nothing changed, does not add the core twice and replaces only the Kaizen core block, skills and hooks.
 
 ```bash

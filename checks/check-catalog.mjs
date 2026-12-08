@@ -38,6 +38,7 @@ const DECISIONS = {
   },
   agents: {
     ...mk("keep", "gentle-ai-worker gentle-ai-verify finding-verifier gentle-ai-explore review-validator qa-runner-haiku"),
+    ...mk("own", "local-docs-explorer web-researcher"),
     ...mk("exclude", "jd-judge-a jd-judge-b jd-fix-agent review-risk review-readability review-reliability review-resilience review-refuter"),
   },
   mcp: {
