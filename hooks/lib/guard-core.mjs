@@ -11,11 +11,12 @@
 // or a matched secret. subject is only matched against allowlist entries; it is never logged.
 // Infrastructure failure (bad stdin, a bad guards.json, a throwing or too slow rule, a failed log write): a reason on
 // stderr and exit 1, which a hook registered with onFailure "block" turns into a blocked call in every mode.
-// Environment, for tests only: KAIZEN_GUARD_HOME replaces ~/.claude/kaizen (guards.json, logs/, state/);
+// Environment, for tests only: KAIZEN_GUARD_HOME replaces the guard home (guards.json, logs/, state/);
 // KAIZEN_GUARD_FORCE_FAIL=1 makes the guard fail at once.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const REPEAT_CAP = 3; // the same caller hitting the same rule this many times in one session is denied
 const SESSION_CEILING = 20; // denies in one session before every further flagged call is answered ask
@@ -26,7 +27,14 @@ const HATCH_LOG_MAX = 200;
 
 class InfraFailure extends Error {}
 
-export const guardHome = () => process.env.KAIZEN_GUARD_HOME || path.join(os.homedir(), '.claude', 'kaizen');
+// The guard home is the kaizen/ folder the guard was installed into (<target>/kaizen/hooks/lib/guard-core.mjs, with the
+// installer's manifest.json two folders up), so a project-scope install keeps its own config, log and state. A copy run
+// from a clone has no manifest there and uses ~/.claude/kaizen.
+export const guardHome = () => {
+  if (process.env.KAIZEN_GUARD_HOME) return process.env.KAIZEN_GUARD_HOME;
+  const installed = fileURLToPath(new URL('../..', import.meta.url));
+  return fs.existsSync(path.join(installed, 'manifest.json')) ? installed : path.join(os.homedir(), '.claude', 'kaizen');
+};
 
 // The hatch is the first line of the command, a comment in bash, sh and PowerShell: `# kaizen-allow <rule>: <reason>`.
 export function parseHatch(command) {

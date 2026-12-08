@@ -56,10 +56,13 @@ function profileWithoutPonytail() {
   return profile(k);
 }
 
-function run(p, extra = [], { pathDir = p.bin } = {}) {
+// The Claude Code version is injected (version: null reads `claude --version` from PATH instead).
+function run(p, extra = [], { pathDir = p.bin, version = '2.1.337', env: more = {} } = {}) {
   const env = { ...process.env };
-  delete env.PATH; delete env.Path;
+  delete env.PATH; delete env.Path; delete env.KAIZEN_CLAUDE_VERSION; delete env.KAIZEN_GUARD_HOME;
   env.PATH = pathDir;
+  if (version !== null) env.KAIZEN_CLAUDE_VERSION = version;
+  Object.assign(env, more);
   const args = [DOCTOR, '--home', p.home, ...(p.kaizen === REPO ? [] : ['--kaizen', p.kaizen]), ...extra];
   const r = spawnSync(process.execPath, args, { encoding: 'utf8', env });
   return { out: r.stdout, err: r.stderr, code: r.status, lines: r.stdout.split(/\r?\n/).filter(Boolean) };
@@ -668,4 +671,89 @@ test('pi: an unreadable manifest is UNKNOWN, and a missing ~/.pi is MISSING even
   assert.match(line(r, 'pi') ?? '', /^UNKNOWN pi: .*invalid JSON/);
   fs.rmSync(`${p.home}/.pi`, { recursive: true });
   assert.match(line(run(p), 'pi') ?? '', /^MISSING pi: .*optional/);
+});
+
+// ---- guards ----
+const GUARDS = ['danger-guard', 'sensitive-path-guard', 'commit-guard'];
+const guardLines = (r) => r.lines.filter((l) => /^(OK|BROKEN|UNKNOWN|MISSING) guard-/.test(l));
+
+test('a healthy profile prints one OK line per guard with its mode', () => {
+  const p = profile();
+  const r = run(p);
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.deepEqual(guardLines(r).sort(), GUARDS.map((n) => `OK guard-${n}: log`).sort());
+  w(`${p.claude}/kaizen/guards.json`, JSON.stringify({ guards: { 'danger-guard': { mode: 'enforce' } }, allow: [] }));
+  const e = run(p);
+  assert.equal(e.code, 0, e.out + e.err);
+  assert.ok(e.lines.includes('OK guard-danger-guard: enforce'), e.out);
+  assert.ok(e.lines.includes('OK guard-commit-guard: log'), e.out);
+});
+
+test('a Claude Code older than 2.1.295 breaks every guard line, a newer one does not', () => {
+  const p = profile();
+  for (const [version, ok] of [['2.1.294', false], ['2.0.999', false], ['2.1.295', true], ['2.1.337', true], ['2.2.0', true], ['3.0.0', true], ['10.0.0', true]]) {
+    const r = run(p, [], { version });
+    assert.equal(guardLines(r).length, GUARDS.length, version);
+    for (const l of guardLines(r)) assert.match(l, ok ? /^OK guard-/ : /^BROKEN guard-.*2\.1\.295/, `${version}: ${l}`);
+    assert.equal(r.code, ok ? 0 : 1, version);
+  }
+});
+
+test('a Claude Code version that cannot be read makes every guard line UNKNOWN', () => {
+  const p = profile();
+  for (const version of ['', 'garbage', 'v2.1']) {
+    const r = run(p, [], { version });
+    for (const l of guardLines(r)) assert.match(l, /^UNKNOWN guard-.*version/, `${version}: ${l}`);
+    assert.equal(guardLines(r).length, GUARDS.length);
+    assert.equal(r.code, 3, version);
+  }
+});
+
+test('the version comes from `claude --version` on PATH when it is not injected', () => {
+  const p = profile();
+  const stub = (text) => {
+    fs.rmSync(p.bin, { recursive: true, force: true });
+    if (process.platform === 'win32') w(`${p.bin}/claude.cmd`, `@echo off\r\necho ${text}\r\n`);
+    else { w(`${p.bin}/claude`, `#!/bin/sh\necho "${text}"\n`); fs.chmodSync(`${p.bin}/claude`, 0o755); }
+  };
+  stub('2.1.337 (Claude Code)');
+  assert.deepEqual(guardLines(run(p, [], { version: null })).sort(), GUARDS.map((n) => `OK guard-${n}: log`).sort());
+  stub('2.1.200 (Claude Code)');
+  for (const l of guardLines(run(p, [], { version: null }))) assert.match(l, /^BROKEN guard-/);
+  fs.rmSync(p.bin, { recursive: true, force: true });
+  fs.mkdirSync(p.bin);
+  for (const l of guardLines(run(p, [], { version: null }))) assert.match(l, /^UNKNOWN guard-/, 'no claude on PATH');
+});
+
+test('a guard that fails its smoke input is BROKEN, the others stay OK', () => {
+  const p = profile();
+  const file = `${p.claude}/kaizen/hooks/danger-guard/danger-guard.mjs`;
+  fs.writeFileSync(file, 'process.exit(1);\n');
+  const r = run(p);
+  assert.match(guardLines(r).find((l) => l.includes('danger-guard')), /^BROKEN guard-danger-guard: .*smoke/);
+  assert.ok(r.lines.includes('OK guard-commit-guard: log'), r.out);
+  assert.equal(r.code, 1);
+  fs.writeFileSync(file, 'process.exit(2);\n');
+  assert.match(guardLines(run(p)).find((l) => l.includes('danger-guard')), /^BROKEN /, 'any exit but 0');
+});
+
+test('a guards.json that cannot be used breaks the guard lines, and a missing guard script is reported', () => {
+  const p = profile();
+  w(`${p.claude}/kaizen/guards.json`, '{ not json');
+  for (const l of guardLines(run(p))) assert.match(l, /^BROKEN guard-/);
+  w(`${p.claude}/kaizen/guards.json`, JSON.stringify({ guards: { 'danger-guard': { mode: 'banana' } } }));
+  assert.match(guardLines(run(p)).find((l) => l.includes('danger-guard')), /^BROKEN /);
+  fs.rmSync(`${p.claude}/kaizen/guards.json`);
+  fs.rmSync(`${p.claude}/kaizen/hooks/commit-guard`, { recursive: true });
+  assert.match(guardLines(run(p)).find((l) => l.includes('commit-guard')), /^BROKEN guard-commit-guard: .*not installed/);
+});
+
+test('the smoke input runs in a temporary guard home: no log lands in the profile or in the named guard home', () => {
+  const p = profile();
+  const named = tmp();
+  const before = snapshot(p.home);
+  const r = run(p, [], { env: { KAIZEN_GUARD_HOME: named } });
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.equal(snapshot(p.home), before);
+  assert.deepEqual(fs.readdirSync(named), []);
 });

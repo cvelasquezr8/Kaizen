@@ -103,10 +103,12 @@ done
 ```
 
 ### 3. Hooks
-The hooks import the tools by relative path, so `hooks/` and `tools/` are copied side by side into `$TARGET/kaizen`. `$TARGET/settings.json` is backed up (unless it already holds the Kaizen hooks) and the three hook entries of `hooks/settings.snippet.json` are merged in. Everything else in the file is kept; the file is rewritten as formatted JSON.
+The hooks import the tools by relative path, so `hooks/` and `tools/` are copied side by side into `$TARGET/kaizen`. `$TARGET/settings.json` is backed up (unless it already holds the Kaizen hooks) and the hook entries of `hooks/settings.snippet.json` are merged in: the three advisory hooks and the three guards (`danger-guard`, `sensitive-path-guard`, `commit-guard`; each runs with `onFailure: "block"`, which needs Claude Code 2.1.295 or newer). The guards read `$TARGET/kaizen/guards.json` (every guard in `log` mode) and `commit-guard` reads `$TARGET/kaizen/private-terms.txt` when it exists. Everything else in the file is kept; the file is rewritten as formatted JSON.
 
 ```bash
 mkdir -p "$TARGET/kaizen" && cp -r "$KAIZEN_ROOT/hooks" "$KAIZEN_ROOT/tools" "$TARGET/kaizen/"
+[ -f "$TARGET/kaizen/guards.json" ] || cp "$KAIZEN_ROOT/hooks/guards.default.json" "$TARGET/kaizen/guards.json"
+[ ! -f "$KAIZEN_ROOT/checks/private-terms.local.txt" ] || cp "$KAIZEN_ROOT/checks/private-terms.local.txt" "$TARGET/kaizen/private-terms.txt"
 S="$TARGET/settings.json"; B="$S.bak-$STAMP"
 { [ ! -f "$S" ] || grep -q "kaizen/hooks/" "$S" || { [ ! -e "$B" ] && cp "$S" "$B"; }; } && node -e '
 const fs = require("fs"); const path = require("path"); const [root, target] = process.argv.slice(1);
@@ -153,7 +155,7 @@ Each Kaizen agent in `agents/` is copied into `$TARGET/agents`. An agent file of
 Start a new Claude Code session. After changing hooks, restart the session.
 
 ### 6. Doctor
-Run the doctor at the end of the install. It only reads, never writes: core block current, skills and agents equal to Kaizen, the three hooks in `settings.json`, the tools present, and the adapters (Engram, Codex, rtk, skill-router, the context7 and chrome-qa MCP servers, ponytail) with the fallback that applies to each one that is missing. For ponytail it also says which source is active: the plugin, the vendored skill, or both.
+Run the doctor at the end of the install. It only reads, never writes: core block current, skills and agents equal to Kaizen, the Kaizen hooks in `settings.json`, one line per guard (its mode, and whether it passes a harmless input and the Claude Code version honors `onFailure`), the tools present, and the adapters (Engram, Codex, rtk, skill-router, the context7 and chrome-qa MCP servers, ponytail) with the fallback that applies to each one that is missing. For ponytail it also says which source is active: the plugin, the vendored skill, or both.
 
 ```bash
 node "$KAIZEN_ROOT/checks/doctor.mjs"                     # user scope; for project scope add --home "<project>"
@@ -175,11 +177,13 @@ cd "$KAIZEN_ROOT"
 KAIZEN_ALLOW_NO_PRIVATE_TERMS=1 node checks/check-core.mjs --strict
 KAIZEN_ALLOW_NO_PRIVATE_TERMS=1 node checks/check-method.mjs
 KAIZEN_ALLOW_NO_PRIVATE_TERMS=1 node checks/check-skills.mjs
+node checks/check-hooks.mjs
 node --test checks/install-core.test.mjs
 node --test checks/install-agents.test.mjs
 node --test tools/memory-fallback/memory-fallback.test.mjs
 node --test checks/doctor.test.mjs
 node --test checks/check-skills.test.mjs
+node --test checks/check-hooks.test.mjs
 node --test tools/install/install.test.mjs
 ```
 
@@ -196,7 +200,7 @@ MSYS_NO_PATHCONV=1 claude -p "/context"
 To test a project-scope install in isolation, run `claude -p` with `--setting-sources project` from a folder outside your home folder. Claude Code also reads `CLAUDE.md` files in parent folders, so a test folder under your home folder picks up `~/.claude/CLAUDE.md`.
 
 ## Uninstall
-Use the same `KAIZEN_ROOT` and `TARGET` as the install. For `CLAUDE.md` and `settings.json`, the newest install backup is restored when one exists. Without a backup (the file did not exist before the install), the core block and the three Kaizen hook entries are removed and the rest is kept. Kaizen skill folders are removed (and `skills/` itself when it is left empty), your backed-up skills are put back, and `$TARGET/kaizen` is deleted.
+Use the same `KAIZEN_ROOT` and `TARGET` as the install. For `CLAUDE.md` and `settings.json`, the newest install backup is restored when one exists. Without a backup (the file did not exist before the install), the core block and the Kaizen hook entries are removed and the rest is kept. Kaizen skill folders are removed (and `skills/` itself when it is left empty), your backed-up skills are put back, and `$TARGET/kaizen` is deleted.
 
 ```bash
 node -e '

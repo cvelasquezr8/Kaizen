@@ -29,8 +29,11 @@ A rule is `{ name, judge?, critical?, hatchValid?(reason, ctx), check(ctx) }`. `
 - Log: one JSON line per finding in `logs/guards.jsonl` with `time, session, caller, guard, rule, verdict, hatch, allowlist, reason` (plus `tokenClass`). Verdicts: `would-deny`, `would-ask` (log mode), `deny`, `ask`, `allow` (hatch or allowlist), `info`. Allowed calls with no finding write nothing.
 - Infrastructure failure (bad stdin, bad `guards.json`, a throwing or too slow rule, a failed log write): a reason on stderr and exit 1. Register guards with `onFailure: "block"` so that blocks the call.
 
+## Guard home
+The guard home is the `kaizen/` folder the guard was installed into, found from the script location (`<target>/kaizen/hooks/lib` has `<target>/kaizen/manifest.json` two folders up), so a project-scope install keeps its own config, log and state. A guard run from a clone (no manifest there) uses `~/.claude/kaizen`.
+
 ## Environment (tests only)
-- `KAIZEN_GUARD_HOME`: replaces `~/.claude/kaizen`, the folder that holds `guards.json`, `logs/` and `state/`. Every test points it at a temp folder.
+- `KAIZEN_GUARD_HOME`: replaces the guard home, the folder that holds `guards.json`, `logs/` and `state/`. Every test points it at a temp folder.
 - `KAIZEN_GUARD_FORCE_FAIL=1`: makes a guard fail at once, to prove a crash blocks the call.
 
 ## Tests

@@ -3,14 +3,19 @@
 // Items (core, skills, skill-dirs, agents, hooks, tools) are OK or BROKEN. Adapters (Engram, Codex, rtk, skill-router,
 // MCP servers, ponytail, pi) are OK or MISSING with the fallback that applies; an adapter is BROKEN only when it is
 // configured but cannot work (an MCP entry with no runnable command or url, a Kaizen manifest that owns paths under ~/.pi).
+// Guards (hooks of the snippet registered with onFailure "block"): one line each, `OK guard-<name>: <mode>`; BROKEN when the
+// installed script is missing, fails a harmless smoke input, or Claude Code is older than 2.1.295 (it ignores onFailure);
+// UNKNOWN when the Claude Code version cannot be read (KAIZEN_CLAUDE_VERSION replaces `claude --version`, tests only).
 // UNKNOWN: the item could not be read or parsed. Parser messages and config values are never printed.
 //
 // Usage: node checks/doctor.mjs [--home <dir>] [--kaizen <dir>] [--project <dir>]   (default: the home folder and the repo root)
 //        --project <dir>: MCP servers also count from <dir>/.mcp.json (a project entry overrides the user entry of the same name).
-// Exit:  1 any item BROKEN, else 3 any item UNKNOWN, else 0. 2 for a usage error. Nothing is ever written.
+// Exit:  1 any item BROKEN, else 3 any item UNKNOWN, else 0. 2 for a usage error. Nothing is written to the profile (the
+// guard smoke input runs in a temporary folder that is removed).
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { resolveBin } from '../tools/codex-audit/codex-audit.mjs';
 
@@ -210,6 +215,68 @@ check('hooks', () => {
   }
   return missing.length ? ['BROKEN', `hooks not set up: ${listed(missing)}; run the Hooks install step`] : ['OK', `${total} Kaizen hooks run from settings.json`];
 });
+
+// ---- guards ----
+// The first Claude Code that honors onFailure "block" on a PreToolUse hook: older versions let the call through when a
+// guard crashes.
+const MIN_CLAUDE = [2, 1, 295];
+let claudeSeen;
+// [major, minor, patch] of the installed Claude Code, or null when it cannot be read. KAIZEN_CLAUDE_VERSION replaces
+// `claude --version` (tests only).
+function claudeVersion() {
+  if (claudeSeen !== undefined) return claudeSeen;
+  let text = process.env.KAIZEN_CLAUDE_VERSION;
+  if (text === undefined) {
+    const bin = resolveBin('claude');
+    // A .cmd shim needs a shell on Windows; the only argument is fixed, so nothing is re-parsed.
+    const shim = bin !== null && /\.(cmd|bat)$/i.test(bin);
+    const r = bin === null ? null : spawnSync(shim ? `"${bin}"` : bin, ['--version'], { encoding: 'utf8', timeout: 15000, shell: shim });
+    text = r?.status === 0 ? r.stdout : '';
+  }
+  const m = /^\s*(\d+)\.(\d+)\.(\d+)/.exec(text);
+  claudeSeen = m ? m.slice(1).map(Number) : null;
+  return claudeSeen;
+}
+const olderThan = (v, min) => { for (let i = 0; i < min.length; i++) if (v[i] !== min[i]) return v[i] < min[i]; return false; };
+
+// Runs the installed guard with a harmless Bash input in a temporary guard home (a copy of the real guards.json, so a bad
+// config shows up too), and returns why it failed, or null when it exited 0. Only the exit status is reported.
+function smokeFailure(script, config) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-doctor-'));
+  try {
+    if (config) fs.copyFileSync(config, path.join(dir, 'guards.json'));
+    const input = JSON.stringify({ hook_event_name: 'PreToolUse', session_id: 'doctor-smoke', cwd: dir, tool_name: 'Bash', tool_input: { command: 'echo kaizen-doctor' } });
+    const r = spawnSync(process.execPath, [script], { input, encoding: 'utf8', timeout: 10000, env: { ...process.env, KAIZEN_GUARD_HOME: dir } });
+    return r.status === 0 ? null : r.error ? 'the guard could not run' : `exit ${r.status}`;
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+// A guard is a snippet hook registered with onFailure "block" (it fails closed). Each one must exist, pass the smoke input and run on a
+// Claude Code that honors onFailure; its mode comes from guards.json (missing file or entry = log).
+const snippetHooks = loadJson(path.join(kaizen, 'hooks', 'settings.snippet.json')).data?.hooks ?? {};
+const guardNames = [...new Set(Object.values(snippetHooks).flat()
+  .flatMap((g) => (Array.isArray(g?.hooks) ? g.hooks : []))
+  .filter((h) => h?.onFailure === 'block')
+  .map((h) => scriptOf(String(h.command).split('<KAIZEN_HOME>').join(installedKaizen)))
+  .filter(Boolean).map((s) => path.basename(s, '.mjs')))];
+for (const name of guardNames) {
+  check(`guard-${name}`, () => {
+    const script = path.join(installedKaizen, 'hooks', name, `${name}.mjs`);
+    if (!isFile(script)) return ['BROKEN', 'script not installed; run the Hooks install step'];
+    const configFile = path.join(installedKaizen, 'guards.json');
+    const config = loadJson(configFile);
+    if (config.error) return ['BROKEN', `guards.json cannot be used: ${config.error}`];
+    const failed = smokeFailure(script, config.data ? configFile : null);
+    if (failed) return ['BROKEN', `the guard failed its smoke input (${failed})`];
+    const mode = config.data?.guards?.[name]?.mode ?? 'log';
+    const version = claudeVersion();
+    if (!version) return ['UNKNOWN', `cannot read the Claude Code version, which must be ${MIN_CLAUDE.join('.')} or newer for onFailure "block" (mode ${mode})`];
+    if (olderThan(version, MIN_CLAUDE)) return ['BROKEN', `Claude Code ${version.join('.')} ignores onFailure "block": update to ${MIN_CLAUDE.join('.')} or newer (mode ${mode})`];
+    return ['OK', mode];
+  });
+}
 
 check('tools', () => {
   const missing = TOOLS.filter((n) => !isFile(path.join(kaizen, 'tools', n, `${n}.mjs`))).map((n) => `tools/${n}`);

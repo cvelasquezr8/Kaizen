@@ -7,9 +7,11 @@ Hooks for Claude Code, plain Node 20+ with no dependencies. They import the help
 | `watchdog-auto-start` | PostToolUse | `Agent\|Task` | Watches each background subagent's transcript; wakes the model only when it stalls (300 s without a write). | `node --test hooks/watchdog-auto-start/watchdog-auto-start.test.mjs` |
 | `task-close-check` | Stop | none | Reports a `done` task row without its two audit reports, or no `mem_save` after the last `STATUS.md` edit. Silent when nothing is missing. | `node --test hooks/task-close-check/task-close-check.test.mjs` |
 
+The three hooks above are advisory: they fail open and say so in a `// class: advisory - <reason>` header line. The guards are different: `danger-guard`, `sensitive-path-guard` and `commit-guard` (PreToolUse, each with its own README and `onFailure: "block"` in the snippet, so a crash blocks the call) run on the shared core in `lib/` and read `kaizen/guards.json` (every guard ships in `log` mode). `node checks/check-hooks.mjs` lints both kinds.
+
 ## Install
 1. Copy `hooks/` and `tools/` to `~/.claude/kaizen/`, keeping the folder layout (the hooks import `../../tools`).
-2. Merge the `hooks` block of `hooks/settings.snippet.json` into `~/.claude/settings.json`. In every command replace `<KAIZEN_HOME>` with the full path of `~/.claude/kaizen`.
+2. Merge the `hooks` block of `hooks/settings.snippet.json` into `~/.claude/settings.json`, and copy `hooks/guards.default.json` to `~/.claude/kaizen/guards.json` when that file does not exist. In every command replace `<KAIZEN_HOME>` with the full path of `~/.claude/kaizen`.
 3. Remove the two `gentle-ai review stop-hook` entries (the Stop one and the SessionStart one); `task-close-check` replaces them.
 4. Restart the agent.
 
