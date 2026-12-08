@@ -46,6 +46,7 @@ function profile(kaizen = REPO) {
   const snippet = fs.readFileSync(`${kaizen}/hooks/settings.snippet.json`, 'utf8').split('<KAIZEN_HOME>').join(`${claude}/kaizen`);
   w(`${claude}/settings.json`, JSON.stringify(JSON.parse(snippet), null, 2));
   fs.cpSync(`${kaizen}/hooks`, `${claude}/kaizen/hooks`, { recursive: true });
+  fs.cpSync(`${kaizen}/tools`, `${claude}/kaizen/tools`, { recursive: true });
   return { home, claude, kaizen, bin: tmp() };
 }
 
@@ -674,27 +675,33 @@ test('pi: an unreadable manifest is UNKNOWN, and a missing ~/.pi is MISSING even
 });
 
 // ---- guards ----
-const GUARDS = ['danger-guard', 'sensitive-path-guard', 'commit-guard'];
+const GUARDS = ['danger-guard', 'sensitive-path-guard', 'commit-guard', 'install-gate'];
+// The judge rules live inside sensitive-path-guard and deny in every mode, so their line always says enforce.
+const JUDGE = 'OK guard-judge: enforce';
+const okLines = [...GUARDS.map((n) => `OK guard-${n}: log`), JUDGE].sort();
 const guardLines = (r) => r.lines.filter((l) => /^(OK|BROKEN|UNKNOWN|MISSING) guard-/.test(l));
 
 test('a healthy profile prints one OK line per guard with its mode', () => {
   const p = profile();
   const r = run(p);
   assert.equal(r.code, 0, r.out + r.err);
-  assert.deepEqual(guardLines(r).sort(), GUARDS.map((n) => `OK guard-${n}: log`).sort());
+  assert.deepEqual(guardLines(r).sort(), okLines);
+  assert.ok(r.lines.includes('OK hook-tripwire: advisory'), r.out);
   w(`${p.claude}/kaizen/guards.json`, JSON.stringify({ guards: { 'danger-guard': { mode: 'enforce' } }, allow: [] }));
   const e = run(p);
   assert.equal(e.code, 0, e.out + e.err);
   assert.ok(e.lines.includes('OK guard-danger-guard: enforce'), e.out);
   assert.ok(e.lines.includes('OK guard-commit-guard: log'), e.out);
+  assert.ok(e.lines.includes(JUDGE), e.out);
 });
 
 test('a Claude Code older than 2.1.295 breaks every guard line, a newer one does not', () => {
   const p = profile();
   for (const [version, ok] of [['2.1.294', false], ['2.0.999', false], ['2.1.295', true], ['2.1.337', true], ['2.2.0', true], ['3.0.0', true], ['10.0.0', true]]) {
     const r = run(p, [], { version });
-    assert.equal(guardLines(r).length, GUARDS.length, version);
+    assert.equal(guardLines(r).length, GUARDS.length + 1, version);
     for (const l of guardLines(r)) assert.match(l, ok ? /^OK guard-/ : /^BROKEN guard-.*2\.1\.295/, `${version}: ${l}`);
+    assert.ok(r.lines.includes('OK hook-tripwire: advisory'), `${version}: the tripwire needs no onFailure`);
     assert.equal(r.code, ok ? 0 : 1, version);
   }
 });
@@ -704,7 +711,7 @@ test('a Claude Code version that cannot be read makes every guard line UNKNOWN',
   for (const version of ['', 'garbage', 'v2.1']) {
     const r = run(p, [], { version });
     for (const l of guardLines(r)) assert.match(l, /^UNKNOWN guard-.*version/, `${version}: ${l}`);
-    assert.equal(guardLines(r).length, GUARDS.length);
+    assert.equal(guardLines(r).length, GUARDS.length + 1);
     assert.equal(r.code, 3, version);
   }
 });
@@ -717,7 +724,7 @@ test('the version comes from `claude --version` on PATH when it is not injected'
     else { w(`${p.bin}/claude`, `#!/bin/sh\necho "${text}"\n`); fs.chmodSync(`${p.bin}/claude`, 0o755); }
   };
   stub('2.1.337 (Claude Code)');
-  assert.deepEqual(guardLines(run(p, [], { version: null })).sort(), GUARDS.map((n) => `OK guard-${n}: log`).sort());
+  assert.deepEqual(guardLines(run(p, [], { version: null })).sort(), okLines);
   stub('2.1.200 (Claude Code)');
   for (const l of guardLines(run(p, [], { version: null }))) assert.match(l, /^BROKEN guard-/);
   fs.rmSync(p.bin, { recursive: true, force: true });
@@ -793,4 +800,82 @@ test('a guard with no entry in settings.json is BROKEN, and an unreadable settin
   assert.match(guardLines(run(p)).find((l) => l.includes('commit-guard')), /^BROKEN guard-commit-guard: /);
   w(`${p.claude}/settings.json`, '{ not json');
   for (const l of guardLines(run(p))) assert.match(l, /^UNKNOWN guard-/);
+});
+
+// ---- judge rules and tripwire ----
+// A sensitive-path-guard that starts and exits 0 for harmless input but never denies the judge store.
+const SILENT = 'process.stdin.resume();\nprocess.stdin.on("end", () => process.exit(0));\n';
+const judgeLine = (r) => line(r, 'guard-judge');
+
+test('the judge line stays enforce whatever the sensitive-path-guard mode, and follows that guard when it is broken', () => {
+  const p = profile();
+  w(`${p.claude}/kaizen/guards.json`, JSON.stringify({ guards: { 'sensitive-path-guard': { mode: 'log' } }, allow: [] }));
+  assert.equal(judgeLine(run(p)), JUDGE);
+  const file = `${p.claude}/kaizen/hooks/sensitive-path-guard/sensitive-path-guard.mjs`;
+  fs.writeFileSync(file, 'process.exit(1);\n');
+  const r = run(p);
+  assert.match(judgeLine(r), /^BROKEN guard-judge: /, r.out);
+  assert.equal(r.code, 1);
+  fs.rmSync(`${p.claude}/kaizen/hooks/sensitive-path-guard`, { recursive: true });
+  assert.match(judgeLine(run(p)), /^BROKEN guard-judge: .*not installed/);
+  fs.cpSync(`${REPO}/hooks/sensitive-path-guard`, `${p.claude}/kaizen/hooks/sensitive-path-guard`, { recursive: true });
+  assert.equal(judgeLine(run(p, [], { version: '2.1.294' })).split(':')[0], 'BROKEN guard-judge');
+  assert.match(judgeLine(run(p, [], { version: '' })), /^UNKNOWN guard-judge: /);
+});
+
+test('a sensitive-path-guard that no longer denies the judge store makes the judge line BROKEN while its own line stays OK', () => {
+  const p = profile();
+  fs.writeFileSync(`${p.claude}/kaizen/hooks/sensitive-path-guard/sensitive-path-guard.mjs`, SILENT);
+  const r = run(p);
+  assert.equal(line(r, 'guard-sensitive-path-guard'), 'OK guard-sensitive-path-guard: log');
+  assert.match(judgeLine(r), /^BROKEN guard-judge: .*judge/, r.out);
+  assert.equal(r.code, 1);
+});
+
+test('the judge smoke runs for a subagent, leaves the profile and the named judge home untouched', () => {
+  const p = profile();
+  const named = tmp();
+  const before = snapshot(p.home);
+  const r = run(p, [], { env: { KAIZEN_JUDGE_HOME: named } });
+  assert.equal(judgeLine(r), JUDGE, r.out + r.err);
+  assert.equal(snapshot(p.home), before);
+  assert.deepEqual(fs.readdirSync(named), []);
+});
+
+test('hook-tripwire is OK only when the script and the judge tools are installed, wired on SubagentStop and able to write a verdict', () => {
+  const tripwireLine = (r) => line(r, 'hook-tripwire');
+  const p = profile();
+  assert.equal(tripwireLine(run(p)), 'OK hook-tripwire: advisory');
+
+  const q = profile();
+  fs.rmSync(`${q.claude}/kaizen/hooks/judge-tripwire`, { recursive: true });
+  assert.match(tripwireLine(run(q)), /^BROKEN hook-tripwire: .*not installed/);
+
+  const t = profile();
+  fs.rmSync(`${t.claude}/kaizen/tools/judge`, { recursive: true });
+  assert.match(tripwireLine(run(t)), /^BROKEN hook-tripwire: /);
+
+  const d = profile();
+  fs.writeFileSync(`${d.claude}/kaizen/hooks/judge-tripwire/judge-tripwire.mjs`, 'process.exit(0);\n');
+  assert.match(tripwireLine(run(d)), /^BROKEN hook-tripwire: .*verdict/);
+
+  const s = profile();
+  const settings = healthyHooks(s);
+  delete settings.hooks.SubagentStop;
+  saveSettings(s, settings);
+  const r = run(s);
+  assert.match(tripwireLine(r), /^BROKEN hook-tripwire: .*SubagentStop/, r.out);
+  assert.equal(r.code, 1);
+  w(`${s.claude}/settings.json`, '{ not json');
+  assert.match(tripwireLine(run(s)), /^UNKNOWN hook-tripwire: /);
+});
+
+test('the tripwire smoke writes only into a temporary judge home', () => {
+  const p = profile();
+  const named = tmp();
+  const before = snapshot(p.home);
+  const r = run(p, [], { env: { KAIZEN_JUDGE_HOME: named } });
+  assert.equal(line(r, 'hook-tripwire'), 'OK hook-tripwire: advisory', r.out);
+  assert.equal(snapshot(p.home), before);
+  assert.deepEqual(fs.readdirSync(named), []);
 });

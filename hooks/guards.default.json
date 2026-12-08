@@ -8,6 +8,9 @@
     },
     "commit-guard": {
       "mode": "log"
+    },
+    "install-gate": {
+      "mode": "log"
     }
   },
   "allow": []

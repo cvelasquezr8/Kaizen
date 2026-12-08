@@ -6,6 +6,9 @@
 // Guards (hooks of the snippet registered with onFailure "block"): one line each, `OK guard-<name>: <mode>`; BROKEN when the
 // installed script is missing, fails a harmless smoke input, or Claude Code is older than 2.1.295 (it ignores onFailure);
 // UNKNOWN when the Claude Code version cannot be read (KAIZEN_CLAUDE_VERSION replaces `claude --version`, tests only).
+// The judge rules live inside sensitive-path-guard and deny in every mode: `OK guard-judge: enforce` when that guard is OK
+// and really denies a subagent's read of the judge store. The SubagentStop tripwire is advisory (onFailure does not apply to
+// it): `OK hook-tripwire: advisory` when it and the judge tools it imports are installed, wired, and write a verdict.
 // UNKNOWN: the item could not be read or parsed. Parser messages and config values are never printed.
 //
 // Usage: node checks/doctor.mjs [--home <dir>] [--kaizen <dir>] [--project <dir>]   (default: the home folder and the repo root)
@@ -240,14 +243,17 @@ function claudeVersion() {
 const olderThan = (v, min) => { for (let i = 0; i < min.length; i++) if (v[i] !== min[i]) return v[i] < min[i]; return false; };
 
 // Runs the installed guard with a harmless Bash input in a temporary guard home (a copy of the real guards.json, so a bad
-// config shows up too), and returns why it failed, or null when it exited 0. Only the exit status is reported.
-function smokeFailure(script, config) {
+// config shows up too), and returns why it failed, or null when it exited 0. Only the exit status is reported. With `call`
+// (a subagent's tool call) the answer must also be a deny.
+const HARMLESS = { tool_name: 'Bash', tool_input: { command: 'echo kaizen-doctor' } };
+function smokeFailure(script, config, call = HARMLESS) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-doctor-'));
   try {
     if (config) fs.copyFileSync(config, path.join(dir, 'guards.json'));
-    const input = JSON.stringify({ hook_event_name: 'PreToolUse', session_id: 'doctor-smoke', cwd: dir, tool_name: 'Bash', tool_input: { command: 'echo kaizen-doctor' } });
+    const input = JSON.stringify({ hook_event_name: 'PreToolUse', session_id: 'doctor-smoke', cwd: dir, ...call });
     const r = spawnSync(process.execPath, [script], { input, encoding: 'utf8', timeout: 10000, env: { ...process.env, KAIZEN_GUARD_HOME: dir } });
-    return r.status === 0 ? null : r.error ? 'the guard could not run' : `exit ${r.status}`;
+    if (r.status !== 0) return r.error ? 'the guard could not run' : `exit ${r.status}`;
+    return call !== HARMLESS && !/"permissionDecision":"deny"/.test(r.stdout) ? 'it did not deny' : null;
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -284,6 +290,42 @@ for (const [name, where] of guards) {
     return ['OK', mode];
   });
 }
+
+// The judge rules are part of sensitive-path-guard: they inherit its state (script, wiring, config, Claude Code version) and
+// add a smoke call that only they deny. Their mode is fixed, so guards.json does not matter.
+check('guard-judge', () => {
+  const base = results.find((r) => r.item === 'guard-sensitive-path-guard');
+  if (!base) return ['UNKNOWN', 'sensitive-path-guard, which holds the judge rules, is not registered in the snippet'];
+  if (base.status !== 'OK') return [base.status, `the judge rules live in sensitive-path-guard: ${base.detail}`];
+  const store = { agent_id: 'doctor-smoke', agent_type: 'worker', tool_name: 'Read', tool_input: { file_path: path.join(os.homedir(), '.kaizen', 'judge.json') } };
+  const configFile = path.join(installedKaizen, 'guards.json');
+  const failed = smokeFailure(path.join(installedKaizen, 'hooks', 'sensitive-path-guard', 'sensitive-path-guard.mjs'), loadJson(configFile).data ? configFile : null, store);
+  return failed ? ['BROKEN', `the judge rules did not deny a subagent's read of the judge store (${failed})`] : ['OK', 'enforce'];
+});
+
+// The tripwire is advisory: SubagentStop cannot block, so there is no onFailure, no mode and no version floor. It must run
+// from the installed folder with the judge tools it imports, be wired on SubagentStop, and write a verdict for a subagent
+// whose transcript is missing (a temporary judge home, so the real one is never touched).
+check('hook-tripwire', () => {
+  const script = path.join(installedKaizen, 'hooks', 'judge-tripwire', 'judge-tripwire.mjs');
+  const absent = [script, ...['judge', 'tripwire'].map((n) => path.join(installedKaizen, 'tools', 'judge', `${n}.mjs`))].filter((f) => !isFile(f));
+  if (absent.length) return ['BROKEN', `${absent.map((f) => path.basename(f)).join(', ')} not installed; run the Hooks install step`];
+  if (settings.error) return ['UNKNOWN', `cannot read settings.json: ${settings.error}`];
+  if (!settings.data) return ['BROKEN', 'settings.json is missing; run the Hooks install step'];
+  const running = (Array.isArray(settings.data.hooks?.SubagentStop) ? settings.data.hooks.SubagentStop : [])
+    .some((g) => (Array.isArray(g?.hooks) ? g.hooks : []).some((h) => h?.type === 'command' && samePath(scriptOf(h.command) ?? '', script)));
+  if (!running) return ['BROKEN', 'settings.json has no SubagentStop entry running it; run the Hooks install step'];
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-doctor-'));
+  try {
+    const input = JSON.stringify({ hook_event_name: 'SubagentStop', session_id: 'doctor-smoke', cwd: dir, agent_id: 'doctor-smoke', agent_type: 'worker', agent_transcript_path: path.join(dir, 'missing.jsonl') });
+    const store = path.join(dir, 'store');
+    spawnSync(process.execPath, [script], { input, encoding: 'utf8', timeout: 10000, env: { ...process.env, KAIZEN_JUDGE_HOME: store } });
+    const verdict = loadJson(path.join(store, 'runs', 'doctor-smoke.json')).data?.verdict;
+    return verdict === 'could-not-check' ? ['OK', 'advisory'] : ['BROKEN', 'it wrote no verdict for a smoke input'];
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 check('tools', () => {
   const missing = TOOLS.filter((n) => !isFile(path.join(kaizen, 'tools', n, `${n}.mjs`))).map((n) => `tools/${n}`);

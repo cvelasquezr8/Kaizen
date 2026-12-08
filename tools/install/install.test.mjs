@@ -218,7 +218,7 @@ test('fresh install writes every owned file, the manifest, the core block and th
   const settings = json(`${target}/settings.json`);
   assert.equal(settings.theme, 'dark');
   assert.deepEqual(settings.hooks.Stop[0], SETTINGS.hooks.Stop[0]);
-  assert.deepEqual(m.hooks.map((h) => h.event).sort(), ['PostToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'Stop']);
+  assert.deepEqual(m.hooks.map((h) => h.event).sort(), ['PostToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'Stop', 'SubagentStop']);
   for (const h of m.hooks) {
     assert.ok(h.command.includes(`${target}/kaizen/hooks/`) && !h.command.includes('<KAIZEN_HOME>'));
     assert.ok(settings.hooks[h.event].some((g) => g.hooks.some((x) => x.command === h.command)));
@@ -558,7 +558,7 @@ test('[F7] an upgrade removes a recorded hook that left the snippet, and its scr
   assert.match(r.out, /^remove kaizen\/hooks\/task-close-check\/task-close-check\.mjs$/m);
   assert.deepEqual(json(`${target}/settings.json`).hooks.Stop, SETTINGS.hooks.Stop);
   assert.ok(!fs.existsSync(`${target}/kaizen/hooks/task-close-check`));
-  assert.deepEqual(manifestOf(target).hooks.map((h) => h.event).sort(), ['PostToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse']);
+  assert.deepEqual(manifestOf(target).hooks.map((h) => h.event).sort(), ['PostToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'SubagentStop']);
   assert.ok(fs.existsSync(`${target}/kaizen/backups/${stamp(5)}/settings.json`));
 });
 
@@ -1424,6 +1424,7 @@ test('a manifest whose replaced hooks have the wrong shape stops with exit 1 and
 const GUARD_MATCHER = {
   'danger-guard': 'Bash|PowerShell',
   'commit-guard': 'Bash|PowerShell',
+  'install-gate': 'Bash|PowerShell',
   'sensitive-path-guard': 'Read|Write|Edit|NotebookEdit|Grep|Glob|Bash|PowerShell',
 };
 const guardScript = (target, name) => `${target}/kaizen/hooks/${name}/${name}.mjs`;
@@ -1564,4 +1565,55 @@ test('with no earlier manifest an entry that already runs a wanted command is re
 
   assert.equal((await step(root, ['--target', target, '--uninstall', '--yes'], 6)).code, 0);
   assert.deepEqual(json(`${target}/settings.json`), mine);
+});
+
+// ---- judge rules and tripwire ----
+const TRIPWIRE = 'judge-tripwire';
+
+test('install wires the tripwire on SubagentStop with a 60 s timeout, no matcher and no onFailure, and creates no judge store', async () => {
+  const root = fakeRoot();
+  const { home, target } = profile();
+  write(`${target}/settings.json`, settingsText(SETTINGS));
+  const r = await step(root, yes(target), 0);
+  assert.equal(r.code, 0, r.out + r.err);
+  const s = json(`${target}/settings.json`);
+  assert.deepEqual(s.hooks.SubagentStop, [{ hooks: [{ type: 'command', command: `node "${guardScript(target, TRIPWIRE)}"`, timeout: 60 }] }]);
+  assert.ok(manifestOf(target).hooks.some((h) => h.event === 'SubagentStop' && h.command === s.hooks.SubagentStop[0].hooks[0].command));
+  assert.ok(!('judge-tripwire' in json(`${target}/kaizen/guards.json`).guards), 'an advisory hook has no mode');
+  assert.ok(!('judge' in json(`${target}/kaizen/guards.json`).guards), 'the judge rules have no mode entry: they deny in every mode');
+  for (const f of ['.kaizen', '.claude/judge.json', '.claude/kaizen/judge.json', '.claude/kaizen/judge', '.claude/kaizen/runs', '.claude/kaizen/scores']) assert.ok(!fs.existsSync(`${home}/${f}`), f);
+});
+
+test('the installed tripwire and install gate run from the installed layout', async () => {
+  const root = fakeRoot();
+  const project = tmp();
+  const target = `${project}/.claude`;
+  const store = tmp();
+  assert.equal((await step(root, yes(target), 0)).code, 0);
+  const env = { ...process.env, KAIZEN_JUDGE_HOME: store };
+  delete env.KAIZEN_GUARD_HOME;
+  const hook = spawnSync(process.execPath, [guardScript(target, TRIPWIRE)], { input: JSON.stringify({ hook_event_name: 'SubagentStop', session_id: 's1', cwd: project, agent_id: 'a1', agent_type: 'worker', agent_transcript_path: `${project}/missing.jsonl` }), env, encoding: 'utf8' });
+  assert.equal(hook.status, 0, hook.stderr);
+  assert.equal(json(`${store}/runs/a1.json`).verdict, 'could-not-check');
+  const gate = spawnSync(process.execPath, [guardScript(target, 'install-gate')], { input: JSON.stringify({ hook_event_name: 'PreToolUse', session_id: 's1', cwd: project, tool_name: 'Bash', tool_input: { command: 'echo hi' } }), env, encoding: 'utf8' });
+  assert.equal(gate.status, 0, gate.stderr);
+  assert.equal(gate.stdout, '');
+});
+
+test('uninstall removes the tripwire entry and leaves a judge store folder exactly as it was', async () => {
+  const root = fakeRoot();
+  const { home, target } = profile();
+  write(`${home}/.kaizen/judge.json`, '{"root":"0123456789abcdef0123456789abcdef"}');
+  write(`${home}/.kaizen/runs/a1.json`, '{"verdict":"clean"}');
+  write(`${home}/.kaizen/scores/item.md`, 'score\r\n');
+  write(`${target}/settings.json`, settingsText(SETTINGS));
+  const before = snap(`${home}/.kaizen`, true);
+  assert.equal((await step(root, yes(target), 0)).code, 0);
+  assert.deepEqual(snap(`${home}/.kaizen`, true), before);
+  const u = await step(root, ['--target', target, '--uninstall', '--yes'], 5);
+  assert.equal(u.code, 0, u.out + u.err);
+  assert.match(u.out, /^remove hook SubagentStop \* node .*judge-tripwire/m);
+  assert.deepEqual(snap(`${home}/.kaizen`, true), before);
+  assert.deepEqual(json(`${target}/settings.json`), SETTINGS);
+  for (const f of ['kaizen/hooks/judge-tripwire', 'kaizen/tools/judge', 'kaizen/hooks/install-gate']) assert.ok(!fs.existsSync(`${target}/${f}`), f);
 });

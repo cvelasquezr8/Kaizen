@@ -24,6 +24,12 @@
         "hooks": [
           { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/commit-guard/commit-guard.mjs\"", "timeout": 5, "onFailure": "block" }
         ]
+      },
+      {
+        "matcher": "Bash|PowerShell",
+        "hooks": [
+          { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/install-gate/install-gate.mjs\"", "timeout": 5, "onFailure": "block" }
+        ]
       }
     ],
     "PostToolUse": [
@@ -31,6 +37,13 @@
         "matcher": "Agent|Task",
         "hooks": [
           { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/watchdog-auto-start/watchdog-auto-start.mjs\"", "asyncRewake": true, "timeout": 14400 }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/judge-tripwire/judge-tripwire.mjs\"", "timeout": 60 }
         ]
       }
     ],
