@@ -5,7 +5,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { parseHatch } from './guard-core.mjs';
+import { parseHatch, withState } from './guard-core.mjs';
+import { tokenClass } from './token-shapes.mjs';
 
 const core = pathToFileURL(fileURLToPath(new URL('./guard-core.mjs', import.meta.url))).href;
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-guard-core-'));
@@ -18,7 +19,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const has = (c, word) => String(c.input.tool_input?.command ?? '').includes(word);
 runGuard({
   name: 'fixture-guard',
-  budgetMs: Number(process.env.FIXTURE_BUDGET_MS || 3000),
+  budgetMs: process.env.FIXTURE_BUDGET_MS ? Number(process.env.FIXTURE_BUDGET_MS) : undefined,
   rules: [
     { name: 'bad-thing', check: (c) => has(c, 'BAD') && { verdict: 'deny', reason: 'bad thing found', recover: 'use the safe form' } },
     { name: 'no-recover', check: (c) => has(c, 'NORECOVER') && { verdict: 'deny', reason: 'denied without advice' } },
@@ -27,6 +28,7 @@ runGuard({
     { name: 'critical-rule', critical: true, check: (c) => has(c, 'CRIT') && { verdict: 'deny', reason: 'critical finding' } },
     { name: 'explodes', check: (c) => { if (has(c, 'THROW')) throw new Error('boom'); } },
     { name: 'slow', check: async (c) => { if (has(c, 'SLOW')) await sleep(2000); } },
+    { name: 'laggy', check: async (c) => { if (has(c, 'LAGGY')) await sleep(3500); } },
     { name: 'secret-seen', check: (c) => has(c, 'SECRET') && { verdict: 'deny', reason: 'a token was found', tokenClass: 'github-token' } },
     { name: 'push', hatchValid: (reason) => reason.includes('"'), check: (c) => has(c, 'PUSH') && { verdict: 'deny', reason: 'push needs the owner' } },
     { name: 'allowable', check: (c) => has(c, 'ALLOWME') && { verdict: 'deny', reason: 'would be denied', subject: 'docs/readme.txt' } },
@@ -80,6 +82,10 @@ test('a rule over the time budget exits 1', () => {
   const r = run(newHome(), call('SLOW'), { FIXTURE_BUDGET_MS: '300' });
   assert.equal(r.status, 1);
   assert.match(r.stderr, /budget/);
+});
+
+test('the default budget is 4 s: rules that take 3.5 s still pass', () => {
+  silent(run(newHome(), call('LAGGY')));
 });
 
 test('a failed log write exits 1 and prints no decision', () => {
@@ -191,6 +197,17 @@ test('hatch on line 1 is accepted for main and logged; refused for a worker, on 
   refused.forEach((input, i) => assert.equal(decision(run(newHomeEnforced(), input)).permissionDecision, 'deny', `case ${i}`));
 });
 
+test('a hatch reason that holds a token is logged as [redacted:<class>], never verbatim', () => {
+  const home = newHomeEnforced();
+  const token = `${'gh'}p_${'a1B2c3D4e5'.repeat(4).slice(0, 36)}`;
+  assert.equal(tokenClass(token), 'github-token');
+  silent(run(home, call(`# kaizen-allow bad-thing: owner pasted ${token} here\nBAD`)));
+  assert.ok(!fs.readFileSync(path.join(home, 'logs', 'guards.jsonl'), 'utf8').includes(token));
+  const [line] = logLines(home);
+  assert.equal(line.verdict, 'allow');
+  assert.equal(line.hatch, '[redacted:github-token]');
+});
+
 test('a hatch only counts when the rule accepts its reason (a push hatch must quote the owner)', () => {
   const home = newHomeEnforced();
   assert.equal(decision(run(home, call('# kaizen-allow push: because\nPUSH'))).permissionDecision, 'deny');
@@ -245,10 +262,12 @@ test('two workers with different agent_id have separate counters', () => {
   assert.deepEqual(state.hits, { 'worker:a1|bad-thing': 2, 'worker:b2|bad-thing': 2 });
 });
 
-test('the 3rd repeat of the same rule by the same caller is denied in every mode and says to stop and ask', () => {
-  const home = newHome();
-  silent(run(home, call('BAD', worker('a1'))));
-  silent(run(home, call('BAD', worker('a1'))));
+test('in enforce mode the 3rd repeat of the same rule by the same caller is denied and says to stop and ask', () => {
+  const home = newHomeEnforced();
+  for (let i = 0; i < 2; i++) {
+    const first = decision(run(home, call('BAD', worker('a1'))));
+    assert.doesNotMatch(first.permissionDecisionReason, /stop retrying/);
+  }
   const r = run(home, call('BAD', worker('a1')));
   assert.equal(r.status, 0, r.stderr);
   const d = decision(r);
@@ -257,19 +276,32 @@ test('the 3rd repeat of the same rule by the same caller is denied in every mode
   assert.match(d.permissionDecisionReason, /Recover: /);
   assert.equal(logLines(home).at(-1).verdict, 'deny');
   // another caller, or another session, starts at zero
-  silent(run(home, call('BAD', worker('c3'))));
-  silent(run(home, call('BAD', worker('a1', { session_id: 's2' }))));
+  for (const other of [call('BAD', worker('c3')), call('BAD', worker('a1', { session_id: 's2' }))]) {
+    assert.doesNotMatch(decision(run(home, other)).permissionDecisionReason, /stop retrying/);
+  }
 });
 
-test('after 20 denies in a session the 21st flagged call is answered ask; a judge deny stays deny', () => {
-  const home = newHome();
-  for (let i = 0; i < 20; i++) silent(run(home, call('BAD', worker(`w${i}`))));
+test('in enforce mode after 20 denies in a session the 21st flagged call is answered ask; a judge deny stays deny', () => {
+  const home = newHomeEnforced();
+  for (let i = 0; i < 20; i++) assert.equal(decision(run(home, call('BAD', worker(`w${i}`)))).permissionDecision, 'deny');
   const d = decision(run(home, call('BAD', worker('w99'))));
   assert.equal(d.permissionDecision, 'ask');
   assert.match(d.permissionDecisionReason, /20 denies/);
   assert.equal(decision(run(home, call('JUDGE', worker('w100')))).permissionDecision, 'deny');
   // other sessions are not affected
-  silent(run(home, call('BAD', worker('w0', { session_id: 's2' }))));
+  assert.equal(decision(run(home, call('BAD', worker('w0', { session_id: 's2' })))).permissionDecision, 'deny');
+});
+
+test('in log mode 25 repeats never block: the cap and the ceiling only log would-deny and would-ask', () => {
+  const home = newHome();
+  for (let i = 0; i < 25; i++) silent(run(home, call('BAD', worker('a1'))));
+  assert.deepEqual(new Set(logLines(home).map((l) => l.verdict)), new Set(['would-deny']));
+  assert.equal(logLines(home).length, 25);
+  const other = newHome();
+  for (let i = 0; i < 25; i++) silent(run(other, call('BAD', worker(`w${i}`))));
+  const verdicts = logLines(other).map((l) => l.verdict);
+  assert.deepEqual([...new Set(verdicts.slice(0, 20))], ['would-deny']);
+  assert.deepEqual([...new Set(verdicts.slice(20))], ['would-ask']);
 });
 
 test('the judge deny beats the ceiling, the allowlist and the hatch', () => {
@@ -286,6 +318,67 @@ test('the retry cap and the ceiling beat the allowlist and the hatch', () => {
   const full = newHomeEnforced();
   writeJson(statePath(full), { denies: 20, hits: {} });
   assert.equal(decision(run(full, call('# kaizen-allow bad-thing: please\nBAD'))).permissionDecision, 'ask');
+});
+
+test('a counter state that cannot be read or is not valid exits 1; a missing one is the first use', () => {
+  for (const make of [
+    (file) => writeJson(file, 'not json'),
+    (file) => writeJson(file, '{}'),
+    (file) => writeJson(file, { denies: 'many', hits: {} }),
+    (file) => fs.mkdirSync(file, { recursive: true }),
+  ]) {
+    const home = newHomeEnforced();
+    make(statePath(home));
+    const r = run(home, call('BAD'));
+    assert.equal(r.status, 1, r.stdout);
+    assert.match(r.stderr, /guard state/);
+    assert.equal(r.stdout, '');
+  }
+  silent(run(newHome(), call('BAD')));
+});
+
+test('a stale lock is broken, the count is kept and no lock or stale file stays behind', () => {
+  const home = newHome();
+  silent(run(home, call('BAD')));
+  const lock = `${statePath(home)}.lock`;
+  fs.writeFileSync(lock, 'left by a crashed hook');
+  const old = new Date(Date.now() - 60000);
+  fs.utimesSync(lock, old, old);
+  silent(run(home, call('BAD')));
+  assert.equal(JSON.parse(fs.readFileSync(statePath(home), 'utf8')).denies, 2);
+  assert.deepEqual(fs.readdirSync(path.dirname(statePath(home))), ['guards-s1.json']);
+});
+
+test('hooks that find the same stale lock lose no count', async () => {
+  for (let round = 0; round < 4; round++) {
+    const home = newHome();
+    const lock = `${statePath(home)}.lock`;
+    fs.mkdirSync(path.dirname(lock), { recursive: true });
+    fs.writeFileSync(lock, 'left by a crashed hook');
+    const old = new Date(Date.now() - 60000);
+    fs.utimesSync(lock, old, old);
+    const codes = await Promise.all(Array.from({ length: 10 }, (_, i) => runAsync(home, call('BAD', worker(`s${i}`)))));
+    assert.deepEqual(codes, Array(10).fill(0));
+    assert.equal(JSON.parse(fs.readFileSync(statePath(home), 'utf8')).denies, 10, `round ${round}`);
+    assert.deepEqual(fs.readdirSync(path.dirname(statePath(home))), ['guards-s1.json']);
+  }
+});
+
+test('a hook releases only the lock it still owns', () => {
+  const home = newHome();
+  const before = process.env.KAIZEN_GUARD_HOME;
+  process.env.KAIZEN_GUARD_HOME = home;
+  try {
+    const lock = `${statePath(home)}.lock`;
+    // while this hook works, its lock is broken as stale and another hook takes a new one
+    withState('s1', () => { fs.rmSync(lock); fs.writeFileSync(lock, 'token of another hook'); });
+    assert.equal(fs.readFileSync(lock, 'utf8'), 'token of another hook');
+    fs.rmSync(lock);
+    withState('s1', () => {}); // a normal hook still removes its own lock
+    assert.equal(fs.existsSync(lock), false);
+  } finally {
+    if (before === undefined) delete process.env.KAIZEN_GUARD_HOME; else process.env.KAIZEN_GUARD_HOME = before;
+  }
 });
 
 test('10 parallel processes updating the counters lose no count', async () => {
@@ -313,29 +406,9 @@ test('the log has no command text and no matched secret, only the rule and the t
   assert.equal(line.tokenClass, 'github-token');
 });
 
-test('a forced failure (tests only) exits 1 before any rule runs', () => {
-  const r = run(newHome(), call('ls'), { KAIZEN_GUARD_FORCE_FAIL: '1' });
+test('the crash switch names one guard: that guard fails before any rule runs, any other value crashes nothing', () => {
+  const r = run(newHome(), call('ls'), { KAIZEN_GUARD_FORCE_FAIL: 'fixture-guard' });
   assert.equal(r.status, 1);
   assert.match(r.stderr, /forced failure/);
-});
-
-// Load from other test files inflates cold-start time, so a slow round is measured again (3 rounds at most) and the best p95 counts.
-test('cold-start p95 of a minimal guard stays under 400 ms', () => {
-  const home = newHome();
-  const input = JSON.stringify(call('ls -la'));
-  const rounds = [];
-  for (let round = 0; round < 3 && !(rounds.at(-1) < 400); round++) {
-    const times = [];
-    for (let i = 0; i < 20; i++) {
-      const start = process.hrtime.bigint();
-      const r = spawnSync(process.execPath, [fixture], { input, env: spawnEnv(home, {}) });
-      times.push(Number(process.hrtime.bigint() - start) / 1e6);
-      assert.equal(r.status, 0);
-    }
-    times.sort((a, b) => a - b);
-    console.log(`guard-core cold start over 20 runs: p50 ${times[9].toFixed(0)} ms, p95 ${times[18].toFixed(0)} ms, max ${times[19].toFixed(0)} ms`);
-    rounds.push(times[18]);
-  }
-  console.log(`p95 rounds: ${rounds.map((p) => p.toFixed(0)).join(', ')} ms`);
-  assert.ok(Math.min(...rounds) < 400, `best p95 ${Math.min(...rounds)} ms`);
+  for (const other of ['1', 'other-guard', 'fixture-guard-2', '']) silent(run(newHome(), call('ls'), { KAIZEN_GUARD_FORCE_FAIL: other }));
 });

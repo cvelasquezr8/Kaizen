@@ -218,7 +218,7 @@ test('hatch: the main thread can open one command with a reason; a worker cannot
 
 test('infrastructure failure: bad input or a forced failure exits 1 with a reason', async () => {
   for (const raw of ['', 'not json']) assert.equal((await send('Read', {}, { raw })).status, 1);
-  const r = await send('Read', { file_path: 'a' }, { env: { KAIZEN_GUARD_FORCE_FAIL: '1' } });
+  const r = await send('Read', { file_path: 'a' }, { env: { KAIZEN_GUARD_FORCE_FAIL: 'sensitive-path-guard' } });
   assert.deepEqual([r.status, r.stdout], [1, '']);
   assert.match(r.stderr, /^sensitive-path-guard: /);
 });

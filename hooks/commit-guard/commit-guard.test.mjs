@@ -231,7 +231,7 @@ test('any git error is an infrastructure failure: exit 1 with a reason and no ou
 });
 
 test('a forced failure (the crash switch of the guard core) exits 1 with a reason and no output', async () => {
-  const r = await send('echo hi', { env: { KAIZEN_GUARD_FORCE_FAIL: '1' } });
+  const r = await send('echo hi', { env: { KAIZEN_GUARD_FORCE_FAIL: 'commit-guard' } });
   assert.deepEqual([r.status, r.stdout], [1, '']);
   assert.match(r.stderr, /^commit-guard: /);
 });

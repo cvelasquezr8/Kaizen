@@ -12,15 +12,16 @@
 // Infrastructure failure (bad stdin, a bad guards.json, a throwing or too slow rule, a failed log write): a reason on
 // stderr and exit 1, which a hook registered with onFailure "block" turns into a blocked call in every mode.
 // Environment, for tests only: KAIZEN_GUARD_HOME replaces the guard home (guards.json, logs/, state/);
-// KAIZEN_GUARD_FORCE_FAIL=1 makes the guard fail at once.
+// KAIZEN_GUARD_FORCE_FAIL=<guard name> makes that guard (and no other) fail at once.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { tokenClass } from './token-shapes.mjs';
 
 const REPEAT_CAP = 3; // the same caller hitting the same rule this many times in one session is denied
 const SESSION_CEILING = 20; // denies in one session before every further flagged call is answered ask
-const DEFAULT_BUDGET_MS = 3000; // the hook timeout in settings.json is 5 s; node start costs about 0.1 s
+const DEFAULT_BUDGET_MS = 4000; // the hook timeout in settings.json is 5 s; node start costs about 0.1 s, so 4 s leaves room to fail cleanly
 const LOCK_WAIT_MS = 3000;
 const LOCK_STALE_MS = 10000;
 const HATCH_LOG_MAX = 200;
@@ -42,6 +43,9 @@ export function parseHatch(command) {
   const m = /^#\s*kaizen-allow\s+([a-z][a-z0-9-]*):\s*(\S.*?)\s*$/.exec(first);
   return m ? { rule: m[1], reason: m[2] } : null;
 }
+
+// A hatch reason is free text typed into a command, so a pasted token must never reach the log.
+const hatchText = (reason) => { const cls = tokenClass(reason); return cls ? `[redacted:${cls}]` : reason.slice(0, HATCH_LOG_MAX); };
 
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 
@@ -97,30 +101,43 @@ function writeLog(entry) {
 const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
 // Counters are read, changed and renamed into place under a lock file, so parallel hooks lose no count.
-// shortcut: a lock left by a crashed hook is broken after 10 s; two hooks breaking it at the same instant could both
-// proceed, which can only lose one count of a safety brake.
-function withState(session, change) {
+// A lock left by a crashed hook is broken after 10 s by renaming it away (one hook wins the rename), and a hook releases
+// only a lock that still holds its own token. Exported for tests.
+// shortcut: a hook that stats a stale lock just before another hook replaces it could rename the fresh lock away; that
+// needs a lock older than 10 s to be broken twice within microseconds and can only lose one count of a safety brake.
+export function withState(session, change) {
   const file = path.join(guardHome(), 'state', `guards-${String(session || 'unknown').replace(/[^\w-]/g, '_')}.json`);
   const lock = `${file}.lock`;
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const giveUp = Date.now() + LOCK_WAIT_MS;
+  const owner = `${process.pid}.${Math.random().toString(36).slice(2)}`;
   let fd;
   while (fd === undefined) {
     try {
       fd = fs.openSync(lock, 'wx');
+      fs.writeSync(fd, owner);
     } catch (e) {
       if (!['EEXIST', 'EPERM', 'EACCES'].includes(e.code)) throw new InfraFailure(`cannot lock the guard state: ${e.message}`);
-      try { if (Date.now() - fs.statSync(lock).mtimeMs > LOCK_STALE_MS) fs.rmSync(lock, { force: true }); } catch { /* released meanwhile */ }
+      try {
+        if (Date.now() - fs.statSync(lock).mtimeMs > LOCK_STALE_MS) {
+          const stale = `${lock}.${process.pid}.stale`;
+          fs.renameSync(lock, stale);
+          fs.rmSync(stale, { force: true });
+        }
+      } catch { /* released or broken by another hook meanwhile */ }
       if (Date.now() > giveUp) throw new InfraFailure('cannot lock the guard state: timed out');
       sleepSync(5 + Math.floor(Math.random() * 15));
     }
   }
   try {
-    let state = { denies: 0, hits: {} };
+    let state;
     try {
-      const read = JSON.parse(fs.readFileSync(file, 'utf8'));
-      if (isObject(read) && isObject(read.hits) && Number.isInteger(read.denies)) state = read; // an unreadable file restarts the brake
-    } catch { /* first use of the session */ }
+      state = JSON.parse(fs.readFileSync(file, 'utf8'));
+    } catch (e) {
+      if (e.code !== 'ENOENT') throw new InfraFailure(`cannot read the guard state: ${e.message}`); // a damaged file must not reset the brake
+      state = { denies: 0, hits: {} }; // first use of the session
+    }
+    if (!isObject(state) || !isObject(state.hits) || !Number.isInteger(state.denies)) throw new InfraFailure(`the guard state is not valid: ${file}`);
     const before = JSON.stringify(state);
     const result = change(state);
     if (JSON.stringify(state) !== before) {
@@ -135,7 +152,7 @@ function withState(session, change) {
     throw e instanceof InfraFailure ? e : new InfraFailure(`cannot update the guard state: ${e.message}`);
   } finally {
     fs.closeSync(fd);
-    fs.rmSync(lock, { force: true });
+    try { if (fs.readFileSync(lock, 'utf8') === owner) fs.rmSync(lock, { force: true }); } catch { /* the lock was broken meanwhile */ }
   }
 }
 
@@ -162,7 +179,7 @@ async function evaluate(rules, ctx, budgetMs) {
 
 export async function runGuard({ name, rules, budgetMs = DEFAULT_BUDGET_MS }) {
   try {
-    if (process.env.KAIZEN_GUARD_FORCE_FAIL === '1') throw new InfraFailure('forced failure (tests only)');
+    if (process.env.KAIZEN_GUARD_FORCE_FAIL === name) throw new InfraFailure('forced failure (tests only)');
     const input = readInput();
     const config = loadConfig();
     const agentId = typeof input.agent_id === 'string' && input.agent_id ? input.agent_id : '';
@@ -196,14 +213,14 @@ export async function runGuard({ name, rules, budgetMs = DEFAULT_BUDGET_MS }) {
       fs.writeSync(1, JSON.stringify(out));
     };
 
-    // Precedence: judge or critical deny > retry cap > ceiling > allowlist > hatch > mode.
+    // Precedence: judge or critical deny > retry cap > ceiling > allowlist > hatch > mode (cap and ceiling only in enforce mode).
     for (const f of findings) {
       if (f.verdict === 'info') { log(f, 'info'); continue; }
       if (f.rule.judge || f.rule.critical) { log(f, 'deny'); answer('deny', f, f.reason); return; }
 
       const entry = config.allow.find((a) => a.guard === name && a.rule === f.rule.name && typeof f.subject === 'string' && a.re.test(f.subject));
       const hatchOk = !entry && hatch && hatch.rule === f.rule.name && (!f.rule.hatchValid || f.rule.hatchValid(hatch.reason, ctx));
-      const bypass = entry ? { allowlist: entry.reason } : hatchOk ? { hatch: hatch.reason.slice(0, HATCH_LOG_MAX) } : null;
+      const bypass = entry ? { allowlist: entry.reason } : hatchOk ? { hatch: hatchText(hatch.reason) } : null;
       const key = `${caller}|${f.rule.name}`;
 
       let outcome;
@@ -216,7 +233,9 @@ export async function runGuard({ name, rules, budgetMs = DEFAULT_BUDGET_MS }) {
           if (!forced && bypass) return 'allow';
           state.hits[key] = hits + 1;
           state.denies += 1;
-          return forced || (mode === 'enforce' ? 'deny' : 'would-deny');
+          // the cap and the ceiling brake only guards in enforce mode; log mode records what they would have done
+          if (forced) return mode === 'enforce' ? forced : forced === 'repeat' ? 'would-deny' : 'would-ask';
+          return mode === 'enforce' ? 'deny' : 'would-deny';
         });
       }
 

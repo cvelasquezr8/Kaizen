@@ -25,16 +25,16 @@ A rule is `{ name, judge?, critical?, hatchValid?(reason, ctx), check(ctx) }`. `
 - Mode comes from `guards.json`: `{"guards":{"<name>":{"mode":"log"|"enforce"}},"allow":[{"guard","rule","match","reason"}]}`. A missing file means `log`; an invalid one is an infrastructure failure. `match` is a regular expression tested against the finding's `subject`.
 - Precedence: judge or critical deny, then retry cap, ceiling, allowlist, hatch, mode.
 - Hatch: the command's first line is `# kaizen-allow <rule>: <reason>`. Only the main thread may use it. Every use is logged (the `hatch` field holds the reason, cut at 200 characters).
-- Retry cap: the 3rd hit of the same rule by the same caller in a session is denied, in every mode. Ceiling: after 20 denies in a session every further flagged call is answered `ask`, in every mode. A call that no rule flags never touches the counters. Counters live in `state/guards-<session>.json` as `{ denies, hits: { "<caller>|<rule>": n } }`, updated under a lock file with a temp file and a rename. Allowed hits (hatch, allowlist) do not count.
+- Retry cap: the 3rd hit of the same rule by the same caller in a session is denied. Ceiling: after 20 denies in a session every further flagged call is answered `ask`. Both brake only guards in enforce mode; in log mode they are logged as `would-deny` and `would-ask` and nothing is blocked. A call that no rule flags never touches the counters. Counters live in `state/guards-<session>.json` as `{ denies, hits: { "<caller>|<rule>": n } }`, updated under a lock file with a temp file and a rename. Allowed hits (hatch, allowlist) do not count.
 - Log: one JSON line per finding in `logs/guards.jsonl` with `time, session, caller, guard, rule, verdict, hatch, allowlist, reason` (plus `tokenClass`). Verdicts: `would-deny`, `would-ask` (log mode), `deny`, `ask`, `allow` (hatch or allowlist), `info`. Allowed calls with no finding write nothing.
-- Infrastructure failure (bad stdin, bad `guards.json`, a throwing or too slow rule, a failed log write): a reason on stderr and exit 1. Register guards with `onFailure: "block"` so that blocks the call.
+- Infrastructure failure (bad stdin, bad `guards.json`, a throwing or too slow rule, an unreadable or invalid counter state, a failed log write): a reason on stderr and exit 1. The default rule budget is 4000 ms (the hook timeout is 5 s). Register guards with `onFailure: "block"` so that blocks the call.
 
 ## Guard home
 The guard home is the `kaizen/` folder the guard was installed into, found from the script location (`<target>/kaizen/hooks/lib` has `<target>/kaizen/manifest.json` two folders up), so a project-scope install keeps its own config, log and state. A guard run from a clone (no manifest there) uses `~/.claude/kaizen`.
 
 ## Environment (tests only)
 - `KAIZEN_GUARD_HOME`: replaces the guard home, the folder that holds `guards.json`, `logs/` and `state/`. Every test points it at a temp folder.
-- `KAIZEN_GUARD_FORCE_FAIL=1`: makes a guard fail at once, to prove a crash blocks the call.
+- `KAIZEN_GUARD_FORCE_FAIL=<guard name>`: makes that guard, and no other, fail at once, to prove a crash blocks the call. Any other value crashes nothing.
 
 ## Tests
 `node --test hooks/lib/guard-core.test.mjs`, `shell-parse.test.mjs`, `path-policy.test.mjs`, `guard-report.test.mjs`.
