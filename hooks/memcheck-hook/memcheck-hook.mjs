@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// class: advisory - fails open by design: a failed memory check must never block work.
 // PreToolUse hook: check free memory before heavy work (a subagent launch, a test run, a build) and deny the call
 // when memory is low, so the machine is not pushed over its limit. Leftover orphan processes are cleaned first.
 // Usage (hook command): node memcheck-hook.mjs [--need <GB>]   (default 6)

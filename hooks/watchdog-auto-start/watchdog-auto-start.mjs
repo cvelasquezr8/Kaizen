@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// class: advisory - fails open by design: it only wakes the model on a stall, so a failure of the hook must never block work.
 // PostToolUse hook on Agent launches: when a subagent was started in the background, watch its transcript until it
 // finishes or stalls. Register it with asyncRewake so it runs in the background and wakes the model only on exit 2.
 // A background worker that hangs never reports by itself; this replaces starting a watchdog by hand.

@@ -299,3 +299,9 @@ test('the parser split matches the real shell argv (win32)', { skip: process.pla
   }
   t.diagnostic(`win32 argv comparison ${powershell.length} PowerShell + ${cmd.length} cmd`);
 });
+
+test('a forced failure (the crash switch of the guard core) exits 1 with a reason and no output', async () => {
+  const r = await send('echo hi', { env: { KAIZEN_GUARD_FORCE_FAIL: '1' } });
+  assert.deepEqual([r.status, r.stdout], [1, '']);
+  assert.match(r.stderr, /^danger-guard: /);
+});

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// class: advisory - fails open by design: it only nudges, so a failure of the hook must never block a Stop.
 // Stop hook: stay silent unless a task was closed without its two audit reports or without a memory save.
 // It looks at the STATUS.md files this session edited (found in the transcript) and only at the rows those edits
 // set to `done`: an old done row that was not touched this session is never reported. A task counts only if its

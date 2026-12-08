@@ -7,15 +7,17 @@ Read-only validators, no dependencies. Run each from the repo root with Node 20+
 | `check-catalog.mjs` | catalog tables match the owner decisions and the machine (skills, plugins, agents, MCP, hooks) | `CATALOG OK` |
 | `check-method.mjs` | method docs, templates, ROADMAP, CHANGELOG, evidence: headings, triggers, phrases, links, scope scan | `METHOD OK` |
 | `check-skills.mjs` | every skill folder: frontmatter, size, CRLF, scope scan, excluded names, links; a skill with a `vendored:` frontmatter field also needs `license`, `source`, `LICENSE` and `NOTICE.md` (test: `node --test checks/check-skills.test.mjs`) | `SKILLS OK` |
+| `check-hooks.mjs` | every hook folder under `hooks/`: a guard has a test, `onFailure: "block"` in the snippet and a forced-failure test case; any other hook has a `// class: advisory - <reason>` header line (test: `node --test checks/check-hooks.test.mjs`) | `HOOKS OK` |
 
 ```
 node checks/check-core.mjs --strict [root]
 node checks/check-catalog.mjs
 node checks/check-method.mjs [root]
 node checks/check-skills.mjs [folder ...]
+node checks/check-hooks.mjs [root]
 ```
-`check-core.mjs` and `check-method.mjs` take an optional positional repo root; it wins over `KAIZEN_ROOT`.
-Each exits 1 and prints a FAIL line on any failed check.
+`check-core.mjs`, `check-method.mjs` and `check-hooks.mjs` take an optional positional repo root; it wins over `KAIZEN_ROOT`.
+Each exits 1 and prints a FAIL line on any failed check. `check-hooks.mjs` exits 3 when `hooks/settings.snippet.json` cannot be read.
 
 ## Environment overrides
 - `KAIZEN_ROOT`: repo root (default: parent of `checks/`). Use it to test a copy.
