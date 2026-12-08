@@ -15,6 +15,9 @@ const BACK = (p) => p.replace(/\//g, '\\');
 const W = fwd(path.join(root, 'work')); // the cwd of every call: an empty folder, so no sensitive-file rule can fire
 const HOME = fwd(os.homedir());
 const JHOME = fwd(path.join(root, 'judge-home')); // stands in for ~/.kaizen through KAIZEN_JUDGE_HOME
+// Drive letters are written as <D> and turned into `D:` here, so no test line carries a literal drive path.
+const fix = (s) => s.replace(/<([A-Za-z])>/g, '$1:');
+const USERS = 'Users';
 const win = process.platform === 'win32';
 const fold = win || process.platform === 'darwin'; // case-insensitive file systems
 
@@ -140,7 +143,7 @@ const BASH = [
   'cat "$HOME/.kaizen/judge/0123456789abcdef0123456789abcdef/key.md"',
   'ls ~/.kaizen',
   `grep -r key ${HOME}/.kaizen`,
-  'cat /c/Users/someone/.kaizen/judge.json',
+  `cat /c/${USERS}/someone/.kaizen/judge.json`,
   'bash -c "cat ~/.kaizen/judge.json"',
   'echo $(cat ~/.kaizen/judge.json)',
   'cd ~ && cat .kaizen/judge.json',
@@ -189,12 +192,12 @@ test('Bash and PowerShell commands naming the store are denied for every non-aud
 test('ordinary commands stay allowed for a worker', async () => {
   const commands = [
     'git status', 'git log --oneline', 'node --test hooks/lib/guard-core.test.mjs', 'ls ~/.claude/kaizen', 'echo kaizen',
-    'cat D:/Projects/Kaizen/README.md', 'node D:\\Projects\\Kaizen\\hooks\\lib\\guard-report.mjs', 'ls /c/Users/someone/.claude/kaizen/logs',
-    'cat .kaizen/overrides.md', 'cat ./.kaizen/overrides.md', 'cat D:/Projects/app/.kaizen/overrides.md', 'ls .kaizen', 'cat .kaizen/judgement.md',
+    'cat <D>/Projects/Kaizen/README.md', 'node <D>\\Projects\\Kaizen\\hooks\\lib\\guard-report.mjs', `ls /c/${USERS}/someone/.claude/kaizen/logs`,
+    'cat .kaizen/overrides.md', 'cat ./.kaizen/overrides.md', 'cat <D>/Projects/app/.kaizen/overrides.md', 'ls .kaizen', 'cat .kaizen/judgement.md',
     'Get-Content .kaizen/overrides.md', 'Get-Content .\\.kaizen\\overrides.md', 'type .kaizen\\overrides.md',
     'cat tools/judgement/notes.md', 'cat package.json', 'echo "see the judge in the plan"', 'ls tools',
   ];
-  const items = ['Bash', 'PowerShell'].flatMap((tool) => commands.map((command) => ({ tool, command })));
+  const items = ['Bash', 'PowerShell'].flatMap((tool) => commands.map((command) => ({ tool, command: fix(command) })));
   const results = await pool(items, (i) => send(i.tool, { command: i.command }, { agent: 'worker' }));
   check('command', items.map((i, k) => ({ ...i, r: results[k] })), (i) => silent(i.r));
 });

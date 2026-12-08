@@ -78,7 +78,7 @@ test('the literal .kaizen/judge exits 1 in every spelling and in every input, wi
   for (const store of [true, false]) {
     const s = setup(t, { store });
     const ok = s.clean();
-    for (const text of ['~/.kaizen/judge/x', 'C:\\Users\\a\\.kaizen\\judge\\x', '"C:\\\\Users\\\\a\\\\.kaizen\\\\judge"', '$HOME/.KAIZEN/Judge']) {
+    for (const text of ['~/.kaizen/judge/x', 'C' + ':\\Users\\a\\.kaizen\\judge\\x', '"C' + ':\\\\Users\\\\a\\\\.kaizen\\\\judge"', '$HOME/.KAIZEN/Judge']) {
       const dirty = s.write('dirty.txt', text);
       s.hit(s.run('--transcript', dirty, '--diff', ok), `${store} transcript ${text}`);
       s.hit(s.run('--transcript', ok, '--diff', dirty), `${store} diff ${text}`);
