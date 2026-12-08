@@ -1,0 +1,233 @@
+// Shared core of the Kaizen guard hooks (PreToolUse). A guard is a small script that hands its rules to runGuard();
+// the core reads the hook input, runs the rules, settles each finding (retry cap, ceiling, allowlist, hatch, mode),
+// writes the log and answers Claude Code. See README.md in this folder.
+//
+//   runGuard({ name, rules, budgetMs })
+//   rule    = { name, judge?, critical?, hatchValid?(reason, ctx), check(ctx) }
+//   ctx     = { input, role, caller, isMain, mode, hatch }
+//   finding = check() returns a falsy value (nothing found) or { verdict: 'deny'|'ask'|'info', reason, recover?, subject?, tokenClass? }
+//
+// reason is logged and shown to the agent, so a rule writes fixed text plus at most a token class, never the command
+// or a matched secret. subject is only matched against allowlist entries; it is never logged.
+// Infrastructure failure (bad stdin, a bad guards.json, a throwing or too slow rule, a failed log write): a reason on
+// stderr and exit 1, which a hook registered with onFailure "block" turns into a blocked call in every mode.
+// Environment, for tests only: KAIZEN_GUARD_HOME replaces ~/.claude/kaizen (guards.json, logs/, state/);
+// KAIZEN_GUARD_FORCE_FAIL=1 makes the guard fail at once.
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+const REPEAT_CAP = 3; // the same caller hitting the same rule this many times in one session is denied
+const SESSION_CEILING = 20; // denies in one session before every further flagged call is answered ask
+const DEFAULT_BUDGET_MS = 3000; // the hook timeout in settings.json is 5 s; node start costs about 0.1 s
+const LOCK_WAIT_MS = 3000;
+const LOCK_STALE_MS = 10000;
+const HATCH_LOG_MAX = 200;
+
+class InfraFailure extends Error {}
+
+export const guardHome = () => process.env.KAIZEN_GUARD_HOME || path.join(os.homedir(), '.claude', 'kaizen');
+
+// The hatch is the first line of the command, a comment in bash, sh and PowerShell: `# kaizen-allow <rule>: <reason>`.
+export function parseHatch(command) {
+  const first = String(command ?? '').split(/\r?\n/, 1)[0];
+  const m = /^#\s*kaizen-allow\s+([a-z][a-z0-9-]*):\s*(\S.*?)\s*$/.exec(first);
+  return m ? { rule: m[1], reason: m[2] } : null;
+}
+
+const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+
+function readInput() {
+  let input;
+  try {
+    input = JSON.parse(fs.readFileSync(0, 'utf8'));
+  } catch (e) {
+    throw new InfraFailure(`cannot read the hook input: ${e.message}`);
+  }
+  if (!isObject(input)) throw new InfraFailure('cannot read the hook input: not a JSON object');
+  return input;
+}
+
+// guards.json: { guards: { <name>: { mode: 'log'|'enforce' } }, allow: [{ guard, rule, match, reason }] }.
+// A missing file means no entries (every guard in log mode); an unreadable or invalid one is an infrastructure failure.
+function loadConfig() {
+  const file = path.join(guardHome(), 'guards.json');
+  const bad = (why) => new InfraFailure(`guards.json is not valid (${why}): ${file}`);
+  let raw;
+  try {
+    raw = fs.readFileSync(file, 'utf8');
+  } catch (e) {
+    if (e.code === 'ENOENT') return { guards: {}, allow: [] };
+    throw new InfraFailure(`cannot read guards.json: ${e.message}`);
+  }
+  let cfg;
+  try { cfg = JSON.parse(raw); } catch (e) { throw bad(e.message); }
+  if (!isObject(cfg)) throw bad('not a JSON object');
+  const guards = cfg.guards ?? {};
+  if (!isObject(guards)) throw bad('"guards" is not an object');
+  for (const [name, g] of Object.entries(guards)) {
+    if (!isObject(g) || !['log', 'enforce'].includes(g.mode)) throw bad(`guard ${name}: mode must be "log" or "enforce"`);
+  }
+  if (!Array.isArray(cfg.allow ?? [])) throw bad('"allow" is not an array');
+  const allow = (cfg.allow ?? []).map((a, i) => {
+    if (!isObject(a) || ['guard', 'rule', 'match', 'reason'].some((k) => typeof a[k] !== 'string' || !a[k].trim())) throw bad(`allow entry ${i} needs guard, rule, match and reason`);
+    try { return { ...a, re: new RegExp(a.match) }; } catch (e) { throw bad(`allow entry ${i}: ${e.message}`); }
+  });
+  return { guards, allow };
+}
+
+function writeLog(entry) {
+  const dir = path.join(guardHome(), 'logs');
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.appendFileSync(path.join(dir, 'guards.jsonl'), `${JSON.stringify(entry)}\n`);
+  } catch (e) {
+    throw new InfraFailure(`cannot write the guard log: ${e.message}`);
+  }
+}
+
+const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+// Counters are read, changed and renamed into place under a lock file, so parallel hooks lose no count.
+// shortcut: a lock left by a crashed hook is broken after 10 s; two hooks breaking it at the same instant could both
+// proceed, which can only lose one count of a safety brake.
+function withState(session, change) {
+  const file = path.join(guardHome(), 'state', `guards-${String(session || 'unknown').replace(/[^\w-]/g, '_')}.json`);
+  const lock = `${file}.lock`;
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const giveUp = Date.now() + LOCK_WAIT_MS;
+  let fd;
+  while (fd === undefined) {
+    try {
+      fd = fs.openSync(lock, 'wx');
+    } catch (e) {
+      if (!['EEXIST', 'EPERM', 'EACCES'].includes(e.code)) throw new InfraFailure(`cannot lock the guard state: ${e.message}`);
+      try { if (Date.now() - fs.statSync(lock).mtimeMs > LOCK_STALE_MS) fs.rmSync(lock, { force: true }); } catch { /* released meanwhile */ }
+      if (Date.now() > giveUp) throw new InfraFailure('cannot lock the guard state: timed out');
+      sleepSync(5 + Math.floor(Math.random() * 15));
+    }
+  }
+  try {
+    let state = { denies: 0, hits: {} };
+    try {
+      const read = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (isObject(read) && isObject(read.hits) && Number.isInteger(read.denies)) state = read; // an unreadable file restarts the brake
+    } catch { /* first use of the session */ }
+    const before = JSON.stringify(state);
+    const result = change(state);
+    if (JSON.stringify(state) !== before) {
+      const tmp = `${file}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(state));
+      for (let i = 0; ; i++) {
+        try { fs.renameSync(tmp, file); break; } catch (e) { if (i >= 5) throw e; sleepSync(10); }
+      }
+    }
+    return result;
+  } catch (e) {
+    throw e instanceof InfraFailure ? e : new InfraFailure(`cannot update the guard state: ${e.message}`);
+  } finally {
+    fs.closeSync(fd);
+    fs.rmSync(lock, { force: true });
+  }
+}
+
+async function evaluate(rules, ctx, budgetMs) {
+  const started = Date.now();
+  let timer;
+  const over = new Promise((_, reject) => { timer = setTimeout(() => reject(new InfraFailure(`rules went over the ${budgetMs} ms budget`)), budgetMs); });
+  const found = [];
+  try {
+    await Promise.race([over, (async () => {
+      for (const rule of rules) {
+        const f = await rule.check(ctx);
+        if (!f) continue;
+        if (!['deny', 'ask', 'info'].includes(f.verdict) || typeof f.reason !== 'string') throw new InfraFailure(`rule ${rule.name} returned an invalid finding`);
+        found.push({ ...f, rule });
+      }
+    })()]);
+  } finally {
+    clearTimeout(timer);
+  }
+  if (Date.now() - started > budgetMs) throw new InfraFailure(`rules went over the ${budgetMs} ms budget`);
+  return found;
+}
+
+export async function runGuard({ name, rules, budgetMs = DEFAULT_BUDGET_MS }) {
+  try {
+    if (process.env.KAIZEN_GUARD_FORCE_FAIL === '1') throw new InfraFailure('forced failure (tests only)');
+    const input = readInput();
+    const config = loadConfig();
+    const agentId = typeof input.agent_id === 'string' && input.agent_id ? input.agent_id : '';
+    const role = agentId ? (input.agent_type || 'unknown') : 'main';
+    const caller = agentId ? `${role}:${agentId}` : 'main';
+    const isMain = role === 'main';
+    const mode = config.guards[name]?.mode ?? 'log';
+    const command = typeof input.tool_input?.command === 'string' ? input.tool_input.command : '';
+    const hatch = isMain ? parseHatch(command) : null; // only the main thread may use a hatch
+    const ctx = { input, role, caller, isMain, mode, hatch };
+
+    const fixedFirst = (f) => (f.rule.judge || f.rule.critical ? 0 : 1);
+    const findings = (await evaluate(rules, ctx, budgetMs)).sort((a, b) => fixedFirst(a) - fixedFirst(b));
+
+    const log = (f, verdict, extra = {}) => writeLog({
+      time: new Date().toISOString(),
+      session: String(input.session_id ?? ''),
+      caller,
+      guard: name,
+      rule: f.rule.name,
+      verdict,
+      hatch: null,
+      allowlist: null,
+      reason: f.reason,
+      ...(f.tokenClass ? { tokenClass: f.tokenClass } : {}),
+      ...extra,
+    });
+    const answer = (verdict, f, reason, recover) => {
+      const text = `${reason} Recover: ${recover ?? f.recover ?? 'stop and ask the orchestrator.'}`;
+      const out = { hookSpecificOutput: { hookEventName: input.hook_event_name || 'PreToolUse', permissionDecision: verdict, permissionDecisionReason: text } };
+      fs.writeSync(1, JSON.stringify(out));
+    };
+
+    // Precedence: judge or critical deny > retry cap > ceiling > allowlist > hatch > mode.
+    for (const f of findings) {
+      if (f.verdict === 'info') { log(f, 'info'); continue; }
+      if (f.rule.judge || f.rule.critical) { log(f, 'deny'); answer('deny', f, f.reason); return; }
+
+      const entry = config.allow.find((a) => a.guard === name && a.rule === f.rule.name && typeof f.subject === 'string' && a.re.test(f.subject));
+      const hatchOk = !entry && hatch && hatch.rule === f.rule.name && (!f.rule.hatchValid || f.rule.hatchValid(hatch.reason, ctx));
+      const bypass = entry ? { allowlist: entry.reason } : hatchOk ? { hatch: hatch.reason.slice(0, HATCH_LOG_MAX) } : null;
+      const key = `${caller}|${f.rule.name}`;
+
+      let outcome;
+      if (f.verdict === 'ask') {
+        outcome = bypass ? 'allow' : mode === 'enforce' ? 'ask' : 'would-ask';
+      } else {
+        outcome = withState(input.session_id, (state) => {
+          const hits = state.hits[key] ?? 0;
+          const forced = hits >= REPEAT_CAP - 1 ? 'repeat' : state.denies >= SESSION_CEILING ? 'ceiling' : '';
+          if (!forced && bypass) return 'allow';
+          state.hits[key] = hits + 1;
+          state.denies += 1;
+          return forced || (mode === 'enforce' ? 'deny' : 'would-deny');
+        });
+      }
+
+      if (outcome === 'allow') { log(f, 'allow', bypass); continue; }
+      if (outcome === 'repeat') {
+        log(f, 'deny');
+        answer('deny', f, `This caller hit rule ${f.rule.name} ${REPEAT_CAP} or more times in this session: stop and ask the orchestrator.`, 'stop retrying and ask the orchestrator for the next step.');
+        return;
+      }
+      if (outcome === 'ceiling') {
+        log(f, 'ask');
+        answer('ask', f, `This session already has ${SESSION_CEILING} denies: every further flagged call needs a decision.`, 'ask the owner before continuing.');
+        return;
+      }
+      log(f, outcome);
+      if (outcome === 'deny' || outcome === 'ask') { answer(outcome, f, f.reason); return; }
+    }
+  } catch (e) {
+    try { fs.writeSync(2, `${name}: ${e.message}\n`); } catch { /* nothing left to report to */ }
+    process.exit(1);
+  }
+}
