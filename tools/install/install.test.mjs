@@ -1,0 +1,761 @@
+// Runs the installer against throwaway Kaizen roots and targets; never touches a real profile.
+import { test, after } from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { coreUpdate, coreStrip } from './install.mjs';
+
+const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..').replace(/\\/g, '/');
+const S = '<!-- kaizen-core:start -->';
+const E = '<!-- kaizen-core:end -->';
+const BAD = 'core markers must be one start line followed by one end line, stopped';
+
+const scratch = [];
+const tmp = () => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-install-')).replace(/\\/g, '/');
+  scratch.push(d);
+  return d;
+};
+after(() => scratch.forEach((d) => fs.rmSync(d, { recursive: true, force: true })));
+
+const sha = (b) => crypto.createHash('sha256').update(b).digest('hex');
+const read = (p) => fs.readFileSync(p, 'utf8');
+const write = (p, text) => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, text); };
+const json = (p) => JSON.parse(read(p));
+
+// A copy of the Kaizen folders the installer reads, with the script under test inside it (it finds its root from its own path).
+function fakeRoot() {
+  const root = tmp();
+  for (const d of ['skills', 'agents', 'hooks', 'tools']) fs.cpSync(`${REPO}/${d}`, `${root}/${d}`, { recursive: true });
+  fs.copyFileSync(`${REPO}/CORE.md`, `${root}/CORE.md`);
+  fs.mkdirSync(`${root}/checks`);
+  fs.copyFileSync(`${REPO}/checks/doctor.mjs`, `${root}/checks/doctor.mjs`);
+  return root;
+}
+// A home folder with the target `<home>/.claude`; the target folder is not created.
+function profile() {
+  const home = tmp();
+  return { home, target: `${home}/.claude` };
+}
+// Black box: the copied script as a child process.
+function cli(root, args) {
+  const r = spawnSync(process.execPath, [`${root}/tools/install/install.mjs`, ...args], { encoding: 'utf8', cwd: root });
+  return { code: r.status, out: r.stdout, err: r.stderr };
+}
+// Same script in this process with a chosen clock, so two steps of one test never share a backup stamp.
+const modules = new Map();
+async function step(root, args, second = 0) {
+  if (!modules.has(root)) modules.set(root, await import(pathToFileURL(`${root}/tools/install/install.mjs`).href));
+  const r = modules.get(root).execute(args, new Date(2026, 0, 1, 0, 0, second));
+  return { code: r.code, out: r.out.join('\n'), err: r.err ?? '' };
+}
+const stamp = (second) => `20260101-0000${String(second).padStart(2, '0')}`;
+
+// Every file (content hash, and mtime on request) and folder under dir.
+function snap(dir, mtime = false) {
+  const out = {};
+  const walk = (d, rel) => {
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      const p = `${d}/${e.name}`;
+      if (e.isSymbolicLink()) out[`${rel}${e.name}`] = 'link';
+      else if (e.isDirectory()) { out[`${rel}${e.name}/`] = ''; walk(p, `${rel}${e.name}/`); }
+      else out[`${rel}${e.name}`] = sha(fs.readFileSync(p)) + (mtime ? `:${fs.statSync(p).mtimeMs}` : '');
+    }
+  };
+  if (fs.existsSync(dir)) walk(dir, '');
+  return out;
+}
+const without = (o, prefix) => Object.fromEntries(Object.entries(o).filter(([k]) => !k.startsWith(prefix)));
+
+// Everything Kaizen owns, as `<target rel path>` -> source file.
+function ownedFiles(root) {
+  const m = {};
+  const walk = (d, rel, to) => {
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      if (e.isDirectory()) walk(`${d}/${e.name}`, `${rel}${e.name}/`, to);
+      else m[`${to}${rel}${e.name}`] = `${d}/${e.name}`;
+    }
+  };
+  for (const n of fs.readdirSync(`${root}/skills`)) walk(`${root}/skills/${n}`, '', `skills/${n}/`);
+  walk(`${root}/agents`, '', 'agents/');
+  walk(`${root}/hooks`, '', 'kaizen/hooks/');
+  walk(`${root}/tools`, '', 'kaizen/tools/');
+  return m;
+}
+const SKILL = (n) => `---\r\nname: ${n}\r\ndescription: owner skill ${n}\r\n---\r\nbody\r\n`;
+const SETTINGS = { theme: 'dark', hooks: { Stop: [{ hooks: [{ type: 'command', command: 'echo mine' }] }] } };
+const settingsText = (o) => `${JSON.stringify(o, null, 2)}\n`;
+
+// ---- coreUpdate / coreStrip (pure) ----
+const CORE = 'KAIZEN_ROOT=placeholder\r\nline two\r\n';
+
+test('coreUpdate appends, refreshes, reports up to date and keeps the file line ending', () => {
+  const a = coreUpdate('', CORE, '/k');
+  assert.deepEqual(a, { status: 'appended', text: `${S}\r\nKAIZEN_ROOT=/k\r\nline two\r\n${E}\r\n`, sep: '' });
+  assert.equal(coreUpdate(a.text, CORE, '/k').status, 'up to date');
+  const lf = coreUpdate('mine\nmore', CORE, '/k');
+  assert.equal(lf.text, `mine\nmore\n\n${S}\nKAIZEN_ROOT=/k\nline two\n${E}\n`);
+  const r = coreUpdate(`top\r\n${S}\r\nold\r\n${E}\r\nbottom\r\n`, CORE, '/k');
+  assert.deepEqual(r, { status: 'refreshed', text: `top\r\n${S}\r\nKAIZEN_ROOT=/k\r\nline two\r\n${E}\r\nbottom\r\n` });
+});
+
+test('coreUpdate rejects any marker layout other than one start line then one end line', () => {
+  for (const bad of [`${S}\n${S}\n${E}\n`, `${S}\n`, `${E}\n${S}\n`, `${S}\n${E}\n${S}\n${E}\n`]) {
+    assert.deepEqual(coreUpdate(bad, CORE, '/k'), { status: 'invalid', text: bad });
+  }
+  // A marker inside a longer line is plain text.
+  assert.equal(coreUpdate(`see ${S} here\n`, CORE, '/k').status, 'appended');
+});
+
+test('coreUpdate is byte transparent for latin1 text and converts the root from utf8', () => {
+  const owner = 'caf\xe9\r\n';
+  const r = coreUpdate(owner, CORE, '/caf\xe9');
+  assert.ok(r.text.startsWith(owner));
+  assert.ok(r.text.includes(`KAIZEN_ROOT=${Buffer.from('/caf\xe9', 'utf8').toString('latin1')}`));
+});
+
+// The README bash block stays as the manual fallback, so both must produce the same file.
+test('coreUpdate matches the README Core block byte for byte', () => {
+  const readme = read(`${REPO}/README.md`).replace(/\r\n/g, '\n');
+  const open = readme.indexOf('```bash\n', readme.indexOf('### 1. Core')) + 8;
+  const block = readme.slice(open, readme.indexOf('\n```', open) + 1);
+  const core = fs.readFileSync(`${REPO}/CORE.md`, 'latin1');
+  const stale = coreUpdate('top\n', core, '/old').text.replace('line', 'LINE');
+  for (const old of ['', 'mine\n', 'mine', 'mine\r\n', 'caf\xe9\n', stale, stale.replace(/\n/g, '\r\n'), `${S}\n${E}\n`]) {
+    const dir = tmp();
+    const file = `${dir}/CLAUDE.md`;
+    fs.writeFileSync(file, Buffer.from(old, 'latin1'));
+    spawnSync('bash', ['-c', `KAIZEN_ROOT="${REPO}"\nTARGET="${dir}"\nSTAMP=1\n${block}`], { encoding: 'utf8' });
+    assert.deepEqual(fs.readFileSync(file), Buffer.from(coreUpdate(old, core, REPO).text, 'latin1'), JSON.stringify(old));
+  }
+});
+
+test('coreStrip removes the block and the separator line the append added', () => {
+  for (const owner of ['mine\r\n', 'mine', 'a\nb\n\n', '']) {
+    const u = coreUpdate(owner, CORE, '/k');
+    assert.deepEqual(coreStrip(u.text, u.sep), { status: 'removed', text: owner }, JSON.stringify(owner));
+  }
+  // Only the recorded separator goes, never a blank line that was the owner's.
+  assert.equal(coreStrip(`notes\n\n${S}\nx\n${E}\n`, '').text, 'notes\n\n');
+  assert.deepEqual(coreStrip('plain\n'), { status: 'absent', text: 'plain\n' });
+  assert.equal(coreStrip(`${S}\n`).status, 'invalid');
+});
+
+// ---- command line ----
+test('usage errors exit 2 with the usage line on stderr and write nothing', () => {
+  const root = fakeRoot();
+  const { home, target } = profile();
+  for (const args of [['--bogus'], ['--target'], ['--target', '--yes'], ['--plan', '--yes'], ['stray'], ['--target', target, '--yes', '--plan']]) {
+    const r = cli(root, args);
+    assert.equal(r.code, 2, args.join(' '));
+    assert.match(r.err, /^usage: node tools\/install\/install\.mjs/);
+  }
+  assert.deepEqual(snap(home), {});
+});
+
+test('without --yes the plan is printed, nothing is written and the exit code is 2', () => {
+  const root = fakeRoot();
+  const { home, target } = profile();
+  const r = cli(root, ['--target', target]);
+  assert.equal(r.code, 2);
+  assert.match(r.out, /^core appended$/m);
+  assert.match(r.out, /^write skills\/tdd\/SKILL\.md$/m);
+  assert.match(r.out, /rerun with --yes to apply\s*$/);
+  assert.deepEqual(snap(home), {});
+});
+
+test('--plan prints one line per action, writes nothing (no folder either) and exits 0', () => {
+  const root = fakeRoot();
+  const { home, target } = profile();
+  const r = cli(root, ['--target', target, '--plan']);
+  assert.equal(r.code, 0, r.err);
+  for (const re of [/^core appended$/m, /^write agents\/worker\.md$/m, /^write kaizen\/hooks\/settings\.snippet\.json$/m, /^write kaizen\/tools\/memcheck\/memcheck\.mjs$/m,
+    /^hook add PreToolUse node ".*\/\.claude\/kaizen\/hooks\/memcheck-hook\/memcheck-hook\.mjs"$/m, /^hook add Stop /m, /^write kaizen\/manifest\.json$/m]) assert.match(r.out, re);
+  assert.doesNotMatch(r.out, /rerun with --yes/);
+  assert.deepEqual(snap(home), {});
+
+  // On an existing target too.
+  write(`${target}/CLAUDE.md`, 'mine\r\n');
+  write(`${target}/settings.json`, settingsText(SETTINGS));
+  const before = snap(home, true);
+  assert.equal(cli(root, ['--target', target, '--plan']).code, 0);
+  assert.deepEqual(snap(home, true), before);
+});
+
+// ---- fresh install ----
+test('fresh install writes every owned file, the manifest, the core block and the hooks, and keeps owner data', () => {
+  const root = fakeRoot();
+  const { home, target } = profile();
+  write(`${target}/CLAUDE.md`, 'my notes\r\n');
+  write(`${target}/settings.json`, settingsText(SETTINGS));
+  write(`${target}/skills/mine/SKILL.md`, SKILL('mine'));
+
+  const r = cli(root, ['--target', target, '--yes']);
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.match(r.out, /^OK core: /m, 'doctor output is printed');
+
+  const owned = ownedFiles(root);
+  for (const [rel, from] of Object.entries(owned)) assert.deepEqual(fs.readFileSync(`${target}/${rel}`), fs.readFileSync(from), rel);
+
+  const m = json(`${target}/kaizen/manifest.json`);
+  assert.deepEqual(Object.keys(m).sort(), ['backups', 'core', 'files', 'hooks', 'installedAt', 'settings', 'version']);
+  assert.equal(m.version, 'unknown');
+  assert.ok(!Number.isNaN(Date.parse(m.installedAt)));
+  assert.deepEqual(Object.keys(m.files), Object.keys(owned).sort());
+  for (const [rel, h] of Object.entries(m.files)) assert.equal(h, sha(fs.readFileSync(owned[rel])), rel);
+  assert.ok(!('CLAUDE.md' in m.files) && !('kaizen/manifest.json' in m.files));
+
+  const claude = read(`${target}/CLAUDE.md`);
+  assert.ok(claude.startsWith('my notes\r\n\r\n' + S + '\r\n'));
+  assert.ok(claude.includes(`KAIZEN_ROOT=${root}\r\n`));
+  assert.ok(claude.endsWith(`${E}\r\n`));
+
+  const settings = json(`${target}/settings.json`);
+  assert.equal(settings.theme, 'dark');
+  assert.deepEqual(settings.hooks.Stop[0], SETTINGS.hooks.Stop[0]);
+  assert.deepEqual(m.hooks.map((h) => h.event).sort(), ['PostToolUse', 'PreToolUse', 'Stop']);
+  for (const h of m.hooks) {
+    assert.ok(h.command.includes(`${target}/kaizen/hooks/`) && !h.command.includes('<KAIZEN_HOME>'));
+    assert.ok(settings.hooks[h.event].some((g) => g.hooks.some((x) => x.command === h.command)));
+  }
+  assert.equal(settings.hooks.Stop.length, 2);
+
+  // The owner skill is untouched; the old CLAUDE.md and settings.json are backed up.
+  assert.equal(read(`${target}/skills/mine/SKILL.md`), SKILL('mine'));
+  const [b] = fs.readdirSync(`${target}/kaizen/backups`);
+  assert.deepEqual(Object.keys(snap(`${target}/kaizen/backups/${b}`)).filter((k) => !k.endsWith('/')).sort(), ['CLAUDE.md', 'settings.json']);
+  assert.equal(read(`${target}/kaizen/backups/${b}/CLAUDE.md`), 'my notes\r\n');
+  assert.deepEqual(m.backups, []);
+  assert.deepEqual(Object.keys(snap(home)).filter((k) => k.startsWith('.claude') === false), []);
+});
+
+test('install into a missing target creates it, with no backups', () => {
+  const root = fakeRoot();
+  const { target } = profile();
+  const r = cli(root, ['--target', target, '--yes']);
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.ok(!fs.existsSync(`${target}/kaizen/backups`));
+  assert.ok(read(`${target}/CLAUDE.md`).startsWith(`${S}\r\n`));
+  assert.deepEqual(Object.keys(json(`${target}/settings.json`)), ['hooks']);
+});
+
+test('a settings.json with a byte order mark is read and kept', () => {
+  const root = fakeRoot();
+  const { target } = profile();
+  write(`${target}/settings.json`, String.fromCharCode(0xfeff) + settingsText(SETTINGS));
+  const r = cli(root, ['--target', target, '--yes']);
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.equal(json(`${target}/settings.json`).theme, 'dark');
+});
+
+test('a rerun makes no write at all: tree, bytes and mtimes are identical', async () => {
+  const root = fakeRoot();
+  const { home, target } = profile();
+  write(`${target}/CLAUDE.md`, 'my notes\r\n');
+  write(`${target}/settings.json`, settingsText(SETTINGS));
+  assert.equal((await step(root, ['--target', target, '--yes'], 0)).code, 0);
+  const before = snap(home, true);
+  const r = await step(root, ['--target', target, '--yes'], 5);
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.match(r.out, /^core up to date$/m);
+  assert.doesNotMatch(r.out, /^(write|replace|backup|remove) /m);
+  assert.deepEqual(snap(home, true), before);
+  assert.ok(!fs.existsSync(`${target}/kaizen/backups/${stamp(5)}`));
+});
+
+// ---- upgrade ----
+test('upgrade replaces changed files, keeps owner-edited ones, drops files Kaizen removed and refreshes the core', async () => {
+  const root = fakeRoot();
+  const { target } = profile();
+  assert.equal((await step(root, ['--target', target, '--yes'], 0)).code, 0);
+  const first = json(`${target}/kaizen/manifest.json`);
+
+  // The owner edits two files; Kaizen changes one of them, deletes another and adds a new one.
+  write(`${target}/agents/validator.md`, 'owner version\r\n');
+  write(`${target}/skills/tdd/SKILL.md`, read(`${target}/skills/tdd/SKILL.md`) + 'owner line\r\n');
+  write(`${target}/agents/local-docs-explorer.md`, 'owner edit of a file Kaizen will delete\r\n');
+  write(`${root}/skills/tdd/SKILL.md`, read(`${root}/skills/tdd/SKILL.md`) + 'kaizen line\r\n');
+  write(`${root}/agents/worker.md`, read(`${root}/agents/worker.md`) + 'kaizen change\r\n');
+  fs.rmSync(`${root}/agents/local-docs-explorer.md`);
+  fs.rmSync(`${root}/skills/handoff`, { recursive: true });
+  write(`${root}/agents/new-agent.md`, 'new\r\n');
+  write(`${root}/CORE.md`, read(`${root}/CORE.md`) + 'extra core line\r\n');
+
+  const r = await step(root, ['--target', target, '--yes'], 5);
+  assert.equal(r.code, 1, 'the doctor reports the kept files as differing from Kaizen');
+  assert.match(r.out, /^BROKEN agents: /m);
+  for (const re of [/^keep owner-edited agents\/validator\.md$/m, /^keep owner-edited skills\/tdd\/SKILL\.md$/m, /^keep owner-edited agents\/local-docs-explorer\.md$/m,
+    /^replace agents\/worker\.md$/m, /^write agents\/new-agent\.md$/m, /^remove skills\/handoff\/SKILL\.md$/m, /^core refreshed$/m, /^replace kaizen\/manifest\.json$/m]) assert.match(r.out, re);
+
+  assert.equal(read(`${target}/agents/validator.md`), 'owner version\r\n');
+  assert.ok(read(`${target}/skills/tdd/SKILL.md`).endsWith('owner line\r\n'));
+  assert.ok(read(`${target}/agents/worker.md`).endsWith('kaizen change\r\n'));
+  assert.equal(read(`${target}/agents/new-agent.md`), 'new\r\n');
+  assert.ok(!fs.existsSync(`${target}/skills/handoff`), 'emptied skill folder is removed');
+  assert.ok(read(`${target}/CLAUDE.md`).includes('extra core line'));
+  assert.ok(fs.existsSync(`${target}/kaizen/backups/${stamp(5)}/CLAUDE.md`));
+
+  const m = json(`${target}/kaizen/manifest.json`);
+  assert.equal(m.files['agents/validator.md'], first.files['agents/validator.md'], 'owner-edited keeps the old hash');
+  assert.equal(m.files['agents/worker.md'], sha(fs.readFileSync(`${root}/agents/worker.md`)));
+  assert.equal(m.files['agents/new-agent.md'], sha('new\r\n'));
+  assert.ok(!('skills/handoff/SKILL.md' in m.files) && !('agents/local-docs-explorer.md' in m.files));
+  // The next run reports the kept file again and writes nothing else.
+  const again = await step(root, ['--target', target, '--yes'], 9);
+  assert.match(again.out, /^keep owner-edited agents\/validator\.md$/m);
+  assert.doesNotMatch(again.out, /^(write|replace|backup|remove) /m);
+});
+
+test('an owner file with the same name as a Kaizen file is backed up before the first write', async () => {
+  const root = fakeRoot();
+  const { target } = profile();
+  write(`${target}/skills/tdd/SKILL.md`, 'owner tdd\r\n');
+  const r = await step(root, ['--target', target, '--yes'], 0);
+  assert.match(r.out, new RegExp(`^backup skills/tdd/SKILL\\.md -> kaizen/backups/${stamp(0)}/skills/tdd/SKILL\\.md$`, 'm'));
+  assert.equal(read(`${target}/kaizen/backups/${stamp(0)}/skills/tdd/SKILL.md`), 'owner tdd\r\n');
+  assert.deepEqual(fs.readFileSync(`${target}/skills/tdd/SKILL.md`), fs.readFileSync(`${root}/skills/tdd/SKILL.md`));
+  assert.deepEqual(json(`${target}/kaizen/manifest.json`).backups, [{ path: 'skills/tdd/SKILL.md', backup: `kaizen/backups/${stamp(0)}/skills/tdd/SKILL.md` }]);
+});
+
+test('a backup that already exists stops the run with exit 1 before any write', async () => {
+  const root = fakeRoot();
+  const { home, target } = profile();
+  write(`${target}/CLAUDE.md`, 'mine\r\n');
+  write(`${target}/kaizen/backups/${stamp(0)}/CLAUDE.md`, 'older backup\r\n');
+  const before = snap(home, true);
+  const r = await step(root, ['--target', target, '--yes'], 0);
+  assert.equal(r.code, 1);
+  assert.match(r.out, /already exists, stopped/);
+  assert.deepEqual(snap(home, true), before);
+});
+
+test('bad core markers stop with exit 1 and write nothing, in plan and apply modes', () => {
+  const root = fakeRoot();
+  const { home, target } = profile();
+  write(`${target}/CLAUDE.md`, `${S}\r\nlone start\r\n`);
+  write(`${target}/settings.json`, settingsText(SETTINGS));
+  const before = snap(home, true);
+  for (const args of [['--yes'], ['--plan'], []]) {
+    const r = cli(root, ['--target', target, ...args]);
+    assert.equal(r.code, 1);
+    assert.equal(r.out.trim(), BAD);
+    assert.deepEqual(snap(home, true), before);
+  }
+});
+
+test('an unreadable settings.json or manifest stops with exit 1 and writes nothing', () => {
+  const root = fakeRoot();
+  const { home, target } = profile();
+  write(`${target}/settings.json`, '{ not json');
+  const before = snap(home, true);
+  assert.equal(cli(root, ['--target', target, '--yes']).code, 1);
+  assert.deepEqual(snap(home, true), before);
+  write(`${target}/settings.json`, '{}');
+  write(`${target}/kaizen/manifest.json`, 'garbage');
+  const again = snap(home, true);
+  assert.equal(cli(root, ['--target', target, '--yes']).code, 1);
+  assert.deepEqual(snap(home, true), again);
+});
+
+test('retired agents are moved to the backups and restored by uninstall', async () => {
+  const root = fakeRoot();
+  const { target } = profile();
+  write(`${target}/agents/gentle-ai-explore.md`, 'old explore\r\n');
+  write(`${target}/agents/qa-runner-haiku.md`, 'old qa\r\n');
+  write(`${target}/agents/mine.md`, 'mine\r\n');
+  const r = await step(root, ['--target', target, '--yes'], 0);
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.ok(!fs.existsSync(`${target}/agents/gentle-ai-explore.md`) && !fs.existsSync(`${target}/agents/qa-runner-haiku.md`));
+  assert.equal(read(`${target}/kaizen/backups/${stamp(0)}/agents/gentle-ai-explore.md`), 'old explore\r\n');
+  assert.deepEqual(json(`${target}/kaizen/manifest.json`).backups.map((b) => b.path), ['agents/gentle-ai-explore.md', 'agents/qa-runner-haiku.md']);
+
+  assert.equal((await step(root, ['--target', target, '--uninstall', '--yes'], 5)).code, 0);
+  assert.equal(read(`${target}/agents/gentle-ai-explore.md`), 'old explore\r\n');
+  assert.equal(read(`${target}/agents/qa-runner-haiku.md`), 'old qa\r\n');
+  assert.equal(read(`${target}/agents/mine.md`), 'mine\r\n');
+  assert.ok(!fs.existsSync(`${target}/agents/worker.md`));
+});
+
+// ---- uninstall ----
+test('uninstall of a project-scope install leaves the project as before except the backups', async () => {
+  const root = fakeRoot();
+  const project = tmp();
+  const target = `${project}/.claude`;
+  write(`${project}/.kaizen/overrides.md`, 'project overrides\r\n');
+  write(`${project}/src/app.js`, 'code\n');
+  write(`${target}/CLAUDE.md`, '# mine\r\n');
+  write(`${target}/settings.json`, settingsText(SETTINGS));
+  write(`${target}/skills/mine/SKILL.md`, SKILL('mine'));
+  write(`${target}/skills/tdd/SKILL.md`, 'owner tdd\r\n');
+  write(`${target}/agents/gentle-ai-explore.md`, 'old explore\r\n');
+  write(`${target}/agents/mine.md`, 'mine\r\n');
+  const pre = snap(project);
+
+  assert.equal((await step(root, ['--target', target, '--yes'], 0)).code, 0);
+  assert.equal(read(`${project}/.kaizen/overrides.md`), 'project overrides\r\n');
+  assert.equal((await step(root, ['--target', target, '--yes'], 2)).code, 0);
+  assert.equal(read(`${project}/.kaizen/overrides.md`), 'project overrides\r\n');
+
+  const plan = await step(root, ['--target', target, '--uninstall', '--plan'], 5);
+  assert.equal(plan.code, 0, plan.out);
+  assert.match(plan.out, /^remove skills\/tdd\/SKILL\.md$/m);
+  assert.match(plan.out, /^core removed$/m);
+  assert.match(plan.out, /^remove hook Stop \* /m);
+  assert.match(plan.out, /^restore kaizen\/backups\/\S+\/skills\/tdd\/SKILL\.md -> skills\/tdd\/SKILL\.md$/m);
+  assert.match(plan.out, /^remove kaizen\/manifest\.json$/m);
+  const installed = snap(project, true);
+  const dry = await step(root, ['--target', target, '--uninstall'], 5);
+  assert.equal(dry.code, 2);
+  assert.match(dry.out, /rerun with --yes to apply/);
+  assert.deepEqual(snap(project, true), installed, 'plan and the missing --yes write nothing');
+
+  const r = await step(root, ['--target', target, '--uninstall', '--yes'], 5);
+  assert.equal(r.code, 0, r.out + r.err);
+
+  // What remains: the pre-install tree, plus kaizen/backups/<stamp>/ holding exactly the backups of the install run
+  // (CLAUDE.md, settings.json, the replaced owner skill, the retired agent) and of the uninstall run (CLAUDE.md, settings.json).
+  const post = snap(project);
+  assert.deepEqual(without(post, '.claude/kaizen'), pre);
+  assert.deepEqual(Object.keys(post).filter((k) => k.startsWith('.claude/kaizen')).filter((k) => !k.endsWith('/')).sort(), [
+    '.claude/kaizen/backups/20260101-000000/CLAUDE.md',
+    '.claude/kaizen/backups/20260101-000000/agents/gentle-ai-explore.md',
+    '.claude/kaizen/backups/20260101-000000/settings.json',
+    '.claude/kaizen/backups/20260101-000000/skills/tdd/SKILL.md',
+    '.claude/kaizen/backups/20260101-000005/CLAUDE.md',
+    '.claude/kaizen/backups/20260101-000005/settings.json',
+  ]);
+  assert.ok(!fs.existsSync(`${target}/kaizen/manifest.json`));
+});
+
+test('uninstall of an install into an empty target leaves only the uninstall backups', async () => {
+  const root = fakeRoot();
+  const { target } = profile();
+  assert.equal((await step(root, ['--target', target, '--yes'], 0)).code, 0);
+  const r = await step(root, ['--target', target, '--uninstall', '--yes'], 5);
+  assert.equal(r.code, 0, r.out + r.err);
+  // Only the uninstall backups remain: CLAUDE.md and settings.json as the install left them.
+  assert.deepEqual(Object.keys(snap(target)).filter((k) => !k.endsWith('/')).sort(), [`kaizen/backups/${stamp(5)}/CLAUDE.md`, `kaizen/backups/${stamp(5)}/settings.json`]);
+  assert.ok(!fs.existsSync(`${target}/CLAUDE.md`) && !fs.existsSync(`${target}/settings.json`) && !fs.existsSync(`${target}/skills`) && !fs.existsSync(`${target}/agents`));
+});
+
+test('uninstall keeps owner-edited files and reports them, and needs the manifest', async () => {
+  const root = fakeRoot();
+  const { target } = profile();
+  const none = await step(root, ['--target', target, '--uninstall', '--yes'], 0);
+  assert.equal(none.code, 1);
+  assert.equal(none.out.trim(), `no Kaizen manifest in ${target}, nothing to uninstall`);
+  assert.ok(!fs.existsSync(target));
+
+  assert.equal((await step(root, ['--target', target, '--yes'], 0)).code, 0);
+  write(`${target}/agents/validator.md`, 'owner version\r\n');
+  const r = await step(root, ['--target', target, '--uninstall', '--yes'], 5);
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.match(r.out, /^keep owner-edited agents\/validator\.md$/m);
+  assert.equal(read(`${target}/agents/validator.md`), 'owner version\r\n');
+  assert.ok(!fs.existsSync(`${target}/agents/worker.md`));
+});
+
+test('uninstall removes only the hooks the manifest recorded and reports a backup whose path is in use', async () => {
+  const root = fakeRoot();
+  const { target } = profile();
+  write(`${target}/skills/tdd/SKILL.md`, 'owner tdd\r\n');
+  assert.equal((await step(root, ['--target', target, '--yes'], 0)).code, 0);
+  write(`${target}/skills/tdd/SKILL.md`, 'edited after install\r\n');
+  const s = json(`${target}/settings.json`);
+  s.hooks.Stop.push({ hooks: [{ type: 'command', command: 'echo later' }] });
+  write(`${target}/settings.json`, settingsText(s));
+  const r = await step(root, ['--target', target, '--uninstall', '--yes'], 5);
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.match(r.out, /^keep owner-edited skills\/tdd\/SKILL\.md$/m);
+  assert.match(r.out, /^restore skipped, skills\/tdd\/SKILL\.md in use$/m);
+  assert.equal(read(`${target}/skills/tdd/SKILL.md`), 'edited after install\r\n');
+  assert.deepEqual(json(`${target}/settings.json`), { hooks: { Stop: [{ hooks: [{ type: 'command', command: 'echo later' }] }] } });
+});
+
+// ---- correction batch: one regression test per finding ----
+const yes = (target) => ['--target', target, '--yes'];
+const manifestOf = (target) => json(`${target}/kaizen/manifest.json`);
+const snippetHooks = (target) => {
+  const home = path.resolve(target, 'kaizen').replace(/\\/g, '/');
+  const sn = JSON.parse(read(`${REPO}/hooks/settings.snippet.json`).split('<KAIZEN_HOME>').join(home));
+  return Object.entries(sn.hooks).flatMap(([event, gs]) => gs.map((group) => ({ event, group, command: group.hooks[0].command })));
+};
+const HOOKS_SHAPE = 'settings.json hooks must be an object of arrays, stopped';
+
+test('[F1a] an owner file that is not in the manifest is backed up even when its bytes match Kaizen, and uninstall restores it', async () => {
+  const root = fakeRoot();
+  const { target } = profile();
+  write(`${target}/agents/worker.md`, read(`${root}/agents/worker.md`));
+  const r = await step(root, yes(target), 0);
+  assert.match(r.out, new RegExp(`^backup agents/worker\\.md -> kaizen/backups/${stamp(0)}/agents/worker\\.md$`, 'm'));
+  assert.ok(manifestOf(target).backups.some((b) => b.path === 'agents/worker.md'));
+  assert.equal((await step(root, ['--target', target, '--uninstall', '--yes'], 5)).code, 0);
+  assert.ok(fs.existsSync(`${target}/agents/worker.md`), 'the owner file is back');
+});
+
+test('[F1b] the manifest records every snippet hook command, also one that was already in settings.json', async () => {
+  const root = fakeRoot();
+  const { target } = profile();
+  const hooks = {};
+  for (const h of snippetHooks(target)) (hooks[h.event] ??= []).push(h.group);
+  write(`${target}/settings.json`, settingsText({ theme: 'dark', hooks }));
+  assert.equal((await step(root, yes(target), 0)).code, 0);
+  assert.deepEqual(manifestOf(target).hooks.map((h) => h.command).sort(), snippetHooks(target).map((h) => h.command).sort());
+  assert.equal((await step(root, ['--target', target, '--uninstall', '--yes'], 5)).code, 0);
+  assert.deepEqual(json(`${target}/settings.json`), { theme: 'dark' });
+});
+
+test('[F8] uninstall removes every hook entry whose script it removed, also in an owner group, and prints one line per entry', async () => {
+  const root = fakeRoot();
+  const { target } = profile();
+  write(`${target}/settings.json`, settingsText(SETTINGS));
+  assert.equal((await step(root, yes(target), 0)).code, 0);
+  const pre = snippetHooks(target).find((h) => h.event === 'PreToolUse');
+  const s = json(`${target}/settings.json`);
+  s.hooks.PreToolUse.push({ matcher: 'Edit', hooks: [{ type: 'command', command: pre.command }] });
+  write(`${target}/settings.json`, settingsText(s));
+  const r = await step(root, ['--target', target, '--uninstall', '--yes'], 5);
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.match(r.out, /^remove hook PreToolUse Agent\|Task\|Bash node /m);
+  assert.match(r.out, /^remove hook PreToolUse Edit node /m);
+  assert.match(r.out, /^remove hook PostToolUse Agent\|Task node /m);
+  assert.match(r.out, /^remove hook Stop \* node /m);
+  assert.deepEqual(json(`${target}/settings.json`), SETTINGS);
+});
+
+test('[F8] a hook entry whose script is kept because the owner edited it stays in settings.json', async () => {
+  const root = fakeRoot();
+  const { target } = profile();
+  assert.equal((await step(root, yes(target), 0)).code, 0);
+  write(`${target}/kaizen/hooks/memcheck-hook/memcheck-hook.mjs`, 'owner script\r\n');
+  const r = await step(root, ['--target', target, '--uninstall', '--yes'], 5);
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.doesNotMatch(r.out, /^remove hook PreToolUse /m);
+  assert.match(r.out, /^remove hook Stop /m);
+  const s = json(`${target}/settings.json`);
+  assert.deepEqual(Object.keys(s.hooks), ['PreToolUse']);
+});
+
+test('[F7] an upgrade removes a recorded hook that left the snippet, and its script when unchanged', async () => {
+  const root = fakeRoot();
+  const { target } = profile();
+  write(`${target}/settings.json`, settingsText(SETTINGS));
+  assert.equal((await step(root, yes(target), 0)).code, 0);
+  const sn = json(`${root}/hooks/settings.snippet.json`);
+  delete sn.hooks.Stop;
+  write(`${root}/hooks/settings.snippet.json`, JSON.stringify(sn, null, 2));
+  fs.rmSync(`${root}/hooks/task-close-check`, { recursive: true });
+  const r = await step(root, yes(target), 5);
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.match(r.out, /^remove hook Stop \* node /m);
+  assert.match(r.out, /^remove kaizen\/hooks\/task-close-check\/task-close-check\.mjs$/m);
+  assert.deepEqual(json(`${target}/settings.json`).hooks.Stop, SETTINGS.hooks.Stop);
+  assert.ok(!fs.existsSync(`${target}/kaizen/hooks/task-close-check`));
+  assert.deepEqual(manifestOf(target).hooks.map((h) => h.event).sort(), ['PostToolUse', 'PreToolUse']);
+  assert.ok(fs.existsSync(`${target}/kaizen/backups/${stamp(5)}/settings.json`));
+});
+
+test('[F7] a hook that left the snippet stays when its script was edited by the owner', async () => {
+  const root = fakeRoot();
+  const { target } = profile();
+  assert.equal((await step(root, yes(target), 0)).code, 0);
+  write(`${target}/kaizen/hooks/task-close-check/task-close-check.mjs`, 'owner script\r\n');
+  const sn = json(`${root}/hooks/settings.snippet.json`);
+  delete sn.hooks.Stop;
+  write(`${root}/hooks/settings.snippet.json`, JSON.stringify(sn, null, 2));
+  fs.rmSync(`${root}/hooks/task-close-check`, { recursive: true });
+  const r = await step(root, yes(target), 5);
+  assert.match(r.out, /^keep owner-edited kaizen\/hooks\/task-close-check\/task-close-check\.mjs$/m);
+  assert.doesNotMatch(r.out, /^remove hook /m);
+  assert.equal(json(`${target}/settings.json`).hooks.Stop.length, 1);
+  assert.ok(manifestOf(target).hooks.some((h) => h.event === 'Stop'));
+});
+
+test('[F2] a link below the target stops install and plan before any write', () => {
+  const root = fakeRoot();
+  const { home, target } = profile();
+  const outside = tmp();
+  fs.mkdirSync(target);
+  fs.symlinkSync(outside, `${target}/skills`, 'junction');
+  const before = snap(home, true);
+  for (const args of [['--yes'], ['--plan'], []]) {
+    const r = cli(root, ['--target', target, ...args]);
+    assert.equal(r.code, 1, r.out + r.err);
+    assert.match(r.out, /^skills\/\S+ is a link, stopped$/m);
+    assert.deepEqual(snap(home, true), before);
+    assert.deepEqual(snap(outside), {});
+  }
+});
+
+test('[F2] a link under an owned path stops uninstall and a link on the backups stops the restore, with no write', async () => {
+  const root = fakeRoot();
+  const { home, target } = profile();
+  write(`${target}/skills/tdd/SKILL.md`, 'owner tdd\r\n');
+  assert.equal((await step(root, yes(target), 0)).code, 0);
+  fs.renameSync(`${target}/kaizen/backups`, `${target}/kaizen/backups-real`);
+  fs.symlinkSync(`${target}/kaizen/backups-real`, `${target}/kaizen/backups`, 'junction');
+  const before = snap(home, true);
+  for (const args of [['--uninstall', '--yes'], ['--uninstall', '--plan']]) {
+    const r = await step(root, ['--target', target, ...args], 5);
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, / is a link, stopped$/m);
+    assert.deepEqual(snap(home, true), before);
+  }
+  fs.rmdirSync(`${target}/kaizen/backups`);
+  fs.renameSync(`${target}/kaizen/backups-real`, `${target}/kaizen/backups`);
+  fs.renameSync(`${target}/agents`, `${target}/agents-real`);
+  fs.symlinkSync(`${target}/agents-real`, `${target}/agents`, 'junction');
+  const again = snap(home, true);
+  const r = await step(root, ['--target', target, '--uninstall', '--yes'], 6);
+  assert.equal(r.code, 1);
+  assert.match(r.out, /^agents\/\S+ is a link, stopped$/m);
+  assert.deepEqual(snap(home, true), again);
+});
+
+test('[F2] the target itself may be a link', async () => {
+  const root = fakeRoot();
+  const real = tmp();
+  const link = `${tmp()}/.claude`;
+  fs.symlinkSync(real, link, 'junction');
+  const r = await step(root, yes(link), 0);
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.ok(fs.existsSync(`${real}/CLAUDE.md`));
+});
+
+test('[F3][F9] install then uninstall brings CLAUDE.md and settings.json back exactly', async () => {
+  const root = fakeRoot();
+  const cases = [
+    ['no trailing newline', 'mine', undefined, 'mine', { created: false, sep: '\n\n' }],
+    ['existing block after blank lines', `notes\n\n${S}\nold\n${E}\n`, undefined, 'notes\n\n', { created: false, sep: '' }],
+    ['empty file', '', undefined, '', { created: false, sep: '' }],
+    ['crlf file', 'mine\r\n', undefined, 'mine\r\n', { created: false, sep: '\r\n' }],
+    ['empty settings object', undefined, '{}\n', undefined, { created: true, sep: '' }],
+  ];
+  for (const [name, claude, settings, want, core] of cases) {
+    const { target } = profile();
+    if (claude !== undefined) write(`${target}/CLAUDE.md`, claude);
+    if (settings !== undefined) write(`${target}/settings.json`, settings);
+    assert.equal((await step(root, yes(target), 0)).code, 0, name);
+    assert.deepEqual(manifestOf(target).core, core, name);
+    assert.deepEqual(manifestOf(target).settings, { created: settings === undefined }, name);
+    assert.equal((await step(root, ['--target', target, '--uninstall', '--yes'], 5)).code, 0, name);
+    if (claude !== undefined) assert.equal(fs.readFileSync(`${target}/CLAUDE.md`, 'latin1'), want, name);
+    else assert.ok(!fs.existsSync(`${target}/CLAUDE.md`), name);
+    if (settings !== undefined) assert.equal(read(`${target}/settings.json`), settings, name);
+  }
+  // Files the install created are deleted when nothing else is left in them.
+  const { target } = profile();
+  await step(root, yes(target), 0);
+  await step(root, ['--target', target, '--uninstall', '--yes'], 5);
+  assert.ok(!fs.existsSync(`${target}/CLAUDE.md`) && !fs.existsSync(`${target}/settings.json`));
+});
+
+test('[F4] a path moved by the retire step is not removed again by the obsolete step', async () => {
+  const root = fakeRoot();
+  const { target } = profile();
+  write(`${root}/agents/gentle-ai-explore.md`, 'shipped once\r\n');
+  assert.equal((await step(root, yes(target), 0)).code, 0);
+  fs.rmSync(`${root}/agents/gentle-ai-explore.md`);
+  const r = await step(root, yes(target), 5);
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.equal(r.out.match(/^backup agents\/gentle-ai-explore\.md /gm).length, 1);
+  assert.doesNotMatch(r.out, /^remove agents\/gentle-ai-explore\.md$/m);
+  assert.ok(!fs.existsSync(`${target}/agents/gentle-ai-explore.md`));
+  assert.equal(read(`${target}/kaizen/backups/${stamp(5)}/agents/gentle-ai-explore.md`), 'shipped once\r\n');
+});
+
+test('[F5] a second backup of the same path is not restored over the first', async () => {
+  const root = fakeRoot();
+  const { target } = profile();
+  write(`${target}/skills/tdd/SKILL.md`, 'first owner\r\n');
+  assert.equal((await step(root, yes(target), 0)).code, 0);
+  const m = manifestOf(target);
+  const second = `kaizen/backups/${stamp(1)}/skills/tdd/SKILL.md`;
+  write(`${target}/${second}`, 'second\r\n');
+  m.backups.push({ path: 'skills/tdd/SKILL.md', backup: second });
+  write(`${target}/kaizen/manifest.json`, JSON.stringify(m, null, 2));
+  const r = await step(root, ['--target', target, '--uninstall', '--yes'], 5);
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.match(r.out, /^restore skipped, skills\/tdd\/SKILL\.md in use$/m);
+  assert.equal(read(`${target}/skills/tdd/SKILL.md`), 'first owner\r\n');
+  assert.equal(read(`${target}/${second}`), 'second\r\n');
+});
+
+test('[F6] a file whose name only changes case is not removed as obsolete, and a rerun writes nothing', async () => {
+  const root = fakeRoot();
+  const { home, target } = profile();
+  assert.equal((await step(root, yes(target), 0)).code, 0);
+  fs.renameSync(`${root}/agents/worker.md`, `${root}/agents/Worker.md`);
+  const r = await step(root, yes(target), 5);
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.doesNotMatch(r.out, /^remove agents\/worker\.md$/m);
+  assert.ok(fs.existsSync(`${target}/agents/Worker.md`));
+  const keys = Object.keys(manifestOf(target).files);
+  assert.ok(keys.includes('agents/Worker.md') && !keys.includes('agents/worker.md'));
+  const before = snap(home, true);
+  const again = await step(root, yes(target), 9);
+  assert.doesNotMatch(again.out, /^(write|replace|backup|remove) /m);
+  assert.deepEqual(snap(home, true), before);
+});
+
+test('[F10] an empty --target is a usage error', () => {
+  const root = fakeRoot();
+  for (const args of [['--target', '', '--yes'], ['--target', '', '--plan']]) {
+    const r = cli(root, args);
+    assert.equal(r.code, 2);
+    assert.match(r.err, /^usage: /);
+  }
+});
+
+test('[F11] a settings.json of the wrong shape stops install and uninstall with exit 1 and no write', async () => {
+  const root = fakeRoot();
+  const { home, target } = profile();
+  assert.equal((await step(root, yes(target), 0)).code, 0);
+  for (const bad of ['[]', '"text"', '{"hooks":[]}', '{"hooks":null}', '{"hooks":{"Stop":{}}}', '{"hooks":{"Stop":"x"}}']) {
+    write(`${target}/settings.json`, bad);
+    const before = snap(home, true);
+    for (const args of [['--yes'], ['--plan'], ['--uninstall', '--yes']]) {
+      const r = await step(root, ['--target', target, ...args], 5);
+      assert.equal(r.code, 1, `${bad} ${args}`);
+      assert.equal(r.out.trim(), HOOKS_SHAPE, `${bad} ${args}`);
+      assert.deepEqual(snap(home, true), before);
+    }
+  }
+});
+
+test('[F12] a manifest of the wrong shape stops install and uninstall with exit 1 and no write', async () => {
+  const root = fakeRoot();
+  const { home, target } = profile();
+  assert.equal((await step(root, yes(target), 0)).code, 0);
+  const good = manifestOf(target);
+  const bads = [
+    (m) => { m.files = []; }, (m) => { m.files = null; }, (m) => { m.files['agents/worker.md'] = 'not a hash'; }, (m) => { m.files['agents/worker.md'] = 5; },
+    (m) => { m.hooks = 'x'; }, (m) => { m.hooks = [{ event: 1, command: 'c' }]; }, (m) => { m.hooks = [{ event: 'Stop' }]; },
+    (m) => { m.backups = [{ path: 'a' }]; }, (m) => { m.backups = {}; },
+  ];
+  for (const mutate of bads) {
+    const m = structuredClone(good);
+    mutate(m);
+    write(`${target}/kaizen/manifest.json`, JSON.stringify(m, null, 2));
+    const before = snap(home, true);
+    for (const args of [['--yes'], ['--plan'], ['--uninstall', '--yes']]) {
+      const r = await step(root, ['--target', target, ...args], 5);
+      assert.equal(r.code, 1, `${mutate} ${args}`);
+      assert.equal(r.out.trim(), 'manifest is invalid, stopped');
+      assert.deepEqual(snap(home, true), before);
+    }
+  }
+});
+
+test('the doctor is skipped when the target is not a .claude folder', () => {
+  const root = fakeRoot();
+  const { home } = profile();
+  const r = cli(root, ['--target', `${home}/custom`, '--yes']);
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.match(r.out, /^doctor skipped: target is not a \.claude folder$/m);
+  assert.doesNotMatch(r.out, /^OK core: /m);
+});

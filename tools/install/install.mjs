@@ -1,0 +1,378 @@
+#!/usr/bin/env node
+// One-command installer for the Kaizen core, skills, agents, hooks and tools. No dependencies; Node 20+.
+//
+// Usage: node tools/install/install.mjs [--target <dir>] [--plan] [--yes] [--uninstall]
+// Default target: <home>/.claude. Without --yes and without --plan the plan is printed and nothing is written (exit 2).
+// Exit: 0 done, 1 stopped (message printed, nothing written: the whole plan is built and checked before the first write),
+// 2 usage error or --yes missing.
+// Owned paths (all relative to the target): the core block in CLAUDE.md, skills/<name>/**, agents/*, kaizen/hooks/**,
+// kaizen/tools/**, the Kaizen hook entries of settings.json and kaizen/manifest.json. Nothing else is ever touched.
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const START = '<!-- kaizen-core:start -->';
+const END = '<!-- kaizen-core:end -->';
+const BAD_MARKERS = 'core markers must be one start line followed by one end line, stopped';
+const BAD_HOOKS = 'settings.json hooks must be an object of arrays, stopped';
+const BAD_MANIFEST = 'manifest is invalid, stopped';
+const RETIRED = ['gentle-ai-explore.md', 'qa-runner-haiku.md'];
+const USAGE = 'usage: node tools/install/install.mjs [--target <dir>] [--plan] [--yes] [--uninstall]';
+const KAIZEN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..').replace(/\\/g, '/');
+
+// A planned stop: the message is printed and the exit code is 1.
+class Stop extends Error {}
+
+// ---- core block (same algorithm as the README "Core" step; text is latin1, so bytes outside the block never change) ----
+const markerAt = (text, m) => [...text.matchAll(new RegExp(`(?<![^\\n])${m}(?=\\r?(?:\\n|$))`, 'g'))].map((x) => x.index);
+const markers = (text) => [markerAt(text, START), markerAt(text, END)];
+const validMarkers = (s, e) => s.length === 1 && e.length === 1 && e[0] > s[0];
+
+// An appended block also returns `sep`, the exact text the append put before the start line, so uninstall can take it out.
+export function coreUpdate(old, core, root) {
+  const text = core.replace(/^KAIZEN_ROOT=[^\r\n]*/m, () => `KAIZEN_ROOT=${Buffer.from(root, 'utf8').toString('latin1')}`);
+  const [s, e] = markers(old);
+  const nl = (old === '' ? text : old).includes('\r\n') ? '\r\n' : '\n';
+  const body = text.replace(/\r\n/g, '\n').replace(/\n?$/, '\n').replace(/\n/g, nl);
+  if (s.length + e.length === 0) {
+    const sep = old === '' ? '' : (old.endsWith('\n') ? '' : nl) + nl;
+    return { status: 'appended', text: old + sep + START + nl + body + END + nl, sep };
+  }
+  if (!validMarkers(s, e)) return { status: 'invalid', text: old };
+  const next = old.slice(0, s[0] + START.length) + nl + body + old.slice(e[0]);
+  return next === old ? { status: 'up to date', text: old } : { status: 'refreshed', text: next };
+}
+
+// Removes the marker lines, the text between them and the recorded separator before them; nothing else.
+export function coreStrip(old, sep = '') {
+  const [s, e] = markers(old);
+  if (s.length + e.length === 0) return { status: 'absent', text: old };
+  if (!validMarkers(s, e)) return { status: 'invalid', text: old };
+  let before = old.slice(0, s[0]);
+  if (sep !== '' && before.endsWith(sep)) before = before.slice(0, -sep.length);
+  return { status: 'removed', text: before + old.slice(e[0] + END.length).replace(/^\r?\n/, '') };
+}
+
+// ---- helpers ----
+const sha = (buf) => crypto.createHash('sha256').update(buf).digest('hex');
+const pad = (n) => String(n).padStart(2, '0');
+const stampOf = (d) => `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+const walk = (dir, rel = '') => fs.readdirSync(path.join(dir, rel), { withFileTypes: true })
+  .flatMap((e) => (e.isDirectory() ? walk(dir, `${rel}${e.name}/`) : [`${rel}${e.name}`])).sort();
+const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+const isString = (v) => typeof v === 'string';
+
+// Everything Kaizen owns in a target: relative path -> source file.
+function ownedFiles(root) {
+  const m = new Map();
+  for (const n of fs.readdirSync(`${root}/skills`, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name)) {
+    for (const f of walk(`${root}/skills/${n}`)) m.set(`skills/${n}/${f}`, `${root}/skills/${n}/${f}`);
+  }
+  for (const [dir, to] of [['agents', 'agents/'], ['hooks', 'kaizen/hooks/'], ['tools', 'kaizen/tools/']]) {
+    for (const f of walk(`${root}/${dir}`)) m.set(`${to}${f}`, `${root}/${dir}/${f}`);
+  }
+  return m;
+}
+
+function version(root) {
+  const r = spawnSync('git', ['-C', root, 'rev-parse', '--short', 'HEAD'], { encoding: 'utf8' });
+  return r.status === 0 && r.stdout.trim() ? r.stdout.trim() : 'unknown';
+}
+
+// The absolute path of a target-relative path. Stops when the path leaves the target or when any existing component below
+// the target (up to the file) is a link or junction, so no write, move or remove can be redirected. The target itself may be a link.
+function resolveIn(t, rel) {
+  const p = path.resolve(t, rel);
+  const r = path.relative(t, p);
+  if (r === '' || r.startsWith('..') || path.isAbsolute(r)) throw new Stop(`${rel} is outside the target, stopped`);
+  let cur = t;
+  for (const part of r.split(path.sep)) {
+    cur = path.join(cur, part);
+    let st;
+    try { st = fs.lstatSync(cur); } catch { break; }
+    if (st.isSymbolicLink()) throw new Stop(`${rel} is a link, stopped`);
+  }
+  return p;
+}
+
+// The kaizen/ path of the script a hook command runs (`node "<script>.mjs"`), or null for any other command.
+function scriptRel(t, command) {
+  const m = /^\s*node(?:\.exe)?\s+"([^"]+\.mjs)"/.exec(command);
+  if (!m) return null;
+  const r = path.relative(path.resolve(t, 'kaizen'), path.resolve(m[1]));
+  return r === '' || r.startsWith('..') || path.isAbsolute(r) ? null : `kaizen/${r.split(path.sep).join('/')}`;
+}
+
+// One planning context per run: the actions (a printed line and an optional write that may return a replacement line).
+function context(t, stamp) {
+  const actions = [];
+  const add = (line, run) => actions.push({ line, run });
+  const abs = (rel) => resolveIn(t, rel);
+  const shaOf = (rel) => {
+    const p = abs(rel);
+    if (!fs.existsSync(p)) return null;
+    if (!fs.statSync(p).isFile()) throw new Stop(`${rel} is not a file, stopped`);
+    return sha(fs.readFileSync(p));
+  };
+  const put = (from, to) => () => { fs.mkdirSync(path.dirname(to), { recursive: true }); fs.copyFileSync(from, to); };
+  // Moves (or copies) an existing file to kaizen/backups/<stamp>/<rel>; a backup is never overwritten.
+  const backup = (rel, move) => {
+    const dest = `kaizen/backups/${stamp}/${rel}`;
+    const [from, to] = [abs(rel), abs(dest)];
+    if (fs.existsSync(to)) throw new Stop(`backup ${dest} already exists, stopped`);
+    add(`backup ${rel} -> ${dest}`, () => {
+      fs.mkdirSync(path.dirname(to), { recursive: true });
+      (move ? fs.renameSync : fs.copyFileSync)(from, to);
+    });
+    return dest;
+  };
+  // Removes a file and the folders it leaves empty, never the target itself.
+  const drop = (rel) => {
+    const p = abs(rel);
+    return () => {
+      fs.rmSync(p);
+      for (let d = path.dirname(p); d !== t && d.startsWith(t); d = path.dirname(d)) {
+        try { fs.rmdirSync(d); } catch { break; }
+      }
+    };
+  };
+  return { actions, add, abs, shaOf, put, backup, drop };
+}
+
+const HEX = /^[0-9a-f]{64}$/;
+function readManifest(t) {
+  const file = resolveIn(t, 'kaizen/manifest.json');
+  if (!fs.existsSync(file)) return null;
+  let m = null;
+  try { m = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { /* reported below */ }
+  const ok = isObject(m)
+    && isObject(m.files) && Object.values(m.files).every((h) => isString(h) && HEX.test(h))
+    && Array.isArray(m.hooks) && m.hooks.every((h) => isObject(h) && isString(h.event) && isString(h.command))
+    && Array.isArray(m.backups) && m.backups.every((b) => isObject(b) && isString(b.path) && isString(b.backup))
+    && (m.core === undefined || (isObject(m.core) && typeof m.core.created === 'boolean' && isString(m.core.sep)))
+    && (m.settings === undefined || (isObject(m.settings) && typeof m.settings.created === 'boolean'));
+  if (!ok) throw new Stop(BAD_MANIFEST);
+  return { ...m, core: m.core ?? { created: false, sep: '' }, settings: m.settings ?? { created: false } };
+}
+
+function readSettings(t) {
+  const file = resolveIn(t, 'settings.json');
+  if (!fs.existsSync(file)) return null;
+  let s;
+  try { s = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '')); } catch { throw new Stop('cannot parse settings.json, stopped'); }
+  if (!isObject(s) || (s.hooks !== undefined && !(isObject(s.hooks) && Object.values(s.hooks).every(Array.isArray)))) throw new Stop(BAD_HOOKS);
+  return s;
+}
+const writeSettings = (t, s) => () => {
+  fs.mkdirSync(t, { recursive: true });
+  fs.writeFileSync(path.join(t, 'settings.json'), `${JSON.stringify(s, null, 2)}\n`);
+};
+
+// Removes every settings entry that runs one of the commands; returns one record per removed entry. Groups left with no
+// hook are dropped, and so are an event and the `hooks` key left empty.
+function stripHooks(settings, entries) {
+  const out = [];
+  for (const { event, command } of entries) {
+    const groups = settings.hooks?.[event];
+    if (!groups) continue;
+    const before = out.length;
+    const keep = [];
+    for (const g of groups) {
+      const list = Array.isArray(g?.hooks) ? g.hooks : null;
+      const rest = list?.filter((h) => h?.command !== command);
+      if (rest && rest.length !== list.length) {
+        out.push({ event, matcher: g.matcher || '*', command });
+        if (rest.length) keep.push({ ...g, hooks: rest });
+      } else keep.push(g);
+    }
+    if (out.length === before) continue;
+    if (keep.length) settings.hooks[event] = keep; else delete settings.hooks[event];
+  }
+  if (out.length && !Object.keys(settings.hooks).length) delete settings.hooks;
+  return out;
+}
+
+// ---- install ----
+function planInstall(t, kaizen, stamp, now) {
+  const { actions, add, abs, shaOf, put, backup, drop } = context(t, stamp);
+  const prev = readManifest(t);
+  const was = prev?.files ?? {};
+  // Names that differ only in case are the same file on Windows and macOS.
+  const wasByLower = new Map(Object.keys(was).map((k) => [k.toLowerCase(), k]));
+  const files = {};
+  const backups = [...(prev?.backups ?? [])];
+  const settings = readSettings(t);
+  let core = prev?.core ?? { created: false, sep: '' };
+
+  const cfile = abs('CLAUDE.md');
+  const hadCore = fs.existsSync(cfile);
+  const c = coreUpdate(hadCore ? fs.readFileSync(cfile, 'latin1') : '', fs.readFileSync(`${kaizen}/CORE.md`, 'latin1'), kaizen);
+  if (c.status === 'invalid') throw new Stop(BAD_MARKERS);
+  if (c.status === 'up to date') add('core up to date');
+  else {
+    if (hadCore) backup('CLAUDE.md', false);
+    if (c.status === 'appended') core = { created: !hadCore, sep: c.sep };
+    add(`core ${c.status}`, () => { fs.mkdirSync(t, { recursive: true }); fs.writeFileSync(cfile, Buffer.from(c.text, 'latin1')); });
+  }
+
+  const src = ownedFiles(kaizen);
+  const srcLower = new Set([...src.keys()].map((k) => k.toLowerCase()));
+  const retiring = RETIRED.map((n) => `agents/${n}`).filter((rel) => shaOf(rel) !== null);
+  const keptEdited = new Set();
+  for (const [rel, from] of src) {
+    const next = sha(fs.readFileSync(from));
+    const have = shaOf(rel);
+    const key = wasByLower.get(rel.toLowerCase());
+    files[rel] = next;
+    if (have === null) add(`write ${rel}`, put(from, abs(rel)));
+    else if (key === undefined) {
+      // Owner content, even when its bytes match: it is not in the manifest, so uninstall must give it back.
+      backups.push({ path: rel, backup: backup(rel, true) });
+      add(`write ${rel}`, put(from, abs(rel)));
+    } else if (have === next) continue;
+    else if (have === was[key]) add(`replace ${rel}`, put(from, abs(rel)));
+    else { files[rel] = was[key]; add(`keep owner-edited ${rel}`); }
+  }
+  for (const rel of retiring) backups.push({ path: rel, backup: backup(rel, true) });
+  // Files Kaizen no longer ships leave the manifest; the file goes too unless the owner changed it or the retire step took it.
+  for (const [rel, h] of Object.entries(was)) {
+    if (srcLower.has(rel.toLowerCase()) || retiring.includes(rel)) continue;
+    const have = shaOf(rel);
+    if (have === h) add(`remove ${rel}`, drop(rel));
+    else if (have !== null) { keptEdited.add(rel); add(`keep owner-edited ${rel}`); }
+  }
+
+  // Hooks: every snippet command stays in settings.json and in the manifest. A recorded command that left the snippet is
+  // removed too, unless its script was kept because the owner edited it.
+  const home = path.resolve(t, 'kaizen').replace(/\\/g, '/');
+  const snippet = JSON.parse(fs.readFileSync(`${kaizen}/hooks/settings.snippet.json`, 'utf8').split('<KAIZEN_HOME>').join(home));
+  const wanted = Object.entries(snippet.hooks).flatMap(([event, groups]) => groups.map((group) => ({ event, group, command: group.hooks[0].command })));
+  const inSnippet = (h) => wanted.some((w) => w.event === h.event && w.command === h.command);
+  const left = (prev?.hooks ?? []).filter((h) => !inSnippet(h));
+  const stale = left.filter((h) => !keptEdited.has(scriptRel(t, h.command)));
+  const hooks = [...wanted.map(({ event, command }) => ({ event, command })), ...left.filter((h) => !stale.includes(h))];
+  const next = settings ?? {};
+  const removed = stripHooks(next, stale);
+  const added = [];
+  next.hooks = next.hooks || {};
+  for (const { event, group, command } of wanted) {
+    const list = next.hooks[event] = next.hooks[event] || [];
+    if (list.some((x) => (Array.isArray(x?.hooks) ? x.hooks : []).some((h) => h?.command === command))) continue;
+    list.push(group);
+    added.push({ event, command });
+  }
+  const lines = [...removed.map((h) => `remove hook ${h.event} ${h.matcher} ${h.command}`), ...added.map((h) => `hook add ${h.event} ${h.command}`)];
+  if (lines.length) {
+    if (settings) backup('settings.json', false);
+    lines.forEach((line, i) => add(line, i === 0 ? writeSettings(t, next) : undefined));
+  }
+  const created = settings === null ? lines.length > 0 || (prev?.settings.created ?? false) : prev?.settings.created ?? false;
+
+  const manifest = { version: version(kaizen), installedAt: now.toISOString(), files: Object.fromEntries(Object.entries(files).sort()), hooks, backups, core, settings: { created } };
+  const same = (m) => JSON.stringify([m.version, m.files, m.hooks, m.backups, m.core, m.settings]);
+  if (!prev || same(prev) !== same(manifest)) {
+    const file = abs('kaizen/manifest.json');
+    add(`${prev ? 'replace' : 'write'} kaizen/manifest.json`, () => {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, `${JSON.stringify(manifest, null, 2)}\n`);
+    });
+  }
+  return actions;
+}
+
+// ---- uninstall ----
+function planUninstall(t, stamp) {
+  const { actions, add, abs, shaOf, put, backup, drop } = context(t, stamp);
+  const m = readManifest(t);
+  if (!m) throw new Stop(`no Kaizen manifest in ${t.replace(/\\/g, '/')}, nothing to uninstall`);
+  const removed = new Set();
+  for (const [rel, h] of Object.entries(m.files)) {
+    const have = shaOf(rel);
+    if (have === h) { removed.add(rel); add(`remove ${rel}`, drop(rel)); }
+    else if (have !== null) add(`keep owner-edited ${rel}`);
+  }
+
+  const cfile = abs('CLAUDE.md');
+  if (fs.existsSync(cfile)) {
+    const c = coreStrip(fs.readFileSync(cfile, 'latin1'), m.core.sep);
+    if (c.status === 'invalid') throw new Stop(BAD_MARKERS);
+    if (c.status === 'removed') {
+      backup('CLAUDE.md', false);
+      add('core removed', () => (c.text === '' && m.core.created ? fs.rmSync(cfile) : fs.writeFileSync(cfile, Buffer.from(c.text, 'latin1'))));
+    }
+  }
+
+  // A hook whose script was removed is dead, so every entry that runs it goes, whatever its matcher.
+  const settings = readSettings(t);
+  const gone = settings ? stripHooks(settings, m.hooks.filter((h) => removed.has(scriptRel(t, h.command)))) : [];
+  if (gone.length) {
+    backup('settings.json', false);
+    const save = Object.keys(settings).length === 0 && m.settings.created ? () => fs.rmSync(abs('settings.json')) : writeSettings(t, settings);
+    gone.forEach((h, i) => add(`remove hook ${h.event} ${h.matcher} ${h.command}`, i === 0 ? save : undefined));
+  }
+
+  // The first backup of a path is the owner's original; a path already in use, or restored by an earlier entry, is skipped.
+  const claimed = new Set();
+  for (const b of m.backups) {
+    const [from, to] = [abs(b.backup), abs(b.path)];
+    const skipped = `restore skipped, ${b.path} in use`;
+    if (!fs.existsSync(from)) add(`skip restore ${b.path}: backup ${b.backup} is missing`);
+    else if (claimed.has(b.path.toLowerCase()) || (fs.existsSync(to) && !removed.has(b.path))) add(skipped);
+    else {
+      claimed.add(b.path.toLowerCase());
+      add(`restore ${b.backup} -> ${b.path}`, () => (fs.existsSync(to) ? skipped : put(from, to)()));
+    }
+  }
+  add('remove kaizen/manifest.json', drop('kaizen/manifest.json'));
+  return actions;
+}
+
+// ---- command line ----
+function parse(argv) {
+  const o = {};
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--target') {
+      o.target = argv[++i];
+      if (!o.target || o.target.startsWith('--')) return null;
+    } else if (a === '--plan' || a === '--yes' || a === '--uninstall') o[a.slice(2)] = true;
+    else return null;
+  }
+  return o.plan && o.yes ? null : o;
+}
+
+// Returns { code, out: lines for stdout, err }; the clock is a parameter so tests can tell two runs apart.
+export function execute(argv, now = new Date()) {
+  const out = [];
+  const o = parse(argv);
+  if (!o) return { code: 2, out, err: USAGE };
+  const t = path.resolve(o.target ?? path.join(os.homedir(), '.claude'));
+  try {
+    const actions = o.uninstall ? planUninstall(t, stampOf(now)) : planInstall(t, KAIZEN, stampOf(now), now);
+    if (o.plan) return { code: 0, out: actions.map((a) => a.line) };
+    if (!o.yes) return { code: 2, out: [...actions.map((a) => a.line), 'rerun with --yes to apply'] };
+    for (const a of actions) {
+      const r = a.run?.();
+      out.push(typeof r === 'string' ? r : a.line);
+    }
+    if (o.uninstall) return { code: 0, out };
+    // The doctor reads <home>/.claude only.
+    if (path.basename(t) !== '.claude') return { code: 0, out: [...out, 'doctor skipped: target is not a .claude folder'] };
+    // Exit 3 means some adapter is unknown, which is normal in a scratch target.
+    const d = spawnSync(process.execPath, [`${KAIZEN}/checks/doctor.mjs`, '--home', path.dirname(t), '--kaizen', KAIZEN], { encoding: 'utf8' });
+    out.push(d.stdout.trimEnd());
+    return { code: d.status === 3 ? 0 : d.status ?? 1, out, err: d.stderr };
+  } catch (e) {
+    return e instanceof Stop ? { code: 1, out: [...out, e.message] } : { code: 1, out, err: e.message };
+  }
+}
+
+if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
+  const r = execute(process.argv.slice(2));
+  if (r.out.length) console.log(r.out.join('\n'));
+  if (r.err) console.error(r.err);
+  process.exitCode = r.code;
+}

@@ -22,6 +22,16 @@ The repository has no LICENSE file yet (the license decision is pending).
 - Git Bash on Windows for the shell commands below.
 
 ## Install on Windows (CLI)
+Main path: the installer. It does everything the numbered blocks below do in one command, keeps a manifest of what it owns, and backs up anything of yours before it replaces it. Run it from your Kaizen clone: plan first, then apply. User scope is `~/.claude`; for project scope add `--target "<project>/.claude"`. Details and the rules for owner-edited files: `tools/install/README.md`.
+
+```bash
+node tools/install/install.mjs --plan    # print the actions, write nothing
+node tools/install/install.mjs --yes     # apply, then run the doctor
+node tools/install/install.mjs --uninstall --yes
+```
+
+The numbered blocks below are the manual fallback, for when you cannot run the installer.
+
 Kaizen is the working method; it replaces other harness instructions. Remove other harnesses' instruction blocks from the target `CLAUDE.md` (keep a backup) so only the Kaizen core gives workflow rules.
 
 Pick a scope. User scope applies to every project (`~/.claude`). Project scope applies to one project (`<project>/.claude`). Run the blocks in order in one Git Bash window. They are safe to run again: a second run makes no new backups when nothing changed, does not add the core twice and replaces only the Kaizen core block, skills and hooks.
@@ -156,6 +166,7 @@ node --test checks/install-core.test.mjs
 node --test checks/install-agents.test.mjs
 node --test tools/memory-fallback/memory-fallback.test.mjs
 node --test checks/doctor.test.mjs
+node --test tools/install/install.test.mjs
 ```
 
 Without the file and without the variable, each check prints `FAIL private-terms.local.txt missing or empty (set KAIZEN_ALLOW_NO_PRIVATE_TERMS=1 to run with generic patterns only)`. `checks/check-catalog.mjs` compares the catalog with the author's own setup, so on another machine it can fail where the setups differ.
