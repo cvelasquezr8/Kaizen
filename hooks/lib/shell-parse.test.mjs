@@ -190,3 +190,38 @@ test('the hatch comment is read only from line 1', () => {
 test('empty and non-string input parse to nothing', () => {
   for (const v of ['', '   ', undefined, null]) assert.deepEqual(parse(v), { hatch: null, commands: [], unknown: null });
 });
+
+test('a command inside ( ) or a wrapper is flagged, so a cd there is not mistaken for the shell\'s own', () => {
+  const flags = (command, shell) => parse(command, shell).commands.map((c) => `${c.name}:${c.sub ? 'sub' : 'top'}`);
+  assert.deepEqual(flags('(cd x); rm y'), ['cd:sub', 'rm:top']);
+  assert.deepEqual(flags('a && (b; c) && d'), ['a:top', 'b:sub', 'c:sub', 'd:top']);
+  assert.deepEqual(flags('(a; (b)); c'), ['a:sub', 'b:sub', 'c:top']);
+  assert.deepEqual(flags('cd x && rm y'), ['cd:top', 'rm:top']);
+  assert.deepEqual(flags('cd x | rm y; ls'), ['cd:sub', 'rm:sub', 'ls:top']);
+  assert.deepEqual(flags('a || b | c && d'), ['a:top', 'b:sub', 'c:sub', 'd:top']);
+  const wrapped = parse("bash -c 'cd x'; rm y").commands;
+  assert.deepEqual(wrapped.map((c) => [c.name, c.depth, Boolean(c.sub)]), [['bash', 0, false], ['cd', 1, true], ['rm', 0, false]]);
+  assert.deepEqual(parse('echo $(cd x)').commands.map((c) => [c.name, Boolean(c.sub)]), [['echo', false], ['cd', true]]);
+});
+
+test('a word made only of literal text is marked: single quotes and escapes hold back $( ), backticks and variables', () => {
+  const lit = (command, shell) => parse(command, shell).commands[0].literal.join(',');
+  const B = String.fromCharCode(96);
+  assert.equal(lit(`git commit -m 'fix: quote ${B}npm ci${B} in docs'`), 'true,true,true,true');
+  assert.equal(parse(`git commit -m 'fix: quote ${B}npm ci${B} in docs'`).commands.length, 1, 'no substitution inside single quotes');
+  assert.equal(lit("echo '$(rm x)' '$HOME'"), 'true,true,true');
+  assert.equal(lit('echo a\\$b'), 'true,true');
+  assert.equal(lit(`echo $HOME "a $HOME" "$(x)" ${B}y${B} "${B}z${B}" "it's ok"`), 'true,false,false,false,false,false,true');
+  assert.equal(lit('A=1 git commit -m \'x $y\''), 'true,true,true,true', 'aligned with argv after the env prefix');
+  assert.equal(lit("Write-Host '$x' \"$x\" y", 'powershell'), 'true,true,false,true');
+  assert.equal(lit('echo 50 %PATH%', 'cmd'), 'true,true,false');
+});
+
+test('PowerShell words record where an unquoted comma splits them into a list of targets', () => {
+  const cuts = (command) => parse(command, 'powershell').commands[0].cuts;
+  assert.deepEqual(cuts('Remove-Item a,b,c'), [[], [1, 3]]);
+  assert.deepEqual(cuts("Remove-Item 'a,b' \"c,d\""), [[], [], []]);
+  assert.deepEqual(cuts("Remove-Item a,'b,c'"), [[], [1]]);
+  assert.deepEqual(cuts('rm -Path x,y'), [[], [], [1]]);
+  assert.deepEqual(parse('rm a,b').commands[0].cuts, [[], []], 'bash does not split on commas');
+});

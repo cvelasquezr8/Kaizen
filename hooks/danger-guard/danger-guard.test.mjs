@@ -137,6 +137,11 @@ const DENY = [
   ['psql -c "DELETE FROM users"', 'sql-no-where'],
   ['psql -c "UPDATE users SET admin = 1"', 'sql-no-where'],
   ['sqlite3 app.db "DELETE FROM t;"', 'sql-no-where'],
+  [`psql -c "UPDATE users SET note='where'"`, 'sql-no-where'],
+  ['psql -c "DELETE FROM users /* WHERE id = 1 */"', 'sql-no-where'],
+  ['psql -c "DELETE FROM users -- WHERE id = 1"', 'sql-no-where'],
+  [`psql -c "UPDATE t SET a = 'it''s where'"`, 'sql-no-where'],
+  [`mysql -e "DELETE FROM t WHERE id = 1; UPDATE u SET a = 'where'"`, 'sql-no-where'],
   ['mysql -e "DELETE FROM t WHERE id = 1; DELETE FROM u"', 'sql-no-where'],
   ['git commit --no-verify -m x', 'no-verify'],
   ['git commit -nm x', 'no-verify'],
@@ -144,6 +149,11 @@ const DENY = [
   ['git add secrets/key.txt', 'git-add-sensitive'],
   ['git add certs/server.pem', 'git-add-sensitive'],
   ['git add -- .ssh/id_rsa', 'git-add-sensitive'],
+  ['git --work-tree <R>/.ssh add config', 'git-add-sensitive'],
+  ['git --work-tree=<R>/.ssh add config', 'git-add-sensitive'],
+  ['git --git-dir=<REPO>/.git --work-tree=<R>/.ssh add config', 'git-add-sensitive'],
+  ['git --git-dir=<REPO>/.git push', 'push'],
+  ['git --git-dir <REPO>/.git --work-tree <REPO> push', 'push'],
 ];
 
 test('deny corpus: each command is denied with a Recover line, plain and inside bash -c and powershell -Command', async (t) => {
@@ -183,6 +193,8 @@ const ALLOW = [
   'git reset --soft HEAD~1', 'git reset HEAD~1', 'git clean -n', 'git branch -D feature/x', 'git branch feature', 'git commit -m "feat: x"',
   'taskkill /PID 123', 'taskkill /F /PID 123', 'Stop-Process -Id 123', 'kill 123',
   'psql -c "DELETE FROM t WHERE id = 1"', 'psql -c "UPDATE t SET a = 1 WHERE id = 2"', 'psql -c "SELECT * FROM t"',
+  `psql -c "DELETE FROM t WHERE note = 'a--b'"`, 'psql -c "DELETE FROM t /* all done */ WHERE id = 1"', `psql -c "UPDATE t SET a = 'it''s' WHERE id = 1"`,
+  'git --work-tree=<REPO> add src/app.ts', 'git --git-dir=<REPO>/.git --work-tree=<REPO> status',
   'git add .env.example', 'git add src/app.ts', 'git add -- docs/readme.md',
   'git status', 'git log --oneline', 'git diff', 'git -C <REPO> status', 'git checkout -b x', 'git fetch', 'git stash',
   'ls -la', 'echo hello', 'node --test x.test.mjs', 'cd <S> && rm -rf x', 'bash -c "echo hi"', 'powershell -Command "Get-ChildItem"',
@@ -205,6 +217,45 @@ test('relative targets resolve against cwd and `cd`', async () => {
   assert.equal(problem(await send('cd <R> && rm -rf x', { cwd: S }), 'deny'), '');
   assert.equal(problem(await send('cd $ELSEWHERE && rm -rf x', { cwd: S }), 'deny'), '');
   assert.deepEqual(await pass('cd <S> && rm -rf x', R), [0, '']);
+});
+
+test('a cd inside ( ) or a wrapper does not move the later commands of the main shell', async () => {
+  const pass = async (c, cwd) => { const r = await send(c, { cwd }); return [r.status, r.stdout]; };
+  for (const c of ['(cd <S>); rm -rf ./important', 'bash -c "cd <S>"; rm -rf ./important', 'cd <S> | rm -rf ./important', '(cd <S> && ls) && rm -rf ./important', 'bash -c "cd <S>" && rm -rf ./important']) {
+    assert.equal(problem(await send(c, { cwd: R }), 'deny', 'recursive-delete'), '', c);
+  }
+  // the cd stays in its own scope, so the later command is still resolved against the scratchpad
+  assert.deepEqual(await pass('(cd <R>); rm -rf ./x', S), [0, '']);
+  assert.deepEqual(await pass('bash -c "cd <R>"; rm -rf x', S), [0, '']);
+  // inside the subshell or wrapper the cd is not tracked: a relative target there is unknown, so it is denied
+  for (const c of ['bash -c "cd <R>; rm -rf x"', '(cd <R> && rm -rf x)', 'echo $(cd <R>; rm -rf x)']) assert.equal(problem(await send(c, { cwd: S }), 'deny', 'recursive-delete'), '', c);
+  assert.deepEqual(await pass('cd <S> && rm -rf x', R), [0, '']);
+});
+
+test('git target options move the base of the pathspecs: the work tree decides which file `git add` stages', async () => {
+  for (const c of ['GIT_WORK_TREE=<R>/.ssh git add config', 'git --work-tree=<R>/.ssh add config']) {
+    for (const form of [c, `bash -c ${q(expand(c))}`]) assert.equal(problem(await send(form), 'deny', 'git-add-sensitive'), '', form);
+  }
+  // without a work tree the same relative name is checked against the cwd
+  for (const c of ['git add config', 'GIT_WORK_TREE=<REPO> git add config', 'git --git-dir=<REPO>/.git add config']) {
+    const r = await send(c);
+    assert.deepEqual([r.status, r.stdout], [0, ''], c);
+  }
+});
+
+test('PowerShell binds a comma list: every target is resolved, a quoted comma is part of the name', async () => {
+  const run = (c, o = {}) => send(c, { tool: 'PowerShell', ...o });
+  for (const c of ['Remove-Item -Recurse <S>/a,<R>/important', 'Remove-Item -Recurse -Path <S>/a,<R>/important', 'rm -r <S>/a,<S>/b,<R>/x', 'Remove-Item -Recurse <S>/a,../outside', 'Remove-Item <S>/a,<R>/untracked.txt']) {
+    assert.equal(problem(await run(c), 'deny'), '', c);
+  }
+  for (const c of ['Remove-Item -Recurse <S>/a,<S>/b', "Remove-Item -Recurse '<S>/a,b'", 'Remove-Item -Recurse "<S>/a,b"', 'Remove-Item -Recurse -Path <S>/a,<S>/b']) {
+    const r = await run(c);
+    assert.deepEqual([r.status, r.stdout], [0, ''], c);
+  }
+  // the same line run from the Bash tool through powershell is parsed as PowerShell too
+  assert.equal(problem(await send(`powershell -Command ${q(expand('Remove-Item -Recurse <S>/a,<R>/important'))}`), 'deny', 'recursive-delete'), '');
+  // bash does not split on commas: this is one folder name inside the scratchpad
+  assert.deepEqual([(await send('rm -rf <S>/a,b')).stdout], ['']);
 });
 
 test('recoverable deletion: one named tracked file with no uncommitted changes is allowed and logged as info', async () => {

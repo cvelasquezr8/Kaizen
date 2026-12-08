@@ -17,6 +17,9 @@ const CHDIR = new Set(['cd', 'chdir', 'pushd', 'popd', 'set-location', 'sl', 'pu
 const UNRESOLVED = /[$%`]/; // a variable left in a path: the target is unknown
 const GLOB = /[*?[]/;
 const SQL = /\b(?:delete\s+from\s+[^\s;]+|update\s+[^\s;]+\s+set\b)[^;]*/gi;
+// shortcut: quotes are SQL-standard ('' and "" doubled), no backslash escapes; an unterminated quote or comment is left as is.
+const QUOTED_OR_COMMENT = /'(?:[^']|'')*'|"(?:[^"]|"")*"|\/\*[\s\S]*?\*\//g;
+const hollow = (text) => text.replace(QUOTED_OR_COMMENT, (m) => (m[0] === '/' ? ' ' : m[0] + m[0])); // text in a literal or comment is not SQL
 const ownerQuote = (reason) => /["“][^"”]{3,}["”]/.test(reason);
 
 const NAMES = [
@@ -41,15 +44,22 @@ function recoverable(cwd, abs) {
   return gitOut(cwd, ['status', '--porcelain=v1', '-z', '--', abs]) === '';
 }
 
-// `git [-C dir] [-c k=v] <sub> <rest>`
+// `git [-C dir] [-c k=v] [--git-dir d] [--work-tree w] <sub> <rest>`
 function gitArgs(argv) {
   const dirs = [];
+  let gitDir;
+  let workTree;
   let i = 1;
   for (; i < argv.length && argv[i].startsWith('-'); i++) {
-    if (argv[i] === '-C') dirs.push(argv[++i] ?? '.');
-    else if (/^(?:-c|--git-dir|--work-tree|--namespace)$/.test(argv[i])) i++;
+    const a = argv[i];
+    if (a === '-C') dirs.push(argv[++i] ?? '.');
+    else if (a === '-c' || a === '--namespace') i++;
+    else if (a === '--git-dir') gitDir = argv[++i];
+    else if (a === '--work-tree') workTree = argv[++i];
+    else if (a.startsWith('--git-dir=')) gitDir = a.slice(10);
+    else if (a.startsWith('--work-tree=')) workTree = a.slice(12);
   }
-  return { sub: argv[i], rest: argv.slice(i + 1), dirs };
+  return { sub: argv[i], rest: argv.slice(i + 1), dirs, gitDir, workTree };
 }
 
 function analyze(ctx) {
@@ -65,10 +75,13 @@ function analyze(ctx) {
 
   const scratch = typeof input.scratchpad_dir === 'string' ? input.scratchpad_dir : '';
   const start = typeof input.cwd === 'string' && input.cwd ? input.cwd : process.cwd();
-  // shortcut: a `cd` inside a subshell or wrapper is applied to every later command; upgrade when a corpus case needs scoping.
+  // shortcut: only a `cd` of the main shell moves `cwd`. A `cd` inside ( ) or a wrapper has a scope of its own that is not
+  // tracked: after one, relative targets inside any ( ) or wrapper are unknown (`blind`); upgrade when a corpus case needs scoping.
   let cwd = start;
   let known = true;
-  const resolve = (p) => (!known && !/^(?:[A-Za-z]:|[\\/~$%])/.test(p) ? null : normalizePath(p, { cwd }));
+  let nestedCd = false;
+  let blind = false;
+  const resolve = (p) => ((!known || blind) && !/^(?:[A-Za-z]:|[\\/~$%])/.test(p) ? null : normalizePath(p, { cwd }));
   const unsafe = (p) => p === null || UNRESOLVED.test(p) || !scratch || !isInside(p, scratch);
 
   const deletion = (c) => {
@@ -80,14 +93,21 @@ function analyze(ctx) {
     let literal = false;
     const targets = [];
     const args = c.argv.slice(1);
+    // PowerShell binds `a,b` as a list: every unquoted comma ends a target
+    const pieces = (k) => {
+      const w = c.argv[k] ?? '';
+      let from = 0;
+      const out = (c.cuts[k] ?? []).map((cut) => { const piece = w.slice(from, cut); from = cut + 1; return piece; });
+      return [...out, w.slice(from)];
+    };
     for (let i = 0; i < args.length; i++) {
       const a = args[i];
       if (literal || !/^-./.test(a)) {
         if (!literal && switches && /^\/[a-z](?::.*)?$/i.test(a)) recursive ||= /^\/s$/i.test(a);
-        else targets.push(a);
+        else targets.push(...pieces(i + 1));
       } else if (a === '--') literal = true;
       else if ((named && isParam(a, 'recurse', 1)) || a === '--recursive' || (c.name === 'rm' && !ps && /^-[a-zA-Z]*[rR][a-zA-Z]*$/.test(a))) recursive = true;
-      else if (named && (isParam(a, 'path', 1) || isParam(a, 'literalpath', 1))) targets.push(args[++i] ?? '');
+      else if (named && (isParam(a, 'path', 1) || isParam(a, 'literalpath', 1))) targets.push(...pieces(++i + 1));
       else if (named && (isParam(a, 'include', 1) || isParam(a, 'exclude', 1) || isParam(a, 'filter', 2))) { i++; globbed = true; }
     }
     const outside = targets.map((t) => ({ t, p: resolve(t) })).filter(({ p }) => unsafe(p));
@@ -101,7 +121,7 @@ function analyze(ctx) {
   };
 
   const git = (c) => {
-    const { sub, rest, dirs } = gitArgs(c.argv);
+    const { sub, rest, dirs, workTree } = gitArgs(c.argv);
     const letters = rest.filter((a) => /^-[A-Za-z]+$/.test(a)).join('');
     const long = (re) => rest.some((a) => re.test(a));
     if (!isMain && SUBAGENT_GIT.has(sub)) add('subagent-git', 'deny', `A subagent may not run git ${sub}.`, 'ask the orchestrator to run it; workers never commit, push or move history.');
@@ -115,7 +135,9 @@ function analyze(ctx) {
     if (sub === 'branch' && (letters.includes('D') || ((letters.includes('d') || long(/^--delete$/)) && (letters.includes('f') || long(/^--force$/))))
       && rest.some((a) => PROTECTED_BRANCHES.has(a.replace(/^refs\/heads\//, '')))) add('protected-branch-delete', 'deny', 'Deleting a protected branch.', 'keep main, master, developer and develop; ask the owner.');
     if (sub === 'add') {
-      const cwdAdd = dirs.reduce((base, d) => normalizePath(d, { cwd: base }), cwd);
+      const base = dirs.reduce((b, d) => normalizePath(d, { cwd: b }), cwd);
+      const tree = workTree ?? c.env.GIT_WORK_TREE; // the pathspecs are relative to the work tree
+      const cwdAdd = tree && !UNRESOLVED.test(tree) ? normalizePath(tree, { cwd: base }) : base;
       const hit = rest.filter((a) => a !== '--' && !a.startsWith('-')).find((a) => sensitiveKind(a, { cwd: cwdAdd }));
       if (hit) add('git-add-sensitive', 'deny', 'Staging a sensitive file.', 'add only the named non-secret files; keep secrets out of git.', hit);
     }
@@ -136,17 +158,19 @@ function analyze(ctx) {
   };
 
   for (const c of parsed.commands) {
+    blind = c.sub && nestedCd;
     if (CHDIR.has(c.name)) {
       const dir = c.argv.slice(1).find((a) => !/^\/d$/i.test(a));
-      if (dir && !UNRESOLVED.test(dir) && !/^-+$/.test(dir) && c.name !== 'popd') cwd = normalizePath(dir, { cwd }); else known = false;
+      if (c.sub) nestedCd = true;
+      else if (dir && !UNRESOLVED.test(dir) && !/^-+$/.test(dir) && c.name !== 'popd') cwd = normalizePath(dir, { cwd }); else known = false;
       continue;
     }
     if (DELETERS.has(c.name)) deletion(c);
     else if (c.name === 'git') git(c);
     else kill(c);
     if (c.name !== 'git') {
-      const stmt = [...c.argv.slice(1), ...c.heredocs].flatMap((text) => [...text.matchAll(SQL)]);
-      if (stmt.some((m) => !/\bwhere\b/i.test(m[0]))) add('sql-no-where', 'deny', 'DELETE or UPDATE without a WHERE clause.', 'add a WHERE clause that names the rows, or run it on a copy first.');
+      const stmt = [...c.argv.slice(1), ...c.heredocs].flatMap((text) => [...hollow(text).matchAll(SQL)]);
+      if (stmt.some((m) => !/\bwhere\b/i.test(m[0].replace(/--[^\n]*/g, ' ')))) add('sql-no-where', 'deny', 'DELETE or UPDATE without a WHERE clause.', 'add a WHERE clause that names the rows, or run it on a copy first.');
     }
   }
   return found;

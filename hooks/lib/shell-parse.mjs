@@ -5,9 +5,13 @@
 //   parse(command, shell = 'sh')  // shell: 'sh' | 'powershell' | 'cmd'
 //   -> { hatch, commands, unknown }
 //   hatch    = { rule, reason } read from line 1 only, or null (see guard-core parseHatch)
-//   commands = [{ argv, name, env, redirects: [{ op, target }], heredocs: [body], depth, shell, via }]
+//   commands = [{ argv, name, env, redirects: [{ op, target }], heredocs: [body], depth, shell, via, sub, literal, cuts }]
 //              name = lowercase program name without folder or .exe/.cmd/.bat/.com; depth = how many wrappers deep;
-//              via = what unwrapped it ('' at top level, 'subst' for $( ) and backticks, else the wrapper's name)
+//              via = what unwrapped it ('' at top level, 'subst' for $( ) and backticks, else the wrapper's name);
+//              sub = true inside a ( ) group, a pipeline (bash) or any wrapper or substitution (a `cd` there does not move the shell);
+//              literal[i] = argv[i] holds no substitution or variable the shell would expand, so `$(`, a backtick or `$x`
+//              in it is plain text (single quotes, escapes); cuts[i] = indexes in argv[i] of the unquoted commas that
+//              PowerShell binds as a list (always [] outside PowerShell).
 //   unknown  = null, or the first reason a part could not be read (unknown wrapper, command built at run time,
 //              more than MAX_DEPTH levels). A guard answers ask for it.
 // shortcut: variables are never expanded (a word keeps its raw text, `$HOME` included), `$'..'` quoting and PowerShell
@@ -25,7 +29,7 @@ const PS_TAKES_ARG = /^-(executionpolicy|ep|windowstyle|w|inputformat|outputform
 
 const quote = (w) => `'${w.replace(/'/g, "'\\''")}'`;
 export const isParam = (a, full, min) => a.length - 1 >= min && full.startsWith(a.slice(1).toLowerCase());
-const blank = () => ({ words: [], redirects: [], heredocs: [], subs: [] });
+const blank = () => ({ words: [], lit: [], cuts: [], sub: false, redirects: [], heredocs: [], subs: [] });
 const dynamic = (w, shell) => (shell === 'sh' ? /[$`]/ : shell === 'powershell' ? /^\$/ : /%/).test(w);
 
 // Index just past the heredoc that starts at `<<` in t (its body and closing delimiter line), or i + 2 when it has no delimiter.
@@ -85,6 +89,10 @@ function split(input, shell) {
   let quoted = false;
   let redir = null;
   let braces = 0;
+  let parens = 0; // ( ) groups the command is inside
+  let piped = false; // the command before the `|` just read
+  let dyn = false; // the word in progress holds something the shell would expand
+  let cuts = []; // where the word in progress has an unquoted PowerShell comma
   let i = 0;
   const add = (t) => { word = (word ?? '') + t; };
   const push = () => {
@@ -93,16 +101,24 @@ function split(input, shell) {
       cur.redirects.push({ op: redir, target: word });
       if (redir === '<<' || redir === '<<-') pending.push({ cmd: cur, delim: word, strip: redir === '<<-', quoted });
       redir = null;
-    } else cur.words.push(word);
+    } else {
+      cur.words.push(word);
+      cur.lit.push(!dyn);
+      cur.cuts.push(cuts);
+    }
     word = null;
     quoted = false;
+    dyn = false;
+    cuts = [];
   };
-  const end = () => {
+  const end = (pipe = false) => {
     push();
+    cur.sub = parens > 0 || (sh && (piped || pipe)); // bash runs every part of a pipeline in a subshell
+    piped = pipe;
     if (cur.words.length || cur.redirects.length) cmds.push(cur);
     cur = blank();
   };
-  const takeSubst = (r) => { add(r.raw); if (!r.arith) cur.subs.push(r.inner); i = r.next; };
+  const takeSubst = (r) => { add(r.raw); dyn = true; if (!r.arith) cur.subs.push(r.inner); i = r.next; };
 
   while (i < s.length) {
     const c = s[i];
@@ -163,7 +179,7 @@ function split(input, shell) {
         else if (d === '"') { add('"'); i += 2; } else if (d === esc && esc !== '^') {
           const n = s[i + 1];
           if (sh && !'"\\$`\n'.includes(n ?? '')) { add(d); i++; } else { if (n !== '\n') add(n ?? ''); i += 2; }
-        } else { add(d); i++; }
+        } else { dyn ||= dynamic(d, shell); add(d); i++; }
       }
       i++;
       continue;
@@ -175,6 +191,7 @@ function split(input, shell) {
     if (sh && (c === '<' || c === '>') && s[i + 1] === '(') {
       const e = closeParen(s, i + 2);
       add(s.slice(i, e + 1));
+      dyn = true;
       cur.subs.push(s.slice(i + 2, e));
       i = e + 1;
       continue;
@@ -188,9 +205,16 @@ function split(input, shell) {
       continue;
     }
     if (s.startsWith('&&', i) || s.startsWith('||', i)) { end(); i += 2; continue; }
-    if (c === ';' || c === '|' || c === '&' || (sh && (c === '(' || c === ')'))) { end(); i++; continue; }
+    if (c === ';' || c === '|' || c === '&' || (sh && (c === '(' || c === ')'))) {
+      end(c === '|');
+      if (c === '(') parens++; else if (c === ')' && parens > 0) parens--;
+      i++;
+      continue;
+    }
     if (ps && c === '{' && s[i - 1] !== '$' && s[i - 1] !== '@') { end(); braces++; i++; continue; }
     if (ps && c === '}' && braces > 0) { end(); braces--; i++; continue; }
+    if (ps && c === ',') cuts.push((word ?? '').length);
+    dyn ||= dynamic(c, shell);
     add(c);
     i++;
   }
@@ -259,7 +283,8 @@ function handle(raw, shell, depth, via, out) {
   }
   if (argv.length) {
     const name = argv[0].replace(/^.*[\\/]/, '').toLowerCase().replace(/\.(exe|cmd|bat|com)$/, '');
-    const cmd = { argv, name, env, redirects: raw.redirects, heredocs: raw.heredocs, depth, shell, via };
+    const skip = raw.words.length - argv.length; // env prefixes and keywords were dropped from the front
+    const cmd = { argv, name, env, redirects: raw.redirects, heredocs: raw.heredocs, depth, shell, via, sub: raw.sub || depth > 0, literal: raw.lit.slice(skip), cuts: raw.cuts.slice(skip) };
     out.commands.push(cmd);
     if (dynamic(argv[0], shell)) out.unknown ??= 'the command name is built at run time';
     else if (UNREADABLE.has(name)) out.unknown ??= `${name} runs a command line that cannot be read`;

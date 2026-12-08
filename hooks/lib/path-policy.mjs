@@ -3,7 +3,8 @@
 //   normalizePath(path, opts)  -> one canonical form: forward slashes, lowercase drive letter, UNC kept
 //                                 (`//server/share/x`), quotes stripped, `~` `$HOME` `${HOME}` `%USERPROFILE%`
 //                                 `$env:USERPROFILE` expanded, MSYS and Cygwin drive prefixes turned into a drive
-//                                 letter (win32 only), relative paths resolved against cwd, `.` and `..` resolved.
+//                                 letter (win32 only), relative paths resolved against cwd, `.` and `..` resolved,
+//                                 trailing dots and spaces of a segment dropped (win32 only: `.env.` is `.env`).
 //   isInside(path, root, opts) -> true when path equals root or lies under it (root + '/' prefix, never a sibling that
 //                                 shares the text prefix). Case-insensitive on win32 and darwin.
 //   sensitiveKind(path, opts)  -> 'env-file' | 'ssh' | 'secrets-folder' | 'credentials' | 'private-key' | null
@@ -20,10 +21,11 @@ const HOME = /^(?:~|%(?:userprofile|home)%|\$home|\$\{home\}|\$env:(?:userprofil
 const joinPath = (a, b) => (a.endsWith('/') ? a + b : `${a}/${b}`);
 const clean = (p) => p.replace(/\\/g, '/').replace(/^[A-Za-z]:/, (d) => d.toLowerCase());
 
-function resolvePath(p, real) {
+function resolvePath(p, real, win) {
   let cur = ROOT.exec(p)[0];
   let onDisk = real && !cur.startsWith('//');
-  for (const seg of p.slice(cur.length).split('/')) {
+  for (const raw of p.slice(cur.length).split('/')) {
+    const seg = win && raw !== '.' && raw !== '..' ? raw.replace(/[. ]+$/, '') : raw; // the file system ignores them
     if (!seg || seg === '.') continue;
     if (seg === '..') {
       const root = ROOT.exec(cur)[0];
@@ -48,7 +50,8 @@ export function normalizePath(input, opts = {}) {
     if (/^[a-z]:\/?$/.test(p)) p = `${p.slice(0, 2)}/`;
     return /^(?:\/|[a-z]:\/)/.test(p) ? p : joinPath(base ?? absolute(process.cwd()), p);
   };
-  return resolvePath(absolute(input, resolvePath(absolute(cwd), false)), real);
+  const win = platform === 'win32';
+  return resolvePath(absolute(input, resolvePath(absolute(cwd), false, win)), real, win);
 }
 
 export function isInside(target, root, opts = {}) {

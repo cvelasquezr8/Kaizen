@@ -123,3 +123,15 @@ test('realpath resolves on disk by default; a UNC path is never resolved on disk
   assert.equal(normalizePath(dir), fwd(dir));
   assert.equal(normalizePath('//no-such-host.invalid/share/a'), '//no-such-host.invalid/share/a');
 });
+
+test('on Windows trailing dots and spaces of a segment are dropped, as the file system does', () => {
+  const sensitive = ['.env.', '.env..', '.env ', '".env "', '.env. .', 'a/.env./', '.ssh./id_rsa', '.ssh /x', 'secrets./x', 'id_rsa.', 'cert.pem ', 'credentials.json.'];
+  for (const p of sensitive) assert.ok(sensitiveKind(p, { ...win }), `should be sensitive: ${JSON.stringify(p)}`);
+  assert.equal(normalizePath(fix('<C>/a./b /c.'), win), fix('<c>/a/b/c'));
+  assert.equal(normalizePath('x/../y', win), fix('<c>/proj/y'), '`.` and `..` segments are traversal, not trailing dots');
+  assert.equal(normalizePath('./a/.', win), fix('<c>/proj/a'));
+  assert.ok(isInside(fix('<c>/scratch./x'), fix('<c>/scratch'), win));
+  assert.equal(sensitiveKind('.env.', { ...posix }), null, 'only Windows ignores trailing dots');
+  assert.equal(normalizePath('/a./b', posix), '/a./b');
+  assert.equal(sensitiveKind('.env.example', { ...win }), null);
+});
