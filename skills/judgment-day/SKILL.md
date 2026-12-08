@@ -1,6 +1,6 @@
 ---
 name: judgment-day
-description: "Explicit blind dual adversarial review. Two judges, gentle-ai-verify and Codex (read-only, through codex-audit), inspect the same frozen target; a worker fixes only what both confirm; at most two fix and re-judgment rounds. Use when asked for judgment day, dual review, adversarial review or juzgar."
+description: "Explicit blind dual adversarial review. Two judges, validator and Codex (read-only, through codex-audit), inspect the same frozen target; a worker fixes only what both confirm; at most two fix and re-judgment rounds. Use when asked for judgment day, dual review, adversarial review or juzgar."
 license: Apache-2.0
 source: https://github.com/Gentleman-Programming/gentle-ai
 ---
@@ -14,9 +14,9 @@ Method: `method/judges.md` (auditors, finding handling), `method/execution.md` (
 
 | Role | Who | Does | Never |
 |---|---|---|---|
-| Judge A | `gentle-ai-verify` (Agent tool, read-only) | one exhaustive sweep, returns findings | edit, delegate, see Judge B |
+| Judge A | `validator` (Agent tool, read-only) | one exhaustive sweep, returns findings | edit, delegate, see Judge B |
 | Judge B | Codex through the `codex-audit` tool, read-only, critical mode | same sweep, same criteria | edit, read `.env*`, see Judge A |
-| Fix worker | `gentle-ai-worker` (Sonnet, high effort), briefed by the orchestrator | fixes the confirmed IDs only | review, add findings, commit, decide scope |
+| Fix worker | `worker` (Sonnet, high effort), briefed by the orchestrator | fixes the confirmed IDs only | review, add findings, commit, decide scope |
 | Orchestrator | the planning model (latest Opus) | freezes the target, merges findings, briefs the worker, runs re-judgment, owns git | writes the fixes |
 
 If Codex is unavailable or out of quota on both accounts, Judge B is another model that did not write the target; the report says which.
@@ -48,7 +48,7 @@ If Codex is unavailable or out of quota on both accounts, Judge B is another mod
 
 1. Build and freeze the target (diff file, baseline, criteria).
 2. Launch both judges against it, in parallel. Codex command shape, with stdin closed (`< /dev/null`, or it hangs in the background):
-   `codex-audit.sh -c model_reasoning_effort=high -s read-only -C <workspace> --skip-git-repo-check -o <report> "<judge prompt>" < /dev/null`
+   `node "$KAIZEN_ROOT/tools/codex-audit/codex-audit.mjs" -c model_reasoning_effort=high -s read-only -C <workspace> --skip-git-repo-check -o <report> "<judge prompt>" < /dev/null`
 3. Merge the findings into the frozen ledger. Keep it in the item folder next to the feature document, never in the project repo.
 4. Ask the owner before round-one correction; brief the fix worker for the confirmed severe IDs only.
 5. Re-judge with both judges, only over the frozen ledger plus the immutable fix delta.

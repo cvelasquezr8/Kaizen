@@ -90,6 +90,6 @@ Each row is a skill whose installed SKILL.md names an item that is excluded, rep
 | `frontend-check` | `web-design-reviewer` | excluded | Use `web-design-guidelines`. |
 | `frontend-check` | `design:accessibility-review` and `design:ux-copy` | desktop-app `design` plugin, optional, desktop only | Keep as optional steps; skip them where the plugin is missing. |
 | `frontend-check` | `code-review` | Claude Code built-in skill, available | Keep using it. |
-| `judgment-day` | `jd-judge-a`, `jd-judge-b`, `jd-fix-agent` | excluded | Rewrite to use gentle-ai-verify and Codex as the two blind judges, and gentle-ai-worker for fixes. |
+| `judgment-day` | `jd-judge-a`, `jd-judge-b`, `jd-fix-agent` | excluded | Rewrite to use validator and Codex as the two blind judges, and worker for fixes. |
 
 The judgment-day skill also names `review-refuter` (excluded) but only to say it must never be launched, so no change is needed there.

@@ -2,7 +2,7 @@
 
 ## Judge Prompt
 
-Send the same text to both judges (Agent tool `gentle-ai-verify`, and the Codex brief).
+Send the same text to both judges (Agent tool `validator`, and the Codex brief).
 
 ```markdown
 You are a blind judge in an explicit Judgment Day review.
@@ -25,7 +25,7 @@ Codex writes the same object to the report file (`-o`). Anything outside the obj
 
 ## Fix Worker Brief
 
-The orchestrator sends this to `gentle-ai-worker`, filled in. Same shape as the worker brief in `method/execution.md`.
+The orchestrator sends this to `worker`, filled in. Same shape as the worker brief in `method/execution.md`.
 
 ```markdown
 You are the bounded Judgment Day fix worker.

@@ -13,7 +13,7 @@ Applies to every technical issue: test failures, production bugs, build failures
 
 ## Who does what
 
-The orchestrator investigates and decides. A read-only explorer (`gentle-ai-explore`) may map code. Code, tests and temporary diagnostic logging are written by the worker (`gentle-ai-worker`), which removes the logging when done. The worker never commits and never decides the cause or the fix; it returns questions to the orchestrator.
+The orchestrator investigates and decides. A read-only explorer (`local-docs-explorer`) may map code; `web-researcher` looks up external facts. Code, tests and temporary diagnostic logging are written by the worker (`worker`), which removes the logging when done. The worker never commits and never decides the cause or the fix; it returns questions to the orchestrator.
 
 ## Phase 1: Root cause
 

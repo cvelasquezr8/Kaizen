@@ -7,7 +7,7 @@ Core rule: see CORE.md, Who decides and Code. This file adds only what CORE.md d
 | --- | --- | --- | --- |
 | Owner | person | product and business decisions | - |
 | Orchestrator | latest Opus | plans each task with validators, briefs workers, answers every worker question, checks diffs, owns git, decides on findings | writes code or tests |
-| Worker | Sonnet, high effort (`gentle-ai-worker`) | code, tests, fixes, focused checks for one bounded task | decide, commit, stage, push, delegate |
+| Worker | Sonnet, high effort (`worker`) | code, tests, fixes, focused checks for one bounded task | decide, commit, stage, push, delegate |
 | Test-writer | Sonnet, high effort, a different worker | hidden judge tests from the specs, before the worker starts (`method/judges.md`) | touch product code |
 | Auditors | any model that did not author the work | `method/judges.md` | audit own work |
 

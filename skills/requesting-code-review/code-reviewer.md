@@ -1,6 +1,6 @@
 # Reviewer Brief Template
 
-Fill this brief for the second auditor (Codex or another model that did not write the code). `gentle-ai-verify` reads the task document itself and needs only the document path and the validator commands.
+Fill this brief for the second auditor (Codex or another model that did not write the code). `validator` reads the task document itself and needs only the document path and the validator commands.
 
 ```
 You are a critical, read-only reviewer. Review finished work against its task

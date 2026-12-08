@@ -17,8 +17,8 @@ The document is the plan and the ledger. Its `## Specs` are the authority, `## T
 | Role | Who | Does | Never |
 |---|---|---|---|
 | Orchestrator | the planning model (latest Opus) | plans each task with validators, briefs workers, answers their questions, checks diffs, commits work units, decides on findings | writes code or tests, even small fixes |
-| Worker | `gentle-ai-worker` (Sonnet, high effort) | one bounded task: code, tests, focused checks; returns observed evidence | commit, stage, push, delegate, decide scope |
-| Auditors | `gentle-ai-verify`, plus Codex read-only (or another model that did not write the work) | read the diff and the document, report findings | edit anything |
+| Worker | `worker` (Sonnet, high effort) | one bounded task: code, tests, focused checks; returns observed evidence | commit, stage, push, delegate, decide scope |
+| Auditors | `validator`, plus Codex read-only (or another model that did not write the work) | read the diff and the document, report findings | edit anything |
 | Skeptic | `finding-verifier` | tries to prove each serious finding false | edit anything |
 
 Workers never decide. A question, a spec conflict or a plan defect goes back to the orchestrator, who answers it or, for a real product choice, asks the owner one question and waits.
@@ -80,7 +80,7 @@ Workers never decide. A question, a spec conflict or a plan defect goes back to 
 
 Done means (CORE.md): the validator ran and its output matched `Expected:` (see `verification-before-completion`), and both auditors reported (`method/judges.md`).
 
-1. Run `gentle-ai-verify` (independent, never the author) and Codex through the `codex-audit` tool, read-only, with the diff as a file kept outside the worktree (new files included, no secrets). Name in each brief: document path, specs covered, validator commands, baseline commit, new files. Without Codex quota, another model that did not write the work. If an auditor is unavailable the task stays `pending validation`: row `blocked`, owner told.
+1. Run `validator` (independent, never the author) and Codex through the `codex-audit` tool, read-only, with the diff as a file kept outside the worktree (new files included, no secrets). Name in each brief: document path, specs covered, validator commands, baseline commit, new files. Without Codex quota, another model that did not write the work. If an auditor is unavailable the task stays `pending validation`: row `blocked`, owner told.
 2. Merge duplicate findings. Send every serious one (it would reopen or block the task) in one batch to `finding-verifier`.
 3. Only CONFIRMED reopens the task. REFUTED goes in the Log with its reason. UNPROVEN does not block and goes to the Log as a follow-up.
 4. One correction batch by the worker fixes every CONFIRMED finding (one brief, same surfaces, nothing else). One recheck limited to those findings (`review-validator` fits). A second correction runs only when the same finding still fails; a new finding never earns one. Still open after that: the task stays `partial` with the finding named; ask the owner only for a real decision.

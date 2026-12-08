@@ -8,7 +8,7 @@ description: Test-first checklist for any feature, bugfix or behavior change tha
 Executable checklist of the test-first part of `method/execution.md` (Kaizen repo, `KAIZEN_ROOT`). A test never seen failing may test nothing.
 
 Roles:
-- The worker (`gentle-ai-worker`, Sonnet high effort) writes the tests and the code. Workers never decide and never commit.
+- The worker (`worker`, Sonnet high effort) writes the tests and the code. Workers never decide and never commit.
 - The orchestrator does not write code or tests. It puts this checklist in the worker brief and observes the RED and GREEN evidence in the worker's report, then spot-checks one reported command.
 - A design doubt or a silent spec goes to the orchestrator as an exact question with options. The worker never guesses.
 - Owner rules beat this skill.

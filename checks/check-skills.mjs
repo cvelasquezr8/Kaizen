@@ -225,7 +225,7 @@ const MUST = {
   "plan-feature": [["discovery"]],
   "backend-check": [["prisma-client-api", "prisma-cli"]],
   "frontend-check": [["web-design-guidelines"]],
-  "judgment-day": [["gentle-ai-verify"], ["codex-audit"]],
+  "judgment-day": [["validator", "gentle-ai-verify"], ["codex-audit"]],
   "executing-plans": [["tdd"]],
 };
 const hasToken = (text, t) => new RegExp(`(?<![A-Za-z0-9-])${esc(t)}(?![A-Za-z0-9-])`).test(text);

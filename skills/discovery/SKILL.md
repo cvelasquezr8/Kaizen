@@ -7,7 +7,7 @@ description: "Planning gate of the Item lane. Research the system and the busine
 
 Executable checklist of the planning gate. Method: see `method/discovery.md` in the Kaizen repo (`KAIZEN_ROOT`); this file does not repeat its reasoning. Paths such as `templates/goal.md` and `method/` are relative to `KAIZEN_ROOT`. The owner may be new to the domain, so facts are looked up and only decisions are asked. Nothing is planned until the exit criteria hold.
 
-Roles: the orchestrator runs this skill and decides. A worker (`gentle-ai-explore` for read-only lookups) only fetches facts and returns them tagged. The owner decides product and business questions. Owner rules beat this skill.
+Roles: the orchestrator runs this skill and decides. A read-only subagent (`local-docs-explorer` for local files and docs, `web-researcher` for web or external facts) only fetches facts and returns them tagged. The owner decides product and business questions. Owner rules beat this skill.
 
 ## When it applies
 
@@ -36,7 +36,7 @@ Stop at the first level that answers the question. Record every source next to i
 3. Read-only data: SELECT only, in a read-only transaction, through the project's read-only helper. Cite the query and the result. Never write.
 4. Project docs and library docs.
 5. Web, only after 1-4, from primary sources (official docs, specs, standards, the regulator or vendor). A forum post or blog is a lead, tagged `ASSUMED`.
-- Long lookup: send `gentle-ai-explore` with a precise question and ask for tagged findings with sources.
+- Long lookup: send `local-docs-explorer` (local files and docs) or `web-researcher` (web or external facts) with a precise question and ask for tagged findings with sources.
 - Check: each finding has a source and a tag.
 
 ### 3. Business brief

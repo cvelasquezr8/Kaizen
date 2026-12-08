@@ -18,10 +18,10 @@ A finished task is reviewed by two auditors that did not write the code. The orc
 
 1. **Freeze the evidence.** Write the diff of the task to a file in a scratch folder outside the worktree (`git diff <base>`, plus every new untracked file from `git ls-files --others --exclude-standard`, each appended with `git diff --no-index /dev/null <file>`; list the new files in the brief). Collect the task document path, the `S#` the task covers, and the validator commands. The reviewer reads the task document from the top through its `## Log` (the Log holds the original request and the owner corrections, which can change a spec), so the brief must say so.
 2. **Run both auditors, independent of each other, in parallel.**
-   - `gentle-ai-verify`: reads the whole task document, runs the validators, gives PASS or FAIL per check and per `S#`.
+   - `validator`: reads the whole task document, runs the validators, gives PASS or FAIL per check and per `S#`.
    - Codex in read-only critical mode through the `codex-audit` tool (`catalog/tools.md`): hunts bugs, under-detailed plans and information gaps. The tool takes the arguments of `codex exec`.
      ```bash
-     codex-audit.sh -c model_reasoning_effort=high -s read-only -C <workspace> --skip-git-repo-check -o <report.md> "<brief>" < /dev/null
+     node "$KAIZEN_ROOT/tools/codex-audit/codex-audit.mjs" -c model_reasoning_effort=high -s read-only -C <workspace> --skip-git-repo-check -o <report.md> "<brief>" < /dev/null
      ```
      The tool uses the default account and retries once on the second account only when the first is out of quota; the report says which account ran. Fill the brief from [code-reviewer.md](code-reviewer.md). In its Task document line, tell the reviewer to read the whole document through its `## Log`, Log included, and never to stop before it. Give the diff as a file, because Codex cannot read worktree git history. The diff and the brief must not include `.env*` files. `< /dev/null` is required in background runs, or the call hangs. The brief also names the baseline commit and the new untracked files.
    - If both accounts are out of quota or Codex is unavailable, use another model that did not write the code and record the substitution. If no independent model is available, the task stays pending validation and the owner is told.

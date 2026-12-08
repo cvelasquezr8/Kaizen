@@ -7,7 +7,7 @@ description: "Write the two docs every worked topic gets: a technical doc for de
 
 Executable checklist of `method/docs.md` (Kaizen repo, `KAIZEN_ROOT`). Brain location and graph queries: `method/brain.md`. Claim tags: `method/discovery.md`, Claim tags.
 
-Roles: the orchestrator decides what to document and checks the result. A worker (`gentle-ai-worker`) may draft or update the files; `gentle-ai-explore` may fetch facts. Workers never decide or commit. The owner decides sharing. Owner rules beat this skill.
+Roles: the orchestrator decides what to document and checks the result. A worker (`worker`) may draft or update the files; `local-docs-explorer` (local) or `web-researcher` (web) may fetch facts. Workers never decide or commit. The owner decides sharing. Owner rules beat this skill.
 
 ## When it applies
 

@@ -39,7 +39,7 @@ Words like "should", "probably" and "seems to" mean step 2 was skipped.
 
 1. Its validator command ran and the output was compared to its `Expected:`
    line.
-2. Both auditors reported: the independent validator (`gentle-ai-verify`) and
+2. Both auditors reported: the independent validator (`validator`) and
    Codex in read-only critical mode, or another model that did not write the
    code.
 3. The orchestrator decided on every serious finding after `finding-verifier`
