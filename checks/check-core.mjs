@@ -119,15 +119,17 @@ const canonical = [
   ["Future plans", "`ROADMAP.md`"],
   ["Why the method changed", "`CHANGELOG.md`"],
   ["The owner's profile, stack and experience", "The owner profile file, for example `~/.claude/about-me.md`"],
+  ["Rules that apply only to this project", "`.kaizen/overrides.md` in the project root, when it exists (it survives core refresh and reinstall)"],
 ];
 const tbl = section("When X, read Y").filter((l) => l.startsWith("|"));
 const rows = tbl.slice(2).map((l) => l.split("|").map((c) => c.trim()).slice(1, -1));
 const badRows = canonical.map((c, i) => (rows[i] && rows[i][0] === c[0] && rows[i][1] === c[1] ? null : i + 1)).filter(Boolean);
-line(tbl.length > 1 && tbl[0].replace(/\s/g, "") === "|When|Read|" && rows.length === 15 && badRows.length === 0,
+line(tbl.length > 1 && tbl[0].replace(/\s/g, "") === "|When|Read|" && rows.length === 16 && badRows.length === 0,
   `4 pointer table: ${rows.length} rows, mismatching rows [${badRows.join(",")}] against the canonical list`);
 let pending = 0;
 const exists = (i) => {
   const t = canonical[i][1].replace(/`/g, "");
+  if (t.startsWith(".kaizen/overrides.md")) return true; // optional per-project file: nothing to install
   if (t.startsWith("The owner profile")) return fs.existsSync(path.join(os.homedir(), ".claude", "about-me.md"));
   if (t === "catalog/*.md") { const d = path.join(repo, "catalog"); return fs.existsSync(d) && fs.readdirSync(d).some((f) => f.endsWith(".md")); }
   if (t === "templates/") { const d = path.join(repo, "templates"); return fs.existsSync(d) && fs.readdirSync(d).length > 0; }

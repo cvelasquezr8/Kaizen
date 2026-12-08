@@ -29,13 +29,14 @@ const coreFile = (kaizen, nl = '\r\n', mutate = (t) => t) => `${S}\n${mutate(cor
 // A Kaizen clone that holds only what the doctor reads, so a test can break one part of it.
 function kaizenCopy() {
   const k = tmp();
-  for (const p of ['CORE.md', 'skills', 'agents', 'hooks/settings.snippet.json', 'tools']) {
+  for (const p of ['CORE.md', 'skills', 'agents', 'hooks', 'tools']) {
     fs.cpSync(`${REPO}/${p}`, `${k}/${p}`, { recursive: true });
   }
   return k;
 }
 
-// A healthy user-scope profile built from the given Kaizen clone: core block, skills, agents and the three hooks.
+// A healthy user-scope profile built from the given Kaizen clone: core block, skills, agents, the three hooks and the
+// hook scripts installed under the Kaizen folder.
 function profile(kaizen = REPO) {
   const home = tmp();
   const claude = `${home}/.claude`;
@@ -44,6 +45,7 @@ function profile(kaizen = REPO) {
   fs.cpSync(`${kaizen}/agents`, `${claude}/agents`, { recursive: true });
   const snippet = fs.readFileSync(`${kaizen}/hooks/settings.snippet.json`, 'utf8').split('<KAIZEN_HOME>').join(`${claude}/kaizen`);
   w(`${claude}/settings.json`, JSON.stringify(JSON.parse(snippet), null, 2));
+  fs.cpSync(`${kaizen}/hooks`, `${claude}/kaizen/hooks`, { recursive: true });
   return { home, claude, kaizen, bin: tmp() };
 }
 
@@ -68,6 +70,14 @@ function snapshot(dir) {
   return h.digest('hex');
 }
 
+// A valid MCP server entry: a command that exists as an absolute path.
+const GOOD_MCP = { command: process.execPath, args: [] };
+const saveMcp = (p, servers) => w(`${p.home}/.claude.json`, JSON.stringify({ mcpServers: servers }));
+const utf16 = (text, be = false) => {
+  const le = Buffer.from(text, 'utf16le');
+  return be ? Buffer.concat([Buffer.from([0xFE, 0xFF]), Buffer.from(le).swap16()]) : Buffer.concat([Buffer.from([0xFF, 0xFE]), le]);
+};
+const skillText = (name, nl = '\n') => `---${nl}name: ${name}${nl}description: A test skill.${nl}---${nl}Body${nl}`;
 const healthyHooks = (p) => JSON.parse(fs.readFileSync(`${p.claude}/settings.json`, 'utf8'));
 const saveSettings = (p, s) => w(`${p.claude}/settings.json`, JSON.stringify(s, null, 2));
 
@@ -75,13 +85,14 @@ test('a healthy profile exits 0 with an OK line per item', () => {
   const p = profile();
   const r = run(p);
   assert.equal(r.code, 0, r.out + r.err);
-  for (const item of ['core', 'skills', 'agents', 'hooks', 'tools']) assert.match(line(r, item) ?? '', /^OK /, `${item}: ${r.out}`);
+  for (const item of ['core', 'skills', 'agents', 'hooks', 'tools', 'skill-dirs']) assert.match(line(r, item) ?? '', /^OK /, `${item}: ${r.out}`);
   assert.ok(!r.lines.some((l) => l.startsWith('BROKEN') || l.startsWith('UNKNOWN')), r.out);
 });
 
 test('a healthy profile with every adapter present reports no MISSING', () => {
   const p = profile();
-  w(`${p.home}/.claude.json`, JSON.stringify({ mcpServers: { engram: {}, context7: {}, 'chrome-qa': {} } }));
+  saveMcp(p, { engram: GOOD_MCP, context7: { url: 'https://example.invalid/mcp' }, 'chrome-qa': GOOD_MCP });
+  fs.mkdirSync(`${p.home}/.pi`);
   w(`${p.claude}/skill-router/router.mjs`, '// router\n');
   const s = healthyHooks(p);
   s.enabledPlugins = { 'ponytail@ponytail': true };
@@ -90,7 +101,7 @@ test('a healthy profile with every adapter present reports no MISSING', () => {
   w(`${p.bin}/rtk${EXE}`, 'x');
   const r = run(p);
   assert.equal(r.code, 0, r.out + r.err);
-  for (const item of ['engram', 'codex', 'rtk', 'skill-router', 'context7', 'chrome-qa', 'ponytail']) assert.match(line(r, item) ?? '', /^OK /, `${item}: ${r.out}`);
+  for (const item of ['engram', 'codex', 'rtk', 'skill-router', 'context7', 'chrome-qa', 'ponytail', 'pi']) assert.match(line(r, item) ?? '', /^OK /, `${item}: ${r.out}`);
   assert.ok(!r.lines.some((l) => l.startsWith('MISSING')), r.out);
 });
 
@@ -105,6 +116,7 @@ test('missing adapters print MISSING with the fallback that applies and still ex
   assert.match(line(r, 'context7') ?? '', /^MISSING context7: .*optional/);
   assert.match(line(r, 'chrome-qa') ?? '', /^MISSING chrome-qa: .*optional/);
   assert.match(line(r, 'ponytail') ?? '', /^MISSING ponytail: .*smallest-change/);
+  assert.match(line(r, 'pi') ?? '', /^MISSING pi: .*optional/);
 });
 
 test('ponytail counts only when the plugin is enabled', () => {
@@ -182,7 +194,7 @@ test('a missing skill folder and an extra file in a skill are BROKEN', () => {
 
 test('a skill of the user that Kaizen does not ship is ignored', () => {
   const p = profile();
-  w(`${p.claude}/skills/my-own-skill/SKILL.md`, 'mine');
+  w(`${p.claude}/skills/my-own-skill/SKILL.md`, skillText('my-own-skill'));
   assert.equal(run(p).code, 0);
 });
 
@@ -208,10 +220,10 @@ test('a missing hook is BROKEN and names the script', () => {
   assert.match(line(r, 'hooks') ?? '', /^BROKEN hooks: .*task-close-check\.mjs/);
 });
 
-test('hooks match by script file name, whatever the path', () => {
+test('hooks accept extra arguments and unrelated settings', () => {
   const p = profile();
   const s = healthyHooks(p);
-  s.hooks.PreToolUse[0].hooks[0].command = 'node "/somewhere/else/memcheck-hook/memcheck-hook.mjs"';
+  s.hooks.PreToolUse[0].hooks[0].command += ' --need 4';
   s.theme = 'dark';
   saveSettings(p, s);
   const r = run(p);
@@ -285,7 +297,7 @@ test('a Kaizen clone without CORE.md cannot be checked: core is UNKNOWN', () => 
 
 test('the doctor writes nothing, healthy or broken', () => {
   const p = profile();
-  w(`${p.home}/.claude.json`, JSON.stringify({ mcpServers: { engram: {} } }));
+  saveMcp(p, { engram: GOOD_MCP });
   const healthy = snapshot(p.home);
   run(p);
   assert.equal(snapshot(p.home), healthy);
@@ -300,4 +312,265 @@ test('an unknown argument or a missing value exits 2', () => {
   assert.equal(run(p, ['--bogus']).code, 2);
   const r = spawnSync(process.execPath, [DOCTOR, '--home'], { encoding: 'utf8' });
   assert.equal(r.status, 2);
+});
+
+test('an unparsable JSON file never leaks the parser message or the file text', () => {
+  const token = 'SECRET' + 'TOKENVALUE123';
+  const p = profile();
+  w(`${p.claude}/settings.json`, `{ "theme": ${token} }`);
+  w(`${p.home}/.claude.json`, `{ "mcpServers": ${token} }`);
+  const r = run(p);
+  assert.equal(r.code, 3, r.out);
+  assert.ok(!r.out.includes('SECRET') && !r.out.includes('TOKEN') && !r.out.includes('Unexpected') && !r.out.includes('is not valid'), r.out);
+  assert.match(line(r, 'hooks') ?? '', /^UNKNOWN hooks: .*invalid JSON/);
+  assert.match(line(r, 'engram') ?? '', /^UNKNOWN engram: .*invalid JSON/);
+});
+
+test('an invalid JSON file is reported as "invalid JSON at position N" only', () => {
+  const p = profile();
+  w(`${p.claude}/settings.json`, '{ not json');
+  const r = run(p);
+  assert.match(line(r, 'hooks') ?? '', /^UNKNOWN hooks: cannot read settings\.json: invalid JSON at position 2$/);
+});
+
+test('hooks that only echo are BROKEN and name every script', () => {
+  const p = profile();
+  const s = healthyHooks(p);
+  for (const groups of Object.values(s.hooks)) for (const g of groups) for (const h of g.hooks) h.command = 'echo done';
+  saveSettings(p, s);
+  const r = run(p);
+  assert.equal(r.code, 1, r.out);
+  const l = line(r, 'hooks') ?? '';
+  assert.match(l, /^BROKEN hooks:/);
+  for (const script of ['memcheck-hook.mjs', 'watchdog-auto-start.mjs', 'task-close-check.mjs']) assert.ok(l.includes(script), l);
+});
+
+test('an echo that merely mentions the installed script does not run it', () => {
+  const p = profile();
+  const s = healthyHooks(p);
+  s.hooks.Stop[0].hooks[0].command = `echo node "${p.claude}/kaizen/hooks/task-close-check/task-close-check.mjs"`;
+  saveSettings(p, s);
+  assert.match(line(run(p), 'hooks') ?? '', /^BROKEN hooks: .*task-close-check\.mjs/);
+});
+
+test('a hook whose script is missing from the installed Kaizen folder is BROKEN', () => {
+  const p = profile();
+  fs.rmSync(`${p.claude}/kaizen/hooks/task-close-check/task-close-check.mjs`);
+  const r = run(p);
+  assert.equal(r.code, 1, r.out);
+  assert.match(line(r, 'hooks') ?? '', /^BROKEN hooks: .*task-close-check\.mjs/);
+  // A folder in place of the script is no script either.
+  fs.mkdirSync(`${p.claude}/kaizen/hooks/task-close-check/task-close-check.mjs`);
+  assert.match(line(run(p), 'hooks') ?? '', /^BROKEN hooks: .*task-close-check\.mjs/);
+});
+
+test('a hook that runs a copy outside the installed Kaizen folder is BROKEN', () => {
+  const p = profile();
+  const other = tmp();
+  fs.cpSync(`${REPO}/hooks`, `${other}/hooks`, { recursive: true });
+  const s = healthyHooks(p);
+  s.hooks.Stop[0].hooks[0].command = `node "${other}/hooks/task-close-check/task-close-check.mjs"`;
+  saveSettings(p, s);
+  assert.match(line(run(p), 'hooks') ?? '', /^BROKEN hooks: .*task-close-check\.mjs/);
+});
+
+test('a hook on the wrong event, or an entry that is not of type command, is BROKEN', () => {
+  const p = profile();
+  const s = healthyHooks(p);
+  s.hooks.Stop = s.hooks.PostToolUse;
+  delete s.hooks.PostToolUse;
+  saveSettings(p, s);
+  const l = line(run(p), 'hooks') ?? '';
+  assert.match(l, /^BROKEN hooks: .*PostToolUse: watchdog-auto-start\.mjs/);
+  assert.match(l, /Stop: task-close-check\.mjs/);
+  const q = profile();
+  const s2 = healthyHooks(q);
+  s2.hooks.Stop[0].hooks[0].type = 'prompt';
+  saveSettings(q, s2);
+  assert.match(line(run(q), 'hooks') ?? '', /^BROKEN hooks: .*task-close-check\.mjs/);
+});
+
+test('a malformed hooks block is BROKEN, never a crash', () => {
+  const p = profile();
+  for (const hooks of [{ Stop: 'x', PreToolUse: [null], PostToolUse: [{ hooks: 'x' }] }, 'x', []]) {
+    const s = healthyHooks(p);
+    s.hooks = hooks;
+    saveSettings(p, s);
+    const r = run(p);
+    assert.equal(r.code, 1, JSON.stringify(hooks) + r.out + r.err);
+    assert.match(line(r, 'hooks') ?? '', /^BROKEN hooks:/);
+  }
+});
+
+test('tools and the router must be regular files, not folders', () => {
+  const k = kaizenCopy();
+  const p = profile(k);
+  fs.rmSync(`${k}/tools/memory-fallback/memory-fallback.mjs`);
+  fs.mkdirSync(`${k}/tools/memory-fallback/memory-fallback.mjs`);
+  fs.mkdirSync(`${p.claude}/skill-router/router.mjs`, { recursive: true });
+  const r = run(p);
+  assert.equal(r.code, 1, r.out);
+  assert.match(line(r, 'tools') ?? '', /^BROKEN tools: .*memory-fallback/);
+  assert.match(line(r, 'skill-router') ?? '', /^MISSING skill-router:/);
+});
+
+const BAD_MCP = {
+  'an empty object': {},
+  'null': null,
+  'an array': [],
+  'a string': 'node',
+  'a missing command': { command: 'no-such-binary-' + 'zzz', args: ['--flag'] },
+  'a relative path that does not exist': { command: './no-such-dir-' + 'zzz/server' },
+  'an absolute path that does not exist': { command: `${os.tmpdir().replace(/\\/g, '/')}/no-such-dir-zzz/server` },
+  'a command that is not a string': { command: 42 },
+  'an empty command': { command: '' },
+  'a url that is not a string': { url: { href: 'x' } },
+  'only args': { args: ['x'] },
+};
+for (const [kind, entry] of Object.entries(BAD_MCP)) {
+  test(`an MCP entry that is ${kind} is BROKEN and no value is printed`, () => {
+    const p = profile();
+    const withEnv = entry && typeof entry === 'object' && !Array.isArray(entry) ? { ...entry, env: { API_KEY: 'value-must-' + 'not-print' } } : entry;
+    saveMcp(p, { engram: withEnv, context7: GOOD_MCP });
+    const r = run(p);
+    assert.equal(r.code, 1, r.out);
+    assert.match(line(r, 'engram') ?? '', /^BROKEN engram: /);
+    assert.match(line(r, 'context7') ?? '', /^OK context7:/);
+    assert.ok(!r.out.includes('no-such') && !r.out.includes('must-not-print'), r.out);
+  });
+}
+
+test('an MCP entry with a url, an absolute command or a command found on PATH is OK', () => {
+  const p = profile();
+  w(`${p.bin}/engram-server${EXE}`, 'x');
+  saveMcp(p, { engram: { command: 'engram-server' }, context7: { url: 'https://example.invalid/mcp' }, 'chrome-qa': GOOD_MCP });
+  const r = run(p);
+  assert.equal(r.code, 0, r.out);
+  for (const item of ['engram', 'context7', 'chrome-qa']) assert.match(line(r, item) ?? '', /^OK /, item);
+});
+
+test('UTF-16 settings.json and .claude.json are decoded', () => {
+  const p = profile();
+  fs.writeFileSync(`${p.claude}/settings.json`, utf16(fs.readFileSync(`${p.claude}/settings.json`, 'utf8')));
+  fs.writeFileSync(`${p.home}/.claude.json`, utf16(JSON.stringify({ mcpServers: { engram: GOOD_MCP } }), true));
+  const r = run(p);
+  assert.equal(r.code, 0, r.out);
+  assert.match(line(r, 'hooks') ?? '', /^OK /);
+  assert.match(line(r, 'engram') ?? '', /^OK /);
+});
+
+test('an option followed by another option is a missing value and exits 2', () => {
+  const p = profile();
+  assert.equal(run(p, ['--kaizen', '--home']).code, 2);
+  for (const args of [['--home', '--kaizen'], ['--home', p.home, '--kaizen', '--home']]) {
+    const r = spawnSync(process.execPath, [DOCTOR, ...args], { encoding: 'utf8' });
+    assert.equal(r.status, 2, args.join(' '));
+    assert.equal(r.stdout, '');
+  }
+});
+
+test('skill-dirs: a skill folder with a SKILL.md that has name and description is OK, LF or CRLF, a link included', () => {
+  const p = profile();
+  w(`${p.claude}/skills/crlf-skill/SKILL.md`, skillText('crlf-skill', '\r\n'));
+  const target = tmp();
+  w(`${target}/SKILL.md`, skillText('linked-skill'));
+  fs.symlinkSync(target, `${p.claude}/skills/linked-skill`, 'junction');
+  const r = run(p);
+  assert.equal(r.code, 0, r.out);
+  assert.match(line(r, 'skill-dirs') ?? '', /^OK /);
+});
+
+test('skill-dirs: an entry named sdd-* is BROKEN and named', () => {
+  const p = profile();
+  w(`${p.claude}/skills/sdd-init/SKILL.md`, skillText('sdd-init'));
+  const r = run(p);
+  assert.equal(r.code, 1, r.out);
+  assert.match(line(r, 'skill-dirs') ?? '', /^BROKEN skill-dirs: .*sdd-init/);
+  assert.match(line(r, 'skills') ?? '', /^OK /);
+});
+
+test('skill-dirs: a folder without SKILL.md, a SKILL.md without name or description, and a loose file are BROKEN and named', () => {
+  const p = profile();
+  fs.mkdirSync(`${p.claude}/skills/empty-one`);
+  w(`${p.claude}/skills/no-desc/SKILL.md`, '---\nname: no-desc\n---\nBody\n');
+  w(`${p.claude}/skills/no-name/SKILL.md`, '---\ndescription: x\n---\nBody\n');
+  w(`${p.claude}/skills/no-front/SKILL.md`, 'just text\n');
+  w(`${p.claude}/skills/loose-file.md`, skillText('loose'));
+  const r = run(p);
+  assert.equal(r.code, 1, r.out);
+  const l = line(r, 'skill-dirs') ?? '';
+  assert.match(l, /^BROKEN skill-dirs:/);
+  for (const n of ['empty-one', 'no-desc', 'no-name', 'no-front', 'loose-file.md']) assert.ok(l.includes(n), `${n}: ${l}`);
+});
+
+test('skill-dirs: dot and underscore entries, synced and plugin folders are skipped, not reported, and counted', () => {
+  const p = profile();
+  const base = `${p.claude}/skills`;
+  fs.mkdirSync(`${base}/.hidden-dir`);
+  w(`${base}/_private.md`, 'x');
+  fs.mkdirSync(`${base}/synced`);
+  w(`${base}/a-plugin/.claude-plugin/plugin.json`, '{}');
+  const r = run(p);
+  assert.equal(r.code, 0, r.out);
+  assert.match(line(r, 'skill-dirs') ?? '', /^OK skill-dirs: .*4 skipped/);
+});
+
+test('skill-dirs: a plain folder next to the skipped ones is still checked, and the BROKEN line counts the skipped', () => {
+  const p = profile();
+  fs.mkdirSync(`${p.claude}/skills/.hidden-dir`);
+  fs.mkdirSync(`${p.claude}/skills/not-a-skill`);
+  const r = run(p);
+  assert.equal(r.code, 1, r.out);
+  const l = line(r, 'skill-dirs') ?? '';
+  assert.match(l, /^BROKEN skill-dirs: .*not-a-skill \(no SKILL\.md\)/);
+  assert.ok(!l.includes('.hidden-dir') && /1 skipped/.test(l), l);
+});
+
+test('skill-dirs: a description given as a YAML block value counts, an empty one does not', () => {
+  const p = profile();
+  const skill = (n, desc) => w(`${p.claude}/skills/${n}/SKILL.md`, `---\r\nname: ${n}\r\n${desc}\r\n---\r\nBody\r\n`);
+  skill('plain-block', 'description:\r\n  React composition patterns.');
+  skill('folded', 'description: >\r\n  React composition\r\n  patterns.');
+  skill('literal', 'description: |-\r\n  React composition patterns.');
+  skill('blank-then-text', 'description: >\r\n\r\n  React composition patterns.');
+  assert.match(line(run(p), 'skill-dirs') ?? '', /^OK /);
+  skill('empty-plain', 'description:');
+  skill('empty-folded', 'description: >');
+  skill('empty-before-next-key', 'description: |\r\nlicense: MIT');
+  const l = line(run(p), 'skill-dirs') ?? '';
+  assert.match(l, /^BROKEN skill-dirs:/);
+  for (const n of ['empty-plain', 'empty-folded', 'empty-before-next-key']) assert.ok(l.includes(`${n} (SKILL.md has no description)`), `${n}: ${l}`);
+  for (const n of ['plain-block', 'folded', 'literal', 'blank-then-text']) assert.ok(!new RegExp(`[ ;]${n} \\(`).test(l), `${n}: ${l}`);
+});
+
+test('pi: OK when ~/.pi exists and the Kaizen manifest owns nothing under it', () => {
+  const p = profile();
+  fs.mkdirSync(`${p.home}/.pi/agent`, { recursive: true });
+  assert.match(line(run(p), 'pi') ?? '', /^OK pi:/);
+  w(`${p.claude}/kaizen/manifest.json`, JSON.stringify({ owned: [`${p.claude}/skills/tdd`, `${p.home}/.pi-other/x`, '.claude/agents/a.md'] }));
+  const r = run(p);
+  assert.equal(r.code, 0, r.out);
+  assert.match(line(r, 'pi') ?? '', /^OK pi:/);
+});
+
+test('pi: a manifest that owns a path under ~/.pi is BROKEN', () => {
+  for (const owned of [(p) => `${p.home}/.pi/agent/skills`, () => '~/.pi/agent', () => '.pi/agent/x', (p) => `${p.home}/.pi`]) {
+    const p = profile();
+    fs.mkdirSync(`${p.home}/.pi`);
+    w(`${p.claude}/kaizen/manifest.json`, JSON.stringify({ files: [{ path: owned(p), sha: 'abc' }] }));
+    const r = run(p);
+    assert.equal(r.code, 1, r.out);
+    assert.match(line(r, 'pi') ?? '', /^BROKEN pi: .*manifest/);
+  }
+});
+
+test('pi: an unreadable manifest is UNKNOWN, and a missing ~/.pi is MISSING even with a manifest', () => {
+  const p = profile();
+  fs.mkdirSync(`${p.home}/.pi`);
+  w(`${p.claude}/kaizen/manifest.json`, '{ nope');
+  const r = run(p);
+  assert.equal(r.code, 3, r.out);
+  assert.match(line(r, 'pi') ?? '', /^UNKNOWN pi: .*invalid JSON/);
+  fs.rmSync(`${p.home}/.pi`, { recursive: true });
+  assert.match(line(run(p), 'pi') ?? '', /^MISSING pi: .*optional/);
 });

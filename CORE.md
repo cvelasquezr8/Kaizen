@@ -62,7 +62,7 @@ Pick one lane per request. Name it in one line before acting (`Lane: Answer`, `L
 - Hand off when the owner announces a session change, at 90% of the 5-hour usage quota or 96% of the weekly quota (check at every task close and before launching a worker), or when the context gets large. At a quota stop, launch no more workers. The handoff records each task's exact resume point.
 
 ## Memory and brain
-- Keep memory (Engram) always in sync: save after every decision, finding, task close or handoff. One memory project per workspace. Mirror the full task document and refresh the mirror at every task transition and at session close.
+- Keep memory always in sync (Engram, or the file fallback when Engram is missing): save after every decision, finding, task close or handoff. One memory project per workspace. Mirror the full task document and refresh the mirror at every task transition and at session close.
 - Write a session summary before saying done. Judge memory-save conflicts in the same turn.
 - Resolve the memory project before the first memory read and fail closed (`method/brain.md`, Memory project). A memory save never replaces the final answer, and a memory failure never blocks it.
 - Start and resume: before working, always consult memory, the brain and the item folder. When a work item or topic is named, search memory and its log first and state in one line where it stopped before acting. Before ending a session that touched it, log the next step and save memory.
@@ -108,3 +108,4 @@ Pick one lane per request. Name it in one line before acting (`Lane: Answer`, `L
 | Future plans | `ROADMAP.md` |
 | Why the method changed | `CHANGELOG.md` |
 | The owner's profile, stack and experience | The owner profile file, for example `~/.claude/about-me.md` |
+| Rules that apply only to this project | `.kaizen/overrides.md` in the project root, when it exists (it survives core refresh and reinstall) |

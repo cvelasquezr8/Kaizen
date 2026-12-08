@@ -7,7 +7,8 @@
 // in several rows counts if any of them is done, is exempt only if every done row says `audit: n/a`, and gets one
 // stderr line (that line alone never causes exit 2). Each counted task needs audits/<id>-validator.md and
 // audits/<id>-codex.md next to the STATUS.md, unless the Validator cell of its done row(s) holds `audit: n/a`. An
-// mcp__engram__mem_save call after the last STATUS.md edit is required only when at least one task counts. A
+// mcp__engram__mem_save call (or a Bash call running tools/memory-fallback `save`) after the last STATUS.md edit is
+// required only when at least one task counts. A
 // STATUS.md that cannot be read (for example deleted) is skipped with one stderr line and never causes exit 2 by itself.
 // Exit 2 with one gap per stderr line makes the agent keep working; it nudges once (stop_hook_active ends the loop).
 // Any failure of the hook itself exits 0 with a message on stderr: it never blocks on its own error.
@@ -26,6 +27,9 @@ try {
   process.exit(0);
 }
 if (input.stop_hook_active === true) process.exit(0);
+
+// A Bash call that runs the memory fallback with the `save` subcommand (search and get are not saves).
+const isFallbackSave = (item) => item.name === 'Bash' && /memory-fallback\.mjs[\s\S]*\ssave(\s|$)/.test(String(item.input?.command));
 
 // New text an edit tool call wrote: Edit new_string, every MultiEdit edits[].new_string, Write content.
 function writtenText(name, toolInput) {
@@ -57,7 +61,7 @@ try {
         const key = path.resolve(input.cwd ?? '.', file);
         statusEdits.set(key, [...(statusEdits.get(key) ?? []), ...written]);
         lastEditAt.set(key, pos);
-      } else if (item.name === MEM_SAVE) lastSave = pos;
+      } else if (item.name === MEM_SAVE || isFallbackSave(item)) lastSave = pos;
     }
   });
 } catch (e) {
@@ -161,6 +165,6 @@ const saveFile = counted.reduce((best, f) => (best === undefined || lastEditAt.g
 if (saveFile !== undefined && lastSave < lastEditAt.get(saveFile)) gaps.push(`${saveFile}: no ${MEM_SAVE} call after the last STATUS.md edit`);
 
 if (gaps.length) {
-  console.error([...gaps, 'Before stopping: write each missing audit report (or put `audit: n/a` in the row\'s Validator cell if no audit applies), save the task close with mem_save, then stop.'].join('\n'));
+  console.error([...gaps, 'Before stopping: write each missing audit report (or put `audit: n/a` in the row\'s Validator cell if no audit applies), save the task close with mem_save, or with the memory fallback when Engram is missing, then stop.'].join('\n'));
   process.exit(2);
 }

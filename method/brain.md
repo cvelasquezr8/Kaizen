@@ -16,6 +16,7 @@ Core rule: see CORE.md, Memory and brain. This file holds the detail.
 - Resolve the project from the working directory before the first memory read, and use only the project it returns.
 - If the resolver reports alternatives, an ambiguous source or an empty project, skip those reads and ask the owner to pick one. Never invent a name, and never fall back to all projects unless the owner asks.
 - On an ambiguous-project error from a write, ask the owner to choose, then retry once with the recovery values the error returned.
+- With the file fallback there is no resolver: the project id is the repository folder name made canonical (lowercase letters, digits and dashes). When the working directory is not inside a repository, ask the owner which project to use.
 
 ## Brain first
 The brain is the project's markdown knowledge base. Query it before the code.

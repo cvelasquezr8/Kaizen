@@ -4,7 +4,8 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { Worker } from 'node:worker_threads';
 
 const script = fileURLToPath(new URL('./memory-fallback.mjs', import.meta.url));
 
@@ -26,13 +27,16 @@ function mem(t) {
 }
 const wait = (ms) => { const end = Date.now() + ms; while (Date.now() < end); };
 const files = (d) => (fs.existsSync(d) ? fs.readdirSync(d).sort() : []);
+// The single memory file of a folder (the name is derived from the key, so tests read it back from the listing).
+const only = (d) => { const all = files(d).filter((f) => f.endsWith('.md')); assert.equal(all.length, 1, all.join()); return all[0]; };
 const dateOf = (text) => /^date: (.*)$/m.exec(text)[1].trim();
 
 test('save then get by topic key returns the stored memory', (t) => {
   const m = mem(t);
   const s = m.run('save', '--project', 'p1', '--title', 'Plan: v1', '--type', 'decision', '--topic-key', 'odd/feat-x/tasks', '--content', 'line one\nline two');
   assert.equal(s.code, 0, s.err);
-  assert.deepEqual(files(path.join(m.root, 'p1')), ['odd--feat-x--tasks.md']);
+  const name = only(path.join(m.root, 'p1'));
+  assert.match(name, /^odd-feat-x-tasks-[0-9a-f]{12}\.md$/);
   const g = m.run('get', '--project', 'p1', '--topic-key', 'odd/feat-x/tasks');
   assert.equal(g.code, 0, g.err);
   assert.match(g.out, /^title: Plan: v1$/m);
@@ -40,7 +44,7 @@ test('save then get by topic key returns the stored memory', (t) => {
   assert.match(g.out, /^topic_key: odd\/feat-x\/tasks$/m);
   assert.match(g.out, /^date: \d{4}-\d{2}-\d{2}T/m);
   assert.match(g.out, /line one\r?\nline two/);
-  const byId = m.run('get', '--project', 'p1', '--id', 'odd--feat-x--tasks');
+  const byId = m.run('get', '--project', 'p1', '--id', name.replace(/\.md$/, ''));
   assert.equal(byId.code, 0, byId.err);
   assert.equal(byId.out, g.out);
 });
@@ -57,13 +61,13 @@ test('a second save with the same topic key replaces the content and updates the
   const dir = path.join(m.root, 'p1');
   const args = ['save', '--project', 'p1', '--title', 'T', '--type', 'note', '--topic-key', 'harness/lesson'];
   assert.equal(m.run(...args, '--content', 'old body').code, 0);
-  const file = path.join(dir, 'harness--lesson.md');
+  const file = path.join(dir, only(dir));
   const before = fs.readFileSync(file, 'utf8');
   wait(25);
   const r = m.run(...args, '--content', 'new body');
   assert.equal(r.code, 0, r.err);
   assert.match(r.out, /updated/);
-  assert.deepEqual(files(dir), ['harness--lesson.md']);
+  assert.deepEqual(files(dir), [path.basename(file)]);
   const after = fs.readFileSync(file, 'utf8');
   assert.ok(after.includes('new body') && !after.includes('old body'));
   assert.notEqual(dateOf(after), dateOf(before));
@@ -75,7 +79,7 @@ test('search matches title, topic key and body case-insensitively and prints fil
   m.run('save', '--project', 'p1', '--title', 'Other', '--type', 'note', '--content', 'has a NEEDLE inside');
   const byTitle = m.run('search', '--project', 'p1', 'alpha title');
   assert.equal(byTitle.code, 0, byTitle.err);
-  assert.match(byTitle.out, /odd--zeta--tasks\.md\s+Alpha Title/);
+  assert.match(byTitle.out, /odd-zeta-tasks-[0-9a-f]{12}\.md\s+Alpha Title/);
   assert.doesNotMatch(byTitle.out, /Other/);
   assert.match(m.run('search', '--project', 'p1', 'ODD/ZETA').out, /Alpha Title/);
   const byBody = m.run('search', '--project', 'p1', 'needle');
@@ -117,14 +121,15 @@ test('files are written with CRLF and an LF input file is accepted', (t) => {
   fs.writeFileSync(input, 'one\ntwo\nthree\n');
   const r = m.run('save', '--project', 'p1', '--title', 'T', '--type', 'note', '--topic-key', 'a/b', '--content-file', input);
   assert.equal(r.code, 0, r.err);
-  const text = fs.readFileSync(path.join(m.root, 'p1', 'a--b.md'), 'utf8');
+  const file = path.join(m.root, 'p1', only(path.join(m.root, 'p1')));
+  const text = fs.readFileSync(file, 'utf8');
   assert.ok(text.includes('\r\n'));
   assert.ok(!/(^|[^\r])\n/.test(text), 'bare LF found');
   assert.match(text, /one\r\ntwo\r\nthree/);
   // A CRLF input file is accepted too and is not doubled.
   fs.writeFileSync(input, 'x\r\ny\r\n');
   assert.equal(m.run('save', '--project', 'p1', '--title', 'T', '--type', 'note', '--topic-key', 'a/b', '--content-file', input).code, 0);
-  const again = fs.readFileSync(path.join(m.root, 'p1', 'a--b.md'), 'utf8');
+  const again = fs.readFileSync(file, 'utf8');
   assert.ok(!/(^|[^\r])\n/.test(again) && !again.includes('\r\r'));
   assert.match(again, /x\r\ny/);
 });
@@ -146,6 +151,13 @@ const SECRETS = {
   'credential assignment': 'pass' + 'word=' + 'hunter22secret',
   'api key assignment': 'api_' + 'key=' + 'abcd1234efgh',
   'AWS key id': 'AK' + 'IA' + 'ABCDEFGHIJKLMNOP',
+  'AWS secret key': 'aws_secret_' + 'access_key = ' + 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
+  'GitHub fine-grained token': 'github_' + 'pat_' + '11ABCDEFG0abcdefghij_klmnopqrstuvwxyz0123456789',
+  'GitHub OAuth token': 'gh' + 'o_' + 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4',
+  'GitHub server token': 'gh' + 's_' + 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4',
+  'JWT': 'ey' + 'JhbGciOiJIUzI1NiJ9' + '.' + 'ey' + 'JzdWIiOiIxMjM0NTY3ODkwIn0' + '.' + 'dBjftJeZ4CVPmB92K27uhbUJU1p1r_wW1gFWFOEjXk',
+  'Google API key': 'AI' + 'za' + 'Sy' + '1234567890'.repeat(3) + 'abc',
+  'Slack user token': 'xo' + 'xp-' + '1234567890-abcdefghij',
 };
 for (const [kind, sample] of Object.entries(SECRETS)) {
   test(`secret-shaped content is refused and nothing is written: ${kind}`, (t) => {
@@ -170,7 +182,7 @@ test('a refused upsert leaves the stored memory unchanged', (t) => {
   const m = mem(t);
   const args = ['save', '--project', 'p1', '--title', 'T', '--type', 'note', '--topic-key', 'a/b'];
   m.run(...args, '--content', 'safe body');
-  const file = path.join(m.root, 'p1', 'a--b.md');
+  const file = path.join(m.root, 'p1', only(path.join(m.root, 'p1')));
   const before = fs.readFileSync(file);
   assert.equal(m.run(...args, '--content', SECRETS['AWS key id']).code, 2);
   assert.deepEqual(fs.readFileSync(file), before);
@@ -223,11 +235,184 @@ test('usage errors exit 2: unknown command, missing content, both contents, miss
   assert.ok(!fs.existsSync(m.root));
 });
 
+test('topic keys that used to share a file name stay separate: a-/b and a/-b', (t) => {
+  const m = mem(t);
+  const base = ['save', '--project', 'p1', '--title', 'T', '--type', 'note'];
+  assert.equal(m.run(...base, '--topic-key', 'a-/b', '--content', 'first body').code, 0);
+  assert.equal(m.run(...base, '--topic-key', 'a/-b', '--content', 'second body').code, 0);
+  assert.equal(files(path.join(m.root, 'p1')).length, 2);
+  assert.match(m.run('get', '--project', 'p1', '--topic-key', 'a-/b').out, /first body/);
+  assert.match(m.run('get', '--project', 'p1', '--topic-key', 'a/-b').out, /second body/);
+  assert.doesNotMatch(m.run('get', '--project', 'p1', '--topic-key', 'a-/b').out, /second body/);
+  // An upsert of one key never touches the other.
+  assert.equal(m.run(...base, '--topic-key', 'a-/b', '--content', 'first again').code, 0);
+  assert.match(m.run('get', '--project', 'p1', '--topic-key', 'a/-b').out, /second body/);
+  assert.equal(files(path.join(m.root, 'p1')).length, 2);
+});
+
+// N worker threads wait at a barrier, then call main() together against one folder.
+const WORKER = `
+const { workerData: d } = require('node:worker_threads');
+const gate = new Int32Array(d.gate);
+import(d.url).then(({ main }) => { Atomics.add(gate, 0, 1); Atomics.wait(gate, 1, 0); main(d.argv); });`;
+async function race(m, n, argvFor) {
+  const gate = new Int32Array(new SharedArrayBuffer(8));
+  const workers = Array.from({ length: n }, (_, i) => new Worker(WORKER, {
+    eval: true, stdout: true, stderr: true, env: { ...m.env },
+    workerData: { gate: gate.buffer, url: pathToFileURL(script).href, argv: argvFor(i) },
+  }));
+  const done = workers.map((w) => { w.stdout.resume(); w.stderr.resume(); return new Promise((res, rej) => { w.on('error', rej); w.on('exit', res); }); });
+  const deadline = Date.now() + 15000;
+  while (Atomics.load(gate, 0) < n) {
+    if (Date.now() > deadline) throw new Error('workers did not reach the barrier');
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  Atomics.store(gate, 1, 1);
+  Atomics.notify(gate, 1);
+  await Promise.all(done);
+}
+
+test('parallel saves without a topic key never overwrite each other', async (t) => {
+  const m = mem(t);
+  const N = 8;
+  await race(m, N, (i) => ['save', '--project', 'p1', '--title', 'Same title', '--type', 'note', '--content', `body number ${i}`]);
+  const dir = path.join(m.root, 'p1');
+  const names = files(dir);
+  assert.equal(names.length, N, names.join());
+  const bodies = names.map((f) => /body number (\d+)/.exec(fs.readFileSync(path.join(dir, f), 'utf8'))?.[1]).sort();
+  assert.deepEqual(bodies, Array.from({ length: N }, (_, i) => String(i)).sort());
+});
+
+test('parallel upserts of one topic key leave one complete file and no leftovers', async (t) => {
+  const m = mem(t);
+  const N = 8;
+  await race(m, N, (i) => ['save', '--project', 'p1', '--title', 'T', '--type', 'note', '--topic-key', 'same/key', '--content', `body number ${i}`]);
+  const dir = path.join(m.root, 'p1');
+  const text = fs.readFileSync(path.join(dir, only(dir)), 'utf8');
+  assert.equal(files(dir).length, 1, files(dir).join());
+  assert.match(text, /body number \d\r?\n?$/);
+  assert.match(text, /topic_key: same\/key/);
+});
+
+const KV_WORDS = ['password', 'secret', 'token', 'api_key', 'apikey', 'private_key'];
+const KV_VALUE = 'Zx9Qw8Er7Ty6';
+const KV_FORMS = {
+  'equals': (k) => `${k}=${KV_VALUE}`,
+  'colon': (k) => `${k}: ${KV_VALUE}`,
+  'JSON': (k) => `{"${k}": "${KV_VALUE}"}`,
+  'YAML quoted': (k) => `${k}: "${KV_VALUE}"`,
+  'YAML nested': (k) => `service:\n  ${k.toUpperCase()}: ${KV_VALUE}`,
+};
+for (const word of KV_WORDS) {
+  test(`credential key and value is refused in = : JSON and YAML forms: ${word}`, (t) => {
+    const m = mem(t);
+    for (const [form, build] of Object.entries(KV_FORMS)) {
+      const r = m.run('save', '--project', 'p1', '--title', 'T', '--type', 'note', '--content', `config:\n${build(word)}\nend`);
+      assert.equal(r.code, 2, `${form}: ${r.err}`);
+      assert.match(r.err, /secret/i);
+      assert.ok(!r.err.includes(KV_VALUE) && !r.out.includes(KV_VALUE), `${form}: the secret must not be echoed`);
+    }
+    assert.ok(!fs.existsSync(m.root) || files(m.root).length === 0, 'nothing may be written');
+  });
+}
+
+test('near-miss text that only looks like a secret is stored', (t) => {
+  const m = mem(t);
+  const samples = [
+    'Rotate the password monthly and never paste a token here.',
+    'token budget: 5000 tokens per session',
+    'passwords: none are kept; secretary: Alice',
+    'password:\nthe next line is plain prose',
+    's' + 'k-short and task-force-alpha-beta-gamma-delta-epsilon',
+    'ey' + 'J.too.short, AI' + 'za-short, github_' + 'pat_short, gh' + 'p_short, xo' + 'xb-short',
+    '-----' + 'BEGIN is only a word without the key label',
+  ];
+  samples.forEach((s, i) => {
+    const r = m.run('save', '--project', 'p1', '--title', `Near miss ${i}`, '--type', 'note', '--content', s);
+    assert.equal(r.code, 0, `${s}: ${r.err}`);
+  });
+  assert.equal(files(path.join(m.root, 'p1')).length, samples.length);
+});
+
+// Property-style: every key the validator accepts is stored, found by key and found by search, and never shares a file.
+test('every accepted topic key round-trips save, get and search with its own file', (t) => {
+  const m = mem(t);
+  let seed = 20260101;
+  const next = (n) => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed % n; };
+  const alphabet = ['a', 'b', '0', '.', '_', '-', '/'];
+  const keys = new Set(['.', '-', '_', 'a-', '.a', 'a.', '-a', 'a/.', 'a/-b', 'a-/b', 'a/b', 'a-b', '0/1', 'a._.b', '_/_']);
+  while (keys.size < 45) keys.add(Array.from({ length: 1 + next(6) }, () => alphabet[next(alphabet.length)]).join(''));
+  const accepted = [];
+  for (const key of keys) {
+    const s = m.run('save', '--project', 'p1', '--title', `T ${key}`, '--type', 'note', '--topic-key', key, '--content', `body of ${key}`);
+    if (s.code === 2) continue;
+    assert.equal(s.code, 0, `${key}: ${s.err}`);
+    accepted.push(key);
+    const g = m.run('get', '--project', 'p1', '--topic-key', key);
+    assert.equal(g.code, 0, `${JSON.stringify(key)} saved but not found: ${g.err}`);
+    assert.ok(g.out.split('\n').includes(`topic_key: ${key}`), key);
+    assert.ok(g.out.includes(`body of ${key}\n`), key);
+    const q = m.run('search', '--project', 'p1', '--', key);
+    assert.equal(q.code, 0, q.err);
+    assert.ok(q.out.split('\n').some((l) => l.endsWith(`\tT ${key}`)), `${JSON.stringify(key)} not found by search: ${q.out}`);
+  }
+  assert.ok(accepted.length >= 20, `only ${accepted.length} keys were accepted`);
+  assert.equal(files(path.join(m.root, 'p1')).length, accepted.length, 'two keys share a file');
+});
+
+const GOOD_PROJECTS = ['p1', 'my-project', '0', 'com10', 'console', 'lpt0', 'a-b'];
+for (const p of GOOD_PROJECTS) {
+  test(`canonical project id is accepted: ${p}`, (t) => {
+    const m = mem(t);
+    assert.equal(m.run('save', '--project', p, '--title', 'T', '--type', 'note', '--content', 'x').code, 0);
+    assert.equal(m.run('search', '--project', p, 'x').code, 0);
+  });
+}
+const NON_CANONICAL = ['Upper', 'a.b', 'a_b', 'a.', 'a ', '\u00e9', 'CON', 'con', 'prn', 'aux', 'nul', 'com1', 'com9', 'lpt1', 'lpt9'];
+for (const p of NON_CANONICAL) {
+  test(`non-canonical or Windows-reserved project id is rejected with exit 2: ${JSON.stringify(p)}`, (t) => {
+    const m = mem(t);
+    for (const cmd of [['save', '--title', 'T', '--type', 'note', '--content', 'x'], ['search', 'x'], ['get', '--id', 'x']]) {
+      const r = m.run(cmd[0], '--project', p, ...cmd.slice(1));
+      assert.equal(r.code, 2, `${cmd[0]}: ${r.err}`);
+    }
+    assert.ok(!fs.existsSync(m.root));
+  });
+}
+
+test('UTF-16 and UTF-8 BOM input files are decoded, not stored as garbage', (t) => {
+  const m = mem(t);
+  const input = path.join(m.dir, 'in.txt');
+  const le = Buffer.concat([Buffer.from([0xFF, 0xFE]), Buffer.from('line one\r\nline two\r\n', 'utf16le')]);
+  const be = Buffer.from(le.subarray(2)).swap16();
+  const cases = [['utf16le', le], ['utf16be', Buffer.concat([Buffer.from([0xFE, 0xFF]), be])], ['utf8 bom', Buffer.concat([Buffer.from([0xEF, 0xBB, 0xBF]), Buffer.from('line one\r\nline two\r\n')])]];
+  for (const [name, buf] of cases) {
+    fs.writeFileSync(input, buf);
+    const r = m.run('save', '--project', 'p1', '--title', name, '--type', 'note', '--topic-key', `enc/${name.replace(' ', '-')}`, '--content-file', input);
+    assert.equal(r.code, 0, `${name}: ${r.err}`);
+    const g = m.run('get', '--project', 'p1', '--topic-key', `enc/${name.replace(' ', '-')}`);
+    assert.match(g.out, /line one\nline two\n$/, name);
+    assert.ok(!g.out.includes('\u0000') && !g.out.includes('\uFEFF') && !g.out.includes('\uFFFD'), name);
+  }
+});
+
+test('an option value that starts with -- is a value, and -- ends the options', (t) => {
+  const m = mem(t);
+  const r = m.run('save', '--project', 'p1', '--title', '--dash title', '--type', 'note', '--topic-key', 'dash/k', '--content', '--- not an option');
+  assert.equal(r.code, 0, r.err);
+  const g = m.run('get', '--project', 'p1', '--topic-key', 'dash/k');
+  assert.match(g.out, /^title: --dash title$/m);
+  assert.match(g.out, /--- not an option/);
+  const q = m.run('search', '--project', 'p1', '--', '--dash');
+  assert.equal(q.code, 0, q.err);
+  assert.match(q.out, /--dash title/);
+});
+
 test('without KAIZEN_MEMORY_DIR the root is <home>/.kaizen/memory', (t) => {
   const m = mem(t);
   const env = { ...m.env };
   delete env.KAIZEN_MEMORY_DIR;
   const r = spawnSync(process.execPath, [script, 'save', '--project', 'p1', '--title', 'T', '--type', 'note', '--topic-key', 'a/b', '--content', 'x'], { encoding: 'utf8', env });
   assert.equal(r.status, 0, r.stderr);
-  assert.ok(fs.existsSync(path.join(m.dir, '.kaizen', 'memory', 'p1', 'a--b.md')));
+  assert.equal(files(path.join(m.dir, '.kaizen', 'memory', 'p1')).length, 1);
 });

@@ -29,7 +29,8 @@ function scenario(t, { rows = [], text, edited, tool = 'Edit', reports = [], cal
   const edit = () => { const written = Array.isArray(edited) ? edited[n++] : edited ?? rows.join('\n'); return toolUse(tool, tool === 'Edit' ? { file_path: status, old_string: 'x', new_string: written }
     : tool === 'MultiEdit' ? { file_path: status, edits: [{ old_string: 'y', new_string: 'unrelated' }, { old_string: 'x', new_string: written }] }
       : { file_path: status, content: written }); };
-  const lines = calls.map((c) => (c === 'edit' ? edit() : c === 'save' ? toolUse('mcp__engram__mem_save', { title: 'x' }) : toolUse(c, { file_path: path.join(dir, 'other.txt') })));
+  const fallback = (sub) => toolUse('Bash', { command: `node "tools/memory-fallback/memory-fallback.mjs" ${sub} --title x` });
+  const lines = calls.map((c) => (c === 'edit' ? edit() : c === 'save' ? toolUse('mcp__engram__mem_save', { title: 'x' }) : c.startsWith('fallback-') ? fallback(c.slice(9)) : toolUse(c, { file_path: path.join(dir, 'other.txt') })));
   lines.unshift(JSON.stringify({ type: 'user', message: { role: 'user', content: 'hi' } }));
   if (junk) lines.unshift('not json at all');
   const transcript = path.join(dir, 'transcript.jsonl');
@@ -81,6 +82,29 @@ test('no mem_save after the last STATUS.md edit exits 2', (t) => {
   // A save before the edit does not count.
   const before = scenario(t, { rows: [done], reports: ['T1-validator.md', 'T1-codex.md'], calls: ['save', 'edit'] });
   assert.equal(run(before.input).status, 2);
+});
+
+test('a memory fallback save after the last edit satisfies the hook, like mem_save', (t) => {
+  silent(run(scenario(t, { rows: [done], reports: ['T1-validator.md', 'T1-codex.md'], calls: ['edit', 'fallback-save'] }).input));
+});
+
+test('a memory fallback search or get is not a save', (t) => {
+  for (const sub of ['search', 'get']) {
+    const s = scenario(t, { rows: [done], reports: ['T1-validator.md', 'T1-codex.md'], calls: ['edit', `fallback-${sub}`] });
+    const r = run(s.input);
+    assert.equal(r.status, 2, sub);
+    assert.ok(r.stderr.startsWith(`${s.status}: no mcp__engram__mem_save call after the last STATUS.md edit`), r.stderr);
+  }
+});
+
+test('a memory fallback save before the last edit does not count', (t) => {
+  const s = scenario(t, { rows: [done], reports: ['T1-validator.md', 'T1-codex.md'], calls: ['fallback-save', 'edit'] });
+  assert.equal(run(s.input).status, 2);
+});
+
+test('the stderr hint names the memory fallback for when Engram is missing', (t) => {
+  const r = run(scenario(t, { rows: [done], reports: ['T1-validator.md', 'T1-codex.md'], calls: ['edit'] }).input);
+  assert.match(r.stderr, /with mem_save, or with the memory fallback when Engram is missing, then stop\.$/m);
 });
 
 test('stop_hook_active exits 0 even with gaps', (t) => {

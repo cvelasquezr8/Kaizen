@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 // Read-only check of a Kaizen install. Prints one line per item: `OK|BROKEN|UNKNOWN|MISSING <item>: <detail>`.
-// Items (core, skills, agents, hooks, tools) are OK or BROKEN. Adapters (Engram, Codex, rtk, skill-router, MCP servers,
-// ponytail) are OK or MISSING with the fallback that applies, never BROKEN. UNKNOWN: the item could not be read or parsed.
+// Items (core, skills, skill-dirs, agents, hooks, tools) are OK or BROKEN. Adapters (Engram, Codex, rtk, skill-router,
+// MCP servers, ponytail, pi) are OK or MISSING with the fallback that applies; an adapter is BROKEN only when it is
+// configured but cannot work (an MCP entry with no runnable command or url, a Kaizen manifest that owns paths under ~/.pi).
+// UNKNOWN: the item could not be read or parsed. Parser messages and config values are never printed.
 //
 // Usage: node checks/doctor.mjs [--home <dir>] [--kaizen <dir>]   (default: the home folder and the repo root)
 // Exit:  1 any item BROKEN, else 3 any item UNKNOWN, else 0. 2 for a usage error. Nothing is ever written.
@@ -19,8 +21,9 @@ const MAX_LISTED = 8;
 function parseArgs(argv) {
   const o = { home: os.homedir(), kaizen: path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..') };
   for (let i = 0; i < argv.length; i += 2) {
-    const name = argv[i];
-    if ((name !== '--home' && name !== '--kaizen') || argv[i + 1] === undefined) return null;
+    const [name, value] = [argv[i], argv[i + 1]];
+    // An option followed by another option has no value.
+    if ((name !== '--home' && name !== '--kaizen') || value === undefined || value === '--home' || value === '--kaizen') return null;
     o[name.slice(2)] = path.resolve(argv[i + 1]);
   }
   return o;
@@ -42,25 +45,35 @@ function check(item, fn) {
   results.push({ status: r[0], item, detail: String(r[1]).replace(/\s+/g, ' ') });
 }
 
-// Text of a file, or null when it does not exist. Any other error (a folder, no permission) throws.
+// Text of a file (UTF-16 with a BOM is decoded, a UTF-8 BOM is dropped), or null when it does not exist. Any other error
+// (a folder, no permission) throws.
 function readText(file) {
-  try { return fs.readFileSync(file, 'utf8'); } catch (e) { if (e.code === 'ENOENT') return null; throw e; }
+  let b;
+  try { b = fs.readFileSync(file); } catch (e) { if (e.code === 'ENOENT') return null; throw e; }
+  if (b[0] === 0xFF && b[1] === 0xFE) return b.subarray(2).toString('utf16le');
+  if (b[0] === 0xFE && b[1] === 0xFF) return Buffer.from(b.subarray(2, 2 + ((b.length - 2) & ~1))).swap16().toString('utf16le');
+  const s = b.toString('utf8');
+  return s.charCodeAt(0) === 0xFEFF ? s.slice(1) : s;
 }
 // {} when the file is missing, {error} when it cannot be read or parsed, else {data}.
 function loadJson(file) {
   let text;
   try { text = readText(file); } catch (e) { return { error: e.message }; }
   if (text === null) return {};
-  try { return { data: JSON.parse(text.charCodeAt(0) === 0xFEFF ? text.slice(1) : text) }; } catch (e) { return { error: `invalid JSON in ${file}: ${e.message}` }; }
+  // The parser message can quote the file text, so only the position is kept.
+  try { return { data: JSON.parse(text) }; } catch (e) { const at = /position (\d+)/.exec(e.message); return { error: at ? `invalid JSON at position ${at[1]}` : 'invalid JSON' }; }
 }
 
 const listed = (names) => names.slice(0, MAX_LISTED).join('; ') + (names.length > MAX_LISTED ? `; and ${names.length - MAX_LISTED} more` : '');
 const lines = (text) => text.replace(/\r\n/g, '\n').replace(/\n$/, '').split('\n');
 const sameFile = (a, b) => fs.readFileSync(a).equals(fs.readFileSync(b));
-const samePath = (a, b) => {
-  const n = (p) => path.resolve(p).replace(/\\/g, '/');
-  return process.platform === 'win32' ? n(a).toLowerCase() === n(b).toLowerCase() : n(a) === n(b);
+const norm = (p) => {
+  const s = path.resolve(p).replace(/\\/g, '/');
+  return process.platform === 'win32' ? s.toLowerCase() : s;
 };
+const samePath = (a, b) => norm(a) === norm(b);
+const isFile = (f) => fs.statSync(f, { throwIfNoEntry: false })?.isFile() === true;
+const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const files = (dir, rel = '') => fs.readdirSync(path.join(dir, rel), { withFileTypes: true })
   .flatMap((e) => (e.isDirectory() ? files(dir, `${rel}${e.name}/`) : [`${rel}${e.name}`])).sort();
 const names = (dir, kind) => fs.readdirSync(dir, { withFileTypes: true }).filter((e) => (kind === 'dir' ? e.isDirectory() : e.isFile() && e.name.endsWith('.md'))).map((e) => e.name).sort();
@@ -103,6 +116,39 @@ check('skills', () => {
   return bad.length ? ['BROKEN', `differs from Kaizen: ${listed(bad)}; run the Skills install step`] : ['OK', `${all.length} skills match Kaizen`];
 });
 
+// True when a frontmatter field has text: on its own line, or as a YAML block value (`>` or `|`, or plain text on the
+// next indented lines).
+function hasField(front, field) {
+  const rows = front.split(/\r?\n/);
+  const i = rows.findIndex((l) => l.startsWith(`${field}:`));
+  if (i < 0) return false;
+  if (rows[i].slice(field.length + 1).replace(/^\s*[>|][+-]?\s*$/, '').trim()) return true;
+  const next = rows.slice(i + 1).find((l) => l.trim());
+  return next !== undefined && /^\s/.test(next);
+}
+
+// Every entry of the user's skills folder must load: a folder (or a link to one) with a SKILL.md that has a name and a
+// description, and no sdd- name. Not skills, so skipped and only counted: names starting with . or _, `synced` (managed
+// by the Claude app) and plugin folders (they hold a .claude-plugin folder).
+check('skill-dirs', () => {
+  const dir = path.join(claude, 'skills');
+  if (!fs.existsSync(dir)) return ['BROKEN', 'skills folder is missing; run the Skills install step'];
+  const bad = [];
+  let skipped = 0;
+  for (const n of fs.readdirSync(dir).sort()) {
+    const entry = path.join(dir, n);
+    if (/^[._]/.test(n) || n === 'synced' || fs.statSync(path.join(entry, '.claude-plugin'), { throwIfNoEntry: false })?.isDirectory()) { skipped++; continue; }
+    if (n.startsWith('sdd-')) { bad.push(`${n} (sdd- name)`); continue; }
+    const st = fs.statSync(entry, { throwIfNoEntry: false });
+    if (!st?.isDirectory()) { bad.push(`${n} (${st ? 'not a folder' : 'broken link'})`); continue; }
+    const file = path.join(entry, 'SKILL.md');
+    if (!isFile(file)) { bad.push(`${n} (no SKILL.md)`); continue; }
+    const front = /^---\r?\n([\s\S]*?)\r?\n---/.exec(readText(file))?.[1] ?? '';
+    for (const field of ['name', 'description']) if (!hasField(front, field)) bad.push(`${n} (SKILL.md has no ${field})`);
+  }
+  return bad.length ? ['BROKEN', `invalid skill entries: ${listed(bad)} (${skipped} skipped)`] : ['OK', `every skill entry is a folder with a named and described SKILL.md (${skipped} skipped)`];
+});
+
 check('agents', () => {
   const src = path.join(kaizen, 'agents');
   const all = names(src, 'file');
@@ -116,8 +162,15 @@ check('agents', () => {
 
 // Settings are read once; hooks and ponytail both use them.
 const settings = loadJson(path.join(claude, 'settings.json'));
-const scriptsOf = (command) => [...String(command).matchAll(/([^\\/"'\s]+\.mjs)/g)].map((m) => m[1]);
+// The script a hook command runs: `node "<script>.mjs" [args]`. Anything else (an echo, a wrapper) runs no Kaizen script.
+const scriptOf = (command) => {
+  const m = /^\s*node(?:\.exe)?\s+(?:"([^"]+\.mjs)"|(\S+\.mjs))(?:\s|$)/.exec(String(command));
+  return m ? (m[1] ?? m[2]) : null;
+};
+const installedKaizen = path.join(claude, 'kaizen');
 
+// The effective config must run each Kaizen hook script on its event, as a command entry, from the installed Kaizen
+// folder, and that script must exist there as a file.
 check('hooks', () => {
   if (settings.error) return ['UNKNOWN', `cannot read settings.json: ${settings.error}`];
   if (!settings.data) return ['BROKEN', 'settings.json is missing; run the Hooks install step'];
@@ -125,18 +178,26 @@ check('hooks', () => {
   if (!snippet.data) return ['UNKNOWN', `cannot read hooks/settings.snippet.json: ${snippet.error ?? 'missing'}`];
   const missing = [];
   let total = 0;
+  const configured = isObject(settings.data.hooks) ? settings.data.hooks : {};
   for (const [event, groups] of Object.entries(snippet.data.hooks ?? {})) {
-    const have = (settings.data.hooks?.[event] ?? []).flatMap((g) => (g.hooks ?? []).flatMap((h) => scriptsOf(h.command)));
-    for (const script of groups.flatMap((g) => g.hooks.flatMap((h) => scriptsOf(h.command).slice(-1)))) {
+    const running = (Array.isArray(configured[event]) ? configured[event] : [])
+      .flatMap((g) => (Array.isArray(g?.hooks) ? g.hooks : []))
+      .filter((h) => h?.type === 'command')
+      .map((h) => scriptOf(h.command))
+      .filter((s) => s && path.isAbsolute(s));
+    for (const hook of groups.flatMap((g) => g.hooks)) {
+      const want = scriptOf(String(hook.command).split('<KAIZEN_HOME>').join(installedKaizen));
+      if (!want) continue;
       total++;
-      if (!have.includes(script)) missing.push(`${event}: ${script}`);
+      if (!isFile(want)) missing.push(`${event}: ${path.basename(want)} (script not installed)`);
+      else if (!running.some((s) => samePath(s, want))) missing.push(`${event}: ${path.basename(want)}`);
     }
   }
-  return missing.length ? ['BROKEN', `hooks not in settings.json: ${listed(missing)}; run the Hooks install step`] : ['OK', `${total} Kaizen hooks are in settings.json`];
+  return missing.length ? ['BROKEN', `hooks not set up: ${listed(missing)}; run the Hooks install step`] : ['OK', `${total} Kaizen hooks run from settings.json`];
 });
 
 check('tools', () => {
-  const missing = TOOLS.filter((n) => !fs.existsSync(path.join(kaizen, 'tools', n, `${n}.mjs`))).map((n) => `tools/${n}`);
+  const missing = TOOLS.filter((n) => !isFile(path.join(kaizen, 'tools', n, `${n}.mjs`))).map((n) => `tools/${n}`);
   return missing.length ? ['BROKEN', `missing from the Kaizen clone: ${missing.join(', ')}`] : ['OK', `${TOOLS.length} tools present`];
 });
 
@@ -146,6 +207,15 @@ function adapter(item, present, fallback, detail = 'present') {
 }
 
 const claudeJson = loadJson(path.join(home, '.claude.json'));
+// A configured MCP server needs a command that exists or a url; only the problem is reported, never the values.
+function mcpProblem(entry) {
+  if (!isObject(entry)) return 'entry is not an object';
+  for (const k of ['command', 'url']) if (entry[k] !== undefined && (typeof entry[k] !== 'string' || entry[k].trim() === '')) return `${k} is not a non-empty string`;
+  if (entry.command === undefined && entry.url === undefined) return 'entry has no command or url';
+  const c = entry.command;
+  if (c !== undefined && !(path.isAbsolute(c) ? isFile(c) || resolveBin(c) : !/[\\/]/.test(c) && resolveBin(c))) return 'command is not on PATH and not an existing absolute path';
+  return null;
+}
 for (const [item, fallback] of [
   ['engram', 'fallback: tools/memory-fallback (file-based memory, same project and topic keys)'],
   ['context7', 'optional; library docs come from the web research agent'],
@@ -153,15 +223,32 @@ for (const [item, fallback] of [
 ]) {
   check(item, () => {
     if (claudeJson.error) return ['UNKNOWN', `cannot read .claude.json: ${claudeJson.error}`];
-    return Object.hasOwn(claudeJson.data?.mcpServers ?? {}, item) ? ['OK', 'MCP server configured'] : ['MISSING', fallback];
+    const servers = isObject(claudeJson.data?.mcpServers) ? claudeJson.data.mcpServers : {};
+    if (!Object.hasOwn(servers, item)) return ['MISSING', fallback];
+    const problem = mcpProblem(servers[item]);
+    return problem ? ['BROKEN', `MCP server is configured but ${problem}`] : ['OK', 'MCP server configured'];
   });
 }
 adapter('codex', () => resolveBin('codex'), 'fallback: the validator agent runs the second audit');
 adapter('rtk', () => resolveBin('rtk'), 'fallback: none needed, command output is just not condensed');
-adapter('skill-router', () => fs.existsSync(path.join(claude, 'skill-router', 'router.mjs')), 'fallback: the catalog plus the skill descriptions');
+adapter('skill-router', () => isFile(path.join(claude, 'skill-router', 'router.mjs')), 'fallback: the catalog plus the skill descriptions');
 check('ponytail', () => {
   if (settings.error) return ['UNKNOWN', `cannot read settings.json: ${settings.error}`];
   return settings.data?.enabledPlugins?.['ponytail@ponytail'] === true ? ['OK', 'plugin enabled'] : ['MISSING', "fallback: the core's smallest-change rule"];
+});
+
+// ~/.pi is another agent's profile: Kaizen only reads it. The install manifest must not own any path under it.
+check('pi', () => {
+  const pi = path.join(home, '.pi');
+  if (!fs.existsSync(pi)) return ['MISSING', 'optional adapter; not installed, and Kaizen never creates it'];
+  const manifest = loadJson(path.join(installedKaizen, 'manifest.json'));
+  if (manifest.error) return ['UNKNOWN', `cannot read manifest.json: ${manifest.error}`];
+  const strings = (v) => (typeof v === 'string' ? [v] : v && typeof v === 'object' ? Object.values(v).flatMap(strings) : []);
+  const owned = strings(manifest.data).filter((s) => {
+    const abs = norm(path.resolve(home, s.replace(/^~(?=$|[\\/])/, () => home)));
+    return abs === norm(pi) || abs.startsWith(`${norm(pi)}/`);
+  });
+  return owned.length ? ['BROKEN', `the Kaizen manifest owns ${owned.length} path(s) under ~/.pi: ${listed(owned)}; the install must never touch it`] : ['OK', 'present and not touched by the Kaizen manifest'];
 });
 
 for (const r of results) console.log(`${r.status} ${r.item}: ${r.detail}`);
