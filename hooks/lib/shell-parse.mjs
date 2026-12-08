@@ -24,7 +24,7 @@ const UNREADABLE = new Set(['xargs', 'sudo', 'su', 'doas', 'ssh', 'wsl', 'watch'
 const PS_TAKES_ARG = /^-(executionpolicy|ep|windowstyle|w|inputformat|outputformat|version|configurationname|workingdirectory|wd|psconsolefile|encodedarguments)$/i;
 
 const quote = (w) => `'${w.replace(/'/g, "'\\''")}'`;
-const isParam = (a, full, min) => a.length - 1 >= min && full.startsWith(a.slice(1).toLowerCase());
+export const isParam = (a, full, min) => a.length - 1 >= min && full.startsWith(a.slice(1).toLowerCase());
 const blank = () => ({ words: [], redirects: [], heredocs: [], subs: [] });
 const dynamic = (w, shell) => (shell === 'sh' ? /[$`]/ : shell === 'powershell' ? /^\$/ : /%/).test(w);
 

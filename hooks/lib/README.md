@@ -4,7 +4,7 @@ Shared libraries of the guard hooks. Plain Node 20+, no dependencies. Guards imp
 | File | What it gives a guard |
 | --- | --- |
 | `guard-core.mjs` | `runGuard({ name, rules, budgetMs })`: reads the hook input, runs the rules, settles each finding, writes the log, answers Claude Code. `parseHatch(command)`. |
-| `shell-parse.mjs` | `parse(command, shell)`: splits a command line into simple commands and looks inside `bash -c`, `eval`, `$( )`, backticks, heredocs, `powershell -Command/-EncodedCommand`, `cmd /c` and `find -exec`. |
+| `shell-parse.mjs` | `parse(command, shell)`: splits a command line into simple commands and looks inside `bash -c`, `eval`, `$( )`, backticks, heredocs, `powershell -Command/-EncodedCommand`, `cmd /c` and `find -exec`. `isParam(arg, full, min)` matches an abbreviated PowerShell parameter. |
 | `path-policy.mjs` | `normalizePath`, `isInside`, `sensitiveKind`: one path normalizer (separators, drive letters, MSYS, `~`, UNC, `..`, links and junctions) and the list of sensitive paths. |
 | `guard-report.mjs` | `node guard-report.mjs`: per guard the would-deny count, distinct sessions, hatch and allowlist uses and the last 10 would-deny lines. Exit 3 when there is no data. |
 

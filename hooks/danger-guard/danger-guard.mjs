@@ -1,0 +1,165 @@
+// danger-guard: PreToolUse hook for Bash and PowerShell. It stops destructive, outward and unrecoverable commands:
+// recursive or unrecoverable deletes, pushes, hard resets, protected branch deletes, process kills by name, SQL
+// without WHERE, --no-verify, `git add` of a sensitive path, and commit/push/merge/rebase/tag/reset by a subagent.
+// It only parses and classifies the command; it never runs it (the one process it starts is git, to check a delete).
+// See README.md in this folder and hooks/lib/README.md for the modes and the hatch.
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import { runGuard } from '../lib/guard-core.mjs';
+import { parse, isParam } from '../lib/shell-parse.mjs';
+import { normalizePath, isInside, sensitiveKind } from '../lib/path-policy.mjs';
+
+const PROTECTED_BRANCHES = new Set(['main', 'master', 'developer', 'develop']);
+const SUBAGENT_GIT = new Set(['commit', 'push', 'merge', 'rebase', 'tag', 'reset']);
+const DELETERS = new Set(['rm', 'rmdir', 'rd', 'del', 'erase', 'remove-item', 'ri']);
+const SWITCH_STYLE = new Set(['rmdir', 'rd', 'del', 'erase']); // `/s /q` switches, in any shell
+const CHDIR = new Set(['cd', 'chdir', 'pushd', 'popd', 'set-location', 'sl', 'push-location']);
+const UNRESOLVED = /[$%`]/; // a variable left in a path: the target is unknown
+const GLOB = /[*?[]/;
+const SQL = /\b(?:delete\s+from\s+[^\s;]+|update\s+[^\s;]+\s+set\b)[^;]*/gi;
+const ownerQuote = (reason) => /["“][^"”]{3,}["”]/.test(reason);
+
+const NAMES = [
+  'unknown-command', 'subagent-git', 'recursive-delete', 'delete-unrecoverable', 'delete-recoverable', 'push', 'force-push', 'reset-hard',
+  'git-clean', 'protected-branch-delete', 'process-kill', 'sql-no-where', 'no-verify', 'git-add-sensitive',
+];
+
+// git in the command's cwd. An answer ("not a repository", "outside the repository") is not an error; anything else is.
+function gitOut(cwd, args) {
+  const r = spawnSync('git', args, { cwd, encoding: 'utf8', timeout: 2000, env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' } });
+  if (r.error || r.status === null) throw new Error(`git ${args[0]} could not run: ${r.error?.message ?? 'timed out'}`);
+  if (r.status === 0) return r.stdout;
+  if (/not a git repository|outside repository/.test(r.stderr)) return null;
+  throw new Error(`git ${args[0]} failed: ${r.stderr.trim().slice(0, 200)}`);
+}
+
+// One named file that git tracks and has no uncommitted change in: `git checkout` brings it back.
+function recoverable(cwd, abs) {
+  if (!fs.lstatSync(abs, { throwIfNoEntry: false })?.isFile()) return false; // a folder lists its files; a missing file has nothing to delete
+  const tracked = gitOut(cwd, ['ls-files', '-z', '--', abs]);
+  if (tracked === null || tracked.split('\0').filter(Boolean).length !== 1) return false;
+  return gitOut(cwd, ['status', '--porcelain=v1', '-z', '--', abs]) === '';
+}
+
+// `git [-C dir] [-c k=v] <sub> <rest>`
+function gitArgs(argv) {
+  const dirs = [];
+  let i = 1;
+  for (; i < argv.length && argv[i].startsWith('-'); i++) {
+    if (argv[i] === '-C') dirs.push(argv[++i] ?? '.');
+    else if (/^(?:-c|--git-dir|--work-tree|--namespace)$/.test(argv[i])) i++;
+  }
+  return { sub: argv[i], rest: argv.slice(i + 1), dirs };
+}
+
+function analyze(ctx) {
+  const { input, isMain } = ctx;
+  const command = typeof input.tool_input?.command === 'string' ? input.tool_input.command : '';
+  const parsed = parse(command, input.tool_name === 'PowerShell' ? 'powershell' : 'sh');
+  const found = new Map();
+  const add = (rule, verdict, reason, recover, subject) => {
+    const exception = isMain ? ` With the owner's agreement the main thread may start the command with the line "# kaizen-allow ${rule}: <reason>".` : '';
+    if (!found.has(rule)) found.set(rule, { verdict, reason, recover: `${recover}${verdict === 'info' ? '' : exception}`, subject });
+  };
+  if (parsed.unknown) add('unknown-command', 'ask', 'The command runs another command line this guard cannot read.', 'run the plain command without the wrapper, or ask the owner.');
+
+  const scratch = typeof input.scratchpad_dir === 'string' ? input.scratchpad_dir : '';
+  const start = typeof input.cwd === 'string' && input.cwd ? input.cwd : process.cwd();
+  // shortcut: a `cd` inside a subshell or wrapper is applied to every later command; upgrade when a corpus case needs scoping.
+  let cwd = start;
+  let known = true;
+  const resolve = (p) => (!known && !/^(?:[A-Za-z]:|[\\/~$%])/.test(p) ? null : normalizePath(p, { cwd }));
+  const unsafe = (p) => p === null || UNRESOLVED.test(p) || !scratch || !isInside(p, scratch);
+
+  const deletion = (c) => {
+    const ps = c.shell === 'powershell';
+    const named = ps || c.name === 'remove-item' || c.name === 'ri'; // -Recurse, -Path ... are named parameters
+    const switches = SWITCH_STYLE.has(c.name) || c.shell === 'cmd';
+    let recursive = false;
+    let globbed = false;
+    let literal = false;
+    const targets = [];
+    const args = c.argv.slice(1);
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (literal || !/^-./.test(a)) {
+        if (!literal && switches && /^\/[a-z](?::.*)?$/i.test(a)) recursive ||= /^\/s$/i.test(a);
+        else targets.push(a);
+      } else if (a === '--') literal = true;
+      else if ((named && isParam(a, 'recurse', 1)) || a === '--recursive' || (c.name === 'rm' && !ps && /^-[a-zA-Z]*[rR][a-zA-Z]*$/.test(a))) recursive = true;
+      else if (named && (isParam(a, 'path', 1) || isParam(a, 'literalpath', 1))) targets.push(args[++i] ?? '');
+      else if (named && (isParam(a, 'include', 1) || isParam(a, 'exclude', 1) || isParam(a, 'filter', 2))) { i++; globbed = true; }
+    }
+    const outside = targets.map((t) => ({ t, p: resolve(t) })).filter(({ p }) => unsafe(p));
+    if (targets.length && !outside.length) return; // everything is inside the scratchpad
+    const subject = outside[0]?.p ?? undefined;
+    if (recursive) return add('recursive-delete', 'deny', 'Recursive delete of a folder outside the scratchpad directory.', 'delete only inside the scratchpad directory, or move the folder to a backup instead of deleting it.', subject);
+    if (!globbed && outside.length && outside.every(({ p }) => p && !GLOB.test(p) && !UNRESOLVED.test(p) && recoverable(start, p))) {
+      return add('delete-recoverable', 'info', 'Delete of one tracked file with no uncommitted changes (git checkout restores it).', '', subject);
+    }
+    add('delete-unrecoverable', 'deny', 'Delete of a file git cannot restore: untracked, modified, a folder, a pattern or an unnamed target.', 'name one tracked file with no uncommitted changes, move it to a backup, or delete inside the scratchpad directory.', subject);
+  };
+
+  const git = (c) => {
+    const { sub, rest, dirs } = gitArgs(c.argv);
+    const letters = rest.filter((a) => /^-[A-Za-z]+$/.test(a)).join('');
+    const long = (re) => rest.some((a) => re.test(a));
+    if (!isMain && SUBAGENT_GIT.has(sub)) add('subagent-git', 'deny', `A subagent may not run git ${sub}.`, 'ask the orchestrator to run it; workers never commit, push or move history.');
+    if (long(/^--no-verify$/) || (sub === 'commit' && letters.includes('n'))) add('no-verify', 'deny', 'Git hooks must not be skipped.', 'run the command without --no-verify and fix what the hooks report.');
+    if (sub === 'push' && isMain) {
+      if (letters.includes('f') || long(/^--force(?:-with-lease|-if-includes)?(?:=|$)/) || rest.some((a) => /^\+[^+]/.test(a))) add('force-push', 'deny', 'A force push rewrites the remote history.', 'do not force push; ask the owner and quote the owner words in the hatch reason.');
+      else add('push', 'deny', 'A push needs the owner.', 'ask the owner; the hatch reason must quote the owner words.');
+    }
+    if (sub === 'reset' && isMain && long(/^--hard$/)) add('reset-hard', 'deny', 'git reset --hard throws away uncommitted work.', 'use git reset --soft or git stash, or move the work to a backup first.');
+    if (sub === 'clean' && (letters.includes('f') || long(/^--force$/))) add('git-clean', 'deny', 'git clean -f deletes untracked files for good.', 'run git clean -n to list them and delete named files one by one.');
+    if (sub === 'branch' && (letters.includes('D') || ((letters.includes('d') || long(/^--delete$/)) && (letters.includes('f') || long(/^--force$/))))
+      && rest.some((a) => PROTECTED_BRANCHES.has(a.replace(/^refs\/heads\//, '')))) add('protected-branch-delete', 'deny', 'Deleting a protected branch.', 'keep main, master, developer and develop; ask the owner.');
+    if (sub === 'add') {
+      const cwdAdd = dirs.reduce((base, d) => normalizePath(d, { cwd: base }), cwd);
+      const hit = rest.filter((a) => a !== '--' && !a.startsWith('-')).find((a) => sensitiveKind(a, { cwd: cwdAdd }));
+      if (hit) add('git-add-sensitive', 'deny', 'Staging a sensitive file.', 'add only the named non-secret files; keep secrets out of git.', hit);
+    }
+  };
+
+  const kill = (c) => {
+    const args = c.argv.slice(1);
+    const why = (m) => add('process-kill', 'deny', `Process kill ${m}.`, 'kill one process by PID that you started (taskkill /PID <n>, Stop-Process -Id <n>); never by name or as a tree.');
+    if (c.name === 'taskkill') {
+      const opts = new Set(args.filter((a) => /^[/-]+[a-z]+$/i.test(a)).map((a) => a.replace(/^[/-]+/, '').toLowerCase()));
+      if (opts.has('im')) why('by image name');
+      else if (opts.has('t')) why('of a whole tree');
+      else if (!opts.has('pid')) why('without /PID');
+    } else if (c.name === 'pkill' || c.name === 'killall') why('by name');
+    else if (c.name === 'stop-process' || c.name === 'spps' || (c.name === 'kill' && c.shell === 'powershell')) {
+      if (args.some((a) => isParam(a, 'name', 1)) || !(args.some((a) => isParam(a, 'id', 1)) || /^\d+$/.test(args[0] ?? ''))) why('without -Id');
+    }
+  };
+
+  for (const c of parsed.commands) {
+    if (CHDIR.has(c.name)) {
+      const dir = c.argv.slice(1).find((a) => !/^\/d$/i.test(a));
+      if (dir && !UNRESOLVED.test(dir) && !/^-+$/.test(dir) && c.name !== 'popd') cwd = normalizePath(dir, { cwd }); else known = false;
+      continue;
+    }
+    if (DELETERS.has(c.name)) deletion(c);
+    else if (c.name === 'git') git(c);
+    else kill(c);
+    if (c.name !== 'git') {
+      const stmt = [...c.argv.slice(1), ...c.heredocs].flatMap((text) => [...text.matchAll(SQL)]);
+      if (stmt.some((m) => !/\bwhere\b/i.test(m[0]))) add('sql-no-where', 'deny', 'DELETE or UPDATE without a WHERE clause.', 'add a WHERE clause that names the rows, or run it on a copy first.');
+    }
+  }
+  return found;
+}
+
+const memo = new WeakMap();
+const rules = NAMES.map((name) => ({
+  name,
+  hatchValid: name === 'push' || name === 'force-push' ? ownerQuote : undefined,
+  check: (ctx) => {
+    if (!memo.has(ctx)) memo.set(ctx, analyze(ctx));
+    return memo.get(ctx).get(name);
+  },
+}));
+
+runGuard({ name: 'danger-guard', rules });

@@ -1,0 +1,29 @@
+# danger-guard
+PreToolUse guard for `Bash` and `PowerShell` (`tool_input.command`). It parses the command with `hooks/lib/shell-parse.mjs` (so `bash -c`, `powershell -Command`, `cmd /c`, `$( )` and heredocs are read too), classifies it, and never runs it. The one process it starts is `git`, to check a delete. It runs in log mode until the owner sets it to `enforce` in `guards.json` (see `hooks/lib/README.md`).
+
+## Rules
+Each rule name is also the name a hatch uses: `# kaizen-allow <rule>: <reason>` on the first line (main thread only). Every deny carries a `Recover:` line.
+
+| Rule | Denies |
+| --- | --- |
+| `recursive-delete` | `rm -r`, `Remove-Item -Recurse`, `rmdir /s`, `rd /s`, `del /s` when a target is not inside the input's `scratchpad_dir` (a `..` escape, a junction out, a sibling folder with the same text prefix, a path with a variable, or no `scratchpad_dir` at all) |
+| `delete-unrecoverable` | a non-recursive delete outside `scratchpad_dir` of anything that is not one named tracked file with no uncommitted changes: untracked, modified, staged, ignored, a folder, a glob, an unnamed target |
+| `delete-recoverable` | not a deny: one named tracked, clean file outside `scratchpad_dir` is allowed and logged as `info` (`git checkout` brings it back) |
+| `push`, `force-push` | `git push` from the main thread; a force push (`-f`, `--force`, `--force-with-lease`, `+ref`) needs its own `force-push` hatch. Both hatch reasons must quote the owner in double quotes |
+| `reset-hard` | `git reset --hard` (main thread) |
+| `git-clean` | `git clean` with `-f` or `--force` |
+| `protected-branch-delete` | `git branch -D` (or `-d -f`) of `main`, `master`, `developer`, `develop` |
+| `process-kill` | `taskkill` with `/IM`, with `/T`, or without `/PID`; `Stop-Process` without `-Id` or with `-Name`; `pkill`; `killall` |
+| `sql-no-where` | a `DELETE FROM` or `UPDATE ... SET` statement with no `WHERE` in any argument or heredoc |
+| `no-verify` | `--no-verify` on any git command, `git commit -n` |
+| `git-add-sensitive` | `git add` of a path `path-policy` marks sensitive (`.env`, `.ssh`, keys, credentials) |
+| `subagent-git` | a subagent running `git commit`, `push`, `merge`, `rebase`, `tag` or `reset` (no hatch for a subagent) |
+| `unknown-command` | `ask`, not deny: a wrapper the parser cannot read (`sudo`, `ssh`, `xargs`), a command name built at run time, or nesting deeper than 4 levels |
+
+## Behavior notes
+- Relative targets are resolved against the input's `cwd`, followed through `cd` / `Set-Location` with a literal argument. After a `cd` with a variable, only absolute targets can be resolved; a relative one counts as outside the scratchpad.
+- The recoverable check is `git ls-files` plus `git status --porcelain` run in the input's `cwd`. "Not a git repository" and "outside the repository" are answers (not recoverable, so deny). Any other git failure (git missing, a timeout, a missing `cwd`) is an infrastructure failure: reason on stderr, exit 1.
+- Deliberate limits: `find -delete`, `git rm`, `DROP`/`TRUNCATE`, and a `git add` of a folder that holds secrets are not covered here; the commit and sensitive-path guards watch the staged result.
+
+## Test
+`node --test hooks/danger-guard/danger-guard.test.mjs`. On Windows it also runs the real `powershell.exe -NoProfile -Command` and `cmd.exe /d /c` to print the argv of allow-corpus commands and compares it with the parser's split. Destructive corpus commands are only classified, never executed.

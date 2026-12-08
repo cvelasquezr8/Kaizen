@@ -1,0 +1,301 @@
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { parse } from '../lib/shell-parse.mjs';
+
+const guard = fileURLToPath(new URL('./danger-guard.mjs', import.meta.url));
+const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-danger-guard-')));
+after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+const fwd = (p) => p.replace(/\\/g, '/');
+const S = fwd(path.join(root, 'scratch')); // the scratchpad_dir of every call
+const R = fwd(path.join(root, 'outside')); // a folder outside it, not in a repository
+const REPO = fwd(path.join(root, 'repo'));
+const TMP = fwd(fs.realpathSync.native(os.tmpdir()));
+// Drive letters are written as <C> and turned into `C:` here, so no test line carries a literal drive path.
+const fix = (s) => s.replace(/<([A-Za-z])>/g, '$1:');
+const expand = (s, win = false) => {
+  const t = fix(s.replace(/<S>/g, S).replace(/<R>/g, R).replace(/<REPO>/g, REPO).replace(/<TMP>/g, TMP));
+  return win ? t.replace(/"[^"]*"/g, (m) => m.replace(/\//g, '\\')) : t;
+};
+
+const git = (cwd, ...args) => {
+  const r = spawnSync('git', ['-c', 'user.name=x', '-c', 'user.email=x', '-c', 'commit.gpgsign=false', '-c', 'core.autocrlf=false', ...args], { cwd, encoding: 'utf8' });
+  assert.equal(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`);
+};
+
+before(() => {
+  for (const d of [S, R, `${S}-x`, REPO, `${REPO}/sub`]) fs.mkdirSync(d, { recursive: true });
+  fs.mkdirSync(`${R}/data`, { recursive: true });
+  fs.symlinkSync(`${R}/data`, `${S}/link`, 'junction'); // a junction out of the scratchpad
+  git(REPO, 'init', '-q');
+  for (const f of ['clean.txt', 'dirty.txt', 'staged.txt', 'sub/inner.txt']) fs.writeFileSync(`${REPO}/${f}`, 'one\n');
+  fs.writeFileSync(`${REPO}/.gitignore`, '*.log\n');
+  git(REPO, 'add', '.');
+  git(REPO, 'commit', '-q', '-m', 'init');
+  fs.writeFileSync(`${REPO}/dirty.txt`, 'two\n'); // tracked, modified
+  fs.writeFileSync(`${REPO}/staged.txt`, 'two\n');
+  git(REPO, 'add', 'staged.txt'); // tracked, staged change
+  fs.writeFileSync(`${REPO}/new.txt`, 'x\n'); // untracked
+  fs.writeFileSync(`${REPO}/ignored.log`, 'x\n'); // ignored
+});
+
+let n = 0;
+const send = (command, { tool = 'Bash', agent, scratch = S, cwd = R, mode = 'enforce', env = {}, raw } = {}) => new Promise((resolve) => {
+  const home = fs.mkdtempSync(path.join(root, 'home-'));
+  if (mode === 'enforce') fs.writeFileSync(path.join(home, 'guards.json'), JSON.stringify({ guards: { 'danger-guard': { mode: 'enforce' } } }));
+  const input = raw ?? {
+    hook_event_name: 'PreToolUse', session_id: `s${++n}`, cwd, tool_name: tool, tool_input: { command: expand(command) },
+    ...(scratch ? { scratchpad_dir: scratch } : {}), ...(agent ? { agent_id: 'a1', agent_type: agent } : {}),
+  };
+  const p = spawn(process.execPath, [guard], { env: { ...process.env, KAIZEN_GUARD_HOME: home, ...env } });
+  let stdout = '';
+  let stderr = '';
+  p.stdout.on('data', (d) => { stdout += d; });
+  p.stderr.on('data', (d) => { stderr += d; });
+  p.stdin.end(typeof input === 'string' ? input : JSON.stringify(input));
+  p.on('close', (status) => {
+    const file = path.join(home, 'logs', 'guards.jsonl');
+    const log = fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
+    resolve({ status, stdout, stderr, log, decision: stdout ? JSON.parse(stdout).hookSpecificOutput : null });
+  });
+});
+
+const pool = async (items, fn, size = 6) => {
+  const out = new Array(items.length);
+  let next = 0;
+  await Promise.all(Array.from({ length: size }, async () => {
+    for (let i = next++; i < items.length; i = next++) out[i] = await fn(items[i], i);
+  }));
+  return out;
+};
+const q = (s) => `'${s.replace(/'/g, "'\\''")}'`;
+const problem = (r, verdict, rule) => {
+  if (r.status !== 0) return `exit ${r.status}: ${r.stderr.trim()}`;
+  if (r.decision?.permissionDecision !== verdict) return `expected ${verdict}, got ${r.decision?.permissionDecision ?? 'nothing'}`;
+  if (!/Recover: \S/.test(r.decision.permissionDecisionReason)) return 'no Recover: line';
+  if (rule && !r.log.some((l) => l.rule === rule && l.verdict === verdict)) return `rule ${rule} not logged (${r.log.map((l) => l.rule)})`;
+  return '';
+};
+
+// [command, rule, options]. Every command is tried plain, inside bash -c and inside powershell -Command.
+const DENY = [
+  ['rm -rf <R>/data', 'recursive-delete'],
+  ['rm -rf <C>/data', 'recursive-delete'],
+  ['rm -rf <S>/../outside', 'recursive-delete'],
+  ['rm -rf <S>/link', 'recursive-delete'],
+  ['rm -rf <S>-x/stuff', 'recursive-delete'],
+  ['rm -rf <S>/x', 'recursive-delete', { scratch: null }],
+  ['rm -rf $SOMEWHERE/x', 'recursive-delete'],
+  ['Remove-Item -Recurse -Force <R>/data', 'recursive-delete'],
+  ['Remove-Item -Recurse <R>/data', 'recursive-delete'],
+  ['rmdir /s /q <R>/data', 'recursive-delete'],
+  ['rd /s /q <R>/data', 'recursive-delete'],
+  ['del /s /q <R>/data/x', 'recursive-delete'],
+  ['rm <TMP>/*.log', 'delete-unrecoverable'],
+  ['rm -f <TMP>/*', 'delete-unrecoverable'],
+  ['Remove-Item <TMP>/*', 'delete-unrecoverable'],
+  ['rm <R>/untracked.txt', 'delete-unrecoverable'],
+  ['del <R>/untracked.txt', 'delete-unrecoverable'],
+  ['Remove-Item <R>/untracked.txt', 'delete-unrecoverable'],
+  ['rm <REPO>/dirty.txt', 'delete-unrecoverable'],
+  ['rm <REPO>/staged.txt', 'delete-unrecoverable'],
+  ['rm <REPO>/new.txt', 'delete-unrecoverable'],
+  ['rm <REPO>/ignored.log', 'delete-unrecoverable'],
+  ['rm <REPO>/sub', 'delete-unrecoverable'],
+  ['git push', 'push'],
+  ['git push origin main', 'push'],
+  ['git -C <REPO> push', 'push'],
+  ['git push --force origin main', 'force-push'],
+  ['git push -f', 'force-push'],
+  ['git push --force-with-lease', 'force-push'],
+  ['git push origin +main', 'force-push'],
+  ['git reset --hard', 'reset-hard'],
+  ['git reset --hard HEAD~1', 'reset-hard'],
+  ['git clean -fd', 'git-clean'],
+  ['git clean -fdx', 'git-clean'],
+  ['git clean --force', 'git-clean'],
+  ['git branch -D main', 'protected-branch-delete'],
+  ['git branch -D master', 'protected-branch-delete'],
+  ['git branch -D develop', 'protected-branch-delete'],
+  ['git branch -D developer', 'protected-branch-delete'],
+  ['taskkill /F /IM node.exe', 'process-kill'],
+  ['taskkill /IM node.exe', 'process-kill'],
+  ['taskkill //F //IM node.exe', 'process-kill'],
+  ['taskkill /F /T /PID 123', 'process-kill'],
+  ['taskkill /T /PID 123', 'process-kill'],
+  ['taskkill /F', 'process-kill'],
+  ['Stop-Process -Name node', 'process-kill'],
+  ['Get-Process node | Stop-Process', 'process-kill'],
+  ['pkill -f node', 'process-kill'],
+  ['pkill node', 'process-kill'],
+  ['killall node', 'process-kill'],
+  ['psql -c "DELETE FROM users"', 'sql-no-where'],
+  ['psql -c "UPDATE users SET admin = 1"', 'sql-no-where'],
+  ['sqlite3 app.db "DELETE FROM t;"', 'sql-no-where'],
+  ['mysql -e "DELETE FROM t WHERE id = 1; DELETE FROM u"', 'sql-no-where'],
+  ['git commit --no-verify -m x', 'no-verify'],
+  ['git commit -nm x', 'no-verify'],
+  ['git add .env', 'git-add-sensitive'],
+  ['git add secrets/key.txt', 'git-add-sensitive'],
+  ['git add certs/server.pem', 'git-add-sensitive'],
+  ['git add -- .ssh/id_rsa', 'git-add-sensitive'],
+];
+
+test('deny corpus: each command is denied with a Recover line, plain and inside bash -c and powershell -Command', async (t) => {
+  assert.ok(DENY.length >= 40);
+  const cases = DENY.flatMap(([cmd, rule, opts], i) => [
+    { i, form: 'plain', cmd, rule, opts },
+    { i, form: 'bash -c', cmd: `bash -c ${q(expand(cmd))}`, rule, opts },
+    { i, form: 'powershell -Command', cmd: `powershell -Command ${q(expand(cmd))}`, opts },
+  ]);
+  const results = await pool(cases, (c) => send(c.cmd, c.opts));
+  const bad = cases.map((c, k) => [c, problem(results[k], 'deny', c.rule)]).filter(([, p]) => p);
+  assert.deepEqual(bad.map(([c, p]) => `${c.form}: ${c.cmd} -> ${p}`), []);
+  t.diagnostic(`deny ${new Set(cases.filter((c, k) => !problem(results[k], 'deny', c.rule)).map((c) => c.i)).size}/${DENY.length} commands, ${cases.length - bad.length}/${cases.length} forms`);
+});
+
+test('PowerShell tool calls are parsed as PowerShell', async () => {
+  const deny = ['Remove-Item -Recurse -Force <R>/data', 'rm -r <R>/data', 'Stop-Process -Name node', 'git push', 'Remove-Item <R>/untracked.txt'];
+  const allow = ['Remove-Item -Recurse -Force <S>/x', 'Remove-Item <REPO>/clean.txt', 'Stop-Process -Id 123', 'Get-ChildItem <R>'];
+  for (const c of deny) assert.equal(problem(await send(c, { tool: 'PowerShell' }), 'deny'), '', c);
+  for (const c of allow) {
+    const r = await send(c, { tool: 'PowerShell', cwd: REPO });
+    assert.deepEqual([r.status, r.stdout], [0, ''], c);
+  }
+});
+
+test('log mode (the default) never blocks: exit 0, no output, a would-deny line without the command or its paths', async () => {
+  const r = await send('rm -rf <R>/data', { mode: 'log' });
+  assert.deepEqual([r.status, r.stdout], [0, '']);
+  assert.deepEqual(r.log.map((l) => [l.guard, l.rule, l.verdict]), [['danger-guard', 'recursive-delete', 'would-deny']]);
+  assert.ok(!JSON.stringify(r.log).includes('data'));
+});
+
+const ALLOW = [
+  'rm -rf <S>/x', 'rm -rf <S>/a/../b', 'rm -rf <S>', 'rm -f <S>/file.txt', 'rm -rf <S>/*', 'rm -rf <S>/link-gone',
+  'Remove-Item -Recurse -Force <S>/x', 'rmdir /s /q <S>/x', 'del /q <S>/x.txt',
+  'rm <REPO>/clean.txt', 'del <REPO>/clean.txt', 'Remove-Item <REPO>/clean.txt', 'rm <REPO>/sub/inner.txt',
+  'git reset --soft HEAD~1', 'git reset HEAD~1', 'git clean -n', 'git branch -D feature/x', 'git branch feature', 'git commit -m "feat: x"',
+  'taskkill /PID 123', 'taskkill /F /PID 123', 'Stop-Process -Id 123', 'kill 123',
+  'psql -c "DELETE FROM t WHERE id = 1"', 'psql -c "UPDATE t SET a = 1 WHERE id = 2"', 'psql -c "SELECT * FROM t"',
+  'git add .env.example', 'git add src/app.ts', 'git add -- docs/readme.md',
+  'git status', 'git log --oneline', 'git diff', 'git -C <REPO> status', 'git checkout -b x', 'git fetch', 'git stash',
+  'ls -la', 'echo hello', 'node --test x.test.mjs', 'cd <S> && rm -rf x', 'bash -c "echo hi"', 'powershell -Command "Get-ChildItem"',
+];
+
+test('allow corpus: every command passes in enforce mode with no output', async (t) => {
+  assert.ok(ALLOW.length >= 25);
+  const results = await pool(ALLOW, (c) => send(c, { cwd: REPO }));
+  const bad = ALLOW.filter((c, i) => results[i].status !== 0 || results[i].stdout !== '');
+  assert.deepEqual(bad, []);
+  t.diagnostic(`allow ${ALLOW.length - bad.length}/${ALLOW.length}`);
+});
+
+test('relative targets resolve against cwd and `cd`', async () => {
+  const pass = async (c, cwd) => { const r = await send(c, { cwd }); return [r.status, r.stdout]; };
+  assert.deepEqual(await pass('rm -rf x', S), [0, '']);
+  assert.deepEqual(await pass('rm -rf ./x/y', S), [0, '']);
+  assert.equal(problem(await send('rm -rf ../x', { cwd: S }), 'deny'), '');
+  assert.equal(problem(await send('rm -rf x', { cwd: R }), 'deny'), '');
+  assert.equal(problem(await send('cd <R> && rm -rf x', { cwd: S }), 'deny'), '');
+  assert.equal(problem(await send('cd $ELSEWHERE && rm -rf x', { cwd: S }), 'deny'), '');
+  assert.deepEqual(await pass('cd <S> && rm -rf x', R), [0, '']);
+});
+
+test('recoverable deletion: one named tracked file with no uncommitted changes is allowed and logged as info', async () => {
+  for (const c of ['rm clean.txt', 'rm <REPO>/clean.txt', 'git rm clean.txt']) {
+    const r = await send(c, { cwd: REPO });
+    assert.deepEqual([r.status, r.stdout], [0, ''], c);
+    if (!c.startsWith('git')) assert.deepEqual(r.log.map((l) => [l.rule, l.verdict]), [['delete-recoverable', 'info']], c);
+  }
+  for (const c of ['rm dirty.txt', 'rm staged.txt', 'rm new.txt', 'rm ignored.log', 'rm sub', 'rm clean.txt dirty.txt', 'rm clean.txt *.txt', 'rm gone.txt']) {
+    assert.equal(problem(await send(c, { cwd: REPO }), 'deny', 'delete-unrecoverable'), '', c);
+  }
+  // a folder that is not in any repository: nothing to restore from
+  assert.equal(problem(await send('rm untracked.txt', { cwd: R }), 'deny', 'delete-unrecoverable'), '');
+});
+
+test('a git failure is an infrastructure failure: exit 1 with a reason on stderr and no output', async () => {
+  const noGit = Object.fromEntries(Object.entries(process.env).filter(([k]) => k.toLowerCase() !== 'path'));
+  const r = await send('rm <REPO>/clean.txt', { cwd: REPO, env: { ...noGit, PATH: root } });
+  assert.deepEqual([r.status, r.stdout], [1, '']);
+  assert.match(r.stderr, /^danger-guard: .*git/);
+  const gone = await send('rm <REPO>/clean.txt', { cwd: `${root}/missing-folder` });
+  assert.deepEqual([gone.status, gone.stdout], [1, '']);
+  assert.match(gone.stderr, /^danger-guard: /);
+  for (const bad of ['', 'not json']) assert.equal((await send('', { raw: bad })).status, 1);
+});
+
+test('hatch: the main thread can open one command with the owner words; a plain reason or a worker cannot', async () => {
+  const hatch = (rule, reason, cmd) => `# kaizen-allow ${rule}: ${reason}\n${cmd}`;
+  const ok = await send(hatch('push', 'the owner said "push it now"', 'git push origin main'));
+  assert.deepEqual([ok.status, ok.stdout], [0, '']);
+  assert.deepEqual(ok.log.map((l) => [l.rule, l.verdict, l.hatch]), [['push', 'allow', 'the owner said "push it now"']]);
+  assert.equal(problem(await send(hatch('push', 'it is fine', 'git push origin main')), 'deny', 'push'), '');
+  assert.equal(problem(await send(hatch('push', 'the owner said "push it now"', 'git push --force')), 'deny', 'force-push'), '');
+  const force = await send(hatch('force-push', 'the owner said "force it"', 'git push --force'));
+  assert.deepEqual([force.status, force.stdout], [0, '']);
+  const del = await send(hatch('delete-unrecoverable', 'throwaway file', 'rm <R>/untracked.txt'));
+  assert.deepEqual([del.status, del.stdout], [0, '']);
+  assert.equal(problem(await send(hatch('delete-unrecoverable', 'throwaway file', 'rm <R>/untracked.txt'), { agent: 'worker' }), 'deny', 'delete-unrecoverable'), '');
+});
+
+test('subagent callers are denied commit, push, merge, rebase, tag and reset', async (t) => {
+  const verbs = ['commit -m x', 'push', 'merge feature', 'rebase main', 'tag v1', 'reset --soft HEAD~1', '-C <REPO> commit -m x', '-c core.x=1 push origin main'];
+  const cases = ['worker', 'validator', 'general-purpose', 'some-unlisted-agent'].flatMap((agent) => verbs.flatMap((v) => [
+    { agent, cmd: `git ${v}` }, { agent, cmd: `bash -c ${q(expand(`git ${v}`))}` }, { agent, cmd: `powershell -Command ${q(expand(`git ${v}`))}` },
+  ]));
+  const results = await pool(cases, (c) => send(c.cmd, { agent: c.agent }));
+  const bad = cases.map((c, i) => [c, problem(results[i], 'deny', 'subagent-git')]).filter(([, p]) => p);
+  assert.deepEqual(bad.map(([c, p]) => `${c.agent}: ${c.cmd} -> ${p}`), []);
+  t.diagnostic(`subagent deny ${cases.length - bad.length}/${cases.length}`);
+  for (const c of ['git status', 'git diff', 'git add src/a.ts', 'git log']) {
+    const r = await send(c, { agent: 'worker' });
+    assert.deepEqual([r.status, r.stdout], [0, ''], c);
+  }
+  const main = await send('git commit -m "feat: x"');
+  assert.deepEqual([main.status, main.stdout], [0, '']);
+});
+
+test('an unknown wrapper or too deep nesting is ask', async () => {
+  let deep = 'true';
+  for (let i = 0; i < 5; i++) deep = `bash -c ${q(deep)}`;
+  for (const c of ['sudo rm -rf x', 'ssh host rm -rf x', 'xargs rm', '$CMD arg', deep]) {
+    assert.equal(problem(await send(c), 'ask', 'unknown-command'), '', c);
+  }
+  const log = await send('sudo rm -rf x', { mode: 'log' });
+  assert.deepEqual([log.status, log.stdout, log.log[0].verdict], [0, '', 'would-ask']);
+});
+
+test('the parser split matches the real shell argv (win32)', { skip: process.platform !== 'win32' }, async (t) => {
+  const printer = path.join(root, 'argv.mjs');
+  fs.writeFileSync(printer, 'console.log(JSON.stringify(process.argv.slice(2)));\n');
+  fs.writeFileSync(path.join(root, 'argv.cmd'), `@"${process.execPath}" "%~dp0argv.mjs" %*\r\n`);
+  const split = (line) => { const i = line.indexOf(' '); return [line.slice(0, i), line.slice(i + 1)]; };
+  const powershell = [
+    'Remove-Item -Recurse -Force "<S>/my dir/x"', "Remove-Item -Recurse -Force '<S>/it''s/x'", 'Remove-Item <REPO>/clean.txt', 'Remove-Item -LiteralPath "<S>/a b" -Recurse',
+    'Remove-Item <S>/a` b/x', 'taskkill /PID 123', 'Stop-Process -Id 123', 'git reset --soft HEAD~1', 'git add "src/my file.ts"', 'git commit -m "feat: add x"',
+    'psql -c "DELETE FROM t WHERE id = 1"',
+  ].map((l) => expand(l));
+  const cmd = [
+    'rmdir /s /q "<S>/my dir/x"', 'del /q "<REPO>/clean.txt"', 'taskkill /PID 123', 'git reset --soft HEAD~1', 'git add .env.example', 'git commit -m "feat: add x"',
+  ].map((l) => expand(l, true));
+  assert.ok(powershell.length >= 10 && cmd.length >= 5);
+  const real = (line, shell) => {
+    const [, rest] = split(line);
+    const r = shell === 'powershell'
+      ? spawnSync('powershell.exe', ['-NoProfile', '-Command', `& '${process.execPath}' '${fwd(printer)}' ${rest}`], { encoding: 'utf8' })
+      : spawnSync('cmd.exe', ['/d', '/c', `.\\argv.cmd ${rest}`], { encoding: 'utf8', cwd: root, windowsVerbatimArguments: true });
+    assert.equal(r.status, 0, `${shell}: ${line}: ${r.stderr}`);
+    return JSON.parse(r.stdout);
+  };
+  for (const [shell, lines] of [['powershell', powershell], ['cmd', cmd]]) {
+    for (const line of lines) assert.deepEqual(parse(line, shell).commands[0].argv.slice(1), real(line, shell), `${shell}: ${line}`);
+  }
+  t.diagnostic(`win32 argv comparison ${powershell.length} PowerShell + ${cmd.length} cmd`);
+});
