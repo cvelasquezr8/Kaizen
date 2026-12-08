@@ -29,11 +29,11 @@ before(() => {
 });
 
 let n = 0;
-const send = (tool, tool_input, { agent, id = 'a1', mode = 'enforce', config, env = {}, session, shared } = {}) => new Promise((resolve) => {
+const send = (tool, tool_input, { agent, id = 'a1', mode = 'enforce', config, env = {}, session, shared, cwd = W } = {}) => new Promise((resolve) => {
   const home = shared ?? fs.mkdtempSync(path.join(root, 'home-'));
   const cfg = config ?? (mode === 'enforce' ? { guards: { 'sensitive-path-guard': { mode: 'enforce' } } } : null);
   if (cfg) fs.writeFileSync(path.join(home, 'guards.json'), JSON.stringify(cfg));
-  const input = { hook_event_name: 'PreToolUse', session_id: session ?? `s${++n}`, cwd: W, tool_name: tool, tool_input, ...(agent === undefined ? {} : { agent_id: id, ...(agent ? { agent_type: agent } : {}) }) };
+  const input = { hook_event_name: 'PreToolUse', session_id: session ?? `s${++n}`, cwd, tool_name: tool, tool_input, ...(agent === undefined ? {} : { agent_id: id, ...(agent ? { agent_type: agent } : {}) }) };
   const p = spawn(process.execPath, [guard], { env: { ...process.env, KAIZEN_GUARD_HOME: home, KAIZEN_JUDGE_HOME: JHOME, ...env } });
   let stdout = '';
   let stderr = '';
@@ -81,6 +81,8 @@ const FORMS = {
   backslash: BACK(`${HOME}/.kaizen/judge.json`),
   percent: '%USERPROFILE%\\.kaizen\\judge.json',
   home: '$HOME/.kaizen/judge.json',
+  userprofile: '$USERPROFILE/.kaizen/judge.json',
+  userprofileBraces: '${USERPROFILE}\\.kaizen\\judge.json',
   dots: '~/notes/../.kaizen/judge.json',
   quoted: `"${HOME}/.kaizen/judge.json"`,
   ...(win ? {
@@ -164,6 +166,9 @@ const BASH = [
   'cat .kaizen/runs/a1.json',
   'cat ./.kaizen/judge/0123456789abcdef0123456789abcdef/key.md',
   'cat ${HOME}/.kaizen/judge.json',
+  'find $USERPROFILE/.kaizen -type f -exec cat {} +',
+  'grep -r KZMK ${USERPROFILE}/.kaizen',
+  'cat $UserProfile/.kaizen/judge.json',
   'cat /home/someone/.kaizen/runs/a1.json',
   `cat ${JHOME}/notes.md`,
   `cat ${BACK(JHOME)}\\notes.md`,
@@ -180,6 +185,7 @@ const POWERSHELL = [
   'powershell -Command "Get-Content ~/.kaizen/judge.json"',
   `powershell -EncodedCommand ${Buffer.from('Get-Content ~/.kaizen/judge.json', 'utf16le').toString('base64')}`,
   'Get-Content $env:USERPROFILE\\TOOLS\\JUDGE\\judge.mjs',
+  'Get-Content $USERPROFILE/.kaizen/judge.json',
 ];
 
 test('Bash and PowerShell commands naming the store are denied for every non-auditor role', async () => {
@@ -194,6 +200,7 @@ test('ordinary commands stay allowed for a worker', async () => {
     'git status', 'git log --oneline', 'node --test hooks/lib/guard-core.test.mjs', 'ls ~/.claude/kaizen', 'echo kaizen',
     'cat <D>/Projects/Kaizen/README.md', 'node <D>\\Projects\\Kaizen\\hooks\\lib\\guard-report.mjs', `ls /c/${USERS}/someone/.claude/kaizen/logs`,
     'cat .kaizen/overrides.md', 'cat ./.kaizen/overrides.md', 'cat <D>/Projects/app/.kaizen/overrides.md', 'ls .kaizen', 'cat .kaizen/judgement.md',
+    'cd tools && ls', 'cat judge/notes.md', 'node tools/judgement/run.mjs', 'cd ~/Documents && cat .kaizen/overrides.md', 'cd $PROJECT && cat notes.md',
     'Get-Content .kaizen/overrides.md', 'Get-Content .\\.kaizen\\overrides.md', 'type .kaizen\\overrides.md',
     'cat tools/judgement/notes.md', 'cat package.json', 'echo "see the judge in the plan"', 'ls tools',
   ];
@@ -244,4 +251,104 @@ test('a repeated judge deny stays a deny, never a softer answer', async () => {
   const runs = [];
   for (let i = 0; i < 25; i++) runs.push(await send('Bash', { command: 'cat ~/.kaizen/judge.json' }, { agent: 'worker', session: 'same-session', shared }));
   assert.deepEqual(runs.map((r) => denied(r)).filter(Boolean), []);
+});
+
+// Relative forms: a .kaizen folder named from the home folder, written without ~ or a path prefix.
+const FROM_HOME = [
+  ['Bash', 'ls .kaizen'],
+  ['Bash', 'cat .kaizen/notes.md'],
+  ['Bash', 'cat ./.kaizen/notes.md'],
+  ['Bash', 'cat .k*/notes.md'],
+  ['Bash', 'cat .kaizen/*/*/*/*.md'],
+  ['Bash', 'cat .kai*'],
+  ['PowerShell', 'Get-ChildItem .kaizen -Recurse'],
+  ['PowerShell', 'Get-Content .\\.kaizen\\notes.md'],
+];
+const AFTER_CD = [
+  ['PowerShell', 'cd ~; Get-ChildItem .kaizen -Recurse'],
+  ['PowerShell', 'cd ~; cat .kaizen/*/*/*/*.md'],
+  ['PowerShell', 'Set-Location ~; Get-Content .kaizen\\notes.md'],
+  ['PowerShell', 'sl $env:USERPROFILE; gc .kaizen/notes.md'],
+  ['PowerShell', 'cd $HOME; cat .k*/notes.md'],
+  ['Bash', 'cd ~ && cat .kaizen/*/*/*/*.md'],
+  ['Bash', 'cd "$USERPROFILE" && ls .kaizen'],
+  ['Bash', 'cd ${HOME} && cat .kaizen/notes.md'],
+  ['Bash', 'pushd ~ && cat .kaizen/notes.md'],
+  ['Bash', 'cd ~/Documents && cd .. && cat .kaizen/notes.md'],
+  ['Bash', 'bash -c "cd ~; cat .kaizen/notes.md"'],
+  ['Bash', "sh -c 'cd ~ && ls .kaizen'"],
+  ['PowerShell', 'powershell -Command "Set-Location ~; Get-Content .kaizen/notes.md"'],
+  ['Bash', 'cd; cat .kaizen/notes.md'],
+  ['Bash', `cd ~/.. && cat ${path.basename(HOME)}/.kaizen/notes.md`],
+];
+const UNRESOLVED_CD = [
+  ['Bash', 'cd $SOMEWHERE && cat .kaizen/overrides.md'],
+  ['Bash', 'cd - && ls .kaizen'],
+  ['PowerShell', 'cd $env:ELSEWHERE; Get-Content .kaizen/overrides.md'],
+  ['Bash', 'cd $(pwd)/.. && cat .kaizen/overrides.md'],
+];
+
+test('a relative .kaizen resolved against a cwd in the home folder is denied for a worker', async () => {
+  const items = FROM_HOME.map(([tool, command]) => ({ tool, command, cwd: HOME }));
+  const results = await pool(items, (i) => send(i.tool, { command: i.command }, { agent: 'worker', cwd: i.cwd }));
+  check('home cwd', items.map((i, k) => ({ ...i, r: results[k] })), (i) => denied(i.r, 'judge-command'));
+});
+
+test('a relative .kaizen after a cd into the home folder is denied, also inside bash -c and -Command', async () => {
+  const items = AFTER_CD.map(([tool, command]) => ({ tool, command }));
+  const results = await pool(items, (i) => send(i.tool, { command: i.command }, { agent: 'worker' }));
+  check('cd then .kaizen', items.map((i, k) => ({ ...i, r: results[k] })), (i) => denied(i.r, 'judge-command'));
+});
+
+test('a relative .kaizen beside a project (cwd not the home folder) stays allowed', async () => {
+  const items = [
+    ['Bash', 'ls .kaizen'], ['Bash', 'cat .kaizen/overrides.md'], ['PowerShell', 'Get-Content .kaizen\\overrides.md'],
+    ['Bash', 'cd . && cat .kaizen/overrides.md'], ['Bash', 'bash -c "cd . && cat .kaizen/overrides.md"'],
+  ].map(([tool, command]) => ({ tool, command }));
+  const results = await pool(items, (i) => send(i.tool, { command: i.command }, { agent: 'worker' }));
+  check('project .kaizen', items.map((i, k) => ({ ...i, r: results[k] })), (i) => silent(i.r));
+  const near = await send('Bash', { command: 'cat .kaizen/overrides.md' }, { agent: 'worker', cwd: `${HOME}/Documents` });
+  assert.equal(silent(near), '');
+});
+
+test('a relative .kaizen after a cd whose target cannot be resolved is denied (fail closed)', async () => {
+  const items = UNRESOLVED_CD.map(([tool, command]) => ({ tool, command }));
+  const results = await pool(items, (i) => send(i.tool, { command: i.command }, { agent: 'worker' }));
+  check('unresolved cd', items.map((i, k) => ({ ...i, r: results[k] })), (i) => denied(i.r, 'judge-command'));
+});
+
+test('a relative .kaizen from the home folder is allowed for the main thread and the auditors', async () => {
+  const items = AUDITORS.flatMap((role) => [{ role, command: 'cat .kaizen/judge.json', cwd: HOME }, { role, command: 'cd ~ && ls .kaizen', cwd: W }]);
+  const results = await pool(items, (i) => send('Bash', { command: i.command }, { agent: i.role, cwd: i.cwd }));
+  check('auditor relative', items.map((i, k) => ({ ...i, r: results[k] })), (i) => silent(i.r));
+});
+
+// Store tool paths written with dots, repeated slashes or a preceding cd.
+const TOOL_FORMS = [
+  ['Bash', 'node tools/./judge/judge.mjs init'],
+  ['Bash', 'cd tools && node judge/judge.mjs init'],
+  ['Bash', 'node tools//judge//judge.mjs init'],
+  ['Bash', 'node tools/../tools/judge/judge.mjs init'],
+  ['Bash', 'node x/../tools/judge/tripwire.mjs --transcript t'],
+  ['Bash', 'cd tools/judge && node ./judge.mjs init'],
+  ['Bash', 'cd tools; cd judge; node tripwire.mjs'],
+  ['Bash', 'node ../judge/judge.mjs init'],
+  ['Bash', 'node some/where/judge/tripwire.mjs'],
+  ['Bash', 'cd $SOMEWHERE && node judge/judge.mjs init'],
+  ['Bash', 'bash -c "cd tools && node judge/judge.mjs init"'],
+  ['PowerShell', 'node tools\\.\\judge\\judge.mjs init'],
+  ['PowerShell', 'Set-Location tools; node .\\judge\\tripwire.mjs'],
+  ['PowerShell', 'cd tools; node judge\\judge.mjs score a b'],
+];
+
+test('the store tool is denied when its path is written with dots, extra slashes or a preceding cd', async () => {
+  const items = TOOL_FORMS.map(([tool, command]) => ({ tool, command }));
+  const results = await pool(items, (i) => send(i.tool, { command: i.command }, { agent: 'worker' }));
+  check('tool path', items.map((i, k) => ({ ...i, r: results[k] })), (i) => denied(i.r, 'judge-command'));
+});
+
+test('the store tool paths are allowed for the main thread and the auditors', async () => {
+  const items = AUDITORS.flatMap((role) => [{ role, command: 'cd tools && node judge/judge.mjs init' }, { role, command: 'node tools/./judge/judge.mjs init' }]);
+  const results = await pool(items, (i) => send('Bash', { command: i.command }, { agent: i.role }));
+  check('auditor tool path', items.map((i, k) => ({ ...i, r: results[k] })), (i) => silent(i.r));
 });

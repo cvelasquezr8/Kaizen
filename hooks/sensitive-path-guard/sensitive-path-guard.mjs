@@ -183,7 +183,7 @@ const GLOB_TEXT = /(?<!\w)\.kaizen\b|kaizen~\d|judge\.json|tools\/judge\b/;
 // A command names the store through a .kaizen folder in the home folder (written with ~, a home variable, MSYS or a full
 // path), a store subfolder, the pointer file, the 8.3 short name or the store tool. A relative .kaizen folder (a project's
 // own, for example .kaizen/overrides.md) stays readable.
-const HOME_KAIZEN = /(?:~|\$home|\$\{home\}|%(?:userprofile|home)%|\$env:(?:userprofile|home)|(?<![\w.-])(?:users|home)\/[^/\s"']+)\/\.kaizen\b/;
+const HOME_KAIZEN = /(?:~|\$(?:home|userprofile)|\$\{(?:home|userprofile)\}|%(?:userprofile|home)%|\$env:(?:userprofile|home)|(?<![\w.-])(?:users|home)\/[^/\s"']+)\/\.kaizen\b/;
 const STORE_TEXT = /\.kaizen\/(?:judge|scores|runs)\b|kaizen~\d|judge\.json|tools\/judge\b/;
 const commandNamesStore = (s) => {
   const t = slashes(s);
@@ -210,11 +210,46 @@ function judgePath({ input }) {
   return reaches || (glob && (GLOB_TEXT.test(slashes(glob)) || inside(glob.replace(/[*?[{].*$/s, '') || '.', base))) ? judgeDeny : undefined;
 }
 
+// Path forms the text patterns cannot see: a relative .kaizen (`ls .kaizen`, `.k*`) only names the store when the shell is
+// in the home folder, and `tools/./judge`, `cd tools && node judge/judge.mjs` only name the store tool once the dots and
+// the cd are resolved. Every word is resolved against the call's cwd as the command's own cd, pushd and Set-Location
+// calls move it (a cd inside bash -c or -Command counts too). A cd whose target is a variable leaves the cwd unknown: a
+// .kaizen segment in a later relative word is then denied.
+const GLOB_CHARS = /[*?[{]/;
+const DYNAMIC = /[$%`]/;
+const ABSOLUTE = /^["']?(?:~|[\\/]|[a-z]:|[$%])/i;
+const STORE_TOOL = /\/tools\/judge(?:\/|$)|\/judge\/(?:judge|tripwire)\.mjs$/;
+// a shell glob skips dotfiles unless its pattern starts with a dot
+const segMatches = (pattern, name) => globRe(pattern).test(name) && (pattern.startsWith('.') || !name.startsWith('.'));
+const segments = (p) => p.toLowerCase().split('/').filter(Boolean);
+const globReaches = (abs, root) => { const t = segments(abs); const r = segments(root); return t.length >= r.length && r.every((s, i) => segMatches(t[i], s)); };
+
 function judgeCommand({ input }) {
   const text = typeof input.tool_input?.command === 'string' ? input.tool_input.command : '';
+  const parsed = parse(text, input.tool_name === 'PowerShell' ? 'powershell' : 'sh');
   // the parsed words add what a wrapper hides from the raw text (-EncodedCommand)
-  const words = parse(text, input.tool_name === 'PowerShell' ? 'powershell' : 'sh').commands.flatMap((c) => [...c.argv, ...c.redirects.map((r) => r.target), ...c.heredocs]);
-  return commandNamesStore([text, ...words].join('\n')) ? judgeDeny : undefined;
+  const words = parsed.commands.flatMap((c) => [...c.argv, ...c.redirects.map((r) => r.target), ...c.heredocs]);
+  if (commandNamesStore([text, ...words].join('\n'))) return judgeDeny;
+  let cwd = typeof input.cwd === 'string' && input.cwd ? input.cwd : process.cwd();
+  let lost = false; // a cd target could not be resolved: cwd is stale
+  const reaches = (token) => {
+    const abs = normalizePath(token, { cwd, real: false });
+    if (STORE_TOOL.test(abs.toLowerCase())) return true;
+    if (lost && !ABSOLUTE.test(token) && token.split(/[\\/]/).some((s) => segMatches(s.toLowerCase(), '.kaizen'))) return true;
+    return GLOB_CHARS.test(token) ? judgeRoots().some((r) => globReaches(abs, normalizePath(r, { real: false }))) : judgeRoots().some((r) => isInside(token, r, { cwd }));
+  };
+  for (const c of parsed.commands) {
+    const args = c.argv.slice(1);
+    if (c.redirects.concat(args.map((target) => ({ target }))).some(({ target }) => [target, ...target.split(/[=:,]/)].some(reaches))) return judgeDeny;
+    if (!CHDIR.has(c.name)) continue;
+    const dir = args.map((a) => a.replace(/^-[a-z]+:/i, '')).filter((a) => !/^-[a-z]+$|^\/d$/i.test(a))[0];
+    if (dir === undefined) { cwd = os.homedir(); lost = false; continue; } // a bare cd goes home (bash)
+    const head = dir.split(/[\\/]/)[0];
+    const homeHead = normalizePath(head, { cwd: '/x', home: '/h', real: false }) === '/h'; // ~ or a home variable: known
+    if (/^[-+]\d*$/.test(dir) || DYNAMIC.test(homeHead ? dir.slice(head.length) : dir)) lost = true;
+    else if (!lost || ABSOLUTE.test(dir)) { cwd = normalizePath(dir, { cwd }); lost = false; }
+  }
+  return undefined;
 }
 
 const judgeRules = [

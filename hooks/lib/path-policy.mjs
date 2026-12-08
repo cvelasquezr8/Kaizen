@@ -2,7 +2,7 @@
 //
 //   normalizePath(path, opts)  -> one canonical form: forward slashes, lowercase drive letter, UNC kept
 //                                 (`//server/share/x`), quotes stripped, `~` `$HOME` `${HOME}` `%USERPROFILE%`
-//                                 `$env:USERPROFILE` expanded, MSYS and Cygwin drive prefixes turned into a drive
+//                                 `$USERPROFILE` `${USERPROFILE}` `$env:USERPROFILE` expanded, MSYS and Cygwin drive prefixes turned into a drive
 //                                 letter (win32 only), relative paths resolved against cwd, `.` and `..` resolved,
 //                                 trailing dots and spaces of a segment dropped (win32 only: `.env.` is `.env`).
 //   isInside(path, root, opts) -> true when path equals root or lies under it (root + '/' prefix, never a sibling that
@@ -17,7 +17,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 
 const ROOT = /^(?:\/\/[^/]+(?:\/[^/]+)?|[a-z]:\/|\/)/; // UNC share, drive, or posix root (UNC root has no trailing slash)
-const HOME = /^(?:~|%(?:userprofile|home)%|\$home|\$\{home\}|\$env:(?:userprofile|home))(?=[\\/]|$)/i;
+const HOME = /^(?:~|%(?:userprofile|home)%|\$(?:home|userprofile)|\$\{(?:home|userprofile)\}|\$env:(?:userprofile|home))(?=[\\/]|$)/i;
 const joinPath = (a, b) => (a.endsWith('/') ? a + b : `${a}/${b}`);
 const clean = (p) => p.replace(/\\/g, '/').replace(/^[A-Za-z]:/, (d) => d.toLowerCase());
 
