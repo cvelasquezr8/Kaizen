@@ -1,12 +1,14 @@
 #!/usr/bin/env node
 // One-command installer for the Kaizen core, skills, agents, hooks and tools. No dependencies; Node 20+.
 //
-// Usage: node tools/install/install.mjs [--target <dir>] [--plan] [--yes] [--uninstall]
+// Usage: node tools/install/install.mjs [--target <dir>] [--overlay <dir>] [--plan] [--yes] [--uninstall]
 // Default target: <home>/.claude. Without --yes and without --plan the plan is printed and nothing is written (exit 2).
 // Exit: 0 done, 1 stopped (message printed, nothing written: the whole plan is built and checked before the first write),
 // 2 usage error or --yes missing.
 // Owned paths (all relative to the target): the core block in CLAUDE.md, skills/<name>/**, agents/*, kaizen/hooks/**,
 // kaizen/tools/**, the Kaizen hook entries of settings.json and kaizen/manifest.json. Nothing else is ever touched.
+// With --overlay <dir> (a private folder with owner-rules.md, about-me.md, RTK.md and output-styles/*.md) CLAUDE.md is the owner
+// text plus the core block, and the other overlay files are owned files too.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -20,8 +22,22 @@ const BAD_MARKERS = 'core markers must be one start line followed by one end lin
 const BAD_HOOKS = 'settings.json hooks must be an object of arrays, stopped';
 const BAD_MANIFEST = 'manifest is invalid, stopped';
 const RETIRED = ['gentle-ai-explore.md', 'qa-runner-haiku.md'];
-const USAGE = 'usage: node tools/install/install.mjs [--target <dir>] [--plan] [--yes] [--uninstall]';
+const USAGE = 'usage: node tools/install/install.mjs [--target <dir>] [--overlay <dir>] [--plan] [--yes] [--uninstall]';
+const NO_RULES = 'overlay has no owner-rules.md, stopped';
+const isOverlayPath = (rel) => rel === 'about-me.md' || rel === 'RTK.md' || rel.startsWith('output-styles/');
 const KAIZEN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..').replace(/\\/g, '/');
+
+// True when one folder is the other or holds it (links resolved, case-insensitive on Windows).
+const nested = (a, b) => {
+  const norm = (p) => {
+    let r = path.resolve(p);
+    try { r = fs.realpathSync(r); } catch { /* not created yet: the resolved path is enough */ }
+    r = r.replace(/\\/g, '/').replace(/\/$/, '');
+    return process.platform === 'win32' ? r.toLowerCase() : r;
+  };
+  const [x, y] = [norm(a), norm(b)];
+  return x === y || x.startsWith(`${y}/`) || y.startsWith(`${x}/`);
+};
 
 // A planned stop: the message is printed and the exit code is 1.
 class Stop extends Error {}
@@ -75,6 +91,22 @@ function ownedFiles(root) {
     for (const f of walk(`${root}/${dir}`)) m.set(`${to}${f}`, `${root}/${dir}/${f}`);
   }
   return m;
+}
+
+// The overlay files to copy (target-relative path -> source) and the owner text. Stops at any link inside the overlay.
+function readOverlay(dir) {
+  const all = [];
+  const scan = (rel) => {
+    for (const e of fs.readdirSync(path.join(dir, rel), { withFileTypes: true })) {
+      const r = `${rel}${e.name}`;
+      if (e.isSymbolicLink()) throw new Stop(`${r} is a link, stopped`);
+      if (e.isDirectory()) scan(`${r}/`); else all.push(r);
+    }
+  };
+  scan('');
+  if (!all.includes('owner-rules.md')) throw new Stop(NO_RULES);
+  const files = new Map(all.filter((r) => r === 'about-me.md' || r === 'RTK.md' || (r.startsWith('output-styles/') && r.endsWith('.md'))).map((r) => [r, `${dir}/${r}`]));
+  return { rules: fs.readFileSync(`${dir}/owner-rules.md`, 'latin1'), files };
 }
 
 function version(root) {
@@ -152,7 +184,8 @@ function readManifest(t) {
     && isObject(m.files) && Object.values(m.files).every((h) => isString(h) && HEX.test(h))
     && Array.isArray(m.hooks) && m.hooks.every((h) => isObject(h) && isString(h.event) && isString(h.command))
     && Array.isArray(m.backups) && m.backups.every((b) => isObject(b) && isString(b.path) && isString(b.backup))
-    && (m.core === undefined || (isObject(m.core) && typeof m.core.created === 'boolean' && isString(m.core.sep)))
+    && (m.core === undefined || (isObject(m.core) && typeof m.core.created === 'boolean' && isString(m.core.sep) && (m.core.overlay === undefined || typeof m.core.overlay === 'boolean')))
+    && (m.overlay === undefined || isString(m.overlay))
     && (m.settings === undefined || (isObject(m.settings) && typeof m.settings.created === 'boolean'));
   if (!ok) throw new Stop(BAD_MANIFEST);
   return { ...m, core: m.core ?? { created: false, sep: '' }, settings: m.settings ?? { created: false } };
@@ -196,7 +229,7 @@ function stripHooks(settings, entries) {
 }
 
 // ---- install ----
-function planInstall(t, kaizen, stamp, now) {
+function planInstall(t, kaizen, stamp, now, overlay) {
   const { actions, add, abs, shaOf, put, backup, drop } = context(t, stamp);
   const prev = readManifest(t);
   const was = prev?.files ?? {};
@@ -209,16 +242,48 @@ function planInstall(t, kaizen, stamp, now) {
 
   const cfile = abs('CLAUDE.md');
   const hadCore = fs.existsSync(cfile);
-  const c = coreUpdate(hadCore ? fs.readFileSync(cfile, 'latin1') : '', fs.readFileSync(`${kaizen}/CORE.md`, 'latin1'), kaizen);
+  const old = hadCore ? fs.readFileSync(cfile, 'latin1') : '';
+  const coreText = fs.readFileSync(`${kaizen}/CORE.md`, 'latin1');
+  // With an overlay the wanted file is the owner text plus the block; without one it is the file as it is, block refreshed.
+  const c = coreUpdate(overlay ? overlay.rules : old, coreText, kaizen);
   if (c.status === 'invalid') throw new Stop(BAD_MARKERS);
-  if (c.status === 'up to date') add('core up to date');
+  const writeCore = () => { fs.mkdirSync(t, { recursive: true }); fs.writeFileSync(cfile, Buffer.from(c.text, 'latin1')); };
+  if (overlay) {
+    const owned = prev?.core.overlay === true;
+    // Equal text is left alone only when an earlier overlay install owns the file; else it is backed up so uninstall can restore it.
+    if (hadCore && c.text === old && owned) add('core up to date');
+    else {
+      let created = owned ? prev.core.created : !hadCore;
+      if (hadCore) {
+        const dest = backup('CLAUDE.md', false);
+        if (!owned && !backups.some((b) => b.path === 'CLAUDE.md')) {
+          if (!prev) backups.push({ path: 'CLAUDE.md', backup: dest });
+          else {
+            // Switching from a plain install: the owner's text is the file without the Kaizen block, never the raw file.
+            const own = coreStrip(old, prev.core.sep);
+            if (own.status === 'invalid') throw new Stop(BAD_MARKERS);
+            if (own.text !== '' || !prev.core.created) {
+              const keep = `kaizen/backups/${stamp}/owner/CLAUDE.md`;
+              if (fs.existsSync(abs(keep))) throw new Stop(`backup ${keep} already exists, stopped`);
+              add(`backup CLAUDE.md (owner text) -> ${keep}`, () => { fs.mkdirSync(path.dirname(abs(keep)), { recursive: true }); fs.writeFileSync(abs(keep), Buffer.from(own.text, 'latin1')); });
+              backups.push({ path: 'CLAUDE.md', backup: keep });
+            } else created = true;
+          }
+        }
+      }
+      core = { created, sep: c.sep ?? '', overlay: true };
+      add('core from overlay', writeCore);
+    }
+  } else if (c.status === 'up to date') add('core up to date');
   else {
     if (hadCore) backup('CLAUDE.md', false);
-    if (c.status === 'appended') core = { created: !hadCore, sep: c.sep };
-    add(`core ${c.status}`, () => { fs.mkdirSync(t, { recursive: true }); fs.writeFileSync(cfile, Buffer.from(c.text, 'latin1')); });
+    // A plain rerun after an overlay install keeps its record; only the separator follows a re-appended block.
+    if (c.status === 'appended') core = prev?.core.overlay ? { ...prev.core, sep: c.sep } : { created: !hadCore, sep: c.sep };
+    add(`core ${c.status}`, writeCore);
   }
 
   const src = ownedFiles(kaizen);
+  for (const [rel, from] of overlay?.files ?? []) src.set(rel, from);
   const srcLower = new Set([...src.keys()].map((k) => k.toLowerCase()));
   const retiring = RETIRED.map((n) => `agents/${n}`).filter((rel) => shaOf(rel) !== null);
   const keptEdited = new Set();
@@ -240,6 +305,8 @@ function planInstall(t, kaizen, stamp, now) {
   // Files Kaizen no longer ships leave the manifest; the file goes too unless the owner changed it or the retire step took it.
   for (const [rel, h] of Object.entries(was)) {
     if (srcLower.has(rel.toLowerCase()) || retiring.includes(rel)) continue;
+    // Without --overlay the overlay files of an earlier install stay, with their recorded hash.
+    if (!overlay && prev?.overlay && isOverlayPath(rel)) { files[rel] = h; continue; }
     const have = shaOf(rel);
     if (have === h) add(`remove ${rel}`, drop(rel));
     else if (have !== null) { keptEdited.add(rel); add(`keep owner-edited ${rel}`); }
@@ -271,8 +338,9 @@ function planInstall(t, kaizen, stamp, now) {
   }
   const created = settings === null ? lines.length > 0 || (prev?.settings.created ?? false) : prev?.settings.created ?? false;
 
-  const manifest = { version: version(kaizen), installedAt: now.toISOString(), files: Object.fromEntries(Object.entries(files).sort()), hooks, backups, core, settings: { created } };
-  const same = (m) => JSON.stringify([m.version, m.files, m.hooks, m.backups, m.core, m.settings]);
+  const overlayPath = overlay ? overlay.dir : prev?.overlay;
+  const manifest = { version: version(kaizen), installedAt: now.toISOString(), files: Object.fromEntries(Object.entries(files).sort()), hooks, backups, core, settings: { created }, ...(overlayPath ? { overlay: overlayPath } : {}) };
+  const same = (m) => JSON.stringify([m.version, m.files, m.hooks, m.backups, m.core, m.settings, m.overlay]);
   if (!prev || same(prev) !== same(manifest)) {
     const file = abs('kaizen/manifest.json');
     add(`${prev ? 'replace' : 'write'} kaizen/manifest.json`, () => {
@@ -296,7 +364,14 @@ function planUninstall(t, stamp) {
   }
 
   const cfile = abs('CLAUDE.md');
-  if (fs.existsSync(cfile)) {
+  if (m.core.overlay) {
+    // The install wrote the whole file; the recorded backup, if any, is restored below. An edited copy stays in the backups.
+    if (fs.existsSync(cfile)) {
+      backup('CLAUDE.md', false);
+      removed.add('CLAUDE.md');
+      add('core removed', () => fs.rmSync(cfile));
+    }
+  } else if (fs.existsSync(cfile)) {
     const c = coreStrip(fs.readFileSync(cfile, 'latin1'), m.core.sep);
     if (c.status === 'invalid') throw new Stop(BAD_MARKERS);
     if (c.status === 'removed') {
@@ -338,10 +413,13 @@ function parse(argv) {
     if (a === '--target') {
       o.target = argv[++i];
       if (!o.target || o.target.startsWith('--')) return null;
+    } else if (a === '--overlay') {
+      o.overlay = argv[++i];
+      if (!o.overlay || o.overlay.startsWith('--')) return null;
     } else if (a === '--plan' || a === '--yes' || a === '--uninstall') o[a.slice(2)] = true;
     else return null;
   }
-  return o.plan && o.yes ? null : o;
+  return (o.plan && o.yes) || (o.uninstall && o.overlay) ? null : o;
 }
 
 // Returns { code, out: lines for stdout, err }; the clock is a parameter so tests can tell two runs apart.
@@ -350,8 +428,12 @@ export function execute(argv, now = new Date()) {
   const o = parse(argv);
   if (!o) return { code: 2, out, err: USAGE };
   const t = path.resolve(o.target ?? path.join(os.homedir(), '.claude'));
+  const dir = o.overlay && path.resolve(o.overlay).replace(/\\/g, '/');
+  if (dir && !fs.lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return { code: 2, out, err: `${USAGE}\n--overlay ${dir} must be an existing folder, not a link` };
+  if (dir && nested(dir, t)) return { code: 2, out, err: `${USAGE}\n--overlay ${dir} must not be the target, contain it or sit inside it` };
   try {
-    const actions = o.uninstall ? planUninstall(t, stampOf(now)) : planInstall(t, KAIZEN, stampOf(now), now);
+    const overlay = dir ? { ...readOverlay(dir), dir } : undefined;
+    const actions = o.uninstall ? planUninstall(t, stampOf(now)) : planInstall(t, KAIZEN, stampOf(now), now, overlay);
     if (o.plan) return { code: 0, out: actions.map((a) => a.line) };
     if (!o.yes) return { code: 2, out: [...actions.map((a) => a.line), 'rerun with --yes to apply'] };
     for (const a of actions) {

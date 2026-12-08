@@ -1,6 +1,6 @@
 // Read-only validator for the Kaizen skills (step 6a). No dependencies.
 // KAIZEN_ROOT overrides the repo root (default: the parent of this folder; used for mutation tests on a copy).
-// Usage: node checks/check-skills.mjs [folder ...]   (no argument = all 25 folders)
+// Usage: node checks/check-skills.mjs [folder ...]   (no argument = all 26 folders)
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -27,9 +27,16 @@ const ALL = [
   "verification-before-completion", "systematic-debugging", "simplify", "work-unit-commits", "chained-pr",
   "writing-for-agents", "skill-creator", "skill-improver", "skill-registry", "cognitive-doc-design", "go-testing",
   "discovery", "tdd", "docs",
-  "plan-feature", "executing-plans", "backend-check", "frontend-check", "judgment-day",
+  "plan-feature", "executing-plans", "backend-check", "frontend-check", "judgment-day", "ponytail",
 ];
-const folders = process.argv.length > 2 ? process.argv.slice(2) : ALL;
+// Skills whose catalog row says the Source is vendored: their folder must carry the vendored markers.
+const catalogFile = path.join(ROOT, "catalog", "skills.md");
+const CATALOG_VENDORED = fs.existsSync(catalogFile)
+  ? fs.readFileSync(catalogFile, "utf8").split(/\r?\n/).filter((l) => l.startsWith("|"))
+    .map((l) => l.replace(/^\|\s*/, "").replace(/\s*\|$/, "").split(/\s\|\s/).map((c) => c.trim()))
+    .filter((c) => c.length > 1 && /vendored/i.test(c[1])).map((c) => c[0].replace(/`/g, ""))
+  : [];
+const folders = process.argv.length > 2 ? process.argv.slice(2) : [...new Set([...ALL, ...CATALOG_VENDORED])];
 
 let failed = false;
 const failedFolders = new Set();
@@ -248,6 +255,14 @@ for (const folder of folders) {
     report(folder, fm.name === folder, "frontmatter name equals folder", `name=${JSON.stringify(fm.name)}`);
     const d = fm.description || "";
     report(folder, d.length > 0 && d.length <= 1024, "description non-empty and <= 1024 chars", `${d.length} chars`);
+  }
+  // A vendored skill is a third-party copy: its frontmatter names the license and source, and its folder keeps the license text and a notice.
+  // The catalog row counts too, so removing every marker from the folder cannot turn the check off.
+  if (fm?.vendored !== undefined || CATALOG_VENDORED.includes(folder)) {
+    const licensed = fs.existsSync(path.join(dir, "LICENSE")) && fs.readFileSync(path.join(dir, "LICENSE"), "utf8").trim() !== "";
+    const missing = ["vendored", "license", "source"].filter((k) => !fm?.[k])
+      .concat(licensed ? [] : ["LICENSE"], fs.existsSync(path.join(dir, "NOTICE.md")) ? [] : ["NOTICE.md"]);
+    report(folder, missing.length === 0, "vendored skill carries vendored, license, source, LICENSE and NOTICE.md", missing.length ? "missing " + missing.join(", ") : fm.vendored);
   }
   const yp = yamlProblems(skillText);
   report(folder, yp.length === 0, "frontmatter is valid strict YAML", yp.slice(0, 3).join("; "));

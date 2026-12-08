@@ -1,6 +1,6 @@
 # Kaizen
 
-Kaizen is a working method for Claude Code: an always-on core (`CORE.md`), method docs loaded on demand (`method/`), skills, hooks and small tools. It installs nothing by itself: you copy the parts you want into your Claude Code configuration with the commands below.
+Kaizen is a working method for Claude Code: an always-on core (`CORE.md`), method docs loaded on demand (`method/`), skills, hooks and small tools. You install it with the installer in `tools/install`, or by copying the parts you want with the manual commands below.
 
 The repository has no LICENSE file yet (the license decision is pending).
 
@@ -9,9 +9,9 @@ The repository has no LICENSE file yet (the license decision is pending).
 | --- | --- |
 | `CORE.md` | The always-on core. The last table says which method doc to read for what. |
 | `method/` | Method detail, read on demand. |
-| `skills/` | Skills, one folder each with a `SKILL.md`. |
+| `skills/` | Skills, one folder each with a `SKILL.md`. `ponytail` is a vendored MIT copy (see its `NOTICE.md`). |
 | `hooks/` | Claude Code hooks (memory check, watchdog auto-start, task-close check). See `hooks/README.md`. |
-| `tools/` | Helper tools the hooks use (memcheck, watchdog). |
+| `tools/` | Helper tools: memcheck, watchdog, codex-audit, memory-fallback, and the installer (`tools/install`). |
 | `catalog/` | What is kept, replaced or excluded from the setup, and why. |
 | `templates/`, `evidence/`, `lessons/` | Templates, usage evidence and improvement-loop lessons. |
 | `checks/` | `node` scripts that validate the repository. |
@@ -29,6 +29,19 @@ node tools/install/install.mjs --plan    # print the actions, write nothing
 node tools/install/install.mjs --yes     # apply, then run the doctor
 node tools/install/install.mjs --uninstall --yes
 ```
+
+For the owner layer add `--overlay <private overlay dir>`: a private folder with `owner-rules.md` (required), `about-me.md`, `RTK.md` and `output-styles/`. `CLAUDE.md` becomes your owner text plus the core block and the other files are copied next to it, all under the same backup and uninstall rules. The overlay content lives in your own folder and never in Kaizen. The manual blocks below do not handle an overlay.
+
+## Adapters
+Every adapter is optional. Kaizen works without it, using the fallback below; the doctor reports a missing one as `MISSING` with its fallback, never as an error.
+
+| Adapter | Fallback when absent |
+| --- | --- |
+| Engram (memory MCP server) | `tools/memory-fallback`: file-based memory with the same project and topic keys |
+| Codex (second audit) | the `validator` agent runs the second audit |
+| rtk, context7, chrome-qa | none needed; command output is not condensed, library docs come from the web research agent, browser QA is skipped |
+| ponytail plugin | the vendored skill `skills/ponytail`, installed with the other skills; either source is enough |
+| skill-router | none needed; Claude Code matches skills by their description |
 
 The numbered blocks below are the manual fallback, for when you cannot run the installer.
 
@@ -77,7 +90,7 @@ save(next); console.log("core refreshed");' "$KAIZEN_ROOT" "$C" "$STAMP"
 A project-level `CLAUDE.md` may instead import the core with a line `@<path>/CORE.md`. When that path is outside the project folder, Claude Code loads it only after you approve it once in an interactive session in that project; headless `claude -p` runs skip it until then.
 
 ### 2. Skills
-Each Kaizen skill folder is copied into `$TARGET/skills`. A skill folder of yours with the same name and different content is first moved into `$TARGET/skills.bak-$STAMP`.
+Each Kaizen skill folder (including the vendored `ponytail`) is copied into `$TARGET/skills`. A skill folder of yours with the same name and different content is first moved into `$TARGET/skills.bak-$STAMP`.
 
 ```bash
 mkdir -p "$TARGET/skills" && for s in "$KAIZEN_ROOT"/skills/*/; do
@@ -140,7 +153,7 @@ Each Kaizen agent in `agents/` is copied into `$TARGET/agents`. An agent file of
 Start a new Claude Code session. After changing hooks, restart the session.
 
 ### 6. Doctor
-Run the doctor at the end of the install. It only reads, never writes: core block current, skills and agents equal to Kaizen, the three hooks in `settings.json`, the tools present, and the adapters (Engram, Codex, rtk, skill-router, the context7 and chrome-qa MCP servers, ponytail) with the fallback that applies to each one that is missing.
+Run the doctor at the end of the install. It only reads, never writes: core block current, skills and agents equal to Kaizen, the three hooks in `settings.json`, the tools present, and the adapters (Engram, Codex, rtk, skill-router, the context7 and chrome-qa MCP servers, ponytail) with the fallback that applies to each one that is missing. For ponytail it also says which source is active: the plugin, the vendored skill, or both.
 
 ```bash
 node "$KAIZEN_ROOT/checks/doctor.mjs"                     # user scope; for project scope add --home "<project>"
@@ -152,7 +165,7 @@ One line per item: `OK`, `BROKEN` (fix it by running that install step again), `
 Documented, not walked through. The desktop app's Claude Code sessions read the same `~/.claude` folder: run the CLI steps with user scope, then start a new session in the app. Project scope works the same when the app session opens that project folder.
 
 ## macOS
-Pending. The steps should be the same with the macOS paths, but they have not been walked through yet.
+Not walked through on macOS yet. The steps should be the same with the macOS paths, but treat them as untested.
 
 ## Verify
 The checks scan for private names listed in `checks/private-terms.local.txt` (one name per line). That file is kept out of git, so a fresh clone does not have it: create it, or set `KAIZEN_ALLOW_NO_PRIVATE_TERMS=1` to run only the generic scans.
@@ -166,6 +179,7 @@ node --test checks/install-core.test.mjs
 node --test checks/install-agents.test.mjs
 node --test tools/memory-fallback/memory-fallback.test.mjs
 node --test checks/doctor.test.mjs
+node --test checks/check-skills.test.mjs
 node --test tools/install/install.test.mjs
 ```
 

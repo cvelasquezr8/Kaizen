@@ -49,6 +49,13 @@ function profile(kaizen = REPO) {
   return { home, claude, kaizen, bin: tmp() };
 }
 
+// A profile whose Kaizen clone has no vendored ponytail skill, so the ponytail adapter has no skill source.
+function profileWithoutPonytail() {
+  const k = kaizenCopy();
+  fs.rmSync(`${k}/skills/ponytail`, { recursive: true });
+  return profile(k);
+}
+
 function run(p, extra = [], { pathDir = p.bin } = {}) {
   const env = { ...process.env };
   delete env.PATH; delete env.Path;
@@ -102,29 +109,50 @@ test('a healthy profile with every adapter present reports no MISSING', () => {
   const r = run(p);
   assert.equal(r.code, 0, r.out + r.err);
   for (const item of ['engram', 'codex', 'rtk', 'skill-router', 'context7', 'chrome-qa', 'ponytail', 'pi']) assert.match(line(r, item) ?? '', /^OK /, `${item}: ${r.out}`);
+  assert.match(line(r, 'ponytail') ?? '', /plugin enabled.*vendored skill installed/);
   assert.ok(!r.lines.some((l) => l.startsWith('MISSING')), r.out);
 });
 
 test('missing adapters print MISSING with the fallback that applies and still exit 0', () => {
-  const p = profile();
+  const p = profileWithoutPonytail();
   const r = run(p);
   assert.equal(r.code, 0, r.out + r.err);
   assert.match(line(r, 'engram') ?? '', /^MISSING engram: .*tools\/memory-fallback/);
   assert.match(line(r, 'codex') ?? '', /^MISSING codex: .*validator/);
   assert.match(line(r, 'rtk') ?? '', /^MISSING rtk: .*none needed/);
-  assert.match(line(r, 'skill-router') ?? '', /^MISSING skill-router: .*catalog/);
+  assert.match(line(r, 'skill-router') ?? '', /^MISSING skill-router: optional adapter.*by their description/);
   assert.match(line(r, 'context7') ?? '', /^MISSING context7: .*optional/);
   assert.match(line(r, 'chrome-qa') ?? '', /^MISSING chrome-qa: .*optional/);
   assert.match(line(r, 'ponytail') ?? '', /^MISSING ponytail: .*smallest-change/);
   assert.match(line(r, 'pi') ?? '', /^MISSING pi: .*optional/);
 });
 
-test('ponytail counts only when the plugin is enabled', () => {
-  const p = profile();
+test('ponytail counts the plugin only when it is enabled', () => {
+  const p = profileWithoutPonytail();
   const s = healthyHooks(p);
   s.enabledPlugins = { 'ponytail@ponytail': false };
   saveSettings(p, s);
   assert.match(line(run(p), 'ponytail') ?? '', /^MISSING ponytail:/);
+  s.enabledPlugins = { 'ponytail@ponytail': true };
+  saveSettings(p, s);
+  assert.match(line(run(p), 'ponytail') ?? '', /^OK ponytail: plugin enabled$/);
+});
+
+test('ponytail reports the vendored skill as its source, alone or with the plugin', () => {
+  const p = profile();
+  assert.match(line(run(p), 'ponytail') ?? '', /^OK ponytail: vendored skill installed$/);
+  // The skill folder alone, without its SKILL.md, is not a source.
+  const q = profile();
+  fs.rmSync(`${q.claude}/skills/ponytail/SKILL.md`);
+  assert.match(line(run(q), 'ponytail') ?? '', /^MISSING ponytail:/);
+});
+
+test('ponytail is OK from the vendored skill even when settings.json cannot be read', () => {
+  const p = profile();
+  w(`${p.claude}/settings.json`, '{ not json');
+  const r = run(p);
+  assert.match(line(r, 'ponytail') ?? '', /^OK ponytail: vendored skill installed$/);
+  assert.match(line(r, 'hooks') ?? '', /^UNKNOWN hooks:/);
 });
 
 test('a stale core block is BROKEN and exits 1', () => {
@@ -240,7 +268,7 @@ test('a missing settings.json is BROKEN for hooks', () => {
 });
 
 test('an invalid settings.json is UNKNOWN and exits 3 when nothing else is broken', () => {
-  const p = profile();
+  const p = profileWithoutPonytail();
   w(`${p.claude}/settings.json`, '{ not json');
   const r = run(p);
   assert.equal(r.code, 3, r.out);

@@ -231,10 +231,13 @@ for (const [item, fallback] of [
 }
 adapter('codex', () => resolveBin('codex'), 'fallback: the validator agent runs the second audit');
 adapter('rtk', () => resolveBin('rtk'), 'fallback: none needed, command output is just not condensed');
-adapter('skill-router', () => isFile(path.join(claude, 'skill-router', 'router.mjs')), 'fallback: the catalog plus the skill descriptions');
+adapter('skill-router', () => isFile(path.join(claude, 'skill-router', 'router.mjs')), 'optional adapter; without it Claude Code matches skills by their description');
+// Two sources, either is enough: the plugin (enabled in settings.json) and the vendored skill (installed with the Kaizen skills).
 check('ponytail', () => {
-  if (settings.error) return ['UNKNOWN', `cannot read settings.json: ${settings.error}`];
-  return settings.data?.enabledPlugins?.['ponytail@ponytail'] === true ? ['OK', 'plugin enabled'] : ['MISSING', "fallback: the core's smallest-change rule"];
+  const vendored = isFile(path.join(claude, 'skills', 'ponytail', 'SKILL.md'));
+  if (settings.error && !vendored) return ['UNKNOWN', `cannot read settings.json: ${settings.error}`];
+  const found = [settings.data?.enabledPlugins?.['ponytail@ponytail'] === true && 'plugin enabled', vendored && 'vendored skill installed'].filter(Boolean);
+  return found.length ? ['OK', found.join(', ')] : ['MISSING', "fallback: the core's smallest-change rule"];
 });
 
 // ~/.pi is another agent's profile: Kaizen only reads it. The install manifest must not own any path under it.

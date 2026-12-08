@@ -759,3 +759,306 @@ test('the doctor is skipped when the target is not a .claude folder', () => {
   assert.match(r.out, /^doctor skipped: target is not a \.claude folder$/m);
   assert.doesNotMatch(r.out, /^OK core: /m);
 });
+
+// ---- overlay ----
+const OWNER = 'owner rules line\r\nsecond line\r\n';
+// A fake private overlay folder: never a real one.
+function overlay(extra = {}) {
+  const dir = tmp();
+  const files = { 'owner-rules.md': OWNER, 'about-me.md': 'about me\r\n', 'RTK.md': 'rtk\r\n', 'output-styles/terse.md': 'terse style\r\n', 'output-styles/deep/more.md': 'more style\r\n', ...extra };
+  for (const [rel, text] of Object.entries(files)) if (text !== null) write(`${dir}/${rel}`, text);
+  return dir;
+}
+const OVERLAY_FILES = ['about-me.md', 'RTK.md', 'output-styles/terse.md', 'output-styles/deep/more.md'];
+const coreOf = (root) => fs.readFileSync(`${root}/CORE.md`, 'latin1');
+const withOverlay = (target, dir) => ['--target', target, '--overlay', dir, '--yes'];
+
+test('[overlay] a fresh install writes CLAUDE.md as the owner text plus the core block, and copies the overlay files', async () => {
+  const root = fakeRoot();
+  const { target } = profile();
+  const dir = overlay();
+  const r = await step(root, withOverlay(target, dir), 0);
+  assert.equal(r.code, 0, r.out + r.err);
+  const want = coreUpdate(OWNER, coreOf(root), root);
+  assert.equal(want.status, 'appended');
+  assert.deepEqual(fs.readFileSync(`${target}/CLAUDE.md`), Buffer.from(want.text, 'latin1'));
+  assert.ok(read(`${target}/CLAUDE.md`).startsWith(`${OWNER}\r\n${S}\r\n`));
+  for (const rel of OVERLAY_FILES) assert.deepEqual(fs.readFileSync(`${target}/${rel}`), fs.readFileSync(`${dir}/${rel}`), rel);
+  const m = manifestOf(target);
+  assert.deepEqual(m.core, { created: true, sep: want.sep, overlay: true });
+  assert.equal(m.overlay, path.resolve(dir).replace(/\\/g, '/'));
+  for (const rel of OVERLAY_FILES) assert.equal(m.files[rel], sha(fs.readFileSync(`${dir}/${rel}`)), rel);
+  assert.ok(!('owner-rules.md' in m.files));
+  assert.ok(!fs.existsSync(`${target}/owner-rules.md`));
+  assert.deepEqual(m.backups, []);
+});
+
+test('[overlay] an owner-rules.md that already has the marker lines gets its block refreshed in place', async () => {
+  const root = fakeRoot();
+  const { target } = profile();
+  const dir = overlay({ 'owner-rules.md': `top\r\n${S}\r\nold\r\n${E}\r\nbottom\r\n` });
+  assert.equal((await step(root, withOverlay(target, dir), 0)).code, 0);
+  const claude = read(`${target}/CLAUDE.md`);
+  assert.ok(claude.startsWith(`top\r\n${S}\r\n`) && claude.includes(`KAIZEN_ROOT=${root}\r\n`));
+  assert.ok(claude.endsWith(`${E}\r\nbottom\r\n`));
+  assert.equal(claude.split(S).length, 2);
+});
+
+test('[overlay] bad marker lines in owner-rules.md stop with exit 1 and write nothing', () => {
+  const root = fakeRoot();
+  const { home, target } = profile();
+  const dir = overlay({ 'owner-rules.md': `${S}\r\nno end\r\n` });
+  const r = cli(root, withOverlay(target, dir));
+  assert.equal(r.code, 1);
+  assert.match(r.out, new RegExp(BAD));
+  assert.deepEqual(snap(home), {});
+});
+
+test('[overlay] a rerun with the same overlay makes no write at all', async () => {
+  const root = fakeRoot();
+  const { home, target } = profile();
+  const dir = overlay();
+  write(`${target}/CLAUDE.md`, 'pre-existing\r\n');
+  assert.equal((await step(root, withOverlay(target, dir), 0)).code, 0);
+  const before = snap(home, true);
+  const r = await step(root, withOverlay(target, dir), 5);
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.match(r.out, /^core up to date$/m);
+  assert.doesNotMatch(r.out, /^(write|replace|backup|remove) /m);
+  assert.deepEqual(snap(home, true), before);
+});
+
+test('[overlay] an existing CLAUDE.md is backed up, and uninstall puts it back byte for byte and removes the overlay files', async () => {
+  const root = fakeRoot();
+  const { home, target } = profile();
+  const original = Buffer.from('caf\xe9 mine\nno trailing newline', 'latin1');
+  fs.mkdirSync(target, { recursive: true });
+  fs.writeFileSync(`${target}/CLAUDE.md`, original);
+  write(`${target}/about-me.md`, 'my own about me\r\n');
+  const pre = snap(home);
+  const dir = overlay();
+
+  const r = await step(root, withOverlay(target, dir), 0);
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.match(r.out, new RegExp(`^backup CLAUDE\\.md -> kaizen/backups/${stamp(0)}/CLAUDE\\.md$`, 'm'));
+  assert.deepEqual(fs.readFileSync(`${target}/kaizen/backups/${stamp(0)}/CLAUDE.md`), original);
+  assert.deepEqual(manifestOf(target).core, { created: false, sep: '\r\n', overlay: true });
+  assert.ok(manifestOf(target).backups.some((b) => b.path === 'CLAUDE.md' && b.backup === `kaizen/backups/${stamp(0)}/CLAUDE.md`));
+  assert.ok(manifestOf(target).backups.some((b) => b.path === 'about-me.md'));
+
+  // A later overlay change is another backup of the owned CLAUDE.md, but the first record stays the owner's original.
+  write(`${dir}/owner-rules.md`, 'changed rules\r\n');
+  assert.equal((await step(root, withOverlay(target, dir), 3)).code, 0);
+  assert.ok(read(`${target}/CLAUDE.md`).startsWith('changed rules\r\n'));
+  assert.equal(manifestOf(target).backups.filter((b) => b.path === 'CLAUDE.md').length, 1);
+
+  const u = await step(root, ['--target', target, '--uninstall', '--yes'], 5);
+  assert.equal(u.code, 0, u.out + u.err);
+  assert.deepEqual(fs.readFileSync(`${target}/CLAUDE.md`), original);
+  for (const rel of OVERLAY_FILES.slice(1)) assert.ok(!fs.existsSync(`${target}/${rel}`), rel);
+  assert.equal(read(`${target}/about-me.md`), 'my own about me\r\n');
+  assert.ok(!fs.existsSync(`${target}/output-styles`));
+  assert.deepEqual(without(snap(home), '.claude/kaizen'), pre);
+});
+
+test('[overlay] uninstall deletes a CLAUDE.md the install created, and keeps an edited copy in the backups', async () => {
+  const root = fakeRoot();
+  const { target } = profile();
+  assert.equal((await step(root, withOverlay(target, overlay()), 0)).code, 0);
+  write(`${target}/CLAUDE.md`, `${read(`${target}/CLAUDE.md`)}added by the owner\r\n`);
+  const u = await step(root, ['--target', target, '--uninstall', '--yes'], 5);
+  assert.equal(u.code, 0, u.out + u.err);
+  assert.ok(!fs.existsSync(`${target}/CLAUDE.md`));
+  assert.ok(read(`${target}/kaizen/backups/${stamp(5)}/CLAUDE.md`).endsWith('added by the owner\r\n'));
+});
+
+test('[overlay] a rerun without --overlay refreshes only the core block and leaves the overlay files and their records', async () => {
+  const root = fakeRoot();
+  const { home, target } = profile();
+  const dir = overlay();
+  assert.equal((await step(root, withOverlay(target, dir), 0)).code, 0);
+  const abs = manifestOf(target).overlay;
+
+  const same = await step(root, yes(target), 3);
+  assert.equal(same.code, 0, same.out + same.err);
+  assert.match(same.out, /^core up to date$/m);
+  const before = snap(home, true);
+  assert.doesNotMatch(same.out, /^(write|replace|backup|remove) /m);
+  assert.deepEqual(snap(home, true), before);
+
+  write(`${root}/CORE.md`, `${read(`${root}/CORE.md`)}extra core line\r\n`);
+  const r = await step(root, yes(target), 6);
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.match(r.out, /^core refreshed$/m);
+  assert.doesNotMatch(r.out, /^remove /m);
+  const claude = read(`${target}/CLAUDE.md`);
+  assert.ok(claude.startsWith(`${OWNER}\r\n${S}`) && claude.includes('extra core line'));
+  for (const rel of OVERLAY_FILES) assert.ok(fs.existsSync(`${target}/${rel}`) && rel in manifestOf(target).files, rel);
+  assert.equal(manifestOf(target).overlay, abs);
+  assert.deepEqual(manifestOf(target).core, { created: true, sep: coreUpdate(OWNER, coreOf(root), root).sep, overlay: true });
+
+  // The uninstall still removes the whole file and the overlay files.
+  assert.equal((await step(root, ['--target', target, '--uninstall', '--yes'], 9)).code, 0);
+  assert.ok(!fs.existsSync(`${target}/CLAUDE.md`) && !fs.existsSync(`${target}/about-me.md`));
+});
+
+test('[overlay] a later run with an overlay that lost a file removes it when unchanged', async () => {
+  const root = fakeRoot();
+  const { target } = profile();
+  const dir = overlay();
+  assert.equal((await step(root, withOverlay(target, dir), 0)).code, 0);
+  fs.rmSync(`${dir}/RTK.md`);
+  const r = await step(root, withOverlay(target, dir), 3);
+  assert.match(r.out, /^remove RTK\.md$/m);
+  assert.ok(!fs.existsSync(`${target}/RTK.md`) && fs.existsSync(`${target}/about-me.md`));
+});
+
+test('[overlay] only the files that exist are copied, and only .md files under output-styles', async () => {
+  const root = fakeRoot();
+  const { target } = profile();
+  const dir = overlay({ 'about-me.md': null, 'RTK.md': null, 'output-styles/deep/more.md': null, 'output-styles/notes.txt': 'not a style\r\n' });
+  const r = await step(root, withOverlay(target, dir), 0);
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.ok(!fs.existsSync(`${target}/about-me.md`) && !fs.existsSync(`${target}/RTK.md`) && !fs.existsSync(`${target}/output-styles/notes.txt`));
+  assert.equal(read(`${target}/output-styles/terse.md`), 'terse style\r\n');
+});
+
+test('[overlay] an overlay without owner-rules.md stops with exit 1 and writes nothing', () => {
+  const root = fakeRoot();
+  const { home, target } = profile();
+  const dir = overlay({ 'owner-rules.md': null });
+  for (const mode of ['--yes', '--plan']) {
+    const r = cli(root, ['--target', target, '--overlay', dir, mode]);
+    assert.equal(r.code, 1, mode);
+    assert.match(r.out, /^overlay has no owner-rules\.md, stopped$/m);
+  }
+  assert.deepEqual(snap(home), {});
+});
+
+test('[overlay] --overlay with an empty value, a missing folder or a link is a usage error', () => {
+  const root = fakeRoot();
+  const { home, target } = profile();
+  const dir = overlay();
+  const link = `${tmp()}/link`;
+  let linked = true;
+  try { fs.symlinkSync(dir, link, 'junction'); } catch { linked = false; }
+  const cases = [['--overlay'], ['--overlay', ''], ['--overlay', '--yes'], ['--overlay', `${dir}/nope`], ['--overlay', `${dir}/owner-rules.md`], ['--uninstall', '--overlay', dir]];
+  if (linked) cases.push(['--overlay', link]);
+  for (const extra of cases) {
+    const r = cli(root, ['--target', target, '--yes', ...extra]);
+    assert.equal(r.code, 2, extra.join(' '));
+    assert.match(r.err, /^usage: node tools\/install\/install\.mjs/);
+  }
+  assert.deepEqual(snap(home), {});
+});
+
+test('[overlay] a link inside the overlay stops with exit 1 and writes nothing', () => {
+  const root = fakeRoot();
+  const { home, target } = profile();
+  const dir = overlay();
+  const outside = tmp();
+  write(`${outside}/x.md`, 'x\r\n');
+  fs.symlinkSync(outside, `${dir}/output-styles/linked`, 'junction');
+  const r = cli(root, withOverlay(target, dir));
+  assert.equal(r.code, 1);
+  assert.match(r.out, /output-styles\/linked is a link, stopped/);
+  assert.deepEqual(snap(home), {});
+});
+
+test('[overlay] a manifest with a wrong overlay or core.overlay type stops with exit 1', () => {
+  const root = fakeRoot();
+  for (const patch of [{ overlay: 5 }, { core: { created: true, sep: '', overlay: 'yes' } }]) {
+    const { target } = profile();
+    assert.equal(cli(root, yes(target)).code, 0);
+    write(`${target}/kaizen/manifest.json`, `${JSON.stringify({ ...manifestOf(target), ...patch }, null, 2)}\n`);
+    const r = cli(root, yes(target));
+    assert.equal(r.code, 1);
+    assert.match(r.out, /^manifest is invalid, stopped$/m);
+  }
+});
+
+// ---- overlay correction batch ----
+const uninstallYes = (target) => ['--target', target, '--uninstall', '--yes'];
+
+test('[overlay F1] plain install, then overlay install, then uninstall gives back the owner text exactly', async () => {
+  const root = fakeRoot();
+  const { target } = profile();
+  write(`${target}/CLAUDE.md`, 'mine\r\n');
+  assert.equal((await step(root, yes(target), 0)).code, 0);
+  const r = await step(root, withOverlay(target, overlay()), 3);
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.deepEqual(manifestOf(target).core.created, false);
+  assert.equal((await step(root, uninstallYes(target), 5)).code, 0);
+  assert.equal(read(`${target}/CLAUDE.md`), 'mine\r\n');
+});
+
+test('[overlay F2] text the owner added to a Kaizen-created CLAUDE.md survives plain, overlay and uninstall without markers', async () => {
+  const root = fakeRoot();
+  const { target } = profile();
+  assert.equal((await step(root, yes(target), 0)).code, 0);
+  write(`${target}/CLAUDE.md`, `MY NOTES\r\n${read(`${target}/CLAUDE.md`)}`);
+  assert.equal((await step(root, withOverlay(target, overlay()), 3)).code, 0);
+  assert.equal((await step(root, uninstallYes(target), 5)).code, 0);
+  const back = read(`${target}/CLAUDE.md`);
+  assert.ok(back.startsWith('MY NOTES\r\n'));
+  assert.ok(!back.includes('kaizen-core'), back);
+});
+
+test('[overlay F2] a CLAUDE.md that plain created and nobody touched is deleted after overlay and uninstall', async () => {
+  const root = fakeRoot();
+  const { target } = profile();
+  assert.equal((await step(root, yes(target), 0)).code, 0);
+  assert.equal((await step(root, withOverlay(target, overlay()), 3)).code, 0);
+  assert.deepEqual(manifestOf(target).core.created, true);
+  assert.ok(!manifestOf(target).backups.some((b) => b.path === 'CLAUDE.md'));
+  assert.equal((await step(root, uninstallYes(target), 5)).code, 0);
+  assert.ok(!fs.existsSync(`${target}/CLAUDE.md`));
+});
+
+test('[overlay F3] a plain rerun keeps the overlay record when the owner deleted the core block', async () => {
+  const root = fakeRoot();
+  const { target } = profile();
+  write(`${target}/CLAUDE.md`, 'ORIGINAL\r\n');
+  assert.equal((await step(root, withOverlay(target, overlay()), 0)).code, 0);
+  const text = read(`${target}/CLAUDE.md`);
+  write(`${target}/CLAUDE.md`, text.slice(0, text.indexOf(S)));
+  assert.equal((await step(root, yes(target), 3)).code, 0);
+  assert.equal(manifestOf(target).core.overlay, true);
+  assert.equal(manifestOf(target).core.created, false);
+  assert.equal((await step(root, uninstallYes(target), 5)).code, 0);
+  assert.equal(read(`${target}/CLAUDE.md`), 'ORIGINAL\r\n');
+});
+
+test('[overlay F3] a plain rerun keeps the overlay record when the owner deleted CLAUDE.md', async () => {
+  const root = fakeRoot();
+  const { target } = profile();
+  write(`${target}/CLAUDE.md`, 'ORIGINAL\r\n');
+  assert.equal((await step(root, withOverlay(target, overlay()), 0)).code, 0);
+  fs.rmSync(`${target}/CLAUDE.md`);
+  assert.equal((await step(root, yes(target), 3)).code, 0);
+  assert.equal(manifestOf(target).core.overlay, true);
+  assert.equal(manifestOf(target).core.created, false);
+  assert.equal((await step(root, uninstallYes(target), 5)).code, 0);
+  assert.equal(read(`${target}/CLAUDE.md`), 'ORIGINAL\r\n');
+});
+
+test('[overlay F4] an overlay equal to, containing or inside the target is a usage error with no write', () => {
+  const root = fakeRoot();
+  const equal = tmp();
+  write(`${equal}/owner-rules.md`, OWNER);
+  const outer = tmp();
+  write(`${outer}/owner-rules.md`, OWNER);
+  const inner = tmp();
+  write(`${inner}/ov/owner-rules.md`, OWNER);
+  const cases = [[equal, equal], [outer, `${outer}/sub/.claude`], [`${inner}/ov`, inner]];
+  if (process.platform === 'win32') cases.push([equal, equal.toUpperCase()]);
+  for (const [dir, target] of cases) {
+    const before = [snap(equal), snap(outer), snap(inner)];
+    for (const mode of ['--yes', '--plan']) {
+      const r = cli(root, ['--target', target, '--overlay', dir, mode]);
+      assert.equal(r.code, 2, `${dir} ${target} ${mode}`);
+      assert.match(r.err, /^usage: node tools\/install\/install\.mjs/);
+    }
+    assert.deepEqual([snap(equal), snap(outer), snap(inner)], before);
+  }
+});

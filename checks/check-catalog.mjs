@@ -25,7 +25,7 @@ const report = (ok, msg) => {
 const mk = (decision, names) => Object.fromEntries(names.split(/\s+/).filter(Boolean).map((n) => [n, decision]));
 const DECISIONS = {
   skills: {
-    ...mk("own", "grilling writing-plans executing-plans plan-feature table-tasks table-audit handoff requesting-code-review verification-before-completion systematic-debugging simplify work-unit-commits chained-pr judgment-day writing-for-agents skill-creator skill-improver skill-registry cognitive-doc-design backend-check frontend-check go-testing"),
+    ...mk("own", "ponytail grilling writing-plans executing-plans plan-feature table-tasks table-audit handoff requesting-code-review verification-before-completion systematic-debugging simplify work-unit-commits chained-pr judgment-day writing-for-agents skill-creator skill-improver skill-registry cognitive-doc-design backend-check frontend-check go-testing"),
     ...mk("exclude", "grill-me finishing-a-development-branch security-audit using-git-worktrees web-design-reviewer learned"),
     ...mk("own-new", "tdd discovery docs"),
     ...mk("replace", "test-driven-development brainstorming"),
@@ -60,7 +60,7 @@ const DECISIONS = {
     "task-close check": "own-new",
     "watchdog auto-start": "own-new",
   },
-  tools: { ...mk("keep", "memcheck watchdog item-context"), ...mk("own", "finding-verifier codex-audit"), "db read-only helper": "keep" },
+  tools: { ...mk("keep", "memcheck watchdog item-context"), ...mk("own", "finding-verifier codex-audit memory-fallback doctor install"), "db read-only helper": "keep" },
 };
 
 // Parse the first contiguous table of a file: cells split on " | " after trimming outer pipes.
@@ -176,9 +176,14 @@ else {
       const pj = path.join(skillsDir, d, ".claude-plugin", "plugin.json");
       if (fs.existsSync(pj)) { try { if (JSON.parse(read(pj)).repository) third.add(d); } catch {} }
   }
+  // Only the skill folder can say a copy is vendored; catalog text alone is not enough.
+  const vendoredSkill = (name) => {
+    const file = path.join(dir, "..", "skills", name, "SKILL.md");
+    return fs.existsSync(file) && /^vendored:/m.test(/^---\r?\n([\s\S]*?)\r?\n---/.exec(read(file))?.[1] ?? "");
+  };
   const ownBad = [];
   for (const f of files) for (const r of table[f]) {
-    if (!/^own\b/.test(r[1])) continue;
+    if (!/^own\b/.test(r[1]) || (f === "skills" && vendoredSkill(first(r)))) continue; // a vendored copy names its upstream on purpose
     const base = first(r).split("@")[0];
     if (third.has(base)) ownBad.push(`${f}:${first(r)} is third-party`);
     else if (/https:\/\/github\.com/.test(r[1])) ownBad.push(`${f}:${first(r)} own source holds a GitHub link`);
