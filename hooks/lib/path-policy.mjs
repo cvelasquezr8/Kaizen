@@ -1,0 +1,71 @@
+// Path normalizer and sensitive-path policy for the guard hooks.
+//
+//   normalizePath(path, opts)  -> one canonical form: forward slashes, lowercase drive letter, UNC kept
+//                                 (`//server/share/x`), quotes stripped, `~` `$HOME` `${HOME}` `%USERPROFILE%`
+//                                 `$env:USERPROFILE` expanded, MSYS and Cygwin drive prefixes turned into a drive
+//                                 letter (win32 only), relative paths resolved against cwd, `.` and `..` resolved.
+//   isInside(path, root, opts) -> true when path equals root or lies under it (root + '/' prefix, never a sibling that
+//                                 shares the text prefix). Case-insensitive on win32 and darwin.
+//   sensitiveKind(path, opts)  -> 'env-file' | 'ssh' | 'secrets-folder' | 'credentials' | 'private-key' | null
+//   opts = { cwd, home, platform, real }  (defaults: process.cwd(), os.homedir(), process.platform, true)
+//
+// With real (the default) every existing part of the path is resolved on disk one segment at a time, so a link or a
+// junction is followed and `..` after a link goes to the link target's parent, the way the file system does it. The
+// part that does not exist yet stays as written. A UNC path is never resolved on disk (no network access).
+import fs from 'node:fs';
+import os from 'node:os';
+
+const ROOT = /^(?:\/\/[^/]+(?:\/[^/]+)?|[a-z]:\/|\/)/; // UNC share, drive, or posix root (UNC root has no trailing slash)
+const HOME = /^(?:~|%(?:userprofile|home)%|\$home|\$\{home\}|\$env:(?:userprofile|home))(?=[\\/]|$)/i;
+const joinPath = (a, b) => (a.endsWith('/') ? a + b : `${a}/${b}`);
+const clean = (p) => p.replace(/\\/g, '/').replace(/^[A-Za-z]:/, (d) => d.toLowerCase());
+
+function resolvePath(p, real) {
+  let cur = ROOT.exec(p)[0];
+  let onDisk = real && !cur.startsWith('//');
+  for (const seg of p.slice(cur.length).split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      const root = ROOT.exec(cur)[0];
+      const i = cur.lastIndexOf('/');
+      cur = cur.length <= root.length ? cur : i < root.length ? root : cur.slice(0, i);
+      continue;
+    }
+    cur = joinPath(cur, seg);
+    if (onDisk) {
+      try { cur = clean(fs.realpathSync.native(cur)); } catch { onDisk = false; }
+    }
+  }
+  return cur;
+}
+
+export function normalizePath(input, opts = {}) {
+  const { cwd = process.cwd(), home = os.homedir(), platform = process.platform, real = true } = opts;
+  const absolute = (raw, base) => {
+    let p = clean(String(raw).trim().replace(/^(["'])(.*)\1$/, '$2').replace(HOME, home));
+    if (platform === 'win32') p = p.replace(/^\/(?:cygdrive\/)?([a-zA-Z])(?=\/|$)/, (_, d) => `${d.toLowerCase()}:`);
+    p = p.replace(/^([a-z]):(?!\/)/, '$1:/');
+    if (/^[a-z]:\/?$/.test(p)) p = `${p.slice(0, 2)}/`;
+    return /^(?:\/|[a-z]:\/)/.test(p) ? p : joinPath(base ?? absolute(process.cwd()), p);
+  };
+  return resolvePath(absolute(input, resolvePath(absolute(cwd), false)), real);
+}
+
+export function isInside(target, root, opts = {}) {
+  const { platform = process.platform } = opts;
+  const fold = (p) => (platform === 'win32' || platform === 'darwin' ? p.toLowerCase() : p);
+  const t = fold(normalizePath(target, opts));
+  const r = fold(normalizePath(root, opts));
+  return t === r || t.startsWith(r.endsWith('/') ? r : `${r}/`);
+}
+
+export function sensitiveKind(input, opts = {}) {
+  const segments = normalizePath(input, opts).toLowerCase().split('/').filter(Boolean);
+  const name = segments.at(-1) ?? '';
+  if (segments.includes('.ssh')) return 'ssh';
+  if (segments.includes('secrets')) return 'secrets-folder';
+  if (/^\.env(\..+)?$/.test(name) && !/^\.env\.(example|sample|template)$/.test(name)) return 'env-file';
+  if (/^(auth\.json|credentials(\.json)?)$/.test(name)) return 'credentials';
+  if (/\.(pem|key)$/.test(name) || name === 'id_rsa' || name === 'id_ed25519') return 'private-key';
+  return null;
+}
