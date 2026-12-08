@@ -84,6 +84,7 @@ function ownedFiles(root) {
   walk(`${root}/agents`, '', 'agents/');
   walk(`${root}/hooks`, '', 'kaizen/hooks/');
   walk(`${root}/tools`, '', 'kaizen/tools/');
+  m['kaizen/guards.json'] = `${root}/hooks/guards.default.json`;
   return m;
 }
 const SKILL = (n) => `---\r\nname: ${n}\r\ndescription: owner skill ${n}\r\n---\r\nbody\r\n`;
@@ -217,7 +218,7 @@ test('fresh install writes every owned file, the manifest, the core block and th
   const settings = json(`${target}/settings.json`);
   assert.equal(settings.theme, 'dark');
   assert.deepEqual(settings.hooks.Stop[0], SETTINGS.hooks.Stop[0]);
-  assert.deepEqual(m.hooks.map((h) => h.event).sort(), ['PostToolUse', 'PreToolUse', 'Stop']);
+  assert.deepEqual(m.hooks.map((h) => h.event).sort(), ['PostToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'Stop']);
   for (const h of m.hooks) {
     assert.ok(h.command.includes(`${target}/kaizen/hooks/`) && !h.command.includes('<KAIZEN_HOME>'));
     assert.ok(settings.hooks[h.event].some((g) => g.hooks.some((x) => x.command === h.command)));
@@ -534,10 +535,11 @@ test('[F8] a hook entry whose script is kept because the owner edited it stays i
   write(`${target}/kaizen/hooks/memcheck-hook/memcheck-hook.mjs`, 'owner script\r\n');
   const r = await step(root, ['--target', target, '--uninstall', '--yes'], 5);
   assert.equal(r.code, 0, r.out + r.err);
-  assert.doesNotMatch(r.out, /^remove hook PreToolUse /m);
+  assert.doesNotMatch(r.out, /^remove hook PreToolUse .*memcheck-hook/m);
   assert.match(r.out, /^remove hook Stop /m);
   const s = json(`${target}/settings.json`);
   assert.deepEqual(Object.keys(s.hooks), ['PreToolUse']);
+  assert.deepEqual(s.hooks.PreToolUse.flatMap((g) => g.hooks.map((h) => tailOf(h.command))), ['memcheck-hook'], 'the guards left with their scripts');
 });
 
 test('[F7] an upgrade removes a recorded hook that left the snippet, and its script when unchanged', async () => {
@@ -555,7 +557,7 @@ test('[F7] an upgrade removes a recorded hook that left the snippet, and its scr
   assert.match(r.out, /^remove kaizen\/hooks\/task-close-check\/task-close-check\.mjs$/m);
   assert.deepEqual(json(`${target}/settings.json`).hooks.Stop, SETTINGS.hooks.Stop);
   assert.ok(!fs.existsSync(`${target}/kaizen/hooks/task-close-check`));
-  assert.deepEqual(manifestOf(target).hooks.map((h) => h.event).sort(), ['PostToolUse', 'PreToolUse']);
+  assert.deepEqual(manifestOf(target).hooks.map((h) => h.event).sort(), ['PostToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse']);
   assert.ok(fs.existsSync(`${target}/kaizen/backups/${stamp(5)}/settings.json`));
 });
 
@@ -1302,4 +1304,205 @@ test('[style] a fragment that is not an object, or has a bad outputStyle, or a b
     write(`${target}/kaizen/manifest.json`, `${JSON.stringify({ ...manifestOf(target), outputStyle: bad }, null, 2)}\n`);
     assert.match(cli(root, yes(target)).out, /^manifest is invalid, stopped$/m);
   }
+});
+
+// ---- migration of a hand-built profile ----
+const withPlugin = (enabled) => settingsText({ theme: 'dark', enabledPlugins: { 'ponytail@ponytail': enabled } });
+
+test('a skill that an enabled plugin provides is skipped, and written again once the plugin is disabled', async () => {
+  const root = fakeRoot();
+  const { target } = profile();
+  write(`${target}/settings.json`, withPlugin(true));
+  const plan = await step(root, ['--target', target, '--plan'], 0);
+  assert.match(plan.out, /^skip skills\/ponytail: provided by plugin ponytail@ponytail$/m);
+  assert.doesNotMatch(plan.out, /^write skills\/ponytail\//m);
+
+  const r = await step(root, yes(target), 0);
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.match(r.out, /^skip skills\/ponytail: provided by plugin ponytail@ponytail$/m);
+  assert.match(r.out, /^OK skills: .*ponytail provided by the plugin/m, 'the doctor stays OK');
+  assert.ok(!fs.existsSync(`${target}/skills/ponytail`));
+  assert.ok(!Object.keys(manifestOf(target).files).some((k) => k.startsWith('skills/ponytail/')));
+  assert.ok(fs.existsSync(`${target}/skills/tdd/SKILL.md`), 'the other skills are written');
+
+  write(`${target}/settings.json`, withPlugin(false));
+  const back = await step(root, yes(target), 5);
+  assert.doesNotMatch(back.out, /^skip skills\/ponytail/m);
+  assert.match(back.out, /^write skills\/ponytail\/SKILL\.md$/m);
+  assert.deepEqual(fs.readFileSync(`${target}/skills/ponytail/SKILL.md`), fs.readFileSync(`${root}/skills/ponytail/SKILL.md`));
+});
+
+// Kaizen hook entries registered from a clone path, with other hooks and look-alikes around them.
+const clonePath = (name) => `node "/srv/clone/hooks/${name}/${name}.mjs"`;
+const cloneWin = (name) => `node.exe "..\\clone\\hooks\\${name}\\${name}.mjs"`;
+const OTHER = { matcher: 'Edit', hooks: [{ type: 'command', command: 'echo other', timeout: 3 }, { type: 'command', command: 'node "/srv/clone/hooks/memcheck-hook/other.mjs"' }, { type: 'command', command: 'node "/srv/clone/hooks/unknown-hook/unknown-hook.mjs"' }] };
+const HAND_BUILT = {
+  theme: 'dark',
+  hooks: {
+    PreToolUse: [{ matcher: 'Agent|Task|Bash', hooks: [{ type: 'command', command: clonePath('memcheck-hook'), timeout: 30 }] }, OTHER],
+    PostToolUse: [{ matcher: 'Agent', hooks: [{ type: 'command', command: clonePath('watchdog-auto-start'), asyncRewake: true, timeout: 14400 }] }],
+    Stop: [SETTINGS.hooks.Stop[0], { hooks: [{ type: 'command', command: cloneWin('task-close-check') }] }],
+  },
+};
+const tailOf = (command) => /hooks[\\/]([^\\/]+)[\\/]\1\.mjs"/.exec(command)?.[1];
+const commandsOf = (s) => Object.values(s.hooks).flatMap((groups) => groups.flatMap((g) => g.hooks.map((h) => h.command)));
+
+test('Kaizen hook entries that run from another path are replaced by the installed ones, other hooks untouched', async () => {
+  const root = fakeRoot();
+  const { target } = profile();
+  write(`${target}/settings.json`, settingsText(HAND_BUILT));
+  const plan = await step(root, ['--target', target, '--plan'], 0);
+  assert.match(plan.out, /^remove hook PreToolUse Agent\|Task\|Bash node "\/srv\/clone\/hooks\/memcheck-hook\/memcheck-hook\.mjs"$/m);
+
+  const r = await step(root, yes(target), 0);
+  assert.equal(r.code, 0, r.out + r.err);
+  const s = json(`${target}/settings.json`);
+  const commands = commandsOf(s);
+  for (const name of ['memcheck-hook', 'watchdog-auto-start', 'task-close-check']) {
+    const mine = commands.filter((c) => tailOf(c) === name);
+    assert.equal(mine.length, 1, name);
+    assert.ok(mine[0].includes(`${target}/kaizen/hooks/${name}/`), mine[0]);
+  }
+  assert.ok(!commands.some((c) => c.includes('/srv/clone/hooks/memcheck-hook/memcheck-hook.mjs') || c.includes('..\\clone')));
+  // Untouched entries: the whole group, with its look-alikes, and the owner's Stop group.
+  assert.deepEqual(s.hooks.PreToolUse.find((g) => g.matcher === 'Edit'), OTHER);
+  assert.deepEqual(s.hooks.Stop[0], SETTINGS.hooks.Stop[0]);
+  assert.equal(s.theme, 'dark');
+  assert.deepEqual(manifestOf(target).hooks.map((h) => h.command).sort(), snippetHooks(target).map((h) => h.command).sort());
+
+  // A rerun finds nothing foreign and writes nothing.
+  const before = snap(target, true);
+  const again = await step(root, yes(target), 5);
+  assert.doesNotMatch(again.out, /^(write|replace|backup|remove|hook add) /m);
+  assert.deepEqual(snap(target, true), before);
+});
+
+test('uninstall puts the replaced hook entries back where they were', async () => {
+  const root = fakeRoot();
+  const { target } = profile();
+  write(`${target}/settings.json`, settingsText(HAND_BUILT));
+  assert.equal((await step(root, yes(target), 0)).code, 0);
+  const plan = await step(root, ['--target', target, '--uninstall', '--plan'], 5);
+  assert.match(plan.out, /^restore hook PreToolUse node "\/srv\/clone\/hooks\/memcheck-hook\/memcheck-hook\.mjs"$/m);
+  const r = await step(root, ['--target', target, '--uninstall', '--yes'], 5);
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.deepEqual(json(`${target}/settings.json`), HAND_BUILT);
+});
+
+test('a replaced hook entry that shared a group with another hook is restored without losing either', async () => {
+  const root = fakeRoot();
+  const { target } = profile();
+  const shared = { matcher: 'Bash', hooks: [{ type: 'command', command: 'echo first' }, { type: 'command', command: clonePath('memcheck-hook'), timeout: 30 }, { type: 'command', command: 'echo last' }] };
+  write(`${target}/settings.json`, settingsText({ hooks: { PreToolUse: [shared] } }));
+  assert.equal((await step(root, yes(target), 0)).code, 0);
+  const s = json(`${target}/settings.json`);
+  assert.deepEqual(s.hooks.PreToolUse[0], { matcher: 'Bash', hooks: [shared.hooks[0], shared.hooks[2]] });
+  assert.equal((await step(root, ['--target', target, '--uninstall', '--yes'], 5)).code, 0);
+  const groups = json(`${target}/settings.json`).hooks.PreToolUse;
+  assert.deepEqual(groups.flatMap((g) => g.hooks).map((h) => h.command).sort(), shared.hooks.map((h) => h.command).sort());
+});
+
+test('a manifest whose replaced hooks have the wrong shape stops with exit 1 and no write', async () => {
+  const root = fakeRoot();
+  const { home, target } = profile();
+  write(`${target}/settings.json`, settingsText(HAND_BUILT));
+  assert.equal((await step(root, yes(target), 0)).code, 0);
+  for (const bad of ['x', [{ event: 'Stop' }], [{ event: 'Stop', at: 'a', group: {} }], [{ event: 'Stop', at: 0, group: [] }]]) {
+    write(`${target}/kaizen/manifest.json`, `${JSON.stringify({ ...manifestOf(target), replaced: bad }, null, 2)}\n`);
+    const before = snap(home, true);
+    for (const args of [['--yes'], ['--plan'], ['--uninstall', '--yes']]) {
+      const r = await step(root, ['--target', target, ...args], 6);
+      assert.equal(r.code, 1, JSON.stringify(bad));
+      assert.equal(r.out.trim(), 'manifest is invalid, stopped');
+      assert.deepEqual(snap(home, true), before);
+    }
+  }
+});
+
+// ---- guards ----
+const GUARD_MATCHER = {
+  'danger-guard': 'Bash|PowerShell',
+  'commit-guard': 'Bash|PowerShell',
+  'sensitive-path-guard': 'Read|Write|Edit|NotebookEdit|Grep|Glob|Bash|PowerShell',
+};
+const guardScript = (target, name) => `${target}/kaizen/hooks/${name}/${name}.mjs`;
+
+test('install wires each guard with onFailure block, a 5 s timeout and its matcher, and writes guards.json in log mode', async () => {
+  const root = fakeRoot();
+  const { target } = profile();
+  write(`${target}/settings.json`, settingsText(SETTINGS));
+  const r = await step(root, yes(target), 0);
+  assert.equal(r.code, 0, r.out + r.err);
+  const s = json(`${target}/settings.json`);
+  for (const [name, matcher] of Object.entries(GUARD_MATCHER)) {
+    const groups = s.hooks.PreToolUse.filter((g) => g.hooks.some((h) => h.command.includes(`/hooks/${name}/`)));
+    assert.equal(groups.length, 1, name);
+    assert.deepEqual(groups[0], { matcher, hooks: [{ type: 'command', command: `node "${guardScript(target, name)}"`, timeout: 5, onFailure: 'block' }] }, name);
+    assert.ok(manifestOf(target).hooks.some((h) => h.command === groups[0].hooks[0].command), name);
+  }
+  assert.deepEqual(json(`${target}/kaizen/guards.json`), { guards: Object.fromEntries(Object.keys(GUARD_MATCHER).map((n) => [n, { mode: 'log' }])), allow: [] });
+  assert.ok('kaizen/guards.json' in manifestOf(target).files);
+  assert.ok(!fs.existsSync(`${target}/kaizen/private-terms.txt`), 'no clone terms file, nothing to copy');
+});
+
+test('a guards.json the owner edited is kept on rerun and on uninstall', async () => {
+  const root = fakeRoot();
+  const { target } = profile();
+  assert.equal((await step(root, yes(target), 0)).code, 0);
+  const edited = `${JSON.stringify({ guards: { 'danger-guard': { mode: 'enforce' } }, allow: [] }, null, 2)}\n`;
+  write(`${target}/kaizen/guards.json`, edited);
+  const again = await step(root, yes(target), 5);
+  assert.match(again.out, /^keep owner-edited kaizen\/guards\.json$/m);
+  assert.equal(read(`${target}/kaizen/guards.json`), edited);
+  const r = await step(root, ['--target', target, '--uninstall', '--yes'], 6);
+  assert.match(r.out, /^keep owner-edited kaizen\/guards\.json$/m);
+  assert.equal(read(`${target}/kaizen/guards.json`), edited);
+});
+
+test('the clone private terms file is copied to the guard home, never printed, and uninstall removes it with guards.json and the guard entries', async () => {
+  const root = fakeRoot();
+  const { target } = profile();
+  write(`${root}/checks/private-terms.local.txt`, '# fake terms\r\nfake-company\r\nfake-person\r\n');
+  write(`${target}/settings.json`, settingsText(SETTINGS));
+  const r = await step(root, yes(target), 0);
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.doesNotMatch(r.out + r.err, /fake-company|fake-person/);
+  assert.deepEqual(fs.readFileSync(`${target}/kaizen/private-terms.txt`), fs.readFileSync(`${root}/checks/private-terms.local.txt`));
+  assert.equal(manifestOf(target).files['kaizen/private-terms.txt'], sha(fs.readFileSync(`${root}/checks/private-terms.local.txt`)));
+
+  const u = await step(root, ['--target', target, '--uninstall', '--yes'], 5);
+  assert.equal(u.code, 0, u.out + u.err);
+  assert.doesNotMatch(u.out + u.err, /fake-company|fake-person/);
+  for (const f of ['kaizen/private-terms.txt', 'kaizen/guards.json', 'kaizen/hooks', 'kaizen/manifest.json']) assert.ok(!fs.existsSync(`${target}/${f}`), f);
+  assert.deepEqual(json(`${target}/settings.json`), SETTINGS);
+});
+
+test('an installed guard keeps its config, log and state in the folder it was installed into', async () => {
+  const root = fakeRoot();
+  const project = tmp();
+  const target = `${project}/.claude`;
+  const fakeHome = tmp();
+  assert.equal((await step(root, yes(target), 0)).code, 0);
+  const env = { ...process.env, HOME: fakeHome, USERPROFILE: fakeHome };
+  delete env.KAIZEN_GUARD_HOME;
+  const input = JSON.stringify({ hook_event_name: 'PreToolUse', session_id: 's1', cwd: project, tool_name: 'Bash', tool_input: { command: 'git reset --hard' } });
+  const r = spawnSync(process.execPath, [guardScript(target, 'danger-guard')], { input, env, encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(read(`${target}/kaizen/logs/guards.jsonl`), /"verdict":"would-deny"/);
+  assert.ok(!fs.existsSync(`${fakeHome}/.claude`), 'the user profile is not touched');
+});
+
+test('a guards.json that exists and is not in the manifest is kept as it is, and uninstall leaves it', async () => {
+  const root = fakeRoot();
+  const { target } = profile();
+  const mine = `${JSON.stringify({ guards: { 'danger-guard': { mode: 'enforce' } }, allow: [] })}\n`;
+  write(`${target}/kaizen/guards.json`, mine);
+  const r = await step(root, yes(target), 0);
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.match(r.out, /^keep existing kaizen\/guards\.json$/m);
+  assert.equal(read(`${target}/kaizen/guards.json`), mine);
+  assert.ok(!('kaizen/guards.json' in manifestOf(target).files));
+  assert.ok(!fs.existsSync(`${target}/kaizen/backups`) || !fs.existsSync(`${target}/kaizen/backups/${stamp(0)}/kaizen/guards.json`));
+  assert.equal((await step(root, ['--target', target, '--uninstall', '--yes'], 5)).code, 0);
+  assert.equal(read(`${target}/kaizen/guards.json`), mine);
 });

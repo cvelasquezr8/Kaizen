@@ -1,0 +1,14 @@
+{
+  "guards": {
+    "danger-guard": {
+      "mode": "log"
+    },
+    "sensitive-path-guard": {
+      "mode": "log"
+    },
+    "commit-guard": {
+      "mode": "log"
+    }
+  },
+  "allow": []
+}

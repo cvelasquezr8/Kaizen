@@ -6,6 +6,24 @@
         "hooks": [
           { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/memcheck-hook/memcheck-hook.mjs\"", "timeout": 30 }
         ]
+      },
+      {
+        "matcher": "Bash|PowerShell",
+        "hooks": [
+          { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/danger-guard/danger-guard.mjs\"", "timeout": 5, "onFailure": "block" }
+        ]
+      },
+      {
+        "matcher": "Read|Write|Edit|NotebookEdit|Grep|Glob|Bash|PowerShell",
+        "hooks": [
+          { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/sensitive-path-guard/sensitive-path-guard.mjs\"", "timeout": 5, "onFailure": "block" }
+        ]
+      },
+      {
+        "matcher": "Bash|PowerShell",
+        "hooks": [
+          { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/commit-guard/commit-guard.mjs\"", "timeout": 5, "onFailure": "block" }
+        ]
       }
     ],
     "PostToolUse": [

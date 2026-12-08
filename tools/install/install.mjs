@@ -22,6 +22,10 @@ const END = '<!-- kaizen-core:end -->';
 const BAD_MARKERS = 'core markers must be one start line followed by one end line, stopped';
 const BAD_HOOKS = 'settings.json hooks must be an object of arrays, stopped';
 const BAD_MANIFEST = 'manifest is invalid, stopped';
+// A vendored skill that an enabled plugin also provides is not written: two copies would load side by side. Same pairing
+// as the doctor's.
+const PLUGIN_OF = { ponytail: 'ponytail@ponytail' };
+const GUARDS_FILE = 'kaizen/guards.json';
 const RETIRED = ['gentle-ai-explore.md', 'qa-runner-haiku.md'];
 const USAGE = 'usage: node tools/install/install.mjs [--target <dir>] [--overlay <dir>] [--plan] [--yes] [--uninstall]';
 const NO_RULES = 'overlay has no owner-rules.md, stopped';
@@ -205,12 +209,13 @@ function readManifest(t) {
     && Array.isArray(m.backups) && m.backups.every((b) => isObject(b) && isString(b.path) && isString(b.backup))
     && (m.core === undefined || (isObject(m.core) && typeof m.core.created === 'boolean' && isString(m.core.sep) && (m.core.overlay === undefined || typeof m.core.overlay === 'boolean')))
     && (m.overlay === undefined || isString(m.overlay))
+    && (m.replaced === undefined || (Array.isArray(m.replaced) && m.replaced.every((r) => isObject(r) && isString(r.event) && Number.isInteger(r.at) && isObject(r.group) && Array.isArray(r.group.hooks))))
     && (m.settings === undefined || (isObject(m.settings) && typeof m.settings.created === 'boolean'))
     && (m.outputStyle === undefined || (isObject(m.outputStyle) && isString(m.outputStyle.value) && (m.outputStyle.hadPrevious === undefined
       ? m.outputStyle.previous === null || isString(m.outputStyle.previous)
       : typeof m.outputStyle.hadPrevious === 'boolean' && (!m.outputStyle.hadPrevious || Object.hasOwn(m.outputStyle, 'previous')))));
   if (!ok) throw new Stop(BAD_MANIFEST);
-  return { ...m, core: m.core ?? { created: false, sep: '' }, settings: m.settings ?? { created: false } };
+  return { ...m, core: m.core ?? { created: false, sep: '' }, settings: m.settings ?? { created: false }, replaced: m.replaced ?? [] };
 }
 
 function readSettings(t) {
@@ -247,6 +252,47 @@ function stripHooks(settings, entries) {
     if (keep.length) settings.hooks[event] = keep; else delete settings.hooks[event];
   }
   if (out.length && !Object.keys(settings.hooks).length) delete settings.hooks;
+  return out;
+}
+
+// The script name of a hook entry that runs `.../hooks/<name>/<name>.mjs` (any folder, any slash), lower-cased, or null.
+const hookName = (command) => {
+  const m = /^\s*node(?:\.exe)?\s+"([^"]+)"/.exec(String(command));
+  return m ? /(?:^|[\\/])hooks[\\/]([^\\/]+)[\\/]\1\.mjs$/i.exec(m[1])?.[1].toLowerCase() ?? null : null;
+};
+
+// Removes the entries that run a wanted Kaizen hook of the same event from another path (a clone, an older install). Returns
+// one record per touched group, its place and the removed hooks, so uninstall can put them back. A group left with no hook goes.
+function takeForeign(settings, wanted) {
+  const out = [];
+  for (const [event, groups] of Object.entries(settings.hooks ?? {})) {
+    const mine = wanted.filter((w) => w.event === event);
+    const names = new Set(mine.map((w) => hookName(w.command)).filter(Boolean));
+    const before = out.length;
+    const keep = [];
+    groups.forEach((g, at) => {
+      const list = Array.isArray(g?.hooks) ? g.hooks : [];
+      const gone = list.filter((h) => names.has(hookName(h?.command)) && !mine.some((w) => w.command === h.command));
+      if (!gone.length) { keep.push(g); return; }
+      out.push({ event, at, group: { ...g, hooks: gone } });
+      if (gone.length < list.length) keep.push({ ...g, hooks: list.filter((h) => !gone.includes(h)) });
+    });
+    if (out.length === before) continue;
+    if (keep.length) settings.hooks[event] = keep; else delete settings.hooks[event];
+  }
+  return out;
+}
+
+// Puts the groups takeForeign removed back at their old place, unless the event already runs every one of their commands.
+function restoreForeign(settings, records) {
+  const out = [];
+  for (const { event, at, group } of records) {
+    const groups = ((settings.hooks ??= {})[event] ??= []);
+    const have = new Set(groups.flatMap((g) => (Array.isArray(g?.hooks) ? g.hooks.map((h) => h?.command) : [])));
+    if (group.hooks.every((h) => have.has(h?.command))) continue;
+    groups.splice(Math.min(at, groups.length), 0, group);
+    out.push(...group.hooks.map((h) => `restore hook ${event} ${h.command}`));
+  }
   return out;
 }
 
@@ -316,7 +362,18 @@ function planInstall(t, kaizen, stamp, now, overlay) {
   }
 
   const src = ownedFiles(kaizen);
+  for (const [name, plugin] of Object.entries(PLUGIN_OF)) {
+    const mine = [...src.keys()].filter((k) => k.startsWith(`skills/${name}/`));
+    if (settings?.enabledPlugins?.[plugin] !== true || !mine.length) continue;
+    mine.forEach((k) => src.delete(k));
+    add(`skip skills/${name}: provided by plugin ${plugin}`);
+  }
   for (const [rel, from] of overlay?.files ?? []) src.set(rel, from);
+  // The guard config is the owner's once it exists: a file the manifest does not own is kept, never replaced. The clone's
+  // private terms file (git-ignored, so absent on a fresh clone) is copied for commit-guard.
+  if (shaOf(GUARDS_FILE) !== null && !wasByLower.has(GUARDS_FILE)) add(`keep existing ${GUARDS_FILE}`);
+  else src.set(GUARDS_FILE, `${kaizen}/hooks/guards.default.json`);
+  if (fs.existsSync(`${kaizen}/checks/private-terms.local.txt`)) src.set('kaizen/private-terms.txt', `${kaizen}/checks/private-terms.local.txt`);
   const srcLower = new Set([...src.keys()].map((k) => k.toLowerCase()));
   const retiring = RETIRED.map((n) => `agents/${n}`).filter((rel) => shaOf(rel) !== null);
   const keptEdited = new Set();
@@ -357,6 +414,8 @@ function planInstall(t, kaizen, stamp, now, overlay) {
   const hooks = [...wanted.map(({ event, command }) => ({ event, command })), ...left.filter((h) => !stale.includes(h))];
   const next = settings ?? {};
   const removed = stripHooks(next, stale);
+  const foreign = takeForeign(next, wanted);
+  const replaced = [...(prev?.replaced ?? []), ...foreign];
   const added = [];
   next.hooks = next.hooks || {};
   for (const { event, group, command } of wanted) {
@@ -365,7 +424,8 @@ function planInstall(t, kaizen, stamp, now, overlay) {
     list.push(group);
     added.push({ event, command });
   }
-  const lines = [...removed.map((h) => `remove hook ${h.event} ${h.matcher} ${h.command}`), ...added.map((h) => `hook add ${h.event} ${h.command}`)];
+  const lines = [...removed.map((h) => `remove hook ${h.event} ${h.matcher} ${h.command}`),
+    ...foreign.flatMap((f) => f.group.hooks.map((h) => `remove hook ${f.event} ${f.group.matcher || '*'} ${h.command}`)), ...added.map((h) => `hook add ${h.event} ${h.command}`)];
 
   // Output style: set only when the overlay names one and the owner has not changed what we set; the manifest keeps the old
   // value so uninstall can put it back. A run that names none (or a plain rerun) leaves the setting and its record alone.
@@ -393,8 +453,8 @@ function planInstall(t, kaizen, stamp, now, overlay) {
   const created = settings === null ? lines.length > 0 || (prev?.settings.created ?? false) : prev?.settings.created ?? false;
 
   const overlayPath = overlay ? overlay.dir : prev?.overlay;
-  const manifest = { version: version(kaizen), installedAt: now.toISOString(), files: Object.fromEntries(Object.entries(files).sort()), hooks, backups, core, settings: { created }, ...(overlayPath ? { overlay: overlayPath } : {}), ...(outputStyle ? { outputStyle } : {}) };
-  const same = (m) => JSON.stringify([m.version, m.files, m.hooks, m.backups, m.core, m.settings, m.overlay, m.outputStyle]);
+  const manifest = { version: version(kaizen), installedAt: now.toISOString(), files: Object.fromEntries(Object.entries(files).sort()), hooks, backups, core, settings: { created }, ...(replaced.length ? { replaced } : {}), ...(overlayPath ? { overlay: overlayPath } : {}), ...(outputStyle ? { outputStyle } : {}) };
+  const same = (m) => JSON.stringify([m.version, m.files, m.hooks, m.backups, m.core, m.settings, m.overlay, m.outputStyle, m.replaced ?? []]);
   if (!prev || same(prev) !== same(manifest)) {
     const file = abs('kaizen/manifest.json');
     add(`${prev ? 'replace' : 'write'} kaizen/manifest.json`, () => {
@@ -440,7 +500,7 @@ function planUninstall(t, stamp) {
   const gone = settings ? stripHooks(settings, m.hooks.filter((h) => removed.has(scriptRel(t, h.command)?.toLowerCase()))) : [];
   // The output style goes back to the recorded previous value unless the owner changed it since.
   const ours = m.outputStyle && settings?.outputStyle === m.outputStyle.value;
-  const lines = gone.map((h) => `remove hook ${h.event} ${h.matcher} ${h.command}`);
+  const lines = [...gone.map((h) => `remove hook ${h.event} ${h.matcher} ${h.command}`), ...(settings ? restoreForeign(settings, m.replaced) : [])];
   if (ours) lines.push(revertStyle(settings, m.outputStyle));
   if (lines.length) {
     backup('settings.json', false);
