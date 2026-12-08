@@ -183,24 +183,42 @@ function killPid(pid, timeout) {
   else process.kill(pid, 'SIGKILL');
 }
 
-// Kills the listed PIDs that pass selectKillable against a fresh process table, one process each, and stops when the
-// budget (deadline, absolute ms) is spent. In dry mode nothing is killed and wouldKill says what would be.
-// listing, snapshot and kill are replaceable for tests. Returns { killed, skipped, wouldKill }.
+// Kills the listed PIDs one by one, one process each. Each PID is checked against a process table read right before
+// its own kill (selectKillable), so a PID that was reused while an earlier kill ran is skipped. Stops when the budget
+// (deadline, absolute ms) is spent. In dry mode nothing is killed and wouldKill says what would be.
+// listing, snapshot (a fixed table, or the live one when omitted) and kill are replaceable for tests.
+// Returns { killed, skipped, wouldKill }.
 export async function killListed(pids, { deadline = Infinity, listing = readListing(), snapshot, kill = killPid } = {}) {
-  const { killable, skipped } = selectKillable(listing, pids, snapshot ?? takeSnapshot(deadline));
-  if (process.env.KAIZEN_MEMCHECK_DRY === '1') return { killed: [], skipped, wouldKill: killable };
+  const dry = process.env.KAIZEN_MEMCHECK_DRY === '1';
   const killed = [];
-  for (const p of killable) {
+  const skipped = [];
+  const wouldKill = [];
+  for (const pid of pids) {
+    if (deadline - Date.now() <= 0) break;
+    let table;
+    try {
+      table = snapshot ?? takeSnapshot(deadline);
+    } catch (e) {
+      skipped.push({ pid, reason: `process table unreadable: ${e.message}` });
+      continue;
+    }
+    const r = selectKillable(listing, [pid], table);
+    skipped.push(...r.skipped);
+    if (!r.killable.length) continue;
+    if (dry) {
+      wouldKill.push(r.killable[0]);
+      continue;
+    }
     const timeout = Math.min(MEASURE_TIMEOUT_MS, deadline - Date.now());
     if (timeout <= 0) break;
     try {
-      await kill(p.pid, timeout);
-      killed.push(p);
+      await kill(pid, timeout);
+      killed.push(r.killable[0]);
     } catch (e) {
-      skipped.push({ pid: p.pid, reason: `kill failed: ${e.code ?? e.message}` });
+      skipped.push({ pid, reason: `kill failed: ${e.code ?? e.message}` });
     }
   }
-  return { killed, skipped, wouldKill: [] };
+  return { killed, skipped, wouldKill };
 }
 
 function parseArgs(argv) {

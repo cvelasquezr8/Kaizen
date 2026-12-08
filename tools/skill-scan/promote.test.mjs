@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { folderDigest } from './skill-scan.mjs';
+import { promote as promoteFolder } from './promote.mjs';
 
 const scanCli = fileURLToPath(new URL('./skill-scan.mjs', import.meta.url));
 const promoteCli = fileURLToPath(new URL('./promote.mjs', import.meta.url));
@@ -57,6 +58,44 @@ test('promote copies a reviewed folder to the target: same digest, no .git, no s
   assert.ok(!fs.existsSync(path.join(to, '.git')));
   assert.deepEqual(leftovers(to), []);
   assert.ok(fs.existsSync(dir), 'the quarantine folder stays');
+});
+
+test('promote copies links as they are (verbatimSymlinks), so a relative link keeps its text and the digest still matches', () => {
+  const { dir, digest } = candidate();
+  const to = target();
+  const calls = [];
+  const before = process.env.KAIZEN_GUARD_HOME;
+  process.env.KAIZEN_GUARD_HOME = home;
+  try {
+    promoteFolder(dir, to, { copy: (from, dest, options) => { calls.push(options); return fs.cpSync(from, dest, options); } });
+  } finally {
+    if (before === undefined) delete process.env.KAIZEN_GUARD_HOME;
+    else process.env.KAIZEN_GUARD_HOME = before;
+  }
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].verbatimSymlinks, true);
+  assert.equal(folderDigest(to), digest);
+});
+
+test('promote keeps a relative symlink relative', (t) => {
+  const dir = path.join(home, 'quarantine', `link-${n++}`);
+  write(dir, 'SKILL.md', `---\nname: linked\ndescription: formats release notes\n---\n\nBody ${n}.\n`);
+  write(dir, 'refs/guide.md', 'Plain prose about release notes.\n');
+  try {
+    fs.symlinkSync('guide.md', path.join(dir, 'refs', 'alias.md'));
+  } catch (e) {
+    if (e.code === 'EPERM' || e.code === 'EACCES') return t.skip(`cannot create symlinks here (${e.code}); run with symlink rights to check this`);
+    throw e;
+  }
+  const digest = /digest: ([0-9a-f]{64})/.exec(run(scanCli, ['scan', dir]).stdout)?.[1];
+  assert.ok(digest);
+  assert.equal(run(scanCli, ['review', '--digest', digest, '--reviewer', 'validator', '--report', report]).status, 0);
+  assert.equal(run(scanCli, ['inventory', '--digest', digest, '--decision', 'install', '--reason', 'checked']).status, 0);
+  const to = target();
+  const r = promote(dir, to);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(fs.readlinkSync(path.join(to, 'refs', 'alias.md')), 'guide.md');
+  assert.equal(folderDigest(to), digest);
 });
 
 test('promote refuses when the folder changed after the review (digest change) and writes nothing', () => {

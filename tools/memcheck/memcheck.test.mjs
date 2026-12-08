@@ -234,6 +234,27 @@ test('killListed kills only the revalidated PIDs, one by one, and reports the re
   assert.deepEqual(r.skipped.map((s) => s.pid), [60, 61]);
 });
 
+test('killListed re-reads each PID right before killing it and skips one whose identity changed meanwhile', async () => {
+  // The process table changes while the first kill runs: PID 51 is reused by a new process (new start time).
+  let procs = [
+    { pid: 50, ppid: 999, name: 'node.exe', start: 's50', bytes: 0 },
+    { pid: 51, ppid: 999, name: 'node.exe', start: 's51', bytes: 0 },
+  ];
+  const snapshot = { get procs() { return procs; }, isOrphan: (p) => p.ppid === 999 };
+  const killed = [];
+  const kill = (pid) => {
+    killed.push(pid);
+    procs = procs.map((p) => (p.pid === 51 ? { ...p, start: 'reused' } : p));
+  };
+  const listing = { orphans: [entry(50, 'node.exe', 's50'), entry(51, 'node.exe', 's51')] };
+  const r = await killListed([50, 51], { listing, snapshot, kill });
+  assert.deepEqual(killed, [50]);
+  assert.deepEqual(r.killed.map((p) => p.pid), [50]);
+  assert.equal(r.skipped.length, 1);
+  assert.equal(r.skipped[0].pid, 51);
+  assert.match(r.skipped[0].reason, /start time changed/);
+});
+
 test('killListed in dry mode kills nothing and says what it would kill', async () => {
   const before = process.env.KAIZEN_MEMCHECK_DRY;
   process.env.KAIZEN_MEMCHECK_DRY = '1';

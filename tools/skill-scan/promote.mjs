@@ -40,7 +40,8 @@ export function receiptProblem(receipt) {
   return null;
 }
 
-export function promote(from, to, { acceptWarn } = {}) {
+// copy is replaceable for tests.
+export function promote(from, to, { acceptWarn, copy = fs.cpSync } = {}) {
   const src = path.resolve(from);
   const dest = path.resolve(to);
   if (!fs.statSync(src, { throwIfNoEntry: false })?.isDirectory()) throw new Fail(`${src} is not a folder`);
@@ -61,8 +62,10 @@ export function promote(from, to, { acceptWarn } = {}) {
   let copied = 0;
   fs.mkdirSync(path.dirname(dest), { recursive: true });
   try {
-    fs.cpSync(src, stage, {
+    copy(src, stage, {
       recursive: true,
+      // Without this Node rewrites a relative link as an absolute path, which changes the digest of reviewed content.
+      verbatimSymlinks: true,
       filter: (entry) => {
         if (path.basename(entry) === '.git') return false; // left out of the digest too
         if (failAfter > 0 && ++copied > failAfter) throw new Error('forced failure (tests only)');

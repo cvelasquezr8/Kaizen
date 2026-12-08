@@ -57,11 +57,16 @@ function profileWithoutPonytail() {
   return profile(k);
 }
 
-// The Claude Code version is injected (version: null reads `claude --version` from PATH instead).
-function run(p, extra = [], { pathDir = p.bin, version = '2.1.337', env: more = {} } = {}) {
+// The folder of the git on the real PATH: the tripwire smoke needs git, and the scratch PATH has nothing else on it.
+const gitDir = (process.env.PATH ?? process.env.Path ?? '').split(path.delimiter)
+  .find((d) => d && ['git', 'git.exe'].some((n) => fs.existsSync(path.join(d, n))));
+
+// The Claude Code version is injected (version: null reads `claude --version` from PATH instead). git is on PATH unless
+// withGit is false.
+function run(p, extra = [], { pathDir = p.bin, version = '2.1.337', env: more = {}, withGit = true } = {}) {
   const env = { ...process.env };
   delete env.PATH; delete env.Path; delete env.KAIZEN_CLAUDE_VERSION; delete env.KAIZEN_GUARD_HOME;
-  env.PATH = pathDir;
+  env.PATH = withGit && gitDir ? [pathDir, gitDir].join(path.delimiter) : pathDir;
   if (version !== null) env.KAIZEN_CLAUDE_VERSION = version;
   Object.assign(env, more);
   const args = [DOCTOR, '--home', p.home, ...(p.kaizen === REPO ? [] : ['--kaizen', p.kaizen]), ...extra];
@@ -868,6 +873,28 @@ test('hook-tripwire is OK only when the script and the judge tools are installed
   assert.equal(r.code, 1);
   w(`${s.claude}/settings.json`, '{ not json');
   assert.match(tripwireLine(run(s)), /^UNKNOWN hook-tripwire: /);
+});
+
+test('hook-tripwire runs the detector on a clean smoke run: a broken tripwire script or a could-not-check verdict is BROKEN', () => {
+  const tripwireLine = (r) => line(r, 'hook-tripwire');
+  const b = profile();
+  fs.writeFileSync(`${b.claude}/kaizen/tools/judge/tripwire.mjs`, 'this is not javascript (\n');
+  const r = run(b);
+  assert.match(tripwireLine(r), /^BROKEN hook-tripwire: .*verdict/, r.out);
+  assert.equal(r.code, 1);
+
+  const u = profile();
+  fs.writeFileSync(`${u.claude}/kaizen/hooks/judge-tripwire/judge-tripwire.mjs`, [
+    "import fs from 'node:fs';",
+    "const runs = process.env.KAIZEN_JUDGE_HOME + '/runs';",
+    'fs.mkdirSync(runs, { recursive: true });',
+    "fs.writeFileSync(runs + '/doctor-smoke.json', JSON.stringify({ verdict: 'could-not-check', digest: null }));",
+    '',
+  ].join('\n'));
+  assert.match(tripwireLine(run(u)), /^BROKEN hook-tripwire: .*could-not-check/);
+
+  const g = profile();
+  assert.match(tripwireLine(run(g, [], { withGit: false })), /^UNKNOWN hook-tripwire: .*git/);
 });
 
 test('the tripwire smoke writes only into a temporary judge home', () => {

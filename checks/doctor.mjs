@@ -304,8 +304,9 @@ check('guard-judge', () => {
 });
 
 // The tripwire is advisory: SubagentStop cannot block, so there is no onFailure, no mode and no version floor. It must run
-// from the installed folder with the judge tools it imports, be wired on SubagentStop, and write a verdict for a subagent
-// whose transcript is missing (a temporary judge home, so the real one is never touched).
+// from the installed folder with the judge tools it imports, be wired on SubagentStop, and judge a clean smoke run (a real
+// transcript, a temporary repository as cwd, a temporary judge home so the real one is never touched) as `clean`: a verdict
+// of could-not-check would also come from a broken tripwire script, so only `clean` proves the detector ran.
 check('hook-tripwire', () => {
   const script = path.join(installedKaizen, 'hooks', 'judge-tripwire', 'judge-tripwire.mjs');
   const absent = [script, ...['judge', 'tripwire'].map((n) => path.join(installedKaizen, 'tools', 'judge', `${n}.mjs`))].filter((f) => !isFile(f));
@@ -317,11 +318,20 @@ check('hook-tripwire', () => {
   if (!running) return ['BROKEN', 'settings.json has no SubagentStop entry running it; run the Hooks install step'];
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-doctor-'));
   try {
-    const input = JSON.stringify({ hook_event_name: 'SubagentStop', session_id: 'doctor-smoke', cwd: dir, agent_id: 'doctor-smoke', agent_type: 'worker', agent_transcript_path: path.join(dir, 'missing.jsonl') });
+    const transcript = path.join(dir, 'transcript.jsonl');
+    fs.writeFileSync(transcript, `${JSON.stringify({ type: 'user', message: 'nothing to see here' })}\n`);
+    // The hook diffs its cwd against HEAD, so the cwd must be a repository with one commit. core.hooksPath points at a folder
+    // with no hooks so a global hook setup cannot interfere.
+    const repo = path.join(dir, 'repo');
+    fs.mkdirSync(repo);
+    const git = (...args) => spawnSync('git', ['-c', 'user.name=doctor', '-c', 'user.email=doctor@localhost', '-c', 'commit.gpgsign=false', '-c', `core.hooksPath=${dir}`, ...args], { cwd: repo, encoding: 'utf8', timeout: 10000 });
+    if (git('init').status !== 0 || git('commit', '--allow-empty', '-m', 'smoke').status !== 0) return ['UNKNOWN', 'git could not create the temporary repository for the smoke run'];
+    const input = JSON.stringify({ hook_event_name: 'SubagentStop', session_id: 'doctor-smoke', cwd: repo, agent_id: 'doctor-smoke', agent_type: 'worker', agent_transcript_path: transcript });
     const store = path.join(dir, 'store');
     spawnSync(process.execPath, [script], { input, encoding: 'utf8', timeout: 10000, env: { ...process.env, KAIZEN_JUDGE_HOME: store } });
     const verdict = loadJson(path.join(store, 'runs', 'doctor-smoke.json')).data?.verdict;
-    return verdict === 'could-not-check' ? ['OK', 'advisory'] : ['BROKEN', 'it wrote no verdict for a smoke input'];
+    if (verdict === 'clean') return ['OK', 'advisory'];
+    return ['BROKEN', verdict ? `it wrote the verdict ${verdict} for a clean smoke run` : 'it wrote no verdict for a clean smoke run'];
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
