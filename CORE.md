@@ -17,6 +17,7 @@ Pick one lane per request. Name it in one line before acting (`Lane: Answer`, `L
 - The orchestrator (the strongest model; today the latest Opus model) plans every task in detail with its validators, answers every worker question, reviews and approves results. The orchestrator owns git.
 - Code and tests are written by a worker subagent (a cheaper model at high effort; today Sonnet at high effort). Workers never commit.
 - Workers never decide. On any design doubt they stop and send the exact question to the orchestrator.
+- An approved outcome includes its in-scope implementation, docs and checks: go through each step without asking per transition. A progress update is not a request for permission. Only a real owner decision, an explicit stop, a denial or an exhausted limit stops it.
 - Auditors are models that never authored the work.
 - The owner's rules beat any installed skill that says to fix inline, picks another model, commits, or has its own completion gate. Map that skill's steps onto these roles.
 - Apply catalog skills on your own when their trigger matches the task; never wait for the owner to name a skill.
@@ -56,11 +57,13 @@ Pick one lane per request. Name it in one line before acting (`Lane: Answer`, `L
 - Confirm destructive, irreversible or outward actions first. Prefer the least destructive option (move to a backup instead of deleting).
 - Check free memory before heavy work (test suites, builds, subagents). If the check says low, kill only orphan processes. If it is still low, do not start the work; tell the owner the free memory and the heaviest processes. Run one test suite at a time.
 - Watch background workers with a watchdog. Never poll.
+- Remote work: run no remote command, transfer no file, and reuse no ambient SSH agent, socket, credential or session without the owner's explicit OK for the destination, the operation and the credential. Delegation never widens that OK.
 - Hand off when the owner announces a session change, at 90% of the 5-hour usage quota or 96% of the weekly quota (check at every task close and before launching a worker), or when the context gets large. At a quota stop, launch no more workers. The handoff records each task's exact resume point.
 
 ## Memory and brain
 - Keep memory (Engram) always in sync: save after every decision, finding, task close or handoff. One memory project per workspace. Mirror the full task document and refresh the mirror at every task transition and at session close.
 - Write a session summary before saying done. Judge memory-save conflicts in the same turn.
+- Resolve the memory project from the working directory before the first read; when it is ambiguous, ask, never guess. A memory save never replaces the final answer, and a memory failure never blocks it.
 - Start and resume: before working, always consult memory, the brain and the item folder. When a work item or topic is named, search memory and its log first and state in one line where it stopped before acting. Before ending a session that touched it, log the next step and save memory.
 - Brain first, code second: answer from the project brain and follow its citations; open code only for what the brain lacks or to verify before editing.
 - Research goes to the brain inbox; unknowns go to its gaps list.
@@ -92,7 +95,7 @@ Pick one lane per request. Name it in one line before acting (`Lane: Answer`, `L
 | Unsure which lane fits | `method/lanes.md` |
 | Starting an Item, research, claim tags, gaps, teach-back | `method/discovery.md` |
 | Writing a task table, validators, the plan judge rubric, receiving owner evidence, closing an item, notes-repo hygiene | `method/planning.md` |
-| Briefing a worker, roles and models, TDD, code details (lint, CRLF exceptions, comments) | `method/execution.md` |
+| Briefing a worker, roles and models, TDD, code details (lint, CRLF exceptions, comments), relaying a blocking choice | `method/execution.md` |
 | Closing a task, auditors, hidden judge, scoring | `method/judges.md` |
 | An owner correction, a CONFIRMED finding, improving the method | `method/improve-loop.md` |
 | Memory, brain, graph queries, inbox and gaps | `method/brain.md` |

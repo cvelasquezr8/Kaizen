@@ -1,5 +1,5 @@
 # Execution
-Read when: Briefing a worker, roles and models, TDD, code details (lint, CRLF exceptions, comments)
+Read when: Briefing a worker, roles and models, TDD, code details (lint, CRLF exceptions, comments), relaying a blocking choice
 Core rule: see CORE.md, Who decides and Code. This file adds only what CORE.md does not say.
 
 ## Roles and models
@@ -54,3 +54,7 @@ CORE.md, Code, is the base. Also:
 - Map an installed skill's steps onto these roles: its "implementer" is the worker, its "reviewer" an auditor, its "controller" the orchestrator.
 - A skill's reviewer never replaces the two auditors. Plans live in the feature document.
 - A verifier's probes are test requirements; the worker writes the test code.
+
+## Blocking choices
+- Relay a worker's or tool's blocking choice to the owner with every option, label and description, in order. Never summarize, reorder or pick one.
+- Accept only an answer inside the choice's allowed set. On an invalid answer, present the choice again and wait.
