@@ -3,7 +3,7 @@ Read when: Memory, brain, graph queries, inbox and gaps
 Core rule: see CORE.md, Memory and brain. This file holds the detail.
 
 ## Memory
-- Memory is Engram. One memory project per workspace; never force another with a `project` argument. If notes land in another project, copy them to the right one.
+- Engram is the preferred memory adapter; nothing in the method requires it to exist. When its MCP server is missing or fails, use the file fallback `tools/memory-fallback` with the same project and topic keys, and say so in the reply. One memory project per workspace; never force another with a `project` argument. If notes land in another project, copy them to the right one.
 - Save when it happens, not at the end: a decision, a finding, a closed task, a handoff, a new rule. Group related conclusions in one save.
 - Save only verified, durable facts that are costly to rebuild. Never save secrets, tokens or personal data. Never save hidden scores (`method/judges.md`).
 - Mirror the full feature document under its feature topic; split it (`tasks-1`, `tasks-2`) when too large.

@@ -129,6 +129,15 @@ Each Kaizen agent in `agents/` is copied into `$TARGET/agents`. An agent file of
 ### 5. Start
 Start a new Claude Code session. After changing hooks, restart the session.
 
+### 6. Doctor
+Run the doctor at the end of the install. It only reads, never writes: core block current, skills and agents equal to Kaizen, the three hooks in `settings.json`, the tools present, and the adapters (Engram, Codex, rtk, skill-router, the context7 and chrome-qa MCP servers, ponytail) with the fallback that applies to each one that is missing.
+
+```bash
+node "$KAIZEN_ROOT/checks/doctor.mjs"                     # user scope; for project scope add --home "<project>"
+```
+
+One line per item: `OK`, `BROKEN` (fix it by running that install step again), `UNKNOWN` (the file could not be read or parsed) or `MISSING` (an adapter that is absent, with its fallback; never an error). Exit `0` when nothing is BROKEN or UNKNOWN, `1` when any item is BROKEN, `3` when none is BROKEN but any is UNKNOWN. `--home <dir>` is the folder that holds `.claude` and `.claude.json` (default: your home folder); `--kaizen <dir>` is the clone to compare with (default: this one). `node --test checks/doctor.test.mjs` runs it against scratch profiles.
+
 ## Install on Windows (desktop app)
 Documented, not walked through. The desktop app's Claude Code sessions read the same `~/.claude` folder: run the CLI steps with user scope, then start a new session in the app. Project scope works the same when the app session opens that project folder.
 
@@ -145,6 +154,8 @@ KAIZEN_ALLOW_NO_PRIVATE_TERMS=1 node checks/check-method.mjs
 KAIZEN_ALLOW_NO_PRIVATE_TERMS=1 node checks/check-skills.mjs
 node --test checks/install-core.test.mjs
 node --test checks/install-agents.test.mjs
+node --test tools/memory-fallback/memory-fallback.test.mjs
+node --test checks/doctor.test.mjs
 ```
 
 Without the file and without the variable, each check prints `FAIL private-terms.local.txt missing or empty (set KAIZEN_ALLOW_NO_PRIVATE_TERMS=1 to run with generic patterns only)`. `checks/check-catalog.mjs` compares the catalog with the author's own setup, so on another machine it can fail where the setups differ.
