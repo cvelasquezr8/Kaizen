@@ -12,13 +12,14 @@ Each rule name is also the name a hatch uses (`# kaizen-allow <rule>: <reason>` 
 | `search-too-large` | `ask`, not deny: a folder search with more than 20000 entries that the guard cannot finish checking |
 
 ## Behavior notes
-- Listing names is allowed: Glob, `ls`, `dir`, `Get-ChildItem`, `tree`, `find`, `test`, `stat`.
+- Listing names is allowed: Glob, `ls`, `dir`, `Get-ChildItem`, `tree`, `find`, `test`, `stat`. A `find` with `-exec`, `-execdir`, `-ok` or `-okdir` runs a command on what it finds, so its arguments are checked like any other command's.
+- For `node`, `python`, `bash`, `sh`, `powershell` and a few relatives, the quoted strings inside an inline script (`node -e "...readFileSync('.env')..."`, `python -c ...`, `-Command`) are checked as paths too, as written (no glob expansion).
 - A directory search walks the folder on every call, with no cache. It skips `.git` and `node_modules`, reads at most 20000 entries and does not follow links. The call's own exclusions count: a Grep `glob` (`!.env`, `*.ts`, braces, commas), `--include`, `--exclude`, `--exclude-dir`, `-g`. `Recover:` names a narrower path or the glob that would skip the first hit.
 - The Grep tool runs ripgrep, which skips what `.gitignore` lists, so an ignored `credentials.json` is allowed there. Shell `grep -r` does not honor `.gitignore`, so the same folder is denied from Bash. A git failure counts as "not ignored" (deny).
 - Relative paths resolve against the input's `cwd`, followed through `cd` / `Set-Location` with a literal argument.
 - A Grep `pattern` only counts when it reads as a plain path (a dot or a slash, no spaces), for example `\.env`. A search for the word `credentials` is not a file name.
 - Token shapes start at a word edge, so `task-force-management-system-for-big-teams`, a bare prefix and a short docs string are not flagged.
-- Deliberate limits: a path built at run time by a script (`node -e`) is out of reach of a lexical hook; `type` filters of Grep are ignored (they can only make the guard stricter); Write and Edit content is not scanned for tokens.
+- Deliberate limits: a path built at run time by a script (`node -e "readFileSync('.' + 'env')"`) is out of reach of a lexical hook; `type` filters of Grep are ignored (they can only make the guard stricter); Write and Edit content is not scanned for tokens.
 
 ## Test
 `node --test hooks/sensitive-path-guard/sensitive-path-guard.test.mjs`. Fixtures are fake files in a temp folder; token fixtures are built from pieces at run time. One test creates 20001 empty files and takes about half a minute.

@@ -14,6 +14,10 @@ const MAX_ENTRIES = 20000;
 const SKIP_DIRS = new Set(['.git', 'node_modules']);
 const FILE_TOOLS = { Read: ['file_path'], Write: ['file_path'], Edit: ['file_path'], NotebookEdit: ['notebook_path', 'file_path'] };
 const LISTERS = new Set(['ls', 'dir', 'gci', 'get-childitem', 'tree', 'find', 'test', '[', '[[', 'stat', 'test-path']); // names, not contents
+const FIND_RUNS = /^-(?:exec|execdir|ok|okdir)$/; // find that runs a command on its matches reads them
+// Programs whose script text sits in one argument (`node -e "..."`, `python -c "..."`): the quoted strings inside are paths too.
+const SCRIPTERS = new Set(['node', 'nodejs', 'bash', 'sh', 'zsh', 'dash', 'python', 'python3', 'py', 'powershell', 'pwsh']);
+const literals = (word) => [...word.matchAll(/(["'`])((?:\\.|(?!\1)[^\\])*)\1/g)].map((m) => m[2]);
 const CHDIR = new Set(['cd', 'chdir', 'pushd', 'set-location', 'sl', 'push-location']);
 const GREP = new Set(['grep', 'egrep', 'fgrep', 'rg', 'ag', 'ack']);
 const NAMES = ['sensitive-file', 'sensitive-folder', 'secret-token', 'search-too-large'];
@@ -121,9 +125,11 @@ function analyze(ctx) {
         if (dir && !/[$%`]/.test(dir)) cwd = normalizePath(dir, { cwd });
         continue;
       }
-      if (LISTERS.has(c.name)) continue;
+      if (LISTERS.has(c.name) && !(c.name === 'find' && c.argv.some((a) => FIND_RUNS.test(a)))) continue;
       const options = GREP.has(c.name) ? grepOptions(c) : null;
       const words = [...c.argv.slice(1).filter((w, i) => !options?.used.has(i)), ...c.redirects.map((r) => r.target)];
+      // a string in the script is a path as written: no glob expansion, or `rg -g "*.json"` inside `bash -c` would read as a file
+      if (SCRIPTERS.has(c.name)) for (const s of c.argv.slice(1).flatMap(literals)) if (sensitiveKind(s, { cwd })) sensitiveFile(s);
       for (const w of words) {
         // `@file`, `--opt=file`, `host:file` and `user@host:file` carry the path after a separator
         const hit = [w, ...w.split(/[=:@]/)].some((v) => sensitiveKind(v, { cwd })) || expand(w, cwd).some((p) => sensitiveKind(p, { cwd }));

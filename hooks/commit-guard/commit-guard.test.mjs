@@ -68,7 +68,7 @@ const send = (command, { tool = 'Bash', agent, cwd = REPO, mode = 'enforce', env
     resolve({ status, stdout, stderr, log, home: h, decision: stdout ? JSON.parse(stdout).hookSpecificOutput : null });
   });
 });
-const pool = async (items, fn, size = 6) => {
+const pool = async (items, fn, size = 3) => {
   const out = new Array(items.length);
   let next = 0;
   await Promise.all(Array.from({ length: size }, async () => { for (let i = next++; i < items.length; i = next++) out[i] = await fn(items[i], i); }));
@@ -90,8 +90,12 @@ const DENY = [
   ['git commit -am "update stuff"', 'commit-format'], ['git commit --message="update"', 'commit-format'], ['git commit -mupdate', 'commit-format'], ['git commit -m "feat: ok" -m "x" -m "Co-Authored-By: Someone"', 'ai-attribution'],
   ['git commit -m "feat: x" -m "Generated with a tool"', 'ai-attribution'], ['git commit -m "feat: x" -m "Written by Claude"', 'ai-attribution'], ['git commit -m "feat: x" -m "\u{1F916}"', 'ai-attribution'],
   ['git commit -m "feat: x" --trailer "Co-Authored-By: Someone"', 'ai-attribution'],
-  [`git commit -m "feat: add ${T.folder}"`, 'internal-id'], [`git commit -m "feat: ${T.id} done"`, 'internal-id'], ['git commit -m "fix: S41 handled"', 'internal-id'], ['git commit -m "fix: see L905"', 'internal-id'],
+  [`git commit -m "feat: add ${T.folder}"`, 'internal-id'], [`git commit -m "feat: ${T.id} done"`, 'internal-id'],
   [`git commit -m "docs: copy from ${T.ws}"`, 'internal-id'], [`git commit -m "docs: see ${T.hs}"`, 'internal-id'],
+  [`git commit -m "feat: add x ${T.token}"`, 'secret-token'], [`git commit -m "feat: x" -m "${T.token}"`, 'secret-token'], [`git commit -m "feat: x" --trailer "Note: ${T.token}"`, 'secret-token'],
+  [heredoc(`feat: x\n\n${T.token}`), 'secret-token', { sh: true }], [`git commit -F - <<EOF\nfeat: x ${T.token}\nEOF`, 'secret-token', { sh: true }],
+  [`git --git-dir=<REPO>/.git --work-tree=<REPO> commit -m "bad"`, 'commit-format', { cwd: R }], [`git --git-dir <REPO>/.git --work-tree <REPO> commit -m "bad"`, 'commit-format', { cwd: R }],
+  [`git --git-dir=<REPO>/.git commit -m "bad"`, 'commit-format', { cwd: R }],
   ['git commit -m "feat: add x as agreed"', 'workflow-phrase'], ['git commit -m "fix: the hub decision"', 'workflow-phrase'],
   ['git commit -m "feat: add acmecorp rule"', 'private-term', { terms: '# private\n\nAcmeCorp\n' }], ['git commit -m "feat: ADD ACMECORP"', 'private-term', { terms: 'acmecorp\n' }],
   [heredoc('add things\n\nbody'), 'commit-format', { sh: true }], [heredoc('feat: x\n\nCo-Authored-By: Someone'), 'ai-attribution', { sh: true }],
@@ -99,7 +103,7 @@ const DENY = [
   ['git -C <REPO> commit -m "bad"', 'commit-format', { cwd: R }], ['GIT_DIR=<REPO>/.git git commit -m "bad"', 'commit-format', { sh: true }], ['GIT_INDEX_FILE=<REPO>/.git/index git commit -m "bad"', 'commit-format', { sh: true }],
   ['cd <REPO> && git commit -m "bad"', 'commit-format', { cwd: R }], ['git -c user.name=x commit -m "bad"', 'commit-format'],
   ['git commit -C HEAD', 'commit-format', { cwd: BAD }], ['git commit -c HEAD', 'commit-format', { cwd: BAD }], ['git commit --amend --no-edit', 'commit-format', { cwd: BAD }], ['git commit --reuse-message=HEAD', 'commit-format', { cwd: BAD }],
-  ['git commit -m "$(some_tool)"', 'unreadable-message', { verdict: 'ask' }], ['git commit -F -', 'unreadable-message', { verdict: 'ask' }], ['git commit -F no-such-file.txt', 'unreadable-message', { verdict: 'ask' }],
+  ['git commit -m "$(some_tool)"', 'unreadable-message', { verdict: 'ask' }], ['git commit -m "fix: $(cat x)"', 'unreadable-message', { verdict: 'ask' }], ['git commit -m "fix: $HOME"', 'unreadable-message', { verdict: 'ask' }], ['git commit -F -', 'unreadable-message', { verdict: 'ask' }], ['git commit -F no-such-file.txt', 'unreadable-message', { verdict: 'ask' }],
 ];
 
 test('deny corpus: each commit is denied with a Recover line, plain and inside bash -c and powershell -Command', async (t) => {
@@ -119,6 +123,8 @@ const ALLOW = [
   heredoc('feat: add x\n\nA longer body.\n\n- one\n- two'), 'git commit -F - <<EOF\nfix: handle y\nEOF', 'git -C <REPO> commit -m "docs: x"', 'GIT_DIR=<REPO>/.git git commit -m "feat: x"',
   'GIT_INDEX_FILE=<REPO>/.git/no-such-index git commit -m "feat: x"', 'git commit --amend -m "feat: reworded"', 'git commit -m "feat: x" --trailer "Reviewed-by: Someone"', 'git status', 'git log --oneline', 'git add .',
   'git commit-tree HEAD^{tree} -m x', 'node --test x.test.mjs', 'echo git commit -m bad',
+  "git commit -m 'fix: quote `npm ci` in docs'", "git commit -m 'docs: the $HOME variable and $(cmd) are plain text here'",
+  'git commit -m "feat: support S3 uploads"', 'git commit -m "fix: L2 cache size"', 'git commit -m "docs: 007 - setup notes"',
 ];
 
 test('allow corpus: every command passes in enforce mode with no output', async (t) => {
@@ -137,6 +143,59 @@ test('-F reads the file relative to the command folder, and -C/--amend read the 
   assert.equal(silent(await send('git commit -C HEAD')), '', 'the base commit of the shared repo is Conventional');
 });
 
+test('a token in the message is denied from a -F file and from a reused commit; the log keeps the class, never the token', async () => {
+  write(R, 'tok.txt', `feat: from a file\n\n${T.token}\n`);
+  const reused = mkRepo({ message: `feat: x ${T.token}` });
+  for (const [cmd, opts] of [['git commit -F <R>/tok.txt', {}], ['git commit -C HEAD', { cwd: reused }], ['git commit --amend --no-edit', { cwd: reused }]]) {
+    const r = await send(cmd, opts);
+    assert.equal(problem(r, 'deny', 'secret-token'), '', cmd);
+    assert.equal(r.log[0].tokenClass, 'github-token');
+    assert.ok(!JSON.stringify(r.log).includes(T.token), 'the log never holds the token');
+  }
+});
+
+test('--git-dir and --work-tree (= and space forms) aim every git call at the other repository, not the folder the command runs in', async () => {
+  const dirty = mkRepo({ staged: { 'a.txt': `x = "${T.token}"\n` } }); // the folder the command runs in: its staged token is not part of the commit
+  const target = mkRepo({ staged: { 'b.txt': 'fine\n' } });
+  const bad = mkRepo({ staged: { 'b.txt': `y = "${T.token}"\n` } });
+  const via = (repo, form) => (form === '=' ? `git --git-dir=${repo}/.git --work-tree=${repo} commit -m "feat: x"` : `git --git-dir ${repo}/.git --work-tree ${repo} commit -m "feat: x"`);
+  for (const form of ['=', ' ']) {
+    assert.equal(silent(await send(via(target, form), { cwd: dirty })), '', `target repo is clean (${form})`);
+    assert.equal(problem(await send(via(bad, form), { cwd: dirty }), 'deny', 'diff-secret-token'), '', `target repo holds a token (${form})`);
+    assert.equal(problem(await send(via(bad, form), { cwd: R }), 'deny', 'diff-secret-token'), '', `from a folder that is no repository (${form})`);
+  }
+  assert.equal(silent(await send(`git -C ${R} --git-dir=${target}/.git --work-tree=${target} commit -m "feat: x"`, { cwd: dirty })), '', '-C then the git dir options');
+  const rel = mkRepo({ staged: { 'b.txt': `y = "${T.token}"\n` } });
+  assert.equal(problem(await send(`git --git-dir=.git --work-tree=. commit -m "feat: x"`, { cwd: rel }), 'deny', 'diff-secret-token'), '', 'relative paths follow the command folder');
+});
+
+test('a commit costs at most 2 git processes, 3 with -a or a path (one read of the repo state, one diff per scope)', async () => {
+  const count = async (cmd, cwd) => {
+    const trace = path.join(root, `trace-${++made}.txt`);
+    const r = await send(cmd, { cwd, env: { GIT_TRACE: trace } });
+    assert.equal(silent(r), '', cmd);
+    return fs.readFileSync(trace, 'utf8').split('\n').filter((l) => /trace: built-in: git /.test(l)).length;
+  };
+  const dirty = mkRepo({ modified: { 'a.txt': 'two\n' }, staged: { 'c.txt': 'x\n' } });
+  assert.ok(await count('git commit -m "feat: x"', dirty) <= 2, 'staged only');
+  assert.ok(await count('git commit -am "feat: x"', dirty) <= 3, 'with -a');
+  assert.ok(await count('git commit a.txt -m "feat: x"', dirty) <= 3, 'with a path');
+});
+
+test('the first commit of a repository (no HEAD yet) on a protected branch is denied; on a feature branch it is not', async () => {
+  const fresh = (branch) => {
+    const repo = fwd(path.join(root, `fresh${++made}`));
+    fs.mkdirSync(repo, { recursive: true });
+    git(repo, 'init', '-q', '-b', branch);
+    write(repo, 'a.txt', 'one\n');
+    git(repo, 'add', 'a.txt');
+    APPROVED.push({ repo, branch, plan: 'plan.md', until: '2999-12-31' });
+    return repo;
+  };
+  assert.equal(problem(await send('git commit -m "feat: x"', { cwd: fresh('main') }), 'deny', 'protected-branch'), '');
+  assert.equal(silent(await send('git commit -m "feat: x"', { cwd: fresh('feat/first') })), '');
+});
+
 test('a staged sensitive file is denied; templates and deletions are not; -a also covers tracked modified files', async () => {
   const staged = mkRepo({ staged: { '.env': 'A=1\n' } });
   assert.equal(problem(await send('git commit -m "feat: x"', { cwd: staged }), 'deny', 'staged-sensitive'), '');
@@ -153,7 +212,7 @@ test('a staged sensitive file is denied; templates and deletions are not; -a als
 
 test('added lines are scanned for ids and token shapes; removed lines and unstaged changes are not', async (t) => {
   const cases = [
-    [`token = "${T.token}"\n`, 'diff-secret-token'], [`// ${T.id}\n`, 'diff-internal-id'], [`see ${T.folder}\n`, 'diff-internal-id'], ['note S41 here\n', 'diff-internal-id'], [`path ${T.ws}\n`, 'diff-internal-id'],
+    [`token = "${T.token}"\n`, 'diff-secret-token'], [`// ${T.id}\n`, 'diff-internal-id'], [`path ${T.ws}\n`, 'diff-internal-id'],
   ];
   for (const [line, rule] of cases) {
     const r = mkRepo({ staged: { 'src/new.txt': `fine\n${line}` } });
@@ -162,6 +221,9 @@ test('added lines are scanned for ids and token shapes; removed lines and unstag
     assert.ok(!JSON.stringify(res.log).includes(T.token), 'the log never holds the token');
   }
   assert.equal((await send('git commit -m "feat: x"', { cwd: mkRepo({ staged: { 'a.txt': `x = "${T.token}"\n` } }) })).log[0].tokenClass, 'github-token');
+  // arithmetic, a folder-style name, an AWS service and a cache level are not ids on a line the commit adds
+  const plain = mkRepo({ staged: { 'src/calc.js': `const left = 404 - used;\nconst note = "see ${T.folder}";\n// S3 bucket, L2 cache, S41\n` } });
+  assert.equal(silent(await send('git commit -m "feat: x"', { cwd: plain })), '', 'plain lines are not ids');
   const removed = mkRepo({ base: { 'old.txt': `${T.token}\n` } });
   fs.rmSync(`${removed}/old.txt`);
   git(removed, 'add', 'old.txt');
@@ -214,9 +276,9 @@ test('a missing private-terms file skips the check and is logged once per guard 
 });
 
 test('log mode (the default) never blocks: exit 0, no output, would-deny lines without the message', async () => {
-  const r = await send(`git commit -m "update ${T.token} and S41"`, { mode: 'log' });
+  const r = await send(`git commit -m "update ${T.token} and ${T.id}"`, { mode: 'log' });
   assert.deepEqual([r.status, r.stdout], [0, '']);
-  assert.deepEqual(r.log.filter((l) => l.verdict === 'would-deny').map((l) => l.rule).sort(), ['commit-format', 'internal-id']);
+  assert.deepEqual(r.log.filter((l) => l.verdict === 'would-deny').map((l) => l.rule).sort(), ['commit-format', 'internal-id', 'secret-token']);
   assert.ok(!JSON.stringify(r.log).includes('update'));
 });
 

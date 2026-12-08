@@ -17,7 +17,10 @@ const CONVENTIONAL = /^(?:feat|fix|docs|style|refactor|perf|test|build|ci|chore|
 const UNRESOLVED = /\$\(|`|\$\{|\$[A-Za-z_]/; // a substitution or variable: the shell decides the text
 const HEREDOC_SUBST = /^\$\(\s*cat\s+<<-?\s*(['"]?)(\w+)\1[ \t]*\n([\s\S]*?)\n\t*\2[ \t]*\n?\s*\)$/;
 // Detection patterns for text that must stay out of commits. Built from pieces where a literal would trip the repo's own scans.
-const ID_PATTERNS = [/\b\d{3} - /, /\b[A-Z]\d+-[A-Z]\d+\b/, /\b[SL]\d{1,4}\b/, new RegExp(`${'Initial'}[\\\\/]workspace`, 'i'), new RegExp(['kaizen', 'handshake'].join('-'), 'i')];
+// Task-id forms and private paths are ids anywhere. An item folder name ("007 - Setup") is one in a message only: on an added
+// line `404 - used` is arithmetic. A bare `S3` or `L2` is not flagged at all (an AWS service, a cache level).
+const DIFF_ID_PATTERNS = [/\b[A-Z]\d+-[A-Z]\d+\b/, new RegExp(`${'Initial'}[\\\\/]workspace`, 'i'), new RegExp(['kaizen', 'handshake'].join('-'), 'i')];
+const ID_PATTERNS = [/\b\d{3} - [A-Z]/, ...DIFF_ID_PATTERNS];
 const WORKFLOW_PATTERNS = [/\bhub decision\b/i, /\bas agreed\b/i];
 const AI_PATTERNS = [
   /co-authored-by\s*:/i, /\bgenerated (?:with|by)\b/i, /\u{1F916}/u, /noreply@anthropic\.com/i,
@@ -26,7 +29,7 @@ const AI_PATTERNS = [
 const ownerQuote = (reason) => /["“][^"”]{3,}["”]/.test(reason);
 
 const NAMES = [
-  'commit-format', 'ai-attribution', 'internal-id', 'workflow-phrase', 'private-term', 'diff-internal-id', 'diff-secret-token',
+  'commit-format', 'ai-attribution', 'internal-id', 'workflow-phrase', 'private-term', 'secret-token', 'diff-internal-id', 'diff-secret-token',
   'staged-sensitive', 'protected-branch', 'unapproved-work', 'unreadable-message', 'private-terms-missing',
 ];
 
@@ -40,19 +43,23 @@ function git(dir, env, args, okStatus = [0]) {
   return r;
 }
 
-// `git [-C dir] [-c k=v] <sub> <rest>`
+// `git [-C dir] [-c k=v] [--git-dir=d] [--work-tree=d] <sub> <rest>`; the two repository options come back as GIT_* values.
 function gitArgs(argv) {
   const dirs = [];
+  const repo = {};
   let i = 1;
   for (; i < argv.length && argv[i].startsWith('-'); i++) {
+    const m = /^--(git-dir|work-tree)(?:=(.*))?$/s.exec(argv[i]);
     if (argv[i] === '-C') dirs.push(argv[++i] ?? '.');
-    else if (/^(?:-c|--git-dir|--work-tree|--namespace)$/.test(argv[i])) i++;
+    else if (m) repo[m[1] === 'git-dir' ? 'GIT_DIR' : 'GIT_WORK_TREE'] = m[2] ?? argv[++i] ?? '';
+    else if (/^(?:-c|--namespace)$/.test(argv[i])) i++;
   }
-  return { sub: argv[i], rest: argv.slice(i + 1), dirs };
+  return { sub: argv[i], rest: argv.slice(i + 1), dirs, repo };
 }
 
 // The options of `git commit` that decide the message and the files: -m -F -C -c --trailer --amend --no-edit -a and paths.
-function commitOptions(rest) {
+// `lit[i]` (from the parser) is true when rest[i] holds nothing the shell would expand; each message keeps it.
+function commitOptions(rest, lit) {
   const o = { messages: [], files: [], reuse: [], trailers: [], paths: [], all: false, amend: false, noEdit: false, generated: false };
   for (let i = 0; i < rest.length; i++) {
     const a = rest[i];
@@ -60,7 +67,7 @@ function commitOptions(rest) {
     if (a.startsWith('--')) {
       const [name, ...v] = a.slice(2).split('=');
       const value = () => (v.length ? v.join('=') : rest[++i] ?? '');
-      if (name === 'message') o.messages.push(value());
+      if (name === 'message') o.messages.push({ text: value(), lit: lit[i] }); // value() first: it may move i to the value's word
       else if (name === 'file') o.files.push(value());
       else if (name === 'reuse-message' || name === 'reedit-message') o.reuse.push(value());
       else if (name === 'trailer') o.trailers.push(value());
@@ -75,7 +82,7 @@ function commitOptions(rest) {
         if (ch === 'a') o.all = true;
         else if ('mFCct'.includes(ch)) {
           const value = a.slice(k + 1) || rest[++i] || '';
-          if (ch === 'm') o.messages.push(value); else if (ch === 'F') o.files.push(value); else if (ch !== 't') o.reuse.push(value);
+          if (ch === 'm') o.messages.push({ text: value, lit: lit[i] }); else if (ch === 'F') o.files.push(value); else if (ch !== 't') o.reuse.push(value);
           break;
         }
       }
@@ -128,19 +135,20 @@ function analyze(ctx) {
       continue;
     }
     if (c.name !== 'git') continue;
-    const { sub, rest, dirs } = gitArgs(c.argv);
+    const { sub, rest, dirs, repo } = gitArgs(c.argv);
     if (sub !== 'commit') continue;
     const dir = dirs.reduce((base, d) => normalizePath(d, { cwd: base }), cwd);
     const env = {};
-    for (const k of ['GIT_DIR', 'GIT_INDEX_FILE', 'GIT_WORK_TREE']) if (c.env[k] && !/[$%`]/.test(c.env[k])) env[k] = normalizePath(c.env[k], { cwd: dir });
-    const o = commitOptions(rest);
+    const given = { ...c.env, ...repo }; // the command-line options win over an environment prefix, as in git
+    for (const k of ['GIT_DIR', 'GIT_INDEX_FILE', 'GIT_WORK_TREE']) if (given[k] && !/[$%`]/.test(given[k])) env[k] = normalizePath(given[k], { cwd: dir });
+    const o = commitOptions(rest, (c.literal ?? []).slice(c.argv.length - rest.length));
 
     // ---- message ----
     const parts = [];
     let unreadable = false;
     for (const m of o.messages) {
-      const h = HEREDOC_SUBST.exec(m);
-      if (h) parts.push(h[3]); else if (UNRESOLVED.test(m)) unreadable = true; else parts.push(m);
+      const h = HEREDOC_SUBST.exec(m.text);
+      if (h) parts.push(h[3]); else if (!m.lit && UNRESOLVED.test(m.text)) unreadable = true; else parts.push(m.text);
     }
     for (const f of o.files) {
       if (f === '-' || f === '/dev/stdin') { if (c.heredocs.length) parts.push(c.heredocs.join('')); else unreadable = true; } else {
@@ -167,31 +175,48 @@ function analyze(ctx) {
         add('private-terms-missing', 'info', 'private-terms.txt does not exist: the private-term check is skipped.', '');
       }
     } else if (terms.some((t) => text.toLowerCase().includes(t))) fail('private-term', 'The commit message holds a private term.', 'remove company, client and people names from the message.');
+    const messageClass = tokenClass(text);
+    if (messageClass) add('secret-token', 'deny', 'The commit message holds a token-shaped secret.', 'remove the secret from the message and rotate it if it was real.', { tokenClass: messageClass });
 
     // ---- what the commit adds ----
-    const top = git(dir, env, ['rev-parse', '--show-toplevel']).stdout.trim();
-    // The index, plus the working tree of tracked files with -a / --all or of the named paths.
+    // One call reads the repository root and the branch. An unborn HEAD (first commit) makes it exit 128 after printing both
+    // lines, with the branch as the literal HEAD, as a detached HEAD does: the name comes from symbolic-ref then.
+    const state = git(dir, env, ['rev-parse', '--show-toplevel', '--abbrev-ref', 'HEAD'], [0, 128]);
+    const [top, abbrev] = state.stdout.split('\n').map((l) => l.trim());
+    if (!top) throw new Error(`git rev-parse failed: ${state.stderr.trim().slice(0, 200)}`);
+    // The index, plus the working tree of tracked files with -a / --all or of the named paths. One diff per scope gives the
+    // file names (the raw block of -z output, ended by an empty field) and the patch.
     const scopes = [['--cached'], ...(o.all || o.paths.length ? [[]] : [])];
     const names = [];
     const lines = [];
     for (const scope of scopes) {
-      const base = ['diff', ...scope, '--no-ext-diff', '--no-textconv'];
       const only = !scope.length && !o.all ? ['--', ...o.paths] : [];
-      names.push(...git(dir, env, [...base, '--name-only', '-z', '--diff-filter=d', ...only]).stdout.split('\0').filter(Boolean));
+      const out = git(dir, env, ['diff', ...scope, '--no-ext-diff', '--no-textconv', '-U0', '--raw', '-z', '--patch', '--diff-filter=d', ...only]).stdout;
+      const cut = out.indexOf('\0\0');
+      const fields = (cut < 0 ? out : out.slice(0, cut)).split('\0');
+      for (let k = 0; k < fields.length; k++) {
+        if (!fields[k].startsWith(':')) continue;
+        const two = /^[RC]/.test(fields[k].split(' ').pop()); // a rename or copy lists the old name, then the new one
+        names.push(fields[k + (two ? 2 : 1)]);
+        k += two ? 2 : 1;
+      }
       let hunk = false;
-      for (const l of git(dir, env, [...base, '-U0', ...only]).stdout.split('\n')) {
+      for (const l of (cut < 0 ? '' : out.slice(cut + 2)).split('\n')) {
         if (l.startsWith('diff --git')) hunk = false; else if (l.startsWith('@@')) hunk = true; else if (hunk && l.startsWith('+')) lines.push(l.slice(1));
       }
     }
     if (names.some((n) => sensitiveKind(n, { cwd: top }))) add('staged-sensitive', 'deny', 'The commit includes a sensitive file (environment file, key, credential or SSH folder).', 'unstage it with git restore --staged <file> and keep secrets out of git.');
     const added = lines.join('\n');
-    if (ID_PATTERNS.some((re) => re.test(added))) fail('diff-internal-id', 'A line the commit adds holds an internal id or a private note path.', 'remove the id or path from the added lines.');
+    if (DIFF_ID_PATTERNS.some((re) => re.test(added))) fail('diff-internal-id', 'A line the commit adds holds an internal id or a private note path.', 'remove the id or path from the added lines.');
     const cls = tokenClass(added);
     if (cls) add('diff-secret-token', 'deny', 'A line the commit adds holds a token-shaped secret.', 'remove the secret from the added lines and rotate it if it was real.', { tokenClass: cls });
 
     // ---- branch and approval ----
-    const head = git(dir, env, ['symbolic-ref', '--short', '-q', 'HEAD'], [0, 1]);
-    const branch = head.status === 0 ? head.stdout.trim() : null; // null: detached HEAD
+    let branch = abbrev; // null: detached HEAD
+    if (abbrev === 'HEAD') {
+      const head = git(dir, env, ['symbolic-ref', '--short', '-q', 'HEAD'], [0, 1]);
+      branch = head.status === 0 ? head.stdout.trim() : null;
+    }
     if (PROTECTED_BRANCHES.has(branch)) fail('protected-branch', 'Commits on main, master, developer and develop are not allowed.', 'commit on a feature branch and let the owner merge.');
     if (isMain) {
       const why = approval(top, branch);
