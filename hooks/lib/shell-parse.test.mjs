@@ -1,0 +1,192 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { parse } from './shell-parse.mjs';
+
+// Drive letters are written as <C> and turned into `C:` here, so no test line carries a literal drive path.
+const fix = (s) => s.replace(/<([A-Za-z])>/g, '$1:');
+const show = (c) => c.argv.map((w) => (w === '' || /\s/.test(w) ? `<${w}>` : w)).join(' ');
+const shown = (r) => r.commands.map(show);
+const b64 = (text) => Buffer.from(text, 'utf16le').toString('base64');
+const quote = (s) => `'${s.replace(/'/g, "'\\''")}'`;
+const wrap = (command, levels) => (levels === 0 ? command : wrap(`bash -c ${quote(command)}`, levels - 1));
+
+// [shell, command, commands as argv text (words with spaces in <>), optional extra check]
+const rawCorpus = [
+  // simple commands, quoting and escapes
+  ['sh', 'ls -la', ['ls -la']],
+  ['sh', 'rm -rf /tmp/x', ['rm -rf /tmp/x']],
+  ['sh', 'echo "a b"  \'c d\'', ['echo <a b> <c d>']],
+  ['sh', 'rm -rf "<C>/Program Files/x"', ['rm -rf <<C>/Program Files/x>']],
+  ['sh', "cat 'it'\\''s'", ["cat it's"]],
+  ['sh', 'echo a\\ b', ['echo <a b>']],
+  ['sh', 'echo "a\\"b" "c\\d"', ['echo a"b c\\d']],
+  ['sh', 'git -C "/my repo" commit -m x', ['git -C </my repo> commit -m x']],
+  ['sh', 'echo "a && b" \';\'', ['echo <a && b> ;']],
+  // separators, comments, continuation
+  ['sh', 'a && b || c ; d | e', ['a', 'b', 'c', 'd', 'e']],
+  ['sh', 'a;b', ['a', 'b']],
+  ['sh', 'a\nb', ['a', 'b']],
+  ['sh', 'a\r\nb', ['a', 'b']],
+  ['sh', 'rm \\\n-rf x', ['rm -rf x']],
+  ['sh', 'sleep 1 &', ['sleep 1']],
+  ['sh', 'echo hi # note', ['echo hi']],
+  ['sh', '# note\nrm x', ['rm x']],
+  ['sh', 'echo a#b', ['echo a#b']],
+  ['sh', 'if true; then rm x; fi', ['true', 'rm x']],
+  ['sh', 'for f in a b; do rm $f; done', ['for f in a b', 'rm $f']],
+  ['sh', '{ rm x; }', ['rm x']],
+  ['sh', '(cd /x && rm y)', ['cd /x', 'rm y']],
+  // env prefixes and pass-through wrappers
+  ['sh', 'GIT_DIR=/x/.git git commit -m hi', ['git commit -m hi'], (r) => assert.deepEqual(r.commands[0].env, { GIT_DIR: '/x/.git' })],
+  ['sh', 'A=1 B="two words" cmd', ['cmd'], (r) => assert.deepEqual(r.commands[0].env, { A: '1', B: 'two words' })],
+  ['sh', 'FOO=bar', []],
+  ['sh', 'env FOO=1 rm -rf x', ['rm -rf x'], (r) => assert.deepEqual(r.commands[0].env, { FOO: '1' })],
+  ['sh', 'nohup rm x &', ['rm x']],
+  ['sh', 'time rm x', ['rm x']],
+  ['sh', 'exec rm x', ['rm x']],
+  ['sh', 'command -v git', ['command -v git']],
+  // redirections
+  ['sh', 'echo x > out.txt 2>&1', ['echo x'], (r) => assert.deepEqual(r.commands[0].redirects, [{ op: '>', target: 'out.txt' }, { op: '>&', target: '1' }])],
+  ['sh', 'cat < in.txt >> log', ['cat'], (r) => assert.deepEqual(r.commands[0].redirects, [{ op: '<', target: 'in.txt' }, { op: '>>', target: 'log' }])],
+  ['sh', 'echo a>b', ['echo a'], (r) => assert.deepEqual(r.commands[0].redirects, [{ op: '>', target: 'b' }])],
+  // shell wrappers, eval, find -exec
+  ['sh', "bash -c 'rm -rf x'", ['bash -c <rm -rf x>', 'rm -rf x']],
+  ['sh', 'sh -c "rm x; ls"', ['sh -c <rm x; ls>', 'rm x', 'ls']],
+  ['sh', "bash -lc 'rm x'", ['bash -lc <rm x>', 'rm x']],
+  ['sh', "bash --norc -c 'rm x'", ['bash --norc -c <rm x>', 'rm x']],
+  ['sh', "/bin/bash -c 'rm x'", ['/bin/bash -c <rm x>', 'rm x']],
+  ['sh', 'bash script.sh -c foo', ['bash script.sh -c foo']],
+  ['sh', 'eval "rm -rf x"', ['eval <rm -rf x>', 'rm -rf x']],
+  ['sh', 'eval rm -rf x', ['eval rm -rf x', 'rm -rf x']],
+  ['sh', 'find . -name x -exec rm -rf {} \\;', ['find . -name x -exec rm -rf {} ;', 'rm -rf {}']],
+  ['sh', 'find . -exec rm {} +', ['find . -exec rm {} +', 'rm {}']],
+  // substitutions
+  ['sh', 'echo `rm x`', ['echo <`rm x`>', 'rm x']],
+  ['sh', 'echo $(rm x)', ['echo <$(rm x)>', 'rm x']],
+  ['sh', 'echo "$(rm x)"', ['echo <$(rm x)>', 'rm x']],
+  ['sh', "echo '$(rm x)'", ['echo <$(rm x)>']],
+  ['sh', 'echo $(echo $(rm x))', ['echo <$(echo $(rm x))>', 'echo <$(rm x)>', 'rm x']],
+  ['sh', 'diff <(ls a) <(ls b)', ['diff <<(ls a)> <<(ls b)>', 'ls a', 'ls b']],
+  ['sh', 'echo $((1+2))', ['echo $((1+2))']],
+  // heredocs
+  ['sh', 'cat <<EOF\nrm -rf x\nEOF', ['cat'], (r) => assert.deepEqual(r.commands[0].heredocs, ['rm -rf x\n'])],
+  ['sh', 'cat <<EOF\n$(rm x)\nEOF', ['cat', 'rm x']],
+  ['sh', "cat <<'EOF'\n$(rm x)\nEOF", ['cat']],
+  ['sh', 'bash <<EOF\nrm x\nEOF', ['bash', 'rm x']],
+  ['sh', 'cat <<-EOF\n\tx\n\tEOF\nrm y', ['cat', 'rm y']],
+  ['sh', 'cat <<EOF | grep a\nx\nEOF', ['cat', 'grep a'], (r) => assert.deepEqual(r.commands[0].heredocs, ['x\n'])],
+  ['sh', 'git commit -m "$(cat <<\'EOF\'\nfix: it\'s (done)\nEOF\n)" && ls', null, (r) => {
+    assert.deepEqual(r.commands.map((c) => c.name), ['git', 'cat', 'ls']);
+    assert.deepEqual(r.commands[1].heredocs, ["fix: it's (done)\n"]);
+    assert.equal(r.unknown, null);
+  }],
+  // PowerShell dialect
+  ['powershell', "Remove-Item -Recurse -Force '<C>\\a b'", ['Remove-Item -Recurse -Force <<C>\\a b>']],
+  ['powershell', 'rm -r "<C>\\x"; ls', ['rm -r <C>\\x', 'ls']],
+  ['powershell', 'Remove-Item <C>\\a\\b', ['Remove-Item <C>\\a\\b']],
+  ['powershell', "Write-Host 'it''s'", ["Write-Host it's"]],
+  ['powershell', 'Write-Host "a`"b"', ['Write-Host a"b']],
+  ['powershell', 'Write-Host "a""b"', ['Write-Host a"b']],
+  ['powershell', '& "<C>\\Program Files\\x\\y.exe" a', ['<<C>\\Program Files\\x\\y.exe> a']],
+  ['powershell', 'Get-ChildItem | ForEach-Object { Remove-Item $_ }', ['Get-ChildItem', 'ForEach-Object', 'Remove-Item $_']],
+  ['powershell', 'Get-Content ${env:HOME}', ['Get-Content ${env:HOME}']],
+  ['powershell', 'Write-Host $(Remove-Item x)', ['Write-Host <$(Remove-Item x)>', 'Remove-Item x']],
+  ['powershell', 'a && b', ['a', 'b']],
+  ['powershell', 'powershell.exe -c "rm x"', ['powershell.exe -c <rm x>', 'rm x']],
+  // PowerShell and cmd called from bash
+  ['sh', 'powershell -Command "Remove-Item -Recurse x"', ['powershell -Command <Remove-Item -Recurse x>', 'Remove-Item -Recurse x']],
+  ['sh', 'powershell.exe -NoProfile -c "rm -r x"', ['powershell.exe -NoProfile -c <rm -r x>', 'rm -r x']],
+  ['sh', "pwsh -c 'rm -r x'", ['pwsh -c <rm -r x>', 'rm -r x']],
+  ['sh', 'pwsh.exe -Command "rm -r x"', ['pwsh.exe -Command <rm -r x>', 'rm -r x']],
+  ['sh', `powershell -EncodedCommand ${b64('Remove-Item -Recurse x')}`, [`powershell -EncodedCommand ${b64('Remove-Item -Recurse x')}`, 'Remove-Item -Recurse x']],
+  ['sh', `powershell -NoProfile -enc ${b64('rm x; ls')}`, [`powershell -NoProfile -enc ${b64('rm x; ls')}`, 'rm x', 'ls']],
+  ['sh', 'powershell -NoProfile -ExecutionPolicy Bypass -Command "rm x; ls"', ['powershell -NoProfile -ExecutionPolicy Bypass -Command <rm x; ls>', 'rm x', 'ls']],
+  ['sh', 'powershell Remove-Item x', ['powershell Remove-Item x', 'Remove-Item x']],
+  ['sh', 'powershell -Command Remove-Item -Recurse x', ['powershell -Command Remove-Item -Recurse x', 'Remove-Item -Recurse x']],
+  ['sh', 'powershell -File script.ps1', ['powershell -File script.ps1']],
+  ['sh', 'cmd /c "del /q x"', ['cmd /c <del /q x>', 'del /q x']],
+  ['sh', 'cmd.exe /d /c rmdir /s /q x', ['cmd.exe /d /c rmdir /s /q x', 'rmdir /s /q x']],
+  ['sh', 'cmd /k "dir"', ['cmd /k dir', 'dir']],
+  ['powershell', 'cmd /c "del x"', ['cmd /c <del x>', 'del x']],
+  // cmd dialect
+  ['cmd', 'rd /s /q "<C>\\a b" & echo done', ['rd /s /q <<C>\\a b>', 'echo done']],
+  ['cmd', 'echo a^&b', ['echo a&b']],
+  ['cmd', 'del x && del y || del z', ['del x', 'del y', 'del z']],
+  ['cmd', 'del "<C>\\Program Files\\x" | more', ['del <<C>\\Program Files\\x>', 'more']],
+  ['cmd', 'echo %PATH% > out.txt', ['echo %PATH%'], (r) => assert.deepEqual(r.commands[0].redirects, [{ op: '>', target: 'out.txt' }])],
+];
+const corpus = rawCorpus.map(([shell, command, expected, check]) => [shell, fix(command), expected?.map(fix) ?? expected, check]);
+
+test(`the corpus of ${corpus.length} commands splits into the expected commands`, () => {
+  assert.ok(corpus.length >= 50);
+  for (const [shell, command, expected, check] of corpus) {
+    const r = parse(command, shell);
+    if (expected) assert.deepEqual(shown(r), expected, `${shell}: ${JSON.stringify(command)}`);
+    if (expected && !check) assert.equal(r.unknown, null, `unknown for ${shell}: ${JSON.stringify(command)}`);
+    if (check) check(r);
+  }
+  console.log(`shell-parse corpus: ${corpus.length} commands`);
+});
+
+test('every command has its name, depth and way in', () => {
+  const [outer, inner] = parse('/usr/bin/BASH.exe -c "rm x"').commands;
+  assert.equal(outer.name, 'bash');
+  assert.equal(outer.depth, 0);
+  assert.equal(outer.via, '');
+  assert.equal(outer.shell, 'sh');
+  assert.equal(inner.name, 'rm');
+  assert.equal(inner.depth, 1);
+  assert.equal(inner.via, 'bash');
+  assert.equal(parse('echo $(rm x)').commands[1].via, 'subst');
+  assert.equal(parse('powershell -c "rm x"').commands[1].shell, 'powershell');
+  assert.equal(parse('cmd /c "del x"').commands[1].shell, 'cmd');
+});
+
+test('a wrapper nested 4 deep is unwrapped; 5 deep returns unknown', () => {
+  const four = parse(wrap('rm x', 4));
+  assert.equal(four.unknown, null);
+  assert.equal(four.commands.at(-1).name, 'rm');
+  assert.equal(four.commands.at(-1).depth, 4);
+  const five = parse(wrap('rm x', 5));
+  assert.match(five.unknown, /deep/);
+  assert.ok(!five.commands.some((c) => c.name === 'rm'));
+});
+
+test('an unknown wrapper, a command built at run time or an unreadable script returns unknown', () => {
+  const unknown = [
+    ['sh', 'xargs rm -rf'],
+    ['sh', 'sudo rm x'],
+    ['sh', "ssh host 'rm x'"],
+    ['sh', '$cmd arg'],
+    ['sh', 'env -i rm x'],
+    ['sh', 'time -p rm x'],
+    ['sh', 'bash -c'],
+    ['sh', 'powershell -EncodedCommand !!!'],
+    ['sh', 'powershell -Command'],
+    ['powershell', 'Invoke-Expression "rm x"'],
+    ['powershell', 'iex $text'],
+    ['powershell', 'Start-Process foo'],
+    ['powershell', '& $cmd arg'],
+    ['cmd', '%X% foo'],
+    ['cmd', 'start foo'],
+  ];
+  for (const [shell, command] of unknown) {
+    const r = parse(command, shell);
+    assert.equal(typeof r.unknown, 'string', `${shell}: ${command}`);
+    assert.ok(r.unknown.length > 0);
+  }
+});
+
+test('the hatch comment is read only from line 1', () => {
+  assert.deepEqual(parse('# kaizen-allow rm-outside: cleaning up\nrm -rf x').hatch, { rule: 'rm-outside', reason: 'cleaning up' });
+  assert.deepEqual(shown(parse('# kaizen-allow rm-outside: cleaning up\nrm -rf x')), ['rm -rf x']);
+  assert.equal(parse('rm -rf x\n# kaizen-allow rm-outside: cleaning up').hatch, null);
+  assert.equal(parse('\n# kaizen-allow rm-outside: cleaning up\nrm x').hatch, null);
+  assert.equal(parse('# kaizen-allow rm-outside:\nrm x').hatch, null);
+  assert.equal(parse('echo hi').hatch, null);
+  assert.deepEqual(parse('# kaizen-allow a-b: why\r\nrm x', 'powershell').hatch, { rule: 'a-b', reason: 'why' });
+});
+
+test('empty and non-string input parse to nothing', () => {
+  for (const v of ['', '   ', undefined, null]) assert.deepEqual(parse(v), { hatch: null, commands: [], unknown: null });
+});

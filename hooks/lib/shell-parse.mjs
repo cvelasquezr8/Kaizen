@@ -1,0 +1,280 @@
+// Shell command parser for the guard hooks. It does not run or expand anything: it splits a command line into simple
+// commands the way bash, PowerShell and cmd would, and looks inside the wrappers that run another command line
+// (bash -c, eval, $( ), backticks, heredoc bodies, powershell -Command / -EncodedCommand, cmd /c, find -exec).
+//
+//   parse(command, shell = 'sh')  // shell: 'sh' | 'powershell' | 'cmd'
+//   -> { hatch, commands, unknown }
+//   hatch    = { rule, reason } read from line 1 only, or null (see guard-core parseHatch)
+//   commands = [{ argv, name, env, redirects: [{ op, target }], heredocs: [body], depth, shell, via }]
+//              name = lowercase program name without folder or .exe/.cmd/.bat/.com; depth = how many wrappers deep;
+//              via = what unwrapped it ('' at top level, 'subst' for $( ) and backticks, else the wrapper's name)
+//   unknown  = null, or the first reason a part could not be read (unknown wrapper, command built at run time,
+//              more than MAX_DEPTH levels). A guard answers ask for it.
+// shortcut: variables are never expanded (a word keeps its raw text, `$HOME` included), `$'..'` quoting and PowerShell
+// here-strings are read as plain words, and `bash <<EOF` is the only stdin-fed shell; upgrade when a corpus case needs it.
+import { parseHatch } from './guard-core.mjs';
+
+const MAX_DEPTH = 4;
+const ASSIGN = /^[A-Za-z_]\w*=/;
+const KEYWORDS = new Set(['if', 'then', 'elif', 'else', 'do', 'while', 'until', '!', '{', '}', 'fi', 'done', 'esac']);
+const PASS = new Set(['env', 'command', 'exec', 'nohup', 'time']); // run the next command as it is
+const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'ash']);
+// Programs that run another command line this parser cannot read.
+const UNREADABLE = new Set(['xargs', 'sudo', 'su', 'doas', 'ssh', 'wsl', 'watch', 'timeout', 'start', 'start-process', 'invoke-expression', 'iex', 'invoke-command', 'icm']);
+const PS_TAKES_ARG = /^-(executionpolicy|ep|windowstyle|w|inputformat|outputformat|version|configurationname|workingdirectory|wd|psconsolefile|encodedarguments)$/i;
+
+const quote = (w) => `'${w.replace(/'/g, "'\\''")}'`;
+const isParam = (a, full, min) => a.length - 1 >= min && full.startsWith(a.slice(1).toLowerCase());
+const blank = () => ({ words: [], redirects: [], heredocs: [], subs: [] });
+const dynamic = (w, shell) => (shell === 'sh' ? /[$`]/ : shell === 'powershell' ? /^\$/ : /%/).test(w);
+
+// Index just past the heredoc that starts at `<<` in t (its body and closing delimiter line), or i + 2 when it has no delimiter.
+function skipHeredoc(t, i) {
+  const m = /^<<(-?)[ \t]*(?:'([^']*)'|"([^"]*)"|\\?([^\s;|&()<>]+))/.exec(t.slice(i));
+  const start = t.indexOf('\n', i);
+  if (!m || start < 0) return m ? t.length : i + 2;
+  const delim = m[2] ?? m[3] ?? m[4];
+  for (let p = start + 1; p < t.length;) {
+    const e = t.indexOf('\n', p);
+    const line = t.slice(p, e < 0 ? t.length : e);
+    p = e < 0 ? t.length : e + 1;
+    if ((m[1] ? line.replace(/^\t+/, '') : line) === delim) return p;
+  }
+  return t.length;
+}
+
+// Index of the `)` that closes a `$(` or `(` whose body starts at i; quotes and heredocs inside are skipped.
+function closeParen(t, i) {
+  for (let depth = 1; i < t.length;) {
+    const c = t[i];
+    if (c === '\\') i += 2;
+    else if (c === "'" || c === '"') {
+      let k = i + 1;
+      while (k < t.length && t[k] !== c) k += c === '"' && t[k] === '\\' ? 2 : 1;
+      i = k + 1;
+    } else if (c === '<' && t[i + 1] === '<' && t[i + 2] !== '<') i = skipHeredoc(t, i);
+    else if (c === '(') { depth++; i++; } else if (c === ')') { if (--depth === 0) return i; i++; } else i++;
+  }
+  return t.length;
+}
+
+// A `$( )` or backtick substitution at j: { raw, inner, next, arith }, or null.
+function substAt(t, j, sh) {
+  if (t[j] === '$' && t[j + 1] === '(') {
+    const end = closeParen(t, j + 2);
+    return { raw: t.slice(j, end + 1), inner: t.slice(j + 2, end), next: end + 1, arith: t[j + 2] === '(' };
+  }
+  if (sh && t[j] === '`') {
+    let k = j + 1;
+    while (k < t.length && t[k] !== '`') k += t[k] === '\\' ? 2 : 1;
+    return { raw: t.slice(j, k + 1), inner: t.slice(j + 1, k), next: k + 1, arith: false };
+  }
+  return null;
+}
+
+// Splits a command line into simple commands: { words, redirects, heredocs, subs } (subs = texts of $( ) and backticks).
+function split(input, shell) {
+  const s = input.replace(/\r\n?/g, '\n');
+  const sh = shell === 'sh';
+  const ps = shell === 'powershell';
+  const esc = sh ? '\\' : ps ? '`' : '^';
+  const cmds = [];
+  const pending = []; // heredocs waiting for their body at the next newline
+  let cur = blank();
+  let word = null; // null: no word in progress ('' is a real empty word)
+  let quoted = false;
+  let redir = null;
+  let braces = 0;
+  let i = 0;
+  const add = (t) => { word = (word ?? '') + t; };
+  const push = () => {
+    if (word === null) return;
+    if (redir) {
+      cur.redirects.push({ op: redir, target: word });
+      if (redir === '<<' || redir === '<<-') pending.push({ cmd: cur, delim: word, strip: redir === '<<-', quoted });
+      redir = null;
+    } else cur.words.push(word);
+    word = null;
+    quoted = false;
+  };
+  const end = () => {
+    push();
+    if (cur.words.length || cur.redirects.length) cmds.push(cur);
+    cur = blank();
+  };
+  const takeSubst = (r) => { add(r.raw); if (!r.arith) cur.subs.push(r.inner); i = r.next; };
+
+  while (i < s.length) {
+    const c = s[i];
+    if (c === '\n') {
+      end();
+      i++;
+      for (const h of pending.splice(0)) {
+        const lines = [];
+        while (i < s.length) {
+          const e = s.indexOf('\n', i);
+          const line = s.slice(i, e < 0 ? s.length : e);
+          i = e < 0 ? s.length : e + 1;
+          const text = h.strip ? line.replace(/^\t+/, '') : line;
+          if (text === h.delim) break;
+          lines.push(text);
+        }
+        const body = lines.map((l) => `${l}\n`).join('');
+        h.cmd.heredocs.push(body);
+        if (!h.quoted) for (let j = 0; j < body.length; j++) {
+          if (body[j] === '\\') j++;
+          else { const r = substAt(body, j, true); if (r) { if (!r.arith) h.cmd.subs.push(r.inner); j = r.next - 1; } }
+        }
+      }
+      continue;
+    }
+    if (c === ' ' || c === '\t') { push(); i++; continue; }
+    if (c === '#' && !(shell === 'cmd') && word === null) { while (i < s.length && s[i] !== '\n') i++; continue; }
+    if (c === esc) {
+      const n = s[i + 1];
+      if (n !== undefined && n !== '\n') add(n);
+      i += n === undefined ? 1 : 2;
+      continue;
+    }
+    if (c === "'" && shell !== 'cmd') {
+      let t = '';
+      let j = i + 1;
+      for (;;) {
+        const k = s.indexOf("'", j);
+        if (k < 0) { t += s.slice(j); j = s.length; break; }
+        t += s.slice(j, k);
+        j = k + 1;
+        if (ps && s[j] === "'") { t += "'"; j++; } else break;
+      }
+      add(t);
+      quoted = true;
+      i = j;
+      continue;
+    }
+    if (c === '"') {
+      add('');
+      quoted = true;
+      i++;
+      while (i < s.length) {
+        const d = s[i];
+        if (d === '"' && !(ps && s[i + 1] === '"')) break;
+        const r = substAt(s, i, sh);
+        if (r && shell !== 'cmd') takeSubst(r);
+        else if (d === '"') { add('"'); i += 2; } else if (d === esc && esc !== '^') {
+          const n = s[i + 1];
+          if (sh && !'"\\$`\n'.includes(n ?? '')) { add(d); i++; } else { if (n !== '\n') add(n ?? ''); i += 2; }
+        } else { add(d); i++; }
+      }
+      i++;
+      continue;
+    }
+    if (shell !== 'cmd' && (c === '$' || (sh && c === '`'))) {
+      const r = substAt(s, i, sh);
+      if (r) { takeSubst(r); continue; }
+    }
+    if (sh && (c === '<' || c === '>') && s[i + 1] === '(') {
+      const e = closeParen(s, i + 2);
+      add(s.slice(i, e + 1));
+      cur.subs.push(s.slice(i + 2, e));
+      i = e + 1;
+      continue;
+    }
+    const op = (sh ? /^(?:&>>|&>|<<<|<<-|<<|<>|>>|>\||>&|<&|<|>)/ : /^(?:>>|>&|<|>)/).exec(s.slice(i, i + 3));
+    if (op) {
+      if (/^\d+$/.test(word ?? '') && !quoted) word = null; // the fd of `2>`
+      push();
+      redir = op[0];
+      i += op[0].length;
+      continue;
+    }
+    if (s.startsWith('&&', i) || s.startsWith('||', i)) { end(); i += 2; continue; }
+    if (c === ';' || c === '|' || c === '&' || (sh && (c === '(' || c === ')'))) { end(); i++; continue; }
+    if (ps && c === '{' && s[i - 1] !== '$' && s[i - 1] !== '@') { end(); braces++; i++; continue; }
+    if (ps && c === '}' && braces > 0) { end(); braces--; i++; continue; }
+    add(c);
+    i++;
+  }
+  end();
+  return cmds;
+}
+
+const fail = (out, why) => { out.unknown ??= why; return []; };
+
+// What a command runs besides itself: [{ text, shell }] to parse next.
+function unwrap({ argv, name, heredocs }, out) {
+  const args = argv.slice(1);
+  if (SHELLS.has(name)) {
+    let i = 0;
+    for (; i < args.length && /^[-+]/.test(args[i]); i++) {
+      if (/^-[a-zA-Z]*c[a-zA-Z]*$/.test(args[i])) return args[i + 1] === undefined ? fail(out, `${name} -c has no script`) : [{ text: args[i + 1], shell: 'sh' }];
+      if (/^[-+]o$|^--(rcfile|init-file)$/.test(args[i])) i++;
+    }
+    return i >= args.length ? heredocs.map((text) => ({ text, shell: 'sh' })) : []; // no script file: stdin is the script
+  }
+  if (name === 'eval') return [{ text: args.join(' '), shell: 'sh' }];
+  if (name === 'powershell' || name === 'pwsh') {
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (!a.startsWith('-')) return [{ text: args.slice(i).join(' '), shell: 'powershell' }]; // a command without -Command
+      if (isParam(a, 'command', 1)) return args[i + 1] === undefined ? fail(out, `${name} -Command has no script`) : [{ text: args.slice(i + 1).join(' '), shell: 'powershell' }];
+      if (isParam(a, 'encodedcommand', 1) || a.toLowerCase() === '-ec') {
+        const text = /^[A-Za-z0-9+/]+={0,2}$/.test(args[i + 1] ?? '') ? Buffer.from(args[i + 1], 'base64').toString('utf16le') : '';
+        return text && !text.includes('\ufffd') ? [{ text, shell: 'powershell' }] : fail(out, `${name} -EncodedCommand cannot be decoded`);
+      }
+      if (isParam(a, 'file', 1)) return [];
+      if (PS_TAKES_ARG.test(a)) i++;
+    }
+    return [];
+  }
+  if (name === 'cmd') {
+    const i = args.findIndex((a) => /^\/[ck]$/i.test(a));
+    return i < 0 ? [] : [{ text: args.slice(i + 1).join(' '), shell: 'cmd' }];
+  }
+  if (name === 'find') {
+    const inner = [];
+    for (let i = 1; i < argv.length; i++) {
+      if (!/^-(exec|execdir|ok|okdir)$/.test(argv[i])) continue;
+      let j = i + 1;
+      while (j < argv.length && argv[j] !== ';' && argv[j] !== '+') j++;
+      inner.push({ text: argv.slice(i + 1, j).map(quote).join(' '), shell: 'sh' });
+      i = j;
+    }
+    return inner;
+  }
+  return [];
+}
+
+function handle(raw, shell, depth, via, out) {
+  const argv = raw.words.slice();
+  const env = {};
+  for (;;) {
+    const [w, opt] = argv;
+    if (shell !== 'sh' || w === undefined) break;
+    if (KEYWORDS.has(w)) argv.shift();
+    else if (ASSIGN.test(w)) { const [k, ...v] = argv.shift().split('='); env[k] = v.join('='); } else if (PASS.has(w)) {
+      if (w === 'command' && /^-[vV]$/.test(opt ?? '')) break;
+      if (opt?.startsWith('-')) { out.unknown ??= `${w} with an option cannot be read`; break; }
+      argv.shift();
+    } else break;
+  }
+  if (argv.length) {
+    const name = argv[0].replace(/^.*[\\/]/, '').toLowerCase().replace(/\.(exe|cmd|bat|com)$/, '');
+    const cmd = { argv, name, env, redirects: raw.redirects, heredocs: raw.heredocs, depth, shell, via };
+    out.commands.push(cmd);
+    if (dynamic(argv[0], shell)) out.unknown ??= 'the command name is built at run time';
+    else if (UNREADABLE.has(name)) out.unknown ??= `${name} runs a command line that cannot be read`;
+    else for (const item of unwrap(cmd, out)) walk(item.text, item.shell, depth + 1, name, out);
+  }
+  for (const sub of raw.subs) walk(sub, shell, depth + 1, 'subst', out);
+}
+
+function walk(text, shell, depth, via, out) {
+  if (depth > MAX_DEPTH) { out.unknown ??= `commands nested more than ${MAX_DEPTH} levels deep`; return; }
+  for (const raw of split(text, shell)) handle(raw, shell, depth, via, out);
+}
+
+export function parse(command, shell = 'sh') {
+  const out = { hatch: parseHatch(command), commands: [], unknown: null };
+  walk(typeof command === 'string' ? command : '', shell, 0, '', out);
+  return out;
+}
