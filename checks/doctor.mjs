@@ -253,18 +253,25 @@ function smokeFailure(script, config) {
   }
 }
 
-// A guard is a snippet hook registered with onFailure "block" (it fails closed). Each one must exist, pass the smoke input and run on a
-// Claude Code that honors onFailure; its mode comes from guards.json (missing file or entry = log).
+// A guard is a snippet hook registered with onFailure "block" (it fails closed). Each one must exist, be wired in settings.json
+// with the snippet's matcher and onFailure "block", pass the smoke input and run on a Claude Code that honors onFailure; its
+// mode comes from guards.json (missing file or entry = log).
 const snippetHooks = loadJson(path.join(kaizen, 'hooks', 'settings.snippet.json')).data?.hooks ?? {};
-const guardNames = [...new Set(Object.values(snippetHooks).flat()
-  .flatMap((g) => (Array.isArray(g?.hooks) ? g.hooks : []))
-  .filter((h) => h?.onFailure === 'block')
-  .map((h) => scriptOf(String(h.command).split('<KAIZEN_HOME>').join(installedKaizen)))
-  .filter(Boolean).map((s) => path.basename(s, '.mjs')))];
-for (const name of guardNames) {
+const guards = new Map(Object.entries(snippetHooks).flatMap(([event, groups]) => (Array.isArray(groups) ? groups : [])
+  .flatMap((g) => (Array.isArray(g?.hooks) ? g.hooks : []).filter((h) => h?.onFailure === 'block').map((h) => [
+    path.basename(scriptOf(String(h.command).split('<KAIZEN_HOME>').join(installedKaizen)) ?? '', '.mjs'), { event, matcher: g.matcher }]))
+  .filter(([name]) => name)));
+// True when a live hook entry runs the script from the group the snippet defines: same matcher, onFailure "block".
+const wired = (script, { event, matcher }) => (Array.isArray(settings.data.hooks?.[event]) ? settings.data.hooks[event] : [])
+  .some((g) => g?.matcher === matcher && (Array.isArray(g.hooks) ? g.hooks : [])
+    .some((h) => h?.type === 'command' && h.onFailure === 'block' && samePath(scriptOf(h.command) ?? '', script)));
+for (const [name, where] of guards) {
   check(`guard-${name}`, () => {
     const script = path.join(installedKaizen, 'hooks', name, `${name}.mjs`);
     if (!isFile(script)) return ['BROKEN', 'script not installed; run the Hooks install step'];
+    if (settings.error) return ['UNKNOWN', `cannot read settings.json: ${settings.error}`];
+    if (!settings.data) return ['BROKEN', 'settings.json is missing; run the Hooks install step'];
+    if (!wired(script, where)) return ['BROKEN', `settings.json has no entry running it with matcher "${where.matcher}" and onFailure "block"; run the Hooks install step`];
     const configFile = path.join(installedKaizen, 'guards.json');
     const config = loadJson(configFile);
     if (config.error) return ['BROKEN', `guards.json cannot be used: ${config.error}`];

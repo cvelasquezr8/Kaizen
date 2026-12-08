@@ -255,15 +255,18 @@ function stripHooks(settings, entries) {
   return out;
 }
 
-// The script name of a hook entry that runs `.../hooks/<name>/<name>.mjs` (any folder, any slash), lower-cased, or null.
+// The script name of a hook entry that runs `.../hooks/<name>/<name>.mjs` (any folder, any slash, path quoted or not),
+// lower-cased, or null.
 const hookName = (command) => {
-  const m = /^\s*node(?:\.exe)?\s+"([^"]+)"/.exec(String(command));
-  return m ? /(?:^|[\\/])hooks[\\/]([^\\/]+)[\\/]\1\.mjs$/i.exec(m[1])?.[1].toLowerCase() ?? null : null;
+  const m = /^\s*node(?:\.exe)?\s+(?:"([^"]+)"|(\S+))/.exec(String(command));
+  return m ? /(?:^|[\\/])hooks[\\/]([^\\/]+)[\\/]\1\.mjs$/i.exec(m[1] ?? m[2])?.[1].toLowerCase() ?? null : null;
 };
 
-// Removes the entries that run a wanted Kaizen hook of the same event from another path (a clone, an older install). Returns
-// one record per touched group, its place and the removed hooks, so uninstall can put them back. A group left with no hook goes.
-function takeForeign(settings, wanted) {
+// Removes the entries that run a wanted Kaizen hook of the same event from another path (a clone, an older install). With
+// `adopt` (no earlier manifest, so nothing records who wrote them) the entries that already run a wanted command count too.
+// Returns one record per touched group, its place and the removed hooks, so uninstall can put them back. A group left with no
+// hook goes.
+function takeForeign(settings, wanted, adopt) {
   const out = [];
   for (const [event, groups] of Object.entries(settings.hooks ?? {})) {
     const mine = wanted.filter((w) => w.event === event);
@@ -272,7 +275,7 @@ function takeForeign(settings, wanted) {
     const keep = [];
     groups.forEach((g, at) => {
       const list = Array.isArray(g?.hooks) ? g.hooks : [];
-      const gone = list.filter((h) => names.has(hookName(h?.command)) && !mine.some((w) => w.command === h.command));
+      const gone = list.filter((h) => names.has(hookName(h?.command)) && (adopt || !mine.some((w) => w.command === h.command)));
       if (!gone.length) { keep.push(g); return; }
       out.push({ event, at, group: { ...g, hooks: gone } });
       if (gone.length < list.length) keep.push({ ...g, hooks: list.filter((h) => !gone.includes(h)) });
@@ -414,7 +417,7 @@ function planInstall(t, kaizen, stamp, now, overlay) {
   const hooks = [...wanted.map(({ event, command }) => ({ event, command })), ...left.filter((h) => !stale.includes(h))];
   const next = settings ?? {};
   const removed = stripHooks(next, stale);
-  const foreign = takeForeign(next, wanted);
+  const foreign = takeForeign(next, wanted, !prev);
   const replaced = [...(prev?.replaced ?? []), ...foreign];
   const added = [];
   next.hooks = next.hooks || {};

@@ -507,7 +507,8 @@ test('[F1b] the manifest records every snippet hook command, also one that was a
   assert.equal((await step(root, yes(target), 0)).code, 0);
   assert.deepEqual(manifestOf(target).hooks.map((h) => h.command).sort(), snippetHooks(target).map((h) => h.command).sort());
   assert.equal((await step(root, ['--target', target, '--uninstall', '--yes'], 5)).code, 0);
-  assert.deepEqual(json(`${target}/settings.json`), { theme: 'dark' });
+  // The entries were the owner's before the first install, so uninstall gives them back as they were.
+  assert.deepEqual(json(`${target}/settings.json`), { theme: 'dark', hooks });
 });
 
 test('[F8] uninstall removes every hook entry whose script it removed, also in an owner group, and prints one line per entry', async () => {
@@ -1505,4 +1506,62 @@ test('a guards.json that exists and is not in the manifest is kept as it is, and
   assert.ok(!fs.existsSync(`${target}/kaizen/backups`) || !fs.existsSync(`${target}/kaizen/backups/${stamp(0)}/kaizen/guards.json`));
   assert.equal((await step(root, ['--target', target, '--uninstall', '--yes'], 5)).code, 0);
   assert.equal(read(`${target}/kaizen/guards.json`), mine);
+});
+
+// ---- hook entries from a hand-built or unquoted registration ----
+const countOf = (s, name) => commandsOf(s).filter((c) => new RegExp(`hooks[\\/]${name}[\\/]${name}\\.mjs`).test(c)).length;
+
+test('a clone entry whose script path is not quoted is replaced like a quoted one, and restored byte for byte', async () => {
+  const root = fakeRoot();
+  const { target } = profile();
+  const bare = { theme: 'dark', hooks: { PreToolUse: [{ matcher: 'Agent|Task|Bash', hooks: [{ type: 'command', command: 'node /srv/clone/hooks/memcheck-hook/memcheck-hook.mjs', timeout: 30 }] }], Stop: [{ hooks: [{ type: 'command', command: 'node.exe ..\\clone\\hooks\\task-close-check\\task-close-check.mjs' }] }] } };
+  write(`${target}/settings.json`, settingsText(bare));
+  const r = await step(root, yes(target), 0);
+  assert.equal(r.code, 0, r.out + r.err);
+  const s = json(`${target}/settings.json`);
+  assert.equal(countOf(s, 'memcheck-hook'), 1);
+  assert.equal(countOf(s, 'task-close-check'), 1);
+  assert.ok(commandsOf(s).every((c) => !c.includes('/srv/clone') && !c.includes('..\clone')));
+  assert.equal((await step(root, ['--target', target, '--uninstall', '--yes'], 5)).code, 0);
+  assert.deepEqual(json(`${target}/settings.json`), bare);
+});
+
+// A profile with no earlier manifest whose settings.json already runs the installed guard scripts, with the owner's matcher.
+const adopted = (target) => ({
+  theme: 'dark',
+  hooks: {
+    PreToolUse: [
+      { matcher: 'Write', hooks: [{ type: 'command', command: `node "${guardScript(target, 'danger-guard')}"`, timeout: 30 }] },
+      OTHER,
+      { matcher: 'Bash', hooks: [{ type: 'command', command: `node "${guardScript(target, 'commit-guard')}"`, timeout: 9, onFailure: 'continue' }] },
+    ],
+  },
+});
+
+test('with no earlier manifest an entry that already runs a wanted command is replaced by the snippet entry and recorded', async () => {
+  const root = fakeRoot();
+  const { target } = profile();
+  const mine = adopted(target);
+  write(`${target}/settings.json`, settingsText(mine));
+  const r = await step(root, yes(target), 0);
+  assert.equal(r.code, 0, r.out + r.err);
+  const s = json(`${target}/settings.json`);
+  for (const name of ['danger-guard', 'commit-guard']) {
+    const groups = s.hooks.PreToolUse.filter((g) => g.hooks.some((h) => h.command.includes(`/hooks/${name}/`)));
+    assert.equal(groups.length, 1, name);
+    assert.deepEqual(groups[0], { matcher: GUARD_MATCHER[name], hooks: [{ type: 'command', command: `node "${guardScript(target, name)}"`, timeout: 5, onFailure: 'block' }] }, name);
+  }
+  assert.deepEqual(s.hooks.PreToolUse.find((g) => g.matcher === 'Edit'), OTHER);
+  const recorded = manifestOf(target).replaced;
+  assert.deepEqual(recorded.map((x) => [x.event, x.at]).sort(), [['PreToolUse', 0], ['PreToolUse', 2]]);
+  assert.deepEqual(recorded.find((x) => x.at === 0).group, { matcher: 'Write', hooks: [mine.hooks.PreToolUse[0].hooks[0]] });
+
+  // A rerun with the manifest in place writes nothing.
+  const before = snap(target, true);
+  const again = await step(root, yes(target), 5);
+  assert.doesNotMatch(again.out, /^(write|replace|backup|remove|hook add) /m);
+  assert.deepEqual(snap(target, true), before);
+
+  assert.equal((await step(root, ['--target', target, '--uninstall', '--yes'], 6)).code, 0);
+  assert.deepEqual(json(`${target}/settings.json`), mine);
 });

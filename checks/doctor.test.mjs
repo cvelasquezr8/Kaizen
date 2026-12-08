@@ -757,3 +757,40 @@ test('the smoke input runs in a temporary guard home: no log lands in the profil
   assert.equal(snapshot(p.home), before);
   assert.deepEqual(fs.readdirSync(named), []);
 });
+
+// A guard counts as wired only when the live entry has the snippet's matcher and onFailure "block": a changed matcher or a
+// lost onFailure leaves the guard installed but silent or fail-open.
+const moveGuard = (p, name, change) => {
+  const s = healthyHooks(p);
+  for (const g of s.hooks.PreToolUse) {
+    if (g.hooks.some((h) => h.command.includes(`/hooks/${name}/`))) change(g, g.hooks[0]);
+  }
+  saveSettings(p, s);
+};
+
+test('a guard whose live entry has another matcher or no onFailure block is BROKEN, the others stay OK', () => {
+  const changes = {
+    'matcher moved to Write': (g) => { g.matcher = 'Write'; },
+    'onFailure continue': (g, h) => { h.onFailure = 'continue'; },
+    'onFailure removed': (g, h) => { delete h.onFailure; },
+    'matcher removed': (g) => { delete g.matcher; },
+  };
+  for (const [what, change] of Object.entries(changes)) {
+    const p = profile();
+    moveGuard(p, 'danger-guard', change);
+    const r = run(p);
+    assert.match(guardLines(r).find((l) => l.includes('danger-guard')), /^BROKEN guard-danger-guard: .*(matcher|onFailure)/, `${what}: ${r.out}`);
+    assert.ok(r.lines.includes('OK guard-commit-guard: log'), `${what}: ${r.out}`);
+    assert.equal(r.code, 1, what);
+  }
+});
+
+test('a guard with no entry in settings.json is BROKEN, and an unreadable settings.json makes it UNKNOWN', () => {
+  const p = profile();
+  const s = healthyHooks(p);
+  s.hooks.PreToolUse = s.hooks.PreToolUse.filter((g) => !g.hooks.some((h) => h.command.includes('/hooks/commit-guard/')));
+  saveSettings(p, s);
+  assert.match(guardLines(run(p)).find((l) => l.includes('commit-guard')), /^BROKEN guard-commit-guard: /);
+  w(`${p.claude}/settings.json`, '{ not json');
+  for (const l of guardLines(run(p))) assert.match(l, /^UNKNOWN guard-/);
+});
