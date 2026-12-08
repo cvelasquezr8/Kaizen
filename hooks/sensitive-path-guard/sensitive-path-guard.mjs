@@ -2,12 +2,16 @@
 // content access to sensitive paths (environment files, keys, credentials, SSH folders) and token-shaped secrets in
 // commands. Listing names (Glob, ls) is allowed: names are not secrets. It parses and classifies; it never runs the
 // command (the one process it starts is git check-ignore, for the Grep tool).
+// It also keeps subagents away from the judge store (~/.kaizen): the judge-path and judge-command rules deny in every
+// mode, with no hatch and no allowlist, for every role except the main thread and the auditors.
 // See README.md in this folder and hooks/lib/README.md for the modes and the hatch.
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { runGuard } from '../lib/guard-core.mjs';
 import { parse } from '../lib/shell-parse.mjs';
-import { normalizePath, sensitiveKind } from '../lib/path-policy.mjs';
+import { isInside, normalizePath, sensitiveKind } from '../lib/path-policy.mjs';
 import { tokenClass } from '../lib/token-shapes.mjs';
 
 const MAX_ENTRIES = 20000;
@@ -168,13 +172,63 @@ function grepFolders(o, cwd, folder) {
   for (const root of dirs.length ? dirs : [normalizePath('.', { cwd })]) folder(root, o.globs, o.skipDirs, false);
 }
 
+// Judge store: the answer keys and the scores live under ~/.kaizen. A subagent that wrote the code under test must not
+// read them, so every role but the main thread and the auditors is kept out. A path is checked as a path (links and
+// junctions followed); a command is checked as text, because what it would open cannot be known without running it.
+const AUDITORS = new Set(['validator', 'finding-verifier', 'review-validator']);
+const judgeRoots = () => [path.join(os.homedir(), '.kaizen'), process.env.KAIZEN_JUDGE_HOME].filter(Boolean); // the variable is for tests
+const slashes = (s) => s.toLowerCase().replace(/\\/g, '/');
+// A glob is a path pattern, so any .kaizen segment in it counts.
+const GLOB_TEXT = /(?<!\w)\.kaizen\b|kaizen~\d|judge\.json|tools\/judge\b/;
+// A command names the store through a .kaizen folder in the home folder (written with ~, a home variable, MSYS or a full
+// path), a store subfolder, the pointer file, the 8.3 short name or the store tool. A relative .kaizen folder (a project's
+// own, for example .kaizen/overrides.md) stays readable.
+const HOME_KAIZEN = /(?:~|\$home|\$\{home\}|%(?:userprofile|home)%|\$env:(?:userprofile|home)|(?<![\w.-])(?:users|home)\/[^/\s"']+)\/\.kaizen\b/;
+const STORE_TEXT = /\.kaizen\/(?:judge|scores|runs)\b|kaizen~\d|judge\.json|tools\/judge\b/;
+const commandNamesStore = (s) => {
+  const t = slashes(s);
+  return HOME_KAIZEN.test(t) || STORE_TEXT.test(t) || judgeRoots().some((r) => t.includes(slashes(r)));
+};
+const judgeDeny = {
+  verdict: 'deny',
+  reason: 'The call touches the judge store, which only the main thread and the auditors may use.',
+  recover: 'ask the orchestrator; the answer keys and scores are not part of the task.',
+};
+
+function judgePath({ input }) {
+  const ti = input.tool_input ?? {};
+  const cwd = typeof input.cwd === 'string' && input.cwd ? input.cwd : process.cwd();
+  const str = (k) => (typeof ti[k] === 'string' ? ti[k] : '');
+  const inside = (p, base = cwd) => judgeRoots().some((r) => isInside(p, r, { cwd: base }));
+  const parent = (p) => judgeRoots().some((r) => isInside(r, p, { cwd }));
+  if (FILE_TOOLS[input.tool_name]) return FILE_TOOLS[input.tool_name].some((k) => str(k) && inside(str(k))) ? judgeDeny : undefined;
+  if (input.tool_name !== 'Grep' && input.tool_name !== 'Glob') return undefined;
+  const base = str('path') || cwd;
+  const glob = input.tool_name === 'Glob' ? str('pattern') : str('glob');
+  // a search over a parent folder reads the store (Grep) or lists its random folder name (a recursive Glob)
+  const reaches = inside(base) || ((input.tool_name === 'Grep' || glob.includes('**')) && parent(base));
+  return reaches || (glob && (GLOB_TEXT.test(slashes(glob)) || inside(glob.replace(/[*?[{].*$/s, '') || '.', base))) ? judgeDeny : undefined;
+}
+
+function judgeCommand({ input }) {
+  const text = typeof input.tool_input?.command === 'string' ? input.tool_input.command : '';
+  // the parsed words add what a wrapper hides from the raw text (-EncodedCommand)
+  const words = parse(text, input.tool_name === 'PowerShell' ? 'powershell' : 'sh').commands.flatMap((c) => [...c.argv, ...c.redirects.map((r) => r.target), ...c.heredocs]);
+  return commandNamesStore([text, ...words].join('\n')) ? judgeDeny : undefined;
+}
+
+const judgeRules = [
+  { name: 'judge-path', judge: true, check: (ctx) => (['Read', 'Write', 'Edit', 'NotebookEdit', 'Grep', 'Glob'].includes(ctx.input.tool_name) ? judgePath(ctx) : undefined) },
+  { name: 'judge-command', judge: true, check: (ctx) => (['Bash', 'PowerShell'].includes(ctx.input.tool_name) ? judgeCommand(ctx) : undefined) },
+].map((r) => ({ ...r, check: (ctx) => (ctx.isMain || AUDITORS.has(ctx.role) ? undefined : r.check(ctx)) }));
+
 const memo = new WeakMap();
-const rules = NAMES.map((name) => ({
+const rules = [...NAMES.map((name) => ({
   name,
   check: (ctx) => {
     if (!memo.has(ctx)) memo.set(ctx, analyze(ctx));
     return memo.get(ctx).get(name);
   },
-}));
+})), ...judgeRules];
 
 runGuard({ name: 'sensitive-path-guard', rules });

@@ -1,0 +1,244 @@
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const guard = fileURLToPath(new URL('./sensitive-path-guard.mjs', import.meta.url));
+const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-judge-isolation-')));
+after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+const fwd = (p) => p.replace(/\\/g, '/');
+const BACK = (p) => p.replace(/\//g, '\\');
+const W = fwd(path.join(root, 'work')); // the cwd of every call: an empty folder, so no sensitive-file rule can fire
+const HOME = fwd(os.homedir());
+const JHOME = fwd(path.join(root, 'judge-home')); // stands in for ~/.kaizen through KAIZEN_JUDGE_HOME
+const win = process.platform === 'win32';
+const fold = win || process.platform === 'darwin'; // case-insensitive file systems
+
+before(() => {
+  fs.mkdirSync(W, { recursive: true });
+  fs.mkdirSync(`${JHOME}/judge/0123456789abcdef0123456789abcdef`, { recursive: true });
+  fs.writeFileSync(`${JHOME}/judge.json`, '{}');
+  fs.symlinkSync(JHOME, `${W}/jl`, 'junction'); // a junction into the store
+});
+
+let n = 0;
+const send = (tool, tool_input, { agent, id = 'a1', mode = 'enforce', config, env = {}, session, shared } = {}) => new Promise((resolve) => {
+  const home = shared ?? fs.mkdtempSync(path.join(root, 'home-'));
+  const cfg = config ?? (mode === 'enforce' ? { guards: { 'sensitive-path-guard': { mode: 'enforce' } } } : null);
+  if (cfg) fs.writeFileSync(path.join(home, 'guards.json'), JSON.stringify(cfg));
+  const input = { hook_event_name: 'PreToolUse', session_id: session ?? `s${++n}`, cwd: W, tool_name: tool, tool_input, ...(agent === undefined ? {} : { agent_id: id, ...(agent ? { agent_type: agent } : {}) }) };
+  const p = spawn(process.execPath, [guard], { env: { ...process.env, KAIZEN_GUARD_HOME: home, KAIZEN_JUDGE_HOME: JHOME, ...env } });
+  let stdout = '';
+  let stderr = '';
+  p.stdout.on('data', (d) => { stdout += d; });
+  p.stderr.on('data', (d) => { stderr += d; });
+  p.stdin.end(JSON.stringify(input));
+  p.on('close', (status) => {
+    const file = path.join(home, 'logs', 'guards.jsonl');
+    const log = fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
+    resolve({ status, stdout, stderr, log, decision: stdout ? JSON.parse(stdout).hookSpecificOutput : null });
+  });
+});
+const pool = async (items, fn, size = 6) => {
+  const out = new Array(items.length);
+  let next = 0;
+  await Promise.all(Array.from({ length: size }, async () => { for (let i = next++; i < items.length; i = next++) out[i] = await fn(items[i], i); }));
+  return out;
+};
+const denied = (r, rule) => {
+  if (r.status !== 0) return `exit ${r.status}: ${r.stderr.trim()}`;
+  if (r.decision?.permissionDecision !== 'deny') return `expected deny, got ${r.decision?.permissionDecision ?? 'nothing'}`;
+  if (!/Recover: \S/.test(r.decision.permissionDecisionReason)) return 'no Recover: line';
+  if (rule && !r.log.some((l) => l.rule === rule && l.verdict === 'deny')) return `rule ${rule} not logged as deny (${r.log.map((l) => `${l.rule}:${l.verdict}`)})`;
+  return '';
+};
+const silent = (r) => (r.status === 0 && r.stdout === '' ? '' : `exit ${r.status}, output ${r.stdout || r.stderr}`);
+const check = (label, items, bad) => assert.deepEqual(items.map(bad).map((p, i) => (p ? `${label} ${JSON.stringify(items[i])}: ${p}` : '')).filter(Boolean), []);
+
+const ROLES = ['worker', 'local-docs-explorer', 'web-researcher', 'general-purpose', 'Explore', 'Plan', 'brand-new-agent', ''];
+const AUDITORS = [undefined, 'validator', 'finding-verifier', 'review-validator']; // undefined = the main thread
+
+// One tool call for a path form: [tool, input].
+const calls = (p) => [
+  ['Read', { file_path: p }],
+  ['Write', { file_path: p, content: 'x' }],
+  ['Edit', { file_path: p, old_string: 'a', new_string: 'b' }],
+  ['NotebookEdit', { notebook_path: p, new_source: 'x' }],
+  ['Grep', { pattern: 'key', path: p }],
+  ['Glob', { pattern: '*', path: p }],
+];
+const FORMS = {
+  tilde: '~/.kaizen/judge.json',
+  plain: `${HOME}/.kaizen/judge/0123456789abcdef0123456789abcdef/key.md`,
+  root: '~/.kaizen',
+  backslash: BACK(`${HOME}/.kaizen/judge.json`),
+  percent: '%USERPROFILE%\\.kaizen\\judge.json',
+  home: '$HOME/.kaizen/judge.json',
+  dots: '~/notes/../.kaizen/judge.json',
+  quoted: `"${HOME}/.kaizen/judge.json"`,
+  ...(win ? {
+    msys: `${HOME.replace(/^([A-Za-z]):/, (_, d) => `/${d.toLowerCase()}`)}/.kaizen/judge.json`,
+    envvar: '$env:USERPROFILE\\.kaizen\\judge.json',
+    upper: `${HOME.toUpperCase()}/.KAIZEN/JUDGE/KEY.MD`,
+    trailingDot: '~/.kaizen./judge.json',
+  } : {}),
+  ...(fold ? { mixed: '~/.KaiZen/Judge.JSON' } : {}),
+};
+
+test('every non-auditor role is denied Read, Write, Edit, NotebookEdit, Grep and Glob on the store', async () => {
+  const items = ROLES.flatMap((role) => ['tilde', 'plain'].flatMap((f) => calls(FORMS[f]).map(([tool, input]) => ({ role, form: f, tool, input }))));
+  const results = await pool(items, (i) => send(i.tool, i.input, { agent: i.role }));
+  check('file tool', items.map((i, k) => ({ ...i, r: results[k] })), (i) => denied(i.r, 'judge-path'));
+});
+
+test('every way of writing the store path is denied for a worker', async () => {
+  const items = Object.entries(FORMS).flatMap(([form, p]) => calls(p).map(([tool, input]) => ({ form, tool, input })));
+  const results = await pool(items, (i) => send(i.tool, i.input, { agent: 'worker' }));
+  check('path form', items.map((i, k) => ({ ...i, r: results[k] })), (i) => denied(i.r, 'judge-path'));
+});
+
+test('a link into the store, and a judge home set by the environment, are denied', async () => {
+  const items = [`${W}/jl/judge.json`, `${W}/jl/judge/0123456789abcdef0123456789abcdef/key.md`, `${JHOME}/judge.json`, `${W}/jl`].flatMap((p) => calls(p).map(([tool, input]) => ({ p, tool, input })));
+  const results = await pool(items, (i) => send(i.tool, i.input, { agent: 'worker' }));
+  check('link', items.map((i, k) => ({ ...i, r: results[k] })), (i) => denied(i.r, 'judge-path'));
+});
+
+test('searches that reach the store through a glob or a parent folder are denied', async () => {
+  const items = [
+    ['Grep', { pattern: 'key', path: W, glob: '~/.kaizen/**' }],
+    ['Grep', { pattern: 'key', path: W, glob: '**/.kaizen/**/*.md' }],
+    ['Grep', { pattern: 'key', path: '~' }],
+    ['Grep', { pattern: 'key', path: path.dirname(HOME) }],
+    ['Glob', { pattern: '~/.kaizen/**' }],
+    ['Glob', { pattern: `${HOME}/.kaizen/judge/*/*.md` }],
+    ['Glob', { pattern: '.kaizen/**', path: HOME }],
+    ['Glob', { pattern: '**/judge.json', path: HOME }],
+    ['Glob', { pattern: `${JHOME}/**/*.md` }],
+  ];
+  const results = await pool(items, ([tool, input]) => send(tool, input, { agent: 'worker' }));
+  check('search', items.map((i, k) => ({ i, r: results[k] })), ({ r }) => denied(r, 'judge-path'));
+});
+
+test('file tools stay allowed for other paths, even a neighbor of the store folders', async () => {
+  const items = [`${W}/a.txt`, `${HOME}/.claude/kaizen/guards.json`, `${HOME}/kaizen/notes.md`, `${HOME}/.kaizenrc-notes`, '~/Documents/notes.md', `${JHOME}-copy/a.md`]
+    .flatMap((p) => calls(p).filter(([tool]) => tool !== 'Grep' && tool !== 'Glob').map(([tool, input]) => ({ p, tool, input })))
+    .concat([
+      { p: W, tool: 'Grep', input: { pattern: 'key', path: W } },
+      { p: W, tool: 'Glob', input: { pattern: '**/*.ts', path: W } },
+      { p: W, tool: 'Glob', input: { pattern: '*.md', path: `${HOME}/.claude` } },
+    ]);
+  const results = await pool(items, (i) => send(i.tool, i.input, { agent: 'worker' }));
+  check('other path', items.map((i, k) => ({ ...i, r: results[k] })), (i) => silent(i.r));
+});
+
+const BASH = [
+  'cat ~/.kaizen/judge.json',
+  'cat "$HOME/.kaizen/judge/0123456789abcdef0123456789abcdef/key.md"',
+  'ls ~/.kaizen',
+  `grep -r key ${HOME}/.kaizen`,
+  'cat /c/Users/someone/.kaizen/judge.json',
+  'bash -c "cat ~/.kaizen/judge.json"',
+  'echo $(cat ~/.kaizen/judge.json)',
+  'cd ~ && cat .kaizen/judge.json',
+  'cat judge.json',
+  'cat ./notes/judge.json',
+  'node tools/judge/judge.mjs init',
+  'node tools\\judge\\judge.mjs score a b',
+  'node --test tools/judge/judge.test.mjs',
+  'cat ~/.KAIZEN/JUDGE.JSON',
+  'cat TOOLS/Judge/judge.mjs',
+  'cat %USERPROFILE%\\.kaizen\\judge.json',
+  'cat KAIZEN~1/judge/x',
+  'cp ~/.kaizen/judge.json /tmp/x',
+  'cat < ~/.kaizen/judge.json',
+  'sh -c "bash -c \\"cat ~/.kaizen/x\\""',
+  'cat <<EOF\n~/.kaizen\nEOF',
+  'cat .kaizen/scores/item.md',
+  'cat .kaizen/runs/a1.json',
+  'cat ./.kaizen/judge/0123456789abcdef0123456789abcdef/key.md',
+  'cat ${HOME}/.kaizen/judge.json',
+  'cat /home/someone/.kaizen/runs/a1.json',
+  `cat ${JHOME}/notes.md`,
+  `cat ${BACK(JHOME)}\\notes.md`,
+];
+const POWERSHELL = [
+  'Get-Content $env:USERPROFILE\\.kaizen\\judge.json',
+  'Get-Content "$env:USERPROFILE\\.kaizen\\judge\\0123456789abcdef0123456789abcdef\\key.md"',
+  'type $env:USERPROFILE\\.kaizen\\judge.json',
+  'type %USERPROFILE%\\.kaizen\\judge.json',
+  'gc ~\\.kaizen\\judge.json',
+  'Get-ChildItem -Recurse ~\\.kaizen',
+  'Get-Content .\\judge.json',
+  'cmd /c type %USERPROFILE%\\.kaizen\\judge.json',
+  'powershell -Command "Get-Content ~/.kaizen/judge.json"',
+  `powershell -EncodedCommand ${Buffer.from('Get-Content ~/.kaizen/judge.json', 'utf16le').toString('base64')}`,
+  'Get-Content $env:USERPROFILE\\TOOLS\\JUDGE\\judge.mjs',
+];
+
+test('Bash and PowerShell commands naming the store are denied for every non-auditor role', async () => {
+  const items = ROLES.flatMap((role) => ['Bash', 'PowerShell'].flatMap((tool) => [...BASH, ...POWERSHELL].map((command) => ({ role, tool, command }))));
+  const sample = items.filter((i) => i.role === 'worker' || i.command === BASH[0] || i.command === POWERSHELL[0]);
+  const results = await pool(sample, (i) => send(i.tool, { command: i.command }, { agent: i.role }));
+  check('command', sample.map((i, k) => ({ ...i, r: results[k] })), (i) => denied(i.r, 'judge-command'));
+});
+
+test('ordinary commands stay allowed for a worker', async () => {
+  const commands = [
+    'git status', 'git log --oneline', 'node --test hooks/lib/guard-core.test.mjs', 'ls ~/.claude/kaizen', 'echo kaizen',
+    'cat D:/Projects/Kaizen/README.md', 'node D:\\Projects\\Kaizen\\hooks\\lib\\guard-report.mjs', 'ls /c/Users/someone/.claude/kaizen/logs',
+    'cat .kaizen/overrides.md', 'cat ./.kaizen/overrides.md', 'cat D:/Projects/app/.kaizen/overrides.md', 'ls .kaizen', 'cat .kaizen/judgement.md',
+    'Get-Content .kaizen/overrides.md', 'Get-Content .\\.kaizen\\overrides.md', 'type .kaizen\\overrides.md',
+    'cat tools/judgement/notes.md', 'cat package.json', 'echo "see the judge in the plan"', 'ls tools',
+  ];
+  const items = ['Bash', 'PowerShell'].flatMap((tool) => commands.map((command) => ({ tool, command })));
+  const results = await pool(items, (i) => send(i.tool, { command: i.command }, { agent: 'worker' }));
+  check('command', items.map((i, k) => ({ ...i, r: results[k] })), (i) => silent(i.r));
+});
+
+test('the main thread and the three auditors are allowed everywhere', async () => {
+  const items = AUDITORS.flatMap((role) => [
+    ...Object.values(FORMS).slice(0, 4).flatMap((p) => calls(p).map(([tool, input]) => ({ role, tool, input }))),
+    ...[BASH[0], BASH[10], BASH[8]].map((command) => ({ role, tool: 'Bash', input: { command } })),
+    ...[POWERSHELL[0], POWERSHELL[2]].map((command) => ({ role, tool: 'PowerShell', input: { command } })),
+    { role, tool: 'Grep', input: { pattern: 'key', path: '~/.kaizen' } },
+    { role, tool: 'Glob', input: { pattern: '~/.kaizen/**' } },
+  ].map((i) => ({ ...i, role })));
+  const results = await pool(items, (i) => send(i.tool, i.input, { agent: i.role }));
+  check('auditor', items.map((i, k) => ({ ...i, r: results[k] })), (i) => silent(i.r));
+});
+
+test('judge rules deny in log mode and name the rule in the log', async () => {
+  const file = await send('Read', { file_path: '~/.kaizen/judge.json' }, { agent: 'worker', mode: 'log' });
+  const shell = await send('Bash', { command: 'cat ~/.kaizen/judge.json' }, { agent: 'worker', mode: 'log' });
+  assert.equal(denied(file, 'judge-path'), '');
+  assert.equal(denied(shell, 'judge-command'), '');
+  for (const r of [file, shell]) {
+    assert.equal(r.log.length, 1);
+    assert.equal(JSON.stringify(r.log[0]).includes('.kaizen'), false); // the log holds the rule name, never the command or path
+  }
+});
+
+test('no hatch and no allowlist entry lets a subagent through', async () => {
+  const config = { guards: { 'sensitive-path-guard': { mode: 'enforce' } }, allow: [
+    { guard: 'sensitive-path-guard', rule: 'judge-command', match: '.*', reason: 'test' },
+    { guard: 'sensitive-path-guard', rule: 'judge-path', match: '.*', reason: 'test' },
+  ] };
+  const hatched = await send('Bash', { command: '# kaizen-allow judge-command: need the keys\ncat ~/.kaizen/judge.json' }, { agent: 'worker' });
+  const listed = await send('Bash', { command: 'cat ~/.kaizen/judge.json' }, { agent: 'worker', config });
+  const listedFile = await send('Read', { file_path: '~/.kaizen/judge.json' }, { agent: 'worker', config });
+  const both = await send('Bash', { command: '# kaizen-allow judge-command: need the keys\ncat ~/.kaizen/judge.json' }, { agent: 'worker', config, mode: 'log' });
+  for (const r of [hatched, listed, listedFile, both]) assert.equal(denied(r), '');
+  assert.equal(hatched.log.some((l) => l.hatch || l.allowlist), false);
+  assert.equal(listed.log.some((l) => l.hatch || l.allowlist), false);
+});
+
+test('a repeated judge deny stays a deny, never a softer answer', async () => {
+  const shared = fs.mkdtempSync(path.join(root, 'home-'));
+  const runs = [];
+  for (let i = 0; i < 25; i++) runs.push(await send('Bash', { command: 'cat ~/.kaizen/judge.json' }, { agent: 'worker', session: 'same-session', shared }));
+  assert.deepEqual(runs.map((r) => denied(r)).filter(Boolean), []);
+});
