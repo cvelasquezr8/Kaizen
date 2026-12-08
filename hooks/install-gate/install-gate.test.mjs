@@ -324,3 +324,88 @@ test('claude plugin update is denied always: it pulls code no receipt has seen',
   assert.ok(r.log.some((l) => l.rule === 'install-unscanned' && l.verdict === 'would-deny'));
   allowed(await send('claude plugin marketplace update mkt'));
 });
+
+const asked = (r, rule, recover = /Recover: .*quarantine.*promote\.mjs/s) => {
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.decision?.permissionDecision, 'ask', `expected ask, got ${r.stdout || 'nothing'}`);
+  assert.match(r.decision.permissionDecisionReason, recover);
+  assert.ok(r.log.some((l) => l.rule === rule && l.verdict === 'ask'), `rule ${rule} not logged: ${JSON.stringify(r.log.map((l) => [l.rule, l.verdict]))}`);
+};
+
+test('a cd inside a wrapped command moves the working folder for what follows in the same wrapper', async () => {
+  const S = `${PROFILE}/skills`;
+  for (const c of [
+    'bash -c "cd ~/.claude/skills; cp -r src foo"',
+    `sh -c "cd ${S} && git clone https://example.invalid/o/r.git"`,
+    `bash -c "pushd ${S}; cp -r src foo"`,
+    `bash -c "cd ${S}; cp -r src foo"`,
+  ]) denied(await send(c), 'skill-install-direct');
+  for (const c of [
+    `powershell -Command "Set-Location ${S}; Copy-Item src foo"`,
+    `powershell -Command "sl ${S}; cp src foo"`,
+    `pwsh -NoProfile -Command "Push-Location ${S}; Copy-Item -Recurse src foo"`,
+  ]) denied(await send(c, { tool: 'PowerShell' }), 'skill-install-direct');
+  denied(await send('bash -c "cd $X; cp -r src skills/foo"'), 'skill-install-direct'); // a wrapped cd it cannot resolve
+  allowed(await send('bash -c "cd $X; cp -r src foo"'));
+  allowed(await send(`bash -c "cd ${S}"; cp a.txt b.txt`), 'a cd inside a wrapper does not leak out of it');
+  allowed(await send(`bash -c "cd ${S}" && cd ${PROJ} && git clone https://example.invalid/o/r.git`));
+});
+
+test('PowerShell colon-bound parameters are read like the space form', async () => {
+  const S = `${PROFILE}/skills`;
+  const A = `${PROFILE}/agents`;
+  const ps = (c) => send(c, { tool: 'PowerShell' });
+  for (const c of [
+    `Copy-Item src -Destination:${A}/foo -Recurse`,
+    'Copy-Item src -Destination:$HOME/.claude/skills/foo -Recurse',
+    `Copy-Item src -Destination:"${S}/foo"`,
+    `copy-item src -DESTINATION:'${S}/foo'`,
+    `Copy-Item src -dest:${S}/foo`,
+    `Copy-Item -Path:src -Destination:${S}/foo`,
+    `Copy-Item -LiteralPath:src ${S}/foo`,
+    `Move-Item -Path:"src" ${S}/foo`,
+  ]) denied(await ps(c), 'skill-install-direct');
+  allowed(await ps(`Copy-Item src -Destination:${root}/backup -Recurse`));
+  allowed(await ps(`Copy-Item -Path:${S}/r/SKILL.md -Destination:${root}/b.md`));
+  allowed(await ps(`Copy-Item -Path:${S}/r/SKILL.md ${root}/b.md`));
+});
+
+test('an unreadable wrapper that mentions claude, plugin, skills or agents is asked about', async () => {
+  for (const c of [
+    'timeout 30 claude plugin install x@m',
+    'xargs claude plugin install < list.txt',
+    'sudo cp -r a ~/.claude/Skills/b',
+    '$CMD plugin install x@m',
+    'wsl cp -r a ~/.claude/agents/b',
+  ]) asked(await send(c), 'skill-install-direct');
+  asked(await send('Start-Process claude -ArgumentList "plugin install x@m" -Wait', { tool: 'PowerShell' }), 'skill-install-direct');
+  asked(await send('Start-Process CLAUDE -Wait', { tool: 'PowerShell' }), 'skill-install-direct');
+  allowed(await send('ssh host ls'));
+  allowed(await send('sudo ls /var'));
+  allowed(await send('timeout 5 sleep 1'));
+  const r = await send('timeout 30 claude plugin install x@m', { mode: 'log' });
+  assert.deepEqual([r.status, r.stdout], [0, '']);
+  assert.ok(r.log.some((l) => l.rule === 'skill-install-direct' && l.verdict === 'would-ask'), JSON.stringify(r.log));
+  denied(await send('timeout 30 ls; npx skills add owner/repo'), 'skill-install-direct'); // a readable deny wins over the ask
+});
+
+test('a destination that keeps a variable the gate cannot expand is denied when a path segment says skills or agents', async () => {
+  const ps = (c) => send(c, { tool: 'PowerShell' });
+  for (const c of [
+    'cp -r ./y $USERPROFILE/.claude/skills/',
+    'cp -r ./y ${X}/skills/z',
+    'mv ./y "$X/agents/z"',
+    'git clone https://example.invalid/o/r.git $X/agents/r',
+    'cp -t $X/skills ./y',
+    'cp -r ./y $HOME/.claude/skills/',
+  ]) denied(await send(c), 'skill-install-direct');
+  for (const c of [
+    'Copy-Item src $env:FOO\\skills\\r',
+    'Copy-Item src -Destination:$env:FOO/agents/r',
+    'xcopy src %FOO%\\skills\\r /E',
+  ]) denied(await ps(c), 'skill-install-direct');
+  allowed(await send('cp -r ./y $X/work/z'));
+  allowed(await send('cp a $HOME/backup'));
+  allowed(await send('git clone https://example.invalid/o/skills.git $X/work'));
+  allowed(await send('cd $X && git clone https://example.invalid/o/skills.git'));
+});

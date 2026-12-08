@@ -69,9 +69,9 @@ function analyze(ctx) {
   const command = typeof input.tool_input?.command === 'string' ? input.tool_input.command : '';
   const parsed = parse(command, input.tool_name === 'PowerShell' ? 'powershell' : 'sh');
   const found = new Map();
-  const add = (rule, reason, recover) => {
+  const add = (rule, reason, recover, verdict = 'deny') => {
     const hatch = isMain && HATCHABLE.has(rule) ? ` With the owner's agreement the main thread may start the command with the line "# kaizen-allow ${rule}: <reason quoting the owner>".` : '';
-    if (!found.has(rule)) found.set(rule, { verdict: 'deny', reason, recover: `${recover}${hatch}` });
+    if (!found.has(rule)) found.set(rule, { verdict, reason, recover: `${recover}${hatch}` });
   };
 
   const scanSteps = (folder, digest = '<digest>') => `scan the folder with ${SCAN} scan "${folder}", have a validator review it (${SCAN} review --digest ${digest} --reviewer validator --report <file>), record the decision after checking what is already installed (${SCAN} inventory --digest ${digest} --decision install --reason <text>), then run the install again.`;
@@ -119,8 +119,8 @@ function analyze(ctx) {
 
   const direct = (why) => add('skill-install-direct', `Skills and agents are installed only through quarantine, scan and review (${why}).`, `git clone the source into ${fwd(guardHome())}/quarantine/<name>, scan it (${SCAN} scan <folder>), record a validator review and the inventory decision, then run ${PROMOTE} <folder> <target folder>.`);
 
-  // shortcut: only a `cd` of the main shell moves the working folder; one inside ( ) or a wrapper is not tracked, and a path
-  // with a variable is skipped (not flagged). Upgrade when a corpus case needs it.
+  // shortcut: a `cd` moves the working folder of the main shell and, scoped to it, of each wrapper (bash -c, -Command, $( ));
+  // one inside a ( ) group or a pipeline at the top level is not tracked. Upgrade when a corpus case needs it.
   const start = typeof input.cwd === 'string' && input.cwd ? input.cwd : process.cwd();
   let cwd = start;
   let known = true;
@@ -130,6 +130,13 @@ function analyze(ctx) {
     return UNRESOLVED.test(n) ? null : n;
   };
   const loaded = (p) => p !== null && inLoadedFolder(p);
+  // A destination that cannot be resolved (a variable left in it, or an unknown working folder) still counts when a path
+  // segment names a skills or agents folder.
+  const SEGMENT = /(?:^|[\\/])(?:skills|agents)(?:[\\/]|$)/i;
+  const loadedDest = (p, base) => {
+    const n = toPath(p, base);
+    return n === null ? typeof p === 'string' && SEGMENT.test(p) && (UNRESOLVED.test(p) || !known) : inLoadedFolder(n);
+  };
 
   const clone = (c) => {
     let i = 1;
@@ -147,7 +154,7 @@ function analyze(ctx) {
     }
     if (!pos.length) return;
     const name = pos[0].replace(/[/\\]+$/, '').replace(/\.git$/, '').split(/[/\\:]/).pop();
-    if (loaded(toPath(pos[1] ?? name, base))) direct('git clone');
+    if (pos[1] === undefined ? loaded(toPath(name, base)) : loadedDest(pos[1], base)) direct('git clone');
   };
 
   const destination = (c) => {
@@ -157,9 +164,10 @@ function analyze(ctx) {
       let named = false;
       const pos = [];
       for (let i = 0; i < args.length; i++) {
-        const a = args[i];
-        if (isParam(a, 'destination', 1)) dest = args[++i];
-        else if (PS_VALUE_PARAMS.some((p) => isParam(a, p, 1))) { named ||= isParam(a, 'path', 1) || isParam(a, 'literalpath', 1); i++; } else if (!a.startsWith('-')) pos.push(a);
+        const [, flag, bound] = /^(-[^:]*):(.*)$/s.exec(args[i]) ?? [null, args[i]]; // -Destination:<value> binds its value in the same word
+        const value = () => bound || args[++i];
+        if (isParam(flag, 'destination', 1)) dest = value();
+        else if (PS_VALUE_PARAMS.some((p) => isParam(flag, p, 1))) { named ||= isParam(flag, 'path', 1) || isParam(flag, 'literalpath', 1); value(); } else if (!flag.startsWith('-')) pos.push(flag);
       }
       return dest ?? pos[named ? 0 : 1];
     }
@@ -181,10 +189,15 @@ function analyze(ctx) {
     return via && args.some((a, i) => SKILLS_PKG.test(a) && SKILLS_ADD.has(args[i + 1]));
   };
 
+  // Commands come depth first: a wrapper, then what it runs, then what follows it. A wrapper starts from the working folder
+  // of its caller and leaves it unchanged for what follows.
+  const saved = [];
   for (const c of parsed.commands) {
+    for (; saved.length < c.depth;) saved.push({ cwd, known });
+    for (; saved.length > c.depth;) ({ cwd, known } = saved.pop());
     if (CHDIR.has(c.name)) {
       const dir = c.argv.slice(1).find((a) => !/^\/d$/i.test(a));
-      if (c.sub) continue;
+      if (c.sub && c.depth === 0) continue;
       const to = dir && c.name !== 'popd' && !/^-+$/.test(dir) ? toPath(dir) : null;
       if (to) cwd = to; else known = false;
       continue;
@@ -193,8 +206,9 @@ function analyze(ctx) {
     else if (c.name === 'claude' && /^plugins?$/.test(c.argv[1] ?? '') && c.argv[2] === 'update') update(c);
     else if (c.name === 'git') clone(c);
     else if (skillsCli(c)) direct('npx skills');
-    else if (COPIERS.has(c.name) && loaded(toPath(destination(c)))) direct(c.name);
+    else if (COPIERS.has(c.name) && loadedDest(destination(c))) direct(c.name);
   }
+  if (parsed.unknown && /claude|plugin|skills|agents/i.test(command)) add('skill-install-direct', 'The command runs another command line this gate cannot read, and it mentions claude, plugins, skills or agents.', `run the plain command without the wrapper, or ask the owner; skills and agents come in through the quarantine flow: git clone the source into ${fwd(guardHome())}/quarantine/<name>, scan it (${SCAN} scan <folder>), record a validator review and the inventory decision, then run ${PROMOTE} <folder> <target folder>.`, 'ask');
   return found;
 }
 
