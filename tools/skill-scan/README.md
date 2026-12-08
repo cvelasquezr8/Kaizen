@@ -15,4 +15,12 @@ node tools/skill-scan/skill-scan.mjs inventory --digest <sha256> --decision inst
 - `inventory`: lists the installed skills (`<profile>/skills/*/SKILL.md`) and plugins (`<profile>/plugins/installed_plugins.json`) whose name or description shares a keyword (4+ letters, common words dropped) with the scanned folder, and records the list plus the main thread's `install` or `reuse` decision and reason. The profile is the parent of the guard home.
 - `review` and `inventory` exit `0` when recorded, `3` when refused (unknown or malformed digest, empty report, bad decision, missing reason).
 
-Test: `node --test tools/skill-scan/skill-scan.test.mjs` (fixtures are built in a temp folder; the real profile is never touched).
+## promote
+```
+node tools/skill-scan/promote.mjs <quarantine folder> <target folder> [--accept-warn <reason that quotes the owner>]
+```
+The one way a scanned folder gets into a skills or agents folder (the install gate denies the others). It hashes the folder again and needs a receipt for exactly that content with a `validator` review and an inventory entry with the decision `install`, so content changed after the review is refused. It copies (without `.git`) to a hidden staging folder next to the target, hashes the copy, and renames it into place: a failure or a kill before the rename leaves the target untouched. CRITICAL is never promoted; WARN needs `--accept-warn` with the owner's words in double quotes; an existing target is never replaced (move it to a backup first). Exit `0` promoted, `3` refused or failed.
+
+`skill-scan.mjs` also exports `folderDigest(folder)` (the digest `scan` stores, with no side effect) and `receiptFile(digest)`; `promote.mjs` exports `loadReceipt` and `receiptProblem`, which `hooks/install-gate` shares.
+
+Tests: `node --test tools/skill-scan/skill-scan.test.mjs tools/skill-scan/promote.test.mjs` (fixtures are built in a temp folder; the real profile is never touched).

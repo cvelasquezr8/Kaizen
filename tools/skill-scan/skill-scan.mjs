@@ -41,7 +41,7 @@ class Fail extends Error {}
 
 const sha = (...parts) => { const h = crypto.createHash('sha256'); parts.forEach((p) => h.update(p)); return h.digest('hex'); };
 const receiptDir = () => path.join(guardHome(), 'state', 'scan-receipts');
-const receiptFile = (digest) => path.join(receiptDir(), `${digest}.json`);
+export const receiptFile = (digest) => path.join(receiptDir(), `${digest}.json`);
 
 // Every file under the folder as a posix path relative to it, sorted; .git is skipped and links are listed, not followed.
 function walk(root) {
@@ -56,6 +56,18 @@ function walk(root) {
   };
   visit(root);
   return out.sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
+}
+
+// The digest scan stores in the receipt, computed without scanning or writing anything: the install gate and promote use
+// it to compare a folder with what was reviewed. It must hash exactly what scan() hashes (promote.test.mjs pins both).
+export function folderDigest(folder) {
+  const hash = crypto.createHash('sha256');
+  for (const f of walk(folder)) {
+    if (f.link) { hash.update(`${f.rel}\0link\0${fs.readlinkSync(f.full)}\0`); continue; }
+    const bytes = fs.readFileSync(f.full);
+    hash.update(f.rel).update('\0').update(String(bytes.length)).update('\0').update(bytes);
+  }
+  return hash.digest('hex');
 }
 
 const lineOf = (text, index) => text.slice(0, index).split('\n').length;
