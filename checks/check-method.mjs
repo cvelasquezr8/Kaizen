@@ -48,7 +48,7 @@ const TABLES = {
 // Decisions that must stay written down (substring, case-sensitive).
 const PHRASES = {
   'method/planning.md': ['Hard gates', '## Risks', '## Final review', 'Detail: `S#; worker; depends on Tn; commit or RED/GREEN evidence`', 'STATUS.md', 'codex-audit', 'At most 2 rescore rounds', 'squash commit per repo', 'Full / half / zero'],
-  'method/judges.md': ['~/.kaizen/judge/<project>/<task>/', '~/.kaizen/scores/<project>.md', 'not by file permissions', 'codex-audit.sh', 'passed hidden assertions / total hidden assertions x 100', 'test-writer', 'results, not task states'],
+  'method/judges.md': ['~/.kaizen/judge/<project>/<task>/', '~/.kaizen/scores/<project>.md', 'not by file permissions', 'codex-audit.mjs', 'passed hidden assertions / total hidden assertions x 100', 'test-writer', 'results, not task states'],
   'method/execution.md': ['Change-lane variant', 'Test-writer', '`tdd` (published in skills/tdd)'],
   'method/runtime.md': ['usage card', 'assume it is high and hand off', 'about 60% of the window', '`C--work-app`'],
   'method/brain.md': ['rsc-harness', '`index.md`', '`faq.md`', '`inbox/`', '`gaps.md`', 'first task of the first Item'],

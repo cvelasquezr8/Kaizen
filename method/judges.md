@@ -19,13 +19,13 @@ Core rule: see CORE.md, Done means. This file adds the detail.
 
 ## Two auditors
 Every task closes with two reports. Neither auditor authored the work.
-1. Independent validator (`gentle-ai-verify`, read-only). It reads the whole feature document through the Log, runs the validators the orchestrator authorized, and returns PASS or FAIL per check and per spec.
+1. Independent validator (`validator`, read-only). It reads the whole feature document through the Log, runs the validators the orchestrator authorized, and returns PASS or FAIL per check and per spec.
 2. Codex, read-only and critical, through the `codex-audit` tool (`catalog/tools.md`). It hunts bugs, under-detailed plans and information gaps. It never edits and never reads `.env*`. The tool takes the arguments of `codex exec`:
-   `codex-audit.sh -c model_reasoning_effort=high -s read-only -C <workspace> --skip-git-repo-check -o <report> "<brief>" < /dev/null`
+   `node "$KAIZEN_ROOT/tools/codex-audit/codex-audit.mjs" -c model_reasoning_effort=high -s read-only -C <workspace> --skip-git-repo-check -o <report> "<brief>" < /dev/null`
    - Give the diff as a file kept outside the worktree, new untracked files included, no secrets.
-   - The tool uses the default account and retries once on the second account only when the first is out of quota. The report says which account ran.
+   - The tool uses the default account and retries once on the second account (`KAIZEN_CODEX_SECOND_HOME`) only when the first is out of quota. The report says which account ran.
    - `< /dev/null` is required in background runs, or the command hangs.
-   - If both accounts are out of quota or Codex is unavailable, the second auditor is another model that did not write the work; the report says which.
+   - Exit 3 (`FALLBACK claude-validator`, Codex missing or both accounts out of quota): run the second audit as the `validator` agent in a fresh context with `tools/codex-audit/auditor-prompt.md` plus the diff file; its report names it as the fallback auditor and the reason.
 - Each brief names: document path, specs covered, validator commands, baseline commit, new files.
 - One report per auditor per task, sent to the orchestrator, who decides and logs why. Auditors report any scratch folder they made; the orchestrator removes it.
 

@@ -105,7 +105,28 @@ console.log("hooks merged into " + file);' "$KAIZEN_ROOT" "$TARGET"
 
 If your settings run `gentle-ai review stop-hook`, remove those entries: the task-close check replaces them (see `hooks/README.md`).
 
-### 4. Start
+### 4. Agents
+Each Kaizen agent in `agents/` is copied into `$TARGET/agents`. An agent file of yours with the same name and different content is first moved into `$TARGET/agents.bak-$STAMP`. The two agents Kaizen retires (`gentle-ai-explore`, `qa-runner-haiku`) are moved there too when present. Any failure stops the step without closing the window.
+
+```bash
+( mkdir -p "$TARGET/agents" || exit 1
+  B="$TARGET/agents.bak-$STAMP"
+  for a in "$KAIZEN_ROOT"/agents/*.md; do
+    n=$(basename "$a"); d="$TARGET/agents/$n"
+    if [ -f "$d" ] && ! cmp -s "$a" "$d"; then
+      mkdir -p "$B" && [ ! -e "$B/$n" ] && mv "$d" "$B/$n" || { echo "backup of $n failed, stopped"; exit 1; }
+    fi
+    cp "$a" "$d" || { echo "copy of $n failed, stopped"; exit 1; }
+  done
+  for n in gentle-ai-explore.md qa-runner-haiku.md; do
+    if [ -f "$TARGET/agents/$n" ]; then
+      mkdir -p "$B" && [ ! -e "$B/$n" ] && mv "$TARGET/agents/$n" "$B/$n" || { echo "retire of $n failed, stopped"; exit 1; }
+    fi
+  done
+  echo "agents installed" )
+```
+
+### 5. Start
 Start a new Claude Code session. After changing hooks, restart the session.
 
 ## Install on Windows (desktop app)
@@ -123,6 +144,7 @@ KAIZEN_ALLOW_NO_PRIVATE_TERMS=1 node checks/check-core.mjs --strict
 KAIZEN_ALLOW_NO_PRIVATE_TERMS=1 node checks/check-method.mjs
 KAIZEN_ALLOW_NO_PRIVATE_TERMS=1 node checks/check-skills.mjs
 node --test checks/install-core.test.mjs
+node --test checks/install-agents.test.mjs
 ```
 
 Without the file and without the variable, each check prints `FAIL private-terms.local.txt missing or empty (set KAIZEN_ALLOW_NO_PRIVATE_TERMS=1 to run with generic patterns only)`. `checks/check-catalog.mjs` compares the catalog with the author's own setup, so on another machine it can fail where the setups differ.

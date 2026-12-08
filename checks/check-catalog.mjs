@@ -37,9 +37,10 @@ const DECISIONS = {
     ...mk("exclude", "ecc@ecc egm@egm claude-code-setup@claude-plugins-official"),
   },
   agents: {
-    ...mk("keep", "gentle-ai-worker gentle-ai-verify finding-verifier gentle-ai-explore review-validator qa-runner-haiku"),
-    ...mk("own", "local-docs-explorer web-researcher"),
-    ...mk("exclude", "jd-judge-a jd-judge-b jd-fix-agent review-risk review-readability review-reliability review-resilience review-refuter"),
+    ...mk("keep", "gentle-ai-worker gentle-ai-verify"),
+    ...mk("own", "local-docs-explorer web-researcher worker validator finding-verifier review-validator qa-runner"),
+    ...mk("replace", "qa-runner-haiku"),
+    ...mk("exclude", "gentle-ai-explore jd-judge-a jd-judge-b jd-fix-agent review-risk review-readability review-reliability review-resilience review-refuter"),
   },
   mcp: {
     ...mk("keep", "engram chrome-qa context7 graphify"),
@@ -59,7 +60,7 @@ const DECISIONS = {
     "task-close check": "own-new",
     "watchdog auto-start": "own-new",
   },
-  tools: { ...mk("keep", "codex-audit finding-verifier memcheck watchdog item-context"), "db read-only helper": "keep" },
+  tools: { ...mk("keep", "memcheck watchdog item-context"), ...mk("own", "finding-verifier codex-audit"), "db read-only helper": "keep" },
 };
 
 // Parse the first contiguous table of a file: cells split on " | " after trimming outer pipes.
