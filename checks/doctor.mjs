@@ -5,7 +5,8 @@
 // configured but cannot work (an MCP entry with no runnable command or url, a Kaizen manifest that owns paths under ~/.pi).
 // UNKNOWN: the item could not be read or parsed. Parser messages and config values are never printed.
 //
-// Usage: node checks/doctor.mjs [--home <dir>] [--kaizen <dir>]   (default: the home folder and the repo root)
+// Usage: node checks/doctor.mjs [--home <dir>] [--kaizen <dir>] [--project <dir>]   (default: the home folder and the repo root)
+//        --project <dir>: MCP servers also count from <dir>/.mcp.json (a project entry overrides the user entry of the same name).
 // Exit:  1 any item BROKEN, else 3 any item UNKNOWN, else 0. 2 for a usage error. Nothing is ever written.
 import fs from 'node:fs';
 import os from 'node:os';
@@ -17,13 +18,17 @@ const START = '<!-- kaizen-core:start -->';
 const END = '<!-- kaizen-core:end -->';
 const TOOLS = ['memcheck', 'watchdog', 'codex-audit', 'memory-fallback'];
 const MAX_LISTED = 8;
+// A vendored skill that an enabled plugin also provides: the plugin key is `<plugin>@<marketplace>`, which neither the skill
+// name nor its `source` URL gives, so the pairing is listed here.
+const PLUGIN_OF = { ponytail: 'ponytail@ponytail' };
 
+const OPTIONS = /^--(home|kaizen|project)$/;
 function parseArgs(argv) {
   const o = { home: os.homedir(), kaizen: path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..') };
   for (let i = 0; i < argv.length; i += 2) {
     const [name, value] = [argv[i], argv[i + 1]];
     // An option followed by another option has no value.
-    if ((name !== '--home' && name !== '--kaizen') || value === undefined || value === '--home' || value === '--kaizen') return null;
+    if (!OPTIONS.test(name) || value === undefined || OPTIONS.test(value)) return null;
     o[name.slice(2)] = path.resolve(argv[i + 1]);
   }
   return o;
@@ -31,10 +36,10 @@ function parseArgs(argv) {
 
 const args = parseArgs(process.argv.slice(2));
 if (!args) {
-  console.error('usage: node checks/doctor.mjs [--home <dir>] [--kaizen <dir>]');
+  console.error('usage: node checks/doctor.mjs [--home <dir>] [--kaizen <dir>] [--project <dir>]');
   process.exit(2);
 }
-const { home, kaizen } = args;
+const { home, kaizen, project } = args;
 const claude = path.join(home, '.claude');
 
 const results = [];
@@ -99,13 +104,24 @@ check('core', () => {
   return ['OK', 'core block is current'];
 });
 
+// Settings are read once; skills, hooks and ponytail all use them.
+const settings = loadJson(path.join(claude, 'settings.json'));
+
 check('skills', () => {
+  const byPlugin = [];
+  const unknown = [];
   const src = path.join(kaizen, 'skills');
   const bad = [];
   const all = names(src, 'dir');
   for (const n of all) {
     const dest = path.join(claude, 'skills', n);
-    if (!fs.existsSync(dest)) { bad.push(`${n} (missing)`); continue; }
+    if (!fs.existsSync(dest)) {
+      // A vendored skill may be provided by its plugin; that cannot be told when settings.json cannot be read.
+      if (settings.data?.enabledPlugins?.[PLUGIN_OF[n]] === true) byPlugin.push(n);
+      else if (settings.error && PLUGIN_OF[n]) unknown.push(n);
+      else bad.push(`${n} (missing)`);
+      continue;
+    }
     const [a, b] = [files(path.join(src, n)), files(dest)];
     for (const f of a) {
       if (!b.includes(f)) bad.push(`${n}/${f} (missing)`);
@@ -113,7 +129,8 @@ check('skills', () => {
     }
     for (const f of b.filter((x) => !a.includes(x))) bad.push(`${n}/${f} (extra)`);
   }
-  return bad.length ? ['BROKEN', `differs from Kaizen: ${listed(bad)}; run the Skills install step`] : ['OK', `${all.length} skills match Kaizen`];
+  if (!bad.length && unknown.length) return ['UNKNOWN', `${listed(unknown)} missing, and cannot read settings.json to see whether its plugin provides it: ${settings.error}`];
+  return bad.length ? ['BROKEN', `differs from Kaizen: ${listed(bad)}; run the Skills install step`] : ['OK', `${all.length - byPlugin.length} skills match Kaizen${byPlugin.map((n) => `; ${n} provided by the plugin`).join('')}`];
 });
 
 // True when a frontmatter field has text: on its own line, or as a YAML block value (`>` or `|`, or plain text on the
@@ -160,8 +177,6 @@ check('agents', () => {
   return bad.length ? ['BROKEN', `differs from Kaizen: ${listed(bad)}; run the Agents install step`] : ['OK', `${all.length} agents installed`];
 });
 
-// Settings are read once; hooks and ponytail both use them.
-const settings = loadJson(path.join(claude, 'settings.json'));
 // The script a hook command runs: `node "<script>.mjs" [args]`. Anything else (an echo, a wrapper) runs no Kaizen script.
 const scriptOf = (command) => {
   const m = /^\s*node(?:\.exe)?\s+(?:"([^"]+\.mjs)"|(\S+\.mjs))(?:\s|$)/.exec(String(command));
@@ -206,7 +221,8 @@ function adapter(item, present, fallback, detail = 'present') {
   check(item, () => (present() ? ['OK', detail] : ['MISSING', fallback]));
 }
 
-const claudeJson = loadJson(path.join(home, '.claude.json'));
+// User-scope servers first, so a project entry of the same name overrides them.
+const mcpFiles = [['.claude.json', loadJson(path.join(home, '.claude.json'))], ...(project ? [['.mcp.json', loadJson(path.join(project, '.mcp.json'))]] : [])];
 // A configured MCP server needs a command that exists or a url; only the problem is reported, never the values.
 function mcpProblem(entry) {
   if (!isObject(entry)) return 'entry is not an object';
@@ -222,8 +238,9 @@ for (const [item, fallback] of [
   ['chrome-qa', 'optional; browser QA is skipped'],
 ]) {
   check(item, () => {
-    if (claudeJson.error) return ['UNKNOWN', `cannot read .claude.json: ${claudeJson.error}`];
-    const servers = isObject(claudeJson.data?.mcpServers) ? claudeJson.data.mcpServers : {};
+    const unreadable = mcpFiles.find(([, j]) => j.error);
+    if (unreadable) return ['UNKNOWN', `cannot read ${unreadable[0]}: ${unreadable[1].error}`];
+    const servers = Object.assign({}, ...mcpFiles.map(([, j]) => (isObject(j.data?.mcpServers) ? j.data.mcpServers : {})));
     if (!Object.hasOwn(servers, item)) return ['MISSING', fallback];
     const problem = mcpProblem(servers[item]);
     return problem ? ['BROKEN', `MCP server is configured but ${problem}`] : ['OK', 'MCP server configured'];
@@ -236,7 +253,7 @@ adapter('skill-router', () => isFile(path.join(claude, 'skill-router', 'router.m
 check('ponytail', () => {
   const vendored = isFile(path.join(claude, 'skills', 'ponytail', 'SKILL.md'));
   if (settings.error && !vendored) return ['UNKNOWN', `cannot read settings.json: ${settings.error}`];
-  const found = [settings.data?.enabledPlugins?.['ponytail@ponytail'] === true && 'plugin enabled', vendored && 'vendored skill installed'].filter(Boolean);
+  const found = [settings.data?.enabledPlugins?.[PLUGIN_OF.ponytail] === true && 'plugin enabled', vendored && 'vendored skill installed'].filter(Boolean);
   return found.length ? ['OK', found.join(', ')] : ['MISSING', "fallback: the core's smallest-change rule"];
 });
 

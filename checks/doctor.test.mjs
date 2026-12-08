@@ -155,6 +155,41 @@ test('ponytail is OK from the vendored skill even when settings.json cannot be r
   assert.match(line(r, 'hooks') ?? '', /^UNKNOWN hooks:/);
 });
 
+test('skills: a vendored skill counts as present when its plugin is enabled, and is missing when neither exists', () => {
+  const p = profile();
+  assert.match(line(run(p), 'skills') ?? '', /^OK skills: \d+ skills match Kaizen$/);
+  fs.rmSync(`${p.claude}/skills/ponytail`, { recursive: true });
+  const none = run(p);
+  assert.equal(none.code, 1, none.out);
+  assert.match(line(none, 'skills') ?? '', /^BROKEN skills: .*ponytail \(missing\)/);
+  const s = healthyHooks(p);
+  s.enabledPlugins = { 'ponytail@ponytail': true };
+  saveSettings(p, s);
+  const r = run(p);
+  assert.equal(r.code, 0, r.out);
+  assert.match(line(r, 'skills') ?? '', /^OK skills: .*ponytail provided by the plugin/);
+  assert.match(line(r, 'ponytail') ?? '', /^OK ponytail: plugin enabled$/);
+  s.enabledPlugins = { 'ponytail@ponytail': false };
+  saveSettings(p, s);
+  assert.match(line(run(p), 'skills') ?? '', /^BROKEN skills: .*ponytail \(missing\)/);
+});
+
+test('skills C4: a missing vendored skill is UNKNOWN when settings.json cannot be read, BROKEN when it can', () => {
+  const p = profile();
+  fs.rmSync(`${p.claude}/skills/ponytail`, { recursive: true });
+  const good = healthyHooks(p);
+  w(`${p.claude}/settings.json`, '{ not json');
+  const r = run(p);
+  assert.match(line(r, 'skills') ?? '', /^UNKNOWN skills: .*settings\.json/);
+  assert.equal(r.code, 3, r.out);
+  // Another skill missing is BROKEN whatever settings.json holds, and BROKEN wins over UNKNOWN in the line.
+  const other = fs.readdirSync(`${REPO}/skills`).find((n) => n !== 'ponytail');
+  fs.rmSync(`${p.claude}/skills/${other}`, { recursive: true });
+  assert.match(line(run(p), 'skills') ?? '', new RegExp(`^BROKEN skills: .*${other} \\(missing\\)`));
+  saveSettings(p, good);
+  assert.match(line(run(p), 'skills') ?? '', /^BROKEN skills: .*ponytail \(missing\)/);
+});
+
 test('a stale core block is BROKEN and exits 1', () => {
   const p = profile();
   w(`${p.claude}/CLAUDE.md`, coreFile(REPO, '\r\n', (t) => t.replace(/\n/, '\nA stale extra line\n')));
@@ -475,6 +510,38 @@ test('an MCP entry with a url, an absolute command or a command found on PATH is
   const r = run(p);
   assert.equal(r.code, 0, r.out);
   for (const item of ['engram', 'context7', 'chrome-qa']) assert.match(line(r, item) ?? '', /^OK /, item);
+});
+
+test('--project: MCP servers also count from <dir>/.mcp.json, and only with the option', () => {
+  const p = profile();
+  const proj = tmp();
+  w(`${proj}/.mcp.json`, JSON.stringify({ mcpServers: { engram: GOOD_MCP } }));
+  assert.match(line(run(p), 'engram') ?? '', /^MISSING engram:/);
+  const r = run(p, ['--project', proj]);
+  assert.equal(r.code, 0, r.out);
+  assert.match(line(r, 'engram') ?? '', /^OK engram:/);
+  assert.match(line(r, 'context7') ?? '', /^MISSING context7:/);
+  // A project entry overrides the user entry of the same name; both files are still read.
+  saveMcp(p, { engram: { command: 'no-such-binary-' + 'zzz' }, context7: GOOD_MCP });
+  const both = run(p, ['--project', proj]);
+  assert.match(line(both, 'engram') ?? '', /^OK engram:/);
+  assert.match(line(both, 'context7') ?? '', /^OK context7:/);
+  // No .mcp.json in the folder is the same as without the option; an unreadable one is UNKNOWN.
+  assert.match(line(run(p, ['--project', tmp()]), 'engram') ?? '', /^BROKEN engram:/);
+  w(`${proj}/.mcp.json`, '{ nope');
+  const bad = run(p, ['--project', proj]);
+  assert.equal(bad.code, 3, bad.out);
+  assert.match(line(bad, 'engram') ?? '', /^UNKNOWN engram: cannot read \.mcp\.json: invalid JSON/);
+});
+
+test('--project without a value, or followed by another option, exits 2', () => {
+  const p = profile();
+  for (const args of [['--project'], ['--project', '--home'], ['--home', p.home, '--project', '--kaizen'], ['--kaizen', '--project']]) {
+    const r = spawnSync(process.execPath, [DOCTOR, ...args], { encoding: 'utf8' });
+    assert.equal(r.status, 2, args.join(' '));
+    assert.match(r.stderr, /^usage: node checks\/doctor\.mjs .*\[--project <dir>\]/);
+    assert.equal(r.stdout, '');
+  }
 });
 
 test('UTF-16 settings.json and .claude.json are decoded', () => {

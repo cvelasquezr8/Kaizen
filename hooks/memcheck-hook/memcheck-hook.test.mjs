@@ -70,7 +70,8 @@ test('null or a non-object JSON is bad input: message on stderr, exit 0, no stac
   }
 });
 
-test('a measurement error never denies: diagnostic on stderr, exit 0', (t) => {
+// On Windows memcheck falls back to the SystemRoot copy of PowerShell, so an empty PATH no longer causes a measurement error.
+test('a measurement error never denies: diagnostic on stderr, exit 0', { skip: process.platform === 'win32' && 'PowerShell is found through SystemRoot; the tiny-deadline test below covers fail-open on Windows' }, (t) => {
   const empty = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-empty-path-'));
   t.after(() => fs.rmSync(empty, { recursive: true, force: true }));
   const noTools = { ...Object.fromEntries(Object.entries(env).filter(([k]) => !/^path$/i.test(k))), PATH: empty };

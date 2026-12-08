@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { measure, killOrphans, selectOrphans, runMeasure, parseWindowsSnapshot, validateSnapshot, MEASURE_TIMEOUT_MS } from './memcheck.mjs';
+import { measure, killOrphans, selectOrphans, runMeasure, powershellCommand, parseWindowsSnapshot, validateSnapshot, MEASURE_TIMEOUT_MS } from './memcheck.mjs';
 
 const script = fileURLToPath(new URL('./memcheck.mjs', import.meta.url));
 // Dry mode is always on: no test may kill a real process.
@@ -77,7 +77,9 @@ test('a measurement command that outlives its deadline is a measurement error', 
   assert.throws(() => runMeasure(path.join(os.tmpdir(), 'kaizen-no-such-command'), []), /measurement error: .* failed: /);
 });
 
-test('a missing measurement tool makes the CLI exit 1 with a diagnostic, not a verdict', (t) => {
+// On Windows the SystemRoot fallback finds PowerShell whatever PATH holds, and node cannot start with a wrong SystemRoot, so
+// the missing-command error is covered there by the runMeasure test above.
+test('a missing measurement tool makes the CLI exit 1 with a diagnostic, not a verdict', { skip: process.platform === 'win32' && 'PowerShell is found through SystemRoot' }, (t) => {
   const empty = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-empty-path-'));
   t.after(() => fs.rmSync(empty, { recursive: true, force: true }));
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^path$/i.test(k)));
@@ -85,6 +87,27 @@ test('a missing measurement tool makes the CLI exit 1 with a diagnostic, not a v
   assert.equal(r.status, 1, r.stdout);
   assert.match(r.stderr, /^memcheck failed: measurement error: /);
   assert.equal(r.stdout, '');
+});
+
+test('without powershell.exe on PATH, Windows measures through the copy under SystemRoot', { skip: process.platform !== 'win32' && 'Windows only' }, (t) => {
+  const empty = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-empty-path-'));
+  t.after(() => fs.rmSync(empty, { recursive: true, force: true }));
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^path$/i.test(k)));
+  assert.ok(env.SystemRoot || env.SYSTEMROOT, 'SystemRoot is set');
+  const r = spawnSync(process.execPath, [script, '--need', '0'], { encoding: 'utf8', env: { ...env, PATH: empty, KAIZEN_MEMCHECK_DRY: '1' } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^OK: [\d.]+ GB free of [\d.]+ GB/);
+});
+
+test('powershellCommand keeps the bare name when it is on PATH, else uses the SystemRoot path, else the bare name', (t) => {
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-ps-path-'));
+  t.after(() => fs.rmSync(bin, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(bin, 'powershell.exe'), 'x');
+  const full = 'Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe';
+  assert.equal(powershellCommand({ PATH: bin, SystemRoot: 'Windows' }), 'powershell.exe');
+  assert.equal(powershellCommand({ PATH: os.tmpdir(), SystemRoot: 'Windows' }), full);
+  assert.equal(powershellCommand({ PATH: os.tmpdir() }), 'powershell.exe');
+  assert.equal(powershellCommand({ SystemRoot: 'Windows' }), full);
 });
 
 test('implausible snapshots are rejected, plausible ones pass', () => {

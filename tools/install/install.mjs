@@ -8,7 +8,8 @@
 // Owned paths (all relative to the target): the core block in CLAUDE.md, skills/<name>/**, agents/*, kaizen/hooks/**,
 // kaizen/tools/**, the Kaizen hook entries of settings.json and kaizen/manifest.json. Nothing else is ever touched.
 // With --overlay <dir> (a private folder with owner-rules.md, about-me.md, RTK.md and output-styles/*.md) CLAUDE.md is the owner
-// text plus the core block, and the other overlay files are owned files too.
+// text plus the core block, and the other overlay files are owned files too. The overlay can also name an output style
+// (the outputStyle of a settings.json fragment, or the name: of its only output-styles/*.md): it is set in settings.json.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -24,6 +25,7 @@ const BAD_MANIFEST = 'manifest is invalid, stopped';
 const RETIRED = ['gentle-ai-explore.md', 'qa-runner-haiku.md'];
 const USAGE = 'usage: node tools/install/install.mjs [--target <dir>] [--overlay <dir>] [--plan] [--yes] [--uninstall]';
 const NO_RULES = 'overlay has no owner-rules.md, stopped';
+const BAD_FRAGMENT = 'overlay settings.json must be an object whose outputStyle is a non-empty string, stopped';
 const isOverlayPath = (rel) => rel === 'about-me.md' || rel === 'RTK.md' || rel.startsWith('output-styles/');
 const KAIZEN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..').replace(/\\/g, '/');
 
@@ -106,7 +108,24 @@ function readOverlay(dir) {
   scan('');
   if (!all.includes('owner-rules.md')) throw new Stop(NO_RULES);
   const files = new Map(all.filter((r) => r === 'about-me.md' || r === 'RTK.md' || (r.startsWith('output-styles/') && r.endsWith('.md'))).map((r) => [r, `${dir}/${r}`]));
-  return { rules: fs.readFileSync(`${dir}/owner-rules.md`, 'latin1'), files };
+
+  // The output style the overlay names: the outputStyle of its settings.json fragment (the only key honored, the others are
+  // reported), else the name: of its only output-styles/*.md.
+  let fragment = {};
+  if (all.includes('settings.json')) {
+    try { fragment = JSON.parse(fs.readFileSync(`${dir}/settings.json`, 'utf8').replace(/^\uFEFF/, '')); } catch { fragment = null; }
+    if (!isObject(fragment) || (fragment.outputStyle !== undefined && !(isString(fragment.outputStyle) && fragment.outputStyle.trim()))) throw new Stop(BAD_FRAGMENT);
+  }
+  const styles = [...files.keys()].filter((r) => /^output-styles\/[^/]+\.md$/.test(r));
+  // Like Claude Code: the name: line (same line, without a ` #comment` or quotes), else the file name without .md.
+  const styleFile = fragment.outputStyle === undefined && styles.length === 1 ? styles[0] : undefined;
+  let name;
+  if (styleFile) {
+    const front = /^---\r?\n([\s\S]*?)\r?\n---/.exec(fs.readFileSync(files.get(styleFile), 'utf8'))?.[1] ?? '';
+    const raw = (/^name:[ \t]*(.*)$/m.exec(front)?.[1] ?? '').replace(/(^|\s+)#.*$/, '').trim().replace(/^(["'])(.*)\1$/, '$2').trim();
+    name = raw || path.posix.basename(styleFile, '.md');
+  }
+  return { rules: fs.readFileSync(`${dir}/owner-rules.md`, 'latin1'), files, style: fragment.outputStyle ?? name, styleFile, ignored: Object.keys(fragment).filter((k) => k !== 'outputStyle') };
 }
 
 function version(root) {
@@ -186,7 +205,10 @@ function readManifest(t) {
     && Array.isArray(m.backups) && m.backups.every((b) => isObject(b) && isString(b.path) && isString(b.backup))
     && (m.core === undefined || (isObject(m.core) && typeof m.core.created === 'boolean' && isString(m.core.sep) && (m.core.overlay === undefined || typeof m.core.overlay === 'boolean')))
     && (m.overlay === undefined || isString(m.overlay))
-    && (m.settings === undefined || (isObject(m.settings) && typeof m.settings.created === 'boolean'));
+    && (m.settings === undefined || (isObject(m.settings) && typeof m.settings.created === 'boolean'))
+    && (m.outputStyle === undefined || (isObject(m.outputStyle) && isString(m.outputStyle.value) && (m.outputStyle.hadPrevious === undefined
+      ? m.outputStyle.previous === null || isString(m.outputStyle.previous)
+      : typeof m.outputStyle.hadPrevious === 'boolean' && (!m.outputStyle.hadPrevious || Object.hasOwn(m.outputStyle, 'previous')))));
   if (!ok) throw new Stop(BAD_MANIFEST);
   return { ...m, core: m.core ?? { created: false, sep: '' }, settings: m.settings ?? { created: false } };
 }
@@ -226,6 +248,17 @@ function stripHooks(settings, entries) {
   }
   if (out.length && !Object.keys(settings.hooks).length) delete settings.hooks;
   return out;
+}
+
+// Puts outputStyle back to exactly what it was (any JSON value), or removes the key when there was none; returns the plan line.
+// An old record has no hadPrevious: a null previous meant there was none.
+function revertStyle(settings, rec) {
+  if (!(rec.hadPrevious ?? rec.previous !== null)) {
+    delete settings.outputStyle;
+    return 'restore outputStyle (none)';
+  }
+  settings.outputStyle = rec.previous;
+  return `restore outputStyle ${isString(rec.previous) ? rec.previous : JSON.stringify(rec.previous)}`;
 }
 
 // ---- install ----
@@ -287,6 +320,7 @@ function planInstall(t, kaizen, stamp, now, overlay) {
   const srcLower = new Set([...src.keys()].map((k) => k.toLowerCase()));
   const retiring = RETIRED.map((n) => `agents/${n}`).filter((rel) => shaOf(rel) !== null);
   const keptEdited = new Set();
+  const keptSource = new Set();
   for (const [rel, from] of src) {
     const next = sha(fs.readFileSync(from));
     const have = shaOf(rel);
@@ -299,7 +333,7 @@ function planInstall(t, kaizen, stamp, now, overlay) {
       add(`write ${rel}`, put(from, abs(rel)));
     } else if (have === next) continue;
     else if (have === was[key]) add(`replace ${rel}`, put(from, abs(rel)));
-    else { files[rel] = was[key]; add(`keep owner-edited ${rel}`); }
+    else { files[rel] = was[key]; keptSource.add(rel); add(`keep owner-edited ${rel}`); }
   }
   for (const rel of retiring) backups.push({ path: rel, backup: backup(rel, true) });
   // Files Kaizen no longer ships leave the manifest; the file goes too unless the owner changed it or the retire step took it.
@@ -332,6 +366,26 @@ function planInstall(t, kaizen, stamp, now, overlay) {
     added.push({ event, command });
   }
   const lines = [...removed.map((h) => `remove hook ${h.event} ${h.matcher} ${h.command}`), ...added.map((h) => `hook add ${h.event} ${h.command}`)];
+
+  // Output style: set only when the overlay names one and the owner has not changed what we set; the manifest keeps the old
+  // value so uninstall can put it back. A run that names none (or a plain rerun) leaves the setting and its record alone.
+  let outputStyle = prev?.outputStyle;
+  for (const k of overlay?.ignored ?? []) add(`ignore settings key ${k}`);
+  if (overlay?.style !== undefined) {
+    // Never name a style that no installed file defines: the file that would define it is the owner's edited copy.
+    if (overlay.styleFile && keptSource.has(overlay.styleFile)) add(`keep outputStyle ${next.outputStyle ?? '(none)'} (style file owner-edited)`);
+    else if (outputStyle && next.outputStyle !== outputStyle.value) add('keep owner-edited outputStyle');
+    else if (next.outputStyle !== overlay.style) {
+      const had = outputStyle ? (outputStyle.hadPrevious ?? outputStyle.previous !== null) : Object.hasOwn(next, 'outputStyle');
+      outputStyle = { value: overlay.style, hadPrevious: had, previous: outputStyle ? outputStyle.previous : (had ? next.outputStyle : null) };
+      next.outputStyle = overlay.style;
+      lines.push(`set outputStyle ${overlay.style}`);
+    }
+  } else if (overlay && outputStyle) {
+    // An overlay that no longer names a style gives back what we set, or leaves what the owner changed; either way the record goes.
+    if (next.outputStyle === outputStyle.value) lines.push(revertStyle(next, outputStyle)); else add('keep owner-edited outputStyle');
+    outputStyle = undefined;
+  }
   if (lines.length) {
     if (settings) backup('settings.json', false);
     lines.forEach((line, i) => add(line, i === 0 ? writeSettings(t, next) : undefined));
@@ -339,8 +393,8 @@ function planInstall(t, kaizen, stamp, now, overlay) {
   const created = settings === null ? lines.length > 0 || (prev?.settings.created ?? false) : prev?.settings.created ?? false;
 
   const overlayPath = overlay ? overlay.dir : prev?.overlay;
-  const manifest = { version: version(kaizen), installedAt: now.toISOString(), files: Object.fromEntries(Object.entries(files).sort()), hooks, backups, core, settings: { created }, ...(overlayPath ? { overlay: overlayPath } : {}) };
-  const same = (m) => JSON.stringify([m.version, m.files, m.hooks, m.backups, m.core, m.settings, m.overlay]);
+  const manifest = { version: version(kaizen), installedAt: now.toISOString(), files: Object.fromEntries(Object.entries(files).sort()), hooks, backups, core, settings: { created }, ...(overlayPath ? { overlay: overlayPath } : {}), ...(outputStyle ? { outputStyle } : {}) };
+  const same = (m) => JSON.stringify([m.version, m.files, m.hooks, m.backups, m.core, m.settings, m.overlay, m.outputStyle]);
   if (!prev || same(prev) !== same(manifest)) {
     const file = abs('kaizen/manifest.json');
     add(`${prev ? 'replace' : 'write'} kaizen/manifest.json`, () => {
@@ -356,10 +410,11 @@ function planUninstall(t, stamp) {
   const { actions, add, abs, shaOf, put, backup, drop } = context(t, stamp);
   const m = readManifest(t);
   if (!m) throw new Stop(`no Kaizen manifest in ${t.replace(/\\/g, '/')}, nothing to uninstall`);
+  // Lower-cased: a restore target can differ in case from the recorded name on Windows and macOS.
   const removed = new Set();
   for (const [rel, h] of Object.entries(m.files)) {
     const have = shaOf(rel);
-    if (have === h) { removed.add(rel); add(`remove ${rel}`, drop(rel)); }
+    if (have === h) { removed.add(rel.toLowerCase()); add(`remove ${rel}`, drop(rel)); }
     else if (have !== null) add(`keep owner-edited ${rel}`);
   }
 
@@ -368,7 +423,7 @@ function planUninstall(t, stamp) {
     // The install wrote the whole file; the recorded backup, if any, is restored below. An edited copy stays in the backups.
     if (fs.existsSync(cfile)) {
       backup('CLAUDE.md', false);
-      removed.add('CLAUDE.md');
+      removed.add('claude.md');
       add('core removed', () => fs.rmSync(cfile));
     }
   } else if (fs.existsSync(cfile)) {
@@ -382,12 +437,17 @@ function planUninstall(t, stamp) {
 
   // A hook whose script was removed is dead, so every entry that runs it goes, whatever its matcher.
   const settings = readSettings(t);
-  const gone = settings ? stripHooks(settings, m.hooks.filter((h) => removed.has(scriptRel(t, h.command)))) : [];
-  if (gone.length) {
+  const gone = settings ? stripHooks(settings, m.hooks.filter((h) => removed.has(scriptRel(t, h.command)?.toLowerCase()))) : [];
+  // The output style goes back to the recorded previous value unless the owner changed it since.
+  const ours = m.outputStyle && settings?.outputStyle === m.outputStyle.value;
+  const lines = gone.map((h) => `remove hook ${h.event} ${h.matcher} ${h.command}`);
+  if (ours) lines.push(revertStyle(settings, m.outputStyle));
+  if (lines.length) {
     backup('settings.json', false);
     const save = Object.keys(settings).length === 0 && m.settings.created ? () => fs.rmSync(abs('settings.json')) : writeSettings(t, settings);
-    gone.forEach((h, i) => add(`remove hook ${h.event} ${h.matcher} ${h.command}`, i === 0 ? save : undefined));
+    lines.forEach((line, i) => add(line, i === 0 ? save : undefined));
   }
+  if (m.outputStyle && !ours) add(settings ? 'keep owner-edited outputStyle' : 'outputStyle not restored: settings.json missing');
 
   // The first backup of a path is the owner's original; a path already in use, or restored by an earlier entry, is skipped.
   const claimed = new Set();
@@ -395,7 +455,7 @@ function planUninstall(t, stamp) {
     const [from, to] = [abs(b.backup), abs(b.path)];
     const skipped = `restore skipped, ${b.path} in use`;
     if (!fs.existsSync(from)) add(`skip restore ${b.path}: backup ${b.backup} is missing`);
-    else if (claimed.has(b.path.toLowerCase()) || (fs.existsSync(to) && !removed.has(b.path))) add(skipped);
+    else if (claimed.has(b.path.toLowerCase()) || (fs.existsSync(to) && !removed.has(b.path.toLowerCase()))) add(skipped);
     else {
       claimed.add(b.path.toLowerCase());
       add(`restore ${b.backup} -> ${b.path}`, () => (fs.existsSync(to) ? skipped : put(from, to)()));

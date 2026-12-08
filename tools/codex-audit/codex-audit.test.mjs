@@ -224,3 +224,13 @@ test('win32: a .cmd shim whose node script cannot be determined fails closed wit
   assert.match(r.stderr, /codex-audit: cannot determine how to run/);
   assert.doesNotMatch(r.stderr, /FALLBACK/);
 });
+
+test('auditor-prompt.md lists every FALLBACK reason the tool can print', () => {
+  const reasonsOf = (src) => [...new Set([...src.matchAll(/\bfallback\((['"`])([a-z-]+)\1\)/g)].map((m) => m[2]))];
+  // The extractor itself must see every quote style, or a reason could slip past this test.
+  assert.deepEqual(reasonsOf(['fallback("a-b")', "fallback('c')", 'fallback(`d`)'].join(' ')), ['a-b', 'c', 'd']);
+  const reasons = reasonsOf(fs.readFileSync(script, 'utf8'));
+  assert.ok(reasons.length >= 3, `found ${reasons}`);
+  const prompt = fs.readFileSync(promptPath, 'utf8');
+  for (const reason of reasons) assert.ok(prompt.includes(`\`${reason}\``), `auditor-prompt.md does not list ${reason}`);
+});

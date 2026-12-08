@@ -13,6 +13,8 @@
 // session or a killed worker). Nothing else is ever killed: other heavy processes are only listed.
 // KAIZEN_MEMCHECK_DRY=1 lists orphans but never kills (used by tests).
 import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const GB = 1024 ** 3;
@@ -57,13 +59,20 @@ export function validateSnapshot(s) {
   return s;
 }
 
+// `powershell.exe` when it is on PATH; otherwise its fixed location under SystemRoot (a shell started with a trimmed PATH
+// does not have the WindowsPowerShell folder); the bare name when SystemRoot is not set either.
+export function powershellCommand(env = process.env) {
+  const onPath = (env.PATH ?? '').split(path.delimiter).some((d) => d && fs.existsSync(path.join(d, 'powershell.exe')));
+  return onPath || !env.SystemRoot ? 'powershell.exe' : path.win32.join(env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+}
+
 function windowsSnapshot(deadline) {
   const script = [
     '$os=Get-CimInstance Win32_OperatingSystem',
     '$p=Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,CommandLine,PrivatePageCount',
     '@{limit=$os.TotalVirtualMemorySize*1024;free=$os.FreeVirtualMemory*1024;procs=$p} | ConvertTo-Json -Depth 3 -Compress',
   ].join(';');
-  return parseWindowsSnapshot(runMeasure('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], MEASURE_TIMEOUT_MS, deadline));
+  return parseWindowsSnapshot(runMeasure(powershellCommand(), ['-NoProfile', '-NonInteractive', '-Command', script], MEASURE_TIMEOUT_MS, deadline));
 }
 
 function macSnapshot(deadline) {

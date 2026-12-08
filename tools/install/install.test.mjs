@@ -1062,3 +1062,244 @@ test('[overlay F4] an overlay equal to, containing or inside the target is a usa
     assert.deepEqual([snap(equal), snap(outer), snap(inner)], before);
   }
 });
+
+// ---- restore check and overlay output style ----
+const probe = tmp();
+write(`${probe}/a.txt`, 'x');
+const caseSensitive = !fs.existsSync(`${probe}/A.TXT`);
+
+test('[overlay] uninstall restores an owner file after the overlay renamed its own copy to another case', { skip: caseSensitive && 'needs a case-insensitive file system' }, async () => {
+  const root = fakeRoot();
+  const { target } = profile();
+  const dir = overlay({ 'output-styles/STYLE.md': 'overlay style\r\n' });
+  write(`${target}/output-styles/STYLE.md`, 'owner style\r\n');
+  assert.equal((await step(root, withOverlay(target, dir), 0)).code, 0);
+  fs.renameSync(`${dir}/output-styles/STYLE.md`, `${dir}/output-styles/style.md`);
+  assert.equal((await step(root, withOverlay(target, dir), 3)).code, 0);
+  assert.ok('output-styles/style.md' in manifestOf(target).files);
+  const u = await step(root, uninstallYes(target), 5);
+  assert.equal(u.code, 0, u.out + u.err);
+  assert.doesNotMatch(u.out, /restore skipped/);
+  assert.equal(read(`${target}/output-styles/STYLE.md`), 'owner style\r\n');
+});
+
+// ---- overlay output style ----
+const styleFile = (name) => `---\r\nname: ${name}\r\ndescription: a style\r\n---\r\nbody\r\n`;
+const fragment = (o) => ({ 'settings.json': JSON.stringify(o) });
+const onlyStyle = (name) => ({ 'output-styles/terse.md': styleFile(name), 'output-styles/deep/more.md': null });
+const settingsOf = (target) => json(`${target}/settings.json`);
+
+test('[style] the overlay settings.json fragment names the style; any other key is reported and ignored', async () => {
+  const root = fakeRoot();
+  const { target } = profile();
+  write(`${target}/settings.json`, settingsText({ theme: 'dark' }));
+  const dir = overlay(fragment({ outputStyle: 'Fancy', theme: 'light', model: 'x' }));
+  const r = await step(root, withOverlay(target, dir), 0);
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.equal(settingsOf(target).outputStyle, 'Fancy');
+  assert.equal(settingsOf(target).theme, 'dark');
+  assert.ok(!('model' in settingsOf(target)));
+  assert.match(r.out, /^ignore settings key theme$/m);
+  assert.match(r.out, /^ignore settings key model$/m);
+  assert.doesNotMatch(r.out, /ignore settings key outputStyle/);
+  assert.match(r.out, new RegExp(`^backup settings\\.json -> kaizen/backups/${stamp(0)}/settings\\.json$`, 'm'));
+  assert.deepEqual(manifestOf(target).outputStyle, { value: 'Fancy', hadPrevious: false, previous: null });
+  assert.ok(!('settings.json' in manifestOf(target).files));
+});
+
+test('[style] without a fragment, the name: of the only output-styles/*.md names the style; the fragment wins', async () => {
+  for (const [extra, want] of [[onlyStyle('Terse'), 'Terse'], [{ ...onlyStyle('Terse'), ...fragment({ outputStyle: 'Fancy' }) }, 'Fancy'],
+    [{ ...onlyStyle('Terse'), 'output-styles/deep/more.md': styleFile('Deep') }, 'Terse']]) {
+    const root = fakeRoot();
+    const { target } = profile();
+    assert.equal((await step(root, withOverlay(target, overlay(extra)), 0)).code, 0);
+    assert.equal(settingsOf(target).outputStyle, want);
+    assert.equal(manifestOf(target).outputStyle.value, want);
+  }
+  // Two styles side by side and no style file: no style is named.
+  for (const extra of [{ 'output-styles/other.md': styleFile('Other'), 'output-styles/terse.md': styleFile('Terse'), 'output-styles/deep/more.md': null }, { 'output-styles/terse.md': null, 'output-styles/deep/more.md': null }]) {
+    const root = fakeRoot();
+    const { target } = profile();
+    assert.equal((await step(root, withOverlay(target, overlay(extra)), 0)).code, 0);
+    assert.ok(!('outputStyle' in settingsOf(target)) && !('outputStyle' in manifestOf(target)), JSON.stringify(Object.keys(extra)));
+  }
+});
+
+test('[style] uninstall restores the previous value, or deletes the key and the settings.json the install created', async () => {
+  const root = fakeRoot();
+  const { home, target } = profile();
+  write(`${target}/settings.json`, settingsText({ ...SETTINGS, outputStyle: 'Mine' }));
+  const pre = snap(home);
+  const dir = overlay(onlyStyle('Terse'));
+  assert.equal((await step(root, withOverlay(target, dir), 0)).code, 0);
+  assert.deepEqual(manifestOf(target).outputStyle, { value: 'Terse', hadPrevious: true, previous: 'Mine' });
+  const u = await step(root, uninstallYes(target), 5);
+  assert.equal(u.code, 0, u.out + u.err);
+  assert.deepEqual(settingsOf(target), { ...SETTINGS, outputStyle: 'Mine' });
+  assert.deepEqual(without(snap(home), '.claude/kaizen'), pre);
+
+  const fresh = profile();
+  assert.equal((await step(root, withOverlay(fresh.target, dir), 0)).code, 0);
+  assert.equal((await step(root, uninstallYes(fresh.target), 5)).code, 0);
+  assert.ok(!fs.existsSync(`${fresh.target}/settings.json`));
+  const other = profile();
+  write(`${other.target}/settings.json`, settingsText({ theme: 'dark' }));
+  assert.equal((await step(root, withOverlay(other.target, dir), 0)).code, 0);
+  assert.equal((await step(root, uninstallYes(other.target), 5)).code, 0);
+  assert.deepEqual(settingsOf(other.target), { theme: 'dark' });
+});
+
+test('[style] a rerun with no change makes no write, and a plain rerun keeps the style and its record', async () => {
+  const root = fakeRoot();
+  const { home, target } = profile();
+  const dir = overlay(onlyStyle('Terse'));
+  assert.equal((await step(root, withOverlay(target, dir), 0)).code, 0);
+  const record = manifestOf(target).outputStyle;
+  const before = snap(home, true);
+  const again = await step(root, withOverlay(target, dir), 5);
+  assert.equal(again.code, 0, again.out + again.err);
+  assert.doesNotMatch(again.out, /^(write|replace|backup|remove|set) /m);
+  assert.deepEqual(snap(home, true), before);
+  const plain = await step(root, yes(target), 9);
+  assert.equal(plain.code, 0, plain.out + plain.err);
+  assert.equal(settingsOf(target).outputStyle, 'Terse');
+  assert.deepEqual(manifestOf(target).outputStyle, record);
+  assert.deepEqual(snap(home, true), before);
+});
+
+test('[style] a changed overlay style replaces ours but keeps the first previous value; one already set is not recorded', async () => {
+  const root = fakeRoot();
+  const { target } = profile();
+  write(`${target}/settings.json`, settingsText({ outputStyle: 'Mine' }));
+  const dir = overlay(onlyStyle('Terse'));
+  assert.equal((await step(root, withOverlay(target, dir), 0)).code, 0);
+  write(`${dir}/output-styles/terse.md`, styleFile('Terser'));
+  assert.equal((await step(root, withOverlay(target, dir), 3)).code, 0);
+  assert.equal(settingsOf(target).outputStyle, 'Terser');
+  assert.deepEqual(manifestOf(target).outputStyle, { value: 'Terser', hadPrevious: true, previous: 'Mine' });
+
+  const same = profile();
+  write(`${same.target}/settings.json`, settingsText({ outputStyle: 'Terse' }));
+  const r = await step(root, withOverlay(same.target, overlay(onlyStyle('Terse'))), 0);
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.doesNotMatch(r.out, /^set outputStyle/m);
+  assert.ok(!('outputStyle' in manifestOf(same.target)));
+});
+
+test('[style] an outputStyle the owner changed is kept by a rerun and by uninstall, and reported', async () => {
+  const root = fakeRoot();
+  const { target } = profile();
+  const dir = overlay(onlyStyle('Terse'));
+  assert.equal((await step(root, withOverlay(target, dir), 0)).code, 0);
+  write(`${target}/settings.json`, settingsText({ ...settingsOf(target), outputStyle: 'Owner' }));
+  const r = await step(root, withOverlay(target, dir), 3);
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.match(r.out, /^keep owner-edited outputStyle$/m);
+  assert.equal(settingsOf(target).outputStyle, 'Owner');
+  const u = await step(root, uninstallYes(target), 5);
+  assert.equal(u.code, 0, u.out + u.err);
+  assert.match(u.out, /^keep owner-edited outputStyle$/m);
+  assert.deepEqual(settingsOf(target), { outputStyle: 'Owner' });
+});
+
+test('[style] an overlay run that names no style puts the old value back and drops the record, or keeps what the owner changed', async () => {
+  const root = fakeRoot();
+  const named = overlay(onlyStyle('Terse'));
+  for (const [owner, want, line] of [[null, 'Mine', /^restore outputStyle Mine$/m], ['Owner', 'Owner', /^keep owner-edited outputStyle$/m]]) {
+    const { target } = profile();
+    write(`${target}/settings.json`, settingsText({ outputStyle: 'Mine' }));
+    assert.equal((await step(root, withOverlay(target, named), 0)).code, 0);
+    if (owner) write(`${target}/settings.json`, settingsText({ ...settingsOf(target), outputStyle: owner }));
+    fs.rmSync(`${named}/output-styles/terse.md`);
+    const r = await step(root, withOverlay(target, named), 3);
+    assert.equal(r.code, 0, r.out + r.err);
+    assert.match(r.out, line);
+    assert.equal(settingsOf(target).outputStyle, want);
+    assert.ok(!('outputStyle' in manifestOf(target)));
+    write(`${named}/output-styles/terse.md`, styleFile('Terse'));
+  }
+  // No overlay without a style and no record: nothing to revert; a plain run keeps the record (tested above).
+  const { target } = profile();
+  const bare = { 'output-styles/terse.md': null, 'output-styles/deep/more.md': null };
+  assert.equal((await step(root, withOverlay(target, overlay(bare)), 0)).code, 0);
+  assert.doesNotMatch((await step(root, withOverlay(target, overlay(bare)), 3)).out, /outputStyle/);
+});
+
+test('[style C1] a previous outputStyle that is not a string comes back exactly after uninstall', async () => {
+  const root = fakeRoot();
+  const dir = overlay(onlyStyle('Terse'));
+  for (const previous of [null, 5, {}, ['a'], false]) {
+    const { target } = profile();
+    const original = { outputStyle: previous, theme: 'dark' };
+    write(`${target}/settings.json`, settingsText(original));
+    assert.equal((await step(root, withOverlay(target, dir), 0)).code, 0);
+    assert.deepEqual(manifestOf(target).outputStyle, { value: 'Terse', hadPrevious: true, previous });
+    assert.equal((await step(root, uninstallYes(target), 5)).code, 0);
+    assert.deepEqual(settingsOf(target), original, JSON.stringify(previous));
+  }
+  // An old record (previous without hadPrevious) is read as before: null means there was none.
+  const { target } = profile();
+  assert.equal((await step(root, withOverlay(target, dir), 0)).code, 0);
+  write(`${target}/kaizen/manifest.json`, `${JSON.stringify({ ...manifestOf(target), outputStyle: { value: 'Terse', previous: null } }, null, 2)}\n`);
+  assert.equal((await step(root, uninstallYes(target), 5)).code, 0);
+  assert.ok(!fs.existsSync(`${target}/settings.json`));
+});
+
+test('[style C2] a style file kept as owner-edited leaves outputStyle unchanged, even when the overlay renames the style', async () => {
+  const root = fakeRoot();
+  const { target } = profile();
+  const dir = overlay(onlyStyle('Terse'));
+  assert.equal((await step(root, withOverlay(target, dir), 0)).code, 0);
+  write(`${target}/output-styles/terse.md`, `${styleFile('Terse')}owner edit\r\n`);
+  write(`${dir}/output-styles/terse.md`, styleFile('Terser'));
+  const r = await step(root, withOverlay(target, dir), 3);
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.match(r.out, /^keep owner-edited output-styles\/terse\.md$/m);
+  assert.match(r.out, /^keep outputStyle Terse \(style file owner-edited\)$/m);
+  assert.equal(settingsOf(target).outputStyle, 'Terse');
+  assert.equal(manifestOf(target).outputStyle.value, 'Terse');
+});
+
+test('[style C3] the style name is read from the name: line only, without comment or quotes; no name falls back to the file name', async () => {
+  const root = fakeRoot();
+  for (const [text, want] of [
+    ['---\r\nname: Terse # short\r\n---\r\nbody\r\n', 'Terse'],
+    ['---\r\nname: "Terse"\r\n---\r\nbody\r\n', 'Terse'],
+    ["---\r\nname: 'Terse' # c\r\n---\r\nbody\r\n", 'Terse'],
+    ['---\r\nname:\r\ndescription: x\r\n---\r\nbody\r\n', 'terse'],
+    ['---\r\ndescription: x\r\n---\r\nbody\r\n', 'terse'],
+    ['no frontmatter\r\n', 'terse'],
+  ]) {
+    const { target } = profile();
+    assert.equal((await step(root, withOverlay(target, overlay({ 'output-styles/terse.md': text, 'output-styles/deep/more.md': null })), 0)).code, 0);
+    assert.equal(settingsOf(target).outputStyle, want, text);
+  }
+});
+
+test('[style A10] uninstall with settings.json gone says the style was not restored, not that the owner edited it', async () => {
+  const root = fakeRoot();
+  const { target } = profile();
+  assert.equal((await step(root, withOverlay(target, overlay(onlyStyle('Terse'))), 0)).code, 0);
+  fs.rmSync(`${target}/settings.json`);
+  const u = await step(root, uninstallYes(target), 5);
+  assert.equal(u.code, 0, u.out + u.err);
+  assert.match(u.out, /^outputStyle not restored: settings\.json missing$/m);
+  assert.doesNotMatch(u.out, /keep owner-edited outputStyle/);
+});
+
+test('[style] a fragment that is not an object, or has a bad outputStyle, or a bad manifest record stops with exit 1 and no write', () => {
+  const root = fakeRoot();
+  for (const text of ['[]', '{ nope', '{"outputStyle": 5}', '{"outputStyle": ""}']) {
+    const { home, target } = profile();
+    const r = cli(root, withOverlay(target, overlay({ 'settings.json': text })));
+    assert.equal(r.code, 1, text);
+    assert.match(r.out, /^overlay settings\.json must be an object whose outputStyle is a non-empty string, stopped$/m);
+    assert.deepEqual(snap(home), {});
+  }
+  const { target } = profile();
+  assert.equal(cli(root, yes(target)).code, 0);
+  for (const bad of [{ value: 5, previous: null }, { value: 'x', previous: 5 }, 'x']) {
+    write(`${target}/kaizen/manifest.json`, `${JSON.stringify({ ...manifestOf(target), outputStyle: bad }, null, 2)}\n`);
+    assert.match(cli(root, yes(target)).out, /^manifest is invalid, stopped$/m);
+  }
+});

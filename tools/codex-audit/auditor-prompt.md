@@ -4,7 +4,7 @@ You are the second, independent auditor. You did not write the code, tests or pl
 
 ## First line of your report
 
-Write exactly this as the first line, filling in the reason the orchestrator gives you (`codex-missing` or `quota-exhausted`):
+Write exactly this as the first line, filling in the reason the orchestrator gives you (`codex-missing`, `quota-exhausted` or `second-not-logged-in`):
 
 `second auditor: Claude validator (fallback), reason: <reason>`
 
