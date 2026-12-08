@@ -1,6 +1,6 @@
 # codex-audit: Codex audit with a second account and a built-in fallback
 
-Why: the Codex audit is the second auditor of every task. When the default account runs out of quota, or Codex is not installed, the audit would fail and the task would wait. This wrapper runs the audit on the default account, retries once on a second account only on a quota error, and otherwise tells the orchestrator to run the second audit with a fresh-context Claude agent.
+Why: the Codex audit is the second auditor of every task. When the default account runs out of quota, or Codex is not installed, the audit would fail and the task would wait. This wrapper runs the audit on the default account, retries once on a second account (only when it is logged in) only on a quota error, and otherwise tells the orchestrator to run the second audit with a fresh-context Claude agent.
 
 ```bash
 node tools/codex-audit/codex-audit.mjs <codex exec args...> < /dev/null
@@ -8,14 +8,16 @@ node tools/codex-audit/codex-audit.mjs <codex exec args...> < /dev/null
 node tools/codex-audit/codex-audit.mjs -s read-only -C <workspace> --skip-git-repo-check -o <report.md> "<brief>" < /dev/null
 ```
 
-Node 20+, no dependencies, Windows and macOS. Codex's stdout and stderr pass through on their own streams. Status lines go to stderr, prefixed `codex-audit:`. Stdin is inherited, so a background run must close it (`< /dev/null`).
+Node 20+, no dependencies, Windows and macOS. Codex's stdout and stderr pass through on their own streams. Status lines go to stderr, prefixed `codex-audit:`. Stdin is read once (when it is not a TTY) and the same bytes are replayed to each attempt, so a retry sees the same prompt; a background run must still close it (`< /dev/null`) or the read waits for the end of input.
+
+On Windows the wrapper never runs a `.cmd`/`.bat` through `cmd.exe` (it would re-parse `%VAR%`, quotes and a trailing backslash in the arguments). A bare `codex` is resolved through `PATHEXT` only (never an extensionless file). For the npm `codex.cmd` shim it reads the shim, takes the node script it launches (`"%dp0%...codex.js"`) and spawns `node <script> exec <args>` with an argument array; an `.exe` is spawned directly. If the script cannot be determined it fails closed: a `codex-audit:` error and exit 2, no fallback.
 
 ## Environment
 
 | Variable | Meaning |
 |---|---|
 | `KAIZEN_CODEX_BIN` | codex binary. Default: `codex` on PATH. A `.js`/`.mjs` path runs with the current node (used by the tests). |
-| `KAIZEN_CODEX_SECOND_HOME` | path to a second `CODEX_HOME` with its own login (`CODEX_HOME=<folder> codex login`). Optional. The wrapper never reads it. |
+| `KAIZEN_CODEX_SECOND_HOME` | path to a second `CODEX_HOME` with its own login (`CODEX_HOME=<folder> codex login`). Optional. The wrapper only checks that `<folder>/auth.json` exists before the retry; it never reads it. |
 
 The first account is whatever codex uses by default (an inherited `CODEX_HOME`, else codex's own default). The wrapper never sets it.
 
@@ -25,10 +27,10 @@ The first account is whatever codex uses by default (an inherited `CODEX_HOME`, 
 |---|---|
 | 0 | the audit succeeded; the last line is `codex-audit: account=default` or `codex-audit: account=second` |
 | 3 | fallback: no Codex audit ran to completion (see below) |
-| 2 | no arguments (usage) |
+| 2 | no arguments (usage), or a Windows `.cmd` shim whose node script cannot be determined |
 | other | codex's own exit code: a failure that is not a quota error (no retry, not a fallback) |
 
-A run counts as out of quota when it exits non-zero and one of codex's error lines matches, case-insensitive. Only lines that start with `ERROR:` (optionally after a `[timestamp]` prefix, ANSI colors stripped) are checked, on stdout or stderr, because `codex exec` echoes the prompt and the files it reads and those can contain quota words. The phrases (one constant, `QUOTA`, in `codex-audit.mjs`): `usage limit`, `usage_limit_reached`, `credits_depleted`, `quota exceeded`, `insufficient_quota`, `workspace credit`, `out of credits`, `spend cap`, `spend limit`, `usage is exhausted`.
+A run counts as out of quota when it exits non-zero and one of codex's error lines matches, case-insensitive. Only codex's own errors are checked, on stdout or stderr, because `codex exec` echoes the prompt and the files it reads and those can contain quota words: lines that start with `ERROR:` (optionally after a `[timestamp]` prefix, ANSI colors stripped), and JSON event lines (`codex exec --json`) whose `type` is `error` and whose `message` matches. The phrases (one constant, `QUOTA`, in `codex-audit.mjs`): `usage limit`, `usage_limit_reached`, `credits_depleted`, `quota exceeded`, `insufficient_quota`, `workspace credit`, `out of credits`, `spend cap`, `spend limit`, `usage is exhausted`.
 
 ## Fallback (exit 3)
 
@@ -39,7 +41,7 @@ codex-audit: FALLBACK claude-validator <reason>
 codex-audit: auditor prompt: <path to auditor-prompt.md>
 ```
 
-`<reason>` is `codex-missing` (the binary was not found) or `quota-exhausted` (the default account is out of quota and there is no second account, or both are).
+`<reason>` is `codex-missing` (the binary was not found), `quota-exhausted` (the default account is out of quota and there is no second account, or both are) or `second-not-logged-in` (the default account is out of quota and `KAIZEN_CODEX_SECOND_HOME` has no `auth.json`: run `CODEX_HOME=<folder> codex login`).
 
 The orchestrator then:
 
@@ -58,4 +60,4 @@ The orchestrator then:
 node --test tools/codex-audit/codex-audit.test.mjs
 ```
 
-Uses a fake codex script and a temp folder, makes no real call, and removes the folder at the end.
+Uses a fake codex script (and, on Windows, a fake npm `.cmd` shim) and a temp folder, makes no real call, and removes the folder at the end.

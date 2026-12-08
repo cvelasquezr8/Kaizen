@@ -1,7 +1,7 @@
 ---
 name: finding-verifier
 description: Read-only skeptic for audit findings. Gets one batch of serious findings and starts from the position that each one is false. CONFIRMED only when reproduced or traced to file:line; otherwise REFUTED or UNPROVEN.
-model: sonnet
+model: opus
 effort: high
 tools: Read, Grep, Glob, Bash
 ---

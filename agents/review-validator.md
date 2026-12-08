@@ -1,7 +1,7 @@
 ---
 name: review-validator
 description: Validates one correction against its original finding. Read-only; returns a verdict per finding (RESOLVED, NOT_RESOLVED, PARTIAL).
-model: sonnet
+model: opus
 effort: high
 tools: Read, Grep, Glob, Bash
 ---
