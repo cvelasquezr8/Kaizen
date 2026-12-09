@@ -1,12 +1,14 @@
 import { expect, test } from 'claude-code/testing'
 
 import {
-  compactParts,
+  bandRows,
+  formatCountdown,
   groupRows,
   idFromPrompt,
   idFromTitle,
   parseItems,
   parseTable,
+  parseTestRun,
   pickItem,
   summarize,
   summaryParts,
@@ -187,45 +189,9 @@ test('pin beats title beats prompt, and a missing folder falls through', () => {
   expect(pickItem(ITEMS, { title: 'T12 - docs', named: null })).toBeUndefined()
 })
 
-const MIXED = [
-  ...Array.from({ length: 18 }, (_, i) => row(`d${i}`, 'done')),
-  row('p1', 'in progress'),
-  row('p2', 'in progress'),
-  row('q', 'question'),
-  row('b', 'blocked'),
-  row('x', 'dropped'),
-  ...Array.from({ length: 3 }, (_, i) => row(`w${i}`, 'pending')),
-]
-
-test('compact parts hold the whole summary when the room allows', () => {
-  const parts = compactParts(MIXED, '101', 63)
-  expect(parts?.map(p => p.text)).toEqual([
-    '101 · 18/25 · 72% ▰▰▰▱',
-    '2 in progress',
-    '1 question',
-    '1 blocked',
-  ])
-  expect(parts?.map(p => p.isWarning)).toEqual([false, false, true, true])
-})
-
-test('compact parts drop counts from the end, then the bar, then give up', () => {
-  expect(compactParts(MIXED, '101', 62)?.map(p => p.text)).toHaveLength(3)
-  expect(compactParts(MIXED, '101', 50)?.map(p => p.text)).toEqual([
-    '101 · 18/25 · 72% ▰▰▰▱',
-    '2 in progress',
-  ])
-  expect(compactParts(MIXED, '101', 22)?.map(p => p.text)).toEqual(['101 · 18/25 · 72% ▰▰▰▱'])
-  expect(compactParts(MIXED, '101', 21)?.map(p => p.text)).toEqual(['101 · 72%'])
-  expect(compactParts(MIXED, '101', 8)).toBeNull()
-  expect(compactParts(MIXED, '101', 0)).toBeNull()
-})
-
 test('with no table the summary is 0/0, under the id when there is one', () => {
   expect(summaryParts(null, '').map(x => x.text)).toEqual(['0/0'])
   expect(summaryParts(null, '102').map(x => x.text)).toEqual(['102 · 0/0'])
-  expect(compactParts(null, '102', 9)?.map(x => x.text)).toEqual(['102 · 0/0'])
-  expect(compactParts(null, '', 3)?.map(x => x.text)).toEqual(['0/0'])
-  expect(compactParts(null, '102', 8)).toBeNull()
 })
 
 test('cells split on any pipe, with or without spaces around it', () => {
@@ -248,4 +214,40 @@ test('with two items named, the one named first wins in either order', () => {
   expect(idFromPrompt('compare 101 with 102', ITEMS)).toBe('101')
   expect(idFromPrompt('other-item then 101', ITEMS)).toBe('102')
   expect(idFromPrompt('101 then other-item', ITEMS)).toBe('101')
+})
+
+test('a test run is read from the usual summaries, the last count of each kind winning', () => {
+  const runs: [string, { passed: number; failed: number } | null][] = [
+    ['# tests 13\n# pass 13\n# fail 0\n', { passed: 13, failed: 0 }],
+    ['ℹ pass 12\nℹ fail 1\n', { passed: 12, failed: 1 }],
+    [' 53 pass\n 0 fail\nRan 53 tests across 2 files.', { passed: 53, failed: 0 }],
+    ['Tests: 2 failed, 11 passed, 13 total', { passed: 11, failed: 2 }],
+    ['Test Suites: 1 failed, 1 passed\nTests: 2 failed, 11 passed', { passed: 11, failed: 2 }],
+    ['13 passed in 0.3s', { passed: 13, failed: 0 }],
+    ['2 failed in 0.3s', { passed: 0, failed: 2 }],
+    ['5 passing\n1 failing', { passed: 5, failed: 1 }],
+    ['we will bypass 5 times and passed nothing', null],
+    ['total 4 files', null],
+    ['', null],
+    [`Tests: ${String.fromCharCode(27)}[32m13${String.fromCharCode(27)}[39m passed, 13 total`, { passed: 13, failed: 0 }],
+  ]
+  for (const [text, want] of runs) expect(parseTestRun(text)).toEqual(want)
+})
+
+test('the cache countdown reads m:ss, and h:mm:ss from an hour', () => {
+  expect(formatCountdown(252_000)).toBe('4:12')
+  expect(formatCountdown(61_000)).toBe('1:01')
+  expect(formatCountdown(1)).toBe('0:01')
+  expect(formatCountdown(0)).toBe('0:00')
+  expect(formatCountdown(-5_000)).toBe('0:00')
+  expect(formatCountdown(3_600_000)).toBe('1:00:00')
+  expect(formatCountdown(3_725_000)).toBe('1:02:05')
+})
+
+test('band rows drop the hidden plugins, put the first one in front and keep the rest in order', () => {
+  const rows = ['ponytail', 'alpha', 'item-tasks', 'prompt-cache-control', 'beta', 'ponytail@market'].map(plugin => ({ plugin }))
+  const names = (list: { plugin: string }[]) => list.map(r => r.plugin)
+  expect(names(bandRows(rows, 'item-tasks', ['ponytail', 'prompt-cache-control']))).toEqual(['item-tasks', 'alpha', 'beta'])
+  expect(names(bandRows(rows.slice(1, 2), 'item-tasks', ['ponytail']))).toEqual(['alpha'])
+  expect(bandRows([], 'item-tasks', ['ponytail'])).toEqual([])
 })

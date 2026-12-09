@@ -3,6 +3,7 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 
 const ROOT = '/items'
+const NOW = 1_000_000
 const DIR = `${ROOT}/101 - Sample Item`
 
 const STATUS = [
@@ -86,9 +87,15 @@ const world = (on: On, setup: Setup = {}) => {
     listed: [] as string[],
     toasts: [] as string[],
   }
-  const clock = mock.clock(on)
+  const clock = mock.clock(on, { now: NOW })
   // Holds the next read of the main table until the test lets it go.
   const gate = { isHeld: false, wait: Promise.resolve() }
+  // What `$.session.usage()` answers, and the text a finished Bash call returns; a test changes both.
+  const usage: { cost?: { usd: number }; promptCache?: { isWarm: boolean; expiresAt?: number; ttl: '5m' | '1h' } } = {}
+  const run = { text: '' }
+  on('session.usage', () => ({ value: { startedAt: 0, context: {}, rateLimits: [], ...usage } as never }))
+  on('session.measure', (_, e) => ({ changed: e.changed }))
+  on('tool.call', () => ({ result: {}, text: run.text }) as never)
   const store = new Map<string, unknown>()
   if (setup.root !== null) {
     store.set('root', setup.root ?? ROOT)
@@ -150,7 +157,7 @@ const world = (on: On, setup: Setup = {}) => {
   on('prompt.submit', (_, e) => ({ text: e.text }))
   on('turn.complete', (_, e) => ({ text: e.answer }))
 
-  return { files, calls, clock, store, gate }
+  return { files, calls, clock, store, gate, usage, run }
 }
 
 const START = { cwd: '/', surface: 'terminal', isInteractive: true } as const
@@ -166,7 +173,7 @@ test('the band shows counts, percent and the first in-progress task', async ($, 
   world(on, { title: '101 - Sample Item (Phase A)' })
   await $.session.start(START)
 
-  for (const surface of ['terminal', 'vscode', 'mobile'] as const) {
+  for (const surface of ['terminal', 'desktop', 'vscode', 'mobile'] as const) {
     const ui = await $.ui.mount({ ...BAND, surface })
     const line = await ui.find({ type: 'Text', text: /^101 · 1\/5 done · 20% ██░░░░░░░░░/ })
     expect(line?.text).toBe('101 · 1/5 done · 20% ██░░░░░░░░░')
@@ -226,9 +233,9 @@ test('an item with no readable STATUS.md reads 0/0 under its id', async ($, on) 
   expect((await ui.find({ type: 'Text', text: /^102 · 0\/0$/ }))?.text).toBe('102 · 0/0')
   await ui.unmount()
 
-  const beside = await $.ui.mount({ ...BESIDE, surface: 'desktop' })
-  expect((await beside.find({ type: 'Text', in: 'meter' }))?.text).toBe('102 · 0/0')
-  await beside.unmount()
+  const desktop = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect((await desktop.find({ type: 'Text', text: /^102 · 0/ }))?.text).toBe('102 · 0/0')
+  await desktop.unmount()
 })
 
 test('an item whose rows are all dropped reads 0/0 and 0%', async ($, on) => {
@@ -242,9 +249,9 @@ test('an item whose rows are all dropped reads 0/0 and 0%', async ($, on) => {
   expect((await ui.find({ type: 'Text', text: /^101 · / }))?.text).toBe('101 · 0/0 done · 0% ░░░░░░░░░░░')
   await ui.unmount()
 
-  const beside = await $.ui.mount({ ...BESIDE, surface: 'desktop' })
-  expect((await beside.find({ type: 'Text', in: 'meter' }))?.text).toBe('101 · 0/0 · 0% ▱▱▱▱')
-  await beside.unmount()
+  const desktop = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect((await desktop.find({ type: 'Text', text: /^101 · / }))?.text).toBe('101 · 0/0 done · 0% ░░░░░░░░░░░')
+  await desktop.unmount()
 })
 
 test('a prompt that names the item shows its band, an unknown id leaves 0/0', async ($, on) => {
@@ -413,132 +420,12 @@ test('a read error reads 0/0 and throws nothing', async ($, on) => {
   await ui.unmount()
 })
 
-const BESIDE = {
-  plugin: 'item-tasks',
-  component: 'BesidePrompt',
-  props: { maxColumns: 60, floatRows: 0, floatColumns: 0, isWorking: false, view: {} },
-} as const
-
 const engineCell = (on: On) =>
   on('ui.render', ($, e) => {
     const { Text } = $.ui.resolve(e)
 
     return <Text>engine</Text>
   })
-
-test('on the desktop the progress sits beside the prompt, not above it', async ($, on) => {
-  world(on, { title: '101 - x' })
-  engineCell(on)
-  await $.session.start(START)
-
-  const beside = await $.ui.mount({ ...BESIDE, surface: 'desktop' })
-  const meter = await beside.find({ type: 'Client', key: 'meter' })
-  expect(meter?.props.module).toBe('hooks/meter-client.tsx')
-  const line = await beside.find({ type: 'Text', text: /^101 · 1\/5 · 20% ▰▱▱▱/, in: 'meter' })
-  expect(line?.text).toBe('101 · 1/5 · 20% ▰▱▱▱')
-  const question = await beside.find({ type: 'Text', text: /1 question/, in: 'meter' })
-  expect(question?.props.color).toBe('warning')
-  await beside.unmount()
-
-  const above = await $.ui.mount({ ...BAND, surface: 'desktop' })
-  expect((await above.find({ type: 'Text', text: /engine/ }))?.text).toBe('engine')
-  expect(await above.find({ type: 'Button' })).toBeUndefined()
-  expect(await above.find({ type: 'Text', text: /1\/5 done/ })).toBeUndefined()
-  await above.unmount()
-
-  const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
-  expect((await band.find({ type: 'Button' }))?.props.label).toBe('Table')
-  await band.unmount()
-})
-
-test('the cell beside the prompt is drawn on the desktop alone, 0/0 with no item', async ($, on) => {
-  world(on, { title: '101 - x' })
-  engineCell(on)
-  await $.session.start(START)
-
-  const terminal = await $.ui.mount({ ...BESIDE, surface: 'terminal' })
-  expect(await terminal.find({ type: 'Client' })).toBeUndefined()
-  await terminal.unmount()
-
-  await $.command.run({ ...COMMAND, command: 'item-tasks', args: 'root /nowhere' })
-  const none = await $.ui.mount({ ...BESIDE, surface: 'desktop' })
-  expect((await none.find({ type: 'Text', in: 'meter' }))?.text).toBe('0/0')
-  await none.unmount()
-
-  const tight = await $.ui.mount({
-    ...BESIDE,
-    surface: 'desktop',
-    props: { ...BESIDE.props, maxColumns: 2 },
-  })
-  expect(await tight.find({ type: 'Client' })).toBeUndefined()
-  await tight.unmount()
-})
-
-test('the cell shortens to the room it has, and leaves when none is left', async ($, on) => {
-  world(on, { title: '101 - x' })
-  engineCell(on)
-  await $.session.start(START)
-
-  const narrow = await $.ui.mount({
-    ...BESIDE,
-    surface: 'desktop',
-    props: { ...BESIDE.props, maxColumns: 9 },
-  })
-  expect((await narrow.find({ type: 'Text', in: 'meter' }))?.text).toBe('101 · 20%')
-  await narrow.unmount()
-
-  const none = await $.ui.mount({
-    ...BESIDE,
-    surface: 'desktop',
-    props: { ...BESIDE.props, maxColumns: 4 },
-  })
-  expect(await none.find({ type: 'Client' })).toBeUndefined()
-  await none.unmount()
-})
-
-test('a click on the cell opens the pane, other pointer events do not', async ($, on) => {
-  const { calls } = world(on, { title: '101 - x' })
-  engineCell(on)
-  await $.session.start(START)
-  const ui = await $.ui.mount({ ...BESIDE, surface: 'desktop' })
-
-  await ui.pointer({ type: 'move', x: 1, y: 0, in: 'meter' })
-  await ui.pointer({ type: 'down', x: 1, y: 0, button: 'right', in: 'meter' })
-  expect(calls.opened).toEqual([])
-
-  await ui.pointer({ type: 'down', x: 1, y: 0, button: 'left', in: 'meter' })
-  expect(calls.opened).toEqual(['item-tasks|101 tasks'])
-  await ui.unmount()
-})
-
-test('a post from the cell opens the pane, any other post is ignored', async ($, on) => {
-  const { calls } = world(on, { title: '101 - x' })
-  engineCell(on)
-  await $.session.start(START)
-  const ui = await $.ui.mount({ ...BESIDE, surface: 'desktop' })
-
-  await ui.post({ open: false }, { in: 'meter' })
-  await ui.post('open', { in: 'meter' })
-  expect(calls.opened).toEqual([])
-
-  await ui.post({ open: true }, { in: 'meter' })
-  expect(calls.opened).toEqual(['item-tasks|101 tasks'])
-  await ui.unmount()
-})
-
-test('one click opens the pane once, however often the cell was drawn again', async ($, on) => {
-  const { calls } = world(on, { title: '101 - x' })
-  await $.session.start(START)
-  const ui = await $.ui.mount({ ...BESIDE, surface: 'desktop' })
-
-  for (const maxColumns of [50, 40, 30]) {
-    await ui.redraw({ ...BESIDE.props, maxColumns })
-  }
-  await ui.pointer({ type: 'down', x: 1, y: 0, button: 'left', in: 'meter' })
-
-  expect(calls.opened).toEqual(['item-tasks|101 tasks'])
-  await ui.unmount()
-})
 
 const bandText = async ($: Engine) => {
   const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
@@ -762,4 +649,268 @@ test('a prompt from the sdk is typed text and still names the item', async ($, o
   await $.prompt.submit({ wait: false, origin: { kind: 'sdk' }, text: 'retomá 101' } as never)
 
   expect(await bandText($)).toMatch(/^101 · 1\/5/)
+})
+
+const MEASURE = { context: {}, rateLimits: [], changed: ['cost', 'promptCache'] } as never
+
+// The first Text of the drawn band that matches, with its colour.
+const bandText1 = async ($: Engine, pattern: RegExp, surface: 'terminal' | 'desktop' = 'terminal') => {
+  const ui = await $.ui.mount({ ...BAND, surface })
+  const found = await ui.find({ type: 'Text', text: pattern })
+  await ui.unmount()
+
+  return found === undefined ? undefined : { text: found.text, color: found.props.color }
+}
+
+test('the band draws on the desktop too, centers its row and hides for a survey', async ($, on) => {
+  world(on, { title: '101 - x' })
+  await $.session.start(START)
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...BAND, surface })
+    const row = (await ui.findAll({ type: 'Box' })).find(box => box.props.justifyContent === 'center')
+    expect(row?.props.width).toBe(surface === 'terminal' ? 80 : undefined)
+    expect((await ui.find({ type: 'Button' }))?.props.label).toBe('Table')
+    await ui.unmount()
+  }
+
+  const survey = await $.ui.mount({
+    ...BAND,
+    surface: 'desktop',
+    props: { ...BAND.props, hasSurvey: true },
+  })
+  expect(await survey.find({ type: 'Button' })).toBeUndefined()
+  await survey.unmount()
+})
+
+test('the cost shows with two decimals and is left out when the engine has none', async ($, on) => {
+  const { usage } = world(on, { title: '101 - x' })
+  usage.cost = { usd: 1.234 }
+  await $.session.start(START)
+  expect((await bandText1($, /\$/))?.text).toBe('· $1.23')
+
+  delete usage.cost
+  await $.session.measure(MEASURE)
+  expect(await bandText1($, /\$/)).toBeUndefined()
+})
+
+test('the last test run shows, green when nothing failed and red otherwise', async ($, on) => {
+  const { run } = world(on, { title: '101 - x' })
+  await $.session.start(START)
+  const finish = async (text: string, tool: 'Bash' | 'Read' = 'Bash') => {
+    run.text = text
+    await (tool === 'Bash'
+      ? $.tool.call({ tool: 'Bash', command: 'npm test' })
+      : $.tool.call({ tool: 'Read', file_path: '/x' }))
+
+    return bandText1($, /tests|failed/)
+  }
+
+  expect(await bandText1($, /tests|failed/)).toBeUndefined()
+  expect(await finish('# pass 13\n# fail 0\n')).toEqual({ text: '· ✓ 13 tests', color: 'success' })
+  expect(await finish(' 53 pass\n 0 fail\n')).toEqual({ text: '· ✓ 53 tests', color: 'success' })
+  expect(await finish('13 passed in 1s')).toEqual({ text: '· ✓ 13 tests', color: 'success' })
+  expect(await finish('Tests: 2 failed, 11 passed')).toEqual({ text: '· ✗ 2 failed', color: 'error' })
+  expect(await finish('nothing to see here')).toEqual({ text: '· ✗ 2 failed', color: 'error' })
+  expect(await finish('# pass 99\n# fail 0\n', 'Read')).toEqual({ text: '· ✗ 2 failed', color: 'error' })
+  expect(await finish('# pass 4\n# fail 0\n')).toEqual({ text: '· ✓ 4 tests', color: 'success' })
+})
+
+test('a warm cache shows its countdown in green and ticks, a cold one shows nothing', async ($, on) => {
+  const { usage, clock } = world(on, { title: '101 - x' })
+  usage.promptCache = { isWarm: true, expiresAt: NOW + 252_000, ttl: '5m' }
+  await $.session.start(START)
+  expect(await bandText1($, /^· \d+:\d\d/)).toEqual({ text: '· 4:12', color: 'success' })
+
+  await clock.advance(1000)
+  expect((await bandText1($, /^· \d+:\d\d/))?.text).toBe('· 4:11')
+
+  await clock.advance(251_000)
+  expect(await bandText1($, /^· \d+:\d\d/)).toBeUndefined()
+
+  usage.promptCache = { isWarm: true, expiresAt: NOW + 252_000 + 3_725_000, ttl: '1h' }
+  await $.session.measure(MEASURE)
+  expect((await bandText1($, /^· \d+:\d\d/))?.text).toBe('· 1:02:05')
+
+  usage.promptCache = { isWarm: false, ttl: '1h' }
+  await $.session.measure(MEASURE)
+  expect(await bandText1($, /^· \d+:\d\d/)).toBeUndefined()
+})
+
+// Each row is a Text with its plugin's name, so the drawn band shows which rows stayed and in what order.
+const row = (plugin: string) =>
+  ({ plugin, tree: { type: 'Box', props: {}, children: [{ type: 'Text', props: {}, children: [plugin] }] } }) as never
+
+const LIST = {
+  plugin: 'item-tasks',
+  component: 'AbovePromptList',
+  props: {
+    ...BAND.props,
+    rows: [row('ponytail'), row('alpha'), row('item-tasks'), row('prompt-cache-control@market'), row('beta')],
+  },
+} as const
+
+test('the band list drops the ponytail and cache rows, puts this row first and keeps the others in order', async ($, on) => {
+  world(on, { title: '101 - x' })
+  await $.session.start(START)
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...LIST, surface })
+    expect((await ui.findAll({ type: 'Text' })).map(one => one.text)).toEqual(['item-tasks', 'alpha', 'beta'])
+    await ui.unmount()
+  }
+})
+
+test('only a test command sets the tests part, whichever shell and whoever runs it', async ($, on) => {
+  const { run } = world(on, { title: '101 - x' })
+  await $.session.start(START)
+  const call = async (command: string, text: string, extra: Record<string, unknown> = {}) => {
+    run.text = text
+    await $.tool.call({ tool: 'Bash', command, ...extra } as never)
+
+    return (await bandText1($, /tests|failed/))?.text
+  }
+
+  expect(await call('npm test', '# pass 3\n# fail 2\n')).toBe('· ✗ 2 failed')
+  // Output that merely looks like totals, from commands that are not test runs, leaves the row alone.
+  expect(await call('ls -l', '4 pass.txt\n1 fail.log\n')).toBe('· ✗ 2 failed')
+  expect(await call('./deploy.sh', 'checked: 12 passed checks\n')).toBe('· ✗ 2 failed')
+  expect(await call('git log --oneline', 'abc123 fix: 3 failed tests\n')).toBe('· ✗ 2 failed')
+  expect(await call('git log', '4 passed 0 failed\n', { agentId: 'a1' })).toBe('· ✗ 2 failed')
+
+  const commands = ['npm run test:unit', 'bun test', 'node --test x.test.mjs', 'claude plugin test .', 'cargo test', 'go test ./...']
+  for (const [index, command] of commands.entries()) {
+    expect(await call(command, `# pass ${index + 10}\n# fail 0\n`)).toBe(`· ✓ ${index + 10} tests`)
+  }
+
+  expect(await call('npm test', '# pass 7\n# fail 0\n', { agentId: 'a1' })).toBe('· ✓ 7 tests')
+})
+
+test('a PowerShell test run sets the tests part', async ($, on) => {
+  const { run } = world(on, { title: '101 - x' })
+  await $.session.start(START)
+  run.text = ' 8 pass\n 1 fail\n'
+
+  await $.tool.call({ tool: 'PowerShell', command: 'npm test' } as never)
+
+  expect((await bandText1($, /tests|failed/))?.text).toBe('· ✗ 1 failed')
+})
+
+test('a colored total is read like a plain one', async ($, on) => {
+  const { run } = world(on, { title: '101 - x' })
+  await $.session.start(START)
+  const esc = String.fromCharCode(27)
+  run.text = `Tests: ${esc}[32m13${esc}[39m passed, 13 total`
+
+  await $.tool.call({ tool: 'Bash', command: 'npx jest' } as never)
+
+  expect((await bandText1($, /tests|failed/))?.text).toBe('· ✓ 13 tests')
+})
+
+// Counts the writes the ticker makes to the clock atom.
+const countNows = (on: On) => {
+  const seen = { nows: 0 }
+  on('state.set', ($, e, next) => {
+    if (String((e as { key?: unknown }).key) === 'clockNow') seen.nows++
+
+    return next(e)
+  })
+
+  return seen
+}
+
+test('the one-second ticker stops once a measurement says the cache is cold', async ($, on) => {
+  const { usage, clock } = world(on, { title: '101 - x' })
+  const seen = countNows(on)
+  usage.promptCache = { isWarm: true, expiresAt: NOW + 252_000, ttl: '5m' }
+  await $.session.start(START)
+  seen.nows = 0
+  await clock.advance(3000)
+  expect(seen.nows).toBeGreaterThanOrEqual(3)
+
+  usage.promptCache = { isWarm: false, ttl: '5m' }
+  await $.session.measure(MEASURE)
+  seen.nows = 0
+  await clock.advance(10_000)
+  expect(seen.nows).toBe(0)
+})
+
+test('the one-second ticker stops by itself once the cache expires', async ($, on) => {
+  const { usage, clock } = world(on, { title: '101 - x' })
+  const seen = countNows(on)
+  usage.promptCache = { isWarm: true, expiresAt: NOW + 2_000, ttl: '5m' }
+  await $.session.start(START)
+  await clock.advance(5000)
+  seen.nows = 0
+  await clock.advance(10_000)
+  expect(seen.nows).toBe(0)
+})
+
+test('repeated measurements while warm keep one ticker', async ($, on) => {
+  const { usage, clock } = world(on, { title: '101 - x' })
+  const seen = countNows(on)
+  usage.promptCache = { isWarm: true, expiresAt: NOW + 252_000, ttl: '5m' }
+  await $.session.start(START)
+  for (let index = 0; index < 5; index++) await $.session.measure(MEASURE)
+  seen.nows = 0
+  await clock.advance(1000)
+  expect(seen.nows).toBe(1)
+})
+
+test('a cold cache at start draws no countdown and starts no ticker', async ($, on) => {
+  const { usage, clock } = world(on, { title: '101 - x' })
+  const seen = countNows(on)
+  usage.promptCache = { isWarm: false, expiresAt: NOW + 100_000, ttl: '5m' }
+  await $.session.start(START)
+  expect(await bandText1($, /^· \d+:\d\d/)).toBeUndefined()
+  seen.nows = 0
+  await clock.advance(5000)
+  expect(seen.nows).toBe(0)
+})
+
+// The kit skips a throwing state hook, so it cannot make `update` reject: the catch in `tick` is covered by reading only.
+test('a state hook that throws while the countdown ticks leaves the countdown running', async ($, on) => {
+  const { usage, clock } = world(on, { title: '101 - x' })
+  const fault = { isBroken: false }
+  on('state.set', ($, e, next) => {
+    if (fault.isBroken && String((e as { key?: unknown }).key) === 'clockNow') throw new Error('EBUSY')
+
+    return next(e)
+  })
+  usage.promptCache = { isWarm: true, expiresAt: NOW + 252_000, ttl: '5m' }
+  await $.session.start(START)
+
+  fault.isBroken = true
+  await clock.advance(3000)
+  fault.isBroken = false
+  await clock.advance(1000)
+
+  expect((await bandText1($, /^· \d+:\d\d/))?.text).toBe('· 4:08')
+})
+
+test('the footer experiments are gone: no cell beside the prompt and no hint line tree', async ($, on) => {
+  world(on, { title: '101 - x' })
+  engineCell(on)
+  await $.session.start(START)
+
+  const beside = await $.ui.mount({
+    plugin: 'item-tasks',
+    component: 'BesidePrompt',
+    surface: 'desktop',
+    props: { maxColumns: 60, floatRows: 0, floatColumns: 200, isWorking: false, view: {} },
+  })
+  expect(await beside.find({ type: 'Client' })).toBeUndefined()
+  expect((await beside.find({ type: 'Text', text: /engine/ }))?.text).toBe('engine')
+  await beside.unmount()
+
+  const hint = await $.ui.mount({
+    plugin: 'item-tasks',
+    component: 'PromptHint',
+    surface: 'desktop',
+    props: { isDraft: false, isWorking: false, hint: '? for shortcuts' },
+    viewport: { columns: 100, rows: 40 },
+  })
+  expect(await hint.find({ type: 'Client' })).toBeUndefined()
+  expect((await hint.find({ type: 'Text', text: /engine/ }))?.text).toBe('engine')
+  await hint.unmount()
 })

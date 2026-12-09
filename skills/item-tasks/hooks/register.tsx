@@ -2,10 +2,24 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
 import type { ItemTasksRow, ItemTasksView } from '../types'
-import { compactParts, groupRows, idFromPrompt, parseItems, parseTable, pickItem, summaryParts } from './parse'
+import {
+  bandRows,
+  formatCountdown,
+  groupRows,
+  idFromPrompt,
+  parseItems,
+  parseTable,
+  parseTestRun,
+  pickItem,
+  summaryParts,
+} from './parse'
 
 const PANE = 'item-tasks'
 const REFRESH_MS = 30_000
+// Rows of other plugins that the band leaves out so that this one is the only row.
+const HIDDEN_ROWS = ['ponytail', 'prompt-cache-control']
+// A shell command that looks like a test run: other commands may print the same words.
+const TEST_COMMAND = /\b(test|tests|spec|jest|vitest|pytest|mocha|playwright)\b/i
 const USAGE = 'Usage: /item-tasks [NNN | clear | root [<path> | clear]]'
 const NO_ROOT = 'No items root. Set it in the mod settings or run /item-tasks root <path>.'
 const READ_FAIL = 'item-tasks: could not read the item folders.'
@@ -33,6 +47,9 @@ const view = atom({ plugin: 'item-tasks', key: 'view' } as const, null, { shape:
 const namedId = atom({ plugin: 'item-tasks', key: 'namedId' } as const, null)
 // False while no root is saved or set: the pane then says how to set one.
 const hasRoot = atom({ plugin: 'item-tasks', key: 'hasRoot' } as const, true)
+const usage = atom({ plugin: 'item-tasks', key: 'usage' } as const, { usd: null, expiresAt: null }, { shape: 'usage-1' })
+const clockNow = atom({ plugin: 'item-tasks', key: 'clockNow' } as const, 0)
+const tests = atom({ plugin: 'item-tasks', key: 'tests' } as const, null, { shape: 'tests-1' })
 
 // A trailing slash goes, except on the top of a drive or of the file system.
 const toPath = (path: string) => path.trim().replace(/\\/g, '/').replace(/([^/:])\/+$/, '$1')
@@ -106,6 +123,8 @@ let startTitle: string | undefined
 let rootSetting = ''
 // Counts refreshes: a slow one that a newer one overtook must not draw its stale result.
 let generation = 0
+// Counts the cache down once a second, only while the cache is warm.
+let ticker: { cancel: () => void } | undefined
 
 const load = async ($: EngineInterface): Promise<ItemTasksView | null> => {
   try {
@@ -154,6 +173,48 @@ const refresh = async ($: EngineInterface) => {
     }
   } catch {
     // Nothing to report: the next refresh tries again.
+  }
+}
+
+// Never throws: a tick that fails is simply followed by the next one.
+const tick = async ($: EngineInterface) => {
+  try {
+    const now = await $.clock.now()
+
+    await update($, clockNow, () => now)
+
+    const { expiresAt } = await read($, usage)
+
+    if (expiresAt === null || expiresAt <= now) {
+      ticker?.cancel()
+      ticker = undefined
+    }
+  } catch {
+    // The countdown stays where it was until a tick gets through.
+  }
+}
+
+// Never throws: without a reading the cost and the countdown simply do not show.
+const refreshUsage = async ($: EngineInterface) => {
+  try {
+    const { cost, promptCache } = await $.session.usage()
+    const now = await $.clock.now()
+    const isWarm = promptCache?.isWarm === true && (promptCache.expiresAt ?? 0) > now
+    const expiresAt = isWarm ? (promptCache?.expiresAt ?? null) : null
+
+    await update($, clockNow, () => now)
+    await update($, usage, () => ({ usd: cost?.usd ?? null, expiresAt }))
+
+    if (expiresAt === null) {
+      ticker?.cancel()
+      ticker = undefined
+    } else if (ticker === undefined) {
+      ticker = $.clock.every(1000, () => {
+        void tick($)
+      })
+    }
+  } catch {
+    // Nothing to report: the next measurement tries again.
   }
 }
 
@@ -223,8 +284,32 @@ export const register: Register = (on, options) => {
       void refresh($)
     })
     await refresh($)
+    await refreshUsage($)
 
     return next(e)
+  })
+
+  on('session.measure', async ($, e, next) => {
+    await refreshUsage($)
+
+    return next(e)
+  })
+
+  // The last finished shell call that runs tests, a subagent's too, sets the tests part from its totals.
+  on('tool.call', { tool: ['Bash', 'PowerShell'] }, async ($, e, next) => {
+    const ran = await next(e)
+
+    try {
+      const run = TEST_COMMAND.test(String(e.command ?? '')) ? parseTestRun(ran.text ?? '') : null
+
+      if (run !== null) {
+        await update($, tests, () => run)
+      }
+    } catch {
+      // The tool call itself is already done: its result goes on untouched.
+    }
+
+    return ran
   })
 
   on('turn.complete', async ($, e, next) => {
@@ -268,58 +353,48 @@ export const register: Register = (on, options) => {
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     const current = await read($, view)
 
-    // The desktop shows the progress beside the prompt instead (BesidePrompt).
-    if (e.props.hasSurvey || e.surface === 'desktop') {
+    if (e.props.hasSurvey) {
       return next(e)
     }
 
     const { Box, Button, Text } = $.ui.resolve(e)
     const [head, ...rest] = summaryParts(current?.status ?? null, current?.item.id)
     const active = current?.status?.find(row => row.state === 'in progress')
+    const { usd, expiresAt } = await read($, usage)
+    const run = await read($, tests)
+    const left = expiresAt === null ? 0 : expiresAt - (await read($, clockNow))
 
     return (
-      <Box gap={1}>
-        <Box>
-          <Text>{head?.text}</Text>
-          {rest.map(part => (
-            <Text color={part.isWarning ? 'warning' : undefined}>{` · ${part.text}`}</Text>
-          ))}
-        </Box>
-        {active && (
-          <Box flexShrink={1}>
-            <Text wrap="truncate-end">{`· ${active.task}`}</Text>
+      <Box justifyContent="center" width={e.surface === 'terminal' ? e.props.bodyColumns : undefined}>
+        <Box gap={1}>
+          <Box>
+            <Text>{head?.text}</Text>
+            {rest.map(part => (
+              <Text color={part.isWarning ? 'warning' : undefined}>{` · ${part.text}`}</Text>
+            ))}
           </Box>
-        )}
-        <Button key="table" label="Table" onPress={() => open($, current)} />
+          {active && (
+            <Box flexShrink={1}>
+              <Text wrap="truncate-end">{`· ${active.task}`}</Text>
+            </Box>
+          )}
+          <Button key="table" label="Table" onPress={() => open($, current)} />
+          {usd === null ? null : <Text dimColor>{`· $${usd.toFixed(2)}`}</Text>}
+          {run === null ? null : run.failed === 0 ? (
+            <Text color="success">{`· ✓ ${run.passed} tests`}</Text>
+          ) : (
+            <Text color="error">{`· ✗ ${run.failed} failed`}</Text>
+          )}
+          {left > 0 ? <Text color="success">{`· ${formatCountdown(left)}`}</Text> : null}
+        </Box>
       </Box>
     )
   })
 
-  on('ui.render', { component: 'BesidePrompt' }, async ($, e, next) => {
-    const current = await read($, view)
-
-    if (e.surface !== 'desktop') {
-      return next(e)
-    }
-
-    const parts = compactParts(current?.status ?? null, current?.item.id ?? '', e.props.maxColumns)
-
-    if (parts === null) {
-      return next(e)
-    }
-
-    const { Client } = $.ui.resolve(e)
-
-    return <Client key="meter" module="./meter-client.tsx" props={{ parts }} />
-  })
-
-  on('ui.message', async ($, e, next) => {
-    if (e.element === 'meter' && (e.data as { open?: unknown } | null)?.open === true) {
-      await open($, await read($, view))
-    }
-
-    return next(e)
-  })
+  // One row above the message box: the other mods' rows for the cost and the cache give way to this one.
+  on('ui.render', { component: 'AbovePromptList', plugin: '*' }, ($, e, next) =>
+    next({ ...e, props: { ...e.props, rows: bandRows(e.props.rows, 'item-tasks', HIDDEN_ROWS) } }),
+  )
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const current = await read($, view)

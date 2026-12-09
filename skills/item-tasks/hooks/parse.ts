@@ -115,10 +115,10 @@ export const pickItem = (
   return find(by.pin) ?? find(idFromTitle(by.title ?? '')) ?? find(by.named)
 }
 
-const bar = (percent: number, width = BAR, full = '█', empty = '░') => {
-  const filled = Math.round((percent * width) / 100)
+const bar = (percent: number) => {
+  const filled = Math.round((percent * BAR) / 100)
 
-  return full.repeat(filled) + empty.repeat(width - filled)
+  return '█'.repeat(filled) + '░'.repeat(BAR - filled)
 }
 
 type Part = { text: string; isWarning: boolean }
@@ -152,42 +152,55 @@ export const summaryParts = (rows: ItemTasksRow[] | null, label = ''): Part[] =>
   return [{ text: head, isWarning: false }, ...countParts(counts)]
 }
 
-// The summary cut to `maxColumns`: counts leave from the end, then the figures
-// and the bar shrink to a percentage; null when even that does not fit.
-export const compactParts = (
-  rows: ItemTasksRow[] | null,
-  label: string,
-  maxColumns: number,
-): Part[] | null => {
-  if (rows === null) {
-    const [empty = { text: '', isWarning: false }] = emptyParts(label)
-
-    return empty.text.length <= maxColumns ? [empty] : null
-  }
-
-  const { base, done, percent, counts } = summarize(rows)
-  const heads = [
-    `${label} · ${done}/${base} · ${percent}% ${bar(percent, 4, '▰', '▱')}`,
-    `${label} · ${percent}%`,
-  ]
-  const width = (parts: Part[]) => parts.map(part => part.text).join(' · ').length
-
-  for (const head of heads) {
-    const parts = [{ text: head, isWarning: false }, ...countParts(counts)]
-
-    while (parts.length > 1 && width(parts) > maxColumns) {
-      parts.pop()
-    }
-
-    if (width(parts) <= maxColumns) {
-      return parts
-    }
-  }
-
-  return null
-}
-
 export const groupRows = (rows: ItemTasksRow[]): { title: string; rows: ItemTasksRow[] }[] =>
   GROUPS.map(([state, title]) => ({ title, rows: rows.filter(row => row.state === state) })).filter(
     group => group.rows.length > 0,
   )
+
+// The last count of each kind wins: a runner prints its totals after the per-suite lines.
+const lastCount = (text: string, patterns: RegExp[]) => {
+  let best: { at: number; count: number } | undefined
+
+  for (const pattern of patterns) {
+    for (const found of text.matchAll(pattern)) {
+      if (best === undefined || (found.index ?? 0) >= best.at) {
+        best = { at: found.index ?? 0, count: Number(found[1]) }
+      }
+    }
+  }
+
+  return best?.count
+}
+
+const PASSED = [/(\d+) (?:passed|passing)\b/g, /(?<![A-Za-z])pass (\d+)\b/g, /(\d+) pass\b/g]
+const FAILED = [/(\d+) (?:failed|failing)\b/g, /(?<![A-Za-z])fail (\d+)\b/g, /(\d+) fail\b/g]
+
+// The totals a test runner printed, or null when the output holds none.
+export const parseTestRun = (output: string): { passed: number; failed: number } | null => {
+  // Color codes sit between a number and its word in a colored summary.
+  const text = output.replace(/\x1b\[[0-9;]*m/g, '')
+  const passed = lastCount(text, PASSED)
+  const failed = lastCount(text, FAILED)
+
+  return passed === undefined && failed === undefined ? null : { passed: passed ?? 0, failed: failed ?? 0 }
+}
+
+// Time left as m:ss, or h:mm:ss from an hour.
+export const formatCountdown = (ms: number) => {
+  const total = Math.max(0, Math.ceil(ms / 1000))
+  const two = (n: number) => String(n).padStart(2, '0')
+  const hours = Math.floor(total / 3600)
+  const rest = `${two(Math.floor((total % 3600) / 60))}:${two(total % 60)}`
+
+  return hours > 0 ? `${hours}:${rest}` : rest.replace(/^0/, '')
+}
+
+// A row's plugin name may carry its marketplace: `name@market`.
+const nameOf = (row: { plugin: string }) => row.plugin.split('@')[0]
+
+// The rows of the band without the hidden plugins' rows, `first`'s in front and the others in order.
+export const bandRows = <T extends { plugin: string }>(rows: readonly T[], first: string, hidden: string[]): T[] => {
+  const shown = rows.filter(row => !hidden.includes(nameOf(row) ?? ''))
+
+  return [...shown.filter(row => nameOf(row) === first), ...shown.filter(row => nameOf(row) !== first)]
+}

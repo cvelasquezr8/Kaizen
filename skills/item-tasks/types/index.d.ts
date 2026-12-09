@@ -31,6 +31,12 @@ declare module 'claude-code' {
       namedId: string | null
       // False while no items root is saved or set.
       hasRoot: boolean
+      // The session cost in dollars and when the prompt cache expires, in clock milliseconds; null when unknown or cold.
+      usage: Shaped<{ usd: number | null; expiresAt: number | null }>
+      // The clock as the countdown last read it: written once a second while the cache is warm.
+      clockNow: number
+      // The totals of the last test run a shell tool finished; null before any.
+      tests: Shaped<{ passed: number; failed: number } | null>
     }
   }
 }
