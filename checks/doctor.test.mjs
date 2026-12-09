@@ -13,6 +13,8 @@ const DOCTOR = `${REPO}/checks/doctor.mjs`;
 const S = '<!-- kaizen-core:start -->';
 const E = '<!-- kaizen-core:end -->';
 const EXE = process.platform === 'win32' ? '.cmd' : '';
+// Mods in skills/ (a .claude-plugin folder, no SKILL.md) are installed beside the skills and skipped by the skill-dirs check.
+const MODS = fs.readdirSync(`${REPO}/skills`).filter((n) => fs.existsSync(`${REPO}/skills/${n}/.claude-plugin`)).length;
 
 const scratch = [];
 const tmp = () => {
@@ -616,7 +618,7 @@ test('skill-dirs: dot and underscore entries, synced and plugin folders are skip
   w(`${base}/a-plugin/.claude-plugin/plugin.json`, '{}');
   const r = run(p);
   assert.equal(r.code, 0, r.out);
-  assert.match(line(r, 'skill-dirs') ?? '', /^OK skill-dirs: .*4 skipped/);
+  assert.match(line(r, 'skill-dirs') ?? '', new RegExp(`^OK skill-dirs: .*${4 + MODS} skipped`));
 });
 
 test('skill-dirs: a plain folder next to the skipped ones is still checked, and the BROKEN line counts the skipped', () => {
@@ -627,7 +629,7 @@ test('skill-dirs: a plain folder next to the skipped ones is still checked, and 
   assert.equal(r.code, 1, r.out);
   const l = line(r, 'skill-dirs') ?? '';
   assert.match(l, /^BROKEN skill-dirs: .*not-a-skill \(no SKILL\.md\)/);
-  assert.ok(!l.includes('.hidden-dir') && /1 skipped/.test(l), l);
+  assert.ok(!l.includes('.hidden-dir') && l.includes(`(${1 + MODS} skipped)`), l);
 });
 
 test('skill-dirs: a description given as a YAML block value counts, an empty one does not', () => {

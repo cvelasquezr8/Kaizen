@@ -1,6 +1,6 @@
 // Read-only validator for the Kaizen skills (step 6a). No dependencies.
 // KAIZEN_ROOT overrides the repo root (default: the parent of this folder; used for mutation tests on a copy).
-// Usage: node checks/check-skills.mjs [folder ...]   (no argument = all 26 folders)
+// Usage: node checks/check-skills.mjs [folder ...]   (no argument = all 27 folders)
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -28,6 +28,7 @@ const ALL = [
   "writing-for-agents", "skill-creator", "skill-improver", "skill-registry", "cognitive-doc-design", "go-testing",
   "discovery", "tdd", "docs",
   "plan-feature", "executing-plans", "backend-check", "frontend-check", "judgment-day", "ponytail",
+  "item-tasks",
 ];
 // Skills whose catalog row says the Source is vendored: their folder must carry the vendored markers.
 const catalogFile = path.join(ROOT, "catalog", "skills.md");
@@ -241,20 +242,28 @@ const hasToken = (text, t) => new RegExp(`(?<![A-Za-z0-9-])${esc(t)}(?![A-Za-z0-
 for (const folder of folders) {
   const dir = path.join(SKILLS, folder);
   const skillPath = path.join(dir, "SKILL.md");
-  const ok0 = fs.existsSync(dir) && fs.existsSync(skillPath);
-  report(folder, ok0, "folder and SKILL.md exist", ok0 ? "" : "missing " + (fs.existsSync(dir) ? "SKILL.md" : "folder"));
+  // A mod (a plugin with a hooks module) has .claude-plugin/plugin.json and no SKILL.md: only the checks that read SKILL.md are skipped.
+  const isMod = fs.existsSync(dir) && !fs.existsSync(skillPath) && fs.existsSync(path.join(dir, ".claude-plugin", "plugin.json"));
+  const skillReport = isMod ? () => {} : report;
+  const ok0 = isMod || (fs.existsSync(dir) && fs.existsSync(skillPath));
+  if (isMod) {
+    let manifestOk = true;
+    try { JSON.parse(fs.readFileSync(path.join(dir, ".claude-plugin", "plugin.json"), "utf8")); } catch { manifestOk = false; }
+    const modBad = [manifestOk ? "" : ".claude-plugin/plugin.json does not parse", fs.existsSync(path.join(dir, "hooks", "hooks.json")) ? "" : "hooks/hooks.json missing"].filter(Boolean);
+    report(folder, modBad.length === 0, "mod: plugin.json parses and hooks/hooks.json exists (SKILL.md checks skipped)", modBad.join("; "));
+  } else report(folder, ok0, "folder and SKILL.md exist", ok0 ? "" : "missing " + (fs.existsSync(dir) ? "SKILL.md" : "folder"));
   if (!ok0) continue;
 
   const files = walk(dir).map((f) => ({ f, buf: fs.readFileSync(f) })).filter((x) => isText(x.buf));
   const textOf = (x) => x.buf.toString("utf8");
-  const skillText = fs.readFileSync(skillPath, "utf8");
+  const skillText = isMod ? "" : fs.readFileSync(skillPath, "utf8");
 
   const fm = frontmatter(skillText);
-  if (!fm) report(folder, false, "frontmatter", "no valid --- block at the top");
+  if (!fm) skillReport(folder, false, "frontmatter", "no valid --- block at the top");
   else {
-    report(folder, fm.name === folder, "frontmatter name equals folder", `name=${JSON.stringify(fm.name)}`);
+    skillReport(folder, fm.name === folder, "frontmatter name equals folder", `name=${JSON.stringify(fm.name)}`);
     const d = fm.description || "";
-    report(folder, d.length > 0 && d.length <= 1024, "description non-empty and <= 1024 chars", `${d.length} chars`);
+    skillReport(folder, d.length > 0 && d.length <= 1024, "description non-empty and <= 1024 chars", `${d.length} chars`);
   }
   // A vendored skill is a third-party copy: its frontmatter names the license and source, and its folder keeps the license text and a notice.
   // The catalog row counts too, so removing every marker from the folder cannot turn the check off.
@@ -265,10 +274,10 @@ for (const folder of folders) {
     report(folder, missing.length === 0, "vendored skill carries vendored, license, source, LICENSE and NOTICE.md", missing.length ? "missing " + missing.join(", ") : fm.vendored);
   }
   const yp = yamlProblems(skillText);
-  report(folder, yp.length === 0, "frontmatter is valid strict YAML", yp.slice(0, 3).join("; "));
+  skillReport(folder, yp.length === 0, "frontmatter is valid strict YAML", yp.slice(0, 3).join("; "));
 
-  const size = fs.statSync(skillPath).size;
-  report(folder, size <= 12000, "SKILL.md <= 12000 bytes", `${size} bytes`);
+  const size = isMod ? 0 : fs.statSync(skillPath).size;
+  skillReport(folder, size <= 12000, "SKILL.md <= 12000 bytes", `${size} bytes`);
 
   const crlfBad = [];
   for (const x of files) {
