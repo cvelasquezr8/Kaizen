@@ -9,7 +9,7 @@ The repository has no LICENSE file yet (the license decision is pending).
 | --- | --- |
 | `CORE.md` | The always-on core. The last table says which method doc to read for what. |
 | `method/` | Method detail, read on demand. |
-| `skills/` | Skills, one folder each with a `SKILL.md`. `ponytail` is a vendored MIT copy (see its `NOTICE.md`). |
+| `skills/` | Skills, one folder each with a `SKILL.md`. `ponytail` is a vendored MIT copy (see its `NOTICE.md`). A folder with `.claude-plugin/plugin.json` and no `SKILL.md` is a mod (a plugin with a hooks module): `item-tasks` shows the progress of the current work item from its `STATUS.md`. |
 | `hooks/` | Claude Code hooks (memory check, watchdog auto-start, task-close check). See `hooks/README.md`. |
 | `tools/` | Helper tools: memcheck, watchdog, codex-audit, memory-fallback, and the installer (`tools/install`). |
 | `catalog/` | What is kept, replaced or excluded from the setup, and why. |

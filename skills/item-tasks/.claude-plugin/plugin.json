@@ -1,0 +1,17 @@
+{
+  "name": "item-tasks",
+  "version": "0.1.0",
+  "description": "Progress band and pane built from the item's STATUS.md task table",
+  "author": {
+    "name": "Kaizen"
+  },
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "root": {
+      "type": "string",
+      "title": "Items root",
+      "description": "Folder that holds the item folders (NNN - Name), each with a STATUS.md task table",
+      "default": ""
+    }
+  }
+}

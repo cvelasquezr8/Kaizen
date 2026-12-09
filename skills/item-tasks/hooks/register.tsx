@@ -1,0 +1,375 @@
+import { atom, read, update } from 'claude-code'
+import type { EngineInterface, Register } from 'claude-code'
+
+import type { ItemTasksRow, ItemTasksView } from '../types'
+import { compactParts, groupRows, idFromPrompt, parseItems, parseTable, pickItem, summaryParts } from './parse'
+
+const PANE = 'item-tasks'
+const REFRESH_MS = 30_000
+const USAGE = 'Usage: /item-tasks [NNN | clear | root [<path> | clear]]'
+const NO_ROOT = 'No items root. Set it in the mod settings or run /item-tasks root <path>.'
+const READ_FAIL = 'item-tasks: could not read the item folders.'
+const SAVE_FAIL = 'item-tasks: could not save the setting.'
+
+// Prompts the person did not type may quote item names, so none of them names the item.
+const NOT_TYPED = [
+  'task-notification',
+  'peer',
+  'peer-send-message',
+  'projects-relay',
+  'channel',
+  'coordinator',
+  'observer',
+  'observer-activity',
+  'plugin',
+  'unclassified',
+  'scheduled-trigger',
+  'auto-continuation',
+]
+
+// Change the tag when the view's fields change: it declines what an earlier
+// version stored, which outlives a reload.
+const view = atom({ plugin: 'item-tasks', key: 'view' } as const, null, { shape: 'view-1' })
+const namedId = atom({ plugin: 'item-tasks', key: 'namedId' } as const, null)
+// False while no root is saved or set: the pane then says how to set one.
+const hasRoot = atom({ plugin: 'item-tasks', key: 'hasRoot' } as const, true)
+
+// A trailing slash goes, except on the top of a drive or of the file system.
+const toPath = (path: string) => path.trim().replace(/\\/g, '/').replace(/([^/:])\/+$/, '$1')
+
+// The root saved by the command wins over the mod's setting; neither means none.
+const rootOf = async ($: EngineInterface) => {
+  const stored = await $.store.get('root')
+
+  if (typeof stored === 'string' && stored !== '') {
+    return stored
+  }
+
+  return rootSetting === '' ? undefined : rootSetting
+}
+
+const scan = async ($: EngineInterface) => {
+  const root = await rootOf($)
+
+  if (root === undefined) {
+    throw new Error('no root')
+  }
+
+  const entries = await $.fs.list(root)
+
+  return { root, items: parseItems(entries.filter(entry => entry.kind === 'dir').map(entry => entry.name)) }
+}
+
+// The title is a file the engine keeps beside the transcript; it is not part
+// of the documented API, so any problem reading it just means no title.
+const customTitle = async ($: EngineInterface) => {
+  try {
+    const { transcriptPath } = await $.session.info()
+    const file = `${transcriptPath.replace(/\.jsonl$/, '')}/custom-title.json`
+
+    if (transcriptPath === '' || !(await $.fs.exists(file))) {
+      return undefined
+    }
+
+    const { customTitle: title } = JSON.parse(await $.fs.read(file))
+
+    return typeof title === 'string' ? title : undefined
+  } catch {
+    return undefined
+  }
+}
+
+// A file that exists but cannot be read counts as no table, for that file alone.
+const tableOf = async ($: EngineInterface, file: string) => {
+  try {
+    return (await $.fs.exists(file)) ? parseTable(await $.fs.read(file)) : null
+  } catch {
+    return null
+  }
+}
+
+// A store write that fails is reported to the caller, never thrown.
+const stored = (write: Promise<unknown>) =>
+  write.then(
+    () => true,
+    () => false,
+  )
+
+const open = ($: EngineInterface, current: ItemTasksView | null) =>
+  $.ui
+    .open({ id: PANE, title: current === null ? 'Item tasks' : `${current.item.id} tasks` })
+    .catch(() => undefined)
+
+// Held beside the hooks: a helper that takes $ must be declared at the top of the file.
+let startTitle: string | undefined
+// The mod's own setting, read when the module loads.
+let rootSetting = ''
+// Counts refreshes: a slow one that a newer one overtook must not draw its stale result.
+let generation = 0
+
+const load = async ($: EngineInterface): Promise<ItemTasksView | null> => {
+  try {
+    const { root, items } = await scan($)
+    const pin = await $.store.get(`pin:${await $.session.id()}`)
+    const item = pickItem(items, {
+      pin: typeof pin === 'string' ? pin : undefined,
+      title: (await customTitle($)) ?? startTitle,
+      named: await read($, namedId),
+    })
+
+    if (item === undefined) {
+      return null
+    }
+
+    const dir = `${root.replace(/\/$/, '')}/${item.folder}`
+
+    return {
+      item,
+      status: await tableOf($, `${dir}/STATUS.md`),
+      audit: await tableOf($, `${dir}/AUDIT.md`),
+    }
+  } catch {
+    return null
+  }
+}
+
+// Never throws: a failed read draws the empty meter, a failed write leaves the drawing as it was.
+const refresh = async ($: EngineInterface) => {
+  const mine = ++generation
+
+  try {
+    const next = await load($)
+    const isRootSet = (await rootOf($).catch(() => undefined)) !== undefined
+
+    if (mine !== generation) {
+      return
+    }
+
+    if (isRootSet !== (await read($, hasRoot))) {
+      await update($, hasRoot, () => isRootSet)
+    }
+
+    if (JSON.stringify(next) !== JSON.stringify(await read($, view))) {
+      await update($, view, () => next)
+    }
+  } catch {
+    // Nothing to report: the next refresh tries again.
+  }
+}
+
+const act = async ($: EngineInterface, args: string) => {
+  const session = await $.session.id()
+  const root = /^root(?:\s+(.+))?$/.exec(args)
+
+  if (root !== null) {
+    if (root[1] === undefined) {
+      return `Root: ${(await rootOf($)) ?? 'none'}`
+    }
+
+    if (root[1] === 'clear') {
+      return (await stored($.store.delete('root'))) ? 'Saved root cleared.' : SAVE_FAIL
+    }
+
+    return (await stored($.store.set('root', toPath(root[1]))))
+      ? `Root set to ${toPath(root[1])}.`
+      : SAVE_FAIL
+  }
+
+  if (args === 'clear') {
+    return (await stored($.store.delete(`pin:${session}`))) ? 'Pin cleared.' : SAVE_FAIL
+  }
+
+  if (/^\d{3}$/.test(args)) {
+    if ((await rootOf($)) === undefined) {
+      return NO_ROOT
+    }
+
+    const { root: dir, items } = await scan($)
+    const item = items.find(one => one.id === args)
+
+    if (item === undefined) {
+      return `No item ${args} in ${dir}.`
+    }
+
+    return (await stored($.store.set(`pin:${session}`, args))) ? `Pinned ${item.folder}.` : SAVE_FAIL
+  }
+
+  return args === '' ? 'Item tasks pane opened.' : USAGE
+}
+
+export const register: Register = (on, options) => {
+  rootSetting = typeof options.root === 'string' ? toPath(options.root) : ''
+
+  on('classic.SessionStart', ($, e, next) => {
+    startTitle = e.session_title
+
+    return next(e)
+  })
+
+  on('session.start', async ($, e, next) => {
+    try {
+      await $.command.register({
+        name: 'item-tasks',
+        description: 'Show the task table of the current item',
+        argumentHint: '[NNN | clear | root <path>]',
+      })
+    } catch (error) {
+      const why = error instanceof Error ? error.message : 'refused'
+
+      $.ui.toast(`item-tasks: /item-tasks was not registered (${why})`)
+    }
+
+    $.clock.every(REFRESH_MS, () => {
+      void refresh($)
+    })
+    await refresh($)
+
+    return next(e)
+  })
+
+  on('turn.complete', async ($, e, next) => {
+    await refresh($)
+
+    return next(e)
+  })
+
+  on('prompt.submit', async ($, e, next) => {
+    try {
+      const id =
+        e.isMeta || NOT_TYPED.includes(e.origin.kind)
+          ? undefined
+          : idFromPrompt(e.text, (await scan($)).items)
+
+      if (id !== undefined) {
+        await update($, namedId, () => id)
+      }
+    } catch {
+      // No folder to match against: the prompt names nothing.
+    }
+
+    await refresh($)
+
+    return next(e)
+  })
+
+  on('command.run', { command: 'item-tasks' }, async ($, e) => {
+    const args = e.args.trim()
+    const text = await act($, args).catch(() => READ_FAIL)
+
+    await refresh($)
+
+    if (args === '') {
+      await open($, await read($, view))
+    }
+
+    return { text }
+  })
+
+  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    const current = await read($, view)
+
+    // The desktop shows the progress beside the prompt instead (BesidePrompt).
+    if (e.props.hasSurvey || e.surface === 'desktop') {
+      return next(e)
+    }
+
+    const { Box, Button, Text } = $.ui.resolve(e)
+    const [head, ...rest] = summaryParts(current?.status ?? null, current?.item.id)
+    const active = current?.status?.find(row => row.state === 'in progress')
+
+    return (
+      <Box gap={1}>
+        <Box>
+          <Text>{head?.text}</Text>
+          {rest.map(part => (
+            <Text color={part.isWarning ? 'warning' : undefined}>{` · ${part.text}`}</Text>
+          ))}
+        </Box>
+        {active && (
+          <Box flexShrink={1}>
+            <Text wrap="truncate-end">{`· ${active.task}`}</Text>
+          </Box>
+        )}
+        <Button key="table" label="Table" onPress={() => open($, current)} />
+      </Box>
+    )
+  })
+
+  on('ui.render', { component: 'BesidePrompt' }, async ($, e, next) => {
+    const current = await read($, view)
+
+    if (e.surface !== 'desktop') {
+      return next(e)
+    }
+
+    const parts = compactParts(current?.status ?? null, current?.item.id ?? '', e.props.maxColumns)
+
+    if (parts === null) {
+      return next(e)
+    }
+
+    const { Client } = $.ui.resolve(e)
+
+    return <Client key="meter" module="./meter-client.tsx" props={{ parts }} />
+  })
+
+  on('ui.message', async ($, e, next) => {
+    if (e.element === 'meter' && (e.data as { open?: unknown } | null)?.open === true) {
+      await open($, await read($, view))
+    }
+
+    return next(e)
+  })
+
+  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
+    const current = await read($, view)
+    const isRootSet = await read($, hasRoot)
+    const { Box, Text } = $.ui.resolve(e)
+
+    if (current === null) {
+      return (
+        <Box>
+          <Text dimColor>{isRootSet ? 'No item for this session. Use /item-tasks NNN.' : NO_ROOT}</Text>
+        </Box>
+      )
+    }
+
+    // The engine scrolls a tree taller than the pane, so rows are never clipped.
+    const section = (title: string, rows: ItemTasksRow[], label = '') => (
+      <Box flexDirection="column" marginBottom={1}>
+        <Text weight="bold">{title}</Text>
+        <Box>
+          {summaryParts(rows, label).map((part, index) => (
+            <Text color={part.isWarning ? 'warning' : undefined}>
+              {index === 0 ? part.text : ` · ${part.text}`}
+            </Text>
+          ))}
+        </Box>
+        {groupRows(rows).map(group => (
+          <Box flexDirection="column" marginTop={1}>
+            <Text weight="semibold">{`${group.title} (${group.rows.length})`}</Text>
+            {group.rows.map(row => (
+              <Box paddingLeft={2}>
+                <Text>
+                  {row.task}
+                  {row.note === '' ? null : <Text dimColor>{` (${row.note})`}</Text>}
+                </Text>
+              </Box>
+            ))}
+          </Box>
+        ))}
+      </Box>
+    )
+
+    return (
+      <Box flexDirection="column">
+        {current.status === null ? (
+          <Text dimColor>{`No STATUS.md in ${current.item.folder}.`}</Text>
+        ) : (
+          section(`${current.item.id} · ${current.item.name}`, current.status)
+        )}
+        {current.audit === null ? null : section('Final review (AUDIT.md)', current.audit)}
+      </Box>
+    )
+  })
+}
