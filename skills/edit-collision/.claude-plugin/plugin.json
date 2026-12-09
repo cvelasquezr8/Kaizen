@@ -1,0 +1,8 @@
+{
+  "name": "edit-collision",
+  "version": "0.1.0",
+  "description": "Asks before editing a file another open session changed in the last 30 minutes",
+  "author": {
+    "name": "Kaizen"
+  }
+}
