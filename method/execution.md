@@ -13,6 +13,7 @@ Core rule: see CORE.md, Who decides and Code. This file adds only what CORE.md d
 
 - A worker with a design doubt, a spec conflict or a plan defect stops and sends the exact question, with options, to the orchestrator.
 - After an auditor asks for corrections, the worker reports the full finding (check, evidence, `file:line`, suggested fix) and waits for the exact instruction.
+- `maxTurns` in the agent file caps one run (`worker` 300, `validator` 150: about twice the longest single-prompt run seen, 154 and 72 turns). A run that hits it stops and returns marked partial (Claude Code 2.1.246 or newer; Kaizen already needs 2.1.295 for its guards): resume that same agent with the next step; never relaunch it from zero.
 - Hub and task chats: one orchestrator chat (the hub) per item. Each task runs in its own chat named `<task id> - <short name> - <state>` (in progress, done, question), in task order, whatever the hub chat is called. A task blocked on an owner decision moves to the question state, and the hub goes on with the tasks that do not depend on it. No task is done until the hub confirms it.
 - Map an installed skill's status words onto the worker statuses below.
 

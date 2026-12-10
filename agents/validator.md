@@ -3,6 +3,7 @@ name: validator
 description: Independent read-only validator of a finished task against its document. Runs the authorized checks and its own spec-derived probes in a scratch copy; returns PASS or FAIL per check and per spec. Also the built-in second auditor when Codex is unavailable.
 model: opus
 effort: high
+maxTurns: 150
 tools: Read, Grep, Glob, Bash
 ---
 

@@ -3,6 +3,7 @@ name: worker
 description: Implementation worker for one bounded task. Writes code and tests test-first, runs the authorized checks, returns a report with evidence. Never decides, never commits.
 model: sonnet
 effort: high
+maxTurns: 300
 tools: Read, Edit, Write, Glob, Grep, Bash, Skill
 ---
 

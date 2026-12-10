@@ -4,6 +4,7 @@ Core rule: see CORE.md, Memory and brain. This file holds the detail.
 
 ## Memory
 - Engram is the preferred memory adapter; nothing in the method requires it to exist. When its MCP server is missing or fails, use the file fallback `tools/memory-fallback` with the same project and topic keys, and say so in the reply. One memory project per workspace; never force another with a `project` argument. If notes land in another project, copy them to the right one.
+- Claude Code auto memory (`MEMORY.md` and its topic files) is not a second store. Only `MEMORY.md` loads at session start (its topic files load on demand and subagents do not get it), so it holds only a short index of never-forget owner rules, each line self-contained, with no rule text left only in a topic file. Every fact, decision and lesson goes to Engram (or the fallback); never write one only to auto memory. A rule added to the index is saved to Engram too.
 - Save when it happens, not at the end: a decision, a finding, a closed task, a handoff, a new rule. Group related conclusions in one save.
 - Save only verified, durable facts that are costly to rebuild. Never save secrets, tokens or personal data. Never save hidden scores (`method/judges.md`).
 - Mirror the full feature document under its feature topic; split it (`tasks-1`, `tasks-2`) when too large.
