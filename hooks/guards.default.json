@@ -11,6 +11,9 @@
     },
     "install-gate": {
       "mode": "log"
+    },
+    "codex-guard": {
+      "mode": "enforce"
     }
   },
   "allow": []

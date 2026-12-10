@@ -30,6 +30,12 @@
         "hooks": [
           { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/install-gate/install-gate.mjs\"", "timeout": 5, "onFailure": "block" }
         ]
+      },
+      {
+        "matcher": "Bash|PowerShell",
+        "hooks": [
+          { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/codex-guard/codex-guard.mjs\"", "timeout": 5, "onFailure": "block" }
+        ]
       }
     ],
     "PostToolUse": [

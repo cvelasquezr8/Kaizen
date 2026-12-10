@@ -4,13 +4,24 @@ Why: the Codex audit is the second auditor of every task. When the default accou
 
 ```bash
 node tools/codex-audit/codex-audit.mjs <codex exec args...> < /dev/null
-# same arguments as `codex exec`, passed unchanged, for example:
+# same arguments as `codex exec`; on Windows two `-c` flags are added for you (see below), for example:
 node tools/codex-audit/codex-audit.mjs -s read-only -C <workspace> --skip-git-repo-check -o <report.md> "<brief>" < /dev/null
 ```
 
 Node 20+, no dependencies, Windows and macOS. Codex's stdout and stderr pass through on their own streams. Status lines go to stderr, prefixed `codex-audit:`. Stdin is read once (when it is not a TTY) and the same bytes are replayed to each attempt, so a retry sees the same prompt; a background run must still close it (`< /dev/null`) or the read waits for the end of input.
 
 On Windows the wrapper never runs a `.cmd`/`.bat` through `cmd.exe` (it would re-parse `%VAR%`, quotes and a trailing backslash in the arguments). A bare `codex` is resolved through `PATHEXT` only (never an extensionless file). For the npm `codex.cmd` shim it reads the shim, takes the node script it launches (`"%dp0%...codex.js"`) and spawns `node <script> exec <args>` with an argument array; an `.exe` is spawned directly. If the script cannot be determined it fails closed: a `codex-audit:` error and exit 2, no fallback.
+
+## Windows: no prompts
+
+On Windows the wrapper changes what the child codex gets, so no UAC dialog appears:
+
+- Right after `exec` it adds `-c windows.sandbox="unelevated"` and `-c approval_policy="never"`.
+- The child's `PATH` loses every WindowsApps folder entry (both accounts; the wrapper's own lookup of the codex binary still uses the original `PATH`).
+
+Why: `[windows] sandbox = "elevated"` in `~/.codex*/config.toml` raises a UAC prompt on every run, and the unelevated sandbox fails (`CreateProcessAsUserW` error 5) when `PATH` holds the WindowsApps alias folder. Never edit `config.toml` for this.
+
+To override, pass your own `-c windows.sandbox=...` or `-c approval_policy=...` (also `--config key=value`); each key is checked on its own, so overriding one still adds the other. A key counts as set through `-c key=v`, `--config key=v`, `--config=key=v`, an attached `-ckey=v`, a quoted key (`"windows.sandbox"=v`) or a parent table (`windows={sandbox=...}`); arguments after `--` are the prompt and are never read as options. A `PATH` entry is dropped when its folder name is `WindowsApps`, whether padded, quoted or ending in a separator; every other entry is kept as it was. Other platforms: arguments and environment pass through untouched. The `codex-guard` hook denies a direct `codex exec`, so agents come here.
 
 ## Environment
 

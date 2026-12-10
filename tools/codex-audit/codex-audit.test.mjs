@@ -5,20 +5,20 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { resolveBin, isOutOfQuota } from './codex-audit.mjs';
+import { resolveBin, isOutOfQuota, windowsDefaults } from './codex-audit.mjs';
 
 const script = fileURLToPath(new URL('./codex-audit.mjs', import.meta.url));
 const promptPath = fileURLToPath(new URL('./auditor-prompt.md', import.meta.url));
 
 // The fake codex is a Node script. The wrapper runs a .js/.mjs KAIZEN_CODEX_BIN with the current node, so the same
 // fake works on Windows and macOS without a .cmd shim. It appends one JSON line per call (CODEX_HOME and argv) to
-// FAKE_LOG (plus the stdin it received) and behaves by mode: FAKE_DEFAULT when CODEX_HOME is unset, FAKE_SECOND when it
+// FAKE_LOG (plus the stdin it received and its PATH) and behaves by mode: FAKE_DEFAULT when CODEX_HOME is unset, FAKE_SECOND when it
 // is set.
 const FAKE = [
   "import fs from 'node:fs';",
   "const mode = process.env.CODEX_HOME ? process.env.FAKE_SECOND : process.env.FAKE_DEFAULT;",
   "let stdin = ''; try { stdin = fs.readFileSync(0, 'utf8'); } catch {}",
-  "fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify({ home: process.env.CODEX_HOME ?? null, argv: process.argv.slice(2), stdin }) + '\\n');",
+  "fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify({ home: process.env.CODEX_HOME ?? null, argv: process.argv.slice(2), stdin, path: process.env.PATH }) + '\\n');",
   "if (mode === 'ok') { console.log('fake out'); console.error('fake err'); process.exit(0); }",
   "if (mode === 'quota') { console.error(\"ERROR: You've hit your usage limit.\"); process.exit(1); }",
   "if (mode === 'jsonquota') { console.log(JSON.stringify({ type: 'error', message: \"You've hit your usage limit.\" })); process.exit(1); }",
@@ -126,11 +126,14 @@ test('non-quota failure on the second account passes its exit code through', () 
   assert.deepEqual(fallbackLines, []);
 });
 
+// On Windows the wrapper adds these two flags right after `exec`; elsewhere the arguments are passed through as they are.
+const WIN_FLAGS = process.platform === 'win32' ? ['-c', 'windows.sandbox="unelevated"', '-c', 'approval_policy="never"'] : [];
+
 test('arguments reach codex unchanged, including a quoted brief with spaces', () => {
   const args = ['-s', 'read-only', '-C', 'work space/repo', '--skip-git-repo-check', '-o', 'rep.md', 'audit "this" diff; it has  two  spaces & more'];
   const { r, calls } = run({ first: 'ok', args });
   assert.equal(r.status, 0, r.stderr);
-  assert.deepEqual(calls[0].argv, ['exec', ...args]);
+  assert.deepEqual(calls[0].argv, ['exec', ...WIN_FLAGS, ...args]);
 });
 
 test('no arguments: exit 2 with usage, codex never called', () => {
@@ -213,7 +216,7 @@ test('win32: a .cmd npm shim runs its node script with the arguments intact (no 
   const { r, calls } = run({ first: 'ok', bin: makeShim(), args, input: 'piped brief', extraEnv: { FAKE_VAR: 'EXPANDED' } });
   assert.equal(r.status, 0, r.stderr);
   assert.equal(calls.length, 1);
-  assert.deepEqual(calls[0].argv, ['exec', ...args]);
+  assert.deepEqual(calls[0].argv, ['exec', ...WIN_FLAGS, ...args]);
   assert.equal(calls[0].stdin, 'piped brief');
 });
 
@@ -223,6 +226,92 @@ test('win32: a .cmd shim whose node script cannot be determined fails closed wit
   assert.equal(calls.length, 0);
   assert.match(r.stderr, /codex-audit: cannot determine how to run/);
   assert.doesNotMatch(r.stderr, /FALLBACK/);
+});
+
+// Drive letters are built from pieces so this source holds no drive-letter path.
+const C = 'C' + ':';
+const D = 'D' + ':';
+const APPS = [C, 'Users', 'x', 'AppData', 'Local', 'Microsoft', 'WindowsApps'].join('\\');
+const SANDBOX = ['-c', 'windows.sandbox="unelevated"'];
+const APPROVAL = ['-c', 'approval_policy="never"'];
+
+test('windowsDefaults on win32: both flags first, in order, before the caller args; WindowsApps leaves PATH under either key casing', () => {
+  for (const key of ['Path', 'PATH']) {
+    const env = { [key]: [`${C}\\a`, APPS, `${D}\\b\\bin`, APPS + '\\'].join(';'), OTHER: '1' };
+    const before = JSON.stringify(env);
+    const r = windowsDefaults(['-s', 'read-only', 'brief'], env, 'win32');
+    assert.deepEqual(r.args, [...SANDBOX, ...APPROVAL, '-s', 'read-only', 'brief']);
+    assert.deepEqual(r.env, { [key]: `${C}\\a;${D}\\b\\bin`, OTHER: '1' }, key);
+    assert.equal(JSON.stringify(env), before, 'the caller env is not mutated');
+    assert.notEqual(r.env, env);
+  }
+});
+
+test('windowsDefaults on win32: a key the caller already sets is left alone, the other one is still added', () => {
+  const env = { Path: `${C}\\a` };
+  const w = (args) => windowsDefaults(args, env, 'win32').args;
+  assert.deepEqual(w(['-c', 'windows.sandbox="elevated"', 'x']), [...APPROVAL, '-c', 'windows.sandbox="elevated"', 'x']);
+  assert.deepEqual(w(['--config', 'approval_policy="on-request"', 'x']), [...SANDBOX, '--config', 'approval_policy="on-request"', 'x']);
+  assert.deepEqual(w(['--config=windows.sandbox="elevated"', '-c', ' approval_policy = "untrusted"', 'x']), ['--config=windows.sandbox="elevated"', '-c', ' approval_policy = "untrusted"', 'x']);
+  assert.deepEqual(w(['-c', 'model="windows.sandbox=1"', 'x']), [...SANDBOX, ...APPROVAL, '-c', 'model="windows.sandbox=1"', 'x'], 'the key must be the one before the first =');
+});
+
+test('windowsDefaults [F]: a quoted, padded or slash-terminated WindowsApps entry is dropped; every other entry is kept byte for byte', () => {
+  const keep = [`${C}\\a`, ` ${D}\\b  `, `${C}\\WindowsAppsTools`, `${C}\\windowsapps\\bin`];
+  const env = { Path: [keep[0], ` "${APPS}" `, `${APPS}\\`, keep[1], `${APPS.replace(/\\/g, '/')}/`, `"${APPS}\\"`, keep[2], keep[3]].join(';') };
+  assert.equal(windowsDefaults([], env, 'win32').env.Path, keep.join(';'));
+});
+
+test('windowsDefaults [G]: arguments after -- are the prompt, so a -c in them sets nothing', () => {
+  const env = { Path: `${C}\\a` };
+  const args = ['x', '--', '-c', 'windows.sandbox="elevated"', '--config=approval_policy="untrusted"'];
+  assert.deepEqual(windowsDefaults(args, env, 'win32').args, [...SANDBOX, ...APPROVAL, ...args]);
+});
+
+test('windowsDefaults [L]: an attached -c<kv>, a quoted key and a parent table all count as setting the key', () => {
+  const env = { Path: `${C}\\a` };
+  const w = (args) => windowsDefaults(args, env, 'win32').args;
+  assert.deepEqual(w(['-cwindows.sandbox="elevated"', 'x']), [...APPROVAL, '-cwindows.sandbox="elevated"', 'x'], 'attached');
+  assert.deepEqual(w(['-c', '"windows.sandbox"="elevated"', 'x']), [...APPROVAL, '-c', '"windows.sandbox"="elevated"', 'x'], 'quoted key');
+  assert.deepEqual(w(['--config', 'windows={sandbox="elevated"}', 'x']), [...APPROVAL, '--config', 'windows={sandbox="elevated"}', 'x'], 'parent table');
+  assert.deepEqual(w(['-c', 'windows={other=1}', 'x']), [...SANDBOX, ...APPROVAL, '-c', 'windows={other=1}', 'x'], 'a parent table without the key sets nothing');
+});
+
+test('windowsDefaults off Windows: args and env come back unchanged, WindowsApps entry included', () => {
+  for (const platform of ['linux', 'darwin']) {
+    const env = { PATH: `/usr/bin:${APPS}` };
+    const args = ['-s', 'read-only', 'brief'];
+    const r = windowsDefaults(args, env, platform);
+    assert.deepEqual(r.args, args);
+    assert.deepEqual(r.env, env);
+  }
+});
+
+const pathKey = Object.keys(process.env).find((k) => /^path$/i.test(k)) ?? 'PATH';
+const withApps = { [pathKey]: `${process.env[pathKey] ?? ''};${APPS}` }; // same key as the inherited one: no second PATH variable
+
+test('win32: the child gets the two flags after exec and a PATH without WindowsApps', win, () => {
+  const args = ['-s', 'read-only', 'brief text'];
+  const { r, calls } = run({ first: 'ok', args, extraEnv: withApps });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(calls[0].argv, ['exec', ...SANDBOX, ...APPROVAL, ...args]);
+  assert.ok(calls[0].path.length > 0);
+  assert.ok(!calls[0].path.split(';').some((e) => /[\\/]windowsapps[\\/]?$/i.test(e)), calls[0].path);
+});
+
+test('win32: the second account gets the same flags and the cleaned PATH', win, () => {
+  const { r, calls } = run({ first: 'quota', second: 'ok', secondHome: secondHome(), extraEnv: withApps });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[1].argv.slice(0, 5), ['exec', ...SANDBOX, ...APPROVAL]);
+  assert.ok(!/windowsapps/i.test(calls[1].path), calls[1].path);
+});
+
+test('win32: a caller override of one key is kept and only the other flag is added', win, () => {
+  const a = run({ first: 'ok', args: ['-c', 'windows.sandbox="elevated"', 'brief'] });
+  assert.deepEqual(a.calls[0].argv, ['exec', ...APPROVAL, '-c', 'windows.sandbox="elevated"', 'brief']);
+  const b = run({ first: 'ok', args: ['--config=approval_policy="untrusted"', 'brief'] });
+  assert.deepEqual(b.calls[0].argv, ['exec', ...SANDBOX, '--config=approval_policy="untrusted"', 'brief']);
 });
 
 test('auditor-prompt.md lists every FALLBACK reason the tool can print', () => {

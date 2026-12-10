@@ -68,3 +68,7 @@ Read when: Why the method changed
 
 ## 2026-12-09
 - **item-tasks:** `skills/item-tasks` is a mod (a plugin with a hooks module) that shows the current work item's progress from its `STATUS.md`; `checks/check-skills.mjs` accepts a folder with `.claude-plugin/plugin.json` and no `SKILL.md` as a mod and still runs every text check. **Why:** the installer already copies each `skills/` folder, so a mod needs no installer change.
+
+## 2026-12-10
+- **codex-audit, codex-guard:** on Windows the wrapper adds `-c windows.sandbox="unelevated"` and `-c approval_policy="never"` (unless the caller sets them) and drops WindowsApps from the child PATH; `hooks/codex-guard` denies any direct Codex run and names the wrapper. **Why:** a memory note with the flags was skipped twice and the owner got the UAC dialog (`lessons/2026-12-10-codex-no-prompt-flags.md`).
+- **chrome-qa:** one shared QA browser per machine; agents and live tests attach to it by default. **Why:** extra profiles and configs only add noise.

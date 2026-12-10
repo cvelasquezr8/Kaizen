@@ -7,6 +7,8 @@
 // Usage: node codex-audit.mjs <codex exec args...>
 // Env:   KAIZEN_CODEX_BIN          codex binary (default: `codex` on PATH). A .js/.mjs path runs with the current node.
 //        KAIZEN_CODEX_SECOND_HOME  path to a second CODEX_HOME with its own login (optional).
+//        On Windows it also adds `-c windows.sandbox="unelevated"` and `-c approval_policy="never"` (unless the caller sets
+//        them) and drops WindowsApps folders from the child's PATH, so codex never raises a UAC prompt.
 // Exit:  0 success, 3 fallback (see the FALLBACK line), 2 usage or a .cmd shim that cannot be run without cmd.exe,
 //        any other value is codex's own exit code.
 // Stdin: read once when it is not a TTY and replayed to each attempt, so a retry sees the same prompt.
@@ -58,6 +60,45 @@ function shimScript(shim) {
   return script;
 }
 
+// A PATH entry may be padded, quoted or end in a separator; only the folder name decides.
+const isWindowsApps = (e) => /[\\/]windowsapps$/i.test(e.trim().replace(/^"(.*)"$/, '$1').trim().replace(/[\\/]+$/, ''));
+const unquote = (s) => s.trim().replace(/^(["'])(.*)\1$/, '$2').trim();
+// The `key=value` text that argument i carries as a config override, or null.
+function configValue(args, i) {
+  const a = args[i];
+  if (args[i - 1] === '-c' || args[i - 1] === '--config') return a;
+  if (a.startsWith('--config=')) return a.slice(9);
+  if (/^-c./.test(a)) return a.slice(2);
+  return null;
+}
+
+// True when the caller's own arguments set `key` (a dotted key also counts through its parent table: windows={sandbox=...}).
+// Arguments after `--` are the prompt, not options.
+function setsConfig(args, key) {
+  const [parent, child] = key.split('.');
+  const own = args.slice(0, args.includes('--') ? args.indexOf('--') : args.length);
+  return own.some((a, i) => {
+    const kv = configValue(own, i);
+    if (kv === null) return false;
+    const eq = kv.indexOf('=');
+    const k = unquote(eq < 0 ? kv : kv.slice(0, eq));
+    return k === key || (child !== undefined && k === parent && eq >= 0 && kv.slice(eq + 1).includes(child));
+  });
+}
+
+// Why: the elevated sandbox in config.toml raises a UAC prompt, and the unelevated one fails when PATH holds the
+// WindowsApps alias folder (pwsh there cannot be started). The caller's args and env are never mutated.
+export function windowsDefaults(args, env, platform = process.platform) {
+  if (platform !== 'win32') return { args, env };
+  const flags = [['windows.sandbox', 'windows.sandbox="unelevated"'], ['approval_policy', 'approval_policy="never"']]
+    .filter(([key]) => !setsConfig(args, key)).flatMap(([, kv]) => ['-c', kv]);
+  const clean = { ...env };
+  for (const k of Object.keys(clean)) {
+    if (/^path$/i.test(k) && typeof clean[k] === 'string') clean[k] = clean[k].split(';').filter((e) => !isWindowsApps(e)).join(';');
+  }
+  return { args: [...flags, ...args], env: clean };
+}
+
 function commandFor(bin, args) {
   if (/\.m?js$/i.test(bin)) return { file: process.execPath, args: [bin, ...args] };
   if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(bin)) return { file: process.execPath, args: [shimScript(bin), ...args] };
@@ -96,11 +137,12 @@ export async function main(args, env = process.env) {
   const bin = resolveBin(env.KAIZEN_CODEX_BIN || 'codex', env);
   if (!bin) return fallback('codex-missing');
   let cmd;
-  try { cmd = commandFor(bin, ['exec', ...args]); } catch (e) { console.error(`codex-audit: ${e.message}`); return 2; }
+  const child = windowsDefaults(args, env);
+  try { cmd = commandFor(bin, ['exec', ...child.args]); } catch (e) { console.error(`codex-audit: ${e.message}`); return 2; }
   const input = await readStdin();
 
-  const accounts = [{ name: 'default', env }];
-  if (env.KAIZEN_CODEX_SECOND_HOME) accounts.push({ name: 'second', env: { ...env, CODEX_HOME: env.KAIZEN_CODEX_SECOND_HOME } });
+  const accounts = [{ name: 'default', env: child.env }];
+  if (env.KAIZEN_CODEX_SECOND_HOME) accounts.push({ name: 'second', env: { ...child.env, CODEX_HOME: env.KAIZEN_CODEX_SECOND_HOME } });
   for (const [i, account] of accounts.entries()) {
     const r = await runCodex(cmd, account.env, input);
     if (r.missing) return fallback('codex-missing');

@@ -416,7 +416,11 @@ test('hooks that only echo are BROKEN and name every script', () => {
   assert.equal(r.code, 1, r.out);
   const l = line(r, 'hooks') ?? '';
   assert.match(l, /^BROKEN hooks:/);
-  for (const script of ['memcheck-hook.mjs', 'watchdog-auto-start.mjs', 'task-close-check.mjs']) assert.ok(l.includes(script), l);
+  // The message lists a limited number of scripts and counts the rest ("and N more"), so each script is named or counted.
+  const total = Object.values(s.hooks).flat().flatMap((g) => g.hooks).length;
+  const named = l.match(/[\w-]+\.mjs/g).length;
+  assert.equal(named + Number(/and (\d+) more/.exec(l)?.[1] ?? 0), total, l);
+  for (const script of ['memcheck-hook.mjs', 'danger-guard.mjs']) assert.ok(l.includes(script), l);
 });
 
 test('an echo that merely mentions the installed script does not run it', () => {
@@ -682,7 +686,7 @@ test('pi: an unreadable manifest is UNKNOWN, and a missing ~/.pi is MISSING even
 });
 
 // ---- guards ----
-const GUARDS = ['danger-guard', 'sensitive-path-guard', 'commit-guard', 'install-gate'];
+const GUARDS = ['danger-guard', 'sensitive-path-guard', 'commit-guard', 'install-gate', 'codex-guard'];
 // The judge rules live inside sensitive-path-guard and deny in every mode, so their line always says enforce.
 const JUDGE = 'OK guard-judge: enforce';
 const okLines = [...GUARDS.map((n) => `OK guard-${n}: log`), JUDGE].sort();
