@@ -1,0 +1,193 @@
+#!/usr/bin/env node
+// class: advisory - fails open by design: a failed context injection must never block a prompt.
+// UserPromptSubmit hook: injects a small summary of any work item named in the prompt.
+// Items are the direct child folders of KAIZEN_ITEMS_ROOT named `NNN - Name`; with the variable unset or the folder
+// missing the hook stays silent. Any error goes to stderr and the exit code stays 0.
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import crypto from 'node:crypto';
+
+const root = process.env.KAIZEN_ITEMS_ROOT;
+let rootReal;
+
+const MARK = '…[truncated]';
+const MAX_FILE_BYTES = 5 * 1024 * 1024;
+const STATE_MAX_AGE_MS = 7 * 24 * 3600 * 1000;
+
+const splitLines = (text) => text.split(/\r\n|\r|\n/);
+// At most `max` characters, the marker included.
+const cut = (text, max) => (text.length > max ? text.slice(0, max - MARK.length) + MARK : text);
+const warn = (msg) => process.stderr.write(`item-context: ${msg}\n`);
+const rel = (p) => path.relative(root, p).split(path.sep).join('/');
+const isInside = (real) => {
+  const r = path.relative(rootReal, real);
+  return !r.startsWith('..') && !path.isAbsolute(r);
+};
+
+// The real path of `p`, or null when it is missing (silent), outside the items root or unreadable (one stderr line).
+// A missing folder is normal: an item may have no handoffs or tasks.
+function resolve(p) {
+  try {
+    const real = fs.realpathSync(p);
+    if (isInside(real)) return real;
+    warn(`skipped ${rel(p)}: outside the items root`);
+  } catch (err) {
+    if (err.code !== 'ENOENT') warn(`cannot read ${rel(p)}: ${err.code}`);
+  }
+  return null;
+}
+function read(file) {
+  const real = resolve(file);
+  if (!real) return null;
+  try {
+    if (fs.statSync(real).size > MAX_FILE_BYTES) {
+      warn(`skipped ${rel(file)}: larger than 5 MB`);
+      return null;
+    }
+    return fs.readFileSync(real, 'utf8');
+  } catch (err) {
+    if (err.code !== 'ENOENT') warn(`cannot read ${rel(file)}: ${err.code}`);
+    return null;
+  }
+}
+function listDir(dir) {
+  const real = resolve(dir);
+  if (!real) return [];
+  try {
+    return fs.readdirSync(real, { withFileTypes: true });
+  } catch (err) {
+    if (err.code !== 'ENOENT') warn(`cannot read ${rel(dir)}: ${err.code}`);
+    return [];
+  }
+}
+const LOG_LINE = /^- \*\*L\d+/;
+const STATE_HEADING = /^## (estado actual|current state|resume)\b/i;
+const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+function findItems(prompt) {
+  return listDir(root)
+    .filter((e) => e.isDirectory())
+    .map((e) => ({ dir: e.name, m: /^(\d{3}) - (.+)$/.exec(e.name) }))
+    .filter((x) => x.m)
+    .map((x) => ({ dir: x.dir, id: x.m[1], name: x.m[2] }))
+    .filter(
+      (i) =>
+        new RegExp(`(?<!\\d)${i.id}(?!\\d)`).test(prompt) ||
+        new RegExp(`(?<![\\p{L}\\p{N}])${escapeRe(i.name)}(?![\\p{L}\\p{N}])`, 'iu').test(prompt),
+    )
+    .sort((a, b) => a.id.localeCompare(b.id));
+}
+
+function composeItem(item) {
+  const folder = path.join(root, item.dir);
+  const out = [
+    `## Item ${item.id} - ${item.name} — auto context (item-context hook)`,
+    `Source of truth: ${root.replaceAll(path.sep, '/').replace(/\/+$/, '')}/${item.dir}. Read the files below before acting; update them at every task close.`,
+  ];
+
+  const hubs = listDir(path.join(folder, 'handoffs'))
+    .filter((e) => e.isFile() && /^HUB-.*\.md$/i.test(e.name))
+    .map((e) => e.name)
+    .sort();
+  if (hubs.length) {
+    const last = hubs[hubs.length - 1];
+    const hub = read(path.join(folder, 'handoffs', last));
+    if (hub !== null) out.push(`### Latest hub summary (${last})`, cut(hub.trim(), 4000));
+  }
+
+  const readme = read(path.join(folder, '00-README.md'));
+  if (readme !== null) {
+    const lines = splitLines(readme);
+    const start = lines.findIndex((l) => STATE_HEADING.test(l));
+    if (start >= 0) {
+      let end = lines.findIndex((l, i) => i > start && l.startsWith('## '));
+      if (end < 0) end = lines.length;
+      out.push(cut(lines.slice(start, end).join('\n').trim(), 2000));
+    }
+  }
+
+  let best = { file: '', logs: [] };
+  for (const e of listDir(path.join(folder, 'odd', 'tasks'))) {
+    if (!e.isFile() || !e.name.endsWith('.md')) continue;
+    const text = read(path.join(folder, 'odd', 'tasks', e.name));
+    if (text === null) continue;
+    const logs = splitLines(text).filter((l) => LOG_LINE.test(l));
+    if (logs.length > best.logs.length) best = { file: e.name, logs };
+  }
+  if (best.logs.length) {
+    out.push('### Last log entries', ...best.logs.slice(-5).map((l) => cut(l, 600)));
+  }
+
+  out.push(`For more: mem_search "${item.id}" in Engram, TODO.md, odd/tasks/${best.file || '<file>'}.`);
+  return cut(out.join('\n'), 8000);
+}
+
+// Best effort: state files of old sessions are never read again.
+function pruneState(dir, keep) {
+  let entries = [];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const e of entries) {
+    if (!e.isFile() || !e.name.endsWith('.json') || e.name === keep) continue;
+    try {
+      const file = path.join(dir, e.name);
+      if (Date.now() - fs.statSync(file).mtimeMs > STATE_MAX_AGE_MS) fs.unlinkSync(file);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function main() {
+  const { session_id: sid, prompt } = JSON.parse(fs.readFileSync(0, 'utf8'));
+  if (typeof prompt !== 'string' || !root) return;
+  try {
+    rootReal = fs.realpathSync(root);
+    if (!fs.statSync(rootReal).isDirectory()) return;
+  } catch {
+    return;
+  }
+
+  const statePath = sid
+    ? path.join(os.tmpdir(), 'claude-item-context', String(sid).replace(/[^\w-]/g, '_') + '.json')
+    : null;
+  let state = {};
+  if (statePath) {
+    try {
+      state = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    } catch {
+      // no state yet
+    }
+  }
+
+  const texts = [];
+  for (const item of findItems(prompt)) {
+    const text = composeItem(item);
+    const hash = crypto.createHash('sha256').update(text).digest('hex');
+    if (state[item.id] === hash) continue;
+    texts.push(state[item.id] ? '(updated since last injection) ' + text : text);
+    state[item.id] = hash;
+  }
+  if (!texts.length) return;
+
+  if (statePath) {
+    fs.mkdirSync(path.dirname(statePath), { recursive: true });
+    fs.writeFileSync(statePath, JSON.stringify(state));
+    pruneState(path.dirname(statePath), path.basename(statePath));
+  }
+  process.stdout.write(
+    JSON.stringify({
+      hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: texts.join('\n\n') },
+    }),
+  );
+}
+
+try {
+  main();
+} catch (err) {
+  warn(err.message);
+}

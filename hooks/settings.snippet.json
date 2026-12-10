@@ -59,6 +59,13 @@
           { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/task-close-check/task-close-check.mjs\"", "timeout": 30 }
         ]
       }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/item-context/item-context.mjs\"", "timeout": 10 }
+        ]
+      }
     ]
   }
 }

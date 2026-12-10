@@ -1,0 +1,48 @@
+# item-context
+UserPromptSubmit hook. When the prompt names a work item (its 3-digit id such as `001`, matched on digit boundaries, or its name as a whole phrase, case-insensitive), it injects a small summary of that item as `additionalContext`. Advisory: it never blocks a prompt.
+
+## Setup
+Set `KAIZEN_ITEMS_ROOT` to the absolute path of the folder that holds your items, in the `env` block of `settings.json`:
+
+```json
+"env": { "KAIZEN_ITEMS_ROOT": "<absolute items folder>" }
+```
+
+With the variable unset or empty, or the path missing or not a folder, the hook exits 0 with no output.
+
+## Layout
+Items are the direct child folders of the root named `NNN - Name` (three digits, space, dash, space, name). Other folders (`items-resolved/`, `_owner/`, `_tools/`) never match, and neither does anything below them.
+
+```
+<KAIZEN_ITEMS_ROOT>/
+  001 - Name/
+    00-README.md          section "## Estado actual", "## Current state" or "## Resume"
+    handoffs/HUB-*.md     the latest by name
+    odd/tasks/*.md        the file with most `- **L<n>` log lines
+```
+
+## Matching
+- The id matches on digit boundaries: `001` matches "item 001" but not "1001" or "0012".
+- The name matches as a whole phrase: it must not be preceded or followed by a letter or digit. An item `002 - API` matches "the API item" and "api," but not "recapitalize".
+
+## What it injects
+At most 8000 characters per item, and every cut is at most its cap, the `…[truncated]` marker included:
+- a `Source of truth: <KAIZEN_ITEMS_ROOT>/<item folder>` line (forward slashes);
+- the latest `handoffs/HUB-*.md` (cut at 4000);
+- the state section of `00-README.md` (cut at 2000);
+- the last 5 `- **L<n>` log lines of the task file with most of them (each cut at 600);
+- a footer pointing to `mem_search "<id>"`, `TODO.md` and the task file.
+
+## Once per session
+Each item is injected once per session. State: `<tmpdir>/claude-item-context/<session_id>.json` (item id to sha256 of the text). When the content changed since, the item is injected again prefixed with `(updated since last injection)`. Each time the state is written, state files of other sessions that are older than 7 days are deleted (best effort).
+
+## Safety limits
+- Containment: before it reads a file or lists a folder of an item, the hook resolves the real path (symlinks and junctions followed). Anything that resolves outside the real items root is skipped with `item-context: skipped <path>: outside the items root`.
+- Size: a hub, README or task file larger than 5 MB is skipped with `item-context: skipped <path>: larger than 5 MB`.
+- Read errors: a missing file or folder is normal and silent. Any other error (`EISDIR`, `ENOTDIR`, `EACCES`) writes `item-context: cannot read <path>: <code>` and skips only that part; the other parts and the other items still inject.
+- Paths in these messages are relative to the items root, with forward slashes.
+
+## Failure
+Any other error (bad input, an unexpected exception) writes one line on stderr and exits 0.
+
+Register it with `hooks/settings.snippet.json`. Test: `node --test hooks/item-context/item-context.test.mjs`.

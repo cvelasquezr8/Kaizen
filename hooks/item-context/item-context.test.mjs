@@ -1,0 +1,272 @@
+import { test, before, after } from 'node:test';
+import assert from 'node:assert';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const script = path.join(path.dirname(fileURLToPath(import.meta.url)), 'item-context.mjs');
+let base, rootDir, tmpDir, hub17;
+
+// itemsRoot: undefined -> the fixture root; null -> variable not set.
+const run = (input, session = 's1', itemsRoot) => {
+  const env = { ...process.env, TMPDIR: tmpDir, TEMP: tmpDir, TMP: tmpDir };
+  delete env.KAIZEN_ITEMS_ROOT;
+  if (itemsRoot !== null) env.KAIZEN_ITEMS_ROOT = itemsRoot ?? rootDir;
+  return spawnSync(process.execPath, [script], {
+    input: typeof input === 'string' ? input : JSON.stringify({ session_id: session, prompt: input.prompt }),
+    env,
+    encoding: 'utf8',
+  });
+};
+const ctx = (r) => JSON.parse(r.stdout).hookSpecificOutput.additionalContext;
+
+before(() => {
+  base = fs.mkdtempSync(path.join(os.tmpdir(), 'item-context-test-'));
+  rootDir = path.join(base, 'items');
+  tmpDir = path.join(base, 'tmp');
+  fs.mkdirSync(tmpDir);
+  const item = path.join(rootDir, '001 - Alpha Service');
+  fs.mkdirSync(path.join(item, 'handoffs'), { recursive: true });
+  fs.mkdirSync(path.join(item, 'odd', 'tasks'), { recursive: true });
+  for (const [dir, heading] of [['002 - Multilanguage', '## Current state'], ['003 - Gamma Tool', '## Resume']]) {
+    fs.mkdirSync(path.join(rootDir, dir));
+    fs.writeFileSync(path.join(rootDir, dir, '00-README.md'), `# T\r\n${heading}\r\nHEADINGMARK\r\n## Other\r\nNEXTSECTION\r\n`);
+  }
+  // Folders that are not items: names that look like items one level deeper must never match.
+  for (const dir of ['items-resolved/090 - Old Done', '_tools/091 - Helper Tool', '_owner/092 - Owner Notes']) {
+    fs.mkdirSync(path.join(rootDir, dir), { recursive: true });
+    fs.writeFileSync(path.join(rootDir, dir, '00-README.md'), '# T\r\n## Current state\r\nDEEPMARK\r\n');
+  }
+  fs.writeFileSync(path.join(item, 'handoffs', 'HUB-2026-11-16.md'), 'HUBMARK-16\r\n');
+  hub17 = path.join(item, 'handoffs', 'HUB-2026-11-17.md');
+  fs.writeFileSync(hub17, 'HUBMARK-17\r\n');
+  fs.writeFileSync(
+    path.join(item, '00-README.md'),
+    '# Title\r\n## Estado actual (keep current)\r\nSTATUSMARK\r\n## Otra seccion\r\nNEXTSECTION\r\n',
+  );
+  const logs = [1, 2, 3, 4, 5, 6, 7].map((n) => `- **L${n}** entry ${n}`);
+  fs.writeFileSync(path.join(item, 'odd', 'tasks', 'feat.md'), ['# Feat', '## Log', ...logs].join('\r\n') + '\r\n');
+  // Task files with fewer log lines, one sorting before and one after feat.md: the file with most log lines must win.
+  fs.writeFileSync(path.join(item, 'odd', 'tasks', 'aaa.md'), '## Log\r\n- **L1** AAAMARK\r\n- **L2** AAAMARK\r\n');
+  fs.writeFileSync(path.join(item, 'odd', 'tasks', 'zzz.md'), '## Log\r\n- **L1** ZZZMARK\r\n- **L2** ZZZMARK\r\n');
+
+  const mk = (dir, files = {}) => {
+    fs.mkdirSync(path.join(rootDir, dir), { recursive: true });
+    for (const [rel, text] of Object.entries(files)) {
+      fs.mkdirSync(path.dirname(path.join(rootDir, dir, rel)), { recursive: true });
+      fs.writeFileSync(path.join(rootDir, dir, rel), text);
+    }
+  };
+  // Size caps: a hub of 5000 chars, a state section of 3000 chars, and everything at once.
+  mk('004 - Hub Cap', { 'handoffs/HUB-2026-01-01.md': 'H'.repeat(5000) });
+  mk('005 - State Cap', { '00-README.md': `# T\r\n## Current state\r\n${'S'.repeat(3000)}\r\n` });
+  mk('006 - Item Cap', {
+    'handoffs/HUB-2026-01-01.md': 'H'.repeat(5000),
+    '00-README.md': `# T\r\n## Current state\r\n${'S'.repeat(3000)}\r\n`,
+    'odd/tasks/t.md': [1, 2, 3, 4, 5].map((n) => `- **L${n}** ${'L'.repeat(900)}`).join('\r\n') + '\r\n',
+  });
+  // A name that is also a common fragment of other words.
+  mk('007 - API', { '00-README.md': '# T\r\n## Current state\r\nAPIMARK\r\n' });
+  // Folders that point outside the items root.
+  const outside = path.join(base, 'outside');
+  fs.mkdirSync(path.join(outside, 'tasks'), { recursive: true });
+  fs.writeFileSync(path.join(outside, 'HUB-2026-12-31.md'), 'OUTHUB\r\n');
+  fs.writeFileSync(path.join(outside, 'tasks', 'x.md'), '- **L1** OUTLOG\r\n');
+  mk('008 - Junction Item', { '00-README.md': '# T\r\n## Current state\r\nJUNCTIONSTATE\r\n' });
+  fs.mkdirSync(path.join(rootDir, '008 - Junction Item', 'odd'));
+  fs.symlinkSync(outside, path.join(rootDir, '008 - Junction Item', 'handoffs'), 'junction');
+  fs.symlinkSync(path.join(outside, 'tasks'), path.join(rootDir, '008 - Junction Item', 'odd', 'tasks'), 'junction');
+  // Read errors: handoffs is a file (ENOTDIR); 00-README.md is a folder (EISDIR).
+  mk('009 - Error One', { handoffs: 'not a folder', '00-README.md': '# T\r\n## Current state\r\nERRONEMARK\r\n' });
+  mk('010 - Error Two', { 'handoffs/HUB-2026-01-01.md': 'ERRTWOHUB\r\n', '00-README.md/.keep': '' });
+  // Files over 5 MB.
+  const big = (rel) => {
+    mk('011 - Big Files', { [rel]: '' });
+    fs.truncateSync(path.join(rootDir, '011 - Big Files', rel), 5 * 1024 * 1024 + 1);
+  };
+  for (const rel of ['handoffs/HUB-2026-01-01.md', '00-README.md', 'odd/tasks/t.md']) big(rel);
+});
+
+after(() => fs.rmSync(base, { recursive: true, force: true }));
+
+test('a) no item in prompt -> no output', () => {
+  const r = run({ prompt: 'hello, what time is it' });
+  assert.strictEqual(r.status, 0);
+  assert.strictEqual(r.stdout, '');
+});
+
+test('b) item id -> latest hub, status section, last 5 logs, source of truth', () => {
+  const r = run({ prompt: 'let us continue with 001' });
+  assert.strictEqual(r.status, 0);
+  const text = ctx(r);
+  assert.match(text, /^## Item 001 - Alpha Service — auto context \(item-context hook\)/);
+  assert.ok(text.includes(`Source of truth: ${rootDir.replace(/\\/g, '/')}/001 - Alpha Service.`));
+  assert.ok(text.includes('HUBMARK-17') && !text.includes('HUBMARK-16'));
+  assert.ok(text.includes('STATUSMARK') && !text.includes('NEXTSECTION'));
+  for (const n of [3, 4, 5, 6, 7]) assert.ok(text.includes(`- **L${n}**`));
+  assert.ok(!text.includes('- **L2**'));
+  assert.ok(text.includes('For more: mem_search "001" in Engram'));
+  assert.ok(text.includes('odd/tasks/feat.md'));
+});
+
+test('c) same session, same prompt -> no output', () => {
+  const r = run({ prompt: 'let us continue with 001' });
+  assert.strictEqual(r.status, 0);
+  assert.strictEqual(r.stdout, '');
+});
+
+test('d) changed file -> re-injected with updated prefix', () => {
+  fs.writeFileSync(hub17, 'HUBMARK-17 changed\r\n');
+  const r = run({ prompt: 'let us continue with 001' });
+  assert.ok(ctx(r).startsWith('(updated since last injection) ## Item 001'));
+  assert.strictEqual(run({ prompt: 'let us continue with 001' }).stdout, '', 'unchanged again -> silent');
+});
+
+test('e) similar numbers do not match', () => {
+  assert.strictEqual(run({ prompt: 'item 1023' }, 's2').stdout, '');
+  assert.strictEqual(run({ prompt: 'version 0012' }, 's2').stdout, '');
+});
+
+test('f) name match -> context for 002, heading "Current state" accepted', () => {
+  const text = ctx(run({ prompt: 'review multilanguage' }, 's3'));
+  assert.ok(text.includes('## Item 002 - Multilanguage'));
+  assert.ok(text.includes('HEADINGMARK') && !text.includes('NEXTSECTION'));
+  assert.ok(text.includes('For more: mem_search "002"'));
+  assert.ok(!text.includes('Item 001'));
+});
+
+test('g) heading "Resume" accepted', () => {
+  const text = ctx(run({ prompt: 'open the gamma tool item' }, 's3'));
+  assert.ok(text.includes('## Item 003 - Gamma Tool'));
+  assert.ok(text.includes('HEADINGMARK') && !text.includes('NEXTSECTION'));
+});
+
+test('h) invalid stdin -> exit 0, no output', () => {
+  const r = run('not json');
+  assert.strictEqual(r.status, 0);
+  assert.strictEqual(r.stdout, '');
+});
+
+test('i) root not set -> exit 0, no output, no error', () => {
+  const r = run({ prompt: 'continue with 001' }, 's4', null);
+  assert.strictEqual(r.status, 0);
+  assert.strictEqual(r.stdout, '');
+  assert.strictEqual(r.stderr, '');
+});
+
+test('j) root missing on disk -> exit 0, no output', () => {
+  const r = run({ prompt: 'continue with 001' }, 's5', path.join(base, 'does-not-exist'));
+  assert.strictEqual(r.status, 0);
+  assert.strictEqual(r.stdout, '');
+});
+
+test('k) item-like names under items-resolved, _tools and _owner never match', () => {
+  for (const prompt of ['090', 'old done', '091', 'helper tool', '092', 'owner notes', 'items-resolved']) {
+    const r = run({ prompt }, 's6');
+    assert.strictEqual(r.status, 0);
+    assert.strictEqual(r.stdout, '', prompt);
+  }
+});
+
+const lines = (text) => text.split('\n');
+const stderrLines = (r) => r.stderr.split('\n').filter(Boolean);
+
+test('1) a folder that resolves outside the items root is skipped with one stderr line', () => {
+  const r = run({ prompt: 'status of 008' }, 'c1');
+  assert.strictEqual(r.status, 0);
+  const text = ctx(r);
+  assert.ok(text.includes('JUNCTIONSTATE'));
+  assert.ok(!text.includes('OUTHUB') && !text.includes('OUTLOG'));
+  assert.deepStrictEqual(stderrLines(r), [
+    'item-context: skipped 008 - Junction Item/handoffs: outside the items root',
+    'item-context: skipped 008 - Junction Item/odd/tasks: outside the items root',
+  ]);
+});
+
+test('2) a name matches only as a whole phrase', () => {
+  assert.strictEqual(run({ prompt: 'recapitalize the plan' }, 'n0').stdout, '');
+  assert.strictEqual(run({ prompt: 'rapid-fire' }, 'n0').stdout, '');
+  ['the API item', 'api,', '(API)', 'API'].forEach((prompt, i) => {
+    assert.ok(ctx(run({ prompt }, `n${i + 1}`)).includes('## Item 007 - API'), prompt);
+  });
+});
+
+test('4) a hub, readme or task file over 5 MB is skipped with one stderr line', () => {
+  const r = run({ prompt: 'status of 011' }, 'z1');
+  assert.strictEqual(r.status, 0);
+  assert.deepStrictEqual(stderrLines(r).sort(), [
+    'item-context: skipped 011 - Big Files/00-README.md: larger than 5 MB',
+    'item-context: skipped 011 - Big Files/handoffs/HUB-2026-01-01.md: larger than 5 MB',
+    'item-context: skipped 011 - Big Files/odd/tasks/t.md: larger than 5 MB',
+  ]);
+  assert.ok(ctx(r).startsWith('## Item 011 - Big Files'));
+});
+
+test('5) writing the state prunes state files older than 7 days and keeps the recent ones', () => {
+  const dir = path.join(tmpDir, 'claude-item-context');
+  fs.mkdirSync(dir, { recursive: true });
+  const old = path.join(dir, 'old-session.json');
+  const recent = path.join(dir, 'recent-session.json');
+  fs.writeFileSync(old, '{}');
+  fs.writeFileSync(recent, '{}');
+  const eightDays = new Date(Date.now() - 8 * 24 * 3600 * 1000);
+  fs.utimesSync(old, eightDays, eightDays);
+  assert.ok(ctx(run({ prompt: 'status of 001' }, 'p1')));
+  assert.ok(!fs.existsSync(old), 'old state removed');
+  assert.ok(fs.existsSync(recent), 'recent state kept');
+  assert.ok(fs.existsSync(path.join(dir, 'p1.json')), 'own state kept');
+});
+
+test('6) every cut stays within its cap, marker included', () => {
+  const hub = lines(ctx(run({ prompt: 'status of 004' }, 'k1')));
+  assert.strictEqual(hub[3].length, 4000);
+  assert.ok(hub[3].endsWith('…[truncated]'));
+
+  const state = lines(ctx(run({ prompt: 'status of 005' }, 'k2')));
+  assert.strictEqual(state[2].length + 1 + state[3].length, 2000);
+  assert.ok(state[3].endsWith('…[truncated]'));
+
+  const item = ctx(run({ prompt: 'status of 006' }, 'k3'));
+  assert.strictEqual(item.length, 8000);
+  assert.ok(item.endsWith('…[truncated]'));
+
+  const logs = lines(ctx(run({ prompt: 'status of 006' }, 'k4'))).filter((l) => l.startsWith('- **L'));
+  assert.ok(logs.length > 0 && logs.every((l) => l.length <= 600), 'log lines within 600');
+});
+
+test('7) the task file with most log lines wins, whatever the file order', () => {
+  const text = ctx(run({ prompt: 'status of 001' }, 'w1'));
+  assert.ok(text.includes('entry 7') && text.includes('odd/tasks/feat.md'));
+  assert.ok(!text.includes('AAAMARK') && !text.includes('ZZZMARK'));
+});
+
+test('8) a read error other than a missing file is reported and skips only that part', () => {
+  const r = run({ prompt: 'status of 009 and 010' }, 'e1');
+  assert.strictEqual(r.status, 0);
+  const text = ctx(r);
+  assert.ok(text.includes('ERRONEMARK'), 'readme of 009 still injected');
+  assert.ok(text.includes('ERRTWOHUB'), 'hub of 010 still injected');
+  assert.deepStrictEqual(stderrLines(r).sort(), [
+    'item-context: cannot read 009 - Error One/handoffs: ENOTDIR',
+    'item-context: cannot read 010 - Error Two/00-README.md: EISDIR',
+  ]);
+});
+
+test('9) a missing handoffs folder, readme or tasks folder is silent', () => {
+  const r = run({ prompt: 'status of 002' }, 'q1');
+  assert.ok(ctx(r).includes('HEADINGMARK'));
+  assert.strictEqual(r.stderr, '');
+});
+
+test('10) root that is a file or an empty string -> exit 0, no output, no error', () => {
+  const file = path.join(base, 'a-file');
+  fs.writeFileSync(file, 'x');
+  for (const root of [file, '']) {
+    const r = run({ prompt: 'continue with 001' }, 'r1', root);
+    assert.strictEqual(r.status, 0);
+    assert.strictEqual(r.stdout, '');
+    assert.strictEqual(r.stderr, '');
+  }
+});
