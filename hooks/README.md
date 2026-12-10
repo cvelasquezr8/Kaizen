@@ -4,7 +4,7 @@ Hooks for Claude Code, plain Node 20+ with no dependencies. They import the help
 | Hook | Event | Matcher | What it does | How to test |
 | --- | --- | --- | --- | --- |
 | `memcheck-hook` | PreToolUse | `Agent\|Task\|Bash` | Denies a subagent launch or heavy Bash command (tests, builds) when free memory is below the need (default 6 GB); the deny reason lists orphan candidates (name, PID, MB) and the hook never kills. Silent otherwise. | `node --test hooks/memcheck-hook/memcheck-hook.test.mjs` |
-| `watchdog-auto-start` | PostToolUse | `Agent\|Task` | Watches each background subagent's transcript; wakes the model only when it stalls (300 s without a write). | `node --test hooks/watchdog-auto-start/watchdog-auto-start.test.mjs` |
+| `watchdog-auto-start` | PostToolUse | `Agent\|Task` | Watches each background subagent's transcript; wakes the model only when it stalls (300 s without a write), when its transcript never appears, or when it finishes with a background command still pending. | `node --test hooks/watchdog-auto-start/watchdog-auto-start.test.mjs` |
 | `task-close-check` | Stop | none | Reports a `done` task row without its two audit reports, or no `mem_save` after the last `STATUS.md` edit. Silent when nothing is missing. | `node --test hooks/task-close-check/task-close-check.test.mjs` |
 | `judge-tripwire` | SubagentStop | none | After a non-auditor subagent finishes, checks its transcript, git diff and untracked files for judge-store traces and writes the run verdict `~/.kaizen/runs/<agent_id>.json` that `tools/judge score` requires. Advisory; never blocks. | `node --test tools/judge/tripwire.test.mjs hooks/judge-tripwire/judge-tripwire.test.mjs` |
 
@@ -18,7 +18,7 @@ The four hooks above are advisory: they fail open and say so in a `// class: adv
 
 ## Known limits
 The `watchdog-auto-start` hook watches a subagent transcript only while the subagent is running:
-- A command that Claude Code moves to the background inside a subagent (after about 180 s) is outside the watchdog's view: the subagent is marked finished while the command still runs, so the watchdog exits silently.
+- A command that Claude Code moves to the background inside a subagent (after its timeout: 120 s by default for a command, about 180 s inside a subagent) is outside the watchdog's view while it runs. When the subagent finishes with such a command still without a completion notification, the watchdog exits 2 and lists it; a command that ends normally after the subagent finished is still not read.
 - A subagent marked finished can write to its transcript again later; the watchdog has already exited by then and does not watch that later work.
 
 Each hook also has its own README. The helpers are described in `tools/memcheck/README.md` and `tools/watchdog/README.md`.

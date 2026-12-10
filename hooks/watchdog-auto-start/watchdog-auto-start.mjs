@@ -1,11 +1,13 @@
 #!/usr/bin/env node
-// class: advisory - fails open by design: it only wakes the model on a stall, so a failure of the hook must never block work.
+// class: advisory - fails open by design: it only wakes the model on a stall, a missing transcript or pending background commands, so a failure of the hook must never block work.
 // PostToolUse hook on Agent launches: when a subagent was started in the background, watch its transcript until it
 // finishes or stalls. Register it with asyncRewake so it runs in the background and wakes the model only on exit 2.
 // A background worker that hangs never reports by itself; this replaces starting a watchdog by hand.
-// Exit: 0 worker finished, or not a background launch, or the hook could not do its job (message on stderr).
+// Exit: 0 worker finished with no background command left pending, or not a background launch, or the hook could not
+// do its job (message on stderr).
 // 2 worker stalled, or the transcript never appeared so the worker cannot be monitored (that case is worded
-// "monitoring unavailable", never STALLED, because nothing is known about the worker).
+// "monitoring unavailable", never STALLED, because nothing is known about the worker), or the worker finished while a
+// command it moved to the background never reported (nobody is woken when that command ends).
 // KAIZEN_WATCHDOG_STALL, KAIZEN_WATCHDOG_EVERY and KAIZEN_WATCHDOG_WAIT (seconds) override the 300 s stall window,
 // the 60 s check interval and the 60 s wait for the transcript; they exist for tests only.
 import fs from 'node:fs';
@@ -37,6 +39,37 @@ if (!/^[\w-]+$/.test(agentId ?? '') || !input.transcript_path || !input.session_
 const file = path.resolve(path.dirname(input.transcript_path), input.session_id, 'subagents', `agent-${agentId}.jsonl`);
 const manual = `node "${fileURLToPath(new URL('../../tools/watchdog/watchdog.mjs', import.meta.url))}" "${file}"`;
 
+// Background commands the finished agent launched with no completion notification and no TaskStop anywhere in the
+// transcript. A tool_result counts as a launch only when its output path is in this session's task folder
+// (<...>/<session id>/tasks/<id>.output), so output that merely quotes an announcement is ignored. Fails open: an
+// unreadable transcript counts as nothing pending.
+const escape = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+function pendingBackground(file, sessionId) {
+  try {
+    const text = fs.readFileSync(file, 'utf8');
+    const launched = new Map();
+    for (const line of text.split('\n')) {
+      let o;
+      try { o = JSON.parse(line); } catch { continue; }
+      if (o?.type !== 'user' || !Array.isArray(o.message?.content)) continue;
+      for (const item of o.message.content) {
+        if (item?.type !== 'tool_result') continue;
+        const body = Array.isArray(item.content) ? item.content.map((x) => x?.text ?? '').join('\n') : String(item.content ?? '');
+        for (const m of body.matchAll(/moved to the background \(ID: ([\w-]+)\)|Command running in background with ID: ([\w-]+)/g)) {
+          const id = m[1] ?? m[2];
+          const out = body.match(new RegExp(`Output is being written to: (.+?[\\\\/]${escape(sessionId)}[\\\\/]tasks[\\\\/]${escape(id)}\\.output)(?=\\.?(?:\\s|$))`))?.[1];
+          if (out) launched.set(id, out);
+        }
+      }
+    }
+    const closed = (id) => text.includes(`<task-id>${id}</task-id>`) || new RegExp(`Successfully stopped task: ${escape(id)}(?![\\w-])`).test(text);
+    return [...launched].filter(([id]) => !closed(id));
+  } catch (e) {
+    console.error(`watchdog-auto-start: cannot scan ${file} for pending background commands: ${e.message}`);
+    return [];
+  }
+}
+
 const seconds = (name, fallback) => (/^\d+(\.\d+)?$/.test(process.env[name] ?? '') ? Number(process.env[name]) : fallback);
 const r = await watch(file, {
   stallSec: seconds('KAIZEN_WATCHDOG_STALL', 300),
@@ -50,6 +83,13 @@ if (r.status === 'stalled') {
 }
 if (r.status === 'missing') {
   console.error(`monitoring unavailable for agent ${agentId}: ${file} not found. Start the watchdog by hand as a background job: ${manual}, or do one status check.`);
+  process.exit(2);
+}
+const pending = fs.existsSync(file) ? pendingBackground(file, input.session_id) : [];
+if (pending.length) {
+  // Never stat a UNC path: it would reach out to the network.
+  const size = (out) => { if (/^[\\/]{2}/.test(out)) return 'not checked'; try { return `${fs.statSync(out).size} bytes`; } catch { return 'missing'; } };
+  console.error(`agent ${agentId} (${file}) finished with background command(s) still pending:\n${pending.map(([id, out]) => `- ${id}: ${out} (${size(out)})`).join('\n')}\nThe agent will not be woken when they end. Check each output file; if a command is hung or its work is not done, resume the agent telling it to rerun the command in the foreground (with an explicit timeout), or stop it and relaunch.`);
   process.exit(2);
 }
 process.exit(0);

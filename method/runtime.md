@@ -19,7 +19,7 @@ Heavy work: test suites, builds, type checks, browser QA runners, and every suba
 - A separate chat session that runs a task gets the same watchdog on its own transcript, `~/.claude/projects/<cwd-slug>/<session-id>.jsonl`; confirm it with `grep -c` of a unique phrase of its brief.
 - Worker finished: stop the watchdog.
 - On STALLED: one status check first. If it advanced, relaunch only the watchdog. If not, cancel the worker and relaunch the task, telling it to resume from the files already written, with its own watchdog.
-- Known limits: a command that Claude Code moves to the background inside a subagent (after about 180 s) is outside the watchdog's view: the subagent is marked finished while the command still runs, so the watchdog exits silently. A subagent marked finished can write to its transcript again later; the watchdog has already exited by then and does not watch that later work.
+- Known limits: a command that Claude Code moves to the background inside a subagent (after its timeout: 120 s by default for a command, about 180 s inside a subagent) is outside the watchdog's view while it runs; when the subagent finishes with such a command still without a completion notification, the watchdog exits 2 and lists it, but a command that ends normally after the subagent finished is still not read. A subagent marked finished can write to its transcript again later; the watchdog has already exited by then and does not watch that later work.
 
 ## Quota
 - Two usage windows exist: the 5-hour quota and the weekly quota.

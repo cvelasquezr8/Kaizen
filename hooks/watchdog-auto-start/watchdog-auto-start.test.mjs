@@ -12,19 +12,19 @@ const env = { ...process.env, KAIZEN_WATCHDOG_STALL: '1', KAIZEN_WATCHDOG_EVERY:
 const run = (input) => spawnSync(process.execPath, [script], { input: typeof input === 'string' ? input : JSON.stringify(input), encoding: 'utf8', env });
 
 // A fake session: <dir>/<session>.jsonl, with the subagent transcript under <dir>/<session>/subagents/.
-// `transcript: false` leaves the subagent transcript missing.
-function session(t, { finished, stale, transcript = true }) {
+// `transcript: false` leaves the subagent transcript missing; `lines` (objects or strings) are appended to it.
+function session(t, { finished, stale, transcript = true, lines = [] }) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-watchdog-hook-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const sub = path.join(dir, 's1', 'subagents');
   fs.mkdirSync(sub, { recursive: true });
   const file = path.join(sub, 'agent-a9.jsonl');
   if (transcript) {
-    fs.writeFileSync(file, '{"type":"assistant","n":1}\n{"type":"assistant","n":2}\n');
+    fs.writeFileSync(file, '{"type":"assistant","n":1}\n{"type":"assistant","n":2}\n' + lines.map((l) => (typeof l === 'string' ? l : JSON.stringify(l)) + '\n').join(''));
     if (stale) fs.utimesSync(file, new Date(Date.now() - 3600e3), new Date(Date.now() - 3600e3));
   }
   fs.writeFileSync(path.join(sub, 'agent-a9.meta.json'), JSON.stringify({ finished }));
-  return { transcript_path: path.join(dir, 's1.jsonl'), session_id: 's1', file };
+  return { transcript_path: path.join(dir, 's1.jsonl'), session_id: 's1', file, dir };
 }
 const launched = (s, response) => ({ hook_event_name: 'PostToolUse', tool_name: 'Agent', transcript_path: s.transcript_path, session_id: s.session_id, tool_response: response });
 const asyncResponse = { isAsync: true, status: 'async_launched', agentId: 'a9' };
@@ -49,6 +49,7 @@ test('a silent agent exits 2 naming the agent, the full path, the restart comman
   const s = session(t, { finished: false, stale: true });
   const r = run(launched(s, asyncResponse));
   assert.equal(r.status, 2);
+  assert.equal(r.stdout, '');
   assert.ok(r.stderr.startsWith(`STALLED: no write in 1 s under ${s.file}\n`) || r.stderr.startsWith(`STALLED: no write in 1 s under ${s.file}\r\n`), r.stderr);
   assert.match(r.stderr, /"n":2/);
   assert.ok(r.stderr.includes(`agent a9 (${s.file}) looks stalled. Do one status check; if it advanced, start the watchdog again as a background job: node "${watchdogTool}" "${s.file}"; if it did not advance, stop the agent and relaunch it telling it to resume from files already written.`), r.stderr);
@@ -58,6 +59,7 @@ test('a transcript that never appears is "monitoring unavailable", never STALLED
   const s = session(t, { finished: false, transcript: false });
   const r = run(launched(s, asyncResponse));
   assert.equal(r.status, 2);
+  assert.equal(r.stdout, '');
   assert.doesNotMatch(r.stderr, /STALLED/);
   assert.ok(r.stderr.includes(`monitoring unavailable for agent a9: ${s.file} not found.`), r.stderr);
   assert.ok(r.stderr.includes(`node "${watchdogTool}" "${s.file}"`), r.stderr);
@@ -88,4 +90,156 @@ test('null or a non-object JSON is bad input: message on stderr, exit 0, no stac
     assert.equal(r.stdout, '');
     assert.match(r.stderr, /^watchdog-auto-start: cannot read the hook input: not a JSON object\r?\n$/, input);
   }
+});
+
+// Background commands of a finished agent: a launch result with no completion notification is still pending.
+const toolResult = (content) => ({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content }] } });
+const autoBg = (id, out) => toolResult(`Command did not complete within its 120s timeout and was moved to the background (ID: ${id}). Output is being written to: ${out}. You will be notified when it completes.`);
+const explicitBg = (id, out) => toolResult([{ type: 'text', text: `Command running in background with ID: ${id}. Output is being written to: ${out}. You will be notified when it completes.` }]);
+const notified = (id) => ({ type: 'attachment', attachment: { type: 'queued_command', prompt: `<task-notification>\n<task-id>${id}</task-id>\n<status>completed</status>\n</task-notification>` } });
+// Real output paths live in the parent session's task folder: <...>/<session id>/tasks/<id>.output.
+const absent = (id) => path.join(os.tmpdir(), 'kaizen-watchdog-absent', 's1', 'tasks', `${id}.output`);
+const runFinished = (s) => run(launched(s, asyncResponse));
+const guidance = 'The agent will not be woken when they end. Check each output file; if a command is hung or its work is not done, resume the agent telling it to rerun the command in the foreground (with an explicit timeout), or stop it and relaunch.';
+// Every observable effect of a pending report: exit 2, nothing on stdout, the header and the instruction sentence.
+const assertPending = (r, s) => {
+  assert.equal(r.status, 2);
+  assert.equal(r.stdout, '');
+  assert.ok(r.stderr.includes(`agent a9 (${s.file}) finished with background command(s) still pending`), r.stderr);
+  assert.ok(r.stderr.includes('The agent will not be woken when they end.'), r.stderr);
+};
+const assertSilent = (r) => {
+  assert.equal(r.status, 0);
+  assert.equal(r.stdout + r.stderr, '');
+};
+
+test('a finished agent with an auto-backgrounded command that never reported exits 2 naming the id, the output path and that it is missing', (t) => {
+  const out = absent('b3puif7xr');
+  const s = session(t, { finished: true, lines: [autoBg('b3puif7xr', out)] });
+  const r = runFinished(s);
+  assertPending(r, s);
+  assert.ok(r.stderr.includes(`b3puif7xr: ${out} (missing)`), r.stderr);
+  assert.ok(r.stderr.includes(guidance), r.stderr);
+});
+
+test('the pending report prints the size in bytes of an output file that exists', (t) => {
+  const s = session(t, { finished: true });
+  const out = path.join(s.dir, 's1', 'tasks', 'b3puif7xr.output');
+  fs.mkdirSync(path.dirname(out), { recursive: true });
+  fs.writeFileSync(out, 'hello');
+  fs.appendFileSync(s.file, JSON.stringify(autoBg('b3puif7xr', out)) + '\n');
+  const r = runFinished(s);
+  assertPending(r, s);
+  assert.ok(r.stderr.includes(`b3puif7xr: ${out} (5 bytes)`), r.stderr);
+});
+
+test('a launch followed by its completion notification exits 0 silently', (t) => {
+  const s = session(t, { finished: true, lines: [autoBg('b3puif7xr', absent('b3puif7xr')), notified('b3puif7xr')] });
+  assertSilent(runFinished(s));
+});
+
+test('an explicit background launch (content as text items) that never reported exits 2 naming the id', (t) => {
+  const out = absent('bn12sroyo');
+  const s = session(t, { finished: true, lines: [explicitBg('bn12sroyo', out)] });
+  const r = runFinished(s);
+  assertPending(r, s);
+  assert.ok(r.stderr.includes(`bn12sroyo: ${out} (missing)`), r.stderr);
+});
+
+test('text that only quotes the background phrase is not a launch', (t) => {
+  const s = session(t, { finished: true, lines: [{ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'it was moved to the background (ID: zz9)' }] } }, 'not json'] });
+  assertSilent(runFinished(s));
+});
+
+test('with two launches and one completion only the pending one is named', (t) => {
+  const s = session(t, { finished: true, lines: [autoBg('aaa111', absent('aaa111')), explicitBg('bbb222', absent('bbb222')), notified('aaa111')] });
+  const r = runFinished(s);
+  assertPending(r, s);
+  assert.ok(r.stderr.includes(`bbb222: ${absent('bbb222')} (missing)`), r.stderr);
+  assert.doesNotMatch(r.stderr, /aaa111/);
+});
+
+// Regression tests for the transcript scan.
+const toolUse = (name, input) => ({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', id: 'u1', name, input }] } });
+const stopResult = (id) => JSON.stringify({ message: `Successfully stopped task: ${id} (sleep 999)`, task_id: id, task_type: 'local_bash', command: 'sleep 999' });
+
+test('a command the agent stopped with TaskStop is not pending, whatever the result shape', (t) => {
+  for (const content of [stopResult('x1'), [{ type: 'text', text: stopResult('x1') }]]) {
+    const s = session(t, { finished: true, lines: [autoBg('x1', absent('x1')), toolUse('TaskStop', { task_id: 'x1' }), toolResult(content)] });
+    assertSilent(runFinished(s));
+  }
+});
+
+test('stopping a task whose id merely starts with the pending id does not close it', (t) => {
+  const s = session(t, { finished: true, lines: [autoBg('abc', absent('abc')), toolResult(stopResult('abc1'))] });
+  const r = runFinished(s);
+  assertPending(r, s);
+  assert.ok(r.stderr.includes(`- abc: ${absent('abc')}`), r.stderr);
+});
+
+test('output that only quotes an announcement of another session or another id is not a launch', (t) => {
+  const other = path.join(os.tmpdir(), 'kaizen-watchdog-absent', 'other', 'tasks', 'q1.output');
+  const wrongId = path.join(os.tmpdir(), 'kaizen-watchdog-absent', 's1', 'tasks', 'other.output');
+  const s = session(t, { finished: true, lines: [
+    toolResult(`const text = 'Command running in background with ID: q1. Output is being written to: ${other}.'`),
+    toolResult(`Command running in background with ID: q2. Output is being written to: ${wrongId}.`),
+  ] });
+  assertSilent(runFinished(s));
+});
+
+test('an auto-background notice appended after partial stdout is a launch', (t) => {
+  const s = session(t, { finished: true, lines: [toolResult(`EXIT=0 Command was moved to the background (ID: x) after running for 180s. Output is being written to: ${absent('x')}.`)] });
+  const r = runFinished(s);
+  assertPending(r, s);
+  assert.ok(r.stderr.includes(`- x: ${absent('x')} (missing)`), r.stderr);
+});
+
+test('a UNC output path is reported as pending but never statted', (t) => {
+  const unc = '\\\\host\\share\\s1\\tasks\\u1.output';
+  const s = session(t, { finished: true, lines: [explicitBg('u1', unc)] });
+  const r = runFinished(s);
+  assertPending(r, s);
+  assert.ok(r.stderr.includes(`- u1: ${unc} (not checked)`), r.stderr);
+});
+
+test('a path with ".output" earlier in it is printed whole', (t) => {
+  const out = path.join(os.tmpdir(), 'a.output-cache', 's1', 'tasks', 'p1.output');
+  const s = session(t, { finished: true, lines: [explicitBg('p1', out)] });
+  const r = runFinished(s);
+  assertPending(r, s);
+  assert.ok(r.stderr.includes(`- p1: ${out} (missing)`), r.stderr);
+});
+
+test('a path that continues after "<id>.output" is not a launch', (t) => {
+  for (const tail of ['.bak', '/subfile']) {
+    const s = session(t, { finished: true, lines: [explicitBg('x', `${absent('x')}${tail}`)] });
+    assertSilent(runFinished(s));
+  }
+});
+
+test('an id with a dash is kept whole and closed by its own notification', (t) => {
+  const pending = session(t, { finished: true, lines: [explicitBg('abc-def', absent('abc-def'))] });
+  const r = runFinished(pending);
+  assertPending(r, pending);
+  assert.ok(r.stderr.includes(`- abc-def: ${absent('abc-def')}`), r.stderr);
+  const done = session(t, { finished: true, lines: [explicitBg('abc-def', absent('abc-def')), notified('abc-def')] });
+  assertSilent(runFinished(done));
+});
+
+test('CRLF-terminated lines are read and a notification only closes its own id', (t) => {
+  const crlf = (o) => JSON.stringify(o) + '\r';
+  const s = session(t, { finished: true, lines: [crlf(explicitBg('abc', absent('abc'))), crlf(explicitBg('abc1', absent('abc1'))), crlf(notified('abc1'))] });
+  const r = runFinished(s);
+  assertPending(r, s);
+  assert.ok(r.stderr.includes(`- abc: ${absent('abc')}`), r.stderr);
+  assert.doesNotMatch(r.stderr, /- abc1:/);
+});
+
+test('a transcript that cannot be read fails open: exit 0 with one stderr line', (t) => {
+  const s = session(t, { finished: true, transcript: false });
+  fs.mkdirSync(s.file);
+  const r = runFinished(s);
+  assert.equal(r.status, 0);
+  assert.equal(r.stdout, '');
+  assert.match(r.stderr, /^watchdog-auto-start: cannot scan .* for pending background commands: .+\r?\n$/);
 });
