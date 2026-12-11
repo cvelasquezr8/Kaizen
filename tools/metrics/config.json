@@ -9,5 +9,7 @@
     "claude-fable-5-2":  { "input": 8,   "output": 40,  "cache_read": 0.2,  "cache_write_5m": 10,    "cache_write_1h": 16 }
   },
   "auditor_roles": { "validator": "validator", "codex": null, "verifier": "finding-verifier", "recheck": "review-validator" },
-  "score": { "start": 100, "per_confirmed": 15, "per_extra_round": 20, "per_escaped": 30, "floor": 0 }
+  "score": { "start": 100, "per_confirmed": 15, "per_extra_round": 20, "per_escaped": 30, "floor": 0 },
+  "idleCutoffMs": 300000,
+  "historyDirs": []
 }

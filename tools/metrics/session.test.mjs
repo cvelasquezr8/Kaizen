@@ -385,3 +385,167 @@ test('V4 session: a value option with no value or followed by an option is a usa
   }
   assert.equal(cli('session', id, '--claude-home', home).status, 0);
 });
+
+// Durations (events are timestamps in seconds after a fixed start; the default cutoff is 300 s).
+const START = Date.parse('2026-01-01T10:00:00.000Z');
+const at = (sec) => new Date(START + sec * 1000).toISOString();
+const events = (prefix, secs) => secs.map((s, i) => asst(`${prefix}${i}`, OPUS, { ts: at(s) }));
+const worker = (tag, secs) => ({ lines: events(tag, secs), meta: JSON.stringify({ agentType: 'worker', description: `${tag} work` }) });
+const dur = (s, task, round) => s.durations.find((d) => d.task === task && d.round === round);
+
+test('duration: wall, active, waiting (0/60s/10m/11m -> 660/120/540 s)', async (t) => {
+  const { file } = makeSession(t, [asst('m0', OPUS, { ts: at(0) })], { agents: { a1: worker('[T1]', [0, 60, 600, 660]) } });
+  const s = await readSession(file);
+  const a = s.agents.find((x) => x.id === 'a1');
+  assert.deepEqual([a.wallMs, a.activeMs, a.waitingMs], [660000, 120000, 540000]);
+  assert.deepEqual(dur(s, 'T1', 1), { task: 'T1', round: 1, wallMs: 660000, activeMs: 120000, waitingMs: 540000 });
+  assert.equal(s.idleCutoffMs, 300000);
+});
+
+test('duration: one event is zero', async (t) => {
+  const { file } = makeSession(t, [asst('m0', OPUS, { ts: at(0) })], { agents: { a1: worker('[T1]', [5]) } });
+  const s = await readSession(file);
+  const a = s.agents.find((x) => x.id === 'a1');
+  assert.deepEqual([a.wallMs, a.activeMs, a.waitingMs], [0, 0, 0]);
+  assert.deepEqual(dur(s, 'T1', 1), { task: 'T1', round: 1, wallMs: 0, activeMs: 0, waitingMs: 0 });
+});
+
+test('duration: no timestamps counted', async (t) => {
+  const noTs = { lines: [asst('x1', OPUS, { input: 1 })], meta: JSON.stringify({ agentType: 'worker', description: '[T1] a' }) };
+  const { file } = makeSession(t, [asst('m0', OPUS, { ts: at(0) })], { agents: { a1: noTs, a2: worker('[T2]', [0, 10]) } });
+  const s = await readSession(file);
+  const a = s.agents.find((x) => x.id === 'a1');
+  assert.deepEqual([a.wallMs, a.activeMs, a.waitingMs], [null, null, null]);
+  assert.equal(s.noTimestamps, 1);
+  assert.equal(dur(s, 'T1', 1), undefined);
+  assert.equal(dur(s, 'T2', 1).wallMs, 10000);
+});
+
+test('duration: events are sorted, so a clock jump does not add time', async (t) => {
+  const { file } = makeSession(t, [asst('m0', OPUS, { ts: at(0) })], { agents: { a1: worker('[T1]', [0, 60, 30, 90]) } });
+  const a = (await readSession(file)).agents.find((x) => x.id === 'a1');
+  assert.deepEqual([a.wallMs, a.activeMs, a.waitingMs], [90000, 90000, 0]);
+});
+
+test('duration: agent and task agree on a clock jump', async (t) => {
+  const { file } = makeSession(t, [asst('m0', OPUS, { ts: at(0) })], { agents: { a1: worker('[T1]', [0, 60, 30, 90]) } });
+  const s = await readSession(file);
+  const a = s.agents.find((x) => x.id === 'a1');
+  assert.deepEqual([a.wallMs, a.activeMs, a.waitingMs], [90000, 90000, 0]);
+  assert.deepEqual(dur(s, 'T1', 1), { task: 'T1', round: 1, wallMs: 90000, activeMs: 90000, waitingMs: 0 });
+});
+
+// Only user and assistant lines are activity; every other line type carries a timestamp but is not work.
+const other = (type, sec, extra = {}) => JSON.stringify({ type, timestamp: at(sec), ...extra });
+const tagged = (lines) => ({ lines, meta: JSON.stringify({ agentType: 'worker', description: '[T1] work' }) });
+const idle600 = async (t, lines) => {
+  const { file } = makeSession(t, [asst('m0', OPUS, { ts: at(0) })], { agents: { a1: tagged(lines) } });
+  const s = await readSession(file);
+  const a = s.agents.find((x) => x.id === 'a1');
+  assert.deepEqual([a.wallMs, a.activeMs, a.waitingMs], [600000, 0, 600000]);
+  assert.deepEqual(dur(s, 'T1', 1), { task: 'T1', round: 1, wallMs: 600000, activeMs: 0, waitingMs: 600000 });
+};
+
+test('duration: queue-operation and system lines are not events', async (t) => {
+  await idle600(t, [asst('a0', OPUS, { ts: at(0) }), other('queue-operation', 200), other('system', 400, { subtype: 'turn_duration' }), asst('a1', OPUS, { ts: at(600) })]);
+});
+
+test('duration: attachment lines are not events', async (t) => {
+  await idle600(t, [asst('a0', OPUS, { ts: at(0) }), stamp(at(200)), stamp(at(400)), asst('a1', OPUS, { ts: at(600) })]);
+});
+
+test('duration: user lines are events', async (t) => {
+  const { file } = makeSession(t, [asst('m0', OPUS, { ts: at(0) })], { agents: { a1: tagged([other('user', 0), asst('a1', OPUS, { ts: at(60) })]) } });
+  const a = (await readSession(file)).agents.find((x) => x.id === 'a1');
+  assert.deepEqual([a.wallMs, a.activeMs, a.waitingMs], [60000, 60000, 0]);
+});
+
+test('duration: cost-state line is not an event', async (t) => {
+  const cs = JSON.stringify({ type: 'cost-state', timestamp: at(200), totalCostUSD: 0, modelUsage: {} });
+  await idle600(t, [asst('a0', OPUS, { ts: at(0) }), cs, asst('a1', OPUS, { ts: at(600) })]);
+});
+
+test('duration: cutoff minus 1 ms is active, plus 1 ms is waiting', async (t) => {
+  const mk = (ms) => ({ lines: [asst('a0', OPUS, { ts: at(0) }), asst('a1', OPUS, { ts: new Date(START + ms).toISOString() })], meta: JSON.stringify({ agentType: 'worker', description: '[T1] w' }) });
+  const { file } = makeSession(t, [asst('m0', OPUS, { ts: at(0) })], { agents: { a1: mk(299999), a2: { ...mk(300001), meta: JSON.stringify({ agentType: 'worker', description: '[T2] w' }) } } });
+  const s = await readSession(file);
+  assert.deepEqual([s.agents[1].wallMs, s.agents[1].activeMs, s.agents[1].waitingMs], [299999, 299999, 0]);
+  assert.deepEqual([s.agents[2].wallMs, s.agents[2].activeMs, s.agents[2].waitingMs], [300001, 0, 300001]);
+});
+
+test('duration: two overlapping agents of the same task are counted once (0-200 s and 50-250 s -> wall 250000)', async (t) => {
+  const { file } = makeSession(t, [asst('m0', OPUS, { ts: at(0) })], { agents: { a1: worker('[T1]', [0, 200]), a2: worker('[T1]', [50, 250]) } });
+  assert.deepEqual(dur(await readSession(file), 'T1', 1), { task: 'T1', round: 1, wallMs: 250000, activeMs: 250000, waitingMs: 0 });
+});
+
+test('duration: 200000 events do not overflow', async (t) => {
+  const secs = Array.from({ length: 200000 }, (_, i) => i);
+  const { file } = makeSession(t, [asst('m0', OPUS, { ts: at(0) })], { agents: { a1: worker('[T1]', secs) } });
+  const s = await readSession(file);
+  assert.equal(s.total.responses, 200001);
+  assert.deepEqual(dur(s, 'T1', 1), { task: 'T1', round: 1, wallMs: 199999000, activeMs: 199999000, waitingMs: 0 });
+});
+
+test('duration: gap equal to cutoff is waiting', async (t) => {
+  const { file } = makeSession(t, [asst('m0', OPUS, { ts: at(0) })], { agents: { a1: worker('[T1]', [0, 300]) } });
+  const a = (await readSession(file)).agents.find((x) => x.id === 'a1');
+  assert.deepEqual([a.wallMs, a.activeMs, a.waitingMs], [300000, 0, 300000]);
+});
+
+test('main thread: attributed to the latest started tagged agent (task T2, round 2 -> T2/r2)', async (t) => {
+  const { file } = makeSession(t, [asst('m1', OPUS, { ts: at(20) }), asst('m2', OPUS, { ts: at(200) })], {
+    agents: { a1: worker('[T1]', [0, 10]), a2: worker('[T2/r2]', [100, 160]) },
+  });
+  const s = await readSession(file);
+  assert.deepEqual(dur(s, 'T2', 2), { task: 'T2', round: 2, wallMs: 100000, activeMs: 100000, waitingMs: 0 });
+  assert.equal(dur(s, 'T1', 1).wallMs, 20000);
+  assert.equal(dur(s, 'orchestration', null), undefined);
+});
+
+test('main thread: response 299 s after the agent ended -> that task and round', async (t) => {
+  const { file } = makeSession(t, [asst('m1', OPUS, { ts: at(309) })], { agents: { a1: worker('[T1]', [0, 10]) } });
+  const s = await readSession(file);
+  assert.deepEqual(dur(s, 'T1', 1), { task: 'T1', round: 1, wallMs: 309000, activeMs: 309000, waitingMs: 0 });
+  assert.equal(dur(s, 'orchestration', null), undefined);
+});
+
+test('main thread: response exactly 300 s after -> orchestration', async (t) => {
+  const { file } = makeSession(t, [asst('m1', OPUS, { ts: at(310) })], { agents: { a1: worker('[T1]', [0, 10]) } });
+  const s = await readSession(file);
+  assert.equal(dur(s, 'T1', 1).wallMs, 10000);
+  assert.deepEqual(dur(s, 'orchestration', null), { task: 'orchestration', round: null, wallMs: 0, activeMs: 0, waitingMs: 0 });
+});
+
+test('main thread: overlapping tasks -> started last', async (t) => {
+  const { file } = makeSession(t, [asst('m1', OPUS, { ts: at(140) })], {
+    agents: { a1: worker('[T1]', [0, 100]), a2: worker('[T2]', [50, 130]) },
+  });
+  const s = await readSession(file);
+  assert.equal(dur(s, 'T2', 1).wallMs, 90000);
+  assert.equal(dur(s, 'T1', 1).wallMs, 100000);
+  assert.equal(dur(s, 'orchestration', null), undefined);
+});
+
+test('main thread: response before any tagged agent -> orchestration', async (t) => {
+  const { file } = makeSession(t, [asst('m1', OPUS, { ts: at(5) })], { agents: { a1: worker('[T1]', [100, 110]) } });
+  const s = await readSession(file);
+  assert.deepEqual(dur(s, 'orchestration', null), { task: 'orchestration', round: null, wallMs: 0, activeMs: 0, waitingMs: 0 });
+  assert.equal(dur(s, 'T1', 1).wallMs, 10000);
+});
+
+test('main thread: response at exactly the agent start -> orchestration', async (t) => {
+  const { file } = makeSession(t, [asst('m1', OPUS, { ts: at(100) })], { agents: { a1: worker('[T1]', [100, 110]) } });
+  const s = await readSession(file);
+  assert.equal(dur(s, 'T1', 1).wallMs, 10000);
+  assert.deepEqual(dur(s, 'orchestration', null), { task: 'orchestration', round: null, wallMs: 0, activeMs: 0, waitingMs: 0 });
+});
+
+test('main thread: a running agent beats a later one that ended a cutoff ago', async (t) => {
+  const { file } = makeSession(t, [asst('m1', OPUS, { ts: at(500) })], {
+    agents: { a1: worker('[T1]', [0, 1000]), a2: worker('[T2]', [100, 200]) },
+  });
+  const s = await readSession(file);
+  assert.equal(dur(s, 'T1', 1).wallMs, 1000000);
+  assert.equal(dur(s, 'T2', 1).wallMs, 100000);
+  assert.equal(dur(s, 'orchestration', null), undefined);
+});

@@ -51,6 +51,7 @@ async function readTranscript(file, prices) {
   const seen = new Set();
   const perModel = new Map();
   const responses = [];
+  const events = [];
   let skipped = 0;
   let costState = null;
   let lastTs = null;
@@ -63,7 +64,11 @@ async function readTranscript(file, prices) {
     let o;
     try { o = JSON.parse(line); } catch { skipped++; continue; }
     if (o?.type === 'cost-state') { costState = { totalCostUSD: o.totalCostUSD, modelUsage: o.modelUsage }; cutoff = lastTs; continue; }
-    if (o?.timestamp) lastTs = Date.parse(o.timestamp);
+    if (o?.timestamp) {
+      lastTs = Date.parse(o.timestamp);
+      // Only user and assistant lines are activity; queue, system, attachment and other lines would bridge idle gaps.
+      if (Number.isFinite(lastTs) && (o.type === 'user' || o.type === 'assistant')) events.push(lastTs);
+    }
     const m = o?.type === 'assistant' ? o.message : null;
     if (!m?.usage || m.model === '<synthetic>' || seen.has(m.id)) continue;
     seen.add(m.id);
@@ -76,7 +81,20 @@ async function readTranscript(file, prices) {
     if (cost === null) acc.unpriced = true; else acc.cost_priced += cost;
     perModel.set(m.model, acc);
   }
-  return { perModel, responses, skipped, costState, cutoff };
+  return { perModel, responses, events, skipped, costState, cutoff };
+}
+
+// Wall is last - first over the sorted events (a clock jump cannot add time); gaps strictly below the cutoff are active.
+function spans(events, cutoffMs) {
+  if (!events.length) return { wallMs: null, activeMs: null, waitingMs: null };
+  const ts = [...events].sort((x, y) => x - y);
+  let activeMs = 0;
+  for (let i = 1; i < ts.length; i++) {
+    const gap = ts[i] - ts[i - 1];
+    if (gap < cutoffMs) activeMs += gap;
+  }
+  const wallMs = ts[ts.length - 1] - ts[0];
+  return { wallMs, activeMs, waitingMs: wallMs - activeMs };
 }
 
 function readMeta(file) {
@@ -122,7 +140,9 @@ const group = (items, keyOf) => {
 };
 
 export async function readSession(target, { claudeHome = path.join(os.homedir(), '.claude'), configPath, overrides = {} } = {}) {
-  const prices = loadConfig(configPath).prices;
+  const config = loadConfig(configPath);
+  const prices = config.prices;
+  const cutoffMs = config.idleCutoffMs ?? loadConfig().idleCutoffMs;
   const file = resolveTarget(target, claudeHome);
   const session = path.basename(file, '.jsonl');
   const transcripts = [{ id: 'main', role: 'orchestrator', description: '', file }];
@@ -141,15 +161,18 @@ export async function readSession(target, { claudeHome = path.join(os.homedir(),
   const modelAgents = new Map();
   const modelSums = new Map();
   const agents = [];
+  const agentEvents = [];
+  let mainTs = [];
   for (const t of transcripts) {
     const r = await readTranscript(t.file, prices);
     skipped_lines += r.skipped;
-    if (t.id === 'main') { costState = r.costState; cutoff = r.cutoff; }
-    allResponses.push(...r.responses);
+    if (t.id === 'main') { costState = r.costState; cutoff = r.cutoff; mainTs = r.responses.map((x) => x.ts).filter(Number.isFinite); }
+    agentEvents.push(r.events);
+    for (const x of r.responses) allResponses.push(x);
     const ov = Object.hasOwn(overrides, t.id) ? overrides[t.id] : undefined;
     const tag = t.id === 'main' ? { task: 'untagged', round: null } : ov ? { task: ov.task, round: ov.round ?? 1 } : parseTag(t.description);
     const parts = [...r.perModel.values()];
-    const a = { id: t.id, role: t.role, ...tag, description: t.description, models: [...r.perModel.keys()], ...rollup(parts) };
+    const a = { id: t.id, role: t.role, ...tag, description: t.description, models: [...r.perModel.keys()], ...rollup(parts), ...spans(r.events, cutoffMs) };
     delete a.agents;
     a.cost = parts.some((p) => p.unpriced) ? null : a.cost_priced;
     agents.push(a);
@@ -184,12 +207,36 @@ export async function readSession(target, { claudeHome = path.join(os.homedir(),
     }
   }
 
+  // Time per task and round: its tagged agents plus the main-thread responses attributed to it. A response goes to the
+  // tagged agent that started last before it and ended less than the cutoff before it; otherwise to orchestration.
+  const groups = new Map();
+  const groupOf = (task, round) => {
+    const key = JSON.stringify([task, round]);
+    if (!groups.has(key)) groups.set(key, { task, round, ts: [] });
+    return groups.get(key);
+  };
+  const tagged = [];
+  agents.forEach((a, i) => {
+    const ts = agentEvents[i];
+    if (a.task === 'untagged' || !ts.length) return;
+    const g = groupOf(a.task, a.round);
+    for (const x of ts) g.ts.push(x);
+    tagged.push({ task: a.task, round: a.round, start: ts.reduce((m, x) => Math.min(m, x), Infinity), end: ts.reduce((m, x) => Math.max(m, x), -Infinity) });
+  });
+  for (const t of mainTs) {
+    let best = null;
+    for (const g of tagged) if (g.start < t && t - g.end < cutoffMs && (!best || g.start >= best.start)) best = g;
+    groupOf(best?.task ?? 'orchestration', best ? best.round : null).ts.push(t);
+  }
+  const durations = [...groups.values()].map((g) => ({ task: g.task, round: g.round, ...spans(g.ts, cutoffMs) }));
+
   return {
     session, file, agents,
     byRole: group(agents, (a) => a.role),
     byTask: group(agents, (a) => a.task),
     byTaskRound: group(agents, (a) => `${a.task}/${a.round ?? '-'}`),
     byModel, total: rollup(agents), unpriced, skipped_lines, costState, costCheck,
+    noTimestamps: agentEvents.filter((e) => !e.length).length, idleCutoffMs: cutoffMs, durations,
   };
 }
 
