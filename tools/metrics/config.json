@@ -1,0 +1,13 @@
+{
+  "prices_source": "claude-api skill 2.1.345, models table cached 2026-11-03; cache write 5m = 1.25x input, 1h = 2x input (shared/prompt-caching.md); fast = 2x standard",
+  "prices": {
+    "claude-opus-5-5":   { "input": 4,   "output": 20,  "cache_read": 0.2,  "cache_write_5m": 5,     "cache_write_1h": 8,
+                           "fast": { "input": 8, "output": 40, "cache_read": 0.4, "cache_write_5m": 10, "cache_write_1h": 16 } },
+    "claude-sonnet-5-5": { "input": 2,   "output": 10,  "cache_read": 0.1,  "cache_write_5m": 2.5,   "cache_write_1h": 4 },
+    "claude-haiku-5-5":  { "input": 0.1, "output": 0.5, "cache_read": 0.01, "cache_write_5m": 0.125, "cache_write_1h": 0.2,
+                           "long_context": { "threshold": 100000, "input": 0.5, "output": 2.5, "cache_read": 0.05, "cache_write_5m": 0.625, "cache_write_1h": 1 } },
+    "claude-fable-5-2":  { "input": 8,   "output": 40,  "cache_read": 0.2,  "cache_write_5m": 10,    "cache_write_1h": 16 }
+  },
+  "auditor_roles": { "validator": "validator", "codex": null, "verifier": "finding-verifier", "recheck": "review-validator" },
+  "score": { "start": 100, "per_confirmed": 15, "per_extra_round": 20, "per_escaped": 30, "floor": 0 }
+}

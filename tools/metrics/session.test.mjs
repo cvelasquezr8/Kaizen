@@ -1,0 +1,377 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { readSession, loadConfig } from './session.mjs';
+
+const metrics = fileURLToPath(new URL('./metrics.mjs', import.meta.url));
+const cli = (...args) => spawnSync(process.execPath, [metrics, ...args], { encoding: 'utf8' });
+const near = (a, b) => assert.ok(Math.abs(a - b) < 1e-9, `${a} is not ${b}`);
+
+const OPUS = 'claude-opus-5-5';
+const HAIKU = 'claude-haiku-5-5';
+
+function scratch(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-metrics-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+// One assistant line; `cc` false drops the cache_creation breakdown.
+function asst(id, model, { input = 0, output = 0, read = 0, w5 = 0, w1 = 0, speed = 'standard', cc = true, ts } = {}) {
+  const usage = { input_tokens: input, output_tokens: output, cache_read_input_tokens: read, cache_creation_input_tokens: w5 + w1, speed };
+  if (cc) usage.cache_creation = { ephemeral_5m_input_tokens: w5, ephemeral_1h_input_tokens: w1 };
+  return JSON.stringify({ type: 'assistant', timestamp: ts, message: { id, model, usage } });
+}
+const stamp = (ts) => JSON.stringify({ type: 'attachment', timestamp: ts });
+const costState = (total, models) => JSON.stringify({
+  type: 'cost-state', totalCostUSD: total,
+  modelUsage: Object.fromEntries(Object.entries(models).map(([m, c]) => [m, { costUSD: c }])),
+});
+// Builds <home>/projects/<dir>/<id>.jsonl (+ subagents) and returns the paths.
+function makeSession(t, lines, { id = 'sess-1', dir = 'proj', agents = {}, home = scratch(t) } = {}) {
+  const proj = path.join(home, 'projects', dir);
+  fs.mkdirSync(proj, { recursive: true });
+  const file = path.join(proj, `${id}.jsonl`);
+  fs.writeFileSync(file, lines.join('\n') + '\n');
+  for (const [agentId, a] of Object.entries(agents)) {
+    const sub = path.join(proj, id, 'subagents');
+    fs.mkdirSync(sub, { recursive: true });
+    fs.writeFileSync(path.join(sub, `agent-${agentId}.jsonl`), a.lines.join('\n') + '\n');
+    if (a.meta !== undefined) fs.writeFileSync(path.join(sub, `agent-${agentId}.meta.json`), a.meta);
+  }
+  return { home, file, id };
+}
+
+test('dedupe: lines sharing a message id count once', async (t) => {
+  const line = asst('m1', OPUS, { input: 10, output: 20, read: 30 });
+  const { file } = makeSession(t, [line, line, line, asst('m2', OPUS, { input: 1 })]);
+  const s = await readSession(file);
+  assert.equal(s.total.responses, 2);
+  assert.deepEqual(s.total.tokens, { input: 11, output: 20, cache_read: 30, cache_write_5m: 0, cache_write_1h: 0 });
+});
+
+test('5m and 1h cache writes are priced separately', async (t) => {
+  const { file } = makeSession(t, [asst('m1', OPUS, { w5: 1e6, w1: 2e6 })]);
+  const s = await readSession(file);
+  assert.equal(s.total.tokens.cache_write_5m, 1e6);
+  assert.equal(s.total.tokens.cache_write_1h, 2e6);
+  near(s.total.cost, 5 + 16);
+});
+
+test('missing cache_creation counts the total as 5m writes', async (t) => {
+  const { file } = makeSession(t, [asst('m1', OPUS, { w5: 1e6, cc: false })]);
+  const s = await readSession(file);
+  assert.equal(s.total.tokens.cache_write_5m, 1e6);
+  assert.equal(s.total.tokens.cache_write_1h, 0);
+  near(s.total.cost, 5);
+});
+
+test('long context haiku at 100000 tokens stays on the base price', async (t) => {
+  const { file } = makeSession(t, [asst('m1', HAIKU, { input: 100000 })]);
+  near((await readSession(file)).total.cost, 100000 * 0.1 / 1e6);
+});
+
+test('long context haiku at 100001 tokens switches to the long price', async (t) => {
+  const { file } = makeSession(t, [asst('m1', HAIKU, { input: 100001 })]);
+  near((await readSession(file)).total.cost, 100001 * 0.5 / 1e6);
+});
+
+test('long context threshold counts input plus cache read plus cache writes', async (t) => {
+  const { file } = makeSession(t, [asst('m1', HAIKU, { input: 50000, read: 30000, w5: 20001 })]);
+  near((await readSession(file)).total.cost, (50000 * 0.5 + 30000 * 0.05 + 20001 * 0.625) / 1e6);
+});
+
+test('fast speed uses the fast price set', async (t) => {
+  const { file } = makeSession(t, [asst('m1', OPUS, { input: 1e6, output: 1e6, speed: 'fast' })]);
+  near((await readSession(file)).total.cost, 8 + 40);
+});
+
+test('unpriced model gives null cost and is listed with its tokens', async (t) => {
+  const { file } = makeSession(t, [asst('m1', 'claude-mystery-9', { input: 5, output: 6 }), asst('m2', 'claude-mystery-9', { input: 1 }), asst('m3', OPUS, { input: 1e6 })]);
+  const s = await readSession(file);
+  assert.equal(s.total.cost, null);
+  near(s.total.cost_priced, 4);
+  assert.equal(s.byModel['claude-mystery-9'].cost, null);
+  near(s.byModel[OPUS].cost, 4);
+  assert.deepEqual(s.unpriced, [{ model: 'claude-mystery-9', tokens: { input: 6, output: 6, cache_read: 0, cache_write_5m: 0, cache_write_1h: 0 } }]);
+  assert.equal(s.agents[0].cost, null);
+});
+
+test('synthetic responses are ignored', async (t) => {
+  const { file } = makeSession(t, [asst('m1', '<synthetic>', { input: 99 }), asst('m2', OPUS, { input: 1 })]);
+  const s = await readSession(file);
+  assert.equal(s.total.responses, 1);
+  assert.equal(s.total.tokens.input, 1);
+  assert.equal(s.byModel['<synthetic>'], undefined);
+  assert.deepEqual(s.unpriced, []);
+});
+
+test('bad json lines are skipped and counted', async (t) => {
+  const { file } = makeSession(t, ['{not json', asst('m1', OPUS, { input: 1 }), '', '[1,'], {});
+  const s = await readSession(file);
+  assert.equal(s.total.responses, 1);
+  assert.equal(s.skipped_lines, 2);
+});
+
+test('cost-state: the last line wins and the check is computed per model', async (t) => {
+  const { file } = makeSession(t, [
+    asst('m1', OPUS, { input: 1e6 }), costState(1, { [OPUS]: 1 }),
+    asst('m2', HAIKU, { input: 1e6 }), costState(9, { [OPUS]: 4, [HAIKU]: 5 }),
+  ]);
+  const s = await readSession(file);
+  assert.equal(s.costState.totalCostUSD, 9);
+  const byModel = Object.fromEntries(s.costCheck.map((c) => [c.model, c]));
+  near(byModel[OPUS].computed, 4);
+  near(byModel[OPUS].reported, 4);
+  near(byModel[OPUS].diff_pct, 0);
+  near(byModel[OPUS].unattributed, 0);
+  near(byModel[HAIKU].computed, 0.5);
+  near(byModel[HAIKU].unattributed, 4.5);
+});
+
+test('cost-state check exits 0 when computed matches and prints one line per model', (t) => {
+  const { home, id } = makeSession(t, [asst('m1', OPUS, { input: 1e6 }), costState(4.5, { [OPUS]: 4.5 })]);
+  const r = cli('session', id, '--claude-home', home, '--check-cost');
+  assert.equal(r.status, 0);
+  assert.match(r.stdout, /^cost-check: claude-opus-5-5 computed 4\.0000 reported 4\.5000 diff -11\.1% unattributed 0\.5000$/m);
+});
+
+test('cost-state overcount above 0.5% exits 1', (t) => {
+  const { home, id } = makeSession(t, [asst('m1', OPUS, { input: 1e6 }), costState(3.9, { [OPUS]: 3.9 })]);
+  const r = cli('session', id, '--claude-home', home, '--check-cost');
+  assert.equal(r.status, 1);
+  assert.match(r.stdout, /cost-check: claude-opus-5-5 computed 4\.0000 reported 3\.9000 diff 2\.6% unattributed -0\.1000/);
+});
+
+test('cost-state overcount within 0.5% still exits 0', (t) => {
+  const { home, id } = makeSession(t, [asst('m1', OPUS, { input: 1e6 }), costState(3.99, { [OPUS]: 3.99 })]);
+  assert.equal(cli('session', id, '--claude-home', home, '--check-cost').status, 0);
+});
+
+test('no cost-state prints the note and exits 0', (t) => {
+  const { home, id } = makeSession(t, [asst('m1', OPUS, { input: 1 })]);
+  const r = cli('session', id, '--claude-home', home, '--check-cost');
+  assert.equal(r.status, 0);
+  assert.match(r.stdout, /^cost-check: no cost-state in session$/m);
+});
+
+test('id lookup finds the session under any project folder', async (t) => {
+  const { home, id, file } = makeSession(t, [asst('m1', OPUS, { input: 3 })], { id: 'abc-123', dir: 'some-dir' });
+  const s = await readSession(id, { claudeHome: home });
+  assert.equal(s.session, 'abc-123');
+  assert.equal(path.resolve(s.file), path.resolve(file));
+  assert.equal(s.total.tokens.input, 3);
+});
+
+test('id not found throws and the CLI prints session not found with exit 1', async (t) => {
+  const home = scratch(t);
+  await assert.rejects(readSession('nope', { claudeHome: home }), { message: 'session not found: nope' });
+  const r = cli('session', 'nope', '--claude-home', home);
+  assert.equal(r.status, 1);
+  assert.equal(r.stderr.trim(), 'session not found: nope');
+  const missingPath = path.join(home, 'gone.jsonl');
+  await assert.rejects(readSession(missingPath), { message: `session not found: ${missingPath}` });
+});
+
+test('id with two matches throws listing both files and the CLI exits 1', async (t) => {
+  const home = scratch(t);
+  const a = makeSession(t, [asst('m1', OPUS, { input: 1 })], { id: 'dup', dir: 'p1', home });
+  const b = makeSession(t, [asst('m1', OPUS, { input: 1 })], { id: 'dup', dir: 'p2', home });
+  await assert.rejects(readSession('dup', { claudeHome: home }), (e) => {
+    assert.match(e.message, /two matches/);
+    assert.ok(e.message.includes(a.file) && e.message.includes(b.file));
+    return true;
+  });
+  const r = cli('session', 'dup', '--claude-home', home);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /two matches/);
+});
+
+test('config: prices come from the given config file, not from the code', async (t) => {
+  const dir = scratch(t);
+  const configPath = path.join(dir, 'prices.json');
+  fs.writeFileSync(configPath, JSON.stringify({ prices: { [OPUS]: { input: 100, output: 0, cache_read: 0, cache_write_5m: 0, cache_write_1h: 0 } } }));
+  const { file } = makeSession(t, [asst('m1', OPUS, { input: 1e6 }), asst('m2', HAIKU, { input: 1e6 })]);
+  const s = await readSession(file, { configPath });
+  near(s.byModel[OPUS].cost, 100);
+  assert.equal(s.byModel[HAIKU].cost, null);
+});
+
+test('config: the default file holds prices, auditor roles and score weights', () => {
+  const c = loadConfig();
+  assert.equal(c.prices[OPUS].input, 4);
+  assert.equal(c.prices[HAIKU].long_context.threshold, 100000);
+  assert.equal(c.auditor_roles.codex, null);
+  assert.equal(c.auditor_roles.verifier, 'finding-verifier');
+  assert.deepEqual(c.score, { start: 100, per_confirmed: 15, per_extra_round: 20, per_escaped: 30, floor: 0 });
+  assert.ok(c.prices_source.length > 0);
+});
+
+test('subagents are read with their meta role and a missing meta gives role unknown', async (t) => {
+  const { file } = makeSession(t, [asst('m1', OPUS, { input: 1 })], {
+    agents: {
+      a1b2: { lines: [asst('s1', 'claude-sonnet-5-5', { input: 1e6 })], meta: JSON.stringify({ agentType: 'validator', description: 'Check things', model: 'claude-sonnet-5-5' }) },
+      c3d4: { lines: [asst('s2', 'claude-sonnet-5-5', { input: 1 })] },
+      e5f6: { lines: [asst('s3', 'claude-sonnet-5-5', { input: 1 })], meta: '{broken' },
+    },
+  });
+  const s = await readSession(file);
+  const by = Object.fromEntries(s.agents.map((a) => [a.id, a]));
+  assert.deepEqual(Object.keys(by).sort(), ['a1b2', 'c3d4', 'e5f6', 'main']);
+  assert.equal(by.main.role, 'orchestrator');
+  assert.equal(by.main.task, 'untagged');
+  assert.equal(by.main.round, null);
+  assert.equal(by.a1b2.role, 'validator');
+  assert.equal(by.a1b2.description, 'Check things');
+  assert.deepEqual(by.a1b2.models, ['claude-sonnet-5-5']);
+  near(by.a1b2.cost, 2);
+  assert.equal(by.c3d4.role, 'unknown');
+  assert.equal(by.c3d4.description, '');
+  assert.equal(by.e5f6.role, 'unknown');
+});
+
+test('json output is the full session object and the default text shows the tables', (t) => {
+  const { home, id } = makeSession(t, [asst('m1', OPUS, { input: 1e6 })]);
+  const j = JSON.parse(cli('session', id, '--claude-home', home, '--json').stdout);
+  assert.equal(j.session, id);
+  near(j.total.cost, 4);
+  const text = cli('session', id, '--claude-home', home).stdout;
+  assert.match(text, /orchestrator/);
+  assert.match(text, /claude-opus-5-5/);
+});
+
+test('an unknown command exits 1 with a usage line', () => {
+  const r = cli('bogus');
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /usage/);
+});
+
+test('cost-state cutoff: main and subagent responses after the snapshot are split out of the check', async (t) => {
+  const { file } = makeSession(t, [
+    asst('m1', OPUS, { input: 1e6, ts: '2026-01-01T10:00:00.000Z' }),
+    stamp('2026-01-01T11:00:00.000Z'),
+    costState(4, { [OPUS]: 4 }),
+    JSON.stringify({ type: 'tools-used' }),
+    asst('m2', OPUS, { input: 2e6, ts: '2026-01-01T12:00:00.000Z' }),
+  ], {
+    agents: {
+      a1: { lines: [asst('s1', OPUS, { input: 3e6, ts: '2026-01-01T10:30:00.000Z' }), asst('s2', OPUS, { input: 4e6, ts: '2026-01-01T13:00:00.000Z' })], meta: JSON.stringify({ agentType: 'worker', description: 'x' }) },
+    },
+  });
+  const s = await readSession(file);
+  near(s.total.cost, 40);
+  assert.equal(s.total.responses, 4);
+  assert.deepEqual(s.costCheck, [{ model: OPUS, computed: 16, reported: 4, diff_pct: 300, unattributed: -12, after_cost_state: 24 }]);
+});
+
+test('cost-state cutoff: the cost-check line shows after_cost_state only when above 0 and stays exit 0 on a live session', (t) => {
+  const live = makeSession(t, [
+    asst('m1', OPUS, { input: 1e6, ts: '2026-01-01T10:00:00.000Z' }),
+    costState(4, { [OPUS]: 4 }),
+    asst('m2', OPUS, { input: 1e6, ts: '2026-01-01T12:00:00.000Z' }),
+  ]);
+  const r = cli('session', live.id, '--claude-home', live.home, '--check-cost');
+  assert.equal(r.status, 0);
+  assert.match(r.stdout, /^cost-check: claude-opus-5-5 computed 4\.0000 reported 4\.0000 diff 0\.0% unattributed 0\.0000 after_cost_state 4\.0000$/m);
+  const done = makeSession(t, [asst('m1', OPUS, { input: 1e6, ts: '2026-01-01T10:00:00.000Z' }), costState(4, { [OPUS]: 4 })]);
+  const r2 = cli('session', done.id, '--claude-home', done.home, '--check-cost');
+  assert.doesNotMatch(r2.stdout, /after_cost_state/);
+});
+
+test('cost-state cutoff: a response after the snapshot is not a cost-state overcount', async (t) => {
+  const { file } = makeSession(t, [
+    asst('m1', OPUS, { input: 1e6, ts: '2026-01-01T10:00:00.000Z' }),
+    costState(4, { [OPUS]: 4 }),
+    asst('m2', OPUS, { input: 5e6, ts: '2026-01-01T12:00:00.000Z' }),
+  ]);
+  const s = await readSession(file);
+  assert.equal(s.costCheck[0].after_cost_state, 20);
+  near(s.costCheck[0].computed, 4);
+  near(s.total.cost, 24);
+});
+
+test('U1 task, role, model and agent id named like Object.prototype members do not crash grouping or the overrides lookup', async (t) => {
+  const { file } = makeSession(t, [asst('m1', 'constructor', { input: 1 })], {
+    agents: {
+      a1: { lines: [asst('s1', OPUS, { input: 1e6 })], meta: JSON.stringify({ agentType: 'toString', description: '[constructor] x' }) },
+      constructor: { lines: [asst('s2', 'valueOf', { input: 2 })], meta: JSON.stringify({ agentType: 'valueOf', description: '[T1] y' }) },
+    },
+  });
+  const s = await readSession(file);
+  assert.equal(s.byTask.constructor.agents, 1);
+  assert.equal(s.byRole.toString.agents, 1);
+  assert.equal(s.byModel.constructor.agents, 1);
+  assert.equal(s.byModel.constructor.cost, null);
+  assert.equal(s.byModel.valueOf.agents, 1);
+  assert.equal(s.agents.find((a) => a.id === 'constructor').task, 'T1');
+  assert.deepEqual(s.unpriced.map((u) => u.model).sort(), ['constructor', 'valueOf']);
+});
+
+test('U2 a leading BOM does not hide the first response, the config or the meta', async (t) => {
+  const { file } = makeSession(t, ['\uFEFF' + asst('m1', OPUS, { input: 1e6 })], {
+    agents: { a1: { lines: ['\uFEFF' + asst('s1', OPUS, { input: 1e6 })], meta: '\uFEFF' + JSON.stringify({ agentType: 'validator', description: '[T3/r2] x' }) } },
+  });
+  const s = await readSession(file);
+  assert.equal(s.skipped_lines, 0);
+  assert.equal(s.total.responses, 2);
+  near(s.total.cost, 8);
+  assert.equal(s.agents[1].role, 'validator');
+  assert.equal(s.agents[1].task, 'T3');
+  const cfg = path.join(scratch(t), 'config.json');
+  fs.writeFileSync(cfg, '\uFEFF' + fs.readFileSync(fileURLToPath(new URL('./config.json', import.meta.url)), 'utf8'));
+  assert.equal(loadConfig(cfg).prices[OPUS].input, 4);
+});
+
+test('U3 an unpriced model is n/a in the cost-check, never a computed zero or an overcount', async (t) => {
+  const mystery = 'claude-mystery-9';
+  const { home, id, file } = makeSession(t, [asst('m1', mystery, { input: 1e6 }), costState(8, { [mystery]: 8 })]);
+  const s = await readSession(file);
+  assert.deepEqual(s.costCheck, [{ model: mystery, computed: null, reported: 8, diff_pct: null, unattributed: null, after_cost_state: 0 }]);
+  const r = cli('session', id, '--claude-home', home, '--check-cost');
+  assert.equal(r.status, 0);
+  assert.match(r.stdout, /^cost-check: claude-mystery-9 computed n\/a reported 8\.0000 diff n\/a unattributed n\/a$/m);
+  const none = makeSession(t, [asst('m1', mystery, { input: 1e6 }), costState(0, { [mystery]: 0 })], { id: 'sess-2', home });
+  assert.equal(cli('session', none.id, '--claude-home', home, '--check-cost').status, 0);
+});
+
+test('U4 speed fast on a model without fast prices is unpriced, not charged the standard price', async (t) => {
+  const { file } = makeSession(t, [asst('m1', 'claude-sonnet-5-5', { input: 1e6, speed: 'fast' }), costState(2, { 'claude-sonnet-5-5': 2 })]);
+  const s = await readSession(file);
+  assert.equal(s.total.cost, null);
+  assert.equal(s.total.cost_priced, 0);
+  assert.deepEqual(s.unpriced.map((u) => u.model), ['claude-sonnet-5-5']);
+  assert.equal(s.costCheck[0].computed, null);
+  assert.equal(s.costCheck[0].diff_pct, null);
+});
+
+test('U6 a session id with a path part is not found and nothing outside projects is read', async (t) => {
+  const home = scratch(t);
+  fs.mkdirSync(path.join(home, 'projects', 'proj'), { recursive: true });
+  fs.writeFileSync(path.join(home, 'outside.jsonl'), asst('m1', OPUS, { input: 1 }) + '\n');
+  for (const id of ['../../outside', 'a/b', 'a\\b', '..']) {
+    await assert.rejects(readSession(id, { claudeHome: home }), { message: `session not found: ${id}` });
+  }
+  const r = cli('session', '../../outside', '--claude-home', home);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /session not found: \.\.\/\.\.\/outside/);
+});
+
+test('U8 a meta file that is not an object leaves the role unknown', async (t) => {
+  const { file } = makeSession(t, [asst('m1', OPUS, { input: 1 })], {
+    agents: { a1: { lines: [asst('s1', OPUS, { input: 1 })], meta: 'null' }, a2: { lines: [asst('s2', OPUS, { input: 1 })], meta: '7' } },
+  });
+  const s = await readSession(file);
+  assert.deepEqual(s.agents.slice(1).map((a) => [a.role, a.task]), [['unknown', 'untagged'], ['unknown', 'untagged']]);
+});
+
+test('check-cost prints the full text report and keeps the exit rule', (t) => {
+  const { home, id } = makeSession(t, [asst('m1', OPUS, { input: 1e6 }), costState(3.9, { [OPUS]: 3.9 })]);
+  const r = cli('session', id, '--claude-home', home, '--check-cost');
+  assert.equal(r.status, 1);
+  assert.match(r.stdout, /^Session sess-1 /);
+  assert.match(r.stdout, /^By model$/m);
+  assert.match(r.stdout, /^cost-check: /m);
+});
