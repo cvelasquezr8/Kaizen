@@ -69,3 +69,4 @@ Created with every new task table (`templates/audit.md`), in the same change. Ro
 
 ## Closing an item
 Only on the owner's order (CORE.md, Never). Write a final report in the item folder, detailed enough that another agent understands the whole item without opening anything else: goal; what was done and how it works; changes (repos, branches, commits, pull requests, files); decisions and why; tests and evidence; problems and how they were fixed; pending work; how to resume.
+Metrics: at item close, next to the final report, run `node tools/metrics/metrics.mjs report <item-dir> --close`; it writes `METRICS-REPORT.md` in the item folder and reads the hidden score (`method/judges.md`, Hidden score).

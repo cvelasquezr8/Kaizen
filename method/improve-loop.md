@@ -40,6 +40,7 @@ Test each proposal before it is kept.
 - Same task, same model, same inputs, with the changed harness; then compare with the first run.
 - Compare with the hidden score formula (passed hidden assertions / total x 100, `method/judges.md`) and the validators, never with how the output looks. Record both runs' scores only in the orchestrator-only score file.
 - One change per probe, so a gain has one cause.
+- Before and after (E6) also compare the `metrics.mjs session` numbers (tokens, cost) of the same task and model.
 - A proposal that does not clearly help is not kept. Record that too.
 - Run the probe in an isolated copy or temp folder; never on the owner's live data.
 
@@ -71,5 +72,6 @@ Text can be ignored. A hook cannot, because it runs in the loop, not in the mode
 ## Cost
 - A loop costs more tokens per run: an extra worker run, two editors, one probe per proposal.
 - Reserve it for the signals above and for work where an error is expensive.
+- Read the item's metrics report (`METRICS-REPORT.md`) to pick what to keep and what to drop: a step or auditor with a high cost per confirmed finding is a drop candidate, one that finds many is a keep.
 - First lessons are costly. Later runs get cheaper as the library answers more and the probe set stays small.
 - Stop when a signal is clear but no change helps; log it and move on.

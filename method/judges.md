@@ -12,7 +12,8 @@ Core rule: see CORE.md, Done means. This file adds the detail.
 
 ## Hidden score
 - Score = passed hidden assertions / total hidden assertions x 100, per task and per probe run. Same formula everywhere, so scores compare.
-- It lives only in an orchestrator-only file outside the project and outside memory mirrors: `~/.kaizen/scores/<project>.md`, one row per run (date, task, passed, total, score). Never in the task log, the feature document or memory.
+- It lives only in an orchestrator-only file outside the project and outside memory mirrors: `<judge home>/scores/<item>.md`, by default `~/.kaizen/scores/<project>.md` with the item name as `<project>`; a table Time / Task / Run / Value written by `tools/judge score`. Never in the task log, the feature document or memory.
+- Exception: the item's metrics report (`tools/metrics/README.md`) shows the score only when generated with `--close` at item close, after the last worker has finished; without `--close` it says `hidden until close` and the score file is never opened.
 - Only the orchestrator reads it. Workers and editors never see it.
 - Use: decide which tasks trigger a lesson (`method/improve-loop.md`) and compare a probe before and after, same task and same model.
 - The score is not the verdict. Done still needs Done means.
@@ -21,7 +22,7 @@ Core rule: see CORE.md, Done means. This file adds the detail.
 Every task closes with two reports. Neither auditor authored the work.
 1. Independent validator (`validator`, read-only). It reads the whole feature document through the Log, runs the validators the orchestrator authorized, and returns PASS or FAIL per check and per spec.
 2. Codex, read-only and critical, through the `codex-audit` tool (`catalog/tools.md`). It hunts bugs, under-detailed plans and information gaps. It never edits and never reads `.env*`. The tool takes the arguments of `codex exec`:
-   `node "$KAIZEN_ROOT/tools/codex-audit/codex-audit.mjs" -c model_reasoning_effort=high -s read-only -C <workspace> --skip-git-repo-check -o <report> "<brief>" < /dev/null`
+   `node "$KAIZEN_ROOT/tools/codex-audit/codex-audit.mjs" -c model_reasoning_effort=high -s read-only -C <workspace> --skip-git-repo-check -o <report> "<brief>" < /dev/null > <log> 2>&1`
    - Give the diff as a file kept outside the worktree, new untracked files included, no secrets.
    - The tool uses the default account and retries once on the second account (`KAIZEN_CODEX_SECOND_HOME`) only when the first is out of quota. The report says which account ran.
    - `< /dev/null` is required in background runs, or the command hangs.
