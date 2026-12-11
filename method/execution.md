@@ -61,6 +61,9 @@ Command: `node tools/metrics/metrics.mjs record <item-dir> <kind> key=value ...`
 
 ## Skills precedence
 - Map an installed skill's steps onto these roles: its "implementer" is the worker, its "reviewer" an auditor, its "controller" the orchestrator.
+## Hub and worker session
+Only on the owner's order (`hub-worker` skill): the hub is this Opus session, the worker his other Sonnet session. The worker takes every work decision from the hub, never commits, and stops at its quota limit with a handoff file.
+
 - A skill's reviewer never replaces the two auditors. Plans live in the feature document.
 - A verifier's probes are test requirements; the worker writes the test code.
 
