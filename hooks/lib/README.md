@@ -14,10 +14,11 @@ Shared libraries of the guard hooks. Plain Node 20+, no dependencies. Guards imp
 import { runGuard } from '../lib/guard-core.mjs';
 runGuard({ name: 'my-guard', rules: [{ name: 'my-rule', check: (ctx) => /* a finding or a falsy value */ }] });
 ```
-A rule is `{ name, judge?, critical?, hatchValid?(reason, ctx), check(ctx) }`. `check` returns nothing, or `{ verdict: 'deny'|'ask'|'info', reason, recover?, subject?, tokenClass? }`. `ctx` is `{ input, role, caller, isMain, mode, hatch }`.
+A rule is `{ name, judge?, critical?, enforce?, hatchValid?(reason, ctx), check(ctx) }`. `check` returns nothing, or `{ verdict: 'deny'|'ask'|'info', reason, recover?, subject?, tokenClass? }`. `ctx` is `{ input, role, caller, isMain, mode, hatch }`.
 - `reason` is logged and shown to the agent: write fixed text, never the command or a matched secret (name the token class in `tokenClass`).
 - `subject` (for example a path) is only matched against allowlist entries and is never logged.
 - `judge` and `critical` rules deny in every mode and accept no hatch and no allowlist.
+- `enforce: true` makes that one rule behave as if its guard were in enforce mode (a finding is denied or asked, not logged as `would-deny`), while the allowlist, the hatch, the retry cap and the ceiling still apply. The guard's other rules keep its mode. Its finding is settled before an ask from a plain rule on the same command, so that ask cannot hide it.
 - `hatchValid` lets a rule demand more from a hatch reason (a push hatch must quote the owner).
 
 ## Behavior
@@ -25,7 +26,7 @@ A rule is `{ name, judge?, critical?, hatchValid?(reason, ctx), check(ctx) }`. `
 - Mode comes from `guards.json`: `{"guards":{"<name>":{"mode":"log"|"enforce"}},"allow":[{"guard","rule","match","reason"}]}`. A missing file means `log`; an invalid one is an infrastructure failure. `match` is a regular expression tested against the finding's `subject`.
 - Precedence: judge or critical deny, then retry cap, ceiling, allowlist, hatch, mode.
 - Hatch: the command's first line is `# kaizen-allow <rule>: <reason>`. Only the main thread may use it. Every use is logged (the `hatch` field holds the reason, cut at 200 characters).
-- Retry cap: the 3rd hit of the same rule of the same guard by the same caller in a session is denied. Ceiling: after 20 denies in a session every further flagged call is answered `ask`. Both brake only guards in enforce mode; in log mode they are logged as `would-deny` and `would-ask` and nothing is blocked. A call that no rule flags never touches the counters. Counters live in `state/guards-<session>.json` as `{ denies, hits: { "<guard>|<caller>|<rule>": n } }`, updated under a lock file with a temp file and a rename. Allowed hits (hatch, allowlist) do not count.
+- Retry cap: the 3rd hit of the same rule of the same guard by the same caller in a session is denied. Ceiling: after 20 denies in a session every further flagged call is answered `ask`. Both brake only a rule that acts in enforce mode (any rule of a guard in enforce mode, or a rule with `enforce: true`); otherwise they are logged as `would-deny` and `would-ask` and nothing is blocked. A call that no rule flags never touches the counters. Counters live in `state/guards-<session>.json` as `{ denies, hits: { "<guard>|<caller>|<rule>": n } }`, updated under a lock file with a temp file and a rename. Allowed hits (hatch, allowlist) do not count.
 - Log: one JSON line per finding in `logs/guards.jsonl` with `time, session, caller, guard, rule, verdict, hatch, allowlist, reason` (plus `tokenClass`). Verdicts: `would-deny`, `would-ask` (log mode), `deny`, `ask`, `allow` (hatch or allowlist), `info`. Allowed calls with no finding write nothing.
 - Infrastructure failure (bad stdin, bad `guards.json`, a throwing or too slow rule, an unreadable or invalid counter state, a failed log write): a reason on stderr and exit 1. The default rule budget is 4000 ms (the hook timeout is 5 s). Register guards with `onFailure: "block"` so that blocks the call.
 

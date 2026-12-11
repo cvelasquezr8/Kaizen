@@ -13,7 +13,8 @@ Each rule name is also the name a hatch uses: `# kaizen-allow <rule>: <reason>` 
 | `reset-hard` | `git reset --hard` (main thread) |
 | `git-clean` | `git clean` with `-f` or `--force` |
 | `protected-branch-delete` | `git branch -D` (or `-d -f`) of `main`, `master`, `developer`, `develop` |
-| `process-kill` | `taskkill` with `/IM`, with `/T`, or without `/PID`; `Stop-Process` without `-Id` or with `-Name`; `pkill`; `killall` |
+| `process-kill` | any kill whose target is not one or more literal positive PIDs: `taskkill` with `/IM`, `/T`, `/FI`, a non-literal `/PID` or no `/PID`; `Stop-Process` / `kill` (PowerShell) with `-Name`, `-InputObject`, a variable or a substitution; `pkill`; `killall`; sh `kill` with a substitution, a variable, `%1`, `0` or a negative target (`kill -9 -1`, `kill -- -1234`; a leading signal and `--` are not targets); `wmic process ... delete` or `call terminate` unless it is `where processid=<n>`; `Invoke-CimMethod` / `Invoke-WmiMethod` with `Terminate`; a `.Kill()` or `.Terminate()` call on an expression; a kill word inside a wrapper the parser cannot read (`xargs`, `sudo`, `nohup` with options). Main thread: denied in every mode, even while the guard is in log mode; the hatch is `# kaizen-allow process-kill: "<owner words>"` and the reason must quote the owner in double quotes. One or more literal PIDs (`taskkill /PID 1234`, `Stop-Process -Id 1234,5678`, `kill -9 1234`, `kill -s KILL 1234`) stay allowed |
+| `subagent-process-kill` | the same commands from a subagent: `critical`, denied in every mode with no hatch and no allowlist |
 | `sql-no-where` | a `DELETE FROM` or `UPDATE ... SET` statement with no `WHERE` in any argument or heredoc |
 | `no-verify` | `--no-verify` on any git command, `git commit -n` |
 | `git-add-sensitive` | `git add` of a path `path-policy` marks sensitive (`.env`, `.ssh`, keys, credentials) |

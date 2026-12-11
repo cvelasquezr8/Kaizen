@@ -20,6 +20,7 @@ You are the worker for one bounded task. The orchestrator owns scope, design and
 - Change only what the task needs: no reformatting, no unrequested options or abstractions. Keep each file's line endings.
 - One test suite at a time. Scratch state only in a fresh `mktemp -d` outside the repo; never delete outside scratch, name it in the report.
 - Never read `.env*` or credentials. Never commit, stage, push or delegate.
+- Kill only processes you started, by PID; never by name or as a tree.
 
 ## Report (always, even when blocked)
 ```

@@ -21,9 +21,25 @@ const SQL = /\b(?:delete\s+from\s+[^\s;]+|update\s+[^\s;]+\s+set\b)[^;]*/gi;
 const QUOTED_OR_COMMENT = /'(?:[^']|'')*'|"(?:[^"]|"")*"|\/\*[\s\S]*?\*\//g;
 const hollow = (text) => text.replace(QUOTED_OR_COMMENT, (m) => (m[0] === '/' ? ' ' : m[0] + m[0])); // text in a literal or comment is not SQL
 
+const OWNER_RULES = new Set(['push', 'force-push', 'process-kill']); // their hatch reason must quote the owner
+const isPid = (s) => /^[1-9]\d*$/.test(s);
+const baseName = (w) => w.replace(/^.*[\\/]/, '').toLowerCase().replace(/\.(exe|cmd|bat|com)$/, '');
+const KILL_WORDS = new Set(['taskkill', 'kill', 'pkill', 'killall', 'stop-process', 'spps', 'invoke-cimmethod', 'invoke-wmimethod', 'icim', 'iwmi']);
+const TERMINATORS = new Set(['invoke-cimmethod', 'invoke-wmimethod', 'icim', 'iwmi']);
+// PowerShell parameters that take a value, so the value is not a kill target
+const PS_COMMON_VALUE = /^-(?:ea|erroraction|ev|errorvariable|wa|warningaction|wv|warningvariable|infa|informationaction|iv|informationvariable|ov|outvariable|ob|outbuffer|pv|pipelinevariable)$/i;
+
+// PowerShell binds `a,b` as a list: every unquoted comma in argv[k] ends a piece
+const pieces = (c, k) => {
+  const w = c.argv[k] ?? '';
+  let from = 0;
+  const out = (c.cuts[k] ?? []).map((cut) => { const piece = w.slice(from, cut); from = cut + 1; return piece; });
+  return [...out, w.slice(from)];
+};
+
 const NAMES = [
   'unknown-command', 'subagent-git', 'recursive-delete', 'delete-unrecoverable', 'delete-recoverable', 'push', 'force-push', 'reset-hard',
-  'git-clean', 'protected-branch-delete', 'process-kill', 'sql-no-where', 'no-verify', 'git-add-sensitive',
+  'git-clean', 'protected-branch-delete', 'process-kill', 'subagent-process-kill', 'sql-no-where', 'no-verify', 'git-add-sensitive',
 ];
 
 // git in the command's cwd. An answer ("not a repository", "outside the repository") is not an error; anything else is.
@@ -49,7 +65,8 @@ function analyze(ctx) {
   const parsed = parse(command, input.tool_name === 'PowerShell' ? 'powershell' : 'sh');
   const found = new Map();
   const add = (rule, verdict, reason, recover, subject) => {
-    const exception = isMain ? ` With the owner's agreement the main thread may start the command with the line "# kaizen-allow ${rule}: <reason>".` : '';
+    const line = OWNER_RULES.has(rule) ? `# kaizen-allow ${rule}: "<owner words>", the owner's own words in quotes` : `"# kaizen-allow ${rule}: <reason>"`;
+    const exception = isMain ? ` With the owner's agreement the main thread may start the command with the line ${line}.` : '';
     if (!found.has(rule)) found.set(rule, { verdict, reason, recover: `${recover}${verdict === 'info' ? '' : exception}`, subject });
   };
   if (parsed.unknown) add('unknown-command', 'ask', 'The command runs another command line this guard cannot read.', 'run the plain command without the wrapper, or ask the owner.');
@@ -74,21 +91,15 @@ function analyze(ctx) {
     let literal = false;
     const targets = [];
     const args = c.argv.slice(1);
-    // PowerShell binds `a,b` as a list: every unquoted comma ends a target
-    const pieces = (k) => {
-      const w = c.argv[k] ?? '';
-      let from = 0;
-      const out = (c.cuts[k] ?? []).map((cut) => { const piece = w.slice(from, cut); from = cut + 1; return piece; });
-      return [...out, w.slice(from)];
-    };
+    const targetsAt = (k) => pieces(c, k);
     for (let i = 0; i < args.length; i++) {
       const a = args[i];
       if (literal || !/^-./.test(a)) {
         if (!literal && switches && /^\/[a-z](?::.*)?$/i.test(a)) recursive ||= /^\/s$/i.test(a);
-        else targets.push(...pieces(i + 1));
+        else targets.push(...targetsAt(i + 1));
       } else if (a === '--') literal = true;
       else if ((named && isParam(a, 'recurse', 1)) || a === '--recursive' || (c.name === 'rm' && !ps && /^-[a-zA-Z]*[rR][a-zA-Z]*$/.test(a))) recursive = true;
-      else if (named && (isParam(a, 'path', 1) || isParam(a, 'literalpath', 1))) targets.push(...pieces(++i + 1));
+      else if (named && (isParam(a, 'path', 1) || isParam(a, 'literalpath', 1))) targets.push(...targetsAt(++i + 1));
       else if (named && (isParam(a, 'include', 1) || isParam(a, 'exclude', 1) || isParam(a, 'filter', 2))) { i++; globbed = true; }
     }
     const outside = targets.map((t) => ({ t, p: resolve(t) })).filter(({ p }) => unsafe(p));
@@ -124,18 +135,50 @@ function analyze(ctx) {
     }
   };
 
+  // A kill is allowed only when every target is a literal positive PID; any other target (a name, a filter, a tree, a
+  // group, a job spec, a variable or a substitution) counts as a kill by name or tree.
   const kill = (c) => {
     const args = c.argv.slice(1);
-    const why = (m) => add('process-kill', 'deny', `Process kill ${m}.`, 'kill one process by PID that you started (taskkill /PID <n>, Stop-Process -Id <n>); never by name or as a tree.');
-    if (c.name === 'taskkill') {
-      const opts = new Set(args.filter((a) => /^[/-]+[a-z]+$/i.test(a)).map((a) => a.replace(/^[/-]+/, '').toLowerCase()));
-      if (opts.has('im')) why('by image name');
-      else if (opts.has('t')) why('of a whole tree');
-      else if (!opts.has('pid')) why('without /PID');
+    const low = args.map((a) => a.toLowerCase());
+    const why = (m) => add(isMain ? 'process-kill' : 'subagent-process-kill', 'deny', `Process kill ${m}.`,
+      `kill one process by a literal PID that you started (taskkill /PID <n>, Stop-Process -Id <n>, kill <n>); never by name, as a tree or with a target built at run time.${isMain ? '' : ' A subagent has no hatch: ask the orchestrator; the hatch needs the owner words in quotes.'}`);
+    const words = c.argv.map(baseName);
+    if (c.unreadable && (words.some((w) => KILL_WORDS.has(w)) || (words.includes('wmic') && low.some((a) => /^(delete|terminate)$/.test(a))))) why('inside a wrapper this guard cannot read');
+    else if (c.name === 'taskkill') {
+      const pids = [];
+      let wide = '';
+      for (let i = 0; i < args.length; i++) {
+        const o = /^[/-]+([a-z]+)$/i.exec(args[i])?.[1].toLowerCase();
+        if (o === 'im') wide ||= 'by image name';
+        else if (o === 't') wide ||= 'of a whole tree';
+        else if (o === 'fi') wide ||= 'by a filter';
+        else if (o === 'pid') pids.push(args[++i] ?? '');
+        else if (o === 's' || o === 'u' || o === 'p') i++; // remote system, user and password take a value
+      }
+      if (wide) why(wide);
+      else if (!pids.length) why('without /PID');
+      else if (!pids.every(isPid)) why('with a PID that is not a literal number');
     } else if (c.name === 'pkill' || c.name === 'killall') why('by name');
-    else if (c.name === 'stop-process' || c.name === 'spps' || (c.name === 'kill' && c.shell === 'powershell')) {
-      if (args.some((a) => isParam(a, 'name', 1)) || !(args.some((a) => isParam(a, 'id', 1)) || /^\d+$/.test(args[0] ?? ''))) why('without -Id');
-    }
+    else if (c.name === 'kill' && c.shell !== 'powershell') {
+      if (/^-l$/i.test(args[0] ?? '')) return; // only lists the signal names
+      // a leading signal (-9, -KILL, -s KILL) is not a target, and `--` ends the options
+      let i = /^-[sn]$/.test(args[0] ?? '') ? 2 : /^-[a-z0-9]+$/i.test(args[0] ?? '') ? 1 : 0;
+      if (args[i] === '--') i++;
+      const targets = args.slice(i);
+      if (!targets.length || !targets.every(isPid)) why('with a target that is not a literal PID');
+    } else if (c.name === 'stop-process' || c.name === 'spps' || c.name === 'kill') {
+      const ids = [];
+      for (let i = 0; i < args.length; i++) {
+        if (!/^-[a-z]+$/i.test(args[i])) ids.push(...pieces(c, i + 1));
+        else if (isParam(args[i], 'name', 1) || isParam(args[i], 'inputobject', 2)) return why('by name or by object');
+        else if (PS_COMMON_VALUE.test(args[i])) i++;
+      }
+      if (!ids.length || !ids.every(isPid)) why('with a target that is not a literal PID');
+    } else if (c.name === 'wmic' && low[0] === 'process') {
+      const act = low.findIndex((a, i) => a === 'delete' || (a === 'call' && low[i + 1] === 'terminate'));
+      if (act >= 0 && !/^whereprocessid=[1-9]\d*$/.test(low.slice(1, act).join(''))) why('through wmic'); // only `where processid=<n>` names one PID
+    } else if (TERMINATORS.has(c.name) && low.some((a) => /(?:^|:)terminate$/.test(a))) why('through a Terminate call');
+    else if (c.shell === 'powershell' && /^[$([]/.test(c.argv[0]) && c.argv.some((w) => /\.(?:kill|terminate)\(/i.test(w))) why('through a Kill() call');
   };
 
   for (const c of parsed.commands) {
@@ -160,7 +203,9 @@ function analyze(ctx) {
 const memo = new WeakMap();
 const rules = NAMES.map((name) => ({
   name,
-  hatchValid: name === 'push' || name === 'force-push' ? ownerQuote : undefined,
+  hatchValid: OWNER_RULES.has(name) ? ownerQuote : undefined,
+  critical: name === 'subagent-process-kill', // a worker never kills by name or tree, in any mode, with no hatch
+  enforce: name === 'process-kill', // the main thread is denied even while the guard is in log mode
   check: (ctx) => {
     if (!memo.has(ctx)) memo.set(ctx, analyze(ctx));
     return memo.get(ctx).get(name);

@@ -25,6 +25,7 @@ runGuard({
     { name: 'no-recover', check: (c) => has(c, 'NORECOVER') && { verdict: 'deny', reason: 'denied without advice' } },
     { name: 'unknown-wrapper', check: (c) => has(c, 'ASK') && { verdict: 'ask', reason: 'cannot tell what this runs', recover: 'run the plain command' } },
     { name: 'judge-rule', judge: true, check: (c) => has(c, 'JUDGE') && { verdict: 'deny', reason: 'the store is off limits' } },
+    { name: 'enforced-rule', enforce: true, check: (c) => has(c, 'ENFORCED') && { verdict: 'deny', reason: 'enforced finding' } },
     { name: 'critical-rule', critical: true, check: (c) => has(c, 'CRIT') && { verdict: 'deny', reason: 'critical finding' } },
     { name: 'explodes', check: (c) => { if (has(c, 'THROW')) throw new Error('boom'); } },
     { name: 'slow', check: async (c) => { if (has(c, 'SLOW')) await sleep(2000); } },
@@ -412,4 +413,35 @@ test('the crash switch names one guard: that guard fails before any rule runs, a
   assert.equal(r.status, 1);
   assert.match(r.stderr, /forced failure/);
   for (const other of ['1', 'other-guard', 'fixture-guard-2', '']) silent(run(newHome(), call('ls'), { KAIZEN_GUARD_FORCE_FAIL: other }));
+});
+
+test('a rule with enforce: true keeps the retry cap and the ceiling in log mode', () => {
+  const home = newHome();
+  for (let i = 0; i < 2; i++) assert.doesNotMatch(decision(run(home, call('ENFORCED', worker('a1')))).permissionDecisionReason, /hit rule/);
+  const third = decision(run(home, call('ENFORCED', worker('a1'))));
+  assert.equal(third.permissionDecision, 'deny');
+  assert.match(third.permissionDecisionReason, /hit rule enforced-rule 3 or more times/);
+  const full = newHome();
+  writeJson(statePath(full), { denies: 20, hits: {} });
+  assert.equal(decision(run(full, call('ENFORCED', worker('a1')))).permissionDecision, 'ask');
+});
+
+test('an enforce: true deny is not hidden by an ask from an earlier rule on the same command', () => {
+  const home = newHomeEnforced();
+  const r = run(home, call('ASK ENFORCED'));
+  assert.equal(decision(r).permissionDecision, 'deny');
+  assert.deepEqual(logLines(home).map((l) => [l.rule, l.verdict]), [['enforced-rule', 'deny']]);
+});
+
+test('a rule with enforce: true denies in log mode; the hatch still unlocks it and the other rules stay in log mode', () => {
+  const home = newHome();
+  const r = run(home, call('ENFORCED'));
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(decision(r).permissionDecision, 'deny');
+  assert.deepEqual(logLines(home).map((l) => l.verdict), ['deny']);
+  const hatched = run(home, call('# kaizen-allow enforced-rule: because\nENFORCED'));
+  silent(hatched);
+  assert.equal(logLines(home).at(-1).verdict, 'allow');
+  silent(run(home, call('BAD')));
+  assert.equal(logLines(home).at(-1).verdict, 'would-deny');
 });

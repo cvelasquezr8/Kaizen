@@ -3,7 +3,7 @@
 // writes the log and answers Claude Code. See README.md in this folder.
 //
 //   runGuard({ name, rules, budgetMs })
-//   rule    = { name, judge?, critical?, hatchValid?(reason, ctx), check(ctx) }
+//   rule    = { name, judge?, critical?, enforce?, hatchValid?(reason, ctx), check(ctx) }
 //   ctx     = { input, role, caller, isMain, mode, hatch }
 //   finding = check() returns a falsy value (nothing found) or { verdict: 'deny'|'ask'|'info', reason, recover?, subject?, tokenClass? }
 //
@@ -194,8 +194,9 @@ export async function runGuard({ name, rules, budgetMs = DEFAULT_BUDGET_MS }) {
     const hatch = isMain ? parseHatch(command) : null; // only the main thread may use a hatch
     const ctx = { input, role, caller, isMain, mode, hatch };
 
-    const fixedFirst = (f) => (f.rule.judge || f.rule.critical ? 0 : 1);
-    const findings = (await evaluate(rules, ctx, budgetMs)).sort((a, b) => fixedFirst(a) - fixedFirst(b));
+    // fixed denies first, then enforce: true rules, so an ask from a plain rule cannot hide their deny
+    const rank = (f) => (f.rule.judge || f.rule.critical ? 0 : f.rule.enforce ? 1 : 2);
+    const findings = (await evaluate(rules, ctx, budgetMs)).sort((a, b) => rank(a) - rank(b));
 
     const log = (f, verdict, extra = {}) => writeLog({
       time: new Date().toISOString(),
@@ -216,7 +217,8 @@ export async function runGuard({ name, rules, budgetMs = DEFAULT_BUDGET_MS }) {
       fs.writeSync(1, JSON.stringify(out));
     };
 
-    // Precedence: judge or critical deny > retry cap > ceiling > allowlist > hatch > mode (cap and ceiling only in enforce mode).
+    // Precedence: judge or critical deny > retry cap > ceiling > allowlist > hatch > mode (cap and ceiling only for a rule that
+    // acts in enforce mode: any rule while the guard is in enforce mode, or a rule with enforce: true).
     for (const f of findings) {
       if (f.verdict === 'info') { log(f, 'info'); continue; }
       if (f.rule.judge || f.rule.critical) { log(f, 'deny'); answer('deny', f, f.reason); return; }
@@ -225,10 +227,11 @@ export async function runGuard({ name, rules, budgetMs = DEFAULT_BUDGET_MS }) {
       const hatchOk = !entry && hatch && hatch.rule === f.rule.name && (!f.rule.hatchValid || f.rule.hatchValid(hatch.reason, ctx));
       const bypass = entry ? { allowlist: entry.reason } : hatchOk ? { hatch: hatchText(hatch.reason) } : null;
       const key = `${name}|${caller}|${f.rule.name}`; // per guard: two guards may share a rule name
+      const ruleMode = f.rule.enforce ? 'enforce' : mode; // enforce: true makes this rule act as in enforce mode, whatever the guard's mode
 
       let outcome;
       if (f.verdict === 'ask') {
-        outcome = bypass ? 'allow' : mode === 'enforce' ? 'ask' : 'would-ask';
+        outcome = bypass ? 'allow' : ruleMode === 'enforce' ? 'ask' : 'would-ask';
       } else {
         outcome = withState(input.session_id, (state) => {
           const hits = state.hits[key] ?? 0;
@@ -236,9 +239,9 @@ export async function runGuard({ name, rules, budgetMs = DEFAULT_BUDGET_MS }) {
           if (!forced && bypass) return 'allow';
           state.hits[key] = hits + 1;
           state.denies += 1;
-          // the cap and the ceiling brake only guards in enforce mode; log mode records what they would have done
-          if (forced) return mode === 'enforce' ? forced : forced === 'repeat' ? 'would-deny' : 'would-ask';
-          return mode === 'enforce' ? 'deny' : 'would-deny';
+          // the cap and the ceiling brake only a rule that acts in enforce mode (ruleMode); otherwise they log what they would have done
+          if (forced) return ruleMode === 'enforce' ? forced : forced === 'repeat' ? 'would-deny' : 'would-ask';
+          return ruleMode === 'enforce' ? 'deny' : 'would-deny';
         });
       }
 

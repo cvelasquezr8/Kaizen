@@ -356,3 +356,87 @@ test('a forced failure (the crash switch of the guard core) exits 1 with a reaso
   assert.deepEqual([r.status, r.stdout], [1, '']);
   assert.match(r.stderr, /^danger-guard: /);
 });
+
+// Process kills by name or tree: denied in every mode (danger-guard stays in log mode here), for a subagent with no hatch
+// and for the main thread unless it carries a hatch that quotes the owner.
+const KILLS = ['taskkill //IM node.exe', 'taskkill /F /IM node.exe', 'pkill node', 'killall node', 'Stop-Process -Name node', 'taskkill /T /PID 5'];
+const PID_KILLS = [
+  'taskkill //PID 1234 //F', 'taskkill /PID 1234', 'Stop-Process -Id 1234', 'Stop-Process -Id 1234,5678', 'kill 1234', 'kill -9 1234', 'kill -s KILL 1234',
+  'kill -- 1234', 'wmic process where processid=1234 delete',
+];
+const toolOf = (c) => (/^(stop-process|get-|invoke-|\()/i.test(c) ? 'PowerShell' : 'Bash');
+// A kill whose target is not one or more literal PIDs, in the wrappers, pipelines and spellings that reach it.
+// SH_KILLS are read the same by bash and PowerShell; PS_KILLS only make sense to PowerShell.
+const SH_KILLS = [
+  `wmic process where "name='node.exe'" delete`, `wmic process where name='node.exe' call terminate`, `WMIC PROCESS WHERE "NAME='NODE.EXE'" DELETE`, 'wmic process delete',
+  'kill -9 $(pgrep node)', 'kill $(pidof node)', 'kill -9 `pgrep node`', 'pgrep node | xargs kill -9', 'pidof node | xargs -r kill', 'sudo kill 1234',
+  'kill -9 -1', 'kill -- -1234', 'kill -s KILL -- -1234', 'kill 0', 'kill %1', 'kill -9 $PID1', 'kill', 'kill -9',
+  'taskkill /PID 1234 /FI "IMAGENAME eq node.exe"', 'taskkill /PID %X%', 'taskkill /PID $X', 'TASKKILL /IM node.exe', 'taskkill.exe /IM node.exe',
+  'PKILL node', '/usr/bin/killall node', 'pkill -9 -f node',
+];
+const BASH_KILLS = ['nohup -p kill 1234', 'nohup -p kill -9 $(pgrep node)']; // nohup with an option is only a wrapper in bash
+const PS_KILLS = [
+  'Stop-Process -Id (Get-Process node).Id', '(Get-Process node).Kill()', 'Get-Process -Name node | ForEach-Object { $_.Kill() }',
+  `Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Invoke-CimMethod -MethodName Terminate`,
+  `Get-WmiObject Win32_Process -Filter "Name='node.exe'" | Invoke-WmiMethod -Name Terminate`,
+  'Stop-Process -Id $x', 'Stop-Process -Id 12,$x', 'Stop-Process -InputObject $p', 'STOP-PROCESS -NAME node', 'spps -Name node', 'Stop-Process',
+  'Get-Process node | Stop-Process -Force', 'Stop-Process -Id 1234 -Name node',
+];
+const killHatch = (reason) => `# kaizen-allow process-kill: ${reason}\n`;
+
+test('a subagent kill by name or tree is denied in log mode, with or without a hatch line', async () => {
+  for (const c of KILLS) {
+    for (const cmd of [c, killHatch('"si, mata los node"') + c]) {
+      const r = await send(cmd, { mode: 'log', agent: 'worker', tool: toolOf(c) });
+      assert.equal(problem(r, 'deny', 'subagent-process-kill'), '', cmd);
+    }
+  }
+});
+
+test('a main-thread kill by name or tree is denied in log mode; only a hatch that quotes the owner allows it', async () => {
+  for (const c of KILLS) {
+    const tool = toolOf(c);
+    assert.equal(problem(await send(c, { mode: 'log', tool }), 'deny', 'process-kill'), '', c);
+    assert.equal(problem(await send(killHatch('no quotes here') + c, { mode: 'log', tool }), 'deny', 'process-kill'), '', c);
+    const ok = await send(killHatch('"si, mata los node"') + c, { mode: 'log', tool });
+    assert.deepEqual([ok.status, ok.stdout, ok.log.map((l) => [l.rule, l.verdict])], [0, '', [['process-kill', 'allow']]], c);
+  }
+});
+
+test('killing one process by PID stays allowed for the main thread and a subagent', async () => {
+  for (const c of PID_KILLS) {
+    for (const agent of [undefined, 'worker']) {
+      const r = await send(c, { mode: 'log', agent, tool: toolOf(c) });
+      assert.deepEqual([r.status, r.stdout, r.log], [0, '', []], `${agent ?? 'main'}: ${c}`);
+    }
+  }
+});
+
+test('a kill whose target is not a literal PID is denied for the main thread and a subagent in log mode, in every wrapper and spelling', async () => {
+  const forms = (c, ps) => (ps
+    ? [[c, 'PowerShell'], [`powershell -Command ${q(c)}`, 'Bash']]
+    : [[c, 'Bash'], [`bash -c ${q(c)}`, 'Bash'], [`powershell -Command ${q(c)}`, 'Bash']]);
+  const cases = [...SH_KILLS.flatMap((c) => forms(c, false)), ...BASH_KILLS.flatMap((c) => forms(c, false).slice(0, 2)), ...PS_KILLS.flatMap((c) => forms(c, true))];
+  for (const [agent, rule] of [[undefined, 'process-kill'], ['worker', 'subagent-process-kill']]) {
+    const results = await pool(cases, ([cmd, tool]) => send(cmd, { mode: 'log', agent, tool }));
+    const bad = cases.map(([cmd], i) => [cmd, problem(results[i], 'deny', rule)]).filter(([, p]) => p);
+    assert.deepEqual(bad.map(([cmd, p]) => `${agent ?? 'main'}: ${cmd} -> ${p}`), []);
+  }
+});
+
+test('in enforce mode an earlier unknown-command ask does not hide the process-kill deny', async () => {
+  assert.equal(problem(await send('pgrep node | xargs echo; taskkill //IM node.exe'), 'deny', 'process-kill'), '');
+  assert.equal(problem(await send('pgrep node | xargs echo; taskkill //IM node.exe', { agent: 'worker' }), 'deny', 'subagent-process-kill'), '');
+});
+
+test('the kill deny text says the hatch needs the owner words in quotes', async () => {
+  const main = await send('pkill node', { mode: 'log' });
+  assert.match(main.decision.permissionDecisionReason, /# kaizen-allow process-kill: "<owner words>"/);
+  const sub = await send('pkill node', { mode: 'log', agent: 'worker' });
+  assert.match(sub.decision.permissionDecisionReason, /owner words in quotes/);
+});
+
+test('the other rules stay in log mode: a recursive delete is allowed and logged would-deny', async () => {
+  const r = await send('rm -rf build', { mode: 'log' });
+  assert.deepEqual([r.status, r.stdout, r.log.map((l) => [l.rule, l.verdict])], [0, '', [['recursive-delete', 'would-deny']]]);
+});
