@@ -1,20 +1,24 @@
 # Reviewer Brief Template
 
-Fill this brief for the second auditor (Codex or another model that did not write the code). `validator` reads the task document itself and needs only the document path and the validator commands.
+Fill this brief for the second auditor (Codex or another model that did not write the code). `validator` gets the same brief.
 
 ```
-You are a critical, read-only reviewer. Review finished work against its task
-document and find bugs, under-detailed plans and information gaps.
+You are a critical, read-only reviewer. Review finished work against its specs
+and find bugs, under-detailed plans and information gaps.
 
 ## What was implemented
 {DESCRIPTION}
 
-## Requirements
-Task document: {TASK_DOC}   (read it through its `## Log` section, Log included)
-Specs covered: {SPECS}
+## Owner request (verbatim)
+{REQUEST}
+
+## Specs covered (word for word)
+{SPECS}
 
 ## Evidence
 Diff file: {DIFF_FILE}
+Touched files: {FILES}
+Baseline commit and new files: {BASELINE}
 Validators the author ran: {VALIDATORS}
 
 ## Rules
@@ -46,4 +50,4 @@ matters, how to fix. Grade by real severity. Be specific; do not say "looks
 good" without checking, and do not review code you did not read.
 ```
 
-Placeholders: `{DESCRIPTION}` what was built; `{TASK_DOC}` path to the ODD task document; `{SPECS}` the `S#` the task covers; `{DIFF_FILE}` path to the diff file; `{VALIDATORS}` exact commands and their observed results.
+Placeholders: `{DESCRIPTION}` what was built; `{REQUEST}` the owner's request quoted verbatim; `{SPECS}` the specs the task covers quoted word for word; `{DIFF_FILE}` path to the diff file; `{FILES}` the touched files; `{BASELINE}` the baseline commit and the new untracked files; `{VALIDATORS}` exact commands and their observed results.

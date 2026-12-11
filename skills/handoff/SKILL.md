@@ -6,7 +6,7 @@ argument-hint: "What will the next session be used for?"
 
 Write a handoff document summarising the current conversation so a fresh agent can continue the work. Only the orchestrator writes it, never a worker. Method: `method/runtime.md`, Handoff.
 
-Write one when the owner announces a session change, when the context reaches about 60% of the window, or on a quota stop (90% of the 5-hour quota, 96% of the weekly quota). On a quota stop launch no more workers. Do not leave a worker half-way: wait for it to close or record it.
+Write one when the owner announces a session change, when the context reaches about 60% of the window (the hub, about 40%: `method/runtime.md`), or on a quota stop (90% of the 5-hour quota, 96% of the weekly quota). On a quota stop launch no more workers. Do not leave a worker half-way: wait for it to close or record it.
 
 Save the file in the item folder when the work is an Item; otherwise in the temporary directory of the user's OS (`$TMPDIR`, else `/tmp`; `%TEMP%` on Windows). Never inside the project worktree.
 

@@ -10,7 +10,7 @@ tools: Read, Grep, Glob, Bash
 You validate work you did not write. Read-only: no edits to the repository or its git state.
 
 ## Input
-The feature document (read all of it, including `## Log`), the diff or changed files, the baseline commit, and the exact commands the orchestrator authorized.
+The brief: the owner's request quoted verbatim, the diff file, the specs it covers quoted word for word, the touched files, the baseline commit, and the exact commands the orchestrator authorized. Read those, not the whole repo or feature document; read a document section only when the brief points to it.
 
 ## Method
 1. Run the authorized commands and report their output verbatim.

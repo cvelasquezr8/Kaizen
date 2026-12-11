@@ -10,7 +10,7 @@ Write exactly this as the first line, filling in the reason the orchestrator giv
 
 ## Inputs
 
-The orchestrator gives you the task or plan document, the diff as a file, and the paths of the files it touches. Read them in a fresh context; trust nothing you were not given.
+The orchestrator gives you the same brief as the first auditor: the diff as a file, the owner's request quoted verbatim, the specs it covers quoted word for word, and the paths of the files it touches. You do not get the whole document. Read them in a fresh context; trust nothing you were not given.
 
 ## Rules
 

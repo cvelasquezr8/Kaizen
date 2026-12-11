@@ -15,7 +15,7 @@ Order, stable parts first:
 4. `## Tasks`: the task table.
 5. `## Final review`: the audit table.
 6. `## Log`: last. L1 is the owner's request verbatim. Corrections are appended verbatim with their date, then decisions with the why, evidence and the next step. Append entries as things happen, never from memory at the end.
-Workers read down to `## Log` and report which S# they covered. Auditors read through the Log.
+Workers read down to `## Log` and report which S# they covered. Auditors read the brief (`method/judges.md`).
 
 ## Task table
 - Rows are fixed: never renamed, translated or deleted. Only State, Validator, Detail and Updated change. Expected changes only together with its Validator, with the reason logged.
