@@ -1,4 +1,4 @@
-// Kaizen step 5 validator: method docs, templates, ROADMAP, CHANGELOG, usage evidence. Read-only, no deps.
+// Kaizen step 5 validator: method docs, templates, ROADMAP, CHANGELOG (CHANGELOG.md plus the changelog/*.md archives, each under the size cap), usage evidence. Read-only, no deps.
 // Usage: node checks/check-method.mjs [kaizenRoot]   (else KAIZEN_ROOT, else the parent of this folder)
 import fs from 'node:fs';
 import path from 'node:path';
@@ -37,9 +37,12 @@ const FILES = {
   'templates/tasks.md': ['Task table'],
   'templates/audit.md': ['Final review'],
   'ROADMAP.md': ['Stage 1', 'Stage 2', 'Owner words'],
-  'CHANGELOG.md': ['2026-12-04'],
+  'CHANGELOG.md': [],
   'evidence/usage-2026-12-04.md': ['Method', 'Totals', 'Top skills', 'Agents', 'MCP servers', 'Hooks and commands'],
 };
+// Older changelog entries live in changelog/*.md; each file gets the per-file checks, the entry checks read them all.
+const ARCHIVES = fs.existsSync(path.join(ROOT, 'changelog')) ? fs.readdirSync(path.join(ROOT, 'changelog')).filter((x) => x.endsWith('.md')).sort().map((x) => `changelog/${x}`) : [];
+for (const f of ARCHIVES) FILES[f] = [];
 const TABLES = {
   'templates/gaps.md': ['ID', 'Question', 'Why it matters', 'How to close', 'Blocks', 'State'],
   'templates/tasks.md': ['Task', 'State', 'Validator', 'Expected', 'Detail', 'Updated'],
@@ -127,7 +130,7 @@ if (fs.existsSync(corePath)) {
     if (m) coreTrig[m[2]] = m[1];
   }
 }
-const trigFor = (f) => (f.startsWith('templates/') ? coreTrig['templates/'] : coreTrig[f]);
+const trigFor = (f) => (f.startsWith('templates/') ? coreTrig['templates/'] : f.startsWith('changelog/') ? coreTrig['CHANGELOG.md'] : coreTrig[f]);
 
 const WORDS = '(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred)';
 const NUM = `(?:\\d+(?:\\.\\d+)?|${WORDS}(?:[- ]${WORDS})?)`;
@@ -269,12 +272,17 @@ for (const [file, heads] of Object.entries(FILES)) {
   }
 
   if (file === 'CHANGELOG.md') {
-    const missingSteps = [0, 1, 2, 3, 4, 5].filter((n) => !new RegExp(`step\\s*${n}\\b`, 'i').test(text));
+    const parts = [text, ...ARCHIVES.map((a) => fs.readFileSync(path.join(ROOT, a), 'utf8'))];
+    const all = parts.join('\n');
+    // The 2026-12-04 section (up to the next `## ` heading in the same file) must have a non-blank line.
+    const hasBody = (s) => { const l = s.split(/\r?\n/), i = l.indexOf('## 2026-12-04'); if (i < 0) return false; const rest = l.slice(i + 1), e = rest.findIndex((x) => x.startsWith('## ')); return (e < 0 ? rest : rest.slice(0, e)).some((x) => x.trim()); };
+    rec(parts.some(hasBody), file, 'entry 2026-12-04 present (CHANGELOG.md and changelog/*.md)');
+    const missingSteps = [0, 1, 2, 3, 4, 5].filter((n) => !new RegExp(`step\\s*${n}\\b`, 'i').test(all));
     rec(missingSteps.length === 0, file, 'entries for steps 0-5', missingSteps.length ? 'missing step ' + missingSteps.join(',') : '');
-    const w = (text.match(/\bWhat\b/g) || []).length, y = (text.match(/\bWhy\b/g) || []).length;
+    const w = (all.match(/\bWhat\b/g) || []).length, y = (all.match(/\bWhy\b/g) || []).length;
     rec(w >= 6 && y >= 6, file, 'each entry has What and Why', `What=${w} Why=${y}`);
-    rec(!/in progress/i.test(text), file, 'no entry marked in progress');
-    rec(['ecc', 'egm', 'claude-code-setup', 'evidence/usage-2026-12-04.md', 'local work-unit commits'].every((x) => text.includes(x)), file, 'names cleanup plugins, usage evidence and commit policy');
+    rec(!/in progress/i.test(all), file, 'no entry marked in progress');
+    rec(['ecc', 'egm', 'claude-code-setup', 'evidence/usage-2026-12-04.md', 'local work-unit commits'].every((x) => all.includes(x)), file, 'names cleanup plugins, usage evidence and commit policy');
   }
 }
 

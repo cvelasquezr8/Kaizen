@@ -5,7 +5,7 @@ Read-only validators, no dependencies. Run each from the repo root with Node 20+
 |---|---|---|
 | `check-core.mjs` | CORE.md size, headings, required rules, pointer table, CRLF, scope scan, catalog consistency | `CORE OK` |
 | `check-catalog.mjs` | catalog tables match the owner decisions and the machine (skills, plugins, agents, MCP, hooks) | `CATALOG OK` |
-| `check-method.mjs` | method docs, templates, ROADMAP, CHANGELOG, evidence: headings, triggers, phrases, links, scope scan | `METHOD OK` |
+| `check-method.mjs` | method docs, templates, ROADMAP, CHANGELOG (CHANGELOG.md plus changelog/*.md archives, each under the size cap), evidence: headings, triggers, phrases, links, scope scan | `METHOD OK` |
 | `check-skills.mjs` | every skill folder: frontmatter, size, CRLF, scope scan, excluded names, links; a skill with a `vendored:` frontmatter field also needs `license`, `source`, `LICENSE` and `NOTICE.md` (test: `node --test checks/check-skills.test.mjs`) | `SKILLS OK` |
 | `check-hooks.mjs` | every hook folder under `hooks/`: a guard has a test, `onFailure: "block"` in the snippet and a forced-failure test case; any other hook has a `// class: advisory - <reason>` header line (test: `node --test checks/check-hooks.test.mjs`) | `HOOKS OK` |
 
