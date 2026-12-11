@@ -112,10 +112,26 @@ const stored = (write: Promise<unknown>) =>
     () => false,
   )
 
+// Opened over the whole window, like an expanded table: Escape closes it.
 const open = ($: EngineInterface, current: ItemTasksView | null) =>
   $.ui
-    .open({ id: PANE, title: current === null ? 'Item tasks' : `${current.item.id} tasks` })
+    .open({
+      id: PANE,
+      title: current === null ? 'Item tasks' : `${current.item.id} tasks`,
+      placement: 'full',
+      closeOnEscape: true,
+    })
     .catch(() => undefined)
+
+// Cells come from the parsed table, so a pipe in them is still escaped and they hold no line break.
+const markdownTable = (rows: ItemTasksRow[]) =>
+  [
+    '| State | Task | Note |',
+    '|---|---|---|',
+    ...groupRows(rows).flatMap(group =>
+      group.rows.map(row => `| ${group.title} | ${row.task} | ${row.note} |`),
+    ),
+  ].join('\n')
 
 // Held beside the hooks: a helper that takes $ must be declared at the top of the file.
 let startTitle: string | undefined
@@ -359,7 +375,6 @@ export const register: Register = (on, options) => {
 
     const { Box, Button, Text } = $.ui.resolve(e)
     const [head, ...rest] = summaryParts(current?.status ?? null, current?.item.id)
-    const active = current?.status?.find(row => row.state === 'in progress')
     const { usd, expiresAt } = await read($, usage)
     const run = await read($, tests)
     const left = expiresAt === null ? 0 : expiresAt - (await read($, clockNow))
@@ -373,11 +388,6 @@ export const register: Register = (on, options) => {
               <Text color={part.isWarning ? 'warning' : undefined}>{` · ${part.text}`}</Text>
             ))}
           </Box>
-          {active && (
-            <Box flexShrink={1}>
-              <Text wrap="truncate-end">{`· ${active.task}`}</Text>
-            </Box>
-          )}
           <Button key="table" label="Table" onPress={() => open($, current)} />
           {usd === null ? null : <Text dimColor>{`· $${usd.toFixed(2)}`}</Text>}
           {run === null ? null : run.failed === 0 ? (
@@ -399,7 +409,7 @@ export const register: Register = (on, options) => {
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const current = await read($, view)
     const isRootSet = await read($, hasRoot)
-    const { Box, Text } = $.ui.resolve(e)
+    const { Box, Markdown, Text } = $.ui.resolve(e)
 
     if (current === null) {
       return (
@@ -420,7 +430,11 @@ export const register: Register = (on, options) => {
             </Text>
           ))}
         </Box>
-        {groupRows(rows).map(group => (
+        {e.props.placement === 'full' ? (
+          <Box marginTop={1}>
+            <Markdown text={markdownTable(rows)} />
+          </Box>
+        ) : groupRows(rows).map(group => (
           <Box flexDirection="column" marginTop={1}>
             <Text weight="semibold">{`${group.title} (${group.rows.length})`}</Text>
             {group.rows.map(row => (

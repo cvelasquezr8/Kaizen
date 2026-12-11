@@ -86,6 +86,7 @@ const world = (on: On, setup: Setup = {}) => {
     registered: [] as string[],
     listed: [] as string[],
     toasts: [] as string[],
+    seats: [] as string[],
   }
   const clock = mock.clock(on, { now: NOW })
   // Holds the next read of the main table until the test lets it go.
@@ -151,6 +152,7 @@ const world = (on: On, setup: Setup = {}) => {
   })
   on('ui.open', (_, e) => {
     calls.opened.push(`${e.id}|${e.title}`)
+    calls.seats.push(`${e.placement}|${e.closeOnEscape}`)
     return { value: { isPlaced: true } }
   })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
@@ -169,7 +171,7 @@ const COMMAND = {
 
 const TYPED = { wait: false, origin: { kind: 'composer' } } as const
 
-test('the band shows counts, percent and the first in-progress task', async ($, on) => {
+test('the band shows counts and percent, not the current task', async ($, on) => {
   world(on, { title: '101 - Sample Item (Phase A)' })
   await $.session.start(START)
 
@@ -182,7 +184,7 @@ test('the band shows counts, percent and the first in-progress task', async ($, 
     expect(question?.props.color).toBe('warning')
     const blocked = await ui.find({ type: 'Text', text: /1 blocked/ })
     expect(blocked?.props.color).toBe('warning')
-    expect((await ui.find({ type: 'Text', text: /B parser/ }))?.text).toContain('B parser')
+    expect(await ui.find({ type: 'Text', text: /B parser/ })).toBeUndefined()
     expect((await ui.find({ type: 'Button' }))?.props.label).toBe('Table')
     await ui.unmount()
   }
@@ -196,6 +198,7 @@ test('the Table button opens the pane', async ($, on) => {
   await ui.press({ key: 'table' })
 
   expect(calls.opened).toEqual(['item-tasks|101 tasks'])
+  expect(calls.seats).toEqual(['full|true'])
   await ui.unmount()
 })
 
@@ -382,6 +385,42 @@ test('the pane lists the groups in order with their counts', async ($, on) => {
     expect(await ui.find({ type: 'Text', text: /Final review/ })).toBeUndefined()
     await ui.unmount()
   }
+})
+
+test('the full seat draws each table as markdown, grouped in order', async ($, on) => {
+  world(on, { title: '101 - x', files: { [`${DIR}/AUDIT.md`]: AUDIT } })
+  await $.session.start(START)
+
+  const ui = await $.ui.mount({ ...PANE, props: { ...PANE.props, placement: 'full' }, surface: 'desktop' })
+  const tables = (await ui.findAll({ type: 'Markdown' })).map(t => t.text)
+
+  expect(tables).toHaveLength(2)
+  expect(tables[0].split('\n')).toEqual([
+    '| State | Task | Note |',
+    '|---|---|---|',
+    '| In progress | B parser | half way |',
+    '| Question | C ask |  |',
+    '| Blocked | D live | paused |',
+    '| Pending | E next |  |',
+    '| Done | A backup |  |',
+    '| Dropped | F old | replaced |',
+  ])
+  expect(tables[1]).toContain('| Pending | Publish |  |')
+  expect((await ui.find({ type: 'Text', text: /Final review \(AUDIT\.md\)/ }))?.text).toBe('Final review (AUDIT.md)')
+  await ui.unmount()
+})
+
+test('the full seat keeps an escaped pipe inside its cell', async ($, on) => {
+  world(on, {
+    title: '101 - x',
+    files: { [`${DIR}/STATUS.md`]: '| Task | State |\n|---|---|\n| A \\| B | pending (x \\| y) |\n' },
+  })
+  await $.session.start(START)
+
+  const ui = await $.ui.mount({ ...PANE, props: { ...PANE.props, placement: 'full' }, surface: 'desktop' })
+
+  expect((await ui.find({ type: 'Markdown' }))?.text).toContain('| Pending | A \\| B | x \\| y |')
+  await ui.unmount()
 })
 
 test('the pane adds the final review only when AUDIT.md exists', async ($, on) => {

@@ -6,11 +6,11 @@ Shows how far the work item of the current chat is, from its `STATUS.md` task ta
 
 One row above the message box, centered, on every surface (it hides while a survey holds the band). It replaces the `ponytail` and prompt cache rows of the band; no other row is hidden, and this one comes first.
 
-- The task meter: `101 · 18/25 done · 72% ████████░░░ · 2 in progress · 1 question · 1 blocked`. Dropped tasks are left out of the total. With no item or no items root it reads `0/0`. The first in-progress task follows, clipped to fit, then a `Table` button that opens the pane.
+- The task meter: `101 · 18/25 done · 72% ████████░░░ · 2 in progress · 1 question · 1 blocked`. Dropped tasks are left out of the total. With no item or no items root it reads `0/0`. Then a `Table` button that opens the pane.
 - The session cost, `· $1.23`, left out when the engine has none.
 - The last test run, `· ✓ 53 tests` in green or `· ✗ 2 failed` in red. It is read from the output of the last `Bash` or `PowerShell` call whose command looks like a test run (it holds `test`, `spec`, `jest`, `vitest`, `pytest`, `mocha` or `playwright`) and that printed totals (`# pass 13`, `53 pass`, `13 passed`, `2 failed`, `5 passing`); runs by subagents count too. It is left out before the first run.
 - The prompt cache countdown, `· 4:12` (or `1:02:05` over an hour) in green while the cache is warm; nothing when it is cold. It redraws once a second only while warm.
-- The pane lists the table word for word, grouped by state (In progress, Question, Blocked, Pending, Other, Done, Dropped), and, when the item folder has an `AUDIT.md`, a second "Final review" section built the same way.
+- The pane lists the table word for word, grouped by state (In progress, Question, Blocked, Pending, Other, Done, Dropped), and, when the item folder has an `AUDIT.md`, a second "Final review" section built the same way. The `Table` button and `/item-tasks` open it over the whole window (on the desktop app, the expanded view), where each section is a markdown table (State, Task, Note); Escape closes it. In any other seat it is the grouped list.
 
 ## What it reads
 
