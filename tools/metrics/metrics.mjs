@@ -2,8 +2,17 @@
 // Factory metrics CLI. One command per task; this file only dispatches.
 import { fileURLToPath } from 'node:url';
 import { readSession, formatText, isOvercount } from './session.mjs';
+import { main as record } from './ledger.mjs';
+import { buildReport } from './report.mjs';
 
-const USAGE = 'usage: node metrics.mjs session <session-id|file.jsonl> [--claude-home <dir>] [--json] [--check-cost]';
+const USAGE = [
+  'usage: node metrics.mjs session <session-id|file.jsonl> [--claude-home <dir>] [--json] [--check-cost]',
+  '       node metrics.mjs record <item-dir> <kind> key=value ...',
+  '       node metrics.mjs report <item-dir> [--close] [--judge-item <name>] [--claude-home <dir>] [--out <file>]',
+].join('\n');
+
+// A value option takes the next argument unless it is missing or itself an option (undefined = usage error).
+const optValue = (v) => (v === undefined || v.startsWith('--') ? undefined : v);
 
 async function session(args) {
   let claudeHome;
@@ -11,7 +20,7 @@ async function session(args) {
   let check = false;
   let target;
   for (let i = 0; i < args.length; i++) {
-    if (args[i] === '--claude-home') claudeHome = args[++i];
+    if (args[i] === '--claude-home') claudeHome = optValue(args[++i]);
     else if (args[i] === '--json') json = true;
     else if (args[i] === '--check-cost') check = true;
     else if (args[i].startsWith('--') || target) { console.error(USAGE); return 1; }
@@ -24,9 +33,29 @@ async function session(args) {
   return check && s.costCheck.some(isOvercount) ? 1 : 0;
 }
 
+async function report(args) {
+  const opts = {};
+  let dir;
+  const value = { '--judge-item': 'judgeItem', '--claude-home': 'claudeHome', '--out': 'out' };
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--close') opts.close = true;
+    else if (Object.hasOwn(value, args[i])) {
+      const key = value[args[i]];
+      opts[key] = optValue(args[++i]);
+      if (opts[key] === undefined) { console.error(USAGE); return 1; }
+    }
+    else if (args[i].startsWith('--') || dir) { console.error(USAGE); return 1; }
+    else dir = args[i];
+  }
+  if (!dir) { console.error(USAGE); return 1; }
+  try { console.log(`wrote ${(await buildReport(dir, opts)).file}`); return 0; } catch (e) { console.error(e.message); return 1; }
+}
+
 export async function main(argv) {
   switch (argv[0]) {
     case 'session': return session(argv.slice(1));
+    case 'record': return record(argv.slice(1));
+    case 'report': return report(argv.slice(1));
     default: console.error(USAGE); return 1;
   }
 }

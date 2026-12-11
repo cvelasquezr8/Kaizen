@@ -1,0 +1,39 @@
+# Metrics report: <item folder name>
+Read when: Closing an item, reading the numbers to decide what to keep or drop
+Written by `node tools/metrics/metrics.mjs report <item-dir> --close` to `<item-dir>/METRICS-REPORT.md`; never typed by hand. After the title: generated time, prices source and date from `tools/metrics/config.json`, sessions count.
+
+## Totals
+Responses and the five token fields (input, output, cache read, cache write 5m, cache write 1h), then one line: `Total cost: $X.XX (Claude Code reported $Y.YY, unattributed $Z.ZZ)`, optionally followed by ` after its last snapshot: $A.AA` and ` no cost-state: <n> session(s), $C.CC`. When a model has no price, a line `Unpriced models (cost n/a): <models>` follows.
+
+## Per session
+Tokens, cost and the cost Claude Code reported, one row per session listed in the ledger.
+
+## Per role
+Agents, tokens, cost and share of total cost per agent role.
+
+## Per task and round
+Same columns per task and review round. Tasks come from the `[<task>/r<n>]` tag in the agent description or from a ledger `tag` row; the rest is `untagged`.
+
+## Codex
+Tokens, model and account per task and round from the ledger. Cost is `n/a` (OpenAI account).
+
+## Quality per task
+Confirmed findings, rounds, escaped defects, the 0-100 score, RED, GREEN, tests added and the hidden judge result (`hidden until close` unless generated with `--close`).
+
+## First-pass yield
+Tasks with 0 confirmed findings in round 1 / tasks audited in round 1.
+
+## Where tokens went
+Top 5 roles and top 5 tasks by cost share.
+
+## Which steps paid off
+Per auditor: audit rows, confirmed findings found, Claude cost of its agents, cost per confirmed finding. Then per review round: agents, cost, confirmed.
+
+## Score formula
+The weights read from `config.json`.
+
+## Missing sessions
+Only when a ledger session cannot be found.
+
+## Ledger problems
+Only when a ledger line is bad: its line number and the reason.

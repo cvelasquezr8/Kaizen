@@ -1,0 +1,182 @@
+// Item metrics report: reads the item ledger and every session it lists, writes <item>/METRICS-REPORT.md.
+// Section order and names follow templates/metrics-report.md. Usage: node metrics.mjs report <itemDir> [--close].
+import fs from 'node:fs';
+import path from 'node:path';
+import { readSession, loadConfig } from './session.mjs';
+import { readLedger } from './ledger.mjs';
+import { taskScores, firstPassYield } from './score.mjs';
+import { home as defaultJudgeHome } from '../judge/judge.mjs';
+
+const TOKENS = ['input', 'output', 'cache_read', 'cache_write_5m', 'cache_write_1h'];
+const JUDGE_NAME = /^[A-Za-z0-9][A-Za-z0-9._ -]*$/;
+const num = (n) => n.toLocaleString('en-US');
+const money = (n) => (n === null ? 'n/a' : `$${n.toFixed(2)}`.replace('$-0.00', '$0.00'));
+const pct = (n) => `${n.toFixed(1)}%`;
+const natural = (a, b) => a.localeCompare(b, 'en', { numeric: true });
+// Cells come from ledger and log text: a pipe must not split a column.
+const cell = (v) => String(v).replace(/\|/g, '\\|');
+const table = (head, rows) => [head, head.map(() => '---'), ...rows].map((r) => `| ${r.map(cell).join(' | ')} |`).join('\n');
+
+// Sum of agent-like entries; cost is null when any part is unpriced.
+function sum(items) {
+  const s = { agents: items.length, responses: 0, tokens: Object.fromEntries(TOKENS.map((f) => [f, 0])), cost: 0 };
+  for (const i of items) {
+    s.responses += i.responses;
+    for (const f of TOKENS) s.tokens[f] += i.tokens[f];
+    s.cost = s.cost === null || i.cost === null ? null : s.cost + i.cost;
+  }
+  return s;
+}
+const share = (cost, total) => (cost === null || total === null || total === 0 ? 'n/a' : pct((cost / total) * 100));
+const tokenCells = (s) => [s.responses, ...TOKENS.map((f) => num(s.tokens[f]))];
+const allTokens = (s) => TOKENS.reduce((n, f) => n + s.tokens[f], 0);
+
+// Groups agents by a string key and returns [key, sum] sorted by the key list's own order.
+function groupBy(agents, keyOf, compare) {
+  const g = new Map();
+  for (const a of agents) g.set(keyOf(a), [...(g.get(keyOf(a)) ?? []), a]);
+  return [...g].sort(([a], [b]) => compare(a, b)).map(([k, v]) => [k, sum(v)]);
+}
+
+// [line number, parsed row] of every readable ledger line; readLedger drops the line numbers of valid rows.
+function ledgerLines(itemDir) {
+  let raw;
+  try { raw = fs.readFileSync(path.join(itemDir, 'metrics', 'ledger.jsonl'), 'utf8'); } catch { return []; }
+  return raw.replace(/^\uFEFF/, '').split(/\r?\n/).flatMap((l, i) => { try { return [[i + 1, JSON.parse(l)]]; } catch { return []; } });
+}
+
+// Last value per task from the judge score table; only called at item close.
+function readJudge(judgeHome, name) {
+  if (!JUDGE_NAME.test(name) || name.includes('..')) throw new Error(`invalid judge item name: ${name}`);
+  let text;
+  try { text = fs.readFileSync(path.join(judgeHome, 'scores', `${name}.md`), 'utf8'); } catch { return null; }
+  const scores = new Map();
+  for (const line of text.split(/\r?\n/)) {
+    const c = line.split('|').map((x) => x.trim());
+    if (line.startsWith('|') && c.length === 6 && !Number.isNaN(Date.parse(c[1]))) scores.set(c[2], c[4]);
+  }
+  return scores;
+}
+
+export async function buildReport(itemDir, { close = false, judgeItem, claudeHome, configPath, judgeHome, out } = {}) {
+  if (!fs.statSync(itemDir, { throwIfNoEntry: false })?.isDirectory()) throw new Error(`item folder not found: ${itemDir}`);
+  const config = loadConfig(configPath);
+  const itemName = path.basename(path.resolve(itemDir));
+  const { rows, errors } = readLedger(itemDir);
+
+  // A later tag row for the same agent wins, as in the session reader's overrides.
+  const overrides = Object.fromEntries(rows.filter((r) => r.kind === 'tag').map((r) => [r.agent, { task: r.task, round: r.round }]));
+  const ids = [...new Set(rows.filter((r) => r.kind === 'session').map((r) => r.id))];
+  const sessions = [];
+  const missing = [];
+  for (const id of ids) {
+    try { sessions.push(await readSession(id, { claudeHome, configPath, overrides })); } catch (e) { missing.push({ id, message: e.message }); }
+  }
+
+  const agents = sessions.flatMap((s) => s.agents);
+  const total = sum(agents);
+  // Claude Code's figure only covers sessions with a cost-state; the others are listed apart, never netted against it.
+  const withState = sessions.filter((s) => s.costState);
+  const afterOf = (s) => s.costCheck.reduce((n, c) => n + c.after_cost_state, 0);
+  const after = sessions.reduce((n, s) => n + afterOf(s), 0);
+  const reported = withState.length ? withState.reduce((n, s) => n + s.costState.totalCostUSD, 0) : null;
+  const unattributed = withState.length === 0 || withState.some((s) => s.total.cost === null) ? null
+    : withState.reduce((n, s) => n + s.costState.totalCostUSD - (s.total.cost - afterOf(s)), 0);
+  const noState = sessions.filter((s) => !s.costState);
+  const noStateCost = noState.some((s) => s.total.cost === null) ? null : noState.reduce((n, s) => n + s.total.cost, 0);
+  const unpriced = [...new Set(sessions.flatMap((s) => s.unpriced.map((u) => u.model)))];
+  const roles = groupBy(agents, (a) => a.role, natural);
+  const tasks = groupBy(agents, (a) => a.task, natural);
+  
+  const scores = taskScores(rows, config.score);
+  const judge = close ? readJudge(judgeHome ?? defaultJudgeHome(), judgeItem ?? itemName) : null;
+  const judgeCell = (task) => (!close ? 'hidden until close' : judge?.get(task) ?? 'no scores');
+  const yieldValue = firstPassYield(rows);
+  const top = (groups, name) => table([name, 'Tokens', 'Cost', 'Share'],
+    [...groups].sort(([, a], [, b]) => (b.cost ?? -1) - (a.cost ?? -1)).slice(0, 5).map(([k, s]) => [k, num(allTokens(s)), money(s.cost), share(s.cost, total.cost)]));
+
+  const auditRows = rows.filter((r) => r.kind === 'audit');
+  const auditors = [...new Set(auditRows.map((r) => r.auditor))].map((a) => {
+    const mine = auditRows.filter((r) => r.auditor === a);
+    const known = mine.filter((r) => r.found_confirmed !== undefined);
+    const found = known.reduce((n, r) => n + r.found_confirmed, 0);
+    const unknown = mine.length - known.length;
+    const role = Object.hasOwn(config.auditor_roles ?? {}, a) ? config.auditor_roles[a] : null;
+    const cost = roles.find(([r]) => r === role)?.[1].cost ?? null;
+    const foundCell = known.length === 0 ? 'n/a' : `${found}${unknown ? ` (${unknown} unknown)` : ''}`;
+    return [a, mine.length, foundCell, money(cost), cost === null || unknown || !found ? 'n/a' : money(cost / found)];
+  });
+  const knownAuditors = Object.keys(config.auditor_roles ?? {});
+  const unknownAuditors = ledgerLines(itemDir).filter(([, r]) => r.kind === 'audit' && !knownAuditors.includes(r.auditor))
+    .map(([line, r]) => `unknown auditor "${r.auditor}" on line ${line}`);
+  const roundNumbers = [...new Set([...agents.map((a) => a.round), ...auditRows.map((r) => r.round)].filter((n) => n !== null))].sort((a, b) => a - b);
+  const perRound = roundNumbers.map((n) => {
+    const s = sum(agents.filter((a) => a.round === n));
+    // Confirmed per round reuses the score rule on that round's audit rows only.
+    const confirmed = taskScores(auditRows.filter((r) => r.round === n), config.score).reduce((x, t) => x + t.confirmed, 0);
+    return [n, s.agents, money(s.cost), confirmed];
+  });
+
+  const w = config.score;
+  const md = [
+    `# Metrics report: ${itemName}`,
+    `Generated: ${new Date().toISOString()}`,
+    `Prices: ${config.prices_source}`,
+    `Sessions: ${ids.length}`,
+    '',
+    '## Totals',
+    table(['Responses', 'Input', 'Output', 'Cache read', 'Cache write 5m', 'Cache write 1h'], [tokenCells(total)]),
+    '',
+    `Total cost: ${money(total.cost)} (Claude Code reported ${money(reported)}, unattributed ${money(unattributed)})${after > 0 ? ` after its last snapshot: ${money(after)}` : ''}${noState.length ? ` no cost-state: ${noState.length} session(s), ${money(noStateCost)}` : ''}`,
+    ...(unpriced.length ? ['', `Unpriced models (cost n/a): ${unpriced.join(', ')}`] : []),
+    '',
+    '## Per session',
+    table(['Session', 'Responses', 'Input', 'Output', 'Cache read', 'Cache write 5m', 'Cache write 1h', 'Cost', 'Claude Code reported'],
+      sessions.map((s) => [s.session, ...tokenCells(s.total), money(s.total.cost), money(s.costState?.totalCostUSD ?? null)])),
+    '',
+    '## Per role',
+    table(['Role', 'Agents', 'Responses', 'Input', 'Output', 'Cache read', 'Cache write 5m', 'Cache write 1h', 'Cost', 'Share'],
+      roles.map(([r, s]) => [r, s.agents, ...tokenCells(s), money(s.cost), share(s.cost, total.cost)])),
+    '',
+    '## Per task and round',
+    table(['Task', 'Round', 'Agents', 'Responses', 'Input', 'Output', 'Cache read', 'Cache write 5m', 'Cache write 1h', 'Cost', 'Share'],
+      groupBy(agents, (a) => `${a.task}\n${a.round ?? '-'}`, (a, b) => natural(a, b)).map(([k, s]) => {
+        const [task, round] = k.split('\n');
+        return [task, round, s.agents, ...tokenCells(s), money(s.cost), share(s.cost, total.cost)];
+      })),
+    '',
+    '## Codex',
+    table(['Task', 'Round', 'Tokens', 'Model', 'Account', 'Cost'],
+      rows.filter((r) => r.kind === 'codex').map((r) => [r.task, r.round, num(r.tokens), r.model ?? 'n/a', r.account ?? 'n/a', 'n/a'])),
+    '',
+    '## Quality per task',
+    table(['Task', 'Confirmed', 'Rounds', 'Escaped', 'Score', 'RED', 'GREEN', 'Tests added', 'Judge'],
+      scores.map((s) => [s.task, s.confirmed, s.rounds, s.escaped, s.score, s.red ?? 'n/a', s.green ?? 'n/a', s.tests_added ?? 'n/a', judgeCell(s.task)])),
+    ...(close && judge === null ? ['', 'judge: no scores'] : []),
+    '',
+    '## First-pass yield',
+    'Tasks with 0 confirmed findings in round 1 / tasks audited in round 1.',
+    '',
+    `First-pass yield: ${yieldValue === null ? 'n/a' : pct(yieldValue * 100)}`,
+    '',
+    '## Where tokens went',
+    top(roles, 'Role'),
+    '',
+    top(tasks, 'Task'),
+    '',
+    '## Which steps paid off',
+    table(['Auditor', 'Audit rows', 'Confirmed found', 'Claude cost', 'Cost per confirmed'], auditors),
+    '',
+    table(['Round', 'Agents', 'Cost', 'Confirmed'], perRound),
+    '',
+    '## Score formula',
+    `Score = ${w.start} - ${w.per_confirmed} x confirmed - ${w.per_extra_round} x (rounds - 1) - ${w.per_escaped} x escaped, never below ${w.floor}. Weights come from config.json.`,
+    ...(missing.length ? ['', '## Missing sessions', ...missing.map((m) => `- ${m.id}: ${m.message}`)] : []),
+    ...(errors.length || unknownAuditors.length ? ['', '## Ledger problems', ...errors.map((e) => `- line ${e.line}: ${e.message}`), ...unknownAuditors.map((m) => `- ${m}`)] : []),
+    '',
+  ].join('\n');
+
+  const file = out ?? path.join(itemDir, 'METRICS-REPORT.md');
+  fs.writeFileSync(file, md);
+  return { markdown: md, file };
+}

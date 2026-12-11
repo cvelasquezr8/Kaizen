@@ -375,3 +375,13 @@ test('check-cost prints the full text report and keeps the exit rule', (t) => {
   assert.match(r.stdout, /^By model$/m);
   assert.match(r.stdout, /^cost-check: /m);
 });
+
+test('V4 session: a value option with no value or followed by an option is a usage error', (t) => {
+  const { home, id } = makeSession(t, [asst('m1', OPUS, { input: 1 })]);
+  for (const args of [[id, '--claude-home', '--json'], [id, '--claude-home'], [id, '--claude-home', '--check-cost']]) {
+    const r = cli('session', ...args);
+    assert.equal(r.status, 1, args.join(' '));
+    assert.match(r.stderr, /^usage:/, args.join(' '));
+  }
+  assert.equal(cli('session', id, '--claude-home', home).status, 0);
+});

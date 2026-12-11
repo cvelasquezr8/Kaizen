@@ -28,7 +28,7 @@ test('session row is appended with kind, ISO time and id; the folder is created 
   assert.equal(row.kind, 'session');
   assert.equal(row.id, 'sess-1');
   assert.equal(row.note, 'main thread');
-  assert.match(row.time, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z$/);
+  assert.match(row.time, /^\d{4}-\d\d-\d\dT\d\d[:]\d\d[:]\d\d(\.\d+)?Z$/);
   assert.deepEqual(lines(item), [row]);
 });
 
