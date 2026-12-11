@@ -9,3 +9,5 @@ Older entries: `changelog/2026-12-04.md` (2026-12-04), `changelog/2026-12-05.md`
 
 ## 2026-12-11
 - **metrics:** `tools/metrics` rolls session tokens and cost up per role, task and review round, keeps an item ledger, and writes `METRICS-REPORT.md` at item close (`--close` also shows the hidden score). **Why:** the owner wanted every session, task and review measured so the weak spots of the factory show.
+- **publish-guard:** a new guard in enforce mode denies git push (also subtree push and an inline push alias), force push, gh pr create and merge, gh release create, gh repo create --push and gh repo sync; the main thread passes only with a first-line hatch that quotes the owner, and a force push needs the owner to say force. The guard core now counts retries per guard and treats any agent id as a subagent. **Why:** the owner decides what is published: "Solo yo decido qué se sube, qué no se sube, qué se crea PR".
+- **changelog archive:** entries older than 2026-12-10 moved to `changelog/`; check-method applies the size cap per file. **Why:** the owner chose to archive instead of raising the cap.
