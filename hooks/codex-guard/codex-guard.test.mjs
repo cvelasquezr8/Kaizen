@@ -87,6 +87,29 @@ test('[D] a command the parser cannot read is denied when it mentions codex, and
   allowed([`env -- node ${D}/k/tools/codex-audit/codex-audit.mjs -s read-only x`, 'sudo ls /root', 'ssh host uptime', 'sudo codex-audit-tool x']);
 });
 
+test('[D2] whenever the parser cannot read part of the command the whole text is checked: auditor=codex, --auditor=codex and codex-audit are not codex', () => {
+  allowed(['sudo ls; echo auditor=codex', 'timeout 60 node tools/metrics/metrics.mjs --auditor=codex', 'xargs echo auditor=codex', 'sudo codex-audit x', 'timeout 5 node m.mjs --auditor=codex']);
+  denied(['sudo codex exec x', 'env -- codex exec x', 'xargs codex', 'ssh host codex exec x', 'nohup -x codex', 'sudo npx -y @openai/codex exec x', 'sudo codex@1.2 exec x']);
+});
+
+test('[D3] fail closed wins: a codex mention in text next to a command the parser cannot read is denied (known false deny)', () => {
+  denied(['sudo ls; git commit -m "fix codex exec flags"', 'ssh host "echo codex"']);
+});
+
+test('[D4] the text check also covers a parse that gave up without marking a command (nesting past the depth limit, an undecodable -EncodedCommand)', () => {
+  const nest = (inner, levels = 6) => { let c = inner; for (let i = 0; i < levels; i++) c = 'bash -c ' + JSON.stringify(c); return c; };
+  denied([nest('codex exec x'), nest('echo hi; codex exec x'), nest('sudo /tools/codex.exe exec x'), 'sudo ls; ' + nest('codex exec x'), 'timeout 60 make; ' + nest('codex exec x', 5)]);
+  allowed([nest('echo auditor=codex'), nest('node codex-audit.mjs x'), nest('echo hi')]);
+  denied(['powershell -EncodedCommand zz codex'], { tool: 'PowerShell' });
+  allowed(['powershell -EncodedCommand zz auditor=codex', 'powershell -EncodedCommand zz codex-audit'], { tool: 'PowerShell' });
+});
+
+test('[D5] codex built or reached through a substitution, a variable, a pipe or a nested unreadable wrapper is denied', () => {
+  denied(['$(which codex) exec x', 'X=codex; $X exec x', 'export X=codex; sudo $X exec', '"$(command -v codex)" exec x', '`which codex` exec x', 'sudo sh -c "codex; echo ok"', 'ssh host "cd repo;codex exec x"',
+    "sudo bash -c 'x=1;codex exec y'", 'echo codex | xargs -I{} {} exec x']);
+  denied(['Start-Process notepad; powershell -EncodedCommand zz codex', 'iex "&codex exec x"', "iex \"& 'codex' exec x\""], { tool: 'PowerShell' });
+});
+
 test('[E][H] --help and --version anywhere before -- allow the call; -- makes what follows a prompt', () => {
   allowed(['codex exec --help', 'codex review --help', 'codex exec -h', 'codex resume --version', 'codex -m x exec -V']);
   denied(['codex -- --help', 'codex -- login', 'codex --', 'codex exec x -- --help', 'codex -c k=v -- mcp']);

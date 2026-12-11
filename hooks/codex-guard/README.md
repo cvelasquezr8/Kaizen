@@ -10,7 +10,7 @@ One rule, `codex-direct`, `critical`: it denies in every mode, with no hatch and
 | `codex exec`, `e`, `review`, `resume`, `fork`, with any global options before it (`-m x -c k=v -s ...`) | `codex --version`, `-V`, `-h`, `--help`, also after a subcommand (`codex exec --help`) |
 | the same behind `env`, `VAR=x`, `bash -c`, `$( )`, `powershell -Command`, a full path, `.exe` or `.ps1` | management commands: `login`, `logout`, `mcp`, `plugin`, `sandbox`, `features`, `cloud`, `help` and the rest of the list in the script |
 | the same through a package runner (`npx`, `pnpx`, `bunx`, `pnpm dlx`, `yarn dlx` with `codex`, `@openai/codex`, `codex@<version>`) or `node <codex.js, codex.mjs, codex or a file under @openai/codex/>` | text that only mentions codex (`echo codex exec`, `grep "codex exec"`, a commit message) |
-| a command the parser cannot read (`env --`, `sudo`, `ssh`, `xargs`) whose text names `codex` (fail closed; `codex-audit` does not count) | `npx @openai/codex login`, `node codex.js --version` |
+| a line with a command the parser cannot read (`env --`, `sudo`, `ssh`, `xargs`), when its whole text has `codex` as a word of its own (also `codex.exe`, `@openai/codex`, `codex@<version>`) (fail closed; `auditor=codex` as an argument, `--auditor=codex` and `codex-audit` do not count) | `npx @openai/codex login`, `node codex.js --version` |
 | anything after `--` (`codex -- --help` is a prompt), and any subcommand not in the management list | |
 
 ## Behavior notes
@@ -21,7 +21,8 @@ One rule, `codex-direct`, `critical`: it denies in every mode, with no hatch and
 ## Known limits
 - `codex cloud ...` is allowed because it runs remotely, not through the local sandbox.
 - shortcut: in PowerShell a quoted bare word (`'codex' exec x`, without `&`) is denied like the call it would be in bash, because the parser does not say whether the command word was quoted; upgrade when it does.
-- A command the parser cannot read is denied only when its text names `codex`; a command built at run time that never spells the word is not seen.
+- Whenever the parser cannot read part of the command (`env --`, `sudo`, `ssh`, `timeout`, `xargs`, nesting past its depth limit, an undecodable `-EncodedCommand`, a command name built at run time), the whole raw text is checked, and `codex` counts only as a word of its own (after the start, a space, a quote, a backtick, `/`, `\` or `;|&(`; before the end, a space, a quote, a backtick, `;|&)`, an extension `.exe`, `.cmd`, `.bat`, `.ps1`, `.js`, `.mjs`, or `@<version>`). `-codex` and `codex-audit` do not count, and `=codex` counts only as a shell assignment at command position (`X=codex; $X exec x`, `export X=codex; ...`), so `sudo ls; echo auditor=codex` and `xargs echo auditor=codex` pass.
+- Known false deny: a `codex` mention in text (a quoted message, a grep pattern, a path) on a line that also has a command the parser cannot read (`sudo ls; git commit -m "fix codex exec flags"`). Fail closed wins; run the two commands apart. The same goes for an assignment of the word at command position (`FOO=codex; ls`, `echo hi; A=codex`). A command built at run time that never spells the word, is not seen.
 
 ## Test
 `node --test hooks/codex-guard/codex-guard.test.mjs`. It spawns the guard with a temporary `KAIZEN_GUARD_HOME` and no `guards.json` (log mode), so a deny there proves the rule is critical. It covers the deny and allow corpora, one test per rule variant, the hatch, and the forced-failure case.

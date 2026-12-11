@@ -22,7 +22,9 @@ const RUNNERS = new Set(['npx', 'pnpx', 'bunx']);
 const RUNNER_VALUE_OPTS = new Set(['-p', '--package', '-c', '--call']);
 const CODEX_PACKAGE = /^(@openai\/)?codex(@[^\s]*)?$/;
 const CODEX_SCRIPT = /^codex(\.m?js)?$/i;
-const MENTIONS_CODEX = /\bcodex(?:\.(?:exe|cmd|bat|ps1|m?js))?(?=[\s"'`;|&)]|$)/i;
+// Fail-closed text check for a command the parser could not read: codex as a word of its own (not auditor=codex, --x=codex, codex-audit),
+// optionally with an extension or @<version>. Also codex as the value of an assignment at command position (X=codex; $X exec x).
+const MENTIONS_CODEX = /(?:(?:^|[\s"'`/\\;|&(])|(?:^|[;&|(\n])\s*(?:export\s+)?\w+=)codex(?:\.(?:exe|cmd|bat|ps1|m?js)|@\S*)?(?=[\s"'`;|&)]|$)/i;
 
 // True when this codex call would run a model or start the interactive UI. argv[0] is the program.
 function runsModel(argv) {
