@@ -1,10 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { record, readLedger, parseCodexLog, main } from './ledger.mjs';
 
 const script = fileURLToPath(new URL('./ledger.mjs', import.meta.url));
@@ -299,4 +299,199 @@ test('U9 the codex-audit tokens line wins over quoted or glued "tokens used" pai
   fs.writeFileSync(file, log);
   const item = scratch(t);
   assert.equal(record(item, 'codex', { task: 'T3', round: 1, log: file }).tokens, 103132);
+});
+
+const EST = { activeMs: 1000, wallMs: 5000, tokens: 200000, costUsd: 1.5 };
+
+test('task row stores type and estimate', (t) => {
+  const item = scratch(t);
+  const row = record(item, 'task', { task: 'T1', type: 'bugfix', estimate: EST });
+  assert.equal(row.kind, 'task');
+  assert.equal(row.type, 'bugfix');
+  assert.deepEqual(row.estimate, EST);
+  assert.deepEqual(lines(item), [row]);
+  assert.equal(main([item, 'task', 'task=T2', 'type=product feature', `estimate=${JSON.stringify({ ...EST, activeMs: null, wallMs: null })}`]), 0);
+  assert.equal(lines(item)[1].type, 'product feature');
+  assert.deepEqual(lines(item)[1].estimate, { ...EST, activeMs: null, wallMs: null });
+  assert.equal(main([item, 'task', 'task=T3', 'type=other']), 0);
+  assert.equal('estimate' in lines(item)[2], false);
+  const r = run(item, 'task', 'task=T4', 'type=guard/hook');
+  assert.equal(r.status, 0);
+  for (const type of ['guard/hook', 'tool', 'doc/method', 'migration', 'product feature', 'bugfix', 'other']) {
+    assert.equal(main([scratch(t), 'task', 'task=T9', `type=${type}`]), 0, type);
+  }
+});
+
+test('unknown type refused exit 2 no append', (t) => {
+  const item = scratch(t);
+  record(item, 'session', { id: 's1' });
+  const before = fs.readFileSync(ledgerFile(item));
+  for (const type of ['feature', 'Bugfix', '', 'product  feature']) refused(() => record(item, 'task', { task: 'T1', type }));
+  refused(() => record(item, 'task', { task: 'T1' }));
+  assert.equal(main([item, 'task', 'task=T1', 'type=chore']), 2);
+  assert.equal(run(item, 'task', 'task=T1', 'type=chore').status, 2);
+  assert.deepEqual(fs.readFileSync(ledgerFile(item)), before);
+  assert.equal(record(item, 'task', { task: 'T1', type: 'bugfix' }).type, 'bugfix');
+});
+
+test('second task row refused', (t) => {
+  const item = scratch(t);
+  record(item, 'task', { task: 'T1', type: 'tool' });
+  const before = fs.readFileSync(ledgerFile(item));
+  refused(() => record(item, 'task', { task: 'T1', type: 'bugfix' }));
+  assert.equal(main([item, 'task', 'task=T1', 'type=tool']), 2);
+  assert.deepEqual(fs.readFileSync(ledgerFile(item)), before);
+  record(item, 'task', { task: 'T2', type: 'tool' });
+  assert.equal(lines(item).length, 2);
+});
+
+test('second close refused', (t) => {
+  const item = scratch(t);
+  record(item, 'close', { task: 'T1' });
+  const before = fs.readFileSync(ledgerFile(item));
+  refused(() => record(item, 'close', { task: 'T1' }));
+  assert.equal(main([item, 'close', 'task=T1']), 2);
+  assert.deepEqual(fs.readFileSync(ledgerFile(item)), before);
+  record(item, 'close', { task: 'T2' });
+  record(item, 'task', { task: 'T1', type: 'tool' });
+  assert.equal(lines(item).length, 3);
+});
+
+test('second session id refused', (t) => {
+  const item = scratch(t);
+  record(item, 'session', { id: 's1' });
+  const before = fs.readFileSync(ledgerFile(item));
+  refused(() => record(item, 'session', { id: 's1', note: 'again' }));
+  assert.equal(main([item, 'session', 'id=s1']), 2);
+  assert.deepEqual(fs.readFileSync(ledgerFile(item)), before);
+  record(item, 'session', { id: 's2' });
+  assert.equal(lines(item).length, 2);
+});
+
+test('backfilled accepted on session/tag/task/close', (t) => {
+  const item = scratch(t);
+  record(item, 'session', { id: 's1', backfilled: 'yes' });
+  record(item, 'tag', { agent: 'a1', task: 'T1', round: 1, backfilled: 'yes' });
+  record(item, 'task', { task: 'T1', type: 'tool', backfilled: 'yes' });
+  assert.equal(main([item, 'close', 'task=T1', 'backfilled=yes']), 0);
+  assert.deepEqual(lines(item).map((r) => r.backfilled), ['yes', 'yes', 'yes', 'yes']);
+  const other = scratch(t);
+  record(other, 'task', { task: 'T1', type: 'tool' });
+  assert.equal('backfilled' in lines(other)[0], false);
+  for (const backfilled of ['no', 'true', '', 1]) refused(() => record(other, 'close', { task: 'T1', backfilled }));
+  assert.equal(lines(other).length, 1);
+});
+
+test('estimate with a missing or negative field refused', (t) => {
+  const item = scratch(t);
+  const bad = [
+    { activeMs: 1, wallMs: 1, tokens: 1 },
+    { ...EST, costUsd: -1 },
+    { ...EST, tokens: -1 },
+    { ...EST, tokens: null },
+    { ...EST, costUsd: null },
+    { ...EST, wallMs: 'x' },
+    { ...EST, activeMs: Infinity },
+    { ...EST, extra: 1 },
+    [1, 2, 3, 4],
+    null,
+    {},
+  ];
+  for (const estimate of bad) refused(() => record(item, 'task', { task: 'T1', type: 'tool', estimate }));
+  for (const estimate of ['not json', '[1]', '{"activeMs":1,"wallMs":1,"tokens":1}', '{"activeMs":1,"wallMs":1,"tokens":1,"costUsd":-1}', 'null', '']) {
+    assert.equal(main([item, 'task', 'task=T1', 'type=tool', `estimate=${estimate}`]), 2, estimate);
+  }
+  assert.equal(fs.existsSync(ledgerFile(item)), false);
+  assert.deepEqual(record(item, 'task', { task: 'T1', type: 'tool', estimate: JSON.stringify(EST) }).estimate, EST);
+});
+
+test('readLedger reads task and close rows', (t) => {
+  const item = scratch(t);
+  record(item, 'task', { task: 'T1', type: 'bugfix', estimate: EST, backfilled: 'yes' });
+  record(item, 'close', { task: 'T1', backfilled: 'yes' });
+  record(item, 'session', { id: 's1', backfilled: 'yes' });
+  const { rows, errors } = readLedger(item);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(rows.map((r) => r.kind), ['task', 'close', 'session']);
+  assert.deepEqual(rows[0].estimate, EST);
+  assert.equal(rows[0].type, 'bugfix');
+  assert.equal(rows[1].backfilled, 'yes');
+});
+
+const metricsScript = fileURLToPath(new URL('./metrics.mjs', import.meta.url));
+
+test('concurrent duplicate session writes keep one row', async (t) => {
+  const dir = scratch(t);
+  const barrier = path.join(dir, 'barrier.mjs');
+  // Every process spins here until the shared start time, so the writes begin together.
+  fs.writeFileSync(barrier, 'while (Date.now() < Number(process.env.START_AT));\n');
+  for (let trial = 0; trial < 3; trial++) {
+    const item = path.join(dir, 'item' + trial);
+    const startAt = String(Date.now() + 1500);
+    const codes = await Promise.all(Array.from({ length: 8 }, () => new Promise((resolve) => {
+      const p = spawn(process.execPath, ['--import', pathToFileURL(barrier).href, metricsScript, 'record', item, 'session', 'id=s1'], { env: { ...process.env, START_AT: startAt }, stdio: 'ignore' });
+      p.on('close', resolve);
+    })));
+    assert.equal(lines(item).filter((r) => r.kind === 'session' && r.id === 's1').length, 1, 'trial ' + trial);
+    assert.deepEqual(codes.slice().sort(), [0, 2, 2, 2, 2, 2, 2, 2], 'trial ' + trial);
+    assert.equal(fs.existsSync(path.join(item, 'metrics', 'ledger.lock')), false);
+  }
+});
+
+test('a stale lock older than 10 s is removed', (t) => {
+  const item = scratch(t);
+  const lock = path.join(item, 'metrics', 'ledger.lock');
+  fs.mkdirSync(path.dirname(lock), { recursive: true });
+  fs.writeFileSync(lock, '');
+  const old = new Date(Date.now() - 20000);
+  fs.utimesSync(lock, old, old);
+  record(item, 'session', { id: 's1' });
+  assert.equal(lines(item).length, 1);
+  assert.equal(fs.existsSync(lock), false);
+});
+
+test('lock left after a refused write is removed (no ledger.lock remains)', (t) => {
+  const item = scratch(t);
+  record(item, 'session', { id: 's1' });
+  refused(() => record(item, 'session', { id: 's1' }));
+  assert.equal(fs.existsSync(path.join(item, 'metrics', 'ledger.lock')), false);
+});
+
+test('a fresh lock held by someone else refuses the write with exit 2 and is left alone', (t) => {
+  const item = scratch(t);
+  const lock = path.join(item, 'metrics', 'ledger.lock');
+  fs.mkdirSync(path.dirname(lock), { recursive: true });
+  fs.writeFileSync(lock, '');
+  const r = run(item, 'session', 'id=s1');
+  assert.equal(r.status, 2);
+  assert.equal(r.stderr.trim(), 'ledger: ledger is busy, try again');
+  assert.equal(fs.existsSync(lock), true);
+  assert.equal(fs.existsSync(ledgerFile(item)), false);
+});
+
+test('estimate NaN, 1e999 and string numbers refused through the CLI', (t) => {
+  const item = scratch(t);
+  for (const estimate of ['{"activeMs":NaN,"wallMs":1,"tokens":1,"costUsd":1}', '{"activeMs":1,"wallMs":1,"tokens":1e999,"costUsd":1}', '{"activeMs":1,"wallMs":1,"tokens":1,"costUsd":1e999}', '{"activeMs":"1","wallMs":1,"tokens":1,"costUsd":1}', '{"activeMs":1,"wallMs":1,"tokens":"1","costUsd":"1"}']) {
+    assert.equal(main([item, 'task', 'task=T1', 'type=tool', 'estimate=' + estimate]), 2, estimate);
+  }
+  assert.equal(fs.existsSync(ledgerFile(item)), false);
+});
+
+test('estimate tokens must be an integer, costUsd may be decimal', (t) => {
+  const item = scratch(t);
+  refused(() => record(item, 'task', { task: 'T1', type: 'tool', estimate: { ...EST, tokens: 1.5 } }));
+  assert.equal(record(item, 'task', { task: 'T1', type: 'tool', estimate: { ...EST, tokens: 0, costUsd: 0.25 } }).estimate.costUsd, 0.25);
+});
+
+test('duplicate tag rows are still accepted', (t) => {
+  const item = scratch(t);
+  assert.equal(main([item, 'tag', 'agent=a1', 'task=T1', 'round=1']), 0);
+  assert.equal(main([item, 'tag', 'agent=a1', 'task=T1', 'round=1']), 0);
+  assert.equal(lines(item).length, 2);
+});
+
+test('type=product feature works through the CLI', (t) => {
+  const item = scratch(t);
+  assert.equal(main([item, 'task', 'task=T1', 'type=product feature']), 0);
+  assert.equal(lines(item)[0].type, 'product feature');
 });

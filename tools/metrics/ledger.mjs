@@ -26,6 +26,30 @@ const yesNo = (k, v) => {
   if (v !== 'yes' && v !== 'no') throw refuse(`bad value: ${k} must be yes or no`);
   return v;
 };
+const TYPES = ['guard/hook', 'tool', 'doc/method', 'migration', 'product feature', 'bugfix', 'other'];
+const taskType = (k, v) => {
+  if (!TYPES.includes(v)) throw refuse(`bad type: ${k} must be one of ${TYPES.join(', ')}`);
+  return v;
+};
+const backfilled = (k, v) => {
+  if (v !== 'yes') throw refuse(`bad value: ${k} must be yes`);
+  return v;
+};
+// A JSON object string (CLI) or an object; durations may be null when the session had none to measure.
+const ESTIMATE = { activeMs: true, wallMs: true, tokens: false, costUsd: false };
+const estimate = (k, v) => {
+  let o = v;
+  if (typeof v === 'string') { try { o = JSON.parse(v); } catch { throw refuse(`bad value: ${k} must be JSON`); } }
+  if (!o || typeof o !== 'object' || Array.isArray(o) || Object.keys(o).sort().join() !== Object.keys(ESTIMATE).sort().join()) {
+    throw refuse(`bad value: ${k} must be an object with exactly ${Object.keys(ESTIMATE).join(', ')}`);
+  }
+  for (const [f, nullable] of Object.entries(ESTIMATE)) {
+    const n = o[f];
+    if (!(nullable && n === null) && !(typeof n === 'number' && Number.isFinite(n) && n >= 0)) throw refuse(`bad number: ${k}.${f} must be a finite number >= 0`);
+  }
+  if (!Number.isSafeInteger(o.tokens)) throw refuse(`bad number: ${k}.tokens must be an integer >= 0`);
+  return o;
+};
 const task = matching(/^[A-Za-z0-9][A-Za-z0-9._-]*$/, 'task');
 const agent = matching(/^[A-Za-z0-9_-]+$/, 'agent');
 const count = int(0);
@@ -33,8 +57,10 @@ const round = int(1);
 
 // kind -> [required fields, optional fields], each field -> normalizer
 const SCHEMA = {
-  session: [{ id: text }, { note: text }],
-  tag: [{ agent, task, round }, {}],
+  session: [{ id: text }, { note: text, backfilled }],
+  tag: [{ agent, task, round }, { backfilled }],
+  task: [{ task, type: taskType }, { estimate, backfilled }],
+  close: [{ task }, { backfilled }],
   audit: [{ task, round, auditor: text, reported: count, unique: count, confirmed: count, refuted: count, unproven: count }, { found_confirmed: count }],
   codex: [{ task, round, log: text }, {}],
   tdd: [{ task, red: yesNo, green: yesNo, tests_added: count }, {}],
@@ -43,6 +69,9 @@ const SCHEMA = {
 };
 // Fields the code derives and stores; accepted on read, refused on input.
 const DERIVED = { codex: [{ tokens: count }, { model: nullableText, account: nullableText }] };
+
+// One row per key for these kinds; the key is the field that names the row.
+const UNIQUE = { session: 'id', task: 'task', close: 'task' };
 
 function validate(fields, [required, optional], derived) {
   if (!fields || typeof fields !== 'object' || Array.isArray(fields)) throw refuse('fields must be an object');
@@ -74,6 +103,26 @@ export function parseCodexLog(logText) {
 }
 
 const ledgerPath = (itemDir) => path.join(itemDir, 'metrics', 'ledger.jsonl');
+const LOCK_WAIT_MS = 2000;
+const LOCK_STALE_MS = 10000;
+
+// Exclusive lock file around read-check-append, so concurrent writers cannot both pass the duplicate check.
+// Unlike an advisory log, a writer that cannot take the lock in time refuses: it never appends without it.
+// shortcut: two writers that both find a stale lock can remove each other's fresh lock; upgrade if stale locks ever become common.
+function takeLock(lock) {
+  const giveUp = Date.now() + LOCK_WAIT_MS;
+  for (;;) {
+    try {
+      fs.closeSync(fs.openSync(lock, 'wx'));
+      return;
+    } catch (e) {
+      if (!['EEXIST', 'EPERM', 'EACCES'].includes(e.code)) throw e;
+      try { if (Date.now() - fs.statSync(lock).mtimeMs > LOCK_STALE_MS) fs.rmSync(lock, { force: true }); } catch { /* released meanwhile */ }
+      if (Date.now() > giveUp) throw refuse('ledger is busy, try again');
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5 + Math.floor(Math.random() * 15));
+    }
+  }
+}
 
 export function record(itemDir, kind, fields) {
   if (!Object.hasOwn(SCHEMA, kind)) throw refuse(`unknown kind: ${kind}`);
@@ -85,10 +134,18 @@ export function record(itemDir, kind, fields) {
     if (parsed.tokens === null) throw refuse(`codex log has no "tokens used" count: ${norm.log}`);
     Object.assign(norm, parsed, { tokens: count('tokens', parsed.tokens) });
   }
-  const row = { kind, time: new Date().toISOString(), ...norm };
-  fs.mkdirSync(path.dirname(ledgerPath(itemDir)), { recursive: true });
-  fs.appendFileSync(ledgerPath(itemDir), JSON.stringify(row) + '\n');
-  return row;
+  const key = UNIQUE[kind];
+  const lock = path.join(itemDir, 'metrics', 'ledger.lock');
+  fs.mkdirSync(path.dirname(lock), { recursive: true });
+  takeLock(lock);
+  try {
+    if (key && readLedger(itemDir).rows.some((x) => x.kind === kind && x[key] === norm[key])) throw refuse(`duplicate ${kind}: ${norm[key]}`);
+    const row = { kind, time: new Date().toISOString(), ...norm };
+    fs.appendFileSync(ledgerPath(itemDir), JSON.stringify(row) + '\n');
+    return row;
+  } finally {
+    fs.rmSync(lock, { force: true });
+  }
 }
 
 export function readLedger(itemDir) {
