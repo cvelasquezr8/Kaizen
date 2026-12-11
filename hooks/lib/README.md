@@ -3,8 +3,8 @@ Shared libraries of the guard hooks. Plain Node 20+, no dependencies. Guards imp
 
 | File | What it gives a guard |
 | --- | --- |
-| `guard-core.mjs` | `runGuard({ name, rules, budgetMs })`: reads the hook input, runs the rules, settles each finding, writes the log, answers Claude Code. `parseHatch(command)`. |
-| `shell-parse.mjs` | `parse(command, shell)`: splits a command line into simple commands and looks inside `bash -c`, `eval`, `$( )`, backticks, heredocs, `powershell -Command/-EncodedCommand`, `cmd /c` and `find -exec`. `isParam(arg, full, min)` matches an abbreviated PowerShell parameter. |
+| `guard-core.mjs` | `runGuard({ name, rules, budgetMs })`: reads the hook input, runs the rules, settles each finding, writes the log, answers Claude Code. `parseHatch(command)`, `ownerQuote(reason)` (a hatch reason that quotes the owner's words, for a rule's `hatchValid`). |
+| `shell-parse.mjs` | `parse(command, shell)`: splits a command line into simple commands and looks inside `bash -c`, `eval`, `$( )`, backticks, heredocs, `powershell -Command/-EncodedCommand`, `cmd /c` and `find -exec`. `isParam(arg, full, min)` matches an abbreviated PowerShell parameter. Each command has `unreadable: true` when it runs something the parser cannot read (`sudo`, `xargs`, `ssh`, a name built at run time, `env` with an option). `gitArgs(argv)`: `{ sub, rest, dirs, gitDir, workTree }` of a `git` command, skipping the global options and the separate value of `-C`, `-c`, `--namespace`, `--config-env`, `--attr-source`, `--git-dir` and `--work-tree`. |
 | `path-policy.mjs` | `normalizePath`, `isInside`, `sensitiveKind`: one path normalizer (separators, drive letters, MSYS, `~`, UNC, `..`, links and junctions) and the list of sensitive paths. |
 | `token-shapes.mjs` | `tokenClass(text)`: the class of the first token shape found (GitHub, `sk` key, AWS, Slack, private key header), or null; never the match itself. |
 | `guard-report.mjs` | `node guard-report.mjs`: per guard the would-deny count, distinct sessions, hatch and allowlist uses and the last 10 would-deny lines. Exit 3 when there is no data. |
@@ -21,11 +21,11 @@ A rule is `{ name, judge?, critical?, hatchValid?(reason, ctx), check(ctx) }`. `
 - `hatchValid` lets a rule demand more from a hatch reason (a push hatch must quote the owner).
 
 ## Behavior
-- Caller key is `main` when the input has no `agent_id`, else `<agent_type>:<agent_id>`. The role is `agent_type` (`main` when absent).
+- Caller key is `main` when the input has no `agent_id`, else `<agent_type>:<agent_id>`. The role is `agent_type` (`main` when absent). `isMain` is true only when the input has no `agent_id`, whatever `agent_type` says.
 - Mode comes from `guards.json`: `{"guards":{"<name>":{"mode":"log"|"enforce"}},"allow":[{"guard","rule","match","reason"}]}`. A missing file means `log`; an invalid one is an infrastructure failure. `match` is a regular expression tested against the finding's `subject`.
 - Precedence: judge or critical deny, then retry cap, ceiling, allowlist, hatch, mode.
 - Hatch: the command's first line is `# kaizen-allow <rule>: <reason>`. Only the main thread may use it. Every use is logged (the `hatch` field holds the reason, cut at 200 characters).
-- Retry cap: the 3rd hit of the same rule by the same caller in a session is denied. Ceiling: after 20 denies in a session every further flagged call is answered `ask`. Both brake only guards in enforce mode; in log mode they are logged as `would-deny` and `would-ask` and nothing is blocked. A call that no rule flags never touches the counters. Counters live in `state/guards-<session>.json` as `{ denies, hits: { "<caller>|<rule>": n } }`, updated under a lock file with a temp file and a rename. Allowed hits (hatch, allowlist) do not count.
+- Retry cap: the 3rd hit of the same rule of the same guard by the same caller in a session is denied. Ceiling: after 20 denies in a session every further flagged call is answered `ask`. Both brake only guards in enforce mode; in log mode they are logged as `would-deny` and `would-ask` and nothing is blocked. A call that no rule flags never touches the counters. Counters live in `state/guards-<session>.json` as `{ denies, hits: { "<guard>|<caller>|<rule>": n } }`, updated under a lock file with a temp file and a rename. Allowed hits (hatch, allowlist) do not count.
 - Log: one JSON line per finding in `logs/guards.jsonl` with `time, session, caller, guard, rule, verdict, hatch, allowlist, reason` (plus `tokenClass`). Verdicts: `would-deny`, `would-ask` (log mode), `deny`, `ask`, `allow` (hatch or allowlist), `info`. Allowed calls with no finding write nothing.
 - Infrastructure failure (bad stdin, bad `guards.json`, a throwing or too slow rule, an unreadable or invalid counter state, a failed log write): a reason on stderr and exit 1. The default rule budget is 4000 ms (the hook timeout is 5 s). Register guards with `onFailure: "block"` so that blocks the call.
 

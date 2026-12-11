@@ -36,6 +36,12 @@
         "hooks": [
           { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/codex-guard/codex-guard.mjs\"", "timeout": 5, "onFailure": "block" }
         ]
+      },
+      {
+        "matcher": "Bash|PowerShell",
+        "hooks": [
+          { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/publish-guard/publish-guard.mjs\"", "timeout": 5, "onFailure": "block" }
+        ]
       }
     ],
     "PostToolUse": [

@@ -14,6 +14,9 @@
     },
     "codex-guard": {
       "mode": "enforce"
+    },
+    "publish-guard": {
+      "mode": "enforce"
     }
   },
   "allow": []

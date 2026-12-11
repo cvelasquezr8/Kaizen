@@ -686,7 +686,7 @@ test('pi: an unreadable manifest is UNKNOWN, and a missing ~/.pi is MISSING even
 });
 
 // ---- guards ----
-const GUARDS = ['danger-guard', 'sensitive-path-guard', 'commit-guard', 'install-gate', 'codex-guard'];
+const GUARDS = ['danger-guard', 'sensitive-path-guard', 'commit-guard', 'install-gate', 'codex-guard', 'publish-guard'];
 // The judge rules live inside sensitive-path-guard and deny in every mode, so their line always says enforce.
 const JUDGE = 'OK guard-judge: enforce';
 const okLines = [...GUARDS.map((n) => `OK guard-${n}: log`), JUDGE].sort();

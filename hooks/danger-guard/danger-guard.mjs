@@ -5,8 +5,8 @@
 // See README.md in this folder and hooks/lib/README.md for the modes and the hatch.
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
-import { runGuard } from '../lib/guard-core.mjs';
-import { parse, isParam } from '../lib/shell-parse.mjs';
+import { runGuard, ownerQuote } from '../lib/guard-core.mjs';
+import { parse, isParam, gitArgs } from '../lib/shell-parse.mjs';
 import { normalizePath, isInside, sensitiveKind } from '../lib/path-policy.mjs';
 
 const PROTECTED_BRANCHES = new Set(['main', 'master', 'developer', 'develop']);
@@ -20,7 +20,6 @@ const SQL = /\b(?:delete\s+from\s+[^\s;]+|update\s+[^\s;]+\s+set\b)[^;]*/gi;
 // shortcut: quotes are SQL-standard ('' and "" doubled), no backslash escapes; an unterminated quote or comment is left as is.
 const QUOTED_OR_COMMENT = /'(?:[^']|'')*'|"(?:[^"]|"")*"|\/\*[\s\S]*?\*\//g;
 const hollow = (text) => text.replace(QUOTED_OR_COMMENT, (m) => (m[0] === '/' ? ' ' : m[0] + m[0])); // text in a literal or comment is not SQL
-const ownerQuote = (reason) => /["“][^"”]{3,}["”]/.test(reason);
 
 const NAMES = [
   'unknown-command', 'subagent-git', 'recursive-delete', 'delete-unrecoverable', 'delete-recoverable', 'push', 'force-push', 'reset-hard',
@@ -42,24 +41,6 @@ function recoverable(cwd, abs) {
   const tracked = gitOut(cwd, ['ls-files', '-z', '--', abs]);
   if (tracked === null || tracked.split('\0').filter(Boolean).length !== 1) return false;
   return gitOut(cwd, ['status', '--porcelain=v1', '-z', '--', abs]) === '';
-}
-
-// `git [-C dir] [-c k=v] [--git-dir d] [--work-tree w] <sub> <rest>`
-function gitArgs(argv) {
-  const dirs = [];
-  let gitDir;
-  let workTree;
-  let i = 1;
-  for (; i < argv.length && argv[i].startsWith('-'); i++) {
-    const a = argv[i];
-    if (a === '-C') dirs.push(argv[++i] ?? '.');
-    else if (a === '-c' || a === '--namespace') i++;
-    else if (a === '--git-dir') gitDir = argv[++i];
-    else if (a === '--work-tree') workTree = argv[++i];
-    else if (a.startsWith('--git-dir=')) gitDir = a.slice(10);
-    else if (a.startsWith('--work-tree=')) workTree = a.slice(12);
-  }
-  return { sub: argv[i], rest: argv.slice(i + 1), dirs, gitDir, workTree };
 }
 
 function analyze(ctx) {

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parse } from './shell-parse.mjs';
+import { parse, gitArgs } from './shell-parse.mjs';
 
 // Drive letters are written as <C> and turned into `C:` here, so no test line carries a literal drive path.
 const fix = (s) => s.replace(/<([A-Za-z])>/g, '$1:');
@@ -224,4 +224,21 @@ test('PowerShell words record where an unquoted comma splits them into a list of
   assert.deepEqual(cuts("Remove-Item a,'b,c'"), [[], [1]]);
   assert.deepEqual(cuts('rm -Path x,y'), [[], [], [1]]);
   assert.deepEqual(parse('rm a,b').commands[0].cuts, [[], []], 'bash does not split on commas');
+});
+
+test('gitArgs skips the separate value of every global option that takes one', () => {
+  for (const opt of [['-c', 'k=v'], ['-C', 'd'], ['--namespace', 'n'], ['--git-dir', 'g'], ['--work-tree', 'w'], ['--config-env', 'core.pager=PATH'], ['--attr-source', 'HEAD']]) {
+    assert.equal(gitArgs(['git', ...opt, 'push', 'origin']).sub, 'push', opt[0]);
+  }
+  assert.deepEqual(gitArgs(['git', '--no-pager', 'push', 'origin']).rest, ['origin']);
+});
+
+test('a command the parser cannot read is marked unreadable, and only that command', () => {
+  const marks = (c, shell) => parse(c, shell).commands.map((x) => `${x.name}:${x.unreadable}`);
+  assert.deepEqual(marks('sudo git push; ls'), ['sudo:true', 'ls:false']);
+  assert.deepEqual(marks('xargs git push'), ['xargs:true']);
+  assert.deepEqual(marks('env -- git push'), ['env:true']);
+  assert.deepEqual(marks('$cmd push'), ['$cmd:true']);
+  assert.deepEqual(marks('git push && env A=1 ls'), ['git:false', 'ls:false']);
+  assert.deepEqual(marks('ssh host "ls"; echo hi'), ['ssh:true', 'echo:false']);
 });

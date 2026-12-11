@@ -5,13 +5,14 @@
 //   parse(command, shell = 'sh')  // shell: 'sh' | 'powershell' | 'cmd'
 //   -> { hatch, commands, unknown }
 //   hatch    = { rule, reason } read from line 1 only, or null (see guard-core parseHatch)
-//   commands = [{ argv, name, env, redirects: [{ op, target }], heredocs: [body], depth, shell, via, sub, literal, cuts }]
+//   commands = [{ argv, name, env, redirects: [{ op, target }], heredocs: [body], depth, shell, via, sub, literal, cuts, unreadable }]
 //              name = lowercase program name without folder or .exe/.cmd/.bat/.com; depth = how many wrappers deep;
 //              via = what unwrapped it ('' at top level, 'subst' for $( ) and backticks, else the wrapper's name);
 //              sub = true inside a ( ) group, a pipeline (bash) or any wrapper or substitution (a `cd` there does not move the shell);
 //              literal[i] = argv[i] holds no substitution or variable the shell would expand, so `$(`, a backtick or `$x`
 //              in it is plain text (single quotes, escapes); cuts[i] = indexes in argv[i] of the unquoted commas that
-//              PowerShell binds as a list (always [] outside PowerShell).
+//              PowerShell binds as a list (always [] outside PowerShell); unreadable = true when this command runs something
+//              the parser cannot read (sudo, xargs, ssh ..., a name built at run time, env with an option), so its argv is all there is.
 //   unknown  = null, or the first reason a part could not be read (unknown wrapper, command built at run time,
 //              more than MAX_DEPTH levels). A guard answers ask for it.
 // shortcut: variables are never expanded (a word keeps its raw text, `$HOME` included), `$'..'` quoting and PowerShell
@@ -29,6 +30,25 @@ const PS_TAKES_ARG = /^-(executionpolicy|ep|windowstyle|w|inputformat|outputform
 
 const quote = (w) => `'${w.replace(/'/g, "'\\''")}'`;
 export const isParam = (a, full, min) => a.length - 1 >= min && full.startsWith(a.slice(1).toLowerCase());
+
+// `git [-C dir] [-c k=v] [--git-dir d] [--work-tree w] <sub> <rest>`
+export function gitArgs(argv) {
+  const dirs = [];
+  let gitDir;
+  let workTree;
+  let i = 1;
+  for (; i < argv.length && argv[i].startsWith('-'); i++) {
+    const a = argv[i];
+    if (a === '-C') dirs.push(argv[++i] ?? '.');
+    else if (a === '-c' || a === '--namespace' || a === '--config-env' || a === '--attr-source') i++;
+    else if (a === '--git-dir') gitDir = argv[++i];
+    else if (a === '--work-tree') workTree = argv[++i];
+    else if (a.startsWith('--git-dir=')) gitDir = a.slice(10);
+    else if (a.startsWith('--work-tree=')) workTree = a.slice(12);
+  }
+  return { sub: argv[i], rest: argv.slice(i + 1), dirs, gitDir, workTree };
+}
+
 const blank = () => ({ words: [], lit: [], cuts: [], sub: false, redirects: [], heredocs: [], subs: [] });
 const dynamic = (w, shell) => (shell === 'sh' ? /[$`]/ : shell === 'powershell' ? /^\$/ : /%/).test(w);
 
@@ -271,20 +291,21 @@ function unwrap({ argv, name, heredocs }, out) {
 function handle(raw, shell, depth, via, out) {
   const argv = raw.words.slice();
   const env = {};
+  let unreadable = false;
   for (;;) {
     const [w, opt] = argv;
     if (shell !== 'sh' || w === undefined) break;
     if (KEYWORDS.has(w)) argv.shift();
     else if (ASSIGN.test(w)) { const [k, ...v] = argv.shift().split('='); env[k] = v.join('='); } else if (PASS.has(w)) {
       if (w === 'command' && /^-[vV]$/.test(opt ?? '')) break;
-      if (opt?.startsWith('-')) { out.unknown ??= `${w} with an option cannot be read`; break; }
+      if (opt?.startsWith('-')) { out.unknown ??= `${w} with an option cannot be read`; unreadable = true; break; }
       argv.shift();
     } else break;
   }
   if (argv.length) {
     const name = argv[0].replace(/^.*[\\/]/, '').toLowerCase().replace(/\.(exe|cmd|bat|com)$/, '');
     const skip = raw.words.length - argv.length; // env prefixes and keywords were dropped from the front
-    const cmd = { argv, name, env, redirects: raw.redirects, heredocs: raw.heredocs, depth, shell, via, sub: raw.sub || depth > 0, literal: raw.lit.slice(skip), cuts: raw.cuts.slice(skip) };
+    const cmd = { argv, name, env, redirects: raw.redirects, heredocs: raw.heredocs, depth, shell, via, sub: raw.sub || depth > 0, literal: raw.lit.slice(skip), cuts: raw.cuts.slice(skip), unreadable: unreadable || dynamic(argv[0], shell) || UNREADABLE.has(name) };
     out.commands.push(cmd);
     if (dynamic(argv[0], shell)) out.unknown ??= 'the command name is built at run time';
     else if (UNREADABLE.has(name)) out.unknown ??= `${name} runs a command line that cannot be read`;

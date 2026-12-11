@@ -218,7 +218,7 @@ test('fresh install writes every owned file, the manifest, the core block and th
   const settings = json(`${target}/settings.json`);
   assert.equal(settings.theme, 'dark');
   assert.deepEqual(settings.hooks.Stop[0], SETTINGS.hooks.Stop[0]);
-  assert.deepEqual(m.hooks.map((h) => h.event).sort(), ['PostToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'Stop', 'SubagentStop', 'UserPromptSubmit']);
+  assert.deepEqual(m.hooks.map((h) => h.event).sort(), ['PostToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'Stop', 'SubagentStop', 'UserPromptSubmit']);
   for (const h of m.hooks) {
     assert.ok(h.command.includes(`${target}/kaizen/hooks/`) && !h.command.includes('<KAIZEN_HOME>'));
     assert.ok(settings.hooks[h.event].some((g) => g.hooks.some((x) => x.command === h.command)));
@@ -558,7 +558,7 @@ test('[F7] an upgrade removes a recorded hook that left the snippet, and its scr
   assert.match(r.out, /^remove kaizen\/hooks\/task-close-check\/task-close-check\.mjs$/m);
   assert.deepEqual(json(`${target}/settings.json`).hooks.Stop, SETTINGS.hooks.Stop);
   assert.ok(!fs.existsSync(`${target}/kaizen/hooks/task-close-check`));
-  assert.deepEqual(manifestOf(target).hooks.map((h) => h.event).sort(), ['PostToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'SubagentStop', 'UserPromptSubmit']);
+  assert.deepEqual(manifestOf(target).hooks.map((h) => h.event).sort(), ['PostToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'SubagentStop', 'UserPromptSubmit']);
   assert.ok(fs.existsSync(`${target}/kaizen/backups/${stamp(5)}/settings.json`));
 });
 
@@ -1426,11 +1426,12 @@ const GUARD_MATCHER = {
   'commit-guard': 'Bash|PowerShell',
   'install-gate': 'Bash|PowerShell',
   'codex-guard': 'Bash|PowerShell',
+  'publish-guard': 'Bash|PowerShell',
   'sensitive-path-guard': 'Read|Write|Edit|NotebookEdit|Grep|Glob|Bash|PowerShell',
 };
 const guardScript = (target, name) => `${target}/kaizen/hooks/${name}/${name}.mjs`;
 
-test('install wires each guard with onFailure block, a 5 s timeout and its matcher, and writes guards.json (log mode, codex-guard enforce)', async () => {
+test('install wires each guard with onFailure block, a 5 s timeout and its matcher, and writes guards.json (log mode, codex-guard and publish-guard enforce)', async () => {
   const root = fakeRoot();
   const { target } = profile();
   write(`${target}/settings.json`, settingsText(SETTINGS));
@@ -1443,7 +1444,7 @@ test('install wires each guard with onFailure block, a 5 s timeout and its match
     assert.deepEqual(groups[0], { matcher, hooks: [{ type: 'command', command: `node "${guardScript(target, name)}"`, timeout: 5, onFailure: 'block' }] }, name);
     assert.ok(manifestOf(target).hooks.some((h) => h.command === groups[0].hooks[0].command), name);
   }
-  assert.deepEqual(json(`${target}/kaizen/guards.json`), { guards: Object.fromEntries(Object.keys(GUARD_MATCHER).map((n) => [n, { mode: n === 'codex-guard' ? 'enforce' : 'log' }])), allow: [] });
+  assert.deepEqual(json(`${target}/kaizen/guards.json`), { guards: Object.fromEntries(Object.keys(GUARD_MATCHER).map((n) => [n, { mode: n === 'codex-guard' || n === 'publish-guard' ? 'enforce' : 'log' }])), allow: [] });
   assert.ok('kaizen/guards.json' in manifestOf(target).files);
   assert.ok(!fs.existsSync(`${target}/kaizen/private-terms.txt`), 'no clone terms file, nothing to copy');
 });

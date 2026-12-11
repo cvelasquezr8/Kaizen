@@ -188,6 +188,7 @@ test('hatch on line 1 is accepted for main and logged; refused for a worker, on 
 
   const refused = [
     call('# kaizen-allow bad-thing: reason\nBAD', worker('w1')),
+    call('# kaizen-allow bad-thing: reason\nBAD', { agent_id: 'w1', agent_type: 'main' }),
     call('echo hi\n# kaizen-allow bad-thing: reason\nBAD'),
     call('# kaizen-allow bad-thing:\nBAD'),
     call('# kaizen-allow bad-thing:   \nBAD'),
@@ -259,7 +260,7 @@ test('two workers with different agent_id have separate counters', () => {
   }
   assert.deepEqual(logLines(home).map((l) => `${l.caller}/${l.verdict}`), Array(2).fill(['worker:a1/would-deny', 'worker:b2/would-deny']).flat());
   const state = JSON.parse(fs.readFileSync(statePath(home), 'utf8'));
-  assert.deepEqual(state.hits, { 'worker:a1|bad-thing': 2, 'worker:b2|bad-thing': 2 });
+  assert.deepEqual(state.hits, { 'fixture-guard|worker:a1|bad-thing': 2, 'fixture-guard|worker:b2|bad-thing': 2 });
 });
 
 test('in enforce mode the 3rd repeat of the same rule by the same caller is denied and says to stop and ask', () => {
@@ -313,7 +314,7 @@ test('the judge deny beats the ceiling, the allowlist and the hatch', () => {
 
 test('the retry cap and the ceiling beat the allowlist and the hatch', () => {
   const home = newHomeEnforced();
-  writeJson(statePath(home), { denies: 3, hits: { 'main|bad-thing': 2 } });
+  writeJson(statePath(home), { denies: 3, hits: { 'fixture-guard|main|bad-thing': 2 } });
   assert.match(decision(run(home, call('# kaizen-allow bad-thing: please\nBAD'))).permissionDecisionReason, /stop and ask the orchestrator/);
   const full = newHomeEnforced();
   writeJson(statePath(full), { denies: 20, hits: {} });

@@ -47,6 +47,9 @@ export function parseHatch(command) {
 // A hatch reason is free text typed into a command, so a pasted token must never reach the log.
 const hatchText = (reason) => { const cls = tokenClass(reason); return cls ? `[redacted:${cls}]` : reason.slice(0, HATCH_LOG_MAX); };
 
+// A hatch reason that quotes the owner's words ("..." or curly quotes), for a rule that needs the owner's say-so.
+export const ownerQuote = (reason) => /["\u201c][^"\u201d]{3,}["\u201d]/.test(reason);
+
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 
 function readInput() {
@@ -185,7 +188,7 @@ export async function runGuard({ name, rules, budgetMs = DEFAULT_BUDGET_MS }) {
     const agentId = typeof input.agent_id === 'string' && input.agent_id ? input.agent_id : '';
     const role = agentId ? (input.agent_type || 'unknown') : 'main';
     const caller = agentId ? `${role}:${agentId}` : 'main';
-    const isMain = role === 'main';
+    const isMain = !agentId; // an agent_type of "main" on a subagent does not make it the main thread
     const mode = config.guards[name]?.mode ?? 'log';
     const command = typeof input.tool_input?.command === 'string' ? input.tool_input.command : '';
     const hatch = isMain ? parseHatch(command) : null; // only the main thread may use a hatch
@@ -221,7 +224,7 @@ export async function runGuard({ name, rules, budgetMs = DEFAULT_BUDGET_MS }) {
       const entry = config.allow.find((a) => a.guard === name && a.rule === f.rule.name && typeof f.subject === 'string' && a.re.test(f.subject));
       const hatchOk = !entry && hatch && hatch.rule === f.rule.name && (!f.rule.hatchValid || f.rule.hatchValid(hatch.reason, ctx));
       const bypass = entry ? { allowlist: entry.reason } : hatchOk ? { hatch: hatchText(hatch.reason) } : null;
-      const key = `${caller}|${f.rule.name}`;
+      const key = `${name}|${caller}|${f.rule.name}`; // per guard: two guards may share a rule name
 
       let outcome;
       if (f.verdict === 'ask') {
