@@ -20,7 +20,7 @@ Core rule: see CORE.md, Who decides and Code. This file adds only what CORE.md d
 ## Worker brief
 Reference, never paraphrase. An Item brief holds:
 - Feature document path, task id and linked specs (`Spec: <feature doc>, T2, S3-S4`). The worker reads down to the Log heading, not past it.
-- The agent `description` of every launch starts with `[<task>/r<n>]` (`[T3/r2]`; `[T3]` = round 1), so tokens and cost roll up per task and round (`tools/metrics/README.md`).
+- Every agent description starts with `[Tn/rk]`. Example `[T3/r2]`; `[T3]` = round 1. Tokens and cost roll up per task and round (`tools/metrics/README.md`).
 - Allowed edit surfaces: exact repo-relative paths, one per line, nothing wider. Never the hidden judge path.
 - Existing helpers to reuse for shared state (a record, list entry, file or setting other commands also touch) and the invariants they keep (ordering, uniqueness, validation, normalization). Never re-implement that step inline.
 - Acceptance criteria, quoted from the specs.
@@ -57,13 +57,15 @@ Command: `node tools/metrics/metrics.mjs record <item-dir> <kind> key=value ...`
 - Record a `session` row with each session id of the item (the transcript file name without `.jsonl`, `method/runtime.md`) when the item starts and when a new session joins; record a `tag` row for an agent that ran without a tag.
 - Record an `audit` row per auditor (`auditor=validator|codex|verifier|recheck`, case-sensitive, agents in `tools/metrics/README.md`; a Codex fallback run as a validator agent is `validator`; the merged row is `verifier`) once, after the verifier's verdict, with `found_confirmed` (the ledger is append-only, so a row is never edited later); record a `codex` row after each Codex audit with its saved log (`> <log> 2>&1`).
 - Record a `correction` row when a correction batch starts, and a `tdd` row after the worker reports RED and GREEN.
+- Record a `task` row with type and estimate at plan approval. Types: guard/hook, tool, doc/method, migration, product feature, bugfix, other.
+- Record a `close` row at task close.
 - Record an `escaped` row when a defect is found after its task was closed.
 
-## Skills precedence
-- Map an installed skill's steps onto these roles: its "implementer" is the worker, its "reviewer" an auditor, its "controller" the orchestrator.
 ## Hub and worker session
 Only on the owner's order (`hub-worker` skill): the hub is this Opus session, the worker his other Sonnet session. The worker takes every work decision from the hub, never commits, and stops at its quota limit with a handoff file.
 
+## Skills precedence
+- Map an installed skill's steps onto these roles: its "implementer" is the worker, its "reviewer" an auditor, its "controller" the orchestrator.
 - A skill's reviewer never replaces the two auditors. Plans live in the feature document.
 - A verifier's probes are test requirements; the worker writes the test code.
 

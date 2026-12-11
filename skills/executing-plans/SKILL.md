@@ -29,6 +29,7 @@ Workers never decide. A question, a spec conflict or a plan defect goes back to 
 2. Work on a feature branch, never on the default branch (`method/safety.md`, Branches and commits). Delivery follows the strategy in the document header; default is one squash commit per repo on a delivery branch plus a history bundle.
 3. Resume from the document: `done` rows stay done. After compaction trust the table and `git log` over memory; never redo committed work.
 4. Order tasks that consume what another produces (interface, helper, shared state); log the ruling when a spec and a task disagree. Only tasks with disjoint edit surfaces and no shared interface run in parallel; tasks that need the same file run one after the other or in isolated worktrees. Worktree rule: `method/safety.md`, Worktrees.
+5. When the plan is approved, before any task: Record a `task` row with type and estimate at plan approval. On resume, rows already recorded stay.
 
 ## The task loop
 
@@ -57,7 +58,7 @@ Workers never decide. A question, a spec conflict or a plan defect goes back to 
    ```
 
    Test-first is `tdd`: RED observed, then GREEN, then one test per touched existing behavior. Never name a hidden judge path in the brief.
-   Launch independent units together in one turn. Give each background worker a watchdog; never poll (`method/runtime.md`).
+   Every agent description starts with `[Tn/rk]`. Launch independent units together in one turn. Give each background worker a watchdog; never poll (`method/runtime.md`).
 3. **Hidden judge**, only if the plan names one (`method/judges.md`): brief the test-writer from the specs before the worker starts; run the tests on a temporary copy of the result; keep the score in the orchestrator-only file.
 4. **Handle the report** with the table below. Read the diff, check it against the allowed surfaces and `git diff --stat` (revert formatting noise), re-run one reported command.
 5. **Audit** the working-tree diff. See "Closing a task".
@@ -84,7 +85,7 @@ Done means (CORE.md): the validator ran and its output matched `Expected:` (see 
 2. Merge duplicate findings. Send every serious one (it would reopen or block the task) in one batch to `finding-verifier`.
 3. Only CONFIRMED reopens the task. REFUTED goes in the Log with its reason. UNPROVEN does not block and goes to the Log as a follow-up.
 4. One correction batch by the worker fixes every CONFIRMED finding (one brief, same surfaces, nothing else). One recheck limited to those findings (`review-validator` fits). A second correction runs only when the same finding still fails; a new finding never earns one. Still open after that: the task stays `partial` with the finding named; ask the owner only for a real decision.
-5. Log `N reported, M unique, K confirmed`, the decisions and why. Then mark the row `done`.
+5. Log `N reported, M unique, K confirmed`, the decisions and why. Record a `close` row at task close. Then mark the row `done`.
 
 Every task gets its own two audits, small tasks included. A whole-feature audit is extra, never a replacement.
 

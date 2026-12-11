@@ -1,13 +1,15 @@
 // danger-guard: PreToolUse hook for Bash and PowerShell. It stops destructive, outward and unrecoverable commands:
-// recursive or unrecoverable deletes, pushes, hard resets, protected branch deletes, process kills by name, SQL
+// recursive or unrecoverable deletes, pushes, hard resets, protected branch deletes, process kills by name or of a PID
+// outside the calling session, SQL
 // without WHERE, --no-verify, `git add` of a sensitive path, and commit/push/merge/rebase/tag/reset by a subagent.
-// It only parses and classifies the command; it never runs it (the one process it starts is git, to check a delete).
+// It only parses and classifies the command; it never runs it (it starts git, to check a delete, and reads the process list).
 // See README.md in this folder and hooks/lib/README.md for the modes and the hatch.
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import { runGuard, ownerQuote } from '../lib/guard-core.mjs';
 import { parse, isParam, gitArgs } from '../lib/shell-parse.mjs';
 import { normalizePath, isInside, sensitiveKind } from '../lib/path-policy.mjs';
+import { outsideSession } from '../lib/process-tree.mjs';
 
 const PROTECTED_BRANCHES = new Set(['main', 'master', 'developer', 'develop']);
 const SUBAGENT_GIT = new Set(['commit', 'push', 'merge', 'rebase', 'tag', 'reset']);
@@ -137,10 +139,12 @@ function analyze(ctx) {
 
   // A kill is allowed only when every target is a literal positive PID; any other target (a name, a filter, a tree, a
   // group, a job spec, a variable or a substitution) counts as a kill by name or tree.
+  const killRule = isMain ? 'process-kill' : 'subagent-process-kill';
+  const pidTargets = []; // the literal PIDs of the kills that passed; each must belong to the session of this hook
   const kill = (c) => {
     const args = c.argv.slice(1);
     const low = args.map((a) => a.toLowerCase());
-    const why = (m) => add(isMain ? 'process-kill' : 'subagent-process-kill', 'deny', `Process kill ${m}.`,
+    const why = (m) => add(killRule, 'deny', `Process kill ${m}.`,
       `kill one process by a literal PID that you started (taskkill /PID <n>, Stop-Process -Id <n>, kill <n>); never by name, as a tree or with a target built at run time.${isMain ? '' : ' A subagent has no hatch: ask the orchestrator; the hatch needs the owner words in quotes.'}`);
     const words = c.argv.map(baseName);
     if (c.unreadable && (words.some((w) => KILL_WORDS.has(w)) || (words.includes('wmic') && low.some((a) => /^(delete|terminate)$/.test(a))))) why('inside a wrapper this guard cannot read');
@@ -158,6 +162,7 @@ function analyze(ctx) {
       if (wide) why(wide);
       else if (!pids.length) why('without /PID');
       else if (!pids.every(isPid)) why('with a PID that is not a literal number');
+      else pidTargets.push(...pids);
     } else if (c.name === 'pkill' || c.name === 'killall') why('by name');
     else if (c.name === 'kill' && c.shell !== 'powershell') {
       if (/^-l$/i.test(args[0] ?? '')) return; // only lists the signal names
@@ -166,6 +171,7 @@ function analyze(ctx) {
       if (args[i] === '--') i++;
       const targets = args.slice(i);
       if (!targets.length || !targets.every(isPid)) why('with a target that is not a literal PID');
+      else pidTargets.push(...targets);
     } else if (c.name === 'stop-process' || c.name === 'spps' || c.name === 'kill') {
       const ids = [];
       for (let i = 0; i < args.length; i++) {
@@ -174,9 +180,13 @@ function analyze(ctx) {
         else if (PS_COMMON_VALUE.test(args[i])) i++;
       }
       if (!ids.length || !ids.every(isPid)) why('with a target that is not a literal PID');
+      else pidTargets.push(...ids);
     } else if (c.name === 'wmic' && low[0] === 'process') {
       const act = low.findIndex((a, i) => a === 'delete' || (a === 'call' && low[i + 1] === 'terminate'));
-      if (act >= 0 && !/^whereprocessid=[1-9]\d*$/.test(low.slice(1, act).join(''))) why('through wmic'); // only `where processid=<n>` names one PID
+      if (act >= 0) { // only `where processid=<n>` names one PID
+        const pid = /^whereprocessid=([1-9]\d*)$/.exec(low.slice(1, act).join(''))?.[1];
+        if (pid) pidTargets.push(pid); else why('through wmic');
+      }
     } else if (TERMINATORS.has(c.name) && low.some((a) => /(?:^|:)terminate$/.test(a))) why('through a Terminate call');
     else if (c.shell === 'powershell' && /^[$([]/.test(c.argv[0]) && c.argv.some((w) => /\.(?:kill|terminate)\(/i.test(w))) why('through a Kill() call');
   };
@@ -196,6 +206,11 @@ function analyze(ctx) {
       const stmt = [...c.argv.slice(1), ...c.heredocs].flatMap((text) => [...hollow(text).matchAll(SQL)]);
       if (stmt.some((m) => !/\bwhere\b/i.test(m[0].replace(/--[^\n]*/g, ' ')))) add('sql-no-where', 'deny', 'DELETE or UPDATE without a WHERE clause.', 'add a WHERE clause that names the rows, or run it on a copy first.');
     }
+  }
+  if (pidTargets.length && !found.has(killRule)) { // the process list is read once, and only for a kill by literal PID
+    const outside = outsideSession(pidTargets);
+    if (outside.length) add(killRule, 'deny', 'Process kill of a PID that belongs to another session or to the owner.',
+      `kill only processes that descend from this session (the ones you started); PID ${[...new Set(outside)].join(', ')} cannot be shown to be one of them.${isMain ? '' : ' A subagent has no hatch: ask the orchestrator; the hatch needs the owner words in quotes.'}`);
   }
   return found;
 }

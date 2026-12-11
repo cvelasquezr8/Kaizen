@@ -9,7 +9,7 @@ Everything about the item is written down in the item folder and in memory: chan
 The notes repo that holds the item folders keeps only item information: never dependency folders, clones or worktrees of project repos, anywhere in it. Project code lives in its own repo.
 Evidence: every document, capture, email or file the owner gives for an item is saved in the item's evidence folder and registered in the same turn in an evidence table (file, what it is, date, task). Files that already live elsewhere in the item keep their path, because other notes cite them.
 Order, stable parts first:
-1. Header, 3 lines: goal; the base branch of each repo (also recorded in the item README, Rules); delivery strategy and test runner. Delivery default: one squash commit per repo on a separate delivery branch plus a history bundle of the work commits. Chained PRs only when the owner picks them.
+1. Header, 3 lines plus the `Estimate:` line: goal; the base branch of each repo (also recorded in the item README, Rules); delivery strategy and test runner. Delivery default: one squash commit per repo on a separate delivery branch plus a history bundle of the work commits. Chained PRs only when the owner picks them. Put the `Estimate:` line from `metrics estimate --header` in the plan header.
 2. `## Specs`: S1..Sn. Quote the owner's strings, errors, commands and examples verbatim, in the owner's language. Never summarize. Add nothing the owner did not ask for.
 3. `## Risks`: risks, pre-mortem answers (assume the plan failed; why?), rollback per risky task.
 4. `## Tasks`: the task table.

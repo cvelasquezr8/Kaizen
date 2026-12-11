@@ -1,6 +1,6 @@
 # Reviewer Brief Template
 
-Fill this brief for the second auditor (Codex or another model that did not write the code). `validator` gets the same brief.
+Fill this brief for the second auditor (Codex or another model that did not write the code). `validator` gets the same brief. Start the auditor description with `[Tn/rk]`.
 
 ```
 You are a critical, read-only reviewer. Review finished work against its specs

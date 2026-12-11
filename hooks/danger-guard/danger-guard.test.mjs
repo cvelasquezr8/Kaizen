@@ -44,6 +44,19 @@ before(() => {
   fs.writeFileSync(`${REPO}/ignored.log`, 'x\n'); // ignored
 });
 
+// Fake process tables: the guard never reads the real one in a test. Session of the hook: claude 10 > bash 50 > hook 100.
+// Another session: claude 20 > 2000. 3000 claims 1234 as its parent but was created before it (a reused PID).
+const at = (m) => new Date(Date.UTC(2026, 0, 1, 10, m)).toISOString();
+const proc = (pid, ppid, name, m) => ({ pid, ppid, name, created: at(m) });
+const SESSION = [
+  proc(1, 0, 'explorer.exe', 0), proc(10, 1, 'claude.exe', 1), proc(50, 10, 'bash.exe', 2), proc(100, 50, 'node.exe', 3),
+  proc(123, 10, 'node.exe', 2), proc(1234, 10, 'node.exe', 2), proc(5678, 50, 'node.exe', 3), proc(4000, 1234, 'node.exe', 3),
+  proc(20, 1, 'claude.exe', 1), proc(2000, 20, 'node.exe', 2), proc(3000, 1234, 'node.exe', 1),
+];
+let tables = 0;
+const tableFile = (rows) => { const file = path.join(root, `table-${++tables}.json`); fs.writeFileSync(file, JSON.stringify(rows)); return file; };
+const DEFAULT_TABLE = tableFile(SESSION);
+
 let n = 0;
 const send = (command, { tool = 'Bash', agent, scratch = S, cwd = R, mode = 'enforce', env = {}, raw } = {}) => new Promise((resolve) => {
   const home = fs.mkdtempSync(path.join(root, 'home-'));
@@ -52,7 +65,7 @@ const send = (command, { tool = 'Bash', agent, scratch = S, cwd = R, mode = 'enf
     hook_event_name: 'PreToolUse', session_id: `s${++n}`, cwd, tool_name: tool, tool_input: { command: expand(command) },
     ...(scratch ? { scratchpad_dir: scratch } : {}), ...(agent ? { agent_id: 'a1', agent_type: agent } : {}),
   };
-  const p = spawn(process.execPath, [guard], { env: { ...process.env, KAIZEN_GUARD_HOME: home, ...env } });
+  const p = spawn(process.execPath, [guard], { env: { ...process.env, KAIZEN_GUARD_HOME: home, KAIZEN_GUARD_PROCESS_TABLE: DEFAULT_TABLE, KAIZEN_GUARD_SELF_PID: '100', ...env } });
   let stdout = '';
   let stderr = '';
   p.stdout.on('data', (d) => { stdout += d; });
@@ -409,6 +422,79 @@ test('killing one process by PID stays allowed for the main thread and a subagen
       const r = await send(c, { mode: 'log', agent, tool: toolOf(c) });
       assert.deepEqual([r.status, r.stdout, r.log], [0, '', []], `${agent ?? 'main'}: ${c}`);
     }
+  }
+});
+
+const PID_ENV = (rows) => ({ KAIZEN_GUARD_PROCESS_TABLE: tableFile(rows) });
+
+test('pid kill inside the session is allowed', async () => {
+  for (const c of ['kill 4000', 'taskkill /PID 4000', 'Stop-Process -Id 4000', 'kill 123']) {
+    for (const agent of [undefined, 'worker']) {
+      const r = await send(c, { agent, tool: toolOf(c), mode: 'enforce' });
+      assert.deepEqual([r.status, r.stdout, r.log], [0, '', []], `${agent ?? 'main'}: ${c}`);
+    }
+  }
+});
+
+test('pid kill of another session is denied for main', async () => {
+  for (const c of ['kill 2000', 'kill -9 2000', 'taskkill /F /PID 2000', 'Stop-Process -Id 2000', 'wmic process where processid=2000 delete', 'kill 20']) {
+    const r = await send(c, { mode: 'log', tool: toolOf(c) });
+    assert.equal(problem(r, 'deny', 'process-kill'), '', c);
+    assert.match(r.decision.permissionDecisionReason, /another session or to the owner/, c);
+  }
+});
+
+test('pid kill of another session is denied for a subagent with no hatch', async () => {
+  for (const cmd of ['kill 2000', killHatch('"kill it"') + 'kill 2000']) {
+    const r = await send(cmd, { mode: 'log', agent: 'worker' });
+    assert.equal(problem(r, 'deny', 'subagent-process-kill'), '', cmd);
+    assert.match(r.decision.permissionDecisionReason, /another session or to the owner/);
+  }
+});
+
+test('main hatch with owner quote allows a pid kill outside the session', async () => {
+  const ok = await send(killHatch('"mata ese proceso"') + 'kill 2000', { mode: 'log' });
+  assert.deepEqual([ok.status, ok.stdout, ok.log.map((l) => [l.rule, l.verdict])], [0, '', [['process-kill', 'allow']]]);
+  assert.equal(problem(await send(killHatch('no quotes') + 'kill 2000', { mode: 'log' }), 'deny', 'process-kill'), '');
+});
+
+test('reused pid (child created before its parent) is denied', async () => {
+  assert.equal(problem(await send('kill 3000', { mode: 'log' }), 'deny', 'process-kill'), '');
+});
+
+test('target pid not in the table is denied', async () => {
+  assert.equal(problem(await send('kill 99999', { mode: 'log' }), 'deny', 'process-kill'), '');
+});
+
+test('hook with no claude ancestor denies', async () => {
+  const r = await send('kill 123', { mode: 'log', env: { KAIZEN_GUARD_SELF_PID: '1' } });
+  assert.equal(problem(r, 'deny', 'process-kill'), '');
+  assert.equal(problem(await send('kill 123', { mode: 'log', env: { KAIZEN_GUARD_SELF_PID: '99999' } }), 'deny', 'process-kill'), '');
+});
+
+test('a chain that loops is denied', async () => {
+  const env = PID_ENV([...SESSION, proc(7001, 7002, 'node.exe', 3), proc(7002, 7001, 'node.exe', 3)]);
+  assert.equal(problem(await send('kill 7001', { mode: 'log', env }), 'deny', 'process-kill'), '');
+});
+
+test('two pids, one outside the session, denied', async () => {
+  for (const c of ['kill 123 2000', 'kill 2000 123', 'taskkill /PID 123 /PID 2000']) {
+    assert.equal(problem(await send(c, { mode: 'log' }), 'deny', 'process-kill'), '', c);
+  }
+});
+
+test('process table unavailable denies', async () => {
+  const env = { KAIZEN_GUARD_PROCESS_TABLE: path.join(root, 'no-such-table.json') };
+  assert.equal(problem(await send('kill 123', { mode: 'log', env }), 'deny', 'process-kill'), '');
+  fs.writeFileSync(path.join(root, 'bad-table.json'), 'not json');
+  assert.equal(problem(await send('kill 123', { mode: 'log', env: { KAIZEN_GUARD_PROCESS_TABLE: path.join(root, 'bad-table.json') } }), 'deny', 'process-kill'), '');
+});
+
+test('Stop-Process -Id 1234,5678 checks both', async () => {
+  const ok = await send('Stop-Process -Id 1234,5678', { mode: 'log', tool: 'PowerShell' });
+  assert.deepEqual([ok.status, ok.stdout, ok.log], [0, '', []]);
+  for (const c of ['Stop-Process -Id 1234,2000', 'Stop-Process -Id 2000,5678']) {
+    assert.equal(problem(await send(c, { mode: 'log', tool: 'PowerShell' }), 'deny', 'process-kill'), '', c);
   }
 });
 
