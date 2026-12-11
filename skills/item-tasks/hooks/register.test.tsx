@@ -86,7 +86,6 @@ const world = (on: On, setup: Setup = {}) => {
     registered: [] as string[],
     listed: [] as string[],
     toasts: [] as string[],
-    seats: [] as string[],
   }
   const clock = mock.clock(on, { now: NOW })
   // Holds the next read of the main table until the test lets it go.
@@ -152,7 +151,6 @@ const world = (on: On, setup: Setup = {}) => {
   })
   on('ui.open', (_, e) => {
     calls.opened.push(`${e.id}|${e.title}`)
-    calls.seats.push(`${e.placement}|${e.closeOnEscape}`)
     return { value: { isPlaced: true } }
   })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
@@ -161,6 +159,12 @@ const world = (on: On, setup: Setup = {}) => {
 
   return { files, calls, clock, store, gate, usage, run }
 }
+
+const CARD = {
+  plugin: 'item-tasks',
+  component: 'BesidePrompt',
+  props: { maxColumns: 20, floatRows: 30, floatColumns: 120, isWorking: false, view: {} },
+} as const
 
 const START = { cwd: '/', surface: 'terminal', isInteractive: true } as const
 
@@ -198,8 +202,114 @@ test('the Table button opens the pane', async ($, on) => {
   await ui.press({ key: 'table' })
 
   expect(calls.opened).toEqual(['item-tasks|101 tasks'])
-  expect(calls.seats).toEqual(['full|true'])
   await ui.unmount()
+})
+
+test('on the desktop the Table button toggles a floating card instead of the pane', async ($, on) => {
+  const { calls } = world(on, { title: '101 - x' })
+  on('ui.render', ($, e) => {
+    const { Text } = $.ui.resolve(e)
+
+    return <Text>engine</Text>
+  })
+  await $.session.start(START)
+
+  const closed = await $.ui.mount({ ...CARD, surface: 'desktop' })
+  expect(await closed.find({ type: 'Text', text: /Sample Item/ })).toBeUndefined()
+  await closed.unmount()
+
+  const band = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  await band.press({ key: 'table' })
+  expect(calls.opened).toEqual([])
+
+  const card = await $.ui.mount({ ...CARD, surface: 'desktop' })
+  // A cell of width 0 holding the absolute Box that floats over the chat.
+  const [cell] = (await card.drawn()).children?.[0]?.children ?? []
+  const [float] = cell?.children ?? []
+  expect(cell?.props).toEqual({ width: 0 })
+  expect(float?.props).toMatchObject({ position: 'absolute', anchor: 'above', borderStyle: 'round' })
+  expect((await card.find({ type: 'Text', text: /Sample Item/ }))?.text).toBe('101 · Sample Item')
+  await card.unmount()
+
+  await band.press({ key: 'table' })
+  const again = await $.ui.mount({ ...CARD, surface: 'desktop' })
+  expect(await again.find({ type: 'Text', text: /Sample Item/ })).toBeUndefined()
+  await again.unmount()
+  await band.unmount()
+})
+
+test('the card lists the open tasks and counts the done and dropped ones', async ($, on) => {
+  world(on, { title: '101 - x', files: { [`${DIR}/AUDIT.md`]: AUDIT } })
+  await $.session.start(START)
+  const band = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  await band.press({ key: 'table' })
+  await band.unmount()
+
+  const card = await $.ui.mount({ ...CARD, surface: 'desktop' })
+  const texts = (await card.findAll({ type: 'Text' })).map(t => t.text)
+
+  expect(texts).toContain('B parser (half way)')
+  expect(texts).toContain('C ask')
+  expect(texts).toContain('D live (paused)')
+  expect(texts).toContain('E next')
+  expect(texts).toContain('Done (1) · Dropped (1)')
+  expect(texts.some(text => /A backup|F old/.test(text))).toBe(false)
+  expect(texts).toContain('Final review: 1/2 done · 50% ██████░░░░░')
+  await card.unmount()
+})
+
+test('a card with too little room cuts the list and says how many are left', async ($, on) => {
+  world(on, { title: '101 - x' })
+  await $.session.start(START)
+  const band = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  await band.press({ key: 'table' })
+  await band.unmount()
+
+  const card = await $.ui.mount({ ...CARD, props: { ...CARD.props, floatRows: 8 }, surface: 'desktop' })
+  const texts = (await card.findAll({ type: 'Text' })).map(t => t.text)
+
+  expect(texts).toContain('B parser (half way)')
+  expect(texts).not.toContain('E next')
+  expect(texts).toContain('… 2 more')
+  await card.unmount()
+})
+
+test('with no room the card keeps its title, lists no task and never overflows', async ($, on) => {
+  world(on, { title: '101 - x' })
+  await $.session.start(START)
+  const band = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  await band.press({ key: 'table' })
+  await band.unmount()
+
+  const card = await $.ui.mount({ ...CARD, props: { ...CARD.props, floatRows: 5 }, surface: 'desktop' })
+  const texts = (await card.findAll({ type: 'Text' })).map(t => t.text)
+
+  expect(texts).toContain('101 · Sample Item')
+  expect(texts.some(text => /B parser|more/.test(text))).toBe(false)
+  expect((await card.find({ type: 'Text', text: /Sample Item/ }))?.props.wrap).toBe('truncate-end')
+  await card.unmount()
+})
+
+test('the card stays on the desktop and says when the item has no STATUS.md', async ($, on) => {
+  const { files } = world(on, { title: '101 - x' })
+  on('ui.render', ($, e) => {
+    const { Text } = $.ui.resolve(e)
+
+    return <Text>engine</Text>
+  })
+  delete files[`${DIR}/STATUS.md`]
+  await $.session.start(START)
+  const band = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  await band.press({ key: 'table' })
+  await band.unmount()
+
+  const terminal = await $.ui.mount({ ...CARD, surface: 'terminal' })
+  expect((await terminal.findAll({ type: 'Text' })).map(t => t.text)).toEqual(['engine'])
+  await terminal.unmount()
+
+  const card = await $.ui.mount({ ...CARD, surface: 'desktop' })
+  expect((await card.find({ type: 'Text', text: /No STATUS\.md/ }))?.text).toBe('No STATUS.md in 101 - Sample Item.')
+  await card.unmount()
 })
 
 test('with no item the band reads 0/0, and a survey still hides it', async ($, on) => {
@@ -385,42 +495,6 @@ test('the pane lists the groups in order with their counts', async ($, on) => {
     expect(await ui.find({ type: 'Text', text: /Final review/ })).toBeUndefined()
     await ui.unmount()
   }
-})
-
-test('the full seat draws each table as markdown, grouped in order', async ($, on) => {
-  world(on, { title: '101 - x', files: { [`${DIR}/AUDIT.md`]: AUDIT } })
-  await $.session.start(START)
-
-  const ui = await $.ui.mount({ ...PANE, props: { ...PANE.props, placement: 'full' }, surface: 'desktop' })
-  const tables = (await ui.findAll({ type: 'Markdown' })).map(t => t.text)
-
-  expect(tables).toHaveLength(2)
-  expect(tables[0].split('\n')).toEqual([
-    '| State | Task | Note |',
-    '|---|---|---|',
-    '| In progress | B parser | half way |',
-    '| Question | C ask |  |',
-    '| Blocked | D live | paused |',
-    '| Pending | E next |  |',
-    '| Done | A backup |  |',
-    '| Dropped | F old | replaced |',
-  ])
-  expect(tables[1]).toContain('| Pending | Publish |  |')
-  expect((await ui.find({ type: 'Text', text: /Final review \(AUDIT\.md\)/ }))?.text).toBe('Final review (AUDIT.md)')
-  await ui.unmount()
-})
-
-test('the full seat keeps an escaped pipe inside its cell', async ($, on) => {
-  world(on, {
-    title: '101 - x',
-    files: { [`${DIR}/STATUS.md`]: '| Task | State |\n|---|---|\n| A \\| B | pending (x \\| y) |\n' },
-  })
-  await $.session.start(START)
-
-  const ui = await $.ui.mount({ ...PANE, props: { ...PANE.props, placement: 'full' }, surface: 'desktop' })
-
-  expect((await ui.find({ type: 'Markdown' }))?.text).toContain('| Pending | A \\| B | x \\| y |')
-  await ui.unmount()
 })
 
 test('the pane adds the final review only when AUDIT.md exists', async ($, on) => {
@@ -927,7 +1001,7 @@ test('a state hook that throws while the countdown ticks leaves the countdown ru
   expect((await bandText1($, /^· \d+:\d\d/))?.text).toBe('· 4:08')
 })
 
-test('the footer experiments are gone: no cell beside the prompt and no hint line tree', async ($, on) => {
+test('the footer experiments are gone: no cell beside the prompt while the card is closed and no hint line tree', async ($, on) => {
   world(on, { title: '101 - x' })
   engineCell(on)
   await $.session.start(START)

@@ -37,6 +37,8 @@ declare module 'claude-code' {
       clockNow: number
       // The totals of the last test run a shell tool finished; null before any.
       tests: Shaped<{ passed: number; failed: number } | null>
+      // True while the floating card over the chat is shown; the Table button toggles it.
+      isCardOpen: boolean
     }
   }
 }

@@ -50,6 +50,7 @@ const hasRoot = atom({ plugin: 'item-tasks', key: 'hasRoot' } as const, true)
 const usage = atom({ plugin: 'item-tasks', key: 'usage' } as const, { usd: null, expiresAt: null }, { shape: 'usage-1' })
 const clockNow = atom({ plugin: 'item-tasks', key: 'clockNow' } as const, 0)
 const tests = atom({ plugin: 'item-tasks', key: 'tests' } as const, null, { shape: 'tests-1' })
+const isCardOpen = atom({ plugin: 'item-tasks', key: 'isCardOpen' } as const, false)
 
 // A trailing slash goes, except on the top of a drive or of the file system.
 const toPath = (path: string) => path.trim().replace(/\\/g, '/').replace(/([^/:])\/+$/, '$1')
@@ -112,26 +113,17 @@ const stored = (write: Promise<unknown>) =>
     () => false,
   )
 
-// Opened over the whole window, like an expanded table: Escape closes it.
 const open = ($: EngineInterface, current: ItemTasksView | null) =>
   $.ui
-    .open({
-      id: PANE,
-      title: current === null ? 'Item tasks' : `${current.item.id} tasks`,
-      placement: 'full',
-      closeOnEscape: true,
-    })
+    .open({ id: PANE, title: current === null ? 'Item tasks' : `${current.item.id} tasks` })
     .catch(() => undefined)
 
-// Cells come from the parsed table, so a pipe in them is still escaped and they hold no line break.
-const markdownTable = (rows: ItemTasksRow[]) =>
-  [
-    '| State | Task | Note |',
-    '|---|---|---|',
-    ...groupRows(rows).flatMap(group =>
-      group.rows.map(row => `| ${group.title} | ${row.task} | ${row.note} |`),
-    ),
-  ].join('\n')
+// The card lists the open tasks; the finished ones are only counted, so it stays short.
+const COUNTED = ['Done', 'Dropped']
+const CARD_WIDTH = 96
+const STATE_WIDTH = 12
+// shortcut: a fixed dark card that suits the dark theme; read the person's theme if a light one needs it.
+const CARD_BACKGROUND = '#262626'
 
 // Held beside the hooks: a helper that takes $ must be declared at the top of the file.
 let startTitle: string | undefined
@@ -388,7 +380,13 @@ export const register: Register = (on, options) => {
               <Text color={part.isWarning ? 'warning' : undefined}>{` · ${part.text}`}</Text>
             ))}
           </Box>
-          <Button key="table" label="Table" onPress={() => open($, current)} />
+          <Button
+            key="table"
+            label="Table"
+            onPress={() =>
+              e.surface === 'desktop' ? update($, isCardOpen, isOpen => !isOpen) : open($, current)
+            }
+          />
           {usd === null ? null : <Text dimColor>{`· $${usd.toFixed(2)}`}</Text>}
           {run === null ? null : run.failed === 0 ? (
             <Text color="success">{`· ✓ ${run.passed} tests`}</Text>
@@ -409,7 +407,7 @@ export const register: Register = (on, options) => {
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const current = await read($, view)
     const isRootSet = await read($, hasRoot)
-    const { Box, Markdown, Text } = $.ui.resolve(e)
+    const { Box, Text } = $.ui.resolve(e)
 
     if (current === null) {
       return (
@@ -430,11 +428,7 @@ export const register: Register = (on, options) => {
             </Text>
           ))}
         </Box>
-        {e.props.placement === 'full' ? (
-          <Box marginTop={1}>
-            <Markdown text={markdownTable(rows)} />
-          </Box>
-        ) : groupRows(rows).map(group => (
+        {groupRows(rows).map(group => (
           <Box flexDirection="column" marginTop={1}>
             <Text weight="semibold">{`${group.title} (${group.rows.length})`}</Text>
             {group.rows.map(row => (
@@ -458,6 +452,81 @@ export const register: Register = (on, options) => {
           section(`${current.item.id} · ${current.item.name}`, current.status)
         )}
         {current.audit === null ? null : section('Final review (AUDIT.md)', current.audit)}
+      </Box>
+    )
+  })
+
+  // A cell of width 0 takes no room beside the prompt; its absolute Box floats over the chat.
+  // Only the desktop opens the card, so only the desktop draws it.
+  on('ui.render', { component: 'BesidePrompt' }, async ($, e, next) => {
+    if (e.surface !== 'desktop' || !(await read($, isCardOpen))) {
+      return next(e)
+    }
+
+    const current = await read($, view)
+    const isRootSet = await read($, hasRoot)
+    const { Box, Text } = $.ui.resolve(e)
+    const status = current?.status ?? []
+    const groups = groupRows(status)
+    const open = groups.filter(group => !COUNTED.includes(group.title))
+    const counted = groups.filter(group => COUNTED.includes(group.title))
+    const countLine = counted.map(group => `${group.title} (${group.rows.length})`).join(' · ')
+    const audit = current?.audit ?? null
+    // Two border rows, the title, the summary, then the optional count and final review lines;
+    // every line is cut at the edge, so each one takes exactly one row.
+    const room =
+      e.props.floatRows - 4 - (countLine === '' ? 0 : 1) - (audit === null || audit.length === 0 ? 0 : 1)
+    const rows = open.flatMap(group => group.rows.map(row => ({ state: group.title, row })))
+    const shown = room < 1 ? [] : rows.length > room ? rows.slice(0, room - 1) : rows
+
+    return (
+      <Box width={0}>
+        <Box
+          position="absolute"
+          anchor="above"
+          right={0}
+          width={Math.min(e.props.floatColumns, CARD_WIDTH)}
+          flexDirection="column"
+          paddingX={1}
+          borderStyle="round"
+          borderColor="subtle"
+          backgroundColor={CARD_BACKGROUND}
+        >
+          {current === null ? (
+            <Text dimColor wrap="truncate-end">
+              {isRootSet ? 'No item for this session. Use /item-tasks NNN.' : NO_ROOT}
+            </Text>
+          ) : (
+            <Box flexDirection="column">
+              <Text weight="bold" wrap="truncate-end">{`${current.item.id} · ${current.item.name}`}</Text>
+              <Box>
+                {current.status === null ? (
+                  <Text dimColor wrap="truncate-end">{`No STATUS.md in ${current.item.folder}.`}</Text>
+                ) : null}
+                {current.status === null ? null : summaryParts(status, '').map((part, index) => (
+                  <Text color={part.isWarning ? 'warning' : undefined} wrap="truncate-end">
+                    {index === 0 ? part.text : ` · ${part.text}`}
+                  </Text>
+                ))}
+              </Box>
+              {shown.map(({ state, row }) => (
+                <Box gap={1}>
+                  <Box width={STATE_WIDTH} flexShrink={0}>
+                    <Text dimColor>{state}</Text>
+                  </Box>
+                  <Text wrap="truncate-end">{row.note === '' ? row.task : `${row.task} (${row.note})`}</Text>
+                </Box>
+              ))}
+              {room >= 1 && shown.length < rows.length ? (
+                <Text dimColor>{`… ${rows.length - shown.length} more`}</Text>
+              ) : null}
+              {countLine === '' ? null : <Text dimColor wrap="truncate-end">{countLine}</Text>}
+              {audit === null || audit.length === 0 ? null : (
+                <Text wrap="truncate-end">{`Final review: ${summaryParts(audit, '').map(part => part.text).join(' · ')}`}</Text>
+              )}
+            </Box>
+          )}
+        </Box>
       </Box>
     )
   })
