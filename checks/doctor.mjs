@@ -9,6 +9,8 @@
 // The judge rules live inside sensitive-path-guard and deny in every mode: `OK guard-judge: enforce` when that guard is OK
 // and really denies a subagent's read of the judge store. The SubagentStop tripwire is advisory (onFailure does not apply to
 // it): `OK hook-tripwire: advisory` when it and the judge tools it imports are installed, wired, and write a verdict.
+// `instructions-core` reads the instruction-load log of the instructions-log hook: OK when the latest session loaded
+// ~/.claude/CLAUDE.md and it holds the core markers, BROKEN when that session's records lack it, UNKNOWN with no records yet.
 // UNKNOWN: the item could not be read or parsed. Parser messages and config values are never printed.
 //
 // Usage: node checks/doctor.mjs [--home <dir>] [--kaizen <dir>] [--project <dir>]   (default: the home folder and the repo root)
@@ -335,6 +337,29 @@ check('hook-tripwire', () => {
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// Proof that the core block really loaded: the instructions-log hook records every instruction file Claude Code loads
+// (<kaizen>/logs/instructions.jsonl). In the session of the last valid record, ~/.claude/CLAUDE.md must be among the loads
+// and must hold the core markers. No log or no valid record yet is UNKNOWN, not BROKEN: no session has run since the hook
+// was installed; so is a latest session with no session_start record (trimmed out of the log, or resumed/subagent).
+// Damaged lines are skipped.
+check('instructions-core', () => {
+  const records = (readText(path.join(installedKaizen, 'logs', 'instructions.jsonl')) ?? '').split(/\r?\n/).flatMap((l) => {
+    try { const r = JSON.parse(l); return isObject(r) && typeof r.session === 'string' && typeof r.file === 'string' ? [r] : []; } catch { return []; }
+  });
+  if (!records.length) return ['UNKNOWN', 'no instruction loads recorded yet; start a new session to record'];
+  const session = records.at(-1).session;
+  const mine = records.filter((r) => r.session === session);
+  const who = `session ${session.slice(0, 8)} (${mine.length} records)`;
+  const user = path.join(claude, 'CLAUDE.md');
+  const starts = mine.filter((r) => r.loadReason === 'session_start');
+  if (!starts.length) return ['UNKNOWN', `session ${session.slice(0, 8)} start not in the log (trimmed, or a resumed/subagent session); start a new session to record`];
+  if (!starts.some((r) => samePath(r.file, user))) return ['BROKEN', `${who} did not load ${user}; the core block is not in effect`];
+  const all = (readText(user) ?? '').split(/\r?\n/);
+  const [s, e] = [all.indexOf(START), all.indexOf(END)];
+  if (s < 0 || e < s) return ['BROKEN', `${who} loaded ${user}, but it has no core markers (start line followed by end line); run the Core install step`];
+  return ['OK', `${who} loaded the Kaizen core block`];
 });
 
 check('tools', () => {

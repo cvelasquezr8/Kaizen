@@ -72,6 +72,13 @@
           { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/item-context/item-context.mjs\"", "timeout": 10 }
         ]
       }
+    ],
+    "InstructionsLoaded": [
+      {
+        "hooks": [
+          { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/instructions-log/instructions-log.mjs\"", "timeout": 5 }
+        ]
+      }
     ]
   }
 }

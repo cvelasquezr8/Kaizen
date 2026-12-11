@@ -49,8 +49,14 @@ function profile(kaizen = REPO) {
   w(`${claude}/settings.json`, JSON.stringify(JSON.parse(snippet), null, 2));
   fs.cpSync(`${kaizen}/hooks`, `${claude}/kaizen/hooks`, { recursive: true });
   fs.cpSync(`${kaizen}/tools`, `${claude}/kaizen/tools`, { recursive: true });
-  return { home, claude, kaizen, bin: tmp() };
+  const p = { home, claude, kaizen, bin: tmp() };
+  logInstructions(p, [{ session: SESSION, file: `${claude}/CLAUDE.md`, memoryType: 'User', loadReason: 'session_start' }]);
+  return p;
 }
+
+// The instruction-load log the instructions-log hook writes: one JSON line per record (a string is written as it is).
+const SESSION = 'a1b2c3d4-0000-4000-8000-000000000001';
+const logInstructions = (p, records) => w(`${p.claude}/kaizen/logs/instructions.jsonl`, records.map((r) => `${typeof r === 'string' ? r : JSON.stringify({ time: '2026-12-11T00:00:00.000Z', ...r })}\n`).join(''));
 
 // A profile whose Kaizen clone has no vendored ponytail skill, so the ponytail adapter has no skill source.
 function profileWithoutPonytail() {
@@ -911,4 +917,75 @@ test('the tripwire smoke writes only into a temporary judge home', () => {
   assert.equal(line(r, 'hook-tripwire'), 'OK hook-tripwire: advisory', r.out);
   assert.equal(snapshot(p.home), before);
   assert.deepEqual(fs.readdirSync(named), []);
+});
+
+test('instructions-core is OK when the latest session loaded the user CLAUDE.md and it holds the core markers', () => {
+  const p = profile();
+  const r = run(p);
+  assert.equal(line(r, 'instructions-core'), 'OK instructions-core: session a1b2c3d4 (1 records) loaded the Kaizen core block', r.out);
+  assert.equal(r.code, 0, r.out);
+  logInstructions(p, [
+    { session: SESSION, file: `${p.claude}/CLAUDE.md`, memoryType: 'User', loadReason: 'session_start' },
+    { session: SESSION, file: `${p.claude}/RTK.md`, memoryType: 'User', loadReason: 'include', parent: `${p.claude}/CLAUDE.md` },
+    { session: SESSION, file: `${p.home}/work/CLAUDE.md`, memoryType: 'Project', loadReason: 'session_start' },
+  ]);
+  assert.match(line(run(p), 'instructions-core') ?? '', /^OK instructions-core: session a1b2c3d4 \(3 records\) /);
+});
+
+test('instructions-core judges only the most recent session and ignores damaged log lines', () => {
+  const p = profile();
+  const user = { file: `${p.claude}/CLAUDE.md`, memoryType: 'User', loadReason: 'session_start' };
+  const project = { file: `${p.home}/work/CLAUDE.md`, memoryType: 'Project', loadReason: 'session_start' };
+  logInstructions(p, [{ session: 'older-session', ...project }, 'not json', '{"session":3}', { session: SESSION, ...user }, '{broken']);
+  assert.match(line(run(p), 'instructions-core') ?? '', /^OK instructions-core: session a1b2c3d4 /);
+  logInstructions(p, [{ session: 'older-session', ...user }, { session: SESSION, ...project }]);
+  const r = run(p);
+  assert.match(line(r, 'instructions-core') ?? '', /^BROKEN instructions-core: session a1b2c3d4 .*1 records.*CLAUDE\.md/, r.out);
+  assert.equal(r.code, 1);
+});
+
+test('instructions-core is BROKEN when the session records exist but the user CLAUDE.md is not among them', () => {
+  const p = profile();
+  logInstructions(p, [{ session: SESSION, file: `${p.home}/.claude-other/CLAUDE.md`, memoryType: 'User', loadReason: 'session_start' }]);
+  const r = run(p);
+  assert.match(line(r, 'instructions-core') ?? '', /^BROKEN instructions-core: session a1b2c3d4 /, r.out);
+  assert.equal(r.code, 1);
+});
+
+test('instructions-core is UNKNOWN when the latest session has no session_start record (trimmed, resumed or subagent)', () => {
+  const p = profile();
+  logInstructions(p, [{ session: SESSION, file: `${p.home}/work/CLAUDE.md`, memoryType: 'Project', loadReason: 'nested_traversal' }]);
+  const r = run(p);
+  assert.match(line(r, 'instructions-core') ?? '', /^UNKNOWN instructions-core: session a1b2c3d4 start not in the log .*start a new session/, r.out);
+  assert.equal(r.code, 3, r.out);
+});
+
+test('instructions-core is BROKEN when the loaded CLAUDE.md has no core markers', () => {
+  const p = profile();
+  w(`${p.claude}/CLAUDE.md`, '# Only my notes\r\n');
+  assert.match(line(run(p), 'instructions-core') ?? '', /^BROKEN instructions-core: session a1b2c3d4 .*markers/);
+  w(`${p.claude}/CLAUDE.md`, `${S}\r\nno end marker\r\n`);
+  assert.match(line(run(p), 'instructions-core') ?? '', /^BROKEN instructions-core: .*markers/);
+  w(`${p.claude}/CLAUDE.md`, `${E}\r\n${S}\r\n`);
+  assert.match(line(run(p), 'instructions-core') ?? '', /^BROKEN instructions-core: .*markers/);
+  fs.rmSync(`${p.claude}/CLAUDE.md`);
+  assert.match(line(run(p), 'instructions-core') ?? '', /^BROKEN instructions-core: .*markers/);
+});
+
+test('instructions-core is UNKNOWN, never BROKEN, when there is no log or no usable record yet', () => {
+  for (const records of [null, [], ['', 'not json', '{"session":"s"}', '{"file":"x"}']]) {
+    const p = profile();
+    if (records === null) fs.rmSync(`${p.claude}/kaizen/logs`, { recursive: true });
+    else logInstructions(p, records);
+    const r = run(p);
+    assert.match(line(r, 'instructions-core') ?? '', /^UNKNOWN instructions-core: .*start a new session/, r.out);
+    assert.equal(r.code, 3, r.out);
+  }
+});
+
+test('instructions-core matches the user CLAUDE.md path whatever the slashes (and the case on Windows)', () => {
+  const p = profile();
+  const file = process.platform === 'win32' ? `${p.claude}/CLAUDE.md`.replace(/\//g, '\\').toUpperCase() : `${p.claude}//CLAUDE.md`;
+  logInstructions(p, [{ session: SESSION, file, memoryType: 'User', loadReason: 'session_start' }]);
+  assert.match(line(run(p), 'instructions-core') ?? '', /^OK instructions-core: /);
 });

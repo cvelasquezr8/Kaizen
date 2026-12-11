@@ -69,6 +69,13 @@ test('a guard whose snippet entry lacks onFailure block fails, also when it is n
   assert.match(none.out, /^FAIL demo-guard \| snippet entry has onFailure "block"/m);
 });
 
+test('a guard imported as a namespace still needs onFailure block in the snippet', () => {
+  const ns = "import * as core from '../lib/guard-core.mjs';\ncore.runGuard({ name: 'demo-note', rules: [] });\n";
+  const r = run(root((d) => write(`${d}/hooks/demo-note/demo-note.mjs`, `// class: advisory - x\n${ns}`))) ;
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /^FAIL demo-note \| snippet entry has onFailure "block"/m);
+});
+
 test('a guard whose test has no forced-failure case fails', () => {
   const r = run(root((d) => write(`${d}/hooks/demo-guard/demo-guard.test.mjs`, "import { test } from 'node:test';\ntest('x', () => {});\n")));
   assert.equal(r.code, 1, r.out);
@@ -87,6 +94,14 @@ test('an advisory hook needs a class: advisory header line with a reason', () =>
   // A header further down than the first lines of the file is not a header.
   const late = run(root((d) => write(`${d}/hooks/demo-note/demo-note.mjs`, `${'// filler\n'.repeat(60)}// class: advisory - late reason\n`)));
   assert.equal(late.code, 1);
+});
+
+test('an advisory hook may import guardHome from the guard core without becoming a guard', () => {
+  const note = `#!/usr/bin/env node\n// class: advisory - fails open on purpose: it only logs.\nimport { guardHome } from '../lib/guard-core.mjs';\nconsole.log(guardHome);\n`;
+  const r = run(root((d) => write(`${d}/hooks/demo-note/demo-note.mjs`, note)));
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /^PASS demo-note \| advisory header/m);
+  assert.doesNotMatch(r.out, /demo-note \| has a test file/);
 });
 
 test('a hook folder with no script is reported', () => {

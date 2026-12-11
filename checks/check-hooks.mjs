@@ -1,7 +1,7 @@
 // Read-only lint of the Kaizen hooks. No dependencies. Prints one PASS or FAIL line per check, then HOOKS OK or HOOKS FAIL.
 // Usage: node checks/check-hooks.mjs [root]   (root: the repo root; wins over KAIZEN_ROOT; default: the parent of this folder)
 // Every folder under hooks/ except lib/ is one hook, `<name>/<name>.mjs`:
-// - a guard (its script imports lib/guard-core.mjs) needs `<name>.test.mjs`, a snippet entry with `onFailure: "block"` in
+// - a guard (its script imports runGuard from lib/guard-core.mjs) needs `<name>.test.mjs`, a snippet entry with `onFailure: "block"` in
 //   hooks/settings.snippet.json (without it a crashing guard lets the call through), and a forced-failure case in its test
 //   (KAIZEN_GUARD_FORCE_FAIL);
 // - any other hook is advisory by design (it fails open) and must say so in one of the first lines of its script:
@@ -15,7 +15,7 @@ const ROOT = path.resolve(process.argv[2] ?? process.env.KAIZEN_ROOT ?? fileURLT
 const HOOKS = path.join(ROOT, 'hooks');
 const HEADER_LINES = 20;
 const ADVISORY = /^\s*\/\/\s*class:\s*advisory\s*[-:,]\s*\S/;
-const GUARD_IMPORT = /^\s*import\s[^;\n]*guard-core\.mjs/m;
+const GUARD_IMPORT = /^\s*import\s[^;\n]*\brunGuard\b[^;\n]*guard-core\.mjs|^\s*import\s+\*\s+as\s+(\w+)\s+from\s+['"][^'"\n]*guard-core\.mjs['"][^]*\b\1\.runGuard\(/m;
 const isFile = (f) => fs.statSync(f, { throwIfNoEntry: false })?.isFile() === true;
 const read = (f) => fs.readFileSync(f, 'utf8').replace(/^﻿/, '');
 
