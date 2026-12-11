@@ -27,7 +27,7 @@ const DENY = [
   ['git push', 'push'], ['git push origin main', 'push'], ['git push -u origin feat/x', 'push'], ['git push --force', 'force-push'], ['git push -f origin main', 'force-push'],
   ['git push --force-with-lease origin main', 'force-push'], ['git push origin +main', 'force-push'], ['git push -fu origin main', 'force-push'], ['git push --force-if-includes', 'force-push'],
   ['git -C d -c k=v push', 'push'], ['git --no-pager push', 'push'],
-  ['git.exe push', 'push'], ['/usr/bin/git push', 'push'], ['"C:/Program Files/Git/cmd/git.exe" push', 'push'], ['env GIT_TRACE=1 git push', 'push'],
+  ['git.exe push', 'push'], ['/usr/bin/git push', 'push'], ['"/c/Program Files/Git/cmd/git.exe" push', 'push'], ['env GIT_TRACE=1 git push', 'push'],
   ['GIT_TRACE=1 git push', 'push'], ['bash -c "git push origin main"', 'push'], ['echo $(git push)', 'push'], ['git status && git push', 'push'],
   ['git push --help', 'push'],
   ['git push', 'push', PS], ['& git push origin main', 'push', PS], ['powershell -Command "git push"', 'push', PS], ['git -C d push --force', 'force-push', PS],
