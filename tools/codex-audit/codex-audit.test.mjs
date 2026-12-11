@@ -23,6 +23,8 @@ const FAKE = [
   "if (mode === 'quota') { console.error(\"ERROR: You've hit your usage limit.\"); process.exit(1); }",
   "if (mode === 'jsonquota') { console.log(JSON.stringify({ type: 'error', message: \"You've hit your usage limit.\" })); process.exit(1); }",
   "if (mode === 'echo') { console.log('user: audit how we handle the usage limit error'); console.error('ERROR: network down'); process.exit(1); }",
+  "if (mode === 'tokens') { console.log('final message\\ntokens used\\n9999\\nmore'); console.error('tokens used\\n103,132'); process.exit(0); }",
+  "if (mode === 'tokensout') { console.log('tokens used\\n9999'); process.exit(0); }",
   "console.error('ERROR: network down'); process.exit(7);",
 ].join('\n');
 
@@ -322,4 +324,21 @@ test('auditor-prompt.md lists every FALLBACK reason the tool can print', () => {
   assert.ok(reasons.length >= 3, `found ${reasons}`);
   const prompt = fs.readFileSync(promptPath, 'utf8');
   for (const reason of reasons) assert.ok(prompt.includes(`\`${reason}\``), `auditor-prompt.md does not list ${reason}`);
+});
+
+test('U9 tokens: the count comes from codex stderr only and is printed once as codex-audit: tokens=<n> before the account line', () => {
+  const { r, lines } = run({ first: 'tokens' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(lines.filter((l) => l.startsWith('codex-audit: tokens=')).length, 1);
+  assert.equal(lines.at(-2), 'codex-audit: tokens=103132');
+  assert.equal(lines.at(-1), 'codex-audit: account=default');
+  assert.match(r.stdout, /tokens used\r?\n9999/);
+});
+
+test('U9 tokens: a pair that only appears on stdout prints no tokens line', () => {
+  const { r, lines } = run({ first: 'tokensout' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(lines.filter((l) => l.startsWith('codex-audit: tokens=')), []);
+  const ok = run({ first: 'ok' });
+  assert.deepEqual(ok.lines.filter((l) => l.startsWith('codex-audit: tokens=')), []);
 });

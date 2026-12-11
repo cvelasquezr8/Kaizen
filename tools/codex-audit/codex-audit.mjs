@@ -13,6 +13,7 @@
 //        any other value is codex's own exit code.
 // Stdin: read once when it is not a TTY and replayed to each attempt, so a retry sees the same prompt.
 // Status lines go to stderr, prefixed `codex-audit:`; codex's stdout and stderr pass through on their own streams.
+// After each codex run, `codex-audit: tokens=<n>` is printed when codex's own stderr holds a `tokens used` pair.
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -112,17 +113,25 @@ async function readStdin() {
   return Buffer.concat(chunks);
 }
 
-// Runs the command once, streaming its output to ours. Resolves { code, output } or { missing: true }.
+// The count from the last `tokens used` pair in codex's own stderr (digits only), or null. Stdout is never read: it carries
+// the echoed final message, which can quote such a pair.
+export function tokensUsed(stderr) {
+  const m = [...stderr.replace(ANSI, '').matchAll(/^tokens used[ \t]*\r?\n(\d[\d,]*)/gm)].at(-1);
+  return m ? m[1].replaceAll(',', '') : null;
+}
+
+// Runs the command once, streaming its output to ours. Resolves { code, output, stderr } or { missing: true }.
 function runCodex(cmd, env, input) {
   return new Promise((resolve) => {
     const child = spawn(cmd.file, cmd.args, { stdio: [input ? 'pipe' : 'inherit', 'pipe', 'pipe'], env });
     if (input) { child.stdin.on('error', () => {}); child.stdin.end(input); }
     let output = '';
+    let stderr = '';
     for (const [stream, sink] of [[child.stdout, process.stdout], [child.stderr, process.stderr]]) {
-      stream.on('data', (d) => { output += d; sink.write(d); });
+      stream.on('data', (d) => { output += d; if (stream === child.stderr) stderr += d; sink.write(d); });
     }
-    child.on('error', (e) => resolve(e.code === 'ENOENT' ? { missing: true } : { code: 1, output: String(e) }));
-    child.on('close', (code) => resolve({ code: code ?? 1, output }));
+    child.on('error', (e) => resolve(e.code === 'ENOENT' ? { missing: true } : { code: 1, output: String(e), stderr: '' }));
+    child.on('close', (code) => resolve({ code: code ?? 1, output, stderr }));
   });
 }
 
@@ -146,6 +155,8 @@ export async function main(args, env = process.env) {
   for (const [i, account] of accounts.entries()) {
     const r = await runCodex(cmd, account.env, input);
     if (r.missing) return fallback('codex-missing');
+    const tokens = tokensUsed(r.stderr);
+    if (tokens !== null) console.error(`codex-audit: tokens=${tokens}`);
     if (r.code === 0) { console.error(`codex-audit: account=${account.name}`); return 0; }
     if (!isOutOfQuota(r.output)) return r.code;
     if (i < accounts.length - 1 && !isFile(path.join(accounts[i + 1].env.CODEX_HOME, 'auth.json'))) return fallback('second-not-logged-in');

@@ -36,7 +36,7 @@ The first account is whatever codex uses by default (an inherited `CODEX_HOME`, 
 
 | Exit | Meaning |
 |---|---|
-| 0 | the audit succeeded; the last line is `codex-audit: account=default` or `codex-audit: account=second` |
+| 0 | the audit succeeded; after `codex-audit: tokens=<n>` (printed only when codex's own stderr has a `tokens used` pair; the echoed message on stdout is never read), the last line is `codex-audit: account=default` or `codex-audit: account=second` |
 | 3 | fallback: no Codex audit ran to completion (see below) |
 | 2 | no arguments (usage), or a Windows `.cmd` shim whose node script cannot be determined |
 | other | codex's own exit code: a failure that is not a quota error (no retry, not a fallback) |
