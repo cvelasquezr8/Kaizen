@@ -29,7 +29,7 @@ Writes: goal, brief, gap register and teach-back (brain), the feature document w
 Read next: `method/discovery.md`, then `method/planning.md`.
 
 ## Switching lanes
-Say the switch in one line: `Lane: Item (was Change): <reason>`. Never switch silently.
+Say the switch in one line: `Kaizen: Item (was Change): <reason>`. Never switch silently.
 - Change to Item: a second session is needed; a business rule is unverified; no validator can be written yet; the scope grew past one understood change; a worker asks a design question the evidence cannot answer. Stop writing. Keep the valid diff. Start discovery. Log the owner's request verbatim as L1. Mark a finished part done only if its validator was observed.
 - Answer to Change or Item: only after the owner clearly orders the change.
 - Item to Change: discovery shows one understood change. Keep the existing task table and its evidence. Mark the remaining rows `dropped` with the reason "moved to Change lane". Create no new Item artifacts.

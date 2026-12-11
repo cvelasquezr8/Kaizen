@@ -6,7 +6,7 @@ Every path in the last table is relative to the Kaizen repo root. Whoever adopts
 KAIZEN_ROOT=<local path of your Kaizen clone>
 
 ## Lanes
-Pick one lane per request. Name it in one line before acting (`Lane: Answer`, `Lane: Change` or `Lane: Item`).
+Pick one lane per request. Name it in one line before acting (`Kaizen: Answer`, `Kaizen: Change` or `Kaizen: Item`).
 
 - Answer: read-only. Explain, investigate, review, compare, propose. Writes no project files. Memory saves are always allowed. If the intent is unclear, ask one question and stay read-only.
 - Change: one understood change, any number of files. Start with a short plan: a validator command and an `Expected:` line. Small ODD (organic driven development): explore in proportion to the request, observe a failing test (RED) before the fix when a runnable test exists, then GREEN, then run the focused test and the suite once each. Close with "Done means" (validator plus two auditors).

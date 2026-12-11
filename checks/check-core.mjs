@@ -52,7 +52,7 @@ const section = (name) => {
 const required = {
   Header: ["~/.claude/CLAUDE.md", "Information only", "KAIZEN_ROOT", "relative to the Kaizen repo root",
     "Status: v1 (method docs, templates, roadmap and changelog exist)."],
-  Lanes: ["Lane: Answer", "read-only", "Writes no project files", "Memory saves are always allowed",
+  Lanes: ["Kaizen: Answer", "Kaizen: Change", "Kaizen: Item", "read-only", "Writes no project files", "Memory saves are always allowed",
     "a validator command and an `Expected:` line", "Close with \"Done means\"", "discovery gate", "exact words", "Item-only"],
   "Who decides": ["The owner decides product and business questions", "latest Opus model", "The orchestrator owns git",
     "Sonnet at high effort", "Workers never commit", "Workers never decide", "never authored the work",
