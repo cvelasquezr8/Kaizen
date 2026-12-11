@@ -118,10 +118,9 @@ const open = ($: EngineInterface, current: ItemTasksView | null) =>
     .open({ id: PANE, title: current === null ? 'Item tasks' : `${current.item.id} tasks` })
     .catch(() => undefined)
 
-// The card lists the open tasks; the finished ones are only counted, so it stays short.
-const COUNTED = ['Done', 'Dropped']
 const CARD_WIDTH = 96
-const STATE_WIDTH = 12
+// The card body needs its tabs row, one task row and its footer.
+const CARD_MIN_ROWS = 3
 // shortcut: a fixed dark card that suits the dark theme; read the person's theme if a light one needs it.
 const CARD_BACKGROUND = '#262626'
 
@@ -465,19 +464,18 @@ export const register: Register = (on, options) => {
 
     const current = await read($, view)
     const isRootSet = await read($, hasRoot)
-    const { Box, Text } = $.ui.resolve(e)
+    const { Box, Client, Text } = $.ui.resolve(e)
     const status = current?.status ?? []
-    const groups = groupRows(status)
-    const open = groups.filter(group => !COUNTED.includes(group.title))
-    const counted = groups.filter(group => COUNTED.includes(group.title))
-    const countLine = counted.map(group => `${group.title} (${group.rows.length})`).join(' · ')
     const audit = current?.audit ?? null
-    // Two border rows, the title, the summary, then the optional count and final review lines;
+    const hasAudit = audit !== null && audit.length > 0
+    // Two border rows, the title and the summary, then the final review line when there is one;
     // every line is cut at the edge, so each one takes exactly one row.
-    const room =
-      e.props.floatRows - 4 - (countLine === '' ? 0 : 1) - (audit === null || audit.length === 0 ? 0 : 1)
-    const rows = open.flatMap(group => group.rows.map(row => ({ state: group.title, row })))
-    const shown = room < 1 ? [] : rows.length > room ? rows.slice(0, room - 1) : rows
+    const room = e.props.floatRows - 4 - (hasAudit ? 1 : 0)
+    const rows = groupRows(status).flatMap(group =>
+      group.rows.map(row => ({ state: group.title, label: row.note === '' ? row.task : `${row.task} (${row.note})` })),
+    )
+    // As tall as the longest tab needs, so switching tabs never resizes the card.
+    const height = Math.min(room, 2 + Math.max(rows.length, 1))
 
     return (
       <Box width={0}>
@@ -509,19 +507,10 @@ export const register: Register = (on, options) => {
                   </Text>
                 ))}
               </Box>
-              {shown.map(({ state, row }) => (
-                <Box gap={1}>
-                  <Box width={STATE_WIDTH} flexShrink={0}>
-                    <Text dimColor>{state}</Text>
-                  </Box>
-                  <Text wrap="truncate-end">{row.note === '' ? row.task : `${row.task} (${row.note})`}</Text>
-                </Box>
-              ))}
-              {room >= 1 && shown.length < rows.length ? (
-                <Text dimColor>{`… ${rows.length - shown.length} more`}</Text>
-              ) : null}
-              {countLine === '' ? null : <Text dimColor wrap="truncate-end">{countLine}</Text>}
-              {audit === null || audit.length === 0 ? null : (
+              {current.status === null || room < CARD_MIN_ROWS ? null : (
+                <Client key="card" module="./card.tsx" props={{ rows, height }} width="100%" height={height} />
+              )}
+              {!hasAudit ? null : (
                 <Text wrap="truncate-end">{`Final review: ${summaryParts(audit, '').map(part => part.text).join(' · ')}`}</Text>
               )}
             </Box>

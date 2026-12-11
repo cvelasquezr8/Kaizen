@@ -205,13 +205,30 @@ test('the Table button opens the pane', async ($, on) => {
   await ui.unmount()
 })
 
+// Every node of a drawn tree, outermost first.
+const nodes = (node: unknown, out: Array<{ type?: string; props?: Record<string, unknown>; children?: unknown[] }> = []) => {
+  if (node !== null && typeof node === 'object') {
+    const one = node as { children?: unknown[] }
+    out.push(one)
+    for (const child of one.children ?? []) nodes(child, out)
+  }
+  return out
+}
+
+const openCard = async ($: Engine) => {
+  const band = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  await band.press({ key: 'table' })
+  await band.unmount()
+}
+
+const cardTexts = async (card: { findAll: (query: { type: 'Text'; in?: string }) => Promise<{ text: string }[]> }) =>
+  (await card.findAll({ type: 'Text', in: 'card' })).map(t => t.text)
+
+const tasksIn = (texts: string[]) => texts.filter(text => /^[A-F] /.test(text))
+
 test('on the desktop the Table button toggles a floating card instead of the pane', async ($, on) => {
   const { calls } = world(on, { title: '101 - x' })
-  on('ui.render', ($, e) => {
-    const { Text } = $.ui.resolve(e)
-
-    return <Text>engine</Text>
-  })
+  engineCell(on)
   await $.session.start(START)
 
   const closed = await $.ui.mount({ ...CARD, surface: 'desktop' })
@@ -224,10 +241,14 @@ test('on the desktop the Table button toggles a floating card instead of the pan
 
   const card = await $.ui.mount({ ...CARD, surface: 'desktop' })
   // A cell of width 0 holding the absolute Box that floats over the chat.
-  const [cell] = (await card.drawn()).children?.[0]?.children ?? []
-  const [float] = cell?.children ?? []
-  expect(cell?.props).toEqual({ width: 0 })
-  expect(float?.props).toMatchObject({ position: 'absolute', anchor: 'above', borderStyle: 'round' })
+  const drawn = nodes(await card.drawn())
+  const cell = drawn.find(node => node.props?.width === 0)
+  expect(cell?.children?.[0]).toBe(drawn.find(node => node.props?.position === 'absolute'))
+  expect(drawn.find(node => node.props?.position === 'absolute')?.props).toMatchObject({
+    anchor: 'above',
+    borderStyle: 'round',
+  })
+  expect(drawn.filter(node => node.type === 'Client').map(node => node.props?.width)).toEqual(['100%'])
   expect((await card.find({ type: 'Text', text: /Sample Item/ }))?.text).toBe('101 · Sample Item')
   await card.unmount()
 
@@ -238,54 +259,91 @@ test('on the desktop the Table button toggles a floating card instead of the pan
   await band.unmount()
 })
 
-test('the card lists the open tasks and counts the done and dropped ones', async ($, on) => {
+test('the card opens on All, with a tab per kind and every task in order', async ($, on) => {
   world(on, { title: '101 - x', files: { [`${DIR}/AUDIT.md`]: AUDIT } })
   await $.session.start(START)
-  const band = await $.ui.mount({ ...BAND, surface: 'desktop' })
-  await band.press({ key: 'table' })
-  await band.unmount()
+  await openCard($)
 
   const card = await $.ui.mount({ ...CARD, surface: 'desktop' })
-  const texts = (await card.findAll({ type: 'Text' })).map(t => t.text)
+  const texts = await cardTexts(card)
 
-  expect(texts).toContain('B parser (half way)')
-  expect(texts).toContain('C ask')
-  expect(texts).toContain('D live (paused)')
-  expect(texts).toContain('E next')
-  expect(texts).toContain('Done (1) · Dropped (1)')
-  expect(texts.some(text => /A backup|F old/.test(text))).toBe(false)
-  expect(texts).toContain('Final review: 1/2 done · 50% ██████░░░░░')
+  expect(texts.slice(0, 5)).toEqual(['All 6', 'In progress 1', 'Pending 3', 'Done 1', 'Dropped 1'])
+  expect((await card.find({ type: 'Text', text: /^All 6$/, in: 'card' }))?.props.inverse).toBe(true)
+  expect(tasksIn(texts)).toEqual(['B parser (half way)', 'C ask', 'D live (paused)', 'E next', 'A backup', 'F old (replaced)'])
+  expect(texts).toContain('1–6 of 6')
+  const host = (await card.findAll({ type: 'Text' })).map(t => t.text)
+  expect(host).toContain('Final review: 1/2 done · 50% ██████░░░░░')
   await card.unmount()
 })
 
-test('a card with too little room cuts the list and says how many are left', async ($, on) => {
+test('a click on a tab or the Left key filters the tasks', async ($, on) => {
   world(on, { title: '101 - x' })
   await $.session.start(START)
-  const band = await $.ui.mount({ ...BAND, surface: 'desktop' })
-  await band.press({ key: 'table' })
-  await band.unmount()
+  await openCard($)
+  const card = await $.ui.mount({ ...CARD, surface: 'desktop' })
 
+  // Tabs sit two cells apart: "All 6" 0-4, "In progress 1" 7-19, "Pending 3" 22-30, "Done 1" 33-38, "Dropped 1" 41-49.
+  await card.pointer({ type: 'down', x: 34, y: 0, button: 'left', in: 'card' })
+  expect(tasksIn(await cardTexts(card))).toEqual(['A backup'])
+  expect((await card.find({ type: 'Text', text: /^Done 1$/, in: 'card' }))?.props.inverse).toBe(true)
+
+  // A right click leaves the tab as it is; the labels never wrap, so the hit zones stay on row 0.
+  await card.pointer({ type: 'down', x: 25, y: 0, button: 'right', in: 'card' })
+  expect(tasksIn(await cardTexts(card))).toEqual(['A backup'])
+  expect((await card.find({ type: 'Text', text: /^Pending 3$/, in: 'card' }))?.props.wrap).toBe('truncate-end')
+
+  await card.pointer({ type: 'down', x: 25, y: 0, button: 'left', in: 'card' })
+  expect(tasksIn(await cardTexts(card))).toEqual(['C ask', 'D live (paused)', 'E next'])
+
+  await card.key({ key: 'left', in: 'card' })
+  expect(tasksIn(await cardTexts(card))).toEqual(['B parser (half way)'])
+
+  await card.key({ key: 'left', in: 'card' })
+  await card.key({ key: 'left', in: 'card' })
+  expect(tasksIn(await cardTexts(card))).toEqual(['F old (replaced)'])
+  await card.unmount()
+})
+
+test('a short card scrolls with the keys and the footer arrows', async ($, on) => {
+  world(on, { title: '101 - x' })
+  await $.session.start(START)
+  await openCard($)
+  // Two border rows, the title and the summary leave four: the tabs, two tasks and the footer.
   const card = await $.ui.mount({ ...CARD, props: { ...CARD.props, floatRows: 8 }, surface: 'desktop' })
-  const texts = (await card.findAll({ type: 'Text' })).map(t => t.text)
 
-  expect(texts).toContain('B parser (half way)')
-  expect(texts).not.toContain('E next')
-  expect(texts).toContain('… 2 more')
+  expect(tasksIn(await cardTexts(card))).toEqual(['B parser (half way)', 'C ask'])
+  expect(await cardTexts(card)).toContain('1–2 of 6')
+
+  await card.key({ key: 'down', in: 'card' })
+  expect(tasksIn(await cardTexts(card))).toEqual(['C ask', 'D live (paused)'])
+
+  await card.key({ key: 'pagedown', in: 'card' })
+  expect(tasksIn(await cardTexts(card))).toEqual(['E next', 'A backup'])
+  expect(await cardTexts(card)).toContain('4–5 of 6')
+
+  await card.key({ key: 'end', in: 'card' })
+  expect(tasksIn(await cardTexts(card))).toEqual(['A backup', 'F old (replaced)'])
+
+  // The footer is the last row: the up arrow at column 0, the down arrow at column 2.
+  await card.pointer({ type: 'down', x: 0, y: 3, button: 'left', in: 'card' })
+  expect(tasksIn(await cardTexts(card))).toEqual(['D live (paused)', 'E next'])
+  await card.pointer({ type: 'down', x: 2, y: 3, button: 'left', in: 'card' })
+  expect(tasksIn(await cardTexts(card))).toEqual(['A backup', 'F old (replaced)'])
+
+  await card.key({ key: 'home', in: 'card' })
+  expect(tasksIn(await cardTexts(card))).toEqual(['B parser (half way)', 'C ask'])
   await card.unmount()
 })
 
 test('with no room the card keeps its title, lists no task and never overflows', async ($, on) => {
   world(on, { title: '101 - x' })
   await $.session.start(START)
-  const band = await $.ui.mount({ ...BAND, surface: 'desktop' })
-  await band.press({ key: 'table' })
-  await band.unmount()
+  await openCard($)
 
-  const card = await $.ui.mount({ ...CARD, props: { ...CARD.props, floatRows: 5 }, surface: 'desktop' })
-  const texts = (await card.findAll({ type: 'Text' })).map(t => t.text)
+  const card = await $.ui.mount({ ...CARD, props: { ...CARD.props, floatRows: 6 }, surface: 'desktop' })
 
-  expect(texts).toContain('101 · Sample Item')
-  expect(texts.some(text => /B parser|more/.test(text))).toBe(false)
+  expect((await card.findAll({ type: 'Text' })).map(t => t.text)).toContain('101 · Sample Item')
+  expect(nodes(await card.drawn()).filter(node => node.type === 'Client')).toHaveLength(0)
   expect((await card.find({ type: 'Text', text: /Sample Item/ }))?.props.wrap).toBe('truncate-end')
   await card.unmount()
 })
