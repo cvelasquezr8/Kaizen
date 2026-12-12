@@ -65,7 +65,7 @@ const send = (command, { tool = 'Bash', agent, scratch = S, cwd = R, mode = 'enf
     hook_event_name: 'PreToolUse', session_id: `s${++n}`, cwd, tool_name: tool, tool_input: { command: expand(command) },
     ...(scratch ? { scratchpad_dir: scratch } : {}), ...(agent ? { agent_id: 'a1', agent_type: agent } : {}),
   };
-  const p = spawn(process.execPath, [guard], { env: { ...process.env, KAIZEN_GUARD_HOME: home, KAIZEN_GUARD_PROCESS_TABLE: DEFAULT_TABLE, KAIZEN_GUARD_SELF_PID: '100', ...env } });
+  const p = spawn(process.execPath, [guard], { env: { ...process.env, KAIZEN_GUARD_HOME: home, KAIZEN_GUARD_TEST: '1', KAIZEN_GUARD_PROCESS_TABLE: DEFAULT_TABLE, KAIZEN_GUARD_SELF_PID: '100', ...env } });
   let stdout = '';
   let stderr = '';
   p.stdout.on('data', (d) => { stdout += d; });
@@ -375,7 +375,7 @@ test('a forced failure (the crash switch of the guard core) exits 1 with a reaso
 const KILLS = ['taskkill //IM node.exe', 'taskkill /F /IM node.exe', 'pkill node', 'killall node', 'Stop-Process -Name node', 'taskkill /T /PID 5'];
 const PID_KILLS = [
   'taskkill //PID 1234 //F', 'taskkill /PID 1234', 'Stop-Process -Id 1234', 'Stop-Process -Id 1234,5678', 'kill 1234', 'kill -9 1234', 'kill -s KILL 1234',
-  'kill -- 1234', 'wmic process where processid=1234 delete',
+  'kill -- 1234', 'wmic process where processid=1234 delete', 'builtin kill 1234',
 ];
 const toolOf = (c) => (/^(stop-process|get-|invoke-|\()/i.test(c) ? 'PowerShell' : 'Bash');
 // A kill whose target is not one or more literal PIDs, in the wrappers, pipelines and spellings that reach it.
@@ -386,8 +386,13 @@ const SH_KILLS = [
   'kill -9 -1', 'kill -- -1234', 'kill -s KILL -- -1234', 'kill 0', 'kill %1', 'kill -9 $PID1', 'kill', 'kill -9',
   'taskkill /PID 1234 /FI "IMAGENAME eq node.exe"', 'taskkill /PID %X%', 'taskkill /PID $X', 'TASKKILL /IM node.exe', 'taskkill.exe /IM node.exe',
   'PKILL node', '/usr/bin/killall node', 'pkill -9 -f node',
+  'taskkill /S otherhost /PID 1234', 'taskkill /PID 1234 /S otherhost /U user /P secret', 'taskkill //S otherhost //PID 1234',
 ];
-const BASH_KILLS = ['nohup -p kill 1234', 'nohup -p kill -9 $(pgrep node)']; // nohup with an option is only a wrapper in bash
+// nohup with an option is only a wrapper in bash; builtin and the wrappers this parser cannot read hide a kill word
+const BASH_KILLS = [
+  'nohup -p kill 1234', 'nohup -p kill -9 $(pgrep node)', 'builtin kill -9 -1', 'nice kill 1234', 'setsid kill 1234', 'busybox kill 1234',
+  'stdbuf -o0 kill 1234', 'ionice kill 1234', 'taskset kill 1234', 'chroot kill 1234', 'unbuffer kill 1234',
+];
 const PS_KILLS = [
   'Stop-Process -Id (Get-Process node).Id', '(Get-Process node).Kill()', 'Get-Process -Name node | ForEach-Object { $_.Kill() }',
   `Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Invoke-CimMethod -MethodName Terminate`,

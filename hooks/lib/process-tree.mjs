@@ -1,12 +1,15 @@
 // Process tree helper of the danger guard: tells which PIDs belong to the session of the calling hook. The session root is
 // the nearest ancestor of the hook process that is named claude; a PID is in the session when its parent chain reaches
 // that root. Anything that cannot be shown (no table, PID missing, no root, a loop, a reused PID, a timeout) is outside.
-// Environment, for tests only: KAIZEN_GUARD_PROCESS_TABLE=<JSON file [{pid, ppid, name, created (ISO)}]> replaces the
-// real process table; KAIZEN_GUARD_SELF_PID=<pid> replaces the pid of the hook process.
+// Environment, for tests only, read only when KAIZEN_GUARD_TEST=1 is also set: KAIZEN_GUARD_PROCESS_TABLE=<JSON file
+// [{pid, ppid, name, created (ISO)}]> replaces the real process table; KAIZEN_GUARD_SELF_PID=<pid> replaces the pid of the hook process.
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 
-const READ_BUDGET_MS = 2000; // the whole table read; the guard budget is 4 s
+const READ_BUDGET_MS = 3500; // the whole table read; the guard budget is 4 s
+const PS_TIMEOUT_MS = 2500; // a PowerShell start and read takes 1.1-1.4 s on a busy machine
+const MIN_FALLBACK_MS = 500; // below this the wmic fallback is skipped
+const testEnv = (name) => (process.env.KAIZEN_GUARD_TEST === '1' ? process.env[name] : undefined);
 const PS = 'Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,CreationDate | ConvertTo-Json -Compress';
 
 const toMs = (v) => {
@@ -14,8 +17,8 @@ const toMs = (v) => {
   const s = String(v ?? '');
   const ps = /^\/Date\((\d+)\)\/$/.exec(s); // Windows PowerShell 5 writes a date as /Date(ms)/
   if (ps) return Number(ps[1]);
-  const wm = /^(\d{4})(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)\.\d+([+-]\d+)$/.exec(s); // wmic: yyyymmddHHMMSS.ffffff+mmm
-  if (wm) return Date.UTC(+wm[1], wm[2] - 1, +wm[3], +wm[4], +wm[5], +wm[6]) - Number(wm[7]) * 60000;
+  const wm = /^(\d{4})(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)\.(\d+)([+-]\d+)$/.exec(s); // wmic: yyyymmddHHMMSS.ffffff+mmm
+  if (wm) return Date.UTC(+wm[1], wm[2] - 1, +wm[3], +wm[4], +wm[5], +wm[6]) + Number(`0.${wm[7]}`) * 1000 - Number(wm[8]) * 60000; // the fraction orders processes of one second
   return Date.parse(s); // NaN when missing: such a process fails the creation-time check
 };
 
@@ -53,13 +56,16 @@ const run = (cmd, args, timeout) => {
 // The process table as Map(pid -> { ppid, name, created }), or null when it cannot be read in time.
 export function readProcessTable() {
   try {
-    if (process.env.KAIZEN_GUARD_PROCESS_TABLE) return table(JSON.parse(fs.readFileSync(process.env.KAIZEN_GUARD_PROCESS_TABLE, 'utf8')));
+    const fake = testEnv('KAIZEN_GUARD_PROCESS_TABLE');
+    if (fake) return table(JSON.parse(fs.readFileSync(fake, 'utf8')));
     if (process.platform !== 'win32') return parsePs(run('ps', ['-A', '-o', 'pid=,ppid=,lstart=,comm='], READ_BUDGET_MS));
     const deadline = Date.now() + READ_BUDGET_MS;
     try {
-      return parsePowerShell(run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', PS], 1500));
+      return parsePowerShell(run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', PS], PS_TIMEOUT_MS));
     } catch {
-      return parseWmic(run('wmic', ['process', 'get', 'ProcessId,ParentProcessId,Name,CreationDate', '/format:csv'], Math.max(200, deadline - Date.now())));
+      const left = deadline - Date.now();
+      if (left < MIN_FALLBACK_MS) return null;
+      return parseWmic(run('wmic', ['process', 'get', 'ProcessId,ParentProcessId,Name,CreationDate', '/format:csv'], left));
     }
   } catch {
     return null;
@@ -87,4 +93,4 @@ export function pidsOutsideSession(rows, self, pids) {
   return pids.filter((pid) => root === null || climb(rows, pid, (up) => up === root) === null);
 }
 
-export const outsideSession = (pids) => pidsOutsideSession(readProcessTable(), Number(process.env.KAIZEN_GUARD_SELF_PID) || process.pid, pids.map(Number));
+export const outsideSession = (pids) => pidsOutsideSession(readProcessTable(), Number(testEnv('KAIZEN_GUARD_SELF_PID')) || process.pid, pids.map(Number));

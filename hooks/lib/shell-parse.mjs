@@ -22,10 +22,10 @@ import { parseHatch } from './guard-core.mjs';
 const MAX_DEPTH = 4;
 const ASSIGN = /^[A-Za-z_]\w*=/;
 const KEYWORDS = new Set(['if', 'then', 'elif', 'else', 'do', 'while', 'until', '!', '{', '}', 'fi', 'done', 'esac']);
-const PASS = new Set(['env', 'command', 'exec', 'nohup', 'time']); // run the next command as it is
+const PASS = new Set(['env', 'command', 'exec', 'nohup', 'time', 'builtin']); // run the next command as it is
 const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'ash']);
 // Programs that run another command line this parser cannot read.
-const UNREADABLE = new Set(['xargs', 'sudo', 'su', 'doas', 'ssh', 'wsl', 'watch', 'timeout', 'start', 'start-process', 'invoke-expression', 'iex', 'invoke-command', 'icm']);
+const UNREADABLE = new Set(['xargs', 'sudo', 'su', 'doas', 'ssh', 'wsl', 'watch', 'timeout', 'nice', 'setsid', 'stdbuf', 'busybox', 'ionice', 'taskset', 'chroot', 'unbuffer', 'start', 'start-process', 'invoke-expression', 'iex', 'invoke-command', 'icm']);
 const PS_TAKES_ARG = /^-(executionpolicy|ep|windowstyle|w|inputformat|outputformat|version|configurationname|workingdirectory|wd|psconsolefile|encodedarguments)$/i;
 
 const quote = (w) => `'${w.replace(/'/g, "'\\''")}'`;

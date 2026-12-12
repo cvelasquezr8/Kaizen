@@ -157,7 +157,8 @@ function analyze(ctx) {
         else if (o === 't') wide ||= 'of a whole tree';
         else if (o === 'fi') wide ||= 'by a filter';
         else if (o === 'pid') pids.push(args[++i] ?? '');
-        else if (o === 's' || o === 'u' || o === 'p') i++; // remote system, user and password take a value
+        else if (o === 's') { wide ||= 'on a remote system'; i++; } // a remote host: the local session cannot own its PIDs
+        else if (o === 'u' || o === 'p') i++; // user and password take a value
       }
       if (wide) why(wide);
       else if (!pids.length) why('without /PID');

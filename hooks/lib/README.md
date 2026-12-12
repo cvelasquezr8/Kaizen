@@ -35,6 +35,9 @@ The guard home is the `kaizen/` folder the guard was installed into, found from 
 
 ## Environment (tests only)
 - `KAIZEN_GUARD_HOME`: replaces the guard home, the folder that holds `guards.json`, `logs/` and `state/`. Every test points it at a temp folder.
+- `KAIZEN_GUARD_TEST=1`: the switch for the two variables below; without it they are ignored, so a stray value in the environment cannot fake the process list.
+- `KAIZEN_GUARD_PROCESS_TABLE=<JSON file [{pid, ppid, name, created (ISO)}]>`: replaces the real process list read by `process-tree.mjs` (a missing or unreadable file counts as no table). Needs `KAIZEN_GUARD_TEST=1`.
+- `KAIZEN_GUARD_SELF_PID=<pid>`: replaces the pid of the hook process in the session check. Needs `KAIZEN_GUARD_TEST=1`.
 - `KAIZEN_GUARD_FORCE_FAIL=<guard name>`: makes that guard, and no other, fail at once, to prove a crash blocks the call. Any other value crashes nothing.
 
 ## Tests

@@ -241,4 +241,6 @@ test('a command the parser cannot read is marked unreadable, and only that comma
   assert.deepEqual(marks('$cmd push'), ['$cmd:true']);
   assert.deepEqual(marks('git push && env A=1 ls'), ['git:false', 'ls:false']);
   assert.deepEqual(marks('ssh host "ls"; echo hi'), ['ssh:true', 'echo:false']);
+  for (const w of ['nice', 'setsid', 'stdbuf', 'busybox', 'ionice', 'taskset', 'chroot', 'unbuffer']) assert.deepEqual(marks(`${w} kill 1`), [`${w}:true`], w);
+  assert.deepEqual(marks('builtin kill 1'), ['kill:false']);
 });
