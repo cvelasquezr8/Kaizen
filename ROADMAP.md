@@ -18,6 +18,15 @@ A desktop assistant in the style of gentle-dot (https://github.com/Gentleman-Pro
 - Depends on Stage 1 working first.
 - Not started and not decided. Revisit only when the owner asks.
 
+## Proposal under review: risk-adaptive workflow (not approved)
+Owner proposal of 2026-12-13. Registered only; evaluated only on the owner's order.
+- Gap it targets: both auditors check code against the same spec in the same dev environment, so a missing environment fact (URLs, config, timeouts per layer) passes every audit.
+- First read, smallest set: environment-parity and timeout prompts in the `## Risks` pre-mortem, plus where each validator ran (local, dev, staging, prod).
+- Then: a hard-trigger risk flag per task (money, auth, sensitive data, destructive migration, external call or timeout, per-environment config), not new lanes.
+- Then: owner-interaction episodes in metrics (avoidable questions, corrections), with unknown recorded as unknown, never zero.
+- Deferred: apprentice-expert agents (overlaps discovery), a reproducible evaluation lab (after skill evals), composite efficiency scores.
+
 ## Owner words
 - Stage 1: "un buscardor o un agente ... que sepa de todo el negocio"
 - Stage 2: "en un futuro poder crear algo como esto https://github.com/Gentleman-Programming/gentle-dot ... rust seria lo ideal creo pero en un futuro por el momento no pero que quede constancia ... el asistente usara el mismo harness que usamos para codificar"
+- Proposal under review: "decirme si estas de acuerdo ... si tienes buenos puntos agregalo al plan"
