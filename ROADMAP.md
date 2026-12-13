@@ -18,15 +18,16 @@ A desktop assistant in the style of gentle-dot (https://github.com/Gentleman-Pro
 - Depends on Stage 1 working first.
 - Not started and not decided. Revisit only when the owner asks.
 
-## Proposal under review: risk-adaptive workflow (not approved)
-Owner proposal of 2026-12-13. Registered only; evaluated only on the owner's order.
-- Gap it targets: both auditors check code against the same spec in the same dev environment, so a missing environment fact (URLs, config, timeouts per layer) passes every audit.
-- First read, smallest set: environment-parity and timeout prompts in the `## Risks` pre-mortem, plus where each validator ran (local, dev, staging, prod).
-- Then: a hard-trigger risk flag per task (money, auth, sensitive data, destructive migration, external call or timeout, per-environment config), not new lanes.
-- Then: owner-interaction episodes in metrics (avoidable questions, corrections), with unknown recorded as unknown, never zero.
-- Deferred: apprentice-expert agents (overlaps discovery), a reproducible evaluation lab (after skill evals), composite efficiency scores.
+## Risk-adaptive workflow (agreed 2026-12-13, not started)
+Owner proposal, debated by two models until they agreed, then approved by the owner. Scope only; nothing is built yet. Runs after the tasks already planned.
+- Risk flag per task, normal or high: objective triggers (money, auth, sensitive data, migrations, irreversible operations, external services, timeouts, per-environment config) plus uncertainty read from claim tags. It only goes up; normal never removes a Done means control.
+- Pre-mortem: environment risks become questions with mandatory evidence (URL origin per environment, timeout per layer, real latency where authorized). An environment GAP blocks a high task. A confirmed, reproducible risk becomes an executable validator before delivery; otherwise a residual-risk entry with evidence for the owner. Never raise a timeout without finding the correct behavior; no production access.
+- Discovery challenge step: triggered questions against the VERIFIED rules a task rests on; VERIFIED records environment and date. Investigate before adopting.
+- Owner-interaction counts in the weekly report: automatic, no model in the loop; "avoidable" is marked by the owner or another auditor. Never a score of the owner.
+- Rule retirement in the improve loop: principle now, mechanism later; retiring needs evidence and the owner's OK; security controls are never retired for finding nothing.
+- Evaluation lab: after skill evals; old vs new Kaizen on a few real cases first; real incidents are candidates.
 
 ## Owner words
 - Stage 1: "un buscardor o un agente ... que sepa de todo el negocio"
 - Stage 2: "en un futuro poder crear algo como esto https://github.com/Gentleman-Programming/gentle-dot ... rust seria lo ideal creo pero en un futuro por el momento no pero que quede constancia ... el asistente usara el mismo harness que usamos para codificar"
-- Proposal under review: "decirme si estas de acuerdo ... si tienes buenos puntos agregalo al plan"
+- Risk-adaptive workflow: "decirme si estas de acuerdo ... si tienes buenos puntos agregalo al plan"; approval: "ok todo aprobado"
