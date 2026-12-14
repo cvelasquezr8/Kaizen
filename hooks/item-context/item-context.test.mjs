@@ -87,6 +87,10 @@ before(() => {
     fs.truncateSync(path.join(rootDir, '011 - Big Files', rel), 5 * 1024 * 1024 + 1);
   };
   for (const rel of ['handoffs/HUB-2026-01-01.md', '00-README.md', 'odd/tasks/t.md']) big(rel);
+  // Session capture: a plain item, and one whose ledger cannot be written (a folder where the file should be).
+  mk('012 - Capture Item', { '00-README.md': '# T\r\n## Current state\r\nCAPTUREMARK\r\n' });
+  mk('013 - Locked Ledger', { '00-README.md': '# T\r\n## Current state\r\nLOCKEDMARK\r\n' });
+  fs.mkdirSync(path.join(rootDir, '013 - Locked Ledger', 'metrics', 'ledger.jsonl'), { recursive: true });
 });
 
 after(() => fs.rmSync(base, { recursive: true, force: true }));
@@ -269,4 +273,89 @@ test('10) root that is a file or an empty string -> exit 0, no output, no error'
     assert.strictEqual(r.stdout, '');
     assert.strictEqual(r.stderr, '');
   }
+});
+
+const ledgerRows = (dir) => {
+  const file = path.join(rootDir, dir, 'metrics', 'ledger.jsonl');
+  return fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
+};
+
+test('first prompt naming an item appends one session row', () => {
+  const r = run({ prompt: 'status of 012' }, 'cap1');
+  assert.strictEqual(r.status, 0);
+  assert.strictEqual(r.stderr, '');
+  assert.ok(ctx(r).includes('CAPTUREMARK'));
+  const rows = ledgerRows('012 - Capture Item');
+  assert.strictEqual(rows.length, 1);
+  assert.strictEqual(rows[0].kind, 'session');
+  assert.strictEqual(rows[0].id, 'cap1');
+});
+
+test('second prompt same session appends nothing', () => {
+  const r = run({ prompt: 'status of 012' }, 'cap1');
+  assert.strictEqual(r.status, 0);
+  assert.strictEqual(r.stdout, '', 'context unchanged -> silent');
+  assert.strictEqual(r.stderr, '');
+  assert.strictEqual(ledgerRows('012 - Capture Item').length, 1);
+});
+
+test('another session naming the same item appends its own row', () => {
+  assert.strictEqual(run({ prompt: 'status of 012' }, 'cap2').status, 0);
+  assert.deepStrictEqual(ledgerRows('012 - Capture Item').map((x) => x.id), ['cap1', 'cap2']);
+});
+
+test('no session id writes nothing', () => {
+  const before = ledgerRows('012 - Capture Item').length;
+  const r = run(JSON.stringify({ prompt: 'status of 012' }));
+  assert.strictEqual(r.status, 0);
+  assert.strictEqual(r.stderr, '');
+  assert.strictEqual(ledgerRows('012 - Capture Item').length, before);
+});
+
+test('missing item folder writes nothing', () => {
+  const listing = fs.readdirSync(rootDir).sort();
+  const r = run({ prompt: 'status of 099' }, 'cap3');
+  assert.strictEqual(r.status, 0);
+  assert.strictEqual(r.stdout, '');
+  assert.strictEqual(r.stderr, '');
+  assert.deepStrictEqual(fs.readdirSync(rootDir).sort(), listing);
+});
+
+test('a recorded session does not wait for a held lock', () => {
+  const dir = path.join(rootDir, '014 - Held Lock', 'metrics');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(rootDir, '014 - Held Lock', '00-README.md'), '# T\r\n## Current state\r\nHELDMARK\r\n');
+  const row = JSON.stringify({ kind: 'session', time: new Date().toISOString(), id: 'cap5' });
+  fs.writeFileSync(path.join(dir, 'ledger.jsonl'), row + '\n');
+  fs.writeFileSync(path.join(dir, 'ledger.lock'), '');
+  const t0 = Date.now();
+  const r = run({ prompt: 'status of 014' }, 'cap5');
+  assert.ok(Date.now() - t0 < 1000, 'finished without waiting for the lock');
+  assert.strictEqual(r.status, 0);
+  assert.strictEqual(r.stderr, '');
+  assert.ok(ctx(r).includes('HELDMARK'));
+  assert.strictEqual(ledgerRows('014 - Held Lock').length, 1);
+});
+
+test('a metrics link outside the item writes nothing', () => {
+  const item = path.join(rootDir, '015 - Linked Metrics');
+  const target = path.join(base, 'elsewhere');
+  fs.mkdirSync(item);
+  fs.mkdirSync(target);
+  fs.writeFileSync(path.join(item, '00-README.md'), '# T\r\n## Current state\r\nLINKMARK\r\n');
+  fs.symlinkSync(target, path.join(item, 'metrics'), 'junction');
+  const r = run({ prompt: 'status of 015' }, 'cap6');
+  assert.strictEqual(r.status, 0);
+  assert.ok(ctx(r).includes('LINKMARK'));
+  assert.deepStrictEqual(stderrLines(r), ['item-context: session capture failed: ledger path outside the item folder']);
+  assert.deepStrictEqual(fs.readdirSync(target), []);
+});
+
+test('unwritable ledger: prompt context still returned, one stderr line, exit 0', () => {
+  const r = run({ prompt: 'status of 013' }, 'cap4');
+  assert.strictEqual(r.status, 0);
+  assert.ok(ctx(r).includes('LOCKEDMARK'));
+  const err = stderrLines(r);
+  assert.strictEqual(err.length, 1);
+  assert.ok(err[0].startsWith('item-context: session capture failed:'), err[0]);
 });

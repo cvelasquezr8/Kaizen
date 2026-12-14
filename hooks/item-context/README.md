@@ -36,6 +36,9 @@ At most 8000 characters per item, and every cut is at most its cap, the `…[tru
 ## Once per session
 Each item is injected once per session. State: `<tmpdir>/claude-item-context/<session_id>.json` (item id to sha256 of the text). When the content changed since, the item is injected again prefixed with `(updated since last injection)`. Each time the state is written, state files of other sessions that are older than 7 days are deleted (best effort).
 
+## Session capture
+The first time a session names an item, the hook appends `session id=<session_id>` to `<item folder>/metrics/ledger.jsonl` (through `tools/metrics/ledger.mjs`, so the ledger lock applies). An already recorded session is found by a read without the lock, so it never waits for a writer. A `metrics/` folder or ledger that resolves outside the item folder is never written. It runs before the unchanged-context skip, so a repeat prompt finds the row and writes nothing. No `session_id`, or no matching item folder: nothing is written. A failed write (unwritable ledger, lock timeout, missing tools folder) prints one `item-context: session capture failed: <reason>` line on stderr; the context is still injected and the exit code stays 0.
+
 ## Safety limits
 - Containment: before it reads a file or lists a folder of an item, the hook resolves the real path (symlinks and junctions followed). Anything that resolves outside the real items root is skipped with `item-context: skipped <path>: outside the items root`.
 - Size: a hub, README or task file larger than 5 MB is skipped with `item-context: skipped <path>: larger than 5 MB`.

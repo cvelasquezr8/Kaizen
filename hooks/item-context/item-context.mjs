@@ -142,7 +142,34 @@ function pruneState(dir, keep) {
   }
 }
 
-function main() {
+// First prompt of a session naming an item: one `session` row in its ledger. A repeat is the normal case and stays silent.
+// Imported on demand so a broken tools folder is one stderr line here, not a dead hook.
+async function captureSession(item, sid) {
+  try {
+    const { record, readLedger } = await import('../../tools/metrics/ledger.mjs');
+    const dir = path.join(root, item.dir);
+    // A link at metrics/ or at the ledger must not carry the write out of the item folder.
+    const realItem = fs.realpathSync(dir);
+    for (const p of [path.join(dir, 'metrics'), path.join(dir, 'metrics', 'ledger.jsonl')]) {
+      let real;
+      try {
+        real = fs.realpathSync(p);
+      } catch (err) {
+        if (err.code === 'ENOENT') continue;
+        throw err;
+      }
+      const r = path.relative(realItem, real);
+      if (r.startsWith('..') || path.isAbsolute(r)) throw new Error('ledger path outside the item folder');
+    }
+    // Checked without the lock: a session already recorded is the normal case and must never wait for a writer.
+    if (readLedger(dir).rows.some((x) => x.kind === 'session' && x.id === sid)) return;
+    record(dir, 'session', { id: sid });
+  } catch (err) {
+    if (!/^duplicate session:/.test(err.message)) warn(`session capture failed: ${err.message.replace(/\s+/g, ' ')}`);
+  }
+}
+
+async function main() {
   const { session_id: sid, prompt } = JSON.parse(fs.readFileSync(0, 'utf8'));
   if (typeof prompt !== 'string' || !root) return;
   try {
@@ -166,6 +193,7 @@ function main() {
 
   const texts = [];
   for (const item of findItems(prompt)) {
+    if (typeof sid === 'string' && sid) await captureSession(item, sid);
     const text = composeItem(item);
     const hash = crypto.createHash('sha256').update(text).digest('hex');
     if (state[item.id] === hash) continue;
@@ -187,7 +215,7 @@ function main() {
 }
 
 try {
-  main();
+  await main();
 } catch (err) {
   warn(err.message);
 }

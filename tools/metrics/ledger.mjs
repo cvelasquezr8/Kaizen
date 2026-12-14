@@ -124,6 +124,17 @@ function takeLock(lock) {
   }
 }
 
+// True when the file has content and its last byte is not a newline: the next row would be glued to the last one.
+function endsMidLine(file) {
+  let fd;
+  try { fd = fs.openSync(file, 'r'); } catch { return false; }
+  try {
+    const { size } = fs.fstatSync(fd);
+    const last = Buffer.alloc(1);
+    return size > 0 && fs.readSync(fd, last, 0, 1, size - 1) === 1 && last[0] !== 10;
+  } finally { fs.closeSync(fd); }
+}
+
 export function record(itemDir, kind, fields) {
   if (!Object.hasOwn(SCHEMA, kind)) throw refuse(`unknown kind: ${kind}`);
   const norm = validate(fields, SCHEMA[kind]);
@@ -141,7 +152,7 @@ export function record(itemDir, kind, fields) {
   try {
     if (key && readLedger(itemDir).rows.some((x) => x.kind === kind && x[key] === norm[key])) throw refuse(`duplicate ${kind}: ${norm[key]}`);
     const row = { kind, time: new Date().toISOString(), ...norm };
-    fs.appendFileSync(ledgerPath(itemDir), JSON.stringify(row) + '\n');
+    fs.appendFileSync(ledgerPath(itemDir), (endsMidLine(ledgerPath(itemDir)) ? '\n' : '') + JSON.stringify(row) + '\n');
     return row;
   } finally {
     fs.rmSync(lock, { force: true });

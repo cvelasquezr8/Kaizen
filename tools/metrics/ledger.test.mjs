@@ -212,6 +212,16 @@ test('records only append: earlier lines are never rewritten', (t) => {
   assert.equal(all.split('\n').filter(Boolean).length, 2);
 });
 
+test('an append after a ledger without a final newline keeps both rows', (t) => {
+  const item = scratch(t);
+  const first = record(item, 'session', { id: 's1' });
+  fs.writeFileSync(ledgerFile(item), JSON.stringify(first));
+  record(item, 'session', { id: 's2' });
+  const read = readLedger(item);
+  assert.deepEqual(read.errors, []);
+  assert.deepEqual(read.rows.map((r) => r.id), ['s1', 's2']);
+});
+
 test('readLedger lists a bad line with its number and keeps reading; a missing ledger is empty', (t) => {
   const item = scratch(t);
   assert.deepEqual(readLedger(item), { rows: [], errors: [] });
