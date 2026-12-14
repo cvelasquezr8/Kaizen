@@ -26,7 +26,7 @@ const yesNo = (k, v) => {
   if (v !== 'yes' && v !== 'no') throw refuse(`bad value: ${k} must be yes or no`);
   return v;
 };
-const TYPES = ['guard/hook', 'tool', 'doc/method', 'migration', 'product feature', 'bugfix', 'other'];
+export const TYPES = ['guard/hook', 'tool', 'doc/method', 'migration', 'product feature', 'bugfix', 'other'];
 const taskType = (k, v) => {
   if (!TYPES.includes(v)) throw refuse(`bad type: ${k} must be one of ${TYPES.join(', ')}`);
   return v;

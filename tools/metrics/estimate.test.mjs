@@ -1,0 +1,294 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { estimateTasks, buildEstimate, formatEstimate, errorPct, calibrationRows } from './estimate.mjs';
+import { readSession } from './session.mjs';
+import { record } from './ledger.mjs';
+
+const metrics = fileURLToPath(new URL('./metrics.mjs', import.meta.url));
+const defaultConfig = fileURLToPath(new URL('./config.json', import.meta.url));
+const SONNET = 'claude-sonnet-5-5';
+const MIN = 60000;
+
+function scratch(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-estimate-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+const folder = (...parts) => {
+  const dir = path.join(...parts);
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+};
+// A history row as readHistory returns it.
+const row = (type, o = {}) => ({ item: '100 - A', task: 'T1', type, activeMs: 0, wallMs: 0, tokens: 0, costUsd: 0, rounds: 1, confirmed: 0, backfilled: false, ...o });
+// Five rows of one type whose active time is 10..50 (times `scale`).
+const five = (type, scale = 1) => [1, 2, 3, 4, 5].map((k) => row(type, { activeMs: 10 * k * scale, wallMs: 20 * k * scale, tokens: 100 * k * scale, costUsd: k * scale }));
+const one = (type, rows, task = 'T1') => estimateTasks([{ task, type }], rows);
+function cli(t, args, env = {}) {
+  const home = folder(scratch(t), 'claude');
+  const { KAIZEN_ITEMS_ROOT, ...rest } = process.env;
+  return spawnSync(process.execPath, [metrics, 'estimate', ...args, '--claude-home', home], { encoding: 'utf8', env: { ...rest, ...env } });
+}
+// An items root with closed tasks T1..Tn of one type and no sessions (durations null, tokens 0).
+function rootWith(t, type, n, extra = {}) {
+  const root = scratch(t);
+  const item = folder(root, '100 - A');
+  for (let i = 1; i <= n; i++) {
+    record(item, 'task', { task: `T${i}`, type, ...extra });
+    record(item, 'close', { task: `T${i}`, ...extra });
+  }
+  return root;
+}
+
+test('nearest-rank median/p80 10..50 -> 30/40', () => {
+  const [r] = one('tool', five('tool')).tasks;
+  assert.deepEqual(r.activeMs, { median: 30, p80: 40 });
+  assert.deepEqual(r.wallMs, { median: 60, p80: 80 });
+  assert.deepEqual(r.tokens, { median: 300, p80: 400 });
+  assert.deepEqual(r.costUsd, { median: 3, p80: 4 });
+});
+
+test('n=4 -> low data, all types', () => {
+  const rows = [...five('tool').slice(0, 4), ...five('bugfix', 10)];
+  const e = one('tool', rows);
+  const [r] = e.tasks;
+  assert.equal(r.n, 4);
+  assert.equal(r.basis, 'all');
+  assert.equal(r.activeMs.median, 100); // nine rows: 10 20 30 40 100 200 300 400 500
+  assert.match(formatEstimate(e), /low data \(n=4\), all types used/);
+});
+
+test('n=5 -> own type', () => {
+  const e = one('tool', [...five('tool'), ...five('bugfix', 10)]);
+  assert.equal(e.tasks[0].n, 5);
+  assert.equal(e.tasks[0].basis, 'type');
+  assert.equal(e.tasks[0].activeMs.median, 30);
+  assert.doesNotMatch(formatEstimate(e), /low data/);
+});
+
+test('n=0 -> no history', () => {
+  const e = one('tool', []);
+  const [r] = e.tasks;
+  assert.deepEqual([r.n, r.basis], [0, 'none']);
+  for (const f of ['activeMs', 'wallMs', 'tokens', 'costUsd']) assert.deepEqual(r[f], { median: null, p80: null });
+  assert.deepEqual(e.total.activeMs, { median: null, p80: null });
+  assert.match(formatEstimate(e), /no history/);
+});
+
+test('JSON task list input', (t) => {
+  const root = rootWith(t, 'tool', 5);
+  const file = path.join(scratch(t), 'tasks.json');
+  fs.writeFileSync(file, JSON.stringify([{ task: 'T1', type: 'tool' }, { task: 'T2', type: 'nonsense' }]));
+  const r = cli(t, [file, '--json', '--root', root]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stderr, /^skip T2: no known type$/m);
+  const out = JSON.parse(r.stdout);
+  assert.deepEqual(out.tasks.map((x) => [x.task, x.type, x.n, x.basis]), [['T1', 'tool', 5, 'type']]);
+  assert.deepEqual(out.tasks[0].tokens, { median: 0, p80: 0 });
+});
+
+test('plan Type column input', (t) => {
+  const root = rootWith(t, 'tool', 5);
+  const plan = path.join(scratch(t), 'plan.md');
+  fs.writeFileSync(plan, [
+    '# Plan', '',
+    '| Id | Note |', '|---|---|', '| G1 | not the task table |', '',
+    '| Task | Type | State |', '|---|---|---|',
+    '| T1 Build the tool | tool | pending |',
+    '| T2 Mystery | weird | pending |',
+    '| T3 Second tool | tool | pending |', '',
+    '| Task | Type |', '|---|---|', '| T9 Later table | tool |', '',
+  ].join('\n'));
+  const r = cli(t, [plan, '--json', '--root', root]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stderr, /^skip T2: no known type$/m);
+  assert.deepEqual(JSON.parse(r.stdout).tasks.map((x) => x.task), ['T1', 'T3']);
+  const text = cli(t, [plan, '--root', root]);
+  assert.match(text.stdout, /^\| Task \| Type \| n \| Basis \| Active \| Wall \| Tokens \| Cost \|$/m);
+  assert.match(text.stdout, /^\| T1 \| tool \| 5 \| type \|/m);
+  assert.match(text.stdout, /^Total: /m);
+});
+
+const planCli = (t, lines, extra = []) => {
+  const root = rootWith(t, 'bugfix', 5);
+  const plan = path.join(scratch(t), 'plan.md');
+  fs.writeFileSync(plan, lines.join('\n'));
+  return cli(t, [plan, '--json', '--root', root, ...extra]);
+};
+
+test('an escaped pipe in a Task cell keeps the type column', (t) => {
+  const r = planCli(t, ['| Task | Type |', '|---|---|', '| T1 Support a\\|tool | bugfix |']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(JSON.parse(r.stdout).tasks.map((x) => [x.task, x.type]), [['T1', 'bugfix']]);
+});
+
+test('a fenced example table is ignored', (t) => {
+  const r = planCli(t, [
+    '```', '| Task | Type |', '|---|---|', '| F1 Example | tool |', '```', '',
+    '~~~', '| Task | Type |', '|---|---|', '| F2 Example | tool |', '~~~', '',
+    '| Task | Type |', '|---|---|', '| T1 Real | bugfix |',
+  ]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(JSON.parse(r.stdout).tasks.map((x) => x.task), ['T1']);
+});
+
+test('a table without a separator row is not read', (t) => {
+  const r = planCli(t, ['| Task | Type |', '| T1 First | bugfix |', '', '| Task | Type |', '|:---|---:|', '| T2 Second | bugfix |']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(JSON.parse(r.stdout).tasks.map((x) => x.task), ['T2']);
+  const only = planCli(t, ['| Task | Type |', '| T1 First | bugfix |']);
+  assert.equal(only.status, 1);
+  assert.match(only.stderr, /no tasks/);
+});
+
+test('a row with an empty task id is skipped', (t) => {
+  const r = planCli(t, ['| Task | Type |', '|---|---|', '|  | bugfix |', '| T1 Real | bugfix |']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stderr, /^skip : no known type$/m);
+  assert.deepEqual(JSON.parse(r.stdout).tasks.map((x) => x.task), ['T1']);
+});
+
+test('zero samples of the type with other history uses all types', () => {
+  const [r] = one('bugfix', [row('tool', { activeMs: 10 * MIN })]).tasks;
+  assert.deepEqual([r.n, r.basis], [0, 'all']);
+  assert.deepEqual(r.activeMs, { median: 10 * MIN, p80: 10 * MIN });
+});
+
+test('backfilled samples change the numbers', () => {
+  const min = [10, 20, 30, 40, 50, 100, 200, 300, 400, 500];
+  const rows = min.map((m, i) => row('tool', { activeMs: m * MIN, backfilled: i < 5 }));
+  const [r] = one('tool', rows).tasks;
+  assert.equal(r.n, 10);
+  assert.deepEqual(r.activeMs, { median: 50 * MIN, p80: 300 * MIN });
+});
+
+test('header rounds minutes', () => {
+  const rows = Array.from({ length: 5 }, () => row('tool', { activeMs: 90000, wallMs: 90000 }));
+  assert.match(formatEstimate(one('tool', rows), { header: true }), /^Estimate: active 2m-2m, wall 2m-2m,/);
+});
+
+test('a plan or list with no typed task exits 1', (t) => {
+  const root = rootWith(t, 'tool', 5);
+  const file = path.join(scratch(t), 'tasks.json');
+  fs.writeFileSync(file, JSON.stringify([{ task: 'T1', type: 'nonsense' }]));
+  const r = cli(t, [file, '--root', root]);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /no tasks/);
+});
+
+test('item totals = sum of medians and p80s', () => {
+  const rows = [...five('tool'), ...five('bugfix', 10)];
+  const e = estimateTasks([{ task: 'T1', type: 'tool' }, { task: 'T2', type: 'bugfix' }], rows);
+  assert.deepEqual(e.total.activeMs, { median: 30 + 300, p80: 40 + 400 });
+  assert.deepEqual(e.total.tokens, { median: 300 + 3000, p80: 400 + 4000 });
+  assert.deepEqual(e.total.costUsd, { median: 3 + 30, p80: 4 + 40 });
+});
+
+test('--header on one input task of type tool against five historical tool samples (active 10..50 min, wall 20..100 min, tokens 50000..250000, cost $0.50..$2.50) prints exactly `Estimate: active 30m-40m, wall 60m-80m, 150000-200000 tokens, $1.50-$2.00 (n=5)`', async (t) => {
+  const base = scratch(t);
+  const root = folder(base, 'root');
+  const item = folder(root, '100 - A');
+  const home = folder(base, 'claude');
+  const proj = folder(home, 'projects', 'proj');
+  const start = Date.parse('2026-01-01T00:00:00.000Z');
+  const line = (id, min, output = 0) => JSON.stringify({
+    type: 'assistant', timestamp: new Date(start + min * MIN).toISOString(),
+    message: { id, model: SONNET, usage: { input_tokens: 0, output_tokens: output, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, speed: 'standard' } },
+  });
+  fs.writeFileSync(path.join(proj, 'sess-1.jsonl'), JSON.stringify({ type: 'user' }) + '\n');
+  const subs = folder(proj, 'sess-1', 'subagents');
+  for (let k = 1; k <= 5; k++) {
+    const active = 10 * k;
+    // One-minute gaps are active; the last gap of `active` minutes is waiting, so wall = 2 x active.
+    const lines = Array.from({ length: active + 1 }, (_, m) => line(`t${k}-${m}`, m, m === 0 ? 50000 * k : 0));
+    lines.push(line(`t${k}-end`, 2 * active));
+    fs.writeFileSync(path.join(subs, `agent-w${k}.jsonl`), lines.join('\n') + '\n');
+    fs.writeFileSync(path.join(subs, `agent-w${k}.meta.json`), JSON.stringify({ agentType: 'worker', description: `[T${k}] work` }));
+    record(item, 'task', { task: `T${k}`, type: 'tool' });
+    record(item, 'close', { task: `T${k}` });
+  }
+  record(item, 'session', { id: 'sess-1' });
+  const file = path.join(base, 'tasks.json');
+  fs.writeFileSync(file, JSON.stringify([{ task: 'N1', type: 'tool' }]));
+  const r = spawnSync(process.execPath, [metrics, 'estimate', file, '--header', '--root', root, '--claude-home', home], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout.trim(), 'Estimate: active 30m-40m, wall 60m-80m, 150000-200000 tokens, $1.50-$2.00 (n=5)');
+});
+
+test('--header uses the smallest n among the tasks and whole minutes', () => {
+  const rows = [...five('tool', 3000), row('bugfix', { activeMs: 90000, wallMs: 90000, tokens: 7, costUsd: 0.005 })];
+  const out = formatEstimate(estimateTasks([{ task: 'T1', type: 'tool' }, { task: 'T2', type: 'bugfix' }], rows), { header: true });
+  assert.match(out, /\(n=1\)$/);
+  assert.equal(out.split('\n').length, 1);
+});
+
+test('historyDirs folders are read', async (t) => {
+  const base = scratch(t);
+  const root = folder(base, 'root');
+  const extra = folder(base, 'elsewhere', 'any name');
+  for (let i = 1; i <= 5; i++) {
+    record(extra, 'task', { task: `T${i}`, type: 'tool' });
+    record(extra, 'close', { task: `T${i}` });
+  }
+  const configPath = path.join(base, 'config.json');
+  fs.writeFileSync(configPath, JSON.stringify({ ...JSON.parse(fs.readFileSync(defaultConfig, 'utf8')), historyDirs: [extra] }));
+  const e = await buildEstimate([{ task: 'N1', type: 'tool' }], { root, claudeHome: folder(base, 'claude'), configPath });
+  assert.deepEqual([e.tasks[0].n, e.tasks[0].basis], [5, 'type']);
+});
+
+test('error rounds to whole percent (est 3, act 4 -> 33%)', () => {
+  assert.equal(errorPct(3, 4), 33);
+  assert.equal(errorPct(100, 150), 50);
+  assert.equal(errorPct(4, 3), -25);
+  assert.equal(errorPct(0, 5), null);
+});
+
+test('a main-thread response before any tagged agent -> orchestration', async (t) => {
+  const home = folder(scratch(t), 'claude');
+  const proj = folder(home, 'projects', 'proj');
+  const start = Date.parse('2026-01-01T00:00:00.000Z');
+  const line = (id, sec) => JSON.stringify({
+    type: 'assistant', timestamp: new Date(start + sec * 1000).toISOString(),
+    message: { id, model: SONNET, usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, speed: 'standard' } },
+  });
+  const file = path.join(proj, 'sess-1.jsonl');
+  fs.writeFileSync(file, line('m1', 5) + '\n');
+  const subs = folder(proj, 'sess-1', 'subagents');
+  fs.writeFileSync(path.join(subs, 'agent-a1.jsonl'), [line('a1', 100), line('a2', 110)].join('\n') + '\n');
+  fs.writeFileSync(path.join(subs, 'agent-a1.meta.json'), JSON.stringify({ agentType: 'worker', description: '[T1] work' }));
+  const s = await readSession(file);
+  assert.deepEqual(s.durations.find((d) => d.task === 'orchestration' && d.round === null), { task: 'orchestration', round: null, wallMs: 0, activeMs: 0, waitingMs: 0 });
+  assert.equal(s.durations.find((d) => d.task === 'T1' && d.round === 1).wallMs, 10000);
+});
+
+test('backfilled samples count in estimates', async (t) => {
+  const root = rootWith(t, 'tool', 5, { backfilled: 'yes' });
+  const e = await buildEstimate([{ task: 'N1', type: 'tool' }], { root, claudeHome: folder(scratch(t), 'claude') });
+  assert.deepEqual([e.tasks[0].n, e.tasks[0].basis], [5, 'type']);
+});
+
+test('backfilled closes are excluded from calibration', () => {
+  const rows = [row('tool', { task: 'T1', backfilled: true }), row('tool', { task: 'T2' })];
+  assert.deepEqual(calibrationRows(rows).map((r) => r.task), ['T2']);
+});
+
+test('null durations excluded from time columns, kept for tokens', () => {
+  const rows = [
+    row('tool', { activeMs: null, wallMs: null, tokens: 100, costUsd: null }),
+    row('tool', { activeMs: null, wallMs: null, tokens: 200, costUsd: 1 }),
+    row('tool', { activeMs: 10, wallMs: 20, tokens: 300, costUsd: 2 }),
+    row('tool', { activeMs: 20, wallMs: 40, tokens: 400, costUsd: 3 }),
+    row('tool', { activeMs: null, wallMs: null, tokens: 500, costUsd: 4 }),
+  ];
+  const [r] = one('tool', rows).tasks;
+  assert.equal(r.n, 5);
+  assert.deepEqual(r.activeMs, { median: 10, p80: 20 });
+  assert.deepEqual(r.wallMs, { median: 20, p80: 40 });
+  assert.deepEqual(r.tokens, { median: 300, p80: 400 });
+  assert.deepEqual(r.costUsd, { median: 2, p80: 4 });
+});

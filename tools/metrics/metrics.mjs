@@ -5,12 +5,14 @@ import { readSession, formatText, isOvercount } from './session.mjs';
 import { main as record } from './ledger.mjs';
 import { buildReport } from './report.mjs';
 import { readHistory, formatHistory } from './history.mjs';
+import { loadTasks, buildEstimate, formatEstimate } from './estimate.mjs';
 
 const USAGE = [
   'usage: node metrics.mjs session <session-id|file.jsonl> [--claude-home <dir>] [--json] [--check-cost]',
   '       node metrics.mjs record <item-dir> <kind> key=value ...',
   '       node metrics.mjs report <item-dir> [--close] [--judge-item <name>] [--claude-home <dir>] [--out <file>]',
   '       node metrics.mjs history [--json] [--root <items-root>] [--claude-home <dir>]',
+  '       node metrics.mjs estimate <plan.md|tasks.json> [--json] [--header] [--root <items-root>] [--claude-home <dir>]',
 ].join('\n');
 
 // A value option takes the next argument unless it is missing or itself an option (undefined = usage error).
@@ -72,12 +74,39 @@ async function history(args) {
   } catch (e) { console.error(e.message); return 1; }
 }
 
+async function estimate(args) {
+  const opts = { root: process.env.KAIZEN_ITEMS_ROOT };
+  let json = false;
+  let header = false;
+  let file;
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--json') json = true;
+    else if (args[i] === '--header') header = true;
+    else if (args[i] === '--root' || args[i] === '--claude-home') {
+      const key = args[i] === '--root' ? 'root' : 'claudeHome';
+      opts[key] = optValue(args[++i]);
+      if (opts[key] === undefined) { console.error(USAGE); return 1; }
+    } else if (args[i].startsWith('--') || file) { console.error(USAGE); return 1; }
+    else file = args[i];
+  }
+  if (!file || !opts.root || (json && header)) { console.error(USAGE); return 1; }
+  try {
+    const { tasks, skipped } = loadTasks(file);
+    for (const id of skipped) console.error(`skip ${id}: no known type`);
+    if (!tasks.length) { console.error('no tasks with a known type'); return 1; }
+    const e = await buildEstimate(tasks, opts);
+    console.log(json ? JSON.stringify(e, null, 2) : formatEstimate(e, { header }));
+    return 0;
+  } catch (e) { console.error(e.message); return 1; }
+}
+
 export async function main(argv) {
   switch (argv[0]) {
     case 'session': return session(argv.slice(1));
     case 'record': return record(argv.slice(1));
     case 'report': return report(argv.slice(1));
     case 'history': return history(argv.slice(1));
+    case 'estimate': return estimate(argv.slice(1));
     default: console.error(USAGE); return 1;
   }
 }
