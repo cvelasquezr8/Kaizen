@@ -20,18 +20,19 @@ Core rule: see CORE.md, Done means. This file adds the detail.
 
 ## Two auditors
 Every task closes with two reports. Neither auditor authored the work.
-1. Independent validator (`validator`, read-only). It reads its brief and the files the brief names, not the whole feature document, runs the validators the orchestrator authorized, and returns PASS or FAIL per check and per spec.
+1. Independent validator (`validator`, read-only). It reads its brief and the packet, opens another file only to prove a named suspicion (never the whole feature document), runs the validators the orchestrator authorized, and returns PASS or FAIL per check and per spec.
 2. Codex, read-only and critical, through the `codex-audit` tool (`catalog/tools.md`). It hunts bugs, under-detailed plans and information gaps. It never edits and never reads `.env*`. The tool takes the arguments of `codex exec`:
    `node "$KAIZEN_ROOT/tools/codex-audit/codex-audit.mjs" -c model_reasoning_effort=high -s read-only -C <workspace> --skip-git-repo-check -o <report> "<brief>" < /dev/null > <log> 2>&1`
-   - Give the diff as a file kept outside the worktree, new untracked files included, no secrets.
    - The tool uses the default account and retries once on the second account (`KAIZEN_CODEX_SECOND_HOME`) only when the first is out of quota. The report says which account ran.
    - `< /dev/null` is required in background runs, or the command hangs.
    - Exit 3 (`FALLBACK claude-validator`, Codex missing or both accounts out of quota): run the second audit as the `validator` agent in a fresh context with `tools/codex-audit/auditor-prompt.md` plus the same brief; its report names it as the fallback auditor and the reason.
-- Each brief names: the owner's request quoted verbatim, the diff file, the specs it covers quoted word for word, the touched files, the validator commands, the baseline commit and the new files. Auditors read only these, not the whole repo or feature document; a brief may point to one document section when a spec needs it. Why: a whole-document read costs tens of thousands of tokens per audit, and the diff and the quoted specs are what the audit judges.
+- Both auditors get one packet per task and round (`tools/audit-packet`): `node "$KAIZEN_ROOT/tools/audit-packet/audit-packet.mjs" --repo <repo> --base <baseline> --spec <feature document> --sections <ids> --run "<validator>" --out <file>`, kept outside the worktree. It holds the quoted specs, each validator's output with its exit code, the changed files and the diff (untracked files included, no secrets). Over its size cap, narrow `--sections` or split the task.
+- Each brief names: the owner's request quoted verbatim, the packet path and the baseline commit. Auditors read the packet first and open another file only to prove a named suspicion, not the whole repo or feature document. Why: a whole-document read costs tens of thousands of tokens per audit, and the diff and the quoted specs are what the audit judges.
+- Cheap search: an Opus auditor works from the packet and returns named suspicions (the claim and the file or symbol to check). The orchestrator sends each to a cheap searcher, `local-docs-explorer` (Haiku) for read-only lookups or a Sonnet agent when a command must run, then resumes the same auditor with the evidence. The auditor may open a small file itself when it names it. The validator still runs its own scratch probes; cheap search is for the lookups an auditor asks for.
 - One report per auditor per task, sent to the orchestrator, who decides and logs why. Auditors report any scratch folder they made; the orchestrator removes it.
 
 ## Finding verifier
-Agent `finding-verifier`, read-only, starts from "each finding is false".
+Agent `finding-verifier`, read-only, starts from "each finding is false". It gets only the merged findings, each with `file:line` snippets, plus the packet path for reference.
 1. Merge duplicates (one defect, many wordings).
 2. Send the serious findings (would reopen or block the task) in one batch.
 3. Verdicts: CONFIRMED (reproduced with a command and its output, or traced to `file:line`; only this reopens), REFUTED (listed with its reason), UNPROVEN (does not block; logged as a follow-up).

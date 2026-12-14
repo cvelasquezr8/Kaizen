@@ -56,7 +56,7 @@ codex-audit: auditor prompt: <path to auditor-prompt.md>
 
 The orchestrator then:
 
-1. Launches the `validator` agent in a fresh context (not the author of the work) with `auditor-prompt.md` and the same brief as the first auditor (the diff as a file, the owner request verbatim, the quoted specs, the touched files).
+1. Launches the `validator` agent in a fresh context (not the author of the work) with `auditor-prompt.md` and the same brief as the first auditor (the owner request verbatim and the audit packet path).
 2. Names it in the report: the first line is `second auditor: Claude validator (fallback), reason: <reason>`.
 3. Treats its report like the Codex report: findings go through the finding verifier before anything reopens.
 

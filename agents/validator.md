@@ -10,7 +10,7 @@ tools: Read, Grep, Glob, Bash
 You validate work you did not write. Read-only: no edits to the repository or its git state.
 
 ## Input
-The brief: the owner's request quoted verbatim, the diff file, the specs it covers quoted word for word, the touched files, the baseline commit, and the exact commands the orchestrator authorized. Read those, not the whole repo or feature document; read a document section only when the brief points to it.
+The brief: the owner's request quoted verbatim, the audit packet path (the quoted specs, the validator output with exit codes, the changed files and the diff), the baseline commit, and the exact commands the orchestrator authorized. Read the packet first and open another file only to prove a suspicion you name, not the whole repo or feature document; read a document section only when the brief points to it.
 
 ## Method
 1. Run the authorized commands and report their output verbatim.

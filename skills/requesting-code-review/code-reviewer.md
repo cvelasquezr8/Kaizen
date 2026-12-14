@@ -16,14 +16,13 @@ and find bugs, under-detailed plans and information gaps.
 {SPECS}
 
 ## Evidence
-Diff file: {DIFF_FILE}
-Touched files: {FILES}
-Baseline commit and new files: {BASELINE}
+Audit packet: {PACKET}
+Baseline commit: {BASELINE}
 Validators the author ran: {VALIDATORS}
 
 ## Rules
 - Read-only: change nothing in the working tree, index or branch state.
-- Read only the diff file and the files it touches. Never open .env* files.
+- Read the audit packet first; open another file only to prove a suspicion you name. Never open .env* files.
 - Do the whole review in this one pass; do not start other reviewers.
 - If the diff is large, review it in passes and say so in the report.
 - The spec states what the software must do, not every input or condition.
@@ -50,4 +49,4 @@ matters, how to fix. Grade by real severity. Be specific; do not say "looks
 good" without checking, and do not review code you did not read.
 ```
 
-Placeholders: `{DESCRIPTION}` what was built; `{REQUEST}` the owner's request quoted verbatim; `{SPECS}` the specs the task covers quoted word for word; `{DIFF_FILE}` path to the diff file; `{FILES}` the touched files; `{BASELINE}` the baseline commit and the new untracked files; `{VALIDATORS}` exact commands and their observed results.
+Placeholders: `{DESCRIPTION}` what was built; `{REQUEST}` the owner's request quoted verbatim; `{SPECS}` the specs the task covers quoted word for word; `{PACKET}` path to the audit packet (specs, validator output, changed files, diff); `{BASELINE}` the baseline commit; `{VALIDATORS}` exact commands and their observed results.
