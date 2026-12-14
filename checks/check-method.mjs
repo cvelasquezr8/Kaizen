@@ -41,7 +41,9 @@ const FILES = {
   'evidence/usage-2026-12-04.md': ['Method', 'Totals', 'Top skills', 'Agents', 'MCP servers', 'Hooks and commands'],
 };
 // Older changelog entries live in changelog/*.md; each file gets the per-file checks, the entry checks read them all.
-const ARCHIVES = fs.existsSync(path.join(ROOT, 'changelog')) ? fs.readdirSync(path.join(ROOT, 'changelog')).filter((x) => x.endsWith('.md')).sort().map((x) => `changelog/${x}`) : [];
+// Only regular files are read; a directory with a .md name is reported by the CHANGELOG checks instead of crashing the read.
+const ARCHIVE_ENTRIES = fs.existsSync(path.join(ROOT, 'changelog')) ? fs.readdirSync(path.join(ROOT, 'changelog'), { withFileTypes: true }).filter((e) => e.name.endsWith('.md')).sort((a, b) => (a.name < b.name ? -1 : 1)) : [];
+const ARCHIVES = ARCHIVE_ENTRIES.filter((e) => e.isFile()).map((e) => `changelog/${e.name}`);
 for (const f of ARCHIVES) FILES[f] = [];
 const TABLES = {
   'templates/gaps.md': ['ID', 'Question', 'Why it matters', 'How to close', 'Blocks', 'State'],
@@ -282,6 +284,16 @@ for (const [file, heads] of Object.entries(FILES)) {
     const w = (all.match(/\bWhat\b/g) || []).length, y = (all.match(/\bWhy\b/g) || []).length;
     rec(w >= 6 && y >= 6, file, 'each entry has What and Why', `What=${w} Why=${y}`);
     rec(!/in progress/i.test(all), file, 'no entry marked in progress');
+    for (const e of ARCHIVE_ENTRIES.filter((x) => !x.isFile())) rec(false, 'changelog', `changelog/${e.name} is not a file`);
+    // The pointer line sends readers to the archive: it must name exactly the regular archive files (so a path outside changelog/ never matches).
+    const ptr = lines.find((l) => l.startsWith('Older entries:'));
+    const named = new Set(ptr ? [...ptr.matchAll(/`(changelog\/[^`]+)`/g)].map((m) => m[1]) : []);
+    const badPtr = ptr || ARCHIVES.length ? [
+      ...(ptr ? [] : ['line "Older entries:" missing']),
+      ...[...named].filter((r) => !ARCHIVES.includes(r)).map((r) => `not an archive file: ${r}`),
+      ...ARCHIVES.filter((r) => !named.has(r)).map((r) => `not named: ${r}`),
+    ] : [];
+    rec(badPtr.length === 0, file, 'pointer line to changelog/ names exactly the archive files', ptr ? badPtr.join('; ') : badPtr[0]);
     rec(['ecc', 'egm', 'claude-code-setup', 'evidence/usage-2026-12-04.md', 'local work-unit commits'].every((x) => all.includes(x)), file, 'names cleanup plugins, usage evidence and commit policy');
   }
 }
