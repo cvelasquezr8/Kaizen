@@ -135,6 +135,9 @@ function endsMidLine(file) {
   } finally { fs.closeSync(fd); }
 }
 
+// The input rules of a kind, for callers that must check a row before writing it.
+export const normalize = (kind, fields) => validate(fields, SCHEMA[kind]);
+
 export function record(itemDir, kind, fields) {
   if (!Object.hasOwn(SCHEMA, kind)) throw refuse(`unknown kind: ${kind}`);
   const norm = validate(fields, SCHEMA[kind]);
