@@ -446,6 +446,36 @@ test('an auditor whose role has no agent in the sessions shows Claude cost n/a, 
   assert.deepEqual(body(auditors).find((r) => r[0] === 'recheck'), ['recheck', '1', 'n/a', 'n/a', 'n/a']);
 });
 
+test('report prints 2 subagent runs untagged with descriptions', async (t) => {
+  const { home, item } = fixture(t);
+  const sonnet = (id) => [asst(id, SONNET, 1)];
+  makeSession(home, 'sess-b', [asst('m9', OPUS, 1)], {
+    x1: { role: 'worker', description: 'first chore', lines: sonnet('x1') },
+    x2: { role: 'worker', description: '', lines: sonnet('x2') },
+  });
+  record(item, 'session', { id: 'sess-b' });
+  const { markdown } = await buildReport(item, { claudeHome: home });
+  const text = section(markdown, 'Per task and round');
+  assert.ok(text.trimEnd().endsWith('2 subagent runs untagged:\n- first chore\n- (no description)'), text);
+  assert.doesNotMatch(markdown, /misc chore/);
+});
+
+test('untagged runs from two sessions are both listed', async (t) => {
+  const { home, item } = fixture(t);
+  for (const [s, d] of [['sess-b', 'first'], ['sess-c', 'second']]) {
+    makeSession(home, s, [asst(`m-${s}`, OPUS, 1)], { [`x-${s}`]: { role: 'worker', description: d, lines: [asst(`a-${s}`, SONNET, 1)] } });
+    record(item, 'session', { id: s });
+  }
+  const { markdown } = await buildReport(item, { claudeHome: home });
+  assert.ok(section(markdown, 'Per task and round').trimEnd().endsWith('2 subagent runs untagged:\n- first\n- second'));
+});
+
+test('no warning when all tagged', async (t) => {
+  const { home, item } = fixture(t);
+  const { markdown } = await buildReport(item, { claudeHome: home });
+  assert.doesNotMatch(markdown, /untagged:/);
+});
+
 test('V4 report: a value option with no value or followed by an option is a usage error and writes nothing', (t) => {
   const item = scratch(t);
   const cwd = scratch(t);

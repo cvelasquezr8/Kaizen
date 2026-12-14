@@ -2,7 +2,7 @@
 // Section order and names follow templates/metrics-report.md. Usage: node metrics.mjs report <itemDir> [--close].
 import fs from 'node:fs';
 import path from 'node:path';
-import { readSession, loadConfig } from './session.mjs';
+import { readSession, loadConfig, untaggedLines } from './session.mjs';
 import { readLedger } from './ledger.mjs';
 import { taskScores, firstPassYield } from './score.mjs';
 import { home as defaultJudgeHome } from '../judge/judge.mjs';
@@ -162,6 +162,7 @@ export async function buildReport(itemDir, { close = false, judgeItem, claudeHom
         const [task, round] = k.split('\n');
         return [task, round, s.agents, ...tokenCells(s), money(s.cost), share(s.cost, total.cost)];
       })),
+    ...(untaggedLines(agents).length ? ['', ...untaggedLines(agents)] : []),
     '',
     '## Estimate vs actual',
     ...(estimateRows.length === 0 ? ['No task rows.'] : [

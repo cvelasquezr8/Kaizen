@@ -243,6 +243,34 @@ test('json output is the full session object and the default text shows the tabl
   assert.match(text, /claude-opus-5-5/);
 });
 
+const sonnetAgent = (description) => ({ lines: [asst(`s-${description.length}`, 'claude-sonnet-5-5', { input: 1 })], meta: JSON.stringify({ agentType: 'worker', description }) });
+
+test('session prints the same', (t) => {
+  const { home, id } = makeSession(t, [asst('m1', OPUS, { input: 1 })], {
+    agents: { a1: sonnetAgent('first chore'), a2: { lines: [asst('s9', 'claude-sonnet-5-5', { input: 1 })] }, a3: sonnetAgent('[T1/r1] tagged') },
+  });
+  const text = cli('session', id, '--claude-home', home).stdout;
+  assert.ok(text.trimEnd().endsWith('2 subagent runs untagged:\n- first chore\n- (no description)'), text);
+  assert.doesNotMatch(cli('session', id, '--claude-home', home, '--json').stdout, /subagent runs untagged/);
+});
+
+test('a multi-line description stays on one line', (t) => {
+  const { home, id } = makeSession(t, [asst('m1', OPUS, { input: 1 })], { agents: { a1: sonnetAgent('first\n- second') } });
+  const text = cli('session', id, '--claude-home', home).stdout;
+  assert.ok(text.trimEnd().endsWith('1 subagent runs untagged:\n- first - second'), text);
+});
+
+test('a whitespace-only description prints no description', (t) => {
+  const { home, id } = makeSession(t, [asst('m1', OPUS, { input: 1 })], { agents: { a1: sonnetAgent(' \n\t ') } });
+  const text = cli('session', id, '--claude-home', home).stdout;
+  assert.ok(text.trimEnd().endsWith('1 subagent runs untagged:\n- (no description)'), text);
+});
+
+test('no warning when all tagged', (t) => {
+  const { home, id } = makeSession(t, [asst('m1', OPUS, { input: 1 })], { agents: { a1: sonnetAgent('[T1/r1] build') } });
+  assert.doesNotMatch(cli('session', id, '--claude-home', home).stdout, /untagged:/);
+});
+
 test('an unknown command exits 1 with a usage line', () => {
   const r = cli('bogus');
   assert.equal(r.status, 1);

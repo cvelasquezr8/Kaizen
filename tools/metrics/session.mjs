@@ -260,6 +260,12 @@ function table(head, rows) {
 const sumRow = (name, s) => [name, s.agents, s.responses, ...FIELDS.map((f) => s.tokens[f]), money(s.cost)];
 const SUM_HEAD = ['Agents', 'Responses', 'Input', 'Output', 'Cache read', 'Cache write 5m', 'Cache write 1h', 'Cost'];
 
+// Subagent runs with no task tag; they cannot be attributed to a task until someone tags them. Empty when none.
+export function untaggedLines(agents) {
+  const runs = agents.filter((a) => a.id !== 'main' && a.task === 'untagged');
+  return runs.length ? [`${runs.length} subagent runs untagged:`, ...runs.map((a) => `- ${a.description.replace(/\s+/g, ' ').trim() || '(no description)'}`)] : [];
+}
+
 export function formatText(s) {
   const section = (title, first, map) => `${title}\n${table([first, ...SUM_HEAD], Object.entries(map).map(([k, v]) => sumRow(k, v)))}`;
   const out = [
@@ -271,5 +277,6 @@ export function formatText(s) {
   ];
   if (s.unpriced.length) out.push(`Unpriced models (cost n/a): ${s.unpriced.map((u) => u.model).join(', ')}; priced part ${money(s.total.cost_priced)}`);
   out.push(costCheckLines(s).join('\n'));
+  if (untaggedLines(s.agents).length) out.push(untaggedLines(s.agents).join('\n'));
   return out.join('\n\n');
 }
