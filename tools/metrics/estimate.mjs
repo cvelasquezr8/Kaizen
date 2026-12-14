@@ -7,7 +7,7 @@ const MIN_SAMPLE = 5;
 const FIELDS = ['activeMs', 'wallMs', 'tokens', 'costUsd'];
 
 // Nearest rank: the value at index ceil(p * count) - 1 of the sorted values; null for no values.
-const percentile = (values, p) => (values.length ? [...values].sort((a, b) => a - b)[Math.ceil(p * values.length) - 1] : null);
+export const percentile = (values, p) => (values.length ? [...values].sort((a, b) => a - b)[Math.ceil(p * values.length) - 1] : null);
 const stats = (rows, field) => {
   // A missing measure (null) must not pull a statistic down.
   const v = rows.map((r) => r[field]).filter((x) => x !== null);
@@ -71,7 +71,7 @@ export function loadTasks(file) {
   return { tasks, skipped: raw.filter((r) => !known(r)).map((r) => r.task) };
 }
 
-const dur = (ms) => `${Math.round(ms / 60000)}m`;
+export const dur = (ms) => `${Math.round(ms / 60000)}m`;
 const tok = (n) => String(Math.round(n));
 const usd = (n) => `$${n.toFixed(2)}`;
 const FMT = { activeMs: dur, wallMs: dur, tokens: tok, costUsd: usd };

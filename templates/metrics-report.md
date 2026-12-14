@@ -14,6 +14,9 @@ Agents, tokens, cost and share of total cost per agent role.
 ## Per task and round
 Same columns per task and review round. Tasks come from the `[<task>/r<n>]` tag in the agent description or from a ledger `tag` row; the rest is `untagged`.
 
+## Estimate vs actual
+One row per task row in the ledger: type, estimated active time, actual active time (whole minutes) and error % = (actual - estimate) / estimate. `no estimate` when the task row has none; `n/a` for an estimate of 0 or an actual that is not known. Then per type the median absolute error over tasks whose task and close rows are not backfilled (`No calibration data.` when there are none). `No task rows.` when the ledger has no task row.
+
 ## Codex
 Tokens, model and account per task and round from the ledger. Cost is `n/a` (OpenAI account).
 

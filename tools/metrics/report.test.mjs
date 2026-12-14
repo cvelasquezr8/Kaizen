@@ -10,7 +10,7 @@ import { record } from './ledger.mjs';
 
 const metrics = fileURLToPath(new URL('./metrics.mjs', import.meta.url));
 const template = fileURLToPath(new URL('../../templates/metrics-report.md', import.meta.url));
-const SECTIONS = ['Totals', 'Per session', 'Per role', 'Per task and round', 'Codex', 'Quality per task', 'First-pass yield', 'Where tokens went', 'Which steps paid off', 'Score formula'];
+const SECTIONS = ['Totals', 'Per session', 'Per role', 'Per task and round', 'Estimate vs actual', 'Codex', 'Quality per task', 'First-pass yield', 'Where tokens went', 'Which steps paid off', 'Score formula'];
 const OPUS = 'claude-opus-5-5';
 const SONNET = 'claude-sonnet-5-5';
 
@@ -249,6 +249,105 @@ test('an item with no ledger renders every section with empty tables', async (t)
   for (const s of SECTIONS) section(markdown, s);
   assert.match(markdown, /^Sessions: 0$/m);
   assert.match(markdown, /^First-pass yield: n\/a$/m);
+  assert.equal(section(markdown, 'Estimate vs actual').trim(), 'No task rows.');
+});
+
+// Item with one tagged worker per task that has an actual (minutes of 1-minute-spaced responses).
+// spec: { task, type, est (minutes; null = estimate with no active time; omit for none) or estMs, act (minutes) or actMs
+// (one gap of that length; omit both for no actual), taskBackfilled, closeBackfilled }
+function estimateFixture(t, specs) {
+  const base = scratch(t);
+  const home = path.join(base, 'claude');
+  const item = path.join(base, '042 Sample item');
+  fs.mkdirSync(item);
+  const active = (id, offsets) => offsets.map((o, i) => asst(`${id}-${i}`, SONNET, 1, { ts: new Date(Date.UTC(2026, 11, 1, 10, 0, 0) + o).toISOString() }));
+  const offsetsOf = (s) => (s.actMs !== undefined ? [0, s.actMs] : Array.from({ length: s.act + 1 }, (_, i) => i * 60000));
+  const agents = Object.fromEntries(specs.filter((s) => s.act !== undefined || s.actMs !== undefined).map((s) => [`w${s.task}`, { role: 'worker', description: `[${s.task}/r1] build`, lines: active(s.task, offsetsOf(s)) }]));
+  makeSession(home, 'sess-e', [asst('m1', OPUS, 1)], agents);
+  record(item, 'session', { id: 'sess-e' });
+  for (const s of specs) {
+    const fields = { task: s.task, type: s.type };
+    if (s.est !== undefined || s.estMs !== undefined) fields.estimate = { activeMs: s.estMs ?? (s.est === null ? null : s.est * 60000), wallMs: null, tokens: 0, costUsd: 0 };
+    if (s.taskBackfilled) fields.backfilled = 'yes';
+    record(item, 'task', fields);
+    if (s.closeBackfilled !== undefined) record(item, 'close', s.closeBackfilled ? { task: s.task, backfilled: 'yes' } : { task: s.task });
+  }
+  return { home, item };
+}
+const estimateSection = async (t, specs) => {
+  const { home, item } = estimateFixture(t, specs);
+  return section((await buildReport(item, { claudeHome: home })).markdown, 'Estimate vs actual');
+};
+
+test('error % per task (est 100, act 150 -> 50%)', async (t) => {
+  const text = await estimateSection(t, [{ task: 'T1', type: 'tool', est: 100, act: 150 }]);
+  const [perTask, perType] = text.trim().split(/\n\n/);
+  assert.equal(header(perTask), 'Task | Type | Estimate active | Actual active | Error');
+  assert.deepEqual(body(perTask), [['T1', 'tool', '100m', '150m', '50%']]);
+  assert.deepEqual(body(perType), [['tool', '50%', '1']]);
+});
+
+test('estimate 0 -> n/a', async (t) => {
+  const text = await estimateSection(t, [{ task: 'T1', type: 'tool', est: 0, act: 5 }]);
+  assert.deepEqual(body(text)[0], ['T1', 'tool', '0m', '5m', 'n/a']);
+  assert.match(text, /^No calibration data\.$/m);
+});
+
+test('no estimate', async (t) => {
+  const text = await estimateSection(t, [{ task: 'T1', type: 'tool', act: 5 }]);
+  assert.deepEqual(body(text), [['T1', 'tool', 'no estimate', '5m', 'no estimate']]);
+  assert.match(text, /^No calibration data\.$/m);
+});
+
+test('actual unknown -> n/a', async (t) => {
+  const text = await estimateSection(t, [{ task: 'T2', type: 'bugfix', est: 10 }]);
+  assert.deepEqual(body(text), [['T2', 'bugfix', '10m', 'n/a', 'n/a']]);
+  assert.match(text, /^No calibration data\.$/m);
+});
+
+test('estimate with null activeMs -> no estimate', async (t) => {
+  const text = await estimateSection(t, [{ task: 'T1', type: 'tool', est: null, act: 1 }]);
+  assert.deepEqual(body(text), [['T1', 'tool', 'no estimate', '1m', 'no estimate']]);
+});
+
+test('actual sums durations across rounds and sessions', async (t) => {
+  const base = scratch(t);
+  const home = path.join(base, 'claude');
+  const item = path.join(base, '042 Sample item');
+  fs.mkdirSync(item);
+  const at = (id, min) => [asst(`${id}-0`, SONNET, 1, { ts: '2026-12-01T10:00:00.000Z' }), asst(`${id}-1`, SONNET, 1, { ts: new Date(Date.UTC(2026, 11, 1, 10, min)).toISOString() })];
+  makeSession(home, 'sess-1', [asst('m1', OPUS, 1)], { w1: { role: 'worker', description: '[T1/r1] build', lines: at('a', 1) } });
+  makeSession(home, 'sess-2', [asst('m2', OPUS, 1)], { w2: { role: 'worker', description: '[T1/r2] fix', lines: at('b', 2) } });
+  record(item, 'session', { id: 'sess-1' });
+  record(item, 'session', { id: 'sess-2' });
+  record(item, 'task', { task: 'T1', type: 'tool', estimate: { activeMs: 180000, wallMs: null, tokens: 0, costUsd: 0 } });
+  const text = section((await buildReport(item, { claudeHome: home })).markdown, 'Estimate vs actual');
+  assert.deepEqual(body(text.trim().split(/\n\n/)[0]), [['T1', 'tool', '3m', '3m', '0%']]);
+});
+
+test('minutes are rounded', async (t) => {
+  const text = await estimateSection(t, [{ task: 'T1', type: 'tool', estMs: 96000, actMs: 156000 }]);
+  assert.deepEqual(body(text.trim().split(/\n\n/)[0]), [['T1', 'tool', '2m', '3m', '63%']]);
+});
+
+test('calibration median uses nearest rank on even counts', async (t) => {
+  const text = await estimateSection(t, [{ task: 'T1', type: 'tool', est: 100, act: 110 }, { task: 'T2', type: 'tool', est: 100, act: 150 }]);
+  assert.deepEqual(body(text.trim().split(/\n\n/)[1]), [['tool', '10%', '2']]);
+});
+
+test('per-type median absolute error skips backfilled', async (t) => {
+  const text = await estimateSection(t, [
+    { task: 'T3', type: 'tool', est: 100, act: 110 },
+    { task: 'T1', type: 'tool', est: 100, act: 150 },
+    { task: 'T2', type: 'tool', est: 100, act: 80, closeBackfilled: false },
+    { task: 'T4', type: 'tool', est: 10, act: 50, taskBackfilled: true },
+    { task: 'T5', type: 'tool', est: 10, act: 40, closeBackfilled: true },
+    { task: 'T10', type: 'bugfix', est: 20, act: 30 },
+  ]);
+  const [perTask, perType] = text.trim().split(/\n\n/);
+  assert.deepEqual(body(perTask).map((r) => r[0]), ['T1', 'T2', 'T3', 'T4', 'T5', 'T10']);
+  assert.equal(header(perType), 'Type | Median absolute error | Tasks');
+  assert.deepEqual(body(perType), [['bugfix', '50%', '1'], ['tool', '20%', '3']]);
 });
 
 test('buildReport writes the file METRICS-REPORT.md with the returned markdown', async (t) => {

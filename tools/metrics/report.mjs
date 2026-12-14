@@ -6,6 +6,7 @@ import { readSession, loadConfig } from './session.mjs';
 import { readLedger } from './ledger.mjs';
 import { taskScores, firstPassYield } from './score.mjs';
 import { home as defaultJudgeHome } from '../judge/judge.mjs';
+import { errorPct, calibrationRows, percentile, dur } from './estimate.mjs';
 
 const TOKENS = ['input', 'output', 'cache_read', 'cache_write_5m', 'cache_write_1h'];
 const JUDGE_NAME = /^[A-Za-z0-9][A-Za-z0-9._ -]*$/;
@@ -117,6 +118,23 @@ export async function buildReport(itemDir, { close = false, judgeItem, claudeHom
     return [n, s.agents, money(s.cost), confirmed];
   });
 
+  // Estimate vs actual: actual active time is the sum of the task's known durations; backfilled rows never calibrate.
+  const durations = sessions.flatMap((s) => s.durations);
+  const taskRows = rows.filter((r) => r.kind === 'task').sort((a, b) => natural(a.task, b.task));
+  const lifecycle = rows.filter((r) => r.kind === 'task' || r.kind === 'close');
+  const real = new Set(calibrationRows(lifecycle));
+  const backfilledTasks = new Set(lifecycle.filter((r) => !real.has(r)).map((r) => r.task));
+  const estimateRows = taskRows.map((r) => {
+    const known = durations.filter((d) => d.task === r.task && d.activeMs !== null).map((d) => d.activeMs);
+    const actual = known.length ? known.reduce((a, b) => a + b, 0) : null;
+    const estimate = r.estimate?.activeMs ?? null;
+    const error = estimate === null || actual === null ? null : errorPct(estimate, actual);
+    return { task: r.task, type: r.type, estimate, actual, error };
+  });
+  const errorsByType = new Map();
+  for (const e of estimateRows.filter((x) => x.error !== null && !backfilledTasks.has(x.task))) errorsByType.set(e.type, [...(errorsByType.get(e.type) ?? []), Math.abs(e.error)]);
+  const calibration = [...errorsByType].sort(([a], [b]) => natural(a, b)).map(([type, errs]) => [type, `${percentile(errs, 0.5)}%`, errs.length]);
+
   const w = config.score;
   const md = [
     `# Metrics report: ${itemName}`,
@@ -144,6 +162,15 @@ export async function buildReport(itemDir, { close = false, judgeItem, claudeHom
         const [task, round] = k.split('\n');
         return [task, round, s.agents, ...tokenCells(s), money(s.cost), share(s.cost, total.cost)];
       })),
+    '',
+    '## Estimate vs actual',
+    ...(estimateRows.length === 0 ? ['No task rows.'] : [
+      table(['Task', 'Type', 'Estimate active', 'Actual active', 'Error'],
+        estimateRows.map((e) => [e.task, e.type, e.estimate === null ? 'no estimate' : dur(e.estimate), e.actual === null ? 'n/a' : dur(e.actual),
+          e.estimate === null ? 'no estimate' : e.error === null ? 'n/a' : `${e.error}%`])),
+      '',
+      ...(calibration.length ? [table(['Type', 'Median absolute error', 'Tasks'], calibration)] : ['No calibration data.']),
+    ]),
     '',
     '## Codex',
     table(['Task', 'Round', 'Tokens', 'Model', 'Account', 'Cost'],
