@@ -1,7 +1,7 @@
 // danger-guard: PreToolUse hook for Bash and PowerShell. It stops destructive, outward and unrecoverable commands:
 // recursive or unrecoverable deletes, pushes, hard resets, protected branch deletes, process kills by name or of a PID
 // outside the calling session, SQL
-// without WHERE, --no-verify, `git add` of a sensitive path, and commit/push/merge/rebase/tag/reset by a subagent.
+// without WHERE, `sed -i` on a CRLF file (ask), --no-verify, `git add` of a sensitive path, and commit/push/merge/rebase/tag/reset by a subagent.
 // It only parses and classifies the command; it never runs it (it starts git, to check a delete, and reads the process list).
 // See README.md in this folder and hooks/lib/README.md for the modes and the hatch.
 import { spawnSync } from 'node:child_process';
@@ -39,9 +39,13 @@ const pieces = (c, k) => {
   return [...out, w.slice(from)];
 };
 
+const CRLF_HEAD_BYTES = 64 * 1024;
+const NETWORK_PATH = /^[\\/]{2}/; // UNC, //host/share and \\?\UNC\: touching an unreachable share blocks for about 20 s
+const SED_FLAGS = 'bnrEsuz'; // short options that take no value (i, e, f and l are handled apart)
+
 const NAMES = [
   'unknown-command', 'subagent-git', 'recursive-delete', 'delete-unrecoverable', 'delete-recoverable', 'push', 'force-push', 'reset-hard',
-  'git-clean', 'protected-branch-delete', 'process-kill', 'subagent-process-kill', 'sql-no-where', 'no-verify', 'git-add-sensitive',
+  'git-clean', 'protected-branch-delete', 'process-kill', 'subagent-process-kill', 'sql-no-where', 'no-verify', 'git-add-sensitive', 'sed-inplace-crlf',
 ];
 
 // git in the command's cwd. An answer ("not a repository", "outside the repository") is not an error; anything else is.
@@ -59,6 +63,21 @@ function recoverable(cwd, abs) {
   const tracked = gitOut(cwd, ['ls-files', '-z', '--', abs]);
   if (tracked === null || tracked.split('\0').filter(Boolean).length !== 1) return false;
   return gitOut(cwd, ['status', '--porcelain=v1', '-z', '--', abs]) === '';
+}
+
+// A regular file with a CRLF in its first 64 KiB. Any read problem (missing, a folder, no access) counts as no; it never throws.
+function hasCrlf(abs) {
+  let fd;
+  try {
+    if (!fs.statSync(abs).isFile()) return false;
+    fd = fs.openSync(abs, 'r');
+    const buf = Buffer.alloc(CRLF_HEAD_BYTES);
+    return buf.subarray(0, fs.readSync(fd, buf, 0, buf.length, 0)).includes('\r\n');
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) try { fs.closeSync(fd); } catch { /* the answer is already known */ }
+  }
 }
 
 function analyze(ctx) {
@@ -137,6 +156,37 @@ function analyze(ctx) {
     }
   };
 
+  // sed -i writes through a temp file as LF, so a CRLF file comes back converted. The operands are the words after the options
+  // (and after the script, unless -e or -f gave it); a glob or a variable is not expanded here, so it is never read.
+  const sed = (c) => {
+    if (c.unreadable) return; // what it really runs is unknown
+    const args = c.argv.slice(1);
+    let inPlace = false;
+    let scripted = false;
+    const files = [];
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (a === '--') { files.push(...args.slice(i + 1)); break; }
+      if (/^--in-place(?:=|$)/.test(a)) inPlace = true;
+      else if (/^--(?:expression|file)$/.test(a)) { scripted = true; i++; } else if (/^--(?:expression|file)=/.test(a)) scripted = true;
+      else if (a === '--line-length') i++;
+      else if (/^-[A-Za-z]/.test(a)) {
+        for (let k = 1; k < a.length; k++) { // a cluster such as -ni or -Ei counts only while every letter is a sed option: -quiet is not one
+          if (a[k] === 'i') { inPlace = true; break; } // the rest of the cluster is the backup suffix
+          if ('efl'.includes(a[k])) { scripted ||= a[k] !== 'l'; if (k === a.length - 1) i++; break; } // the rest, or the next word, is its value
+          if (!SED_FLAGS.includes(a[k])) break;
+        }
+      } else if (!a.startsWith('--')) files.push(a);
+    }
+    if (!inPlace) return;
+    if (!scripted) files.shift(); // the first operand is the script
+    for (const f of files) {
+      // shortcut: a mapped network drive (Z:) looks local and is read; only UNC paths are skipped. Upgrade if one ever hangs the guard.
+      const p = UNRESOLVED.test(f) || GLOB.test(f) || NETWORK_PATH.test(f) ? null : resolve(f);
+      if (p && !p.startsWith('//') && hasCrlf(p)) return add('sed-inplace-crlf', 'ask', 'sed -i rewrites CRLF files as LF here.', 'edit with the Edit tool or a binary-safe node/python write, or restore CRLF after.', p);
+    }
+  };
+
   // A kill is allowed only when every target is a literal positive PID; any other target (a name, a filter, a tree, a
   // group, a job spec, a variable or a substitution) counts as a kill by name or tree.
   const killRule = isMain ? 'process-kill' : 'subagent-process-kill';
@@ -202,6 +252,7 @@ function analyze(ctx) {
     }
     if (DELETERS.has(c.name)) deletion(c);
     else if (c.name === 'git') git(c);
+    else if (c.name === 'sed') sed(c);
     else kill(c);
     if (c.name !== 'git') {
       const stmt = [...c.argv.slice(1), ...c.heredocs].flatMap((text) => [...hollow(text).matchAll(SQL)]);

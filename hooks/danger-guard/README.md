@@ -19,6 +19,7 @@ Each rule name is also the name a hatch uses: `# kaizen-allow <rule>: <reason>` 
 | `no-verify` | `--no-verify` on any git command, `git commit -n` |
 | `git-add-sensitive` | `git add` of a path `path-policy` marks sensitive (`.env`, `.ssh`, keys, credentials) |
 | `subagent-git` | a subagent running `git commit`, `push`, `merge`, `rebase`, `tag` or `reset` (no hatch for a subagent) |
+| `sed-inplace-crlf` | `ask`, not deny: `sed` with `-i` (`-i.bak`, `-Ei`, `-ni`, `--in-place[=SUFFIX]`) whose file operand is an existing regular file with a CRLF in its first 64 KiB, because `sed -i` writes the file back with LF. Operands are resolved against the input's `cwd`; a glob, a variable, a missing file, a read error and a UNC or network path (`//host/share`, `\\host\share`; never touched, a mapped drive letter is not detected) are not flagged. The `-i` counts only in a cluster made of sed short options (`-ni`, `-Ei`, `-i.bak`; `-quiet` is not one). A command the parser cannot read (`"$BIN/sed" -i`) is left to `unknown-command`. In log mode it is only logged (`would-ask`). The reason tells the fix: the Edit tool or a binary-safe node/python write, or restore CRLF after |
 | `unknown-command` | `ask`, not deny: a wrapper the parser cannot read (`sudo`, `ssh`, `xargs`, `nice`), a command name built at run time, or nesting deeper than 4 levels |
 
 ## Behavior notes

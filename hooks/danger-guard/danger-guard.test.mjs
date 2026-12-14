@@ -336,6 +336,107 @@ test('an unknown wrapper or too deep nesting is ask', async () => {
   assert.deepEqual([log.status, log.stdout, log.log[0].verdict], [0, '', 'would-ask']);
 });
 
+// sed -i rewrites CRLF files as LF: an advisory ask (only logged in log mode) when a file operand holds a CRLF in its head.
+const sedDir = (files) => {
+  const dir = fs.mkdtempSync(path.join(root, 'sed-'));
+  for (const [name, body] of Object.entries(files)) fs.writeFileSync(path.join(dir, name), body);
+  return fwd(dir);
+};
+const SED_FILES = { 'crlf.md': 'one\r\ntwo\r\n', 'lf.md': 'one\ntwo\n' };
+
+test('sed -i on a CRLF file is flagged', async () => {
+  const cwd = sedDir(SED_FILES);
+  for (const c of ['sed -i s/a/b/ crlf.md', "sed -i 's/a/b/' lf.md crlf.md", 'sed -i.bak s/a/b/ crlf.md', 'sed -Ei s/a/b/ crlf.md', 'sed -ni s/a/b/p crlf.md', 'sed -i -e s/a/b/ crlf.md', `sed -i s/a/b/ ${cwd}/crlf.md`]) {
+    const r = await send(c, { cwd });
+    assert.equal(problem(r, 'ask', 'sed-inplace-crlf'), '', c);
+    assert.match(r.decision.permissionDecisionReason, /Edit tool/, c);
+  }
+  const log = await send('sed -i s/a/b/ crlf.md', { cwd, mode: 'log' });
+  assert.deepEqual([log.status, log.stdout, log.log.map((l) => [l.rule, l.verdict])], [0, '', [['sed-inplace-crlf', 'would-ask']]]);
+});
+
+test('sed -i on an LF file is not flagged', async () => {
+  const cwd = sedDir(SED_FILES);
+  const r = await send('sed -i s/a/b/ lf.md', { cwd });
+  assert.deepEqual([r.status, r.stdout, r.log], [0, '', []]);
+});
+
+test('sed without -i is not flagged', async () => {
+  const cwd = sedDir(SED_FILES);
+  for (const c of ['sed s/a/b/ crlf.md', 'sed -n -e s/a/b/p crlf.md', 'sed -E s/i/b/ crlf.md', 'sed -f crlf.md lf.md', 'sed s/-i/b/ crlf.md']) {
+    const r = await send(c, { cwd });
+    assert.deepEqual([r.status, r.stdout, r.log], [0, '', []], c);
+  }
+});
+
+test('sed --in-place=.bak on a CRLF file is flagged', async () => {
+  const cwd = sedDir(SED_FILES);
+  for (const c of ['sed --in-place=.bak s/a/b/ crlf.md', 'sed --in-place s/a/b/ crlf.md']) assert.equal(problem(await send(c, { cwd }), 'ask', 'sed-inplace-crlf'), '', c);
+});
+
+test('sed -i behind a wrapper word is flagged', async () => {
+  const cwd = sedDir(SED_FILES);
+  for (const c of ['bash -c "sed -i s/a/b/ crlf.md"', 'env LC_ALL=C sed -i s/a/b/ crlf.md', 'nohup sed -i s/a/b/ crlf.md', 'cd . && sed -i s/a/b/ crlf.md', 'echo x | sed -i s/a/b/ crlf.md', 'eval "sed -i s/a/b/ crlf.md"']) {
+    assert.equal(problem(await send(c, { cwd }), 'ask', 'sed-inplace-crlf'), '', c);
+  }
+});
+
+test('sed -i on a missing file, a folder or an unreadable command is not flagged', async () => {
+  const cwd = sedDir(SED_FILES);
+  fs.mkdirSync(`${cwd}/dir`);
+  for (const c of ['sed -i s/a/b/ missing.md', 'sed -i s/a/b/ dir', 'sed -i s/a/b/ "$F"', 'sed -i s/a/b/ *.md', 'sudo sed -i s/a/b/ crlf.md']) {
+    const r = await send(c, { cwd });
+    assert.equal(r.log.some((l) => l.rule === 'sed-inplace-crlf'), false, c);
+  }
+});
+
+test('a network-path operand is not read', async () => {
+  const cwd = sedDir(SED_FILES);
+  // reading an unreachable share blocks for about 20 s, so every form must be skipped before any file access
+  for (const operand of ['//10.255.255.1/x/f.md', "'\\\\10.255.255.1\\x\\f.md'", "'\\\\?\\UNC\\10.255.255.1\\x\\f.md'"]) {
+    const started = Date.now();
+    const r = await send(`sed -i s/a/b/ ${operand}; taskkill /IM node.exe`, { cwd });
+    assert.ok(Date.now() - started < 2000, `${operand} took ${Date.now() - started} ms`);
+    assert.equal(problem(r, 'deny', 'process-kill'), '', operand);
+    assert.equal(r.log.some((l) => l.rule === 'sed-inplace-crlf'), false, operand);
+  }
+});
+
+test('a failing close of the operand file does not break the guard', async () => {
+  const cwd = sedDir(SED_FILES);
+  const preload = path.join(root, 'failing-close.mjs');
+  // only the operand file fails to close; the module loader closes its own files through the same function
+  fs.writeFileSync(preload, [
+    "import fs from 'node:fs';",
+    'const { openSync, closeSync } = fs;',
+    'const bad = new Set();',
+    "fs.openSync = (p, ...a) => { const fd = openSync(p, ...a); if (String(p).endsWith('crlf.md')) bad.add(fd); return fd; };",
+    "fs.closeSync = (fd) => { closeSync(fd); if (bad.delete(fd)) throw new Error('close failed'); };",
+    '',
+  ].join('\n'));
+  const r = await send('sed -i s/a/b/ crlf.md', { cwd, env: { NODE_OPTIONS: `--import=file:///${fwd(preload)}` } });
+  assert.equal(problem(r, 'ask', 'sed-inplace-crlf'), '');
+});
+
+test('sed -i in a command the parser cannot read is not flagged', async () => {
+  const cwd = sedDir(SED_FILES);
+  for (const c of ['"$BIN/sed" -i s/a/b/ crlf.md', '$SED -i s/a/b/ crlf.md']) {
+    const r = await send(c, { cwd, mode: 'log' }); // log mode records every finding; enforce stops at the first ask
+    assert.deepEqual(r.log.map((l) => l.rule), ['unknown-command'], c);
+  }
+});
+
+test('an in-place flag counts only in a cluster of known sed short options', async () => {
+  const cwd = sedDir(SED_FILES);
+  for (const c of ['sed -ibak s/a/b/ crlf.md', 'sed -nEi s/a/b/p crlf.md', 'sed -ni.bak s/a/b/p crlf.md', 'sed -n -s -i -e s/a/b/ crlf.md', 'sed -i -nf script.sed crlf.md']) {
+    assert.equal(problem(await send(c, { cwd }), 'ask', 'sed-inplace-crlf'), '', c);
+  }
+  for (const c of ['sed -quiet s/a/b/ crlf.md', 'sed -xi s/a/b/ crlf.md', 'sed -es/a/i/ crlf.md', 'sed -n -es/a/i/ crlf.md']) {
+    const r = await send(c, { cwd });
+    assert.equal(r.log.some((l) => l.rule === 'sed-inplace-crlf'), false, c);
+  }
+});
+
 test('the parser split matches the real shell argv (win32)', { skip: process.platform !== 'win32' }, async (t) => {
   const printer = path.join(root, 'argv.mjs');
   fs.writeFileSync(printer, 'console.log(JSON.stringify(process.argv.slice(2)));\n');
