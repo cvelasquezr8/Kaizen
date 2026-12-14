@@ -39,6 +39,22 @@ test('sensitiveKind names the kind of secret', () => {
   assert.equal(sensitiveKind('id_ed25519', win), 'private-key');
 });
 
+test('package-registry, netrc, git credential and PKCS#12 files are sensitive, by base name at any depth', () => {
+  assert.equal(sensitiveKind('.npmrc', win), 'credentials');
+  assert.equal(sensitiveKind('a/b/.NPMRC', win), 'credentials');
+  assert.equal(sensitiveKind('.netrc', win), 'credentials');
+  assert.equal(sensitiveKind('home/_netrc', win), 'credentials');
+  assert.equal(sensitiveKind('.git-credentials', win), 'credentials');
+  assert.equal(sensitiveKind('sub/.Git-Credentials', win), 'credentials');
+  assert.equal(sensitiveKind('client.pfx', win), 'private-key');
+  assert.equal(sensitiveKind('certs/CLIENT.P12', win), 'private-key');
+  assert.equal(sensitiveKind('.npmrc.', win), 'credentials', 'Windows drops the trailing dot');
+  // Same rule as .pem and .key: an exact name or an extension at the end of the base name; look-alikes stay allowed.
+  for (const p of ['npmrc.md', 'my.netrc.txt', 'netrc', 'cert.pfx.md', 'cert.p12.md', 'pfx', 'p12', '.npmrc.example', '.git-credentials.md', 'git-credentials', 'docs/.npmrc/readme.md/x.md']) {
+    assert.equal(sensitiveKind(p, win), null, `should be allowed: ${p}`);
+  }
+});
+
 test('relative paths are resolved against cwd before they are classified', () => {
   assert.equal(sensitiveKind('config', { ...win, cwd: fix('<C>\\home\\Dev\\.ssh') }), 'ssh');
   assert.equal(sensitiveKind('../.env', { ...win, cwd: fix('<C>\\proj\\sub') }), 'env-file');

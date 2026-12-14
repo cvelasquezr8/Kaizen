@@ -93,6 +93,22 @@ test('a tracked sensitive file that changed is skipped too', () => {
   assert.ok(!r.text.includes('old-secret') && !r.text.includes('new-secret'));
 });
 
+test('registry, netrc and PKCS#12 files are skipped, untracked or tracked and changed', () => {
+  const repo = makeRepo();
+  write(repo, 'client.p12', 'OLD-P12-BODY\n');
+  git(repo, 'add', '-f', 'client.p12');
+  git(repo, 'commit', '-q', '-m', 'add p12');
+  write(repo, 'client.p12', 'NEW-P12-BODY\n');
+  write(repo, '.npmrc', '//registry.example.com/:_authToken=NPMRC-TOKEN-BODY\n');
+  write(repo, 'deploy/.git-credentials', 'protocol=https password=GITCRED-BODY\n');
+  write(repo, 'home/.netrc', 'password NETRC-BODY\n');
+  write(repo, 'store.pfx', 'PFX-BODY\n');
+  const r = packet(repo);
+  assert.equal(r.status, 0, r.stderr);
+  for (const f of ['client\\.p12', '\\.npmrc', 'deploy\\/\\.git-credentials', 'home\\/\\.netrc', 'store\\.pfx']) assert.match(r.text, new RegExp(`skipped \\(sensitive\\): ${f}`));
+  for (const body of ['OLD-P12-BODY', 'NEW-P12-BODY', 'NPMRC-TOKEN-BODY', 'GITCRED-BODY', 'NETRC-BODY', 'PFX-BODY']) assert.ok(!r.text.includes(body), body);
+});
+
 test('a binary file is one line, not content', () => {
   const repo = makeRepo();
   fs.writeFileSync(path.join(repo, 'logo.bin'), Buffer.from([1, 2, 0, 3, 4]));
