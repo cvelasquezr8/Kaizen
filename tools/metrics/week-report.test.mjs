@@ -10,7 +10,7 @@ const FROM = '2026-12-07T20:00:00Z';
 const TO = '2026-12-14T20:00:00Z';
 const MID = '2026-12-10T12:00:00Z';
 const NOW = new Date('2026-12-16T12:00:00-05:00');
-const HEADINGS = ['# Weekly factory report', '## Totals', '## Where the cost went', '## By item', '## By session', '## By role', '## By model', '## Codex', '## Quality', '## Normalized', '## Owner interactions', '## Delta vs previous week', '## Notes', '## Sources'];
+const HEADINGS = ['# Weekly factory report', '## Totals', '## Where the cost went', '## By item', '## By session', '## By role', '## By model', '## By account', '## Codex', '## Quality', '## Normalized', '## Owner interactions', '## Delta vs previous week', '## Notes', '## Sources'];
 
 function scratch(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-week-'));

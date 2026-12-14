@@ -10,7 +10,7 @@ import { itemDirs } from './history.mjs';
 import { readLedger } from './ledger.mjs';
 
 const DAY_MS = 86400000;
-const DEFAULT_WEEKLY = { utcOffset: '-05:00', weekStartDay: 1, weekStartHour: 15, cwdItems: {} };
+const DEFAULT_WEEKLY = { utcOffset: '-05:00', weekStartDay: 1, weekStartHour: 15, cwdItems: {}, accounts: {} };
 const FIELDS = Object.keys(tokensOf({}));
 
 export const WEEK_ARGS = 'node metrics.mjs week --out <dir> [--from <iso>] [--to <iso>] [--split <iso>] [--root <items-root>] [--claude-home <dir>] [--codex-home <dir>]... [--config <file>] [--notes <file>]';
@@ -53,6 +53,8 @@ function codexRollup(recs, keyOf) {
   }
   return Object.fromEntries(g);
 }
+// The roles whose responses are audit work, shown per account.
+const AUDIT_ROLES = ['validator', 'finding-verifier', 'review-validator'];
 const zeroOwner = () => ({ ownerMessages: 0, interrupts: 0, questionsAsked: 0 });
 const zeroTokens = () => ({ ...Object.fromEntries(FIELDS.map((f) => [f, 0])), total: 0 });
 const group = () => ({ responses: 0, tokens: zeroTokens(), cost: 0 });
@@ -119,6 +121,14 @@ function roleOf(f) {
   } catch { return 'unknown'; }
 }
 
+const orgOf = (v) => (typeof v === 'string' && v ? v : null);
+// The label of a session's organization: the first session-owner line (CLI), else the first bridge-session line (desktop).
+function accountOf(m, accounts) {
+  const org = m?.owner ?? m?.bridgeOwner ?? null;
+  if (org === null) return 'unknown';
+  return Object.hasOwn(accounts, org) ? accounts[org] : org.slice(0, 8);
+}
+
 async function readClaude({ home, from, to, prices, sources }) {
   const responses = [];
   const seen = new Set();
@@ -126,11 +136,14 @@ async function readClaude({ home, from, to, prices, sources }) {
   const [messageIds, interruptIds, questionIds, activityIds] = [new Set(), new Set(), new Set(), new Set()];
   // Per session, from its main transcript: where it ran, its titles, and its activity timestamps in the window.
   const meta = new Map();
-  for (const f of claudeFiles(home)) {
-    if (fs.statSync(f.file).mtimeMs < from) { sources.claude.skipped++; continue; }
+  const files = claudeFiles(home).map((f) => ({ ...f, old: fs.statSync(f.file).mtimeMs < from }));
+  // A main transcript carries the session's account, cwd and titles: it is read when any file of its session is fresh.
+  const live = new Set(files.filter((f) => !f.old).map((f) => f.session));
+  for (const f of files) {
+    if (f.old && !(f.main && live.has(f.session))) { sources.claude.skipped++; continue; }
     sources.claude.read++;
     const role = roleOf(f);
-    if (!meta.has(f.session)) meta.set(f.session, { cwd: null, custom: null, ai: null, firstMessage: null, events: [] });
+    if (!meta.has(f.session)) meta.set(f.session, { cwd: null, custom: null, ai: null, firstMessage: null, owner: null, bridgeOwner: null, events: [] });
     const session = meta.get(f.session);
     const main = f.main ? session : null;
     for await (const o of jsonLines(f.file, sources)) {
@@ -138,6 +151,9 @@ async function readClaude({ home, from, to, prices, sources }) {
         if (main.cwd === null && typeof o?.cwd === 'string') main.cwd = o.cwd;
         if (o?.type === 'custom-title' && typeof o.customTitle === 'string') main.custom = o.customTitle;
         if (o?.type === 'ai-title' && typeof o.aiTitle === 'string') main.ai = o.aiTitle;
+        // Only these two line types name the account: an organizationUuid inside an attachment or a tool result is content.
+        if (o?.type === 'session-owner') main.owner ??= orgOf(o.organizationUuid);
+        if (o?.type === 'bridge-session') main.bridgeOwner ??= orgOf(o.ownerOrganizationUuid);
       }
       const ts = Date.parse(o?.timestamp);
       if (!(ts >= from && ts < to)) continue;
@@ -298,8 +314,20 @@ function summarize(d, from, to) {
   for (const id of [...ownerOf.keys(), ...eventsOf.keys()]) if (!Object.hasOwn(bySession, id)) bySession[id] = group();
   const sessions = Object.entries(bySession).map(([id, g]) => {
     const m = d.meta.get(id);
-    return { id, title: m?.custom ?? m?.ai ?? '', ...d.attribute(id, m), ...g, activeMs: activeOf(eventsOf.get(id) ?? [], d.cutoffMs), owner: ownerOf.get(id) ?? zeroOwner() };
+    return { id, title: m?.custom ?? m?.ai ?? '', ...d.attribute(id, m), account: d.account(m), ...g, activeMs: activeOf(eventsOf.get(id) ?? [], d.cutoffMs), owner: ownerOf.get(id) ?? zeroOwner() };
   }).sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const accountOfSession = new Map(sessions.map((s) => [s.id, s.account]));
+  const byAccount = Object.fromEntries([...new Set(accountOfSession.values())].map((a) => {
+    const mine = rs.filter((r) => accountOfSession.get(r.session) === a);
+    const g = group();
+    for (const r of mine) bump(g, r);
+    const audits = {};
+    for (const role of AUDIT_ROLES) {
+      const rows = rollup(mine.filter((r) => r.role === role), (r) => r.model);
+      if (Object.keys(rows).length) audits[role] = Object.fromEntries(Object.entries(rows).map(([model, x]) => [model, { responses: x.responses, cost: x.cost }]));
+    }
+    return [a, { sessions: sessions.filter((s) => s.account === a).length, ...g, byModel: rollup(mine, (r) => r.model), audits }];
+  }));
   const codexRecs = d.codex.filter((r) => r.ts >= from && r.ts < to);
   const codex = { totals: zeroCodex(), byHome: codexRollup(codexRecs, (r) => r.home), byItem: codexRollup(codexRecs, (r) => r.item), byModel: codexRollup(codexRecs, (r) => r.model) };
   for (const r of codexRecs) addCodex(codex.totals, r.delta);
@@ -338,6 +366,7 @@ function summarize(d, from, to) {
     normalized: normalize(totals, owner, codex.totals, q),
     byRole: rollup(rs, (r) => r.role),
     byModel: rollup(rs, (r) => r.model),
+    byAccount,
   };
 }
 
@@ -358,7 +387,9 @@ export async function buildWeek({ from, to, split, root, claudeHome = path.join(
       if (!ledgerOf.has(r.id) || time < ledgerOf.get(r.id).time) ledgerOf.set(r.id, { item, time });
     }
   }
-  const ctx = { ledgerOf, numbers, cwdItems: weeklyOf(config).cwdItems };
+  const { cwdItems, accounts: configured } = weeklyOf(config);
+  const accounts = typeof configured === 'object' && configured !== null ? configured : {};
+  const ctx = { ledgerOf, numbers, cwdItems };
   const [fromMs, toMs] = [new Date(from).getTime(), new Date(to).getTime()];
   const sources = { claude: { read: 0, skipped: 0 }, codex: { read: 0, skipped: 0 }, unreadable: 0, missing: [], command: null };
   if (!fs.existsSync(path.join(claudeHome, 'projects'))) sources.missing.push(claudeHome);
@@ -367,7 +398,7 @@ export async function buildWeek({ from, to, split, root, claudeHome = path.join(
     from: fromMs, to: toMs, sources, itemOf: (cwd) => itemOfCwd(cwd, ctx.cwdItems, ctx.numbers) ?? 'unassigned',
   });
   const { responses, owner, meta } = await readClaude({ home: claudeHome, from: fromMs, to: toMs, prices: config.prices, sources });
-  const data = { responses, owner, meta, ledgers, codex: codexRecords, cutoffMs: config.idleCutoffMs ?? loadConfig().idleCutoffMs, attribute: (id, m) => attribute(id, m, ctx) };
+  const data = { responses, owner, meta, ledgers, codex: codexRecords, cutoffMs: config.idleCutoffMs ?? loadConfig().idleCutoffMs, attribute: (id, m) => attribute(id, m, ctx), account: (m) => accountOf(m, accounts) };
   const splitMs = split ? new Date(split).getTime() : null;
   if (splitMs !== null && !(splitMs > fromMs && splitMs < toMs)) throw new Error('split must be inside the window');
   // The two sides use the same counting as the week, so each count adds up to the whole; an event at the split is in after.
@@ -452,16 +483,23 @@ export function renderWeek(j) {
   const top = (title, rows) => [`${title} (top 5 by cost):`, ...byCost(rows).slice(0, 5).map((r) => `- ${r.name}: ${money(r.cost)} (${share(r.cost, j.totals.cost)})`)].join('\n');
   const groupTable = (label, obj) => table([label, 'Responses', 'Tokens', 'Cost'], byCost(named(obj)).map((r) => [r.name, r.responses, r.tokens.total, money(r.cost)]));
   const codexTable = (label, obj) => table([label, 'Input', 'Cached input', 'Output', 'Reasoning', 'Total'], Object.entries(obj).sort(([a], [b]) => (a < b ? -1 : 1)).map(([name, c]) => [name, c.input_tokens, c.cached_input_tokens, c.output_tokens, c.reasoning_output_tokens, c.total]));
+  const accounts = byCost(named(j.byAccount));
+  const auditRows = accounts.flatMap((a) => Object.entries(a.audits).flatMap(([role, models]) => byCost(named(models)).map((m) => [a.name, role, m.name, m.responses, money(m.cost)])));
   const q = j.quality;
   const sections = [
     ['Totals', bullets([['responses', j.totals.responses], ['tokens', tokenText(j.totals.tokens)], ['cost', money(j.totals.cost)], ['active time', duration(j.totals.activeMs)]])],
     ['Where the cost went', [top('Items', named(j.byItem)), top('Sessions', j.sessions.map((s) => ({ ...s, name: s.id }))), top('Roles', named(j.byRole))].join('\n\n')],
     ['By item', table(['Item', 'Sessions', 'Responses', 'Tokens', 'Cost', 'Closed tasks', 'Owner messages', 'Codex tokens'],
       byCost(named(j.byItem)).map((i) => [i.name, i.sessions, i.responses, i.tokens.total, money(i.cost), i.quality.closedTasks, i.owner.ownerMessages, i.codex.total]))],
-    ['By session', table(['Session', 'Title', 'Item', 'Attribution', 'Responses', 'Tokens', 'Cost', 'Active', 'Owner messages'],
-      byCost(j.sessions.map((s) => ({ ...s, name: s.id }))).map((s) => [s.id, s.title, s.item, s.attribution, s.responses, s.tokens.total, money(s.cost), duration(s.activeMs), s.owner.ownerMessages]))],
+    ['By session', table(['Session', 'Title', 'Item', 'Account', 'Attribution', 'Responses', 'Tokens', 'Cost', 'Active', 'Owner messages'],
+      byCost(j.sessions.map((s) => ({ ...s, name: s.id }))).map((s) => [s.id, s.title, s.item, s.account, s.attribution, s.responses, s.tokens.total, money(s.cost), duration(s.activeMs), s.owner.ownerMessages]))],
     ['By role', groupTable('Role', j.byRole)],
     ['By model', groupTable('Model', j.byModel)],
+    ['By account', [
+      table(['Account', 'Sessions', 'Responses', 'Tokens', 'Cost'], accounts.map((a) => [a.name, a.sessions, a.responses, a.tokens.total, money(a.cost)])),
+      table(['Account', 'Model', 'Responses', 'Tokens', 'Cost'], accounts.flatMap((a) => byCost(named(a.byModel)).map((m) => [a.name, m.name, m.responses, m.tokens.total, money(m.cost)]))),
+      auditRows.length ? table(['Account', 'Role', 'Model', 'Responses', 'Cost'], auditRows) : '(none)',
+    ].join('\n\n')],
     ['Codex', [bullets([['total tokens', j.codex.totals.total], ['cost', 'n/a (tokens only)']]), codexTable('Home', j.codex.byHome), codexTable('Item', j.codex.byItem), codexTable('Model', j.codex.byModel)].join('\n\n')],
     ['Quality', bullets([['closed tasks', q.closedTasks], ['backfilled closes (not counted)', q.backfilledCloses], ['audit reported', q.reported], ['audit unique', q.unique], ['audit confirmed', q.confirmed], ['audit refuted', q.refuted], ['audit unproven', q.unproven],
       ['corrections', q.corrections], ['escaped', q.escaped], ['tdd red', q.tddRed], ['first pass yield', percent(q.firstPassYield)], ['ledger problems', q.ledgerProblems]])],
