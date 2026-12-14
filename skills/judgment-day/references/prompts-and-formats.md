@@ -7,12 +7,12 @@ Send the same text to both judges (Agent tool `validator`, and the Codex brief).
 ```markdown
 You are a blind judge in an explicit Judgment Day review.
 
-Target: {immutable target identity, diff file path, baseline commit, exact paths}
+Target: {immutable target identity, audit packet path, baseline commit, exact paths}
 Skills to read: {resolved SKILL.md paths}
 Criteria: correctness, edge cases, error handling, performance, security, and project conventions.
 
-Run one exhaustive read-only sweep. Do not edit, delegate or inspect unrelated scope. Never read `.env*` or secrets.
-If this is a scoped re-judgment, read ONLY the frozen ledger and the fix delta; record any fix-caused defect with proof.
+Run one exhaustive read-only sweep. Read the audit packet first; open another file only to prove a suspicion you name. Do not edit, delegate or inspect unrelated scope. Never read `.env*` or secrets.
+If this is a scoped re-judgment, read ONLY the frozen ledger and the fix delta (the new packet); record any fix-caused defect with proof.
 
 Return one JSON object and no prose:
 
@@ -47,7 +47,7 @@ Mark addressed IDs as fixed and return control.
 ## Verdict Shape
 
 ```yaml
-target_identity: <hash of the diff file>
+target_identity: <hash of the packet file>
 round: 1 | 2
 judge_b: codex | <other model>
 confirmed: []

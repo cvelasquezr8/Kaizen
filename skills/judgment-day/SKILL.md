@@ -24,7 +24,8 @@ If Codex is unavailable or out of quota on both accounts, Judge B is another mod
 ## Hard Rules
 
 - Pick the project skills that match the target and pass the same paths to both judges and the fix worker.
-- Build one complete immutable target and freeze it: a diff file kept outside the worktree (new untracked files included, no secrets, no `.env*`), the baseline commit and the criteria. Codex cannot read worktree history, so the diff file is its input.
+- Build one complete immutable target and freeze it as one audit packet kept outside the worktree: `node "$KAIZEN_ROOT/tools/audit-packet/audit-packet.mjs" --repo <repo> --base <baseline> --spec <feature document> --sections <ids> --run "<validator>" --out <packet.md>` (specs, validator output, changed files and diff; untracked files included, sensitive paths skipped; `--run` commands are POSIX shell). `--base` is the baseline commit. For a commit range, build the packet in a clean detached worktree of the range end (`git worktree add --detach <dir> <range end>`, `method/safety.md` Worktrees), never in a worktree with local changes or untracked files, and `--base` is the commit before the range. Use `--sections` only when the spec lists `- S<n> ` bullets. With no feature document, `--spec` is a scratch file with a `## Specs` heading, the owner's request and the criteria verbatim under it with every line indented by four spaces (an unindented `## ` heading inside would end the section), and no `--sections`. Freeze the packet, the baseline commit and the criteria. Codex cannot read worktree history, so the packet is its input.
+- Both judges read the packet first and open another file only to prove a named suspicion, never the whole repo or feature document.
 - Launch both judges with identical scope and criteria. Neither sees the other's output. Wait for both; never accept a partial judgment.
 - Only the orchestrator merges findings, briefs the fix worker and launches scoped re-judgment.
 - Fix only severe findings (CRITICAL) confirmed by both judges. WARNING and SUGGESTION rows stay `info`.
@@ -46,12 +47,12 @@ If Codex is unavailable or out of quota on both accounts, Judge B is another mod
 
 ## Execution Steps
 
-1. Build and freeze the target (diff file, baseline, criteria).
+1. Build and freeze the target (audit packet, baseline, criteria).
 2. Launch both judges against it, in parallel. Codex command shape, with stdin closed (`< /dev/null`, or it hangs in the background):
    `node "$KAIZEN_ROOT/tools/codex-audit/codex-audit.mjs" -c model_reasoning_effort=high -s read-only -C <workspace> --skip-git-repo-check -o <report> "<judge prompt>" < /dev/null`
 3. Merge the findings into the frozen ledger. Keep it in the item folder next to the feature document, never in the project repo.
 4. Ask the owner before round-one correction; brief the fix worker for the confirmed severe IDs only.
-5. Re-judge with both judges, only over the frozen ledger plus the immutable fix delta.
+5. Re-judge with both judges, only over the frozen ledger plus the immutable fix delta. Build a new packet for the new frozen target (`--base` the revision before the fix when the orchestrator holds one) and give both judges that packet.
 6. Repeat once at most. Then the orchestrator runs the target's validators once and returns the terminal verdict.
 
 ## Output Contract
