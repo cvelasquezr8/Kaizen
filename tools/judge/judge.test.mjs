@@ -10,13 +10,15 @@ import { fileURLToPath } from 'node:url';
 const script = fileURLToPath(new URL('./judge.mjs', import.meta.url));
 
 // Every test gets its own store home and its own HOME, so the real ~/.kaizen is never touched.
-function judge(t) {
+function judge(t, sub = 'kz') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-judge-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const home = path.join(dir, 'kz');
+  const home = path.join(dir, sub);
   const env = { ...process.env, KAIZEN_JUDGE_HOME: home, HOME: dir, USERPROFILE: dir };
+  // Under "node --test" this marks the process as a runner child; the "test" command starts its own runner, which must not inherit it.
+  delete env.NODE_TEST_CONTEXT;
   const run = (...args) => {
-    const r = spawnSync(process.execPath, [script, ...args], { encoding: 'utf8', env });
+    const r = spawnSync(process.execPath, [script, ...args], { encoding: 'utf8', env, maxBuffer: 64 * 1024 * 1024 });
     return { out: r.stdout, err: r.stderr, code: r.status };
   };
   const write = (name, text) => { const f = path.join(dir, name); fs.writeFileSync(f, text); return f; };
@@ -205,4 +207,173 @@ test('storeInfo gives the tripwire the root and every marker token put, and null
   assert.equal(info.root, j.storeRoot());
   assert.equal(info.markers.length, 2);
   assert.ok(info.markers.every((m) => /^KZMK-[0-9a-f]{32}$/.test(m)));
+});
+
+// A hidden test file body; "name" is the test name the reporter prints, "check" the assertion inside it.
+const hidden = (name, check = 'assert.equal(1, 1)') =>
+  `import { test } from 'node:test';\nimport assert from 'node:assert/strict';\ntest(${JSON.stringify(name)}, () => { ${check}; });\n`;
+const TOKEN_ANY = /KZMK-[0-9a-f]{32}/;
+// Nothing the "test" command prints may name the store folder (its 32-hex name covers every separator spelling) or a token.
+const assertHidden = (j, text) => {
+  assert.ok(!text.includes(path.basename(j.storeRoot())), 'the store folder name leaked');
+  assert.ok(!TOKEN_ANY.test(text), 'a marker token leaked');
+};
+
+test('put of a script stores it as a hidden test under <item>/<task> with a closing token comment', (t) => {
+  const j = judge(t);
+  j.run('init');
+  const body = hidden('hidden one');
+  const a = j.run('put', 'feat-x', 'T1', j.write('h.test.mjs', `${body}\n\n`));
+  assert.equal(a.code, 0, a.err);
+  assert.equal(a.out.trim(), 'stored feat-x/T1/h.test.mjs');
+  const text = fs.readFileSync(path.join(j.storeRoot(), 'feat-x', 'T1', 'h.test.mjs'), 'utf8');
+  const token = /\/\/ (KZMK-[0-9a-f]{32})\r\n$/.exec(text);
+  assert.ok(token, 'the file must end with a token comment line');
+  assert.equal(text, `${body.trimEnd()}\r\n// ${token[1]}\r\n`);
+  assert.ok(fs.readFileSync(path.join(j.storeRoot(), 'markers.txt'), 'utf8').includes(token[1]));
+  assert.ok(!a.out.includes(token[1]), 'put must not print the token');
+  assert.ok(!fs.existsSync(path.join(j.storeRoot(), 'feat-x', 'T1.md')), 'a script must not be stored as a .md key');
+});
+
+test('put of a script with an invalid file name is a usage error and creates nothing', (t) => {
+  const j = judge(t);
+  j.run('init');
+  assert.equal(j.run('put', 'feat-x', 'T1', j.write('con.mjs', hidden('x'))).code, 2);
+  assert.deepEqual(fs.readdirSync(j.storeRoot()), []);
+});
+
+test('test runs the hidden tests of a task: exit 0, pass line shown, no root and no token printed', (t) => {
+  const j = judge(t);
+  j.run('init');
+  j.run('put', 'feat-x', 'T1', j.write('a.test.mjs', hidden('hidden passes')));
+  const r = j.run('test', 'feat-x', 'T1');
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.match(r.out + r.err, /hidden passes/);
+  assert.match(r.out + r.err, /pass 1/);
+  assertHidden(j, r.out + r.err);
+});
+
+test('test exits 1 when a hidden test fails, still without the root or a token', (t) => {
+  const j = judge(t);
+  j.run('init');
+  j.run('put', 'feat-x', 'T1', j.write('a.test.mjs', hidden('hidden fails', 'assert.equal(1, 2)')));
+  const r = j.run('test', 'feat-x', 'T1');
+  assert.equal(r.code, 1);
+  assert.match(r.out + r.err, /hidden fails/);
+  assertHidden(j, r.out + r.err);
+});
+
+test('test shows <store> where a hidden test prints its own file path', (t) => {
+  const j = judge(t);
+  j.run('init');
+  const src = "import { test } from 'node:test';\nimport { fileURLToPath } from 'node:url';\ntest('at ' + fileURLToPath(import.meta.url), () => {});\n";
+  j.run('put', 'feat-x', 'T1', j.write('a.test.mjs', src));
+  const r = j.run('test', 'feat-x', 'T1');
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.match(r.out + r.err, /<store>/);
+  assertHidden(j, r.out + r.err);
+});
+
+test('test is refused (exit 1) without a store, without a task folder and with a folder that has no test file', (t) => {
+  const j = judge(t);
+  const noStore = j.run('test', 'feat-x', 'T1');
+  assert.equal(noStore.code, 1);
+  assert.match(noStore.err, /run "init" first/);
+  j.run('init');
+  const none = j.run('test', 'feat-x', 'T1');
+  assert.equal(none.code, 1);
+  assert.match(none.err, /no hidden tests for feat-x\/T1/);
+  fs.mkdirSync(path.join(j.storeRoot(), 'feat-x', 'T1'), { recursive: true });
+  fs.writeFileSync(path.join(j.storeRoot(), 'feat-x', 'T1', 'notes.txt'), 'not a test');
+  const empty = j.run('test', 'feat-x', 'T1');
+  assert.equal(empty.code, 1);
+  assert.match(empty.err, /no hidden tests for feat-x\/T1/);
+  assertHidden(j, empty.out + empty.err);
+});
+
+test('test --into runs copies next to the worker result, then deletes only the copies', (t) => {
+  const j = judge(t);
+  j.run('init');
+  j.run('put', 'feat-x', 'T1', j.write('a.test.mjs', "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { v } from './sibling.mjs';\ntest('sibling visible', () => { assert.equal(v, 7); });\n"));
+  const into = path.join(j.dir, 'result');
+  fs.mkdirSync(into);
+  fs.writeFileSync(path.join(into, 'sibling.mjs'), 'export const v = 7;\n');
+  const r = j.run('test', 'feat-x', 'T1', '--into', into);
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.match(r.out + r.err, /sibling visible/);
+  assertHidden(j, r.out + r.err);
+  assert.deepEqual(fs.readdirSync(into), ['sibling.mjs']);
+});
+
+test('test --into deletes the copies also when the run fails', (t) => {
+  const j = judge(t);
+  j.run('init');
+  j.run('put', 'feat-x', 'T1', j.write('a.test.mjs', hidden('hidden fails', 'assert.equal(1, 2)')));
+  const into = path.join(j.dir, 'result');
+  fs.mkdirSync(into);
+  const r = j.run('test', 'feat-x', 'T1', '--into', into);
+  assert.equal(r.code, 1);
+  assert.deepEqual(fs.readdirSync(into), []);
+});
+
+test('test --into refuses a name clash and a missing folder, copying and overwriting nothing', (t) => {
+  const j = judge(t);
+  j.run('init');
+  j.run('put', 'feat-x', 'T1', j.write('a.test.mjs', hidden('one')));
+  j.run('put', 'feat-x', 'T1', j.write('b.test.mjs', hidden('two')));
+  const into = path.join(j.dir, 'result');
+  fs.mkdirSync(into);
+  fs.writeFileSync(path.join(into, 'b.test.mjs'), 'the worker file');
+  const clash = j.run('test', 'feat-x', 'T1', '--into', into);
+  assert.equal(clash.code, 1);
+  assert.equal(fs.readFileSync(path.join(into, 'b.test.mjs'), 'utf8'), 'the worker file');
+  assert.deepEqual(fs.readdirSync(into), ['b.test.mjs'], 'a refused run must copy nothing');
+  assertHidden(j, clash.out + clash.err);
+  const missing = j.run('test', 'feat-x', 'T1', '--into', path.join(j.dir, 'nowhere'));
+  assert.equal(missing.code, 1);
+  assertHidden(j, missing.out + missing.err);
+});
+
+test('the usage text lists test', (t) => {
+  const j = judge(t);
+  const r = j.run('nope');
+  assert.equal(r.code, 2);
+  assert.match(r.err, /\btest\b/);
+});
+
+test('test hides the store when its folder has a space: the file:// spelling and the folder name never show', (t) => {
+  const j = judge(t, 'home dir/.kaizen');
+  j.run('init');
+  j.run('put', 'feat-x', 'T1', j.write('a.test.mjs', hidden('hidden fails', 'assert.equal(1, 2)')));
+  const r = j.run('test', 'feat-x', 'T1');
+  assert.equal(r.code, 1);
+  const all = r.out + r.err;
+  assert.ok(!all.toLowerCase().includes(path.basename(j.storeRoot()).toLowerCase()), 'the store folder name leaked');
+  assert.ok(!/\.kaizen[\\/]+judge/i.test(all), 'the store location leaked');
+  assert.ok(!TOKEN_ANY.test(all), 'a marker token leaked');
+});
+
+test('test passes a run whose output is over 1 MiB', (t) => {
+  const j = judge(t);
+  j.run('init');
+  j.run('put', 'feat-x', 'T1', j.write('a.test.mjs', hidden('hidden is loud', "for (let i = 0; i < 20000; i++) console.log('x'.repeat(100))")));
+  const r = j.run('test', 'feat-x', 'T1');
+  assert.equal(r.code, 0, r.err.slice(0, 500));
+  assert.match(r.out + r.err, /pass 1/);
+  assert.ok(r.out.length + r.err.length > 1024 * 1024, 'the child output must really be over 1 MiB');
+});
+
+test('test --into runs from a folder whose name has glob characters', (t) => {
+  const j = judge(t);
+  j.run('init');
+  j.run('put', 'feat-x', 'T1', j.write('a.test.mjs', hidden('hidden in glob folder')));
+  for (const name of ['br[ab]', 'br[x]']) {
+    const into = path.join(j.dir, name);
+    fs.mkdirSync(into);
+    const r = j.run('test', 'feat-x', 'T1', '--into', into);
+    assert.equal(r.code, 0, `${name}: ${r.out}${r.err}`);
+    assert.match(r.out + r.err, /hidden in glob folder/, name);
+    assert.match(r.out + r.err, /pass 1/, name);
+    assert.deepEqual(fs.readdirSync(into), [], `${name}: the copies must be deleted`);
+  }
 });

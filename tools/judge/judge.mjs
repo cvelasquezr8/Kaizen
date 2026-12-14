@@ -3,16 +3,18 @@
 // run whose transcript the tripwire checked clean. No dependencies; Node 20+.
 //
 // Usage: node judge.mjs init
-//        node judge.mjs put    <item> <task> <file>
+//        node judge.mjs put    <item> <task> <file>   (a .mjs, .js or .cjs file is a hidden test: <item>/<task>/<name>)
+//        node judge.mjs test   <item> <task> [--into <dir>]   (run the hidden tests; --into runs copies inside <dir>)
 //        node judge.mjs score  <item> <task> --run <agent_id> --transcript <file> [--value <text>]
 //        node judge.mjs rotate
 // Env:   KAIZEN_JUDGE_HOME  base folder (default: <home>/.kaizen); tests only
 // Exit:  0 ok, 1 refused or a read/write error, 2 usage error or an invalid name.
+import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 // Names become folder and file names on every OS: letters, digits, "." "_" "-" and spaces, no "..", no trailing dot or space,
 // not a Windows reserved name. This also rules out "/", "\" and ":".
@@ -21,6 +23,8 @@ const RESERVED = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
 const AGENT = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 const ROOT_NAME = /^[0-9a-f]{32}$/;
 const TOKEN = /KZMK-[0-9a-f]{32}/g;
+const TEST_FILE = /\.(?:mjs|js|cjs)$/;
+const MAX_OUTPUT = 256 * 1024 * 1024;
 
 class Usage extends Error {}
 class Refused extends Error {}
@@ -105,6 +109,8 @@ function put(rest) {
   checkName('item', item);
   checkName('task', task);
   if (file === undefined) throw new Usage('usage: put <item> <task> <file>');
+  // A script is a hidden test: it keeps its own name, in a folder per task, so "test" can run it.
+  const testName = TEST_FILE.test(file) ? checkName('test file', path.basename(file)) : null;
   const root = needRoot();
   let body;
   try {
@@ -113,10 +119,84 @@ function put(rest) {
   } catch (e) { throw new Refused(`cannot read ${file}: ${e.message}`); }
   // The token inside the key file is what the tripwire looks for in a worker's transcript and diff.
   const token = `KZMK-${randomHex()}`;
-  fs.mkdirSync(path.join(root, item), { recursive: true });
-  replaceFile(path.join(root, item, `${task}.md`), `${body.replace(/\s+$/, '')}\r\n\r\n<!-- ${token} -->\r\n`);
+  const text = body.replace(/\s+$/, '');
+  if (testName) {
+    fs.mkdirSync(path.join(root, item, task), { recursive: true });
+    replaceFile(path.join(root, item, task, testName), `${text}\r\n// ${token}\r\n`);
+  } else {
+    fs.mkdirSync(path.join(root, item), { recursive: true });
+    replaceFile(path.join(root, item, `${task}.md`), `${text}\r\n\r\n<!-- ${token} -->\r\n`);
+  }
   fs.appendFileSync(path.join(root, 'markers.txt'), `${token}\r\n`);
-  console.log(`stored ${item}/${task}`);
+  console.log(`stored ${item}/${task}${testName ? `/${testName}` : ''}`);
+}
+
+// Runs the hidden tests of <item>/<task> and prints their output with the store path and every marker token hidden, so a
+// worker that runs the command, or reads a plan that names it, never learns where the tests live.
+function runTests(rest, opts) {
+  const [item, task] = rest;
+  checkName('item', item);
+  checkName('task', task);
+  const root = needRoot();
+  const dir = path.join(root, item, task);
+  let files = [];
+  // Only names the put rules allow: they reach "node --test" bare, and that command reads its arguments as globs.
+  try { files = fs.readdirSync(dir, { withFileTypes: true }).filter((d) => d.isFile() && TEST_FILE.test(d.name) && NAME.test(d.name)).map((d) => d.name).sort(); } catch { /* no folder */ }
+  if (!files.length) throw new Refused(`no hidden tests for ${item}/${task}`);
+  let cwd;
+  if (opts.into !== undefined) {
+    cwd = path.resolve(opts.into);
+    if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) throw new Refused('--into must be an existing folder; nothing done');
+    const clash = files.filter((n) => fs.existsSync(path.join(cwd, n)));
+    if (clash.length) throw new Refused(`--into folder already has ${clash.join(', ')}; nothing copied`);
+  }
+  // The patterns are built before anything runs, so a store that moves during the run cannot break the redaction.
+  // The root in each spelling a test can print it: plain, with "/", with "\" and with "\\" (JSON or escaped text), as a
+  // file:// URL (percent-encoded, as in ESM stack traces) and as its path. The real path too: a child sees through a linked
+  // home folder (macOS /var). The 32-hex folder name alone is the backstop for any spelling not listed.
+  let real = root;
+  try { real = fs.realpathSync(root); } catch { /* the plain root is all there is */ }
+  const spellings = [...new Set([root, real])].flatMap((p) => {
+    const u = pathToFileURL(p);
+    return [p, p.replace(/\\/g, '/'), p.replace(/\//g, '\\'), p.replace(/\//g, '\\').replace(/\\/g, '\\\\'), u.href, u.pathname, u.pathname.slice(1)];
+  }).sort((a, b) => b.length - a.length);
+  const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const rootRe = new RegExp(spellings.map(esc).join('|'), process.platform === 'win32' ? 'gi' : 'g');
+  const nameRe = new RegExp(esc(path.basename(root)), 'gi');
+  const clean = (s) => s.replace(rootRe, '<store>').replace(nameRe, '<store>').replace(TOKEN, 'KZMK-hidden');
+  const copies = [];
+  let r;
+  let failure;
+  try {
+    if (cwd) {
+      for (const n of files) {
+        const to = path.join(cwd, n);
+        // a failed copy can leave a partial file, except when the name was taken (that file is not ours)
+        // the copy error is replaced because its text would name the store path
+        try { fs.copyFileSync(path.join(dir, n), to, fs.constants.COPYFILE_EXCL); } catch (e) {
+          if (e.code !== 'EEXIST') copies.push(to);
+          throw new Refused(`cannot copy ${n} into --into (${e.code})`);
+        }
+        copies.push(to);
+      }
+    }
+    // shortcut: no timeout on the test run, add one if a hidden test ever hangs
+    // The run starts in the folder that holds the files and gets them as bare names: "node --test" reads its arguments as
+    // globs, so a path with "[" or "]" in it would fail or match nothing.
+    r = spawnSync(process.execPath, ['--test', ...files], { cwd: cwd ?? dir, encoding: 'utf8', maxBuffer: MAX_OUTPUT });
+  } catch (e) { failure = e; }
+  // Every copy is tried, so one that cannot be deleted does not keep the others.
+  const stuck = copies.filter((f) => { try { fs.rmSync(f, { force: true }); return false; } catch { return true; } }).map((f) => path.basename(f));
+  if (r) {
+    process.stdout.write(clean(r.stdout ?? ''));
+    process.stderr.write(clean(r.stderr ?? ''));
+  }
+  if (stuck.length) { console.error(`could not delete copied test files: ${stuck.join(', ')}`); process.exitCode = 1; }
+  if (failure) throw failure;
+  if (r.error?.code === 'ENOBUFS') throw new Refused('the test output is over 256 MiB');
+  if (r.error) throw new Refused(`the test run could not start (${r.error.code ?? 'error'})`);
+  if (r.signal) throw new Refused(`the test run ended by signal ${r.signal}`);
+  if (r.status !== 0) process.exitCode = 1;
 }
 
 function score(rest, opts) {
@@ -159,9 +239,10 @@ export function main(argv) {
     const { opts, rest } = parseArgs(args);
     if (cmd === 'init') init();
     else if (cmd === 'put') put(rest);
+    else if (cmd === 'test') runTests(rest, opts);
     else if (cmd === 'score') score(rest, opts);
     else if (cmd === 'rotate') rotate();
-    else throw new Usage('usage: judge.mjs init|put|score|rotate (see tools/judge/README.md)');
+    else throw new Usage('usage: judge.mjs init|put|test|score|rotate (see tools/judge/README.md)');
   } catch (e) {
     console.error(e instanceof Usage || e instanceof Refused ? e.message : `error: ${e.message}`);
     process.exitCode = e instanceof Usage ? 2 : 1;

@@ -29,7 +29,7 @@ Workers read down to `## Log` and report which S# they covered. Auditors read th
 - Every task and subtask has one runnable command and one `Expected:` line, written before work starts.
 - The command can fail. No `echo ok`, no check of its own output only.
 - Done = the command ran, the output matched `Expected:`, the output is recorded. Two auditors follow (CORE.md, Done means).
-- Hidden judge tests are separate (`method/judges.md`).
+- Hidden judge tests are separate (`method/judges.md`). In a task table their validator is `node tools/judge/judge.mjs test <item> <task>`, never a store path.
 Example: `npm test -- export.spec`; `Expected:` 12 passed, 0 failed.
 
 ## Plan judge rubric
