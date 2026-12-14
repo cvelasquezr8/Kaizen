@@ -1,0 +1,256 @@
+#!/usr/bin/env node
+// Builds one markdown file for an audit: the quoted specs, the captured validator output, the changed files and the
+// diff (untracked files included). Auditors read this file first and open another file only to prove a named suspicion.
+//
+// Usage: node audit-packet.mjs --repo <dir> --base <rev> --spec <file> [--sections S1,S3] [--run "<command>"]...
+//          --out <file> [--context <n>=3] [--max-bytes <n>=150000]
+// Exit: 0 packet written (over --max-bytes it is still written, with a warning on stderr), 1 git or I/O error,
+// 2 usage error (including a spec file without a `## Specs` heading and an unknown --sections id).
+// A path that sensitiveKind flags (.env files, keys, credentials, ...) is never read: the packet only names it.
+// --run commands are POSIX shell: they run under the first bash on PATH that is not the Windows System32 launcher.
+// Line endings: every line of the packet ends in CRLF, so a line-ending-only change is not visible in the diff.
+import { spawn, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
+import { pathToFileURL } from 'node:url';
+import { sensitiveKind } from '../../hooks/lib/path-policy.mjs';
+
+const USAGE = 'usage: node audit-packet.mjs --repo <dir> --base <rev> --spec <file> [--sections S1,S3] [--run "<command>"]... --out <file> [--context <n>] [--max-bytes <n>]';
+const RUN_TIMEOUT_MS = 600000;
+const OUTPUT_CAP = 20000;
+
+class UsageError extends Error {}
+class GitError extends Error {}
+
+function parseArgs(argv) {
+  const o = { run: [], context: 3, maxBytes: 150000 };
+  const value = (i) => {
+    if (i + 1 >= argv.length) throw new UsageError(`${argv[i]} needs a value`);
+    return argv[i + 1];
+  };
+  const count = (i, min) => {
+    const v = value(i);
+    if (!/^\d+$/.test(v) || Number(v) < min) throw new UsageError(`${argv[i]} needs an integer >= ${min}`);
+    return Number(v);
+  };
+  for (let i = 0; i < argv.length; i += 2) {
+    switch (argv[i]) {
+      case '--repo': o.repo = value(i); break;
+      case '--base': o.base = value(i); break;
+      case '--spec': o.spec = value(i); break;
+      case '--sections': o.sections = value(i); break;
+      case '--run': o.run.push(value(i)); break;
+      case '--out': o.out = value(i); break;
+      case '--context': o.context = count(i, 0); break;
+      case '--max-bytes': o.maxBytes = count(i, 1); break;
+      default: throw new UsageError(`unknown argument ${argv[i]}`);
+    }
+  }
+  for (const k of ['repo', 'base', 'spec', 'out']) if (!o[k]) throw new UsageError(`--${k} is required`);
+  if (o.base.startsWith('-')) throw new UsageError('--base must be a revision, not an option');
+  return o;
+}
+
+function git(root, args) {
+  // Literal pathspecs: a file called .en[v] must never widen to a sensitive .env.
+  const r = spawnSync('git', ['--literal-pathspecs', '-C', root, ...args], { encoding: 'utf8', maxBuffer: 1 << 30 });
+  if (r.error) throw new GitError(r.error.message);
+  if (r.status !== 0) throw new GitError((r.stderr || `git ${args[0]} failed`).trim());
+  return r.stdout;
+}
+
+// The `## Specs` section verbatim, or only the bullets `- S<n> ...` of the named ids (in the order named), each with
+// its continuation lines up to the next `- S<digit>` bullet, the next heading or the end of the section.
+export function readSpecs(file, sections) {
+  if (sensitiveKind(file, { real: false }) || sensitiveKind(file, { real: true })) throw new UsageError('spec path is sensitive');
+  const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/);
+  const start = lines.findIndex((l) => /^## Specs\s*$/.test(l));
+  if (start < 0) throw new UsageError(`${file} has no "## Specs" heading`);
+  const next = lines.findIndex((l, i) => i > start && /^## /.test(l));
+  const body = lines.slice(start + 1, next < 0 ? lines.length : next);
+  if (!sections) return body.join('\n').trim();
+  return sections.split(',').map((x) => x.trim()).map((id) => {
+    const at = body.findIndex((l) => l.startsWith(`- ${id} `));
+    if (at < 0) throw new UsageError(`unknown section ${id} in ${file}`);
+    let end = at + 1;
+    while (end < body.length && !/^- S\d/.test(body[end]) && !/^#{1,6}\s/.test(body[end])) end++;
+    return body.slice(at, end).join('\n').trimEnd();
+  }).join('\n');
+}
+
+const patchStats = (patch) => {
+  let added = 0;
+  let removed = 0;
+  for (const l of patch.slice(patch.indexOf('\n@@')).split('\n').slice(1)) {
+    if (l.startsWith('+')) added++;
+    else if (l.startsWith('-')) removed++;
+  }
+  return { added, removed };
+};
+
+function untrackedEntry(root, p) {
+  const abs = path.join(root, p);
+  try {
+    const st = fs.lstatSync(abs);
+    if (st.isSymbolicLink()) return { path: p, note: `symlink: ${p}` };
+    if (!st.isFile()) return { path: p, note: `skipped (not a regular file): ${p}` };
+    const buf = fs.readFileSync(abs);
+    if (buf.subarray(0, 8000).includes(0)) return { path: p, note: `binary: ${p}` };
+    const lines = buf.toString('utf8').split(/\r?\n/);
+    if (lines.at(-1) === '') lines.pop();
+    if (!lines.length) return { path: p, added: 0, removed: 0, patch: `empty: ${p}` };
+    const head = `diff --git a/${p} b/${p}\nnew file mode 100644\n--- /dev/null\n+++ b/${p}\n@@ -0,0 +1,${lines.length} @@`;
+    const marker = buf.at(-1) === 0x0a ? '' : '\n\\ No newline at end of file';
+    return { path: p, added: lines.length, removed: 0, patch: `${head}\n${lines.map((l) => `+${l}`).join('\n')}${marker}` };
+  } catch {
+    return { path: p, note: `skipped (unreadable): ${p}` };
+  }
+}
+
+// Name-status output with -z: a rename or copy has two paths after its status, everything else one.
+function parseNameStatus(out) {
+  const t = out.split('\0').filter(Boolean);
+  const entries = [];
+  for (let i = 0; i < t.length;) {
+    const status = t[i++];
+    entries.push(/^[RC]/.test(status) ? [t[i++], t[i++]] : [t[i++]]);
+  }
+  return entries;
+}
+
+// A patch with no hunk is named by what git says it is, never guessed as binary.
+function describePatch(label, p, patch) {
+  if (patch.includes('\n@@')) return { path: label, ...patchStats(patch), patch };
+  if (/^Binary files .* differ$/m.test(patch)) return { path: label, note: `binary: ${p}` };
+  const zero = (text) => ({ path: label, added: 0, removed: 0, patch: text });
+  if (/^rename from /m.test(patch)) return zero(patch);
+  const mode = /^old mode (\d+)\nnew mode (\d+)$/m.exec(patch);
+  if (mode) return zero(`mode: ${p} ${mode[1]} -> ${mode[2]}`);
+  if (/^(new|deleted) file mode /m.test(patch)) return zero(`empty: ${p}`);
+  return zero(patch);
+}
+
+function collectFiles(root, base, context, outAbs) {
+  const tracked = parseNameStatus(git(root, ['diff', base, '--name-status', '-z', '-M', '-C']));
+  const untracked = git(root, ['ls-files', '--others', '--exclude-standard', '-z']).split('\0').filter(Boolean)
+    .filter((p) => path.resolve(root, p) !== outAbs);
+  // Checked on the repo-relative path: a repo that lives under a folder called "secrets" must not hide everything.
+  const sensitive = (p) => sensitiveKind(p, { cwd: '/', real: false });
+  const files = [];
+  for (const paths of tracked) {
+    const label = paths.join(' -> ');
+    if (paths.some(sensitive)) { files.push({ path: label, note: `skipped (sensitive): ${label}` }); continue; }
+    const patch = git(root, ['diff', base, `-U${context}`, '--no-color', '--no-ext-diff', '--no-textconv', '-M', '-C', '--', ...paths]).replace(/\n$/, '');
+    if (patch) files.push(describePatch(label, paths.at(-1), patch));
+  }
+  for (const rel of untracked) files.push(sensitive(rel) ? { path: rel, note: `skipped (sensitive): ${rel}` } : untrackedEntry(root, rel));
+  return files;
+}
+
+// The first bash on PATH that is not in a System32 folder (there it is the WSL launcher, not a shell).
+export function findBash(pathEnv = process.env.PATH ?? '', platform = process.platform) {
+  const name = platform === 'win32' ? 'bash.exe' : 'bash';
+  for (const dir of pathEnv.split(path.delimiter)) {
+    if (!dir || /(^|\/)system32(\/|$)/i.test(dir.replace(/\\/g, '/'))) continue;
+    const candidate = path.join(dir, name);
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+// Runs a command under bash (-c) with stdout and stderr merged in arrival order. A missing shell or a timeout is
+// reported, never thrown. Each stream has its own decoder so a multi-byte character split across chunks stays whole.
+export function runCommand(command, cwd, timeoutMs = RUN_TIMEOUT_MS, shell = findBash()) {
+  if (!shell) return Promise.resolve({ exit: 'n/a', output: 'shell not found: bash', seconds: '0.0' });
+  return new Promise((resolve) => {
+    const start = Date.now();
+    const decoders = [new StringDecoder('utf8'), new StringDecoder('utf8')];
+    let output = '';
+    let done = false;
+    const finish = (r) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      output += decoders.map((d) => d.end()).join('');
+      resolve({ output, seconds: ((Date.now() - start) / 1000).toFixed(1), ...r });
+    };
+    const child = spawn(shell, ['-c', command], { cwd, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    const timer = setTimeout(() => {
+      child.stdout.destroy();
+      child.stderr.destroy();
+      child.kill();
+      finish({ exit: `timeout after ${timeoutMs / 1000} s` });
+    }, timeoutMs);
+    [child.stdout, child.stderr].forEach((stream, i) => stream.on('data', (d) => { output += decoders[i].write(d); }));
+    child.on('error', (e) => { output += `${e.message}\n`; finish({ exit: 'spawn error' }); });
+    child.on('close', (code, signal) => finish({ exit: code ?? `signal ${signal}` }));
+  });
+}
+
+const cap = (text) => {
+  if (text.length <= OUTPUT_CAP) return text;
+  const half = OUTPUT_CAP / 2;
+  return `${text.slice(0, half)}\n... cut ${text.length - OUTPUT_CAP} chars\n${text.slice(-half)}`;
+};
+
+// A fence one backtick longer than any run inside the text, so quoted markdown cannot close it early.
+const fence = (text, lang = '') => {
+  const f = '`'.repeat(text.match(/`+/g)?.reduce((n, m) => Math.max(n, m.length + 1), 3) ?? 3);
+  return `${f}${lang}\n${text}\n${f}`;
+};
+
+export async function buildPacket(o) {
+  const specs = readSpecs(o.spec, o.sections);
+  const root = git(o.repo, ['rev-parse', '--show-toplevel']).trim();
+  const baseHash = git(root, ['rev-parse', '--short', '--verify', `${o.base}^{commit}`]).trim();
+  const head = git(root, ['rev-parse', '--short', 'HEAD']).trim();
+  const files = collectFiles(root, o.base, o.context, path.resolve(o.out));
+  const results = [];
+  for (const command of o.run) results.push({ command, ...(await runCommand(command, o.repo, undefined, o.shell)) });
+
+  const validators = results.length
+    ? results.map((r) => `### ${r.command}\nexit ${r.exit}, ${r.seconds} s\n${fence(cap(r.output.replace(/\r\n/g, '\n').replace(/\n$/, '')))}`).join('\n\n')
+    : 'No command was run.';
+  const table = files.map((f) => `| ${f.path} | ${f.note ? 'n/a' : `+${f.added}`} | ${f.note ? 'n/a' : `-${f.removed}`} |`);
+  const diff = files.map((f) => f.patch ?? f.note).join('\n');
+  const text = [
+    '# Audit packet',
+    `- Repo: ${path.resolve(o.repo)}`,
+    `- Base: ${o.base} (${baseHash})`,
+    `- HEAD: ${head}`,
+    `- Generated (UTC): ${new Date().toISOString()}`,
+    `- Files: ${files.length}`,
+    '',
+    '## Specs',
+    specs,
+    '',
+    '## Validators',
+    validators,
+    '',
+    '## Changed files',
+    ...(files.length ? ['| Path | Added | Removed |', '| --- | --- | --- |', ...table] : ['No changes.']),
+    '',
+    '## Diff',
+    files.length ? fence(diff, 'diff') : 'No changes.',
+    '',
+  ].join('\n');
+  return text.replace(/(?<!\r)\n/g, '\r\n');
+}
+
+async function main() {
+  let o;
+  try {
+    o = parseArgs(process.argv.slice(2));
+    const packet = await buildPacket(o);
+    fs.writeFileSync(o.out, packet);
+    const bytes = Buffer.byteLength(packet);
+    if (bytes > o.maxBytes) console.error(`audit-packet: ${bytes} bytes, over the ${o.maxBytes} cap: narrow --sections or split the task`);
+  } catch (e) {
+    if (e instanceof UsageError) { console.error(`${e.message}\n${USAGE}`); process.exitCode = 2; return; }
+    console.error(e.message);
+    process.exitCode = 1;
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) await main();
