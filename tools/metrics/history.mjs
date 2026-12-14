@@ -51,10 +51,15 @@ async function itemRows(dir, { claudeHome, configPath, config }) {
   return { rows: out, problems: errors.length + extraCloses };
 }
 
-export async function readHistory({ root, claudeHome, configPath } = {}) {
+// The item folders of a root: its `NNN - Name` children, the same under items-resolved, and config.historyDirs.
+export function itemDirs(root, config) {
   if (!fs.statSync(root, { throwIfNoEntry: false })?.isDirectory()) throw new Error(`items root not found: ${root}`);
+  return new Set([root, path.join(root, 'items-resolved')].flatMap(subfolders).concat(config.historyDirs ?? []).map((d) => path.resolve(d)));
+}
+
+export async function readHistory({ root, claudeHome, configPath } = {}) {
   const config = loadConfig(configPath);
-  const dirs = new Set([root, path.join(root, 'items-resolved')].flatMap(subfolders).concat(config.historyDirs ?? []).map((d) => path.resolve(d)));
+  const dirs = itemDirs(root, config);
   const rows = [];
   let ledgerProblems = 0;
   for (const dir of dirs) {

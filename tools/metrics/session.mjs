@@ -23,7 +23,7 @@ export function parseTag(description) {
 const zeroTokens = () => Object.fromEntries(FIELDS.map((f) => [f, 0]));
 const addTokens = (a, b) => { for (const f of FIELDS) a[f] += b[f]; };
 
-function tokensOf(usage) {
+export function tokensOf(usage) {
   const cc = usage.cache_creation;
   const split = cc && (cc.ephemeral_5m_input_tokens !== undefined || cc.ephemeral_1h_input_tokens !== undefined);
   return {
@@ -36,7 +36,7 @@ function tokensOf(usage) {
 }
 
 // null when the model has no price, or when speed is fast and the model has no fast price.
-function costOf(model, tokens, speed, prices) {
+export function costOf(model, tokens, speed, prices) {
   const p = Object.hasOwn(prices, model) ? prices[model] : null;
   if (!p) return null;
   if (speed === 'fast' && !p.fast) return null;

@@ -6,6 +6,7 @@ import { main as record } from './ledger.mjs';
 import { buildReport } from './report.mjs';
 import { readHistory, formatHistory } from './history.mjs';
 import { loadTasks, buildEstimate, formatEstimate } from './estimate.mjs';
+import { main as week, WEEK_ARGS } from './week.mjs';
 
 const USAGE = [
   'usage: node metrics.mjs session <session-id|file.jsonl> [--claude-home <dir>] [--json] [--check-cost]',
@@ -13,6 +14,7 @@ const USAGE = [
   '       node metrics.mjs report <item-dir> [--close] [--judge-item <name>] [--claude-home <dir>] [--out <file>]',
   '       node metrics.mjs history [--json] [--root <items-root>] [--claude-home <dir>]',
   '       node metrics.mjs estimate <plan.md|tasks.json> [--json] [--header] [--root <items-root>] [--claude-home <dir>]',
+  `       ${WEEK_ARGS}`,
 ].join('\n');
 
 // A value option takes the next argument unless it is missing or itself an option (undefined = usage error).
@@ -107,6 +109,7 @@ export async function main(argv) {
     case 'report': return report(argv.slice(1));
     case 'history': return history(argv.slice(1));
     case 'estimate': return estimate(argv.slice(1));
+    case 'week': return week(argv.slice(1));
     default: console.error(USAGE); return 1;
   }
 }

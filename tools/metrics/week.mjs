@@ -1,0 +1,535 @@
+// Weekly factory report: one window of Claude Code transcripts, Codex rollouts and item ledgers rolled up per item,
+// session, role and model. Every file is streamed line by line (the real data is gigabytes); counting is [from, to).
+// Usage: node metrics.mjs week --out <dir> [options]   (see WEEK_ARGS)
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import readline from 'node:readline';
+import { loadConfig, tokensOf, costOf } from './session.mjs';
+import { itemDirs } from './history.mjs';
+import { readLedger } from './ledger.mjs';
+
+const DAY_MS = 86400000;
+const DEFAULT_WEEKLY = { utcOffset: '-05:00', weekStartDay: 1, weekStartHour: 15, cwdItems: {} };
+const FIELDS = Object.keys(tokensOf({}));
+
+export const WEEK_ARGS = 'node metrics.mjs week --out <dir> [--from <iso>] [--to <iso>] [--split <iso>] [--root <items-root>] [--claude-home <dir>] [--codex-home <dir>]... [--config <file>] [--notes <file>]';
+const WEEK_USAGE = `usage: ${WEEK_ARGS}`;
+
+const noBom = (s) => s.replace(/^\uFEFF/, '');
+const weeklyOf = (config) => ({ ...DEFAULT_WEEKLY, ...config?.weekly });
+
+function offsetMs(s) {
+  const m = /^([+-])(\d{2}):(\d{2})$/.exec(s);
+  if (!m) throw new Error(`bad utcOffset: ${s}`);
+  return (m[1] === '-' ? -1 : 1) * (Number(m[2]) * 60 + Number(m[3])) * 60000;
+}
+
+// The latest weekly boundary at or before `now`, and the seven days before it. The boundary is read as wall-clock time
+// in the configured fixed offset (no daylight saving).
+export function weekWindow(now, config) {
+  const w = weeklyOf(config);
+  const off = offsetMs(w.utcOffset);
+  const local = new Date(now).getTime() + off;
+  const d = new Date(local);
+  let boundary = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), w.weekStartHour);
+  boundary -= ((new Date(boundary).getUTCDay() - w.weekStartDay + 7) % 7) * DAY_MS;
+  if (boundary > local) boundary -= 7 * DAY_MS;
+  const to = boundary - off;
+  return { from: new Date(to - 7 * DAY_MS).toISOString(), to: new Date(to).toISOString() };
+}
+
+const CODEX_FIELDS = ['input_tokens', 'cached_input_tokens', 'output_tokens', 'reasoning_output_tokens', 'total_tokens'];
+// The report names the last counter `total`, like the Claude token groups.
+const CODEX_KEYS = CODEX_FIELDS.map((f) => (f === 'total_tokens' ? 'total' : f));
+const zeroCodex = () => Object.fromEntries(CODEX_KEYS.map((k) => [k, 0]));
+const addCodex = (g, delta) => CODEX_KEYS.forEach((k, i) => { g[k] += delta[i]; });
+function codexRollup(recs, keyOf) {
+  const g = new Map();
+  for (const r of recs) {
+    const k = keyOf(r);
+    if (!g.has(k)) g.set(k, zeroCodex());
+    addCodex(g.get(k), r.delta);
+  }
+  return Object.fromEntries(g);
+}
+const zeroOwner = () => ({ ownerMessages: 0, interrupts: 0, questionsAsked: 0 });
+const zeroTokens = () => ({ ...Object.fromEntries(FIELDS.map((f) => [f, 0])), total: 0 });
+const group = () => ({ responses: 0, tokens: zeroTokens(), cost: 0 });
+// Cost stays null once any part is unpriced: a partial sum would read as a measured cost.
+const addCost = (a, b) => (a === null || b === null ? null : a + b);
+function bump(g, r) {
+  g.responses++;
+  for (const f of FIELDS) { g.tokens[f] += r.tokens[f]; g.tokens.total += r.tokens[f]; }
+  g.cost = addCost(g.cost, r.cost);
+}
+// Keys come from log files, so groups are Maps until the end.
+function rollup(items, keyOf) {
+  const g = new Map();
+  for (const r of items) {
+    const k = keyOf(r);
+    if (!g.has(k)) g.set(k, group());
+    bump(g.get(k), r);
+  }
+  return Object.fromEntries(g);
+}
+
+// A message id or uuid counts once; a line without one cannot be matched, so it always counts.
+const firstTime = (set, id) => id === undefined || id === null || (!set.has(id) && !!set.add(id));
+// Only a folder that does not exist is empty; any other failure (a file in its place, no permission) must stop the run.
+const readdir = (dir, options) => { try { return fs.readdirSync(dir, options); } catch (e) { if (e.code === 'ENOENT') return []; throw e; } };
+const entries = (dir) => readdir(dir, { withFileTypes: true });
+
+async function* jsonLines(file, sources) {
+  const rl = readline.createInterface({ input: fs.createReadStream(file, 'utf8'), crlfDelay: Infinity });
+  let first = true;
+  for await (let line of rl) {
+    if (first) { line = noBom(line); first = false; }
+    if (!line.trim()) continue;
+    let o;
+    try { o = JSON.parse(line); } catch { sources.unreadable++; continue; }
+    yield o;
+  }
+}
+
+// Main transcripts and subagent transcripts, in sorted path order so the file that keeps a shared message id is fixed.
+function claudeFiles(home) {
+  const files = [];
+  const projects = path.join(home, 'projects');
+  for (const p of entries(projects).filter((e) => e.isDirectory())) {
+    for (const e of entries(path.join(projects, p.name))) {
+      const file = path.join(projects, p.name, e.name);
+      if (e.isFile() && e.name.endsWith('.jsonl')) files.push({ file, session: e.name.slice(0, -6), main: true });
+      else if (e.isDirectory()) {
+        for (const s of entries(path.join(file, 'subagents'))) {
+          if (s.isFile() && /^agent-.+\.jsonl$/.test(s.name)) files.push({ file: path.join(file, 'subagents', s.name), session: e.name, main: false });
+        }
+      }
+    }
+  }
+  const key = (f) => f.file.replaceAll('\\', '/');
+  return files.sort((a, b) => (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0));
+}
+
+function roleOf(f) {
+  if (f.main) return 'main';
+  try {
+    const type = JSON.parse(noBom(fs.readFileSync(f.file.replace(/\.jsonl$/, '.meta.json'), 'utf8'))).agentType;
+    return typeof type === 'string' && type ? type : 'unknown';
+  } catch { return 'unknown'; }
+}
+
+async function readClaude({ home, from, to, prices, sources }) {
+  const responses = [];
+  const seen = new Set();
+  const owner = [];
+  const [messageIds, interruptIds, questionIds, activityIds] = [new Set(), new Set(), new Set(), new Set()];
+  // Per session, from its main transcript: where it ran, its titles, and its activity timestamps in the window.
+  const meta = new Map();
+  for (const f of claudeFiles(home)) {
+    if (fs.statSync(f.file).mtimeMs < from) { sources.claude.skipped++; continue; }
+    sources.claude.read++;
+    const role = roleOf(f);
+    if (!meta.has(f.session)) meta.set(f.session, { cwd: null, custom: null, ai: null, firstMessage: null, events: [] });
+    const session = meta.get(f.session);
+    const main = f.main ? session : null;
+    for await (const o of jsonLines(f.file, sources)) {
+      if (main) {
+        if (main.cwd === null && typeof o?.cwd === 'string') main.cwd = o.cwd;
+        if (o?.type === 'custom-title' && typeof o.customTitle === 'string') main.custom = o.customTitle;
+        if (o?.type === 'ai-title' && typeof o.aiTitle === 'string') main.ai = o.aiTitle;
+      }
+      const ts = Date.parse(o?.timestamp);
+      if (!(ts >= from && ts < to)) continue;
+      // A fork copies its parent's lines (same uuid, original time): the first file keeps them, so active time is not doubled.
+      if (main && (o.type === 'user' || o.type === 'assistant') && firstTime(activityIds, o.uuid)) main.events.push(ts);
+      const c = o.message?.content;
+      // A tool result is not the owner speaking; neither is a meta line.
+      if (o.type === 'user' && !(Array.isArray(c) && c.some((b) => b?.type === 'tool_result'))) {
+        const text = typeof c === 'string' ? c : Array.isArray(c) ? c.filter((b) => typeof b?.text === 'string').map((b) => b.text).join(' ') : '';
+        if (o.origin?.kind === 'human' && !o.isMeta && firstTime(messageIds, o.uuid)) {
+          owner.push({ ts, session: f.session, kind: 'ownerMessages' });
+          session.firstMessage ??= text;
+        }
+        if (text.startsWith('[Request interrupted by user') && firstTime(interruptIds, o.uuid)) owner.push({ ts, session: f.session, kind: 'interrupts' });
+      }
+      const m = o.type === 'assistant' ? o.message : null;
+      // One API response is written as several lines sharing a message id, each holding other content blocks: questions
+      // are matched by their own tool_use id on every line, only tokens and cost are counted once per message id.
+      for (const b of Array.isArray(m?.content) ? m.content : []) {
+        if (b?.type === 'tool_use' && b.name === 'AskUserQuestion' && firstTime(questionIds, b.id)) owner.push({ ts, session: f.session, kind: 'questionsAsked' });
+      }
+      if (!m?.usage || m.model === '<synthetic>' || !firstTime(seen, m.id)) continue;
+      const tokens = tokensOf(m.usage);
+      responses.push({ ts, session: f.session, role, model: m.model, tokens, cost: costOf(m.model, tokens, m.usage.speed, prices) });
+    }
+  }
+  return { responses, owner, meta };
+}
+
+// Codex counters are cumulative per rollout: a response is the positive change of each counter since the previous
+// token event (the first against 0), so a repeated event adds nothing and a counter that goes down adds 0 for that field.
+async function readCodex({ homes, from, to, sources, itemOf }) {
+  const records = [];
+  for (const home of homes) {
+    if (!fs.existsSync(home)) { sources.missing.push(home); continue; }
+    const name = path.basename(path.resolve(home));
+    for (const rel of readdir(path.join(home, 'sessions'), { recursive: true }).filter((n) => n.endsWith('.jsonl')).sort()) {
+      const file = path.join(home, 'sessions', rel);
+      if (fs.statSync(file).mtimeMs < from) { sources.codex.skipped++; continue; }
+      sources.codex.read++;
+      const events = [];
+      let [cwd, model, prev] = [null, null, CODEX_FIELDS.map(() => 0)];
+      for await (const o of jsonLines(file, sources)) {
+        const p = o?.payload;
+        if (o?.type === 'session_meta' && cwd === null && typeof p?.cwd === 'string') cwd = p.cwd;
+        else if (o?.type === 'turn_context' && typeof p?.model === 'string') model = p.model;
+        else if (o?.type === 'event_msg' && p?.type === 'token_count' && p.info?.total_token_usage) {
+          const cur = CODEX_FIELDS.map((f) => Number(p.info.total_token_usage[f]) || 0);
+          const delta = cur.map((v, i) => Math.max(0, v - prev[i]));
+          prev = cur;
+          const ts = Date.parse(o.timestamp);
+          if (ts >= from && ts < to && delta.some((v) => v > 0)) events.push({ ts, delta });
+        }
+      }
+      const item = itemOf(cwd);
+      for (const e of events) records.push({ ...e, home: name, item, model: model ?? 'unknown' });
+    }
+  }
+  return records;
+}
+
+const ITEM_NUMBER = /^(\d{3}) - /;
+const slashes = (p) => p.replaceAll('\\', '/');
+
+// The item for a working folder: the longest cwdItems key that is the folder or a parent of it (a match ends on a path
+// boundary, so `/demo` does not claim `/demo2`), else a path segment `NNN - ...` whose number
+// has an item folder. null when neither applies.
+function itemOfCwd(cwd, cwdItems, numbers) {
+  if (typeof cwd !== 'string') return null;
+  const lower = slashes(cwd).toLowerCase();
+  let best = null;
+  for (const [key, item] of Object.entries(cwdItems ?? {})) {
+    const k = slashes(key).toLowerCase().replace(/\/+$/, '');
+    if ((lower === k || lower.startsWith(`${k}/`)) && (!best || k.length > best.length)) best = { length: k.length, item };
+  }
+  if (best) return best.item;
+  for (const segment of slashes(cwd).split('/')) {
+    const m = ITEM_NUMBER.exec(segment);
+    if (m && numbers.has(m[1])) return numbers.get(m[1]);
+  }
+  return null;
+}
+
+// First rule that matches: the ledger, the working folder, a single item number in the titles, else unassigned.
+function attribute(id, m, { ledgerOf, numbers, cwdItems }) {
+  if (ledgerOf.has(id)) return { item: ledgerOf.get(id).item, attribution: 'ledger' };
+  const byCwd = itemOfCwd(m?.cwd, cwdItems, numbers);
+  if (byCwd) return { item: byCwd, attribution: 'cwd' };
+  const text = [m?.custom, m?.ai, m?.firstMessage].filter((x) => typeof x === 'string').join('\n');
+  const named = [...new Set(text.match(/\b\d{3}\b/g) ?? [])].filter((n) => numbers.has(n));
+  return named.length === 1 ? { item: numbers.get(named[0]), attribution: 'title' } : { item: 'unassigned', attribution: 'unassigned' };
+}
+
+// Time between consecutive events, counting only gaps strictly below the idle cutoff.
+function activeOf(events, cutoffMs) {
+  const ts = [...events].sort((x, y) => x - y);
+  return ts.slice(1).reduce((n, t, i) => (t - ts[i] < cutoffMs ? n + t - ts[i] : n), 0);
+}
+
+const AUDIT_SUMS = ['reported', 'unique', 'confirmed', 'refuted', 'unproven'];
+
+// Ledger counts for rows with `time` in [from, to). A closed task passes first time when its own ledger never holds a
+// correction row for it, whenever that row was written. A backfilled row was written after the work it describes, so its
+// time says nothing about the week: backfilled closes are only counted apart, other backfilled rows are left out.
+function quality(ledgers, from, to) {
+  const q = { closedTasks: 0, backfilledCloses: 0, ...Object.fromEntries(AUDIT_SUMS.map((k) => [k, 0])), corrections: 0, escaped: 0, tddRed: 0, firstPassYield: null, ledgerProblems: 0 };
+  let firstPass = 0;
+  for (const l of ledgers) {
+    q.ledgerProblems += l.problems;
+    const corrected = new Set(l.rows.filter((r) => r.kind === 'correction').map((r) => r.task));
+    for (const r of l.rows) {
+      const time = Date.parse(r.time);
+      if (!(time >= from && time < to)) continue;
+      if (r.backfilled === 'yes') { if (r.kind === 'close') q.backfilledCloses++; }
+      else if (r.kind === 'close') { q.closedTasks++; if (!corrected.has(r.task)) firstPass++; }
+      else if (r.kind === 'audit') for (const k of AUDIT_SUMS) q[k] += r[k];
+      else if (r.kind === 'correction') q.corrections++;
+      else if (r.kind === 'escaped') q.escaped++;
+      else if (r.kind === 'tdd' && r.red === 'yes') q.tddRed++;
+    }
+  }
+  q.firstPassYield = q.closedTasks ? firstPass / q.closedTasks : null;
+  return q;
+}
+
+const divide = (n, d) => (n === null || !d ? null : n / d);
+// Of one scope: its token group (with cost), owner counts, Codex tokens and quality.
+function normalize(g, owner, codex, q) {
+  return {
+    costPerClosedTask: divide(g.cost, q.closedTasks),
+    tokensPerClosedTask: divide(g.tokens.total, q.closedTasks),
+    costPerConfirmedFinding: divide(g.cost, q.confirmed),
+    confirmedPerClosedTask: divide(q.confirmed, q.closedTasks),
+    ownerMessagesPerClosedTask: divide(owner.ownerMessages, q.closedTasks),
+    codexTokensPerClosedTask: divide(codex.total, q.closedTasks),
+  };
+}
+
+// Everything the report says about [from, to), from the data read once.
+function summarize(d, from, to) {
+  const rs = d.responses.filter((r) => r.ts >= from && r.ts < to);
+  const totals = { ...group(), activeMs: 0 };
+  for (const r of rs) bump(totals, r);
+  const owner = zeroOwner();
+  const ownerOf = new Map();
+  for (const e of d.owner.filter((x) => x.ts >= from && x.ts < to)) {
+    if (!ownerOf.has(e.session)) ownerOf.set(e.session, zeroOwner());
+    ownerOf.get(e.session)[e.kind]++;
+    owner[e.kind]++;
+  }
+  const eventsOf = new Map();
+  for (const [id, m] of d.meta) {
+    const events = m.events.filter((t) => t >= from && t < to);
+    if (events.length) eventsOf.set(id, events);
+  }
+  // A session with owner lines or activity but no response in the window still shows up.
+  const bySession = rollup(rs, (r) => r.session);
+  for (const id of [...ownerOf.keys(), ...eventsOf.keys()]) if (!Object.hasOwn(bySession, id)) bySession[id] = group();
+  const sessions = Object.entries(bySession).map(([id, g]) => {
+    const m = d.meta.get(id);
+    return { id, title: m?.custom ?? m?.ai ?? '', ...d.attribute(id, m), ...g, activeMs: activeOf(eventsOf.get(id) ?? [], d.cutoffMs), owner: ownerOf.get(id) ?? zeroOwner() };
+  }).sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const codexRecs = d.codex.filter((r) => r.ts >= from && r.ts < to);
+  const codex = { totals: zeroCodex(), byHome: codexRollup(codexRecs, (r) => r.home), byItem: codexRollup(codexRecs, (r) => r.item), byModel: codexRollup(codexRecs, (r) => r.model) };
+  for (const r of codexRecs) addCodex(codex.totals, r.delta);
+  const items = new Map();
+  const itemOf = (k) => {
+    if (!items.has(k)) items.set(k, { ...group(), sessions: 0, owner: zeroOwner(), codex: codex.byItem[k] ?? zeroCodex() });
+    return items.get(k);
+  };
+  for (const k of Object.keys(codex.byItem)) itemOf(k);
+  const qualityOf = (ledgers) => quality(ledgers, from, to);
+  // An item with ledger activity in the window shows up even without sessions.
+  for (const l of d.ledgers) {
+    if (Object.entries(qualityOf([l])).some(([k, v]) => k !== 'ledgerProblems' && v > 0)) itemOf(l.item);
+  }
+  for (const s of sessions) {
+    totals.activeMs += s.activeMs;
+    const i = itemOf(s.item);
+    i.responses += s.responses;
+    for (const f of [...FIELDS, 'total']) i.tokens[f] += s.tokens[f];
+    i.cost = addCost(i.cost, s.cost);
+    i.sessions++;
+    for (const k of Object.keys(i.owner)) i.owner[k] += s.owner[k];
+  }
+  for (const [k, i] of items) {
+    i.quality = qualityOf(d.ledgers.filter((l) => l.item === k));
+    i.normalized = normalize(i, i.owner, i.codex, i.quality);
+  }
+  const q = qualityOf(d.ledgers);
+  return {
+    totals,
+    byItem: Object.fromEntries(items),
+    sessions,
+    owner,
+    codex,
+    quality: q,
+    normalized: normalize(totals, owner, codex.totals, q),
+    byRole: rollup(rs, (r) => r.role),
+    byModel: rollup(rs, (r) => r.model),
+  };
+}
+
+export async function buildWeek({ from, to, split, root, claudeHome = path.join(os.homedir(), '.claude'), codexHomes, configPath, out, now = new Date() }) {
+  const config = loadConfig(configPath);
+  const numbers = new Map();
+  const ledgerOf = new Map();
+  const ledgers = [];
+  for (const dir of itemDirs(root, config)) {
+    const item = path.basename(dir);
+    const number = ITEM_NUMBER.exec(item)?.[1];
+    if (number && !numbers.has(number)) numbers.set(number, item);
+    const { rows, errors } = readLedger(dir);
+    ledgers.push({ item, rows, problems: errors.length });
+    // A session in several ledgers belongs to the item with the earliest row.
+    for (const r of rows.filter((x) => x.kind === 'session')) {
+      const time = Date.parse(r.time);
+      if (!ledgerOf.has(r.id) || time < ledgerOf.get(r.id).time) ledgerOf.set(r.id, { item, time });
+    }
+  }
+  const ctx = { ledgerOf, numbers, cwdItems: weeklyOf(config).cwdItems };
+  const [fromMs, toMs] = [new Date(from).getTime(), new Date(to).getTime()];
+  const sources = { claude: { read: 0, skipped: 0 }, codex: { read: 0, skipped: 0 }, unreadable: 0, missing: [], command: null };
+  if (!fs.existsSync(path.join(claudeHome, 'projects'))) sources.missing.push(claudeHome);
+  const codexRecords = await readCodex({
+    homes: codexHomes ?? ['.codex', '.codex-personal'].map((n) => path.join(os.homedir(), n)).filter((h) => fs.existsSync(h)),
+    from: fromMs, to: toMs, sources, itemOf: (cwd) => itemOfCwd(cwd, ctx.cwdItems, ctx.numbers) ?? 'unassigned',
+  });
+  const { responses, owner, meta } = await readClaude({ home: claudeHome, from: fromMs, to: toMs, prices: config.prices, sources });
+  const data = { responses, owner, meta, ledgers, codex: codexRecords, cutoffMs: config.idleCutoffMs ?? loadConfig().idleCutoffMs, attribute: (id, m) => attribute(id, m, ctx) };
+  const splitMs = split ? new Date(split).getTime() : null;
+  if (splitMs !== null && !(splitMs > fromMs && splitMs < toMs)) throw new Error('split must be inside the window');
+  // The two sides use the same counting as the week, so each count adds up to the whole; an event at the split is in after.
+  const period = (a, b) => { const s = summarize(data, a, b); return { totals: s.totals, byItem: s.byItem, quality: s.quality, normalized: s.normalized, owner: s.owner, codex: s.codex }; };
+  const json = {
+    from: new Date(fromMs).toISOString(),
+    to: new Date(toMs).toISOString(),
+    split: splitMs === null ? null : new Date(splitMs).toISOString(),
+    generatedAt: new Date(now).toISOString(),
+    ...summarize(data, fromMs, toMs),
+    ...(splitMs === null ? {} : { periods: { before: period(fromMs, splitMs), after: period(splitMs, toMs) } }),
+    sources,
+  };
+  json.delta = out ? deltaVs(json, out) : { previous: null };
+  return json;
+}
+
+const orNa = (f) => (n) => (n === null || n === undefined ? 'n/a' : f(n));
+const money = orNa((n) => `$${n.toFixed(4)}`);
+const whole = orNa((n) => String(Math.round(n)));
+const decimals = orNa((n) => n.toFixed(2));
+const percent = orNa((n) => `${(n * 100).toFixed(1)}%`);
+const NORMALIZED = { costPerClosedTask: money, tokensPerClosedTask: whole, costPerConfirmedFinding: money, confirmedPerClosedTask: decimals, ownerMessagesPerClosedTask: decimals, codexTokensPerClosedTask: whole };
+const words = (key) => key.replace(/[A-Z]/g, (c) => ` ${c.toLowerCase()}`);
+const duration = orNa((ms) => `${Math.floor(ms / 3600000)}h ${Math.floor((ms % 3600000) / 60000)}m`);
+const tokenText = (t) => `total ${t.total} (input ${t.input}, output ${t.output}, cache read ${t.cache_read}, cache write 5m ${t.cache_write_5m}, cache write 1h ${t.cache_write_1h})`;
+const cell = (v) => String(v).replace(/\r?\n/g, ' ').replace(/\|/g, '\\|');
+const table = (head, rows) => [`| ${head.join(' | ')} |`, `| ${head.map(() => '---').join(' | ')} |`, ...rows.map((r) => `| ${r.map(cell).join(' | ')} |`)].join('\n');
+const bullets = (pairs) => pairs.map(([k, v]) => `- ${k}: ${v}`).join('\n');
+// Cost descending (an unknown cost last), ties by name.
+const byCost = (rows) => [...rows].sort((a, b) => (b.cost ?? -Infinity) - (a.cost ?? -Infinity) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+const share = (cost, total) => (cost === null || total === null || total === 0 ? 'n/a' : `${((cost / total) * 100).toFixed(1)}%`);
+
+// What the delta compares: one reader per metric, over a report of this shape (an older report may lack parts).
+const DELTA_METRICS = {
+  tokens: (j) => j.totals?.tokens?.total, cost: (j) => j.totals?.cost, responses: (j) => j.totals?.responses,
+  closedTasks: (j) => j.quality?.closedTasks, confirmed: (j) => j.quality?.confirmed, ownerMessages: (j) => j.owner?.ownerMessages,
+  codexTokens: (j) => j.codex?.totals?.total, ...Object.fromEntries(Object.keys(NORMALIZED).map((k) => [k, (j) => j.normalized?.[k]])),
+};
+const finite = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+
+// The change against the newest earlier report in `out` (its end is at or before this week's start); an unreadable
+// report file is not a candidate.
+function deltaVs(current, out) {
+  let prev = null;
+  for (const e of entries(out)) {
+    if (!e.isFile() || !/^WEEKLY-REPORT-.+\.json$/.test(e.name)) continue;
+    try {
+      const json = JSON.parse(noBom(fs.readFileSync(path.join(out, e.name), 'utf8')));
+      const to = Date.parse(json.to);
+      if (to <= Date.parse(current.from) && (!prev || to > prev.to)) prev = { file: e.name, to, json };
+    } catch { /* not a report */ }
+  }
+  if (!prev) return { previous: null };
+  const change = (read) => {
+    const [now, before] = [finite(read(current)), finite(read(prev.json))];
+    const abs = now === null || before === null ? null : now - before;
+    return { previous: before, current: now, abs, pct: abs === null || before === 0 ? null : Math.round((abs / before) * 1000) / 10 };
+  };
+  return { previous: { file: prev.file, from: prev.json.from ?? null, to: prev.json.to }, ...Object.fromEntries(Object.entries(DELTA_METRICS).map(([k, read]) => [k, change(read)])) };
+}
+
+function deltaTable(d) {
+  const show = (k) => (k === 'cost' ? money : NORMALIZED[k] ?? whole);
+  const pct = orNa((n) => `${n.toFixed(1)}%`);
+  const rows = Object.keys(DELTA_METRICS).map((k) => [words(k), show(k)(d[k].previous), show(k)(d[k].current), show(k)(d[k].abs), pct(d[k].pct)]);
+  return [`previous report: ${d.previous.file} (to ${d.previous.to})`, table(['Measure', 'Previous', 'Current', 'Change', 'Change %'], rows)].join('\n\n');
+}
+
+// The same measures, side by side for the two periods of a split.
+function splitTable({ before, after }) {
+  const rows = [
+    ['responses', (p) => p.totals.responses], ['tokens', (p) => p.totals.tokens.total], ['cost', (p) => money(p.totals.cost)], ['active time', (p) => duration(p.totals.activeMs)],
+    ['closed tasks', (p) => p.quality.closedTasks], ['confirmed findings', (p) => p.quality.confirmed], ['owner messages', (p) => p.owner.ownerMessages],
+    ['codex tokens', (p) => p.codex.totals.total], ...Object.entries(NORMALIZED).map(([k, f]) => [words(k), (p) => f(p.normalized[k])]),
+  ];
+  return table(['Measure', 'Before', 'After'], rows.map(([label, f]) => [label, f(before), f(after)]));
+}
+
+export function renderWeek(j) {
+  const named = (obj) => Object.entries(obj).map(([name, g]) => ({ name, ...g }));
+  const top = (title, rows) => [`${title} (top 5 by cost):`, ...byCost(rows).slice(0, 5).map((r) => `- ${r.name}: ${money(r.cost)} (${share(r.cost, j.totals.cost)})`)].join('\n');
+  const groupTable = (label, obj) => table([label, 'Responses', 'Tokens', 'Cost'], byCost(named(obj)).map((r) => [r.name, r.responses, r.tokens.total, money(r.cost)]));
+  const codexTable = (label, obj) => table([label, 'Input', 'Cached input', 'Output', 'Reasoning', 'Total'], Object.entries(obj).sort(([a], [b]) => (a < b ? -1 : 1)).map(([name, c]) => [name, c.input_tokens, c.cached_input_tokens, c.output_tokens, c.reasoning_output_tokens, c.total]));
+  const q = j.quality;
+  const sections = [
+    ['Totals', bullets([['responses', j.totals.responses], ['tokens', tokenText(j.totals.tokens)], ['cost', money(j.totals.cost)], ['active time', duration(j.totals.activeMs)]])],
+    ['Where the cost went', [top('Items', named(j.byItem)), top('Sessions', j.sessions.map((s) => ({ ...s, name: s.id }))), top('Roles', named(j.byRole))].join('\n\n')],
+    ['By item', table(['Item', 'Sessions', 'Responses', 'Tokens', 'Cost', 'Closed tasks', 'Owner messages', 'Codex tokens'],
+      byCost(named(j.byItem)).map((i) => [i.name, i.sessions, i.responses, i.tokens.total, money(i.cost), i.quality.closedTasks, i.owner.ownerMessages, i.codex.total]))],
+    ['By session', table(['Session', 'Title', 'Item', 'Attribution', 'Responses', 'Tokens', 'Cost', 'Active', 'Owner messages'],
+      byCost(j.sessions.map((s) => ({ ...s, name: s.id }))).map((s) => [s.id, s.title, s.item, s.attribution, s.responses, s.tokens.total, money(s.cost), duration(s.activeMs), s.owner.ownerMessages]))],
+    ['By role', groupTable('Role', j.byRole)],
+    ['By model', groupTable('Model', j.byModel)],
+    ['Codex', [bullets([['total tokens', j.codex.totals.total], ['cost', 'n/a (tokens only)']]), codexTable('Home', j.codex.byHome), codexTable('Item', j.codex.byItem), codexTable('Model', j.codex.byModel)].join('\n\n')],
+    ['Quality', bullets([['closed tasks', q.closedTasks], ['backfilled closes (not counted)', q.backfilledCloses], ['audit reported', q.reported], ['audit unique', q.unique], ['audit confirmed', q.confirmed], ['audit refuted', q.refuted], ['audit unproven', q.unproven],
+      ['corrections', q.corrections], ['escaped', q.escaped], ['tdd red', q.tddRed], ['first pass yield', percent(q.firstPassYield)], ['ledger problems', q.ledgerProblems]])],
+    ['Normalized', bullets(Object.entries(NORMALIZED).map(([k, f]) => [words(k), f(j.normalized[k])]))],
+    ['Owner interactions', bullets([['owner messages', j.owner.ownerMessages], ['interrupts', j.owner.interrupts], ['questions asked', j.owner.questionsAsked], ['avoidable', 'unknown (not marked)'], ['supervision time', 'unknown']])],
+    ...(j.periods ? [['Before / after split', splitTable(j.periods)]] : []),
+    ['Delta vs previous week', j.delta?.previous ? deltaTable(j.delta) : 'no previous week'],
+    ['Notes', j.notes ?? '(none)'],
+    ['Sources', bullets([
+      ['claude transcripts', `read ${j.sources.claude.read}, skipped ${j.sources.claude.skipped}`],
+      ['codex rollouts', `read ${j.sources.codex.read}, skipped ${j.sources.codex.skipped}`],
+      ['unreadable lines', j.sources.unreadable],
+      ['missing homes', j.sources.missing.length ? j.sources.missing.join(', ') : 'none'],
+      ['command', j.sources.command === null ? 'n/a' : `\`${j.sources.command}\``],
+    ])],
+  ];
+  return `# Weekly factory report ${j.from} -> ${j.to}\n\n${sections.map(([title, body]) => `## ${title}\n\n${body}`).join('\n\n')}\n`;
+}
+
+const VALUE = { '--from': 'from', '--to': 'to', '--split': 'split', '--out': 'out', '--root': 'root', '--claude-home': 'claudeHome', '--codex-home': 'codexHomes', '--config': 'configPath', '--notes': 'notes' };
+
+// null on an unknown option, a missing value (absent or itself an option) or a stray argument.
+function parseArgs(argv) {
+  const o = {};
+  for (let i = 0; i < argv.length; i++) {
+    const key = Object.hasOwn(VALUE, argv[i]) ? VALUE[argv[i]] : null;
+    const v = argv[i + 1];
+    if (!key || v === undefined || v.startsWith('--')) return null;
+    i++;
+    if (key === 'codexHomes') (o.codexHomes ??= []).push(v); else o[key] = v;
+  }
+  return o;
+}
+
+// A date needs an explicit offset: without one the same text means different instants on different machines.
+const ISO = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})$/;
+function isoMs(s) {
+  const m = ISO.exec(s);
+  if (!m) return NaN;
+  const [y, mo, d, h, mi] = m.slice(1).map(Number);
+  const back = new Date(Date.UTC(y, mo - 1, d, h, mi));
+  // Date.parse rolls an impossible date over (Feb 30 becomes Mar 2); the parts must survive a round trip.
+  const same = back.getUTCFullYear() === y && back.getUTCMonth() === mo - 1 && back.getUTCDate() === d && back.getUTCHours() === h && back.getUTCMinutes() === mi;
+  return same ? Date.parse(s) : NaN;
+}
+
+export async function main(argv, { now = new Date() } = {}) {
+  const usage = () => { console.error(WEEK_USAGE); return 1; };
+  const a = parseArgs(argv);
+  const root = a?.root ?? process.env.KAIZEN_ITEMS_ROOT;
+  if (!a?.out || !root) return usage();
+  try {
+    const config = loadConfig(a.configPath);
+    const to = a.to ? isoMs(a.to) : Date.parse(weekWindow(now, config).to);
+    const from = a.from ? isoMs(a.from) : to - 7 * DAY_MS;
+    const split = a.split ? isoMs(a.split) : null;
+    if (!(from < to) || (a.split && !(split > from && split < to))) return usage();
+    const notes = a.notes ? fs.readFileSync(a.notes, 'utf8') : null;
+    fs.mkdirSync(a.out, { recursive: true });
+    const j = await buildWeek({ from, to, split, root, claudeHome: a.claudeHome, codexHomes: a.codexHomes, configPath: a.configPath, out: a.out, now });
+    j.notes = notes;
+    j.sources.command = ['node tools/metrics/metrics.mjs week', ...argv.map((x) => (/[\s"]/.test(x) ? JSON.stringify(x) : x))].join(' ');
+    // The file date is the end of the window on the configured wall clock.
+    const date = new Date(to + offsetMs(weeklyOf(config).utcOffset)).toISOString().slice(0, 10);
+    const files = ['md', 'json'].map((ext) => path.join(a.out, `WEEKLY-REPORT-${date}.${ext}`));
+    fs.writeFileSync(files[0], renderWeek(j));
+    fs.writeFileSync(files[1], `${JSON.stringify(j, null, 2)}\n`);
+    for (const f of files) console.log(`wrote ${f}`);
+    return 0;
+  } catch (e) { console.error(e.message); return 1; }
+}

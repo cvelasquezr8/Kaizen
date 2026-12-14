@@ -11,5 +11,6 @@
   "auditor_roles": { "validator": "validator", "codex": null, "verifier": "finding-verifier", "recheck": "review-validator" },
   "score": { "start": 100, "per_confirmed": 15, "per_extra_round": 20, "per_escaped": 30, "floor": 0 },
   "idleCutoffMs": 300000,
-  "historyDirs": []
+  "historyDirs": [],
+  "weekly": { "utcOffset": "-05:00", "weekStartDay": 1, "weekStartHour": 15, "cwdItems": {} }
 }

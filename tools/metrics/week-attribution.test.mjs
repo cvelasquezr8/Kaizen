@@ -1,0 +1,201 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { buildWeek } from './week.mjs';
+import { loadConfig } from './session.mjs';
+
+const FROM = '2026-12-07T20:00:00Z';
+const TO = '2026-12-14T20:00:00Z';
+const MID = '2026-12-10T12:00:00Z';
+const OPUS = 'claude-opus-5-5';
+
+function scratch(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-week-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+const asst = (id, ts, { model = OPUS, input = 0 } = {}) => JSON.stringify({ type: 'assistant', timestamp: ts, message: { id, model, usage: { input_tokens: input } } });
+const user = (ts, text = 'x') => JSON.stringify({ type: 'user', timestamp: ts, message: { content: text } });
+const custom = (title) => JSON.stringify({ type: 'custom-title', customTitle: title, sessionId: 's' });
+const ai = (title) => JSON.stringify({ type: 'ai-title', aiTitle: title, sessionId: 's' });
+const cwdLine = (cwd) => JSON.stringify({ type: 'system', timestamp: MID, cwd });
+
+// A fixture: transcripts under <home>/projects, item folders (with optional ledger rows) under <root>.
+function fixture(t, { files = {}, items = {}, weekly } = {}) {
+  const home = scratch(t);
+  const root = scratch(t);
+  for (const [rel, lines] of Object.entries(files)) {
+    const f = path.join(home, 'projects', rel);
+    fs.mkdirSync(path.dirname(f), { recursive: true });
+    fs.writeFileSync(f, lines.join('\n') + '\n');
+    fs.utimesSync(f, new Date(TO), new Date(TO));
+  }
+  for (const [name, rows] of Object.entries(items)) {
+    fs.mkdirSync(path.join(root, name, 'metrics'), { recursive: true });
+    if (rows.length) fs.writeFileSync(path.join(root, name, 'metrics', 'ledger.jsonl'), rows.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  }
+  let configPath;
+  if (weekly) {
+    configPath = path.join(scratch(t), 'config.json');
+    fs.writeFileSync(configPath, JSON.stringify({ ...loadConfig(), weekly }));
+  }
+  return { home, root, configPath };
+}
+const sessionRow = (id, time) => ({ kind: 'session', time, id });
+const week = (fx) => buildWeek({ from: FROM, to: TO, root: fx.root, claudeHome: fx.home, codexHomes: [], configPath: fx.configPath });
+const byId = (r, id) => r.sessions.find((s) => s.id === id);
+const sum = (o, pick) => Object.values(o).reduce((n, v) => n + pick(v), 0);
+
+test('S3.a a custom title beats an AI title, none gives an empty title', async (t) => {
+  const r = await week(fixture(t, {
+    files: {
+      'p/s1.jsonl': [custom('first custom'), ai('an ai title'), custom('last custom'), asst('m1', MID)],
+      'p/s2.jsonl': [ai('old ai'), ai('last ai'), asst('m2', MID)],
+      'p/s3.jsonl': [asst('m3', MID)],
+    },
+  }));
+  assert.equal(byId(r, 's1').title, 'last custom');
+  assert.equal(byId(r, 's2').title, 'last ai');
+  assert.equal(byId(r, 's3').title, '');
+});
+
+test('S3.b subagent responses belong to the parent session and groups add up', async (t) => {
+  const r = await week(fixture(t, {
+    files: {
+      'p/s1.jsonl': [asst('m1', MID, { input: 10 })],
+      'p/s1/subagents/agent-a.jsonl': [asst('m2', MID, { input: 20, model: 'claude-haiku-5-5' })],
+    },
+  }));
+  assert.equal(r.sessions.length, 1);
+  assert.equal(r.sessions[0].responses, 2);
+  assert.equal(r.sessions[0].tokens.total, 30);
+  assert.equal(sum(r.byRole, (g) => g.tokens.total), r.totals.tokens.total);
+  assert.equal(sum(r.byModel, (g) => g.tokens.total), r.totals.tokens.total);
+  assert.equal(sum(r.byModel, (g) => g.responses), r.totals.responses);
+});
+
+test('S3.c a gap equal to the idle cutoff is not active', async (t) => {
+  const cutoff = loadConfig().idleCutoffMs;
+  const at = (ms) => new Date(Date.parse(MID) + ms).toISOString();
+  const r = await week(fixture(t, { files: { 'p/s1.jsonl': [asst('m1', at(0)), user(at(cutoff)), asst('m2', at(2 * cutoff - 1000))] } }));
+  assert.equal(byId(r, 's1').activeMs, cutoff - 1000);
+  assert.equal(r.totals.activeMs, cutoff - 1000);
+});
+
+// A user or assistant line with a uuid; the assistant one reuses message id `msg`.
+const line = (type, uuid, ts, msg) => JSON.stringify({ type, uuid, timestamp: ts, ...(msg ? { message: { id: msg, model: OPUS, usage: { input_tokens: 1 } } } : {}) });
+const at = (sec) => new Date(Date.parse(MID) + sec * 1000).toISOString();
+
+test('S3.d a session with activity but no counted response gets a row and its active time', async (t) => {
+  const r = await week(fixture(t, {
+    files: {
+      'a/s1.jsonl': [line('assistant', 'a1', at(0), 'm1')],
+      'b/s2.jsonl': [line('assistant', 'b1', at(60), 'm1'), line('user', 'b2', at(120))],
+    },
+  }));
+  assert.equal(byId(r, 's2').responses, 0);
+  assert.equal(byId(r, 's2').activeMs, 60000);
+  assert.equal(r.totals.activeMs, 60000);
+  assert.equal(r.totals.responses, 1);
+});
+
+test('S3.e copied lines of a forked transcript add no active time', async (t) => {
+  const r = await week(fixture(t, {
+    files: {
+      'a/parent.jsonl': [line('user', 'u1', at(0)), line('assistant', 'u2', at(60), 'm1'), line('user', 'u3', at(120))],
+      'b/fork.jsonl': [line('user', 'u1', at(0)), line('assistant', 'u2', at(60), 'm1'), line('user', 'u3', at(120)), line('user', 'u4', at(180))],
+    },
+  }));
+  assert.equal(byId(r, 'parent').activeMs, 120000);
+  assert.equal(byId(r, 'fork').activeMs, 0);
+  assert.equal(r.totals.activeMs, 120000);
+});
+
+test('S4.a a session row in an item ledger decides the item', async (t) => {
+  const r = await week(fixture(t, {
+    files: { 'p/s1.jsonl': [cwdLine('C:/elsewhere'), asst('m1', MID)] },
+    items: { '001 - Alpha': [sessionRow('s1', MID)] },
+  }));
+  assert.equal(byId(r, 's1').item, '001 - Alpha');
+  assert.equal(byId(r, 's1').attribution, 'ledger');
+});
+
+test('S4.b two ledgers with the same session: the earliest row wins', async (t) => {
+  const r = await week(fixture(t, {
+    files: { 'p/s1.jsonl': [asst('m1', MID)] },
+    items: { '001 - Alpha': [sessionRow('s1', '2026-12-09T10:00:00Z')], '002 - Beta': [sessionRow('s1', '2026-12-08T10:00:00Z')] },
+  }));
+  assert.equal(byId(r, 's1').item, '002 - Beta');
+});
+
+test('S4.c a cwdItems key matches ignoring case and slash style', async (t) => {
+  const r = await week(fixture(t, {
+    files: { 'p/s1.jsonl': [cwdLine('d:\\projects\\DEMO\\tools'), asst('m1', MID)] },
+    weekly: { utcOffset: '-05:00', weekStartDay: 1, weekStartHour: 15, cwdItems: { 'D:/Projects/Demo': '000 - Demo' } },
+  }));
+  assert.equal(byId(r, 's1').item, '000 - Demo');
+  assert.equal(byId(r, 's1').attribution, 'cwd');
+});
+
+test('S4.g a cwdItems key matches only on a path boundary', async (t) => {
+  const r = await week(fixture(t, {
+    files: {
+      'p/s1.jsonl': [cwdLine('d:\\projects\\demo\\sub'), asst('m1', MID)],
+      'p/s2.jsonl': [cwdLine('D:/Projects/Demo2'), asst('m2', MID)],
+      'p/s3.jsonl': [cwdLine('D:/Projects/Demo'), asst('m3', MID)],
+    },
+    weekly: { utcOffset: '-05:00', weekStartDay: 1, weekStartHour: 15, cwdItems: { 'D:/Projects/Demo': '000 - Demo' } },
+  }));
+  assert.equal(byId(r, 's1').item, '000 - Demo');
+  assert.equal(byId(r, 's2').item, 'unassigned');
+  assert.equal(byId(r, 's3').item, '000 - Demo');
+});
+
+test('S4.d an NNN segment names an item only when its folder exists', async (t) => {
+  const r = await week(fixture(t, {
+    files: {
+      'p/s1.jsonl': [cwdLine('D:\\Workspace\\items\\002 - Beta\\notes'), asst('m1', MID)],
+      'p/s2.jsonl': [cwdLine('D:/Workspace/999 - Ghost/x'), asst('m2', MID)],
+      'p/s3.jsonl': [cwdLine('D:/Workspace/999 - Ghost/x'), custom('working on 001'), asst('m3', MID)],
+    },
+    items: { '001 - Alpha': [], '002 - Beta': [] },
+  }));
+  assert.equal(byId(r, 's1').item, '002 - Beta');
+  assert.equal(byId(r, 's1').attribution, 'cwd');
+  assert.equal(byId(r, 's2').item, 'unassigned');
+  assert.equal(byId(r, 's2').attribution, 'unassigned');
+  assert.equal(byId(r, 's3').item, '001 - Alpha');
+  assert.equal(byId(r, 's3').attribution, 'title');
+});
+
+test('S4.e one item number in the title names the item, two leave it unassigned', async (t) => {
+  const r = await week(fixture(t, {
+    files: {
+      'p/s1.jsonl': [ai('Fix the rater for 002'), asst('m1', MID)],
+      'p/s2.jsonl': [custom('Compare 001 with 002'), asst('m2', MID)],
+      'p/s3.jsonl': [custom('Version 1234 notes'), asst('m3', MID)],
+    },
+    items: { '001 - Alpha': [], '002 - Beta': [] },
+  }));
+  assert.equal(byId(r, 's1').item, '002 - Beta');
+  assert.equal(byId(r, 's2').item, 'unassigned');
+  assert.equal(byId(r, 's3').item, 'unassigned');
+});
+
+test('S4.f items add up to the totals', async (t) => {
+  const r = await week(fixture(t, {
+    files: {
+      'p/s1.jsonl': [asst('m1', MID, { input: 5 })],
+      'p/s2.jsonl': [custom('about 002'), asst('m2', MID, { input: 7 }), asst('m3', MID, { input: 11 })],
+      'p/s3.jsonl': [asst('m4', MID, { input: 13 })],
+    },
+    items: { '001 - Alpha': [sessionRow('s1', MID)], '002 - Beta': [] },
+  }));
+  assert.deepEqual(Object.keys(r.byItem).sort(), ['001 - Alpha', '002 - Beta', 'unassigned']);
+  assert.equal(sum(r.byItem, (g) => g.tokens.total), r.totals.tokens.total);
+  assert.equal(sum(r.byItem, (g) => g.responses), r.totals.responses);
+  assert.equal(sum(r.byItem, (g) => g.sessions), r.sessions.length);
+  assert.equal(r.byItem['002 - Beta'].responses, 2);
+});
