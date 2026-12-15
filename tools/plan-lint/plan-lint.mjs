@@ -71,9 +71,9 @@ function tablesIn(s, from, to) {
 }
 
 const blank = (c) => /^(-|—|tbd)?$/i.test(plain(c ?? ''));
-// A sentence ends after . or ; plus a space, and at a table cell separator; a clause also ends at a comma or and/but/while/whereas.
+// A sentence ends after . or ; plus a space, and at a table cell separator; a clause also ends at a comma or semicolon or at and/but/while/whereas/though/although/yet.
 const SENT = /(?<=[.;])\s+|\s*\|\s*/g;
-const CLAUSE = /\s*,\s*|\s+(?:and|but|while|whereas)\s+/gi;
+const CLAUSE = /\s*[,;]\s*|\s+(?:and|but|while|whereas|though|although|yet)\s+/gi;
 
 // Non-blank pieces of `text` between the matches of `re`: [{ text, off }].
 function split(text, re) {
@@ -233,8 +233,16 @@ const run = (cwd, args, input) => {
 };
 
 const SHA = /(?<![0-9a-zA-Z_-])(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}(?![0-9a-zA-Z_-])/g;
-const LAST = /\blast(?:\s+local)?\s+commit\b|\bHEAD(?:\s+(?:is|at|now))+\b/i;
+const LAST = /\blast(?:\s+local)?\s+commit\b|\bHEAD(?:\s+(?:is|at|now))+\b/gi;
 const NEG_PUSH = /(?:\bnot|\bnever|n['’]t)(?:\s+(?:yet|been|be))*\s+pushed\b|\bunpushed\b/i;
+const NEG_PUSH_ALL = new RegExp(NEG_PUSH, 'gi');
+
+// 'pushed' or 'not-pushed' when the text holds only that polarity of push wording, 'mixed' when both, else ''.
+function pushWording(text) {
+  const neg = NEG_PUSH.test(text);
+  const pos = /\bpushed\b/i.test(text.replace(NEG_PUSH_ALL, ' '));
+  return neg && pos ? 'mixed' : neg ? 'not-pushed' : pos ? 'pushed' : '';
+}
 
 // Claims named by the text before judging them: { line, kind, value, sentence }. Push status and the last-commit phrase are
 // read per clause; PR and version state per sentence; sentences wrap across lines inside a paragraph.
@@ -245,18 +253,21 @@ function extract(text, kind) {
     for (const b of blocks(s, from, to)) {
       for (const sent of split(b.text, SENT)) {
         const add = (k, value, off) => out.push({ line: lineAt(b, off), kind: k, value, sentence: sent.text });
-        for (const cl of split(sent.text, CLAUSE)) {
-          for (const m of cl.text.matchAll(SHA)) {
-            const off = sent.off + cl.off + m.index;
-            if (shaOnly) { add('sha', m[0], off); continue; }
-            const kinds = [];
-            if (LAST.test(cl.text.slice(0, m.index))) kinds.push('last-commit');
-            if (NEG_PUSH.test(cl.text)) kinds.push('not-pushed');
-            else if (/\bpushed\b/i.test(cl.text)) kinds.push('pushed');
-            for (const k of kinds.length ? kinds : ['sha']) add(k, m[0], off);
-          }
+        const shas = [...sent.text.matchAll(SHA)];
+        if (shaOnly) {
+          for (const m of shas) add('sha', m[0], sent.off + m.index);
+          continue;
         }
-        if (shaOnly) continue;
+        // The last-commit claim is the first sha after each phrase; push wording applies sentence-wide unless both polarities occur.
+        const last = new Set([...sent.text.matchAll(LAST)].map((p) => shas.find((m) => m.index >= p.index + p[0].length)?.index));
+        const wording = pushWording(sent.text);
+        const clauses = wording === 'mixed' ? split(sent.text, CLAUSE) : [];
+        for (const m of shas) {
+          const own = clauses.find((cl) => m.index >= cl.off && m.index < cl.off + cl.text.length);
+          const push = own ? pushWording(own.text) : wording;
+          const kinds = [last.has(m.index) && 'last-commit', (push === 'pushed' || push === 'not-pushed') && push].filter(Boolean);
+          for (const k of kinds.length ? kinds : ['sha']) add(k, m[0], sent.off + m.index);
+        }
         const seen = new Set();
         for (const m of sent.text.matchAll(/\bPR\s*#(\d+)\b|\/pull\/(\d+)\b|[\w.-]+\/[\w.-]+#(\d+)\b/gi)) {
           const n = m[1] ?? m[2] ?? m[3];

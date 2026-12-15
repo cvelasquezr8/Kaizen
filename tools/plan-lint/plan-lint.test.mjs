@@ -423,7 +423,7 @@ test('F3: a sha takes the push status of its own clause', () => {
   const b = commit(repo, 'second');
   const kv = (s) => checkClaims(s, 'notes', [repo]).map((c) => [c.kind, c.verdict]);
   assert.deepEqual(kv(`${a} was pushed and ${b} is not pushed.`), [['pushed', 'holds'], ['not-pushed', 'holds']]);
-  assert.deepEqual(kv(`${a} landed, ${b} is not pushed.`), [['sha', 'holds'], ['not-pushed', 'holds']]);
+  assert.deepEqual(kv(`${a} landed, ${b} is not pushed.`), [['not-pushed', 'stale'], ['not-pushed', 'holds']]);
   assert.deepEqual(kv(`${b} is not pushed but ${a} was pushed.`), [['not-pushed', 'holds'], ['pushed', 'holds']]);
 });
 
@@ -474,4 +474,27 @@ test('F9: a Task table heading makes the file a plan', () => {
   const r = cli([f]);
   assert.equal(r.status, 1, r.stdout);
   assert.ok(r.lines.some((l) => l.startsWith(`${f}: FAIL (plan; 1 findings;`)), r.stdout);
+});
+
+test('push status: one polarity in a sentence applies to every sha; both polarities split by clause', () => {
+  const repo = makeRepo();
+  commit(repo, 'old');
+  const mid = commit(repo, 'mid');
+  track(repo, 'HEAD');
+  const head = commit(repo, 'head');
+  const kv = (s) => checkClaims(s, 'notes', [repo]).map((c) => [c.kind, c.verdict]);
+  assert.deepEqual(kv(`Both ${head} and ${mid} were pushed.`), [['pushed', 'stale'], ['pushed', 'holds']]);
+  assert.deepEqual(kv(`Pushed commits: ${mid}, ${head}.`), [['pushed', 'holds'], ['pushed', 'stale']]);
+  assert.deepEqual(kv(`${mid} was pushed though ${head} is not pushed.`), [['pushed', 'holds'], ['not-pushed', 'holds']]);
+  assert.deepEqual(kv(`${mid} was pushed and ${head} is not pushed.`), [['pushed', 'holds'], ['not-pushed', 'holds']]);
+  assert.deepEqual(kv(`${mid} was pushed, but ${head} is not pushed.`), [['pushed', 'holds'], ['not-pushed', 'holds']]);
+});
+
+test('last commit: the first sha after the phrase in the sentence is the claim, commas between are fine', () => {
+  const repo = makeRepo();
+  const old = commit(repo, 'old');
+  commit(repo, 'head');
+  const kv = (s) => checkClaims(s, 'notes', [repo]).map((c) => [c.kind, c.verdict]);
+  assert.deepEqual(kv(`The last commit, ${old}, is here.`), [['last-commit', 'stale']]);
+  assert.deepEqual(kv(`HEAD now at ${old}.`), [['last-commit', 'stale']]);
 });
