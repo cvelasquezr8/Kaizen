@@ -7,6 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { cells, plain, findColumns } from '../../hooks/lib/board-rows.mjs';
 
+const TASKS = /^##\s+(?:Tasks|Task table)\b/i;
 const USAGE = 'usage: node tools/plan-lint/plan-lint.mjs <file>... [--repo <dir>]...';
 
 // ---- text scanning ------------------------------------------------------------------------------------------------
@@ -28,7 +29,7 @@ function fenceMask(lines) {
 
 // Lines, a fence mask, the lines with inline code removed (fenced lines become empty) and the index of `## Log`.
 function scan(text) {
-  const lines = text.replace(/^﻿/, '').split(/\r?\n/);
+  const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/);
   const fenced = fenceMask(lines);
   const vis = lines.map((l, i) => (fenced[i] ? '' : l.replace(/(`+).+?\1/g, '')));
   let log = lines.findIndex((l, i) => !fenced[i] && /^##\s+Log\b/i.test(l));
@@ -70,8 +71,51 @@ function tablesIn(s, from, to) {
 }
 
 const blank = (c) => /^(-|—|tbd)?$/i.test(plain(c ?? ''));
-// A sentence ends after . or ; plus a space, and at a table cell separator.
-const sentences = (line) => line.split(/(?<=[.;])\s+|\s*\|\s*/).filter((x) => x.trim());
+// A sentence ends after . or ; plus a space, and at a table cell separator; a clause also ends at a comma or and/but/while/whereas.
+const SENT = /(?<=[.;])\s+|\s*\|\s*/g;
+const CLAUSE = /\s*,\s*|\s+(?:and|but|while|whereas)\s+/gi;
+
+// Non-blank pieces of `text` between the matches of `re`: [{ text, off }].
+function split(text, re) {
+  const out = [];
+  let from = 0;
+  const piece = (a, b) => { if (text.slice(a, b).trim()) out.push({ text: text.slice(a, b), off: a }); };
+  for (const m of text.matchAll(re)) { piece(from, m.index); from = m.index + m[0].length; }
+  piece(from, text.length);
+  return out;
+}
+
+// Paragraphs of [from, to): consecutive lines joined with a space, so a sentence can wrap. A blank line, a fence, a heading,
+// a table row or a list item ends or starts a block. { text, segs: [{ off, line }], table }.
+function blocks(s, from, to) {
+  const out = [];
+  let cur = null;
+  const flush = () => { if (cur) out.push(cur); cur = null; };
+  for (let i = from; i < to; i++) {
+    const raw = s.lines[i];
+    if (s.fenced[i] || !raw.trim()) { flush(); continue; }
+    const table = /^\s*\|/.test(raw);
+    const own = table || /^#{1,6}\s/.test(raw);
+    if (own || !cur || /^\s*(?:[-*+]|\d+[.)])\s/.test(raw)) { flush(); cur = { text: '', segs: [], table }; }
+    if (cur.text) cur.text += ' ';
+    cur.segs.push({ off: cur.text.length, line: i + 1 });
+    cur.text += s.vis[i].trim();
+    if (own) flush();
+  }
+  flush();
+  return out;
+}
+
+// 1-based line holding offset `off` of a block (binary search over the line starts).
+function lineAt(b, off) {
+  let lo = 0;
+  let hi = b.segs.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (b.segs[mid].off <= off) lo = mid; else hi = mid - 1;
+  }
+  return b.segs[lo].line;
+}
 
 // ---- plan ---------------------------------------------------------------------------------------------------------
 
@@ -80,7 +124,7 @@ function specsIn(str) {
   const set = new Set();
   const rest = str.replace(/\bS(\d+)\s*(?:-|–|—|\.\.)\s*S(\d+)\b/g, (_, a, b) => {
     // shortcut: a range wider than 500 is ignored, raise the cap when a plan really has that many specs
-    if (Number(b) - Number(a) <= 500) for (let n = Number(a); n <= Number(b); n++) set.add(`S${n}`);
+    if (Number.isSafeInteger(Number(a)) && Number.isSafeInteger(Number(b)) && Number(b) - Number(a) <= 500) for (let n = Number(a); n <= Number(b); n++) set.add(`S${n}`);
     return ' ';
   });
   for (const m of rest.matchAll(/\bS(\d+)\b/g)) set.add(`S${m[1]}`);
@@ -88,14 +132,14 @@ function specsIn(str) {
   return [...set];
 }
 
-// Task table of a plan: the first table under `## Tasks`. { rows, section, table }.
+// Task table of a plan: the first table under `## Tasks` or `## Task table`. { rows, section, table }.
 export function parsePlan(text) {
   const s = scan(text);
   return planOf(s);
 }
 
 function planOf(s) {
-  const sec = section(s, /^##\s+Tasks\b/i);
+  const sec = section(s, TASKS);
   if (!sec) return { rows: [], section: false, table: false };
   const t = tablesIn(s, sec.from, sec.to)[0];
   if (!t) return { rows: [], section: true, table: false };
@@ -104,7 +148,6 @@ function planOf(s) {
   const rows = t.rows.map((r) => {
     const get = (i) => (i >= 0 ? (r.cells[i] ?? '') : '');
     const raw = s.lines[r.line - 1];
-    const riskText = get(risk) || raw.match(/\brisk\s+(normal|high)\b/i)?.[1] || '';
     return {
       line: r.line,
       id: get(id),
@@ -112,7 +155,7 @@ function planOf(s) {
       validator: get(validator),
       expected: get(expected),
       specs: specsIn(spec >= 0 ? get(spec) : raw),
-      risk: plain(riskText).toLowerCase().match(/^(normal|high)/)?.[1] ?? '',
+      risk: (plain(get(risk)).toLowerCase().match(/^(normal|high)/) ?? raw.toLowerCase().match(/\brisk\s+(normal|high)\b/))?.[1] ?? '',
       dropped: /^dropped/i.test(plain(get(state))),
       hasValidator: validator >= 0,
       hasExpected: expected >= 0 && !blank(get(expected)) || /Expected:/i.test(raw),
@@ -142,18 +185,21 @@ function lintPlan(s) {
       if (m && !covered.has('all') && !covered.has(m[1])) add(i + 1, 'spec-without-task', `${m[1]} has no task`);
     }
   }
-  for (let i = 0; i < s.log; i++) {
-    for (const sentence of sentences(s.vis[i])) {
-      const open = /needs clarification/i.test(sentence) || (/\bGAP\b/.test(sentence) && !/non-blocking|closed|resolved|follow-up/i.test(sentence));
-      if (open) add(i + 1, 'open-gap', sentence.trim().slice(0, 80));
+  const registers = tablesIn(s, 0, s.log).filter((t) => ['id', 'blocks', 'state'].every((n) => t.names.includes(n)));
+  const registerLines = new Set(registers.flatMap((t) => t.rows.map((r) => r.line)));
+  for (const b of blocks(s, 0, s.log)) {
+    const reg = b.table && registerLines.has(b.segs[0].line);
+    for (const sent of split(b.text, SENT)) {
+      const need = /needs clarification/i.test(sent.text);
+      const gap = !reg && /\bGAP\b/.test(sent.text) && !/non-blocking|closed|resolved|follow-up/i.test(sent.text);
+      if (need || gap) add(lineAt(b, sent.off + sent.text.search(need ? /needs clarification/i : /\bGAP\b/)), 'open-gap', sent.text.trim().slice(0, 80));
     }
   }
-  for (const t of tablesIn(s, 0, s.log)) {
-    const [id, blocks, state] = ['id', 'blocks', 'state'].map((n) => t.names.indexOf(n));
-    if (id < 0 || blocks < 0 || state < 0) continue;
+  for (const t of registers) {
+    const [id, blocksAt, state] = ['id', 'blocks', 'state'].map((n) => t.names.indexOf(n));
     for (const r of t.rows) {
-      if (/^open/i.test(plain(r.cells[state] ?? '')) && plain(r.cells[blocks] ?? '').toLowerCase() !== 'none') {
-        add(r.line, 'open-gap', `gap ${plain(r.cells[id] ?? '')} is open and blocks ${plain(r.cells[blocks] ?? '') || 'a task'}`);
+      if (/^open/i.test(plain(r.cells[state] ?? '')) && plain(r.cells[blocksAt] ?? '').toLowerCase() !== 'none') {
+        add(r.line, 'open-gap', `gap ${plain(r.cells[id] ?? '')} is open and blocks ${plain(r.cells[blocksAt] ?? '') || 'a task'}`);
       }
     }
   }
@@ -187,33 +233,42 @@ const run = (cwd, args, input) => {
 };
 
 const SHA = /(?<![0-9a-zA-Z_-])(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}(?![0-9a-zA-Z_-])/g;
-const LAST = /(?:last(?:\s+local)?\s+commit|HEAD(?:\s+(?:is|at))+)\W*$/i;
-const NEG_PUSH = /\bnot\s+(?:yet\s+)?pushed\b|\bunpushed\b|\bnever\s+pushed\b/i;
+const LAST = /\blast(?:\s+local)?\s+commit\b|\bHEAD(?:\s+(?:is|at|now))+\b/i;
+const NEG_PUSH = /(?:\bnot|\bnever|n['’]t)(?:\s+(?:yet|been|be))*\s+pushed\b|\bunpushed\b/i;
 
-// Claims named by the text before judging them: { line, kind, value, sentence }.
+// Claims named by the text before judging them: { line, kind, value, sentence }. Push status and the last-commit phrase are
+// read per clause; PR and version state per sentence; sentences wrap across lines inside a paragraph.
 function extract(text, kind) {
   const s = scan(text);
   const out = [];
-  for (let i = 0; i < s.lines.length; i++) {
-    const shaOnly = kind === 'plan' && i >= s.log;
-    for (const sentence of sentences(s.vis[i])) {
-      const add = (k, value) => out.push({ line: i + 1, kind: k, value, sentence });
-      for (const m of sentence.matchAll(SHA)) {
-        if (shaOnly) { add('sha', m[0]); continue; }
-        const kinds = [];
-        if (LAST.test(sentence.slice(0, m.index))) kinds.push('last-commit');
-        if (NEG_PUSH.test(sentence)) kinds.push('not-pushed');
-        else if (/\bpushed\b/i.test(sentence)) kinds.push('pushed');
-        for (const k of kinds.length ? kinds : ['sha']) add(k, m[0]);
-      }
-      if (shaOnly) continue;
-      const prs = new Set([...sentence.matchAll(/\bPR\s*#(\d+)\b|\/pull\/(\d+)\b|[\w.-]+\/[\w.-]+#(\d+)\b/gi)].map((m) => m[1] ?? m[2] ?? m[3]));
-      for (const n of prs) add('pr', n);
-      for (const m of sentence.matchAll(/(?<![\w.])(v)?(\d+\.\d+\.\d+)(?!\w|\.\d)/g)) {
-        if (m[1] || /\bversion\b/i.test(sentence)) add('version', m[2]);
+  const read = (from, to, shaOnly) => {
+    for (const b of blocks(s, from, to)) {
+      for (const sent of split(b.text, SENT)) {
+        const add = (k, value, off) => out.push({ line: lineAt(b, off), kind: k, value, sentence: sent.text });
+        for (const cl of split(sent.text, CLAUSE)) {
+          for (const m of cl.text.matchAll(SHA)) {
+            const off = sent.off + cl.off + m.index;
+            if (shaOnly) { add('sha', m[0], off); continue; }
+            const kinds = [];
+            if (LAST.test(cl.text.slice(0, m.index))) kinds.push('last-commit');
+            if (NEG_PUSH.test(cl.text)) kinds.push('not-pushed');
+            else if (/\bpushed\b/i.test(cl.text)) kinds.push('pushed');
+            for (const k of kinds.length ? kinds : ['sha']) add(k, m[0], off);
+          }
+        }
+        if (shaOnly) continue;
+        const seen = new Set();
+        for (const m of sent.text.matchAll(/\bPR\s*#(\d+)\b|\/pull\/(\d+)\b|[\w.-]+\/[\w.-]+#(\d+)\b/gi)) {
+          const n = m[1] ?? m[2] ?? m[3];
+          if (!seen.has(n)) { seen.add(n); add('pr', n, sent.off + m.index); }
+        }
+        for (const m of sent.text.matchAll(/(?<![\w.])(v)?(\d+\.\d+\.\d+)(?!\w|\.\d)/g)) {
+          if (m[1] || /\bversion\b/i.test(sent.text)) add('version', m[2], sent.off + m.index);
+        }
       }
     }
-  }
+  };
+  if (kind === 'plan') { read(0, s.log, false); read(s.log, s.lines.length, true); } else read(0, s.lines.length, false);
   return out;
 }
 
@@ -289,7 +344,7 @@ function judge(c, hit, open) {
 
 function kindOf(text) {
   const s = scan(text);
-  if (section(s, /^##\s+Tasks\b/i)) return 'plan';
+  if (section(s, TASKS)) return 'plan';
   return findColumns(text) ? 'board' : 'notes';
 }
 
@@ -315,7 +370,7 @@ function report(file, explicit, out) {
     ...findings.map((f) => [f.line, `${file}:${f.line}: ${f.rule}: ${f.message}`]),
     ...stale.map((c) => [c.line, `${file}:${c.line}: stale: ${c.claim}: ${c.why}`]),
   ].sort((a, b) => a[0] - b[0]);
-  out.push(...lines.map((l) => l[1]));
+  for (const l of lines) out.push(l[1]);
   if (status === 'COULD NOT CHECK') out.push(`${file}: could not check: ${why}`);
   out.push(`${file}: ${status} (${kind}; ${findings.length} findings; claims ${count('holds')} holds, ${stale.length} stale, ${count('unverifiable')} unverifiable)`);
   return status;

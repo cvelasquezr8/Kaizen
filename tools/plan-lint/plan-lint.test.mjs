@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parsePlan, lintText, checkClaims, main } from './plan-lint.mjs';
 
 const script = fileURLToPath(new URL('./plan-lint.mjs', import.meta.url));
@@ -393,4 +393,85 @@ test('claim sentences do not span table cells', () => {
   assert.deepEqual(checkClaims(split, 'notes', [repo]).map((c) => [c.kind, c.verdict]), [['sha', 'holds']]);
   const one = `| T1 | done | x | ${a} is not pushed | d |`;
   assert.deepEqual(checkClaims(one, 'notes', [repo]).map((c) => [c.kind, c.verdict]), [['not-pushed', 'stale']]);
+});
+
+// A remote-tracking branch pointing at `sha`, without any push.
+const track = (dir, sha) => git(dir, 'update-ref', 'refs/remotes/origin/main', fullSha(dir, sha));
+
+test('F1: a Risk cell that is not normal or high falls back to the risk flag in the row', () => {
+  const head = '| Task | Spec | Risk | Validator | Expected | Detail |\n| --- | --- | --- | --- | --- | --- |\n';
+  assert.deepEqual(found(plan({ head, rows: ['| T1 a | S1 | - | `cmd` | ok | worker; risk normal |'] })), []);
+  assert.deepEqual(found(plan({ head, rows: ['| T1 a | S1 | - | `cmd` | ok | worker |'] })), [['no-risk', 10]]);
+});
+
+test('F2: a sentence continues across soft-wrapped lines; a list item starts a new block', () => {
+  const repo = makeRepo();
+  const a = commit(repo, 'first');
+  commit(repo, 'second');
+  const v = checkClaims(`The last local commit\n${a}.`, 'notes', [repo]);
+  assert.deepEqual(v.map((c) => [c.line, c.kind, c.verdict]), [[2, 'last-commit', 'stale']]);
+  const gaps = (s) => found(plan({ after: s })).filter((x) => x[0] === 'open-gap');
+  assert.deepEqual(gaps('Note GAP in contract\nwas resolved.\n'), []);
+  assert.deepEqual(gaps('Intro line\nNote GAP in contract\nwas raised.\n'), [['open-gap', 13]]);
+  assert.deepEqual(gaps('- GAP G1 open\n- all closed\n'), [['open-gap', 12]]);
+});
+
+test('F3: a sha takes the push status of its own clause', () => {
+  const repo = makeRepo();
+  const a = commit(repo, 'first');
+  track(repo, 'HEAD');
+  const b = commit(repo, 'second');
+  const kv = (s) => checkClaims(s, 'notes', [repo]).map((c) => [c.kind, c.verdict]);
+  assert.deepEqual(kv(`${a} was pushed and ${b} is not pushed.`), [['pushed', 'holds'], ['not-pushed', 'holds']]);
+  assert.deepEqual(kv(`${a} landed, ${b} is not pushed.`), [['sha', 'holds'], ['not-pushed', 'holds']]);
+  assert.deepEqual(kv(`${b} is not pushed but ${a} was pushed.`), [['not-pushed', 'holds'], ['pushed', 'holds']]);
+});
+
+test('F4: gap-register rows are judged only by the register rule', () => {
+  const reg = '| ID | Question | Blocks | State |\n| --- | --- | --- | --- |\n| GAP-1 | Contract question | none | closed |\n| GAP-2 | q | T1 | open |\n';
+  assert.deepEqual(found(plan({ after: reg })), [['open-gap', 15]]);
+  assert.deepEqual(found(plan({ after: reg.replace('| T1 | open |', '| none | open |') })), []);
+});
+
+test('F5: a plan with 130000 open gaps does not overflow the stack', () => {
+  const text = plan({ after: '- NEEDS CLARIFICATION\n'.repeat(130000) });
+  const f = file(text);
+  const r = spawnSync(process.execPath, [script, f], { encoding: 'utf8', maxBuffer: 1 << 29 });
+  assert.equal(r.status, 1, r.stderr.slice(0, 300));
+  assert.equal(r.stdout.trimEnd().split(/\r?\n/).at(-1), 'plan-lint: FAIL');
+});
+
+test('F6: a spec range with an endpoint that is not a safe integer is ignored promptly', () => {
+  const code = `import { parsePlan } from ${JSON.stringify(pathToFileURL(script).href)}; const t = process.argv[1]; console.log(JSON.stringify(parsePlan(t).rows[0].specs));`;
+  const text = plan({ rows: [row({ detail: 'S1, S9007199254740992-S9007199254740992; risk normal' })] });
+  const r = spawnSync(process.execPath, ['--input-type=module', '-e', code, text], { encoding: 'utf8', timeout: 10000 });
+  assert.equal(r.status, 0, String(r.error || r.stderr));
+  assert.deepEqual(JSON.parse(r.stdout), ['S1']);
+});
+
+test('F7: the last-commit phrase may sit earlier in the clause than the sha', () => {
+  const repo = makeRepo();
+  const a = commit(repo, 'first');
+  commit(repo, 'second');
+  for (const s of [`The last commit is ${a} now.`, `HEAD is now at ${a}.`, `The HEAD is at commit ${a}.`]) {
+    assert.deepEqual(checkClaims(s, 'notes', [repo]).map((c) => [c.kind, c.verdict]), [['last-commit', 'stale']], s);
+  }
+});
+
+test('F8: every negated push wording is a not-pushed claim', () => {
+  const repo = makeRepo();
+  const a = commit(repo, 'first');
+  track(repo, 'HEAD');
+  for (const w of ["hasn't been pushed", 'has not been pushed', "wasn't pushed", 'not yet pushed', 'never pushed', 'unpushed', 'not pushed']) {
+    assert.deepEqual(checkClaims(`Commit ${a} ${w}.`, 'notes', [repo]).map((c) => [c.kind, c.verdict]), [['not-pushed', 'stale']], w);
+  }
+});
+
+test('F9: a Task table heading makes the file a plan', () => {
+  const text = plan({ rows: [row({ validator: '' })] }).replace('## Tasks', '## Task table');
+  assert.deepEqual(found(text), [['no-validator', 10]]);
+  const f = file(text);
+  const r = cli([f]);
+  assert.equal(r.status, 1, r.stdout);
+  assert.ok(r.lines.some((l) => l.startsWith(`${f}: FAIL (plan; 1 findings;`)), r.stdout);
 });
