@@ -243,3 +243,13 @@ test('a transcript that cannot be read fails open: exit 0 with one stderr line',
   assert.equal(r.stdout, '');
   assert.match(r.stderr, /^watchdog-auto-start: cannot scan .* for pending background commands: .+\r?\n$/);
 });
+
+test('an agent stopped by a confirmed TaskStop in the parent transcript exits 0 silently', (t) => {
+  const s = session(t, { finished: false, stale: true });
+  const stopped = [
+    toolUse('TaskStop', { task_id: 'a9' }),
+    { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'u1', content: JSON.stringify({ message: 'Successfully stopped task: a9 (desc)', task_id: 'a9', task_type: 'local_agent' }) }] } },
+  ];
+  fs.writeFileSync(path.join(s.dir, 's1.jsonl'), stopped.map((l) => JSON.stringify(l) + '\n').join(''));
+  assertSilent(runFinished(s));
+});
