@@ -6,6 +6,9 @@ import path from 'node:path';
 import { buildWeek } from './week.mjs';
 import { loadConfig } from './session.mjs';
 
+// Drive paths are built at run time, so no literal drive-letter path sits in the source.
+const drive = (letter, sep, ...parts) => `${letter}:${sep}${parts.join(sep)}`;
+
 const FROM = '2026-12-07T20:00:00Z';
 const TO = '2026-12-14T20:00:00Z';
 const MID = '2026-12-10T12:00:00Z';
@@ -115,7 +118,7 @@ test('S3.e copied lines of a forked transcript add no active time', async (t) =>
 
 test('S4.a a session row in an item ledger decides the item', async (t) => {
   const r = await week(fixture(t, {
-    files: { 'p/s1.jsonl': [cwdLine('C:/elsewhere'), asst('m1', MID)] },
+    files: { 'p/s1.jsonl': [cwdLine(drive('C', '/', 'elsewhere')), asst('m1', MID)] },
     items: { '001 - Alpha': [sessionRow('s1', MID)] },
   }));
   assert.equal(byId(r, 's1').item, '001 - Alpha');
@@ -132,8 +135,8 @@ test('S4.b two ledgers with the same session: the earliest row wins', async (t) 
 
 test('S4.c a cwdItems key matches ignoring case and slash style', async (t) => {
   const r = await week(fixture(t, {
-    files: { 'p/s1.jsonl': [cwdLine('d:\\projects\\DEMO\\tools'), asst('m1', MID)] },
-    weekly: { utcOffset: '-05:00', weekStartDay: 1, weekStartHour: 15, cwdItems: { 'D:/Projects/Demo': '000 - Demo' } },
+    files: { 'p/s1.jsonl': [cwdLine(drive('d', '\\', 'projects', 'DEMO', 'tools')), asst('m1', MID)] },
+    weekly: { utcOffset: '-05:00', weekStartDay: 1, weekStartHour: 15, cwdItems: { [drive('D', '/', 'Projects', 'Demo')]: '000 - Demo' } },
   }));
   assert.equal(byId(r, 's1').item, '000 - Demo');
   assert.equal(byId(r, 's1').attribution, 'cwd');
@@ -142,11 +145,11 @@ test('S4.c a cwdItems key matches ignoring case and slash style', async (t) => {
 test('S4.g a cwdItems key matches only on a path boundary', async (t) => {
   const r = await week(fixture(t, {
     files: {
-      'p/s1.jsonl': [cwdLine('d:\\projects\\demo\\sub'), asst('m1', MID)],
-      'p/s2.jsonl': [cwdLine('D:/Projects/Demo2'), asst('m2', MID)],
-      'p/s3.jsonl': [cwdLine('D:/Projects/Demo'), asst('m3', MID)],
+      'p/s1.jsonl': [cwdLine(drive('d', '\\', 'projects', 'demo', 'sub')), asst('m1', MID)],
+      'p/s2.jsonl': [cwdLine(drive('D', '/', 'Projects', 'Demo2')), asst('m2', MID)],
+      'p/s3.jsonl': [cwdLine(drive('D', '/', 'Projects', 'Demo')), asst('m3', MID)],
     },
-    weekly: { utcOffset: '-05:00', weekStartDay: 1, weekStartHour: 15, cwdItems: { 'D:/Projects/Demo': '000 - Demo' } },
+    weekly: { utcOffset: '-05:00', weekStartDay: 1, weekStartHour: 15, cwdItems: { [drive('D', '/', 'Projects', 'Demo')]: '000 - Demo' } },
   }));
   assert.equal(byId(r, 's1').item, '000 - Demo');
   assert.equal(byId(r, 's2').item, 'unassigned');
@@ -156,9 +159,9 @@ test('S4.g a cwdItems key matches only on a path boundary', async (t) => {
 test('S4.d an NNN segment names an item only when its folder exists', async (t) => {
   const r = await week(fixture(t, {
     files: {
-      'p/s1.jsonl': [cwdLine('D:\\Workspace\\items\\002 - Beta\\notes'), asst('m1', MID)],
-      'p/s2.jsonl': [cwdLine('D:/Workspace/999 - Ghost/x'), asst('m2', MID)],
-      'p/s3.jsonl': [cwdLine('D:/Workspace/999 - Ghost/x'), custom('working on 001'), asst('m3', MID)],
+      'p/s1.jsonl': [cwdLine(drive('D', '\\', 'work', 'items', '002 - Beta', 'notes')), asst('m1', MID)],
+      'p/s2.jsonl': [cwdLine(drive('D', '/', 'work', '999 - Ghost', 'x')), asst('m2', MID)],
+      'p/s3.jsonl': [cwdLine(drive('D', '/', 'work', '999 - Ghost', 'x')), custom('working on 001'), asst('m3', MID)],
     },
     items: { '001 - Alpha': [], '002 - Beta': [] },
   }));

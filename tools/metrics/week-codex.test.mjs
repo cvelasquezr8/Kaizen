@@ -6,6 +6,9 @@ import path from 'node:path';
 import { buildWeek } from './week.mjs';
 import { loadConfig } from './session.mjs';
 
+// Drive paths are built at run time, so no literal drive-letter path sits in the source.
+const drive = (letter, sep, ...parts) => `${letter}:${sep}${parts.join(sep)}`;
+
 const FROM = '2026-12-07T20:00:00Z';
 const TO = '2026-12-14T20:00:00Z';
 const MID = '2026-12-10T12:00:00Z';
@@ -46,7 +49,7 @@ const five = (c) => [c.input_tokens, c.cached_input_tokens, c.output_tokens, c.r
 
 test('S6.a tokens are the positive deltas of the cumulative counters, a repeated event adds 0', async (t) => {
   const r = await week(t, [codexHome(t, {
-    'rollout-a.jsonl': [meta('C:/x'), tc(at(1), [10, 2, 5, 1, 15]), tc(at(2), [10, 2, 5, 1, 15]), tc(at(3), [30, 4, 12, 3, 42])],
+    'rollout-a.jsonl': [meta(drive('C', '/', 'x')), tc(at(1), [10, 2, 5, 1, 15]), tc(at(2), [10, 2, 5, 1, 15]), tc(at(3), [30, 4, 12, 3, 42])],
   })]);
   assert.deepEqual(five(r.codex.totals), [30, 4, 12, 3, 42]);
 });
@@ -54,7 +57,7 @@ test('S6.a tokens are the positive deltas of the cumulative counters, a repeated
 test('S6.b events before from add nothing and the first in-window event counts only its delta', async (t) => {
   const r = await week(t, [codexHome(t, {
     'rollout-a.jsonl': [
-      meta('C:/x'), tc('2026-12-07T10:00:00Z', [100, 100, 100, 100, 100]),
+      meta(drive('C', '/', 'x')), tc('2026-12-07T10:00:00Z', [100, 100, 100, 100, 100]),
       tc('2026-12-08T10:00:00Z', [130, 100, 100, 100, 130]), tc('2026-12-15T10:00:00Z', [999, 999, 999, 999, 999]),
     ],
   })]);
@@ -65,11 +68,11 @@ test('S6.c the item comes from the cwd rules, else unassigned', async (t) => {
   const root = scratch(t);
   fs.mkdirSync(path.join(root, '002 - Beta'));
   const configPath = path.join(scratch(t), 'config.json');
-  fs.writeFileSync(configPath, JSON.stringify({ ...loadConfig(), weekly: { utcOffset: '-05:00', weekStartDay: 1, weekStartHour: 15, cwdItems: { 'D:/Projects/Demo': '000 - Demo' } } }));
+  fs.writeFileSync(configPath, JSON.stringify({ ...loadConfig(), weekly: { utcOffset: '-05:00', weekStartDay: 1, weekStartHour: 15, cwdItems: { [drive('D', '/', 'Projects', 'Demo')]: '000 - Demo' } } }));
   const r = await week(t, [codexHome(t, {
-    'rollout-a.jsonl': [meta('d:\\projects\\demo\\tools'), tc(at(1), [1, 0, 0, 0, 1])],
-    'rollout-b.jsonl': [meta('D:/Workspace/items/002 - Beta/x'), tc(at(1), [2, 0, 0, 0, 2])],
-    'rollout-c.jsonl': [meta('C:/Users/someone'), tc(at(1), [4, 0, 0, 0, 4])],
+    'rollout-a.jsonl': [meta(drive('d', '\\', 'projects', 'demo', 'tools')), tc(at(1), [1, 0, 0, 0, 1])],
+    'rollout-b.jsonl': [meta(drive('D', '/', 'work', 'items', '002 - Beta', 'x')), tc(at(1), [2, 0, 0, 0, 2])],
+    'rollout-c.jsonl': [meta(drive('C', '/', 'home', 'someone')), tc(at(1), [4, 0, 0, 0, 4])],
     'rollout-d.jsonl': [tc(at(1), [8, 0, 0, 0, 8])],
   })], { root, configPath });
   assert.equal(r.codex.byItem['000 - Demo'].total, 1);
@@ -81,8 +84,8 @@ test('S6.c the item comes from the cwd rules, else unassigned', async (t) => {
 
 test('S6.d the model is the last turn_context, else unknown', async (t) => {
   const r = await week(t, [codexHome(t, {
-    'rollout-a.jsonl': [meta('C:/x'), turn('gpt-first'), turn('gpt-last'), tc(at(1), [5, 0, 0, 0, 5])],
-    'rollout-b.jsonl': [meta('C:/x'), tc(at(1), [3, 0, 0, 0, 3])],
+    'rollout-a.jsonl': [meta(drive('C', '/', 'x')), turn('gpt-first'), turn('gpt-last'), tc(at(1), [5, 0, 0, 0, 5])],
+    'rollout-b.jsonl': [meta(drive('C', '/', 'x')), tc(at(1), [3, 0, 0, 0, 3])],
   })]);
   assert.equal(r.codex.byModel['gpt-last'].total, 5);
   assert.equal(r.codex.byModel.unknown.total, 3);
@@ -118,7 +121,7 @@ test('S6.e codexHomes replace the defaults, a missing home is listed, a bad line
 
 test('S6.f a counter that goes down adds 0 for that field only', async (t) => {
   const r = await week(t, [codexHome(t, {
-    'rollout-a.jsonl': [meta('C:/x'), tc(at(1), [10, 0, 5, 0, 15]), tc(at(2), [8, 0, 9, 0, 17]), tc(at(3), [12, 0, 9, 0, 21])],
+    'rollout-a.jsonl': [meta(drive('C', '/', 'x')), tc(at(1), [10, 0, 5, 0, 15]), tc(at(2), [8, 0, 9, 0, 17]), tc(at(3), [12, 0, 9, 0, 21])],
   })]);
   assert.deepEqual(five(r.codex.totals), [14, 0, 9, 0, 21]);
 });

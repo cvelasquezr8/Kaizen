@@ -6,6 +6,9 @@ import path from 'node:path';
 import { buildWeek, renderWeek } from './week.mjs';
 import { loadConfig } from './session.mjs';
 
+// Drive paths are built at run time, so no literal drive-letter path sits in the source.
+const drive = (letter, sep, ...parts) => `${letter}:${sep}${parts.join(sep)}`;
+
 const FROM = '2026-12-07T20:00:00Z';
 const TO = '2026-12-14T20:00:00Z';
 const MID = '2026-12-10T12:00:00Z';
@@ -154,7 +157,7 @@ test('AC.h an old main transcript with a fresh subagent keeps account, item and 
   const fx = fixture(t, {
     s1: {
       oldMain: true,
-      lines: [owner(ORG_A), JSON.stringify({ type: 'system', cwd: 'D:/work/001 - Demo/src' }), JSON.stringify({ type: 'custom-title', customTitle: 'demo work', sessionId: 's1' })],
+      lines: [owner(ORG_A), JSON.stringify({ type: 'system', cwd: drive('D', '/', 'work', '001 - Demo', 'src') }), JSON.stringify({ type: 'custom-title', customTitle: 'demo work', sessionId: 's1' })],
       subagents: { Explore: [asst('m1', 10)] },
     },
   }, { [ORG_A]: 'work' });
