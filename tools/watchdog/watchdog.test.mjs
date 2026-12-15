@@ -332,3 +332,16 @@ test('a missing or old heartbeat changes nothing: the stale transcript stalls at
   assert.equal((await watch(s.file, { stallSec: 1, everySec: 0.2 })).status, 'stalled');
   assert.ok(Date.now() - started < 1000);
 });
+
+test('resume: a SendMessage issued before the TaskStop result arrives cancels that stop', (t) => {
+  const s = fakeSession(t, { parent: [stopCall('a9'), resumeCall('a9'), stopResult('a9')] });
+  assert.equal(dog.stopReader(s.file, countingIo()).stopped(), false);
+  const r = run(s.file, '--stall', '1', '--every', '0.2');
+  assert.equal(r.status, 2);
+});
+
+test('reader: a malformed result item does not hide later events', (t) => {
+  const malformed = toolResult([{ type: 'text', text: { toString: null } }], 't2');
+  const s = fakeSession(t, { parent: [stopCall('a9', 't1'), stopResult('a9', 't1'), stopCall('a9', 't2'), malformed, resumeCall('a9')] });
+  assert.equal(dog.stopReader(s.file, countingIo()).stopped(), false);
+});

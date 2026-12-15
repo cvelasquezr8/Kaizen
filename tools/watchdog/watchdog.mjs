@@ -56,7 +56,7 @@ export function stopReader(agentFile, io = fs) {
   const pending = new Set();
 
   const confirms = (content) => {
-    const text = typeof content === 'string' ? content : Array.isArray(content) ? content.map((x) => x?.text ?? '').join('') : '';
+    const text = typeof content === 'string' ? content : Array.isArray(content) ? content.map((x) => (typeof x?.text === 'string' ? x.text : '')).join('') : '';
     try {
       const r = JSON.parse(text);
       return r?.task_id === id && typeof r.message === 'string' && r.message.startsWith('Successfully stopped task: ');
@@ -73,7 +73,7 @@ export function stopReader(agentFile, io = fs) {
       for (const x of items) {
         if (x?.type !== 'tool_use') continue;
         if (x.name === 'TaskStop' && x.input?.task_id === id) pending.add(x.id);
-        else if (x.name === 'SendMessage' && x.input?.to === id) last = 'resumed';
+        else if (x.name === 'SendMessage' && x.input?.to === id) { last = 'resumed'; pending.clear(); }
       }
     } else if (o?.type === 'user') {
       for (const x of items) {
