@@ -77,6 +77,8 @@ Workers never decide. A question, a spec conflict or a plan defect goes back to 
 
 `partial` and `pending validation` are results, not states. Show them as `blocked` or `in progress` with the reason in Detail (`method/planning.md`).
 
+**Turn-capped worker (relay).** A worker run that hits `maxTurns` returns marked partial: send that same agent one message: no more work, return only the report with its handoff block. Route that block, or the block of any `PARTIAL` report: nothing pending and every check in the block passes -> handle it as `completed`; nothing pending but a check fails -> the `partial` row above; one step pending -> resume that agent with that step; more -> start a fresh worker with the original brief, the same `[Tn/rk]` tag and the block. If that message fails or returns no handoff block, the fresh worker gets the brief, `git status --short` and `git diff --stat` of the allowed surfaces instead. Never finish the work on the main thread.
+
 ## Closing a task
 
 Done means (CORE.md): the validator ran and its output matched `Expected:` (see `verification-before-completion`), and both auditors reported (`method/judges.md`).

@@ -13,7 +13,7 @@ Core rule: see CORE.md, Who decides and Code. This file adds only what CORE.md d
 
 - A worker with a design doubt, a spec conflict or a plan defect stops and sends the exact question, with options, to the orchestrator. Kill only processes you started, by PID; never by name or as a tree.
 - After an auditor asks for corrections, the worker reports the full finding (check, evidence, `file:line`, suggested fix) and waits for the exact instruction.
-- `maxTurns` in the agent file caps one run (`worker` 300, `validator` 150: about twice the longest single-prompt run seen, 154 and 72 turns). A run that hits it stops and returns marked partial (Claude Code 2.1.246 or newer; Kaizen already needs 2.1.295 for its guards): resume that same agent with the next step; never relaunch it from zero.
+- `maxTurns` in the agent file caps one run (`worker` 300, `validator` 150: about twice the longest runs seen). A capped run stops marked partial. A capped worker is relayed with its handoff block (`executing-plans`, Turn-capped worker): never restart it from zero or finish it on the main thread. A capped validator is rerun.
 - Hub and task chats: one orchestrator chat (the hub) per item. Each task runs in its own session titled `<item id> · <task id> · <short task name>` (`task-rollover` skill), in task order. A task blocked on an owner decision moves to the question state on the board, and the hub goes on with the tasks that do not depend on it. No task is done until the hub confirms it. One topic per session: the hub keeps its item; a request on another topic goes to its own session, and the hub delegates a long task to a worker session instead of running it in its own context.
 - Map an installed skill's status words onto the worker statuses below.
 
