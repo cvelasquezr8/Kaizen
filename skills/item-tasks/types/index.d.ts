@@ -16,9 +16,11 @@ export type ItemTasksRow = {
 export type ItemTasksItem = { id: string; name: string; folder: string }
 
 // A table is null when its file is missing, [] when it holds no task table.
+// strays: task rows of STATUS.md that sit outside its main table.
 export type ItemTasksView = {
   item: ItemTasksItem
   status: ItemTasksRow[] | null
+  strays: number
   audit: ItemTasksRow[] | null
 }
 

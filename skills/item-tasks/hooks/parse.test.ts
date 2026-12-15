@@ -10,6 +10,7 @@ import {
   parseTable,
   parseTestRun,
   pickItem,
+  strayRows,
   summarize,
   summaryParts,
 } from './parse'
@@ -250,4 +251,81 @@ test('band rows drop the hidden plugins, put the first one in front and keep the
   expect(names(bandRows(rows, 'item-tasks', ['ponytail', 'prompt-cache-control']))).toEqual(['item-tasks', 'alpha', 'beta'])
   expect(names(bandRows(rows.slice(1, 2), 'item-tasks', ['ponytail']))).toEqual(['alpha'])
   expect(bandRows([], 'item-tasks', ['ponytail'])).toEqual([])
+})
+
+const BOARD_HEAD = ['| Task | State | Validator |', '|---|---|---|']
+const taskRows = (count: number, state = 'done', from = 1) =>
+  Array.from({ length: count }, (_, i) => `| T${from + i} task | ${state} | v |`)
+
+test('ST.a rows above the title are strays, and the head of the summary stays the same', () => {
+  const text = [...taskRows(28, 'done', 100), '# Status', '', ...BOARD_HEAD, ...taskRows(39)].join('\n')
+  expect(strayRows(text)).toEqual({ count: 28, first: 1 })
+
+  const rows = parseTable(text)
+  const parts = summaryParts(rows, '001', 28)
+  expect(rows).toHaveLength(39)
+  expect(parts.at(-1)).toEqual({ text: '28 rows outside the table', isWarning: true })
+  expect(parts.slice(0, -1)).toEqual(summaryParts(rows, '001'))
+})
+
+test('ST.b a blank line inside the table makes the rows after it strays', () => {
+  const text = ['# Status', '', ...BOARD_HEAD, ...taskRows(2), '', ...taskRows(3, 'pending', 3)].join('\n')
+  expect(strayRows(text)).toEqual({ count: 3, first: 8 })
+  expect(parseTable(text)).toHaveLength(2)
+})
+
+test('ST.c every data row of a second task table is a stray', () => {
+  const text = [...BOARD_HEAD, ...taskRows(2), '', '| Task | State |', '|---|---|', ...taskRows(3, 'pending', 3)].join('\r\n')
+  expect(strayRows(text)).toEqual({ count: 3, first: 8 })
+})
+
+test('ST.d legend tables, fenced examples and prose with a pipe are not strays', () => {
+  const text = [
+    ...BOARD_HEAD,
+    ...taskRows(2),
+    '',
+    '| Name | Value |',
+    '|---|---|',
+    '| Meaning | done |',
+    '',
+    'A note | with a pipe, done',
+    '```',
+    '| Task | State |',
+    '|---|---|',
+    '| Example | pending |',
+    '| Loose | done |',
+    '```',
+  ].join('\n')
+  expect(strayRows(text)).toEqual({ count: 0, first: 0 })
+})
+
+test('ST.e a clean board has no strays and keeps its summary parts', () => {
+  const text = ['# Status', '', ...BOARD_HEAD, ...taskRows(3)].join('\n')
+  const rows = parseTable(text)
+  expect(strayRows(text)).toEqual({ count: 0, first: 0 })
+  expect(strayRows('')).toEqual({ count: 0, first: 0 })
+  expect(summaryParts(rows, '001', 0)).toEqual(summaryParts(rows, '001'))
+  expect(summaryParts(rows, '001').map(p => p.text)).toEqual(['001 · 3/3 done · 100% ███████████'])
+  expect(summaryParts(rows, '001', 1).at(-1)).toEqual({ text: '1 row outside the table', isWarning: true })
+})
+
+test('ST.f with no main table, headerless rows with a state word are strays', () => {
+  const text = ['| A | Done (partial) |', '| B | In Progress |', '| C | pending (not now) |', '| D | wip |'].join('\n')
+  expect(strayRows(text)).toEqual({ count: 3, first: 1 })
+})
+
+const MAIN = ['| Task | State |', '|---|---|', '| T1 | pending |', '']
+
+test('ST.h fences follow CommonMark: the closing fence has the same character and at least the opening length', () => {
+  const stray = (...tail: string[]) => strayRows([...MAIN, ...tail].join('\r\n'))
+  expect(stray('````markdown', '```', '````', '', '| T2 | done |')).toEqual({ count: 1, first: 9 })
+  expect(stray('```', '~~~', '```', '| T2 | done |')).toEqual({ count: 1, first: 8 })
+  expect(stray('````', '```', '| T2 | done |', '````')).toEqual({ count: 0, first: 0 })
+})
+
+test('ST.i a header row needs a delimiter row of its width, and names and states ignore backticks and asterisks', () => {
+  const stray = (...tail: string[]) => strayRows([...MAIN, ...tail].join('\r\n'))
+  expect(stray('| Name | Value |', '|---|', '| T2 | done |')).toEqual({ count: 1, first: 7 })
+  expect(stray('| **Task** | **State** |', '|---|---|', '| T2 | pending |')).toEqual({ count: 1, first: 7 })
+  expect(stray('| T2 | **done** |')).toEqual({ count: 1, first: 5 })
 })

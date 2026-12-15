@@ -60,6 +60,96 @@ export const parseTable = (text: string): ItemTasksRow[] => {
   return rows
 }
 
+const cellsOf = (line: string) =>
+  line
+    .trim()
+    .replace(/^\|/, '')
+    .replace(/(?<!\\)\|$/, '')
+    .split(/(?<!\\)\|/)
+    .map(cell => cell.trim())
+
+const plain = (cell: string) => cell.replace(/[`*]/g, '').trim()
+
+// True for every line inside a fenced block, fence lines included. CommonMark fences: 3 or more backticks or tildes, up to 3
+// leading spaces; a backtick fence has no backtick in its info string; it closes only on the same character, at least as
+// long, with nothing after it; an unclosed fence runs to the end.
+const fenceMask = (lines: string[]): boolean[] => {
+  let open: { ch: string; len: number } | null = null
+
+  return lines.map(line => {
+    const found = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line)
+    const mark = found?.[1] ?? ''
+
+    if (open) {
+      if (mark[0] === open.ch && mark.length >= open.len && !found?.[2]?.trim()) {
+        open = null
+      }
+
+      return true
+    }
+
+    if (!found || (mark[0] === '`' && found[2]?.includes('`'))) {
+      return false
+    }
+
+    open = { ch: mark[0] ?? '', len: mark.length }
+
+    return true
+  })
+}
+
+// Lowercase column names when the two lines are a header row plus a delimiter row of the same width, else null.
+const headNames = (head: string, delim: string): string[] | null => {
+  const names = cellsOf(head)
+  const rule = cellsOf(delim)
+
+  if (!head.includes('|') || names.length < 2 || rule.length !== names.length || !rule.every(c => /^:?-{3,}:?$/.test(c))) {
+    return null
+  }
+
+  return names.map(c => plain(c).toLowerCase())
+}
+
+// Task rows that the main table does not hold (above it, after a blank line inside it, in a second
+// task table). parseTable never reads them, so they are flagged here instead of guessed into the count.
+export const strayRows = (text: string): { count: number; first: number } => {
+  const lines = text.split(/\r?\n/)
+  const main = lines.findIndex(line => line.startsWith('| Task | State |'))
+  let end = main
+
+  while (main >= 0 && end < lines.length && lines[end]?.startsWith('|')) {
+    end++
+  }
+
+  // A block is a run of table lines outside fenced code; the main table is not part of any.
+  const blocks: number[][] = [[]]
+  const fenced = fenceMask(lines)
+
+  lines.forEach((line, at) => {
+    if (fenced[at] || !line.trim().startsWith('|') || (at >= main && at < end)) {
+      if (blocks.at(-1)?.length) {
+        blocks.push([])
+      }
+    } else {
+      blocks.at(-1)?.push(at)
+    }
+  })
+
+  const strays = blocks.flatMap(block => {
+    const [head = 0, rule = 0] = block
+    const names = block.length >= 2 ? headNames(lines[head] ?? '', lines[rule] ?? '') : null
+
+    if (names) {
+      return names.includes('task') && names.includes('state') ? block.slice(2) : []
+    }
+
+    // No header: the State cell is the second one, as in the main table.
+    return block.filter(at => stateOf(plain(cellsOf(lines[at] ?? '')[1] ?? '')).state !== 'other')
+  })
+
+  return { count: strays.length, first: (strays[0] ?? -1) + 1 }
+}
+
 export const summarize = (rows: ItemTasksRow[]) => {
   const counts = Object.fromEntries(
     [...KNOWN, 'other'].map(state => [state, rows.filter(row => row.state === state).length]),
@@ -141,7 +231,7 @@ const emptyParts = (label: string): Part[] => [
   { text: `${label === '' ? '' : `${label} · `}0/0`, isWarning: false },
 ]
 
-export const summaryParts = (rows: ItemTasksRow[] | null, label = ''): Part[] => {
+export const summaryParts = (rows: ItemTasksRow[] | null, label = '', strays = 0): Part[] => {
   if (rows === null) {
     return emptyParts(label)
   }
@@ -149,7 +239,9 @@ export const summaryParts = (rows: ItemTasksRow[] | null, label = ''): Part[] =>
   const { base, done, percent, counts } = summarize(rows)
   const head = `${label === '' ? '' : `${label} · `}${done}/${base} done · ${percent}% ${bar(percent)}`
 
-  return [{ text: head, isWarning: false }, ...countParts(counts)]
+  const stray = { text: `${strays} row${strays === 1 ? '' : 's'} outside the table`, isWarning: true }
+
+  return [{ text: head, isWarning: false }, ...countParts(counts), ...(strays > 0 ? [stray] : [])]
 }
 
 export const groupRows = (rows: ItemTasksRow[]): { title: string; rows: ItemTasksRow[] }[] =>

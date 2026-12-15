@@ -11,6 +11,7 @@ import {
   parseTable,
   parseTestRun,
   pickItem,
+  strayRows,
   summaryParts,
 } from './parse'
 
@@ -43,7 +44,7 @@ const NOT_TYPED = [
 
 // Change the tag when the view's fields change: it declines what an earlier
 // version stored, which outlives a reload.
-const view = atom({ plugin: 'item-tasks', key: 'view' } as const, null, { shape: 'view-1' })
+const view = atom({ plugin: 'item-tasks', key: 'view' } as const, null, { shape: 'view-2' })
 const namedId = atom({ plugin: 'item-tasks', key: 'namedId' } as const, null)
 // False while no root is saved or set: the pane then says how to set one.
 const hasRoot = atom({ plugin: 'item-tasks', key: 'hasRoot' } as const, true)
@@ -98,12 +99,18 @@ const customTitle = async ($: EngineInterface) => {
 }
 
 // A file that exists but cannot be read counts as no table, for that file alone.
-const tableOf = async ($: EngineInterface, file: string) => {
+const textOf = async ($: EngineInterface, file: string) => {
   try {
-    return (await $.fs.exists(file)) ? parseTable(await $.fs.read(file)) : null
+    return (await $.fs.exists(file)) ? await $.fs.read(file) : null
   } catch {
     return null
   }
+}
+
+const tableOf = async ($: EngineInterface, file: string) => {
+  const text = await textOf($, file)
+
+  return text === null ? null : parseTable(text)
 }
 
 // A store write that fails is reported to the caller, never thrown.
@@ -148,10 +155,12 @@ const load = async ($: EngineInterface): Promise<ItemTasksView | null> => {
     }
 
     const dir = `${root.replace(/\/$/, '')}/${item.folder}`
+    const status = await textOf($, `${dir}/STATUS.md`)
 
     return {
       item,
-      status: await tableOf($, `${dir}/STATUS.md`),
+      status: status === null ? null : parseTable(status),
+      strays: status === null ? 0 : strayRows(status).count,
       audit: await tableOf($, `${dir}/AUDIT.md`),
     }
   } catch {
@@ -365,7 +374,7 @@ export const register: Register = (on, options) => {
     }
 
     const { Box, Button, Text } = $.ui.resolve(e)
-    const [head, ...rest] = summaryParts(current?.status ?? null, current?.item.id)
+    const [head, ...rest] = summaryParts(current?.status ?? null, current?.item.id, current?.strays)
     const { usd, expiresAt } = await read($, usage)
     const run = await read($, tests)
     const left = expiresAt === null ? 0 : expiresAt - (await read($, clockNow))
@@ -501,7 +510,7 @@ export const register: Register = (on, options) => {
                 {current.status === null ? (
                   <Text dimColor wrap="truncate-end">{`No STATUS.md in ${current.item.folder}.`}</Text>
                 ) : null}
-                {current.status === null ? null : summaryParts(status, '').map((part, index) => (
+                {current.status === null ? null : summaryParts(status, '', current.strays).map((part, index) => (
                   <Text color={part.isWarning ? 'warning' : undefined} wrap="truncate-end">
                     {index === 0 ? part.text : ` · ${part.text}`}
                   </Text>

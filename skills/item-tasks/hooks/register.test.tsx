@@ -1085,3 +1085,24 @@ test('the footer experiments are gone: no cell beside the prompt while the card 
   expect((await hint.find({ type: 'Text', text: /engine/ }))?.text).toBe('engine')
   await hint.unmount()
 })
+
+test('ST.g rows outside the table are flagged in the band and in the card meter', async ($, on) => {
+  const strays = ['| X early | done | v | d | u |', '| Y early | pending | v | d | u |', ''].join('\r\n')
+  world(on, { title: '101 - x', files: { [`${DIR}/STATUS.md`]: strays + STATUS } })
+  engineCell(on)
+  await $.session.start(START)
+
+  const band = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  const flag = await band.find({ type: 'Text', text: /outside the table/ })
+  expect(flag?.text).toBe(' · 2 rows outside the table')
+  expect(flag?.props.color).toBe('warning')
+  expect((await band.find({ type: 'Text', text: /^101 · / }))?.text).toBe('101 · 1/5 done · 20% ██░░░░░░░░░')
+  await band.press({ key: 'table' })
+  await band.unmount()
+
+  const card = await $.ui.mount({ ...CARD, surface: 'desktop' })
+  const meter = await card.find({ type: 'Text', text: /outside the table/ })
+  expect(meter?.text).toBe(' · 2 rows outside the table')
+  expect(meter?.props.color).toBe('warning')
+  await card.unmount()
+})
