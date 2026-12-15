@@ -344,7 +344,7 @@ test('trigger: next-time stays between one and twenty-four hours ahead with the 
   const r = cli(['next-time', '--seed', '9', '--now', now.toISOString()]);
   assert.equal(r.code, 0, r.err);
   const iso = r.out.trim();
-  assert.match(iso, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d$/);
+  assert.match(iso, /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[+-][0-9]{2}:[0-9]{2}$/);
   const off = -new Date(iso).getTimezoneOffset();
   assert.ok(iso.endsWith(`${off >= 0 ? '+' : '-'}${String(Math.floor(Math.abs(off) / 60)).padStart(2, '0')}:${String(Math.abs(off) % 60).padStart(2, '0')}`));
 });
