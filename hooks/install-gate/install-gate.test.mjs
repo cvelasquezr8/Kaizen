@@ -7,6 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const gate = fileURLToPath(new URL('./install-gate.mjs', import.meta.url));
+const DEFAULT_CONFIG = fileURLToPath(new URL('../guards.default.json', import.meta.url)); // the config a fresh install gets
 const scanCli = fileURLToPath(new URL('../../tools/skill-scan/skill-scan.mjs', import.meta.url));
 const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-install-gate-')));
 after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -75,7 +76,7 @@ before(() => {
 const FAKE_KEY = ['sk', 'abcdefghijklmnopqrstuvwxyz'].join('-'); // a key-shaped value that is not a real key
 let n = 0;
 const send = (command, { tool = 'Bash', agent, mode = 'enforce', env = {}, cwd = root, allow = [], raw } = {}) => new Promise((resolve) => {
-  write(`${HOME}/guards.json`, JSON.stringify({ guards: { 'install-gate': { mode } }, allow }));
+  write(`${HOME}/guards.json`, mode === 'shipped' ? fs.readFileSync(DEFAULT_CONFIG, 'utf8') : JSON.stringify({ guards: { 'install-gate': { mode } }, allow }));
   const session = `s${++n}`;
   const input = raw ?? {
     hook_event_name: 'PreToolUse', session_id: session, cwd, tool_name: tool, tool_input: { command },
@@ -408,4 +409,23 @@ test('a destination that keeps a variable the gate cannot expand is denied when 
   allowed(await send('cp a $HOME/backup'));
   allowed(await send('git clone https://example.invalid/o/skills.git $X/work'));
   allowed(await send('cd $X && git clone https://example.invalid/o/skills.git'));
+});
+
+// The shipped default config enforces the install steps that never fired in the guard log, one by one: each needs an install
+// it denies and the nearest safe install (every receipt step present) it lets through.
+const SHIPPED_ENFORCED = [['install-unscanned', 'unscanned@mkt'], ['install-no-inventory', 'noinv@mkt'], ['install-no-review', 'norev@mkt'], ['install-warn', 'warn@mkt']];
+for (const [rule, plugin] of SHIPPED_ENFORCED) {
+  test(`shipped config: ${rule} is denied for the main thread`, async () => {
+    denied(await send(install(plugin), { mode: 'shipped' }), rule);
+  });
+  test(`shipped config: ${rule} lets an install with every receipt step through`, async () => {
+    const r = await send(install('ok@mkt'), { mode: 'shipped' });
+    assert.deepEqual([r.status, r.stdout, r.log.filter((l) => l.rule === rule)], [0, '', []]);
+  });
+}
+
+test('shipped config: a direct skill install stays in log mode', async () => {
+  const r = await send('npx skills add owner/repo --skill name -g -a claude-code -y', { mode: 'shipped' });
+  assert.deepEqual([r.status, r.stdout], [0, '']);
+  assert.match(r.log.find((l) => l.rule === 'skill-install-direct')?.verdict ?? 'none', /^would-(ask|deny)$/);
 });

@@ -63,8 +63,9 @@ function readInput() {
   return input;
 }
 
-// guards.json: { guards: { <name>: { mode: 'log'|'enforce' } }, allow: [{ guard, rule, match, reason }] }.
-// A missing file means no entries (every guard in log mode); an unreadable or invalid one is an infrastructure failure.
+// guards.json: { guards: { <name>: { mode: 'log'|'enforce', rules?: { <rule>: 'log'|'enforce' } } }, allow: [{ guard, rule, match, reason }] }.
+// A rule without an entry in rules takes the guard mode. A missing file means no entries (every guard in log mode); an
+// unreadable or invalid one, or a rules entry that is not log or enforce, is an infrastructure failure.
 function loadConfig() {
   const file = path.join(guardHome(), 'guards.json');
   const bad = (why) => new InfraFailure(`guards.json is not valid (${why}): ${file}`);
@@ -82,6 +83,11 @@ function loadConfig() {
   if (!isObject(guards)) throw bad('"guards" is not an object');
   for (const [name, g] of Object.entries(guards)) {
     if (!isObject(g) || !['log', 'enforce'].includes(g.mode)) throw bad(`guard ${name}: mode must be "log" or "enforce"`);
+    if (g.rules === undefined) continue;
+    if (!isObject(g.rules)) throw bad(`guard ${name}: rules must be an object`);
+    for (const [rule, m] of Object.entries(g.rules)) {
+      if (!['log', 'enforce'].includes(m)) throw bad(`guard ${name}: rule ${rule} must be "log" or "enforce"`);
+    }
   }
   if (!Array.isArray(cfg.allow ?? [])) throw bad('"allow" is not an array');
   const allow = (cfg.allow ?? []).map((a, i) => {
@@ -185,6 +191,10 @@ export async function runGuard({ name, rules, budgetMs = DEFAULT_BUDGET_MS }) {
     if (process.env.KAIZEN_GUARD_FORCE_FAIL === name) throw new InfraFailure('forced failure (tests only)');
     const input = readInput();
     const config = loadConfig();
+    // a rule name that matches nothing is a typo that would leave the rule in the guard mode, so it fails closed
+    for (const key of Object.keys(config.guards[name]?.rules ?? {})) {
+      if (!rules.some((r) => r.name === key)) throw new InfraFailure(`guards.json is not valid (guard ${name}: unknown rule ${key})`);
+    }
     const agentId = typeof input.agent_id === 'string' && input.agent_id ? input.agent_id : '';
     const role = agentId ? (input.agent_type || 'unknown') : 'main';
     const caller = agentId ? `${role}:${agentId}` : 'main';
@@ -194,8 +204,11 @@ export async function runGuard({ name, rules, budgetMs = DEFAULT_BUDGET_MS }) {
     const hatch = isMain ? parseHatch(command) : null; // only the main thread may use a hatch
     const ctx = { input, role, caller, isMain, mode, hatch };
 
-    // fixed denies first, then enforce: true rules, so an ask from a plain rule cannot hide their deny
-    const rank = (f) => (f.rule.judge || f.rule.critical ? 0 : f.rule.enforce ? 1 : 2);
+    // enforce: true in code is never weakened by the config; otherwise the rule's entry in guards.json, else the guard mode
+    const configured = (rule) => config.guards[name]?.rules?.[rule.name];
+    const modeOf = (rule) => (rule.enforce ? 'enforce' : configured(rule) ?? mode);
+    // fixed denies first, then rules set to enforce in code or in guards.json, so an ask from another rule cannot hide their deny
+    const rank = (f) => (f.rule.judge || f.rule.critical ? 0 : f.rule.enforce || configured(f.rule) === 'enforce' ? 1 : 2);
     const findings = (await evaluate(rules, ctx, budgetMs)).sort((a, b) => rank(a) - rank(b));
 
     const log = (f, verdict, extra = {}) => writeLog({
@@ -218,7 +231,7 @@ export async function runGuard({ name, rules, budgetMs = DEFAULT_BUDGET_MS }) {
     };
 
     // Precedence: judge or critical deny > retry cap > ceiling > allowlist > hatch > mode (cap and ceiling only for a rule that
-    // acts in enforce mode: any rule while the guard is in enforce mode, or a rule with enforce: true).
+    // acts in enforce mode: a rule with enforce: true, a rule set to enforce in guards.json, or any rule of an enforce guard).
     for (const f of findings) {
       if (f.verdict === 'info') { log(f, 'info'); continue; }
       if (f.rule.judge || f.rule.critical) { log(f, 'deny'); answer('deny', f, f.reason); return; }
@@ -227,7 +240,7 @@ export async function runGuard({ name, rules, budgetMs = DEFAULT_BUDGET_MS }) {
       const hatchOk = !entry && hatch && hatch.rule === f.rule.name && (!f.rule.hatchValid || f.rule.hatchValid(hatch.reason, ctx));
       const bypass = entry ? { allowlist: entry.reason } : hatchOk ? { hatch: hatchText(hatch.reason) } : null;
       const key = `${name}|${caller}|${f.rule.name}`; // per guard: two guards may share a rule name
-      const ruleMode = f.rule.enforce ? 'enforce' : mode; // enforce: true makes this rule act as in enforce mode, whatever the guard's mode
+      const ruleMode = modeOf(f.rule);
 
       let outcome;
       if (f.verdict === 'ask') {

@@ -445,3 +445,130 @@ test('a rule with enforce: true denies in log mode; the hatch still unlocks it a
   silent(run(home, call('BAD')));
   assert.equal(logLines(home).at(-1).verdict, 'would-deny');
 });
+
+// Per-rule mode: guards.<guard>.rules = { "<rule>": "log" | "enforce" } overrides the guard mode for that rule.
+const ruleMode = (home, mode, rules, extra = {}) => config(home, { guards: { 'fixture-guard': { mode, rules } }, ...extra });
+const perRuleHome = (mode, rules, extra) => { const home = newHome(); ruleMode(home, mode, rules, extra); return home; };
+
+test('per-rule mode: a rule set to enforce under a log guard denies while another rule of the guard stays would-deny', () => {
+  const home = perRuleHome('log', { 'bad-thing': 'enforce' });
+  const r = run(home, call('BAD'));
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(decision(r).permissionDecision, 'deny');
+  silent(run(home, call('NORECOVER')));
+  assert.deepEqual(logLines(home).map((l) => [l.rule, l.verdict]), [['bad-thing', 'deny'], ['no-recover', 'would-deny']]);
+});
+
+test('per-rule mode: a rule set to log under an enforce guard logs would-deny and answers nothing; the other rules still deny', () => {
+  const home = perRuleHome('enforce', { 'bad-thing': 'log' });
+  silent(run(home, call('BAD')));
+  assert.equal(logLines(home)[0].verdict, 'would-deny');
+  assert.equal(decision(run(home, call('NORECOVER'))).permissionDecision, 'deny');
+});
+
+test('per-rule mode: a config log never weakens a rule with enforce: true', () => {
+  for (const guardMode of ['log', 'enforce']) {
+    const home = perRuleHome(guardMode, { 'enforced-rule': 'log' });
+    assert.equal(decision(run(home, call('ENFORCED'))).permissionDecision, 'deny', guardMode);
+    assert.equal(logLines(home)[0].verdict, 'deny');
+  }
+});
+
+test('per-rule mode: judge and critical rules still deny when the config says log', () => {
+  const home = perRuleHome('log', { 'judge-rule': 'log', 'critical-rule': 'log' });
+  for (const word of ['JUDGE', 'CRIT']) assert.equal(decision(run(home, call(word))).permissionDecision, 'deny', word);
+  assert.deepEqual(logLines(home).map((l) => l.verdict), ['deny', 'deny']);
+});
+
+test('per-rule mode: an enforce rule is ranked before the ask of a log rule on the same command', () => {
+  const home = perRuleHome('log', { allowable: 'enforce' }); // declared after the ask rule, so only the rank puts it first
+  assert.equal(decision(run(home, call('ASK ALLOWME'))).permissionDecision, 'deny');
+  assert.deepEqual(logLines(home).map((l) => [l.rule, l.verdict]), [['allowable', 'deny']]);
+});
+
+test('per-rule mode: the hatch and the allowlist still allow a per-rule enforce finding', () => {
+  const home = perRuleHome('log', { 'bad-thing': 'enforce', allowable: 'enforce' }, { allow: [{ guard: 'fixture-guard', rule: 'allowable', match: '^docs/', reason: 'owner reviewed docs' }] });
+  silent(run(home, call('# kaizen-allow bad-thing: owner asked for it\nBAD')));
+  silent(run(home, call('ALLOWME')));
+  assert.deepEqual(logLines(home).map((l) => [l.rule, l.verdict]), [['bad-thing', 'allow'], ['allowable', 'allow']]);
+});
+
+test('per-rule mode: the 3rd hit of the same caller on a per-rule enforce rule is denied as a repeat', () => {
+  const home = perRuleHome('log', { 'bad-thing': 'enforce' });
+  for (let i = 0; i < 2; i++) assert.doesNotMatch(decision(run(home, call('BAD', worker('a1')))).permissionDecisionReason, /hit rule/);
+  const third = decision(run(home, call('BAD', worker('a1'))));
+  assert.equal(third.permissionDecision, 'deny');
+  assert.match(third.permissionDecisionReason, /hit rule bad-thing 3 or more times/);
+});
+
+test('per-rule mode: after 20 log-mode would-denies in a session a per-rule enforce finding answers ask', () => {
+  const home = perRuleHome('log', { 'bad-thing': 'enforce' });
+  for (let i = 0; i < 20; i++) silent(run(home, call('NORECOVER', worker(`w${i}`))));
+  assert.deepEqual([...new Set(logLines(home).map((l) => l.verdict))], ['would-deny']);
+  const d = decision(run(home, call('BAD', worker('w99'))));
+  assert.equal(d.permissionDecision, 'ask');
+  assert.match(d.permissionDecisionReason, /20 denies/);
+});
+
+test('per-rule mode: at the retry cap and at the ceiling a hatch or an allowlist entry does not get a per-rule enforce finding through', () => {
+  const allow = [{ guard: 'fixture-guard', rule: 'allowable', match: '^docs/', reason: 'owner reviewed docs' }];
+  const capped = { denies: 3, hits: { 'fixture-guard|main|bad-thing': 2, 'fixture-guard|main|allowable': 2 } };
+  const full = { denies: 20, hits: {} };
+  for (const [state, verdict] of [[capped, 'deny'], [full, 'ask']]) {
+    const hatched = perRuleHome('log', { 'bad-thing': 'enforce' });
+    writeJson(statePath(hatched), state);
+    assert.equal(decision(run(hatched, call('# kaizen-allow bad-thing: please\nBAD'))).permissionDecision, verdict);
+    assert.equal(logLines(hatched).at(-1).verdict, verdict);
+    const listed = perRuleHome('log', { allowable: 'enforce' }, { allow });
+    writeJson(statePath(listed), state);
+    assert.equal(decision(run(listed, call('ALLOWME'))).permissionDecision, verdict);
+    assert.equal(logLines(listed).at(-1).verdict, verdict);
+  }
+});
+
+test('per-rule mode: a bad value, a rules entry that is not an object and an unknown rule name each exit 1 and name guards.json', () => {
+  const cases = [
+    [{ 'bad-thing': 'loud' }, /bad-thing/],
+    [{ 'bad-thing': true }, /bad-thing/],
+    [['bad-thing'], /rules/],
+    ['enforce', /rules/],
+    [null, /rules/],
+    [{ 'no-such-rule': 'enforce' }, /no-such-rule/],
+    [{ 'bad-thing': 'enforce', 'no-such-rule': 'log' }, /no-such-rule/],
+  ];
+  for (const [rules, why] of cases) {
+    const home = perRuleHome('log', rules);
+    const r = run(home, call('ls'));
+    assert.equal(r.status, 1, JSON.stringify(rules));
+    assert.match(r.stderr, /guards\.json/);
+    assert.match(r.stderr, why);
+    assert.match(r.stderr, /fixture-guard/);
+    assert.equal(r.stdout, '');
+  }
+});
+
+test('per-rule mode: a guard without rules, or with an empty rules object, keeps the guard mode for every rule', () => {
+  for (const rules of [undefined, {}]) {
+    const home = perRuleHome('log', rules);
+    silent(run(home, call('BAD')));
+    assert.equal(logLines(home)[0].verdict, 'would-deny');
+    const strict = perRuleHome('enforce', rules);
+    assert.equal(decision(run(strict, call('BAD'))).permissionDecision, 'deny');
+  }
+});
+
+test('the shipped default config is the previous default plus the rules that never fired and have no known false block, set to enforce', () => {
+  const shipped = JSON.parse(fs.readFileSync(fileURLToPath(new URL('../guards.default.json', import.meta.url)), 'utf8'));
+  const enforced = (...names) => Object.fromEntries(names.map((n) => [n, 'enforce']));
+  assert.deepEqual(shipped, {
+    guards: {
+      'danger-guard': { mode: 'log', rules: enforced('reset-hard', 'protected-branch-delete') },
+      'sensitive-path-guard': { mode: 'log' },
+      'commit-guard': { mode: 'log', rules: enforced('workflow-phrase', 'secret-token', 'diff-secret-token') },
+      'install-gate': { mode: 'log', rules: enforced('install-unscanned', 'install-no-inventory', 'install-no-review', 'install-warn') },
+      'codex-guard': { mode: 'enforce' },
+      'publish-guard': { mode: 'enforce' },
+    },
+    allow: [],
+  });
+});

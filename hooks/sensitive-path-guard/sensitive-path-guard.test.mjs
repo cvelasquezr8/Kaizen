@@ -7,6 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const guard = fileURLToPath(new URL('./sensitive-path-guard.mjs', import.meta.url));
+const DEFAULT_CONFIG = fileURLToPath(new URL('../guards.default.json', import.meta.url)); // the config a fresh install gets
 const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-sensitive-guard-')));
 after(() => fs.rmSync(root, { recursive: true, force: true }));
 
@@ -44,6 +45,7 @@ let n = 0;
 const send = (tool, tool_input, { agent, cwd = W, mode = 'enforce', env = {}, raw } = {}) => new Promise((resolve) => {
   const home = fs.mkdtempSync(path.join(root, 'home-'));
   if (mode === 'enforce') fs.writeFileSync(path.join(home, 'guards.json'), JSON.stringify({ guards: { 'sensitive-path-guard': { mode: 'enforce' } } }));
+  if (mode === 'shipped') fs.copyFileSync(DEFAULT_CONFIG, path.join(home, 'guards.json'));
   const input = raw ?? { hook_event_name: 'PreToolUse', session_id: `s${++n}`, cwd, tool_name: tool, tool_input, ...(agent ? { agent_id: 'a1', agent_type: agent } : {}) };
   const p = spawn(process.execPath, [guard], { env: { ...process.env, KAIZEN_GUARD_HOME: home, ...env } });
   let stdout = '';
@@ -226,4 +228,9 @@ test('infrastructure failure: bad input or a forced failure exits 1 with a reaso
   const r = await send('Read', { file_path: 'a' }, { env: { KAIZEN_GUARD_FORCE_FAIL: 'sensitive-path-guard' } });
   assert.deepEqual([r.status, r.stdout], [1, '']);
   assert.match(r.stderr, /^sensitive-path-guard: /);
+});
+
+test('shipped config: a token in a command stays in log mode', async () => {
+  const r = await sh(`echo ${T['github-token']}`, { mode: 'shipped' });
+  assert.deepEqual([r.status, r.stdout, r.log.map((l) => [l.rule, l.verdict])], [0, '', [['secret-token', 'would-deny']]]);
 });

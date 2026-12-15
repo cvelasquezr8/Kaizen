@@ -1,16 +1,31 @@
 {
   "guards": {
     "danger-guard": {
-      "mode": "log"
+      "mode": "log",
+      "rules": {
+        "reset-hard": "enforce",
+        "protected-branch-delete": "enforce"
+      }
     },
     "sensitive-path-guard": {
       "mode": "log"
     },
     "commit-guard": {
-      "mode": "log"
+      "mode": "log",
+      "rules": {
+        "workflow-phrase": "enforce",
+        "secret-token": "enforce",
+        "diff-secret-token": "enforce"
+      }
     },
     "install-gate": {
-      "mode": "log"
+      "mode": "log",
+      "rules": {
+        "install-unscanned": "enforce",
+        "install-no-inventory": "enforce",
+        "install-no-review": "enforce",
+        "install-warn": "enforce"
+      }
     },
     "codex-guard": {
       "mode": "enforce"

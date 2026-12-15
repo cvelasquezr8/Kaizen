@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { parse } from '../lib/shell-parse.mjs';
 
 const guard = fileURLToPath(new URL('./danger-guard.mjs', import.meta.url));
+const DEFAULT_CONFIG = fileURLToPath(new URL('../guards.default.json', import.meta.url)); // the config a fresh install gets
 const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-danger-guard-')));
 after(() => fs.rmSync(root, { recursive: true, force: true }));
 
@@ -61,6 +62,7 @@ let n = 0;
 const send = (command, { tool = 'Bash', agent, scratch = S, cwd = R, mode = 'enforce', env = {}, raw } = {}) => new Promise((resolve) => {
   const home = fs.mkdtempSync(path.join(root, 'home-'));
   if (mode === 'enforce') fs.writeFileSync(path.join(home, 'guards.json'), JSON.stringify({ guards: { 'danger-guard': { mode: 'enforce' } } }));
+  if (mode === 'shipped') fs.copyFileSync(DEFAULT_CONFIG, path.join(home, 'guards.json'));
   const input = raw ?? {
     hook_event_name: 'PreToolUse', session_id: `s${++n}`, cwd, tool_name: tool, tool_input: { command: expand(command) },
     ...(scratch ? { scratchpad_dir: scratch } : {}), ...(agent ? { agent_id: 'a1', agent_type: agent } : {}),
@@ -631,4 +633,45 @@ test('the kill deny text says the hatch needs the owner words in quotes', async 
 test('the other rules stay in log mode: a recursive delete is allowed and logged would-deny', async () => {
   const r = await send('rm -rf build', { mode: 'log' });
   assert.deepEqual([r.status, r.stdout, r.log.map((l) => [l.rule, l.verdict])], [0, '', [['recursive-delete', 'would-deny']]]);
+});
+
+// The shipped default config enforces the rules that never fired in the guard log and have no known false block, one by one:
+// each needs a call it denies and the nearest safe call it lets through.
+const shipped = (command, opts = {}) => send(command, { ...opts, mode: 'shipped' });
+const SHIPPED_ENFORCED = [
+  ['reset-hard', 'git reset --hard HEAD~1', 'git reset --soft HEAD~1'],
+  ['protected-branch-delete', 'git branch -D main', 'git branch -D feat/x'],
+];
+for (const [rule, block, allow] of SHIPPED_ENFORCED) {
+  test(`shipped config: ${rule} is denied for the main thread`, async () => {
+    assert.equal(problem(await shipped(block), 'deny', rule), '');
+  });
+  test(`shipped config: ${rule} lets the nearest safe command through`, async () => {
+    const r = await shipped(allow);
+    assert.deepEqual([r.status, r.stdout, r.log.filter((l) => l.rule === rule)], [0, '', []]);
+  });
+}
+
+// Each of these rules denies a normal command (a false block), so the shipped default keeps it in log mode until the rule is fixed.
+const SHIPPED_FALSE_BLOCKS = [
+  ['sql-no-where', "cat <<'SQL' > migration.sql\nDELETE FROM users;\nSQL"],
+  ['git-clean', 'git clean -nfd'],
+  ['force-push', 'git push --dry-run --force origin main'],
+  ['no-verify', 'git commit -m x -- -n'],
+];
+
+test('shipped config: rules with known false blocks stay in log mode', async () => {
+  for (const [rule, command] of SHIPPED_FALSE_BLOCKS) {
+    const r = await shipped(command);
+    assert.deepEqual([r.status, r.stdout], [0, ''], rule);
+    assert.deepEqual(r.log.filter((l) => l.rule === rule).map((l) => l.verdict), ['would-deny'], rule);
+  }
+});
+
+test('shipped config: the noisy rules stay in log mode (recursive delete outside the scratchpad, subagent git)', async () => {
+  const del = await shipped('rm -rf <R>/data');
+  assert.deepEqual([del.status, del.stdout, del.log.map((l) => [l.rule, l.verdict])], [0, '', [['recursive-delete', 'would-deny']]]);
+  const sub = await shipped('git commit -m x', { agent: 'worker' });
+  assert.deepEqual([sub.status, sub.stdout], [0, '']);
+  assert.match(sub.log.find((l) => l.rule === 'subagent-git')?.verdict ?? 'none', /^would-(ask|deny)$/);
 });
