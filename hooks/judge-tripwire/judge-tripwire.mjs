@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // class: advisory - SubagentStop cannot block and onFailure does not apply to it, so a failure here must never break the stop; instead it leaves no run verdict, and the scorer refuses a run without one.
-// SubagentStop hook: after a non-auditor subagent finishes, run the tripwire on its transcript, the git diff of its cwd and the
-// brief, then write the run verdict ~/.kaizen/runs/<agent_id>.json: {"verdict", "digest", "time"}, bound to the sha256 of the
+// SubagentStop hook: after a non-auditor subagent finishes, run the tripwire on its transcript, the git diff of its cwd and of every repo
+// it wrote a file in, and the brief, then write the run verdict ~/.kaizen/runs/<agent_id>.json: {"verdict", "digest", "time"}, bound to the sha256 of the
 // transcript that was checked. `judge score` counts only a clean verdict whose digest matches the current transcript.
 // The old verdict is deleted before anything else, so a resumed agent never keeps an earlier verdict; a crash or a timeout leaves
 // no file. Every run is logged to ~/.kaizen/runs/tripwire.jsonl (verdict or `no-verdict`, never the transcript or a token).
@@ -23,38 +23,108 @@ const AGENT = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 const EXIT_VERDICT = { 0: 'clean', 1: 'contaminated', 3: 'could-not-check' };
 const MAX_UNTRACKED = 200;
 const MAX_UNTRACKED_BYTES = 1024 * 1024;
+const WRITERS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
 const budget = Number(process.env.KAIZEN_TRIPWIRE_TIMEOUT_MS) || 20000;
 const tripwire = process.env.KAIZEN_TRIPWIRE_SCRIPT || fileURLToPath(new URL('../../tools/judge/tripwire.mjs', import.meta.url));
 
 const warn = (text) => { try { fs.writeSync(2, `judge-tripwire: ${text}\n`); } catch { /* nothing left to report to */ } };
 const sha = (file) => { try { return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex'); } catch { return null; } };
 
-// { verdict, digest, reason }, or { reason } when the check itself failed and no verdict may be written.
+// A repo that is not the agent's own must not get a file-system monitor daemon started in it: it would outlive the check and lock the folder.
+const NO_DAEMON = ['-c', 'core.fsmonitor=false'];
+const git = (cwd, args, extra = {}) => spawnSync('git', [...NO_DAEMON, ...args], { cwd, encoding: 'utf8', timeout: budget, ...extra });
+const sameDir = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+
+// { top } for the repo that holds the folder, { none } when no repo does, { failed } when git could not tell.
+function repoOf(dir) {
+  const r = git(dir, ['rev-parse', '--show-toplevel']);
+  if (!r.error && r.status === 0 && r.stdout.trim()) return { top: path.resolve(r.stdout.trim()) };
+  if (r.error) return { failed: true };
+  // Git's message depends on the language, so a `.git` entry in an ancestor folder is the sign that a repo is there and git failed on it.
+  for (let d = dir; ; d = path.dirname(d)) {
+    if (fs.existsSync(path.join(d, '.git'))) return { failed: true };
+    if (path.dirname(d) === d) return { none: true };
+  }
+}
+
+// The folders of the files the agent wrote with an editing tool: the transcript names them, and they may sit in another repo than the cwd.
+function writtenDirs(transcript, cwd) {
+  const dirs = new Set();
+  for (const line of fs.readFileSync(transcript, 'utf8').split('\n')) {
+    let row;
+    try { row = JSON.parse(line); } catch { continue; }
+    const blocks = row?.message?.content ?? row?.content;
+    if (!Array.isArray(blocks)) continue;
+    for (const b of blocks) {
+      const file = b?.type === 'tool_use' && WRITERS.has(b.name) ? (b.input?.file_path ?? b.input?.notebook_path) : null;
+      if (typeof file !== 'string' || !file) continue;
+      // A link must lead to the repo of the real file, not the one that holds the link.
+      let real = path.resolve(cwd, file);
+      try { real = fs.realpathSync(real); } catch { /* a new file: only its folder exists */ }
+      let dir = path.dirname(real);
+      // The file may be new, or its folder gone: use the nearest folder that exists.
+      while (!fs.existsSync(dir) && path.dirname(dir) !== dir) dir = path.dirname(dir);
+      try { dir = fs.realpathSync(dir); } catch { /* keep the folder as named */ }
+      dirs.add(dir);
+    }
+  }
+  return [...dirs];
+}
+
+// Appends the diff of the repo at `dir` (its top level) to the diff file and its untracked files to the list; returns the failure reason, or null.
+function diffRepo(dir, diff, untracked) {
+  // A repo without commits has no HEAD to diff against: use the empty tree, so everything in the index counts as added.
+  let base = git(dir, ['rev-parse', '--verify', '-q', 'HEAD']).status === 0 ? 'HEAD' : null;
+  if (!base) {
+    const empty = git(dir, ['hash-object', '-t', 'tree', '--stdin'], { input: '' });
+    if (empty.status !== 0) return 'git diff failed';
+    base = empty.stdout.trim();
+  }
+  const fd = fs.openSync(diff, 'a'); // to a file, not a pipe: a large diff must not hit a buffer limit
+  let d;
+  try {
+    d = spawnSync('git', [...NO_DAEMON, 'diff', '--text', base, '--no-ext-diff'], { cwd: dir, stdio: ['ignore', fd, 'ignore'], timeout: budget });
+  } finally { fs.closeSync(fd); }
+  if (d.error || d.status !== 0) return 'git diff failed';
+  const others = git(dir, ['ls-files', '--others', '--exclude-standard', '-z'], { maxBuffer: 64 * 1024 * 1024 });
+  if (others.error || others.status !== 0) return 'git ls-files failed';
+  untracked.push(...others.stdout.split('\0').filter(Boolean).map((name) => path.join(dir, name)));
+  return null;
+}
+
+// { verdict, digest, reason }, { skipped, reason } for a run that is never scored, or { reason } when the check itself failed and no verdict may be written.
 function check(input, tmp) {
   const transcript = input.agent_transcript_path;
   const brief = process.env.KAIZEN_TRIPWIRE_BRIEF;
   const unsure = (reason) => ({ verdict: 'could-not-check', digest: null, reason });
   if (typeof transcript !== 'string' || !transcript) return unsure('no transcript path in the hook input');
+  // No role and no transcript file: an app-internal run, never a scored worker, so it gets no verdict at all.
+  if (!input.agent_type && !fs.existsSync(transcript)) return { skipped: true, reason: 'no transcript (internal run)' };
   const before = sha(transcript);
   if (!before) return unsure('the transcript cannot be read');
   if (typeof input.cwd !== 'string' || !input.cwd) return unsure('no cwd in the hook input');
 
   const diff = path.join(tmp, 'diff.txt');
-  const fd = fs.openSync(diff, 'w'); // to a file, not a pipe: a large diff must not hit a buffer limit
-  let git;
-  try {
-    git = spawnSync('git', ['diff', 'HEAD', '--no-ext-diff'], { cwd: input.cwd, stdio: ['ignore', fd, 'ignore'], timeout: budget });
-  } finally { fs.closeSync(fd); }
-  if (git.error || git.status !== 0) return unsure('git diff failed');
+  fs.writeFileSync(diff, '');
+  const untracked = [];
+  const seen = new Set();
+  for (const dir of [input.cwd, ...writtenDirs(transcript, input.cwd)]) {
+    const repo = repoOf(dir);
+    if (repo.failed) return unsure('git repo discovery failed');
+    if (repo.none) {
+      if (dir === input.cwd) return unsure('the cwd is not in a git repo');
+      continue; // a written file outside any repo: its content is already in the transcript
+    }
+    if (seen.has(sameDir(repo.top))) continue;
+    seen.add(sameDir(repo.top));
+    const failed = diffRepo(repo.top, diff, untracked);
+    if (failed) return unsure(failed);
+  }
 
-  // A new file is in no diff, so its content is appended to the diff file. Over the caps the run is not checked, never passed.
-  const others = spawnSync('git', ['ls-files', '--others', '--exclude-standard', '-z'], { cwd: input.cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: budget });
-  if (others.error || others.status !== 0) return unsure('git ls-files failed');
-  const untracked = others.stdout.split('\0').filter(Boolean);
+  // A new file is in no diff, so its content is appended to the diff file. Over the caps (all repos together) the run is not checked, never passed.
   if (untracked.length > MAX_UNTRACKED) return unsure('too many untracked files');
   try {
-    for (const name of untracked) {
-      const full = path.join(input.cwd, name);
+    for (const full of untracked) {
       const stat = fs.statSync(full);
       if (!stat.isFile()) continue;
       if (stat.size > MAX_UNTRACKED_BYTES) return unsure('an untracked file is over 1 MB');
@@ -98,11 +168,11 @@ try {
     const part = `${file}.${process.pid}.tmp`;
     fs.writeFileSync(part, JSON.stringify({ verdict: result.verdict, digest: result.digest, time: new Date().toISOString() }));
     try { fs.renameSync(part, file); } catch (e) { fs.rmSync(part, { force: true }); throw e; }
-  } else warn(result.reason);
+  } else if (!result.skipped) warn(result.reason);
   fs.mkdirSync(runs, { recursive: true });
   fs.appendFileSync(path.join(runs, 'tripwire.jsonl'), `${JSON.stringify({
     time: new Date().toISOString(), session: String(input.session_id ?? ''), agent: input.agent_id, role: String(input.agent_type ?? 'unknown'),
-    verdict: result.verdict ?? 'no-verdict', reason: result.reason,
+    verdict: result.verdict ?? (result.skipped ? 'skipped' : 'no-verdict'), reason: result.reason,
   })}\n`);
 } catch (e) {
   warn(`failed: ${e.message}`);

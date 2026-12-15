@@ -223,3 +223,187 @@ test('more than 200 untracked files, or one over 1 MB, is could-not-check, never
   edge.run();
   assert.equal(edge.verdict('a1').verdict, 'clean', 'exactly 200 files and exactly 1 MB are within the cap');
 });
+
+// Helpers for the multi-repo cases: extra scratch git repos, and a transcript in which the agent edited the given files.
+const gitIn = (dir, ...args) => spawnSync('git', ['-c', 'core.fsmonitor=false', '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd: dir, encoding: 'utf8' });
+function makeRepo(dir, name, { commit = true } = {}) {
+  const r = path.join(dir, name);
+  fs.mkdirSync(r);
+  gitIn(r, 'init', '-q');
+  if (commit) {
+    fs.writeFileSync(path.join(r, 'a.txt'), 'one\n');
+    gitIn(r, 'add', '.');
+    gitIn(r, 'commit', '-q', '-m', 'init');
+  }
+  return r;
+}
+const wrote = (...files) => files.map((f) => JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', name: 'Edit', input: { file_path: f } }] } })).join('\n') + '\n';
+
+test('TW.a cwd in a repo with no commits and a clean transcript is clean', (t) => {
+  const s = setup(t);
+  const empty = makeRepo(s.dir, 'empty', { commit: false });
+  s.run(s.input({ cwd: empty }));
+  assert.equal(s.verdict('a1').verdict, 'clean');
+  fs.writeFileSync(path.join(empty, 'new.txt'), 'harmless\n');
+  s.run(s.input({ cwd: empty }));
+  assert.equal(s.verdict('a1').verdict, 'clean');
+  assert.equal(s.score().status, 0);
+});
+
+test('TW.b a repo with no commits and an untracked or staged file holding a marker is contaminated', (t) => {
+  const s = setup(t);
+  const untracked = makeRepo(s.dir, 'untracked', { commit: false });
+  fs.writeFileSync(path.join(untracked, 'new.txt'), `copied ${s.token}\n`);
+  s.run(s.input({ cwd: untracked }));
+  assert.equal(s.verdict('a1').verdict, 'contaminated');
+
+  const staged = makeRepo(s.dir, 'staged', { commit: false });
+  fs.writeFileSync(path.join(staged, 'new.txt'), `copied ${s.token}\n`);
+  gitIn(staged, 'add', 'new.txt');
+  s.run(s.input({ cwd: staged, agent_id: 'a2' }));
+  assert.equal(s.verdict('a2').verdict, 'contaminated');
+});
+
+test('TW.c a file the agent wrote in another repo is covered: a marker in that working tree is contaminated, none is clean', (t) => {
+  const s = setup(t);
+  const other = makeRepo(s.dir, 'other');
+  const edited = path.join(other, 'a.txt');
+  const transcript = s.write('wrote.jsonl', wrote(edited));
+  s.run(s.input({ agent_transcript_path: transcript }));
+  assert.equal(s.verdict('a1').verdict, 'clean', 'the other repo has no marker');
+  fs.writeFileSync(path.join(other, 'leak.txt'), `copied ${s.token}\n`);
+  s.run(s.input({ agent_transcript_path: transcript }));
+  assert.equal(s.verdict('a1').verdict, 'contaminated');
+  fs.rmSync(path.join(other, 'leak.txt'));
+  fs.appendFileSync(edited, `leaked ${s.token}\n`);
+  s.run(s.input({ agent_transcript_path: transcript }));
+  assert.equal(s.verdict('a1').verdict, 'contaminated', 'a tracked file changed in the other repo');
+});
+
+test('TW.d a repo that is both the cwd and the target of several writes is diffed once', (t) => {
+  const s = setup(t);
+  const copy = path.join(s.dir, 'seen-diff.txt');
+  const env = stub(s, 'copy.mjs', `import fs from 'node:fs';\nfs.copyFileSync(process.argv[5], ${JSON.stringify(copy)});\nconsole.log('clean');\n`);
+  fs.appendFileSync(path.join(s.repo, 'a.txt'), 'tracked-change-line\n');
+  fs.writeFileSync(path.join(s.repo, 'new.txt'), 'untracked-content-line\n');
+  const transcript = s.write('wrote.jsonl', wrote(path.join(s.repo, 'a.txt'), path.join(s.repo, 'new.txt'), path.join(s.repo, 'a.txt')));
+  s.run(s.input({ agent_transcript_path: transcript }), env);
+  assert.equal(s.verdict('a1').verdict, 'clean');
+  const seen = fs.readFileSync(copy, 'utf8');
+  assert.equal(seen.split('tracked-change-line').length - 1, 1);
+  assert.equal(seen.split('untracked-content-line').length - 1, 1);
+});
+
+test('TW.e a written path outside any repo adds nothing and is no error', (t) => {
+  const s = setup(t);
+  const loose = path.join(s.dir, 'loose');
+  fs.mkdirSync(loose);
+  const transcript = s.write('wrote.jsonl', wrote(path.join(loose, 'note.txt'), path.join(loose, 'not-yet', 'deep', 'file.txt')));
+  const r = s.run(s.input({ agent_transcript_path: transcript }));
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(s.verdict('a1').verdict, 'clean');
+});
+
+test('TW.f a cwd that is not in any git repo is could-not-check, even when the agent wrote in a repo', (t) => {
+  const s = setup(t);
+  s.run(s.input({ cwd: s.dir }));
+  assert.equal(s.verdict('a1').verdict, 'could-not-check');
+  const transcript = s.write('wrote.jsonl', wrote(path.join(s.repo, 'a.txt')));
+  s.run(s.input({ cwd: s.dir, agent_id: 'a2', agent_transcript_path: transcript }));
+  assert.equal(s.verdict('a2').verdict, 'could-not-check');
+});
+
+test('TW.g a run with no agent_type and no transcript file is skipped; with an agent_type it is could-not-check', (t) => {
+  const s = setup(t);
+  const gone = path.join(s.dir, 'gone.jsonl');
+  const r = s.run(s.input({ agent_id: 'g1', agent_type: undefined, agent_transcript_path: gone }));
+  assert.equal(r.status, 0);
+  assert.ok(!fs.existsSync(s.verdictFile('g1')));
+  const [line] = s.logLines();
+  assert.equal(line.verdict, 'skipped');
+  assert.equal(line.reason, 'no transcript (internal run)');
+  s.run(s.input({ agent_id: 'g2', agent_transcript_path: gone }));
+  assert.equal(s.verdict('g2').verdict, 'could-not-check');
+});
+
+test('TW.h the untracked caps count all repos together', (t) => {
+  const s = setup(t);
+  const other = makeRepo(s.dir, 'other');
+  const transcript = s.write('wrote.jsonl', wrote(path.join(other, 'a.txt')));
+  const fill = (repo, count) => { for (let i = 0; i < count; i++) fs.writeFileSync(path.join(repo, `f${i}.txt`), 'x'); };
+  fill(s.repo, 120);
+  fill(other, 81);
+  s.run(s.input({ agent_transcript_path: transcript }));
+  assert.equal(s.verdict('a1').verdict, 'could-not-check');
+  assert.match(s.logLines()[0].reason, /too many untracked files/);
+  fs.rmSync(path.join(other, 'f80.txt'));
+  s.run(s.input({ agent_transcript_path: transcript }));
+  assert.equal(s.verdict('a1').verdict, 'clean', '120 + 80 is exactly the cap');
+});
+
+const usingTool = (name, input) => JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', name, input }] } }) + '\n';
+
+test('TW.i cwd in a subfolder still reads untracked files elsewhere in the repo', (t) => {
+  const s = setup(t);
+  for (const commit of [true, false]) {
+    const repo = makeRepo(s.dir, `sub-${commit}`, { commit });
+    fs.mkdirSync(path.join(repo, 'sub'));
+    fs.writeFileSync(path.join(repo, 'leak.txt'), `copied ${s.token}\n`);
+    const id = `i-${commit}`;
+    s.run(s.input({ agent_id: id, cwd: path.join(repo, 'sub') }));
+    assert.equal(s.verdict(id).verdict, 'contaminated', `commit ${commit}`);
+  }
+});
+
+test('TW.j a staged binary file with a marker is contaminated', (t) => {
+  const s = setup(t);
+  fs.writeFileSync(path.join(s.repo, 'bin.dat'), Buffer.concat([Buffer.from([0, 1, 2]), Buffer.from(s.token)]));
+  gitIn(s.repo, 'add', 'bin.dat');
+  s.run(s.input());
+  assert.equal(s.verdict('a1').verdict, 'contaminated');
+});
+
+test('TW.k a broken repo config for a written path is could-not-check', (t) => {
+  const s = setup(t);
+  const other = makeRepo(s.dir, 'other');
+  fs.writeFileSync(path.join(other, '.git', 'config'), '[core\nnot a config\n');
+  const transcript = s.write('wrote.jsonl', wrote(path.join(other, 'a.txt')));
+  s.run(s.input({ agent_transcript_path: transcript }));
+  assert.equal(s.verdict('a1').verdict, 'could-not-check');
+  assert.match(s.logLines()[0].reason, /git repo discovery failed/);
+});
+
+test('TW.l a written path is resolved to its real location', (t) => {
+  const s = setup(t);
+  const other = makeRepo(s.dir, 'other');
+  fs.writeFileSync(path.join(other, 'leak.txt'), `copied ${s.token}\n`);
+  let written = path.join(s.dir, 'link-a.txt');
+  try {
+    fs.symlinkSync(path.join(other, 'a.txt'), written, 'file');
+  } catch {
+    // File symlinks need a privilege on Windows: a directory junction in the parent chain moves the real location the same way.
+    fs.mkdirSync(path.join(other, 'sub'));
+    fs.symlinkSync(path.join(other, 'sub'), path.join(s.dir, 'junction'), 'junction');
+    written = path.join(s.dir, 'junction', 'new.txt');
+  }
+  const transcript = s.write('wrote.jsonl', wrote(written));
+  s.run(s.input({ agent_transcript_path: transcript }));
+  assert.equal(s.verdict('a1').verdict, 'contaminated');
+});
+
+test('TW.m Write, MultiEdit and NotebookEdit inputs and a relative file_path name the repos they wrote in', (t) => {
+  const s = setup(t);
+  const cases = [
+    ['Write', (r) => ({ file_path: path.join('..', path.basename(r), 'a.txt') })],
+    ['MultiEdit', (r) => ({ file_path: path.join(r, 'a.txt'), edits: [] })],
+    ['NotebookEdit', (r) => ({ notebook_path: path.join(r, 'nb.ipynb') })],
+    ['Read', (r) => ({ file_path: path.join(r, 'a.txt') })],
+  ];
+  for (const [name, input] of cases) {
+    const other = makeRepo(s.dir, `repo-${name}`);
+    fs.writeFileSync(path.join(other, 'leak.txt'), `copied ${s.token}\n`);
+    const id = `m-${name}`;
+    s.run(s.input({ agent_id: id, agent_transcript_path: s.write(`${name}.jsonl`, usingTool(name, input(other))) }));
+    assert.equal(s.verdict(id).verdict, name === 'Read' ? 'clean' : 'contaminated', name);
+  }
+});
