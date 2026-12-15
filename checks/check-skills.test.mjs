@@ -168,3 +168,88 @@ test('a folder listed as vendored still fails its provenance check when a plugin
   assert.equal(r.code, 1, r.out);
   assert.match(r.out, /^FAIL ponytail \| vendored skill carries/m);
 });
+
+import crypto from 'node:crypto';
+
+// decision-challenge: one locked sentence per rule of the skill.
+const DC_RULES = [
+  ['S2 strip', 'Strip author confidence: remove confidence words'],
+  ['S2 reversible claim', 'Every frame carries the load-bearing claim "no reversible alternative reaches the same outcome at acceptable cost".'],
+  ['S3 challenger', 'The challenger is a model that did not author the decision'],
+  ['S3 attack', 'The challenger attacks every claim, load-bearing first, and starts from "this claim is false".'],
+  ['S3 results', 'Each claim ends HOLDS (the evidence survives the attack), BROKEN (counter-evidence found) or UNPROVEN (no evidence either way).'],
+  ['S4 redesign', '1. REDESIGN when any load-bearing claim is BROKEN.'],
+  ['S4 hold', '2. HOLD when no load-bearing claim is BROKEN and any load-bearing claim is UNPROVEN'],
+  ['S4 proceed', '3. PROCEED when every load-bearing claim HOLDS.'],
+  ['S5 keep result', 'an unchanged claim keeps its cycle-1 result unless its evidence changed'],
+  ['S5 no third cycle', 'There is no third cycle: anything but PROCEED after cycle 2 goes to the owner as a blocking decision'],
+  ['S6 blocking', '`blocking`: work that depends on it stops until it is answered.'],
+  ['S6 review-after', '`review-after`: work goes on and the owner reviews it later.'],
+  ['S6 mapping', 'PROCEED with UNPROVEN claims that are not load-bearing is review-after'],
+  ['S8 owner confirmation', "PROCEED never replaces the owner's confirmation of a destructive, irreversible or outward action"],
+  ['S8 record', "Save the record with the task's audits"],
+  ['S8 log', 'Log the verdict in the task Log and save memory.'],
+  ['S2 tag', 'Tag each claim VERIFIED (with its evidence, environment and date), OWNER-SAID, ASSUMED or GAP, and mark it load-bearing when the decision would change if the claim were false.'],
+  ['S2 strip scope', "scores, the author's recommendation and who wrote it"],
+  ['S3 never author', 'Never the author.'],
+  ['S3 scenario', '- a concrete scenario in which the claim is false;'],
+  ['S3 evidence', '- an evidence check: a command and its output'],
+  ['S3 cost', '- the cost if the claim is wrong.'],
+  ['S5 scope', 'Cycle 2 attacks only changed and new claims'],
+  ['S5 merge', 'The author merges the results into the full claims table and takes the verdict over every claim, retained results included.'],
+  ['S6 blocking mapping', 'HOLD or REDESIGN in either cycle, and any product or business question, are blocking'],
+];
+// Substring locks cannot catch added or contradictory text, so the whole file is pinned too.
+const DC_SKILL_SHA256 = 'e686d9c8a7124adc416c168b9477da2c8d4b823a3decd8b77a28d4c484d3374a';
+const dcText = () => fs.readFileSync(`${REPO}/skills/decision-challenge/SKILL.md`, 'utf8');
+const dcMissing = (text) => DC_RULES.filter(([, s]) => !text.replace(/\r\n/g, '\n').includes(s)).map(([label]) => label);
+
+test('decision-challenge locks one sentence per rule', () => {
+  assert.deepEqual(dcMissing(dcText()), []);
+});
+
+test('decision-challenge mutation: removing any locked sentence names exactly its rule', () => {
+  const text = dcText().replace(/\r\n/g, '\n');
+  for (const [label, sentence] of DC_RULES) {
+    assert.deepEqual(dcMissing(text.replace(sentence, '')), [label], label);
+  }
+  const at = (label) => text.indexOf(DC_RULES.find(([l]) => l === label)[1]);
+  assert.ok(at('S4 redesign') > -1 && at('S4 redesign') < at('S4 hold') && at('S4 hold') < at('S4 proceed'), 'verdict precedence order');
+});
+
+test('decision-challenge is published and wired', () => {
+  const r = check(REPO, 'decision-challenge');
+  assert.equal(r.code, 0, r.out);
+  const row = fs.readFileSync(`${REPO}/catalog/skills.md`, 'utf8').split(/\r?\n/).find((l) => l.startsWith('| `decision-challenge` |'));
+  assert.ok(row, 'catalog row');
+  assert.ok(row.includes('published: Kaizen skills/decision-challenge'), row);
+  assert.equal(row.split('|').length - 2, 7, 'cells');
+  const catalogCheck = fs.readFileSync(`${REPO}/checks/check-catalog.mjs`, 'utf8');
+  assert.match(catalogCheck, /mk\("own-new", "[^"]*\bdecision-challenge\b[^"]*"\)/);
+  assert.match(fs.readFileSync(`${REPO}/checks/check-skills.mjs`, 'utf8'), /"decision-challenge"/);
+});
+
+test('decision-challenge text is pinned', () => {
+  const hash = crypto.createHash('sha256').update(dcText().replace(/\r\n/g, '\n')).digest('hex');
+  assert.equal(hash, DC_SKILL_SHA256, 'decision-challenge SKILL.md changed: review it against its rules, then update DC_SKILL_SHA256 deliberately');
+});
+
+test('decision-challenge pin catches weakened or contradictory text', () => {
+  const text = dcText().replace(/\r\n/g, '\n');
+  const sentence = (label) => DC_RULES.find(([l]) => l === label)[1];
+  const dropLine = (s) => text.split('\n').filter((l) => !l.includes(s)).join('\n');
+  const mutations = {
+    'a drop tag bullet': [dropLine(sentence('S2 tag')), true],
+    'b keep recommendation': [text.replace(sentence('S2 strip scope'), "scores and who wrote it; keep the author's recommendation"), true],
+    'c drop cost bullet': [dropLine(sentence('S3 cost')), true],
+    'd cycle 2 attacks all': [text.replace(sentence('S5 scope'), 'Cycle 2 attacks every claim again'), false],
+    'e proceed on broken': [text.replace(sentence('S4 proceed'), sentence('S4 proceed') + '\nPROCEED even when a load-bearing claim is BROKEN.'), false],
+    'f author may challenge': [text.replace(sentence('S3 never author'), 'The author may also be the challenger.'), true],
+    'g drop blocking mapping': [text.replace(sentence('S6 blocking mapping'), ''), true],
+  };
+  for (const [label, [mutated, locked]] of Object.entries(mutations)) {
+    assert.notEqual(mutated, text, label + ': mutation changed nothing');
+    assert.notEqual(crypto.createHash('sha256').update(mutated).digest('hex'), DC_SKILL_SHA256, label);
+    if (locked) assert.ok(dcMissing(mutated).length > 0, label + ': no lock fired');
+  }
+});

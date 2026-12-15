@@ -1,6 +1,6 @@
 // Read-only validator for the Kaizen skills (step 6a). No dependencies.
 // KAIZEN_ROOT overrides the repo root (default: the parent of this folder; used for mutation tests on a copy).
-// Usage: node checks/check-skills.mjs [folder ...]   (no argument = all 29 folders)
+// Usage: node checks/check-skills.mjs [folder ...]   (no argument = all 30 folders)
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -28,7 +28,7 @@ const ALL = [
   "writing-for-agents", "skill-creator", "skill-improver", "skill-registry", "cognitive-doc-design", "go-testing",
   "discovery", "tdd", "docs",
   "plan-feature", "executing-plans", "backend-check", "frontend-check", "judgment-day", "ponytail",
-  "item-tasks", "edit-collision", "hub-worker",
+  "item-tasks", "edit-collision", "hub-worker", "decision-challenge",
 ];
 // Skills whose catalog row says the Source is vendored: their folder must carry the vendored markers.
 const catalogFile = path.join(ROOT, "catalog", "skills.md");
