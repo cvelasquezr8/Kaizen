@@ -3,13 +3,13 @@ Read when: Writing a task table, validators, the plan judge rubric, receiving ow
 Core rule: see CORE.md, Planning gate and Done means. Plan only after `method/discovery.md` exits. Templates: `templates/tasks.md`, `templates/audit.md`. Skill: `writing-plans`.
 
 ## Feature document
-One file per Item, in the item folder: the folder that holds a work item's feature document, as the project decides. It stays outside the company repo's commits because it holds task ids. Mirror it in memory under `odd/<feature>/tasks`, refreshed at every task transition and at session close.
+One file per Item, in the item folder the project chooses. It stays outside the company repo's commits because it holds task ids. Mirror it in memory under `odd/<feature>/tasks`, refreshed at every task transition and at session close.
 Source of truth: its `## Tasks` table and its `## Final review` table. STATUS.md and AUDIT.md (skills `table-tasks`, `table-audit`) are views copied from them into the item folder. Update the document first, then the views.
-Everything about the item is written down in the item folder and in memory: changes, decisions, plans, tasks, tests, requests (messages to third parties, sent or drafted, and their replies), support scripts and tests. Nothing stays only in chat. At every task close, update the task row, the Log and the item's resume note, commit the item folder locally when it is versioned, and save memory.
+Everything about the item is written down in the item folder and in memory: changes, decisions, plans, tasks, tests, requests (messages to third parties, sent or drafted, and their replies), support scripts. Nothing stays only in chat. At every task close, update the task row, the Log and the item's resume note, commit the item folder locally when it is versioned, and save memory.
 The notes repo that holds the item folders keeps only item information: never dependency folders, clones or worktrees of project repos, anywhere in it. Project code lives in its own repo.
 Evidence: every document, capture, email or file the owner gives for an item is saved in the item's evidence folder and registered in the same turn in an evidence table (file, what it is, date, task). Files that already live elsewhere in the item keep their path, because other notes cite them.
 Order, stable parts first:
-1. Header, 3 lines plus the `Estimate:` line: goal; the base branch of each repo (also recorded in the item README, Rules); delivery strategy and test runner. Delivery default: one squash commit per repo on a separate delivery branch plus a history bundle of the work commits. Chained PRs only when the owner picks them. Put the `Estimate:` line from `metrics estimate --header` in the plan header.
+1. Header, 3 lines plus the `Estimate:` line: goal; the base branch of each repo (also recorded in the item README, Rules); delivery strategy and test runner. Delivery default: one squash commit per repo on a separate delivery branch plus a history bundle of the work commits. Chained PRs only when the owner picks them. The `Estimate:` line comes from `metrics estimate --header`.
 2. `## Specs`: S1..Sn. Quote the owner's strings, errors, commands and examples verbatim, in the owner's language. Never summarize. Add nothing the owner did not ask for.
 3. `## Risks`: risks, pre-mortem answers (assume the plan failed; why?), rollback per high task.
 4. `## Tasks`: the task table.
@@ -28,7 +28,7 @@ Workers read down to `## Log` and report which S# they covered. Auditors read th
 ## Validators
 - Every task and subtask has one runnable command and one `Expected:` line, written before work starts.
 - The command can fail. No `echo ok`, no check of its own output only.
-- Done = the command ran, the output matched `Expected:`, the output is recorded. Two auditors follow (CORE.md, Done means).
+- Done = the command ran, its output matched `Expected:` and is recorded. Two auditors follow (CORE.md, Done means).
 - Hidden judge tests are separate (`method/judges.md`). In a task table their validator is `node tools/judge/judge.mjs test <item> <task>`, never a store path.
 Example: `npm test -- export.spec`; `Expected:` 12 passed, 0 failed.
 
@@ -41,7 +41,8 @@ Hard gates, checked before scoring. Any failure means not approved, whatever the
 - (d) No open blocking gap.
 - (e) The paired audit table exists, with validators.
 - (f) Every task has a risk flag; one with a trigger or signal (`method/discovery.md`, Risk flag) is high and has its `## Risks` entry.
-Score each row full, half or zero. Nothing between. Based on INVEST, Definition of Ready and a pre-mortem.
+- (g) Each confirmed risk of a high task has an executable validator, or, if not reproducible, a residual-risk entry with evidence.
+Score each row full, half or zero. Based on INVEST, Definition of Ready and a pre-mortem.
 
 | Criterion | Points | Full / half / zero |
 | --- | --- | --- |
