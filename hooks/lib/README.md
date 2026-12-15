@@ -8,6 +8,7 @@ Shared libraries of the guard hooks. Plain Node 20+, no dependencies. Guards imp
 | `path-policy.mjs` | `normalizePath`, `isInside`, `sensitiveKind`: one path normalizer (separators, drive letters, MSYS, `~`, UNC, `..`, links and junctions) and the list of sensitive paths. |
 | `token-shapes.mjs` | `tokenClass(text)`: the class of the first token shape found (GitHub, `sk` key, AWS, Slack, private key header), or null; never the match itself. |
 | `item-ledger.mjs` | `await recordInItem(itemDir, kind, fields, key)`: appends one row to an item's `metrics/ledger.jsonl` through `tools/metrics/ledger.mjs` (imported on demand). Refuses a `metrics/` folder or ledger that is a link out of the item folder; returns `null` when a row of that kind with the same `key` field already exists. Used by `item-context` and `task-close-check`. |
+| `board-rows.mjs` | `boardRows(text)`: `{ main, stray, first }` of a `STATUS.md`: the data rows of its main table (first table with Task and State columns), how many task rows sit outside it and the 1-based line of the first one (0 when none). Also `findColumns`, `cells`, `plain`. Used by `task-close-check`. |
 | `guard-report.mjs` | `node guard-report.mjs`: per guard the would-deny count, distinct sessions, hatch and allowlist uses and the last 10 would-deny lines. Exit 3 when there is no data. |
 
 ## Writing a guard
@@ -42,4 +43,4 @@ The guard home is the `kaizen/` folder the guard was installed into, found from 
 - `KAIZEN_GUARD_FORCE_FAIL=<guard name>`: makes that guard, and no other, fail at once, to prove a crash blocks the call. Any other value crashes nothing.
 
 ## Tests
-`node --test hooks/lib/guard-core.test.mjs`, `shell-parse.test.mjs`, `path-policy.test.mjs`, `guard-report.test.mjs`, `item-ledger.test.mjs`.
+`node --test hooks/lib/guard-core.test.mjs`, `shell-parse.test.mjs`, `path-policy.test.mjs`, `guard-report.test.mjs`, `item-ledger.test.mjs`, `board-rows.test.mjs`.

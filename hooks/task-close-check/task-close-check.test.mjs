@@ -194,7 +194,11 @@ test('a table without outer pipes is parsed, and a header without a delimiter ro
   assert.equal(r.status, 2);
   assert.match(r.stderr, /task T1 is done but/);
   const noDelim = ['| Task | State |', '| T1 Export | done |', ''].join('\n');
-  silent(run(scenario(t, { text: noDelim, edited: '| T1 Export | done |' }).input));
+  // Not a table, so no audit gap for T1; its row is only a stray row, which is reported on its own.
+  const loose = run(scenario(t, { text: noDelim, edited: '| T1 Export | done |' }).input);
+  assert.equal(loose.status, 2);
+  assert.doesNotMatch(loose.stderr, /task T1 is done but/);
+  assert.match(loose.stderr, /1 task row\(s\) outside the main table \(first at line 2\)/);
 });
 
 // Malformed transcript lines.
@@ -521,4 +525,73 @@ test('CC.n with every close present, each item ledger is read once', (t) => {
   assert.equal(r.status, 0, r.stderr);
   assert.equal(r.stderr, '');
   assert.equal(fs.readFileSync(count, 'utf8'), '3');
+});
+
+// Stray task rows: rows of a task board that sit outside its main table.
+const headLine = '| Task | State | Validator | Expected |';
+const delimLine = '| --- | --- | --- | --- |';
+const strayGap = (file, n, at) => `${file}: ${n} task row(s) outside the main table (first at line ${at}); move them into the table`;
+
+test('SR.a rows above the title of an edited board exit 2 with the exact stray line', (t) => {
+  const s = scenario(t, { text: ['| T8 early | done | `x` | y |', '| T9 early | pending | `x` | y |', '# Status', '', headLine, delimLine, '| T1 a | pending | `x` | y |', ''].join('\n') });
+  const r = run(s.input);
+  assert.equal(r.status, 2);
+  const lines = r.stderr.trimEnd().split(/\r?\n/);
+  assert.equal(lines.length, 2);
+  assert.equal(lines[0], strayGap(s.status, 2, 1));
+  assert.match(lines[1], /^Before stopping: /);
+});
+
+test('SR.b an edited clean board with its audits and a mem_save is silent', (t) => {
+  silent(run(scenario(t, { rows: [done, '| T2 Next | pending | `x` | y | S2 |'], reports: ['T1-validator.md', 'T1-codex.md'] }).input));
+});
+
+test('SR.c strays in a board this session did not edit are not reported', (t) => {
+  const s = scenario(t, { text: ['| T8 early | done | `x` | y |', '# Status', '', headLine, delimLine, ''].join('\n'), calls: ['Write'] });
+  silent(run(s.input));
+});
+
+test('SR.d stop_hook_active exits 0 even with strays', (t) => {
+  const s = scenario(t, { text: ['| T8 early | done | `x` | y |', '# Status', '', headLine, delimLine, ''].join('\n') });
+  silent(run({ ...s.input, stop_hook_active: true }));
+});
+
+test('SR.e a legend table, a fenced example and prose with a pipe are not strays', (t) => {
+  const text = ['# Status', '', headLine, delimLine, '| T1 a | pending | `x` | y |', '', '| Name | Value |', '|---|---|', '| Meaning | done |', '',
+    '```', '| Task | State |', '|---|---|', '| T9 x | done |', '```', '', 'A state a | done and pending | is shown above.', ''].join('\n');
+  silent(run(scenario(t, { text }).input));
+});
+
+test('SR.f a blank-line split and a second task table count together, first at the right line', (t) => {
+  const text = ['# Status', '', headLine, delimLine, '| T1 a | pending | `x` | y |', '', '| T2 b | pending | `x` | y |', '', '## More', '', headLine, delimLine, '| T3 c | done | `x` | y |', '| T4 d | pending | `x` | y |', ''].join('\n');
+  const s = scenario(t, { text });
+  const r = run(s.input);
+  assert.equal(r.status, 2);
+  assert.equal(r.stderr.trimEnd().split(/\r?\n/)[0], strayGap(s.status, 3, 7));
+});
+
+test('SR.g strays and a done row missing its audits are both listed, the audit line unchanged', (t) => {
+  const text = ['| T8 early | pending | `x` | y |', '# Status', '', headLine, delimLine, done, ''].join('\n');
+  const s = scenario(t, { text, edited: done });
+  const r = run(s.input);
+  assert.equal(r.status, 2);
+  const lines = r.stderr.trimEnd().split(/\r?\n/);
+  assert.ok(lines.includes(strayGap(s.status, 1, 1)), r.stderr);
+  assert.ok(lines.includes(`${s.status}: task T1 is done but audits/T1-validator.md is missing`), r.stderr);
+  assert.ok(lines.includes(`${s.status}: task T1 is done but audits/T1-codex.md is missing`), r.stderr);
+  assert.match(lines.at(-1), /^Before stopping: /);
+});
+
+test('SR.h a missing board-rows library makes the hook exit 0 with one stderr line', (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-close-check-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const copy = path.join(tmp, 'hooks', 'task-close-check', 'task-close-check.mjs');
+  fs.mkdirSync(path.dirname(copy), { recursive: true });
+  fs.copyFileSync(script, copy);
+  const s = scenario(t, { text: ['| T8 early | done | `x` | y |', '# Status', '', headLine, delimLine, ''].join('\n') });
+  const r = spawnSync(process.execPath, [copy], { input: JSON.stringify(s.input), encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  const lines = r.stderr.trimEnd().split(/\r?\n/);
+  assert.equal(lines.length, 1, r.stderr);
+  assert.ok(lines[0].startsWith('task-close-check: '), r.stderr);
 });

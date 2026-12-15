@@ -11,6 +11,8 @@
 // mcp__engram__mem_save call (or a Bash call running tools/memory-fallback `save`) after the last STATUS.md edit is
 // required only when at least one task counts. A
 // STATUS.md that cannot be read (for example deleted) is skipped with one stderr line and never causes exit 2 by itself.
+// Task rows outside the main table (above the title, after a blank line inside it, in a second task table) are one more gap per
+// edited STATUS.md, because no reader counts them.
 // Exit 2 with one gap per stderr line makes the agent keep working; it nudges once (stop_hook_active ends the loop).
 // Any failure of the hook itself exits 0 with a message on stderr: it never blocks on its own error.
 // Before those checks, on every Stop event, it writes the missing `close` ledger row of each `done` row updated today in the
@@ -28,6 +30,15 @@ try {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('not a JSON object');
 } catch (e) {
   console.error(`task-close-check: cannot read the hook input: ${e.message}`);
+  process.exit(0);
+}
+
+// A failure to load the shared board reader is the hook's own failure: fail open like every other one.
+let boardRows, cells, findColumns, plain;
+try {
+  ({ boardRows, cells, findColumns, plain } = await import('../lib/board-rows.mjs'));
+} catch (e) {
+  console.error(`task-close-check: cannot load the board reader: ${e.message.replace(/\s+/g, ' ')}`);
   process.exit(0);
 }
 
@@ -71,36 +82,6 @@ try {
   });
 } catch (e) {
   transcriptError = e;
-}
-
-const cells = (l) => l.trim().replace(/^\|/, '').replace(/\|$/, '').split(/(?<!\\)\|/).map((c) => c.trim());
-const plain = (c) => c.replace(/[`*]/g, '').trim();
-
-// Column positions and data rows (cells) of the first table that has Task and State columns (and Updated, when asked). A table is a header row
-// plus a delimiter row of the same width (cells of ---, optional colons); outer pipes are optional; fenced code
-// blocks are skipped. The data rows run until the first line that is not a table row (blank or without a pipe).
-function findColumns(text, needUpdated = false) {
-  const lines = text.split(/\r?\n/);
-  let fence = '';
-  for (let i = 0; i + 1 < lines.length; i++) {
-    const fenceMark = lines[i].trim().match(/^(```|~~~)/)?.[1];
-    if (fenceMark) {
-      fence = fence ? (fence === fenceMark ? '' : fence) : fenceMark;
-      continue;
-    }
-    if (fence || !lines[i].includes('|')) continue;
-    const head = cells(lines[i]);
-    const delim = cells(lines[i + 1]);
-    if (head.length < 2 || delim.length !== head.length || !delim.every((c) => /^:?-{3,}:?$/.test(c))) continue;
-    const names = head.map((c) => plain(c).toLowerCase());
-    const [task, state, validator, updated] = ['task', 'state', 'validator', 'updated'].map((n) => names.indexOf(n));
-    if (task >= 0 && state >= 0 && (!needUpdated || updated >= 0)) {
-      const rows = [];
-      for (let j = i + 2; j < lines.length && lines[j].trim() && lines[j].includes('|'); j++) rows.push(cells(lines[j]));
-      return { task, state, validator, updated, rows };
-    }
-  }
-  return null;
 }
 
 // First token of the Task cell that looks like an id (letters then digits), without surrounding punctuation or emoji.
@@ -200,6 +181,8 @@ for (const [file, pieces] of statusEdits) {
     console.error(`task-close-check: cannot read ${file}, skipped`);
     continue;
   }
+  const { stray, first } = boardRows(text);
+  if (stray) gaps.push(`${file}: ${stray} task row(s) outside the main table (first at line ${first}); move them into the table`);
   const cols = findColumns(text);
   if (!cols) continue;
   const isDone = (c) => plain(c[cols.state] ?? '').replace(/[^A-Za-z]/g, '').toLowerCase() === 'done';
