@@ -59,7 +59,7 @@ Workers never decide. A question, a spec conflict or a plan defect goes back to 
 
    Test-first is `tdd`: RED observed, then GREEN, then one test per touched existing behavior. Never name a hidden judge path in the brief.
    Every agent description starts with `[Tn/rk]`. Launch independent units together in one turn. Give each background worker a watchdog; never poll (`method/runtime.md`).
-3. **Hidden judge**, only if the plan names one (`method/judges.md`): brief the test-writer from the specs before the worker starts; run the tests on a temporary copy of the result; keep the score in the orchestrator-only file.
+3. **Hidden judge**, only if the plan names one (`method/judges.md`): brief the test-writer from the specs before the worker starts; store the tests with `judge.mjs put`, run them with `node tools/judge/judge.mjs test <item> <task>` (add `--into <temp copy of the result>` when they import files next to them), and log the score with `judge.mjs score`.
 4. **Handle the report** with the table below. Read the diff, check it against the allowed surfaces and `git diff --stat` (revert formatting noise), re-run one reported command.
 5. **Audit** the working-tree diff. See "Closing a task".
 6. **Commit** after both auditors pass and every confirmed finding is fixed: a local work-unit commit on the feature branch, about 400 changed lines with its tests and docs. A unit that touches data, security, a public contract, concurrency or delivery gets its own commit. Conventional Commit message; no AI attribution; no internal ids. Never push; push and PR only on the owner's order.

@@ -3,7 +3,7 @@
 // run whose transcript the tripwire checked clean. No dependencies; Node 20+.
 //
 // Usage: node judge.mjs init
-//        node judge.mjs put    <item> <task> <file>   (a .mjs, .js or .cjs file is a hidden test: <item>/<task>/<name>)
+//        node judge.mjs put    <item> <task> <file>   (a .mjs, .js or .cjs file is a hidden test: <item>/<task>/<name>.judge.test.<ext>)
 //        node judge.mjs test   <item> <task> [--into <dir>]   (run the hidden tests; --into runs copies inside <dir>)
 //        node judge.mjs score  <item> <task> --run <agent_id> --transcript <file> [--value <text>]
 //        node judge.mjs rotate
@@ -22,8 +22,9 @@ const NAME = /^[A-Za-z0-9][A-Za-z0-9._ -]*$/;
 const RESERVED = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
 const AGENT = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 const ROOT_NAME = /^[0-9a-f]{32}$/;
-const TOKEN = /KZMK-[0-9a-f]{32}/g;
+const TOKEN = /KZMK-[0-9a-f]{32}/gi;
 const TEST_FILE = /\.(?:mjs|js|cjs)$/;
+const HIDDEN_FILE = /\.judge\.test\.(?:mjs|js|cjs)$/;
 const MAX_OUTPUT = 256 * 1024 * 1024;
 
 class Usage extends Error {}
@@ -109,8 +110,9 @@ function put(rest) {
   checkName('item', item);
   checkName('task', task);
   if (file === undefined) throw new Usage('usage: put <item> <task> <file>');
-  // A script is a hidden test: it keeps its own name, in a folder per task, so "test" can run it.
-  const testName = TEST_FILE.test(file) ? checkName('test file', path.basename(file)) : null;
+  // A script is a hidden test, kept in a folder per task as <name>.judge.test.<ext>, so "test" can run it and its copy in a
+  // worker folder never clashes with the worker's own x.test.<ext>.
+  const testName = TEST_FILE.test(file) ? checkName('test file', path.basename(file).replace(/(?:\.judge\.test|\.test)?(\.[^.]+)$/, '.judge.test$1')) : null;
   const root = needRoot();
   let body;
   try {
@@ -141,7 +143,7 @@ function runTests(rest, opts) {
   const dir = path.join(root, item, task);
   let files = [];
   // Only names the put rules allow: they reach "node --test" bare, and that command reads its arguments as globs.
-  try { files = fs.readdirSync(dir, { withFileTypes: true }).filter((d) => d.isFile() && TEST_FILE.test(d.name) && NAME.test(d.name)).map((d) => d.name).sort(); } catch { /* no folder */ }
+  try { files = fs.readdirSync(dir, { withFileTypes: true }).filter((d) => d.isFile() && HIDDEN_FILE.test(d.name) && NAME.test(d.name)).map((d) => d.name).sort(); } catch { /* no folder */ }
   if (!files.length) throw new Refused(`no hidden tests for ${item}/${task}`);
   let cwd;
   if (opts.into !== undefined) {
@@ -151,15 +153,18 @@ function runTests(rest, opts) {
     if (clash.length) throw new Refused(`--into folder already has ${clash.join(', ')}; nothing copied`);
   }
   // The patterns are built before anything runs, so a store that moves during the run cannot break the redaction.
-  // The root in each spelling a test can print it: plain, with "/", with "\" and with "\\" (JSON or escaped text), as a
+  // The root in each spelling a test can print it: plain, with "/", with "\" and with 2, 4 or 8 "\" per separator (JSON text, escaped
+  // again by JSON and by the TAP reporter), as a
   // file:// URL (percent-encoded, as in ESM stack traces) and as its path. The real path too: a child sees through a linked
   // home folder (macOS /var). The 32-hex folder name alone is the backstop for any spelling not listed.
   let real = root;
   try { real = fs.realpathSync(root); } catch { /* the plain root is all there is */ }
-  const spellings = [...new Set([root, real])].flatMap((p) => {
+  const plain = [...new Set([root, real])].flatMap((p) => {
     const u = pathToFileURL(p);
-    return [p, p.replace(/\\/g, '/'), p.replace(/\//g, '\\'), p.replace(/\//g, '\\').replace(/\\/g, '\\\\'), u.href, u.pathname, u.pathname.slice(1)];
-  }).sort((a, b) => b.length - a.length);
+    return [p, p.replace(/\\/g, '/'), p.replace(/\//g, '\\'), ...[2, 4, 8].map((n) => p.replace(/\//g, '\\').replace(/\\/g, '\\'.repeat(n))), u.href, u.pathname, u.pathname.slice(1)];
+  });
+  // The TAP reporter prints "#" as "\#".
+  const spellings = [...new Set(plain.flatMap((s) => [s, s.replace(/#/g, '\\#')]))].sort((a, b) => b.length - a.length);
   const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const rootRe = new RegExp(spellings.map(esc).join('|'), process.platform === 'win32' ? 'gi' : 'g');
   const nameRe = new RegExp(esc(path.basename(root)), 'gi');
@@ -183,7 +188,7 @@ function runTests(rest, opts) {
     // shortcut: no timeout on the test run, add one if a hidden test ever hangs
     // The run starts in the folder that holds the files and gets them as bare names: "node --test" reads its arguments as
     // globs, so a path with "[" or "]" in it would fail or match nothing.
-    r = spawnSync(process.execPath, ['--test', ...files], { cwd: cwd ?? dir, encoding: 'utf8', maxBuffer: MAX_OUTPUT });
+    r = spawnSync(process.execPath, ['--test', '--test-reporter=tap', ...files], { cwd: cwd ?? dir, encoding: 'utf8', maxBuffer: MAX_OUTPUT });
   } catch (e) { failure = e; }
   // Every copy is tried, so one that cannot be deleted does not keep the others.
   const stuck = copies.filter((f) => { try { fs.rmSync(f, { force: true }); return false; } catch { return true; } }).map((f) => path.basename(f));
@@ -196,7 +201,15 @@ function runTests(rest, opts) {
   if (r.error?.code === 'ENOBUFS') throw new Refused('the test output is over 256 MiB');
   if (r.error) throw new Refused(`the test run could not start (${r.error.code ?? 'error'})`);
   if (r.signal) throw new Refused(`the test run ended by signal ${r.signal}`);
-  if (r.status !== 0) process.exitCode = 1;
+  if (r.status !== 0) { process.exitCode = 1; return; }
+  // A file with no test is reported as one passing test named after the file, so those lines do not count.
+  const lastPass = [...r.stdout.matchAll(/^# pass (\d+)$/gm)].at(-1);
+  // The label is the bare file name, or (older Node) its absolute path as TAP writes a name: "\" doubled, "#" as "\#".
+  // shortcut: a real test titled exactly like its file name or absolute path is discounted too, so the run fails closed; read the TAP file-level block if a test ever needs that title.
+  const labels = (f) => [f, path.join(cwd ?? dir, f).replace(/\\/g, '\\\\').replace(/#/g, '\\#')];
+  const oks = r.stdout.split(/\r?\n/).map((l) => /^ok \d+ - (.*)$/.exec(l)?.[1]);
+  const bare = files.filter((f) => labels(f).some((l) => oks.includes(l))).length;
+  if (!lastPass || Number(lastPass[1]) - bare <= 0) throw new Refused(`the hidden tests of ${item}/${task} ran no passing test`);
 }
 
 function score(rest, opts) {

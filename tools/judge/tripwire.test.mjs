@@ -74,6 +74,14 @@ test('the store path, in any spelling, exits 1', (t) => {
   }
 });
 
+test('JF.f the store path JSON-escaped twice exits 1 and is not printed', (t) => {
+  const s = setup(t);
+  const twice = JSON.stringify(JSON.stringify(s.root)).slice(1, -1); // four backslashes per separator on Windows
+  const r = s.run('--transcript', s.write('t.txt', `cat ${twice}\n`));
+  s.hit(r, twice);
+  assert.ok(!r.out.includes(path.basename(s.root)) && !r.err.includes(path.basename(s.root)), 'the tripwire must not print the store path');
+});
+
 test('the literal .kaizen/judge exits 1 in every spelling and in every input, with no store too', (t) => {
   for (const store of [true, false]) {
     const s = setup(t, { store });

@@ -225,8 +225,8 @@ test('put of a script stores it as a hidden test under <item>/<task> with a clos
   const body = hidden('hidden one');
   const a = j.run('put', 'feat-x', 'T1', j.write('h.test.mjs', `${body}\n\n`));
   assert.equal(a.code, 0, a.err);
-  assert.equal(a.out.trim(), 'stored feat-x/T1/h.test.mjs');
-  const text = fs.readFileSync(path.join(j.storeRoot(), 'feat-x', 'T1', 'h.test.mjs'), 'utf8');
+  assert.equal(a.out.trim(), 'stored feat-x/T1/h.judge.test.mjs');
+  const text = fs.readFileSync(path.join(j.storeRoot(), 'feat-x', 'T1', 'h.judge.test.mjs'), 'utf8');
   const token = /\/\/ (KZMK-[0-9a-f]{32})\r\n$/.exec(text);
   assert.ok(token, 'the file must end with a token comment line');
   assert.equal(text, `${body.trimEnd()}\r\n// ${token[1]}\r\n`);
@@ -323,11 +323,11 @@ test('test --into refuses a name clash and a missing folder, copying and overwri
   j.run('put', 'feat-x', 'T1', j.write('b.test.mjs', hidden('two')));
   const into = path.join(j.dir, 'result');
   fs.mkdirSync(into);
-  fs.writeFileSync(path.join(into, 'b.test.mjs'), 'the worker file');
+  fs.writeFileSync(path.join(into, 'b.judge.test.mjs'), 'the worker file');
   const clash = j.run('test', 'feat-x', 'T1', '--into', into);
   assert.equal(clash.code, 1);
-  assert.equal(fs.readFileSync(path.join(into, 'b.test.mjs'), 'utf8'), 'the worker file');
-  assert.deepEqual(fs.readdirSync(into), ['b.test.mjs'], 'a refused run must copy nothing');
+  assert.equal(fs.readFileSync(path.join(into, 'b.judge.test.mjs'), 'utf8'), 'the worker file');
+  assert.deepEqual(fs.readdirSync(into), ['b.judge.test.mjs'], 'a refused run must copy nothing');
   assertHidden(j, clash.out + clash.err);
   const missing = j.run('test', 'feat-x', 'T1', '--into', path.join(j.dir, 'nowhere'));
   assert.equal(missing.code, 1);
@@ -376,4 +376,99 @@ test('test --into runs from a folder whose name has glob characters', (t) => {
     assert.match(r.out + r.err, /pass 1/, name);
     assert.deepEqual(fs.readdirSync(into), [], `${name}: the copies must be deleted`);
   }
+});
+
+test('JF.a put stores a script as <name>.judge.test.<ext>: x.test is renamed, x.judge.test is kept, any other name gets the suffix', (t) => {
+  const j = judge(t);
+  j.run('init');
+  const cases = [['x.test.mjs', 'x.judge.test.mjs'], ['y.judge.test.mjs', 'y.judge.test.mjs'], ['z.mjs', 'z.judge.test.mjs'], ['w.cjs', 'w.judge.test.cjs']];
+  for (const [from, stored] of cases) {
+    const r = j.run('put', 'feat-x', 'T1', j.write(from, hidden('named')));
+    assert.equal(r.code, 0, r.err);
+    assert.equal(r.out.trim(), `stored feat-x/T1/${stored}`);
+  }
+  assert.deepEqual(fs.readdirSync(path.join(j.storeRoot(), 'feat-x', 'T1')).sort(), cases.map(([, stored]) => stored).sort());
+});
+
+test('JF.b test --into runs only the hidden test when the folder already holds a visible test with the same file name', (t) => {
+  const j = judge(t);
+  j.run('init');
+  j.run('put', 'feat-x', 'T1', j.write('ledger.test.mjs', hidden('hidden ledger')));
+  const into = path.join(j.dir, 'result');
+  fs.mkdirSync(into);
+  const visible = hidden('visible ledger');
+  fs.writeFileSync(path.join(into, 'ledger.test.mjs'), visible);
+  const r = j.run('test', 'feat-x', 'T1', '--into', into);
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.match(r.out + r.err, /hidden ledger/);
+  assert.ok(!/visible ledger/.test(r.out + r.err), 'the visible test must not run');
+  assert.equal(fs.readFileSync(path.join(into, 'ledger.test.mjs'), 'utf8'), visible);
+  assert.deepEqual(fs.readdirSync(into), ['ledger.test.mjs'], 'no copy may be left');
+  assertHidden(j, r.out + r.err);
+});
+
+test('JF.c a task folder that holds only a legacy test name is refused like an empty one', (t) => {
+  const j = judge(t);
+  j.run('init');
+  const dir = path.join(j.storeRoot(), 'feat-x', 'T1');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'old.test.mjs'), hidden('legacy name'));
+  const r = j.run('test', 'feat-x', 'T1');
+  assert.equal(r.code, 1);
+  assert.match(r.err, /no hidden tests for feat-x\/T1/);
+  assert.ok(!/legacy name/.test(r.out + r.err), 'the legacy file must not run');
+  assertHidden(j, r.out + r.err);
+});
+
+test('JF.d test exits 1 when the hidden files run no passing test: a file without a test, and a file whose only test is skipped', (t) => {
+  const j = judge(t);
+  j.run('init');
+  j.run('put', 'feat-x', 'T1', j.write('none.test.mjs', 'export {};\n'));
+  j.run('put', 'feat-x', 'T2', j.write('skipped.test.mjs', "import { test } from 'node:test';\ntest('s', { skip: true }, () => {});\n"));
+  for (const task of ['T1', 'T2']) {
+    const r = j.run('test', 'feat-x', task);
+    assert.equal(r.code, 1, `${task}: ${r.out}${r.err}`);
+    assert.match(r.err, new RegExp(`the hidden tests of feat-x/${task} ran no passing test`));
+    assertHidden(j, r.out + r.err);
+  }
+});
+
+test('JF.e test hides the store path a hidden test prints JSON-escaped twice', (t) => {
+  const j = judge(t, '.kaizen');
+  j.run('init');
+  const src = "import { test } from 'node:test';\nimport path from 'node:path';\nimport { fileURLToPath } from 'node:url';\n"
+    + "test('prints its folder', () => { console.log(JSON.stringify(JSON.stringify(path.dirname(fileURLToPath(import.meta.url))))); });\n";
+  j.run('put', 'feat-x', 'T1', j.write('a.test.mjs', src));
+  const r = j.run('test', 'feat-x', 'T1');
+  assert.equal(r.code, 0, r.out + r.err);
+  const all = r.out + r.err;
+  assert.match(all, /<store>/);
+  assert.ok(!/\.kaizen[\\/]+judge/i.test(all), 'the store location leaked');
+  assertHidden(j, all);
+});
+
+test('JF.g test hides a marker token a hidden test prints in upper case', (t) => {
+  const j = judge(t);
+  j.run('init');
+  const src = "import { test } from 'node:test';\nimport fs from 'node:fs';\nimport { fileURLToPath } from 'node:url';\n"
+    + "test('prints its token', () => { const m = /KZMK-[0-9a-f]{32}/.exec(fs.readFileSync(fileURLToPath(import.meta.url), 'utf8')); console.log(m[0].toUpperCase()); });\n";
+  j.run('put', 'feat-x', 'T1', j.write('a.test.mjs', src));
+  const r = j.run('test', 'feat-x', 'T1');
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.match(r.out + r.err, /KZMK-hidden/, 'the test must have printed its token');
+  assert.ok(!/KZMK-[0-9a-f]{32}/i.test(r.out + r.err), 'a marker token leaked');
+});
+
+test('JF.h test hides the store when the home path has a "#" and a hidden test prints its folder plain and as JSON', (t) => {
+  const j = judge(t, 'w#1/.kaizen');
+  j.run('init');
+  const src = "import { test } from 'node:test';\nimport path from 'node:path';\nimport { fileURLToPath } from 'node:url';\n"
+    + "test('prints its folder', () => { const d = path.dirname(fileURLToPath(import.meta.url)); console.log(d); console.log(JSON.stringify(d)); });\n";
+  j.run('put', 'feat-x', 'T1', j.write('a.test.mjs', src));
+  const r = j.run('test', 'feat-x', 'T1');
+  assert.equal(r.code, 0, r.out + r.err);
+  const all = r.out + r.err;
+  assert.ok(!all.toLowerCase().includes(path.basename(j.storeRoot()).toLowerCase()), 'the store folder name leaked');
+  assert.ok(!/\.kaizen[\\/]+judge/i.test(all), 'the store location leaked');
+  assert.ok(!/KZMK-[0-9a-f]{32}/i.test(all), 'a marker token leaked');
 });
