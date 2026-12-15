@@ -30,18 +30,18 @@ Pick one lane per request. Name it in one line before acting (`Kaizen: Answer`, 
 - Never clone, commit or push in a new project before the owner says which GitHub account to use. Set that identity per folder; never change the global identity or remove other credentials.
 - Never read, print or commit secrets (`.env*`, tokens, keys, credentials).
 - Never put internal ids (item numbers, task or log ids), private note paths, or people's names as the source of a decision into project code, comments, tests, fixture names, log and error messages, or commit messages, nor phrases that cite internal decisions or workflow ("hub decision", "as agreed"). Comments explain the problem, the solution and the why, author-agnostic.
-- Never create files, folders or scaffolding outside the approved work. The method's own artifacts (task document, task and audit tables, brain inbox and docs, lessons) belong to an approved Change or Item. Propose anything else in chat first.
+- Never create files, folders or scaffolding outside the approved work. The method's own artifacts (task document, task and audit tables, research inbox, gaps and topic docs, lessons) belong to an approved Change or Item. Propose anything else in chat first.
 - Never reformat untouched code (quotes, wrapping, indentation, blank lines) or run formatters on whole files. The diff shows only the requested change.
 - Never install a skill, plugin or tool before checking that nothing already installed covers it.
 - Never trust an owner answer on business logic without trying to verify it. The owner may be new to the domain.
 
 ## Planning gate (Item lane)
 - Clean goal: one sentence, what "done" means, what is out of scope, plus the owner's words verbatim.
-- Research before asking: brain, code, read-only data, docs. Produce a business brief where every rule cites evidence (file:line, query and result, link).
+- Research before asking: the item folders (and the brain when one exists), code, read-only data, docs. Produce a business brief where every rule cites evidence (file:line, query and result, link).
 - Tag every claim in a plan, research or summary: `VERIFIED` (evidence, environment and date cited), `OWNER-SAID` (not yet verified), `ASSUMED`, `GAP`.
 - Gap register: question, why it matters, how to close it, which tasks it blocks. A plan with open blocking gaps is not approved.
 - Plan judge: a model that did not write the plan scores it against the rubric. Approve only at 90/100 or more.
-- Teach-back: explain the business logic to the owner in plain words before approval, and store it in the brain.
+- Teach-back: explain the business logic to the owner in plain words before approval, and store it in the item folder (and the brain when one exists).
 - Ask the owner in rounds of numbered questions, each with a recommended answer. Only real decisions go to the owner; facts are looked up.
 - Task table rows are fixed: never renamed, translated or deleted. Only State, Validator, Detail and Updated change. A new task is a new row marked new. A task that no longer applies becomes `dropped` with its reason. A `done` row without a validator is not done.
 - Create every new task table together with its paired final-review (audit) table. Its rows also have validators.
@@ -65,10 +65,11 @@ Pick one lane per request. Name it in one line before acting (`Kaizen: Answer`, 
 - Keep memory always in sync (Engram, or the file fallback when Engram is missing): save after every decision, finding, task close or handoff. One memory project per workspace. Mirror the full task document and refresh the mirror at every task transition and at session close.
 - Write a session summary before saying done. Judge memory-save conflicts in the same turn.
 - Resolve the memory project before the first memory read and fail closed (`method/brain.md`, Memory project). A memory save never replaces the final answer, and a memory failure never blocks it.
-- Start and resume: before working, always consult memory, the brain and the item folder. When a work item or topic is named, search memory and its log first and state in one line where it stopped before acting. Before ending a session that touched it, log the next step and save memory.
-- Brain first, code second: answer from the project brain and follow its citations; open code only for what the brain lacks or to verify before editing.
-- Research goes to the brain inbox; unknowns go to its gaps list.
-- Every worked topic gets a technical doc (for developers) and a business-logic doc, classified by the project's domain axes (for an insurance rater: line of business, then carrier), inside the project brain.
+- Start and resume: before working, always consult memory, the item folder and the brain when one exists. When a work item or topic is named, search memory and its log first and state in one line where it stopped before acting. Before ending a session that touched it, log the next step and save memory.
+- Docs first, code second: answer from the item folder docs (and the brain when one exists) and follow their citations; open code only for what they lack or to verify before editing.
+- Research goes to the research inbox; unknowns go to the gaps list. Both live in the item folder.
+- Every worked topic gets a technical doc (for developers) and a business-logic doc, classified by the project's domain axes (for an insurance rater: line of business, then carrier), inside the item folder.
+- Kaizen works the same without a brain: the item folder holds what a brain would (brief, teach-back, inbox, gaps, topic docs; `method/brain.md`, Docs first). A brain, when one exists, is only an optional index on top.
 
 ## Code
 - CRLF line endings, except `*.sh` and `.husky/*` (LF).
@@ -99,7 +100,7 @@ Pick one lane per request. Name it in one line before acting (`Kaizen: Answer`, 
 | Briefing a worker, roles and models, TDD, code details (lint, CRLF exceptions, comments), relaying a blocking choice | `method/execution.md` |
 | Closing a task, auditors, hidden judge, scoring | `method/judges.md` |
 | An owner correction, a CONFIRMED finding, improving the method | `method/improve-loop.md` |
-| Memory, brain, graph queries, inbox and gaps | `method/brain.md` |
+| Memory, item folder or brain, graph queries, inbox and gaps | `method/brain.md` |
 | Git, branches, commits, merge rules, secrets, destructive actions | `method/safety.md` |
 | Free-RAM checks, watchdog, quota, handoff, Windows and macOS | `method/runtime.md` |
 | Writing technical or business docs | `method/docs.md` |

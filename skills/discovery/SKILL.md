@@ -1,6 +1,6 @@
 ---
 name: discovery
-description: "Planning gate of the Item lane. Research the system and the business rules before any plan: clean goal, research order with evidence, business brief, claim tags (VERIFIED, OWNER-SAID, ASSUMED, GAP), verification of owner claims about existing behavior, gap register, teach-back stored in the brain, numbered question rounds. Use when starting an Item or researching before a plan, when a business rule may be unknown to the owner, or when opening a new repo (\"discovery\", \"research first\"). Not for a plain question or an Answer-lane lookup. Replaces brainstorming. Hands off to writing-plans."
+description: "Planning gate of the Item lane. Research the system and the business rules before any plan: clean goal, research order with evidence, business brief, claim tags (VERIFIED, OWNER-SAID, ASSUMED, GAP), verification of owner claims about existing behavior, gap register, teach-back stored in the item folder, numbered question rounds. Use when starting an Item or researching before a plan, when a business rule may be unknown to the owner, or when opening a new repo (\"discovery\", \"research first\"). Not for a plain question or an Answer-lane lookup. Replaces brainstorming. Hands off to writing-plans."
 ---
 
 # Discovery
@@ -31,7 +31,7 @@ Each step ends on its check. Do not start the next step before the check holds.
 
 ### 2. Research first, in this order
 Stop at the first level that answers the question. Record every source next to its finding.
-1. Brain: `graphify query "<question>"`, then the index, the FAQ and past briefs and docs. New findings go to the brain inbox (inside an approved Item only).
+1. Past work: the item folders (`docs/index.md`, past briefs and docs), and the brain when one exists (`graphify query "<question>"`, its index and FAQ). New findings go to the item folder inbox (inside an approved Item only).
 2. Code: read what the system really does. Cite `file:line`.
 3. Read-only data: SELECT only, in a read-only transaction, through the project's read-only helper. Cite the query and the result. Never write.
 4. Project docs and library docs.
@@ -55,7 +55,7 @@ Classify before verifying:
 - A claim about what exists (current behavior, data, rules): verify it.
 - An owner decision about behavior that does not exist yet: it is a spec. It goes to Specs verbatim with its date and needs no evidence.
 
-Verify every `OWNER-SAID` claim, in this order: brain, code, data, primary docs.
+Verify every `OWNER-SAID` claim, in this order: item folder docs (and the brain when one exists), code, data, primary docs.
 - Evidence agrees: retag `VERIFIED` and cite it.
 - No evidence found: it stays `OWNER-SAID`. If a task depends on it, open a blocking gap.
 - Evidence contradicts: stop. Show the owner's words, the evidence and where it is. Ask which one holds. Plan on neither side meanwhile. Never correct the owner silently.
@@ -78,7 +78,7 @@ Run them with the `grilling` skill.
 
 ### 7. Teach-back
 - Explain the business logic to the owner in plain words: short sentences, the owner's language, glossary terms defined, at least one example with real numbers, claim tags visible.
-- Store it as the business doc draft in the brain (`domain/<axis 1>/<axis 2>/business.md`, see the `docs` skill). No brain yet: keep it in the item folder and move it into the brain with the first task.
+- Store it in the item folder as the business doc draft (`teach-back.md`, later `docs/<axis 1>/<axis 2>/business.md`, see the `docs` skill); the brain links it when one exists.
 - The owner confirms or corrects. A correction is logged verbatim, the brief is updated, and the teach-back repeats until the owner confirms.
 - Check: an owner confirmation exists in the log.
 
@@ -88,7 +88,7 @@ All must hold:
 - [ ] No blocking gap is open.
 - [ ] Every `VERIFIED` carries environment and date, and the challenge step ran wherever an uncertainty signal appeared.
 - [ ] The owner confirmed the teach-back.
-- [ ] The brief and the teach-back are in the brain (or the item folder when no brain exists), and memory is saved.
+- [ ] The brief and the teach-back are in the item folder (and the brain when one exists), and memory is saved.
 - [ ] The goal file (the filled copy of `templates/goal.md`) is complete.
 - [ ] Every claim carries a tag and no unverified `OWNER-SAID` is on the critical path.
 

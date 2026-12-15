@@ -11,21 +11,21 @@ File, command or test counts never decide the lane.
 Name the lane in one line before acting. If two lanes fit, take the lighter one and say what would move you up. If intent is unclear, ask one question and stay in Answer.
 
 ## Answer
-Does: read code, brain and read-only data; explain, investigate, review, compare, propose.
+Does: read code, item folders, the brain when one exists and read-only data; explain, investigate, review, compare, propose.
 Writes: nothing in the project. Memory saves are always allowed.
-Does not write: files, plans, tables, brain docs, branches.
-Reports research in chat only. Brain inbox writes happen inside an approved Change or Item. A research answer tags its claims and cites evidence (`method/discovery.md`, Claim tags).
+Does not write: files, plans, tables, topic docs, branches.
+Reports research in chat only. Research inbox writes happen inside an approved Change or Item. A research answer tags its claims and cites evidence (`method/discovery.md`, Claim tags).
 
 ## Change
 Does: one understood change, any number of files. Short plan in chat first: one validator command and one `Expected:` line. Explore in proportion, observe RED when a runnable test exists, then GREEN, then the focused test and the suite once each. A worker writes the code and tests; the orchestrator plans and owns git.
 Writes: the code, tests and docs of that change; one line in memory.
-Does not write: a feature document, a task table, discovery docs, a brain brief.
+Does not write: a feature document, a task table, discovery docs, a business brief.
 Sets the risk flag in the short plan (`method/discovery.md`, Risk flag); a high change names its risk, the pre-mortem answer and how to roll it back.
 Closes with Done means (see CORE.md). After the owner approves the plan and both auditors pass, the orchestrator makes a local work-unit commit on the feature branch (`method/safety.md`).
 
 ## Item
 Does: discovery gate, then specs in the owner's exact words, then a task table with an audit table, then task-by-task execution. Each task closes with Done means.
-Writes: goal, brief, gap register and teach-back (brain), the feature document with its log, the task table, the audit table, lessons only through the improve loop.
+Writes: goal, brief, gap register and teach-back (item folder), the feature document with its log, the task table, the audit table, lessons only through the improve loop.
 Read next: `method/discovery.md`, then `method/planning.md`.
 
 ## Switching lanes

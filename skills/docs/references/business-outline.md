@@ -1,6 +1,6 @@
 # Business doc outline
 
-Path: `<brain>/domain/<axis 1>/<axis 2>/business.md`. Audience: the owner and business people. Plain words. No code, no file paths in the body.
+Path: `<item folder>/docs/<axis 1>/<axis 2>/business.md` (the brain links it when one exists). Audience: the owner and business people. Plain words. No code, no file paths in the body.
 
 ```
 # <Topic> (business)

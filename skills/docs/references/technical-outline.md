@@ -1,6 +1,6 @@
 # Technical doc outline
 
-Path: `<brain>/domain/<axis 1>/<axis 2>/technical.md`. Audience: developers. Evidence is mandatory.
+Path: `<item folder>/docs/<axis 1>/<axis 2>/technical.md` (the brain links it when one exists). Audience: developers. Evidence is mandatory.
 
 ```
 # <Topic> (technical)

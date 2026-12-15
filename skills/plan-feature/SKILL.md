@@ -15,7 +15,7 @@ Run ALL phases in the order listed. Announce each phase before starting it. Writ
    Done when the owner answered the intent and scope questions.
 
 ### Phase 2 - Discover
-2. Invoke `discovery` (`discovery/SKILL.md`): clean goal, research first (brain, code, read-only data, docs, web), business brief, claim tags, gap register, question rounds, teach-back. It replaces open brainstorming.
+2. Invoke `discovery` (`discovery/SKILL.md`): clean goal, research first (item folders and the brain when one exists, code, read-only data, docs, web), business brief, claim tags, gap register, question rounds, teach-back. It replaces open brainstorming.
    If research opens a real owner decision, ask it as one more `grilling` round.
    Done when all discovery exit criteria hold (`discovery/SKILL.md`, Exit criteria).
 

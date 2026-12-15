@@ -12,7 +12,7 @@ Do not add a requirement the owner did not ask for. Mark assumptions as assumpti
 
 ## Research first
 The owner may be new to the domain, so facts are looked up, not asked. Go in this order and stop when the question is answered:
-1. Brain: query it first (`graphify query`, the index, past briefs and docs). Save new findings to its inbox. Inbox writes happen inside an approved Change or Item; in the Answer lane report research in chat only.
+1. Past work: the item folders, and the brain when one exists (`graphify query`, the index, past briefs and docs). Save new findings to the item folder inbox. Inbox writes happen inside an approved Change or Item; in the Answer lane report research in chat only.
 2. Code: read what the system really does. Cite file:line.
 3. Read-only data: SELECT-only access in a read-only transaction. Cite the query and the result. Never write.
 4. Docs: the project's own docs and library docs.
@@ -29,7 +29,7 @@ This is the one definition; other docs link here. Tag every claim about existing
 - `ASSUMED`: inferred or from a weak source.
 - `GAP`: unknown and needed.
 An owner decision about desired behavior that does not exist yet is a spec, not a claim. It goes into Specs verbatim with its date and needs no evidence. Only claims about what exists need verification.
-Verify every OWNER-SAID claim: brain, then code, then data, then primary docs.
+Verify every OWNER-SAID claim: item folder docs (brain if any), then code, then data, then primary docs.
 - Evidence agrees: retag VERIFIED and cite it.
 - No evidence found: it stays OWNER-SAID. If a task depends on it, it becomes a blocking gap.
 - Evidence contradicts: stop. Show the owner's words, the evidence and where it is. Ask which one holds. Do not plan on either side meanwhile, and never correct the owner silently.
@@ -56,7 +56,7 @@ A counterexample is a contradiction: the rule becomes a blocking GAP until the o
 `templates/gaps.md`: one row per unknown (question, why it matters, how to close it, tasks it blocks, state). Close by lookup first; ask the owner only for decisions. A blocking gap stops approval. A non-blocking gap is logged and carried as a follow-up.
 
 ## Teach-back
-Before approval, explain the business logic to the owner in plain words: short sentences, the owner's language, the glossary terms defined, at least one example with real numbers. Store it in the brain as the business doc draft (no brain yet: keep it in the item folder and move it in with the first task, `method/brain.md`). The owner confirms or corrects. A correction is logged verbatim, the brief is updated, and the teach-back repeats until the owner confirms.
+Before approval, explain the business logic to the owner in plain words: short sentences, the owner's language, the glossary terms defined, at least one example with real numbers. Store it in the item folder as the business doc draft (`teach-back.md`, `method/brain.md`). The owner confirms or corrects. A correction is logged verbatim, the brief is updated, and the teach-back repeats until the owner confirms.
 
 ## Question rounds
 - Numbered questions, each with a recommended answer and a one-line reason.
@@ -68,6 +68,6 @@ Before approval, explain the business logic to the owner in plain words: short s
 Discovery exits only when all hold:
 - No blocking gap is open, and the challenge step ran wherever an uncertainty signal appeared.
 - The owner confirmed the shared understanding (teach-back).
-- The brief and teach-back are stored in the brain, and memory is saved.
+- The brief and teach-back are stored in the item folder, and memory is saved.
 - The goal file is complete.
 Then write the plan: `method/planning.md`.
