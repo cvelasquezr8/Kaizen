@@ -32,6 +32,8 @@ To override, pass your own `-c windows.sandbox=...` or `-c approval_policy=...` 
 
 The first account is whatever codex uses by default (an inherited `CODEX_HOME`, else codex's own default). The wrapper never sets it.
 
+To make the fallback automatic for every session, set `KAIZEN_CODEX_SECOND_HOME` in the `env` block of `~/.claude/settings.json` (an exported shell variable reaches only that shell). Without it, a default account out of quota ends in exit 3 `quota-exhausted` and the task falls back to the second-auditor rule of `method/judges.md`, even when a second login exists. The retry happens only after the default account reports out of quota; to move to the second account earlier (default nearly empty), run the wrapper with `CODEX_HOME=<second folder>`.
+
 ## Exit codes
 
 | Exit | Meaning |
