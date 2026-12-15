@@ -48,6 +48,7 @@ The board is the one place to answer "how are we doing" questions, so every sess
 - Copy rows verbatim from `STATUS.md`. Never summarize, translate, reword or regroup them in the answer.
 - A task name (the Task cell) is fixed once the row exists. Never rename or merge it; only State, Validator, Expected, Detail and Updated change; Expected changes only together with its Validator, with the reason logged.
 - A new task enters as a new row marked `new` in Detail. It never replaces or rewrites an existing row; a task that stops making sense becomes `dropped` with the reason.
+- One task table per board. A new row goes inside that table, after its last row, with no blank line inside the table; never above the title and never in a second table. The item-tasks band and the task-close-check hook read only that table and flag every task row outside it.
 
 ## Keeping it current
 
