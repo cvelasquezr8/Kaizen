@@ -49,7 +49,7 @@ Score each row full, half or zero. Based on INVEST, Definition of Ready and a pr
 | Goal clarity | 10 | goal, done means, out of scope, owner words all present / one missing / more missing |
 | One outcome per task | 10 | every row one outcome and an S# / 1-2 rows fail / more fail |
 | Validator quality | 15 | each can fail, Expected is exact / 1-2 weak / more weak |
-| Evidence for claims | 10 | every claim tagged, VERIFIED ones cite file:line, query or link / 1-3 lack it / more lack it |
+| Evidence for claims | 10 | every claim tagged, VERIFIED ones cite evidence, environment and date / 1-3 lack it / more lack it |
 | Spec depth | 10 | each spec's examples, boundaries, errors appear in a validator / some happy path only / validators only run the code |
 | Dependencies and order | 10 | every Detail has `depends on`, no cycle / 1-2 missing / more missing |
 | Risks and pre-mortem | 15 | `## Risks` answers every cause / listed, no answers / absent |

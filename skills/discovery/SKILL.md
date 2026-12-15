@@ -46,7 +46,7 @@ Stop at the first level that answers the question. Record every source next to i
 
 ### 4. Claim tags and owner claims
 Tags (definitions: `method/discovery.md`, Claim tags):
-- `VERIFIED`: evidence cited.
+- `VERIFIED`: evidence cited, with environment and date: `VERIFIED (Development, 2026-12-15)`.
 - `OWNER-SAID`: stated by the owner, not yet checked.
 - `ASSUMED`: inferred or from a weak source.
 - `GAP`: unknown and needed.
@@ -59,6 +59,7 @@ Verify every `OWNER-SAID` claim, in this order: brain, code, data, primary docs.
 - Evidence agrees: retag `VERIFIED` and cite it.
 - No evidence found: it stays `OWNER-SAID`. If a task depends on it, open a blocking gap.
 - Evidence contradicts: stop. Show the owner's words, the evidence and where it is. Ask which one holds. Plan on neither side meanwhile. Never correct the owner silently.
+- Challenge (`method/discovery.md`, Challenge step): when an uncertainty signal appears, test each `VERIFIED` rule the affected tasks rest on for its limits, its environment and date, and a counterexample in read-only data. One not verified again where the task runs becomes `ASSUMED`; a counterexample makes the rule a blocking gap until the owner decides.
 - Check: no unverified `OWNER-SAID` claim sits on the critical path.
 
 ### 5. Gap register
@@ -85,6 +86,7 @@ Run them with the `grilling` skill.
 
 All must hold:
 - [ ] No blocking gap is open.
+- [ ] Every `VERIFIED` carries environment and date, and the challenge step ran wherever an uncertainty signal appeared.
 - [ ] The owner confirmed the teach-back.
 - [ ] The brief and the teach-back are in the brain (or the item folder when no brain exists), and memory is saved.
 - [ ] The goal file (the filled copy of `templates/goal.md`) is complete.

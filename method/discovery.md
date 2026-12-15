@@ -24,12 +24,12 @@ One short page per topic (`templates/brief.md`). Every rule is one line with its
 
 ## Claim tags
 This is the one definition; other docs link here. Tag every claim about existing behavior, data or rules, in research, briefs, plans and summaries.
-- `VERIFIED`: evidence cited.
+- `VERIFIED`: evidence cited, with where and when it was observed: `VERIFIED (Development, 2026-12-15)`; code evidence also names its branch or commit. One without both is refreshed (evidence re-read, both added) before a task rests on it, or becomes ASSUMED.
 - `OWNER-SAID`: the owner stated it; not yet checked.
 - `ASSUMED`: inferred or from a weak source.
 - `GAP`: unknown and needed.
 An owner decision about desired behavior that does not exist yet is a spec, not a claim. It goes into Specs verbatim with its date and needs no evidence. Only claims about what exists need verification.
-Verify every OWNER-SAID claim. Try the brain, then the code (does it behave that way), then the data (do the rows show it), then primary docs.
+Verify every OWNER-SAID claim: brain, then code, then data, then primary docs.
 - Evidence agrees: retag VERIFIED and cite it.
 - No evidence found: it stays OWNER-SAID. If a task depends on it, it becomes a blocking gap.
 - Evidence contradicts: stop. Show the owner's words, the evidence and where it is. Ask which one holds. Do not plan on either side meanwhile, and never correct the owner silently.
@@ -45,8 +45,15 @@ High adds work: its own `## Risks` entry (Change lane: in the short plan) with t
 Environment questions: a high task that calls an external service, sets a timeout or reads per-environment config answers them in its `## Risks` entry (Change lane: in the short plan), with evidence for each environment it runs in: where each URL or endpoint origin comes from, the timeout at each layer (client, server, proxy, provider), and the real latency where the owner authorized a measure. No production access. An unanswered question is a GAP that blocks the task; it is never filed as a residual risk. One exception, only on the owner's explicit refusal of a latency measure (no answer stays a GAP; the agent never decides it alone): the real latency figure becomes a residual-risk entry naming who accepted and when, why it was not measured, what is known (timeout per layer, Development latency) and the response if it fails in production (rollback or alert); URL origins, timeouts per layer and the behavior under a simulated timeout in Development stay executable validators.
 Confirmed risks: a risk is confirmed when evidence shows it can happen in an environment the task runs in. Each confirmed risk of a high task that the orchestrator can reproduce becomes an executable validator before delivery, written by a worker; a test that already covers it is reused, not duplicated. One that cannot be reproduced gets a residual-risk entry in `## Risks` with its evidence, and the owner decides. Declaring a risk not reproducible is never a way to skip its validation: the entry says why, and the plan judge or any auditor can object. Never raise a timeout without first finding the correct behavior.
 
+## Challenge step
+When an uncertainty signal (Risk flag) appears, in discovery or later, challenge each VERIFIED rule the affected tasks rest on, with evidence and no new agents:
+- Limits: when does it stop holding (other values, states, configs)?
+- Environment: is it from another environment, or older than the last change to what it describes? Re-verify it where the task runs, or retag it ASSUMED.
+- Data: does read-only data contradict it? Cite the query and result.
+A counterexample is a contradiction: the rule becomes a blocking GAP until the owner decides which holds. A limit becomes a spec question or a gap. Log one line per rule.
+
 ## Gap register
-`templates/gaps.md`. One row per unknown: question, why it matters, how to close it, which tasks it blocks, state. Close by lookup first; ask the owner only for decisions. A blocking gap stops approval. A non-blocking gap is logged and carried as a follow-up.
+`templates/gaps.md`: one row per unknown (question, why it matters, how to close it, tasks it blocks, state). Close by lookup first; ask the owner only for decisions. A blocking gap stops approval. A non-blocking gap is logged and carried as a follow-up.
 
 ## Teach-back
 Before approval, explain the business logic to the owner in plain words: short sentences, the owner's language, the glossary terms defined, at least one example with real numbers. Store it in the brain as the business doc draft (no brain yet: keep it in the item folder and move it in with the first task, `method/brain.md`). The owner confirms or corrects. A correction is logged verbatim, the brief is updated, and the teach-back repeats until the owner confirms.
@@ -59,7 +66,7 @@ Before approval, explain the business logic to the owner in plain words: short s
 
 ## Exit criteria
 Discovery exits only when all hold:
-- No blocking gap is open.
+- No blocking gap is open, and the challenge step ran wherever an uncertainty signal appeared.
 - The owner confirmed the shared understanding (teach-back).
 - The brief and teach-back are stored in the brain, and memory is saved.
 - The goal file is complete.

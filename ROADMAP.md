@@ -1,7 +1,7 @@
 # Roadmap
 Read when: Future plans
 
-Not now. Nothing here is built or scheduled. This file keeps the owner's intent on record.
+Not now, except the parts marked built. This file keeps the owner's intent on record.
 
 ## Stage 1
 A search tool or an agent that knows the whole business of a domain.
@@ -18,11 +18,11 @@ A desktop assistant in the style of gentle-dot (https://github.com/Gentleman-Pro
 - Depends on Stage 1 working first.
 - Not started and not decided. Revisit only when the owner asks.
 
-## Risk-adaptive workflow (agreed 2026-12-13, not started)
-Owner proposal, debated by two models until they agreed, then approved by the owner. Scope only; nothing is built yet. Runs after the tasks already planned.
+## Risk-adaptive workflow (agreed 2026-12-13, partly built)
+Owner proposal, debated by two models until they agreed, then approved by the owner. Built: the risk flag, the environment questions with confirmed-risk validators and the discovery challenge step (2026-12-15), and the owner-interaction counts in the weekly report (2026-12-14). Not started: rule retirement and the evaluation lab.
 - Risk flag per task, normal or high: objective triggers (money, auth, sensitive data, migrations, irreversible operations, external services, timeouts, per-environment config) plus uncertainty read from claim tags. It only goes up; normal never removes a Done means control.
 - Pre-mortem: environment risks become questions with mandatory evidence (URL origin per environment, timeout per layer, real latency where authorized). An environment GAP blocks a high task. A confirmed, reproducible risk becomes an executable validator before delivery; otherwise a residual-risk entry with evidence for the owner. Never raise a timeout without finding the correct behavior; no production access.
-- Discovery challenge step: triggered questions against the VERIFIED rules a task rests on; VERIFIED records environment and date. Investigate before adopting.
+- Discovery challenge step: triggered questions against the VERIFIED rules a task rests on; VERIFIED records environment and date.
 - Owner-interaction counts in the weekly report: automatic, no model in the loop; "avoidable" is marked by the owner or another auditor. Never a score of the owner.
 - Rule retirement in the improve loop: principle now, mechanism later; retiring needs evidence and the owner's OK; security controls are never retired for finding nothing.
 - Evaluation lab: after skill evals; old vs new Kaizen on a few real cases first; real incidents are candidates.

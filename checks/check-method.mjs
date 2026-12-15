@@ -22,7 +22,7 @@ const hasPrivate = (s) => PRIVATE_TERMS.some((t) => s.toLowerCase().includes(t))
 const ROOT = process.argv[2] || process.env.KAIZEN_ROOT || path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 const FILES = {
   'method/lanes.md': ['Pick a lane', 'Answer', 'Change', 'Item', 'Switching lanes', 'Examples'],
-  'method/discovery.md': ['Clean goal', 'Research first', 'Business brief', 'Claim tags', 'Risk flag', 'Gap register', 'Teach-back', 'Question rounds', 'Exit criteria'],
+  'method/discovery.md': ['Clean goal', 'Research first', 'Business brief', 'Claim tags', 'Risk flag', 'Challenge step', 'Gap register', 'Teach-back', 'Question rounds', 'Exit criteria'],
   'method/planning.md': ['Feature document', 'Task table', 'Validators', 'Plan judge rubric', 'Audit table', 'Changing a plan'],
   'method/execution.md': ['Roles and models', 'Worker brief', 'Test-first', 'Code rules', 'Commits', 'Skills precedence'],
   'method/judges.md': ['Hidden judge', 'Hidden score', 'Two auditors', 'Finding verifier', 'Corrections and recheck', 'Unavailable auditors'],
@@ -52,13 +52,13 @@ const TABLES = {
 };
 // Decisions that must stay written down (substring, case-sensitive).
 const PHRASES = {
-  'method/planning.md': ['Hard gates', '## Risks', '## Final review', 'Detail: `S#; worker; depends on Tn; risk <flag>; commit or RED/GREEN evidence`', 'STATUS.md', 'codex-audit', 'At most 2 rescore rounds', 'squash commit per repo', 'Full / half / zero', '(f) Every task has a risk flag', '(g) Each confirmed risk of a high task'],
+  'method/planning.md': ['Hard gates', '## Risks', '## Final review', 'Detail: `S#; worker; depends on Tn; risk <flag>; commit or RED/GREEN evidence`', 'STATUS.md', 'codex-audit', 'At most 2 rescore rounds', 'squash commit per repo', 'Full / half / zero', '(f) Every task has a risk flag', '(g) Each confirmed risk of a high task', 'cite evidence, environment and date'],
   'method/judges.md': ['node tools/judge/judge.mjs test <item> <task>', '~/.kaizen/scores/<project>.md', 'not by file permissions', 'codex-audit.mjs', 'passed hidden assertions / total hidden assertions x 100', 'test-writer', 'results, not task states'],
   'method/execution.md': ['Change-lane variant', 'Test-writer', '`tdd` (published in skills/tdd)'],
   'method/runtime.md': ['usage card', 'assume it is high and hand off', 'about 60% of the window', '`C--work-app`'],
   'method/brain.md': ['rsc-harness', '`index.md`', '`faq.md`', '`inbox/`', '`gaps.md`', 'first task of the first Item'],
   'method/safety.md': ['local work-unit commits', 'Push only on the owner\'s order', 'history bundle'],
-  'method/discovery.md': ['is a spec, not a claim', 'published in skills/discovery', 'report research in chat only', 'The flag only goes up', 'Normal removes nothing from Done means', 'Environment questions:', 'Never raise a timeout without first finding the correct behavior'],
+  'method/discovery.md': ['is a spec, not a claim', 'published in skills/discovery', 'report research in chat only', 'The flag only goes up', 'Normal removes nothing from Done means', 'Environment questions:', 'Never raise a timeout without first finding the correct behavior', 'A counterexample is a contradiction', 'VERIFIED (Development, 2026-12-15)'],
   'method/lanes.md': ['moved to Change lane', 'Create no new Item artifacts', 'Reports research in chat only', 'Sets the risk flag'],
   'method/improve-loop.md': ['method lessons only'],
 };

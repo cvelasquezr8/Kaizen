@@ -8,7 +8,7 @@ One page per topic. Every rule cites evidence. Method: `method/discovery.md`, Bu
 ## Rules with evidence
 | Rule | Tag | Evidence | Example with real numbers |
 | --- | --- | --- | --- |
-| Orders over 100 get 5% off. | VERIFIED | `pricing.js:42`; query on the orders table returned 3 rows with discount 5 | 120 becomes 114 |
+| Orders over 100 get 5% off. | VERIFIED (Development, 2026-12-15) | `pricing.js:42` (main); query on the orders table returned 3 rows with discount 5 | 120 becomes 114 |
 
 ## Claim tags
 Tag each rule VERIFIED, OWNER-SAID, ASSUMED or GAP. Definitions: `method/discovery.md`, Claim tags. A GAP also gets a row in the gap register.
