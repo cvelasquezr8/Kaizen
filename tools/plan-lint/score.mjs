@@ -15,7 +15,7 @@ export const RUBRIC = [
   ['Rollback', 10],
 ];
 const GATES = ['a', 'b', 'c', 'd', 'e', 'f', 'g'];
-const FRACTION = /(\d+(?:\.\d+)?)\s*\/\s*(\d+)/;
+const FRACTION = /(-?\d+(?:\.\d+)?)\s*\/\s*(\d+)/;
 const WORD = { full: 1, half: 0.5, zero: 0 };
 const MARKER = /^\s*(?:[-*+]|\d+[.)])\s+/;
 const fmt = (n) => String(Number(n.toFixed(3)));

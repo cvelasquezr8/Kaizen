@@ -147,7 +147,7 @@ const withCell = (k, cell, reason = 'a reason.') => {
 };
 
 test('a row score must be 0, half the points or the full points; anything else is bad-score and not approved', () => {
-  for (const [k, cell, shown] of [[0, '12/10', 'Goal clarity 12/10'], [0, '3/10', 'Goal clarity 3/10'], [2, '100/15', 'Validator quality 100/15'], [1, '10.5/10', 'One outcome per task 10.5/10'], [8, '5/10', null]]) {
+  for (const [k, cell, shown] of [[0, '12/10', 'Goal clarity 12/10'], [0, '3/10', 'Goal clarity 3/10'], [2, '100/15', 'Validator quality 100/15'], [1, '10.5/10', 'One outcome per task 10.5/10'], [7, '-5/10', 'Size -5/10'], [8, '5/10', null]]) {
     const r = scoreText(withCell(k, cell));
     if (shown === null) {
       assert.equal(r.problems.some((p) => p.startsWith('bad-')), false, cell);
