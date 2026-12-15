@@ -177,8 +177,39 @@ export const parseItems = (names: string[]): ItemTasksItem[] => {
 export const idFromTitle = (title: string): string | undefined =>
   /^(\d{3})(?: - | )/.exec(title.trim())?.[1]
 
+// Harness blocks quote other items (child reports, peer messages). Same list as hooks/item-context/item-context.mjs.
+// Each block becomes one NUL so the text around it never joins into an id or a name; an unclosed opening tag
+// drops the rest of the prompt (fail closed).
+const BLOCK_TAGS = [
+  'system-reminder',
+  'side-sessions-event',
+  'cross-session-message',
+  'task-notification',
+  'teammate-message',
+  'ci-monitor-event',
+  'local-command-stdout',
+]
+const stripBlocks = (text: string): string => {
+  const open = new RegExp(`<(${BLOCK_TAGS.join('|')})(?=[\\s>])`, 'g')
+  let out = ''
+  let last = 0
+
+  for (let m = open.exec(text); m; m = open.exec(text)) {
+    out += text.slice(last, m.index)
+    const end = text.indexOf(`</${m[1]}>`, m.index)
+
+    if (end < 0) return out + '\0'
+
+    out += '\0'
+    last = open.lastIndex = end + (m[1]?.length ?? 0) + 3
+  }
+
+  return out + text.slice(last)
+}
+
 // With several items named in one prompt, the one named first wins.
-export const idFromPrompt = (text: string, items: ItemTasksItem[]): string | undefined => {
+export const idFromPrompt = (prompt: string, items: ItemTasksItem[]): string | undefined => {
+  const text = stripBlocks(prompt)
   const lower = text.toLowerCase()
   let best: { id: string; at: number } | undefined
 

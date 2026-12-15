@@ -24,6 +24,7 @@ Items are the direct child folders of the root named `NNN - Name` (three digits,
 ## Matching
 - The id matches on digit boundaries: `001` matches "item 001" but not "1001" or "0012".
 - The name matches as a whole phrase: it must not be preceded or followed by a letter or digit. An item `002 - API` matches "the API item" and "api," but not "recapitalize".
+- Harness blocks are ignored: text inside `<system-reminder>`, `<side-sessions-event>`, `<cross-session-message>`, `<task-notification>`, `<teammate-message>`, `<ci-monitor-event>` and `<local-command-stdout>` (tags and attributes included) never names an item. Each block is replaced by one NUL character, so the text around it never joins into an id or a name. An opening tag with no closing tag hides the rest of the prompt. A valid `Kaizen task: <id> <task>` line outside the blocks, for an existing item, makes that item the only one the prompt names (the first marker line that names an existing item).
 
 ## What it injects
 At most 8000 characters per item, and every cut is at most its cap, the `…[truncated]` marker included:

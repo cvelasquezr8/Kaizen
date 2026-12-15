@@ -405,3 +405,140 @@ test('MT.d the session row is still written as before and the context is unchang
   assert.strictEqual(withMarker, plain);
   assert.deepStrictEqual(ledgerRows(dir).filter((x) => x.kind === 'session').map((x) => x.id), ['mtd1', 'mtd2']);
 });
+
+// Harness blocks: ids, names and markers quoted inside them never name an item.
+const BLOCK_TAGS = ['system-reminder', 'side-sessions-event', 'cross-session-message', 'task-notification', 'teammate-message', 'ci-monitor-event', 'local-command-stdout'];
+const qbItems = () => [markerItem('030', 'Zulu Alpha'), markerItem('031', 'Zulu Beta')];
+const ledgerText = (dir) => {
+  const file = path.join(rootDir, dir, 'metrics', 'ledger.jsonl');
+  return fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+};
+// The prompt names nothing: no output and no ledger change in any QB item.
+const assertSilent = (prompt, sid) => {
+  const dirs = qbItems();
+  const before = dirs.map(ledgerText);
+  const r = run({ prompt }, sid);
+  assert.strictEqual(r.status, 0, prompt);
+  assert.strictEqual(r.stdout, '', prompt);
+  assert.deepStrictEqual(dirs.map(ledgerText), before, prompt);
+};
+const sessionIds = (dir) => ledgerRows(dir).filter((x) => x.kind === 'session').map((x) => x.id);
+
+test('QB.a an id, a name or an attribute inside any of the seven blocks names nothing', () => {
+  let n = 0;
+  for (const t of BLOCK_TAGS) {
+    const prompts = [
+      `hello <${t}>quoted 031</${t}> bye`,
+      `hello <${t}>quoted Zulu Beta</${t}> bye`,
+      `hello <${t} from-name="031 - Zulu Beta" from="local_x">body</${t}> bye`,
+      `hello\n<${t}>\nline one\nsee 031 here\n</${t}>\nbye`,
+    ];
+    for (const prompt of prompts) assertSilent(prompt, `qba${n++}`);
+  }
+});
+
+test('QB.b owner text naming one item plus a block quoting another injects the owner item only', () => {
+  const [a, b] = qbItems();
+  const before = ledgerText(b);
+  const r = run({ prompt: 'work on 030\n<system-reminder>It reported: "see 031"</system-reminder>' }, 'qbb1');
+  const text = ctx(r);
+  assert.ok(text.includes('## Item 030') && !text.includes('Item 031'));
+  assert.deepStrictEqual(sessionIds(a).filter((id) => id === 'qbb1'), ['qbb1']);
+  assert.strictEqual(ledgerText(b), before);
+});
+
+test('QB.c a brief with a leading block and a marker names only the marker item', () => {
+  const [a, b] = qbItems();
+  const before = ledgerText(b);
+  const prompt = '<system-reminder>\nLinked sessions now 031\n</system-reminder>\n\nBackground:\ncites 031 and Zulu Beta.\nKaizen task: 030 T1\nmore text';
+  const text = ctx(run({ prompt }, 'qbc1'));
+  assert.ok(text.includes('## Item 030') && !text.includes('Item 031'));
+  assert.deepStrictEqual(sessionIds(a).filter((id) => id === 'qbc1'), ['qbc1']);
+  assert.deepStrictEqual(tags(a).filter((x) => x.agent === 'qbc1').map((x) => x.task), ['T1']);
+  assert.strictEqual(ledgerText(b), before);
+});
+
+test('QB.d a marker line inside a block records no tag, owner text outside still counts', () => {
+  const [a] = qbItems();
+  const r = run({ prompt: '<system-reminder>\nKaizen task: 030 T9\n</system-reminder>\nstatus of 030' }, 'qbd1');
+  assert.ok(ctx(r).includes('## Item 030'));
+  assert.deepStrictEqual(sessionIds(a).filter((id) => id === 'qbd1'), ['qbd1']);
+  assert.deepStrictEqual(tags(a).filter((x) => x.agent === 'qbd1'), []);
+});
+
+test('QB.e text before an unclosed tag counts, text after it does not', () => {
+  const [a, b] = qbItems();
+  const before = ledgerText(b);
+  const text = ctx(run({ prompt: 'status of 030\n<system-reminder>\nunfinished, see 031 and Zulu Beta' }, 'qbe1'));
+  assert.ok(text.includes('## Item 030') && !text.includes('Item 031'));
+  assert.deepStrictEqual(sessionIds(a).filter((id) => id === 'qbe1'), ['qbe1']);
+  assert.strictEqual(ledgerText(b), before);
+});
+
+test('QB.f removing a block never joins the text around it', () => {
+  assertSilent('0<system-reminder>x</system-reminder>31', 'qbf1');
+  assertSilent('03<system-reminder>x</system-reminder>1', 'qbf2');
+  assertSilent('Zulu <system-reminder>x</system-reminder>Beta', 'qbf3');
+  const [a] = qbItems();
+  const text = ctx(run({ prompt: '<system-reminder>x</system-reminder>Kaizen task: 030 T1' }, 'qbf4'));
+  assert.ok(text.includes('## Item 030'));
+  assert.deepStrictEqual(sessionIds(a).filter((id) => id === 'qbf4'), ['qbf4']);
+  assert.deepStrictEqual(tags(a).filter((x) => x.agent === 'qbf4'), []);
+});
+
+test('QB.k an unclosed tag still separates a marker glued before it', () => {
+  const [a, b] = qbItems();
+  const sid = 'qbk1';
+  const text = ctx(run({ prompt: 'status of 031\nKaizen task: 030 T1<system-reminder>unfinished' }, sid));
+  assert.ok(text.includes('## Item 030') && text.includes('## Item 031'));
+  assert.ok(sessionIds(a).includes(sid) && sessionIds(b).includes(sid));
+  assert.deepStrictEqual(tags(a).concat(tags(b)).filter((x) => x.agent === sid), []);
+});
+
+test('QB.l the first marker naming an existing item scopes the prompt, whatever the order', () => {
+  const [a, b] = qbItems();
+  ['099 T0\nKaizen task: 030 T1', '030 T1\nKaizen task: 099 T0'].forEach((markers, i) => {
+    const sid = `qbl${i}`;
+    const beforeB = ledgerText(b);
+    const text = ctx(run({ prompt: `Kaizen task: ${markers}\nstatus of 031` }, sid));
+    assert.ok(text.includes('## Item 030') && !text.includes('Item 031'), markers);
+    assert.ok(sessionIds(a).includes(sid), markers);
+    assert.deepStrictEqual(tags(a).filter((x) => x.agent === sid).map((x) => x.task), ['T1'], markers);
+    assert.strictEqual(ledgerText(b), beforeB, markers);
+  });
+});
+
+test('QB.g a typed opening tag hides everything after it', () => {
+  assertSilent('please explain the <system-reminder> tag, see 031 and Zulu Beta', 'qbg1');
+});
+
+test('QB.h a 2 MB prompt with 5000 blocks and an unclosed tag is handled in under 2 s', () => {
+  const block = `<system-reminder>${'x'.repeat(380)} 031 Zulu Beta</system-reminder>\n`;
+  const prompt = block.repeat(5000) + '<system-reminder>\n' + 'y'.repeat(1000) + ' 031';
+  assert.ok(prompt.length > 2_000_000);
+  const t0 = Date.now();
+  assertSilent(prompt, 'qbh1');
+  assert.ok(Date.now() - t0 < 2000, `took ${Date.now() - t0} ms`);
+});
+
+test('QB.i a look-alike tag strips nothing', () => {
+  const [a] = qbItems();
+  const lookalikes = ['system-reminderX', 'SYSTEM-REMINDER'];
+  lookalikes.forEach((t, i) => {
+    const sid = `qbi${i}`;
+    const r = run({ prompt: `<${t}>030</${t}>` }, sid);
+    assert.ok(ctx(r).includes('## Item 030'), t);
+    assert.ok(sessionIds(a).includes(sid), t);
+  });
+});
+
+test('QB.j a marker for a missing item or a malformed marker falls back to every item named', () => {
+  const [a, b] = qbItems();
+  ['Kaizen task: 099 T1', 'Kaizen task: 030 -bad'].forEach((marker, i) => {
+    const sid = `qbj${i}`;
+    const text = ctx(run({ prompt: `${marker}\nstatus of 030 and 031` }, sid));
+    assert.ok(text.includes('## Item 030') && text.includes('## Item 031'), marker);
+    assert.ok(sessionIds(a).includes(sid) && sessionIds(b).includes(sid), marker);
+    assert.deepStrictEqual(tags(a).concat(tags(b)).filter((x) => x.agent === sid), [], marker);
+  });
+});

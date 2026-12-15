@@ -65,6 +65,24 @@ const LOG_LINE = /^- \*\*L\d+/;
 const STATE_HEADING = /^## (estado actual|current state|resume)\b/i;
 const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
+// Harness blocks quote other items (child reports, peer messages). Same list as skills/item-tasks/hooks/parse.ts.
+// Each block becomes one NUL so the text around it never joins into an id, a name or a line start; an unclosed
+// opening tag drops the rest of the prompt (fail closed).
+const BLOCK_TAGS = ['system-reminder', 'side-sessions-event', 'cross-session-message', 'task-notification', 'teammate-message', 'ci-monitor-event', 'local-command-stdout'];
+function stripBlocks(text) {
+  const open = new RegExp(`<(${BLOCK_TAGS.join('|')})(?=[\\s>])`, 'g');
+  let out = '';
+  let last = 0;
+  for (let m; (m = open.exec(text)); ) {
+    out += text.slice(last, m.index);
+    const end = text.indexOf(`</${m[1]}>`, m.index);
+    if (end < 0) return out + '\0';
+    out += '\0';
+    last = open.lastIndex = end + m[1].length + 3;
+  }
+  return out + text.slice(last);
+}
+
 function findItems(prompt) {
   return listDir(root)
     .filter((e) => e.isDirectory())
@@ -184,9 +202,14 @@ async function main() {
     }
   }
 
+  const clean = stripBlocks(prompt);
+  const named = findItems(clean);
+  // The first valid marker line for an existing item makes it the only item the prompt names: a brief may cite others.
+  const markerIds = [...clean.matchAll(/^Kaizen task: (\d{3}) [A-Za-z0-9][A-Za-z0-9._-]*[ \t]*\r?$/gm)].map((m) => m[1]);
+  const marked = markerIds.map((id) => named.find((i) => i.id === id)).find(Boolean);
   const texts = [];
-  for (const item of findItems(prompt)) {
-    if (typeof sid === 'string' && sid) await captureSession(item, sid, prompt);
+  for (const item of marked ? [marked] : named) {
+    if (typeof sid === 'string' && sid) await captureSession(item, sid, clean);
     const text = composeItem(item);
     const hash = crypto.createHash('sha256').update(text).digest('hex');
     if (state[item.id] === hash) continue;

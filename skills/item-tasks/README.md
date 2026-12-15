@@ -33,7 +33,7 @@ The first of these that names an existing item folder:
 
 1. The item you pinned in this chat with `/item-tasks NNN`.
 2. The chat title, when it starts with `NNN - ` or `NNN `.
-3. The last prompt you typed that names an item, by its number or its name. Prompts that come from tools, peers or notifications are ignored.
+3. The last prompt you typed that names an item, by its number or its name. Prompts that come from tools, peers or notifications are ignored, and so is any harness block inside a prompt (`<system-reminder>`, `<task-notification>`, ...).
 
 ## Commands
 

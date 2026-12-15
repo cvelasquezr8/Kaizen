@@ -329,3 +329,49 @@ test('ST.i a header row needs a delimiter row of its width, and names and states
   expect(stray('| **Task** | **State** |', '|---|---|', '| T2 | pending |')).toEqual({ count: 1, first: 7 })
   expect(stray('| T2 | **done** |')).toEqual({ count: 1, first: 5 })
 })
+
+// Harness blocks quote other items; same list as hooks/item-context/item-context.mjs.
+const BLOCK_TAGS = ['system-reminder', 'side-sessions-event', 'cross-session-message', 'task-notification', 'teammate-message', 'ci-monitor-event', 'local-command-stdout']
+
+test('ids and names inside any of the seven blocks name nothing', () => {
+  for (const t of BLOCK_TAGS) {
+    expect(idFromPrompt(`hi <${t}>quoted 101</${t}> bye`, ITEMS)).toBeUndefined()
+    expect(idFromPrompt(`hi <${t}>quoted other-item</${t}> bye`, ITEMS)).toBeUndefined()
+    expect(idFromPrompt(`hi <${t} from-name="102 - other-item">body</${t}> bye`, ITEMS)).toBeUndefined()
+    expect(idFromPrompt(`hi\n<${t}>\nline one\nsee 101 here\n</${t}>\nbye`, ITEMS)).toBeUndefined()
+  }
+})
+
+test('an unclosed block tag hides the rest of the prompt, the text before it still counts', () => {
+  expect(idFromPrompt('status of 101 <system-reminder> then 102', ITEMS)).toBe('101')
+  expect(idFromPrompt('look at <task-notification> 101 and other-item', ITEMS)).toBeUndefined()
+})
+
+test('removing a block never joins the text around it', () => {
+  expect(idFromPrompt('1<system-reminder>x</system-reminder>01', ITEMS)).toBeUndefined()
+  expect(idFromPrompt('10<system-reminder>x</system-reminder>1', ITEMS)).toBeUndefined()
+  expect(idFromPrompt('other<system-reminder>x</system-reminder>-item', ITEMS)).toBeUndefined()
+})
+
+test('an unclosed block tag at the end gives the same answer as before', () => {
+  expect(idFromPrompt('see 10<system-reminder>1 unclosed', ITEMS)).toBeUndefined()
+  expect(idFromPrompt('see 101<system-reminder>unclosed', ITEMS)).toBe('101')
+})
+
+test('look-alike tags are not blocks', () => {
+  expect(idFromPrompt('<system-reminderX>101</system-reminderX>', ITEMS)).toBe('101')
+  expect(idFromPrompt('<SYSTEM-REMINDER>102</SYSTEM-REMINDER>', ITEMS)).toBe('102')
+})
+
+test('an item named outside the blocks is still found, the first named outside winning', () => {
+  expect(idFromPrompt('<system-reminder>102</system-reminder> work on 101', ITEMS)).toBe('101')
+  expect(idFromPrompt('<system-reminder>101</system-reminder> compare 102 with 101', ITEMS)).toBe('102')
+  expect(idFromPrompt('work on 101 <system-reminder>102</system-reminder>', ITEMS)).toBe('101')
+})
+
+test('a prompt with no block gives the same answer as before', () => {
+  expect(idFromPrompt('retomá 101', ITEMS)).toBe('101')
+  expect(idFromPrompt('a < b and 1 > 0, then other-item', ITEMS)).toBe('102')
+  expect(idFromPrompt('a </system-reminder> stray close, 102', ITEMS)).toBe('102')
+  expect(idFromPrompt('no item here', ITEMS)).toBeUndefined()
+})
