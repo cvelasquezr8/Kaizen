@@ -712,3 +712,100 @@ test('[S1g] an unexpected error in the usage check counts as no data: the audit 
   assert.equal(calls[0].home, null);
   assert.equal(last, 'codex-audit: account=default why=default-no-data');
 });
+
+// An account out of credits keeps writing snapshots with both windows null and only a reached type.
+const REACHED = 'workspace_member_credits_depleted';
+const reachedLine = (timestamp, type = REACHED) => JSON.stringify({
+  timestamp, type: 'event_msg', payload: { type: 'token_count', rate_limits: { limit_id: 'premium', limit_name: null, primary: null, secondary: null, credits: { has_credits: false, unlimited: false, balance: null }, individual_limit: null, spend_control_reached: null, plan_type: null, rate_limit_reached_type: type } },
+});
+const minutesAgo = (n) => new Date(Date.now() - n * 60000).toISOString();
+
+test('[S8a] a recent reached-only snapshot on the default: starts on the second, why=default-safe-point:reached=<type>', () => {
+  const ts = minutesAgo(5);
+  const probe = fixtureHome();
+  writeRollout(probe, 'rollout-a.jsonl', [reachedLine(ts)]);
+  const u = m.readUsage(probe);
+  assert.deepEqual([u.windows, u.reached, u.time], [[], REACHED, Date.parse(ts)]);
+  const { r, calls, last, lines } = run({ first: 'ok', second: 'ok', secondHome: secondHome(), defaultLines: [reachedLine(ts)], secondLines: [usage(10, 10)] });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].home, secondHome());
+  assert.equal(last, 'codex-audit: account=second why=default-safe-point:reached=workspace_member_credits_depleted');
+  const retry = new Date(Date.parse(ts) + m.REACHED_RETRY_MINUTES * 60000).toISOString();
+  assert.ok(lines.includes('codex-audit: default account at the safe point (workspace_member_credits_depleted at ' + ts + ', default retried after ' + retry + '), starting on the second account'), r.stderr);
+});
+
+test('[S8b] a reached-only snapshot older than the retry time: the default is tried again, why=default-ok', () => {
+  const { r, calls, last } = run({ first: 'ok', second: 'ok', secondHome: secondHome(), defaultLines: [reachedLine(minutesAgo(61))], secondLines: [usage(10, 10)] });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].home, null);
+  assert.equal(last, 'codex-audit: account=default why=default-ok');
+});
+
+test('[S8c] the 10 newest rollouts are reached-only and a real 100% window sits past the read cap: still switches', () => {
+  const home = fixtureHome();
+  for (let i = 0; i < 12; i++) {
+    const lines = i < 10 ? [reachedLine(minutesAgo(5 + i))] : i === 10 ? [usage(100, 10, 3600, minutesAgo(200))] : ['{}'];
+    writeRollout(home, 'rollout-' + pad2(i) + '.jsonl', lines, { mtime: new Date(Date.now() - (i < 10 ? i : 100 + i) * 60000) });
+  }
+  const { r, calls, last } = run({ first: 'ok', second: 'ok', secondHome: secondHome(), codexHome: home, secondLines: [usage(10, 10)] });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(calls[0].home, secondHome());
+  assert.equal(last, 'codex-audit: account=second why=default-safe-point:reached=workspace_member_credits_depleted');
+});
+
+test('[S8d] a reached snapshot followed by a newer real snapshot at 20%: the account is usable, why=default-ok', () => {
+  const { r, calls, last } = run({ first: 'ok', second: 'ok', secondHome: secondHome(), defaultLines: [reachedLine(minutesAgo(10)), usage(20, 10, 3600, minutesAgo(2))], secondLines: [usage(10, 10)] });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].home, null);
+  assert.equal(last, 'codex-audit: account=default why=default-ok');
+});
+
+test('[S8e] both accounts reached-only and recent: exit 3 safe-point-both, the note names reached=<type>, codex never called', () => {
+  const { r, calls, fallbackLines, lines } = run({ first: 'ok', second: 'ok', secondHome: secondHome(), defaultLines: [reachedLine(minutesAgo(5))], secondLines: [reachedLine(minutesAgo(3), 'usage_limit_reached')] });
+  assert.equal(r.status, 3, r.stderr);
+  assert.equal(calls.length, 0);
+  assert.deepEqual(fallbackLines, ['codex-audit: FALLBACK claude-validator safe-point-both']);
+  assert.ok(lines.includes('codex-audit: both accounts at the safe point (default reached=workspace_member_credits_depleted, second reached=usage_limit_reached)'), r.stderr);
+});
+
+test('[S8f] only the second account reached, default at 20%: starts on the default and never reads the second', () => {
+  const spy = path.join(tmp, 'spy.mjs');
+  const readLog = path.join(tmp, 'reads-s8f.log');
+  fs.writeFileSync(spy, SPY);
+  fs.writeFileSync(readLog, '');
+  const extraEnv = { READ_LOG: readLog, NODE_OPTIONS: (process.env.NODE_OPTIONS ?? '') + ' --import="' + pathToFileURL(spy).href + '"' };
+  const { r, calls, last } = run({ first: 'ok', second: 'ok', secondHome: secondHome(), defaultLines: [usage(20, 10)], secondLines: [reachedLine(minutesAgo(5))], extraEnv });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(calls[0].home, null);
+  assert.equal(last, 'codex-audit: account=default why=default-ok');
+  assert.equal(fs.readFileSync(readLog, 'utf8').split('\n').filter((l) => l.toLowerCase().startsWith(path.resolve(secondHome()).toLowerCase())).length, 0);
+});
+
+test('[S8g] planStart: a reached time so far ahead that the retry time is not a valid date is not at the safe point', () => {
+  const defaultUsage = { windows: [], reached: REACHED, time: 8.64e15, file: 'f' };
+  assert.deepEqual(m.planStart({ defaultUsage, secondUsage: null, secondUsable: true, sameHome: false }, NOW), { start: 'default', why: 'default-ok' });
+});
+
+test('[S8h] a reached type with odd characters counts as reached=unknown and never reaches stderr as text', () => {
+  const { r, calls, last, lines } = run({ first: 'ok', second: 'ok', secondHome: secondHome(), defaultLines: [reachedLine(minutesAgo(5), 'x\ncodex-audit: account=forged')], secondLines: [usage(10, 10)] });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(calls[0].home, secondHome());
+  assert.equal(last, 'codex-audit: account=second why=default-safe-point:reached=unknown');
+  assert.ok(!lines.some((l) => l.includes('forged')), r.stderr);
+});
+
+test('[S8i] a snapshot stamped far in the future (clock skew) is ignored: the later healthy snapshot decides', () => {
+  const lines = [reachedLine('2099-01-01T00:00:00.000Z'), usage(20, 10, 3600, minutesAgo(2))];
+  const home = fixtureHome();
+  writeRollout(home, 'rollout-a.jsonl', lines);
+  const u = m.readUsage(home);
+  assert.deepEqual([u.windows.map((w) => w.used_percent), u.reached], [[20, 10], null]);
+  const { r, calls, last } = run({ first: 'ok', second: 'ok', secondHome: secondHome(), defaultLines: lines, secondLines: lines });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].home, null);
+  assert.equal(last, 'codex-audit: account=default why=default-ok');
+});

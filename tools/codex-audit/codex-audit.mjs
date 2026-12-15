@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Runs `codex exec <args>` on the Codex account that still has room. Before each call it reads the newest usage snapshot
 // of each account from codex's own rollout files and starts on the second account when the default one is at the safe
-// point (5% or less left in the 5-hour or the weekly window); it goes back to the default once that window has reset.
+// point (5% or less left in the 5-hour or the weekly window, or a recent "limit reached" snapshot); it goes back to the
+// default once that window has reset, or an hour after the limit-reached snapshot.
 // A quota error on the first account still retries once on the other one. When Codex is missing, both accounts are at the
 // safe point, the second account is not logged in or no account has quota left, prints a FALLBACK line and exits 3 so the
 // orchestrator runs the second audit with a fresh-context Claude validator.
@@ -33,6 +34,9 @@ export const SAFE_POINT_USED_PERCENT = 95;
 export const MAX_ROLLOUT_FILES = 10;
 export const MAX_DAY_FOLDERS = 2;
 export const MAX_DIR_READS = 12;
+// An account that reported a reached limit (no window figures, e.g. out of credits) counts as at the safe point this long
+// after that snapshot; then the default is tried again, and a failed try writes a new snapshot that restarts the wait.
+export const REACHED_RETRY_MINUTES = 60;
 // Phrases codex prints when an account has no quota left.
 export const QUOTA = /usage limit|usage_limit_reached|credits_depleted|quota exceeded|insufficient_quota|workspace credit|out of credits|spend cap|spend limit|usage is exhausted/i;
 // Only codex's own errors count: it echoes the prompt and the files it reads, which can contain quota words. That is an
@@ -158,7 +162,9 @@ export function windowAtSafePoint(window, nowMs) {
 // Only numbers are copied out of a snapshot, so no other JSON value (an object with its own toString, say) reaches a label.
 const numberOrNull = (v) => (typeof v === 'number' ? v : null);
 
-// The newest usage snapshot in the rollout files of a Codex home: { windows, file } or null. Reads sessions/<YYYY>/<MM>/<DD>
+// The newest usage snapshot in the rollout files of a Codex home: { windows, reached, time, file } or null. A snapshot
+// counts when it has a numeric window or a non-empty rate_limit_reached_type: an account out of credits writes only the
+// latter, with both windows null. `reached` is that type or null and `time` the snapshot time in ms. Reads sessions/<YYYY>/<MM>/<DD>
 // only (see the caps above), follows no link (Dirent type; a link as the sessions folder itself means no data) and never
 // throws. A file or folder that cannot be read, and a line or window that does not parse, is skipped: inside one window
 // usage only grows and an expired window is not at the safe point, so an older snapshot can only under-state the safe
@@ -204,13 +210,18 @@ export function readUsage(home) {
         const rl = o?.payload?.rate_limits;
         const windows = [rl?.primary, rl?.secondary].filter((w) => w && typeof w === 'object' && typeof w.used_percent === 'number')
           .map((w) => ({ used_percent: w.used_percent, window_minutes: numberOrNull(w.window_minutes), resets_at: numberOrNull(w.resets_at) }));
-        if (windows.length === 0) continue;
+        // The type is printed in a status line, so only a plain token is kept; any other value still counts, as `unknown`.
+        const type = rl?.rate_limit_reached_type;
+        const reached = typeof type !== 'string' || type === '' ? null : /^[A-Za-z0-9_.-]{1,64}$/.test(type) ? type : 'unknown';
+        if (windows.length === 0 && reached === null) continue;
         const t = Date.parse(o.timestamp);
+        // A stamp ahead of the clock (skew) would win the newest pick, and a reached one has no reset time to bound it.
+        if (t > Date.now() + 5 * 60000) continue;
         const time = Number.isNaN(t) ? mtime : t;
-        if (!best || time > best.time) best = { time, windows, file };
+        if (!best || time > best.time) best = { time, windows, reached, file };
       }
     }
-    return best && { windows: best.windows, file: best.file };
+    return best && { windows: best.windows, reached: best.reached, time: best.time, file: best.file };
   } catch {
     return null;
   }
@@ -230,10 +241,17 @@ export function accountHomes(env = process.env) {
 }
 
 const windowLabel = (w) => (w.window_minutes === 300 ? '5h' : w.window_minutes === 10080 ? 'weekly' : typeof w.window_minutes === 'number' ? `${w.window_minutes}m` : 'unknown');
-// The first window of the usage that is at the safe point, as { label, pct, resets }, or null.
+// Why the usage is at the safe point, as { tag, detail }, or null. The first window at the safe point decides; else a
+// reached limit whose snapshot is younger than REACHED_RETRY_MINUTES (its retry time must be a valid date, like a reset).
 function safePoint(usage, nowMs) {
   const w = usage?.windows.find((x) => windowAtSafePoint(x, nowMs));
-  return w ? { label: windowLabel(w), pct: String(w.used_percent), resets: new Date(w.resets_at * 1000).toISOString() } : null;
+  if (w) {
+    const label = windowLabel(w);
+    return { tag: `${label}=${w.used_percent}%`, detail: `${label} ${w.used_percent}% used, resets ${new Date(w.resets_at * 1000).toISOString()}` };
+  }
+  const until = usage?.reached ? usage.time + REACHED_RETRY_MINUTES * 60000 : NaN;
+  if (!(until > nowMs) || !Number.isFinite(new Date(until).getTime())) return null;
+  return { tag: `reached=${usage.reached}`, detail: `${usage.reached} at ${new Date(usage.time).toISOString()}, default retried after ${new Date(until).toISOString()}` };
 }
 
 // Which account the first call runs on, and why. The first matching row wins:
@@ -242,18 +260,19 @@ function safePoint(usage, nowMs) {
 //   default has no data      -> the default                    default-no-data
 //   default at the point, no usable second -> the default      default-safe-point-no-second:<window>=<pct>%
 //   default at the point, second below or no data -> second    default-safe-point:<window>=<pct>%
+// A reached limit reads <window>=<pct>% as reached=<type> in these values.
 //   both at the point        -> fallback                       safe-point-both
 export function planStart({ defaultUsage, secondUsage, secondUsable, sameHome }, nowMs) {
   if (sameHome) return { start: 'second', why: 'same-home' };
   if (!defaultUsage) return { start: 'default', why: 'default-no-data' };
   const d = safePoint(defaultUsage, nowMs);
   if (!d) return { start: 'default', why: 'default-ok' };
-  if (!secondUsable) return { start: 'default', why: `default-safe-point-no-second:${d.label}=${d.pct}%` };
+  if (!secondUsable) return { start: 'default', why: `default-safe-point-no-second:${d.tag}` };
   const s = safePoint(secondUsage, nowMs);
-  if (s) return { fallback: 'safe-point-both', note: `codex-audit: both accounts at the safe point (default ${d.label}=${d.pct}%, second ${s.label}=${s.pct}%)` };
+  if (s) return { fallback: 'safe-point-both', note: `codex-audit: both accounts at the safe point (default ${d.tag}, second ${s.tag})` };
   return {
-    start: 'second', why: `default-safe-point:${d.label}=${d.pct}%`,
-    note: `codex-audit: default account at the safe point (${d.label} ${d.pct}% used, resets ${d.resets}), starting on the second account`,
+    start: 'second', why: `default-safe-point:${d.tag}`,
+    note: `codex-audit: default account at the safe point (${d.detail}), starting on the second account`,
   };
 }
 
