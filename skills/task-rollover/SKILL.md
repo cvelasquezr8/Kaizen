@@ -1,0 +1,49 @@
+---
+name: task-rollover
+description: One session per task. When an Item task closes and a next task exists, when a long task reaches about 40% of the context window, on a quota pause, or when the owner announces a session change, hand off, archive this session into the item (export, redact, index, local commit) and continue in a new session named after the task, without the owner asking. Desktop app only for the session steps; in the CLI write the handoff and give the owner the prompt.
+---
+
+The work of an Item moves through sessions, one task each: task done, session archived in the item, new session with the next task's name, same item until it ends. Nobody has to ask for it. Method: `method/runtime.md`, Handoff.
+
+## When
+- A task of the Item is closed (its "Done means" ran, board and log updated, memory saved) and the board has a next task.
+- A long task reaches about 40% of the context window: roll over to a fresh session on the same task.
+- Quota pause: 90% of the 5-hour quota or 96% of the weekly quota with work left (see Quota pause below).
+- The owner announces a session change.
+
+Several tiny tasks (a handful of tool calls each, same files) may share one session; the handoff names every task the session covered. A hub that runs one sub-session per task does these steps for each sub-session it closes.
+
+## Names
+- Session title: `<item id> · <task id> · <short task name>`. `<task id>` is the board row id; when the item's tasks are numbered T1..Tn write `T<n>/<total>` (`004 · T3/7 · Export API`), otherwise the id as is (`012 · B2 · Risk tiers`). No state suffix: the board holds the state.
+- Handoff file: `<item>/handoffs/<task>-to-<next task>.md` (`T3-to-T4.md`); a mid-task rollover writes `<task>-to-<task>.md`, and a second one the same day adds `-2`.
+
+## Steps, in this order
+1. Task finished: close it (board row, log line, memory save, local commits of the work). Mid-task rollover or quota pause: do not close it; commit the work so far, log the exact resume point and leave the row's state as it is.
+2. Write the handoff with the `handoff` skill into the file named above: goal, state, decisions, each task's exact resume point, blockers, next steps, key paths, suggested skills, and the brief for the next session.
+3. Export this session: `export_transcript` with `session_id` `"self"` (a hub exporting a sub-session passes that session's id). It returns the zip path.
+4. Archive the transcript into the item:
+   `node "$KAIZEN_ROOT/tools/session-archive/session-archive.mjs" <zip> <item-dir> --slug <slug> --title "<session title>" --id <session id> --what "<what it did>" --outputs "<commits, files>"`
+   It unzips into `<item>/archived-sessions/<date>-<slug>/`, redacts secrets, gmail addresses, `agent_id=` and `access_code=` values, verifies nothing secret-shaped is left, and appends the `archived-sessions/INDEX.md` row. `<slug>` is lowercase letters, digits and `-` only, starting with a letter or digit (`^[a-z0-9][a-z0-9-]*$`): the task id and a short name, lowercased, `/` and spaces turned into `-` (`t3-7-export-api`); a second archive of the same task on the same day adds `-2`. Exit 0 or stop.
+5. Commit locally in the items repo: the archived folder, INDEX.md and the handoff (never push).
+6. Start the next session: `start_session`, context `fresh`, title per Names, and this brief, whose first line is the metrics marker:
+   ```
+   Kaizen task: <item id> <next task id>
+   Resume item <item id>: read <handoff file>, the item's STATUS.md and the TODO.md Log, then do <next task id> <short task name>.
+   ```
+   The first line makes the `item-context` hook record a ledger `tag` row for the new session, so its main thread counts toward that task in `tools/metrics`.
+7. Archive this session last: `archive_session` with `"self"` ends the conversation, so nothing may follow it. A hub archives the closed sub-session instead.
+
+Archive only after step 4 exited 0 and step 5 succeeded. If step 4, 5 or 6 fails, do not archive: keep the session, report the failure, and let the handoff be the resume point.
+
+## Quota pause
+When the quota stops work and the owner wants it to go on by itself when the quota returns:
+1. Safe close: steps 1-5 above (commits, handoff, board, memory).
+2. Get the reset time from the usage-limit message or `get_usage`. Unknown: the next full hour. Add 2 minutes. If that time is already past, do step 6 above instead.
+3. Create a one-time desktop scheduled task: `create_scheduled_task` with `fireAt` (ISO 8601 with the local offset), `taskId` `resume-<item id>-<task id>-<yyyymmddhhmm>`, and a self-contained prompt: first `set_session_title` to the session title per Names, then the brief of step 6 (marker line first), with the workspace folder named in full.
+4. Tell the owner: the app must be open and the PC awake at that time; if the app is closed it runs at the next launch. The handoff's prompt is the manual fallback.
+5. Archive this session (step 7).
+
+Never use cloud routines (the `schedule` skill, `RemoteTrigger`) or in-conversation timers (`ScheduleWakeup`, `CronCreate`, `/loop`, sleep loops): closing the conversation kills them.
+
+## Without the desktop session tools
+In the CLI (no `export_transcript`, `start_session`, `archive_session`): do steps 1-2, then give the owner the exact brief of step 6 to paste in a new session.

@@ -27,7 +27,7 @@ const DECISIONS = {
   skills: {
     ...mk("own", "ponytail grilling writing-plans executing-plans plan-feature table-tasks table-audit handoff requesting-code-review verification-before-completion systematic-debugging simplify work-unit-commits chained-pr judgment-day writing-for-agents skill-creator skill-improver skill-registry cognitive-doc-design backend-check frontend-check go-testing"),
     ...mk("exclude", "grill-me finishing-a-development-branch security-audit using-git-worktrees web-design-reviewer learned"),
-    ...mk("own-new", "tdd discovery docs hub-worker"),
+    ...mk("own-new", "tdd discovery docs hub-worker task-rollover"),
     ...mk("replace", "test-driven-development brainstorming"),
     ...mk("untouched", "synced"),
     ...mk("keep", "api-security-best-practices cron-scheduling error-handling-patterns error-pattern-safety frontend-design javascript-testing-patterns job-queues nestjs-best-practices nestjs-code-review nestjs-expert nestjs-testing nestjs-typeorm-integration nestjs-websocket nextjs-best-practices nodejs-backend-patterns postman postman-api-readiness prisma-cli prisma-client-api prisma-mongodb-upgrade prisma-upgrade-v7 react-hook-form-zod react-performance shadcn tailwind-design-system tanstack-query-best-practices typescript-advanced-types vercel-composition-patterns vercel-react-best-practices web-design-guidelines"),
@@ -68,7 +68,7 @@ const DECISIONS = {
     "judge-tripwire": "own-new",
     "instructions-log": "own-new",
   },
-  tools: { ...mk("keep", "memcheck watchdog item-context"), ...mk("own", "finding-verifier codex-audit memory-fallback doctor install metrics audit-packet"), "db read-only helper": "keep" },
+  tools: { ...mk("keep", "memcheck watchdog item-context"), ...mk("own", "finding-verifier codex-audit memory-fallback doctor install metrics audit-packet session-archive"), "db read-only helper": "keep" },
 };
 
 // Parse the first contiguous table of a file: cells split on " | " after trimming outer pipes.
