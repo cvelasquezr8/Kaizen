@@ -1,6 +1,6 @@
 # codex-audit: Codex audit with a second account and a built-in fallback
 
-Why: the Codex audit is the second auditor of every task. When the default account runs out of quota, or Codex is not installed, the audit would fail and the task would wait. This wrapper runs the audit on the default account, retries once on a second account (only when it is logged in) only on a quota error, and otherwise tells the orchestrator to run the second audit with a fresh-context Claude agent.
+Why: the Codex audit is the second auditor of every task. When the default account runs out of quota, or Codex is not installed, the audit would fail and the task would wait. This wrapper reads the newest usage snapshot of each account before every call and starts on the second account when the default one is at the safe point (5% or less left). It also retries once on the other account on a quota error, and otherwise tells the orchestrator to run the second audit with a fresh-context Claude agent.
 
 ```bash
 node tools/codex-audit/codex-audit.mjs <codex exec args...> < /dev/null
@@ -28,17 +28,41 @@ To override, pass your own `-c windows.sandbox=...` or `-c approval_policy=...` 
 | Variable | Meaning |
 |---|---|
 | `KAIZEN_CODEX_BIN` | codex binary. Default: `codex` on PATH. A `.js`/`.mjs` path runs with the current node (used by the tests). |
-| `KAIZEN_CODEX_SECOND_HOME` | path to a second `CODEX_HOME` with its own login (`CODEX_HOME=<folder> codex login`). Optional. The wrapper only checks that `<folder>/auth.json` exists before the retry; it never reads it. |
+| `KAIZEN_CODEX_SECOND_HOME` | path to a second `CODEX_HOME` with its own login (`CODEX_HOME=<folder> codex login`). Optional. The wrapper only checks that `<folder>/auth.json` exists before it uses the account; it never reads it. |
+| `CODEX_HOME` | the default account's home when set, else `<user home>/.codex`. The wrapper never sets it for the default account. |
 
-The first account is whatever codex uses by default (an inherited `CODEX_HOME`, else codex's own default). The wrapper never sets it.
+The default account is whatever codex uses by default (an inherited `CODEX_HOME`, else codex's own default). If that folder is the same as `KAIZEN_CODEX_SECOND_HOME` (compared as resolved paths, case-insensitive on Windows) there is one account only, named `second`: no safe-point switch and no retry.
 
-To make the fallback automatic for every session, set `KAIZEN_CODEX_SECOND_HOME` in the `env` block of `~/.claude/settings.json` (an exported shell variable reaches only that shell). Without it, a default account out of quota ends in exit 3 `quota-exhausted` and the task falls back to the second-auditor rule of `method/judges.md`, even when a second login exists. The retry happens only after the default account reports out of quota; to move to the second account earlier (default nearly empty), run the wrapper with `CODEX_HOME=<second folder>`.
+To make the fallback automatic for every session, set `KAIZEN_CODEX_SECOND_HOME` in the `env` block of `~/.claude/settings.json` (an exported shell variable reaches only that shell). Without it, a default account out of quota ends in exit 3 `quota-exhausted` and the task falls back to the second-auditor rule of `method/judges.md`, even when a second login exists.
+
+## Safe-point switch
+
+Before each call the wrapper reads the newest usage snapshot of the default account and, when it is usable, of the second one. A window is at the safe point when `used_percent >= SAFE_POINT_USED_PERCENT` (95, so 5% or less is left) and its `resets_at` is still in the future; after the reset the account counts as usable again. An account is at the safe point when its 5-hour or its weekly window is.
+
+Data source: the rollout files codex writes, `<home>/sessions/<YYYY>/<MM>/<DD>/rollout-*.jsonl`. Each `token_count` event carries a `rate_limits` snapshot with a `timestamp`; the snapshot with the newest `timestamp` among the files read is used (a snapshot whose windows are all null is skipped). The scan is bounded, since a sessions tree can hold thousands of large files: `MAX_DAY_FOLDERS` (2) newest day folders, at most `MAX_DIR_READS` (12) directory reads, and the `MAX_ROLLOUT_FILES` (10) most recently modified rollouts of those folders, read whole. Links and junctions are never followed (a link as `<home>/sessions` itself means no data), nothing outside `<home>/sessions` is opened, and the home is resolved to an absolute path first. A file or folder that cannot be read, a line that does not parse and a window without a numeric `used_percent` are skipped. That is safe: inside one window usage only grows and an expired window is not at the safe point, so an older snapshot can only under-state the safe point, never cause a wrong switch. No snapshot found means no data and the wrapper behaves as without this feature; so does an unexpected error anywhere in the usage check (`why=default-no-data`), which never stops an audit. The second account is read only when the default one is at the safe point.
+
+The first row that matches decides where the call starts. `<window>` is `5h` or `weekly` (else `<n>m`), `<pct>` is `used_percent` as read:
+
+| Case | Starts on | `why=` |
+|---|---|---|
+| both accounts are the same folder | `second`, alone | `same-home` |
+| default below the safe point | default | `default-ok` |
+| default has no snapshot | default | `default-no-data` |
+| default at the safe point, no usable second account (not set, or no `auth.json`) | default (it still has up to 5%) | `default-safe-point-no-second:<window>=<pct>%` |
+| default at the safe point, second below it or without a snapshot | second | `default-safe-point:<window>=<pct>%` |
+| default at the safe point and second at the safe point | none: exit 3 | `safe-point-both` (a FALLBACK reason, see below) |
+
+When it switches, a status line says why before codex runs (`codex-audit: default account at the safe point (5h 97% used, resets <ISO time>), starting on the second account`). The success line is `codex-audit: account=<default|second> why=<reason>`; `account=` stays first so the metrics ledger still reads the bare name. After a quota error the retried run reports `why=retry-after-quota`.
+
+The retry stays: a quota error on the start account retries once on the other one. The second is retried only when it is logged in (second home unset: exit 3 `quota-exhausted`; set without `auth.json`: exit 3 `second-not-logged-in`). When the call started on the second, the default is retried without a login check. A quota error on both ends in exit 3 `quota-exhausted`; with one account only (same home) it ends there after one call.
+
+Limits: a snapshot exists only after a codex run wrote it, so the figure can lag real usage, and the quota retry covers that gap. When Codex changes its rollout format (a format change) the wrapper finds no snapshot and behaves as it did before this feature.
 
 ## Exit codes
 
 | Exit | Meaning |
 |---|---|
-| 0 | the audit succeeded; after `codex-audit: tokens=<n>` (printed only when codex's own stderr has a `tokens used` pair; the echoed message on stdout is never read), the last line is `codex-audit: account=default` or `codex-audit: account=second` |
+| 0 | the audit succeeded; after `codex-audit: tokens=<n>` (printed only when codex's own stderr has a `tokens used` pair; the echoed message on stdout is never read), the last line is `codex-audit: account=default why=<reason>` or `codex-audit: account=second why=<reason>` |
 | 3 | fallback: no Codex audit ran to completion (see below) |
 | 2 | no arguments (usage), or a Windows `.cmd` shim whose node script cannot be determined |
 | other | codex's own exit code: a failure that is not a quota error (no retry, not a fallback) |
@@ -54,7 +78,7 @@ codex-audit: FALLBACK claude-validator <reason>
 codex-audit: auditor prompt: <path to auditor-prompt.md>
 ```
 
-`<reason>` is `codex-missing` (the binary was not found), `quota-exhausted` (the default account is out of quota and there is no second account, or both are) or `second-not-logged-in` (the default account is out of quota and `KAIZEN_CODEX_SECOND_HOME` has no `auth.json`: run `CODEX_HOME=<folder> codex login`).
+`<reason>` is `codex-missing` (the binary was not found), `quota-exhausted` (the default account is out of quota and there is no second account, or both are), `second-not-logged-in` (the default account is out of quota and `KAIZEN_CODEX_SECOND_HOME` has no `auth.json`: run `CODEX_HOME=<folder> codex login`) or `safe-point-both` (both accounts are at the safe point, so no call was made).
 
 The orchestrator then:
 
@@ -73,4 +97,4 @@ The orchestrator then:
 node --test tools/codex-audit/codex-audit.test.mjs
 ```
 
-Uses a fake codex script (and, on Windows, a fake npm `.cmd` shim) and a temp folder, makes no real call, and removes the folder at the end.
+Uses a fake codex script (and, on Windows, a fake npm `.cmd` shim) and a temp folder, makes no real call, and removes the folder at the end. Every run points `HOME` and `USERPROFILE` at a temp folder and sets or removes `CODEX_HOME` and `KAIZEN_CODEX_SECOND_HOME` itself, so the tests never see a real account.

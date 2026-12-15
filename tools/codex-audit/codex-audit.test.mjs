@@ -4,19 +4,22 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { resolveBin, isOutOfQuota, windowsDefaults } from './codex-audit.mjs';
+import * as m from './codex-audit.mjs';
 
 const script = fileURLToPath(new URL('./codex-audit.mjs', import.meta.url));
 const promptPath = fileURLToPath(new URL('./auditor-prompt.md', import.meta.url));
 
 // The fake codex is a Node script. The wrapper runs a .js/.mjs KAIZEN_CODEX_BIN with the current node, so the same
 // fake works on Windows and macOS without a .cmd shim. It appends one JSON line per call (CODEX_HOME and argv) to
-// FAKE_LOG (plus the stdin it received and its PATH) and behaves by mode: FAKE_DEFAULT when CODEX_HOME is unset, FAKE_SECOND when it
-// is set.
+// FAKE_LOG (plus the stdin it received and its PATH) and behaves by mode: FAKE_SECOND when CODEX_HOME is the second home
+// (KAIZEN_CODEX_SECOND_HOME), FAKE_DEFAULT otherwise.
 const FAKE = [
   "import fs from 'node:fs';",
-  "const mode = process.env.CODEX_HOME ? process.env.FAKE_SECOND : process.env.FAKE_DEFAULT;",
+  "import path from 'node:path';",
+  "const { CODEX_HOME: home, KAIZEN_CODEX_SECOND_HOME: second } = process.env;",
+  "const mode = home && second && path.resolve(home) === path.resolve(second) ? process.env.FAKE_SECOND : process.env.FAKE_DEFAULT;",
   "let stdin = ''; try { stdin = fs.readFileSync(0, 'utf8'); } catch {}",
   "fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify({ home: process.env.CODEX_HOME ?? null, argv: process.argv.slice(2), stdin, path: process.env.PATH }) + '\\n');",
   "if (mode === 'ok') { console.log('fake out'); console.error('fake err'); process.exit(0); }",
@@ -41,20 +44,50 @@ after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
 const secondHome = () => path.join(tmp, 'second-home');
 
-// Runs the wrapper with the fake codex. Never inherits a real CODEX_HOME or second-home setting. A configured second
-// home gets a placeholder auth.json (the wrapper only checks that it exists) unless loggedIn is false.
-function run({ first, second, secondHome: sh, loggedIn = true, bin = fake, args = ['-s', 'read-only', 'brief text'], input, extraEnv = {} }) {
+// Test fixtures for the usage snapshots codex writes into its rollout files.
+const nowSec = () => Math.floor(Date.now() / 1000);
+const limitWin = (pct, minutes, resetsIn = 3600) => ({ used_percent: pct, window_minutes: minutes, resets_at: nowSec() + resetsIn });
+const snapLine = ({ primary = null, secondary = null, timestamp = new Date().toISOString() }) => JSON.stringify({
+  timestamp, type: 'event_msg', payload: { type: 'token_count', rate_limits: { limit_id: 'codex', primary, secondary } },
+});
+// A snapshot with both windows: the 5-hour one at `pct`, the weekly one at `weekly`, both resetting in `resetsIn` seconds.
+const usage = (pct, weekly = 10, resetsIn = 3600, timestamp) => snapLine({ primary: limitWin(pct, 300, resetsIn), secondary: limitWin(weekly, 10080, resetsIn), timestamp });
+const pad2 = (n) => String(n).padStart(2, '0');
+const TODAY = (() => { const d = new Date(); return [String(d.getFullYear()), pad2(d.getMonth() + 1), pad2(d.getDate())]; })();
+function writeRollout(home, name, lines, { day = TODAY, mtime } = {}) {
+  const dir = path.join(home, 'sessions', ...day);
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, name);
+  fs.writeFileSync(file, lines.join('\n') + '\n');
+  if (mtime) fs.utimesSync(file, mtime, mtime);
+  return file;
+}
+const fixtureHome = (prefix = 'usage-') => fs.mkdtempSync(path.join(tmp, prefix));
+
+// Runs the wrapper with the fake codex. Never inherits a real home: HOME and USERPROFILE point at a fresh temp folder, and
+// CODEX_HOME and the second-home setting are set here or removed. A configured second home gets a placeholder auth.json (the
+// wrapper only checks that it exists) unless loggedIn is false. defaultLines / secondLines are the rollout lines of the
+// default (CODEX_HOME, else <home>/.codex) and second accounts; homeLines go to <home>/.codex even when CODEX_HOME is set.
+function run({ first, second, secondHome: sh, loggedIn = true, bin = fake, args = ['-s', 'read-only', 'brief text'], input, extraEnv = {}, codexHome, defaultLines, secondLines, homeLines, entry = script }) {
   fs.writeFileSync(log, '');
+  const home = fixtureHome('home-');
   const env = { ...process.env, KAIZEN_CODEX_BIN: bin, FAKE_LOG: log, FAKE_DEFAULT: first, FAKE_SECOND: second ?? 'ok', ...extraEnv };
-  delete env.CODEX_HOME;
-  delete env.KAIZEN_CODEX_SECOND_HOME;
+  // Variable names are case-insensitive on Windows, so a differently-cased inherited key must go too.
+  for (const k of Object.keys(env)) if (/^(home|userprofile|codex_home|kaizen_codex_second_home)$/i.test(k)) delete env[k];
+  env.HOME = home;
+  env.USERPROFILE = home;
+  if (codexHome) env.CODEX_HOME = codexHome;
   if (sh) {
     env.KAIZEN_CODEX_SECOND_HOME = sh;
     fs.mkdirSync(sh, { recursive: true });
+    fs.rmSync(path.join(sh, 'sessions'), { recursive: true, force: true });
     fs.rmSync(path.join(sh, 'auth.json'), { force: true });
     if (loggedIn) fs.writeFileSync(path.join(sh, 'auth.json'), '{}');
   }
-  const r = spawnSync(process.execPath, [script, ...args], { encoding: 'utf8', env, input });
+  if (homeLines) writeRollout(path.join(home, '.codex'), 'rollout-home.jsonl', homeLines);
+  if (defaultLines) writeRollout(codexHome ?? path.join(home, '.codex'), 'rollout-default.jsonl', defaultLines);
+  if (secondLines && sh) writeRollout(sh, 'rollout-second.jsonl', secondLines);
+  const r = spawnSync(process.execPath, [entry, ...args], { encoding: 'utf8', env, input });
   const calls = fs.readFileSync(log, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
   const lines = r.stderr.split(/\r?\n/).filter(Boolean);
   return { r, calls, lines, last: lines.at(-1), fallbackLines: lines.filter((l) => l.startsWith('codex-audit: FALLBACK')) };
@@ -63,7 +96,7 @@ function run({ first, second, secondHome: sh, loggedIn = true, bin = fake, args 
 test('first account succeeds: exit 0, account=default, one call on the default home, output streamed', () => {
   const { r, calls, last } = run({ first: 'ok', second: 'ok', secondHome: secondHome() });
   assert.equal(r.status, 0, r.stderr);
-  assert.equal(last, 'codex-audit: account=default');
+  assert.equal(last, 'codex-audit: account=default why=default-no-data');
   assert.equal(calls.length, 1);
   assert.equal(calls[0].home, null);
   assert.equal(r.stdout.trim(), 'fake out');
@@ -73,7 +106,7 @@ test('first account succeeds: exit 0, account=default, one call on the default h
 test('first out of quota, second configured and succeeds: account=second on the second home', () => {
   const { r, calls, last, fallbackLines } = run({ first: 'quota', second: 'ok', secondHome: secondHome() });
   assert.equal(r.status, 0, r.stderr);
-  assert.equal(last, 'codex-audit: account=second');
+  assert.equal(last, 'codex-audit: account=second why=retry-after-quota');
   assert.equal(calls.length, 2);
   assert.equal(calls[0].home, null);
   assert.equal(calls[1].home, secondHome());
@@ -148,7 +181,7 @@ test('no arguments: exit 2 with usage, codex never called', () => {
 test('quota error as a JSON event (type error) on stdout triggers the second account', () => {
   const { r, calls, last } = run({ first: 'jsonquota', second: 'ok', secondHome: secondHome() });
   assert.equal(r.status, 0, r.stderr);
-  assert.equal(last, 'codex-audit: account=second');
+  assert.equal(last, 'codex-audit: account=second why=retry-after-quota');
   assert.equal(calls.length, 2);
 });
 
@@ -331,7 +364,7 @@ test('U9 tokens: the count comes from codex stderr only and is printed once as c
   assert.equal(r.status, 0, r.stderr);
   assert.equal(lines.filter((l) => l.startsWith('codex-audit: tokens=')).length, 1);
   assert.equal(lines.at(-2), 'codex-audit: tokens=103132');
-  assert.equal(lines.at(-1), 'codex-audit: account=default');
+  assert.equal(lines.at(-1), 'codex-audit: account=default why=default-no-data');
   assert.match(r.stdout, /tokens used\r?\n9999/);
 });
 
@@ -341,4 +374,341 @@ test('U9 tokens: a pair that only appears on stdout prints no tokens line', () =
   assert.deepEqual(lines.filter((l) => l.startsWith('codex-audit: tokens=')), []);
   const ok = run({ first: 'ok' });
   assert.deepEqual(ok.lines.filter((l) => l.startsWith('codex-audit: tokens=')), []);
+});
+
+// Safe-point account switch.
+const NOW = Date.parse('2026-12-15T12:00:00Z');
+const inSec = (s) => NOW / 1000 + s;
+
+test('[S1a] windowAtSafePoint: 95% used with the reset in the future is at the safe point', () => {
+  assert.equal(m.SAFE_POINT_USED_PERCENT, 95);
+  assert.equal(m.windowAtSafePoint({ used_percent: 95, window_minutes: 300, resets_at: inSec(3600) }, NOW), true);
+});
+
+test('[S1b] windowAtSafePoint: 94.9% used is not at the safe point', () => {
+  assert.equal(m.windowAtSafePoint({ used_percent: 94.9, window_minutes: 300, resets_at: inSec(3600) }, NOW), false);
+});
+
+test('[S1c] windowAtSafePoint: a window whose reset time has passed is not at the safe point', () => {
+  assert.equal(m.windowAtSafePoint({ used_percent: 100, window_minutes: 300, resets_at: inSec(-1) }, NOW), false);
+});
+
+test('[S1d] windowAtSafePoint: a missing or non-numeric resets_at, or no window at all, is not at the safe point', () => {
+  assert.equal(m.windowAtSafePoint({ used_percent: 100, window_minutes: 300 }, NOW), false);
+  assert.equal(m.windowAtSafePoint({ used_percent: 100, window_minutes: 300, resets_at: String(inSec(3600)) }, NOW), false);
+  assert.equal(m.windowAtSafePoint(null, NOW), false);
+  assert.equal(m.windowAtSafePoint(undefined, NOW), false);
+});
+
+test('[S2a] readUsage: the newest-modified rollout wins over a newer-named one when only 10 of 12 are read', () => {
+  const home = fixtureHome();
+  for (let i = 0; i < 12; i++) {
+    const name = `rollout-2026-12-15T10-00-${pad2(i)}-x.jsonl`;
+    if (i === 0) writeRollout(home, name, [usage(91, 5, 3600, '2026-12-15T10:00:00.000Z')], { mtime: new Date(Date.UTC(2026, 11, 15, 12, 30)) });
+    else if (i === 11) writeRollout(home, name, [usage(12, 5, 3600, '2026-12-15T09:00:00.000Z')], { mtime: new Date(Date.UTC(2026, 11, 15, 12, 0)) });
+    else writeRollout(home, name, ['{}'], { mtime: new Date(Date.UTC(2026, 11, 15, 8, i)) });
+  }
+  const u = m.readUsage(home);
+  assert.equal(u.windows[0].used_percent, 91);
+  assert.ok(path.basename(u.file).includes('10-00-00'), u.file);
+});
+
+test('[S2b] readUsage: a null-window snapshot after a real one does not hide the real one', () => {
+  const home = fixtureHome();
+  const nulls = JSON.stringify({ timestamp: '2026-12-15T11:00:00.000Z', payload: { rate_limits: { limit_id: 'premium', primary: null, secondary: null } } });
+  writeRollout(home, 'rollout-a.jsonl', [usage(80, 20, 3600, '2026-12-15T10:00:00.000Z'), nulls]);
+  const u = m.readUsage(home);
+  assert.deepEqual(u.windows.map((w) => [w.used_percent, w.window_minutes]), [[80, 300], [20, 10080]]);
+  assert.equal(path.isAbsolute(u.file), true);
+});
+
+test('[S2c] readUsage: corrupt lines, a folder named like a rollout and non-numeric folders are skipped', () => {
+  const home = fixtureHome();
+  writeRollout(home, 'rollout-a.jsonl', ['{not json', usage(42, 7), '"rate_limits" broken {']);
+  fs.mkdirSync(path.join(home, 'sessions', ...TODAY, 'rollout-x.jsonl'));
+  for (const bad of ['tmp', '2026-old']) writeRollout(home, 'rollout-z.jsonl', [usage(99, 99)], { day: [bad, '12', '31'] });
+  assert.equal(m.readUsage(home).windows[0].used_percent, 42);
+});
+
+test('[S2d] readUsage: no sessions folder gives null', () => {
+  assert.equal(m.readUsage(fixtureHome()), null);
+  assert.equal(m.readUsage(path.join(tmp, 'does-not-exist')), null);
+});
+
+test('[S2e] readUsage: only the 10 newest rollouts are read', () => {
+  const home = fixtureHome();
+  for (let i = 0; i < 12; i++) {
+    writeRollout(home, `rollout-${pad2(i)}.jsonl`, [i < 2 ? usage(60, 5) : '{}'], { mtime: new Date(Date.UTC(2026, 11, 15, 8, i)) });
+  }
+  assert.equal(m.readUsage(home), null);
+});
+
+test('[S2f] readUsage: only the 2 newest day folders are searched', () => {
+  const home = fixtureHome();
+  writeRollout(home, 'rollout-a.jsonl', ['{}'], { day: ['2026', '12', '15'] });
+  writeRollout(home, 'rollout-a.jsonl', ['{}'], { day: ['2026', '12', '14'] });
+  writeRollout(home, 'rollout-a.jsonl', [usage(60, 5)], { day: ['2026', '12', '13'] });
+  assert.equal(m.readUsage(home), null);
+});
+
+test('[S2g] readUsage: the search crosses a month boundary', () => {
+  const home = fixtureHome();
+  writeRollout(home, 'rollout-a.jsonl', ['{}'], { day: ['2026', '12', '01'] });
+  const file = writeRollout(home, 'rollout-b.jsonl', [usage(55, 5)], { day: ['2026', '11', '30'] });
+  const u = m.readUsage(home);
+  assert.equal(u.windows[0].used_percent, 55);
+  assert.equal(u.file, file);
+});
+
+test('[S2h] readUsage: a link named as the newest day folder is never followed', (t) => {
+  const home = fixtureHome();
+  const outside = fixtureHome('outside-');
+  fs.writeFileSync(path.join(outside, 'rollout-x.jsonl'), usage(99, 99) + '\n');
+  // The real snapshot is older than the outside one, so following the link would change the answer.
+  writeRollout(home, 'rollout-a.jsonl', [usage(33, 5, 3600, '2026-12-15T10:00:00.000Z')], { day: ['2026', '12', '15'] });
+  try { fs.symlinkSync(outside, path.join(home, 'sessions', '2026', '12', '20'), process.platform === 'win32' ? 'junction' : 'dir'); } catch { t.skip('cannot create a link here'); return; }
+  assert.equal(m.readUsage(home).windows[0].used_percent, 33);
+});
+
+test('[S2i] readUsage: many empty folders newer than the data stop at the directory-read cap without an error', () => {
+  const home = fixtureHome();
+  writeRollout(home, 'rollout-a.jsonl', [usage(60, 5)], { day: ['2026', '01', '05'] });
+  for (let mo = 2; mo <= 21; mo++) fs.mkdirSync(path.join(home, 'sessions', '2026', pad2(mo)), { recursive: true });
+  const original = fs.readdirSync;
+  let reads = 0;
+  fs.readdirSync = (...a) => { reads++; return original(...a); };
+  let u;
+  try { u = m.readUsage(home); } finally { fs.readdirSync = original; }
+  assert.equal(u, null);
+  assert.ok(reads <= m.MAX_DIR_READS, `${reads} directory reads`);
+});
+
+test('[S2j] readUsage: the snapshot time decides, not the file modification time', () => {
+  const home = fixtureHome();
+  writeRollout(home, 'rollout-a.jsonl', [usage(70, 5, 3600, '2026-12-15T10:00:00.000Z')], { mtime: new Date(Date.UTC(2026, 11, 15, 12, 0)) });
+  writeRollout(home, 'rollout-b.jsonl', [usage(20, 5, 3600, '2026-12-15T11:00:00.000Z')], { mtime: new Date(Date.UTC(2026, 11, 15, 11, 0)) });
+  assert.equal(m.readUsage(home).windows[0].used_percent, 20);
+});
+
+test('[S3a] default account below the safe point: starts on the default, why=default-ok', () => {
+  const { r, calls, last } = run({ first: 'ok', defaultLines: [usage(50, 40)] });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].home, null);
+  assert.equal(last, 'codex-audit: account=default why=default-ok');
+});
+
+test('[S3b] default account with no snapshot: starts on the default, why=default-no-data', () => {
+  const { r, calls, last } = run({ first: 'ok', secondHome: secondHome(), secondLines: [usage(99, 99)] });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].home, null);
+  assert.equal(last, 'codex-audit: account=default why=default-no-data');
+});
+
+test('[S3c] default 5-hour window at 97%: the call starts on the second account and says so', () => {
+  const { r, calls, last, lines } = run({ first: 'ok', second: 'ok', secondHome: secondHome(), defaultLines: [usage(97, 10)], secondLines: [usage(10, 10)] });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].home, secondHome());
+  assert.equal(last, 'codex-audit: account=second why=default-safe-point:5h=97%');
+  assert.ok(lines.some((l) => /^codex-audit: default account at the safe point \(5h 97% used, resets \d{4}-\d\d-\d\dT[\d:.]+Z\), starting on the second account$/.test(l)), r.stderr);
+});
+
+test('[S3d] default weekly window at 96%: why=default-safe-point:weekly=96%', () => {
+  const { r, calls, last } = run({ first: 'ok', second: 'ok', secondHome: secondHome(), defaultLines: [usage(10, 96)], secondLines: [usage(10, 10)] });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(calls[0].home, secondHome());
+  assert.equal(last, 'codex-audit: account=second why=default-safe-point:weekly=96%');
+});
+
+test('[S3e] default at 99% but its reset time has passed: back on the default, why=default-ok', () => {
+  const { r, calls, last } = run({ first: 'ok', second: 'ok', secondHome: secondHome(), defaultLines: [usage(99, 99, -60)], secondLines: [usage(10, 10)] });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].home, null);
+  assert.equal(last, 'codex-audit: account=default why=default-ok');
+});
+
+test('[S3f] default at the safe point and no second account: runs the default, why=default-safe-point-no-second', () => {
+  const { r, calls, last } = run({ first: 'ok', defaultLines: [usage(97, 10)] });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].home, null);
+  assert.equal(last, 'codex-audit: account=default why=default-safe-point-no-second:5h=97%');
+});
+
+test('[S3g] default at the safe point and a second home without auth.json: same as no second account', () => {
+  const { r, calls, last } = run({ first: 'ok', secondHome: secondHome(), loggedIn: false, defaultLines: [usage(97, 10)], secondLines: [usage(10, 10)] });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].home, null);
+  assert.equal(last, 'codex-audit: account=default why=default-safe-point-no-second:5h=97%');
+});
+
+test('[S3h] both accounts at the safe point: exit 3 safe-point-both, codex never called', () => {
+  const { r, calls, fallbackLines, lines } = run({ first: 'ok', second: 'ok', secondHome: secondHome(), defaultLines: [usage(97, 10)], secondLines: [usage(98, 10)] });
+  assert.equal(r.status, 3, r.stderr);
+  assert.equal(calls.length, 0);
+  assert.deepEqual(fallbackLines, ['codex-audit: FALLBACK claude-validator safe-point-both']);
+  assert.ok(lines.includes('codex-audit: both accounts at the safe point (default 5h=97%, second 5h=98%)'), r.stderr);
+  assert.ok(lines.some((l) => l.includes(promptPath)), r.stderr);
+});
+
+test('[S3i] CODEX_HOME is the second home: one account, named second, no switch even at the safe point', () => {
+  const { r, calls, last, lines } = run({ first: 'ok', second: 'ok', secondHome: secondHome(), codexHome: secondHome(), defaultLines: [usage(97, 10)] });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].home, secondHome());
+  assert.equal(last, 'codex-audit: account=second why=same-home');
+  assert.ok(!lines.some((l) => l.includes('default account at the safe point')), r.stderr);
+});
+
+test('[S3j] the default account follows CODEX_HOME, not the user home', () => {
+  const third = fixtureHome('third-');
+  const { r, calls, last } = run({ first: 'ok', second: 'ok', secondHome: secondHome(), codexHome: third, defaultLines: [usage(97, 10)], homeLines: [usage(10, 10)], secondLines: [usage(10, 10)] });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].home, secondHome());
+  assert.equal(last, 'codex-audit: account=second why=default-safe-point:5h=97%');
+});
+
+test('[S4a] default quota, second usable: retries on the second, why=retry-after-quota', () => {
+  const { r, calls, last } = run({ first: 'quota', second: 'ok', secondHome: secondHome() });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(calls.map((c) => c.home), [null, secondHome()]);
+  assert.equal(last, 'codex-audit: account=second why=retry-after-quota');
+});
+
+test('[S4b] started on the second and it is out of quota: retries on the default', () => {
+  const { r, calls, last } = run({ first: 'ok', second: 'quota', secondHome: secondHome(), defaultLines: [usage(97, 10)], secondLines: [usage(10, 10)] });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(calls.map((c) => c.home), [secondHome(), null]);
+  assert.equal(last, 'codex-audit: account=default why=retry-after-quota');
+});
+
+test('[S4c] started on the second, both out of quota: exit 3 quota-exhausted after two calls', () => {
+  const { r, calls, fallbackLines } = run({ first: 'quota', second: 'quota', secondHome: secondHome(), defaultLines: [usage(97, 10)], secondLines: [usage(10, 10)] });
+  assert.equal(r.status, 3, r.stderr);
+  assert.deepEqual(calls.map((c) => c.home), [secondHome(), null]);
+  assert.deepEqual(fallbackLines, ['codex-audit: FALLBACK claude-validator quota-exhausted']);
+});
+
+test('[S4d] default quota and no second home: exit 3 quota-exhausted after one call', () => {
+  const { r, calls, fallbackLines } = run({ first: 'quota' });
+  assert.equal(r.status, 3, r.stderr);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(fallbackLines, ['codex-audit: FALLBACK claude-validator quota-exhausted']);
+});
+
+test('[S4e] default quota and a second home without auth.json: exit 3 second-not-logged-in after one call', () => {
+  const { r, calls, fallbackLines } = run({ first: 'quota', secondHome: secondHome(), loggedIn: false });
+  assert.equal(r.status, 3, r.stderr);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(fallbackLines, ['codex-audit: FALLBACK claude-validator second-not-logged-in']);
+});
+
+test('[S4f] same home for both accounts and it is out of quota: exit 3 quota-exhausted after exactly one call', () => {
+  const { r, calls, fallbackLines } = run({ first: 'ok', second: 'quota', secondHome: secondHome(), codexHome: secondHome() });
+  assert.equal(r.status, 3, r.stderr);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(fallbackLines, ['codex-audit: FALLBACK claude-validator quota-exhausted']);
+});
+
+test('[S5a] the metrics ledger pattern reads the bare account name from the report line', () => {
+  const ledger = /^codex-audit:\s*account=(\S+)/i;
+  const a = run({ first: 'ok', defaultLines: [usage(50, 40)] });
+  assert.equal(ledger.exec(a.last)[1], 'default');
+  const c = run({ first: 'ok', second: 'ok', secondHome: secondHome(), defaultLines: [usage(97, 10)], secondLines: [usage(10, 10)] });
+  assert.equal(ledger.exec(c.last)[1], 'second');
+});
+
+test('[S7a] a run with no fixture homes sees no snapshot: why=default-no-data', () => {
+  const { r, last } = run({ first: 'ok' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(last, 'codex-audit: account=default why=default-no-data');
+});
+
+test('[S1e] windowAtSafePoint: a reset time that is not a valid date is not at the safe point, and the wrapper does not crash on it', () => {
+  assert.equal(m.windowAtSafePoint({ used_percent: 97, window_minutes: 300, resets_at: 1e20 }, NOW), false);
+  const { r, calls, last } = run({ first: 'ok', defaultLines: [snapLine({ primary: { used_percent: 97, window_minutes: 300, resets_at: 1e20 } })] });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(calls.length, 1);
+  assert.equal(last, 'codex-audit: account=default why=default-ok');
+});
+
+test('[S2k] readUsage: a window without a numeric used_percent is dropped, and a snapshot left with none cannot hide an older valid one', () => {
+  const home = fixtureHome();
+  const newer = snapLine({ primary: {}, secondary: 'x', timestamp: '2026-12-15T11:00:00.000Z' });
+  const mixed = snapLine({ primary: {}, secondary: limitWin(60, 10080), timestamp: '2026-12-15T10:30:00.000Z' });
+  writeRollout(home, 'rollout-a.jsonl', [usage(80, 20, 3600, '2026-12-15T10:00:00.000Z'), newer]);
+  assert.deepEqual(m.readUsage(home).windows.map((w) => w.used_percent), [80, 20]);
+  writeRollout(home, 'rollout-a.jsonl', [usage(80, 20, 3600, '2026-12-15T10:00:00.000Z'), mixed]);
+  assert.deepEqual(m.readUsage(home).windows.map((w) => [w.used_percent, w.window_minutes]), [[60, 10080]]);
+});
+
+test('[S2l] readUsage: a link as the sessions folder itself means no data', (t) => {
+  const home = fixtureHome();
+  const outside = fixtureHome('outside-');
+  writeRollout(outside, 'rollout-x.jsonl', [usage(99, 99)]);
+  try { fs.symlinkSync(path.join(outside, 'sessions'), path.join(home, 'sessions'), process.platform === 'win32' ? 'junction' : 'dir'); } catch { t.skip('cannot create a link here'); return; }
+  assert.equal(m.readUsage(home), null);
+});
+
+test('[S2m] readUsage: a relative home gives an absolute file path', () => {
+  const base = fixtureHome();
+  writeRollout(path.join(base, 'rel-home'), 'rollout-a.jsonl', [usage(40, 5)]);
+  const cwd = process.cwd();
+  process.chdir(base);
+  let u;
+  try { u = m.readUsage('rel-home'); } finally { process.chdir(cwd); }
+  assert.equal(u.windows[0].used_percent, 40);
+  assert.equal(path.isAbsolute(u.file), true, u.file);
+  assert.ok(fs.existsSync(u.file));
+});
+
+// Logs every directory the wrapper (and the fake codex) lists, so a test can tell which account's folders were read.
+const SPY = "import fs from 'node:fs'; const o = fs.readdirSync; fs.readdirSync = (p, ...a) => { fs.appendFileSync(process.env.READ_LOG, String(p) + '\\n'); return o(p, ...a); };";
+
+test('[S3k] the second account is read only when the default one is at the safe point', () => {
+  const spy = path.join(tmp, 'spy.mjs');
+  const readLog = path.join(tmp, 'reads.log');
+  fs.writeFileSync(spy, SPY);
+  const extraEnv = { READ_LOG: readLog, NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --import="${pathToFileURL(spy).href}"`.trim() };
+  const readsOfSecond = () => fs.readFileSync(readLog, 'utf8').split('\n').filter((l) => l.toLowerCase().startsWith(path.resolve(secondHome()).toLowerCase())).length;
+  fs.writeFileSync(readLog, '');
+  run({ first: 'ok', secondHome: secondHome(), defaultLines: [usage(50, 40)], secondLines: [usage(10, 10)], extraEnv });
+  assert.equal(readsOfSecond(), 0);
+  fs.writeFileSync(readLog, '');
+  run({ first: 'ok', secondHome: secondHome(), defaultLines: [usage(97, 40)], secondLines: [usage(10, 10)], extraEnv });
+  assert.ok(readsOfSecond() > 0, 'control: the spy sees the second account when it is needed');
+});
+
+test('[S1f] a window whose window_minutes is an object with its own toString does not crash the wrapper', () => {
+  const primary = { used_percent: 97, window_minutes: { toString: null }, resets_at: nowSec() + 3600 };
+  const defaultLines = [snapLine({ primary })];
+  const home = fixtureHome();
+  writeRollout(home, 'rollout-a.jsonl', defaultLines);
+  assert.deepEqual(m.readUsage(home).windows, [{ used_percent: 97, window_minutes: null, resets_at: primary.resets_at }]);
+  const { r, calls, last } = run({ first: 'ok', defaultLines });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(calls.length, 1);
+  assert.equal(last, 'codex-audit: account=default why=default-safe-point-no-second:unknown=97%');
+});
+
+// No snapshot content makes planStart throw once the readers copy numbers only, so the guard around the usage check is
+// driven by a failing os.homedir() in a small entry script that then runs the real main.
+test('[S1g] an unexpected error in the usage check counts as no data: the audit still runs on the default', () => {
+  const entry = path.join(tmp, 'entry-homedir-throws.mjs');
+  fs.writeFileSync(entry, [
+    "import os from 'node:os';",
+    "os.homedir = () => { throw new Error('no home'); };",
+    `const { main } = await import(${JSON.stringify(pathToFileURL(script).href)});`,
+    'process.exitCode = await main(process.argv.slice(2));',
+  ].join('\n'));
+  const { r, calls, last } = run({ first: 'ok', entry });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].home, null);
+  assert.equal(last, 'codex-audit: account=default why=default-no-data');
 });

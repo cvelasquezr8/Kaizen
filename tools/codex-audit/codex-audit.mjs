@@ -1,26 +1,38 @@
 #!/usr/bin/env node
-// Runs `codex exec <args>` on the default Codex account. Only when it fails on a quota error and a second account is
-// configured and logged in, retries once on that account. When Codex is missing, the second account is not logged in or
-// no account has quota left, prints a FALLBACK line and exits 3 so the orchestrator runs the second audit with a
-// fresh-context Claude validator.
+// Runs `codex exec <args>` on the Codex account that still has room. Before each call it reads the newest usage snapshot
+// of each account from codex's own rollout files and starts on the second account when the default one is at the safe
+// point (5% or less left in the 5-hour or the weekly window); it goes back to the default once that window has reset.
+// A quota error on the first account still retries once on the other one. When Codex is missing, both accounts are at the
+// safe point, the second account is not logged in or no account has quota left, prints a FALLBACK line and exits 3 so the
+// orchestrator runs the second audit with a fresh-context Claude validator.
 //
 // Usage: node codex-audit.mjs <codex exec args...>
 // Env:   KAIZEN_CODEX_BIN          codex binary (default: `codex` on PATH). A .js/.mjs path runs with the current node.
 //        KAIZEN_CODEX_SECOND_HOME  path to a second CODEX_HOME with its own login (optional).
+//        CODEX_HOME                the default account's home when set, else <home>/.codex.
 //        On Windows it also adds `-c windows.sandbox="unelevated"` and `-c approval_policy="never"` (unless the caller sets
 //        them) and drops WindowsApps folders from the child's PATH, so codex never raises a UAC prompt.
 // Exit:  0 success, 3 fallback (see the FALLBACK line), 2 usage or a .cmd shim that cannot be run without cmd.exe,
 //        any other value is codex's own exit code.
 // Stdin: read once when it is not a TTY and replayed to each attempt, so a retry sees the same prompt.
 // Status lines go to stderr, prefixed `codex-audit:`; codex's stdout and stderr pass through on their own streams.
-// After each codex run, `codex-audit: tokens=<n>` is printed when codex's own stderr holds a `tokens used` pair.
+// After each codex run, `codex-audit: tokens=<n>` is printed when codex's own stderr holds a `tokens used` pair. A success
+// ends with `codex-audit: account=<default|second> why=<reason>`.
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const PROMPT_PATH = fileURLToPath(new URL('./auditor-prompt.md', import.meta.url));
 export const FALLBACK_EXIT = 3;
+// A window with this much used (5% or less left) is the safe point to leave an account: the next call could hit the limit.
+export const SAFE_POINT_USED_PERCENT = 95;
+// Caps on the usage scan. A sessions tree holds thousands of large rollout files, so it is never walked whole: only the
+// newest day folders, a bounded number of directory reads and the newest rollouts are looked at.
+export const MAX_ROLLOUT_FILES = 10;
+export const MAX_DAY_FOLDERS = 2;
+export const MAX_DIR_READS = 12;
 // Phrases codex prints when an account has no quota left.
 export const QUOTA = /usage limit|usage_limit_reached|credits_depleted|quota exceeded|insufficient_quota|workspace credit|out of credits|spend cap|spend limit|usage is exhausted/i;
 // Only codex's own errors count: it echoes the prompt and the files it reads, which can contain quota words. That is an
@@ -135,6 +147,116 @@ function runCodex(cmd, env, input) {
   });
 }
 
+// True when the window is at the safe point and its reset is still ahead. After the reset the old figure is stale, so the
+// account counts as usable again.
+export function windowAtSafePoint(window, nowMs) {
+  return window !== null && typeof window === 'object' && typeof window.used_percent === 'number'
+    && window.used_percent >= SAFE_POINT_USED_PERCENT && typeof window.resets_at === 'number'
+    && Number.isFinite(new Date(window.resets_at * 1000).getTime()) && window.resets_at * 1000 > nowMs;
+}
+
+// Only numbers are copied out of a snapshot, so no other JSON value (an object with its own toString, say) reaches a label.
+const numberOrNull = (v) => (typeof v === 'number' ? v : null);
+
+// The newest usage snapshot in the rollout files of a Codex home: { windows, file } or null. Reads sessions/<YYYY>/<MM>/<DD>
+// only (see the caps above), follows no link (Dirent type; a link as the sessions folder itself means no data) and never
+// throws. A file or folder that cannot be read, and a line or window that does not parse, is skipped: inside one window
+// usage only grows and an expired window is not at the safe point, so an older snapshot can only under-state the safe
+// point, never cause a wrong switch. No snapshot at all is no data, and no data is not the safe point.
+export function readUsage(home) {
+  try {
+    const root = path.join(path.resolve(home), 'sessions');
+    let reads = 0;
+    const list = (dir) => {
+      if (reads >= MAX_DIR_READS) return [];
+      reads++;
+      try { return fs.readdirSync(dir, { withFileTypes: true }); } catch { return []; }
+    };
+    const newestFirst = (dir) => list(dir).filter((e) => e.isDirectory() && /^\d+$/.test(e.name)).map((e) => e.name).sort((a, b) => b - a);
+    const files = [];
+    let days = 0;
+    const walk = (dir, depth) => {
+      for (const name of newestFirst(dir)) {
+        if (days >= MAX_DAY_FOLDERS) return;
+        const sub = path.join(dir, name);
+        if (depth < 2) { walk(sub, depth + 1); continue; }
+        days++;
+        for (const e of list(sub)) {
+          if (!e.isFile() || !/^rollout-.*\.jsonl$/.test(e.name)) continue;
+          const file = path.join(sub, e.name);
+          try { files.push({ file, name: e.name, mtime: fs.statSync(file).mtimeMs }); } catch { /* vanished: skip */ }
+        }
+      }
+    };
+    if (!fs.lstatSync(root).isDirectory()) return null;
+    walk(root, 0);
+    files.sort((a, b) => b.mtime - a.mtime || (a.name < b.name ? 1 : -1));
+    let best = null;
+    for (const { file, mtime } of files.slice(0, MAX_ROLLOUT_FILES)) {
+      let lines;
+      try { lines = fs.readFileSync(file, 'utf8').split('\n'); } catch { continue; }
+      // Last line first, so the latest of equal times wins. The line's own time decides, not the file's: a long session
+      // keeps writing into a file named after its start.
+      for (const line of lines.reverse()) {
+        if (!line.includes('"rate_limits"')) continue;
+        let o;
+        try { o = JSON.parse(line); } catch { continue; }
+        const rl = o?.payload?.rate_limits;
+        const windows = [rl?.primary, rl?.secondary].filter((w) => w && typeof w === 'object' && typeof w.used_percent === 'number')
+          .map((w) => ({ used_percent: w.used_percent, window_minutes: numberOrNull(w.window_minutes), resets_at: numberOrNull(w.resets_at) }));
+        if (windows.length === 0) continue;
+        const t = Date.parse(o.timestamp);
+        const time = Number.isNaN(t) ? mtime : t;
+        if (!best || time > best.time) best = { time, windows, file };
+      }
+    }
+    return best && { windows: best.windows, file: best.file };
+  } catch {
+    return null;
+  }
+}
+
+const sameFolder = (a, b) => {
+  const [x, y] = [path.resolve(a), path.resolve(b)];
+  return process.platform === 'win32' ? x.toLowerCase() === y.toLowerCase() : x === y;
+};
+
+// Where each account lives. Only the existence of the second account's auth.json is checked, never its content.
+export function accountHomes(env = process.env) {
+  const defaultHome = env.CODEX_HOME || path.join(os.homedir(), '.codex');
+  const secondHome = env.KAIZEN_CODEX_SECOND_HOME || null;
+  const sameHome = secondHome !== null && sameFolder(defaultHome, secondHome);
+  return { defaultHome, secondHome, sameHome, secondUsable: secondHome !== null && !sameHome && isFile(path.join(secondHome, 'auth.json')) };
+}
+
+const windowLabel = (w) => (w.window_minutes === 300 ? '5h' : w.window_minutes === 10080 ? 'weekly' : typeof w.window_minutes === 'number' ? `${w.window_minutes}m` : 'unknown');
+// The first window of the usage that is at the safe point, as { label, pct, resets }, or null.
+function safePoint(usage, nowMs) {
+  const w = usage?.windows.find((x) => windowAtSafePoint(x, nowMs));
+  return w ? { label: windowLabel(w), pct: String(w.used_percent), resets: new Date(w.resets_at * 1000).toISOString() } : null;
+}
+
+// Which account the first call runs on, and why. The first matching row wins:
+//   same home for both       -> the second, alone              same-home
+//   default below the point  -> the default                    default-ok
+//   default has no data      -> the default                    default-no-data
+//   default at the point, no usable second -> the default      default-safe-point-no-second:<window>=<pct>%
+//   default at the point, second below or no data -> second    default-safe-point:<window>=<pct>%
+//   both at the point        -> fallback                       safe-point-both
+export function planStart({ defaultUsage, secondUsage, secondUsable, sameHome }, nowMs) {
+  if (sameHome) return { start: 'second', why: 'same-home' };
+  if (!defaultUsage) return { start: 'default', why: 'default-no-data' };
+  const d = safePoint(defaultUsage, nowMs);
+  if (!d) return { start: 'default', why: 'default-ok' };
+  if (!secondUsable) return { start: 'default', why: `default-safe-point-no-second:${d.label}=${d.pct}%` };
+  const s = safePoint(secondUsage, nowMs);
+  if (s) return { fallback: 'safe-point-both', note: `codex-audit: both accounts at the safe point (default ${d.label}=${d.pct}%, second ${s.label}=${s.pct}%)` };
+  return {
+    start: 'second', why: `default-safe-point:${d.label}=${d.pct}%`,
+    note: `codex-audit: default account at the safe point (${d.label} ${d.pct}% used, resets ${d.resets}), starting on the second account`,
+  };
+}
+
 function fallback(reason) {
   console.error(`codex-audit: FALLBACK claude-validator ${reason}`);
   console.error(`codex-audit: auditor prompt: ${PROMPT_PATH}`);
@@ -148,20 +270,37 @@ export async function main(args, env = process.env) {
   let cmd;
   const child = windowsDefaults(args, env);
   try { cmd = commandFor(bin, ['exec', ...child.args]); } catch (e) { console.error(`codex-audit: ${e.message}`); return 2; }
+  let homes = { secondHome: null, sameHome: false, secondUsable: false };
+  let plan = { start: 'default', why: 'default-no-data' };
+  // The usage check only decides where to start. An unexpected error in it counts as no data and never stops the audit.
+  try {
+    homes = accountHomes(env);
+    const now = Date.now();
+    const defaultUsage = homes.sameHome ? null : readUsage(homes.defaultHome);
+    // The second account only matters once the default is at the safe point, so it is read only then.
+    const secondUsage = homes.secondUsable && safePoint(defaultUsage, now) ? readUsage(homes.secondHome) : null;
+    plan = planStart({ defaultUsage, secondUsage, secondUsable: homes.secondUsable, sameHome: homes.sameHome }, now);
+  } catch { /* keep the default plan */ }
+  const { secondHome, sameHome, secondUsable } = homes;
+  if (plan.note) console.error(plan.note);
+  if (plan.fallback) return fallback('safe-point-both');
   const input = await readStdin();
 
-  const accounts = [{ name: 'default', env: child.env }];
-  if (env.KAIZEN_CODEX_SECOND_HOME) accounts.push({ name: 'second', env: { ...child.env, CODEX_HOME: env.KAIZEN_CODEX_SECOND_HOME } });
+  const dflt = { name: 'default', env: child.env };
+  const second = { name: 'second', env: sameHome ? child.env : { ...child.env, CODEX_HOME: secondHome } };
+  // Started on the second: the default is the retry, it has up to 5% left and needs no login check. Started on the
+  // default: the second is the retry only when it is logged in.
+  const accounts = plan.start === 'second' ? (sameHome ? [second] : [second, dflt]) : secondUsable ? [dflt, second] : [dflt];
   for (const [i, account] of accounts.entries()) {
     const r = await runCodex(cmd, account.env, input);
     if (r.missing) return fallback('codex-missing');
     const tokens = tokensUsed(r.stderr);
     if (tokens !== null) console.error(`codex-audit: tokens=${tokens}`);
-    if (r.code === 0) { console.error(`codex-audit: account=${account.name}`); return 0; }
+    if (r.code === 0) { console.error(`codex-audit: account=${account.name} why=${i === 0 ? plan.why : 'retry-after-quota'}`); return 0; }
     if (!isOutOfQuota(r.output)) return r.code;
-    if (i < accounts.length - 1 && !isFile(path.join(accounts[i + 1].env.CODEX_HOME, 'auth.json'))) return fallback('second-not-logged-in');
     if (i < accounts.length - 1) console.error(`codex-audit: ${account.name} account out of quota, retrying with the ${accounts[i + 1].name} account`);
   }
+  if (secondHome && !secondUsable && !sameHome) return fallback('second-not-logged-in');
   return fallback('quota-exhausted');
 }
 
