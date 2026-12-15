@@ -1,0 +1,258 @@
+// Plan gate: the checks a plan judge keeps deducting for, run on the text before the judge sees it.
+// Specs carry their proof, validators can fail with an exact Expected, evidence is tagged and locatable, risks are answered
+// with a rollback, tasks have one outcome and a dependency, and the shell is declared. Text in, findings out; opt-in via --gate.
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { plain } from '../../hooks/lib/board-rows.mjs';
+import { scan, section, tablesIn, planOf } from './plan-lint.mjs';
+
+const SPEC = /^\s*(?:[-*+]\s+)?(?:\*\*|__)?(S\d+)\b/;
+const ITEM = /^\s{0,3}(?:[-*+]|\d+[.)])\s/;
+const TAG = /\b(?:VERIFIED|OWNER-SAID|ASSUMED|GAP)\b/;
+const DATE = /\b\d{4}-\d{2}-\d{2}\b/;
+const SAVED = /[\w.~/\\-]+\.(?:txt|log|json|jsonl|md|csv|out)\b/;
+const LOCATOR = /((?:[A-Za-z]:)?[\w.~/\\-]+\.\w+):(\d+)(?:[-–](\d+))?/g;
+const MASKED = /;\s*echo\b|&&\s*echo\b|\|\|\s*(?:echo\b|true\b|exit\s+0\b)/i;
+const FILTERED = /(?<!\|)\|(?!\|)\s*(?:tail|head|grep|findstr|Select-String)\b/i;
+const KEYWORD = /^(?:git\s+grep|grep|findstr|Select-String|ls|cat|test|echo|type|dir)(?=\s|$)|^\[/i;
+const VAGUE = /(?<![\w-])(?:or more|at least|about|some|several|non-empty|exists|etc|e\.g\.)(?![\w-])/i;
+
+const blank = (c) => /^(-|—|tbd)?$/i.test(plain(c ?? ''));
+const lineCount = (text) => {
+  const n = text.split(/\r?\n/).length;
+  return text.endsWith('\n') ? n - 1 : n;
+};
+
+// Commands of a Validator cell: its backticked spans (a table-escaped pipe restored), else the whole plain cell.
+function commands(cell) {
+  const spans = [...cell.matchAll(/(`+)(.+?)\1/g)].map((m) => m[2].trim());
+  return (spans.length ? spans : [plain(cell)]).map((c) => c.replace(/\\\|/g, '|')).filter(Boolean);
+}
+
+// pipefail only makes a pipe into a filter keep the failing exit; a trailing echo or || true still hides it.
+const masked = (c) => MASKED.test(c) || (FILTERED.test(c) && !/pipefail/.test(c));
+const keywordOnly = (c) => {
+  const segs = c.split(/&&|\|\||;|\|/).map((x) => x.trim()).filter(Boolean);
+  return segs.length > 0 && segs.every((x) => KEYWORD.test(x));
+};
+const inexact = (e) => !/\d|"[^"]+"|`[^`]+`|\b[A-Z]{2,}\b/.test(e) || VAGUE.test(e);
+
+// ---- specs --------------------------------------------------------------------------------------------------------
+
+function specs(s, add) {
+  const sec = section(s, /^##\s+Specs\b/i);
+  if (!sec) return;
+  const starts = [];
+  for (let i = sec.from; i < sec.to; i++) if (!s.fenced[i] && SPEC.test(s.lines[i])) starts.push(i);
+  for (const a of starts) {
+    let b = a + 1;
+    while (b < sec.to && (s.fenced[b] || !(SPEC.test(s.lines[b]) || /^#{1,6}\s/.test(s.lines[b])))) b++;
+    const body = s.lines.slice(a, b).filter((_, j) => !s.fenced[a + j]).join('\n');
+    const id = s.lines[a].match(SPEC)[1];
+    for (const [rule, key] of [['spec-no-validator', 'Validator:'], ['spec-no-boundary', 'Boundary:'], ['spec-no-negative', 'Negative:']]) {
+      if (!body.includes(key)) add(a + 1, rule, `${id} has no ${key}`);
+    }
+  }
+}
+
+// ---- validators ---------------------------------------------------------------------------------------------------
+
+// Rows the validator rules read: live task rows and the rows of the first table under the final review heading.
+function gateRows(s, live) {
+  const rows = live.map((r) => ({ line: r.line, name: plain(r.id) || `row ${r.line}`, validator: r.validator, expected: r.expected }));
+  const sec = section(s, /^##\s+(?:Final review|Audit table)\b/i);
+  const t = sec && tablesIn(s, sec.from, sec.to)[0];
+  if (t) {
+    const col = (...n) => t.names.findIndex((x) => n.includes(x));
+    const [id, state, validator, expected] = [col('task', 'id'), col('state', 'status'), col('validator'), col('expected')];
+    for (const r of t.rows) {
+      if (/^dropped/i.test(plain(r.cells[state] ?? ''))) continue;
+      rows.push({ line: r.line, name: plain(r.cells[id] ?? '') || `row ${r.line}`, validator: r.cells[validator] ?? '', expected: expected >= 0 ? r.cells[expected] ?? '' : '' });
+    }
+  }
+  return rows;
+}
+
+function validators(s, live, add) {
+  for (const r of gateRows(s, live)) {
+    const cmds = commands(r.validator);
+    if (cmds.some(masked)) add(r.line, 'masked-exit', `${r.name}: the validator can hide a failing exit (trailing echo, || true or a pipe into a filter)`);
+    if (cmds.some(keywordOnly)) add(r.line, 'keyword-check', `${r.name}: the validator only greps or lists text; it runs nothing`);
+    const raw = s.lines[r.line - 1];
+    const exp = blank(r.expected) ? (raw.match(/Expected:(.*)$/i)?.[1] ?? '') : r.expected;
+    if (exp.trim() && inexact(exp)) add(r.line, 'inexact-expected', `${r.name}: Expected is not exact (no count, string or capital word, or a vague phrase)`);
+  }
+}
+
+// ---- evidence -----------------------------------------------------------------------------------------------------
+
+// Items of the Evidence section: list items with their continuation lines, and table body rows; the lead is the text before them.
+function evidenceItems(s, sec) {
+  const tableRows = new Set(tablesIn(s, sec.from, sec.to).flatMap((t) => t.rows.map((r) => r.line - 1)));
+  const items = [];
+  const lead = [];
+  let cur = null;
+  for (let i = sec.from; i < sec.to; i++) {
+    if (s.fenced[i]) continue;
+    const l = s.lines[i];
+    if (tableRows.has(i)) {
+      items.push({ line: i + 1, lines: [{ n: i + 1, text: l }] });
+      cur = null;
+    } else if (ITEM.test(l)) {
+      cur = { line: i + 1, lines: [{ n: i + 1, text: l }] };
+      items.push(cur);
+    } else if (!l.trim() || /^#{1,6}\s/.test(l)) cur = null;
+    else if (cur) cur.lines.push({ n: i + 1, text: l });
+    else if (!items.length) lead.push(l);
+  }
+  return { items, lead: lead.join('\n') };
+}
+
+// { path, n, m, at } for each path:N or path:N-M in a line, URLs and tokens with < or * skipped.
+function locators(line) {
+  const masked = line.replace(/[A-Za-z][\w+.-]*:\/\/\S*/g, (u) => ' '.repeat(u.length));
+  const out = [];
+  for (const m of masked.matchAll(LOCATOR)) {
+    const a = masked.lastIndexOf(' ', m.index) + 1;
+    const b = masked.indexOf(' ', m.index);
+    if (/[<*]/.test(masked.slice(a, b < 0 ? undefined : b))) continue;
+    out.push({ path: m[1], n: Number(m[2]), m: m[3] === undefined ? null : Number(m[3]) });
+  }
+  return out;
+}
+
+// Resolver for a cited path: absolute as is, ~/ from the home folder, else the plan's folder, its parent, its grandparent, then each repo.
+// Returns the first existing regular file or null.
+function finder(file, repos) {
+  const here = path.dirname(path.resolve(file || 'plan.md'));
+  const bases = [here, path.dirname(here), path.dirname(path.dirname(here)), ...repos.map((r) => path.resolve(r))];
+  return (p) => {
+    const cands = p.startsWith('~/') || p.startsWith('~\\') ? [path.join(os.homedir(), p.slice(2))] : path.isAbsolute(p) ? [p] : bases.map((b) => path.resolve(b, p));
+    for (const c of cands) {
+      try {
+        if (fs.statSync(c).isFile()) return c;
+      } catch { /* try the next folder */ }
+    }
+    return null;
+  };
+}
+
+function evidence(s, add, file, repos) {
+  const sec = section(s, /^##\s+Evidence\b/i);
+  if (!sec) return add(1, 'no-evidence', 'no ## Evidence section');
+  const { items, lead } = evidenceItems(s, sec);
+  const find = finder(file, repos);
+  const cache = new Map();
+  const lookup = (p) => {
+    if (cache.has(p)) return cache.get(p);
+    let found = null;
+    try {
+      const f = find(p);
+      if (f) found = lineCount(fs.readFileSync(f, 'utf8'));
+    } catch { /* unreadable: reported as not found */ }
+    cache.set(p, found);
+    return found;
+  };
+  for (const it of items) {
+    const text = it.lines.map((x) => x.text).join('\n');
+    const own = TAG.test(text);
+    if (!own && !TAG.test(lead)) add(it.line, 'untagged-claim', 'claim has no tag (VERIFIED, OWNER-SAID, ASSUMED or GAP)');
+    if (/\bVERIFIED\b/.test(own ? text : lead)) {
+      if (!it.lines.some((x) => locators(x.text).length) && !SAVED.test(text)) add(it.line, 'unsaved-evidence', 'VERIFIED claim cites no path:line and no saved output file');
+      if (!DATE.test(text) && !DATE.test(lead)) add(it.line, 'no-date', 'VERIFIED claim has no date (YYYY-MM-DD)');
+    }
+    for (const { n: ln, text: lt } of it.lines) {
+      for (const loc of locators(lt)) {
+        const count = lookup(loc.path);
+        if (count === null) add(ln, 'bad-locator', `\`${loc.path}\` not found`);
+        else if (loc.n > count || (loc.m ?? 0) > count) add(ln, 'bad-locator', `\`${loc.path}:${loc.n > count ? loc.n : loc.m}\` beyond its ${count} lines`);
+      }
+    }
+  }
+}
+
+// ---- risks --------------------------------------------------------------------------------------------------------
+
+function risks(s, live, add) {
+  const sec = section(s, /^##\s+Risks\b/i);
+  const head = sec ? sec.from : 1;
+  const items = [];
+  const body = [];
+  if (sec) {
+    for (let i = sec.from; i < sec.to; i++) {
+      if (s.fenced[i]) continue;
+      const l = s.lines[i];
+      body.push(l);
+      if (/^(?:[-*+]|\d+[.)])\s/.test(l)) items.push({ line: i + 1, text: l });
+      else if (items.length) items.at(-1).text += `\n${l}`;
+    }
+  }
+  const text = body.join('\n');
+  for (const it of items) if (!/\b(?:Answer|Validators?|Residual):/i.test(it.text)) add(it.line, 'risk-unanswered', 'risk has no Answer:, Validator: or Residual:');
+  if (!/misclassif|false positive|false negative/i.test(text)) add(head, 'premortem-gap', 'no misclassification risk');
+  if (!/enforce|bypass/i.test(text)) add(head, 'premortem-gap', 'no incomplete-enforcement risk');
+  const high = live.filter((r) => r.risk === 'high');
+  if (high.length && !/Installed state:/i.test(text)) add(head, 'rollback-gap', 'no Installed state: in Risks');
+  for (const r of high) {
+    const id = plain(r.id).split(/\s+/)[0];
+    const named = id && new RegExp(`(?<!\\w)${id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?!\\w)`);
+    if (!items.some((it) => named && named.test(it.text) && it.text.includes('Rollback:'))) add(r.line, 'rollback-gap', `${id || 'task'} is high risk and no Risks item names it with Rollback:`);
+  }
+}
+
+// ---- task shape ---------------------------------------------------------------------------------------------------
+
+function shape(s, live, add) {
+  for (const r of live) {
+    if (/\s(?:and|plus|\+|&)\s/i.test(plain(r.id))) add(r.line, 'two-outcomes', `${plain(r.id)} names two outcomes`);
+    if (!/depends on/i.test(s.lines[r.line - 1])) add(r.line, 'no-depends', `${plain(r.id) || `row ${r.line}`} has no depends on`);
+  }
+  if (!s.lines.slice(0, s.log).some((l, i) => !s.fenced[i] && /^\s*Shell:\s*\S/.test(l))) add(1, 'no-shell', 'no Shell: line naming the shell the validators run in');
+}
+
+// Gate findings [{ line, rule, message }] sorted by line. `repos` are the folders searched for evidence locators.
+export function gateText(text, { file = '', repos = [] } = {}) {
+  const s = scan(text);
+  const out = [];
+  const add = (line, rule, message) => out.push({ line, rule, message });
+  const live = planOf(s).rows.filter((r) => !r.dropped);
+  specs(s, add);
+  validators(s, live, add);
+  evidence(s, add, file, repos);
+  risks(s, live, add);
+  shape(s, live, add);
+  return out.sort((a, b) => a.line - b.line);
+}
+
+// ---- fail proofs --------------------------------------------------------------------------------------------------
+
+// Why the row's proof is not acceptable, or '' when it is.
+function proofProblem(raw, validator, find) {
+  const m = raw.match(/Fail proof:\s*(?:`([^`]+)`|([^\s;|]+))/);
+  if (!m) return 'no Fail proof: path';
+  const p = m[1] ?? m[2];
+  let lines;
+  try {
+    lines = fs.readFileSync(find(p) ?? '', 'utf8').split(/\r?\n/);
+  } catch {
+    return `fail proof ${p} not found`;
+  }
+  const first = lines[0].startsWith('proof: command ') ? lines[0].slice('proof: command '.length).trim() : null;
+  if (first === null || !commands(validator).some((c) => c.trim() === first)) return 'fail proof was recorded for another command';
+  if (!lines.some((l) => /^proof: mutant\s+\S/.test(l))) return 'fail proof names no mutant';
+  const exit = lines.filter((l) => l.trim()).at(-1)?.match(/^proof: exit (-?\d+)\s*$/);
+  return exit && Number(exit[1]) !== 0 ? '' : 'fail proof does not show a failing exit';
+}
+
+// no-fail-proof findings [{ line, rule, message }]: every live task row and final-review row cites a saved failing run of its validator.
+export function proofsText(text, { file = '', repos = [] } = {}) {
+  const s = scan(text);
+  const find = finder(file, repos);
+  const out = [];
+  for (const r of gateRows(s, planOf(s).rows.filter((x) => !x.dropped))) {
+    const why = proofProblem(s.lines[r.line - 1], r.validator, find);
+    if (why) out.push({ line: r.line, rule: 'no-fail-proof', message: `${r.name}: ${why}` });
+  }
+  return out;
+}

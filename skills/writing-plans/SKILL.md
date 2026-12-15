@@ -66,4 +66,6 @@ Fix what you find inline and move on.
 
 ## Handoff
 
+Optional before the judge: run each validator once against its mutant with `--prove`, cite the file as `Fail proof:` in its row, and run `node "$KAIZEN_ROOT/tools/plan-lint/plan-lint.mjs" --gate --proofs <plan> --repo <repo>`. After each judge round, take the total from `node "$KAIZEN_ROOT/tools/plan-lint/plan-lint.mjs" --score <report>`, never from the report.
+
 In the Item lane, a model that did not write the plan scores it first (`method/planning.md`, Plan judge rubric); approve only at 90/100 or more. Then show the owner the plan and ask whether it captures what they want. Wait for their review. Execution then goes through `executing-plans`: the orchestrator hands each task to a worker by reference (`Spec: <feature document>, T2, S3-S4`), checks the result against its validator, and checks the task off only after observing the outcome.

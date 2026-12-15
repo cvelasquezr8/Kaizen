@@ -2,10 +2,13 @@
 Lints a feature document or a STATUS.md board against the task-table rules, and checks the git claims written in it (sha, last commit, pushed, PR, version) against local history. Plain notes such as handoffs get the claim check only. No dependencies; Node 20+.
 
 ```
-node tools/plan-lint/plan-lint.mjs <file>... [--repo <dir>]...
+node tools/plan-lint/plan-lint.mjs <file>... [--repo <dir>]... [--gate] [--proofs]
+node tools/plan-lint/plan-lint.mjs --score <report>
+node tools/plan-lint/plan-lint.mjs --prove <out> --mutant "<what is broken>" -- <command words...>
 ```
 - Kind per file: a `## Tasks` or `## Task table` heading outside fences is a plan; else a table with Task and State columns is a board; else notes. A fourth outcome, could not check, is below.
 - `--repo` (repeatable) names the repos to search. Default: the git top level of the file's folder. A path that is not a git repo makes its claims unverifiable; it never crashes the run.
+- `--gate` adds the gate rules below to every file of kind plan; boards and notes get nothing more. `--proofs` adds the `no-fail-proof` rule (alone or with `--gate`). `--score <report>` and `--prove <out>` are separate modes (see Score and Fail proofs).
 
 ## Rules
 Rows whose State starts with `dropped` are skipped and cover no spec. Fenced blocks and inline code never produce findings or claims.
@@ -16,6 +19,37 @@ Rows whose State starts with `dropped` are skipped and cover no spec. Fenced blo
 - `spec-without-task`: an `S#` defined at a line start in `## Specs` that no row covers. Ranges `S1-S6`, `S1–S6`, `S1..S6`, lists `S2,S3` and `all` count (plan).
 - `open-gap`: before `## Log`, per sentence: any `NEEDS CLARIFICATION`, or the word `GAP` with none of `non-blocking`, `closed`, `resolved`, `follow-up`; and a gap-register row (table with ID, Blocks, State) that is `open` and blocks something other than `none` (plan). Register rows are judged only by this row rule, never by the `GAP` word rule.
 - `done-without-validator`: a `done` row with an empty Validator (board). In a plan the same row is `no-validator`.
+
+## Gate (--gate)
+Opt-in rules a plan judge keeps deducting for, run before the judge sees the plan. Findings print like the rules above and fail the file (exit 1). Fenced blocks are skipped; dropped rows are skipped.
+- `spec-no-validator`, `spec-no-boundary`, `spec-no-negative`: a spec in `## Specs` (from its `S<n>` line to the next spec or heading) has no `Validator:`, `Boundary:` or `Negative:`.
+- `masked-exit`: a validator command has `; echo`, `&& echo`, `|| echo`, `|| true`, `|| exit 0`, or a single pipe into `tail`, `head`, `grep`, `findstr` or `Select-String`, and no `pipefail`. Commands are the backticked spans of the Validator cell (`\|` restored to `|`), else the whole cell; task rows and the first table under `## Final review` or `## Audit table`.
+- `keyword-check`: every segment of a command (split on `&&`, `||`, `;`, `|`) starts with `grep`, `git grep`, `findstr`, `Select-String`, `ls`, `cat`, `test`, `[`, `echo`, `type` or `dir`, so it runs nothing. A segment starting with `!` is an absence check and passes.
+- `inexact-expected`: Expected (the cell, else the text after `Expected:` in the row) has no digit, quoted or backticked string or capital word of 2+ letters, or holds `or more`, `at least`, `about`, `some`, `several`, `non-empty`, `exists`, `etc` or `e.g.`.
+- `no-evidence`: no `## Evidence` section.
+- `untagged-claim`: an Evidence item (list item or table row) has no `VERIFIED`, `OWNER-SAID`, `ASSUMED` or `GAP` tag and the section lead has none either.
+- `unsaved-evidence`: a VERIFIED item (own tag, or inherited from the lead) cites no `path:N` or `path:N-M` and no path ending in `.txt`, `.log`, `.json`, `.jsonl`, `.md`, `.csv` or `.out`.
+- `no-date`: a VERIFIED item has no `YYYY-MM-DD` in the item or the lead.
+- `bad-locator`: a `path:N` or `path:N-M` in an Evidence item names a file found nowhere, or a line beyond its end. Resolved as given when absolute, `~/` from the home folder, else from the plan's folder, its parent, its grandparent, then each repo. URLs and tokens holding `<` or `*` are skipped.
+- `risk-unanswered`: a top-level `## Risks` item has no `Answer:`, `Validator:`, `Validators:` or `Residual:`.
+- `premortem-gap`: `## Risks` names no misclassification risk (`misclassif`, `false positive`, `false negative`) or no incomplete-enforcement risk (`enforce`, `bypass`). Reported on the heading, or line 1 when the section is missing.
+- `rollback-gap`: a high task (risk read as above) is named by no Risks item holding `Rollback:`; or a high task exists and the section has no `Installed state:` (on the heading).
+- `two-outcomes`: a task name has ` and `, ` plus `, ` + ` or ` & `.
+- `no-depends`: a task row has no `depends on`.
+- `no-shell`: no line starting `Shell:` before `## Log` (line 1).
+
+## Fail proofs (--proofs, --prove)
+A judge scores a validator 0 when it can false-succeed. The answer is proof: run each validator once against a broken state (its mutant), see it fail, and save that run. The rule checks the saved file.
+- `no-fail-proof`: a live task row or final-review row (the rows the gate reads) has no `Fail proof: <path>` (backticked, or a bare token ending at whitespace, `;` or `|`); or the file is not found (resolved like evidence locators); or its first line is not `proof: command <c>` with `<c>` equal, after trim, to one of the row's validator commands; or it has no `proof: mutant <text>` line; or its last non-empty line is not `proof: exit <n>` with `n` other than 0. One finding per row. Plans only.
+- `--prove <out> --mutant "<text>" -- <command words...>` runs the command (every word after `--`, joined by single spaces) with `bash -c` (Git Bash on Windows), in the current folder, with the inherited environment, and writes `<out>` (parent folders created): `proof: command <c>`, `proof: mutant <text>`, `proof: cwd <folder>`, the captured stdout then stderr, and `proof: exit <n>`.
+- Exit codes of `--prove`: `0` the command failed as expected (`prove: FAILED AS EXPECTED (exit <n>) -> <out>`); `1` it passed on the mutant (`prove: the command passed on the mutant; it cannot be shown to fail`, the file is still written); `2` usage (no `<out>`, no or empty `--mutant`, no `--`, empty command, or combined with files, `--gate`, `--proofs` or `--score`); `3` bash could not be started.
+
+## Score (--score)
+Reads a plan judge report and computes the total itself: the nine rubric rows (`x/y`, else `full`, `half`, `zero`, else the first number; a denominator other than the rubric points is `bad-denominator`), gates (a) to (g) and the stated total. Only one report, no other file, no `--gate` and no `--proofs`. Output, problems first:
+- `bad-denominator: <row> x/y (rubric <points>)`, `missing: <row>`, `missing: gate (<letter>)`.
+- `mismatch: stated <m>, rows sum <n>` when the stated total differs from the rows by more than 0.001.
+- `plan-score: <n>/100; stated <m|none>; gates <p> PASS <f> FAIL; APPROVED|NOT APPROVED`. APPROVED needs 90 or more and seven PASS gates.
+- Exit `0` approved and consistent; `1` not approved, a mismatch or a bad denominator; `2` usage; `3` a row or gate is missing, or the report is unreadable (`plan-score: COULD NOT CHECK (<reason>)`).
 
 ## Claims
 Judged per sentence, outside fences and inline code. A sentence ends after `.` or `;` plus a space and at a table cell separator `|`, and it continues across the soft-wrapped lines of one paragraph (a blank line, heading, table row, fence or list item starts a new block). The finding or claim is reported on the line where the sha or the `GAP` word sits. Push wording: when a sentence holds only one polarity (only `pushed`, or only negated forms) every sha in it takes that status; when it holds both, each sha takes the wording of its own clause (cut at `,`, `;`, `and`, `but`, `while`, `whereas`, `though`, `although`, `yet`), and a sha in a clause with no push wording is a plain sha claim. A last-commit phrase claims the first sha after it in the same sentence (commas between are fine); other shas there are plain sha claims. In a plan, only sha existence is read in the Log. Verdicts: holds, stale, unverifiable. A stale claim fails the file; unverifiable never does and is only counted.
@@ -32,14 +66,15 @@ One line per finding `<file>:<line>: <rule>: <message>` and per stale claim `<fi
 Exit codes:
 - `0` pass.
 - `1` fail: any finding or stale claim in any file (wins over 3).
-- `2` usage error: no file, an unknown option, `--repo` without a value.
+- `2` usage error: no file, an unknown option, `--repo` or `--score` without a value, `--score` with another file, `--gate` or `--proofs`, or a bad `--prove` call.
 - `3` could not check: no failure, but a file is missing or unreadable, a `## Tasks` section has no table (list-shaped plans are not linted), or a notes file holds no claim at all.
 
 ## Limits
 - The tool does not run `git fetch` and never uses the network. Pushed and not-pushed verdicts read remote-tracking branches as of the last fetch.
 - PR state comes only from merge subjects in local history; no GitHub call.
 - A plan whose tasks are a list, not a table, is could not check.
+- A gate locator path holding spaces is not resolved: cite it relative to the plan folder or a repo.
 
-Exports for other tools: `parsePlan(text)`, `lintText(text, kind)`, `checkClaims(text, kind, repos)`, `main(argv)`.
+Exports for other tools: `parsePlan(text)`, `lintText(text, kind)`, `checkClaims(text, kind, repos)`, `main(argv)`; `gateText(text, { file, repos })` and `proofsText(text, { file, repos })` from `gate.mjs`; `RUBRIC` and `scoreText(text)` from `score.mjs`.
 
-Test: `node --test tools/plan-lint/plan-lint.test.mjs` (builds throw-away git repos in the temp folder).
+Test: `node --test tools/plan-lint/plan-lint.test.mjs tools/plan-lint/gate.test.mjs tools/plan-lint/score.test.mjs` (builds throw-away git repos and plans in the temp folder).

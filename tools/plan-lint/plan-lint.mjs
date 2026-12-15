@@ -6,9 +6,11 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { cells, plain, findColumns } from '../../hooks/lib/board-rows.mjs';
+import { gateText, proofsText } from './gate.mjs';
+import { scoreText } from './score.mjs';
 
 const TASKS = /^##\s+(?:Tasks|Task table)\b/i;
-const USAGE = 'usage: node tools/plan-lint/plan-lint.mjs <file>... [--repo <dir>]...';
+const USAGE = 'usage: node tools/plan-lint/plan-lint.mjs <file>... [--repo <dir>]... [--gate] [--proofs]\n       node tools/plan-lint/plan-lint.mjs --score <report>\n       node tools/plan-lint/plan-lint.mjs --prove <out> --mutant "<what is broken>" -- <command words...>';
 
 // ---- text scanning ------------------------------------------------------------------------------------------------
 
@@ -28,7 +30,7 @@ function fenceMask(lines) {
 }
 
 // Lines, a fence mask, the lines with inline code removed (fenced lines become empty) and the index of `## Log`.
-function scan(text) {
+export function scan(text) {
   const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/);
   const fenced = fenceMask(lines);
   const vis = lines.map((l, i) => (fenced[i] ? '' : l.replace(/(`+).+?\1/g, '')));
@@ -38,7 +40,7 @@ function scan(text) {
 }
 
 // Index range [from, to) of the section under the first heading matching `re`, or null.
-function section(s, re) {
+export function section(s, re) {
   const at = s.lines.findIndex((l, i) => !s.fenced[i] && re.test(l));
   if (at < 0) return null;
   let to = s.lines.findIndex((l, i) => i > at && !s.fenced[i] && /^##\s/.test(l));
@@ -56,7 +58,7 @@ function headNames(a, b) {
 }
 
 // Tables in [from, to) outside fences: { names, at, rows: [{ line (1-based), cells }] }.
-function tablesIn(s, from, to) {
+export function tablesIn(s, from, to) {
   const out = [];
   for (let i = from; i + 1 < to; i++) {
     const names = s.fenced[i] || s.fenced[i + 1] ? null : headNames(s.lines[i], s.lines[i + 1]);
@@ -138,7 +140,7 @@ export function parsePlan(text) {
   return planOf(s);
 }
 
-function planOf(s) {
+export function planOf(s) {
   const sec = section(s, TASKS);
   if (!sec) return { rows: [], section: false, table: false };
   const t = tablesIn(s, sec.from, sec.to)[0];
@@ -359,7 +361,7 @@ function kindOf(text) {
   return findColumns(text) ? 'board' : 'notes';
 }
 
-function report(file, explicit, out) {
+function report(file, explicit, out, { gate, proofs }) {
   let text;
   try {
     text = fs.readFileSync(file, 'utf8');
@@ -368,8 +370,9 @@ function report(file, explicit, out) {
     return 'COULD NOT CHECK';
   }
   const kind = kindOf(text);
-  const findings = lintText(text, kind);
   const repos = explicit.length ? explicit : [run(path.dirname(path.resolve(file)), ['rev-parse', '--show-toplevel'])?.trim()].filter(Boolean);
+  const planOnly = kind === 'plan' ? [...(gate ? gateText(text, { file, repos }) : []), ...(proofs ? proofsText(text, { file, repos }) : [])] : [];
+  const findings = [...lintText(text, kind), ...planOnly];
   const claims = checkClaims(text, kind, repos);
   const count = (v) => claims.filter((c) => c.verdict === v).length;
   const stale = claims.filter((c) => c.verdict === 'stale');
@@ -387,17 +390,66 @@ function report(file, explicit, out) {
   return status;
 }
 
+// Score mode: one judge report, nothing else. Prints the plan-score lines and returns the score exit code.
+function scoreReport(file) {
+  let text;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch (e) {
+    console.log(`plan-score: COULD NOT CHECK (${file}: ${e.code ?? e.message})`);
+    return 3;
+  }
+  const r = scoreText(text);
+  console.log(r.lines.join('\n'));
+  return r.exit;
+}
+
+// Proof mode: runs the command (bash -c, Git Bash on Windows) in the current folder and saves the run when it fails. Returns the exit code.
+function prove(argv) {
+  const dd = argv.indexOf('--');
+  const head = dd < 0 ? argv : argv.slice(0, dd);
+  const command = dd < 0 ? '' : argv.slice(dd + 1).join(' ').trim();
+  const value = (opt) => {
+    const i = head.indexOf(opt);
+    const v = i >= 0 ? head[i + 1] : undefined;
+    return v === undefined || v.startsWith('--') ? null : v;
+  };
+  const out = value('--prove');
+  const mutant = value('--mutant')?.trim();
+  const used = new Set([head.indexOf('--prove'), head.indexOf('--prove') + 1, head.indexOf('--mutant'), head.indexOf('--mutant') + 1]);
+  if (!out || !mutant || !command || head.some((_, i) => !used.has(i))) { console.error(USAGE); return 2; }
+  const r = spawnSync('bash', ['-c', command], { encoding: 'utf8', cwd: process.cwd() });
+  if (r.error) { console.error(`prove: could not start bash (${r.error.code ?? r.error.message})`); return 3; }
+  const code = r.status ?? 1;
+  const output = (r.stdout ?? '') + (r.stderr ?? '');
+  fs.mkdirSync(path.dirname(path.resolve(out)), { recursive: true });
+  fs.writeFileSync(out, `proof: command ${command}\nproof: mutant ${mutant}\nproof: cwd ${process.cwd()}\n${output}${output && !output.endsWith('\n') ? '\n' : ''}proof: exit ${code}\n`);
+  console.log(code === 0 ? 'prove: the command passed on the mutant; it cannot be shown to fail' : `prove: FAILED AS EXPECTED (exit ${code}) -> ${out}`);
+  return code === 0 ? 1 : 0;
+}
+
 export function main(argv) {
+  if (argv.includes('--prove')) return prove(argv);
   const files = [];
   const repos = [];
+  let gate = false;
+  let proofs = false;
+  let score = null;
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--repo' && argv[i + 1]) repos.push(argv[++i]);
+    else if (argv[i] === '--gate') gate = true;
+    else if (argv[i] === '--proofs') proofs = true;
+    else if (argv[i] === '--score' && score === null && argv[i + 1] && !argv[i + 1].startsWith('--')) score = argv[++i];
     else if (argv[i].startsWith('--')) { console.error(USAGE); return 2; }
     else files.push(argv[i]);
   }
+  if (score !== null) {
+    if (files.length || gate || proofs) { console.error(USAGE); return 2; }
+    return scoreReport(score);
+  }
   if (!files.length) { console.error(USAGE); return 2; }
   const out = [];
-  const statuses = files.map((f) => report(f, repos, out));
+  const statuses = files.map((f) => report(f, repos, out, { gate, proofs }));
   const total = statuses.includes('FAIL') ? 'FAIL' : statuses.includes('COULD NOT CHECK') ? 'COULD NOT CHECK' : 'PASS';
   console.log([...out, `plan-lint: ${total}`].join('\n'));
   return { PASS: 0, FAIL: 1, 'COULD NOT CHECK': 3 }[total];

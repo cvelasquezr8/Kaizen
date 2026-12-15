@@ -30,10 +30,10 @@ Workers read down to `## Log` and report which S# they covered. Auditors read th
 - The command can fail. No `echo ok`, no check of its own output only.
 - Done = the command ran, its output matched `Expected:` and is recorded. Two auditors follow (CORE.md, Done means).
 - Hidden judge tests are separate (`method/judges.md`). In a task table their validator is `node tools/judge/judge.mjs test <item> <task>`, never a store path.
-Example: `npm test -- export.spec`; `Expected:` 12 passed, 0 failed.
 
 ## Plan judge rubric
 The plan judge is Codex through the `codex-audit` tool, read-only (invocation in `method/judges.md`); on quota it falls back to the second account, otherwise another model that did not write the plan. Input: the feature document, the gap register, the business brief. Output: the hard-gate results, then a score per row with one line of reason. Approve at 90/100 or more. At most 2 rescore rounds after fixes; then the owner decides.
+Optional pre-check (its probe showed no score gain): `node tools/plan-lint/plan-lint.mjs --gate --proofs <plan>` (`templates/plan.md`). Save the judge report (codex-audit `-o`); its total is `node tools/plan-lint/plan-lint.mjs --score <report>`.
 Hard gates, checked before scoring. Any failure means not approved, whatever the score:
 - (a) Every task has one runnable validator command and an `Expected:` line.
 - (b) Every spec Sn is covered by a task whose validator asserts the spec's rule, and every task links a spec.
@@ -60,7 +60,7 @@ Score each row full, half or zero. Based on INVEST, Definition of Ready and a pr
 The orchestrator logs the result. A plan score is not the hidden task score (`method/judges.md`).
 
 ## Audit table
-Created with every new task table (`templates/audit.md`), in the same change. Rows are the last checks before delivery, each with a runnable validator and `Expected:`, ordered so a branch exists before the checks that run on it. Rows follow the delivery strategy in the header. Default: final tests, squash to the delivery branch, history bundle, live checks on that branch, final audit, publish. Publish only on the owner's order. With chained PRs, one row per slice replaces the squash row. The task table keeps one row that points here.
+Created with every new task table (`templates/audit.md`), in the same change. Rows are the last checks before delivery, each with a runnable validator and `Expected:`, following the header's delivery strategy; order, default rows and the pointer row: the template. Publish only on the owner's order. With chained PRs, one row per slice replaces the squash row.
 
 ## Changing a plan
 - Append the change to the Log verbatim, with its date.
