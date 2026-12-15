@@ -143,13 +143,22 @@ function pruneState(dir, keep) {
 }
 
 // First prompt of a session naming an item: one `session` row in its ledger. A repeat is the normal case and stays silent.
-// Imported on demand so a broken tools folder is one stderr line here, not a dead hook.
-async function captureSession(item, sid) {
+// A line `Kaizen task: <item id> <task>` in the prompt also records one `tag` row for the session, so metrics count its
+// main thread toward that task. Imported on demand so a broken tools folder is one stderr line here, not a dead hook.
+async function captureSession(item, sid, prompt) {
   try {
     const { recordInItem } = await import('../lib/item-ledger.mjs');
     await recordInItem(path.join(root, item.dir), 'session', { id: sid }, 'id');
   } catch (err) {
     warn(`session capture failed: ${err.message.replace(/\s+/g, ' ')}`);
+  }
+  const task = new RegExp(`^Kaizen task: ${item.id} ([A-Za-z0-9][A-Za-z0-9._-]*)[ \\t]*\\r?$`, 'm').exec(prompt)?.[1];
+  if (!task) return;
+  try {
+    const { recordInItem } = await import('../lib/item-ledger.mjs');
+    await recordInItem(path.join(root, item.dir), 'tag', { agent: sid, task, round: 1 }, 'agent');
+  } catch (err) {
+    warn(`task capture failed: ${err.message.replace(/\s+/g, ' ')}`);
   }
 }
 
@@ -177,7 +186,7 @@ async function main() {
 
   const texts = [];
   for (const item of findItems(prompt)) {
-    if (typeof sid === 'string' && sid) await captureSession(item, sid);
+    if (typeof sid === 'string' && sid) await captureSession(item, sid, prompt);
     const text = composeItem(item);
     const hash = crypto.createHash('sha256').update(text).digest('hex');
     if (state[item.id] === hash) continue;

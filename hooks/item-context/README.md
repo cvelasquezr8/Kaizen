@@ -39,6 +39,8 @@ Each item is injected once per session. State: `<tmpdir>/claude-item-context/<se
 ## Session capture
 The first time a session names an item, the hook appends `session id=<session_id>` to `<item folder>/metrics/ledger.jsonl` (through `tools/metrics/ledger.mjs`, so the ledger lock applies). An already recorded session is found by a read without the lock, so it never waits for a writer. A `metrics/` folder or ledger that resolves outside the item folder is never written. It runs before the unchanged-context skip, so a repeat prompt finds the row and writes nothing. No `session_id`, or no matching item folder: nothing is written. A failed write (unwritable ledger, lock timeout, missing tools folder) prints one `item-context: session capture failed: <reason>` line on stderr; the context is still injected and the exit code stays 0.
 
+A prompt that names the item and holds a line `Kaizen task: <item id> <task>` (the item's own 3-digit id; task made of letters, digits, `.`, `_` or `-`, starting with a letter or digit) also appends `tag agent=<session_id> task=<task> round=1`, once per session, so metrics count that session's main thread toward the task. A malformed line, another item's id or a missing `session_id` records nothing; a failed write prints one `item-context: task capture failed: <reason>` line and never blocks.
+
 ## Safety limits
 - Containment: before it reads a file or lists a folder of an item, the hook resolves the real path (symlinks and junctions followed). Anything that resolves outside the real items root is skipped with `item-context: skipped <path>: outside the items root`.
 - Size: a hub, README or task file larger than 5 MB is skipped with `item-context: skipped <path>: larger than 5 MB`.

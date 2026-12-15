@@ -163,6 +163,8 @@ export async function readSession(target, { claudeHome = path.join(os.homedir(),
   const agents = [];
   const agentEvents = [];
   let mainTs = [];
+  // Only a tag keyed by the session id tags the main thread; one keyed `main` stays ignored.
+  const mainTag = Object.hasOwn(overrides, session) && overrides[session] ? { task: overrides[session].task, round: overrides[session].round ?? 1 } : null;
   for (const t of transcripts) {
     const r = await readTranscript(t.file, prices);
     skipped_lines += r.skipped;
@@ -170,7 +172,7 @@ export async function readSession(target, { claudeHome = path.join(os.homedir(),
     agentEvents.push(r.events);
     for (const x of r.responses) allResponses.push(x);
     const ov = Object.hasOwn(overrides, t.id) ? overrides[t.id] : undefined;
-    const tag = t.id === 'main' ? { task: 'untagged', round: null } : ov ? { task: ov.task, round: ov.round ?? 1 } : parseTag(t.description);
+    const tag = t.id === 'main' ? mainTag ?? { task: 'untagged', round: null } : ov ? { task: ov.task, round: ov.round ?? 1 } : parseTag(t.description);
     const parts = [...r.perModel.values()];
     const a = { id: t.id, role: t.role, ...tag, description: t.description, models: [...r.perModel.keys()], ...rollup(parts), ...spans(r.events, cutoffMs) };
     delete a.agents;
@@ -218,7 +220,7 @@ export async function readSession(target, { claudeHome = path.join(os.homedir(),
   const tagged = [];
   agents.forEach((a, i) => {
     const ts = agentEvents[i];
-    if (a.task === 'untagged' || !ts.length) return;
+    if (a.id === 'main' || a.task === 'untagged' || !ts.length) return;
     const g = groupOf(a.task, a.round);
     for (const x of ts) g.ts.push(x);
     tagged.push({ task: a.task, round: a.round, start: ts.reduce((m, x) => Math.min(m, x), Infinity), end: ts.reduce((m, x) => Math.max(m, x), -Infinity) });
@@ -226,7 +228,7 @@ export async function readSession(target, { claudeHome = path.join(os.homedir(),
   for (const t of mainTs) {
     let best = null;
     for (const g of tagged) if (g.start < t && t - g.end < cutoffMs && (!best || g.start >= best.start)) best = g;
-    groupOf(best?.task ?? 'orchestration', best ? best.round : null).ts.push(t);
+    groupOf(best?.task ?? mainTag?.task ?? 'orchestration', best ? best.round : mainTag?.round ?? null).ts.push(t);
   }
   const durations = [...groups.values()].map((g) => ({ task: g.task, round: g.round, ...spans(g.ts, cutoffMs) }));
 

@@ -577,3 +577,36 @@ test('main thread: a running agent beats a later one that ended a cutoff ago', a
   assert.equal(dur(s, 'T2', 1).wallMs, 100000);
   assert.equal(dur(s, 'orchestration', null), undefined);
 });
+
+// A tag row whose agent is the session id tags the main thread.
+const mainOf = (s) => s.agents.find((a) => a.id === 'main');
+
+test('MT.e overrides for the session id set the main agent task and round (no round -> 1)', async (t) => {
+  const { file, id } = makeSession(t, [asst('m1', OPUS, { input: 1e6, ts: at(0) })]);
+  const one = await readSession(file, { overrides: { [id]: { task: 'T1' } } });
+  assert.deepEqual([mainOf(one).task, mainOf(one).round], ['T1', 1]);
+  assert.equal(one.byTaskRound['T1/1'].responses, 1);
+  const two = await readSession(file, { overrides: { [id]: { task: 'T1', round: 2 } } });
+  assert.deepEqual([mainOf(two).task, mainOf(two).round], ['T1', 2]);
+  assert.equal(two.byTaskRound['T1/2'].responses, 1);
+});
+
+test('MT.f main-thread time with no tagged subagent goes to the session task, not orchestration', async (t) => {
+  const { file, id } = makeSession(t, [asst('m1', OPUS, { ts: at(0) }), asst('m2', OPUS, { ts: at(60) }), asst('m3', OPUS, { ts: at(500) })], {
+    agents: { a1: worker('[T1]', [400, 450]) },
+  });
+  const s = await readSession(file, { overrides: { [id]: { task: 'T1', round: 2 } } });
+  assert.deepEqual(dur(s, 'T1', 2), { task: 'T1', round: 2, wallMs: 60000, activeMs: 60000, waitingMs: 0 });
+  assert.equal(dur(s, 'orchestration', null), undefined);
+  assert.equal(dur(s, 'T1', 1).wallMs, 100000, 'a tagged subagent still wins while it is active');
+});
+
+test('MT.g without the override nothing changes; a tag for agent main is ignored', async (t) => {
+  const { file, id } = makeSession(t, [asst('m1', OPUS, { ts: at(0) }), asst('m2', OPUS, { ts: at(60) })]);
+  const base = await readSession(file);
+  assert.deepEqual([mainOf(base).task, mainOf(base).round], ['untagged', null]);
+  assert.deepEqual(dur(base, 'orchestration', null), { task: 'orchestration', round: null, wallMs: 60000, activeMs: 60000, waitingMs: 0 });
+  assert.deepEqual(await readSession(file, { overrides: { main: { task: 'T1', round: 3 } } }), base);
+  assert.deepEqual(await readSession(file, { overrides: { other: { task: 'T1' } } }), base);
+  assert.notEqual(id, 'main');
+});

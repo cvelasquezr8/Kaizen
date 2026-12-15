@@ -359,3 +359,49 @@ test('unwritable ledger: prompt context still returned, one stderr line, exit 0'
   assert.strictEqual(err.length, 1);
   assert.ok(err[0].startsWith('item-context: session capture failed:'), err[0]);
 });
+
+// Task marker: the first line of a rolled-over session's brief tags that session's main thread.
+const markerItem = (n, name) => {
+  const dir = path.join(rootDir, `${n} - ${name}`);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, '00-README.md'), '# T\r\n## Current state\r\nMARKERMARK\r\n');
+  return dir.slice(rootDir.length + 1);
+};
+const tags = (dir) => ledgerRows(dir).filter((x) => x.kind === 'tag');
+
+test('MT.a marker line for the named item records one tag row for the session', () => {
+  const dir = markerItem('016', 'Marker Item');
+  const r = run({ prompt: 'Kaizen task: 016 T1\nwork on item 016' }, 'mt1');
+  assert.strictEqual(r.status, 0);
+  assert.strictEqual(r.stderr, '');
+  const [row, ...rest] = tags(dir);
+  assert.deepStrictEqual(rest, []);
+  assert.deepStrictEqual({ agent: row.agent, task: row.task, round: row.round }, { agent: 'mt1', task: 'T1', round: 1 });
+});
+
+test('MT.b a second prompt in the same session adds no second tag', () => {
+  const dir = markerItem('019', 'Marker Item');
+  assert.strictEqual(run({ prompt: 'Kaizen task: 019 T2\nstatus of 019' }, 'mt1').status, 0);
+  assert.strictEqual(run({ prompt: 'Kaizen task: 019 T1\nstatus of 019 again' }, 'mt1').stderr, '');
+  assert.deepStrictEqual(tags(dir).map((x) => [x.agent, x.task]), [['mt1', 'T2']]);
+});
+
+test('MT.c another item id, a malformed task or no session id records no tag', () => {
+  const dir = markerItem('020', 'Marker Item');
+  const other = markerItem('021', 'Other Marker');
+  assert.strictEqual(run({ prompt: 'Kaizen task: 021 T1\nstatus of 020 and 021' }, 'mtc9').stderr, '');
+  assert.deepStrictEqual(tags(dir), [], 'the marker names item 021 only');
+  assert.deepStrictEqual(tags(other).map((x) => x.agent), ['mtc9']);
+  const prompts = ['Kaizen task: 099 T1\nstatus of 020', 'Kaizen task: 020 -bad\nstatus of 020', 'Kaizen task: 020 two words\nstatus of 020', 'Kaizen task: 020\nstatus of 020', 'see Kaizen task: 020 T1 in 020'];
+  prompts.forEach((prompt, i) => assert.strictEqual(run({ prompt }, `mtc${i}`).stderr, '', prompt));
+  assert.strictEqual(run(JSON.stringify({ prompt: 'Kaizen task: 020 T1\nstatus of 020' })).stderr, '');
+  assert.deepStrictEqual(tags(dir), []);
+});
+
+test('MT.d the session row is still written as before and the context is unchanged', () => {
+  const dir = markerItem('018', 'Marker Plain');
+  const withMarker = ctx(run({ prompt: 'Kaizen task: 018 T1\nstatus of 018' }, 'mtd1'));
+  const plain = ctx(run({ prompt: 'status of 018' }, 'mtd2'));
+  assert.strictEqual(withMarker, plain);
+  assert.deepStrictEqual(ledgerRows(dir).filter((x) => x.kind === 'session').map((x) => x.id), ['mtd1', 'mtd2']);
+});

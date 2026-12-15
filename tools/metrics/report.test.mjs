@@ -487,3 +487,17 @@ test('V4 report: a value option with no value or followed by an option is a usag
   assert.deepEqual(fs.readdirSync(cwd), []);
   assert.equal(fs.existsSync(path.join(item, 'METRICS-REPORT.md')), false);
 });
+
+test('MT.h a tag row for the session id puts the main agent under that task, not untagged', async (t) => {
+  const base = scratch(t);
+  const home = path.join(base, 'claude');
+  const item = path.join(base, '042 Sample item');
+  fs.mkdirSync(item);
+  makeSession(home, 'sess-m', [asst('m1', OPUS, 1e6, { ts: '2026-01-01T10:00:00.000Z' })]);
+  record(item, 'session', { id: 'sess-m' });
+  record(item, 'tag', { agent: 'sess-m', task: 'T1', round: 1 });
+  const { markdown } = await buildReport(item, { claudeHome: home });
+  const perTask = body(section(markdown, 'Per task and round'));
+  assert.equal(perTask.find((r) => r[0] === 'T1' && r[1] === '1')[9], '$4.00');
+  assert.equal(perTask.find((r) => r[0] === 'untagged'), undefined);
+});
