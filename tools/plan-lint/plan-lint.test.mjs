@@ -1,0 +1,396 @@
+import { test, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { parsePlan, lintText, checkClaims, main } from './plan-lint.mjs';
+
+const script = fileURLToPath(new URL('./plan-lint.mjs', import.meta.url));
+const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-plan-lint-'));
+after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+
+const git = (cwd, ...args) => {
+  const r = spawnSync('git', args, { cwd, encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  return r.stdout;
+};
+let counter = 0;
+const tmp = (label) => {
+  const dir = path.join(scratch, `${label}-${counter++}`);
+  fs.mkdirSync(dir);
+  return dir;
+};
+const file = (text, dir = tmp('doc'), name = 'doc.md') => {
+  const p = path.join(dir, name);
+  fs.writeFileSync(p, text);
+  return p;
+};
+
+// A repo whose identity lives only in this temp folder.
+function makeRepo() {
+  const dir = tmp('repo');
+  git(dir, 'init', '-q');
+  git(dir, 'config', 'user.name', 'Test User');
+  git(dir, 'config', 'user.email', 'tester');
+  git(dir, 'config', 'core.autocrlf', 'false');
+  return dir;
+}
+// Commit and return the 7-char sha; the body is varied until the sha holds a digit and a letter (a sha claim needs both).
+function commit(dir, subject) {
+  git(dir, 'commit', '-q', '--allow-empty', '-m', subject);
+  for (let i = 0; ; i++) {
+    const s = git(dir, 'rev-parse', '--short=7', 'HEAD').trim();
+    if (/\d/.test(s) && /[a-f]/.test(s)) return s;
+    git(dir, 'commit', '-q', '--amend', '--allow-empty', '-m', subject, '-m', `n${i}`);
+  }
+}
+const fullSha = (dir, rev = 'HEAD') => git(dir, 'rev-parse', rev).trim();
+// A bare remote that already received the repo's current HEAD, fetched so the remote-tracking branch exists.
+function addRemote(dir) {
+  const bare = tmp('bare');
+  git(bare, 'init', '-q', '--bare');
+  git(dir, 'remote', 'add', 'origin', bare);
+  git(dir, 'push', '-q', 'origin', 'HEAD:refs/heads/main');
+  git(dir, 'fetch', '-q', 'origin');
+}
+
+const cli = (args, cwd = scratch) => {
+  const r = spawnSync(process.execPath, [script, ...args], { encoding: 'utf8', cwd });
+  return { ...r, lines: r.stdout.split(/\r?\n/).filter(Boolean) };
+};
+
+// Template-shaped plan: Detail carries the spec link and the risk flag. Line 10 is the first task row.
+const HEAD = '| Task | State | Validator | Expected | Detail | Updated |\n| --- | --- | --- | --- | --- | --- |\n';
+const row = ({ id = 'T1 Alpha', state = 'pending', validator = '`npm test`', expected = 'exit 0', detail = 'S1; worker; depends on none; risk normal' } = {}) =>
+  `| ${id} | ${state} | ${validator} | ${expected} | ${detail} | 2026-12-15 |`;
+const plan = ({ specs = '- S1 First rule.', rows = [row()], head = HEAD, after = '' } = {}) =>
+  `# Plan\n\n## Specs\n${specs}\n\n## Tasks\n\n${head}${rows.join('\n')}\n\n${after}`;
+const found = (text, kind = 'plan') => lintText(text, kind).map((f) => [f.rule, f.line]);
+
+test('a clean plan in the template shape passes with exit 0', () => {
+  assert.deepEqual(lintText(plan(), 'plan'), []);
+  const f = file(plan());
+  const r = cli([f]);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.ok(r.lines.includes(`${f}: PASS (plan; 0 findings; claims 0 holds, 0 stale, 0 unverifiable)`));
+  assert.equal(r.lines.at(-1), 'plan-lint: PASS');
+});
+
+test('CRLF input gives the same findings and the same 1-based lines', () => {
+  const bad = plan({ rows: [row({ validator: '' })] });
+  assert.deepEqual(found(bad.replace(/\n/g, '\r\n')), [['no-validator', 10]]);
+  assert.deepEqual(lintText(plan().replace(/\n/g, '\r\n'), 'plan'), []);
+});
+
+test('no-validator: empty, dash, em dash, TBD and a missing column fail; a command passes', () => {
+  for (const v of ['', '-', '—', 'TBD']) assert.deepEqual(found(plan({ rows: [row({ validator: v })] })), [['no-validator', 10]], `validator "${v}"`);
+  assert.deepEqual(found(plan({ rows: [row(), row({ id: 'T2 Beta', validator: '' })] })), [['no-validator', 11]]);
+  const head = '| Task | State | Expected | Detail |\n| --- | --- | --- | --- |\n';
+  const noCol = plan({ head, rows: ['| T1 Alpha | pending | exit 0 | S1; risk normal |'] });
+  assert.deepEqual(found(noCol), [['no-validator', 10]]);
+});
+
+test('no-expected: a missing cell fails; an Expected cell or an Expected: line in the row passes', () => {
+  assert.deepEqual(found(plan({ rows: [row({ expected: '' })] })), [['no-expected', 10]]);
+  assert.deepEqual(found(plan({ rows: [row({ expected: '', validator: '`npm test` Expected: exit 0' })] })), []);
+  assert.deepEqual(found(plan({ rows: [row({ expected: 'exit 0' })] })), []);
+  const head = '| Task | State | Validator | Detail |\n| --- | --- | --- | --- |\n';
+  assert.deepEqual(found(plan({ head, rows: ['| T1 Alpha | pending | `npm test` | S1; risk normal |'] })), [['no-expected', 10]]);
+});
+
+test('no-risk: no flag fails; risk normal, risk high in Detail or a Risk cell passes', () => {
+  assert.deepEqual(found(plan({ rows: [row({ detail: 'S1; worker; depends on none' })] })), [['no-risk', 10]]);
+  assert.deepEqual(found(plan({ rows: [row({ detail: 'S1; worker; risk high: public contract' })] })), []);
+  const head = '| Task | Spec | Risk | Validator | Expected | Detail |\n| --- | --- | --- | --- | --- | --- |\n';
+  const ok = '| T1 Alpha | S1 | high: first item in a module | `npm test` | exit 0 | worker |';
+  const bad = '| T2 Beta | S1 | maybe | `npm test` | exit 0 | worker |';
+  assert.deepEqual(found(plan({ head, rows: [ok, bad] })), [['no-risk', 11]]);
+});
+
+test('task-without-spec: a row with no S# fails; S# or all passes; a Spec column is read alone', () => {
+  assert.deepEqual(found(plan({ rows: [row({ detail: 'worker; risk normal' })] })), [['spec-without-task', 4], ['task-without-spec', 10]]);
+  assert.deepEqual(found(plan({ rows: [row({ detail: 'all; worker; risk normal' })] })), []);
+  const head = '| Task | Spec | Risk | Validator | Expected | Detail |\n| --- | --- | --- | --- | --- | --- |\n';
+  const noSpec = '| T1 Alpha | | normal | `npm test` | exit 0 | S1 in the detail does not count |';
+  assert.deepEqual(found(plan({ head, rows: [noSpec] })).map((x) => x[0]), ['spec-without-task', 'task-without-spec']);
+  assert.deepEqual(found(plan({ head, rows: ['| T1 Alpha | S1 | normal | `npm test` | exit 0 | w |'] })), []);
+});
+
+test('spec-without-task: ranges, lists and all cover specs; the uncovered one is named by its definition line', () => {
+  const specs = ['S1', 'S2', 'S3', 'S4', 'S5', 'S6'].map((s) => `- ${s} Rule ${s}.`).join('\n');
+  for (const cover of ['S1-S6', 'S1–S6', 'S1..S6', 'all', 'S1,S2,S3,S4,S5,S6']) {
+    const text = plan({ specs, rows: [row({ detail: `${cover}; worker; risk normal` })] });
+    assert.deepEqual(found(text), [], cover);
+  }
+  const partial = plan({ specs, rows: [row({ detail: 'S1-S3; worker; risk normal' }), row({ id: 'T2 Beta', detail: 'S5,S6; worker; risk normal' })] });
+  assert.deepEqual(found(partial), [['spec-without-task', 7]]);
+});
+
+test('dropped rows are not linted and do not cover a spec', () => {
+  const text = plan({ specs: '- S1 First rule.\n- S2 Second rule.', rows: [row(), row({ id: 'T2 Beta', state: 'dropped (obsolete)', validator: '', expected: '', detail: 'S2' })] });
+  assert.deepEqual(found(text), [['spec-without-task', 5]]);
+});
+
+test('open-gap is judged per sentence', () => {
+  const gaps = (s) => found(plan({ after: `${s}\n\n## Log\n- GAP G9: open here is ignored.\n` })).filter((x) => x[0] === 'open-gap');
+  assert.equal(gaps('GAP G1: open; G2: closed').length, 1);
+  assert.equal(gaps('GAP G2: closed').length, 0);
+  assert.equal(gaps('GAP G1: open. GAP G2: open.').length, 2);
+  assert.equal(gaps('GAP G3 is non-blocking').length, 0);
+  assert.equal(gaps('GAP G3 is resolved').length, 0);
+  assert.equal(gaps('GAP G3 became a follow-up').length, 0);
+  assert.equal(gaps('The gap in coverage is small').length, 0);
+  assert.equal(gaps('NEEDS CLARIFICATION: who pays').length, 1);
+  assert.equal(gaps('needs clarification: who pays').length, 1);
+  assert.deepEqual(gaps('GAP G1: open'), [['open-gap', 12]]);
+});
+
+test('a gap-register row open and blocking a task is a finding; Blocks none is not', () => {
+  const reg = '| ID | Question | Blocks | State |\n| --- | --- | --- | --- |\n| G1 | who pays | T2 | open |\n| G2 | which date | none | open |\n| G3 | old | T1 | closed |\n';
+  assert.deepEqual(found(plan({ after: reg })), [['open-gap', 14]]);
+});
+
+test('board: a done row with an empty validator fails; with a validator, or not done, passes', () => {
+  const board = '# Status\n\n| Task | State | Validator | Detail | Updated |\n| --- | --- | --- | --- | --- |\n| T1 Alpha | done | | S1 | 2026-12-15 |\n| T2 Beta | done | `npm test` | S2 | 2026-12-15 |\n| T3 Gamma | pending | | S3 | 2026-12-15 |\n| T4 Delta | done (all checks) | - | S4 | 2026-12-15 |\n';
+  assert.deepEqual(found(board, 'board'), [['done-without-validator', 5], ['done-without-validator', 8]]);
+  const r = cli([file(board)]);
+  assert.equal(r.status, 1);
+  assert.ok(r.lines.some((l) => /: FAIL \(board; 2 findings; /.test(l)));
+});
+
+test('a plan row that is done without a validator is no-validator, not a board finding', () => {
+  assert.deepEqual(found(plan({ rows: [row({ state: 'done', validator: '' })] })), [['no-validator', 10]]);
+});
+
+test('claim sha: a commit holds; an unknown sha is unverifiable', () => {
+  const repo = makeRepo();
+  const a = commit(repo, 'first');
+  const claims = checkClaims(`Fixed in ${a} today.\nAlso 0badf00d was seen.`, 'notes', [repo]);
+  assert.deepEqual(claims.map((c) => [c.line, c.kind, c.verdict]), [[1, 'sha', 'holds'], [2, 'sha', 'unverifiable']]);
+});
+
+test('claim last commit: HEAD holds; an older commit is stale', () => {
+  const repo = makeRepo();
+  const a = commit(repo, 'first');
+  const b = commit(repo, 'second');
+  const text = `last commit ${b}.\nlast local commit ${a}.\nHEAD is ${a}.\nHEAD at ${b}.`;
+  const v = checkClaims(text, 'notes', [repo]).map((c) => [c.line, c.kind, c.verdict]);
+  assert.deepEqual(v, [[1, 'last-commit', 'holds'], [2, 'last-commit', 'stale'], [3, 'last-commit', 'stale'], [4, 'last-commit', 'holds']]);
+});
+
+test('claim not pushed: unverifiable with no remote; stale when a remote branch holds it; holds otherwise', () => {
+  const lone = makeRepo();
+  const x = commit(lone, 'first');
+  assert.deepEqual(checkClaims(`${x} is NOT pushed.`, 'notes', [lone]).map((c) => c.verdict), ['unverifiable']);
+  const repo = makeRepo();
+  const a = commit(repo, 'first');
+  addRemote(repo);
+  const b = commit(repo, 'second');
+  const text = `${a} is not pushed.\n${b} is not pushed.\nunpushed ${b}.`;
+  const v = checkClaims(text, 'notes', [repo]);
+  assert.deepEqual(v.map((c) => [c.kind, c.verdict]), [['not-pushed', 'stale'], ['not-pushed', 'holds'], ['not-pushed', 'holds']]);
+  assert.match(v[0].why, /as of last fetch/);
+});
+
+test('claim pushed: holds when a remote branch holds it, stale when not', () => {
+  const repo = makeRepo();
+  const a = commit(repo, 'first');
+  addRemote(repo);
+  const b = commit(repo, 'second');
+  const v = checkClaims(`Pushed up to ${a}.\n${b} was pushed.`, 'notes', [repo]);
+  assert.deepEqual(v.map((c) => [c.kind, c.verdict]), [['pushed', 'holds'], ['pushed', 'stale']]);
+  assert.match(v[1].why, /as of last fetch/);
+});
+
+test('claim PR: the merge subject in history decides the open and merged wording', () => {
+  const repo = makeRepo();
+  commit(repo, 'Merge pull request #12 from x/y');
+  commit(repo, 'feat: thing (#13)');
+  const verdict = (s) => checkClaims(s, 'notes', [repo]).map((c) => c.verdict);
+  assert.deepEqual(verdict('PR #12 is still open.'), ['stale']);
+  assert.deepEqual(verdict('PR #12 is not merged yet.'), ['stale']);
+  assert.deepEqual(verdict('PR #13 is a draft.'), ['stale']);
+  assert.deepEqual(verdict('PR #12 merged.'), ['holds']);
+  assert.deepEqual(verdict('See owner/repo#13 merged.'), ['holds']);
+  assert.deepEqual(verdict('See https://example.test/o/r/pull/12 merged.'), ['holds']);
+  assert.deepEqual(verdict('PR #12 is the one.'), ['unverifiable']);
+  assert.deepEqual(verdict('PR #99 is open.'), ['unverifiable']);
+});
+
+test('claim version: a tag holds; no tag is unverifiable; latest with a higher tag is stale', () => {
+  const repo = makeRepo();
+  commit(repo, 'first');
+  git(repo, 'tag', 'v1.2.0');
+  const v = (s) => checkClaims(s, 'notes', [repo]).map((c) => [c.kind, c.verdict]);
+  assert.deepEqual(v('Released v1.2.0.'), [['version', 'holds']]);
+  assert.deepEqual(v('The version 1.2.0 shipped.'), [['version', 'holds']]);
+  assert.deepEqual(v('Released v1.3.0.'), [['version', 'unverifiable']]);
+  assert.deepEqual(v('The latest version 1.1.0 is out.'), [['version', 'stale']]);
+  assert.deepEqual(v('The latest v1.2.0 is out.'), [['version', 'holds']]);
+  assert.deepEqual(v('Runs on Node 22.1.0 today.'), []);
+});
+
+test('a notes file is judged by its claims only: a stale claim fails, holds passes', () => {
+  const repo = makeRepo();
+  const a = commit(repo, 'first');
+  commit(repo, 'second');
+  const stale = file(`Handoff.\nlast local commit ${a}.\n`);
+  const r = cli([stale, '--repo', repo]);
+  assert.equal(r.status, 1);
+  assert.ok(r.lines.some((l) => l.startsWith(`${stale}:2: stale: last-commit ${a}: `)), r.stdout);
+  assert.ok(r.lines.some((l) => l === `${stale}: FAIL (notes; 0 findings; claims 0 holds, 1 stale, 0 unverifiable)`));
+  const ok = file(`Handoff.\nFixed in ${a}.\n`);
+  const r2 = cli([ok, '--repo', repo]);
+  assert.equal(r2.status, 0, r2.stdout);
+  assert.ok(r2.lines.includes(`${ok}: PASS (notes; 0 findings; claims 1 holds, 0 stale, 0 unverifiable)`));
+});
+
+test('the default repo is the git top level of the file folder', () => {
+  const repo = makeRepo();
+  const a = commit(repo, 'first');
+  const f = file(`Fixed in ${a}.\n`, repo, 'handoff.md');
+  const r = cli([f]);
+  assert.equal(r.status, 0, r.stdout);
+  assert.ok(r.lines.some((l) => l.includes('claims 1 holds, 0 stale, 0 unverifiable')));
+});
+
+test('several --repo options are all searched', () => {
+  const one = makeRepo();
+  const two = makeRepo();
+  const a = commit(one, 'first');
+  const b = commit(two, 'first');
+  const claims = checkClaims(`Seen ${a} and ${b}.`, 'notes', [one, two]);
+  assert.deepEqual(claims.map((c) => c.verdict), ['holds', 'holds']);
+});
+
+test('in a plan, the Log only gets sha existence; other claims are read before it', () => {
+  const repo = makeRepo();
+  const a = commit(repo, 'first');
+  commit(repo, 'second');
+  const text = plan({ after: `Base was ${a}.\n\n## Log\n- last commit ${a}; fixed in ${a}.\n` });
+  const claims = checkClaims(text, 'plan', [repo]);
+  assert.deepEqual(claims.map((c) => [c.kind, c.verdict]), [['sha', 'holds'], ['sha', 'holds'], ['sha', 'holds']]);
+  const before = plan({ after: `last commit ${a}.\n\n## Log\n- note\n` });
+  assert.deepEqual(checkClaims(before, 'plan', [repo]).map((c) => [c.kind, c.verdict]), [['last-commit', 'stale']]);
+});
+
+test('boundaries: fenced blocks and inline code produce no findings and no claims', () => {
+  const repo = makeRepo();
+  const a = commit(repo, 'first');
+  commit(repo, 'second');
+  const fenced = plan({ after: '```\nNEEDS CLARIFICATION\nGAP G1: open\n' + `last commit ${a}\n\`\`\`\n` });
+  assert.deepEqual(found(fenced), []);
+  assert.deepEqual(checkClaims(fenced, 'plan', [repo]), []);
+  const inline = plan({ after: `Use \`NEEDS CLARIFICATION\` and \`GAP G1: open\` and \`last commit ${a}\` here.\n` });
+  assert.deepEqual(found(inline), []);
+  assert.deepEqual(checkClaims(inline, 'plan', [repo]), []);
+  const fakePlan = file('```\n## Tasks\n\n| Task | State | Validator |\n| --- | --- | --- |\n| T1 | done | |\n```\n');
+  assert.ok(cli([fakePlan]).lines.some((l) => l.includes('(notes;')));
+});
+
+test('boundaries: a UUID and hex inside a longer word are not shas', () => {
+  const text = 'Session 9193c5de-d11b-4383-b836-af0c060959f1 and local_9193c5de and abc1234xyz.';
+  assert.deepEqual(checkClaims(text, 'notes', []), []);
+});
+
+test('boundaries: a --repo that is not a git repo makes the claims unverifiable without a crash', () => {
+  const plain = tmp('plain');
+  const claims = checkClaims('last commit 1a2b3c4d.', 'notes', [plain, path.join(plain, 'missing')]);
+  assert.deepEqual(claims.map((c) => c.verdict), ['unverifiable']);
+  const f = file('last commit 1a2b3c4d.\n');
+  const r = cli([f, '--repo', plain]);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.ok(r.lines.includes(`${f}: PASS (notes; 0 findings; claims 0 holds, 0 stale, 1 unverifiable)`));
+});
+
+test('each D7 export can be called directly', () => {
+  const parsed = parsePlan(plan({ rows: [row(), row({ id: 'T2 Beta', state: 'dropped', validator: '', detail: 'S1-S2; risk high: x' })] }));
+  assert.equal(parsed.rows.length, 2);
+  assert.deepEqual(parsed.rows[0], { ...parsed.rows[0], line: 10, id: 'T1 Alpha', state: 'pending', validator: '`npm test`', expected: 'exit 0', specs: ['S1'], risk: 'normal' });
+  assert.deepEqual(parsed.rows[1].specs, ['S1', 'S2']);
+  assert.equal(parsed.rows[1].risk, 'high');
+  assert.deepEqual(lintText(plan({ rows: [row({ validator: '' })] }), 'plan').map((f) => [f.line, f.rule, typeof f.message]), [[10, 'no-validator', 'string']]);
+  assert.deepEqual(lintText('plain notes', 'notes'), []);
+  assert.deepEqual(checkClaims('no claim here', 'notes', []), []);
+  assert.equal(typeof main, 'function');
+  assert.equal(main([]), 2);
+});
+
+test('exit 2: no file argument or an unknown option', () => {
+  const r = cli([]);
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /usage: node tools\/plan-lint\/plan-lint\.mjs <file>/);
+  assert.equal(cli([file('x'), '--bogus']).status, 2);
+  assert.equal(cli([file('x'), '--repo']).status, 2);
+});
+
+test('exit 3: a missing file, a list-shaped task section, a notes file with no claim', () => {
+  const missing = path.join(scratch, 'nope.md');
+  const r = cli([missing]);
+  assert.equal(r.status, 3);
+  assert.ok(r.lines.some((l) => l.startsWith(`${missing}: COULD NOT CHECK (`)));
+  assert.equal(r.lines.at(-1), 'plan-lint: COULD NOT CHECK');
+  const list = file('# Plan\n\n## Tasks\n- T1 [x] Alpha\n- T2 [ ] Beta\n');
+  const r2 = cli([list]);
+  assert.equal(r2.status, 3);
+  assert.ok(r2.lines.some((l) => l.startsWith(`${list}: COULD NOT CHECK (plan;`)));
+  const notes = file('Just words, nothing to verify.\n');
+  const r3 = cli([notes]);
+  assert.equal(r3.status, 3);
+  assert.ok(r3.lines.some((l) => l.startsWith(`${notes}: COULD NOT CHECK (notes;`)));
+});
+
+test('exit 1 wins over exit 3 when both happen', () => {
+  const bad = file(plan({ rows: [row({ validator: '' })] }));
+  const r = cli([path.join(scratch, 'nope.md'), bad]);
+  assert.equal(r.status, 1);
+  assert.equal(r.lines.at(-1), 'plan-lint: FAIL');
+});
+
+test('output format: one line per finding, a summary per file and a last line', () => {
+  const f = file(plan({ rows: [row({ validator: '' }), row({ id: 'T2 Beta', expected: '' })] }));
+  const r = cli([f]);
+  assert.equal(r.status, 1);
+  assert.ok(r.lines.some((l) => l.startsWith(`${f}:10: no-validator: `)));
+  assert.ok(r.lines.some((l) => l.startsWith(`${f}:11: no-expected: `)));
+  assert.ok(r.lines.includes(`${f}: FAIL (plan; 2 findings; claims 0 holds, 0 stale, 0 unverifiable)`));
+  assert.equal(r.lines.at(-1), 'plan-lint: FAIL');
+});
+
+test('several files are summarised one by one under one verdict', () => {
+  const good = file(plan());
+  const bad = file(plan({ rows: [row({ validator: '' })] }));
+  const r = cli([good, bad]);
+  assert.equal(r.status, 1);
+  assert.ok(r.lines.some((l) => l.startsWith(`${good}: PASS (plan;`)));
+  assert.ok(r.lines.some((l) => l.startsWith(`${bad}: FAIL (plan;`)));
+});
+
+test('a list-shaped task section has no rule findings: could not check, unless a claim is stale', () => {
+  const list = '# Plan\n\n## Specs\n- S1 First rule.\n- S2 Second rule.\n\n## Tasks\n- T1 [x] Tooling - S1 - inline\n- T2 [ ] Other - S2 - inline\n';
+  assert.deepEqual(lintText(list, 'plan'), []);
+  const f = file(list);
+  const r = cli([f]);
+  assert.equal(r.status, 3, r.stdout);
+  assert.ok(r.lines.some((l) => l.startsWith(`${f}: COULD NOT CHECK (plan; 0 findings;`)));
+  assert.ok(!r.lines.some((l) => l.includes('spec-without-task')));
+  const repo = makeRepo();
+  const a = commit(repo, 'first');
+  commit(repo, 'second');
+  const stale = file(`${list}\nlast commit ${a}.\n`);
+  const r2 = cli([stale, '--repo', repo]);
+  assert.equal(r2.status, 1, r2.stdout);
+  assert.ok(r2.lines.some((l) => l.startsWith(`${stale}: FAIL (plan; 0 findings; claims 0 holds, 1 stale`)));
+});
+
+test('claim sentences do not span table cells', () => {
+  const repo = makeRepo();
+  const a = commit(repo, 'first');
+  addRemote(repo);
+  const split = `| R1 step | done | github.com/x/y, ${a} | 4 local commits not pushed (owner order only) | 2026-12-10 |`;
+  assert.deepEqual(checkClaims(split, 'notes', [repo]).map((c) => [c.kind, c.verdict]), [['sha', 'holds']]);
+  const one = `| T1 | done | x | ${a} is not pushed | d |`;
+  assert.deepEqual(checkClaims(one, 'notes', [repo]).map((c) => [c.kind, c.verdict]), [['not-pushed', 'stale']]);
+});
