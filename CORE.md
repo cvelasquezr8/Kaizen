@@ -89,6 +89,7 @@ Pick one lane per request. Name it in one line before acting (`Kaizen: Answer`, 
 - No new lesson goes into this file.
 - A lesson becomes a skill first. If the skill is skipped, it becomes a script. If the script is forgotten, a hook runs it.
 - A lesson is kept only when a probe on the same task with the same model shows it helps. Record the why and the before/after evidence in `lessons/` and memory.
+- A project lesson goes to that project's own rules, not to `lessons/`.
 - The improvement loop runs only on a signal: an owner correction, a CONFIRMED finding, or a task that needed more than one fix.
 
 ## When X, read Y
