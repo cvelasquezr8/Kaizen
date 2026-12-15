@@ -12,9 +12,12 @@ const ITEM = /^\s{0,3}(?:[-*+]|\d+[.)])\s/;
 const TAG = /\b(?:VERIFIED|OWNER-SAID|ASSUMED|GAP)\b/;
 const DATE = /\b\d{4}-\d{2}-\d{2}\b/;
 const SAVED = /[\w.~/\\-]+\.(?:txt|log|json|jsonl|md|csv|out)\b/;
-const LOCATOR = /((?:[A-Za-z]:)?[\w.~/\\-]+\.\w+):(\d+)(?:[-–](\d+))?/g;
+const LOCATOR = /((?:[A-Za-z]:)?[\w.~/\\-]*\.\w+):(\d+)(?:[-–](\d+))?/g;
+const SPAN = /^(.+?):(\d+)(?:[-–](\d+))?$/;
 const MASKED = /;\s*echo\b|&&\s*echo\b|\|\|\s*(?:echo\b|true\b|exit\s+0\b)/i;
 const FILTERED = /(?<!\|)\|(?!\|)\s*(?:tail|head|grep|findstr|Select-String)\b/i;
+// pipefail exempts a filter pipe only when the command starts by setting it: set -o pipefail, set -euo pipefail.
+const PIPEFAIL = /^\s*set\s+-[a-z]*o\s+pipefail\s*(?:;|&&)/;
 const KEYWORD = /^(?:git\s+grep|grep|findstr|Select-String|ls|cat|test|echo|type|dir)(?=\s|$)|^\[/i;
 const VAGUE = /(?<![\w-])(?:or more|at least|about|some|several|non-empty|exists|etc|e\.g\.)(?![\w-])/i;
 
@@ -24,16 +27,23 @@ const lineCount = (text) => {
   return text.endsWith('\n') ? n - 1 : n;
 };
 
-// Commands of a Validator cell: its backticked spans (a table-escaped pipe restored), else the whole plain cell.
+const backticked = (cell) => [...cell.matchAll(/(`+)(.+?)\1/g)].map((m) => m[2].trim());
+
+// Commands of a Validator cell: its backticked spans, else the raw cell; a table-escaped pipe is restored.
 function commands(cell) {
-  const spans = [...cell.matchAll(/(`+)(.+?)\1/g)].map((m) => m[2].trim());
-  return (spans.length ? spans : [plain(cell)]).map((c) => c.replace(/\\\|/g, '|')).filter(Boolean);
+  const spans = backticked(cell);
+  return (spans.length ? spans : [cell.trim()]).map((c) => c.replace(/\\\|/g, '|')).filter(Boolean);
 }
 
+// Quoted strings are data, not shell syntax: each becomes a placeholder word before the command is matched.
+const unquoted = (c) => c.replace(/'[^']*'|"(?:\\.|[^"\\])*"/g, '_q_');
 // pipefail only makes a pipe into a filter keep the failing exit; a trailing echo or || true still hides it.
-const masked = (c) => MASKED.test(c) || (FILTERED.test(c) && !/pipefail/.test(c));
+const masked = (c) => {
+  const u = unquoted(c);
+  return MASKED.test(u) || (FILTERED.test(u) && !PIPEFAIL.test(c));
+};
 const keywordOnly = (c) => {
-  const segs = c.split(/&&|\|\||;|\|/).map((x) => x.trim()).filter(Boolean);
+  const segs = unquoted(c).split(/&&|\|\||;|\|/).map((x) => x.trim()).filter(Boolean);
   return segs.length > 0 && segs.every((x) => KEYWORD.test(x));
 };
 const inexact = (e) => !/\d|"[^"]+"|`[^`]+`|\b[A-Z]{2,}\b/.test(e) || VAGUE.test(e);
@@ -68,7 +78,7 @@ function gateRows(s, live) {
     const [id, state, validator, expected] = [col('task', 'id'), col('state', 'status'), col('validator'), col('expected')];
     for (const r of t.rows) {
       if (/^dropped/i.test(plain(r.cells[state] ?? ''))) continue;
-      rows.push({ line: r.line, name: plain(r.cells[id] ?? '') || `row ${r.line}`, validator: r.cells[validator] ?? '', expected: expected >= 0 ? r.cells[expected] ?? '' : '' });
+      rows.push({ line: r.line, name: plain(r.cells[id] ?? '') || `row ${r.line}`, validator: r.cells[validator] ?? '', expected: expected >= 0 ? r.cells[expected] ?? '' : '', final: true });
     }
   }
   return rows;
@@ -76,11 +86,13 @@ function gateRows(s, live) {
 
 function validators(s, live, add) {
   for (const r of gateRows(s, live)) {
+    const raw = s.lines[r.line - 1];
+    if (r.final && blank(r.validator)) add(r.line, 'no-validator', `${r.name} has no validator`);
+    if (r.final && blank(r.expected) && !/Expected:/i.test(raw)) add(r.line, 'no-expected', `${r.name} has no Expected`);
     const cmds = commands(r.validator);
     if (cmds.some(masked)) add(r.line, 'masked-exit', `${r.name}: the validator can hide a failing exit (trailing echo, || true or a pipe into a filter)`);
     if (cmds.some(keywordOnly)) add(r.line, 'keyword-check', `${r.name}: the validator only greps or lists text; it runs nothing`);
-    const raw = s.lines[r.line - 1];
-    const exp = blank(r.expected) ? (raw.match(/Expected:(.*)$/i)?.[1] ?? '') : r.expected;
+    const exp = blank(r.expected) ? (raw.match(/Expected:((?:\\\||[^|])*)/i)?.[1] ?? '') : r.expected;
     if (exp.trim() && inexact(exp)) add(r.line, 'inexact-expected', `${r.name}: Expected is not exact (no count, string or capital word, or a vague phrase)`);
   }
 }
@@ -109,10 +121,17 @@ function evidenceItems(s, sec) {
   return { items, lead: lead.join('\n') };
 }
 
-// { path, n, m, at } for each path:N or path:N-M in a line, URLs and tokens with < or * skipped.
-function locators(line) {
-  const masked = line.replace(/[A-Za-z][\w+.-]*:\/\/\S*/g, (u) => ' '.repeat(u.length));
+// { path, n, m } for each path:N or path:N-M in a line. A backticked span that is exactly path:N or path:N-M is one locator, spaces
+// in the path included; URLs and tokens with < or * are skipped.
+function locators(text) {
   const out = [];
+  const line = text.replace(/(`+)(.+?)\1/g, (all, _t, inner) => {
+    const m = inner.trim().match(SPAN);
+    if (!m || /[<*]|:\/\//.test(m[1])) return all;
+    out.push({ path: m[1].trim(), n: Number(m[2]), m: m[3] === undefined ? null : Number(m[3]) });
+    return ' '.repeat(all.length);
+  });
+  const masked = line.replace(/[A-Za-z][\w+.-]*:\/\/\S*/g, (u) => ' '.repeat(u.length));
   for (const m of masked.matchAll(LOCATOR)) {
     const a = masked.lastIndexOf(' ', m.index) + 1;
     const b = masked.indexOf(' ', m.index);
@@ -162,12 +181,16 @@ function evidence(s, add, file, repos) {
       if (!it.lines.some((x) => locators(x.text).length) && !SAVED.test(text)) add(it.line, 'unsaved-evidence', 'VERIFIED claim cites no path:line and no saved output file');
       if (!DATE.test(text) && !DATE.test(lead)) add(it.line, 'no-date', 'VERIFIED claim has no date (YYYY-MM-DD)');
     }
-    for (const { n: ln, text: lt } of it.lines) {
-      for (const loc of locators(lt)) {
-        const count = lookup(loc.path);
-        if (count === null) add(ln, 'bad-locator', `\`${loc.path}\` not found`);
-        else if (loc.n > count || (loc.m ?? 0) > count) add(ln, 'bad-locator', `\`${loc.path}:${loc.n > count ? loc.n : loc.m}\` beyond its ${count} lines`);
-      }
+  }
+  for (let i = sec.from; i < sec.to; i++) {
+    if (s.fenced[i]) continue;
+    for (const { path: p, n, m } of locators(s.lines[i])) {
+      const count = lookup(p);
+      const range = `${p}:${n}${m === null ? '' : `-${m}`}`;
+      // A token with no path separator that is found nowhere (host:port, a bare word) is not a citation.
+      if (count === null) { if (/[/\\]/.test(p)) add(i + 1, 'bad-locator', `\`${p}\` not found`); }
+      else if (n < 1 || (m !== null && m < n)) add(i + 1, 'bad-locator', `${range} is not a valid line range`);
+      else if (n > count || (m ?? 0) > count) add(i + 1, 'bad-locator', `\`${p}:${n > count ? n : m}\` beyond its ${count} lines`);
     }
   }
 }
@@ -184,7 +207,7 @@ function risks(s, live, add) {
       if (s.fenced[i]) continue;
       const l = s.lines[i];
       body.push(l);
-      if (/^(?:[-*+]|\d+[.)])\s/.test(l)) items.push({ line: i + 1, text: l });
+      if (ITEM.test(l)) items.push({ line: i + 1, text: l });
       else if (items.length) items.at(-1).text += `\n${l}`;
     }
   }
@@ -229,6 +252,8 @@ export function gateText(text, { file = '', repos = [] } = {}) {
 
 // Why the row's proof is not acceptable, or '' when it is.
 function proofProblem(raw, validator, find) {
+  const n = backticked(validator).length;
+  if (n > 1) return `validator has ${n} commands; a fail proof needs one`;
   const m = raw.match(/Fail proof:\s*(?:`([^`]+)`|([^\s;|]+))/);
   if (!m) return 'no Fail proof: path';
   const p = m[1] ?? m[2];
@@ -241,8 +266,9 @@ function proofProblem(raw, validator, find) {
   const first = lines[0].startsWith('proof: command ') ? lines[0].slice('proof: command '.length).trim() : null;
   if (first === null || !commands(validator).some((c) => c.trim() === first)) return 'fail proof was recorded for another command';
   if (!lines.some((l) => /^proof: mutant\s+\S/.test(l))) return 'fail proof names no mutant';
-  const exit = lines.filter((l) => l.trim()).at(-1)?.match(/^proof: exit (-?\d+)\s*$/);
-  return exit && Number(exit[1]) !== 0 ? '' : 'fail proof does not show a failing exit';
+  // 126 and 127 are bash's not-runnable and not-found, above 128 a signal: none of them is a failing validator.
+  const exit = lines.filter((l) => l.trim()).at(-1)?.match(/^proof: exit (\d+)\s*$/);
+  return exit && Number(exit[1]) >= 1 && Number(exit[1]) <= 125 ? '' : 'fail proof does not show a failing exit';
 }
 
 // no-fail-proof findings [{ line, rule, message }]: every live task row and final-review row cites a saved failing run of its validator.

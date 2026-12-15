@@ -10,7 +10,7 @@ import { gateText, proofsText } from './gate.mjs';
 import { scoreText } from './score.mjs';
 
 const TASKS = /^##\s+(?:Tasks|Task table)\b/i;
-const USAGE = 'usage: node tools/plan-lint/plan-lint.mjs <file>... [--repo <dir>]... [--gate] [--proofs]\n       node tools/plan-lint/plan-lint.mjs --score <report>\n       node tools/plan-lint/plan-lint.mjs --prove <out> --mutant "<what is broken>" -- <command words...>';
+const USAGE = 'usage: node tools/plan-lint/plan-lint.mjs <file>... [--repo <dir>]... [--gate] [--proofs]\n       node tools/plan-lint/plan-lint.mjs --score <report>\n       node tools/plan-lint/plan-lint.mjs --prove <out> --mutant "<what is broken>" -- "<command>"';
 
 // ---- text scanning ------------------------------------------------------------------------------------------------
 
@@ -408,7 +408,8 @@ function scoreReport(file) {
 function prove(argv) {
   const dd = argv.indexOf('--');
   const head = dd < 0 ? argv : argv.slice(0, dd);
-  const command = dd < 0 ? '' : argv.slice(dd + 1).join(' ').trim();
+  const rest = dd < 0 ? [] : argv.slice(dd + 1);
+  const command = rest[0] ?? '';
   const value = (opt) => {
     const i = head.indexOf(opt);
     const v = i >= 0 ? head[i + 1] : undefined;
@@ -417,13 +418,15 @@ function prove(argv) {
   const out = value('--prove');
   const mutant = value('--mutant')?.trim();
   const used = new Set([head.indexOf('--prove'), head.indexOf('--prove') + 1, head.indexOf('--mutant'), head.indexOf('--mutant') + 1]);
-  if (!out || !mutant || !command || head.some((_, i) => !used.has(i))) { console.error(USAGE); return 2; }
+  if (!out || !mutant || !command.trim() || head.some((_, i) => !used.has(i))) { console.error(USAGE); return 2; }
+  if (rest.length > 1) { console.error('prove: pass the command as one quoted argument'); return 2; }
   const r = spawnSync('bash', ['-c', command], { encoding: 'utf8', cwd: process.cwd() });
   if (r.error) { console.error(`prove: could not start bash (${r.error.code ?? r.error.message})`); return 3; }
-  const code = r.status ?? 1;
+  const code = r.status ?? `signal ${r.signal}`;
   const output = (r.stdout ?? '') + (r.stderr ?? '');
   fs.mkdirSync(path.dirname(path.resolve(out)), { recursive: true });
   fs.writeFileSync(out, `proof: command ${command}\nproof: mutant ${mutant}\nproof: cwd ${process.cwd()}\n${output}${output && !output.endsWith('\n') ? '\n' : ''}proof: exit ${code}\n`);
+  if (r.status === null) { console.log(`prove: the command was ended by ${r.signal}; it cannot be shown to fail`); return 1; }
   console.log(code === 0 ? 'prove: the command passed on the mutant; it cannot be shown to fail' : `prove: FAILED AS EXPECTED (exit ${code}) -> ${out}`);
   return code === 0 ? 1 : 0;
 }

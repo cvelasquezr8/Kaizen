@@ -174,9 +174,9 @@ test('evidence: a VERIFIED item needs a saved file or locator, and a date', () =
 test('bad-locator: a missing file, a line beyond the end, and a range end beyond the end', () => {
   const e1 = '(`notes.txt:3`)';
   const line = at(GOOD, '- E1 VERIFIED');
-  const missing = found(mut(e1, '(`nofile.txt:3`)'));
+  const missing = found(mut(e1, '(`src/nofile.txt:3`)'));
   assert.deepEqual(missing, [['bad-locator', line]]);
-  assert.match(run(mut(e1, '(`nofile.txt:3`)'))[0].message, /`nofile\.txt` not found/);
+  assert.match(run(mut(e1, '(`src/nofile.txt:3`)'))[0].message, /`src\/nofile\.txt` not found/);
   const beyond = run(mut(e1, '(`notes.txt:999`)'));
   assert.deepEqual(beyond.map((f) => [f.rule, f.line]), [['bad-locator', line]]);
   assert.match(beyond[0].message, /`notes\.txt:999` beyond its 10 lines/);
@@ -412,7 +412,7 @@ const outFile = () => path.join(tmp('proof'), 'deep', 'p.txt');
 
 test('proof: --prove writes the file shape and exits 0 when the command fails', () => {
   const out = outFile();
-  const r = prove(['--prove', out, '--mutant', 'the header is gone', '--', 'echo', 'out1;', 'echo', 'err1', '>&2;', 'exit', '3']);
+  const r = prove(['--prove', out, '--mutant', 'the header is gone', '--', 'echo out1; echo err1 >&2; exit 3']);
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.equal(r.stdout.trim(), `prove: FAILED AS EXPECTED (exit 3) -> ${out}`);
   const lines = fs.readFileSync(out, 'utf8').split(/\r?\n/).filter((l, i, a) => i < a.length - 1 || l);
@@ -459,4 +459,154 @@ test('proof: --prove usage errors exit 2: no out, no or empty mutant, no --, emp
 test('proof: --prove exits 3 when bash cannot be started', () => {
   const r = spawnSync(process.execPath, [script, '--prove', outFile(), '--mutant', 'm', '--', 'true'], { encoding: 'utf8', cwd: scratch, env: { ...process.env, PATH: '', Path: '' } });
   assert.equal(r.status, 3, r.stdout + r.stderr);
+});
+
+// ---- correction batch ---------------------------------------------------------------------------------------------
+
+test('masked-exit: pipefail exempts a filter pipe only as a leading set command', () => {
+  for (const v of ['npm test -- pipefail \\| tail -3', 'set +o pipefail; npm test \\| tail -3', 'npm test \\| tail -3; set -o pipefail', 'echo pipefail; npm test \\| tail -3']) {
+    const t = withValidator(`\`${v}\``);
+    assert.deepEqual(found(t), [['masked-exit', at(t, '| T1 Alpha')]], v);
+  }
+  for (const v of ['set -euo pipefail; npm test \\| tail -3', 'set -o pipefail && npm test \\| tail -3', 'set -eo pipefail; npm test \\| grep ok']) assert.deepEqual(found(withValidator(`\`${v}\``)), [], v);
+});
+
+test('masked-exit and keyword-check ignore text inside quoted strings', () => {
+  for (const v of ['node -e \'console.log("; echo x")\'', 'node t.mjs "x \\|\\| true"', 'node t.mjs --test-name-pattern="^(parses\\|head parser)"', "node t.mjs 'a \\| tail'"]) assert.deepEqual(found(withValidator(`\`${v}\``)), [], v);
+  const kw = withValidator('`grep -c "a\\|b" f`');
+  assert.deepEqual(found(kw), [['keyword-check', at(kw, '| T1 Alpha')]]);
+  const unquoted = withValidator('`node t.mjs "ok"; echo done`');
+  assert.deepEqual(found(unquoted), [['masked-exit', at(unquoted, '| T1 Alpha')]]);
+});
+
+test('the Expected: fallback reads only its own cell', () => {
+  const head = '| Task | State | Validator | Detail | Updated |\n| --- | --- | --- | --- | --- |\n';
+  const mk = (e) => mut(/\| Task \| State[\s\S]*?\| 2026-12-15 \|\n/.exec(GOOD)[0], `${head}| T1 Alpha | pending | \`node a.mjs\` | S1; depends on none; risk high; Expected: ${e} | 2026-12-15 |\n`);
+  assert.deepEqual(found(mk('tests pass')), [['inexact-expected', at(mk('tests pass'), '| T1 Alpha')]]);
+  assert.deepEqual(found(mk('12 passed')), []);
+  assert.deepEqual(found(mk('some \\| 12')), [['inexact-expected', at(mk('some \\| 12'), '| T1 Alpha')]]);
+});
+
+test('final-review rows with no validator or no Expected are reported', () => {
+  const row = at(GOOD, '| A1 Audit');
+  const noValidator = mut('| `node check.mjs` |', '|  |');
+  assert.deepEqual(found(noValidator), [['no-validator', row]]);
+  assert.equal(run(noValidator)[0].message, 'A1 Audit has no validator');
+  assert.deepEqual(found(mut('| `node check.mjs` |', '| TBD |')), [['no-validator', row]]);
+  const noExpected = mut('| `AUDIT OK` |', '|  |');
+  assert.deepEqual(found(noExpected), [['no-expected', row]]);
+  assert.equal(run(noExpected)[0].message, 'A1 Audit has no Expected');
+});
+
+test('risks: an indented top-level bullet is still a top-level item', () => {
+  const indented = GOOD.replace(/^(- R\d .*)$/gm, '  $1');
+  assert.deepEqual(found(indented), []);
+  const r4 = '  - R4 Extra: something may go wrong.';
+  const t = mut('\n\n## Log', `\n${r4}\n\n## Log`, indented);
+  assert.deepEqual(found(t), [['risk-unanswered', at(t, r4)]]);
+});
+
+test('evidence: locators are checked on the lead and on later paragraphs, not only in items', () => {
+  const lead = mut('## Evidence\n', '## Evidence\nSee `no/such.js:999999` first.\n');
+  assert.deepEqual(found(lead), [['bad-locator', at(lead, 'See ')]]);
+  const later = mut('- E2 OWNER-SAID: the owner wants it quick.\n', '- E2 OWNER-SAID: the owner wants it quick.\n\nNote: `no/such.js:5` too.\n');
+  assert.deepEqual(found(later), [['bad-locator', at(later, 'Note: ')]]);
+  const fenced = mut('- E2 OWNER-SAID: the owner wants it quick.\n', '- E2 OWNER-SAID: the owner wants it quick.\n\n~~~\nno/such.js:5\n~~~\n');
+  assert.deepEqual(found(fenced), []);
+});
+
+// Findings [rule, line, message] for a plan whose first evidence item cites `cite`, with `files` created beside the plan.
+function cited(cite, files = {}) {
+  const t = mut('(`notes.txt:3`)', `(${cite})`);
+  const file = place(t);
+  for (const [name, text] of Object.entries(files)) {
+    const f = path.join(path.dirname(file), name);
+    fs.mkdirSync(path.dirname(f), { recursive: true });
+    fs.writeFileSync(f, text);
+  }
+  return gateText(t, { file, repos: [] }).map((f) => [f.rule, f.line, f.message]);
+}
+
+test('locators: a backticked path with spaces is one locator', () => {
+  const line = at(GOOD, '- E1 VERIFIED');
+  const files = { 'my dir/notes.txt': TEN };
+  assert.deepEqual(cited('`my dir/notes.txt:3`', files), []);
+  assert.deepEqual(cited('`my dir/notes.txt:3-4`', files), []);
+  assert.deepEqual(cited('`my dir/notes.txt:99`', files), [['bad-locator', line, '`my dir/notes.txt:99` beyond its 10 lines']]);
+  assert.deepEqual(cited('`my dir/none.txt:3`', files), [['bad-locator', line, '`my dir/none.txt` not found']]);
+});
+
+test('locators: a dotfile name is a locator', () => {
+  const line = at(GOOD, '- E1 VERIFIED');
+  const files = { '.gitignore': 'a\nb\nc\n' };
+  assert.deepEqual(cited('`.gitignore:2`', files), []);
+  assert.deepEqual(cited('`.gitignore:99`', files), [['bad-locator', line, '`.gitignore:99` beyond its 3 lines']]);
+});
+
+test('locators: a token with no path separator that is found nowhere is skipped; one with a separator is reported', () => {
+  const line = at(GOOD, '- E1 VERIFIED');
+  for (const cite of ['api.example.com:443', 'localhost:3000', 'host:8080 and v1.2:3', 'missing.txt:3', '`db.internal:5432`']) assert.deepEqual(cited(`\`notes.txt:3\` and ${cite}`), [], cite);
+  assert.deepEqual(cited('`src/missing.txt:3`'), [['bad-locator', line, '`src/missing.txt` not found']]);
+  assert.deepEqual(cited('src\\missing.txt:3').map((f) => f[0]), ['bad-locator']);
+  assert.deepEqual(cited('`notes.txt:3`'), []);
+});
+
+test('locators: a line number below 1 or a range that ends before it starts is invalid', () => {
+  const line = at(GOOD, '- E1 VERIFIED');
+  for (const cite of ['notes.txt:0', 'notes.txt:5-3', 'notes.txt:0-4']) {
+    assert.deepEqual(cited(`\`${cite}\``), [['bad-locator', line, `${cite} is not a valid line range`]], cite);
+  }
+  assert.deepEqual(cited('`notes.txt:4-4` and `notes.txt:1`'), []);
+});
+
+// ---- fail proofs: one command per row, exact exit range -----------------------------------------------------------
+
+test('proofs: a validator with more than one command cannot have a fail proof', () => {
+  const two = mut(TASK, '`node --test a.test.mjs` and `node other.mjs`', PROVED);
+  const [, f] = proved({}, two);
+  assert.deepEqual(f.map((x) => [x.rule, x.line, x.message]), [['no-fail-proof', t1, 'T1 Alpha: validator has 2 commands; a fail proof needs one']]);
+});
+
+test('proofs: a validator cell with no backticks is compared as written, stars and escaped pipes included', () => {
+  const star = mut(TASK, 'node --test tools/*.test.mjs', PROVED);
+  assert.deepEqual(proved({ 'T1.txt': { command: 'node --test tools/*.test.mjs' } }, star)[1], []);
+  assert.equal(proved({ 'T1.txt': { command: 'node --test tools/x.test.mjs' } }, star)[1].length, 1);
+  const piped = mut(TASK, 'node a.mjs \\| head', PROVED);
+  assert.deepEqual(proved({ 'T1.txt': { command: 'node a.mjs | head' } }, piped)[1], []);
+});
+
+test('proofs: only a failing exit from 1 to 125 is a proof', () => {
+  for (const exit of [126, 127, 128, 255, 3840, -1]) {
+    assert.deepEqual(proved({ 'T1.txt': { exit } })[1].map((x) => x.message), ['T1 Alpha: fail proof does not show a failing exit'], String(exit));
+  }
+  for (const exit of [1, 3, 125]) assert.deepEqual(proved({ 'T1.txt': { exit } })[1], [], String(exit));
+});
+
+// ---- prove: one quoted argument, signals --------------------------------------------------------------------------
+
+test('proof: --prove takes the command as one argument and records it verbatim', () => {
+  const out = outFile();
+  const command = "printf '%s\\n' 'a  b'; exit 3";
+  const r = prove(['--prove', out, '--mutant', 'm', '--', command]);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  const lines = fs.readFileSync(out, 'utf8').split(/\r?\n/);
+  assert.equal(lines[0], `proof: command ${command}`);
+  assert.deepEqual(lines.slice(3, 5), ['a  b', 'proof: exit 3']);
+});
+
+test('proof: --prove with more than one argument after -- exits 2 and writes nothing', () => {
+  const o = outFile();
+  for (const args of [['--prove', o, '--mutant', 'm', '--', 'echo', 'hi'], ['--prove', o, '--mutant', 'm', '--', 'true', '']]) {
+    const r = prove(args);
+    assert.equal(r.status, 2, JSON.stringify(args));
+    assert.match(r.stderr, /prove: pass the command as one quoted argument/);
+  }
+  assert.ok(!fs.existsSync(o));
+});
+
+test('proof: --prove records a command ended by a signal and exits 1', { skip: process.platform === 'win32' && 'a Windows child never reports a signal' }, () => {
+  const out = outFile();
+  const r = prove(['--prove', out, '--mutant', 'm', '--', 'kill -TERM $$']);
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.equal(fs.readFileSync(out, 'utf8').trimEnd().split(/\r?\n/).at(-1), 'proof: exit signal SIGTERM');
 });

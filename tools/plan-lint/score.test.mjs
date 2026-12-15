@@ -45,7 +45,7 @@ test('a table report with a bold total, a mismatch and failing gates: sums the r
 
 test('plain fractions, "(a) PASS" gate lines, and a "## Total: **75/100 — NOT APPROVED**" line', () => {
   const cells = ['10/10', '5/10', '7.5/15', '5/10', '5/10', '10/10', '7.5/15', '10/10', '10/10'];
-  const gates = ['(a) PASS — x', '(b) FAIL — x', '(c) FAIL — x', '(d) FAIL — x', '(e) FAIL — x', '(f) PASS — x', '(g) FAIL — x'].join('\n');
+  const gates = ['- (a) PASS — x', '- (b) FAIL — x', '- (c) FAIL — x', '- (d) FAIL — x', '- (e) FAIL — x', '- (f) PASS — x', '- (g) FAIL — x'].join('\n');
   const text = [gates, table(cells), '## Total: **75/100 — NOT APPROVED**'].join('\n\n');
   const r = scoreText(text);
   assert.equal(r.sum, 70);
@@ -55,21 +55,21 @@ test('plain fractions, "(a) PASS" gate lines, and a "## Total: **75/100 — NOT 
 
 test('a gate row in a table, and a total only in a heading "# NOT APPROVED — 67.5/100"', () => {
   const gates = ['a', 'b', 'c', 'd', 'e', 'f', 'g'].map((l) => `| **${l} — Some gate** | **PASS** |`).join('\n');
-  const cells = ['10/10', '10/10', '7.5/15', '5/10', '5/10', '10/10', '7.5/15', '10/10', '2.5/10'];
-  const r = scoreText(['# NOT APPROVED — 67.5/100', '', '| Gate | Result |', '|---|---|', gates, '', table(cells)].join('\n'));
-  assert.equal(r.sum, 67.5);
-  assert.equal(r.stated, 67.5);
+  const cells = ['10/10', '10/10', '7.5/15', '5/10', '5/10', '10/10', '7.5/15', '10/10', '5/10'];
+  const r = scoreText(['# NOT APPROVED — 70/100', '', '| Gate | Result |', '|---|---|', gates, '', table(cells)].join('\n'));
+  assert.equal(r.sum, 70);
+  assert.equal(r.stated, 70);
   assert.equal(r.gates.a, 'PASS');
-  assert.deepEqual(r.lines, ['plan-score: 67.5/100; stated 67.5; gates 7 PASS 0 FAIL; NOT APPROVED']);
+  assert.deepEqual(r.lines, ['plan-score: 70/100; stated 70; gates 7 PASS 0 FAIL; NOT APPROVED']);
   assert.equal(r.exit, 1);
 });
 
 test('words full, half, zero score by the rubric points; with no fraction the first number is used', () => {
-  const cells = ['Full', 'half', 'ZERO', 'Full', 'Half', 'Zero', 'Half', 'Full', '4'];
+  const cells = ['Full', 'half', 'ZERO', 'Full', 'Half', 'Zero', 'Half', 'Full', '5'];
   const r = scoreText([gatesDash(), table(cells)].join('\n'));
-  assert.equal(r.sum, 10 + 5 + 0 + 10 + 5 + 0 + 7.5 + 10 + 4);
+  assert.equal(r.sum, 10 + 5 + 0 + 10 + 5 + 0 + 7.5 + 10 + 5);
   assert.equal(r.stated, null);
-  assert.match(r.lines.at(-1), /^plan-score: 51\.5\/100; stated none; gates 7 PASS 0 FAIL; NOT APPROVED$/);
+  assert.match(r.lines.at(-1), /^plan-score: 52.5\/100; stated none; gates 7 PASS 0 FAIL; NOT APPROVED$/);
 });
 
 test('an approved report: 90 or more and seven PASS gates, consistent total, exit 0', () => {
@@ -83,7 +83,7 @@ test('an approved report: 90 or more and seven PASS gates, consistent total, exi
   const failGate = scoreText([gatesDash().replace('(c) PASS', '(c) FAIL'), table(FULL), 'Total: 100/100'].join('\n'));
   assert.equal(failGate.status, 'NOT APPROVED');
   assert.equal(failGate.exit, 1);
-  assert.equal(scoreText([gatesDash(), table(['10/10', '5/10', '15/15', '10/10', '10/10', '10/10', '15/15', '10/10', '2.5/10']), 'Total: 87.5/100'].join('\n')).status, 'NOT APPROVED');
+  assert.equal(scoreText([gatesDash(), table(['5/10', '5/10', '15/15', '10/10', '10/10', '10/10', '15/15', '10/10', '5/10']), 'Total: 85/100'].join('\n')).status, 'NOT APPROVED');
 });
 
 test('a denominator that is not the rubric points is a problem and exits 1', () => {
@@ -137,4 +137,72 @@ test('--score with an unreadable report prints COULD NOT CHECK and exits 3', () 
   const r = cli(['--score', path.join(scratch, 'nope.md')]);
   assert.equal(r.status, 3);
   assert.match(r.stdout, /^plan-score: COULD NOT CHECK \(.+\)\r?\n?$/);
+});
+
+// A full report with one Score cell replaced; reason fills every Reason cell.
+const withCell = (k, cell, reason = 'a reason.') => {
+  const cells = [...FULL];
+  cells[k] = cell;
+  return [gatesDash(), table(cells).replace(/a reason\./g, reason), 'Total: 100/100'].join('\n');
+};
+
+test('a row score must be 0, half the points or the full points; anything else is bad-score and not approved', () => {
+  for (const [k, cell, shown] of [[0, '12/10', 'Goal clarity 12/10'], [0, '3/10', 'Goal clarity 3/10'], [2, '100/15', 'Validator quality 100/15'], [1, '10.5/10', 'One outcome per task 10.5/10'], [8, '5/10', null]]) {
+    const r = scoreText(withCell(k, cell));
+    if (shown === null) {
+      assert.equal(r.problems.some((p) => p.startsWith('bad-')), false, cell);
+      continue;
+    }
+    assert.ok(r.problems.includes('bad-score: ' + shown), cell + ': ' + r.problems.join('|'));
+    assert.equal(r.status, 'NOT APPROVED', cell);
+    assert.equal(r.exit, 1, cell);
+  }
+  const huge = scoreText([gatesDash(), table(['100/10', '0/10', '0/15', '0/10', '0/10', '0/10', '0/15', '0/10', '0/10'])].join('\n'));
+  assert.ok(huge.problems.includes('bad-score: Goal clarity 100/10'));
+  assert.equal(huge.exit, 1);
+});
+
+test('a table row is read from its first cell after the name cell, not from the reason', () => {
+  const full = scoreText(withCell(0, 'Full', 'lost points: 0/10 elsewhere'));
+  assert.equal(full.sum, 100, full.problems.join('|'));
+  const half = scoreText(withCell(0, '5/10', 'zero risk, full of holes'));
+  assert.equal(half.sum, 95);
+  const zero = scoreText(withCell(0, 'Zero', 'all of it 10/10 in the plan'));
+  assert.equal(zero.sum, 90);
+  const num = scoreText(withCell(1, '10', 'reason 5/10'));
+  assert.equal(num.sum, 100);
+  const list = scoreText([gatesDash(), '- Goal clarity: 5/10 (not 0/10)', table(FULL)].join('\n'));
+  assert.equal(list.sum, 95, 'a list line keeps reading its text');
+});
+
+test('rubric rows and gates are read from table rows and list items only, never from paragraphs or headings', () => {
+  const base = [gatesDash(), table(FULL)].join('\n');
+  const para = scoreText('Rollback is the weakest: 0/10 below.\n\n' + base);
+  assert.equal(para.sum, 100);
+  assert.equal(scoreText('## Goal clarity 0/10\n\n' + base).sum, 100);
+  assert.equal(scoreText('Validator quality 0/15 in my view.\n' + base).sum, 100);
+  const listRow = scoreText([gatesDash(), '1. Goal clarity 5/10', table(FULL)].join('\n'));
+  assert.equal(listRow.rows[0].score, 5);
+  const bare = 'abcdefg'.split('').map((l) => '(' + l + ') PASS — x').join('\n');
+  const bareGates = scoreText([bare, table(FULL)].join('\n'));
+  assert.equal(bareGates.exit, 0, bareGates.problems.join('|'));
+  assert.equal(bareGates.gates.a, 'PASS');
+  const notGate = scoreText(['(a) Expected PASS; actual FAIL', ...'bcdefg'.split('').map((l) => '(' + l + ') PASS — x'), table(FULL)].join('\n'));
+  assert.equal(notGate.exit, 3);
+  assert.ok(notGate.problems.includes('missing: gate (a)'));
+});
+
+test('a gate verdict is the first word after the gate letter and must be exactly PASS or FAIL', () => {
+  const lines = (a) => [a, ...'bcdefg'.split('').map((l) => '- **(' + l + ') PASS** — x'), table(FULL)].join('\n');
+  for (const a of ['- (a) Expected PASS; actual FAIL', '- (a) does not PASS', '- (a) PASSED — x', '- (a) a reason that mentions PASS']) {
+    const r = scoreText(lines(a));
+    assert.equal(r.exit, 3, a);
+    assert.ok(r.problems.includes('missing: gate (a)'), a);
+  }
+  const later = scoreText([ '- (a) Expected PASS; actual FAIL', lines('- **(a) FAIL** — x')].join('\n'));
+  assert.equal(later.gates.a, 'FAIL', 'a non-gate line does not take the letter');
+  const cell = scoreText(['| Gate | Result |', '|---|---|', '| a | **PASS** |', '| b | PASS — x |', '| c | Expected PASS |', lines('- (c) FAIL')].join('\n'));
+  assert.equal(cell.gates.a, 'PASS');
+  assert.equal(cell.gates.b, 'PASS');
+  assert.equal(cell.gates.c, 'FAIL', 'a table row whose first cell after the label is not PASS or FAIL is not a gate line');
 });
