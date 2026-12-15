@@ -1,0 +1,26 @@
+# Lessons library
+Method lessons of Kaizen, one file per lesson. Entry fields and rules: `method/improve-loop.md`, Library.
+
+## Routing
+Owner rule: a Kaizen lesson goes into Kaizen; a project lesson (a page down because of the project's cache server, say) is a rule or lesson of that project, not of Kaizen.
+- Method lesson (how the agent, the tools or the method worked): a file here.
+- Project lesson (business rules, environments, services, data of one project): the project's own rules, `.kaizen/overrides.md` in the project root; when the project has none, the item folder.
+- Dropped: not a lesson, or already written where it is followed (name that file in Reason).
+
+Every item whose `TODO.md` has `Lesson:` (or `Lesson for <x>:`) lines, on any line of the file, keeps `LESSONS.md` in the item folder with one routing row per lesson:
+
+| Date | Lesson | Route | Where | Reason |
+|---|---|---|---|---|
+| 2026-12-15 | first words of the lesson, as written in the Log | kaizen | lessons/2026-12-15-example.md | method lesson: how parallel sessions install |
+
+- One row routes one lesson. Date: the date of the Log line. Lesson: at least 10 characters, a prefix of the lesson text in the Log (spaces collapsed).
+- Route `kaizen`: Where is a file under `lessons/` that has `- Cue:`, `- Evidence:` and `- Probe result:` lines.
+- Route `project`: Where is an existing file other than `LESSONS.md`, relative to the item folder or absolute, that contains the row's Lesson text (the project's `.kaizen/overrides.md`, or a `PROJECT-LESSONS.md` in the item folder).
+- Route `dropped`: Reason is required.
+- Check: `node checks/check-lessons.mjs <item-dir> [--kaizen-root <dir>]` prints `LESSONS OK n/n routed`, else names each unrouted lesson, orphan or bad row and exits 1.
+
+## Unprobed entries
+A lesson routed here before any probe ran is still written with the full entry format, with `- Probe result: unprobed.`, `- Label: confounded.` and `- Decision: deferred (unprobed).` It is a candidate, not an adopted rule; a probe decides it later. Lessons here never carry item numbers, task ids, private paths or project names.
+
+## Retirement data
+What a retirement review reads: the guard log (`logs/guards.jsonl` in the Kaizen home; `node hooks/lib/guard-report.mjs` prints per guard the would-deny count, sessions, the verdicts per rule (an enforce-mode guard logs `deny`, not `would-deny`) and the last would-deny lines), the item ledger (`<item>/metrics/ledger.jsonl`) and `METRICS-REPORT.md` (findings and cost per confirmed finding per auditor), the weekly report (`node tools/metrics/metrics.mjs week`: `WEEKLY-REPORT-<date>.md` and `.json`), the audit reports (which check caught what) and `lessons/` (why a rule was added). Not counted today: how often a skill or method file is read.

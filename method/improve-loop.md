@@ -21,7 +21,7 @@ No signal, no loop. Do not run it for taste or for fun.
 The orchestrator keeps the trail of the worker run that failed. Record:
 - commands that failed;
 - files opened that were not needed, and files that should have been opened and were not;
-- documentation or brain pages read but not applied;
+- documentation read but not applied (item folder docs, or brain pages when one exists);
 - retries and rework, and where the defect was found (worker, validator, auditor, owner).
 
 Had the worker done these right the first time, the result would have been better. Today nobody reads this trail; the loop does.
@@ -29,10 +29,10 @@ Had the worker done these right the first time, the result would have been bette
 ## Editors
 Two editors read the trace and the final result, then propose harness changes.
 - Process editor: how the agent worked (order of steps, skipped checks, wasted reads).
-- Domain editor: business logic and brain (a missing rule, a wrong doc, a gap that should have been registered).
+- Domain editor: business logic and its docs in the item folder or the brain (a missing rule, a wrong doc, a gap that should have been registered).
 - Both are blind to the hidden score and to the judge's tests (`method/judges.md`). They are never given the orchestrator-only score file.
 - Editors never receive the final diff or any file that contains the judge's tests; give them the trace and the brief only.
-- They propose harness edits only: a skill text, a script, a hook, a brain page. They never edit product code and never decide.
+- They propose harness edits only: a skill text, a script, a hook, a doc in the item folder or a brain page. They never edit product code and never decide.
 - Each proposal states the failure it fixes and the evidence from the trace.
 
 ## Probe
@@ -52,10 +52,11 @@ The orchestrator reads the probe results and decides.
 - Write why each change was adopted or dropped. The owner is told only what changed.
 
 ## Library
-`lessons/` in Kaizen keeps method lessons only, one file per lesson, mirrored to memory (`method/brain.md`). Method vs domain: a method lesson climbs the ladder below (skill, script, hook), never into CORE.md; a domain lesson about a project goes to that project's brain, not here. At most one lesson per loop round is adopted; dropped and deferred ideas get entries too. Core fields: cue, lesson (Change), evidence (Probe result), confidence. Entry format:
+`lessons/` in Kaizen keeps method lessons only, one file per lesson, mirrored to memory (`method/brain.md`). Routing: a method lesson goes here and climbs the ladder below (skill, script, hook), never into CORE.md; a project lesson goes to that project's own rules (`.kaizen/overrides.md` in its root, else the item folder), not here. Every `Lesson:` line of an item Log gets a routing row; `node checks/check-lessons.mjs <item>` proves it (`lessons/README.md`). At most one lesson per loop round is adopted; dropped and deferred ideas get entries too. Core fields: cue, lesson (Change), evidence (Probe result), confidence. Entry format:
 - Date.
 - Cue: the transcript moment that shows the failure (session, turn or quoted line). A lesson with no cited transcript moment is speculation: log it, do not adopt it. A retirement cites its review data instead (see Retire).
 - Signal (which of the three, with a pointer to the task).
+- Evidence: what the cue shows (log lines, outputs), before any probe.
 - Change (what was edited, and where).
 - Probe result: before and after evidence (validator results, findings, fixes needed), same task and model. Score numbers stay in the score file, never in a lesson or in memory.
 - Control: a frozen case where the rule must not fire, rerun after the change. Outcome: accept, narrow, refine, keep_old or postpone. Only accept (the rule did not fire) allows adopted; keep_old means dropped; narrow, refine and postpone mean deferred.
@@ -82,7 +83,7 @@ Rules, skills, hooks and checks only pile up unless something takes them out. Pr
 - Retiring needs evidence and the owner's OK. The orchestrator proposes, with the data and its window; it never retires on its own.
 - Security controls are never retired for finding nothing: a guard that never fires may be why nothing happened. One goes only when another control covers the same risk or the risk is gone, still with evidence and the owner's OK.
 - A retirement is a library entry like any lesson, with three differences: Signal names the review and its window; Decision is `retired`, with the owner's words; Probe result is the evidence (the same task with and without the rule when it shapes output, otherwise why no probe applies). A retired rule needs new evidence to return.
-- Data a later mechanism reads: the guard log (`logs/guards.jsonl` in the Kaizen home; `node hooks/lib/guard-report.mjs` prints per guard the would-deny count, sessions, the verdicts per rule (an enforce-mode guard logs `deny`, not `would-deny`) and the last would-deny lines), the item ledger (`<item>/metrics/ledger.jsonl`) and `METRICS-REPORT.md` (findings and cost per confirmed finding per auditor), the weekly report (`node tools/metrics/metrics.mjs week`: `WEEKLY-REPORT-<date>.md` and `.json`), the audit reports (which check caught what) and `lessons/` (why a rule was added). Not counted today: how often a skill or method file is read.
+- Data a later mechanism reads: listed in `lessons/README.md`, Retirement data.
 
 ## Cost
 - A loop costs more tokens per run: an extra worker run, two editors, one probe per proposal.
