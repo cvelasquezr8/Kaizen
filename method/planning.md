@@ -11,7 +11,7 @@ Evidence: every document, capture, email or file the owner gives for an item is 
 Order, stable parts first:
 1. Header, 3 lines plus the `Estimate:` line: goal; the base branch of each repo (also recorded in the item README, Rules); delivery strategy and test runner. Delivery default: one squash commit per repo on a separate delivery branch plus a history bundle of the work commits. Chained PRs only when the owner picks them. Put the `Estimate:` line from `metrics estimate --header` in the plan header.
 2. `## Specs`: S1..Sn. Quote the owner's strings, errors, commands and examples verbatim, in the owner's language. Never summarize. Add nothing the owner did not ask for.
-3. `## Risks`: risks, pre-mortem answers (assume the plan failed; why?), rollback per risky task.
+3. `## Risks`: risks, pre-mortem answers (assume the plan failed; why?), rollback per high task.
 4. `## Tasks`: the task table.
 5. `## Final review`: the audit table.
 6. `## Log`: last. L1 is the owner's request verbatim. Corrections are appended verbatim with their date, then decisions with the why, evidence and the next step. Append entries as things happen, never from memory at the end.
@@ -21,7 +21,7 @@ Workers read down to `## Log` and report which S# they covered. Auditors read th
 - Rows are fixed: never renamed, translated or deleted. Only State, Validator, Detail and Updated change. Expected changes only together with its Validator, with the reason logged.
 - States: `done`, `in progress`, `pending`, `question`, `blocked`, `dropped`. `question` waits on the owner; other tasks go on.
 - `partial` and `pending validation` are results, not states. Show them as `blocked` or `in progress` with the reason in Detail (`method/judges.md`).
-- Detail: `S#; worker; depends on Tn; commit or RED/GREEN evidence`. The marker `new` goes in Detail of a row added later.
+- Detail: `S#; worker; depends on Tn; risk <flag>; commit or RED/GREEN evidence`. The marker `new` goes in Detail of a row added later.
 - A task that no longer applies becomes `dropped`, reason in Detail. A side condition becomes a subtask row (`T3a`) with its own validator.
 - A `done` row without a validator is not done. Show the table to the owner at every transition, same words every time.
 
@@ -40,6 +40,7 @@ Hard gates, checked before scoring. Any failure means not approved, whatever the
 - (c) No claim about existing behavior on the critical path is still OWNER-SAID or ASSUMED.
 - (d) No open blocking gap.
 - (e) The paired audit table exists, with validators.
+- (f) Every task has a risk flag; one with a trigger or signal (`method/discovery.md`, Risk flag) is high and has its `## Risks` entry.
 Score each row full, half or zero. Nothing between. Based on INVEST, Definition of Ready and a pre-mortem.
 
 | Criterion | Points | Full / half / zero |
@@ -52,7 +53,7 @@ Score each row full, half or zero. Nothing between. Based on INVEST, Definition 
 | Dependencies and order | 10 | every Detail has `depends on`, no cycle / 1-2 missing / more missing |
 | Risks and pre-mortem | 15 | `## Risks` answers every cause / listed, no answers / absent |
 | Size | 10 | each task about 400 changed lines or less, resumable from the document / 1-2 over / more over |
-| Rollback | 10 | each risky task has an undo / some / none |
+| Rollback | 10 | each high task has an undo / some / none |
 | Total | 100 | |
 
 The orchestrator logs the result. A plan score is not the hidden task score (`method/judges.md`).

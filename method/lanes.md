@@ -20,7 +20,7 @@ Reports research in chat only. Brain inbox writes happen inside an approved Chan
 Does: one understood change, any number of files. Short plan in chat first: one validator command and one `Expected:` line. Explore in proportion, observe RED when a runnable test exists, then GREEN, then the focused test and the suite once each. A worker writes the code and tests; the orchestrator plans and owns git.
 Writes: the code, tests and docs of that change; one line in memory.
 Does not write: a feature document, a task table, discovery docs, a brain brief.
-Names a risk in the plan when the change touches stored data, security, a public contract, concurrency or deploy, and says how to roll it back.
+Sets the risk flag in the short plan (`method/discovery.md`, Risk flag); a high change names its risk, the pre-mortem answer and how to roll it back.
 Closes with Done means (see CORE.md). After the owner approves the plan and both auditors pass, the orchestrator makes a local work-unit commit on the feature branch (`method/safety.md`).
 
 ## Item

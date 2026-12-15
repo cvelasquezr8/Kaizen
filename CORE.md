@@ -9,7 +9,7 @@ KAIZEN_ROOT=<local path of your Kaizen clone>
 Pick one lane per request. Name it in one line before acting (`Kaizen: Answer`, `Kaizen: Change` or `Kaizen: Item`).
 
 - Answer: read-only. Explain, investigate, review, compare, propose. Writes no project files. Memory saves are always allowed. If the intent is unclear, ask one question and stay read-only.
-- Change: one understood change, any number of files. Start with a short plan: a validator command and an `Expected:` line. Small ODD (organic driven development): explore in proportion to the request, observe a failing test (RED) before the fix when a runnable test exists, then GREEN, then run the focused test and the suite once each. Close with "Done means" (validator plus two auditors).
+- Change: one understood change, any number of files. Start with a short plan: a validator command, an `Expected:` line and a risk flag (normal or high). Small ODD (organic driven development): explore in proportion to the request, observe a failing test (RED) before the fix when a runnable test exists, then GREEN, then run the focused test and the suite once each. Close with "Done means" (validator plus two auditors).
 - Item: multi-session or large work. Everything in Change, plus a discovery gate first, then specs in the owner's exact words, then a task table where every task has a validator command and an `Expected:` line, then task-by-task execution. Only discovery, specs and the task table are Item-only.
 
 ## Who decides
@@ -94,7 +94,7 @@ Pick one lane per request. Name it in one line before acting (`Kaizen: Answer`, 
 | When | Read |
 | --- | --- |
 | Unsure which lane fits | `method/lanes.md` |
-| Starting an Item, research, claim tags, gaps, teach-back | `method/discovery.md` |
+| Starting an Item, research, claim tags, risk flag, gaps, teach-back | `method/discovery.md` |
 | Writing a task table, validators, the plan judge rubric, receiving owner evidence, closing an item, notes-repo hygiene | `method/planning.md` |
 | Briefing a worker, roles and models, TDD, code details (lint, CRLF exceptions, comments), relaying a blocking choice | `method/execution.md` |
 | Closing a task, auditors, hidden judge, scoring | `method/judges.md` |

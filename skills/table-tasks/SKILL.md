@@ -16,11 +16,11 @@ Updated: <YYYY-MM-DD HH:MM> (<what changed>)
 
 | Task | State | Validator | Expected | Detail | Updated |
 |---|---|---|---|---|---|
-| T1 short name | done | the validator command that ran | the `Expected:` line, written before the run | S1; worker; depends on none; commit id | 2026-11-24 |
-| T1a sub step | done | its own validator command | its Expected | S1; worker; depends on T1; commit id | 2026-11-24 |
-| T2 short name | in progress | the planned validator command | its Expected | S2; worker; depends on T1; what it waits on | 2026-11-24 |
-| T3 short name | pending | the planned validator command | its Expected | S3; worker; depends on T2; blocker, or "next" | 2026-11-24 |
-| T4 short name | question | the planned validator command | its Expected | S4; the open question, numbered in the list below | 2026-11-24 |
+| T1 short name | done | the validator command that ran | the `Expected:` line, written before the run | S1; worker; depends on none; risk normal; commit id | 2026-11-24 |
+| T1a sub step | done | its own validator command | its Expected | S1; worker; depends on T1; risk normal; commit id | 2026-11-24 |
+| T2 short name | in progress | the planned validator command | its Expected | S2; worker; depends on T1; risk normal; what it waits on | 2026-11-24 |
+| T3 short name | pending | the planned validator command | its Expected | S3; worker; depends on T2; risk high: external service; blocker, or "next" | 2026-11-24 |
+| T4 short name | question | the planned validator command | its Expected | S4; risk normal; the open question, numbered in the list below | 2026-11-24 |
 
 ## Questions and blockers
 1. <question only the owner can answer, or blocker outside the team> (blocks T4)

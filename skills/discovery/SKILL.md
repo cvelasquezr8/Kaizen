@@ -90,7 +90,7 @@ All must hold:
 - [ ] The goal file (the filled copy of `templates/goal.md`) is complete.
 - [ ] Every claim carries a tag and no unverified `OWNER-SAID` is on the critical path.
 
-Then hand off to `writing-plans`: the settled decisions become numbered specs quoting the owner's words, the rounds go to the Log, the brief and the gap register are linked from the plan.
+Then hand off to `writing-plans`: the settled decisions become numbered specs quoting the owner's words, the rounds go to the Log, the brief and the gap register are linked from the plan. The signals found here (a base rule not VERIFIED, a contradiction, a first item in a module) set the risk flag of the tasks that rest on them (`method/discovery.md`, Risk flag).
 
 ## Pitfalls
 

@@ -1,5 +1,5 @@
 # Discovery
-Read when: Starting an Item, research, claim tags, gaps, teach-back
+Read when: Starting an Item, research, claim tags, risk flag, gaps, teach-back
 Core rule: see CORE.md, Planning gate. This is the gate in full. Nothing is planned until it exits. Templates: `templates/goal.md`, `templates/brief.md`, `templates/gaps.md`. Skills: `discovery` (published in skills/discovery) and, for the question rounds, `grilling`.
 
 ## Clean goal
@@ -34,6 +34,14 @@ Verify every OWNER-SAID claim. Try the brain, then the code (does it behave that
 - No evidence found: it stays OWNER-SAID. If a task depends on it, it becomes a blocking gap.
 - Evidence contradicts: stop. Show the owner's words, the evidence and where it is. Ask which one holds. Do not plan on either side meanwhile, and never correct the owner silently.
 No unverified OWNER-SAID claim may sit on the critical path of an approved plan.
+
+## Risk flag
+Every task carries one flag, `normal` or `high`, set when the plan is written. Item lane: `risk normal` or `risk high: <trigger or signal>` in the task's Detail cell. Change lane: one line in the short plan.
+A task is high when any of these holds; otherwise it is normal. No scores, no self-rating.
+- Trigger: it touches money, auth or security, sensitive data, stored data or a migration, an irreversible operation, an external service, a timeout, per-environment config, a public contract, concurrency or deploy.
+- Uncertainty: a rule it rests on is OWNER-SAID, ASSUMED or GAP; its VERIFIED evidence comes from another environment or is older than the last change to what it describes; a contradiction was found; it is the first item in that module.
+The flag only goes up. A signal found later (a contradiction, a new gap, a trigger in the diff) raises the task to high, with a Log line (Change lane: said in chat). Nothing lowers it.
+High adds work: its own `## Risks` entry (Change lane: in the short plan) with the trigger or signal, the pre-mortem answer and the rollback. Normal removes nothing from Done means: validator, two auditors and finding verifier stay.
 
 ## Gap register
 `templates/gaps.md`. One row per unknown: question, why it matters, how to close it, which tasks it blocks, state. Close by lookup first; ask the owner only for decisions. A blocking gap stops approval. A non-blocking gap is logged and carried as a follow-up.

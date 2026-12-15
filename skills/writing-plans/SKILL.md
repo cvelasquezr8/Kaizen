@@ -19,8 +19,8 @@ Fixed order, stable content first, growing log last:
 
 1. Header, three lines: goal; branch; delivery strategy and test runner.
 2. `## Specs`: numbered `S1`..`Sn`. Quote the user's exact strings, error messages and examples verbatim, never summarized. Add no requirement the user did not ask for; mark assumptions as assumptions.
-3. `## Risks`: risks, pre-mortem answers (assume the plan failed; why?), rollback per risky task.
-4. `## Tasks`: the task table (`templates/tasks.md`): columns Task, State, Validator, Expected, Detail, Updated. Detail is `S#; worker (or inline); depends on Tn; commit or RED/GREEN evidence`.
+3. `## Risks`: risks, pre-mortem answers (assume the plan failed; why?), rollback per high task.
+4. `## Tasks`: the task table (`templates/tasks.md`): columns Task, State, Validator, Expected, Detail, Updated. Detail is `S#; worker (or inline); depends on Tn; risk <flag>; commit or RED/GREEN evidence`.
 5. `## Final review`: the audit table (`templates/audit.md`), created in the same change as the task table.
 6. `## Log`: `L1` is the user's original request, verbatim. Later user corrections go in verbatim with the date. Append rationale and evidence as work moves.
 
@@ -60,6 +60,7 @@ Check the finished plan against the specs. This is a checklist you run, not a su
 3. Type consistency: names and signatures in later tasks match earlier ones.
 4. Uncovered inputs: list the few inputs or failure modes the specs imply but no task tests, most likely to bite first, and add a test for each to the task that owns the code.
 5. Proportion: a plan several times longer than its specs is a transcript of the program. Replace bodies with signatures, test names and assertions.
+6. Risk flags: every task has one; any trigger or uncertainty signal (`method/discovery.md`, Risk flag) makes it high, and each high task has its `## Risks` entry.
 
 Fix what you find inline and move on.
 
