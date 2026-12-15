@@ -69,6 +69,15 @@ Put a lesson where it will be followed. Move up only when the lower step was ski
 
 Text can be ignored. A hook cannot, because it runs in the loop, not in the model. Keep a hook small and safe.
 
+## Retire
+Rules, skills, hooks and checks only pile up unless something takes them out. Principle now, mechanism later: no tool runs this review yet.
+- Review: periodically look at each rule, skill, hook and check: when it last triggered, what it found (denials, catches, CONFIRMED findings it led to) and what it costs (tokens, time, questions to the owner). It is periodic, not one of the signals above; until a mechanism sets the cadence, it runs when the owner asks.
+- Candidate: one that has not triggered or found anything over a stated window, one another control already covers, or one that costs more than it catches.
+- Retiring needs evidence and the owner's OK. The orchestrator proposes, with the data and its window; it never retires on its own.
+- Security controls are never retired for finding nothing: a guard that never fires may be why nothing happened. One goes only when another control covers the same risk or the risk is gone, still with evidence and the owner's OK.
+- A retirement is a library entry like any lesson, with three differences: Signal names the review and its window; Decision is `retired`, with the owner's words; Probe result is the evidence (the same task with and without the rule when it shapes output, otherwise why no probe applies). A retired rule needs new evidence to return.
+- Data a later mechanism reads: the guard log (`logs/guards.jsonl` in the Kaizen home; `node hooks/lib/guard-report.mjs` prints per guard the would-deny count, sessions, the verdicts per rule (an enforce-mode guard logs `deny`, not `would-deny`) and the last would-deny lines), the item ledger (`<item>/metrics/ledger.jsonl`) and `METRICS-REPORT.md` (findings and cost per confirmed finding per auditor), the weekly report (`node tools/metrics/metrics.mjs week`: `WEEKLY-REPORT-<date>.md` and `.json`), the audit reports (which check caught what) and `lessons/` (why a rule was added). Not counted today: how often a skill or method file is read.
+
 ## Cost
 - A loop costs more tokens per run: an extra worker run, two editors, one probe per proposal.
 - Reserve it for the signals above and for work where an error is expensive.

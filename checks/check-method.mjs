@@ -26,7 +26,7 @@ const FILES = {
   'method/planning.md': ['Feature document', 'Task table', 'Validators', 'Plan judge rubric', 'Audit table', 'Changing a plan'],
   'method/execution.md': ['Roles and models', 'Worker brief', 'Test-first', 'Code rules', 'Commits', 'Skills precedence'],
   'method/judges.md': ['Hidden judge', 'Hidden score', 'Two auditors', 'Finding verifier', 'Corrections and recheck', 'Unavailable auditors'],
-  'method/improve-loop.md': ['Signals', 'Trace', 'Editors', 'Probe', 'Compose', 'Library', 'Ladder', 'Cost'],
+  'method/improve-loop.md': ['Signals', 'Trace', 'Editors', 'Probe', 'Compose', 'Library', 'Ladder', 'Retire', 'Cost'],
   'method/brain.md': ['Memory', 'Brain first', 'Graph queries', 'Inbox and gaps', 'Domain docs', 'Resume'],
   'method/safety.md': ['Git and accounts', 'Branches and commits', 'Merge and close', 'Secrets', 'Destructive actions', 'Internal ids'],
   'method/runtime.md': ['Memory checks', 'Watchdog', 'Quota', 'Handoff', 'Windows and macOS'],
@@ -60,7 +60,7 @@ const PHRASES = {
   'method/safety.md': ['local work-unit commits', 'Push only on the owner\'s order', 'history bundle'],
   'method/discovery.md': ['is a spec, not a claim', 'published in skills/discovery', 'report research in chat only', 'The flag only goes up', 'Normal removes nothing from Done means', 'Environment questions:', 'Never raise a timeout without first finding the correct behavior', 'A counterexample is a contradiction', 'VERIFIED (Development, 2026-12-15)'],
   'method/lanes.md': ['moved to Change lane', 'Create no new Item artifacts', 'Reports research in chat only', 'Sets the risk flag'],
-  'method/improve-loop.md': ['method lessons only'],
+  'method/improve-loop.md': ['method lessons only', 'Principle now, mechanism later', 'Retiring needs evidence and the owner\'s OK', 'never retired for finding nothing', 'it never retires on its own'],
 };
 const NO_LINE2 = (f) => f.startsWith('evidence/');
 const MAX = (f) => (f.startsWith('templates/') ? 3072 : 8192);
