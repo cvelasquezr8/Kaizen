@@ -13,10 +13,13 @@
 // STATUS.md that cannot be read (for example deleted) is skipped with one stderr line and never causes exit 2 by itself.
 // Exit 2 with one gap per stderr line makes the agent keep working; it nudges once (stop_hook_active ends the loop).
 // Any failure of the hook itself exits 0 with a message on stderr: it never blocks on its own error.
+// Before those checks, on every Stop event, it writes the missing `close` ledger row of each `done` row updated today in the
+// items of this session (see recordCloses); that step never changes the exit code or the messages above.
 import fs from 'node:fs';
 import path from 'node:path';
 
 const MEM_SAVE = 'mcp__engram__mem_save';
+const EDIT_TOOLS = ['Edit', 'MultiEdit', 'Write'];
 const TASK_ID = /^[A-Za-z]+\d+[A-Za-z0-9-]*$/;
 
 let input;
@@ -27,7 +30,6 @@ try {
   console.error(`task-close-check: cannot read the hook input: ${e.message}`);
   process.exit(0);
 }
-if (input.stop_hook_active === true) process.exit(0);
 
 // A Bash call that runs the memory fallback with the `save` subcommand (search and get are not saves).
 const isFallbackSave = (item) => item.name === 'Bash' && /memory-fallback\.mjs[\s\S]*\ssave(\s|$)/.test(String(item.input?.command));
@@ -45,6 +47,7 @@ const statusEdits = new Map();
 const lastEditAt = new Map();
 let lastSave = -1;
 const malformed = [];
+let transcriptError;
 try {
   let pos = 0;
   fs.readFileSync(input.transcript_path, 'utf8').split('\n').forEach((line, i) => {
@@ -57,7 +60,8 @@ try {
       if (item?.type !== 'tool_use') continue;
       pos++;
       const file = item.input?.file_path;
-      const written = typeof file === 'string' && file.split(/[\\/]/).pop() === 'STATUS.md' ? writtenText(item.name, item.input) : null;
+      // Only the edit tools write a STATUS.md: a Read of it is not an edit.
+      const written = typeof file === 'string' && EDIT_TOOLS.includes(item.name) && file.split(/[\\/]/).pop() === 'STATUS.md' ? writtenText(item.name, item.input) : null;
       if (written) {
         const key = path.resolve(input.cwd ?? '.', file);
         statusEdits.set(key, [...(statusEdits.get(key) ?? []), ...written]);
@@ -66,20 +70,16 @@ try {
     }
   });
 } catch (e) {
-  console.error(`task-close-check: cannot read the transcript: ${e.message}`);
-  process.exit(0);
+  transcriptError = e;
 }
-// A damaged line is reported but never blocks.
-if (malformed.length) console.error(`task-close-check: skipped ${malformed.length} malformed transcript line(s), first at line ${malformed.slice(0, 5).join(', ')}`);
-if (!statusEdits.size) process.exit(0);
 
 const cells = (l) => l.trim().replace(/^\|/, '').replace(/\|$/, '').split(/(?<!\\)\|/).map((c) => c.trim());
 const plain = (c) => c.replace(/[`*]/g, '').trim();
 
-// Column positions and data rows (cells) of the first table that has Task and State columns. A table is a header row
+// Column positions and data rows (cells) of the first table that has Task and State columns (and Updated, when asked). A table is a header row
 // plus a delimiter row of the same width (cells of ---, optional colons); outer pipes are optional; fenced code
 // blocks are skipped. The data rows run until the first line that is not a table row (blank or without a pipe).
-function findColumns(text) {
+function findColumns(text, needUpdated = false) {
   const lines = text.split(/\r?\n/);
   let fence = '';
   for (let i = 0; i + 1 < lines.length; i++) {
@@ -93,11 +93,11 @@ function findColumns(text) {
     const delim = cells(lines[i + 1]);
     if (head.length < 2 || delim.length !== head.length || !delim.every((c) => /^:?-{3,}:?$/.test(c))) continue;
     const names = head.map((c) => plain(c).toLowerCase());
-    const [task, state, validator] = ['task', 'state', 'validator'].map((n) => names.indexOf(n));
-    if (task >= 0 && state >= 0) {
+    const [task, state, validator, updated] = ['task', 'state', 'validator', 'updated'].map((n) => names.indexOf(n));
+    if (task >= 0 && state >= 0 && (!needUpdated || updated >= 0)) {
       const rows = [];
       for (let j = i + 2; j < lines.length && lines[j].trim() && lines[j].includes('|'); j++) rows.push(cells(lines[j]));
-      return { task, state, validator, rows };
+      return { task, state, validator, updated, rows };
     }
   }
   return null;
@@ -117,6 +117,77 @@ function wholeLines(text, piece) {
   const end = text.indexOf('\n', at + needle.length);
   return text.slice(start, end < 0 ? text.length : end);
 }
+
+// Close rows: a `done` row updated today in an item of this session gets its `close` ledger row, so a close is
+// recorded even when the board was edited through a script. The items are the `NNN - Name` folders of the items root and of
+// its items-resolved folder whose ledger has this session's row, plus the folder of every STATUS.md this session edited.
+// It never changes the exit code; each failure is one stderr line.
+const localDate = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+const realOrNull = (p) => { try { return fs.realpathSync(p); } catch { return null; } };
+
+async function recordCloses() {
+  const root = process.env.KAIZEN_ITEMS_ROOT;
+  if (!root) return;
+  try {
+    const { readLedger } = await import('../../tools/metrics/ledger.mjs');
+    const { recordInItem } = await import('../lib/item-ledger.mjs');
+    const rootReal = realOrNull(root);
+    if (!rootReal) return;
+    const inside = (real) => { const r = path.relative(rootReal, real); return !r.startsWith('..') && !path.isAbsolute(r); };
+    const today = localDate();
+    const sid = typeof input.session_id === 'string' ? input.session_id : '';
+    const editedDirs = new Set([...statusEdits.keys()].map((file) => realOrNull(path.dirname(file))).filter(Boolean));
+    for (const parent of [root, path.join(root, 'items-resolved')]) {
+      // A link at items-resolved must not carry the write out of the items root.
+      const parentReal = realOrNull(parent);
+      if (!parentReal) continue;
+      if (!inside(parentReal)) {
+        console.error(`task-close-check: skipped ${path.basename(parent)}: outside the items root`);
+        continue;
+      }
+      let entries = [];
+      try { entries = fs.readdirSync(parent, { withFileTypes: true }); } catch { /* unreadable: nothing to do */ }
+      for (const e of entries) {
+        if (!e.isDirectory() || !/^\d{3} - /.test(e.name)) continue;
+        const dir = path.join(parent, e.name);
+        try {
+          const real = realOrNull(dir);
+          if (!real) continue;
+          if (!inside(real)) {
+            console.error(`task-close-check: skipped ${e.name}: outside the items root`);
+            continue;
+          }
+          // The ledger is read once: its rows give the session check and the ids that already have a close.
+          const rows = readLedger(dir).rows;
+          if (!editedDirs.has(real) && !(sid && rows.some((x) => x.kind === 'session' && x.id === sid))) continue;
+          let text;
+          try { text = fs.readFileSync(path.join(dir, 'STATUS.md'), 'utf8'); } catch (err) { if (err.code === 'ENOENT') continue; throw err; }
+          const cols = findColumns(text, true);
+          if (!cols) continue;
+          const closed = new Set(rows.filter((x) => x.kind === 'close').map((x) => x.task));
+          const ids = new Set(cols.rows
+            .filter((c) => plain(c[cols.state] ?? '') === 'done' && plain(c[cols.updated] ?? '') === today)
+            .map((c) => taskId(c[cols.task] ?? '')).filter((id) => id && !closed.has(id)));
+          for (const id of ids) if (await recordInItem(dir, 'close', { task: id }, 'task')) console.error(`task-close-check: recorded close ${id} in ${e.name}`);
+        } catch (err) {
+          console.error(`task-close-check: close rows of ${e.name}: ${err.message.replace(/\s+/g, ' ')}`);
+        }
+      }
+    }
+  } catch (err) {
+    console.error(`task-close-check: close rows: ${err.message.replace(/\s+/g, ' ')}`);
+  }
+}
+await recordCloses();
+
+if (input.stop_hook_active === true) process.exit(0);
+if (transcriptError) {
+  console.error(`task-close-check: cannot read the transcript: ${transcriptError.message}`);
+  process.exit(0);
+}
+// A damaged line is reported but never blocks.
+if (malformed.length) console.error(`task-close-check: skipped ${malformed.length} malformed transcript line(s), first at line ${malformed.slice(0, 5).join(', ')}`);
+if (!statusEdits.size) process.exit(0);
 
 const gaps = [];
 const counted = [];

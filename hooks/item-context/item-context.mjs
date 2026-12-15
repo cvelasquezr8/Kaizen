@@ -146,26 +146,10 @@ function pruneState(dir, keep) {
 // Imported on demand so a broken tools folder is one stderr line here, not a dead hook.
 async function captureSession(item, sid) {
   try {
-    const { record, readLedger } = await import('../../tools/metrics/ledger.mjs');
-    const dir = path.join(root, item.dir);
-    // A link at metrics/ or at the ledger must not carry the write out of the item folder.
-    const realItem = fs.realpathSync(dir);
-    for (const p of [path.join(dir, 'metrics'), path.join(dir, 'metrics', 'ledger.jsonl')]) {
-      let real;
-      try {
-        real = fs.realpathSync(p);
-      } catch (err) {
-        if (err.code === 'ENOENT') continue;
-        throw err;
-      }
-      const r = path.relative(realItem, real);
-      if (r.startsWith('..') || path.isAbsolute(r)) throw new Error('ledger path outside the item folder');
-    }
-    // Checked without the lock: a session already recorded is the normal case and must never wait for a writer.
-    if (readLedger(dir).rows.some((x) => x.kind === 'session' && x.id === sid)) return;
-    record(dir, 'session', { id: sid });
+    const { recordInItem } = await import('../lib/item-ledger.mjs');
+    await recordInItem(path.join(root, item.dir), 'session', { id: sid }, 'id');
   } catch (err) {
-    if (!/^duplicate session:/.test(err.message)) warn(`session capture failed: ${err.message.replace(/\s+/g, ' ')}`);
+    warn(`session capture failed: ${err.message.replace(/\s+/g, ' ')}`);
   }
 }
 

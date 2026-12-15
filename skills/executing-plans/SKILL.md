@@ -85,7 +85,7 @@ Done means (CORE.md): the validator ran and its output matched `Expected:` (see 
 2. Merge duplicate findings. Send every serious one (it would reopen or block the task) in one batch to `finding-verifier`.
 3. Only CONFIRMED reopens the task. REFUTED goes in the Log with its reason. UNPROVEN does not block and goes to the Log as a follow-up.
 4. One correction batch by the worker fixes every CONFIRMED finding (one brief, same surfaces, nothing else). One recheck limited to those findings (`review-validator` fits). A second correction runs only when the same finding still fails; a new finding never earns one. Still open after that: the task stays `partial` with the finding named; ask the owner only for a real decision.
-5. Log `N reported, M unique, K confirmed`, the decisions and why. Record a `close` row at task close. Then mark the row `done`.
+5. Log `N reported, M unique, K confirmed`, the decisions and why. Record a `close` row at task close. The task-close-check hook records it when the row turns `done` with today's Updated date; record it by hand only for a task closed on an earlier day. Then mark the row `done`.
 
 Every task gets its own two audits, small tasks included. A whole-feature audit is extra, never a replacement.
 

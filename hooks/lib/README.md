@@ -7,6 +7,7 @@ Shared libraries of the guard hooks. Plain Node 20+, no dependencies. Guards imp
 | `shell-parse.mjs` | `parse(command, shell)`: splits a command line into simple commands and looks inside `bash -c`, `eval`, `$( )`, backticks, heredocs, `powershell -Command/-EncodedCommand`, `cmd /c` and `find -exec`. `isParam(arg, full, min)` matches an abbreviated PowerShell parameter. Each command has `unreadable: true` when it runs something the parser cannot read (`sudo`, `xargs`, `ssh`, a name built at run time, `env` with an option). `gitArgs(argv)`: `{ sub, rest, dirs, gitDir, workTree }` of a `git` command, skipping the global options and the separate value of `-C`, `-c`, `--namespace`, `--config-env`, `--attr-source`, `--git-dir` and `--work-tree`. |
 | `path-policy.mjs` | `normalizePath`, `isInside`, `sensitiveKind`: one path normalizer (separators, drive letters, MSYS, `~`, UNC, `..`, links and junctions) and the list of sensitive paths. |
 | `token-shapes.mjs` | `tokenClass(text)`: the class of the first token shape found (GitHub, `sk` key, AWS, Slack, private key header), or null; never the match itself. |
+| `item-ledger.mjs` | `await recordInItem(itemDir, kind, fields, key)`: appends one row to an item's `metrics/ledger.jsonl` through `tools/metrics/ledger.mjs` (imported on demand). Refuses a `metrics/` folder or ledger that is a link out of the item folder; returns `null` when a row of that kind with the same `key` field already exists. Used by `item-context` and `task-close-check`. |
 | `guard-report.mjs` | `node guard-report.mjs`: per guard the would-deny count, distinct sessions, hatch and allowlist uses and the last 10 would-deny lines. Exit 3 when there is no data. |
 
 ## Writing a guard
@@ -41,4 +42,4 @@ The guard home is the `kaizen/` folder the guard was installed into, found from 
 - `KAIZEN_GUARD_FORCE_FAIL=<guard name>`: makes that guard, and no other, fail at once, to prove a crash blocks the call. Any other value crashes nothing.
 
 ## Tests
-`node --test hooks/lib/guard-core.test.mjs`, `shell-parse.test.mjs`, `path-policy.test.mjs`, `guard-report.test.mjs`.
+`node --test hooks/lib/guard-core.test.mjs`, `shell-parse.test.mjs`, `path-policy.test.mjs`, `guard-report.test.mjs`, `item-ledger.test.mjs`.

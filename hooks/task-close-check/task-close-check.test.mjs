@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const script = fileURLToPath(new URL('./task-close-check.mjs', import.meta.url));
 const run = (input) => spawnSync(process.execPath, [script], { input: typeof input === 'string' ? input : JSON.stringify(input), encoding: 'utf8' });
@@ -300,4 +300,225 @@ test('an exempt done row still needs a mem_save after the edit', (t) => {
   assert.equal(lines.length, 2);
   assert.equal(lines[0], `${s.status}: no mcp__engram__mem_save call after the last STATUS.md edit`);
   assert.match(lines[1], /^Before stopping: /);
+});
+
+// The close row: an item of this session whose board has a `done` row updated today gets its `close` ledger row.
+const localDate = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+const today = localDate();
+const board = (...rows) => ['# Board', '', '| Task | State | Validator | Detail | Updated |', '| --- | --- | --- | --- | --- |', ...rows, ''].join('\n');
+const row = (id, state, updated) => `| ${id} Export | ${state} | \`npm test\` | | ${updated} |`;
+const ledgerFile = (dir) => path.join(dir, 'metrics', 'ledger.jsonl');
+const ledgerOf = (dir) => (fs.existsSync(ledgerFile(dir)) ? fs.readFileSync(ledgerFile(dir), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
+const closes = (dir) => ledgerOf(dir).filter((x) => x.kind === 'close');
+const lines = (r) => r.stderr.split(/\r?\n/).filter(Boolean);
+
+// A fresh items root with a transcript; item(name, { rows, sessions }) adds an item folder with its board and session rows.
+function closeWorld(t) {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-close-row-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const root = path.join(base, 'items');
+  fs.mkdirSync(path.join(root, 'items-resolved'), { recursive: true });
+  const transcript = path.join(base, 'transcript.jsonl');
+  const world = {
+    base,
+    root,
+    item(name, { rows = [], sessions = [], parent = root } = {}) {
+      const dir = path.join(parent, name);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'STATUS.md'), board(...rows));
+      if (sessions.length) {
+        fs.mkdirSync(path.join(dir, 'metrics'));
+        fs.writeFileSync(ledgerFile(dir), sessions.map((id) => JSON.stringify({ kind: 'session', time: new Date().toISOString(), id })).join('\n') + '\n');
+      }
+      return dir;
+    },
+    // calls: tool calls of the transcript, e.g. [toolUse('Edit', ...)].
+    input(calls = [], extra = {}) {
+      fs.writeFileSync(transcript, [JSON.stringify({ type: 'user', message: { role: 'user', content: 'hi' } }), ...calls].join('\n') + '\n');
+      return { hook_event_name: 'Stop', session_id: 'sess-1', transcript_path: transcript, cwd: base, stop_hook_active: false, ...extra };
+    },
+  };
+  return world;
+}
+const runIn = (input, root) => {
+  const env = { ...process.env };
+  delete env.KAIZEN_ITEMS_ROOT;
+  if (root) env.KAIZEN_ITEMS_ROOT = root;
+  return spawnSync(process.execPath, [script], { input: JSON.stringify(input), encoding: 'utf8', env });
+};
+const recorded = (id, name) => `task-close-check: recorded close ${id} in ${name}`;
+
+test('CC.a a session item with a done row updated today and no close gets one close row', (t) => {
+  const w = closeWorld(t);
+  const dir = w.item('001 - Alpha', { rows: [row('T1', 'done', today), row('T2', 'pending', today)], sessions: ['sess-1'] });
+  const resolved = w.item('002 - Beta', { rows: [row('T9', 'done', today)], sessions: ['sess-1'], parent: path.join(w.root, 'items-resolved') });
+  const r = runIn(w.input(), w.root);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(lines(r).sort(), [recorded('T1', '001 - Alpha'), recorded('T9', '002 - Beta')]);
+  assert.deepEqual(closes(dir).map((x) => x.task), ['T1']);
+  assert.deepEqual(closes(resolved).map((x) => x.task), ['T9']);
+  assert.equal(closes(dir)[0].backfilled, undefined);
+});
+
+test('CC.b a close already there -> nothing', (t) => {
+  const w = closeWorld(t);
+  const dir = w.item('001 - Alpha', { rows: [row('T1', 'done', today)], sessions: ['sess-1'] });
+  fs.appendFileSync(ledgerFile(dir), JSON.stringify({ kind: 'close', time: new Date().toISOString(), task: 'T1', backfilled: 'yes' }) + '\n');
+  const before = fs.readFileSync(ledgerFile(dir), 'utf8');
+  silent(runIn(w.input(), w.root));
+  assert.equal(fs.readFileSync(ledgerFile(dir), 'utf8'), before);
+});
+
+test('CC.c a done row with an older Updated -> nothing', (t) => {
+  const w = closeWorld(t);
+  const dir = w.item('001 - Alpha', { rows: [row('T1', 'done', '2000-01-01')], sessions: ['sess-1'] });
+  silent(runIn(w.input(), w.root));
+  assert.deepEqual(closes(dir), []);
+});
+
+test('CC.d a today row that is not done -> nothing', (t) => {
+  const w = closeWorld(t);
+  const dir = w.item('001 - Alpha', { rows: [row('T1', 'pending', today), row('T2', 'in progress (partial)', today), row('T3', 'blocked', today), row('T4', 'dropped', today)], sessions: ['sess-1'] });
+  silent(runIn(w.input(), w.root));
+  assert.deepEqual(closes(dir), []);
+});
+
+test('CC.e an item without this session\'s row and whose STATUS.md was not edited -> nothing', (t) => {
+  const w = closeWorld(t);
+  const other = w.item('001 - Alpha', { rows: [row('T1', 'done', today)], sessions: ['sess-other'] });
+  const none = w.item('002 - Beta', { rows: [row('T1', 'done', today)] });
+  silent(runIn(w.input(), w.root));
+  assert.deepEqual(closes(other), []);
+  assert.deepEqual(closes(none), []);
+});
+
+test('CC.f a STATUS.md edited with Edit in an item without the session row -> handled', (t) => {
+  const w = closeWorld(t);
+  const dir = w.item('001 - Alpha', { rows: [row('T1', 'done', today)] });
+  fs.mkdirSync(path.join(dir, 'audits'));
+  for (const f of ['T1-validator.md', 'T1-codex.md']) fs.writeFileSync(path.join(dir, 'audits', f), 'ok');
+  // A board outside the item folders is edited too: it never gets a ledger.
+  const stray = path.join(w.root, 'notes');
+  fs.mkdirSync(stray);
+  const strayRow = '| T1 Export | done | audit: n/a | | ' + today + ' |';
+  fs.writeFileSync(path.join(stray, 'STATUS.md'), board(strayRow));
+  const edit = (file, text) => toolUse('Edit', { file_path: file, old_string: 'x', new_string: text });
+  const save = toolUse('mcp__engram__mem_save', { title: 'x' });
+  const r = runIn(w.input([edit(path.join(dir, 'STATUS.md'), row('T1', 'done', today)), edit(path.join(stray, 'STATUS.md'), strayRow), save]), w.root);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(lines(r), [recorded('T1', '001 - Alpha')]);
+  assert.deepEqual(closes(dir).map((x) => x.task), ['T1']);
+  assert.deepEqual(ledgerOf(stray), []);
+});
+
+test('CC.g KAIZEN_ITEMS_ROOT unset -> no write, exit code as before', (t) => {
+  const w = closeWorld(t);
+  const dir = w.item('001 - Alpha', { rows: [row('T1', 'done', today)], sessions: ['sess-1'] });
+  const before = fs.readFileSync(ledgerFile(dir), 'utf8');
+  silent(runIn(w.input(), undefined));
+  assert.equal(fs.readFileSync(ledgerFile(dir), 'utf8'), before);
+});
+
+test('CC.h a ledger that is a link out of the item -> no write, one stderr line', (t) => {
+  const w = closeWorld(t);
+  const dir = w.item('001 - Alpha', { rows: [row('T1', 'done', today)] });
+  const outside = path.join(w.base, 'elsewhere');
+  fs.mkdirSync(outside);
+  fs.writeFileSync(path.join(outside, 'ledger.jsonl'), JSON.stringify({ kind: 'session', time: new Date().toISOString(), id: 'sess-1' }) + '\n');
+  fs.symlinkSync(outside, path.join(dir, 'metrics'), 'junction');
+  const before = fs.readFileSync(path.join(outside, 'ledger.jsonl'), 'utf8');
+  const r = runIn(w.input(), w.root);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(lines(r).length, 1, r.stderr);
+  assert.match(lines(r)[0], /^task-close-check: .*outside the item folder/);
+  assert.equal(fs.readFileSync(path.join(outside, 'ledger.jsonl'), 'utf8'), before);
+  assert.deepEqual(fs.readdirSync(outside), ['ledger.jsonl']);
+});
+
+test('CC.i the step never turns exit 0 into exit 2, and existing gap messages are unchanged', (t) => {
+  const w = closeWorld(t);
+  const dir = w.item('001 - Alpha', { rows: [row('T1', 'done', today)], sessions: ['sess-1'] });
+  const edit = toolUse('Edit', { file_path: path.join(dir, 'STATUS.md'), old_string: 'x', new_string: row('T1', 'done', today) });
+  // Same edit, no reports and no save: the gap lines are what the hook prints without the step.
+  const input = w.input([edit]);
+  const base = runIn(input, undefined);
+  assert.equal(base.status, 2);
+  const r = runIn(input, w.root);
+  assert.equal(r.status, 2);
+  assert.equal(r.stderr, `${recorded('T1', '001 - Alpha')}\n${base.stderr}`);
+  // A clean session stays exit 0 although the step wrote a row.
+  const clean = closeWorld(t);
+  clean.item('001 - Alpha', { rows: [row('T1', 'done', today)], sessions: ['sess-1'] });
+  assert.equal(runIn(clean.input(), clean.root).status, 0);
+});
+
+test('CC.j stop_hook_active true still writes and exits 0', (t) => {
+  const w = closeWorld(t);
+  const dir = w.item('001 - Alpha', { rows: [row('T1', 'done', today)], sessions: ['sess-1'] });
+  const edit = toolUse('Edit', { file_path: path.join(dir, 'STATUS.md'), old_string: 'x', new_string: row('T1', 'done', today) });
+  const r = runIn(w.input([edit], { stop_hook_active: true }), w.root);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(lines(r), [recorded('T1', '001 - Alpha')]);
+  assert.deepEqual(closes(dir).map((x) => x.task), ['T1']);
+});
+
+test('CC.k a second Stop writes nothing new', (t) => {
+  const w = closeWorld(t);
+  const dir = w.item('001 - Alpha', { rows: [row('T1', 'done', today)], sessions: ['sess-1'] });
+  assert.equal(runIn(w.input(), w.root).status, 0);
+  silent(runIn(w.input(), w.root));
+  assert.equal(closes(dir).length, 1);
+});
+
+test('CC.l a Read of STATUS.md alone writes nothing and does not move the memory-save check', (t) => {
+  const w = closeWorld(t);
+  const viewed = w.item('001 - Alpha', { rows: [row('T1', 'done', today)] });
+  const read = (dir) => toolUse('Read', { file_path: path.join(dir, 'STATUS.md') });
+  silent(runIn(w.input([read(viewed)]), w.root));
+  assert.deepEqual(closes(viewed), []);
+  // A Read after the edit and the save must not make the save look older than the last edit.
+  const dir = w.item('002 - Beta', { rows: [row('T2', 'done', today)], sessions: ['sess-1'] });
+  fs.mkdirSync(path.join(dir, 'audits'));
+  for (const f of ['T2-validator.md', 'T2-codex.md']) fs.writeFileSync(path.join(dir, 'audits', f), 'ok');
+  const edit = toolUse('Edit', { file_path: path.join(dir, 'STATUS.md'), old_string: 'x', new_string: row('T2', 'done', today) });
+  const r = runIn(w.input([edit, toolUse('mcp__engram__mem_save', { title: 'x' }), read(dir)]), w.root);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(lines(r), [recorded('T2', '002 - Beta')]);
+});
+
+test('CC.m an items-resolved junction pointing outside the root writes nothing and prints one line', (t) => {
+  const w = closeWorld(t);
+  const outside = path.join(w.base, 'elsewhere');
+  const dir = w.item('003 - Gamma', { rows: [row('T1', 'done', today)], sessions: ['sess-1'], parent: outside });
+  fs.rmSync(path.join(w.root, 'items-resolved'), { recursive: true });
+  fs.symlinkSync(outside, path.join(w.root, 'items-resolved'), 'junction');
+  const before = fs.readFileSync(ledgerFile(dir), 'utf8');
+  const r = runIn(w.input(), w.root);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(lines(r).length, 1, r.stderr);
+  assert.match(lines(r)[0], /^task-close-check: .*outside the items root/);
+  assert.equal(fs.readFileSync(ledgerFile(dir), 'utf8'), before);
+});
+
+test('CC.n with every close present, each item ledger is read once', (t) => {
+  const w = closeWorld(t);
+  const count = path.join(w.base, 'reads.txt');
+  const preload = path.join(w.base, 'count-reads.mjs');
+  // Counts the reads of ledger.jsonl made through fs.readFileSync and reports the number when the hook exits.
+  fs.writeFileSync(preload, [
+    "import fs from 'node:fs';",
+    'const read = fs.readFileSync;',
+    'let n = 0;',
+    "fs.readFileSync = (p, ...rest) => { if (String(p).endsWith('ledger.jsonl')) n++; return read(p, ...rest); };",
+    "process.on('exit', () => fs.writeFileSync(process.env.READS_FILE, String(n)));",
+  ].join('\n'));
+  for (const name of ['001 - Alpha', '002 - Beta', '003 - Gamma']) {
+    const ids = ['T1', 'T2', 'T3', 'T4'];
+    const dir = w.item(name, { rows: ids.map((id) => row(id, 'done', today)), sessions: ['sess-1'] });
+    fs.appendFileSync(ledgerFile(dir), ids.map((task) => JSON.stringify({ kind: 'close', time: new Date().toISOString(), task })).join('\n') + '\n');
+  }
+  const r = spawnSync(process.execPath, ['--import', pathToFileURL(preload).href, script], { input: JSON.stringify(w.input()), encoding: 'utf8', env: { ...process.env, KAIZEN_ITEMS_ROOT: w.root, READS_FILE: count } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stderr, '');
+  assert.equal(fs.readFileSync(count, 'utf8'), '3');
 });
