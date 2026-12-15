@@ -37,7 +37,7 @@ Agent `finding-verifier`, read-only, starts from "each finding is false". It get
 2. Send the serious findings (would reopen or block the task) in one batch.
 3. Verdicts: CONFIRMED (reproduced with a command and its output, or traced to `file:line`; only this reopens), REFUTED (listed with its reason), UNPROVEN (does not block; logged as a follow-up).
 4. An auditor FAIL is input, not a verdict: it becomes findings.
-5. Log the count: `N reported, M unique, K confirmed`.
+5. Log the count: `N reported, M unique, K confirmed`. N counts every finding the auditors listed, advisories and minors included.
 6. If the auditors disagree with the plan or specs, the orchestrator rules and logs why.
 
 ## Corrections and recheck
