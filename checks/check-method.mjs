@@ -60,7 +60,7 @@ const PHRASES = {
   'method/safety.md': ['local work-unit commits', 'Push only on the owner\'s order', 'history bundle'],
   'method/discovery.md': ['is a spec, not a claim', 'published in skills/discovery', 'report research in chat only', 'The flag only goes up', 'Normal removes nothing from Done means', 'Environment questions:', 'Never raise a timeout without first finding the correct behavior', 'A counterexample is a contradiction', 'VERIFIED (Development, 2026-12-15)'],
   'method/lanes.md': ['moved to Change lane', 'Create no new Item artifacts', 'Reports research in chat only', 'Sets the risk flag'],
-  'method/improve-loop.md': ['method lessons only', 'Principle now, mechanism later', 'Retiring needs evidence and the owner\'s OK', 'never retired for finding nothing', 'it never retires on its own'],
+  'method/improve-loop.md': ['method lessons only', 'Principle now, mechanism later', 'Retiring needs evidence and the owner\'s OK', 'never retired for finding nothing', 'it never retires on its own', 'A lesson with no cited transcript moment is speculation', 'KEEP_BASE', 'helped, hurt, no-effect or confounded', 'Default confounded', 'At most one lesson per loop round', 'cue, lesson (Change), evidence (Probe result), confidence', 'never into CORE.md', 'a frozen case where the rule must not fire', 'accept, narrow, refine, keep_old or postpone', 'UNKNOWN, never zero'],
 };
 const NO_LINE2 = (f) => f.startsWith('evidence/');
 const MAX = (f) => (f.startsWith('templates/') ? 3072 : 8192);

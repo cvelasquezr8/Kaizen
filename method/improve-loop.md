@@ -46,16 +46,22 @@ Test each proposal before it is kept.
 
 ## Compose
 The orchestrator reads the probe results and decides.
-- Adopt only changes the probe shows help. Combine compatible ones, drop the rest.
-- Check the adopted set does not contradict an earlier lesson or a rule in CORE.md.
+- KEEP_BASE (adopt nothing, keep the harness as it was) is a valid result, not a failure.
+- Adopt at most one change per round: one the probe shows helps, with control outcome accept. A second helpful one waits for a later round.
+- Check the adopted change does not contradict an earlier lesson or a rule in CORE.md.
 - Write why each change was adopted or dropped. The owner is told only what changed.
 
 ## Library
-`lessons/` in Kaizen keeps method lessons only, one file per lesson, mirrored to memory (`method/brain.md`). Business lessons about a project go to that project's brain, not here. Entry format:
+`lessons/` in Kaizen keeps method lessons only, one file per lesson, mirrored to memory (`method/brain.md`). Method vs domain: a method lesson climbs the ladder below (skill, script, hook), never into CORE.md; a domain lesson about a project goes to that project's brain, not here. At most one lesson per loop round is adopted; dropped and deferred ideas get entries too. Core fields: cue, lesson (Change), evidence (Probe result), confidence. Entry format:
 - Date.
+- Cue: the transcript moment that shows the failure (session, turn or quoted line). A lesson with no cited transcript moment is speculation: log it, do not adopt it. A retirement cites its review data instead (see Retire).
 - Signal (which of the three, with a pointer to the task).
 - Change (what was edited, and where).
 - Probe result: before and after evidence (validator results, findings, fixes needed), same task and model. Score numbers stay in the score file, never in a lesson or in memory.
+- Control: a frozen case where the rule must not fire, rerun after the change. Outcome: accept, narrow, refine, keep_old or postpone. Only accept (the rule did not fire) allows adopted; keep_old means dropped; narrow, refine and postpone mean deferred.
+- Label: helped, hurt, no-effect or confounded. Default confounded until the probe isolates one cause.
+- Confidence: high, medium or low, and why.
+- Cost: measured tokens, time and owner questions; a cost not measured is UNKNOWN, never zero.
 - Decision: adopted, dropped or deferred.
 - Why: so nobody retries the same idea in two months without the evidence.
 

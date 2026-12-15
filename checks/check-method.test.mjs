@@ -81,3 +81,8 @@ test('a pointer that names a folder inside changelog/ fails', () => {
   const r = run(root((d) => { fs.mkdirSync(`${d}/changelog/sub`); editChangelog(d, (t) => t.replace(POINTER, (l) => l.replace(/\.$/, ', `changelog/sub`.'))); }));
   failsOnly(r, `FAIL CHANGELOG.md | ${NAME} | not an archive file: changelog/sub`);
 });
+
+test('an improve-loop without the unmeasured-cost phrase fails the decision phrases check', () => {
+  const r = run(root((d) => { const f = `${d}/method/improve-loop.md`; fs.writeFileSync(f, fs.readFileSync(f, 'utf8').replace('UNKNOWN, never zero', 'unknown')); }));
+  failsOnly(r, 'FAIL method/improve-loop.md | decision phrases present | UNKNOWN, never zero');
+});
