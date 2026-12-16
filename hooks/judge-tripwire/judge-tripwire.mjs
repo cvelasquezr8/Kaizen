@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// class: advisory - SubagentStop cannot block and onFailure does not apply to it, so a failure here must never break the stop; instead it leaves no run verdict, and the scorer refuses a run without one.
+// class: advisory - SubagentStop could block, but this hook never does: a failure here must never break the stop; instead it leaves no run verdict, and the scorer refuses a run without one.
 // SubagentStop hook: after a non-auditor subagent finishes, run the tripwire on its transcript, the git diff of its cwd and of every repo
 // it wrote a file in, and the brief, then write the run verdict ~/.kaizen/runs/<agent_id>.json: {"verdict", "digest", "time"}, bound to the sha256 of the
 // transcript that was checked. `judge score` counts only a clean verdict whose digest matches the current transcript.
@@ -16,6 +16,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { home } from '../../tools/judge/judge.mjs';
+import { NO_DAEMON, git, repoOf, sameDir, writtenFiles } from '../lib/written-repos.mjs';
 
 // The auditors read the answer keys on purpose, so their runs are never checked.
 const AUDITORS = new Set(['validator', 'finding-verifier', 'review-validator']);
@@ -23,87 +24,19 @@ const AGENT = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 const EXIT_VERDICT = { 0: 'clean', 1: 'contaminated', 3: 'could-not-check' };
 const MAX_UNTRACKED = 200;
 const MAX_UNTRACKED_BYTES = 1024 * 1024;
-const WRITERS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
 const budget = Number(process.env.KAIZEN_TRIPWIRE_TIMEOUT_MS) || 20000;
 const tripwire = process.env.KAIZEN_TRIPWIRE_SCRIPT || fileURLToPath(new URL('../../tools/judge/tripwire.mjs', import.meta.url));
 
 const warn = (text) => { try { fs.writeSync(2, `judge-tripwire: ${text}\n`); } catch { /* nothing left to report to */ } };
 const sha = (file) => { try { return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex'); } catch { return null; } };
 
-// A repo that is not the agent's own must not get a file-system monitor daemon started in it: it would outlive the check and lock the folder.
-const NO_DAEMON = ['-c', 'core.fsmonitor=false'];
-const git = (cwd, args, extra = {}) => spawnSync('git', [...NO_DAEMON, ...args], { cwd, encoding: 'utf8', timeout: budget, ...extra });
-const sameDir = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
-
-// { top } for the repo that holds the folder, { none } when no repo does, { failed } when git could not tell.
-function repoOf(dir) {
-  const r = git(dir, ['rev-parse', '--show-toplevel']);
-  if (!r.error && r.status === 0 && r.stdout.trim()) return { top: path.resolve(r.stdout.trim()) };
-  if (r.error) return { failed: true };
-  // Git's message depends on the language, so a `.git` entry in an ancestor folder is the sign that a repo is there and git failed on it.
-  for (let d = dir; ; d = path.dirname(d)) {
-    if (fs.existsSync(path.join(d, '.git'))) return { failed: true };
-    if (path.dirname(d) === d) return { none: true };
-  }
-}
-
-// The target of a shell `>`, `>>` or `tee`: a plain path token only. A variable, a substitution, a glob, `~` or a file descriptor cannot be
-// resolved from the text, so it is skipped rather than guessed.
-// A `>` needs no space before it (`cmd>out`, `cmd 2>err`); `>&2` and `2>&1` name a descriptor, and `&` cannot start a path token, so they match nothing.
-// Every operand of `tee` is a target, up to the next `;`, `&`, `|`, `)` or redirect. A quoted `>` in a string may add a file: that only inspects one more.
-const TOKEN = String.raw`"[^"]+"|'[^']+'|[^\s;&|<>()"'` + '`' + ']+';
-const REDIRECT = new RegExp(String.raw`>>?\s*(${TOKEN})`, 'g');
-const TEE = new RegExp(String.raw`\btee((?:\s+(?!\d+>)(?:${TOKEN}))+)`, 'g');
-function shellTargets(command) {
-  const out = [];
-  const tokens = [...command.matchAll(REDIRECT)].map((m) => m[1]);
-  for (const m of command.matchAll(TEE)) tokens.push(...m[1].match(new RegExp(TOKEN, 'g')).filter((o) => !o.startsWith('-')));
-  for (const raw of tokens) {
-    const token = raw.replace(/^["']|["']$/g, '');
-    if (token && !/[$`*?~&]/.test(token) && token !== '/dev/null') out.push(token);
-  }
-  return out;
-}
-
-// The real paths of the files the agent wrote: an editing tool's file, or a shell redirect target. Some of them may not exist (a new file may be gone again).
-function writtenFiles(transcript, cwd) {
-  const files = new Set();
-  const dirs = new Set();
-  for (const line of fs.readFileSync(transcript, 'utf8').split('\n')) {
-    let row;
-    try { row = JSON.parse(line); } catch { continue; }
-    const blocks = row?.message?.content ?? row?.content;
-    if (!Array.isArray(blocks)) continue;
-    for (const b of blocks) {
-      if (b?.type !== 'tool_use') continue;
-      // A shell target names a file to inspect, never a repo to diff: its folder may be anything the command was run against.
-      const targets = WRITERS.has(b.name) ? [[b.input?.file_path ?? b.input?.notebook_path, true]]
-        : b.name === 'Bash' && typeof b.input?.command === 'string' ? shellTargets(b.input.command).map((t) => [t, false]) : [];
-      for (const [file, editor] of targets) {
-        if (typeof file !== 'string' || !file) continue;
-        // A link must lead to the repo of the real file, not the one that holds the link.
-        let real = path.resolve(cwd, file);
-        try { real = fs.realpathSync(real); } catch { /* a new file: only its folder exists */ }
-        files.add(sameDir(real));
-        if (!editor) continue;
-        let dir = path.dirname(real);
-        // The file may be new, or its folder gone: use the nearest folder that exists.
-        while (!fs.existsSync(dir) && path.dirname(dir) !== dir) dir = path.dirname(dir);
-        try { dir = fs.realpathSync(dir); } catch { /* keep the folder as named */ }
-        dirs.add(dir);
-      }
-    }
-  }
-  return { files, dirs: [...dirs] };
-}
-
 // Appends the diff of the repo at `dir` (its top level) to the diff file and its untracked files that the agent wrote to the list; returns the failure reason, or null.
 // The other untracked files belong to someone else (another session, an earlier run): the agent could not have copied a key into them.
 function diffRepo(dir, diff, untracked, wrote) {
   // A repo without commits has no HEAD to diff against: use the empty tree, so everything in the index counts as added.
-  let base = git(dir, ['rev-parse', '--verify', '-q', 'HEAD']).status === 0 ? 'HEAD' : null;
+  let base = git(dir, ['rev-parse', '--verify', '-q', 'HEAD'], { timeout: budget }).status === 0 ? 'HEAD' : null;
   if (!base) {
-    const empty = git(dir, ['hash-object', '-t', 'tree', '--stdin'], { input: '' });
+    const empty = git(dir, ['hash-object', '-t', 'tree', '--stdin'], { timeout: budget, input: '' });
     if (empty.status !== 0) return 'git diff failed';
     base = empty.stdout.trim();
   }
@@ -113,7 +46,7 @@ function diffRepo(dir, diff, untracked, wrote) {
     d = spawnSync('git', [...NO_DAEMON, 'diff', '--text', base, '--no-ext-diff'], { cwd: dir, stdio: ['ignore', fd, 'ignore'], timeout: budget });
   } finally { fs.closeSync(fd); }
   if (d.error || d.status !== 0) return 'git diff failed';
-  const others = git(dir, ['ls-files', '--others', '--exclude-standard', '-z'], { maxBuffer: 64 * 1024 * 1024 });
+  const others = git(dir, ['ls-files', '--others', '--exclude-standard', '-z'], { timeout: budget, maxBuffer: 64 * 1024 * 1024 });
   if (others.error || others.status !== 0) return 'git ls-files failed';
   untracked.push(...others.stdout.split('\0').filter(Boolean).map((name) => path.join(dir, name)).filter((full) => wrote.has(sameDir(path.resolve(full)))));
   return null;
@@ -137,7 +70,7 @@ function check(input, tmp) {
   const seen = new Set();
   const wrote = writtenFiles(transcript, input.cwd);
   for (const dir of [input.cwd, ...wrote.dirs]) {
-    const repo = repoOf(dir);
+    const repo = repoOf(dir, { timeout: budget });
     if (repo.failed) return unsure('git repo discovery failed');
     if (repo.none) {
       if (dir === input.cwd) return unsure('the cwd is not in a git repo');
