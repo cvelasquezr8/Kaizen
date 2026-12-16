@@ -103,9 +103,10 @@ function transcriptFiles(projectsDir) {
   return files;
 }
 
-// Reads every transcript touched since `since` (Date, ms or date string; default 7 days) and returns { files, events, malformed }.
-export async function scan({ projectsDir = path.join(os.homedir(), '.claude', 'projects'), since } = {}) {
-  const sinceMs = since === undefined ? Date.now() - 7 * 864e5 : new Date(since).getTime();
+// Reads every transcript touched since `since` (Date, ms or date string; default: the 7 days before `now`, which
+// defaults to the current time and is injectable so a test gets the same window on any day) and returns { files, events, malformed }.
+export async function scan({ projectsDir = path.join(os.homedir(), '.claude', 'projects'), since, now = Date.now() } = {}) {
+  const sinceMs = since === undefined ? new Date(now).getTime() - 7 * 864e5 : new Date(since).getTime();
   const events = [];
   let files = 0;
   let malformed = 0;

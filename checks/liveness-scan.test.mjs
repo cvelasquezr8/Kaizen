@@ -29,7 +29,9 @@ function fixture(lines, { sub = false, name = `${SID}.jsonl` } = {}) {
   fs.writeFileSync(path.join(dir, name), lines.join('\n') + '\n');
   return projects;
 }
-const run = async (lines, opts) => (await scan({ projectsDir: fixture(lines, opts) }));
+// The fixtures sit at fixed dates, so the window is explicit: the default rolling window would drift out of range.
+const SINCE = '2026-12-01';
+const run = async (lines, opts) => (await scan({ projectsDir: fixture(lines, opts), since: SINCE }));
 const ofType = (r, type) => r.events.filter((e) => e.type === type);
 
 test('an executed call is one tool_use event with outcome executed', async () => {
@@ -153,6 +155,13 @@ test('a transcript whose mtime is before --since is not read', async () => {
   fs.utimesSync(path.join(projectsDir, 'proj', `${SID}.jsonl`), old, old);
   const r = await scan({ projectsDir, since: '2026-12-01' });
   assert.deepEqual(r, { files: 0, events: [], malformed: 0 });
+});
+
+test('the default window is the 7 days before the injected now', async () => {
+  const projectsDir = fixture([bash('t1', 'ls', 1), result('t1', 'ok', 2)]); // events at 2026-12-10T10:00Z
+  const day = (d) => Date.parse(`2026-12-${d}T10:00:00Z`);
+  assert.equal((await scan({ projectsDir, now: day(17) })).events.length, 1); // window starts 12-10T10:00:00Z, before the events
+  assert.equal((await scan({ projectsDir, now: day(18) })).events.length, 0); // window starts 12-11T10:00:00Z, after them
 });
 
 test('CLI prints the summary line, or the JSON with --json, and exits 0', () => {
