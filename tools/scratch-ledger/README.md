@@ -1,0 +1,22 @@
+# scratch-ledger
+A session records the temp folders, scratch worktrees and background processes it creates; a sweep later removes only what belongs to a dead session. Without it, leftovers (and the git fsmonitor daemons that hold them) pile up when a session dies without cleaning. No dependencies; Node 20+.
+
+```
+node tools/scratch-ledger/scratch-ledger.mjs add (--dir <path> | --worktree <path> | --pid <pid>) [--owner <pid>] [--root <dir>]
+node tools/scratch-ledger/scratch-ledger.mjs sweep [--apply] [--unrecorded-daemons] [--root <dir>]
+```
+- `add` writes one line to `<guard home>/state/scratch-ledger.jsonl` (the guard home is `KAIZEN_GUARD_HOME`, else the install folder, else `~/.claude/kaizen`; sessions of one install share one ledger). The owner is the nearest ancestor of the caller named `claude`, recorded with its PID and start time; `--owner <pid>` names another running process. With no owner the add is refused (exit 2). `--dir` and `--worktree` take an existing folder, `--worktree` a linked git worktree; `--pid` a running process (its name and start time are recorded).
+- A folder or worktree is recorded and removed only when it is strictly inside the sweep root (default the OS temp folder). The root itself, a sibling whose name starts with the root name, a file, a missing path and anything outside are refused (exit 2). Item worktrees live outside the temp folder, so they cannot be recorded.
+- An owner is alive only while a process with the same PID and the same start time is running. A reused PID (another start time) is a dead owner.
+- The sweep is a dry run unless `--apply` is given. A dry run prints one `would ...` line per action, `skip <what>: <reason>` lines, `busy pipe ...` lines, or `nothing to sweep`, and writes nothing.
+- With `--apply`, for entries of a dead owner: a folder is removed with `rmSync` (a junction inside it is removed, never followed) and a recorded process is killed. A worktree is removed with `git worktree remove` without `--force`, so git refuses one with changes. An entry whose target is already gone is dropped. A folder that equals, contains or sits inside a live owner's entry is kept (`skip <path>: live`), and so is a process that a live owner also records with the same PID and start time.
+- A process is killed by identity: on Windows one handle checks the start time (to the microsecond) and ends the process, so a reused PID cannot be hit; `denied` or `start-mismatch` keeps the entry and exits 1. macOS re-reads the table and then sends SIGKILL; the gap between the two stays.
+- A git fsmonitor daemon is found through its named pipe and killed only when its repo is inside a folder being removed, or, with `--unrecorded-daemons`, inside the root and older than the oldest live session. Without the flag an unrecorded daemon is only listed (`skip daemon <pid> <gitdir>: unrecorded`). A live session is a `claude` process that is not an Electron helper nor the parent of one; with none found the flag kills nothing. The age rule is a heuristic (a live session could reuse an old temp repo), so it is off by default; a killed daemon restarts on the next git command. A busy pipe gives no PID: it is reported and never acted on. Windows only: macOS fsmonitor uses a socket file, so no daemon is mapped there.
+- A malformed ledger line, or a line for a folder outside the root, is kept and reported (`skip ...`); an apply then exits 1.
+- Locking: `add` and `--apply` take `scratch-ledger.lock` (create-exclusive, holding the writer's PID and start time) and wait about 10 s. A waiter takes a lock over only when its writer is no longer alive with that start time, never by age; a live holder makes the call fail (exit 1, nothing written, nothing removed). An apply holds the lock from reading the ledger to rewriting it, so no entry can be recorded between its plan and its actions. A dry run takes no lock.
+- Exit: `0` done (a dry run always, an apply when every action succeeded), `1` an action failed or was refused, a busy lock or an unreadable process table, `2` usage error or a refused add.
+- Command lines are tested for `--type=` inside PowerShell only; no command line is printed or saved.
+
+The module exports `run(argv, deps)`, `planSweep(entries, table, pipes, root, options)`, `nearestClaudeAncestor(table, pid)` and `killProcesses(list)` (the tests use them with fake tables).
+
+Test: `node --test tools/scratch-ledger/*.test.mjs` (starts real processes and one real fsmonitor daemon, each in its own temp folder, and stops them).

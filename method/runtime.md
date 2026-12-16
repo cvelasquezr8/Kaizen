@@ -36,6 +36,11 @@ Write one when the owner announces a session change, or when the context reaches
 - Give the owner the exact prompt to paste in the new session, for example: `Resume <item>: read <handoff file> and the feature document, then continue with <task>.`
 - Only the orchestrator chat writes handoffs, not workers.
 
+## Scratch ledger
+- Record every temp folder, scratch worktree or background process that may outlive the session with `node tools/scratch-ledger/scratch-ledger.mjs add`.
+- Run `node tools/scratch-ledger/scratch-ledger.mjs sweep` (a dry run) before `--apply`; the sweep never touches what a live session recorded.
+- An item worktree lives outside the temp folder, so it can never be recorded or swept.
+
 ## Windows and macOS
 - Git Bash on Windows rewrites arguments that look like Unix paths. Set `MSYS_NO_PATHCONV=1` before commands that take Windows-style flags (for example `/c`).
 - Paths: use forward slashes or `~`. `/tmp` in Git Bash is not the Windows temp folder.
