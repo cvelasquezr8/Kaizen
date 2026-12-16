@@ -28,9 +28,9 @@ Every task closes with two reports. Neither auditor authored the work.
    - Exit 3 (`FALLBACK claude-validator`, Codex missing or both accounts out of quota): run the second audit as the `validator` agent in a fresh context with `tools/codex-audit/auditor-prompt.md` plus the same brief; its report names it as the fallback auditor and the reason.
 - Both auditors get one packet per task and round (`tools/audit-packet`): `node "$KAIZEN_ROOT/tools/audit-packet/audit-packet.mjs" --repo <repo> --base <baseline> --spec <feature document> --sections <ids> --run "<validator>" [--policy <file>]... --out <file>`, kept outside the worktree. It holds the quoted specs, each validator's output with its exit code, the changed files and the diff (untracked files included, no secrets). Over its size cap, narrow `--sections` or split the task.
 - Policy: the packet quotes the repo's `.kaizen/overrides.md` or each `--policy <file>` (for rules kept outside the repo); a breach counts like an unmet spec (not yet practiced)
-- Each brief names: the owner's request quoted verbatim, the packet path and the baseline commit. Auditors read the packet first and open another file only to prove a named suspicion, not the whole repo or feature document. Why: a whole-document read costs tens of thousands of tokens per audit, and the diff and the quoted specs are what the audit judges.
+- Each brief names: the owner's request quoted verbatim, the packet path and the baseline commit. Auditors read the packet first and open another file only to prove a named suspicion, not the whole repo or feature document. Why: a whole-document read costs tens of thousands of tokens; the audit judges the diff and the quoted specs.
 - Cheap search: an Opus auditor works from the packet and returns named suspicions (the claim and the file or symbol to check). The orchestrator sends each to a cheap searcher, `local-docs-explorer` (Haiku) for read-only lookups or a Sonnet agent when a command must run, then resumes the same auditor with the evidence. The auditor may open a small file itself when it names it. The validator still runs its own scratch probes; cheap search is for the lookups an auditor asks for.
-- One report per auditor per task, sent to the orchestrator, who decides and logs why. Auditors report any scratch folder they made; the orchestrator removes it.
+- One report per auditor per task, schema and gate in `skills/requesting-code-review/code-reviewer.md`, to the orchestrator, who rules and logs why. Auditors report any scratch folder they made; the orchestrator removes it.
 
 ## Finding verifier
 Agent `finding-verifier`, read-only, starts from "each finding is false". It gets only the merged findings, each with `file:line` snippets, plus the packet path for reference.
@@ -38,7 +38,7 @@ Agent `finding-verifier`, read-only, starts from "each finding is false". It get
 2. Send the serious findings (would reopen or block the task) in one batch.
 3. Verdicts: CONFIRMED (reproduced with a command and its output, or traced to `file:line`; only this reopens), REFUTED (listed with its reason), UNPROVEN (does not block; logged as a follow-up).
 4. An auditor FAIL is input, not a verdict: it becomes findings.
-5. Log the count: `N reported, M unique, K confirmed`. N counts every finding the auditors listed, advisories and minors included.
+5. Log the count: `N reported, M unique, K confirmed`. N counts every listed finding, advisories included.
 6. If the auditors disagree with the plan or specs, the orchestrator rules and logs why.
 
 ## Corrections and recheck

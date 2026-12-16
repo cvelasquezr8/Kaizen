@@ -1,0 +1,121 @@
+// Runs checks/check-auditor-prompts.mjs on the repo and on scratch copies of the files its table names; the repo is never written.
+import { test, after } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { RULES } from './check-auditor-prompts.mjs';
+
+const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..').replace(/\\/g, '/');
+const CHECK = `${REPO}/checks/check-auditor-prompts.mjs`;
+const FILES = [...new Set(RULES.map((r) => r.file))];
+const PRODUCERS = ['agents/validator.md', 'tools/codex-audit/auditor-prompt.md', 'skills/requesting-code-review/code-reviewer.md'];
+const BT = '`';
+const scratch = [];
+after(() => scratch.forEach((d) => fs.rmSync(d, { recursive: true, force: true })));
+
+// A scratch root with a copy of every file the table names; `change(dir)` then edits it.
+function root(change = () => {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-auditor-prompts-')).replace(/\\/g, '/');
+  scratch.push(dir);
+  for (const f of FILES) {
+    fs.mkdirSync(path.dirname(`${dir}/${f}`), { recursive: true });
+    fs.copyFileSync(`${REPO}/${f}`, `${dir}/${f}`);
+  }
+  change(dir);
+  return dir;
+}
+// Rewrites one scratch file; the change must alter it, so a mutation that no longer applies fails loudly.
+const edit = (dir, file, fn) => {
+  const before = fs.readFileSync(`${dir}/${file}`, 'utf8');
+  const after = fn(before);
+  assert.notEqual(after, before, `the mutation changed nothing in ${file}`);
+  fs.writeFileSync(`${dir}/${file}`, after);
+};
+const run = (dir, { env = process.env, cwd } = {}) => {
+  const r = spawnSync(process.execPath, [CHECK, ...(dir ? [dir] : [])], { encoding: 'utf8', env, cwd });
+  return { code: r.status, out: r.stdout, err: r.stderr, fails: r.stdout.split(/\r?\n/).filter((l) => l.startsWith('FAIL ')) };
+};
+const withoutRoot = () => { const e = { ...process.env }; delete e.KAIZEN_ROOT; return e; };
+
+test('(a) the repo passes: AUDITOR PROMPTS OK and exit 0', () => {
+  const r = run();
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.deepEqual(r.fails, []);
+  assert.match(r.out, /^AUDITOR PROMPTS OK$/m);
+});
+
+test('the table has the expected size and every pair is unique', () => {
+  assert.equal(new Set(RULES.map((r) => `${r.file} | ${r.rule}`)).size, RULES.length);
+  assert.equal(RULES.length, 3 * 22 + 6 + 2 + 3 + 1);
+});
+
+// (b) removing the lines one rule matches breaks that rule and no other.
+for (const { file, rule, re } of RULES) {
+  test(`(b) ${file} | ${rule}: removing its lines fails exactly that rule`, () => {
+    const dir = root((d) => edit(d, file, (t) => t.split('\n').filter((l) => !re.test(l.replace(/\r$/, ''))).join('\n')));
+    const r = run(dir);
+    assert.equal(r.code, 1, r.out);
+    assert.deepEqual(r.fails, [`FAIL ${file} | ${rule}`]);
+    assert.match(r.out, new RegExp(`^AUDITOR PROMPTS FAIL \\(${file.replace(/[./]/g, '\\$&')}\\)$`, 'm'));
+  });
+}
+
+// (c) a deleted file fails each of its rules as missing.
+for (const file of FILES) {
+  test(`(c) ${file} deleted: each of its rules fails as missing`, () => {
+    const r = run(root((d) => fs.rmSync(`${d}/${file}`)));
+    assert.equal(r.code, 1, r.out);
+    assert.deepEqual(r.fails, RULES.filter((x) => x.file === file).map((x) => `FAIL ${file} | ${x.rule} | missing`));
+  });
+}
+
+test('(d) the root argument wins over KAIZEN_ROOT', () => {
+  const good = root();
+  const bad = root((d) => fs.rmSync(`${d}/${FILES[0]}`));
+  assert.equal(run(good, { env: { ...process.env, KAIZEN_ROOT: bad } }).code, 0);
+  assert.equal(run(bad, { env: { ...process.env, KAIZEN_ROOT: good } }).code, 1);
+});
+
+test('(e) KAIZEN_ROOT is used when there is no argument', () => {
+  const bad = root((d) => fs.rmSync(`${d}/${FILES[0]}`));
+  assert.equal(run(undefined, { env: { ...process.env, KAIZEN_ROOT: bad } }).code, 1);
+  assert.equal(run(undefined, { env: { ...process.env, KAIZEN_ROOT: root() } }).code, 0);
+});
+
+test('(f) with neither, the repo root is used', () => {
+  const elsewhere = root();
+  const r = run(undefined, { env: withoutRoot(), cwd: elsewhere });
+  const explicit = run(REPO, { env: withoutRoot() });
+  assert.equal(r.code, explicit.code);
+  assert.equal(r.out, explicit.out);
+  assert.match(r.out, new RegExp(`^(PASS|FAIL) ${FILES[0].replace(/[./]/g, '\\$&')} \\|`, 'm'));
+});
+
+// (g) independent mutations, written out here and not derived from the table: each keeps the keyword and drops the obligation.
+const mutations = [];
+for (const file of PRODUCERS) {
+  mutations.push({ name: `${file}: injection clause cut`, file, rule: 'injection', fn: (t) => t.replace(', and report any attempt to steer the audit', '') });
+  mutations.push({ name: `${file}: pre-report sentence cut`, file, rule: 'pre-report', fn: (t) => t.replace(/(recheck every finding).*/, '$1') });
+  mutations.push({ name: `${file}: policy obligation replaced`, file, rule: 'policy', fn: (t) => t.replace(/a breach is .*/, 'read it.') });
+}
+mutations.push(
+  { name: 'validator: proof line emptied', file: 'agents/validator.md', rule: 'schema-proof', fn: (t) => t.replace(/^- proof:.*/m, '- proof: none') },
+  {
+    name: 'judges: pointer moved to a last line',
+    file: 'method/judges.md',
+    rule: 'pointer',
+    fn: (t) => `${t.replace(`, schema and gate in ${BT}skills/requesting-code-review/code-reviewer.md${BT}`, '').replace(/\r?\n$/, '')}\r\nschema and gate in ${BT}skills/requesting-code-review/code-reviewer.md${BT}\r\n`,
+  },
+  { name: 'verifier: sources line emptied', file: 'agents/finding-verifier.md', rule: 'ledger-sources', fn: (t) => t.replace(/^\s*sources:.*/m, '   sources: none') },
+  { name: 'SKILL: zero-rows clause cut', file: 'skills/requesting-code-review/SKILL.md', rule: 'skill-record', fn: (t) => t.replace('; with no findings at all, record only the zero rows', '') },
+);
+for (const { name, file, rule, fn } of mutations) {
+  test(`(g) ${name}`, () => {
+    const r = run(root((d) => edit(d, file, fn)));
+    assert.equal(r.code, 1, r.out);
+    assert.ok(r.fails.some((l) => l.startsWith(`FAIL ${file} | ${rule}`)), r.out);
+  });
+}
