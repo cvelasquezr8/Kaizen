@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { readSession, formatText, isOvercount } from './session.mjs';
 import { main as record } from './ledger.mjs';
 import { buildReport } from './report.mjs';
+import { run as runFindings } from './findings.mjs';
 import { readHistory, formatHistory } from './history.mjs';
 import { loadTasks, buildEstimate, formatEstimate } from './estimate.mjs';
 import { main as week, WEEK_ARGS } from './week.mjs';
@@ -14,6 +15,7 @@ const USAGE = [
   '       node metrics.mjs report <item-dir> [--close] [--judge-item <name>] [--claude-home <dir>] [--out <file>]',
   '       node metrics.mjs history [--json] [--root <items-root>] [--claude-home <dir>]',
   '       node metrics.mjs estimate <plan.md|tasks.json> [--json] [--header] [--root <items-root>] [--claude-home <dir>]',
+  '       node metrics.mjs findings <item-dir> [--task <id>] [--round <n>] [--json] [--record]',
   `       ${WEEK_ARGS}`,
 ].join('\n');
 
@@ -102,6 +104,23 @@ async function estimate(args) {
   } catch (e) { console.error(e.message); return 1; }
 }
 
+function findings(args) {
+  const opts = {};
+  let dir;
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--json') opts.json = true;
+    else if (args[i] === '--record') opts.record = true;
+    else if (args[i] === '--task' || args[i] === '--round') {
+      const v = optValue(args[++i]);
+      if (v === undefined || (args[i - 1] === '--round' && !(/^\d+$/.test(v) && Number(v) >= 1))) { console.error(USAGE); return 1; }
+      opts[args[i - 1].slice(2)] = args[i - 1] === '--round' ? Number(v) : v;
+    } else if (args[i].startsWith('--') || dir) { console.error(USAGE); return 1; }
+    else dir = args[i];
+  }
+  if (!dir || (opts.record && (opts.task === undefined || opts.round === undefined))) { console.error(USAGE); return 1; }
+  return runFindings(dir, opts);
+}
+
 export async function main(argv) {
   switch (argv[0]) {
     case 'session': return session(argv.slice(1));
@@ -109,6 +128,7 @@ export async function main(argv) {
     case 'report': return report(argv.slice(1));
     case 'history': return history(argv.slice(1));
     case 'estimate': return estimate(argv.slice(1));
+    case 'findings': return findings(argv.slice(1));
     case 'week': return week(argv.slice(1));
     default: console.error(USAGE); return 1;
   }

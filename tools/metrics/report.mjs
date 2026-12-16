@@ -7,6 +7,7 @@ import { readLedger } from './ledger.mjs';
 import { taskScores, firstPassYield } from './score.mjs';
 import { home as defaultJudgeHome } from '../judge/judge.mjs';
 import { errorPct, calibrationRows, percentile, dur } from './estimate.mjs';
+import { findingStats, formatFindings } from './findings.mjs';
 
 const TOKENS = ['input', 'output', 'cache_read', 'cache_write_5m', 'cache_write_1h'];
 const JUDGE_NAME = /^[A-Za-z0-9][A-Za-z0-9._ -]*$/;
@@ -197,6 +198,7 @@ export async function buildReport(itemDir, { close = false, judgeItem, claudeHom
     '',
     table(['Round', 'Agents', 'Cost', 'Confirmed'], perRound),
     '',
+    ...(rows.some((r) => r.kind === 'finding') ? ['## Findings', formatFindings(findingStats(rows, errors)), ''] : []),
     '## Score formula',
     `Score = ${w.start} - ${w.per_confirmed} x confirmed - ${w.per_extra_round} x (rounds - 1) - ${w.per_escaped} x escaped, never below ${w.floor}. Weights come from config.json.`,
     ...(missing.length ? ['', '## Missing sessions', ...missing.map((m) => `- ${m.id}: ${m.message}`)] : []),

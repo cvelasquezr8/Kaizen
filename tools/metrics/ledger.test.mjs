@@ -505,3 +505,146 @@ test('type=product feature works through the CLI', (t) => {
   assert.equal(main([item, 'task', 'task=T1', 'type=product feature']), 0);
   assert.equal(lines(item)[0].type, 'product feature');
 });
+
+const refusedFinding = (fn) => assert.throws(fn, (e) => e.code === 'REFUSED' && !/unknown kind/.test(e.message));
+const FINDING = { task: 'T3', round: 1, id: 'U1', sources: 'validator:V-F1,codex:C-F1', verdict: 'CONFIRMED' };
+
+test('finding row stores its fields as given, with optional outcome and where, and keeps earlier rows on update', (t) => {
+  const item = scratch(t);
+  const row = record(item, 'finding', { ...FINDING, outcome: 'RESOLVED', where: 'src/a.mjs:10' });
+  assert.equal(row.kind, 'finding');
+  assert.deepEqual({ ...row, time: undefined }, { kind: 'finding', time: undefined, ...FINDING, outcome: 'RESOLVED', where: 'src/a.mjs:10' });
+  record(item, 'finding', { ...FINDING, outcome: 'OPEN' });
+  assert.deepEqual(lines(item).map((r) => r.outcome), ['RESOLVED', 'OPEN']);
+  assert.equal(readLedger(item).errors.length, 0);
+  assert.equal(readLedger(item).rows.length, 2);
+});
+
+test('finding row through the CLI turns round into a number and keeps ids and sources as text', (t) => {
+  const item = scratch(t);
+  assert.equal(main([item, 'finding', 'task=T3', 'round=1', 'id=1', 'sources=validator:2,codex:3', 'verdict=REFUTED', 'outcome=INTENTIONAL']), 0);
+  const [row] = lines(item);
+  assert.equal(row.round, 1);
+  assert.equal(row.id, '1');
+  assert.equal(row.sources, 'validator:2,codex:3');
+});
+
+test('finding refuses a bad verdict, a bad outcome, a bad id and a round below 1', (t) => {
+  const item = scratch(t);
+  record(item, 'session', { id: 's1' });
+  const before = fs.readFileSync(ledgerFile(item), 'utf8');
+  for (const bad of [{ verdict: 'MAYBE' }, { verdict: 'confirmed' }, { outcome: 'FIXED' }, { id: '-U1' }, { id: 'U 1' }, { round: 0 }, { task: 'bad task' }, { where: '' }]) {
+    refusedFinding(() => record(item, 'finding', { ...FINDING, ...bad }));
+  }
+  assert.equal(fs.readFileSync(ledgerFile(item), 'utf8'), before);
+});
+
+test('finding refuses a bad source entry, an empty sources list and a space in sources', (t) => {
+  const item = scratch(t);
+  record(item, 'session', { id: 's1' });
+  const before = fs.readFileSync(ledgerFile(item), 'utf8');
+  for (const sources of ['', 'validator', 'validator:', ':V-F1', 'validator:V-F1,', ',validator:V-F1', 'validator:V-F1,,codex:C-F1', 'validator: V-F1', 'validator:V-F1, codex:C-F1', 'val idator:V-F1', 'a:b:c', 'validator:-x']) {
+    refusedFinding(() => record(item, 'finding', { ...FINDING, sources }));
+  }
+  assert.equal(fs.readFileSync(ledgerFile(item), 'utf8'), before);
+});
+
+test('finding refuses a missing required field', (t) => {
+  const item = scratch(t);
+  record(item, 'session', { id: 's1' });
+  const before = fs.readFileSync(ledgerFile(item), 'utf8');
+  for (const k of Object.keys(FINDING)) {
+    const { [k]: _gone, ...rest } = FINDING;
+    refusedFinding(() => record(item, 'finding', rest));
+  }
+  refusedFinding(() => record(item, 'finding', { ...FINDING, extra: 'x' }));
+  assert.equal(fs.readFileSync(ledgerFile(item), 'utf8'), before);
+});
+
+test('finding outcome RESOLVED or OPEN needs verdict CONFIRMED; the other outcomes take any verdict', (t) => {
+  const item = scratch(t);
+  record(item, 'session', { id: 's1' });
+  const before = fs.readFileSync(ledgerFile(item), 'utf8');
+  for (const verdict of ['REFUTED', 'UNPROVEN', 'UNVERIFIED']) {
+    for (const outcome of ['RESOLVED', 'OPEN']) refusedFinding(() => record(item, 'finding', { ...FINDING, verdict, outcome }));
+  }
+  assert.equal(fs.readFileSync(ledgerFile(item), 'utf8'), before);
+  for (const outcome of ['PARKED', 'INTENTIONAL', 'IRRELEVANT']) record(item, 'finding', { ...FINDING, id: outcome, verdict: 'UNVERIFIED', outcome });
+  for (const outcome of ['RESOLVED', 'OPEN', 'PARKED']) record(item, 'finding', { ...FINDING, id: `C-${outcome}`, outcome });
+  assert.equal(readLedger(item).errors.length, 0);
+  assert.equal(lines(item).length, 7);
+});
+
+test('finding sealed: once the task and round has an audit row, a new id or changed sources or verdict is refused', (t) => {
+  const item = scratch(t);
+  record(item, 'finding', FINDING);
+  record(item, 'audit', AUDIT);
+  const before = fs.readFileSync(ledgerFile(item), 'utf8');
+  refusedFinding(() => record(item, 'finding', { ...FINDING, id: 'U2' }));
+  refusedFinding(() => record(item, 'finding', { ...FINDING, sources: 'validator:V-F1' }));
+  refusedFinding(() => record(item, 'finding', { ...FINDING, verdict: 'REFUTED' }));
+  assert.equal(fs.readFileSync(ledgerFile(item), 'utf8'), before);
+  const r = run(item, 'finding', 'task=T3', 'round=1', 'id=U2', 'sources=validator:V-F2', 'verdict=CONFIRMED');
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /sealed/);
+  assert.equal(fs.readFileSync(ledgerFile(item), 'utf8'), before);
+});
+
+test('finding sealed: an update that changes only outcome or where is accepted', (t) => {
+  const item = scratch(t);
+  record(item, 'finding', FINDING);
+  record(item, 'audit', AUDIT);
+  record(item, 'finding', { ...FINDING, outcome: 'RESOLVED', where: 'x.mjs:1' });
+  record(item, 'finding', { ...FINDING, outcome: 'OPEN' });
+  assert.deepEqual(lines(item).filter((r) => r.kind === 'finding').map((r) => r.outcome), [undefined, 'RESOLVED', 'OPEN']);
+});
+
+test('finding seal looks only at the same task and round: another round or task stays open to new findings', (t) => {
+  const item = scratch(t);
+  record(item, 'audit', AUDIT);
+  record(item, 'finding', { ...FINDING, round: 2 });
+  record(item, 'finding', { ...FINDING, task: 'T2' });
+  assert.equal(lines(item).filter((r) => r.kind === 'finding').length, 2);
+});
+
+test('finding rows leave the other kinds alone and an unknown kind is still an error', (t) => {
+  const item = scratch(t);
+  record(item, 'finding', FINDING);
+  record(item, 'audit', AUDIT);
+  record(item, 'session', { id: 's1' });
+  refused(() => record(item, 'findings', FINDING));
+  fs.appendFileSync(ledgerFile(item), JSON.stringify({ kind: 'bogus', time: '2026-01-01T00:00:00Z' }) + '\n');
+  const { rows, errors } = readLedger(item);
+  assert.deepEqual(rows.map((r) => r.kind), ['finding', 'audit', 'session']);
+  assert.equal(errors.length, 1);
+  assert.match(errors[0].message, /unknown kind: bogus/);
+});
+
+const failReads = (t, file, { after = 0 } = {}) => {
+  const orig = fs.readFileSync;
+  let seen = 0;
+  t.mock.method(fs, 'readFileSync', (f, ...a) => {
+    if (String(f) === file && seen++ >= after) throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
+    return orig(f, ...a);
+  });
+};
+
+test('finding seal refuses a new finding when the ledger cannot be read, ledger unchanged', (t) => {
+  const item = scratch(t);
+  record(item, 'finding', FINDING);
+  record(item, 'audit', AUDIT);
+  const before = fs.readFileSync(ledgerFile(item));
+  failReads(t, ledgerFile(item));
+  assert.throws(() => record(item, 'finding', { ...FINDING, id: 'U2', sources: 'validator:V-F2' }), (e) => e.code === 'REFUSED' && /unreadable/.test(e.message));
+  t.mock.restoreAll();
+  assert.deepEqual(fs.readFileSync(ledgerFile(item)), before);
+});
+
+test('finding readLedger strict mode throws on a read error but not on a missing ledger; the default stays empty', (t) => {
+  const item = scratch(t);
+  assert.deepEqual(readLedger(item, { strict: true }), { rows: [], errors: [] });
+  record(item, 'session', { id: 's1' });
+  failReads(t, ledgerFile(item));
+  assert.throws(() => readLedger(item, { strict: true }), (e) => e.code === 'UNREADABLE');
+  assert.deepEqual(readLedger(item), { rows: [], errors: [] });
+});

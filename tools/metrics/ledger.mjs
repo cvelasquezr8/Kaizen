@@ -55,6 +55,24 @@ const agent = matching(/^[A-Za-z0-9_-]+$/, 'agent');
 const count = int(0);
 const round = int(1);
 
+// Findings: sources are a comma list of <auditor>:<ref>, stored as given.
+const REF = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const sources = (k, v) => {
+  if (v === undefined || v === '') throw refuse(`missing field: ${k}`);
+  if (typeof v !== 'string' || !v.split(',').every((e) => /^[A-Za-z0-9_-]+:/.test(e) && REF.test(e.slice(e.indexOf(':') + 1)))) {
+    throw refuse(`bad sources: ${k} must be a comma list of <auditor>:<ref> with no spaces`);
+  }
+  return v;
+};
+const oneOf = (values) => (k, v) => {
+  if (!values.includes(v)) throw refuse(`bad value: ${k} must be one of ${values.join(', ')}`);
+  return v;
+};
+// Cross-field rule, checked on input and on read: a finding is only RESOLVED or OPEN when it was confirmed.
+const findingRules = (o) => {
+  if ((o.outcome === 'RESOLVED' || o.outcome === 'OPEN') && o.verdict !== 'CONFIRMED') throw refuse(`bad value: outcome ${o.outcome} needs verdict CONFIRMED`);
+};
+
 // kind -> [required fields, optional fields], each field -> normalizer
 const SCHEMA = {
   session: [{ id: text }, { note: text, backfilled }],
@@ -66,6 +84,8 @@ const SCHEMA = {
   tdd: [{ task, red: yesNo, green: yesNo, tests_added: count }, {}],
   correction: [{ task, round: int(2) }, {}],
   escaped: [{ task, note: text }, {}],
+  finding: [{ task, round, id: matching(REF, 'id'), sources, verdict: oneOf(['CONFIRMED', 'REFUTED', 'UNPROVEN', 'UNVERIFIED']) },
+    { outcome: oneOf(['RESOLVED', 'OPEN', 'PARKED', 'INTENTIONAL', 'IRRELEVANT']), where: text }, findingRules],
 };
 // Fields the code derives and stores; accepted on read, refused on input.
 const DERIVED = { codex: [{ tokens: count }, { model: nullableText, account: nullableText }] };
@@ -73,7 +93,7 @@ const DERIVED = { codex: [{ tokens: count }, { model: nullableText, account: nul
 // One row per key for these kinds; the key is the field that names the row.
 const UNIQUE = { session: 'id', task: 'task', close: 'task' };
 
-function validate(fields, [required, optional], derived) {
+function validate(fields, [required, optional, rules], derived) {
   if (!fields || typeof fields !== 'object' || Array.isArray(fields)) throw refuse('fields must be an object');
   const [dReq, dOpt] = derived ?? [{}, {}];
   const all = { ...required, ...optional, ...dReq, ...dOpt };
@@ -81,6 +101,7 @@ function validate(fields, [required, optional], derived) {
   const out = {};
   for (const [k, fn] of Object.entries({ ...required, ...dReq })) out[k] = fn(k, fields[k]);
   for (const [k, fn] of Object.entries({ ...optional, ...dOpt })) if (fields[k] !== undefined) out[k] = fn(k, fields[k]);
+  rules?.(out);
   return out;
 }
 
@@ -138,6 +159,29 @@ function endsMidLine(file) {
 // The input rules of a kind, for callers that must check a row before writing it.
 export const normalize = (kind, fields) => validate(fields, SCHEMA[kind]);
 
+// Runs fn under the ledger lock and always releases it.
+function locked(itemDir, fn) {
+  const lock = path.join(itemDir, 'metrics', 'ledger.lock');
+  fs.mkdirSync(path.dirname(lock), { recursive: true });
+  takeLock(lock);
+  try { return fn(); } finally { fs.rmSync(lock, { force: true }); }
+}
+
+const appendRows = (itemDir, rows) => fs.appendFileSync(ledgerPath(itemDir), (endsMidLine(ledgerPath(itemDir)) ? '\n' : '') + rows.map((r) => JSON.stringify(r) + '\n').join(''));
+
+// A write decision must not rest on a ledger it could not read.
+function readStrict(itemDir) {
+  try { return readLedger(itemDir, { strict: true }); } catch (e) { throw e.code === 'UNREADABLE' ? refuse(e.message) : e; }
+}
+
+// Once a task and round has an audit row its findings are fixed: only outcome and where may change on a known id.
+function checkSeal(rows, f) {
+  const same = (r) => r.task === f.task && r.round === f.round;
+  if (!rows.some((r) => r.kind === 'audit' && same(r))) return;
+  const prev = rows.findLast((r) => r.kind === 'finding' && same(r) && r.id === f.id);
+  if (!prev || prev.sources !== f.sources || prev.verdict !== f.verdict) throw refuse(`findings sealed: ${f.task} round ${f.round} already has audit rows`);
+}
+
 export function record(itemDir, kind, fields) {
   if (!Object.hasOwn(SCHEMA, kind)) throw refuse(`unknown kind: ${kind}`);
   const norm = validate(fields, SCHEMA[kind]);
@@ -149,23 +193,35 @@ export function record(itemDir, kind, fields) {
     Object.assign(norm, parsed, { tokens: count('tokens', parsed.tokens) });
   }
   const key = UNIQUE[kind];
-  const lock = path.join(itemDir, 'metrics', 'ledger.lock');
-  fs.mkdirSync(path.dirname(lock), { recursive: true });
-  takeLock(lock);
-  try {
+  return locked(itemDir, () => {
     if (key && readLedger(itemDir).rows.some((x) => x.kind === kind && x[key] === norm[key])) throw refuse(`duplicate ${kind}: ${norm[key]}`);
+    if (kind === 'finding') checkSeal(readStrict(itemDir).rows, norm);
     const row = { kind, time: new Date().toISOString(), ...norm };
-    fs.appendFileSync(ledgerPath(itemDir), (endsMidLine(ledgerPath(itemDir)) ? '\n' : '') + JSON.stringify(row) + '\n');
+    appendRows(itemDir, [row]);
     return row;
-  } finally {
-    fs.rmSync(lock, { force: true });
-  }
+  });
 }
 
-export function readLedger(itemDir) {
+// Several rows of one kind in one write: build(ledger) sees the ledger read under the lock and returns the field
+// objects (or throws a refusal); they are normalized like record() input and appended together or not at all.
+export function recordMany(itemDir, kind, build) {
+  if (!Object.hasOwn(SCHEMA, kind)) throw refuse(`unknown kind: ${kind}`);
+  return locked(itemDir, () => {
+    const time = new Date().toISOString();
+    const rows = build(readStrict(itemDir)).map((f) => ({ kind, time, ...normalize(kind, f) }));
+    if (rows.length) appendRows(itemDir, rows);
+    return rows;
+  });
+}
+
+// strict: a read error other than a missing file throws (code UNREADABLE) instead of looking like an empty ledger.
+export function readLedger(itemDir, { strict = false } = {}) {
   const out = { rows: [], errors: [] };
   let raw;
-  try { raw = fs.readFileSync(ledgerPath(itemDir), 'utf8'); } catch { return out; }
+  try { raw = fs.readFileSync(ledgerPath(itemDir), 'utf8'); } catch (e) {
+    if (strict && e.code !== 'ENOENT') throw Object.assign(new Error(`ledger unreadable: ${e.message}`), { code: 'UNREADABLE' });
+    return out;
+  }
   raw.replace(/^\uFEFF/, '').split(/\r?\n/).forEach((l, i) => {
     if (!l.trim()) return;
     try {

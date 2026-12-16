@@ -6,7 +6,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildReport } from './report.mjs';
-import { record } from './ledger.mjs';
+import { record, readLedger } from './ledger.mjs';
+import { readHistory } from './history.mjs';
+import { taskScores, firstPassYield } from './score.mjs';
+import { loadConfig } from './session.mjs';
+import { buildWeek } from './week.mjs';
 
 const metrics = fileURLToPath(new URL('./metrics.mjs', import.meta.url));
 const template = fileURLToPath(new URL('../../templates/metrics-report.md', import.meta.url));
@@ -500,4 +504,167 @@ test('MT.h a tag row for the session id puts the main agent under that task, not
   const perTask = body(section(markdown, 'Per task and round'));
   assert.equal(perTask.find((r) => r[0] === 'T1' && r[1] === '1')[9], '$4.00');
   assert.equal(perTask.find((r) => r[0] === 'untagged'), undefined);
+});
+
+// The report of the fixture ledger as it was before the Findings section existed (Generated, Prices and Score lines left out: they change on their own).
+const BASELINE_REPORT = `# Metrics report: 042 Sample item
+Sessions: 2
+
+## Totals
+| Responses | Input | Output | Cache read | Cache write 5m | Cache write 1h |
+| --- | --- | --- | --- | --- | --- |
+| 6 | 3,200,000 | 100,000 | 0 | 0 | 0 |
+
+Total cost: $9.40 (Claude Code reported $9.00, unattributed $-0.40)
+
+## Per session
+| Session | Responses | Input | Output | Cache read | Cache write 5m | Cache write 1h | Cost | Claude Code reported |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| sess-a | 6 | 3,200,000 | 100,000 | 0 | 0 | 0 | $9.40 | $9.00 |
+
+## Per role
+| Role | Agents | Responses | Input | Output | Cache read | Cache write 5m | Cache write 1h | Cost | Share |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| finding-verifier | 1 | 1 | 100,000 | 0 | 0 | 0 | 0 | $0.20 | 2.1% |
+| orchestrator | 1 | 1 | 1,000,000 | 0 | 0 | 0 | 0 | $4.00 | 42.6% |
+| validator | 2 | 2 | 1,000,000 | 0 | 0 | 0 | 0 | $2.00 | 21.3% |
+| worker | 2 | 2 | 1,100,000 | 100,000 | 0 | 0 | 0 | $3.20 | 34.0% |
+
+## Per task and round
+| Task | Round | Agents | Responses | Input | Output | Cache read | Cache write 5m | Cache write 1h | Cost | Share |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| T1 | 1 | 3 | 3 | 1,600,000 | 100,000 | 0 | 0 | 0 | $4.20 | 44.7% |
+| T1 | 2 | 1 | 1 | 500,000 | 0 | 0 | 0 | 0 | $1.00 | 10.6% |
+| T2 | 1 | 1 | 1 | 100,000 | 0 | 0 | 0 | 0 | $0.20 | 2.1% |
+| untagged | - | 1 | 1 | 1,000,000 | 0 | 0 | 0 | 0 | $4.00 | 42.6% |
+
+## Estimate vs actual
+No task rows.
+
+## Codex
+| Task | Round | Tokens | Model | Account | Cost |
+| --- | --- | --- | --- | --- | --- |
+| T1 | 1 | 134,333 | gpt-synth-1 | main | n/a |
+
+## Quality per task
+| Task | Confirmed | Rounds | Escaped | Score | RED | GREEN | Tests added | Judge |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| T1 | 2 | 2 | 1 | 20 | yes | yes | 7 | hidden until close |
+
+## First-pass yield
+Tasks with 0 confirmed findings in round 1 / tasks audited in round 1.
+
+First-pass yield: 0.0%
+
+## Where tokens went
+| Role | Tokens | Cost | Share |
+| --- | --- | --- | --- |
+| orchestrator | 1,000,000 | $4.00 | 42.6% |
+| worker | 1,200,000 | $3.20 | 34.0% |
+| validator | 1,000,000 | $2.00 | 21.3% |
+| finding-verifier | 100,000 | $0.20 | 2.1% |
+
+| Task | Tokens | Cost | Share |
+| --- | --- | --- | --- |
+| T1 | 2,200,000 | $5.20 | 55.3% |
+| untagged | 1,000,000 | $4.00 | 42.6% |
+| T2 | 100,000 | $0.20 | 2.1% |
+
+## Which steps paid off
+| Auditor | Audit rows | Confirmed found | Claude cost | Cost per confirmed |
+| --- | --- | --- | --- | --- |
+| validator | 2 | 2 (1 unknown) | $2.00 | n/a |
+| codex | 1 | 1 | n/a | n/a |
+| verifier | 1 | n/a | $0.20 | n/a |
+
+| Round | Agents | Cost | Confirmed |
+| --- | --- | --- | --- |
+| 1 | 4 | $4.40 | 2 |
+| 2 | 1 | $1.00 | 0 |
+
+## Score formula
+
+## Missing sessions
+- sess-gone: session not found: sess-gone
+`;
+const volatile = (md) => md.split('\n').filter((l) => !/^(Generated|Prices): /.test(l) && !l.startsWith('Score = ')).join('\n');
+const FINDINGS = [
+  { id: 'U1', sources: 'validator:V-F1,codex:C-F1', verdict: 'CONFIRMED', outcome: 'RESOLVED' },
+  { id: 'U2', sources: 'codex:C-F2', verdict: 'REFUTED' },
+];
+const addFindings = (item) => { for (const f of FINDINGS) record(item, 'finding', { task: 'T7', round: 1, ...f }); };
+
+test('a report without finding rows is identical to the report before the Findings section existed', async (t) => {
+  const { home, item } = fixture(t);
+  const { markdown } = await buildReport(item, { claudeHome: home });
+  assert.equal(volatile(markdown), BASELINE_REPORT);
+  assert.doesNotMatch(markdown, /^## Findings$/m);
+});
+
+test('with finding rows the report gains a Findings section between Which steps paid off and Score formula, nothing else changes', async (t) => {
+  const { home, item } = fixture(t);
+  const { markdown: plain } = await buildReport(item, { claudeHome: home });
+  addFindings(item);
+  const { markdown } = await buildReport(item, { claudeHome: home });
+  const headings = [...markdown.matchAll(/^## (.+)$/gm)].map((m) => m[1]);
+  assert.deepEqual(headings.filter((h) => SECTIONS.includes(h) || h === 'Findings'), [...SECTIONS.slice(0, SECTIONS.indexOf('Score formula')), 'Findings', 'Score formula']);
+  const text = section(markdown, 'Findings');
+  assert.match(text, /^T7 r1: 3 reported, 2 unique, 1 confirmed, 1 refuted, 0 unproven, 0 unverified$/m);
+  assert.match(text, /^\| codex \| 2 \| 2 \| 1 \| 1 \| 0 \| 0 \| 50\.0% \|$/m);
+  assert.match(text, /^problems: 0$/m);
+  assert.equal(volatile(markdown.replace(/^## Findings\n[\s\S]*?(?=^## )/m, '')), volatile(plain));
+});
+
+test('finding rows change no other number: history, task scores and first-pass yield stay the same', async (t) => {
+  const { base, item } = fixture(t);
+  const root = path.join(base, 'items');
+  const copy = (name) => {
+    const dir = path.join(root, name);
+    fs.mkdirSync(path.join(dir, 'metrics'), { recursive: true });
+    fs.copyFileSync(path.join(item, 'metrics', 'ledger.jsonl'), path.join(dir, 'metrics', 'ledger.jsonl'));
+    record(dir, 'task', { task: 'T1', type: 'tool' });
+    record(dir, 'close', { task: 'T1' });
+    return dir;
+  };
+  const plain = copy('001 - Plain');
+  const withFindings = copy('002 - With');
+  addFindings(withFindings);
+  const history = await readHistory({ root, claudeHome: path.join(base, 'claude') });
+  const of = (name) => history.rows.filter((r) => r.item.includes(name)).map(({ item: _item, ...r }) => r);
+  assert.equal(of('Plain').length, 1);
+  assert.deepEqual(of('With'), of('Plain'));
+  assert.equal(history.ledgerProblems, 0);
+  assert.deepEqual(readLedger(withFindings).errors, []);
+  const score = loadConfig().score;
+  assert.deepEqual(taskScores(readLedger(withFindings).rows, score), taskScores(readLedger(plain).rows, score));
+  assert.equal(firstPassYield(readLedger(withFindings).rows), firstPassYield(readLedger(plain).rows));
+});
+
+test('finding rows change no weekly quality sum', async (t) => {
+  const base = scratch(t);
+  const root = path.join(base, 'items');
+  const at = '2026-12-10T12:00:00Z';
+  const rows = [
+    { kind: 'close', time: at, task: 'T1' },
+    { kind: 'audit', time: at, task: 'T1', round: 1, auditor: 'validator', reported: 5, unique: 4, confirmed: 2, refuted: 1, unproven: 1 },
+    { kind: 'tdd', time: at, task: 'T1', red: 'yes', green: 'yes', tests_added: 1 },
+  ];
+  const finding = { kind: 'finding', time: at, task: 'T1', round: 1, id: 'U1', sources: 'validator:V-F1', verdict: 'CONFIRMED' };
+  for (const [name, extra] of [['001 - Plain', []], ['002 - With', [finding]]]) {
+    fs.mkdirSync(path.join(root, name, 'metrics'), { recursive: true });
+    fs.writeFileSync(path.join(root, name, 'metrics', 'ledger.jsonl'), [...rows, ...extra].map((r) => JSON.stringify(r)).join('\n') + '\n');
+  }
+  const week = await buildWeek({ from: '2026-12-07T20:00:00Z', to: '2026-12-14T20:00:00Z', root, claudeHome: path.join(base, 'claude'), codexHomes: [] });
+  const q = week.byItem['001 - Plain'].quality;
+  assert.deepEqual([q.closedTasks, q.reported, q.unique, q.confirmed, q.refuted, q.unproven], [1, 5, 4, 2, 1, 1]);
+  assert.deepEqual(week.byItem['002 - With'].quality, q);
+  assert.equal(week.quality.ledgerProblems, 0);
+});
+
+test('the README documents the finding kind, the findings command and the rates', () => {
+  const readme = fs.readFileSync(fileURLToPath(new URL('./README.md', import.meta.url)), 'utf8');
+  const usage = 'node tools/metrics/metrics.mjs findings <item-dir> [--task <id>] [--round <n>] [--json] [--record]';
+  assert.ok(readme.includes(usage), 'usage line');
+  assert.match(readme, /^- `findings`/m);
+  for (const word of ['`finding`', 'falseRate', 'seal', 'already recorded', 'resumed', 'repeats', 'warnings', 'problems', 'UNVERIFIED', 'PARKED', 'found_confirmed']) assert.ok(readme.includes(word), word);
 });
