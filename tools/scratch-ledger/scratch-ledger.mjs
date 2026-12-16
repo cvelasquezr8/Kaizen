@@ -24,6 +24,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const LOCK_WAIT_MS = 10000;
 // A PowerShell call can be slow when many sessions run it at once.
 const PS_TIMEOUT_MS = 30000;
+const GUARD_STALE_MS = 30000;
 const CLAUDE = /^claude(\.exe)?$/i;
 const GIT = /^git(\.exe)?$/i;
 const BUSY_PIPE = -231; // ERROR_PIPE_BUSY: the pipe answers someone else, so its server pid is unknown
@@ -109,22 +110,23 @@ const sessions = (table) => {
 
 // ---------- identity-bound kill ----------
 // Windows: one handle checks the creation time and ends the process, so a PID reused in between cannot be hit.
-// [{ pid, start (ticks string), name? }] -> [{ pid, result }]; result: killed, gone, denied <code>, start-mismatch ..., unreadable.
+// [{ pid, start (ticks string), name? }] -> [{ pid, start, result }] in the same order (a pid may be listed twice with
+// different starts, so answers are matched by position); result: killed, gone, denied <code>, start-mismatch ..., unreadable.
 export function killProcesses(list) {
   if (!list.length) return [];
   if (WIN) {
     const arg = list.map(({ pid, start }) => `${pid}:${/^\d+$/.test(String(start)) ? BigInt(start) / 10n : -1n}`).join(',');
     const out = runMeasure(powershellCommand(), [...POWERSHELL_FLAGS, '-File', path.join(HERE, 'kill.ps1'), '-list', arg], PS_TIMEOUT_MS);
-    const got = new Map([...out.matchAll(/^(\d+) (.+?)\r?$/gm)].map((m) => [Number(m[1]), m[2]]));
-    return list.map(({ pid }) => ({ pid, result: got.get(pid) ?? 'unreadable' }));
+    const got = [...out.matchAll(/^(\d+) (.+?)\r?$/gm)];
+    return list.map(({ pid, start }, i) => ({ pid, start, result: Number(got[i]?.[1]) === pid ? got[i][2] : 'unreadable' }));
   }
   // macOS: re-read the table, then kill; the gap between that read and the kill stays (no handle to bind to).
   const byPid = new Map(readTable().map((p) => [p.pid, p]));
   return list.map(({ pid, start, name }) => {
     const p = byPid.get(pid);
-    if (!p) return { pid, result: 'gone' };
-    if (!start || p.start !== start || (name && p.name !== name)) return { pid, result: 'start-mismatch' };
-    try { process.kill(pid, 'SIGKILL'); return { pid, result: 'killed' }; } catch (e) { return { pid, result: e.code === 'EPERM' ? 'denied EPERM' : 'gone' }; }
+    if (!p) return { pid, start, result: 'gone' };
+    if (!start || p.start !== start || (name && p.name !== name)) return { pid, start, result: 'start-mismatch' };
+    try { process.kill(pid, 'SIGKILL'); return { pid, start, result: 'killed' }; } catch (e) { return { pid, start, result: e.code === 'EPERM' ? 'denied EPERM' : 'gone' }; }
   });
 }
 
@@ -145,10 +147,12 @@ const gitdirOf = (name) => {
 const ledgerFile = (home) => path.join(home, 'state', 'scratch-ledger.jsonl');
 const lockFile = (home) => path.join(home, 'state', 'scratch-ledger.lock');
 
+// Windows creation ticks, or the macOS `ps lstart` text (the shape memcheck parses).
+const validStart = (s) => typeof s === 'string' && (/^\d+$/.test(s) || /^\w{3} \w{3}\s+\d+ \d{2}:\d{2}:\d{2} \d{4}$/.test(s));
 const validEntry = (e) => e && typeof e === 'object'
   && ['dir', 'worktree', 'process'].includes(e.kind)
-  && Number.isInteger(e.owner?.pid) && typeof e.owner?.start === 'string'
-  && (e.kind === 'process' ? Number.isInteger(e.pid) && typeof e.start === 'string' : typeof e.path === 'string' && e.path !== '');
+  && Number.isInteger(e.owner?.pid) && validStart(e.owner?.start)
+  && (e.kind === 'process' ? Number.isInteger(e.pid) && validStart(e.start) : typeof e.path === 'string' && e.path !== '');
 
 // Every line keeps its text; a line that is not a valid entry has entry null and is never acted on.
 function parseLedger(text) {
@@ -161,38 +165,64 @@ function parseLedger(text) {
 
 const nap = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
-// Create-exclusive lock file holding the writer's { pid, start }. A waiter takes it over only when that writer is no
-// longer alive with that start (never by age). shortcut: the check-then-unlink takeover can race with another
-// taker; the loser just fails the write and the caller retries.
+// A lock is created whole: the writer's { pid, start } goes to a temp file that is hard-linked to the lock path, so the
+// lock is never empty or partial and a held lock makes the link fail with EEXIST. A waiter takes a lock over only when
+// its writer is not running, or a fresh table shows that pid with another start (never by age). The takeover runs
+// under a short guard file: inside it the lock is read again and removed only if it still holds the exact dead text,
+// so a lock made by a live writer in between is never removed. A guard older than 30 s is abandoned (its critical
+// section is one read and one unlink). shortcut: two waiters can both remove an abandoned guard and then both enter
+// the guard; the second one still only removes a lock whose text is the dead one.
+function createLock(file, self) {
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(self));
+  try {
+    fs.linkSync(tmp, file);
+    return true;
+  } catch (e) {
+    if (e.code === 'EEXIST') return false;
+    throw e;
+  } finally {
+    try { fs.unlinkSync(tmp); } catch { /* already gone */ }
+  }
+}
+function takeOver(file, deadText) {
+  const guard = `${file}.takeover`;
+  try {
+    fs.closeSync(fs.openSync(guard, 'wx'));
+  } catch (e) {
+    if (e.code !== 'EEXIST') throw e;
+    try { if (Date.now() - fs.statSync(guard).mtimeMs > GUARD_STALE_MS) fs.unlinkSync(guard); } catch { /* someone else did */ }
+    return; // another taker holds the guard (or it was just cleared): look at the lock again
+  }
+  try {
+    if (fs.readFileSync(file, 'utf8') === deadText) fs.unlinkSync(file);
+  } catch { /* the lock is gone or changed hands */ } finally {
+    try { fs.unlinkSync(guard); } catch { /* already gone */ }
+  }
+}
 function acquireLock(file, self, table, readT, waitMs = LOCK_WAIT_MS) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const end = Date.now() + waitMs;
   let verdict = null;
   const holderLive = (h) => {
     if (!alive(h.pid)) return false;
-    // The caller's table first (a table read is slow); a fresh one only for a holder that started after it.
-    const p = table.find((x) => x.pid === h.pid) ?? readT().find((x) => x.pid === h.pid);
-    return !!p && (!p.start || !h.start || sameStart(p.start, h.start));
+    // The caller's table can only confirm a holder: a mismatch in it may be a stale row, so only a fresh read decides death.
+    const known = table.find((x) => x.pid === h.pid);
+    if (known?.start && h.start && sameStart(known.start, h.start)) return true;
+    const p = readT().find((x) => x.pid === h.pid);
+    return !p || !p.start || !h.start || sameStart(p.start, h.start);
   };
   for (;;) {
-    try {
-      const fd = fs.openSync(file, 'wx');
-      try { fs.writeSync(fd, JSON.stringify(self)); } finally { fs.closeSync(fd); }
-      return true;
-    } catch (e) { if (e.code !== 'EEXIST') throw e; }
+    if (createLock(file, self)) return true;
+    if (Date.now() >= end) return false;
     let text;
     try { text = fs.readFileSync(file, 'utf8'); } catch (e) { if (e.code === 'ENOENT') continue; throw e; }
     let holder = null;
-    try { holder = JSON.parse(text); } catch { /* the writer has not finished writing yet */ }
-    if (holder && Number.isInteger(holder.pid)) {
-      if (verdict?.text !== text) verdict = { text, live: holderLive(holder) };
-      else if (verdict.live && !alive(holder.pid)) verdict.live = false;
-      if (!verdict.live) {
-        try { if (fs.readFileSync(file, 'utf8') === text) fs.unlinkSync(file); } catch { /* someone else took it */ }
-        continue;
-      }
-    }
-    if (Date.now() >= end) return false;
+    try { holder = JSON.parse(text); } catch { /* not a lock this version wrote */ }
+    if (!holder || !Number.isInteger(holder.pid)) { takeOver(file, text); nap(10); continue; } // an empty or partial lock is abandoned
+    if (verdict?.text !== text) verdict = { text, live: holderLive(holder) };
+    else if (verdict.live && !alive(holder.pid)) verdict.live = false;
+    if (!verdict.live) { takeOver(file, text); nap(10); continue; }
     nap(40);
   }
 }
@@ -210,6 +240,7 @@ function dropLines(file, drop) {
 }
 
 // ---------- the sweep plan ----------
+const identity = (p) => `${p.pid}:${/^\d+$/.test(p.start) ? BigInt(p.start) / 10n : p.start}`;
 const startNum = (s) => (/^\d+$/.test(s) ? BigInt(s) : null);
 
 // Pure apart from existence checks on the recorded paths. entries are valid ledger entries; table is
@@ -245,7 +276,7 @@ export function planSweep(entries, table, pipes, root, options = {}) {
     else if (liveFolders.some((l) => related(l, e.path))) skips.push({ subject: e.path, reason: 'live' });
     else {
       removing.push(e.path);
-      actions.push({ kind: e.kind === 'dir' ? 'remove-dir' : 'remove-worktree', path: e.path, entry: e });
+      actions.push({ kind: e.kind === 'dir' ? 'remove-dir' : 'remove-worktree', path: e.path, real: canon(e.path), entry: e });
     }
   }
 
@@ -282,6 +313,14 @@ export function planSweep(entries, table, pipes, root, options = {}) {
 }
 
 // ---------- commands ----------
+// --root only narrows: the OS temp folder or a folder inside it, so an item worktree outside temp is never in reach.
+function rootOf(o) {
+  const tmp = canon(os.tmpdir());
+  const root = canon(o['--root'] ?? os.tmpdir());
+  if (!same(root, tmp) && !inside(root, tmp)) throw new Exit(2, `--root must be the OS temp folder (${tmp}) or a folder inside it`);
+  return root;
+}
+
 function parseArgs(argv, spec) {
   const o = {};
   for (let i = 0; i < argv.length; i++) {
@@ -303,6 +342,7 @@ function isLinkedWorktree(p) {
 
 async function add(argv, deps, io) {
   const o = parseArgs(argv, { '--dir': 'value', '--worktree': 'value', '--pid': 'value', '--owner': 'value', '--root': 'value' });
+  const root = rootOf(o);
   const kinds = ['--dir', '--worktree', '--pid'].filter((k) => o[k] !== undefined);
   if (kinds.length !== 1) throw new Exit(2, `give exactly one of --dir, --worktree, --pid\n${USAGE}`);
   const table = await (deps.table ?? readTable)();
@@ -318,7 +358,6 @@ async function add(argv, deps, io) {
     Object.assign(entry, { kind: 'process', pid, start: p.start, name: p.name });
   } else {
     const flag = kinds[0];
-    const root = canon(o['--root'] ?? os.tmpdir());
     const target = o[flag];
     let isDir = false;
     try { isDir = fs.statSync(target).isDirectory(); } catch { /* missing */ }
@@ -354,7 +393,7 @@ function gitRemoveWorktree(p) {
 
 async function sweep(argv, deps, io) {
   const o = parseArgs(argv, { '--apply': 'flag', '--unrecorded-daemons': 'flag', '--root': 'value' });
-  const root = canon(o['--root'] ?? os.tmpdir());
+  const root = rootOf(o);
   const getTable = deps.table ?? readTable;
   const selfPid = deps.selfPid ?? process.pid;
   const home = guardHome();
@@ -395,10 +434,12 @@ async function sweep(argv, deps, io) {
     const fail = (subject, reason) => { failed = 1; io.out(`skip ${subject}: ${reason}`); };
     const kills = plan.actions.filter((a) => a.kind === 'kill');
     if (kills.length) {
-      const uniq = [...new Map(kills.map((a) => [a.pid, { pid: a.pid, start: a.start, name: a.name }])).values()];
-      const got = new Map((await (deps.kill ?? killProcesses)(uniq)).map((r) => [r.pid, r.result]));
+      // One request and one answer per identity (pid plus start): a reused pid recorded twice gets two answers.
+      const uniq = [...new Map(kills.map((a) => [identity(a), { pid: a.pid, start: a.start, name: a.name }])).values()];
+      const answers = await (deps.kill ?? killProcesses)(uniq);
+      const got = new Map(uniq.map((u, i) => [identity(u), answers[i]?.result]));
       for (const a of kills) {
-        const r = got.get(a.pid) ?? 'unreadable';
+        const r = got.get(identity(a)) ?? 'unreadable';
         if (r === 'killed' || r === 'gone') done(a, r);
         else fail(a.pid, r.replace(/^(start-mismatch).*/, '$1'));
       }
@@ -407,6 +448,11 @@ async function sweep(argv, deps, io) {
       if (a.kind === 'drop') done(a, 'dropped');
       else if (a.kind === 'remove-dir' || a.kind === 'remove-worktree') {
         if (!fs.existsSync(a.path)) { done(a, 'already gone'); continue; }
+        // The target must still be the planned folder and inside the root: an ancestor swapped for a junction after the
+        // plan would make the removal follow it out of the root. shortcut: the check and the removal are not atomic, so a
+        // swap inside that gap still escapes; closing it needs a handle-relative delete, which Node does not offer.
+        const now = canon(a.path);
+        if (key(now) !== key(a.real) || !inside(now, root)) { fail(a.path, 'changed since the plan'); continue; }
         let err = '';
         if (a.kind === 'remove-dir') {
           try { fs.rmSync(a.path, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); } catch (e) { err = e.code ?? e.message; }

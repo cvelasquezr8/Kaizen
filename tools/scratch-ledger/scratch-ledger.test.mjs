@@ -686,17 +686,19 @@ wtest('an add started while an apply holds the lock waits, then lands in the fin
   const c = newCase(), o = liveOwner();
   const dir = mk(c.root, 'old'), late = mk(c.root, 'late');
   writeLedger(c, [dirEnt(dir, DEAD)]);
-  let child, exited = false, result;
-  // The callback runs after the plan and before the actions, with the lock held: start a real add and give it time to
-  // reach the lock. Without the lock it would finish and write its line here.
+  let child, exited = false, exitedDuring = null, result;
+  // The callback runs after the plan and before the actions, with the lock held: start a real add and wait up to 7 s
+  // for it to finish. An add that is not blocked finishes within a few seconds (a table read and one write); one
+  // blocked by the lock is still waiting when this wait ends.
   const afterPlan = async () => {
     child = cliAsync(c, ['add', '--dir', late, '--owner', String(o.pid), '--root', c.root]).then((r) => { exited = true; return r; });
-    await sleep(1800);
+    for (let t = 0; t < 7000 && !exited; t += 100) await sleep(100);
+    exitedDuring = exited;
   };
   const r = await inproc(c, ['sweep', '--apply', '--root', c.root], { table: () => withSelf(), pipes: () => [], afterPlan });
   assert.equal(r.code, 0, r.all);
   assert.ok(!fs.existsSync(dir), 'the dead owner folder is removed');
-  assert.equal(exited, false, 'the add has not finished when the apply ends');
+  assert.equal(exitedDuring, false, 'the add is still waiting for the lock while the apply holds it');
   result = await child;
   assert.equal(result.code, 0, result.all);
   assert.ok(fs.existsSync(late));
@@ -782,4 +784,189 @@ test('an apply whose kill answers gone drops the entry and exits 0', async () =>
   const { r, c } = await applyWithKill('gone');
   assert.equal(r.code, 0, r.all);
   assert.deepEqual(ledgerLines(c), []);
+});
+
+// ---------- lock takeover, lock creation, containment at action time, start tokens, root, per-identity kills ----------
+const OWN = () => [proc(4242, 1, 'claude.exe', T(2)), proc(process.pid, 4242, 'node.exe', T(3))];
+const addArgs = (c, dir) => ['add', '--dir', dir, '--owner', '4242', '--root', c.root];
+
+test('taking over a dead writer lock goes through a guard, so a writer that won the race keeps its lock', async () => {
+  const c = newCase();
+  const dir = mk(c.root, 'x');
+  const guard = `${c.lock}.takeover`;
+  const aText = JSON.stringify({ pid: 4242, start: T(2) });
+  fs.mkdirSync(path.dirname(c.lock), { recursive: true });
+  fs.writeFileSync(c.lock, JSON.stringify({ pid: 999991, start: '1' }));
+  const realUnlink = fs.unlinkSync, realAppend = fs.appendFileSync;
+  let aWon = false, guardSeen = false, violated = false;
+  // At the moment this writer removes the dead lock, a competing taker would win if nothing blocked it: with the
+  // takeover guard in place the competitor cannot get in, so it is only counted as blocked.
+  fs.unlinkSync = (p, ...r) => {
+    if (!aWon && path.resolve(String(p)) === path.resolve(c.lock)) {
+      if (fs.existsSync(guard)) guardSeen = true;
+      else { aWon = true; realUnlink(p); fs.writeFileSync(c.lock, aText); }
+    }
+    return realUnlink(p, ...r);
+  };
+  fs.appendFileSync = (p, ...r) => {
+    if (String(p).endsWith('.jsonl') && aWon && !(fs.existsSync(c.lock) && fs.readFileSync(c.lock, 'utf8') === aText)) violated = true;
+    return realAppend(p, ...r);
+  };
+  let r;
+  try { r = await inproc(c, addArgs(c, dir), { table: OWN, selfPid: process.pid }); } finally { fs.unlinkSync = realUnlink; fs.appendFileSync = realAppend; }
+  assert.equal(r.code, 0, r.all);
+  assert.ok(guardSeen, 'the lock is removed only while the takeover guard is held');
+  assert.equal(violated, false, 'a writer that won the race still holds its lock when the ledger is written');
+  assert.equal(ledgerLines(c).length, 1);
+  assert.ok(!fs.existsSync(guard), 'the guard is removed afterwards');
+  assert.ok(!fs.existsSync(c.lock));
+});
+
+test('a takeover guard older than 30 seconds is abandoned and removed', async () => {
+  const c = newCase();
+  const dir = mk(c.root, 'x');
+  const guard = `${c.lock}.takeover`;
+  fs.mkdirSync(path.dirname(c.lock), { recursive: true });
+  fs.writeFileSync(c.lock, JSON.stringify({ pid: 999991, start: '1' }));
+  fs.writeFileSync(guard, '');
+  const old = new Date(Date.now() - 60000);
+  fs.utimesSync(guard, old, old);
+  const r = await inproc(c, addArgs(c, dir), { table: OWN, selfPid: process.pid });
+  assert.equal(r.code, 0, r.all);
+  assert.ok(!fs.existsSync(guard));
+  assert.equal(ledgerLines(c).length, 1);
+});
+
+test('a live holder keeps its lock even when the caller table, read earlier, shows another start for its pid', async () => {
+  const c = newCase();
+  const dir = mk(c.root, 'x');
+  const kid = sleeper();
+  const text = JSON.stringify({ pid: kid.pid, start: T(5) });
+  fs.mkdirSync(path.dirname(c.lock), { recursive: true });
+  fs.writeFileSync(c.lock, text);
+  let calls = 0;
+  // The first table read (the caller's) is stale for that pid; every later read shows the real start.
+  const table = () => { calls++; return [...OWN(), proc(kid.pid, 1, 'node.exe', calls === 1 ? T(4) : T(5))]; };
+  const r = await inproc(c, addArgs(c, dir), { table, selfPid: process.pid });
+  assert.equal(r.code, 1, r.all);
+  assert.equal(ledgerText(c), null);
+  assert.equal(fs.readFileSync(c.lock, 'utf8'), text, 'the live holder keeps its lock');
+});
+
+test('the lock is created whole through a link, never as an empty file that is filled later', async () => {
+  const c = newCase();
+  const dir = mk(c.root, 'x');
+  const realOpen = fs.openSync, realLink = fs.linkSync;
+  const opened = [], linked = [];
+  fs.openSync = (p, ...r) => { opened.push(path.resolve(String(p))); return realOpen(p, ...r); };
+  fs.linkSync = (a, b) => { linked.push({ to: path.resolve(String(b)), text: fs.readFileSync(a, 'utf8') }); return realLink(a, b); };
+  let r;
+  try { r = await inproc(c, addArgs(c, dir), { table: OWN, selfPid: process.pid }); } finally { fs.openSync = realOpen; fs.linkSync = realLink; }
+  assert.equal(r.code, 0, r.all);
+  assert.ok(!opened.includes(path.resolve(c.lock)), 'the lock path is never opened for writing');
+  const made = linked.filter((l) => l.to === path.resolve(c.lock));
+  assert.equal(made.length, 1);
+  assert.deepEqual(JSON.parse(made[0].text), { pid: process.pid, start: T(3) });
+});
+
+for (const [what, content] of [['an empty lock file', ''], ['a partial lock file', '{"pid":12']]) {
+  test(`${what} left by an older version is taken over at once`, async () => {
+    const c = newCase();
+    const dir = mk(c.root, 'x');
+    fs.mkdirSync(path.dirname(c.lock), { recursive: true });
+    fs.writeFileSync(c.lock, content);
+    const t0 = Date.now();
+    const r = await inproc(c, addArgs(c, dir), { table: OWN, selfPid: process.pid });
+    assert.equal(r.code, 0, r.all);
+    assert.ok(Date.now() - t0 < 5000, 'no wait for the lock timeout');
+    assert.equal(ledgerLines(c).length, 1);
+  });
+}
+
+wtest('apply does not delete through an ancestor swapped for a junction after the plan', async () => {
+  const c = newCase();
+  const target = mk(c.root, 'anc', 't');
+  fs.writeFileSync(path.join(target, 'f'), 'scratch');
+  const canary = path.join(mk(c.outside, 't'), 'canary');
+  fs.writeFileSync(canary, 'outside data');
+  const line = JSON.stringify(dirEnt(target, DEAD));
+  writeLedger(c, [line]);
+  const afterPlan = () => {
+    fs.renameSync(path.join(c.root, 'anc'), path.join(c.root, 'anc_moved'));
+    fs.symlinkSync(c.outside, path.join(c.root, 'anc'), 'junction');
+  };
+  const r = await inproc(c, ['sweep', '--apply', '--root', c.root], { table: () => withSelf(), pipes: () => [], afterPlan });
+  assert.equal(r.code, 1, r.all);
+  assert.ok(fs.existsSync(canary), 'the folder outside the root is intact');
+  assert.ok(r.lines.some((l) => l.startsWith('skip ') && l.endsWith(': changed since the plan')), r.all);
+  assert.deepEqual(ledgerLines(c), [line]);
+});
+
+wtest('an owner start that is not a start time makes the line malformed and its folder survives', () => {
+  const c = newCase(), live = liveOwner();
+  const dir = mk(c.root, 'x');
+  const line = JSON.stringify(dirEnt(dir, { pid: live.pid, start: 'not-a-start-time' }));
+  writeLedger(c, [line]);
+  const r = cli(c, ['sweep', '--apply', '--root', c.root]);
+  assert.equal(r.code, 1, r.all);
+  assert.ok(fs.existsSync(dir));
+  assert.ok(r.lines.some((l) => /^skip .+: malformed$/.test(l)), r.all);
+  assert.deepEqual(ledgerLines(c), [line]);
+});
+
+test('a process start that is not a start time makes the line malformed', async () => {
+  const c = newCase();
+  const line = JSON.stringify(procEnt(777001, 'soon', DEAD));
+  writeLedger(c, [line]);
+  const r = await inproc(c, ['sweep', '--apply', '--root', c.root], { table: () => withSelf(proc(777001, 1, 'node.exe', T(5))), pipes: () => [], kill: () => { throw new Error('must not kill'); } });
+  assert.equal(r.code, 1, r.all);
+  assert.ok(r.lines.some((l) => /^skip .+: malformed$/.test(l)), r.all);
+  assert.deepEqual(ledgerLines(c), [line]);
+});
+
+wtest('add refuses a root that is not the OS temp folder or inside it', () => {
+  const c = newCase(), o = liveOwner();
+  const dir = mk(c.outside, 'item-work');
+  // The OS temp folder is the case root; the wider parent is not allowed as --root.
+  const r = cli(c, ['add', '--dir', dir, '--owner', String(o.pid), '--root', c.base], { TEMP: c.root, TMP: c.root, TMPDIR: c.root });
+  assert.equal(r.code, 2, r.all);
+  assert.equal(ledgerText(c), null);
+});
+
+wtest('sweep refuses a root that is not the OS temp folder or inside it and removes nothing', async () => {
+  const c = newCase();
+  const dead = await deadOwner();
+  const dir = mk(c.outside, 'item-work');
+  const line = JSON.stringify(dirEnt(dir, dead));
+  writeLedger(c, [line]);
+  const r = cli(c, ['sweep', '--apply', '--root', c.base], { TEMP: c.root, TMP: c.root, TMPDIR: c.root });
+  assert.equal(r.code, 2, r.all);
+  assert.ok(fs.existsSync(dir));
+  assert.deepEqual(ledgerLines(c), [line]);
+});
+
+for (const order of ['matching entry first', 'matching entry last']) {
+  test(`two dead-owner entries with the same pid and different starts each get their own kill result (${order})`, async () => {
+    const c = newCase();
+    const P = 777777;
+    const good = JSON.stringify(procEnt(P, T(7), owner(555, 1))), bad = JSON.stringify(procEnt(P, T(6), owner(554, 1)));
+    writeLedger(c, order === 'matching entry first' ? [good, bad] : [bad, good]);
+    const asked = [];
+    const kill = (list) => { asked.push(...list); return list.map(({ pid, start }) => ({ pid, result: start === T(7) ? 'killed' : 'start-mismatch 1' })); };
+    const r = await inproc(c, ['sweep', '--apply', '--root', c.root], { table: () => withSelf(proc(P, 1, 'node.exe', T(7))), pipes: () => [], kill });
+    assert.deepEqual(asked.map((a) => a.start).sort(), [T(6), T(7)].sort(), 'each identity is asked about');
+    assert.equal(r.code, 1, r.all);
+    assert.deepEqual(ledgerLines(c), [bad], 'only the matching identity is dropped');
+    assert.ok(r.lines.includes(`skip ${P}: start-mismatch`), r.all);
+  });
+}
+
+wtest('the kill answers each listed identity separately when a pid is listed twice', async () => {
+  const { killProcesses } = await load();
+  const p = sleeper();
+  const [start] = startsOf(p.pid);
+  const res = killProcesses([{ pid: p.pid, start: String(BigInt(start) + 10n) }, { pid: p.pid, start }]);
+  assert.match(res[0].result, /^start-mismatch/);
+  assert.equal(res[1].result, 'killed');
+  assert.ok(await waitGone(p.pid));
 });
