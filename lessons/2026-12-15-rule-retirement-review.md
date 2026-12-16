@@ -17,7 +17,7 @@ Totals: candidates 93; retire 0, merge 17, reword 10, reinforce 54, repair 7, ke
 
 ## What the review found
 - Retire outright: none. Each candidate either needs a stronger mechanism, or another control already does its job.
-- The single strongest fix is one close check per task (ledger rows, audits, lessons, plan judge total, teach-back, memory mirror): the task that builds it owns 16 rows, 8 of them through the close check itself.
+- The single strongest fix is one close check per task (ledger rows, audits, lessons, plan judge total, teach-back, memory mirror): the task that builds it owns 16 rows, 9 of them through the close check itself.
 - Guard rules in log mode are right in intent but noisy: most flags come from approved places (the notes repo branch, the agent's own temp folders, paths the read-only helpers need). Allowlist those, then enforce or ask.
 - Skills that restate a method file, or that another live skill, a live check or a plugin already carries, did not run when their trigger happened: the method text was followed instead. Merging them removes a dormant copy without losing a rule.
 - On-demand skills whose trigger never happened in two weeks are kept with a re-review date; silence is not evidence against them.
