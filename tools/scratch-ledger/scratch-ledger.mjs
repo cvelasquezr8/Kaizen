@@ -12,6 +12,7 @@
 // process (PID + start time) that recorded it: the owner is alive only while a process with that PID and that start
 // time runs. Command lines are only tested for `--type=` inside PowerShell and never printed or saved.
 import { spawnSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -170,8 +171,9 @@ const nap = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0,
 // its writer is not running, or a fresh table shows that pid with another start (never by age). The takeover runs
 // under a short guard file: inside it the lock is read again and removed only if it still holds the exact dead text,
 // so a lock made by a live writer in between is never removed. A guard older than 30 s is abandoned (its critical
-// section is one read and one unlink). shortcut: two waiters can both remove an abandoned guard and then both enter
-// the guard; the second one still only removes a lock whose text is the dead one.
+// section is one read and one unlink). shortcut: if a taker crashed inside the guard, two waiters can clear the
+// abandoned guard at once and both enter it; the second can then remove a lock that a live writer just made, and that
+// writer's next lock check fails or retries. That needs a crash inside a few microseconds of code, so it stays.
 function createLock(file, self) {
   const tmp = `${file}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(self));
@@ -216,7 +218,8 @@ function acquireLock(file, self, table, readT, waitMs = LOCK_WAIT_MS) {
     if (createLock(file, self)) return true;
     if (Date.now() >= end) return false;
     let text;
-    try { text = fs.readFileSync(file, 'utf8'); } catch (e) { if (e.code === 'ENOENT') continue; throw e; }
+    // Windows answers EPERM for a lock file that is being deleted: look again, like for a lock that is gone.
+    try { text = fs.readFileSync(file, 'utf8'); } catch (e) { if (e.code === 'ENOENT' || e.code === 'EPERM') { nap(10); continue; } throw e; }
     let holder = null;
     try { holder = JSON.parse(text); } catch { /* not a lock this version wrote */ }
     if (!holder || !Number.isInteger(holder.pid)) { takeOver(file, text); nap(10); continue; } // an empty or partial lock is abandoned
@@ -237,6 +240,51 @@ function dropLines(file, drop) {
   const tmp = `${file}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, keep.length ? `${keep.join('\n')}\n` : '');
   fs.renameSync(tmp, file);
+}
+
+// ---------- removal that never follows a link ----------
+const RETRY = ['EBUSY', 'EPERM', 'ENOTEMPTY'];
+// A file may still be held for a moment (a daemon that was just killed): retry a few times.
+const retry = (fn) => {
+  for (let i = 0; ; i++) {
+    try { return fn(); } catch (e) {
+      if (i >= 10 || !RETRY.includes(e.code)) throw e;
+      nap(200);
+    }
+  }
+};
+const unlessGone = (fn) => { try { fn(); } catch (e) { if (e.code !== 'ENOENT') throw e; } };
+
+// Removes a folder tree without ever following a link: a symlink or junction is unlinked, never entered. Before each
+// directory is read its real path must still be the expected one under the staged folder. shortcut: a directory
+// replaced by a junction between that check and its read is still followed once; the window is one check per
+// directory (not the whole removal) and the folder is already out of every path an outsider could swap.
+function removeTree(dir, expected) {
+  if (key(canon(dir)) !== key(expected)) throw Object.assign(new Error('changed during removal'), { code: 'changed during removal' });
+  for (const name of fs.readdirSync(dir)) {
+    const p = path.join(dir, name);
+    let st;
+    try { st = fs.lstatSync(p); } catch (e) { if (e.code === 'ENOENT') continue; throw e; }
+    if (st.isSymbolicLink()) unlessGone(() => { try { retry(() => fs.unlinkSync(p)); } catch { retry(() => fs.rmdirSync(p)); } }); // a directory junction on Windows
+    else if (st.isDirectory()) removeTree(p, path.join(expected, name));
+    else unlessGone(() => retry(() => fs.unlinkSync(p)));
+  }
+  unlessGone(() => retry(() => fs.rmdirSync(dir)));
+}
+
+// Moves the folder out of its path into the root first (same volume, atomic): a swap of any ancestor of the old path
+// after the rename can no longer redirect the removal. Returns '' or the error to report.
+function removeDir(p, root, io) {
+  const staged = path.join(root, `.scratch-sweep-${process.pid}-${randomBytes(4).toString('hex')}`);
+  try { retry(() => fs.renameSync(p, staged)); } catch (e) { return e.code ?? e.message; }
+  try {
+    if (key(canon(staged)) !== key(staged)) throw Object.assign(new Error('x'), { code: 'changed during removal' });
+    removeTree(staged, staged);
+    return '';
+  } catch (e) {
+    io.err(`staged folder left at ${staged}`);
+    return e.code ?? e.message;
+  }
 }
 
 // ---------- the sweep plan ----------
@@ -449,13 +497,13 @@ async function sweep(argv, deps, io) {
       else if (a.kind === 'remove-dir' || a.kind === 'remove-worktree') {
         if (!fs.existsSync(a.path)) { done(a, 'already gone'); continue; }
         // The target must still be the planned folder and inside the root: an ancestor swapped for a junction after the
-        // plan would make the removal follow it out of the root. shortcut: the check and the removal are not atomic, so a
-        // swap inside that gap still escapes; closing it needs a handle-relative delete, which Node does not offer.
+        // plan would make the removal follow it out of the root. A folder is then moved into the root before it is
+        // removed (removeDir), so a swap during the removal cannot redirect it.
         const now = canon(a.path);
         if (key(now) !== key(a.real) || !inside(now, root)) { fail(a.path, 'changed since the plan'); continue; }
         let err = '';
         if (a.kind === 'remove-dir') {
-          try { fs.rmSync(a.path, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); } catch (e) { err = e.code ?? e.message; }
+          err = removeDir(a.path, root, io);
         } else err = gitRemoveWorktree(a.path);
         if (!err && fs.existsSync(a.path)) err = 'still exists after removal';
         if (err) fail(a.path, err); else done(a, 'removed');

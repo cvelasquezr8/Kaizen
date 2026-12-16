@@ -970,3 +970,73 @@ wtest('the kill answers each listed identity separately when a pid is listed twi
   assert.equal(res[1].result, 'killed');
   assert.ok(await waitGone(p.pid));
 });
+
+// ---------- removal that no swapped ancestor can redirect ----------
+// A folder with a stable target plus an outside folder holding canary files of the same names.
+function swapCase(count) {
+  const c = newCase();
+  const target = mk(c.root, 'anc', 't');
+  const canaries = mk(c.outside, 't');
+  for (let i = 0; i < count; i++) {
+    fs.writeFileSync(path.join(target, `f${i}`), 'scratch');
+    fs.writeFileSync(path.join(canaries, `f${i}`), 'outside');
+  }
+  const line = JSON.stringify(dirEnt(target, DEAD));
+  writeLedger(c, [line]);
+  return { c, target, canaries, line };
+}
+
+wtest('an ancestor swapped for a junction while the folder is being removed cannot redirect the removal outside the root', async () => {
+  const { c, target, canaries } = swapCase(300);
+  const anc = path.join(c.root, 'anc');
+  const realRm = fs.rmSync, realRename = fs.renameSync;
+  let swapped = false;
+  const swap = () => {
+    if (swapped) return;
+    swapped = true;
+    realRename(anc, path.join(c.root, 'anc_moved'));
+    fs.symlinkSync(c.outside, anc, 'junction');
+  };
+  // The swap happens at the first step of the removal, whichever way the tool removes: when it starts removing the
+  // folder in place, or right after it moves the folder out of its path.
+  fs.rmSync = (p, ...r) => { if (path.resolve(String(p)).toLowerCase() === target.toLowerCase()) swap(); return realRm(p, ...r); };
+  fs.renameSync = (a, b) => { const res = realRename(a, b); if (path.resolve(String(a)).toLowerCase() === target.toLowerCase()) swap(); return res; };
+  let r;
+  try { r = await inproc(c, ['sweep', '--apply', '--root', c.root], { table: () => withSelf(), pipes: () => [] }); } finally { fs.rmSync = realRm; fs.renameSync = realRename; }
+  assert.ok(swapped, 'setup: the swap ran');
+  assert.equal(fs.readdirSync(canaries).length, 300, 'every file outside the root survives');
+  assert.ok(r.code === 0 || r.lines.some((l) => l.startsWith('skip ')), r.all);
+});
+
+wtest('a rename failure keeps the entry, reports the error code and exits 1', async () => {
+  const { c, target, line } = swapCase(3);
+  const realRename = fs.renameSync;
+  fs.renameSync = (a, b) => {
+    if (path.resolve(String(a)).toLowerCase() === target.toLowerCase()) throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+    return realRename(a, b);
+  };
+  let r;
+  try { r = await inproc(c, ['sweep', '--apply', '--root', c.root], { table: () => withSelf(), pipes: () => [] }); } finally { fs.renameSync = realRename; }
+  assert.equal(r.code, 1, r.all);
+  assert.ok(r.lines.includes(`skip ${target}: EBUSY`), r.all);
+  assert.ok(fs.existsSync(path.join(target, 'f0')), 'the folder is untouched');
+  assert.deepEqual(ledgerLines(c), [line]);
+});
+
+wtest('a junction nested inside the folder is unlinked without touching its target or anything inside it', async () => {
+  const c = newCase();
+  const dead = await deadOwner();
+  const outside = mk(c.outside, 'keep');
+  fs.writeFileSync(path.join(outside, 'a.txt'), 'a');
+  fs.writeFileSync(path.join(mk(outside, 'deep'), 'b.txt'), 'b');
+  const dir = mk(c.root, 'withlinks', 'sub', 'sub2');
+  fs.writeFileSync(path.join(dir, 'f.txt'), 'x');
+  fs.symlinkSync(outside, path.join(dir, 'link'), 'junction');
+  writeLedger(c, [dirEnt(path.join(c.root, 'withlinks'), dead)]);
+  const r = cli(c, ['sweep', '--apply', '--root', c.root]);
+  assert.equal(r.code, 0, r.all);
+  assert.ok(!fs.existsSync(path.join(c.root, 'withlinks')));
+  assert.equal(fs.readFileSync(path.join(outside, 'a.txt'), 'utf8'), 'a');
+  assert.equal(fs.readFileSync(path.join(outside, 'deep', 'b.txt'), 'utf8'), 'b');
+  assert.deepEqual(fs.readdirSync(c.root).filter((n) => n.startsWith('.scratch-sweep-')), [], 'no staged folder is left behind');
+});
