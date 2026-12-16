@@ -35,7 +35,9 @@ const RUN_LOG_MAX = 10 * 1024 * 1024; // past this size runs.jsonl moves to runs
 const SLOW_RUN_MS = 2000; // a run over this gets slow: true: node start plus the rules came close to the 5 s hook timeout
 
 class InfraFailure extends Error {}
-class BudgetExceeded extends InfraFailure {} // answered as a deny, not exit 1: Claude Code would block the call with no log row
+// Answered as a deny, not exit 1: Claude Code would block the call with no log row. Exported so a guard can signal that a
+// subprocess it started was killed by its own timeout (a process cut short before the deadline is still an overrun).
+export class BudgetExceeded extends InfraFailure {}
 
 // The guard home is the kaizen/ folder the guard was installed into (<target>/kaizen/hooks/lib/guard-core.mjs, with the
 // installer's manifest.json two folders up), so a project-scope install keeps its own config, log and state. A copy run
@@ -165,7 +167,7 @@ export function withState(session, change, deadline = Infinity) {
           fs.rmSync(stale, { force: true });
         }
       } catch { /* released or broken by another hook meanwhile */ }
-      if (Date.now() > giveUp) throw giveUp === deadline ? new BudgetExceeded('cannot lock the guard state before the deadline') : new InfraFailure('cannot lock the guard state: timed out');
+      if (Date.now() > giveUp) throw new BudgetExceeded('cannot lock the guard state: timed out'); // the wait cap may end before the deadline: still an overrun
       sleepSync(5 + Math.floor(Math.random() * 15));
     }
   }

@@ -114,6 +114,22 @@ test('a deny finding behind a held state lock: the lock wait stops at the deadli
   budgetDenied(home, timed(home, call('BAD')));
 });
 
+// At the shipped budget the lock wait cap (3 s) ends before the deadline: that is still an overrun, never exit 1.
+test('a deny finding behind a held state lock at the default budget: guard-budget deny, exit 0, before the hook timeout', () => {
+  const home = newHomeEnforced();
+  writeJson(`${statePath(home)}.lock`, 'held by another hook');
+  const t = performance.now();
+  const r = run(home, call('BAD'));
+  const ms = performance.now() - t;
+  assert.equal(r.status, 0, r.stderr);
+  const d = decision(r);
+  assert.equal(d.permissionDecision, 'deny');
+  assert.match(d.permissionDecisionReason, /^fixture-guard could not finish in 4000 ms; retry the call, and tell the orchestrator if it repeats/);
+  assert.deepEqual(logLines(home).map((l) => [l.guard, l.rule, l.verdict]), [['fixture-guard', 'guard-budget', 'deny']]);
+  assert.ok(ms < 5000, `took ${ms} ms`);
+  assert.equal(fs.existsSync(statePath(home)), false, 'a budget deny never touches the counters');
+});
+
 // (a rule that throws well inside the budget still exits 1: see "a rule that throws exits 1")
 test('a rule that throws after the deadline is a budget deny', () => {
   const home = newHome();

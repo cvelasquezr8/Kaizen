@@ -6,7 +6,7 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { runGuard, guardHome } from '../lib/guard-core.mjs';
+import { runGuard, guardHome, BudgetExceeded } from '../lib/guard-core.mjs';
 import { parse } from '../lib/shell-parse.mjs';
 import { normalizePath, isInside, sensitiveKind } from '../lib/path-policy.mjs';
 import { tokenClass } from '../lib/token-shapes.mjs';
@@ -51,6 +51,7 @@ function git(dir, env, args, okStatus = [0]) {
   const r = spawnSync('git', ['-c', 'core.fsmonitor=false', '-c', 'core.quotepath=off', ...args], {
     cwd: dir, encoding: 'utf8', timeout: Math.max(1, Math.min(2500, deadline - Date.now())), maxBuffer: 1 << 26, env: { ...process.env, ...env, GIT_OPTIONAL_LOCKS: '0' },
   });
+  if (r.error?.code === 'ETIMEDOUT') throw new BudgetExceeded(`git ${args[0]} timed out`); // killed by its own timeout, maybe before the deadline: an overrun
   if (r.error || r.status === null) throw new Error(`git ${args[0]} could not run: ${r.error?.message ?? 'timed out'}`);
   if (!okStatus.includes(r.status)) throw new Error(`git ${args[0]} failed: ${r.stderr.trim().slice(0, 200)}`);
   return r;
