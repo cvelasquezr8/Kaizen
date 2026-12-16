@@ -17,7 +17,7 @@ const W = fwd(path.join(root, 'work')); // the cwd of most calls; holds fake sec
 const fix = (s) => s.replace(/<([A-Za-z])>/g, '$1:');
 const q = (s) => `'${s.replace(/'/g, "'\\''")}'`;
 const put = (rel, text = 'fake\n') => { const f = `${W}/${rel}`; fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, text); };
-const git = (cwd, ...args) => assert.equal(spawnSync('git', args, { cwd, encoding: 'utf8' }).status, 0, `git ${args.join(' ')}`);
+const git = (cwd, ...args) => assert.equal(spawnSync('git', ['-c', 'core.fsmonitor=false', ...args], { cwd, encoding: 'utf8' }).status, 0, `git ${args.join(' ')}`);
 // Token fixtures are built from pieces so this file holds no literal token prefix.
 const T = {
   'github-token': ['gh', 'p_', 'a'.repeat(36)].join(''),

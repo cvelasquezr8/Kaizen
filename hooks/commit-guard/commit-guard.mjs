@@ -47,7 +47,8 @@ let deadline = Infinity;
 
 // git in `dir`. Any failure is an error: a commit that cannot be inspected is not let through.
 function git(dir, env, args, okStatus = [0]) {
-  const r = spawnSync('git', ['-c', 'core.quotepath=off', ...args], {
+  // The guard only reads: fsmonitor would start a daemon in every repo it inspects and change the git process count.
+  const r = spawnSync('git', ['-c', 'core.fsmonitor=false', '-c', 'core.quotepath=off', ...args], {
     cwd: dir, encoding: 'utf8', timeout: Math.max(1, Math.min(2500, deadline - Date.now())), maxBuffer: 1 << 26, env: { ...process.env, ...env, GIT_OPTIONAL_LOCKS: '0' },
   });
   if (r.error || r.status === null) throw new Error(`git ${args[0]} could not run: ${r.error?.message ?? 'timed out'}`);

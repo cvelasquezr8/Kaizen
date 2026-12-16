@@ -7,6 +7,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseHatch, withState } from './guard-core.mjs';
 import { tokenClass } from './token-shapes.mjs';
+import * as guardCore from './guard-core.mjs';
 
 const core = pathToFileURL(fileURLToPath(new URL('./guard-core.mjs', import.meta.url))).href;
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-guard-core-'));
@@ -30,6 +31,7 @@ runGuard({
     { name: 'explodes', check: (c) => { if (has(c, 'THROW')) throw new Error('boom'); } },
     { name: 'slow', check: async (c) => { if (has(c, 'SLOW')) await sleep(2000); } },
     { name: 'laggy', check: async (c) => { if (has(c, 'LAGGY')) await sleep(3500); } },
+    { name: 'run-slow', check: async (c) => { if (has(c, 'RUNSLOW')) await sleep(2100); } },
     { name: 'busy', check: (c) => { if (has(c, 'BUSY')) while (Date.now() < c.deadline); } },
     { name: 'throws-late', check: (c) => { if (has(c, 'LATE')) { while (Date.now() < c.deadline); throw new Error('late boom'); } } },
     { name: 'secret-seen', check: (c) => has(c, 'SECRET') && { verdict: 'deny', reason: 'a token was found', tokenClass: 'github-token' } },
@@ -150,6 +152,134 @@ test('a failed log write exits 1 and prints no decision', () => {
   assert.equal(r.stdout, '');
 });
 
+// Run log: every answered run leaves one line in logs/runs.jsonl, whatever the verdict, so a guard that never flags anything still shows it ran.
+const RUN_LOG_MAX = 10 * 1024 * 1024;
+const runLines = (home) => {
+  const file = path.join(home, 'logs', 'runs.jsonl');
+  return fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
+};
+
+test('two calls in one session leave two run lines with their two tool_use_id values', () => {
+  const home = newHome();
+  silent(run(home, call('ls', { tool_use_id: 'toolu_one' })));
+  silent(run(home, call('ls -la', { tool_use_id: 'toolu_two' })));
+  const lines = runLines(home);
+  assert.deepEqual(lines.map((l) => l.toolUseId), ['toolu_one', 'toolu_two']);
+  for (const l of lines) {
+    assert.equal(l.component, 'fixture-guard');
+    assert.equal(l.session, 's1');
+    assert.equal(l.verdict, 'allow');
+    assert.ok(Number.isFinite(l.ms) && l.ms >= 0 && l.ms < 2000, `ms ${l.ms}`);
+    assert.ok(!Number.isNaN(Date.parse(l.time)));
+    assert.equal('slow' in l, false);
+  }
+});
+
+test('a call without tool_use_id logs toolUseId null, and a run line never carries the command or a reason', () => {
+  const home = newHomeEnforced();
+  const r = run(home, call('BAD SECRETWORD'));
+  assert.equal(decision(r).permissionDecision, 'deny');
+  const [line, ...more] = runLines(home);
+  assert.equal(more.length, 0);
+  assert.equal(line.toolUseId, null);
+  assert.deepEqual(Object.keys(line).sort(), ['component', 'ms', 'session', 'time', 'toolUseId', 'verdict']);
+  assert.doesNotMatch(JSON.stringify(line), /SECRETWORD|bad thing found/);
+});
+
+test('allow, ask, deny, would-deny and a budget deny each leave exactly one run line with the answered verdict', () => {
+  const cases = [
+    ['ls', {}, 'allow', true],
+    ['ASK', {}, 'ask', true],
+    ['BAD', {}, 'deny', true],
+    ['BAD', {}, 'allow', false], // log mode: the finding is only logged, the call is allowed
+    ['BUSY', { FIXTURE_BUDGET_MS: String(BUDGET_MS) }, 'deny', true],
+  ];
+  for (const [command, env, verdict, enforced] of cases) {
+    const home = enforced ? newHomeEnforced() : newHome();
+    const r = run(home, call(command, { tool_use_id: 'toolu_x' }), env);
+    assert.equal(r.status, 0, r.stderr);
+    const lines = runLines(home);
+    assert.equal(lines.length, 1, `${command} ${verdict}`);
+    assert.equal(lines[0].verdict, verdict, `${command} ${verdict}`);
+    assert.equal(lines[0].toolUseId, 'toolu_x');
+  }
+});
+
+test('an infrastructure failure writes no run line', () => {
+  const home = newHome();
+  assert.equal(run(home, 'not json').status, 1);
+  assert.equal(run(home, call('ls'), { KAIZEN_GUARD_FORCE_FAIL: 'fixture-guard' }).status, 1);
+  assert.deepEqual(runLines(home), []);
+});
+
+test('a run line that cannot be written is noted on stderr and the guard still answers', () => {
+  const home = newHomeEnforced();
+  fs.mkdirSync(path.join(home, 'logs', 'runs.jsonl'), { recursive: true });
+  const r = run(home, call('BAD'));
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(decision(r).permissionDecision, 'deny');
+  assert.match(r.stderr, /fixture-guard: cannot write the run log/);
+  assert.equal(logLines(home).length, 1, 'the decision log is unaffected');
+});
+
+test('a run log over 10 MB is renamed to runs.1.jsonl before the append, replacing an older one', () => {
+  const home = newHome();
+  const logs = path.join(home, 'logs');
+  fs.mkdirSync(logs, { recursive: true });
+  fs.writeFileSync(path.join(logs, 'runs.jsonl'), Buffer.alloc(RUN_LOG_MAX + 1, 'x'));
+  fs.writeFileSync(path.join(logs, 'runs.1.jsonl'), 'older generation\n');
+  silent(run(home, call('ls', { tool_use_id: 'toolu_after' })));
+  assert.equal(fs.statSync(path.join(logs, 'runs.1.jsonl')).size, RUN_LOG_MAX + 1);
+  assert.deepEqual(runLines(home).map((l) => l.toolUseId), ['toolu_after']);
+});
+
+test('a run log at or under 10 MB is appended to without rotation', () => {
+  const home = newHome();
+  const logs = path.join(home, 'logs');
+  fs.mkdirSync(logs, { recursive: true });
+  fs.writeFileSync(path.join(logs, 'runs.jsonl'), `${'x'.repeat(RUN_LOG_MAX - 1)}\n`);
+  silent(run(home, call('ls')));
+  assert.equal(fs.existsSync(path.join(logs, 'runs.1.jsonl')), false);
+  assert.ok(fs.statSync(path.join(logs, 'runs.jsonl')).size > RUN_LOG_MAX);
+});
+
+test('a run over 2000 ms gets slow: true on its run line and adds no row to the decision log', () => {
+  const home = newHome();
+  silent(run(home, call('RUNSLOW'), { FIXTURE_BUDGET_MS: '8000' }));
+  const [line] = runLines(home);
+  assert.equal(line.slow, true);
+  assert.ok(line.ms > 2000, `ms ${line.ms}`);
+  assert.deepEqual(logLines(home), []);
+});
+
+test('logRun is usable without runGuard: it appends a run line and returns true, or returns false instead of throwing', () => {
+  const home = newHome();
+  process.env.KAIZEN_GUARD_HOME = home;
+  try {
+    assert.equal(guardCore.logRun('other-hook', { session: 's9', toolUseId: 'toolu_y', ms: 12 }), true);
+    assert.equal(guardCore.logRun('other-hook', { ms: 3000 }), true);
+    fs.rmSync(path.join(home, 'logs'), { recursive: true });
+    fs.writeFileSync(path.join(home, 'logs'), 'a file where the log folder should be');
+    assert.equal(guardCore.logRun('other-hook', { ms: 1 }), false);
+  } finally {
+    delete process.env.KAIZEN_GUARD_HOME;
+  }
+});
+
+test('logRun writes component, session, toolUseId, ms and slow on one line', () => {
+  const home = newHome();
+  process.env.KAIZEN_GUARD_HOME = home;
+  try {
+    guardCore.logRun('other-hook', { session: 's9', toolUseId: 'toolu_y', ms: 12 });
+    guardCore.logRun('other-hook', { ms: 3000 });
+  } finally {
+    delete process.env.KAIZEN_GUARD_HOME;
+  }
+  const [a, b] = runLines(home);
+  assert.deepEqual({ ...a, time: 'T' }, { time: 'T', session: 's9', component: 'other-hook', toolUseId: 'toolu_y', ms: 12 });
+  assert.deepEqual({ ...b, time: 'T' }, { time: 'T', session: '', component: 'other-hook', toolUseId: null, ms: 3000, slow: true });
+});
+
 test('an invalid guards.json exits 1', () => {
   const cases = [
     'not json',
@@ -185,10 +315,12 @@ test('a missing guards.json means log mode: nothing on stdout, a would-deny line
   assert.ok(!Number.isNaN(Date.parse(line.time)));
 });
 
-test('a clean call writes nothing, not even the home folder', () => {
+test('a clean call writes no decision row and no counter state, only its run line', () => {
   const home = newHome();
   silent(run(home, call('ls -la')));
-  assert.equal(fs.existsSync(home), false);
+  assert.deepEqual(logLines(home), []);
+  assert.equal(fs.existsSync(path.join(home, 'state')), false);
+  assert.equal(runLines(home).length, 1);
 });
 
 test('enforce mode denies with JSON that carries a Recover line', () => {

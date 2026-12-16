@@ -14,6 +14,9 @@
 // Time: the budget counts from process start. ctx.deadline is its end as an absolute Date.now() value; a rule that loops
 // or starts a process checks it. A guard that runs out of time (a rule or the state lock overran, or a rule threw after
 // the deadline) is not an infrastructure failure: it answers deny, logs the rule guard-budget and exits 0.
+// Run log: every run (allow, ask, deny, budget deny) appends one line to logs/runs.jsonl, so a guard that flags nothing still
+// shows it ran. logRun is exported for hooks that do not use runGuard. A failed write is noted on stderr and never fails the run:
+// the decision log is the fail-closed path.
 // Environment, for tests only: KAIZEN_GUARD_HOME replaces the guard home (guards.json, logs/, state/);
 // KAIZEN_GUARD_FORCE_FAIL=<guard name> makes that guard (and no other) fail at once.
 import fs from 'node:fs';
@@ -28,6 +31,8 @@ const DEFAULT_BUDGET_MS = 4000; // the hook timeout in settings.json is 5 s; nod
 const LOCK_WAIT_MS = 3000;
 const LOCK_STALE_MS = 10000;
 const HATCH_LOG_MAX = 200;
+const RUN_LOG_MAX = 10 * 1024 * 1024; // past this size runs.jsonl moves to runs.1.jsonl (one generation kept)
+const SLOW_RUN_MS = 2000; // a run over this gets slow: true: node start plus the rules came close to the 5 s hook timeout
 
 class InfraFailure extends Error {}
 class BudgetExceeded extends InfraFailure {} // answered as a deny, not exit 1: Claude Code would block the call with no log row
@@ -110,6 +115,28 @@ function writeLog(entry) {
     throw new InfraFailure(`cannot write the guard log: ${e.message}`);
   }
 }
+
+// Appends { time, session, component, toolUseId, ms } (plus slow: true over SLOW_RUN_MS and any extra field) to logs/runs.jsonl.
+// Never throws: returns false and notes stderr when the line cannot be written.
+export function logRun(component, { session = '', toolUseId = null, ms = null, ...extra } = {}) {
+  try {
+    const dir = path.join(guardHome(), 'logs');
+    const file = path.join(dir, 'runs.jsonl');
+    fs.mkdirSync(dir, { recursive: true });
+    try {
+      if (fs.statSync(file).size > RUN_LOG_MAX) fs.renameSync(file, path.join(dir, 'runs.1.jsonl'));
+    } catch (e) {
+      if (e.code !== 'ENOENT') throw e;
+    }
+    fs.appendFileSync(file, `${JSON.stringify({ time: new Date().toISOString(), session: String(session ?? ''), component, toolUseId, ms, ...(ms > SLOW_RUN_MS ? { slow: true } : {}), ...extra })}\n`);
+    return true;
+  } catch (e) {
+    try { fs.writeSync(2, `${component}: cannot write the run log: ${e.message}\n`); } catch { /* nothing left to report to */ }
+    return false;
+  }
+}
+
+const logGuardRun = (name, input, verdict) => logRun(name, { session: input.session_id, toolUseId: typeof input.tool_use_id === 'string' ? input.tool_use_id : null, ms: Math.round(performance.now()), verdict });
 
 const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
@@ -201,6 +228,7 @@ function budgetDeny(name, input, caller, budgetMs) {
   const reason = `${name} could not finish in ${budgetMs} ms; retry the call, and tell the orchestrator if it repeats`;
   writeLog({ time: new Date().toISOString(), session: String(input.session_id ?? ''), caller, guard: name, rule: 'guard-budget', verdict: 'deny', hatch: null, allowlist: null, reason });
   respond(input, 'deny', `${reason}.`);
+  logGuardRun(name, input, 'deny');
   process.exit(0);
 }
 
@@ -208,6 +236,7 @@ export async function runGuard({ name, rules, budgetMs = DEFAULT_BUDGET_MS }) {
   const deadline = Math.floor(Date.now() - performance.now()) + budgetMs; // whole ms (a child process timeout must be an integer); performance.now() counts from process start, so node start-up is inside the budget
   let input;
   let caller;
+  let answered = 'allow'; // the decision the run line records; a finding that is only logged answers allow
   try {
     if (process.env.KAIZEN_GUARD_FORCE_FAIL === name) throw new InfraFailure('forced failure (tests only)');
     input = readInput();
@@ -247,6 +276,7 @@ export async function runGuard({ name, rules, budgetMs = DEFAULT_BUDGET_MS }) {
     });
     const answer = (verdict, f, reason, recover) => {
       const text = `${reason} Recover: ${recover ?? f.recover ?? 'stop and ask the orchestrator.'}`;
+      answered = verdict;
       respond(input, verdict, text);
     };
 
@@ -299,5 +329,8 @@ export async function runGuard({ name, rules, budgetMs = DEFAULT_BUDGET_MS }) {
     }
     try { fs.writeSync(2, `${name}: ${e.message}\n`); } catch { /* nothing left to report to */ }
     process.exit(1);
+  } finally {
+    // reached by every answered run; the exits above (infrastructure failure, budget deny) never get here
+    logGuardRun(name, input, answered);
   }
 }
