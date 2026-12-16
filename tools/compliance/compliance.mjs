@@ -124,7 +124,7 @@ function gateGaps(dir, found, row) {
   if (!delivered.length) out.push('task row names no delivered: <sha or digest>');
   else if (delivered.length > 1) out.push(`task row names ${delivered.length} delivered values`);
   else for (const { rel, candidate } of Object.values(last)) if (!sameWork(candidate, delivered[0])) out.push(`${rel} gate candidate ${candidate} is not the delivered ${delivered[0]}`);
-  if (last.validator && last.codex && last.validator.candidate !== last.codex.candidate) out.push(`validator and codex gates name different candidates: ${last.validator.candidate} and ${last.codex.candidate}`);
+  if (last.validator && last.codex && !sameWork(last.validator.candidate, last.codex.candidate)) out.push(`validator and codex gates name different candidates: ${last.validator.candidate} and ${last.codex.candidate}`);
   return out;
 }
 

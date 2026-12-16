@@ -1,7 +1,7 @@
 # task-close-check
 Stop hook. Silent unless a task was closed without its two audit reports or without a memory save, or a Change was left without its closing record.
 
-- Reads the transcript and collects every `STATUS.md` the session edited (Edit, Write or MultiEdit). None: exit 0, silent. Malformed transcript lines are skipped and reported on one stderr line; they never block.
+- Reads the transcript and collects every `STATUS.md` the session edited (Edit, Write or MultiEdit). None: no task is checked then, but the closing record check of a Change still runs (see the Change closing record lines below). Malformed transcript lines are skipped and reported on one stderr line; they never block.
 - Only rows edited to `done` in this session are checked: the rows come from the text those edits wrote (Edit `new_string`, each MultiEdit `edits[].new_string`, Write `content`), widened to whole lines of the current file when that text occurs there exactly once (a bare `done` that occurs in several rows is used as written, never widened). An old `done` row that was not touched is never reported.
 - Columns come from the first table with Task and State columns: a header row plus a delimiter row (`---`, optional colons), outer pipes optional, fenced code blocks ignored. The current row of an id is read only from the data rows of that table (the lines after its delimiter row until the first blank or pipe-less line); rows of fenced examples or other tables never count.
 - Task id = the first word of the Task cell that is letters then digits (`T1`, `AT11`, `T21d-a`), ignoring punctuation and emoji around it. A row with no such word is skipped.

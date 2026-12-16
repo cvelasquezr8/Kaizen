@@ -585,6 +585,11 @@ test('gate: the two reports must name the same candidate', (t) => {
   assert.deepEqual(outLines(long), ['GAP T1 gate: validator and codex gates name different candidates: aaaaaaab and aaaaaaac', `COMPLIANCE FAIL ${ITEM}: 1 tasks, 1 gaps`]);
 });
 
+test('gate: a short and a longer sha of the same commit are the same candidate', (t) => {
+  const r = check(world(t, { rows: [taskRow('T1', { detail: 'delivered: aaaaaaa' })], texts: { 'T1-validator.md': gateText('aaaaaaa'), 'T1-codex.md': gateText('aaaaaaabbbbbbbbb') } }));
+  assert.equal(r.status, 0, r.stdout);
+});
+
 test('gate: a block that is not valid adds no candidate gap', (t) => {
   const r = check(world(t, { rows: [taskRow('T1', { detail: '' })], texts: { 'T1-validator.md': 'ok', 'T1-codex.md': gateText('bbbbbbb') } }));
   assert.deepEqual(outLines(r), ['GAP T1 gate: no kaizen-gate block in audits/T1-validator.md', 'GAP T1 gate: task row names no delivered: <sha or digest>', `COMPLIANCE FAIL ${ITEM}: 1 tasks, 2 gaps`]);
