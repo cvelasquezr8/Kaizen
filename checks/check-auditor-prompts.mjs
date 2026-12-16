@@ -14,6 +14,7 @@ const sub = (s) => new RegExp(esc(s)); // the sentence is a substring of a line
 const field = (s) => new RegExp(`^\\s*${esc(s)}$`); // the whole line, indented or not
 const exact = (s) => new RegExp(`^${esc(s)}$`); // the whole line, from column 0
 const BT = '`';
+const CLAUSE = `with their ${BT}where${BT} snippets and the packet path, never the feature document`;
 
 const SCHEMA = [
   ['schema-id', field('- id: F<n>, numbered in report order')],
@@ -49,6 +50,9 @@ const BY_FILE = {
     ['ledger-where', field('where: path:line')],
     ['ledger-fallback', field('(a Codex-fallback report keeps the source name codex: it fills the Codex slot and its file is audits/<task>-codex.md)')],
     ['ledger-row', sub(`Each ${BT}U<n>${BT} entry is one ${BT}finding${BT} ledger row (task, round, id, sources, verdict, where).`)],
+    ['brief-findings', sub(`- The merged findings, numbered; each lists the raw findings it merges as their auditors wrote them (${BT}<auditor>:F<n>${BT} with its ${BT}where${BT}, ${BT}severity${BT}, ${BT}break_scenario${BT}, ${BT}refutation_attempt${BT} and ${BT}proof${BT}) and a snippet at its ${BT}where${BT}.`)],
+    ['brief-packet', sub('- The audit packet path. The packet holds the quoted specs, the project policy, the validator output and the diff: they are the specs and rules you judge against.')],
+    ['brief-no-document', sub('- Never read the whole feature document; open another file only to reproduce or trace a finding.')],
   ],
   'agents/review-validator.md': [
     ['outcome-map', sub(`The verdict sets the ${BT}finding${BT} row ${BT}outcome${BT}: ${BT}RESOLVED${BT} -> ${BT}RESOLVED${BT}, ${BT}NOT_RESOLVED${BT} or ${BT}PARTIAL${BT} -> ${BT}OPEN${BT}.`)],
@@ -57,10 +61,13 @@ const BY_FILE = {
     ['skill-candidate', sub(`The brief also names the candidate: the commit sha the audit judges, or for uncommitted work the 64-hex digest from ${BT}git diff <base> | sha256sum${BT} (the hex only, without the trailing ${BT}-${BT}).`)],
     ['skill-rows', sub(`Record one ${BT}finding${BT} ledger row per merged finding: the verifier's entries with their verdict, the merged findings not sent to it as ${BT}UNVERIFIED${BT}, numbered after the verifier's last ${BT}U<n>${BT}, never reusing one.`)],
     ['skill-record', sub(`Then run ${BT}node "$KAIZEN_ROOT/tools/metrics/metrics.mjs" findings <item> --task <task> --round <n> --record${BT}; after it, record a zero ${BT}audit${BT} row (${BT}node "$KAIZEN_ROOT/tools/metrics/metrics.mjs" record <item> audit task=<task> round=<n> auditor=<name> reported=0 unique=0 confirmed=0 refuted=0 unproven=0 found_confirmed=0${BT}) for an auditor with no findings; with no findings at all, record only the zero rows.`)],
+    ['verifier-brief', sub(CLAUSE)],
   ],
   'method/judges.md': [
     ['pointer', new RegExp(`^${esc(`- One report per auditor per task, schema and gate per ${BT}checks/check-auditor-prompts.mjs${BT}, to the orchestrator, who rules and logs why`)}\\.`)],
+    ['verifier-brief', sub(CLAUSE)],
   ],
+  'skills/executing-plans/SKILL.md': [['verifier-brief', sub(CLAUSE)]],
 };
 
 export const RULES = [

@@ -26,7 +26,7 @@ A finished task is reviewed by two auditors that did not write the code. The orc
      The tool uses the default account and retries once on the second account only when the first is out of quota; the report says which account ran. Fill the brief from [code-reviewer.md](code-reviewer.md). Give the packet, because Codex cannot read worktree git history. The packet skips `.env*` and other sensitive paths; the brief must not include them. `< /dev/null` is required in background runs, or the call hangs.
    - If both accounts are out of quota or Codex is unavailable, use another model that did not write the code and record the substitution. If no independent model is available, the task stays pending validation and the owner is told.
 3. **One report per auditor**, saved with the task (`audits/<task>-validator.md`, `audits/<task>-codex.md`).
-4. **Filter.** Merge duplicate findings, then send every serious one (it would reopen or block the task) in a single batch to `finding-verifier`, which starts from "this finding is false".
+4. **Filter.** Merge duplicate findings, then send every serious one (it would reopen or block the task) in a single batch to `finding-verifier`, with their `where` snippets and the packet path, never the feature document. It starts from "this finding is false".
    - CONFIRMED (reproduced or traced to file:line) reopens the task.
    - REFUTED is listed with its reason.
    - UNPROVEN does not block; it goes to the log as a follow-up.

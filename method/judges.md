@@ -33,7 +33,7 @@ Every task closes with two reports. Neither auditor authored the work.
 - One report per auditor per task, schema and gate per `checks/check-auditor-prompts.mjs`, to the orchestrator, who rules and logs why. Auditors report any scratch folder they made; the orchestrator removes it.
 
 ## Finding verifier
-Agent `finding-verifier`, read-only, starts from "each finding is false". It gets only the merged findings, each with `file:line` snippets, plus the packet path for reference.
+Agent `finding-verifier`, read-only, starts from "each finding is false". It gets only the merged findings with their `where` snippets and the packet path, never the feature document.
 1. Merge duplicates (one defect, many wordings).
 2. Send the serious findings (would reopen or block the task) in one batch.
 3. Verdicts: CONFIRMED (reproduced with a command and its output, or traced to `file:line`; only this reopens), REFUTED (listed with its reason), UNPROVEN (does not block; logged as a follow-up).

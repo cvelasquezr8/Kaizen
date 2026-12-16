@@ -49,7 +49,7 @@ test('(a) the repo passes: AUDITOR PROMPTS OK and exit 0', () => {
 
 test('the table has the expected size and every pair is unique', () => {
   assert.equal(new Set(RULES.map((r) => `${r.file} | ${r.rule}`)).size, RULES.length);
-  assert.equal(RULES.length, 3 * 22 + 7 + 2 + 3 + 1);
+  assert.equal(RULES.length, 3 * 22 + 10 + 2 + 4 + 2 + 1);
 });
 
 // (b) removing the lines one rule matches breaks that rule and no other.
@@ -130,6 +130,12 @@ mutations.push(
   { name: 'review-validator: PARTIAL mapped to RESOLVED', file: 'agents/review-validator.md', rule: 'outcome-map', fn: (t) => t.replace(`${BT}PARTIAL${BT} -> ${BT}OPEN${BT}`, `${BT}PARTIAL${BT} -> ${BT}RESOLVED${BT}`) },
   { name: 'SKILL: unsent findings recorded as REFUTED', file: 'skills/requesting-code-review/SKILL.md', rule: 'skill-rows', fn: (t) => t.replace(`as ${BT}UNVERIFIED${BT}`, `as ${BT}REFUTED${BT}`) },
   { name: 'SKILL: zero-rows clause cut', file: 'skills/requesting-code-review/SKILL.md', rule: 'skill-record', fn: (t) => t.replace('; with no findings at all, record only the zero rows', '') },
+  { name: 'verifier: refutation_attempt cut from the findings line', file: 'agents/finding-verifier.md', rule: 'brief-findings', fn: (t) => t.replace(`${BT}refutation_attempt${BT} and `, '') },
+  { name: 'verifier: project policy cut from the packet line', file: 'agents/finding-verifier.md', rule: 'brief-packet', fn: (t) => t.replace('the project policy, ', '') },
+  { name: 'verifier: never-read line inverted', file: 'agents/finding-verifier.md', rule: 'brief-no-document', fn: (t) => t.replace('Never read the whole feature document', 'Read the whole feature document') },
+  { name: 'judges: verifier gets the feature document', file: 'method/judges.md', rule: 'verifier-brief', fn: (t) => t.replace(', never the feature document', ', and the feature document') },
+  { name: 'executing-plans: verifier gets the feature document', file: 'skills/executing-plans/SKILL.md', rule: 'verifier-brief', fn: (t) => t.replace(', never the feature document', ', and the feature document') },
+  { name: 'requesting-code-review: verifier gets the feature document', file: 'skills/requesting-code-review/SKILL.md', rule: 'verifier-brief', fn: (t) => t.replace(', never the feature document', ', and the feature document') },
 );
 for (const { name, file, rule, fn } of mutations) {
   test(`(g) ${name}`, () => {
