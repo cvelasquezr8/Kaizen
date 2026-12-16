@@ -25,10 +25,10 @@ Reference, never paraphrase. An Item brief holds:
 - Existing helpers to reuse for shared state (a record, list entry, file or setting other commands also touch) and the invariants they keep (ordering, uniqueness, validation, normalization). Never re-implement that step inline.
 - Acceptance criteria, quoted from the specs.
 - Validation commands, exact, run in the foreground, each with its `Expected:` result.
-- Known environmental failures: exact test names or command lines that already fail on the base. Any other failure forces `partial`.
+- Known environmental failures: each exact command line that fails in the baseline run on the base before the worker starts, with its failing tests; only those may be `KNOWN_FAIL`.
 - Skill paths to load, only those that match the task. Planning advice: about 400 changed lines per task, never a hard cap.
 - "One test suite at a time, never in the background or in parallel."
-- Return format: `status` (completed, partial or blocked; a human choice is `blocked` with a closed list of options); specs covered and not satisfied; files changed, one line each; `<command>: <result>` per command; risks and the paths of any scratch folder made outside the repo. The orchestrator removes scratch; the worker never does.
+- Return format: the report block of `agents/worker.md`, as written there (`worker-report` fence, statuses DONE, DONE_WITH_CONCERNS, PARTIAL, BLOCKED, NEEDS_CONTEXT; a human choice is NEEDS_CONTEXT with a closed list of options). Specs covered and not satisfied go in `summary`. The orchestrator removes scratch; the worker never does.
 Change-lane variant: no feature document, no spec ids. The brief holds the owner's request verbatim, the short plan, allowed paths, acceptance criteria, and the validator command with its `Expected:` line, plus the return format.
 
 ## Test-first
