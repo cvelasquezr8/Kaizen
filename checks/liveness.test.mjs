@@ -1,0 +1,358 @@
+// Tests for checks/liveness.mjs: every fixture is a temp home, a tiny git repo as the Kaizen root and fixture
+// transcripts and logs; never the real ~/.claude. The module is imported inside each test so a missing module
+// fails each test on its own.
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const SCRIPT = path.join(HERE, 'liveness.mjs');
+const load = () => import('./liveness.mjs');
+const DAY = 864e5;
+const NOW = Date.now();
+const iso = (msAgo) => new Date(NOW - msAgo).toISOString();
+const hours = (h) => h * 36e5;
+const days = (d) => d * DAY;
+const dateOf = (msAgo) => iso(msAgo).slice(0, 10);
+
+let root;
+let n = 0;
+const repos = new Map();
+before(() => { root = fs.mkdtempSync(path.join(os.tmpdir(), 'liveness-')); });
+after(() => { fs.rmSync(root, { recursive: true, force: true }); });
+
+const put = (file, text) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text); };
+const jsonl = (rows) => rows.map((r) => (typeof r === 'string' ? r : JSON.stringify(r))).join('\n') + '\n';
+
+// A committed Kaizen tree holding exactly these components (memoized: git init is slow on Windows).
+function kaizenRepo(comps, extra = []) {
+  const key = JSON.stringify([comps, extra]);
+  if (repos.has(key)) return repos.get(key);
+  const dir = path.join(root, `k${n++}`);
+  const files = [...extra];
+  for (const c of comps) {
+    const [kind, name] = c.split(':');
+    if (kind === 'tool') files.push(`tools/${name}/${name}.mjs`);
+    if (kind === 'hook') files.push(`hooks/${name}/${name}.mjs`);
+    if (kind === 'check') files.push(`checks/${name}.mjs`);
+    if (kind === 'skill') files.push(`skills/${name}/SKILL.md`);
+    if (kind === 'mod') files.push(`skills/${name}/SKILL.md`, `skills/${name}/hooks/register.tsx`);
+    if (kind === 'agent') files.push(`agents/${name}.md`);
+  }
+  for (const f of files) put(path.join(dir, f), 'x\n');
+  const git = (...a) => execFileSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', ...a], { stdio: 'ignore' });
+  git('init', '-q'); git('add', '.'); git('commit', '-q', '-m', 'fixture');
+  repos.set(key, dir);
+  return dir;
+}
+
+const GUARDS = [['g1', 'Bash|PowerShell'], ['g2', 'Read']];
+const KAIZEN_CMD = (home, name) => `node "${home.replace(/\\/g, '/')}/.claude/kaizen/hooks/${name}/${name}.mjs"`;
+const MAP = (over = {}) => ({
+  'hook:g1': { trigger: 'tool_use:settings', evidence: 'runs', maxAgeDays: 7 },
+  'hook:g2': { trigger: 'tool_use:settings', evidence: 'runs', maxAgeDays: 7 },
+  ...over,
+});
+
+// Builds a fixture machine and returns the options for liveness(). The first PreToolUse hook is always a
+// non-Kaizen one, like rtk on the real machine, so Kaizen hook numbers start at 2.
+function world({ comps = ['hook:g1', 'hook:g2'], pre = GUARDS.filter(([g]) => comps.includes(`hook:${g}`)), logs = {}, transcripts = {}, items, store, modsData, exceptions, owners, triggers = MAP(), settings } = {}) {
+  const home = path.join(root, `h${n++}`);
+  put(path.join(home, '.claude', 'settings.json'), settings ?? JSON.stringify({ hooks: { PreToolUse: [
+    { matcher: 'Bash', hooks: [{ type: 'command', command: 'rtk hook claude' }] },
+    ...pre.map(([name, matcher]) => ({ matcher, hooks: [{ type: 'command', command: KAIZEN_CMD(home, name) }] })),
+  ] } }));
+  const logDir = path.join(home, '.claude', 'kaizen', 'logs');
+  for (const [file, rows] of Object.entries({ 'guards.jsonl': logs.guards, 'runs.jsonl': logs.runs, 'runs.1.jsonl': logs.runs1, 'instructions.jsonl': logs.instructions })) if (rows) put(path.join(logDir, file), jsonl(rows));
+  if (logs.tripwire) put(path.join(home, '.kaizen', 'runs', 'tripwire.jsonl'), jsonl(logs.tripwire));
+  fs.mkdirSync(path.join(home, '.claude', 'projects', 'p'), { recursive: true });
+  for (const [session, lines] of Object.entries(transcripts)) put(path.join(home, '.claude', 'projects', 'p', `${session}.jsonl`), jsonl(lines));
+  if (items) for (const [item, rows] of Object.entries(items)) put(path.join(home, 'items', item, 'metrics', 'ledger.jsonl'), jsonl(rows));
+  for (const [file, obj] of Object.entries(store || {})) put(path.join(home, '.claude', 'plugins', 'store', file), JSON.stringify(obj));
+  for (const [file, obj] of Object.entries(modsData || {})) put(path.join(home, '.claude', 'mods-data', file), JSON.stringify(obj));
+  if (exceptions) put(path.join(home, '.claude', 'kaizen', 'liveness-exceptions.json'), typeof exceptions === 'string' ? exceptions : JSON.stringify(exceptions));
+  if (owners) put(path.join(home, '.claude', 'kaizen', 'liveness-owners.json'), JSON.stringify(owners));
+  return { home, kaizen: kaizenRepo(comps), items: items ? path.join(home, 'items') : null, triggers, now: NOW };
+}
+const run = async (opts) => (await load()).liveness(opts);
+const lineOf = (r, id) => r.lines.find((l) => l.includes(` liveness-${id}:`));
+const state = (r, id) => (lineOf(r, id) || '').split(' ')[0];
+
+// Transcript line builders.
+const S = 's1';
+const use = (id, name, input, ago, session = S) => ({ type: 'assistant', sessionId: session, timestamp: iso(ago), uuid: `u-${id}-${session}`, message: { role: 'assistant', content: [{ type: 'tool_use', id, name, input }] } });
+const res = (id, text, ago, { error = false, extra = {}, session = S } = {}) => ({ type: 'user', sessionId: session, timestamp: iso(ago), uuid: `r-${id}-${session}`, ...extra, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: text, ...(error ? { is_error: true } : {}) }] } });
+const bash = (id, ago, session = S) => [use(id, 'Bash', { command: 'ls' }, ago, session), res(id, 'ok', ago - 1000, { session })];
+const run1 = (component, toolUseId, ago, session = S) => ({ time: iso(ago), session, component, toolUseId, ms: 5 });
+const DENY = 'PreToolUse:Bash hook error: Memory is low';
+
+test('a hook failed result makes the hook BROKEN with the quoted failure', async () => {
+  const r = await run(world({
+    logs: { runs: [run1('g1', 't1', hours(2)), run1('g2', 'zz', hours(2))] },
+    transcripts: { [S]: [use('t1', 'Bash', { command: 'ls' }, hours(2)), res('t1', 'PreToolUse:Bash hook error: [command hook 2]: failed; blocking because onFailure is "block"', hours(2) - 1000, { error: true })] },
+  }));
+  assert.match(lineOf(r, 'hook:g1'), /^BROKEN liveness-hook:g1: .*\[command hook 2\]: failed/);
+  assert.equal(state(r, 'hook:g2'), 'OK');
+  assert.equal(r.ok, false);
+  assert.equal(r.counts.broken, 1);
+});
+
+test('a guard-budget deny row makes that guard BROKEN; a guard-slow row is info only', async () => {
+  const r = await run(world({
+    logs: {
+      runs: [run1('g1', 'a', hours(2)), run1('g2', 'b', hours(2))],
+      guards: [
+        { time: iso(hours(1)), session: S, caller: 'main', guard: 'g1', rule: 'guard-budget', verdict: 'deny', reason: 'g1 could not finish in 4000 ms' },
+        { time: iso(hours(1)), session: S, caller: 'main', guard: 'g2', rule: 'guard-slow', verdict: 'info', ms: 2500 },
+      ],
+    },
+  }));
+  assert.match(lineOf(r, 'hook:g1'), /^BROKEN liveness-hook:g1: .*g1 could not finish in 4000 ms/);
+  assert.equal(state(r, 'hook:g2'), 'OK');
+});
+
+test('two trigger events with one run line is DORMANT and names the trigger without a run', async () => {
+  const r = await run(world({
+    logs: { runs: [run1('g1', 't1', hours(3)), run1('g2', 't1', hours(3)), run1('g2', 't2', hours(2))] },
+    transcripts: { [S]: [...bash('t1', hours(3)), ...bash('t2', hours(2))] },
+  }));
+  assert.match(lineOf(r, 'hook:g1'), new RegExp(`^DORMANT liveness-hook:g1: trigger t2 at ${dateOf(hours(2))} has no run`));
+});
+
+const SESSION_ORDER = { 'hook:g1': { trigger: 'agent_launch:any', evidence: 'runs-session', maxAgeDays: 7 } };
+const launch = (id, ago, session = S) => [use(id, 'Agent', { subagent_type: 'worker' }, ago, session), res(id, 'done', ago - 1000, { session })];
+
+test('a run before its trigger event is DORMANT; a run after it on the same session is LIVE', async () => {
+  const before_ = await run(world({ comps: ['hook:g1'], triggers: SESSION_ORDER, logs: { runs: [run1('g1', 'x', hours(3))] }, transcripts: { [S]: launch('a1', hours(2)) } }));
+  assert.match(lineOf(before_, 'hook:g1'), /^DORMANT liveness-hook:g1: trigger a1/);
+  const after_ = await run(world({ comps: ['hook:g1'], triggers: SESSION_ORDER, logs: { runs: [run1('g1', 'x', hours(1))] }, transcripts: { [S]: launch('a1', hours(2)) } }));
+  assert.match(lineOf(after_, 'hook:g1'), /^OK liveness-hook:g1: live/);
+  assert.equal(after_.ok, true);
+});
+
+test('a session-order run that comes after the next trigger event does not cover the earlier event', async () => {
+  const r = await run(world({
+    comps: ['hook:g1'], triggers: SESSION_ORDER,
+    logs: { runs: [run1('g1', 'x', hours(1))] },
+    transcripts: { [S]: [...launch('a1', hours(3)), ...launch('a2', hours(2))] },
+  }));
+  assert.match(lineOf(r, 'hook:g1'), /^DORMANT liveness-hook:g1: trigger a1 /);
+});
+
+test('a hook failure number the settings order cannot map is UNKNOWN for the Kaizen PreToolUse hooks', async () => {
+  const r = await run(world({
+    logs: { runs: [run1('g1', 'a', hours(2)), run1('g2', 'b', hours(2))] },
+    transcripts: { [S]: [use('t1', 'Bash', { command: 'ls' }, hours(2)), res('t1', 'PreToolUse:Bash hook error: [command hook 9]: timed out; blocking because onFailure is "block"', hours(2) - 1000, { error: true })] },
+  }));
+  assert.match(lineOf(r, 'hook:g1'), /^UNKNOWN liveness-hook:g1: .*\[command hook 9\]/);
+  assert.equal(state(r, 'hook:g2'), 'UNKNOWN');
+});
+
+test('unreadable settings.json makes the settings-matched guards UNKNOWN', async () => {
+  const r = await run(world({ settings: '{not json', logs: { runs: [run1('g1', 'a', hours(2))] } }));
+  assert.equal(state(r, 'hook:g1'), 'UNKNOWN');
+});
+
+test('a malformed evidence line makes the component UNKNOWN', async () => {
+  const r = await run(world({ logs: { runs: [run1('g1', 'a', hours(2)), '{not json', run1('g2', 'b', hours(2))] } }));
+  assert.match(lineOf(r, 'hook:g1'), /^UNKNOWN liveness-hook:g1: .*runs\.jsonl/);
+  assert.equal(r.counts.unknown, 2);
+});
+
+test('a component missing from the trigger map is UNKNOWN', async () => {
+  const r = await run(world({ comps: ['hook:g1', 'hook:g2', 'tool:newcomer'], logs: { runs: [run1('g1', 'a', hours(2)), run1('g2', 'b', hours(2))] } }));
+  assert.match(lineOf(r, 'tool:newcomer'), /^UNKNOWN liveness-tool:newcomer: .*trigger map/);
+  assert.equal(r.ok, false);
+});
+
+test('a component both BROKEN and DORMANT is BROKEN', async () => {
+  const r = await run(world({ logs: { guards: [{ time: iso(hours(1)), session: S, guard: 'g1', rule: 'guard-budget', verdict: 'deny', reason: 'slow' }] } }));
+  assert.equal(state(r, 'hook:g1'), 'BROKEN');
+});
+
+test('a component both UNKNOWN and BROKEN is UNKNOWN', async () => {
+  const r = await run(world({ logs: { runs: ['{bad'], guards: [{ time: iso(hours(1)), session: S, guard: 'g1', rule: 'guard-budget', verdict: 'deny', reason: 'slow' }] } }));
+  assert.equal(state(r, 'hook:g1'), 'UNKNOWN');
+});
+
+const dormantG1 = (extra) => world({ logs: { runs: [run1('g2', 'b', hours(2))] }, ...extra });
+test('an expired exception and an unquoted exception are each counted as no exception', async () => {
+  const expired = await run(dormantG1({ exceptions: [{ component: 'hook:g1', owner: 'Carlos: "fine for now"', expires: dateOf(days(1)) }] }));
+  assert.equal(state(expired, 'hook:g1'), 'DORMANT');
+  const unquoted = await run(dormantG1({ exceptions: [{ component: 'hook:g1', owner: 'Carlos said fine', expires: dateOf(-days(2)) }] }));
+  assert.equal(state(unquoted, 'hook:g1'), 'DORMANT');
+  const tooShort = await run(dormantG1({ exceptions: [{ component: 'hook:g1', owner: 'Carlos: "ok"', expires: dateOf(-days(2)) }] }));
+  assert.equal(state(tooShort, 'hook:g1'), 'DORMANT');
+  const badFile = await run(dormantG1({ exceptions: '{not json' }));
+  assert.equal(state(badFile, 'hook:g1'), 'DORMANT');
+});
+
+test('a valid exception (quoted words, expiry today) prints an EXCEPTION line and does not fail', async () => {
+  const r = await run(dormantG1({ exceptions: [{ component: 'hook:g1', owner: 'Carlos: \u201cwaiting for the install\u201d', expires: dateOf(0) }] }));
+  assert.match(lineOf(r, 'hook:g1'), /^EXCEPTION liveness-hook:g1: until \d{4}-\d{2}-\d{2}, "waiting for the install"/);
+  assert.equal(r.ok, true);
+  assert.equal(r.counts.dormant, 0);
+});
+
+test('a run from another session or with another toolUseId does not cover the trigger', async () => {
+  const otherSession = await run(world({ logs: { runs: [run1('g1', 't1', hours(2), 'other'), run1('g2', 't1', hours(2))] }, transcripts: { [S]: bash('t1', hours(2)) } }));
+  assert.match(lineOf(otherSession, 'hook:g1'), /^DORMANT liveness-hook:g1: trigger t1 /);
+  const otherId = await run(world({ logs: { runs: [run1('g1', 'wrong', hours(2)), run1('g2', 't1', hours(2))] }, transcripts: { [S]: bash('t1', hours(2)) } }));
+  assert.match(lineOf(otherId, 'hook:g1'), /^DORMANT liveness-hook:g1: trigger t1 /);
+});
+
+test('one run line cannot cover two triggers that carry the same tool_use id', async () => {
+  const r = await run(world({
+    logs: { runs: [run1('g1', 'dup', hours(2), 'sa'), run1('g2', 'x', hours(2), 'sa')] },
+    transcripts: { sa: bash('dup', hours(2), 'sa'), 'sa-fork': bash('dup', hours(2), 'sa') }, // a forked transcript replays the id
+  }));
+  assert.match(lineOf(r, 'hook:g1'), /^DORMANT liveness-hook:g1: trigger dup /);
+});
+
+test('a hook-denied Bash call with no run line is DORMANT for the guards whose matcher covers Bash only', async () => {
+  const r = await run(world({
+    logs: { runs: [run1('g2', 'old', hours(5))] },
+    transcripts: { [S]: [use('t1', 'Bash', { command: 'rm x' }, hours(2)), res('t1', DENY, hours(2) - 1000, { error: true })] },
+  }));
+  assert.match(lineOf(r, 'hook:g1'), /^DORMANT liveness-hook:g1: trigger t1 /);
+  assert.equal(state(r, 'hook:g2'), 'OK');
+});
+
+const WATCHDOG = { 'hook:watchdog-auto-start': { trigger: 'agent_launch:background', evidence: 'runs', maxAgeDays: 7 } };
+const agentCall = (id, ago, background) => [
+  use(id, 'Agent', { subagent_type: 'worker' }, ago),
+  res(id, 'launched', ago - 1000, background ? { extra: { toolUseResult: { status: 'async_launched' } } } : {}),
+];
+test('a background launch without a watchdog-auto-start run line is DORMANT; a foreground one has no obligation', async () => {
+  const comps = ['hook:watchdog-auto-start'];
+  const bg = await run(world({ comps, triggers: WATCHDOG, logs: { runs: [run1('watchdog-auto-start', 'old', hours(30))] }, transcripts: { [S]: agentCall('a1', hours(2), true) } }));
+  assert.match(lineOf(bg, 'hook:watchdog-auto-start'), /^DORMANT liveness-hook:watchdog-auto-start: trigger a1 /);
+  const fg = await run(world({ comps, triggers: WATCHDOG, logs: { runs: [run1('watchdog-auto-start', 'old', hours(30))] }, transcripts: { [S]: agentCall('a2', hours(2), false) } }));
+  assert.match(lineOf(fg, 'hook:watchdog-auto-start'), /^OK liveness-hook:watchdog-auto-start: live/);
+  const covered = await run(world({ comps, triggers: WATCHDOG, logs: { runs: [run1('watchdog-auto-start', 'a3', hours(2))] }, transcripts: { [S]: agentCall('a3', hours(2), true) } }));
+  assert.equal(state(covered, 'hook:watchdog-auto-start'), 'OK');
+});
+
+test('boundary: a run at exactly maxAgeDays is LIVE and one day older is DORMANT', async () => {
+  const comps = ['hook:instructions-log'];
+  const triggers = { 'hook:instructions-log': { trigger: 'none', evidence: 'instructions', maxAgeDays: 3 } };
+  const live = await run(world({ comps, triggers, logs: { instructions: [{ time: iso(days(3)), session: S, file: 'f' }] } }));
+  assert.match(lineOf(live, 'hook:instructions-log'), new RegExp(`^OK liveness-hook:instructions-log: live \\(last ${dateOf(days(3))}\\)`));
+  const old = await run(world({ comps, triggers, logs: { instructions: [{ time: iso(days(4)), session: S, file: 'f' }] } }));
+  assert.match(lineOf(old, 'hook:instructions-log'), /^DORMANT liveness-hook:instructions-log: /);
+});
+
+test('mod heartbeat: each session with a prompt needs its own heartbeat key', async () => {
+  const comps = ['mod:item-tasks'];
+  const triggers = { 'mod:item-tasks': { trigger: 'session', evidence: 'mod-heartbeat', maxAgeDays: 7 } };
+  const prompt = (session, ago) => ({ type: 'user', sessionId: session, timestamp: iso(ago), uuid: `p-${session}`, message: { role: 'user', content: 'hello' } });
+  const transcripts = { sa: [prompt('sa', hours(3))], sb: [prompt('sb', hours(2))] };
+  const one = await run(world({ comps, triggers, transcripts, store: { 'item-tasks_inline-abc.json': { 'heartbeat:sa': { time: iso(hours(3)) }, root: 'x' } } }));
+  assert.match(lineOf(one, 'mod:item-tasks'), /^DORMANT liveness-mod:item-tasks: trigger sb /);
+  const both = await run(world({ comps, triggers, transcripts, store: { 'item-tasks_inline-abc.json': { 'heartbeat:sa': { time: iso(hours(3)) } }, 'item-tasks_skills-dir-def.json': { 'heartbeat:sb': { time: iso(hours(2)) } } } }));
+  assert.equal(state(both, 'mod:item-tasks'), 'OK');
+});
+
+test('mod data: a store file with a recent updatedAt is LIVE', async () => {
+  const comps = ['mod:edit-collision'];
+  const triggers = { 'mod:edit-collision': { trigger: 'none', evidence: 'mod-data', maxAgeDays: 7 } };
+  const r = await run(world({ comps, triggers, modsData: { 'edit-collision/s1.json': { id: 's1', updatedAt: NOW - hours(5) } } }));
+  assert.equal(state(r, 'mod:edit-collision'), 'OK');
+});
+
+test('ledger evidence: a close row is LIVE; no items root is UNKNOWN', async () => {
+  const comps = ['hook:task-close-check'];
+  const triggers = { 'hook:task-close-check': { trigger: 'none', evidence: 'ledger:close', maxAgeDays: 7 } };
+  const live = await run(world({ comps, triggers, items: { 'item-a': [{ kind: 'close', time: iso(hours(4)), task: 'x' }] } }));
+  assert.equal(state(live, 'hook:task-close-check'), 'OK');
+  const none = await run(world({ comps, triggers }));
+  assert.match(lineOf(none, 'hook:task-close-check'), /^UNKNOWN liveness-hook:task-close-check: .*items root/);
+});
+
+test('tripwire evidence: could-not-check is BROKEN, a clean verdict is LIVE', async () => {
+  const comps = ['hook:judge-tripwire'];
+  const triggers = { 'hook:judge-tripwire': { trigger: 'none', evidence: 'tripwire', maxAgeDays: 7 } };
+  const row = (verdict, reason) => ({ time: iso(hours(2)), session: S, agent: 'a1', role: 'worker', verdict, reason });
+  const bad = await run(world({ comps, triggers, logs: { tripwire: [row('clean', 'ok'), row('could-not-check', 'too many untracked files')] } }));
+  assert.match(lineOf(bad, 'hook:judge-tripwire'), /^BROKEN liveness-hook:judge-tripwire: .*could-not-check: too many untracked files/);
+  const good = await run(world({ comps, triggers, logs: { tripwire: [row('clean', 'ok'), row('skipped', 'no transcript')] } }));
+  assert.equal(state(good, 'hook:judge-tripwire'), 'OK');
+});
+
+test('scan evidence: a tool run, a skill and an agent from transcripts are LIVE; unused ones are DORMANT', async () => {
+  const comps = ['tool:foo', 'check:bar', 'skill:docs', 'agent:worker', 'skill:unused'];
+  const triggers = Object.fromEntries(comps.map((c) => [c, { trigger: 'none', evidence: `scan:${c.startsWith('agent') ? 'agent' : c.startsWith('skill') ? 'skill' : 'run'}`, maxAgeDays: 7 }]));
+  const transcripts = { [S]: [
+    use('b1', 'Bash', { command: 'cd x && node D:/K/tools/foo/foo.mjs go' }, hours(5)), res('b1', 'ok', hours(5) - 1000),
+    use('b2', 'Bash', { command: 'node checks/bar.mjs' }, hours(5)), res('b2', 'ok', hours(5) - 1000),
+    use('k1', 'Skill', { skill: 'docs' }, hours(4)), res('k1', 'ok', hours(4) - 1000),
+    use('a1', 'Agent', { subagent_type: 'worker' }, hours(4)), res('a1', 'ok', hours(4) - 1000),
+  ] };
+  const r = await run(world({ comps, triggers, transcripts }));
+  for (const c of comps.slice(0, 4)) assert.equal(state(r, c), 'OK', c);
+  assert.equal(state(r, 'skill:unused'), 'DORMANT');
+});
+
+test('an unreadable transcript folder makes the scan-based components UNKNOWN', async () => {
+  const w = world({ logs: { runs: [run1('g1', 'a', hours(2)), run1('g2', 'b', hours(2))] } });
+  fs.rmSync(path.join(w.home, '.claude', 'projects'), { recursive: true });
+  const r = await run(w);
+  assert.match(lineOf(r, 'hook:g1'), /^UNKNOWN liveness-hook:g1: .*transcript scan/);
+});
+
+test('owner tasks are appended from the owners file, else owner: none; OK lines have no owner', async () => {
+  const r = await run(world({ logs: { runs: [run1('g2', 'b', hours(2))] }, owners: { 'hook:g1': 'T-owner' }, comps: ['hook:g1', 'hook:g2', 'hook:g3'], triggers: MAP({ 'hook:g3': { trigger: 'none', evidence: 'runs', maxAgeDays: 7 } }) }));
+  assert.match(lineOf(r, 'hook:g1'), /^DORMANT .* \(owner: T-owner\)$/);
+  assert.match(lineOf(r, 'hook:g3'), /^DORMANT .* \(owner: none\)$/);
+  assert.doesNotMatch(lineOf(r, 'hook:g2'), /owner/);
+});
+
+test('runs.1.jsonl (the rotated file) counts as evidence', async () => {
+  const r = await run(world({ logs: { runs: [run1('g2', 'b', hours(2))], runs1: [run1('g1', 'a', hours(2))] } }));
+  assert.equal(state(r, 'hook:g1'), 'OK');
+});
+
+test('enumerate: tools, hooks without lib, checks without tests, skills, mods, agents and wired Kaizen hooks', async () => {
+  const { enumerate } = await load();
+  const kaizen = kaizenRepo(['tool:t', 'hook:h', 'check:c', 'skill:s', 'mod:m', 'agent:a'], ['hooks/lib/guard-core.mjs', 'checks/c.test.mjs', 'tools/t/t.test.mjs']);
+  const settings = { hooks: { Stop: [{ hooks: [{ command: 'node "/h/.claude/kaizen/hooks/wired-only/wired-only.mjs"' }] }] } };
+  assert.deepEqual(enumerate(kaizen, settings).sort(), ['agent:a', 'check:c', 'hook:h', 'hook:wired-only', 'mod:m', 'skill:s', 'tool:t']);
+  assert.throws(() => enumerate(path.join(root, 'no-such-root'), settings));
+});
+
+const CLI = (args, env = {}) => spawnSync(process.execPath, [SCRIPT, ...args], { encoding: 'utf8', env: { ...process.env, KAIZEN_ITEMS_ROOT: '', ...env } });
+test('CLI: prints one line per component and the summary; exit 0 when live, 1 on UNKNOWN, 2 on bad usage', async () => {
+  const live = world({ comps: ['check:liveness-scan'] });
+  const ok = CLI(['--home', live.home, '--kaizen', live.kaizen]);
+  assert.equal(ok.status, 0, ok.stdout + ok.stderr);
+  const out = ok.stdout.trim().split('\n');
+  assert.match(out[0], /^OK liveness-check:liveness-scan: live/);
+  assert.match(out.at(-1), /^liveness: 1\/1 live, 0 dormant, 0 broken, 0 unknown \(\d+ ms\)$/);
+  const bad = world({ comps: ['tool:not-in-the-map'], owners: { 'tool:not-in-the-map': 'T-9' } });
+  const fail = CLI(['--home', bad.home, '--kaizen', bad.kaizen]);
+  assert.equal(fail.status, 1);
+  assert.match(fail.stdout, /^UNKNOWN liveness-tool:not-in-the-map: .* \(owner: T-9\)$/m);
+  assert.match(fail.stdout, /liveness: 0\/1 live, 0 dormant, 0 broken, 1 unknown/);
+  for (const args of [['--bogus'], ['--since', 'yesterday'], ['--home']]) {
+    const r = CLI(args);
+    assert.equal(r.status, 2, args.join(' '));
+    assert.match(r.stderr, /usage/i);
+  }
+});
+
+test('the shipped trigger map uses only supported kinds', () => {
+  const map = JSON.parse(fs.readFileSync(path.join(HERE, 'liveness-triggers.json'), 'utf8'));
+  const T = /^(none|session|prompt|tool_use:.+|agent_launch:(any|background|foreground))$/;
+  const E = /^(runs(:[\w-]+)?|runs-session|instructions|tripwire|ledger:\w+|mod-heartbeat|mod-data|scan:(run|skill|agent)|self)$/;
+  for (const [id, s] of Object.entries(map)) {
+    assert.match(id, /^(tool|hook|check|skill|mod|agent):[\w.-]+$/);
+    assert.match(s.trigger, T, id);
+    assert.match(s.evidence, E, id);
+    assert.ok(Number.isInteger(s.maxAgeDays) && s.maxAgeDays > 0, id);
+  }
+  for (const id of ['hook:commit-guard', 'hook:watchdog-auto-start', 'mod:item-tasks', 'check:liveness', 'check:liveness-scan']) assert.ok(map[id], id);
+});

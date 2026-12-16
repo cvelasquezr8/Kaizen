@@ -1,0 +1,255 @@
+// Liveness check: every Kaizen component must be live. Reports one line per component (OK, BROKEN, DORMANT,
+// UNKNOWN or EXCEPTION) and exits 1 on anything that is not live (fail closed: if something fails, all fail).
+//
+//   node checks/liveness.mjs [--home <dir>] [--kaizen <dir>] [--items <dir>] [--since YYYY-MM-DD]
+//
+// Components come from the committed Kaizen tree plus the Kaizen hooks wired in settings.json. Each one needs an
+// entry in checks/liveness-triggers.json: { trigger, evidence, maxAgeDays }. Rules:
+//   R1 every trigger event in the window needs its own run (same session and tool_use id, or, for runs-session
+//      evidence, a run in the same session after the event and before the next one); each run covers one trigger.
+//   R2 no trigger event: LIVE only when the last run is at most maxAgeDays old (day granularity), else DORMANT.
+//   R3 any recorded failure in the window (guard-budget deny, hook failed or timed out, could-not-check) is BROKEN.
+//   R4 UNKNOWN when evidence cannot be read or parsed, the map entry is missing or the hook number cannot be mapped.
+//   R5 precedence UNKNOWN, BROKEN, DORMANT, LIVE.   R6 an owner exception hides DORMANT, BROKEN or UNKNOWN until it expires.
+// Trigger kinds: none | tool_use:<matcher>|settings | agent_launch:any|background|foreground | prompt | session.
+// Evidence kinds: runs[:<component>] | runs-session | instructions | tripwire | ledger:<kind> | mod-heartbeat |
+//   mod-data | scan:run|skill|agent | self (the check and its scan prove themselves by running).
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { scan } from './liveness-scan.mjs';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const DAY = 864e5;
+const HOOK_CMD = /kaizen[\\/]hooks[\\/]([\w-]+)[\\/]/;
+const ymd = (ms) => new Date(ms).toISOString().slice(0, 10);
+const split = (s) => s.split(/:(.*)/s); // [kind, rest] on the first colon
+const commands = (entries) => (entries || []).flatMap((m) => (m.hooks || []).filter((h) => h.command).map((h) => ({ command: h.command, matcher: m.matcher })));
+
+// Component ids from the committed tree (git HEAD, so another session's unfinished work never flips the result)
+// and from the Kaizen hooks wired in settings.json. Throws when the tree cannot be read.
+export function enumerate(kaizen, settings) {
+  const tracked = execFileSync('git', ['-C', kaizen, 'ls-tree', '-r', '--name-only', 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 64 << 20 }).split('\n');
+  const has = new Set(tracked);
+  const ids = new Set();
+  for (const f of tracked) {
+    let m;
+    if ((m = /^tools\/([\w.-]+)\//.exec(f))) ids.add(`tool:${m[1]}`);
+    if ((m = /^hooks\/([\w.-]+)\//.exec(f)) && m[1] !== 'lib') ids.add(`hook:${m[1]}`);
+    if ((m = /^checks\/([\w.-]+)\.mjs$/.exec(f)) && !m[1].endsWith('.test')) ids.add(`check:${m[1]}`);
+    if ((m = /^skills\/([\w.-]+)\//.exec(f))) ids.add(has.has(`skills/${m[1]}/hooks/register.tsx`) ? `mod:${m[1]}` : `skill:${m[1]}`);
+    if ((m = /^agents\/([\w.-]+)\.md$/.exec(f))) ids.add(`agent:${m[1]}`);
+  }
+  if (!ids.size) throw new Error(`no components found in ${kaizen}`);
+  for (const entries of Object.values(settings?.hooks || {})) for (const c of commands(entries)) { const m = HOOK_CMD.exec(c.command); if (m) ids.add(`hook:${m[1]}`); }
+  return [...ids].sort();
+}
+
+// A missing file is no evidence; an unreadable file or any line that is not a JSON object with a valid time is an error.
+function readJsonl(file) {
+  let text;
+  try { text = fs.readFileSync(file, 'utf8'); } catch (e) { if (e.code === 'ENOENT') return []; throw new Error(`${path.basename(file)}: ${e.message}`); }
+  return text.split(/\r?\n/).flatMap((l, i) => {
+    if (!l.trim()) return [];
+    let o = null;
+    try { o = JSON.parse(l); } catch { /* reported below */ }
+    const t = o && typeof o === 'object' ? Date.parse(o.time) : NaN;
+    if (!Number.isFinite(t)) throw new Error(`${path.basename(file)} line ${i + 1} is malformed (not a JSON object with a valid time)`);
+    return [{ ...o, _t: t }];
+  });
+}
+const readJson = (file) => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { throw new Error(`${path.basename(file)}: ${e.message}`); } };
+const listDir = (dir) => { try { return fs.readdirSync(dir); } catch (e) { if (e.code === 'ENOENT') return []; throw new Error(`${path.basename(dir)}: ${e.message}`); } };
+
+// Exceptions count only with a quoted owner sentence of 3+ characters and a real expiry date that is not before today.
+function readExceptions(file, today) {
+  const out = new Map();
+  let list = [];
+  try { list = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { /* no file or a bad one: no exceptions */ }
+  for (const x of Array.isArray(list) ? list : []) {
+    const q = /"([^"]{3,})"|“([^”]{3,})”|‘([^’]{3,})’/.exec(String(x?.owner));
+    const t = Date.parse(`${x?.expires}T00:00:00Z`);
+    if (q && typeof x.component === 'string' && Number.isFinite(t) && ymd(t) === x.expires && x.expires >= today) out.set(x.component, { until: x.expires, words: q[1] ?? q[2] ?? q[3] });
+  }
+  return out;
+}
+
+export async function liveness({ home = os.homedir(), kaizen = path.resolve(here, '..'), items = process.env.KAIZEN_ITEMS_ROOT, since, now = Date.now(), triggers } = {}) {
+  const started = Date.now();
+  const sinceMs = since === undefined ? now - 7 * DAY : typeof since === 'number' ? since : Date.parse(since);
+  const map = triggers ?? JSON.parse(fs.readFileSync(path.join(here, 'liveness-triggers.json'), 'utf8'));
+  const claude = path.join(home, '.claude');
+  const logs = path.join(claude, 'kaizen', 'logs');
+  let settings = null;
+  let settingsErr = null;
+  try { settings = JSON.parse(fs.readFileSync(path.join(claude, 'settings.json'), 'utf8')); } catch (e) { settingsErr = `settings.json: ${e.message}`; }
+  const ids = enumerate(kaizen, settings);
+  // "[command hook N]" is the 1-based position among all PreToolUse command hooks, Kaizen or not.
+  const pre = commands(settings?.hooks?.PreToolUse).map((c, i) => ({ n: i + 1, name: HOOK_CMD.exec(c.command)?.[1] ?? null, matcher: c.matcher }));
+
+  let scanned = null;
+  let scanErr = null;
+  try { scanned = await scan({ projectsDir: path.join(claude, 'projects'), since: sinceMs }); } catch (e) { scanErr = e.message; }
+
+  const cache = new Map(); // source -> { v } | { e }: each source is read once and its error is kept for every component that needs it
+  const source = (key, fn) => {
+    if (!cache.has(key)) { try { cache.set(key, { v: fn() }); } catch (e) { cache.set(key, { e }); } }
+    const c = cache.get(key);
+    if (c.e) throw c.e;
+    return c.v;
+  };
+  const win = (rows) => rows.filter((r) => r._t >= sinceMs);
+  const log = (file) => win(source(file, () => readJsonl(path.join(logs, file))));
+  const events = () => source('events', () => {
+    if (!scanned) throw new Error(`transcript scan failed: ${scanErr}`);
+    return scanned.events.map((e) => ({ ...e, _t: Date.parse(e.time) }));
+  });
+  const runs = () => win(source('runs', () => ['runs.jsonl', 'runs.1.jsonl'].flatMap((f) => readJsonl(path.join(logs, f)))));
+  const tripwire = () => win(source('tripwire', () => readJsonl(path.join(home, '.kaizen', 'runs', 'tripwire.jsonl'))));
+  const ledger = () => win(source('ledger', () => {
+    if (!items) throw new Error('no items root (set KAIZEN_ITEMS_ROOT or pass --items)');
+    return listDir(items).flatMap((d) => readJsonl(path.join(items, d, 'metrics', 'ledger.jsonl')));
+  }));
+  // $.store keeps one JSON file per mod install under plugins/store, a key per entry: heartbeat:<session> -> { time }.
+  const heartbeats = (mod) => win(source(`hb:${mod}`, () => listDir(path.join(claude, 'plugins', 'store')).filter((f) => f.startsWith(`${mod}_`) && f.endsWith('.json')).flatMap((f) => (
+    Object.entries(readJson(path.join(claude, 'plugins', 'store', f))).filter(([k]) => k.startsWith('heartbeat:')).map(([k, v]) => {
+      const t = typeof v?.time === 'number' ? v.time : Date.parse(v?.time);
+      if (!Number.isFinite(t)) throw new Error(`${f}: ${k} has no valid time`);
+      return { _t: t, session: k.slice(10), id: k.slice(10) };
+    })))));
+  // A mod's own data files (one JSON per session for edit-collision): updatedAt, else the file time.
+  const modData = (mod) => win(source(`md:${mod}`, () => listDir(path.join(claude, 'mods-data', mod)).filter((f) => f.endsWith('.json')).map((f) => {
+    const file = path.join(claude, 'mods-data', mod, f);
+    const o = readJson(file);
+    return { _t: typeof o?.updatedAt === 'number' ? o.updatedAt : fs.statSync(file).mtimeMs, session: o?.id, id: o?.id };
+  })));
+
+  // Run evidence for one component: rows { _t, session, id }.
+  const evidenceRows = (id, spec) => {
+    const [kind, arg] = split(spec.evidence);
+    const [type, name] = split(id);
+    if (kind === 'runs' || kind === 'runs-session') return runs().filter((r) => r.component === (arg || name)).map((r) => ({ _t: r._t, session: r.session, id: r.toolUseId }));
+    if (kind === 'instructions') return log('instructions.jsonl');
+    if (kind === 'tripwire') return tripwire();
+    if (kind === 'ledger') return ledger().filter((r) => r.kind === arg);
+    if (kind === 'mod-heartbeat') return heartbeats(name);
+    if (kind === 'mod-data') return modData(name);
+    if (kind === 'self') return [{ _t: now }];
+    if (kind === 'scan') return events().filter((e) => e.type === arg && (arg !== 'run' ? e.name === name : type === 'tool' ? e.name.startsWith(`tools/${name}/`) : e.name === `checks/${name}.mjs`));
+    throw new Error(`unsupported evidence kind "${spec.evidence}"`);
+  };
+
+  // Trigger events the component must answer, from the scan.
+  const triggerEvents = (id, spec) => {
+    const [kind, arg] = split(spec.trigger);
+    if (kind === 'none') return [];
+    if (kind === 'prompt') return events().filter((e) => e.type === 'prompt');
+    if (kind === 'session') { // one trigger per session that has a prompt, id = the session
+      const first = new Map();
+      for (const e of events()) if (e.type === 'prompt' && !first.has(e.session)) first.set(e.session, { ...e, id: e.session });
+      return [...first.values()];
+    }
+    if (kind === 'agent_launch') return events().filter((e) => e.type === 'agent_launch' && (arg === 'any' || e.background === (arg === 'background')));
+    if (kind === 'tool_use') {
+      let matcher = arg;
+      if (arg === 'settings') { // the wired matcher decides which calls trigger the guard
+        if (settingsErr) throw new Error(settingsErr);
+        const p = pre.find((x) => x.name === split(id)[1]);
+        if (!p) throw new Error('not a PreToolUse hook in settings.json');
+        matcher = p.matcher;
+      }
+      const re = !matcher || matcher === '*' ? null : new RegExp(`^(?:${matcher})$`);
+      return events().filter((e) => e.type === 'tool_use' && (!re || re.test(e.name))); // denied and rejected calls still triggered the guards
+    }
+    throw new Error(`unsupported trigger kind "${spec.trigger}"`);
+  };
+
+  // R3 sources: guard-budget rows, hook failed or timed out results mapped by hook number, could-not-check verdicts.
+  const failures = (id, spec) => {
+    const [type, name] = split(id);
+    const out = [];
+    if (type === 'hook' && spec.evidence.startsWith('runs')) for (const r of log('guards.jsonl')) if (r.guard === name && r.rule === 'guard-budget' && r.verdict === 'deny') out.push({ _t: r._t, text: `guard-budget deny: "${r.reason || 'the guard could not finish in its budget'}"` });
+    const p = type === 'hook' && pre.find((x) => x.name === name);
+    if (p) for (const e of events().filter((x) => x.type === 'hook_failure')) {
+      if (e.name === String(p.n)) out.push({ _t: e._t, text: `"[command hook ${e.name}]: ${e.outcome}"` });
+      else if (+e.name > pre.length) throw new Error(`hook failure "[command hook ${e.name}]" is beyond the ${pre.length} PreToolUse hooks of settings.json`);
+    }
+    if (spec.evidence === 'tripwire') for (const r of tripwire()) if (r.verdict === 'could-not-check' || r.verdict === 'no-verdict') out.push({ _t: r._t, text: `"${r.verdict}: ${r.reason}"` });
+    return out;
+  };
+
+  // R1: the earliest trigger without its own run. Run lines are consumed once, so one run never covers two triggers.
+  const uncovered = (spec, trig, rows) => {
+    const missing = [];
+    if (spec.evidence === 'runs-session') {
+      const bySession = new Map();
+      for (const t of trig) bySession.set(t.session, [...(bySession.get(t.session) || []), t].sort((a, b) => a._t - b._t));
+      for (const [session, list] of bySession) list.forEach((t, i) => {
+        const next = list[i + 1]?._t ?? Infinity;
+        if (!rows.some((r) => r.session === session && r._t >= t._t && r._t < next)) missing.push(t);
+      });
+    } else {
+      const pool = new Map();
+      for (const r of rows) pool.set(`${r.session}\0${r.id}`, (pool.get(`${r.session}\0${r.id}`) || 0) + 1);
+      for (const t of trig) {
+        const k = `${t.session}\0${t.id}`;
+        if (pool.get(k) > 0) pool.set(k, pool.get(k) - 1); else missing.push(t);
+      }
+    }
+    return missing.sort((a, b) => a._t - b._t)[0] ?? null;
+  };
+
+  const evaluate = (id) => {
+    const spec = map[id];
+    if (!spec) return { state: 'UNKNOWN', text: 'no entry in the trigger map (checks/liveness-triggers.json)' };
+    if (typeof spec.trigger !== 'string' || typeof spec.evidence !== 'string' || !(spec.maxAgeDays > 0)) return { state: 'UNKNOWN', text: 'the trigger map entry is incomplete (trigger, evidence, maxAgeDays)' };
+    const unknown = new Set();
+    const attempt = (fn) => { try { return fn(); } catch (e) { unknown.add(e.message); return []; } };
+    const rows = attempt(() => evidenceRows(id, spec));
+    const broken = attempt(() => failures(id, spec));
+    const trig = attempt(() => triggerEvents(id, spec));
+    const last = rows.reduce((m, r) => Math.max(m, r._t), -Infinity);
+    const missing = trig.length ? uncovered(spec, trig, rows) : null;
+    if (unknown.size) return { state: 'UNKNOWN', text: [...unknown].join('; ') };
+    if (broken.length) {
+      const b = broken.reduce((x, y) => (y._t > x._t ? y : x));
+      return { state: 'BROKEN', text: `${b.text} on ${ymd(b._t)}${broken.length > 1 ? ` (+${broken.length - 1} more)` : ''}` };
+    }
+    if (missing) return { state: 'DORMANT', text: `trigger ${missing.id} at ${ymd(missing._t)} has no run` };
+    if (!trig.length && (last === -Infinity || Math.floor((now - last) / DAY) > spec.maxAgeDays)) return { state: 'DORMANT', text: `trigger not yet met and no run in the last ${spec.maxAgeDays} days (last: ${last === -Infinity ? 'none' : ymd(last)})` };
+    return { state: 'OK', text: `live (last ${ymd(last)})` };
+  };
+
+  const exceptions = readExceptions(path.join(claude, 'kaizen', 'liveness-exceptions.json'), ymd(now));
+  let owners = {};
+  try { owners = JSON.parse(fs.readFileSync(path.join(claude, 'kaizen', 'liveness-owners.json'), 'utf8')) || {}; } catch { /* optional */ }
+  const counts = { total: ids.length, live: 0, dormant: 0, broken: 0, unknown: 0, excepted: 0 };
+  const lines = ids.map((id) => {
+    let r = evaluate(id);
+    const x = exceptions.get(id);
+    if (x && r.state !== 'OK') { counts.excepted++; r = { state: 'EXCEPTION', text: `until ${x.until}, "${x.words}"` }; } else counts[r.state === 'OK' ? 'live' : r.state.toLowerCase()]++;
+    return `${r.state} liveness-${id}: ${r.text}${r.state === 'OK' ? '' : ` (owner: ${owners[id] || 'none'})`}`;
+  });
+  const summary = `liveness: ${counts.live}/${counts.total} live, ${counts.dormant} dormant, ${counts.broken} broken, ${counts.unknown} unknown${counts.excepted ? `, ${counts.excepted} excepted` : ''} (${Date.now() - started} ms)`;
+  return { lines, summary, counts, ok: !counts.dormant && !counts.broken && !counts.unknown };
+}
+
+async function main(argv) {
+  const usage = (msg) => { console.error(`liveness usage: ${msg}\nnode checks/liveness.mjs [--home <dir>] [--kaizen <dir>] [--items <dir>] [--since YYYY-MM-DD]`); process.exitCode = 2; };
+  const o = {};
+  for (let i = 0; i < argv.length; i++) {
+    if (!['--home', '--kaizen', '--items', '--since'].includes(argv[i])) return usage(`unknown argument ${argv[i]}`);
+    if (!argv[i + 1] || argv[i + 1].startsWith('--')) return usage(`${argv[i]} needs a value`);
+    o[argv[i].slice(2)] = argv[++i];
+  }
+  if (o.since !== undefined && !(/^\d{4}-\d{2}-\d{2}$/.test(o.since) && Number.isFinite(Date.parse(o.since)))) return usage('--since must be YYYY-MM-DD');
+  try {
+    const r = await liveness(o);
+    console.log([...r.lines, r.summary].join('\n'));
+    process.exitCode = r.ok ? 0 : 1;
+  } catch (e) { console.error(`liveness: cannot run: ${e.message.split('\n')[0]}`); process.exitCode = 1; }
+}
+
+if (path.resolve(fileURLToPath(import.meta.url)).toLowerCase() === path.resolve(process.argv[1] || '').toLowerCase()) main(process.argv.slice(2));
