@@ -11,7 +11,7 @@ Core rule: see CORE.md, Done means. This file adds the detail.
 - Cover each spec rule, including a case where plain tests pass but the behavior is wrong. Skip what the worker's own tests already cover.
 
 ## Hidden score
-- Score = passed hidden assertions / total hidden assertions x 100, per task and per probe run. Same formula everywhere, so scores compare.
+- Score = passed hidden assertions / total hidden assertions x 100, per task and per probe run. Same formula everywhere, so scores compare. (not yet practiced)
 - It lives only in an orchestrator-only file outside the project and outside memory mirrors: `<judge home>/scores/<item>.md`, by default `~/.kaizen/scores/<project>.md` with the item name as `<project>`; a table Time / Task / Run / Value written by `tools/judge score`. Never in the task log, the feature document or memory.
 - Exception: the item's metrics report (`tools/metrics/README.md`) shows the score only when generated with `--close` at item close, after the last worker has finished; without `--close` it says `hidden until close` and the score file is never opened.
 - Only the orchestrator reads it. Workers and editors never see it.

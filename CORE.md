@@ -2,7 +2,7 @@
 Always-on core of the Kaizen working method. Information only: it installs and runs nothing.
 Adopt it by copying this file into `~/.claude/CLAUDE.md`. Everything not here loads on demand through the last table.
 Status: v1 (method docs, templates, roadmap and changelog exist).
-Practice: a rule is proven only when a hook (`catalog/hooks.md`) or a check (`checks/`) keeps it. `(guidance)` marks a rule that rests on judgment and leaves no record; `(not yet practiced)` marks a rule the records show skipped; either marker on a section's first line covers the section. Catalog rows say `Not yet practiced`, `Log mode` (the guard records what it would deny; only the rules set to enforce deny) or `Known defect`. An unmarked rule is kept at least in part, not proven on every task: no close check proves each task's Done means yet.
+Practice: a rule is proven only when a hook (`catalog/hooks.md`) or a check (`checks/`) keeps it. `(guidance)` marks a rule that rests on judgment and leaves no record; `(not yet practiced)` marks a rule the records show skipped; either marker on a section's first line covers the section. Catalog rows say `Not yet practiced`, `Log mode` (the guard records what it would deny; only the rules set to enforce, and the critical and judge rules in every mode, deny) or `Known defect`. An unmarked rule is kept at least in part, not proven on every task: no close check proves each task's Done means yet.
 Every path in the last table is relative to the Kaizen repo root. Whoever adopts this file clones the repo and writes its local path in place of the placeholder below.
 KAIZEN_ROOT=<local path of your Kaizen clone>
 
@@ -45,7 +45,7 @@ Pick one lane per request. Name it in one line before acting (`Kaizen: Answer`, 
 - Teach-back: explain the business logic to the owner in plain words before approval, and store it in the item folder (and the brain when one exists). (not yet practiced)
 - Ask the owner in rounds of numbered questions, each with a recommended answer. Only real decisions go to the owner; facts are looked up. (guidance)
 - Task table rows are fixed: never renamed, translated or deleted. Only State, Validator, Detail and Updated change. A new task is a new row marked new. A task that no longer applies becomes `dropped` with its reason. A `done` row without a validator is not done.
-- Create every new task table together with its paired final-review (audit) table. Its rows also have validators. (not yet practiced)
+- Create every new task table together with its paired final-review (audit) table. Its rows also have validators.
 
 ## Done means
 - Every Change and Item closes with all of this. The task's validator ran and passed, and its output is recorded.
@@ -63,11 +63,11 @@ Pick one lane per request. Name it in one line before acting (`Kaizen: Answer`, 
 - Hand off when the owner announces a session change, at 90% of the 5-hour usage quota or 96% of the weekly quota (check at every task close and before launching a worker), or when the context gets large. At a quota stop, launch no more workers. The handoff records each task's exact resume point.
 
 ## Memory and brain
-- Keep memory always in sync (Engram, or the file fallback when Engram is missing): save after every decision, finding, task close or handoff. One memory project per workspace. Mirror the full task document and refresh the mirror at every task transition and at session close.
+- Keep memory always in sync (Engram; the file fallback when Engram is missing is not yet practiced): save after every decision, finding, task close or handoff. One memory project per workspace. Mirror the full task document and refresh the mirror at every task transition and at session close.
 - Write a session summary before saying done. Judge memory-save conflicts in the same turn.
 - Resolve the memory project before the first memory read and fail closed (`method/brain.md`, Memory project). A memory save never replaces the final answer, and a memory failure never blocks it.
 - Start and resume: before working, always consult memory, the item folder and the brain when one exists. When a work item or topic is named, search memory and its log first and state in one line where it stopped before acting. Before ending a session that touched it, log the next step and save memory.
-- Docs first, code second: answer from the item folder docs (and the brain when one exists) and follow their citations; open code only for what they lack or to verify before editing. The item-context hook (`hooks/item-context/item-context.mjs`) loads the item folder's handoff, status and Log when an item is named.
+- Docs first, code second: answer from the item folder docs (and the brain when one exists) and follow their citations; open code only for what they lack or to verify before editing (guidance). The item-context hook (`hooks/item-context/item-context.mjs`) loads the item folder's handoff, status and Log when an item is named.
 - Research goes to the research inbox; unknowns go to the gaps list. Both live in the item folder. (not yet practiced)
 - Every worked topic gets a technical doc (for developers) and a business-logic doc, classified by the project's domain axes (for an insurance rater: line of business, then carrier), inside the item folder.
 - Kaizen works the same without a brain: the item folder holds what a brain would (brief, teach-back, inbox, gaps, topic docs; `method/brain.md`, Docs first). A brain, when one exists, is only an optional index on top.

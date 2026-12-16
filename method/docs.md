@@ -36,7 +36,7 @@ Rules:
 - Check each example against the code or data before tagging it VERIFIED.
 
 ## Where docs live
-- In the item folder, under `docs/` (`method/brain.md`, Docs first); a brain, when one exists, links them from its index. Never in the Kaizen repo. (guidance)
+- In the item folder, under `docs/` (`method/brain.md`, Docs first); a brain, when one exists, links them from its index. Never in the Kaizen repo. (not yet practiced)
 - Keep `docs/index.md` current, and the brain index when one exists: every doc has one line in the item folder index.
 - Translated copies (in the item folder, or in the brain when one exists) stay equal.
 - When a rule changes in code, update both docs in the same unit of work.

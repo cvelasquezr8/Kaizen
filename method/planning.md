@@ -60,7 +60,7 @@ Score each row full, half or zero. Based on INVEST, Definition of Ready and a pr
 The orchestrator logs the result. A plan score is not the hidden task score (`method/judges.md`).
 
 ## Audit table
-Created with every new task table (`templates/audit.md`), in the same change. Rows are the last checks before delivery, each with a runnable validator and `Expected:`, following the header's delivery strategy; order, default rows and the pointer row: the template. Publish only on the owner's order. With chained PRs, one row per slice replaces the squash row. (not yet practiced)
+Created with every new task table (`templates/audit.md`), in the same change. Rows are the last checks before delivery, each with a runnable validator and `Expected:`, following the header's delivery strategy; order, default rows and the pointer row: the template. Publish only on the owner's order. With chained PRs, one row per slice replaces the squash row.
 
 ## Changing a plan
 - Append the change to the Log verbatim, with its date.

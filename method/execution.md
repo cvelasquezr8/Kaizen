@@ -57,7 +57,7 @@ Command: `node tools/metrics/metrics.mjs record <item-dir> <kind> key=value ...`
 - Record a `session` row with each session id of the item (the transcript file name without `.jsonl`, `method/runtime.md`) when the item starts and when a new session joins; record a `tag` row for an agent that ran without a tag.
 - Record an `audit` row per auditor (`auditor=validator|codex|verifier|recheck`, case-sensitive, agents in `tools/metrics/README.md`; a Codex fallback run as a validator agent is `validator`; the merged row is `verifier`) once, after the verifier's verdict, with `found_confirmed` (the ledger is append-only, so a row is never edited later); record a `codex` row after each Codex audit with its saved log (`> <log> 2>&1`).
 - Record a `correction` row when a correction batch starts, and a `tdd` row after the worker reports RED and GREEN.
-- Record a `task` row with type and estimate at plan approval. Types: guard/hook, tool, doc/method, migration, product feature, bugfix, other. (not yet practiced)
+- Record a `task` row with type and estimate at plan approval. Types: guard/hook, tool, doc/method, migration, product feature, bugfix, other.
 - Record a `close` row at task close.
 - Record an `escaped` row when a defect is found after its task was closed.
 

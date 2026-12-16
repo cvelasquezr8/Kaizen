@@ -3,7 +3,7 @@ Read when: Memory, item folder or brain, graph queries, inbox and gaps
 Core rule: see CORE.md, Memory and brain. This file holds the detail.
 
 ## Memory
-- Engram is the preferred memory adapter; nothing in the method requires it to exist. When its MCP server is missing or fails, use the file fallback `tools/memory-fallback` with the same project and topic keys, and say so in the reply. One memory project per workspace; never force another with a `project` argument. If notes land in another project, copy them to the right one.
+- Engram is the preferred memory adapter; nothing in the method requires it to exist. (not yet practiced) When its MCP server is missing or fails, use the file fallback `tools/memory-fallback` with the same project and topic keys, and say so in the reply. One memory project per workspace; never force another with a `project` argument. If notes land in another project, copy them to the right one.
 - Claude Code auto memory (`MEMORY.md` and its topic files) is not a second store. Only `MEMORY.md` loads at session start (its topic files load on demand and subagents do not get it), so it holds only a short index of never-forget owner rules, each line self-contained, with no rule text left only in a topic file. Every fact, decision and lesson goes to Engram (or the fallback); never write one only to auto memory. A rule added to the index is saved to Engram too.
 - Save when it happens, not at the end: a decision, a finding, a closed task, a handoff, a new rule. Group related conclusions in one save.
 - Save only verified, durable facts that are costly to rebuild. Never save secrets, tokens or personal data. Never save hidden scores (`method/judges.md`).
@@ -20,7 +20,7 @@ Core rule: see CORE.md, Memory and brain. This file holds the detail.
 - With the file fallback there is no resolver: the project id is the repository folder name made canonical (lowercase letters, digits and dashes). When the working directory is not inside a repository, ask the owner which project to use.
 
 ## Docs first
-Kaizen works the same without a brain. The item folder is always the home of an item's knowledge, and future questions are answered from it before the code; the `hooks/item-context/item-context.mjs` hook loads it when an item is named. Without a brain the item folder holds:
+(guidance) Kaizen works the same without a brain. The item folder is always the home of an item's knowledge, and future questions are answered from it before the code; the `hooks/item-context/item-context.mjs` hook loads it when an item is named. Without a brain the item folder holds:
 - `brief.md`: the business brief (`templates/brief.md`).
 - `teach-back.md`: the teach-back, the business doc draft.
 - `inbox/`: raw research.
