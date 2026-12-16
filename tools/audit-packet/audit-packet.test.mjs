@@ -380,3 +380,312 @@ test('the written packet has CRLF at every line end, checked on the bytes', () =
   assert.equal(lone, 0);
   assert.ok(crlf > 10);
 });
+
+// Project policy section: --policy (repeatable) or the repo's .kaizen/overrides.md, quoted between Specs and Validators.
+const NONE_LINE = 'None: no --policy given and no .kaizen/overrides.md in the repo.';
+const slash = (p) => p.replace(/\\/g, '/');
+const lineAt = (text, heading) => text.split('\r\n').filter((l) => l === heading).length;
+
+// Runs the packet with a --run command that would create a flag file, so a refusal can prove it ran nothing.
+function policyRun(policyArgs, repo = makeRepo()) {
+  const flag = path.join(tmp('ran'), 'ran.flag');
+  return { flag, r: packet(repo, [...policyArgs, '--run', `touch "${slash(flag)}"`]) };
+}
+
+function assertRefused({ r, flag }, message, marker) {
+  assert.equal(r.status, 2, r.stderr);
+  const lines = r.stderr.split(/\r?\n/);
+  assert.equal(lines[0], message);
+  assert.ok(lines[1].startsWith('usage: '), lines[1]);
+  assert.equal(r.text, null, 'an --out file was written');
+  assert.ok(!fs.existsSync(flag), 'a --run command ran');
+  if (marker) assert.ok(!r.stdout.includes(marker) && !r.stderr.includes(marker), 'the refused content leaked');
+}
+
+test('the --run flag file is created when nothing refuses (control for the refusal tests)', () => {
+  const { flag, r } = policyRun([]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(fs.existsSync(flag));
+});
+
+test('the default .kaizen/overrides.md is quoted between Specs and Validators', () => {
+  const repo = makeRepo();
+  write(repo, '.kaizen/overrides.md', '## Rules\nNever log a card number.\n');
+  const r = packet(repo);
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(r.text.includes('\r\n## Project policy\r\n### .kaizen/overrides.md\r\n```\r\n## Rules\r\nNever log a card number.\r\n```\r\n\r\n## Validators\r\n'), r.text);
+  const at = ['# Audit packet', '## Specs', '## Project policy', '## Validators', '## Changed files', '## Diff'].map((h) => r.text.indexOf(h));
+  assert.ok(at.every((n) => n >= 0), String(at));
+  assert.deepEqual(at, [...at].sort((a, b) => a - b));
+  assert.ok(!r.text.includes(NONE_LINE));
+});
+
+test('two --policy files are quoted in the order given and replace the default', () => {
+  const repo = makeRepo();
+  write(repo, '.kaizen/overrides.md', 'DEFAULT-POLICY-TEXT\n');
+  const dir = tmp('policies');
+  const b = path.join(dir, 'b.md');
+  const a = path.join(dir, 'a.md');
+  fs.writeFileSync(b, 'second-by-name first-given\n');
+  fs.writeFileSync(a, 'first-by-name second-given\n');
+  const r = packet(repo, ['--policy', b, '--policy', a]);
+  assert.equal(r.status, 0, r.stderr);
+  const [ib, ia] = [`### ${b}\r\n`, `### ${a}\r\n`].map((h) => r.text.indexOf(h));
+  assert.ok(ib > 0 && ia > ib, `${ib} ${ia}`);
+  assert.ok(r.text.includes('first-given') && r.text.includes('second-given'));
+  assert.ok(r.text.indexOf('first-given') < r.text.indexOf('second-given'));
+  // The untracked default file still shows in the diff; only the policy section must leave it out.
+  const section = r.text.slice(r.text.indexOf('## Project policy'), r.text.indexOf('## Validators'));
+  assert.ok(!section.includes('DEFAULT-POLICY-TEXT') && !section.includes('### .kaizen/overrides.md'));
+});
+
+test('policy text with a longer fence and a Validators heading stays inside its fence', () => {
+  const repo = makeRepo();
+  const text = 'Intro\n```js\ncode\n```\n## Validators\nfake validators\n## Diff\nfake diff\n';
+  write(repo, '.kaizen/overrides.md', text);
+  const r = packet(repo, ['--run', 'node -e "console.log(1)"']);
+  assert.equal(r.status, 0, r.stderr);
+  const fenced = `\`\`\`\`\r\n${text.replace(/\n$/, '').replace(/\n/g, '\r\n')}\r\n\`\`\`\``;
+  const open = r.text.indexOf(fenced);
+  assert.ok(open > 0, 'policy not quoted verbatim in a 4-backtick fence');
+  const realValidators = r.text.lastIndexOf('\r\n## Validators\r\n');
+  assert.ok(realValidators >= open + fenced.length, 'the real Validators heading is not after the fence');
+  assert.equal(lineAt(r.text, '## Project policy'), 1);
+  assert.equal(lineAt(r.text, '## Changed files'), 1);
+  assert.ok(r.text.indexOf('\r\n## Changed files\r\n') > realValidators);
+});
+
+test('with no policy source the section is the fixed None line', () => {
+  const r = packet(makeRepo());
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(r.text.includes(`\r\n## Project policy\r\n${NONE_LINE}\r\n\r\n## Validators\r\n`), r.text);
+});
+
+test('a .kaizen/overrides.md that is a folder is no source: the None line', () => {
+  const repo = makeRepo();
+  write(repo, '.kaizen/overrides.md/note.txt', 'inside a folder\n');
+  const r = packet(repo);
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(r.text.includes(`## Project policy\r\n${NONE_LINE}\r\n`));
+  assert.ok(!r.text.includes('### .kaizen/overrides.md'));
+});
+
+test('a sensitive --policy file exits 2, writes nothing, runs nothing and never shows its content', () => {
+  const file = path.join(tmp('pol'), '.env');
+  fs.writeFileSync(file, 'API_TOKEN=POLICY-ENV-MARKER\n');
+  assertRefused(policyRun(['--policy', file]), `policy path is sensitive: ${file}`, 'POLICY-ENV-MARKER');
+});
+
+test('the sensitive check runs before any stat: a FOLDER called .env says sensitive, not not found', () => {
+  const dir = path.join(tmp('pol'), '.env');
+  fs.mkdirSync(dir);
+  assertRefused(policyRun(['--policy', dir]), `policy path is sensitive: ${dir}`);
+});
+
+test('a --policy path through a junction into a .ssh folder is sensitive', () => {
+  const real = path.join(tmp('holder'), '.ssh');
+  fs.mkdirSync(real);
+  fs.writeFileSync(path.join(real, 'policy.md'), 'JUNCTION-SSH-MARKER\n');
+  const link = path.join(tmp('links'), 'jl');
+  fs.symlinkSync(real, link, 'junction');
+  const given = `${link}/policy.md`;
+  assertRefused(policyRun(['--policy', given]), `policy path is sensitive: ${given}`, 'JUNCTION-SSH-MARKER');
+});
+
+test('a default .kaizen junction into a secrets folder is sensitive', () => {
+  const real = path.join(tmp('holder'), 'secrets');
+  fs.mkdirSync(real);
+  fs.writeFileSync(path.join(real, 'overrides.md'), 'JUNCTION-SECRETS-MARKER\n');
+  const repo = makeRepo();
+  fs.symlinkSync(real, path.join(repo, '.kaizen'), 'junction');
+  assertRefused(policyRun([], repo), 'policy path is sensitive: .kaizen/overrides.md', 'JUNCTION-SECRETS-MARKER');
+});
+
+test('a file symlink to a sensitive file is sensitive (skipped where the OS refuses symlinks)', (t) => {
+  const real = path.join(tmp('holder'), '.ssh');
+  fs.mkdirSync(real);
+  fs.writeFileSync(path.join(real, 'policy.md'), 'SYMLINK-MARKER\n');
+  const link = path.join(tmp('links'), 'policy.md');
+  try { fs.symlinkSync(path.join(real, 'policy.md'), link, 'file'); } catch (e) { t.skip(`file symlink not allowed here: ${e.code}`); return; }
+  assertRefused(policyRun(['--policy', link]), `policy path is sensitive: ${link}`, 'SYMLINK-MARKER');
+});
+
+test('a missing --policy file exits 2 with policy file not found', () => {
+  const file = path.join(tmp('pol'), 'nope.md');
+  assertRefused(policyRun(['--policy', file]), `policy file not found: ${file}`);
+});
+
+test('a --policy path that is a plain folder exits 2 with policy file not found', () => {
+  const dir = tmp('pol');
+  assertRefused(policyRun(['--policy', dir]), `policy file not found: ${dir}`);
+});
+
+test('the second of two --policy files is checked too: nothing is written when it is missing', () => {
+  const dir = tmp('pol');
+  const good = path.join(dir, 'good.md');
+  fs.writeFileSync(good, 'fine\n');
+  const missing = path.join(dir, 'gone.md');
+  assertRefused(policyRun(['--policy', good, '--policy', missing]), `policy file not found: ${missing}`);
+});
+
+test('--policy without a value exits 2 with needs a value', () => {
+  const r = packet(makeRepo(), ['--policy']);
+  assert.equal(r.status, 2);
+  assert.equal(r.stderr.split(/\r?\n/)[0], '--policy needs a value');
+  assert.equal(r.text, null);
+});
+
+test('the usage printed on a usage error shows [--policy <file>]...', () => {
+  const r = spawnSync(process.execPath, [script, '--bogus', 'x'], { encoding: 'utf8' });
+  assert.equal(r.status, 2);
+  assert.ok(r.stderr.includes('[--policy <file>]...'), r.stderr);
+});
+
+// A repo that lives under a folder called secrets must not refuse every packet: the default file is judged on its
+// repo-relative path.
+function makeRepoUnderSecrets() {
+  const dir = path.join(tmp('holder'), 'secrets', 'repo');
+  fs.mkdirSync(dir, { recursive: true });
+  git(dir, 'init', '-q');
+  git(dir, 'config', 'user.name', 'Test User');
+  git(dir, 'config', 'user.email', 'tester');
+  git(dir, 'config', 'core.autocrlf', 'false');
+  write(dir, 'app.js', 'one\ntwo\n');
+  git(dir, 'add', '-A');
+  git(dir, 'commit', '-q', '-m', 'base');
+  return dir;
+}
+
+test('a repo under a secrets folder with no overrides file still gets a packet with the None line', () => {
+  const r = packet(makeRepoUnderSecrets());
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(r.text.includes(`## Project policy\r\n${NONE_LINE}\r\n`));
+});
+
+test('a repo under a secrets folder quotes its own .kaizen/overrides.md', () => {
+  const repo = makeRepoUnderSecrets();
+  write(repo, '.kaizen/overrides.md', 'Rule inside a secrets-named parent.\n');
+  const r = packet(repo);
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(r.text.includes('## Project policy\r\n### .kaizen/overrides.md\r\n```\r\nRule inside a secrets-named parent.\r\n```\r\n'));
+});
+
+// Correction batch: an unreadable policy file is an I/O error (exit 1), never "no policy"; and a refused file is
+// observed to get no fs call at all.
+import { pathToFileURL } from 'node:url';
+
+// Preload that makes fs.statSync or fs.realpathSync.native fail with EACCES for paths ending in overrides.md.
+const DENY_PRELOAD = String.raw`import fs from 'node:fs';
+const deny = (p) => String(p).replace(/\\/g, '/').endsWith('overrides.md');
+const boom = () => { throw Object.assign(new Error('denied'), { code: 'EACCES' }); };
+const stat = fs.statSync;
+const real = fs.realpathSync.native;
+if (process.env.DENY_MODE === 'stat') fs.statSync = (p, ...a) => (deny(p) ? boom() : stat(p, ...a));
+if (process.env.DENY_MODE === 'realpath') fs.realpathSync.native = (p, ...a) => (deny(p) ? boom() : real(p, ...a));
+`;
+
+function policyDenied(mode, policyArgs, repo) {
+  const preload = path.join(tmp('deny'), 'deny.mjs');
+  fs.writeFileSync(preload, DENY_PRELOAD);
+  const flag = path.join(tmp('ran'), 'ran.flag');
+  const out = path.join(tmp('out'), 'packet.md');
+  const r = spawnSync(process.execPath, ['--import', pathToFileURL(preload).href, script, '--repo', repo, '--base', 'HEAD', '--spec', makeSpec(), '--out', out, ...policyArgs, '--run', `touch "${slash(flag)}"`],
+    { encoding: 'utf8', env: { ...process.env, DENY_MODE: mode } });
+  return { r, flag, out };
+}
+
+function assertUnreadable({ r, flag, out }, message) {
+  assert.equal(r.status, 1, r.stderr);
+  assert.equal(r.stderr.split(/\r?\n/)[0], message);
+  assert.ok(!fs.existsSync(out), 'an --out file was written');
+  assert.ok(!fs.existsSync(flag), 'a --run command ran');
+}
+
+for (const mode of ['stat', 'realpath']) {
+  test(`an existing default overrides file behind an access error (${mode}) exits 1, never the None line`, () => {
+    const repo = makeRepo();
+    write(repo, '.kaizen/overrides.md', 'Rule that must not vanish.\n');
+    assertUnreadable(policyDenied(mode, [], repo), 'policy file unreadable: .kaizen/overrides.md (EACCES)');
+  });
+}
+
+test('a --policy file behind an access error exits 1 with policy file unreadable', () => {
+  const file = path.join(tmp('pol'), 'overrides.md');
+  fs.writeFileSync(file, 'rules\n');
+  assertUnreadable(policyDenied('stat', ['--policy', file], makeRepo()), `policy file unreadable: ${file} (EACCES)`);
+});
+
+// Logs every path-taking fs call (sync, callback and promises forms) whose path contains TRACE_MARK; the filter's own
+// link resolution, fs.realpathSync.native, is left unlogged.
+function runTraced(mark, policyArgs, repo = makeRepo()) {
+  const dir = tmp('trace');
+  const tracer = path.join(dir, 'tracer.cjs');
+  fs.writeFileSync(tracer, [
+    "const fs = require('node:fs'); const mark = process.env.TRACE_MARK; const log = process.env.TRACE_LOG; const append = fs.appendFileSync; let busy = false;",
+    "const hit = (n, a) => { if (busy) return; busy = true; try { if (typeof a[0] === 'string' && a[0].replace(/\\\\/g, '/').toLowerCase().includes(mark)) append(log, n + '\\n'); } finally { busy = false; } };",
+    "for (const [o, p] of [[fs, 'fs.'], [fs.promises, 'promises.']]) for (const k of Object.keys(o)) { const f = o[k]; if (typeof f !== 'function' || /^[A-Z]/.test(k)) continue;",
+    "  const w = function (...a) { hit(p + k, a); return f.apply(this, a); }; Object.assign(w, f); if (f.native) w.native = (...a) => f.native(...a); o[k] = w; }",
+  ].join('\n'));
+  const log = path.join(dir, 'trace.log');
+  fs.writeFileSync(log, '');
+  const out = path.join(tmp('out'), 'packet.md');
+  const r = spawnSync(process.execPath, ['--require', tracer, script, '--repo', repo, '--base', 'HEAD', '--spec', makeSpec(), '--out', out, ...policyArgs],
+    { encoding: 'utf8', env: { ...process.env, TRACE_MARK: mark, TRACE_LOG: log } });
+  return { r, out, trace: fs.readFileSync(log, 'utf8') };
+}
+
+test('tracer control: an allowed --policy file does show up in the trace', () => {
+  const dir = tmp('trace-ok');
+  const good = path.join(dir, 'good.md');
+  fs.writeFileSync(good, 'fine\n');
+  const { r, trace } = runTraced(`${slash(dir).toLowerCase()}/good.md`, ['--policy', good]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(trace.includes('fs.statSync') && trace.includes('fs.readFileSync'), trace);
+});
+
+test('a refused --policy file gets no fs call but realpathSync.native (tracer)', () => {
+  const dir = tmp('trace');
+  const good = path.join(dir, 'good.md'); fs.writeFileSync(good, 'fine\n');
+  const bad = path.join(dir, 'tracedir', '.env'); write(dir, 'tracedir/.env', 'X=TRACE-MARKER\n');
+  const { r, out, trace } = runTraced('tracedir/.env', ['--policy', good, '--policy', bad]);
+  assert.equal(r.status, 2, r.stderr);
+  assert.equal(r.stderr.split(/\r?\n/)[0], `policy path is sensitive: ${bad}`);
+  assert.ok(!fs.existsSync(out));
+  assert.equal(trace, '', 'the refused file was touched');
+});
+
+test('a refused default file behind a .kaizen junction gets no fs call on its target (tracer)', () => {
+  const real = path.join(tmp('holder'), 'secrets');
+  fs.mkdirSync(real);
+  fs.writeFileSync(path.join(real, 'overrides.md'), 'JUNCTION-TRACE-MARKER\n');
+  const repo = makeRepo();
+  fs.symlinkSync(real, path.join(repo, '.kaizen'), 'junction');
+  // '/overrides.md' matches both the link path and the target path.
+  const { r, out, trace } = runTraced('/overrides.md', [], repo);
+  assert.equal(r.status, 2, r.stderr);
+  assert.equal(r.stderr.split(/\r?\n/)[0], 'policy path is sensitive: .kaizen/overrides.md');
+  assert.ok(!fs.existsSync(out));
+  assert.equal(trace, '', 'the junction target was touched');
+});
+
+test('an NTFS stream suffix on a sensitive --policy path is still refused', { skip: process.platform !== 'win32' }, () => {
+  const dir = tmp('ads'); write(dir, '.env', 'X=ADS-MARKER\n');
+  const given = `${path.join(dir, '.env')}::$DATA`;
+  assertRefused(policyRun(['--policy', given]), `policy path is sensitive: ${given}`, 'ADS-MARKER');
+});
+
+test('a relative --policy is resolved from the cwd and labelled as given; CRLF text keeps the packet CRLF only', () => {
+  const dir = tmp('rel'); write(dir, 'pol.md', 'Rule A\r\nRule B');
+  const out = path.join(tmp('out'), 'packet.md');
+  const r = spawnSync(process.execPath, [script, '--repo', makeRepo(), '--base', 'HEAD', '--spec', makeSpec(), '--out', out, '--policy', 'pol.md'], { cwd: dir, encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  const text = fs.readFileSync(out, 'utf8');
+  assert.ok(text.includes('## Project policy\r\n### pol.md\r\n```\r\nRule A\r\nRule B\r\n```\r\n\r\n## Validators\r\n'), text);
+  assert.equal((text.match(/(?<!\r)\n/g) || []).length, 0);
+});
+
+test('a --policy file whose link resolution fails with an access error exits 1 with policy file unreadable', () => {
+  const file = path.join(tmp('pol'), 'overrides.md');
+  fs.writeFileSync(file, 'rules\n');
+  assertUnreadable(policyDenied('realpath', ['--policy', file], makeRepo()), `policy file unreadable: ${file} (EACCES)`);
+});

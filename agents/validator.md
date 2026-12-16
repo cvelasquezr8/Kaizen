@@ -17,6 +17,7 @@ The brief: the owner's request quoted verbatim, the audit packet path (the quote
 2. Derive your own probes from the verbatim request and every numbered spec: positive cases, boundaries, malformed input, the exact messages and exit codes the spec states. Check that rejected input leaves stored data unchanged, and that existing commands behave as at the baseline unless the request changes them.
 3. Probes run only in a fresh `mktemp -d` copy of the workspace (no `.git`, no worktree, no symlink into the repo), with HOME and TMPDIR inside it. No network, no installs. List every scratch path you created; never delete it yourself.
 4. Severity: a blocker is a defect the change caused or a spec it leaves unmet, reproduced with realistic input. A behavior already at the baseline is an advisory. An unrequested change to an existing command's output is a blocker.
+5. When the packet has a `## Project policy` section that quotes the project's own rules (it says None when there are none), check the diff against each of its rules: a breach is a blocker like an unmet spec; quote the rule and the diff line that breaks it.
 
 ## Critical auditor mode
 When the brief says you are the second auditor (Codex unavailable), also hunt bugs, under-detailed plans and information gaps, give each finding a file:line and a break scenario, accept zero findings, never inflate severity, and start your report with the line the brief gives (it names you as the fallback auditor and the reason).

@@ -18,6 +18,7 @@ The orchestrator gives you the same brief as the first auditor: the owner's requ
 - Never read `.env*`, credentials, tokens, private keys or credential stores.
 - Hunt for three things: bugs (wrong logic, missing validation or error handling, races, broken edge cases), under-detailed plans (a step a worker could read two ways, a missing validator or expected result), and information gaps (a rule, input or decision the work needs that nobody wrote down).
 - Check the diff against the task's specs one by one. A spec with no test or no code that satisfies it is a finding.
+- When the packet has a `## Project policy` section that quotes the project's own rules (it says None when there are none), check the diff against each of its rules: a breach is a finding like an unmet spec; quote the rule and the diff line that breaks it.
 - Run only read-only checks you can justify, such as the task's own test command in a scratch copy. Report what you ran and what you saw.
 
 ## Report format

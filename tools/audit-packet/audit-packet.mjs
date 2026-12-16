@@ -3,10 +3,12 @@
 // diff (untracked files included). Auditors read this file first and open another file only to prove a named suspicion.
 //
 // Usage: node audit-packet.mjs --repo <dir> --base <rev> --spec <file> [--sections S1,S3] [--run "<command>"]...
-//          --out <file> [--context <n>=3] [--max-bytes <n>=150000]
+//          [--policy <file>]... --out <file> [--context <n>=3] [--max-bytes <n>=150000]
 // Exit: 0 packet written (over --max-bytes it is still written, with a warning on stderr), 1 git or I/O error,
 // 2 usage error (including a spec file without a `## Specs` heading and an unknown --sections id).
 // A path that sensitiveKind flags (.env files, keys, credentials, ...) is never read: the packet only names it.
+// ## Project policy quotes each --policy file, or else <git top>/.kaizen/overrides.md; a sensitive or missing --policy
+// file exits 2 before any --run command and before the write.
 // --run commands are POSIX shell: they run under the first bash on PATH that is not the Windows System32 launcher.
 // Line endings: every line of the packet ends in CRLF, so a line-ending-only change is not visible in the diff.
 import { spawn, spawnSync } from 'node:child_process';
@@ -16,7 +18,9 @@ import { StringDecoder } from 'node:string_decoder';
 import { pathToFileURL } from 'node:url';
 import { sensitiveKind } from '../../hooks/lib/path-policy.mjs';
 
-const USAGE = 'usage: node audit-packet.mjs --repo <dir> --base <rev> --spec <file> [--sections S1,S3] [--run "<command>"]... --out <file> [--context <n>] [--max-bytes <n>]';
+const USAGE = 'usage: node audit-packet.mjs --repo <dir> --base <rev> --spec <file> [--sections S1,S3] [--run "<command>"]... [--policy <file>]... --out <file> [--context <n>] [--max-bytes <n>]';
+const DEFAULT_POLICY = '.kaizen/overrides.md';
+const NO_POLICY = `None: no --policy given and no ${DEFAULT_POLICY} in the repo.`;
 const RUN_TIMEOUT_MS = 600000;
 const OUTPUT_CAP = 20000;
 
@@ -24,7 +28,7 @@ class UsageError extends Error {}
 class GitError extends Error {}
 
 function parseArgs(argv) {
-  const o = { run: [], context: 3, maxBytes: 150000 };
+  const o = { run: [], policy: [], context: 3, maxBytes: 150000 };
   const value = (i) => {
     if (i + 1 >= argv.length) throw new UsageError(`${argv[i]} needs a value`);
     return argv[i + 1];
@@ -41,6 +45,7 @@ function parseArgs(argv) {
       case '--spec': o.spec = value(i); break;
       case '--sections': o.sections = value(i); break;
       case '--run': o.run.push(value(i)); break;
+      case '--policy': o.policy.push(value(i)); break;
       case '--out': o.out = value(i); break;
       case '--context': o.context = count(i, 0); break;
       case '--max-bytes': o.maxBytes = count(i, 1); break;
@@ -200,9 +205,52 @@ const fence = (text, lang = '') => {
   return `${f}${lang}\n${text}\n${f}`;
 };
 
+// Runs one fs call on a policy path: null when the path is missing (ENOENT, ENOTDIR), an I/O error for anything else,
+// so an access error can never pass for "no policy".
+const policyFs = (label, fn) => {
+  try { return fn(); } catch (e) {
+    if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return null;
+    throw new Error(`policy file unreadable: ${label} (${e.code})`);
+  }
+};
+const isRegular = (file, label) => policyFs(label, () => fs.statSync(file).isFile()) === true;
+
+// The default file after following links. Inside the repo it is judged on its repo-relative path (a repo that lives
+// under a folder called "secrets" must not refuse every packet); outside the repo, on its absolute target.
+function defaultPolicyIsSensitive(file, root) {
+  const real = policyFs(DEFAULT_POLICY, () => fs.realpathSync.native(file));
+  if (real === null) return false; // missing: no source
+  const top = fs.realpathSync.native(root);
+  const rel = path.relative(top, real);
+  const inside = rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+  return Boolean(inside ? sensitiveKind(rel.replace(/\\/g, '/'), { cwd: '/', real: false }) : sensitiveKind(real, { real: false }));
+}
+
+// The policy sources: each --policy file, else the repo's default file when it is a regular file. A path is vetted by
+// the sensitive filter before it is stat'ed or read, so a refused file is never opened.
+function readPolicy(o, root) {
+  const given = o.policy ?? [];
+  if (!given.length) {
+    const file = path.join(root, DEFAULT_POLICY);
+    if (defaultPolicyIsSensitive(file, root)) throw new UsageError(`policy path is sensitive: ${DEFAULT_POLICY}`);
+    return isRegular(file, DEFAULT_POLICY) ? [{ label: DEFAULT_POLICY, text: fs.readFileSync(file, 'utf8') }] : [];
+  }
+  return given.map((file) => {
+    // The same verdicts as --spec, but a link-resolution error is reported, not swallowed by sensitiveKind's real mode.
+    const sensitive = () => new UsageError(`policy path is sensitive: ${file}`);
+    if (sensitiveKind(file, { real: false })) throw sensitive();
+    const real = policyFs(file, () => fs.realpathSync.native(file));
+    if (real === null) throw new UsageError(`policy file not found: ${file}`);
+    if (sensitiveKind(real, { real: false })) throw sensitive();
+    if (!isRegular(file, file)) throw new UsageError(`policy file not found: ${file}`);
+    return { label: file, text: fs.readFileSync(file, 'utf8') };
+  });
+}
+
 export async function buildPacket(o) {
   const specs = readSpecs(o.spec, o.sections);
   const root = git(o.repo, ['rev-parse', '--show-toplevel']).trim();
+  const policy = readPolicy(o, root);
   const baseHash = git(root, ['rev-parse', '--short', '--verify', `${o.base}^{commit}`]).trim();
   const head = git(root, ['rev-parse', '--short', 'HEAD']).trim();
   const files = collectFiles(root, o.base, o.context, path.resolve(o.out));
@@ -212,6 +260,9 @@ export async function buildPacket(o) {
   const validators = results.length
     ? results.map((r) => `### ${r.command}\nexit ${r.exit}, ${r.seconds} s\n${fence(cap(r.output.replace(/\r\n/g, '\n').replace(/\n$/, '')))}`).join('\n\n')
     : 'No command was run.';
+  const policyText = policy.length
+    ? policy.map((s) => `### ${s.label}\n${fence(s.text.replace(/\r\n/g, '\n').replace(/\n$/, ''))}`).join('\n\n')
+    : NO_POLICY;
   const table = files.map((f) => `| ${f.path} | ${f.note ? 'n/a' : `+${f.added}`} | ${f.note ? 'n/a' : `-${f.removed}`} |`);
   const diff = files.map((f) => f.patch ?? f.note).join('\n');
   const text = [
@@ -224,6 +275,9 @@ export async function buildPacket(o) {
     '',
     '## Specs',
     specs,
+    '',
+    '## Project policy',
+    policyText,
     '',
     '## Validators',
     validators,

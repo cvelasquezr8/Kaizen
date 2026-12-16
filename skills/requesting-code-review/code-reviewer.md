@@ -20,6 +20,11 @@ Audit packet: {PACKET}
 Baseline commit: {BASELINE}
 Validators the author ran: {VALIDATORS}
 
+## Project policy
+The packet's `## Project policy` section quotes the project's own rules, or says
+None. Read it, then check the diff against each of its rules: a breach is an issue
+graded like a spec failure; quote the rule and the diff line that breaks it.
+
 ## Rules
 - Read-only: change nothing in the working tree, index or branch state.
 - Read the audit packet first; open another file only to prove a suspicion you name. Never open .env* files.
