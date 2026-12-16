@@ -1,0 +1,70 @@
+# compliance: proof that every closed task meets Done means
+
+Why: a close that only says `done` proves nothing. This tool reads the board of an item and checks, for each closed task, the artifacts the method asks for, then checks the item itself. It is read-only, except with `--sync-readme`.
+
+```bash
+node tools/compliance/compliance.mjs <item-dir> [--last N | --task <id> ...] [--memory-project <p> | --no-memory] [--kaizen-root <dir>] [--sync-readme]
+```
+
+Node 20+, no dependencies, Windows and macOS.
+
+## What is checked
+
+Closed tasks are the rows of the first table of `<item-dir>/STATUS.md` with Task, State and Updated columns whose State is exactly `done`. The task id is the first word of the Task cell that is letters then digits, with punctuation and emoji around it ignored (the rule of the `task-close-check` hook).
+
+| Check | A gap when |
+| --- | --- |
+| `validator` | the Validator cell holds no backtick-quoted command |
+| `reports` | `audits/<id>-validator.md` or `audits/<id>-codex.md` is missing; a legacy root file `audits-<ids>-<kind>.md` counts when its dash-separated `<ids>` hold the id as whole parts (`T21-T17` counts for both; `T7b-1` and `T7b-a` do not count for `T7b`) |
+| `ledger` | `metrics/ledger.jsonl` has no `task` row with an `estimate`, no `tdd` row, no `audit` row, no `codex` row or no `close` row for the task |
+| `memory` | no memory whose title holds the id as a whole word (see below) |
+
+Item checks are reported as task `item`:
+
+| Check | A gap when |
+| --- | --- |
+| `board` | a done row whose Updated cell is not a `YYYY-MM-DD` date, often a cell shifted by an unescaped pipe (the detail gives the cell count when it differs from the header); such a row ranks oldest for `--last` |
+| `ledger` | `metrics/ledger.jsonl` has malformed lines (the detail names the first) |
+| `readme` | the README `Updated:` date is not the latest Updated date of the done rows |
+| `audit-table` | `skills/table-audit/check-audit.mjs <item>` exits non-zero, or is not found |
+| `lessons` | `checks/check-lessons.mjs <item>` exits non-zero, or is not found |
+
+The check scripts are looked up under `--kaizen-root`, else `KAIZEN_ROOT`, else two folders above this tool.
+
+## Markers
+
+Read from the Validator cell, case-insensitive, at the start of a word (`table-audit: n/a` is not a marker). They exempt what has nothing to prove:
+
+| Marker | Exempts |
+| --- | --- |
+| `audit: n/a` | both audit reports, the `audit` row and the `codex` row |
+| `codex: n/a` | the codex report and the `codex` row |
+| `tdd: n/a` | the `tdd` row |
+
+A task whose `task` ledger row has type `doc/method` needs no `tdd` row either. The `task`, `close` and validator checks never have an exemption.
+
+## Memory
+
+With a memory project (`--memory-project`, else `KAIZEN_MEMORY_PROJECT`) the tool runs `engram search <id> --project <p> --limit 10` and looks for a result line `[n] #<num> (<type>) — <title>` whose title holds the id as a whole word (case-sensitive; inside a dash-joined list `T21-T17` each id matches, `A5b-5` is not `A5b`). `KAIZEN_ENGRAM_BIN` replaces the `engram` command (a path ending in `.mjs` or `.js` runs with Node). When Engram is not installed, the memory fallback under `<kaizen root>/tools/memory-fallback/` is searched instead. A call that takes longer than `KAIZEN_ENGRAM_TIMEOUT_MS` (default 10000) is a gap that says it timed out. With neither source, or without a project, the gap is `memory save not provable`. `--no-memory` skips the check (the close hook proves the save from the transcript).
+
+## Output and exit codes
+
+One line per task, `PASS <id>` or one `GAP <id> <check>: <detail>` per gap, then `GAP item <check>: <detail>` lines, then `COMPLIANCE OK <item>: <n> tasks` or `COMPLIANCE FAIL <item>: <n> tasks, <g> gaps`.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | no gap |
+| 1 | at least one gap |
+| 2 | usage error: unknown option, no readable `STATUS.md` or task table, `--last` not a positive integer, unknown `--task` id, `--last` with `--task` |
+
+`--last N` takes the N done rows with the latest Updated dates (board order breaks ties). `--task <id>` may repeat. By default every done row is checked.
+
+## README status
+
+`--sync-readme` first brings the item `00-README.md` to the board: `Updated:` becomes the latest Updated date of the done rows, and one line `Board: <d> done, <i> in progress, <p> pending, <o> other; last close <id> <date>` follows it; any `Board:` line of the header replaces the old ones. Only the header (before the first `## ` heading) is read and rewritten, and a State counts only when it is exactly `done`, `in progress` or `pending` (anything else is `other`). Every other byte stays, line endings and bytes that are not valid UTF-8 included, `Status:` is never touched, and nothing is written when nothing changes. The same step runs alone with `node tools/compliance/readme-status.mjs <item-dir>` and from the `task-close-check` hook. With no README, no `Updated:` line or no done row it writes nothing and says so.
+
+## In the close hook
+
+`hooks/task-close-check` runs these checks for each close it records, without the memory check. See its README for the log and enforce switch (`KAIZEN_COMPLIANCE`).
+
+Test: `node --test tools/compliance/compliance.test.mjs tools/compliance/readme-status.test.mjs`.

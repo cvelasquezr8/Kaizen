@@ -7,7 +7,12 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const script = fileURLToPath(new URL('./task-close-check.mjs', import.meta.url));
-const run = (input) => spawnSync(process.execPath, [script], { input: typeof input === 'string' ? input : JSON.stringify(input), encoding: 'utf8' });
+// Every spawn of the hook runs with a temp guard home and the compliance step off, so no case writes to the real home.
+// The cases that exercise compliance (CP.*) set their own home and mode.
+const guardHome = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-guard-home-'));
+process.on('exit', () => fs.rmSync(guardHome, { recursive: true, force: true }));
+const isolated = { KAIZEN_GUARD_HOME: guardHome, KAIZEN_COMPLIANCE: 'off' };
+const run = (input) => spawnSync(process.execPath, [script], { input: typeof input === 'string' ? input : JSON.stringify(input), encoding: 'utf8', env: { ...process.env, ...isolated } });
 
 const table = (rows) => ['# Status', '', '| Task | State | Validator | Expected |', '| --- | --- | --- | --- |', ...rows, ''].join('\n');
 const toolUse = (name, input) => JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', name, input }] } });
@@ -345,7 +350,7 @@ function closeWorld(t) {
   return world;
 }
 const runIn = (input, root) => {
-  const env = { ...process.env };
+  const env = { ...process.env, ...isolated };
   delete env.KAIZEN_ITEMS_ROOT;
   if (root) env.KAIZEN_ITEMS_ROOT = root;
   return spawnSync(process.execPath, [script], { input: JSON.stringify(input), encoding: 'utf8', env });
@@ -521,7 +526,7 @@ test('CC.n with every close present, each item ledger is read once', (t) => {
     const dir = w.item(name, { rows: ids.map((id) => row(id, 'done', today)), sessions: ['sess-1'] });
     fs.appendFileSync(ledgerFile(dir), ids.map((task) => JSON.stringify({ kind: 'close', time: new Date().toISOString(), task })).join('\n') + '\n');
   }
-  const r = spawnSync(process.execPath, ['--import', pathToFileURL(preload).href, script], { input: JSON.stringify(w.input()), encoding: 'utf8', env: { ...process.env, KAIZEN_ITEMS_ROOT: w.root, READS_FILE: count } });
+  const r = spawnSync(process.execPath, ['--import', pathToFileURL(preload).href, script], { input: JSON.stringify(w.input()), encoding: 'utf8', env: { ...process.env, ...isolated, KAIZEN_ITEMS_ROOT: w.root, READS_FILE: count } });
   assert.equal(r.status, 0, r.stderr);
   assert.equal(r.stderr, '');
   assert.equal(fs.readFileSync(count, 'utf8'), '3');
@@ -589,9 +594,208 @@ test('SR.h a missing board-rows library makes the hook exit 0 with one stderr li
   fs.mkdirSync(path.dirname(copy), { recursive: true });
   fs.copyFileSync(script, copy);
   const s = scenario(t, { text: ['| T8 early | done | `x` | y |', '# Status', '', headLine, delimLine, ''].join('\n') });
-  const r = spawnSync(process.execPath, [copy], { input: JSON.stringify(s.input), encoding: 'utf8' });
+  const r = spawnSync(process.execPath, [copy], { input: JSON.stringify(s.input), encoding: 'utf8', env: { ...process.env, ...isolated } });
   assert.equal(r.status, 0, r.stderr);
   const lines = r.stderr.trimEnd().split(/\r?\n/);
   assert.equal(lines.length, 1, r.stderr);
   assert.ok(lines[0].startsWith('task-close-check: '), r.stderr);
+});
+
+// Compliance step: after the close rows, the hook syncs the README status and checks each close recorded in this Stop.
+const stubRoot = (t, { audit = 0, lessons = 0 } = {}) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-compliance-root-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const put = (rel, code) => {
+    if (code === null) return;
+    fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true });
+    fs.writeFileSync(path.join(root, rel), `process.exit(${code});\n`);
+  };
+  put('skills/table-audit/check-audit.mjs', audit);
+  put('checks/check-lessons.mjs', lessons);
+  return root;
+};
+const stamp = new Date().toISOString();
+const ledgerRows = {
+  task: (id) => ({ kind: 'task', time: stamp, task: id, type: 'tool', estimate: { activeMs: 1, wallMs: 2, tokens: 3, costUsd: 4 } }),
+  tdd: (id) => ({ kind: 'tdd', time: stamp, task: id, red: 'yes', green: 'yes', tests_added: 1 }),
+  audit: (id) => ({ kind: 'audit', time: stamp, task: id, round: 1, auditor: 'validator', reported: 1, unique: 1, confirmed: 0, refuted: 0, unproven: 0 }),
+  codex: (id) => ({ kind: 'codex', time: stamp, task: id, round: 1, log: 'x.log', tokens: 1 }),
+  close: (id) => ({ kind: 'close', time: stamp, task: id }),
+};
+const syncedReadme = `# Sample\n\nStatus: active\nUpdated: ${today}\nBoard: 1 done, 0 in progress, 0 pending, 0 other; last close T1 ${today}\n`;
+const GAP_CODEX = 'task-close-check: compliance 001 - Sample T1 ledger: no codex row';
+
+// An item with one task T1 done today and every artifact of a compliant close except the kinds in `without`.
+// closed: the close row is already in the ledger (an earlier Stop recorded it).
+function complianceWorld(t, { without = ['codex'], closed = false, readme = syncedReadme, checks } = {}) {
+  const w = closeWorld(t);
+  const dir = w.item('001 - Sample', { rows: [row('T1', 'done', today)], sessions: ['sess-1'] });
+  const kinds = ['task', 'tdd', 'audit', 'codex', ...(closed ? ['close'] : [])].filter((k) => !without.includes(k));
+  fs.appendFileSync(ledgerFile(dir), kinds.map((k) => JSON.stringify(ledgerRows[k]('T1'))).join('\n') + '\n');
+  fs.mkdirSync(path.join(dir, 'audits'));
+  for (const f of ['T1-validator.md', 'T1-codex.md']) fs.writeFileSync(path.join(dir, 'audits', f), 'ok');
+  if (readme !== null) fs.writeFileSync(path.join(dir, '00-README.md'), readme);
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-compliance-home-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  return { ...w, dir, home, kaizenRoot: stubRoot(t, checks), log: path.join(home, 'logs', 'compliance.jsonl') };
+}
+const runCompliance = (w, input, env = {}) => {
+  const base = { ...process.env, KAIZEN_ITEMS_ROOT: w.root, KAIZEN_GUARD_HOME: w.home, KAIZEN_ROOT: w.kaizenRoot };
+  delete base.KAIZEN_COMPLIANCE;
+  return spawnSync(process.execPath, [script], { input: JSON.stringify(input), encoding: 'utf8', env: { ...base, ...env } });
+};
+const complianceLog = (w) => (fs.existsSync(w.log) ? fs.readFileSync(w.log, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
+// The transcript of a session that edited T1 to done and saved the close.
+const closeCalls = (w) => [toolUse('Edit', { file_path: path.join(w.dir, 'STATUS.md'), old_string: 'x', new_string: row('T1', 'done', today) }), toolUse('mcp__engram__mem_save', { title: 'x' })];
+
+test('CP.a log mode: a gap of a close recorded in this Stop is one stderr line and one log line, exit unchanged', (t) => {
+  const w = complianceWorld(t);
+  const r = runCompliance(w, w.input());
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(lines(r), [recorded('T1', '001 - Sample'), GAP_CODEX]);
+});
+
+test('CP.b log mode writes {time, mode, item, task, check, detail} to compliance.jsonl in the guard home', (t) => {
+  const w = complianceWorld(t);
+  runCompliance(w, w.input());
+  const [entry, ...rest] = complianceLog(w);
+  assert.equal(rest.length, 0);
+  assert.deepEqual({ ...entry, time: typeof entry.time }, { time: 'string', mode: 'log', item: '001 - Sample', task: 'T1', check: 'ledger', detail: 'no codex row' });
+  assert.ok(!Number.isNaN(Date.parse(complianceLog(w)[0].time)));
+});
+
+test('CP.c a close recorded in an earlier Stop is not checked again: silent, no log', (t) => {
+  const w = complianceWorld(t);
+  assert.ok(lines(runCompliance(w, w.input())).includes(GAP_CODEX));
+  const again = runCompliance(w, w.input());
+  assert.equal(again.status, 0, again.stderr);
+  assert.equal(again.stderr, '');
+  assert.equal(complianceLog(w).length, 1);
+});
+
+test('CP.d enforce: a gap of an edited done task exits 2 with the compliance line, and stop_hook_active ends it', (t) => {
+  const w = complianceWorld(t, { closed: true });
+  const env = { KAIZEN_COMPLIANCE: 'enforce' };
+  const r = runCompliance(w, w.input(closeCalls(w)), env);
+  assert.equal(r.status, 2, r.stderr);
+  assert.ok(lines(r).includes(GAP_CODEX), r.stderr);
+  assert.match(lines(r).at(-1), /^Before stopping: /);
+  assert.equal(complianceLog(w)[0].mode, 'enforce');
+  assert.equal(runCompliance(w, w.input(closeCalls(w), { stop_hook_active: true }), env).status, 0);
+});
+
+test('CP.e enforce: a compliant close exits 0 with no output', (t) => {
+  const w = complianceWorld(t, { closed: true });
+  const env = { KAIZEN_COMPLIANCE: 'enforce' };
+  // The same close fails while its codex row is missing and passes, silently, once the row is there.
+  assert.equal(runCompliance(w, w.input(closeCalls(w)), env).status, 2);
+  fs.appendFileSync(ledgerFile(w.dir), JSON.stringify(ledgerRows.codex('T1')) + '\n');
+  silent(runCompliance(w, w.input(closeCalls(w)), env));
+});
+
+test('CP.f an unknown KAIZEN_COMPLIANCE value runs log mode and says so on one stderr line', (t) => {
+  const w = complianceWorld(t);
+  const r = runCompliance(w, w.input(), { KAIZEN_COMPLIANCE: 'maybe' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(lines(r).filter((l) => l.includes('KAIZEN_COMPLIANCE')).length, 1, r.stderr);
+  assert.ok(lines(r).includes(GAP_CODEX), r.stderr);
+  assert.equal(complianceLog(w)[0].mode, 'log');
+});
+
+test('CP.g a crash of the compliance step is one stderr line and never changes the exit code', (t) => {
+  const w = complianceWorld(t);
+  // A copy of the hook whose compliance modules are not valid JavaScript.
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-close-check-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const here = path.dirname(script);
+  const copy = (rel) => { fs.mkdirSync(path.dirname(path.join(tmp, rel)), { recursive: true }); fs.copyFileSync(path.join(here, '..', '..', rel), path.join(tmp, rel)); };
+  copy('hooks/task-close-check/task-close-check.mjs');
+  for (const rel of ['hooks/lib/board-rows.mjs', 'hooks/lib/item-ledger.mjs', 'tools/metrics/ledger.mjs']) copy(rel);
+  for (const rel of ['tools/compliance/compliance.mjs', 'tools/compliance/readme-status.mjs']) {
+    fs.mkdirSync(path.dirname(path.join(tmp, rel)), { recursive: true });
+    fs.writeFileSync(path.join(tmp, rel), 'this is not javascript (\n');
+  }
+  const r = spawnSync(process.execPath, [path.join(tmp, 'hooks/task-close-check/task-close-check.mjs')], { input: JSON.stringify(w.input()), encoding: 'utf8', env: { ...process.env, KAIZEN_ITEMS_ROOT: w.root, KAIZEN_GUARD_HOME: w.home, KAIZEN_ROOT: w.kaizenRoot } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(lines(r).filter((l) => l.startsWith('task-close-check: compliance step failed: ')).length, 1, r.stderr);
+  assert.ok(lines(r).includes(recorded('T1', '001 - Sample')), r.stderr);
+});
+
+test('CP.h check scripts that are not found: one skip line, one skipped log line, no gap, exit unchanged', (t) => {
+  const w = complianceWorld(t, { without: [], checks: { audit: null, lessons: null } });
+  const r = runCompliance(w, w.input());
+  assert.equal(r.status, 0, r.stderr);
+  const skip = lines(r).filter((l) => l.startsWith('task-close-check: compliance 001 - Sample item checks skipped: '));
+  assert.equal(skip.length, 1, r.stderr);
+  assert.match(skip[0], /^task-close-check: compliance 001 - Sample item checks skipped: \S*check-(audit|lessons)\.mjs not found \(set KAIZEN_ROOT\)$/);
+  assert.deepEqual(lines(r).filter((l) => l.includes(' ledger') || l.includes(' reports') || l.includes(' readme')), []);
+  const log = complianceLog(w);
+  assert.equal(log.length, 1);
+  assert.equal(log[0].check, 'skipped');
+  assert.equal(log[0].item, '001 - Sample');
+});
+
+test('CP.i the hook syncs a stale README and says so once; the next Stop is silent', (t) => {
+  const w = complianceWorld(t, { without: [], closed: true, readme: syncedReadme.replace(`Updated: ${today}\nBoard: 1 done, 0 in progress, 0 pending, 0 other; last close T1 ${today}\n`, 'Updated: 2020-01-01\n') });
+  const r = runCompliance(w, w.input());
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(lines(r), ['task-close-check: README status synced in 001 - Sample']);
+  assert.equal(fs.readFileSync(path.join(w.dir, '00-README.md'), 'utf8'), syncedReadme);
+  silent(runCompliance(w, w.input()));
+});
+
+test('CP.j the hook with compliance on a fixture item finishes well under 10 seconds', (t) => {
+  const w = complianceWorld(t);
+  const start = Date.now();
+  const r = runCompliance(w, w.input());
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(lines(r).includes(GAP_CODEX), r.stderr);
+  assert.ok(Date.now() - start < 10000, `took ${Date.now() - start} ms`);
+});
+
+test('CP.k KAIZEN_COMPLIANCE=off: no compliance line, no log file, README not written, exit unchanged', (t) => {
+  const stale = syncedReadme.replace(`Updated: ${today}\nBoard: 1 done, 0 in progress, 0 pending, 0 other; last close T1 ${today}\n`, 'Updated: 2020-01-01\n');
+  const w = complianceWorld(t, { readme: stale });
+  const r = runCompliance(w, w.input(), { KAIZEN_COMPLIANCE: 'off' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(lines(r), [recorded('T1', '001 - Sample')]);
+  assert.equal(fs.existsSync(w.log), false);
+  assert.equal(fs.readFileSync(path.join(w.dir, '00-README.md'), 'utf8'), stale);
+});
+
+test('CP.l enforce with stop_hook_active true prints the collected compliance lines and still exits 0', (t) => {
+  const w = complianceWorld(t);
+  const r = runCompliance(w, w.input([], { stop_hook_active: true }), { KAIZEN_COMPLIANCE: 'enforce' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(lines(r).includes(GAP_CODEX), r.stderr);
+});
+
+// A second item with the same gap as the first one.
+function twoItems(t) {
+  const w = complianceWorld(t);
+  const dir = w.item('002 - Other', { rows: [row('T2', 'done', today)], sessions: ['sess-1'] });
+  fs.appendFileSync(ledgerFile(dir), ['task', 'tdd', 'audit'].map((k) => JSON.stringify(ledgerRows[k]('T2'))).join('\n') + '\n');
+  fs.mkdirSync(path.join(dir, 'audits'));
+  for (const f of ['T2-validator.md', 'T2-codex.md']) fs.writeFileSync(path.join(dir, 'audits', f), 'ok');
+  fs.writeFileSync(path.join(dir, '00-README.md'), syncedReadme.replace('T1', 'T2'));
+  return w;
+}
+const GAP_OTHER = 'task-close-check: compliance 002 - Other T2 ledger: no codex row';
+
+test('CP.m a log that cannot be written is one stderr line, every gap line still prints and every item is checked', (t) => {
+  const w = twoItems(t);
+  fs.writeFileSync(path.join(w.home, 'logs'), 'a file where the log folder should be');
+  const r = runCompliance(w, w.input());
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(lines(r).filter((l) => l.startsWith('task-close-check: compliance log write failed: ')).length, 1, r.stderr);
+  assert.ok(lines(r).includes(GAP_CODEX) && lines(r).includes(GAP_OTHER), r.stderr);
+  assert.equal(lines(r).filter((l) => l.includes('compliance step failed')).length, 0);
+});
+
+test('CP.n enforce keeps its gaps when the log cannot be written', (t) => {
+  const w = complianceWorld(t, { closed: true });
+  fs.writeFileSync(path.join(w.home, 'logs'), 'a file');
+  const r = runCompliance(w, w.input(closeCalls(w)), { KAIZEN_COMPLIANCE: 'enforce' });
+  assert.equal(r.status, 2, r.stderr);
+  assert.ok(lines(r).includes(GAP_CODEX), r.stderr);
 });

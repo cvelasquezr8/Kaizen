@@ -17,8 +17,13 @@
 // Any failure of the hook itself exits 0 with a message on stderr: it never blocks on its own error.
 // Before those checks, on every Stop event, it writes the missing `close` ledger row of each `done` row updated today in the
 // items of this session (see recordCloses); that step never changes the exit code or the messages above.
+// Then the compliance step (see complianceStep) syncs the README status of those items and checks each close it recorded:
+// by default a gap is one stderr line and one log line; with KAIZEN_COMPLIANCE=enforce the gaps also join the gaps above,
+// with KAIZEN_COMPLIANCE=off the whole step (README sync and checks) is skipped.
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const MEM_SAVE = 'mcp__engram__mem_save';
 const EDIT_TOOLS = ['Edit', 'MultiEdit', 'Write'];
@@ -106,6 +111,9 @@ function wholeLines(text, piece) {
 const localDate = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 const realOrNull = (p) => { try { return fs.realpathSync(p); } catch { return null; } };
 
+// Items of this session with a readable board: the compliance step syncs their README and checks the closes recorded here.
+const closeWork = [];
+
 async function recordCloses() {
   const root = process.env.KAIZEN_ITEMS_ROOT;
   if (!root) return;
@@ -145,11 +153,18 @@ async function recordCloses() {
           try { text = fs.readFileSync(path.join(dir, 'STATUS.md'), 'utf8'); } catch (err) { if (err.code === 'ENOENT') continue; throw err; }
           const cols = findColumns(text, true);
           if (!cols) continue;
+          const work = { dir, name: e.name, sync: true, ids: [] };
+          closeWork.push(work);
           const closed = new Set(rows.filter((x) => x.kind === 'close').map((x) => x.task));
           const ids = new Set(cols.rows
             .filter((c) => plain(c[cols.state] ?? '') === 'done' && plain(c[cols.updated] ?? '') === today)
             .map((c) => taskId(c[cols.task] ?? '')).filter((id) => id && !closed.has(id)));
-          for (const id of ids) if (await recordInItem(dir, 'close', { task: id }, 'task')) console.error(`task-close-check: recorded close ${id} in ${e.name}`);
+          for (const id of ids) {
+            if (await recordInItem(dir, 'close', { task: id }, 'task')) {
+              console.error(`task-close-check: recorded close ${id} in ${e.name}`);
+              work.ids.push(id);
+            }
+          }
         } catch (err) {
           console.error(`task-close-check: close rows of ${e.name}: ${err.message.replace(/\s+/g, ' ')}`);
         }
@@ -159,19 +174,70 @@ async function recordCloses() {
     console.error(`task-close-check: close rows: ${err.message.replace(/\s+/g, ' ')}`);
   }
 }
-await recordCloses();
+const oneLine = (m) => String(m).replace(/\s+/g, ' ').trim();
+const compliance = process.env.KAIZEN_COMPLIANCE;
+const enforce = compliance === 'enforce';
+if (compliance && !['log', 'off'].includes(compliance) && !enforce) console.error(`task-close-check: unknown KAIZEN_COMPLIANCE value "${compliance}", using log mode`);
+const hookRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+// Same rule as guardHome in hooks/lib/guard-core.mjs.
+const logFile = path.join(process.env.KAIZEN_GUARD_HOME || (fs.existsSync(path.join(hookRoot, 'manifest.json')) ? hookRoot : path.join(os.homedir(), '.claude', 'kaizen')), 'logs', 'compliance.jsonl');
+const enforceGaps = [];
+const reported = new Set();
+let tools;
+let logFailed = false;
 
-if (input.stop_hook_active === true) process.exit(0);
+// work: [{ dir, name, sync, ids }]. Syncs the README of each item that asks for it, then checks the done rows named by ids
+// (no memory check here: the save is proven from the transcript). Each new gap is one stderr line and one log line; in
+// enforce mode it goes to enforceGaps instead of stderr. A failure of the step is one stderr line and never changes the exit code.
+async function complianceStep(work) {
+  if (compliance === 'off') return;
+  try {
+    tools ??= { ...(await import('../../tools/compliance/compliance.mjs')), ...(await import('../../tools/compliance/readme-status.mjs')) };
+    for (const { dir, name, sync, ids } of work) {
+      if (sync) {
+        try { if (tools.syncReadme(dir).wrote) console.error(`task-close-check: README status synced in ${name}`); } catch (err) { console.error(`task-close-check: README sync of ${name}: ${oneLine(err.message)}`); }
+      }
+      if (!ids.length) continue;
+      const r = tools.checkItem(dir, { ids, onMissingScript: 'skip' });
+      for (const g of [...r.tasks.flatMap((t) => t.gaps.map((x) => ({ task: t.id, ...x }))), ...r.item.map((x) => ({ task: 'item', ...x }))]) {
+        const text = g.check === 'skipped' ? `task-close-check: compliance ${name} item checks skipped: ${g.detail} (set KAIZEN_ROOT)` : `task-close-check: compliance ${name} ${g.task} ${g.check}: ${g.detail}`;
+        if (reported.has(text)) continue;
+        reported.add(text);
+        if (enforce && g.check !== 'skipped') enforceGaps.push(text); else console.error(text);
+        // The line is out first: a log that cannot be written never hides a gap or stops the other items.
+        try {
+          fs.mkdirSync(path.dirname(logFile), { recursive: true });
+          fs.appendFileSync(logFile, `${JSON.stringify({ time: new Date().toISOString(), mode: enforce ? 'enforce' : 'log', item: name, task: g.task, check: g.check, detail: g.detail })}\n`);
+        } catch (err) {
+          if (!logFailed) console.error(`task-close-check: compliance log write failed: ${oneLine(err.message)}`);
+          logFailed = true;
+        }
+      }
+    }
+  } catch (err) {
+    console.error(`task-close-check: compliance step failed: ${oneLine(err.message)}`);
+  }
+}
+
+await recordCloses();
+await complianceStep(closeWork);
+
+if (input.stop_hook_active === true) {
+  // Enforce cannot block this Stop, but its gaps are still shown: this is the only Stop that sees these closes.
+  if (enforceGaps.length) console.error(enforceGaps.join('\n'));
+  process.exit(0);
+}
 if (transcriptError) {
   console.error(`task-close-check: cannot read the transcript: ${transcriptError.message}`);
   process.exit(0);
 }
 // A damaged line is reported but never blocks.
 if (malformed.length) console.error(`task-close-check: skipped ${malformed.length} malformed transcript line(s), first at line ${malformed.slice(0, 5).join(', ')}`);
-if (!statusEdits.size) process.exit(0);
+if (!statusEdits.size && !enforceGaps.length) process.exit(0);
 
 const gaps = [];
 const counted = [];
+const editedDone = new Map();
 for (const [file, pieces] of statusEdits) {
   let text;
   try {
@@ -208,6 +274,7 @@ for (const [file, pieces] of statusEdits) {
     if (!doneRows.length) continue;
     if (rows.length > 1) console.error(`task-close-check: ${file}: task ${id} appears in ${rows.length} rows`);
     counted.push(file);
+    editedDone.set(path.dirname(file), [...(editedDone.get(path.dirname(file)) ?? []), id]);
     if (cols.validator >= 0 && doneRows.every((c) => /audit:\s*n\/a/i.test(c[cols.validator] ?? ''))) continue;
     for (const kind of ['validator', 'codex']) {
       const report = `audits/${id}-${kind}.md`;
@@ -215,6 +282,8 @@ for (const [file, pieces] of statusEdits) {
     }
   }
 }
+if (enforce) await complianceStep([...editedDone].map(([dir, ids]) => ({ dir, name: path.basename(dir), sync: false, ids })));
+gaps.push(...enforceGaps);
 // Use the file with the latest edit among those that have a counted task.
 const saveFile = counted.reduce((best, f) => (best === undefined || lastEditAt.get(f) > lastEditAt.get(best) ? f : best), undefined);
 if (saveFile !== undefined && lastSave < lastEditAt.get(saveFile)) gaps.push(`${saveFile}: no ${MEM_SAVE} call after the last STATUS.md edit`);
