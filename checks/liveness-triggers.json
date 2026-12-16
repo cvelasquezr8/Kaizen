@@ -29,6 +29,7 @@
   "hook:sensitive-path-guard": { "trigger": "tool_use:settings", "evidence": "runs", "maxAgeDays": 7 },
   "hook:task-close-check": { "trigger": "none", "evidence": "ledger:close", "maxAgeDays": 7 },
   "hook:watchdog-auto-start": { "trigger": "agent_launch:background", "evidence": "runs", "maxAgeDays": 7 },
+  "hook:worker-report": { "trigger": "none", "evidence": "runs", "maxAgeDays": 7 },
   "mod:edit-collision": { "trigger": "none", "evidence": "mod-data", "maxAgeDays": 7 },
   "mod:item-tasks": { "trigger": "session", "evidence": "mod-heartbeat", "maxAgeDays": 7 },
   "skill:backend-check": { "trigger": "none", "evidence": "scan:skill", "maxAgeDays": 7 },

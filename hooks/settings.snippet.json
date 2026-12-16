@@ -57,6 +57,12 @@
         "hooks": [
           { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/judge-tripwire/judge-tripwire.mjs\"", "timeout": 60 }
         ]
+      },
+      {
+        "matcher": "worker",
+        "hooks": [
+          { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/worker-report/worker-report.mjs\"", "timeout": 60 }
+        ]
       }
     ],
     "Stop": [

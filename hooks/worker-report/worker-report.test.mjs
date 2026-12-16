@@ -1,0 +1,482 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const hook = fileURLToPath(new URL('./worker-report.mjs', import.meta.url));
+const fixture = (name) => fs.readFileSync(fileURLToPath(new URL(`./fixtures/${name}`, import.meta.url)), 'utf8');
+const HEAD = 'worker-report: your report failed the contract in agents/worker.md (Report).';
+const TAIL = 'Fix only the report: return the full worker-report fence again as the last thing in your reply, and do no other work. This is your only retry.';
+const NO_FENCE = 'I did the work. Everything is fine and nothing else needs to be said.';
+
+const gitIn = (dir, ...args) => spawnSync('git', ['-c', 'core.fsmonitor=false', '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd: dir, encoding: 'utf8' });
+function makeRepo(dir, name) {
+  const r = path.join(dir, name);
+  fs.mkdirSync(r);
+  gitIn(r, 'init', '-q');
+  fs.writeFileSync(path.join(r, 'a.txt'), 'one\n');
+  fs.writeFileSync(path.join(r, 'd.txt'), 'two\n');
+  fs.mkdirSync(path.join(r, 'sub'));
+  fs.writeFileSync(path.join(r, 'sub', 'b.txt'), 'three\n');
+  gitIn(r, 'add', '.');
+  gitIn(r, 'commit', '-q', '-m', 'init');
+  return r;
+}
+const fwd = (p) => p.replaceAll('\\', '/');
+const edits = (...files) => files.map((f) => JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', name: 'Edit', input: { file_path: f } }] } })).join('\n') + '\n';
+
+// A DONE report that satisfies the contract; any field can be replaced (an array gives repeated lines).
+function report(over = {}) {
+  const f = {
+    status: 'DONE',
+    summary: 'Did the task.',
+    files_changed: 'none',
+    validation: 'PASS `npm test`: 3 passed',
+    tdd_evidence: 'RED 1 failing / GREEN 3 passed',
+    skill_resolution: 'tdd',
+    risks: 'none',
+    questions: 'none',
+    scratch: 'none',
+    handoff: 'none',
+    ...over,
+  };
+  const lines = Object.entries(f).flatMap(([k, v]) => [].concat(v).map((x) => `${k}: ${x}`));
+  return `All done.\n\n\`\`\`worker-report\n${lines.join('\n')}\n\`\`\``;
+}
+
+// A guard home, a git repo as the worker's cwd and a transcript, all in one scratch folder.
+function setup(t) {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-worker-report-')));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const home = path.join(dir, 'kz');
+  const env = { ...process.env, KAIZEN_GUARD_HOME: home, HOME: dir, USERPROFILE: dir };
+  for (const k of ['KAIZEN_GUARD_TEST', 'KAIZEN_WORKER_REPORT_GIT', 'KAIZEN_WORKER_REPORT_BUDGET_MS']) delete env[k];
+  const repo = makeRepo(dir, 'repo');
+  const write = (name, text) => { const f = path.join(dir, name); fs.writeFileSync(f, text); return f; };
+  // The first user message is the brief; the other lines are the worker's edits.
+  const transcript = ({ brief = 'Do the task.', files = [], name = 'agent.jsonl' } = {}) =>
+    write(name, `${JSON.stringify({ type: 'user', message: { role: 'user', content: brief } })}\n${files.length ? edits(...files) : ''}`);
+  const input = (over = {}) => ({
+    hook_event_name: 'SubagentStop', session_id: 's1', cwd: repo, agent_id: 'a1', agent_type: 'worker',
+    agent_transcript_path: transcript({ name: 'default.jsonl' }), last_assistant_message: report(), stop_hook_active: false, ...over,
+  });
+  const run = (inp = input(), env2 = {}) => {
+    const started = Date.now();
+    const r = spawnSync(process.execPath, [hook], { input: typeof inp === 'string' ? inp : JSON.stringify(inp), encoding: 'utf8', env: { ...env, ...env2 } });
+    return Object.assign(r, { elapsed: Date.now() - started, out: r.stdout ? JSON.parse(r.stdout) : null });
+  };
+  const runFile = path.join(home, 'logs', 'runs.jsonl');
+  const lines = () => (fs.existsSync(runFile) ? fs.readFileSync(runFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []);
+  const last = () => lines().at(-1);
+  const state = (session = 's1') => JSON.parse(fs.readFileSync(path.join(home, 'state', `guards-${session}.json`), 'utf8'));
+  return { dir, home, repo, env, write, transcript, input, run, lines, last, state, runFile };
+}
+const reasonLines = (out) => out.reason.split('\n');
+const numbered = (out) => reasonLines(out).filter((l) => /^\d+\. /.test(l));
+// A git that sleeps `ms` per call, then runs the real one (tests only: needs KAIZEN_GUARD_TEST=1).
+const slowGit = (s, ms, { test = true } = {}) => {
+  const script = s.write('slow-git.mjs', "import { spawnSync } from 'node:child_process';\nAtomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(process.argv[2]));\nconst r = spawnSync('git', process.argv.slice(3), { stdio: 'inherit' });\nprocess.exit(r.status ?? 1);\n");
+  return { ...(test ? { KAIZEN_GUARD_TEST: '1' } : {}), KAIZEN_WORKER_REPORT_GIT: JSON.stringify([process.execPath, script, String(ms)]) };
+};
+
+// ---- input
+
+test('input that is not a JSON object is bad-input: exit 0, nothing on stdout, one run line', (t) => {
+  const s = setup(t);
+  const bad = ['', 'not json', '[]', 'null', '"text"'];
+  for (const text of bad) {
+    const r = s.run(text);
+    assert.equal(r.status, 0, text);
+    assert.equal(r.stdout, '', text);
+  }
+  assert.deepEqual(s.lines().map((l) => [l.verdict, l.attest, l.session]), bad.map(() => ['bad-input', 'not-run', '']));
+});
+
+test('an agent_type that is not worker is skipped, even with a report that would fail', (t) => {
+  const s = setup(t);
+  for (const type of ['validator', 'general-purpose', undefined]) {
+    const r = s.run(s.input({ agent_type: type, last_assistant_message: NO_FENCE }));
+    assert.equal(r.status, 0, String(type));
+    assert.equal(r.stdout, '', String(type));
+  }
+  assert.deepEqual(s.lines().map((l) => l.verdict), ['skipped', 'skipped', 'skipped']);
+  assert.ok(!fs.existsSync(path.join(s.home, 'state')), 'a skipped run touches no counter');
+});
+
+test('no string last_assistant_message is no-text, never a block', (t) => {
+  const s = setup(t);
+  for (const text of [undefined, null, 42, { text: 'x' }]) {
+    const r = s.run(s.input({ last_assistant_message: text }));
+    assert.equal(r.status, 0);
+    assert.equal(r.stdout, '');
+  }
+  assert.deepEqual(s.lines().map((l) => l.verdict), ['no-text', 'no-text', 'no-text', 'no-text']);
+});
+
+// ---- contract
+
+test('the report with text between the code span and the colon fails, and the attest is not run', (t) => {
+  const s = setup(t);
+  const r = s.run(s.input({ last_assistant_message: fixture('report-text-after-span.txt') }));
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.out.decision, 'block');
+  assert.equal(r.out.reason.split('\n')[0], HEAD);
+  assert.ok(r.out.reason.endsWith(TAIL));
+  assert.match(r.out.reason, /^1\. validation needs ": <observed result>" after the code span$/m);
+  assert.deepEqual([s.last().verdict, s.last().attest, s.last().errors], ['block', 'not-run', numbered(r.out).length]);
+});
+
+test('a report with no fence and no markers fails', (t) => {
+  const s = setup(t);
+  const r = s.run(s.input({ last_assistant_message: NO_FENCE }));
+  assert.equal(r.out.decision, 'block');
+  assert.deepEqual(numbered(r.out), ['1. no worker-report fence']);
+});
+
+test('a valid DONE report passes: nothing on stdout, exit 0, verdict pass', (t) => {
+  const s = setup(t);
+  const r = s.run();
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout, '');
+  assert.deepEqual([s.last().verdict, s.last().attest, s.last().errors], ['pass', 'ok', 0]);
+  assert.ok(!fs.existsSync(path.join(s.home, 'state')), 'a pass touches no counter');
+});
+
+test('a KNOWN_FAIL command the brief does not list fails', (t) => {
+  const s = setup(t);
+  const brief = 'Task.\n\n## Known environmental failures\n- `npm run lint`: 2 files fail to parse\n\n## Verification\n- all';
+  const r = s.run(s.input({
+    agent_transcript_path: s.transcript({ brief }),
+    last_assistant_message: report({ validation: ['PASS `npm test`: 3 passed', 'KNOWN_FAIL `npm run build`: fails on the old toolchain'] }),
+  }));
+  assert.equal(r.out.decision, 'block');
+  assert.deepEqual(numbered(r.out), ['1. KNOWN_FAIL command not in knownFailures: npm run build']);
+});
+
+test('a KNOWN_FAIL command the brief lists passes, with a text-block brief too', (t) => {
+  const s = setup(t);
+  const message = report({ validation: ['PASS `npm test`: 3 passed', 'KNOWN_FAIL `npm run lint`: 2 files fail to parse'] });
+  const brief = 'Task.\n\n## Known environmental failures\n- `npm run lint`: 2 files fail to parse\n- `npm run e2e`: no browser here\n\n## Verification\n- all';
+  assert.equal(s.run(s.input({ agent_transcript_path: s.transcript({ brief }), last_assistant_message: message })).stdout, '');
+  const blocks = s.write('blocks.jsonl', `${JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: brief }] } })}\n`);
+  assert.equal(s.run(s.input({ agent_id: 'a2', agent_transcript_path: blocks, last_assistant_message: message })).stdout, '');
+  assert.deepEqual(s.lines().map((l) => l.verdict), ['pass', 'pass']);
+});
+
+test('a brief with no known-failures section does not check KNOWN_FAIL; an unreadable transcript neither', (t) => {
+  const s = setup(t);
+  const message = report({ validation: ['KNOWN_FAIL `anything at all`: the brief never said'] });
+  assert.equal(s.run(s.input({ last_assistant_message: message })).stdout, '');
+  assert.equal(s.run(s.input({ agent_id: 'a2', agent_transcript_path: path.join(s.dir, 'gone.jsonl'), last_assistant_message: message })).stdout, '');
+  assert.deepEqual(s.lines().map((l) => l.verdict), ['pass', 'pass']);
+});
+
+test('a brief whose known failures are none lists no command: any KNOWN_FAIL fails', (t) => {
+  const s = setup(t);
+  const brief = 'Task.\n\n## Known environmental failures\n- none\n';
+  const r = s.run(s.input({
+    agent_transcript_path: s.transcript({ brief }),
+    last_assistant_message: report({ validation: 'KNOWN_FAIL `npm test`: broken here' }),
+  }));
+  assert.equal(r.out.decision, 'block');
+  assert.deepEqual(numbered(r.out), ['1. KNOWN_FAIL command not in knownFailures: npm test']);
+});
+
+// ---- attest
+
+test('a claimed file that git shows unchanged is an error', (t) => {
+  const s = setup(t);
+  const r = s.run(s.input({ last_assistant_message: report({ files_changed: 'a.txt - edited' }) }));
+  assert.equal(r.out.decision, 'block');
+  assert.deepEqual(numbered(r.out), ['1. files_changed lists a.txt but git shows no change in it']);
+  assert.deepEqual([s.last().verdict, s.last().attest, s.last().errors], ['block', 'failed', 1]);
+});
+
+test('a file the worker wrote, git shows changed and files_changed does not list is an error', (t) => {
+  const s = setup(t);
+  fs.appendFileSync(path.join(s.repo, 'a.txt'), 'more\n');
+  fs.appendFileSync(path.join(s.repo, 'd.txt'), 'more\n');
+  const r = s.run(s.input({
+    agent_transcript_path: s.transcript({ files: [path.join(s.repo, 'a.txt'), path.join(s.repo, 'd.txt')] }),
+    last_assistant_message: report({ files_changed: 'a.txt - edited' }),
+  }));
+  assert.equal(r.out.decision, 'block');
+  assert.deepEqual(numbered(r.out), ['1. wrote d.txt but files_changed does not list it']);
+});
+
+test('files_changed none with a written and changed file is an error', (t) => {
+  const s = setup(t);
+  fs.appendFileSync(path.join(s.repo, 'a.txt'), 'more\n');
+  const r = s.run(s.input({ agent_transcript_path: s.transcript({ files: [path.join(s.repo, 'a.txt')] }) }));
+  assert.equal(r.out.decision, 'block');
+  assert.deepEqual(numbered(r.out), ['1. wrote a.txt but files_changed does not list it']);
+});
+
+test('a written and changed file listed in scratch, relative or absolute, is no error', (t) => {
+  const s = setup(t);
+  fs.writeFileSync(path.join(s.repo, 'tmp1.txt'), 'x');
+  fs.writeFileSync(path.join(s.repo, 'tmp2.txt'), 'x');
+  const r = s.run(s.input({
+    agent_transcript_path: s.transcript({ files: [path.join(s.repo, 'tmp1.txt'), path.join(s.repo, 'tmp2.txt')] }),
+    last_assistant_message: report({ scratch: `tmp1.txt, ${fwd(path.join(s.repo, 'tmp2.txt'))}` }),
+  }));
+  assert.equal(r.stdout, '', r.stdout);
+  assert.deepEqual([s.last().verdict, s.last().attest], ['pass', 'ok']);
+});
+
+test('another session changing a file in the repo is no error', (t) => {
+  const s = setup(t);
+  fs.appendFileSync(path.join(s.repo, 'a.txt'), 'mine\n');
+  fs.appendFileSync(path.join(s.repo, 'd.txt'), 'theirs\n');
+  fs.writeFileSync(path.join(s.repo, 'stray.txt'), 'theirs\n');
+  const r = s.run(s.input({
+    agent_transcript_path: s.transcript({ files: [path.join(s.repo, 'a.txt')] }),
+    last_assistant_message: report({ files_changed: 'a.txt - edited' }),
+  }));
+  assert.equal(r.stdout, '', r.stdout);
+  assert.deepEqual([s.last().verdict, s.last().attest], ['pass', 'ok']);
+});
+
+test('a claim inside no repo is not checked', (t) => {
+  const s = setup(t);
+  const loose = path.join(s.dir, 'loose');
+  fs.mkdirSync(loose);
+  const r = s.run(s.input({ last_assistant_message: report({ files_changed: `${fwd(path.join(loose, 'note.txt'))} - note` }) }));
+  assert.equal(r.stdout, '', r.stdout);
+  assert.deepEqual([s.last().verdict, s.last().attest], ['pass', 'ok']);
+});
+
+test('a relative claim matches when the cwd is outside the repo', (t) => {
+  const s = setup(t);
+  fs.appendFileSync(path.join(s.repo, 'a.txt'), 'more\n');
+  const files = [path.join(s.repo, 'a.txt')];
+  // Relative to the repo top, and relative to the cwd (the folder that holds the repo).
+  for (const [id, claim] of [['a1', 'a.txt'], ['a2', 'repo/a.txt']]) {
+    const r = s.run(s.input({ agent_id: id, cwd: s.dir, agent_transcript_path: s.transcript({ files, name: `${id}.jsonl` }), last_assistant_message: report({ files_changed: `${claim} - edited` }) }));
+    assert.equal(r.stdout, '', `${claim}: ${r.stdout}`);
+  }
+  assert.deepEqual(s.lines().map((l) => [l.verdict, l.attest]), [['pass', 'ok'], ['pass', 'ok']]);
+});
+
+test('a claim with backslashes matches the file', (t) => {
+  const s = setup(t);
+  fs.appendFileSync(path.join(s.repo, 'sub', 'b.txt'), 'more\n');
+  const r = s.run(s.input({
+    agent_transcript_path: s.transcript({ files: [path.join(s.repo, 'sub', 'b.txt')] }),
+    last_assistant_message: report({ files_changed: 'sub\\b.txt - edited' }),
+  }));
+  assert.equal(r.stdout, '', r.stdout);
+  assert.deepEqual([s.last().verdict, s.last().attest], ['pass', 'ok']);
+});
+
+test('a claim in another letter case matches on Windows', { skip: process.platform !== 'win32' }, (t) => {
+  const s = setup(t);
+  fs.appendFileSync(path.join(s.repo, 'sub', 'b.txt'), 'more\n');
+  const r = s.run(s.input({
+    agent_transcript_path: s.transcript({ files: [path.join(s.repo, 'sub', 'b.txt')] }),
+    last_assistant_message: report({ files_changed: 'SUB/B.TXT - edited' }),
+  }));
+  assert.equal(r.stdout, '', r.stdout);
+  assert.deepEqual([s.last().verdict, s.last().attest], ['pass', 'ok']);
+});
+
+test('a renamed file matches by its new path', (t) => {
+  const s = setup(t);
+  gitIn(s.repo, 'mv', 'd.txt', 'e.txt');
+  const r = s.run(s.input({
+    agent_transcript_path: s.transcript({ files: [path.join(s.repo, 'e.txt')] }),
+    last_assistant_message: report({ files_changed: 'e.txt - renamed from d.txt' }),
+  }));
+  assert.equal(r.stdout, '', r.stdout);
+  assert.deepEqual([s.last().verdict, s.last().attest], ['pass', 'ok']);
+});
+
+test('an untracked new file matches', (t) => {
+  const s = setup(t);
+  fs.mkdirSync(path.join(s.repo, 'fresh'));
+  fs.writeFileSync(path.join(s.repo, 'fresh', 'new.txt'), 'x');
+  const r = s.run(s.input({
+    agent_transcript_path: s.transcript({ files: [path.join(s.repo, 'fresh', 'new.txt')] }),
+    last_assistant_message: report({ files_changed: 'fresh/new.txt - new' }),
+  }));
+  assert.equal(r.stdout, '', r.stdout);
+  assert.deepEqual([s.last().verdict, s.last().attest], ['pass', 'ok']);
+});
+
+// ---- retry and ceiling
+
+const failing = (s, over = {}) => s.input({ last_assistant_message: NO_FENCE, ...over });
+
+test('the first failure of an agent blocks with the reason, and counts the agent and the session', (t) => {
+  const s = setup(t);
+  const r = s.run(failing(s));
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(Object.keys(r.out), ['decision', 'reason']);
+  assert.equal(r.out.decision, 'block');
+  assert.deepEqual(reasonLines(r.out), [HEAD, '1. no worker-report fence', TAIL]);
+  assert.equal(s.last().verdict, 'block');
+  const st = s.state();
+  assert.deepEqual([st.hits['worker-report:agent:a1'], st.hits['worker-report:blocks'], st.denies], [1, 1, 0]);
+});
+
+test('the same agent failing again is not blocked: fail-after-retry and a systemMessage', (t) => {
+  const s = setup(t);
+  s.run(failing(s));
+  const r = s.run(failing(s));
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.out, { systemMessage: 'worker-report: worker a1 report still fails: no worker-report fence' });
+  assert.equal(s.last().verdict, 'fail-after-retry');
+  assert.equal(s.state().hits['worker-report:blocks'], 1, 'a run that does not block counts nothing');
+});
+
+test('stop_hook_active true is never blocked and counts nothing', (t) => {
+  const s = setup(t);
+  const r = s.run(failing(s, { stop_hook_active: true }));
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(r.out.systemMessage.startsWith('worker-report: worker a1 report still fails: '));
+  assert.ok(!('decision' in r.out));
+  assert.equal(s.last().verdict, 'fail-after-retry');
+  assert.ok(!fs.existsSync(path.join(s.home, 'state', 'guards-s1.json')) || !('worker-report:agent:a1' in s.state().hits));
+});
+
+test('the sixth failing agent of a session hits the ceiling: no block, a systemMessage', (t) => {
+  const s = setup(t);
+  for (let i = 1; i <= 5; i++) assert.equal(s.run(failing(s, { agent_id: `a${i}` })).out.decision, 'block', `agent ${i}`);
+  const r = s.run(failing(s, { agent_id: 'a6' }));
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(!('decision' in r.out));
+  assert.ok(r.out.systemMessage.startsWith('worker-report: worker a6 report still fails: '));
+  assert.equal(s.last().verdict, 'ceiling');
+  assert.deepEqual([s.state().hits['worker-report:blocks'], s.state().denies], [5, 0]);
+});
+
+test('another session starts at zero', (t) => {
+  const s = setup(t);
+  for (let i = 1; i <= 6; i++) s.run(failing(s, { agent_id: `a${i}` }));
+  assert.equal(s.last().verdict, 'ceiling');
+  const r = s.run(failing(s, { session_id: 's2', agent_id: 'a7' }));
+  assert.equal(r.out.decision, 'block');
+  assert.equal(s.last().verdict, 'block');
+});
+
+test('the block lists at most 10 errors, each cut to 300 characters', (t) => {
+  const s = setup(t);
+  const minimal = '```worker-report\nstatus: DONE\n```';
+  const r = s.run(failing(s, { last_assistant_message: minimal }));
+  assert.equal(r.out.decision, 'block');
+  assert.equal(numbered(r.out).length, 10);
+  assert.ok(numbered(r.out)[9].startsWith('10. '));
+  assert.ok(s.last().errors >= 11, 'the run line counts every error, not only the listed ones');
+
+  const long = s.run(failing(s, { agent_id: 'a2', last_assistant_message: `\`\`\`worker-report\nstatus: ${'x'.repeat(500)}\n\`\`\`` }));
+  const cut = numbered(long.out).find((l) => l.includes('bad status'));
+  assert.ok(cut && cut.replace(/^\d+\. /, '').length <= 300, cut?.length);
+});
+
+test('the systemMessage names the first 3 errors only', (t) => {
+  const s = setup(t);
+  s.run(failing(s, { last_assistant_message: '```worker-report\nstatus: DONE\n```' }));
+  const r = s.run(failing(s, { last_assistant_message: '```worker-report\nstatus: DONE\n```' }));
+  const text = r.out.systemMessage;
+  for (const e of ['missing field summary', 'missing field files_changed', 'missing field validation']) assert.ok(text.includes(e), e);
+  assert.ok(!text.includes('missing field tdd_evidence'), text);
+});
+
+// ---- fail open, budget, run line
+
+test('an error inside the hook fails open: exit 0, nothing on stdout, a stderr note, verdict error', (t) => {
+  const s = setup(t);
+  fs.mkdirSync(path.join(s.home, 'state'), { recursive: true });
+  fs.writeFileSync(path.join(s.home, 'state', 'guards-s1.json'), '{not json');
+  const r = s.run(failing(s));
+  assert.equal(r.status, 0);
+  assert.equal(r.stdout, '');
+  assert.match(r.stderr, /worker-report/);
+  assert.equal(s.last().verdict, 'error');
+});
+
+test('a budget of 1 ms makes the attest could-not-check and still answers the parse verdict', (t) => {
+  const s = setup(t);
+  fs.appendFileSync(path.join(s.repo, 'a.txt'), 'more\n');
+  const written = s.transcript({ files: [path.join(s.repo, 'a.txt')] });
+  const env = { KAIZEN_WORKER_REPORT_BUDGET_MS: '1' };
+  const ok = s.run(s.input({ agent_transcript_path: written }), env);
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.equal(ok.stdout, '', 'an attest that was not made reports no attest error');
+  assert.deepEqual([s.last().verdict, s.last().attest], ['pass', 'could-not-check']);
+  const bad = s.run(failing(s), env);
+  assert.equal(bad.status, 0, bad.stderr);
+  assert.equal(bad.out.decision, 'block');
+  assert.deepEqual([s.last().verdict, s.last().attest], ['block', 'not-run']);
+});
+
+test('a git that sleeps 5000 ms per call with a 2000 ms budget: could-not-check, answered, logged, under 3500 ms', (t) => {
+  const s = setup(t);
+  const r = s.run(s.input(), { ...slowGit(s, 5000), KAIZEN_WORKER_REPORT_BUDGET_MS: '2000' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout, '');
+  assert.deepEqual([s.last().verdict, s.last().attest], ['pass', 'could-not-check']);
+  assert.ok(r.elapsed < 3500, `elapsed ${r.elapsed}`);
+  assert.equal(s.lines().length, 1);
+});
+
+test('a git that sleeps 700 ms per call: the budget shrinks across calls, and a roomy budget attests ok', (t) => {
+  const s = setup(t);
+  const repos = [s.repo, makeRepo(s.dir, 'repo2'), makeRepo(s.dir, 'repo3')];
+  for (const r of repos) fs.appendFileSync(path.join(r, 'a.txt'), 'more\n');
+  const files = repos.map((r) => path.join(r, 'a.txt'));
+  const message = report({ files_changed: files.map((f) => `${fwd(f)} - edited`) });
+  const over = { agent_transcript_path: s.transcript({ files }), last_assistant_message: message };
+
+  const tight = s.run(s.input(over), { ...slowGit(s, 700), KAIZEN_WORKER_REPORT_BUDGET_MS: '2500' });
+  assert.equal(tight.status, 0, tight.stderr);
+  assert.ok(tight.elapsed < 3500, `elapsed ${tight.elapsed}`);
+  assert.deepEqual([s.last().verdict, s.last().attest], ['pass', 'could-not-check']);
+
+  const roomy = s.run(s.input({ ...over, agent_id: 'a2' }), { ...slowGit(s, 700), KAIZEN_WORKER_REPORT_BUDGET_MS: '20000' });
+  assert.equal(roomy.status, 0, roomy.stderr);
+  assert.equal(roomy.stdout, '');
+  assert.deepEqual([s.last().verdict, s.last().attest], ['pass', 'ok']);
+});
+
+test('the slow-git override is ignored without KAIZEN_GUARD_TEST=1', (t) => {
+  const s = setup(t);
+  const r = s.run(s.input(), { ...slowGit(s, 5000, { test: false }), KAIZEN_WORKER_REPORT_BUDGET_MS: '2000' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual([s.last().verdict, s.last().attest], ['pass', 'ok']);
+});
+
+test('every call makes one run line with the fixed fields and no report text or path', (t) => {
+  const s = setup(t);
+  const secret = 'UNIQUE-SUMMARY-TEXT-4417';
+  s.run(s.input({ last_assistant_message: report({ summary: secret, files_changed: `${fwd(s.repo)}/a.txt - note` }) }));
+  s.run(failing(s, { agent_id: 'a2', last_assistant_message: `${secret} ${fwd(s.dir)}` }));
+  const [a, b] = s.lines();
+  assert.equal(s.lines().length, 2);
+  for (const l of [a, b]) {
+    assert.equal(l.component, 'worker-report');
+    assert.equal(l.session, 's1');
+    assert.equal(l.toolUseId, null);
+    assert.equal(typeof l.ms, 'number');
+    assert.equal(typeof l.errors, 'number');
+    assert.ok(!Number.isNaN(Date.parse(l.time)));
+    assert.deepEqual(Object.keys(l).filter((k) => k !== 'slow').sort(), ['attest', 'component', 'errors', 'ms', 'session', 'time', 'toolUseId', 'verdict']);
+  }
+  assert.deepEqual([a.verdict, a.attest, a.errors], ['block', 'failed', 1]);
+  assert.deepEqual([b.verdict, b.attest], ['block', 'not-run']);
+  const raw = fs.readFileSync(s.runFile, 'utf8');
+  assert.ok(!raw.includes(secret) && !raw.includes(fwd(s.dir)) && !raw.includes('a.txt'), raw);
+});
+
+test('an unwritable log folder changes neither stdout nor exit code', (t) => {
+  const s = setup(t);
+  const normal = s.run();
+  const file = s.write('not-a-folder', 'x');
+  const blocked = s.run(s.input(), { KAIZEN_GUARD_HOME: file });
+  assert.equal(blocked.status, normal.status);
+  assert.equal(blocked.stdout, normal.stdout);
+  assert.equal(blocked.status, 0);
+});

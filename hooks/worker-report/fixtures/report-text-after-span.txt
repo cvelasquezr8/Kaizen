@@ -1,0 +1,15 @@
+```worker-report
+status: DONE
+summary: Added checks/worker-report.test.mjs holding parseReport, FIELDS and STATUSES plus parser, worker.md and report-file tests; saw RED (12 worker.md failures only), then rewrote the Report section of agents/worker.md to the worker-report fence with the field order, skill_resolution and the line rules, keeping the old lines; GREEN across the three named test files.
+files_changed: checks/worker-report.test.mjs - new, CRLF, parser and tests
+files_changed: agents/worker.md - Report section rewritten as worker-report fence plus line rules, other sections untouched, CRLF kept
+validation: PASS `node --test checks/worker-report.test.mjs; echo "exit=$?"` (before the rewrite): exit=1, 12 failing tests all named worker.md, 61 parser tests pass, 1 skipped (saved to the red output file)
+validation: PASS `node --test checks/worker-report.test.mjs checks/agents-maxturns.test.mjs checks/install-agents.test.mjs; echo "exit=$?"`: tests 84, pass 83, fail 0, skipped 1, exit=0 (saved to the green output file)
+validation: PASS `git ls-files --eol -- agents/worker.md`: i/lf w/crlf; file shows CRLF for both files; git diff --stat shows only agents/worker.md (10 insertions, 3 deletions), test file untracked
+tdd_evidence: RED 12 worker.md tests failed: Report section had no worker-report fence (5 template tests) and the line rules were missing (7 tests), every parser test passed / GREEN 83 pass, 0 fail, 1 skipped (report-file test) over the three files
+skill_resolution: tdd
+risks: parseReport is my reading of the contract; edge cases it does not name (for example a skill_resolution of none mixed with other names, or a stray fence line inside a field value) are accepted or rejected by my choice and the auditors should probe them. Only the three named test files were run, not the full suite.
+questions: none
+scratch: C:/tmp/scratch/edit-worker.mjs (one-off script that rewrote the Report section)
+handoff: none
+```
