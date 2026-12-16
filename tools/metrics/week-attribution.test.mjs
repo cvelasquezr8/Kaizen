@@ -202,3 +202,131 @@ test('S4.f items add up to the totals', async (t) => {
   assert.equal(sum(r.byItem, (g) => g.sessions), r.sessions.length);
   assert.equal(r.byItem['002 - Beta'].responses, 2);
 });
+
+// A user line as the transcripts write it; `extra` adds fields such as origin or isMeta.
+const brief = (ts, content, extra = {}) => JSON.stringify({ type: 'user', timestamp: ts, message: { content }, ...extra });
+const BEFORE = '2026-12-01T00:00:00Z';
+const expectItem = (r, id, item, attribution) => {
+  assert.equal(byId(r, id).item, item);
+  assert.equal(byId(r, id).attribution, attribution);
+};
+
+test('S4.h a brief marker beats an earlier ledger row', async (t) => {
+  const r = await week(fixture(t, {
+    files: { 'p/s1.jsonl': [brief(MID, 'Kaizen task: 002 T1\nwork on it'), asst('m1', MID)] },
+    items: { '001 - Alpha': [sessionRow('s1', '2026-12-09T10:00:00Z')], '002 - Beta': [] },
+  }));
+  expectItem(r, 's1', '002 - Beta', 'marker');
+});
+
+test('S4.i a marker only in a later user line does not count', async (t) => {
+  const r = await week(fixture(t, {
+    files: { 'p/s1.jsonl': [brief(MID, 'hello'), brief(at(60), 'Kaizen task: 002 T1'), asst('m1', at(120))] },
+    items: { '001 - Alpha': [sessionRow('s1', MID)], '002 - Beta': [] },
+  }));
+  expectItem(r, 's1', '001 - Alpha', 'ledger');
+});
+
+test('S4.j a marker inside a harness block or a malformed marker leaves the ledger rule', async (t) => {
+  const r = await week(fixture(t, {
+    files: {
+      'p/s1.jsonl': [brief(MID, '<system-reminder>\nKaizen task: 002 T1\n</system-reminder>\nhello'), asst('m1', MID)],
+      'p/s2.jsonl': [brief(MID, 'Kaizen task: 002 two words'), asst('m2', MID)],
+    },
+    items: { '001 - Alpha': [sessionRow('s1', MID), sessionRow('s2', MID)], '002 - Beta': [] },
+  }));
+  expectItem(r, 's1', '001 - Alpha', 'ledger');
+  expectItem(r, 's2', '001 - Alpha', 'ledger');
+});
+
+test('S4.k a marker id with no folder falls through to ledger, cwd and title', async (t) => {
+  const r = await week(fixture(t, {
+    files: {
+      'p/s1.jsonl': [brief(MID, 'Kaizen task: 099 T1'), asst('m1', MID)],
+      'p/s2.jsonl': [cwdLine(drive('D', '/', 'work', '002 - Beta', 'x')), brief(MID, 'Kaizen task: 099 T1'), asst('m2', MID)],
+      'p/s3.jsonl': [custom('about 002'), brief(MID, 'Kaizen task: 099 T1'), asst('m3', MID)],
+    },
+    items: { '001 - Alpha': [sessionRow('s1', MID)], '002 - Beta': [] },
+  }));
+  expectItem(r, 's1', '001 - Alpha', 'ledger');
+  expectItem(r, 's2', '002 - Beta', 'cwd');
+  expectItem(r, 's3', '002 - Beta', 'title');
+});
+
+test('S4.l with several markers the first whose id has a folder wins', async (t) => {
+  const r = await week(fixture(t, {
+    files: { 'p/s1.jsonl': [brief(MID, 'Kaizen task: 099 T0\nKaizen task: 002 T1\nKaizen task: 001 T2'), asst('m1', MID)] },
+    items: { '001 - Alpha': [], '002 - Beta': [] },
+  }));
+  expectItem(r, 's1', '002 - Beta', 'marker');
+});
+
+test('S4.m a brief line with no origin field and text blocks still counts', async (t) => {
+  const r = await week(fixture(t, {
+    files: { 'p/s1.jsonl': [brief(MID, [{ type: 'text', text: 'Kaizen task: 002 T1\nwork' }, { type: 'text', text: 'more' }]), asst('m1', MID)] },
+    items: { '001 - Alpha': [sessionRow('s1', MID)], '002 - Beta': [] },
+  }));
+  expectItem(r, 's1', '002 - Beta', 'marker');
+});
+
+test('S4.n a brief line with a non-human origin still counts', async (t) => {
+  const r = await week(fixture(t, {
+    files: { 'p/s1.jsonl': [brief(MID, 'Kaizen task: 002 T1', { origin: { kind: 'task-notification' } }), asst('m1', MID)] },
+    items: { '001 - Alpha': [sessionRow('s1', MID)], '002 - Beta': [] },
+  }));
+  expectItem(r, 's1', '002 - Beta', 'marker');
+});
+
+test('S4.o a meta line and a tool result before the brief are skipped', async (t) => {
+  const r = await week(fixture(t, {
+    files: {
+      'p/s1.jsonl': [
+        brief(MID, 'Kaizen task: 001 T1', { isMeta: true }),
+        brief(MID, [{ type: 'tool_result', tool_use_id: 'x', text: 'Kaizen task: 001 T1' }]),
+        brief(MID, 'Kaizen task: 002 T1'),
+        asst('m1', MID),
+      ],
+    },
+    items: { '001 - Alpha': [], '002 - Beta': [] },
+  }));
+  expectItem(r, 's1', '002 - Beta', 'marker');
+});
+
+test('S4.p a brief line before the window still counts when the session is active inside it', async (t) => {
+  const r = await week(fixture(t, {
+    files: { 'p/s1.jsonl': [brief(BEFORE, 'Kaizen task: 002 T1'), asst('m1', MID)] },
+    items: { '001 - Alpha': [sessionRow('s1', MID)], '002 - Beta': [] },
+  }));
+  expectItem(r, 's1', '002 - Beta', 'marker');
+});
+
+test('S4.q a marker id whose folder is under items-resolved resolves to that folder', async (t) => {
+  const r = await week(fixture(t, {
+    files: { 'p/s1.jsonl': [brief(MID, 'Kaizen task: 005 T1'), asst('m1', MID)] },
+    items: { '001 - Alpha': [sessionRow('s1', MID)], 'items-resolved/005 - Done': [] },
+  }));
+  expectItem(r, 's1', '005 - Done', 'marker');
+});
+
+test('S4.r an array brief puts each text block on its own line', async (t) => {
+  const r = await week(fixture(t, {
+    files: { 'p/s1.jsonl': [brief(MID, [{ type: 'text', text: 'intro' }, { type: 'text', text: 'Kaizen task: 002 T1' }]), asst('m1', MID)] },
+    items: { '001 - Alpha': [sessionRow('s1', '2026-12-09T10:00:00Z')], '002 - Beta': [] },
+  }));
+  expectItem(r, 's1', '002 - Beta', 'marker');
+});
+
+test('S4.s a slash-command line is not the brief', async (t) => {
+  const r = await week(fixture(t, {
+    files: {
+      'p/s1.jsonl': [
+        brief(MID, '<command-name>/clear</command-name>\n<command-message>clear</command-message>'),
+        brief(MID, '  <command-message>x</command-message>'),
+        brief(MID, 'Kaizen task: 002 T1'),
+        asst('m1', MID),
+      ],
+    },
+    items: { '001 - Alpha': [sessionRow('s1', '2026-12-09T10:00:00Z')], '002 - Beta': [] },
+  }));
+  expectItem(r, 's1', '002 - Beta', 'marker');
+});

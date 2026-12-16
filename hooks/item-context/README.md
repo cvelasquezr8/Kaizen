@@ -42,6 +42,8 @@ The first time a session names an item, the hook appends `session id=<session_id
 
 A prompt that names the item and holds a line `Kaizen task: <item id> <task>` (the item's own 3-digit id; task made of letters, digits, `.`, `_` or `-`, starting with a letter or digit) also appends `tag agent=<session_id> task=<task> round=1`, once per session, so metrics count that session's main thread toward the task. A malformed line, another item's id or a missing `session_id` records nothing; a failed write prints one `item-context: task capture failed: <reason>` line and never blocks.
 
+A prompt with at least one well-formed marker line skips the match by id or name: the first marker whose id is an active item folder is the only item that gets context, a session row and the tag, and when no marker names an active item folder no item gets any. A well-formed marker with a wrong id therefore hides the context of the other items the prompt names; a malformed marker line is not a marker and the match by id or name applies as usual.
+
 ## Safety limits
 - Containment: before it reads a file or lists a folder of an item, the hook resolves the real path (symlinks and junctions followed). Anything that resolves outside the real items root is skipped with `item-context: skipped <path>: outside the items root`.
 - Size: a hub, README or task file larger than 5 MB is skipped with `item-context: skipped <path>: larger than 5 MB`.

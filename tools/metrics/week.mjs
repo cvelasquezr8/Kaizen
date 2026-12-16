@@ -8,6 +8,7 @@ import readline from 'node:readline';
 import { loadConfig, tokensOf, costOf } from './session.mjs';
 import { itemDirs } from './history.mjs';
 import { readLedger } from './ledger.mjs';
+import { stripBlocks, markerIds } from '../../hooks/item-context/marker.mjs';
 
 const DAY_MS = 86400000;
 const DEFAULT_WEEKLY = { utcOffset: '-05:00', weekStartDay: 1, weekStartHour: 15, cwdItems: {}, accounts: {} };
@@ -129,6 +130,9 @@ function accountOf(m, accounts) {
   return Object.hasOwn(accounts, org) ? accounts[org] : org.slice(0, 8);
 }
 
+const isToolResult = (c) => Array.isArray(c) && c.some((b) => b?.type === 'tool_result');
+const textOf = (c, sep = ' ') => (typeof c === 'string' ? c : Array.isArray(c) ? c.filter((b) => typeof b?.text === 'string').map((b) => b.text).join(sep) : '');
+
 async function readClaude({ home, from, to, prices, sources }) {
   const responses = [];
   const seen = new Set();
@@ -143,7 +147,7 @@ async function readClaude({ home, from, to, prices, sources }) {
     if (f.old && !(f.main && live.has(f.session))) { sources.claude.skipped++; continue; }
     sources.claude.read++;
     const role = roleOf(f);
-    if (!meta.has(f.session)) meta.set(f.session, { cwd: null, custom: null, ai: null, firstMessage: null, owner: null, bridgeOwner: null, events: [] });
+    if (!meta.has(f.session)) meta.set(f.session, { cwd: null, custom: null, ai: null, firstMessage: null, markers: null, owner: null, bridgeOwner: null, events: [] });
     const session = meta.get(f.session);
     const main = f.main ? session : null;
     for await (const o of jsonLines(f.file, sources)) {
@@ -155,14 +159,21 @@ async function readClaude({ home, from, to, prices, sources }) {
         if (o?.type === 'session-owner') main.owner ??= orgOf(o.organizationUuid);
         if (o?.type === 'bridge-session') main.bridgeOwner ??= orgOf(o.ownerOrganizationUuid);
       }
+      // The brief is the first user line that is not a tool result, a meta line or a slash command, whatever its origin or
+      // time: its marker line names the item the session works for. Text blocks go on separate lines so a marker block
+      // after an intro block still starts a line.
+      if (main && main.markers === null && o?.type === 'user' && !o.isMeta && !isToolResult(o.message?.content)) {
+        const text = textOf(o.message?.content, '\n');
+        if (!/^\s*<command-(name|message)>/.test(text)) main.markers = markerIds(stripBlocks(text));
+      }
       const ts = Date.parse(o?.timestamp);
       if (!(ts >= from && ts < to)) continue;
       // A fork copies its parent's lines (same uuid, original time): the first file keeps them, so active time is not doubled.
       if (main && (o.type === 'user' || o.type === 'assistant') && firstTime(activityIds, o.uuid)) main.events.push(ts);
       const c = o.message?.content;
       // A tool result is not the owner speaking; neither is a meta line.
-      if (o.type === 'user' && !(Array.isArray(c) && c.some((b) => b?.type === 'tool_result'))) {
-        const text = typeof c === 'string' ? c : Array.isArray(c) ? c.filter((b) => typeof b?.text === 'string').map((b) => b.text).join(' ') : '';
+      if (o.type === 'user' && !isToolResult(c)) {
+        const text = textOf(c);
         if (o.origin?.kind === 'human' && !o.isMeta && firstTime(messageIds, o.uuid)) {
           owner.push({ ts, session: f.session, kind: 'ownerMessages' });
           session.firstMessage ??= text;
@@ -237,8 +248,11 @@ function itemOfCwd(cwd, cwdItems, numbers) {
   return null;
 }
 
-// First rule that matches: the ledger, the working folder, a single item number in the titles, else unassigned.
+// First rule that matches: the brief marker line, the ledger, the working folder, a single item number in the titles,
+// else unassigned.
 function attribute(id, m, { ledgerOf, numbers, cwdItems }) {
+  const marked = (m?.markers ?? []).find((n) => numbers.has(n));
+  if (marked) return { item: numbers.get(marked), attribution: 'marker' };
   if (ledgerOf.has(id)) return { item: ledgerOf.get(id).item, attribution: 'ledger' };
   const byCwd = itemOfCwd(m?.cwd, cwdItems, numbers);
   if (byCwd) return { item: byCwd, attribution: 'cwd' };

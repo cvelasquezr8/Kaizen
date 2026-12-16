@@ -532,13 +532,68 @@ test('QB.i a look-alike tag strips nothing', () => {
   });
 });
 
-test('QB.j a marker for a missing item or a malformed marker falls back to every item named', () => {
+test('QB.j a marker for a missing item is silent; a malformed marker falls back to every item named', () => {
+  assertSilent('Kaizen task: 099 T1\nstatus of 030 and 031', 'qbj0');
   const [a, b] = qbItems();
-  ['Kaizen task: 099 T1', 'Kaizen task: 030 -bad'].forEach((marker, i) => {
-    const sid = `qbj${i}`;
-    const text = ctx(run({ prompt: `${marker}\nstatus of 030 and 031` }, sid));
-    assert.ok(text.includes('## Item 030') && text.includes('## Item 031'), marker);
-    assert.ok(sessionIds(a).includes(sid) && sessionIds(b).includes(sid), marker);
-    assert.deepStrictEqual(tags(a).concat(tags(b)).filter((x) => x.agent === sid), [], marker);
-  });
+  const sid = 'qbj1';
+  const text = ctx(run({ prompt: 'Kaizen task: 030 -bad\nstatus of 030 and 031' }, sid));
+  assert.ok(text.includes('## Item 030') && text.includes('## Item 031'));
+  assert.ok(sessionIds(a).includes(sid) && sessionIds(b).includes(sid));
+  assert.deepStrictEqual(tags(a).concat(tags(b)).filter((x) => x.agent === sid), []);
+});
+
+test('MK.a a marker for an id with no folder hides every other item the prompt names', () => {
+  assertSilent('Kaizen task: 099 T1\nKaizen: Item\nstatus of 030 and Zulu Beta', 'mka1');
+});
+
+test('MK.b a malformed marker is not a marker: the name match applies', () => {
+  const [a, b] = qbItems();
+  const sid = 'mkb1';
+  const r = run({ prompt: 'Kaizen task: 099 two words\nstatus of 030 and Zulu Beta' }, sid);
+  assert.strictEqual(r.status, 0);
+  assert.strictEqual(r.stderr, '');
+  const text = ctx(r);
+  assert.ok(text.includes('## Item 030') && text.includes('## Item 031'));
+  assert.ok(sessionIds(a).includes(sid) && sessionIds(b).includes(sid));
+  assert.deepStrictEqual(tags(a).concat(tags(b)).filter((x) => x.agent === sid), []);
+});
+
+test('MK.c a marker for an existing item ignores a second item named by name', () => {
+  const [a, b] = qbItems();
+  const sid = 'mkc1';
+  const beforeB = ledgerText(b);
+  const r = run({ prompt: 'Kaizen task: 030 T1\nsee also Zulu Beta' }, sid);
+  assert.strictEqual(r.status, 0);
+  assert.strictEqual(r.stderr, '');
+  const text = ctx(r);
+  assert.ok(text.includes('## Item 030') && !text.includes('Item 031'));
+  assert.ok(sessionIds(a).includes(sid));
+  assert.deepStrictEqual(tags(a).filter((x) => x.agent === sid).map((x) => x.task), ['T1']);
+  assert.strictEqual(ledgerText(b), beforeB);
+});
+
+test('MK.d two markers, the first for a missing item: the second item is the only one', () => {
+  const [a, b] = qbItems();
+  const sid = 'mkd1';
+  const beforeA = ledgerText(a);
+  const r = run({ prompt: 'Kaizen task: 099 T0\nKaizen task: 031 T2\nsee also Zulu Alpha' }, sid);
+  assert.strictEqual(r.status, 0);
+  assert.strictEqual(r.stderr, '');
+  const text = ctx(r);
+  assert.ok(text.includes('## Item 031') && !text.includes('Item 030'));
+  assert.ok(sessionIds(b).includes(sid));
+  assert.deepStrictEqual(tags(b).filter((x) => x.agent === sid).map((x) => x.task), ['T2']);
+  assert.strictEqual(ledgerText(a), beforeA);
+});
+
+test('MK.e a missing marker module is one stderr line and exit 0', () => {
+  const dir = fs.mkdtempSync(path.join(base, 'alone-'));
+  fs.copyFileSync(script, path.join(dir, 'item-context.mjs'));
+  const env = { ...process.env, KAIZEN_ITEMS_ROOT: rootDir, TMPDIR: tmpDir, TEMP: tmpDir, TMP: tmpDir };
+  const r = spawnSync(process.execPath, [path.join(dir, 'item-context.mjs')], { input: JSON.stringify({ session_id: 'mke1', prompt: 'status of 030' }), env, encoding: 'utf8' });
+  assert.strictEqual(r.status, 0);
+  assert.strictEqual(r.stdout, '');
+  const lines = r.stderr.trim().split(/\r?\n/);
+  assert.strictEqual(lines.length, 1, r.stderr);
+  assert.ok(lines[0].startsWith('item-context:'), r.stderr);
 });
