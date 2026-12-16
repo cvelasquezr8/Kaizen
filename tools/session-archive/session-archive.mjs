@@ -1,12 +1,15 @@
 #!/usr/bin/env node
-// Archives one exported session zip into an Item: extracts it under <item-dir>/archived-sessions/<date>-<slug>/,
-// redacts secrets in every text file, rescans, and appends one row to archived-sessions/INDEX.md.
+// Archives one exported session zip into an Item: extracts it into a staging folder under os.tmpdir() (never inside the
+// item), redacts secrets in every text file, rescans, copies the clean tree to <item-dir>/archived-sessions/<date>-<slug>/
+// and appends one row to archived-sessions/INDEX.md. A file that is momentarily locked (EBUSY, EPERM, EACCES) is retried.
 //
 // Usage: node session-archive.mjs <zip> <item-dir> --slug <slug> --title <title> --id <session-id> --what <text> --outputs <text> [--date YYYY-MM-DD]
-// Exit: 0 archived, 1 extraction, link or redaction failure (the folder is removed, except when the rescan still finds
-// a secret: then it is kept for inspection), 2 usage error (nothing written).
+// Exit: 0 archived, 1 extraction, link, redaction or index failure (the dated folder is removed, except when the rescan
+// still finds a secret: then the staging folder is kept for inspection; a folder that cannot be removed is named as
+// LEFTOVER in the one stderr line), 2 usage error (nothing written).
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { redactCount } from './redact.mjs';
@@ -15,6 +18,8 @@ const USAGE = 'usage: node session-archive.mjs <zip> <item-dir> --slug <slug> --
 const REQUIRED = ['slug', 'title', 'id', 'what', 'outputs'];
 const BINARY_PROBE = 8192;
 const MAX_PASSES = 5;
+const LOCK_CODES = new Set(['EBUSY', 'EPERM', 'EACCES']);
+const RETRY_WAITS_MS = [100, 200, 400, 800, 1600];
 
 class UsageError extends Error {}
 class ArchiveError extends Error {}
@@ -26,6 +31,22 @@ const today = () => {
 const isRealDate = (s) => /^\d{4}-\d{2}-\d{2}$/.test(s) && new Date(`${s}T00:00:00Z`).toJSON()?.slice(0, 10) === s;
 const isFile = (p) => fs.statSync(p, { throwIfNoEntry: false })?.isFile() === true;
 const isDir = (p) => fs.statSync(p, { throwIfNoEntry: false })?.isDirectory() === true;
+
+const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+// An antivirus scan or indexer can hold a file for a moment (EBUSY, or EPERM/EACCES for the same cause): retry with a
+// short wait, then fail with the last error. Every operation passed in must give the same end state when repeated.
+function retry(op) {
+  for (let i = 0; ; i++) {
+    try {
+      return op();
+    } catch (e) {
+      if (!LOCK_CODES.has(e.code) || i >= RETRY_WAITS_MS.length) throw e;
+      sleep(RETRY_WAITS_MS[i]);
+    }
+  }
+}
+const isOutside = (rel) => rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel);
 
 function parseArgs(argv) {
   const o = {};
@@ -47,6 +68,7 @@ function parseArgs(argv) {
   if (!/^[a-z0-9][a-z0-9-]*$/.test(o.slug)) throw new UsageError('--slug must match ^[a-z0-9][a-z0-9-]*$');
   if (!/^[A-Za-z0-9_-]+$/.test(o.id)) throw new UsageError('--id must match ^[A-Za-z0-9_-]+$');
   if (!isRealDate(o.date)) throw new UsageError('--date must be a real YYYY-MM-DD date');
+  if (redactFixed(`${o.date}-${o.slug}`).count) throw new UsageError('--slug would be changed by redaction: choose a slug that matches no secret pattern');
   if (!isFile(o.zip)) throw new UsageError(`${o.zip} is not a file`);
   if (!isDir(o.item)) throw new UsageError(`${o.item} is not a folder`);
   return o;
@@ -126,22 +148,79 @@ function extract(zip, dir) {
   for (const [cmd, args] of [['tar', ['-xf', zip, '-C', dir]], ['unzip', ['-q', zip, '-d', dir]]]) {
     const r = spawnSync(cmd, args, { stdio: 'ignore' });
     if (!r.error && r.status === 0) return;
-    fs.rmSync(dir, { recursive: true, force: true });
-    fs.mkdirSync(dir);
+    for (const name of fs.readdirSync(dir)) retry(() => fs.rmSync(path.join(dir, name), { recursive: true, force: true }));
   }
   throw new ArchiveError(`could not extract ${zip}: tar and unzip both failed`);
 }
 
-function appendIndexRow(file, heading, row) {
-  if (!fs.existsSync(file)) {
+const leftover = (p, e) => `LEFTOVER ${p} could not be removed (${e.code}): remove it by hand before any commit`;
+
+// Publishes the row under <archived>/.index.lock so two runs never overwrite each other: the new text (old bytes plus the
+// row, or the header plus the row) is written to a file inside the lock folder and moved onto INDEX.md in one step, so
+// INDEX.md holds either the old bytes or the new ones, never a partial row. Each try re-reads INDEX.md and counts the
+// rows whose last cell is this run's (the folder tag at the end of the row): one means it is already there (an earlier try
+// or an earlier run did it), so a repeated try adds nothing. A lock this run did not take is never removed: the release
+// first moves the lock folder to a name of its own and then only that name is retried, so a later lock is never touched.
+function publishIndexRow(archived, heading, row) {
+  const suffix = row.slice(row.lastIndexOf('; `') + 2);
+  const index = path.join(archived, 'INDEX.md');
+  const lock = path.join(archived, '.index.lock');
+  for (let i = 0; ; i++) {
+    try {
+      fs.mkdirSync(lock);
+      break;
+    } catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+      if (i >= RETRY_WAITS_MS.length) throw new ArchiveError(`${lock} is held: another archive is running, or it is a stale lock to remove by hand when none is running`);
+      sleep(RETRY_WAITS_MS[i]);
+    }
+  }
+  const trash = `${lock}.${process.pid}.${Date.now()}`;
+  let detached = false;
+  const release = () => retry(() => {
+    if (!detached && !fs.existsSync(trash)) {
+      try {
+        fs.renameSync(lock, trash);
+      } catch (e) {
+        if (e.code !== 'ENOENT') throw e;
+        detached = true;
+        return;
+      }
+    }
+    detached = true;
+    fs.rmSync(trash, { recursive: true, force: true });
+  });
+  const stuck = () => (fs.existsSync(trash) ? trash : lock);
+  const publish = () => {
+    let old = null;
+    try {
+      old = fs.readFileSync(index);
+    } catch (e) {
+      if (e.code !== 'ENOENT') throw e;
+    }
+    const text = old?.toString('utf8') ?? '';
+    const found = text.split(/\r?\n/).filter((l) => l.startsWith('| ') && l.endsWith(suffix)).length;
+    if (found > 1) throw new ArchiveError(`${index} already holds ${found} rows ending in ${suffix}`);
+    if (found === 1) return;
+    const eol = /\n/.test(text) && !text.includes('\r\n') ? '\n' : '\r\n';
     const head = [heading, '', 'One row per archived session of this item.', '',
       '| Date | Session title | Session id | What it did | Main outputs |', '| --- | --- | --- | --- | --- |'];
-    fs.writeFileSync(file, `${head.join('\r\n')}\r\n${row}\r\n`);
-    return;
+    const add = old === null ? `${head.join('\r\n')}\r\n${row}\r\n` : `${text === '' || /\n$/.test(text) ? '' : eol}${row}${eol}`;
+    const next = path.join(lock, 'INDEX.md.tmp');
+    fs.writeFileSync(next, Buffer.concat([old ?? Buffer.alloc(0), Buffer.from(add)]));
+    fs.renameSync(next, index);
+  };
+  try {
+    retry(publish);
+  } catch (e) {
+    try { release(); } catch (err) { e.leftovers = [leftover(stuck(), err)]; }
+    throw e;
   }
-  const text = fs.readFileSync(file, 'utf8');
-  const eol = /\n/.test(text) && !text.includes('\r\n') ? '\n' : '\r\n';
-  fs.appendFileSync(file, `${text === '' || /\n$/.test(text) ? '' : eol}${row}${eol}`);
+  try {
+    release();
+  } catch (e) {
+    console.error(`session-archive: warning: lock folder ${stuck()} could not be removed (${e.code})`);
+  }
 }
 
 function archive(o) {
@@ -156,8 +235,13 @@ function archive(o) {
   const archived = path.join(o.item, 'archived-sessions');
   const index = path.join(archived, 'INDEX.md');
   for (const p of [archived, index]) if (fs.lstatSync(p, { throwIfNoEntry: false })?.isSymbolicLink()) throw new UsageError(`${p} is a link`);
+  // The raw transcript is only ever written to the staging folder: refuse a temp root that is, or lies inside, the item.
+  const itemReal = fs.realpathSync.native(o.item);
+  const tmpReal = fs.realpathSync.native(os.tmpdir());
+  const rel = path.relative(itemReal, tmpReal);
+  if (rel === '' || !isOutside(rel)) throw new UsageError(`the temp folder ${tmpReal} is the item folder or inside it`);
   const createdArchived = !fs.existsSync(archived);
-  fs.mkdirSync(archived, { recursive: true });
+  retry(() => fs.mkdirSync(archived, { recursive: true }));
   const folder = path.join(archived, `${o.date}-${o.slug}`);
   try {
     fs.mkdirSync(folder);
@@ -167,28 +251,47 @@ function archive(o) {
   }
   const skipped = [];
   let files;
+  let staging;
+  let keepStaging = false;
   try {
     checkZipEntries(o.zip);
-    extract(o.zip, folder);
-    const bad = escapes(folder);
-    if (bad.length) throw new ArchiveError(`extracted link or path outside the folder: ${path.relative(folder, bad[0])}`);
-    files = walk(folder);
+    staging = fs.mkdtempSync(path.join(os.tmpdir(), 'session-archive-'));
+    extract(o.zip, staging);
+    const bad = escapes(staging);
+    if (bad.length) throw new ArchiveError(`extracted link or path outside the folder: ${path.relative(staging, bad[0])}`);
+    files = walk(staging);
     if (!files.length) throw new ArchiveError(`${o.zip} held no files`);
     for (const f of files) {
       const text = readText(f);
-      if (text === null) { skipped.push(path.relative(folder, f)); continue; }
+      if (text === null) { skipped.push(path.relative(staging, f)); continue; }
       const r = redactFixed(text);
-      if (r.count) { fs.writeFileSync(f, r.text); redactions += r.count; }
+      if (r.count) { retry(() => fs.writeFileSync(f, r.text)); redactions += r.count; }
     }
+    const left = verifyClean(staging);
+    if (left.length) {
+      keepStaging = true;
+      throw new ArchiveError(`secret-shaped text remains after redaction, staging folder kept: ${left.join(', ')}`);
+    }
+    retry(() => fs.cpSync(staging, folder, { recursive: true, force: true }));
+    publishIndexRow(archived, redact(`# Archived sessions - ${path.basename(path.resolve(o.item))}`),
+      redact(`| ${o.date} | ${title} | ${id} | ${what} | ${outputs}; \`${o.date}-${o.slug}/\` |`));
   } catch (e) {
-    fs.rmSync(folder, { recursive: true, force: true });
-    if (createdArchived && !fs.readdirSync(archived).length) fs.rmdirSync(archived);
+    const stuck = [];
+    const remove = (p, op) => {
+      try { retry(op); } catch (err) { stuck.push(leftover(p, err)); }
+    };
+    remove(folder, () => fs.rmSync(folder, { recursive: true, force: true }));
+    if (createdArchived) remove(archived, () => { if (fs.existsSync(archived) && !fs.readdirSync(archived).length) fs.rmdirSync(archived); });
+    if (staging && !keepStaging) remove(staging, () => fs.rmSync(staging, { recursive: true, force: true }));
+    stuck.push(...(e.leftovers ?? []));
+    if (stuck.length) e.message = `${e.message.split(/\r?\n/)[0]}; ${stuck.join('; ')}`;
     throw e;
   }
-  const left = verifyClean(folder);
-  if (left.length) throw new ArchiveError(`secret-shaped text remains after redaction, folder kept: ${left.join(', ')}`);
-  appendIndexRow(index, redact(`# Archived sessions - ${path.basename(path.resolve(o.item))}`),
-    redact(`| ${o.date} | ${title} | ${id} | ${what} | ${outputs}; \`${o.date}-${o.slug}/\` |`));
+  try {
+    retry(() => fs.rmSync(staging, { recursive: true, force: true }));
+  } catch (e) {
+    console.error(`session-archive: warning: staging folder ${staging} could not be removed (${e.code})`);
+  }
   return `${skipped.map((s) => `skipped binary: ${s}\n`).join('')}archived ${folder}: ${files.length} files, ${redactions} redactions, ${skipped.length} binary skipped, index row added`;
 }
 

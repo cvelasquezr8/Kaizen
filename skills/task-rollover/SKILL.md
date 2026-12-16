@@ -21,10 +21,10 @@ Several tiny tasks (a handful of tool calls each, same files) may share one sess
 1. Task finished: close it (board row, log line, memory save, local commits of the work). Mid-task rollover or quota pause: do not close it; commit the work so far, log the exact resume point and leave the row's state as it is.
 2. Write the handoff with the `handoff` skill into the file named above: goal, state, decisions, each task's exact resume point, blockers, next steps, key paths, suggested skills, and the brief for the next session.
 3. Export this session: `export_transcript` with `session_id` `"self"` (a hub exporting a sub-session passes that session's id). It returns the zip path.
-4. Archive the transcript into the item:
-   `node "$KAIZEN_ROOT/tools/session-archive/session-archive.mjs" <zip> <item-dir> --slug <slug> --title "<session title>" --id <session id> --what "<what it did>" --outputs "<commits, files>"`
-   It unzips into `<item>/archived-sessions/<date>-<slug>/`, redacts secrets, gmail addresses, `agent_id=` and `access_code=` values, verifies nothing secret-shaped is left, and appends the `archived-sessions/INDEX.md` row. `<slug>` is lowercase letters, digits and `-` only, starting with a letter or digit (`^[a-z0-9][a-z0-9-]*$`): the task id and a short name, lowercased, `/` and spaces turned into `-` (`t3-7-export-api`); a second archive of the same task on the same day adds `-2`. Exit 0 or stop.
-5. Commit locally in the items repo: the archived folder, INDEX.md and the handoff (never push).
+4. Archive the transcript into the item and, in the same command line, commit it (step 5). Run steps 4 and 5 as one chain, archive `&&` commit, never `;`:
+   `node "$KAIZEN_ROOT/tools/session-archive/session-archive.mjs" <zip> <item-dir> --slug <slug> --title "<session title>" --id <session id> --what "<what it did>" --outputs "<commits, files>" && git -C <items repo> add -- <archived folder> <INDEX.md> <handoff> && git -C <items repo> commit -m "<message>"`
+   The tool unzips into a staging folder outside the item, redacts secrets, gmail addresses, `agent_id=` and `access_code=` values there, verifies nothing secret-shaped is left, copies the clean tree into `<item>/archived-sessions/<date>-<slug>/` and appends the `archived-sessions/INDEX.md` row. It retries a briefly locked file. `<slug>` is lowercase letters, digits and `-` only, starting with a letter or digit (`^[a-z0-9][a-z0-9-]*$`): the task id and a short name, lowercased, `/` and spaces turned into `-` (`t3-7-export-api`); a second archive of the same task on the same day adds `-2`. On a non-zero exit commit nothing: read the one error line, remove by hand any folder named after `LEFTOVER`, then rerun the whole chain. An error that names `.index.lock` means another archive is running or a stale lock was left: remove that folder by hand only when no archive is running, then rerun the whole chain.
+5. The commit is local, in the items repo: the archived folder, INDEX.md and the handoff (never push). It is the second half of the chain in step 4, so it never runs after a failed archive.
 6. Start the next session: `start_session`, context `fresh`, title per Names, and this brief, whose first line is the metrics marker:
    ```
    Kaizen task: <item id> <next task id>
@@ -33,7 +33,7 @@ Several tiny tasks (a handful of tool calls each, same files) may share one sess
    The first line makes the `item-context` hook record a ledger `tag` row for the new session, so its main thread counts toward that task in `tools/metrics`.
 7. Archive this session last: `archive_session` with `"self"` ends the conversation, so nothing may follow it. A hub archives the closed sub-session instead.
 
-Archive only after step 4 exited 0 and step 5 succeeded. If step 4, 5 or 6 fails, do not archive: keep the session, report the failure, and let the handoff be the resume point.
+Archive only after the step 4 chain exited 0 (the archive and the commit both succeeded). If step 4, 5 or 6 fails, do not archive: keep the session, report the failure, and let the handoff be the resume point.
 
 ## Quota pause
 When the quota stops work and the owner wants it to go on by itself when the quota returns:
