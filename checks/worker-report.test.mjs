@@ -20,7 +20,7 @@ function parseValidation(v) {
   let command = rest.slice(0, end);
   if (/^ .* $/s.test(command) && command.trim()) command = command.slice(1, -1);
   const tail = rest.slice(end + n);
-  if (!command) return 'validation command is empty';
+  if (!command.trim()) return 'validation command is empty';
   if (!tail.startsWith(': ') || !tail.slice(2).trim()) return 'validation needs ": <observed result>" after the code span';
   return { marker, command, result: tail.slice(2) };
 }
@@ -30,12 +30,12 @@ export function parseReport(text, { knownFailures } = {}) {
   const errors = [];
   const fail = (m) => errors.push(m);
   const lines = text.split(/\r?\n/);
-  const opens = lines.flatMap((l, i) => (/^```worker-report[ \t]*$/.test(l) ? [i] : []));
+  const opens = lines.flatMap((l, i) => (/^```worker-report[ ]*$/.test(l) ? [i] : []));
   if (opens.length !== 1) {
     fail(opens.length ? 'more than one worker-report fence' : 'no worker-report fence');
     return { ok: false, status: undefined, fields: {}, errors };
   }
-  const close = lines.findIndex((l, i) => i > opens[0] && /^```[ \t]*$/.test(l));
+  const close = lines.findIndex((l, i) => i > opens[0] && /^```[ ]*$/.test(l));
   if (close < 0) {
     fail('unclosed worker-report fence');
     return { ok: false, status: undefined, fields: {}, errors };
@@ -72,7 +72,10 @@ export function parseReport(text, { knownFailures } = {}) {
   const files = vals('files_changed');
   if (files.includes('none')) {
     if (files.length > 1) fail('files_changed none mixed with other lines');
-  } else for (const f of files) if (!/^\S.* - \S/.test(f)) fail(`bad files_changed line: ${f}`);
+  } else for (const f of files) {
+    const i = f.indexOf(' - ');
+    if (i < 0 || !f.slice(0, i).trim() || !f.slice(i + 3).trim()) fail(`bad files_changed line: ${f}`);
+  }
 
   const validation = vals('validation');
   const commands = [];
@@ -185,6 +188,13 @@ rejects('a validation line without a result', report({ validation: 'PASS `npm te
 rejects('files_changed without " - "', report({ files_changed: 'src/a.js' }), /bad files_changed/);
 rejects('files_changed with an empty path', report({ files_changed: '- add parser' }), /bad files_changed/);
 rejects('files_changed with an empty change side', report({ files_changed: 'src/a.js - ' }), /bad files_changed/);
+accepts('files_changed with extra spaces after the dash', report({ files_changed: 'a.js -  change' }));
+rejects('files_changed with only spaces after the dash', report({ files_changed: 'a.js -   ' }), /bad files_changed/);
+rejects('files_changed with an empty path before the dash', report({ files_changed: ' - x' }), /bad files_changed/);
+rejects('a validation command of only spaces', report({ validation: 'PASS `   `: ok' }), /validation command is empty/);
+rejects('a validation command of one space', report({ validation: 'PASS ` `: ok' }), /validation command is empty/);
+rejects('a tab after the opening fence', report(undefined, { open: '```worker-report\t' }), /no worker-report fence/);
+rejects('a tab after the closing fence', report(undefined, { close: '```\t' }), /unclosed/);
 rejects('a bad skill_resolution', report({ skill_resolution: 'tdd, bad skill!' }), /bad skill_resolution/);
 accepts('skill_resolution none', report({ skill_resolution: 'none' }));
 accepts('skill_resolution with several skills', report({ skill_resolution: 'tdd, plugin:skill.v2' }));
