@@ -42,6 +42,12 @@
         "hooks": [
           { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/publish-guard/publish-guard.mjs\"", "timeout": 5, "onFailure": "block" }
         ]
+      },
+      {
+        "matcher": "Write|Edit|MultiEdit|NotebookEdit",
+        "hooks": [
+          { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/surface-guard/surface-guard.mjs\"", "timeout": 5, "onFailure": "block" }
+        ]
       }
     ],
     "PostToolUse": [
