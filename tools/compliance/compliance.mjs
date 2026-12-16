@@ -1,4 +1,5 @@
 // Proves the Done-means artifacts of the closed tasks of an item. Read-only except with --sync-readme.
+// Also exports readBlock, the parser of the fenced name/value blocks (audit gate, closing record) that the close hook reuses.
 // Usage: node compliance.mjs <item-dir> [--last N | --task <id> ...] [--memory-project <p> | --no-memory]
 //                            [--kaizen-root <dir>] [--sync-readme]
 // Prints `PASS <id>` or one `GAP <id> <check>: <detail>` per gap for each task, `GAP item <check>: <detail>` for the item
@@ -53,20 +54,98 @@ function memoryHas(id, project, root) {
   return scan(call(process.execPath, [fallback, 'search', '--project', project, id]), (l) => (l.includes('\t') ? l.slice(l.indexOf('\t') + 1) : null));
 }
 
-// Gaps of one done row: [{ check, detail }].
-function taskGaps(dir, id, validator, ledger, memory, root) {
+const FENCE = '```';
+// A line without its trailing spaces and CR; a loop, not a regex, so a long run of spaces costs nothing extra.
+const trimEndBlank = (l) => { let e = l.length; while (e > 0 && (l[e - 1] === ' ' || l[e - 1] === '\r')) e--; return l.slice(0, e); };
+
+// The last fenced block `name` of text: { found: false }, { error } or { fields }. A fence line is exactly three backticks (the
+// opener also the name), trailing spaces or a CR aside. fields maps each allowed field to its rule, a RegExp or a function of the
+// value. Inside, each non-blank line is `field: value`; the first problem in line order is the error (line numbers are the text's),
+// then the first missing field in the order of fields.
+export function readBlock(text, name, fields) {
+  const lines = String(text).split('\n');
+  const open = FENCE + name;
+  let at = -1;
+  for (let i = 0; i < lines.length; i++) if (lines[i].startsWith(open) && trimEndBlank(lines[i]) === open) at = i;
+  if (at < 0) return { found: false };
+  let end = at + 1;
+  while (end < lines.length && trimEndBlank(lines[end]) !== FENCE) end++;
+  if (end >= lines.length) return { error: 'unclosed fence' };
+  const got = {};
+  for (let i = at + 1; i < end; i++) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    const c = line.indexOf(':');
+    const field = line.slice(0, c).trim();
+    const value = line.slice(c + 1).trim();
+    if (c < 0 || !field || !value) return { error: `bad line ${i + 1}` };
+    if (!Object.hasOwn(fields, field)) return { error: `unknown field ${field}` };
+    if (Object.hasOwn(got, field)) return { error: `repeated field ${field}` };
+    const rule = fields[field];
+    if (!(rule instanceof RegExp ? rule.test(value) : rule(value))) return { error: `bad ${field}: ${value}` };
+    got[field] = value;
+  }
+  for (const field of Object.keys(fields)) if (!Object.hasOwn(got, field)) return { error: `missing field ${field}` };
+  return { fields: got };
+}
+
+const GATE_FIELDS = {
+  status: /^(PASS|FAIL)$/,
+  blocking: /^(yes|no)$/,
+  blockers: (v) => v === 'none' || v.split(',').every((p) => /^[A-Za-z0-9._-]+$/.test(p.trim())),
+  candidate: /^[0-9a-f]{7,64}$/,
+  suggested_next: /./,
+};
+// What the close delivers, named once in the task row: `delivered: <sha or digest>`.
+const DELIVERED = /(?<![A-Za-z0-9_])delivered:[ \t]*([0-9a-f]{7,64})(?![A-Za-z0-9])/gi;
+// One is a prefix of the other: a short sha names the same commit as the full one.
+// shortcut: a candidate is compared with the row's delivered token only, never resolved in a repository to prove that the delivered
+// commit holds the reviewed diff (the item folder does not name its repository); add that lookup when it does.
+const sameWork = (a, b) => a.startsWith(b) || b.startsWith(a);
+
+// Gate gaps of the audit reports found (kind -> path relative to the item folder): each report ends with a valid gate block that
+// passes, and the candidates named are the one delivered by the task row. Returns detail strings.
+function gateGaps(dir, found, row) {
+  const out = [];
+  const last = {};
+  for (const [kind, rel] of Object.entries(found)) {
+    const b = readBlock(fs.readFileSync(path.join(dir, rel), 'utf8'), 'kaizen-gate', GATE_FIELDS);
+    if (b.found === false) out.push(`no kaizen-gate block in ${rel}`);
+    else if (b.error) out.push(`malformed kaizen-gate block in ${rel}: ${b.error}`);
+    // A blocking gate lists its blockers, a non-blocking one lists none.
+    else if ((b.fields.blocking === 'yes') === (b.fields.blockers === 'none')) out.push(`malformed kaizen-gate block in ${rel}: bad blockers: ${b.fields.blockers}`);
+    else {
+      const { status, blocking, blockers, candidate } = b.fields;
+      last[kind] = { rel, candidate };
+      if (status !== 'PASS' || blocking !== 'no') out.push(`${rel} gate says status ${status}, blocking ${blocking}, blockers ${blockers}`);
+    }
+  }
+  const delivered = [...row.matchAll(DELIVERED)].map((m) => m[1].toLowerCase());
+  if (!delivered.length) out.push('task row names no delivered: <sha or digest>');
+  else if (delivered.length > 1) out.push(`task row names ${delivered.length} delivered values`);
+  else for (const { rel, candidate } of Object.values(last)) if (!sameWork(candidate, delivered[0])) out.push(`${rel} gate candidate ${candidate} is not the delivered ${delivered[0]}`);
+  if (last.validator && last.codex && last.validator.candidate !== last.codex.candidate) out.push(`validator and codex gates name different candidates: ${last.validator.candidate} and ${last.codex.candidate}`);
+  return out;
+}
+
+// Gaps of one done row: [{ check, detail }]. row: all the cells of the board row, joined.
+function taskGaps(dir, id, validator, row, ledger, memory, root) {
   const gaps = [];
   const gap = (check, detail) => gaps.push({ check, detail });
-  // A marker starts a word: `table-audit: n/a` is not `audit: n/a`.
+  // A marker starts a word: `xtdd: n/a` is not `tdd: n/a`. Only the tdd row has one; no marker exempts the audits.
   const marker = (name) => new RegExp(`(?<![A-Za-z0-9_-])${name}:\\s*n/a`, 'i').test(validator);
-  const noAudit = marker('audit');
-  const noCodex = noAudit || marker('codex');
   if (!/`[^`]+`/.test(validator)) gap('validator', 'the Validator cell holds no backtick-quoted command');
 
   const legacy = fs.readdirSync(dir).map((f) => /^audits-(.+)-(validator|codex)\.md$/.exec(f)).filter(Boolean);
-  for (const kind of noAudit ? [] : noCodex ? ['validator'] : ['validator', 'codex']) {
-    if (!fs.existsSync(path.join(dir, 'audits', `${id}-${kind}.md`)) && !legacy.some((m) => m[2] === kind && legacyMatch(m[1], id))) gap('reports', `missing audits/${id}-${kind}.md`);
+  const found = {};
+  for (const kind of ['validator', 'codex']) {
+    const report = `audits/${id}-${kind}.md`;
+    const old = legacy.find((m) => m[2] === kind && legacyMatch(m[1], id));
+    if (fs.existsSync(path.join(dir, report))) found[kind] = report;
+    else if (old) found[kind] = old[0];
+    else gap('reports', `missing ${report}`);
   }
+  for (const detail of gateGaps(dir, found, row)) gap('gate', detail);
 
   const mine = ledger.filter((x) => x.task === id);
   const has = (kind) => mine.some((x) => x.kind === kind);
@@ -74,8 +153,8 @@ function taskGaps(dir, id, validator, ledger, memory, root) {
   if (!task) gap('ledger', 'no task row');
   else if (!task.estimate) gap('ledger', 'task row has no estimate');
   if (!has('tdd') && task?.type !== 'doc/method' && !marker('tdd')) gap('ledger', 'no tdd row');
-  if (!has('audit') && !noAudit) gap('ledger', 'no audit row');
-  if (!has('codex') && !noCodex) gap('ledger', 'no codex row');
+  if (!has('audit')) gap('ledger', 'no audit row');
+  if (!has('codex')) gap('ledger', 'no codex row');
   if (!has('close')) gap('ledger', 'no close row');
 
   if (memory) {
@@ -114,7 +193,7 @@ function itemGaps(dir, doneDates, root, onMissingScript) {
   return skipped ? [...gaps, skipped] : gaps;
 }
 
-// The done rows of the board (first of each id), as { id, date, validator, cells, at }, and the header width.
+// The done rows of the board (first of each id), as { id, date, validator, row, width, at }, and the header width.
 function readBoard(dir) {
   let text;
   try { text = fs.readFileSync(path.join(dir, 'STATUS.md'), 'utf8'); } catch (e) { throw usage(`cannot read STATUS.md: ${e.message}`); }
@@ -123,7 +202,7 @@ function readBoard(dir) {
   const done = [];
   for (const c of cols.rows) {
     const id = taskId(c[cols.task] ?? '');
-    if (id && plain(c[cols.state] ?? '') === 'done' && !done.some((d) => d.id === id)) done.push({ id, date: plain(c[cols.updated] ?? ''), validator: cols.validator >= 0 ? c[cols.validator] ?? '' : '', width: c.length, at: done.length });
+    if (id && plain(c[cols.state] ?? '') === 'done' && !done.some((d) => d.id === id)) done.push({ id, date: plain(c[cols.updated] ?? ''), validator: cols.validator >= 0 ? c[cols.validator] ?? '' : '', row: c.join(' '), width: c.length, at: done.length });
   }
   return { done, width: cells(text.split(/\r?\n/)[cols.at]).length };
 }
@@ -145,7 +224,7 @@ export function checkItem(dir, { ids, last, memory = null, kaizenRoot, onMissing
   const board = done.filter((d) => !DATE.test(d.date)).map((d) => ({ check: 'board', detail: `${d.id} Updated cell is not a date${d.width === width ? '' : ` (${d.width} cells, expected ${width})`}` }));
   const bad = errors.length ? [{ check: 'ledger', detail: `${errors.length} malformed ledger line(s), first at line ${errors[0].line}` }] : [];
   return {
-    tasks: picked.map((d) => ({ id: d.id, gaps: taskGaps(dir, d.id, d.validator, ledger, memory, root) })),
+    tasks: picked.map((d) => ({ id: d.id, gaps: taskGaps(dir, d.id, d.validator, d.row, ledger, memory, root) })),
     item: [...board, ...bad, ...itemGaps(dir, done.map((d) => d.date).filter((d) => DATE.test(d)), root, onMissingScript)],
   };
 }

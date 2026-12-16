@@ -71,8 +71,26 @@ test('a done row missing both reports lists each one on its own line', (t) => {
   assert.match(r.stderr, /audits\/T1-validator\.md is missing\r?\n.*audits\/T1-codex\.md is missing/);
 });
 
-test('an `audit: n/a` row needs no reports', (t) => {
-  silent(run(scenario(t, { rows: ['| T1 Docs only | done | `npm run lint` audit: n/a | clean | S1 |'] }).input));
+const STOP_LINE = 'Before stopping: write each missing audit report (every done task needs both), add the closing record of a Change, save the task close with mem_save, or with the memory fallback when Engram is missing, then stop.';
+
+test('no exemption: an `audit: n/a` row still needs both reports', (t) => {
+  const s = scenario(t, { rows: ['| T1 Docs only | done | `npm run lint` audit: n/a | clean | S1 |'] });
+  const r = run(s.input);
+  assert.equal(r.status, 2);
+  assert.deepEqual(r.stderr.trimEnd().split(/\r?\n/), [...gapLines(s, 'T1'), STOP_LINE]);
+});
+
+test('no exemption: a `codex: n/a` row still needs the codex report', (t) => {
+  const s = scenario(t, { rows: ['| T1 Docs only | done | `npm run lint` codex: n/a | clean | S1 |'], reports: ['T1-validator.md'] });
+  const r = run(s.input);
+  assert.equal(r.status, 2);
+  assert.deepEqual(r.stderr.trimEnd().split(/\r?\n/), [gapLines(s, 'T1')[1], STOP_LINE]);
+});
+
+test('no exemption: the last stop line is exactly the one that names both reports and the closing record', (t) => {
+  const r = run(scenario(t, { rows: [done] }).input);
+  assert.equal(r.status, 2);
+  assert.equal(r.stderr.trimEnd().split(/\r?\n/).at(-1), STOP_LINE);
 });
 
 test('rows that are not done are ignored', (t) => {
@@ -283,9 +301,10 @@ test('a duplicated id counts when any of its rows is done and one line reports t
   assert.match(lines[3], /^Before stopping: /);
 });
 
-test('a duplicated id is exempt only when every done row with it says `audit: n/a`', (t) => {
-  const second = '| T1 Second | done | `x` | ok |';
-  const s = scenario(t, { rows: ['| T1 First | done | audit: n/a | ok |', second], edited: second });
+test('no exemption: a duplicated id still needs the reports when every done row with it says `audit: n/a`', (t) => {
+  const first = '| T1 First | done | audit: n/a | ok |';
+  const second = '| T1 Second | done | audit: n/a | ok |';
+  const s = scenario(t, { rows: [first, second], edited: second });
   const r = run(s.input);
   assert.equal(r.status, 2);
   assert.equal(r.stdout, '');
@@ -295,27 +314,28 @@ test('a duplicated id is exempt only when every done row with it says `audit: n/
   assert.equal(lines.length, 4);
 });
 
-// The `audit: n/a` marker is read from the current row.
-test('`audit: n/a` is read from the current row, not from the text the edit wrote', (t) => {
-  silent(run(scenario(t, { rows: ['| T1 Docs | done | `x` audit: n/a | ok |'], edited: '| T1 Docs | done | `x` | ok |' }).input));
+// A marker in the current row, whether or not the edit wrote it, exempts nothing.
+test('no exemption: a marker in the current row but not in the text the edit wrote exempts nothing', (t) => {
+  const s = scenario(t, { rows: ['| T1 Docs | done | `x` audit: n/a | ok |'], edited: '| T1 Docs | done | `x` | ok |' });
+  const r = run(s.input);
+  assert.equal(r.status, 2);
+  assert.deepEqual(r.stderr.trimEnd().split(/\r?\n/), [...gapLines(s, 'T1'), STOP_LINE]);
 });
 
-test('an exempt done row still needs a mem_save after the edit', (t) => {
+test('no exemption: an `audit: n/a` row without reports gets the report gaps and the mem_save gap', (t) => {
   const s = scenario(t, { rows: ['| T1 Docs only | done | audit: n/a | ok |'], calls: ['edit'] });
   const r = run(s.input);
   assert.equal(r.status, 2);
   assert.equal(r.stdout, '');
-  const lines = r.stderr.trimEnd().split(/\r?\n/);
-  assert.equal(lines.length, 2);
-  assert.equal(lines[0], `${s.status}: no mcp__engram__mem_save call after the last STATUS.md edit`);
-  assert.match(lines[1], /^Before stopping: /);
+  assert.deepEqual(r.stderr.trimEnd().split(/\r?\n/), [...gapLines(s, 'T1'), `${s.status}: no mcp__engram__mem_save call after the last STATUS.md edit`, STOP_LINE]);
 });
 
 // The close row: an item of this session whose board has a `done` row updated today gets its `close` ledger row.
 const localDate = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 const today = localDate();
 const board = (...rows) => ['# Board', '', '| Task | State | Validator | Detail | Updated |', '| --- | --- | --- | --- | --- |', ...rows, ''].join('\n');
-const row = (id, state, updated) => `| ${id} Export | ${state} | \`npm test\` | | ${updated} |`;
+// The Detail cell names what the close delivers, the token the compliance gate check binds the reports to.
+const row = (id, state, updated) => `| ${id} Export | ${state} | \`npm test\` | delivered: aaaaaaa | ${updated} |`;
 const ledgerFile = (dir) => path.join(dir, 'metrics', 'ledger.jsonl');
 const ledgerOf = (dir) => (fs.existsSync(ledgerFile(dir)) ? fs.readFileSync(ledgerFile(dir), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
 const closes = (dir) => ledgerOf(dir).filter((x) => x.kind === 'close');
@@ -408,8 +428,9 @@ test('CC.f a STATUS.md edited with Edit in an item without the session row -> ha
   for (const f of ['T1-validator.md', 'T1-codex.md']) fs.writeFileSync(path.join(dir, 'audits', f), 'ok');
   // A board outside the item folders is edited too: it never gets a ledger.
   const stray = path.join(w.root, 'notes');
-  fs.mkdirSync(stray);
-  const strayRow = '| T1 Export | done | audit: n/a | | ' + today + ' |';
+  fs.mkdirSync(path.join(stray, 'audits'), { recursive: true });
+  for (const f of ['T1-validator.md', 'T1-codex.md']) fs.writeFileSync(path.join(stray, 'audits', f), 'ok');
+  const strayRow = row('T1', 'done', today);
   fs.writeFileSync(path.join(stray, 'STATUS.md'), board(strayRow));
   const edit = (file, text) => toolUse('Edit', { file_path: file, old_string: 'x', new_string: text });
   const save = toolUse('mcp__engram__mem_save', { title: 'x' });
@@ -624,16 +645,19 @@ const ledgerRows = {
 };
 const syncedReadme = `# Sample\n\nStatus: active\nUpdated: ${today}\nBoard: 1 done, 0 in progress, 0 pending, 0 other; last close T1 ${today}\n`;
 const GAP_CODEX = 'task-close-check: compliance 001 - Sample T1 ledger: no codex row';
+// An audit report that ends with a gate block (the fields named in over replace the defaults).
+const gateText = (candidate = 'aaaaaaa', over = {}) => ['# Audit report', '', '```kaizen-gate', ...Object.entries({ status: 'PASS', blocking: 'no', blockers: 'none', candidate, suggested_next: 'close the task', ...over }).map(([k, v]) => `${k}: ${v}`), '```', ''].join('\n');
 
 // An item with one task T1 done today and every artifact of a compliant close except the kinds in `without`.
-// closed: the close row is already in the ledger (an earlier Stop recorded it).
-function complianceWorld(t, { without = ['codex'], closed = false, readme = syncedReadme, checks } = {}) {
+// closed: the close row is already in the ledger (an earlier Stop recorded it). rowText: the board row of T1.
+// reports: the text of each audit report (a valid gate block on aaaaaaa by default).
+function complianceWorld(t, { without = ['codex'], closed = false, readme = syncedReadme, checks, rowText = row('T1', 'done', today), reports = {} } = {}) {
   const w = closeWorld(t);
-  const dir = w.item('001 - Sample', { rows: [row('T1', 'done', today)], sessions: ['sess-1'] });
+  const dir = w.item('001 - Sample', { rows: [rowText], sessions: ['sess-1'] });
   const kinds = ['task', 'tdd', 'audit', 'codex', ...(closed ? ['close'] : [])].filter((k) => !without.includes(k));
   fs.appendFileSync(ledgerFile(dir), kinds.map((k) => JSON.stringify(ledgerRows[k]('T1'))).join('\n') + '\n');
   fs.mkdirSync(path.join(dir, 'audits'));
-  for (const f of ['T1-validator.md', 'T1-codex.md']) fs.writeFileSync(path.join(dir, 'audits', f), 'ok');
+  for (const f of ['T1-validator.md', 'T1-codex.md']) fs.writeFileSync(path.join(dir, 'audits', f), reports[f] ?? gateText());
   if (readme !== null) fs.writeFileSync(path.join(dir, '00-README.md'), readme);
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-compliance-home-'));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
@@ -776,7 +800,7 @@ function twoItems(t) {
   const dir = w.item('002 - Other', { rows: [row('T2', 'done', today)], sessions: ['sess-1'] });
   fs.appendFileSync(ledgerFile(dir), ['task', 'tdd', 'audit'].map((k) => JSON.stringify(ledgerRows[k]('T2'))).join('\n') + '\n');
   fs.mkdirSync(path.join(dir, 'audits'));
-  for (const f of ['T2-validator.md', 'T2-codex.md']) fs.writeFileSync(path.join(dir, 'audits', f), 'ok');
+  for (const f of ['T2-validator.md', 'T2-codex.md']) fs.writeFileSync(path.join(dir, 'audits', f), gateText());
   fs.writeFileSync(path.join(dir, '00-README.md'), syncedReadme.replace('T1', 'T2'));
   return w;
 }
@@ -798,4 +822,265 @@ test('CP.n enforce keeps its gaps when the log cannot be written', (t) => {
   const r = runCompliance(w, w.input(closeCalls(w)), { KAIZEN_COMPLIANCE: 'enforce' });
   assert.equal(r.status, 2, r.stderr);
   assert.ok(lines(r).includes(GAP_CODEX), r.stderr);
+});
+
+// Closing record of a Change, checked after its last commit by the compliance step, and the gate binding of the audit reports.
+const textLine = (text) => JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text }] } });
+const commitLine = (command = 'git commit -q -m "feat: x"') => toolUse('Bash', { command });
+const CLOSE_LINES = ['validator: node --test x.test.mjs', 'expected: 12 pass', 'result: PASS 12 passed', 'auditors: validator PASS, codex PASS', 'findings: 2 reported, 2 unique, 1 confirmed', 'commit: abc1234', 'memory: saved'];
+const closeText = (lines = CLOSE_LINES) => ['Done.', '', '```kaizen-close', ...lines, '```', ''].join('\n');
+const swapLine = (key, value) => CLOSE_LINES.map((l) => (l.startsWith(`${key}:`) ? `${key}: ${value}` : l));
+const LANE = textLine('Kaizen: Change. Plan: fix the export, validator `npm test`.');
+const RECORD_GAP = 'task-close-check: compliance change close-record: no kaizen-close block after the last commit';
+const malformedGap = (error) => `task-close-check: compliance change close-record: malformed kaizen-close block: ${error}`;
+
+// Runs the hook over a transcript made of the given lines, with no items root. mode undefined leaves KAIZEN_COMPLIANCE unset.
+function recordRun(t, transcriptLines, { mode = 'log', extra = {} } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-close-record-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const transcript = path.join(dir, 'transcript.jsonl');
+  fs.writeFileSync(transcript, [JSON.stringify({ type: 'user', message: { role: 'user', content: 'hi' } }), ...transcriptLines].join('\n') + '\n');
+  const home = path.join(dir, 'home');
+  const env = { ...process.env, KAIZEN_GUARD_HOME: home };
+  delete env.KAIZEN_ITEMS_ROOT;
+  if (mode === undefined) delete env.KAIZEN_COMPLIANCE; else env.KAIZEN_COMPLIANCE = mode;
+  const start = Date.now();
+  const r = spawnSync(process.execPath, [script], { input: JSON.stringify({ hook_event_name: 'Stop', transcript_path: transcript, cwd: dir, stop_hook_active: false, ...extra }), encoding: 'utf8', env });
+  const logFile = path.join(home, 'logs', 'compliance.jsonl');
+  return { r, ms: Date.now() - start, size: fs.statSync(transcript).size, log: fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [] };
+}
+
+test('close record: a Change whose last commit has no kaizen-close block after it is one stderr line and one log line, exit 0', (t) => {
+  const { r, log } = recordRun(t, [LANE, commitLine(), textLine('All done, nothing more to add.')]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout, '');
+  assert.equal(r.stderr, `${RECORD_GAP}\n`);
+  assert.equal(log.length, 1);
+  assert.deepEqual({ ...log[0], time: typeof log[0].time }, { time: 'string', mode: 'log', item: '-', task: 'change', check: 'close-record', detail: 'no kaizen-close block after the last commit' });
+  assert.ok(!Number.isNaN(Date.parse(log[0].time)));
+});
+
+test('close record: with KAIZEN_COMPLIANCE unset the check runs in log mode', (t) => {
+  const { r, log } = recordRun(t, [LANE, commitLine(), textLine('Done.')], { mode: undefined });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stderr, `${RECORD_GAP}\n`);
+  assert.equal(log[0].mode, 'log');
+});
+
+test('close record: a valid kaizen-close block after the last commit is silent (accept)', (t) => {
+  const { r, log } = recordRun(t, [LANE, commitLine(), textLine(closeText())]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stderr, '');
+  assert.deepEqual(log, []);
+});
+
+test('close record: a block written before the last commit does not count, one in an earlier text after it does', (t) => {
+  const before = recordRun(t, [LANE, textLine(closeText()), commitLine(), textLine('Committed.')]);
+  assert.equal(before.r.stderr, `${RECORD_GAP}\n`);
+  const twoCommits = recordRun(t, [LANE, commitLine(), textLine(closeText()), commitLine('git commit -q -m "fix: y"'), textLine('Amended.')]);
+  assert.equal(twoCommits.r.stderr, `${RECORD_GAP}\n`);
+  const earlier = recordRun(t, [LANE, commitLine(), textLine(closeText()), toolUse('Read', { file_path: 'x' }), textLine('Anything else?')]);
+  assert.equal(earlier.r.stderr, '');
+  assert.equal(earlier.r.status, 0);
+});
+
+test('close record: the last kaizen-close block after the commit decides', (t) => {
+  const bad = closeText(CLOSE_LINES.slice(0, 6));
+  const first = recordRun(t, [LANE, commitLine(), textLine(`${bad}\n${closeText()}`)]);
+  assert.equal(first.r.stderr, '');
+  const second = recordRun(t, [LANE, commitLine(), textLine(closeText()), textLine(bad)]);
+  assert.equal(second.r.stderr, `${malformedGap('missing field memory')}\n`);
+});
+
+test('close record: a malformed block is one line with the parser error, for each rule', (t) => {
+  const cases = [
+    [CLOSE_LINES.slice(0, 6), 'missing field memory'],
+    [CLOSE_LINES.filter((l) => !l.startsWith('expected:')), 'missing field expected'],
+    [swapLine('result', 'maybe PASS'), 'bad result: maybe PASS'],
+    [swapLine('result', 'PASSED'), 'bad result: PASSED'],
+    [swapLine('findings', '2 reported, 2 unique'), 'bad findings: 2 reported, 2 unique'],
+    [swapLine('commit', 'ABC1234'), 'bad commit: ABC1234'],
+    [swapLine('commit', 'abc123'), 'bad commit: abc123'],
+    [[...CLOSE_LINES, 'extra: 1'], 'unknown field extra'],
+    [[...CLOSE_LINES, 'memory: again'], 'repeated field memory'],
+  ];
+  for (const [lines, error] of cases) {
+    const { r, log } = recordRun(t, [LANE, commitLine(), textLine(closeText(lines))]);
+    assert.equal(r.status, 0, error);
+    assert.equal(r.stderr, `${malformedGap(error)}\n`, error);
+    assert.deepEqual(log.map((x) => [x.task, x.check, x.detail]), [['change', 'close-record', `malformed kaizen-close block: ${error}`]], error);
+  }
+  const unclosed = recordRun(t, [LANE, commitLine(), textLine(['Done.', '```kaizen-close', ...CLOSE_LINES].join('\n'))]);
+  assert.equal(unclosed.r.stderr, `${malformedGap('unclosed fence')}\n`);
+});
+
+test('close record: FAIL results, a commit of none, a short sha and trailing text are valid (accept)', (t) => {
+  for (const lines of [swapLine('result', 'FAIL 2 failed'), swapLine('commit', 'none'), swapLine('commit', 'a'.repeat(40)), swapLine('findings', '0 reported, 0 unique, 0 confirmed (clean)')]) {
+    assert.equal(recordRun(t, [LANE, commitLine(), textLine(closeText(lines))]).r.stderr, '', lines.join(' / '));
+  }
+});
+
+test('close record: only a Change that committed is checked (accept)', (t) => {
+  const silentCases = {
+    answer: [textLine('Kaizen: Answer'), commitLine(), textLine('Done.')],
+    item: [textLine('Kaizen: Item'), commitLine(), textLine('Done.')],
+    noLane: [commitLine(), textLine('Done.')],
+    switched: [LANE, commitLine(), textLine('Kaizen: Item (was Change): a second session is needed'), textLine('Done.')],
+    commitBeforeLane: [commitLine(), LANE, textLine('Done.')],
+    noCommit: [LANE, textLine('Done.')],
+    userLine: [JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: 'Kaizen: Change' }] } }), commitLine(), textLine('Done.')],
+    notACommit: [LANE, commitLine('git status --short'), commitLine('git commit-tree abc1234'), toolUse('Read', { file_path: 'git commit' }), textLine('Done.')],
+  };
+  for (const [name, lines] of Object.entries(silentCases)) {
+    const { r, log } = recordRun(t, lines);
+    assert.equal(r.status, 0, name);
+    assert.equal(r.stderr, '', name);
+    assert.deepEqual(log, [], name);
+  }
+});
+
+test('close record: the latest lane line decides, a later Change checks again', (t) => {
+  const { r } = recordRun(t, [textLine('Kaizen: Item'), commitLine(), LANE, commitLine('git commit -q -m "fix: z"'), textLine('Done.')]);
+  assert.equal(r.stderr, `${RECORD_GAP}\n`);
+});
+
+test('close record: every form of the commit call is a commit', (t) => {
+  const commands = [
+    'git commit -q -m "feat: x"',
+    'git add -A && git commit -q -m "feat: x"',
+    'git -C /work/repo commit -m x',
+    'git -C "/work/some dir/repo" commit -m x',
+    "git -C '/work/some dir/repo' commit -m x",
+    'git commit -m "$(cat <<\'EOF\'\nfeat: x\n\nbody\nEOF\n)"',
+    'cd repo; git commit --amend --no-edit',
+  ];
+  for (const command of commands) assert.equal(recordRun(t, [LANE, commitLine(command), textLine('Done.')]).r.stderr, `${RECORD_GAP}\n`, command);
+});
+
+test('close record: KAIZEN_COMPLIANCE=off skips the check (accept)', (t) => {
+  const { r, log } = recordRun(t, [LANE, commitLine(), textLine('Done.')], { mode: 'off' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stderr, '');
+  assert.deepEqual(log, []);
+});
+
+test('close record: enforce exits 2 with the gap and the stop line when no STATUS.md was edited', (t) => {
+  const { r, log } = recordRun(t, [LANE, commitLine(), textLine('Done.')], { mode: 'enforce' });
+  assert.equal(r.status, 2, r.stderr);
+  assert.equal(r.stdout, '');
+  assert.deepEqual(r.stderr.trimEnd().split(/\r?\n/), [RECORD_GAP, STOP_LINE]);
+  assert.equal(log.length, 1);
+  assert.equal(log[0].mode, 'enforce');
+  assert.equal(log[0].check, 'close-record');
+});
+
+test('close record: enforce with a valid record is silent and exits 0 (accept)', (t) => {
+  const { r } = recordRun(t, [LANE, commitLine(), textLine(closeText())], { mode: 'enforce' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stderr, '');
+});
+
+test('close record: enforce with stop_hook_active prints the gap and exits 0, the loop ends', (t) => {
+  const { r } = recordRun(t, [LANE, commitLine(), textLine('Done.')], { mode: 'enforce', extra: { stop_hook_active: true } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stderr, `${RECORD_GAP}\n`);
+});
+
+test('close record: log mode with stop_hook_active still reports the gap and exits 0', (t) => {
+  const { r, log } = recordRun(t, [LANE, commitLine(), textLine('Done.')], { extra: { stop_hook_active: true } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stderr, `${RECORD_GAP}\n`);
+  assert.equal(log.length, 1);
+});
+
+test('close record: a compliance module that cannot load still exits 0 with one stderr line (accept)', (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-close-check-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const here = path.dirname(script);
+  const copy = (rel, text) => { fs.mkdirSync(path.dirname(path.join(tmp, rel)), { recursive: true }); if (text) fs.writeFileSync(path.join(tmp, rel), text); else fs.copyFileSync(path.join(here, '..', '..', rel), path.join(tmp, rel)); };
+  copy('hooks/task-close-check/task-close-check.mjs');
+  copy('hooks/lib/board-rows.mjs');
+  for (const rel of ['tools/compliance/compliance.mjs', 'tools/compliance/readme-status.mjs']) copy(rel, 'this is not javascript (\n');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-close-record-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'transcript.jsonl');
+  fs.writeFileSync(file, [LANE, commitLine(), textLine('Done.')].join('\n') + '\n');
+  const r = spawnSync(process.execPath, [path.join(tmp, 'hooks/task-close-check/task-close-check.mjs')], { input: JSON.stringify({ hook_event_name: 'Stop', transcript_path: file, cwd: dir }), encoding: 'utf8', env: { ...process.env, KAIZEN_GUARD_HOME: path.join(dir, 'home'), KAIZEN_COMPLIANCE: 'enforce' } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(lines(r).filter((l) => l.startsWith('task-close-check: compliance step failed: ')).length, 1, r.stderr);
+});
+
+test('close record: a 5 MB transcript of 20000 lines is read in under 10 seconds, with a Change, a commit and a record at the end', (t) => {
+  const filler = (i) => (i % 3 === 0 ? toolUse('Read', { file_path: `/tmp/file-${i}.txt` }) : textLine(`step ${i} `.padEnd(240, 'x')));
+  const build = (lines) => {
+    const out = [LANE];
+    for (let i = 0; i < 19000; i++) out.push(filler(i));
+    // A very long command with many near-misses of the commit pattern.
+    out.push(commitLine('git -C '.repeat(20000)));
+    out.push(commitLine());
+    for (let i = 0; i < 990; i++) out.push(filler(i));
+    out.push(textLine(closeText(lines)));
+    return out;
+  };
+  const good = recordRun(t, build(CLOSE_LINES));
+  assert.ok(good.size > 4.5e6, `transcript is ${good.size} bytes`);
+  assert.equal(good.r.status, 0, good.r.stderr);
+  assert.equal(good.r.stderr, '');
+  assert.ok(good.ms < 10000, `took ${good.ms} ms`);
+  const bad = recordRun(t, build(CLOSE_LINES.slice(0, 6)));
+  assert.equal(bad.r.stderr, `${malformedGap('missing field memory')}\n`);
+  assert.ok(bad.ms < 10000, `took ${bad.ms} ms`);
+});
+
+// The gate binding through the hook: the compliance step of a close recorded in this Stop reports the gate check.
+const gateLine = (detail) => `task-close-check: compliance 001 - Sample T1 gate: ${detail}`;
+
+test('no exemption: under enforce an edited old done row with a close row and an `audit: n/a` marker is judged again', (t) => {
+  const w = complianceWorld(t, { without: ['audit', 'codex'], closed: true, rowText: '| T1 Export | done | `npm test` audit: n/a | delivered: aaaaaaa | ' + today + ' |' });
+  const r = runCompliance(w, w.input(closeCalls(w)), { KAIZEN_COMPLIANCE: 'enforce' });
+  assert.equal(r.status, 2, r.stderr);
+  assert.ok(lines(r).includes('task-close-check: compliance 001 - Sample T1 ledger: no audit row'), r.stderr);
+  assert.ok(lines(r).includes('task-close-check: compliance 001 - Sample T1 ledger: no codex row'), r.stderr);
+  assert.equal(lines(r).at(-1), STOP_LINE);
+});
+
+test('close record: a gate gap of a close recorded in this Stop is one stderr line and one log line', (t) => {
+  const w = complianceWorld(t, { without: [], reports: { 'T1-codex.md': gateText('aaaaaaa', { status: 'FAIL' }) } });
+  const r = runCompliance(w, w.input());
+  assert.equal(r.status, 0, r.stderr);
+  const gap = gateLine('audits/T1-codex.md gate says status FAIL, blocking no, blockers none');
+  assert.deepEqual(lines(r), [recorded('T1', '001 - Sample'), gap]);
+  assert.deepEqual(complianceLog(w).map((x) => [x.mode, x.item, x.task, x.check]), [['log', '001 - Sample', 'T1', 'gate']]);
+});
+
+test('close record: under enforce a gate gap exits 2, and a clean close exits 0 (accept)', (t) => {
+  const clean = complianceWorld(t, { without: [], closed: true });
+  silent(runCompliance(clean, clean.input(closeCalls(clean)), { KAIZEN_COMPLIANCE: 'enforce' }));
+  const w = complianceWorld(t, { without: [], closed: true, reports: { 'T1-validator.md': 'ok' } });
+  const r = runCompliance(w, w.input(closeCalls(w)), { KAIZEN_COMPLIANCE: 'enforce' });
+  assert.equal(r.status, 2, r.stderr);
+  assert.ok(lines(r).includes(gateLine('no kaizen-gate block in audits/T1-validator.md')), r.stderr);
+});
+
+test('close record: validator and codex gates that name different candidates are a gate gap', (t) => {
+  const w = complianceWorld(t, { without: [], reports: { 'T1-codex.md': gateText('bbbbbbb') } });
+  const r = runCompliance(w, w.input());
+  assert.deepEqual(lines(r), [recorded('T1', '001 - Sample'), gateLine('audits/T1-codex.md gate candidate bbbbbbb is not the delivered aaaaaaa'), gateLine('validator and codex gates name different candidates: aaaaaaa and bbbbbbb')]);
+});
+
+test('close record: a row with no delivered token, or with two, is a gate gap', (t) => {
+  const none = complianceWorld(t, { without: [], rowText: row('T1', 'done', today).replace('delivered: aaaaaaa', 'done') });
+  assert.deepEqual(lines(runCompliance(none, none.input())), [recorded('T1', '001 - Sample'), gateLine('task row names no delivered: <sha or digest>')]);
+  const two = complianceWorld(t, { without: [], rowText: row('T1', 'done', today).replace('delivered: aaaaaaa', 'delivered: aaaaaaa delivered: bbbbbbb') });
+  assert.deepEqual(lines(runCompliance(two, two.input())), [recorded('T1', '001 - Sample'), gateLine('task row names 2 delivered values')]);
+});
+
+test('close record: a stale reference in the row is not the delivered work', (t) => {
+  const w = complianceWorld(t, { without: [], rowText: row('T1', 'done', today).replace('delivered: aaaaaaa', 'delivered: bbbbbbb; previous aaaaaaa') });
+  assert.deepEqual(lines(runCompliance(w, w.input())), [recorded('T1', '001 - Sample'), gateLine('audits/T1-validator.md gate candidate aaaaaaa is not the delivered bbbbbbb'), gateLine('audits/T1-codex.md gate candidate aaaaaaa is not the delivered bbbbbbb')]);
+});
+
+test('close record: a delivered token that matches the candidates by prefix is accepted (accept)', (t) => {
+  const w = complianceWorld(t, { without: [], rowText: row('T1', 'done', today).replace('delivered: aaaaaaa', 'delivered: aaaaaaa0123456789') });
+  assert.deepEqual(lines(runCompliance(w, w.input())), [recorded('T1', '001 - Sample')]);
 });

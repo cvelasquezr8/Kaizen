@@ -16,6 +16,7 @@ Closed tasks are the rows of the first table of `<item-dir>/STATUS.md` with Task
 | --- | --- |
 | `validator` | the Validator cell holds no backtick-quoted command |
 | `reports` | `audits/<id>-validator.md` or `audits/<id>-codex.md` is missing; a legacy root file `audits-<ids>-<kind>.md` counts when its dash-separated `<ids>` hold the id as whole parts (`T21-T17` counts for both; `T7b-1` and `T7b-a` do not count for `T7b`) |
+| `gate` | an audit report found has no valid last `kaizen-gate` block, its gate is not `status: PASS` with `blocking: no`, its candidate does not match the row's `delivered:` token, or the validator and codex gates name different candidates |
 | `ledger` | `metrics/ledger.jsonl` has no `task` row with an `estimate`, no `tdd` row, no `audit` row, no `codex` row or no `close` row for the task |
 | `memory` | no memory whose title holds the id as a whole word (see below) |
 
@@ -33,15 +34,31 @@ The check scripts are looked up under `--kaizen-root`, else `KAIZEN_ROOT`, else 
 
 ## Markers
 
-Read from the Validator cell, case-insensitive, at the start of a word (`table-audit: n/a` is not a marker). They exempt what has nothing to prove:
+Read from the Validator cell, case-insensitive, at the start of a word. There is one marker, and it exempts what has nothing to prove:
 
 | Marker | Exempts |
 | --- | --- |
-| `audit: n/a` | both audit reports, the `audit` row and the `codex` row |
-| `codex: n/a` | the codex report and the `codex` row |
 | `tdd: n/a` | the `tdd` row |
 
-A task whose `task` ledger row has type `doc/method` needs no `tdd` row either. The `task`, `close` and validator checks never have an exemption.
+A task whose `task` ledger row has type `doc/method` needs no `tdd` row either. No marker exempts an audit report, its gate, the `audit` or `codex` row, or the `task`, `close` and validator checks.
+
+## Gate block
+
+Every audit report ends with a `kaizen-gate` block, which the `gate` check reads (a missing report is only a `reports` gap):
+
+```kaizen-gate
+status: PASS
+blocking: no
+blockers: none
+candidate: 3f9c2ab
+suggested_next: close the task
+```
+
+Fields, one `name: value` line each, in any order: `status` (PASS or FAIL), `blocking` (yes or no), `blockers` (`none`, or the blocking finding ids, comma-separated; `none` exactly when `blocking: no`), `candidate` (the commit sha the auditor judged, or the sha256 of the diff it judged, `git diff <base> | sha256sum`: 7-64 lowercase hex), `suggested_next` (text). The last block of a report counts.
+
+Binding: the task row names what the close delivers in exactly one `delivered: <sha or digest>` token (any cell); each report's last candidate must match it (one is a prefix of the other), and both reports of a task must name the same candidate.
+
+The parser is `readBlock(text, name, fields)`, exported by this tool and also used by the close hook for the `kaizen-close` record: a fence line is exactly three backticks (plus the name for the opener; trailing spaces and a CR are allowed), only the last opener counts, and an unclosed fence, a malformed line, an unknown, repeated or missing field and a value its rule rejects are errors.
 
 ## Memory
 

@@ -5,11 +5,10 @@
 // set to `done`: an old done row that was not touched this session is never reported. A task counts only if its
 // current row in the real table (the first table with Task and State columns; fenced examples and other tables
 // are ignored) still says done: a task reopened to pending after the edit does not count. An id that appears
-// in several rows counts if any of them is done, is exempt only if every done row says `audit: n/a`, and gets one
-// stderr line (that line alone never causes exit 2). Each counted task needs audits/<id>-validator.md and
-// audits/<id>-codex.md next to the STATUS.md, unless the Validator cell of its done row(s) holds `audit: n/a`. An
-// mcp__engram__mem_save call (or a Bash call running tools/memory-fallback `save`) after the last STATUS.md edit is
-// required only when at least one task counts. A
+// in several rows counts if any of them is done and gets one stderr line (that line alone never causes exit 2).
+// Each counted task needs audits/<id>-validator.md and audits/<id>-codex.md next to the STATUS.md: no marker in
+// the row exempts it. An mcp__engram__mem_save call (or a Bash call running tools/memory-fallback `save`) after
+// the last STATUS.md edit is required only when at least one task counts. A
 // STATUS.md that cannot be read (for example deleted) is skipped with one stderr line and never causes exit 2 by itself.
 // Task rows outside the main table (above the title, after a blank line inside it, in a second task table) are one more gap per
 // edited STATUS.md, because no reader counts them.
@@ -19,7 +18,9 @@
 // items of this session (see recordCloses); that step never changes the exit code or the messages above.
 // Then the compliance step (see complianceStep) syncs the README status of those items and checks each close it recorded:
 // by default a gap is one stderr line and one log line; with KAIZEN_COMPLIANCE=enforce the gaps also join the gaps above,
-// with KAIZEN_COMPLIANCE=off the whole step (README sync and checks) is skipped.
+// with KAIZEN_COMPLIANCE=off the whole step (README sync and checks) is skipped. The same step checks the closing record of
+// a Change: when the latest lane line of the transcript says Change and a commit follows it, the last `kaizen-close` block
+// written after the last commit must be valid (see changeRecordGap).
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -64,6 +65,13 @@ const lastEditAt = new Map();
 let lastSave = -1;
 const malformed = [];
 let transcriptError;
+// Lane, commit and text events of the transcript, for the closing record of a Change: the latest lane named, whether a commit
+// followed it, and the assistant texts written after that last commit.
+const LANE_LINE = /\bKaizen: (Answer|Change|Item)\b/g;
+const GIT_COMMIT = /(^|[\s;&|(])git\s+(-C\s+("[^"]*"|'[^']*'|\S+)\s+)?commit(\s|$)/;
+let lane = null;
+let committed = false;
+let textsAfterCommit = [];
 try {
   let pos = 0;
   fs.readFileSync(input.transcript_path, 'utf8').split('\n').forEach((line, i) => {
@@ -73,8 +81,15 @@ try {
     const content = entry?.message?.content;
     if (!Array.isArray(content)) return;
     for (const item of content) {
+      if (item?.type === 'text' && entry.type === 'assistant' && typeof item.text === 'string') {
+        // The last lane line of a text sets the lane; a new lane forgets the commits made before it.
+        if (item.text.includes('Kaizen: ')) for (const m of item.text.matchAll(LANE_LINE)) { lane = m[1]; committed = false; textsAfterCommit = []; }
+        if (committed) textsAfterCommit.push(item.text);
+        continue;
+      }
       if (item?.type !== 'tool_use') continue;
       pos++;
+      if (item.name === 'Bash' && GIT_COMMIT.test(String(item.input?.command))) { committed = true; textsAfterCommit = []; }
       const file = item.input?.file_path;
       // Only the edit tools write a STATUS.md: a Read of it is not an edit.
       const written = typeof file === 'string' && EDIT_TOOLS.includes(item.name) && file.split(/[\\/]/).pop() === 'STATUS.md' ? writtenText(item.name, item.input) : null;
@@ -185,6 +200,43 @@ const enforceGaps = [];
 const reported = new Set();
 let tools;
 let logFailed = false;
+let recordChecked = false;
+
+const CLOSE_FIELDS = {
+  validator: /./,
+  expected: /./,
+  result: /^(PASS|FAIL)\b/,
+  auditors: /./,
+  findings: /^\d+ reported, \d+ unique, \d+ confirmed/,
+  commit: /^(none|[0-9a-f]{7,40})$/,
+  memory: /./,
+};
+
+// The gap of a Change that committed and did not close with a valid `kaizen-close` record after its last commit, or undefined.
+// Residual: the commit must be a Bash call of this transcript; a commit made by a subagent is not seen (its calls have their own file).
+function changeRecordGap() {
+  if (lane !== 'Change' || !committed) return undefined;
+  for (let i = textsAfterCommit.length - 1; i >= 0; i--) {
+    const b = tools.readBlock(textsAfterCommit[i], 'kaizen-close', CLOSE_FIELDS);
+    if (b.found === false) continue;
+    return b.error ? `malformed kaizen-close block: ${b.error}` : undefined;
+  }
+  return 'no kaizen-close block after the last commit';
+}
+
+// Prints (or, in enforce mode, collects) one gap line once and appends its log line. A log that cannot be written never hides a gap.
+function emitGap(text, item, task, check, detail, blocking = true) {
+  if (reported.has(text)) return;
+  reported.add(text);
+  if (enforce && blocking) enforceGaps.push(text); else console.error(text);
+  try {
+    fs.mkdirSync(path.dirname(logFile), { recursive: true });
+    fs.appendFileSync(logFile, `${JSON.stringify({ time: new Date().toISOString(), mode: enforce ? 'enforce' : 'log', item, task, check, detail })}\n`);
+  } catch (err) {
+    if (!logFailed) console.error(`task-close-check: compliance log write failed: ${oneLine(err.message)}`);
+    logFailed = true;
+  }
+}
 
 // work: [{ dir, name, sync, ids }]. Syncs the README of each item that asks for it, then checks the done rows named by ids
 // (no memory check here: the save is proven from the transcript). Each new gap is one stderr line and one log line; in
@@ -193,6 +245,11 @@ async function complianceStep(work) {
   if (compliance === 'off') return;
   try {
     tools ??= { ...(await import('../../tools/compliance/compliance.mjs')), ...(await import('../../tools/compliance/readme-status.mjs')) };
+    if (!recordChecked) {
+      recordChecked = true;
+      const detail = changeRecordGap();
+      if (detail) emitGap(`task-close-check: compliance change close-record: ${detail}`, '-', 'change', 'close-record', detail);
+    }
     for (const { dir, name, sync, ids } of work) {
       if (sync) {
         try { if (tools.syncReadme(dir).wrote) console.error(`task-close-check: README status synced in ${name}`); } catch (err) { console.error(`task-close-check: README sync of ${name}: ${oneLine(err.message)}`); }
@@ -201,17 +258,7 @@ async function complianceStep(work) {
       const r = tools.checkItem(dir, { ids, onMissingScript: 'skip' });
       for (const g of [...r.tasks.flatMap((t) => t.gaps.map((x) => ({ task: t.id, ...x }))), ...r.item.map((x) => ({ task: 'item', ...x }))]) {
         const text = g.check === 'skipped' ? `task-close-check: compliance ${name} item checks skipped: ${g.detail} (set KAIZEN_ROOT)` : `task-close-check: compliance ${name} ${g.task} ${g.check}: ${g.detail}`;
-        if (reported.has(text)) continue;
-        reported.add(text);
-        if (enforce && g.check !== 'skipped') enforceGaps.push(text); else console.error(text);
-        // The line is out first: a log that cannot be written never hides a gap or stops the other items.
-        try {
-          fs.mkdirSync(path.dirname(logFile), { recursive: true });
-          fs.appendFileSync(logFile, `${JSON.stringify({ time: new Date().toISOString(), mode: enforce ? 'enforce' : 'log', item: name, task: g.task, check: g.check, detail: g.detail })}\n`);
-        } catch (err) {
-          if (!logFailed) console.error(`task-close-check: compliance log write failed: ${oneLine(err.message)}`);
-          logFailed = true;
-        }
+        emitGap(text, name, g.task, g.check, g.detail, g.check !== 'skipped');
       }
     }
   } catch (err) {
@@ -275,7 +322,6 @@ for (const [file, pieces] of statusEdits) {
     if (rows.length > 1) console.error(`task-close-check: ${file}: task ${id} appears in ${rows.length} rows`);
     counted.push(file);
     editedDone.set(path.dirname(file), [...(editedDone.get(path.dirname(file)) ?? []), id]);
-    if (cols.validator >= 0 && doneRows.every((c) => /audit:\s*n\/a/i.test(c[cols.validator] ?? ''))) continue;
     for (const kind of ['validator', 'codex']) {
       const report = `audits/${id}-${kind}.md`;
       if (!fs.existsSync(path.join(path.dirname(file), report))) gaps.push(`${file}: task ${id} is done but ${report} is missing`);
@@ -289,6 +335,6 @@ const saveFile = counted.reduce((best, f) => (best === undefined || lastEditAt.g
 if (saveFile !== undefined && lastSave < lastEditAt.get(saveFile)) gaps.push(`${saveFile}: no ${MEM_SAVE} call after the last STATUS.md edit`);
 
 if (gaps.length) {
-  console.error([...gaps, 'Before stopping: write each missing audit report (or put `audit: n/a` in the row\'s Validator cell if no audit applies), save the task close with mem_save, or with the memory fallback when Engram is missing, then stop.'].join('\n'));
+  console.error([...gaps, 'Before stopping: write each missing audit report (every done task needs both), add the closing record of a Change, save the task close with mem_save, or with the memory fallback when Engram is missing, then stop.'].join('\n'));
   process.exit(2);
 }

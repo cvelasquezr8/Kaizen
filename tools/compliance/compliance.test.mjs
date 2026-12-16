@@ -27,7 +27,10 @@ const ledgerRow = {
 };
 const everyRow = (id, type) => ['task', 'tdd', 'audit', 'codex', 'close'].map((k) => ledgerRow[k](id, type));
 
-const taskRow = (id, { state = 'done', validator = '`npm test`', updated = '2026-12-01' } = {}) => `| ${id} Name | ${state} | ${validator} | | ${updated} |`;
+// The Detail cell names what the close delivers, the token the gate check binds the reports to.
+const taskRow = (id, { state = 'done', validator = '`npm test`', updated = '2026-12-01', detail = 'delivered: aaaaaaa' } = {}) => `| ${id} Name | ${state} | ${validator} | ${detail} | ${updated} |`;
+// An audit report that ends with a gate block; over replaces fields (a field set to null is left out).
+const gateText = (candidate = 'aaaaaaa', over = {}) => ['# Audit report', '', '```kaizen-gate', ...Object.entries({ status: 'PASS', blocking: 'no', blockers: 'none', candidate, suggested_next: 'close the task', ...over }).filter(([, v]) => v !== null).map(([k, v]) => `${k}: ${v}`), '```', ''].join('\n');
 const statusOf = (...rows) => ['# Status', '', '| Task | State | Validator | Detail | Updated |', '| --- | --- | --- | --- | --- |', ...rows, ''].join('\n');
 const readmeOf = (updated) => ['# Sample', '', 'Status: active', `Updated: ${updated}`, ''].join('\n');
 
@@ -51,7 +54,8 @@ function stubRoot(t, { audit = 0, lessons = 0, fallback = false } = {}) {
 }
 
 // An item folder named like a real one. Every artifact of a compliant close is there unless the option removes it.
-function world(t, { rows = [taskRow('T1')], ledger = everyRow('T1'), reports = ['T1-validator.md', 'T1-codex.md'], legacy = [], readme = readmeOf('2026-12-01'), checks } = {}) {
+// Every report holds a valid gate block unless texts names its content (by file name).
+function world(t, { rows = [taskRow('T1')], ledger = everyRow('T1'), reports = ['T1-validator.md', 'T1-codex.md'], legacy = [], texts = {}, readme = readmeOf('2026-12-01'), checks } = {}) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-compliance-'));
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
   const dir = path.join(base, ITEM);
@@ -60,8 +64,8 @@ function world(t, { rows = [taskRow('T1')], ledger = everyRow('T1'), reports = [
   fs.writeFileSync(path.join(dir, 'STATUS.md'), statusOf(...rows));
   if (readme !== null) fs.writeFileSync(path.join(dir, '00-README.md'), readme);
   fs.writeFileSync(path.join(dir, 'metrics', 'ledger.jsonl'), ledger.map((x) => JSON.stringify(x)).join('\n') + '\n');
-  for (const r of reports) fs.writeFileSync(path.join(dir, 'audits', r), 'ok');
-  for (const r of legacy) fs.writeFileSync(path.join(dir, r), 'ok');
+  for (const r of reports) fs.writeFileSync(path.join(dir, 'audits', r), texts[r] ?? gateText());
+  for (const r of legacy) fs.writeFileSync(path.join(dir, r), texts[r] ?? gateText());
   return { dir, base, root: stubRoot(t, checks) };
 }
 const check = (w, extra = [], env = {}) => run([w.dir, '--no-memory', '--kaizen-root', w.root, ...extra], env);
@@ -79,11 +83,11 @@ test('a task without its codex row prints the gap and exits 1', (t) => {
   assert.deepEqual(outLines(r), ['GAP T1 ledger: no codex row', `COMPLIANCE FAIL ${ITEM}: 1 tasks, 1 gaps`]);
 });
 
-test('`codex: n/a` in the Validator cell exempts the codex row', (t) => {
+test('no exemption: `codex: n/a` in the Validator cell does not exempt the codex row', (t) => {
   const w = world(t, { rows: [taskRow('T1', { validator: '`npm test` codex: n/a' })], ledger: everyRow('T1').filter((x) => x.kind !== 'codex') });
   const r = check(w);
-  assert.equal(r.status, 0, r.stdout);
-  assert.equal(outLines(r)[0], 'PASS T1');
+  assert.equal(r.status, 1, r.stdout);
+  assert.deepEqual(outLines(r), ['GAP T1 ledger: no codex row', `COMPLIANCE FAIL ${ITEM}: 1 tasks, 1 gaps`]);
 });
 
 test('each ledger kind that is missing is its own gap line', (t) => {
@@ -112,13 +116,14 @@ test('`tdd: n/a` in the Validator cell exempts the tdd row', (t) => {
   assert.equal(check(w).status, 0);
 });
 
-test('`audit: n/a` exempts the reports, the audit row and the codex row but not task and close', (t) => {
-  const exempt = { rows: [taskRow('T1', { validator: '`npm test` audit: n/a' })], reports: [] };
-  const ok = world(t, { ...exempt, ledger: [ledgerRow.task('T1'), ledgerRow.tdd('T1'), ledgerRow.close('T1')] });
-  assert.equal(check(ok).status, 0, check(ok).stdout);
-  const noClose = check(world(t, { ...exempt, ledger: [ledgerRow.task('T1'), ledgerRow.tdd('T1')] }));
-  assert.equal(noClose.status, 1);
-  assert.ok(outLines(noClose).includes('GAP T1 ledger: no close row'));
+test('no exemption: `audit: n/a` exempts neither the reports nor the audit and codex rows', (t) => {
+  const marked = { rows: [taskRow('T1', { validator: '`npm test` audit: n/a' })] };
+  const bare = check(world(t, { ...marked, reports: [], ledger: [ledgerRow.task('T1'), ledgerRow.tdd('T1'), ledgerRow.close('T1')] }));
+  assert.equal(bare.status, 1);
+  assert.deepEqual(outLines(bare), ['GAP T1 reports: missing audits/T1-validator.md', 'GAP T1 reports: missing audits/T1-codex.md', 'GAP T1 ledger: no audit row', 'GAP T1 ledger: no codex row', `COMPLIANCE FAIL ${ITEM}: 1 tasks, 4 gaps`]);
+  // With every artifact the same marked row passes: the marker is simply ignored.
+  const full = check(world(t, marked));
+  assert.equal(full.status, 0, full.stdout);
 });
 
 test('a Validator cell without a backtick-quoted command is a validator gap', (t) => {
@@ -127,10 +132,11 @@ test('a Validator cell without a backtick-quoted command is a validator gap', (t
   assert.match(r.stdout, /^GAP T1 validator: /m);
 });
 
-test('`codex: n/a` also exempts the codex report, and without the marker that report is a gap', (t) => {
+test('no exemption: `codex: n/a` does not exempt the codex report, with or without the marker the report is a gap', (t) => {
   const noCodex = everyRow('T1').filter((x) => x.kind !== 'codex');
-  const exempt = check(world(t, { rows: [taskRow('T1', { validator: '`npm test` codex: n/a' })], ledger: noCodex, reports: ['T1-validator.md'] }));
-  assert.equal(exempt.status, 0, exempt.stdout);
+  const marked = check(world(t, { rows: [taskRow('T1', { validator: '`npm test` codex: n/a' })], ledger: noCodex, reports: ['T1-validator.md'] }));
+  assert.equal(marked.status, 1, marked.stdout);
+  assert.match(marked.stdout, /^GAP T1 reports: .*audits\/T1-codex\.md/m);
   const plain = check(world(t, { ledger: noCodex, reports: ['T1-validator.md'] }));
   assert.equal(plain.status, 1);
   assert.match(plain.stdout, /^GAP T1 reports: .*audits\/T1-codex\.md/m);
@@ -368,14 +374,16 @@ test('F9 a dash-joined id in a memory title matches each id of the list, not a l
   assert.match(memoryRun(longer, { KAIZEN_ENGRAM_BIN: engramStub(t, ['001 T4a closed']).bin }).stdout, /^GAP T4 memory: /m);
 });
 
-test('F10 a marker inside a longer word is not a marker, one after punctuation is', (t) => {
+test('no exemption: a marker inside a longer word, or after punctuation, exempts nothing', (t) => {
   const noAudit = check(world(t, { rows: [taskRow('T1', { validator: '`npm test` table-audit: n/a' })], ledger: [ledgerRow.task('T1'), ledgerRow.tdd('T1'), ledgerRow.close('T1')], reports: [] }));
   assert.equal(noAudit.status, 1);
   assert.match(noAudit.stdout, /^GAP T1 reports: /m);
   const noCodex = check(world(t, { rows: [taskRow('T1', { validator: '`npm test` codex-audit: n/a' })], ledger: everyRow('T1').filter((x) => x.kind !== 'codex') }));
   assert.ok(outLines(noCodex).includes('GAP T1 ledger: no codex row'), noCodex.stdout);
-  const exempt = check(world(t, { rows: [taskRow('T1', { validator: '`npm test` (audit: n/a)' })], ledger: [ledgerRow.task('T1'), ledgerRow.tdd('T1'), ledgerRow.close('T1')], reports: [] }));
-  assert.equal(exempt.status, 0, exempt.stdout);
+  const punct = check(world(t, { rows: [taskRow('T1', { validator: '`npm test` (audit: n/a)' })], ledger: [ledgerRow.task('T1'), ledgerRow.tdd('T1'), ledgerRow.close('T1')], reports: [] }));
+  assert.equal(punct.status, 1, punct.stdout);
+  assert.ok(outLines(punct).includes('GAP T1 ledger: no audit row'), punct.stdout);
+  assert.match(punct.stdout, /^GAP T1 reports: /m);
 });
 
 test('F12 the files of this tool carry no internal task ids', () => {
@@ -389,4 +397,195 @@ test('F7 the readme check reads only the Updated line of the header', (t) => {
   const r = check(world(t, { readme: body }));
   assert.equal(r.status, 1);
   assert.match(r.stdout, /^GAP item readme: /m);
+});
+
+// Gate block: every audit report ends with a `kaizen-gate` fence that the check reads and binds to the delivered work.
+const mod = await import('./compliance.mjs');
+const SAMPLE = { status: /^(PASS|FAIL)$/, note: /./ };
+// Text lines: 1 intro, 2 opener, 3.. the given lines.
+const sample = (...lines) => ['intro', '```sample', ...lines, '```', 'outro'].join('\n');
+const rawGate = (...lines) => ['# Report', '', '```kaizen-gate', ...lines, '```', ''].join('\n');
+
+test('gate: readBlock finds no block when no line is exactly the opener', () => {
+  const text = ['no fence here', '```sample extra', '``` sample', '````sample', '```other', 'status: PASS', '```'].join('\n');
+  assert.deepEqual(mod.readBlock(text, 'sample', SAMPLE), { found: false });
+  assert.deepEqual(mod.readBlock('', 'sample', SAMPLE), { found: false });
+});
+
+test('gate: readBlock returns the trimmed fields of a valid block and splits at the first colon', () => {
+  assert.deepEqual(mod.readBlock(sample('status: PASS', '', '  note:   a: b  '), 'sample', SAMPLE), { fields: { status: 'PASS', note: 'a: b' } });
+});
+
+test('gate: readBlock accepts CRLF lines and trailing spaces on both fences', () => {
+  const text = 'intro\r\n```sample  \r\nstatus: PASS\r\nnote: x\r\n```  \r\nouter\r\n';
+  assert.deepEqual(mod.readBlock(text, 'sample', SAMPLE), { fields: { status: 'PASS', note: 'x' } });
+});
+
+test('gate: readBlock reports an opener with no closer as an unclosed fence', () => {
+  assert.deepEqual(mod.readBlock('```sample\nstatus: PASS\nnote: x\n', 'sample', SAMPLE), { error: 'unclosed fence' });
+  // A closed earlier block does not rescue a later opener: only the last opener counts.
+  assert.deepEqual(mod.readBlock(`${sample('status: PASS', 'note: x')}\n\`\`\`sample\nstatus: PASS\n`, 'sample', SAMPLE), { error: 'unclosed fence' });
+});
+
+test('gate: readBlock reads only the last block', () => {
+  const good = sample('status: PASS', 'note: x');
+  const bad = sample('status: nope', 'note: x');
+  assert.deepEqual(mod.readBlock(`${bad}\n${good}`, 'sample', SAMPLE), { fields: { status: 'PASS', note: 'x' } });
+  assert.deepEqual(mod.readBlock(`${good}\n${bad}`, 'sample', SAMPLE), { error: 'bad status: nope' });
+});
+
+test('gate: readBlock names the first problem of a line, then the missing fields in order', () => {
+  const cases = [
+    [['status PASS', 'note: x'], 'bad line 3'],
+    [['status: PASS', 'note:   '], 'bad line 4'],
+    [[': PASS', 'note: x'], 'bad line 3'],
+    [['status: PASS', 'extra: 1', 'note: x'], 'unknown field extra'],
+    [['status: PASS', 'status: FAIL', 'note: x'], 'repeated field status'],
+    [['status: MAYBE', 'note: x'], 'bad status: MAYBE'],
+    [['status: PASS'], 'missing field note'],
+    [['note: x'], 'missing field status'],
+    [[], 'missing field status'],
+    // Line order beats the missing check and any later problem.
+    [['extra: 1'], 'unknown field extra'],
+    [['status: MAYBE', 'extra: 1'], 'bad status: MAYBE'],
+    [['extra: 1', 'status: MAYBE'], 'unknown field extra'],
+  ];
+  for (const [lines, error] of cases) assert.deepEqual(mod.readBlock(sample(...lines), 'sample', SAMPLE), { error }, lines.join(' / '));
+});
+
+test('gate: readBlock rules may be functions of the value', () => {
+  const fields = { n: (v) => v.split(',').every((p) => /^\d+$/.test(p.trim())) };
+  assert.deepEqual(mod.readBlock(sample('n: 1, 22'), 'sample', fields), { fields: { n: '1, 22' } });
+  assert.deepEqual(mod.readBlock(sample('n: 1,,2'), 'sample', fields), { error: 'bad n: 1,,2' });
+});
+
+test('gate: a report without a kaizen-gate block is a gap that names the file', (t) => {
+  const r = check(world(t, { texts: { 'T1-validator.md': 'ok' } }));
+  assert.equal(r.status, 1);
+  assert.deepEqual(outLines(r), ['GAP T1 gate: no kaizen-gate block in audits/T1-validator.md', `COMPLIANCE FAIL ${ITEM}: 1 tasks, 1 gaps`]);
+});
+
+test('gate: a malformed block is a gap with the parser error', (t) => {
+  const noCandidate = rawGate('status: PASS', 'blocking: no', 'blockers: none', 'suggested_next: x');
+  const r = check(world(t, { texts: { 'T1-codex.md': noCandidate } }));
+  assert.equal(r.status, 1);
+  assert.deepEqual(outLines(r), ['GAP T1 gate: malformed kaizen-gate block in audits/T1-codex.md: missing field candidate', `COMPLIANCE FAIL ${ITEM}: 1 tasks, 1 gaps`]);
+});
+
+test('gate: each rule of the block rejects its bad value, and an unclosed or odd block is malformed', (t) => {
+  const ok = ['status: PASS', 'blocking: no', 'blockers: none', 'candidate: aaaaaaa', 'suggested_next: x'];
+  const swap = (key, value) => ok.map((l) => (l.startsWith(`${key}:`) ? `${key}: ${value}` : l));
+  const cases = [
+    [rawGate(...swap('status', 'MAYBE')), 'bad status: MAYBE'],
+    [rawGate(...swap('blocking', 'maybe')), 'bad blocking: maybe'],
+    [rawGate(...swap('blockers', 'F1;F2')), 'bad blockers: F1;F2'],
+    [rawGate(...swap('blockers', 'F1,,F2')), 'bad blockers: F1,,F2'],
+    [rawGate(...swap('candidate', 'ABCDEF1')), 'bad candidate: ABCDEF1'],
+    [rawGate(...swap('candidate', 'abc123')), 'bad candidate: abc123'],
+    [rawGate(...swap('candidate', `${'a'.repeat(65)}`)), `bad candidate: ${'a'.repeat(65)}`],
+    [rawGate(...swap('candidate', 'abcdefg')), 'bad candidate: abcdefg'],
+    [rawGate(...ok, 'extra: 1'), 'unknown field extra'],
+    [rawGate(...ok, 'status: PASS'), 'repeated field status'],
+    [`# Report\n\n\`\`\`kaizen-gate\n${ok.join('\n')}\n`, 'unclosed fence'],
+  ];
+  for (const [text, error] of cases) {
+    const r = check(world(t, { texts: { 'T1-validator.md': text } }));
+    assert.deepEqual(outLines(r).slice(0, 1), [`GAP T1 gate: malformed kaizen-gate block in audits/T1-validator.md: ${error}`], error);
+  }
+  // The longest digest and a 7 character sha are both valid candidates.
+  const long = 'a'.repeat(64);
+  const fine = check(world(t, { rows: [taskRow('T1', { detail: `delivered: ${long}` })], texts: { 'T1-validator.md': gateText(long), 'T1-codex.md': gateText(long) } }));
+  assert.equal(fine.status, 0, fine.stdout);
+});
+
+test('gate: blocking yes needs blockers other than none, and blocking no needs none', (t) => {
+  const one = (text) => outLines(check(world(t, { texts: { 'T1-validator.md': text } })))[0];
+  assert.equal(one(gateText('aaaaaaa', { status: 'FAIL', blocking: 'yes', blockers: 'none' })), 'GAP T1 gate: malformed kaizen-gate block in audits/T1-validator.md: bad blockers: none');
+  assert.equal(one(gateText('aaaaaaa', { blocking: 'no', blockers: 'F1' })), 'GAP T1 gate: malformed kaizen-gate block in audits/T1-validator.md: bad blockers: F1');
+  assert.equal(one(gateText('aaaaaaa', { status: 'FAIL', blocking: 'yes', blockers: 'F1, F2.a' })), 'GAP T1 gate: audits/T1-validator.md gate says status FAIL, blocking yes, blockers F1, F2.a');
+});
+
+test('gate: a valid block that is not PASS with blocking no is a gap that quotes it', (t) => {
+  const r = check(world(t, { texts: { 'T1-codex.md': gateText('aaaaaaa', { status: 'FAIL' }), 'T1-validator.md': gateText('aaaaaaa', { blocking: 'yes', blockers: 'F3' }) } }));
+  assert.equal(r.status, 1);
+  assert.deepEqual(outLines(r), ['GAP T1 gate: audits/T1-validator.md gate says status PASS, blocking yes, blockers F3', 'GAP T1 gate: audits/T1-codex.md gate says status FAIL, blocking no, blockers none', `COMPLIANCE FAIL ${ITEM}: 1 tasks, 2 gaps`]);
+});
+
+test('gate: the last block of a report decides', (t) => {
+  const fail = gateText('aaaaaaa', { status: 'FAIL' });
+  const pass = gateText('aaaaaaa');
+  assert.equal(check(world(t, { texts: { 'T1-validator.md': `${fail}\nrecheck after the fix\n${pass}` } })).status, 0);
+  const r = check(world(t, { texts: { 'T1-validator.md': `${pass}\nrecheck after the fix\n${fail}` } }));
+  assert.equal(r.status, 1);
+  assert.ok(outLines(r).includes('GAP T1 gate: audits/T1-validator.md gate says status FAIL, blocking no, blockers none'), r.stdout);
+});
+
+test('gate: a report with CRLF line endings passes (accept)', (t) => {
+  const crlf = gateText().replace(/\n/g, '\r\n');
+  const r = check(world(t, { texts: { 'T1-validator.md': crlf, 'T1-codex.md': crlf } }));
+  assert.equal(r.status, 0, r.stdout);
+});
+
+test('gate: a legacy root report is read the same way and named by its root path', (t) => {
+  const r = check(world(t, { reports: [], legacy: ['audits-T1-validator.md', 'audits-T1-codex.md'], texts: { 'audits-T1-codex.md': 'ok' } }));
+  assert.equal(r.status, 1);
+  assert.deepEqual(outLines(r), ['GAP T1 gate: no kaizen-gate block in audits-T1-codex.md', `COMPLIANCE FAIL ${ITEM}: 1 tasks, 1 gaps`]);
+});
+
+test('gate: a missing report is only a reports gap (accept)', (t) => {
+  const r = check(world(t, { reports: ['T1-validator.md'] }));
+  assert.equal(r.status, 1);
+  assert.deepEqual(outLines(r), ['GAP T1 reports: missing audits/T1-codex.md', `COMPLIANCE FAIL ${ITEM}: 1 tasks, 1 gaps`]);
+});
+
+test('gate: no marker in the Validator cell exempts the gate', (t) => {
+  const r = check(world(t, { rows: [taskRow('T1', { validator: '`npm test` audit: n/a codex: n/a' })], texts: { 'T1-validator.md': 'ok', 'T1-codex.md': 'ok' } }));
+  assert.equal(r.status, 1);
+  assert.deepEqual(outLines(r).slice(0, 2), ['GAP T1 gate: no kaizen-gate block in audits/T1-validator.md', 'GAP T1 gate: no kaizen-gate block in audits/T1-codex.md']);
+});
+
+test('gate: a task row with no delivered token is a gap, and so is a word that only ends in it', (t) => {
+  for (const detail of ['', 'redelivered: aaaaaaa', 'delivered aaaaaaa', 'delivered: aaaaaa', 'delivered: zzzzzzz']) {
+    const r = check(world(t, { rows: [taskRow('T1', { detail })] }));
+    assert.deepEqual(outLines(r), ['GAP T1 gate: task row names no delivered: <sha or digest>', `COMPLIANCE FAIL ${ITEM}: 1 tasks, 1 gaps`], JSON.stringify(detail));
+  }
+});
+
+test('gate: a task row with two delivered tokens is a gap', (t) => {
+  const r = check(world(t, { rows: [taskRow('T1', { detail: 'delivered: aaaaaaa', validator: '`npm test` delivered: bbbbbbb' })] }));
+  assert.deepEqual(outLines(r), ['GAP T1 gate: task row names 2 delivered values', `COMPLIANCE FAIL ${ITEM}: 1 tasks, 1 gaps`]);
+});
+
+test('gate: a stale reference does not count as the delivered work', (t) => {
+  const r = check(world(t, { rows: [taskRow('T1', { detail: 'delivered: bbbbbbb; previous aaaaaaa' })] }));
+  assert.equal(r.status, 1);
+  assert.deepEqual(outLines(r), ['GAP T1 gate: audits/T1-validator.md gate candidate aaaaaaa is not the delivered bbbbbbb', 'GAP T1 gate: audits/T1-codex.md gate candidate aaaaaaa is not the delivered bbbbbbb', `COMPLIANCE FAIL ${ITEM}: 1 tasks, 2 gaps`]);
+});
+
+test('gate: a delivered token in any cell, in any case, matching by prefix either way passes (accept)', (t) => {
+  const row = taskRow('T1', { detail: 'done in Delivered: AAAAAAAB.', validator: '`npm test`' });
+  const r = check(world(t, { rows: [row], texts: { 'T1-validator.md': gateText('aaaaaaa'), 'T1-codex.md': gateText('aaaaaaa') } }));
+  assert.equal(r.status, 0, r.stdout);
+  const longer = check(world(t, { rows: [taskRow('T1', { detail: 'delivered: aaaaaaa' })], texts: { 'T1-validator.md': gateText('aaaaaaabc'), 'T1-codex.md': gateText('aaaaaaabc') } }));
+  assert.equal(longer.status, 0, longer.stdout);
+});
+
+test('gate: a candidate that only almost matches the delivered work is a gap', (t) => {
+  const r = check(world(t, { rows: [taskRow('T1', { detail: 'delivered: aaaaaab' })] }));
+  assert.equal(r.status, 1);
+  assert.match(r.stdout, /^GAP T1 gate: audits\/T1-validator\.md gate candidate aaaaaaa is not the delivered aaaaaab$/m);
+});
+
+test('gate: the two reports must name the same candidate', (t) => {
+  const r = check(world(t, { texts: { 'T1-codex.md': gateText('bbbbbbb') } }));
+  assert.equal(r.status, 1);
+  assert.deepEqual(outLines(r), ['GAP T1 gate: audits/T1-codex.md gate candidate bbbbbbb is not the delivered aaaaaaa', 'GAP T1 gate: validator and codex gates name different candidates: aaaaaaa and bbbbbbb', `COMPLIANCE FAIL ${ITEM}: 1 tasks, 2 gaps`]);
+  // Two candidates that both match the delivered one by prefix are still different candidates.
+  const long = check(world(t, { rows: [taskRow('T1', { detail: 'delivered: aaaaaaa' })], texts: { 'T1-validator.md': gateText('aaaaaaab'), 'T1-codex.md': gateText('aaaaaaac') } }));
+  assert.deepEqual(outLines(long), ['GAP T1 gate: validator and codex gates name different candidates: aaaaaaab and aaaaaaac', `COMPLIANCE FAIL ${ITEM}: 1 tasks, 1 gaps`]);
+});
+
+test('gate: a block that is not valid adds no candidate gap', (t) => {
+  const r = check(world(t, { rows: [taskRow('T1', { detail: '' })], texts: { 'T1-validator.md': 'ok', 'T1-codex.md': gateText('bbbbbbb') } }));
+  assert.deepEqual(outLines(r), ['GAP T1 gate: no kaizen-gate block in audits/T1-validator.md', 'GAP T1 gate: task row names no delivered: <sha or digest>', `COMPLIANCE FAIL ${ITEM}: 1 tasks, 2 gaps`]);
 });
