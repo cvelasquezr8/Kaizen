@@ -5,14 +5,16 @@
 //   parse(command, shell = 'sh')  // shell: 'sh' | 'powershell' | 'cmd'
 //   -> { hatch, commands, unknown }
 //   hatch    = { rule, reason } read from line 1 only, or null (see guard-core parseHatch)
-//   commands = [{ argv, name, env, redirects: [{ op, target }], heredocs: [body], depth, shell, via, sub, literal, cuts, unreadable }]
+//   commands = [{ argv, name, env, redirects: [{ op, target }], heredocs: [body], depth, shell, via, sub, literal, cuts, op, keywords, unreadable }]
 //              name = lowercase program name without folder or .exe/.cmd/.bat/.com; depth = how many wrappers deep;
 //              via = what unwrapped it ('' at top level, 'subst' for $( ) and backticks, else the wrapper's name);
 //              sub = true inside a ( ) group, a pipeline (bash) or any wrapper or substitution (a `cd` there does not move the shell);
 //              literal[i] = argv[i] holds no substitution or variable the shell would expand, so `$(`, a backtick or `$x`
 //              in it is plain text (single quotes, escapes); cuts[i] = indexes in argv[i] of the unquoted commas that
 //              PowerShell binds as a list (always [] outside PowerShell); unreadable = true when this command runs something
-//              the parser cannot read (sudo, xargs, ssh ..., a name built at run time, env with an option), so its argv is all there is.
+//              the parser cannot read (sudo, xargs, ssh ..., a name built at run time, env with an option), so its argv is all there is;
+//              op = the operator that ended the command (`&&` `||` `;` `|` `&` `(` `)` newline, or '' at the end of the text);
+//              keywords = the leading keywords dropped from argv (`if`, `then`, `do`, `{` ...), in bash only.
 //   unknown  = null, or the first reason a part could not be read (unknown wrapper, command built at run time,
 //              more than MAX_DEPTH levels). A guard answers ask for it.
 // shortcut: variables are never expanded (a word keeps its raw text, `$HOME` included), `$'..'` quoting and PowerShell
@@ -49,7 +51,7 @@ export function gitArgs(argv) {
   return { sub: argv[i], rest: argv.slice(i + 1), dirs, gitDir, workTree };
 }
 
-const blank = () => ({ words: [], lit: [], cuts: [], sub: false, redirects: [], heredocs: [], subs: [] });
+const blank = () => ({ words: [], lit: [], cuts: [], sub: false, redirects: [], heredocs: [], subs: [], op: '' });
 const dynamic = (w, shell) => (shell === 'sh' ? /[$`]/ : shell === 'powershell' ? /^\$/ : /%/).test(w);
 
 // Index just past the heredoc that starts at `<<` in t (its body and closing delimiter line), or i + 2 when it has no delimiter.
@@ -131,8 +133,10 @@ function split(input, shell) {
     dyn = false;
     cuts = [];
   };
-  const end = (pipe = false) => {
+  const end = (op = '') => {
+    const pipe = op === '|';
     push();
+    cur.op = op;
     cur.sub = parens > 0 || (sh && (piped || pipe)); // bash runs every part of a pipeline in a subshell
     piped = pipe;
     if (cur.words.length || cur.redirects.length) cmds.push(cur);
@@ -143,7 +147,7 @@ function split(input, shell) {
   while (i < s.length) {
     const c = s[i];
     if (c === '\n') {
-      end();
+      end('\n');
       i++;
       for (const h of pending.splice(0)) {
         const lines = [];
@@ -224,9 +228,9 @@ function split(input, shell) {
       i += op[0].length;
       continue;
     }
-    if (s.startsWith('&&', i) || s.startsWith('||', i)) { end(); i += 2; continue; }
+    if (s.startsWith('&&', i) || s.startsWith('||', i)) { end(s.slice(i, i + 2)); i += 2; continue; }
     if (c === ';' || c === '|' || c === '&' || (sh && (c === '(' || c === ')'))) {
-      end(c === '|');
+      end(c);
       if (c === '(') parens++; else if (c === ')' && parens > 0) parens--;
       i++;
       continue;
@@ -291,11 +295,12 @@ function unwrap({ argv, name, heredocs }, out) {
 function handle(raw, shell, depth, via, out) {
   const argv = raw.words.slice();
   const env = {};
+  const keywords = [];
   let unreadable = false;
   for (;;) {
     const [w, opt] = argv;
     if (shell !== 'sh' || w === undefined) break;
-    if (KEYWORDS.has(w)) argv.shift();
+    if (KEYWORDS.has(w)) keywords.push(argv.shift());
     else if (ASSIGN.test(w)) { const [k, ...v] = argv.shift().split('='); env[k] = v.join('='); } else if (PASS.has(w)) {
       if (w === 'command' && /^-[vV]$/.test(opt ?? '')) break;
       if (opt?.startsWith('-')) { out.unknown ??= `${w} with an option cannot be read`; unreadable = true; break; }
@@ -305,7 +310,7 @@ function handle(raw, shell, depth, via, out) {
   if (argv.length) {
     const name = argv[0].replace(/^.*[\\/]/, '').toLowerCase().replace(/\.(exe|cmd|bat|com)$/, '');
     const skip = raw.words.length - argv.length; // env prefixes and keywords were dropped from the front
-    const cmd = { argv, name, env, redirects: raw.redirects, heredocs: raw.heredocs, depth, shell, via, sub: raw.sub || depth > 0, literal: raw.lit.slice(skip), cuts: raw.cuts.slice(skip), unreadable: unreadable || dynamic(argv[0], shell) || UNREADABLE.has(name) };
+    const cmd = { argv, name, env, redirects: raw.redirects, heredocs: raw.heredocs, depth, shell, via, sub: raw.sub || depth > 0, literal: raw.lit.slice(skip), cuts: raw.cuts.slice(skip), op: raw.op, keywords, unreadable: unreadable || dynamic(argv[0], shell) || UNREADABLE.has(name) };
     out.commands.push(cmd);
     if (dynamic(argv[0], shell)) out.unknown ??= 'the command name is built at run time';
     else if (UNREADABLE.has(name)) out.unknown ??= `${name} runs a command line that cannot be read`;

@@ -11,6 +11,8 @@ const DEFAULT_CONFIG = fileURLToPath(new URL('../guards.default.json', import.me
 const scanCli = fileURLToPath(new URL('../../tools/skill-scan/skill-scan.mjs', import.meta.url));
 const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-install-gate-')));
 after(() => fs.rmSync(root, { recursive: true, force: true }));
+const SYS = path.join(root, 'systemp'); // the system temp folder as the guard sees it: the folders under root stay outside it
+fs.mkdirSync(SYS);
 
 const fwd = (p) => p.replace(/\\/g, '/');
 const PROFILE = fwd(path.join(root, 'profile')); // the gate treats the parent of the guard home as the profile
@@ -82,7 +84,7 @@ const send = (command, { tool = 'Bash', agent, mode = 'enforce', env = {}, cwd =
     hook_event_name: 'PreToolUse', session_id: session, cwd, tool_name: tool, tool_input: { command },
     ...(agent ? { agent_id: 'a1', agent_type: agent } : {}),
   };
-  const p = spawn(process.execPath, [gate], { env: { ...process.env, KAIZEN_GUARD_HOME: HOME, ...env } });
+  const p = spawn(process.execPath, [gate], { env: { ...process.env, KAIZEN_GUARD_HOME: HOME, KAIZEN_GUARD_TEMP_ROOT: SYS, ...env } });
   let stdout = '';
   let stderr = '';
   p.stdout.on('data', (d) => { stdout += d; });
@@ -429,3 +431,53 @@ test('shipped config: a direct skill install stays in log mode', async () => {
   assert.deepEqual([r.status, r.stdout], [0, '']);
   assert.match(r.log.find((l) => l.rule === 'skill-install-direct')?.verdict ?? 'none', /^would-(ask|deny)$/);
 });
+
+// ---- an unreadable wrapper is asked only when its words or text show an install shape ----
+for (const [name, command, opts] of [
+  ['a temp path that holds a claude folder', `timeout 60 node x.mjs "${SYS}/claude/s/1/scratchpad/a"`],
+  ['a file named AGENTS.md', 'timeout 60 cat AGENTS.md'],
+  ['a folder whose name ends in AGENTS', `timeout 60 ls ${PROJ}/ACME-AGENTS`],
+  ['a process filter that names claude', `powershell -NoProfile -Command "Get-CimInstance Win32_Process \\| Where-Object { $_.CommandLine -like '*claude*' }"`],
+  ['the same process filter under the PowerShell tool', "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*claude*' }", { tool: 'PowerShell' }],
+  ['a read of a .claude folder that is not skills or agents', `timeout 60 ls ${PROFILE}/.claude/plugins`],
+  ['a clone outside any skills or agents folder', `timeout 60 git clone u ${PROJ}/work/z`],
+  ['a copy outside any skills or agents folder', `timeout 60 cp -r x ${PROJ}/work/y`],
+  ['a runner that is not the skills package', 'timeout 60 npx prettier --write src'],
+  ['the skills package with an action that installs nothing', 'timeout 60 npx skills list'],
+]) {
+  test(`[install-shape] allowed: ${name}`, async () => allowed(await send(command, opts), command));
+}
+
+for (const [name, command, opts] of [
+  ['claude plugin install', 'timeout 60 claude plugin install a@b'],
+  ['claude plugins update', 'timeout 60 claude plugins update a@b'],
+  ['claude plugin install inside sh -c', 'timeout 60 sh -c "claude plugin install a@b"'],
+  ['claude plugin update under the PowerShell tool', 'Start-Process claude -ArgumentList "plugin update a@b" -Wait', { tool: 'PowerShell' }],
+  ['the claude program with arguments it cannot read', 'Start-Process CLAUDE -Wait', { tool: 'PowerShell' }],
+  ['npx skills add', 'timeout 60 npx skills add x'],
+  ['npx with the package quoted', 'timeout 60 npx "skills" add x'],
+  ['npx skills update', 'timeout 60 npx skills update x'],
+  ['npx skills with a version and the short action', 'timeout 60 npx skills@1.2.0 a x'],
+  ['bunx with a scoped skills package', 'timeout 60 bunx @acme/skills i x'],
+  ['pnpm dlx skills install', 'timeout 60 pnpm dlx skills install x'],
+  ['yarn dlx skills add', 'timeout 60 yarn dlx skills add x'],
+  ['npm exec skills add', 'timeout 60 npm exec skills add x'],
+  ['cp into the profile skills folder', 'timeout 60 cp -r x ~/.claude/skills/y'],
+  ['cp into a project agents folder', `timeout 60 cp -r x ${PROJ}/.agents/agents/y`],
+  ['cp into a skills folder written with backslashes', 'timeout 60 cp -r x ~\\.claude\\skills\\y'],
+  ['rsync into a folder named agents', `timeout 60 rsync -a x ${PROJ}/agents/y`],
+  ['git clone into a folder named skills', `timeout 60 git clone u ${PROJ}/skills/z`],
+  ['mv into a skills folder behind a variable', 'timeout 60 mv x "$D/skills/"'],
+  ['a read of the profile skills folder', `timeout 60 ls ${PROFILE}/skills`],
+  ['Copy-Item into a project skills folder', `timeout 60 Copy-Item x ${PROJ}/.agents/skills/y`],
+]) {
+  test(`[install-shape] asked: ${name}`, async () => asked(await send(command, opts), 'skill-install-direct'));
+}
+
+for (const [name, command] of [
+  ['cp into the profile skills folder', 'cp -r x ~/.claude/skills/y'],
+  ['cp into a skills folder behind a variable', 'cp a "$S/skills/b"'],
+  ['a readable Copy-Item into the profile skills folder next to an unreadable name', 'powershell -Command "Copy-Item x $env:USERPROFILE\\.claude\\skills\\y -Recurse; $_"'],
+]) {
+  test(`[install-shape] still denied: ${name}`, async () => denied(await send(command), 'skill-install-direct'));
+}

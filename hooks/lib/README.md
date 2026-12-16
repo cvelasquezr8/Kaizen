@@ -11,6 +11,7 @@ Shared libraries of the guard hooks. Plain Node 20+, no dependencies. Guards imp
 | `board-rows.mjs` | `boardRows(text)`: `{ main, stray, first }` of a `STATUS.md`: the data rows of its main table (first table with Task and State columns), how many task rows sit outside it and the 1-based line of the first one (0 when none). Also `findColumns`, `cells`, `plain`. Used by `task-close-check`. |
 | `guard-report.mjs` | `node guard-report.mjs`: per guard the would-deny count, distinct sessions, hatch and allowlist uses and the last 10 would-deny lines. Exit 3 when there is no data. |
 | `written-repos.mjs` | `repoOf(dir, { timeout, bin })`: `{ top }`, `{ none }` or `{ failed }` for the repo that holds a folder; `writtenFiles(transcript, cwd)`: `{ files, edited, dirs }` of the files a subagent wrote (editing tools and plain shell `>`, `>>`, `tee` targets, from its transcript), the subset `edited` that an editing tool wrote (a shell target is only a guess from the command text), and the folders of the editors' files; `shellTargets(command)`, `git(cwd, args, { timeout, bin })` (git with the file-system monitor off), `NO_DAEMON`, `sameDir`. Every git call takes `timeout` (no default: the caller's budget) and `bin` (the argv that replaces `git`; tests only). Used by `judge-tripwire` and `worker-report`. |
+| `scratch.mjs` | `tempRoot()` and `inTemp(path)` (the system temp folder; `KAIZEN_GUARD_TEMP_ROOT` replaces it, a test seam), `plainAbsolute(word, { tool })` (the absolute path a word names with no shell expansion, or null) and `certainCommitDir(parsed, k, raw, tool)` (the folder a git command certainly runs in, proven from the command text alone, never from the hook input `cwd`, or null). Used by `danger-guard` and `commit-guard`. |
 
 ## Writing a guard
 ```js
@@ -44,6 +45,7 @@ The guard home is the `kaizen/` folder the guard was installed into, found from 
 - `KAIZEN_GUARD_TEST=1`: the switch for the two variables below; without it they are ignored, so a stray value in the environment cannot fake the process list.
 - `KAIZEN_GUARD_PROCESS_TABLE=<JSON file [{pid, ppid, name, created (ISO)}]>`: replaces the real process list read by `process-tree.mjs` (a missing or unreadable file counts as no table). Needs `KAIZEN_GUARD_TEST=1`.
 - `KAIZEN_GUARD_SELF_PID=<pid>`: replaces the pid of the hook process in the session check. Needs `KAIZEN_GUARD_TEST=1`.
+- `KAIZEN_GUARD_TEMP_ROOT=<folder>`: replaces the system temp folder that `scratch.mjs` reads (the temp-folder delete exemption of `danger-guard`). It is read without `KAIZEN_GUARD_TEST=1`.
 - `KAIZEN_GUARD_FORCE_FAIL=<guard name>`: makes that guard, and no other, fail at once, to prove a crash blocks the call. Any other value crashes nothing.
 
 ## Tests

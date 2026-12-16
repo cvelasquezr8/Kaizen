@@ -244,3 +244,32 @@ test('a command the parser cannot read is marked unreadable, and only that comma
   for (const w of ['nice', 'setsid', 'stdbuf', 'busybox', 'ionice', 'taskset', 'chroot', 'unbuffer']) assert.deepEqual(marks(`${w} kill 1`), [`${w}:true`], w);
   assert.deepEqual(marks('builtin kill 1'), ['kill:false']);
 });
+
+// ---- op and keywords: what ended each command, and which leading keywords were dropped ----
+const ops = (command, shell = 'sh') => parse(command, shell).commands.map((c) => c.op);
+const kws = (command) => parse(command).commands.map((c) => c.keywords);
+
+test('[parse-ops] a command ended by && records &&', () => assert.deepEqual(ops('a && b'), ['&&', '']));
+test('[parse-ops] a command ended by || records ||', () => assert.deepEqual(ops('a || b'), ['||', '']));
+test('[parse-ops] a command ended by ; records ;', () => assert.deepEqual(ops('a; b'), [';', '']));
+test('[parse-ops] a command ended by | records |', () => assert.deepEqual(ops('a | b'), ['|', '']));
+test('[parse-ops] a command ended by & records &', () => assert.deepEqual(ops('a & b'), ['&', '']));
+test('[parse-ops] a command ended by a newline records a newline', () => assert.deepEqual(ops('a\nb'), ['\n', '']));
+test('[parse-ops] a command ended by ) records )', () => assert.deepEqual(ops('(a); b'), [')', '']));
+test('[parse-ops] a command ended by ( records ( (a function definition)', () => assert.deepEqual(ops('f() { a; }').slice(0, 1), ['(']));
+test('[parse-ops] the last command of the input records an empty operator', () => assert.deepEqual(ops('a'), ['']));
+test('[parse-ops] a trailing separator still ends the command with it', () => assert.deepEqual(ops('a;'), [';']));
+test('[parse-ops] a CRLF line break records a newline', () => assert.deepEqual(ops('a\r\nb'), ['\n', '']));
+test('[parse-ops] each command of a mixed line keeps its own operator', () => assert.deepEqual(ops('a && b || c ; d | e & f'), ['&&', '||', ';', '|', '&', '']));
+test('[parse-ops] commands inside a wrapper keep their operators', () => assert.deepEqual(ops("bash -c 'a && b'"), ['', '&&', '']));
+test('[parse-ops] PowerShell commands record the operator too', () => assert.deepEqual(ops('a; b', 'powershell'), [';', '']));
+test('[parse-ops] a heredoc command is ended by the newline after its opener', () => assert.deepEqual(ops("cat <<'EOF'\nx\nEOF\nb"), ['\n', '']));
+test('[parse-ops] if records the leading keyword if', () => assert.deepEqual(kws('if a; then b; fi')[0], ['if']));
+test('[parse-ops] then records the leading keyword then', () => assert.deepEqual(kws('if a; then b; fi')[1], ['then']));
+test('[parse-ops] while records the leading keyword while', () => assert.deepEqual(kws('while a; do b; done')[0], ['while']));
+test('[parse-ops] do records the leading keyword do', () => assert.deepEqual(kws('while a; do b; done')[1], ['do']));
+test('[parse-ops] { records the leading keyword {', () => assert.deepEqual(kws('{ a; }')[0], ['{']));
+test('[parse-ops] several leading keywords are all recorded, in order', () => assert.deepEqual(kws('if ! a; then b; fi')[0], ['if', '!']));
+test('[parse-ops] a command with no leading keyword has an empty list', () => assert.deepEqual(kws('a b'), [[]]));
+test('[parse-ops] keywords leave argv as before', () => assert.deepEqual(parse('if a; then b; fi').commands.map((c) => c.argv), [['a'], ['b']]));
+test('[parse-ops] PowerShell never records keywords', () => assert.ok(parse('if a { b }', 'powershell').commands.every((c) => c.keywords.length === 0)));

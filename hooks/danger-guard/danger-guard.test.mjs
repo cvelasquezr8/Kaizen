@@ -17,10 +17,11 @@ const S = fwd(path.join(root, 'scratch')); // the scratchpad_dir of every call
 const R = fwd(path.join(root, 'outside')); // a folder outside it, not in a repository
 const REPO = fwd(path.join(root, 'repo'));
 const TMP = fwd(fs.realpathSync.native(os.tmpdir()));
+const SYS = fwd(path.join(root, 'systemp')); // the system temp folder as the guard sees it: the "outside" folders above stay outside it
 // Drive letters are written as <C> and turned into `C:` here, so no test line carries a literal drive path.
 const fix = (s) => s.replace(/<([A-Za-z])>/g, '$1:');
 const expand = (s, win = false) => {
-  const t = fix(s.replace(/<S>/g, S).replace(/<R>/g, R).replace(/<REPO>/g, REPO).replace(/<TMP>/g, TMP));
+  const t = fix(s.replace(/<S>/g, S).replace(/<R>/g, R).replace(/<REPO>/g, REPO).replace(/<TMP>/g, TMP).replace(/<SYS>/g, SYS));
   return win ? t.replace(/"[^"]*"/g, (m) => m.replace(/\//g, '\\')) : t;
 };
 
@@ -67,7 +68,7 @@ const send = (command, { tool = 'Bash', agent, scratch = S, cwd = R, mode = 'enf
     hook_event_name: 'PreToolUse', session_id: `s${++n}`, cwd, tool_name: tool, tool_input: { command: expand(command) },
     ...(scratch ? { scratchpad_dir: scratch } : {}), ...(agent ? { agent_id: 'a1', agent_type: agent } : {}),
   };
-  const p = spawn(process.execPath, [guard], { env: { ...process.env, KAIZEN_GUARD_HOME: home, KAIZEN_GUARD_TEST: '1', KAIZEN_GUARD_PROCESS_TABLE: DEFAULT_TABLE, KAIZEN_GUARD_SELF_PID: '100', ...env } });
+  const p = spawn(process.execPath, [guard], { env: { ...process.env, KAIZEN_GUARD_HOME: home, KAIZEN_GUARD_TEST: '1', KAIZEN_GUARD_PROCESS_TABLE: DEFAULT_TABLE, KAIZEN_GUARD_SELF_PID: '100', KAIZEN_GUARD_TEMP_ROOT: SYS, ...env } });
   let stdout = '';
   let stderr = '';
   p.stdout.on('data', (d) => { stdout += d; });
@@ -652,12 +653,12 @@ for (const [rule, block, allow] of SHIPPED_ENFORCED) {
   });
 }
 
-// Each of these rules denies a normal command (a false block), so the shipped default keeps it in log mode until the rule is fixed.
+// Each of these rules denies a command that does the dangerous thing, and the shipped default keeps it in log mode until the owner switches it.
 const SHIPPED_FALSE_BLOCKS = [
-  ['sql-no-where', "cat <<'SQL' > migration.sql\nDELETE FROM users;\nSQL"],
-  ['git-clean', 'git clean -nfd'],
-  ['force-push', 'git push --dry-run --force origin main'],
-  ['no-verify', 'git commit -m x -- -n'],
+  ['sql-no-where', "cat <<'SQL' | psql\nDELETE FROM users;\nSQL"],
+  ['git-clean', 'git clean -fd'],
+  ['force-push', 'git push --force origin main'],
+  ['no-verify', 'git commit -n -m x'],
 ];
 
 test('shipped config: rules with known false blocks stay in log mode', async () => {
@@ -674,4 +675,220 @@ test('shipped config: the noisy rules stay in log mode (recursive delete outside
   const sub = await shipped('git commit -m x', { agent: 'worker' });
   assert.deepEqual([sub.status, sub.stdout], [0, '']);
   assert.match(sub.log.find((l) => l.rule === 'subagent-git')?.verdict ?? 'none', /^would-(ask|deny)$/);
+});
+
+// ---- plain absolute deletes inside the system temp folder are scratch ----
+before(() => {
+  fs.mkdirSync(SYS, { recursive: true });
+  fs.symlinkSync(`${R}/data`, `${SYS}/j`, 'junction'); // a junction out of the temp folder
+});
+const winOnly = { skip: process.platform !== 'win32' && 'needs the Windows path forms' };
+const msys = (p) => `/${p.replace(/^([A-Za-z]):/, (m, d) => d.toLowerCase())}`;
+const passes = async (command, opts) => {
+  const r = await send(command, { cwd: REPO, ...opts });
+  assert.deepEqual([r.status, r.stdout, r.log], [0, '', []], command);
+};
+const stops = async (command, rule, opts) => assert.equal(problem(await send(command, opts), 'deny', rule), '', command);
+
+for (const [name, command, opts, extra] of [
+  ['rm -rf of a folder', 'rm -rf <SYS>/tmp.x'],
+  ['rm -rf of a nested folder that does not exist', 'rm -rf <SYS>/a/b/c'],
+  ['rm -r of a folder', 'rm -r <SYS>/tmp.x'],
+  ['rm -f of a file', 'rm -f <SYS>/claude/s/1/scratchpad/a'],
+  ['rm of a file', 'rm <SYS>/note.txt'],
+  ['rm -rf after --', 'rm -rf -- <SYS>/x'],
+  ['rm -rf of two folders', 'rm -rf <SYS>/x <SYS>/y'],
+  ['rm -rf with no scratchpad directory', 'rm -rf <SYS>/x', { scratch: null }],
+  ['rm -rf from another working folder', 'rm -rf <SYS>/x', { cwd: R }],
+  ['rm -rf inside bash -c', "bash -c 'rm -rf <SYS>/x'"],
+  ['a delete after a conditional cd elsewhere', 'false && cd <R>; rm -rf <SYS>/y'],
+  ['a delete after a cd elsewhere', 'cd <R> && rm -rf <SYS>/y'],
+  ['rmdir /s /q', 'rmdir /s /q <SYS>/x'],
+  ['del /s /q', 'del /s /q <SYS>/x'],
+  ['Remove-Item -Recurse', 'Remove-Item -Recurse -Force <SYS>/x', { tool: 'PowerShell' }],
+  ['Remove-Item -Recurse with backslashes', `Remove-Item -Recurse ${SYS.replace(/\//g, '\\')}\\x`, { tool: 'PowerShell' }, winOnly],
+  ['rm -rf of /tmp/x under Bash', 'rm -rf /tmp/tmp.x', undefined, winOnly],
+  ['rm -rf of an MSYS drive path', `rm -rf "${msys(SYS)}/tmp.x"`, undefined, winOnly],
+]) {
+  test(`[temp-delete] allowed: ${name}`, extra ?? {}, async () => passes(command, opts));
+}
+
+for (const [name, command, rule, opts, extra] of [
+  ['the temp root itself', 'rm -rf <SYS>', 'recursive-delete'],
+  ['/tmp itself under Bash', 'rm -rf /tmp', 'recursive-delete', undefined, winOnly],
+  ['a dot-dot escape', 'rm -rf <SYS>/../outside', 'recursive-delete'],
+  ['a junction that leads out', 'rm -rf <SYS>/j/data', 'recursive-delete'],
+  ['a glob', 'rm -rf <SYS>/*', 'recursive-delete'],
+  ['a brace list', 'rm -rf /tmp/{x,..}', 'recursive-delete'],
+  ['a brace escape', 'rm -rf <SYS>/x{,/../..}', 'recursive-delete'],
+  ['a relative target after cd into the temp folder', 'cd <SYS> && rm -rf x', 'recursive-delete'],
+  ['a relative target after a conditional cd into the temp folder', 'false && cd <SYS>/e; rm -rf project', 'recursive-delete'],
+  ['a relative target with the temp folder as the working folder', 'rm -rf x', 'recursive-delete', { cwd: SYS }],
+  ['a variable set by mktemp', 'T=$(mktemp -d) && rm -rf "$T"', 'recursive-delete'],
+  ['a quoted variable path', 'rm -rf "$TEMP"/x', 'recursive-delete'],
+  ['a cmd variable', 'rm -f %TEMP%\\a', 'delete-unrecoverable'],
+  ['a home path', 'rm -rf ~/x', 'recursive-delete'],
+  ['a folder outside the temp folder', 'rm -rf <R>/x', 'recursive-delete'],
+  ['a sibling that shares the text prefix', 'rm -rf <SYS>-x/y', 'recursive-delete'],
+  ['one target inside and one outside', 'rm -rf <SYS>/x <R>/y', 'recursive-delete'],
+  ['a file delete with a glob', 'rm -f <SYS>/*.log', 'delete-unrecoverable'],
+  ['/tmp/x under PowerShell', 'Remove-Item -Recurse /tmp/x', 'recursive-delete', { tool: 'PowerShell' }],
+  ['a variable path under PowerShell', 'Remove-Item -Recurse $env:TEMP\\x', 'recursive-delete', { tool: 'PowerShell' }],
+]) {
+  test(`[temp-delete] still blocked: ${name}`, extra ?? {}, async () => stops(command, rule, opts));
+}
+
+
+// ---- a heredoc or an argument that cat, echo or printf only writes into a file is data, not SQL this call runs ----
+const SQL_BODY = '\nDELETE FROM users;\nSQL';
+for (const [name, command] of [
+  ['a heredoc written to a file with the redirect before the body', "cat <<'SQL' > migration.sql\nDELETE FROM users;\nSQL"],
+  ['a heredoc written to a file with the redirect before the heredoc', `cat > m.sql <<'SQL'${SQL_BODY}`],
+  ['a heredoc appended to a file', `cat >> m.sql <<'SQL'${SQL_BODY}`],
+  ['a heredoc written with a clobbering redirect', `cat >| m.sql <<'SQL'${SQL_BODY}`],
+  ['a heredoc written to an absolute file in the temp folder', `cat > <SYS>/m.sql <<'SQL'${SQL_BODY}`],
+  ['an echoed statement written to a file', 'echo "DELETE FROM t;" > m.sql'],
+  ['a printed statement appended to a file', "printf 'UPDATE t SET a=1;' >> m.sql"],
+  ['a heredoc written to a file after an unrelated command', `echo hi; cat > m.sql <<'SQL'${SQL_BODY}`],
+  ['a heredoc inside the message of a commit', "git commit -m \"$(cat <<'EOF'\nfix: guard DELETE FROM users\nEOF\n)\""],
+  ['an echoed statement inside the message of a commit', 'git commit -m "$(echo \'fix: guard DELETE FROM users\')"'],
+]) {
+  test(`[sql-data] allowed: ${name}`, async () => passes(command));
+}
+
+for (const [name, command, opts] of [
+  ['a heredoc piped into psql', `cat <<'SQL' | psql${SQL_BODY}`],
+  ['psql reading a heredoc with its output redirected to a file', `psql > <SYS>/out <<'SQL'${SQL_BODY}`],
+  ['psql given a substitution that holds a heredoc', `psql -c "$(cat <<'SQL'${SQL_BODY}\n)"`],
+  ['psql given the statement', 'psql -c "DELETE FROM users"'],
+  ['an echoed statement piped into mysql', 'echo "DELETE FROM t" | mysql db'],
+  ['a heredoc written into a process substitution', `cat > >(psql) <<'SQL'${SQL_BODY}`],
+  ['a heredoc written to a device', `cat > /dev/stdout <<'SQL'${SQL_BODY}`],
+  ['a heredoc written to a file descriptor', `cat >&3 <<'SQL'${SQL_BODY}`],
+  ['a heredoc with a second output redirect', `cat > m.sql 2>&1 <<'SQL'${SQL_BODY}`],
+  ['a heredoc written to a file that psql then runs with -f', `cat > m.sql <<'SQL' && psql -f m.sql${SQL_BODY}`],
+  ['a heredoc written to a file that psql then reads', `cat > m.sql <<'SQL'; psql < m.sql${SQL_BODY}`],
+  ['a heredoc written to a file that psql then runs by a glob', `cat > m.sql <<'SQL'; psql -f *.sql${SQL_BODY}`],
+  ['a heredoc written to a file that psql then runs by a variable', `cat > m.sql <<'SQL'; psql -f "$F"${SQL_BODY}`],
+  ['a heredoc written to a file that bash then runs with another spelling', `cat > m.sql <<'SQL'; bash ./m.sql${SQL_BODY}`],
+  ['a heredoc inside a commit message piped into psql', `git commit -m "$(cat <<'EOF' | psql db${SQL_BODY.replace('SQL', 'EOF')}\n)"`],
+  ['a heredoc inside a substitution whose parent is not a commit', `echo "$(cat <<'EOF'${SQL_BODY.replace('SQL', 'EOF')}\n)"`],
+  ['a heredoc inside a commit message next to another command in the substitution', `git commit -m "$(cat <<'EOF'${SQL_BODY.replace('SQL', 'EOF')}\npsql db)"`],
+]) {
+  test(`[sql-data] still blocked: ${name}`, async () => stops(command, 'sql-no-where', opts));
+}
+
+// ---- git clean -f is a dry run only when every option is one it reads without a value and -n or --dry-run is among them ----
+for (const [name, command] of [
+  ['-nfd', 'git clean -nfd'],
+  ['--dry-run -fd', 'git clean --dry-run -fd'],
+  ['-fdn', 'git clean -fdn'],
+  ['-n -f -d as separate options', 'git clean -n -f -d'],
+  ['-nfdx', 'git clean -nfdx'],
+  ['-nfdX', 'git clean -nfdX'],
+  ['--dry-run --force -d', 'git clean --dry-run --force -d'],
+  ['-n -f -q', 'git clean -n -f -q'],
+  ['-n -f before the end of the options and a path after it', 'git clean -f -n -- build'],
+  ['-nfd with a repository option', 'git -C <REPO> clean -nfd'],
+]) {
+  test(`[clean-dry-run] allowed: ${name}`, async () => passes(command));
+}
+
+for (const [name, command] of [
+  ['-fd without a dry run', 'git clean -fd'],
+  ['-e taking -n as its pattern', 'git clean -fd -e -n'],
+  ['-e at the end of a cluster taking -n as its pattern', 'git clean -fde -n'],
+  ['--exclude taking -n as its pattern', 'git clean -fd --exclude -n'],
+  ['--exclude=-n', 'git clean -fd --exclude=-n'],
+  ['an abbreviated --exclude taking -n as its pattern', 'git clean -fd --exc -n'],
+  ['-n after the end of the options', 'git clean -fd -- -n'],
+  ['-n cancelled by --no-dry-run', 'git clean -n -f --no-dry-run'],
+  ['-n cancelled by an abbreviated --no-dry-run', 'git clean -n -fd --no-dry'],
+  ['--dry-run cancelled by a short abbreviation of --no-dry-run', 'git clean --dry-run -fd --no-d'],
+  ['-n next to the interactive -i', 'git clean -n -i -fd'],
+  ['an abbreviated --dry-run', 'git clean -fd --dry'],
+  ['--force with no dry run', 'git clean --force'],
+  ['-fdx with no dry run', 'git clean -fdx'],
+  ['a repository option with no dry run', 'git -C <REPO> clean -fd'],
+]) {
+  test(`[clean-dry-run] still blocked: ${name}`, async () => stops(command, 'git-clean'));
+}
+
+// ---- a push is a dry run only when every option is one it reads without a value and -n or --dry-run is among them ----
+for (const [name, command] of [
+  ['--dry-run --force', 'git push --dry-run --force origin main'],
+  ['-n -f', 'git push -n -f origin main'],
+  ['--dry-run alone', 'git push --dry-run origin main'],
+  ['-nu clustered', 'git push -nu origin main'],
+  ['--dry-run --set-upstream', 'git push --dry-run --set-upstream origin main'],
+  ['-n -v', 'git push -n -v origin main'],
+]) {
+  test(`[push-dry-run] allowed: ${name}`, async () => passes(command));
+}
+
+for (const [name, command, rule] of [
+  ['--force without a dry run', 'git push --force origin main', 'force-push'],
+  ['-o taking -n as its option value', 'git push -o -n --force origin main', 'force-push'],
+  ['--push-option taking -n as its option value', 'git push --push-option -n -f origin main', 'force-push'],
+  ['--repo taking -n as the repository', 'git push --repo -n origin', 'push'],
+  ['an abbreviated --repo taking -n as the repository', 'git push --rep -n -f origin main', 'force-push'],
+  ['--dry-run cancelled by --no-dry-run', 'git push --dry-run --no-dry-run --force origin main', 'force-push'],
+  ['a plain push', 'git push origin main', 'push'],
+  ['an abbreviated --dry-run', 'git push --dry origin main', 'push'],
+  ['--force-with-lease next to --dry-run', 'git push --dry-run --force-with-lease origin main', 'force-push'],
+]) {
+  test(`[push-dry-run] still blocked: ${name}`, async () => stops(command, rule));
+}
+
+test('[push-dry-run] a subagent push dry run is still a subagent-git deny', async () => stops('git push --dry-run origin main', 'subagent-git', { agent: 'worker' }));
+
+// ---- git commit options are read in order with their arity: -n and --no-verify count as options only, never as a value ----
+for (const [name, command] of [
+  ['-n after the end of the options', 'git commit -m "fix: flags" -- -n'],
+  ['-n as the value of a second -m', 'git commit -m x -m "-n"'],
+  ['-n as the file of -F', 'git commit -F -n'],
+  ['-n as the value of --author', 'git commit --author -n -m x'],
+  ['--no-verify after the end of the options', 'git commit -m x -- --no-verify'],
+  ['-mn: the message is n', 'git commit -mn'],
+  ['-n as the value of --message=', 'git commit --message=-n'],
+  ['-n as the value of -c', 'git commit -m x -c -n'],
+  ['-am with a message', 'git commit -am "feat: x"'],
+  ['-n and --no-verify as paths after the end of the options', 'git commit -m x -- -n --no-verify'],
+  ['-n as the only path after the end of the options', 'git commit -m x -- -n'],
+]) {
+  test(`[no-verify-arity] allowed: ${name}`, async () => passes(command));
+}
+
+for (const [name, command] of [
+  ['-n first', 'git commit -n -m x'],
+  ['-nm clustered', 'git commit -nm x'],
+  ['-an clustered', 'git commit -an -m x'],
+  ['-n after the message', 'git commit -m x -n'],
+  ['--no-verify', 'git commit --no-verify -m x'],
+  ['--no-verif, a prefix of --no-verify', 'git commit --no-verif -m x'],
+  ['--no-ve, a prefix of --no-verify', 'git commit --no-ve -m x'],
+  ['-n after an abbreviated option with a value', 'git commit --mess x -n'],
+  ['-n after an option with an attached value', 'git commit --cleanup=strip -n'],
+  ['-n clustered after a flag', 'git commit -qn -m x'],
+  ['-n after a long message option', 'git commit --message x -n'],
+]) {
+  test(`[no-verify-arity] still blocked: ${name}`, async () => stops(command, 'no-verify'));
+}
+
+test('[no-verify-arity] --no-verify on a merge is still blocked', async () => stops('git merge --no-verify x', 'no-verify'));
+test('[no-verify-arity] --no-verify on a push is still a no-verify would-deny', async () => {
+  const r = await send('git push --no-verify', { mode: 'log' });
+  assert.ok(r.log.some((l) => l.rule === 'no-verify' && l.verdict === 'would-deny'), JSON.stringify(r.log));
+});
+
+// ---- the owner decisions stay as they are ----
+test('[owner-boundary] a push from the main thread is still a push would-deny in the shipped config', async () => {
+  const r = await shipped('git push origin main');
+  assert.deepEqual([r.status, r.stdout], [0, '']);
+  assert.deepEqual(r.log.filter((l) => l.rule === 'push').map((l) => l.verdict), ['would-deny']);
+});
+test('[owner-boundary] staging an environment file is still a git-add-sensitive would-deny in the shipped config', async () => {
+  const r = await shipped('git add .env.local');
+  assert.deepEqual([r.status, r.stdout], [0, '']);
+  assert.deepEqual(r.log.filter((l) => l.rule === 'git-add-sensitive').map((l) => l.verdict), ['would-deny']);
 });

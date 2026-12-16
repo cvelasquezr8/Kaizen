@@ -10,6 +10,8 @@ const guard = fileURLToPath(new URL('./sensitive-path-guard.mjs', import.meta.ur
 const DEFAULT_CONFIG = fileURLToPath(new URL('../guards.default.json', import.meta.url)); // the config a fresh install gets
 const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-sensitive-guard-')));
 after(() => fs.rmSync(root, { recursive: true, force: true }));
+const SYS = path.join(root, 'systemp'); // the system temp folder as the guard sees it: the folders under root stay outside it
+fs.mkdirSync(SYS);
 
 const fwd = (p) => p.replace(/\\/g, '/');
 const W = fwd(path.join(root, 'work')); // the cwd of most calls; holds fake secrets
@@ -47,7 +49,7 @@ const send = (tool, tool_input, { agent, cwd = W, mode = 'enforce', env = {}, ra
   if (mode === 'enforce') fs.writeFileSync(path.join(home, 'guards.json'), JSON.stringify({ guards: { 'sensitive-path-guard': { mode: 'enforce' } } }));
   if (mode === 'shipped') fs.copyFileSync(DEFAULT_CONFIG, path.join(home, 'guards.json'));
   const input = raw ?? { hook_event_name: 'PreToolUse', session_id: `s${++n}`, cwd, tool_name: tool, tool_input, ...(agent ? { agent_id: 'a1', agent_type: agent } : {}) };
-  const p = spawn(process.execPath, [guard], { env: { ...process.env, KAIZEN_GUARD_HOME: home, ...env } });
+  const p = spawn(process.execPath, [guard], { env: { ...process.env, KAIZEN_GUARD_HOME: home, KAIZEN_GUARD_TEMP_ROOT: SYS, ...env } });
   let stdout = '';
   let stderr = '';
   p.stdout.on('data', (d) => { stdout += d; });
@@ -272,4 +274,22 @@ test('infrastructure failure: bad input or a forced failure exits 1 with a reaso
 test('shipped config: a token in a command stays in log mode', async () => {
   const r = await sh(`echo ${T['github-token']}`, { mode: 'shipped' });
   assert.deepEqual([r.status, r.stdout, r.log.map((l) => [l.rule, l.verdict])], [0, '', [['secret-token', 'would-deny']]]);
+});
+
+// ---- a token-shaped value stays a secret wherever the command writes it: no exemption for where it goes ----
+const TOKEN = T['github-token'];
+const tokenWouldDeny = (r) => assert.deepEqual([r.status, r.stdout, r.log.map((l) => [l.rule, l.verdict])], [0, '', [['secret-token', 'would-deny']]]);
+const SCRATCH = fwd(SYS);
+
+test('[fake-token] a token in a heredoc written to a file in the temp folder is a secret-token would-deny', async () => {
+  tokenWouldDeny(await sh(`cat > "${SCRATCH}/f" <<'EOF'\n${TOKEN}\nEOF`, { mode: 'shipped' }));
+});
+test('[fake-token] a token in a heredoc sent with a redirect into the temp folder is a secret-token would-deny', async () => {
+  tokenWouldDeny(await sh(`curl --data-binary @- u > ${SCRATCH}/r <<'EOF'\n${TOKEN}\nEOF`, { mode: 'shipped' }));
+});
+test('[fake-token] a token in the arguments after a cd into the temp folder is a secret-token would-deny', async () => {
+  tokenWouldDeny(await sh(`cd ${SCRATCH} && echo ${TOKEN}`, { mode: 'shipped' }));
+});
+test('[fake-token] a token in a temp-folder command is denied in enforce mode', async () => {
+  assert.equal(problem(await sh(`cat > "${SCRATCH}/f" <<'EOF'\n${TOKEN}\nEOF`), 'deny', 'secret-token'), '');
 });

@@ -35,11 +35,37 @@ const INSTALL_VALUE_OPTS = new Set(['--accept-command', '--config', '--marketpla
 
 const profile = () => fwd(path.dirname(guardHome()));
 
+// A path with a .claude or .agents segment followed by skills or agents: the folders an agent loads from, wherever they are.
+const dotted = (p) => {
+  const segs = p.toLowerCase().split('/');
+  return segs.some((s, i) => (s === '.claude' || s === '.agents') && (segs[i + 1] === 'skills' || segs[i + 1] === 'agents'));
+};
+
 // A skills or agents folder an agent loads from: <profile>/skills|agents, or .claude|.agents followed by skills|agents.
 function inLoadedFolder(p) {
-  const segs = p.toLowerCase().split('/');
-  if (segs.some((s, i) => (s === '.claude' || s === '.agents') && (segs[i + 1] === 'skills' || segs[i + 1] === 'agents'))) return true;
-  return ['skills', 'agents'].some((d) => isInside(p, `${profile()}/${d}`));
+  return dotted(p) || ['skills', 'agents'].some((d) => isInside(p, `${profile()}/${d}`));
+}
+
+// An unreadable command line is asked about only when its words or text show an install: the claude program, a skills package
+// action, or a copy or clone next to a skills or agents folder. Backslashes read as `/` and quotes are dropped, so every spelling
+// is one; the parsed words and the raw text are both read, since the parser may have split a quoted word or kept it whole.
+const CLAUDE_BIN = /^claude(?:\.exe|\.cmd)?$/i;
+const bare = (w) => w.replace(/\\/g, '/').replace(/["']/g, '');
+function installShape(command, parsed) {
+  const lists = [bare(command).split(/[\s;|&()<>,]+/).filter(Boolean), ...parsed.commands.map((c) => c.argv.map(bare))];
+  return lists.some((words) => {
+    const git = words.indexOf('git');
+    const copies = (git >= 0 && words.indexOf('clone', git) >= 0) || words.some((t) => COPIERS.has(t.toLowerCase()));
+    return words.some((t, i) => {
+      const next = words[i + 1] ?? '';
+      const name = t.split('/').pop();
+      return (CLAUDE_BIN.test(name) && (name === t || /^plugins?$/i.test(next))) // the program itself, or a path to it followed by plugin(s)
+        || (/^plugins?$/i.test(t) && /^(?:install|i|update)$/i.test(next))
+        || (SKILLS_PKG.test(t) && SKILLS_ADD.has(next))
+        || (/^(?:[A-Za-z]:\/|\/|~)/.test(t) ? inLoadedFolder(t) : dotted(t))
+        || (copies && t.toLowerCase().split('/').some((s) => s === 'skills' || s === 'agents'));
+    });
+  });
 }
 
 // The plugin folder inside its marketplace clone, as { folder } or { problem }.
@@ -208,7 +234,7 @@ function analyze(ctx) {
     else if (skillsCli(c)) direct('npx skills');
     else if (COPIERS.has(c.name) && loadedDest(destination(c))) direct(c.name);
   }
-  if (parsed.unknown && /claude|plugin|skills|agents/i.test(command)) add('skill-install-direct', 'The command runs another command line this gate cannot read, and it mentions claude, plugins, skills or agents.', `run the plain command without the wrapper, or ask the owner; skills and agents come in through the quarantine flow: git clone the source into ${fwd(guardHome())}/quarantine/<name>, scan it (${SCAN} scan <folder>), record a validator review and the inventory decision, then run ${PROMOTE} <folder> <target folder>.`, 'ask');
+  if (parsed.unknown && installShape(command, parsed)) add('skill-install-direct', 'The command runs another command line this gate cannot read, and its words look like a plugin, skills or agents install.', `run the plain command without the wrapper, or ask the owner; skills and agents come in through the quarantine flow: git clone the source into ${fwd(guardHome())}/quarantine/<name>, scan it (${SCAN} scan <folder>), record a validator review and the inventory decision, then run ${PROMOTE} <folder> <target folder>.`, 'ask');
   return found;
 }
 

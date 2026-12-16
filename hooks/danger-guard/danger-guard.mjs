@@ -10,6 +10,7 @@ import { runGuard, ownerQuote } from '../lib/guard-core.mjs';
 import { parse, isParam, gitArgs } from '../lib/shell-parse.mjs';
 import { normalizePath, isInside, sensitiveKind } from '../lib/path-policy.mjs';
 import { outsideSession } from '../lib/process-tree.mjs';
+import { inTemp, plainAbsolute } from '../lib/scratch.mjs';
 
 const PROTECTED_BRANCHES = new Set(['main', 'master', 'developer', 'develop']);
 const SUBAGENT_GIT = new Set(['commit', 'push', 'merge', 'rebase', 'tag', 'reset']);
@@ -37,6 +38,46 @@ const pieces = (c, k) => {
   let from = 0;
   const out = (c.cuts[k] ?? []).map((cut) => { const piece = w.slice(from, cut); from = cut + 1; return piece; });
   return [...out, w.slice(from)];
+};
+
+// A dry run only when every option before `--` is one of `shorts` (letters, alone or clustered) or `longs`, all read without a value,
+// and -n or --dry-run is among them. git also takes abbreviated long options and options with a value (-e, -o, --repo), so any other
+// option could cancel the dry run or swallow the -n as its value: it is not a dry run.
+const dryRun = (rest, shorts, longs) => {
+  let dry = false;
+  for (const a of rest) {
+    if (a === '--') break;
+    if (!/^-./.test(a)) continue;
+    if (a.startsWith('--')) {
+      if (!longs.includes(a)) return false;
+      dry ||= a === '--dry-run';
+    } else {
+      if (![...a.slice(1)].every((ch) => shorts.includes(ch))) return false;
+      dry ||= a.includes('n');
+    }
+  }
+  return dry;
+};
+
+// The options of `git commit` read in order, each with its arity: the value of an option is never an option, and nothing after `--` is
+// one. -n, --no-verify and any abbreviation of it that git still accepts skip the hooks. An option not listed here is read as taking
+// no value, so an unknown abbreviation never hides a later -n.
+const COMMIT_VALUE = new Set(['--message', '--file', '--author', '--date', '--template', '--trailer', '--cleanup', '--reuse-message', '--reedit-message', '--fixup', '--squash', '--pathspec-from-file']);
+const commitSkipsHooks = (rest) => {
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i];
+    if (a === '--') return false;
+    if (a.startsWith('--')) {
+      if (a.length >= 5 && '--no-verify'.startsWith(a)) return true;
+      if (COMMIT_VALUE.has(a)) i++;
+    } else if (/^-[A-Za-z]/.test(a)) {
+      for (let k = 1; k < a.length; k++) {
+        if (a[k] === 'n') return true;
+        if ('mFCct'.includes(a[k])) { if (k === a.length - 1) i++; break; } // the rest of the cluster, or the next word, is its value
+      }
+    }
+  }
+  return false;
 };
 
 const CRLF_HEAD_BYTES = 64 * 1024;
@@ -123,8 +164,10 @@ function analyze(ctx) {
       else if (named && (isParam(a, 'path', 1) || isParam(a, 'literalpath', 1))) targets.push(...targetsAt(++i + 1));
       else if (named && (isParam(a, 'include', 1) || isParam(a, 'exclude', 1) || isParam(a, 'filter', 2))) { i++; globbed = true; }
     }
-    const outside = targets.map((t) => ({ t, p: resolve(t) })).filter(({ p }) => unsafe(p));
-    if (targets.length && !outside.length) return; // everything is inside the scratchpad
+    // A target written as a plain absolute path strictly inside the system temp folder is scratch too: no variable, glob or brace to expand.
+    const scratchPath = (t) => inTemp(plainAbsolute(t, { tool: c.shell === 'sh' ? 'Bash' : 'PowerShell' }));
+    const outside = targets.map((t) => ({ t, p: resolve(t) })).filter(({ t, p }) => unsafe(p) && !scratchPath(t));
+    if (targets.length && !outside.length) return; // everything is inside the scratchpad or the temp folder
     const subject = outside[0]?.p ?? undefined;
     if (recursive) return add('recursive-delete', 'deny', 'Recursive delete of a folder outside the scratchpad directory.', 'delete only inside the scratchpad directory, or move the folder to a backup instead of deleting it.', subject);
     if (!globbed && outside.length && outside.every(({ p }) => p && !GLOB.test(p) && !UNRESOLVED.test(p) && recoverable(start, p))) {
@@ -138,13 +181,13 @@ function analyze(ctx) {
     const letters = rest.filter((a) => /^-[A-Za-z]+$/.test(a)).join('');
     const long = (re) => rest.some((a) => re.test(a));
     if (!isMain && SUBAGENT_GIT.has(sub)) add('subagent-git', 'deny', `A subagent may not run git ${sub}.`, 'ask the orchestrator to run it; workers never commit, push or move history.');
-    if (long(/^--no-verify$/) || (sub === 'commit' && letters.includes('n'))) add('no-verify', 'deny', 'Git hooks must not be skipped.', 'run the command without --no-verify and fix what the hooks report.');
-    if (sub === 'push' && isMain) {
+    if (sub === 'commit' ? commitSkipsHooks(rest) : long(/^--no-verify$/)) add('no-verify', 'deny', 'Git hooks must not be skipped.', 'run the command without --no-verify and fix what the hooks report.');
+    if (sub === 'push' && isMain && !dryRun(rest, 'nfuvq', ['--dry-run', '--force', '--set-upstream', '--verbose', '--quiet'])) {
       if (letters.includes('f') || long(/^--force(?:-with-lease|-if-includes)?(?:=|$)/) || rest.some((a) => /^\+[^+]/.test(a))) add('force-push', 'deny', 'A force push rewrites the remote history.', 'do not force push; ask the owner and quote the owner words in the hatch reason.');
       else add('push', 'deny', 'A push needs the owner.', 'ask the owner; the hatch reason must quote the owner words.');
     }
     if (sub === 'reset' && isMain && long(/^--hard$/)) add('reset-hard', 'deny', 'git reset --hard throws away uncommitted work.', 'use git reset --soft or git stash, or move the work to a backup first.');
-    if (sub === 'clean' && (letters.includes('f') || long(/^--force$/))) add('git-clean', 'deny', 'git clean -f deletes untracked files for good.', 'run git clean -n to list them and delete named files one by one.');
+    if (sub === 'clean' && (letters.includes('f') || long(/^--force$/)) && !dryRun(rest, 'nfdxXq', ['--dry-run', '--force', '--quiet'])) add('git-clean', 'deny', 'git clean -f deletes untracked files for good.', 'run git clean -n to list them and delete named files one by one.');
     if (sub === 'branch' && (letters.includes('D') || ((letters.includes('d') || long(/^--delete$/)) && (letters.includes('f') || long(/^--force$/))))
       && rest.some((a) => PROTECTED_BRANCHES.has(a.replace(/^refs\/heads\//, '')))) add('protected-branch-delete', 'deny', 'Deleting a protected branch.', 'keep main, master, developer and develop; ask the owner.');
     if (sub === 'add') {
@@ -242,7 +285,34 @@ function analyze(ctx) {
     else if (c.shell === 'powershell' && /^[$([]/.test(c.argv[0]) && c.argv.some((w) => /\.(?:kill|terminate)\(/i.test(w))) why('through a Kill() call');
   };
 
-  for (const c of parsed.commands) {
+  // SQL that cat, echo or printf only writes is data, not a statement this call runs. Exempt: (i) the only output redirect is `>`, `>>`
+  // or `>|` to a plain file, the command feeds no pipe, and nothing else on the line can read the file back (no other word has a
+  // variable, glob or brace, and none holds the file's name); (ii) the only command of a `$( )` substitution of a `git commit` (the
+  // message). Every other consumer, pipe, device, descriptor or process substitution keeps the scan.
+  const cmds = parsed.commands;
+  const PLAIN_FILE = /^(?:[A-Za-z]:)?[A-Za-z0-9._\-/\\ ]+$/;
+  const BAD_FILE = /^\/\/|^\/(?:dev|proc)(?:\/|$)/i; // a UNC or device path, /dev, /proc
+  const DEVICE_NAME = /^(?:con|nul|prn|aux|com\d|lpt\d)(?:\..*)?$/i;
+  const EXPANDS = /[$%`*?[{]/;
+  const sqlData = (c, k) => {
+    if (!['cat', 'echo', 'printf'].includes(c.name) || c.shell !== 'sh' || c.op === '|') return false;
+    const out = c.redirects.filter((r) => r.op.includes('>'));
+    if (out.length > 1) return false;
+    if (out.length === 1) {
+      const file = out[0].target.replace(/\\/g, '/');
+      const base = file.split('/').pop().toLowerCase();
+      if (!['>', '>>', '>|'].includes(out[0].op) || !PLAIN_FILE.test(file) || BAD_FILE.test(file) || DEVICE_NAME.test(base) || /^\.*$/.test(base.trim())) return false;
+      return cmds.every((o, j) => j === k || ![...o.argv, ...o.redirects.map((r) => r.target), ...Object.entries(o.env).flat()].some((w) => EXPANDS.test(w) || w.replace(/\\/g, '/').toLowerCase().includes(base)));
+    }
+    let p = k - 1;
+    while (p >= 0 && cmds[p].depth >= c.depth) p--;
+    if (c.via !== 'subst' || p < 0 || cmds[p].depth !== c.depth - 1 || cmds[p].name !== 'git' || gitArgs(cmds[p].argv).sub !== 'commit') return false;
+    let e = p + 1;
+    while (e < cmds.length && cmds[e].depth > cmds[p].depth) e++;
+    return e === p + 2; // the substitution holds this command and nothing else
+  };
+
+  for (const [k, c] of cmds.entries()) {
     blind = c.sub && nestedCd;
     if (CHDIR.has(c.name)) {
       const dir = c.argv.slice(1).find((a) => !/^\/d$/i.test(a));
@@ -254,7 +324,7 @@ function analyze(ctx) {
     else if (c.name === 'git') git(c);
     else if (c.name === 'sed') sed(c);
     else kill(c);
-    if (c.name !== 'git') {
+    if (c.name !== 'git' && !sqlData(c, k)) {
       const stmt = [...c.argv.slice(1), ...c.heredocs].flatMap((text) => [...hollow(text).matchAll(SQL)]);
       if (stmt.some((m) => !/\bwhere\b/i.test(m[0].replace(/--[^\n]*/g, ' ')))) add('sql-no-where', 'deny', 'DELETE or UPDATE without a WHERE clause.', 'add a WHERE clause that names the rows, or run it on a copy first.');
     }

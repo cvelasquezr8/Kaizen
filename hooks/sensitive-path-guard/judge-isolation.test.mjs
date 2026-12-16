@@ -9,6 +9,8 @@ import { fileURLToPath } from 'node:url';
 const guard = fileURLToPath(new URL('./sensitive-path-guard.mjs', import.meta.url));
 const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-judge-isolation-')));
 after(() => fs.rmSync(root, { recursive: true, force: true }));
+const SYS = path.join(root, 'systemp'); // the system temp folder as the guard sees it: the folders under root stay outside it
+fs.mkdirSync(SYS);
 
 const fwd = (p) => p.replace(/\\/g, '/');
 const BACK = (p) => p.replace(/\//g, '\\');
@@ -34,7 +36,7 @@ const send = (tool, tool_input, { agent, id = 'a1', mode = 'enforce', config, en
   const cfg = config ?? (mode === 'enforce' ? { guards: { 'sensitive-path-guard': { mode: 'enforce' } } } : null);
   if (cfg) fs.writeFileSync(path.join(home, 'guards.json'), JSON.stringify(cfg));
   const input = { hook_event_name: 'PreToolUse', session_id: session ?? `s${++n}`, cwd, tool_name: tool, tool_input, ...(agent === undefined ? {} : { agent_id: id, ...(agent ? { agent_type: agent } : {}) }) };
-  const p = spawn(process.execPath, [guard], { env: { ...process.env, KAIZEN_GUARD_HOME: home, KAIZEN_JUDGE_HOME: JHOME, ...env } });
+  const p = spawn(process.execPath, [guard], { env: { ...process.env, KAIZEN_GUARD_HOME: home, KAIZEN_JUDGE_HOME: JHOME, KAIZEN_GUARD_TEMP_ROOT: SYS, ...env } });
   let stdout = '';
   let stderr = '';
   p.stdout.on('data', (d) => { stdout += d; });

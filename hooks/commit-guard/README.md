@@ -7,7 +7,7 @@ Each rule name is also the name a hatch uses (`# kaizen-allow <rule>: <reason>` 
 | Rule | Denies |
 | --- | --- |
 | `commit-format` | a first line that is not `type(scope)!: subject` with type `feat fix docs style refactor perf test build ci chore revert` |
-| `ai-attribution` | `Co-Authored-By`, "Generated with / by", an AI attribution line (created, written or assisted by an AI tool), the robot emoji, the vendor no-reply address |
+| `ai-attribution` | `Co-Authored-By`, "Generated with / by" (not mid-line before a known build tool such as `protoc` or `tsc`; a line that starts with it, or any other name such as Claude, is flagged), an AI attribution line (created, written or assisted by an AI tool), the robot emoji, the vendor no-reply address |
 | `internal-id` | in the message: `NNN - Name` (an item folder name: three digits, a dash, a capital letter), `B5-T1` style ids, a private workspace path, a handshake folder name |
 | `workflow-phrase` | "hub decision", "as agreed" |
 | `private-term` | any term of `private-terms.txt` (one per line, `#` comments, case-insensitive, substring) |
@@ -29,6 +29,8 @@ Each rule name is also the name a hatch uses (`# kaizen-allow <rule>: <reason>` 
 
 ## Behavior notes
 - Any git failure (git missing, a timeout, not a repository, a bad folder; a `cd` or `-C` folder that does not exist yet is the `missing-folder` ask instead) and an unreadable `approved-work.json` are infrastructure failures: reason on stderr, exit 1. Register the guard with `onFailure: "block"` so that blocks the commit.
+- The findings of `protected-branch`, `unapproved-work`, `internal-id` and `diff-internal-id` carry the repository top folder as their allowlist `subject` (never logged), so an allowlist entry can match one repository; no other rule has a subject. When two commits of one command raise the same rule, the subject is kept only if both name the same repository.
+- The `subject` is set only when the commit runs in the main thread and its folder is certain (`certainCommitDir` in `hooks/lib/scratch.mjs`): the line starts with a `cd` to a plain absolute folder that exists, nothing before the commit moves the folder or changes the shell state, `git` has no `-c`, `--git-dir` or `--work-tree`, and the text holds no `GIT_` variable (`-C` is followed when its folder exists). Otherwise, and always in a subagent, there is no subject, so no allowlist entry can match; the hook input `cwd` is never used.
 - Subagents are not asked for approval here (`danger-guard` denies their commits); their messages and added lines are still checked.
 - Deliberate limits: a message built by a script or a PowerShell here-string is unreadable (`ask`); a bare `S3` or `L2` (an AWS service, a cache level) is not an id for this guard; `git commit` run through an alias is not seen.
 
