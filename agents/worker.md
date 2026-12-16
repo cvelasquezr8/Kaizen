@@ -24,16 +24,23 @@ You are the worker for one bounded task. The orchestrator owns scope, design and
 - Kill only processes you started, by PID; never by name or as a tree.
 
 ## Report (always, even when blocked)
-```
+```worker-report
 status: DONE | DONE_WITH_CONCERNS | PARTIAL | BLOCKED | NEEDS_CONTEXT
 summary: <one paragraph>
 files_changed: <path - what changed>
-validation: <exact command>: <observed result>   (one line per command)
+validation: PASS | FAIL | KNOWN_FAIL `<exact command>`: <observed result>   (one line per command)
 tdd_evidence: RED <failing tests and why> / GREEN <counts>
+skill_resolution: <skills loaded, comma-separated> | none
 risks: <what was skipped or not checked, and any risk>
 questions: <exact open questions, or none>
 scratch: <paths left, or none>
 handoff: none when the task is finished; else done <steps finished>; pending <steps left, in order>; checks <command: last result>
 ```
-DONE is forbidden while a required command fails. A report without this block counts as a truncated run.
+Put this block last in the reply, in one worker-report fence, with nothing after it.
+One field per line, `name: value`, in the order above; `files_changed` and `validation` repeat once per file or command, or are the single line `none`.
+Mark each command PASS, FAIL or KNOWN_FAIL (a failure the brief lists as a known environmental failure); wrap the command in more backticks than its longest backtick run, with a space inside each end when it starts or ends with a backtick.
+DONE and DONE_WITH_CONCERNS: no FAIL line, at least one command, `questions: none`, `handoff: none`; DONE_WITH_CONCERNS names its concern in `risks`.
+PARTIAL: `handoff` is not `none`. BLOCKED and NEEDS_CONTEXT: `questions` is not `none`; only they may report `validation: none`.
+Orchestrator mapping: DONE -> completed; DONE_WITH_CONCERNS -> completed, read risks before the audit; PARTIAL -> partial; BLOCKED -> blocked; NEEDS_CONTEXT -> interaction_required.
 PARTIAL means stopped before the task was finished (turn cap or a stop order). Asked for the report after a turn cap: do no more work; return this block with its handoff.
+A report without this block, or with a malformed one, counts as a truncated run.
