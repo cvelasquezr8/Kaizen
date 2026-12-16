@@ -49,7 +49,7 @@ test('(a) the repo passes: AUDITOR PROMPTS OK and exit 0', () => {
 
 test('the table has the expected size and every pair is unique', () => {
   assert.equal(new Set(RULES.map((r) => `${r.file} | ${r.rule}`)).size, RULES.length);
-  assert.equal(RULES.length, 3 * 25 + 12 + 2 + 9 + 5 + 2);
+  assert.equal(RULES.length, 3 * 25 + 12 + 2 + 9 + 5 + 3);
 });
 
 // (b) removing the lines one rule matches breaks that rule and no other.
@@ -169,6 +169,7 @@ mutations.push(
   { name: 'judges: Codex brief names the fallback prompt', file: 'method/judges.md', rule: 'codex-brief', fn: (t) => t.replace(`Brief: ${BT}skills/requesting-code-review/code-reviewer.md${BT} filled`, `Brief: ${BT}tools/codex-audit/auditor-prompt.md${BT} filled`) },
   { name: 'judges: staged-refuted narrowed to REFUTED', file: 'method/judges.md', rule: 'staged-recheck', fn: (t) => t.replace('REFUTED or UNPROVEN, the auditor runs them', 'REFUTED, the auditor runs them') },
   { name: 'requesting-code-review: staged-refuted narrowed to REFUTED', file: 'skills/requesting-code-review/SKILL.md', rule: 'staged-refuted', fn: (t) => t.replace('REFUTED or UNPROVEN runs', 'REFUTED runs') },
+  { name: 'executing-plans: staged recheck widening cut', file: 'skills/executing-plans/SKILL.md', rule: 'staged-recheck', fn: (t) => t.replace('or on the same packet when its stopping finding is REFUTED or UNPROVEN', 'or never') },
   { name: 'judges: staged recheck widening cut', file: 'method/judges.md', rule: 'staged-recheck', fn: (t) => t.replace(': its recheck also runs them over the whole diff', '') },
   { name: 'requesting-code-review: staged recheck widening cut', file: 'skills/requesting-code-review/SKILL.md', rule: 'staged-recheck', fn: (t) => t.replace(' over the whole diff', '') },
 );

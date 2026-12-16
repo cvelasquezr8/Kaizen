@@ -85,6 +85,7 @@ const BY_FILE = {
   'skills/executing-plans/SKILL.md': [
     ['verifier-brief', sub(CLAUSE)],
     ['risk-panel', sub('Add the risk panel when it applies (`requesting-code-review`, step 2).')],
+    ['staged-recheck', sub('an audit that stopped at a failed spec or policy rule also runs its skipped quality lenses there, or on the same packet when its stopping finding is REFUTED or UNPROVEN.')],
   ],
 };
 
