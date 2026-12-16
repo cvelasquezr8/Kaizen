@@ -18,10 +18,11 @@ Reports research in chat only. Research inbox writes happen inside an approved C
 
 ## Change
 Does: one understood change, any number of files. Short plan in chat first: one validator command and one `Expected:` line. Explore in proportion, observe RED when a runnable test exists, then GREEN, then the focused test and the suite once each. A worker writes the code and tests; the orchestrator plans and owns git.
-Writes: the code, tests and docs of that change; one line in memory.
+Writes: the code, tests and docs of that change; one line in memory; the closing record.
 Does not write: a feature document, a task table, discovery docs, a business brief.
 Sets the risk flag in the short plan (`method/discovery.md`, Risk flag); a high change names its risk, the pre-mortem answer and how to roll it back.
 Closes with Done means (see CORE.md). After the owner approves the plan and both auditors pass, the orchestrator makes a local work-unit commit on the feature branch (`method/safety.md`).
+Closing record (instead of a task table): the final reply ends with one `kaizen-close` fence of `name: value` lines: `validator`, `expected`, `result` (PASS or FAIL, then the output), `auditors`, `findings` (`N reported, M unique, K confirmed`), `commit` (sha or `none`), `memory`. The task-close-check hook reports a Change whose last commit has no record after it (Log mode until `KAIZEN_COMPLIANCE=enforce`). (not yet practiced)
 
 ## Item
 Does: discovery gate, then specs in the owner's exact words, then a task table with an audit table, then task-by-task execution. Each task closes with Done means.

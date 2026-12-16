@@ -49,11 +49,12 @@ Pick one lane per request. Name it in one line before acting (`Kaizen: Answer`, 
 
 ## Done means
 - Every Change and Item closes with all of this. The task's validator ran and passed, and its output is recorded.
-- Two auditors reported: an independent validator, and a second model in read-only critical mode (falls back to a second account when the first is out of quota; otherwise another model that did not write the work).
+- Two auditors reported: an independent validator, and a second model in read-only critical mode (falls back to a second account when the first is out of quota; otherwise another model that did not write the work). No task is exempt from them.
+- Each audit report ends with a gate block (`kaizen-gate` fence: status, blocking, blockers, the candidate commit or diff digest it judged, suggested next; `tools/compliance/README.md`). (not yet practiced)
 - If an auditor or the finding verifier is unavailable or fails, the task stays "pending validation", never approved.
 - Findings are merged and deduplicated. Serious ones go in one batch to a skeptical finding verifier; only CONFIRMED ones reopen the task. REFUTED findings are listed with their reason. UNPROVEN findings do not block; they go to the log as follow-ups. Log "N reported, M unique, K confirmed".
 - One correction batch, then one recheck limited to those findings. If the recheck still fails on the same finding, one more correction is allowed. If it still fails after that, the task stays `partial` with the open finding named.
-- The memory save is done and the task table is updated and shown to the owner.
+- The memory save is done. In an Item the task table is updated and shown to the owner; a Change has no task table and shows its closing record instead (`method/lanes.md`, Change).
 
 ## Safety
 - Confirm destructive, irreversible or outward actions first. Prefer the least destructive option (move to a backup instead of deleting).
