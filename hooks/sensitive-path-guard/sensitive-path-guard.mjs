@@ -29,11 +29,15 @@ const NAMES = ['sensitive-file', 'sensitive-folder', 'secret-token', 'search-too
 const globRe = (g) => {
   let re = '';
   let depth = 0;
+  // Only a { with a later } opens a group; an unpaired { or } is a literal (grep and awk text reach this function).
+  const paired = new Set();
+  const opens = [];
+  for (let i = 0; i < g.length; i++) { if (g[i] === '{') opens.push(i); else if (g[i] === '}' && opens.length) { paired.add(opens.pop()); paired.add(i); } }
   for (let i = 0; i < g.length; i++) {
     const c = g[i];
     if (g.startsWith('**/', i)) { re += '(?:.*/)?'; i += 2; } else if (g.startsWith('**', i)) { re += '.*'; i++; } else if (c === '*') re += '[^/]*';
     else if (c === '?') re += '[^/]';
-    else if (c === '{') { re += '(?:'; depth++; } else if (c === '}' && depth) { re += ')'; depth--; } else if (c === ',' && depth) re += '|';
+    else if (c === '{' && paired.has(i)) { re += '(?:'; depth++; } else if (c === '}' && paired.has(i)) { re += ')'; depth--; } else if (c === ',' && depth) re += '|';
     else re += c.replace(/[.+^$()|\\[\]{}]/g, '\\$&');
   }
   return new RegExp(`^${re}$`);
@@ -48,7 +52,7 @@ const searched = (rel, globs) => {
 
 // Every file under root that a recursive search would read and that path-policy marks sensitive. No cache: it runs on
 // every search. { hits: [relative paths], tooMany }.
-function sensitiveInside(root, globs, skipDirs = []) {
+function sensitiveInside(root, globs, skipDirs = [], deadline = Infinity) {
   const hits = [];
   const skip = skipDirs.map(globRe);
   let seen = 0;
@@ -58,6 +62,7 @@ function sensitiveInside(root, globs, skipDirs = []) {
     try { entries = fs.readdirSync(rel ? `${root}/${rel}` : root, { withFileTypes: true }); } catch { continue; } // unreadable: nothing to search either
     for (const e of entries) {
       if (++seen > MAX_ENTRIES) return { hits, tooMany: true };
+      if (seen % 256 === 0 && Date.now() > deadline) return { hits, tooMany: true }; // out of time budget: the same answer as too many entries
       const r = rel ? `${rel}/${e.name}` : e.name;
       if (e.isDirectory()) { if (!SKIP_DIRS.has(e.name) && !skip.some((re) => re.test(e.name))) stack.push(r); } else if (sensitiveKind(`${root}/${r}`, { real: false }) && searched(r, globs)) hits.push(r);
     }
@@ -101,7 +106,7 @@ function analyze(ctx) {
   // Directory search: `root` is where the search starts; globs and skipDirs are the call's own exclusions.
   const folder = (root, globs, skipDirs, ignoreAware) => {
     if (!isDir(root)) return;
-    const walk = sensitiveInside(root, globs, skipDirs);
+    const walk = sensitiveInside(root, globs, skipDirs, ctx.deadline ?? Infinity);
     const hits = ignoreAware && walk.hits.length ? notIgnored(root, walk.hits) : walk.hits;
     if (hits.length) add('sensitive-folder', 'deny', 'The search would read a sensitive file inside the folder.', `search a narrower path or add a glob that skips it (for example "!${hits[0]}").`, { subject: `${root}/${hits[0]}` });
     else if (walk.tooMany) add('search-too-large', 'ask', `The folder holds more than ${MAX_ENTRIES} entries: the guard cannot check it.`, 'search a narrower path.');

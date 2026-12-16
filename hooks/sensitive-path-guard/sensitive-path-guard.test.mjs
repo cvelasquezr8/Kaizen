@@ -134,6 +134,31 @@ test('no cache: a clean folder is searched, then gets an unignored .env, then is
   assert.equal(problem(await send('Grep', { pattern: 'x', path: `${W}/fresh` }), 'deny', 'sensitive-folder'), '');
 });
 
+// An unbalanced brace in a glob is a literal character: it must never crash the hook (a crash blocks the call).
+test('an unbalanced { or } in a glob or grep argument is a literal: a verdict, exit 0, nothing on stderr', async () => {
+  const calls = [
+    ['Grep', { pattern: 'x', path: `${W}/clean`, glob: '{16' }],
+    ['Grep', { pattern: 'x', path: `${W}/clean`, glob: 'x{print $1' }],
+    ['Grep', { pattern: 'x', path: `${W}/clean`, glob: 'a}b' }],
+    ['Bash', { command: `grep -r x ${W}/clean --include={16` }],
+    ['Bash', { command: `grep -r x ${W}/clean --include='x{print $1'` }],
+    ['Bash', { command: `grep -r x ${W}/clean --exclude-dir={16` }],
+    ['Bash', { command: 'cat notes{*' }],
+  ];
+  for (const [tool, input] of calls) {
+    const r = await send(tool, input);
+    assert.equal(r.stderr, '', JSON.stringify(input));
+    assert.equal(silent(r), '', JSON.stringify(input));
+  }
+  // the brace is a literal, not a group: it hides nothing from the walk
+  assert.equal(problem(await send('Grep', { pattern: 'x', path: `${W}/cred`, glob: '*.json,{16' }), 'deny', 'sensitive-folder'), '');
+});
+
+test('a balanced {a,b} glob still alternates', async () => {
+  assert.equal(problem(await send('Grep', { pattern: 'x', path: `${W}/cred`, glob: '*.{txt,json}' }), 'deny', 'sensitive-folder'), '');
+  assert.equal(silent(await send('Grep', { pattern: 'x', path: `${W}/cred`, glob: '*.{txt,md}' })), '');
+});
+
 test('folders with more than 20000 entries are ask', { timeout: 120000 }, async () => {
   const big = `${W}/big`;
   fs.mkdirSync(big);
