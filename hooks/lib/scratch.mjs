@@ -21,6 +21,10 @@ const UNC_PATH = /^[\\/]{2}[^\\/]/;
 // Commands that change the folder or the shell state, so what follows them cannot be read from the text.
 const STATEFUL = new Set(['cd', 'chdir', 'pushd', 'popd', '.', 'source', 'eval', 'trap', 'alias', 'unalias', 'enable', 'builtin', 'command', 'exec', 'set', 'shopt',
   'export', 'declare', 'typeset', 'local', 'readonly', 'unset', 'hash', 'for', 'case', 'select', 'function']);
+// A word a shell reads differently from how it is written (an escape, a quote, an expansion).
+const ODD = /[\\"'`$]/;
+// An assignment whose name is spelled with such a character (G\IT_DIR=x): the parser drops an assignment-only command, so only the text shows it.
+const ODD_ASSIGN = /(?:^|[\s;&|(])[\w\\"'`$]*[\\"'`$][\w\\"'`$]*=/;
 // git options that may come before the subcommand and leave the repository and its configuration alone
 const GIT_GLOBAL = new Set(['--no-pager', '--paginate', '-P', '--no-optional-locks']);
 
@@ -50,11 +54,14 @@ const isDir = (p) => { try { return fs.statSync(p).isDirectory(); } catch { retu
 
 // The folder of git command k, only for Bash and only when nothing in the text can move it: the line starts with `cd <plain absolute
 // folder that exists>` run in the main shell, nothing before command k changes the folder or the shell state, command k is a plain
-// command of the main shell, and git is given no option that redirects the repository.
+// command of the main shell, git is given no option that redirects the repository, no command up to git has an environment prefix or a
+// redirect (a failed redirect stops the command, so a `cd` may not run), and no word before git is spelled with an escape, quote or expansion.
 export function certainCommitDir(parsed, k, raw, tool) {
   const cmds = parsed?.commands ?? [];
   const git = cmds[k];
-  if (tool !== 'Bash' || parsed.unknown || typeof raw !== 'string' || /GIT_/.test(raw) || git?.name !== 'git') return null;
+  if (tool !== 'Bash' || parsed.unknown || typeof raw !== 'string' || /GIT_/.test(raw) || ODD_ASSIGN.test(raw) || git?.name !== 'git') return null;
+  if (cmds.slice(0, k + 1).some((c) => Object.keys(c.env).length) || cmds.slice(0, k).some((c) => c.redirects.length)) return null;
+  if (cmds.slice(1, k).some((c) => c.argv.some((w) => ODD.test(w)))) return null;
   const first = cmds[0];
   const target = first.argv[0] === 'cd' && first.argv.length === 2 ? plainAbsolute(first.argv[1], { tool }) : null;
   if (!target || !isDir(target)) return null;

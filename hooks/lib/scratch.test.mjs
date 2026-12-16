@@ -214,3 +214,31 @@ test('[certain-dir] no git command at all is not certain', () => {
   const raw = `cd ${D} && ls`;
   assert.equal(certainCommitDir(parse(raw), -1, raw, 'Bash'), null);
 });
+
+// ---- audit fixes: nothing the text hides may move the folder or the repository ----
+for (const [name, command] of [
+  ['an env wrapper that spells GIT_DIR with a backslash', 'cd <D> && env G\\IT_DIR=<O>/.git git commit -m x'],
+  ['a prefix that spells GIT_DIR with empty quotes', 'cd <D> && G""IT_DIR=<O>/.git git commit -m x'],
+  ['a prefix that spells GIT_DIR in quotes', 'cd <D> && "GIT_DIR"=<O>/.git git commit -m x'],
+  ['an assignment line that spells GIT_DIR with a backslash', 'cd <D>; G\\IT_DIR=<O>/.git; git commit -m x'],
+  ['a prefix of any other variable', 'cd <D> && FOO=1 git commit -m x'],
+  ['a command between the cd and git that holds a variable', 'cd <D> && echo $X && git commit -m x'],
+  ['a command between the cd and git that holds a backtick', 'cd <D> && echo `x` && git commit -m x'],
+  ['a command between the cd and git that holds an escaped word', 'cd <D> && echo a\\\\b && git commit -m x'],
+  ['a cd whose input redirect can fail', 'cd <D> < <M>/input; git commit -m x'],
+  ['a cd whose output redirect can fail', 'cd <D> > <M>/out/x; git commit -m x'],
+  ['a command between the cd and git with a redirect', 'cd <D> && echo x > <M>/out/x && git commit -m x'],
+]) {
+  test(`[audit-fix] ${name} is not certain`, () => {
+    assert.equal(certain(command), null);
+  });
+}
+for (const [name, command] of [
+  ['a plain cd then commit', 'cd <D> && git commit -m x'],
+  ['a read-only command between the cd and git', 'cd <D> && ls -la && echo "a b" && git commit -m x'],
+  ['a commit message that holds quotes and an equals sign', 'cd <D> && git commit -m "fix: it\'s a=b"'],
+]) {
+  test(`[audit-fix] ${name} is certain`, () => {
+    assert.equal(certain(command), norm(D));
+  });
+}

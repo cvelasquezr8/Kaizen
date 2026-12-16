@@ -892,3 +892,78 @@ test('[owner-boundary] staging an environment file is still a git-add-sensitive 
   assert.deepEqual([r.status, r.stdout], [0, '']);
   assert.deepEqual(r.log.filter((l) => l.rule === 'git-add-sensitive').map((l) => l.verdict), ['would-deny']);
 });
+
+// ---- audit fixes: every exemption fails closed when the text cannot prove it ----
+// A temp delete is exempt only when every earlier command of the line is read-only, so a link or move made earlier cannot send it out.
+for (const [name, command, opts] of [
+  ['a symlink made earlier in the line', 'ln -s <R>/data <SYS>/l && rm -rf <SYS>/l/x'],
+  ['a junction made earlier by PowerShell', "New-Item -ItemType Junction -Path '<SYS>/j2' -Target '<R>/data'; Remove-Item -Recurse '<SYS>/j2/victim'", { tool: 'PowerShell' }],
+  ['a junction made earlier by mklink', 'mklink /J <SYS>/j3 <R>/data & rd /s /q <SYS>/j3/victim'],
+  ['a folder moved into the temp folder earlier in the line', 'mv <R>/data <SYS>/x && rm -rf <SYS>/x'],
+  ['a command it cannot classify before the delete', 'node build.mjs && rm -rf <SYS>/x'],
+  ['a link made inside bash -c before the delete', "bash -c 'ln -s <R>/data <SYS>/l; rm -rf <SYS>/l/x'"],
+  ['a git command that is not read-only before the delete', 'git checkout x && rm -rf <SYS>/x'],
+  ['a delete in a loop, where a later pass may follow a link', 'for i in 1 2; do rm -rf <SYS>/x; ln -s <R>/data <SYS>/x; done'],
+]) {
+  test(`[audit-fix] temp delete still blocked: ${name}`, async () => stops(command, 'recursive-delete', opts));
+}
+
+for (const [name, command, opts] of [
+  ['a delete alone', 'rm -rf <SYS>/x'],
+  ['a delete after cd', 'cd <SYS> && rm -rf <SYS>/x'],
+  ['a delete after a read-only listing', 'ls <SYS> && rm -rf <SYS>/x'],
+  ['a delete after echo and a git status', 'echo start; git status && rm -rf <SYS>/x'],
+  ['a delete after a test', 'test -d <SYS>/x && rm -rf <SYS>/x'],
+  ['a second delete after a first one inside the temp folder', 'rm -rf <SYS>/a && rm -rf <SYS>/b'],
+  ['a link made after the delete', 'rm -rf <SYS>/x && ln -s <R>/data <SYS>/l'],
+  ['a delete inside bash -c after a listing', "bash -c 'ls; rm -rf <SYS>/x'"],
+  ['PowerShell after a read-only listing', 'Get-ChildItem <SYS>; Remove-Item -Recurse <SYS>/x', { tool: 'PowerShell' }],
+]) {
+  test(`[audit-fix] temp delete still allowed: ${name}`, async () => passes(command, opts));
+}
+
+// A dry run is a dry run only when every option word before `--` is a literal: an expansion may add --no-dry-run.
+for (const [name, command, rule] of [
+  ['a clean option from a substitution', 'git clean -nfd $(printf %s --no-dry-run)', 'git-clean'],
+  ['a clean option from a backtick substitution', 'git clean -nfd `printf %s --no-dry-run`', 'git-clean'],
+  ['a clean option from a variable', 'git clean -nfd $OPT', 'git-clean'],
+  ['a push option from a substitution', 'git push -n -f $(printf %s --no-dry-run) origin main', 'force-push'],
+]) {
+  test(`[audit-fix] dry run still blocked: ${name}`, async () => stops(command, rule));
+}
+for (const [name, command] of [
+  ['git clean -n -d', 'git clean -n -d'],
+  ['git clean -nfd with a literal path', 'git clean -nfd build'],
+  ['git push --dry-run origin main', 'git push --dry-run origin main'],
+  ['git push -n -f origin main', 'git push -n -f origin main'],
+]) {
+  test(`[audit-fix] dry run still allowed: ${name}`, async () => passes(command));
+}
+
+// An abbreviated value option takes the next word as its value, even `--`; an option that cannot be resolved may do the same.
+for (const [name, command] of [
+  ['--mess taking -- as its message', 'git commit --allow-empty --mess -- -n'],
+  ['--mes taking -- as its message', 'git commit --mes -- --no-verify'],
+  ['an unknown abbreviation before --', 'git commit --allow-emp -- -n'],
+  ['an ambiguous abbreviation before --', 'git commit --t -- -n'],
+  ['-n after the message', 'git commit -m x -n'],
+]) {
+  test(`[audit-fix] no-verify still blocked: ${name}`, async () => stops(command, 'no-verify'));
+}
+for (const [name, command] of [
+  ['a path after --', 'git commit -m x -- file'],
+  ['-n after -- with known flags', 'git commit --allow-empty --amend -m x -- -n'],
+  ['an exact value option before --', 'git commit --message x -- -n'],
+]) {
+  test(`[audit-fix] no-verify still allowed: ${name}`, async () => passes(command));
+}
+
+// Only a redirect that carries stdout makes the statement file data, and nothing inside a group does.
+for (const [name, command] of [
+  ['a stderr redirect inside a group feeding psql', '(printf "DELETE FROM users;" 2> errors.log) | psql'],
+  ['a stderr redirect to a file', 'printf "DELETE FROM users;" 2> m.sql'],
+  ['a heredoc written to a file inside a group', `(cat > m.sql <<'SQL'${SQL_BODY}\n)`],
+]) {
+  test(`[audit-fix] sql data still blocked: ${name}`, async () => stops(command, 'sql-no-where'));
+}
+test('[audit-fix] sql data still allowed: a statement written to a file by the main shell', async () => passes('printf "DELETE FROM users;" > m.sql'));

@@ -49,6 +49,9 @@ function inLoadedFolder(p) {
 // An unreadable command line is asked about only when its words or text show an install: the claude program, a skills package
 // action, or a copy or clone next to a skills or agents folder. Backslashes read as `/` and quotes are dropped, so every spelling
 // is one; the parsed words and the raw text are both read, since the parser may have split a quoted word or kept it whole.
+// A line with an expansion ($var, a backtick, %VAR%) is never read this way: a variable can hold the skills folder or the package name,
+// so any mention of claude, plugin, skills or agents asks.
+const EXPANSION = /[$`]|%[^%\s]+%/;
 const CLAUDE_BIN = /^claude(?:\.exe|\.cmd)?$/i;
 const bare = (w) => w.replace(/\\/g, '/').replace(/["']/g, '');
 function installShape(command, parsed) {
@@ -234,7 +237,7 @@ function analyze(ctx) {
     else if (skillsCli(c)) direct('npx skills');
     else if (COPIERS.has(c.name) && loadedDest(destination(c))) direct(c.name);
   }
-  if (parsed.unknown && installShape(command, parsed)) add('skill-install-direct', 'The command runs another command line this gate cannot read, and its words look like a plugin, skills or agents install.', `run the plain command without the wrapper, or ask the owner; skills and agents come in through the quarantine flow: git clone the source into ${fwd(guardHome())}/quarantine/<name>, scan it (${SCAN} scan <folder>), record a validator review and the inventory decision, then run ${PROMOTE} <folder> <target folder>.`, 'ask');
+  if (parsed.unknown && (EXPANSION.test(command) ? /claude|plugin|skills|agents/i.test(command) : installShape(command, parsed))) add('skill-install-direct', 'The command runs another command line this gate cannot read, and its words look like a plugin, skills or agents install.', `run the plain command without the wrapper, or ask the owner; skills and agents come in through the quarantine flow: git clone the source into ${fwd(guardHome())}/quarantine/<name>, scan it (${SCAN} scan <folder>), record a validator review and the inventory decision, then run ${PROMOTE} <folder> <target folder>.`, 'ask');
   return found;
 }
 

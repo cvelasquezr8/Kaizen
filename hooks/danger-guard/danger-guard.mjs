@@ -19,6 +19,7 @@ const SWITCH_STYLE = new Set(['rmdir', 'rd', 'del', 'erase']); // `/s /q` switch
 const CHDIR = new Set(['cd', 'chdir', 'pushd', 'popd', 'set-location', 'sl', 'push-location']);
 const UNRESOLVED = /[$%`]/; // a variable left in a path: the target is unknown
 const GLOB = /[*?[]/;
+const EXPANDS = /[$%`*?[{]/; // a word the shell may expand or split: its final text is not the text written
 const SQL = /\b(?:delete\s+from\s+[^\s;]+|update\s+[^\s;]+\s+set\b)[^;]*/gi;
 // shortcut: quotes are SQL-standard ('' and "" doubled), no backslash escapes; an unterminated quote or comment is left as is.
 const QUOTED_OR_COMMENT = /'(?:[^']|'')*'|"(?:[^"]|"")*"|\/\*[\s\S]*?\*\//g;
@@ -42,11 +43,13 @@ const pieces = (c, k) => {
 
 // A dry run only when every option before `--` is one of `shorts` (letters, alone or clustered) or `longs`, all read without a value,
 // and -n or --dry-run is among them. git also takes abbreviated long options and options with a value (-e, -o, --repo), so any other
-// option could cancel the dry run or swallow the -n as its value: it is not a dry run.
+// option could cancel the dry run or swallow the -n as its value: it is not a dry run. A word that may expand ($( ), a variable, a glob)
+// could become --no-dry-run, so one before `--` is not a dry run either.
 const dryRun = (rest, shorts, longs) => {
   let dry = false;
   for (const a of rest) {
     if (a === '--') break;
+    if (EXPANDS.test(a)) return false;
     if (!/^-./.test(a)) continue;
     if (a.startsWith('--')) {
       if (!longs.includes(a)) return false;
@@ -60,16 +63,21 @@ const dryRun = (rest, shorts, longs) => {
 };
 
 // The options of `git commit` read in order, each with its arity: the value of an option is never an option, and nothing after `--` is
-// one. -n, --no-verify and any abbreviation of it that git still accepts skip the hooks. An option not listed here is read as taking
-// no value, so an unknown abbreviation never hides a later -n.
+// one. -n, --no-verify and any abbreviation of it that git still accepts skip the hooks. A long option that is a unique prefix of a value
+// option (--mess) takes the next word as its value, even a `--`. A long option that is neither a known option nor such a prefix may be
+// one that takes a value, so a `--` after it is not trusted to end the options and the rest is still scanned.
 const COMMIT_VALUE = new Set(['--message', '--file', '--author', '--date', '--template', '--trailer', '--cleanup', '--reuse-message', '--reedit-message', '--fixup', '--squash', '--pathspec-from-file']);
+const COMMIT_FLAG = new Set(['--all', '--amend', '--no-edit', '--edit', '--allow-empty', '--allow-empty-message', '--signoff', '--no-signoff', '--only', '--include', '--interactive', '--patch', '--verbose', '--quiet', '--dry-run', '--short', '--branch', '--porcelain', '--long', '--null', '--status', '--no-status', '--reset-author', '--verify', '--no-post-rewrite', '--gpg-sign', '--no-gpg-sign', '--untracked-files']);
 const commitSkipsHooks = (rest) => {
+  let unsure = false;
   for (let i = 0; i < rest.length; i++) {
     const a = rest[i];
-    if (a === '--') return false;
+    if (a === '--') { if (!unsure) return false; continue; }
     if (a.startsWith('--')) {
       if (a.length >= 5 && '--no-verify'.startsWith(a)) return true;
-      if (COMMIT_VALUE.has(a)) i++;
+      if (a.includes('=') || COMMIT_FLAG.has(a)) continue; // the value is attached, or there is none
+      if (COMMIT_VALUE.has(a) || [...COMMIT_VALUE].filter((o) => o.startsWith(a)).length === 1) i++;
+      else unsure = true;
     } else if (/^-[A-Za-z]/.test(a)) {
       for (let k = 1; k < a.length; k++) {
         if (a[k] === 'n') return true;
@@ -144,7 +152,7 @@ function analyze(ctx) {
   const resolve = (p) => ((!known || blind) && !/^(?:[A-Za-z]:|[\\/~$%])/.test(p) ? null : normalizePath(p, { cwd }));
   const unsafe = (p) => p === null || UNRESOLVED.test(p) || !scratch || !isInside(p, scratch);
 
-  const deletion = (c) => {
+  const deletion = (c, temp) => {
     const ps = c.shell === 'powershell';
     const named = ps || c.name === 'remove-item' || c.name === 'ri'; // -Recurse, -Path ... are named parameters
     const switches = SWITCH_STYLE.has(c.name) || c.shell === 'cmd';
@@ -164,8 +172,9 @@ function analyze(ctx) {
       else if (named && (isParam(a, 'path', 1) || isParam(a, 'literalpath', 1))) targets.push(...targetsAt(++i + 1));
       else if (named && (isParam(a, 'include', 1) || isParam(a, 'exclude', 1) || isParam(a, 'filter', 2))) { i++; globbed = true; }
     }
-    // A target written as a plain absolute path strictly inside the system temp folder is scratch too: no variable, glob or brace to expand.
-    const scratchPath = (t) => inTemp(plainAbsolute(t, { tool: c.shell === 'sh' ? 'Bash' : 'PowerShell' }));
+    // A target written as a plain absolute path strictly inside the system temp folder is scratch too: no variable, glob or brace to expand,
+    // and (temp) nothing earlier in the line could have made a link or moved a folder there.
+    const scratchPath = (t) => temp && inTemp(plainAbsolute(t, { tool: c.shell === 'sh' ? 'Bash' : 'PowerShell' }));
     const outside = targets.map((t) => ({ t, p: resolve(t) })).filter(({ t, p }) => unsafe(p) && !scratchPath(t));
     if (targets.length && !outside.length) return; // everything is inside the scratchpad or the temp folder
     const subject = outside[0]?.p ?? undefined;
@@ -293,12 +302,13 @@ function analyze(ctx) {
   const PLAIN_FILE = /^(?:[A-Za-z]:)?[A-Za-z0-9._\-/\\ ]+$/;
   const BAD_FILE = /^\/\/|^\/(?:dev|proc)(?:\/|$)/i; // a UNC or device path, /dev, /proc
   const DEVICE_NAME = /^(?:con|nul|prn|aux|com\d|lpt\d)(?:\..*)?$/i;
-  const EXPANDS = /[$%`*?[{]/;
+  const FD_REDIRECT = /(?:^|[\s;&|()])\d+>/; // the parser drops a descriptor number, so `2>` reads like `>`: any such word voids the file exemption
   const sqlData = (c, k) => {
     if (!['cat', 'echo', 'printf'].includes(c.name) || c.shell !== 'sh' || c.op === '|') return false;
     const out = c.redirects.filter((r) => r.op.includes('>'));
     if (out.length > 1) return false;
     if (out.length === 1) {
+      if (c.sub || c.keywords.length || FD_REDIRECT.test(command)) return false; // inside a group or a pipeline the output may not go to the file
       const file = out[0].target.replace(/\\/g, '/');
       const base = file.split('/').pop().toLowerCase();
       if (!['>', '>>', '>|'].includes(out[0].op) || !PLAIN_FILE.test(file) || BAD_FILE.test(file) || DEVICE_NAME.test(base) || /^\.*$/.test(base.trim())) return false;
@@ -312,7 +322,17 @@ function analyze(ctx) {
     return e === p + 2; // the substitution holds this command and nothing else
   };
 
+  // A temp delete is exempt only while every earlier command of the line is read-only (a link or a move made earlier could send it outside
+  // the temp folder). A loop or a function may run a delete again after a later command, so the order of the text proves nothing there.
+  const READ_ONLY = new Set(['cd', 'pwd', 'ls', 'dir', 'echo', 'printf', 'cat', 'type', 'grep', 'head', 'tail', 'wc', 'sort', 'uniq', 'cut', 'tr', 'file', 'stat', 'date', 'true', 'false', 'test', '[', 'sleep', 'get-childitem', 'get-content', 'test-path', 'write-output']);
+  const READ_ONLY_GIT = new Set(['status', 'diff', 'log', 'show']);
+  const repeats = cmds.some((c) => c.op === '(' || c.keywords.some((w) => w === 'do' || w === 'while' || w === 'until'));
+  const keepsTemp = (c, k) => DELETERS.has(c.name) || (!c.unreadable && (READ_ONLY.has(c.name) || (c.name === 'git' && READ_ONLY_GIT.has(c.argv[1]))))
+    || (cmds[k + 1]?.depth > c.depth && cmds[k + 1].via === c.name); // a wrapper (bash -c): what it runs is checked on its own
+  let tempOk = !repeats;
   for (const [k, c] of cmds.entries()) {
+    const temp = tempOk;
+    tempOk &&= keepsTemp(c, k);
     blind = c.sub && nestedCd;
     if (CHDIR.has(c.name)) {
       const dir = c.argv.slice(1).find((a) => !/^\/d$/i.test(a));
@@ -320,7 +340,7 @@ function analyze(ctx) {
       else if (dir && !UNRESOLVED.test(dir) && !/^-+$/.test(dir) && c.name !== 'popd') cwd = normalizePath(dir, { cwd }); else known = false;
       continue;
     }
-    if (DELETERS.has(c.name)) deletion(c);
+    if (DELETERS.has(c.name)) deletion(c, temp);
     else if (c.name === 'git') git(c);
     else if (c.name === 'sed') sed(c);
     else kill(c);

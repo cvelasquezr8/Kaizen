@@ -437,8 +437,8 @@ for (const [name, command, opts] of [
   ['a temp path that holds a claude folder', `timeout 60 node x.mjs "${SYS}/claude/s/1/scratchpad/a"`],
   ['a file named AGENTS.md', 'timeout 60 cat AGENTS.md'],
   ['a folder whose name ends in AGENTS', `timeout 60 ls ${PROJ}/ACME-AGENTS`],
-  ['a process filter that names claude', `powershell -NoProfile -Command "Get-CimInstance Win32_Process \\| Where-Object { $_.CommandLine -like '*claude*' }"`],
-  ['the same process filter under the PowerShell tool', "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*claude*' }", { tool: 'PowerShell' }],
+  ['a process filter that names claude', `powershell -NoProfile -Command "Get-CimInstance Win32_Process \\| Where-Object CommandLine -like '*claude*'"`],
+  ['the same process filter under the PowerShell tool', "Get-CimInstance Win32_Process | Where-Object CommandLine -like '*claude*'", { tool: 'PowerShell' }],
   ['a read of a .claude folder that is not skills or agents', `timeout 60 ls ${PROFILE}/.claude/plugins`],
   ['a clone outside any skills or agents folder', `timeout 60 git clone u ${PROJ}/work/z`],
   ['a copy outside any skills or agents folder', `timeout 60 cp -r x ${PROJ}/work/y`],
@@ -464,7 +464,7 @@ for (const [name, command, opts] of [
   ['npm exec skills add', 'timeout 60 npm exec skills add x'],
   ['cp into the profile skills folder', 'timeout 60 cp -r x ~/.claude/skills/y'],
   ['cp into a project agents folder', `timeout 60 cp -r x ${PROJ}/.agents/agents/y`],
-  ['cp into a skills folder written with backslashes', 'timeout 60 cp -r x ~\\.claude\\skills\\y'],
+  ['cp into a skills folder written with backslashes', `timeout 60 cp -r x '${PROJ.replace(/\//g, '\\')}\\.claude\\skills\\y'`],
   ['rsync into a folder named agents', `timeout 60 rsync -a x ${PROJ}/agents/y`],
   ['git clone into a folder named skills', `timeout 60 git clone u ${PROJ}/skills/z`],
   ['mv into a skills folder behind a variable', 'timeout 60 mv x "$D/skills/"'],
@@ -480,4 +480,20 @@ for (const [name, command] of [
   ['a readable Copy-Item into the profile skills folder next to an unreadable name', 'powershell -Command "Copy-Item x $env:USERPROFILE\\.claude\\skills\\y -Recurse; $_"'],
 ]) {
   test(`[install-shape] still denied: ${name}`, async () => denied(await send(command), 'skill-install-direct'));
+}
+
+// ---- audit fixes: a line with an expansion cannot be read, so any mention of claude, plugins, skills or agents asks ----
+for (const [name, command] of [
+  ['a variable that builds the skills folder name of a copy', 'pkg=skills; timeout 60 cp -r x "$HOME/.claude/$pkg/y"'],
+  ['a variable that names the skills package', 'pkg=skills; timeout 60 npx "$pkg" add src'],
+  ['a cmd variable inside a skills path', 'timeout 60 xcopy x %HOME%\\.claude\\skills\\y /E'],
+  ['a backtick substitution next to a skills folder', 'timeout 60 cp -r x `pwd`/skills/y'],
+]) {
+  test(`[audit-fix] ${name} asks`, async () => asked(await send(command), 'skill-install-direct'));
+}
+for (const [name, command] of [
+  ['a variable in a command that mentions none of the words', 'timeout 60 ls "$HOME/work"'],
+  ['a variable in a copy outside any skills folder', 'timeout 60 cp -r x "$HOME/work/y"'],
+]) {
+  test(`[audit-fix] ${name} is allowed`, async () => allowed(await send(command), command));
 }
