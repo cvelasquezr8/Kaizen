@@ -5,6 +5,7 @@
 //                                [--out <file>] [--config <file>]
 //        node factory-report.mjs --verify <file> --root <items-dir> [--config <file>]
 // Exit 0 ok, 1 verify or write failed, 2 usage. Read-only except --out.
+// --out also saves every input of the block in <file>.snapshot.json; --verify renders from it when it exists.
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -116,6 +117,20 @@ function readExceptions(dir) {
   return out;
 }
 
+// Audit report files of a task and the fix lines they hold: the only audit data the report reads.
+const FIX_LINE = /CONFIRMED|RESOLVED|Fix:/;
+const NOT_FIXED = /\b(?:UN|NOT )(?:RESOLVED|CONFIRMED)\b/;
+function readFixes(dir, task) {
+  const audits = path.join(dir, 'audits');
+  let files = [];
+  // Only `<task>-<kind>[-<n>].md`: a longer task id (P1-T7) or a plan file (P1-p2) is another task's file.
+  const own = new RegExp(`^${task.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}-(?:codex|validator|recheck|findings|decision|packet|verifier)(?:-\\d+)?\\.md$`);
+  try { files = fs.readdirSync(audits).filter((f) => own.test(f)).sort(natural); } catch { /* no audits folder */ }
+  const lines = files.flatMap((f) => (read(path.join(audits, f)) ?? '').split(/\r?\n/).filter((l) => FIX_LINE.test(l) && !NOT_FIXED.test(l))).slice(0, 5);
+  return { task, files, lines };
+}
+
+// Everything the report renders from for one item, read now. Holds no absolute path.
 function loadItem(dir, ctx) {
   const label = path.basename(dir);
   const { rows: all, errors } = readLedger(dir);
@@ -135,10 +150,10 @@ function loadItem(dir, ctx) {
   let gaps;
   try { gaps = { result: ctx.compliance(dir) }; } catch (e) { gaps = { error: oneLine(e.message) }; }
   return {
-    dir, label, rows, closed, gaps,
+    label, rows, closed, gaps,
     hasLedger: fs.existsSync(path.join(dir, 'metrics', 'ledger.jsonl')),
     malformed: errors.length,
-    scores: taskScores(rows, ctx.config.score),
+    fixes: taskScores(rows, ctx.config.score).filter((s) => s.confirmed > 0 || s.escaped > 0).map((s) => readFixes(dir, s.task)),
     board: readBoard(dir),
     lessons: readLessons(dir, ctx.kaizenRoot),
     exceptions: readExceptions(dir),
@@ -350,15 +365,8 @@ function deficiencies(parts) {
   return lines;
 }
 
-const FIX_LINE = /CONFIRMED|RESOLVED|Fix:/;
-const NOT_FIXED = /\b(?:UN|NOT )(?:RESOLVED|CONFIRMED)\b/;
 function taskFix(d, s) {
-  const dir = path.join(d.dir, 'audits');
-  let files = [];
-  // Only `<task>-<kind>[-<n>].md`: a longer task id (P1-T7) or a plan file (P1-p2) is another task's file.
-  const own = new RegExp(`^${s.task.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}-(?:codex|validator|recheck|findings|decision|packet|verifier)(?:-\\d+)?\\.md$`);
-  try { files = fs.readdirSync(dir).filter((f) => own.test(f)).sort(natural); } catch { /* no audits folder */ }
-  const fixes = files.flatMap((f) => (read(path.join(dir, f)) ?? '').split(/\r?\n/).filter((l) => FIX_LINE.test(l) && !NOT_FIXED.test(l))).slice(0, 5);
+  const { files, lines: fixes } = d.fixes.find((f) => f.task === s.task);
   const recheck = d.rows.findLast((r) => r.kind === 'audit' && r.task === s.task && r.auditor === 'recheck');
   const corrections = d.rows.filter((r) => r.kind === 'correction' && r.task === s.task).length;
   const escaped = s.escaped ? ` | escaped ${s.escaped}` : '';
@@ -407,8 +415,9 @@ function render(title, parts, ctx, scope) {
 }
 
 // ---------- public ----------
-// Returns the generated block: the start marker, the as-of line, the Factory section, one section per item, the end marker.
-export async function buildFactoryReport({ root, items, asOf, split, configPath, claudeHome, kaizenRoot, history, compliance, now = Date.now } = {}) {
+// Reads every input of the report now and returns it as plain data (what a JSON file round trip gives), so the block is
+// always rendered from data that can be saved and read back unchanged.
+export async function collectSnapshot({ root, items, asOf, split, configPath, claudeHome, kaizenRoot, history, compliance, now = Date.now } = {}) {
   if (!root) throw usageError('missing --root');
   if (!items?.length) throw usageError('missing --item');
   const nowMs = now();
@@ -433,18 +442,34 @@ export async function buildFactoryReport({ root, items, asOf, split, configPath,
     history: history ?? await readHistory({ root: path.resolve(root), claudeHome, configPath }),
     compliance: compliance ?? ((dir) => checkItem(dir, { memory: null, kaizenRoot: kRoot })),
   };
-  const data = dirs.map((d) => loadItem(d, ctx));
+  return JSON.parse(JSON.stringify({
+    asOf: new Date(asOfMs).toISOString(),
+    split: new Date(splitMs).toISOString(),
+    items,
+    config: { score: config.score, auditor_roles: config.auditor_roles },
+    parts: dirs.map((d) => loadItem(d, ctx)),
+  }));
+}
+
+// Returns the generated block from a snapshot: the start marker, the as-of line, the Factory section, one section per item, the end marker.
+export function renderSnapshot(snap) {
+  const ctx = { config: snap.config };
+  const data = snap.parts.map((d) => ({ ...d, scores: taskScores(d.rows, snap.config.score) }));
   return [
     START,
-    `as-of: ${new Date(asOfMs).toISOString()} | split: ${new Date(splitMs).toISOString()} | items: ${JSON.stringify(items)}`,
+    `as-of: ${snap.asOf} | split: ${snap.split} | items: ${JSON.stringify(snap.items)}`,
     '',
-    'Every number below is computed by this script. Ledger counts use rows with a time up to the as-of; tokens, cost, active time, the board and compliance are read at run time.',
+    'Every number below is computed by this script. Ledger counts use rows with a time up to the as-of; tokens, cost, active time, the board and compliance are read when the report is generated, and --out saves them in <file>.snapshot.json for --verify.',
     '',
     ...render('Factory', data, ctx, 'factory'),
     ...data.flatMap((d) => render(d.label, [d], ctx, 'item')),
     END,
     '',
   ].join('\n');
+}
+
+export async function buildFactoryReport(opts = {}) {
+  return renderSnapshot(await collectSnapshot(opts));
 }
 
 // The `## Reading` section after the end marker (or anywhere when the file has no marker), to the end of the file; null when absent.
@@ -455,8 +480,9 @@ function readingOf(text) {
   return m ? tail.slice(m.index) : null;
 }
 
-// Backs the old file up to <file>.prev, writes a temp file, renames it over the report. The old file is never half written.
-function writeReport(file, block, fsx) {
+// Backs the old report and snapshot up to <file>.prev and <file>.snapshot.json.prev, writes both through temp files, renames
+// the snapshot over the old one first, then the report. A write that fails before the renames leaves both old files as they were.
+function writeReport(file, block, snapshot, fsx) {
   const existing = fsx.existsSync(file) ? fsx.readFileSync(file, 'utf8') : null;
   const head = existing !== null && existing.includes(START) ? existing.slice(0, existing.indexOf(START)) : HEAD;
   const gen = block.replace(/\r?\n/g, '\r\n');
@@ -464,13 +490,23 @@ function writeReport(file, block, fsx) {
   const at = existing === null ? -1 : existing.indexOf(END);
   const reading = existing === null || at >= 0 ? null : readingOf(existing);
   const text = at >= 0 ? head + gen.replace(/\r\n$/, '') + existing.slice(at + END.length) : head + gen + (reading ? `\r\n${reading}` : '');
+  const snapFile = `${file}.snapshot.json`;
   if (existing !== null) fsx.copyFileSync(file, `${file}.prev`);
-  const tmp = `${file}.tmp`;
+  const hadSnap = fsx.existsSync(snapFile);
+  // The snapshot .prev is always the pair of the report .prev: with no old snapshot, an older .prev is stale.
+  if (hadSnap) fsx.copyFileSync(snapFile, `${snapFile}.prev`); else fsx.rmSync(`${snapFile}.prev`, { force: true });
+  const [snapTmp, tmp] = [`${snapFile}.tmp`, `${file}.tmp`];
+  let snapRenamed = false;
   try {
+    fsx.writeFileSync(snapTmp, snapshot);
     fsx.writeFileSync(tmp, text);
+    fsx.renameSync(snapTmp, snapFile);
+    snapRenamed = true;
     fsx.renameSync(tmp, file);
   } catch (e) {
-    try { fsx.rmSync(tmp, { force: true }); } catch { /* best effort */ }
+    for (const f of [snapTmp, tmp]) try { fsx.rmSync(f, { force: true }); } catch { /* best effort */ }
+    // The report rename failed after the snapshot rename: put the old snapshot back, or remove the new one on a first creation.
+    if (snapRenamed) try { if (hadSnap) fsx.copyFileSync(`${snapFile}.prev`, snapFile); else fsx.rmSync(snapFile, { force: true }); } catch { /* best effort */ }
     throw e;
   }
 }
@@ -488,13 +524,23 @@ async function verify(o, deps, log) {
   let items;
   try { items = JSON.parse(header?.[3]); } catch { items = null; }
   if (!header || !Array.isArray(items)) return fail('no as-of line');
-  const fresh = norm(await buildFactoryReport({ ...deps.build, root: o.root, items, asOf: header[1], split: header[2], configPath: o.config }));
+  const snapFile = `${o.verify}.snapshot.json`;
+  let snap = null;
+  if (fsx.existsSync(snapFile)) {
+    try {
+      snap = JSON.parse(fsx.readFileSync(snapFile, 'utf8'));
+      if (snap === null || typeof snap !== 'object' || Array.isArray(snap)) throw new Error('not a snapshot object');
+    } catch (e) { return fail(`bad snapshot: ${oneLine(e.message)}`); }
+    if (snap.asOf !== header[1] || snap.split !== header[2] || JSON.stringify(snap.items) !== JSON.stringify(items)) return fail('snapshot does not match the report');
+  }
+  let fresh;
+  try { fresh = norm(snap ? renderSnapshot(snap) : await buildFactoryReport({ ...deps.build, root: o.root, items, asOf: header[1], split: header[2], configPath: o.config })); } catch (e) { if (!snap) throw e; return fail(`bad snapshot: ${oneLine(e.message)}`); }
   if (fresh !== recorded) return fail('generated block differs');
   // Exact membership: a typed 202 is not found inside 2026. The as-of line is left out (its date digits are not report numbers).
   const numbers = (text) => [...text.matchAll(/\d+(?:[.,]\d+)*%?/g)].map((m) => m[0]);
   const fromScript = new Set(numbers(recorded.replace(/^as-of: .*$/m, '')));
   for (const token of numbers(file.slice(to + END.length))) if (!fromScript.has(token)) return fail(`number not from script: ${token}`);
-  log(`VERIFY OK ${o.verify}`);
+  log(`VERIFY OK ${o.verify} (${snap ? 'snapshot' : 'live'})`);
   return 0;
 }
 
@@ -528,9 +574,10 @@ export async function main(argv, deps = {}) {
     const o = parse(argv, deps.env ?? process.env);
     deps.build = { history: deps.history, compliance: deps.compliance, kaizenRoot: deps.kaizenRoot, now: deps.now };
     if (o.verify) return await verify(o, deps, log);
-    const block = await buildFactoryReport({ ...deps.build, root: o.root, items: o.items, asOf: o.asOf, split: o.split, configPath: o.config });
+    const snap = await collectSnapshot({ ...deps.build, root: o.root, items: o.items, asOf: o.asOf, split: o.split, configPath: o.config });
+    const block = renderSnapshot(snap);
     if (!o.out) { log(block.trimEnd()); return 0; }
-    try { writeReport(o.out, block, deps.fs ?? fs); } catch (e) {
+    try { writeReport(o.out, block, JSON.stringify(snap, null, 2).replace(/\n/g, '\r\n'), deps.fs ?? fs); } catch (e) {
       error(`factory-report: write failed: ${oneLine(e.message)}`);
       return 1;
     }

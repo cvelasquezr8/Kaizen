@@ -629,3 +629,209 @@ test('S11 a README with one option removed is rejected by the same check', (t) =
   fs.writeFileSync(copy, fs.readFileSync(readmePath, 'utf8').replaceAll('--split', '--removed'));
   assert.deepEqual(readmeGaps(fs.readFileSync(copy, 'utf8')), ['--split']);
 });
+
+// ---------- S12 ----------
+const verifyArgs = (w) => ['--verify', w.out, '--root', w.root, '--config', w.configPath];
+const snapFile = (w) => `${w.out}.snapshot.json`;
+const readSnap = (w) => JSON.parse(readFile(snapFile(w)));
+
+test('S12 --verify renders from the saved snapshot, so later changes to the board, exceptions, history and ledger do not matter', async (t) => {
+  const w = await created(t);
+  const alpha = (rel) => path.join(w.root, ALPHA, rel);
+  fs.writeFileSync(alpha('STATUS.md'), STATUS.replace('| P4 Fourth fix | pending |', '| P4 Fourth fix | done |'));
+  fs.writeFileSync(alpha('EXCEPTIONS.md'), EXCEPTIONS);
+  fs.appendFileSync(alpha('metrics/ledger.jsonl'), jl([audit('P3', day(8), 4)]));
+  const history = withHistory({ item: ALPHA, task: 'P1', set: { costUsd: 99, tokens: 999 } });
+  const v = await run(w, verifyArgs(w), { history });
+  assert.equal(v.code, 0, v.out + v.err);
+  assert.ok(v.out.includes(`VERIFY OK ${w.out} (snapshot)`), v.out);
+  // The same changes do change a live rebuild, so the test above proves the snapshot was used.
+  fs.rmSync(snapFile(w));
+  const live = await run(w, verifyArgs(w), { history });
+  assert.equal(live.code, 1);
+  assert.ok(live.out.includes('VERIFY FAIL generated block differs'), live.out);
+});
+
+test('S12 --out writes <file>.snapshot.json with the inputs and no absolute item folder path', async (t) => {
+  const w = await created(t);
+  const text = readFile(snapFile(w));
+  const snap = JSON.parse(text);
+  assert.equal(snap.asOf, '2026-01-10T00:00:00.000Z');
+  assert.equal(snap.split, '2026-01-05T00:00:00.000Z');
+  assert.deepEqual(snap.items, [ALPHA, BETA]);
+  assert.deepEqual(snap.config.score, CONFIG.score);
+  assert.deepEqual(snap.config.auditor_roles, CONFIG.auditor_roles);
+  assert.deepEqual(snap.parts.map((p) => p.label), [ALPHA, BETA]);
+  const alpha = snap.parts[0];
+  assert.equal(alpha.hasLedger, true);
+  assert.equal(alpha.rows.some((r) => r.time > ASOF.replace('Z', '.000Z')), false, 'only rows up to the as-of');
+  assert.equal(alpha.closed.length, 4);
+  assert.equal(alpha.board.rows.length, 4);
+  for (const needle of [w.root, w.base, path.resolve(w.root, ALPHA), JSON.stringify(path.resolve(w.root, ALPHA)).slice(1, -1)]) assert.ok(!text.includes(needle), `path in snapshot: ${needle}`);
+});
+
+test('S12 the audit fix data of a task is saved, so a later audit file change does not matter', async (t) => {
+  const w = world(t, { alpha: withAudits(alphaRows(), { 'audits/P1-validator.md': 'F1 CONFIRMED: sample defect. Fix: sample change' }) });
+  const first = await run(w, [...args(w), '--out', w.out]);
+  assert.equal(first.code, 0, first.err);
+  assert.ok(readFile(w.out).includes('F1 CONFIRMED: sample defect. Fix: sample change'));
+  fs.writeFileSync(path.join(w.root, ALPHA, 'audits/P1-validator.md'), 'F9 CONFIRMED: changed later');
+  fs.writeFileSync(path.join(w.root, ALPHA, 'audits/P1-codex.md'), 'F8 CONFIRMED: new file');
+  const v = await run(w, verifyArgs(w));
+  assert.equal(v.code, 0, v.out + v.err);
+  assert.ok(v.out.includes('(snapshot)'));
+});
+
+test('S12 a snapshot whose as-of, split or items differ from the report header fails', async (t) => {
+  for (const [field, value] of [['asOf', '2026-01-09T00:00:00.000Z'], ['split', '2026-01-04T00:00:00.000Z'], ['items', [BETA, ALPHA]]]) {
+    const w = await created(t);
+    fs.writeFileSync(snapFile(w), JSON.stringify({ ...readSnap(w), [field]: value }));
+    const v = await run(w, verifyArgs(w));
+    assert.equal(v.code, 1, field);
+    assert.ok(v.out.includes('VERIFY FAIL snapshot does not match the report'), `${field}: ${v.out}`);
+  }
+});
+
+test('S12 an unreadable or invalid snapshot prints VERIFY FAIL bad snapshot', async (t) => {
+  for (const bad of ['{not json', 'null', '']) {
+    const w = await created(t);
+    fs.writeFileSync(snapFile(w), bad);
+    const v = await run(w, verifyArgs(w));
+    assert.equal(v.code, 1, JSON.stringify(bad));
+    assert.ok(/VERIFY FAIL bad snapshot: \S/.test(v.out), `${JSON.stringify(bad)}: ${v.out}`);
+  }
+  const w = await created(t);
+  fs.rmSync(snapFile(w));
+  fs.mkdirSync(snapFile(w));
+  const dir = await run(w, verifyArgs(w));
+  assert.equal(dir.code, 1);
+  assert.ok(dir.out.includes('VERIFY FAIL bad snapshot:'), dir.out);
+});
+
+test('S12 a hand-changed number in the block still fails when a snapshot is present', async (t) => {
+  const w = await created(t);
+  fs.writeFileSync(w.out, readFile(w.out).replace('cost per task | 5.00', 'cost per task | 6.00'));
+  const v = await run(w, verifyArgs(w));
+  assert.equal(v.code, 1);
+  assert.ok(v.out.includes('VERIFY FAIL generated block differs'), v.out);
+});
+
+test('S12 a Reading number not from the script still fails when a snapshot is present', async (t) => {
+  const w = await created(t);
+  fs.appendFileSync(w.out, '\r\n## Reading\r\n\r\nWe saved 42% of the cost.\r\n');
+  const v = await run(w, verifyArgs(w));
+  assert.equal(v.code, 1);
+  assert.ok(v.out.includes('VERIFY FAIL number not from script: 42%'), v.out);
+});
+
+test('S12 with no snapshot file --verify rebuilds from live data and prints (live)', async (t) => {
+  const w = await created(t);
+  fs.rmSync(snapFile(w));
+  const v = await run(w, verifyArgs(w));
+  assert.equal(v.code, 0, v.out + v.err);
+  assert.ok(v.out.includes(`VERIFY OK ${w.out} (live)`), v.out);
+});
+
+test('S12 a second --out copies the old snapshot to <file>.snapshot.json.prev', async (t) => {
+  const w = await created(t);
+  assert.equal(fs.existsSync(`${snapFile(w)}.prev`), false);
+  const first = readFile(snapFile(w));
+  const again = await run(w, [...args(w), '--out', w.out], { history: withHistory({ item: ALPHA, task: 'P1', set: { costUsd: 50 } }) });
+  assert.equal(again.code, 0, again.err);
+  assert.equal(readFile(`${snapFile(w)}.prev`), first);
+  assert.notEqual(readFile(snapFile(w)), first);
+  const v = await run(w, verifyArgs(w));
+  assert.equal(v.code, 0, v.out + v.err);
+});
+
+for (const step of ['writeFileSync', 'renameSync']) {
+  test(`S12 a failing ${step} of the snapshot exits 1 and leaves the report and the old snapshot byte-identical`, async (t) => {
+    const w = await created(t);
+    fs.appendFileSync(w.out, '\r\n## Reading\r\n\r\nkept words\r\n');
+    const [report, snap] = [fs.readFileSync(w.out), fs.readFileSync(snapFile(w))];
+    const broken = { ...fs, [step]: (from, ...rest) => { if (String(from).endsWith('.snapshot.json.tmp')) throw new Error(`boom ${step}`); return fs[step](from, ...rest); } };
+    const r = await run(w, [...args(w), '--out', w.out], { fs: broken, history: withHistory({ item: ALPHA, task: 'P1', set: { costUsd: 50 } }) });
+    assert.equal(r.code, 1);
+    assert.ok(r.err.includes(`factory-report: write failed: boom ${step}`), r.err);
+    assert.ok(fs.readFileSync(w.out).equals(report));
+    assert.ok(fs.readFileSync(snapFile(w)).equals(snap));
+    assert.equal(fs.existsSync(`${snapFile(w)}.tmp`), false);
+  });
+}
+
+test('S12 the block sentence says the inputs are read when the report is generated and saved by --out', async (t) => {
+  const report = await build(world(t));
+  assert.ok(report.includes('are read when the report is generated, and --out saves them in <file>.snapshot.json for --verify.'));
+});
+
+test('S12 the README documents the snapshot file, the two OK lines and the two new FAIL messages', () => {
+  const text = fs.readFileSync(readmePath, 'utf8');
+  for (const needle of ['.snapshot.json', 'VERIFY OK <file> (snapshot)', 'VERIFY OK <file> (live)', 'VERIFY FAIL snapshot does not match the report', 'VERIFY FAIL bad snapshot']) assert.ok(text.includes(needle), needle);
+  assert.doesNotMatch(text, /`--verify` fails until the report is rewritten/);
+  for (const needle of ['copy `<file>.prev` over `<file>`', 'copy `<file>.snapshot.json.prev` over `<file>.snapshot.json`', 'delete `<file>.snapshot.json`', 'Undo a first creation: delete `<file>` and `<file>.snapshot.json`', 'adds no folder path of its own']) assert.ok(text.includes(needle), needle);
+  assert.doesNotMatch(text, /No absolute item folder path is stored/);
+});
+
+test('S12 the snapshot file is written with CRLF line endings only and --verify still parses it', async (t) => {
+  const w = await created(t);
+  const text = readFile(snapFile(w));
+  assert.ok(text.includes('\r\n'));
+  assert.doesNotMatch(text, /(^|[^\r])\n/);
+  const v = await run(w, verifyArgs(w));
+  assert.equal(v.code, 0, v.out + v.err);
+  assert.ok(v.out.includes('(snapshot)'), v.out);
+});
+
+test('S12 a report rename that fails after the snapshot rename puts the old snapshot back', async (t) => {
+  const w = await created(t);
+  const [report, snap] = [fs.readFileSync(w.out), fs.readFileSync(snapFile(w))];
+  const broken = { ...fs, renameSync: (from, ...rest) => { if (String(from).endsWith('FACTORY-REPORT.md.tmp')) throw new Error('boom report'); return fs.renameSync(from, ...rest); } };
+  const r = await run(w, [...args(w), '--out', w.out], { fs: broken, history: withHistory({ item: ALPHA, task: 'P1', set: { costUsd: 50 } }) });
+  assert.equal(r.code, 1);
+  assert.ok(r.err.includes('factory-report: write failed: boom report'), r.err);
+  assert.ok(fs.readFileSync(w.out).equals(report));
+  assert.ok(fs.readFileSync(snapFile(w)).equals(snap));
+  assert.equal(fs.existsSync(`${w.out}.tmp`), false);
+  assert.equal(fs.existsSync(`${snapFile(w)}.tmp`), false);
+  const v = await run(w, verifyArgs(w));
+  assert.equal(v.code, 0, v.out + v.err);
+});
+
+test('S12 a report rename that fails on a first creation leaves neither the report nor the snapshot', async (t) => {
+  const w = world(t);
+  const broken = { ...fs, renameSync: (from, ...rest) => { if (String(from).endsWith('FACTORY-REPORT.md.tmp')) throw new Error('boom report'); return fs.renameSync(from, ...rest); } };
+  const r = await run(w, [...args(w), '--out', w.out], { fs: broken });
+  assert.equal(r.code, 1);
+  assert.ok(r.err.includes('factory-report: write failed: boom report'), r.err);
+  assert.equal(fs.existsSync(w.out), false);
+  assert.equal(fs.existsSync(snapFile(w)), false);
+  assert.deepEqual(fs.readdirSync(path.dirname(w.out)), []);
+});
+
+test('S12 a stale <file>.snapshot.json.prev is removed when the old report has no snapshot', async (t) => {
+  const w = await created(t);
+  fs.rmSync(snapFile(w));
+  fs.writeFileSync(`${snapFile(w)}.prev`, 'stale');
+  const r = await run(w, [...args(w), '--out', w.out]);
+  assert.equal(r.code, 0, r.err);
+  assert.equal(fs.existsSync(`${snapFile(w)}.prev`), false);
+  assert.equal(fs.existsSync(snapFile(w)), true);
+});
+
+test('S12 a failing snapshot rename leaves no <file>.tmp either', async (t) => {
+  const w = await created(t);
+  const broken = { ...fs, renameSync: (from, ...rest) => { if (String(from).endsWith('.snapshot.json.tmp')) throw new Error('boom rename'); return fs.renameSync(from, ...rest); } };
+  const r = await run(w, [...args(w), '--out', w.out], { fs: broken });
+  assert.equal(r.code, 1);
+  assert.equal(fs.existsSync(`${w.out}.tmp`), false);
+  assert.equal(fs.existsSync(`${snapFile(w)}.tmp`), false);
+});
+
+test('S12 a snapshot with a matching header but no parts prints VERIFY FAIL bad snapshot', async (t) => {
+  const w = await created(t);
+  const { parts, ...rest } = readSnap(w);
+  fs.writeFileSync(snapFile(w), JSON.stringify(rest));
+  const v = await run(w, verifyArgs(w));
+  assert.equal(v.code, 1);
+  assert.ok(/VERIFY FAIL bad snapshot: \S/.test(v.out), v.out + v.err);
+});

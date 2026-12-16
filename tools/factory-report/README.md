@@ -17,7 +17,7 @@ Node 20+, no dependencies, Windows and macOS. Read-only, except `--out`.
 | `--item <dir>` | An item folder, relative to the root (for example `items-resolved/100 - Alpha`) or absolute. Repeat it. The report lists items in this order. Two folders with the same name (for example one under the root and one under `items-resolved`) are refused: the folder name is the item identity. |
 | `--as-of <iso>` | The moment the report describes. A date (`2026-12-16`, UTC midnight) or a date-time with `Z` or an offset. Default: now, and it is recorded in the report. A moment in the future is refused, because rows written later would change a rerun. |
 | `--split <iso>` | Where `before` ends and `after` starts. Default: the as-of minus 7 days. Must be before the as-of. |
-| `--out <file>` | Write the report to the file instead of printing it (see Writing). |
+| `--out <file>` | Write the report to the file instead of printing it, and the inputs it was rendered from to `<file>.snapshot.json` (see Writing). |
 | `--verify <file>` | Check a written report (see Verify). Takes only `--root` and `--config`. |
 | `--config <file>` | The metrics config (score weights, auditor roles). Default: the one of `tools/metrics`. |
 
@@ -40,7 +40,7 @@ The generated part sits between `<!-- factory-report:generated:start -->` and `<
 
 Ledger counts use only rows whose time is up to the as-of, so a rerun with an older as-of gives the older numbers. A task counts as closed at the time of its first `close` row; before = closed before the split, after = closed from the split to the as-of. Backfilled closes are left out.
 
-Tokens, cost and active time come from the session transcripts as they are now (the history reader has no time filter), and the board and compliance are read as they are now. The report says `read at run time` where that applies. If a late agent is tagged to an old task, those numbers change and `--verify` fails until the report is rewritten.
+Tokens, cost and active time come from the session transcripts as they are now (the history reader has no time filter), and the board, compliance, EXCEPTIONS.md, the lessons and the audit files are read as they are now. None of them has a time, so they cannot be filtered by the as-of. The report says `read at run time` where that applies, and `--out` saves them (see Snapshot) so a later change in them does not break `--verify`.
 
 ## The unknown rule
 
@@ -54,15 +54,25 @@ The Factory section pools sums and counts of all items; it never averages the av
 
 `--out <file>` writes the report through a temp file and a rename, after copying an existing file to `<file>.prev`. A new report has no `.prev`. Everything after the end marker (a note, the `## Reading` section) is kept byte for byte, and so is any text before the start marker. A file with no end marker keeps only its `## Reading` section. If the backup, the temp write or the rename fails, the run exits 1 with `factory-report: write failed: <message>` and the existing report is left as it was.
 
-Undo a rewrite: copy `<file>.prev` over `<file>`. Undo a first creation: delete the file.
+Undo a rewrite: copy `<file>.prev` over `<file>`, and copy `<file>.snapshot.json.prev` over `<file>.snapshot.json` (when there is no `<file>.snapshot.json.prev`, delete `<file>.snapshot.json`). Undo a first creation: delete `<file>` and `<file>.snapshot.json`.
+
+## Snapshot
+
+`--out <file>` also writes `<file>.snapshot.json`: every input the generated block was rendered from. Per item: the ledger rows up to the as-of, the malformed line count, whether a ledger exists, the closed tasks with their history row, the board, the lessons, the exceptions, the compliance result (or its error) and, per task with findings, the audit file names and fix lines. Also the score config, the auditor roles, the as-of, the split and the items. The tool adds no folder path of its own: the item arguments are stored as given, and text copied from item files (for example a compliance error) is stored as is.
+
+The block is always rendered from this saved copy (collect, JSON round trip, render), so the snapshot reproduces the block exactly. An existing snapshot is copied to `<file>.snapshot.json.prev`; when the old report has no snapshot, a stale `<file>.snapshot.json.prev` is removed. Both files are written through temp files; the snapshot is renamed first, then the report. If a write or a rename fails the run exits 1 with `factory-report: write failed: <message>`; when the report rename fails after the snapshot rename, the old snapshot is put back (or the new one removed on a first creation).
+
+Regenerate a report: rerun the same `--out` command with the as-of, split and items recorded in the first line of its generated block.
 
 ## Verify
 
-`--verify <file>` reads the as-of, split and items from the first line of the generated block, regenerates the block with the same values and compares:
+`--verify <file>` reads the as-of, split and items from the first line of the generated block, renders the block again and compares. When `<file>.snapshot.json` exists it renders from the snapshot; when it does not, it rebuilds from live data with the same as-of, split and items (a later change in the board, history and the other run-time inputs then makes it fail):
 
+- the snapshot is not valid JSON, not readable or not a snapshot: `VERIFY FAIL bad snapshot: <message>`;
+- the as-of, split or items of the snapshot differ from the first line of the block: `VERIFY FAIL snapshot does not match the report`;
 - the generated block differs: `VERIFY FAIL generated block differs`;
 - a number after the end marker (regex `\d+(?:[.,]\d+)*%?`) that is not exactly one of the numbers of the generated block (the as-of line left out; `202` is not found inside `2026`): `VERIFY FAIL number not from script: <number>`;
-- otherwise `VERIFY OK <file>`. A file with no Reading section verifies OK.
+- otherwise `VERIFY OK <file> (snapshot)` or, with no snapshot file, `VERIFY OK <file> (live)`. A file with no Reading section verifies OK.
 
 Verify proves a file, not that a reader opens the newest one: check the as-of in the header.
 
