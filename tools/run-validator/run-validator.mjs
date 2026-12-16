@@ -6,12 +6,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { pathToFileURL } from 'node:url';
-import { findColumns, plain } from '../../hooks/lib/board-rows.mjs';
+import { cells, findColumns, plain } from '../../hooks/lib/board-rows.mjs';
 import { parsePlan } from '../plan-lint/plan-lint.mjs';
 import { findBash } from '../audit-packet/audit-packet.mjs';
 
 const USAGE = 'usage: node tools/run-validator/run-validator.mjs <plan.md> [<row>...] [--cwd <dir>] [--timeout <s>] [--out <dir>]\n       node tools/run-validator/run-validator.mjs <item-dir> <task-id> [<row>...] [--cwd <dir>] [--timeout <s>] [--out <dir>]';
-const SKIP_DIRS = new Set(['archived-sessions', '.git', 'node_modules']);
+const SKIP_DIRS = new Set(['archived-sessions', '.git', 'node_modules', 'audits', 'handoffs']);
 const WORD = /[\p{L}\p{N}_]/u;
 const HAS_ALNUM = /[\p{L}\p{N}]/u;
 
@@ -28,7 +28,8 @@ export function commandOf(cell) {
   const spans = spansOf(cell);
   if (spans.length === 0) return { error: 'validator has no backticked command' };
   if (spans.length > 1) return { error: `validator has ${spans.length} commands; run one` };
-  const holder = spans[0].match(/<[A-Za-z][A-Za-z0-9_ -]*>/);
+  // The inner text must not end with a space, so a redirection such as `sort <in >out` is not a placeholder.
+  const holder = spans[0].match(/<[A-Za-z](?:[A-Za-z0-9_ -]*[A-Za-z0-9_-])?>/);
   return holder ? { error: `placeholder ${holder[0]} is not filled` } : { command: spans[0] };
 }
 
@@ -42,12 +43,19 @@ const idOf = (cell) => plain(cell).split(/\s+/).find((w) => HAS_ALNUM.test(w)) ?
 
 const isBlank = (cell) => /^(-|—|tbd)?$/i.test(plain(cell ?? ''));
 
-// The Expected text of a plan row: its cell, else the text after `Expected:` in the raw row up to the end of its own cell.
+// The Expected text of a plan row: its cell, else the text after the first `Expected:` found outside backticks in a cell of the
+// raw row other than the Validator cell (a command may echo that word), up to the end of that cell.
 function expectedOf(row, lines) {
   if (!isBlank(row.expected)) return row.expected.trim();
-  const raw = lines[row.line - 1] ?? '';
-  const at = raw.search(/Expected:/i);
-  return at < 0 ? '' : raw.slice(at + 'Expected:'.length).split(/(?<!\\)\|/)[0].trim();
+  const all = cells(lines[row.line - 1] ?? '');
+  const skip = row.validator.trim() ? all.indexOf(row.validator.trim()) : -1;
+  for (const [i, cell] of all.entries()) {
+    if (i === skip) continue;
+    // Backticked spans are blanked to the same length so the offsets still fit the cell.
+    const at = cell.replace(/(`+)(.+?)\1/g, (m) => '\0'.repeat(m.length)).search(/Expected:/i);
+    if (at >= 0) return cell.slice(at + 'Expected:'.length).trim();
+  }
+  return '';
 }
 
 // ---- comparing ----------------------------------------------------------------------------------------------------
@@ -73,16 +81,25 @@ export function compare(output, exit, literals) {
   for (const literal of literals) (occurs(text, literal.replace(/\r\n/g, '\n')) ? found : missing).push(literal);
   if (exit === 126) return { verdict: 'COULD NOT RUN', found, missing, reason: 'not runnable (exit 126)' };
   if (exit === 127) return { verdict: 'COULD NOT RUN', found, missing, reason: 'command not found (exit 127)' };
-  if (exit > 127) return { verdict: 'COULD NOT RUN', found, missing, reason: `ended by a signal (exit ${exit})` };
+  if (exit > 127) return { verdict: 'COULD NOT RUN', found, missing, reason: `exit ${exit} (a signal or a fatal error)` };
   return { verdict: exit === 0 && missing.length === 0 ? 'PASS' : 'FAIL', found, missing };
 }
 
 // ---- running ------------------------------------------------------------------------------------------------------
 
-function killTree(pid) {
-  if (!pid) return;
-  if (process.platform === 'win32') spawnSync('taskkill', ['/T', '/F', '/PID', String(pid)], { windowsHide: true });
-  else try { process.kill(-pid, 'SIGKILL'); } catch { /* the group is already gone */ }
+// Kills the child and its descendants. Returns '' or why the Windows tree kill failed (the child alone is killed then).
+function killTree(child) {
+  if (!child.pid) return '';
+  if (process.platform !== 'win32') {
+    try { process.kill(-child.pid, 'SIGKILL'); } catch { /* the group is already gone */ }
+    return '';
+  }
+  // Absolute path: System32 may be missing from PATH. Exit 128 means the process is already gone; 255 is a partial success
+  // (part of the tree had already exited).
+  const exe = path.join(process.env.SystemRoot || `${process.env.SystemDrive || 'C:'}\\Windows`, 'System32', 'taskkill.exe');
+  const r = spawnSync(exe, ['/T', '/F', '/PID', String(child.pid)], { windowsHide: true });
+  child.kill(); // harmless when the child is already dead
+  return !r.error && [0, 128, 255].includes(r.status) ? '' : r.error ? r.error.message : `exit ${r.status}`;
 }
 
 // Runs `bash -c <command>` with stdout and stderr merged in arrival order. Never throws: { code, signal, output, seconds } or
@@ -115,10 +132,10 @@ function execute(shell, command, cwd, timeoutS) {
     child.on('close', (code, signal) => finish({ code, signal }));
     // A descendant can hold the pipes open past the kill, so the run ends here without waiting for 'close'.
     timer = setTimeout(() => {
-      killTree(child.pid);
+      const killFailed = killTree(child);
       child.stdout.destroy();
       child.stderr.destroy();
-      finish({ error: `timeout after ${timeoutS} s` });
+      finish({ error: `timeout after ${timeoutS} s${killFailed ? ` (tree kill failed: ${killFailed})` : ''}` });
     }, timeoutS * 1000);
   });
 }
@@ -150,7 +167,15 @@ function writeRecord(file, r) {
     r.output,
   ];
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, lines.join('\n'));
+  // Write beside the record and rename over it: a link already sitting at the record path is replaced, never written through.
+  const tmp = `${file}.${process.pid}.tmp`;
+  try {
+    fs.writeFileSync(tmp, lines.join('\n'));
+    fs.renameSync(tmp, file);
+  } catch (e) {
+    fs.rmSync(tmp, { force: true });
+    throw e;
+  }
 }
 
 // ---- one row ------------------------------------------------------------------------------------------------------
@@ -170,14 +195,22 @@ async function runRow(row, ctx) {
     else {
       const r = await execute(ctx.shell, cmd.command, ctx.cwd, ctx.timeout);
       const timing = { seconds: r.seconds, output: r.output };
-      if (r.error) result = { ...base, ...timing, exit: r.error, verdict: 'COULD NOT RUN', reason: r.error };
-      else if (r.signal) result = { ...base, ...timing, exit: `signal ${r.signal}`, verdict: 'COULD NOT RUN', reason: `ended by signal ${r.signal}` };
+      // On a timeout or a signal the output so far still says which literals were seen; the verdict stays COULD NOT RUN.
+      const { found, missing } = compare(r.output, 0, literals);
+      if (r.error) result = { ...base, ...timing, found, missing, exit: r.error, verdict: 'COULD NOT RUN', reason: r.error };
+      else if (r.signal) result = { ...base, ...timing, found, missing, exit: `signal ${r.signal}`, verdict: 'COULD NOT RUN', reason: `ended by signal ${r.signal}` };
       else result = { ...base, ...timing, exit: r.code, ...compare(r.output, r.code, literals) };
     }
   }
   const file = path.join(ctx.out, `${ctx.base}.${encode(row.rid)}.txt`);
-  writeRecord(file, result);
-  console.log(`${row.rid}: ${result.verdict}${result.verdict === 'COULD NOT RUN' ? ` (${result.reason})` : ''} -> ${file}`);
+  let where = file;
+  try { writeRecord(file, result); } catch (e) {
+    // A lost record never changes a FAIL; it turns a PASS into COULD NOT RUN, because the run left no evidence.
+    where = `not written: ${e.message}`;
+    if (result.verdict === 'PASS') result = { ...result, verdict: 'COULD NOT RUN', reason: `record not written: ${e.message}` };
+    else if (result.verdict === 'COULD NOT RUN') result = { ...result, reason: `${result.reason}; record not written: ${e.message}` };
+  }
+  console.log(`${row.rid}: ${result.verdict}${result.verdict === 'COULD NOT RUN' ? ` (${result.reason})` : ''} -> ${where}`);
   if (result.verdict === 'FAIL') for (const l of result.missing) console.log(`  missing: ${l}`);
   return result.verdict;
 }
@@ -202,7 +235,7 @@ function select(rows, names) {
 }
 
 function findPlans(dir, id) {
-  const at = new RegExp(`(?<![A-Za-z0-9])${id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![A-Za-z0-9])`, 'i');
+  const at = new RegExp(`(?<![\\p{L}\\p{N}])${id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\p{L}\\p{N}])`, 'iu');
   const found = [];
   const walk = (d) => {
     for (const e of fs.readdirSync(d, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {

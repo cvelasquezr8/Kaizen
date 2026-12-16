@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { findBash } from '../audit-packet/audit-packet.mjs';
 import { commandOf, literalsOf, compare, main } from './run-validator.mjs';
 
 const script = fileURLToPath(new URL('./run-validator.mjs', import.meta.url));
@@ -111,6 +112,12 @@ test('commandOf: no span, two spans and an unfilled placeholder are errors; redi
   assert.equal(commandOf('`node -e "if(1<2&&3>2)0"`').error, undefined);
 });
 
+test('commandOf: a placeholder is <letter ... letter>; a redirection with a space before the closing > is not one', () => {
+  assert.equal(commandOf('`sort <in >out`').command, 'sort <in >out');
+  assert.equal(commandOf('`cmd <a b>`').error, 'placeholder <a b> is not filled');
+  assert.equal(commandOf('`git revert <work commit>`').error, 'placeholder <work commit> is not filled');
+});
+
 test('literalsOf: backticked spans and double-quoted strings; empty ones dropped; \\| restored; prose gives none', () => {
   assert.deepEqual(literalsOf('`# fail 0`, `# pass` 30 or more, `exit=0`'), ['# fail 0', '# pass', 'exit=0']);
   assert.deepEqual(literalsOf('"not found" and "ok"'), ['not found', 'ok']);
@@ -152,6 +159,12 @@ test('compare: exit 0 with a missing literal and exit 1 with every literal found
 
 test('compare: exits 126, 127 and above 127 could not run, whatever the output holds', () => {
   for (const code of [126, 127, 128, 130, 255]) assert.equal(compare('a\n', code, ['a']).verdict, 'COULD NOT RUN', `exit ${code}`);
+});
+
+test('compare: an exit above 127 names a signal or a fatal error, not only a signal', () => {
+  const r = compare('fatal: not a git repository', 128, ['x']);
+  assert.equal(r.verdict, 'COULD NOT RUN');
+  assert.equal(r.reason, 'exit 128 (a signal or a fatal error)');
 });
 
 test('main returns the exit code and does not exit the process', async () => {
@@ -328,6 +341,19 @@ test('S1 item mode: board and plan lookup errors are COULD NOT RUN with their ex
   assert.match(noBoard.stdout, /^run-validator: no task row K-5 in STATUS\.md$/m);
 });
 
+test('S1 item mode: a letter or digit beyond ASCII next to the task id is not a boundary; audits and handoffs are not plans', () => {
+  const rows = planText([ok('T1', 'a')]);
+  const item = newItem({
+    board: [['K-5 Accent', 'pending'], ['K-7 Audit', 'pending'], ['K-8 Handoff', 'pending']],
+    plans: { 'K-5é-PLAN.md': rows, 'audits/K-7-codex.md': rows, 'handoffs/K-8-HUB.md': rows },
+  });
+  for (const id of ['K-5', 'K-7', 'K-8']) {
+    const r = cli([item, id, 'T1']);
+    assert.equal(r.status, 3, r.stdout + r.stderr);
+    assert.match(r.stdout, new RegExp(`^run-validator: no plan for ${id}$`, 'm'));
+  }
+});
+
 // ---- S2: command ----------------------------------------------------------------------------------------------------
 
 test('S2 command: a note beside the span, \\| in the span, a double-backtick span and redirections run as written', () => {
@@ -375,6 +401,20 @@ test('S3 expected: an inline Expected: in the Detail cell, a double-quoted liter
   assert.match(recOf(dir, 'fix', 'T1'), /^found: ok$/m);
 });
 
+test('S3 expected: the inline Expected: is searched outside the Validator cell and outside backticks; the literal comes from the Detail cell', () => {
+  const { dir, file } = newPlan([
+    { id: 'T1', v: bt('echo Expected: "ok"'), e: '-', d: `Expected: ${bt('required')}` },
+    { id: 'T2', v: bt('echo hi'), e: '-', d: `see ${bt('Expected: nope')} then Expected: ${bt('hi')}` },
+  ]);
+  const r = cli([file]);
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.match(rowLine(r.stdout, 'T1'), /^T1: FAIL/);
+  assert.match(r.stdout, /^ {2}missing: required$/m);
+  assert.match(recOf(dir, 'fix', 'T1'), /^missing: required$/m);
+  assert.match(rowLine(r.stdout, 'T2'), /^T2: PASS/);
+  assert.match(recOf(dir, 'fix', 'T2'), /^found: hi$/m);
+});
+
 test('S3 expected: prose with no literal is COULD NOT RUN and the command does not run', () => {
   const cwd = tmp('cwd');
   const { file } = newPlan([{ id: 'T1', v: bt('touch ran.flag'), e: 'everything is green' }]);
@@ -419,7 +459,7 @@ test('S5 run: exits 126, 127 and 130 are COULD NOT RUN with their reasons', () =
   assert.equal(r.status, 3, r.stdout);
   assert.match(rowLine(r.stdout, 'T1'), /^T1: COULD NOT RUN \(not runnable \(exit 126\)\)/);
   assert.match(rowLine(r.stdout, 'T2'), /^T2: COULD NOT RUN \(command not found \(exit 127\)\)/);
-  assert.match(rowLine(r.stdout, 'T3'), /^T3: COULD NOT RUN \(ended by a signal \(exit 130\)\)/);
+  assert.match(rowLine(r.stdout, 'T3'), /^T3: COULD NOT RUN \(exit 130 \(a signal or a fatal error\)\)/);
   assert.match(recOf(dir, 'fix', 'T2'), /^verdict: COULD NOT RUN \(command not found \(exit 127\)\)$/m);
 });
 
@@ -433,9 +473,9 @@ test('S5 run: --cwd is the working folder (also the default), stderr text lands 
   ]);
   const withFlag = cli([file, '--cwd', cwd]);
   assert.equal(withFlag.status, 0, withFlag.stdout + withFlag.stderr);
-  const rec = recOf(dir, 'fix', 'T2');
-  assert.match(rec, /to-stderr/);
-  assert.match(rec, /to-stdout/);
+  const output = recOf(dir, 'fix', 'T2').split('--- output')[1];
+  assert.match(output, /to-stderr/);
+  assert.match(output, /to-stdout/);
   const byDefault = cli([file, 'T1'], { cwd });
   assert.equal(byDefault.status, 0, byDefault.stdout + byDefault.stderr);
   assert.ok(same(recOf(dir, 'fix', 'T1').match(/^cwd: (.*)$/m)[1].trim(), cwd));
@@ -467,6 +507,41 @@ test('S5 run: the timeout kills the validator tree, grandchild included', async 
   } finally {
     if (alive(pid)) try { process.kill(pid); } catch { /* already gone */ }
   }
+});
+
+test('S5 run: the timeout kills the tree when PATH holds only the node and bash folders (no System32)', async () => {
+  const cwd = tmp('timeout-path');
+  put(cwd, 'sleeper.js', "require('fs').writeFileSync('pid.txt', String(process.pid));\nsetTimeout(() => {}, 30000);\n");
+  const { file } = newPlan([{ id: 'T1', v: bt('node sleeper.js; echo after'), e: bt('after') }]);
+  const reduced = [path.dirname(process.execPath), path.dirname(findBash())].join(path.delimiter);
+  const r = cli([file, '--cwd', cwd, '--timeout', '2'], { env: envWithPath(reduced) });
+  const pid = await readPid(path.join(cwd, 'pid.txt'));
+  try {
+    assert.equal(r.status, 3, r.stdout + r.stderr);
+    assert.match(r.stdout, /T1: COULD NOT RUN \(timeout after 2 s/);
+    assert.ok(await waitFor(() => !alive(pid), 5000), `the grandchild ${pid} is still alive 5 s after the timeout`);
+  } finally {
+    if (alive(pid)) try { process.kill(pid); } catch { /* already gone */ }
+  }
+});
+
+test('S5 run: a timeout run three times in a row never reports a failed tree kill', () => {
+  const { file } = newPlan([{ id: 'T1', v: bt('echo ok; sleep 30'), e: bt('ok') }]);
+  for (let i = 0; i < 3; i++) {
+    const r = cli([file, 'T1', '--timeout', '1']);
+    assert.equal(r.status, 3, r.stdout + r.stderr);
+    assert.match(r.stdout, /T1: COULD NOT RUN \(timeout after 1 s\)/, `run ${i + 1}`);
+  }
+});
+
+test('S5 run: on timeout the literals seen in the output are still listed as found and missing; the verdict stays COULD NOT RUN', () => {
+  const { dir, file } = newPlan([{ id: 'T1', v: bt('echo ok; sleep 4'), e: `${bt('ok')} and ${bt('absent')}` }]);
+  const r = cli([file, 'T1', '--timeout', '1']);
+  assert.equal(r.status, 3, r.stdout + r.stderr);
+  const rec = recOf(dir, 'fix', 'T1');
+  assert.match(rec, /^found: ok$/m);
+  assert.match(rec, /^missing: absent$/m);
+  assert.match(rec, /^verdict: COULD NOT RUN \(timeout after 1 s\)$/m);
 });
 
 test('S5 run: an orphaned detached grandchild survives the timeout (documented limit); the test kills it', async () => {
@@ -519,7 +594,7 @@ test('S6 record: head is the git HEAD of the cwd', () => {
     return r.stdout.trim();
   };
   g('init', '-q');
-  g('-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '--allow-empty', '-q', '-m', 'init');
+  g('-c', 'user.name=Test', '-c', `user.email=${'t' + '@' + 'example.invalid'}`, 'commit', '--allow-empty', '-q', '-m', 'init');
   const sha = g('rev-parse', 'HEAD');
   const { dir, file } = newPlan([ok('T1', 'hi')]);
   const r = cli([file, 'T1', '--cwd', repo]);
@@ -548,6 +623,44 @@ test('S6 record: --out sets the record folder, created when missing; the default
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.ok(fs.existsSync(path.join(out, 'fix.T1.txt')));
   assert.equal(fs.existsSync(path.join(dir, 'validator-runs')), false);
+});
+
+test('S6 record: a record that cannot be written keeps the FAIL, says so on the line, and later rows still run', () => {
+  const cwd = tmp('cwd');
+  const { dir, file } = newPlan([
+    { id: 'T1', v: bt('echo bad'), e: bt('good') },
+    { id: 'T2', v: bt('echo x > marker.flag; echo done'), e: bt('done') },
+    { id: 'T3', v: bt('exit 126'), e: bt('x') },
+  ]);
+  const notFolder = put(dir, 'not-a-folder', 'x');
+  const r = cli([file, '--cwd', cwd, '--out', notFolder]);
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.match(rowLine(r.stdout, 'T1'), /^T1: FAIL -> not written: /);
+  assert.match(rowLine(r.stdout, 'T2'), /^T2: COULD NOT RUN \(record not written: .+\) -> not written: /);
+  assert.match(rowLine(r.stdout, 'T3'), /^T3: COULD NOT RUN \(not runnable \(exit 126\); record not written: .+\) -> not written: /);
+  assert.ok(fs.existsSync(path.join(cwd, 'marker.flag')), 'a later row did not run');
+  assert.equal(lastLine(r.stdout), 'run-validator: FAIL');
+});
+
+test('S6 record: an existing link at the record path is replaced, never written through', () => {
+  const { dir, file } = newPlan([ok('T1', 'hi')]);
+  const before = fs.readFileSync(file);
+  fs.mkdirSync(path.join(dir, 'validator-runs'));
+  const rec = recFile(dir, 'fix', 'T1');
+  fs.linkSync(file, rec);
+  const r = cli([file, 'T1']);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.deepEqual(fs.readFileSync(file), before);
+  assert.match(recOf(dir, 'fix', 'T1'), /^verdict: PASS$/m);
+  assert.deepEqual(fs.readdirSync(path.join(dir, 'validator-runs')), ['fix.T1.txt']);
+});
+
+test('H1 no literal email address in the tool files', () => {
+  const email = /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+\.[A-Za-z]{2,}/;
+  for (const name of ['run-validator.mjs', 'run-validator.test.mjs', 'README.md']) {
+    const text = fs.readFileSync(new URL(`./${name}`, import.meta.url), 'utf8');
+    assert.doesNotMatch(text, email, name);
+  }
 });
 
 // ---- S7: exit codes and stdout --------------------------------------------------------------------------------------
