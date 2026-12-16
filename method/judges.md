@@ -46,6 +46,7 @@ Agent `finding-verifier`, read-only, starts from "each finding is false". It get
 - A second correction runs only when the same finding still fails. A new finding never earns one.
 - Still open after that: the open finding is named and any real owner decision is asked. Independent work continues.
 - Probes an auditor returns are test requirements; the worker adds them as regression tests.
+- Close step: `tools/compliance/compliance.mjs` checks the Done-means artifacts; a task counts as closed only when it prints `PASS <id>`. The `task-close-check` hook runs it on every recorded close; with `KAIZEN_COMPLIANCE` unset (log) a gap is only recorded, `enforce` blocks the close, `off` skips it. (not yet practiced)
 
 ## Unavailable auditors
 - Validator, second auditor or finding verifier unavailable or failed: the task is pending validation, never approved. Tell the owner.
