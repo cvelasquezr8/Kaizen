@@ -66,6 +66,20 @@
         ]
       }
     ],
+    "PreCompact": [
+      {
+        "hooks": [
+          { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/precompact-nudge/precompact-nudge.mjs\"", "timeout": 10 }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/precompact-nudge/precompact-nudge.mjs\"", "timeout": 10 }
+        ]
+      }
+    ],
     "UserPromptSubmit": [
       {
         "hooks": [

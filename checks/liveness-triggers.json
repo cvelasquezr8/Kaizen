@@ -24,6 +24,7 @@
   "hook:item-context": { "trigger": "none", "evidence": "ledger:session", "maxAgeDays": 7 },
   "hook:judge-tripwire": { "trigger": "none", "evidence": "tripwire", "maxAgeDays": 7 },
   "hook:memcheck-hook": { "trigger": "tool_use:settings", "evidence": "runs", "maxAgeDays": 7 },
+  "hook:precompact-nudge": { "trigger": "none", "evidence": "runs", "maxAgeDays": 7 },
   "hook:publish-guard": { "trigger": "tool_use:settings", "evidence": "runs", "maxAgeDays": 7 },
   "hook:sensitive-path-guard": { "trigger": "tool_use:settings", "evidence": "runs", "maxAgeDays": 7 },
   "hook:task-close-check": { "trigger": "none", "evidence": "ledger:close", "maxAgeDays": 7 },
