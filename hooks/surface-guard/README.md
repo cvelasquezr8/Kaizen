@@ -2,10 +2,10 @@
 PreToolUse guard for the editor tools `Write`, `Edit`, `MultiEdit` and `NotebookEdit` (`tool_input.file_path`, `notebook_path` for `NotebookEdit`). A `worker` subagent may edit only the files its brief declares with `Surface:` lines; an edit outside them is a deny finding. It reads the worker's transcript and resolves paths; it never runs git or a command.
 
 ## What it judges
-Only a call with `agent_type` `worker`, a non-empty `agent_id` and one of the four editor tools. The main thread, other agents, `Read` and `Bash` calls get no finding, no log line and no file read. It does not judge shell writes (`>`, `tee`, `sed -i`) or the free-text `## Allowed edit surfaces` list of a brief.
+Only a call with `agent_type` `worker`, a non-empty `agent_id` and one of the four editor tools. The main thread, other agents, `Read` and `Bash` calls get no finding, and the surface rules read no brief and write no decision-log line for them; the shared core still loads its config and records the run. It does not judge shell writes (`>`, `tee`, `sed -i`) or the free-text `## Allowed edit surfaces` list of a brief.
 
 ## The brief lines
-The brief is the first user message of the worker's transcript. The guard reads these lines, anywhere in it, one per line, with an optional leading `- ` or `* `:
+The brief is the first user message of the worker's transcript. The guard reads these lines, anywhere in it, one per line, starting at the first character of the line (an indented `Surface:` line is not a declaration) with an optional leading `- ` or `* `:
 
 | Line | Meaning |
 | --- | --- |
@@ -20,13 +20,13 @@ The brief is the first user message of the worker's transcript. The guard reads 
 - The surface is fixed by the first brief: more surface needs a new brief (a new worker).
 - On Windows a Git Bash path `/d/x` names the folder `x` on drive D.
 
-Paths are resolved with `path.resolve` (so `..` collapses), then to the real path (a link or junction is followed; a path that does not exist yet uses its nearest existing folder), then compared case-folded on Windows. A relative edited path resolves against `cwd`.
+Paths are resolved with `path.resolve` (so `..` collapses), then to the real path (a link or junction is followed; a path that does not exist yet uses its nearest existing folder; a dangling link on it is read and its target resolved, at most 40 hops), then compared case-folded on Windows. A relative edited path resolves against `cwd`.
 
 ## Brief lookup
 The ids must match `^[A-Za-z0-9_-]+$`. The transcript is, in order: `agent_transcript_path` when given; `transcript_path` when its file name is `agent-<agent_id>.jsonl`; else `<dirname of transcript_path>/<session_id>/subagents/agent-<agent_id>.jsonl`. Only the first 1 MiB is read; the first row with `type` user is the brief (its content is a string or text blocks). A first line that does not end inside 1 MiB is not found.
 
 ## Verdicts
-Order: not a worker -> nothing; brief not found -> info; no `Surface:` line -> info; two roots or a relative root -> info; inside an entry -> nothing; else deny finding. The text is fixed (never a path, a file name or brief text).
+Order: not a worker -> nothing; brief not found -> info; no `Surface:` line -> info; two roots or a relative root -> info; inside an entry -> nothing; else deny finding. A link on the edited path that cannot be resolved (hop limit, loop, unreadable) is a deny finding too, never inside. A `Surface:` entry whose own path cannot be resolved matches nothing; the other entries are judged as usual. The text is fixed (never a path, a file name or brief text).
 
 | Rule | Verdict | Reason |
 | --- | --- | --- |

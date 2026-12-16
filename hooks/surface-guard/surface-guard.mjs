@@ -72,14 +72,33 @@ const resolveFrom = (base, p) => {
   return path.resolve(base, p);
 };
 
+// A link on the path that cannot be followed (hop limit, loop, unreadable): the edit is judged outside, never inside.
+class Unresolved extends Error {}
+const MAX_HOPS = 40;
+
 // Real path of the path itself when it exists (links and junctions followed), else of its nearest existing folder plus the rest.
-function realPath(p) {
+// A missing component that is a dangling link is read and its target resolved in turn, so it cannot hide a path outside.
+function realPath(p, hops = 0) {
   const rest = [];
   for (let d = p; ; d = path.dirname(d)) {
     try { return path.join(fs.realpathSync.native(d), ...rest); } catch (e) {
+      if (e.code === 'ELOOP') throw new Unresolved(d);
       if (!['ENOENT', 'ENOTDIR'].includes(e.code) || path.dirname(d) === d) throw e;
+      if (isLink(d)) {
+        if (hops >= MAX_HOPS) throw new Unresolved(d);
+        let target;
+        try { target = fs.readlinkSync(d); } catch { throw new Unresolved(d); }
+        return realPath(path.join(path.resolve(realPath(path.dirname(d), hops + 1), target), ...rest), hops + 1);
+      }
       rest.unshift(path.basename(d));
     }
+  }
+}
+
+function isLink(d) {
+  try { return fs.lstatSync(d).isSymbolicLink(); } catch (e) {
+    if (['ENOENT', 'ENOTDIR'].includes(e.code)) return false;
+    throw new Unresolved(d);
   }
 }
 
@@ -107,13 +126,14 @@ function decide(input) {
     const real = realPath(resolveFrom(input.cwd, given));
     const target = sameDir(real);
     const inside = surfaces.some((v) => {
-      const entry = realPath(resolveFrom(roots[0] ?? input.cwd, gitBash(v)));
+      let entry;
+      try { entry = realPath(resolveFrom(roots[0] ?? input.cwd, gitBash(v))); } catch { return false; } // an entry that cannot be resolved matches nothing
       const e = sameDir(entry);
       return target === e || ((/[\\/]$/.test(v) || isDir(entry)) && target.startsWith(e.endsWith(path.sep) ? e : e + path.sep));
     });
     return inside ? {} : { deny: real };
-  } catch {
-    return { info: 'could not check' };
+  } catch (e) {
+    return e instanceof Unresolved ? { deny: e.message } : { info: 'could not check' };
   }
 }
 

@@ -239,6 +239,18 @@ test('S3 a fenced Surface line adds nothing next to a real one', () => {
   wouldDeny(call({ brief, file: path.join(repo, 'fenced.txt') }));
 });
 
+test('S3 an indented Surface line is not a declaration: no Surface line in the brief', () => {
+  const repo = folder('repo');
+  info(call({ brief: B('  Surface: a.txt'), cwd: repo, file: path.join(repo, 'a.txt') }), /no Surface line in the brief/);
+});
+
+test('S3 an indented Surface line adds nothing next to a real one', () => {
+  const repo = folder('repo');
+  const brief = B(`Surface root: ${fwd(repo)}`, 'Surface: real.txt', '  Surface: indented.txt');
+  silent(call({ brief, file: path.join(repo, 'real.txt') }));
+  wouldDeny(call({ brief, file: path.join(repo, 'indented.txt') }));
+});
+
 test('S3 a literal [id] entry allows exactly that file', () => {
   const repo = folder('repo');
   const brief = briefWith(repo, 'app/[id]/page.tsx');
@@ -338,6 +350,38 @@ test('S4 deny an edit that goes through a junction leading outside the allowed f
   wouldDeny(call({ brief, file: path.join(link, 'f.txt') }));
 });
 
+// A link whose target is gone: realpath fails with ENOENT, so the link itself must be read.
+function dangling(parent, name, targetParent) {
+  const target = path.join(targetParent, `gone-${++n}`);
+  fs.mkdirSync(target);
+  fs.symlinkSync(target, path.join(parent, name), 'junction');
+  fs.rmdirSync(target);
+  return path.join(parent, name);
+}
+
+test('S4 deny an edit through a dangling junction that pointed outside the allowed folder', () => {
+  const allowed = folder('allowed');
+  const link = dangling(allowed, 'dang', folder('outside'));
+  wouldDeny(call({ brief: B(`Surface: ${fwd(allowed)}/`), file: path.join(link, 'f.txt') }));
+});
+
+test('S4 allow an edit through a dangling junction that pointed into another allowed folder', () => {
+  const allowed = folder('allowed');
+  const other = folder('other');
+  const link = dangling(allowed, 'dang', other);
+  const brief = B(`Surface: ${fwd(allowed)}/`, `Surface: ${fwd(other)}/`);
+  silent(call({ brief, file: path.join(link, 'f.txt') }));
+});
+
+test('S4 deny an edit through a chain of links that never ends', () => {
+  const allowed = folder('allowed');
+  const a = path.join(allowed, 'ja');
+  const b = path.join(allowed, 'jb');
+  fs.symlinkSync(b, a, 'junction');
+  fs.symlinkSync(a, b, 'junction');
+  wouldDeny(call({ brief: B(`Surface: ${fwd(allowed)}/`), file: path.join(a, 'f.txt') }));
+});
+
 test('S4 deny an edit of a file symlink that leads outside the allowed folder', (t) => {
   const allowed = folder('allowed');
   const outside = folder('outside');
@@ -352,6 +396,14 @@ test('S4 deny an edit of a file symlink that leads outside the allowed folder', 
     throw e;
   }
   wouldDeny(call({ brief, file: path.join(allowed, 'l.txt') }));
+});
+
+test('S4 a Surface entry on a drive that does not exist matches nothing and the others still count', { skip: process.platform !== 'win32' }, () => {
+  const repo = folder('repo');
+  const missing = [...'ZYXWVUTSRQPONMLKJIHGFEDCBA'].find((c) => !fs.existsSync(`${c}:\\`));
+  const brief = B(`Surface root: ${fwd(repo)}`, `Surface: ${missing}:/x/`, 'Surface: allowed/');
+  silent(call({ brief, file: path.join(repo, 'allowed', 'f.txt') }));
+  wouldDeny(call({ brief, file: path.join(repo, 'elsewhere', 'f.txt') }));
 });
 
 for (const tool of ['Write', 'Edit', 'MultiEdit']) {

@@ -28,6 +28,7 @@
   "hook:precompact-nudge": { "trigger": "none", "evidence": "runs", "maxAgeDays": 7 },
   "hook:publish-guard": { "trigger": "tool_use:settings", "evidence": "runs", "maxAgeDays": 7 },
   "hook:sensitive-path-guard": { "trigger": "tool_use:settings", "evidence": "runs", "maxAgeDays": 7 },
+  "hook:surface-guard": { "trigger": "tool_use:settings", "evidence": "runs", "maxAgeDays": 7 },
   "hook:task-close-check": { "trigger": "none", "evidence": "ledger:close", "maxAgeDays": 7 },
   "hook:watchdog-auto-start": { "trigger": "agent_launch:background", "evidence": "runs", "maxAgeDays": 7 },
   "hook:worker-report": { "trigger": "none", "evidence": "runs", "maxAgeDays": 7 },
