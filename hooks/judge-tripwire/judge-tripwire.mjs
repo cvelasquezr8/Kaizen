@@ -49,11 +49,17 @@ function repoOf(dir) {
 
 // The target of a shell `>`, `>>` or `tee`: a plain path token only. A variable, a substitution, a glob, `~` or a file descriptor cannot be
 // resolved from the text, so it is skipped rather than guessed.
-const REDIRECT = /(?:^|[\s;&|(])\d*>>?\s*("[^"]+"|'[^']+'|[^\s;&|<>()"'`]+)|\btee\s+(?:-\S+\s+)*("[^"]+"|'[^']+'|[^\s;&|<>()"'`-][^\s;&|<>()"'`]*)/g;
+// A `>` needs no space before it (`cmd>out`, `cmd 2>err`); `>&2` and `2>&1` name a descriptor, and `&` cannot start a path token, so they match nothing.
+// Every operand of `tee` is a target, up to the next `;`, `&`, `|`, `)` or redirect. A quoted `>` in a string may add a file: that only inspects one more.
+const TOKEN = String.raw`"[^"]+"|'[^']+'|[^\s;&|<>()"'` + '`' + ']+';
+const REDIRECT = new RegExp(String.raw`>>?\s*(${TOKEN})`, 'g');
+const TEE = new RegExp(String.raw`\btee((?:\s+(?!\d+>)(?:${TOKEN}))+)`, 'g');
 function shellTargets(command) {
   const out = [];
-  for (const m of command.matchAll(REDIRECT)) {
-    const token = (m[1] ?? m[2]).replace(/^["']|["']$/g, '');
+  const tokens = [...command.matchAll(REDIRECT)].map((m) => m[1]);
+  for (const m of command.matchAll(TEE)) tokens.push(...m[1].match(new RegExp(TOKEN, 'g')).filter((o) => !o.startsWith('-')));
+  for (const raw of tokens) {
+    const token = raw.replace(/^["']|["']$/g, '');
     if (token && !/[$`*?~&]/.test(token) && token !== '/dev/null') out.push(token);
   }
   return out;

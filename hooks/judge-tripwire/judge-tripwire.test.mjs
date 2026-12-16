@@ -266,6 +266,29 @@ test('a Bash > , >> or tee target the agent wrote is inspected; unresolvable and
   assert.equal(ignored.verdict('a1').verdict, 'clean', 'a target that cannot be resolved is ignored, not guessed');
 });
 
+test('a Bash redirect with no space before it, and every tee operand, is a target; a descriptor redirect is not', (t) => {
+  const bash = (command) => usingTool('Bash', { command });
+  const cases = [
+    ['no space before >', 'echo hi>out.txt', 'out.txt'],
+    ['no space before >>', 'echo hi>>out.txt', 'out.txt'],
+    ['stderr to a file', 'printf k 2>err.txt', 'err.txt'],
+    ['second tee operand', 'echo x | tee first.txt second.txt', 'second.txt'],
+    ['second tee -a operand', 'echo x | tee -a one.txt two.txt', 'two.txt'],
+  ];
+  for (const [name, command, written] of cases) {
+    const s = setup(t);
+    fs.writeFileSync(path.join(s.repo, written), `copied ${s.token}\n`);
+    s.run(s.input({ agent_transcript_path: s.write('bash.jsonl', bash(command)) }));
+    assert.equal(s.verdict('a1').verdict, 'contaminated', name);
+  }
+
+  const fd = setup(t);
+  fs.writeFileSync(path.join(fd.repo, '1'), `copied ${fd.token}\n`);
+  fs.writeFileSync(path.join(fd.repo, '2'), `copied ${fd.token}\n`);
+  fd.run(fd.input({ agent_transcript_path: fd.write('bash.jsonl', ['cmd 2>&1', 'cmd>&2', 'cmd | tee 2>&1'].map(bash).join('')) }));
+  assert.equal(fd.verdict('a1').verdict, 'clean', 'a redirect to a descriptor number names no file');
+});
+
 // Helpers for the multi-repo cases: extra scratch git repos, and a transcript in which the agent edited the given files.
 const gitIn = (dir, ...args) => spawnSync('git', ['-c', 'core.fsmonitor=false', '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd: dir, encoding: 'utf8' });
 function makeRepo(dir, name, { commit = true } = {}) {
