@@ -10,7 +10,7 @@ Sources (paraphrased, not copied):
 Idea: a rule is not kept because it sounds right. It is kept because the same task, run again with the change, comes out better. The model weights never change; only the harness does (prompts, skills, scripts, hooks, memory). (not yet practiced)
 
 ## Signals
-Run the loop only on one of these (not yet practiced):
+(not yet practiced) Run the loop only on one of these:
 - an owner correction;
 - a CONFIRMED finding (see `method/judges.md`);
 - a task that needed more than one fix.
@@ -18,7 +18,7 @@ Run the loop only on one of these (not yet practiced):
 No signal, no loop. Do not run it for taste or for fun.
 
 ## Trace
-The orchestrator keeps the trail of the worker run that failed. Record: (not yet practiced)
+(not yet practiced) The orchestrator keeps the trail of the worker run that failed. Record:
 - commands that failed;
 - files opened that were not needed, and files that should have been opened and were not;
 - documentation read but not applied (item folder docs, or brain pages when one exists);
@@ -27,7 +27,7 @@ The orchestrator keeps the trail of the worker run that failed. Record: (not yet
 Had the worker done these right the first time, the result would have been better. Today nobody reads this trail; the loop does.
 
 ## Editors
-Two editors read the trace and the final result, then propose harness changes. (not yet practiced)
+(not yet practiced) Two editors read the trace and the final result, then propose harness changes.
 - Process editor: how the agent worked (order of steps, skipped checks, wasted reads).
 - Domain editor: business logic and its docs in the item folder or the brain (a missing rule, a wrong doc, a gap that should have been registered).
 - Both are blind to the hidden score and to the judge's tests (`method/judges.md`). They are never given the orchestrator-only score file.
@@ -45,7 +45,7 @@ Test each proposal before it is kept.
 - Run the probe in an isolated copy or temp folder; never on the owner's live data.
 
 ## Compose
-The orchestrator reads the probe results and decides. (not yet practiced)
+(not yet practiced) The orchestrator reads the probe results and decides.
 - KEEP_BASE (adopt nothing, keep the harness as it was) is a valid result, not a failure.
 - Adopt at most one change per round: one the probe shows helps, with control outcome accept. A second helpful one waits for a later round.
 - Check the adopted change does not contradict an earlier lesson or a rule in CORE.md.
@@ -69,7 +69,7 @@ The orchestrator reads the probe results and decides. (not yet practiced)
 Read the library before proposing a change; a dropped idea needs new evidence to return.
 
 ## Ladder
-Put a lesson where it will be followed. Move up only when the lower step was skipped. (not yet practiced)
+(not yet practiced) Put a lesson where it will be followed. Move up only when the lower step was skipped.
 1. Skill: a loadable procedure. Example: a worker keeps forgetting to pin existing behavior with a test, so the test-first skill gets an explicit step.
 2. Script: code that does the step. Example: the skill was read and skipped, so a script runs the differential check and prints the diff of outputs.
 3. Hook: the harness runs the script. Example: the script was forgotten, so a hook on task close runs it.

@@ -65,11 +65,11 @@ Command: `node tools/metrics/metrics.mjs record <item-dir> <kind> key=value ...`
 Only on the owner's order (`hub-worker` skill): the hub is this Opus session, the worker his other Sonnet session. The worker takes every work decision from the hub, never commits, and stops at its quota limit with a handoff file.
 
 ## Skills precedence
-- Map an installed skill's steps onto these roles: its "implementer" is the worker, its "reviewer" an auditor, its "controller" the orchestrator. (guidance)
+- (guidance) Map an installed skill's steps onto these roles: its "implementer" is the worker, its "reviewer" an auditor, its "controller" the orchestrator.
 - A skill's reviewer never replaces the two auditors. Plans live in the feature document.
 - A verifier's probes are test requirements; the worker writes the test code.
 
 ## Blocking choices
-- Relay a worker's or tool's blocking choice to the owner as a whole: why input is needed, every group header and question in order, every option label and description, the selection mode and the allowed answer syntax. Never summarize, reorder, merge or pick one. (guidance)
+- (guidance) Relay a worker's or tool's blocking choice to the owner as a whole: why input is needed, every group header and question in order, every option label and description, the selection mode and the allowed answer syntax. Never summarize, reorder, merge or pick one.
 - Then stop: do no work that depends on the choice until a valid answer arrives.
 - Accept only an answer inside the choice's allowed set. On an invalid answer, present the whole choice again and wait.

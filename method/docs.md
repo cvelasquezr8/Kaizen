@@ -10,7 +10,7 @@ Every worked topic gets two docs, written when the topic is worked and updated w
 Future questions are answered from these docs first (Docs first, see `method/brain.md`).
 
 ## Domain axes
-- Classify docs by the project's domain axes, from the broadest to the narrowest. Each project picks its own. (not yet practiced)
+- (not yet practiced) Classify docs by the project's domain axes, from the broadest to the narrowest. Each project picks its own.
 - Example, an insurance rater: line of business, then carrier. Path: `<item folder>/docs/<line of business>/<carrier>/technical.md` and `.../business.md`.
 - Another domain uses other axes (for example product, then region). Write the chosen axes once in the item folder `docs/index.md` (and the brain index when one exists).
 

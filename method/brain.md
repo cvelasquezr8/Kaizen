@@ -20,7 +20,7 @@ Core rule: see CORE.md, Memory and brain. This file holds the detail.
 - With the file fallback there is no resolver: the project id is the repository folder name made canonical (lowercase letters, digits and dashes). When the working directory is not inside a repository, ask the owner which project to use.
 
 ## Docs first
-(guidance) Kaizen works the same without a brain. The item folder is always the home of an item's knowledge, and future questions are answered from it before the code; the `hooks/item-context/item-context.mjs` hook loads it when an item is named. Without a brain the item folder holds:
+Kaizen works the same without a brain. The item folder is always the home of an item's knowledge, and future questions are answered from it before the code (guidance); the `hooks/item-context/item-context.mjs` hook loads it when an item is named. Without a brain the item folder holds:
 - `brief.md`: the business brief (`templates/brief.md`).
 - `teach-back.md`: the teach-back, the business doc draft.
 - `inbox/`: raw research.
@@ -43,14 +43,14 @@ A brain is an optional index on top of the item folders: it makes searching docu
 - `domain/<axis-1>/<axis-2>/`: links to, or copies of, the item folder docs.
 
 ## Graph queries
-- Tool: graphify (see `catalog/mcp.md`). It turns code, docs and PDFs into one queryable graph. It works without a brain: build it over the code and the item folders. (not yet practiced)
+- (not yet practiced) Tool: graphify (see `catalog/mcp.md`). It turns code, docs and PDFs into one queryable graph. It works without a brain: build it over the code and the item folders.
 - Build once per project: `/graphify .` in the assistant. Rebuild after large changes.
 - Then ask: `graphify query "<question>"`, `graphify path "<A>" "<B>"`, `graphify explain "<X>"`.
 - The `.md` files stay the source of truth. The graph is how you query them, never a replacement.
 - Check the graph is not stale before trusting it. If it is, rebuild or read the files.
 
 ## Inbox and gaps
-Idea of inbox plus gaps plus a wiki from https://github.com/ericrisco/rsc-harness. Both live in the item folder (Docs first). (not yet practiced)
+(not yet practiced) Idea of inbox plus gaps plus a wiki from https://github.com/ericrisco/rsc-harness. Both live in the item folder (Docs first).
 - `inbox/`: raw research lands here first (links, notes, query results). Consolidate it into topic pages, then clear it.
 - `gaps.md`: every unknown, with how to close it (a query to run, a person to ask, a file to read). Use `templates/gaps.md`.
 - A blocking gap stops plan approval until closed.

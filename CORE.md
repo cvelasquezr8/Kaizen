@@ -2,7 +2,7 @@
 Always-on core of the Kaizen working method. Information only: it installs and runs nothing.
 Adopt it by copying this file into `~/.claude/CLAUDE.md`. Everything not here loads on demand through the last table.
 Status: v1 (method docs, templates, roadmap and changelog exist).
-Practice: a rule is proven only when a hook (`catalog/hooks.md`) or a check (`checks/`) keeps it. `(guidance)` marks a rule that rests on judgment and leaves no record; `(not yet practiced)` marks a rule the records show skipped; either marker on a section's first line covers the section. Catalog rows say `Not yet practiced`, `Log mode` (the guard records what it would deny; only the rules set to enforce, and the critical and judge rules in every mode, deny) or `Known defect`. An unmarked rule is kept at least in part, not proven on every task: no close check proves each task's Done means yet.
+Practice: a rule is proven only when a hook (`catalog/hooks.md`) or a check (`checks/`) keeps it. `(guidance)` marks a rule that rests on judgment and leaves no record; `(not yet practiced)` marks a rule the records show skipped; a marker that starts a section's first line covers the section, elsewhere it covers its line. Catalog rows say `Not yet practiced`, `Log mode` (the guard records what it would deny; only the rules set to enforce, and the critical and judge rules in every mode, deny) or `Known defect`. An unmarked rule is kept at least in part, not proven on every task: no close check proves each task's Done means yet.
 Every path in the last table is relative to the Kaizen repo root. Whoever adopts this file clones the repo and writes its local path in place of the placeholder below.
 KAIZEN_ROOT=<local path of your Kaizen clone>
 

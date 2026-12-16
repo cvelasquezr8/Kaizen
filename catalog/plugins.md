@@ -3,7 +3,7 @@
 Information only: Claude Code plugins in the setup, what each is for and how an agent or person gets it. Nothing here installs anything.
 Evidence date: 2026-12-04 (767 transcripts, last 60 days). Use = plugin skill and agent activity in that window.
 
-Third-party plugins go through the install gate (`hooks/install-gate`). `claude plugin marketplace add` only clones the marketplace (nothing is enabled); the plugin is installed after its folder in that clone is scanned, reviewed and checked against what is already installed. Tools: `tools/skill-scan` in the Kaizen clone, or `~/.claude/kaizen/tools/skill-scan` once installed. Run each step as its own command, never chained with the install:
+Third-party plugins go through the install gate (`hooks/install-gate`). Not yet practiced (2026-12-15): no skill-scan run since 2026-12-01. `claude plugin marketplace add` only clones the marketplace (nothing is enabled); the plugin is installed after its folder in that clone is scanned, reviewed and checked against what is already installed. Tools: `tools/skill-scan` in the Kaizen clone, or `~/.claude/kaizen/tools/skill-scan` once installed. Run each step as its own command, never chained with the install:
 1. `claude plugin marketplace add <source>`.
 2. `node tools/skill-scan/skill-scan.mjs scan ~/.claude/plugins/marketplaces/<marketplace>/<plugin folder>` (the folder is the plugin's `source` in the marketplace's `.claude-plugin/marketplace.json`). It prints the digest. CRITICAL is never installed.
 3. A validator that did not fetch it reads the folder and the scan result: `node tools/skill-scan/skill-scan.mjs review --digest <digest> --reviewer validator --report <file>`.

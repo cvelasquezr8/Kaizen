@@ -59,13 +59,13 @@ A counterexample is a contradiction: the rule becomes a blocking GAP until the o
 Before approval, explain the business logic to the owner in plain words: short sentences, the owner's language, the glossary terms defined, at least one example with real numbers. Store it in the item folder as the business doc draft (`teach-back.md`, `method/brain.md`). The owner confirms or corrects. A correction is logged verbatim, the brief is updated, and the teach-back repeats until the owner confirms. (not yet practiced)
 
 ## Question rounds
-- Numbered questions, each with a recommended answer and a one-line reason. (guidance)
+- (guidance) Numbered questions, each with a recommended answer and a one-line reason.
 - Only real decisions: product choices, priorities, accepted risks, business rules no source can settle. Facts go to research.
 - Group into rounds the owner can read in one pass (about five). Wait for the answers.
 - Log each answer verbatim. An answer about existing behavior is OWNER-SAID until verified. A decision about desired behavior goes to Specs.
 
 ## Exit criteria
-Discovery exits only when all hold (not yet practiced):
+(not yet practiced) Discovery exits only when all hold:
 - No blocking gap is open, and the challenge step ran wherever an uncertainty signal appeared.
 - The owner confirmed the shared understanding (teach-back).
 - The brief and teach-back are stored in the item folder, and memory is saved.
