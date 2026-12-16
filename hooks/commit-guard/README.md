@@ -18,6 +18,7 @@ Each rule name is also the name a hatch uses (`# kaizen-allow <rule>: <reason>` 
 | `protected-branch` | a commit on `main`, `master`, `developer` or `develop` |
 | `unapproved-work` | main thread only: the repository or branch is not in `approved-work.json`, the entry expired, the file is missing, or HEAD is detached. The hatch reason must quote the owner in double quotes |
 | `unreadable-message` | `ask`, not deny: the message comes from `$(command)`, a variable, `-F -` without a heredoc, or a file that cannot be read. A single-quoted message is plain text (`-m 'fix: quote `npm ci` in docs'`), so it is read |
+| `missing-folder` | `ask`, not deny: a `cd` target or `-C` folder of the command does not exist yet (`cd new && git init && git commit`), so there is no repository to inspect. The reason names the kind (`cd target` or `-C folder`), never the path. An existing folder that is not a repository is still an infrastructure failure |
 | `private-terms-missing` | not a deny: logged as `info` once per guard home when `private-terms.txt` does not exist, and the private-term check is skipped |
 
 ## Where the text comes from
@@ -27,7 +28,7 @@ Each rule name is also the name a hatch uses (`# kaizen-allow <rule>: <reason>` 
 - `approved-work.json` (`[{ "repo": "<absolute path>", "branch": "<name>", "plan": "<path>", "until": "<date>" }]`) and `private-terms.txt` live in the guard home (`~/.claude/kaizen/state/approved-work.json` and `~/.claude/kaizen/private-terms.txt`). `until` is a date (valid through that day) or a full timestamp.
 
 ## Behavior notes
-- Any git failure (git missing, a timeout, not a repository, a bad folder) and an unreadable `approved-work.json` are infrastructure failures: reason on stderr, exit 1. Register the guard with `onFailure: "block"` so that blocks the commit.
+- Any git failure (git missing, a timeout, not a repository, a bad folder; a `cd` or `-C` folder that does not exist yet is the `missing-folder` ask instead) and an unreadable `approved-work.json` are infrastructure failures: reason on stderr, exit 1. Register the guard with `onFailure: "block"` so that blocks the commit.
 - Subagents are not asked for approval here (`danger-guard` denies their commits); their messages and added lines are still checked.
 - Deliberate limits: a message built by a script or a PowerShell here-string is unreadable (`ask`); a bare `S3` or `L2` (an AWS service, a cache level) is not an id for this guard; `git commit` run through an alias is not seen.
 

@@ -294,6 +294,33 @@ test('any git error is an infrastructure failure: exit 1 with a reason and no ou
   for (const bad of ['', 'not json']) assert.equal((await send('', { raw: bad })).status, 1);
 });
 
+// A folder the command has not created yet leaves no repository to inspect: ask, with a fixed word for the folder and never its path.
+const ASK_MISSING = [
+  ['cd <R>/new-dir && git init -q -b feat/x rp && git -C rp add a && git -C rp commit -m "feat: x"', {}, 'cd target'],
+  ['cd <R>/new-dir && git commit -m "feat: x"', {}, 'cd target'],
+  ['git -C no-such-folder commit -m "feat: x"', {}, '-C folder'],
+  ['git -C <R>/new-dir commit -m "feat: x"', {}, '-C folder'],
+  ['cd <REPO> && git -C no-such-folder commit -m "feat: x"', { cwd: R }, '-C folder'],
+];
+test('a cd target or -C folder that does not exist yet is an ask that names the kind of folder, not the path', async () => {
+  for (const [cmd, opts, kind] of ASK_MISSING) {
+    const r = await send(cmd, opts);
+    assert.equal(problem(r, 'ask', 'missing-folder'), '', cmd);
+    assert.match(r.decision.permissionDecisionReason, new RegExp(`^The folder ${kind} does not exist yet, so the commit cannot be inspected\\. Recover: \\S`), cmd);
+    assert.ok(!r.decision.permissionDecisionReason.includes('new-dir') && !r.decision.permissionDecisionReason.includes('no-such-folder'), 'no path in the reason');
+    assert.ok(!JSON.stringify(r.log).includes('new-dir') && !JSON.stringify(r.log).includes('no-such-folder'), 'no path in the log');
+    assert.equal(r.stderr, '', cmd);
+  }
+});
+
+test('an existing folder that is not a repository, reached by cd or -C, is still an infrastructure failure', async () => {
+  for (const cmd of ['cd <R> && git commit -m "feat: x"', 'git -C <R> commit -m "feat: x"']) {
+    const r = await send(cmd);
+    assert.deepEqual([r.status, r.stdout], [1, ''], cmd);
+    assert.match(r.stderr, /^commit-guard: git /, cmd);
+  }
+});
+
 test('a forced failure (the crash switch of the guard core) exits 1 with a reason and no output', async () => {
   const r = await send('echo hi', { env: { KAIZEN_GUARD_FORCE_FAIL: 'commit-guard' } });
   assert.deepEqual([r.status, r.stdout], [1, '']);

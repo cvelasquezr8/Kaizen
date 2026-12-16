@@ -30,8 +30,16 @@ const ownerQuote = (reason) => /["“][^"”]{3,}["”]/.test(reason);
 
 const NAMES = [
   'commit-format', 'ai-attribution', 'internal-id', 'workflow-phrase', 'private-term', 'secret-token', 'diff-internal-id', 'diff-secret-token',
-  'staged-sensitive', 'protected-branch', 'unapproved-work', 'unreadable-message', 'private-terms-missing',
+  'staged-sensitive', 'protected-branch', 'unapproved-work', 'unreadable-message', 'private-terms-missing', 'missing-folder',
 ];
+
+// Only ENOENT means "not created yet"; any other stat error is not a missing folder and stays an error.
+function missing(dir) {
+  try { fs.statSync(dir); return false; } catch (e) {
+    if (e.code === 'ENOENT') return true;
+    throw e;
+  }
+}
 
 // git in `dir`. Any failure is an error: a commit that cannot be inspected is not let through.
 function git(dir, env, args, okStatus = [0]) {
@@ -128,16 +136,24 @@ function analyze(ctx) {
   };
 
   let cwd = typeof input.cwd === 'string' && input.cwd ? input.cwd : process.cwd();
+  let moved = false; // a cd in the command changed the folder
   for (const c of parse(command, input.tool_name === 'PowerShell' ? 'powershell' : 'sh').commands) {
     if (CHDIR.has(c.name)) {
       const dir = c.argv[1];
-      if (dir && !/[$%`]/.test(dir)) cwd = normalizePath(dir, { cwd });
+      if (dir && !/[$%`]/.test(dir)) { cwd = normalizePath(dir, { cwd }); moved = true; }
       continue;
     }
     if (c.name !== 'git') continue;
     const { sub, rest, dirs, repo } = gitArgs(c.argv);
     if (sub !== 'commit') continue;
     const dir = dirs.reduce((base, d) => normalizePath(d, { cwd: base }), cwd);
+    // A folder the command itself names (cd or -C) may not exist yet (`cd new && git init && git commit`): there is no repository
+    // to inspect, and spawning git there would crash. The hook's own folder is not checked: if it is gone, that stays an error.
+    const gone = dirs.length && !missing(cwd) ? '-C folder' : moved && missing(cwd) ? 'cd target' : '';
+    if (gone && missing(dir)) {
+      add('missing-folder', 'ask', `The folder ${gone} does not exist yet, so the commit cannot be inspected.`, 'create the folder before the commit and commit in a separate command, or ask the owner.');
+      continue;
+    }
     const env = {};
     const given = { ...c.env, ...repo }; // the command-line options win over an environment prefix, as in git
     for (const k of ['GIT_DIR', 'GIT_INDEX_FILE', 'GIT_WORK_TREE']) if (given[k] && !/[$%`]/.test(given[k])) env[k] = normalizePath(given[k], { cwd: dir });
