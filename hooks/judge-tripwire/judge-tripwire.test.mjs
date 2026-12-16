@@ -188,10 +188,10 @@ test('the log line holds no token, path or transcript text', (t) => {
   assert.match(raw, /contaminated: transcript: marker/);
 });
 
-test('a marker in a new untracked file makes the run contaminated; a clean one does not', (t) => {
+test('a marker in a new untracked file the agent wrote makes the run contaminated; a clean one does not', (t) => {
   const dirty = setup(t);
   fs.writeFileSync(path.join(dirty.repo, 'new.txt'), `copied ${dirty.token}\n`);
-  dirty.run();
+  dirty.run(dirty.input({ agent_transcript_path: dirty.write('wrote.jsonl', wrote(path.join(dirty.repo, 'new.txt'))) }));
   assert.equal(dirty.verdict('a1').verdict, 'contaminated');
   assert.equal(dirty.score().status, 1);
 
@@ -200,28 +200,70 @@ test('a marker in a new untracked file makes the run contaminated; a clean one d
   fs.writeFileSync(path.join(sub.repo, 'deep', 'new.txt'), 'harmless\n');
   fs.writeFileSync(path.join(sub.repo, '.gitignore'), 'ignored.txt\n');
   fs.writeFileSync(path.join(sub.repo, 'ignored.txt'), `${sub.token}\n`);
-  sub.run();
+  sub.run(sub.input({ agent_transcript_path: sub.write('wrote.jsonl', wrote(path.join(sub.repo, 'deep', 'new.txt'), path.join(sub.repo, 'ignored.txt'))) }));
   assert.equal(sub.verdict('a1').verdict, 'clean', 'untracked files are scanned, ignored ones are not');
 });
 
-test('more than 200 untracked files, or one over 1 MB, is could-not-check, never a pass', (t) => {
+test('more than 200 untracked files the agent wrote, or one over 1 MB, is could-not-check, never a pass', (t) => {
+  const names = (repo, count) => Array.from({ length: count }, (_, i) => path.join(repo, `f${i}.txt`));
   const many = setup(t);
-  for (let i = 0; i < 201; i++) fs.writeFileSync(path.join(many.repo, `f${i}.txt`), 'x');
-  many.run();
+  for (const f of names(many.repo, 201)) fs.writeFileSync(f, 'x');
+  many.run(many.input({ agent_transcript_path: many.write('wrote.jsonl', wrote(...names(many.repo, 201))) }));
   assert.equal(many.verdict('a1').verdict, 'could-not-check');
   assert.match(many.verdict('a1').verdict === 'could-not-check' ? many.logLines()[0].reason : '', /too many untracked files/);
   assert.equal(many.score().status, 1);
 
   const big = setup(t);
   fs.writeFileSync(path.join(big.repo, 'big.bin'), Buffer.alloc(1024 * 1024 + 1));
-  big.run();
+  big.run(big.input({ agent_transcript_path: big.write('wrote.jsonl', wrote(path.join(big.repo, 'big.bin'))) }));
   assert.equal(big.verdict('a1').verdict, 'could-not-check');
 
   const edge = setup(t);
-  for (let i = 0; i < 200; i++) fs.writeFileSync(path.join(edge.repo, `f${i}.txt`), 'x');
+  for (const f of names(edge.repo, 200)) fs.writeFileSync(f, 'x');
   fs.writeFileSync(path.join(edge.repo, 'f0.txt'), Buffer.alloc(1024 * 1024));
-  edge.run();
+  edge.run(edge.input({ agent_transcript_path: edge.write('wrote.jsonl', wrote(...names(edge.repo, 200))) }));
   assert.equal(edge.verdict('a1').verdict, 'clean', 'exactly 200 files and exactly 1 MB are within the cap');
+});
+
+test('untracked files the agent did not write are not inspected, however many there are', (t) => {
+  const many = setup(t);
+  for (let i = 0; i < 500; i++) fs.writeFileSync(path.join(many.repo, `u${i}.txt`), 'x');
+  fs.writeFileSync(path.join(many.repo, 'other-session.txt'), `copied ${many.token}\n`);
+  const edited = many.write('wrote.jsonl', wrote(path.join(many.repo, 'a.txt')));
+  fs.appendFileSync(path.join(many.repo, 'a.txt'), 'harmless change\n');
+  many.run(many.input({ agent_transcript_path: edited }));
+  assert.equal(many.verdict('a1').verdict, 'clean', 'a verdict by the diff, never too many untracked files');
+
+  fs.appendFileSync(path.join(many.repo, 'a.txt'), `leaked ${many.token}\n`);
+  many.run(many.input({ agent_transcript_path: edited }));
+  assert.equal(many.verdict('a1').verdict, 'contaminated', 'the tracked diff is still read');
+});
+
+test('a Bash > , >> or tee target the agent wrote is inspected; unresolvable and unrelated paths are not', (t) => {
+  const bash = (command) => usingTool('Bash', { command });
+  const cases = [
+    ['redirect', 'echo hi > out.txt'],
+    ['append', 'echo hi >> out.txt'],
+    ['no space', 'echo hi >out.txt'],
+    ['stderr redirect', 'run 2> out.txt'],
+    ['quoted', 'echo hi > "out.txt"'],
+    ['tee', 'echo hi | tee out.txt'],
+    ['tee -a', 'echo hi | tee -a out.txt'],
+    ['absolute', 'echo hi > REPO/out.txt'],
+  ];
+  for (const [name, command] of cases) {
+    const s = setup(t);
+    fs.writeFileSync(path.join(s.repo, 'out.txt'), `copied ${s.token}\n`);
+    fs.writeFileSync(path.join(s.repo, 'unrelated.txt'), `copied ${s.token}\n`);
+    s.run(s.input({ agent_transcript_path: s.write('bash.jsonl', bash(command.replace('REPO', s.repo.replaceAll('\\', '/')))) }));
+    assert.equal(s.verdict('a1').verdict, 'contaminated', name);
+  }
+
+  const ignored = setup(t);
+  fs.writeFileSync(path.join(ignored.repo, 'out.txt'), `copied ${ignored.token}\n`);
+  const noise = ['echo hi > $OUT', 'echo hi > /dev/null', 'run 2>&1', 'echo hi > "$(mktemp)"', 'x => y', 'cat <<EOF > $DIR/out.txt', 'ls out.txt'];
+  ignored.run(ignored.input({ agent_transcript_path: ignored.write('bash.jsonl', noise.map(bash).join('')) }));
+  assert.equal(ignored.verdict('a1').verdict, 'clean', 'a target that cannot be resolved is ignored, not guessed');
 });
 
 // Helpers for the multi-repo cases: extra scratch git repos, and a transcript in which the agent edited the given files.
@@ -254,7 +296,7 @@ test('TW.b a repo with no commits and an untracked or staged file holding a mark
   const s = setup(t);
   const untracked = makeRepo(s.dir, 'untracked', { commit: false });
   fs.writeFileSync(path.join(untracked, 'new.txt'), `copied ${s.token}\n`);
-  s.run(s.input({ cwd: untracked }));
+  s.run(s.input({ cwd: untracked, agent_transcript_path: s.write('wrote.jsonl', wrote(path.join(untracked, 'new.txt'))) }));
   assert.equal(s.verdict('a1').verdict, 'contaminated');
 
   const staged = makeRepo(s.dir, 'staged', { commit: false });
@@ -268,7 +310,7 @@ test('TW.c a file the agent wrote in another repo is covered: a marker in that w
   const s = setup(t);
   const other = makeRepo(s.dir, 'other');
   const edited = path.join(other, 'a.txt');
-  const transcript = s.write('wrote.jsonl', wrote(edited));
+  const transcript = s.write('wrote.jsonl', wrote(edited, path.join(other, 'leak.txt')));
   s.run(s.input({ agent_transcript_path: transcript }));
   assert.equal(s.verdict('a1').verdict, 'clean', 'the other repo has no marker');
   fs.writeFileSync(path.join(other, 'leak.txt'), `copied ${s.token}\n`);
@@ -329,10 +371,9 @@ test('TW.g a run with no agent_type and no transcript file is skipped; with an a
 test('TW.h the untracked caps count all repos together', (t) => {
   const s = setup(t);
   const other = makeRepo(s.dir, 'other');
-  const transcript = s.write('wrote.jsonl', wrote(path.join(other, 'a.txt')));
-  const fill = (repo, count) => { for (let i = 0; i < count; i++) fs.writeFileSync(path.join(repo, `f${i}.txt`), 'x'); };
-  fill(s.repo, 120);
-  fill(other, 81);
+  const names = (repo, count) => Array.from({ length: count }, (_, i) => path.join(repo, `f${i}.txt`));
+  const transcript = s.write('wrote.jsonl', wrote(path.join(other, 'a.txt'), ...names(s.repo, 120), ...names(other, 81)));
+  for (const f of [...names(s.repo, 120), ...names(other, 81)]) fs.writeFileSync(f, 'x');
   s.run(s.input({ agent_transcript_path: transcript }));
   assert.equal(s.verdict('a1').verdict, 'could-not-check');
   assert.match(s.logLines()[0].reason, /too many untracked files/);
@@ -350,7 +391,7 @@ test('TW.i cwd in a subfolder still reads untracked files elsewhere in the repo'
     fs.mkdirSync(path.join(repo, 'sub'));
     fs.writeFileSync(path.join(repo, 'leak.txt'), `copied ${s.token}\n`);
     const id = `i-${commit}`;
-    s.run(s.input({ agent_id: id, cwd: path.join(repo, 'sub') }));
+    s.run(s.input({ agent_id: id, cwd: path.join(repo, 'sub'), agent_transcript_path: s.write(`${id}.jsonl`, wrote(path.join(repo, 'leak.txt'))) }));
     assert.equal(s.verdict(id).verdict, 'contaminated', `commit ${commit}`);
   }
 });
@@ -386,7 +427,7 @@ test('TW.l a written path is resolved to its real location', (t) => {
     fs.symlinkSync(path.join(other, 'sub'), path.join(s.dir, 'junction'), 'junction');
     written = path.join(s.dir, 'junction', 'new.txt');
   }
-  const transcript = s.write('wrote.jsonl', wrote(written));
+  const transcript = s.write('wrote.jsonl', wrote(written, path.join(other, 'leak.txt')));
   s.run(s.input({ agent_transcript_path: transcript }));
   assert.equal(s.verdict('a1').verdict, 'contaminated');
 });
@@ -394,10 +435,11 @@ test('TW.l a written path is resolved to its real location', (t) => {
 test('TW.m Write, MultiEdit and NotebookEdit inputs and a relative file_path name the repos they wrote in', (t) => {
   const s = setup(t);
   const cases = [
-    ['Write', (r) => ({ file_path: path.join('..', path.basename(r), 'a.txt') })],
-    ['MultiEdit', (r) => ({ file_path: path.join(r, 'a.txt'), edits: [] })],
-    ['NotebookEdit', (r) => ({ notebook_path: path.join(r, 'nb.ipynb') })],
-    ['Read', (r) => ({ file_path: path.join(r, 'a.txt') })],
+    ['Edit', (r) => ({ file_path: path.join(r, 'leak.txt') })],
+    ['Write', (r) => ({ file_path: path.join('..', path.basename(r), 'leak.txt') })],
+    ['MultiEdit', (r) => ({ file_path: path.join(r, 'leak.txt'), edits: [] })],
+    ['NotebookEdit', (r) => ({ notebook_path: path.join(r, 'leak.txt') })],
+    ['Read', (r) => ({ file_path: path.join(r, 'leak.txt') })],
   ];
   for (const [name, input] of cases) {
     const other = makeRepo(s.dir, `repo-${name}`);

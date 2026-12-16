@@ -47,8 +47,21 @@ function repoOf(dir) {
   }
 }
 
-// The folders of the files the agent wrote with an editing tool: the transcript names them, and they may sit in another repo than the cwd.
-function writtenDirs(transcript, cwd) {
+// The target of a shell `>`, `>>` or `tee`: a plain path token only. A variable, a substitution, a glob, `~` or a file descriptor cannot be
+// resolved from the text, so it is skipped rather than guessed.
+const REDIRECT = /(?:^|[\s;&|(])\d*>>?\s*("[^"]+"|'[^']+'|[^\s;&|<>()"'`]+)|\btee\s+(?:-\S+\s+)*("[^"]+"|'[^']+'|[^\s;&|<>()"'`-][^\s;&|<>()"'`]*)/g;
+function shellTargets(command) {
+  const out = [];
+  for (const m of command.matchAll(REDIRECT)) {
+    const token = (m[1] ?? m[2]).replace(/^["']|["']$/g, '');
+    if (token && !/[$`*?~&]/.test(token) && token !== '/dev/null') out.push(token);
+  }
+  return out;
+}
+
+// The real paths of the files the agent wrote: an editing tool's file, or a shell redirect target. Some of them may not exist (a new file may be gone again).
+function writtenFiles(transcript, cwd) {
+  const files = new Set();
   const dirs = new Set();
   for (const line of fs.readFileSync(transcript, 'utf8').split('\n')) {
     let row;
@@ -56,23 +69,31 @@ function writtenDirs(transcript, cwd) {
     const blocks = row?.message?.content ?? row?.content;
     if (!Array.isArray(blocks)) continue;
     for (const b of blocks) {
-      const file = b?.type === 'tool_use' && WRITERS.has(b.name) ? (b.input?.file_path ?? b.input?.notebook_path) : null;
-      if (typeof file !== 'string' || !file) continue;
-      // A link must lead to the repo of the real file, not the one that holds the link.
-      let real = path.resolve(cwd, file);
-      try { real = fs.realpathSync(real); } catch { /* a new file: only its folder exists */ }
-      let dir = path.dirname(real);
-      // The file may be new, or its folder gone: use the nearest folder that exists.
-      while (!fs.existsSync(dir) && path.dirname(dir) !== dir) dir = path.dirname(dir);
-      try { dir = fs.realpathSync(dir); } catch { /* keep the folder as named */ }
-      dirs.add(dir);
+      if (b?.type !== 'tool_use') continue;
+      // A shell target names a file to inspect, never a repo to diff: its folder may be anything the command was run against.
+      const targets = WRITERS.has(b.name) ? [[b.input?.file_path ?? b.input?.notebook_path, true]]
+        : b.name === 'Bash' && typeof b.input?.command === 'string' ? shellTargets(b.input.command).map((t) => [t, false]) : [];
+      for (const [file, editor] of targets) {
+        if (typeof file !== 'string' || !file) continue;
+        // A link must lead to the repo of the real file, not the one that holds the link.
+        let real = path.resolve(cwd, file);
+        try { real = fs.realpathSync(real); } catch { /* a new file: only its folder exists */ }
+        files.add(sameDir(real));
+        if (!editor) continue;
+        let dir = path.dirname(real);
+        // The file may be new, or its folder gone: use the nearest folder that exists.
+        while (!fs.existsSync(dir) && path.dirname(dir) !== dir) dir = path.dirname(dir);
+        try { dir = fs.realpathSync(dir); } catch { /* keep the folder as named */ }
+        dirs.add(dir);
+      }
     }
   }
-  return [...dirs];
+  return { files, dirs: [...dirs] };
 }
 
-// Appends the diff of the repo at `dir` (its top level) to the diff file and its untracked files to the list; returns the failure reason, or null.
-function diffRepo(dir, diff, untracked) {
+// Appends the diff of the repo at `dir` (its top level) to the diff file and its untracked files that the agent wrote to the list; returns the failure reason, or null.
+// The other untracked files belong to someone else (another session, an earlier run): the agent could not have copied a key into them.
+function diffRepo(dir, diff, untracked, wrote) {
   // A repo without commits has no HEAD to diff against: use the empty tree, so everything in the index counts as added.
   let base = git(dir, ['rev-parse', '--verify', '-q', 'HEAD']).status === 0 ? 'HEAD' : null;
   if (!base) {
@@ -88,7 +109,7 @@ function diffRepo(dir, diff, untracked) {
   if (d.error || d.status !== 0) return 'git diff failed';
   const others = git(dir, ['ls-files', '--others', '--exclude-standard', '-z'], { maxBuffer: 64 * 1024 * 1024 });
   if (others.error || others.status !== 0) return 'git ls-files failed';
-  untracked.push(...others.stdout.split('\0').filter(Boolean).map((name) => path.join(dir, name)));
+  untracked.push(...others.stdout.split('\0').filter(Boolean).map((name) => path.join(dir, name)).filter((full) => wrote.has(sameDir(path.resolve(full)))));
   return null;
 }
 
@@ -108,7 +129,8 @@ function check(input, tmp) {
   fs.writeFileSync(diff, '');
   const untracked = [];
   const seen = new Set();
-  for (const dir of [input.cwd, ...writtenDirs(transcript, input.cwd)]) {
+  const wrote = writtenFiles(transcript, input.cwd);
+  for (const dir of [input.cwd, ...wrote.dirs]) {
     const repo = repoOf(dir);
     if (repo.failed) return unsure('git repo discovery failed');
     if (repo.none) {
@@ -117,7 +139,7 @@ function check(input, tmp) {
     }
     if (seen.has(sameDir(repo.top))) continue;
     seen.add(sameDir(repo.top));
-    const failed = diffRepo(repo.top, diff, untracked);
+    const failed = diffRepo(repo.top, diff, untracked, wrote.files);
     if (failed) return unsure(failed);
   }
 
