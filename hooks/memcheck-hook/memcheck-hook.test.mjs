@@ -121,3 +121,61 @@ test('the hook never kills: it lists orphans with name, PID and MB, writes the l
   const saved = JSON.parse(fs.readFileSync(path.join(home, 'state', 'memcheck-listing.json'), 'utf8'));
   assert.ok(saved.orphans.some((o) => o.pid === pid && o.start), 'the listing has the orphan with its start time');
 });
+
+// Run line: one line per call in <guard home>/logs/runs.jsonl, so a hook that stays silent still shows it ran.
+const freshHome = (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-memcheck-hook-runs-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  return home;
+};
+const runLines = (home) => {
+  const file = path.join(home, 'logs', 'runs.jsonl');
+  return fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
+};
+
+test('every call leaves one run line with its session and tool_use_id, whatever the verdict', (t) => {
+  const cases = [
+    ['a denied launch', { ...agent, session_id: 's1', tool_use_id: 'toolu_a' }, '100000'],
+    ['an allowed launch', { ...agent, session_id: 's1', tool_use_id: 'toolu_b' }, '0'],
+    ['a plain Bash call', { ...bash('ls'), session_id: 's1', tool_use_id: 'toolu_c' }, '100000'],
+  ];
+  for (const [name, input, need] of cases) {
+    const home = freshHome(t);
+    const r = run(input, ['--need', need], { ...env, KAIZEN_GUARD_HOME: home });
+    assert.equal(r.status, 0, `${name}: ${r.stderr}`);
+    const lines = runLines(home);
+    assert.equal(lines.length, 1, name);
+    assert.equal(lines[0].component, 'memcheck-hook', name);
+    assert.equal(lines[0].session, 's1', name);
+    assert.equal(lines[0].toolUseId, input.tool_use_id, name);
+    assert.equal(typeof lines[0].ms, 'number', name);
+    assert.ok(Number.isFinite(Date.parse(lines[0].time)), name);
+  }
+});
+
+test('two calls leave two run lines with their two tool_use_id values', (t) => {
+  const home = freshHome(t);
+  for (const id of ['toolu_1', 'toolu_2']) run({ ...bash('ls'), session_id: 's1', tool_use_id: id }, [], { ...env, KAIZEN_GUARD_HOME: home });
+  assert.deepEqual(runLines(home).map((l) => l.toolUseId), ['toolu_1', 'toolu_2']);
+});
+
+test('input that cannot be read still leaves a run line, with null ids', (t) => {
+  const home = freshHome(t);
+  const r = run('not json', [], { ...env, KAIZEN_GUARD_HOME: home });
+  assert.equal(r.status, 0);
+  const [line, ...rest] = runLines(home);
+  assert.equal(rest.length, 0);
+  assert.equal(line.component, 'memcheck-hook');
+  assert.equal(line.toolUseId, null);
+});
+
+test('a run line that cannot be written changes neither the verdict nor the exit code', (t) => {
+  const home = freshHome(t);
+  fs.mkdirSync(path.join(home, 'logs', 'runs.jsonl'), { recursive: true });
+  const denied = run({ ...agent, session_id: 's1', tool_use_id: 'toolu_d' }, ['--need', '100000'], { ...env, KAIZEN_GUARD_HOME: home });
+  assertDenied(denied);
+  assert.match(denied.stderr, /memcheck-hook: cannot write the run log/);
+  const allowed = run({ ...bash('ls'), session_id: 's1', tool_use_id: 'toolu_e' }, [], { ...env, KAIZEN_GUARD_HOME: home });
+  assert.equal(allowed.status, 0);
+  assert.equal(allowed.stdout, '');
+});

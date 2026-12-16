@@ -10,9 +10,13 @@
 // command it moved to the background never reported (nobody is woken when that command ends).
 // KAIZEN_WATCHDOG_STALL, KAIZEN_WATCHDOG_EVERY and KAIZEN_WATCHDOG_WAIT (seconds) override the 300 s stall window,
 // the 60 s check interval and the 60 s wait for the transcript; they exist for tests only.
+// Once the input is read, every exit leaves one run line (logs/runs.jsonl under the guard home, through logRun) with the exit
+// code and the agent id (null when the launch is not a background one or the id is unusable). A line that cannot be written
+// is noted on stderr and changes neither the exit code nor the message.
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { logRun } from '../lib/guard-core.mjs';
 import { watch } from '../../tools/watchdog/watchdog.mjs';
 
 let input;
@@ -23,6 +27,9 @@ try {
   console.error(`watchdog-auto-start: cannot read the hook input: ${e.message}`);
   process.exit(0);
 }
+
+let agent = null;
+process.on('exit', (exit) => logRun('watchdog-auto-start', { session: input.session_id, toolUseId: typeof input.tool_use_id === 'string' ? input.tool_use_id : null, ms: Math.round(performance.now()), agent, exit }));
 
 let response = input.tool_response;
 if (typeof response === 'string') {
@@ -36,6 +43,7 @@ if (!/^[\w-]+$/.test(agentId ?? '') || !input.transcript_path || !input.session_
   console.error('watchdog-auto-start: launch response has no usable agent id, session id or transcript path');
   process.exit(0);
 }
+agent = agentId;
 const file = path.resolve(path.dirname(input.transcript_path), input.session_id, 'subagents', `agent-${agentId}.jsonl`);
 const manual = `node "${fileURLToPath(new URL('../../tools/watchdog/watchdog.mjs', import.meta.url))}" "${file}"`;
 

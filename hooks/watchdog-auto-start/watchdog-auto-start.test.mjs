@@ -1,4 +1,4 @@
-import { test } from 'node:test';
+import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -8,7 +8,10 @@ import { fileURLToPath } from 'node:url';
 
 const script = fileURLToPath(new URL('./watchdog-auto-start.mjs', import.meta.url));
 const watchdogTool = fileURLToPath(new URL('../../tools/watchdog/watchdog.mjs', import.meta.url));
-const env = { ...process.env, KAIZEN_WATCHDOG_STALL: '1', KAIZEN_WATCHDOG_EVERY: '0.2', KAIZEN_WATCHDOG_WAIT: '1' };
+// The hook writes its run line under the guard home: point it at a temp folder, never the real profile.
+const guardHome = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-watchdog-hook-guard-'));
+after(() => fs.rmSync(guardHome, { recursive: true, force: true }));
+const env = { ...process.env, KAIZEN_WATCHDOG_STALL: '1', KAIZEN_WATCHDOG_EVERY: '0.2', KAIZEN_WATCHDOG_WAIT: '1', KAIZEN_GUARD_HOME: guardHome };
 const run = (input) => spawnSync(process.execPath, [script], { input: typeof input === 'string' ? input : JSON.stringify(input), encoding: 'utf8', env });
 
 // A fake session: <dir>/<session>.jsonl, with the subagent transcript under <dir>/<session>/subagents/.
@@ -252,4 +255,53 @@ test('an agent stopped by a confirmed TaskStop in the parent transcript exits 0 
   ];
   fs.writeFileSync(path.join(s.dir, 's1.jsonl'), stopped.map((l) => JSON.stringify(l) + '\n').join(''));
   assertSilent(runFinished(s));
+});
+
+// Run line: one line per handled launch in <guard home>/logs/runs.jsonl, written when the hook ends, with its exit code.
+const runLines = () => {
+  const file = path.join(guardHome, 'logs', 'runs.jsonl');
+  return fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
+};
+const linesFor = (id) => runLines().filter((l) => l.toolUseId === id);
+
+test('a handled launch leaves one run line with its tool_use_id, agent and exit code', (t) => {
+  const stalled = session(t, { finished: false, stale: true });
+  const finished = session(t, { finished: true, stale: true });
+  const missing = session(t, { finished: false, transcript: false });
+  const cases = [
+    ['stalled', 'toolu_w1', launched(stalled, asyncResponse), 2, 'a9'],
+    ['finished', 'toolu_w2', launched(finished, asyncResponse), 0, 'a9'],
+    ['monitoring unavailable', 'toolu_w3', launched(missing, asyncResponse), 2, 'a9'],
+    ['not a background launch', 'toolu_w4', launched(finished, { status: 'completed', agentId: 'a9' }), 0, null],
+    ['unusable agent id', 'toolu_w5', launched(finished, { status: 'async_launched', agentId: '../x' }), 0, null],
+  ];
+  for (const [name, id, input, exit, agentId] of cases) {
+    const r = run({ ...input, tool_use_id: id });
+    assert.equal(r.status, exit, name);
+    const lines = linesFor(id);
+    assert.equal(lines.length, 1, name);
+    assert.equal(lines[0].component, 'watchdog-auto-start', name);
+    assert.equal(lines[0].session, 's1', name);
+    assert.equal(lines[0].exit, exit, name);
+    assert.equal(lines[0].agent, agentId, name);
+    assert.equal(typeof lines[0].ms, 'number', name);
+  }
+});
+
+test('input that cannot be read leaves no run line: there is no launch to record', () => {
+  const before = runLines().length;
+  assert.equal(run('not json').status, 0);
+  assert.equal(runLines().length, before);
+});
+
+test('a run line that cannot be written leaves the exit code and the message unchanged', (t) => {
+  const s = session(t, { finished: false, stale: true });
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-watchdog-hook-runs-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(home, 'logs', 'runs.jsonl'), { recursive: true });
+  const r = spawnSync(process.execPath, [script], { input: JSON.stringify({ ...launched(s, asyncResponse), tool_use_id: 'toolu_w6' }), encoding: 'utf8', env: { ...env, KAIZEN_GUARD_HOME: home } });
+  assert.equal(r.status, 2);
+  assert.equal(r.stdout, '');
+  assert.ok(r.stderr.startsWith(`STALLED: no write in 1 s under ${s.file}`), r.stderr);
+  assert.match(r.stderr, /watchdog-auto-start: cannot write the run log/);
 });

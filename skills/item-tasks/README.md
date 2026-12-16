@@ -46,7 +46,7 @@ The first of these that names an existing item folder:
 
 The folder is the one saved by `/item-tasks root <path>`, else the `root` setting of the mod ("Items root", in the mod settings). With neither, the meter shows `0/0` and the pane explains how to set one.
 
-The files are read again when a chat starts, when a turn ends, after any command and every 30 seconds. Nothing is written except the saved pin and root.
+The files are read again when a chat starts, when a turn ends, after any command and every 30 seconds. Nothing is written except the saved pin and root, and one heartbeat: when a chat starts the mod stores `heartbeat:<session>` with the start time in its own store (`~/.claude/plugins/store/`), as proof that this chat ran it, and deletes heartbeat keys older than 14 days. A store that fails is ignored.
 
 ## Install
 

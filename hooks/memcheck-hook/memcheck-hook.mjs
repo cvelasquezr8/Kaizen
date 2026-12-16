@@ -7,9 +7,12 @@
 // Any failure of the hook itself (bad input, a measurement error, running out of time) exits 0 with a message on
 // stderr: it never blocks work on its own error. The whole run is one 25 s budget: every command gets
 // min(10 s, time left), and a step that would start with no time left fails open.
+// Every call leaves one run line (logs/runs.jsonl under the guard home, through logRun) when the process ends, whatever the
+// verdict, so a hook that stays silent still shows it ran. A line that cannot be written is noted on stderr and changes nothing.
 // KAIZEN_MEMCHECK_DEADLINE_MS overrides the 25 s budget; it exists for tests only.
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { logRun } from '../lib/guard-core.mjs';
 import { measure, recordListing } from '../../tools/memcheck/memcheck.mjs';
 
 const HEAVY = [
@@ -19,13 +22,15 @@ const HEAVY = [
 ];
 const deadline = Date.now() + (/^\d+$/.test(process.env.KAIZEN_MEMCHECK_DEADLINE_MS ?? '') ? Number(process.env.KAIZEN_MEMCHECK_DEADLINE_MS) : 25000);
 
+let input;
+process.on('exit', () => logRun('memcheck-hook', { session: input?.session_id, toolUseId: typeof input?.tool_use_id === 'string' ? input.tool_use_id : null, ms: Math.round(performance.now()) }));
+
 const need = process.argv[2] === '--need' ? process.argv[3] : '6';
 if (!/^\d+(\.\d+)?$/.test(need ?? '')) {
   console.error('memcheck-hook: usage: memcheck-hook.mjs [--need <GB>]');
   process.exit(0);
 }
 
-let input;
 try {
   input = JSON.parse(fs.readFileSync(0, 'utf8'));
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('not a JSON object');

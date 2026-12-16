@@ -111,7 +111,10 @@ const world = (on: On, setup: Setup = {}) => {
     store.delete(e.key)
     return { value: undefined }
   })
-  on('session.id', () => ({ value: 's1' }))
+  // The id of the session the mod runs in; a test changes it to start a second session.
+  const session = { id: 's1' }
+  on('session.id', () => ({ value: session.id }))
+  on('store.keys', () => ({ value: [...store.keys()] }))
   on('session.info', () => ({
     value: { transcriptPath: '/t/s1.jsonl' },
   }))
@@ -157,7 +160,7 @@ const world = (on: On, setup: Setup = {}) => {
   on('prompt.submit', (_, e) => ({ text: e.text }))
   on('turn.complete', (_, e) => ({ text: e.answer }))
 
-  return { files, calls, clock, store, gate, usage, run }
+  return { files, calls, clock, store, gate, usage, run, session }
 }
 
 const CARD = {
@@ -1105,4 +1108,49 @@ test('ST.g rows outside the table are flagged in the band and in the card meter'
   expect(meter?.text).toBe(' · 2 rows outside the table')
   expect(meter?.props.color).toBe('warning')
   await card.unmount()
+})
+
+// The heartbeat proves each session ran the mod: one key per session in the mod's own store, pruned after 14 days.
+const DAY = 86_400_000
+const stamp = (ago: number) => ({ time: new Date(NOW - ago).toISOString() })
+
+test('session.start writes this session its own heartbeat key', async ($, on) => {
+  const { store } = world(on)
+  await $.session.start(START)
+
+  expect(store.get('heartbeat:s1')).toEqual({ time: new Date(NOW).toISOString() })
+})
+
+test('two sessions leave two heartbeat keys', async ($, on) => {
+  const { store, session } = world(on)
+  await $.session.start(START)
+  session.id = 's2'
+  await $.session.start(START)
+
+  expect([...store.keys()].filter(key => key.startsWith('heartbeat:')).sort()).toEqual(['heartbeat:s1', 'heartbeat:s2'])
+})
+
+test('heartbeat keys older than 14 days are deleted and nothing else is', async ($, on) => {
+  const { store } = world(on)
+  store.set('heartbeat:old', stamp(15 * DAY))
+  store.set('heartbeat:edge', stamp(14 * DAY))
+  store.set('heartbeat:recent', stamp(1 * DAY))
+  store.set('pin:s9', '101')
+  await $.session.start(START)
+
+  expect(store.has('heartbeat:old')).toBe(false)
+  expect(store.has('heartbeat:edge')).toBe(true)
+  expect(store.has('heartbeat:recent')).toBe(true)
+  expect(store.get('pin:s9')).toBe('101')
+  expect(store.get('root')).toBe(ROOT)
+})
+
+test('a store that cannot be written never stops the session from starting', async ($, on) => {
+  const { calls, store } = world(on, { isSaveBroken: true })
+  store.set('heartbeat:old', stamp(15 * DAY))
+  await $.session.start(START)
+
+  expect(calls.registered).toEqual(['item-tasks'])
+  expect(calls.toasts).toEqual([])
+  expect(store.has('heartbeat:s1')).toBe(false)
 })

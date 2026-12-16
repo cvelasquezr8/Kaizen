@@ -120,6 +120,30 @@ const stored = (write: Promise<unknown>) =>
     () => false,
   )
 
+// Each session leaves its own proof that the mod ran: one `heartbeat:<session>` key in the mod's store, so another
+// session's start never stands for a session that stayed silent. Keys older than two weeks are dropped to keep the store small.
+const HEARTBEAT = 'heartbeat:'
+const HEARTBEAT_KEEP_MS = 14 * 86_400_000
+
+// Never throws: the heartbeat is advisory, so a store that fails leaves the session as it was.
+const beat = async ($: EngineInterface) => {
+  try {
+    const now = await $.clock.now()
+
+    await $.store.set(`${HEARTBEAT}${await $.session.id()}`, { time: new Date(now).toISOString() })
+
+    for (const key of (await $.store.keys()).filter(one => one.startsWith(HEARTBEAT))) {
+      const held = (await $.store.get(key)) as { time?: unknown } | undefined
+
+      if (typeof held?.time === 'string' && Date.parse(held.time) < now - HEARTBEAT_KEEP_MS) {
+        await $.store.delete(key)
+      }
+    }
+  } catch {
+    // Nothing to report: the next session start writes its own.
+  }
+}
+
 const open = ($: EngineInterface, current: ItemTasksView | null) =>
   $.ui
     .open({ id: PANE, title: current === null ? 'Item tasks' : `${current.item.id} tasks` })
@@ -284,6 +308,8 @@ export const register: Register = (on, options) => {
   })
 
   on('session.start', async ($, e, next) => {
+    await beat($)
+
     try {
       await $.command.register({
         name: 'item-tasks',
