@@ -105,7 +105,7 @@ for (const c of caps) for (const rel of expandGlob(c.glob)) if (!promptFiles.has
 function resolveCap(rel, globCap) {
   const o = overrides[rel];
   if (o === undefined) return { cap: globCap, note: '' };
-  const reason = typeof o?.reason === 'string' ? o.reason.trim() : '';
+  const reason = typeof o?.reason === 'string' ? o.reason.trim().replace(/\s+/g, ' ') : '';
   if (!reason) return { cap: globCap, note: '', issue: 'empty reason' };
   if (!Number.isInteger(o.cap) || o.cap <= 0) return { cap: globCap, note: '', issue: 'invalid cap' };
   return { cap: o.cap, note: `, override: ${reason}` };
@@ -195,7 +195,7 @@ function frontmatter(text) {
     const m = /^([A-Za-z_][\w-]*):[ \t]*(.*)$/.exec(lines[i]);
     if (!m) continue;
     let v = m[2].trim();
-    if (/^[>|][+-]?$/.test(v)) {
+    if (/^[>|](?:[1-9][+-]?|[+-][1-9]?)?$/.test(v)) {
       const parts = [];
       while (i + 1 < lines.length && lines[i + 1].trim() !== '---' && (lines[i + 1] === '' || /^\s/.test(lines[i + 1]))) parts.push(lines[++i].trim());
       v = parts.filter(Boolean).join(' ');
@@ -226,7 +226,7 @@ const METRICS_REL = 'tools/metrics/config.json';
       if (m[3] !== undefined) versions.get(m[1]).add(`${m[2]}.${m[3]}`);
     }
     const FAMILY_FIRST = /\bclaude-(?:opus|sonnet|haiku|fable)-\d[\w.-]*/g;
-    const VERSION_FIRST = /\bclaude-\d+(?:[.-]\d+)?-(?:opus|sonnet|haiku)\b/g;
+    const VERSION_FIRST = /\bclaude-\d+(?:[.-]\d+)?-(?:opus|sonnet|haiku|fable)\b/g;
     const INSTANT = /\bclaude-instant\b/g;
     const PROSE = /\b(Opus|Sonnet|Haiku|Fable)\s+(\d+(?:\.\d+)?)\b/gi;
     for (const rel of mdFiles) {
@@ -261,20 +261,25 @@ const METRICS_REL = 'tools/metrics/config.json';
 
 // ---- dead links: repo paths and relative markdown links in the scanned markdown ----
 {
-  const ROOTED = /(?<![\w.\/~-])((?:method|templates|catalog|evidence|lessons|skills|agents|hooks|tools|checks)\/[\w.*\/<>{}$-]*)/g;
+  const ROOTED = /(?<![\w.\/~-]|\]\()((?:method|templates|catalog|evidence|lessons|skills|agents|hooks|tools|checks)\/[\w.*\/<>{}$-]*)/g;
   const MD_LINK = /\]\(([^)\s]+)\)/g;
   const PLACEHOLDER = /[<{*$]|\.\.\.|NNN/;
-  // Paths named verbatim in .gitignore (exact path, no globs) never exist in a clean copy, so they are not dead links.
-  let ignored = new Set();
+  // Paths named verbatim in .gitignore (exact path, no globs) never exist in a clean copy, so they are not dead links; a later !path line re-includes one.
+  const ignored = new Set();
   try {
-    ignored = new Set(fs.readFileSync(abs('.gitignore'), 'utf8').split(/\r?\n/).map((l) => l.trim().replace(/^\//, '')).filter((l) => l && !l.startsWith('#') && !l.startsWith('!')));
+    for (const l of fs.readFileSync(abs('.gitignore'), 'utf8').split(/\r?\n/)) {
+      const p = l.trim().replace(/^(!?)\//, '$1');
+      if (!p || p.startsWith('#')) continue;
+      if (p.startsWith('!')) ignored.delete(p.slice(1));
+      else ignored.add(p);
+    }
   } catch { /* no .gitignore */ }
   for (const rel of mdFiles) {
     const text = textOf(rel);
     const seen = new Set();
     const check = (target, resolved) => {
-      if (seen.has(target)) return;
-      seen.add(target);
+      if (seen.has(resolved)) return;
+      seen.add(resolved);
       if (!fs.existsSync(resolved) && !ignored.has(path.relative(ROOT, resolved).split(path.sep).join('/'))) warn(rel, 'link', target);
     };
     for (const m of text.matchAll(ROOTED)) {
@@ -330,7 +335,7 @@ if (thresholdOk) {
       const scores = skills.map((s) => ({ name: s.name, score: [...pw].filter((w) => s.routeWords.has(w)).length }));
       const max = Math.max(0, ...scores.map((s) => s.score));
       const top = scores.filter((s) => s.score === max);
-      return max === 0 ? 'none' : top.length > 1 ? 'tie' : top[0].name;
+      return { skill: max === 0 || top.length > 1 ? null : top[0].name, label: max === 0 ? 'none' : top.length > 1 ? 'tie' : top[0].name };
     };
     const covered = new Map(skills.map((s) => [s.name, new Set()]));
     r.value.forEach((c, i) => {
@@ -339,8 +344,8 @@ if (thresholdOk) {
       if (!covered.has(c.skill)) return warn(ROUTING_REL, 'routing', `${label} names a skill without SKILL.md: ${c.skill}`);
       covered.get(c.skill).add(c.expect);
       const top = route(c.prompt);
-      if (c.expect === 'trigger' && top !== c.skill) warn(ROUTING_REL, 'routing', `${label} expected ${c.skill}, got ${top}`);
-      if (c.expect === 'no-trigger' && top === c.skill) warn(ROUTING_REL, 'routing', `${label} expected not ${c.skill}, got ${top}`);
+      if (c.expect === 'trigger' && top.skill !== c.skill) warn(ROUTING_REL, 'routing', `${label} expected ${c.skill}, got ${top.label}`);
+      if (c.expect === 'no-trigger' && top.skill === c.skill) warn(ROUTING_REL, 'routing', `${label} expected not ${c.skill}, got ${top.label}`);
     });
     for (const [name, kinds] of covered) {
       const missing = ['trigger', 'no-trigger'].filter((k) => !kinds.has(k));
@@ -352,11 +357,13 @@ if (thresholdOk) {
 // ---- section order: the canonical headings of a skill keep their relative order, other headings are ignored ----
 if (orderOk && settings) {
   for (const sk of skills) {
-    let fenced = false;
+    let fence = null; // the opening run; only a run of the same character at least as long closes it
     const found = [];
     for (const line of linesOf(sk.rel)) {
-      if (/^\s*(?:```|~~~)/.test(line)) fenced = !fenced;
-      const m = !fenced && /^## (.+?)\s*$/.exec(line);
+      const run = /^\s*(`{3,}|~{3,})/.exec(line)?.[1];
+      if (run && !fence) fence = run;
+      else if (run && run[0] === fence[0] && run.length >= fence.length) fence = null;
+      const m = !fence && /^## (.+?)\s*$/.exec(line);
       if (m && settings.sectionOrder.includes(m[1])) found.push(m[1]);
     }
     const index = found.map((h) => settings.sectionOrder.indexOf(h));

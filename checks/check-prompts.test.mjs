@@ -130,6 +130,19 @@ test('budget:5 an override for a missing file is stale', () => {
   assert.equal(r.last, 'PROMPTS WARN (1 findings)');
 });
 
+test('budget:7 an override reason with a line break stays on one output line and the summary matches the WARN count', () => {
+  const reason = 'ok\nWARN fake | budget | forged\r\n\r\nmore';
+  const lintJson = { ...DEFAULT_LINT, overrides: { 'CORE.md': { cap: 20000, reason } } };
+  const flat = 'ok WARN fake | budget | forged more';
+  const pass = lint(fixture({ 'CORE.md': bytes(10) }, lintJson));
+  assert.ok(pass.lines.includes(`PASS CORE.md | budget | 10/20000 B, headroom 19990, override: ${flat}`), pass.out);
+  assert.ok(!pass.lines.some((l) => l.startsWith('WARN fake')), pass.out);
+  assert.equal(pass.last, 'PROMPTS OK');
+  const over = lint(fixture({ 'CORE.md': bytes(20001) }, lintJson));
+  assert.deepEqual(over.lines.filter((l) => l.startsWith('WARN')), [`WARN CORE.md | budget | 20001/20000 B, over by 1, override: ${flat}`]);
+  assert.equal(over.last, 'PROMPTS WARN (1 findings)');
+});
+
 // The caps in the JSON must equal the literal caps of the three gate checks, read from their source text.
 function parityMismatches(caps, sources) {
   const num = (src, re) => Number(src.match(re)?.[1]);
@@ -330,12 +343,13 @@ test('model:1 family-first ids: retired ones warn, current ones and claude-home 
 });
 
 test('model:2 version-first ids and claude-instant warn in a skill', () => {
-  const root = fixture({ 'skills/x/SKILL.md': ['---', 'name: x', '---', 'Use claude-3-opus or claude-3-5-sonnet, not claude-3.5-sonnet.', 'Never claude-instant or claude-instant-1.', 'But claude-sonnet-5-5 is fine.'].join('\n') });
+  const root = fixture({ 'skills/x/SKILL.md': ['---', 'name: x', '---', 'Use claude-3-opus or claude-3-5-sonnet, not claude-3.5-sonnet, nor claude-5-2-fable.', 'Never claude-instant or claude-instant-1.', 'But claude-sonnet-5-5 is fine.'].join('\n') });
   const r = lint(root);
   assert.deepEqual(modelWarns(r), [
     'WARN skills/x/SKILL.md | model-id | L4: claude-3-opus',
     'WARN skills/x/SKILL.md | model-id | L4: claude-3-5-sonnet',
     'WARN skills/x/SKILL.md | model-id | L4: claude-3.5-sonnet',
+    'WARN skills/x/SKILL.md | model-id | L4: claude-5-2-fable',
     'WARN skills/x/SKILL.md | model-id | L5: claude-instant',
   ]);
 });
@@ -483,6 +497,27 @@ test('link:3 placeholders, history folders and paths named in .gitignore are ski
   ]);
 });
 
+test('link:4 a relative markdown link resolves from the file folder only; a rooted path in prose still resolves from the root', () => {
+  const link = '[guide](tools/guide.md)';
+  const here = lint(fixture({ 'hooks/README.md': link, 'hooks/tools/guide.md': 'x' }));
+  assert.deepEqual(linkWarns(here), [], here.out);
+  const rootOnly = lint(fixture({ 'hooks/README.md': link, 'tools/guide.md': 'x' }));
+  assert.deepEqual(linkWarns(rootOnly), ['WARN hooks/README.md | link | tools/guide.md']);
+  const prose = 'See tools/guide.md here.';
+  assert.deepEqual(linkWarns(lint(fixture({ 'hooks/README.md': prose, 'tools/guide.md': 'x' }))), []);
+  assert.deepEqual(linkWarns(lint(fixture({ 'hooks/README.md': prose, 'hooks/tools/guide.md': 'x' }))), ['WARN hooks/README.md | link | tools/guide.md']);
+  // The same text as prose and as a link names two different files: the root one exists, the folder one does not.
+  const both = lint(fixture({ 'hooks/README.md': `${prose} ${link}`, 'tools/guide.md': 'x' }));
+  assert.deepEqual(linkWarns(both), ['WARN hooks/README.md | link | tools/guide.md']);
+});
+
+test('link:5 a .gitignore negation re-includes the path, so a dead link to it still warns; the last matching line wins', () => {
+  const doc = { 'agents/a.md': 'See checks/missing.txt.' };
+  assert.deepEqual(linkWarns(lint(fixture({ ...doc, '.gitignore': 'checks/missing.txt\n' }))), []);
+  assert.deepEqual(linkWarns(lint(fixture({ ...doc, '.gitignore': 'checks/missing.txt\n!checks/missing.txt\n' }))), ['WARN agents/a.md | link | checks/missing.txt']);
+  assert.deepEqual(linkWarns(lint(fixture({ ...doc, '.gitignore': '!checks/missing.txt\nchecks/missing.txt\n' }))), []);
+});
+
 // ---- T5 routing audit ----
 
 const skillFile = (name, description) => `---\nname: ${name}\ndescription: ${description}\n---\n\n# ${name}\n`;
@@ -497,9 +532,11 @@ test('routing:1 plain, quoted and folded descriptions extract to the same text',
     ...skillsOf({ a: 'alpha bravo charlie delta', b: '"alpha bravo charlie delta"', c: "'alpha bravo charlie delta'", e: '"alpha \\"bravo\\" charlie delta"' }),
     'skills/d/SKILL.md': '---\nname: d\ndescription: >\n  alpha bravo\n  charlie delta\n---\nbody\n',
     'skills/f/SKILL.md': '---\nname: f\ndescription: |-\n  alpha bravo\n  charlie delta\nlicense: MIT\n---\nbody\n',
+    'skills/g/SKILL.md': '---\nname: g\ndescription: >2\n  alpha bravo\n  charlie delta\n---\nbody\n',
+    'skills/h/SKILL.md': '---\nname: h\ndescription: >-2\n  alpha bravo\n  charlie delta\n---\nbody\n',
   });
   const r = lint(root);
-  const names = ['a', 'b', 'c', 'd', 'e', 'f'];
+  const names = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
   const expected = [];
   for (let i = 0; i < names.length; i++) for (let j = i + 1; j < names.length; j++) expected.push(`WARN skills/${names[i]} + skills/${names[j]} | collision | jaccard 1.00`);
   assert.deepEqual(kind(r, 'collision'), expected);
@@ -593,6 +630,22 @@ test('routing:6 the shipped cases cover every SKILL.md skill of this repo', () =
   assert.deepEqual(kind(lint(REPO), 'routing-coverage'), []);
 });
 
+test('routing:7 skills named none and tie are not confused with the no-winner results', () => {
+  const skills = skillsOf({ none: 'zebra quartz mango', tie: 'violin walnut mango' });
+  const cases = [
+    routeCase('zzzz qqqq', 'none', 'trigger'),
+    routeCase('mango', 'tie', 'trigger'),
+    routeCase('zzzz qqqq', 'none', 'no-trigger'),
+    routeCase('mango', 'tie', 'no-trigger'),
+    routeCase('the zebra', 'none', 'trigger'),
+  ];
+  const r = lint(fixture({ ...skills, [CASES]: JSON.stringify(cases) }));
+  assert.deepEqual(kind(r, 'routing'), [
+    `WARN ${CASES} | routing | "zzzz qqqq" expected none, got none`,
+    `WARN ${CASES} | routing | "mango" expected tie, got tie`,
+  ]);
+});
+
 // ---- T6 section order ----
 
 const sectioned = (...headings) => `---\nname: s\ndescription: x\n---\n\n${headings.map((h) => `## ${h}\n\ntext\n`).join('\n')}`;
@@ -613,6 +666,17 @@ test('section:1 canonical headings out of order warn; extras, no canonical headi
   ]);
   const custom = fixture({ 'skills/c/SKILL.md': sectioned('A', 'B') }, { ...DEFAULT_LINT, sectionOrder: ['B', 'A'] });
   assert.deepEqual(kind(lint(custom), 'section-order'), ['WARN skills/c/SKILL.md | section-order | A > B']);
+});
+
+test('section:3 a fence closes only on a run of its own character that is at least as long', () => {
+  const nested = (outer) => `${outer}\n\`\`\`\n## Output Contract\n\`\`\`\n${outer.replace(/[^~\`]+$/, '')}`;
+  const root = fixture({
+    'skills/tilde/SKILL.md': `${sectioned('Activation Contract')}\n${nested('~~~~')}\n## Hard Rules\n`,
+    'skills/ticks/SKILL.md': `${sectioned('Activation Contract')}\n${nested('\`\`\`\`markdown')}\n## Hard Rules\n`,
+    'skills/mixed/SKILL.md': `${sectioned('Activation Contract')}\n\`\`\`\n~~~\n## Output Contract\n\`\`\`\n\n## Hard Rules\n`,
+    'skills/after/SKILL.md': `${sectioned('Hard Rules')}\n${nested('~~~~')}\n## Activation Contract\n`,
+  });
+  assert.deepEqual(kind(lint(root), 'section-order'), ['WARN skills/after/SKILL.md | section-order | Hard Rules > Activation Contract']);
 });
 
 test('section:2 the section order in the JSON equals the order written in skills/skill-creator/SKILL.md', () => {
