@@ -62,10 +62,11 @@ const MAP = (over = {}) => ({
 // non-Kaizen one, like rtk on the real machine, so Kaizen hook numbers start at 2.
 function world({ comps = ['hook:g1', 'hook:g2'], pre = GUARDS.filter(([g]) => comps.includes(`hook:${g}`)), logs = {}, transcripts = {}, items, store, modsData, exceptions, owners, triggers = MAP(), settings } = {}) {
   const home = path.join(root, `h${n++}`);
+  const others = comps.filter((c) => c.startsWith('hook:') && !GUARDS.some(([g]) => c === `hook:${g}`)).map((c) => c.slice(5));
   put(path.join(home, '.claude', 'settings.json'), settings ?? JSON.stringify({ hooks: { PreToolUse: [
     { matcher: 'Bash', hooks: [{ type: 'command', command: 'rtk hook claude' }] },
     ...pre.map(([name, matcher]) => ({ matcher, hooks: [{ type: 'command', command: KAIZEN_CMD(home, name) }] })),
-  ] } }));
+  ], Stop: others.map((name) => ({ hooks: [{ type: 'command', command: KAIZEN_CMD(home, name) }] })) } }));
   const logDir = path.join(home, '.claude', 'kaizen', 'logs');
   for (const [file, rows] of Object.entries({ 'guards.jsonl': logs.guards, 'runs.jsonl': logs.runs, 'runs.1.jsonl': logs.runs1, 'instructions.jsonl': logs.instructions })) if (rows) put(path.join(logDir, file), jsonl(rows));
   if (logs.tripwire) put(path.join(home, '.kaizen', 'runs', 'tripwire.jsonl'), jsonl(logs.tripwire));
@@ -181,18 +182,18 @@ test('a component both UNKNOWN and BROKEN is UNKNOWN', async () => {
 
 const dormantG1 = (extra) => world({ logs: { runs: [run1('g2', 'b', hours(2))] }, ...extra });
 test('an expired exception and an unquoted exception are each counted as no exception', async () => {
-  const expired = await run(dormantG1({ exceptions: [{ component: 'hook:g1', owner: 'Carlos: "fine for now"', expires: dateOf(days(1)) }] }));
+  const expired = await run(dormantG1({ exceptions: [{ component: 'hook:g1', owner: 'The owner wrote "fine for now"', expires: dateOf(days(1)) }] }));
   assert.equal(state(expired, 'hook:g1'), 'DORMANT');
-  const unquoted = await run(dormantG1({ exceptions: [{ component: 'hook:g1', owner: 'Carlos said fine', expires: dateOf(-days(2)) }] }));
+  const unquoted = await run(dormantG1({ exceptions: [{ component: 'hook:g1', owner: 'The owner said it is fine', expires: dateOf(-days(2)) }] }));
   assert.equal(state(unquoted, 'hook:g1'), 'DORMANT');
-  const tooShort = await run(dormantG1({ exceptions: [{ component: 'hook:g1', owner: 'Carlos: "ok"', expires: dateOf(-days(2)) }] }));
+  const tooShort = await run(dormantG1({ exceptions: [{ component: 'hook:g1', owner: 'The owner wrote "ok"', expires: dateOf(-days(2)) }] }));
   assert.equal(state(tooShort, 'hook:g1'), 'DORMANT');
   const badFile = await run(dormantG1({ exceptions: '{not json' }));
   assert.equal(state(badFile, 'hook:g1'), 'DORMANT');
 });
 
 test('a valid exception (quoted words, expiry today) prints an EXCEPTION line and does not fail', async () => {
-  const r = await run(dormantG1({ exceptions: [{ component: 'hook:g1', owner: 'Carlos: \u201cwaiting for the install\u201d', expires: dateOf(0) }] }));
+  const r = await run(dormantG1({ exceptions: [{ component: 'hook:g1', owner: 'The owner wrote \u201cwaiting for the install\u201d', expires: dateOf(0) }] }));
   assert.match(lineOf(r, 'hook:g1'), /^EXCEPTION liveness-hook:g1: until \d{4}-\d{2}-\d{2}, "waiting for the install"/);
   assert.equal(r.ok, true);
   assert.equal(r.counts.dormant, 0);
@@ -324,6 +325,47 @@ test('enumerate: tools, hooks without lib, checks without tests, skills, mods, a
   assert.throws(() => enumerate(path.join(root, 'no-such-root'), settings));
 });
 
+test('a Kaizen hook that is not wired in settings.json is BROKEN, whatever its evidence says', async () => {
+  const guard = await run(world({ pre: [GUARDS[1]], logs: { runs: [run1('g1', 'a', hours(2)), run1('g2', 'b', hours(2))] } }));
+  assert.match(lineOf(guard, 'hook:g1'), /^BROKEN liveness-hook:g1: not wired in settings\.json \(owner: none\)$/);
+  assert.equal(state(guard, 'hook:g2'), 'OK');
+  const plain = await run(world({ pre: [GUARDS[1]], triggers: MAP({ 'hook:g1': { trigger: 'none', evidence: 'runs', maxAgeDays: 7 } }), logs: { runs: [run1('g1', 'a', hours(2)), run1('g2', 'b', hours(2))] } }));
+  assert.match(lineOf(plain, 'hook:g1'), /^BROKEN liveness-hook:g1: not wired in settings\.json/);
+});
+
+// A close row is a trigger event with id = its task; the tool that answers it must leave its own evidence.
+const CLOSE = (task, ago) => ({ kind: 'close', time: iso(ago), task });
+const judgeRun = (id, ago) => [use(id, 'Bash', { command: 'node D:/K/tools/judge/judge.mjs go' }, ago), res(id, 'ok', ago - 1000)];
+const JUDGE = { 'tool:judge': { trigger: 'ledger:close', evidence: 'scan:run', maxAgeDays: 7 } };
+const judgeWorld = (closes, runs) => world({ comps: ['tool:judge'], triggers: JUDGE, items: { 'item-a': closes }, transcripts: { [S]: runs } });
+
+test('ledger:close with scan:run: every close needs its own later run, consumed once', async () => {
+  const closes = [CLOSE('x', hours(5)), CLOSE('y', hours(2))];
+  const one = await run(judgeWorld(closes, judgeRun('j1', hours(4))));
+  assert.match(lineOf(one, 'tool:judge'), new RegExp(`^DORMANT liveness-tool:judge: trigger y at ${dateOf(hours(2))} has no run`));
+  const both = await run(judgeWorld(closes, [...judgeRun('j1', hours(4)), ...judgeRun('j2', hours(1))]));
+  assert.equal(state(both, 'tool:judge'), 'OK');
+  const early = await run(judgeWorld([CLOSE('x', hours(2))], judgeRun('j1', hours(4))));
+  assert.match(lineOf(early, 'tool:judge'), /^DORMANT liveness-tool:judge: trigger x /);
+});
+
+test('ledger:close with ledger:audit: each closed task needs an audit row with its task id, in any time order', async () => {
+  const comps = ['tool:metrics'];
+  const triggers = { 'tool:metrics': { trigger: 'ledger:close', evidence: 'ledger:audit', maxAgeDays: 7 } };
+  const audit = (task, ago) => ({ kind: 'audit', time: iso(ago), task });
+  const ok = await run(world({ comps, triggers, items: { 'item-a': [CLOSE('x', hours(3)), CLOSE('y', hours(2)), audit('y', hours(4)), audit('x', hours(1))] } }));
+  assert.equal(state(ok, 'tool:metrics'), 'OK');
+  const missing = await run(world({ comps, triggers, items: { 'item-a': [CLOSE('x', hours(3)), CLOSE('y', hours(2)), audit('x', hours(1))] } }));
+  assert.match(lineOf(missing, 'tool:metrics'), new RegExp(`^DORMANT liveness-tool:metrics: trigger y at ${dateOf(hours(2))} has no run`));
+});
+
+test('a failed transcript scan makes the self-evidence components UNKNOWN, not live', async () => {
+  const w = world({ comps: ['check:liveness-scan'], triggers: { 'check:liveness-scan': { trigger: 'none', evidence: 'self', maxAgeDays: 7 } } });
+  assert.equal(state(await run(w), 'check:liveness-scan'), 'OK');
+  fs.rmSync(path.join(w.home, '.claude', 'projects'), { recursive: true });
+  assert.match(lineOf(await run(w), 'check:liveness-scan'), /^UNKNOWN liveness-check:liveness-scan: .*transcript scan failed/);
+});
+
 const CLI = (args, env = {}) => spawnSync(process.execPath, [SCRIPT, ...args], { encoding: 'utf8', env: { ...process.env, KAIZEN_ITEMS_ROOT: '', ...env } });
 test('CLI: prints one line per component and the summary; exit 0 when live, 1 on UNKNOWN, 2 on bad usage', async () => {
   const live = world({ comps: ['check:liveness-scan'] });
@@ -346,7 +388,7 @@ test('CLI: prints one line per component and the summary; exit 0 when live, 1 on
 
 test('the shipped trigger map uses only supported kinds', () => {
   const map = JSON.parse(fs.readFileSync(path.join(HERE, 'liveness-triggers.json'), 'utf8'));
-  const T = /^(none|session|prompt|tool_use:.+|agent_launch:(any|background|foreground))$/;
+  const T = /^(none|session|prompt|ledger:close|tool_use:.+|agent_launch:(any|background|foreground))$/;
   const E = /^(runs(:[\w-]+)?|runs-session|instructions|tripwire|ledger:\w+|mod-heartbeat|mod-data|scan:(run|skill|agent)|self)$/;
   for (const [id, s] of Object.entries(map)) {
     assert.match(id, /^(tool|hook|check|skill|mod|agent):[\w.-]+$/);

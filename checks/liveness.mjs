@@ -11,7 +11,12 @@
 //   R3 any recorded failure in the window (guard-budget deny, hook failed or timed out, could-not-check) is BROKEN.
 //   R4 UNKNOWN when evidence cannot be read or parsed, the map entry is missing or the hook number cannot be mapped.
 //   R5 precedence UNKNOWN, BROKEN, DORMANT, LIVE.   R6 an owner exception hides DORMANT, BROKEN or UNKNOWN until it expires.
-// Trigger kinds: none | tool_use:<matcher>|settings | agent_launch:any|background|foreground | prompt | session.
+//   R7 a Kaizen hook that no settings.json command wires is BROKEN: its code may be fine but it never runs.
+// Trigger kinds: none | tool_use:<matcher>|settings | agent_launch:any|background|foreground | prompt | session |
+//   ledger:close (each close row of the item ledgers is an event, id = its task; evidence is matched per event in time
+//   order and consumed once: ledger evidence by the same task id, any other evidence by time at or after the close).
+// shortcut: hook:task-close-check uses trigger none + ledger:close evidence, because tools/metrics also writes close
+//   rows, so that evidence cannot prove the hook ran; upgrade when the hook leaves its own run line.
 // Evidence kinds: runs[:<component>] | runs-session | instructions | tripwire | ledger:<kind> | mod-heartbeat |
 //   mod-data | scan:run|skill|agent | self (the check and its scan prove themselves by running).
 import fs from 'node:fs';
@@ -26,6 +31,7 @@ const DAY = 864e5;
 const HOOK_CMD = /kaizen[\\/]hooks[\\/]([\w-]+)[\\/]/;
 const ymd = (ms) => new Date(ms).toISOString().slice(0, 10);
 const split = (s) => s.split(/:(.*)/s); // [kind, rest] on the first colon
+const wiredHooks = (settings) => new Set(Object.values(settings?.hooks || {}).flatMap((entries) => commands(entries)).flatMap((c) => HOOK_CMD.exec(c.command)?.[1] ?? []));
 const commands = (entries) => (entries || []).flatMap((m) => (m.hooks || []).filter((h) => h.command).map((h) => ({ command: h.command, matcher: m.matcher })));
 
 // Component ids from the committed tree (git HEAD, so another session's unfinished work never flips the result)
@@ -43,7 +49,7 @@ export function enumerate(kaizen, settings) {
     if ((m = /^agents\/([\w.-]+)\.md$/.exec(f))) ids.add(`agent:${m[1]}`);
   }
   if (!ids.size) throw new Error(`no components found in ${kaizen}`);
-  for (const entries of Object.values(settings?.hooks || {})) for (const c of commands(entries)) { const m = HOOK_CMD.exec(c.command); if (m) ids.add(`hook:${m[1]}`); }
+  for (const name of wiredHooks(settings)) ids.add(`hook:${name}`);
   return [...ids].sort();
 }
 
@@ -87,6 +93,7 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
   try { settings = JSON.parse(fs.readFileSync(path.join(claude, 'settings.json'), 'utf8')); } catch (e) { settingsErr = `settings.json: ${e.message}`; }
   const ids = enumerate(kaizen, settings);
   // "[command hook N]" is the 1-based position among all PreToolUse command hooks, Kaizen or not.
+  const wired = wiredHooks(settings);
   const pre = commands(settings?.hooks?.PreToolUse).map((c, i) => ({ n: i + 1, name: HOOK_CMD.exec(c.command)?.[1] ?? null, matcher: c.matcher }));
 
   let scanned = null;
@@ -136,7 +143,7 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
     if (kind === 'ledger') return ledger().filter((r) => r.kind === arg);
     if (kind === 'mod-heartbeat') return heartbeats(name);
     if (kind === 'mod-data') return modData(name);
-    if (kind === 'self') return [{ _t: now }];
+    if (kind === 'self') { events(); return [{ _t: now }]; } // a failed scan throws: the check cannot vouch for itself then
     if (kind === 'scan') return events().filter((e) => e.type === arg && (arg !== 'run' ? e.name === name : type === 'tool' ? e.name.startsWith(`tools/${name}/`) : e.name === `checks/${name}.mjs`));
     throw new Error(`unsupported evidence kind "${spec.evidence}"`);
   };
@@ -145,6 +152,7 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
   const triggerEvents = (id, spec) => {
     const [kind, arg] = split(spec.trigger);
     if (kind === 'none') return [];
+    if (kind === 'ledger') return ledger().filter((r) => r.kind === arg).map((r) => ({ _t: r._t, id: r.task }));
     if (kind === 'prompt') return events().filter((e) => e.type === 'prompt');
     if (kind === 'session') { // one trigger per session that has a prompt, id = the session
       const first = new Map();
@@ -157,7 +165,7 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
       if (arg === 'settings') { // the wired matcher decides which calls trigger the guard
         if (settingsErr) throw new Error(settingsErr);
         const p = pre.find((x) => x.name === split(id)[1]);
-        if (!p) throw new Error('not a PreToolUse hook in settings.json');
+        if (!p) { if (!wired.has(split(id)[1])) return []; throw new Error('not a PreToolUse hook in settings.json'); } // an unwired hook is reported BROKEN, not UNKNOWN
         matcher = p.matcher;
       }
       const re = !matcher || matcher === '*' ? null : new RegExp(`^(?:${matcher})$`);
@@ -183,7 +191,14 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
   // R1: the earliest trigger without its own run. Run lines are consumed once, so one run never covers two triggers.
   const uncovered = (spec, trig, rows) => {
     const missing = [];
-    if (spec.evidence === 'runs-session') {
+    if (split(spec.trigger)[0] === 'ledger') {
+      const byTask = spec.evidence.startsWith('ledger:'); // ledger rows carry the task id; run events carry none, so time order correlates
+      const pool = [...rows].sort((a, b) => a._t - b._t);
+      for (const t of [...trig].sort((a, b) => a._t - b._t)) {
+        const i = pool.findIndex((r) => (byTask ? r.task === t.id : r._t >= t._t));
+        if (i < 0) missing.push(t); else pool.splice(i, 1);
+      }
+    } else if (spec.evidence === 'runs-session') {
       const bySession = new Map();
       for (const t of trig) bySession.set(t.session, [...(bySession.get(t.session) || []), t].sort((a, b) => a._t - b._t));
       for (const [session, list] of bySession) list.forEach((t, i) => {
@@ -212,7 +227,9 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
     const trig = attempt(() => triggerEvents(id, spec));
     const last = rows.reduce((m, r) => Math.max(m, r._t), -Infinity);
     const missing = trig.length ? uncovered(spec, trig, rows) : null;
+    if (id.startsWith('hook:') && settingsErr) unknown.add(settingsErr);
     if (unknown.size) return { state: 'UNKNOWN', text: [...unknown].join('; ') };
+    if (id.startsWith('hook:') && !wired.has(split(id)[1])) return { state: 'BROKEN', text: 'not wired in settings.json' };
     if (broken.length) {
       const b = broken.reduce((x, y) => (y._t > x._t ? y : x));
       return { state: 'BROKEN', text: `${b.text} on ${ymd(b._t)}${broken.length > 1 ? ` (+${broken.length - 1} more)` : ''}` };
