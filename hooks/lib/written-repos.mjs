@@ -43,8 +43,10 @@ export function shellTargets(command) {
 }
 
 // The real paths of the files the agent wrote: an editing tool's file, or a shell redirect target. Some of them may not exist (a new file may be gone again).
+// `edited` is the part of `files` that an editing tool wrote: a shell target is only a guess from the command text, so a caller that must not charge a guess uses `edited`.
 export function writtenFiles(transcript, cwd) {
   const files = new Set();
+  const edited = new Set();
   const dirs = new Set();
   for (const line of fs.readFileSync(transcript, 'utf8').split('\n')) {
     let row;
@@ -63,6 +65,7 @@ export function writtenFiles(transcript, cwd) {
         try { real = fs.realpathSync(real); } catch { /* a new file: only its folder exists */ }
         files.add(sameDir(real));
         if (!editor) continue;
+        edited.add(sameDir(real));
         let dir = path.dirname(real);
         // The file may be new, or its folder gone: use the nearest folder that exists.
         while (!fs.existsSync(dir) && path.dirname(dir) !== dir) dir = path.dirname(dir);
@@ -71,5 +74,5 @@ export function writtenFiles(transcript, cwd) {
       }
     }
   }
-  return { files, dirs: [...dirs] };
+  return { files, edited, dirs: [...dirs] };
 }

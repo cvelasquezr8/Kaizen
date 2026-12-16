@@ -30,7 +30,8 @@ test('NO_DAEMON keeps the file-system monitor off', () => {
 });
 
 test('sameDir folds case on Windows only', () => {
-  assert.equal(sameDir('C:\\Work\\Repo'), process.platform === 'win32' ? 'c:\\work\\repo' : 'C:\\Work\\Repo');
+  const mixed = path.join(os.tmpdir(), 'Work', 'Repo');
+  assert.equal(sameDir(mixed), process.platform === 'win32' ? mixed.toLowerCase() : mixed);
 });
 
 test('git runs the real git in the folder, with the no-daemon options', (t) => {
@@ -128,4 +129,18 @@ test('writtenFiles: a relative path is read against the cwd, and the nearest exi
   const wrote = writtenFiles(transcript, one);
   assert.deepEqual([...wrote.files], [sameDir(path.join(one, 'not-yet', 'deep', 'file.txt'))]);
   assert.deepEqual([...wrote.dirs].map(sameDir), [sameDir(one)]);
+});
+
+test('writtenFiles: edited holds the editing tools\' files only, never a shell target', (t) => {
+  const dir = scratch(t);
+  const one = makeRepo(dir, 'one');
+  const transcript = path.join(dir, 'agent.jsonl');
+  fs.writeFileSync(transcript, [
+    tool('Edit', { file_path: path.join(one, 'a.txt') }),
+    tool('NotebookEdit', { notebook_path: path.join(one, 'n.ipynb') }),
+    tool('Bash', { command: 'echo hi > out.txt' }),
+  ].join(''));
+  const wrote = writtenFiles(transcript, one);
+  assert.deepEqual([...wrote.edited].sort(), [path.join(one, 'a.txt'), path.join(one, 'n.ipynb')].map(sameDir).sort());
+  assert.ok(wrote.files.has(sameDir(path.join(one, 'out.txt'))), 'files still holds the shell target');
 });

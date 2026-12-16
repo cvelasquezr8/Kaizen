@@ -480,3 +480,58 @@ test('an unwritable log folder changes neither stdout nor exit code', (t) => {
   assert.equal(blocked.stdout, normal.stdout);
   assert.equal(blocked.status, 0);
 });
+
+// ---- attest: shell writes, folder claims, links
+
+const shellRun = (command) => `${JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', name: 'Bash', input: { command } }] } })}\n`;
+
+test('a shell command that only mentions a redirect, while someone else changes the file, is no error', (t) => {
+  const s = setup(t);
+  fs.appendFileSync(path.join(s.repo, 'a.txt'), 'theirs\n');
+  const r = s.run(s.input({ agent_transcript_path: s.write('shell.jsonl', shellRun("printf '%s' 'example > a.txt'")) }));
+  assert.equal(r.stdout, '', r.stdout);
+  assert.deepEqual([s.last().verdict, s.last().attest], ['pass', 'ok']);
+});
+
+test('a real shell redirect write is not attested: files_changed none still passes', (t) => {
+  const s = setup(t);
+  fs.appendFileSync(path.join(s.repo, 'a.txt'), 'x\n');
+  const r = s.run(s.input({ agent_transcript_path: s.write('shell.jsonl', shellRun('echo x > a.txt')) }));
+  assert.equal(r.stdout, '', r.stdout);
+  assert.deepEqual([s.last().verdict, s.last().attest], ['pass', 'ok']);
+});
+
+test('a folder claim does not list the files written under it', (t) => {
+  const s = setup(t);
+  fs.appendFileSync(path.join(s.repo, 'a.txt'), 'more\n');
+  fs.appendFileSync(path.join(s.repo, 'sub', 'b.txt'), 'more\n');
+  const files = [path.join(s.repo, 'a.txt'), path.join(s.repo, 'sub', 'b.txt')];
+  const r = s.run(s.input({ agent_transcript_path: s.transcript({ files }), last_assistant_message: report({ files_changed: '. - updated' }) }));
+  assert.equal(r.out.decision, 'block');
+  assert.deepEqual(numbered(r.out), ['1. wrote a.txt but files_changed does not list it', '2. wrote sub/b.txt but files_changed does not list it']);
+
+  const folder = s.run(s.input({ agent_id: 'a2', agent_transcript_path: s.transcript({ files: [files[1]] }), last_assistant_message: report({ files_changed: 'sub/ - x' }) }));
+  assert.equal(folder.out.decision, 'block');
+  assert.deepEqual(numbered(folder.out), ['1. wrote sub/b.txt but files_changed does not list it']);
+});
+
+test('a folder claim with changes under it is still no (i) error', (t) => {
+  const s = setup(t);
+  fs.appendFileSync(path.join(s.repo, 'sub', 'b.txt'), 'theirs\n');
+  const r = s.run(s.input({ last_assistant_message: report({ files_changed: 'sub/ - x' }) }));
+  assert.equal(r.stdout, '', r.stdout);
+});
+
+test('a claim through a junction matches the real file git reports', (t) => {
+  const s = setup(t);
+  fs.mkdirSync(path.join(s.repo, 'real'));
+  fs.writeFileSync(path.join(s.repo, 'real', 'a.txt'), 'x');
+  fs.symlinkSync(path.join(s.repo, 'real'), path.join(s.repo, 'link'), 'junction');
+  fs.appendFileSync(path.join(s.repo, '.git', 'info', 'exclude'), 'link\n');
+  const r = s.run(s.input({
+    agent_transcript_path: s.transcript({ files: [path.join(s.repo, 'link', 'a.txt')] }),
+    last_assistant_message: report({ files_changed: 'link/a.txt - new' }),
+  }));
+  assert.equal(r.stdout, '', r.stdout);
+  assert.deepEqual([s.last().verdict, s.last().attest], ['pass', 'ok']);
+});

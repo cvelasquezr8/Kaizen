@@ -6,10 +6,12 @@
 // - First failure of an agent: stdout {"decision":"block","reason":...}, exit 0, so the worker gets the exact errors and fixes only its report.
 // - Second failure of the same agent, stop_hook_active, or a session that already blocked 5 reports: no block, a systemMessage for the user.
 // - Any internal error: a stderr note, nothing on stdout, exit 0 (it fails open).
-// Attest: W = files the worker wrote (written-repos.mjs), R = the repos of the cwd and of W's folders, D = the paths `git status` shows changed in R.
-// A claim in files_changed that git shows unchanged is an error, and so is a file in W and D that no claim and no scratch entry names. Only W and D
-// together are attributed to the worker: D also holds other sessions' changes. When git or the transcript cannot be read, or the time budget is spent,
-// the attest is skipped (could-not-check) and the parse verdict is still answered.
+// Attest: W = files the worker wrote with an editing tool (written-repos.mjs), R = the repos of the cwd and of W's folders, D = the paths `git status`
+// shows changed in R. A claim in files_changed that git shows unchanged (a folder claim needs a change under it) is an error, and so is a file in W and D
+// that no claim names exactly and no scratch entry names. Only W and D together are attributed to the worker: D also holds other sessions' changes.
+// Shell writes (`>`, `>>`, `tee`) are only guessed from the command text, so they are never charged: a file changed that way and left out of
+// files_changed passes. When git or the transcript cannot be read, or the time budget is spent, the attest is skipped (could-not-check) and the parse
+// verdict is still answered.
 // Counters live in the guard state of the session (withState), keys `worker-report:*` only. One run line (logs/runs.jsonl) per call, on exit:
 // verdict, attest, errors (a count). It never holds report text or paths.
 // Environment: KAIZEN_WORKER_REPORT_BUDGET_MS replaces the 45 s budget (tests); KAIZEN_WORKER_REPORT_GIT, a JSON argv that replaces `git`, is read
@@ -103,6 +105,16 @@ function changedIn(top, bin) {
   return changed;
 }
 
+// The real path a claim names, as written paths are: the path itself when it exists, else its nearest existing folder plus the rest.
+function canonical(p) {
+  let rest = '';
+  for (let dir = p; ; dir = path.dirname(dir)) {
+    try { return path.join(fs.realpathSync(dir), rest); } catch { /* not there: try the folder above */ }
+    if (path.dirname(dir) === dir) return p;
+    rest = path.join(path.basename(dir), rest);
+  }
+}
+
 const mentions = (text, form) => new RegExp(`(?<![\\w./-])${form.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w-])`).test(text);
 
 // The errors of files_changed against git: { errors, state: 'ok' | 'failed' | 'could-not-check' }.
@@ -128,7 +140,7 @@ function attestFiles(report, cwd, transcript) {
     const listed = report.fields.files_changed.includes('none') ? [] : report.fields.files_changed.map((line) => line.slice(0, line.indexOf(' - ')).replaceAll('`', '').trim());
     const claims = listed.map((claim) => {
       const p = slash(claim);
-      return { claim, paths: (path.isAbsolute(p) ? [path.resolve(p)] : [path.resolve(cwd, p), ...[...tops.values()].map((top) => path.resolve(top, p))]).map(sameDir) };
+      return { claim, paths: (path.isAbsolute(p) ? [path.resolve(p)] : [path.resolve(cwd, p), ...[...tops.values()].map((top) => path.resolve(top, p))]).map(canonical).map(sameDir) };
     });
     const inRepo = (file) => [...tops.keys()].some((top) => under(file, top));
     for (const { claim, paths } of claims) {
@@ -138,7 +150,7 @@ function attestFiles(report, cwd, transcript) {
     const norm = (s) => sameDir(slash(s));
     const scratch = norm(String(report.fields.scratch ?? ''));
     for (const [file, rel] of changed) {
-      if (!wrote.files.has(file) || claims.some(({ paths }) => paths.some((p) => under(file, p)))) continue;
+      if (!wrote.edited.has(file) || claims.some(({ paths }) => paths.includes(file))) continue;
       if (![rel, path.resolve(topOf.get(file), rel)].some((form) => mentions(scratch, norm(form)))) errors.push(`wrote ${slash(rel)} but files_changed does not list it`);
     }
     return { errors, state: errors.length ? 'failed' : 'ok' };
