@@ -31,6 +31,7 @@ Each `U<n>` entry is one `finding` ledger row (task, round, id, sources, verdict
 Findings: N received -> M unique (duplicates merged: U1=validator:F2=codex:F1, ...)
 U<n> <claim> - CONFIRMED | REFUTED | UNPROVEN
    sources: <auditor>:<ref>,... (every raw finding merged here, e.g. validator:F2,codex:F1)
+   (a Codex-fallback report keeps the source name codex: it fills the Codex slot and its file is audits/<task>-codex.md)
    where: path:line
    Evidence: <command + output, or file:line trace, or refutation reason>
    Cause: introduced by the change | pre-existing | out of spec | n/a

@@ -49,7 +49,7 @@ test('(a) the repo passes: AUDITOR PROMPTS OK and exit 0', () => {
 
 test('the table has the expected size and every pair is unique', () => {
   assert.equal(new Set(RULES.map((r) => `${r.file} | ${r.rule}`)).size, RULES.length);
-  assert.equal(RULES.length, 3 * 22 + 6 + 2 + 3 + 1);
+  assert.equal(RULES.length, 3 * 22 + 7 + 2 + 3 + 1);
 });
 
 // (b) removing the lines one rule matches breaks that rule and no other.
@@ -85,6 +85,21 @@ test('(e) KAIZEN_ROOT is used when there is no argument', () => {
   assert.equal(run(undefined, { env: { ...process.env, KAIZEN_ROOT: root() } }).code, 0);
 });
 
+test('the entry test follows a junction or symlink to the check', () => {
+  const real = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-auditor-prompts-real-')).replace(/\\/g, '/');
+  const links = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-auditor-prompts-link-')).replace(/\\/g, '/');
+  scratch.push(real, links);
+  fs.mkdirSync(`${real}/checks`);
+  fs.copyFileSync(CHECK, `${real}/checks/check-auditor-prompts.mjs`);
+  fs.symlinkSync(real, `${links}/jn`, process.platform === 'win32' ? 'junction' : 'dir');
+  try {
+    const bad = root((d) => fs.rmSync(`${d}/${FILES[0]}`));
+    const r = spawnSync(process.execPath, [`${links}/jn/checks/check-auditor-prompts.mjs`, bad], { encoding: 'utf8' });
+    assert.equal(r.status, 1, r.stdout + r.stderr);
+    assert.match(r.stdout, /^AUDITOR PROMPTS FAIL/m);
+  } finally { fs.unlinkSync(`${links}/jn`); }
+});
+
 test('(f) with neither, the repo root is used', () => {
   const elsewhere = root();
   const r = run(undefined, { env: withoutRoot(), cwd: elsewhere });
@@ -110,6 +125,10 @@ mutations.push(
     fn: (t) => `${t.replace(`, schema and gate in ${BT}skills/requesting-code-review/code-reviewer.md${BT}`, '').replace(/\r?\n$/, '')}\r\nschema and gate in ${BT}skills/requesting-code-review/code-reviewer.md${BT}\r\n`,
   },
   { name: 'verifier: sources line emptied', file: 'agents/finding-verifier.md', rule: 'ledger-sources', fn: (t) => t.replace(/^\s*sources:.*/m, '   sources: none') },
+  { name: 'validator: severity enum widened', file: 'agents/validator.md', rule: 'schema-severity', fn: (t) => t.replace('- severity: blocker | advisory', '- severity: blocker | advisory | minor') },
+  { name: 'verifier: refute-first inverted', file: 'agents/finding-verifier.md', rule: 'refute-first', fn: (t) => t.replace('this finding is false', 'this finding is true') },
+  { name: 'review-validator: PARTIAL mapped to RESOLVED', file: 'agents/review-validator.md', rule: 'outcome-map', fn: (t) => t.replace(`${BT}PARTIAL${BT} -> ${BT}OPEN${BT}`, `${BT}PARTIAL${BT} -> ${BT}RESOLVED${BT}`) },
+  { name: 'SKILL: unsent findings recorded as REFUTED', file: 'skills/requesting-code-review/SKILL.md', rule: 'skill-rows', fn: (t) => t.replace(`as ${BT}UNVERIFIED${BT}`, `as ${BT}REFUTED${BT}`) },
   { name: 'SKILL: zero-rows clause cut', file: 'skills/requesting-code-review/SKILL.md', rule: 'skill-record', fn: (t) => t.replace('; with no findings at all, record only the zero rows', '') },
 );
 for (const { name, file, rule, fn } of mutations) {

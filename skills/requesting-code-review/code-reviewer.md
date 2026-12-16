@@ -79,4 +79,4 @@ suggested_next: <one line>
 `status: PASS` and `blocking: no` only when the report has no blocker; then `blockers: none`.
 ````
 
-Placeholders: `{DESCRIPTION}` what was built; `{REQUEST}` the owner's request quoted verbatim; `{SPECS}` the specs the task covers quoted word for word; `{PACKET}` path to the audit packet (specs, validator output, changed files, diff); `{BASELINE}` the baseline commit; `{CANDIDATE}` the commit sha the audit judges, or `git diff <base> | sha256sum` for uncommitted work; `{VALIDATORS}` exact commands and their observed results.
+Placeholders: `{DESCRIPTION}` what was built; `{REQUEST}` the owner's request quoted verbatim; `{SPECS}` the specs the task covers quoted word for word; `{PACKET}` path to the audit packet (specs, validator output, changed files, diff); `{BASELINE}` the baseline commit; `{CANDIDATE}` the commit sha the audit judges, or for uncommitted work the 64-hex digest from `git diff <base> | sha256sum` (the hex only, without the trailing `-`); `{VALIDATORS}` exact commands and their observed results.
