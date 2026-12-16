@@ -49,7 +49,7 @@ test('(a) the repo passes: AUDITOR PROMPTS OK and exit 0', () => {
 
 test('the table has the expected size and every pair is unique', () => {
   assert.equal(new Set(RULES.map((r) => `${r.file} | ${r.rule}`)).size, RULES.length);
-  assert.equal(RULES.length, 3 * 25 + 12 + 2 + 8 + 5 + 2);
+  assert.equal(RULES.length, 3 * 25 + 12 + 2 + 9 + 5 + 2);
 });
 
 // (b) removing the lines one rule matches breaks that rule and no other.
@@ -67,6 +67,7 @@ for (const { file, rule, re } of RULES.filter((r) => !r.absent)) {
 const appendLine = (file, line) => (d) => edit(d, file, (t) => `${t.replace(/\r?\n$/, '')}\r\n${line}\r\n`);
 const absentCases = [
   ...[...PRODUCERS, 'agents/finding-verifier.md'].map((file) => ({ file, rule: 'no-document', line: 'Read the feature document until ## Log.' })),
+  { file: 'agents/finding-verifier.md', rule: 'no-document', line: 'One batch: the task document path, the diff or changed files, and a numbered list of findings (claim, file:line, the auditor\'s evidence). Read the task document until `## Log`.' },
   { file: 'agents/finding-verifier.md', rule: 'no-old-step2', line: 'check whether a guard, a test or the spec already covers it;' },
 ];
 for (const { file, rule, line } of absentCases) {
@@ -165,6 +166,9 @@ mutations.push(
   { name: 'judges: panel lenses cut to one', file: 'method/judges.md', rule: 'risk-panel', fn: (t) => t.replace('(correctness, security, tests)', '(correctness)') },
   { name: 'executing-plans: risk panel skipped', file: 'skills/executing-plans/SKILL.md', rule: 'risk-panel', fn: (t) => t.replace('Add the risk panel when it applies', 'Skip the risk panel') },
   { name: 'judges: Codex brief allowed to use the fallback prompt', file: 'method/judges.md', rule: 'codex-brief', fn: (t) => t.replace('is only for the Claude fallback', 'is also fine for Codex') },
+  { name: 'judges: Codex brief names the fallback prompt', file: 'method/judges.md', rule: 'codex-brief', fn: (t) => t.replace(`Brief: ${BT}skills/requesting-code-review/code-reviewer.md${BT} filled`, `Brief: ${BT}tools/codex-audit/auditor-prompt.md${BT} filled`) },
+  { name: 'judges: staged-refuted narrowed to REFUTED', file: 'method/judges.md', rule: 'staged-recheck', fn: (t) => t.replace('REFUTED or UNPROVEN, the auditor runs them', 'REFUTED, the auditor runs them') },
+  { name: 'requesting-code-review: staged-refuted narrowed to REFUTED', file: 'skills/requesting-code-review/SKILL.md', rule: 'staged-refuted', fn: (t) => t.replace('REFUTED or UNPROVEN runs', 'REFUTED runs') },
   { name: 'judges: staged recheck widening cut', file: 'method/judges.md', rule: 'staged-recheck', fn: (t) => t.replace(': its recheck also runs them over the whole diff', '') },
   { name: 'requesting-code-review: staged recheck widening cut', file: 'skills/requesting-code-review/SKILL.md', rule: 'staged-recheck', fn: (t) => t.replace(' over the whole diff', '') },
 );

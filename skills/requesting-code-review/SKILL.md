@@ -27,7 +27,7 @@ A finished task is reviewed by two auditors that did not write the code. The orc
    - If both accounts are out of quota or Codex is unavailable, use another model that did not write the code and record the substitution. If no independent model is available, the task stays pending validation and the owner is told.
    - **Risk panel.** When the task's risk flag is high, or a command below prints a line, also run three read-only reviews from the same packet, one lens each (correctness, security, tests): `validator` agents in fresh contexts, each brief the auditor brief plus `Lens: <lens>; run the spec and policy stage, then only this lens; list the other lenses as skipped (panel) in the coverage line`. A hit raises the risk flag to high. Reports: `audits/<task>-panel-<lens>.md`, with the schema and the gate; their findings join step 4.
      ```bash
-     sed -n '/^## Changed files/,/^## Diff/p' <packet.md> | grep -Ei '(auth|login|billing|payment|invoice|migrat|\.github/workflows|\.gitlab-ci|secret|credential|\.pem\b|\.key\b|hooks/|\.claude/|settings[^/|]*\.json)'
+     sed -n '/^## Changed files/,/^## Diff/p' <packet.md> | grep -Ei '(auth|login|billing|payment|invoice|migrat|\.github/workflows|\.gitlab-ci|secret|credential|\.pem\b|\.key\b|\.env|\.npmrc|\.netrc|id_rsa|id_ed25519|id_ecdsa|\.pfx|\.p12|\.ssh/|hooks/|\.claude/|settings[^/|]*\.json)'
      sed -n '/^## Diff/,$p' <packet.md> | grep -v '^+++ ' | grep -Ei '^\+.*(password|secret|api[_-]?key|access[_-]?token|private key|alter table|drop table|child_process|exec\(|eval\()'
      ```
 3. **One report per auditor**, saved with the task (`audits/<task>-validator.md`, `audits/<task>-codex.md`).
@@ -35,6 +35,7 @@ A finished task is reviewed by two auditors that did not write the code. The orc
    - CONFIRMED (reproduced or traced to file:line) reopens the task.
    - REFUTED is listed with its reason.
    - UNPROVEN does not block; it goes to the log as a follow-up.
+   - A staged audit whose stopping finding is REFUTED or UNPROVEN runs its skipped quality lenses on the same packet before the task closes.
    - If `finding-verifier` is unavailable or fails, the task stays pending validation, never approved.
    - Record one `finding` ledger row per merged finding: the verifier's entries with their verdict, the merged findings not sent to it as `UNVERIFIED`, numbered after the verifier's last `U<n>`, never reusing one.
    - Then run `node "$KAIZEN_ROOT/tools/metrics/metrics.mjs" findings <item> --task <task> --round <n> --record`; after it, record a zero `audit` row (`node "$KAIZEN_ROOT/tools/metrics/metrics.mjs" record <item> audit task=<task> round=<n> auditor=<name> reported=0 unique=0 confirmed=0 refuted=0 unproven=0 found_confirmed=0`) for an auditor with no findings; with no findings at all, record only the zero rows.
