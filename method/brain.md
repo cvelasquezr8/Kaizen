@@ -7,7 +7,7 @@ Core rule: see CORE.md, Memory and brain. This file holds the detail.
 - Claude Code auto memory (`MEMORY.md` and its topic files) is not a second store. Only `MEMORY.md` loads at session start (its topic files load on demand and subagents do not get it), so it holds only a short index of never-forget owner rules, each line self-contained, with no rule text left only in a topic file. Every fact, decision and lesson goes to Engram (or the fallback); never write one only to auto memory. A rule added to the index is saved to Engram too.
 - Save when it happens, not at the end: a decision, a finding, a closed task, a handoff, a new rule. Group related conclusions in one save.
 - Save only verified, durable facts that are costly to rebuild. Never save secrets, tokens or personal data. Never save hidden scores (`method/judges.md`).
-- Mirror the full feature document under its feature topic; split it (`tasks-1`, `tasks-2`) when too large.
+- Mirror the full feature document under its feature topic; split it (`tasks-1`, `tasks-2`) when too large. (not yet practiced)
 - A failed or slow memory call never blocks the reply: answer, retry later.
 - Archiving or moving files only frees space. Memory must already hold the content.
 - Before archiving a session, save its summary to memory: what it did, its outputs, its decisions and where it stopped.
@@ -20,7 +20,7 @@ Core rule: see CORE.md, Memory and brain. This file holds the detail.
 - With the file fallback there is no resolver: the project id is the repository folder name made canonical (lowercase letters, digits and dashes). When the working directory is not inside a repository, ask the owner which project to use.
 
 ## Docs first
-Kaizen works the same without a brain. The item folder is always the home of an item's knowledge, and future questions are answered from it before the code. Without a brain the item folder holds:
+Kaizen works the same without a brain. The item folder is always the home of an item's knowledge, and future questions are answered from it before the code; the `hooks/item-context/item-context.mjs` hook loads it when an item is named. Without a brain the item folder holds:
 - `brief.md`: the business brief (`templates/brief.md`).
 - `teach-back.md`: the teach-back, the business doc draft.
 - `inbox/`: raw research.
@@ -43,21 +43,21 @@ A brain is an optional index on top of the item folders: it makes searching docu
 - `domain/<axis-1>/<axis-2>/`: links to, or copies of, the item folder docs.
 
 ## Graph queries
-- Tool: graphify (see `catalog/mcp.md`). It turns code, docs and PDFs into one queryable graph. It works without a brain: build it over the code and the item folders.
+- Tool: graphify (see `catalog/mcp.md`). It turns code, docs and PDFs into one queryable graph. It works without a brain: build it over the code and the item folders. (not yet practiced)
 - Build once per project: `/graphify .` in the assistant. Rebuild after large changes.
 - Then ask: `graphify query "<question>"`, `graphify path "<A>" "<B>"`, `graphify explain "<X>"`.
 - The `.md` files stay the source of truth. The graph is how you query them, never a replacement.
 - Check the graph is not stale before trusting it. If it is, rebuild or read the files.
 
 ## Inbox and gaps
-Idea of inbox plus gaps plus a wiki from https://github.com/ericrisco/rsc-harness. Both live in the item folder (Docs first).
+Idea of inbox plus gaps plus a wiki from https://github.com/ericrisco/rsc-harness. Both live in the item folder (Docs first). (not yet practiced)
 - `inbox/`: raw research lands here first (links, notes, query results). Consolidate it into topic pages, then clear it.
 - `gaps.md`: every unknown, with how to close it (a query to run, a person to ask, a file to read). Use `templates/gaps.md`.
 - A blocking gap stops plan approval until closed.
 - Tag claims in consolidated pages with the tags defined in `method/discovery.md`, Claim tags.
 
 ## Domain docs
-Every worked topic gets two docs in the item folder (`docs/`, Docs first), linked from the brain index when one exists. Axes, outlines and sharing: `method/docs.md`.
+Every worked topic gets two docs in the item folder (`docs/`, Docs first), linked from the brain index when one exists. Axes, outlines and sharing: `method/docs.md`. (not yet practiced)
 
 ## Resume
 Core rule: CORE.md, Memory and brain. In steps:

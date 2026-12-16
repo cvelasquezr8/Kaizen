@@ -1,20 +1,20 @@
 # Planning
 Read when: Writing a task table, validators, the plan judge rubric, receiving owner evidence, closing an item, notes-repo hygiene
-Core rule: see CORE.md, Planning gate and Done means. Plan only after `method/discovery.md` exits. Templates: `templates/tasks.md`, `templates/audit.md`. Skill: `writing-plans`.
+Core rule: see CORE.md, Planning gate and Done means. Plan only after `method/discovery.md` exits (not yet practiced). Templates: `templates/tasks.md`, `templates/audit.md`. Skill: `writing-plans`.
 
 ## Feature document
-One file per Item, in the item folder the project chooses. It stays outside the company repo's commits because it holds task ids. Mirror it in memory under `odd/<feature>/tasks`, refreshed at every task transition and at session close.
+One file per Item, in the item folder the project chooses. It stays outside the company repo's commits because it holds task ids. Mirror it in memory under `odd/<feature>/tasks`, refreshed at every task transition and at session close. (not yet practiced)
 Source of truth: its `## Tasks` table and its `## Final review` table. STATUS.md and AUDIT.md (skills `table-tasks`, `table-audit`) are views copied from them into the item folder. Update the document first, then the views.
-Everything about the item is written down in the item folder and in memory: changes, decisions, plans, tasks, tests, requests (messages to third parties, sent or drafted, and their replies), support scripts. Nothing stays only in chat. At every task close, update the task row, the Log and the item's resume note, commit the item folder locally when it is versioned, and save memory.
+Everything about the item is written down in the item folder and in memory: changes, decisions, plans, tasks, tests, requests (messages to third parties and replies), support scripts. Nothing stays only in chat. At every task close, update the task row, the Log and the item's resume note, commit the item folder locally when it is versioned, and save memory.
 The notes repo that holds the item folders keeps only item information: never dependency folders, clones or worktrees of project repos, anywhere in it. Project code lives in its own repo.
-Evidence: every document, capture, email or file the owner gives for an item is saved in the item's evidence folder and registered in the same turn in an evidence table (file, what it is, date, task). Files that already live elsewhere in the item keep their path, because other notes cite them.
+Evidence: every document, capture, email or file the owner gives for an item is saved in the item's evidence folder and registered in the same turn in an evidence table (file, what it is, date, task). Files already in the item keep their path (other notes cite them).
 Order, stable parts first:
-1. Header, 3 lines plus the `Estimate:` line: goal; the base branch of each repo (also recorded in the item README, Rules); delivery strategy and test runner. Delivery default: one squash commit per repo on a separate delivery branch plus a history bundle of the work commits. Chained PRs only when the owner picks them. The `Estimate:` line comes from `metrics estimate --header`.
+1. Header, 3 lines plus the `Estimate:` line: goal; the base branch of each repo (also in the item README); delivery strategy and test runner. Delivery default: one squash commit per repo on a separate delivery branch plus a history bundle of the work commits. Chained PRs only when the owner picks them. The `Estimate:` line comes from `metrics estimate --header`.
 2. `## Specs`: S1..Sn. Quote the owner's strings, errors, commands and examples verbatim, in the owner's language. Never summarize. Add nothing the owner did not ask for.
 3. `## Risks`: risks, pre-mortem answers (assume the plan failed; why?), rollback per high task.
 4. `## Tasks`: the task table.
 5. `## Final review`: the audit table.
-6. `## Log`: last. L1 is the owner's request verbatim. Corrections are appended verbatim with their date, then decisions with the why, evidence and the next step. Append entries as things happen, never from memory at the end.
+6. `## Log`: last. L1 is the owner's request verbatim. Corrections are appended verbatim with their date, then decisions with the why, evidence and the next step. Append as things happen.
 Workers read down to `## Log` and report which S# they covered. Auditors read the brief (`method/judges.md`).
 
 ## Task table
@@ -32,7 +32,7 @@ Workers read down to `## Log` and report which S# they covered. Auditors read th
 - Hidden judge tests are separate (`method/judges.md`). In a task table their validator is `node tools/judge/judge.mjs test <item> <task>`, never a store path.
 
 ## Plan judge rubric
-The plan judge is Codex through the `codex-audit` tool, read-only (invocation in `method/judges.md`); on quota it falls back to the second account, otherwise another model that did not write the plan. Input: the feature document, the gap register, the business brief. Output: the hard-gate results, then a score per row with one line of reason. Approve at 90/100 or more. At most 2 rescore rounds after fixes; then the owner decides.
+The plan judge is Codex through the `codex-audit` tool, read-only (invocation in `method/judges.md`); on quota it falls back to the second account, otherwise another model that did not write the plan. Input: the feature document, the gap register, the business brief. Output: the hard-gate results, then a score per row with one line of reason. Approve at 90/100 or more (not yet practiced). At most 2 rescore rounds after fixes; then the owner decides.
 Optional pre-check (its probe showed no score gain): `node tools/plan-lint/plan-lint.mjs --gate --proofs <plan>` (`templates/plan.md`). Save the judge report (codex-audit `-o`); its total is `node tools/plan-lint/plan-lint.mjs --score <report>`.
 Hard gates, checked before scoring. Any failure means not approved, whatever the score:
 - (a) Every task has one runnable validator command and an `Expected:` line.
@@ -60,7 +60,7 @@ Score each row full, half or zero. Based on INVEST, Definition of Ready and a pr
 The orchestrator logs the result. A plan score is not the hidden task score (`method/judges.md`).
 
 ## Audit table
-Created with every new task table (`templates/audit.md`), in the same change. Rows are the last checks before delivery, each with a runnable validator and `Expected:`, following the header's delivery strategy; order, default rows and the pointer row: the template. Publish only on the owner's order. With chained PRs, one row per slice replaces the squash row.
+Created with every new task table (`templates/audit.md`), in the same change. Rows are the last checks before delivery, each with a runnable validator and `Expected:`, following the header's delivery strategy; order, default rows and the pointer row: the template. Publish only on the owner's order. With chained PRs, one row per slice replaces the squash row. (not yet practiced)
 
 ## Changing a plan
 - Append the change to the Log verbatim, with its date.
@@ -71,4 +71,4 @@ Created with every new task table (`templates/audit.md`), in the same change. Ro
 
 ## Closing an item
 Only on the owner's order (CORE.md, Never). Write a final report in the item folder, detailed enough that another agent understands the whole item without opening anything else: goal; what was done and how it works; changes (repos, branches, commits, pull requests, files); decisions and why; tests and evidence; problems and how they were fixed; pending work; how to resume.
-Metrics: at item close, next to the final report, run `node tools/metrics/metrics.mjs report <item-dir> --close`; it writes `METRICS-REPORT.md` in the item folder and reads the hidden score (`method/judges.md`, Hidden score).
+Metrics: at item close, next to the final report, run `node tools/metrics/metrics.mjs report <item-dir> --close`; it writes `METRICS-REPORT.md` in the item folder and reads the hidden score (`method/judges.md`, Hidden score). (not yet practiced)

@@ -9,9 +9,9 @@ The repository has no LICENSE file yet (the license decision is pending).
 | --- | --- |
 | `CORE.md` | The always-on core. The last table says which method doc to read for what. |
 | `method/` | Method detail, read on demand. |
-| `skills/` | Skills, one folder each with a `SKILL.md`. `ponytail` is a vendored MIT copy (see its `NOTICE.md`). A folder with `.claude-plugin/plugin.json` and no `SKILL.md` is a mod (a plugin with a hooks module): `item-tasks` shows the progress of the current work item from its `STATUS.md`; `edit-collision` asks before editing a file another open session changed in the last 30 minutes. |
+| `skills/` | Skills, one folder each with a `SKILL.md`. `ponytail` is a vendored MIT copy (see its `NOTICE.md`). A folder with `.claude-plugin/plugin.json` and no `SKILL.md` is a mod (a plugin with a hooks module): `item-tasks` shows the progress of the current work item from its `STATUS.md`, with no run record yet (not yet practiced); `edit-collision` asks before editing a file another open session changed in the last 30 minutes. |
 | `hooks/` | Claude Code hooks (memory check, watchdog auto-start, task-close check). See `hooks/README.md`. |
-| `tools/` | Helper tools: memcheck, watchdog, codex-audit, memory-fallback, and the installer (`tools/install`). |
+| `tools/` | Helper tools: memcheck, watchdog, codex-audit, memory-fallback (not yet practiced), and the installer (`tools/install`). |
 | `catalog/` | What is kept, replaced or excluded from the setup, and why. |
 | `templates/`, `evidence/`, `lessons/` | Templates, usage evidence and improvement-loop lessons. |
 | `checks/` | `node` scripts that validate the repository. |
@@ -37,10 +37,10 @@ Every adapter is optional. Kaizen works without it, using the fallback below; th
 
 | Adapter | Fallback when absent |
 | --- | --- |
-| Engram (memory MCP server) | `tools/memory-fallback`: file-based memory with the same project and topic keys |
+| Engram (memory MCP server) | `tools/memory-fallback`: file-based memory with the same project and topic keys; it did not run when Engram failed (not yet practiced) |
 | Codex (second audit) | the `validator` agent runs the second audit |
 | rtk, context7, chrome-qa | none needed; command output is not condensed, library docs come from the web research agent, browser QA is skipped |
-| ponytail plugin | the vendored skill `skills/ponytail`, installed with the other skills; either source is enough |
+| ponytail plugin | the vendored skill `skills/ponytail`, which the installer adds only when the plugin is not enabled; either source is enough |
 | skill-router | none needed; Claude Code matches skills by their description |
 
 The numbered blocks below are the manual fallback, for when you cannot run the installer.
@@ -90,7 +90,7 @@ save(next); console.log("core refreshed");' "$KAIZEN_ROOT" "$C" "$STAMP"
 A project-level `CLAUDE.md` may instead import the core with a line `@<path>/CORE.md`. When that path is outside the project folder, Claude Code loads it only after you approve it once in an interactive session in that project; headless `claude -p` runs skip it until then.
 
 ### 2. Skills
-Each Kaizen skill folder (including the vendored `ponytail`) is copied into `$TARGET/skills`. A skill folder of yours with the same name and different content is first moved into `$TARGET/skills.bak-$STAMP`.
+Kaizen skill folders (including the vendored `ponytail`) are copied into `$TARGET/skills`. A skill folder of yours with the same name and different content is first moved into `$TARGET/skills.bak-$STAMP`.
 
 ```bash
 mkdir -p "$TARGET/skills" && for s in "$KAIZEN_ROOT"/skills/*/; do
@@ -103,7 +103,7 @@ done
 ```
 
 ### 3. Hooks
-The hooks import the tools by relative path, so `hooks/` and `tools/` are copied side by side into `$TARGET/kaizen`. `$TARGET/settings.json` is backed up (unless it already holds the Kaizen hooks) and the hook entries of `hooks/settings.snippet.json` are merged in: the three advisory hooks, the `judge-tripwire` SubagentStop advisory hook, the `instructions-log` InstructionsLoaded advisory hook and the six guards (`danger-guard`, `sensitive-path-guard` with the judge rules, `commit-guard`, `install-gate`, `codex-guard`, whose one rule is critical and denies in every mode, and `publish-guard`; each runs with `onFailure: "block"`, which needs Claude Code 2.1.295 or newer). The guards read `$TARGET/kaizen/guards.json` (every guard in `log` mode; `codex-guard` and `publish-guard` ship as `enforce`, which for `publish-guard` is what makes it deny) and `commit-guard` reads `$TARGET/kaizen/private-terms.txt` when it exists. Everything else in the file is kept; the file is rewritten as formatted JSON.
+The hooks import the tools by relative path, so `hooks/` and `tools/` are copied side by side into `$TARGET/kaizen`. `$TARGET/settings.json` is backed up (unless it already holds the Kaizen hooks) and the hook entries of `hooks/settings.snippet.json` are merged in: the three advisory hooks, the `judge-tripwire` SubagentStop advisory hook, the `instructions-log` InstructionsLoaded advisory hook and the six guards (`danger-guard`, `sensitive-path-guard` with the judge rules, `commit-guard`, `install-gate`, `codex-guard`, whose one rule is critical and denies in every mode, and `publish-guard`; each runs with `onFailure: "block"`, which needs Claude Code 2.1.295 or newer). The guards read `$TARGET/kaizen/guards.json` (every guard in `log` mode; `codex-guard` and `publish-guard` ship as `enforce`, which for `publish-guard` is what makes it deny) and `commit-guard` reads `$TARGET/kaizen/private-terms.txt` when it exists. Everything else in the file is kept; the file is rewritten as formatted JSON. Known defect (2026-12-15): under memory load the guards have timed out and, with `onFailure: "block"`, blocked the call; three crash fixes are in the clone but not installed yet.
 
 ```bash
 mkdir -p "$TARGET/kaizen" && cp -r "$KAIZEN_ROOT/hooks" "$KAIZEN_ROOT/tools" "$TARGET/kaizen/"
@@ -155,7 +155,7 @@ Each Kaizen agent in `agents/` is copied into `$TARGET/agents`. An agent file of
 Start a new Claude Code session. After changing hooks, restart the session.
 
 ### 6. Doctor
-Run the doctor at the end of the install. It only reads, never writes: core block current, skills and agents equal to Kaizen, the Kaizen hooks in `settings.json`, one line per guard (`OK guard-<name>: <mode>`, and whether it passes a harmless input and the Claude Code version honors `onFailure`), `OK guard-judge: enforce` for the judge rules, `OK hook-tripwire: advisory` for the SubagentStop tripwire, `instructions-core` (the core block is in the latest session's recorded instruction loads; UNKNOWN until a session has been recorded), the tools present, and the adapters (Engram, Codex, rtk, skill-router, the context7 and chrome-qa MCP servers, ponytail) with the fallback that applies to each one that is missing. For ponytail it also says which source is active: the plugin, the vendored skill, or both.
+Run the doctor at the end of the install. It only reads, never writes: core block current, skills and agents equal to Kaizen, the Kaizen hooks in `settings.json`, one line per guard (`OK guard-<name>: <mode>`, and whether it passes a harmless input and the Claude Code version honors `onFailure`), `OK guard-judge: enforce` for the judge rules, `OK hook-tripwire: advisory` for the SubagentStop tripwire, `instructions-core` (the core block is in the latest session's recorded instruction loads; UNKNOWN until a session has been recorded), the tools present, and the adapters (Engram, Codex, rtk, skill-router, the context7 and chrome-qa MCP servers, ponytail) with the fallback for any that is missing. For ponytail it also says which source is active: the plugin, the vendored skill, or both.
 
 ```bash
 node "$KAIZEN_ROOT/checks/doctor.mjs"                     # user scope; for project scope add --home "<project>"

@@ -7,10 +7,10 @@ Sources (paraphrased, not copied):
 - Harness2, Propose-Probe-Compose: https://github.com/google-research/harness2
 - A video on a self-improving agent harness (local transcript, Spanish, owner's copy). Its one line worth keeping: "se apunta lo que se ha probado que funciona".
 
-Idea: a rule is not kept because it sounds right. It is kept because the same task, run again with the change, comes out better. The model weights never change; only the harness does (prompts, skills, scripts, hooks, memory).
+Idea: a rule is not kept because it sounds right. It is kept because the same task, run again with the change, comes out better. The model weights never change; only the harness does (prompts, skills, scripts, hooks, memory). (not yet practiced)
 
 ## Signals
-Run the loop only on one of these:
+Run the loop only on one of these (not yet practiced):
 - an owner correction;
 - a CONFIRMED finding (see `method/judges.md`);
 - a task that needed more than one fix.
@@ -18,7 +18,7 @@ Run the loop only on one of these:
 No signal, no loop. Do not run it for taste or for fun.
 
 ## Trace
-The orchestrator keeps the trail of the worker run that failed. Record:
+The orchestrator keeps the trail of the worker run that failed. Record: (not yet practiced)
 - commands that failed;
 - files opened that were not needed, and files that should have been opened and were not;
 - documentation read but not applied (item folder docs, or brain pages when one exists);
@@ -27,7 +27,7 @@ The orchestrator keeps the trail of the worker run that failed. Record:
 Had the worker done these right the first time, the result would have been better. Today nobody reads this trail; the loop does.
 
 ## Editors
-Two editors read the trace and the final result, then propose harness changes.
+Two editors read the trace and the final result, then propose harness changes. (not yet practiced)
 - Process editor: how the agent worked (order of steps, skipped checks, wasted reads).
 - Domain editor: business logic and its docs in the item folder or the brain (a missing rule, a wrong doc, a gap that should have been registered).
 - Both are blind to the hidden score and to the judge's tests (`method/judges.md`). They are never given the orchestrator-only score file.
@@ -45,7 +45,7 @@ Test each proposal before it is kept.
 - Run the probe in an isolated copy or temp folder; never on the owner's live data.
 
 ## Compose
-The orchestrator reads the probe results and decides.
+The orchestrator reads the probe results and decides. (not yet practiced)
 - KEEP_BASE (adopt nothing, keep the harness as it was) is a valid result, not a failure.
 - Adopt at most one change per round: one the probe shows helps, with control outcome accept. A second helpful one waits for a later round.
 - Check the adopted change does not contradict an earlier lesson or a rule in CORE.md.
@@ -69,7 +69,7 @@ The orchestrator reads the probe results and decides.
 Read the library before proposing a change; a dropped idea needs new evidence to return.
 
 ## Ladder
-Put a lesson where it will be followed. Move up only when the lower step was skipped.
+Put a lesson where it will be followed. Move up only when the lower step was skipped. (not yet practiced)
 1. Skill: a loadable procedure. Example: a worker keeps forgetting to pin existing behavior with a test, so the test-first skill gets an explicit step.
 2. Script: code that does the step. Example: the skill was read and skipped, so a script runs the differential check and prints the diff of outputs.
 3. Hook: the harness runs the script. Example: the script was forgotten, so a hook on task close runs it.
@@ -77,7 +77,7 @@ Put a lesson where it will be followed. Move up only when the lower step was ski
 Text can be ignored. A hook cannot, because it runs in the loop, not in the model. Keep a hook small and safe.
 
 ## Retire
-Rules, skills, hooks and checks only pile up unless something takes them out. Principle now, mechanism later: no tool runs this review yet.
+Rules, skills, hooks and checks only pile up unless something takes them out. Principle now, mechanism later: no tool runs this review yet; the first one ran on the owner's order: `lessons/2026-12-15-rule-retirement-review.md`.
 - Review: periodically look at each rule, skill, hook and check: when it last triggered, what it found (denials, catches, CONFIRMED findings it led to) and what it costs (tokens, time, questions to the owner). It is periodic, not one of the signals above; until a mechanism sets the cadence, it runs when the owner asks.
 - Candidate: one that has not triggered or found anything over a stated window, one another control already covers, or one that costs more than it catches.
 - Retiring needs evidence and the owner's OK. The orchestrator proposes, with the data and its window; it never retires on its own.

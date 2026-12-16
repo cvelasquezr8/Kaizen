@@ -13,7 +13,7 @@ Core rule: see CORE.md, Who decides and Code. This file adds only what CORE.md d
 
 - A worker with a design doubt, a spec conflict or a plan defect stops and sends the exact question, with options, to the orchestrator. Kill only processes you started, by PID; never by name or as a tree.
 - After an auditor asks for corrections, the worker reports the full finding (check, evidence, `file:line`, suggested fix) and waits for the exact instruction.
-- `maxTurns` in the agent file caps one run (`worker` 300, `validator` 150: about twice the longest runs seen). A capped run stops marked partial. A capped worker is relayed with its handoff block (`executing-plans`, Turn-capped worker): never restart it from zero or finish it on the main thread. A capped validator is rerun.
+- `maxTurns` in the agent file caps one run (`worker` 300, `validator` 150). A capped run stops marked partial. A capped worker is relayed with its handoff block (`executing-plans`, Turn-capped worker): never restart it from zero or finish it on the main thread. A capped validator is rerun.
 - Hub and task chats: one orchestrator chat (the hub) per item. Each task runs in its own session titled `<item id> · <task id> · <short task name>` (`task-rollover` skill), in task order. A task blocked on an owner decision moves to the question state on the board, and the hub goes on with the tasks that do not depend on it. No task is done until the hub confirms it. One topic per session: the hub keeps its item; a request on another topic goes to its own session, and the hub delegates a long task to a worker session instead of running it in its own context.
 - Map an installed skill's status words onto the worker statuses below.
 
@@ -57,7 +57,7 @@ Command: `node tools/metrics/metrics.mjs record <item-dir> <kind> key=value ...`
 - Record a `session` row with each session id of the item (the transcript file name without `.jsonl`, `method/runtime.md`) when the item starts and when a new session joins; record a `tag` row for an agent that ran without a tag.
 - Record an `audit` row per auditor (`auditor=validator|codex|verifier|recheck`, case-sensitive, agents in `tools/metrics/README.md`; a Codex fallback run as a validator agent is `validator`; the merged row is `verifier`) once, after the verifier's verdict, with `found_confirmed` (the ledger is append-only, so a row is never edited later); record a `codex` row after each Codex audit with its saved log (`> <log> 2>&1`).
 - Record a `correction` row when a correction batch starts, and a `tdd` row after the worker reports RED and GREEN.
-- Record a `task` row with type and estimate at plan approval. Types: guard/hook, tool, doc/method, migration, product feature, bugfix, other.
+- Record a `task` row with type and estimate at plan approval. Types: guard/hook, tool, doc/method, migration, product feature, bugfix, other. (not yet practiced)
 - Record a `close` row at task close.
 - Record an `escaped` row when a defect is found after its task was closed.
 
@@ -65,11 +65,11 @@ Command: `node tools/metrics/metrics.mjs record <item-dir> <kind> key=value ...`
 Only on the owner's order (`hub-worker` skill): the hub is this Opus session, the worker his other Sonnet session. The worker takes every work decision from the hub, never commits, and stops at its quota limit with a handoff file.
 
 ## Skills precedence
-- Map an installed skill's steps onto these roles: its "implementer" is the worker, its "reviewer" an auditor, its "controller" the orchestrator.
+- Map an installed skill's steps onto these roles: its "implementer" is the worker, its "reviewer" an auditor, its "controller" the orchestrator. (guidance)
 - A skill's reviewer never replaces the two auditors. Plans live in the feature document.
 - A verifier's probes are test requirements; the worker writes the test code.
 
 ## Blocking choices
-- Relay a worker's or tool's blocking choice to the owner as a whole: why input is needed, every group header and question in order, every option label and description, the selection mode and the allowed answer syntax. Never summarize, reorder, merge or pick one.
+- Relay a worker's or tool's blocking choice to the owner as a whole: why input is needed, every group header and question in order, every option label and description, the selection mode and the allowed answer syntax. Never summarize, reorder, merge or pick one. (guidance)
 - Then stop: do no work that depends on the choice until a valid answer arrives.
 - Accept only an answer inside the choice's allowed set. On an invalid answer, present the whole choice again and wait.

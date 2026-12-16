@@ -3,7 +3,7 @@ Read when: Closing a task, auditors, hidden judge, scoring
 Core rule: see CORE.md, Done means. This file adds the detail.
 
 ## Hidden judge
-- The judge is a set of tests the implementation worker cannot read. The validators in the task table are the visible part; the judge is the held-back part.
+- The judge is a set of tests the implementation worker cannot read. The validators in the task table are the visible part; the judge is the held-back part. (not yet practiced)
 - A separate test-writer worker (Sonnet, high effort) writes it from the specs. The orchestrator briefs that worker with the specs quoted, before the implementation worker starts. The orchestrator never writes the tests. The implementation worker never writes, sees, edits or is told about them.
 - Location: keys and hidden test files are stored only with `node tools/judge/judge.mjs put <item> <task> <file>`. The tool keeps them in a random store folder recorded only in `judge.json`, outside the project worktree; there is no folder path to write anywhere. The test-writer writes the tests in a scratch folder outside the worktree; the orchestrator puts them and deletes the scratch copy.
 - Hiding is enforced by not telling the worker the path, not by file permissions. If a worker names or opens that path, the run is contaminated: rewrite the tests and run again.

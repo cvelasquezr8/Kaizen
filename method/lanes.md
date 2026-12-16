@@ -25,11 +25,11 @@ Closes with Done means (see CORE.md). After the owner approves the plan and both
 
 ## Item
 Does: discovery gate, then specs in the owner's exact words, then a task table with an audit table, then task-by-task execution. Each task closes with Done means.
-Writes: goal, brief, gap register and teach-back (item folder), the feature document with its log, the task table, the audit table, lessons only through the improve loop.
+Writes: goal, brief, gap register and teach-back (item folder), the feature document with its log, the task table, the audit table, lessons only through the improve loop. (not yet practiced)
 Read next: `method/discovery.md`, then `method/planning.md`.
 
 ## Switching lanes
-Say the switch in one line: `Kaizen: Item (was Change): <reason>`. Never switch silently.
+Say the switch in one line: `Kaizen: Item (was Change): <reason>`. Never switch silently. (guidance)
 - Change to Item: a second session is needed; a business rule is unverified; no validator can be written yet; the scope grew past one understood change; a worker asks a design question the evidence cannot answer. Stop writing. Keep the valid diff. Start discovery. Log the owner's request verbatim as L1. Mark a finished part done only if its validator was observed.
 - Answer to Change or Item: only after the owner clearly orders the change.
 - Item to Change: discovery shows one understood change. Keep the existing task table and its evidence. Mark the remaining rows `dropped` with the reason "moved to Change lane". Create no new Item artifacts.
