@@ -327,6 +327,29 @@ test('a forced failure (the crash switch of the guard core) exits 1 with a reaso
   assert.match(r.stderr, /^commit-guard: /);
 });
 
+// A node start that eats most of the budget (a memory spike) and a git that never answers: the guard cuts git at its own
+// deadline and answers deny with a guard-budget row, instead of waiting out the full git timeout and failing the hook.
+// The slow git is a copy of the node binary named git; a preload makes it sleep, and makes the guard itself start late.
+test('a git that does not answer before the budget ends: deny with a guard-budget row, exit 0, before the hook timeout', { timeout: 60000 }, async () => {
+  const bin = fs.mkdtempSync(path.join(root, 'slow-git-'));
+  const fake = path.join(bin, process.platform === 'win32' ? 'git.exe' : 'git');
+  try { fs.linkSync(process.execPath, fake); } catch { fs.copyFileSync(process.execPath, fake); }
+  const preload = fwd(path.join(bin, 'slow.cjs'));
+  fs.writeFileSync(preload, `const slowGit = /^git(\\.exe)?$/i.test(require('node:path').basename(process.execPath));
+if (slowGit) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20000);
+else for (const end = Date.now() + 2000; Date.now() < end;);
+`);
+  const pathKey = Object.keys(process.env).find((k) => k.toLowerCase() === 'path');
+  const started = performance.now();
+  const r = await send('git commit -m "feat: x"', { env: { [pathKey]: `${bin}${path.delimiter}${process.env[pathKey]}`, NODE_OPTIONS: `--require "${preload}"` } });
+  const ms = performance.now() - started;
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.decision.permissionDecision, 'deny');
+  assert.match(r.decision.permissionDecisionReason, /^commit-guard could not finish in 4000 ms; retry the call, and tell the orchestrator if it repeats/);
+  assert.deepEqual(r.log.map((l) => [l.guard, l.rule, l.verdict]), [['commit-guard', 'guard-budget', 'deny']]);
+  assert.ok(ms < 5000, `took ${ms} ms`);
+});
+
 // The shipped default config enforces the rules that never fired in the guard log and have no known false block, one by one:
 // each needs a commit it denies and the nearest safe commit it lets through.
 const shipped = (command, opts = {}) => send(command, { ...opts, mode: 'shipped' });

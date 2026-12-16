@@ -30,6 +30,8 @@ runGuard({
     { name: 'explodes', check: (c) => { if (has(c, 'THROW')) throw new Error('boom'); } },
     { name: 'slow', check: async (c) => { if (has(c, 'SLOW')) await sleep(2000); } },
     { name: 'laggy', check: async (c) => { if (has(c, 'LAGGY')) await sleep(3500); } },
+    { name: 'busy', check: (c) => { if (has(c, 'BUSY')) while (Date.now() < c.deadline); } },
+    { name: 'throws-late', check: (c) => { if (has(c, 'LATE')) { while (Date.now() < c.deadline); throw new Error('late boom'); } } },
     { name: 'secret-seen', check: (c) => has(c, 'SECRET') && { verdict: 'deny', reason: 'a token was found', tokenClass: 'github-token' } },
     { name: 'push', hatchValid: (reason) => reason.includes('"'), check: (c) => has(c, 'PUSH') && { verdict: 'deny', reason: 'push needs the owner' } },
     { name: 'allowable', check: (c) => has(c, 'ALLOWME') && { verdict: 'deny', reason: 'would be denied', subject: 'docs/readme.txt' } },
@@ -79,10 +81,59 @@ test('a rule that throws exits 1', () => {
   assert.match(r.stderr, /boom/);
 });
 
-test('a rule over the time budget exits 1', () => {
-  const r = run(newHome(), call('SLOW'), { FIXTURE_BUDGET_MS: '300' });
+// The budget counts from process start and an overrun is answered, never exit 1: the call is denied and a guard-budget row says why.
+const BUDGET_MS = 300;
+const timed = (home, input, env = {}) => { const t = performance.now(); const r = run(home, input, { FIXTURE_BUDGET_MS: String(BUDGET_MS), ...env }); return { r, ms: performance.now() - t }; };
+const budgetDenied = (home, { r, ms }) => {
+  assert.equal(r.status, 0, r.stderr);
+  const d = decision(r);
+  assert.equal(d.permissionDecision, 'deny');
+  assert.match(d.permissionDecisionReason, new RegExp(`fixture-guard could not finish in ${BUDGET_MS} ms; retry the call, and tell the orchestrator if it repeats`));
+  const rows = logLines(home);
+  assert.deepEqual(rows.map((l) => [l.guard, l.rule, l.verdict]), [['fixture-guard', 'guard-budget', 'deny']]);
+  assert.equal(rows[0].session, 's1');
+  assert.ok(ms < BUDGET_MS + 1000, `took ${ms} ms`);
+  assert.equal(fs.existsSync(statePath(home)), false, 'a budget deny never touches the counters');
+};
+
+test('an async rule that sleeps past the budget: deny with a guard-budget row, exit 0, within budget + 1 s', () => {
+  const home = newHome();
+  budgetDenied(home, timed(home, call('SLOW')));
+});
+
+test('a synchronous busy rule that waits for ctx.deadline: deny with a guard-budget row, exit 0, within budget + 1 s', () => {
+  const home = newHome();
+  budgetDenied(home, timed(home, call('BUSY')));
+});
+
+test('a deny finding behind a held state lock: the lock wait stops at the deadline and answers a guard-budget deny', () => {
+  const home = newHomeEnforced();
+  writeJson(`${statePath(home)}.lock`, 'held by another hook');
+  budgetDenied(home, timed(home, call('BAD')));
+});
+
+// (a rule that throws well inside the budget still exits 1: see "a rule that throws exits 1")
+test('a rule that throws after the deadline is a budget deny', () => {
+  const home = newHome();
+  budgetDenied(home, timed(home, call('LATE')));
+});
+
+test('a budget deny that cannot be logged still exits 1 and prints no decision', () => {
+  const home = newHome();
+  fs.mkdirSync(home, { recursive: true });
+  fs.writeFileSync(path.join(home, 'logs'), 'a file where the log folder should be');
+  const r = run(home, call('SLOW'), { FIXTURE_BUDGET_MS: String(BUDGET_MS) });
   assert.equal(r.status, 1);
-  assert.match(r.stderr, /budget/);
+  assert.equal(r.stdout, '');
+});
+
+test('budget denies are not counted: three in a row from one caller never reach the retry cap', () => {
+  const home = newHomeEnforced();
+  for (let i = 0; i < 3; i++) {
+    const d = decision(timed(home, call('BUSY', worker('a1'))).r);
+    assert.doesNotMatch(d.permissionDecisionReason, /stop and ask/);
+  }
+  assert.equal(fs.existsSync(statePath(home)), false);
 });
 
 test('the default budget is 4 s: rules that take 3.5 s still pass', () => {

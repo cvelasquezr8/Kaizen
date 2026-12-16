@@ -167,6 +167,20 @@ test('folders with more than 20000 entries are ask', { timeout: 120000 }, async 
   fs.rmSync(big, { recursive: true, force: true });
 });
 
+// A node start that used up the whole budget (a memory spike): the walk sees the deadline already passed, stops at its first
+// check (every 256 entries) and the guard answers with its search-too-large ask instead of a budget deny.
+test('a folder walk that meets the deadline stops and answers ask search-too-large', { timeout: 60000 }, async () => {
+  const wide = `${W}/wide`;
+  fs.mkdirSync(wide);
+  for (let i = 0; i < 300; i++) fs.writeFileSync(`${wide}/f${i}.txt`, '');
+  const preload = `${W}/late-start.cjs`;
+  fs.writeFileSync(preload, 'for (const end = Date.now() + 4200; Date.now() < end;);\n');
+  const r = await send('Grep', { pattern: 'x', path: wide }, { env: { NODE_OPTIONS: `--require "${preload}"` } });
+  assert.equal(problem(r, 'ask', 'search-too-large'), '');
+  assert.deepEqual(r.log.map((l) => l.rule), ['search-too-large']);
+  assert.equal(silent(await send('Grep', { pattern: 'x', path: wide })), '', 'without the late start the same folder is searched in full');
+});
+
 const BASH_DENY = [
   ['cat <W>/.env', 'sensitive-file'], ['cat .env', 'sensitive-file'], ['cat sub/../.env.local', 'sensitive-file'], ['type <W>/.env', 'sensitive-file'], ['Get-Content <W>/.env', 'sensitive-file'],
   ['Get-Content -Path .env', 'sensitive-file'], ['gc ./credentials.json', 'sensitive-file'], ['head -n 3 <W>/server.pem', 'sensitive-file'], ['cat ~/.ssh/id_rsa', 'sensitive-file'],

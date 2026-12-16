@@ -4,13 +4,16 @@
 //
 //   runGuard({ name, rules, budgetMs })
 //   rule    = { name, judge?, critical?, enforce?, hatchValid?(reason, ctx), check(ctx) }
-//   ctx     = { input, role, caller, isMain, mode, hatch }
+//   ctx     = { input, role, caller, isMain, mode, hatch, deadline }
 //   finding = check() returns a falsy value (nothing found) or { verdict: 'deny'|'ask'|'info', reason, recover?, subject?, tokenClass? }
 //
 // reason is logged and shown to the agent, so a rule writes fixed text plus at most a token class, never the command
 // or a matched secret. subject is only matched against allowlist entries; it is never logged.
-// Infrastructure failure (bad stdin, a bad guards.json, a throwing or too slow rule, a failed log write): a reason on
-// stderr and exit 1, which a hook registered with onFailure "block" turns into a blocked call in every mode.
+// Infrastructure failure (bad stdin, a bad guards.json, a throwing rule, a failed log write): a reason on stderr and
+// exit 1, which a hook registered with onFailure "block" turns into a blocked call in every mode.
+// Time: the budget counts from process start. ctx.deadline is its end as an absolute Date.now() value; a rule that loops
+// or starts a process checks it. A guard that runs out of time (a rule or the state lock overran, or a rule threw after
+// the deadline) is not an infrastructure failure: it answers deny, logs the rule guard-budget and exits 0.
 // Environment, for tests only: KAIZEN_GUARD_HOME replaces the guard home (guards.json, logs/, state/);
 // KAIZEN_GUARD_FORCE_FAIL=<guard name> makes that guard (and no other) fail at once.
 import fs from 'node:fs';
@@ -27,6 +30,7 @@ const LOCK_STALE_MS = 10000;
 const HATCH_LOG_MAX = 200;
 
 class InfraFailure extends Error {}
+class BudgetExceeded extends InfraFailure {} // answered as a deny, not exit 1: Claude Code would block the call with no log row
 
 // The guard home is the kaizen/ folder the guard was installed into (<target>/kaizen/hooks/lib/guard-core.mjs, with the
 // installer's manifest.json two folders up), so a project-scope install keeps its own config, log and state. A copy run
@@ -114,11 +118,11 @@ const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),
 // only a lock that still holds its own token. Exported for tests.
 // shortcut: a hook that stats a stale lock just before another hook replaces it could rename the fresh lock away; that
 // needs a lock older than 10 s to be broken twice within microseconds and can only lose one count of a safety brake.
-export function withState(session, change) {
+export function withState(session, change, deadline = Infinity) {
   const file = path.join(guardHome(), 'state', `guards-${String(session || 'unknown').replace(/[^\w-]/g, '_')}.json`);
   const lock = `${file}.lock`;
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const giveUp = Date.now() + LOCK_WAIT_MS;
+  const giveUp = Math.min(Date.now() + LOCK_WAIT_MS, deadline); // never wait past the guard's own deadline
   const owner = `${process.pid}.${Math.random().toString(36).slice(2)}`;
   let fd;
   while (fd === undefined) {
@@ -134,7 +138,7 @@ export function withState(session, change) {
           fs.rmSync(stale, { force: true });
         }
       } catch { /* released or broken by another hook meanwhile */ }
-      if (Date.now() > giveUp) throw new InfraFailure('cannot lock the guard state: timed out');
+      if (Date.now() > giveUp) throw giveUp === deadline ? new BudgetExceeded('cannot lock the guard state before the deadline') : new InfraFailure('cannot lock the guard state: timed out');
       sleepSync(5 + Math.floor(Math.random() * 15));
     }
   }
@@ -165,15 +169,16 @@ export function withState(session, change) {
   }
 }
 
-async function evaluate(rules, ctx, budgetMs) {
-  const started = Date.now();
+// A rule that throws once the deadline has passed ran out of time (a subprocess it started was cut short): a budget overrun.
+async function evaluate(rules, ctx, deadline) {
   let timer;
-  const over = new Promise((_, reject) => { timer = setTimeout(() => reject(new InfraFailure(`rules went over the ${budgetMs} ms budget`)), budgetMs); });
+  const over = new Promise((_, reject) => { timer = setTimeout(() => reject(new BudgetExceeded('rules went over the budget')), Math.max(0, deadline - Date.now())); });
   const found = [];
   try {
     await Promise.race([over, (async () => {
       for (const rule of rules) {
-        const f = await rule.check(ctx);
+        let f;
+        try { f = await rule.check(ctx); } catch (e) { throw Date.now() >= deadline ? new BudgetExceeded(e.message) : e; }
         if (!f) continue;
         if (!['deny', 'ask', 'info'].includes(f.verdict) || typeof f.reason !== 'string') throw new InfraFailure(`rule ${rule.name} returned an invalid finding`);
         found.push({ ...f, rule });
@@ -182,14 +187,30 @@ async function evaluate(rules, ctx, budgetMs) {
   } finally {
     clearTimeout(timer);
   }
-  if (Date.now() - started > budgetMs) throw new InfraFailure(`rules went over the ${budgetMs} ms budget`);
+  // A synchronous rule cannot be interrupted: one that came back late with nothing to say used up the time. One that found
+  // something (for example a search it cut short at the deadline) has answered, and its finding is the answer.
+  if (Date.now() >= deadline && !found.some((f) => f.verdict !== 'info')) throw new BudgetExceeded('rules went over the budget');
   return found;
 }
 
+const respond = (input, verdict, text) => fs.writeSync(1, JSON.stringify({ hookSpecificOutput: { hookEventName: input.hook_event_name || 'PreToolUse', permissionDecision: verdict, permissionDecisionReason: text } }));
+
+// Core-level deny for a guard that ran out of time. It does not take the state lock (the lock may be what is stuck) and
+// counts toward neither the retry cap nor the ceiling. The process exits at once: a rule's timer may still be pending.
+function budgetDeny(name, input, caller, budgetMs) {
+  const reason = `${name} could not finish in ${budgetMs} ms; retry the call, and tell the orchestrator if it repeats`;
+  writeLog({ time: new Date().toISOString(), session: String(input.session_id ?? ''), caller, guard: name, rule: 'guard-budget', verdict: 'deny', hatch: null, allowlist: null, reason });
+  respond(input, 'deny', `${reason}.`);
+  process.exit(0);
+}
+
 export async function runGuard({ name, rules, budgetMs = DEFAULT_BUDGET_MS }) {
+  const deadline = Math.floor(Date.now() - performance.now()) + budgetMs; // whole ms (a child process timeout must be an integer); performance.now() counts from process start, so node start-up is inside the budget
+  let input;
+  let caller;
   try {
     if (process.env.KAIZEN_GUARD_FORCE_FAIL === name) throw new InfraFailure('forced failure (tests only)');
-    const input = readInput();
+    input = readInput();
     const config = loadConfig();
     // a rule name that matches nothing is a typo that would leave the rule in the guard mode, so it fails closed
     for (const key of Object.keys(config.guards[name]?.rules ?? {})) {
@@ -197,19 +218,19 @@ export async function runGuard({ name, rules, budgetMs = DEFAULT_BUDGET_MS }) {
     }
     const agentId = typeof input.agent_id === 'string' && input.agent_id ? input.agent_id : '';
     const role = agentId ? (input.agent_type || 'unknown') : 'main';
-    const caller = agentId ? `${role}:${agentId}` : 'main';
+    caller = agentId ? `${role}:${agentId}` : 'main';
     const isMain = !agentId; // an agent_type of "main" on a subagent does not make it the main thread
     const mode = config.guards[name]?.mode ?? 'log';
     const command = typeof input.tool_input?.command === 'string' ? input.tool_input.command : '';
     const hatch = isMain ? parseHatch(command) : null; // only the main thread may use a hatch
-    const ctx = { input, role, caller, isMain, mode, hatch };
+    const ctx = { input, role, caller, isMain, mode, hatch, deadline };
 
     // enforce: true in code is never weakened by the config; otherwise the rule's entry in guards.json, else the guard mode
     const configured = (rule) => config.guards[name]?.rules?.[rule.name];
     const modeOf = (rule) => (rule.enforce ? 'enforce' : configured(rule) ?? mode);
     // fixed denies first, then rules set to enforce in code or in guards.json, so an ask from another rule cannot hide their deny
     const rank = (f) => (f.rule.judge || f.rule.critical ? 0 : f.rule.enforce || configured(f.rule) === 'enforce' ? 1 : 2);
-    const findings = (await evaluate(rules, ctx, budgetMs)).sort((a, b) => rank(a) - rank(b));
+    const findings = (await evaluate(rules, ctx, deadline)).sort((a, b) => rank(a) - rank(b));
 
     const log = (f, verdict, extra = {}) => writeLog({
       time: new Date().toISOString(),
@@ -226,8 +247,7 @@ export async function runGuard({ name, rules, budgetMs = DEFAULT_BUDGET_MS }) {
     });
     const answer = (verdict, f, reason, recover) => {
       const text = `${reason} Recover: ${recover ?? f.recover ?? 'stop and ask the orchestrator.'}`;
-      const out = { hookSpecificOutput: { hookEventName: input.hook_event_name || 'PreToolUse', permissionDecision: verdict, permissionDecisionReason: text } };
-      fs.writeSync(1, JSON.stringify(out));
+      respond(input, verdict, text);
     };
 
     // Precedence: judge or critical deny > retry cap > ceiling > allowlist > hatch > mode (cap and ceiling only for a rule that
@@ -246,7 +266,7 @@ export async function runGuard({ name, rules, budgetMs = DEFAULT_BUDGET_MS }) {
       if (f.verdict === 'ask') {
         outcome = bypass ? 'allow' : ruleMode === 'enforce' ? 'ask' : 'would-ask';
       } else {
-        outcome = withState(input.session_id, (state) => {
+        const settle = (state) => {
           const hits = state.hits[key] ?? 0;
           const forced = hits >= REPEAT_CAP - 1 ? 'repeat' : state.denies >= SESSION_CEILING ? 'ceiling' : '';
           if (!forced && bypass) return 'allow';
@@ -255,7 +275,8 @@ export async function runGuard({ name, rules, budgetMs = DEFAULT_BUDGET_MS }) {
           // the cap and the ceiling brake only a rule that acts in enforce mode (ruleMode); otherwise they log what they would have done
           if (forced) return ruleMode === 'enforce' ? forced : forced === 'repeat' ? 'would-deny' : 'would-ask';
           return ruleMode === 'enforce' ? 'deny' : 'would-deny';
-        });
+        };
+        try { outcome = withState(input.session_id, settle, deadline); } catch (e) { throw Date.now() >= deadline && !(e instanceof BudgetExceeded) ? new BudgetExceeded(e.message) : e; }
       }
 
       if (outcome === 'allow') { log(f, 'allow', bypass); continue; }
@@ -273,6 +294,9 @@ export async function runGuard({ name, rules, budgetMs = DEFAULT_BUDGET_MS }) {
       if (outcome === 'deny' || outcome === 'ask') { answer(outcome, f, f.reason); return; }
     }
   } catch (e) {
+    if (e instanceof BudgetExceeded && input) {
+      try { budgetDeny(name, input, caller, budgetMs); } catch (logFailure) { e = logFailure; } // a failed decision-log write stays fail closed
+    }
     try { fs.writeSync(2, `${name}: ${e.message}\n`); } catch { /* nothing left to report to */ }
     process.exit(1);
   }

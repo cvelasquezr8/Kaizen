@@ -71,8 +71,8 @@ function sensitiveInside(root, globs, skipDirs = [], deadline = Infinity) {
 }
 
 // The Grep tool runs ripgrep, which skips what .gitignore lists; shell grep does not.
-function notIgnored(root, rels) {
-  const r = spawnSync('git', ['check-ignore', '-z', '--stdin'], { cwd: root, input: rels.join('\0'), encoding: 'utf8', timeout: 2000 });
+function notIgnored(root, rels, deadline = Infinity) {
+  const r = spawnSync('git', ['check-ignore', '-z', '--stdin'], { cwd: root, input: rels.join('\0'), encoding: 'utf8', timeout: Math.max(1, Math.min(2000, deadline - Date.now())) });
   const ignored = r.status === 0 ? new Set(r.stdout.split('\0')) : new Set(); // not a repository or a git failure: nothing counts as ignored
   return rels.filter((p) => !ignored.has(p));
 }
@@ -107,7 +107,7 @@ function analyze(ctx) {
   const folder = (root, globs, skipDirs, ignoreAware) => {
     if (!isDir(root)) return;
     const walk = sensitiveInside(root, globs, skipDirs, ctx.deadline ?? Infinity);
-    const hits = ignoreAware && walk.hits.length ? notIgnored(root, walk.hits) : walk.hits;
+    const hits = ignoreAware && walk.hits.length ? notIgnored(root, walk.hits, ctx.deadline ?? Infinity) : walk.hits;
     if (hits.length) add('sensitive-folder', 'deny', 'The search would read a sensitive file inside the folder.', `search a narrower path or add a glob that skips it (for example "!${hits[0]}").`, { subject: `${root}/${hits[0]}` });
     else if (walk.tooMany) add('search-too-large', 'ask', `The folder holds more than ${MAX_ENTRIES} entries: the guard cannot check it.`, 'search a narrower path.');
   };

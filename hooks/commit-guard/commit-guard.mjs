@@ -41,10 +41,14 @@ function missing(dir) {
   }
 }
 
+// End of the guard's time budget (ctx.deadline), set when a call is analyzed: a git process is cut short at the deadline
+// so the guard answers in time instead of being killed by the hook timeout.
+let deadline = Infinity;
+
 // git in `dir`. Any failure is an error: a commit that cannot be inspected is not let through.
 function git(dir, env, args, okStatus = [0]) {
   const r = spawnSync('git', ['-c', 'core.quotepath=off', ...args], {
-    cwd: dir, encoding: 'utf8', timeout: 2500, maxBuffer: 1 << 26, env: { ...process.env, ...env, GIT_OPTIONAL_LOCKS: '0' },
+    cwd: dir, encoding: 'utf8', timeout: Math.max(1, Math.min(2500, deadline - Date.now())), maxBuffer: 1 << 26, env: { ...process.env, ...env, GIT_OPTIONAL_LOCKS: '0' },
   });
   if (r.error || r.status === null) throw new Error(`git ${args[0]} could not run: ${r.error?.message ?? 'timed out'}`);
   if (!okStatus.includes(r.status)) throw new Error(`git ${args[0]} failed: ${r.stderr.trim().slice(0, 200)}`);
@@ -128,6 +132,7 @@ function approval(top, branch) {
 
 function analyze(ctx) {
   const { input, isMain } = ctx;
+  deadline = ctx.deadline ?? Infinity;
   const command = typeof input.tool_input?.command === 'string' ? input.tool_input.command : '';
   const found = new Map();
   const add = (rule, verdict, reason, recover, extra = {}) => {
