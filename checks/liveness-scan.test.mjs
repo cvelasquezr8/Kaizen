@@ -1,0 +1,181 @@
+// Tests for checks/liveness-scan.mjs: fixture transcripts in a temp folder, never the real ~/.claude.
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { scan } from './liveness-scan.mjs';
+
+const SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), 'liveness-scan.mjs');
+const SID = 'sess-1';
+let root;
+let n = 0;
+before(() => { root = fs.mkdtempSync(path.join(os.tmpdir(), 'liveness-scan-')); });
+after(() => { fs.rmSync(root, { recursive: true, force: true }); });
+
+const T = (sec) => `2026-12-10T10:00:${String(sec).padStart(2, '0')}.000Z`;
+const use = (id, name, input, sec, sessionId = SID) => JSON.stringify({ type: 'assistant', sessionId, timestamp: T(sec), uuid: `u-${id}`, message: { role: 'assistant', content: [{ type: 'tool_use', id, name, input }] } });
+const result = (id, text, sec, { error = false, extra = {}, sessionId = SID } = {}) => JSON.stringify({ type: 'user', sessionId, timestamp: T(sec), uuid: `r-${id}`, ...extra, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: text, ...(error ? { is_error: true } : {}) }] } });
+const bash = (id, command, sec) => use(id, 'Bash', { command }, sec);
+const DENY = 'PreToolUse:Bash hook error: [command hook 3]: blocked by guard';
+
+// Writes one project with the given transcript lines and returns the projects folder.
+function fixture(lines, { sub = false, name = `${SID}.jsonl` } = {}) {
+  const projects = path.join(root, `p${n++}`);
+  const dir = sub ? path.join(projects, 'proj', SID, 'subagents') : path.join(projects, 'proj');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, name), lines.join('\n') + '\n');
+  return projects;
+}
+const run = async (lines, opts) => (await scan({ projectsDir: fixture(lines, opts) }));
+const ofType = (r, type) => r.events.filter((e) => e.type === type);
+
+test('an executed call is one tool_use event with outcome executed', async () => {
+  const r = await run([bash('t1', 'ls', 1), result('t1', 'ok', 2)]);
+  assert.deepEqual(r.events, [{ session: SID, time: T(1), type: 'tool_use', name: 'Bash', id: 't1', outcome: 'executed', background: false }]);
+  assert.equal(r.files, 1);
+});
+
+test('a hook-denied Bash call is still a tool_use event with outcome denied, and never a run', async () => {
+  const r = await run([bash('t1', 'node tools/metrics/metrics.mjs report d', 1), result('t1', DENY, 2, { error: true })]);
+  assert.deepEqual(r.events.map((e) => [e.type, e.id, e.outcome]), [['tool_use', 't1', 'denied']]);
+});
+
+test('a rejected call is a tool_use event with outcome rejected', async () => {
+  const r = await run([bash('t1', 'ls', 1), result('t1', "The user doesn't want to proceed with this tool use. The tool use was rejected", 2, { error: true })]);
+  assert.deepEqual(r.events.map((e) => [e.type, e.outcome]), [['tool_use', 'rejected']]);
+});
+
+test('a hook failure result yields a hook_failure event with the hook number and failed or timed out', async () => {
+  const r = await run([
+    bash('t1', 'ls', 1), result('t1', 'PreToolUse:Bash hook error: [command hook 5]: failed; blocking because onFailure is "block"', 2, { error: true }),
+    bash('t2', 'ls', 3), result('t2', 'PreToolUse:Bash hook error: [command hook 4]: timed out; blocking because onFailure is "block"', 4, { error: true }),
+  ]);
+  assert.deepEqual(ofType(r, 'hook_failure').map((e) => [e.name, e.id, e.outcome, e.time]), [['5', 't1', 'failed', T(2)], ['4', 't2', 'timed out', T(4)]]);
+  assert.deepEqual(ofType(r, 'tool_use').map((e) => e.outcome), ['denied', 'denied']);
+});
+
+test('a foreground Agent call is an agent_launch with background false', async () => {
+  const r = await run([use('a1', 'Agent', { subagent_type: 'kaizen:worker', prompt: 'SECRET TEXT' }, 1), result('a1', 'done', 2)]);
+  assert.deepEqual(ofType(r, 'agent_launch').map((e) => [e.name, e.id, e.background, e.outcome]), [['kaizen:worker', 'a1', false, 'executed']]);
+  assert.deepEqual(ofType(r, 'agent').map((e) => [e.name, e.id]), [['worker', 'a1']]);
+});
+
+test('an Agent call whose result has status async_launched is an agent_launch with background true', async () => {
+  const r = await run([use('a1', 'Agent', { subagent_type: 'worker', run_in_background: true }, 1), result('a1', 'Async agent launched', 2, { extra: { toolUseResult: { isAsync: true, status: 'async_launched' } } })]);
+  assert.deepEqual(ofType(r, 'agent_launch').map((e) => [e.name, e.background]), [['worker', true]]);
+  assert.equal(ofType(r, 'tool_use')[0].background, false);
+});
+
+test('a denied Agent call is a tool_use event only, not a launch', async () => {
+  const r = await run([use('a1', 'Agent', { subagent_type: 'worker' }, 1), result('a1', 'PreToolUse:Agent hook error: [command hook 2]: no', 2, { error: true })]);
+  assert.deepEqual(r.events.map((e) => [e.type, e.outcome]), [['tool_use', 'denied']]);
+});
+
+test('a replayed api-request-blob line and a replayed tool_use are not extra events', async () => {
+  const blob = JSON.stringify({ type: 'api-request-blob', timestamp: T(1), payload: bash('t1', 'ls', 1) });
+  const r = await run([blob, bash('t1', 'ls', 1), result('t1', 'ok', 2), bash('t1', 'ls', 1), result('t1', 'ok', 2)]);
+  assert.equal(ofType(r, 'tool_use').length, 1);
+});
+
+test('a call with no result yet is kept with outcome unknown', async () => {
+  const r = await run([bash('t1', 'ls', 1)]);
+  assert.deepEqual(r.events.map((e) => [e.type, e.outcome]), [['tool_use', 'unknown']]);
+});
+
+test('an unreadable projects folder fails the scan', async () => {
+  await assert.rejects(scan({ projectsDir: path.join(root, 'missing') }), /ENOENT/);
+  const cli = spawnSync(process.execPath, [SCRIPT, '--projects', path.join(root, 'missing')], { encoding: 'utf8' });
+  assert.equal(cli.status, 1);
+  assert.match(cli.stderr, /^SCAN FAIL: /);
+});
+
+test('run events: executed Kaizen scripts count, test runs, --help and node -e text do not', async () => {
+  const cmds = [
+    'cd x && node D:/K/tools/metrics/metrics.mjs record a',
+    'node --test tools/judge/judge.test.mjs',
+    'node tools/judge/judge.test.mjs',
+    'node tools/audit-packet/audit-packet.mjs --help',
+    'node -e "require(\'x\'); node tools/judge/judge.mjs"',
+    'node "D:/A B/checks/check-core.mjs" | tail -3',
+    'node hooks/danger-guard/danger-guard.mjs',
+  ];
+  const lines = [];
+  cmds.forEach((c, i) => lines.push(bash(`t${i}`, c, i + 1), result(`t${i}`, 'ok', i + 1)));
+  const r = await run(lines);
+  assert.deepEqual(ofType(r, 'run').map((e) => [e.name, e.id, e.outcome]), [['tools/metrics/metrics.mjs', 't0', 'executed'], ['checks/check-core.mjs', 't5', 'executed']]);
+  assert.equal(ofType(r, 'tool_use').length, cmds.length);
+});
+
+test('skill events: Skill call and /command count; a SKILL.md read and a denied Skill call do not', async () => {
+  const cmd = JSON.stringify({ type: 'user', sessionId: SID, timestamp: T(9), uuid: 'p-cmd', message: { role: 'user', content: '<command-name>/kaizen:tdd</command-name>' } });
+  const r = await run([
+    use('s1', 'Skill', { skill: 'kaizen:discovery' }, 1), result('s1', 'ok', 2),
+    use('s2', 'Skill', { skill: 'tdd' }, 3), result('s2', DENY, 4, { error: true }),
+    use('s3', 'Read', { file_path: 'D:/Projects/Kaizen/skills/docs/SKILL.md' }, 5), result('s3', 'text', 6),
+    cmd,
+  ]);
+  assert.deepEqual(ofType(r, 'skill').map((e) => [e.name, e.id]), [['discovery', 's1'], ['tdd', 'p-cmd']]);
+  assert.equal(ofType(r, 'tool_use').length, 3);
+});
+
+test('prompt events carry only session, time and id', async () => {
+  const p1 = JSON.stringify({ type: 'user', sessionId: SID, timestamp: T(1), uuid: 'p1', message: { role: 'user', content: 'my private prompt text' } });
+  const p2 = JSON.stringify({ type: 'user', sessionId: SID, timestamp: T(2), uuid: 'p2', message: { role: 'user', content: [{ type: 'text', text: 'second prompt' }] } });
+  const meta = JSON.stringify({ type: 'user', isMeta: true, sessionId: SID, timestamp: T(3), uuid: 'p3', message: { role: 'user', content: 'injected' } });
+  const r = await run([p1, p2, meta, bash('t1', 'ls', 4), result('t1', 'ok', 5)]);
+  assert.deepEqual(ofType(r, 'prompt'), [
+    { session: SID, time: T(1), type: 'prompt', name: null, id: 'p1', outcome: null, background: false },
+    { session: SID, time: T(2), type: 'prompt', name: null, id: 'p2', outcome: null, background: false },
+  ]);
+  assert.ok(!JSON.stringify(r.events).includes('private prompt'));
+});
+
+test('no command text or prompt text is ever emitted', async () => {
+  const r = await run([bash('t1', 'node tools/metrics/metrics.mjs report --token hunter2', 1), result('t1', 'ok', 2)]);
+  assert.ok(!JSON.stringify(r.events).includes('hunter2'));
+});
+
+test('subagent transcripts are scanned, and events before --since are dropped', async () => {
+  const lines = [bash('old', 'ls', 1), result('old', 'ok', 2), use('new', 'Bash', { command: 'ls' }, 3, 'sess-2')]
+    .map((l) => l.replace('2026-12-10T10:00:01', '2026-12-01T10:00:01').replace('2026-12-10T10:00:02', '2026-12-01T10:00:02'));
+  const projectsDir = fixture(lines, { sub: true, name: 'agent-a1.jsonl' });
+  const r = await scan({ projectsDir, since: '2026-12-05' });
+  assert.deepEqual(r.events.map((e) => [e.id, e.session]), [['new', 'sess-2']]);
+  assert.equal(r.files, 1);
+});
+
+test('a transcript whose mtime is before --since is not read', async () => {
+  const projectsDir = fixture([bash('t1', 'ls', 1), result('t1', 'ok', 2)]);
+  const old = new Date('2026-11-01T00:00:00Z');
+  fs.utimesSync(path.join(projectsDir, 'proj', `${SID}.jsonl`), old, old);
+  const r = await scan({ projectsDir, since: '2026-12-01' });
+  assert.deepEqual(r, { files: 0, events: [], malformed: 0 });
+});
+
+test('CLI prints the summary line, or the JSON with --json, and exits 0', () => {
+  const projectsDir = fixture([bash('t1', 'ls', 1), result('t1', 'ok', 2)]);
+  const base = [SCRIPT, '--projects', projectsDir, '--since', '2026-12-01'];
+  const a = spawnSync(process.execPath, base, { encoding: 'utf8' });
+  assert.equal(a.status, 0);
+  assert.equal(a.stdout.trim(), 'SCAN OK: 1 transcript files, 1 events');
+  const b = spawnSync(process.execPath, [...base, '--json'], { encoding: 'utf8' });
+  assert.equal(b.status, 0);
+  assert.equal(JSON.parse(b.stdout).events[0].id, 't1');
+});
+
+test('CLI exits 2 on bad usage', () => {
+  for (const args of [['--bogus'], ['--since', 'yesterday'], ['--projects']]) {
+    const r = spawnSync(process.execPath, [SCRIPT, ...args], { encoding: 'utf8' });
+    assert.equal(r.status, 2, args.join(' '));
+    assert.match(r.stderr, /usage/i);
+  }
+});
+
+test('--self-test passes', () => {
+  const r = spawnSync(process.execPath, [SCRIPT, '--self-test'], { encoding: 'utf8' });
+  assert.equal(r.status, 0);
+  assert.match(r.stdout, /^SELF-TEST OK: \d+ cases/);
+});
