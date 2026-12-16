@@ -1040,3 +1040,160 @@ wtest('a junction nested inside the folder is unlinked without touching its targ
   assert.equal(fs.readFileSync(path.join(outside, 'deep', 'b.txt'), 'utf8'), 'b');
   assert.deepEqual(fs.readdirSync(c.root).filter((n) => n.startsWith('.scratch-sweep-')), [], 'no staged folder is left behind');
 });
+
+// ---------- file id: the folder a sweep removes is the folder that was recorded ----------
+const lstatReal = fs.lstatSync;
+const idOf = (p) => { const s = lstatReal(p, { bigint: true }); return `${s.dev}:${s.ino}`; };
+const stagedIn = (root) => fs.readdirSync(root).filter((n) => n.startsWith('.scratch-sweep-'));
+const isPath = (p, q) => path.resolve(String(p)).toLowerCase() === q.toLowerCase();
+const denied = (code) => Object.assign(new Error(code), { code });
+const sweepRun = (c) => inproc(c, ['sweep', '--apply', '--root', c.root], { table: () => withSelf(), pipes: () => [] });
+
+// Wraps fs.renameSync: swap(realRename) runs right before the first rename out of target; when backErr is given, a
+// rename into target after the swap fails with that code. restore() puts the real function back.
+function hookRename(target, swap, backErr) {
+  const real = fs.renameSync;
+  const h = { swapped: false, restore: () => { fs.renameSync = real; } };
+  fs.renameSync = (a, b) => {
+    if (!h.swapped && isPath(a, target)) { h.swapped = true; swap(real); }
+    else if (backErr && h.swapped && isPath(b, target)) throw denied(backErr);
+    return real(a, b);
+  };
+  return h;
+}
+// Wraps fs.lstatSync: the file id read of target (the call with { bigint: true }) answers through make(realResult).
+function hookIdRead(target, make) {
+  fs.lstatSync = (p, o) => { const s = lstatReal(p, o); return o?.bigint && isPath(p, target) ? make(s) : s; };
+  return () => { fs.lstatSync = lstatReal; };
+}
+const swapAncestor = (c) => (real) => { real(path.join(c.root, 'anc'), path.join(c.root, 'anc_moved')); fs.symlinkSync(c.outside, path.join(c.root, 'anc'), 'junction'); };
+
+wtest('file id: a folder whose ancestor is swapped just before the rename is renamed back and refused', async () => {
+  const { c, target, canaries, line } = swapCase(50);
+  const hook = hookRename(target, swapAncestor(c));
+  let r;
+  try { r = await sweepRun(c); } finally { hook.restore(); }
+  assert.ok(hook.swapped, 'setup: the swap ran');
+  assert.equal(fs.readdirSync(canaries).length, 50, 'the folder outside the root is back at its place');
+  assert.equal(r.code, 1, r.all);
+  assert.ok(r.lines.includes(`skip ${target}: changed since the plan`), r.all);
+  assert.deepEqual(ledgerLines(c), [line]);
+  assert.deepEqual(stagedIn(c.root), []);
+});
+
+wtest('file id: a folder replaced by a junction just before the rename is renamed back and refused', async () => {
+  const { c, target, canaries, line } = swapCase(50);
+  const moved = path.join(c.root, 'anc', 't_moved');
+  const hook = hookRename(target, (real) => { real(target, moved); fs.symlinkSync(canaries, target, 'junction'); });
+  let r;
+  try { r = await sweepRun(c); } finally { hook.restore(); }
+  assert.ok(hook.swapped, 'setup: the swap ran');
+  assert.ok(fs.lstatSync(target).isSymbolicLink(), 'the junction is back at the target path');
+  assert.equal(fs.readdirSync(canaries).length, 50, 'the folder the junction points to keeps its files');
+  assert.equal(fs.readdirSync(moved).length, 50, 'the original folder keeps its files');
+  assert.equal(r.code, 1, r.all);
+  assert.ok(r.lines.includes(`skip ${target}: changed since the plan`), r.all);
+  assert.deepEqual(ledgerLines(c), [line]);
+  assert.deepEqual(stagedIn(c.root), []);
+});
+
+wtest('file id: the staged folder is kept and never recorded when the rename back fails', async () => {
+  const { c, target, line } = swapCase(50);
+  const hook = hookRename(target, swapAncestor(c), 'EBUSY');
+  let r;
+  try { r = await sweepRun(c); } finally { hook.restore(); }
+  assert.ok(hook.swapped, 'setup: the swap ran');
+  const staged = stagedIn(c.root);
+  assert.equal(staged.length, 1);
+  const folder = path.join(c.root, staged[0]);
+  assert.equal(fs.readdirSync(folder).length, 50, 'the foreign folder is kept whole');
+  assert.ok(r.err.includes(`foreign folder left at ${folder}: move it back to ${target}`), r.all);
+  assert.ok(r.lines.includes(`skip ${target}: EBUSY`), r.all);
+  assert.equal(r.code, 1, r.all);
+  assert.deepEqual(ledgerLines(c), [line]);
+});
+
+wtest('file id: a staged folder left after the rename is recorded in the ledger and removed by the next sweep', async () => {
+  const c = newCase();
+  const recorded = mk(c.root, 'a'), plain = mk(c.root, 'b');
+  for (const d of [recorded, plain]) fs.writeFileSync(path.join(d, 'f'), 'scratch');
+  const old = [{ ...dirEnt(recorded, DEAD), id: idOf(recorded) }, dirEnt(plain, DEAD)];
+  writeLedger(c, old);
+  const realRmdir = fs.rmdirSync;
+  fs.rmdirSync = (p, ...rest) => {
+    if (path.resolve(String(p)).toLowerCase().includes(`${path.sep}.scratch-sweep-`)) throw denied('EACCES');
+    return realRmdir(p, ...rest);
+  };
+  let r;
+  try { r = await sweepRun(c); } finally { fs.rmdirSync = realRmdir; }
+  assert.equal(r.code, 1, r.all);
+  for (const p of [recorded, plain]) assert.ok(r.lines.includes(`skip ${p}: EACCES`), r.all);
+  const lines = ledgerLines(c).map((l) => JSON.parse(l));
+  assert.equal(lines.length, 2);
+  lines.forEach((got, i) => {
+    assert.equal(path.dirname(got.path), c.root);
+    assert.ok(path.basename(got.path).startsWith('.scratch-sweep-'));
+    assert.deepEqual(got, { ...old[i], path: got.path, id: idOf(got.path) });
+  });
+  assert.equal(lines[0].id, old[0].id, 'a recorded id is kept');
+  const r2 = await sweepRun(c);
+  assert.equal(r2.code, 0, r2.all);
+  assert.deepEqual(stagedIn(c.root), []);
+  assert.deepEqual(ledgerLines(c), []);
+});
+
+for (const [what, make] of [
+  ['reads as 0', (s) => ({ ...s, ino: 0n })],
+  ['cannot be read', () => { throw denied('EACCES'); }],
+]) {
+  wtest(`file id: a folder whose id ${what} is not moved`, async () => {
+    const { c, target, line } = swapCase(3);
+    const restore = hookIdRead(target, make);
+    let r;
+    try { r = await sweepRun(c); } finally { restore(); }
+    assert.equal(r.code, 1, r.all);
+    assert.ok(r.lines.includes(`skip ${target}: no file id`), r.all);
+    assert.ok(fs.existsSync(path.join(target, 'f0')), 'the folder is untouched');
+    assert.deepEqual(ledgerLines(c), [line]);
+  });
+}
+
+wtest('file id: add records the folder file id', () => {
+  const c = newCase(), o = liveOwner();
+  const dir = mk(c.root, 'work');
+  const wt = worktree(c, path.join(c.root, 'wt'), 'b2');
+  for (const args of [['--dir', dir], ['--worktree', wt]]) {
+    const r = cli(c, ['add', ...args, '--owner', String(o.pid), '--root', c.root]);
+    assert.equal(r.code, 0, r.all);
+  }
+  const lines = ledgerLines(c).map((l) => JSON.parse(l));
+  assert.equal(lines.length, 2);
+  assert.equal(lines[0].id, idOf(dir));
+  assert.equal(lines[1].id, idOf(wt));
+});
+
+wtest('file id: a folder recreated at its recorded path is not moved', async () => {
+  const c = newCase();
+  const dir = mk(c.root, 'w');
+  const entry = { ...dirEnt(dir, DEAD), id: idOf(dir) };
+  writeLedger(c, [entry]);
+  // The old folder is kept (moved away) so the new one cannot get its id back.
+  fs.renameSync(dir, path.join(c.outside, 'w_old'));
+  fs.writeFileSync(path.join(mk(dir), 'new'), 'x');
+  const r = await sweepRun(c);
+  assert.equal(r.code, 1, r.all);
+  assert.ok(r.lines.includes(`skip ${dir}: changed since it was recorded`), r.all);
+  assert.ok(fs.existsSync(path.join(dir, 'new')), 'the new folder is intact');
+  assert.deepEqual(ledgerLines(c), [JSON.stringify(entry)]);
+});
+
+wtest('file id: add refuses a folder whose id cannot be read', async () => {
+  const c = newCase();
+  const dir = mk(c.root, 'x');
+  const restore = hookIdRead(dir, () => { throw denied('EACCES'); });
+  let r;
+  try { r = await inproc(c, addArgs(c, dir), { table: OWN, selfPid: process.pid }); } finally { restore(); }
+  assert.equal(r.code, 2, r.all);
+  assert.ok(r.err.includes('no file id'), r.all);
+  assert.equal(ledgerText(c), null);
+});

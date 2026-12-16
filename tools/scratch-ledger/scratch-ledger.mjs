@@ -272,18 +272,31 @@ function removeTree(dir, expected) {
   unlessGone(() => retry(() => fs.rmdirSync(dir)));
 }
 
+// The id of the folder itself (a link is not followed) as <dev>:<ino>; '' when it cannot be read or the filesystem gives
+// no id (ino 0). The same folder keeps its id across a rename on one volume.
+const fileId = (p) => {
+  try { const s = fs.lstatSync(p, { bigint: true }); return s.ino ? `${s.dev}:${s.ino}` : ''; } catch { return ''; }
+};
+
 // Moves the folder out of its path into the root first (same volume, atomic): a swap of any ancestor of the old path
-// after the rename can no longer redirect the removal. Returns '' or the error to report.
-function removeDir(p, root, io) {
+// after the rename can no longer redirect the removal. The rename moves whatever sits at the path at that instant, so
+// the staged folder must have the id the plan took: otherwise it is renamed back and never removed. Returns { err } with
+// '' or the error to report, plus staged when a folder is left at the staged path (a failed walk, to be recorded).
+function removeDir(p, root, io, id) {
   const staged = path.join(root, `.scratch-sweep-${process.pid}-${randomBytes(4).toString('hex')}`);
-  try { retry(() => fs.renameSync(p, staged)); } catch (e) { return e.code ?? e.message; }
+  try { retry(() => fs.renameSync(p, staged)); } catch (e) { return { err: e.code ?? e.message }; }
+  if (fileId(staged) !== id || key(canon(staged)) !== key(staged)) {
+    try { retry(() => fs.renameSync(staged, p)); return { err: 'changed since the plan' }; } catch (e) {
+      io.err(`foreign folder left at ${staged}: move it back to ${p}`);
+      return { err: e.code ?? e.message };
+    }
+  }
   try {
-    if (key(canon(staged)) !== key(staged)) throw Object.assign(new Error('x'), { code: 'changed during removal' });
     removeTree(staged, staged);
-    return '';
+    return { err: '' };
   } catch (e) {
     io.err(`staged folder left at ${staged}`);
-    return e.code ?? e.message;
+    return { err: e.code ?? e.message, staged };
   }
 }
 
@@ -294,7 +307,7 @@ const startNum = (s) => (/^\d+$/.test(s) ? BigInt(s) : null);
 // Pure apart from existence checks on the recorded paths. entries are valid ledger entries; table is
 // [{ pid, ppid, name, start, hasType }]; pipes is [{ server, name }]; options { unrecordedDaemons }.
 // Returns { actions, skips, busy }:
-//   actions: { kind: 'remove-dir' | 'remove-worktree' | 'kill' | 'drop', path?, pid?, start?, name?, gitdir?, entry? }
+//   actions: { kind: 'remove-dir' | 'remove-worktree' | 'kill' | 'drop', path?, id?, pid?, start?, name?, gitdir?, entry? }
 //            (daemon kills come first: a running daemon holds its folder)
 //   skips:   { subject, reason, refused? } printed as `skip <subject>: <reason>`; refused makes an apply exit 1
 //   busy:    names of pipes whose server could not be found
@@ -323,8 +336,16 @@ export function planSweep(entries, table, pipes, root, options = {}) {
     else if (!inside(e.path, rootC)) skips.push({ subject: e.path, reason: 'outside the sweep root', refused: true });
     else if (liveFolders.some((l) => related(l, e.path))) skips.push({ subject: e.path, reason: 'live' });
     else {
-      removing.push(e.path);
-      actions.push({ kind: e.kind === 'dir' ? 'remove-dir' : 'remove-worktree', path: e.path, real: canon(e.path), entry: e });
+      // The folder must be the one the session recorded; a line from before ids were recorded gets its id here.
+      // shortcut: for such a line a swap flipped around this read can still pass the id check; closing it needs a
+      // handle-based walk, and lines written by `add` carry the id.
+      const id = fileId(e.path);
+      if (!id) skips.push({ subject: e.path, reason: 'no file id', refused: true });
+      else if (e.id !== undefined && e.id !== id) skips.push({ subject: e.path, reason: 'changed since it was recorded', refused: true });
+      else {
+        removing.push(e.path);
+        actions.push({ kind: e.kind === 'dir' ? 'remove-dir' : 'remove-worktree', path: e.path, real: canon(e.path), id, entry: e });
+      }
     }
   }
 
@@ -412,7 +433,10 @@ async function add(argv, deps, io) {
     if (!isDir) throw new Exit(2, `${target} is not an existing folder`);
     if (!inside(target, root)) throw new Exit(2, `${target} is not strictly inside the sweep root ${root}`);
     if (flag === '--worktree' && !isLinkedWorktree(target)) throw new Exit(2, `${target} is not a linked git worktree`);
-    Object.assign(entry, { kind: flag === '--dir' ? 'dir' : 'worktree', path: canon(target) });
+    const real = canon(target);
+    const id = fileId(real);
+    if (!id) throw new Exit(2, `${target} has no file id`);
+    Object.assign(entry, { kind: flag === '--dir' ? 'dir' : 'worktree', path: real, id });
   }
   const home = guardHome();
   const self = selfRecord(table, selfPid);
@@ -501,10 +525,13 @@ async function sweep(argv, deps, io) {
         // removed (removeDir), so a swap during the removal cannot redirect it.
         const now = canon(a.path);
         if (key(now) !== key(a.real) || !inside(now, root)) { fail(a.path, 'changed since the plan'); continue; }
-        let err = '';
-        if (a.kind === 'remove-dir') {
-          err = removeDir(a.path, root, io);
-        } else err = gitRemoveWorktree(a.path);
+        const res = a.kind === 'remove-dir' ? removeDir(a.path, root, io, a.id) : { err: gitRemoveWorktree(a.path) };
+        let err = res.err;
+        if (res.staged) {
+          // The ids matched and the walk failed: the staged folder is the recorded one, so a later sweep removes it.
+          fs.appendFileSync(file, `${JSON.stringify({ ...a.entry, path: res.staged, id: a.id })}\n`);
+          resolved.add(lineOf.get(a.entry));
+        }
         if (!err && fs.existsSync(a.path)) err = 'still exists after removal';
         if (err) fail(a.path, err); else done(a, 'removed');
       }
