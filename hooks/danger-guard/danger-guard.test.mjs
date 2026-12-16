@@ -967,3 +967,23 @@ for (const [name, command] of [
   test(`[audit-fix] sql data still blocked: ${name}`, async () => stops(command, 'sql-no-where'));
 }
 test('[audit-fix] sql data still allowed: a statement written to a file by the main shell', async () => passes('printf "DELETE FROM users;" > m.sql'));
+
+// A link made by a command that runs at the same time as the delete, or first, sits later in the text: any background, pipe or group in the line voids the exemption.
+for (const [name, command, opts] of [
+  ['a background group and a link after it', '{ sleep 1; rm -rf <SYS>/l/x; } & ln -s <R>/data <SYS>/l'],
+  ['a background delete and a link after it', 'sleep 1 && rm -rf <SYS>/l/x & ln -s <R>/data <SYS>/l'],
+  ['a piped group and a link after it', '{ sleep 1; rm -rf <SYS>/l/x; } | ln -s <R>/data <SYS>/l'],
+  ['a piped delete and a link after it', 'rm -rf <SYS>/l/x | ln -s <R>/data <SYS>/l'],
+  ['a background wrapper and a link after it', 'nohup sh -c "sleep 1; rm -rf <SYS>/l/x" & ln -s <R>/data <SYS>/l'],
+  ['a group with no concurrency', '{ rm -rf <SYS>/x; }'],
+  ['a piped delete under PowerShell', "Remove-Item -Recurse '<SYS>/l/x' | New-Item -ItemType Junction -Path '<SYS>/l' -Target '<R>/data'", { tool: 'PowerShell' }],
+  ['a background job under PowerShell', "Start-Job { Start-Sleep 1; Remove-Item -Recurse '<SYS>/l/x' }; New-Item -ItemType Junction -Path '<SYS>/l' -Target '<R>/data'", { tool: 'PowerShell' }],
+]) {
+  test(`[audit-fix] temp delete still blocked: ${name}`, async () => stops(command, 'recursive-delete', opts));
+}
+for (const [name, command] of [
+  ['a read-only listing after the delete', 'rm -rf <SYS>/x && ls <SYS>'],
+  ['an echo after the delete', 'rm -rf <SYS>/x; echo done'],
+]) {
+  test(`[audit-fix] temp delete still allowed: ${name}`, async () => passes(command));
+}
