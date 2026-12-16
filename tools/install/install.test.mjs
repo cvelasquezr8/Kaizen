@@ -33,7 +33,8 @@ function fakeRoot() {
   for (const d of ['skills', 'agents', 'hooks', 'tools']) fs.cpSync(`${REPO}/${d}`, `${root}/${d}`, { recursive: true });
   fs.copyFileSync(`${REPO}/CORE.md`, `${root}/CORE.md`);
   fs.mkdirSync(`${root}/checks`);
-  fs.copyFileSync(`${REPO}/checks/doctor.mjs`, `${root}/checks/doctor.mjs`);
+  // The doctor loads the liveness check by path from the clone; a root without it would fail the doctor.
+  for (const f of ['doctor.mjs', 'liveness.mjs', 'liveness-scan.mjs', 'liveness-triggers.json']) fs.copyFileSync(`${REPO}/checks/${f}`, `${root}/checks/${f}`);
   return root;
 }
 // A home folder with the target `<home>/.claude`; the target folder is not created.
@@ -1618,4 +1619,33 @@ test('uninstall removes the tripwire entry and leaves a judge store folder exact
   assert.deepEqual(snap(`${home}/.kaizen`, true), before);
   assert.deepEqual(json(`${target}/settings.json`), SETTINGS);
   for (const f of ['kaizen/hooks/judge-tripwire', 'kaizen/tools/judge', 'kaizen/hooks/install-gate']) assert.ok(!fs.existsSync(`${target}/${f}`), f);
+});
+
+// ---- doctor exit 4 (liveness is the only failing check) ----
+test('a doctor that exits 4 leaves the install at exit 0 with the doctor lines printed and nothing rolled back', () => {
+  const root = fakeRoot();
+  write(`${root}/checks/doctor.mjs`, "console.log('BROKEN liveness: stub'); process.exitCode = 4;\n");
+  const { target } = profile();
+  const r = cli(root, ['--target', target, '--yes']);
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.match(r.out, /^BROKEN liveness: stub$/m);
+  assert.ok(fs.existsSync(`${target}/kaizen/manifest.json`), 'the installed files stay');
+});
+
+test('a doctor that exits 1 or 2 still fails the install', () => {
+  for (const code of [1, 2]) {
+    const root = fakeRoot();
+    write(`${root}/checks/doctor.mjs`, `process.exitCode = ${code};\n`);
+    assert.equal(cli(root, ['--target', profile().target, '--yes']).code, code);
+  }
+});
+
+test('a fresh install of a Kaizen clone with no run evidence exits 0 although liveness fails', () => {
+  const root = fakeRoot();
+  const git = (...a) => spawnSync('git', ['-C', root, '-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', ...a], { stdio: 'ignore' });
+  git('init', '-q'); git('add', '.'); git('commit', '-q', '-m', 'fixture');
+  const { target } = profile();
+  const r = cli(root, ['--target', target, '--yes']);
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.match(r.out, /^BROKEN liveness: /m, 'the doctor reports the dormant components');
 });

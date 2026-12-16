@@ -61,6 +61,7 @@
   "skill:writing-plans": { "trigger": "none", "evidence": "scan:skill", "maxAgeDays": 7 },
   "tool:audit-packet": { "trigger": "none", "evidence": "scan:run", "maxAgeDays": 7 },
   "tool:codex-audit": { "trigger": "none", "evidence": "scan:run", "maxAgeDays": 7 },
+  "tool:compliance": { "trigger": "none", "evidence": "scan:run", "maxAgeDays": 7 },
   "tool:install": { "trigger": "none", "evidence": "scan:run", "maxAgeDays": 7 },
   "tool:judge": { "trigger": "none", "evidence": "scan:run", "maxAgeDays": 7 },
   "tool:memcheck": { "trigger": "none", "evidence": "scan:run", "maxAgeDays": 7 },

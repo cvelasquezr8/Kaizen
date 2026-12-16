@@ -8,6 +8,8 @@ Read-only validators, no dependencies. Run each from the repo root with Node 20+
 | `check-method.mjs` | method docs, templates, ROADMAP, CHANGELOG (CHANGELOG.md plus changelog/*.md archives, each under the size cap), evidence: headings, triggers, phrases, links, scope scan | `METHOD OK` |
 | `check-skills.mjs` | every skill folder: frontmatter, size, CRLF, scope scan, excluded names, links; a skill with a `vendored:` frontmatter field also needs `license`, `source`, `LICENSE` and `NOTICE.md` (test: `node --test checks/check-skills.test.mjs`) | `SKILLS OK` |
 | `check-hooks.mjs` | every hook folder under `hooks/`: a guard has a test, `onFailure: "block"` in the snippet and a forced-failure test case; any other hook has a `// class: advisory - <reason>` header line (test: `node --test checks/check-hooks.test.mjs`) | `HOOKS OK` |
+| `liveness.mjs` | every Kaizen component is live: one line per component (OK, BROKEN, DORMANT, UNKNOWN, EXCEPTION), failing lines name their owner task from `~/.claude/kaizen/liveness-owners.json`; exceptions come only from `~/.claude/kaizen/liveness-exceptions.json` (component, a quoted owner sentence, an expiry date not before today; empty by default); options `--home --kaizen --items --since YYYY-MM-DD`, default window 7 days (test: `node --test checks/liveness.test.mjs`) | last line `liveness: N/M live, ...`, exit 1 on anything not live |
+| `liveness-scan.mjs` | the transcript scan behind `liveness.mjs`: one event per action from `~/.claude/projects` (test: `node --test checks/liveness-scan.test.mjs`, `--self-test`) | `SELF-TEST OK` |
 
 ```
 node checks/check-core.mjs --strict [root]
@@ -18,6 +20,7 @@ node checks/check-hooks.mjs [root]
 ```
 `check-core.mjs`, `check-method.mjs` and `check-hooks.mjs` take an optional positional repo root; it wins over `KAIZEN_ROOT`.
 Each exits 1 and prints a FAIL line on any failed check. `check-hooks.mjs` exits 3 when `hooks/settings.snippet.json` cannot be read.
+`doctor.mjs` runs `liveness.mjs` as its `liveness` line: exit 4 when liveness is the only failing item (any other BROKEN item keeps exit 1; 4 wins over 3), and `tools/install/install.mjs` treats 4 like 3 (install exit 0, lines printed). A missing `checks/liveness.mjs` is an ordinary BROKEN line (exit 1). No hook reads the liveness result.
 
 ## Environment overrides
 - `KAIZEN_ROOT`: repo root (default: parent of `checks/`). Use it to test a copy.

@@ -566,10 +566,11 @@ export function execute(argv, now = new Date()) {
     if (o.uninstall) return { code: 0, out };
     // The doctor reads <home>/.claude only.
     if (path.basename(t) !== '.claude') return { code: 0, out: [...out, 'doctor skipped: target is not a .claude folder'] };
-    // Exit 3 means some adapter is unknown, which is normal in a scratch target.
+    // Exit 3 means some adapter is unknown, which is normal in a scratch target; exit 4 means only liveness failed (components
+    // not live yet), which the doctor lines report and a fresh install cannot fix.
     const d = spawnSync(process.execPath, [`${KAIZEN}/checks/doctor.mjs`, '--home', path.dirname(t), '--kaizen', KAIZEN], { encoding: 'utf8' });
     out.push(d.stdout.trimEnd());
-    return { code: d.status === 3 ? 0 : d.status ?? 1, out, err: d.stderr };
+    return { code: d.status === 3 || d.status === 4 ? 0 : d.status ?? 1, out, err: d.stderr };
   } catch (e) {
     return e instanceof Stop ? { code: 1, out: [...out, e.message] } : { code: 1, out, err: e.message };
   }

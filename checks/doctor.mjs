@@ -15,13 +15,17 @@
 //
 // Usage: node checks/doctor.mjs [--home <dir>] [--kaizen <dir>] [--project <dir>]   (default: the home folder and the repo root)
 //        --project <dir>: MCP servers also count from <dir>/.mcp.json (a project entry overrides the user entry of the same name).
-// Exit:  1 any item BROKEN, else 3 any item UNKNOWN, else 0. 2 for a usage error. Nothing is written to the profile (the
-// guard smoke input runs in a temporary folder that is removed).
+// `liveness` runs checks/liveness.mjs from the Kaizen folder (7-day window): OK when every component is live or excepted,
+// BROKEN when one is not (each non-OK component line follows it), UNKNOWN when the check cannot run, BROKEN when the file is
+// missing or cannot be loaded (a broken install).
+// Exit:  1 any item BROKEN, else 4 when liveness is the only BROKEN item (components not live: the install still succeeds),
+//        else 3 any item UNKNOWN, else 0. 2 for a usage error. Nothing is written to the profile (the guard smoke input runs
+//        in a temporary folder that is removed).
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { resolveBin } from '../tools/codex-audit/codex-audit.mjs';
 
 const START = '<!-- kaizen-core:start -->';
@@ -53,11 +57,12 @@ const { home, kaizen, project } = args;
 const claude = path.join(home, '.claude');
 
 const results = [];
-// fn returns [status, detail]; any error it throws (a file that cannot be read) makes the item UNKNOWN.
+// fn returns [status, detail, extra lines printed under the item, soft]; any error it throws (a file that cannot be read)
+// makes the item UNKNOWN. A soft BROKEN item alone exits 4 instead of 1.
 function check(item, fn) {
   let r;
   try { r = fn(); } catch (e) { r = ['UNKNOWN', `cannot check: ${e.message}`]; }
-  results.push({ status: r[0], item, detail: String(r[1]).replace(/\s+/g, ' ') });
+  results.push({ status: r[0], item, detail: String(r[1]).replace(/\s+/g, ' '), extra: r[2] ?? [], soft: r[3] === true });
 }
 
 // Text of a file (UTF-16 with a BOM is decoded, a UTF-8 BOM is dropped), or null when it does not exist. Any other error
@@ -422,5 +427,23 @@ check('pi', () => {
   return owned.length ? ['BROKEN', `the Kaizen manifest owns ${owned.length} path(s) under ~/.pi: ${listed(owned)}; the install must never touch it`] : ['OK', 'present and not touched by the Kaizen manifest'];
 });
 
-for (const r of results) console.log(`${r.status} ${r.item}: ${r.detail}`);
-process.exitCode = results.some((r) => r.status === 'BROKEN') ? 1 : results.some((r) => r.status === 'UNKNOWN') ? 3 : 0;
+// Loaded by path, so a clone without the check (or with one that cannot load) is a failing line and not a crash. It runs here,
+// before check() registers it, because check() is synchronous.
+let liveness = null;
+let loaded = 'missing';
+if (isFile(path.join(kaizen, 'checks', 'liveness.mjs'))) {
+  try { ({ liveness } = await import(pathToFileURL(path.join(kaizen, 'checks', 'liveness.mjs')).href)); } catch { loaded = 'unloadable'; }
+}
+let live;
+let liveError = null;
+if (liveness) { try { live = await liveness({ home, kaizen }); } catch (e) { liveError = e; } }
+check('liveness', () => {
+  if (!liveness) return ['BROKEN', loaded === 'missing' ? 'checks/liveness.mjs is missing from the Kaizen clone' : 'checks/liveness.mjs cannot be loaded'];
+  if (liveError) throw liveError;
+  return [live.ok ? 'OK' : 'BROKEN', live.summary.replace(/^liveness: /, ''), live.lines.filter((l) => !l.startsWith('OK ')), !live.ok];
+});
+
+for (const r of results) console.log([`${r.status} ${r.item}: ${r.detail}`, ...r.extra].join('\n'));
+// 4: only liveness failed. The components are not live yet, which is not a broken install, so the installer accepts it.
+const broken = results.filter((r) => r.status === 'BROKEN');
+process.exitCode = broken.some((r) => !r.soft) ? 1 : broken.length ? 4 : results.some((r) => r.status === 'UNKNOWN') ? 3 : 0;

@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { enumerate } from './liveness.mjs';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..').replace(/\\/g, '/');
 const DOCTOR = `${REPO}/checks/doctor.mjs`;
@@ -29,11 +30,19 @@ const coreText = (kaizen) => fs.readFileSync(`${kaizen}/CORE.md`, 'utf8').replac
 const coreFile = (kaizen, nl = '\r\n', mutate = (t) => t) => `${S}\n${mutate(coreText(kaizen))}${E}\n`.replace(/\n/g, nl);
 
 // A Kaizen clone that holds only what the doctor reads, so a test can break one part of it.
+// The liveness check runs from the clone and lists its components from the committed tree, so the copy carries the check
+// files and one fixture commit (made once: git init is slow on Windows).
+let committed;
 function kaizenCopy() {
-  const k = tmp();
-  for (const p of ['CORE.md', 'skills', 'agents', 'hooks', 'tools']) {
-    fs.cpSync(`${REPO}/${p}`, `${k}/${p}`, { recursive: true });
+  if (!committed) {
+    committed = tmp();
+    for (const p of ['CORE.md', 'skills', 'agents', 'hooks', 'tools']) fs.cpSync(`${REPO}/${p}`, `${committed}/${p}`, { recursive: true });
+    for (const f of ['liveness.mjs', 'liveness-scan.mjs', 'liveness-triggers.json']) fs.cpSync(`${REPO}/checks/${f}`, `${committed}/checks/${f}`);
+    const git = (...a) => spawnSync('git', ['-C', committed, '-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', ...a], { stdio: 'ignore' });
+    git('init', '-q'); git('add', '.'); git('commit', '-q', '-m', 'fixture');
   }
+  const k = tmp();
+  fs.cpSync(committed, k, { recursive: true });
   return k;
 }
 
@@ -50,9 +59,16 @@ function profile(kaizen = REPO) {
   fs.cpSync(`${kaizen}/hooks`, `${claude}/kaizen/hooks`, { recursive: true });
   fs.cpSync(`${kaizen}/tools`, `${claude}/kaizen/tools`, { recursive: true });
   const p = { home, claude, kaizen, bin: tmp() };
+  exceptAll(p);
   logInstructions(p, [{ session: SESSION, file: `${claude}/CLAUDE.md`, memoryType: 'User', loadReason: 'session_start' }]);
   return p;
 }
+
+// A scratch home has no run evidence, so every component would be dormant. The fixture profile excepts them all (a quoted
+// owner sentence and a far expiry); the liveness tests replace or drop this file.
+const EXCEPTIONS = (p) => `${p.claude}/kaizen/liveness-exceptions.json`;
+const exceptAll = (p, over = {}) => w(EXCEPTIONS(p), JSON.stringify(enumerate(p.kaizen, JSON.parse(fs.readFileSync(`${p.claude}/settings.json`, 'utf8')))
+  .map((component) => ({ component, owner: 'fixture: "a scratch home is not a live machine"', expires: '2999-12-31', ...over }))));
 
 // The instruction-load log the instructions-log hook writes: one JSON line per record (a string is written as it is).
 const SESSION = 'a1b2c3d4-0000-4000-8000-000000000001';
@@ -73,7 +89,7 @@ const gitDir = (process.env.PATH ?? process.env.Path ?? '').split(path.delimiter
 // withGit is false.
 function run(p, extra = [], { pathDir = p.bin, version = '2.1.337', env: more = {}, withGit = true } = {}) {
   const env = { ...process.env };
-  delete env.PATH; delete env.Path; delete env.KAIZEN_CLAUDE_VERSION; delete env.KAIZEN_GUARD_HOME;
+  delete env.PATH; delete env.Path; delete env.KAIZEN_CLAUDE_VERSION; delete env.KAIZEN_GUARD_HOME; delete env.KAIZEN_ITEMS_ROOT;
   env.PATH = withGit && gitDir ? [pathDir, gitDir].join(path.delimiter) : pathDir;
   if (version !== null) env.KAIZEN_CLAUDE_VERSION = version;
   Object.assign(env, more);
@@ -988,4 +1004,84 @@ test('instructions-core matches the user CLAUDE.md path whatever the slashes (an
   const file = process.platform === 'win32' ? `${p.claude}/CLAUDE.md`.replace(/\//g, '\\').toUpperCase() : `${p.claude}//CLAUDE.md`;
   logInstructions(p, [{ session: SESSION, file, memoryType: 'User', loadReason: 'session_start' }]);
   assert.match(line(run(p), 'instructions-core') ?? '', /^OK instructions-core: /);
+});
+
+// ---- liveness ----
+const liveLines = (r) => r.lines.filter((l) => /^(OK|BROKEN|UNKNOWN|DORMANT|EXCEPTION) liveness-/.test(l));
+
+test('liveness: with every component excepted the line is OK and the exit is 0', () => {
+  const r = run(profile());
+  assert.equal(r.code, 0, r.out);
+  assert.match(line(r, 'liveness') ?? '', /^OK liveness: \d+\/\d+ live, .* \d+ excepted \(\d+ ms\)$/);
+});
+
+test('liveness: the only failing check exits 4 and lists each failing component under its line', () => {
+  const p = profile();
+  fs.rmSync(EXCEPTIONS(p));
+  const r = run(p);
+  assert.equal(r.code, 4, r.out);
+  assert.match(line(r, 'liveness') ?? '', /^BROKEN liveness: \d+\/\d+ live, \d+ dormant, \d+ broken, \d+ unknown \(\d+ ms\)$/);
+  const listed = liveLines(r);
+  assert.ok(listed.length > 0 && listed.every((l) => /^(BROKEN|UNKNOWN|DORMANT) liveness-/.test(l)), r.out);
+  assert.ok(r.lines.indexOf(listed[0]) > r.lines.findIndex((l) => l.startsWith('BROKEN liveness:')), 'the components follow the item line');
+  for (const item of ['core', 'skills', 'agents', 'hooks', 'tools']) assert.match(line(r, item) ?? '', /^OK /, item);
+});
+
+test('liveness: any other failing check keeps exit 1, and both lines are printed', () => {
+  const p = profile();
+  fs.rmSync(EXCEPTIONS(p));
+  fs.rmSync(`${p.claude}/agents/${fs.readdirSync(`${p.claude}/agents`)[0]}`);
+  const r = run(p);
+  assert.equal(r.code, 1, r.out);
+  assert.match(line(r, 'agents') ?? '', /^BROKEN agents:/);
+  assert.match(line(r, 'liveness') ?? '', /^BROKEN liveness:/);
+});
+
+test('liveness: a failing liveness beats an UNKNOWN item (4, not 3); UNKNOWN alone stays 3', () => {
+  const p = profile();
+  w(`${p.home}/.claude.json`, '{ not json');
+  assert.equal(run(p).code, 3);
+  fs.rmSync(EXCEPTIONS(p));
+  const r = run(p);
+  assert.match(line(r, 'engram') ?? '', /^UNKNOWN engram:/);
+  assert.equal(r.code, 4, r.out);
+});
+
+test('liveness: a missing checks/liveness.mjs is a failing doctor line and exits 1', () => {
+  const k = kaizenCopy();
+  const p = profile(k);
+  fs.rmSync(`${k}/checks/liveness.mjs`);
+  const r = run(p);
+  assert.match(line(r, 'liveness') ?? '', /^BROKEN liveness: .*checks\/liveness\.mjs.*missing/);
+  assert.equal(r.code, 1, r.out);
+});
+
+test('liveness: a check that cannot run (no committed tree to list) is UNKNOWN, exit 3', () => {
+  const k = kaizenCopy();
+  const p = profile(k);
+  fs.rmSync(`${k}/.git`, { recursive: true, force: true });
+  const r = run(p);
+  assert.match(line(r, 'liveness') ?? '', /^UNKNOWN liveness:/);
+  assert.equal(r.code, 3, r.out);
+});
+
+test('liveness: an expired exception and an unquoted exception count as no exception', () => {
+  for (const over of [{ expires: '2020-01-01' }, { owner: 'fixture said fine' }]) {
+    const p = profile();
+    exceptAll(p, over);
+    const r = run(p);
+    assert.equal(r.code, 4, r.out);
+    assert.ok(!r.lines.some((l) => l.startsWith('EXCEPTION liveness-')), r.out);
+  }
+});
+
+test('liveness: failing lines name the owner task from the owners file, else owner: none', () => {
+  const p = profile();
+  fs.rmSync(EXCEPTIONS(p));
+  const r0 = run(p);
+  const target = liveLines(r0)[0].split(' ')[1].replace(/:$/, '').slice('liveness-'.length);
+  w(`${p.claude}/kaizen/liveness-owners.json`, JSON.stringify({ [target]: 'T-owner' }));
+  const r = run(p);
+  assert.ok(r.lines.some((l) => l.includes(` liveness-${target}: `) && l.endsWith('(owner: T-owner)')), r.out);
+  assert.ok(r.lines.some((l) => /liveness-.*\(owner: none\)$/.test(l)), r.out);
 });
