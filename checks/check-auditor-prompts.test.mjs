@@ -122,7 +122,7 @@ mutations.push(
     name: 'judges: pointer moved to a last line',
     file: 'method/judges.md',
     rule: 'pointer',
-    fn: (t) => `${t.replace(`, schema and gate in ${BT}skills/requesting-code-review/code-reviewer.md${BT}`, '').replace(/\r?\n$/, '')}\r\nschema and gate in ${BT}skills/requesting-code-review/code-reviewer.md${BT}\r\n`,
+    fn: (t) => `${t.replace(`, schema and gate per ${BT}checks/check-auditor-prompts.mjs${BT}`, '').replace(/\r?\n$/, '')}\r\nschema and gate per ${BT}checks/check-auditor-prompts.mjs${BT}\r\n`,
   },
   { name: 'verifier: sources line emptied', file: 'agents/finding-verifier.md', rule: 'ledger-sources', fn: (t) => t.replace(/^\s*sources:.*/m, '   sources: none') },
   { name: 'validator: severity enum widened', file: 'agents/validator.md', rule: 'schema-severity', fn: (t) => t.replace('- severity: blocker | advisory', '- severity: blocker | advisory | minor') },

@@ -30,7 +30,7 @@ Every task closes with two reports. Neither auditor authored the work.
 - Policy: the packet quotes the repo's `.kaizen/overrides.md` or each `--policy <file>` (for rules kept outside the repo); a breach counts like an unmet spec (not yet practiced)
 - Each brief names: the owner's request quoted verbatim, the packet path and the baseline commit. Auditors read the packet first and open another file only to prove a named suspicion, not the whole repo or feature document. Why: a whole-document read costs tens of thousands of tokens; the audit judges the diff and the quoted specs.
 - Cheap search: an Opus auditor works from the packet and returns named suspicions (the claim and the file or symbol to check). The orchestrator sends each to a cheap searcher, `local-docs-explorer` (Haiku) for read-only lookups or a Sonnet agent when a command must run, then resumes the same auditor with the evidence. The auditor may open a small file itself when it names it. The validator still runs its own scratch probes; cheap search is for the lookups an auditor asks for.
-- One report per auditor per task, schema and gate in `skills/requesting-code-review/code-reviewer.md`, to the orchestrator, who rules and logs why. Auditors report any scratch folder they made; the orchestrator removes it.
+- One report per auditor per task, schema and gate per `checks/check-auditor-prompts.mjs`, to the orchestrator, who rules and logs why. Auditors report any scratch folder they made; the orchestrator removes it.
 
 ## Finding verifier
 Agent `finding-verifier`, read-only, starts from "each finding is false". It gets only the merged findings, each with `file:line` snippets, plus the packet path for reference.

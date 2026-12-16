@@ -59,7 +59,7 @@ const BY_FILE = {
     ['skill-record', sub(`Then run ${BT}node "$KAIZEN_ROOT/tools/metrics/metrics.mjs" findings <item> --task <task> --round <n> --record${BT}; after it, record a zero ${BT}audit${BT} row (${BT}node "$KAIZEN_ROOT/tools/metrics/metrics.mjs" record <item> audit task=<task> round=<n> auditor=<name> reported=0 unique=0 confirmed=0 refuted=0 unproven=0 found_confirmed=0${BT}) for an auditor with no findings; with no findings at all, record only the zero rows.`)],
   ],
   'method/judges.md': [
-    ['pointer', new RegExp(`^${esc(`- One report per auditor per task, schema and gate in ${BT}skills/requesting-code-review/code-reviewer.md${BT}, to the orchestrator, who rules and logs why`)}\\.`)],
+    ['pointer', new RegExp(`^${esc(`- One report per auditor per task, schema and gate per ${BT}checks/check-auditor-prompts.mjs${BT}, to the orchestrator, who rules and logs why`)}\\.`)],
   ],
 };
 
