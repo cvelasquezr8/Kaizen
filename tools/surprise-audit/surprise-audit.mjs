@@ -47,7 +47,7 @@ export const CATALOG = [
       'The item log has the close entry with the next step.'] },
   { id: 'hooks', name: 'Hooks firing', sources: [{ file: 'hooks/README.md', heading: 'Kaizen hooks' }],
     checks: ['The Kaizen hook logs have entries on the task close date (guards and instructions logs).',
-      'The close meets what the task-close check enforces: the item audits folder has <task>-validator.md and <task>-codex.md, or the board row says audit: n/a.'] },
+      'The close meets what the task-close check enforces: the item audits folder has <task>-validator.md and <task>-codex.md.'] },
   { id: 'tools', name: 'Tool liveness', sources: [{ file: 'catalog/tools.md', heading: 'Tools catalog' }],
     checks: ['Each catalog tool whose "When to use" matches what this task did left a trace of a real run (ledger codex row, saved report, archived-sessions INDEX row, plan-lint output).',
       'No tool the catalog calls for here was replaced by a manual step without a logged reason.'] },

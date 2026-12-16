@@ -70,7 +70,7 @@ const DECISIONS = {
     "instructions-log": "own-new",
     "precompact-nudge": "own-new",
   },
-  tools: { ...mk("keep", "memcheck watchdog item-context"), ...mk("own", "finding-verifier codex-audit memory-fallback doctor install metrics audit-packet session-archive plan-lint surprise-audit"), "db read-only helper": "keep" },
+  tools: { ...mk("keep", "memcheck watchdog item-context"), ...mk("own", "finding-verifier codex-audit memory-fallback doctor install metrics audit-packet session-archive plan-lint surprise-audit compliance factory-report run-validator"), "db read-only helper": "keep" },
 };
 
 // Parse the first contiguous table of a file: cells split on " | " after trimming outer pipes.

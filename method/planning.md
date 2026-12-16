@@ -28,8 +28,8 @@ Workers read down to `## Log` and report which S# they covered. Auditors read th
 ## Validators
 - Every task and subtask has one runnable command and one `Expected:` line, written before work starts.
 - The command can fail. No `echo ok`, no check of its own output only.
-- Done = the command ran, its output matched `Expected:` and is recorded. Two auditors follow (CORE.md, Done means).
-- Hidden judge tests are separate (`method/judges.md`). In a task table their validator is `node tools/judge/judge.mjs test <item> <task>`, never a store path.
+- Done = `node tools/run-validator/run-validator.mjs <plan> <row>` exits 0: output matched `Expected:`, run recorded (3 = not run). Two auditors follow (CORE.md).
+- Hidden judge tests (`method/judges.md`): their task-table validator is `node tools/judge/judge.mjs test <item> <task>`, never a store path.
 
 ## Plan judge rubric
 The plan judge is Codex through the `codex-audit` tool, read-only (invocation in `method/judges.md`); on quota it falls back to the second account, otherwise another model that did not write the plan. Input: the feature document, the gap register, the business brief. Output: the hard-gate results, then a score per row with one line of reason. Approve at 90/100 or more (not yet practiced). At most 2 rescore rounds after fixes; then the owner decides.

@@ -178,12 +178,14 @@ KAIZEN_ALLOW_NO_PRIVATE_TERMS=1 node checks/check-core.mjs --strict
 KAIZEN_ALLOW_NO_PRIVATE_TERMS=1 node checks/check-method.mjs
 KAIZEN_ALLOW_NO_PRIVATE_TERMS=1 node checks/check-skills.mjs
 node checks/check-hooks.mjs
+node checks/check-auditor-prompts.mjs
 node --test checks/install-core.test.mjs
 node --test checks/install-agents.test.mjs
 node --test tools/memory-fallback/memory-fallback.test.mjs
 node --test checks/doctor.test.mjs
 node --test checks/check-skills.test.mjs
 node --test checks/check-hooks.test.mjs
+node --test checks/check-auditor-prompts.test.mjs
 node --test tools/install/install.test.mjs
 ```
 
