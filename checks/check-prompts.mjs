@@ -264,13 +264,18 @@ const METRICS_REL = 'tools/metrics/config.json';
   const ROOTED = /(?<![\w.\/~-])((?:method|templates|catalog|evidence|lessons|skills|agents|hooks|tools|checks)\/[\w.*\/<>{}$-]*)/g;
   const MD_LINK = /\]\(([^)\s]+)\)/g;
   const PLACEHOLDER = /[<{*$]|\.\.\.|NNN/;
+  // Paths named verbatim in .gitignore (exact path, no globs) never exist in a clean copy, so they are not dead links.
+  let ignored = new Set();
+  try {
+    ignored = new Set(fs.readFileSync(abs('.gitignore'), 'utf8').split(/\r?\n/).map((l) => l.trim().replace(/^\//, '')).filter((l) => l && !l.startsWith('#') && !l.startsWith('!')));
+  } catch { /* no .gitignore */ }
   for (const rel of mdFiles) {
     const text = textOf(rel);
     const seen = new Set();
     const check = (target, resolved) => {
       if (seen.has(target)) return;
       seen.add(target);
-      if (!fs.existsSync(resolved)) warn(rel, 'link', target);
+      if (!fs.existsSync(resolved) && !ignored.has(path.relative(ROOT, resolved).split(path.sep).join('/'))) warn(rel, 'link', target);
     };
     for (const m of text.matchAll(ROOTED)) {
       if (PLACEHOLDER.test(m[1])) continue; // tested before the trailing dots are stripped, so "hooks/..." stays a placeholder

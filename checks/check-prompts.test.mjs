@@ -459,7 +459,7 @@ test('link:2 relative markdown links resolve from the file folder; fragments, we
   ]);
 });
 
-test('link:3 placeholders and history folders are skipped', () => {
+test('link:3 placeholders, history folders and paths named in .gitignore are skipped', () => {
   const dead = 'See tools/nope/nope.mjs and [x](nope.md).';
   const root = fixture({
     'agents/a.md': [
@@ -472,8 +472,15 @@ test('link:3 placeholders and history folders are skipped', () => {
     'lessons/l.md': dead,
     'node_modules/p/README.md': dead,
     'agents/control.md': 'A dead link that is reported: tools/control-miss.mjs.',
+    // A path named verbatim in .gitignore never exists in a clean copy, so it is not a dead link; other paths still are.
+    '.gitignore': '# comment\r\nchecks/local.txt\r\n/checks/rooted.txt\r\n!checks/negated.txt\r\n',
+    'agents/gitignored.md': 'Local checks/local.txt and checks/rooted.txt, but checks/other.txt and checks/negated.txt and [x](../checks/local.txt).',
   });
-  assert.deepEqual(linkWarns(lint(root)), ['WARN agents/control.md | link | tools/control-miss.mjs']);
+  assert.deepEqual(linkWarns(lint(root)), [
+    'WARN agents/control.md | link | tools/control-miss.mjs',
+    'WARN agents/gitignored.md | link | checks/other.txt',
+    'WARN agents/gitignored.md | link | checks/negated.txt',
+  ]);
 });
 
 // ---- T5 routing audit ----
