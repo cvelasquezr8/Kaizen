@@ -1,0 +1,12 @@
+{
+  "caps": [
+    { "glob": "CORE.md", "cap": 16000 },
+    { "glob": "skills/*/SKILL.md", "cap": 12000 },
+    { "glob": "agents/*.md", "cap": 6144 },
+    { "glob": "method/*.md", "cap": 8192 },
+    { "glob": "templates/*.md", "cap": 3072 }
+  ],
+  "overrides": {},
+  "collisionThreshold": 0.30,
+  "sectionOrder": ["Activation Contract", "Hard Rules", "Decision Gates", "Execution Steps", "Output Contract", "References"]
+}
