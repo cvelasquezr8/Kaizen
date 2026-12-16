@@ -23,6 +23,8 @@ The orchestrator gives you the same brief as the first auditor: the owner's requ
 
 ## Report format
 
+Staged review: first the spec and policy lenses (a verdict per spec, each policy rule checked); run bugs, tests, security and plan gaps only when no spec or policy rule failed, else list them as skipped (spec failed) in the coverage line.
+Skip style: formatting, naming and wording preferences are not findings unless a quoted spec or policy rule requires them.
 Finding schema, one block per finding:
 - id: F<n>, numbered in report order
 - where: path:line

@@ -23,13 +23,15 @@ Every task closes with two reports. Neither auditor authored the work.
 1. Independent validator (`validator`, read-only). It reads its brief and the packet, opens another file only to prove a named suspicion (never the whole feature document), runs the validators the orchestrator authorized, and returns PASS or FAIL per check and per spec.
 2. Codex, read-only and critical, through the `codex-audit` tool (`catalog/tools.md`). It hunts bugs, under-detailed plans and information gaps. It never edits and never reads `.env*`. The tool takes the arguments of `codex exec`:
    `node "$KAIZEN_ROOT/tools/codex-audit/codex-audit.mjs" -c model_reasoning_effort=high -s read-only -C <workspace> --skip-git-repo-check -o <report> "<brief>" < /dev/null > <log> 2>&1`
+   - Brief: the code-review skill's `code-reviewer.md`, filled; `tools/codex-audit/auditor-prompt.md` is only for the Claude fallback (exit 3).
    - The tool uses the default account and retries once on the second account (`KAIZEN_CODEX_SECOND_HOME`) only when the first is out of quota. The report says which account ran.
    - `< /dev/null` is required in background runs, or the command hangs.
    - Exit 3 (`FALLBACK claude-validator`, Codex missing or both accounts out of quota): run the second audit as the `validator` agent in a fresh context with `tools/codex-audit/auditor-prompt.md` plus the same brief; its report names it as the fallback auditor and the reason.
-- Both auditors get one packet per task and round (`tools/audit-packet`): `node "$KAIZEN_ROOT/tools/audit-packet/audit-packet.mjs" --repo <repo> --base <baseline> --spec <feature document> --sections <ids> --run "<validator>" [--policy <file>]... --out <file>`, kept outside the worktree. It holds the quoted specs, each validator's output with its exit code, the changed files and the diff (untracked files included, no secrets). Over its size cap, narrow `--sections` or split the task.
+- Both auditors get one packet per task and round (`tools/audit-packet`), kept outside the worktree: the quoted specs, each validator's output with its exit code, the changed files and the diff (untracked files included, no secrets). Over its size cap, narrow `--sections` or split the task.
 - Policy: the packet quotes the repo's `.kaizen/overrides.md` or each `--policy <file>` (for rules kept outside the repo); a breach counts like an unmet spec (not yet practiced)
-- Each brief names: the owner's request quoted verbatim, the packet path and the baseline commit. Auditors read the packet first and open another file only to prove a named suspicion, not the whole repo or feature document. Why: a whole-document read costs tens of thousands of tokens; the audit judges the diff and the quoted specs.
-- Cheap search: an Opus auditor works from the packet and returns named suspicions (the claim and the file or symbol to check). The orchestrator sends each to a cheap searcher, `local-docs-explorer` (Haiku) for read-only lookups or a Sonnet agent when a command must run, then resumes the same auditor with the evidence. The auditor may open a small file itself when it names it. The validator still runs its own scratch probes; cheap search is for the lookups an auditor asks for.
+- Each brief names the owner's request quoted verbatim, the packet path, the baseline commit and the candidate.
+- Cheap search: an Opus auditor returns named suspicions (the claim and the file or symbol); the orchestrator sends each to `local-docs-explorer` (Haiku) for lookups or a Sonnet agent when a command must run, then resumes the auditor with the evidence. It may open a small file it names; the validator still runs its own probes.
+- Risk panel: a high-risk task, or a packet that hits the risk tiers (code-review skill, step 2), adds three one-lens reviews (correctness, security, tests) on top of the two auditors.
 - One report per auditor per task, schema and gate per `checks/check-auditor-prompts.mjs`, to the orchestrator, who rules and logs why. Auditors report any scratch folder they made; the orchestrator removes it.
 
 ## Finding verifier
@@ -44,6 +46,7 @@ Agent `finding-verifier`, read-only, starts from "each finding is false". It get
 ## Corrections and recheck
 - One correction batch fixes every CONFIRMED finding. The worker is told which findings to fix and nothing else.
 - One recheck, limited to those findings (`review-validator` fits). No new full sweep.
+- An audit that stopped at a failed spec or policy rule skipped its quality lenses: its recheck also runs them over the whole diff.
 - A second correction runs only when the same finding still fails. A new finding never earns one.
 - Still open after that: the open finding is named and any real owner decision is asked. Independent work continues.
 - Probes an auditor returns are test requirements; the worker adds them as regression tests.

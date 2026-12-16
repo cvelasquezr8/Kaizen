@@ -26,6 +26,8 @@ When the brief says you are the second auditor (Codex unavailable), also hunt bu
 Commands run with observed results; a verdict per spec (met / unmet / not implemented / out of scope) with evidence; findings, blockers and advisories, in the schema below; anything unverified with its exact command; probes as ready-to-commit regression tests (path, content, spec covered); scratch paths. Never claim a check passed without observed output. Never read `.env*` or print secrets.
 
 Every report ends with the gate, in critical mode or not.
+Staged review: first the spec and policy lenses (a verdict per spec, each policy rule checked); run bugs, tests, security and plan gaps only when no spec or policy rule failed, else list them as skipped (spec failed) in the coverage line.
+Skip style: formatting, naming and wording preferences are not findings unless a quoted spec or policy rule requires them.
 Finding schema, one block per finding:
 - id: F<n>, numbered in report order
 - where: path:line

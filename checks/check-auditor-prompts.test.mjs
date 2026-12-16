@@ -49,17 +49,42 @@ test('(a) the repo passes: AUDITOR PROMPTS OK and exit 0', () => {
 
 test('the table has the expected size and every pair is unique', () => {
   assert.equal(new Set(RULES.map((r) => `${r.file} | ${r.rule}`)).size, RULES.length);
-  assert.equal(RULES.length, 3 * 22 + 10 + 2 + 4 + 2 + 1);
+  assert.equal(RULES.length, 3 * 25 + 12 + 2 + 8 + 5 + 2);
 });
 
 // (b) removing the lines one rule matches breaks that rule and no other.
-for (const { file, rule, re } of RULES) {
+for (const { file, rule, re } of RULES.filter((r) => !r.absent)) {
   test(`(b) ${file} | ${rule}: removing its lines fails exactly that rule`, () => {
     const dir = root((d) => edit(d, file, (t) => t.split('\n').filter((l) => !re.test(l.replace(/\r$/, ''))).join('\n')));
     const r = run(dir);
     assert.equal(r.code, 1, r.out);
     assert.deepEqual(r.fails, [`FAIL ${file} | ${rule}`]);
     assert.match(r.out, new RegExp(`^AUDITOR PROMPTS FAIL \\(${file.replace(/[./]/g, '\\$&')}\\)$`, 'm'));
+  });
+}
+
+// (h) an absence rule fails exactly when a line that matches it is appended; written out, not derived from the table.
+const appendLine = (file, line) => (d) => edit(d, file, (t) => `${t.replace(/\r?\n$/, '')}\r\n${line}\r\n`);
+const absentCases = [
+  ...[...PRODUCERS, 'agents/finding-verifier.md'].map((file) => ({ file, rule: 'no-document', line: 'Read the feature document until ## Log.' })),
+  { file: 'agents/finding-verifier.md', rule: 'no-old-step2', line: 'check whether a guard, a test or the spec already covers it;' },
+];
+for (const { file, rule, line } of absentCases) {
+  test(`(h) ${file} | ${rule}: an appended matching line fails exactly that rule`, () => {
+    const r = run(root(appendLine(file, line)));
+    assert.equal(r.code, 1, r.out);
+    assert.deepEqual(r.fails, [`FAIL ${file} | ${rule}`]);
+  });
+}
+
+// (i) a line that names the feature document with never or not keeps the rule passing.
+for (const { file, line } of [
+  { file: 'agents/finding-verifier.md', line: 'Never read the feature document.' },
+  { file: 'agents/validator.md', line: 'do not read the feature document' },
+]) {
+  test(`(i) ${file}: "${line}" keeps no-document passing`, () => {
+    const r = run(root(appendLine(file, line)));
+    assert.match(r.out, new RegExp(`^PASS ${file.replace(/[./]/g, '\\$&')} \\| no-document$`, 'm'));
   });
 }
 
@@ -136,7 +161,19 @@ mutations.push(
   { name: 'judges: verifier gets the feature document', file: 'method/judges.md', rule: 'verifier-brief', fn: (t) => t.replace(', never the feature document', ', and the feature document') },
   { name: 'executing-plans: verifier gets the feature document', file: 'skills/executing-plans/SKILL.md', rule: 'verifier-brief', fn: (t) => t.replace(', never the feature document', ', and the feature document') },
   { name: 'requesting-code-review: verifier gets the feature document', file: 'skills/requesting-code-review/SKILL.md', rule: 'verifier-brief', fn: (t) => t.replace(', never the feature document', ', and the feature document') },
+  { name: 'requesting-code-review: panel lenses cut to one', file: 'skills/requesting-code-review/SKILL.md', rule: 'risk-panel', fn: (t) => t.replace('(correctness, security, tests)', '(correctness)') },
+  { name: 'judges: panel lenses cut to one', file: 'method/judges.md', rule: 'risk-panel', fn: (t) => t.replace('(correctness, security, tests)', '(correctness)') },
+  { name: 'executing-plans: risk panel skipped', file: 'skills/executing-plans/SKILL.md', rule: 'risk-panel', fn: (t) => t.replace('Add the risk panel when it applies', 'Skip the risk panel') },
+  { name: 'judges: Codex brief allowed to use the fallback prompt', file: 'method/judges.md', rule: 'codex-brief', fn: (t) => t.replace('is only for the Claude fallback', 'is also fine for Codex') },
+  { name: 'judges: staged recheck widening cut', file: 'method/judges.md', rule: 'staged-recheck', fn: (t) => t.replace(': its recheck also runs them over the whole diff', '') },
+  { name: 'requesting-code-review: staged recheck widening cut', file: 'skills/requesting-code-review/SKILL.md', rule: 'staged-recheck', fn: (t) => t.replace(' over the whole diff', '') },
 );
+for (const file of PRODUCERS) {
+  mutations.push(
+    { name: `${file}: staged review made unconditional`, file, rule: 'staged', fn: (t) => t.replace('only when no spec or policy rule failed', 'always') },
+    { name: `${file}: style preferences made findings`, file, rule: 'skip-style', fn: (t) => t.replace('are not findings', 'are findings') },
+  );
+}
 for (const { name, file, rule, fn } of mutations) {
   test(`(g) ${name}`, () => {
     const r = run(root((d) => edit(d, file, fn)));
