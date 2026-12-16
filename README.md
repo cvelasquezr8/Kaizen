@@ -179,6 +179,7 @@ KAIZEN_ALLOW_NO_PRIVATE_TERMS=1 node checks/check-method.mjs
 KAIZEN_ALLOW_NO_PRIVATE_TERMS=1 node checks/check-skills.mjs
 node checks/check-hooks.mjs
 node checks/check-auditor-prompts.mjs
+node checks/check-prompts.mjs
 node --test checks/install-core.test.mjs
 node --test checks/install-agents.test.mjs
 node --test tools/memory-fallback/memory-fallback.test.mjs

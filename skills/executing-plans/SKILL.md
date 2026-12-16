@@ -45,7 +45,9 @@ Workers never decide. A question, a spec conflict or a plan defect goes back to 
    - <absolute path of tdd/SKILL.md>
 
    ## Allowed edit surfaces
-   - <exact repo-relative paths>
+   Surface root: <absolute repo root>
+   Surface: <repo-relative file, or folder ending in />
+   Surface: <absolute scratch folder of this worker>/
 
    ## Verification
    - <command>   Expected: <line>
@@ -57,6 +59,8 @@ Workers never decide. A question, a spec conflict or a plan defect goes back to 
    One test suite at a time, never in the background or in parallel.
    Do not commit, stage, push or delegate. Questions go back to me.
    ```
+
+   In the brief, each `Surface root:` and `Surface:` line starts its line (an optional `- ` or `* ` bullet, never inside a fence), one path per line: spaces need no quotes, a note may follow only a backticked path. The surface-guard hook reads them (`hooks/surface-guard/README.md`). More surface for a running worker needs a new brief.
 
    Test-first is `tdd`: RED observed, then GREEN, then one test per touched existing behavior. Never name a hidden judge path in the brief.
    Every agent description starts with `[Tn/rk]`. Launch independent units together in one turn. Give each background worker a watchdog; never poll (`method/runtime.md`).
@@ -88,8 +92,8 @@ Done means (CORE.md): the validator ran and its output matched `Expected:` (see 
 
 1. Run `validator` (independent, never the author) and Codex through the `codex-audit` tool, read-only, with the audit packet (`tools/audit-packet`, kept outside the worktree: quoted specs, project policy (`--policy <file>`, default `.kaizen/overrides.md`), validator output, changed files and diff, new files included, no secrets). Name in each brief: the owner's request, the packet path, the baseline commit. Add the risk panel when it applies (`requesting-code-review`, step 2). Without Codex quota, another model that did not write the work. If an auditor is unavailable the task stays `pending validation`: row `blocked`, owner told.
 2. Merge duplicate findings. Send every serious one (it would reopen or block the task) in one batch to `finding-verifier`, with their `where` snippets and the packet path, never the feature document.
-3. Only CONFIRMED reopens the task. REFUTED goes in the Log with its reason. UNPROVEN does not block and goes to the Log as a follow-up.
-4. One correction batch by the worker fixes every CONFIRMED finding (one brief, same surfaces, nothing else). One recheck limited to those findings (`review-validator` fits); an audit that stopped at a failed spec or policy rule also runs its skipped quality lenses there, or on the same packet when its stopping finding is REFUTED or UNPROVEN. A second correction runs only when the same finding still fails; a new finding never earns one. Still open after that: the task stays `partial` with the finding named; ask the owner only for a real decision.
+3. Only CONFIRMED reopens the task. REFUTED goes in the Log with its reason. UNPROVEN does not block and goes to the Log as a follow-up. A REFUTED or UNPROVEN finding that stopped a staged audit still sends that audit to its skipped quality lenses (step 4).
+4. One correction batch by the worker fixes every CONFIRMED finding (one brief, same surfaces, nothing else). One recheck limited to those findings (`review-validator` fits); an audit that stopped at a failed spec or policy rule also runs its skipped quality lenses there, or on the same packet when its stopping finding is REFUTED or UNPROVEN. Those lenses cover the whole diff. A second correction runs only when the same finding still fails; a new finding never earns one. Still open after that: the task stays `partial` with the finding named; ask the owner only for a real decision.
 5. Log `N reported, M unique, K confirmed`, the decisions and why. Record a `close` row at task close. The task-close-check hook records it when the row turns `done` with today's Updated date; record it by hand only for a task closed on an earlier day. Then mark the row `done`.
 
 Every task gets its own two audits, small tasks included. A whole-feature audit is extra, never a replacement.
