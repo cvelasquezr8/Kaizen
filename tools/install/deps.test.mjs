@@ -745,7 +745,8 @@ test('installer fake home outside tmp or equal to the real home stops before any
   assert.equal(other.code, 1);
   assert.match(other.text, /parent folder of the target/);
   const out = `${tmp()}/to-clone`;
-  fs.symlinkSync(path.dirname(fileURLToPath(import.meta.url)), out, 'junction');
+  // The drive root is outside the temp folder wherever the clone lives (a clone can sit inside the temp folder).
+  fs.symlinkSync(root, out, 'junction');
   try {
     const viaLink = withFake(fakeFile(w, { home: out }), () => install(['--plan', '--target', `${out}/profile`]));
     assert.equal(viaLink.code, 1, viaLink.text);
