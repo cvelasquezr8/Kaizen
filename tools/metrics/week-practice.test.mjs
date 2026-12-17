@@ -190,11 +190,20 @@ test('a close exactly at from counts, one exactly at to, one just before from an
   assert.deepEqual([ruleOf(P, 'validator').practiced, ruleOf(P, 'validator').skipped, ruleOf(P, 'validator').tasks], [1, 0, []]);
 });
 
+test('boundary: practice text follows the tier', async (t) => {
+  const r = await build(world(t));
+  const text = practiceOf(r).rules.find((x) => x.check === 'reports').rule;
+  assert.equal(text, 'validator report per task, plus a Codex report for medium and high');
+  assert.equal(practiceOf(r).rules.find((x) => x.check === 'ledger').rule, 'ledger rows per task: task with estimate, tdd, audit, close, plus codex for medium and high');
+  assert.doesNotMatch(renderOf(r), /two audit reports/);
+  assert.match(renderOf(r), /validator report per task, plus a Codex report for medium and high/);
+});
+
 test('the four task rules come in order with their text and the practiced and skipped counts of the checked closes', async (t) => {
   const P = practiceOf(await build(world(t)));
   assert.equal(P.closes, 10);
   assert.deepEqual(P.rules.map((x) => x.check), ['validator', 'reports', 'gate', 'ledger']);
-  assert.deepEqual(P.rules.map((x) => x.rule), ['every done task names its validator command', 'two audit reports per task', 'each audit report ends with a passing kaizen-gate on the delivered candidate', 'ledger rows per task: task with estimate, tdd, audit, codex, close']);
+  assert.deepEqual(P.rules.map((x) => x.rule), ['every done task names its validator command', 'validator report per task, plus a Codex report for medium and high', 'each audit report ends with a passing kaizen-gate on the delivered candidate', 'ledger rows per task: task with estimate, tdd, audit, close, plus codex for medium and high']);
   assert.deepEqual(P.rules.map((x) => [x.practiced, x.skipped]), [[7, 1], [7, 1], [7, 1], [6, 2]]);
   assert.deepEqual(P.rules.map((x) => sorted(x.tasks)), [['001 A2'], ['001 A3'], ['001 A4'], ['001 A5', '002 B2']]);
 });
@@ -453,7 +462,7 @@ test('the section states the estimates, memory and tools lines and the marker ta
 test('the rule table shows rule, check, practiced, skipped and the skipped tasks', async (t) => {
   const s = sectionOf(renderOf(await build(world(t))));
   assert.equal(sectionLine(s, '| every done task'), '| every done task names its validator command | validator | 7 | 1 | 001 A2 |');
-  const ledger = /^\| ledger rows per task: task with estimate, tdd, audit, codex, close \| ledger \| 6 \| 2 \| (.*) \|$/m.exec(s);
+  const ledger = /^\| ledger rows per task: task with estimate, tdd, audit, close, plus codex for medium and high \| ledger \| 6 \| 2 \| (.*) \|$/m.exec(s);
   assert.ok(ledger, 'no ledger rule row');
   assert.ok(ledger[1].includes('001 A5') && ledger[1].includes('002 B2'));
 });

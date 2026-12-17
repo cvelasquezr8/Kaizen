@@ -97,14 +97,20 @@ export const calibrationRows = (rows) => rows.filter((r) => !r.backfilled);
 
 export { errorPct };
 
-// Sums the `est <n> min` minutes of the live plan rows into the task row of the item ledger. Any refusal leaves the ledger alone.
-export function recordPlanEstimate(file, itemDir, task, type) {
+// Sums the `est <n> min` minutes of the live plan rows into the task row of the item ledger; with `row` only the minutes of
+// that row (its name is the first word of the Task cell). `base` and `risk` are stored as given. Any refusal leaves the ledger alone.
+export function recordPlanEstimate(file, itemDir, task, type, { row, base, risk } = {}) {
   const refuse = (m) => Object.assign(new Error(m), { code: 'REFUSED' });
-  const rows = estimateRows(fs.readFileSync(file, 'utf8'));
+  let rows = estimateRows(fs.readFileSync(file, 'utf8'));
+  if (row !== undefined) {
+    rows = rows.filter((r) => r.name.split(/\s+/)[0] === row);
+    if (!rows.length) throw refuse(`${row}: no such live row in the plan`);
+    if (rows.length > 1) throw refuse(`${row}: more than one live row (lines ${rows.map((r) => r.line).join(', ')})`);
+  }
   const bad = rows.filter((r) => r.minutes === null);
   if (bad.length) throw refuse(`${bad.map((r) => `${r.name} (line ${r.line})`).join(', ')}: no est <n> min`);
   if (!rows.length) throw refuse('no live Tasks or Final review rows in the plan');
   const sum = rows.reduce((a, r) => a + r.minutes, 0);
-  record(itemDir, 'task', { task, type, estimate: { activeMs: null, wallMs: sum * 60000, tokens: null, costUsd: null } });
-  return `recorded task ${task}: ${type}, estimate ${sum} min wall (${rows.length} rows)`;
+  record(itemDir, 'task', { task, type, estimate: { activeMs: null, wallMs: sum * 60000, tokens: null, costUsd: null }, ...(base === undefined ? {} : { base }), ...(risk === undefined ? {} : { risk }) });
+  return `recorded task ${task}: ${type}, estimate ${sum} min wall (${row === undefined ? `${rows.length} rows` : `row ${row}`})`;
 }

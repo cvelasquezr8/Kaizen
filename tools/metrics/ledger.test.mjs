@@ -1017,3 +1017,58 @@ test('instructions: recordInItem close dedup holds with the field', async (t) =>
   assert.equal(await recordInItem(item, 'close', { task: 'T1' }, 'task'), null);
   assert.equal(lines(item).filter((r) => r.kind === 'close').length, 1);
 });
+
+const SHA = 'a'.repeat(40);
+// A refused row leaves the ledger byte-identical, through the library and through the CLI.
+function refusedUnchanged(t, kind, fields, pairs) {
+  const item = scratch(t);
+  record(item, 'task', { task: 'T0', type: 'tool' });
+  const before = fs.readFileSync(ledgerFile(item));
+  refused(() => record(item, kind, fields));
+  // Refused for the value, not because the field is unknown.
+  assert.throws(() => record(item, kind, fields), (e) => !/unknown field/.test(e.message));
+  const cli = run(item, kind, ...pairs);
+  assert.equal(cli.status, 2);
+  assert.doesNotMatch(cli.stderr, /unknown field/);
+  assert.deepEqual(fs.readFileSync(ledgerFile(item)), before);
+}
+
+test('negative: tier=critical refused, ledger unchanged', (t) => {
+  refusedUnchanged(t, 'close', { task: 'T1', tier: 'critical' }, ['task=T1', 'tier=critical']);
+  refusedUnchanged(t, 'close', { task: 'T1', tier: 'HIGH' }, ['task=T1', 'tier=HIGH']);
+  refusedUnchanged(t, 'close', { task: 'T1', tier: '' }, ['task=T1', 'tier=']);
+});
+
+test('negative: risk=low refused, ledger unchanged', (t) => {
+  refusedUnchanged(t, 'task', { task: 'T1', type: 'tool', risk: 'low' }, ['task=T1', 'type=tool', 'risk=low']);
+  refusedUnchanged(t, 'task', { task: 'T1', type: 'tool', risk: 'medium' }, ['task=T1', 'type=tool', 'risk=medium']);
+});
+
+test('negative: short base refused, ledger unchanged', (t) => {
+  refusedUnchanged(t, 'task', { task: 'T1', type: 'tool', base: 'abc1234' }, ['task=T1', 'type=tool', 'base=abc1234']);
+  refusedUnchanged(t, 'task', { task: 'T1', type: 'tool', base: SHA + 'a' }, ['task=T1', 'type=tool', 'base=' + SHA + 'a']);
+  refusedUnchanged(t, 'task', { task: 'T1', type: 'tool', base: 'g'.repeat(40) }, ['task=T1', 'type=tool', 'base=' + 'g'.repeat(40)]);
+});
+
+test('boundary: reader accepts a close with tier', (t) => {
+  const item = scratch(t);
+  record(item, 'task', { task: 'T1', type: 'tool', base: SHA, risk: 'high' });
+  for (const [i, tier] of ['low', 'medium', 'high'].entries()) record(item, 'close', { task: 'T' + (i + 1), tier });
+  const { rows, errors } = readLedger(item);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(rows.filter((r) => r.kind === 'task').map((r) => [r.base, r.risk]), [[SHA, 'high']]);
+  assert.deepEqual(rows.filter((r) => r.kind === 'close').map((r) => r.tier), ['low', 'medium', 'high']);
+  // A ledger written before these fields still reads: no tier, no base, no risk.
+  const old = scratch(t);
+  record(old, 'task', { task: 'T1', type: 'tool' });
+  record(old, 'close', { task: 'T1' });
+  assert.deepEqual(readLedger(old).errors, []);
+  assert.equal(Object.hasOwn(readLedger(old).rows[1], 'tier'), false);
+  // A hand-written bad value is an error line, not a row.
+  const bad = scratch(t);
+  fs.mkdirSync(path.dirname(ledgerFile(bad)), { recursive: true });
+  fs.writeFileSync(ledgerFile(bad), [{ kind: 'close', time: '2026-12-10T10:00:00Z', task: 'T1', tier: 'critical' }, { kind: 'task', time: '2026-12-10T10:00:00Z', task: 'T1', type: 'tool', risk: 'low' }, { kind: 'task', time: '2026-12-10T10:00:00Z', task: 'T2', type: 'tool', base: 'abc' }].map((r) => JSON.stringify(r) + '\n').join(''));
+  const r = readLedger(bad);
+  assert.equal(r.rows.length, 0);
+  assert.deepEqual(r.errors.map((e) => e.line), [1, 2, 3]);
+});

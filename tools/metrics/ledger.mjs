@@ -51,6 +51,16 @@ const estimate = (k, v) => {
   if (o.tokens !== null && !Number.isSafeInteger(o.tokens)) throw refuse(`bad number: ${k}.tokens must be an integer >= 0`);
   return o;
 };
+// Review depth facts: the baseline commit and risk flag recorded at plan approval, and the tier a task closed under.
+const baseSha = matching(/^[0-9a-f]{40}$/, 'base');
+const risk = (k, v) => {
+  if (v !== 'normal' && v !== 'high') throw refuse(`bad value: ${k} must be normal or high`);
+  return v;
+};
+const tier = (k, v) => {
+  if (v !== 'low' && v !== 'medium' && v !== 'high') throw refuse(`bad value: ${k} must be low, medium or high`);
+  return v;
+};
 const task = matching(/^[A-Za-z0-9][A-Za-z0-9._-]*$/, 'task');
 const agent = matching(/^[A-Za-z0-9_-]+$/, 'agent');
 const count = int(0);
@@ -108,8 +118,8 @@ const CLOCK_SKEW_MS = 60000;
 const SCHEMA = {
   session: [{ id: text }, { note: text, backfilled }],
   tag: [{ agent, task, round }, { backfilled }],
-  task: [{ task, type: taskType }, { estimate, backfilled }],
-  close: [{ task }, { backfilled }],
+  task: [{ task, type: taskType }, { estimate, backfilled, base: baseSha, risk }],
+  close: [{ task }, { backfilled, tier }],
   audit: [{ task, round, auditor: text, reported: count, unique: count, confirmed: count, refuted: count, unproven: count }, { found_confirmed: count }],
   codex: [{ task, round, log: text }, {}],
   tdd: [{ task, red: yesNo, green: yesNo, tests_added: count }, {}],

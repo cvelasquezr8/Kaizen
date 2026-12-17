@@ -10,7 +10,7 @@ const FROM = '2026-12-07T20:00:00Z';
 const TO = '2026-12-14T20:00:00Z';
 const MID = '2026-12-10T12:00:00Z';
 const NOW = new Date('2026-12-16T12:00:00-05:00');
-const HEADINGS = ['# Weekly factory report', '## Totals', '## Where the cost went', '## By item', '## By session', '## By role', '## By model', '## By account', '## Codex', '## Quality', '## Estimate vs actual', '## Normalized', '## Practice', '## Owner interactions', '## Delta vs previous week', '## Notes', '## Sources'];
+const HEADINGS = ['# Weekly factory report', '## Totals', '## Where the cost went', '## By item', '## By session', '## By role', '## By model', '## By account', '## Codex', '## Quality', '## Estimate vs actual', '## By tier', '## Normalized', '## Practice', '## Owner interactions', '## Delta vs previous week', '## Notes', '## Sources'];
 
 function scratch(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-week-'));
@@ -213,4 +213,78 @@ test('S10.l a write error prints a message and exits 1', async (t) => {
   assert.equal(r.code, 1);
   assert.notEqual(r.err, '');
   assert.ok(!r.out.includes('.json'));
+});
+
+// By tier: ledger-only weeks (the transcript homes are empty).
+const MINUTE = 60000;
+const day = (hhmm, d = '2026-12-10') => `${d}T${hhmm}:00Z`;
+const tagRow = (task, time) => ({ kind: 'tag', time, agent: `a-${task}`, task, round: 1 });
+const closeAt = (task, time, extra = {}) => ({ kind: 'close', time, task, ...extra });
+const auditRow = (task, time, auditor = 'validator') => ({ kind: 'audit', time, task, round: 1, auditor, reported: 1, unique: 1, confirmed: 0, refuted: 0, unproven: 0 });
+async function tierWeek(t, items) {
+  const root = scratch(t);
+  for (const [name, rows] of Object.entries(items)) {
+    fs.mkdirSync(path.join(root, name, 'metrics'), { recursive: true });
+    fs.writeFileSync(path.join(root, name, 'metrics', 'ledger.jsonl'), rows.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  }
+  return buildWeek({ from: FROM, to: TO, root, claudeHome: scratch(t), codexHomes: [scratch(t)] });
+}
+const mdOf = (r) => renderWeek({ ...r, notes: null, sources: { ...r.sources, command: null } });
+const tierRows = [
+  tagRow('L1', day('10:00')), auditRow('L1', day('10:40')), closeAt('L1', day('11:00'), { tier: 'low' }),
+  tagRow('L2', day('10:00')), auditRow('L2', day('10:10')), auditRow('L2', day('10:20'), 'finding-verifier'), closeAt('L2', day('10:30'), { tier: 'low' }),
+  tagRow('M1', day('09:00')), auditRow('M1', day('10:00')), auditRow('M1', day('10:30')), closeAt('M1', day('11:00'), { tier: 'medium' }),
+  tagRow('H1', day('09:00')), auditRow('H1', day('10:00')), closeAt('H1', day('12:00'), { tier: 'high' }),
+  tagRow('U1', day('12:00')), auditRow('U1', day('12:30')), closeAt('U1', day('13:00')),
+  tagRow('U2', day('12:00')), closeAt('U2', day('14:00')),
+  tagRow('U3', day('12:00')), closeAt('U3', day('12:15')),
+  // Not counted: a backfilled close, a close before the window.
+  tagRow('B1', day('09:00')), auditRow('B1', day('09:10')), closeAt('B1', day('09:30'), { tier: 'low', backfilled: 'yes' }),
+  tagRow('O1', day('08:00', '2026-12-01')), closeAt('O1', day('09:00', '2026-12-01'), { tier: 'high' }),
+];
+
+test('boundary: byTier counts and medians', async (t) => {
+  const r = await tierWeek(t, { '001 - Alpha': tierRows });
+  assert.deepEqual(r.byTier, {
+    low: { closes: 2, auditRows: 3, medianWallMs: 30 * MINUTE },
+    medium: { closes: 1, auditRows: 2, medianWallMs: 120 * MINUTE },
+    high: { closes: 1, auditRows: 1, medianWallMs: 180 * MINUTE },
+    unknown: { closes: 3, auditRows: 1, medianWallMs: 60 * MINUTE },
+  });
+  const md = mdOf(r);
+  assert.match(md, /^\| Tier \| Closes \| Audit rows \| Median wall \|$/m);
+  assert.match(md, /^\| low \| 2 \| 3 \| 30 min \|$/m);
+  assert.match(md, /^\| high \| 1 \| 1 \| 180 min \|$/m);
+  assert.ok(md.indexOf('## Estimate vs actual') < md.indexOf('## By tier') && md.indexOf('## By tier') < md.indexOf('## Normalized'));
+});
+
+test('boundary: close without tier counts as unknown', async (t) => {
+  const r = await tierWeek(t, { '001 - Alpha': [tagRow('U1', day('12:00')), closeAt('U1', day('13:00'))], '002 - Beta': [tagRow('U1', day('12:00')), closeAt('U1', day('12:30'))] });
+  assert.deepEqual(r.byTier.unknown, { closes: 2, auditRows: 0, medianWallMs: 30 * MINUTE });
+  assert.equal(r.byTier.low.closes + r.byTier.medium.closes + r.byTier.high.closes, 0);
+  assert.match(mdOf(r), /^\| unknown \| 2 \| 0 \| 30 min \|$/m);
+  assert.doesNotMatch(mdOf(r), /^\| low \|/m);
+});
+
+test('boundary: backfilled close not counted', async (t) => {
+  const r = await tierWeek(t, { '001 - Alpha': [tagRow('B1', day('09:00')), auditRow('B1', day('09:10')), closeAt('B1', day('09:30'), { tier: 'low', backfilled: 'yes' })] });
+  assert.deepEqual(Object.values(r.byTier).map((x) => x.closes), [0, 0, 0, 0]);
+  assert.match(mdOf(r), /^## By tier\r?\n\r?\nNo closed tasks\.$/m);
+});
+
+test('boundary: no closes prints No closed tasks.', async (t) => {
+  const r = await tierWeek(t, { '001 - Alpha': [tagRow('O1', day('08:00', '2026-12-01')), closeAt('O1', day('09:00', '2026-12-01'), { tier: 'high' })] });
+  assert.deepEqual(r.byTier, { low: { closes: 0, auditRows: 0, medianWallMs: null }, medium: { closes: 0, auditRows: 0, medianWallMs: null }, high: { closes: 0, auditRows: 0, medianWallMs: null }, unknown: { closes: 0, auditRows: 0, medianWallMs: null } });
+  assert.match(mdOf(r), /^## By tier\r?\n\r?\nNo closed tasks\.$/m);
+  // A close with no wall time keeps its count and shows n/a.
+  const n = await tierWeek(t, { '001 - Alpha': [closeAt('N1', day('09:00'), { tier: 'low' })] });
+  assert.equal(n.byTier.low.closes, 1);
+  assert.equal(n.byTier.low.medianWallMs, null);
+  assert.match(mdOf(n), /^\| low \| 1 \| 0 \| n\/a \|$/m);
+});
+
+test('boundary: older report renders not computed', async (t) => {
+  const r = await tierWeek(t, { '001 - Alpha': tierRows });
+  delete r.byTier;
+  assert.match(mdOf(r), /^## By tier\r?\n\r?\nnot computed \(report made before the By tier section\)$/m);
 });

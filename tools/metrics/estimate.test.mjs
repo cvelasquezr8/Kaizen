@@ -298,8 +298,8 @@ const minutesPlan = ({ t2 = 'est 45 min', a1 = 'est 15 min' } = {}) => [
   '# Plan', '', '## Tasks', '| Task | State | Validator | Expected | Detail | Updated |', '| --- | --- | --- | --- | --- | --- |',
   '| T1 Header | pending | `a` | `0 failed` | depends on none; est 30 min | 2026-12-16 |',
   `| T2 Docs | pending | \`b\` | \`0 failed\` | depends on T1; ${t2} | 2026-12-16 |`,
-  '| T3 Old | dropped | `c` | `0 failed` | dropped: not needed | 2026-12-16 |', '',
-  '```', '| T9 Example | pending | `d` | `0 failed` | no token here | 2026-12-16 |', '```', '',
+  '| T3 Old | dropped | `c` | `0 failed` | dropped: not needed; est 20 min | 2026-12-16 |', '',
+  '```', '| T9 Example | pending | `d` | `0 failed` | fenced example; est 20 min | 2026-12-16 |', '```', '',
   '## Final review', '| Task | State | Validator | Expected | Detail | Updated |', '| --- | --- | --- | --- | --- | --- |',
   `| A1 Tests | pending | \`e\` | \`0 failed\` | depends on T2; ${a1} | 2026-12-16 |`,
   '| A2 Old | dropped | `f` | `0 failed` | dropped | 2026-12-16 |', '', '## Log', '- L1 fixture', '',
@@ -349,6 +349,76 @@ test('estimate --record refuses an unknown type and a second task row, and a pla
 test('estimate --record is a usage error without --task or --type, and --task alone is one too', (t) => {
   const c = recordCli(t, minutesPlan());
   for (const args of [['--record', c.item, '--type', 'tool'], ['--record', c.item, '--task', 'P1'], ['--record'], ['--task', 'P1', '--type', 'tool']]) {
+    const r = c.run(...args);
+    assert.equal(r.status, 1, JSON.stringify(args));
+    assert.match(r.stderr, /usage:/);
+  }
+  assert.deepEqual(c.rows(), []);
+});
+
+const SHA = 'b'.repeat(40);
+
+test('boundary: estimate row records only its minutes', (t) => {
+  const c = recordCli(t, minutesPlan());
+  const r = c.run(...c.args, '--row', 'T2');
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout.trim(), 'recorded task P1: tool, estimate 45 min wall (row T2)');
+  assert.deepEqual(c.rows().map(({ time, ...x }) => x), [{ kind: 'task', task: 'P1', type: 'tool', estimate: { activeMs: null, wallMs: 2700000, tokens: null, costUsd: null } }]);
+  // A Final review row is a row too; the whole-plan sum stays the default without --row.
+  const f = recordCli(t, minutesPlan());
+  assert.equal(f.run(...f.args, '--row', 'A1').status, 0);
+  assert.equal(f.rows()[0].estimate.wallMs, 900000);
+});
+
+test('boundary: estimate records base and risk', (t) => {
+  const c = recordCli(t, minutesPlan());
+  const r = c.run(...c.args, '--row', 'T1', '--base', SHA, '--risk', 'high');
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(c.rows().map(({ time, ...x }) => x), [{ kind: 'task', task: 'P1', type: 'tool', estimate: { activeMs: null, wallMs: 1800000, tokens: null, costUsd: null }, base: SHA, risk: 'high' }]);
+  // Without --row the whole-plan sum is recorded together with the flags.
+  const w = recordCli(t, minutesPlan());
+  assert.equal(w.run(...w.args, '--base', SHA, '--risk', 'normal').status, 0);
+  assert.deepEqual(w.rows().map(({ time, ...x }) => [x.estimate.wallMs, x.base, x.risk]), [[5400000, SHA, 'normal']]);
+});
+
+test('negative: duplicate row id refused', (t) => {
+  const plan = minutesPlan().replace('| T2 Docs', '| T2 Again | pending | `z` | `0 failed` | est 10 min | 2026-12-16 |\n| T2 Docs');
+  const c = recordCli(t, plan);
+  const r = c.run(...c.args, '--row', 'T2');
+  assert.equal(r.status, 2, r.stderr);
+  assert.match(r.stderr, /T2/);
+  assert.equal(r.stdout, '');
+  assert.deepEqual(c.rows(), []);
+});
+
+test('negative: repeated risk option refused', (t) => {
+  const c = recordCli(t, minutesPlan());
+  const other = scratch(t);
+  for (const args of [['--risk', 'normal', '--risk', 'high'], ['--row', 'T1', '--row', 'T2'], ['--base', SHA, '--base', SHA], ['--root', other, '--root', other], ['--claude-home', other, '--claude-home', other], ['--header', '--header'], ['--json', '--json'], ['--record', c.item], ['--task', 'P2'], ['--type', 'tool']]) {
+    const r = c.run(...c.args, ...args);
+    assert.equal(r.status, 2, JSON.stringify(args));
+    assert.match(r.stderr, /repeated option/);
+    assert.equal(r.stdout, '');
+  }
+  assert.deepEqual(c.rows(), []);
+});
+
+test('negative: unknown row refused', (t) => {
+  const c = recordCli(t, minutesPlan());
+  // T9 is only in a fenced example, T3 is dropped, and a row name is its first word.
+  for (const row of ['T9', 'T3', 'T', 'Docs']) {
+    const r = c.run(...c.args, '--row', row);
+    assert.equal(r.status, 2, row);
+    assert.match(r.stderr, new RegExp(`^${row}: no such live row in the plan`));
+    assert.equal(r.stdout, '');
+  }
+  assert.deepEqual(c.rows(), []);
+  // Bad flags are refused too and leave the ledger alone; a flag without --record is a usage error.
+  for (const extra of [['--base', 'abc1234'], ['--risk', 'low'], ['--risk', 'critical']]) {
+    assert.equal(c.run(...c.args, ...extra).status, 2, JSON.stringify(extra));
+  }
+  assert.deepEqual(c.rows(), []);
+  for (const args of [['--row', 'T1'], ['--base', SHA], ['--risk', 'high'], [...c.args, '--row'], [...c.args, '--risk']]) {
     const r = c.run(...args);
     assert.equal(r.status, 1, JSON.stringify(args));
     assert.match(r.stderr, /usage:/);

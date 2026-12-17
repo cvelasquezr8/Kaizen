@@ -313,6 +313,25 @@ function estimates(ledgers, from, to) {
   return { tasks, byType };
 }
 
+const TIERS = ['low', 'medium', 'high', 'unknown'];
+
+// Closes in [from, to) by the tier they closed under (a close without one is `unknown`): how many, the audit rows of those
+// tasks, and the median wall time (actualWallMs, so a close without a computable wall time adds no value). A backfilled close
+// says nothing about the week and is left out.
+function byTier(ledgers, from, to) {
+  const out = Object.fromEntries(TIERS.map((k) => [k, { closes: 0, auditRows: 0, walls: [] }]));
+  for (const l of ledgers) {
+    for (const c of l.rows.filter((r) => r.kind === 'close' && !r.backfilled && Date.parse(r.time) >= from && Date.parse(r.time) < to)) {
+      const g = out[c.tier ?? 'unknown'];
+      g.closes++;
+      g.auditRows += l.rows.filter((r) => r.kind === 'audit' && r.task === c.task).length;
+      const wall = actualWallMs(l.rows, c);
+      if (wall !== null) g.walls.push(wall);
+    }
+  }
+  return Object.fromEntries(TIERS.map((k) => [k, { closes: out[k].closes, auditRows: out[k].auditRows, medianWallMs: percentile(out[k].walls, 0.5) }]));
+}
+
 const divide = (n, d) => (n === null || !d ? null : n / d);
 // Of one scope: its token group (with cost), owner counts, Codex tokens and quality.
 function normalize(g, owner, codex, q) {
@@ -398,6 +417,7 @@ function summarize(d, from, to) {
     codex,
     quality: q,
     estimates: estimates(d.ledgers, from, to),
+    byTier: byTier(d.ledgers, from, to),
     normalized: normalize(totals, owner, codex.totals, q),
     byRole: rollup(rs, (r) => r.role),
     byModel: rollup(rs, (r) => r.model),
@@ -407,9 +427,9 @@ function summarize(d, from, to) {
 
 const RULES = [
   ['validator', 'every done task names its validator command'],
-  ['reports', 'two audit reports per task'],
+  ['reports', 'validator report per task, plus a Codex report for medium and high'],
   ['gate', 'each audit report ends with a passing kaizen-gate on the delivered candidate'],
-  ['ledger', 'ledger rows per task: task with estimate, tdd, audit, codex, close'],
+  ['ledger', 'ledger rows per task: task with estimate, tdd, audit, close, plus codex for medium and high'],
 ];
 const ITEM_CHECKS = ['board', 'ledger', 'readme', 'audit-table', 'lessons'];
 const MARKERS = [
@@ -688,6 +708,9 @@ export function renderWeek(j) {
         t.actualWallMs === null ? 'n/a' : minutes(t.actualWallMs), t.errorPct === null ? 'n/a' : `${t.errorPct}%`])),
       j.estimates.byType.length ? table(['Type', 'Median absolute error', 'Tasks'], j.estimates.byType.map((x) => [x.type, `${x.medianAbsErrorPct}%`, x.tasks])) : 'No calibration data.',
     ].join('\n\n')],
+    // A saved report from before this section has no byTier key.
+    ['By tier', j.byTier === undefined ? 'not computed (report made before the By tier section)' : TIERS.every((k) => j.byTier[k].closes === 0) ? 'No closed tasks.'
+      : table(['Tier', 'Closes', 'Audit rows', 'Median wall'], TIERS.filter((k) => j.byTier[k].closes > 0).map((k) => [k, j.byTier[k].closes, j.byTier[k].auditRows, j.byTier[k].medianWallMs === null ? 'n/a' : minutes(j.byTier[k].medianWallMs)]))],
     ['Normalized', bullets(Object.entries(NORMALIZED).map(([k, f]) => [words(k), f(j.normalized[k])]))],
     ['Practice', practiceSection(j.practice)],
     ['Owner interactions', bullets([['owner messages', j.owner.ownerMessages], ['interrupts', j.owner.interrupts], ['questions asked', j.owner.questionsAsked], ['avoidable', 'unknown (not marked)'], ['supervision time', 'unknown']])],
