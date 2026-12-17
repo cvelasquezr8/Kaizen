@@ -4,8 +4,9 @@
 //   node checks/liveness-scan.mjs [--projects <dir>] [--since YYYY-MM-DD] [--json] | --self-test
 //
 // Event: { session, time, type, name, id, outcome, background } with type one of
-//   tool_use      every invocation; outcome executed | denied | rejected | unknown (no result yet). A denied or
-//                 rejected call still triggered the PreToolUse guards, so it stays a trigger.
+//   tool_use      every invocation; outcome executed | denied | rejected | invalid | unknown (no result yet). A denied or
+//                 rejected call still triggered the PreToolUse guards, so it stays a trigger; an invalid call
+//                 (tool_use_error: refused by the harness's own input validation) never reached them, so it is not.
 //   agent_launch  an executed Agent call; background is true only when its result has status async_launched.
 //   hook_failure  an error result with the harness prefix; name is the hook number, outcome failed | timed out.
 //   skill, agent, run   executed only: Skill call or /<name>, subagent_type, node running a tools/ or checks/ script.
@@ -79,6 +80,7 @@ function runNames(cmd) {
 const text = (c) => (typeof c === 'string' ? c : Array.isArray(c) ? c.map((x) => x.text || '').join(' ') : '');
 const DENIED = /^\s*(\w+:\w*\s+hook (error|blocking error)|Permission to use)/;
 const REJECTED = /doesn't want to proceed|was rejected/;
+const INVALID = /^\s*<tool_use_error>/; // the harness refused the call while validating it, before any PreToolUse hook ran
 const HOOK_FAIL = /^\s*\w+(?::\w+)?\s+hook (?:error|blocking error):\s*\[command hook (\d+)\]:\s*(failed|timed out)/;
 
 async function* readLines(file) {
@@ -166,7 +168,7 @@ export async function scan({ projectsDir = path.join(os.homedir(), '.claude', 'p
           if (!p) continue;
           pending.delete(c.tool_use_id);
           const t = text(c.content);
-          const outcome = !c.is_error ? 'executed' : DENIED.test(t) ? 'denied' : REJECTED.test(t) ? 'rejected' : 'executed';
+          const outcome = !c.is_error ? 'executed' : DENIED.test(t) ? 'denied' : REJECTED.test(t) ? 'rejected' : INVALID.test(t) ? 'invalid' : 'executed';
           const hm = c.is_error && HOOK_FAIL.exec(t);
           if (hm) ev('hook_failure', hm[1], c.tool_use_id, hm[2], false, time);
           p(outcome, o.toolUseResult?.status === 'async_launched');

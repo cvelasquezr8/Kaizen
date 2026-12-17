@@ -203,7 +203,7 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
         matcher = p.matcher;
       }
       const re = !matcher || matcher === '*' ? null : new RegExp(`^(?:${matcher})$`);
-      return events().filter((e) => e.type === 'tool_use' && (!re || re.test(e.name))); // denied and rejected calls still triggered the guards
+      return events().filter((e) => e.type === 'tool_use' && e.outcome !== 'invalid' && (!re || re.test(e.name))); // denied and rejected calls still triggered the guards; an invalid one was refused before any hook ran
     }
     throw new Error(`unsupported trigger kind "${spec.trigger}"`);
   };
@@ -227,6 +227,9 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
     return t;
   };
 
+  // A no-verdict is only a missed look: it is settled when the same named agent has a clean or contaminated line appended
+  // after it (file order, not timestamp: the log is append-only and clocks can tie).
+  const superseded = (rows, i) => typeof rows[i].agent === 'string' && rows[i].agent !== '' && rows.slice(i + 1).some((x) => x.agent === rows[i].agent && (x.verdict === 'clean' || x.verdict === 'contaminated'));
   // R3 sources: guard-budget rows, hook failed or timed out results mapped by hook number, could-not-check verdicts.
   const failures = (id, spec) => {
     const [type, name] = split(id);
@@ -237,7 +240,7 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
       if (e.name === String(p.n)) out.push({ _t: e._t, text: `"[command hook ${e.name}]: ${e.outcome}"` });
       else if (+e.name > pre.length) throw new Error(`hook failure "[command hook ${e.name}]" is beyond the ${pre.length} PreToolUse hooks of settings.json`);
     }
-    if (spec.evidence === 'tripwire') for (const r of tripwire()) if (r.verdict === 'could-not-check' || r.verdict === 'no-verdict') out.push({ _t: r._t, text: `"${r.verdict}: ${r.reason}"` });
+    if (spec.evidence === 'tripwire') tripwire().forEach((r, i, rows) => { if (r.verdict === 'could-not-check' || (r.verdict === 'no-verdict' && !superseded(rows, i))) out.push({ _t: r._t, text: `"${r.verdict}: ${r.reason}"` }); });
     return out;
   };
 

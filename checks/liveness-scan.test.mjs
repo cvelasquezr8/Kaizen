@@ -45,6 +45,16 @@ test('a hook-denied Bash call is still a tool_use event with outcome denied, and
   assert.deepEqual(r.events.map((e) => [e.type, e.id, e.outcome]), [['tool_use', 't1', 'denied']]);
 });
 
+test('a call the harness refused to run (tool_use_error) has outcome invalid: it never reached the guards', async () => {
+  const r = await run([bash('t1', 'ls', 1), result('t1', '<tool_use_error>Not run: $null follows a pair of backslashes</tool_use_error>', 2, { error: true })]);
+  assert.deepEqual(r.events.map((e) => [e.type, e.outcome]), [['tool_use', 'invalid']]);
+});
+
+test('a refused Skill call yields only a tool_use event with outcome invalid', async () => {
+  const r = await run([use('t1', 'Skill', { skill: 'discovery' }, 1), result('t1', '<tool_use_error>Unknown skill: discovery</tool_use_error>', 2, { error: true })]);
+  assert.deepEqual(r.events.map((e) => [e.type, e.name, e.outcome]), [['tool_use', 'Skill', 'invalid']]);
+});
+
 test('a rejected call is a tool_use event with outcome rejected', async () => {
   const r = await run([bash('t1', 'ls', 1), result('t1', "The user doesn't want to proceed with this tool use. The tool use was rejected", 2, { error: true })]);
   assert.deepEqual(r.events.map((e) => [e.type, e.outcome]), [['tool_use', 'rejected']]);

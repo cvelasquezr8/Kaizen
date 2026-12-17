@@ -225,6 +225,14 @@ test('a hook-denied Bash call with no run line is DORMANT for the guards whose m
   assert.equal(state(r, 'hook:g2'), 'OK');
 });
 
+test('a call the harness refused before any hook ran (tool_use_error) is no trigger for the guards', async () => {
+  const r = await run(world({
+    logs: { runs: [run1('g1', 'old', hours(5)), run1('g2', 'old2', hours(5))] },
+    transcripts: { [S]: [use('t1', 'Bash', { command: 'echo $null' }, hours(2)), res('t1', '<tool_use_error>Not run: bad command</tool_use_error>', hours(2) - 1000, { error: true })] },
+  }));
+  assert.equal(state(r, 'hook:g1'), 'OK');
+});
+
 const WATCHDOG = { 'hook:watchdog-auto-start': { trigger: 'agent_launch:background', evidence: 'runs', maxAgeDays: 7 } };
 const agentCall = (id, ago, background) => [
   use(id, 'Agent', { subagent_type: 'worker' }, ago),
@@ -274,6 +282,70 @@ test('ledger evidence: a close row is LIVE; no items root is UNKNOWN', async () 
   assert.equal(state(live, 'hook:task-close-check'), 'OK');
   const none = await run(world({ comps, triggers }));
   assert.match(lineOf(none, 'hook:task-close-check'), /^UNKNOWN liveness-hook:task-close-check: .*items root/);
+});
+
+test('tripwire evidence: a no-verdict is superseded by a later clean or contaminated line of the same agent, otherwise BROKEN', async () => {
+  const comps = ['hook:judge-tripwire'];
+  const triggers = { 'hook:judge-tripwire': { trigger: 'none', evidence: 'tripwire', maxAgeDays: 7 } };
+  const row = (ago, agent, verdict, reason = 'x') => ({ time: iso(ago), session: S, agent, role: 'worker', verdict, reason });
+  const nv = row(hours(3), 'a1', 'no-verdict', 'the transcript changed while it was checked');
+  for (const later of ['clean', 'contaminated']) {
+    const r = await run(world({ comps, triggers, logs: { tripwire: [nv, row(hours(2), 'a1', later)] } }));
+    assert.equal(state(r, 'hook:judge-tripwire'), 'OK', later);
+  }
+  const otherAgent = await run(world({ comps, triggers, logs: { tripwire: [nv, row(hours(2), 'a2', 'clean')] } }));
+  assert.match(lineOf(otherAgent, 'hook:judge-tripwire'), /^BROKEN .*no-verdict: the transcript changed/);
+  const earlier = await run(world({ comps, triggers, logs: { tripwire: [row(hours(4), 'a1', 'clean'), nv] } }));
+  assert.match(lineOf(earlier, 'hook:judge-tripwire'), /^BROKEN .*no-verdict/);
+  const stillBad = await run(world({ comps, triggers, logs: { tripwire: [nv, row(hours(2), 'a1', 'no-verdict')] } }));
+  assert.match(lineOf(stillBad, 'hook:judge-tripwire'), /^BROKEN .*no-verdict/);
+});
+
+test('tripwire evidence: a no-verdict with no agent id is never superseded', async () => {
+  const comps = ['hook:judge-tripwire'];
+  const triggers = { 'hook:judge-tripwire': { trigger: 'none', evidence: 'tripwire', maxAgeDays: 7 } };
+  for (const agent of [undefined, null, '']) {
+    const row = (ago, verdict) => ({ time: iso(ago), session: S, ...(agent === undefined ? {} : { agent }), role: 'worker', verdict, reason: 'r' });
+    const r = await run(world({ comps, triggers, logs: { tripwire: [row(hours(3), 'no-verdict'), row(hours(2), 'clean')] } }));
+    assert.match(lineOf(r, 'hook:judge-tripwire'), /^BROKEN .*no-verdict/, String(agent));
+  }
+});
+
+test('tripwire evidence: "later" is the line order of the file, not the timestamp', async () => {
+  const comps = ['hook:judge-tripwire'];
+  const triggers = { 'hook:judge-tripwire': { trigger: 'none', evidence: 'tripwire', maxAgeDays: 7 } };
+  const row = (ago, verdict) => ({ time: iso(ago), session: S, agent: 'a1', role: 'worker', verdict, reason: 'r' });
+  const cleanFirst = await run(world({ comps, triggers, logs: { tripwire: [row(hours(2), 'clean'), row(hours(3), 'no-verdict')] } }));
+  assert.match(lineOf(cleanFirst, 'hook:judge-tripwire'), /^BROKEN .*no-verdict/);
+  const sameTime = await run(world({ comps, triggers, logs: { tripwire: [row(hours(2), 'no-verdict'), row(hours(2), 'clean')] } }));
+  assert.equal(state(sameTime, 'hook:judge-tripwire'), 'OK');
+});
+
+test('tripwire evidence: could-not-check followed by a clean line of the same agent stays BROKEN', async () => {
+  const comps = ['hook:judge-tripwire'];
+  const triggers = { 'hook:judge-tripwire': { trigger: 'none', evidence: 'tripwire', maxAgeDays: 7 } };
+  const row = (ago, verdict) => ({ time: iso(ago), session: S, agent: 'a1', role: 'worker', verdict, reason: 'r' });
+  const r = await run(world({ comps, triggers, logs: { tripwire: [row(hours(3), 'could-not-check'), row(hours(2), 'clean')] } }));
+  assert.match(lineOf(r, 'hook:judge-tripwire'), /^BROKEN .*could-not-check/);
+});
+
+test('a hook-denied call whose reason quotes tool_use_error stays a trigger', async () => {
+  const r = await run(world({
+    logs: { runs: [run1('g2', 'old', hours(5))] },
+    transcripts: { [S]: [use('t1', 'Bash', { command: 'rm x' }, hours(2)), res('t1', 'PreToolUse:Bash hook error: [command hook 3]: blocked <tool_use_error> text', hours(2) - 1000, { error: true })] },
+  }));
+  assert.match(lineOf(r, 'hook:g1'), /^DORMANT liveness-hook:g1: trigger t1 /);
+});
+
+test('a refused call does not hide a real missing run of another call', async () => {
+  const r = await run(world({
+    logs: { runs: [run1('g1', 'old', hours(5)), run1('g2', 'old', hours(5))] },
+    transcripts: { [S]: [
+      use('t1', 'Bash', { command: 'echo $null' }, hours(3)), res('t1', '<tool_use_error>Not run: bad</tool_use_error>', hours(3) - 1000, { error: true }),
+      use('t2', 'Bash', { command: 'ls' }, hours(2)), res('t2', 'ok', hours(2) - 1000),
+    ] },
+  }));
+  assert.match(lineOf(r, 'hook:g1'), /^DORMANT liveness-hook:g1: trigger t2 /);
 });
 
 test('tripwire evidence: could-not-check is BROKEN, a clean verdict is LIVE', async () => {
