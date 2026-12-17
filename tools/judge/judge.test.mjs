@@ -122,6 +122,97 @@ test('score is refused when the transcript changed after the clean verdict or ca
   assert.equal(j.run('score', 'feat-x', 'T1', '--run', 'agent-1').code, 2);
 });
 
+// A line the app appends to a subagent transcript while hooks run.
+const hookLine = (type) => JSON.stringify({ parentUuid: 'p1', isSidechain: true, agentId: 'a1', type: 'attachment', attachment: { type, content: 'x', hookEvent: 'SubagentStop' }, timestamp: '2026-01-01T00:00:00.000Z' }) + '\n';
+const shaOf = (data) => crypto.createHash('sha256').update(data).digest('hex');
+const transcriptDigest = (file) => import('./judge.mjs').then((m) => m.transcriptDigest(file));
+const A = '{"type":"assistant","text":"first"}\n';
+const B = '{"type":"assistant","text":"second"}\n';
+
+test('hook lines: with no trailing hook line the digest is the plain sha256 of the file', async (t) => {
+  const j = judge(t);
+  assert.equal(await transcriptDigest(j.write('a.jsonl', A + B)), shaOf(A + B));
+  assert.equal(await transcriptDigest(j.write('empty.jsonl', '')), shaOf(''));
+});
+
+test('hook lines: the trailing run of hook lines is left out of the digest', async (t) => {
+  const j = judge(t);
+  const tr = j.write('a.jsonl', A + hookLine('hook_system_message') + hookLine('hook_success') + hookLine('hook_blocking_error'));
+  assert.equal(await transcriptDigest(tr), shaOf(A));
+});
+
+test('hook lines: a hook line in the middle is kept', async (t) => {
+  const j = judge(t);
+  const full = A + hookLine('hook_success') + B;
+  assert.equal(await transcriptDigest(j.write('a.jsonl', full)), shaOf(full));
+  assert.notEqual(await transcriptDigest(j.write('b.jsonl', full)), shaOf(A + B));
+});
+
+test('hook lines: a trailing non-hook line changes the digest', async (t) => {
+  const j = judge(t);
+  const full = A + hookLine('hook_success') + B;
+  assert.equal(await transcriptDigest(j.write('a.jsonl', full)), shaOf(full));
+  assert.notEqual(await transcriptDigest(j.write('b.jsonl', full)), await transcriptDigest(j.write('c.jsonl', A + hookLine('hook_success'))));
+  // A line that is JSON but not an attachment, or an attachment that is not a hook, is not a hook line.
+  const other = A + JSON.stringify({ type: 'attachment', attachment: { type: 'file', content: 'x' } }) + '\n';
+  assert.equal(await transcriptDigest(j.write('d.jsonl', other)), shaOf(other));
+});
+
+test('hook lines: a trailing unparsable line is kept', async (t) => {
+  const j = judge(t);
+  const full = A + hookLine('hook_success') + '{"type":"attachment","attachment":{"type":"hook_su\n';
+  assert.equal(await transcriptDigest(j.write('a.jsonl', full)), shaOf(full));
+});
+
+test('hook lines: a trailing hook line without its final newline is kept', async (t) => {
+  const j = judge(t);
+  const full = A + hookLine('hook_success') + hookLine('hook_system_message').slice(0, -1);
+  assert.equal(await transcriptDigest(j.write('a.jsonl', full)), shaOf(A + hookLine('hook_success') + hookLine('hook_system_message').slice(0, -1)));
+  assert.notEqual(await transcriptDigest(j.write('b.jsonl', full)), shaOf(A));
+});
+
+test('hook lines: a missing file has no digest', async (t) => {
+  const j = judge(t);
+  assert.equal(await transcriptDigest(path.join(j.dir, 'gone.jsonl')), null);
+});
+
+test('hook lines: CRLF line endings are stripped like LF', async (t) => {
+  const j = judge(t);
+  const crlf = (line) => line.replace(/\n$/, '\r\n');
+  const tr = j.write('a.jsonl', crlf(A) + crlf(hookLine('hook_success')) + crlf(hookLine('hook_system_message')));
+  assert.equal(await transcriptDigest(tr), shaOf(crlf(A)));
+});
+
+test('hook lines: the bytes before the trailing hook lines are hashed exactly', async (t) => {
+  const j = judge(t);
+  const head = Buffer.concat([Buffer.from('{"type":"assistant","text":"cañón ✓ 日本"}\n'), Buffer.from([0xff, 0xfe, 0x0a])]);
+  const tr = j.write('a.jsonl', Buffer.concat([head, Buffer.from(hookLine('hook_success'))]));
+  assert.equal(await transcriptDigest(tr), shaOf(head));
+});
+
+test('hook lines: score accepts a verdict whose digest was taken before trailing hook lines were appended', (t) => {
+  const j = judge(t);
+  const tr = j.write('transcript.jsonl', 'line one\n');
+  j.verdict('agent-1', 'clean', tr);
+  fs.appendFileSync(tr, hookLine('hook_system_message') + hookLine('hook_success'));
+  const r = j.run('score', 'feat-x', 'T1', '--run', 'agent-1', '--transcript', tr);
+  assert.equal(r.code, 0, r.err);
+  assert.match(fs.readFileSync(scoresFile(j, 'feat-x'), 'utf8'), /agent-1/);
+});
+
+test('hook lines: score still refuses after a trailing non-hook line, and a contaminated verdict whose digest matches', (t) => {
+  const j = judge(t);
+  const tr = j.write('transcript.jsonl', 'line one\n');
+  j.verdict('agent-1', 'clean', tr);
+  fs.appendFileSync(tr, hookLine('hook_success') + A);
+  assert.equal(j.run('score', 'feat-x', 'T1', '--run', 'agent-1', '--transcript', tr).code, 1);
+  const tr2 = j.write('transcript2.jsonl', 'line one\n');
+  j.verdict('dirty', 'contaminated', tr2);
+  fs.appendFileSync(tr2, hookLine('hook_success'));
+  assert.equal(j.run('score', 'feat-x', 'T1', '--run', 'dirty', '--transcript', tr2).code, 1);
+  assert.ok(!fs.existsSync(scoresFile(j, 'feat-x')));
+});
+
 test('rotate moves the keys and their markers to a new random root', (t) => {
   const j = judge(t);
   j.run('init');

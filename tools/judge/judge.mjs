@@ -212,6 +212,23 @@ function runTests(rest, opts) {
   if (!lastPass || Number(lastPass[1]) - bare <= 0) throw new Refused(`the hidden tests of ${item}/${task} ran no passing test`);
 }
 
+const isHookLine = (text) => {
+  try { const o = JSON.parse(text); return o?.type === 'attachment' && typeof o.attachment?.type === 'string' && o.attachment.type.startsWith('hook_'); } catch { return false; }
+};
+
+// sha256 of the transcript without its trailing run of app-written hook lines: the app appends them while the stop hooks run, so a full-file hash never settles. Null when unreadable.
+export function transcriptDigest(file) {
+  let buf;
+  try { buf = fs.readFileSync(file); } catch { return null; }
+  let end = buf.length;
+  while (end > 0 && buf[end - 1] === 0x0a) {
+    const start = buf.subarray(0, end - 1).lastIndexOf(0x0a) + 1;
+    if (!isHookLine(buf.toString('utf8', start, end))) break;
+    end = start;
+  }
+  return crypto.createHash('sha256').update(buf.subarray(0, end)).digest('hex');
+}
+
 function score(rest, opts) {
   const [item, task] = rest;
   checkName('item', item);
@@ -223,10 +240,8 @@ function score(rest, opts) {
     throw new Refused(`no usable run verdict for ${opts.run} (${e.code === 'ENOENT' ? 'missing' : 'unreadable'}); not scored`);
   }
   if (run?.verdict !== 'clean') throw new Refused(`run ${opts.run} is not clean (${JSON.stringify(run?.verdict)}); not scored`);
-  let digest;
-  try { digest = crypto.createHash('sha256').update(fs.readFileSync(opts.transcript)).digest('hex'); } catch (e) {
-    throw new Refused(`cannot read the transcript: ${e.message}; not scored`);
-  }
+  const digest = transcriptDigest(opts.transcript);
+  if (digest === null) throw new Refused(`cannot read the transcript ${opts.transcript}; not scored`);
   if (run.digest !== digest) throw new Refused(`run ${opts.run}: the transcript changed after the clean verdict; not scored`);
   const file = path.join(home(), 'scores', `${item}.md`);
   fs.mkdirSync(path.dirname(file), { recursive: true });

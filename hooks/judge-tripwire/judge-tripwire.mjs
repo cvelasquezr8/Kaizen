@@ -2,7 +2,7 @@
 // class: advisory - SubagentStop could block, but this hook never does: a failure here must never break the stop; instead it leaves no run verdict, and the scorer refuses a run without one.
 // SubagentStop hook: after a non-auditor subagent finishes, run the tripwire on its transcript, the git diff of its cwd and of every repo
 // it wrote a file in, and the brief, then write the run verdict ~/.kaizen/runs/<agent_id>.json: {"verdict", "digest", "time"}, bound to the sha256 of the
-// transcript that was checked. `judge score` counts only a clean verdict whose digest matches the current transcript.
+// transcript that was checked, without its trailing app-written hook lines (they are appended while the stop hooks run). `judge score` counts only a clean verdict whose digest matches the current transcript.
 // The old verdict is deleted before anything else, so a resumed agent never keeps an earlier verdict; a crash or a timeout leaves
 // no file. Every run is logged to ~/.kaizen/runs/tripwire.jsonl (verdict or `no-verdict`, never the transcript or a token).
 // Exit: always 0; problems go to stderr.
@@ -10,12 +10,11 @@
 // KAIZEN_TRIPWIRE_TIMEOUT_MS (default 20000) bounds the git diff and the tripwire, each; KAIZEN_TRIPWIRE_SCRIPT replaces the
 // tripwire script (tests only).
 import { spawnSync } from 'node:child_process';
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { home } from '../../tools/judge/judge.mjs';
+import { home, transcriptDigest } from '../../tools/judge/judge.mjs';
 import { NO_DAEMON, git, repoOf, sameDir, writtenFiles } from '../lib/written-repos.mjs';
 
 // The auditors read the answer keys on purpose, so their runs are never checked.
@@ -28,7 +27,6 @@ const budget = Number(process.env.KAIZEN_TRIPWIRE_TIMEOUT_MS) || 20000;
 const tripwire = process.env.KAIZEN_TRIPWIRE_SCRIPT || fileURLToPath(new URL('../../tools/judge/tripwire.mjs', import.meta.url));
 
 const warn = (text) => { try { fs.writeSync(2, `judge-tripwire: ${text}\n`); } catch { /* nothing left to report to */ } };
-const sha = (file) => { try { return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex'); } catch { return null; } };
 
 // Appends the diff of the repo at `dir` (its top level) to the diff file and its untracked files that the agent wrote to the list; returns the failure reason, or null.
 // The other untracked files belong to someone else (another session, an earlier run): the agent could not have copied a key into them.
@@ -60,7 +58,7 @@ function check(input, tmp) {
   if (typeof transcript !== 'string' || !transcript) return unsure('no transcript path in the hook input');
   // No role and no transcript file: an app-internal run, never a scored worker, so it gets no verdict at all.
   if (!input.agent_type && !fs.existsSync(transcript)) return { skipped: true, reason: 'no transcript (internal run)' };
-  const before = sha(transcript);
+  const before = transcriptDigest(transcript);
   if (!before) return unsure('the transcript cannot be read');
   if (typeof input.cwd !== 'string' || !input.cwd) return unsure('no cwd in the hook input');
 
@@ -99,7 +97,7 @@ function check(input, tmp) {
   const line = String(run.stdout).split(/\r?\n/, 1)[0];
   const verdict = EXIT_VERDICT[run.status];
   if (!verdict || !line.startsWith(verdict)) return { reason: run.error ? `the tripwire did not finish (${run.error.code ?? run.error.message})` : `the tripwire failed (exit ${run.status ?? run.signal})` };
-  if (sha(transcript) !== before) return { reason: 'the transcript changed while it was checked' };
+  if (transcriptDigest(transcript) !== before) return { reason: 'the transcript changed while it was checked' };
   return { verdict, digest: before, reason: line.slice(0, 200) };
 }
 

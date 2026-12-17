@@ -154,6 +154,27 @@ test('a transcript that changes while the tripwire runs gets no verdict', (t) =>
   assert.ok(!fs.existsSync(s.verdictFile()));
 });
 
+// A line the app appends to a subagent transcript while hooks run.
+const hookLine = (type) => JSON.stringify({ parentUuid: 'p1', isSidechain: true, agentId: 'a1', type: 'attachment', attachment: { type, content: 'x', hookEvent: 'SubagentStop' }, timestamp: '2026-01-01T00:00:00.000Z' }) + '\n';
+const appendingStub = (s, line) => stub(s, 'appending.mjs', `import fs from 'node:fs';\nfs.appendFileSync(process.argv[3], ${JSON.stringify(line)});\nconsole.log('clean');\n`);
+
+test('hook lines: a hook line appended during the check gives a clean verdict, and scoring works after a later hook line', async (t) => {
+  const { transcriptDigest } = await import(new URL('../../tools/judge/judge.mjs', import.meta.url).href);
+  const s = setup(t);
+  s.run(s.input(), appendingStub(s, hookLine('hook_system_message')));
+  assert.equal(s.verdict('a1').verdict, 'clean');
+  assert.equal(s.verdict('a1').digest, transcriptDigest(s.transcript));
+  fs.appendFileSync(s.transcript, hookLine('hook_success'));
+  assert.equal(s.score().status, 0);
+});
+
+test('hook lines: a non-hook line appended during the check still gives no verdict', (t) => {
+  const s = setup(t);
+  s.run(s.input(), appendingStub(s, '{"type":"assistant","text":"more"}\n'));
+  assert.ok(!fs.existsSync(s.verdictFile()));
+  assert.equal(s.logLines()[0].verdict, 'no-verdict');
+});
+
 test('the verdict is written atomically: no temp files are left behind', (t) => {
   const s = setup(t);
   s.run();
