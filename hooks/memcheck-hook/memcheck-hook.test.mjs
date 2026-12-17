@@ -103,7 +103,7 @@ const isAlive = (pid) => { try { process.kill(pid, 0); return true; } catch { re
 const subreaperOf = (pid) => {
   if (process.platform !== 'linux') return null;
   const parent = Number(spawnSync('ps', ['-o', 'ppid=', '-p', String(pid)], { encoding: 'utf8' }).stdout.trim());
-  return parent === 1 ? null : parent;
+  return parent === 1 || !parent ? null : parent;
 };
 
 test('the hook never kills: it lists orphans with name, PID and MB, writes the listing, and leaves them running', (t) => {

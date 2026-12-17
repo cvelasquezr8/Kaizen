@@ -43,7 +43,7 @@ const listed = (pid) => readListing()?.orphans.find((o) => o.pid === pid);
 const subreaperOf = (pid) => {
   if (process.platform !== 'linux') return null;
   const parent = Number(spawnSync('ps', ['-o', 'ppid=', '-p', String(pid)], { encoding: 'utf8' }).stdout.trim());
-  return parent === 1 ? null : parent;
+  return parent === 1 || !parent ? null : parent;
 };
 
 test('--need 0 is always OK and prints the summary', () => {
