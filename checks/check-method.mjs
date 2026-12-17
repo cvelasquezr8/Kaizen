@@ -36,6 +36,7 @@ const FILES = {
   'templates/gaps.md': ['Gap register'],
   'templates/tasks.md': ['Task table'],
   'templates/audit.md': ['Final review'],
+  'templates/plain-report.md': ['Qué se pidió y por qué', 'Flujo', 'Pasos', 'Reglas de negocio', 'Antes y después', 'Pendientes y riesgos', 'Glosario'],
   'ROADMAP.md': ['Stage 1', 'Stage 2', 'Owner words'],
   'CHANGELOG.md': [],
   'evidence/usage-2026-12-04.md': ['Method', 'Totals', 'Top skills', 'Agents', 'MCP servers', 'Hooks and commands'],
@@ -52,7 +53,8 @@ const TABLES = {
 };
 // Decisions that must stay written down (substring, case-sensitive).
 const PHRASES = {
-  'method/planning.md': ['Hard gates', '## Risks', '## Final review', 'Detail: `S#; worker; depends on Tn; risk <flag>; commit or RED/GREEN evidence`', 'STATUS.md', 'codex-audit', 'At most 2 rescore rounds', 'squash commit per repo', 'Full / half / zero', '(f) Every task has a risk flag', '(g) Each confirmed risk of a high task', 'cite evidence, environment and date'],
+  'templates/plain-report.md': ['| Regla | Ejemplo con números reales | Fuente |', 'does a reader with no context understand it?'],
+  'method/planning.md': ['Hard gates', '## Risks', '## Final review', 'Detail: `S#; worker; depends on Tn; risk <flag>; commit or RED/GREEN evidence`', 'STATUS.md', 'codex-audit', 'At most 2 rescore rounds', 'squash commit per repo', 'Full / half / zero', '(f) Every task has a risk flag', '(g) Each confirmed risk of a high task', 'cite evidence, environment and date', 'PLAIN-REPORT.md', '`templates/plain-report.md`', 'separate delivery branch'],
   'method/judges.md': ['node tools/judge/judge.mjs test <item> <task>', '~/.kaizen/scores/<project>.md', 'not by file permissions', 'codex-audit.mjs', 'passed hidden assertions / total hidden assertions x 100', 'test-writer', 'results, not task states'],
   'method/execution.md': ['Change-lane variant', 'Test-writer', '`tdd` (published in skills/tdd)'],
   'method/runtime.md': ['usage card', 'assume it is high and hand off', 'about 60% of the window', '`C--work-app`'],

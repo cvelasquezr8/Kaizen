@@ -86,3 +86,13 @@ test('an improve-loop without the unmeasured-cost phrase fails the decision phra
   const r = run(root((d) => { const f = `${d}/method/improve-loop.md`; fs.writeFileSync(f, fs.readFileSync(f, 'utf8').replace('UNKNOWN, never zero', 'unknown')); }));
   failsOnly(r, 'FAIL method/improve-loop.md | decision phrases present | UNKNOWN, never zero');
 });
+
+test('a plain report template without its glossary heading fails the required headings check', () => {
+  const r = run(root((d) => { const f = `${d}/templates/plain-report.md`; fs.writeFileSync(f, fs.readFileSync(f, 'utf8').replace(/^## Glosario\r?\n/m, '')); }));
+  failsOnly(r, 'FAIL templates/plain-report.md | required headings present | Glosario');
+});
+
+test('a close step without the plain report line fails the decision phrases check', () => {
+  const r = run(root((d) => { const f = `${d}/method/planning.md`; fs.writeFileSync(f, fs.readFileSync(f, 'utf8').replace(/^Plain report: .*\r?\n/m, '')); }));
+  failsOnly(r, 'FAIL method/planning.md | decision phrases present | PLAIN-REPORT.md || `templates/plain-report.md`');
+});

@@ -51,6 +51,10 @@ Rules:
 - No code and no file paths in the body. Evidence goes in a final "Evidence" list.
 - Short sentences, the audience's vocabulary, every term in the glossary.
 
+## Plain report at item close
+
+At item close, write `PLAIN-REPORT.md` next to the final report from `templates/plain-report.md` (Kaizen repo), in the owner's language. It tells anyone with no context what was asked and why, the flow from input to result, the steps in plain words, each business rule with a worked example with real numbers and its source, before and after for the end user, open items and risks, and a glossary. Each rule reuses this topic's business doc and links it instead of copying it. One auditor that did not write it reads only that file and answers one question: does a reader with no context understand it? Each "no" is a finding.
+
 ## Sharing
 
 - Only when the owner decides. Never automatic.
@@ -66,3 +70,4 @@ Rules:
 - [ ] Item folder `docs/index.md` updated (and the brain index when one exists), gaps registered, translated copies equal
 - [ ] No secrets, client data or internal ids in the docs
 - [ ] Memory saved; nothing shared without the owner's decision
+- [ ] At item close: plain report written from `templates/plain-report.md` and read by its auditor
