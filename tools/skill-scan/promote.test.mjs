@@ -92,7 +92,9 @@ test('promote keeps a relative symlink relative', (t) => {
   assert.equal(run(scanCli, ['review', '--digest', digest, '--reviewer', 'validator', '--report', report]).status, 0);
   assert.equal(run(scanCli, ['inventory', '--digest', digest, '--decision', 'install', '--reason', 'checked']).status, 0);
   const to = target();
-  const r = promote(dir, to);
+  // the scan lists every link as a WARN (rule link), so the install needs the owner's words
+  assert.equal(promote(dir, to).status, 3);
+  const r = promote(dir, to, '--accept-warn', 'the owner said "install it, I read the link warning"');
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.equal(fs.readlinkSync(path.join(to, 'refs', 'alias.md')), 'guide.md');
   assert.equal(folderDigest(to), digest);

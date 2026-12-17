@@ -53,6 +53,21 @@ test('WARN only exits 2', () => {
   assert.equal(receiptOf(digest).status, 'WARN');
 });
 
+test('a symlink is a WARN under rule link, even when it stays inside the folder', (t) => {
+  const dir = fixture({ 'refs/guide.md': 'Plain prose about release notes.\n' });
+  try {
+    fs.symlinkSync('guide.md', path.join(dir, 'refs', 'alias.md'));
+  } catch (e) {
+    if (e.code === 'EPERM' || e.code === 'EACCES') return t.skip(`cannot create symlinks here (${e.code}); run with symlink rights to check this`);
+    throw e;
+  }
+  const { r, digest } = scan(dir);
+  assert.equal(r.status, 2, r.stdout + r.stderr);
+  const receipt = receiptOf(digest);
+  assert.equal(receipt.status, 'WARN');
+  assert.deepEqual(receipt.findings.filter((f) => f.rule === 'link').map((f) => [f.severity, f.file]), [['WARN', 'refs/alias.md']]);
+});
+
 test('a clean folder exits 0 and writes a PASS receipt with its digest and time', () => {
   const dir = fixture({ 'refs/guide.md': 'Plain prose about release notes.\n' });
   const { r, digest } = scan(dir);
