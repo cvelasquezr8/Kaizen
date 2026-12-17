@@ -174,7 +174,9 @@ export function estimateVsActual(rows, close) {
   const est = rows.find((r) => r.kind === 'task' && r.task === close.task)?.estimate?.wallMs;
   const min = (ms) => Math.round(ms / 60000);
   const head = `estimate vs actual ${close.task}:`;
-  return est ? `${head} estimate ${min(est)} min wall, actual ${min(actual)} min wall, error ${errorPct(est, actual)}%` : `${head} no estimate, actual ${min(actual)} min wall`;
+  // A zero estimate is still an estimate (the reports show it), but it has no percentage error.
+  const pct = errorPct(est, actual);
+  return est != null ? `${head} estimate ${min(est)} min wall, actual ${min(actual)} min wall, error ${pct === null ? 'n/a' : `${pct}%`}` : `${head} no estimate, actual ${min(actual)} min wall`;
 }
 
 const ledgerPath = (itemDir) => path.join(itemDir, 'metrics', 'ledger.jsonl');

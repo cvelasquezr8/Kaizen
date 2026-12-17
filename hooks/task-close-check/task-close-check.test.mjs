@@ -584,6 +584,16 @@ test('CC.p a task without a task row says there is no estimate', (t) => {
   assert.deepEqual(rawLines(r), [recorded('T1', '001 - Alpha') + estimateLine('T1: no estimate, actual 40 min wall')]);
 });
 
+test('CC.p0 a zero wall estimate is an estimate with error n/a', (t) => {
+  const { w } = estimateWorld(t, [
+    { kind: 'tag', time: minutesAgo(40), agent: 'a1', task: 'T1', round: 1 },
+    { kind: 'task', time: minutesAgo(35), task: 'T1', type: 'tool', estimate: wallEstimate(0) },
+  ]);
+  const r = runIn(w.input(), w.root);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(rawLines(r), [recorded('T1', '001 - Alpha') + estimateLine('T1: estimate 0 min wall, actual 40 min wall, error n/a')]);
+});
+
 test('CC.q rows of the task all in the future: the close line stays as it was and the close is recorded', (t) => {
   const { w, dir } = estimateWorld(t, [{ kind: 'task', time: minutesAgo(-60), task: 'T1', type: 'tool', estimate: wallEstimate(60) }]);
   const r = runIn(w.input(), w.root);

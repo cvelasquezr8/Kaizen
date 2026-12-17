@@ -844,6 +844,11 @@ test('estimateVsActual: the task row without a wall estimate reads as no estimat
   assert.equal(estimateVsActual(rows, { kind: 'close', time: at(30), task: 'C1' }), 'estimate vs actual C1: no estimate, actual 30 min wall');
 });
 
+test('estimateVsActual: a zero wall estimate is an estimate with no computable error', () => {
+  const rows = [{ kind: 'tag', time: at(0), agent: 'a', task: 'Z1', round: 1 }, { kind: 'task', time: at(1), task: 'Z1', type: 'tool', estimate: wall(0) }];
+  assert.equal(estimateVsActual(rows, { kind: 'close', time: at(60), task: 'Z1' }), 'estimate vs actual Z1: estimate 0 min wall, actual 60 min wall, error n/a');
+});
+
 test('estimateVsActual: backfilled rows start nothing, a backfilled close prints nothing, an uncomputable actual prints nothing', () => {
   const rows = [
     { kind: 'tag', time: at(-500), agent: 'a', task: 'C1', round: 1, backfilled: 'yes' },
@@ -878,4 +883,14 @@ test('record close prints the comparison after recorded close and always records
   r = run(item, 'close', 'task=C7', 'backfilled=yes');
   assert.equal(r.stdout.trim(), 'recorded close');
   assert.deepEqual(lines(item).filter((x) => x.kind === 'close').map((x) => x.task), ['C1', 'C2', 'C6', 'C7']);
+});
+
+test('record close with a zero wall estimate prints error n/a', (t) => {
+  const item = scratch(t);
+  fs.mkdirSync(path.join(item, 'metrics'), { recursive: true });
+  const iso = (min) => new Date(Date.now() + min * MIN).toISOString();
+  fs.writeFileSync(ledgerFile(item), [{ kind: 'tag', time: iso(-60), agent: 'a', task: 'Z1', round: 1 }, { kind: 'task', time: iso(-50), task: 'Z1', type: 'tool', estimate: wall(0) }].map((r) => JSON.stringify(r)).join('\n') + '\n');
+  const r = run(item, 'close', 'task=Z1');
+  assert.equal(r.status, 0);
+  assert.match(r.stdout, /^recorded close\r?\nestimate vs actual Z1: estimate 0 min wall, actual 60 min wall, error n\/a\r?\n$/);
 });
