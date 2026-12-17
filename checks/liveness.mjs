@@ -1,5 +1,5 @@
 // Liveness check: every Kaizen component must be live. Reports one line per component (OK, BROKEN, DORMANT,
-// UNKNOWN or EXCEPTION) and exits 1 on anything that is not live (fail closed: if something fails, all fail).
+// UNKNOWN, EXCEPTION or IDLE) and exits 1 on anything that is not live (fail closed: if something fails, all fail).
 //
 //   node checks/liveness.mjs [--home <dir>] [--kaizen <dir>] [--items <dir>] [--since YYYY-MM-DD]
 //
@@ -22,7 +22,12 @@
 //      an exit line of one call cover it once. Lines without an id are not deduplicated.
 //   D4  an uncovered trigger older than the oldest kept run line (both run files, whole log) is UNKNOWN for runs
 //      evidence: the log may have rotated its run away, so DORMANT would be a guess. No run log at all: no such rule.
+//   IDLE a request component (below) that nobody asked for in the window and that has no run within maxAgeDays is IDLE:
+//      nothing failed and nothing is live. It is counted apart (counts.idle, `, <n> idle (<ids>)` in the summary), never
+//      excepted, never counted live, and does not fail the check; an unanswered request is DORMANT like any trigger.
 // Trigger kinds: none | tool_use:<matcher>|settings | agent_launch:any|background|foreground | prompt | session |
+//   request:<regex> (case-insensitive; each owner prompt that matches is an event, id = the prompt, covered by a run in the
+//   same session at or after it and before that session's next request, like runs-session evidence) |
 //   ledger:close (each close row of the item ledgers is an event, id = its task; evidence is matched per event in time
 //   order and consumed once: ledger evidence by the same task id, any other evidence by time at or after the close).
 // shortcut: hook:task-close-check uses trigger none + ledger:close evidence, because tools/metrics also writes close
@@ -106,11 +111,19 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
   const wired = wiredHooks(settings);
   const pre = commands(settings?.hooks?.PreToolUse).map((c, i) => ({ n: i + 1, name: HOOK_CMD.exec(c.command)?.[1] ?? null, matcher: c.matcher }));
 
+  // request:<regex> triggers: the scan finds the matching prompts. A pattern that does not compile is that component's UNKNOWN.
+  const requests = {};
+  const badRequest = new Map();
+  for (const [id, s] of Object.entries(map)) {
+    if (typeof s?.trigger !== 'string' || !s.trigger.startsWith('request:')) continue;
+    try { new RegExp(s.trigger.slice(8), 'i'); requests[id] = s.trigger.slice(8); } catch (e) { badRequest.set(id, e.message); }
+  }
+
   let scanned = null;
   let scanErr = null;
   let noTranscripts = false;
   const projectsDir = path.join(claude, 'projects');
-  try { scanned = await scan({ projectsDir, since: sinceMs }); } catch (e) {
+  try { scanned = await scan({ projectsDir, since: sinceMs, requests }); } catch (e) {
     // A fresh profile has no projects folder yet: that is no transcripts, not a failed scan (any other error still fails).
     if (e.code === 'ENOENT' && !fs.lstatSync(projectsDir, { throwIfNoEntry: false })) { scanned = { files: 0, events: [], malformed: 0, sessions: {} }; noTranscripts = true; } else scanErr = e.message;
   }
@@ -176,6 +189,10 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
       for (const e of events()) if (e.type === 'prompt' && !first.has(e.session)) first.set(e.session, { ...e, id: e.session });
       return [...first.values()];
     }
+    if (kind === 'request') {
+      if (badRequest.has(id)) throw new Error(`request pattern is not a valid regex: ${badRequest.get(id)}`);
+      return events().filter((e) => e.type === 'request' && e.name === id);
+    }
     if (kind === 'agent_launch') return events().filter((e) => e.type === 'agent_launch' && (arg === 'any' || e.background === (arg === 'background')));
     if (kind === 'tool_use') {
       let matcher = arg;
@@ -234,7 +251,7 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
         const i = pool.findIndex((r) => (byTask ? r.task === t.id : r._t >= t._t));
         if (i < 0) missing.push(t); else pool.splice(i, 1);
       }
-    } else if (spec.evidence === 'runs-session') {
+    } else if (spec.evidence === 'runs-session' || split(spec.trigger)[0] === 'request') {
       const bySession = new Map();
       for (const t of trig) bySession.set(t.session, [...(bySession.get(t.session) || []), t].sort((a, b) => a._t - b._t));
       for (const [session, list] of bySession) list.forEach((t, i) => {
@@ -290,23 +307,30 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
       const b = broken.reduce((x, y) => (y._t > x._t ? y : x));
       return { state: 'BROKEN', text: `${b.text} on ${ymd(b._t)}${broken.length > 1 ? ` (+${broken.length - 1} more)` : ''}` };
     }
-    if (missing) return { state: 'DORMANT', text: `trigger ${missing.id} at ${ymd(missing._t)} has no run` };
-    if (!trig.length && (last === -Infinity || Math.floor((now - last) / DAY) > spec.maxAgeDays)) return { state: 'DORMANT', text: `trigger not yet met and no run in the last ${spec.maxAgeDays} days (last: ${last === -Infinity ? 'none' : ymd(last)})` };
+    const request = split(spec.trigger)[0] === 'request';
+    if (missing) return { state: 'DORMANT', text: `${request ? 'request' : 'trigger'} ${missing.id} at ${ymd(missing._t)} has no run` };
+    if (!trig.length && (last === -Infinity || Math.floor((now - last) / DAY) > spec.maxAgeDays)) {
+      const lastRun = last === -Infinity ? 'none' : ymd(last);
+      if (request) return { state: 'IDLE', text: `not requested in the last ${spec.maxAgeDays} days (last run: ${lastRun})` };
+      return { state: 'DORMANT', text: `trigger not yet met and no run in the last ${spec.maxAgeDays} days (last: ${lastRun})` };
+    }
     return { state: 'OK', text: `live (last ${ymd(last)})` };
   };
 
   const exceptions = readExceptions(path.join(claude, 'kaizen', 'liveness-exceptions.json'), ymd(now));
   let owners = {};
   try { owners = JSON.parse(fs.readFileSync(path.join(claude, 'kaizen', 'liveness-owners.json'), 'utf8')) || {}; } catch { /* optional */ }
-  const counts = { total: ids.length, live: 0, dormant: 0, broken: 0, unknown: 0, excepted: 0 };
+  const counts = { total: ids.length, live: 0, dormant: 0, broken: 0, unknown: 0, excepted: 0, idle: 0 };
+  const idle = [];
   const lines = ids.map((id) => {
     let r = evaluate(id);
     const x = exceptions.get(id);
-    if (x && r.state !== 'OK') { counts.excepted++; r = { state: 'EXCEPTION', text: `until ${x.until}, "${x.words}"` }; } else counts[r.state === 'OK' ? 'live' : r.state.toLowerCase()]++;
-    return `${r.state} liveness-${id}: ${r.text}${r.state === 'OK' ? '' : ` (owner: ${owners[id] || 'none'})`}`;
+    if (r.state === 'IDLE') idle.push(id);
+    if (x && r.state !== 'OK' && r.state !== 'IDLE') { counts.excepted++; r = { state: 'EXCEPTION', text: `until ${x.until}, "${x.words}"` }; } else counts[r.state === 'OK' ? 'live' : r.state.toLowerCase()]++;
+    return `${r.state} liveness-${id}: ${r.text}${r.state === 'OK' || r.state === 'IDLE' ? '' : ` (owner: ${owners[id] || 'none'})`}`;
   });
-  const summary = `liveness: ${counts.live}/${counts.total} live, ${counts.dormant} dormant, ${counts.broken} broken, ${counts.unknown} unknown${counts.excepted ? `, ${counts.excepted} excepted` : ''}${noHook.size ? `, ${noHook.size} calls reached no hook` : ''} (${Date.now() - started} ms)${noTranscripts ? ' (no transcripts yet)' : ''}`;
-  return { lines, summary, counts, ok: !counts.dormant && !counts.broken && !counts.unknown };
+  const summary = `liveness: ${counts.live}/${counts.total} live, ${counts.dormant} dormant, ${counts.broken} broken, ${counts.unknown} unknown${counts.excepted ? `, ${counts.excepted} excepted` : ''}${idle.length ? `, ${idle.length} idle (${idle.join(', ')})` : ''}${noHook.size ? `, ${noHook.size} calls reached no hook` : ''} (${Date.now() - started} ms)${noTranscripts ? ' (no transcripts yet)' : ''}`;
+  return { lines, summary, counts, idle, ok: !counts.dormant && !counts.broken && !counts.unknown };
 }
 
 async function main(argv) {

@@ -10,7 +10,12 @@
 //   hook_failure  an error result with the harness prefix; name is the hook number, outcome failed | timed out.
 //   skill, agent, run   executed only: Skill call or /<name>, subagent_type, node running a tools/ or checks/ script.
 //   prompt        a user prompt; only session, time and id are kept.
-// Only tool names, ids, subagent types, skill names and Kaizen script paths are emitted, never command or prompt text.
+//   request       { session, time, type, name, id }: a prompt that names an on-request component. name is the component id
+//                 from the `requests` option ({ [componentId]: regex source, case-insensitive }); id is the prompt uuid.
+//                 Prompts whose trimmed text starts with < (cross-session messages, task notifications, command wrappers)
+//                 are not the owner asking and never match; neither does any prompt of a subagent transcript (it is the
+//                 orchestrator's brief).
+// Only tool names, ids, subagent types, skill names, component ids and Kaizen script paths are emitted, never command or prompt text.
 // A run starts a shell segment (not quotes, `node -e` text, printf text or heredoc bodies); test runs (--test,
 // *.test.mjs), --help and SKILL.md reads are not runs. A replayed tool_use id or api-request-blob line is not a
 // second event. An unreadable folder or file throws; malformed lines are counted and skipped.
@@ -107,8 +112,9 @@ function transcriptFiles(projectsDir) {
 // defaults to the current time and is injectable so a test gets the same window on any day) and returns
 // { files, events, malformed, sessions }; sessions maps each main transcript's session to its first timestamp, read
 // even when that is older than the window (when the session started, for evidence only newer sessions can have).
-export async function scan({ projectsDir = path.join(os.homedir(), '.claude', 'projects'), since, now = Date.now() } = {}) {
+export async function scan({ projectsDir = path.join(os.homedir(), '.claude', 'projects'), since, now = Date.now(), requests = {} } = {}) {
   const sinceMs = since === undefined ? new Date(now).getTime() - 7 * 864e5 : new Date(since).getTime();
+  const asks = Object.entries(requests).map(([id, src]) => [id, new RegExp(src, 'i')]);
   const events = [];
   let files = 0;
   let malformed = 0;
@@ -119,7 +125,8 @@ export async function scan({ projectsDir = path.join(os.homedir(), '.claude', 'p
     const fileSession = path.basename(path.basename(path.dirname(f)) === 'subagents' ? path.dirname(path.dirname(f)) : f, '.jsonl');
     const pending = new Map(); // tool_use id -> { make(outcome, background), ... } waiting for its result
     const seen = new Set();
-    let started = path.basename(path.dirname(f)) === 'subagents'; // only main transcripts say when a session started
+    const isSub = path.basename(path.dirname(f)) === 'subagents';
+    let started = isSub; // only main transcripts say when a session started
     for await (const line of readLines(f)) {
       if (!started) { // the first line with a time, even one before the window
         let first = null;
@@ -143,7 +150,11 @@ export async function scan({ projectsDir = path.join(os.homedir(), '.claude', 'p
         const txt = text(content);
         const cm = /<command-name>\/?([\w:-]+)<\/command-name>/.exec(txt);
         if (cm) ev('skill', cm[1].split(':').pop(), o.uuid, 'executed');
-        if (typeof content === 'string' || (Array.isArray(content) && content.some((c) => c.type === 'text'))) ev('prompt', null, o.uuid);
+        if (typeof content === 'string' || (Array.isArray(content) && content.some((c) => c.type === 'text'))) {
+          ev('prompt', null, o.uuid);
+          const ask = txt.trim();
+          if (!isSub && !ask.startsWith('<')) for (const [name, re] of asks) if (re.test(ask)) events.push({ session, time, type: 'request', name, id: o.uuid });
+        }
       }
       if (!Array.isArray(content)) continue;
       for (const c of content) {

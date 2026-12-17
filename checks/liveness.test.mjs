@@ -418,7 +418,7 @@ test('CLI: prints one line per component and the summary; exit 0 when live, 1 on
 
 test('the shipped trigger map uses only supported kinds', () => {
   const map = JSON.parse(fs.readFileSync(path.join(HERE, 'liveness-triggers.json'), 'utf8'));
-  const T = /^(none|session|prompt|ledger:close|tool_use:.+|agent_launch:(any|background|foreground))$/;
+  const T = /^(none|session|prompt|ledger:close|request:.+|tool_use:.+|agent_launch:(any|background|foreground))$/;
   const E = /^(runs(:[\w-]+)?|runs-session|instructions|tripwire|ledger:\w+|mod-heartbeat|mod-data|scan:(run|skill|agent)|self)$/;
   for (const [id, s] of Object.entries(map)) {
     assert.match(id, /^(tool|hook|check|skill|mod|agent):[\w.-]+$/);
@@ -555,4 +555,90 @@ test('R1e: the start line and the exit line of one launch cover that launch', as
   const lines = [{ ...run1('watchdog-auto-start', 'a1', hours(2)), phase: 'start' }, run1('watchdog-auto-start', 'a1', hours(2) - 60000)];
   const r = await run(world({ comps: ['hook:watchdog-auto-start'], triggers: WATCHDOG, logs: { runs: lines }, transcripts: { [S]: agentCall('a1', hours(2), true) } }));
   assert.match(lineOf(r, 'hook:watchdog-auto-start'), /^OK liveness-hook:watchdog-auto-start: live/);
+});
+
+// request: the owner asking for an on-request component is the trigger; the run must come in that session after the prompt.
+const GO = { 'skill:go-testing': { trigger: 'request:\\bgo test\\b', evidence: 'scan:skill', maxAgeDays: 7 } };
+const ask = (session, ago, uuid, text = 'please run go test') => ({ type: 'user', sessionId: session, timestamp: iso(ago), uuid, message: { role: 'user', content: text } });
+const skillCall = (id, ago, session = S) => [use(id, 'Skill', { skill: 'go-testing' }, ago, session), res(id, 'ok', ago - 1000, { session })];
+const goWorld = (o) => world({ comps: ['skill:go-testing'], triggers: GO, ...o });
+
+test('request: a run in another session, or before the request in the same session, does not cover it', async () => {
+  const other = await run(goWorld({ transcripts: { [S]: [ask(S, hours(3), 'q1')], s2: skillCall('k1', hours(2), 's2') } }));
+  assert.match(lineOf(other, 'skill:go-testing'), new RegExp(`^DORMANT liveness-skill:go-testing: request q1 at ${dateOf(hours(3))} has no run`));
+  assert.equal(other.ok, false);
+  const early = await run(goWorld({ transcripts: { [S]: [...skillCall('k1', hours(4)), ask(S, hours(3), 'q1')] } }));
+  assert.match(lineOf(early, 'skill:go-testing'), /^DORMANT liveness-skill:go-testing: request q1 /);
+});
+
+test('request: a run after the request in the same session covers it', async () => {
+  const r = await run(goWorld({ transcripts: { [S]: [ask(S, hours(3), 'q1'), ...skillCall('k1', hours(2))] } }));
+  assert.match(lineOf(r, 'skill:go-testing'), /^OK liveness-skill:go-testing: live/);
+  assert.equal(r.ok, true);
+});
+
+test('request: two requests in one session with one run between them leave the second DORMANT', async () => {
+  const r = await run(goWorld({ transcripts: { [S]: [ask(S, hours(5), 'q1'), ...skillCall('k1', hours(4)), ask(S, hours(3), 'q2')] } }));
+  assert.match(lineOf(r, 'skill:go-testing'), new RegExp(`^DORMANT liveness-skill:go-testing: request q2 at ${dateOf(hours(3))} has no run`));
+});
+
+test('request: a run with no request is LIVE', async () => {
+  const r = await run(goWorld({ transcripts: { [S]: skillCall('k1', hours(2)) } }));
+  assert.match(lineOf(r, 'skill:go-testing'), /^OK liveness-skill:go-testing: live/);
+});
+
+test('request: a prompt that starts with < is not a request, and a non-matching prompt is not either', async () => {
+  const r = await run(goWorld({ transcripts: { [S]: [ask(S, hours(3), 'q1', '<cross-session-message>go test</cross-session-message>'), ask(S, hours(2), 'q2', 'hello')] } }));
+  assert.match(lineOf(r, 'skill:go-testing'), /^IDLE liveness-skill:go-testing: /);
+});
+
+test('request: a pattern that is not a valid regex makes the component UNKNOWN', async () => {
+  const r = await run(goWorld({ triggers: { 'skill:go-testing': { ...GO['skill:go-testing'], trigger: 'request:(unclosed' } } }));
+  assert.match(lineOf(r, 'skill:go-testing'), /^UNKNOWN liveness-skill:go-testing: .*request pattern/);
+});
+
+test('request: each shipped pattern matches its own phrases, any case, and not the other components', () => {
+  const map = JSON.parse(fs.readFileSync(path.join(HERE, 'liveness-triggers.json'), 'utf8'));
+  const phrases = {
+    'skill:backend-check': ['Backend Review please', 'hazme la revisi\u00f3n del backend', 'revision de backend'],
+    'skill:frontend-check': ['a Frontend Review', 'revisi\u00f3n del frontend', 'review my UI'],
+    'skill:chained-pr': ['use chained PRs', 'a stacked PR', 'PRs encadenados', 'pr encadenado'],
+    'skill:go-testing': ['go test ./...', 'a Golang service'],
+    'skill:judgment-day': ['judgment day', 'a dual review'],
+    'agent:qa-runner': ['QA en vivo', 'live QA'],
+  };
+  const res = Object.fromEntries(Object.keys(phrases).map((id) => [id, new RegExp(map[id].trigger.replace(/^request:/, ''), 'i')]));
+  for (const [id, list] of Object.entries(phrases)) {
+    assert.match(map[id].trigger, /^request:/, id);
+    for (const p of list) assert.ok(res[id].test(p), `${id} should match "${p}"`);
+    for (const [other, otherList] of Object.entries(phrases)) if (other !== id) for (const p of otherList) assert.ok(!res[id].test(p), `${id} should not match "${p}"`);
+  }
+  for (const p of ['I will go to the store', 'google it', 'the backend is slow', 'a pr was merged', 'backend-check', 'frontend-check', 'chained-pr', 'go-testing', 'judgment-day', 'qa-runner']) for (const id of Object.keys(phrases)) assert.ok(!res[id].test(p), `${id} should not match "${p}"`);
+});
+
+// IDLE: nobody asked and nothing ran. It is shown on its own, counted apart, and never passes for live.
+test('IDLE: no request and no run is IDLE, does not fail the check, and the summary names it', async () => {
+  const r = await run(goWorld({}));
+  assert.match(lineOf(r, 'skill:go-testing'), /^IDLE liveness-skill:go-testing: not requested in the last 7 days \(last run: none\)$/);
+  assert.equal(r.ok, true);
+  assert.equal(r.counts.idle, 1);
+  assert.equal(r.counts.dormant, 0);
+  assert.match(r.summary, /^liveness: 0\/1 live, 0 dormant, 0 broken, 0 unknown, 1 idle \(skill:go-testing\) \(\d+ ms\)/);
+});
+
+test('IDLE: a run older than maxAgeDays with no request is IDLE and names its date', async () => {
+  const w = goWorld({ transcripts: { [S]: skillCall('k1', days(10)) } });
+  const r = await run({ ...w, since: NOW - days(20) });
+  assert.match(lineOf(r, 'skill:go-testing'), new RegExp(`^IDLE liveness-skill:go-testing: not requested in the last 7 days \\(last run: ${dateOf(days(10))}\\)$`));
+});
+
+test('IDLE: idle components never count as live, are listed in order, and an exception does not hide them', async () => {
+  const both = { ...GO, 'skill:other': { ...GO['skill:go-testing'], trigger: 'request:\\bother thing\\b' } };
+  const exceptions = [{ component: 'skill:other', owner: 'The owner wrote "not now"', expires: dateOf(-days(2)) }];
+  const r = await run(world({ comps: ['skill:go-testing', 'skill:other'], triggers: both, exceptions }));
+  assert.equal(r.counts.live, 0);
+  assert.equal(r.counts.excepted, 0);
+  assert.equal(r.counts.idle, 2);
+  assert.match(r.summary, /^liveness: 0\/2 live, 0 dormant, 0 broken, 0 unknown, 2 idle \(skill:go-testing, skill:other\) \(\d+ ms\)/);
+  assert.equal(state(r, 'skill:other'), 'IDLE');
 });

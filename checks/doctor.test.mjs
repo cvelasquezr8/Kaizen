@@ -1021,7 +1021,21 @@ const liveLines = (r) => r.lines.filter((l) => /^(OK|BROKEN|UNKNOWN|DORMANT|EXCE
 test('liveness: with every component excepted the line is OK and the exit is 0', () => {
   const r = run(profile());
   assert.equal(r.code, 0, r.out);
-  assert.match(line(r, 'liveness') ?? '', /^OK liveness: \d+\/\d+ live, .* \d+ excepted \(\d+ ms\)( \(no transcripts yet\))?$/);
+  assert.match(line(r, 'liveness') ?? '', /^OK liveness: \d+\/\d+ live, .* \d+ excepted(, \d+ idle \([^)]*\))? \(\d+ ms\)( \(no transcripts yet\))?$/);
+});
+
+// IDLE is no failure and no live component: its own line names the count and the ids, also when liveness is OK.
+test('IDLE: liveness OK with one idle component prints one IDLE line with its id and exits 0', () => {
+  const k = kaizenCopy();
+  const file = `${k}/checks/liveness-triggers.json`;
+  const map = JSON.parse(fs.readFileSync(file, 'utf8'));
+  for (const [id, s] of Object.entries(map)) if (s.trigger.startsWith('request:')) map[id] = { ...s, trigger: 'none' };
+  map['skill:go-testing'] = { ...map['skill:go-testing'], trigger: 'request:\\bgo test\\b' };
+  w(file, JSON.stringify(map));
+  const r = run(profile(k));
+  assert.equal(r.code, 0, r.out);
+  assert.match(line(r, 'liveness') ?? '', /^OK liveness: .*, 1 idle \(skill:go-testing\) \(\d+ ms\)/);
+  assert.deepEqual(r.lines.filter((l) => l.startsWith('IDLE ')), ['IDLE 1: skill:go-testing']);
 });
 
 test('liveness: the only failing check exits 4 and lists each failing component under its line', () => {
@@ -1029,7 +1043,7 @@ test('liveness: the only failing check exits 4 and lists each failing component 
   fs.rmSync(EXCEPTIONS(p));
   const r = run(p);
   assert.equal(r.code, 4, r.out);
-  assert.match(line(r, 'liveness') ?? '', /^BROKEN liveness: \d+\/\d+ live, \d+ dormant, \d+ broken, \d+ unknown \(\d+ ms\)( \(no transcripts yet\))?$/);
+  assert.match(line(r, 'liveness') ?? '', /^BROKEN liveness: \d+\/\d+ live, \d+ dormant, \d+ broken, \d+ unknown(, \d+ idle \([^)]*\))? \(\d+ ms\)( \(no transcripts yet\))?$/);
   const listed = liveLines(r);
   assert.ok(listed.length > 0 && listed.every((l) => /^(BROKEN|UNKNOWN|DORMANT) liveness-/.test(l)), r.out);
   assert.ok(r.lines.indexOf(listed[0]) > r.lines.findIndex((l) => l.startsWith('BROKEN liveness:')), 'the components follow the item line');

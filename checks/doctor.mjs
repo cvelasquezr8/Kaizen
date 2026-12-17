@@ -17,7 +17,8 @@
 //
 // Usage: node checks/doctor.mjs [--home <dir>] [--kaizen <dir>] [--project <dir>]   (default: the home folder and the repo root)
 //        --project <dir>: MCP servers also count from <dir>/.mcp.json (a project entry overrides the user entry of the same name).
-// `liveness` runs checks/liveness.mjs from the Kaizen folder (7-day window): OK when every component is live or excepted,
+// `liveness` runs checks/liveness.mjs from the Kaizen folder (7-day window): OK when every component is live, excepted or
+// idle (nobody asked for it; one `IDLE <n>: <ids>` line names them, OK or not),
 // BROKEN when one is not (each non-OK component line follows it), UNKNOWN when the check cannot run, BROKEN when the file is
 // missing or cannot be loaded (a broken install).
 // Exit:  1 any item BROKEN, else 5 when only required external tools are missing (besides liveness), else 4 when liveness is
@@ -452,7 +453,10 @@ if (liveness) { try { live = await liveness({ home, kaizen }); } catch (e) { liv
 check('liveness', () => {
   if (!liveness) return ['BROKEN', loaded === 'missing' ? 'checks/liveness.mjs is missing from the Kaizen clone' : 'checks/liveness.mjs cannot be loaded'];
   if (liveError) throw liveError;
-  return [live.ok ? 'OK' : 'BROKEN', live.summary.replace(/^liveness: /, ''), live.lines.filter((l) => !l.startsWith('OK ')), !live.ok];
+  // IDLE components (no request, no run) are no failure and not live: one line names them, also when liveness is OK.
+  const extra = live.lines.filter((l) => !/^(OK|IDLE) /.test(l));
+  if (live.idle.length) extra.unshift(`IDLE ${live.idle.length}: ${live.idle.join(', ')}`);
+  return [live.ok ? 'OK' : 'BROKEN', live.summary.replace(/^liveness: /, ''), extra, !live.ok];
 });
 
 for (const r of results) console.log([`${r.status} ${r.item}: ${r.detail}`, ...r.extra].join('\n'));

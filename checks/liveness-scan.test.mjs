@@ -198,3 +198,36 @@ test('--self-test passes', () => {
   assert.equal(r.status, 0);
   assert.match(r.stdout, /^SELF-TEST OK: \d+ cases/);
 });
+
+// request: a prompt that names a component asks for it. The event keeps the component id only, never the prompt text.
+const ask = (uuid, content, sec, extra = {}) => JSON.stringify({ type: 'user', sessionId: SID, timestamp: T(sec), uuid, ...extra, message: { role: 'user', content } });
+const REQ = { 'skill:backend-check': 'backend[- ]?(check|review)', 'skill:go-testing': '\\bgo test\\b' };
+const runReq = async (lines, requests = REQ) => (await scan({ projectsDir: fixture(lines), since: SINCE, requests }));
+
+test('request: a matching prompt is one event with only session, time, type, name and id', async () => {
+  const r = await runReq([ask('p1', 'please do a Backend Review of this', 1), ask('p2', [{ type: 'text', text: 'and run GO TEST' }], 2)]);
+  assert.deepEqual(ofType(r, 'request'), [
+    { session: SID, time: T(1), type: 'request', name: 'skill:backend-check', id: 'p1' },
+    { session: SID, time: T(2), type: 'request', name: 'skill:go-testing', id: 'p2' },
+  ]);
+  assert.ok(!JSON.stringify(r.events).includes('Backend Review'));
+  assert.equal(ofType(r, 'prompt').length, 2);
+});
+
+test('request: a subagent transcript prompt emits no request event', async () => {
+  // A subagent's first prompt is the orchestrator's brief, not the owner asking.
+  const r = await scan({ projectsDir: fixture([ask('p1', 'please do a Backend Review', 1)], { sub: true }), since: SINCE, requests: REQ });
+  assert.deepEqual(ofType(r, 'request'), []);
+  assert.equal(ofType(r, 'prompt').length, 1);
+});
+
+test('request: a prompt that starts with < emits none, nor does a non-matching prompt or a scan without patterns', async () => {
+  const lines = [
+    ask('p1', '<cross-session-message from="x">backend review</cross-session-message>', 1),
+    ask('p2', '  <task-notification>go test</task-notification>', 2),
+    ask('p3', 'nothing to see here', 3),
+    ask('p4', 'backend review', 4, { isMeta: true }),
+  ];
+  assert.deepEqual(ofType(await runReq(lines), 'request'), []);
+  assert.deepEqual(ofType(await scan({ projectsDir: fixture([ask('p5', 'backend review', 1)]), since: SINCE }), 'request'), []);
+});
