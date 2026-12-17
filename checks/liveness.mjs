@@ -9,7 +9,8 @@
 //      evidence, a run in the same session after the event and before the next one); each run covers one trigger.
 //   R2 no trigger event: LIVE only when the last run is at most maxAgeDays old (day granularity), else DORMANT.
 //   R3 any recorded failure in the window (guard-budget deny, hook failed or timed out, could-not-check) is BROKEN.
-//   R4 UNKNOWN when evidence cannot be read or parsed, the map entry is missing or the hook number cannot be mapped.
+//   R4 UNKNOWN when evidence cannot be read or parsed, the map entry is missing or the hook number cannot be mapped;
+//      a missing <home>/.claude/projects folder is not that: it means no transcripts yet (the summary says so).
 //   R5 precedence UNKNOWN, BROKEN, DORMANT, LIVE.   R6 an owner exception hides DORMANT, BROKEN or UNKNOWN until it expires.
 //   R7 a Kaizen hook that no settings.json command wires is BROKEN: its code may be fine but it never runs.
 // Trigger kinds: none | tool_use:<matcher>|settings | agent_launch:any|background|foreground | prompt | session |
@@ -98,7 +99,12 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
 
   let scanned = null;
   let scanErr = null;
-  try { scanned = await scan({ projectsDir: path.join(claude, 'projects'), since: sinceMs }); } catch (e) { scanErr = e.message; }
+  let noTranscripts = false;
+  const projectsDir = path.join(claude, 'projects');
+  try { scanned = await scan({ projectsDir, since: sinceMs }); } catch (e) {
+    // A fresh profile has no projects folder yet: that is no transcripts, not a failed scan (any other error still fails).
+    if (e.code === 'ENOENT' && !fs.existsSync(projectsDir)) { scanned = { files: 0, events: [], malformed: 0 }; noTranscripts = true; } else scanErr = e.message;
+  }
 
   const cache = new Map(); // source -> { v } | { e }: each source is read once and its error is kept for every component that needs it
   const source = (key, fn) => {
@@ -249,7 +255,7 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
     if (x && r.state !== 'OK') { counts.excepted++; r = { state: 'EXCEPTION', text: `until ${x.until}, "${x.words}"` }; } else counts[r.state === 'OK' ? 'live' : r.state.toLowerCase()]++;
     return `${r.state} liveness-${id}: ${r.text}${r.state === 'OK' ? '' : ` (owner: ${owners[id] || 'none'})`}`;
   });
-  const summary = `liveness: ${counts.live}/${counts.total} live, ${counts.dormant} dormant, ${counts.broken} broken, ${counts.unknown} unknown${counts.excepted ? `, ${counts.excepted} excepted` : ''} (${Date.now() - started} ms)`;
+  const summary = `liveness: ${counts.live}/${counts.total} live, ${counts.dormant} dormant, ${counts.broken} broken, ${counts.unknown} unknown${counts.excepted ? `, ${counts.excepted} excepted` : ''} (${Date.now() - started} ms)${noTranscripts ? ' (no transcripts yet)' : ''}`;
   return { lines, summary, counts, ok: !counts.dormant && !counts.broken && !counts.unknown };
 }
 

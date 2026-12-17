@@ -21,6 +21,7 @@ const START = '<!-- kaizen-core:start -->';
 const END = '<!-- kaizen-core:end -->';
 const BAD_MARKERS = 'core markers must be one start line followed by one end line, stopped';
 const BAD_HOOKS = 'settings.json hooks must be an object of arrays, stopped';
+const BAD_ENV = 'settings.json env must be an object of strings, stopped';
 const BAD_MANIFEST = 'manifest is invalid, stopped';
 // A vendored skill that an enabled plugin also provides is not written: two copies would load side by side. Same pairing
 // as the doctor's.
@@ -137,6 +138,33 @@ function version(root) {
   return r.status === 0 && r.stdout.trim() ? r.stdout.trim() : 'unknown';
 }
 
+// The path of a target path in the Kaizen repo, or null when the clone keeps no history for it (overlay files, guard config).
+const repoPath = (rel) => (/^(skills|agents)\//.test(rel) ? rel : /^kaizen\/(hooks|tools)\//.test(rel) ? rel.slice(7) : null);
+const blobId = (b) => crypto.createHash('sha1').update(`blob ${b.length}\0`).update(b).digest('hex');
+// The git blob ids a copy can stand for: its bytes, and with every CRLF turned into LF (a clone that checks out CRLF).
+const blobIds = (b) => [blobId(b), ...(b.includes('\r\n') ? [blobId(Buffer.from(b.toString('latin1').replace(/\r\n/g, '\n'), 'latin1'))] : [])];
+
+// Of the installed copies the recorded hash does not match, those whose bytes are a version the clone's history held at the same
+// path: Kaizen's own older copies, not owner edits. One git call; any failure (no git, no repo, timeout) finds none, so the
+// recorded-hash rule decides. A path git quotes (non-ASCII) never matches.
+function olderCopies(kaizen, abs, rels) {
+  const want = rels.map((rel) => [rel, repoPath(rel)]).filter(([, p]) => p !== null);
+  const found = new Set();
+  if (!want.length) return found;
+  const r = spawnSync('git', ['-c', 'core.fsmonitor=false', '-C', kaizen, 'log', '--branches', '--tags', '--remotes', 'HEAD', '--full-history', '-m', '--format=', '--raw', '--no-abbrev', '--', ...want.map(([, p]) => p)],
+    { encoding: 'utf8', timeout: 20000, maxBuffer: 1 << 26 });
+  if (r.error || r.status !== 0) return found;
+  const held = new Set();
+  for (const line of r.stdout.split('\n')) {
+    const [meta, ...paths] = line.trimEnd().split('\t');
+    const f = meta.split(' ');
+    if (f.length !== 5 || !f[0].startsWith(':') || !paths.length) continue;
+    for (const [id, p] of [[f[2], paths[0]], [f[3], paths[paths.length - 1]]]) if (!/^0+$/.test(id)) held.add(`${p}\0${id}`);
+  }
+  for (const [rel, p] of want) if (blobIds(fs.readFileSync(abs(rel))).some((id) => held.has(`${p}\0${id}`))) found.add(rel);
+  return found;
+}
+
 // The absolute path of a target-relative path. Stops when the path leaves the target or when any existing component below
 // the target (up to the file) is a link or junction, so no write, move or remove can be redirected. The target itself may be a link.
 function resolveIn(t, rel) {
@@ -184,17 +212,23 @@ function context(t, stamp) {
     });
     return dest;
   };
-  // Removes a file and the folders it leaves empty, never the target itself.
+  // Removes the folders a file leaves empty, never the target itself.
+  const prune = (p) => {
+    for (let d = path.dirname(p); d !== t && d.startsWith(t); d = path.dirname(d)) {
+      try { fs.rmdirSync(d); } catch { break; }
+    }
+  };
+  // Removes a file and the folders it leaves empty.
   const drop = (rel) => {
     const p = abs(rel);
-    return () => {
-      fs.rmSync(p);
-      for (let d = path.dirname(p); d !== t && d.startsWith(t); d = path.dirname(d)) {
-        try { fs.rmdirSync(d); } catch { break; }
-      }
-    };
+    return () => { fs.rmSync(p); prune(p); };
   };
-  return { actions, add, abs, shaOf, put, backup, drop };
+  // For a file a backup already moved away: only the folders it left empty go.
+  const dropMoved = (rel) => {
+    const p = abs(rel);
+    return () => prune(p);
+  };
+  return { actions, add, abs, shaOf, put, backup, drop, dropMoved };
 }
 
 const HEX = /^[0-9a-f]{64}$/;
@@ -211,6 +245,7 @@ function readManifest(t) {
     && (m.overlay === undefined || isString(m.overlay))
     && (m.replaced === undefined || (Array.isArray(m.replaced) && m.replaced.every((r) => isObject(r) && isString(r.event) && Number.isInteger(r.at) && isObject(r.group) && Array.isArray(r.group.hooks))))
     && (m.settings === undefined || (isObject(m.settings) && typeof m.settings.created === 'boolean'))
+    && (m.env === undefined || (isObject(m.env) && Object.values(m.env).every(isString)))
     && (m.outputStyle === undefined || (isObject(m.outputStyle) && isString(m.outputStyle.value) && (m.outputStyle.hadPrevious === undefined
       ? m.outputStyle.previous === null || isString(m.outputStyle.previous)
       : typeof m.outputStyle.hadPrevious === 'boolean' && (!m.outputStyle.hadPrevious || Object.hasOwn(m.outputStyle, 'previous')))));
@@ -224,6 +259,7 @@ function readSettings(t) {
   let s;
   try { s = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '')); } catch { throw new Stop('cannot parse settings.json, stopped'); }
   if (!isObject(s) || (s.hooks !== undefined && !(isObject(s.hooks) && Object.values(s.hooks).every(Array.isArray)))) throw new Stop(BAD_HOOKS);
+  if (s.env !== undefined && !(isObject(s.env) && (s.env.KAIZEN_ROOT === undefined || isString(s.env.KAIZEN_ROOT)))) throw new Stop(BAD_ENV);
   return s;
 }
 const writeSettings = (t, s) => () => {
@@ -312,7 +348,7 @@ function revertStyle(settings, rec) {
 
 // ---- install ----
 function planInstall(t, kaizen, stamp, now, overlay) {
-  const { actions, add, abs, shaOf, put, backup, drop } = context(t, stamp);
+  const { actions, add, abs, shaOf, put, backup, drop, dropMoved } = context(t, stamp);
   const prev = readManifest(t);
   const was = prev?.files ?? {};
   // Names that differ only in case are the same file on Windows and macOS.
@@ -381,8 +417,22 @@ function planInstall(t, kaizen, stamp, now, overlay) {
   const retiring = RETIRED.map((n) => `agents/${n}`).filter((rel) => shaOf(rel) !== null);
   const keptEdited = new Set();
   const keptSource = new Set();
+  const hashes = new Map([...src].map(([rel, from]) => [rel, sha(fs.readFileSync(from))]));
+  // The copies the recorded-hash rule would keep: installed, recorded, and equal to neither the new source nor the recorded hash.
+  const differing = [];
+  for (const rel of src.keys()) {
+    const key = wasByLower.get(rel.toLowerCase());
+    const have = key === undefined ? null : shaOf(rel);
+    if (have !== null && have !== hashes.get(rel) && have !== was[key]) differing.push(rel);
+  }
+  for (const [rel, h] of Object.entries(was)) {
+    if (srcLower.has(rel.toLowerCase()) || retiring.includes(rel) || (!overlay && prev?.overlay && isOverlayPath(rel))) continue;
+    const have = shaOf(rel);
+    if (have !== null && have !== h) differing.push(rel);
+  }
+  const older = olderCopies(kaizen, abs, differing);
   for (const [rel, from] of src) {
-    const next = sha(fs.readFileSync(from));
+    const next = hashes.get(rel);
     const have = shaOf(rel);
     const key = wasByLower.get(rel.toLowerCase());
     files[rel] = next;
@@ -393,6 +443,7 @@ function planInstall(t, kaizen, stamp, now, overlay) {
       add(`write ${rel}`, put(from, abs(rel)));
     } else if (have === next) continue;
     else if (have === was[key]) add(`replace ${rel}`, put(from, abs(rel)));
+    else if (older.has(rel)) { backup(rel, false); add(`replace ${rel}`, put(from, abs(rel))); }
     else { files[rel] = was[key]; keptSource.add(rel); add(`keep owner-edited ${rel}`); }
   }
   for (const rel of retiring) backups.push({ path: rel, backup: backup(rel, true) });
@@ -403,6 +454,7 @@ function planInstall(t, kaizen, stamp, now, overlay) {
     if (!overlay && prev?.overlay && isOverlayPath(rel)) { files[rel] = h; continue; }
     const have = shaOf(rel);
     if (have === h) add(`remove ${rel}`, drop(rel));
+    else if (older.has(rel)) { backup(rel, true); add(`remove ${rel}`, dropMoved(rel)); }
     else if (have !== null) { keptEdited.add(rel); add(`keep owner-edited ${rel}`); }
   }
 
@@ -449,6 +501,19 @@ function planInstall(t, kaizen, stamp, now, overlay) {
     if (next.outputStyle === outputStyle.value) lines.push(revertStyle(next, outputStyle)); else add('keep owner-edited outputStyle');
     outputStyle = undefined;
   }
+
+  // KAIZEN_ROOT: the hooks find the clone through it. Set only when absent and recorded, so a value the owner chose or changed is
+  // never replaced; a recorded value that is still ours follows the clone when it moves.
+  let env = prev?.env;
+  const root = next.env?.KAIZEN_ROOT;
+  if (env && root !== env.KAIZEN_ROOT) {
+    add('keep owner-edited env KAIZEN_ROOT');
+    env = undefined;
+  } else if (root === undefined || (env && root !== kaizen)) {
+    (next.env ??= {}).KAIZEN_ROOT = kaizen;
+    lines.push(`set env KAIZEN_ROOT ${kaizen}`);
+    env = { KAIZEN_ROOT: kaizen };
+  } else if (root !== kaizen) add('keep existing env KAIZEN_ROOT');
   if (lines.length) {
     if (settings) backup('settings.json', false);
     lines.forEach((line, i) => add(line, i === 0 ? writeSettings(t, next) : undefined));
@@ -456,8 +521,8 @@ function planInstall(t, kaizen, stamp, now, overlay) {
   const created = settings === null ? lines.length > 0 || (prev?.settings.created ?? false) : prev?.settings.created ?? false;
 
   const overlayPath = overlay ? overlay.dir : prev?.overlay;
-  const manifest = { version: version(kaizen), installedAt: now.toISOString(), files: Object.fromEntries(Object.entries(files).sort()), hooks, backups, core, settings: { created }, ...(replaced.length ? { replaced } : {}), ...(overlayPath ? { overlay: overlayPath } : {}), ...(outputStyle ? { outputStyle } : {}) };
-  const same = (m) => JSON.stringify([m.version, m.files, m.hooks, m.backups, m.core, m.settings, m.overlay, m.outputStyle, m.replaced ?? []]);
+  const manifest = { version: version(kaizen), installedAt: now.toISOString(), files: Object.fromEntries(Object.entries(files).sort()), hooks, backups, core, settings: { created }, ...(replaced.length ? { replaced } : {}), ...(overlayPath ? { overlay: overlayPath } : {}), ...(outputStyle ? { outputStyle } : {}), ...(env ? { env } : {}) };
+  const same = (m) => JSON.stringify([m.version, m.files, m.hooks, m.backups, m.core, m.settings, m.overlay, m.outputStyle, m.replaced ?? [], m.env]);
   if (!prev || same(prev) !== same(manifest)) {
     const file = abs('kaizen/manifest.json');
     add(`${prev ? 'replace' : 'write'} kaizen/manifest.json`, () => {
@@ -505,12 +570,21 @@ function planUninstall(t, stamp) {
   const ours = m.outputStyle && settings?.outputStyle === m.outputStyle.value;
   const lines = [...gone.map((h) => `remove hook ${h.event} ${h.matcher} ${h.command}`), ...(settings ? restoreForeign(settings, m.replaced) : [])];
   if (ours) lines.push(revertStyle(settings, m.outputStyle));
+  // The KAIZEN_ROOT the install wrote goes unless the owner changed it since.
+  const recorded = m.env?.KAIZEN_ROOT;
+  const ownsRoot = isString(recorded) && settings?.env?.KAIZEN_ROOT === recorded;
+  if (ownsRoot) {
+    delete settings.env.KAIZEN_ROOT;
+    if (!Object.keys(settings.env).length) delete settings.env;
+    lines.push('remove env KAIZEN_ROOT');
+  }
   if (lines.length) {
     backup('settings.json', false);
     const save = Object.keys(settings).length === 0 && m.settings.created ? () => fs.rmSync(abs('settings.json')) : writeSettings(t, settings);
     lines.forEach((line, i) => add(line, i === 0 ? save : undefined));
   }
   if (m.outputStyle && !ours) add(settings ? 'keep owner-edited outputStyle' : 'outputStyle not restored: settings.json missing');
+  if (isString(recorded) && !ownsRoot) add('keep owner-edited env KAIZEN_ROOT');
 
   // The first backup of a path is the owner's original; a path already in use, or restored by an earlier entry, is skipped.
   const claimed = new Set();

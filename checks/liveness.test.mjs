@@ -82,6 +82,8 @@ function world({ comps = ['hook:g1', 'hook:g2'], pre = GUARDS.filter(([g]) => co
 const run = async (opts) => (await load()).liveness(opts);
 const lineOf = (r, id) => r.lines.find((l) => l.includes(` liveness-${id}:`));
 const state = (r, id) => (lineOf(r, id) || '').split(' ')[0];
+// A regular file where the projects folder should be: the path exists but cannot be scanned.
+const unreadableProjects = (w) => { const p = path.join(w.home, '.claude', 'projects'); fs.rmSync(p, { recursive: true }); fs.writeFileSync(p, 'not a folder'); };
 
 // Transcript line builders.
 const S = 's1';
@@ -300,9 +302,24 @@ test('scan evidence: a tool run, a skill and an agent from transcripts are LIVE;
 
 test('an unreadable transcript folder makes the scan-based components UNKNOWN', async () => {
   const w = world({ logs: { runs: [run1('g1', 'a', hours(2)), run1('g2', 'b', hours(2))] } });
-  fs.rmSync(path.join(w.home, '.claude', 'projects'), { recursive: true });
+  unreadableProjects(w);
   const r = await run(w);
   assert.match(lineOf(r, 'hook:g1'), /^UNKNOWN liveness-hook:g1: .*transcript scan/);
+});
+
+test('a missing projects folder reads as no transcripts yet: components with run evidence stay LIVE', async () => {
+  const w = world({ logs: { runs: [run1('g1', 'a', hours(2)), run1('g2', 'b', hours(2))] } });
+  fs.rmSync(path.join(w.home, '.claude', 'projects'), { recursive: true });
+  const r = await run(w);
+  assert.match(lineOf(r, 'hook:g1'), /^OK liveness-hook:g1/);
+  assert.ok(!r.lines.some((l) => l.includes('transcript scan failed')), r.lines.join('\n'));
+  assert.match(r.summary, /\(no transcripts yet\)$/);
+});
+
+test('an existing empty projects folder gives no no-transcripts suffix', async () => {
+  const w = world({ logs: { runs: [run1('g1', 'a', hours(2)), run1('g2', 'b', hours(2))] } });
+  const r = await run(w);
+  assert.doesNotMatch(r.summary, /no transcripts yet/);
 });
 
 test('owner tasks are appended from the owners file, else owner: none; OK lines have no owner', async () => {
@@ -362,7 +379,7 @@ test('ledger:close with ledger:audit: each closed task needs an audit row with i
 test('a failed transcript scan makes the self-evidence components UNKNOWN, not live', async () => {
   const w = world({ comps: ['check:liveness-scan'], triggers: { 'check:liveness-scan': { trigger: 'none', evidence: 'self', maxAgeDays: 7 } } });
   assert.equal(state(await run(w), 'check:liveness-scan'), 'OK');
-  fs.rmSync(path.join(w.home, '.claude', 'projects'), { recursive: true });
+  unreadableProjects(w);
   assert.match(lineOf(await run(w), 'check:liveness-scan'), /^UNKNOWN liveness-check:liveness-scan: .*transcript scan failed/);
 });
 
