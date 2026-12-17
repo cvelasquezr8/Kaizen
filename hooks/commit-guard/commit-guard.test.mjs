@@ -51,7 +51,7 @@ const BAD = mkRepo({ message: 'Added stuff' }); // HEAD holds a non-Conventional
 before(() => { fs.mkdirSync(R, { recursive: true }); fs.mkdirSync(SYS, { recursive: true }); });
 
 let n = 0;
-const send = (command, { tool = 'Bash', agent, cwd = REPO, mode = 'enforce', env = {}, raw, approved, terms, home } = {}) => new Promise((resolve) => {
+const send = (command, { tool = 'Bash', agent, cwd = REPO, mode = 'enforce', env = {}, raw, approved, terms, home, spawnCwd } = {}) => new Promise((resolve) => {
   const h = home ?? fs.mkdtempSync(path.join(root, 'home-'));
   if (mode === 'enforce') fs.writeFileSync(path.join(h, 'guards.json'), JSON.stringify({ guards: { 'commit-guard': { mode: 'enforce' } } }));
   if (mode === 'shipped') fs.copyFileSync(DEFAULT_CONFIG, path.join(h, 'guards.json'));
@@ -59,7 +59,7 @@ const send = (command, { tool = 'Bash', agent, cwd = REPO, mode = 'enforce', env
   if (approved !== null) { fs.mkdirSync(path.join(h, 'state'), { recursive: true }); fs.writeFileSync(path.join(h, 'state', 'approved-work.json'), typeof approved === 'string' ? approved : JSON.stringify(approved ?? APPROVED)); }
   const expanded = command.replace(/<REPO>/g, REPO).replace(/<BAD>/g, BAD).replace(/<R>/g, R);
   const input = raw ?? { hook_event_name: 'PreToolUse', session_id: `s${++n}`, cwd, tool_name: tool, tool_input: { command: expanded }, ...(agent ? { agent_id: 'a1', agent_type: agent } : {}) };
-  const p = spawn(process.execPath, [guard], { env: { ...process.env, KAIZEN_GUARD_HOME: h, KAIZEN_GUARD_TEMP_ROOT: SYS, ...env } });
+  const p = spawn(process.execPath, [guard], { env: { ...process.env, KAIZEN_GUARD_HOME: h, KAIZEN_GUARD_TEMP_ROOT: SYS, ...env }, ...(spawnCwd ? { cwd: spawnCwd } : {}) });
   let stdout = '';
   let stderr = '';
   p.stdout.on('data', (d) => { stdout += d; });
@@ -585,4 +585,212 @@ test('[owner-boundary] a staged environment file is still a staged-sensitive wou
   const r = await shipped('git commit -m "feat: x"', { cwd: repo });
   assert.deepEqual([r.status, r.stdout], [0, '']);
   assert.deepEqual(r.log.filter((l) => l.rule === 'staged-sensitive').map((l) => l.verdict), ['would-deny']);
+});
+
+// ---- wsl --exec: the commit runs inside Linux, so every git call of the guard runs there too ----
+// A fake wsl (KAIZEN_GUARD_WSL): it reads `[-d X] (--exec|-e) prog args...`, logs {distro, argv} as one JSON line, maps each argument that
+// starts with a single `/` onto the temp root (the "Linux" file system holding the test repos), runs the program, prints its output with
+// the temp root mapped back to `/` (as real WSL prints Linux paths, `--show-toplevel` included) and passes its status on.
+const wslLog = path.join(root, 'fake-wsl.log');
+const fakeWsl = path.join(root, 'fake-wsl.mjs');
+const rootRe = fwd(root).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+fs.writeFileSync(fakeWsl, `import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+const args = process.argv.slice(2);
+let i = 0;
+let distro = null;
+if (args[i] === '-d') { distro = args[i + 1]; i += 2; }
+if (args[i] !== '--exec' && args[i] !== '-e') { process.stderr.write('fake wsl: unsupported form\\n'); process.exit(2); }
+const argv = args.slice(i + 1);
+fs.appendFileSync(${JSON.stringify(wslLog)}, JSON.stringify({ distro, argv }) + '\\n');
+const mapped = argv.map((a) => (/^\\/(?!\\/)/.test(a) ? ${JSON.stringify(fwd(root))} + a : a));
+const r = spawnSync(mapped[0], mapped.slice(1), { stdio: ['inherit', 'pipe', 'inherit'], maxBuffer: 1 << 26 });
+process.stdout.write((r.stdout ?? Buffer.alloc(0)).toString('utf8').replace(new RegExp(${JSON.stringify(rootRe)}, 'gi'), ''));
+process.exit(r.status ?? 1);
+`);
+// The seam needs KAIZEN_GUARD_TEST=1. Unless a test passes its own list, every listed repo is approved as a WSL repo of the Ubuntu distro too.
+const unc = (repo, distro = 'Ubuntu') => `//wsl.localhost/${distro}/${path.basename(repo)}`;
+const wslSend = (command, opts = {}) => {
+  fs.writeFileSync(wslLog, '');
+  return send(command, { approved: APPROVED.map((e) => ({ ...e, repo: unc(e.repo) })), ...opts, env: { KAIZEN_GUARD_TEST: '1', ...opts.env, KAIZEN_GUARD_WSL: fakeWsl } });
+};
+const wslCalls = () => fs.readFileSync(wslLog, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+const lx = (repo) => `/${path.basename(repo)}`; // the repo as the fake Linux side addresses it
+const WSL = 'MSYS_NO_PATHCONV=1 wsl -d Ubuntu --exec git';
+
+test('[wsl] a commit through wsl --exec is checked: its message is denied, and every git call ran inside wsl', async () => {
+  const r = await wslSend(`${WSL} -C ${lx(REPO)} commit -m "fix: as agreed in the hub decision"`);
+  assert.equal(problem(r, 'deny', 'workflow-phrase'), '');
+  const calls = wslCalls();
+  assert.ok(calls.length >= 2, 'the repository state and the diff were read');
+  for (const c of calls) {
+    assert.equal(c.distro, 'Ubuntu');
+    assert.equal(c.argv[0], 'git');
+    assert.deepEqual(c.argv.slice(1, 8), ['--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'core.quotepath=off', '-C', lx(REPO)]);
+  }
+});
+
+test('[wsl] a clean message through wsl --exec is allowed with no output; no -d runs in the default distro', async () => {
+  assert.equal(silent(await wslSend(`${WSL} -C ${lx(REPO)} commit -m "fix: tidy the parser"`)), '');
+  assert.equal(silent(await wslSend(`wsl --exec git -C ${lx(REPO)} commit -m "fix: tidy the parser"`, { agent: 'worker' })), '');
+  assert.deepEqual(new Set(wslCalls().map((c) => c.distro)), new Set([null]));
+});
+
+test('[wsl] a message that is not Conventional is denied through wsl --exec, from Bash and from PowerShell', async () => {
+  assert.equal(problem(await wslSend(`wsl -d Ubuntu --exec git -C ${lx(REPO)} commit -m "Added stuff"`), 'deny', 'commit-format'), '');
+  assert.equal(problem(await wslSend(`wsl.exe -d Ubuntu --exec git -C ${lx(REPO)} commit -m "Added stuff"`, { tool: 'PowerShell' }), 'deny', 'commit-format'), '');
+});
+
+test('[wsl] the staged diff is read inside wsl: a token on an added line is denied', async () => {
+  const repo = mkRepo({ staged: { 'src/new.txt': `x = "${T.token}"\n` } });
+  const r = await wslSend(`${WSL} -C ${lx(repo)} commit -m "fix: x"`);
+  assert.equal(problem(r, 'deny', 'diff-secret-token'), '');
+  assert.ok(wslCalls().some((c) => c.argv.includes('diff')), 'the diff ran through wsl');
+});
+
+test('[wsl] the branch is read inside wsl: a commit on a protected branch is denied', async () => {
+  assert.equal(problem(await wslSend(`${WSL} -C ${lx(mkRepo({ branch: 'main' }))} commit -m "fix: x"`), 'deny', 'protected-branch'), '');
+});
+
+test('[wsl] -F reads the message file inside wsl, relative to the -C folder; an unreadable file is an ask', async () => {
+  write(root, 'wsl-msg.txt', 'fix: as agreed\n');
+  assert.equal(problem(await wslSend(`${WSL} -C ${lx(REPO)} commit -F /wsl-msg.txt`), 'deny', 'workflow-phrase'), '');
+  assert.deepEqual(wslCalls().filter((c) => c.argv[0] === 'cat').map((c) => c.argv), [['cat', '--', '/wsl-msg.txt']]);
+  write(REPO, 'rel-msg.txt', 'fix: as agreed\n');
+  assert.equal(problem(await wslSend(`${WSL} -C ${lx(REPO)} commit -F rel-msg.txt`), 'deny', 'workflow-phrase'), '');
+  assert.equal(problem(await wslSend(`${WSL} -C ${lx(REPO)} commit -F /no-such-msg.txt`), 'ask', 'unreadable-message'), '');
+  write(root, 'wsl-good.txt', 'fix: tidy the parser\n');
+  assert.equal(silent(await wslSend(`${WSL} -C ${lx(REPO)} commit -F /wsl-good.txt`)), '');
+});
+
+test('[wsl] -F - reads the heredoc of the line', async () => {
+  assert.equal(problem(await wslSend(`${WSL} -C ${lx(REPO)} commit -F - <<'EOF'\nadd things\nEOF`), 'deny', 'commit-format'), '');
+  assert.equal(silent(await wslSend(`${WSL} -C ${lx(REPO)} commit -F - <<'EOF'\nfix: tidy the parser\nEOF`)), '');
+});
+
+test('[wsl] a repository that is not named by an absolute Linux -C is an infrastructure failure, and nothing is allowed or run', async () => {
+  for (const cmd of [`${WSL} commit -m "fix: x"`, `${WSL} -C relative/dir commit -m "fix: x"`, `${WSL} -C '$HOME/x' commit -m "fix: x"`, `${WSL} -C '~/x' commit -m "fix: x"`,
+    `${WSL} -C ${lx(REPO)} -C '$HOME/x' commit -m "fix: x"`, `${WSL} -C <R> commit -m "fix: x"`]) {
+    const r = await wslSend(cmd);
+    assert.equal(r.status, 1, cmd);
+    assert.equal(r.stdout, '', cmd);
+    assert.match(r.stderr, /^commit-guard: .*absolute Linux path in -C/, cmd);
+    assert.deepEqual(wslCalls(), [], 'no git ran');
+  }
+});
+
+// Linux resolves `..` after a symlink physically and git -C changes folder one step at a time, so the chain is never normalized here:
+// the kernel resolves the one string exactly as the steps would.
+test('[wsl] a -C chain reaches git as one raw string: an absolute word replaces it, a relative word is appended, nothing is normalized', async () => {
+  const repo = mkRepo({ base: { 'sub/x.txt': 'x\n' } });
+  assert.equal(silent(await wslSend(`${WSL} -C ${lx(repo)} -C sub/.. commit -m "fix: tidy the parser"`)), '');
+  assert.ok(wslCalls().length >= 2 && wslCalls().every((c) => c.argv[7] === `${lx(repo)}/sub/..`), JSON.stringify(wslCalls().map((c) => c.argv.slice(0, 9))));
+  assert.equal(silent(await wslSend(`${WSL} -C /nowhere -C ${lx(repo)} -C ./sub -C .. commit -m "fix: tidy the parser"`)), '');
+  assert.ok(wslCalls().every((c) => c.argv[7] === `${lx(repo)}/./sub/..`), 'the last absolute word starts the chain again');
+});
+
+test('[wsl] a -F file relative to the -C chain is read through the same raw string', async () => {
+  const repo = mkRepo({ base: { 'sub/x.txt': 'x\n' } });
+  write(repo, 'sub/m.txt', 'fix: as agreed\n');
+  assert.equal(problem(await wslSend(`${WSL} -C ${lx(repo)} -C sub/.. commit -F sub/m.txt`), 'deny', 'workflow-phrase'), '');
+  assert.deepEqual(wslCalls().filter((c) => c.argv[0] === 'cat').map((c) => c.argv), [['cat', '--', `${lx(repo)}/sub/../sub/m.txt`]]);
+  assert.equal(problem(await wslSend(`${WSL} -C ${lx(repo)} commit -F ${lx(repo)}/sub/m.txt`), 'deny', 'workflow-phrase'), '');
+  assert.deepEqual(wslCalls().filter((c) => c.argv[0] === 'cat').map((c) => c.argv), [['cat', '--', `${lx(repo)}/sub/m.txt`]], 'an absolute -F is used as it is');
+});
+
+test('[wsl] GIT_DIR, GIT_INDEX_FILE, GIT_WORK_TREE and --git-dir/--work-tree are not supported inside wsl: infrastructure failure', async () => {
+  for (const cmd of [`wsl -d Ubuntu --exec env GIT_DIR=/x/.git git -C ${lx(REPO)} commit -m "fix: x"`, `wsl -d Ubuntu --exec env GIT_INDEX_FILE=/x git -C ${lx(REPO)} commit -m "fix: x"`,
+    `wsl -d Ubuntu --exec env GIT_WORK_TREE=/x git -C ${lx(REPO)} commit -m "fix: x"`, `${WSL} -C ${lx(REPO)} --git-dir=/x/.git commit -m "fix: x"`, `${WSL} -C ${lx(REPO)} --work-tree /x commit -m "fix: x"`]) {
+    const r = await wslSend(cmd);
+    assert.equal(r.status, 1, cmd);
+    assert.equal(r.stdout, '', cmd);
+    assert.match(r.stderr, /^commit-guard: .*(?:GIT_DIR|--git-dir)/, cmd);
+    assert.deepEqual(wslCalls(), [], 'no git ran');
+  }
+});
+
+test('[wsl] a Windows cd does not matter for a Linux -C, and a Linux folder is never tested as a Windows one (no missing-folder ask)', async () => {
+  assert.equal(silent(await wslSend(`cd <R>/no-such-windows-folder && ${WSL} -C ${lx(REPO)} commit -m "fix: tidy the parser"`, { cwd: R })), '');
+  const r = await wslSend(`${WSL} -C /no-such-linux-folder commit -m "fix: tidy the parser"`);
+  assert.deepEqual([r.status, r.stdout], [1, ''], 'git inside wsl fails: an infrastructure failure, not a missing-folder ask');
+  assert.match(r.stderr, /^commit-guard: git /);
+});
+
+test('[wsl] a wsl that goes through a Linux shell is not unwrapped: this guard sees no commit in it', async () => {
+  for (const cmd of [`wsl -- bash -c "git -C ${lx(REPO)} commit -m 'fix: as agreed'"`, `wsl bash -lc "git -C ${lx(REPO)} commit -m 'fix: as agreed'"`]) {
+    assert.equal(silent(await wslSend(cmd)), '', cmd);
+    assert.deepEqual(wslCalls(), [], 'nothing ran');
+  }
+});
+
+// A WSL repository has no Windows path, so an approved-work entry names it by its UNC form //wsl.localhost/<distro>/<Linux path>:
+// compared as written (backslashes turned into slashes, no trailing slash), case-sensitive, never folded or matched by a parent folder.
+test('[wsl] approval of a WSL commit needs the entry //wsl.localhost/<distro>/<path>, same distro and same case; the default distro has none', async () => {
+  const repo = mkRepo({ listed: false });
+  const entry = (name) => ({ repo: name, branch: 'feat/x', plan: 'plan.md', until: '2999-12-31' });
+  const cmd = `${WSL} -C ${lx(repo)} commit -m "fix: tidy the parser"`;
+  const base = path.basename(repo);
+  assert.equal(silent(await wslSend(cmd, { approved: [entry(unc(repo))] })), '');
+  assert.equal(silent(await wslSend(cmd, { approved: [entry(unc(repo).replace(/\//g, '\\'))] })), '', 'backslashes are accepted');
+  assert.equal(silent(await wslSend(cmd, { approved: [entry(`${unc(repo)}/`)] })), '', 'a trailing slash is ignored');
+  for (const [name, approved] of [['another distro', unc(repo, 'Debian')], ['another case', unc(repo).replace(base, base.toUpperCase())], ['another case of the distro', unc(repo, 'ubuntu')],
+    ['the Windows path', repo], ['a parent folder', '//wsl.localhost/Ubuntu']]) {
+    assert.equal(problem(await wslSend(cmd, { approved: [entry(approved)] }), 'deny', 'unapproved-work'), '', name);
+  }
+  assert.equal(problem(await wslSend(`wsl --exec git -C ${lx(repo)} commit -m "fix: tidy the parser"`, { approved: [entry(unc(repo))] }), 'deny', 'unapproved-work'), '', 'no -d: the distro is unknown');
+  assert.equal(silent(await wslSend(`wsl --exec git -C ${lx(repo)} commit -m "fix: tidy the parser"`, { agent: 'worker', approved: [] })), '', 'a subagent is not asked for approval');
+});
+
+test('[wsl] WSLENV that carries a GIT_ variable into Linux is an infrastructure failure; other names pass', async () => {
+  const cmd = `${WSL} -C ${lx(REPO)} commit -m "fix: tidy the parser"`;
+  for (const w of ['GIT_DIR/u', 'PATH/l:GIT_INDEX_FILE/p', 'git_work_tree', 'GIT_CONFIG_COUNT/u']) {
+    const r = await wslSend(cmd, { env: { WSLENV: w } });
+    assert.equal(r.status, 1, w);
+    assert.equal(r.stdout, '', w);
+    assert.match(r.stderr, /^commit-guard: .*WSLENV/, w);
+    assert.deepEqual(wslCalls(), [], 'no git ran');
+  }
+  assert.equal(silent(await wslSend(cmd, { env: { WSLENV: 'PATH/l:FOO/u' } })), '');
+});
+
+test('[wsl] KAIZEN_GUARD_WSL is a test seam: without KAIZEN_GUARD_TEST=1 it is ignored and the real wsl is looked up (and not found here)', async () => {
+  const empty = fs.mkdtempSync(path.join(root, 'nopath-'));
+  const pathKey = Object.keys(process.env).find((k) => k.toLowerCase() === 'path');
+  // Proof that this PATH reaches nothing: a program of the system folder (where wsl.exe lives) is not found either. Without it, stop before the hook runs.
+  const probe = spawnSync('hostname', [], { env: { ...process.env, [pathKey]: empty }, cwd: empty });
+  assert.equal(probe.error?.code, 'ENOENT', 'the system folder is not searched with this PATH, so wsl.exe is out of reach');
+  fs.writeFileSync(wslLog, '');
+  const r = await send(`${WSL} -C ${lx(REPO)} commit -m "fix: tidy the parser"`, { env: { KAIZEN_GUARD_WSL: fakeWsl, [pathKey]: empty }, spawnCwd: empty });
+  assert.deepEqual([r.status, r.stdout], [1, '']);
+  assert.match(r.stderr, /^commit-guard: git rev-parse could not run/);
+  assert.deepEqual(wslCalls(), [], 'the fake was not used');
+});
+
+test('[wsl] a cd inside wsl does not move the folder of a later Windows commit', async () => {
+  assert.equal(silent(await wslSend('wsl --exec bash -c "cd /no-such-linux-folder"; git commit -m "fix: tidy the parser"', { agent: 'worker' })), '');
+});
+
+test('[wsl] a reused message (-C HEAD, --amend --no-edit) is read inside wsl, and the revision cannot be taken for an option', async () => {
+  const bad = mkRepo({ message: 'Added stuff' });
+  assert.equal(problem(await wslSend(`${WSL} -C ${lx(bad)} commit -C HEAD`), 'deny', 'commit-format'), '');
+  assert.deepEqual(wslCalls().find((c) => c.argv.includes('log')).argv.slice(-5), ['log', '-1', '--format=%B', '--end-of-options', 'HEAD']);
+  assert.equal(problem(await wslSend(`${WSL} -C ${lx(bad)} commit --amend --no-edit`), 'deny', 'commit-format'), '');
+  assert.ok(wslCalls().some((c) => c.argv.includes('log')), 'the log ran through wsl');
+});
+
+test('[wsl] the first commit of a repository (no HEAD yet) on main is denied, the branch read inside wsl', async () => {
+  const fresh = fwd(path.join(root, `fresh${++made}`));
+  fs.mkdirSync(fresh, { recursive: true });
+  git(fresh, 'init', '-q', '-b', 'main');
+  write(fresh, 'a.txt', 'one\n');
+  git(fresh, 'add', 'a.txt');
+  assert.equal(problem(await wslSend(`${WSL} -C ${lx(fresh)} commit -m "fix: x"`, { agent: 'worker' }), 'deny', 'protected-branch'), '');
+  assert.ok(wslCalls().some((c) => c.argv.includes('symbolic-ref')), 'the branch name came from wsl git');
+});
+
+test('a reused revision is never read as an option: `commit -C --output=<file>` writes no file', async () => {
+  const out = fwd(path.join(root, 'reuse-output.txt'));
+  const r = await send(`git commit -C --output=${out} -m "fix: x"`);
+  assert.equal(fs.existsSync(out), false, 'git log did not write the file');
+  assert.deepEqual([r.status, r.stdout], [1, ''], 'the bad revision is a git failure');
 });

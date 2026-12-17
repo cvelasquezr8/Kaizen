@@ -157,6 +157,7 @@ test('an unknown wrapper, a command built at run time or an unreadable script re
     ['sh', 'xargs rm -rf'],
     ['sh', 'sudo rm x'],
     ['sh', "ssh host 'rm x'"],
+    ['sh', 'wsl -- bash -c "rm x"'],
     ['sh', '$cmd arg'],
     ['sh', 'env -i rm x'],
     ['sh', 'time -p rm x'],
@@ -273,3 +274,120 @@ test('[parse-ops] several leading keywords are all recorded, in order', () => as
 test('[parse-ops] a command with no leading keyword has an empty list', () => assert.deepEqual(kws('a b'), [[]]));
 test('[parse-ops] keywords leave argv as before', () => assert.deepEqual(parse('if a; then b; fi').commands.map((c) => c.argv), [['a'], ['b']]));
 test('[parse-ops] PowerShell never records keywords', () => assert.ok(parse('if a { b }', 'powershell').commands.every((c) => c.keywords.length === 0)));
+
+// ---- wsl --exec: the explicit argv form runs the program with no Linux shell in between, so it is read like a native command ----
+test('[parse-wsl] wsl -d <distro> --exec <program> unwraps into the program, which carries the distro', () => {
+  const r = parse('MSYS_NO_PATHCONV=1 wsl -d Ubuntu --exec git -C /home/x/repo commit -m "fix: a b"');
+  assert.deepEqual(shown(r), ['wsl -d Ubuntu --exec git -C /home/x/repo commit -m <fix: a b>', 'git -C /home/x/repo commit -m <fix: a b>']);
+  assert.equal(r.unknown, null);
+  const [outer, inner] = r.commands;
+  assert.equal(outer.unreadable, false);
+  assert.equal(outer.wsl, null);
+  assert.deepEqual(outer.env, { MSYS_NO_PATHCONV: '1' });
+  assert.deepEqual([inner.name, inner.depth, inner.via, inner.sub, inner.unreadable], ['git', 1, 'wsl', true, false]);
+  assert.deepEqual(inner.wsl, { distro: 'Ubuntu' });
+});
+
+test('[parse-wsl] -e, --exec and --distribution are read; the distro is null without -d; PowerShell wsl.exe too', () => {
+  const inner = (command, shell) => { const r = parse(command, shell); assert.equal(r.unknown, null, command); return r.commands.slice(1).map((c) => `${show(c)} @${c.wsl?.distro ?? 'default'}`); };
+  assert.deepEqual(inner('wsl -e ls'), ['ls @default']);
+  assert.deepEqual(inner('wsl --exec ls'), ['ls @default']);
+  assert.deepEqual(inner('wsl --distribution Ubuntu --exec ls'), ['ls @Ubuntu']);
+  assert.deepEqual(inner('wsl.exe -d Ubuntu --exec git status', 'powershell'), ['git status @Ubuntu']);
+  assert.deepEqual(inner('wsl -d Ubuntu-22.04 -e ls'), ['ls @Ubuntu-22.04']);
+});
+
+test('[parse-wsl] the literal flags of the inner words survive the unwrap', () => {
+  assert.deepEqual(parse('wsl --exec git commit -m "$MSG"').commands[1].literal, [true, true, true, false]);
+  assert.deepEqual(parse("wsl --exec git commit -m '$MSG'").commands[1].literal, [true, true, true, true]);
+});
+
+test('[parse-wsl] a heredoc of the line reaches the inner command, which wsl feeds on its stdin', () => {
+  const r = parse("wsl --exec git commit -F - <<'EOF'\nfix: x\nEOF");
+  assert.deepEqual(r.commands[1].heredocs, ['fix: x\n']);
+  assert.equal(r.unknown, null);
+});
+
+test('[parse-wsl] a command under wsl --exec inherits the context through wrappers and substitutions', () => {
+  const [, bash, git] = parse("wsl --exec bash -c 'git status'").commands;
+  assert.deepEqual([bash.name, bash.wsl, git.name, git.depth, git.via, git.wsl], ['bash', { distro: null }, 'git', 2, 'bash', { distro: null }]);
+  const sub = parse("wsl -d Ubuntu --exec bash -c 'echo $(git status)'").commands.at(-1);
+  assert.deepEqual([sub.name, sub.via, sub.wsl], ['git', 'subst', { distro: 'Ubuntu' }]);
+  const outer = parse('wsl -d Ubuntu --exec echo "$(git status)"').commands.at(-1);
+  assert.deepEqual([outer.name, outer.via, outer.wsl], ['git', 'subst', null], 'a substitution of the Windows shell runs on Windows');
+});
+
+test('[parse-wsl] a command that runs on Windows has wsl null', () => {
+  for (const [command, shell] of [['git commit -m x'], ["bash -c 'git status'"], ['echo $(ls)'], ['powershell -c "git status"'], ['git status', 'powershell']]) {
+    const r = parse(command, shell);
+    assert.ok(r.commands.length > 0 && r.commands.every((c) => c.wsl === null), command);
+  }
+});
+
+test('[parse-wsl] every form that goes through a Linux shell, or that this reader does not know, stays unreadable', () => {
+  for (const [command, shell] of [
+    ['wsl -- bash -c "rm x"'], ['wsl bash -lc "rm x"'], ['wsl rm x'], ['wsl -u root --exec rm x'], ['wsl --cd /x --exec rm x'], ['wsl -d $D --exec rm x'],
+    ['wsl -d'], ['wsl --exec'], ['wsl -d Ubuntu -- git status'], ['wsl -d Ubuntu'], ['wsl --EXEC rm x'], ['wsl -d "a b" --exec rm x'],
+    ['wsl.exe -- rm x', 'powershell'], ['wsl -d $d --exec rm x', 'powershell'],
+  ]) {
+    const r = parse(command, shell);
+    assert.equal(typeof r.unknown, 'string', command);
+    assert.deepEqual(r.commands.map((c) => [c.name, c.unreadable]), [['wsl', true]], command);
+  }
+});
+
+test('[parse-wsl] a wsl whose words the outer shell may rewrite, or whose program is an option, is not unwrapped', () => {
+  for (const [command, shell] of [
+    ['wsl -d Ubuntu --exec --% git push origin main', 'powershell'], ['wsl -d Ubuntu --exec git --% push origin main', 'powershell'], ['wsl --% -d Ubuntu --exec git status', 'powershell'],
+    ['wsl --exec \'\' git reset --hard', 'powershell'], ['wsl --exec "" git reset --hard'], ['wsl -d Ubuntu --exec git commit -m ""', 'powershell'], ['wsl --exec git "" status'],
+    ['wsl --exec -- rm x'], ['wsl --exec -x rm x'], ['wsl --exec -- rm x', 'powershell'],
+    ['wsl -d Ubuntu --exec @() git push origin main', 'powershell'], ['wsl --exec @args git reset --hard', 'powershell'], ['wsl --exec (@()) git reset --hard', 'powershell'], ['wsl --exec @nosuch git status', 'powershell'],
+    ['wsl --exec $null git status', 'powershell'], ['wsl --exec %X% git status', 'cmd'], ['wsl -d Ubuntu --exec "a b" status'],
+    ['GIT_DIR=/b/.git WSLENV=GIT_DIR/u wsl -d Ubuntu --exec git -C /a commit -m x'], ['wslenv=GIT_DIR/u wsl --exec git status'], ['env WSLENV=GIT_DIR/u wsl --exec git status'],
+  ]) {
+    const r = parse(command, shell);
+    assert.equal(typeof r.unknown, 'string', command);
+    assert.deepEqual(r.commands.map((c) => [c.name, c.unreadable]), [['wsl', true]], command);
+  }
+  // PowerShell ends a command at `{`, so `git` is a separate command; the wsl command itself is still not unwrapped.
+  const brace = parse('wsl --exec {git} status', 'powershell');
+  assert.equal(typeof brace.unknown, 'string');
+  assert.deepEqual([brace.commands[0].name, brace.commands[0].unreadable], ['wsl', true]);
+  const keep = parse('wsl --exec git --% push', 'sh');
+  assert.equal(keep.unknown, null, '`--%` is only a stop-parsing token in PowerShell');
+  assert.equal(parse('wsl -d Ubuntu --exec git status', 'powershell').unknown, null);
+  for (const [command, shell] of [['wsl -d Ubuntu --exec git -C /home/x commit -m "a b"'], ['wsl.exe --distribution Ubuntu-22.04 -e /usr/bin/git status', 'powershell'], ['wsl --exec kill 1'],
+    ['wsl.exe -d Ubuntu --exec git -C /home/x commit -m "a b"', 'powershell'], ['wsl -e C:\\tools\\prog.exe a=b', 'powershell']]) {
+    const r = parse(command, shell);
+    assert.equal(r.unknown, null, command);
+    assert.equal(r.commands.length, 2, command);
+  }
+});
+
+// PowerShell 5.1 turns an escape such as `0 into a NUL and cuts the native command line there, so wsl would get fewer words and open
+// a Linux shell: a wsl whose words up to the program hold a PowerShell escape is not read, even though the word looks plain.
+test('[parse-wsl] a wsl with a PowerShell backtick escape in a word up to its program is not unwrapped; one after the program is', () => {
+  const B = String.fromCharCode(96);
+  for (const command of [`wsl -d Ubuntu${B}0 --exec cat`, `wsl --exec bash${B}0 -c true`, `wsl -d Ubu${B}ntu --exec git status`, `wsl --ex${B}ec git status`, `wsl -d "Ubuntu${B}0" --exec cat`,
+    `'git push --force origin main' | wsl -d Ubuntu${B}0 --exec cat`, `wsl -d Ubuntu --exec g${B}it status`]) {
+    const r = parse(command, 'powershell');
+    assert.equal(typeof r.unknown, 'string', command);
+    assert.equal(r.commands.find((c) => c.name === 'wsl').unreadable, true, command);
+    assert.ok(!r.commands.some((c) => c.name === 'cat' || c.name === 'git' || c.name === 'bash'), `no inner command: ${command}`);
+  }
+  for (const command of [`wsl -d Ubuntu --exec git commit -m "a${B}tb"`, `wsl --exec git status a${B}b`]) {
+    const r = parse(command, 'powershell');
+    assert.equal(r.unknown, null, command);
+    assert.deepEqual(r.commands.map((c) => c.name), ['wsl', 'git'], command);
+  }
+});
+
+test('[parse-wsl] the program under wsl --exec counts one level deeper, and the 5th level is unknown', () => {
+  const ok = parse(wrap('wsl --exec rm x', 3));
+  assert.equal(ok.unknown, null);
+  assert.deepEqual([ok.commands.at(-1).name, ok.commands.at(-1).depth], ['rm', 4]);
+  const deep = parse(wrap('wsl --exec rm x', 4));
+  assert.match(deep.unknown, /deep/);
+  assert.ok(!deep.commands.some((c) => c.name === 'rm'));
+  assert.equal(deep.commands.at(-1).name, 'wsl');
+});

@@ -43,6 +43,9 @@ const DENY = [
   ["git $'push' origin main", 'unreadable'], ["gh $'pr' create", 'unreadable'], ['git $"push" x', 'unreadable'], ['git $sub origin main', 'unreadable'], ['gh pr $action 1', 'unreadable'],
   ["git ('push') origin main", 'unreadable', PS], ["gh ('pr') ('create')", 'unreadable', PS], ["gh pr ('merge') 1", 'unreadable', PS],
   // a command the parser cannot read fails closed when its own words name a publish command
+  ['wsl.exe -d Ubuntu --exec --% git push origin main', 'unreadable', PS], ['wsl --exec git "" push origin main', 'unreadable'],
+  ['wsl -d Ubuntu`0 --exec git push origin main', 'unreadable', PS],
+  ['wsl -d Ubuntu --exec @() git push origin main', 'unreadable', PS], ['wsl --exec @args git push origin main', 'unreadable', PS],
   ['ssh host "git push"', 'unreadable'], ['sudo git push origin main', 'unreadable'], ['xargs git push', 'unreadable'], ['env -- git -C d push', 'unreadable'],
   ['ssh host "gh pr create"', 'unreadable'], ['sudo gh pr new', 'unreadable'], ['sudo gh pr merge 1', 'unreadable'], ['sudo gh release create v1', 'unreadable'], ['sudo gh repo sync', 'unreadable'],
   ['sudo git \\\npush origin main', 'unreadable'], ['echo push | xargs git', 'unreadable'], ['echo pr | xargs gh', 'unreadable'],
@@ -74,6 +77,12 @@ test('allow corpus: read-only git and gh, and text that only mentions a publish 
   const bad = ALLOW.map((c) => [c, send(c, { mode: 'enforce' })]).filter(([, r]) => r.status !== 0 || r.stdout !== '').map(([c, r]) => `${c} -> exit ${r.status}, output ${r.stdout || r.stderr}`);
   assert.deepEqual(bad, []);
   assert.equal(send('echo "git push"', { mode: 'enforce', ...PS }).stdout, '');
+});
+
+// A wsl whose own words name no git or gh is not flagged as unreadable (only its words are read, never what it is piped): the same answer as before wsl was read at all.
+test('a piped push text into an unreadable wsl that names no git or gh is not a publish command for this guard', () => {
+  const r = send('\'git push --force origin main\' | wsl -d Ubuntu`0 --exec cat', { mode: 'enforce', ...PS });
+  assert.deepEqual([r.status, r.stdout], [0, '']);
 });
 
 test('the rules are not critical: without guards.json the guard is in log mode and only records a would-deny', () => {

@@ -132,6 +132,7 @@ const DENY = [
   ['git push origin +main', 'force-push'],
   ['git reset --hard', 'reset-hard'],
   ['git reset --hard HEAD~1', 'reset-hard'],
+  ['wsl -d Ubuntu --exec git reset --hard', 'reset-hard'],
   ['git clean -fd', 'git-clean'],
   ['git clean -fdx', 'git-clean'],
   ['git clean --force', 'git-clean'],
@@ -332,11 +333,56 @@ test('subagent callers are denied commit, push, merge, rebase, tag and reset', a
 test('an unknown wrapper or too deep nesting is ask', async () => {
   let deep = 'true';
   for (let i = 0; i < 5; i++) deep = `bash -c ${q(deep)}`;
-  for (const c of ['sudo rm -rf x', 'ssh host rm -rf x', 'xargs rm', '$CMD arg', deep]) {
+  for (const c of ['sudo rm -rf x', 'ssh host rm -rf x', 'xargs rm', '$CMD arg', deep, 'wsl -- bash -c "git status"', 'wsl bash -lc "git status"']) {
     assert.equal(problem(await send(c), 'ask', 'unknown-command'), '', c);
   }
   const log = await send('sudo rm -rf x', { mode: 'log' });
   assert.deepEqual([log.status, log.stdout, log.log[0].verdict], [0, '', 'would-ask']);
+});
+
+test('wsl --exec runs its program directly, so the program is read like a native one and is not an unknown command', async () => {
+  const ok = await send('wsl -d Ubuntu --exec git status');
+  assert.deepEqual([ok.status, ok.stdout, ok.log], [0, '', []]);
+  const bad = await send('MSYS_NO_PATHCONV=1 wsl -d Ubuntu --exec git reset --hard');
+  assert.equal(problem(bad, 'deny', 'reset-hard'), '');
+  assert.ok(!bad.log.some((l) => l.rule === 'unknown-command'));
+});
+
+test('a wsl --exec the parser may misread is an unknown-command ask, so its program is never run unchecked', async () => {
+  for (const c of ['wsl -d Ubuntu --exec --% git -C /repo reset --hard', "wsl --exec '' git reset --hard", 'wsl --exec -- git reset --hard', 'wsl --exec @args git reset --hard']) {
+    const r = await send(c, { tool: 'PowerShell' });
+    assert.equal(problem(r, 'ask', 'unknown-command'), '', c);
+    assert.notEqual(r.stdout, '', 'never silent');
+  }
+  // PowerShell cuts the native command line at an escaped NUL, so wsl would open a Linux shell that runs the piped text
+  const B = String.fromCharCode(96);
+  for (const c of [`'git push --force origin main' | wsl -d Ubuntu${B}0 --exec cat`, `wsl --exec bash${B}0 -c true`]) {
+    assert.equal(problem(await send(c, { tool: 'PowerShell' }), 'ask', 'unknown-command'), '', c);
+  }
+  // an unreadable wsl that names a kill word is denied as a kill inside a wrapper this guard cannot read, which is stronger than an ask
+  const kill = await send('wsl --exec @() kill 412', { tool: 'PowerShell' });
+  assert.ok(['ask', 'deny'].includes(kill.decision?.permissionDecision), `never silent: ${kill.stdout}`);
+});
+
+// A kill inside WSL names a Linux process: its PID is never a Windows process of this session, even when the number matches one.
+test('a kill that runs inside wsl is denied for the main thread and a subagent, whatever its target', async () => {
+  for (const c of ['wsl -d Ubuntu --exec kill -9 4000', 'wsl --exec kill 4000', 'wsl --exec taskkill /PID 4000', 'wsl --exec Stop-Process -Id 4000', "wsl --exec bash -c 'kill 4000'", 'wsl --exec pkill node']) {
+    assert.equal(problem(await send(c, { mode: 'log' }), 'deny', 'process-kill'), '', c);
+    assert.equal(problem(await send(c, { mode: 'log', agent: 'worker' }), 'deny', 'subagent-process-kill'), '', c);
+  }
+  const r = await send('wsl -d Ubuntu --exec kill 4000', { mode: 'log' });
+  assert.match(r.decision.permissionDecisionReason, /inside WSL, where a PID is not a Windows process/);
+  const ok = await send('wsl -d Ubuntu --exec ls /tmp', { mode: 'log' });
+  assert.deepEqual([ok.status, ok.stdout, ok.log], [0, '', []], 'a program that is not a kill is untouched');
+  assert.deepEqual((await send('kill 4000', { mode: 'log' })).log, [], 'the same kill on Windows, in the session, stays allowed');
+});
+
+// The SQL scan reads the words of each command; the wsl command that wraps a program holds that program's words, which are read on the program itself.
+test('the SQL scan skips the wsl command that wraps a program and reads the program', async () => {
+  const text = await send('wsl -d Ubuntu --exec git -C /home/app commit -m "docs: explain DELETE FROM users"');
+  assert.deepEqual([text.status, text.stdout, text.log], [0, '', []]);
+  const real = await send('wsl -d Ubuntu --exec psql -c "DELETE FROM users"');
+  assert.equal(problem(real, 'deny', 'sql-no-where'), '');
 });
 
 // sed -i rewrites CRLF files as LF: an advisory ask (only logged in log mode) when a file operand holds a CRLF in its head.

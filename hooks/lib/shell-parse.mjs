@@ -1,11 +1,12 @@
 // Shell command parser for the guard hooks. It does not run or expand anything: it splits a command line into simple
 // commands the way bash, PowerShell and cmd would, and looks inside the wrappers that run another command line
-// (bash -c, eval, $( ), backticks, heredoc bodies, powershell -Command / -EncodedCommand, cmd /c, find -exec).
+// (bash -c, eval, $( ), backticks, heredoc bodies, powershell -Command / -EncodedCommand, cmd /c, find -exec,
+// wsl [-d <distro>] --exec <program> <args...>).
 //
 //   parse(command, shell = 'sh')  // shell: 'sh' | 'powershell' | 'cmd'
 //   -> { hatch, commands, unknown }
 //   hatch    = { rule, reason } read from line 1 only, or null (see guard-core parseHatch)
-//   commands = [{ argv, name, env, redirects: [{ op, target }], heredocs: [body], depth, shell, via, sub, literal, cuts, op, keywords, unreadable }]
+//   commands = [{ argv, name, env, redirects: [{ op, target }], heredocs: [body], depth, shell, via, sub, literal, cuts, op, keywords, wsl, unreadable }]
 //              name = lowercase program name without folder or .exe/.cmd/.bat/.com; depth = how many wrappers deep;
 //              via = what unwrapped it ('' at top level, 'subst' for $( ) and backticks, else the wrapper's name);
 //              sub = true inside a ( ) group, a pipeline (bash) or any wrapper or substitution (a `cd` there does not move the shell);
@@ -14,7 +15,14 @@
 //              PowerShell binds as a list (always [] outside PowerShell); unreadable = true when this command runs something
 //              the parser cannot read (sudo, xargs, ssh ..., a name built at run time, env with an option), so its argv is all there is;
 //              op = the operator that ended the command (`&&` `||` `;` `|` `&` `(` `)` newline, or '' at the end of the text);
-//              keywords = the leading keywords dropped from argv (`if`, `then`, `do`, `{` ...), in bash only.
+//              keywords = the leading keywords dropped from argv (`if`, `then`, `do`, `{` ...), in bash only;
+//              wsl = null for a command that runs on Windows, or { distro } (the name, or null for the default distro) for one that
+//              runs inside WSL, because it follows `wsl [-d <distro>] --exec` (via 'wsl', depth one more than the wsl command, read as
+//              `sh`; its literal and cuts come from the outer shell, so from PowerShell when that is the outer shell) or sits under
+//              such a command (a wrapper or substitution inherits it). Only that argv form is read: `wsl -- ...`, `wsl bash -lc ...`,
+//              `-u`, `--cd` and the like go through a Linux shell, so that wsl command is unreadable; so is one with an empty word, a
+//              PowerShell `--%` word, a PowerShell backtick escape in a word up to the program, a word up to the program that is not
+//              plain literal text, a program that starts with `-` or a WSLENV in its own env prefix.
 //   unknown  = null, or the first reason a part could not be read (unknown wrapper, command built at run time,
 //              more than MAX_DEPTH levels). A guard answers ask for it.
 // shortcut: variables are never expanded (a word keeps its raw text, `$HOME` included), `$'..'` quoting and PowerShell
@@ -27,7 +35,7 @@ const KEYWORDS = new Set(['if', 'then', 'elif', 'else', 'do', 'while', 'until', 
 const PASS = new Set(['env', 'command', 'exec', 'nohup', 'time', 'builtin']); // run the next command as it is
 const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'ash']);
 // Programs that run another command line this parser cannot read.
-const UNREADABLE = new Set(['xargs', 'sudo', 'su', 'doas', 'ssh', 'wsl', 'watch', 'timeout', 'nice', 'setsid', 'stdbuf', 'busybox', 'ionice', 'taskset', 'chroot', 'unbuffer', 'start', 'start-process', 'invoke-expression', 'iex', 'invoke-command', 'icm']);
+const UNREADABLE = new Set(['xargs', 'sudo', 'su', 'doas', 'ssh', 'watch', 'timeout', 'nice', 'setsid', 'stdbuf', 'busybox', 'ionice', 'taskset', 'chroot', 'unbuffer', 'start', 'start-process', 'invoke-expression', 'iex', 'invoke-command', 'icm']);
 const PS_TAKES_ARG = /^-(executionpolicy|ep|windowstyle|w|inputformat|outputformat|version|configurationname|workingdirectory|wd|psconsolefile|encodedarguments)$/i;
 
 const quote = (w) => `'${w.replace(/'/g, "'\\''")}'`;
@@ -51,7 +59,7 @@ export function gitArgs(argv) {
   return { sub: argv[i], rest: argv.slice(i + 1), dirs, gitDir, workTree };
 }
 
-const blank = () => ({ words: [], lit: [], cuts: [], sub: false, redirects: [], heredocs: [], subs: [], op: '' });
+const blank = () => ({ words: [], lit: [], cuts: [], esc: [], sub: false, redirects: [], heredocs: [], subs: [], op: '' });
 const dynamic = (w, shell) => (shell === 'sh' ? /[$`]/ : shell === 'powershell' ? /^\$/ : /%/).test(w);
 
 // Index just past the heredoc that starts at `<<` in t (its body and closing delimiter line), or i + 2 when it has no delimiter.
@@ -115,6 +123,7 @@ function split(input, shell) {
   let piped = false; // the command before the `|` just read
   let dyn = false; // the word in progress holds something the shell would expand
   let cuts = []; // where the word in progress has an unquoted PowerShell comma
+  let escd = false; // PowerShell only: a backtick escape consumed a character of the word in progress (quoted or not); read only by wslExec
   let i = 0;
   const add = (t) => { word = (word ?? '') + t; };
   const push = () => {
@@ -127,11 +136,13 @@ function split(input, shell) {
       cur.words.push(word);
       cur.lit.push(!dyn);
       cur.cuts.push(cuts);
+      cur.esc.push(escd);
     }
     word = null;
     quoted = false;
     dyn = false;
     cuts = [];
+    escd = false;
   };
   const end = (op = '') => {
     const pipe = op === '|';
@@ -172,7 +183,7 @@ function split(input, shell) {
     if (c === '#' && !(shell === 'cmd') && word === null) { while (i < s.length && s[i] !== '\n') i++; continue; }
     if (c === esc) {
       const n = s[i + 1];
-      if (n !== undefined && n !== '\n') add(n);
+      if (n !== undefined && n !== '\n') { add(n); escd ||= ps; }
       i += n === undefined ? 1 : 2;
       continue;
     }
@@ -202,7 +213,7 @@ function split(input, shell) {
         if (r && shell !== 'cmd') takeSubst(r);
         else if (d === '"') { add('"'); i += 2; } else if (d === esc && esc !== '^') {
           const n = s[i + 1];
-          if (sh && !'"\\$`\n'.includes(n ?? '')) { add(d); i++; } else { if (n !== '\n') add(n ?? ''); i += 2; }
+          if (sh && !'"\\$`\n'.includes(n ?? '')) { add(d); i++; } else { if (n !== '\n') { add(n ?? ''); escd ||= ps && n !== undefined; } i += 2; }
         } else { dyn ||= dynamic(d, shell); add(d); i++; }
       }
       i++;
@@ -292,7 +303,32 @@ function unwrap({ argv, name, heredocs }, out) {
   return [];
 }
 
-function handle(raw, shell, depth, via, out) {
+// `wsl [-d <distro>] -e|--exec <program> <args...>`: the one form of wsl that starts the program itself, with no Linux shell
+// between, so its words are the program's own argv. Any other first word (`--`, `-u`, `--cd`, a bare program, a missing value)
+// goes through a shell this parser cannot read. The words up to and including the program must be plain: literal and made only of
+// WSL_WORD characters, so nothing the outer shell could expand, drop or rewrite before wsl sees it (PowerShell 5.1 drops `@()`,
+// `@args`, `$null` and empty words from a native call, and removes `--%`); the program also must not start with `-` (it would be an
+// option of wsl). An empty word or a PowerShell `--%` word anywhere after the program shifts its arguments the same way, so it is
+// not read either. A word up to the program that held a PowerShell backtick escape (`escd[i]`) is not read: PowerShell 5.1 turns an
+// escaped `0 into a NUL and cuts the native command line there, so wsl gets fewer words and opens a Linux shell, while the word
+// itself still looks plain; a backtick after the program is left alone, as for a native command. Returns { at, distro } (at = index
+// of the program in argv) or null.
+const WSL_WORD = /^[A-Za-z0-9_.\/\\:+~=-]+$/;
+function wslExec(argv, literal, shell, escd) {
+  if (argv.some((w) => w === '' || (shell === 'powershell' && w === '--%'))) return null;
+  let i = 1;
+  let distro = null;
+  if (argv[i] === '-d' || argv[i] === '--distribution') {
+    if (!literal[i + 1] || !/^[\w.-]+$/.test(argv[i + 1])) return null;
+    distro = argv[i + 1];
+    i += 2;
+  }
+  if (!((argv[i] === '-e' || argv[i] === '--exec') && argv[i + 1] !== undefined && !argv[i + 1].startsWith('-'))) return null;
+  for (let j = 1; j <= i + 1; j++) if (!literal[j] || !WSL_WORD.test(argv[j]) || (shell === 'powershell' && escd[j])) return null;
+  return { at: i + 1, distro };
+}
+
+function handle(raw, shell, depth, via, out, wsl) {
   const argv = raw.words.slice();
   const env = {};
   const keywords = [];
@@ -310,22 +346,32 @@ function handle(raw, shell, depth, via, out) {
   if (argv.length) {
     const name = argv[0].replace(/^.*[\\/]/, '').toLowerCase().replace(/\.(exe|cmd|bat|com)$/, '');
     const skip = raw.words.length - argv.length; // env prefixes and keywords were dropped from the front
-    const cmd = { argv, name, env, redirects: raw.redirects, heredocs: raw.heredocs, depth, shell, via, sub: raw.sub || depth > 0, literal: raw.lit.slice(skip), cuts: raw.cuts.slice(skip), op: raw.op, keywords, unreadable: unreadable || dynamic(argv[0], shell) || UNREADABLE.has(name) };
+    const literal = raw.lit.slice(skip);
+    // WSLENV on the wsl command itself can carry any variable (GIT_DIR ...) into Linux, so that wsl is not read either.
+    const exec = name === 'wsl' && !Object.keys(env).some((k) => k.toUpperCase() === 'WSLENV') ? wslExec(argv, literal, shell, raw.esc.slice(skip)) : null;
+    const cannot = UNREADABLE.has(name) || (name === 'wsl' && !exec);
+    const cmd = { argv, name, env, redirects: raw.redirects, heredocs: raw.heredocs, depth, shell, via, sub: raw.sub || depth > 0, literal, cuts: raw.cuts.slice(skip), op: raw.op, keywords, wsl: wsl ?? null, unreadable: unreadable || dynamic(argv[0], shell) || cannot };
     out.commands.push(cmd);
     if (dynamic(argv[0], shell)) out.unknown ??= 'the command name is built at run time';
-    else if (UNREADABLE.has(name)) out.unknown ??= `${name} runs a command line that cannot be read`;
-    else for (const item of unwrap(cmd, out)) walk(item.text, item.shell, depth + 1, name, out);
+    else if (cannot) out.unknown ??= `${name} runs a command line that cannot be read`;
+    else if (exec) {
+      // The program runs inside WSL with the words as they were read, and gets the line's heredocs (wsl passes its stdin on). The
+      // redirects and substitutions of the line stay with the wsl command: the Windows shell runs them. In PowerShell the
+      // word flags and comma cuts come from PowerShell's own reading of the line.
+      if (depth + 1 > MAX_DEPTH) out.unknown ??= `commands nested more than ${MAX_DEPTH} levels deep`;
+      else handle({ words: argv.slice(exec.at), lit: literal.slice(exec.at), cuts: cmd.cuts.slice(exec.at), esc: raw.esc.slice(skip + exec.at), sub: true, redirects: [], heredocs: raw.heredocs, subs: [], op: raw.op }, 'sh', depth + 1, 'wsl', out, { distro: exec.distro });
+    } else for (const item of unwrap(cmd, out)) walk(item.text, item.shell, depth + 1, name, out, wsl);
   }
-  for (const sub of raw.subs) walk(sub, shell, depth + 1, 'subst', out);
+  for (const sub of raw.subs) walk(sub, shell, depth + 1, 'subst', out, wsl);
 }
 
-function walk(text, shell, depth, via, out) {
+function walk(text, shell, depth, via, out, wsl) {
   if (depth > MAX_DEPTH) { out.unknown ??= `commands nested more than ${MAX_DEPTH} levels deep`; return; }
-  for (const raw of split(text, shell)) handle(raw, shell, depth, via, out);
+  for (const raw of split(text, shell)) handle(raw, shell, depth, via, out, wsl);
 }
 
 export function parse(command, shell = 'sh') {
   const out = { hatch: parseHatch(command), commands: [], unknown: null };
-  walk(typeof command === 'string' ? command : '', shell, 0, '', out);
+  walk(typeof command === 'string' ? command : '', shell, 0, '', out, null);
   return out;
 }

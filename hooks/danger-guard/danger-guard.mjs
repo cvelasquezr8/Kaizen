@@ -249,7 +249,8 @@ function analyze(ctx) {
     const why = (m) => add(killRule, 'deny', `Process kill ${m}.`,
       `kill one process by a literal PID that you started (taskkill /PID <n>, Stop-Process -Id <n>, kill <n>); never by name, as a tree or with a target built at run time.${isMain ? '' : ' A subagent has no hatch: ask the orchestrator; the hatch needs the owner words in quotes.'}`);
     const words = c.argv.map(baseName);
-    if (c.unreadable && (words.some((w) => KILL_WORDS.has(w)) || (words.includes('wmic') && low.some((a) => /^(delete|terminate)$/.test(a))))) why('inside a wrapper this guard cannot read');
+    if (c.wsl && KILL_WORDS.has(c.name)) why('inside WSL, where a PID is not a Windows process'); // never a PID of this session, so it is never checked against its process table
+    else if (c.unreadable && (words.some((w) => KILL_WORDS.has(w)) || (words.includes('wmic') && low.some((a) => /^(delete|terminate)$/.test(a))))) why('inside a wrapper this guard cannot read');
     else if (c.name === 'taskkill') {
       const pids = [];
       let wide = '';
@@ -341,7 +342,7 @@ function analyze(ctx) {
     else if (c.name === 'git') git(c);
     else if (c.name === 'sed') sed(c);
     else kill(c);
-    if (c.name !== 'git' && !sqlData(c, k)) {
+    if (c.name !== 'git' && !(c.name === 'wsl' && !c.unreadable) && !sqlData(c, k)) { // an unwrapped wsl only holds its program's words, which are scanned on the program
       const stmt = [...c.argv.slice(1), ...c.heredocs].flatMap((text) => [...hollow(text).matchAll(SQL)]);
       if (stmt.some((m) => !/\bwhere\b/i.test(m[0].replace(/--[^\n]*/g, ' ')))) add('sql-no-where', 'deny', 'DELETE or UPDATE without a WHERE clause.', 'add a WHERE clause that names the rows, or run it on a copy first.');
     }
