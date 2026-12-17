@@ -475,15 +475,23 @@ function planInstall(t, kaizen, stamp, now, overlay) {
   const foreign = takeForeign(next, wanted, !prev);
   const replaced = [...(prev?.replaced ?? []), ...foreign];
   const added = [];
+  const updated = [];
   next.hooks = next.hooks || {};
   for (const { event, group, command } of wanted) {
     const list = next.hooks[event] = next.hooks[event] || [];
-    if (list.some((x) => (Array.isArray(x?.hooks) ? x.hooks : []).some((h) => h?.command === command))) continue;
+    const live = list.flatMap((x) => (Array.isArray(x?.hooks) ? x.hooks : [])).filter((h) => h?.command === command);
+    if (live.length) {
+      // A guard's timeout is part of its fail-closed contract, so an earlier install follows the snippet value; nothing else
+      // of the entry changes, and an entry that is not a guard keeps whatever the owner set.
+      const want = group.hooks[0];
+      if (want.onFailure === 'block') for (const h of live) if (h.timeout !== want.timeout) { updated.push({ event, command, from: h.timeout ?? 'none', to: want.timeout }); h.timeout = want.timeout; }
+      continue;
+    }
     list.push(group);
     added.push({ event, command });
   }
   const lines = [...removed.map((h) => `remove hook ${h.event} ${h.matcher} ${h.command}`),
-    ...foreign.flatMap((f) => f.group.hooks.map((h) => `remove hook ${f.event} ${f.group.matcher || '*'} ${h.command}`)), ...added.map((h) => `hook add ${h.event} ${h.command}`)];
+    ...foreign.flatMap((f) => f.group.hooks.map((h) => `remove hook ${f.event} ${f.group.matcher || '*'} ${h.command}`)), ...added.map((h) => `hook add ${h.event} ${h.command}`), ...updated.map((h) => `hook update ${h.event} ${h.command} timeout ${h.from} -> ${h.to}`)];
 
   // Output style: set only when the overlay names one and the owner has not changed what we set; the manifest keeps the old
   // value so uninstall can put it back. A run that names none (or a plain rerun) leaves the setting and its record alone.

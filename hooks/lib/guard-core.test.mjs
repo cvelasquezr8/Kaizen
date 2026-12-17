@@ -124,9 +124,9 @@ test('a deny finding behind a held state lock at the default budget: guard-budge
   assert.equal(r.status, 0, r.stderr);
   const d = decision(r);
   assert.equal(d.permissionDecision, 'deny');
-  assert.match(d.permissionDecisionReason, /^fixture-guard could not finish in 4000 ms; retry the call, and tell the orchestrator if it repeats/);
+  assert.match(d.permissionDecisionReason, /^fixture-guard could not finish in 14000 ms; retry the call, and tell the orchestrator if it repeats/);
   assert.deepEqual(logLines(home).map((l) => [l.guard, l.rule, l.verdict]), [['fixture-guard', 'guard-budget', 'deny']]);
-  assert.ok(ms < 5000, `took ${ms} ms`);
+  assert.ok(ms < 15000, `took ${ms} ms`);
   assert.equal(fs.existsSync(statePath(home)), false, 'a budget deny never touches the counters');
 });
 
@@ -154,8 +154,27 @@ test('budget denies are not counted: three in a row from one caller never reach 
   assert.equal(fs.existsSync(statePath(home)), false);
 });
 
-test('the default budget is 4 s: rules that take 3.5 s still pass', () => {
+test('the default budget is wide enough that rules taking 3.5 s still pass', () => {
   silent(run(newHome(), call('LAGGY')));
+});
+
+// Tests only: a guard that sets no budget of its own takes KAIZEN_GUARD_BUDGET_MS, and only under KAIZEN_GUARD_TEST=1.
+test('KAIZEN_GUARD_BUDGET_MS sets the budget under KAIZEN_GUARD_TEST=1', () => {
+  const home = newHome();
+  const r = run(home, call('SLOW'), { KAIZEN_GUARD_TEST: '1', KAIZEN_GUARD_BUDGET_MS: '300' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(decision(r).permissionDecisionReason, /^fixture-guard could not finish in 300 ms;/);
+  // Not a positive number: the default 14000 stays (a held lock makes the deny name the budget).
+  for (const bad of ['abc', '0', '-5']) {
+    const held = newHomeEnforced();
+    writeJson(`${statePath(held)}.lock`, 'held by another hook');
+    const d = decision(run(held, call('BAD'), { KAIZEN_GUARD_TEST: '1', KAIZEN_GUARD_BUDGET_MS: bad }));
+    assert.match(d.permissionDecisionReason, /^fixture-guard could not finish in 14000 ms;/, `value ${bad}`);
+  }
+});
+
+test('KAIZEN_GUARD_BUDGET_MS is ignored without KAIZEN_GUARD_TEST=1', () => {
+  silent(run(newHome(), call('SLOW'), { KAIZEN_GUARD_TEST: '', KAIZEN_GUARD_BUDGET_MS: '300' }));
 });
 
 test('a failed log write exits 1 and prints no decision', () => {

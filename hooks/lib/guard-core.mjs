@@ -18,7 +18,8 @@
 // shows it ran. logRun is exported for hooks that do not use runGuard. A failed write is noted on stderr and never fails the run:
 // the decision log is the fail-closed path.
 // Environment, for tests only: KAIZEN_GUARD_HOME replaces the guard home (guards.json, logs/, state/);
-// KAIZEN_GUARD_FORCE_FAIL=<guard name> makes that guard (and no other) fail at once.
+// KAIZEN_GUARD_FORCE_FAIL=<guard name> makes that guard (and no other) fail at once; KAIZEN_GUARD_BUDGET_MS=<n> replaces the
+// default budget of a guard that sets none, read only when KAIZEN_GUARD_TEST=1 is also set and n is a positive number.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -27,12 +28,14 @@ import { tokenClass } from './token-shapes.mjs';
 
 const REPEAT_CAP = 3; // the same caller hitting the same rule this many times in one session is denied
 const SESSION_CEILING = 20; // denies in one session before every further flagged call is answered ask
-const DEFAULT_BUDGET_MS = 4000; // the hook timeout in settings.json is 5 s; node start costs about 0.1 s, so 4 s leaves room to fail cleanly
+const DEFAULT_BUDGET_MS = 14000; // the hook timeout in settings.json is 15 s; node start costs about 0.1 s, so 14 s leaves 1 s to fail cleanly
+// A test needs a short budget without waiting 14 s; a live run never sets KAIZEN_GUARD_TEST.
+const testBudgetMs = () => { const n = Math.floor(Number(process.env.KAIZEN_GUARD_BUDGET_MS)); return process.env.KAIZEN_GUARD_TEST === '1' && Number.isFinite(n) && n >= 1 ? n : undefined; };
 const LOCK_WAIT_MS = 3000;
 const LOCK_STALE_MS = 10000;
 const HATCH_LOG_MAX = 200;
 const RUN_LOG_MAX = 10 * 1024 * 1024; // past this size runs.jsonl moves to runs.1.jsonl (one generation kept)
-const SLOW_RUN_MS = 2000; // a run over this gets slow: true: node start plus the rules came close to the 5 s hook timeout
+const SLOW_RUN_MS = 2000; // a run over this gets slow: true: node start plus the rules ran far longer than a normal call (the hook timeout is 15 s)
 
 class InfraFailure extends Error {}
 // Answered as a deny, not exit 1: Claude Code would block the call with no log row. Exported so a guard can signal that a
@@ -234,7 +237,7 @@ function budgetDeny(name, input, caller, budgetMs) {
   process.exit(0);
 }
 
-export async function runGuard({ name, rules, budgetMs = DEFAULT_BUDGET_MS }) {
+export async function runGuard({ name, rules, budgetMs = testBudgetMs() ?? DEFAULT_BUDGET_MS }) {
   const deadline = Math.floor(Date.now() - performance.now()) + budgetMs; // whole ms (a child process timeout must be an integer); performance.now() counts from process start, so node start-up is inside the budget
   let input;
   let caller;

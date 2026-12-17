@@ -1433,7 +1433,7 @@ const GUARD_MATCHER = {
 };
 const guardScript = (target, name) => `${target}/kaizen/hooks/${name}/${name}.mjs`;
 
-test('install wires each guard with onFailure block, a 5 s timeout and its matcher, and writes guards.json (log mode, codex-guard and publish-guard enforce)', async () => {
+test('install wires each guard with onFailure block, a 15 s timeout and its matcher, and writes guards.json (log mode, codex-guard and publish-guard enforce)', async () => {
   const root = fakeRoot();
   const { target } = profile();
   write(`${target}/settings.json`, settingsText(SETTINGS));
@@ -1443,7 +1443,7 @@ test('install wires each guard with onFailure block, a 5 s timeout and its match
   for (const [name, matcher] of Object.entries(GUARD_MATCHER)) {
     const groups = s.hooks.PreToolUse.filter((g) => g.hooks.some((h) => h.command.includes(`/hooks/${name}/`)));
     assert.equal(groups.length, 1, name);
-    assert.deepEqual(groups[0], { matcher, hooks: [{ type: 'command', command: `node "${guardScript(target, name)}"`, timeout: 5, onFailure: 'block' }] }, name);
+    assert.deepEqual(groups[0], { matcher, hooks: [{ type: 'command', command: `node "${guardScript(target, name)}"`, timeout: 15, onFailure: 'block' }] }, name);
     assert.ok(manifestOf(target).hooks.some((h) => h.command === groups[0].hooks[0].command), name);
   }
   // guards.json is the shipped default as it is; a guard without an entry runs in log mode.
@@ -1548,6 +1548,46 @@ const adopted = (target) => ({
   },
 });
 
+// An install over an earlier one moves only the timeout of a guard entry to the snippet value; other hooks keep theirs.
+test('a reinstall moves guard entries to the snippet timeout and prints hook update', async () => {
+  const root = fakeRoot();
+  const { target } = profile();
+  write(`${target}/settings.json`, settingsText(SETTINGS));
+  assert.equal((await step(root, yes(target), 0)).code, 0);
+  const settingsFile = `${target}/settings.json`;
+  const old = json(settingsFile);
+  const groupsOf = (s) => s.hooks.PreToolUse.filter((g) => g.hooks.some((h) => h.onFailure === 'block'));
+  assert.equal(groupsOf(old).length, Object.keys(GUARD_MATCHER).length);
+  for (const g of groupsOf(old)) g.hooks[0].timeout = 5;
+  old.hooks.PreToolUse.push({ matcher: 'Bash', hooks: [{ type: 'command', command: 'echo owner', timeout: 7 }] });
+  const log = old.hooks.InstructionsLoaded[0].hooks[0];
+  log.timeout = 7;
+  write(settingsFile, settingsText(old));
+
+  const before = read(settingsFile);
+  const plan = await step(root, ['--target', target, '--plan'], 1);
+  assert.equal(plan.code, 0, plan.out + plan.err);
+  const updates = plan.out.split('\n').filter((l) => l.startsWith('hook update '));
+  assert.deepEqual(updates.sort(), Object.keys(GUARD_MATCHER).map((name) => `hook update PreToolUse node "${guardScript(target, name)}" timeout 5 -> 15`).sort());
+  assert.equal(read(settingsFile), before, '--plan writes nothing');
+
+  const applied = await step(root, yes(target), 2);
+  assert.equal(applied.code, 0, applied.out + applied.err);
+  assert.equal(applied.out.split('\n').filter((l) => l.startsWith('hook update ')).length, Object.keys(GUARD_MATCHER).length);
+  const now = json(settingsFile);
+  for (const name of Object.keys(GUARD_MATCHER)) {
+    const groups = now.hooks.PreToolUse.filter((g) => g.hooks.some((h) => h.command.includes(`/hooks/${name}/`)));
+    assert.deepEqual(groups, [{ matcher: GUARD_MATCHER[name], hooks: [{ type: 'command', command: `node "${guardScript(target, name)}"`, timeout: 15, onFailure: 'block' }] }], name);
+  }
+  assert.deepEqual(now.hooks.PreToolUse.at(-1), { matcher: 'Bash', hooks: [{ type: 'command', command: 'echo owner', timeout: 7 }] });
+  assert.equal(now.hooks.InstructionsLoaded[0].hooks[0].timeout, 7);
+
+  const settled = read(settingsFile);
+  const again = await step(root, yes(target), 3);
+  assert.doesNotMatch(again.out, /^hook update /m);
+  assert.equal(read(settingsFile), settled);
+});
+
 test('with no earlier manifest an entry that already runs a wanted command is replaced by the snippet entry and recorded', async () => {
   const root = fakeRoot();
   const { target } = profile();
@@ -1559,7 +1599,7 @@ test('with no earlier manifest an entry that already runs a wanted command is re
   for (const name of ['danger-guard', 'commit-guard']) {
     const groups = s.hooks.PreToolUse.filter((g) => g.hooks.some((h) => h.command.includes(`/hooks/${name}/`)));
     assert.equal(groups.length, 1, name);
-    assert.deepEqual(groups[0], { matcher: GUARD_MATCHER[name], hooks: [{ type: 'command', command: `node "${guardScript(target, name)}"`, timeout: 5, onFailure: 'block' }] }, name);
+    assert.deepEqual(groups[0], { matcher: GUARD_MATCHER[name], hooks: [{ type: 'command', command: `node "${guardScript(target, name)}"`, timeout: 15, onFailure: 'block' }] }, name);
   }
   assert.deepEqual(s.hooks.PreToolUse.find((g) => g.matcher === 'Edit'), OTHER);
   const recorded = manifestOf(target).replaced;

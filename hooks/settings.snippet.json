@@ -10,43 +10,43 @@
       {
         "matcher": "Bash|PowerShell",
         "hooks": [
-          { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/danger-guard/danger-guard.mjs\"", "timeout": 5, "onFailure": "block" }
+          { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/danger-guard/danger-guard.mjs\"", "timeout": 15, "onFailure": "block" }
         ]
       },
       {
         "matcher": "Read|Write|Edit|NotebookEdit|Grep|Glob|Bash|PowerShell",
         "hooks": [
-          { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/sensitive-path-guard/sensitive-path-guard.mjs\"", "timeout": 5, "onFailure": "block" }
+          { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/sensitive-path-guard/sensitive-path-guard.mjs\"", "timeout": 15, "onFailure": "block" }
         ]
       },
       {
         "matcher": "Bash|PowerShell",
         "hooks": [
-          { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/commit-guard/commit-guard.mjs\"", "timeout": 5, "onFailure": "block" }
+          { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/commit-guard/commit-guard.mjs\"", "timeout": 15, "onFailure": "block" }
         ]
       },
       {
         "matcher": "Bash|PowerShell",
         "hooks": [
-          { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/install-gate/install-gate.mjs\"", "timeout": 5, "onFailure": "block" }
+          { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/install-gate/install-gate.mjs\"", "timeout": 15, "onFailure": "block" }
         ]
       },
       {
         "matcher": "Bash|PowerShell",
         "hooks": [
-          { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/codex-guard/codex-guard.mjs\"", "timeout": 5, "onFailure": "block" }
+          { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/codex-guard/codex-guard.mjs\"", "timeout": 15, "onFailure": "block" }
         ]
       },
       {
         "matcher": "Bash|PowerShell",
         "hooks": [
-          { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/publish-guard/publish-guard.mjs\"", "timeout": 5, "onFailure": "block" }
+          { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/publish-guard/publish-guard.mjs\"", "timeout": 15, "onFailure": "block" }
         ]
       },
       {
         "matcher": "Write|Edit|MultiEdit|NotebookEdit",
         "hooks": [
-          { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/surface-guard/surface-guard.mjs\"", "timeout": 5, "onFailure": "block" }
+          { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/surface-guard/surface-guard.mjs\"", "timeout": 15, "onFailure": "block" }
         ]
       }
     ],

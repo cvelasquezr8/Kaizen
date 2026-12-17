@@ -6,7 +6,7 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 
-const READ_BUDGET_MS = 3500; // the whole table read; the guard budget is 4 s
+const READ_BUDGET_MS = 3500; // the whole table read; the guard budget is 14 s
 const PS_TIMEOUT_MS = 2500; // a PowerShell start and read takes 1.1-1.4 s on a busy machine
 const MIN_FALLBACK_MS = 500; // below this the wmic fallback is skipped
 const testEnv = (name) => (process.env.KAIZEN_GUARD_TEST === '1' ? process.env[name] : undefined);

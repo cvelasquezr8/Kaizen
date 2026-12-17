@@ -177,7 +177,7 @@ test('a folder walk that meets the deadline stops and answers ask search-too-lar
   for (let i = 0; i < 300; i++) fs.writeFileSync(`${wide}/f${i}.txt`, '');
   const preload = `${W}/late-start.cjs`;
   fs.writeFileSync(preload, 'for (const end = Date.now() + 4200; Date.now() < end;);\n');
-  const r = await send('Grep', { pattern: 'x', path: wide }, { env: { NODE_OPTIONS: `--require "${preload}"` } });
+  const r = await send('Grep', { pattern: 'x', path: wide }, { env: { NODE_OPTIONS: `--require "${preload}"`, KAIZEN_GUARD_TEST: '1', KAIZEN_GUARD_BUDGET_MS: '4000' } });
   assert.equal(problem(r, 'ask', 'search-too-large'), '');
   assert.deepEqual(r.log.map((l) => l.rule), ['search-too-large']);
   assert.equal(silent(await send('Grep', { pattern: 'x', path: wide })), '', 'without the late start the same folder is searched in full');

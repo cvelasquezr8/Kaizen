@@ -34,7 +34,7 @@ A Claude Code session can follow these steps in order. Commands run in Git Bash 
 These three are required external tools (see External tools). Install Node and Git by hand: the installer only checks them and prints the exact install step as a manual line, because it never elevates. Every other tool comes in step 5.
 
 ### Step 2. Windows settings
-- Defender: real-time scanning slows every `node` start and `git` call, and the guards have a 5 s budget. In an administrator PowerShell, exclude the clone:
+- Defender: real-time scanning slows every `node` start and `git` call, and the guards have a 15 s timeout. In an administrator PowerShell, exclude the clone:
 
 ```powershell
 Add-MpPreference -ExclusionPath "<Kaizen folder>"

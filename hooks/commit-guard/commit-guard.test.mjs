@@ -342,7 +342,7 @@ else for (const end = Date.now() + 2000; Date.now() < end;);
 `);
   const pathKey = Object.keys(process.env).find((k) => k.toLowerCase() === 'path');
   const started = performance.now();
-  const r = await send('git commit -m "feat: x"', { env: { [pathKey]: `${bin}${path.delimiter}${process.env[pathKey]}`, NODE_OPTIONS: `--require "${preload}"` } });
+  const r = await send('git commit -m "feat: x"', { env: { [pathKey]: `${bin}${path.delimiter}${process.env[pathKey]}`, NODE_OPTIONS: `--require "${preload}"`, KAIZEN_GUARD_TEST: '1', KAIZEN_GUARD_BUDGET_MS: '4000' } });
   const ms = performance.now() - started;
   assert.equal(r.status, 0, r.stderr);
   assert.equal(r.decision.permissionDecision, 'deny');
@@ -362,7 +362,7 @@ if (slowGit) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20000)
 `);
   const pathKey = Object.keys(process.env).find((k) => k.toLowerCase() === 'path');
   const started = performance.now();
-  const r = await send('git commit -m "feat: x"', { env: { [pathKey]: `${bin}${path.delimiter}${process.env[pathKey]}`, NODE_OPTIONS: `--require "${preload}"` } });
+  const r = await send('git commit -m "feat: x"', { env: { [pathKey]: `${bin}${path.delimiter}${process.env[pathKey]}`, NODE_OPTIONS: `--require "${preload}"`, KAIZEN_GUARD_TEST: '1', KAIZEN_GUARD_BUDGET_MS: '4000' } });
   const ms = performance.now() - started;
   assert.equal(r.status, 0, r.stderr);
   assert.equal(r.decision.permissionDecision, 'deny');
