@@ -34,8 +34,7 @@ const testBudgetMs = () => { const n = Math.floor(Number(process.env.KAIZEN_GUAR
 const LOCK_WAIT_MS = 3000;
 const LOCK_STALE_MS = 10000;
 const HATCH_LOG_MAX = 200;
-// Past this size runs.jsonl moves to runs.1.jsonl (one generation kept). The liveness check judges a 7-day window from both files: about 10.5 MB of run lines a day were measured on 2026-12-17, so 96 MB holds 7 days at a 12 MB/day peak (84 MB) in the rotated file alone.
-export const RUN_LOG_MAX = 96 * 1024 * 1024;
+const RUN_LOG_MAX = 10 * 1024 * 1024; // past this size runs.jsonl moves to runs.1.jsonl (one generation kept)
 const SLOW_RUN_MS = 2000; // a run over this gets slow: true: node start plus the rules ran far longer than a normal call (the hook timeout is 15 s)
 
 class InfraFailure extends Error {}
