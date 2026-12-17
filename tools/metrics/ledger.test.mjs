@@ -648,3 +648,115 @@ test('finding readLedger strict mode throws on a read error but not on a missing
   assert.throws(() => readLedger(item, { strict: true }), (e) => e.code === 'UNREADABLE');
   assert.deepEqual(readLedger(item), { rows: [], errors: [] });
 });
+
+const LAUNCH = { task: 'T3', round: 1, role: 'worker' };
+const QUOTA = { source: 'claude', window: '5h', used: 95, read_at: '2026-12-16T09:00:00Z' };
+const ESCALATION = { task: 'T3', event: 'stalled', to: 'hub' };
+const refusedRun = (fn) => assert.throws(fn, (e) => e.code === 'REFUSED' && !/unknown kind/.test(e.message));
+const unchanged = (item, fn) => {
+  const before = fs.readFileSync(ledgerFile(item), 'utf8');
+  fn();
+  assert.equal(fs.readFileSync(ledgerFile(item), 'utf8'), before);
+};
+
+test('launch row stores task, round and role, with optional event, owner and note; the CLI turns round into a number', (t) => {
+  const item = scratch(t);
+  const row = record(item, 'launch', { ...LAUNCH, event: 'stalled', owner: 'no', note: 'second try' });
+  assert.deepEqual({ ...row, time: undefined }, { kind: 'launch', time: undefined, ...LAUNCH, event: 'stalled', owner: 'no', note: 'second try' });
+  assert.equal(main([item, 'launch', 'task=T4', 'round=2', 'role=codex']), 0);
+  assert.deepEqual({ ...lines(item)[1], time: undefined }, { kind: 'launch', time: undefined, task: 'T4', round: 2, role: 'codex' });
+  assert.deepEqual(readLedger(item).errors, []);
+});
+
+test('launch refuses a missing role, a role with a space, round 0, an unknown field and a bad owner', (t) => {
+  const item = scratch(t);
+  record(item, 'session', { id: 's1' });
+  unchanged(item, () => {
+    refusedRun(() => record(item, 'launch', { task: 'T3', round: 1 }));
+    assert.throws(() => record(item, 'launch', { task: 'T3', round: 1 }), /missing field: role/);
+    for (const bad of [{ role: 'a b' }, { round: 0 }, { retries: 3 }, { owner: 'maybe' }, { event: 'a b' }, { task: 'bad task' }]) refusedRun(() => record(item, 'launch', { ...LAUNCH, ...bad }));
+  });
+});
+
+test('launch with event quota-death needs owner=yes and says why; other events and owner=yes need nothing more', (t) => {
+  const item = scratch(t);
+  record(item, 'session', { id: 's1' });
+  unchanged(item, () => {
+    for (const owner of [{}, { owner: 'no' }]) {
+      assert.throws(() => record(item, 'launch', { ...LAUNCH, event: 'quota-death', ...owner }), (e) => e.code === 'REFUSED' && /owner=yes/.test(e.message) && /owner's request/.test(e.message));
+    }
+  });
+  assert.equal(record(item, 'launch', { ...LAUNCH, event: 'quota-death', owner: 'yes' }).owner, 'yes');
+  record(item, 'launch', { ...LAUNCH, event: 'stalled' });
+  assert.deepEqual(readLedger(item).errors, []);
+});
+
+test('the quota-death rule is checked on read too: a hand-written launch without owner=yes is a ledger problem', (t) => {
+  const item = scratch(t);
+  fs.mkdirSync(path.dirname(ledgerFile(item)), { recursive: true });
+  fs.writeFileSync(ledgerFile(item), JSON.stringify({ kind: 'launch', time: '2026-12-16T09:00:00Z', ...LAUNCH, event: 'quota-death' }) + '\n');
+  const { rows, errors } = readLedger(item);
+  assert.equal(rows.length, 0);
+  assert.match(errors[0].message, /owner=yes/);
+});
+
+test('quota row keeps numbers as numbers and unknown as the literal text', (t) => {
+  const item = scratch(t);
+  const row = record(item, 'quota', { ...QUOTA, resets_at: '2026-12-16T14:00:00+00:00', account: 'second', note: 'from the panel' });
+  assert.deepEqual({ ...row, time: undefined }, { kind: 'quota', time: undefined, ...QUOTA, resets_at: '2026-12-16T14:00:00+00:00', account: 'second', note: 'from the panel' });
+  assert.equal(main([item, 'quota', 'source=codex', 'window=weekly', 'used=0', 'read_at=2026-12-16T09:00:00-05:00']), 0);
+  assert.equal(main([item, 'quota', 'source=codex', 'window=weekly', 'used=unknown', 'read_at=unknown']), 0);
+  const [, zero, unknown] = lines(item);
+  assert.equal(zero.used, 0);
+  assert.equal(zero.read_at, '2026-12-16T09:00:00-05:00');
+  assert.equal(unknown.used, 'unknown');
+  assert.equal(unknown.read_at, 'unknown');
+  assert.equal(record(item, 'quota', { ...QUOTA, used: 100 }).used, 100);
+  assert.deepEqual(readLedger(item).errors, []);
+});
+
+test('quota refuses a missing or invented used, a bad read_at, a bad window and a bad resets_at', (t) => {
+  const item = scratch(t);
+  record(item, 'session', { id: 's1' });
+  unchanged(item, () => {
+    const { used: _u, ...noUsed } = QUOTA;
+    const { read_at: _r, ...noRead } = QUOTA;
+    assert.throws(() => record(item, 'quota', noUsed), /missing field: used/);
+    assert.throws(() => record(item, 'quota', noRead), /missing field: read_at/);
+    for (const used of [101, -1, 50.5, 'high', '', '5%', null]) refusedRun(() => record(item, 'quota', { ...QUOTA, used }));
+    for (const read_at of ['2026-12-16', 'yesterday', '2026-12-16T09:00:00', '2026-12-16 09:00:00Z', '2026-13-45T09:00:00Z', 'Unknown']) refusedRun(() => record(item, 'quota', { ...QUOTA, read_at }));
+    for (const bad of [{ window: 'daily' }, { resets_at: 'soon' }, { resets_at: 'unknown' }, { source: 'a b' }, { extra: 1 }]) refusedRun(() => record(item, 'quota', { ...QUOTA, ...bad }));
+  });
+});
+
+test('quota read_at more than 60 s ahead of now is refused as future; 30 s ahead and the past are accepted', (t) => {
+  const item = scratch(t);
+  const ahead = (ms) => new Date(Date.now() + ms).toISOString();
+  record(item, 'quota', { ...QUOTA, read_at: ahead(30000) });
+  record(item, 'quota', { ...QUOTA, read_at: ahead(-3600000) });
+  unchanged(item, () => {
+    assert.throws(() => record(item, 'quota', { ...QUOTA, read_at: ahead(90000) }), (e) => e.code === 'REFUSED' && /future/.test(e.message));
+  });
+});
+
+test('quota values are checked on read: an invented used is a ledger problem, a future read_at is not', (t) => {
+  const item = scratch(t);
+  fs.mkdirSync(path.dirname(ledgerFile(item)), { recursive: true });
+  const row = (extra) => JSON.stringify({ kind: 'quota', time: '2026-12-16T09:00:00Z', source: 'claude', window: '5h', used: 5, read_at: 'unknown', ...extra });
+  fs.writeFileSync(ledgerFile(item), [row({ used: 'high' }), row({ used: 101 }), row({ read_at: 'soon' }), row({ read_at: '2999-01-01T00:00:00Z' }), row({ used: 'unknown' })].join('\n') + '\n');
+  const { rows, errors } = readLedger(item);
+  assert.deepEqual(errors.map((e) => e.line), [1, 2, 3]);
+  assert.equal(rows.length, 2);
+});
+
+test('escalation row stores task, event and target; to is hub or owner; note is optional', (t) => {
+  const item = scratch(t);
+  assert.deepEqual({ ...record(item, 'escalation', ESCALATION), time: undefined }, { kind: 'escalation', time: undefined, ...ESCALATION });
+  assert.equal(main([item, 'escalation', 'task=T3', 'event=timeout', 'to=owner', 'note=asked']), 0);
+  assert.deepEqual({ ...lines(item)[1], time: undefined }, { kind: 'escalation', time: undefined, task: 'T3', event: 'timeout', to: 'owner', note: 'asked' });
+  unchanged(item, () => {
+    const { event: _e, ...noEvent } = ESCALATION;
+    assert.throws(() => record(item, 'escalation', noEvent), /missing field: event/);
+    for (const bad of [{ to: 'boss' }, { to: undefined }, { event: 'a b' }, { note: '' }, { extra: 'x' }]) refusedRun(() => record(item, 'escalation', { ...ESCALATION, ...bad }));
+  });
+});

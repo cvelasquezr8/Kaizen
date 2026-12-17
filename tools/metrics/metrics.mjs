@@ -5,6 +5,7 @@ import { readSession, formatText, isOvercount } from './session.mjs';
 import { main as record } from './ledger.mjs';
 import { buildReport } from './report.mjs';
 import { run as runFindings } from './findings.mjs';
+import { run as runRuns } from './runs.mjs';
 import { readHistory, formatHistory } from './history.mjs';
 import { loadTasks, buildEstimate, formatEstimate } from './estimate.mjs';
 import { main as week, WEEK_ARGS } from './week.mjs';
@@ -16,6 +17,7 @@ const USAGE = [
   '       node metrics.mjs history [--json] [--root <items-root>] [--claude-home <dir>]',
   '       node metrics.mjs estimate <plan.md|tasks.json> [--json] [--header] [--root <items-root>] [--claude-home <dir>]',
   '       node metrics.mjs findings <item-dir> [--task <id>] [--round <n>] [--json] [--record]',
+  '       node metrics.mjs runs <item-dir> [--task <id>] [--json]',
   `       ${WEEK_ARGS}`,
 ].join('\n');
 
@@ -121,6 +123,21 @@ function findings(args) {
   return runFindings(dir, opts);
 }
 
+function runs(args) {
+  const opts = {};
+  let dir;
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--json') opts.json = true;
+    else if (args[i] === '--task') {
+      opts.task = optValue(args[++i]);
+      if (opts.task === undefined) { console.error(USAGE); return 1; }
+    } else if (args[i].startsWith('--') || dir) { console.error(USAGE); return 1; }
+    else dir = args[i];
+  }
+  if (!dir) { console.error(USAGE); return 1; }
+  return runRuns(dir, opts);
+}
+
 export async function main(argv) {
   switch (argv[0]) {
     case 'session': return session(argv.slice(1));
@@ -129,6 +146,7 @@ export async function main(argv) {
     case 'history': return history(argv.slice(1));
     case 'estimate': return estimate(argv.slice(1));
     case 'findings': return findings(argv.slice(1));
+    case 'runs': return runs(argv.slice(1));
     case 'week': return week(argv.slice(1));
     default: console.error(USAGE); return 1;
   }

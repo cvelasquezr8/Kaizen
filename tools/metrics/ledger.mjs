@@ -73,6 +73,29 @@ const findingRules = (o) => {
   if ((o.outcome === 'RESOLVED' || o.outcome === 'OPEN') && o.verdict !== 'CONFIRMED') throw refuse(`bad value: outcome ${o.outcome} needs verdict CONFIRMED`);
 };
 
+// Run accounting. `unknown` is a legal literal for a reading that could not be taken; nothing is ever filled in.
+const present = (fn) => (k, v) => {
+  if (v === undefined || v === '') throw refuse(`missing field: ${k}`);
+  return fn(k, v);
+};
+const usedPct = present((k, v) => {
+  if (v === 'unknown') return v;
+  const n = typeof v === 'string' && /^\d+$/.test(v) ? Number(v) : v;
+  if (!Number.isInteger(n) || n < 0 || n > 100) throw refuse(`bad number: ${k} must be an integer 0-100 or unknown`);
+  return n;
+});
+const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/;
+const isoTime = (k, v) => {
+  if (typeof v !== 'string' || !ISO_TIME.test(v) || Number.isNaN(Date.parse(v))) throw refuse(`bad time: ${k} must be an ISO time with Z or an offset`);
+  return v;
+};
+const readAt = present((k, v) => (v === 'unknown' ? v : isoTime(k, v)));
+// Cross-field rule, checked on input and on read: after a quota death a new attempt exists only on the owner's request.
+const launchRules = (o) => {
+  if (o.event === 'quota-death' && o.owner !== 'yes') throw refuse('bad value: event quota-death needs owner=yes (after a quota death, one new attempt only on the owner\'s request)');
+};
+const CLOCK_SKEW_MS = 60000;
+
 // kind -> [required fields, optional fields], each field -> normalizer
 const SCHEMA = {
   session: [{ id: text }, { note: text, backfilled }],
@@ -86,6 +109,9 @@ const SCHEMA = {
   escaped: [{ task, note: text }, {}],
   finding: [{ task, round, id: matching(REF, 'id'), sources, verdict: oneOf(['CONFIRMED', 'REFUTED', 'UNPROVEN', 'UNVERIFIED']) },
     { outcome: oneOf(['RESOLVED', 'OPEN', 'PARKED', 'INTENTIONAL', 'IRRELEVANT']), where: text }, findingRules],
+  launch: [{ task, round, role: present(agent) }, { event: present(matching(REF, 'event')), owner: yesNo, note: text }, launchRules],
+  quota: [{ source: present(agent), window: oneOf(['5h', 'weekly']), used: usedPct, read_at: readAt }, { resets_at: isoTime, account: text, note: text }],
+  escalation: [{ task, event: present(matching(REF, 'event')), to: oneOf(['hub', 'owner']) }, { note: text }],
 };
 // Fields the code derives and stores; accepted on read, refused on input.
 const DERIVED = { codex: [{ tokens: count }, { model: nullableText, account: nullableText }] };
@@ -185,6 +211,8 @@ function checkSeal(rows, f) {
 export function record(itemDir, kind, fields) {
   if (!Object.hasOwn(SCHEMA, kind)) throw refuse(`unknown kind: ${kind}`);
   const norm = validate(fields, SCHEMA[kind]);
+  // Input-only: a hand-written row with a far-future read time still reads back.
+  if (kind === 'quota' && norm.read_at !== 'unknown' && Date.parse(norm.read_at) > Date.now() + CLOCK_SKEW_MS) throw refuse('bad time: read_at is in the future');
   if (kind === 'codex') {
     let log;
     try { log = fs.readFileSync(norm.log, 'utf8'); } catch { throw refuse(`codex log unreadable: ${norm.log}`); }

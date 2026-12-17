@@ -668,3 +668,35 @@ test('the README documents the finding kind, the findings command and the rates'
   assert.match(readme, /^- `findings`/m);
   for (const word of ['`finding`', 'falseRate', 'seal', 'already recorded', 'resumed', 'repeats', 'warnings', 'problems', 'UNVERIFIED', 'PARKED', 'found_confirmed']) assert.ok(readme.includes(word), word);
 });
+
+const addRuns = (item) => {
+  record(item, 'launch', { task: 'T7', round: 1, role: 'worker' });
+  record(item, 'launch', { task: 'T7', round: 1, role: 'worker', event: 'stalled' });
+  record(item, 'launch', { task: 'T7', round: 1, role: 'worker', event: 'stalled' });
+  record(item, 'quota', { source: 'claude', window: 'weekly', used: 'unknown', read_at: 'unknown' });
+};
+
+test('with launch, quota or escalation rows the report gains a Runs section before Score formula, nothing else changes', async (t) => {
+  const { home, item } = fixture(t);
+  const { markdown: plain } = await buildReport(item, { claudeHome: home });
+  record(item, 'escalation', { task: 'T7', event: 'stalled', to: 'hub' });
+  const { markdown: onlyEscalation } = await buildReport(item, { claudeHome: home });
+  assert.match(section(onlyEscalation, 'Runs'), /^warnings: 0$/m);
+  addRuns(item);
+  const { markdown } = await buildReport(item, { claudeHome: home });
+  const headings = [...markdown.matchAll(/^## (.+)$/gm)].map((m) => m[1]);
+  assert.deepEqual(headings.filter((h) => SECTIONS.includes(h) || h === 'Runs'), [...SECTIONS.slice(0, SECTIONS.indexOf('Score formula')), 'Runs', 'Score formula']);
+  const text = section(markdown, 'Runs');
+  assert.match(text, /^T7: 3 launches, 2 retries, 0 owner-requested$/m);
+  assert.match(text, /^quota claude weekly: used unknown \(treat as high\), read time unknown \(freshness unknown\)$/m);
+  assert.match(text, /^- T7 r1 stalled: 2 retries over cap 1$/m);
+  assert.equal(volatile(markdown.replace(/^## Runs\n[\s\S]*?(?=^## )/m, '')), volatile(plain));
+});
+
+test('a ledger with only a task row has no Runs section', async (t) => {
+  const { home, item } = fixture(t);
+  record(item, 'task', { task: 'T7', type: 'tool' });
+  const { markdown } = await buildReport(item, { claudeHome: home });
+  assert.doesNotMatch(markdown, /^## Runs$/m);
+  assert.doesNotMatch(markdown, /launches,/);
+});
