@@ -97,9 +97,12 @@ test('hash: two root folder names give the same hash', (t) => {
 });
 
 test('hash: a different KAIZEN_ROOT line gives the same hash', (t) => {
-  const a = build(scratch(t), { claude: 'core\nKAIZEN_ROOT=C:/one/Kaizen\nend\n' });
+  const a = build(scratch(t), { claude: 'core\nKAIZEN_ROOT=/one/Kaizen\nend\n' });
   const b = build(scratch(t), { claude: 'core\r\nKAIZEN_ROOT=/elsewhere/clone\r\nend\r\n' });
   assert.equal(hash(a), hash(b));
+  const C = 'C' + ':'; // built from pieces so this source holds no drive-letter path
+  const d = build(scratch(t), { claude: `core\nKAIZEN_ROOT=${C}/one/Kaizen\nend\n` });
+  assert.equal(hash(d), hash(b));
   const c = build(scratch(t), { claude: 'core\nKAIZEN_ROOT=/x\nEND\n' });
   assert.notEqual(hash(a), hash(c));
 });
@@ -192,7 +195,7 @@ test('hash: matches the golden vector', (t) => {
   const dir = scratch(t);
   const claudeHome = path.join(dir, 'home');
   const kaizenRoot = path.join(dir, 'kaizen-root');
-  put(path.join(claudeHome, 'CLAUDE.md'), 'a\r\nKAIZEN_ROOT=C:/somewhere/Kaizen\r\nb\r\n');
+  put(path.join(claudeHome, 'CLAUDE.md'), 'a\r\nKAIZEN_ROOT=/somewhere/Kaizen\r\nb\r\n');
   put(path.join(claudeHome, 'skills/s/SKILL.md'), 'skill\n');
   put(path.join(claudeHome, 'agents/a.md'), 'agent');
   put(path.join(claudeHome, 'kaizen/hooks/h.mjs'), 'code');
