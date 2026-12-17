@@ -351,6 +351,16 @@ const workDirOf = (w) => deps.workDir(w.home, 'engram');
 const placed = (w) => BIN(w, 'engram.exe');
 const backupOf = (w) => `${ctxOf(w).backupDir}/external/engram/engram.exe`;
 
+// A link whose target is gone: a junction needs no privilege on Windows, elsewhere it is a plain symlink.
+const dangling = (at) => {
+  const gone = `${tmp()}/gone`;
+  fs.mkdirSync(gone);
+  fs.symlinkSync(gone, at, 'junction');
+  fs.rmdirSync(gone);
+  return gone;
+};
+const unlink = (at) => (process.platform === 'win32' ? fs.rmdirSync(at) : fs.unlinkSync(at));
+
 test('release checksum mismatch stops before extract', () => {
   const w = releaseWorld({ sums: () => `${'0'.repeat(64)}  ${ENGRAM_ASSET}\n` });
   const a = applyOf(w);
@@ -395,6 +405,23 @@ test('release failed copy restores the backup', () => {
   const fresh = releaseWorld();
   applyOf(fresh, undefined, { copyFile: (from, to) => { fs.writeFileSync(to, 'PART'); throw new Error('disk full'); } });
   assert.ok(!fs.existsSync(placed(fresh)), 'a partial new file is removed');
+});
+
+test('release destination link is refused and nothing is restored through it', () => {
+  const w = releaseWorld({ have: '3.0.0' });
+  const outside = tmp();
+  write(`${outside}/sentinel.txt`, 'same');
+  fs.mkdirSync(path.dirname(placed(w)), { recursive: true });
+  fs.symlinkSync(outside, placed(w), 'junction');
+  try {
+    const a = applyOf(w);
+    assert.ok(a.lines.some((l) => /^failed engram: .* is a link/.test(l)), a.lines.join('\n'));
+    assert.deepEqual(listing(outside), ['sentinel.txt']);
+    assert.equal(read(`${outside}/sentinel.txt`), 'same');
+    assert.ok(!fs.existsSync(path.dirname(backupOf(w))), 'no backup is taken of a link');
+  } finally {
+    unlink(placed(w));
+  }
 });
 
 test('release unsupported arch', () => {
@@ -469,6 +496,12 @@ test('userpath present folder is not added twice', () => {
   assert.ok(!w.run.calls.some((c) => c.startsWith('reg add')));
 });
 
+test('userpath folder named through USERPROFILE is not added twice', () => {
+  const w = regWorld(regOut('REG_EXPAND_SZ', '%USERPROFILE%\\.local\\bin;C:\\x'));
+  assert.equal(deps.ensureUserPath(ctxOf(w, { env: { UserProfile: w.home } }), folderOf(w)), null);
+  assert.ok(!w.run.calls.some((c) => c.startsWith('reg add')), w.run.calls.join('\n'));
+});
+
 test('userpath failed reg add fails the tool', () => {
   const w = releaseWorld();
   w.fake.results[REG_Q] = regOut('REG_SZ', '%SystemRoot%\\a');
@@ -529,8 +562,8 @@ const rbRecord = () => ({
     { name: 'codex', action: 'upgraded', previous: '0.100.0', channel: 'npm', package: '@openai/codex', check: ['codex', '--version'], version: '0.174.0', binary: null, mcp: null },
     { name: 'engram', action: 'installed', previous: null, channel: 'github-release', package: null, check: ['engram', 'version'], version: '3.7.2', binary: { path: `${RB_BIN}/engram.exe`, sha256: 'a1', backup: null }, mcp: { name: 'engram', sha256: 'b1' } },
     { name: 'rtk', action: 'upgraded', previous: '1.0.0', channel: 'github-release', package: null, check: ['rtk', '--version'], version: '1.1.0', binary: { path: `${RB_BIN}/rtk.exe`, sha256: 'a2', backup: `${RB_HOME}/.claude/kaizen/backups/s/external/rtk/rtk.exe` }, mcp: null },
-    { name: 'chrome-qa', action: 'installed', previous: null, channel: 'npm', package: 'chrome-devtools-mcp', check: null, version: null, binary: null, mcp: { name: 'chrome-qa', sha256: 'b2' } },
-    { name: 'context7', action: 'installed', previous: null, channel: 'npm', package: '@upstash/context7-mcp', check: null, version: null, binary: null, mcp: null },
+    { name: 'chrome-qa', action: 'installed', previous: null, channel: 'npm', package: 'chrome-devtools-mcp', check: null, version: '1.10.1', binary: null, mcp: { name: 'chrome-qa', sha256: 'b2' } },
+    { name: 'context7', action: 'installed', previous: null, channel: 'npm', package: '@upstash/context7-mcp', check: null, version: '2.2.5', binary: null, mcp: null },
   ],
   userPath: { before: { raw: '%USERPROFILE%\\bin', kind: 'REG_EXPAND_SZ' }, after: { raw: `%USERPROFILE%\\bin;${RB_BIN}`, kind: 'REG_EXPAND_SZ' }, backup: `${RB_HOME}/.claude/kaizen/backups/s/external/user-path.json` },
 });
@@ -633,6 +666,42 @@ test('rollback version changed since is kept', () => {
   assert.ok(steps(r, now).some((l) => l.startsWith('keep codex: changed since the install')));
 });
 
+const NPM_LS = 'npm ls -g --depth=0 --json chrome-devtools-mcp';
+const lsOut = (v) => ok(JSON.stringify({ dependencies: { 'chrome-devtools-mcp': { version: v } } }));
+
+test('rollback npm mcp-only install changed since is kept', () => {
+  const w = withChrome({ [NPM_LS]: lsOut('1.10.1') });
+  const a = applyOf(w);
+  assert.equal(a.record.tools.find((t) => t.name === 'chrome-qa').version, '1.10.1', 'the installed version is recorded');
+  const file = ctxOf(w).recordFile;
+  assert.ok(deps.rollbackPlan(file, { run: w.run }).includes('undo chrome-qa: npm uninstall -g chrome-devtools-mcp'));
+  w.fake.results[NPM_LS] = lsOut('1.11.0');
+  const lines = deps.rollbackPlan(file, { run: w.run });
+  assert.ok(lines.some((l) => l.startsWith('keep chrome-qa: changed since the install')), lines.join('\n'));
+  assert.ok(!lines.includes('undo chrome-qa: npm uninstall -g chrome-devtools-mcp'));
+});
+
+test('rollback null version is kept', () => {
+  const r = rbRecord();
+  r.tools.find((t) => t.name === 'chrome-qa').version = null;
+  delete r.tools.find((t) => t.name === 'context7').version;
+  const lines = steps(r);
+  for (const n of ['chrome-qa', 'context7']) {
+    assert.ok(lines.includes(`keep ${n}: no version recorded`), lines.join('\n'));
+    assert.ok(!lines.some((l) => l.startsWith(`undo ${n}: npm uninstall`)), lines.join('\n'));
+  }
+});
+
+test('rollback a record with a foreign check runs nothing', () => {
+  const w = world();
+  const [first] = rbRecord().tools;
+  const file = `${w.home}/record.json`;
+  write(file, JSON.stringify({ ...rbRecord(), home: w.home, userPath: null, tools: [{ ...first, check: ['calc', '--version'] }] }));
+  const lines = deps.rollbackPlan(file, { run: w.run });
+  assert.deepEqual(w.run.calls, []);
+  assert.deepEqual(lines, ['keep claude-code: recorded check differs from deps.json']);
+});
+
 // ---- installer wiring ----
 // The installer runs in this process against the real Kaizen clone and a scratch target; the layer answers from a fake file.
 const FAKE_ENV = 'KAIZEN_DEPS_FAKE';
@@ -640,11 +709,11 @@ const NOW = new Date(2026, 0, 1, 0, 0, 0);
 const listing = (dir) => (fs.existsSync(dir) ? fs.readdirSync(dir, { recursive: true }).sort() : null);
 function fakeFile(w, over = {}) {
   const dir = tmp();
-  write(`${dir}/fake.json`, JSON.stringify({ ...w.fake, log: `${dir}/calls.log`, ...over }));
+  write(`${dir}/fake.json`, JSON.stringify({ ...w.fake, log: `${w.home}/calls.log`, ...over }));
   return `${dir}/fake.json`;
 }
 // The commands the layer ran, in order, from the fake's log.
-const callsOf = (file) => (fs.existsSync(`${path.dirname(file)}/calls.log`) ? read(`${path.dirname(file)}/calls.log`).split('\n').filter(Boolean) : []);
+const callsOf = (file) => { const log = JSON.parse(read(file)).log; return fs.existsSync(log) ? read(log).split('\n').filter(Boolean) : []; };
 // Runs fn with the fake file active, and always clears the variable again.
 function withFake(file, fn) {
   process.env[FAKE_ENV] = file;
@@ -781,6 +850,50 @@ test('installer fake write outside the home is refused', () => {
   assert.match(r.text, /^failed chrome-qa: npm install failed \(exit 126\)$/m, r.text);
   assert.ok(!fs.existsSync(`${path.dirname(w.home)}/escape.txt`), 'a ../ write is refused');
   assert.ok(!fs.existsSync(`${outer}/absolute.txt`), 'an absolute path outside the home is refused');
+});
+
+test('installer fake log outside the home is refused', () => {
+  const w = world();
+  const outside = `${tmp()}/calls.log`;
+  const r = withFake(fakeFile(w, { log: outside }), () => install(['--yes', '--target', target(w)]));
+  assert.equal(r.code, 1, r.text);
+  assert.match(r.text, /fake log must sit inside the fake home/);
+  assert.ok(!fs.existsSync(outside), 'nothing is logged outside the home');
+  assert.ok(!fs.existsSync(target(w)));
+});
+
+test('installer fake write through a dangling junction is refused', () => {
+  const w = world();
+  w.fake.results['npm install -g foo'] = { status: 0, write: { '.local/escape.txt': 'x' } };
+  const gone = dangling(`${w.home}/.local`);
+  try {
+    const r = w.run(['npm', 'install', '-g', 'foo']);
+    assert.equal(r.status, 126);
+    assert.match(r.stderr, /outside the home, refused/);
+    // The release copy goes through the same guard.
+    const rw = releaseWorld();
+    const gone2 = dangling(`${rw.home}/.local`);
+    try {
+      const a = applyOf(rw);
+      assert.ok(a.lines.some((l) => /^failed engram: .*outside the home, refused/.test(l)), a.lines.join('\n'));
+      assert.ok(!fs.existsSync(gone2), 'nothing is created behind the link');
+    } finally {
+      unlink(`${rw.home}/.local`);
+    }
+    assert.ok(!fs.existsSync(gone), 'nothing is created behind the link');
+  } finally {
+    unlink(`${w.home}/.local`);
+  }
+});
+
+test('installer shim path with a percent sign is refused', { skip: process.platform !== 'win32' }, () => {
+  const dir = `${tmp()}/a%KZV%b`;
+  const marker = `${tmp()}/ran.txt`;
+  write(`${dir}/tool.cmd`, `@echo off\r\necho ran> "${marker.replace(/\//g, '\\')}"\r\n`);
+  const r = deps.realRunner(tmp(), { PATH: dir, PATHEXT: '.CMD', KZV: 'zzz' })(['tool', '--version']);
+  assert.equal(r.status, 126);
+  assert.match(r.stderr, /shim path with an unsafe character refused/);
+  assert.ok(!fs.existsSync(marker), 'the shim did not run');
 });
 
 test('installer keeps legacy exit codes', () => {

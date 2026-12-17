@@ -28,6 +28,7 @@ const SECRET_KEY = /token|secret|passw|apikey|api_key|credential/i;
 // A resolved path that reaches a command line must not carry a character a shell would act on.
 const UNSAFE_PATH = /["%^&|<>]/;
 const T = { check: 30000, download: 300000, install: 900000, mcp: 120000 };
+const NPM_PACKAGE = /^(@[a-z0-9._-]+\/)?[a-z0-9._-]+$/;
 const EMPTY_LOCAL = { add: [], skip: [], values: {} };
 
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -181,14 +182,18 @@ function real(p) {
   let cur = path.resolve(p);
   const tail = [];
   for (;;) {
-    try { return path.join(fs.realpathSync.native(cur), ...tail); } catch { /* not created yet: go up */ }
+    try { return path.join(fs.realpathSync.native(cur), ...tail); } catch { /* not created yet, or a link that leads nowhere */ }
+    // A path that exists but does not resolve (a dangling link or junction) is not "not created yet": a write could create what it points to.
+    if (fs.lstatSync(cur, { throwIfNoEntry: false })) throw new Error(`${fwd(cur)} does not resolve, refused`);
     const up = path.dirname(cur);
     if (up === cur) return path.join(cur, ...tail);
     tail.unshift(path.basename(cur));
     cur = up;
   }
 }
-const within = (root, p) => { const r = path.relative(real(root), real(p)); return r === '' || !(r.startsWith('..') || path.isAbsolute(r)); };
+const within = (root, p) => {
+  try { const r = path.relative(real(root), real(p)); return r === '' || !(r.startsWith('..') || path.isAbsolute(r)); } catch { return false; }
+};
 
 // The only way this layer writes: each call refuses a path whose real location is outside the home.
 function writer(home) {
@@ -196,6 +201,7 @@ function writer(home) {
   return {
     mkdir: (p) => fs.mkdirSync(ok(p), { recursive: true }),
     write: (p, text) => { fs.mkdirSync(path.dirname(ok(p)), { recursive: true }); fs.writeFileSync(p, text); },
+    append: (p, text) => fs.appendFileSync(ok(p), text),
     copy: (from, to) => fs.copyFileSync(from, ok(to)),
     rm: (p) => fs.rmSync(ok(p), { recursive: true, force: true }),
     ok,
@@ -216,6 +222,8 @@ export function realRunner(home, env = process.env) {
     if (!bin) return { status: 127, stdout: '', stderr: `${cmd} not found` };
     const shim = /\.(cmd|bat)$/i.test(bin);
     if (shim && args.some((a) => a.includes('"'))) return { status: 126, stdout: '', stderr: 'argument with a quote refused' };
+    // cmd.exe expands %VAR% and acts on the other characters even inside the quotes around the shim path.
+    if (shim && UNSAFE_PATH.test(bin)) return { status: 126, stdout: '', stderr: 'shim path with an unsafe character refused' };
     const r = spawnSync(shim ? `"${bin}"` : bin, shim ? args.map((a) => `"${a}"`) : args, { encoding: 'utf8', timeout, cwd, env: runEnv, shell: shim, stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 1 << 26 });
     if (r.error) return { status: r.error.code === 'ETIMEDOUT' ? 124 : 127, stdout: '', stderr: r.error.code ?? 'error' };
     return { status: r.status ?? 1, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
@@ -230,7 +238,7 @@ export function fakeRunner(fake) {
   const run = (argv) => {
     const key = argv.join(' ');
     run.calls.push(key);
-    if (fake.log) fs.appendFileSync(fake.log, `${key}\n`);
+    try { if (fake.log) io.append(fake.log, `${key}\n`); } catch (e) { return { status: 126, stdout: '', stderr: e.message }; }
     let r = fake.results[key];
     if (Array.isArray(r)) {
       const n = turns.get(key) ?? 0;
@@ -363,6 +371,8 @@ export function parsePathValue(stdout) {
   const m = /^\s+Path {4}(REG_SZ|REG_EXPAND_SZ)(?: {4}(.*))?$/im.exec(stdout ?? '');
   return m ? { raw: m[2] ?? '', kind: m[1].toUpperCase() } : null;
 }
+// `%NAME%` in a raw Path entry stands for that variable of the run's environment (the name is case-insensitive).
+const expand = (text, env) => text.replace(/%([^%;]+)%/g, (m, name) => { const k = Object.keys(env).find((x) => x.toLowerCase() === name.toLowerCase()); return k === undefined ? m : env[k]; });
 const sameDir = (a, b) => { const n = (p) => p.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase(); return n(a) === n(b); };
 
 // The user Path value as { raw, kind }, or null when there is none. A failed read stops: the value is never rewritten from a guess.
@@ -386,7 +396,7 @@ export function ensureUserPath(ctx, folder) {
   const { run } = ctx;
   if (UNSAFE_PATH.test(folder) || folder.includes(';')) throw new Error('a path has a forbidden character');
   const before = readUserPath(run);
-  if (before?.raw.split(';').some((e) => e && sameDir(e, folder))) return null;
+  if (before?.raw.split(';').some((e) => e && sameDir(expand(e, ctx.env ?? {}), folder))) return null;
   const raw = before === null || before.raw === '' ? folder : `${before.raw}${before.raw.endsWith(';') ? '' : ';'}${folder}`;
   const after = { raw, kind: before?.kind ?? 'REG_EXPAND_SZ' };
   const backup = path.join(ctx.backupDir, 'external', 'user-path.json');
@@ -407,6 +417,11 @@ const find = (dir, name) => {
   return null;
 };
 const why = (r) => (r.status === 124 ? 'timed out' : r.status === 127 ? 'could not start' : `exit ${r.status}`);
+// The version npm reports for a global package (read only), or null.
+const npmVersion = (run, pkg) => {
+  const r = run(['npm', 'ls', '-g', '--depth=0', '--json', pkg], { timeout: T.check });
+  try { return r.status === 0 ? JSON.parse(r.stdout).dependencies?.[pkg]?.version ?? null : null; } catch { return null; }
+};
 // npm package name of an install argv: the token that carries the pin, without it.
 const packageOf = (argv, pinned) => argv.find((t) => t.endsWith(`@${pinned}`))?.slice(0, -(pinned.length + 1)) ?? null;
 
@@ -480,8 +495,10 @@ export function applyTools(plan, ctx) {
       const dest = path.join(binDir(home), e.bin);
       io.mkdir(binDir(home));
       let saved = null;
-      if (fs.existsSync(dest)) {
-        if (!fs.statSync(dest).isFile()) return `${fwd(dest)} is not a file`;
+      const there = fs.lstatSync(dest, { throwIfNoEntry: false });
+      if (there?.isSymbolicLink()) return `${fwd(dest)} is a link, refused`;
+      if (there) {
+        if (!there.isFile()) return `${fwd(dest)} is not a file`;
         saved = path.join(ctx.backupDir, 'external', item.name, e.bin);
         if (fs.existsSync(saved)) return `backup ${fwd(saved)} already exists`;
         io.mkdir(path.dirname(saved));
@@ -491,7 +508,7 @@ export function applyTools(plan, ctx) {
         io.ok(dest);
         (ctx.copyFile ?? fs.copyFileSync)(from, dest);
       } catch (err) {
-        if (saved) fs.copyFileSync(saved, dest); else fs.rmSync(dest, { force: true });
+        if (saved) io.copy(saved, dest); else io.rm(dest);
         return `copy failed (${err.message})`;
       }
       rec.binary = { path: fwd(dest), sha256: sha256(fs.readFileSync(dest)), backup: saved && fwd(saved) };
@@ -519,7 +536,9 @@ export function applyTools(plan, ctx) {
         if (r.status !== 0) return `${e.channel} install failed (${why(r)})`;
       }
       keep();
-      Object.assign(rec, { package: e.channel === 'npm' ? packageOf(e.argv, item.tool.pinned) : null, version: item.tool.check.argv ? parts(item.tool.pinned).join('.') : null });
+      const pkg = e.channel === 'npm' ? packageOf(e.argv, item.tool.pinned) : null;
+      // A tool checked through its MCP entry has no version command: its fingerprint is what npm reports after the install.
+      Object.assign(rec, { package: pkg, version: item.tool.check.argv ? parts(item.tool.pinned).join('.') : pkg && npmVersion(run, pkg) });
     }
     if (item.configure) {
       lines.push(item.lines.configure);
@@ -577,11 +596,13 @@ export function rollbackSteps(record, current = {}) {
   }
   for (const t of [...record.tools].reverse()) {
     if (t.mcp) step(`${t.name} mcp entry`, t.name, `claude mcp remove -s user ${t.mcp.name}`, t.mcp.sha256 !== null && current.mcp?.[t.mcp.name] === t.mcp.sha256);
-    const sameVersion = t.version === null || current.versions?.[t.name] === t.version;
+    const noVersion = t.version === null || t.version === undefined;
+    const sameVersion = noVersion || current.versions?.[t.name] === t.version;
     if (t.binary) {
       const sameBinary = current.binaries?.[t.binary.path] === t.binary.sha256;
       step(sameBinary ? t.name : `${t.name} binary`, t.name, t.binary.backup ? `restore ${t.binary.backup} -> ${t.binary.path}` : `delete ${t.binary.path}`, sameBinary && sameVersion);
-    } else if (t.channel === 'npm') {
+    } else if (t.channel === 'npm' && noVersion) out.push(`keep ${t.name}: no version recorded`);
+    else if (t.channel === 'npm') {
       step(t.name, t.name, t.action === 'upgraded' ? `npm install -g ${t.package}@${t.previous}` : `npm uninstall -g ${t.package}`, sameVersion);
     } else if (t.channel === 'winget') out.push(`keep ${t.name}: no automatic undo for the winget channel; uninstall it by hand`);
   }
@@ -597,6 +618,9 @@ export function observeCurrent(record, run) {
       const r = run(t.check, { timeout: T.check });
       const v = r.status === 0 ? versionOf(r.stdout) : null;
       if (v) now.versions[t.name] = v;
+    } else if (t.version && NPM_PACKAGE.test(t.package ?? '')) {
+      const v = npmVersion(run, t.package);
+      if (v) now.versions[t.name] = v;
     }
     try { if (t.binary) now.binaries[t.binary.path] = sha256(fs.readFileSync(t.binary.path)); } catch { /* gone: counts as changed */ }
     try { const h = t.mcp && entrySha(record.home, t.mcp.name); if (h) now.mcp[t.mcp.name] = h; } catch { /* unreadable: counts as changed */ }
@@ -605,15 +629,21 @@ export function observeCurrent(record, run) {
   return now;
 }
 
-export function rollbackPlan(file, { run }) {
+export function rollbackPlan(file, { run, manifest = loadManifest() }) {
   let record;
   try { record = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { throw new Error('the record cannot be read'); }
   if (record?.format !== 1 || !Array.isArray(record.tools) || !isString(record.home)) throw new Error('not a run record');
-  return rollbackSteps(record, observeCurrent(record, run));
+  // A record is data on disk: it never decides which command runs. A recorded check that is not the manifest's runs nothing.
+  const foreign = record.tools.filter((t) => t.check && JSON.stringify(t.check) !== JSON.stringify(manifest.tools.find((m) => m.name === t.name)?.check.argv));
+  const trusted = { ...record, tools: record.tools.filter((t) => !foreign.includes(t)) };
+  return [...foreign.map((t) => `keep ${t.name}: recorded check differs from deps.json`), ...rollbackSteps(trusted, observeCurrent(trusted, run))];
 }
 
 // ---- the gate: when the layer may act ----
-const sameReal = (a, b) => { const n = (p) => (process.platform === 'win32' ? real(p).toLowerCase() : real(p)); return n(a) === n(b); };
+const sameReal = (a, b) => {
+  const n = (p) => (process.platform === 'win32' ? real(p).toLowerCase() : real(p));
+  try { return n(a) === n(b); } catch { return false; }
+};
 
 // The fake file of the tests (KAIZEN_DEPS_FAKE): { platform, arch, home, results, log }. Its home must sit under the temp
 // folder (links resolved) and differ from the real home folder, else nothing runs.
@@ -622,6 +652,7 @@ export function loadFake(file) {
   try { fake = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { throw new Error('the fake file cannot be read'); }
   if (!isObject(fake) || !PLATFORMS.includes(fake.platform) || !isString(fake.arch) || !isString(fake.home) || !isObject(fake.results)) throw new Error('the fake file needs platform, arch, home and results');
   if (!within(os.tmpdir(), fake.home) || sameReal(fake.home, os.homedir())) throw new Error('the fake home must sit under the temp folder and differ from the home folder');
+  if (fake.log !== undefined && !(isString(fake.log) && within(fake.home, fake.log))) throw new Error('the fake log must sit inside the fake home');
   return fake;
 }
 
