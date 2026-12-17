@@ -1,2 +1,4 @@
+# Every checkout gets CRLF (the repo rule), whatever the OS or core.autocrlf; the index stays LF. Later lines win.
+* text=auto eol=crlf
 *.sh text eol=lf
 .husky/** text eol=lf
