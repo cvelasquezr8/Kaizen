@@ -16,8 +16,9 @@ const pluginsJson = process.env.KAIZEN_PLUGINS_JSON || (thirdPartyJson ? path.jo
 const files = ["skills", "plugins", "agents", "mcp", "hooks", "tools"];
 const read = (p) => fs.readFileSync(p, "utf8");
 // A fresh profile lacks some of these paths: a missing one (ENOENT only) skips the comparisons that read it; any other error still fails.
+// A missing path gives undefined (never a parsed value, JSON null included), so callers test `!== undefined`.
 const orSkip = (p, what, load) => {
-  try { return load(p); } catch (e) { if (e.code !== "ENOENT") throw e; console.log(`SKIP ${what} (${p} missing)`); return null; }
+  try { return load(p); } catch (e) { if (e.code !== "ENOENT") throw e; console.log(`SKIP ${what} (${p} missing)`); return undefined; }
 };
 let failed = false;
 const report = (ok, msg) => {
@@ -108,19 +109,19 @@ const skillEntries = orSkip(skillsDir, "skills", (p) => fs.readdirSync(p));
 const skillNames = (skillEntries ?? []).filter((d) => {
   try { return fs.statSync(path.join(skillsDir, d)).isDirectory() && fs.existsSync(path.join(skillsDir, d, "SKILL.md")); } catch { return false; }
 });
-if (skillEntries) expectOne("skills", "skills", [...new Set([...skillNames, "learned", "synced", "tdd", "discovery", "docs"])]);
+if (skillEntries !== undefined) expectOne("skills", "skills", [...new Set([...skillNames, "learned", "synced", "tdd", "discovery", "docs"])]);
 
 // 2. plugins
 const settings = orSkip(path.join(home, ".claude", "settings.json"), "plugins and hooks", (p) => JSON.parse(read(p)));
-if (settings) expectOne("plugins", "plugins", Object.keys(settings.enabledPlugins || {}));
+if (settings !== undefined) expectOne("plugins", "plugins", Object.keys(settings.enabledPlugins || {}));
 
 // 3. agents
 const agentFiles = orSkip(path.join(home, ".claude", "agents"), "agents", (p) => fs.readdirSync(p));
-if (agentFiles) expectOne("agents", "agents", agentFiles.filter((f) => f.endsWith(".md")).map((f) => f.slice(0, -3)));
+if (agentFiles !== undefined) expectOne("agents", "agents", agentFiles.filter((f) => f.endsWith(".md")).map((f) => f.slice(0, -3)));
 
 // 4. mcp
 const claudeJson = orSkip(path.join(home, ".claude.json"), "mcp", (p) => JSON.parse(read(p)));
-if (claudeJson) expectOne("mcp", "mcp", [...new Set([...Object.keys(claudeJson.mcpServers || {}), "codegraph", "graphify"])]);
+if (claudeJson !== undefined) expectOne("mcp", "mcp", [...new Set([...Object.keys(claudeJson.mcpServers || {}), "codegraph", "graphify"])]);
 
 // (b) extra rows: names not in the owner decision map
 const extra = [];
@@ -142,7 +143,7 @@ for (const { ev, cmd } of cmds) {
   const hit = table.hooks.some((r) => r[0].toLowerCase().includes(key.toLowerCase()) || (r[3] || "").toLowerCase().includes(key.toLowerCase()));
   if (!hit) absent.push(key);
 }
-if (settings) report(!unknown.length && !absent.length, `hooks: ${cmds.length} commands, ${unknown.length} without a known name${unknown.length ? " [" + unknown.join("; ") + "]" : ""}, ${absent.length} not in a hooks.md row${absent.length ? " [" + absent.join(", ") + "]" : ""}`);
+if (settings !== undefined) report(!unknown.length && !absent.length, `hooks: ${cmds.length} commands, ${unknown.length} without a known name${unknown.length ? " [" + unknown.join("; ") + "]" : ""}, ${absent.length} not in a hooks.md row${absent.length ? " [" + absent.join(", ") + "]" : ""}`);
 
 // 6 (c). keep rows need Source, When to use and How
 const keepBad = [];

@@ -68,14 +68,14 @@ test("a hook shipped in enforce mode is not described as log mode", () => {
 // The checker run on a profile the test builds: HOME and USERPROFILE point at a fresh folder, never the real one.
 const repo = fileURLToPath(new URL("..", import.meta.url));
 const PROFILE = { skills: ".claude/skills", agents: ".claude/agents", settings: ".claude/settings.json", mcp: ".claude.json" };
-function runOnProfile(t, { missing = [], settings = "{}" } = {}) {
+function runOnProfile(t, { missing = [], settings = "{}", claudeJson = "{}" } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "kaizen-catalog-home-"));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   fs.mkdirSync(path.join(home, ".claude"));
   if (!missing.includes("skills")) fs.mkdirSync(path.join(home, PROFILE.skills));
   if (!missing.includes("agents")) fs.mkdirSync(path.join(home, PROFILE.agents));
   if (!missing.includes("settings")) fs.writeFileSync(path.join(home, PROFILE.settings), settings);
-  if (!missing.includes("mcp")) fs.writeFileSync(path.join(home, PROFILE.mcp), "{}");
+  if (!missing.includes("mcp")) fs.writeFileSync(path.join(home, PROFILE.mcp), claudeJson);
   // Variable names are case-insensitive on Windows, so a differently-cased inherited key must go too.
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(home|userprofile|kaizen_third_party_json|kaizen_plugins_json|kaizen_catalog_dir|kaizen_root)$/i.test(k)));
   const r = spawnSync(process.execPath, [path.join(repo, "checks", "check-catalog.mjs")], { encoding: "utf8", env: { ...env, HOME: home, USERPROFILE: home, KAIZEN_ROOT: repo } });
@@ -107,4 +107,16 @@ test("a settings.json that is not JSON still fails the run, and is not mistaken 
   const x = runOnProfile(t, { settings: "{ not json" });
   assert.notEqual(x.r.status, 0);
   assert.ok(!x.lines.some((l) => l.startsWith("SKIP plugins")), x.r.stdout);
+});
+
+test("a settings.json holding null still fails the run, and is not mistaken for a missing file", (t) => {
+  const x = runOnProfile(t, { settings: "null" });
+  assert.notEqual(x.r.status, 0);
+  assert.ok(!x.lines.some((l) => l.startsWith("SKIP plugins")), x.r.stdout);
+});
+
+test("a .claude.json holding null still fails the run, and is not mistaken for a missing file", (t) => {
+  const x = runOnProfile(t, { claudeJson: "null" });
+  assert.notEqual(x.r.status, 0);
+  assert.ok(!x.lines.some((l) => l.startsWith("SKIP mcp")), x.r.stdout);
 });
