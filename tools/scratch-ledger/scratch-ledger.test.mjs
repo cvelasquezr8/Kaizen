@@ -469,7 +469,8 @@ wtest('apply leaves a real daemon in a live owner repo untouched', async () => {
   }
 });
 
-test('a daemon inside a folder being removed is killed before the folder is removed', async () => {
+// The fsmonitor daemon pipes it builds (\\.\pipe\<drive>_...) exist only on Windows; elsewhere readPipes returns nothing.
+wtest('a daemon inside a folder being removed is killed before the folder is removed', async () => {
   const { planSweep } = await load();
   const c = newCase();
   const dir = mk(c.root, 'dead');

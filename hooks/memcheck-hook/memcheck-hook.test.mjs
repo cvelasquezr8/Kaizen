@@ -85,7 +85,8 @@ test('a measurement error never denies: diagnostic on stderr, exit 0', { skip: p
 });
 
 test('the whole run is one budget: a tiny deadline fails open within it instead of denying', () => {
-  const budget = 300;
+  // Windows (PowerShell) outlasts 300 ms; Linux measures in well under 300 ms, so only 0 leaves no time for the ps call.
+  const budget = process.platform === 'win32' ? 300 : 0;
   const started = Date.now();
   const r = run(agent, ['--need', '100000'], { ...env, KAIZEN_MEMCHECK_DEADLINE_MS: String(budget) });
   const elapsed = Date.now() - started;
