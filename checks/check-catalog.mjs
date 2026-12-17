@@ -15,6 +15,10 @@ const thirdPartyJson = process.env.KAIZEN_THIRD_PARTY_JSON;
 const pluginsJson = process.env.KAIZEN_PLUGINS_JSON || (thirdPartyJson ? path.join(path.dirname(thirdPartyJson), "..", "config", "claude", "plugins.json") : "");
 const files = ["skills", "plugins", "agents", "mcp", "hooks", "tools"];
 const read = (p) => fs.readFileSync(p, "utf8");
+// A fresh profile lacks some of these paths: a missing one (ENOENT only) skips the comparisons that read it; any other error still fails.
+const orSkip = (p, what, load) => {
+  try { return load(p); } catch (e) { if (e.code !== "ENOENT") throw e; console.log(`SKIP ${what} (${p} missing)`); return null; }
+};
 let failed = false;
 const report = (ok, msg) => {
   console.log(`${ok ? "PASS" : "FAIL"} ${msg}`);
@@ -100,21 +104,23 @@ report(!badShape.length, `table shape: every row has 7 cells${badShape.length ? 
 
 // 1. skills on disk
 const skillsDir = path.join(home, ".claude", "skills");
-const skillNames = fs.readdirSync(skillsDir).filter((d) => {
+const skillEntries = orSkip(skillsDir, "skills", (p) => fs.readdirSync(p));
+const skillNames = (skillEntries ?? []).filter((d) => {
   try { return fs.statSync(path.join(skillsDir, d)).isDirectory() && fs.existsSync(path.join(skillsDir, d, "SKILL.md")); } catch { return false; }
 });
-expectOne("skills", "skills", [...new Set([...skillNames, "learned", "synced", "tdd", "discovery", "docs"])]);
+if (skillEntries) expectOne("skills", "skills", [...new Set([...skillNames, "learned", "synced", "tdd", "discovery", "docs"])]);
 
 // 2. plugins
-const settings = JSON.parse(read(path.join(home, ".claude", "settings.json")));
-expectOne("plugins", "plugins", Object.keys(settings.enabledPlugins || {}));
+const settings = orSkip(path.join(home, ".claude", "settings.json"), "plugins and hooks", (p) => JSON.parse(read(p)));
+if (settings) expectOne("plugins", "plugins", Object.keys(settings.enabledPlugins || {}));
 
 // 3. agents
-expectOne("agents", "agents", fs.readdirSync(path.join(home, ".claude", "agents")).filter((f) => f.endsWith(".md")).map((f) => f.slice(0, -3)));
+const agentFiles = orSkip(path.join(home, ".claude", "agents"), "agents", (p) => fs.readdirSync(p));
+if (agentFiles) expectOne("agents", "agents", agentFiles.filter((f) => f.endsWith(".md")).map((f) => f.slice(0, -3)));
 
 // 4. mcp
-const claudeJson = JSON.parse(read(path.join(home, ".claude.json")));
-expectOne("mcp", "mcp", [...new Set([...Object.keys(claudeJson.mcpServers || {}), "codegraph", "graphify"])]);
+const claudeJson = orSkip(path.join(home, ".claude.json"), "mcp", (p) => JSON.parse(read(p)));
+if (claudeJson) expectOne("mcp", "mcp", [...new Set([...Object.keys(claudeJson.mcpServers || {}), "codegraph", "graphify"])]);
 
 // (b) extra rows: names not in the owner decision map
 const extra = [];
@@ -126,7 +132,7 @@ report(!extra.length && !mapMissing.length, `row set: ${extra.length} extra rows
 // 5 (a). each real hook command must be matched by a hooks.md table row (Name or How cell)
 const distinctive = ["rtk hook claude", "router.mjs", "review stop-hook", "telemetry runtime", "skill-registry refresh", "codegraph", "item-context", "memcheck-hook.mjs", "watchdog-auto-start.mjs", "task-close-check.mjs", "danger-guard.mjs", "sensitive-path-guard.mjs", "commit-guard.mjs", "install-gate.mjs", "codex-guard.mjs", "publish-guard.mjs", "surface-guard.mjs", "judge-tripwire.mjs", "instructions-log.mjs", "precompact-nudge.mjs", "worker-report.mjs"];
 const cmds = [];
-for (const [ev, groups] of Object.entries(settings.hooks || {}))
+for (const [ev, groups] of Object.entries(settings?.hooks || {}))
   for (const g of groups) for (const h of g.hooks || []) cmds.push({ ev, cmd: h.command || "" });
 const unknown = [];
 const absent = [];
@@ -136,7 +142,7 @@ for (const { ev, cmd } of cmds) {
   const hit = table.hooks.some((r) => r[0].toLowerCase().includes(key.toLowerCase()) || (r[3] || "").toLowerCase().includes(key.toLowerCase()));
   if (!hit) absent.push(key);
 }
-report(!unknown.length && !absent.length, `hooks: ${cmds.length} commands, ${unknown.length} without a known name${unknown.length ? " [" + unknown.join("; ") + "]" : ""}, ${absent.length} not in a hooks.md row${absent.length ? " [" + absent.join(", ") + "]" : ""}`);
+if (settings) report(!unknown.length && !absent.length, `hooks: ${cmds.length} commands, ${unknown.length} without a known name${unknown.length ? " [" + unknown.join("; ") + "]" : ""}, ${absent.length} not in a hooks.md row${absent.length ? " [" + absent.join(", ") + "]" : ""}`);
 
 // 6 (c). keep rows need Source, When to use and How
 const keepBad = [];
@@ -183,7 +189,7 @@ else {
     const third = new Set();
     for (const e of skillsList) third.add(e.name);
     for (const e of pluginsList) third.add(e.name);
-    for (const d of fs.readdirSync(skillsDir)) {
+    for (const d of skillEntries ?? []) {
       const pj = path.join(skillsDir, d, ".claude-plugin", "plugin.json");
       if (fs.existsSync(pj)) { try { if (JSON.parse(read(pj)).repository) third.add(d); } catch {} }
   }

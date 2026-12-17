@@ -3,6 +3,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const read = (rel) => fs.readFileSync(fileURLToPath(new URL(`../${rel}`, import.meta.url)), "utf8");
@@ -60,4 +63,48 @@ test("a hook shipped in enforce mode is not described as log mode", () => {
     const row = rowFor(catalogRows, n);
     assert.ok(row && !/log mode/i.test(row.join(" ")), `${n} ships in enforce but its row mentions log mode`);
   }
+});
+
+// The checker run on a profile the test builds: HOME and USERPROFILE point at a fresh folder, never the real one.
+const repo = fileURLToPath(new URL("..", import.meta.url));
+const PROFILE = { skills: ".claude/skills", agents: ".claude/agents", settings: ".claude/settings.json", mcp: ".claude.json" };
+function runOnProfile(t, { missing = [], settings = "{}" } = {}) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "kaizen-catalog-home-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(home, ".claude"));
+  if (!missing.includes("skills")) fs.mkdirSync(path.join(home, PROFILE.skills));
+  if (!missing.includes("agents")) fs.mkdirSync(path.join(home, PROFILE.agents));
+  if (!missing.includes("settings")) fs.writeFileSync(path.join(home, PROFILE.settings), settings);
+  if (!missing.includes("mcp")) fs.writeFileSync(path.join(home, PROFILE.mcp), "{}");
+  // Variable names are case-insensitive on Windows, so a differently-cased inherited key must go too.
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(home|userprofile|kaizen_third_party_json|kaizen_plugins_json|kaizen_catalog_dir|kaizen_root)$/i.test(k)));
+  const r = spawnSync(process.execPath, [path.join(repo, "checks", "check-catalog.mjs")], { encoding: "utf8", env: { ...env, HOME: home, USERPROFILE: home, KAIZEN_ROOT: repo } });
+  const lines = r.stdout.split(/\r?\n/).filter(Boolean);
+  return { r, lines, skips: lines.filter((l) => l.startsWith("SKIP ") && l.endsWith("missing)")) };
+}
+const finished = (x) => assert.match(x.lines.at(-1), /^CATALOG (OK|FAIL)$/, x.r.stderr);
+
+test("an empty profile skips the four comparisons that read it and finishes normally", (t) => {
+  const x = runOnProfile(t, { missing: Object.keys(PROFILE) });
+  assert.ok([0, 1].includes(x.r.status), `status ${x.r.status}: ${x.r.stderr}`);
+  assert.equal(x.r.stderr, "");
+  assert.equal(x.skips.length, 4, x.r.stdout);
+  finished(x);
+});
+
+for (const [name, rel] of Object.entries(PROFILE)) {
+  test(`only ${rel} missing: exactly one SKIP line, naming it`, (t) => {
+    const x = runOnProfile(t, { missing: [name] });
+    assert.ok([0, 1].includes(x.r.status), `status ${x.r.status}: ${x.r.stderr}`);
+    assert.equal(x.r.stderr, "");
+    assert.equal(x.skips.length, 1, x.r.stdout);
+    assert.ok(x.skips[0].includes(rel.replace(/\//g, path.sep)), x.skips[0]);
+    finished(x);
+  });
+}
+
+test("a settings.json that is not JSON still fails the run, and is not mistaken for a missing file", (t) => {
+  const x = runOnProfile(t, { settings: "{ not json" });
+  assert.notEqual(x.r.status, 0);
+  assert.ok(!x.lines.some((l) => l.startsWith("SKIP plugins")), x.r.stdout);
 });
