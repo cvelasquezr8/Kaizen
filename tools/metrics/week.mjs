@@ -5,11 +5,15 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
+import { fileURLToPath } from 'node:url';
 import { loadConfig, tokensOf, costOf } from './session.mjs';
 import { itemDirs } from './history.mjs';
 import { readLedger, actualWallMs } from './ledger.mjs';
 import { errorPct, percentile } from './estimate.mjs';
 import { stripBlocks, markerIds } from '../../hooks/item-context/marker.mjs';
+import { checkItem } from '../compliance/compliance.mjs';
+import { liveness as realLiveness } from '../../checks/liveness.mjs';
+import { findingStats } from './findings.mjs';
 
 const DAY_MS = 86400000;
 const DEFAULT_WEEKLY = { utcOffset: '-05:00', weekStartDay: 1, weekStartHour: 15, cwdItems: {}, accounts: {} };
@@ -401,7 +405,107 @@ function summarize(d, from, to) {
   };
 }
 
-export async function buildWeek({ from, to, split, root, claudeHome = path.join(os.homedir(), '.claude'), codexHomes, configPath, out, now = new Date() }) {
+const RULES = [
+  ['validator', 'every done task names its validator command'],
+  ['reports', 'two audit reports per task'],
+  ['gate', 'each audit report ends with a passing kaizen-gate on the delivered candidate'],
+  ['ledger', 'ledger rows per task: task with estimate, tdd, audit, codex, close'],
+];
+const ITEM_CHECKS = ['board', 'ledger', 'readme', 'audit-table', 'lessons'];
+const MARKERS = [
+  ['notYetPracticed', (l) => /not yet practiced/i.test(l)], ['guidance', (l) => l.includes('(guidance)')],
+  ['logMode', (l) => l.includes('Log mode')], ['knownDefect', (l) => l.includes('Known defect')],
+];
+const oneLine = (m) => String(m).replace(/\s+/g, ' ').trim();
+
+// Lines that carry each marker in the method docs, per file; a line counts once per marker kind.
+function markerCounts(kaizenRoot) {
+  const total = Object.fromEntries(MARKERS.map(([k]) => [k, null]));
+  try {
+    if (!fs.statSync(kaizenRoot, { throwIfNoEntry: false })?.isDirectory()) return { files: [], total, error: 'no Kaizen root' };
+    const names = ['CORE.md', 'README.md', ...['method', 'catalog'].flatMap((d) => readdir(path.join(kaizenRoot, d)).filter((n) => n.endsWith('.md')).map((n) => `${d}/${n}`))].sort();
+    const files = [];
+    const sums = Object.fromEntries(MARKERS.map(([k]) => [k, 0]));
+    for (const file of names) {
+      let text;
+      try { text = fs.readFileSync(path.join(kaizenRoot, file), 'utf8'); } catch (e) { if (e.code === 'ENOENT') continue; throw e; }
+      const n = Object.fromEntries(MARKERS.map(([k]) => [k, 0]));
+      // The CORE line that defines the markers names every one of them.
+      for (const line of text.split(/\r?\n/).filter((l) => !(file === 'CORE.md' && l.startsWith('Practice:')))) for (const [k, has] of MARKERS) if (has(line)) n[k]++;
+      if (Object.values(n).some((v) => v > 0)) files.push({ file, ...n });
+      for (const k of Object.keys(sums)) sums[k] += n[k];
+    }
+    return { files, total: sums, error: null };
+  } catch (e) { return { files: [], total, error: oneLine(e.message) }; }
+}
+
+// What the records say about the written rules in [from, to), from the closes of the item ledgers. Each part that can fail
+// (an item check, the liveness scan, the doc scan) fails alone and is reported as unknown: a report is always written.
+async function practice({ ledgers, fromMs, toMs, estimates: est, root, claudeHome, kaizenRoot, live }) {
+  const inWindow = (r) => { const t = Date.parse(r.time); return t >= fromMs && t < toMs; };
+  const label = (item, id) => `${ITEM_NUMBER.exec(item)?.[1] ?? item} ${id}`;
+  const rules = RULES.map(([check, rule]) => ({ check, rule, practiced: 0, skipped: 0, tasks: [] }));
+  const itemRules = ITEM_CHECKS.map((check) => ({ check, passing: 0, withGap: 0, items: [] }));
+  const notOnBoard = { count: 0, tasks: [] };
+  const details = new Map();
+  const unknownItems = [];
+  const audits = { closes: 0, withAudit: 0, withCodex: 0, withVerifier: 0, withFinding: 0, withCorrection: 0, verdicts: { confirmed: 0, refuted: 0, unproven: 0, unverified: 0 } };
+  const gap = ({ check, detail }) => { const k = `${check}\n${detail}`; details.set(k, { check, detail, count: (details.get(k)?.count ?? 0) + 1 }); };
+  for (const l of ledgers) {
+    for (const g of findingStats(l.rows.filter((r) => r.kind === 'finding' && inWindow(r)), []).groups) for (const v of Object.keys(audits.verdicts)) audits.verdicts[v] += g[v];
+    const closes = l.rows.filter((r) => r.kind === 'close' && !r.backfilled && inWindow(r));
+    audits.closes += closes.length;
+    for (const c of closes) {
+      const mine = l.rows.filter((r) => r.task === c.task);
+      const has = (kind, ok = () => true) => mine.some((r) => r.kind === kind && ok(r));
+      for (const [key, found] of [['withAudit', has('audit')], ['withCodex', has('codex')], ['withVerifier', has('audit', (r) => /verifier/i.test(r.auditor))], ['withFinding', has('finding')], ['withCorrection', has('correction')]]) if (found) audits[key]++;
+    }
+    if (!closes.length) continue;
+    const ids = [...new Set(closes.map((c) => c.task))];
+    let r;
+    try { r = checkItem(l.dir, { ids, memory: null, kaizenRoot }); } catch (e) { unknownItems.push({ item: l.item, message: oneLine(e.message) }); continue; }
+    const onBoard = new Set(r.tasks.map((t) => t.id));
+    for (const id of ids.filter((x) => !onBoard.has(x))) { notOnBoard.count++; notOnBoard.tasks.push(label(l.item, id)); }
+    for (const t of r.tasks) {
+      for (const rule of rules) {
+        if (t.gaps.some((g) => g.check === rule.check)) { rule.skipped++; rule.tasks.push(label(l.item, t.id)); } else rule.practiced++;
+      }
+      t.gaps.forEach(gap);
+    }
+    r.item.forEach(gap);
+    for (const rule of itemRules) {
+      if (r.item.some((g) => g.check === rule.check)) { rule.withGap++; rule.items.push(l.item); } else rule.passing++;
+    }
+  }
+  let tools;
+  try {
+    const r = await live({ home: path.dirname(claudeHome), kaizen: kaizenRoot, items: root, since: fromMs, now: toMs });
+    tools = { counts: r.counts, lines: r.lines.filter((x) => !/^OK /.test(x)), error: null };
+  } catch (e) { tools = { counts: null, lines: [], error: oneLine(e.message) }; }
+  const withEstimate = est.tasks.filter((t) => t.estimateWallMs !== null).length;
+  const markers = markerCounts(kaizenRoot);
+  return {
+    weeklyRun: { previous: null, previousTo: null, missedWeeks: null },
+    closes: audits.closes,
+    rules,
+    notOnBoard,
+    itemRules,
+    gapDetails: [...details.values()],
+    unknownItems,
+    memory: 'not checked (the close hook proves the save)',
+    tools,
+    audits,
+    estimates: { withEstimate, closes: est.tasks.length },
+    markers,
+    practiceGaps: rules.reduce((n, x) => n + x.skipped, 0),
+    closesNotOnBoard: notOnBoard.count,
+    toolsNotLive: tools.counts ? tools.counts.dormant + tools.counts.broken + tools.counts.unknown : null,
+    notYetPracticed: markers.total.notYetPracticed,
+    estimateMissing: est.tasks.length - withEstimate,
+  };
+}
+
+export async function buildWeek({ from, to, split, root, claudeHome = path.join(os.homedir(), '.claude'), codexHomes, configPath, out, now = new Date(), liveness = realLiveness, kaizenRoot = process.env.KAIZEN_ROOT ?? path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..') }) {
   const config = loadConfig(configPath);
   const numbers = new Map();
   const ledgerOf = new Map();
@@ -411,7 +515,7 @@ export async function buildWeek({ from, to, split, root, claudeHome = path.join(
     const number = ITEM_NUMBER.exec(item)?.[1];
     if (number && !numbers.has(number)) numbers.set(number, item);
     const { rows, errors } = readLedger(dir);
-    ledgers.push({ item, rows, problems: errors.length });
+    ledgers.push({ item, dir, rows, problems: errors.length });
     // A session in several ledgers belongs to the item with the earliest row.
     for (const r of rows.filter((x) => x.kind === 'session')) {
       const time = Date.parse(r.time);
@@ -443,7 +547,11 @@ export async function buildWeek({ from, to, split, root, claudeHome = path.join(
     ...(splitMs === null ? {} : { periods: { before: period(fromMs, splitMs), after: period(splitMs, toMs) } }),
     sources,
   };
+  // Once, for the whole window: before the delta, which compares its numbers.
+  json.practice = await practice({ ledgers, fromMs, toMs, estimates: json.estimates, root, claudeHome, kaizenRoot, live: liveness });
   json.delta = out ? deltaVs(json, out) : { previous: null };
+  const prev = json.delta.previous;
+  if (prev) json.practice.weeklyRun = { previous: prev.file, previousTo: prev.to, missedWeeks: Math.floor((fromMs - Date.parse(prev.to)) / (7 * DAY_MS)) };
   return json;
 }
 
@@ -469,6 +577,8 @@ const DELTA_METRICS = {
   tokens: (j) => j.totals?.tokens?.total, cost: (j) => j.totals?.cost, responses: (j) => j.totals?.responses,
   closedTasks: (j) => j.quality?.closedTasks, confirmed: (j) => j.quality?.confirmed, ownerMessages: (j) => j.owner?.ownerMessages,
   codexTokens: (j) => j.codex?.totals?.total, ...Object.fromEntries(Object.keys(NORMALIZED).map((k) => [k, (j) => j.normalized?.[k]])),
+  practiceGaps: (j) => j.practice?.practiceGaps, closesNotOnBoard: (j) => j.practice?.closesNotOnBoard, toolsNotLive: (j) => j.practice?.toolsNotLive,
+  notYetPracticed: (j) => j.practice?.notYetPracticed, estimateMissing: (j) => j.practice?.estimateMissing,
 };
 const finite = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
 
@@ -510,6 +620,41 @@ function splitTable({ before, after }) {
   return table(['Measure', 'Before', 'After'], rows.map(([label, f]) => [label, f(before), f(after)]));
 }
 
+const MAX_LISTED = 10;
+const listed = (items) => (items.length === 0 ? 'none' : (items.length > MAX_LISTED ? [...items.slice(0, MAX_LISTED), `+${items.length - MAX_LISTED} more`] : items).join(', '));
+
+function practiceSection(p) {
+  // A saved report from before this section has no practice object.
+  if (!p) return 'not computed (report made before the Practice section)';
+  const { weeklyRun: run, tools, audits: a, estimates: e, markers: m } = p;
+  const counts = tools.counts;
+  const markerRows = [...m.files.map((f) => [f.file, f.notYetPracticed, f.guidance, f.logMode, f.knownDefect]), ['Total', m.total.notYetPracticed, m.total.guidance, m.total.logMode, m.total.knownDefect]];
+  return [
+    run.previous === null ? 'weekly run: no previous report' : `weekly run: previous report ${run.previous} ends ${run.previousTo}; missed weeks ${run.missedWeeks}`,
+    '### Task rules',
+    table(['Rule', 'Check', 'Practiced', 'Skipped', 'Skipped tasks'], p.rules.map((r) => [r.rule, r.check, r.practiced, r.skipped, listed(r.tasks)])),
+    bullets([['closed in ledger, not done on board', `${p.notOnBoard.count} (${listed(p.notOnBoard.tasks)})`]]),
+    '### Item rules',
+    table(['Check', 'Items passing', 'Items with a gap', 'Items'], p.itemRules.map((r) => [r.check, r.passing, r.withGap, listed(r.items)])),
+    '### Gap details',
+    p.gapDetails.length ? table(['Check', 'Detail', 'Count'], p.gapDetails.map((g) => [g.check, g.detail, g.count])) : 'none',
+    '### Items not checked',
+    p.unknownItems.length ? bullets(p.unknownItems.map((u) => [u.item, `unknown (${u.message})`])) : 'none',
+    '### Tools alive (read at run time)',
+    counts === null ? bullets([['liveness', `unknown (${tools.error})`]]) : [
+      bullets([['live', `${counts.live} of ${counts.total}`], ['dormant', counts.dormant], ['broken', counts.broken], ['unknown', counts.unknown], ['excepted', counts.excepted]]),
+      tools.lines.length ? tools.lines.map((l) => `- ${l}`).join('\n') : '- not live: none',
+    ].join('\n'),
+    '### Audits and findings',
+    bullets([['window closes', a.closes], ['with an audit row', a.withAudit], ['with a codex row', a.withCodex], ['with a verifier audit row', a.withVerifier], ['with a finding row', a.withFinding], ['with a correction row', a.withCorrection],
+      ['finding verdicts', Object.entries(a.verdicts).map(([k, n]) => `${k} ${n}`).join(', ')]]),
+    '### Estimates and memory',
+    bullets([['estimates', `${e.withEstimate} of ${e.closes} window closes have a wall estimate (see ## Estimate vs actual)`], ['memory', p.memory]]),
+    '### Not-yet-practiced markers',
+    m.error ? bullets([['markers', `unknown (${m.error})`]]) : table(['File', 'Not yet practiced', 'Guidance', 'Log mode', 'Known defect'], markerRows),
+  ].join('\n\n');
+}
+
 export function renderWeek(j) {
   const named = (obj) => Object.entries(obj).map(([name, g]) => ({ name, ...g }));
   const top = (title, rows) => [`${title} (top 5 by cost):`, ...byCost(rows).slice(0, 5).map((r) => `- ${r.name}: ${money(r.cost)} (${share(r.cost, j.totals.cost)})`)].join('\n');
@@ -542,6 +687,7 @@ export function renderWeek(j) {
       j.estimates.byType.length ? table(['Type', 'Median absolute error', 'Tasks'], j.estimates.byType.map((x) => [x.type, `${x.medianAbsErrorPct}%`, x.tasks])) : 'No calibration data.',
     ].join('\n\n')],
     ['Normalized', bullets(Object.entries(NORMALIZED).map(([k, f]) => [words(k), f(j.normalized[k])]))],
+    ['Practice', practiceSection(j.practice)],
     ['Owner interactions', bullets([['owner messages', j.owner.ownerMessages], ['interrupts', j.owner.interrupts], ['questions asked', j.owner.questionsAsked], ['avoidable', 'unknown (not marked)'], ['supervision time', 'unknown']])],
     ...(j.periods ? [['Before / after split', splitTable(j.periods)]] : []),
     ['Delta vs previous week', j.delta?.previous ? deltaTable(j.delta) : 'no previous week'],
