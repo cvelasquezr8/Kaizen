@@ -39,6 +39,7 @@ async function itemRows(dir, { claudeHome, configPath, config }) {
       item: path.basename(path.resolve(dir)),
       task,
       type: rows.find((r) => r.kind === 'task' && r.task === task)?.type ?? null,
+      instructions: close.instructions ?? null,
       activeMs: known('activeMs'),
       wallMs: known('wallMs'),
       tokens: mine.reduce((n, a) => n + Object.values(a.tokens).reduce((x, y) => x + y, 0), 0),
@@ -71,8 +72,8 @@ export async function readHistory({ root, claudeHome, configPath } = {}) {
   return { rows, ledgerProblems };
 }
 
-const COLUMNS = ['item', 'task', 'type', 'activeMs', 'wallMs', 'tokens', 'costUsd', 'rounds', 'confirmed', 'backfilled'];
-const show = (k, v) => (v === null ? 'n/a' : k === 'costUsd' ? `$${v.toFixed(2)}` : k === 'backfilled' ? (v ? 'yes' : 'no') : v);
+const COLUMNS = ['item', 'task', 'type', 'instructions', 'activeMs', 'wallMs', 'tokens', 'costUsd', 'rounds', 'confirmed', 'backfilled'];
+const show = (k, v) => (v === null ? 'n/a' : k === 'costUsd' ? `$${v.toFixed(2)}` : k === 'backfilled' ? (v ? 'yes' : 'no') : k === 'instructions' ? v.slice(0, 12) : v);
 // Cells come from ledger text: a pipe must not split a column.
 const cell = (v) => String(v).replace(/\|/g, '\\|');
 

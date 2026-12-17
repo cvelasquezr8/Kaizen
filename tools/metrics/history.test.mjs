@@ -10,6 +10,8 @@ import { record } from './ledger.mjs';
 
 const metrics = fileURLToPath(new URL('./metrics.mjs', import.meta.url));
 const defaultConfig = fileURLToPath(new URL('./config.json', import.meta.url));
+// The ledger derives the instruction hash from the real install; a missing guard home keeps these tests independent of it.
+process.env.KAIZEN_GUARD_HOME = path.join(os.tmpdir(), `kaizen-history-no-guard-home-${process.pid}`);
 
 function scratch(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-history-'));
@@ -48,8 +50,8 @@ test('history: one row per closed task across open and resolved folders, bad lin
   assert.equal(r.status, 0, r.stderr);
   assert.deepEqual(JSON.parse(r.stdout), {
     rows: [
-      { item: '100 - A', task: 'T1', type: 'tool', activeMs: null, wallMs: null, tokens: 0, costUsd: 0, rounds: 0, confirmed: 0, backfilled: false },
-      { item: '101 - B', task: 'T1', type: 'tool', activeMs: null, wallMs: null, tokens: 0, costUsd: 0, rounds: 0, confirmed: 0, backfilled: true },
+      { item: '100 - A', task: 'T1', type: 'tool', instructions: null, activeMs: null, wallMs: null, tokens: 0, costUsd: 0, rounds: 0, confirmed: 0, backfilled: false },
+      { item: '101 - B', task: 'T1', type: 'tool', instructions: null, activeMs: null, wallMs: null, tokens: 0, costUsd: 0, rounds: 0, confirmed: 0, backfilled: true },
     ],
     ledgerProblems: 1,
   });
@@ -128,8 +130,8 @@ test('history: text output is a markdown table and the problem count', (t) => {
   addTask(folder(root, '100 - A'), 'T1', 'tool');
   const r = cli(t, ['--root', root]);
   assert.equal(r.status, 0, r.stderr);
-  assert.match(r.stdout, /^\| item \| task \| type \| activeMs \| wallMs \| tokens \| costUsd \| rounds \| confirmed \| backfilled \|$/m);
-  assert.match(r.stdout, /^\| 100 - A \| T1 \| tool \| n\/a \| n\/a \| 0 \| \$0\.00 \| 0 \| 0 \| no \|$/m);
+  assert.match(r.stdout, /^\| item \| task \| type \| instructions \| activeMs \| wallMs \| tokens \| costUsd \| rounds \| confirmed \| backfilled \|$/m);
+  assert.match(r.stdout, /^\| 100 - A \| T1 \| tool \| n\/a \| n\/a \| n\/a \| 0 \| \$0\.00 \| 0 \| 0 \| no \|$/m);
   assert.match(r.stdout, /^ledger problems: 0$/m);
 });
 
@@ -155,4 +157,61 @@ test('history: a root that does not exist exits 1', (t) => {
   const r = cli(t, ['--json', '--root', missing]);
   assert.equal(r.status, 1);
   assert.match(r.stderr, /items root not found/);
+});
+
+// Writes ledger lines as they would sit on disk, so a row can carry any instructions value.
+function writeLedger(item, rows) {
+  fs.mkdirSync(path.join(item, 'metrics'), { recursive: true });
+  fs.writeFileSync(path.join(item, 'metrics', 'ledger.jsonl'), rows.map((o) => JSON.stringify({ time: '2026-01-01T00:00:00.000Z', ...o })).join('\n') + '\n');
+}
+const HASH_A = '0123456789abcdef'.repeat(4);
+const HASH_B = 'fedcba9876543210'.repeat(4);
+
+test('history: instructions comes from the close row', async (t) => {
+  const root = scratch(t);
+  writeLedger(folder(root, '100 - A'), [{ kind: 'task', task: 'T1', type: 'tool' }, { kind: 'close', task: 'T1', instructions: HASH_A }]);
+  const { rows } = await readHistory({ root, claudeHome: folder(scratch(t), 'claude') });
+  assert.equal(rows[0].instructions, HASH_A);
+});
+
+test('history: instructions is null without it', async (t) => {
+  const root = scratch(t);
+  writeLedger(folder(root, '100 - A'), [{ kind: 'task', task: 'T1', type: 'tool' }, { kind: 'close', task: 'T1', backfilled: 'yes' }]);
+  const { rows } = await readHistory({ root, claudeHome: folder(scratch(t), 'claude') });
+  assert.equal(rows[0].instructions, null);
+});
+
+test('history: the first close row wins for instructions', async (t) => {
+  const root = scratch(t);
+  writeLedger(folder(root, '100 - A'), [{ kind: 'task', task: 'T1', type: 'tool' }, { kind: 'close', task: 'T1', instructions: HASH_A }, { kind: 'close', task: 'T1', instructions: HASH_B }]);
+  const { rows, ledgerProblems } = await readHistory({ root, claudeHome: folder(scratch(t), 'claude') });
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].instructions, HASH_A);
+  assert.equal(ledgerProblems, 1);
+});
+
+test('history: a task row hash never stands in for a missing close hash', async (t) => {
+  const root = scratch(t);
+  writeLedger(folder(root, '100 - A'), [{ kind: 'task', task: 'T1', type: 'tool', instructions: HASH_A }, { kind: 'close', task: 'T1' }]);
+  const { rows } = await readHistory({ root, claudeHome: folder(scratch(t), 'claude') });
+  assert.equal(rows[0].instructions, null);
+});
+
+test('history: the text column shows 12 hex', (t) => {
+  const root = scratch(t);
+  writeLedger(folder(root, '100 - A'), [{ kind: 'task', task: 'T1', type: 'tool' }, { kind: 'close', task: 'T1', instructions: HASH_A }]);
+  const r = cli(t, ['--root', root]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^\| item \| task \| type \| instructions \| activeMs /m);
+  assert.match(r.stdout, /^\| 100 - A \| T1 \| tool \| 0123456789ab \| /m);
+  assert.ok(!r.stdout.includes(HASH_A.slice(0, 13)));
+});
+
+test('history: the text column shows n/a', (t) => {
+  const root = scratch(t);
+  writeLedger(folder(root, '100 - A'), [{ kind: 'task', task: 'T1', type: 'tool' }, { kind: 'close', task: 'T1' }]);
+  const r = cli(t, ['--root', root]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^\| item \| task \| type \| instructions \| activeMs /m);
+  assert.match(r.stdout, /^\| 100 - A \| T1 \| tool \| n\/a \| n\/a \| n\/a \| 0 \| /m);
 });

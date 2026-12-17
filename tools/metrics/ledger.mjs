@@ -4,6 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { instructionHash } from './instructions.mjs';
 
 const refuse = (m) => Object.assign(new Error(String(m).replace(/\s+/g, ' ')), { code: 'REFUSED' });
 const text = (k, v) => {
@@ -121,7 +122,8 @@ const SCHEMA = {
   escalation: [{ task, event: present(matching(REF, 'event')), to: oneOf(['hub', 'owner']) }, { note: text }],
 };
 // Fields the code derives and stores; accepted on read, refused on input.
-const DERIVED = { codex: [{ tokens: count }, { model: nullableText, account: nullableText }] };
+const instructionsHash = matching(/^[0-9a-f]{64}$/, 'instructions');
+const DERIVED = { codex: [{ tokens: count }, { model: nullableText, account: nullableText }], task: [{}, { instructions: instructionsHash }], close: [{}, { instructions: instructionsHash }] };
 
 // One row per key for these kinds; the key is the field that names the row.
 const UNIQUE = { session: 'id', task: 'task', close: 'task' };
@@ -254,6 +256,12 @@ export function record(itemDir, kind, fields) {
     const parsed = parseCodexLog(log);
     if (parsed.tokens === null) throw refuse(`codex log has no "tokens used" count: ${norm.log}`);
     Object.assign(norm, parsed, { tokens: count('tokens', parsed.tokens) });
+  }
+  if ((kind === 'task' || kind === 'close') && !norm.backfilled) {
+    // Unknown (null) leaves the field out; a hash failure never refuses or delays the row.
+    let h = null;
+    try { h = instructionHash(); } catch { /* unknown */ }
+    if (typeof h === 'string') norm.instructions = h;
   }
   const key = UNIQUE[kind];
   return locked(itemDir, () => {

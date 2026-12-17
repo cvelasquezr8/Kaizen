@@ -311,7 +311,7 @@ function recordCli(t, plan, extra) {
   fs.writeFileSync(file, plan);
   const { KAIZEN_ITEMS_ROOT, ...env } = process.env;
   const rows = () => (fs.existsSync(path.join(item, 'metrics', 'ledger.jsonl')) ? fs.readFileSync(path.join(item, 'metrics', 'ledger.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
-  const run = (...args) => spawnSync(process.execPath, [metrics, 'estimate', file, ...args], { encoding: 'utf8', env, cwd: dir });
+  const run = (...args) => spawnSync(process.execPath, [metrics, 'estimate', file, ...args], { encoding: 'utf8', env: { ...env, KAIZEN_GUARD_HOME: path.join(dir, 'no-guard-home') }, cwd: dir });
   return { item, rows, run, args: ['--record', item, '--task', 'P1', '--type', 'tool', ...(extra ?? [])] };
 }
 

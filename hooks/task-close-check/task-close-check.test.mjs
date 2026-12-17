@@ -800,7 +800,7 @@ test('CP.g a crash of the compliance step is one stderr line and never changes t
   const here = path.dirname(script);
   const copy = (rel) => { fs.mkdirSync(path.dirname(path.join(tmp, rel)), { recursive: true }); fs.copyFileSync(path.join(here, '..', '..', rel), path.join(tmp, rel)); };
   copy('hooks/task-close-check/task-close-check.mjs');
-  for (const rel of ['hooks/lib/board-rows.mjs', 'hooks/lib/item-ledger.mjs', 'tools/metrics/ledger.mjs']) copy(rel);
+  for (const rel of ['hooks/lib/board-rows.mjs', 'hooks/lib/item-ledger.mjs', 'tools/metrics/ledger.mjs', 'tools/metrics/instructions.mjs', 'hooks/lib/guard-core.mjs', 'hooks/lib/token-shapes.mjs']) copy(rel);
   for (const rel of ['tools/compliance/compliance.mjs', 'tools/compliance/readme-status.mjs']) {
     fs.mkdirSync(path.dirname(path.join(tmp, rel)), { recursive: true });
     fs.writeFileSync(path.join(tmp, rel), 'this is not javascript (\n');

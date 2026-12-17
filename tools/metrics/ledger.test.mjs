@@ -6,6 +6,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { record, recordMany, readLedger, parseCodexLog, main, estimateVsActual, errorPct } from './ledger.mjs';
+import { instructionHash } from './instructions.mjs';
+import { recordInItem } from '../../hooks/lib/item-ledger.mjs';
 
 const script = fileURLToPath(new URL('./ledger.mjs', import.meta.url));
 const run = (...args) => spawnSync(process.execPath, [script, ...args], { encoding: 'utf8' });
@@ -893,4 +895,125 @@ test('record close with a zero wall estimate prints error n/a', (t) => {
   const r = run(item, 'close', 'task=Z1');
   assert.equal(r.status, 0);
   assert.match(r.stdout, /^recorded close\r?\nestimate vs actual Z1: estimate 0 min wall, actual 60 min wall, error n\/a\r?\n$/);
+});
+
+// Points the hash at temp folders (guard home, Kaizen root) and restores the environment after the test.
+// `manifest`: a JSON text, or null for no manifest file at all.
+function isolateHash(t, { manifest = JSON.stringify({ files: { 'skills/s/SKILL.md': '0' } }) } = {}) {
+  const dir = scratch(t);
+  const home = path.join(dir, 'home');
+  const root = path.join(dir, 'root');
+  fs.mkdirSync(path.join(home, 'kaizen'), { recursive: true });
+  fs.mkdirSync(path.join(home, 'skills', 's'), { recursive: true });
+  fs.mkdirSync(path.join(root, 'method'), { recursive: true });
+  fs.writeFileSync(path.join(home, 'CLAUDE.md'), 'core\n');
+  fs.writeFileSync(path.join(home, 'skills', 's', 'SKILL.md'), 'skill\n');
+  fs.writeFileSync(path.join(root, 'method', 'one.md'), 'm1\n');
+  if (manifest !== null) fs.writeFileSync(path.join(home, 'kaizen', 'manifest.json'), manifest);
+  const saved = { KAIZEN_GUARD_HOME: process.env.KAIZEN_GUARD_HOME, KAIZEN_ROOT: process.env.KAIZEN_ROOT };
+  process.env.KAIZEN_GUARD_HOME = path.join(home, 'kaizen');
+  process.env.KAIZEN_ROOT = root;
+  t.after(() => { for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; } });
+  return { home, root };
+}
+const HEX64 = /^[0-9a-f]{64}$/;
+
+test('instructions: a task row carries the hash', (t) => {
+  isolateHash(t);
+  const item = scratch(t);
+  const row = record(item, 'task', { task: 'T1', type: 'tool' });
+  assert.match(row.instructions, HEX64);
+  assert.equal(row.instructions, instructionHash());
+  assert.deepEqual(lines(item), [row]);
+});
+
+test('instructions: a close row carries the hash', (t) => {
+  isolateHash(t);
+  const item = scratch(t);
+  const row = record(item, 'close', { task: 'T1' });
+  assert.equal(row.instructions, instructionHash());
+  assert.deepEqual(lines(item), [row]);
+});
+
+test('instructions: a backfilled row has no hash', (t) => {
+  isolateHash(t);
+  const item = scratch(t);
+  record(item, 'task', { task: 'T1', type: 'tool', backfilled: 'yes' });
+  record(item, 'close', { task: 'T1', backfilled: 'yes' });
+  const rows = lines(item);
+  assert.equal(rows.length, 2);
+  for (const r of rows) assert.equal(Object.hasOwn(r, 'instructions'), false);
+});
+
+test('instructions: an unknown hash leaves the field out and still records', (t) => {
+  isolateHash(t, { manifest: null });
+  const item = scratch(t);
+  const row = record(item, 'task', { task: 'T1', type: 'tool' });
+  assert.equal(Object.hasOwn(row, 'instructions'), false);
+  assert.deepEqual(lines(item), [row]);
+  assert.deepEqual(readLedger(item).errors, []);
+});
+
+test('instructions: an unreadable manifest still records the close', (t) => {
+  isolateHash(t, { manifest: '{ not json' });
+  const item = scratch(t);
+  const row = record(item, 'close', { task: 'T1' });
+  assert.equal(row.kind, 'close');
+  assert.equal(Object.hasOwn(row, 'instructions'), false);
+  assert.equal(lines(item).length, 1);
+});
+
+test('instructions: the field is refused as input', (t) => {
+  isolateHash(t);
+  const item = scratch(t);
+  refused(() => record(item, 'task', { task: 'T1', type: 'tool', instructions: 'a'.repeat(64) }));
+  refused(() => record(item, 'close', { task: 'T1', instructions: 'a'.repeat(64) }));
+  const r = run(item, 'task', 'task=T1', 'type=tool', 'instructions=abc');
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /unknown field/);
+  assert.equal(fs.existsSync(ledgerFile(item)), false);
+});
+
+test('instructions: a stored row with the field reads clean', (t) => {
+  const item = scratch(t);
+  const hex = 'a1b2c3d4'.repeat(8);
+  fs.mkdirSync(path.join(item, 'metrics'), { recursive: true });
+  fs.writeFileSync(ledgerFile(item), [{ kind: 'task', task: 'T1', type: 'tool', instructions: hex }, { kind: 'close', task: 'T1', instructions: hex }, { kind: 'task', task: 'T2', type: 'tool' }]
+    .map((r) => JSON.stringify({ time: '2026-01-01T00:00:00.000Z', ...r })).join('\n') + '\n');
+  const { rows, errors } = readLedger(item);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(rows.map((r) => r.instructions), [hex, hex, undefined]);
+});
+
+test('instructions: a malformed stored value is a ledger problem', (t) => {
+  const item = scratch(t);
+  fs.mkdirSync(path.join(item, 'metrics'), { recursive: true });
+  const bad = ['a'.repeat(63), 'a'.repeat(65), 'A'.repeat(64), 'g'.repeat(64), '', 5, null];
+  fs.writeFileSync(ledgerFile(item), bad.map((instructions, i) => JSON.stringify({ time: '2026-01-01T00:00:00.000Z', kind: 'close', task: `T${i}`, instructions })).join('\n') + '\n');
+  const { rows, errors } = readLedger(item);
+  assert.deepEqual(rows, []);
+  assert.equal(errors.length, bad.length);
+});
+
+test('instructions: other kinds never get the field', (t) => {
+  isolateHash(t);
+  const item = scratch(t);
+  const row = record(item, 'audit', AUDIT);
+  assert.equal(Object.hasOwn(row, 'instructions'), false);
+  record(item, 'session', { id: 's1' });
+  const hex = 'a'.repeat(64);
+  fs.appendFileSync(ledgerFile(item), [{ kind: 'audit', ...AUDIT, task: 'T9', instructions: hex }, { kind: 'session', id: 's2', instructions: hex }]
+    .map((r) => JSON.stringify({ time: '2026-01-01T00:00:00.000Z', ...r })).join('\n') + '\n');
+  const { rows, errors } = readLedger(item);
+  assert.equal(errors.length, 2);
+  assert.deepEqual(rows.map((r) => r.kind), ['audit', 'session']);
+});
+
+test('instructions: recordInItem close dedup holds with the field', async (t) => {
+  isolateHash(t);
+  const item = scratch(t);
+  const first = await recordInItem(item, 'close', { task: 'T1' }, 'task');
+  assert.match(first.instructions, HEX64);
+  assert.equal(await recordInItem(item, 'close', { task: 'T1' }, 'task'), null);
+  assert.equal(lines(item).filter((r) => r.kind === 'close').length, 1);
 });
