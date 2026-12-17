@@ -117,10 +117,10 @@ test('plan configure only when entry absent', () => {
   const here = planOf(world());
   assert.ok(!here.lines.some((l) => l.startsWith('configure ')));
   // An MCP-only tool whose entry is absent is installed and then registered at the npm global root.
-  const mcpOnly = world({ 'npm root -g': ok('C:/nvm/node_modules\n') }, { mcp: ['engram'] });
+  const mcpOnly = world({ 'npm root -g': ok('/opt/node/lib/node_modules\n') }, { mcp: ['engram'] });
   const q = planOf(mcpOnly).lines;
   assert.ok(q.includes('install chrome-qa: npm install -g chrome-devtools-mcp@1.10.1'));
-  assert.ok(q.includes('configure chrome-qa: claude mcp add -s user chrome-qa -- node C:/nvm/node_modules/chrome-devtools-mcp/build/src/bin/chrome-devtools-mcp.js --browser-url=http://127.0.0.1:9222'), q.join('\n'));
+  assert.ok(q.includes('configure chrome-qa: claude mcp add -s user chrome-qa -- node /opt/node/lib/node_modules/chrome-devtools-mcp/build/src/bin/chrome-devtools-mcp.js --browser-url=http://127.0.0.1:9222'), q.join('\n'));
   assert.ok(q.includes('verify chrome-qa: claude mcp get chrome-qa'));
 });
 
@@ -131,8 +131,8 @@ test('plan manual lines last and key needs overlay value', () => {
   assert.ok(first > 0 && without.slice(first).every((l) => l.startsWith('manual ')), without.join('\n'));
   assert.ok(without.includes('manual gh: run gh auth login'));
   assert.ok(!without.some((l) => l.includes('CODEX_HOME')), 'a step with {secondHome} needs the overlay value');
-  const withValue = planOf(w, { add: [], skip: [], values: { codex: { secondHome: 'D:/second-codex' } } }).lines;
-  assert.ok(withValue.includes('manual codex: run CODEX_HOME=D:/second-codex codex login for the second account'));
+  const withValue = planOf(w, { add: [], skip: [], values: { codex: { secondHome: '~/.codex-second' } } }).lines;
+  assert.ok(withValue.includes('manual codex: run CODEX_HOME=~/.codex-second codex login for the second account'));
   assert.ok(withValue.slice(withValue.findIndex((l) => l.startsWith('manual '))).every((l) => l.startsWith('manual ')));
 });
 
@@ -180,7 +180,7 @@ function overlayDir(content) {
 const stops = (content, reason) => assert.throws(() => deps.readLocal(overlayDir(content), manifest), reason);
 
 test('overlay accepts add skip and values, and no file means the default selection', () => {
-  const local = { add: ['context7'], skip: ['codex'], values: { codex: { secondHome: 'D:/second-codex' } } };
+  const local = { add: ['context7'], skip: ['codex'], values: { codex: { secondHome: '~/.codex-second' } } };
   assert.deepEqual(deps.readLocal(overlayDir(local), manifest), local);
   assert.deepEqual(deps.readLocal(overlayDir(), manifest), { add: [], skip: [], values: {} });
 });
@@ -194,11 +194,11 @@ test('overlay a non-string value stops', () => stops({ values: { codex: { second
 test('overlay a secret-like key stops and is not printed', () => {
   for (const key of ['apiToken', 'client_secret', 'password', 'API_KEY', 'credentials']) {
     try {
-      deps.readLocal(overlayDir({ values: { codex: { [key]: 'sk-test-value' } } }), manifest);
+      deps.readLocal(overlayDir({ values: { codex: { [key]: 'test-value-0' } } }), manifest);
       assert.fail(`${key} was accepted`);
     } catch (e) {
       assert.match(e.message, /values\.codex has a key that looks like a secret/);
-      assert.ok(!e.message.includes(key) && !e.message.includes('sk-test-value'), e.message);
+      assert.ok(!e.message.includes(key) && !e.message.includes('test-value-0'), e.message);
     }
   }
 });
@@ -208,10 +208,10 @@ const GET = (name) => `claude mcp get ${name}`;
 const CONNECTED = ok('chrome-qa:\n  Status: \u2714 Connected\n  Command: node\n');
 const NOT_CHECKED = ok('chrome-qa:\n  Status: - Not checked (folder not trusted; run `claude` here)\n  Command: node\n');
 const FAILED_GET = ok('chrome-qa:\n  Status: \u2718 Failed to connect\n  Command: node\n');
-const CHROME_ADD = () => `claude mcp add -s user chrome-qa -- node C:/nvm/node_modules/chrome-devtools-mcp/build/src/bin/chrome-devtools-mcp.js --browser-url=http://127.0.0.1:9222`;
+const CHROME_ADD = () => `claude mcp add -s user chrome-qa -- node /opt/node/lib/node_modules/chrome-devtools-mcp/build/src/bin/chrome-devtools-mcp.js --browser-url=http://127.0.0.1:9222`;
 // A world where chrome-qa is missing (npm package and entry) and every other tool is present; `add` writes its entry.
 const withChrome = (results = {}) => {
-  const w = world({ 'npm root -g': ok('C:/nvm/node_modules\n'), 'npm install -g chrome-devtools-mcp@1.10.1': ok(), [GET('chrome-qa')]: CONNECTED, ...results }, { mcp: ['engram'] });
+  const w = world({ 'npm root -g': ok('/opt/node/lib/node_modules\n'), 'npm install -g chrome-devtools-mcp@1.10.1': ok(), [GET('chrome-qa')]: CONNECTED, ...results }, { mcp: ['engram'] });
   w.fake.results[CHROME_ADD()] = { status: 0, write: { '.claude.json': JSON.stringify({ mcpServers: { engram: { command: 'x' }, 'chrome-qa': { command: 'node' } } }) } };
   return w;
 };
@@ -430,12 +430,12 @@ const regWorld = (query, add, { platform = 'win32' } = {}) => {
 };
 
 test('userpath REG_SZ stays REG_SZ', () => {
-  const w = regWorld(regOut('REG_SZ', 'C:\\a;C:\\b'));
-  w.fake.results[regAdd('REG_SZ', `C:\\a;C:\\b;${folderOf(w)}`)] = ok();
+  const w = regWorld(regOut('REG_SZ', '%SystemRoot%\\a;%SystemRoot%\\b'));
+  w.fake.results[regAdd('REG_SZ', `%SystemRoot%\\a;%SystemRoot%\\b;${folderOf(w)}`)] = ok();
   const r = deps.ensureUserPath(ctxOf(w), folderOf(w));
-  assert.ok(w.run.calls.includes(regAdd('REG_SZ', `C:\\a;C:\\b;${folderOf(w)}`)), w.run.calls.join('\n'));
-  assert.deepEqual(r.after, { raw: `C:\\a;C:\\b;${folderOf(w)}`, kind: 'REG_SZ' });
-  assert.deepEqual(r.before, { raw: 'C:\\a;C:\\b', kind: 'REG_SZ' });
+  assert.ok(w.run.calls.includes(regAdd('REG_SZ', `%SystemRoot%\\a;%SystemRoot%\\b;${folderOf(w)}`)), w.run.calls.join('\n'));
+  assert.deepEqual(r.after, { raw: `%SystemRoot%\\a;%SystemRoot%\\b;${folderOf(w)}`, kind: 'REG_SZ' });
+  assert.deepEqual(r.before, { raw: '%SystemRoot%\\a;%SystemRoot%\\b', kind: 'REG_SZ' });
 });
 
 test('userpath REG_EXPAND_SZ keeps percent entries', () => {
@@ -464,15 +464,15 @@ test('userpath absent becomes REG_EXPAND_SZ', () => {
 test('userpath present folder is not added twice', () => {
   const w = regWorld(regOut('REG_SZ', 'x'));
   // The folder is there already, in another case and with a trailing separator.
-  w.fake.results[REG_Q] = regOut('REG_SZ', `C:\\a;${folderOf(w).toUpperCase()}\\`);
+  w.fake.results[REG_Q] = regOut('REG_SZ', `%SystemRoot%\\a;${folderOf(w).toUpperCase()}\\`);
   assert.equal(deps.ensureUserPath(ctxOf(w), folderOf(w)), null);
   assert.ok(!w.run.calls.some((c) => c.startsWith('reg add')));
 });
 
 test('userpath failed reg add fails the tool', () => {
   const w = releaseWorld();
-  w.fake.results[REG_Q] = regOut('REG_SZ', 'C:\\a');
-  w.fake.results[regAdd('REG_SZ', `C:\\a;${folderOf(w)}`)] = { status: 1 };
+  w.fake.results[REG_Q] = regOut('REG_SZ', '%SystemRoot%\\a');
+  w.fake.results[regAdd('REG_SZ', `%SystemRoot%\\a;${folderOf(w)}`)] = { status: 1 };
   const a = applyOf(w);
   assert.ok(a.lines.some((l) => /^failed engram: user Path update failed \(reg add failed \(exit 1\)\)/.test(l)), a.lines.join('\n'));
   assert.equal(a.requiredFailed, true);
@@ -520,7 +520,7 @@ test('userpath linux prints manual line', () => {
 });
 
 // ---- rollback plan ----
-const RB_HOME = 'D:/scratch-home';
+const RB_HOME = '/scratch-home';
 const RB_BIN = `${RB_HOME}/.local/bin`;
 const rbRecord = () => ({
   format: 1, stamp: '20260101-000000', platform: 'win32', home: RB_HOME,
@@ -582,7 +582,7 @@ test('rollback user path restored while unchanged', () => {
 test('rollback user path kept when changed since', () => {
   const r = rbRecord();
   const now = rbNow(r);
-  now.userPath = { raw: `${r.userPath.after.raw};C:\\other`, kind: 'REG_EXPAND_SZ' };
+  now.userPath = { raw: `${r.userPath.after.raw};%SystemRoot%\\other`, kind: 'REG_EXPAND_SZ' };
   const lines = steps(r, now);
   assert.ok(lines.some((l) => l.startsWith('keep user Path: changed since the install')), lines.join('\n'));
   assert.ok(!lines.some((l) => l.startsWith('undo user Path')));
