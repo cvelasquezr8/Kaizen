@@ -316,6 +316,19 @@ test('a missing projects folder reads as no transcripts yet: components with run
   assert.match(r.summary, /\(no transcripts yet\)$/);
 });
 
+test('a dangling projects link is not a missing folder: UNKNOWN, no suffix', async () => {
+  const w = world({ logs: { runs: [run1('g1', 'a', hours(2)), run1('g2', 'b', hours(2))] } });
+  const p = path.join(w.home, '.claude', 'projects');
+  const target = path.join(w.home, 'gone');
+  fs.mkdirSync(target);
+  fs.rmSync(p, { recursive: true });
+  fs.symlinkSync(target, p, 'junction');
+  fs.rmdirSync(target);
+  const r = await run(w);
+  assert.match(lineOf(r, 'hook:g1'), /^UNKNOWN liveness-hook:g1: .*transcript scan/);
+  assert.doesNotMatch(r.summary, /no transcripts yet/);
+});
+
 test('an existing empty projects folder gives no no-transcripts suffix', async () => {
   const w = world({ logs: { runs: [run1('g1', 'a', hours(2)), run1('g2', 'b', hours(2))] } });
   const r = await run(w);

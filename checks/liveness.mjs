@@ -103,7 +103,7 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
   const projectsDir = path.join(claude, 'projects');
   try { scanned = await scan({ projectsDir, since: sinceMs }); } catch (e) {
     // A fresh profile has no projects folder yet: that is no transcripts, not a failed scan (any other error still fails).
-    if (e.code === 'ENOENT' && !fs.existsSync(projectsDir)) { scanned = { files: 0, events: [], malformed: 0 }; noTranscripts = true; } else scanErr = e.message;
+    if (e.code === 'ENOENT' && !fs.lstatSync(projectsDir, { throwIfNoEntry: false })) { scanned = { files: 0, events: [], malformed: 0 }; noTranscripts = true; } else scanErr = e.message;
   }
 
   const cache = new Map(); // source -> { v } | { e }: each source is read once and its error is kept for every component that needs it
