@@ -60,12 +60,12 @@ const tableFile = (rows) => { const file = path.join(root, `table-${++tables}.js
 const DEFAULT_TABLE = tableFile(SESSION);
 
 let n = 0;
-const send = (command, { tool = 'Bash', agent, scratch = S, cwd = R, mode = 'enforce', env = {}, raw } = {}) => new Promise((resolve) => {
+const send = (command, { tool = 'Bash', agent, scratch = S, cwd = R, mode = 'enforce', env = {}, raw, background } = {}) => new Promise((resolve) => {
   const home = fs.mkdtempSync(path.join(root, 'home-'));
   if (mode === 'enforce') fs.writeFileSync(path.join(home, 'guards.json'), JSON.stringify({ guards: { 'danger-guard': { mode: 'enforce' } } }));
   if (mode === 'shipped') fs.copyFileSync(DEFAULT_CONFIG, path.join(home, 'guards.json'));
   const input = raw ?? {
-    hook_event_name: 'PreToolUse', session_id: `s${++n}`, cwd, tool_name: tool, tool_input: { command: expand(command) },
+    hook_event_name: 'PreToolUse', session_id: `s${++n}`, cwd, tool_name: tool, tool_input: { command: expand(command), ...(background !== undefined ? { run_in_background: background } : {}) },
     ...(scratch ? { scratchpad_dir: scratch } : {}), ...(agent ? { agent_id: 'a1', agent_type: agent } : {}),
   };
   const p = spawn(process.execPath, [guard], { env: { ...process.env, KAIZEN_GUARD_HOME: home, KAIZEN_GUARD_TEST: '1', KAIZEN_GUARD_PROCESS_TABLE: DEFAULT_TABLE, KAIZEN_GUARD_SELF_PID: '100', KAIZEN_GUARD_TEMP_ROOT: SYS, ...env } });
@@ -700,9 +700,6 @@ for (const [name, command, opts, extra] of [
   ['rm -rf of two folders', 'rm -rf <SYS>/x <SYS>/y'],
   ['rm -rf with no scratchpad directory', 'rm -rf <SYS>/x', { scratch: null }],
   ['rm -rf from another working folder', 'rm -rf <SYS>/x', { cwd: R }],
-  ['rm -rf inside bash -c', "bash -c 'rm -rf <SYS>/x'"],
-  ['a delete after a conditional cd elsewhere', 'false && cd <R>; rm -rf <SYS>/y'],
-  ['a delete after a cd elsewhere', 'cd <R> && rm -rf <SYS>/y'],
   ['rmdir /s /q', 'rmdir /s /q <SYS>/x'],
   ['del /s /q', 'del /s /q <SYS>/x'],
   ['Remove-Item -Recurse', 'Remove-Item -Recurse -Force <SYS>/x', { tool: 'PowerShell' }],
@@ -734,6 +731,9 @@ for (const [name, command, rule, opts, extra] of [
   ['a file delete with a glob', 'rm -f <SYS>/*.log', 'delete-unrecoverable'],
   ['/tmp/x under PowerShell', 'Remove-Item -Recurse /tmp/x', 'recursive-delete', { tool: 'PowerShell' }],
   ['a variable path under PowerShell', 'Remove-Item -Recurse $env:TEMP\\x', 'recursive-delete', { tool: 'PowerShell' }],
+  ['rm -rf inside bash -c', "bash -c 'rm -rf <SYS>/x'", 'recursive-delete'],
+  ['a delete after a conditional cd elsewhere', 'false && cd <R>; rm -rf <SYS>/y', 'recursive-delete'],
+  ['a delete after a cd elsewhere', 'cd <R> && rm -rf <SYS>/y', 'recursive-delete'],
 ]) {
   test(`[temp-delete] still blocked: ${name}`, extra ?? {}, async () => stops(command, rule, opts));
 }
@@ -932,14 +932,10 @@ for (const [name, command, opts] of [
 
 for (const [name, command, opts] of [
   ['a delete alone', 'rm -rf <SYS>/x'],
-  ['a delete after cd', 'cd <SYS> && rm -rf <SYS>/x'],
-  ['a delete after a read-only listing', 'ls <SYS> && rm -rf <SYS>/x'],
-  ['a delete after echo and a git status', 'echo start; git status && rm -rf <SYS>/x'],
-  ['a delete after a test', 'test -d <SYS>/x && rm -rf <SYS>/x'],
-  ['a second delete after a first one inside the temp folder', 'rm -rf <SYS>/a && rm -rf <SYS>/b'],
-  ['a link made after the delete', 'rm -rf <SYS>/x && ln -s <R>/data <SYS>/l'],
-  ['a delete inside bash -c after a listing', "bash -c 'ls; rm -rf <SYS>/x'"],
-  ['PowerShell after a read-only listing', 'Get-ChildItem <SYS>; Remove-Item -Recurse <SYS>/x', { tool: 'PowerShell' }],
+  ['two quoted targets, one with a space', 'rm -rf "<SYS>/a b" \'<SYS>/c\''],
+  ['a quoted command word', "'rm' -rf <SYS>/x"],
+  ['a foreground call that says so', 'rm -rf <SYS>/x', { background: false }],
+  ['PowerShell Remove-Item with a quoted target', "Remove-Item -Recurse -Force '<SYS>/x'", { tool: 'PowerShell' }],
 ]) {
   test(`[audit-fix] temp delete still allowed: ${name}`, async () => passes(command, opts));
 }
@@ -1012,15 +1008,27 @@ for (const [name, command, opts] of [
   ['a case written on several lines', 'case a in\na) sleep 1; rm -rf <SYS>/l/x;;\nesac & ln -s <R>/data <SYS>/l'],
   ['a delete followed by a second line (fail closed)', 'rm -rf <SYS>/x\nls'],
   ['a reserved word as plain text (fail closed)', 'rm -rf <SYS>/x; echo done'],
-]) {
-  test(`[audit-fix] temp delete still blocked: ${name}`, async () => stops(command, 'recursive-delete', opts));
-}
-for (const [name, command] of [
+  ['an ANSI-C $\' quote hiding a link earlier in the line', `echo $'\\'' ; ln -s <R>/data <SYS>/l ; echo \\' ; rm -rf <SYS>/l/x`],
+  ['curly quotes that PowerShell reads as quotes, hiding a link', `Write-Output \u2018a'; New-Item -ItemType Junction -Path "<SYS>/l" -Target "<R>/data"; Write-Output \u2019b'; Remove-Item -Recurse -Force '<SYS>/l/x'`, { tool: 'PowerShell' }],
+  ['a delete in a dash -c whose &> sends the delete to the background', "dash -c 'sleep 1 && rm -rf <SYS>/l/x &>/dev/null; ln -s <R>/data <SYS>/l'"],
+  ['a delete in a call that runs in the background', 'rm -rf <SYS>/l/x', { background: true }],
+  ['a time wrapper word', 'time rm -rf <SYS>/x'],
+  ['a nohup wrapper word', 'nohup rm -rf <SYS>/x'],
+  ['an env wrapper word', 'env rm -rf <SYS>/x'],
+  ['a PowerShell delete in a call that runs in the background', "Remove-Item -Recurse -Force '<SYS>/x'", { tool: 'PowerShell', background: true }],
+  ['a delete after cd', 'cd <SYS> && rm -rf <SYS>/x'],
+  ['a delete after a read-only listing', 'ls <SYS> && rm -rf <SYS>/x'],
+  ['a delete after echo and a git status', 'echo start; git status && rm -rf <SYS>/x'],
+  ['a delete after a test', 'test -d <SYS>/x && rm -rf <SYS>/x'],
+  ['a second delete after a first one inside the temp folder', 'rm -rf <SYS>/a && rm -rf <SYS>/b'],
+  ['a link made after the delete', 'rm -rf <SYS>/x && ln -s <R>/data <SYS>/l'],
+  ['a delete inside bash -c after a listing', "bash -c 'ls; rm -rf <SYS>/x'"],
+  ['PowerShell after a read-only listing', 'Get-ChildItem <SYS>; Remove-Item -Recurse <SYS>/x', { tool: 'PowerShell' }],
   ['a read-only listing after the delete', 'rm -rf <SYS>/x && ls <SYS>'],
   ['an echo after the delete', 'rm -rf <SYS>/x; echo finished'],
   ['a stderr merge redirect', 'rm -rf <SYS>/x 2>&1'],
   ['an || fallback', 'rm -rf <SYS>/x || echo failed'],
   ['an &> redirect after &&', 'test -d <SYS>/x && rm -rf <SYS>/x &> /dev/null'],
 ]) {
-  test(`[audit-fix] temp delete still allowed: ${name}`, async () => passes(command));
+  test(`[audit-fix] temp delete still blocked: ${name}`, async () => stops(command, 'recursive-delete', opts));
 }

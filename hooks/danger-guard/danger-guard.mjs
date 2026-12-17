@@ -322,20 +322,14 @@ function analyze(ctx) {
     return e === p + 2; // the substitution holds this command and nothing else
   };
 
-  // A temp delete is exempt only while every earlier command of the line is read-only (a link or a move made earlier could send it outside
-  // the temp folder). The parser drops keyword-only parts (an opening { or if before a newline or comment, a lone do, a closing } & or fi &)
-  // with their operator, so the order is judged on the raw text: any grouping, substitution, background, pipe, reserved word or second line
-  // voids the exemption (fail closed).
-  const READ_ONLY = new Set(['cd', 'pwd', 'ls', 'dir', 'echo', 'printf', 'cat', 'type', 'grep', 'head', 'tail', 'wc', 'sort', 'uniq', 'cut', 'tr', 'file', 'stat', 'date', 'true', 'false', 'test', '[', 'sleep', 'get-childitem', 'get-content', 'test-path', 'write-output']);
-  const READ_ONLY_GIT = new Set(['status', 'diff', 'log', 'show']);
-  const CONTROL = /[\r\n{}()`]|\$\(|[<>]\(|(?<![&|>])&(?![&>])|(?<!\|)\|(?!\|)|\b(?:if|then|elif|else|fi|do|done|while|until|for|case|esac|select|function|coproc)\b/i;
-  const unordered = CONTROL.test(command);
-  const keepsTemp = (c, k) => DELETERS.has(c.name) || (!c.unreadable && (READ_ONLY.has(c.name) || (c.name === 'git' && READ_ONLY_GIT.has(c.argv[1]))))
-    || (cmds[k + 1]?.depth > c.depth && cmds[k + 1].via === c.name); // a wrapper (bash -c): what it runs is checked on its own
-  let tempOk = !unordered;
+  // The temp-folder delete exemption is a strict allowlist, so no form that is not listed can hide a link or a move that runs first or at the
+  // same time (fail closed). All must hold: the raw line holds only plain characters (no separator, quote other than ASCII, expansion,
+  // redirect, group or comment); it is one parsed command, known, and a deleter; its first raw word is that deleter, not a wrapper the parser
+  // hides (time, nohup, env); and the call does not run in the background. Anything else takes the normal, non-exempt path.
+  const PLAIN_LINE = /^[A-Za-z0-9._\-/\\:'" \t]+$/;
+  const tempOk = PLAIN_LINE.test(command) && cmds.length === 1 && !parsed.unknown && DELETERS.has(cmds[0].name)
+    && command.trim().split(/[ \t]+/)[0].replace(/['"\\]/g, '').toLowerCase() === cmds[0].name && !input.tool_input?.run_in_background;
   for (const [k, c] of cmds.entries()) {
-    const temp = tempOk;
-    tempOk &&= keepsTemp(c, k);
     blind = c.sub && nestedCd;
     if (CHDIR.has(c.name)) {
       const dir = c.argv.slice(1).find((a) => !/^\/d$/i.test(a));
@@ -343,7 +337,7 @@ function analyze(ctx) {
       else if (dir && !UNRESOLVED.test(dir) && !/^-+$/.test(dir) && c.name !== 'popd') cwd = normalizePath(dir, { cwd }); else known = false;
       continue;
     }
-    if (DELETERS.has(c.name)) deletion(c, temp);
+    if (DELETERS.has(c.name)) deletion(c, tempOk);
     else if (c.name === 'git') git(c);
     else if (c.name === 'sed') sed(c);
     else kill(c);
