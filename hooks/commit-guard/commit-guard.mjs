@@ -214,6 +214,7 @@ function analyze(ctx) {
 
   let cwd = typeof input.cwd === 'string' && input.cwd ? input.cwd : process.cwd();
   let moved = false; // a cd in the command changed the folder
+  let inited = false; // a git init ran earlier in the command: the repository it creates does not exist yet when the guard looks
   const tool = input.tool_name === 'PowerShell' ? 'PowerShell' : 'Bash';
   const parsed = parse(command, tool === 'PowerShell' ? 'powershell' : 'sh');
   for (const [k, c] of parsed.commands.entries()) {
@@ -225,6 +226,7 @@ function analyze(ctx) {
     }
     if (c.name !== 'git') continue;
     const { sub, rest, dirs, repo } = gitArgs(c.argv);
+    if (sub === 'init') inited = true;
     if (sub !== 'commit') continue;
     const wsl = c.wsl; // { distro } when the commit runs inside WSL: its folder is a Linux path, and every git call of ours runs there too
     const dir = wsl ? linuxDir(dirs) : dirs.reduce((base, d) => normalizePath(d, { cwd: base }), cwd);
@@ -246,7 +248,14 @@ function analyze(ctx) {
         if (given[k] !== undefined) throw new Error(`${k} or --git-dir / --work-tree on a git commit run through wsl --exec is not supported by this guard; run the commit in the repository with -C only`);
       }
     } else for (const k of ['GIT_DIR', 'GIT_INDEX_FILE', 'GIT_WORK_TREE']) if (given[k] && !/[$%`]/.test(given[k])) env[k] = normalizePath(given[k], { cwd: dir });
-    const run = (args, okStatus) => git(dir, env, args, okStatus, wsl);
+    // A repository the same command creates with git init does not exist yet, so every read of it fails with "not a git repository":
+    // the commit cannot be inspected. It fails closed (an error, exit 1, no hatch) with a message that says what to do.
+    const initFail = () => new Error('the repository is created by a git init in this same command, so the commit cannot be inspected; run git init in its own call, then commit in a separate command');
+    const run = (args, okStatus) => {
+      try { return git(dir, env, args, okStatus, wsl); } catch (e) {
+        throw inited && /^git \S+ failed: fatal: not a git repository/.test(e.message) ? initFail() : e;
+      }
+    };
     const o = commitOptions(rest, (c.literal ?? []).slice(c.argv.length - rest.length));
 
     // ---- message ----
@@ -292,6 +301,7 @@ function analyze(ctx) {
     // lines, with the branch as the literal HEAD, as a detached HEAD does: the name comes from symbolic-ref then.
     const state = run(['rev-parse', '--show-toplevel', '--abbrev-ref', 'HEAD'], [0, 128]);
     const [top, abbrev] = state.stdout.split('\n').map((l) => l.trim());
+    if (!top && inited && /^fatal: not a git repository/m.test(state.stderr.replace(/\0/g, ''))) throw initFail();
     if (!top) throw new Error(`git rev-parse failed: ${state.stderr.trim().slice(0, 200)}`);
     // The index, plus the working tree of tracked files with -a / --all or of the named paths. One diff per scope gives the
     // file names (the raw block of -z output, ended by an empty field) and the patch.

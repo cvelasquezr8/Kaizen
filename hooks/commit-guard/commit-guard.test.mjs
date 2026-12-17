@@ -314,6 +314,32 @@ test('a cd target or -C folder that does not exist yet is an ask that names the 
   }
 });
 
+// A repository the command creates itself (`git init` earlier in the same line) does not exist when the guard looks: it cannot read
+// the staged files or the branch, so it fails closed with a message that says to run git init in its own call. An error, never an ask:
+// an ask would only be logged in log mode and a hatch could lift it, letting an uninspected commit through.
+const CLEAN_INIT = /^commit-guard: the repository is created by a git init in this same command, so the commit cannot be inspected; run git init in its own call, then commit in a separate command/;
+test('a commit after a git init of the same command fails closed with a clean message, in every mode, and no hatch lifts it', async () => {
+  const shapes = ['cd <R> && git init -q && git add -A && git commit -m "feat: x"', 'git init -q <R> && git -C <R> commit -m "feat: x"', 'cd <R>; git init; git commit -m "feat: x"',
+    'cd <R> && git init -q && git commit --amend --no-edit', 'cd <R> && git init -q && git commit -C HEAD', 'git init -q <R>/a && git -C <R> commit -m "feat: x"',
+    `cd <R> && git init -q && git commit -m "feat: ${T.token}"`, 'cd <R> && git init -q && git commit -m "Added stuff"',
+    '# kaizen-allow missing-folder: the owner said "run it"\ncd <R> && git init -q && git commit -m "feat: x"'];
+  for (const mode of ['enforce', 'shipped', 'log']) {
+    for (const cmd of shapes) {
+      const r = await send(cmd, { mode });
+      assert.deepEqual([r.status, r.stdout], [1, ''], `${mode}: ${cmd}`);
+      assert.match(r.stderr, CLEAN_INIT, `${mode}: ${cmd}`);
+    }
+  }
+});
+
+test('without a git init before the commit the old error stays: init after the commit, or inside a string, is not an init', async () => {
+  for (const cmd of ['cd <R> && git commit -m "feat: x" && git init -q', 'echo "git init" && cd <R> && git commit -m "feat: x"']) {
+    const r = await send(cmd);
+    assert.deepEqual([r.status, r.stdout], [1, ''], cmd);
+    assert.match(r.stderr, /^commit-guard: git rev-parse failed: fatal: not a git repository/, cmd);
+  }
+});
+
 test('an existing folder that is not a repository, reached by cd or -C, is still an infrastructure failure', async () => {
   for (const cmd of ['cd <R> && git commit -m "feat: x"', 'git -C <R> commit -m "feat: x"']) {
     const r = await send(cmd);
