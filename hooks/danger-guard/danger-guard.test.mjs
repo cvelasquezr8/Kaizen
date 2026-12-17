@@ -904,6 +904,20 @@ for (const [name, command, opts] of [
   ['a link made inside bash -c before the delete', "bash -c 'ln -s <R>/data <SYS>/l; rm -rf <SYS>/l/x'"],
   ['a git command that is not read-only before the delete', 'git checkout x && rm -rf <SYS>/x'],
   ['a delete in a loop, where a later pass may follow a link', 'for i in 1 2; do rm -rf <SYS>/x; ln -s <R>/data <SYS>/x; done'],
+  ['a delete in a backgrounded subshell, which may run after the link', '(sleep 1; rm -rf <SYS>/l/x) & ln -s <R>/data <SYS>/l'],
+  ['a lone delete in a backgrounded subshell', '(rm -rf <SYS>/l/x) & ln -s <R>/data <SYS>/l'],
+  ['a delete in a subshell on the left of a pipe', '( rm -rf <SYS>/l/x ) | ln -s <R>/data <SYS>/l'],
+  ['a delete in a subshell on the left of a |& pipe', '(sleep 1; rm -rf <SYS>/l/x) |& ln -s <R>/data <SYS>/l'],
+  ['a backgrounded subshell after && and a listing', 'ls && (sleep 1; rm -rf <SYS>/l/x) & ln -s <R>/data <SYS>/l'],
+  ['a delete in a process substitution, which runs when the shell reaches it', 'true <(sleep 1; rm -rf <SYS>/l/x); ln -s <R>/data <SYS>/l'],
+  ['a delete in an output process substitution', 'echo hi > >(sleep 1; rm -rf <SYS>/l/x); ln -s <R>/data <SYS>/l'],
+  ['a backgrounded subshell inside bash -c', "bash -c '(sleep 1; rm -rf <SYS>/l/x) & ln -s <R>/data <SYS>/l'"],
+  ['a process substitution inside bash -c', "bash -c 'true <(sleep 1; rm -rf <SYS>/l/x); ln -s <R>/data <SYS>/l'"],
+  ['a nested subshell that is backgrounded', '( (sleep 1; rm -rf <SYS>/l/x) ) & ln -s <R>/data <SYS>/l'],
+  ['a delete in a command substitution assigned in the background', 'x=$(sleep 1; rm -rf <SYS>/l/x) & ln -s <R>/data <SYS>/l'],
+  ['a subshell inside a backgrounded { } group', '{ (rm -rf <SYS>/l/x); } & ln -s <R>/data <SYS>/l'],
+  ['a sequential subshell delete (fail closed)', '(rm -rf <SYS>/x); ln -s <R>/data <SYS>/l'],
+  ['a delete after a command substitution (fail closed)', 'echo $(ls) && rm -rf <SYS>/x'],
 ]) {
   test(`[audit-fix] temp delete still blocked: ${name}`, async () => stops(command, 'recursive-delete', opts));
 }
