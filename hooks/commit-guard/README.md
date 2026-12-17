@@ -24,7 +24,7 @@ Each rule name is also the name a hatch uses (`# kaizen-allow <rule>: <reason>` 
 ## Where the text comes from
 - The message is every `-m` / `--message` (joined as paragraphs), `-F <file>` (relative to the command's folder) or `-F -` with a heredoc, `$(cat <<'EOF' ... EOF)` inside `-m`, `--trailer` lines, and the reused message of `-C`, `-c`, `--reuse-message`, `--reedit-message` and `--amend --no-edit` (read with `git log -1`). A commit with no message source (an editor) has nothing to check. `--fixup` and `--squash` skip the header check.
 - The added lines are the `+` lines of `git diff --cached -U0`, plus `git diff -U0` of tracked files with `-a` / `--all`, or of the named paths (`git commit <path>`). The repo is the one the command targets: `-C`, `cd`, `--git-dir`, `--work-tree` (`=` and space forms) and the `GIT_*` prefixes are followed, and every git call the guard makes gets them.
-- Cost: one `git rev-parse` (root and branch) plus one `git diff` per scope (the index; the working tree too with `-a` or a path), so 2 or 3 git processes per commit, plus one `git log` per reused message. This keeps a run well inside the 4 s budget on a busy machine.
+- Cost: one `git rev-parse` (root and branch) plus one `git diff` per scope (the index; the working tree too with `-a` or a path), so 2 or 3 git processes per commit, plus one `git log` per reused message. This keeps a run well inside the 14 s budget on a busy machine.
 - `approved-work.json` (`[{ "repo": "<absolute path>", "branch": "<name>", "plan": "<path>", "until": "<date>" }]`) and `private-terms.txt` live in the guard home (`~/.claude/kaizen/state/approved-work.json` and `~/.claude/kaizen/private-terms.txt`). `until` is a date (valid through that day) or a full timestamp.
 
 ## Behavior notes

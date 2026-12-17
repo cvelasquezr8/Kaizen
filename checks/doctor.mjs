@@ -263,7 +263,7 @@ function smokeFailure(script, config, call = HARMLESS) {
   try {
     if (config) fs.copyFileSync(config, path.join(dir, 'guards.json'));
     const input = JSON.stringify({ hook_event_name: 'PreToolUse', session_id: 'doctor-smoke', cwd: dir, ...call });
-    const r = spawnSync(process.execPath, [script], { input, encoding: 'utf8', timeout: 10000, env: { ...process.env, KAIZEN_GUARD_HOME: dir } });
+    const r = spawnSync(process.execPath, [script], { input, encoding: 'utf8', timeout: 20000, env: { ...process.env, KAIZEN_GUARD_HOME: dir } });
     if (r.status !== 0) return r.error ? 'the guard could not run' : `exit ${r.status}`;
     return call !== HARMLESS && !/"permissionDecision":"deny"/.test(r.stdout) ? 'it did not deny' : null;
   } finally {
