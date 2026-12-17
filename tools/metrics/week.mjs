@@ -606,7 +606,8 @@ function deltaVs(current, out) {
 function deltaTable(d) {
   const show = (k) => (k === 'cost' ? money : NORMALIZED[k] ?? whole);
   const pct = orNa((n) => `${n.toFixed(1)}%`);
-  const rows = Object.keys(DELTA_METRICS).map((k) => [words(k), show(k)(d[k].previous), show(k)(d[k].current), show(k)(d[k].abs), pct(d[k].pct)]);
+  // A report saved before a metric existed has no key for it.
+  const rows = Object.keys(DELTA_METRICS).map((k) => { const v = d[k] ?? {}; return [words(k), show(k)(v.previous), show(k)(v.current), show(k)(v.abs), pct(v.pct)]; });
   return [`previous report: ${d.previous.file} (to ${d.previous.to})`, table(['Measure', 'Previous', 'Current', 'Change', 'Change %'], rows)].join('\n\n');
 }
 

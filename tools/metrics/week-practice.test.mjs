@@ -478,6 +478,19 @@ test('a report made before the Practice section renders it as not computed inste
   assert.equal(sectionOf(renderOf(old)), 'not computed (report made before the Practice section)');
 });
 
+test('an old saved report with a delta but without the practice keys renders them as n/a instead of throwing', async (t) => {
+  const out = outDir(t);
+  previousReport(out, new Date(FROM_MS).toISOString());
+  const r = await build(world(t, writeClean), { out });
+  assert.ok(r.practice && r.delta.practiceGaps, 'the week JSON has no practice object or delta keys');
+  const old = { ...r, delta: { ...r.delta } };
+  delete old.practice;
+  for (const k of ['practiceGaps', 'closesNotOnBoard', 'toolsNotLive', 'notYetPracticed', 'estimateMissing']) delete old.delta[k];
+  const md = renderOf(old);
+  assert.equal(sectionOf(md), 'not computed (report made before the Practice section)');
+  for (const label of ['practice gaps', 'closes not on board', 'tools not live', 'not yet practiced', 'estimate missing']) assert.ok(md.includes(`| ${label} | n/a | n/a | n/a | n/a |`), label);
+});
+
 test('unknown parts print unknown with their message', async (t) => {
   const w = world(t, (root) => {
     writeItem(root, ALPHA, [taskSpec('A1')]);
