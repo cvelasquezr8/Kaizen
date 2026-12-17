@@ -10,7 +10,10 @@ Core rule: see CORE.md, Never and Safety. This file adds only what CORE.md does 
 - Work on a feature branch; on the default branch, branch first. Never commit on the default branch.
 - Once the owner approves a Change or Item plan, the orchestrator makes local work-unit commits on the feature branch after both auditors pass. Push only on the owner's order. Without an approved plan, commit only when the owner asks.
 - Work unit: about 400 changed lines (additions plus deletions, generated files excluded), with its tests and docs. A unit that touches data, security, a public contract, concurrency or delivery gets its own commit.
+- Commit by work unit, not by file type (not models, then services, then tests, unless each works alone). Each commit stands alone, so it can become a chained PR slice, and its diff and message say why it exists.
+- Never shrink a diff by deleting comments, blank lines, docs or tests, or by compressing code, to fit the budget: slice by work unit or report the overage. When a change approaches 400 lines, say so.
 - Check `git diff --stat` before each commit; revert formatting noise.
+- Before each commit confirm: one clear purpose; the repo still makes sense with only this commit; rollback needs no unrelated work, and its boundary names the exact files or behavior the commit removes; the focused test command and its exact result are recorded; the runtime harness result is recorded, or `N/A`; the message explains the outcome, not the file list.
 - Stage only the paths you changed; never `git add -A` blindly.
 - Delivery follows the strategy in the feature-document header. Default: one squash commit per repo on a separate delivery branch, plus a history bundle of the work commits, verified before any branch is deleted. Chained PRs only when the owner picks them.
 - History before deleting work branches or worktrees: the item folder gets `history/` with one `git bundle` per repo holding only the item's commits (`git bundle create history/<repo>.bundle <branches> ^<merge-base>`), a readable `HISTORY.md` (each commit with hash, date, author, full message and files, oldest first), a `README.md` with the restore command (`git fetch <bundle> 'refs/heads/*:refs/heads/*'`) and, when needed, uncommitted changes as a `.patch`. Test it first (`git bundle verify`, then fetch into temporary refs and compare each branch hash), commit it, and only then delete branches and worktrees, with the owner's OK.
@@ -20,9 +23,15 @@ Core rule: see CORE.md, Never and Safety. This file adds only what CORE.md does 
 
 ## Worktrees
 - Work in another repository goes in a fresh worktree based on that repository's main, never in a checkout someone else may be using.
+- A worktree lives under a root the owner sets, outside the repo: `<root>/<repo folder name>/<name>`.
+- Copy into a new worktree only files that `.worktreeinclude` lists and git ignores (for example `.env`); never tracked files, never overwrite.
+- Install dependencies by lockfile: `npm ci`, `pnpm install --frozen-lockfile`, `yarn install --immutable` (or `--frozen-lockfile`), `bun install --frozen-lockfile`.
+- For a Claude-only session inside the repo, prefer native `claude --worktree <name>`.
 - Parallel units in the same repository share the tree only with declared disjoint edit surfaces. The orchestrator owns git; workers run no repository-wide formatters, generators or installs; a shared file has one owner, or the orchestrator edits it at the end.
 - Units that need the same file use isolated worktrees.
 - Remove a worktree only after its work is committed and verified, and only with the owner's OK.
+- Ignored files such as `.env` do not count as changes, so removing a worktree can lose them silently: check them first.
+- Leave the branch in place; the owner decides whether to delete it.
 
 ## Merge and close
 - Merge into a shared branch and closing an item need the owner's explicit order in chat (CORE.md, Never). Never offer either.

@@ -70,6 +70,7 @@ Verify every `OWNER-SAID` claim, in this order: item folder docs (and the brain 
 
 ### 6. Question rounds
 Run them with the `grilling` skill.
+- Order: a first round on intent and scope only (the outcome wanted, what is out of scope, who decides what) comes before the research; the shared-understanding confirmation waits until the later rounds. The chain is `grilling`, `discovery`, `writing-plans`: skip none.
 - Numbered questions, each with a recommended answer and a one-line reason. Wording so that "yes" accepts the recommendation.
 - About five per round, only real decisions: product choices, priorities, accepted risks, business rules no source can settle.
 - Stop and wait. Log each answer verbatim. An answer about existing behavior is `OWNER-SAID` until verified (step 4). A decision about desired behavior goes to Specs.

@@ -1,6 +1,6 @@
 // Read-only validator for the Kaizen skills (step 6a). No dependencies.
 // KAIZEN_ROOT overrides the repo root (default: the parent of this folder; used for mutation tests on a copy).
-// Usage: node checks/check-skills.mjs [folder ...]   (no argument = all 30 folders)
+// Usage: node checks/check-skills.mjs [folder ...]   (no argument = all 22 folders)
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -23,11 +23,11 @@ const hasPrivate = (s) => PRIVATE_TERMS.some((t) => s.toLowerCase().includes(t))
 const ROOT = process.env.KAIZEN_ROOT || path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 const SKILLS = path.join(ROOT, "skills");
 const ALL = [
-  "grilling", "writing-plans", "table-tasks", "table-audit", "handoff", "requesting-code-review",
-  "verification-before-completion", "systematic-debugging", "simplify", "work-unit-commits", "chained-pr",
-  "writing-for-agents", "skill-creator", "skill-improver", "skill-registry", "cognitive-doc-design", "go-testing",
+  "grilling", "writing-plans", "table-tasks", "table-audit", "requesting-code-review",
+  "verification-before-completion", "systematic-debugging", "simplify", "chained-pr",
+  "writing-for-agents", "go-testing",
   "discovery", "tdd", "docs",
-  "plan-feature", "executing-plans", "backend-check", "frontend-check", "judgment-day", "ponytail",
+  "executing-plans", "backend-check", "frontend-check", "judgment-day",
   "item-tasks", "edit-collision", "hub-worker", "decision-challenge",
 ];
 // Skills whose catalog row says the Source is vendored: their folder must carry the vendored markers.
@@ -230,7 +230,6 @@ function scopeHits(text) {
 
 // ---- rewrite coverage (Dependencies to rewrite) ----
 const MUST = {
-  "plan-feature": [["discovery"]],
   "backend-check": [["prisma-client-api", "prisma-cli"]],
   "frontend-check": [["web-design-guidelines"]],
   "judgment-day": [["validator", "gentle-ai-verify"], ["codex-audit"]],

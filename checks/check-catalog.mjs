@@ -30,7 +30,7 @@ const report = (ok, msg) => {
 const mk = (decision, names) => Object.fromEntries(names.split(/\s+/).filter(Boolean).map((n) => [n, decision]));
 const DECISIONS = {
   skills: {
-    ...mk("own", "ponytail grilling writing-plans executing-plans plan-feature table-tasks table-audit handoff requesting-code-review verification-before-completion systematic-debugging simplify work-unit-commits chained-pr judgment-day writing-for-agents skill-creator skill-improver skill-registry cognitive-doc-design backend-check frontend-check go-testing"),
+    ...mk("own", "grilling writing-plans executing-plans table-tasks table-audit requesting-code-review verification-before-completion systematic-debugging simplify chained-pr judgment-day writing-for-agents backend-check frontend-check go-testing"),
     ...mk("exclude", "grill-me finishing-a-development-branch security-audit using-git-worktrees web-design-reviewer learned"),
     ...mk("own-new", "tdd discovery docs hub-worker task-rollover decision-challenge"),
     ...mk("replace", "test-driven-development brainstorming"),

@@ -23,17 +23,32 @@ function check(root, skill) {
   const r = spawnSync(process.execPath, [`${REPO}/checks/check-skills.mjs`, skill], { encoding: 'utf8', env: { ...process.env, KAIZEN_ROOT: root, KAIZEN_ALLOW_NO_PRIVATE_TERMS: '1' } });
   return { code: r.status, out: r.stdout };
 }
-const VENDORED = /^(PASS|FAIL) ponytail \| vendored skill carries/m;
+// A scratch root with a vendored third-party skill of its own: the folder carries the vendored markers and the catalog row says vendored.
+const VSKILL = 'vendored-sample';
+function vendoredRoot() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-skills-')).replace(/\\/g, '/');
+  scratch.push(root);
+  for (const d of ['method', 'templates', 'catalog']) fs.cpSync(`${REPO}/${d}`, `${root}/${d}`, { recursive: true });
+  const dir = `${root}/skills/${VSKILL}`;
+  fs.mkdirSync(dir, { recursive: true });
+  const crlf = (s) => s.replace(/\n/g, '\r\n');
+  fs.writeFileSync(`${dir}/SKILL.md`, crlf(`---\nname: ${VSKILL}\ndescription: Fixture for the vendored provenance check.\nlicense: MIT\nsource: https://example.com/${VSKILL}\nvendored: 1.0.0\n---\n\n# Vendored sample\n\nFixture body.\n`));
+  fs.writeFileSync(`${dir}/LICENSE`, crlf('MIT License\n\nFixture license text.\n'));
+  fs.writeFileSync(`${dir}/NOTICE.md`, crlf('# Notice\n\nFixture notice.\n'));
+  fs.appendFileSync(`${root}/catalog/skills.md`, `| \`${VSKILL}\` | third-party (vendored, MIT) | Fixture. | none | 0/0 | keep | Fixture. |\r\n`);
+  return root;
+}
+const VENDORED = new RegExp(`^(PASS|FAIL) ${VSKILL} \\| vendored skill carries`, 'm');
 
-test('the vendored ponytail skill passes, including the vendored provenance check', () => {
-  const r = check(REPO, 'ponytail');
+test('a vendored skill passes, including the vendored provenance check', () => {
+  const r = check(vendoredRoot(), VSKILL);
   assert.equal(r.code, 0, r.out);
-  assert.match(r.out, /^PASS ponytail \| vendored skill carries/m);
+  assert.match(r.out, /^PASS vendored-sample \| vendored skill carries/m);
 });
 
-// Removes frontmatter lines (names ending in ":") and files from a scratch copy of the ponytail skill.
+// Removes frontmatter lines (names ending in ":") and files from a scratch copy of the vendored fixture.
 function strip(root, drops) {
-  const dir = `${root}/skills/ponytail`;
+  const dir = `${root}/skills/${VSKILL}`;
   for (const drop of drops) {
     if (drop.endsWith(':')) {
       const text = fs.readFileSync(`${dir}/SKILL.md`, 'utf8');
@@ -44,28 +59,28 @@ function strip(root, drops) {
 
 test('a vendored skill without its LICENSE, NOTICE.md, license, source or vendored line fails', () => {
   for (const drop of ['LICENSE', 'NOTICE.md', 'license:', 'source:', 'vendored:']) {
-    const root = rootWith('ponytail');
+    const root = vendoredRoot();
     strip(root, [drop]);
-    const r = check(root, 'ponytail');
+    const r = check(root, VSKILL);
     assert.equal(r.code, 1, drop);
-    assert.match(r.out, /^FAIL ponytail \| vendored skill carries/m, drop);
+    assert.match(r.out, /^FAIL vendored-sample \| vendored skill carries/m, drop);
   }
 });
 
 test('a catalog row that says vendored fails when the folder lost every vendored marker', () => {
-  const root = rootWith('ponytail');
+  const root = vendoredRoot();
   strip(root, ['vendored:', 'license:', 'source:', 'LICENSE', 'NOTICE.md']);
-  const r = check(root, 'ponytail');
+  const r = check(root, VSKILL);
   assert.equal(r.code, 1, r.out);
-  assert.match(r.out, /^FAIL ponytail \| vendored skill carries/m);
+  assert.match(r.out, /^FAIL vendored-sample \| vendored skill carries/m);
 });
 
 test('an empty LICENSE fails the vendored check', () => {
-  const root = rootWith('ponytail');
-  fs.writeFileSync(`${root}/skills/ponytail/LICENSE`, '\r\n');
-  const r = check(root, 'ponytail');
+  const root = vendoredRoot();
+  fs.writeFileSync(`${root}/skills/${VSKILL}/LICENSE`, '\r\n');
+  const r = check(root, VSKILL);
   assert.equal(r.code, 1, r.out);
-  assert.match(r.out, /^FAIL ponytail \| vendored skill carries.*LICENSE/m);
+  assert.match(r.out, /^FAIL vendored-sample \| vendored skill carries.*LICENSE/m);
 });
 
 test('a skill that is not vendored gets no vendored provenance check', () => {
@@ -160,13 +175,13 @@ test('a mod whose manifest does not parse, or that has no hooks/hooks.json, fail
 });
 
 test('a folder listed as vendored still fails its provenance check when a plugin manifest is added', () => {
-  const root = rootWith('ponytail');
-  for (const drop of ['SKILL.md', 'LICENSE', 'NOTICE.md']) fs.rmSync(`${root}/skills/ponytail/${drop}`);
-  fs.mkdirSync(`${root}/skills/ponytail/.claude-plugin`);
-  fs.writeFileSync(`${root}/skills/ponytail/.claude-plugin/plugin.json`, '{}\r\n');
-  const r = check(root, 'ponytail');
+  const root = vendoredRoot();
+  for (const drop of ['SKILL.md', 'LICENSE', 'NOTICE.md']) fs.rmSync(`${root}/skills/${VSKILL}/${drop}`);
+  fs.mkdirSync(`${root}/skills/${VSKILL}/.claude-plugin`);
+  fs.writeFileSync(`${root}/skills/${VSKILL}/.claude-plugin/plugin.json`, '{}\r\n');
+  const r = check(root, VSKILL);
   assert.equal(r.code, 1, r.out);
-  assert.match(r.out, /^FAIL ponytail \| vendored skill carries/m);
+  assert.match(r.out, /^FAIL vendored-sample \| vendored skill carries/m);
 });
 
 import crypto from 'node:crypto';

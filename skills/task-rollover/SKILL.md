@@ -19,7 +19,7 @@ Several tiny tasks (a handful of tool calls each, same files) may share one sess
 
 ## Steps, in this order
 1. Task finished: close it (board row, log line, memory save, local commits of the work). Mid-task rollover or quota pause: do not close it; commit the work so far, log the exact resume point and leave the row's state as it is.
-2. Write the handoff with the `handoff` skill into the file named above: goal, state, decisions, each task's exact resume point, blockers, next steps, key paths, suggested skills, and the brief for the next session.
+2. Write the handoff into the file named above (`method/runtime.md`, Handoff): goal, state, decisions, each task's exact resume point, blockers, next steps, key paths, suggested skills, and the brief for the next session.
 3. Export this session: `export_transcript` with `session_id` `"self"` (a hub exporting a sub-session passes that session's id). It returns the zip path.
 4. Archive the transcript into the item and, in the same command line, commit it (step 5). Run steps 4 and 5 as one chain, archive `&&` commit, never `;`:
    `node "$KAIZEN_ROOT/tools/session-archive/session-archive.mjs" <zip> <item-dir> --slug <slug> --title "<session title>" --id <session id> --what "<what it did>" --outputs "<commits, files>" && git -C <items repo> add -- <archived folder> <INDEX.md> <handoff> && git -C <items repo> commit -m "<message>"`

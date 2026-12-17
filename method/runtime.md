@@ -31,7 +31,10 @@ Heavy work: test suites, builds, type checks, browser QA runners, and every suba
 ## Handoff
 Write one when the owner announces a session change, or when the context reaches about 60% of the window, capped at 600k tokens. A stop on the usage limits (see above) also needs one. The hub (`method/execution.md`) hands off earlier, at about 40% of the window: it coordinates every task, so its context must stay small.
 - Item work runs one session per task: at a task close, at about 40% of the window on a long task, or when usage limits pause the work, the `task-rollover` skill writes the handoff, archives the session into the item and starts the next one.
-- File content: goal, current state, decisions and rules agreed, tasks done, in progress and pending (each with its exact resume point), blockers, next steps, key paths.
+- File content: goal, current state, decisions and rules agreed, tasks done, in progress and pending (each with its exact resume point), blockers, next steps, key paths, suggested skills (the skills the next agent calls with the Skill tool).
+- File location: the item folder for an Item; otherwise the OS temp folder (`$TMPDIR`, else `/tmp`; `%TEMP%` on Windows). Never inside the project worktree.
+- Do not copy what other artifacts hold (specs, plans, issues, commits, diffs): reference them by path or URL.
+- Redact secrets and personal data (API keys, passwords, personally identifiable information) from the file.
 - Save the same summary to memory. Point the item's resume note at the file.
 - Do not leave a worker half-way: wait for it to close or record it.
 - Give the owner the exact prompt to paste in the new session, for example: `Resume <item>: read <handoff file> and the feature document, then continue with <task>.`

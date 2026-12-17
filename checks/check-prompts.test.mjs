@@ -679,10 +679,10 @@ test('section:3 a fence closes only on a run of its own character that is at lea
   assert.deepEqual(kind(lint(root), 'section-order'), ['WARN skills/after/SKILL.md | section-order | Hard Rules > Activation Contract']);
 });
 
-test('section:2 the section order in the JSON equals the order written in skills/skill-creator/SKILL.md', () => {
-  const creator = fs.readFileSync(path.join(REPO, 'skills/skill-creator/SKILL.md'), 'utf8');
-  const written = creator.match(/Write sections in this order: (.+?)\.?\s*$/m)?.[1].split(', ');
-  assert.ok(written?.length > 1, 'the order line exists in skill-creator');
+test('section:2 the section order in the JSON equals the order written in skills/writing-for-agents/SKILL-MECHANICS.md', () => {
+  const mechanics = fs.readFileSync(path.join(REPO, 'skills/writing-for-agents/SKILL-MECHANICS.md'), 'utf8');
+  const written = mechanics.match(/Write sections in this order: (.+?)\.?\s*$/m)?.[1].split(', ');
+  assert.ok(written?.length > 1, 'the order line exists in writing-for-agents');
   const json = JSON.parse(fs.readFileSync(path.join(REPO, 'checks/prompt-lint.json'), 'utf8'));
   assert.deepEqual(json.sectionOrder, written);
   assert.deepEqual(kind(lint(REPO), 'section-order'), [], 'the shipped skills keep the order');

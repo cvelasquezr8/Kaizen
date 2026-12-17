@@ -272,6 +272,7 @@ test('a rerun makes no write at all: tree, bytes and mtimes are identical', asyn
 // ---- upgrade ----
 test('upgrade replaces changed files, keeps owner-edited ones, drops files Kaizen removed and refreshes the core', async () => {
   const root = fakeRoot();
+  write(`${root}/skills/zz-retired/SKILL.md`, SKILL('zz-retired'));
   const { target } = profile();
   assert.equal((await step(root, ['--target', target, '--yes'], 0)).code, 0);
   const first = json(`${target}/kaizen/manifest.json`);
@@ -283,7 +284,7 @@ test('upgrade replaces changed files, keeps owner-edited ones, drops files Kaize
   write(`${root}/skills/tdd/SKILL.md`, read(`${root}/skills/tdd/SKILL.md`) + 'kaizen line\r\n');
   write(`${root}/agents/worker.md`, read(`${root}/agents/worker.md`) + 'kaizen change\r\n');
   fs.rmSync(`${root}/agents/local-docs-explorer.md`);
-  fs.rmSync(`${root}/skills/handoff`, { recursive: true });
+  fs.rmSync(`${root}/skills/zz-retired`, { recursive: true });
   write(`${root}/agents/new-agent.md`, 'new\r\n');
   write(`${root}/CORE.md`, read(`${root}/CORE.md`) + 'extra core line\r\n');
 
@@ -291,13 +292,13 @@ test('upgrade replaces changed files, keeps owner-edited ones, drops files Kaize
   assert.equal(r.code, 1, 'the doctor reports the kept files as differing from Kaizen');
   assert.match(r.out, /^BROKEN agents: /m);
   for (const re of [/^keep owner-edited agents\/validator\.md$/m, /^keep owner-edited skills\/tdd\/SKILL\.md$/m, /^keep owner-edited agents\/local-docs-explorer\.md$/m,
-    /^replace agents\/worker\.md$/m, /^write agents\/new-agent\.md$/m, /^remove skills\/handoff\/SKILL\.md$/m, /^core refreshed$/m, /^replace kaizen\/manifest\.json$/m]) assert.match(r.out, re);
+    /^replace agents\/worker\.md$/m, /^write agents\/new-agent\.md$/m, /^remove skills\/zz-retired\/SKILL\.md$/m, /^core refreshed$/m, /^replace kaizen\/manifest\.json$/m]) assert.match(r.out, re);
 
   assert.equal(read(`${target}/agents/validator.md`), 'owner version\r\n');
   assert.ok(read(`${target}/skills/tdd/SKILL.md`).endsWith('owner line\r\n'));
   assert.ok(read(`${target}/agents/worker.md`).endsWith('kaizen change\r\n'));
   assert.equal(read(`${target}/agents/new-agent.md`), 'new\r\n');
-  assert.ok(!fs.existsSync(`${target}/skills/handoff`), 'emptied skill folder is removed');
+  assert.ok(!fs.existsSync(`${target}/skills/zz-retired`), 'emptied skill folder is removed');
   assert.ok(read(`${target}/CLAUDE.md`).includes('extra core line'));
   assert.ok(fs.existsSync(`${target}/kaizen/backups/${stamp(5)}/CLAUDE.md`));
 
@@ -305,7 +306,7 @@ test('upgrade replaces changed files, keeps owner-edited ones, drops files Kaize
   assert.equal(m.files['agents/validator.md'], first.files['agents/validator.md'], 'owner-edited keeps the old hash');
   assert.equal(m.files['agents/worker.md'], sha(fs.readFileSync(`${root}/agents/worker.md`)));
   assert.equal(m.files['agents/new-agent.md'], sha('new\r\n'));
-  assert.ok(!('skills/handoff/SKILL.md' in m.files) && !('agents/local-docs-explorer.md' in m.files));
+  assert.ok(!('skills/zz-retired/SKILL.md' in m.files) && !('agents/local-docs-explorer.md' in m.files));
   // The next run reports the kept file again and writes nothing else.
   const again = await step(root, ['--target', target, '--yes'], 9);
   assert.match(again.out, /^keep owner-edited agents\/validator\.md$/m);
@@ -1309,10 +1310,13 @@ test('[style] a fragment that is not an object, or has a bad outputStyle, or a b
 });
 
 // ---- migration of a hand-built profile ----
+// The plugin-provided skill exists only as a fixture folder in the temp clone.
+const PLUGIN_SKILL = 'ponytail';
 const withPlugin = (enabled) => settingsText({ theme: 'dark', enabledPlugins: { 'ponytail@ponytail': enabled } });
 
 test('a skill that an enabled plugin provides is skipped, and written again once the plugin is disabled', async () => {
   const root = fakeRoot();
+  write(`${root}/skills/${PLUGIN_SKILL}/SKILL.md`, SKILL(PLUGIN_SKILL));
   const { target } = profile();
   write(`${target}/settings.json`, withPlugin(true));
   const plan = await step(root, ['--target', target, '--plan'], 0);
@@ -1320,18 +1324,18 @@ test('a skill that an enabled plugin provides is skipped, and written again once
   assert.doesNotMatch(plan.out, /^write skills\/ponytail\//m);
 
   const r = await step(root, yes(target), 0);
-  assert.equal(r.code, 0, r.out + r.err);
+  assert.equal(r.code, 1, 'the doctor compares every Kaizen skill and no longer excuses a skipped one');
   assert.match(r.out, /^skip skills\/ponytail: provided by plugin ponytail@ponytail$/m);
-  assert.match(r.out, /^OK skills: .*ponytail provided by the plugin/m, 'the doctor stays OK');
-  assert.ok(!fs.existsSync(`${target}/skills/ponytail`));
-  assert.ok(!Object.keys(manifestOf(target).files).some((k) => k.startsWith('skills/ponytail/')));
+  assert.match(r.out, /^BROKEN skills: .*ponytail \(missing\)/m);
+  assert.ok(!fs.existsSync(`${target}/skills/${PLUGIN_SKILL}`));
+  assert.ok(!Object.keys(manifestOf(target).files).some((k) => k.startsWith(`skills/${PLUGIN_SKILL}/`)));
   assert.ok(fs.existsSync(`${target}/skills/tdd/SKILL.md`), 'the other skills are written');
 
   write(`${target}/settings.json`, withPlugin(false));
   const back = await step(root, yes(target), 5);
   assert.doesNotMatch(back.out, /^skip skills\/ponytail/m);
   assert.match(back.out, /^write skills\/ponytail\/SKILL\.md$/m);
-  assert.deepEqual(fs.readFileSync(`${target}/skills/ponytail/SKILL.md`), fs.readFileSync(`${root}/skills/ponytail/SKILL.md`));
+  assert.deepEqual(fs.readFileSync(`${target}/skills/${PLUGIN_SKILL}/SKILL.md`), fs.readFileSync(`${root}/skills/${PLUGIN_SKILL}/SKILL.md`));
 });
 
 // Kaizen hook entries registered from a clone path, with other hooks and look-alikes around them.

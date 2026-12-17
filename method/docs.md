@@ -35,6 +35,15 @@ Rules:
 - No code, no file paths in the body. Put evidence in a final "Evidence" list.
 - Check each example against the code or data before tagging it VERIFIED.
 
+## Style
+Applies to every doc a reader must scan: READMEs, guides, RFCs, PR notes.
+- Lead with the decision, action or outcome; context comes after. Start with the happy path, then details, edge cases and references.
+- Group related facts in small sections under clear headings, labels, callouts and summaries so readers know where they are; keep flat lists short.
+- Prefer tables, checklists, examples and templates over prose the reader must remember.
+- Write so a reviewer can verify intent without rebuilding the story.
+- Default shape unless the repo has a stronger template: outcome title, one paragraph, quick path, details table, checklist, next step.
+- Review docs (PR notes): state what to review first and what is out of scope; link the previous and next PR when chained; one decision per section; use checklists for acceptance criteria and verification.
+
 ## Where docs live
 - In the item folder, under `docs/` (`method/brain.md`, Docs first); a brain, when one exists, links them from its index. Never in the Kaizen repo. (not yet practiced)
 - Keep `docs/index.md` current, and the brain index when one exists: every doc has one line in the item folder index.

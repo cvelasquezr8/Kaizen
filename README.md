@@ -9,7 +9,7 @@ The repository has no LICENSE file yet (the license decision is pending).
 | --- | --- |
 | `CORE.md` | The always-on core. The last table says which method doc to read for what. |
 | `method/` | Method detail, read on demand. |
-| `skills/` | Skills, one folder each with a `SKILL.md`. `ponytail` is a vendored MIT copy (see its `NOTICE.md`). A folder with `.claude-plugin/plugin.json` and no `SKILL.md` is a mod (a plugin with a hooks module): `item-tasks` shows the progress of the current work item from its `STATUS.md`, with no run record yet (not yet practiced); `edit-collision` asks before editing a file another open session changed in the last 30 minutes. |
+| `skills/` | Skills, one folder each with a `SKILL.md`. A folder with `.claude-plugin/plugin.json` and no `SKILL.md` is a mod (a plugin with a hooks module): `item-tasks` shows the progress of the current work item from its `STATUS.md`, with no run record yet (not yet practiced); `edit-collision` asks before editing a file another open session changed in the last 30 minutes. |
 | `hooks/` | Claude Code hooks (memory check, watchdog auto-start, task-close check). See `hooks/README.md`. |
 | `tools/` | Helper tools: memcheck, watchdog, codex-audit, memory-fallback (not yet practiced), and the installer (`tools/install`). |
 | `catalog/` | What is kept, replaced or excluded from the setup, and why. |
@@ -109,7 +109,7 @@ These are not external tools; each is optional and the doctor reports a missing 
 
 | Adapter | Fallback when absent |
 | --- | --- |
-| ponytail plugin | the vendored skill `skills/ponytail`, which the installer adds only when the plugin is not enabled; either source is enough |
+| ponytail plugin | the core's smallest-change rule |
 | skill-router | none needed; Claude Code matches skills by their description |
 
 ## Manual install (fallback)
@@ -160,7 +160,7 @@ save(next); console.log("core refreshed");' "$KAIZEN_ROOT" "$C" "$STAMP"
 A project-level `CLAUDE.md` may instead import the core with a line `@<path>/CORE.md`. When that path is outside the project folder, Claude Code loads it only after you approve it once in an interactive session in that project; headless `claude -p` runs skip it until then.
 
 ### 2. Skills
-Kaizen skill folders (including the vendored `ponytail`) are copied into `$TARGET/skills`. A skill folder of yours with the same name and different content is first moved into `$TARGET/skills.bak-$STAMP`.
+Kaizen skill folders are copied into `$TARGET/skills`. A skill folder of yours with the same name and different content is first moved into `$TARGET/skills.bak-$STAMP`.
 
 ```bash
 mkdir -p "$TARGET/skills" && for s in "$KAIZEN_ROOT"/skills/*/; do
@@ -225,13 +225,13 @@ Each Kaizen agent in `agents/` is copied into `$TARGET/agents`. An agent file of
 Start a new Claude Code session. After changing hooks, restart the session.
 
 ### 6. Doctor
-Run the doctor at the end of the install. It only reads, never writes: core block current, skills and agents equal to Kaizen, the Kaizen hooks in `settings.json`, one line per guard (`OK guard-<name>: <mode>`, and whether it passes a harmless input and the Claude Code version honors `onFailure`), `OK guard-judge: enforce` for the judge rules, `OK hook-tripwire: advisory` for the SubagentStop tripwire, `instructions-core` (the core block is in the latest session's recorded instruction loads; UNKNOWN until a session has been recorded), the tools present, and the adapters (Engram, Codex, rtk, skill-router, the context7 and chrome-qa MCP servers, ponytail) with the fallback for any that is missing. For ponytail it also says which source is active: the plugin, the vendored skill, or both.
+Run the doctor at the end of the install. It only reads, never writes: core block current, skills and agents equal to Kaizen, the Kaizen hooks in `settings.json`, one line per guard (`OK guard-<name>: <mode>`, and whether it passes a harmless input and the Claude Code version honors `onFailure`), `OK guard-judge: enforce` for the judge rules, `OK hook-tripwire: advisory` for the SubagentStop tripwire, `instructions-core` (the core block is in the latest session's recorded instruction loads; UNKNOWN until a session has been recorded), the tools present, and the adapters (Engram, Codex, rtk, skill-router, the context7 and chrome-qa MCP servers, ponytail) with the fallback for any that is missing. For ponytail it says whether the plugin is enabled.
 
 ```bash
 node "$KAIZEN_ROOT/checks/doctor.mjs"                     # user scope; for project scope add --home "<project>"
 ```
 
-One line per item: `OK`, `BROKEN` (fix it by running that install step again), `UNKNOWN` (the file could not be read or parsed) or `MISSING` (an adapter that is absent, with its fallback; never an error). Exit `0` when nothing is BROKEN or UNKNOWN, `1` when any item is BROKEN, `4` when `liveness` is the only BROKEN item, `3` when none is BROKEN but any is UNKNOWN. `--home <dir>` is the folder that holds `.claude` and `.claude.json` (default: your home folder); `--kaizen <dir>` is the clone to compare with (default: this one); `--project <dir>` also reads `<dir>/.mcp.json` for the MCP servers (a project entry overrides the user entry of the same name). A skill that Kaizen vendors counts as present in the `skills` item when its plugin is enabled (today: ponytail), and the line names it. `node --test checks/doctor.test.mjs` runs it against scratch profiles.
+One line per item: `OK`, `BROKEN` (fix it by running that install step again), `UNKNOWN` (the file could not be read or parsed) or `MISSING` (an adapter that is absent, with its fallback; never an error). Exit `0` when nothing is BROKEN or UNKNOWN, `1` when any item is BROKEN, `4` when `liveness` is the only BROKEN item, `3` when none is BROKEN but any is UNKNOWN. `--home <dir>` is the folder that holds `.claude` and `.claude.json` (default: your home folder); `--kaizen <dir>` is the clone to compare with (default: this one); `--project <dir>` also reads `<dir>/.mcp.json` for the MCP servers (a project entry overrides the user entry of the same name). `node --test checks/doctor.test.mjs` runs it against scratch profiles.
 
 ## macOS
 Not walked through on macOS yet. The steps should be the same with the macOS paths, but treat them as untested.

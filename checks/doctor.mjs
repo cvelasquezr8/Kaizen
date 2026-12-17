@@ -37,9 +37,8 @@ const START = '<!-- kaizen-core:start -->';
 const END = '<!-- kaizen-core:end -->';
 const TOOLS = ['memcheck', 'watchdog', 'codex-audit', 'memory-fallback'];
 const MAX_LISTED = 8;
-// A vendored skill that an enabled plugin also provides: the plugin key is `<plugin>@<marketplace>`, which neither the skill
-// name nor its `source` URL gives, so the pairing is listed here.
-const PLUGIN_OF = { ponytail: 'ponytail@ponytail' };
+// The plugin that supplies the smallest-change rule: the key is `<plugin>@<marketplace>`.
+const PONYTAIL_PLUGIN = 'ponytail@ponytail';
 
 const OPTIONS = /^--(home|kaizen|project)$/;
 function parseArgs(argv) {
@@ -124,22 +123,17 @@ check('core', () => {
   return ['OK', 'core block is current'];
 });
 
-// Settings are read once; skills, hooks and ponytail all use them.
+// Settings are read once; hooks and ponytail both use them.
 const settings = loadJson(path.join(claude, 'settings.json'));
 
 check('skills', () => {
-  const byPlugin = [];
-  const unknown = [];
   const src = path.join(kaizen, 'skills');
   const bad = [];
   const all = names(src, 'dir');
   for (const n of all) {
     const dest = path.join(claude, 'skills', n);
     if (!fs.existsSync(dest)) {
-      // A vendored skill may be provided by its plugin; that cannot be told when settings.json cannot be read.
-      if (settings.data?.enabledPlugins?.[PLUGIN_OF[n]] === true) byPlugin.push(n);
-      else if (settings.error && PLUGIN_OF[n]) unknown.push(n);
-      else bad.push(`${n} (missing)`);
+      bad.push(`${n} (missing)`);
       continue;
     }
     const [a, b] = [files(path.join(src, n)), files(dest)];
@@ -149,8 +143,7 @@ check('skills', () => {
     }
     for (const f of b.filter((x) => !a.includes(x))) bad.push(`${n}/${f} (extra)`);
   }
-  if (!bad.length && unknown.length) return ['UNKNOWN', `${listed(unknown)} missing, and cannot read settings.json to see whether its plugin provides it: ${settings.error}`];
-  return bad.length ? ['BROKEN', `differs from Kaizen: ${listed(bad)}; run the Skills install step`] : ['OK', `${all.length - byPlugin.length} skills match Kaizen${byPlugin.map((n) => `; ${n} provided by the plugin`).join('')}`];
+  return bad.length ? ['BROKEN', `differs from Kaizen: ${listed(bad)}; run the Skills install step`] : ['OK', `${all.length} skills match Kaizen`];
 });
 
 // True when a frontmatter field has text: on its own line, or as a YAML block value (`>` or `|`, or plain text on the
@@ -418,12 +411,10 @@ for (const t of toolList ?? []) {
   });
 }
 adapter('skill-router', () => isFile(path.join(claude, 'skill-router', 'router.mjs')), 'optional adapter; without it Claude Code matches skills by their description');
-// Two sources, either is enough: the plugin (enabled in settings.json) and the vendored skill (installed with the Kaizen skills).
+// The plugin is the only source: it must be enabled in settings.json.
 check('ponytail', () => {
-  const vendored = isFile(path.join(claude, 'skills', 'ponytail', 'SKILL.md'));
-  if (settings.error && !vendored) return ['UNKNOWN', `cannot read settings.json: ${settings.error}`];
-  const found = [settings.data?.enabledPlugins?.[PLUGIN_OF.ponytail] === true && 'plugin enabled', vendored && 'vendored skill installed'].filter(Boolean);
-  return found.length ? ['OK', found.join(', ')] : ['MISSING', "fallback: the core's smallest-change rule"];
+  if (settings.error) return ['UNKNOWN', `cannot read settings.json: ${settings.error}`];
+  return settings.data?.enabledPlugins?.[PONYTAIL_PLUGIN] === true ? ['OK', 'plugin enabled'] : ['MISSING', "fallback: the core's smallest-change rule"];
 });
 
 // ~/.pi is another agent's profile: Kaizen only reads it. The install manifest must not own any path under it.
