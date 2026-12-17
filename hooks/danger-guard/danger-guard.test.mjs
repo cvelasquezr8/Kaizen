@@ -1000,12 +1000,27 @@ for (const [name, command, opts] of [
   ['a group with no concurrency', '{ rm -rf <SYS>/x; }'],
   ['a piped delete under PowerShell', "Remove-Item -Recurse '<SYS>/l/x' | New-Item -ItemType Junction -Path '<SYS>/l' -Target '<R>/data'", { tool: 'PowerShell' }],
   ['a background job under PowerShell', "Start-Job { Start-Sleep 1; Remove-Item -Recurse '<SYS>/l/x' }; New-Item -ItemType Junction -Path '<SYS>/l' -Target '<R>/data'", { tool: 'PowerShell' }],
+  ['a { block opened before a newline, backgrounded', '{\nsleep 1; rm -rf <SYS>/l/x; } & ln -s <R>/data <SYS>/l'],
+  ['a { block opened before a newline, piped', '{\nsleep 1; rm -rf <SYS>/l/x; } | ln -s <R>/data <SYS>/l'],
+  ['a { block opened before a comment', '{ # c\nsleep 1; rm -rf <SYS>/l/x; } & ln -s <R>/data <SYS>/l'],
+  ['an if opened before a newline', 'if\ntrue; then sleep 1; rm -rf <SYS>/l/x; fi & ln -s <R>/data <SYS>/l'],
+  ['a while loop written on several lines', 'while\ntrue\ndo\nrm -rf <SYS>/l/x\ndone & ln -s <R>/data <SYS>/l'],
+  ['an until loop written on several lines', 'until\nfalse\ndo\nrm -rf <SYS>/l/x\ndone & ln -s <R>/data <SYS>/l'],
+  ['a { block opened before a newline inside bash -c', "bash -c '{\nsleep 1; rm -rf <SYS>/l/x; } & ln -s <R>/data <SYS>/l'"],
+  ['a { block opened before a newline inside eval', "eval '{\nsleep 1; rm -rf <SYS>/l/x; } & ln -s <R>/data <SYS>/l'"],
+  ['a { block opened before a newline in a heredoc script', "bash <<'EOF'\n{\nsleep 1; rm -rf <SYS>/l/x; } & ln -s <R>/data <SYS>/l\nEOF"],
+  ['a case written on several lines', 'case a in\na) sleep 1; rm -rf <SYS>/l/x;;\nesac & ln -s <R>/data <SYS>/l'],
+  ['a delete followed by a second line (fail closed)', 'rm -rf <SYS>/x\nls'],
+  ['a reserved word as plain text (fail closed)', 'rm -rf <SYS>/x; echo done'],
 ]) {
   test(`[audit-fix] temp delete still blocked: ${name}`, async () => stops(command, 'recursive-delete', opts));
 }
 for (const [name, command] of [
   ['a read-only listing after the delete', 'rm -rf <SYS>/x && ls <SYS>'],
-  ['an echo after the delete', 'rm -rf <SYS>/x; echo done'],
+  ['an echo after the delete', 'rm -rf <SYS>/x; echo finished'],
+  ['a stderr merge redirect', 'rm -rf <SYS>/x 2>&1'],
+  ['an || fallback', 'rm -rf <SYS>/x || echo failed'],
+  ['an &> redirect after &&', 'test -d <SYS>/x && rm -rf <SYS>/x &> /dev/null'],
 ]) {
   test(`[audit-fix] temp delete still allowed: ${name}`, async () => passes(command));
 }

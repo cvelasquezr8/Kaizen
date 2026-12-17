@@ -323,12 +323,13 @@ function analyze(ctx) {
   };
 
   // A temp delete is exempt only while every earlier command of the line is read-only (a link or a move made earlier could send it outside
-  // the temp folder). The order of the text proves nothing where a loop or function may rerun a delete, where a command is backgrounded or
-  // piped (it runs at the same time as the next one), or in an if block or a { } group (it may be the left side of a background or pipe). A closed subshell
-  // ( ) may be backgrounded or piped too, and a substitution runs when the shell gets to it, not in text order.
+  // the temp folder). The parser drops keyword-only parts (an opening { or if before a newline or comment, a lone do, a closing } & or fi &)
+  // with their operator, so the order is judged on the raw text: any grouping, substitution, background, pipe, reserved word or second line
+  // voids the exemption (fail closed).
   const READ_ONLY = new Set(['cd', 'pwd', 'ls', 'dir', 'echo', 'printf', 'cat', 'type', 'grep', 'head', 'tail', 'wc', 'sort', 'uniq', 'cut', 'tr', 'file', 'stat', 'date', 'true', 'false', 'test', '[', 'sleep', 'get-childitem', 'get-content', 'test-path', 'write-output']);
   const READ_ONLY_GIT = new Set(['status', 'diff', 'log', 'show']);
-  const unordered = cmds.some((c) => ['(', ')', '&', '|', '|&'].includes(c.op) || c.via === 'subst' || c.keywords.some((w) => ['do', 'while', 'until', '{', 'if'].includes(w)));
+  const CONTROL = /[\r\n{}()`]|\$\(|[<>]\(|(?<![&|>])&(?![&>])|(?<!\|)\|(?!\|)|\b(?:if|then|elif|else|fi|do|done|while|until|for|case|esac|select|function|coproc)\b/i;
+  const unordered = CONTROL.test(command);
   const keepsTemp = (c, k) => DELETERS.has(c.name) || (!c.unreadable && (READ_ONLY.has(c.name) || (c.name === 'git' && READ_ONLY_GIT.has(c.argv[1]))))
     || (cmds[k + 1]?.depth > c.depth && cmds[k + 1].via === c.name); // a wrapper (bash -c): what it runs is checked on its own
   let tempOk = !unordered;
