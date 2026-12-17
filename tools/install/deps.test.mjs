@@ -497,7 +497,7 @@ test('userpath present folder is not added twice', () => {
 });
 
 test('userpath folder named through USERPROFILE is not added twice', () => {
-  const w = regWorld(regOut('REG_EXPAND_SZ', '%USERPROFILE%\\.local\\bin;C:\\x'));
+  const w = regWorld(regOut('REG_EXPAND_SZ', '%USERPROFILE%\\.local\\bin;%SystemRoot%\\x'));
   assert.equal(deps.ensureUserPath(ctxOf(w, { env: { UserProfile: w.home } }), folderOf(w)), null);
   assert.ok(!w.run.calls.some((c) => c.startsWith('reg add')), w.run.calls.join('\n'));
 });
