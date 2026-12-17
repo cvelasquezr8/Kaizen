@@ -107,6 +107,13 @@ test('an older report without estimates renders not computed', async (t) => {
   assert.match(md, /^## Estimate vs actual\r?\n\r?\nnot computed \(report made before the Estimate section\)$/m);
 });
 
+test('a present but empty estimates value is not read as an older report', async (t) => {
+  const r = await week(t, { [ALPHA]: rowsAlpha });
+  for (const empty of [null, false, 0]) {
+    assert.throws(() => renderWeek({ ...r, estimates: empty, notes: null, sources: { ...r.sources, command: null } }), `estimates: ${empty}`);
+  }
+});
+
 test('tasks from several items are kept apart by item', async (t) => {
   const r = await week(t, {
     [ALPHA]: [tag('T1', at('10:00')), taskRow('T1', at('10:10'), 'tool', 75), closeRow('T1', at('11:00'))],
