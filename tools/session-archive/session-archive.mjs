@@ -143,9 +143,12 @@ function checkZipEntries(zip) {
   }
 }
 
-// GNU tar (Git Bash) cannot read a zip: unzip is the fallback. Partial output of a failed try is cleared first.
+// GNU tar (Git Bash) cannot read a zip, so Windows tries its own bsdtar by path first (it reads zips), then the PATH tar, then unzip.
+// Partial output of a failed try is cleared first.
+const winTar = () => path.win32.join(process.env.SystemRoot ?? process.env.SYSTEMROOT ?? 'C' + ':\\Windows', 'System32', 'tar.exe');
 function extract(zip, dir) {
-  for (const [cmd, args] of [['tar', ['-xf', zip, '-C', dir]], ['unzip', ['-q', zip, '-d', dir]]]) {
+  const tars = process.platform === 'win32' ? [winTar(), 'tar'] : ['tar'];
+  for (const [cmd, args] of [...tars.map((t) => [t, ['-xf', zip, '-C', dir]]), ['unzip', ['-q', zip, '-d', dir]]]) {
     const r = spawnSync(cmd, args, { stdio: 'ignore' });
     if (!r.error && r.status === 0) return;
     for (const name of fs.readdirSync(dir)) retry(() => fs.rmSync(path.join(dir, name), { recursive: true, force: true }));
