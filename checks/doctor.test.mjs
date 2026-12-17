@@ -46,7 +46,7 @@ function kaizenCopy() {
   return k;
 }
 
-// A healthy user-scope profile built from the given Kaizen clone: core block, skills, agents, the three hooks and the
+// A healthy user-scope profile built from the given Kaizen clone: core block, skills, agents, the snippet hooks and the
 // hook scripts installed under the Kaizen folder.
 function profile(kaizen = REPO) {
   const home = tmp();
@@ -708,7 +708,7 @@ test('pi: an unreadable manifest is UNKNOWN, and a missing ~/.pi is MISSING even
 });
 
 // ---- guards ----
-const GUARDS = ['danger-guard', 'sensitive-path-guard', 'commit-guard', 'install-gate', 'codex-guard', 'publish-guard'];
+const GUARDS = ['danger-guard', 'sensitive-path-guard', 'commit-guard', 'install-gate', 'codex-guard', 'publish-guard', 'surface-guard'];
 // The judge rules live inside sensitive-path-guard and deny in every mode, so their line always says enforce.
 const JUDGE = 'OK guard-judge: enforce';
 const okLines = [...GUARDS.map((n) => `OK guard-${n}: log`), JUDGE].sort();
