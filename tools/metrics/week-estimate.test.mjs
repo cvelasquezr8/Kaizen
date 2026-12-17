@@ -100,6 +100,13 @@ test('a window without closes says so and has an empty estimates object', async 
   assert.match(md, /^## Estimate vs actual\r?\n\r?\nNo closed tasks\.$/m);
 });
 
+test('an older report without estimates renders not computed', async (t) => {
+  const r = await week(t, { [ALPHA]: rowsAlpha });
+  delete r.estimates;
+  const md = renderWeek({ ...r, notes: null, sources: { ...r.sources, command: null } });
+  assert.match(md, /^## Estimate vs actual\r?\n\r?\nnot computed \(report made before the Estimate section\)$/m);
+});
+
 test('tasks from several items are kept apart by item', async (t) => {
   const r = await week(t, {
     [ALPHA]: [tag('T1', at('10:00')), taskRow('T1', at('10:10'), 'tool', 75), closeRow('T1', at('11:00'))],

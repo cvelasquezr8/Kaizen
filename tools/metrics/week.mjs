@@ -681,7 +681,8 @@ export function renderWeek(j) {
     ['Codex', [bullets([['total tokens', j.codex.totals.total], ['cost', 'n/a (tokens only)']]), codexTable('Home', j.codex.byHome), codexTable('Item', j.codex.byItem), codexTable('Model', j.codex.byModel)].join('\n\n')],
     ['Quality', bullets([['closed tasks', q.closedTasks], ['backfilled closes (not counted)', q.backfilledCloses], ['audit reported', q.reported], ['audit unique', q.unique], ['audit confirmed', q.confirmed], ['audit refuted', q.refuted], ['audit unproven', q.unproven],
       ['corrections', q.corrections], ['escaped', q.escaped], ['tdd red', q.tddRed], ['first pass yield', percent(q.firstPassYield)], ['ledger problems', q.ledgerProblems]])],
-    ['Estimate vs actual', j.estimates.tasks.length === 0 ? 'No closed tasks.' : [
+    // A saved report from before this section has no estimates object.
+    ['Estimate vs actual', !j.estimates ? 'not computed (report made before the Estimate section)' : j.estimates.tasks.length === 0 ? 'No closed tasks.' : [
       table(['Item', 'Task', 'Type', 'Estimate wall', 'Actual wall', 'Error'], j.estimates.tasks.map((t) => [t.item, t.task, t.type ?? 'n/a',
         t.estimateWallMs === null ? 'no estimate' : `${minutes(t.estimateWallMs)}${t.backfilled ? ' (backfilled)' : ''}`,
         t.actualWallMs === null ? 'n/a' : minutes(t.actualWallMs), t.errorPct === null ? 'n/a' : `${t.errorPct}%`])),
