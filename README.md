@@ -21,16 +21,76 @@ The repository has no LICENSE file yet (the license decision is pending).
 - Node 20 or newer (`node --version`).
 - Git Bash on Windows for the shell commands below.
 
-## Install on Windows (CLI)
-Main path: the installer. It does everything the numbered blocks below do in one command, keeps a manifest of what it owns, and backs up anything of yours before it replaces it. Run it from your Kaizen clone: plan first, then apply. User scope is `~/.claude`; for project scope add `--target "<project>/.claude"`. Details and the rules for owner-edited files: `tools/install/README.md`.
+## Install on Windows
+A Claude Code session can follow these steps in order. Commands run in Git Bash unless the block says `powershell`. The installer keeps a manifest of what it owns and backs up anything of yours before it replaces it; its rules: `tools/install/README.md`. The desktop app reads the same `~/.claude` folder as the CLI, so the steps are the same for both; start a new session after step 6.
 
-```bash
-node tools/install/install.mjs --plan    # print the actions, write nothing
-node tools/install/install.mjs --yes     # apply, then run the doctor
-node tools/install/install.mjs --uninstall --yes
+### Step 1. Prerequisites
+| Tool | Check | Why |
+| --- | --- | --- |
+| Node 20 or newer | `node --version` | the installer, hooks, tools and checks are Node scripts with no dependencies |
+| Git for Windows, with Git Bash | `git --version` | clone and the shell commands below |
+| Claude Code 2.1.295 or newer (CLI or desktop app) | `claude --version` | the guards rely on `onFailure: "block"`, which older versions ignore |
+
+### Step 2. Windows settings
+- Defender: real-time scanning slows every `node` start and `git` call, and the guards have a 5 s budget. In an administrator PowerShell, exclude the clone:
+
+```powershell
+Add-MpPreference -ExclusionPath "<Kaizen folder>"
 ```
 
-For the owner layer add `--overlay <private overlay dir>`: a private folder with `owner-rules.md` (required), `about-me.md`, `RTK.md` and `output-styles/`. `CLAUDE.md` becomes your owner text plus the core block and the other files are copied next to it, all under the same backup and uninstall rules. The overlay content lives in your own folder and never in Kaizen. The manual blocks below do not handle an overlay.
+  Optional, not part of the steps: the test suites write their scratch folders under `$env:TEMP`. Excluding that folder makes test runs faster, but Defender then stops scanning everything downloaded or unpacked there; if you choose it, undo it later with `Remove-MpPreference -ExclusionPath "$env:TEMP"`.
+
+- Git `core.fsmonitor`: Git for Windows can set it to `true` in the system gitconfig. Then every test repo starts a monitor daemon, and a test can hang. Check with `git config --show-origin --get core.fsmonitor`. When it is `true`, run the tests with `GIT_CONFIG_PARAMETERS="'core.fsmonitor=false'"`, or turn it off for your user with `git config --global core.fsmonitor false`.
+
+### Step 3. Clone
+```bash
+git clone <Kaizen repository URL> "<Kaizen folder>"
+cd "<Kaizen folder>"
+```
+
+### Step 4. Private terms
+The checks and the `commit-guard` hook scan for private names listed in `checks/private-terms.local.txt` (one name per line). The file is kept out of git, so a fresh clone does not have it. Create it now, before the install: the installer copies it to `kaizen/private-terms.txt` for `commit-guard` only when it exists. Without it, set `KAIZEN_ALLOW_NO_PRIVATE_TERMS=1` to run the checks with the generic scans only (see Verify).
+
+### Step 5. Install
+Print the plan first; it writes nothing. Then apply it.
+
+```bash
+node tools/install/install.mjs --plan
+node tools/install/install.mjs --yes
+```
+
+User scope is `~/.claude`; for one project add `--target "<project>/.claude"`. For your private owner layer add `--overlay "<private overlay folder>"` to both commands: a folder with `owner-rules.md` (required), and optionally `about-me.md`, `RTK.md` and `output-styles/`. `CLAUDE.md` becomes your owner text plus the core block. The overlay stays in your own folder and is never copied into Kaizen. `--yes` ends by running the doctor (step 7).
+
+### Step 6. KAIZEN_ROOT
+The `task-close-check` hook and most checks read `KAIZEN_ROOT` from the `"env"` block of `~/.claude/settings.json`. Check that it points at this clone, and set it if it is missing or points elsewhere (older installer versions do not set it). From the clone folder (`pwd -W` gives the path with forward slashes; a backup is made once, and nothing is written when the value is already right):
+
+```bash
+node -e '
+const fs = require("fs"), p = require("os").homedir() + "/.claude/settings.json", root = process.argv[1];
+const s = fs.existsSync(p) ? JSON.parse(fs.readFileSync(p, "utf8").replace(/^\uFEFF/, "")) : {};
+const old = (s.env || {}).KAIZEN_ROOT;
+if (old === root) { console.log("KAIZEN_ROOT already " + root); process.exit(0); }
+if (fs.existsSync(p) && !fs.existsSync(p + ".bak-kaizen-root")) fs.copyFileSync(p, p + ".bak-kaizen-root");
+s.env = { ...s.env, KAIZEN_ROOT: root };
+fs.writeFileSync(p, JSON.stringify(s, null, 2) + "\n"); console.log("KAIZEN_ROOT " + (old ?? "(unset)") + " -> " + root);' "$(pwd -W)"
+```
+
+Optional keys in the same block: `KAIZEN_ITEMS_ROOT` (optional: the folder that holds your work items, for the `item-context` hook; set it by hand) and `KAIZEN_CODEX_SECOND_HOME` (a second Codex login, see `tools/codex-audit/README.md`). Restart Claude Code after changing settings.
+
+### Step 7. Verify
+```bash
+node checks/doctor.mjs; echo "doctor exit $?"
+node checks/liveness.mjs; echo "liveness exit $?"
+```
+
+For a project-scope install add `--home "<project>"` to both commands; without it they check `~/.claude`.
+
+- Doctor: healthy is every item `OK`, with `MISSING` only for adapters you did not install (each line names its fallback; see Adapters). Exit 0 is healthy. Exit 4 means the only `BROKEN` item is `liveness`, and it also hides any `UNKNOWN` item, so read every line: the install is fine only when no item is `UNKNOWN` and every liveness component is `DORMANT` (a fresh machine has no session transcripts yet). `instructions-core` is `UNKNOWN` until a session has started with the core, so run the doctor again in the new session below. Exit 3 means an item is `UNKNOWN` (a file or the Claude Code version could not be read). Exit 1 means an item is `BROKEN`: run step 5 again and read the line.
+- Liveness: on a fresh machine most components are `DORMANT` (no run recorded yet) and it exits 1. They turn `OK` once sessions use them. `BROKEN` (a hook that failed, timed out or is not wired) needs a fix; `DORMANT` only needs use.
+- Start a new session in the folder where Kaizen should be active. `MSYS_NO_PATHCONV=1 claude -p "/context"` must list your `CLAUDE.md` (with the core block) and the Kaizen skills.
+
+### Step 8. What the installer does not carry
+Kaizen installs only what it owns: the core, its skills, agents, hooks, tools and guard settings, plus the optional overlay. Plugins, MCP servers (Engram, context7, chrome-qa), memory, other skills and hooks, the status line, CLI logins (gh, Codex) and scheduled tasks come from your previous setup. Keep a private list of them and carry each one by hand; Adapters says what Kaizen does when one is missing. Bring third-party plugins, skills and agents in after step 5, through the quarantine flow of `catalog/plugins.md` and `catalog/skills.md` (scan, review by a validator that did not fetch it, inventory, install); the `install-gate` guard enforces it (`hooks/install-gate/README.md`). Copy plain files such as an old `settings.json` with every Claude session closed, and drop its `enabledPlugins` and `extraKnownMarketplaces` keys so no plugin returns unscanned; then run step 5 again: the installer keeps your keys and adds back any Kaizen hook entry the file lacks.
 
 ## Adapters
 Every adapter is optional. Kaizen works without it, using the fallback below; the doctor reports a missing one as `MISSING` with its fallback, never as an error.
@@ -43,6 +103,7 @@ Every adapter is optional. Kaizen works without it, using the fallback below; th
 | ponytail plugin | the vendored skill `skills/ponytail`, which the installer adds only when the plugin is not enabled; either source is enough |
 | skill-router | none needed; Claude Code matches skills by their description |
 
+## Manual install (fallback)
 The numbered blocks below are the manual fallback, for when you cannot run the installer.
 
 Kaizen is the working method; it replaces other harness instructions. Remove other harnesses' instruction blocks from the target `CLAUDE.md` (keep a backup) so only the Kaizen core gives workflow rules.
@@ -161,10 +222,7 @@ Run the doctor at the end of the install. It only reads, never writes: core bloc
 node "$KAIZEN_ROOT/checks/doctor.mjs"                     # user scope; for project scope add --home "<project>"
 ```
 
-One line per item: `OK`, `BROKEN` (fix it by running that install step again), `UNKNOWN` (the file could not be read or parsed) or `MISSING` (an adapter that is absent, with its fallback; never an error). Exit `0` when nothing is BROKEN or UNKNOWN, `1` when any item is BROKEN, `3` when none is BROKEN but any is UNKNOWN. `--home <dir>` is the folder that holds `.claude` and `.claude.json` (default: your home folder); `--kaizen <dir>` is the clone to compare with (default: this one); `--project <dir>` also reads `<dir>/.mcp.json` for the MCP servers (a project entry overrides the user entry of the same name). A skill that Kaizen vendors counts as present in the `skills` item when its plugin is enabled (today: ponytail), and the line names it. `node --test checks/doctor.test.mjs` runs it against scratch profiles.
-
-## Install on Windows (desktop app)
-Documented, not walked through. The desktop app's Claude Code sessions read the same `~/.claude` folder: run the CLI steps with user scope, then start a new session in the app. Project scope works the same when the app session opens that project folder.
+One line per item: `OK`, `BROKEN` (fix it by running that install step again), `UNKNOWN` (the file could not be read or parsed) or `MISSING` (an adapter that is absent, with its fallback; never an error). Exit `0` when nothing is BROKEN or UNKNOWN, `1` when any item is BROKEN, `4` when `liveness` is the only BROKEN item, `3` when none is BROKEN but any is UNKNOWN. `--home <dir>` is the folder that holds `.claude` and `.claude.json` (default: your home folder); `--kaizen <dir>` is the clone to compare with (default: this one); `--project <dir>` also reads `<dir>/.mcp.json` for the MCP servers (a project entry overrides the user entry of the same name). A skill that Kaizen vendors counts as present in the `skills` item when its plugin is enabled (today: ponytail), and the line names it. `node --test checks/doctor.test.mjs` runs it against scratch profiles.
 
 ## macOS
 Not walked through on macOS yet. The steps should be the same with the macOS paths, but treat them as untested.
@@ -190,7 +248,7 @@ node --test checks/check-auditor-prompts.test.mjs
 node --test tools/install/install.test.mjs
 ```
 
-Without the file and without the variable, each check prints `FAIL private-terms.local.txt missing or empty (set KAIZEN_ALLOW_NO_PRIVATE_TERMS=1 to run with generic patterns only)`. `checks/check-catalog.mjs` compares the catalog with the author's own setup, so on another machine it can fail where the setups differ.
+Without the file and without the variable, each check prints `FAIL private-terms.local.txt missing or empty (set KAIZEN_ALLOW_NO_PRIVATE_TERMS=1 to run with generic patterns only)`. `checks/check-catalog.mjs` compares the catalog with the author's own setup, so on another machine it can fail where the setups differ. Known defect (2026-12-16): it crashes on a profile without `~/.claude/skills`; it is not a step of the install check.
 
 Then, from the folder where Kaizen should be active (the project folder for project scope):
 
