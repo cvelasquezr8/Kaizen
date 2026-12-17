@@ -175,6 +175,14 @@ test('hook lines: a non-hook line appended during the check still gives no verdi
   assert.equal(s.logLines()[0].verdict, 'no-verdict');
 });
 
+test('hook lines: a marker inside a trailing hook line is still scanned', (t) => {
+  const s = setup(t);
+  fs.appendFileSync(s.transcript, JSON.stringify({ type: 'attachment', attachment: { type: 'hook_success', content: s.token } }) + '\n');
+  s.run();
+  assert.equal(s.verdict('a1').verdict, 'contaminated');
+  assert.equal(s.score().status, 1);
+});
+
 test('the verdict is written atomically: no temp files are left behind', (t) => {
   const s = setup(t);
   s.run();
