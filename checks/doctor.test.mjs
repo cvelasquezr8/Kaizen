@@ -1021,7 +1021,7 @@ const liveLines = (r) => r.lines.filter((l) => /^(OK|BROKEN|UNKNOWN|DORMANT|EXCE
 test('liveness: with every component excepted the line is OK and the exit is 0', () => {
   const r = run(profile());
   assert.equal(r.code, 0, r.out);
-  assert.match(line(r, 'liveness') ?? '', /^OK liveness: \d+\/\d+ live, .* \d+ excepted \(\d+ ms\)$/);
+  assert.match(line(r, 'liveness') ?? '', /^OK liveness: \d+\/\d+ live, .* \d+ excepted \(\d+ ms\)( \(no transcripts yet\))?$/);
 });
 
 test('liveness: the only failing check exits 4 and lists each failing component under its line', () => {
@@ -1029,7 +1029,7 @@ test('liveness: the only failing check exits 4 and lists each failing component 
   fs.rmSync(EXCEPTIONS(p));
   const r = run(p);
   assert.equal(r.code, 4, r.out);
-  assert.match(line(r, 'liveness') ?? '', /^BROKEN liveness: \d+\/\d+ live, \d+ dormant, \d+ broken, \d+ unknown \(\d+ ms\)$/);
+  assert.match(line(r, 'liveness') ?? '', /^BROKEN liveness: \d+\/\d+ live, \d+ dormant, \d+ broken, \d+ unknown \(\d+ ms\)( \(no transcripts yet\))?$/);
   const listed = liveLines(r);
   assert.ok(listed.length > 0 && listed.every((l) => /^(BROKEN|UNKNOWN|DORMANT) liveness-/.test(l)), r.out);
   assert.ok(r.lines.indexOf(listed[0]) > r.lines.findIndex((l) => l.startsWith('BROKEN liveness:')), 'the components follow the item line');
