@@ -13,6 +13,7 @@
 // With real (the default) every existing part of the path is resolved on disk one segment at a time, so a link or a
 // junction is followed and `..` after a link goes to the link target's parent, the way the file system does it. The
 // part that does not exist yet stays as written. A UNC path is never resolved on disk (no network access).
+//   enablePathCache()          -> opt in to a per-process memory cache of those disk resolves (off unless called); see below.
 import fs from 'node:fs';
 import os from 'node:os';
 
@@ -20,6 +21,28 @@ const ROOT = /^(?:\/\/[^/]+(?:\/[^/]+)?|[a-z]:\/|\/)/; // UNC share, drive, or p
 const HOME = /^(?:~|%(?:userprofile|home)%|\$(?:home|userprofile)|\$\{(?:home|userprofile)\}|\$env:(?:userprofile|home))(?=[\\/]|$)/i;
 const joinPath = (a, b) => (a.endsWith('/') ? a + b : `${a}/${b}`);
 const clean = (p) => p.replace(/\\/g, '/').replace(/^[A-Za-z]:/, (d) => d.toLowerCase());
+
+// Opt-in memory cache of disk resolves, keyed by the exact string handed to realpath. A failed resolve is cached too, so it stays
+// failed. Never written to disk and never shared: it lives and dies with one process.
+let cache = null;
+const FAILED = Symbol('realpath failed');
+export function enablePathCache() {
+  cache ??= new Map();
+}
+
+function realpath(p) {
+  const hit = cache?.get(p);
+  if (hit === FAILED) throw new Error('realpath failed');
+  if (hit !== undefined) return hit;
+  try {
+    const r = fs.realpathSync.native(p);
+    cache?.set(p, r);
+    return r;
+  } catch (e) {
+    cache?.set(p, FAILED);
+    throw e;
+  }
+}
 
 function resolvePath(p, real, win) {
   let cur = ROOT.exec(p)[0];
@@ -35,7 +58,7 @@ function resolvePath(p, real, win) {
     }
     cur = joinPath(cur, seg);
     if (onDisk) {
-      try { cur = clean(fs.realpathSync.native(cur)); } catch { onDisk = false; }
+      try { cur = clean(realpath(cur)); } catch { onDisk = false; }
     }
   }
   return cur;

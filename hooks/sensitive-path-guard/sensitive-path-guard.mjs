@@ -11,8 +11,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { runGuard } from '../lib/guard-core.mjs';
 import { parse } from '../lib/shell-parse.mjs';
-import { isInside, normalizePath, sensitiveKind } from '../lib/path-policy.mjs';
+import { enablePathCache, isInside, normalizePath, sensitiveKind } from '../lib/path-policy.mjs';
 import { tokenClass } from '../lib/token-shapes.mjs';
+
+enablePathCache(); // a guard process lives for one tool call, so the cache cannot go stale across calls; it skips the repeated realpath of shared prefixes
 
 const MAX_ENTRIES = 20000;
 const SKIP_DIRS = new Set(['.git', 'node_modules']);

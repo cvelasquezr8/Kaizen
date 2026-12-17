@@ -10,11 +10,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { runGuard, guardHome } from '../lib/guard-core.mjs';
+import { runGuard, guardHome, ownerQuote } from '../lib/guard-core.mjs';
 import { parse, isParam } from '../lib/shell-parse.mjs';
-import { normalizePath, isInside } from '../lib/path-policy.mjs';
-import { folderDigest } from '../../tools/skill-scan/skill-scan.mjs';
-import { loadReceipt, receiptProblem, ownerQuote } from '../../tools/skill-scan/promote.mjs';
+import { normalizePath, isInside, enablePathCache } from '../lib/path-policy.mjs';
+
+enablePathCache(); // a guard process lives for one tool call, so the cache cannot go stale across calls; it skips the repeated realpath of shared prefixes
 
 const NAMES = ['install-critical', 'install-unscanned', 'install-no-inventory', 'install-no-review', 'install-warn', 'skill-install-direct'];
 const HATCHABLE = new Set(['install-warn', 'skill-install-direct']); // a missing scan, review or inventory step has no hatch
@@ -32,6 +32,15 @@ const PS_COPIERS = new Set(['cp', 'copy', 'mv', 'move', 'copy-item', 'cpi', 'ci'
 const PS_VALUE_PARAMS = ['path', 'literalpath', 'filter', 'include', 'exclude', 'credential', 'tosession', 'fromsession'];
 const CLONE_VALUE_OPTS = new Set(['-b', '--branch', '--depth', '-o', '--origin', '-c', '--config', '--reference', '--reference-if-able', '--template', '-j', '--jobs', '--filter', '-u', '--upload-pack', '--separate-git-dir', '--server-option', '--shallow-since', '--shallow-exclude', '--revision', '--bundle-uri', '--ref-format']);
 const INSTALL_VALUE_OPTS = new Set(['--accept-command', '--config', '--marketplace', '-s', '--scope']);
+
+// The scanner and the receipt reader, loaded on demand: only a `claude plugin install` needs them, and every other command would pay for
+// reading and compiling them. Set by the rule check before the synchronous analysis runs.
+let scanner;
+const loadScanner = async () => {
+  const [{ folderDigest }, { loadReceipt, receiptProblem }] = await Promise.all([import('../../tools/skill-scan/skill-scan.mjs'), import('../../tools/skill-scan/promote.mjs')]);
+  return { folderDigest, loadReceipt, receiptProblem };
+};
+const isInstall = (c) => c.name === 'claude' && /^plugins?$/.test(c.argv[1] ?? '') && /^(?:install|i)$/.test(c.argv[2] ?? '');
 
 const profile = () => fwd(path.dirname(guardHome()));
 
@@ -93,10 +102,8 @@ function locatePlugin(spec) {
   return { folder };
 }
 
-function analyze(ctx) {
+function analyze(ctx, command, parsed) {
   const { input, isMain } = ctx;
-  const command = typeof input.tool_input?.command === 'string' ? input.tool_input.command : '';
-  const parsed = parse(command, input.tool_name === 'PowerShell' ? 'powershell' : 'sh');
   const found = new Map();
   const add = (rule, reason, recover, verdict = 'deny') => {
     const hatch = isMain && HATCHABLE.has(rule) ? ` With the owner's agreement the main thread may start the command with the line "# kaizen-allow ${rule}: <reason quoting the owner>".` : '';
@@ -121,10 +128,10 @@ function analyze(ctx) {
       const where = locatePlugin(spec);
       if (where.problem) { add('install-unscanned', where.problem, `add the marketplace first (claude plugin marketplace add <source>, an inert clone), then ${scanSteps('<plugin folder in the clone>')}`); continue; }
       let digest;
-      try { digest = folderDigest(where.folder); } catch { add('install-unscanned', 'The plugin folder cannot be read.', 'check that the marketplace clone is complete, then scan it again.'); continue; }
-      const receipt = loadReceipt(digest);
+      try { digest = scanner.folderDigest(where.folder); } catch { add('install-unscanned', 'The plugin folder cannot be read.', 'check that the marketplace clone is complete, then scan it again.'); continue; }
+      const receipt = scanner.loadReceipt(digest);
       if (!receipt) { add('install-unscanned', 'The plugin has no scan receipt for its current content.', scanSteps(where.folder)); continue; }
-      const p = receiptProblem(receipt);
+      const p = scanner.receiptProblem(receipt);
       if (!p) continue;
       const recover = {
         'install-critical': 'this content is never installed; remove the marketplace or choose another plugin.',
@@ -231,7 +238,7 @@ function analyze(ctx) {
       if (to) cwd = to; else known = false;
       continue;
     }
-    if (c.name === 'claude' && /^plugins?$/.test(c.argv[1] ?? '') && /^(?:install|i)$/.test(c.argv[2] ?? '')) install(c);
+    if (isInstall(c)) install(c);
     else if (c.name === 'claude' && /^plugins?$/.test(c.argv[1] ?? '') && c.argv[2] === 'update') update(c);
     else if (c.name === 'git') clone(c);
     else if (skillsCli(c)) direct('npx skills');
@@ -246,8 +253,13 @@ const rules = NAMES.map((name) => ({
   name,
   critical: name === 'install-critical',
   hatchValid: HATCHABLE.has(name) ? ownerQuote : () => false,
-  check: (ctx) => {
-    if (!memo.has(ctx)) memo.set(ctx, analyze(ctx));
+  check: async (ctx) => {
+    if (!memo.has(ctx)) {
+      const command = typeof ctx.input.tool_input?.command === 'string' ? ctx.input.tool_input.command : '';
+      const parsed = parse(command, ctx.input.tool_name === 'PowerShell' ? 'powershell' : 'sh');
+      if (parsed.commands.some(isInstall)) scanner ??= await loadScanner(); // a failed import throws: the run ends as an infrastructure failure, never an allow
+      memo.set(ctx, analyze(ctx, command, parsed));
+    }
     return memo.get(ctx).get(name);
   },
 }));

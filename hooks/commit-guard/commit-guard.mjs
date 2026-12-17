@@ -8,9 +8,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { runGuard, guardHome, BudgetExceeded } from '../lib/guard-core.mjs';
 import { parse } from '../lib/shell-parse.mjs';
-import { normalizePath, isInside, sensitiveKind } from '../lib/path-policy.mjs';
+import { enablePathCache, normalizePath, isInside, sensitiveKind } from '../lib/path-policy.mjs';
 import { tokenClass } from '../lib/token-shapes.mjs';
 import { certainCommitDir } from '../lib/scratch.mjs';
+
+enablePathCache(); // a guard process lives for one tool call, so the cache cannot go stale across calls; it skips the repeated realpath of shared prefixes
 
 const PROTECTED_BRANCHES = new Set(['main', 'master', 'developer', 'develop']);
 const CHDIR = new Set(['cd', 'chdir', 'pushd', 'set-location', 'sl', 'push-location']);

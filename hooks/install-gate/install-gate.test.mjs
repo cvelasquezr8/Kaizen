@@ -4,7 +4,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const gate = fileURLToPath(new URL('./install-gate.mjs', import.meta.url));
 const DEFAULT_CONFIG = fileURLToPath(new URL('../guards.default.json', import.meta.url)); // the config a fresh install gets
@@ -77,14 +77,14 @@ before(() => {
 
 const FAKE_KEY = ['sk', 'abcdefghijklmnopqrstuvwxyz'].join('-'); // a key-shaped value that is not a real key
 let n = 0;
-const send = (command, { tool = 'Bash', agent, mode = 'enforce', env = {}, cwd = root, allow = [], raw } = {}) => new Promise((resolve) => {
+const send = (command, { tool = 'Bash', agent, mode = 'enforce', env = {}, cwd = root, allow = [], raw, nodeArgs = [], gatePath = gate } = {}) => new Promise((resolve) => {
   write(`${HOME}/guards.json`, mode === 'shipped' ? fs.readFileSync(DEFAULT_CONFIG, 'utf8') : JSON.stringify({ guards: { 'install-gate': { mode } }, allow }));
   const session = `s${++n}`;
   const input = raw ?? {
     hook_event_name: 'PreToolUse', session_id: session, cwd, tool_name: tool, tool_input: { command },
     ...(agent ? { agent_id: 'a1', agent_type: agent } : {}),
   };
-  const p = spawn(process.execPath, [gate], { env: { ...process.env, KAIZEN_GUARD_HOME: HOME, KAIZEN_GUARD_TEMP_ROOT: SYS, ...env } });
+  const p = spawn(process.execPath, [...nodeArgs, gatePath], { env: { ...process.env, KAIZEN_GUARD_HOME: HOME, KAIZEN_GUARD_TEMP_ROOT: SYS, ...env } });
   let stdout = '';
   let stderr = '';
   p.stdout.on('data', (d) => { stdout += d; });
@@ -497,3 +497,41 @@ for (const [name, command] of [
 ]) {
   test(`[audit-fix] ${name} is allowed`, async () => allowed(await send(command), command));
 }
+
+// ---- skill-scan and promote load only for a command that has `claude plugin install` ----
+const libDir = fileURLToPath(new URL('../lib/', import.meta.url));
+const SCAN_FILES = /[\\/](?:skill-scan|promote)\.mjs$/;
+// A load hook, registered before the gate starts, that lists every module URL the gate loads into the file named by PROBE_FILE.
+const probeFor = (name) => {
+  const hooks = `${root}/probe-hooks-${name}.mjs`;
+  const register = `${root}/probe-register-${name}.mjs`;
+  const list = `${root}/probe-urls-${name}.txt`;
+  fs.writeFileSync(hooks, "import fs from 'node:fs';\nexport async function load(url, context, next) { fs.appendFileSync(process.env.PROBE_FILE, `${url}\\n`); return next(url, context); }\n");
+  fs.writeFileSync(register, `import { register } from 'node:module';\nregister(${JSON.stringify(pathToFileURL(hooks).href)});\n`);
+  return { nodeArgs: ['--import', pathToFileURL(register).href], env: { PROBE_FILE: list }, loaded: () => (fs.existsSync(list) ? fs.readFileSync(list, 'utf8').split('\n').filter(Boolean) : []) };
+};
+
+test('install-gate does not load skill-scan for a non-install command', async () => {
+  const idle = probeFor('ls');
+  allowed(await send('ls -la', { nodeArgs: idle.nodeArgs, env: idle.env }));
+  const urls = idle.loaded();
+  assert.ok(urls.some((u) => u.endsWith('/install-gate.mjs')) && urls.some((u) => u.endsWith('/guard-core.mjs')), `the probe saw nothing: ${urls.length} urls`);
+  assert.deepEqual(urls.filter((u) => SCAN_FILES.test(u)), [], 'a non-install command must not load the scanner');
+  const busy = probeFor('install');
+  await send(install('ok@mkt'), { nodeArgs: busy.nodeArgs, env: busy.env });
+  const names = busy.loaded().filter((u) => SCAN_FILES.test(u)).map((u) => u.split('/').pop()).sort();
+  assert.deepEqual(names, ['promote.mjs', 'skill-scan.mjs'], 'an install command loads both');
+});
+
+test('install-gate fails closed when skill-scan cannot load', async () => {
+  // The gate and its libraries, without tools/skill-scan: the scanner is missing, as if it could not be read.
+  const tree = `${root}/no-scanner`;
+  fs.cpSync(libDir, `${tree}/hooks/lib`, { recursive: true });
+  fs.mkdirSync(`${tree}/hooks/install-gate`, { recursive: true });
+  fs.copyFileSync(gate, `${tree}/hooks/install-gate/install-gate.mjs`);
+  const copy = `${tree}/hooks/install-gate/install-gate.mjs`;
+  const r = await send(install('ok@mkt'), { gatePath: copy });
+  assert.equal(r.status, 1, `an install command with no scanner must fail closed: ${r.stderr}`);
+  assert.equal(r.stdout, '');
+  allowed(await send('ls -la', { gatePath: copy }), 'a command that is not an install never needs the scanner');
+});

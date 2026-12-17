@@ -1,9 +1,16 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import * as pathPolicy from './path-policy.mjs';
 import { normalizePath, isInside, sensitiveKind } from './path-policy.mjs';
+
+// Set by the 'path matrix with the cache on' test, which runs this file again in a child process.
+const CACHE_ON = process.env.PATH_POLICY_TEST_CACHE === '1';
+if (CACHE_ON) pathPolicy.enablePathCache();
 
 const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-path-policy-')));
 after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -153,4 +160,85 @@ test('on Windows trailing dots and spaces of a segment are dropped, as the file 
   assert.equal(sensitiveKind('.env.', { ...posix }), null, 'only Windows ignores trailing dots');
   assert.equal(normalizePath('/a./b', posix), '/a./b');
   assert.equal(sensitiveKind('.env.example', { ...win }), null);
+});
+
+// ---- the opt-in realpath cache (enablePathCache) ----
+// The cache is module-level state, so each case runs in a fresh node process and prints its result as JSON.
+const policyUrl = new URL('./path-policy.mjs', import.meta.url).href;
+let childN = 0;
+const child = (body, ...args) => {
+  const file = path.join(root, `child-${++childN}.mjs`);
+  fs.writeFileSync(file, body);
+  const r = spawnSync(process.execPath, [file, policyUrl, ...args], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  return JSON.parse(r.stdout);
+};
+// argv: policy url, 'on' | 'off', two paths. Prints every string handed to fs.realpathSync.native.
+const COUNT_REALPATH = `
+import fs from 'node:fs';
+const calls = [];
+const native = fs.realpathSync.native;
+fs.realpathSync.native = (p, ...rest) => { calls.push(p); return native(p, ...rest); };
+const policy = await import(process.argv[2]);
+if (typeof policy.enablePathCache !== 'function') throw new Error('enablePathCache is not exported');
+if (process.argv[3] === 'on') policy.enablePathCache();
+policy.normalizePath(process.argv[4]);
+policy.normalizePath(process.argv[5]);
+fs.realpathSync.native = native;
+console.log(JSON.stringify(calls));
+`;
+const twoFiles = () => {
+  const dir = path.join(root, 'cached');
+  fs.mkdirSync(dir, { recursive: true });
+  const files = ['a.txt', 'b.txt'].map((f) => path.join(dir, f));
+  for (const f of files) fs.writeFileSync(f, 'x');
+  return files;
+};
+
+test('realpath cache: one disk resolve per prefix', { skip: CACHE_ON }, () => {
+  const files = twoFiles();
+  const on = child(COUNT_REALPATH, 'on', ...files);
+  const off = child(COUNT_REALPATH, 'off', ...files);
+  assert.equal(new Set(on).size, on.length, `a prefix was resolved twice: ${JSON.stringify(on)}`);
+  assert.deepEqual(new Set(on), new Set(off), 'the cache resolves the same prefixes, only once each');
+  assert.ok(on.length < off.length, `${on.length} resolves with the cache, ${off.length} without`);
+});
+
+test('realpath cache: off by default', { skip: CACHE_ON }, () => {
+  const files = twoFiles();
+  const segments = files[0].slice(path.parse(files[0]).root.length).split(path.sep).filter(Boolean).length;
+  assert.equal(child(COUNT_REALPATH, 'off', ...files).length, 2 * segments, 'one resolve per existing segment per call');
+});
+
+test('path matrix with the cache on', { skip: CACHE_ON }, () => {
+  // This file again, with the cache turned on at the top: every assertion above must hold the same as with the cache off.
+  const env = { ...process.env, PATH_POLICY_TEST_CACHE: '1' };
+  delete env.NODE_TEST_CONTEXT; // lets the child run the file as a plain script instead of as a nested test child
+  const r = spawnSync(process.execPath, [fileURLToPath(import.meta.url)], { encoding: 'utf8', env });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.stdout + r.stderr, /fail 0/);
+});
+
+test('realpath cache: a link swapped between two processes is seen', { skip: CACHE_ON }, () => {
+  const dir = path.join(root, 'swap');
+  fs.mkdirSync(path.join(dir, 'plain-dir'), { recursive: true });
+  fs.mkdirSync(path.join(dir, 'secret-dir', '.env'), { recursive: true });
+  for (const f of ['plain.txt', '.env']) fs.writeFileSync(path.join(dir, f), 'x');
+  const alias = path.join(dir, 'alias');
+  // A file link needs a privilege on Windows; a folder junction does not, and a folder named .env is just as sensitive.
+  const kinds = [
+    { type: 'file', plain: path.join(dir, 'plain.txt'), secret: path.join(dir, '.env') },
+    { type: 'junction', plain: path.join(dir, 'plain-dir'), secret: path.join(dir, 'secret-dir', '.env') },
+  ];
+  const errors = [];
+  let link;
+  for (const k of kinds) {
+    try { fs.symlinkSync(k.plain, alias, k.type); link = k; break; } catch (e) { errors.push(`${k.type}: ${e.code}`); }
+  }
+  assert.ok(link, `neither a file link nor a folder junction can be created here (${errors.join(', ')}); this test cannot run`);
+  const KIND = 'const policy = await import(process.argv[2]); policy.enablePathCache(); console.log(JSON.stringify(policy.sensitiveKind(process.argv[3])));';
+  assert.equal(child(KIND, alias), null, 'process 1 sees the alias pointing at a plain file');
+  fs.unlinkSync(alias);
+  fs.symlinkSync(link.secret, alias, link.type);
+  assert.equal(child(KIND, alias), 'env-file', 'process 2 sees the alias pointing at the sensitive file');
 });
