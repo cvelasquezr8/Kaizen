@@ -80,7 +80,7 @@ codex-audit: FALLBACK claude-validator <reason>
 codex-audit: auditor prompt: <path to auditor-prompt.md>
 ```
 
-`<reason>` is `codex-missing` (the binary was not found), `quota-exhausted` (the default account is out of quota and there is no second account, or both are), `second-not-logged-in` (the default account is out of quota and `KAIZEN_CODEX_SECOND_HOME` has no `auth.json`: run `CODEX_HOME=<folder> codex login`) or `safe-point-both` (both accounts are at the safe point, so no call was made).
+`<reason>` is `codex-missing` (the binary was not found), `codex-not-runnable` (on Linux, the codex on PATH is under a Windows-drive mount such as `/mnt/c/...`, the Windows install reached over WSL interop, which cannot start; decided by the path, and an explicit `KAIZEN_CODEX_BIN` is never refused), `quota-exhausted` (the default account is out of quota and there is no second account, or both are), `second-not-logged-in` (the default account is out of quota and `KAIZEN_CODEX_SECOND_HOME` has no `auth.json`: run `CODEX_HOME=<folder> codex login`) or `safe-point-both` (both accounts are at the safe point, so no call was made).
 
 The orchestrator then:
 

@@ -809,3 +809,27 @@ test('[S8i] a snapshot stamped far in the future (clock skew) is ignored: the la
   assert.equal(calls[0].home, null);
   assert.equal(last, 'codex-audit: account=default why=default-ok');
 });
+
+test('unrunnableHere: only a codex found under a Windows-drive mount on Linux, with no explicit KAIZEN_CODEX_BIN, cannot run', () => {
+  const cases = [
+    ['/mnt/c/nvm4w/nodejs/codex', {}, 'linux', true],
+    ['/mnt/d/tools/codex', { PATH: '/usr/bin' }, 'linux', true],
+    ['/mnt/c/nvm4w/nodejs/codex', { KAIZEN_CODEX_BIN: '/mnt/c/nvm4w/nodejs/codex' }, 'linux', false],
+    ['/mnt/cdrom/codex', {}, 'linux', false],
+    ['/home/u/.nvm/versions/node/v22/bin/codex', {}, 'linux', false],
+    ['/mnt/c', {}, 'linux', false],
+    ['/mnt/c/x', {}, 'win32', false],
+    ['/mnt/c/x', {}, 'darwin', false],
+  ];
+  for (const [bin, env, platform, want] of cases) assert.equal(m.unrunnableHere(bin, env, platform), want, `${platform} ${bin} ${JSON.stringify(env)}`);
+});
+
+test('main decides with unrunnableHere on the resolved bin before it ever runs codex', () => {
+  const source = fs.readFileSync(script, 'utf8');
+  const body = source.slice(source.indexOf('export async function main('));
+  const decide = body.indexOf('unrunnableHere(');
+  assert.ok(decide > 0, 'main calls unrunnableHere');
+  assert.ok(decide > body.indexOf('resolveBin('), 'it decides on the resolved bin');
+  assert.ok(decide < body.indexOf('runCodex('), 'it decides before runCodex');
+  assert.match(body, /fallback\('codex-not-runnable'\)/);
+});

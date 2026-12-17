@@ -3,9 +3,9 @@
 // of each account from codex's own rollout files and starts on the second account when the default one is at the safe
 // point (5% or less left in the 5-hour or the weekly window, or a recent "limit reached" snapshot); it goes back to the
 // default once that window has reset, or an hour after the limit-reached snapshot.
-// A quota error on the first account still retries once on the other one. When Codex is missing, both accounts are at the
-// safe point, the second account is not logged in or no account has quota left, prints a FALLBACK line and exits 3 so the
-// orchestrator runs the second audit with a fresh-context Claude validator.
+// A quota error on the first account still retries once on the other one. When Codex is missing or cannot start here (a
+// Windows install reached from WSL), both accounts are at the safe point, the second account is not logged in or no
+// account has quota left, prints a FALLBACK line and exits 3 so the orchestrator runs the second audit with a fresh-context Claude validator.
 //
 // Usage: node codex-audit.mjs <codex exec args...>
 // Env:   KAIZEN_CODEX_BIN          codex binary (default: `codex` on PATH). A .js/.mjs path runs with the current node.
@@ -276,16 +276,25 @@ export function planStart({ defaultUsage, secondUsage, secondUsable, sameHome },
   };
 }
 
+// True when `bin` is a codex that cannot start on this platform: on Linux, one found on PATH under a Windows-drive mount
+// (/mnt/<letter>/..., WSL interop) is the Windows npm install, which fails on its missing Linux optional dependency. Decided by
+// the resolved path only, never by codex's output. An explicit KAIZEN_CODEX_BIN is honored as given.
+// shortcut: a WSL automount root other than /mnt is not detected; upgrade if wsl.conf changes it.
+export function unrunnableHere(bin, env, platform = process.platform) {
+  return platform === 'linux' && !env.KAIZEN_CODEX_BIN && /^\/mnt\/[A-Za-z]\//.test(bin);
+}
+
 function fallback(reason) {
   console.error(`codex-audit: FALLBACK claude-validator ${reason}`);
   console.error(`codex-audit: auditor prompt: ${PROMPT_PATH}`);
   return FALLBACK_EXIT;
 }
 
-export async function main(args, env = process.env) {
+export async function main(args, env = process.env, platform = process.platform) {
   if (args.length === 0) { console.error('usage: node codex-audit.mjs <codex exec args...>'); return 2; }
   const bin = resolveBin(env.KAIZEN_CODEX_BIN || 'codex', env);
   if (!bin) return fallback('codex-missing');
+  if (unrunnableHere(bin, env, platform)) return fallback('codex-not-runnable');
   let cmd;
   const child = windowsDefaults(args, env);
   try { cmd = commandFor(bin, ['exec', ...child.args]); } catch (e) { console.error(`codex-audit: ${e.message}`); return 2; }
