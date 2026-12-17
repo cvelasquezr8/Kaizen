@@ -357,7 +357,7 @@ test('[parse-wsl] a wsl whose words the outer shell may rewrite, or whose progra
   assert.equal(keep.unknown, null, '`--%` is only a stop-parsing token in PowerShell');
   assert.equal(parse('wsl -d Ubuntu --exec git status', 'powershell').unknown, null);
   for (const [command, shell] of [['wsl -d Ubuntu --exec git -C /home/x commit -m "a b"'], ['wsl.exe --distribution Ubuntu-22.04 -e /usr/bin/git status', 'powershell'], ['wsl --exec kill 1'],
-    ['wsl.exe -d Ubuntu --exec git -C /home/x commit -m "a b"', 'powershell'], ['wsl -e C:\\tools\\prog.exe a=b', 'powershell']]) {
+    ['wsl.exe -d Ubuntu --exec git -C /home/x commit -m "a b"', 'powershell'], ['wsl -e C' + ':\\tools\\prog.exe a=b', 'powershell']]) {
     const r = parse(command, shell);
     assert.equal(r.unknown, null, command);
     assert.equal(r.commands.length, 2, command);

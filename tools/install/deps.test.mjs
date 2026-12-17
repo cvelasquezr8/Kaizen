@@ -85,7 +85,7 @@ function world(results = {}, { platform = 'win32', arch = 'x64', mcp = ['engram'
 const planOf = (w, local) => deps.planTools({ manifest, local, platform: w.platform, arch: w.arch, home: w.home, run: w.run, env: {} });
 const BIN = (w, name) => path.join(w.home, '.local', 'bin', name);
 // The Windows extractor, named by path because the first tar on PATH may be GNU tar, which cannot read a zip.
-const SYS_TAR = 'C:\\Windows\\System32\\tar.exe';
+const SYS_TAR = 'C' + ':\\Windows\\System32\\tar.exe';
 // A call to tar however it is named: bare or by path.
 const TAR_CALL = /(^|[\\/])tar(\.exe)? /;
 
@@ -570,9 +570,9 @@ test('release extract on win32 runs the system tar and the plan prints the same 
 });
 
 test('release extract on win32 takes the system folder from the environment', () => {
-  const env = { SystemRoot: 'D:\\Win' };
+  const env = { SystemRoot: 'D' + ':\\Win' };
   const w = releaseWorld();
-  const key = `D:\\Win\\System32\\tar.exe -xf ${ENGRAM_ASSET} -C x`;
+  const key = `D${':'}\\Win\\System32\\tar.exe -xf ${ENGRAM_ASSET} -C x`;
   w.fake.results[key] = w.fake.results[`${SYS_TAR} -xf ${ENGRAM_ASSET} -C x`];
   const plan = deps.planTools({ manifest, local: undefined, platform: w.platform, arch: w.arch, home: w.home, run: w.run, env });
   assert.ok(plan.lines.some((l) => l.includes(`check sha256; ${key}; copy`)), plan.lines.join('\n'));

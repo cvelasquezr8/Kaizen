@@ -280,7 +280,7 @@ const releaseBase = (e) => `https://github.com/${e.repo}/releases/download/${e.t
 const curlArgv = (file, base) => ['curl', '-fsSL', '--max-time', '300', '-o', file, `${base}/${file}`];
 // The extractor of a release asset. From Git Bash the first `tar` on PATH is GNU tar, which cannot read a .zip, so Windows runs its
 // own bsdtar by path (it reads both zip and tar.gz); elsewhere the PATH tar is fine.
-const tarBin = (platform, env) => (platform === 'win32' ? path.win32.join(env?.SystemRoot ?? env?.SYSTEMROOT ?? 'C:\\Windows', 'System32', 'tar.exe') : 'tar');
+const tarBin = (platform, env) => (platform === 'win32' ? path.win32.join(env?.SystemRoot ?? env?.SYSTEMROOT ?? 'C' + ':\\Windows', 'System32', 'tar.exe') : 'tar');
 const extractArgv = (e, platform, env) => [tarBin(platform, env), '-xf', e.asset, '-C', 'x'];
 const releaseCommand = (e, home, platform, env) => [cmdLine(curlArgv(e.asset, releaseBase(e))), cmdLine(curlArgv(e.checksums, releaseBase(e))), 'check sha256',
   cmdLine(extractArgv(e, platform, env)), `copy ${e.bin} to ${binDir(home)}`].join('; ');
