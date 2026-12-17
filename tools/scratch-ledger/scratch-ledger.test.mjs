@@ -57,8 +57,15 @@ async function waitGone(pid, ms = 8000) {
   return !alive(pid);
 }
 
-// Creation time of each pid as CIM ticks (the form the ledger stores), read straight from Windows.
+// Creation time of each pid in the form the ledger stores: CIM ticks read straight from Windows, elsewhere the `ps lstart` text.
 function startsOf(...pids) {
+  if (!WIN) {
+    return pids.map((p) => {
+      const s = execFileSync('ps', ['-o', 'lstart=', '-p', String(p)], { encoding: 'utf8' }).trim();
+      assert.match(s, /^\w{3} \w{3}\s+\d+ \d{2}:\d{2}:\d{2} \d{4}$/, 'setup: no creation time for a spawned process');
+      return s;
+    });
+  }
   const script = pids.map((p) => `(Get-CimInstance Win32_Process -Filter 'ProcessId=${p}').CreationDate.Ticks`).join(';');
   const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8' }).trim().split(/\r?\n/);
   assert.equal(out.length, pids.length);
@@ -741,7 +748,17 @@ wtest('the kill refuses a pid whose creation time differs by one microsecond', a
   assert.ok(alive(p.pid));
 });
 
-wtest('the kill ends a process whose creation time matches exactly', async () => {
+test('the kill refuses a pid whose recorded start text differs', { skip: WIN && 'Windows covers this with the microsecond test' }, async () => {
+  const { killProcesses } = await load();
+  const p = sleeper();
+  const [start] = startsOf(p.pid);
+  const [res] = killProcesses([{ pid: p.pid, start: `${start}x` }]);
+  assert.match(res.result, /^start-mismatch/);
+  await sleep(500);
+  assert.ok(alive(p.pid));
+});
+
+test('the kill ends a process whose creation time matches exactly', async () => {
   const { killProcesses } = await load();
   const p = sleeper();
   const [start] = startsOf(p.pid);
@@ -756,7 +773,7 @@ wtest('a protected system pid with a wrong start is denied, never gone', async (
   assert.match(res.result, /^denied/);
 });
 
-wtest('a pid that does not exist is gone', async () => {
+test('a pid that does not exist is gone', async () => {
   const { killProcesses } = await load();
   const [res] = killProcesses([{ pid: 999999, start: '1' }]);
   assert.equal(res.result, 'gone');
