@@ -1,6 +1,6 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -263,8 +263,9 @@ const runLines = () => {
   return fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
 };
 const linesFor = (id) => runLines().filter((l) => l.toolUseId === id);
+const startLines = (id) => linesFor(id).filter((l) => l.phase === 'start');
 
-test('a handled launch leaves one run line with its tool_use_id, agent and exit code', (t) => {
+test('a handled launch leaves one exit run line with its tool_use_id, agent and exit code', (t) => {
   const stalled = session(t, { finished: false, stale: true });
   const finished = session(t, { finished: true, stale: true });
   const missing = session(t, { finished: false, transcript: false });
@@ -278,7 +279,7 @@ test('a handled launch leaves one run line with its tool_use_id, agent and exit 
   for (const [name, id, input, exit, agentId] of cases) {
     const r = run({ ...input, tool_use_id: id });
     assert.equal(r.status, exit, name);
-    const lines = linesFor(id);
+    const lines = linesFor(id).filter((l) => l.phase === undefined);
     assert.equal(lines.length, 1, name);
     assert.equal(lines[0].component, 'watchdog-auto-start', name);
     assert.equal(lines[0].session, 's1', name);
@@ -302,6 +303,35 @@ test('a run line that cannot be written leaves the exit code and the message unc
   const r = spawnSync(process.execPath, [script], { input: JSON.stringify({ ...launched(s, asyncResponse), tool_use_id: 'toolu_w6' }), encoding: 'utf8', env: { ...env, KAIZEN_GUARD_HOME: home } });
   assert.equal(r.status, 2);
   assert.equal(r.stdout, '');
-  assert.ok(r.stderr.startsWith(`STALLED: no write in 1 s under ${s.file}`), r.stderr);
-  assert.match(r.stderr, /watchdog-auto-start: cannot write the run log/);
+  // The start line fails first, so a note precedes the stall message; the exit line adds a second one after it.
+  assert.ok(r.stderr.includes(`STALLED: no write in 1 s under ${s.file}`), r.stderr);
+  assert.equal(r.stderr.split('watchdog-auto-start: cannot write the run log').length - 1, 2, r.stderr);
+});
+
+test('start line: a background launch writes it while the watch is still running, before any exit line', async (t) => {
+  const s = session(t, { finished: false });
+  const child = spawn(process.execPath, [script], { env: { ...env, KAIZEN_WATCHDOG_STALL: '60' }, stdio: ['pipe', 'ignore', 'ignore'] });
+  t.after(() => child.kill());
+  child.stdin.end(JSON.stringify({ ...launched(s, asyncResponse), tool_use_id: 'toolu_w7' }));
+  const deadline = Date.now() + 5000;
+  while (!startLines('toolu_w7').length && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
+  assert.equal(child.exitCode, null, 'the hook must still be watching');
+  const lines = linesFor('toolu_w7');
+  assert.equal(lines.length, 1);
+  assert.equal(lines[0].component, 'watchdog-auto-start');
+  assert.equal(lines[0].session, 's1');
+  assert.equal(lines[0].agent, 'a9');
+  assert.equal(lines[0].phase, 'start');
+  assert.equal(typeof lines[0].ms, 'number');
+  assert.equal(lines[0].exit, undefined);
+});
+
+test('start line: a launch that is not a background one or has an unusable agent id writes none', (t) => {
+  const s = session(t, { finished: true, stale: true });
+  run({ ...launched(s, { status: 'completed', agentId: 'a9' }), tool_use_id: 'toolu_w8' });
+  run({ ...launched(s, { status: 'async_launched', agentId: '../x' }), tool_use_id: 'toolu_w9' });
+  assert.equal(startLines('toolu_w8').length, 0);
+  assert.equal(startLines('toolu_w9').length, 0);
+  assert.equal(linesFor('toolu_w8').length, 1);
+  assert.equal(linesFor('toolu_w9').length, 1);
 });

@@ -13,6 +13,7 @@
 // Once the input is read, every exit leaves one run line (logs/runs.jsonl under the guard home, through logRun) with the exit
 // code and the agent id (null when the launch is not a background one or the id is unusable). A line that cannot be written
 // is noted on stderr and changes neither the exit code nor the message.
+// A launch that passes validation also leaves a start line (phase "start", no exit) before the watch begins.
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -44,6 +45,8 @@ if (!/^[\w-]+$/.test(agentId ?? '') || !input.transcript_path || !input.session_
   process.exit(0);
 }
 agent = agentId;
+// The exit line is written only when the hook ends, after the agent finishes: this one lets a liveness check made while the agent still works see the launch.
+logRun('watchdog-auto-start', { session: input.session_id, toolUseId: typeof input.tool_use_id === 'string' ? input.tool_use_id : null, ms: Math.round(performance.now()), agent, phase: 'start' });
 const file = path.resolve(path.dirname(input.transcript_path), input.session_id, 'subagents', `agent-${agentId}.jsonl`);
 const manual = `node "${fileURLToPath(new URL('../../tools/watchdog/watchdog.mjs', import.meta.url))}" "${file}"`;
 
