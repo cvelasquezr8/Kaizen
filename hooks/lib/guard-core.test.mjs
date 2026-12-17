@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { parseHatch, withState } from './guard-core.mjs';
+import { parseHatch, withState, RUN_LOG_MAX } from './guard-core.mjs';
 import { tokenClass } from './token-shapes.mjs';
 import * as guardCore from './guard-core.mjs';
 
@@ -188,7 +188,6 @@ test('a failed log write exits 1 and prints no decision', () => {
 });
 
 // Run log: every answered run leaves one line in logs/runs.jsonl, whatever the verdict, so a guard that never flags anything still shows it ran.
-const RUN_LOG_MAX = 10 * 1024 * 1024;
 const runLines = (home) => {
   const file = path.join(home, 'logs', 'runs.jsonl');
   return fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
@@ -257,7 +256,14 @@ test('a run line that cannot be written is noted on stderr and the guard still a
   assert.equal(logLines(home).length, 1, 'the decision log is unaffected');
 });
 
-test('a run log over 10 MB is renamed to runs.1.jsonl before the append, replacing an older one', () => {
+// Measured 10.5 MB of run lines a day on 2026-12-17, plus a margin for busier days.
+const PEAK_BYTES_PER_DAY = 12 * 1024 * 1024;
+
+test('run log keeps 7 days: one rotated generation holds the whole liveness window', () => {
+  assert.ok(RUN_LOG_MAX >= 7 * PEAK_BYTES_PER_DAY, `RUN_LOG_MAX ${RUN_LOG_MAX} is under 7 days at the peak rate`);
+});
+
+test('a run log over RUN_LOG_MAX is renamed to runs.1.jsonl before the append, replacing an older one', () => {
   const home = newHome();
   const logs = path.join(home, 'logs');
   fs.mkdirSync(logs, { recursive: true });
@@ -268,7 +274,7 @@ test('a run log over 10 MB is renamed to runs.1.jsonl before the append, replaci
   assert.deepEqual(runLines(home).map((l) => l.toolUseId), ['toolu_after']);
 });
 
-test('a run log at or under 10 MB is appended to without rotation', () => {
+test('a run log at or under RUN_LOG_MAX is appended to without rotation', () => {
   const home = newHome();
   const logs = path.join(home, 'logs');
   fs.mkdirSync(logs, { recursive: true });
