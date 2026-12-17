@@ -84,9 +84,16 @@ const usedPct = present((k, v) => {
   if (!Number.isInteger(n) || n < 0 || n > 100) throw refuse(`bad number: ${k} must be an integer 0-100 or unknown`);
   return n;
 });
-const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/;
+const ISO_TIME = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/;
+// Date.parse rolls impossible dates over (Feb 30 becomes Mar 2), so the day and clock fields are checked on their own.
+const realTime = ([, y, mo, d, h, mi, s]) => {
+  const monthEnd = new Date(0);
+  monthEnd.setUTCFullYear(Number(y), Number(mo), 0);
+  return Number(d) <= monthEnd.getUTCDate() && Number(h) <= 23 && Number(mi) <= 59 && Number(s ?? 0) <= 59;
+};
 const isoTime = (k, v) => {
-  if (typeof v !== 'string' || !ISO_TIME.test(v) || Number.isNaN(Date.parse(v))) throw refuse(`bad time: ${k} must be an ISO time with Z or an offset`);
+  const m = typeof v === 'string' && ISO_TIME.exec(v);
+  if (!m || Number.isNaN(Date.parse(v)) || !realTime(m)) throw refuse(`bad time: ${k} must be an ISO time with Z or an offset`);
   return v;
 };
 const readAt = present((k, v) => (v === 'unknown' ? v : isoTime(k, v)));
@@ -208,11 +215,16 @@ function checkSeal(rows, f) {
   if (!prev || prev.sources !== f.sources || prev.verdict !== f.verdict) throw refuse(`findings sealed: ${f.task} round ${f.round} already has audit rows`);
 }
 
+// Input-only: a hand-written row with a far-future read time still reads back.
+function normalizeInput(kind, fields) {
+  const norm = normalize(kind, fields);
+  if (kind === 'quota' && norm.read_at !== 'unknown' && Date.parse(norm.read_at) > Date.now() + CLOCK_SKEW_MS) throw refuse('bad time: read_at is in the future');
+  return norm;
+}
+
 export function record(itemDir, kind, fields) {
   if (!Object.hasOwn(SCHEMA, kind)) throw refuse(`unknown kind: ${kind}`);
-  const norm = validate(fields, SCHEMA[kind]);
-  // Input-only: a hand-written row with a far-future read time still reads back.
-  if (kind === 'quota' && norm.read_at !== 'unknown' && Date.parse(norm.read_at) > Date.now() + CLOCK_SKEW_MS) throw refuse('bad time: read_at is in the future');
+  const norm = normalizeInput(kind, fields);
   if (kind === 'codex') {
     let log;
     try { log = fs.readFileSync(norm.log, 'utf8'); } catch { throw refuse(`codex log unreadable: ${norm.log}`); }
@@ -231,12 +243,12 @@ export function record(itemDir, kind, fields) {
 }
 
 // Several rows of one kind in one write: build(ledger) sees the ledger read under the lock and returns the field
-// objects (or throws a refusal); they are normalized like record() input and appended together or not at all.
+// objects (or throws a refusal); they get the same input checks as record() and are appended together or not at all.
 export function recordMany(itemDir, kind, build) {
   if (!Object.hasOwn(SCHEMA, kind)) throw refuse(`unknown kind: ${kind}`);
   return locked(itemDir, () => {
     const time = new Date().toISOString();
-    const rows = build(readStrict(itemDir)).map((f) => ({ kind, time, ...normalize(kind, f) }));
+    const rows = build(readStrict(itemDir)).map((f) => ({ kind, time, ...normalizeInput(kind, f) }));
     if (rows.length) appendRows(itemDir, rows);
     return rows;
   });

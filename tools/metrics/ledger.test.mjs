@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { record, readLedger, parseCodexLog, main } from './ledger.mjs';
+import { record, recordMany, readLedger, parseCodexLog, main } from './ledger.mjs';
 
 const script = fileURLToPath(new URL('./ledger.mjs', import.meta.url));
 const run = (...args) => spawnSync(process.execPath, [script, ...args], { encoding: 'utf8' });
@@ -759,4 +759,44 @@ test('escalation row stores task, event and target; to is hub or owner; note is 
     assert.throws(() => record(item, 'escalation', noEvent), /missing field: event/);
     for (const bad of [{ to: 'boss' }, { to: undefined }, { event: 'a b' }, { note: '' }, { extra: 'x' }]) refusedRun(() => record(item, 'escalation', { ...ESCALATION, ...bad }));
   });
+});
+
+test('quota refuses a date whose day does not exist, or an hour or minute out of range, in read_at and resets_at', (t) => {
+  const item = scratch(t);
+  record(item, 'session', { id: 's1' });
+  unchanged(item, () => {
+    for (const bad of ['2026-02-30T10:00:00Z', '2026-02-29T10:00:00Z', '2026-04-31T10:00:00Z', '2026-12-16T24:00:00Z', '2026-12-16T10:60:00Z', '2026-12-16T10:00:60Z']) {
+      assert.throws(() => record(item, 'quota', { ...QUOTA, read_at: bad }), (e) => e.code === 'REFUSED' && /bad time: read_at must be an ISO time with Z or an offset/.test(e.message));
+      assert.throws(() => record(item, 'quota', { ...QUOTA, resets_at: bad }), (e) => e.code === 'REFUSED' && /bad time: resets_at must be an ISO time with Z or an offset/.test(e.message));
+    }
+  });
+});
+
+test('quota accepts a real leap day', (t) => {
+  const item = scratch(t);
+  assert.equal(record(item, 'quota', { ...QUOTA, read_at: '2024-02-29T10:00:00Z', resets_at: '2024-02-29T15:00:00+02:00' }).read_at, '2024-02-29T10:00:00Z');
+  assert.deepEqual(readLedger(item).errors, []);
+});
+
+test('a hand-written quota row with a day that does not exist is a ledger problem', (t) => {
+  const item = scratch(t);
+  fs.mkdirSync(path.dirname(ledgerFile(item)), { recursive: true });
+  const row = (extra) => JSON.stringify({ kind: 'quota', time: '2026-12-16T09:00:00Z', source: 'claude', window: '5h', used: 5, read_at: '2026-12-16T09:00:00Z', ...extra });
+  fs.writeFileSync(ledgerFile(item), [row({ read_at: '2026-02-30T10:00:00Z' }), row({ resets_at: '2026-02-31T00:00:00Z' }), row({})].join('\n') + '\n');
+  const { rows, errors } = readLedger(item);
+  assert.deepEqual(errors.map((e) => e.line), [1, 2]);
+  assert.match(errors[0].message, /bad time/);
+  assert.equal(rows.length, 1);
+});
+
+test('recordMany refuses a quota read_at in the future and writes nothing; a valid quota row still appends', (t) => {
+  const item = scratch(t);
+  const future = () => assert.throws(() => recordMany(item, 'quota', () => [QUOTA, { ...QUOTA, read_at: '2999-01-01T00:00:00Z' }]), (e) => e.code === 'REFUSED' && /read_at is in the future/.test(e.message));
+  future();
+  assert.equal(fs.existsSync(ledgerFile(item)), false);
+  record(item, 'session', { id: 's1' });
+  unchanged(item, future);
+  assert.equal(recordMany(item, 'quota', () => [QUOTA]).length, 1);
+  assert.equal(lines(item).filter((r) => r.kind === 'quota').length, 1);
+  assert.deepEqual(readLedger(item).errors, []);
 });
