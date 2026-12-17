@@ -9,9 +9,12 @@
 // error: a timed-out command or an implausible reading, and a --kill that refused any PID).
 // Windows measures free commit (the limit that ran out in a crash), not free RAM. macOS has no commit limit, so it
 // measures available RAM (free + inactive + speculative + purgeable pages).
+// Linux measures MemAvailable from /proc/meminfo.
 // Orphan candidate = a node, jest, tsc, npm or npx process whose parent no longer exists (left behind by a crashed
-// session or a killed worker). Kaizen did not start those processes, so it cannot know whose they are: a listing never
-// kills. Every listing is saved (pid, name, start time; never a command line) in <guard home>/state/memcheck-listing.json,
+// session or a killed worker). On macOS and Linux that means its parent is pid 1: the system re-parents a dead parent's
+// children there, so a child kept by a subreaper (a user systemd, a WSL session init) is never listed.
+// Kaizen did not start those processes, so it cannot know whose they are: a listing never kills.
+// Every listing is saved (pid, name, start time; never a command line) in <guard home>/state/memcheck-listing.json,
 // and --kill kills a PID only when it is in the last listing and, read again right now, it still has a dead parent, the
 // same name and the same start time. A reused PID (new start time) or a process with a live parent is never killed. One
 // process per PID: no process tree, no kill by image name.
@@ -65,6 +68,20 @@ export function parseMacPs(out) {
   }).filter(Boolean);
 }
 
+// Pure: total = MemTotal and free = MemAvailable of /proc/meminfo, in bytes (the file counts kB). A missing or unreadable
+// field is a measurement error: MemFree alone would under-state what the kernel can reclaim, so it is never a fallback.
+export function parseLinuxMeminfo(text) {
+  const kb = (key) => {
+    const m = text.match(new RegExp(`^${key}:\\s+(\\d+) kB`, 'm'));
+    if (!m) throw new Error(`measurement error: /proc/meminfo has no ${key}`);
+    return Number(m[1]) * 1024;
+  };
+  return { total: kb('MemTotal'), free: kb('MemAvailable') };
+}
+
+// Linux (like macOS) re-parents a dead parent's children to pid 1; any other parent is a live owner, even a subreaper.
+export const isLinuxOrphan = (p) => p.ppid === 1;
+
 // A wrong reading must never look like "plenty of memory" or "none left": reject it.
 export function validateSnapshot(s) {
   const bad = !Number.isFinite(s.total) || s.total <= 0 ? 'total memory is not a positive number'
@@ -102,9 +119,21 @@ function macSnapshot(deadline) {
   return { kind: 'available RAM (macOS)', total, free, procs, isOrphan: (p) => p.ppid === 1 };
 }
 
+function linuxSnapshot(deadline) {
+  let meminfo;
+  try {
+    meminfo = fs.readFileSync('/proc/meminfo', 'utf8');
+  } catch (e) {
+    throw new Error(`measurement error: cannot read /proc/meminfo: ${e.message}`);
+  }
+  const procs = parseMacPs(runMeasure('ps', ['-axo', 'pid=,ppid=,rss=,lstart=,command='], MEASURE_TIMEOUT_MS, deadline));
+  return { kind: 'available RAM (Linux)', ...parseLinuxMeminfo(meminfo), procs, isOrphan: isLinuxOrphan };
+}
+
 // One validated reading of the machine: memory and the process list.
 export function takeSnapshot(deadline = Infinity) {
-  return validateSnapshot(process.platform === 'win32' ? windowsSnapshot(deadline) : macSnapshot(deadline));
+  const take = { win32: windowsSnapshot, linux: linuxSnapshot }[process.platform] ?? macSnapshot;
+  return validateSnapshot(take(deadline));
 }
 
 const gb = (b) => Math.round((b / GB) * 10) / 10;

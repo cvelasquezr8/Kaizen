@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { measure, takeSnapshot, selectOrphans, selectKillable, killListed, taskkillArgs, recordListing, readListing, listingFile, runMeasure, powershellCommand, parseWindowsSnapshot, parseMacPs, validateSnapshot, MEASURE_TIMEOUT_MS } from './memcheck.mjs';
+import * as mem from './memcheck.mjs';
 
 const script = fileURLToPath(new URL('./memcheck.mjs', import.meta.url));
 // Every listing is saved under the guard home: point it at a temp folder, never the real profile.
@@ -165,6 +166,42 @@ test('the macOS process list keeps pid, parent, memory, start time and the progr
     { pid: 101, ppid: 1, name: 'node', start: 'Mon Dec  8 10:00:00 2026', bytes: 20480 * 1024 },
     { pid: 102, ppid: 101, name: 'npm', start: 'Tue Dec  9 01:02:03 2026', bytes: 1024 * 1024 },
   ]);
+});
+
+const MEMINFO = [
+  'MemTotal:       16384000 kB',
+  'MemFree:          512000 kB',
+  'MemAvailable:    8192000 kB',
+  'Buffers:          204800 kB',
+  'Cached:          4096000 kB',
+].join('\n');
+
+test('/proc/meminfo is read as total = MemTotal and free = MemAvailable, in bytes', () => {
+  const s = mem.parseLinuxMeminfo(MEMINFO);
+  assert.equal(s.total, 16384000 * 1024);
+  assert.equal(s.free, 8192000 * 1024);
+  assert.doesNotThrow(() => validateSnapshot({ ...s, procs: [] }));
+});
+
+test('a /proc/meminfo without MemAvailable or MemTotal is a measurement error, never a guessed reading', () => {
+  const noAvailable = MEMINFO.split('\n').filter((l) => !l.startsWith('MemAvailable')).join('\n');
+  const noTotal = MEMINFO.split('\n').filter((l) => !l.startsWith('MemTotal')).join('\n');
+  for (const text of [noAvailable, noTotal, '', 'MemTotal: lots kB\nMemAvailable: some kB']) {
+    assert.throws(() => validateSnapshot({ ...mem.parseLinuxMeminfo(text), procs: [] }), /measurement error/, text);
+  }
+});
+
+test('on Linux only a process whose parent is pid 1 is an orphan: a live parent or a subreaper parent is not', () => {
+  const procs = [
+    { pid: 1, ppid: 0, name: 'init' },
+    { pid: 500, ppid: 1, name: 'systemd' },
+    { pid: 10, ppid: 1, name: 'node' },
+    { pid: 11, ppid: 500, name: 'node' },
+    { pid: 12, ppid: 4242, name: 'node' },
+  ];
+  assert.deepEqual(procs.filter(mem.isLinuxOrphan).map((p) => p.pid), [500, 10]);
+  assert.equal(mem.isLinuxOrphan({ pid: 11, ppid: 500 }), false);
+  assert.equal(mem.isLinuxOrphan({ pid: 12, ppid: 4242 }), false);
 });
 
 test('a spent budget stops measuring before any command runs', () => {
