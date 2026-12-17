@@ -38,6 +38,13 @@ function spawnOrphan(t, marker) {
   return pid;
 }
 const listed = (pid) => readListing()?.orphans.find((o) => o.pid === pid);
+// On Linux a detached orphan can be re-parented to a subreaper (a user systemd, a WSL session init) instead of pid 1; memcheck
+// lists only pid-1 orphans, so the test cannot see that one. The parent pid when it is not 1, else null (always null elsewhere).
+const subreaperOf = (pid) => {
+  if (process.platform !== 'linux') return null;
+  const parent = Number(spawnSync('ps', ['-o', 'ppid=', '-p', String(pid)], { encoding: 'utf8' }).stdout.trim());
+  return parent === 1 ? null : parent;
+};
 
 test('--need 0 is always OK and prints the summary', () => {
   const r = run('--need', '0');
@@ -340,6 +347,8 @@ test('real orphan: listed without its command line, a stale start time refuses t
   const marker = 'kaizen-cmdline-marker-9f3a';
   const pid = spawnOrphan(t, marker);
   const bystander = spawnOrphan(t, marker + '-other');
+  const parent = subreaperOf(pid);
+  if (parent !== null) return t.skip(`this system re-parents orphans to a subreaper (pid ${parent}); memcheck lists only pid-1 orphans`);
 
   const listing = runReal(home, '--need', '0');
   assert.equal(listing.status, 0, listing.stderr);

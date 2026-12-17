@@ -97,6 +97,13 @@ test('the whole run is one budget: a tiny deadline fails open within it instead 
 });
 
 const isAlive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+// On Linux a detached orphan can be re-parented to a subreaper (a user systemd, a WSL session init) instead of pid 1; memcheck
+// lists only pid-1 orphans, so the test cannot see that one. The parent pid when it is not 1, else null (always null elsewhere).
+const subreaperOf = (pid) => {
+  if (process.platform !== 'linux') return null;
+  const parent = Number(spawnSync('ps', ['-o', 'ppid=', '-p', String(pid)], { encoding: 'utf8' }).stdout.trim());
+  return parent === 1 ? null : parent;
+};
 
 test('the hook never kills: it lists orphans with name, PID and MB, writes the listing, and leaves them running', (t) => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-memcheck-hook-home-'));
@@ -107,6 +114,8 @@ test('the hook never kills: it lists orphans with name, PID and MB, writes the l
   const pid = Number(spawnSync(process.execPath, ['-e', inner], { encoding: 'utf8' }).stdout.trim());
   assert.ok(pid > 0);
   t.after(() => { try { process.kill(pid); } catch { /* already gone */ } });
+  const parent = subreaperOf(pid);
+  if (parent !== null) return t.skip(`this system re-parents orphans to a subreaper (pid ${parent}); memcheck lists only pid-1 orphans`);
 
   const live = { ...env, KAIZEN_GUARD_HOME: home };
   delete live.KAIZEN_MEMCHECK_DRY; // the hook has no kill path, so dry mode must not be what protects the orphan
