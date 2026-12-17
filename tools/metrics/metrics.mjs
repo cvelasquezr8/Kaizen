@@ -7,7 +7,7 @@ import { buildReport } from './report.mjs';
 import { run as runFindings } from './findings.mjs';
 import { run as runRuns } from './runs.mjs';
 import { readHistory, formatHistory } from './history.mjs';
-import { loadTasks, buildEstimate, formatEstimate } from './estimate.mjs';
+import { loadTasks, buildEstimate, formatEstimate, recordPlanEstimate } from './estimate.mjs';
 import { main as week, WEEK_ARGS } from './week.mjs';
 
 const USAGE = [
@@ -16,6 +16,7 @@ const USAGE = [
   '       node metrics.mjs report <item-dir> [--close] [--judge-item <name>] [--claude-home <dir>] [--out <file>]',
   '       node metrics.mjs history [--json] [--root <items-root>] [--claude-home <dir>]',
   '       node metrics.mjs estimate <plan.md|tasks.json> [--json] [--header] [--root <items-root>] [--claude-home <dir>]',
+  '       node metrics.mjs estimate <plan.md> --record <item-dir> --task <id> --type <type>',
   '       node metrics.mjs findings <item-dir> [--task <id>] [--round <n>] [--json] [--record]',
   '       node metrics.mjs runs <item-dir> [--task <id>] [--json]',
   `       ${WEEK_ARGS}`,
@@ -85,9 +86,11 @@ async function estimate(args) {
   let json = false;
   let header = false;
   let file;
+  const rec = {};
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--json') json = true;
     else if (args[i] === '--header') header = true;
+    else if (['--record', '--task', '--type'].includes(args[i])) rec[args[i].slice(2)] = optValue(args[++i]);
     else if (args[i] === '--root' || args[i] === '--claude-home') {
       const key = args[i] === '--root' ? 'root' : 'claudeHome';
       opts[key] = optValue(args[++i]);
@@ -95,7 +98,11 @@ async function estimate(args) {
     } else if (args[i].startsWith('--') || file) { console.error(USAGE); return 1; }
     else file = args[i];
   }
-  if (!file || !opts.root || (json && header)) { console.error(USAGE); return 1; }
+  const recording = 'record' in rec;
+  if (!file || (json && header) || (recording ? !(rec.record && rec.task && rec.type) : Object.keys(rec).length || !opts.root)) { console.error(USAGE); return 1; }
+  if (recording) {
+    try { console.log(recordPlanEstimate(file, rec.record, rec.task, rec.type)); return 0; } catch (e) { console.error(e.message); return e.code === 'REFUSED' ? 2 : 1; }
+  }
   try {
     const { tasks, skipped } = loadTasks(file);
     for (const id of skipped) console.error(`skip ${id}: no known type`);

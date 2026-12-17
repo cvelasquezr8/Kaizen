@@ -292,3 +292,66 @@ test('null durations excluded from time columns, kept for tokens', () => {
   assert.deepEqual(r.tokens, { median: 300, p80: 400 });
   assert.deepEqual(r.costUsd, { median: 2, p80: 4 });
 });
+
+// A plan with minutes in the Detail cells: live Tasks rows, a Final review row, a dropped row and a fenced example row.
+const minutesPlan = ({ t2 = 'est 45 min', a1 = 'est 15 min' } = {}) => [
+  '# Plan', '', '## Tasks', '| Task | State | Validator | Expected | Detail | Updated |', '| --- | --- | --- | --- | --- | --- |',
+  '| T1 Header | pending | `a` | `0 failed` | depends on none; est 30 min | 2026-12-16 |',
+  `| T2 Docs | pending | \`b\` | \`0 failed\` | depends on T1; ${t2} | 2026-12-16 |`,
+  '| T3 Old | dropped | `c` | `0 failed` | dropped: not needed | 2026-12-16 |', '',
+  '```', '| T9 Example | pending | `d` | `0 failed` | no token here | 2026-12-16 |', '```', '',
+  '## Final review', '| Task | State | Validator | Expected | Detail | Updated |', '| --- | --- | --- | --- | --- | --- |',
+  `| A1 Tests | pending | \`e\` | \`0 failed\` | depends on T2; ${a1} | 2026-12-16 |`,
+  '| A2 Old | dropped | `f` | `0 failed` | dropped | 2026-12-16 |', '', '## Log', '- L1 fixture', '',
+].join('\n');
+function recordCli(t, plan, extra) {
+  const dir = scratch(t);
+  const item = folder(dir, '100 - A');
+  const file = path.join(dir, 'plan.md');
+  fs.writeFileSync(file, plan);
+  const { KAIZEN_ITEMS_ROOT, ...env } = process.env;
+  const rows = () => (fs.existsSync(path.join(item, 'metrics', 'ledger.jsonl')) ? fs.readFileSync(path.join(item, 'metrics', 'ledger.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
+  const run = (...args) => spawnSync(process.execPath, [metrics, 'estimate', file, ...args], { encoding: 'utf8', env, cwd: dir });
+  return { item, rows, run, args: ['--record', item, '--task', 'P1', '--type', 'tool', ...(extra ?? [])] };
+}
+
+test('estimate --record sums est minutes of live Tasks and Final review rows into the task row', (t) => {
+  const c = recordCli(t, minutesPlan());
+  const r = c.run(...c.args);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout.trim(), 'recorded task P1: tool, estimate 90 min wall (3 rows)');
+  assert.deepEqual(c.rows().map(({ time, ...x }) => x), [{ kind: 'task', task: 'P1', type: 'tool', estimate: { activeMs: null, wallMs: 5400000, tokens: null, costUsd: null } }]);
+});
+
+test('estimate --record refuses a live row without a valid est token, naming the row, and writes nothing', (t) => {
+  for (const [opts, name] of [[{ t2: 'no estimate here' }, 'T2'], [{ t2: 'est 0 min' }, 'T2'], [{ t2: 'estimate 45 minutes' }, 'T2'], [{ a1: 'nothing' }, 'A1']]) {
+    const c = recordCli(t, minutesPlan(opts));
+    const r = c.run(...c.args);
+    assert.equal(r.status, 2, JSON.stringify(opts));
+    assert.match(r.stderr, new RegExp(name));
+    assert.equal(r.stdout, '');
+    assert.deepEqual(c.rows(), []);
+  }
+});
+
+test('estimate --record refuses an unknown type and a second task row, and a plan with no rows', (t) => {
+  const c = recordCli(t, minutesPlan());
+  assert.equal(c.run('--record', c.item, '--task', 'P1', '--type', 'nonsense').status, 2);
+  assert.deepEqual(c.rows(), []);
+  assert.equal(c.run(...c.args).status, 0);
+  assert.equal(c.run(...c.args).status, 2);
+  assert.equal(c.rows().length, 1);
+  const empty = recordCli(t, '# Plan\n\nnothing\n');
+  assert.equal(empty.run(...empty.args).status, 2);
+  assert.deepEqual(empty.rows(), []);
+});
+
+test('estimate --record is a usage error without --task or --type, and --task alone is one too', (t) => {
+  const c = recordCli(t, minutesPlan());
+  for (const args of [['--record', c.item, '--type', 'tool'], ['--record', c.item, '--task', 'P1'], ['--record'], ['--task', 'P1', '--type', 'tool']]) {
+    const r = c.run(...args);
+    assert.equal(r.status, 1, JSON.stringify(args));
+    assert.match(r.stderr, /usage:/);
+  }
+  assert.deepEqual(c.rows(), []);
+});

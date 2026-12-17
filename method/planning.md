@@ -5,7 +5,7 @@ Core rule: CORE.md, Planning gate and Done means. Plan only after `method/discov
 ## Feature document
 One file per Item, in the item folder the project chooses. It holds task ids: never commit it to the company repo. Mirror it in memory under `odd/<feature>/tasks`, refreshed at every task transition and at session close. (not yet practiced)
 Source of truth: its `## Tasks` and `## Final review` tables. STATUS.md and AUDIT.md (skills `table-tasks`, `table-audit`) are their views in the item folder. Update the document first, then the views.
-Everything about the item is written down in the item folder and in memory: changes, decisions, plans, tasks, tests, requests (messages to third parties and replies), support scripts. Nothing stays only in chat. At every task close, update the task row, the Log and the item's resume note, commit the item folder locally when it is versioned, and save memory.
+Everything about the item is written in the item folder and in memory: changes, decisions, plans, tasks, tests, requests to third parties and their replies, support scripts. Nothing stays only in chat. At every task close, update the task row, the Log and the item's resume note, commit the item folder locally when it is versioned, and save memory.
 The notes repo that holds the item folders keeps only item information: never dependency folders, clones or worktrees of project repos. Project code lives in its own repo.
 Evidence: every document, capture, email or file the owner gives is saved in the item's evidence folder and registered in the same turn in an evidence table (file, what it is, date, task). Files already in the item keep their path (other notes cite them).
 Order, stable parts first:
@@ -32,9 +32,9 @@ Workers read down to `## Log` and report which S# they covered. Auditors read th
 - Hidden judge tests: `method/judges.md`. In a task table their validator is `node tools/judge/judge.mjs test <item> <task>`, never a store path.
 
 ## Plan judge rubric
-The plan judge is Codex through the `codex-audit` tool, read-only (invocation: `method/judges.md`); on quota the second account, otherwise a model that did not write the plan. Input: the feature document, the gap register, the business brief. Output: the hard-gate results, then a score per row with one line of reason. Approve at 90/100 or more (not yet practiced). At most 2 rescore rounds after fixes; then the owner decides.
+The plan judge is Codex via `codex-audit`, read-only (`method/judges.md`); on quota the second account, otherwise a model that did not write the plan. Input: the feature document, the gap register, the business brief. Output: the hard-gate results, then a score per row with a one-line reason. Approve at 90/100 or more (not yet practiced). At most 2 rescore rounds after fixes; then the owner decides.
 Optional pre-check (probe: no score gain): `node tools/plan-lint/plan-lint.mjs --gate --proofs <plan>` (`templates/plan.md`). Save the judge report (codex-audit `-o`); its total is `node tools/plan-lint/plan-lint.mjs --score <report>`.
-Hard gates, checked before scoring. Any failure blocks approval, whatever the score:
+Hard gates, checked before scoring; any failure blocks approval:
 - (a) Every task has one runnable validator command and an `Expected:` line.
 - (b) Every spec Sn is covered by a task whose validator asserts the spec's rule, and every task links a spec.
 - (c) No claim about existing behavior on the critical path is still OWNER-SAID or ASSUMED.
@@ -42,6 +42,7 @@ Hard gates, checked before scoring. Any failure blocks approval, whatever the sc
 - (e) The paired audit table exists, with validators.
 - (f) Every task has a risk flag; one with a trigger or signal (`method/discovery.md`, Risk flag) is high and has its `## Risks` entry.
 - (g) Each confirmed risk of a high task has an executable validator, or, if not reproducible, a residual-risk entry with evidence.
+- (h) Every task and review row has `est <n> min`, e.g. `est 30 min`.
 Score each row full, half or zero (INVEST, Definition of Ready, pre-mortem).
 
 | Criterion | Points | Full / half / zero |

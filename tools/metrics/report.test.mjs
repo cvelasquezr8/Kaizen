@@ -286,32 +286,32 @@ const estimateSection = async (t, specs) => {
 test('error % per task (est 100, act 150 -> 50%)', async (t) => {
   const text = await estimateSection(t, [{ task: 'T1', type: 'tool', est: 100, act: 150 }]);
   const [perTask, perType] = text.trim().split(/\n\n/);
-  assert.equal(header(perTask), 'Task | Type | Estimate active | Actual active | Error');
-  assert.deepEqual(body(perTask), [['T1', 'tool', '100m', '150m', '50%']]);
+  assert.equal(header(perTask), 'Task | Type | Estimate active | Actual active | Error | Estimate wall | Actual wall | Wall error');
+  assert.deepEqual(body(perTask), [['T1', 'tool', '100m', '150m', '50%', 'no estimate', 'n/a', 'no estimate']]);
   assert.deepEqual(body(perType), [['tool', '50%', '1']]);
 });
 
 test('estimate 0 -> n/a', async (t) => {
   const text = await estimateSection(t, [{ task: 'T1', type: 'tool', est: 0, act: 5 }]);
-  assert.deepEqual(body(text)[0], ['T1', 'tool', '0m', '5m', 'n/a']);
+  assert.deepEqual(body(text)[0].slice(0, 5), ['T1', 'tool', '0m', '5m', 'n/a']);
   assert.match(text, /^No calibration data\.$/m);
 });
 
 test('no estimate', async (t) => {
   const text = await estimateSection(t, [{ task: 'T1', type: 'tool', act: 5 }]);
-  assert.deepEqual(body(text), [['T1', 'tool', 'no estimate', '5m', 'no estimate']]);
+  assert.deepEqual(body(text).map((r) => r.slice(0, 5)), [['T1', 'tool', 'no estimate', '5m', 'no estimate']]);
   assert.match(text, /^No calibration data\.$/m);
 });
 
 test('actual unknown -> n/a', async (t) => {
   const text = await estimateSection(t, [{ task: 'T2', type: 'bugfix', est: 10 }]);
-  assert.deepEqual(body(text), [['T2', 'bugfix', '10m', 'n/a', 'n/a']]);
+  assert.deepEqual(body(text).map((r) => r.slice(0, 5)), [['T2', 'bugfix', '10m', 'n/a', 'n/a']]);
   assert.match(text, /^No calibration data\.$/m);
 });
 
 test('estimate with null activeMs -> no estimate', async (t) => {
   const text = await estimateSection(t, [{ task: 'T1', type: 'tool', est: null, act: 1 }]);
-  assert.deepEqual(body(text), [['T1', 'tool', 'no estimate', '1m', 'no estimate']]);
+  assert.deepEqual(body(text).map((r) => r.slice(0, 5)), [['T1', 'tool', 'no estimate', '1m', 'no estimate']]);
 });
 
 test('actual sums durations across rounds and sessions', async (t) => {
@@ -326,12 +326,36 @@ test('actual sums durations across rounds and sessions', async (t) => {
   record(item, 'session', { id: 'sess-2' });
   record(item, 'task', { task: 'T1', type: 'tool', estimate: { activeMs: 180000, wallMs: null, tokens: 0, costUsd: 0 } });
   const text = section((await buildReport(item, { claudeHome: home })).markdown, 'Estimate vs actual');
-  assert.deepEqual(body(text.trim().split(/\n\n/)[0]), [['T1', 'tool', '3m', '3m', '0%']]);
+  assert.deepEqual(body(text.trim().split(/\n\n/)[0]).map((r) => r.slice(0, 5)), [['T1', 'tool', '3m', '3m', '0%']]);
 });
 
 test('minutes are rounded', async (t) => {
   const text = await estimateSection(t, [{ task: 'T1', type: 'tool', estMs: 96000, actMs: 156000 }]);
-  assert.deepEqual(body(text.trim().split(/\n\n/)[0]), [['T1', 'tool', '2m', '3m', '63%']]);
+  assert.deepEqual(body(text.trim().split(/\n\n/)[0]).map((r) => r.slice(0, 5)), [['T1', 'tool', '2m', '3m', '63%']]);
+});
+
+// Wall time comes from the ledger alone: the close time minus the task's earliest other non-backfilled row.
+test('wall columns: estimate wall, actual wall and wall error from the ledger rows', async (t) => {
+  const item = path.join(scratch(t), '042 Sample item');
+  fs.mkdirSync(path.join(item, 'metrics'), { recursive: true });
+  const wall = (m) => ({ activeMs: null, wallMs: m * 60000, tokens: null, costUsd: null });
+  const rowsOf = [
+    { kind: 'tag', time: '2026-12-01T10:00:00Z', agent: 'a1', task: 'C1', round: 1 },
+    { kind: 'task', time: '2026-12-01T10:10:00Z', task: 'C1', type: 'tool', estimate: wall(75) },
+    { kind: 'close', time: '2026-12-01T11:00:00Z', task: 'C1' },
+    { kind: 'tag', time: '2026-12-01T10:00:00Z', agent: 'a2', task: 'C2', round: 1 },
+    { kind: 'close', time: '2026-12-01T10:30:00Z', task: 'C2' },
+    { kind: 'task', time: '2026-12-01T10:00:00Z', task: 'C3', type: 'tool', estimate: wall(60) },
+    { kind: 'close', time: '2026-12-01T12:00:00Z', task: 'C3', backfilled: 'yes' },
+    { kind: 'task', time: '2026-12-01T10:00:00Z', task: 'C4', type: 'tool', estimate: wall(60) },
+  ];
+  fs.writeFileSync(path.join(item, 'metrics', 'ledger.jsonl'), rowsOf.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  const text = section((await buildReport(item, { claudeHome: path.join(scratch(t), 'none') })).markdown, 'Estimate vs actual');
+  const wallCells = Object.fromEntries(body(text.trim().split(/\n\n/)[0]).map((r) => [r[0], r.slice(5)]));
+  assert.deepEqual(wallCells.C1, ['75m', '60m', '-20%']);
+  assert.equal(wallCells.C2, undefined,'a close without a task row has no row in the estimate table');
+  assert.deepEqual(wallCells.C3, ['60m', 'n/a', 'n/a'], 'a backfilled close has no actual wall');
+  assert.deepEqual(wallCells.C4, ['60m', 'n/a', 'n/a'], 'a task that is not closed has no actual wall');
 });
 
 test('calibration median uses nearest rank on even counts', async (t) => {

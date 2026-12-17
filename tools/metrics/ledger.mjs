@@ -35,8 +35,8 @@ const backfilled = (k, v) => {
   if (v !== 'yes') throw refuse(`bad value: ${k} must be yes`);
   return v;
 };
-// A JSON object string (CLI) or an object; durations may be null when the session had none to measure.
-const ESTIMATE = { activeMs: true, wallMs: true, tokens: false, costUsd: false };
+// A JSON object string (CLI) or an object; a measure may be null when the estimate has none (a plan gives minutes only).
+const ESTIMATE = { activeMs: true, wallMs: true, tokens: true, costUsd: true };
 const estimate = (k, v) => {
   let o = v;
   if (typeof v === 'string') { try { o = JSON.parse(v); } catch { throw refuse(`bad value: ${k} must be JSON`); } }
@@ -47,7 +47,7 @@ const estimate = (k, v) => {
     const n = o[f];
     if (!(nullable && n === null) && !(typeof n === 'number' && Number.isFinite(n) && n >= 0)) throw refuse(`bad number: ${k}.${f} must be a finite number >= 0`);
   }
-  if (!Number.isSafeInteger(o.tokens)) throw refuse(`bad number: ${k}.tokens must be an integer >= 0`);
+  if (o.tokens !== null && !Number.isSafeInteger(o.tokens)) throw refuse(`bad number: ${k}.tokens must be an integer >= 0`);
   return o;
 };
 const task = matching(/^[A-Za-z0-9][A-Za-z0-9._-]*$/, 'task');
@@ -154,6 +154,27 @@ export function parseCodexLog(logText) {
   });
   if (wrapper !== null) out.tokens = wrapper;
   return out;
+}
+
+export const errorPct = (estimate, actual) => (estimate ? Math.round(((actual - estimate) / estimate) * 100) : null);
+
+// Wall time of a task up to its close: the close time minus the task's earliest other non-backfilled row.
+// Null for a backfilled close, a task with no such row, or a negative difference.
+export function actualWallMs(rows, close) {
+  if (close.backfilled) return null;
+  const start = Math.min(...rows.filter((r) => r.task === close.task && r.kind !== 'close' && !r.backfilled).map((r) => Date.parse(r.time)));
+  const actual = Date.parse(close.time) - start;
+  return actual >= 0 ? actual : null;
+}
+
+// The line shown when a task closes: its task row estimate against actualWallMs. Null (print nothing) when that is null.
+export function estimateVsActual(rows, close) {
+  const actual = actualWallMs(rows, close);
+  if (actual === null) return null;
+  const est = rows.find((r) => r.kind === 'task' && r.task === close.task)?.estimate?.wallMs;
+  const min = (ms) => Math.round(ms / 60000);
+  const head = `estimate vs actual ${close.task}:`;
+  return est ? `${head} estimate ${min(est)} min wall, actual ${min(actual)} min wall, error ${errorPct(est, actual)}%` : `${head} no estimate, actual ${min(actual)} min wall`;
 }
 
 const ledgerPath = (itemDir) => path.join(itemDir, 'metrics', 'ledger.jsonl');
@@ -289,8 +310,12 @@ export function main(argv) {
       return [p.slice(0, i), p.slice(i + 1)];
     });
     if (new Set(entries.map(([k]) => k)).size !== entries.length) throw refuse('duplicate field');
-    record(itemDir, kind, Object.fromEntries(entries));
+    const row = record(itemDir, kind, Object.fromEntries(entries));
     console.log(`recorded ${kind}`);
+    if (kind === 'close') {
+      // The close is already recorded: a comparison that fails must not turn it into an error.
+      try { const line = estimateVsActual(readLedger(itemDir).rows, row); if (line) console.log(line); } catch { /* no comparison line */ }
+    }
     return 0;
   } catch (e) {
     console.error(`ledger: ${String(e.message).replace(/\s+/g, ' ')}`);

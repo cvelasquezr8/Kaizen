@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { record, recordMany, readLedger, parseCodexLog, main } from './ledger.mjs';
+import { record, recordMany, readLedger, parseCodexLog, main, estimateVsActual, errorPct } from './ledger.mjs';
 
 const script = fileURLToPath(new URL('./ledger.mjs', import.meta.url));
 const run = (...args) => spawnSync(process.execPath, [script, ...args], { encoding: 'utf8' });
@@ -398,8 +398,8 @@ test('estimate with a missing or negative field refused', (t) => {
     { activeMs: 1, wallMs: 1, tokens: 1 },
     { ...EST, costUsd: -1 },
     { ...EST, tokens: -1 },
-    { ...EST, tokens: null },
-    { ...EST, costUsd: null },
+    { ...EST, tokens: 'x' },
+    { ...EST, costUsd: 'x' },
     { ...EST, wallMs: 'x' },
     { ...EST, activeMs: Infinity },
     { ...EST, extra: 1 },
@@ -799,4 +799,83 @@ test('recordMany refuses a quota read_at in the future and writes nothing; a val
   assert.equal(recordMany(item, 'quota', () => [QUOTA]).length, 1);
   assert.equal(lines(item).filter((r) => r.kind === 'quota').length, 1);
   assert.deepEqual(readLedger(item).errors, []);
+});
+
+test('estimate tokens and costUsd may be null; other values and a fifth key stay refused', (t) => {
+  const item = scratch(t);
+  const minutes = { activeMs: null, wallMs: 4500000, tokens: null, costUsd: null };
+  assert.deepEqual(record(item, 'task', { task: 'T1', type: 'tool', estimate: minutes }).estimate, minutes);
+  assert.equal(main([item, 'task', 'task=T2', 'type=tool', `estimate=${JSON.stringify(minutes)}`]), 0);
+  assert.deepEqual(lines(item)[1].estimate, minutes);
+  assert.deepEqual(readLedger(item).errors, []);
+  const before = lines(item).length;
+  refused(() => record(item, 'task', { task: 'T3', type: 'tool', estimate: { ...minutes, tokens: 'x' } }));
+  refused(() => record(item, 'task', { task: 'T3', type: 'tool', estimate: { ...minutes, tokens: 1.5 } }));
+  refused(() => record(item, 'task', { task: 'T3', type: 'tool', estimate: { ...minutes, costUsd: -1 } }));
+  assert.equal(main([item, 'task', 'task=T3', 'type=tool', 'estimate={"activeMs":null,"wallMs":60000,"tokens":null,"costUsd":null,"minutes":1}']), 2);
+  assert.equal(lines(item).length, before);
+});
+
+const MIN = 60000;
+const T0 = Date.parse('2026-12-10T10:00:00.000Z');
+const at = (min) => new Date(T0 + min * MIN).toISOString();
+const wall = (min) => ({ activeMs: null, wallMs: min * MIN, tokens: null, costUsd: null });
+
+test('errorPct is exported by the ledger module', () => {
+  assert.equal(errorPct(75, 60), -20);
+  assert.equal(errorPct(0, 5), null);
+});
+
+test('estimateVsActual compares the task row estimate with the time since the earliest other row', () => {
+  const rows = [
+    { kind: 'session', time: at(-100), id: 's' },
+    { kind: 'tag', time: at(0), agent: 'a', task: 'C1', round: 1 },
+    { kind: 'task', time: at(10), task: 'C1', type: 'tool', estimate: wall(75) },
+    { kind: 'tag', time: at(-90), agent: 'a', task: 'C2', round: 1 },
+  ];
+  const close = (task, extra = {}) => ({ kind: 'close', time: at(60), task, ...extra });
+  assert.equal(estimateVsActual(rows, close('C1')), 'estimate vs actual C1: estimate 75 min wall, actual 60 min wall, error -20%');
+  assert.equal(estimateVsActual([...rows, close('C1')], close('C1')), 'estimate vs actual C1: estimate 75 min wall, actual 60 min wall, error -20%');
+  assert.equal(estimateVsActual(rows, close('C2')), 'estimate vs actual C2: no estimate, actual 150 min wall');
+});
+
+test('estimateVsActual: the task row without a wall estimate reads as no estimate', () => {
+  const rows = [{ kind: 'tag', time: at(0), agent: 'a', task: 'C1', round: 1 }, { kind: 'task', time: at(1), task: 'C1', type: 'tool', estimate: { activeMs: 5, wallMs: null, tokens: null, costUsd: null } }];
+  assert.equal(estimateVsActual(rows, { kind: 'close', time: at(30), task: 'C1' }), 'estimate vs actual C1: no estimate, actual 30 min wall');
+});
+
+test('estimateVsActual: backfilled rows start nothing, a backfilled close prints nothing, an uncomputable actual prints nothing', () => {
+  const rows = [
+    { kind: 'tag', time: at(-500), agent: 'a', task: 'C1', round: 1, backfilled: 'yes' },
+    { kind: 'tag', time: at(10), agent: 'a', task: 'C1', round: 1 },
+    { kind: 'task', time: at(20), task: 'C1', type: 'tool', estimate: wall(60), backfilled: 'yes' },
+  ];
+  assert.equal(estimateVsActual(rows, { kind: 'close', time: at(40), task: 'C1' }), 'estimate vs actual C1: estimate 60 min wall, actual 30 min wall, error -50%');
+  assert.equal(estimateVsActual(rows, { kind: 'close', time: at(40), task: 'C1', backfilled: 'yes' }), null);
+  assert.equal(estimateVsActual(rows, { kind: 'close', time: at(5), task: 'C1' }), null);
+  assert.equal(estimateVsActual([], { kind: 'close', time: at(5), task: 'C9' }), null);
+});
+
+test('record close prints the comparison after recorded close and always records the close', (t) => {
+  const item = scratch(t);
+  const ledger = (rows) => { fs.mkdirSync(path.join(item, 'metrics'), { recursive: true }); fs.writeFileSync(ledgerFile(item), rows.map((r) => JSON.stringify(r)).join('\n') + '\n'); };
+  const now = Date.now();
+  const iso = (min) => new Date(now + min * MIN).toISOString();
+  ledger([
+    { kind: 'tag', time: iso(-60), agent: 'a', task: 'C1', round: 1 },
+    { kind: 'task', time: iso(-50), task: 'C1', type: 'tool', estimate: wall(75) },
+    { kind: 'tag', time: iso(60), agent: 'a', task: 'C6', round: 1 },
+  ]);
+  let r = run(item, 'close', 'task=C1');
+  assert.equal(r.status, 0);
+  assert.match(r.stdout, /^recorded close\r?\nestimate vs actual C1: estimate 75 min wall, actual 60 min wall, error -20%\r?\n$/);
+  r = run(item, 'close', 'task=C2');
+  assert.equal(r.status, 0);
+  assert.equal(r.stdout.trim(), 'recorded close');
+  r = run(item, 'close', 'task=C6');
+  assert.equal(r.status, 0);
+  assert.equal(r.stdout.trim(), 'recorded close');
+  r = run(item, 'close', 'task=C7', 'backfilled=yes');
+  assert.equal(r.stdout.trim(), 'recorded close');
+  assert.deepEqual(lines(item).filter((x) => x.kind === 'close').map((x) => x.task), ['C1', 'C2', 'C6', 'C7']);
 });

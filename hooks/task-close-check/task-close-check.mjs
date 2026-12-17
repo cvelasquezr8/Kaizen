@@ -129,11 +129,17 @@ const realOrNull = (p) => { try { return fs.realpathSync(p); } catch { return nu
 // Items of this session with a readable board: the compliance step syncs their README and checks the closes recorded here.
 const closeWork = [];
 
+// The estimate against the wall time, from the rows already read. Only a courtesy: a missing function, an exception or
+// nothing to compare leaves the plain line.
+function comparison(estimateVsActual, rows, close) {
+  try { const text = estimateVsActual(rows, close); return text ? `; ${text}` : ''; } catch { return ''; }
+}
+
 async function recordCloses() {
   const root = process.env.KAIZEN_ITEMS_ROOT;
   if (!root) return;
   try {
-    const { readLedger } = await import('../../tools/metrics/ledger.mjs');
+    const { readLedger, estimateVsActual } = await import('../../tools/metrics/ledger.mjs');
     const { recordInItem } = await import('../lib/item-ledger.mjs');
     const rootReal = realOrNull(root);
     if (!rootReal) return;
@@ -175,8 +181,9 @@ async function recordCloses() {
             .filter((c) => plain(c[cols.state] ?? '') === 'done' && plain(c[cols.updated] ?? '') === today)
             .map((c) => taskId(c[cols.task] ?? '')).filter((id) => id && !closed.has(id)));
           for (const id of ids) {
-            if (await recordInItem(dir, 'close', { task: id }, 'task')) {
-              console.error(`task-close-check: recorded close ${id} in ${e.name}`);
+            const close = await recordInItem(dir, 'close', { task: id }, 'task');
+            if (close) {
+              console.error(`task-close-check: recorded close ${id} in ${e.name}${comparison(estimateVsActual, rows, close)}`);
               work.ids.push(id);
             }
           }

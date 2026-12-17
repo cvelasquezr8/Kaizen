@@ -339,7 +339,9 @@ const row = (id, state, updated) => `| ${id} Export | ${state} | \`npm test\` | 
 const ledgerFile = (dir) => path.join(dir, 'metrics', 'ledger.jsonl');
 const ledgerOf = (dir) => (fs.existsSync(ledgerFile(dir)) ? fs.readFileSync(ledgerFile(dir), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
 const closes = (dir) => ledgerOf(dir).filter((x) => x.kind === 'close');
-const lines = (r) => r.stderr.split(/\r?\n/).filter(Boolean);
+const rawLines = (r) => r.stderr.split(/\r?\n/).filter(Boolean);
+// The estimate comparison appended to a close line has its own cases (CC.o to CC.r); the other cases read the line without it.
+const lines = (r) => rawLines(r).map((l) => l.replace(/; estimate vs actual .*$/, ''));
 
 // A fresh items root with a transcript; item(name, { rows, sessions }) adds an item folder with its board and session rows.
 function closeWorld(t) {
@@ -551,6 +553,60 @@ test('CC.n with every close present, each item ledger is read once', (t) => {
   assert.equal(r.status, 0, r.stderr);
   assert.equal(r.stderr, '');
   assert.equal(fs.readFileSync(count, 'utf8'), '3');
+});
+
+// The close line also compares the task's estimate with its wall time (estimate vs actual), from the rows the hook already read.
+const minutesAgo = (m) => new Date(Date.now() - m * 60000).toISOString();
+const wallEstimate = (m) => ({ activeMs: null, wallMs: m * 60000, tokens: null, costUsd: null });
+function estimateWorld(t, taskRows) {
+  const w = closeWorld(t);
+  const dir = w.item('001 - Alpha', { rows: [row('T1', 'done', today)], sessions: ['sess-1'] });
+  fs.appendFileSync(ledgerFile(dir), taskRows.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  return { w, dir };
+}
+const estimateLine = (text) => `; estimate vs actual ${text}`;
+
+test('CC.o the close line appends the estimate against the wall time since the first row of the task', (t) => {
+  const { w, dir } = estimateWorld(t, [
+    { kind: 'tag', time: minutesAgo(40), agent: 'a1', task: 'T1', round: 1 },
+    { kind: 'task', time: minutesAgo(35), task: 'T1', type: 'tool', estimate: wallEstimate(60) },
+  ]);
+  const r = runIn(w.input(), w.root);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(rawLines(r), [recorded('T1', '001 - Alpha') + estimateLine('T1: estimate 60 min wall, actual 40 min wall, error -33%')]);
+  assert.deepEqual(closes(dir).map((x) => x.task), ['T1']);
+});
+
+test('CC.p a task without a task row says there is no estimate', (t) => {
+  const { w } = estimateWorld(t, [{ kind: 'tag', time: minutesAgo(40), agent: 'a1', task: 'T1', round: 1 }]);
+  const r = runIn(w.input(), w.root);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(rawLines(r), [recorded('T1', '001 - Alpha') + estimateLine('T1: no estimate, actual 40 min wall')]);
+});
+
+test('CC.q rows of the task all in the future: the close line stays as it was and the close is recorded', (t) => {
+  const { w, dir } = estimateWorld(t, [{ kind: 'task', time: minutesAgo(-60), task: 'T1', type: 'tool', estimate: wallEstimate(60) }]);
+  const r = runIn(w.input(), w.root);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(rawLines(r), [recorded('T1', '001 - Alpha')]);
+  assert.deepEqual(closes(dir).map((x) => x.task), ['T1']);
+});
+
+test('CC.r a comparison that throws leaves the close line as it was, the close recorded and exit 0', (t) => {
+  const { w, dir } = estimateWorld(t, [
+    { kind: 'tag', time: minutesAgo(40), agent: 'a1', task: 'T1', round: 1 },
+    { kind: 'task', time: minutesAgo(35), task: 'T1', type: 'tool', estimate: wallEstimate(60) },
+  ]);
+  // Makes Date.parse throw for the one caller that computes the wall time; the ledger reads are untouched.
+  const preload = path.join(w.base, 'break-comparison.mjs');
+  fs.writeFileSync(preload, [
+    'const parse = Date.parse;',
+    "Date.parse = (s) => { if (new Error().stack.includes('actualWallMs')) throw new Error('injected'); return parse(s); };",
+  ].join('\n'));
+  const r = spawnSync(process.execPath, ['--import', pathToFileURL(preload).href, script], { input: JSON.stringify(w.input()), encoding: 'utf8', env: { ...process.env, ...isolated, KAIZEN_ITEMS_ROOT: w.root } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(rawLines(r), [recorded('T1', '001 - Alpha')]);
+  assert.deepEqual(closes(dir).map((x) => x.task), ['T1']);
 });
 
 // Stray task rows: rows of a task board that sit outside its main table.

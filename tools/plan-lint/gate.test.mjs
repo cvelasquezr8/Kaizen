@@ -49,12 +49,12 @@ const GOOD = [
   '',
   '| Task | State | Validator | Expected | Detail | Updated |',
   '| --- | --- | --- | --- | --- | --- |',
-  '| T1 Alpha | pending | `node --test a.test.mjs` | `# fail 0` | S1; worker; depends on none; risk high | 2026-12-15 |',
+  '| T1 Alpha | pending | `node --test a.test.mjs` | `# fail 0` | S1; worker; depends on none; est 30 min; risk high | 2026-12-15 |',
   '',
   '## Final review',
-  '| Task | State | Validator | Expected | Updated |',
-  '| --- | --- | --- | --- | --- |',
-  '| A1 Audit | pending | `node check.mjs` | `AUDIT OK` | 2026-12-15 |',
+  '| Task | State | Validator | Expected | Detail | Updated |',
+  '| --- | --- | --- | --- | --- | --- |',
+  '| A1 Audit | pending | `node check.mjs` | `AUDIT OK` | est 20 min | 2026-12-15 |',
   '',
   '## Risks',
   '- R1 Misclassification: a good plan is flagged. Answer: one case per rule.',
@@ -133,7 +133,7 @@ test('inexact-expected: vague or concrete-less text fails; a count, a string or 
 
 test('Expected after "Expected:" in a row with no Expected column is read; a row with the Detail form passes', () => {
   const head = '| Task | State | Validator | Detail |\n| --- | --- | --- | --- |\n';
-  const row = (e) => `| T1 Alpha | pending | \`node a.mjs\` | S1; depends on none; risk high; Expected: ${e} |`;
+  const row = (e) => `| T1 Alpha | pending | \`node a.mjs\` | S1; depends on none; est 30 min; risk high; Expected: ${e} |`;
   const mk = (e) => mut(/\| Task \| State[\s\S]*?\| 2026-12-15 \|\n/.exec(GOOD)[0], `${head}${row(e)}\n`);
   assert.deepEqual(found(mk('tests pass')), [['inexact-expected', at(mk('tests pass'), '| T1 Alpha')]]);
   assert.deepEqual(found(mk('12 passed')), []);
@@ -254,7 +254,7 @@ test('task shape: two outcomes in a name, and a row with no depends on', () => {
     const t = mut('T1 Alpha', name);
     assert.deepEqual(found(t), [['two-outcomes', at(t, '| T1 ')]], name);
   }
-  const t = mut('S1; worker; depends on none; risk high', 'S1; worker; risk high');
+  const t = mut('S1; worker; depends on none; est 30 min; risk high', 'S1; worker; est 30 min; risk high');
   assert.deepEqual(found(t), [['no-depends', at(t, '| T1 Alpha')]]);
 });
 
@@ -314,9 +314,8 @@ const PROVED = mut(
   'risk high | 2026-12-15 |',
   'risk high; Fail proof: proofs/T1.txt | 2026-12-15 |',
   mut(
-    '| A1 Audit | pending | `node check.mjs` | `AUDIT OK` | 2026-12-15 |',
-    '| A1 Audit | pending | `node check.mjs` | `AUDIT OK` | Fail proof: `proofs/A1.txt` | 2026-12-15 |',
-    mut('| Task | State | Validator | Expected | Updated |\n| --- | --- | --- | --- | --- |\n| A1', '| Task | State | Validator | Expected | Detail | Updated |\n| --- | --- | --- | --- | --- | --- |\n| A1'),
+    '| `AUDIT OK` | est 20 min | 2026-12-15 |',
+    '| `AUDIT OK` | est 20 min; Fail proof: `proofs/A1.txt` | 2026-12-15 |',
   ),
 );
 const COMMANDS = { 'T1.txt': 'node --test a.test.mjs', 'A1.txt': 'node check.mjs' };
@@ -481,7 +480,7 @@ test('masked-exit and keyword-check ignore text inside quoted strings', () => {
 
 test('the Expected: fallback reads only its own cell', () => {
   const head = '| Task | State | Validator | Detail | Updated |\n| --- | --- | --- | --- | --- |\n';
-  const mk = (e) => mut(/\| Task \| State[\s\S]*?\| 2026-12-15 \|\n/.exec(GOOD)[0], `${head}| T1 Alpha | pending | \`node a.mjs\` | S1; depends on none; risk high; Expected: ${e} | 2026-12-15 |\n`);
+  const mk = (e) => mut(/\| Task \| State[\s\S]*?\| 2026-12-15 \|\n/.exec(GOOD)[0], `${head}| T1 Alpha | pending | \`node a.mjs\` | S1; depends on none; est 30 min; risk high; Expected: ${e} | 2026-12-15 |\n`);
   assert.deepEqual(found(mk('tests pass')), [['inexact-expected', at(mk('tests pass'), '| T1 Alpha')]]);
   assert.deepEqual(found(mk('12 passed')), []);
   assert.deepEqual(found(mk('some \\| 12')), [['inexact-expected', at(mk('some \\| 12'), '| T1 Alpha')]]);
@@ -609,4 +608,43 @@ test('proof: --prove records a command ended by a signal and exits 1', { skip: p
   const r = prove(['--prove', out, '--mutant', 'm', '--', 'kill -TERM $$']);
   assert.equal(r.status, 1, r.stdout + r.stderr);
   assert.equal(fs.readFileSync(out, 'utf8').trimEnd().split(/\r?\n/).at(-1), 'proof: exit signal SIGTERM');
+});
+
+test('task-no-estimate: a live task or final-review row needs the exact est <n> min token', () => {
+  const row = (text) => at(text, '| T1 Alpha');
+  for (const bad of ['est 0 min', 'estimate 45 minutes', 'est 30min', 'est: 30 min', 'est 30 minutes', 'forest 30 min']) {
+    const t = mut('est 30 min', bad);
+    assert.deepEqual(found(t), [['task-no-estimate', row(t)]], bad);
+    assert.equal(run(t)[0].message, 'T1 Alpha has no est <n> min');
+  }
+  const none = mut('; est 30 min', '');
+  assert.deepEqual(found(none), [['task-no-estimate', row(none)]]);
+  const finalRow = mut('| est 20 min |', '|  |');
+  assert.deepEqual(found(finalRow), [['task-no-estimate', at(finalRow, '| A1 Audit')]]);
+  assert.equal(run(finalRow)[0].message, 'A1 Audit has no est <n> min');
+  assert.deepEqual(found(mut('est 30 min', 'est 5 min; also est 45 min')), []);
+});
+
+test('task-no-estimate: dropped rows and fenced example rows carry no finding', () => {
+  const dropped = mut('| T1 Alpha | pending |', '| T1 Alpha | dropped |').replace('; est 30 min', '');
+  assert.deepEqual(found(dropped).filter((f) => f[0] === 'task-no-estimate'), []);
+  const fenced = mut('## Risks', '```\n| T9 Example | pending | `node x.mjs` | `OK 1` | depends on none |\n```\n\n## Risks');
+  assert.deepEqual(found(fenced), []);
+  const droppedFinal = mut('| A1 Audit | pending |', '| A1 Audit | dropped |').replace('| est 20 min |', '|  |');
+  assert.deepEqual(found(droppedFinal).filter((f) => f[0] === 'task-no-estimate'), []);
+});
+
+test('task-no-estimate: the exported estimateRows lists live rows with their minutes', () => {
+  assert.deepEqual(gate.estimateRows(GOOD).map((r) => [r.name, r.minutes]), [['T1 Alpha', 30], ['A1 Audit', 20]]);
+  assert.deepEqual(gate.estimateRows(mut('est 30 min', 'est 0 min')).map((r) => r.minutes), [null, 20]);
+});
+
+test('task-no-estimate: reported with --gate only, with the file and line', () => {
+  const noEst = mut('; est 30 min', '');
+  const f = place(noEst);
+  const gated = spawnSync(process.execPath, [script, f, '--gate'], { encoding: 'utf8' });
+  assert.match(gated.stdout, new RegExp(`plan\\.md:${at(noEst, '| T1 Alpha')}: task-no-estimate: T1 Alpha has no est <n> min`));
+  assert.notEqual(gated.status, 0);
+  const plain = spawnSync(process.execPath, [script, f], { encoding: 'utf8' });
+  assert.doesNotMatch(plain.stdout, /task-no-estimate/);
 });

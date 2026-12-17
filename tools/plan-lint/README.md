@@ -38,6 +38,7 @@ Opt-in rules a plan judge keeps deducting for, run before the judge sees the pla
 - `two-outcomes`: a task name has ` and `, ` plus `, ` + ` or ` & `.
 - `no-depends`: a task row has no `depends on`.
 - `no-shell`: no line starting `Shell:` before `## Log` (line 1).
+- `task-no-estimate`: a live row of `## Tasks` or `## Final review` has no `est <n> min` (n >= 1, in any cell), e.g. `est 30 min`; `est 0 min` and `estimate 45 minutes` do not count. `metrics estimate <plan> --record` sums these tokens.
 
 ## Fail proofs (--proofs, --prove)
 A judge scores a validator 0 when it can false-succeed. The answer is proof: run each validator once against a broken state (its mutant), see it fail, and save that run. The rule checks the saved file.

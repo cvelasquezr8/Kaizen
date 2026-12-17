@@ -14,13 +14,14 @@ Shell: Git Bash
 ## Tasks
 | Task | State | Validator | Expected | Detail | Updated |
 | --- | --- | --- | --- | --- | --- |
-| T1 Export header | pending | `npm test -- export.spec` | `12 passed, 0 failed` | S1; worker; depends on none; risk high: public file format; Fail proof: proofs/T1.txt | 2026-12-15 |
+| T1 Export header | pending | `npm test -- export.spec` | `12 passed, 0 failed` | S1; worker; depends on none; risk high: public file format; est 30 min; Fail proof: proofs/T1.txt | 2026-12-15 |
 
 ## Final review
 | Task | State | Validator | Expected | Detail | Updated |
 | --- | --- | --- | --- | --- | --- |
-| A1 Final tests | pending | `npm test` | `0 failed` | Fail proof: proofs/final-tests.txt | 2026-12-15 |
+| A1 Final tests | pending | `npm test` | `0 failed` | est 15 min; Fail proof: proofs/final-tests.txt | 2026-12-15 |
 
+Every live task and final review row carries `est <n> min` (planned wall minutes); `node tools/metrics/metrics.mjs estimate <plan> --record <item-dir> --task <id> --type <type>` stores their sum at approval.
 Optional fail proof per row: `node tools/plan-lint/plan-lint.mjs --prove proofs/T1.txt --mutant "<what is broken>" -- <validator>`; `--gate --proofs` checks it.
 
 ## Risks

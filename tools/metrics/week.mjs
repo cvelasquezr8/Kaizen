@@ -7,7 +7,8 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { loadConfig, tokensOf, costOf } from './session.mjs';
 import { itemDirs } from './history.mjs';
-import { readLedger } from './ledger.mjs';
+import { readLedger, actualWallMs } from './ledger.mjs';
+import { errorPct, percentile } from './estimate.mjs';
 import { stripBlocks, markerIds } from '../../hooks/item-context/marker.mjs';
 
 const DAY_MS = 86400000;
@@ -293,6 +294,21 @@ function quality(ledgers, from, to) {
   return q;
 }
 
+// Tasks closed in [from, to): the task row's wall estimate against the actual wall time (actualWallMs). A backfilled close
+// says nothing about the week and is left out; a backfilled task row is shown, flagged, and never calibrates a type.
+function estimates(ledgers, from, to) {
+  const tasks = ledgers.flatMap((l) => l.rows.filter((c) => c.kind === 'close' && !c.backfilled && Date.parse(c.time) >= from && Date.parse(c.time) < to).map((c) => {
+    const row = l.rows.find((r) => r.kind === 'task' && r.task === c.task);
+    const estimateWallMs = row?.estimate?.wallMs ?? null;
+    const actual = actualWallMs(l.rows, c);
+    return { item: l.item, task: c.task, type: row?.type ?? null, backfilled: !!row?.backfilled, estimateWallMs, actualWallMs: actual, errorPct: estimateWallMs === null || actual === null ? null : errorPct(estimateWallMs, actual) };
+  }));
+  const errors = new Map();
+  for (const t of tasks.filter((x) => x.errorPct !== null && !x.backfilled)) errors.set(t.type, [...(errors.get(t.type) ?? []), Math.abs(t.errorPct)]);
+  const byType = [...errors].sort(([a], [b]) => a.localeCompare(b, 'en', { numeric: true })).map(([type, errs]) => ({ type, medianAbsErrorPct: percentile(errs, 0.5), tasks: errs.length }));
+  return { tasks, byType };
+}
+
 const divide = (n, d) => (n === null || !d ? null : n / d);
 // Of one scope: its token group (with cost), owner counts, Codex tokens and quality.
 function normalize(g, owner, codex, q) {
@@ -377,6 +393,7 @@ function summarize(d, from, to) {
     owner,
     codex,
     quality: q,
+    estimates: estimates(d.ledgers, from, to),
     normalized: normalize(totals, owner, codex.totals, q),
     byRole: rollup(rs, (r) => r.role),
     byModel: rollup(rs, (r) => r.model),
@@ -437,6 +454,7 @@ const decimals = orNa((n) => n.toFixed(2));
 const percent = orNa((n) => `${(n * 100).toFixed(1)}%`);
 const NORMALIZED = { costPerClosedTask: money, tokensPerClosedTask: whole, costPerConfirmedFinding: money, confirmedPerClosedTask: decimals, ownerMessagesPerClosedTask: decimals, codexTokensPerClosedTask: whole };
 const words = (key) => key.replace(/[A-Z]/g, (c) => ` ${c.toLowerCase()}`);
+const minutes = (ms) => `${Math.round(ms / 60000)} min`;
 const duration = orNa((ms) => `${Math.floor(ms / 3600000)}h ${Math.floor((ms % 3600000) / 60000)}m`);
 const tokenText = (t) => `total ${t.total} (input ${t.input}, output ${t.output}, cache read ${t.cache_read}, cache write 5m ${t.cache_write_5m}, cache write 1h ${t.cache_write_1h})`;
 const cell = (v) => String(v).replace(/\r?\n/g, ' ').replace(/\|/g, '\\|');
@@ -517,6 +535,12 @@ export function renderWeek(j) {
     ['Codex', [bullets([['total tokens', j.codex.totals.total], ['cost', 'n/a (tokens only)']]), codexTable('Home', j.codex.byHome), codexTable('Item', j.codex.byItem), codexTable('Model', j.codex.byModel)].join('\n\n')],
     ['Quality', bullets([['closed tasks', q.closedTasks], ['backfilled closes (not counted)', q.backfilledCloses], ['audit reported', q.reported], ['audit unique', q.unique], ['audit confirmed', q.confirmed], ['audit refuted', q.refuted], ['audit unproven', q.unproven],
       ['corrections', q.corrections], ['escaped', q.escaped], ['tdd red', q.tddRed], ['first pass yield', percent(q.firstPassYield)], ['ledger problems', q.ledgerProblems]])],
+    ['Estimate vs actual', j.estimates.tasks.length === 0 ? 'No closed tasks.' : [
+      table(['Item', 'Task', 'Type', 'Estimate wall', 'Actual wall', 'Error'], j.estimates.tasks.map((t) => [t.item, t.task, t.type ?? 'n/a',
+        t.estimateWallMs === null ? 'no estimate' : `${minutes(t.estimateWallMs)}${t.backfilled ? ' (backfilled)' : ''}`,
+        t.actualWallMs === null ? 'n/a' : minutes(t.actualWallMs), t.errorPct === null ? 'n/a' : `${t.errorPct}%`])),
+      j.estimates.byType.length ? table(['Type', 'Median absolute error', 'Tasks'], j.estimates.byType.map((x) => [x.type, `${x.medianAbsErrorPct}%`, x.tasks])) : 'No calibration data.',
+    ].join('\n\n')],
     ['Normalized', bullets(Object.entries(NORMALIZED).map(([k, f]) => [words(k), f(j.normalized[k])]))],
     ['Owner interactions', bullets([['owner messages', j.owner.ownerMessages], ['interrupts', j.owner.interrupts], ['questions asked', j.owner.questionsAsked], ['avoidable', 'unknown (not marked)'], ['supervision time', 'unknown']])],
     ...(j.periods ? [['Before / after split', splitTable(j.periods)]] : []),

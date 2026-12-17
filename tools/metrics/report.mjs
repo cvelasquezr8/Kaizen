@@ -3,7 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { readSession, loadConfig, untaggedLines } from './session.mjs';
-import { readLedger } from './ledger.mjs';
+import { readLedger, actualWallMs } from './ledger.mjs';
 import { taskScores, firstPassYield } from './score.mjs';
 import { home as defaultJudgeHome } from '../judge/judge.mjs';
 import { errorPct, calibrationRows, percentile, dur } from './estimate.mjs';
@@ -131,7 +131,12 @@ export async function buildReport(itemDir, { close = false, judgeItem, claudeHom
     const actual = known.length ? known.reduce((a, b) => a + b, 0) : null;
     const estimate = r.estimate?.activeMs ?? null;
     const error = estimate === null || actual === null ? null : errorPct(estimate, actual);
-    return { task: r.task, type: r.type, estimate, actual, error };
+    // Wall time reads the ledger alone, so it needs no transcript.
+    const close = rows.find((x) => x.kind === 'close' && x.task === r.task);
+    const wallEstimate = r.estimate?.wallMs ?? null;
+    const wallActual = close ? actualWallMs(rows, close) : null;
+    const wallError = wallEstimate === null || wallActual === null ? null : errorPct(wallEstimate, wallActual);
+    return { task: r.task, type: r.type, estimate, actual, error, wallEstimate, wallActual, wallError };
   });
   const errorsByType = new Map();
   for (const e of estimateRows.filter((x) => x.error !== null && !backfilledTasks.has(x.task))) errorsByType.set(e.type, [...(errorsByType.get(e.type) ?? []), Math.abs(e.error)]);
@@ -170,9 +175,11 @@ export async function buildReport(itemDir, { close = false, judgeItem, claudeHom
     '',
     '## Estimate vs actual',
     ...(estimateRows.length === 0 ? ['No task rows.'] : [
-      table(['Task', 'Type', 'Estimate active', 'Actual active', 'Error'],
+      table(['Task', 'Type', 'Estimate active', 'Actual active', 'Error', 'Estimate wall', 'Actual wall', 'Wall error'],
         estimateRows.map((e) => [e.task, e.type, e.estimate === null ? 'no estimate' : dur(e.estimate), e.actual === null ? 'n/a' : dur(e.actual),
-          e.estimate === null ? 'no estimate' : e.error === null ? 'n/a' : `${e.error}%`])),
+          e.estimate === null ? 'no estimate' : e.error === null ? 'n/a' : `${e.error}%`,
+          e.wallEstimate === null ? 'no estimate' : dur(e.wallEstimate), e.wallActual === null ? 'n/a' : dur(e.wallActual),
+          e.wallEstimate === null ? 'no estimate' : e.wallError === null ? 'n/a' : `${e.wallError}%`])),
       '',
       ...(calibration.length ? [table(['Type', 'Median absolute error', 'Tasks'], calibration)] : ['No calibration data.']),
     ]),

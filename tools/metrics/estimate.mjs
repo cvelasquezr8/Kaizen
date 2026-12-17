@@ -1,7 +1,8 @@
 // Estimate a plan from history: median and p80 per task type. Usage: node metrics.mjs estimate <plan.md|tasks.json>.
 import fs from 'node:fs';
 import { readHistory } from './history.mjs';
-import { TYPES } from './ledger.mjs';
+import { TYPES, errorPct, record } from './ledger.mjs';
+import { estimateRows } from '../plan-lint/gate.mjs';
 
 const MIN_SAMPLE = 5;
 const FIELDS = ['activeMs', 'wallMs', 'tokens', 'costUsd'];
@@ -94,4 +95,16 @@ export function formatEstimate({ tasks, total }, { header = false } = {}) {
 // Calibration compares estimates with real closes only: a backfilled close has no estimate to test.
 export const calibrationRows = (rows) => rows.filter((r) => !r.backfilled);
 
-export const errorPct = (estimate, actual) => (estimate ? Math.round(((actual - estimate) / estimate) * 100) : null);
+export { errorPct };
+
+// Sums the `est <n> min` minutes of the live plan rows into the task row of the item ledger. Any refusal leaves the ledger alone.
+export function recordPlanEstimate(file, itemDir, task, type) {
+  const refuse = (m) => Object.assign(new Error(m), { code: 'REFUSED' });
+  const rows = estimateRows(fs.readFileSync(file, 'utf8'));
+  const bad = rows.filter((r) => r.minutes === null);
+  if (bad.length) throw refuse(`${bad.map((r) => `${r.name} (line ${r.line})`).join(', ')}: no est <n> min`);
+  if (!rows.length) throw refuse('no live Tasks or Final review rows in the plan');
+  const sum = rows.reduce((a, r) => a + r.minutes, 0);
+  record(itemDir, 'task', { task, type, estimate: { activeMs: null, wallMs: sum * 60000, tokens: null, costUsd: null } });
+  return `recorded task ${task}: ${type}, estimate ${sum} min wall (${rows.length} rows)`;
+}

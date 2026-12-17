@@ -97,6 +97,20 @@ function validators(s, live, add) {
   }
 }
 
+// ---- estimates ----------------------------------------------------------------------------------------------------
+
+const EST = /\best ([1-9]\d*) min\b/;
+
+// Live task rows and final-review rows with the minutes of their `est <n> min` token (null when it is missing or n is 0).
+function estimates(s, live) {
+  return gateRows(s, live).map((r) => ({ line: r.line, name: r.name, minutes: Number(EST.exec(s.lines[r.line - 1])?.[1]) || null }));
+}
+
+export function estimateRows(text) {
+  const s = scan(text);
+  return estimates(s, planOf(s).rows.filter((r) => !r.dropped));
+}
+
 // ---- evidence -----------------------------------------------------------------------------------------------------
 
 // Items of the Evidence section: list items with their continuation lines, and table body rows; the lead is the text before them.
@@ -242,6 +256,7 @@ export function gateText(text, { file = '', repos = [] } = {}) {
   const live = planOf(s).rows.filter((r) => !r.dropped);
   specs(s, add);
   validators(s, live, add);
+  for (const r of estimates(s, live)) if (r.minutes === null) add(r.line, 'task-no-estimate', `${r.name} has no est <n> min`);
   evidence(s, add, file, repos);
   risks(s, live, add);
   shape(s, live, add);
