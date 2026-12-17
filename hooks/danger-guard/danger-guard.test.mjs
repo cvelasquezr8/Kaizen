@@ -918,6 +918,14 @@ for (const [name, command, opts] of [
   ['a subshell inside a backgrounded { } group', '{ (rm -rf <SYS>/l/x); } & ln -s <R>/data <SYS>/l'],
   ['a sequential subshell delete (fail closed)', '(rm -rf <SYS>/x); ln -s <R>/data <SYS>/l'],
   ['a delete after a command substitution (fail closed)', 'echo $(ls) && rm -rf <SYS>/x'],
+  ['a delete in a backgrounded if block', 'if true; then sleep 1; rm -rf <SYS>/l/x; fi & ln -s <R>/data <SYS>/l'],
+  ['an if block on the left of a pipe', 'if true; then rm -rf <SYS>/l/x; fi | ln -s <R>/data <SYS>/l'],
+  ['a backgrounded if block after a listing', 'ls && if true; then sleep 1; rm -rf <SYS>/l/x; fi & ln -s <R>/data <SYS>/l'],
+  ['a backgrounded if block inside bash -c', "bash -c 'if true; then sleep 1; rm -rf <SYS>/l/x; fi & ln -s <R>/data <SYS>/l'"],
+  ['a backgrounded case block', 'case a in a) sleep 1; rm -rf <SYS>/l/x;; esac & ln -s <R>/data <SYS>/l'],
+  ['a backgrounded select loop', 'select a in b; do rm -rf <SYS>/l/x; done & ln -s <R>/data <SYS>/l'],
+  ['an arithmetic test before a backgrounded delete', '(( 1 )) && rm -rf <SYS>/l/x & ln -s <R>/data <SYS>/l'],
+  ['a sequential if block delete (fail closed)', 'if true; then rm -rf <SYS>/x; fi; ln -s <R>/data <SYS>/l'],
 ]) {
   test(`[audit-fix] temp delete still blocked: ${name}`, async () => stops(command, 'recursive-delete', opts));
 }
