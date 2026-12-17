@@ -74,7 +74,7 @@
         "linux": { "channel": "github-release", "repo": "rtk-ai/rtk", "tag": "v1.1.0", "asset": "rtk-x86_64-unknown-linux-musl.tar.gz", "checksums": "checksums.txt", "bin": "rtk", "arch": "x64" }
       },
       "doctor": { "bin": "rtk" },
-      "manual": ["add the rtk PreToolUse hook for Claude Code as the rtk documentation describes (run rtk hook claude for its entry)"]
+      "manual": ["add a PreToolUse hook on Bash whose command is rtk hook claude to settings.json, as the rtk documentation describes"]
     },
     {
       "name": "gh",
