@@ -480,7 +480,7 @@ async function practice({ ledgers, fromMs, toMs, estimates: est, root, claudeHom
   let tools;
   try {
     const r = await live({ home: path.dirname(claudeHome), kaizen: kaizenRoot, items: root, since: fromMs, now: toMs });
-    tools = { counts: r.counts, lines: r.lines.filter((x) => !/^OK /.test(x)), error: null };
+    tools = { counts: r.counts, idle: r.idle ?? [], lines: r.lines.filter((x) => !/^OK /.test(x)), error: null };
   } catch (e) { tools = { counts: null, lines: [], error: oneLine(e.message) }; }
   const withEstimate = est.tasks.filter((t) => t.estimateWallMs !== null).length;
   const markers = markerCounts(kaizenRoot);
@@ -643,7 +643,7 @@ function practiceSection(p) {
     p.unknownItems.length ? bullets(p.unknownItems.map((u) => [u.item, `unknown (${u.message})`])) : 'none',
     '### Tools alive (read at run time)',
     counts === null ? bullets([['liveness', `unknown (${tools.error})`]]) : [
-      bullets([['live', `${counts.live} of ${counts.total}`], ['dormant', counts.dormant], ['broken', counts.broken], ['unknown', counts.unknown], ['excepted', counts.excepted]]),
+      bullets([['live', `${counts.live} of ${counts.total}`], ['dormant', counts.dormant], ['broken', counts.broken], ['unknown', counts.unknown], ['excepted', counts.excepted], ['idle', counts.idle > 0 ? `${counts.idle} (${(tools.idle ?? []).join(', ')})` : 0]]),
       tools.lines.length ? tools.lines.map((l) => `- ${l}`).join('\n') : '- not live: none',
     ].join('\n'),
     '### Audits and findings',

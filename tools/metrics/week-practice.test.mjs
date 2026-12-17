@@ -296,6 +296,19 @@ test('tools: a liveness that throws gives null counts, the message and a null no
   assert.match(sectionOf(renderOf(r)), /liveness: unknown \(scan failed\)/);
 });
 
+test('IDLE: the idle count and names show on their own bullet in the Tools alive section', async (t) => {
+  const idle = { ...LIVE_OK, counts: { ...LIVE_OK.counts, idle: 2 }, idle: ['skill:a', 'skill:b'] };
+  const r = await build(world(t, writeClean), { liveness: async () => idle });
+  assert.deepEqual(practiceOf(r).tools.idle, ['skill:a', 'skill:b']);
+  assert.ok(sectionOf(renderOf(r)).split('\n').includes('- idle: 2 (skill:a, skill:b)'));
+});
+
+test('IDLE: a liveness result without idle data renders idle 0 and no names', async (t) => {
+  const r = await build(world(t, writeClean), { liveness: async () => LIVE_OK });
+  assert.deepEqual(practiceOf(r).tools.idle, []);
+  assert.ok(sectionOf(renderOf(r)).split('\n').includes('- idle: 0'));
+});
+
 test('audits: how many window closes have an audit, a codex, a verifier audit, a finding and a correction row', async (t) => {
   const P = practiceOf(await build(world(t)));
   assert.deepEqual(P.audits, { closes: 10, withAudit: 8, withCodex: 6, withVerifier: 2, withFinding: 3, withCorrection: 1, verdicts: { confirmed: 1, refuted: 1, unproven: 1, unverified: 1 } });
