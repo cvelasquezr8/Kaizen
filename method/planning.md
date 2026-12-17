@@ -33,7 +33,7 @@ Workers read down to `## Log` and report which S# they covered. Auditors read th
 
 ## Plan judge rubric
 The plan judge is Codex through the `codex-audit` tool, read-only (invocation: `method/judges.md`); on quota the second account, otherwise a model that did not write the plan. Input: the feature document, the gap register, the business brief. Output: the hard-gate results, then a score per row with one line of reason. Approve at 90/100 or more (not yet practiced). At most 2 rescore rounds after fixes; then the owner decides.
-Optional pre-check (no measured score gain): `node tools/plan-lint/plan-lint.mjs --gate --proofs <plan>` (`templates/plan.md`). Save the judge report (codex-audit `-o`); its total is `node tools/plan-lint/plan-lint.mjs --score <report>`.
+Optional pre-check (probe: no score gain): `node tools/plan-lint/plan-lint.mjs --gate --proofs <plan>` (`templates/plan.md`). Save the judge report (codex-audit `-o`); its total is `node tools/plan-lint/plan-lint.mjs --score <report>`.
 Hard gates, checked before scoring. Any failure blocks approval, whatever the score:
 - (a) Every task has one runnable validator command and an `Expected:` line.
 - (b) Every spec Sn is covered by a task whose validator asserts the spec's rule, and every task links a spec.
