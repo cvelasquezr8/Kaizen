@@ -600,8 +600,8 @@ test('request: a pattern that is not a valid regex makes the component UNKNOWN',
 test('request: each shipped pattern matches its own phrases, any case, and not the other components', () => {
   const map = JSON.parse(fs.readFileSync(path.join(HERE, 'liveness-triggers.json'), 'utf8'));
   const phrases = {
-    'skill:backend-check': ['Backend Review please', 'hazme la revisi\u00f3n del backend', 'revision de backend'],
-    'skill:frontend-check': ['a Frontend Review', 'revisi\u00f3n del frontend', 'review my UI'],
+    'skill:backend-check': ['Backend Review please', 'run a backend check', 'hazme la revisi\u00f3n del backend', 'revision de backend'],
+    'skill:frontend-check': ['a Frontend Review', 'run a frontend check', 'revisi\u00f3n del frontend', 'review my UI'],
     'skill:chained-pr': ['use chained PRs', 'a stacked PR', 'PRs encadenados', 'pr encadenado'],
     'skill:go-testing': ['go test ./...', 'a Golang service'],
     'skill:judgment-day': ['judgment day', 'a dual review'],
@@ -641,4 +641,16 @@ test('IDLE: idle components never count as live, are listed in order, and an exc
   assert.equal(r.counts.idle, 2);
   assert.match(r.summary, /^liveness: 0\/2 live, 0 dormant, 0 broken, 0 unknown, 2 idle \(skill:go-testing, skill:other\) \(\d+ ms\)/);
   assert.equal(state(r, 'skill:other'), 'IDLE');
+});
+
+test('request: a compaction summary that quotes a covered request leaves the component LIVE', async () => {
+  const summary = { ...ask(S, hours(1), 'q2', 'This session is being continued from a previous conversation. The user asked: please run go test'), isCompactSummary: true };
+  const r = await run(goWorld({ transcripts: { [S]: [ask(S, hours(3), 'q1'), ...skillCall('k1', hours(2)), summary] } }));
+  assert.match(lineOf(r, 'skill:go-testing'), /^OK liveness-skill:go-testing: live/);
+});
+
+test('request: a request in a later text block, after a <system-reminder> block, is DORMANT without a run', async () => {
+  const blocks = [{ type: 'text', text: '<system-reminder>context</system-reminder>' }, { type: 'text', text: 'please run go test' }];
+  const r = await run(goWorld({ transcripts: { [S]: [{ ...ask(S, hours(3), 'q1'), message: { role: 'user', content: blocks } }] } }));
+  assert.match(lineOf(r, 'skill:go-testing'), /^DORMANT liveness-skill:go-testing: request q1 /);
 });

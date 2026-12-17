@@ -13,7 +13,8 @@
 //   request       { session, time, type, name, id }: a prompt that names an on-request component. name is the component id
 //                 from the `requests` option ({ [componentId]: regex source, case-insensitive }); id is the prompt uuid.
 //                 Prompts whose trimmed text starts with < (cross-session messages, task notifications, command wrappers)
-//                 are not the owner asking and never match; neither does any prompt of a subagent transcript (it is the
+//                 are not the owner asking and never match (each text block of a prompt is judged alone); neither does a
+//                 compaction summary (it quotes earlier prompts), nor does any prompt of a subagent transcript (it is the
 //                 orchestrator's brief).
 // Only tool names, ids, subagent types, skill names, component ids and Kaizen script paths are emitted, never command or prompt text.
 // A run starts a shell segment (not quotes, `node -e` text, printf text or heredoc bodies); test runs (--test,
@@ -152,8 +153,10 @@ export async function scan({ projectsDir = path.join(os.homedir(), '.claude', 'p
         if (cm) ev('skill', cm[1].split(':').pop(), o.uuid, 'executed');
         if (typeof content === 'string' || (Array.isArray(content) && content.some((c) => c.type === 'text'))) {
           ev('prompt', null, o.uuid);
-          const ask = txt.trim();
-          if (!isSub && !ask.startsWith('<')) for (const [name, re] of asks) if (re.test(ask)) events.push({ session, time, type: 'request', name, id: o.uuid });
+          // Each text block is judged alone: the owner's words can follow a <system-reminder> block. A compaction summary
+          // quotes every earlier prompt, so it is never a request.
+          const blocks = (typeof content === 'string' ? [content] : content.filter((c) => c.type === 'text').map((c) => c.text || '')).map((b) => b.trim()).filter((b) => !b.startsWith('<'));
+          if (!isSub && !o.isCompactSummary) for (const [name, re] of asks) if (blocks.some((b) => re.test(b))) events.push({ session, time, type: 'request', name, id: o.uuid });
         }
       }
       if (!Array.isArray(content)) continue;

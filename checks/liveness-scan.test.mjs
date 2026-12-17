@@ -231,3 +231,15 @@ test('request: a prompt that starts with < emits none, nor does a non-matching p
   assert.deepEqual(ofType(await runReq(lines), 'request'), []);
   assert.deepEqual(ofType(await scan({ projectsDir: fixture([ask('p5', 'backend review', 1)]), since: SINCE }), 'request'), []);
 });
+
+test('request: a compaction summary that quotes an earlier request emits no request event', async () => {
+  const summary = 'This session is being continued from a previous conversation. The user asked: please do a Backend Review';
+  const r = await runReq([ask('p1', 'please do a Backend Review', 1), ask('p2', summary, 2, { isCompactSummary: true })]);
+  assert.deepEqual(ofType(r, 'request').map((e) => e.id), ['p1']);
+});
+
+test('request: each text block is judged alone, so a request after a <system-reminder> block counts', async () => {
+  const blocks = [{ type: 'text', text: '<system-reminder>go test</system-reminder>' }, { type: 'text', text: 'please do a Backend Review' }];
+  const r = await runReq([ask('p1', blocks, 1), ask('p2', [{ type: 'text', text: '<task-notification>backend review</task-notification>' }], 2)]);
+  assert.deepEqual(ofType(r, 'request').map((e) => [e.id, e.name]), [['p1', 'skill:backend-check']]);
+});
