@@ -8,7 +8,7 @@ Core rule: see CORE.md, Never and Safety. This file adds only what CORE.md does 
 
 ## Branches and commits
 - Work on a feature branch; on the default branch, branch first. Never commit on the default branch.
-- Once the owner approves a Change or Item plan, the orchestrator makes local work-unit commits on the feature branch after both auditors pass. Push only on the owner's order. Without an approved plan, commit only when the owner asks.
+- Once the owner approves a Change or Item plan, the orchestrator makes local work-unit commits on the feature branch, then the auditors of the risk tier judge each commit (`method/judges.md`); corrections are new commits. Push only on the owner's order. Without an approved plan, commit only when the owner asks.
 - Work unit: about 400 changed lines (additions plus deletions, generated files excluded), with its tests and docs. A unit that touches data, security, a public contract, concurrency or delivery gets its own commit.
 - Commit by work unit, not by file type (not models, then services, then tests, unless each works alone). Each commit stands alone, so it can become a chained PR slice, and its diff and message say why it exists.
 - Never shrink a diff by deleting comments, blank lines, docs or tests, or by compressing code, to fit the budget: slice by work unit or report the overage. When a change approaches 400 lines, say so.

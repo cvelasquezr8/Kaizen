@@ -1,6 +1,6 @@
 ---
 name: executing-plans
-description: Use when executing an approved feature document task by task, whether the tasks run one at a time or in parallel. The orchestrator briefs a worker per task, two auditors and a finding verifier close it, and the orchestrator makes the local work-unit commit.
+description: Use when executing an approved feature document task by task, whether the tasks run one at a time or in parallel. The orchestrator briefs a worker per task and commits it; risk tier auditors and a finding verifier close it.
 license: MIT
 source: https://github.com/obra/superpowers
 ---
@@ -8,7 +8,7 @@ source: https://github.com/obra/superpowers
 # Executing Plans
 
 Method: `method/execution.md` (roles, brief, test-first), `method/judges.md` (closing a task), `method/safety.md` (git), `method/planning.md` (document and delivery).
-Execute the feature document one task at a time. The orchestrator plans, briefs, checks and commits. A worker writes all code and tests. Two independent auditors close every task.
+Execute the feature document one task at a time. The orchestrator plans, briefs, checks and commits. A worker writes all code and tests. Risk tier auditors close every task.
 
 The document is the plan and the ledger. Its `## Specs` are the authority, `## Tasks` is the progress record, `## Final review` holds the last checks, `## Log` holds decisions and evidence. There is no separate plan file.
 
@@ -29,7 +29,7 @@ Workers never decide. A question, a spec conflict or a plan defect goes back to 
 2. Work on a feature branch, never on the default branch (`method/safety.md`, Branches and commits). Delivery follows the strategy in the document header; default is one squash commit per repo on a delivery branch plus a history bundle.
 3. Resume from the document: `done` rows stay done. After compaction trust the table and `git log` over memory; never redo committed work.
 4. Order tasks that consume what another produces (interface, helper, shared state); log the ruling when a spec and a task disagree. Only tasks with disjoint edit surfaces and no shared interface run in parallel; tasks that need the same file run one after the other or in isolated worktrees. Worktree rule: `method/safety.md`, Worktrees.
-5. When the plan is approved, before any task: Record a `task` row with type and estimate at plan approval. On resume, rows already recorded stay.
+5. At plan approval, before any task, record one `task` row per task (recorded rows stay on resume): `metrics estimate <plan> --record <item> --task <id> --type <type> --row <Tn> --base <baseline sha> --risk <flag>`. Parallel tasks on one branch judge the whole range from their own recorded baseline; that can only raise their tier.
 
 ## The task loop
 
@@ -66,8 +66,8 @@ Workers never decide. A question, a spec conflict or a plan defect goes back to 
    Every agent description starts with `[Tn/rk]`. Launch independent units together in one turn. Give each background worker a watchdog; never poll (`method/runtime.md`).
 3. **Hidden judge**, only if the plan names one (`method/judges.md`): brief the test-writer from the specs before the worker starts; store the tests with `judge.mjs put`, run them with `node tools/judge/judge.mjs test <item> <task>` (add `--into <temp copy of the result>` when they import files next to them), and log the score with `judge.mjs score`.
 4. **Handle the report** with the table below. Read the diff, check it against the allowed surfaces and `git diff --stat` (revert formatting noise), re-run one reported command. Check each `KNOWN_FAIL` line against the baseline list (`parseReport(text, { knownFailures })` in `checks/worker-report.test.mjs`, with `knownFailures` = the listed commands); one not in the list, or a listed one whose failing tests differ from the baseline's, counts as a failing check. A trigger or signal in the diff raises the task to `risk high: <signal>`, with a Log line and its `## Risks` entry (`method/discovery.md`, Risk flag).
-5. **Audit** the working-tree diff. See "Closing a task".
-6. **Commit** after both auditors pass and every confirmed finding is fixed: a local work-unit commit on the feature branch, about 400 changed lines with its tests and docs. A unit that touches data, security, a public contract, concurrency or delivery gets its own commit. Conventional Commit message; no AI attribution; no internal ids. Never push; push and PR only on the owner's order.
+5. **Commit** the task: a local work-unit commit on the feature branch (`method/safety.md`, Branches and commits); Conventional Commit, no AI attribution, no internal ids. Never push; push and PR only on the owner's order.
+6. **Audit** the commit (see "Closing a task"); fixes are new commits.
 7. **Record.** Update the task row (state, validator result, commit in Detail) and add a `## Log` entry with the evidence. Update the document first, then the views (`table-tasks`), refresh the memory mirror, and show the table to the owner.
 
 ## Worker statuses
@@ -88,15 +88,15 @@ Worker statuses map as in `agents/worker.md` (Orchestrator mapping).
 
 ## Closing a task
 
-Done means (CORE.md): the validator ran and its output matched `Expected:` (see `verification-before-completion`), and both auditors reported (`method/judges.md`).
+Done means (CORE.md): the validator ran and its output matched `Expected:` (see `verification-before-completion`), and the risk tier auditors reported (`method/judges.md`).
 
-1. Run `validator` (independent, never the author) and Codex through the `codex-audit` tool, read-only, with the audit packet (`tools/audit-packet`, kept outside the worktree: quoted specs, project policy (`--policy <file>`, default `.kaizen/overrides.md`), validator output, changed files and diff, new files included, no secrets). Name in each brief: the owner's request, the packet path, the baseline commit. Add the risk panel when it applies (`requesting-code-review`, step 2). Without Codex quota, another model that did not write the work. If an auditor is unavailable the task stays `pending validation`: row `blocked`, owner told.
+1. Write the tier file (`method/judges.md`). Run `validator` (independent, never the author) and, at medium and high, Codex through the `codex-audit` tool, read-only, with the audit packet (`tools/audit-packet`, kept outside the worktree: quoted specs, project policy (`--policy <file>`, default `.kaizen/overrides.md`), validator output, changed files and diff, new files included, no secrets). Name in each brief: the owner's request, the packet path, the baseline commit. Add the risk panel when it applies (`requesting-code-review`, step 2). Without Codex quota, another model that did not write the work. If an auditor is unavailable the task stays `pending validation`: row `blocked`, owner told.
 2. Merge duplicate findings. Send every serious one (it would reopen or block the task) in one batch to `finding-verifier`, with their `where` snippets and the packet path, never the feature document.
 3. Only CONFIRMED reopens the task. REFUTED goes in the Log with its reason. UNPROVEN does not block and goes to the Log as a follow-up. A REFUTED or UNPROVEN finding that stopped a staged audit still sends that audit to its skipped quality lenses (step 4).
 4. One correction batch by the worker fixes every CONFIRMED finding (one brief, same surfaces, nothing else). One recheck limited to those findings (`review-validator` fits); an audit that stopped at a failed spec or policy rule also runs its skipped quality lenses there, or on the same packet when its stopping finding is REFUTED or UNPROVEN. Those lenses run over the whole diff. A second correction runs only when the same finding still fails; a new finding never earns one. Still open after that: the task stays `partial` with the finding named; ask the owner only for a real decision.
 5. Log `N reported, M unique, K confirmed`, the decisions and why. Record a `close` row at task close. The task-close-check hook records it when the row turns `done` with today's Updated date; record it by hand only for a task closed on an earlier day. Then mark the row `done`.
 
-Every task gets its own two audits, small tasks included. A whole-feature audit is extra, never a replacement.
+Every task gets its own tier audits. A whole-feature audit is extra, never a replacement.
 
 ## Finish
 

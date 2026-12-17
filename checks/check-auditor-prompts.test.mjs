@@ -163,6 +163,8 @@ mutations.push(
   { name: 'executing-plans: verifier gets the feature document', file: 'skills/executing-plans/SKILL.md', rule: 'verifier-brief', fn: (t) => t.replace(', never the feature document', ', and the feature document') },
   { name: 'requesting-code-review: verifier gets the feature document', file: 'skills/requesting-code-review/SKILL.md', rule: 'verifier-brief', fn: (t) => t.replace(', never the feature document', ', and the feature document') },
   { name: 'requesting-code-review: panel lenses cut to one', file: 'skills/requesting-code-review/SKILL.md', rule: 'risk-panel', fn: (t) => t.replace('(correctness, security, tests)', '(correctness)') },
+  { name: 'requesting-code-review: tier command loses its head', file: 'skills/requesting-code-review/SKILL.md', rule: 'risk-tier', fn: (t) => t.replace(' --head <commit>', '') },
+  { name: 'judges: low tier gets a second auditor', file: 'method/judges.md', rule: 'tier-low', fn: (t) => t.replace('the validator alone, plus', 'the validator and Codex, plus') },
   { name: 'judges: panel lenses cut to one', file: 'method/judges.md', rule: 'risk-panel', fn: (t) => t.replace('(correctness, security, tests)', '(correctness)') },
   { name: 'executing-plans: risk panel skipped', file: 'skills/executing-plans/SKILL.md', rule: 'risk-panel', fn: (t) => t.replace('Add the risk panel when it applies', 'Skip the risk panel') },
   { name: 'judges: Codex brief allowed to use the fallback prompt', file: 'method/judges.md', rule: 'codex-brief', fn: (t) => t.replace('is only for the Claude fallback', 'is also fine for Codex') },

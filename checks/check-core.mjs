@@ -66,7 +66,7 @@ const required = {
     "A plan with open blocking gaps is not approved", "90/100", "Teach-back", "rounds of numbered questions", "recommended answer",
     "never renamed, translated or deleted", "becomes `dropped` with its reason", "A `done` row without a validator is not done",
     "paired final-review (audit) table"],
-  "Done means": ["validator ran and passed", "Two auditors reported", "the task stays \"pending validation\", never approved",
+  "Done means": ["validator ran and passed", "Auditors reported by risk tier", "the task stays \"pending validation\", never approved",
     "only CONFIRMED ones reopen the task", "REFUTED findings are listed with their reason", "UNPROVEN findings do not block",
     "N reported, M unique, K confirmed", "One correction batch, then one recheck", "one more correction is allowed",
     "the task stays `partial` with the open finding named", "the task table is updated and shown to the owner"],

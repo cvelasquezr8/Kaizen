@@ -1,13 +1,13 @@
 ---
 name: requesting-code-review
-description: Use when a task is finished and before it is marked done, and before merging, to get two independent audits of the work against the task document
+description: Use when a task is finished and before it is marked done, and before merging, to get the independent audits of its risk tier against the task document
 license: MIT
 source: https://github.com/obra/superpowers
 ---
 
 # Requesting Code Review
 
-A finished task is reviewed by two auditors that did not write the code. The orchestrator collects their reports, filters the findings, and decides. No task is done without both reports. Method: `method/judges.md`.
+A finished task is reviewed by the auditors of its risk tier, none of whom wrote the code: low the validator alone, medium the validator and Codex, high both plus the panel. The orchestrator collects their reports, filters the findings, and decides. No task is done without the reports of its tier. Method: `method/judges.md`.
 
 ## When
 
@@ -16,8 +16,8 @@ A finished task is reviewed by two auditors that did not write the code. The orc
 
 ## Steps
 
-1. **Freeze the evidence.** Build the audit packet in a scratch folder outside the worktree: `node "$KAIZEN_ROOT/tools/audit-packet/audit-packet.mjs" --repo <repo> --base <baseline> --spec <feature document> --sections <ids> --run "<validator>" [--policy <file>]... --out <packet.md>`. It holds the quoted specs, each validator's output with its exit code, the changed files and the diff (untracked files included, sensitive paths skipped); `--run` commands are POSIX shell. Under `## Project policy` it quotes the repo's `.kaizen/overrides.md`, or each `--policy` file instead. Build the brief: the owner's request quoted verbatim, the packet path and the baseline commit. The brief also names the candidate: the commit sha the audit judges, or for uncommitted work the 64-hex digest from `git diff <base> | sha256sum` (the hex only, without the trailing `-`). Auditors read the packet first and open another file only to prove a named suspicion, not the whole repo or feature document; the brief may point to one document section when a spec needs it (`method/judges.md`).
-2. **Run both auditors, independent of each other, in parallel.**
+1. **Freeze the evidence.** Build the audit packet in a scratch folder outside the worktree, from a clean checkout of the tiered commit (`git status` empty, HEAD the task's commit; the tier file is written in step 2), so the auditors review exactly that candidate: `node "$KAIZEN_ROOT/tools/audit-packet/audit-packet.mjs" --repo <repo> --base <baseline> --spec <feature document> --sections <ids> --run "<validator>" [--policy <file>]... --out <packet.md>`. It holds the quoted specs, each validator's output with its exit code, the changed files and the diff (untracked files included, sensitive paths skipped); `--run` commands are POSIX shell. Under `## Project policy` it quotes the repo's `.kaizen/overrides.md`, or each `--policy` file instead. Build the brief: the owner's request quoted verbatim, the packet path and the baseline commit. The brief also names the candidate: the commit sha the audit judges, or for uncommitted work the 64-hex digest from `git diff <base> | sha256sum` (the hex only, without the trailing `-`). Auditors read the packet first and open another file only to prove a named suspicion, not the whole repo or feature document; the brief may point to one document section when a spec needs it (`method/judges.md`).
+2. **Run the auditors of the risk tier, independent of each other, in parallel.** Compute the tier first and write `audits/<task>-tier.txt` (`method/judges.md`); a low tier runs `validator` alone and skips the Codex bullet. Line 1 of the tier file is the tool output, line 2 `repo <absolute repo path> base <baseline sha>`; each brief quotes both, and every report names the final head as its gate candidate. A correction is a new local commit on the same branch; the baseline stays the recorded one. Cheap search: an Opus auditor returns named suspicions (the claim and the file or symbol); the orchestrator sends each to `local-docs-explorer` (Haiku) for lookups or a Sonnet agent when a command must run, then resumes the auditor with the evidence.
    - `validator`: reads the brief, runs the validators, gives PASS or FAIL per check and per `S#`.
    - Codex in read-only critical mode through the `codex-audit` tool (`catalog/tools.md`): hunts bugs, under-detailed plans and information gaps. The tool takes the arguments of `codex exec`.
      ```bash
@@ -25,11 +25,11 @@ A finished task is reviewed by two auditors that did not write the code. The orc
      ```
      The tool uses the default account and retries once on the second account only when the first is out of quota; the report says which account ran. Fill the brief from [code-reviewer.md](code-reviewer.md). Give the packet, because Codex cannot read worktree git history. The packet skips `.env*` and other sensitive paths; the brief must not include them. `< /dev/null` is required in background runs, or the call hangs.
    - If both accounts are out of quota or Codex is unavailable, use another model that did not write the code and record the substitution. If no independent model is available, the task stays pending validation and the owner is told.
-   - **Risk panel.** When the task's risk flag is high, or a command below prints a line, also run three read-only reviews from the same packet, one lens each (correctness, security, tests): `validator` agents in fresh contexts, each brief the auditor brief plus `Lens: <lens>; run the spec and policy stage, then only this lens; list the other lenses as skipped (panel) in the coverage line`. A hit raises the risk flag to high. Reports: `audits/<task>-panel-<lens>.md`, with the schema and the gate; their findings join step 4.
+   - **Risk panel.** When the task's risk tier is high (its risk flag is high, or the command below prints `TIER high`), also run three read-only reviews from the same packet, one lens each (correctness, security, tests): `validator` agents in fresh contexts, each brief the auditor brief plus `Lens: <lens>; run the spec and policy stage, then only this lens; list the other lenses as skipped (panel) in the coverage line`. Reports: `audits/<task>-panel-<lens>.md`, with the schema and the gate; their findings join step 4.
      ```bash
-     sed -n '/^## Changed files/,/^## Diff/p' <packet.md> | grep -Ei '(auth|login|billing|payment|invoice|migrat|\.github/workflows|\.gitlab-ci|secret|credential|\.pem\b|\.key\b|\.env|\.npmrc|\.netrc|id_rsa|id_ed25519|id_ecdsa|\.pfx|\.p12|\.ssh/|hooks/|\.claude/|settings[^/|]*\.json)'
-     sed -n '/^## Diff/,$p' <packet.md> | grep -v '^+++ ' | grep -Ei '^\+.*(password|secret|api[_-]?key|access[_-]?token|private key|alter table|drop table|child_process|exec\(|eval\()'
+     node "$KAIZEN_ROOT/tools/risk-tier/risk-tier.mjs" --repo <repo> --base <baseline> --head <commit> [--raise high]
      ```
+     Pass `--raise high` when the flag is high; a plan can raise the tier, never lower it. Without `--head` the tool judges the working tree. With no tier file the task is medium, or high when its flag is high or the packet hits a high pattern.
 3. **One report per auditor**, saved with the task (`audits/<task>-validator.md`, `audits/<task>-codex.md`).
 4. **Filter.** Merge duplicate findings, then send every serious one (it would reopen or block the task) in a single batch to `finding-verifier`, with their `where` snippets and the packet path, never the feature document. It starts from "this finding is false".
    - CONFIRMED (reproduced or traced to file:line) reopens the task.

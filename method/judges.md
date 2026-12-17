@@ -19,19 +19,22 @@ Core rule: see CORE.md, Done means. This file adds the detail.
 - The score is not the verdict. Done still needs Done means.
 
 ## Two auditors
-Every task closes with two reports. Neither auditor authored the work.
+Review follows the risk tier of the commit, computed by `tools/risk-tier` (command in `skills/requesting-code-review` step 2); a plan's risk flag can raise it, never lower it. After the commit, before the audits, the hub writes `audits/<task>-tier.txt` (format in the skill). No auditor wrote the work.
+- Low (docs and config only): the validator alone, plus the finding verifier for serious findings and the correction rules.
+- Medium: the validator and Codex.
+- High: the three-lens risk panel, which adds three one-lens reviews (correctness, security, tests) on top of the validator and Codex.
+- With no tier file, or for uncommitted work, the task is medium, or high when its risk flag is high or the packet hits a high pattern.
+- Correction: a new commit, same baseline, tier file rewritten; a higher tier adds its auditors before close.
+- Change lane: low needs the tool output in the closing record, else medium.
+
 1. Independent validator (`validator`, read-only). It reads its brief and the packet, opens another file only to prove a named suspicion (never the whole feature document), runs the validators the orchestrator authorized, and returns PASS or FAIL per check and per spec.
-2. Codex, read-only and critical, through the `codex-audit` tool (`catalog/tools.md`). It hunts bugs, under-detailed plans and information gaps. It never edits and never reads `.env*`. The tool takes the arguments of `codex exec`:
-   `node "$KAIZEN_ROOT/tools/codex-audit/codex-audit.mjs" -c model_reasoning_effort=high -s read-only -C <workspace> --skip-git-repo-check -o <report> "<brief>" < /dev/null > <log> 2>&1`
+2. Codex, read-only and critical, through the `codex-audit` tool (`catalog/tools.md`). It hunts bugs, under-detailed plans and information gaps. It never edits and never reads `.env*`. It takes `codex exec` arguments.
    - Brief: `skills/requesting-code-review/code-reviewer.md` filled; `tools/codex-audit/auditor-prompt.md` is only for the Claude fallback (exit 3).
-   - The tool uses the default account and retries once on the second account (`KAIZEN_CODEX_SECOND_HOME`) only when the first is out of quota. The report says which account ran.
-   - `< /dev/null` is required in background runs, or the command hangs.
+   - Command and accounts: `skills/requesting-code-review` step 2 (`tools/codex-audit/codex-audit.mjs`).
    - Exit 3 (`FALLBACK claude-validator`, Codex missing or both accounts out of quota): run the second audit as the `validator` agent in a fresh context with `tools/codex-audit/auditor-prompt.md` plus the same brief; its report names it as the fallback auditor and the reason.
-- Both auditors get one packet per task and round (`tools/audit-packet`, command in `skills/requesting-code-review` step 1), kept outside the worktree: the quoted specs, each validator's output with its exit code, the changed files and the diff (untracked files included, no secrets). Over its size cap, narrow `--sections` or split the task.
-- Policy: the packet quotes the repo's `.kaizen/overrides.md` or each `--policy <file>` (for rules kept outside the repo); a breach counts like an unmet spec (not yet practiced)
+- The auditors get one packet per task and round (`tools/audit-packet`, command in `skills/requesting-code-review` step 1), kept outside the worktree: quoted specs, each validator's output with its exit code, changed files and diff (untracked files included, no secrets). Over its size cap, narrow `--sections` or split the task.
+- Policy: the packet quotes the repo's `.kaizen/overrides.md` or each `--policy <file>`; a breach counts like an unmet spec (not yet practiced)
 - Each brief names the owner's request quoted verbatim, the packet path, the baseline commit and the candidate.
-- Cheap search: an Opus auditor returns named suspicions (the claim and the file or symbol); the orchestrator sends each to `local-docs-explorer` (Haiku) for lookups or a Sonnet agent when a command must run, then resumes the auditor with the evidence.
-- Risk panel: a high-risk task, or a packet that hits the risk tiers (`skills/requesting-code-review` step 2), adds three one-lens reviews (correctness, security, tests) on top of the two auditors.
 - One report per auditor per task, schema and gate per `checks/check-auditor-prompts.mjs`, to the orchestrator, who rules and logs why. Auditors report any scratch folder they made; the orchestrator removes it.
 
 ## Finding verifier

@@ -10,7 +10,7 @@ KAIZEN_ROOT=<local path of your Kaizen clone>
 Pick one lane per request. Name it in one line before acting (`Kaizen: Answer`, `Kaizen: Change` or `Kaizen: Item`).
 
 - Answer: read-only. Explain, investigate, review, compare, propose. Writes no project files. Memory saves are always allowed. If the intent is unclear, ask one question and stay read-only.
-- Change: one understood change, any number of files. Start with a short plan: a validator command, an `Expected:` line and a risk flag (normal or high). Small ODD (organic driven development): explore in proportion to the request, observe a failing test (RED) before the fix when a runnable test exists, then GREEN, then run the focused test and the suite once each. Close with "Done means" (validator plus two auditors).
+- Change: one understood change, any number of files. Start with a short plan: a validator command, an `Expected:` line and a risk flag (normal or high). Small ODD (organic driven development): explore in proportion to the request, observe a failing test (RED) before the fix when a runnable test exists, then GREEN, then run the focused test and the suite once each. Close with "Done means" (validator plus the auditors of its risk tier).
 - Item: multi-session or large work. Everything in Change, plus a discovery gate first, then specs in the owner's exact words, then a task table where every task has a validator command and an `Expected:` line, then task-by-task execution. Only discovery, specs and the task table are Item-only.
 
 ## Who decides
@@ -49,7 +49,7 @@ Pick one lane per request. Name it in one line before acting (`Kaizen: Answer`, 
 
 ## Done means
 - Every Change and Item closes with all of this. The task's validator ran and passed, and its output is recorded.
-- Two auditors reported: an independent validator, and a second model in read-only critical mode (falls back to a second account when the first is out of quota; otherwise another model that did not write the work). No task is exempt from them.
+- Auditors reported by risk tier (`method/judges.md`): low (docs and config only) the independent validator alone; medium the validator and a second model in read-only critical mode (falls back to a second account when the first is out of quota; otherwise another model that did not write the work); high adds the three-lens panel. A tool computes the tier, a plan can raise it, never lower it; with no tier file the task is medium, or high when its flag is high or the packet hits a high pattern. No task is exempt from the validator; a Change gets low only from the tier line in its closing record.
 - Each audit report ends with a gate block (`kaizen-gate` fence: status, blocking, blockers, the candidate commit or diff digest it judged, suggested next; `tools/compliance/README.md`). (not yet practiced)
 - If an auditor or the finding verifier is unavailable or fails, the task stays "pending validation", never approved.
 - Findings are merged and deduplicated. Serious ones go in one batch to a skeptical finding verifier; only CONFIRMED ones reopen the task. REFUTED findings are listed with their reason. UNPROVEN findings do not block; they go to the log as follow-ups. Log "N reported, M unique, K confirmed".

@@ -7,7 +7,7 @@ source: https://github.com/Gentleman-Programming/gentle-ai
 
 ## Activation Contract
 
-Load only when the owner explicitly asks for Judgment Day or an equivalent dual or adversarial review of a concrete target. It is a standalone tool: it needs no review transaction or delivery receipt. It replaces the native lens review for that target, never the task's two auditors (`method/judges.md`).
+Load only when the owner explicitly asks for Judgment Day or an equivalent dual or adversarial review of a concrete target. It is a standalone tool: it needs no review transaction or delivery receipt. It replaces the native lens review for that target, never the auditors of the task's risk tier (`method/judges.md`).
 Method: `method/judges.md` (auditors, finding handling), `method/execution.md` (worker brief), `method/safety.md` (git).
 
 ## Roles
@@ -31,7 +31,7 @@ If Codex is unavailable or out of quota on both accounts, Judge B is another mod
 - Fix only severe findings (CRITICAL) confirmed by both judges. WARNING and SUGGESTION rows stay `info`.
 - Permit at most two fix rounds and two scoped re-judgments. Re-judgment sees only the frozen ledger plus the fix delta and may record fix-caused defects.
 - The only terminal verdicts are `APPROVED | ESCALATED`. Never reset or extend an exhausted round budget.
-- A judgment satisfies no Done-means, commit, push, PR or release gate. A task still closes with its own two auditors (`method/judges.md`). Merge and close stay the owner's explicit order.
+- A judgment satisfies no Done-means, commit, push, PR or release gate. A task still closes with the auditors of its own risk tier (`method/judges.md`). Merge and close stay the owner's explicit order.
 - Memory check before each launch, one test suite at a time, no polling (`method/runtime.md`).
 
 ## Decision Gates

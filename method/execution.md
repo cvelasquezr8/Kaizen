@@ -14,7 +14,7 @@ Core rule: see CORE.md, Who decides and Code. This file adds only what CORE.md d
 - A worker with a design doubt, a spec conflict or a plan defect stops and sends the exact question, with options, to the orchestrator. Kill only processes you started, by PID; never by name or as a tree.
 - After an auditor asks for corrections, the worker reports the full finding (check, evidence, `file:line`, suggested fix) and waits for the exact instruction.
 - `maxTurns` in the agent file caps one run (`worker` 300, `validator` 150). A capped run stops marked partial. A capped worker is relayed with its handoff block (`executing-plans`, Turn-capped worker): never restart it from zero or finish it on the main thread. A capped validator is rerun.
-- Hub and task chats: one orchestrator chat (the hub) per item. Each task runs in its own session titled `<item id> · <task id> · <short task name>` (`task-rollover` skill), in task order. A task blocked on an owner decision moves to the question state on the board; the hub goes on with the tasks that do not depend on it. No task is done until the hub confirms it. One topic per session: the hub keeps its item; a request on another topic goes to its own session, and a long task goes to a worker session.
+- Hub and task chats: one orchestrator chat (the hub) per item. Each task runs in its own session titled `<item id> · <task id> · <short task name>` (`task-rollover` skill), in task order. A task blocked on an owner decision moves to the question state; the hub goes on with independent tasks. No task is done until the hub confirms it. One topic per session: the hub keeps its item; another topic or a long task gets its own session.
 
 ## Worker brief
 Reference, never paraphrase. An Item brief holds:
@@ -27,7 +27,7 @@ Reference, never paraphrase. An Item brief holds:
 - Known environmental failures: each exact command line that fails in the baseline run before the worker starts, with its failing tests; only those may be `KNOWN_FAIL`.
 - Skill paths to load, only those that match the task. Planning advice: about 400 changed lines per task, never a hard cap.
 - "One test suite at a time, never in the background or in parallel."
-- Return format: the `agents/worker.md` report block, as written there (`worker-report` fence, statuses DONE, DONE_WITH_CONCERNS, PARTIAL, BLOCKED, NEEDS_CONTEXT; a human choice is NEEDS_CONTEXT with a closed list of options). Specs covered and not satisfied go in `summary`. The orchestrator removes scratch; the worker never does.
+- Return format: the `agents/worker.md` report block, as written there (`worker-report` fence, statuses DONE, DONE_WITH_CONCERNS, PARTIAL, BLOCKED, NEEDS_CONTEXT; a human choice is NEEDS_CONTEXT with a closed list of options). Unmet specs go in `summary`. The orchestrator, never the worker, removes scratch.
 Change-lane variant: no feature document, no spec ids. The brief holds the owner's request verbatim, the short plan, `Surface:` lines, acceptance criteria, and the validator command with its `Expected:` line, plus the return format.
 
 ## Test-first
@@ -35,7 +35,7 @@ Skill: `tdd` (published in skills/tdd). This section is the rule it implements.
 - Runnable deterministic test and clear expected result: RED first (observe the failure), then GREEN with the minimum change, then refactor while green.
 - One RED test per requested rule. Assert every observable effect: output, exit code, persisted data, and that rejected input changes nothing. Go through the public interface. Cover the cases the rule names (examples, boundaries, errors).
 - One test per existing behavior the change touches (it shares the code you changed). Add no other cases.
-- Differential check when shared code changed and a sibling command the request never named uses it: run that command with the new input on a copy of the base commit (temp folder, never committed) and on the change; compare stdout, stderr and exit code. Any unrequested difference is a regression: fix it and pin it with a test.
+- Differential check when shared code changed and a sibling command the request never named uses it: run that command with the new input on a copy of the base commit (temp folder, never committed) and on the change; compare stdout, stderr and exit code. An unrequested difference is a regression: fix it, pin it with a test.
 - A new or changed command, option or message updates its help text and docs.
 - Scratch lives in a system temp folder, never in the repo; if it must, use an ignored path and remove it.
 - Exception (passive docs, no runner, no meaningful RED): say which, then run proportionate checks. Never claim RED or GREEN that was not observed.
@@ -54,9 +54,9 @@ CORE.md, Code, is the base. Also:
 ## Metrics rows
 Command: `node tools/metrics/metrics.mjs record <item-dir> <kind> key=value ...` (fields: `tools/metrics/README.md`).
 - Record a `session` row with each session id of the item (the transcript file name without `.jsonl`, `method/runtime.md`) when the item starts and when a new session joins; record a `tag` row for an agent that ran without a tag.
-- Record an `audit` row per auditor (`auditor=validator|codex|verifier|recheck`, case-sensitive, agents in `tools/metrics/README.md`; a Codex fallback run as a validator agent is `validator`; the merged row is `verifier`) once, after the verifier's verdict, with `found_confirmed` (append-only); record a `codex` row after each Codex audit with its saved log (`> <log> 2>&1`).
+- Record an `audit` row per auditor (`auditor=validator|codex|verifier|recheck`, agents in `tools/metrics/README.md`; a Codex fallback run as a validator agent is `validator`; the merged row is `verifier`) once, after the verifier's verdict, with `found_confirmed` (append-only); record a `codex` row after each Codex audit with its saved log (`> <log> 2>&1`).
 - Record a `correction` row when a correction batch starts, and a `tdd` row after the worker reports RED and GREEN.
-- Record a `task` row at plan approval: `metrics estimate <plan> --record`. Types: guard/hook, tool, doc/method, migration, product feature, bugfix, other.
+- At approval record a `task` row per task: `metrics estimate <plan> --record <item> --task <id> --type <type> --row <Tn> --base <baseline sha> --risk <flag>`. Types: guard/hook, tool, doc/method, migration, product feature, bugfix, other.
 - Record a `close` row at task close.
 - Record an `escaped` row when a defect is found after its task closed.
 
@@ -65,7 +65,7 @@ Only on the owner's order (`hub-worker` skill): the hub is this Opus session, th
 
 ## Skills precedence
 - (guidance) Map an installed skill's steps onto these roles and its status words onto the worker statuses: its "implementer" is the worker, its "reviewer" an auditor, its "controller" the orchestrator.
-- A skill's reviewer never replaces the two auditors. Plans live in the feature document.
+- A skill's reviewer never replaces the risk tier audits (`method/judges.md`). Plans live in the feature document.
 - A verifier's probes are test requirements; the worker writes the test code.
 
 ## Blocking choices

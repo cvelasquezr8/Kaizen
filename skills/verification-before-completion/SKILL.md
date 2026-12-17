@@ -9,7 +9,7 @@ source: https://github.com/obra/superpowers
 
 Run the check and read its output before saying the work is done, fixed or
 passing. A claim without fresh evidence is a guess, and the owner pays for the
-guess later. Method: `method/judges.md`, Two auditors.
+guess later. Method: `method/judges.md`; review follows the risk tier.
 
 ## The gate
 
@@ -39,9 +39,10 @@ Words like "should", "probably" and "seems to" mean step 2 was skipped.
 
 1. Its validator command ran and the output was compared to its `Expected:`
    line.
-2. Both auditors reported: the independent validator (`validator`) and
-   Codex in read-only critical mode, or another model that did not write the
-   code.
+2. The auditors of the risk tier reported (`method/judges.md`): low, the
+   independent validator (`validator`) alone; medium, the validator and Codex
+   in read-only critical mode, or another model that did not write the code;
+   high, both plus the three-lens panel.
 3. The orchestrator decided on every serious finding after `finding-verifier`
    and logged why. A second correction runs only when the same finding still
    fails after the recheck; findings still open after that leave the task

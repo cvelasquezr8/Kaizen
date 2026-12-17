@@ -48,7 +48,7 @@ Start every agent description with [Tn/rk].
 - The hub stops at the core values (90% of the 5-hour window, 96% of the weekly window) unless the owner sets another number for that run.
 
 ## Audits
-- The hub runs both audits on the worker session's diffs: an Opus validator and Codex through the codex-audit wrapper. When the worker session wrote the code with Codex, Codex cannot audit it; the second auditor is the validator fallback of `method/judges.md`.
+- The hub runs the audits of the risk tier on the worker session's diffs (`method/judges.md`): an Opus validator, plus Codex through the codex-audit wrapper at medium and high. When the worker session wrote the code with Codex, Codex cannot audit it; the second auditor is the validator fallback of `method/judges.md`.
 - The worker session reports the auditors' counts the hub gives it.
 
 ## Metrics

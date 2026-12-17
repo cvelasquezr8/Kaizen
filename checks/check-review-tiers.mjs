@@ -1,0 +1,112 @@
+// Read-only check: review depth follows the risk tier in the method text.
+// Usage: node checks/check-review-tiers.mjs [repoDir]
+// Repo root: argument, else KAIZEN_ROOT, else the parent of this folder.
+// RULES is a table of { file, rule, re | test, absent }. `re` is matched against each block (the wrapped
+// lines of one paragraph or list item joined); `test` against each sentence. A rule passes when something
+// matches (or, with `absent`, when nothing does). Add new policy cases to the table.
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+// Every text that states how many auditors a task needs. Each must carry the tier rule.
+export const TIER_FILES = [
+  'CORE.md',
+  'method/safety.md',
+  'method/lanes.md',
+  'method/planning.md',
+  'method/execution.md',
+  'method/judges.md',
+  'skills/verification-before-completion/SKILL.md',
+  'skills/table-tasks/SKILL.md',
+  'skills/hub-worker/SKILL.md',
+  'skills/judgment-day/SKILL.md',
+  'skills/executing-plans/SKILL.md',
+  'skills/requesting-code-review/SKILL.md',
+  'templates/tasks.md',
+  'catalog/tools.md',
+  'catalog/skills.md',
+];
+
+// A sentence that demands two auditors (or both reports) for every task. Naming a tier does not exempt it: it must be scoped to
+// medium or high only, and never say every/each/all/any task, whatever, regardless, all three tiers, a normal flag or no high hit.
+export const UNCONDITIONAL = /\b(?:two|both) (?:independent )?(?:auditors?|audits?|audit reports?|reports)\b|\bboth reports\b|No task is exempt from them|Second auditor at the end of every task|Two auditors reported/i;
+const UNIVERSAL = /\b(?:every|each|all|any) (?:\w+ )?tasks?\b|\bwhatever\b|\bregardless\b|\blow,? medium,? (?:or|and) high\b|\bnormal flag\b|\bno high hit\b/i;
+export const isUnconditional = (s) => UNCONDITIONAL.test(s) && (!/\b(?:medium|high)\b/i.test(s) || UNIVERSAL.test(s));
+// A real tier statement: a sentence naming the risk tier together with a tier word or a pointer to the method.
+export const isTierStatement = (s) => /risk tier/i.test(s) && /\b(?:low|medium|high)\b|method\/judges\.md|CORE\.md/i.test(s);
+// A sentence about the low tier that lets it skip the validator or run no auditor.
+export const lowSkips = (s) => /\blow\b/i.test(s)
+  && /\b(?:no|without|skips?|skipping|zero) (?:the |an? )?(?:validator|auditors?|audits?|review)\b|\bvalidator (?:is )?(?:optional|skipped)\b/i.test(s);
+
+// Blocks: the wrapped lines of one paragraph or list item joined into one line (a fenced line is its own block; headings are not blocks).
+export function blocks(content) {
+  const out = [];
+  let cur = null;
+  let fence = false;
+  for (const raw of content) {
+    const l = raw.trim();
+    if (l.startsWith('```')) { fence = !fence; cur = null; continue; }
+    if (!l) { cur = null; continue; }
+    if (fence) { out.push(l); continue; }
+    if (l.startsWith('#')) { cur = null; continue; }
+    if (cur === null || /^(?:[-*] |\d+\. |\||>)/.test(l)) { cur = out.length; out.push(l); } else out[cur] += ` ${l}`;
+  }
+  return out;
+}
+// Sentences: blocks split at every ';' and at . ! ? before a capital letter or a backtick.
+export const sentences = (content) => blocks(content).flatMap((b) => b.split(/(?<=[.!?])\s+(?=[A-Z`])|;\s*/));
+
+const POLICY = [
+  ['low-validator-only', /\bLow\b[^\n]*validator alone/],
+  ['medium-both', /\bMedium\b[^\n]*validator and Codex/],
+  ['high-panel', /\bHigh\b[^\n]*three-lens/],
+  ['no-tier-file', /no tier file[^\n]*medium, or high when its risk flag is high/i],
+  ['correction-raises', /correction[^\n]*higher tier[^\n]*adds[^\n]*auditors/i],
+];
+const COMMAND = 'node "$KAIZEN_ROOT/tools/risk-tier/risk-tier.mjs" --repo <repo> --base <baseline> --head <commit> [--raise high]';
+
+export const RULES = [
+  // method/judges.md states the tiers in full; the policy rules below pin it.
+  ...TIER_FILES.filter((file) => file !== 'method/judges.md').map((file) => ({ file, rule: 'tier-rule', test: isTierStatement })),
+  // The homes of the policy name what each tier runs.
+  ...['CORE.md', 'skills/requesting-code-review/SKILL.md', 'skills/verification-before-completion/SKILL.md'].flatMap((file) => [
+    { file, rule: 'tier-low', test: (s) => /\blow\b[^.]*\bvalidator\b[^.]*\balone\b/i.test(s) },
+    { file, rule: 'tier-medium', test: (s) => /\bmedium\b[^.]*\b(?:Codex|second model)\b/i.test(s) },
+  ]),
+  { file: 'skills/executing-plans/SKILL.md', rule: 'codex-tier-limit', test: (s) => /at medium and high, Codex\b/.test(s) },
+  ...TIER_FILES.map((file) => ({ file, rule: 'unconditional', absent: true, test: isUnconditional })),
+  ...TIER_FILES.map((file) => ({ file, rule: 'low-skips', absent: true, test: lowSkips })),
+  ...POLICY.map(([rule, re]) => ({ file: 'method/judges.md', rule, re })),
+  { file: 'skills/requesting-code-review/SKILL.md', rule: 'tier-command', re: new RegExp(COMMAND.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')) },
+  { file: 'skills/requesting-code-review/SKILL.md', rule: 'no-grep-tier', re: /grep -Ei '\(auth\|login/, absent: true },
+];
+
+// Returns { lines, failedFiles, ok }; lines are the printable PASS/FAIL lines.
+export function check(root) {
+  const lines = [];
+  const failed = new Set();
+  const text = new Map();
+  for (const file of new Set(RULES.map((r) => r.file))) {
+    try {
+      const content = fs.readFileSync(path.join(root, file), 'utf8').replace(/^﻿/, '').split('\n').map((l) => l.replace(/\r$/, ''));
+      text.set(file, { blocks: blocks(content), sentences: sentences(content) });
+    } catch { /* reported as missing */ }
+  }
+  for (const { file, rule, re, absent, test } of RULES) {
+    const t = text.get(file);
+    const hit = t !== undefined && (test ? t.sentences.some(test) : t.blocks.some((b) => re.test(b)));
+    const ok = t !== undefined && hit !== Boolean(absent);
+    lines.push(`${ok ? 'PASS' : 'FAIL'} ${file} | ${rule}${t === undefined ? ' | missing' : ''}`);
+    if (!ok) failed.add(file);
+  }
+  return { lines, failedFiles: [...failed], ok: failed.size === 0 };
+}
+
+const isEntry = () => { try { return Boolean(process.argv[1]) && fs.realpathSync.native(process.argv[1]) === fs.realpathSync.native(fileURLToPath(import.meta.url)); } catch { return false; } };
+if (isEntry()) {
+  const root = path.resolve(process.argv[2] || process.env.KAIZEN_ROOT || fileURLToPath(new URL('..', import.meta.url)));
+  const { lines, failedFiles, ok } = check(root);
+  console.log(lines.join('\n'));
+  console.log(ok ? 'REVIEW TIERS OK' : `REVIEW TIERS FAIL (${failedFiles.join(', ')})`);
+  process.exit(ok ? 0 : 1);
+}
