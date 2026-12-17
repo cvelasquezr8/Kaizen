@@ -278,8 +278,12 @@ const cmdLine = (argv) => argv.map(quote).join(' ');
 const releaseBase = (e) => `https://github.com/${e.repo}/releases/download/${e.tag}`;
 // The curl calls of a release download; relative names, run inside the work folder.
 const curlArgv = (file, base) => ['curl', '-fsSL', '--max-time', '300', '-o', file, `${base}/${file}`];
-const releaseCommand = (e, home) => [cmdLine(curlArgv(e.asset, releaseBase(e))), cmdLine(curlArgv(e.checksums, releaseBase(e))), 'check sha256',
-  cmdLine(['tar', '-xf', e.asset, '-C', 'x']), `copy ${e.bin} to ${binDir(home)}`].join('; ');
+// The extractor of a release asset. From Git Bash the first `tar` on PATH is GNU tar, which cannot read a .zip, so Windows runs its
+// own bsdtar by path (it reads both zip and tar.gz); elsewhere the PATH tar is fine.
+const tarBin = (platform, env) => (platform === 'win32' ? path.win32.join(env?.SystemRoot ?? env?.SYSTEMROOT ?? 'C:\\Windows', 'System32', 'tar.exe') : 'tar');
+const extractArgv = (e, platform, env) => [tarBin(platform, env), '-xf', e.asset, '-C', 'x'];
+const releaseCommand = (e, home, platform, env) => [cmdLine(curlArgv(e.asset, releaseBase(e))), cmdLine(curlArgv(e.checksums, releaseBase(e))), 'check sha256',
+  cmdLine(extractArgv(e, platform, env)), `copy ${e.bin} to ${binDir(home)}`].join('; ');
 
 // The manual steps of a tool: its install steps when it is missing and installed by hand, then its own manual steps. A step with
 // {key} is printed only when the overlay gave that key.
@@ -332,7 +336,7 @@ export function planTools({ manifest, local = EMPTY_LOCAL, platform, arch, home,
     else item.action = have === null ? 'install' : 'upgrade';
 
     if (item.action === 'install' || item.action === 'upgrade') {
-      const how = e.channel === 'github-release' ? releaseCommand(e, home) : cmdLine(e.argv);
+      const how = e.channel === 'github-release' ? releaseCommand(e, home, platform, env) : cmdLine(e.argv);
       item.lines.head = item.action === 'install' ? `install ${t.name}: ${how}` : `upgrade ${t.name} ${have} -> ${t.pinned}: ${how}`;
     } else if (item.action === 'manual') item.lines.head = `install ${t.name}: manual (see the manual lines below)`;
     else if (item.action === 'unsupported') item.lines.head = `unsupported ${t.name}: ${item.reason}`;
@@ -488,7 +492,7 @@ export function applyTools(plan, ctx) {
       if (!line) return `no checksum line for ${e.asset}`;
       if (line[0].toLowerCase() !== sha256(fs.readFileSync(path.join(work, e.asset)))) return 'checksum mismatch';
       io.mkdir(path.join(work, 'x'));
-      const t = step(['tar', '-xf', e.asset, '-C', 'x'], T.download);
+      const t = step(extractArgv(e, platform, ctx.env), T.download);
       if (t.status !== 0) return `extract failed (${why(t)})`;
       const from = find(path.join(work, 'x'), e.bin);
       if (!from) return `${e.bin} not found in the archive`;

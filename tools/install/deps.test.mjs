@@ -84,6 +84,10 @@ function world(results = {}, { platform = 'win32', arch = 'x64', mcp = ['engram'
 }
 const planOf = (w, local) => deps.planTools({ manifest, local, platform: w.platform, arch: w.arch, home: w.home, run: w.run, env: {} });
 const BIN = (w, name) => path.join(w.home, '.local', 'bin', name);
+// The Windows extractor, named by path because the first tar on PATH may be GNU tar, which cannot read a zip.
+const SYS_TAR = 'C:\\Windows\\System32\\tar.exe';
+// A call to tar however it is named: bare or by path.
+const TAR_CALL = /(^|[\\/])tar(\.exe)? /;
 
 // ---- planner ----
 test('plan present tool prints present line', () => {
@@ -98,7 +102,7 @@ test('plan missing tool prints exact install command', () => {
   const p = planOf(w);
   const ghBase = 'https://github.com/cli/cli/releases/download/v2.103.3';
   assert.ok(p.lines.includes('install codex: npm install -g @openai/codex@0.174.0'), p.lines.join('\n'));
-  assert.ok(p.lines.includes(`install gh: curl -fsSL --max-time 300 -o gh_2.103.3_windows_amd64.zip ${ghBase}/gh_2.103.3_windows_amd64.zip; curl -fsSL --max-time 300 -o gh_2.103.3_checksums.txt ${ghBase}/gh_2.103.3_checksums.txt; check sha256; tar -xf gh_2.103.3_windows_amd64.zip -C x; copy gh.exe to ${path.join(w.home, '.local', 'bin')}`), p.lines.join('\n'));
+  assert.ok(p.lines.includes(`install gh: curl -fsSL --max-time 300 -o gh_2.103.3_windows_amd64.zip ${ghBase}/gh_2.103.3_windows_amd64.zip; curl -fsSL --max-time 300 -o gh_2.103.3_checksums.txt ${ghBase}/gh_2.103.3_checksums.txt; check sha256; ${SYS_TAR} -xf gh_2.103.3_windows_amd64.zip -C x; copy gh.exe to ${path.join(w.home, '.local', 'bin')}`), p.lines.join('\n'));
   assert.ok(!p.lines.some((l) => l.startsWith('install engram')));
 });
 
@@ -217,7 +221,7 @@ const withChrome = (results = {}) => {
 };
 const ctxOf = (w, extra = {}) => ({ run: w.run, home: w.home, platform: w.platform, arch: w.arch, env: {}, stamp: '20260101-000000', backupDir: `${w.home}/.claude/kaizen/backups/20260101-000000`, recordFile: `${w.home}/.claude/kaizen/backups/20260101-000000/external-tools.json`, ...extra });
 const applyOf = (w, local, extra) => deps.applyTools(planOf(w, local), ctxOf(w, extra));
-const WRITES = /^(npm install|npm uninstall|claude mcp add|claude mcp remove|curl|tar|reg add|winget)/;
+const WRITES = /^(npm install|npm uninstall|claude mcp add|claude mcp remove|curl|(?:\S*[\\/])?tar|reg add|winget)/;
 
 test('apply runs install then configure then verify', () => {
   const w = withChrome();
@@ -236,7 +240,7 @@ test('apply configures an installed binary without entry once', () => {
   w.fake.results[GET('engram')] = CONNECTED;
   const a = applyOf(w);
   assert.equal(w.run.calls.filter((c) => c === add).length, 1);
-  assert.ok(!w.run.calls.some((c) => /^(curl|tar|npm install)/.test(c)), 'no reinstall');
+  assert.ok(!w.run.calls.some((c) => /^(curl|(?:\S*[\\/])?tar|npm install)/.test(c)), 'no reinstall');
   assert.ok(a.lines.includes('present engram 3.7.2'));
   assert.equal(a.failed.length, 0);
 });
@@ -341,7 +345,7 @@ function releaseWorld({ have = null, sums = (digest) => `${digest}  ${ENGRAM_ASS
   Object.assign(w.fake.results, {
     [CURL(ENGRAM_ASSET, ENGRAM_URL)]: { status: 0, write: { [`${dir}/${ENGRAM_ASSET}`]: 'ZIPDATA' } },
     [CURL('checksums.txt', 'https://github.com/Gentleman-Programming/engram/releases/download/v3.7.2/checksums.txt')]: { status: 0, write: { [`${dir}/checksums.txt`]: sums(sha('ZIPDATA')) } },
-    [`tar -xf ${ENGRAM_ASSET} -C x`]: { status: 0, write: extracted ? { [`${dir}/x/engram_3.7.2_windows_amd64/engram.exe`]: 'BINARY' } : {} },
+    [`${SYS_TAR} -xf ${ENGRAM_ASSET} -C x`]: { status: 0, write: extracted ? { [`${dir}/x/engram_3.7.2_windows_amd64/engram.exe`]: 'BINARY' } : {} },
   });
   // The registry has no Path value yet.
   if (platform === 'win32') Object.assign(w.fake.results, { [REG_Q]: { status: 1 }, [REG_ALL]: ok('\r\nHKEY_CURRENT_USER\\Environment\r\n    TEMP    REG_EXPAND_SZ    %USERPROFILE%\\AppData\\Local\\Temp\r\n\r\n'), [regAdd('REG_EXPAND_SZ', path.join(w.home, '.local', 'bin'))]: ok() });
@@ -365,7 +369,7 @@ test('release checksum mismatch stops before extract', () => {
   const w = releaseWorld({ sums: () => `${'0'.repeat(64)}  ${ENGRAM_ASSET}\n` });
   const a = applyOf(w);
   assert.ok(a.lines.includes('failed engram: checksum mismatch'), a.lines.join('\n'));
-  assert.ok(!w.run.calls.some((c) => c.startsWith('tar ')), 'nothing is extracted');
+  assert.ok(!w.run.calls.some((c) => TAR_CALL.test(c)), 'nothing is extracted');
   assert.ok(!fs.existsSync(placed(w)) && !fs.existsSync(`${w.home}/.local`), 'nothing lands in .local/bin');
   assert.equal(a.requiredFailed, true);
   assert.ok(!fs.existsSync(workDirOf(w)), 'the work folder is removed');
@@ -375,7 +379,7 @@ test('release missing checksum line stops', () => {
   const w = releaseWorld({ sums: (d) => `${d}  some-other-asset.zip\n` });
   const a = applyOf(w);
   assert.ok(a.lines.includes(`failed engram: no checksum line for ${ENGRAM_ASSET}`), a.lines.join('\n'));
-  assert.ok(!w.run.calls.some((c) => c.startsWith('tar ')));
+  assert.ok(!w.run.calls.some((c) => TAR_CALL.test(c)));
   assert.ok(!fs.existsSync(placed(w)));
 });
 
@@ -429,7 +433,7 @@ test('release unsupported arch', () => {
   const a = applyOf(w);
   assert.ok(a.lines.includes('unsupported engram: no release for arm64'));
   assert.ok(a.lines.includes('failed engram: no release for arm64'), a.lines.join('\n'));
-  assert.ok(!w.run.calls.some((c) => /^(curl|tar)/.test(c)));
+  assert.ok(!w.run.calls.some((c) => /^(curl|(?:\S*[\\/])?tar)/.test(c)));
 });
 
 test('release placeholder path with forbidden character fails', () => {
@@ -550,6 +554,40 @@ test('userpath linux prints manual line', () => {
   const on = linuxWorld();
   const b = applyOf(on, undefined, { env: { PATH: `/usr/bin${path.delimiter}${folderOf(on)}` } });
   assert.ok(!b.manual.some((l) => l.startsWith('manual PATH:')), b.manual.join('\n'));
+});
+
+// The extract step: on Windows the run and the printed plan name the system bsdtar by path; elsewhere the plain `tar` stays.
+test('release extract on win32 runs the system tar and the plan prints the same command', () => {
+  const w = releaseWorld();
+  const key = `${SYS_TAR} -xf ${ENGRAM_ASSET} -C x`;
+  const plan = planOf(w);
+  assert.ok(plan.lines.some((l) => l.startsWith('install engram: ') && l.includes(`check sha256; ${key}; copy engram.exe to `)), plan.lines.join('\n'));
+  const a = deps.applyTools(plan, ctxOf(w));
+  assert.deepEqual(a.failed, [], a.lines.join('\n'));
+  assert.ok(w.run.calls.includes(key), w.run.calls.join('\n'));
+  assert.ok(!w.run.calls.includes(`tar -xf ${ENGRAM_ASSET} -C x`), 'the PATH tar is not used');
+  assert.equal(read(placed(w)), 'BINARY');
+});
+
+test('release extract on win32 takes the system folder from the environment', () => {
+  const env = { SystemRoot: 'D:\\Win' };
+  const w = releaseWorld();
+  const key = `D:\\Win\\System32\\tar.exe -xf ${ENGRAM_ASSET} -C x`;
+  w.fake.results[key] = w.fake.results[`${SYS_TAR} -xf ${ENGRAM_ASSET} -C x`];
+  const plan = deps.planTools({ manifest, local: undefined, platform: w.platform, arch: w.arch, home: w.home, run: w.run, env });
+  assert.ok(plan.lines.some((l) => l.includes(`check sha256; ${key}; copy`)), plan.lines.join('\n'));
+  const a = deps.applyTools(plan, ctxOf(w, { env }));
+  assert.deepEqual(a.failed, [], a.lines.join('\n'));
+  assert.ok(w.run.calls.includes(key), w.run.calls.join('\n'));
+});
+
+test('release extract on linux keeps the plain tar', () => {
+  const w = linuxWorld();
+  const plan = planOf(w);
+  assert.ok(plan.lines.some((l) => l.startsWith('install engram: ') && l.includes('check sha256; tar -xf engram_3.7.2_linux_amd64.tar.gz -C x; copy engram to ')), plan.lines.join('\n'));
+  const a = deps.applyTools(plan, ctxOf(w, { env: { PATH: '/usr/bin' } }));
+  assert.deepEqual(a.failed, [], a.lines.join('\n'));
+  assert.ok(w.run.calls.includes('tar -xf engram_3.7.2_linux_amd64.tar.gz -C x'), w.run.calls.join('\n'));
 });
 
 // ---- rollback plan ----
