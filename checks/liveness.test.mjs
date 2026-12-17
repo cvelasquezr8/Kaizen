@@ -140,7 +140,7 @@ test('a run before its trigger event is DORMANT; a run after it on the same sess
 test('a session-order run that comes after the next trigger event does not cover the earlier event', async () => {
   const r = await run(world({
     comps: ['hook:g1'], triggers: SESSION_ORDER,
-    logs: { runs: [run1('g1', 'x', hours(1))] },
+    logs: { runs: [run1('g1', 'x', hours(1)), run1('g2', 'older', hours(4))] }, // the log reaches back past a1, so its run is not just rotated away
     transcripts: { [S]: [...launch('a1', hours(3)), ...launch('a2', hours(2))] },
   }));
   assert.match(lineOf(r, 'hook:g1'), /^DORMANT liveness-hook:g1: trigger a1 /);
@@ -427,4 +427,132 @@ test('the shipped trigger map uses only supported kinds', () => {
     assert.ok(Number.isInteger(s.maxAgeDays) && s.maxAgeDays > 0, id);
   }
   for (const id of ['hook:commit-guard', 'hook:watchdog-auto-start', 'mod:item-tasks', 'check:liveness', 'check:liveness-scan']) assert.ok(map[id], id);
+  for (const [id, s] of Object.entries(map)) if (s.evidenceSince !== undefined) assert.ok(Number.isFinite(Date.parse(s.evidenceSince)), id);
+});
+
+// evidenceSince: the install or wiring time after which the evidence can exist; earlier triggers are dropped.
+const SINCE_G1 = (extra = {}) => ({ 'hook:g1': { trigger: 'tool_use:settings', evidence: 'runs', maxAgeDays: 7, evidenceSince: iso(hours(5)), ...extra } });
+const g1World = (o) => world({ comps: ['hook:g1'], ...o });
+
+test('R1a: a trigger before evidenceSince is dropped', async () => {
+  const r = await run(g1World({ triggers: SINCE_G1(), logs: { runs: [run1('g1', 'x', hours(1))] }, transcripts: { [S]: bash('t1', hours(6)) } }));
+  assert.match(lineOf(r, 'hook:g1'), /^OK liveness-hook:g1: live/);
+});
+
+test('R1a: a miss after evidenceSince is still DORMANT', async () => {
+  const r = await run(g1World({ triggers: SINCE_G1(), logs: { runs: [run1('g1', 'x', hours(1)), run1('g2', 'y', hours(4))] }, transcripts: { [S]: [...bash('t1', hours(6)), ...bash('t2', hours(3))] } }));
+  assert.match(lineOf(r, 'hook:g1'), new RegExp(`^DORMANT liveness-hook:g1: trigger t2 at ${dateOf(hours(3))} has no run`));
+});
+
+const prompt = (session, ago, uuid) => ({ type: 'user', sessionId: session, timestamp: iso(ago), uuid, message: { role: 'user', content: 'hello' } });
+const ITEM_TASKS = { 'mod:item-tasks': { trigger: 'session', evidence: 'mod-heartbeat', maxAgeDays: 7, evidenceSince: iso(hours(5)) } };
+const beat = (session, ago) => ({ [`heartbeat:${session}`]: { time: iso(ago) } });
+const SA = [prompt('sa', hours(6), 'p1'), prompt('sa', hours(4), 'p2')]; // started before the cut, still prompting after it
+
+test('R1a: a session that started before evidenceSince is not a trigger, whatever it does after the cut', async () => {
+  const r = await run(world({ comps: ['mod:item-tasks'], triggers: ITEM_TASKS, transcripts: { sa: SA }, store: { 'item-tasks_x.json': beat('sz', hours(2)) } }));
+  assert.match(lineOf(r, 'mod:item-tasks'), /^OK liveness-mod:item-tasks: live/);
+});
+
+test('R1a: a session that started after evidenceSince without a heartbeat is still DORMANT', async () => {
+  const r = await run(world({ comps: ['mod:item-tasks'], triggers: ITEM_TASKS, transcripts: { sa: SA, sb: [prompt('sb', hours(3), 'p3')] }, store: { 'item-tasks_x.json': beat('sz', hours(2)) } }));
+  assert.match(lineOf(r, 'mod:item-tasks'), /^DORMANT liveness-mod:item-tasks: trigger sb /);
+});
+
+test('R1a: an evidence row older than evidenceSince, inside the window or not, makes the component UNKNOWN', async () => {
+  for (const old of [hours(8), days(8)]) {
+    const r = await run(g1World({ triggers: SINCE_G1(), logs: { runs: [run1('g1', 'a', old), run1('g1', 'b', hours(1))] } }));
+    assert.match(lineOf(r, 'hook:g1'), /^UNKNOWN liveness-hook:g1: evidenceSince \S+ is later than its first evidence row \S+/);
+  }
+});
+
+test('R1a: an evidenceSince that is not a valid time makes the component UNKNOWN', async () => {
+  const r = await run(g1World({ triggers: SINCE_G1({ evidenceSince: 'soon' }), logs: { runs: [run1('g1', 'x', hours(1))] } }));
+  assert.match(lineOf(r, 'hook:g1'), /^UNKNOWN liveness-hook:g1: evidenceSince is not a valid time/);
+});
+
+test('R1a: the shipped map sets evidenceSince only on the census components', () => {
+  const map = JSON.parse(fs.readFileSync(path.join(HERE, 'liveness-triggers.json'), 'utf8'));
+  const WAVE = '2026-12-16T16:24:00Z';
+  const expected = Object.fromEntries([
+    ...['codex-guard', 'commit-guard', 'danger-guard', 'install-gate', 'memcheck-hook', 'publish-guard', 'sensitive-path-guard', 'watchdog-auto-start'].map((h) => [`hook:${h}`, WAVE]),
+    ['tool:watchdog', WAVE], ['mod:item-tasks', '2026-12-16T16:23:14Z'],['hook:surface-guard', '2026-12-16T23:29:10Z'],
+  ]);
+  assert.deepEqual(Object.fromEntries(Object.entries(map).filter(([, s]) => s.evidenceSince !== undefined).map(([id, s]) => [id, s.evidenceSince])), expected);
+});
+
+// A call the user interrupted never reaches the hooks: it is the only call without a run line that is not a miss.
+const REJECTED = "The user doesn't want to proceed with this tool use. The tool use was rejected";
+const rejectedCall = (id, ago) => [use(id, 'Bash', { command: 'ls' }, ago), res(id, REJECTED, ago - 1000, { error: true })];
+const TWO_BASH_GUARDS = { comps: ['hook:g1', 'hook:g3'], pre: [['g1', 'Bash'], ['g3', 'Bash']], triggers: MAP({ 'hook:g3': { trigger: 'tool_use:settings', evidence: 'runs', maxAgeDays: 7 } }) };
+
+test('R1c: a rejected call no component logged is dropped, and the summary counts it once', async () => {
+  const r = await run(world({ ...TWO_BASH_GUARDS, logs: { runs: [run1('g1', 'x', hours(1)), run1('g3', 'x', hours(1))] }, transcripts: { [S]: rejectedCall('t1', hours(3)) } }));
+  assert.equal(state(r, 'hook:g1'), 'OK');
+  assert.equal(state(r, 'hook:g3'), 'OK');
+  assert.match(r.summary, /, 1 calls reached no hook \(\d+ ms\)$/);
+});
+
+test('R1c: an executed, denied or unanswered call with no run line stays a trigger and is not counted', async () => {
+  const calls = {
+    executed: bash('t1', hours(3)),
+    denied: [use('t1', 'Bash', { command: 'rm x' }, hours(3)), res('t1', DENY, hours(3) - 1000, { error: true })],
+    unanswered: [use('t1', 'Bash', { command: 'ls' }, hours(3))],
+  };
+  for (const [what, lines] of Object.entries(calls)) {
+    const r = await run(world({ ...TWO_BASH_GUARDS, logs: { runs: [run1('g1', 'x', hours(5)), run1('g3', 'x', hours(1))] }, transcripts: { [S]: lines } }));
+    assert.match(lineOf(r, 'hook:g1'), /^DORMANT liveness-hook:g1: trigger t1 /, what);
+    assert.doesNotMatch(r.summary, /reached no hook/, what);
+  }
+});
+
+test('R1c: a rejected call that has a run line is matched normally', async () => {
+  const mine = await run(world({ ...TWO_BASH_GUARDS, logs: { runs: [run1('g1', 't1', hours(3)), run1('g3', 't1', hours(3))] }, transcripts: { [S]: rejectedCall('t1', hours(3)) } }));
+  assert.equal(state(mine, 'hook:g1'), 'OK');
+  assert.doesNotMatch(mine.summary, /reached no hook/);
+  const other = await run(world({ ...TWO_BASH_GUARDS, logs: { runs: [run1('g1', 'x', hours(1)), run1('g3', 't1', hours(3))] }, transcripts: { [S]: rejectedCall('t1', hours(3)) } }));
+  assert.match(lineOf(other, 'hook:g1'), /^DORMANT liveness-hook:g1: trigger t1 /);
+  assert.doesNotMatch(other.summary, /reached no hook/);
+});
+
+test('R1d: a backfilled close is not a trigger event', async () => {
+  const r = await run(judgeWorld([{ ...CLOSE('x', hours(5)), backfilled: 'yes' }], judgeRun('j1', hours(6))));
+  assert.match(lineOf(r, 'tool:judge'), /^OK liveness-tool:judge: live/);
+});
+
+test('R1d: a plain close, or one with a falsy backfilled, is still a trigger event', async () => {
+  for (const extra of [{}, { backfilled: false }]) {
+    const r = await run(judgeWorld([{ ...CLOSE('x', hours(5)), ...extra }], judgeRun('j1', hours(6))));
+    assert.match(lineOf(r, 'tool:judge'), /^DORMANT liveness-tool:judge: trigger x /);
+  }
+});
+
+const G1_PLAIN = { 'hook:g1': { trigger: 'tool_use:settings', evidence: 'runs', maxAgeDays: 7 } };
+test('D4: a trigger older than the oldest kept run line makes the component UNKNOWN', async () => {
+  const r = await run(g1World({ triggers: G1_PLAIN, logs: { runs: [run1('g2', 'b', hours(5))] }, transcripts: { [S]: bash('t1', hours(30)) } }));
+  assert.match(lineOf(r, 'hook:g1'), new RegExp(`^UNKNOWN liveness-hook:g1: trigger t1 at ${dateOf(hours(30))} is older than the oldest kept run line \\(${dateOf(hours(5))}\\)`));
+});
+
+test('D4: no run log, a trigger after the oldest line, or an oldest line outside the window give no such UNKNOWN', async () => {
+  const none = await run(g1World({ triggers: G1_PLAIN, transcripts: { [S]: bash('t1', hours(30)) } }));
+  assert.match(lineOf(none, 'hook:g1'), /^DORMANT liveness-hook:g1: trigger t1 /);
+  const newer = await run(g1World({ triggers: G1_PLAIN, logs: { runs: [run1('g2', 'b', hours(5))] }, transcripts: { [S]: bash('t1', hours(3)) } }));
+  assert.match(lineOf(newer, 'hook:g1'), /^DORMANT liveness-hook:g1: trigger t1 /);
+  const rotated = await run(g1World({ triggers: G1_PLAIN, logs: { runs: [run1('g2', 'b', hours(5))], runs1: [run1('g2', 'a', days(8))] }, transcripts: { [S]: bash('t1', hours(30)) } }));
+  assert.match(lineOf(rotated, 'hook:g1'), /^DORMANT liveness-hook:g1: trigger t1 /);
+});
+
+test('R1e: two run lines with one session and id still cover only one trigger event', async () => {
+  const r = await run(g1World({
+    triggers: G1_PLAIN,
+    logs: { runs: [run1('g1', 'dup', hours(2), 'sa'), run1('g1', 'dup', hours(2) - 500, 'sa')] },
+    transcripts: { sa: bash('dup', hours(2), 'sa'), 'sa-fork': bash('dup', hours(2), 'sa') }, // a forked transcript replays the id
+  }));
+  assert.match(lineOf(r, 'hook:g1'), /^DORMANT liveness-hook:g1: trigger dup /);
+});
+
+test('R1e: the start line and the exit line of one launch cover that launch', async () => {
+  const lines = [{ ...run1('watchdog-auto-start', 'a1', hours(2)), phase: 'start' }, run1('watchdog-auto-start', 'a1', hours(2) - 60000)];
+  const r = await run(world({ comps: ['hook:watchdog-auto-start'], triggers: WATCHDOG, logs: { runs: lines }, transcripts: { [S]: agentCall('a1', hours(2), true) } }));
+  assert.match(lineOf(r, 'hook:watchdog-auto-start'), /^OK liveness-hook:watchdog-auto-start: live/);
 });

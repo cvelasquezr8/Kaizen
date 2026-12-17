@@ -13,6 +13,15 @@
 //      a missing <home>/.claude/projects folder is not that: it means no transcripts yet (the summary says so).
 //   R5 precedence UNKNOWN, BROKEN, DORMANT, LIVE.   R6 an owner exception hides DORMANT, BROKEN or UNKNOWN until it expires.
 //   R7 a Kaizen hook that no settings.json command wires is BROKEN: its code may be fine but it never runs.
+//   R1a evidenceSince (map entry, ISO time): trigger events before it are dropped, and a session trigger counts only when
+//      the session started at or after it; an invalid time, or an evidence row older than it (window or not), is UNKNOWN.
+//   R1c a rejected (user-interrupted) tool_use call that no component logged a run line for never reached a hook: not a
+//      trigger, counted once in the summary. An executed, denied or unanswered call with no run line stays a trigger.
+//   R1d a ledger close row with a truthy backfilled is not a trigger event.
+//   R1e id-keyed run lines (not ledger or runs-session) are deduplicated by (session, id) before R1: a start line plus
+//      an exit line of one call cover it once. Lines without an id are not deduplicated.
+//   D4  an uncovered trigger older than the oldest kept run line (both run files, whole log) is UNKNOWN for runs
+//      evidence: the log may have rotated its run away, so DORMANT would be a guess. No run log at all: no such rule.
 // Trigger kinds: none | tool_use:<matcher>|settings | agent_launch:any|background|foreground | prompt | session |
 //   ledger:close (each close row of the item ledgers is an event, id = its task; evidence is matched per event in time
 //   order and consumed once: ledger evidence by the same task id, any other evidence by time at or after the close).
@@ -103,7 +112,7 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
   const projectsDir = path.join(claude, 'projects');
   try { scanned = await scan({ projectsDir, since: sinceMs }); } catch (e) {
     // A fresh profile has no projects folder yet: that is no transcripts, not a failed scan (any other error still fails).
-    if (e.code === 'ENOENT' && !fs.lstatSync(projectsDir, { throwIfNoEntry: false })) { scanned = { files: 0, events: [], malformed: 0 }; noTranscripts = true; } else scanErr = e.message;
+    if (e.code === 'ENOENT' && !fs.lstatSync(projectsDir, { throwIfNoEntry: false })) { scanned = { files: 0, events: [], malformed: 0, sessions: {} }; noTranscripts = true; } else scanErr = e.message;
   }
 
   const cache = new Map(); // source -> { v } | { e }: each source is read once and its error is kept for every component that needs it
@@ -113,13 +122,15 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
     if (c.e) throw c.e;
     return c.v;
   };
-  const win = (rows) => rows.filter((r) => r._t >= sinceMs);
+  let wide = false; // true while the evidenceSince check reads every row, window or not
+  const win = (rows) => (wide ? rows : rows.filter((r) => r._t >= sinceMs));
   const log = (file) => win(source(file, () => readJsonl(path.join(logs, file))));
   const events = () => source('events', () => {
     if (!scanned) throw new Error(`transcript scan failed: ${scanErr}`);
     return scanned.events.map((e) => ({ ...e, _t: Date.parse(e.time) }));
   });
-  const runs = () => win(source('runs', () => ['runs.jsonl', 'runs.1.jsonl'].flatMap((f) => readJsonl(path.join(logs, f)))));
+  const allRuns = () => source('runs', () => ['runs.jsonl', 'runs.1.jsonl'].flatMap((f) => readJsonl(path.join(logs, f))));
+  const runs = () => win(allRuns());
   const tripwire = () => win(source('tripwire', () => readJsonl(path.join(home, '.kaizen', 'runs', 'tripwire.jsonl'))));
   const ledger = () => win(source('ledger', () => {
     if (!items) throw new Error('no items root (set KAIZEN_ITEMS_ROOT or pass --items)');
@@ -158,7 +169,7 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
   const triggerEvents = (id, spec) => {
     const [kind, arg] = split(spec.trigger);
     if (kind === 'none') return [];
-    if (kind === 'ledger') return ledger().filter((r) => r.kind === arg).map((r) => ({ _t: r._t, id: r.task }));
+    if (kind === 'ledger') return ledger().filter((r) => r.kind === arg && !(r.kind === 'close' && r.backfilled)).map((r) => ({ _t: r._t, id: r.task }));
     if (kind === 'prompt') return events().filter((e) => e.type === 'prompt');
     if (kind === 'session') { // one trigger per session that has a prompt, id = the session
       const first = new Map();
@@ -178,6 +189,25 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
       return events().filter((e) => e.type === 'tool_use' && (!re || re.test(e.name))); // denied and rejected calls still triggered the guards
     }
     throw new Error(`unsupported trigger kind "${spec.trigger}"`);
+  };
+
+  // R1a and R1c on the trigger events of one component.
+  const noHook = new Set(); // rejected calls no hook saw, once each whatever the number of components
+  const refine = (spec, trig, since) => {
+    const kind = split(spec.trigger)[0];
+    let t = since === undefined ? trig : trig.filter((e) => e._t >= since);
+    // An unknown session start (no main transcript read) keeps the trigger: a gap must not hide a miss.
+    if (since !== undefined && kind === 'session') t = t.filter((e) => !(Date.parse(scanned?.sessions?.[e.session]) < since));
+    if (kind === 'tool_use') {
+      const logged = new Set(allRuns().map((r) => `${r.session}\0${r.toolUseId}`));
+      t = t.filter((e) => {
+        const key = `${e.session}\0${e.id}`;
+        const unseen = e.outcome === 'rejected' && !logged.has(key);
+        if (unseen) noHook.add(key);
+        return !unseen;
+      });
+    }
+    return t;
   };
 
   // R3 sources: guard-budget rows, hook failed or timed out results mapped by hook number, could-not-check verdicts.
@@ -213,7 +243,13 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
       });
     } else {
       const pool = new Map();
-      for (const r of rows) pool.set(`${r.session}\0${r.id}`, (pool.get(`${r.session}\0${r.id}`) || 0) + 1);
+      const kept = new Set(); // R1e: one launch can log a start and an exit line; they are one run, not two
+      for (const r of rows) {
+        const k = `${r.session}\0${r.id}`;
+        if (r.id != null && kept.has(k)) continue;
+        kept.add(k);
+        pool.set(k, (pool.get(k) || 0) + 1);
+      }
       for (const t of trig) {
         const k = `${t.session}\0${t.id}`;
         if (pool.get(k) > 0) pool.set(k, pool.get(k) - 1); else missing.push(t);
@@ -226,13 +262,27 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
     const spec = map[id];
     if (!spec) return { state: 'UNKNOWN', text: 'no entry in the trigger map (checks/liveness-triggers.json)' };
     if (typeof spec.trigger !== 'string' || typeof spec.evidence !== 'string' || !(spec.maxAgeDays > 0)) return { state: 'UNKNOWN', text: 'the trigger map entry is incomplete (trigger, evidence, maxAgeDays)' };
+    let since;
+    if (spec.evidenceSince !== undefined) {
+      since = typeof spec.evidenceSince === 'string' ? Date.parse(spec.evidenceSince) : NaN;
+      if (!Number.isFinite(since)) return { state: 'UNKNOWN', text: 'evidenceSince is not a valid time' };
+    }
     const unknown = new Set();
-    const attempt = (fn) => { try { return fn(); } catch (e) { unknown.add(e.message); return []; } };
+    const attempt = (fn, fallback = []) => { try { return fn(); } catch (e) { unknown.add(e.message); return fallback; } };
     const rows = attempt(() => evidenceRows(id, spec));
+    // A cut date later than the first evidence row would hide the misses before it: that row must not exist.
+    const first = since === undefined ? Infinity : attempt(() => {
+      wide = true;
+      try { return evidenceRows(id, spec).reduce((m, r) => Math.min(m, r._t), Infinity); } finally { wide = false; }
+    }, Infinity);
+    if (first < since) unknown.add(`evidenceSince ${new Date(since).toISOString()} is later than its first evidence row ${new Date(first).toISOString()}`);
     const broken = attempt(() => failures(id, spec));
-    const trig = attempt(() => triggerEvents(id, spec));
+    const trig = attempt(() => refine(spec, triggerEvents(id, spec), since));
     const last = rows.reduce((m, r) => Math.max(m, r._t), -Infinity);
     const missing = trig.length ? uncovered(spec, trig, rows) : null;
+    // D4: the run log starts after the uncovered trigger, so its run line may have rotated away: unknown, not dormant.
+    const kept = missing && spec.evidence.startsWith('runs') ? attempt(() => allRuns().reduce((m, r) => Math.min(m, r._t), Infinity), Infinity) : Infinity;
+    if (missing && missing._t < kept && Number.isFinite(kept)) unknown.add(`trigger ${missing.id} at ${ymd(missing._t)} is older than the oldest kept run line (${ymd(kept)})`);
     if (id.startsWith('hook:') && settingsErr) unknown.add(settingsErr);
     if (unknown.size) return { state: 'UNKNOWN', text: [...unknown].join('; ') };
     if (id.startsWith('hook:') && !wired.has(split(id)[1])) return { state: 'BROKEN', text: 'not wired in settings.json' };
@@ -255,7 +305,7 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
     if (x && r.state !== 'OK') { counts.excepted++; r = { state: 'EXCEPTION', text: `until ${x.until}, "${x.words}"` }; } else counts[r.state === 'OK' ? 'live' : r.state.toLowerCase()]++;
     return `${r.state} liveness-${id}: ${r.text}${r.state === 'OK' ? '' : ` (owner: ${owners[id] || 'none'})`}`;
   });
-  const summary = `liveness: ${counts.live}/${counts.total} live, ${counts.dormant} dormant, ${counts.broken} broken, ${counts.unknown} unknown${counts.excepted ? `, ${counts.excepted} excepted` : ''} (${Date.now() - started} ms)${noTranscripts ? ' (no transcripts yet)' : ''}`;
+  const summary = `liveness: ${counts.live}/${counts.total} live, ${counts.dormant} dormant, ${counts.broken} broken, ${counts.unknown} unknown${counts.excepted ? `, ${counts.excepted} excepted` : ''}${noHook.size ? `, ${noHook.size} calls reached no hook` : ''} (${Date.now() - started} ms)${noTranscripts ? ' (no transcripts yet)' : ''}`;
   return { lines, summary, counts, ok: !counts.dormant && !counts.broken && !counts.unknown };
 }
 

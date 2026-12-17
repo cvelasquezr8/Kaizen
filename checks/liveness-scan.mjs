@@ -104,19 +104,32 @@ function transcriptFiles(projectsDir) {
 }
 
 // Reads every transcript touched since `since` (Date, ms or date string; default: the 7 days before `now`, which
-// defaults to the current time and is injectable so a test gets the same window on any day) and returns { files, events, malformed }.
+// defaults to the current time and is injectable so a test gets the same window on any day) and returns
+// { files, events, malformed, sessions }; sessions maps each main transcript's session to its first timestamp, read
+// even when that is older than the window (when the session started, for evidence only newer sessions can have).
 export async function scan({ projectsDir = path.join(os.homedir(), '.claude', 'projects'), since, now = Date.now() } = {}) {
   const sinceMs = since === undefined ? new Date(now).getTime() - 7 * 864e5 : new Date(since).getTime();
   const events = [];
   let files = 0;
   let malformed = 0;
+  const sessions = {};
   for (const f of transcriptFiles(projectsDir)) {
     if (fs.statSync(f).mtimeMs < sinceMs) continue;
     files++;
     const fileSession = path.basename(path.basename(path.dirname(f)) === 'subagents' ? path.dirname(path.dirname(f)) : f, '.jsonl');
     const pending = new Map(); // tool_use id -> { make(outcome, background), ... } waiting for its result
     const seen = new Set();
+    let started = path.basename(path.dirname(f)) === 'subagents'; // only main transcripts say when a session started
     for await (const line of readLines(f)) {
+      if (!started) { // the first line with a time, even one before the window
+        let first = null;
+        try { first = JSON.parse(line); } catch { /* a malformed line is counted below when it matches */ }
+        if (first?.timestamp) {
+          started = true;
+          const s = first.sessionId || fileSession;
+          if (!(s in sessions) || first.timestamp < sessions[s]) sessions[s] = first.timestamp;
+        }
+      }
       if (!/tool_use|tool_result|<command-name>|"type":"user"/.test(line)) continue;
       let o;
       try { o = JSON.parse(line); } catch { malformed++; continue; }
@@ -161,7 +174,7 @@ export async function scan({ projectsDir = path.join(os.homedir(), '.claude', 'p
     for (const finish of pending.values()) finish('unknown', false); // no result: still a trigger
   }
   events.sort((a, b) => (a.time < b.time ? -1 : a.time > b.time ? 1 : 0));
-  return { files, events, malformed };
+  return { files, events, malformed, sessions };
 }
 
 function selfTest() {

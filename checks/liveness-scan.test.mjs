@@ -154,7 +154,17 @@ test('a transcript whose mtime is before --since is not read', async () => {
   const old = new Date('2026-11-01T00:00:00Z');
   fs.utimesSync(path.join(projectsDir, 'proj', `${SID}.jsonl`), old, old);
   const r = await scan({ projectsDir, since: '2026-12-01' });
-  assert.deepEqual(r, { files: 0, events: [], malformed: 0 });
+  assert.deepEqual(r, { files: 0, events: [], malformed: 0, sessions: {} });
+});
+
+test('sessions maps each main transcript to its first timestamp, even when it is older than the window; subagents are left out', async () => {
+  const early = (l) => l.replace('2026-12-10T10:00:01', '2026-12-01T10:00:01');
+  const lines = [JSON.stringify({ type: 'summary', summary: 'no time here' }), early(bash('t1', 'ls', 1)), result('t1', 'ok', 2)];
+  const r = await scan({ projectsDir: fixture(lines), since: '2026-12-05' });
+  assert.deepEqual(r.sessions, { [SID]: '2026-12-01T10:00:01.000Z' });
+  assert.deepEqual(r.events.map((e) => e.id), [], 'the call is before the window, the result alone makes no event');
+  const sub = await scan({ projectsDir: fixture([bash('t1', 'ls', 1), result('t1', 'ok', 2)], { sub: true, name: 'agent-a1.jsonl' }), since: SINCE });
+  assert.deepEqual(sub.sessions, {});
 });
 
 test('the default window is the 7 days before the injected now', async () => {
