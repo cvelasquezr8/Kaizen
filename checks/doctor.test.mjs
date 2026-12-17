@@ -59,6 +59,9 @@ function profile(kaizen = REPO) {
   fs.cpSync(`${kaizen}/hooks`, `${claude}/kaizen/hooks`, { recursive: true });
   fs.cpSync(`${kaizen}/tools`, `${claude}/kaizen/tools`, { recursive: true });
   const p = { home, claude, kaizen, bin: tmp() };
+  // The required external tools: claude on PATH (git comes from the real PATH in run()) and the engram MCP entry.
+  w(`${p.bin}/claude${EXE}`, 'x');
+  w(`${home}/.claude.json`, JSON.stringify({ mcpServers: { engram: GOOD_MCP } }));
   exceptAll(p);
   logInstructions(p, [{ session: SESSION, file: `${claude}/CLAUDE.md`, memoryType: 'User', loadReason: 'session_start' }]);
   return p;
@@ -112,7 +115,8 @@ function snapshot(dir) {
 
 // A valid MCP server entry: a command that exists as an absolute path.
 const GOOD_MCP = { command: process.execPath, args: [] };
-const saveMcp = (p, servers) => w(`${p.home}/.claude.json`, JSON.stringify({ mcpServers: servers }));
+// A healthy profile has the required engram entry; a test that needs it absent passes `engram: undefined` (JSON drops it).
+const saveMcp = (p, servers) => w(`${p.home}/.claude.json`, JSON.stringify({ mcpServers: { engram: GOOD_MCP, ...servers } }));
 const utf16 = (text, be = false) => {
   const le = Buffer.from(text, 'utf16le');
   return be ? Buffer.concat([Buffer.from([0xFE, 0xFF]), Buffer.from(le).swap16()]) : Buffer.concat([Buffer.from([0xFF, 0xFE]), le]);
@@ -139,9 +143,11 @@ test('a healthy profile with every adapter present reports no MISSING', () => {
   saveSettings(p, s);
   w(`${p.bin}/codex${EXE}`, 'x');
   w(`${p.bin}/rtk${EXE}`, 'x');
+  w(`${p.bin}/gh${EXE}`, 'x');
+  w(`${p.bin}/ccstatusline${EXE}`, 'x');
   const r = run(p);
   assert.equal(r.code, 0, r.out + r.err);
-  for (const item of ['engram', 'codex', 'rtk', 'skill-router', 'context7', 'chrome-qa', 'ponytail', 'pi']) assert.match(line(r, item) ?? '', /^OK /, `${item}: ${r.out}`);
+  for (const item of ['engram', 'codex', 'rtk', 'gh', 'ccstatusline', 'skill-router', 'context7', 'chrome-qa', 'ponytail', 'pi']) assert.match(line(r, item) ?? '', /^OK /, `${item}: ${r.out}`);
   assert.match(line(r, 'ponytail') ?? '', /plugin enabled.*vendored skill installed/);
   assert.ok(!r.lines.some((l) => l.startsWith('MISSING')), r.out);
 });
@@ -150,9 +156,11 @@ test('missing adapters print MISSING with the fallback that applies and still ex
   const p = profileWithoutPonytail();
   const r = run(p);
   assert.equal(r.code, 0, r.out + r.err);
-  assert.match(line(r, 'engram') ?? '', /^MISSING engram: .*tools\/memory-fallback/);
+  assert.match(line(r, 'engram') ?? '', /^OK engram:/);
   assert.match(line(r, 'codex') ?? '', /^MISSING codex: .*validator/);
   assert.match(line(r, 'rtk') ?? '', /^MISSING rtk: .*none needed/);
+  assert.match(line(r, 'gh') ?? '', /^MISSING gh: .*none needed/);
+  assert.match(line(r, 'ccstatusline') ?? '', /^MISSING ccstatusline: .*optional/);
   assert.match(line(r, 'skill-router') ?? '', /^MISSING skill-router: optional adapter.*by their description/);
   assert.match(line(r, 'context7') ?? '', /^MISSING context7: .*optional/);
   assert.match(line(r, 'chrome-qa') ?? '', /^MISSING chrome-qa: .*optional/);
@@ -552,8 +560,9 @@ test('an MCP entry with a url, an absolute command or a command found on PATH is
 test('--project: MCP servers also count from <dir>/.mcp.json, and only with the option', () => {
   const p = profile();
   const proj = tmp();
+  saveMcp(p, { engram: undefined });
   w(`${proj}/.mcp.json`, JSON.stringify({ mcpServers: { engram: GOOD_MCP } }));
-  assert.match(line(run(p), 'engram') ?? '', /^MISSING engram:/);
+  assert.match(line(run(p), 'engram') ?? '', /^BROKEN engram:/);
   const r = run(p, ['--project', proj]);
   assert.equal(r.code, 0, r.out);
   assert.match(line(r, 'engram') ?? '', /^OK engram:/);
@@ -1084,4 +1093,97 @@ test('liveness: failing lines name the owner task from the owners file, else own
   const r = run(p);
   assert.ok(r.lines.some((l) => l.includes(` liveness-${target}: `) && l.endsWith('(owner: T-owner)')), r.out);
   assert.ok(r.lines.some((l) => /liveness-.*\(owner: none\)$/.test(l)), r.out);
+});
+
+// ---- external tools (tools/install/deps.json drives these lines) ----
+test('doctor required tool missing is BROKEN with exit 5', () => {
+  const p = profile();
+  saveMcp(p, { engram: undefined });
+  const r = run(p);
+  assert.match(line(r, 'engram') ?? '', /^BROKEN engram: .*not configured/);
+  assert.equal(r.code, 5, r.out);
+  assert.ok(!r.lines.some((l) => /^BROKEN (?!engram)/.test(l)), r.out);
+});
+
+test('doctor bad engram entry stays exit 1', () => {
+  const p = profile();
+  saveMcp(p, { engram: { command: 'no-such-binary-' + 'zzz' } });
+  const r = run(p);
+  assert.match(line(r, 'engram') ?? '', /^BROKEN engram: MCP server is configured but/);
+  assert.equal(r.code, 1, r.out);
+});
+
+test('doctor recommended tool missing is MISSING with fallback', () => {
+  const p = profile();
+  const r = run(p);
+  assert.equal(r.code, 0, r.out);
+  for (const item of ['codex', 'gh']) assert.match(line(r, item) ?? '', new RegExp(`^MISSING ${item}: fallback: `));
+  assert.match(line(r, 'chrome-qa') ?? '', /^MISSING chrome-qa: optional/);
+  assert.match(line(r, 'context7') ?? '', /^MISSING context7: optional/);
+});
+
+test('doctor gh and ccstatusline lines', () => {
+  const p = profile();
+  assert.match(line(run(p), 'gh') ?? '', /^MISSING gh:/);
+  assert.match(line(run(p), 'ccstatusline') ?? '', /^MISSING ccstatusline:/);
+  w(`${p.bin}/gh${EXE}`, 'x');
+  w(`${p.bin}/ccstatusline${EXE}`, 'x');
+  const r = run(p);
+  assert.match(line(r, 'gh') ?? '', /^OK gh:/);
+  assert.match(line(r, 'ccstatusline') ?? '', /^OK ccstatusline:/);
+  assert.equal(r.code, 0, r.out);
+});
+
+test('doctor invalid deps.json is UNKNOWN external-tools', () => {
+  for (const content of ['{ nope', undefined, JSON.stringify({ tools: [] })]) {
+    const k = kaizenCopy();
+    if (content === undefined) fs.rmSync(`${k}/tools/install/deps.json`); else w(`${k}/tools/install/deps.json`, content);
+    const r = run(profile(k));
+    assert.match(line(r, 'external-tools') ?? '', /^UNKNOWN external-tools: /, r.out);
+    assert.equal(r.code, 3, r.out);
+    assert.ok(!line(r, 'engram') && !line(r, 'gh'), 'no tool line without a manifest');
+  }
+});
+
+test('doctor exit precedence 1 over 5 over 4 over 3', () => {
+  const missingEngram = (p) => saveMcp(p, { engram: undefined });
+  const live = (p) => fs.rmSync(EXCEPTIONS(p));
+  const unknown = (p) => w(`${p.claude}/settings.json`, '{ not json');
+  const hard = (p) => fs.rmSync(`${p.claude}/agents`, { recursive: true });
+  // Each case adds one lower-ranked problem under the one that wins.
+  const cases = [
+    [[missingEngram, hard, live, unknown], 1],
+    [[missingEngram, live, unknown], 5],
+    [[live, unknown], 4],
+    [[unknown], 3],
+    [[], 0],
+  ];
+  for (const [breaks, code] of cases) {
+    const p = profile();
+    breaks.forEach((b) => b(p));
+    const r = run(p);
+    assert.equal(r.code, code, `${breaks.map((b) => b.name)}: ${r.out}`);
+  }
+});
+
+test('doctor missing git is BROKEN with exit 5', () => {
+  const r = run(profile(), [], { withGit: false });
+  assert.match(line(r, 'git') ?? '', /^BROKEN git: /);
+  assert.equal(r.code, 5, r.out);
+});
+
+test('doctor missing claude is BROKEN with exit 5', () => {
+  const p = profile();
+  fs.rmSync(`${p.bin}/claude${EXE}`);
+  const r = run(p);
+  assert.match(line(r, 'claude-code') ?? '', /^BROKEN claude-code: /);
+  assert.equal(r.code, 5, r.out);
+});
+
+test('doctor node out of range is BROKEN with exit 5', () => {
+  const p = profile();
+  const old = run(p, [], { env: { KAIZEN_NODE_VERSION: 'v20.18.9' } });
+  assert.match(line(old, 'node') ?? '', /^BROKEN node: v20\.18\.9 /);
+  assert.equal(old.code, 5, old.out);
+  for (const v of ['v20.19.0', 'v22.12.0', 'v23.0.0']) assert.match(line(run(p, [], { env: { KAIZEN_NODE_VERSION: v } }), 'node') ?? '', /^OK node: /, v);
 });

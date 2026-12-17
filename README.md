@@ -31,6 +31,8 @@ A Claude Code session can follow these steps in order. Commands run in Git Bash 
 | Git for Windows, with Git Bash | `git --version` | clone and the shell commands below |
 | Claude Code 2.1.295 or newer (CLI or desktop app) | `claude --version` | the guards rely on `onFailure: "block"`, which older versions ignore |
 
+These three are required external tools (see External tools). Install Node and Git by hand: the installer only checks them and prints the exact install step as a manual line, because it never elevates. Every other tool comes in step 5.
+
 ### Step 2. Windows settings
 - Defender: real-time scanning slows every `node` start and `git` call, and the guards have a 5 s budget. In an administrator PowerShell, exclude the clone:
 
@@ -61,6 +63,9 @@ node tools/install/install.mjs --yes
 
 User scope is `~/.claude`; for one project add `--target "<project>/.claude"`. For your private owner layer add `--overlay "<private overlay folder>"` to both commands: a folder with `owner-rules.md` (required), and optionally `about-me.md`, `RTK.md` and `output-styles/`. `CLAUDE.md` becomes your owner text plus the core block. The overlay stays in your own folder and is never copied into Kaizen. `--yes` ends by running the doctor (step 7).
 
+External tools: on the user scope (`~/.claude`) the same two commands also handle the tools listed in `tools/install/deps.json` (see External tools). `--plan` prints, after the Kaizen lines, `present <tool> <version>` for each tool already there, else the exact `install`, `upgrade`, `configure` (MCP registration) and `verify` commands, then the `manual` lines: logins and keys you do yourself (`gh auth login`, `codex login`, ...), plus Node and Git when they are missing. `--yes` runs them through official channels with pinned versions and verifies each tool. A rerun on a set-up machine prints only `present` and `manual` lines. A failed recommended tool is reported and the run goes on; a failed required tool stops the remaining tool installs and the run exits 5. An MCP server that registered but that Claude Code could not check from this folder prints `unchecked <tool>`: that is not a failure; restart Claude Code and `/mcp` shows it. Your own choices go in an optional `deps.local.json` in the overlay folder (tools to add or skip, values such as a second Codex home; never a secret). A project-scope target skips this part.
+
+
 ### Step 6. KAIZEN_ROOT
 The `task-close-check` hook and most checks read `KAIZEN_ROOT` from the `"env"` block of `~/.claude/settings.json`. Check that it points at this clone, and set it if it is missing or points elsewhere (older installer versions do not set it). From the clone folder (`pwd -W` gives the path with forward slashes; a backup is made once, and nothing is written when the value is already right):
 
@@ -85,21 +90,25 @@ node checks/liveness.mjs; echo "liveness exit $?"
 
 For a project-scope install add `--home "<project>"` to both commands; without it they check `~/.claude`.
 
-- Doctor: healthy is every item `OK`, with `MISSING` only for adapters you did not install (each line names its fallback; see Adapters). Exit 0 is healthy. Exit 4 means the only `BROKEN` item is `liveness`, and it also hides any `UNKNOWN` item, so read every line: the install is fine only when no item is `UNKNOWN` and every liveness component is `DORMANT` (a fresh machine has no session transcripts yet). `instructions-core` is `UNKNOWN` until a session has started with the core, so run the doctor again in the new session below. Exit 3 means an item is `UNKNOWN` (a file or the Claude Code version could not be read). Exit 1 means an item is `BROKEN`: run step 5 again and read the line.
+- Doctor: healthy is every item `OK`, with `MISSING` only for adapters you did not install (each line names its fallback; see Adapters). Exit 0 is healthy. Exit 5 means a required external tool is missing or broken (its `BROKEN` line names it; run step 5 again). Exit 4 means the only `BROKEN` item is `liveness`, and it also hides any `UNKNOWN` item, so read every line: the install is fine only when no item is `UNKNOWN` and every liveness component is `DORMANT` (a fresh machine has no session transcripts yet). `instructions-core` is `UNKNOWN` until a session has started with the core, so run the doctor again in the new session below. Exit 3 means an item is `UNKNOWN` (a file or the Claude Code version could not be read). Exit 1 means an item is `BROKEN`: run step 5 again and read the line.
 - Liveness: on a fresh machine most components are `DORMANT` (no run recorded yet) and it exits 1. They turn `OK` once sessions use them. `BROKEN` (a hook that failed, timed out or is not wired) needs a fix; `DORMANT` only needs use.
 - Start a new session in the folder where Kaizen should be active. `MSYS_NO_PATHCONV=1 claude -p "/context"` must list your `CLAUDE.md` (with the core block) and the Kaizen skills.
 
 ### Step 8. What the installer does not carry
-Kaizen installs only what it owns: the core, its skills, agents, hooks, tools and guard settings, plus the optional overlay. Plugins, MCP servers (Engram, context7, chrome-qa), memory, other skills and hooks, the status line, CLI logins (gh, Codex) and scheduled tasks come from your previous setup. Keep a private list of them and carry each one by hand; Adapters says what Kaizen does when one is missing. Bring third-party plugins, skills and agents in after step 5, through the quarantine flow of `catalog/plugins.md` and `catalog/skills.md` (scan, review by a validator that did not fetch it, inventory, install); the `install-gate` guard enforces it (`hooks/install-gate/README.md`). Copy plain files such as an old `settings.json` with every Claude session closed, and drop its `enabledPlugins` and `extraKnownMarketplaces` keys so no plugin returns unscanned; then run step 5 again: the installer keeps your keys and adds back any Kaizen hook entry the file lacks.
+Kaizen installs what it owns (the core, its skills, agents, hooks, tools and guard settings, plus the optional overlay) and the external tools of `tools/install/deps.json` (step 5). Plugins, memory content, other skills and hooks, the status line layout, CLI logins (gh, Codex) and scheduled tasks come from your previous setup. Keep a private list of them and carry each one by hand; Adapters says what Kaizen does when one is missing. Bring third-party plugins, skills and agents in after step 5, through the quarantine flow of `catalog/plugins.md` and `catalog/skills.md` (scan, review by a validator that did not fetch it, inventory, install); the `install-gate` guard enforces it (`hooks/install-gate/README.md`). Copy plain files such as an old `settings.json` with every Claude session closed, and drop its `enabledPlugins` and `extraKnownMarketplaces` keys so no plugin returns unscanned; then run step 5 again: the installer keeps your keys and adds back any Kaizen hook entry the file lacks.
+
+## External tools
+`tools/install/deps.json` declares the tools Kaizen needs outside this repository, each with a tier, a check, a pinned version, install commands per platform (Windows first, Linux and WSL second), MCP registration and a verify step; `catalog/external-tools.md` says why each one is there. The installer handles them in step 5; the doctor reads the same file.
+
+- Required (Node, Git, Claude Code, Engram): the doctor reports a missing one as `BROKEN` and exits 5. Engram is required because the memory rules depend on it. Git and Node are manual steps on every platform.
+- Recommended (Codex, rtk, gh, chrome-qa) and optional (context7, ccstatusline): a missing one is `MISSING` with its fallback, never an error.
+- An MCP entry you already have under the same name is kept as yours, never replaced.
 
 ## Adapters
-Every adapter is optional. Kaizen works without it, using the fallback below; the doctor reports a missing one as `MISSING` with its fallback, never as an error.
+These are not external tools; each is optional and the doctor reports a missing one as `MISSING` with its fallback.
 
 | Adapter | Fallback when absent |
 | --- | --- |
-| Engram (memory MCP server) | `tools/memory-fallback`: file-based memory with the same project and topic keys; it did not run when Engram failed (not yet practiced) |
-| Codex (second audit) | the `validator` agent runs the second audit |
-| rtk, context7, chrome-qa | none needed; command output is not condensed, library docs come from the web research agent, browser QA is skipped |
 | ponytail plugin | the vendored skill `skills/ponytail`, which the installer adds only when the plugin is not enabled; either source is enough |
 | skill-router | none needed; Claude Code matches skills by their description |
 

@@ -1,0 +1,138 @@
+{
+  "tools": [
+    {
+      "name": "node",
+      "tier": "required",
+      "why": "runs every Kaizen hook, check and tool",
+      "check": { "argv": ["node", "--version"], "ranges": [["20.19.0", "21.0.0"], ["22.12.0", "23.0.0"], ["23.0.0", null]] },
+      "install": {
+        "win32": { "channel": "manual", "steps": ["install Node.js 20.19 or newer (22.12 or newer on the 22 line) from the official Node.js site"] },
+        "linux": { "channel": "manual", "steps": ["install Node.js 20.19 or newer (22.12 or newer on the 22 line) with your package manager or nvm"] }
+      },
+      "doctor": { "node": true }
+    },
+    {
+      "name": "git",
+      "tier": "required",
+      "why": "clones and updates Kaizen, and every commit goes through it",
+      "check": { "argv": ["git", "--version"], "min": "2.40.0" },
+      "install": {
+        "win32": { "channel": "manual", "steps": ["run winget install --id Git.Git --exact (its installer asks for administrator rights, so Kaizen never runs it)"] },
+        "linux": { "channel": "manual", "steps": ["run sudo apt install git (or the package manager of your distribution)"] }
+      },
+      "doctor": { "bin": "git" }
+    },
+    {
+      "name": "claude-code",
+      "tier": "required",
+      "why": "the agent that loads the Kaizen core, skills, agents and hooks",
+      "check": { "argv": ["claude", "--version"], "min": "2.1.295" },
+      "pinned": "2.1.348",
+      "install": {
+        "win32": { "channel": "npm", "argv": ["npm", "install", "-g", "@anthropic-ai/claude-code@2.1.348"] },
+        "linux": { "channel": "npm", "argv": ["npm", "install", "-g", "@anthropic-ai/claude-code@2.1.348"] }
+      },
+      "doctor": { "bin": "claude" }
+    },
+    {
+      "name": "engram",
+      "tier": "required",
+      "why": "persistent memory; Kaizen saves and recalls decisions, findings and handoffs through it",
+      "check": { "argv": ["engram", "version"], "min": "3.7.2" },
+      "pinned": "3.7.2",
+      "install": {
+        "win32": { "channel": "github-release", "repo": "Gentleman-Programming/engram", "tag": "v3.7.2", "asset": "engram_3.7.2_windows_amd64.zip", "checksums": "checksums.txt", "bin": "engram.exe", "arch": "x64" },
+        "linux": { "channel": "github-release", "repo": "Gentleman-Programming/engram", "tag": "v3.7.2", "asset": "engram_3.7.2_linux_amd64.tar.gz", "checksums": "checksums.txt", "bin": "engram", "arch": "x64" }
+      },
+      "configure": { "mcp": { "name": "engram", "argv": ["{bin}", "mcp", "--tools=agent"] } },
+      "verify": { "argv": ["claude", "mcp", "get", "engram"] },
+      "doctor": { "mcp": "engram" }
+    },
+    {
+      "name": "codex",
+      "tier": "recommended",
+      "why": "second model for the read-only audits",
+      "fallback": "fallback: the validator agent runs the second audit",
+      "check": { "argv": ["codex", "--version"], "min": "0.174.0" },
+      "pinned": "0.174.0",
+      "install": {
+        "win32": { "channel": "npm", "argv": ["npm", "install", "-g", "@openai/codex@0.174.0"] },
+        "linux": { "channel": "npm", "argv": ["npm", "install", "-g", "@openai/codex@0.174.0"] }
+      },
+      "doctor": { "bin": "codex" },
+      "manual": ["run codex login (the login is yours, Kaizen never reads or writes it)", "run CODEX_HOME={secondHome} codex login for the second account"]
+    },
+    {
+      "name": "rtk",
+      "tier": "recommended",
+      "why": "condenses command output to save tokens",
+      "fallback": "fallback: none needed, command output is just not condensed",
+      "check": { "argv": ["rtk", "--version"], "min": "1.1.0" },
+      "pinned": "1.1.0",
+      "install": {
+        "win32": { "channel": "github-release", "repo": "rtk-ai/rtk", "tag": "v1.1.0", "asset": "rtk-x86_64-pc-windows-msvc.zip", "checksums": "checksums.txt", "bin": "rtk.exe", "arch": "x64" },
+        "linux": { "channel": "github-release", "repo": "rtk-ai/rtk", "tag": "v1.1.0", "asset": "rtk-x86_64-unknown-linux-musl.tar.gz", "checksums": "checksums.txt", "bin": "rtk", "arch": "x64" }
+      },
+      "doctor": { "bin": "rtk" },
+      "manual": ["add the rtk PreToolUse hook for Claude Code as the rtk documentation describes (run rtk hook claude for its entry)"]
+    },
+    {
+      "name": "gh",
+      "tier": "recommended",
+      "why": "GitHub CLI for pull requests and issues",
+      "fallback": "fallback: none needed, GitHub work goes through git and the web",
+      "check": { "argv": ["gh", "--version"], "min": "2.103.3" },
+      "pinned": "2.103.3",
+      "install": {
+        "win32": { "channel": "github-release", "repo": "cli/cli", "tag": "v2.103.3", "asset": "gh_2.103.3_windows_amd64.zip", "checksums": "gh_2.103.3_checksums.txt", "bin": "gh.exe", "arch": "x64" },
+        "linux": { "channel": "github-release", "repo": "cli/cli", "tag": "v2.103.3", "asset": "gh_2.103.3_linux_amd64.tar.gz", "checksums": "gh_2.103.3_checksums.txt", "bin": "gh", "arch": "x64" }
+      },
+      "doctor": { "bin": "gh" },
+      "manual": ["run gh auth login", "run gh auth setup-git"]
+    },
+    {
+      "name": "chrome-qa",
+      "tier": "recommended",
+      "why": "browser QA through one Chrome profile with remote debugging on port 9222",
+      "fallback": "optional; browser QA is skipped",
+      "check": { "mcp": "chrome-qa" },
+      "pinned": "1.10.1",
+      "install": {
+        "win32": { "channel": "npm", "argv": ["npm", "install", "-g", "chrome-devtools-mcp@1.10.1"] },
+        "linux": { "channel": "npm", "argv": ["npm", "install", "-g", "chrome-devtools-mcp@1.10.1"] }
+      },
+      "configure": { "mcp": { "name": "chrome-qa", "argv": ["node", "{npmroot}/chrome-devtools-mcp/build/src/bin/chrome-devtools-mcp.js", "--browser-url=http://127.0.0.1:9222"] } },
+      "verify": { "argv": ["claude", "mcp", "get", "chrome-qa"] },
+      "doctor": { "mcp": "chrome-qa" }
+    },
+    {
+      "name": "context7",
+      "tier": "optional",
+      "why": "up-to-date library documentation",
+      "fallback": "optional; library docs come from the web research agent",
+      "check": { "mcp": "context7" },
+      "pinned": "2.2.5",
+      "install": {
+        "win32": { "channel": "npm", "argv": ["npm", "install", "-g", "@upstash/context7-mcp@2.2.5"] },
+        "linux": { "channel": "npm", "argv": ["npm", "install", "-g", "@upstash/context7-mcp@2.2.5"] }
+      },
+      "configure": { "mcp": { "name": "context7", "argv": ["node", "{npmroot}/@upstash/context7-mcp/dist/index.js"] } },
+      "verify": { "argv": ["claude", "mcp", "get", "context7"] },
+      "doctor": { "mcp": "context7" }
+    },
+    {
+      "name": "ccstatusline",
+      "tier": "optional",
+      "why": "status line for Claude Code",
+      "fallback": "optional; the default status line is used",
+      "check": { "argv": ["npm", "ls", "-g", "--depth=0", "--json", "ccstatusline"], "min": "2.2.33" },
+      "pinned": "2.2.33",
+      "install": {
+        "win32": { "channel": "npm", "argv": ["npm", "install", "-g", "ccstatusline@2.2.33"] },
+        "linux": { "channel": "npm", "argv": ["npm", "install", "-g", "ccstatusline@2.2.33"] }
+      },
+      "doctor": { "bin": "ccstatusline" },
+      "manual": ["set statusLine in settings.json to run ccstatusline (Kaizen never edits that value)"]
+    }
+  ]
+}

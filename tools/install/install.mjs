@@ -4,7 +4,9 @@
 // Usage: node tools/install/install.mjs [--target <dir>] [--overlay <dir>] [--plan] [--yes] [--uninstall]
 // Default target: <home>/.claude. Without --yes and without --plan the plan is printed and nothing is written (exit 2).
 // Exit: 0 done, 1 stopped (message printed, nothing written: the whole plan is built and checked before the first write),
-// 2 usage error or --yes missing.
+// 2 usage error or --yes missing, 5 a required external tool could not be installed (the Kaizen install is kept).
+// External tools (tools/install/deps.json): on <home>/.claude the plan also lists them and --yes installs the missing ones after
+// the Kaizen files; see tools/install/deps.mjs. A scratch or project target never runs the tool layer.
 // Owned paths (all relative to the target): the core block in CLAUDE.md, skills/<name>/**, agents/*, kaizen/hooks/**,
 // kaizen/tools/**, the Kaizen hook entries of settings.json and kaizen/manifest.json. Nothing else is ever touched.
 // With --overlay <dir> (a private folder with owner-rules.md, about-me.md, RTK.md and output-styles/*.md) CLAUDE.md is the owner
@@ -16,6 +18,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { layerFor } from './deps.mjs';
 
 const START = '<!-- kaizen-core:start -->';
 const END = '<!-- kaizen-core:end -->';
@@ -629,22 +632,40 @@ export function execute(argv, now = new Date()) {
   if (dir && !fs.lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return { code: 2, out, err: `${USAGE}\n--overlay ${dir} must be an existing folder, not a link` };
   if (dir && nested(dir, t)) return { code: 2, out, err: `${USAGE}\n--overlay ${dir} must not be the target, contain it or sit inside it` };
   try {
+    // The external tools layer is checked first, with the Kaizen plan, so a bad fake or overlay file stops the run before any write.
+    let layer = null;
+    let tools = null;
+    const stamp = stampOf(now);
+    try {
+      layer = o.uninstall ? null : layerFor(t);
+      tools = layer?.plan(dir) ?? null;
+    } catch (e) { throw new Stop(e.message); }
     const overlay = dir ? { ...readOverlay(dir), dir } : undefined;
-    const actions = o.uninstall ? planUninstall(t, stampOf(now)) : planInstall(t, KAIZEN, stampOf(now), now, overlay);
-    if (o.plan) return { code: 0, out: actions.map((a) => a.line) };
-    if (!o.yes) return { code: 2, out: [...actions.map((a) => a.line), 'rerun with --yes to apply'] };
+    const actions = o.uninstall ? planUninstall(t, stamp) : planInstall(t, KAIZEN, stamp, now, overlay);
+    const lines = [...actions.map((a) => a.line), ...(tools?.lines ?? [])];
+    if (o.plan) return { code: 0, out: lines };
+    if (!o.yes) return { code: 2, out: [...lines, 'rerun with --yes to apply'] };
     for (const a of actions) {
       const r = a.run?.();
       out.push(typeof r === 'string' ? r : a.line);
     }
     if (o.uninstall) return { code: 0, out };
+    let toolFailed = false;
+    if (tools) {
+      const backupDir = resolveIn(t, `kaizen/backups/${stamp}`);
+      const r = layer.apply(tools, { stamp, backupDir, recordFile: path.join(backupDir, 'external-tools.json') });
+      out.push(...r.lines, ...r.manual);
+      toolFailed = r.requiredFailed;
+    }
     // The doctor reads <home>/.claude only.
-    if (path.basename(t) !== '.claude') return { code: 0, out: [...out, 'doctor skipped: target is not a .claude folder'] };
+    if (path.basename(t) !== '.claude') return { code: toolFailed ? 5 : 0, out: [...out, 'doctor skipped: target is not a .claude folder'] };
     // Exit 3 means some adapter is unknown, which is normal in a scratch target; exit 4 means only liveness failed (components
-    // not live yet), which the doctor lines report and a fresh install cannot fix.
+    // not live yet), which the doctor lines report and a fresh install cannot fix. Exit 5 (a required external tool is absent) is
+    // kept only when the tool layer ran; a scratch or project install cannot fix it.
     const d = spawnSync(process.execPath, [`${KAIZEN}/checks/doctor.mjs`, '--home', path.dirname(t), '--kaizen', KAIZEN], { encoding: 'utf8' });
     out.push(d.stdout.trimEnd());
-    return { code: d.status === 3 || d.status === 4 ? 0 : d.status ?? 1, out, err: d.stderr };
+    const code = d.status === 3 || d.status === 4 || (d.status === 5 && !tools) ? 0 : d.status ?? 1;
+    return { code: code === 1 ? 1 : toolFailed ? 5 : code, out, err: d.stderr };
   } catch (e) {
     return e instanceof Stop ? { code: 1, out: [...out, e.message] } : { code: 1, out, err: e.message };
   }

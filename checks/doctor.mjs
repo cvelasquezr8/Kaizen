@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 // Read-only check of a Kaizen install. Prints one line per item: `OK|BROKEN|UNKNOWN|MISSING <item>: <detail>`.
-// Items (core, skills, skill-dirs, agents, hooks, tools) are OK or BROKEN. Adapters (Engram, Codex, rtk, skill-router,
-// MCP servers, ponytail, pi) are OK or MISSING with the fallback that applies; an adapter is BROKEN only when it is
-// configured but cannot work (an MCP entry with no runnable command or url, a Kaizen manifest that owns paths under ~/.pi).
+// Items (core, skills, skill-dirs, agents, hooks, tools) are OK or BROKEN. External tools come from the `doctor` entries of
+// tools/install/deps.json: a required one (node, git, claude-code, engram) that is absent is BROKEN, a recommended or optional
+// one is MISSING with the fallback that applies; deps.json missing or invalid is one UNKNOWN external-tools line. Adapters
+// (skill-router, ponytail, pi) are OK or MISSING; an adapter is BROKEN only when it is configured but cannot work (an MCP
+// entry with no runnable command or url, a Kaizen manifest that owns paths under ~/.pi). No tool command runs.
 // Guards (hooks of the snippet registered with onFailure "block"): one line each, `OK guard-<name>: <mode>`; BROKEN when the
 // installed script is missing, fails a harmless smoke input, or Claude Code is older than 2.1.295 (it ignores onFailure);
 // UNKNOWN when the Claude Code version cannot be read (KAIZEN_CLAUDE_VERSION replaces `claude --version`, tests only).
@@ -18,8 +20,9 @@
 // `liveness` runs checks/liveness.mjs from the Kaizen folder (7-day window): OK when every component is live or excepted,
 // BROKEN when one is not (each non-OK component line follows it), UNKNOWN when the check cannot run, BROKEN when the file is
 // missing or cannot be loaded (a broken install).
-// Exit:  1 any item BROKEN, else 4 when liveness is the only BROKEN item (components not live: the install still succeeds),
-//        else 3 any item UNKNOWN, else 0. 2 for a usage error. Nothing is written to the profile (the guard smoke input runs
+// Exit:  1 any item BROKEN, else 5 when only required external tools are missing (besides liveness), else 4 when liveness is
+//        the only BROKEN item (components not live: the install still succeeds), else 3 any item UNKNOWN, else 0. 2 for a
+//        usage error. KAIZEN_NODE_VERSION replaces the node version (tests only). Nothing is written to the profile (the guard smoke input runs
 //        in a temporary folder that is removed).
 import fs from 'node:fs';
 import os from 'node:os';
@@ -27,6 +30,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { resolveBin } from '../tools/codex-audit/codex-audit.mjs';
+import { loadManifest, meets, versionOf } from '../tools/install/deps.mjs';
 
 const START = '<!-- kaizen-core:start -->';
 const END = '<!-- kaizen-core:end -->';
@@ -58,11 +62,11 @@ const claude = path.join(home, '.claude');
 
 const results = [];
 // fn returns [status, detail, extra lines printed under the item, soft]; any error it throws (a file that cannot be read)
-// makes the item UNKNOWN. A soft BROKEN item alone exits 4 instead of 1.
+// makes the item UNKNOWN. A soft BROKEN item alone exits 4 (true: liveness) or 5 ('required': a required tool is absent), not 1.
 function check(item, fn) {
   let r;
   try { r = fn(); } catch (e) { r = ['UNKNOWN', `cannot check: ${e.message}`]; }
-  results.push({ status: r[0], item, detail: String(r[1]).replace(/\s+/g, ' '), extra: r[2] ?? [], soft: r[3] === true });
+  results.push({ status: r[0], item, detail: String(r[1]).replace(/\s+/g, ' '), extra: r[2] ?? [], soft: r[3] ?? false });
 }
 
 // Text of a file (UTF-16 with a BOM is decoded, a UTF-8 BOM is dropped), or null when it does not exist. Any other error
@@ -388,22 +392,30 @@ function mcpProblem(entry) {
   if (c !== undefined && !(path.isAbsolute(c) ? isFile(c) || resolveBin(c) : !/[\\/]/.test(c) && resolveBin(c))) return 'command is not on PATH and not an existing absolute path';
   return null;
 }
-for (const [item, fallback] of [
-  ['engram', 'fallback: tools/memory-fallback (file-based memory, same project and topic keys)'],
-  ['context7', 'optional; library docs come from the web research agent'],
-  ['chrome-qa', 'optional; browser QA is skipped'],
-]) {
-  check(item, () => {
+// External tools: one line per deps.json entry that has a `doctor` field. An absent required tool is BROKEN with the soft
+// code 'required' (exit 5); an absent recommended or optional one is MISSING with its fallback.
+let toolList = null;
+try { toolList = loadManifest(path.join(kaizen, 'tools', 'install', 'deps.json')).tools; } catch { /* reported as one line */ }
+if (!toolList) check('external-tools', () => ['UNKNOWN', 'tools/install/deps.json is missing or invalid']);
+for (const t of toolList ?? []) {
+  const d = t.doctor;
+  if (!d) continue;
+  const absent = (why) => (t.tier === 'required' ? ['BROKEN', `${why}; run the installer with --yes`, [], 'required'] : ['MISSING', t.fallback]);
+  check(t.name, () => {
+    if (d.node) {
+      const have = process.env.KAIZEN_NODE_VERSION ?? process.version;
+      const v = versionOf(have);
+      return v && meets(t.check, v) ? ['OK', have] : ['BROKEN', `${have} is outside the supported versions; install a supported Node.js`, [], 'required'];
+    }
+    if (d.bin) return resolveBin(d.bin) ? ['OK', 'present'] : absent(`${d.bin} is not on PATH`);
     const unreadable = mcpFiles.find(([, j]) => j.error);
     if (unreadable) return ['UNKNOWN', `cannot read ${unreadable[0]}: ${unreadable[1].error}`];
     const servers = Object.assign({}, ...mcpFiles.map(([, j]) => (isObject(j.data?.mcpServers) ? j.data.mcpServers : {})));
-    if (!Object.hasOwn(servers, item)) return ['MISSING', fallback];
-    const problem = mcpProblem(servers[item]);
+    if (!Object.hasOwn(servers, d.mcp)) return absent('MCP server is not configured');
+    const problem = mcpProblem(servers[d.mcp]);
     return problem ? ['BROKEN', `MCP server is configured but ${problem}`] : ['OK', 'MCP server configured'];
   });
 }
-adapter('codex', () => resolveBin('codex'), 'fallback: the validator agent runs the second audit');
-adapter('rtk', () => resolveBin('rtk'), 'fallback: none needed, command output is just not condensed');
 adapter('skill-router', () => isFile(path.join(claude, 'skill-router', 'router.mjs')), 'optional adapter; without it Claude Code matches skills by their description');
 // Two sources, either is enough: the plugin (enabled in settings.json) and the vendored skill (installed with the Kaizen skills).
 check('ponytail', () => {
@@ -444,6 +456,7 @@ check('liveness', () => {
 });
 
 for (const r of results) console.log([`${r.status} ${r.item}: ${r.detail}`, ...r.extra].join('\n'));
-// 4: only liveness failed. The components are not live yet, which is not a broken install, so the installer accepts it.
+// 5: a required external tool is absent and nothing else is hard-broken. 4: only liveness failed; the components are not live
+// yet, which is not a broken install, so the installer accepts it.
 const broken = results.filter((r) => r.status === 'BROKEN');
-process.exitCode = broken.some((r) => !r.soft) ? 1 : broken.length ? 4 : results.some((r) => r.status === 'UNKNOWN') ? 3 : 0;
+process.exitCode = broken.some((r) => !r.soft) ? 1 : broken.some((r) => r.soft === 'required') ? 5 : broken.length ? 4 : results.some((r) => r.status === 'UNKNOWN') ? 3 : 0;
