@@ -702,6 +702,54 @@ test('rollback a record with a foreign check runs nothing', () => {
   assert.deepEqual(lines, ['keep claude-code: recorded check differs from deps.json']);
 });
 
+// A record is data on disk: a null check or a package it names never widens what the plan runs.
+const rollbackOf = (tools) => {
+  const w = world();
+  const file = `${w.home}/record.json`;
+  write(file, JSON.stringify({ ...rbRecord(), home: w.home, userPath: null, tools }));
+  return { lines: deps.rollbackPlan(file, { run: w.run }), calls: w.run.calls };
+};
+const recorded = (name) => rbRecord().tools.find((t) => t.name === name);
+
+test('rollback a null check record runs nothing', () => {
+  const { lines, calls } = rollbackOf([{ ...recorded('claude-code'), check: null }, { ...recorded('chrome-qa'), name: 'not-in-the-manifest' }]);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(lines, ['keep claude-code: recorded check differs from deps.json', 'keep not-in-the-manifest: recorded check differs from deps.json']);
+});
+
+test('rollback a foreign npm package runs nothing', () => {
+  const { lines, calls } = rollbackOf([{ ...recorded('chrome-qa'), package: 'not-the-manifest-package' }]);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(lines, ['keep chrome-qa: recorded check differs from deps.json']);
+});
+
+test('rollback package starting with a dash is refused', () => {
+  const w = world();
+  const now = deps.observeCurrent({ home: w.home, tools: [{ ...recorded('chrome-qa'), package: '--json' }] }, w.run);
+  assert.deepEqual(w.run.calls, []);
+  assert.deepEqual(now.versions, {});
+});
+
+test('rollback plan runner ignores the record home', () => {
+  const recordHome = tmp();
+  const ownHome = tmp();
+  const marker = `${tmp()}/ran.txt`;
+  const win = process.platform === 'win32';
+  write(`${recordHome}/.local/bin/claude${win ? '.cmd' : ''}`, win ? `@echo off\r\necho ran> "${marker.replace(/\//g, '\\')}"\r\n` : `#!/bin/sh\necho ran > "${marker}"\n`);
+  if (!win) fs.chmodSync(`${recordHome}/.local/bin/claude`, 0o755);
+  const file = `${tmp()}/record.json`;
+  write(file, JSON.stringify({ ...rbRecord(), home: recordHome, userPath: null, tools: [recorded('claude-code')] }));
+  const saved = { USERPROFILE: process.env.USERPROFILE, HOME: process.env.HOME };
+  Object.assign(process.env, { USERPROFILE: ownHome, HOME: ownHome });
+  try {
+    const r = deps.main(['--rollback-plan', file], { PATH: '', PATHEXT: '.CMD' });
+    assert.equal(r.code, 0, r.err);
+    assert.ok(!fs.existsSync(marker), 'a tool from the record home was run');
+  } finally {
+    for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+  }
+});
+
 // ---- installer wiring ----
 // The installer runs in this process against the real Kaizen clone and a scratch target; the layer answers from a fake file.
 const FAKE_ENV = 'KAIZEN_DEPS_FAKE';

@@ -28,7 +28,7 @@ const SECRET_KEY = /token|secret|passw|apikey|api_key|credential/i;
 // A resolved path that reaches a command line must not carry a character a shell would act on.
 const UNSAFE_PATH = /["%^&|<>]/;
 const T = { check: 30000, download: 300000, install: 900000, mcp: 120000 };
-const NPM_PACKAGE = /^(@[a-z0-9._-]+\/)?[a-z0-9._-]+$/;
+const NPM_PACKAGE = /^(@[a-z0-9._-]+\/)?[a-z0-9._][a-z0-9._-]*$/;
 const EMPTY_LOCAL = { add: [], skip: [], values: {} };
 
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -633,8 +633,13 @@ export function rollbackPlan(file, { run, manifest = loadManifest() }) {
   let record;
   try { record = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { throw new Error('the record cannot be read'); }
   if (record?.format !== 1 || !Array.isArray(record.tools) || !isString(record.home)) throw new Error('not a run record');
-  // A record is data on disk: it never decides which command runs. A recorded check that is not the manifest's runs nothing.
-  const foreign = record.tools.filter((t) => t.check && JSON.stringify(t.check) !== JSON.stringify(manifest.tools.find((m) => m.name === t.name)?.check.argv));
+  // A record is data on disk: it never decides which command runs. A tool whose recorded check (null included) or npm package
+  // is not the manifest's runs nothing.
+  const packagesOf = (m) => Object.values(m.install ?? {}).map((e) => (e.channel === 'npm' ? packageOf(e.argv, m.pinned) : null));
+  const foreign = record.tools.filter((t) => {
+    const m = manifest.tools.find((x) => x.name === t.name);
+    return !m || JSON.stringify(t.check ?? null) !== JSON.stringify(m.check.argv ?? null) || !(m.install ? packagesOf(m) : [null]).includes(t.package ?? null);
+  });
   const trusted = { ...record, tools: record.tools.filter((t) => !foreign.includes(t)) };
   return [...foreign.map((t) => `keep ${t.name}: recorded check differs from deps.json`), ...rollbackSteps(trusted, observeCurrent(trusted, run))];
 }
@@ -681,8 +686,7 @@ export function layerFor(target, env = process.env) {
 export function main(argv, env = process.env) {
   if (argv.length !== 2 || argv[0] !== '--rollback-plan') return { code: 2, out: [], err: 'usage: node tools/install/deps.mjs --rollback-plan <external-tools.json>' };
   try {
-    const home = JSON.parse(fs.readFileSync(argv[1], 'utf8')).home;
-    const run = env.KAIZEN_DEPS_FAKE ? fakeRunner(loadFake(env.KAIZEN_DEPS_FAKE)) : realRunner(home, env);
+    const run = env.KAIZEN_DEPS_FAKE ? fakeRunner(loadFake(env.KAIZEN_DEPS_FAKE)) : realRunner(os.homedir(), env);
     return { code: 0, out: rollbackPlan(argv[1], { run }) };
   } catch (e) {
     return { code: 1, out: [], err: e.message };
