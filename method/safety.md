@@ -16,6 +16,7 @@ Core rule: see CORE.md, Never and Safety. This file adds only what CORE.md does 
 - History before deleting work branches or worktrees: the item folder gets `history/` with one `git bundle` per repo holding only the item's commits (`git bundle create history/<repo>.bundle <branches> ^<merge-base>`), a readable `HISTORY.md` (each commit with hash, date, author, full message and files, oldest first), a `README.md` with the restore command (`git fetch <bundle> 'refs/heads/*:refs/heads/*'`) and, when needed, uncommitted changes as a `.patch`. Test it first (`git bundle verify`, then fetch into temporary refs and compare each branch hash), commit it, and only then delete branches and worktrees, with the owner's OK.
 - Tests after delivery run on the target branch, not on the feature branches.
 - Push and pull request creation are the owner's order, never a default step.
+- Before an install or a push that follows a batch of parallel units, run the whole test suite once on a clean worktree of the candidate commit, repo root pinned to that worktree and git fsmonitor off (Kaizen: `node --test $(git ls-files '*.test.mjs')` with `KAIZEN_ROOT` set to the worktree); each unit's focused tests miss what the units break together. (not yet practiced)
 
 ## Worktrees
 - Work in another repository goes in a fresh worktree based on that repository's main, never in a checkout someone else may be using.
