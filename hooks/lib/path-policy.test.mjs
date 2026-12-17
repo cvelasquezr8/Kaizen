@@ -210,6 +210,45 @@ test('realpath cache: off by default', { skip: CACHE_ON }, () => {
   assert.equal(child(COUNT_REALPATH, 'off', ...files).length, 2 * segments, 'one resolve per existing segment per call');
 });
 
+// argv: policy url, 'on' | 'off', prefix, word 1 (missing, under the prefix), word 2 (through a junction under the prefix).
+// The first realpath of the prefix fails once with EBUSY, like a file locked by another process for a moment.
+const TRANSIENT_REALPATH = `
+import fs from 'node:fs';
+const [, , url, mode, prefix, word1, word2] = process.argv;
+const same = (a, b) => a.replace(/\\\\/g, '/').toLowerCase() === b.replace(/\\\\/g, '/').toLowerCase();
+const native = fs.realpathSync.native;
+let thrown = false;
+const missingCalls = [];
+fs.realpathSync.native = (p, ...rest) => {
+  if (same(p, word1)) missingCalls.push(p);
+  if (!thrown && same(p, prefix)) { thrown = true; throw Object.assign(new Error('busy'), { code: 'EBUSY' }); }
+  return native(p, ...rest);
+};
+const policy = await import(url);
+if (mode === 'on') policy.enablePathCache();
+const first = policy.sensitiveKind(word1);
+const second = policy.sensitiveKind(word2);
+policy.sensitiveKind(word1);
+policy.sensitiveKind(word1);
+fs.realpathSync.native = native;
+console.log(JSON.stringify({ first, second, thrown, missingCalls: missingCalls.length }));
+`;
+
+test('realpath cache: a transient realpath error is not cached', { skip: CACHE_ON }, () => {
+  const dir = path.join(root, 'transient');
+  const prefix = path.join(dir, 'p');
+  const secrets = path.join(dir, 'secrets');
+  for (const d of [prefix, secrets]) fs.mkdirSync(d, { recursive: true });
+  fs.symlinkSync(secrets, path.join(prefix, 'alias'), 'junction');
+  const args = [prefix, path.join(prefix, 'a'), path.join(prefix, 'alias', 'x')];
+  const off = child(TRANSIENT_REALPATH, 'off', ...args);
+  const on = child(TRANSIENT_REALPATH, 'on', ...args);
+  assert.ok(off.thrown && on.thrown, 'the injected error fired in both runs');
+  assert.equal(off.second, 'secrets-folder', 'with the cache off the junction is followed');
+  assert.equal(on.second, off.second, 'a transient error on the shared prefix must not stop later words from following links');
+  assert.equal(on.missingCalls, 1, 'a missing path is cached after its first failed resolve');
+});
+
 test('path matrix with the cache on', { skip: CACHE_ON }, () => {
   // This file again, with the cache turned on at the top: every assertion above must hold the same as with the cache off.
   const env = { ...process.env, PATH_POLICY_TEST_CACHE: '1' };

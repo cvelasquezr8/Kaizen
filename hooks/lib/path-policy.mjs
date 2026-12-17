@@ -22,8 +22,10 @@ const HOME = /^(?:~|%(?:userprofile|home)%|\$(?:home|userprofile)|\$\{(?:home|us
 const joinPath = (a, b) => (a.endsWith('/') ? a + b : `${a}/${b}`);
 const clean = (p) => p.replace(/\\/g, '/').replace(/^[A-Za-z]:/, (d) => d.toLowerCase());
 
-// Opt-in memory cache of disk resolves, keyed by the exact string handed to realpath. A failed resolve is cached too, so it stays
-// failed. Never written to disk and never shared: it lives and dies with one process.
+// Opt-in memory cache of disk resolves, keyed by the exact string handed to realpath. A path that does not exist (ENOENT, ENOTDIR)
+// is cached as failed too, so it stays failed. Any other error (EBUSY, EPERM, EMFILE) may be transient and is never cached: it
+// would otherwise make every later word under that prefix resolve as written, so links would not be followed. Never written to
+// disk and never shared: it lives and dies with one process.
 let cache = null;
 const FAILED = Symbol('realpath failed');
 export function enablePathCache() {
@@ -39,7 +41,7 @@ function realpath(p) {
     cache?.set(p, r);
     return r;
   } catch (e) {
-    cache?.set(p, FAILED);
+    if (e.code === 'ENOENT' || e.code === 'ENOTDIR') cache?.set(p, FAILED);
     throw e;
   }
 }
