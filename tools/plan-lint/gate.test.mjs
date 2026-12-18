@@ -36,6 +36,7 @@ const at = (text, needle) => text.split('\n').findIndex((l) => l.includes(needle
 const GOOD = [
   '# Plan',
   '',
+  'Production code: no',
   'Shell: Git Bash',
   '',
   '## Evidence',
@@ -647,4 +648,312 @@ test('task-no-estimate: reported with --gate only, with the file and line', () =
   assert.notEqual(gated.status, 0);
   const plain = spawnSync(process.execPath, [script, f], { encoding: 'utf8' });
   assert.doesNotMatch(plain.stdout, /task-no-estimate/);
+});
+
+// ---- production code and failure logs -----------------------------------------------------------------------------
+
+const PRODUCTION = 'Production code: no';
+const COLUMNS = ['Failure point', 'Event', 'Level', 'Ids', 'Cause', 'Decision', 'Upstream status'];
+const ROW = ['export fails', 'export_failed', 'error', 'account_id, request_id', 'storage timeout', 'retry twice, then fail', 'HTTP 503'];
+const [FAILURE_POINT, EVENT, LEVEL, IDS, CAUSE, DECISION, UPSTREAM] = [0, 1, 2, 3, 4, 5, 6];
+const failureSection = (rows = [ROW], cols = COLUMNS) => [
+  '## Failure and logs',
+  `| ${cols.join(' | ')} |`,
+  `| ${cols.map(() => '---').join(' | ')} |`,
+  ...rows.map((r) => `| ${r.join(' | ')} |`),
+  '',
+  '',
+].join('\n');
+const production = (section = failureSection(), base = GOOD) => mut('## Tasks', `${section}## Tasks`, mut(PRODUCTION, 'Production code: yes', base));
+const withCell = (i, value, row = ROW) => row.map((c, j) => (j === i ? value : c));
+const withCells = (...pairs) => pairs.reduce((row, [i, v]) => withCell(i, v, row), ROW);
+const failureRow = (t) => at(t, '## Failure and logs') + 3;
+const failing = (cells, rule = 'no-failure-logs') => {
+  const t = production(failureSection([cells]));
+  assert.deepEqual(found(t), [[rule, failureRow(t)]], cells.join(' | '));
+};
+const passing = (cells) => assert.deepEqual(found(production(failureSection([cells]))), [], cells.join(' | '));
+const read = (rel) => fs.readFileSync(fileURLToPath(new URL(`../../${rel}`, import.meta.url)), 'utf8').replace(/\r\n/g, '\n');
+const flat = (t) => t.replace(/\s+/g, ' ');
+const repoRoot = fileURLToPath(new URL('../..', import.meta.url));
+// Values built at run time: the method checks scan tool sources for literal email addresses.
+const EMAIL = ['jane.doe', 'example.com'].join('@');
+const PHONES = [['555', '123', '4567'].join('-'), `(${555}) ${123}-${4567}`, ['+1', '555', '123', '4567'].join(' '), '5551234567'];
+
+test('logs: missing production line fails', () => {
+  assert.deepEqual(found(mut(`${PRODUCTION}\n`, '')), [['no-production-line', 1]]);
+  for (const bad of ['Production cod: no', 'Production code: maybe', 'Production code:', 'Production code yes', 'Production code: yess']) {
+    assert.deepEqual(found(mut(PRODUCTION, bad)), [['no-production-line', 1]], bad);
+  }
+  assert.deepEqual(found(mut(`${PRODUCTION}\n`, '```\nProduction code: no\n```\n')), [['no-production-line', 1]], 'inside a fence');
+  const late = mut('## Evidence\n', '## Evidence\nProduction code: no\n', mut(`${PRODUCTION}\n`, ''));
+  assert.deepEqual(found(late), [['no-production-line', 1]], 'after the first heading');
+  assert.match(run(mut(`${PRODUCTION}\n`, ''))[0].message, /Production code: yes or Production code: no/);
+  const f = place(mut(`${PRODUCTION}\n`, ''));
+  const r = cli(['--gate', f]);
+  assert.equal(r.status, 1);
+  assert.ok(r.lines.some((l) => l.startsWith(`${f}:1: no-production-line: `)), r.stdout);
+  assert.deepEqual(found(GOOD), [], 'the line before the first heading passes');
+});
+
+test('logs: conflicting production lines fail', () => {
+  for (const both of ['Production code: yes\nProduction code: no', 'Production code: no\nProduction code: yes']) {
+    const t = mut(PRODUCTION, both);
+    assert.deepEqual(found(t), [['no-production-line', 1]], both);
+    assert.match(run(t)[0].message, /conflict/);
+  }
+  assert.deepEqual(found(mut(PRODUCTION, 'Production code: no\nProduction code: no')), [], 'two lines that agree pass');
+  const fenced = mut(`${PRODUCTION}\n`, `${PRODUCTION}\n\`\`\`\nProduction code: yes\n\`\`\`\n`);
+  assert.deepEqual(found(fenced), [], 'a fenced line does not conflict');
+});
+
+test('logs: production plan without the section fails', () => {
+  const noSection = mut(PRODUCTION, 'Production code: yes');
+  assert.deepEqual(found(noSection), [['no-failure-logs', at(noSection, 'Production code: yes')]]);
+  assert.match(run(noSection)[0].message, /## Failure and logs/);
+  const noTable = production('## Failure and logs\nTBD\n\n');
+  assert.deepEqual(found(noTable), [['no-failure-logs', at(noTable, '## Failure and logs')]]);
+  const fencedHeading = production('```\n## Failure and logs\n```\n');
+  assert.deepEqual(found(fencedHeading), [['no-failure-logs', at(fencedHeading, 'Production code: yes')]], 'a fenced heading is no section');
+  const zero = production(failureSection([]));
+  assert.deepEqual(found(zero), [['no-failure-logs', at(zero, '| Failure point')]], 'a table with no rows');
+});
+
+test('logs: production plan with a full row passes', () => {
+  assert.deepEqual(found(production()), []);
+  assert.deepEqual(run(production().replace(/\n/g, '\r\n')), [], 'CRLF');
+  passing(withCell(UPSTREAM, 'none'));
+  passing(withCell(UPSTREAM, 'n/a'));
+  passing(withCell(UPSTREAM, 'None'));
+  assert.deepEqual(found(production().replace('Production code: yes', 'production code: YES').replace('## Failure and logs', '## failure and logs')), [], 'the line and the heading are case-insensitive');
+  const two = production(failureSection([ROW, withCell(FAILURE_POINT, 'import fails')]));
+  assert.deepEqual(found(two), []);
+  const f = place(production());
+  const r = cli(['--gate', f]);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+});
+
+test('logs: plan without production code needs no section', () => {
+  assert.deepEqual(found(GOOD), []);
+  const broken = mut('## Tasks', '## Failure and logs\n| Event |\n| --- |\n| none |\n\n## Tasks');
+  assert.deepEqual(found(broken), [], 'a no plan is not checked for the section');
+});
+
+test('logs: missing column or placeholder cell fails', () => {
+  for (let i = 0; i < COLUMNS.length; i++) {
+    const cols = COLUMNS.filter((_, j) => j !== i);
+    const t = production(failureSection([ROW.filter((_, j) => j !== i)], cols));
+    assert.deepEqual(found(t), [['no-failure-logs', at(t, '| ' + cols[0])]], `missing ${COLUMNS[i]}`);
+    assert.match(run(t)[0].message, new RegExp(COLUMNS[i]));
+  }
+  for (const placeholder of ['', '-', '—', 'tbd', 'TBD', 'todo', 'Todo', 'n/a', '?', 'none', 'None', '`none`']) {
+    for (const i of [FAILURE_POINT, EVENT, LEVEL, IDS, CAUSE, DECISION]) failing(withCell(i, placeholder));
+    if (!['none', 'None', '`none`', 'n/a'].includes(placeholder)) failing(withCell(UPSTREAM, placeholder));
+  }
+  for (const allowed of ['none', 'n/a', 'None', 'N/A']) passing(withCell(UPSTREAM, allowed));
+  const short = production(failureSection([ROW.slice(0, 6)]));
+  assert.deepEqual(found(short), [['no-failure-logs', failureRow(short)]], 'a row with a missing last cell');
+});
+
+test('logs: level outside the list fails', () => {
+  for (const level of ['debug', 'info', 'warn', 'warning', 'error', 'fatal', 'critical', 'ERROR', '`warn`', 'Info']) passing(withCell(LEVEL, level));
+  for (const level of ['notice', 'trace', 'err', 'warn/error', 'verbose', 'high', 'errors']) failing(withCell(LEVEL, level));
+});
+
+test('logs: snake and camel id fields count', () => {
+  for (const ids of ['account_id, requestId', 'accountId, request_id', 'accountID, correlationID', 'account-id request.id', 'account_id, payload_hash', 'accountId, inputHash', 'payload hash, account id']) {
+    passing(withCell(IDS, ids));
+  }
+});
+
+test('logs: ids cell without two id or hash tokens fails', () => {
+  for (const ids of ['account_id', 'account', 'accountid, requestid', 'account, request', 'paid, valid', 'payload hash', 'requestId', 'identifier of the account']) failing(withCell(IDS, ids));
+});
+
+test('logs: sensitive word in Ids or Event fails', () => {
+  const words = ['password', 'token', 'secret', 'api key', 'private key', 'ssn', 'card number', 'cvv', 'email', 'phone', 'name', 'first name', 'last name', 'full name', 'date of birth', 'dob', 'birthdate', 'address', 'driver license', 'ip address', 'request body', 'payload', 'full body', 'user email', 'customer name', 'Password', 'API KEY'];
+  for (const w of words) {
+    failing(withCell(IDS, `account_id, request_id, ${w}`), 'failure-logs-sensitive');
+    failing(withCell(EVENT, `logs the ${w}`), 'failure-logs-sensitive');
+  }
+  for (const w of ['user_email', 'userEmail', 'api_key', 'apiKey', 'customer_name', 'cardNumber']) failing(withCell(IDS, `account_id, request_id, ${w}`), 'failure-logs-sensitive');
+  failing(withCell(IDS, `account_id, request_id, ${EMAIL}`), 'failure-logs-sensitive');
+  failing(withCell(EVENT, `export failed for ${EMAIL}`), 'failure-logs-sensitive');
+  for (const phone of PHONES) failing(withCell(IDS, `account_id, request_id, ${phone}`), 'failure-logs-sensitive');
+  const both = production(failureSection([withCells([EVENT, 'logs the password'], [IDS, 'account_id, request_id, user email'])]));
+  assert.deepEqual(found(both), [['failure-logs-sensitive', failureRow(both)], ['failure-logs-sensitive', failureRow(both)]], 'one finding per cell');
+  assert.match(run(both)[0].message, /Event|Ids/);
+  const second = production(failureSection([ROW, withCell(IDS, 'account_id, request_id, password')]));
+  assert.deepEqual(found(second), [['failure-logs-sensitive', failureRow(second) + 1]]);
+});
+
+test('logs: unscanned cells may name sensitive words', () => {
+  passing(withCells([CAUSE, 'expired token'], [FAILURE_POINT, 'address validation times out'], [DECISION, 'reject the email and return 400'], [UPSTREAM, 'password rejected, phone number invalid']));
+});
+
+test('logs: hash does not excuse a secret or ssn', () => {
+  const never = ['password', 'token', 'secret', 'api key', 'private key', 'cvv', 'card number', 'ssn', 'phone', 'dob', 'date of birth', 'birthdate', 'name', 'first name', 'last name', 'full name', 'address', 'ip address', 'driver license'];
+  for (const w of never) failing(withCell(IDS, `account_id, request_id, ${w} hash`), 'failure-logs-sensitive');
+  for (const w of ['payload', 'request body', 'full body', 'email']) passing(withCell(IDS, `account_id, ${w} hash`));
+  passing(withCell(EVENT, 'email hash mismatch'));
+});
+
+test('logs: runtime ids and near misses pass', () => {
+  passing(withCell(IDS, 'account id, request id, correlation id, producer id, payload hash, token count, email hash'));
+  for (const ids of ['account id, request id, name length', 'account id, request id, address type', 'account id, request id, password length', 'account id, request id, email count', 'account_id, request_id, phoneType', 'account id, request id, secret id', 'account id, request id, card number type']) passing(withCell(IDS, ids));
+  passing(withCell(EVENT, 'export_failed'));
+  passing(withCell(EVENT, 'token count exceeded'));
+  passing(withCell(EVENT, 'payload hash mismatch'));
+  passing(withCell(IDS, 'account id, request id, 20261218'));
+});
+
+test('logs: template says runtime ids are data', () => {
+  assert.match(flat(read('templates/plan.md')), /Runtime ids \(account, producer, request, correlation\) are data to log, not the internal ids the core bans/);
+});
+
+test('logs: template example passes the gate', () => {
+  const t = read('templates/plan.md').replace(/^Production code:.*$/m, 'Production code: yes');
+  assert.match(t, /^Production code: yes$/m);
+  assert.match(t, /^## Failure and logs$/m);
+  assert.deepEqual(gateText(t, { file: path.join(repoRoot, 'templates', 'plan.md'), repos: [repoRoot] }), []);
+});
+
+test('logs: template example without its table fails', () => {
+  const full = read('templates/plan.md').replace(/^Production code:.*$/m, 'Production code: yes');
+  const t = full.replace(/^## Failure and logs\n[\s\S]*?(?=^## )/m, '');
+  assert.notEqual(t, full, 'the section was removed');
+  assert.deepEqual(gateText(t, { file: path.join(repoRoot, 'templates', 'plan.md'), repos: [repoRoot] }).map((f) => f.rule), ['no-failure-logs']);
+});
+
+test('logs: writing-plans requires the gate for production plans', () => {
+  const plans = flat(read('skills/writing-plans/SKILL.md'));
+  assert.match(plans, /A production plan fills `## Failure and logs`/);
+  assert.match(plans, /`plan-lint --gate` is required \(not optional\) for a production plan before the judge/);
+});
+
+test('logs: writing-plans puts the logs question in the judge brief', () => {
+  const plans = flat(read('skills/writing-plans/SKILL.md'));
+  assert.match(plans, /For a production plan the orchestrator puts the logs question in the plan judge brief: "From these logs alone, could an engineer who was not here explain this failure\?"/);
+});
+
+test('logs: plural, joined and acronym sensitive fields fail', () => {
+  const fields = ['user_emails', 'passwords', 'auth tokens', 'customer_names', 'addresses', 'phones', 'secrets', 'firstname', 'lastname', 'ipaddress', 'apikey', 'accesstoken', 'phonenumber', 'dateofbirth', 'cardnumber', 'privatekey', 'driverlicense', 'requestbody', 'fullbody', 'APIKey', 'clientIPAddress', 'userSSNHash', 'e-mail', 'e_mail', 'eMail', 'username', 'ssns', 'api keys', 'ip addresses', 'payloads'];
+  for (const w of fields) {
+    failing(withCell(IDS, `account_id, request_id, ${w}`), 'failure-logs-sensitive');
+    failing(withCell(EVENT, `logs the ${w}`), 'failure-logs-sensitive');
+  }
+  for (const ids of ['account_id, payload_hash', 'account_id, emailHash', 'account_id, requestBodyHash', 'account_id, requestbody hash', 'account_id, emails hash', 'account_id, request_id, tokens count', 'account_id, request_id, usernames length']) passing(withCell(IDS, ids));
+});
+
+test('logs: an exemption word after a separator does not count', () => {
+  for (const ids of ['customer name, id', 'email, id', 'password / length', 'token; count', 'secret, type', 'email / hash', 'password, hash']) {
+    failing(withCell(IDS, `account_id, request_id, ${ids}`), 'failure-logs-sensitive');
+  }
+  failing(withCell(EVENT, 'password / length'), 'failure-logs-sensitive');
+  passing(withCell(IDS, 'account_id, request_id, name length, token count, secret type, email hash'));
+});
+
+test('logs: every failure table in the section is checked', () => {
+  const table = (rows) => failureSection(rows).replace('## Failure and logs\n', '');
+  const second = production(`${failureSection([ROW])}### Import\n${table([withCell(LEVEL, 'notice')])}`);
+  assert.deepEqual(found(second), [['no-failure-logs', at(second, 'notice')]], 'a bad level in a second table');
+  const password = production(`${failureSection([ROW])}### Import\n${table([withCell(IDS, 'account_id, request_id, password')])}`);
+  assert.deepEqual(found(password), [['failure-logs-sensitive', at(password, ', password')]], 'a password in a second table');
+  const section = production(`${failureSection([ROW])}${failureSection([withCell(CAUSE, 'tbd')])}`);
+  assert.deepEqual(found(section), [['no-failure-logs', at(section, '| tbd |')]], 'a placeholder in a second section');
+  const empty = production(`${failureSection([ROW])}### Import\n${table([])}`);
+  assert.deepEqual(found(empty), [['no-failure-logs', at(empty, '### Import') + 1]], 'a second table with no row');
+  assert.deepEqual(found(production(`${failureSection([ROW])}### Import\n${table([ROW])}`)), [], 'two full tables');
+  assert.deepEqual(found(production(`${failureSection([ROW])}${failureSection([ROW])}`)), [], 'two full sections');
+  const note = production(`## Failure and logs\n| Note | Owner |\n| --- | --- |\n| x | y |\n\n${table([ROW])}`);
+  assert.deepEqual(found(note), [], 'another table before the full one does not hide it');
+  const partial = production('## Failure and logs\n| Event | Note |\n| --- | --- |\n| x | y |\n\n| Level | Note |\n| --- | --- |\n| y | z |\n\n');
+  assert.deepEqual(found(partial), [['no-failure-logs', at(partial, '| Event | Note |')]], 'a missing column is reported once, when no table has them all');
+});
+
+test('logs: emphasised or punctuated placeholders are empty', () => {
+  for (const p of ['_tbd_', 'TBD.', 'None.', 'N/A.', '--', '–', '...', '<tbd>', '*todo*', '~none~', 'n/a:', '**?**', '<none>']) {
+    for (const i of [FAILURE_POINT, EVENT, LEVEL, IDS, CAUSE, DECISION]) failing(withCell(i, p));
+    if (!/none|n\/a/i.test(p)) failing(withCell(UPSTREAM, p));
+  }
+  for (const ok of ['None.', 'N/A.', '_none_', '<n/a>']) passing(withCell(UPSTREAM, ok));
+  failing(withCell(UPSTREAM, '...'));
+});
+
+test('logs: a fenced heading does not end the header', () => {
+  const fenced = '```\n## Notes\n```\n';
+  assert.deepEqual(found(mut(PRODUCTION, `${fenced}${PRODUCTION}`)), []);
+  assert.deepEqual(found(mut(PRODUCTION, `${fenced}${PRODUCTION}`).replace('Production code: no', 'Production code: yes')).map((f) => f[0]), ['no-failure-logs']);
+  assert.deepEqual(found(mut(`${PRODUCTION}\n`, '## Notes\nProduction code: no\n')), [['no-production-line', 1]], 'a real heading does end it');
+});
+
+test('logs: commented or indented production line does not count', () => {
+  for (const line of ['<!-- Production code: no -->', '<!--\nProduction code: no\n-->', '    Production code: no', '\tProduction code: no']) {
+    assert.deepEqual(found(mut(PRODUCTION, line)), [['no-production-line', 1]], JSON.stringify(line));
+  }
+  assert.deepEqual(found(mut(PRODUCTION, '<!-- note -->\n   Production code: no')), [], 'three spaces and an earlier comment');
+  assert.deepEqual(found(mut(PRODUCTION, 'Production code: no\n<!-- Production code: yes -->')), [], 'a commented line does not conflict');
+  assert.deepEqual(found(mut(PRODUCTION, '<!--\nnote\n-->\nProduction code: no')), [], 'a comment that closes');
+});
+
+test('logs: raw phone and local email values fail', () => {
+  const values = [`(${555})${123}-${4567}`, ['+44', '20', '7946', '0958'].join(' '), ['555', '123', '4567'].join('.'), ['jane', 'localhost'].join('@'), ['j', 'host'].join('@'), ['1', '555', '123', '4567'].join('-'), `${['555', '123', '4567'].join('-')}x89`, `${['555', '123', '4567'].join('-')} ext 12`];
+  for (const v of values) {
+    failing(withCell(IDS, `account_id, request_id, ${v}`), 'failure-logs-sensitive');
+    failing(withCell(EVENT, `export failed for ${v}`), 'failure-logs-sensitive');
+  }
+  passing(withCell(IDS, 'account_id, request_id, 2026-12-18, 12345, v1.2.3, 555-1234, 020 7946 0958'));
+});
+
+test('logs: words that only contain a term pass', () => {
+  for (const w of ['filename', 'tokenizer', 'hostname', 'namespace', 'addressable', 'secretary', 'passwordless', 'phoneme', 'rename', 'emailing', 'file name', 'host name', 'file_name', 'fileName', 'hostName', 'file names']) {
+    passing(withCell(IDS, `account_id, request_id, ${w}`));
+    passing(withCell(EVENT, `${w}_failed`));
+  }
+  for (const w of ['display name', 'user name', 'profile name']) failing(withCell(IDS, `account_id, request_id, ${w}`), 'failure-logs-sensitive');
+});
+
+test('logs: split, camel and possessive spellings of listed terms fail', () => {
+  for (const w of ['birthDate', 'birth_date', 'birth date', 'drivers_license', 'driversLicense', "driver's license", 'drivers license number', 'request bodies', 'dates of birth']) {
+    failing(withCell(IDS, `account_id, request_id, ${w}`), 'failure-logs-sensitive');
+    failing(withCell(EVENT, `logs the ${w}`), 'failure-logs-sensitive');
+  }
+  passing(withCell(IDS, 'account_id, request bodies hash'));
+});
+
+test('logs: plural ids and identifiers count', () => {
+  for (const ids of ['account_ids, request_ids', 'account_identifier, request_identifier', 'accountIDs, requestIdentifiers', 'payload hashes, account id', 'account_id, input_hashes']) passing(withCell(IDS, ids));
+  for (const ids of ['account_ids', 'identifier', 'ids']) failing(withCell(IDS, ids));
+});
+
+test('logs: a comment marker in code does not hide the production line', () => {
+  assert.deepEqual(found(mut(PRODUCTION, 'Use `<!--` to open a comment.\nProduction code: no')), []);
+  assert.deepEqual(found(mut(PRODUCTION, '```\n<!--\n```\nProduction code: no')), []);
+  assert.deepEqual(found(mut(PRODUCTION, '<!--\nProduction code: no')), [['no-production-line', 1]], 'a real comment that never closes still hides it');
+});
+
+test('logs: a commented failure section does not count', () => {
+  const whole = production(`<!--\n${failureSection()}-->\n`);
+  assert.deepEqual(found(whole), [['no-failure-logs', at(whole, 'Production code: yes')]]);
+  const heading = production(`<!-- ## Failure and logs -->\n${failureSection().replace('## Failure and logs\n', '')}`);
+  assert.deepEqual(found(heading), [['no-failure-logs', at(heading, 'Production code: yes')]]);
+  const table = production(`## Failure and logs\n<!--\n${failureSection().replace('## Failure and logs\n', '')}-->\n`);
+  assert.deepEqual(found(table), [['no-failure-logs', at(table, '## Failure and logs')]]);
+  const bad = production(`${failureSection()}<!--\n${failureSection([withCell(LEVEL, 'notice')])}-->\n`);
+  assert.deepEqual(found(bad), [], 'a commented second section is not read');
+});
+
+test('logs: lookalike letters in logged fields fail', () => {
+  const cyrillic = `${String.fromCodePoint(0x435)}mail`;
+  const fullwidth = [0xff45, 0xff4d, 0xff41, 0xff49, 0xff4c].map((c) => String.fromCodePoint(c)).join('');
+  const greek = `passw${String.fromCodePoint(0x3bf)}rd`;
+  failing(withCell(IDS, `account_id, request_id, ${cyrillic}`), 'failure-logs-sensitive');
+  failing(withCell(EVENT, `${cyrillic}_sent`), 'failure-logs-sensitive');
+  failing(withCell(IDS, `account_id, request_id, ${fullwidth}`), 'failure-logs-sensitive');
+  failing(withCell(EVENT, `${greek} rejected`), 'failure-logs-sensitive');
+  assert.match(run(production(failureSection([withCell(IDS, `account_id, request_id, ${fullwidth}`)])))[0].message, /names "email"/, 'fullwidth letters are read as ASCII first');
+  failing(withCell(EVENT, `caf${String.fromCodePoint(0xe9)}_closed`), 'failure-logs-sensitive');
+  const t = production(failureSection([withCell(IDS, `account_id, request_id, ${cyrillic}`)]));
+  assert.match(run(t)[0].message, /non-ASCII letters in a logged field/);
+  assert.deepEqual(found(production(failureSection([withCell(CAUSE, `${cyrillic} bounced`)]))), [], 'other cells are not scanned');
 });

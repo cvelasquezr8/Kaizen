@@ -248,6 +248,123 @@ function shape(s, live, add) {
   if (!s.lines.slice(0, s.log).some((l, i) => !s.fenced[i] && /^\s*Shell:\s*\S/.test(l))) add(1, 'no-shell', 'no Shell: line naming the shell the validators run in');
 }
 
+// ---- production code and failure logs -----------------------------------------------------------------------------
+
+const PRODUCTION = /^ {0,3}Production code:\s*(yes|no)\s*$/i;
+const FAILURE_HEADING = /^##\s+Failure and logs\b/i;
+const FAILURE_COLUMNS = ['Failure point', 'Event', 'Level', 'Ids', 'Cause', 'Decision', 'Upstream status'];
+const ID_WORDS = new Set(['id', 'ids', 'identifier', 'identifiers', 'hash', 'hashes']);
+const LEVELS = ['debug', 'info', 'warn', 'warning', 'error', 'fatal', 'critical'];
+const PLACEHOLDERS = new Set(['tbd', 'todo', 'n/a', 'none']);
+// Words that mean a secret or personal data; the extra entries are field names that join two words. Read case-insensitively, each word
+// with an optional plural or possessive, with or without spaces between the words (`first name`, `firstname`, `apikey`, `drivers license`).
+const SENSITIVE_WORDS = ['password', 'token', 'secret', 'api key', 'private key', 'ssn', 'card number', 'cvv', 'email', 'phone', 'name', 'first name', 'last name', 'full name', 'date of birth', 'dob', 'birthdate', 'address', 'driver license', 'ip address', 'request body', 'payload', 'full body', 'e mail', 'user name', 'access token', 'refresh token', 'auth token', 'phone number', 'birth date'];
+const termWord = (w) => (w === 'of' || w === 'e' ? w : w === 'body' ? 'bod(?:y|ies)' : `${w}(?:e?s)?`);
+const SENSITIVE_TERM = [...SENSITIVE_WORDS].sort((a, b) => b.length - a.length).map((t) => t.split(' ').map(termWord).join('\\s*')).join('|');
+const SENSITIVE = new RegExp(`(?<![a-z])(${SENSITIVE_TERM})(?![a-z])(?:\\s+(ids?|count|type|length|hash(?:es)?)(?![a-z]))?`, 'g');
+// A hash of these is not the value; a hash of a secret or of low-entropy personal data (ssn, phone, dob, name, address) is guessable.
+const HASH_SAFE = /^(?:payloads?|(?:requests?|full)\s*bod(?:y|ies)|e\s*mails?)$/;
+const EMAIL_ADDRESS = /[^\s@,;()<>]+@[^\s@,;()<>]+/;
+const PHONE_NUMBER = /(?<![\w-])(?:\+\d[\d ().-]{6,}\d|(?:1[ .-])?(?:\(\d{3}\)[ .-]?\d{3}[ .-]?\d{4}|\d{3}[ .-]\d{3}[ .-]\d{4})(?: ?(?:x|ext\.?) ?\d{1,6})?|\d{10,15})(?![\w-])/i;
+
+// Words of a field description: camelCase, acronym boundaries (`APIKey`), snake_case and punctuation split, lowercase.
+const words = (v) => v.replace(/['\u2019]s(?![A-Za-z])/gi, 's').replace(/([a-z])([A-Z])/g, '$1 $2').replace(/([A-Z]+)([A-Z][a-z]{2,})/g, '$1 $2').split(/[^A-Za-z]+/).filter(Boolean).map((w) => w.toLowerCase());
+
+// What a cell says it logs that it must not: a listed word (unless an id, count, type, length or a safe hash of it follows in the same
+// comma, semicolon or slash separated field), a raw email address or a phone number.
+function sensitive(value) {
+  for (const field of value.split(/[,;/|]/)) {
+    // A file or host name is not a person's name.
+    for (const m of words(field).join(' ').replace(/(?<![a-z])(file|host) name/g, '$1name').matchAll(SENSITIVE)) {
+      if (!m[2] || (m[2].startsWith('hash') && !HASH_SAFE.test(m[1]))) return `"${m[1]}"`;
+    }
+  }
+  if (EMAIL_ADDRESS.test(value)) return 'a raw email address';
+  return PHONE_NUMBER.test(value) ? 'a raw phone number' : '';
+}
+
+// Each line without its `<!-- ... -->` comments (a comment can span lines). A marker inside a fence or a code span opens nothing.
+function uncommented(lines, fenced) {
+  let open = false;
+  return lines.map((line, i) => {
+    if (fenced[i]) return line;
+    const code = line.replace(/(`+).+?\1/g, (m) => ' '.repeat(m.length));
+    let out = '';
+    let from = 0;
+    while (from < line.length) {
+      const at = (open ? line : code).indexOf(open ? '-->' : '<!--', from);
+      if (at < 0) {
+        if (!open) out += line.slice(from);
+        break;
+      }
+      if (!open) out += line.slice(from, at);
+      open = !open;
+      from = at + (open ? 4 : 3);
+    }
+    return out;
+  });
+}
+
+// The plan's Production code: yes or no, read before the first ## heading, outside fences, comments and indented code (s: the scan with comments removed); null (with a finding) when it is missing or contradicts itself.
+function production(s, add) {
+  const { lines } = s;
+  const end = lines.findIndex((l, i) => !s.fenced[i] && /^##\s/.test(l));
+  const values = new Map();
+  for (let i = 0; i < (end < 0 ? lines.length : end); i++) {
+    const m = !s.fenced[i] && PRODUCTION.exec(lines[i]);
+    if (m && !values.has(m[1].toLowerCase())) values.set(m[1].toLowerCase(), i + 1);
+  }
+  if (values.size === 1) return { yes: values.has('yes'), line: [...values.values()][0] };
+  add(1, 'no-production-line', values.size ? 'conflicting Production code: lines' : 'no Production code: yes or Production code: no line before the first ## heading');
+  return null;
+}
+
+// A cell with no letter or digit, or only a placeholder word once emphasis marks and a closing . or : are dropped, says nothing.
+const cellText = (c) => c.replace(/[_~*<>]/g, '').trim().replace(/[.:]+$/, '').trim().toLowerCase();
+const saysNothing = (t) => !/[\p{L}\p{N}]/u.test(t) || PLACEHOLDERS.has(t);
+
+// Every table of the section that has all the columns, or one finding when none does.
+function failureTables(s, add, from, to) {
+  const tables = tablesIn(s, from, to);
+  if (!tables.length) return add(from, 'no-failure-logs', 'the ## Failure and logs section has no table');
+  const lower = FAILURE_COLUMNS.map((c) => c.toLowerCase());
+  const full = tables.filter((x) => lower.every((c) => x.names.includes(c)));
+  if (!full.length) {
+    const missing = FAILURE_COLUMNS.filter((c) => !tables[0].names.includes(c.toLowerCase()));
+    return add(tables[0].at + 1, 'no-failure-logs', `the Failure and logs table has no ${missing.join(', ')} column`);
+  }
+  for (const t of full) {
+    if (!t.rows.length) add(t.at + 1, 'no-failure-logs', 'the Failure and logs table has no row');
+    for (const r of t.rows) {
+      const cell = Object.fromEntries(FAILURE_COLUMNS.map((c) => [c, plain(r.cells[t.names.indexOf(c.toLowerCase())] ?? '')]));
+      const empty = Object.fromEntries(FAILURE_COLUMNS.map((c) => {
+        const text = cellText(cell[c]);
+        return [c, saysNothing(text) && !(c === 'Upstream status' && (text === 'none' || text === 'n/a'))];
+      }));
+      for (const c of FAILURE_COLUMNS) if (empty[c]) add(r.line, 'no-failure-logs', `${c} is empty or a placeholder`);
+      const level = cell.Level.toLowerCase();
+      if (!empty.Level && !LEVELS.includes(level)) add(r.line, 'no-failure-logs', `Level "${cell.Level}" is not one of ${LEVELS.join(', ')}`);
+      if (!empty.Ids && words(cell.Ids).filter((w) => ID_WORDS.has(w)).length < 2) add(r.line, 'no-failure-logs', 'Ids needs at least two id or hash fields (who and what, plus the input by reference)');
+      for (const c of ['Ids', 'Event']) {
+        const value = cell[c].normalize('NFKC');
+        const what = sensitive(value);
+        if (what) add(r.line, 'failure-logs-sensitive', `${c} names ${what}: log ids and hashes, never secrets or personal data`);
+        else if ([...value].some((ch) => ch.charCodeAt(0) > 127 && /\p{L}/u.test(ch))) add(r.line, 'failure-logs-sensitive', `${c} has non-ASCII letters in a logged field: write field names in ASCII`);
+      }
+    }
+  }
+}
+
+// A production plan names, per failure point, what is logged and why. Every `## Failure and logs` section is read (a ### sub-heading stays inside it).
+function failureLogs(s, add, line) {
+  const heads = s.lines.map((l, i) => i).filter((i) => !s.fenced[i] && FAILURE_HEADING.test(s.lines[i]));
+  if (!heads.length) return add(line, 'no-failure-logs', 'Production code: yes needs a ## Failure and logs section');
+  for (const h of heads) {
+    const next = s.lines.findIndex((l, i) => i > h && !s.fenced[i] && /^##\s/.test(l));
+    failureTables(s, add, h + 1, next < 0 ? s.lines.length : next);
+  }
+}
+
 // Gate findings [{ line, rule, message }] sorted by line. `repos` are the folders searched for evidence locators.
 export function gateText(text, { file = '', repos = [] } = {}) {
   const s = scan(text);
@@ -260,6 +377,9 @@ export function gateText(text, { file = '', repos = [] } = {}) {
   evidence(s, add, file, repos);
   risks(s, live, add);
   shape(s, live, add);
+  const clean = { ...s, lines: uncommented(s.lines, s.fenced) };
+  const declared = production(clean, add);
+  if (declared?.yes) failureLogs(clean, add, declared.line);
   return out.sort((a, b) => a.line - b.line);
 }
 

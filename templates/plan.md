@@ -1,8 +1,9 @@
 # Plan parts
 Read when: Templates for goal, brief, gaps, task table, audit
-Optional pre-check before the judge: `node tools/plan-lint/plan-lint.mjs --gate <plan> --repo <repo>` (rules: `tools/plan-lint/README.md`). Worked example, to copy and adapt:
+Pre-check before the judge, required when Production code is yes: `node tools/plan-lint/plan-lint.mjs --gate <plan> --repo <repo>` (rules: `tools/plan-lint/README.md`). Worked example, to copy and adapt:
 
 Shell: Git Bash
+Production code: yes
 
 ## Evidence
 - E1 VERIFIED (Windows, 2026-12-15): a validator is one runnable command plus an `Expected:` line (`method/planning.md:29`).
@@ -10,6 +11,12 @@ Shell: Git Bash
 
 ## Specs
 - S1 The export keeps its header row. Validator: T1. Boundary: an empty export still has the header. Negative: a file without the header fails the test.
+
+## Failure and logs
+Only when Production code is yes: one row per failure point. Ids and Event name fields, never values; no secrets or personal data. Runtime ids (account, producer, request, correlation) are data to log, not the internal ids the core bans.
+| Failure point | Event | Level | Ids | Cause | Decision | Upstream status |
+| --- | --- | --- | --- | --- | --- | --- |
+| Storage call times out | export_failed | error | account_id, request_id, payload_hash | storage timeout | retry twice, then return the error | HTTP 503 from storage |
 
 ## Tasks
 | Task | State | Validator | Expected | Detail | Updated |

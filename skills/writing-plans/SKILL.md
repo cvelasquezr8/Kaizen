@@ -17,12 +17,14 @@ Method: `method/planning.md`; templates: `templates/tasks.md`, `templates/audit.
 
 Fixed order, stable content first, growing log last:
 
-1. Header, three lines: goal; branch; delivery strategy and test runner.
+1. Header, four lines: goal; branch; delivery strategy and test runner; then one line `Production code: yes` or `Production code: no`. Yes means code that runs for the project's users or services; tests, docs, config and Kaizen's own method, hooks and tools are no.
 2. `## Specs`: numbered `S1`..`Sn`. Quote the user's exact strings, error messages and examples verbatim, never summarized. Add no requirement the user did not ask for; mark assumptions as assumptions.
 3. `## Risks`: risks, pre-mortem answers (assume the plan failed; why?), rollback per high task.
 4. `## Tasks`: the task table (`templates/tasks.md`): columns Task, State, Validator, Expected, Detail, Updated. Detail is `S#; worker (or inline); depends on Tn; risk <flag>; commit or RED/GREEN evidence`.
 5. `## Final review`: the audit table (`templates/audit.md`), created in the same change as the task table.
 6. `## Log`: `L1` is the user's original request, verbatim. Later user corrections go in verbatim with the date. Append decisions with the why, evidence and the next step as work moves.
+
+A production plan fills `## Failure and logs` after Specs: one row per failure point with the columns of `templates/plan.md`. Ids and Event name fields, never values, and never secrets or personal data. Runtime ids (account, producer, request, correlation) are data to log, not the internal ids the core bans. A plan with `Production code: no` needs no section.
 
 The document is the source of truth; `STATUS.md` and `AUDIT.md` (`table-tasks`, `table-audit`) are views copied from its tables. Update the document first.
 
@@ -65,6 +67,8 @@ Check the finished plan against the specs. This is a checklist you run, not a su
 Fix what you find inline and move on.
 
 ## Handoff
+
+`plan-lint --gate` is required (not optional) for a production plan before the judge: run `node "$KAIZEN_ROOT/tools/plan-lint/plan-lint.mjs" --gate <plan> --repo <repo>` and fix every finding. For a production plan the orchestrator puts the logs question in the plan judge brief: "From these logs alone, could an engineer who was not here explain this failure?"
 
 Optional before the judge (probe: no score gain): run each validator once against its mutant with `--prove`, cite the file as `Fail proof:` in its row, and run `node "$KAIZEN_ROOT/tools/plan-lint/plan-lint.mjs" --gate --proofs <plan> --repo <repo>`. Save the judge report (codex-audit `-o`). After each judge round, take the total from `node "$KAIZEN_ROOT/tools/plan-lint/plan-lint.mjs" --score <report>`, never from the report.
 
