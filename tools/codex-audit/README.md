@@ -29,6 +29,7 @@ To override, pass your own `-c windows.sandbox=...` or `-c approval_policy=...` 
 |---|---|
 | `KAIZEN_CODEX_BIN` | codex binary. Default: `codex` on PATH. A `.js`/`.mjs` path runs with the current node (used by the tests). |
 | `KAIZEN_CODEX_SECOND_HOME` | path to a second `CODEX_HOME` with its own login (`CODEX_HOME=<folder> codex login`). Optional. The wrapper only checks that `<folder>/auth.json` exists before it uses the account; it never reads it. |
+| `KAIZEN_SECOND_AUDITOR` | which second auditor runs. Unset, empty or `codex`: Codex, as described here. `critic`: exit 3 with reason `owner-choice` before anything else, Codex is never called, and the orchestrator runs the `critic` agent. Any other value: exit 2 with a message, no call. Set it in the `env` block of `~/.claude/settings.json` to save Codex quota. |
 | `CODEX_HOME` | the default account's home when set, else `<user home>/.codex`. The wrapper never sets it for the default account. |
 
 The default account is whatever codex uses by default (an inherited `CODEX_HOME`, else codex's own default). If that folder is the same as `KAIZEN_CODEX_SECOND_HOME` (compared as resolved paths, case-insensitive on Windows) there is one account only, named `second`: no safe-point switch and no retry.
@@ -76,16 +77,16 @@ A run counts as out of quota when it exits non-zero and one of codex's error lin
 Exit 3 prints two lines to stderr:
 
 ```
-codex-audit: FALLBACK claude-validator <reason>
-codex-audit: auditor prompt: <path to auditor-prompt.md>
+codex-audit: FALLBACK critic <reason>
+codex-audit: auditor prompt: <path to agents/critic.md>
 ```
 
-`<reason>` is `codex-missing` (the binary was not found), `codex-not-runnable` (on Linux, the codex on PATH is under a Windows-drive mount such as `/mnt/c/...`, the Windows install reached over WSL interop, which cannot start; decided by the path, and an explicit `KAIZEN_CODEX_BIN` is never refused), `quota-exhausted` (the default account is out of quota and there is no second account, or both are), `second-not-logged-in` (the default account is out of quota and `KAIZEN_CODEX_SECOND_HOME` has no `auth.json`: run `CODEX_HOME=<folder> codex login`) or `safe-point-both` (both accounts are at the safe point, so no call was made).
+`<reason>` is `codex-missing` (the binary was not found), `codex-not-runnable` (on Linux, the codex on PATH is under a Windows-drive mount such as `/mnt/c/...`, the Windows install reached over WSL interop, which cannot start; decided by the path, and an explicit `KAIZEN_CODEX_BIN` is never refused), `quota-exhausted` (the default account is out of quota and there is no second account, or both are), `second-not-logged-in` (the default account is out of quota and `KAIZEN_CODEX_SECOND_HOME` has no `auth.json`: run `CODEX_HOME=<folder> codex login`) `safe-point-both` (both accounts are at the safe point, so no call was made) or `owner-choice` (`KAIZEN_SECOND_AUDITOR=critic`: Codex is never called).
 
 The orchestrator then:
 
-1. Launches the `validator` agent in a fresh context (not the author of the work) with `auditor-prompt.md` and the same brief as the first auditor (the owner request verbatim and the audit packet path).
-2. Names it in the report: the first line is `second auditor: Claude validator (fallback), reason: <reason>`.
+1. Launches the `critic` agent (`agents/critic.md`, Opus at high effort) in a fresh context, briefed with only the audit packet path, the repo, the baseline, the candidate and the reason: no owner chat, plan, description of the work, author or other auditor report, so its review is not anchored on theirs.
+2. Names it in the report: the first line is `second auditor: critic (Claude, blind), reason: <reason>`.
 3. Treats its report like the Codex report: findings go through the finding verifier before anything reopens.
 
 ## Rules

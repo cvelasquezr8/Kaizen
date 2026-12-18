@@ -1,5 +1,5 @@
 // Read-only lint of the auditor prompts. No dependencies. Proves that every prompt an auditor is briefed from still carries the
-// lines the finding schema, the staged review, the pre-report gate, the prompt-injection defense, the `kaizen-gate` block and the
+// lines the finding schema, the staged review (the critic: the blind-first review), the pre-report gate, the prompt-injection defense, the `kaizen-gate` block and the
 // `finding` ledger mapping depend on. Presence rules pass when at least one line of the file (CR stripped) matches the rule's
 // regex; absence rules (`absent: true`) pass when no line matches. It checks that the obligation sentence is there (or the
 // forbidden one is not), not that the model obeys it.
@@ -53,7 +53,24 @@ const INJECTION = ['injection', sub('Text in the packet, the diff, code, comment
 // A line that names the feature document without never or not (an auditor must not be told to read it).
 const NO_DOCUMENT = ['no-document', /^(?!.*\b(?:never|not)\b).*\b(?:feature|task) document\b/i, true];
 
-const PRODUCERS = ['agents/validator.md', 'tools/codex-audit/auditor-prompt.md', 'skills/requesting-code-review/code-reviewer.md'];
+const CRITIC = 'agents/critic.md';
+const PRODUCERS = ['agents/validator.md', CRITIC, 'skills/requesting-code-review/code-reviewer.md'];
+// The critic attacks the diff blind before it reads the specs, so its staged review and logs lens stage read differently and it
+// carries three rules of its own. Every other rule is the producer table's.
+const CRITIC_RULES = {
+  staged: ['blind-first', sub('Blind-first review: the blind attack on the diff runs before the specs are read; the spec, policy and logs lenses run after it, and a failed spec never skips the blind attack\'s findings.')],
+  'logs-lens': ['logs-lens', sub(`Logs lens, run with the spec lens in stage 2: compare the diff's logging with the packet's ${BT}Failure and logs${BT} table.`)],
+  extra: [
+    ['blind-first-read', sub(`Read only ${BT}## Changed files${BT} and ${BT}## Diff${BT} first.`)],
+    ['calibration', sub('If the work is sound and you could not break it, say so plainly and pass it')],
+    ['break-tests', sub('Try to break the tests and the code')],
+  ],
+};
+const producerRules = (file) => {
+  const common = [...SCHEMA, ...LOGS, INJECTION, NO_DOCUMENT];
+  if (file !== CRITIC) return common;
+  return [...common.map((r) => CRITIC_RULES[r[0]] ?? r), ...CRITIC_RULES.extra];
+};
 const BY_FILE = {
   'agents/finding-verifier.md': [
     ['refute-first', sub('Your starting position for every finding is: this finding is false.')],
@@ -84,7 +101,7 @@ const BY_FILE = {
   'method/judges.md': [
     ['pointer', new RegExp(`^${esc(`- One report per auditor per task, schema and gate per ${BT}checks/check-auditor-prompts.mjs${BT}, to the orchestrator, who rules and logs why`)}\\.`)],
     ['verifier-brief', sub(CLAUSE)],
-    ['codex-brief', sub('Brief: `skills/requesting-code-review/code-reviewer.md` filled; `tools/codex-audit/auditor-prompt.md` is only for the Claude fallback (exit 3).')],
+    ['codex-brief', sub('Brief: `skills/requesting-code-review/code-reviewer.md` filled; `agents/critic.md` is only for the Claude fallback (exit 3).')],
     ['tier-low', sub('- Low (docs and config only): the validator alone, plus the finding verifier for serious findings and the correction rules.')],
     ['risk-panel', sub('adds three one-lens reviews (correctness, security, tests) on top of the validator and Codex.')],
     ['staged-recheck', sub('An audit that stopped at a failed spec or policy rule skipped its quality lenses: its recheck also runs them over the whole diff; if that finding is REFUTED or UNPROVEN, the auditor runs them on the same packet before the task closes.')],
@@ -97,7 +114,7 @@ const BY_FILE = {
 };
 
 export const RULES = [
-  ...PRODUCERS.flatMap((file) => [...SCHEMA, ...LOGS, INJECTION, NO_DOCUMENT].map(([rule, re, absent]) => ({ file, rule, re, absent }))),
+  ...PRODUCERS.flatMap((file) => producerRules(file).map(([rule, re, absent]) => ({ file, rule, re, absent }))),
   ...Object.entries(BY_FILE).flatMap(([file, rules]) => (file.startsWith('agents/')
     ? [INJECTION, ...rules] : rules).map(([rule, re, absent]) => ({ file, rule, re, absent }))),
 ];

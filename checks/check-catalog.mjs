@@ -43,7 +43,7 @@ const DECISIONS = {
   },
   agents: {
     ...mk("keep", "gentle-ai-worker gentle-ai-verify"),
-    ...mk("own", "local-docs-explorer web-researcher worker validator finding-verifier review-validator qa-runner"),
+    ...mk("own", "local-docs-explorer web-researcher worker validator critic finding-verifier review-validator qa-runner"),
     ...mk("replace", "qa-runner-haiku"),
     ...mk("exclude", "gentle-ai-explore jd-judge-a jd-judge-b jd-fix-agent review-risk review-readability review-reliability review-resilience review-refuter"),
   },

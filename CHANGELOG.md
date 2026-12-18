@@ -4,6 +4,7 @@ Read when: Why the method changed
 Older entries: `changelog/2026-12-04.md` (2026-12-04), `changelog/2026-12-05.md` (2026-12-05 to 2026-12-09), `changelog/2026-12-10.md` (2026-12-10 to 2026-12-11), `changelog/2026-12-14.md` (2026-12-14), `changelog/2026-12-15.md` (2026-12-15, first part), `changelog/2026-12-16.md` (2026-12-15, second part), `changelog/2026-12-16b.md` (2026-12-16, first part), `changelog/2026-12-16c.md` (2026-12-16, second part), `changelog/2026-12-17.md` (2026-12-17, first part).
 
 ## 2026-12-18
+- **blind critic auditor:** new read-only agent `critic` (Opus, high) replaces the validator's critical mode as the Codex fallback; `KAIZEN_SECOND_AUDITOR=critic` picks it without calling Codex (exit 3 `owner-choice`). Its brief has no chat, plan, author or other report. It attacks the diff blind, then checks the specs, tries to break the tests, and passes what it cannot break. check-auditor-prompts pins its blind-first lines.
 - **orchestrator effort:** CORE says the orchestrator runs at high effort and is the default session model; `checks/check-core.mjs` requires the phrase. The adopter sets it in the Claude Code user settings (`"model": "opus"` and `modelSettings` effortLevel high for the Opus model); the installer does not write it yet.
 
 ## 2026-12-17

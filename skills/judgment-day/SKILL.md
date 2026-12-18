@@ -19,7 +19,7 @@ Method: `method/judges.md` (auditors, finding handling), `method/execution.md` (
 | Fix worker | `worker` (Sonnet, high effort), briefed by the orchestrator | fixes the confirmed IDs only | review, add findings, commit, decide scope |
 | Orchestrator | the planning model (latest Opus) | freezes the target, merges findings, briefs the worker, runs re-judgment, owns git | writes the fixes |
 
-If Codex is unavailable or out of quota on both accounts, Judge B is another model that did not write the target; the report says which.
+If Codex is unavailable or out of quota on both accounts, or `KAIZEN_SECOND_AUDITOR=critic`, Judge B is the `critic` agent (blind first, then specs; `method/judges.md`); the report says which.
 
 ## Hard Rules
 

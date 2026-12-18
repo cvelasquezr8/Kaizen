@@ -9,7 +9,7 @@ import { resolveBin, isOutOfQuota, windowsDefaults } from './codex-audit.mjs';
 import * as m from './codex-audit.mjs';
 
 const script = fileURLToPath(new URL('./codex-audit.mjs', import.meta.url));
-const promptPath = fileURLToPath(new URL('./auditor-prompt.md', import.meta.url));
+const promptPath = fileURLToPath(new URL('../../agents/critic.md', import.meta.url));
 
 // The fake codex is a Node script. The wrapper runs a .js/.mjs KAIZEN_CODEX_BIN with the current node, so the same
 // fake works on Windows and macOS without a .cmd shim. It appends one JSON line per call (CODEX_HOME and argv) to
@@ -71,7 +71,9 @@ const fixtureHome = (prefix = 'usage-') => fs.mkdtempSync(path.join(tmp, prefix)
 function run({ first, second, secondHome: sh, loggedIn = true, bin = fake, args = ['-s', 'read-only', 'brief text'], input, extraEnv = {}, codexHome, defaultLines, secondLines, homeLines, entry = script }) {
   fs.writeFileSync(log, '');
   const home = fixtureHome('home-');
-  const env = { ...process.env, KAIZEN_CODEX_BIN: bin, FAKE_LOG: log, FAKE_DEFAULT: first, FAKE_SECOND: second ?? 'ok', ...extraEnv };
+  // The second-auditor choice is never inherited: a test that wants it passes it in extraEnv.
+  const inherited = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^kaizen_second_auditor$/i.test(k)));
+  const env = { ...inherited, KAIZEN_CODEX_BIN: bin, FAKE_LOG: log, FAKE_DEFAULT: first, FAKE_SECOND: second ?? 'ok', ...extraEnv };
   // Variable names are case-insensitive on Windows, so a differently-cased inherited key must go too.
   for (const k of Object.keys(env)) if (/^(home|userprofile|codex_home|kaizen_codex_second_home)$/i.test(k)) delete env[k];
   env.HOME = home;
@@ -113,11 +115,11 @@ test('first out of quota, second configured and succeeds: account=second on the 
   assert.deepEqual(fallbackLines, []);
 });
 
-test('first out of quota and no second home: exit 3, FALLBACK claude-validator quota-exhausted, prompt path printed', () => {
+test('first out of quota and no second home: exit 3, FALLBACK critic quota-exhausted, prompt path printed', () => {
   const { r, calls, fallbackLines, lines } = run({ first: 'quota' });
   assert.equal(r.status, 3, r.stderr);
   assert.equal(calls.length, 1);
-  assert.deepEqual(fallbackLines, ['codex-audit: FALLBACK claude-validator quota-exhausted']);
+  assert.deepEqual(fallbackLines, ['codex-audit: FALLBACK critic quota-exhausted']);
   assert.ok(lines.some((l) => l.includes(promptPath)), r.stderr);
   assert.ok(fs.existsSync(promptPath));
   assert.doesNotMatch(r.stderr, /account=/);
@@ -128,14 +130,14 @@ test('both accounts out of quota: exit 3, quota-exhausted, exactly two calls', (
   assert.equal(r.status, 3, r.stderr);
   assert.equal(calls.length, 2);
   assert.equal(calls[1].home, secondHome());
-  assert.deepEqual(fallbackLines, ['codex-audit: FALLBACK claude-validator quota-exhausted']);
+  assert.deepEqual(fallbackLines, ['codex-audit: FALLBACK critic quota-exhausted']);
 });
 
-test('codex missing: exit 3, FALLBACK claude-validator codex-missing, no call', () => {
+test('codex missing: exit 3, FALLBACK critic codex-missing, no call', () => {
   const { r, calls, fallbackLines, lines } = run({ first: 'ok', bin: path.join(tmp, 'does-not-exist', 'codex') });
   assert.equal(r.status, 3, r.stderr);
   assert.equal(calls.length, 0);
-  assert.deepEqual(fallbackLines, ['codex-audit: FALLBACK claude-validator codex-missing']);
+  assert.deepEqual(fallbackLines, ['codex-audit: FALLBACK critic codex-missing']);
   assert.ok(lines.some((l) => l.includes(promptPath)), r.stderr);
 });
 
@@ -178,6 +180,49 @@ test('no arguments: exit 2 with usage, codex never called', () => {
   assert.equal(calls.length, 0);
 });
 
+test('KAIZEN_SECOND_AUDITOR=critic: exit 3 with FALLBACK critic owner-choice and codex never called, even when codex would succeed', () => {
+  const { r, calls, fallbackLines, lines } = run({ first: 'ok', extraEnv: { KAIZEN_SECOND_AUDITOR: 'critic' } });
+  assert.equal(r.status, 3, r.stderr);
+  assert.deepEqual(fallbackLines, ['codex-audit: FALLBACK critic owner-choice']);
+  assert.ok(lines.includes(`codex-audit: auditor prompt: ${promptPath}`), r.stderr);
+  assert.equal(calls.length, 0);
+  assert.doesNotMatch(r.stderr, /account=/);
+});
+
+test('KAIZEN_SECOND_AUDITOR=critic decides before the codex binary is resolved: a missing codex still says owner-choice', () => {
+  const { r, calls, fallbackLines } = run({ first: 'ok', bin: path.join(tmp, 'does-not-exist', 'codex'), extraEnv: { KAIZEN_SECOND_AUDITOR: 'critic' } });
+  assert.equal(r.status, 3, r.stderr);
+  assert.deepEqual(fallbackLines, ['codex-audit: FALLBACK critic owner-choice']);
+  assert.equal(calls.length, 0);
+});
+
+test('KAIZEN_SECOND_AUDITOR=codex or empty: the normal success path, unchanged', () => {
+  for (const value of ['codex', '']) {
+    const { r, calls, last, fallbackLines } = run({ first: 'ok', extraEnv: { KAIZEN_SECOND_AUDITOR: value } });
+    assert.equal(r.status, 0, `${JSON.stringify(value)}: ${r.stderr}`);
+    assert.equal(calls.length, 1);
+    assert.equal(last, 'codex-audit: account=default why=default-no-data');
+    assert.deepEqual(fallbackLines, []);
+  }
+});
+
+test('KAIZEN_SECOND_AUDITOR with any other value (the match is exact and case-sensitive): exit 2, the message, codex never called', () => {
+  for (const value of ['Critic', 'critic ', 'claude']) {
+    const { r, calls, lines, fallbackLines } = run({ first: 'ok', extraEnv: { KAIZEN_SECOND_AUDITOR: value } });
+    assert.equal(r.status, 2, `${JSON.stringify(value)}: ${r.stderr}`);
+    assert.deepEqual(lines, [`codex-audit: KAIZEN_SECOND_AUDITOR must be codex or critic, got ${value}`]);
+    assert.deepEqual(fallbackLines, []);
+    assert.equal(calls.length, 0);
+  }
+});
+
+test('no arguments with KAIZEN_SECOND_AUDITOR=critic: the usage check still comes first', () => {
+  const { r, calls } = run({ first: 'ok', args: [], extraEnv: { KAIZEN_SECOND_AUDITOR: 'critic' } });
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /usage: node codex-audit\.mjs/);
+  assert.equal(calls.length, 0);
+});
+
 test('quota error as a JSON event (type error) on stdout triggers the second account', () => {
   const { r, calls, last } = run({ first: 'jsonquota', second: 'ok', secondHome: secondHome() });
   assert.equal(r.status, 0, r.stderr);
@@ -207,7 +252,7 @@ test('second account not logged in (no auth.json): exit 3, FALLBACK second-not-l
   const { r, calls, fallbackLines, lines } = run({ first: 'quota', second: 'ok', secondHome: secondHome(), loggedIn: false });
   assert.equal(r.status, 3, r.stderr);
   assert.equal(calls.length, 1);
-  assert.deepEqual(fallbackLines, ['codex-audit: FALLBACK claude-validator second-not-logged-in']);
+  assert.deepEqual(fallbackLines, ['codex-audit: FALLBACK critic second-not-logged-in']);
   assert.ok(lines.some((l) => l.includes(promptPath)), r.stderr);
   assert.doesNotMatch(r.stderr, /account=/);
 });
@@ -349,14 +394,14 @@ test('win32: a caller override of one key is kept and only the other flag is add
   assert.deepEqual(b.calls[0].argv, ['exec', ...SANDBOX, '--config=approval_policy="untrusted"', 'brief']);
 });
 
-test('auditor-prompt.md lists every FALLBACK reason the tool can print', () => {
+test('critic.md lists every FALLBACK reason the tool can print', () => {
   const reasonsOf = (src) => [...new Set([...src.matchAll(/\bfallback\((['"`])([a-z-]+)\1\)/g)].map((m) => m[2]))];
   // The extractor itself must see every quote style, or a reason could slip past this test.
   assert.deepEqual(reasonsOf(['fallback("a-b")', "fallback('c')", 'fallback(`d`)'].join(' ')), ['a-b', 'c', 'd']);
   const reasons = reasonsOf(fs.readFileSync(script, 'utf8'));
   assert.ok(reasons.length >= 3, `found ${reasons}`);
   const prompt = fs.readFileSync(promptPath, 'utf8');
-  for (const reason of reasons) assert.ok(prompt.includes(`\`${reason}\``), `auditor-prompt.md does not list ${reason}`);
+  for (const reason of reasons) assert.ok(prompt.includes(`\`${reason}\``), `critic.md does not list ${reason}`);
 });
 
 test('U9 tokens: the count comes from codex stderr only and is printed once as codex-audit: tokens=<n> before the account line', () => {
@@ -550,7 +595,7 @@ test('[S3h] both accounts at the safe point: exit 3 safe-point-both, codex never
   const { r, calls, fallbackLines, lines } = run({ first: 'ok', second: 'ok', secondHome: secondHome(), defaultLines: [usage(97, 10)], secondLines: [usage(98, 10)] });
   assert.equal(r.status, 3, r.stderr);
   assert.equal(calls.length, 0);
-  assert.deepEqual(fallbackLines, ['codex-audit: FALLBACK claude-validator safe-point-both']);
+  assert.deepEqual(fallbackLines, ['codex-audit: FALLBACK critic safe-point-both']);
   assert.ok(lines.includes('codex-audit: both accounts at the safe point (default 5h=97%, second 5h=98%)'), r.stderr);
   assert.ok(lines.some((l) => l.includes(promptPath)), r.stderr);
 });
@@ -591,28 +636,28 @@ test('[S4c] started on the second, both out of quota: exit 3 quota-exhausted aft
   const { r, calls, fallbackLines } = run({ first: 'quota', second: 'quota', secondHome: secondHome(), defaultLines: [usage(97, 10)], secondLines: [usage(10, 10)] });
   assert.equal(r.status, 3, r.stderr);
   assert.deepEqual(calls.map((c) => c.home), [secondHome(), null]);
-  assert.deepEqual(fallbackLines, ['codex-audit: FALLBACK claude-validator quota-exhausted']);
+  assert.deepEqual(fallbackLines, ['codex-audit: FALLBACK critic quota-exhausted']);
 });
 
 test('[S4d] default quota and no second home: exit 3 quota-exhausted after one call', () => {
   const { r, calls, fallbackLines } = run({ first: 'quota' });
   assert.equal(r.status, 3, r.stderr);
   assert.equal(calls.length, 1);
-  assert.deepEqual(fallbackLines, ['codex-audit: FALLBACK claude-validator quota-exhausted']);
+  assert.deepEqual(fallbackLines, ['codex-audit: FALLBACK critic quota-exhausted']);
 });
 
 test('[S4e] default quota and a second home without auth.json: exit 3 second-not-logged-in after one call', () => {
   const { r, calls, fallbackLines } = run({ first: 'quota', secondHome: secondHome(), loggedIn: false });
   assert.equal(r.status, 3, r.stderr);
   assert.equal(calls.length, 1);
-  assert.deepEqual(fallbackLines, ['codex-audit: FALLBACK claude-validator second-not-logged-in']);
+  assert.deepEqual(fallbackLines, ['codex-audit: FALLBACK critic second-not-logged-in']);
 });
 
 test('[S4f] same home for both accounts and it is out of quota: exit 3 quota-exhausted after exactly one call', () => {
   const { r, calls, fallbackLines } = run({ first: 'ok', second: 'quota', secondHome: secondHome(), codexHome: secondHome() });
   assert.equal(r.status, 3, r.stderr);
   assert.equal(calls.length, 1);
-  assert.deepEqual(fallbackLines, ['codex-audit: FALLBACK claude-validator quota-exhausted']);
+  assert.deepEqual(fallbackLines, ['codex-audit: FALLBACK critic quota-exhausted']);
 });
 
 test('[S5a] the metrics ledger pattern reads the bare account name from the report line', () => {
@@ -767,7 +812,7 @@ test('[S8e] both accounts reached-only and recent: exit 3 safe-point-both, the n
   const { r, calls, fallbackLines, lines } = run({ first: 'ok', second: 'ok', secondHome: secondHome(), defaultLines: [reachedLine(minutesAgo(5))], secondLines: [reachedLine(minutesAgo(3), 'usage_limit_reached')] });
   assert.equal(r.status, 3, r.stderr);
   assert.equal(calls.length, 0);
-  assert.deepEqual(fallbackLines, ['codex-audit: FALLBACK claude-validator safe-point-both']);
+  assert.deepEqual(fallbackLines, ['codex-audit: FALLBACK critic safe-point-both']);
   assert.ok(lines.includes('codex-audit: both accounts at the safe point (default reached=workspace_member_credits_depleted, second reached=usage_limit_reached)'), r.stderr);
 });
 

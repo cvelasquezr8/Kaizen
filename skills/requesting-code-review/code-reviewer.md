@@ -1,6 +1,6 @@
 # Reviewer Brief Template
 
-Fill this brief for the second auditor (Codex or another model that did not write the code). `validator` gets the same brief. Start the auditor description with `[Tn/rk]`.
+Fill this brief for the second auditor (Codex or another model that did not write the code). `validator` gets the same brief. The `critic` fallback gets none of it: only the packet path, repo, baseline, candidate and reason (`method/judges.md`). Start the auditor description with `[Tn/rk]`.
 
 ````
 You are a critical, read-only reviewer. Review finished work against its specs

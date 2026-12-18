@@ -5,11 +5,14 @@
 // default once that window has reset, or an hour after the limit-reached snapshot.
 // A quota error on the first account still retries once on the other one. When Codex is missing or cannot start here (a
 // Windows install reached from WSL), both accounts are at the safe point, the second account is not logged in or no
-// account has quota left, prints a FALLBACK line and exits 3 so the orchestrator runs the second audit with a fresh-context Claude validator.
+// account has quota left, prints a FALLBACK line and exits 3 so the orchestrator runs the second audit with the critic agent
+// (a fresh-context, blind Claude auditor, agents/critic.md).
 //
 // Usage: node codex-audit.mjs <codex exec args...>
 // Env:   KAIZEN_CODEX_BIN          codex binary (default: `codex` on PATH). A .js/.mjs path runs with the current node.
 //        KAIZEN_CODEX_SECOND_HOME  path to a second CODEX_HOME with its own login (optional).
+//        KAIZEN_SECOND_AUDITOR     codex (default; unset or empty also mean codex) or critic. critic skips Codex: the
+//                                  FALLBACK line says `owner-choice` and the exit is 3. Any other value exits 2.
 //        CODEX_HOME                the default account's home when set, else <home>/.codex.
 //        On Windows it also adds `-c windows.sandbox="unelevated"` and `-c approval_policy="never"` (unless the caller sets
 //        them) and drops WindowsApps folders from the child's PATH, so codex never raises a UAC prompt.
@@ -25,7 +28,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const PROMPT_PATH = fileURLToPath(new URL('./auditor-prompt.md', import.meta.url));
+export const PROMPT_PATH = fileURLToPath(new URL('../../agents/critic.md', import.meta.url));
 export const FALLBACK_EXIT = 3;
 // A window with this much used (5% or less left) is the safe point to leave an account: the next call could hit the limit.
 export const SAFE_POINT_USED_PERCENT = 95;
@@ -285,13 +288,17 @@ export function unrunnableHere(bin, env, platform = process.platform) {
 }
 
 function fallback(reason) {
-  console.error(`codex-audit: FALLBACK claude-validator ${reason}`);
+  console.error(`codex-audit: FALLBACK critic ${reason}`);
   console.error(`codex-audit: auditor prompt: ${PROMPT_PATH}`);
   return FALLBACK_EXIT;
 }
 
 export async function main(args, env = process.env, platform = process.platform) {
   if (args.length === 0) { console.error('usage: node codex-audit.mjs <codex exec args...>'); return 2; }
+  // The owner's choice is decided before anything else is touched: no binary lookup, no usage read, no stdin, no codex call.
+  const auditor = env.KAIZEN_SECOND_AUDITOR ?? '';
+  if (auditor === 'critic') return fallback('owner-choice');
+  if (auditor !== '' && auditor !== 'codex') { console.error(`codex-audit: KAIZEN_SECOND_AUDITOR must be codex or critic, got ${auditor}`); return 2; }
   const bin = resolveBin(env.KAIZEN_CODEX_BIN || 'codex', env);
   if (!bin) return fallback('codex-missing');
   if (unrunnableHere(bin, env, platform)) return fallback('codex-not-runnable');

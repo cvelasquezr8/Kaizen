@@ -11,7 +11,11 @@ import { RULES } from './check-auditor-prompts.mjs';
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..').replace(/\\/g, '/');
 const CHECK = `${REPO}/checks/check-auditor-prompts.mjs`;
 const FILES = [...new Set(RULES.map((r) => r.file))];
-const PRODUCERS = ['agents/validator.md', 'tools/codex-audit/auditor-prompt.md', 'skills/requesting-code-review/code-reviewer.md'];
+const CRITIC = 'agents/critic.md';
+const PRODUCERS = ['agents/validator.md', CRITIC, 'skills/requesting-code-review/code-reviewer.md'];
+// The critic reviews blind first, so it carries its own wording for the staged review and the logs lens stage.
+const STAGED_PRODUCERS = PRODUCERS.filter((f) => f !== CRITIC);
+const LOGS_LENS_STAGE = (file) => (file === CRITIC ? 'stage 2' : 'the first stage');
 const BT = '`';
 const scratch = [];
 after(() => scratch.forEach((d) => fs.rmSync(d, { recursive: true, force: true })));
@@ -84,7 +88,7 @@ test('logs lens: trigger sentence is pinned', () => {
   for (const file of PRODUCERS) {
     assert.ok(logsFail(file, 'logs-trigger', (t) => t.replace(', or when the diff changes code that runs for users or services, whatever the packet says', '')), `${file}: runtime clause cut`);
     assert.ok(logsFail(file, 'logs-trigger', (t) => t.replace('Production code: yes', 'Production code: no')), `${file}: packet value changed`);
-    assert.ok(logsFail(file, 'logs-lens', (t) => t.replace('Logs lens, run with the spec lens in the first stage:', 'Logs lens, run last:')), `${file}: first stage cut`);
+    assert.ok(logsFail(file, 'logs-lens', (t) => t.replace(`Logs lens, run with the spec lens in ${LOGS_LENS_STAGE(file)}:`, 'Logs lens, run last:')), `${file}: stage cut`);
   }
 });
 
@@ -97,7 +101,7 @@ test('logs lens: boundary clause is pinned', () => {
 
 test('the table has the expected size and every pair is unique', () => {
   assert.equal(new Set(RULES.map((r) => `${r.file} | ${r.rule}`)).size, RULES.length);
-  assert.equal(RULES.length, 3 * 29 + 12 + 2 + 9 + 5 + 3);
+  assert.equal(RULES.length, 3 * 29 + 3 + 12 + 2 + 9 + 5 + 3);
 });
 
 // (b) removing the lines one rule matches breaks that rule and no other.
@@ -183,6 +187,18 @@ test('(f) with neither, the repo root is used', () => {
   assert.match(r.out, new RegExp(`^(PASS|FAIL) ${FILES[0].replace(/[./]/g, '\\$&')} \\|`, 'm'));
 });
 
+test('the critic carries the blind-first rules and no staged rule, and passes without a staged sentence', () => {
+  const text = fs.readFileSync(`${REPO}/${CRITIC}`, 'utf8');
+  assert.ok(!text.includes('Staged review:'), 'the critic has no staged sentence');
+  const r = run(REPO);
+  const rules = RULES.filter((x) => x.file === CRITIC).map((x) => x.rule);
+  for (const rule of ['blind-first', 'blind-first-read', 'calibration', 'break-tests', 'logs-lens']) assert.ok(rules.includes(rule), rule);
+  assert.ok(!rules.includes('staged'));
+  assert.deepEqual(r.fails.filter((l) => l.startsWith(`FAIL ${CRITIC} |`)), []);
+  assert.ok(!RULES.some((x) => x.file === 'agents/validator.md' && x.rule === 'blind-first'), 'the blind-first rule is the critic only');
+  assert.ok(RULES.some((x) => x.file === 'agents/validator.md' && x.rule === 'staged'), 'the validator keeps the staged rule');
+});
+
 // (g) independent mutations, written out here and not derived from the table: each keeps the keyword and drops the obligation.
 const mutations = [];
 for (const file of PRODUCERS) {
@@ -216,19 +232,27 @@ mutations.push(
   { name: 'judges: panel lenses cut to one', file: 'method/judges.md', rule: 'risk-panel', fn: (t) => t.replace('(correctness, security, tests)', '(correctness)') },
   { name: 'executing-plans: risk panel skipped', file: 'skills/executing-plans/SKILL.md', rule: 'risk-panel', fn: (t) => t.replace('Add the risk panel when it applies', 'Skip the risk panel') },
   { name: 'judges: Codex brief allowed to use the fallback prompt', file: 'method/judges.md', rule: 'codex-brief', fn: (t) => t.replace('is only for the Claude fallback', 'is also fine for Codex') },
-  { name: 'judges: Codex brief names the fallback prompt', file: 'method/judges.md', rule: 'codex-brief', fn: (t) => t.replace(`Brief: ${BT}skills/requesting-code-review/code-reviewer.md${BT} filled`, `Brief: ${BT}tools/codex-audit/auditor-prompt.md${BT} filled`) },
+  { name: 'judges: Codex brief names the fallback prompt', file: 'method/judges.md', rule: 'codex-brief', fn: (t) => t.replace(`Brief: ${BT}skills/requesting-code-review/code-reviewer.md${BT} filled`, `Brief: ${BT}agents/critic.md${BT} filled`) },
   { name: 'judges: staged-refuted narrowed to REFUTED', file: 'method/judges.md', rule: 'staged-recheck', fn: (t) => t.replace('REFUTED or UNPROVEN, the auditor runs them', 'REFUTED, the auditor runs them') },
   { name: 'requesting-code-review: staged-refuted narrowed to REFUTED', file: 'skills/requesting-code-review/SKILL.md', rule: 'staged-refuted', fn: (t) => t.replace('REFUTED or UNPROVEN runs', 'REFUTED runs') },
   { name: 'executing-plans: staged recheck widening cut', file: 'skills/executing-plans/SKILL.md', rule: 'staged-recheck', fn: (t) => t.replace('or on the same packet when its stopping finding is REFUTED or UNPROVEN', 'or never') },
   { name: 'judges: staged recheck widening cut', file: 'method/judges.md', rule: 'staged-recheck', fn: (t) => t.replace(': its recheck also runs them over the whole diff', '') },
   { name: 'requesting-code-review: staged recheck widening cut', file: 'skills/requesting-code-review/SKILL.md', rule: 'staged-recheck', fn: (t) => t.replace(' over the whole diff', '') },
 );
-for (const file of PRODUCERS) {
-  mutations.push(
-    { name: `${file}: staged review made unconditional`, file, rule: 'staged', fn: (t) => t.replace('only when no spec or policy rule failed', 'always') },
-    { name: `${file}: style preferences made findings`, file, rule: 'skip-style', fn: (t) => t.replace('are not findings', 'are findings') },
-  );
+for (const file of STAGED_PRODUCERS) {
+  mutations.push({ name: `${file}: staged review made unconditional`, file, rule: 'staged', fn: (t) => t.replace('only when no spec or policy rule failed', 'always') });
 }
+for (const file of PRODUCERS) {
+  mutations.push({ name: `${file}: style preferences made findings`, file, rule: 'skip-style', fn: (t) => t.replace('are not findings', 'are findings') });
+}
+// The critic-only rules: each sentence is written out here, not derived from the table.
+mutations.push(
+  { name: 'critic: blind-first review loses its no-skip clause', file: CRITIC, rule: 'blind-first', fn: (t) => t.replace("a failed spec never skips the blind attack's findings", 'a failed spec skips the blind attack') },
+  { name: 'critic: the blind attack reads the whole packet', file: CRITIC, rule: 'blind-first-read', fn: (t) => t.replace(`Read only ${BT}## Changed files${BT} and ${BT}## Diff${BT} first.`, 'Read the whole packet first.') },
+  { name: 'critic: calibration no longer passes sound work', file: CRITIC, rule: 'calibration', fn: (t) => t.replace('say so plainly and pass it', 'look harder') },
+  { name: 'critic: tests and code no longer attacked', file: CRITIC, rule: 'break-tests', fn: (t) => t.replace('Try to break the tests and the code', 'Rerun the validators') },
+  { name: 'critic: logs lens moved out of stage 2', file: CRITIC, rule: 'logs-lens', fn: (t) => t.replace('Logs lens, run with the spec lens in stage 2:', 'Logs lens, run last:') },
+);
 for (const { name, file, rule, fn } of mutations) {
   test(`(g) ${name}`, () => {
     const r = run(root((d) => edit(d, file, fn)));

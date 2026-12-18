@@ -29,9 +29,9 @@ Review follows the risk tier of the commit, computed by `tools/risk-tier` (comma
 
 1. Independent validator (`validator`, read-only). It reads its brief and the packet, opens another file only to prove a named suspicion (never the whole feature document), runs the validators the orchestrator authorized, and returns PASS or FAIL per check and per spec.
 2. Codex, read-only and critical, through the `codex-audit` tool (`catalog/tools.md`). It hunts bugs, under-detailed plans and information gaps. It never edits and never reads `.env*`. It takes `codex exec` arguments.
-   - Brief: `skills/requesting-code-review/code-reviewer.md` filled; `tools/codex-audit/auditor-prompt.md` is only for the Claude fallback (exit 3).
+   - Brief: `skills/requesting-code-review/code-reviewer.md` filled; `agents/critic.md` is only for the Claude fallback (exit 3).
    - Command and accounts: `skills/requesting-code-review` step 2 (`tools/codex-audit/codex-audit.mjs`).
-   - Exit 3 (`FALLBACK claude-validator`, Codex missing or both accounts out of quota): run the second audit as the `validator` agent in a fresh context with `tools/codex-audit/auditor-prompt.md` plus the same brief; its report names it as the fallback auditor and the reason.
+   - Exit 3 (`FALLBACK critic <reason>`; `owner-choice` means `KAIZEN_SECOND_AUDITOR=critic`): run the blind `critic` agent in a fresh context, briefed with only the packet path, repo, baseline, candidate and reason.
 - The auditors get one packet per task and round (`tools/audit-packet`, command in `skills/requesting-code-review` step 1), kept outside the worktree: quoted specs, each validator's output with its exit code, changed files and diff (untracked files included, no secrets). Over its size cap, narrow `--sections` or split the task.
 - Policy: the packet quotes the repo's `.kaizen/overrides.md` or each `--policy <file>`; a breach counts like an unmet spec (not yet practiced)
 - Each brief names the owner's request quoted verbatim, the packet path, the baseline commit and the candidate.
