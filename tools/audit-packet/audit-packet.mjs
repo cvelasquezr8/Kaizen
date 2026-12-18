@@ -3,9 +3,13 @@
 // diff (untracked files included). Auditors read this file first and open another file only to prove a named suspicion.
 //
 // Usage: node audit-packet.mjs --repo <dir> --base <rev> --spec <file> [--sections S1,S3] [--run "<command>"]...
-//          [--policy <file>]... --out <file> [--context <n>=3] [--max-bytes <n>=150000]
+//          [--policy <file>]... [--production yes|no] [--failure-logs <text>] --out <file> [--context <n>=3]
+//          [--max-bytes <n>=150000]
 // Exit: 0 packet written (over --max-bytes it is still written, with a warning on stderr), 1 git or I/O error,
-// 2 usage error (including a spec file without a `## Specs` heading and an unknown --sections id).
+// 2 usage error (including a spec file without a `## Specs` heading, an unknown --sections id, a --production value
+// other than yes or no, and --failure-logs on a plan that is no).
+// The last section, ## Production and logs, holds the spec file's `Production code:` header line and its
+// `## Failure and logs` section; --production and --failure-logs replace them (a Change keeps its plan in chat).
 // A path that sensitiveKind flags (.env files, keys, credentials, ...) is never read: the packet only names it.
 // ## Project policy quotes each --policy file, or else <git top>/.kaizen/overrides.md; a sensitive or missing --policy
 // file exits 2 before any --run command and before the write.
@@ -18,7 +22,7 @@ import { StringDecoder } from 'node:string_decoder';
 import { pathToFileURL } from 'node:url';
 import { sensitiveKind } from '../../hooks/lib/path-policy.mjs';
 
-const USAGE = 'usage: node audit-packet.mjs --repo <dir> --base <rev> --spec <file> [--sections S1,S3] [--run "<command>"]... [--policy <file>]... --out <file> [--context <n>] [--max-bytes <n>]';
+const USAGE = 'usage: node audit-packet.mjs --repo <dir> --base <rev> --spec <file> [--sections S1,S3] [--run "<command>"]... [--policy <file>]... [--production yes|no] [--failure-logs <text>] --out <file> [--context <n>] [--max-bytes <n>]';
 const DEFAULT_POLICY = '.kaizen/overrides.md';
 const NO_POLICY = `None: no --policy given and no ${DEFAULT_POLICY} in the repo.`;
 const RUN_TIMEOUT_MS = 600000;
@@ -46,6 +50,11 @@ function parseArgs(argv) {
       case '--sections': o.sections = value(i); break;
       case '--run': o.run.push(value(i)); break;
       case '--policy': o.policy.push(value(i)); break;
+      case '--production':
+        o.production = value(i);
+        if (!['yes', 'no'].includes(o.production)) throw new UsageError('--production needs yes or no');
+        break;
+      case '--failure-logs': o.failureLogs = value(i); break;
       case '--out': o.out = value(i); break;
       case '--context': o.context = count(i, 0); break;
       case '--max-bytes': o.maxBytes = count(i, 1); break;
@@ -54,6 +63,7 @@ function parseArgs(argv) {
   }
   for (const k of ['repo', 'base', 'spec', 'out']) if (!o[k]) throw new UsageError(`--${k} is required`);
   if (o.base.startsWith('-')) throw new UsageError('--base must be a revision, not an option');
+  if (o.production === 'no' && o.failureLogs !== undefined) throw new UsageError('--failure-logs cannot go with --production no');
   return o;
 }
 
@@ -82,6 +92,44 @@ export function readSpecs(file, sections) {
     while (end < body.length && !/^- S\d/.test(body[end]) && !/^#{1,6}\s/.test(body[end])) end++;
     return body.slice(at, end).join('\n').trimEnd();
   }).join('\n');
+}
+
+// The plan's production declaration: the `Production code: yes|no` line (key and value in any case, at most 3 leading
+// spaces, nothing after the value; only in the header, before the first `##` heading, outside code fences and HTML
+// comments; no line, or two lines that disagree, give 'unknown') and the body of its `## Failure and logs` section
+// (null when missing or empty).
+export function readProduction(file) {
+  const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/);
+  let open = null;
+  let comment = false;
+  const plain = lines.map((l) => {
+    const m = /^\s*(`{3,}|~{3,})/.exec(l);
+    if (open) { if (m && m[1][0] === open[0] && m[1].length >= open.length) open = null; return false; }
+    if (comment) { comment = !l.includes('-->'); return false; }
+    if (l.includes('<!--')) { comment = !l.slice(l.indexOf('<!--')).includes('-->'); return false; }
+    if (m) { open = m[1]; return false; }
+    return true;
+  });
+  const heading = (i) => plain[i] && /^##(\s|$)/.test(lines[i]);
+  const first = lines.findIndex((l, i) => heading(i));
+  const declared = new Set(lines.slice(0, first < 0 ? lines.length : first)
+    .map((l, i) => plain[i] && /^ {0,3}Production code:[ \t]*(yes|no)[ \t]*$/i.exec(l)?.[1].toLowerCase()).filter(Boolean));
+  const start = lines.findIndex((l, i) => plain[i] && /^## Failure and logs\s*$/.test(l));
+  let failureLogs = null;
+  if (start >= 0) {
+    const next = lines.findIndex((l, i) => i > start && heading(i));
+    failureLogs = lines.slice(start + 1, next < 0 ? lines.length : next).join('\n').trim() || null;
+  }
+  return { production: declared.size === 1 ? [...declared][0] : 'unknown', failureLogs };
+}
+
+// The last packet section. The options replace what the file says; a no plan carries no table.
+function productionSection(o, plan) {
+  const production = o.production ?? plan.production;
+  if (production === 'no' && o.failureLogs !== undefined) throw new UsageError('--failure-logs cannot go with a plan that is not production code (Production code: no)');
+  const logs = production === 'no' ? null : ((o.failureLogs ?? plan.failureLogs ?? '').trim() || null);
+  const table = logs ? [`Failure and logs:\n${fence(logs)}`] : production === 'yes' ? ['Failure and logs: missing'] : [];
+  return ['## Production and logs', `Production code: ${production}`, ...table];
 }
 
 const patchStats = (patch) => {
@@ -249,6 +297,7 @@ function readPolicy(o, root) {
 
 export async function buildPacket(o) {
   const specs = readSpecs(o.spec, o.sections);
+  const production = productionSection(o, readProduction(o.spec));
   const root = git(o.repo, ['rev-parse', '--show-toplevel']).trim();
   const policy = readPolicy(o, root);
   const baseHash = git(root, ['rev-parse', '--short', '--verify', `${o.base}^{commit}`]).trim();
@@ -287,6 +336,8 @@ export async function buildPacket(o) {
     '',
     '## Diff',
     files.length ? fence(diff, 'diff') : 'No changes.',
+    '',
+    ...production,
     '',
   ].join('\n');
   return text.replace(/(?<!\r)\n/g, '\r\n');

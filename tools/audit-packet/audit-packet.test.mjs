@@ -689,3 +689,170 @@ test('a --policy file whose link resolution fails with an access error exits 1 w
   fs.writeFileSync(file, 'rules\n');
   assertUnreadable(policyDenied('realpath', ['--policy', file], makeRepo()), `policy file unreadable: ${file} (EACCES)`);
 });
+
+// Production declaration: the packet always ends with a `## Production and logs` section.
+const FAIL_TABLE = '| Failure point | Event | Level | Ids | Cause | Decision | Upstream status |\n| --- | --- | --- | --- | --- | --- | --- |\n| rating call | rate_failed | error | account_id, request_id | carrier timeout | retry once | 504 |';
+const prodPlan = (header, tail = '') => `# Plan\n\n${header}\n\n## Goal\nGoal text.\n\n## Specs\n- S1 First rule.\n\n## Tasks\nTask table.\n${tail}`;
+const prodSection = (text) => text.slice(text.indexOf('## Production and logs'));
+const nl = (s) => s.replace(/\r\n/g, '\n');
+
+test('production: yes plan copies the line and the table', () => {
+  const repo = makeRepo();
+  const r = packet(repo, [], makeSpec(prodPlan('Production code: yes', `\n## Failure and logs\n${FAIL_TABLE}\n\n## Log\nlater text\n`)));
+  assert.equal(r.status, 0, r.stderr);
+  const section = nl(prodSection(r.text));
+  assert.ok(section.startsWith('## Production and logs\nProduction code: yes\nFailure and logs:\n'), section);
+  assert.ok(section.includes(FAIL_TABLE), section);
+  assert.ok(!section.includes('later text'), 'the section stops at the next heading');
+  assert.ok(!section.includes('Failure and logs: missing'));
+  assert.equal(r.text.split('## Production and logs').length, 2);
+});
+
+test('production: no plan copies the line only', () => {
+  const repo = makeRepo();
+  const r = packet(repo, [], makeSpec(prodPlan('Production code: no', `\n## Failure and logs\n${FAIL_TABLE}\n`)));
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(nl(prodSection(r.text)), '## Production and logs\nProduction code: no\n');
+  assert.ok(!r.text.includes('rate_failed'));
+  assert.ok(!r.text.includes('Failure and logs'));
+});
+
+test('production: missing line is unknown', () => {
+  const repo = makeRepo();
+  const r = packet(repo);
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(nl(prodSection(r.text)).startsWith('## Production and logs\nProduction code: unknown\n'), prodSection(r.text));
+  assert.ok(!r.text.includes('Failure and logs'));
+  // Only the header counts: a line after the first `##` heading, inside a code fence, or one that disagrees with another is not a declaration.
+  const late = packet(repo, [], makeSpec('# Plan\n\n## Goal\nProduction code: yes\n\n## Specs\n- S1 First rule.\n'));
+  assert.ok(late.text.includes('Production code: unknown'));
+  const fenced = packet(repo, [], makeSpec('# Plan\n\n```\nProduction code: yes\n```\n\n## Specs\n- S1 First rule.\n'));
+  assert.ok(fenced.text.includes('Production code: unknown'));
+  const split = packet(repo, [], makeSpec('# Plan\n\nProduction code: yes\nProduction code: no\n\n## Specs\n- S1 First rule.\n'));
+  assert.ok(split.text.includes('Production code: unknown'));
+  const word = packet(repo, [], makeSpec('# Plan\n\nProduction code: maybe\n\n## Specs\n- S1 First rule.\n'));
+  assert.ok(word.text.includes('Production code: unknown'));
+});
+
+test('production: yes plan without the section says missing', () => {
+  const repo = makeRepo();
+  const r = packet(repo, [], makeSpec(prodPlan('Production code: yes', '\n## Failure and logs\n\n## Log\nlater\n')));
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(nl(prodSection(r.text)).startsWith('## Production and logs\nProduction code: yes\nFailure and logs: missing\n'), prodSection(r.text));
+  const none = packet(repo, [], makeSpec(prodPlan('Production code: yes')));
+  assert.ok(nl(prodSection(none.text)).startsWith('## Production and logs\nProduction code: yes\nFailure and logs: missing\n'), prodSection(none.text));
+});
+
+test('production: option overrides the plan for a change', () => {
+  const repo = makeRepo();
+  const flag = packet(repo, ['--production', 'yes', '--failure-logs', 'rate call | rate_failed | error | account_id, request_id | timeout | retry | 504'], makeSpec(prodPlan('Production code: no')));
+  assert.equal(flag.status, 0, flag.stderr);
+  const section = nl(prodSection(flag.text));
+  assert.ok(section.startsWith('## Production and logs\nProduction code: yes\nFailure and logs:\n'), section);
+  assert.ok(section.includes('rate call | rate_failed | error | account_id, request_id | timeout | retry | 504'));
+  assert.ok(!section.includes('Production code: no'));
+  // The option text replaces the plan's own table.
+  const over = packet(repo, ['--failure-logs', 'only this line'], makeSpec(prodPlan('Production code: yes', `\n## Failure and logs\n${FAIL_TABLE}\n`)));
+  assert.equal(over.status, 0, over.stderr);
+  assert.ok(over.text.includes('only this line') && !over.text.includes('rate_failed'));
+  assert.ok(over.text.includes('Production code: yes'));
+  // --production no wins over a yes plan and drops its table.
+  const off = packet(repo, ['--production', 'no'], makeSpec(prodPlan('Production code: yes', `\n## Failure and logs\n${FAIL_TABLE}\n`)));
+  assert.equal(off.status, 0, off.stderr);
+  assert.ok(nl(prodSection(off.text)).startsWith('## Production and logs\nProduction code: no\n'));
+  assert.ok(!off.text.includes('rate_failed'));
+});
+
+test('production: bad option value exits 2', () => {
+  const repo = makeRepo();
+  for (const bad of ['maybe', 'YES', 'true', '']) {
+    const r = packet(repo, ['--production', bad]);
+    assert.equal(r.status, 2, `${bad}: ${r.stderr}`);
+    assert.match(r.stderr, /--production needs yes or no/);
+    assert.equal(r.text, null);
+  }
+  const missing = packet(repo, ['--production']);
+  assert.equal(missing.status, 2);
+  assert.match(missing.stderr, /--production needs a value/);
+});
+
+test('production: failure logs with no exits 2', () => {
+  const repo = makeRepo();
+  const r = packet(repo, ['--production', 'no', '--failure-logs', 'a row']);
+  assert.equal(r.status, 2, r.stderr);
+  assert.match(r.stderr, /--failure-logs cannot go with --production no/);
+  assert.equal(r.text, null);
+  // The same holds when the plan header is what says no.
+  const viaPlan = packet(repo, ['--failure-logs', 'a row'], makeSpec(prodPlan('Production code: no')));
+  assert.equal(viaPlan.status, 2, viaPlan.stderr);
+  assert.equal(viaPlan.text, null);
+});
+
+test('production: yes option without logs says missing', () => {
+  const repo = makeRepo();
+  const r = packet(repo, ['--production', 'yes']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(nl(prodSection(r.text)).startsWith('## Production and logs\nProduction code: yes\nFailure and logs: missing\n'), prodSection(r.text));
+  const blank = packet(repo, ['--production', 'yes', '--failure-logs', '  '], makeSpec(prodPlan('Production code: no')));
+  assert.ok(nl(prodSection(blank.text)).startsWith('## Production and logs\nProduction code: yes\nFailure and logs: missing\n'), prodSection(blank.text));
+});
+
+test('production: the section is appended and the earlier sections stay as they were', () => {
+  const repo = makeRepo();
+  write(repo, 'app.js', 'one\nTWO\nthree\n');
+  const r = packet(repo);
+  assert.equal(r.status, 0, r.stderr);
+  const heads = r.text.match(/^## .*$/gm).map((h) => h.trim());
+  assert.deepEqual(heads, ['## Specs', '## Project policy', '## Validators', '## Changed files', '## Diff', '## Production and logs']);
+  assert.equal((r.text.match(/(?<!\r)\n/g) || []).length, 0);
+  assert.ok(r.text.endsWith('\r\n'));
+});
+
+const SKILL_SENTENCE = 'For a Change, whose short plan lives in chat, save the short plan as a scratch file with a `## Specs` heading, pass it as `--spec`, and pass `--production yes|no` and, when it is yes, `--failure-logs` with the plan\'s Failure and logs line.';
+test('production: skill tells the change lane to pass the option', () => {
+  const skill = fs.readFileSync(fileURLToPath(new URL('../../skills/requesting-code-review/SKILL.md', import.meta.url)), 'utf8').replace(/\r\n/g, '\n');
+  assert.ok(skill.includes(SKILL_SENTENCE), 'requesting-code-review lost the Change-lane sentence');
+});
+
+test('production: a fenced block inside Failure and logs keeps its ## lines and the table is fenced', () => {
+  const repo = makeRepo();
+  const tail = `\n## Failure and logs\n${FAIL_TABLE}\n\`\`\`\n## not a heading\n\`\`\`\nstill inside\n\n## Log\nlater text\n`;
+  const r = packet(repo, [], makeSpec(prodPlan('Production code: yes', tail)));
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(nl(prodSection(r.text)), `## Production and logs\nProduction code: yes\nFailure and logs:\n\`\`\`\`\n${FAIL_TABLE}\n\`\`\`\n## not a heading\n\`\`\`\nstill inside\n\`\`\`\`\n`);
+});
+
+test('production: a Failure and logs heading inside a fence is not the section', () => {
+  const repo = makeRepo();
+  const r = packet(repo, [], makeSpec(prodPlan('Production code: yes', '\n```\n## Failure and logs\nfake row\n```\n')));
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(nl(prodSection(r.text)).startsWith('## Production and logs\nProduction code: yes\nFailure and logs: missing\n'), prodSection(r.text));
+});
+
+test('production: only an exact header line counts', () => {
+  const repo = makeRepo();
+  const declared = (header) => {
+    const r = packet(repo, [], makeSpec(`# Plan\n\n${header}\n\n## Specs\n- S1 First rule.\n`));
+    assert.equal(r.status, 0, r.stderr);
+    return r.text.match(/^Production code: (\w+)\r?$/m)[1];
+  };
+  for (const header of ['Production code: yes (api)', '    Production code: yes', '\tProduction code: yes', '<!-- Production code: yes -->', '<!--\nProduction code: yes\n-->', '~~~\n```\nProduction code: yes\n```\n', 'Production code: yes\nproduction code: NO', 'Production code:']) {
+    assert.equal(declared(header), 'unknown', header);
+  }
+  for (const header of ['production code: YES', '  Production code: yes', 'Production code: Yes  ', '<!-- note -->\nProduction code: no']) {
+    assert.notEqual(declared(header), 'unknown', header);
+  }
+  assert.equal(declared('production code: YES'), 'yes');
+  assert.equal(declared('<!-- note -->\nProduction code: no'), 'no');
+});
+
+test('production: a no plan line with --failure-logs runs no --run command', () => {
+  const repo = makeRepo();
+  const flag = path.join(tmp('flag'), 'ran');
+  const r = packet(repo, ['--failure-logs', 'a row', '--run', `touch "${slash(flag)}"`], makeSpec(prodPlan('Production code: no')));
+  assert.equal(r.status, 2, r.stderr);
+  assert.equal(r.text, null);
+  assert.ok(!fs.existsSync(flag), 'a refused packet ran a validator');
+  assert.match(r.stderr, /--failure-logs cannot go with a plan that is not production code \(Production code: no\)/);
+  assert.ok(!r.stderr.includes('--production no'), 'the message names an option the user did not pass');
+});
