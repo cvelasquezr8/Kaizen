@@ -41,5 +41,17 @@
   { "prompt": "I am editing AGENTS.md and CLAUDE.md, writing documents an agent reads: what rules should I keep?", "skill": "writing-for-agents", "expect": "trigger" },
   { "prompt": "Write the plan as an ODD feature document with its tasks, validators and log", "skill": "writing-for-agents", "expect": "no-trigger" },
   { "prompt": "I have the spec and requirements for multi-step work: write the plan, tasks and validators before touching code", "skill": "writing-plans", "expect": "trigger" },
-  { "prompt": "Editing AGENTS.md and CLAUDE.md: writing documents an agent reads", "skill": "writing-plans", "expect": "no-trigger" }
+  { "prompt": "Editing AGENTS.md and CLAUDE.md: writing documents an agent reads", "skill": "writing-plans", "expect": "no-trigger" },
+  { "prompt": "Stress-test this decision before we switch the guard rule to enforce", "skill": "decision-challenge", "expect": "trigger" },
+  { "prompt": "We are about to adopt a hard-to-remove dependency and publish the contract outward: challenge it first", "skill": "decision-challenge", "expect": "trigger" },
+  { "prompt": "We are opening a new repo: research first, before any plan", "skill": "discovery", "expect": "trigger" },
+  { "prompt": "This business rule may be unknown to the owner, run discovery", "skill": "discovery", "expect": "trigger" },
+  { "prompt": "Explícame la lógica de the deductible calculation", "skill": "docs", "expect": "trigger" },
+  { "prompt": "The topic is finished, document this topic for developers and the business side", "skill": "docs", "expect": "trigger" },
+  { "prompt": "Add a regression test for this bugfix before the implementation code", "skill": "tdd", "expect": "trigger" },
+  { "prompt": "Brief the worker on tests: RED GREEN, test first", "skill": "tdd", "expect": "trigger" },
+  { "prompt": "Quota pause: hand off this session and continue the task in a new session", "skill": "task-rollover", "expect": "trigger" },
+  { "prompt": "The long task nears 40% of the context window, roll over to a new session", "skill": "task-rollover", "expect": "trigger" },
+  { "prompt": "How does the final review stand? Squash, history bundle and publish are left", "skill": "table-audit", "expect": "trigger" },
+  { "prompt": "Show the final-review board in AUDIT.md", "skill": "table-audit", "expect": "trigger" }
 ]

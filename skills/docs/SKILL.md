@@ -1,6 +1,6 @@
 ---
 name: docs
-description: "Write the two docs every worked topic gets: a technical doc for developers and a business-logic doc for the owner or business people (rule in plain words, worked examples with numbers, glossary, open questions, claim tags). Classified by the project's domain axes (insurance rater example: line of business, then carrier) and stored in the item folder (indexed in the brain when one exists), never in Kaizen; shared only as a private artifact link when the owner decides. Use when asked to \"document this topic\" or \"explícame la lógica de <topic>\", and after a topic is finished."
+description: "Write the two docs every worked topic gets: a technical doc for developers and a business-logic doc for the business side, classified by the project's domain axes and kept in the item folder, never in Kaizen. Use when asked to \"document this topic\" or \"explícame la lógica de <topic>\", and after a topic is finished."
 ---
 
 # docs

@@ -1,6 +1,6 @@
 ---
 name: discovery
-description: "Planning gate of the Item lane. Research the system and the business rules before any plan: clean goal, research order with evidence, business brief, claim tags (VERIFIED, OWNER-SAID, ASSUMED, GAP), verification of owner claims about existing behavior, gap register, teach-back stored in the item folder, numbered question rounds. Use when starting an Item or researching before a plan, when a business rule may be unknown to the owner, or when opening a new repo (\"discovery\", \"research first\"). Not for a plain question or an Answer-lane lookup. Replaces brainstorming. Hands off to writing-plans."
+description: "Planning gate of the Item lane: research the system and business rules before any plan, with claim tags, a gap register and a teach-back. Use when starting an Item or researching before a plan, when a business rule may be unknown to the owner, or when opening a new repo (\"discovery\", \"research first\"). Not for a plain question or an Answer-lane lookup. Replaces brainstorming; hands off to writing-plans."
 ---
 
 # Discovery

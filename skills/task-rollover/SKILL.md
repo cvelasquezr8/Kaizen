@@ -1,6 +1,6 @@
 ---
 name: task-rollover
-description: One session per task. When an Item task closes and a next task exists, when a long task reaches about 40% of the context window, on a quota pause, or when the owner announces a session change, hand off, archive this session into the item (export, redact, index, local commit) and continue in a new session named after the task, without the owner asking. Desktop app only for the session steps; in the CLI write the handoff and give the owner the prompt.
+description: "One session per task. When an Item task closes and a next task exists, a long task nears 40% of the context window, on a quota pause, or when the owner announces a session change: hand off, archive this session into the item and continue in a new session named after the task, unasked. Desktop app for the session steps; in the CLI write the handoff and give the owner the prompt."
 ---
 
 The work of an Item moves through sessions, one task each: task done, session archived in the item, new session with the next task's name, same item until it ends. Nobody has to ask for it. Method: `method/runtime.md`, Handoff.

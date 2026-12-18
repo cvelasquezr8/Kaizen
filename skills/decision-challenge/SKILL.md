@@ -1,6 +1,6 @@
 ---
 name: decision-challenge
-description: Challenge an irreversible choice before it is made. The decision is rewritten as bare numbered claims with the author's confidence stripped, a challenger that did not author it attacks each claim, and the verdict is PROCEED, HOLD or REDESIGN, two cycles max, then the owner. Use before deleting or migrating data, changing a shared schema or a public contract, publishing or sending anything outward, rewriting git history, switching a guard rule to enforce, or adopting a hard-to-remove dependency, and when the owner asks to challenge or stress-test a decision. Not for reversible changes covered by tests, plan approval (plan judge) or finished-work review (requesting-code-review).
+description: "Adversarial pass on an irreversible choice: a non-author challenger attacks its bare claims; verdict PROCEED, HOLD or REDESIGN. Use before deleting or migrating data, changing a shared schema or public contract, publishing or sending outward, rewriting git history, switching a guard rule to enforce, adopting a hard-to-remove dependency, or when asked to challenge or stress-test a decision. Not for reversible tested changes, plan approval (plan judge) or finished-work review (requesting-code-review)."
 ---
 
 An irreversible choice gets one adversarial pass before anyone acts on it. The author's certainty is not evidence: the challenger sees claims, not conviction. Method: `method/judges.md` (auditors), `method/discovery.md` (claim tags).

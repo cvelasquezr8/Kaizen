@@ -1,6 +1,6 @@
 ---
 name: tdd
-description: Test-first checklist for any feature, bugfix or behavior change that has a runnable deterministic test. RED first and observed failing, then GREEN with the minimum change, then refactor; one RED test per requested rule, one test per touched existing behavior, a differential check of sibling commands against a base copy in a temp folder, tests that assert every observable effect through the public interface. Use before writing implementation code, when briefing a worker on tests, or on "test first", "RED GREEN", "regression test". Replaces test-driven-development.
+description: "Test-first checklist for a feature, bugfix or behavior change that has a runnable deterministic test: RED observed failing, then GREEN with the minimum change, then refactor. Use before writing implementation code, when briefing a worker on tests, or on \"test first\", \"RED GREEN\", \"regression test\". Replaces test-driven-development."
 ---
 
 # tdd

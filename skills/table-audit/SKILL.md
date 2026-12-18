@@ -1,6 +1,6 @@
 ---
 name: table-audit
-description: "Live table of an item's final review only (the last checks before delivery: final test runs, squash, history bundle, live checks, final audit, publish), kept in the item's AUDIT.md. Use when a final-review plan is created, at every final-review task transition, and when the owner asks how the final review stands. The item's general tasks stay in STATUS.md (table-tasks)."
+description: "Final-review board of an item in AUDIT.md: only the last checks before delivery (final test runs, squash, history bundle, live checks, final audit, publish). Use when a final-review plan is created, at each final-review step, and when asked how the final review stands. The general task board is table-tasks."
 argument-hint: "Item number or name (optional; defaults to the item in this conversation)"
 ---
 
