@@ -3,15 +3,15 @@ Read when: Closing a task, auditors, hidden judge, scoring
 Core rule: see CORE.md, Done means. This file adds the detail.
 
 ## Hidden judge
-- (not yet practiced) The judge is a set of tests the implementation worker cannot read. The validators in the task table are the visible part; the judge is the held-back part.
+- (not yet practiced) The judge is a set of tests the implementation worker cannot read.
 - A separate test-writer worker (Sonnet, high effort) writes it from the specs. The orchestrator briefs that worker with the specs quoted, before the implementation worker starts. The orchestrator never writes the tests. The implementation worker never writes, sees, edits or is told about them.
-- Location: keys and hidden test files are stored only with `node tools/judge/judge.mjs put <item> <task> <file>`. The tool keeps them in a random store folder recorded only in `judge.json`, outside the project worktree; there is no folder path to write anywhere. The test-writer writes the tests in a scratch folder outside the worktree; the orchestrator puts them and deletes the scratch copy.
+- Location: keys and hidden test files are stored only with `node tools/judge/judge.mjs put <item> <task> <file>`. The tool keeps them in a random store folder recorded only in `judge.json`, outside the project worktree. The test-writer writes the tests in a scratch folder outside the worktree; the orchestrator puts them and deletes the scratch copy.
 - Hiding is enforced by not telling the worker the path, not by file permissions. If a worker names or opens that path, the run is contaminated: rewrite the tests and run again.
-- To run: `node tools/judge/judge.mjs test <item> <task>`, or `node tools/judge/judge.mjs test <item> <task> --into <temp copy of the worker result>` for tests that import files next to them (the tool copies the tests in, runs them and deletes the copies; it stores them as `*.judge.test.<ext>`, so they never clash with visible tests). Plans, briefs, task tables and logs write only that command, never a store path: a plan that names the path makes every worker run that reads it contaminated and unscorable.
+- To run: `node tools/judge/judge.mjs test <item> <task>`, or `node tools/judge/judge.mjs test <item> <task> --into <temp copy of the worker result>` for tests that import files next to them (the tool copies the tests in, runs them and deletes the copies; it stores them as `*.judge.test.<ext>`, so they never clash with visible tests). Plans, briefs, task tables and logs write only that command, never a store path: a named path contaminates every run that reads it.
 - Cover each spec rule, including a case where plain tests pass but the behavior is wrong. Skip what the worker's own tests already cover.
 
 ## Hidden score
-- (not yet practiced) Score = passed hidden assertions / total hidden assertions x 100, per task and per probe run. Same formula everywhere, so scores compare.
+- (not yet practiced) Score = passed hidden assertions / total hidden assertions x 100, per task and per probe run.
 - It lives only in an orchestrator-only file outside the project and outside memory mirrors: `<judge home>/scores/<item>.md`, by default `~/.kaizen/scores/<project>.md` with the item name as `<project>`; a table Time / Task / Run / Value written by `tools/judge score`. Never in the task log, the feature document or memory.
 - Exception: the item's metrics report (`tools/metrics/README.md`) shows the score only when generated with `--close` at item close, after the last worker has finished; without `--close` it says `hidden until close` and the score file is never opened.
 - Only the orchestrator reads it. Workers and editors never see it.
@@ -45,6 +45,7 @@ Agent `finding-verifier`, read-only, starts from "each finding is false". It get
 4. An auditor FAIL is input, not a verdict: it becomes findings.
 5. Log the count: `N reported, M unique, K confirmed`. N counts every listed finding, advisories included.
 6. If the auditors disagree with the plan or specs, the orchestrator rules and logs why.
+7. Plan judge findings go to the verifier the same way: every finding with `cuts:`, not only serious ones, in one batch; the plan and cited evidence are the packet; verdicts feed `plan-lint --score <report> --verdicts <file>`.
 
 ## Corrections and recheck
 - One correction batch fixes every CONFIRMED finding. The worker is told which findings to fix and nothing else.

@@ -152,3 +152,13 @@ test('templates: extra sections are allowed', () => {
   assert.match(r.out, /^METHOD OK$/m);
   assert.equal((r.out.match(/^FAIL /gm) || []).length, 0, r.out);
 });
+
+test('pins: planning.md without a plan judge rule fails', () => {
+  const r = run(root((d) => edit(d, 'method/planning.md', (x) => x.replaceAll('Only CONFIRMED findings fail a gate or cut a row', 'x'))));
+  failsOnly(r, 'FAIL method/planning.md | decision phrases present | Only CONFIRMED findings fail a gate or cut a row');
+});
+
+test('pins: plan-judge template without the proportion rule fails', () => {
+  const r = run(root((d) => edit(d, 'templates/plan-judge.md', (x) => x.replaceAll('Proof is sized to the deliverable', 'x'))));
+  failsOnly(r, 'FAIL templates/plan-judge.md | decision phrases present | Proof is sized to the deliverable');
+});

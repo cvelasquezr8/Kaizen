@@ -32,6 +32,7 @@ const FILES = {
   'method/runtime.md': ['Memory checks', 'Watchdog', 'Quota', 'Handoff', 'Windows and macOS'],
   'method/docs.md': ['Two docs per topic', 'Domain axes', 'Technical doc', 'Business doc', 'Where docs live', 'Sharing'],
   'templates/goal.md': ['Goal', 'Done means', 'Out of scope', 'Owner words'],
+  'templates/plan-judge.md': ['Plan judge brief'],
   'templates/brief.md': ['Topic', 'Rules with evidence', 'Claim tags', 'Open questions'],
   'templates/gaps.md': ['Gap register'],
   'templates/tasks.md': ['Task table'],
@@ -56,8 +57,8 @@ const TABLES = {
 // Decisions that must stay written down (substring, case-sensitive).
 const PHRASES = {
   'templates/plain-report.md': ['| Regla | Ejemplo con números reales | Fuente |', 'does a reader with no context understand it?'],
-  'method/planning.md': ['Hard gates', '## Risks', '## Final review', 'Detail: `S#; worker; depends on Tn; risk <flag>; commit or RED/GREEN evidence`', 'STATUS.md', 'codex-audit', 'At most 2 rescore rounds', 'squash commit per repo', 'Full / half / zero', 'Files already in the item keep their path', '(f) Every task has a risk flag', '(g) Each confirmed risk of a high task', 'cite evidence, environment and date', 'PLAIN-REPORT.md', '`templates/plain-report.md`', 'separate delivery branch'],
-  'method/judges.md': ['node tools/judge/judge.mjs test <item> <task>', '~/.kaizen/scores/<project>.md', 'not by file permissions', 'codex-audit.mjs', 'passed hidden assertions / total hidden assertions x 100', 'test-writer', 'results, not task states'],
+  'method/planning.md': ['Hard gates', '## Risks', '## Final review', 'Detail: `S#; worker; depends on Tn; risk <flag>; commit or RED/GREEN evidence`', 'STATUS.md', 'codex-audit', 'At most 2 rescore rounds', 'squash commit per repo', 'Full / half / zero', 'Files already in the item keep their path', '(f) Every task has a risk flag', '(g) Each confirmed risk of a high task', 'cite evidence, environment and date', 'PLAIN-REPORT.md', '`templates/plain-report.md`', 'separate delivery branch', 'Only CONFIRMED findings fail a gate or cut a row', 'Proof is sized to the deliverable', 'A plan is judged only when the work it depends on is on origin main'],
+  'method/judges.md': ['Plan judge findings go to the verifier the same way', 'node tools/judge/judge.mjs test <item> <task>', '~/.kaizen/scores/<project>.md', 'not by file permissions', 'codex-audit.mjs', 'passed hidden assertions / total hidden assertions x 100', 'test-writer', 'results, not task states'],
   'method/execution.md': ['Change-lane variant', 'Test-writer', '`tdd` (published in skills/tdd)'],
   'method/runtime.md': ['usage card', 'assume it is high and hand off', 'about 60% of the window', '`C--work-app`'],
   'method/brain.md': ['rsc-harness', '`index.md`', '`faq.md`', '`inbox/`', '`gaps.md`', '`teach-back.md`', 'links the item folder', 'the owner asks for', 'without a brain'],
@@ -65,6 +66,7 @@ const PHRASES = {
   'method/discovery.md': ['is a spec, not a claim', 'published in skills/discovery', 'report research in chat only', 'The flag only goes up', 'Normal removes nothing from Done means', 'Environment questions:', 'Never raise a timeout without first finding the correct behavior', 'A counterexample is a contradiction', 'VERIFIED (Development, 2026-12-15)'],
   'method/lanes.md': ['moved to Change lane', 'Create no new Item artifacts', 'Reports research in chat only', 'Sets the risk flag', '`Production code: yes|no`', '`Failure point | Event | Level | Ids | Cause | Decision | Upstream status`'],
   'templates/overrides.md': ['Logger:', 'Levels:', 'Id fields:', 'Redaction:', 'Where logs go:'],
+  'templates/plan-judge.md': ['cuts:', 'Proof is sized to the deliverable', '--verdicts'],
   'skills/systematic-debugging/SKILL.md': ['production failure', 'templates/postmortem.md'],
   'method/improve-loop.md': ['method lessons only', 'Principle now, mechanism later', 'Retiring needs evidence and the owner\'s OK', 'never retired for finding nothing', 'it never retires on its own', 'A lesson with no cited transcript moment is speculation', 'KEEP_BASE', 'helped, hurt, no-effect or confounded', 'Default confounded', 'At most one lesson per loop round', 'cue, lesson (Change), evidence (Probe result), confidence', 'never into CORE.md', 'a frozen case where the rule must not fire', 'accept, narrow, refine, keep_old or postpone', 'UNKNOWN, never zero'],
 };

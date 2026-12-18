@@ -63,7 +63,7 @@ const required = {
     "fixture names", "log and error messages", "commit messages", "Never create files, folders or scaffolding outside the approved work",
     "Never reformat untouched code", "Never install a skill, plugin or tool before checking", "Never trust an owner answer"],
   "Planning gate (Item lane)": ["Clean goal", "verbatim", "`VERIFIED`", "`OWNER-SAID`", "`ASSUMED`", "`GAP`", "Gap register",
-    "A plan with open blocking gaps is not approved", "90/100", "Teach-back", "rounds of numbered questions", "recommended answer",
+    "A plan with open blocking gaps is not approved", "only findings the finding verifier confirms", "90/100", "Teach-back", "rounds of numbered questions", "recommended answer",
     "never renamed, translated or deleted", "becomes `dropped` with its reason", "A `done` row without a validator is not done",
     "paired final-review (audit) table"],
   "Done means": ["validator ran and passed", "Auditors reported by risk tier", "the task stays \"pending validation\", never approved",

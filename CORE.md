@@ -41,7 +41,7 @@ Pick one lane per request. Name it in one line before acting (`Kaizen: Answer`, 
 - Research before asking: the item folders (and the brain when one exists), code, read-only data, docs. Produce a business brief where every rule cites evidence (file:line, query and result, link).
 - Tag every claim in a plan, research or summary: `VERIFIED` (evidence, environment and date cited), `OWNER-SAID` (not yet verified), `ASSUMED`, `GAP`.
 - Gap register: question, why it matters, how to close it, which tasks it blocks. A plan with open blocking gaps is not approved.
-- Plan judge: a model that did not write the plan scores it against the rubric. Approve only at 90/100 or more. (not yet practiced)
+- Plan judge: a blind model that did not write the plan refutes it against the rubric; only findings the finding verifier confirms cut the score. Approve only at 90/100 or more. (not yet practiced)
 - Teach-back: explain the business logic to the owner in plain words before approval, and store it in the item folder (and the brain when one exists). (not yet practiced)
 - Ask the owner in rounds of numbered questions, each with a recommended answer. Only real decisions go to the owner; facts are looked up. (guidance)
 - Task table rows are fixed: never renamed, translated or deleted. Only State, Validator, Detail and Updated change. A new task is a new row marked new. A task that no longer applies becomes `dropped` with its reason. A `done` row without a validator is not done.

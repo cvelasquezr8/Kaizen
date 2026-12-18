@@ -829,7 +829,7 @@ test('logs: template example without its table fails', () => {
 test('logs: writing-plans requires the gate for production plans', () => {
   const plans = flat(read('skills/writing-plans/SKILL.md'));
   assert.match(plans, /A production plan fills `## Failure and logs`/);
-  assert.match(plans, /`plan-lint --gate` is required \(not optional\) for a production plan before the judge/);
+  assert.match(plans, /Run `plan-lint --gate` before every judge round/);
 });
 
 test('logs: writing-plans puts the logs question in the judge brief', () => {
@@ -961,7 +961,7 @@ test('logs: lookalike letters in logged fields fail', () => {
 
 // ---- depends-not-on-main: the work a plan depends on is on origin/main -------------------------------------------------
 
-const GIT_ID = ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false'];
+const GIT_ID = ['-c', 'user.name=Test', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false'];
 function git(cwd, ...args) {
   const r = spawnSync('git', [...GIT_ID, ...args], { cwd, encoding: 'utf8' });
   assert.equal(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`);
