@@ -12,7 +12,7 @@ An irreversible choice gets one adversarial pass before anyone acts on it. The a
 
 ## Roles
 - The author (usually the orchestrator) frames the decision and changes it between cycles.
-- The challenger is a model that did not author the decision: the `validator` agent in read-only critical mode, or Codex through `codex-audit` (`method/judges.md`). Never the author.
+- The challenger is a model that did not author the decision: the `critic` agent (blind, read-only), or Codex through `codex-audit` (`method/judges.md`). Never the author.
 - The owner decides product and business questions and every blocking item still open after cycle 2.
 
 ## 1. Frame

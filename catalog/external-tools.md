@@ -11,7 +11,7 @@ Plugins and third-party skills are not external tools: they come in only through
 | `git` | required | Clone, work-unit commits and the Bash tool on Windows (Git Bash). | none: install it by hand (manual step; the installer never elevates) | `git` |
 | `claude-code` | required | The guards rely on `onFailure: "block"`, which older versions ignore. | none: a crashed guard would let every call through | `claude-code` |
 | `engram` | required | The memory MCP server: the memory rules (save after every decision, resume from memory) depend on it. | none: memory saves and resume fail | `engram` |
-| `codex` | recommended | The second auditor, run only through `tools/codex-audit`. | the `validator` agent runs the second audit | `codex` |
+| `codex` | recommended | The second auditor, run only through `tools/codex-audit`. | the `critic` agent runs the second audit | `codex` |
 | `rtk` | recommended | Condenses command output through its PreToolUse hook. | none needed: output is just not condensed | `rtk` |
 | `gh` | recommended | GitHub work and git credentials. | no pull request or GitHub work; pushes need another credential | `gh` |
 | `chrome-qa` | recommended | One shared QA browser per machine for live browser checks (the chrome-devtools MCP server attached to the running Chrome on its debugging port). | browser QA is skipped | `chrome-qa` |

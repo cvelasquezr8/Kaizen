@@ -1,4 +1,5 @@
 {
+  "agent:critic": { "trigger": "request:\\bcritic agent\\b|\\bagente critic\\b|KAIZEN_SECOND_AUDITOR\\s*=\\s*critic", "evidence": "scan:agent", "maxAgeDays": 7 },
   "agent:finding-verifier": { "trigger": "none", "evidence": "scan:agent", "maxAgeDays": 7 },
   "agent:local-docs-explorer": { "trigger": "none", "evidence": "scan:agent", "maxAgeDays": 7 },
   "agent:qa-runner": { "trigger": "request:\\bqa en vivo\\b|\\blive qa\\b", "evidence": "scan:agent", "maxAgeDays": 7 },

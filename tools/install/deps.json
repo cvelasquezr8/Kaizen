@@ -52,7 +52,7 @@
       "name": "codex",
       "tier": "recommended",
       "why": "second model for the read-only audits",
-      "fallback": "fallback: the validator agent runs the second audit",
+      "fallback": "fallback: the critic agent runs the second audit",
       "check": { "argv": ["codex", "--version"], "min": "0.174.0" },
       "pinned": "0.174.0",
       "install": {

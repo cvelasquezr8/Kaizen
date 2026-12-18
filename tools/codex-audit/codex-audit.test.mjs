@@ -196,6 +196,21 @@ test('KAIZEN_SECOND_AUDITOR=critic decides before the codex binary is resolved: 
   assert.equal(calls.length, 0);
 });
 
+test('installed layout (<home>/kaizen/tools/codex-audit next to <home>/agents): the printed auditor prompt path exists', () => {
+  const home = fs.mkdtempSync(path.join(tmp, 'installed-'));
+  const toolDir = path.join(home, 'kaizen', 'tools', 'codex-audit');
+  fs.cpSync(path.dirname(script), toolDir, { recursive: true });
+  fs.mkdirSync(path.join(home, 'agents'), { recursive: true });
+  fs.copyFileSync(promptPath, path.join(home, 'agents', 'critic.md'));
+  const { r, lines } = run({ first: 'ok', extraEnv: { KAIZEN_SECOND_AUDITOR: 'critic' }, entry: path.join(toolDir, 'codex-audit.mjs') });
+  assert.equal(r.status, 3, r.stderr);
+  const printed = lines.find((l) => l.startsWith('codex-audit: auditor prompt: '));
+  assert.ok(printed, r.stderr);
+  const printedPath = printed.slice('codex-audit: auditor prompt: '.length);
+  assert.ok(fs.existsSync(printedPath), `printed prompt path does not exist: ${printedPath}`);
+  assert.equal(path.resolve(printedPath), path.resolve(home, 'agents', 'critic.md'));
+});
+
 test('KAIZEN_SECOND_AUDITOR=codex or empty: the normal success path, unchanged', () => {
   for (const value of ['codex', '']) {
     const { r, calls, last, fallbackLines } = run({ first: 'ok', extraEnv: { KAIZEN_SECOND_AUDITOR: value } });

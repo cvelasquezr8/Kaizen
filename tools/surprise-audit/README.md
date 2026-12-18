@@ -39,7 +39,7 @@ The brief is created with an exclusive flag, so two runs on one day never share 
 
 `check` fails a report when: Seed, Process, Rule, Task or the Brief file is missing; the brief's header disagrees with Seed, Process or Task; a codex report has no Duration in seconds or its Invocation is not the codex-audit command on that brief; a validator report has no answer path; the Verdict or the CHECK lines differ from what the saved auditor output gives; the verdict is ERROR; there is not exactly one INDEX row with the same date, seed, process, task, vendor and verdict; a FAIL has no `escaped` ledger row naming the report. An empty folder also fails, so a dormant auditor shows.
 
-Codex fallback (wrapper exit 3): the tool prints `surprise-audit: FALLBACK validator <brief>` and the `report` command to run, exits 3, and writes no report. The session gives the brief to the `validator` agent, saves its answer to a file, and runs `node surprise-audit.mjs report --brief <brief> --verdict <answer> --vendor validator`.
+Codex fallback (wrapper exit 3): the tool prints `surprise-audit: FALLBACK validator <brief>` and the `report` command to run, exits 3, and writes no report. The session gives the brief to the `validator` agent, saves its answer to a file, and runs `node surprise-audit.mjs report --brief <brief> --verdict <answer> --vendor validator`. The fallback stays the `validator` agent, not the `critic` agent: the surprise brief is a checklist of close artifacts, not a diff packet, so the blind `critic` (briefed with a packet path, repo, baseline and candidate) does not fit it. With `KAIZEN_SECOND_AUDITOR=critic` the wrapper exits 3 with `owner-choice`, so the surprise audit falls back to the validator too.
 
 ## When it runs
 

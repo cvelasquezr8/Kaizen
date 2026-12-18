@@ -502,6 +502,14 @@ test('the shipped trigger map uses only supported kinds', () => {
   for (const [id, s] of Object.entries(map)) if (s.evidenceSince !== undefined) assert.ok(Number.isFinite(Date.parse(s.evidenceSince)), id);
 });
 
+// An agent added without a map entry shows up as UNKNOWN and fails the whole check, so the shipped map must name every agent.
+test('the shipped trigger map has an agent:<name> entry for every agents/*.md file', () => {
+  const map = JSON.parse(fs.readFileSync(path.join(HERE, 'liveness-triggers.json'), 'utf8'));
+  const agents = fs.readdirSync(path.join(HERE, '..', 'agents')).filter((f) => f.endsWith('.md')).map((f) => f.slice(0, -3));
+  assert.ok(agents.length > 0);
+  for (const name of agents) assert.ok(map[`agent:${name}`], `agent:${name} has no entry in liveness-triggers.json`);
+});
+
 // evidenceSince: the install or wiring time after which the evidence can exist; earlier triggers are dropped.
 const SINCE_G1 = (extra = {}) => ({ 'hook:g1': { trigger: 'tool_use:settings', evidence: 'runs', maxAgeDays: 7, evidenceSince: iso(hours(5)), ...extra } });
 const g1World = (o) => world({ comps: ['hook:g1'], ...o });

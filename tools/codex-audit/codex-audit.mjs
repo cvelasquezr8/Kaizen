@@ -28,7 +28,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const PROMPT_PATH = fileURLToPath(new URL('../../agents/critic.md', import.meta.url));
+// The clone keeps the agent two levels up (<repo>/agents); the installer puts this wrapper at <home>/kaizen/tools/codex-audit
+// and the agents at <home>/agents, three levels up. Without this the installed copy printed a path that does not exist.
+// When neither exists the clone path is kept, so the printed line never changes shape.
+const CLONE_PROMPT = fileURLToPath(new URL('../../agents/critic.md', import.meta.url));
+const INSTALLED_PROMPT = fileURLToPath(new URL('../../../agents/critic.md', import.meta.url));
+export const PROMPT_PATH = [CLONE_PROMPT, INSTALLED_PROMPT].find((p) => fs.existsSync(p)) ?? CLONE_PROMPT;
 export const FALLBACK_EXIT = 3;
 // A window with this much used (5% or less left) is the safe point to leave an account: the next call could hit the limit.
 export const SAFE_POINT_USED_PERCENT = 95;
