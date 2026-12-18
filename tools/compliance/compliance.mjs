@@ -10,6 +10,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { cells, findColumns, plain } from '../../hooks/lib/board-rows.mjs';
 import { readLedger } from '../metrics/ledger.mjs';
+import { computeTier } from '../risk-tier/risk-tier.mjs';
 import { syncReadme, taskId } from './readme-status.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -60,9 +61,9 @@ const trimEndBlank = (l) => { let e = l.length; while (e > 0 && (l[e - 1] === ' 
 
 // The last fenced block `name` of text: { found: false }, { error } or { fields }. A fence line is exactly three backticks (the
 // opener also the name), trailing spaces or a CR aside. fields maps each allowed field to its rule, a RegExp or a function of the
-// value. Inside, each non-blank line is `field: value`; the first problem in line order is the error (line numbers are the text's),
+// value; a field named in optional may be absent. Inside, each non-blank line is `field: value`; the first problem in line order is the error (line numbers are the text's),
 // then the first missing field in the order of fields.
-export function readBlock(text, name, fields) {
+export function readBlock(text, name, fields, optional = []) {
   const lines = String(text).split('\n');
   const open = FENCE + name;
   let at = -1;
@@ -85,7 +86,7 @@ export function readBlock(text, name, fields) {
     if (!(rule instanceof RegExp ? rule.test(value) : rule(value))) return { error: `bad ${field}: ${value}` };
     got[field] = value;
   }
-  for (const field of Object.keys(fields)) if (!Object.hasOwn(got, field)) return { error: `missing field ${field}` };
+  for (const field of Object.keys(fields)) if (!optional.includes(field) && !Object.hasOwn(got, field)) return { error: `missing field ${field}` };
   return { fields: got };
 }
 
@@ -102,6 +103,51 @@ const DELIVERED = /(?<![A-Za-z0-9_])delivered:[ \t]*([0-9a-f]{7,64})(?![A-Za-z0-
 // shortcut: a candidate is compared with the row's delivered token only, never resolved in a repository to prove that the delivered
 // commit holds the reviewed diff (the item folder does not name its repository); add that lookup when it does.
 const sameWork = (a, b) => a.startsWith(b) || b.startsWith(a);
+
+// The review tier of a task, read from audits/<id>-tier.txt (line 1: the risk-tier output, line 2: `repo <path> base <sha>`).
+// Returns { tier, hasFile, gap }. The tier is low only when the file's low claim is proven against the delivered commit, the
+// baseline and flag recorded at approval, and a fresh computation in the repository; any other case is at least medium (high when
+// the task was flagged high or the fresh computation came out higher), and a rejected low names why in gap. A task with no tier file is medium or high by its flag.
+const TIERS = ['low', 'medium', 'high'];
+const higherTier = (a, b) => (TIERS.indexOf(a) >= TIERS.indexOf(b) ? a : b);
+// `risk high`, `risk: high` and `risk=high`, with any spacing or case.
+const BOARD_RAISE = /(?<![A-Za-z0-9_-])risk\s*[:=]?\s*high(?![A-Za-z0-9_-])/i;
+const TIER_LINE = /^TIER (low|medium|high) candidate ([0-9a-f]{40}|[0-9a-f]{64})$/;
+const TIER_REPO = /^repo (.+) base ([0-9a-f]{40})$/;
+export function tierOf(dir, id, row, ledger) {
+  const rows = ledger.filter((x) => x.task === id && x.kind === 'task');
+  const mine = rows[0];
+  // Any task row of the id that says high counts, not only the first.
+  const recordedHigh = rows.some((x) => x.risk === 'high') || BOARD_RAISE.test(row);
+  const flag = recordedHigh ? 'high' : 'medium';
+  let text;
+  try { text = fs.readFileSync(path.join(dir, 'audits', `${id}-tier.txt`), 'utf8'); } catch (e) { return e.code === 'ENOENT' ? { tier: flag, hasFile: false } : { tier: flag, hasFile: true, gap: 'tier file unreadable' }; }
+  // Line 1 is the claim; the lines after it are `reason:` lines of the tool output and at most one `repo <path> base <sha>` line.
+  const [first, ...rest] = text.split(/\r?\n/);
+  const said = TIER_LINE.exec(first ?? '');
+  const others = rest.filter((l) => l.trim() !== '' && !l.startsWith('reason:'));
+  const repoLines = others.filter((l) => TIER_REPO.test(l));
+  if (!said || repoLines.length !== others.length || repoLines.length > 1) return { tier: flag, hasFile: true, gap: 'tier file unreadable' };
+  const [, claim, candidate] = said;
+  const tier = higherTier(flag, claim);
+  // A medium or high claim can only raise the tier, so it needs no repository line.
+  if (claim !== 'low') return { tier, hasFile: true };
+  if (!repoLines.length) return { tier, hasFile: true, gap: 'tier file unreadable' };
+  const [, repo, base] = TIER_REPO.exec(repoLines[0]);
+  const reject = (gap, computed = 'low') => ({ tier: higherTier(tier, computed), hasFile: true, gap });
+  const delivered = [...row.matchAll(DELIVERED)].map((m) => m[1].toLowerCase());
+  const validatorReport = (() => { try { return readBlock(fs.readFileSync(path.join(dir, 'audits', `${id}-validator.md`), 'utf8'), 'kaizen-gate', GATE_FIELDS).fields?.candidate; } catch { return undefined; } })();
+  for (const token of [delivered.length === 1 ? delivered[0] : 'none', validatorReport ?? 'none']) if (token === 'none' || !sameWork(candidate, token)) return reject(`tier candidate ${candidate} is not the delivered ${token}`);
+  if (!mine?.base || !mine.risk) return reject(`no recorded base for ${id}`);
+  if (mine.risk !== 'normal' || recordedHigh) return reject('recorded risk high');
+  if (base !== mine.base) return reject(`tier base ${base} is not the recorded base ${mine.base}`);
+  if (!fs.existsSync(repo)) return reject('tier repo not found');
+  if (candidate.length !== 40) return reject('tier file unreadable');
+  let computed;
+  try { computed = computeTier({ repo, base, head: candidate }).tier; } catch (e) { return reject(/not a git repository|repository not found/.test(e.message) ? 'tier repo not found' : 'tier file unreadable'); }
+  if (computed !== 'low') return reject(`recorded tier low, computed ${computed}`, computed);
+  return { tier: 'low', hasFile: true };
+}
 
 // Gate gaps of the audit reports found (kind -> path relative to the item folder): each report ends with a valid gate block that
 // passes, and the candidates named are the one delivered by the task row. Returns detail strings.
@@ -135,6 +181,10 @@ function taskGaps(dir, id, validator, row, ledger, memory, root) {
   // A marker starts a word: `xtdd: n/a` is not `tdd: n/a`. Only the tdd row has one; no marker exempts the audits.
   const marker = (name) => new RegExp(`(?<![A-Za-z0-9_-])${name}:\\s*n/a`, 'i').test(validator);
   if (!/`[^`]+`/.test(validator)) gap('validator', 'the Validator cell holds no backtick-quoted command');
+  const review = tierOf(dir, id, row, ledger);
+  if (review.gap) gap('tier', review.gap);
+  // Only a verified low tier takes the validator alone; every other task also needs the codex report and row.
+  const needsCodex = review.tier !== 'low';
 
   const legacy = fs.readdirSync(dir).map((f) => /^audits-(.+)-(validator|codex)\.md$/.exec(f)).filter(Boolean);
   const found = {};
@@ -143,7 +193,7 @@ function taskGaps(dir, id, validator, row, ledger, memory, root) {
     const old = legacy.find((m) => m[2] === kind && legacyMatch(m[1], id));
     if (fs.existsSync(path.join(dir, report))) found[kind] = report;
     else if (old) found[kind] = old[0];
-    else gap('reports', `missing ${report}`);
+    else if (kind === 'validator' || needsCodex) gap('reports', `missing ${report}`);
   }
   for (const detail of gateGaps(dir, found, row)) gap('gate', detail);
 
@@ -154,7 +204,7 @@ function taskGaps(dir, id, validator, row, ledger, memory, root) {
   else if (!task.estimate) gap('ledger', 'task row has no estimate');
   if (!has('tdd') && task?.type !== 'doc/method' && !marker('tdd')) gap('ledger', 'no tdd row');
   if (!has('audit')) gap('ledger', 'no audit row');
-  if (!has('codex')) gap('ledger', 'no codex row');
+  if (needsCodex && !has('codex')) gap('ledger', 'no codex row');
   if (!has('close')) gap('ledger', 'no close row');
 
   if (memory) {

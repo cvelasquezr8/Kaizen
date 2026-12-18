@@ -7,7 +7,9 @@
 // are ignored) still says done: a task reopened to pending after the edit does not count. An id that appears
 // in several rows counts if any of them is done and gets one stderr line (that line alone never causes exit 2).
 // Each counted task needs audits/<id>-validator.md and audits/<id>-codex.md next to the STATUS.md: no marker in
-// the row exempts it. An mcp__engram__mem_save call (or a Bash call running tools/memory-fallback `save`) after
+// the row exempts it. The one exception is a task whose audits/<id>-tier.txt proves the low review tier (see tierOf in
+// tools/compliance): it needs the validator report alone, and the close row the hook records carries the effective tier.
+// An mcp__engram__mem_save call (or a Bash call running tools/memory-fallback `save`) after
 // the last STATUS.md edit is required only when at least one task counts. A
 // STATUS.md that cannot be read (for example deleted) is skipped with one stderr line and never causes exit 2 by itself.
 // Task rows outside the main table (above the title, after a blank line inside it, in a second task table) are one more gap per
@@ -141,6 +143,8 @@ async function recordCloses() {
   try {
     const { readLedger, estimateVsActual } = await import('../../tools/metrics/ledger.mjs');
     const { recordInItem } = await import('../lib/item-ledger.mjs');
+    // A failure to load the tier reader leaves the close row without a tier field.
+    const tierOf = await import('../../tools/compliance/compliance.mjs').then((m) => m.tierOf, () => null);
     const rootReal = realOrNull(root);
     if (!rootReal) return;
     const inside = (real) => { const r = path.relative(rootReal, real); return !r.startsWith('..') && !path.isAbsolute(r); };
@@ -181,7 +185,14 @@ async function recordCloses() {
             .filter((c) => plain(c[cols.state] ?? '') === 'done' && plain(c[cols.updated] ?? '') === today)
             .map((c) => taskId(c[cols.task] ?? '')).filter((id) => id && !closed.has(id)));
           for (const id of ids) {
-            const close = await recordInItem(dir, 'close', { task: id }, 'task');
+            const fields = { task: id };
+            try {
+              const review = tierOf?.(dir, id, cols.rows.find((c) => taskId(c[cols.task] ?? '') === id && plain(c[cols.state] ?? '') === 'done')?.join(' ') ?? '', rows);
+              if (review?.hasFile) fields.tier = review.tier;
+            } catch (err) {
+              console.error(`task-close-check: tier of ${id} in ${e.name}: ${err.message.replace(/\s+/g, ' ')}`);
+            }
+            const close = await recordInItem(dir, 'close', fields, 'task');
             if (close) {
               console.error(`task-close-check: recorded close ${id} in ${e.name}${comparison(estimateVsActual, rows, close)}`);
               work.ids.push(id);
@@ -216,15 +227,17 @@ const CLOSE_FIELDS = {
   auditors: /./,
   findings: /^\d+ reported, \d+ unique, \d+ confirmed/,
   commit: /^(none|[0-9a-f]{7,40})$/,
+  tier: /^TIER (low|medium|high) candidate [0-9a-f]{7,64}$/,
   memory: /./,
 };
+const CLOSE_OPTIONAL = ['tier'];
 
 // The gap of a Change that committed and did not close with a valid `kaizen-close` record after its last commit, or undefined.
 // Residual: the commit must be a Bash call of this transcript; a commit made by a subagent is not seen (its calls have their own file).
 function changeRecordGap() {
   if (lane !== 'Change' || !committed) return undefined;
   for (let i = textsAfterCommit.length - 1; i >= 0; i--) {
-    const b = tools.readBlock(textsAfterCommit[i], 'kaizen-close', CLOSE_FIELDS);
+    const b = tools.readBlock(textsAfterCommit[i], 'kaizen-close', CLOSE_FIELDS, CLOSE_OPTIONAL);
     if (b.found === false) continue;
     return b.error ? `malformed kaizen-close block: ${b.error}` : undefined;
   }
@@ -329,7 +342,15 @@ for (const [file, pieces] of statusEdits) {
     if (rows.length > 1) console.error(`task-close-check: ${file}: task ${id} appears in ${rows.length} rows`);
     counted.push(file);
     editedDone.set(path.dirname(file), [...(editedDone.get(path.dirname(file)) ?? []), id]);
-    for (const kind of ['validator', 'codex']) {
+    const dir = path.dirname(file);
+    // Fails closed: any problem reading the tier leaves the codex report required.
+    let codexNeeded = true;
+    try {
+      const { tierOf } = await import('../../tools/compliance/compliance.mjs');
+      const { readLedger } = await import('../../tools/metrics/ledger.mjs');
+      codexNeeded = tierOf(dir, id, doneRows[0].join(' '), readLedger(dir).rows).tier !== 'low';
+    } catch { /* keep both reports required */ }
+    for (const kind of codexNeeded ? ['validator', 'codex'] : ['validator']) {
       const report = `audits/${id}-${kind}.md`;
       if (!fs.existsSync(path.join(path.dirname(file), report))) gaps.push(`${file}: task ${id} is done but ${report} is missing`);
     }
@@ -342,6 +363,6 @@ const saveFile = counted.reduce((best, f) => (best === undefined || lastEditAt.g
 if (saveFile !== undefined && lastSave < lastEditAt.get(saveFile)) gaps.push(`${saveFile}: no ${MEM_SAVE} call after the last STATUS.md edit`);
 
 if (gaps.length) {
-  console.error([...gaps, 'Before stopping: write each missing audit report (every done task needs both), add the closing record of a Change, save the task close with mem_save, or with the memory fallback when Engram is missing, then stop.'].join('\n'));
+  console.error([...gaps, 'Before stopping: write each missing audit report (the validator report always, the codex report unless the task\'s tier file proves the low tier), add the closing record of a Change, save the task close with mem_save, or with the memory fallback when Engram is missing, then stop.'].join('\n'));
   process.exit(2);
 }

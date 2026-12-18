@@ -15,9 +15,10 @@ Closed tasks are the rows of the first table of `<item-dir>/STATUS.md` with Task
 | Check | A gap when |
 | --- | --- |
 | `validator` | the Validator cell holds no backtick-quoted command |
-| `reports` | `audits/<id>-validator.md` or `audits/<id>-codex.md` is missing; a legacy root file `audits-<ids>-<kind>.md` counts when its dash-separated `<ids>` hold the id as whole parts (`T21-T17` counts for both; `T7b-1` and `T7b-a` do not count for `T7b`) |
+| `tier` | `audits/<id>-tier.txt` claims `TIER low` and the claim is not proven (see Review tier); the detail names why |
+| `reports` | `audits/<id>-validator.md` or, unless the review tier is a proven low, `audits/<id>-codex.md` is missing; a legacy root file `audits-<ids>-<kind>.md` counts when its dash-separated `<ids>` hold the id as whole parts (`T21-T17` counts for both; `T7b-1` and `T7b-a` do not count for `T7b`) |
 | `gate` | an audit report found has no valid last `kaizen-gate` block, its gate is not `status: PASS` with `blocking: no`, its candidate does not match the row's `delivered:` token, or the validator and codex gates name different candidates |
-| `ledger` | `metrics/ledger.jsonl` has no `task` row with an `estimate`, no `tdd` row, no `audit` row, no `codex` row or no `close` row for the task |
+| `ledger` | `metrics/ledger.jsonl` has no `task` row with an `estimate`, no `tdd` row, no `audit` row, no `codex` row (not needed at a proven low tier) or no `close` row for the task |
 | `memory` | no memory whose title holds the id as a whole word (see below) |
 
 Item checks are reported as task `item`:
@@ -31,6 +32,17 @@ Item checks are reported as task `item`:
 | `lessons` | `checks/check-lessons.mjs <item>` exits non-zero, or is not found |
 
 The check scripts are looked up under `--kaizen-root`, else `KAIZEN_ROOT`, else two folders above this tool.
+
+## Review tier
+
+A task is judged by the validator alone only when its tier file proves the low tier; otherwise the validator and codex reports and the `codex` ledger row are all required. `audits/<id>-tier.txt` has line 1 = the `tools/risk-tier` output line (`TIER <low|medium|high> candidate <id>`) and line 2 = `repo <absolute path> base <40-hex sha>`. The effective tier is low only when all hold:
+
+- line 1 says `TIER low` with a 40-hex candidate that matches the row's `delivered:` token and the validator gate candidate;
+- the task's own `task` ledger row has `base` and `risk`, `risk` is `normal` and the board row holds no `risk high`;
+- line 2's base equals the ledger `base`, and its repository exists;
+- `computeTier({ repo, base, head: candidate })` returns low.
+
+Otherwise the effective tier is the higher of medium, the recorded or board flag, line 1 and, when the computation ran, its result, and when line 1 said low a `tier` gap names why: `tier candidate <id> is not the delivered <token>`, `no recorded base for <task>`, `recorded risk high`, `tier base <sha> is not the recorded base <sha>`, `tier repo not found`, `recorded tier low, computed <tier>` or `tier file unreadable` (also the detail for a file that cannot be parsed, a low claim without a 40-hex candidate, or a repository that cannot compute the range). With no tier file the task is medium, or high when flagged, and no gap is added. The module exports `tierOf(dir, id, row, ledger)` for the close hook.
 
 ## Markers
 
@@ -58,7 +70,7 @@ Fields, one `name: value` line each, in any order: `status` (PASS or FAIL), `blo
 
 Binding: the task row names what the close delivers in exactly one `delivered: <sha or digest>` token (any cell); each report's last candidate must match it (one is a prefix of the other), and both reports of a task must name the same candidate.
 
-The parser is `readBlock(text, name, fields)`, exported by this tool and also used by the close hook for the `kaizen-close` record: a fence line is exactly three backticks (plus the name for the opener; trailing spaces and a CR are allowed), only the last opener counts, and an unclosed fence, a malformed line, an unknown, repeated or missing field and a value its rule rejects are errors.
+The parser is `readBlock(text, name, fields)`, exported by this tool and also used by the close hook for the `kaizen-close` record (an optional fourth argument names fields that may be absent; the record's `tier` is one): a fence line is exactly three backticks (plus the name for the opener; trailing spaces and a CR are allowed), only the last opener counts, and an unclosed fence, a malformed line, an unknown, repeated or missing field and a value its rule rejects are errors.
 
 ## Memory
 

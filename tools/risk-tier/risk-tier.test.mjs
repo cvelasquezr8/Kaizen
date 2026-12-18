@@ -505,3 +505,13 @@ test('boundary: diff.context config keeps the candidate', () => {
     assert.equal(firstLine(r), `TIER low candidate ${reference}`, `diff.context=${value}`);
   }
 });
+
+test('negative: a replace ref cannot hide a js commit', () => {
+  const { dir, base } = makeRepo();
+  const docs = commit(dir, { 'docs/a.md': 'one\n' });
+  const js = commit(dir, { 'src/x.js': 'export const x = 1;\n' });
+  const decoy = git(dir, 'commit-tree', `${docs}^{tree}`, '-p', docs, '-m', 'decoy');
+  git(dir, 'replace', js, decoy);
+  const r = cli('--repo', dir, '--base', base, '--head', js);
+  assert.equal(firstLine(r), `TIER medium candidate ${js}`);
+});

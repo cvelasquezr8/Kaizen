@@ -594,3 +594,220 @@ test('gate: a block that is not valid adds no candidate gap', (t) => {
   const r = check(world(t, { rows: [taskRow('T1', { detail: '' })], texts: { 'T1-validator.md': 'ok', 'T1-codex.md': gateText('bbbbbbb') } }));
   assert.deepEqual(outLines(r), ['GAP T1 gate: no kaizen-gate block in audits/T1-validator.md', 'GAP T1 gate: task row names no delivered: <sha or digest>', `COMPLIANCE FAIL ${ITEM}: 1 tasks, 2 gaps`]);
 });
+
+// Review tier: a task closes on the validator alone only when its tier file is proven against a real repository.
+const tierTool = fileURLToPath(new URL('../risk-tier/risk-tier.mjs', import.meta.url));
+const gitIn = (cwd, ...args) => {
+  const r = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', '-c', 'core.autocrlf=false', ...args], { cwd, encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  return r.stdout.trim();
+};
+// A repository with a base commit and one commit per step (a map of file to content); shas[0] is the base.
+function repoWith(t, steps) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-tier-repo-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  gitIn(dir, 'init', '-q');
+  const shas = [];
+  for (const files of [{ 'README.md': 'base\n' }, ...steps]) {
+    for (const [f, content] of Object.entries(files)) {
+      fs.mkdirSync(path.dirname(path.join(dir, f)), { recursive: true });
+      fs.writeFileSync(path.join(dir, f), content);
+    }
+    gitIn(dir, 'add', '-A');
+    gitIn(dir, 'commit', '-q', '-m', 'step');
+    shas.push(gitIn(dir, 'rev-parse', 'HEAD'));
+  }
+  return { dir, shas };
+}
+const tierLine = (repo, base, head) => spawnSync(process.execPath, [tierTool, '--repo', repo, '--base', base, '--head', head], { encoding: 'utf8' }).stdout.split(/\r?\n/)[0].trim();
+const DOCS_STEPS = [{ 'docs/a.md': 'one\n' }, { 'docs/b.md': 'two\n' }];
+const JS_STEPS = [{ 'docs/a.md': 'one\n' }, { 'src/x.js': 'export const x = 1;\n' }];
+
+// The item of one task T1 judged by tier. Every field of the tier file, the ledger, the board and the reports can be replaced.
+function tierWorld(t, { steps = DOCS_STEPS, line1, tierBase, tierHead, repoPath, tierText, recorded = {}, detail, delivered, candidate, withCodex = false } = {}) {
+  const repo = repoWith(t, steps);
+  const base = repo.shas[0];
+  const head = repo.shas.at(-1);
+  const tb = tierBase ?? base;
+  const th = tierHead ?? head;
+  const text = tierText ?? `${line1 ?? tierLine(repo.dir, tb, th)}\nrepo ${repoPath ?? repo.dir} base ${tb}\n`;
+  const task = { ...ledgerRow.task('T1'), base, risk: 'normal', ...recorded };
+  const kinds = ['tdd', 'audit', 'close', ...(withCodex ? ['codex'] : [])].map((k) => ledgerRow[k]('T1'));
+  const reports = ['T1-validator.md', 'T1-tier.txt', ...(withCodex ? ['T1-codex.md'] : [])];
+  const texts = { 'T1-tier.txt': text, 'T1-validator.md': gateText(candidate ?? head), 'T1-codex.md': gateText(candidate ?? head) };
+  const w = world(t, { rows: [taskRow('T1', { detail: detail ?? `delivered: ${delivered ?? head}` })], ledger: [task, ...kinds], reports, texts });
+  return { ...w, repo, base, head };
+}
+const gapLines = (r) => outLines(r).filter((l) => l.startsWith('GAP '));
+
+test('boundary: real multi-commit low close without codex passes', (t) => {
+  const w = tierWorld(t);
+  assert.equal(w.repo.shas.length, 3);
+  const r = check(w);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.deepEqual(outLines(r), ['PASS T1', `COMPLIANCE OK ${ITEM}: 1 tasks`]);
+});
+
+test('boundary: low with codex report passes', (t) => {
+  const r = check(tierWorld(t, { withCodex: true }));
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.deepEqual(outLines(r), ['PASS T1', `COMPLIANCE OK ${ITEM}: 1 tasks`]);
+});
+
+test('boundary: medium with both reports passes', (t) => {
+  const r = check(tierWorld(t, { steps: JS_STEPS, withCodex: true }));
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.deepEqual(outLines(r), ['PASS T1', `COMPLIANCE OK ${ITEM}: 1 tasks`]);
+});
+
+test('negative: medium without codex report is a gap', (t) => {
+  const r = check(tierWorld(t, { steps: JS_STEPS }));
+  assert.equal(r.status, 1, r.stdout);
+  assert.deepEqual(gapLines(r), ['GAP T1 reports: missing audits/T1-codex.md', 'GAP T1 ledger: no codex row']);
+});
+
+test('negative: forged low on a js commit is a gap', (t) => {
+  const forged = tierWorld(t, { steps: JS_STEPS, line1: 'TIER low candidate pending' });
+  // The forged line names the delivered commit, as a hand-written file would.
+  fs.writeFileSync(path.join(forged.dir, 'audits', 'T1-tier.txt'), `TIER low candidate ${forged.head}\nrepo ${forged.repo.dir} base ${forged.base}\n`);
+  const r = check(forged);
+  assert.equal(r.status, 1, r.stdout);
+  assert.deepEqual(gapLines(r), ['GAP T1 tier: recorded tier low, computed medium', 'GAP T1 reports: missing audits/T1-codex.md', 'GAP T1 ledger: no codex row']);
+});
+
+test('negative: substituted baseline is a gap', (t) => {
+  // The js commit sits between the recorded base and the substituted one, so the substituted range is docs only.
+  const w = tierWorld(t, { steps: [{ 'src/x.js': 'export const x = 1;\n' }, { 'docs/a.md': 'one\n' }] });
+  const swapped = w.repo.shas[1];
+  fs.writeFileSync(path.join(w.dir, 'audits', 'T1-tier.txt'), `${tierLine(w.repo.dir, swapped, w.head)}\nrepo ${w.repo.dir} base ${swapped}\n`);
+  assert.match(fs.readFileSync(path.join(w.dir, 'audits', 'T1-tier.txt'), 'utf8'), /^TIER low /);
+  const r = check(w);
+  assert.equal(r.status, 1, r.stdout);
+  assert.ok(gapLines(r).includes(`GAP T1 tier: tier base ${swapped} is not the recorded base ${w.base}`), r.stdout);
+  assert.ok(gapLines(r).includes('GAP T1 reports: missing audits/T1-codex.md'), r.stdout);
+});
+
+test('negative: forged low with recorded risk high is a gap', (t) => {
+  const r = check(tierWorld(t, { recorded: { risk: 'high' } }));
+  assert.equal(r.status, 1, r.stdout);
+  assert.deepEqual(gapLines(r), ['GAP T1 tier: recorded risk high', 'GAP T1 reports: missing audits/T1-codex.md', 'GAP T1 ledger: no codex row']);
+});
+
+test('negative: forged low after a board raise is a gap', (t) => {
+  const w = tierWorld(t);
+  fs.writeFileSync(path.join(w.dir, 'STATUS.md'), statusOf(taskRow('T1', { detail: `delivered: ${w.head}; risk high: raised after approval` })));
+  const r = check(w);
+  assert.equal(r.status, 1, r.stdout);
+  assert.deepEqual(gapLines(r), ['GAP T1 tier: recorded risk high', 'GAP T1 reports: missing audits/T1-codex.md', 'GAP T1 ledger: no codex row']);
+});
+
+test('negative: delivered token mismatch is a gap', (t) => {
+  const other = 'b'.repeat(40);
+  const w = tierWorld(t, { delivered: other });
+  const r = check(w);
+  assert.equal(r.status, 1, r.stdout);
+  assert.ok(gapLines(r).includes(`GAP T1 tier: tier candidate ${w.head} is not the delivered ${other}`), r.stdout);
+  assert.ok(gapLines(r).includes('GAP T1 reports: missing audits/T1-codex.md'), r.stdout);
+});
+
+test('negative: missing tier repo is a gap', (t) => {
+  const r = check(tierWorld(t, { repoPath: path.join(os.tmpdir(), 'kaizen-no-such-repo-dir') }));
+  assert.equal(r.status, 1, r.stdout);
+  assert.deepEqual(gapLines(r), ['GAP T1 tier: tier repo not found', 'GAP T1 reports: missing audits/T1-codex.md', 'GAP T1 ledger: no codex row']);
+});
+
+test('negative: unreadable tier file is a gap', (t) => {
+  const r = check(tierWorld(t, { tierText: 'not a tier file\n' }));
+  assert.equal(r.status, 1, r.stdout);
+  assert.deepEqual(gapLines(r), ['GAP T1 tier: tier file unreadable', 'GAP T1 reports: missing audits/T1-codex.md', 'GAP T1 ledger: no codex row']);
+});
+
+test('negative: a task row without a recorded base is a gap', (t) => {
+  const r = check(tierWorld(t, { recorded: { base: undefined } }));
+  assert.equal(r.status, 1, r.stdout);
+  assert.ok(gapLines(r).includes('GAP T1 tier: no recorded base for T1'), r.stdout);
+});
+
+test('boundary: no tier file keeps both reports required', (t) => {
+  const w = tierWorld(t);
+  fs.rmSync(path.join(w.dir, 'audits', 'T1-tier.txt'));
+  const r = check(w);
+  assert.equal(r.status, 1, r.stdout);
+  assert.deepEqual(gapLines(r), ['GAP T1 reports: missing audits/T1-codex.md', 'GAP T1 ledger: no codex row']);
+});
+
+test('negative: a replace ref that hides a js commit is a gap', (t) => {
+  const w = tierWorld(t, { steps: [{ 'docs/a.md': 'one\n' }, { 'src/x.js': 'export const x = 1;\n' }] });
+  const [, docs, js] = w.repo.shas;
+  // A replacement commit with the docs-only tree makes `git diff` show no js file for the delivered commit.
+  const decoy = gitIn(w.repo.dir, 'commit-tree', `${docs}^{tree}`, '-p', docs, '-m', 'decoy');
+  gitIn(w.repo.dir, 'replace', js, decoy);
+  assert.equal(gitIn(w.repo.dir, 'diff', '--name-only', w.base, js), 'docs/a.md');
+  fs.writeFileSync(path.join(w.dir, 'audits', 'T1-tier.txt'), `TIER low candidate ${js}\nrepo ${w.repo.dir} base ${w.base}\n`);
+  const r = check(w);
+  assert.equal(r.status, 1, r.stdout);
+  assert.ok(gapLines(r).includes('GAP T1 tier: recorded tier low, computed medium'), r.stdout);
+});
+
+test('negative: every spelling of a board raise is a recorded risk high gap', (t) => {
+  for (const spelling of ['risk high', 'risk: high', 'risk=high', 'RISK   High']) {
+    const w = tierWorld(t);
+    fs.writeFileSync(path.join(w.dir, 'STATUS.md'), statusOf(taskRow('T1', { detail: `delivered: ${w.head}; ${spelling}` })));
+    const r = check(w);
+    assert.ok(gapLines(r).includes('GAP T1 tier: recorded risk high'), `${spelling}: ${r.stdout}`);
+  }
+  // A word that only starts with high is not a raise.
+  const w = tierWorld(t);
+  fs.writeFileSync(path.join(w.dir, 'STATUS.md'), statusOf(taskRow('T1', { detail: `delivered: ${w.head}; risk highway` })));
+  assert.equal(check(w).status, 0);
+});
+
+test('negative: any task row with risk high makes the task high', (t) => {
+  const w = tierWorld(t);
+  const file = path.join(w.dir, 'metrics', 'ledger.jsonl');
+  fs.appendFileSync(file, `${JSON.stringify({ ...ledgerRow.task('T1'), risk: 'high' })}\n`);
+  const r = check(w);
+  assert.ok(gapLines(r).includes('GAP T1 tier: recorded risk high'), r.stdout);
+  assert.ok(gapLines(r).includes('GAP T1 reports: missing audits/T1-codex.md'), r.stdout);
+});
+
+test('boundary: a low tier file with its reason lines is accepted', (t) => {
+  const w = tierWorld(t);
+  const full = spawnSync(process.execPath, [tierTool, '--repo', w.repo.dir, '--base', w.base, '--head', w.head], { encoding: 'utf8' }).stdout;
+  assert.match(full, /^TIER low .*\r?\nreason: /);
+  fs.writeFileSync(path.join(w.dir, 'audits', 'T1-tier.txt'), `${full.trimEnd()}\nrepo ${w.repo.dir} base ${w.base}\n`);
+  const r = check(w);
+  assert.equal(r.status, 0, r.stdout);
+});
+
+test('boundary: a medium tier file with line 1 only is not a gap', (t) => {
+  const w = tierWorld(t, { steps: JS_STEPS, withCodex: true });
+  fs.writeFileSync(path.join(w.dir, 'audits', 'T1-tier.txt'), `${tierLine(w.repo.dir, w.base, w.head)}\n`);
+  const r = check(w);
+  assert.equal(r.status, 0, r.stdout);
+  const missing = tierWorld(t, { steps: JS_STEPS });
+  fs.writeFileSync(path.join(missing.dir, 'audits', 'T1-tier.txt'), `${tierLine(missing.repo.dir, missing.base, missing.head)}\n`);
+  assert.deepEqual(gapLines(check(missing)), ['GAP T1 reports: missing audits/T1-codex.md', 'GAP T1 ledger: no codex row']);
+});
+
+test('negative: a low tier file without a repo line is unreadable', (t) => {
+  const w = tierWorld(t);
+  fs.writeFileSync(path.join(w.dir, 'audits', 'T1-tier.txt'), `${tierLine(w.repo.dir, w.base, w.head)}\n`);
+  assert.ok(gapLines(check(w)).includes('GAP T1 tier: tier file unreadable'));
+});
+
+test('negative: a directory that is not a git repository is tier repo not found', (t) => {
+  const plain = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-tier-plain-'));
+  t.after(() => fs.rmSync(plain, { recursive: true, force: true }));
+  const r = check(tierWorld(t, { repoPath: plain }));
+  assert.ok(gapLines(r).includes('GAP T1 tier: tier repo not found'), r.stdout);
+});
+
+test('negative: a 64-hex low candidate is tier file unreadable', (t) => {
+  const digest = 'a'.repeat(64);
+  const w = tierWorld(t, { delivered: digest, candidate: digest, tierText: undefined });
+  fs.writeFileSync(path.join(w.dir, 'audits', 'T1-tier.txt'), `TIER low candidate ${digest}\nrepo ${w.repo.dir} base ${w.base}\n`);
+  const r = check(w);
+  assert.ok(gapLines(r).includes('GAP T1 tier: tier file unreadable'), r.stdout);
+  assert.ok(gapLines(r).includes('GAP T1 reports: missing audits/T1-codex.md'), r.stdout);
+});

@@ -71,7 +71,7 @@ test('a done row missing both reports lists each one on its own line', (t) => {
   assert.match(r.stderr, /audits\/T1-validator\.md is missing\r?\n.*audits\/T1-codex\.md is missing/);
 });
 
-const STOP_LINE = 'Before stopping: write each missing audit report (every done task needs both), add the closing record of a Change, save the task close with mem_save, or with the memory fallback when Engram is missing, then stop.';
+const STOP_LINE = 'Before stopping: write each missing audit report (the validator report always, the codex report unless the task\'s tier file proves the low tier), add the closing record of a Change, save the task close with mem_save, or with the memory fallback when Engram is missing, then stop.';
 
 test('no exemption: an `audit: n/a` row still needs both reports', (t) => {
   const s = scenario(t, { rows: ['| T1 Docs only | done | `npm run lint` audit: n/a | clean | S1 |'] });
@@ -1149,4 +1149,139 @@ test('close record: a stale reference in the row is not the delivered work', (t)
 test('close record: a delivered token that matches the candidates by prefix is accepted (accept)', (t) => {
   const w = complianceWorld(t, { without: [], rowText: row('T1', 'done', today).replace('delivered: aaaaaaa', 'delivered: aaaaaaa0123456789') });
   assert.deepEqual(lines(runCompliance(w, w.input())), [recorded('T1', '001 - Sample')]);
+});
+
+// Review tier: the hook asks for the codex report only below a verified low tier, and records the effective tier on the close row.
+const tierTool = fileURLToPath(new URL('../../tools/risk-tier/risk-tier.mjs', import.meta.url));
+const gitIn = (cwd, ...args) => {
+  const r = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', '-c', 'core.autocrlf=false', ...args], { cwd, encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  return r.stdout.trim();
+};
+function repoWith(t, steps) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-tier-repo-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  gitIn(dir, 'init', '-q');
+  const shas = [];
+  for (const files of [{ 'README.md': 'base\n' }, ...steps]) {
+    for (const [f, content] of Object.entries(files)) {
+      fs.mkdirSync(path.dirname(path.join(dir, f)), { recursive: true });
+      fs.writeFileSync(path.join(dir, f), content);
+    }
+    gitIn(dir, 'add', '-A');
+    gitIn(dir, 'commit', '-q', '-m', 'step');
+    shas.push(gitIn(dir, 'rev-parse', 'HEAD'));
+  }
+  return { dir, shas };
+}
+const tierLine = (repo, base, head) => spawnSync(process.execPath, [tierTool, '--repo', repo, '--base', base, '--head', head], { encoding: 'utf8' }).stdout.split(/\r?\n/)[0].trim();
+const DOCS_STEPS = [{ 'docs/a.md': 'one\n' }, { 'docs/b.md': 'two\n' }];
+const JS_STEPS = [{ 'docs/a.md': 'one\n' }, { 'src/x.js': 'export const x = 1;\n' }];
+const HIGH_STEPS = [{ 'hooks/x.mjs': 'export const x = 1;\n' }];
+
+// An item whose board has the tasks done today, each with its own repository, tier file, reports and approval rows.
+// task: { id, steps, forge (a hand-written low line), withCodex, recorded (task row fields), raised (board Detail adds `risk high`) }.
+// The close rows are left to the hook.
+function tierItem(t, tasks) {
+  const w = closeWorld(t);
+  const made = tasks.map((k) => ({ ...k, repo: repoWith(t, k.steps ?? DOCS_STEPS) }));
+  const rows = made.map((k) => `| ${k.id} Export | done | \`npm test\` | delivered: ${k.repo.shas.at(-1)}${k.raised ? '; risk high' : ''} | ${today} |`);
+  const dir = w.item('001 - Sample', { rows, sessions: ['sess-1'] });
+  fs.mkdirSync(path.join(dir, 'audits'));
+  const ledger = [];
+  for (const k of made) {
+    const base = k.repo.shas[0];
+    const head = k.repo.shas.at(-1);
+    ledger.push({ ...ledgerRows.task(k.id), base, risk: 'normal', ...k.recorded }, ledgerRows.tdd(k.id), ledgerRows.audit(k.id));
+    if (k.withCodex) ledger.push(ledgerRows.codex(k.id));
+    const line1 = k.forge ? `TIER low candidate ${head}` : tierLine(k.repo.dir, base, head);
+    fs.writeFileSync(path.join(dir, 'audits', `${k.id}-tier.txt`), `${line1}\nrepo ${k.repo.dir} base ${base}\n`);
+    fs.writeFileSync(path.join(dir, 'audits', `${k.id}-validator.md`), gateText(head));
+    if (k.withCodex) fs.writeFileSync(path.join(dir, 'audits', `${k.id}-codex.md`), gateText(head));
+  }
+  fs.appendFileSync(ledgerFile(dir), ledger.map((x) => JSON.stringify(x)).join('\n') + '\n');
+  fs.writeFileSync(path.join(dir, '00-README.md'), `# Sample\n\nStatus: active\nUpdated: ${today}\nBoard: ${tasks.length} done, 0 in progress, 0 pending, 0 other; last close ${tasks.at(-1).id} ${today}\n`);
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-compliance-home-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const calls = [...rows.map((text) => toolUse('Edit', { file_path: path.join(dir, 'STATUS.md'), old_string: 'x', new_string: text })), toolUse('mcp__engram__mem_save', { title: 'x' })];
+  return { ...w, dir, home, kaizenRoot: stubRoot(t), calls, log: path.join(home, 'logs', 'compliance.jsonl') };
+}
+const tierClose = (w, id) => closes(w.dir).find((x) => x.task === id);
+
+test('negative: hook asks codex for medium in log mode', (t) => {
+  const w = tierItem(t, [{ id: 'T1', steps: JS_STEPS }]);
+  const r = runCompliance(w, w.input(w.calls));
+  assert.equal(r.status, 2, r.stderr);
+  assert.ok(lines(r).includes('task-close-check: compliance 001 - Sample T1 reports: missing audits/T1-codex.md'), r.stderr);
+  assert.ok(lines(r).includes(`${path.join(w.dir, 'STATUS.md')}: task T1 is done but audits/T1-codex.md is missing`), r.stderr);
+  assert.equal(tierClose(w, 'T1').tier, 'medium');
+});
+
+test('negative: hook asks codex for medium in enforce mode', (t) => {
+  const w = tierItem(t, [{ id: 'T1', steps: JS_STEPS }]);
+  const r = runCompliance(w, w.input(w.calls), { KAIZEN_COMPLIANCE: 'enforce' });
+  assert.equal(r.status, 2, r.stderr);
+  assert.ok(lines(r).includes('task-close-check: compliance 001 - Sample T1 reports: missing audits/T1-codex.md'), r.stderr);
+  assert.ok(lines(r).includes(`${path.join(w.dir, 'STATUS.md')}: task T1 is done but audits/T1-codex.md is missing`), r.stderr);
+  assert.equal(complianceLog(w)[0].mode, 'enforce');
+  assert.equal(tierClose(w, 'T1').tier, 'medium');
+});
+
+test('boundary: hook skips codex for verified low', (t) => {
+  for (const mode of ['log', 'enforce']) {
+    const w = tierItem(t, [{ id: 'T1' }]);
+    const r = runCompliance(w, w.input(w.calls), { KAIZEN_COMPLIANCE: mode });
+    assert.equal(r.status, 0, `${mode}: ${r.stderr}`);
+    assert.deepEqual(lines(r), [recorded('T1', '001 - Sample')], mode);
+    assert.equal(tierClose(w, 'T1').tier, 'low', mode);
+  }
+});
+
+test('negative: rejected low writes the effective tier', (t) => {
+  const forged = tierItem(t, [{ id: 'T1', steps: JS_STEPS, forge: true }]);
+  const r = runCompliance(forged, forged.input(forged.calls));
+  assert.ok(lines(r).includes('task-close-check: compliance 001 - Sample T1 tier: recorded tier low, computed medium'), r.stderr);
+  assert.equal(tierClose(forged, 'T1').tier, 'medium');
+  // A rejected low on a task raised to high is recorded as high.
+  const raised = tierItem(t, [{ id: 'T1', raised: true }]);
+  runCompliance(raised, raised.input(raised.calls));
+  assert.equal(tierClose(raised, 'T1').tier, 'high');
+});
+
+test('negative: forged low on a high change writes high', (t) => {
+  const w = tierItem(t, [{ id: 'T1', steps: HIGH_STEPS, forge: true }]);
+  const r = runCompliance(w, w.input(w.calls));
+  assert.ok(lines(r).includes('task-close-check: compliance 001 - Sample T1 tier: recorded tier low, computed high'), r.stderr);
+  assert.equal(tierClose(w, 'T1').tier, 'high');
+});
+
+test('boundary: a close without a tier file records no tier', (t) => {
+  const w = tierItem(t, [{ id: 'T1', withCodex: true }]);
+  fs.rmSync(path.join(w.dir, 'audits', 'T1-tier.txt'));
+  runCompliance(w, w.input(w.calls));
+  assert.equal(Object.hasOwn(tierClose(w, 'T1'), 'tier'), false);
+});
+
+test('boundary: approval to week report counts effective tiers', async (t) => {
+  const { buildWeek } = await import('../../tools/metrics/week.mjs');
+  const w = tierItem(t, [{ id: 'T1' }, { id: 'T2', steps: JS_STEPS, withCodex: true }, { id: 'T3', steps: JS_STEPS, forge: true }, { id: 'T4', steps: HIGH_STEPS, withCodex: true }, { id: 'T5', raised: true, withCodex: true }]);
+  runCompliance(w, w.input(w.calls));
+  const now = Date.now();
+  const report = await buildWeek({ from: new Date(now - 3600000).toISOString(), to: new Date(now + 3600000).toISOString(), root: w.root, claudeHome: fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-week-home-')), codexHomes: [fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-week-codex-'))] });
+  const counts = Object.fromEntries(Object.entries(report.byTier).map(([k, v]) => [k, v.closes]));
+  assert.deepEqual(counts, { low: 1, medium: 2, high: 2, unknown: 0 });
+});
+
+test('close record: an optional tier line is accepted, a bad one is a malformed block', (t) => {
+  const tierLineOf = 'tier: TIER low candidate ' + 'a'.repeat(40);
+  assert.equal(recordRun(t, [LANE, commitLine(), textLine(closeText([...CLOSE_LINES.slice(0, 6), tierLineOf, CLOSE_LINES[6]]))]).r.stderr, '');
+  const bad = recordRun(t, [LANE, commitLine(), textLine(closeText([...CLOSE_LINES, 'tier: low']))]);
+  assert.equal(bad.r.stderr, `${malformedGap('bad tier: low')}\n`);
+});
+
+test('negative: compliance off still requires codex for a stale low', (t) => {
+  const w = tierItem(t, [{ id: 'T1', steps: JS_STEPS, forge: true }]);
+  const r = runCompliance(w, w.input(w.calls), { KAIZEN_COMPLIANCE: 'off' });
+  assert.equal(r.status, 2, r.stderr);
+  assert.ok(lines(r).includes(`${path.join(w.dir, 'STATUS.md')}: task T1 is done but audits/T1-codex.md is missing`), r.stderr);
 });

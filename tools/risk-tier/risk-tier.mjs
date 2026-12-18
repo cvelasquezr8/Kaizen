@@ -33,7 +33,7 @@ class TierError extends Error {
 }
 
 // Pathspec and index variables of the caller must never change what a diff covers.
-const STRIPPED_ENV = ['GIT_OPTIONAL_LOCKS', 'GIT_LITERAL_PATHSPECS', 'GIT_GLOB_PATHSPECS', 'GIT_NOGLOB_PATHSPECS', 'GIT_ICASE_PATHSPECS', 'GIT_INDEX_FILE', 'GIT_DIR', 'GIT_WORK_TREE'];
+const STRIPPED_ENV = ['GIT_OPTIONAL_LOCKS', 'GIT_LITERAL_PATHSPECS', 'GIT_GLOB_PATHSPECS', 'GIT_NOGLOB_PATHSPECS', 'GIT_ICASE_PATHSPECS', 'GIT_INDEX_FILE', 'GIT_DIR', 'GIT_WORK_TREE', 'GIT_NO_REPLACE_OBJECTS'];
 
 function runGit(repo, args, { env = {}, input, plain = false } = {}) {
   // Names are matched without case: the Windows environment is case-insensitive, so `git_literal_pathspecs` counts too.
@@ -42,7 +42,8 @@ function runGit(repo, args, { env = {}, input, plain = false } = {}) {
   const r = spawnSync('git', [...(plain ? [] : ['-c', 'core.quotepath=false']), '-c', 'diff.noprefix=false', '-c', 'diff.mnemonicPrefix=false', '-c', 'diff.context=3', '-c', 'diff.interHunkContext=0', ...args], {
     cwd: repo,
     input,
-    env: { ...base, GIT_OPTIONAL_LOCKS: '0', ...env },
+    // Replace refs would let a repository show another commit than the one named, so they are never read.
+    env: { ...base, GIT_OPTIONAL_LOCKS: '0', GIT_NO_REPLACE_OBJECTS: '1', ...env },
     maxBuffer: 1 << 30,
   });
   if (r.error) throw new TierError(`git failed: ${r.error.message}`, 1);
