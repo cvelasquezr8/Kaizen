@@ -1,6 +1,6 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -236,7 +236,7 @@ test('9 a failed claude start keeps the pane open; a pane that cannot announce i
 
   const script = paneScript({ task: 'T', briefFile: DRIVE + '\\b.md', configDir: DRIVE + '\\c', readyFile: DRIVE + '\\r.json', nonce: 'n' });
   assert.deepEqual(lines(script).slice(-2), [
-    "if ($LASTEXITCODE -ne 0 -and -not (Test-Path -LiteralPath ($readyFile + '.closing'))) { Read-Host 'claude exited with an error; press Enter to close this pane' }",
+    "if ($LASTEXITCODE -ne 0 -and -not (Test-Closing)) { Read-Host 'claude exited with an error; press Enter to close this pane' }",
     'exit 0',
   ]);
   // A claude that cannot start: the pane reads a line from the owner (Read-Host echoes it to the output) and then exits 0.
@@ -252,9 +252,82 @@ test('9 a failed claude start keeps the pane open; a pane that cannot announce i
   const dir = fs.mkdtempSync(path.join(root, 'closing-'));
   const readyFile = path.join(dir, 'ready.json');
   const closing = runPane({ readyFile }, {
-    input: 'must-not-be-read\r\n', timeout: 60_000, env: { ECHO_ARGS_EXIT: '1', ECHO_ARGS_TOUCH: `${readyFile}.closing` },
+    input: 'must-not-be-read\r\n', timeout: 60_000, env: { ECHO_ARGS_EXIT: '1', ECHO_ARGS_TOUCH: `${readyFile}.closing.n-1` },
   });
   assert.equal(closing.res.status, 0, 'the shell ended on its own');
-  assert.ok(fs.existsSync(`${readyFile}.closing`));
+  assert.ok(fs.existsSync(`${readyFile}.closing.n-1`));
   assert.ok(!closing.res.stdout.includes('must-not-be-read'), 'no line was read from the owner');
+});
+
+test('10 a pane whose close marker exists after it announced itself exits without starting claude', { skip: !onWindows }, () => {
+  const script = paneScript({ task: 'T', briefFile: DRIVE + '\\b.md', configDir: DRIVE + '\\c', readyFile: DRIVE + '\\r.json', nonce: 'n' });
+  const at = (needle) => script.indexOf(needle);
+  const marker = 'if (Test-Closing)';
+  assert.ok(at('Move-Item -LiteralPath ($readyFile') > 0);
+  assert.ok(at(marker) > at('Move-Item -LiteralPath ($readyFile'), 'the marker is checked after the ready file is published');
+  assert.ok(at(marker) < at('& $claudeExe'), 'and before claude starts');
+
+  // The owner (or close) wrote the marker before the pane got to its check: the ready file is written, claude never runs.
+  const dir = fs.mkdtempSync(path.join(root, 'marker-first-'));
+  const readyFile = path.join(dir, 'ready.json');
+  fs.writeFileSync(`${readyFile}.closing.n-1`, '');
+  const pane = runPane({ readyFile }, { input: 'must-not-be-read\r\n', timeout: 60_000 });
+  assert.equal(pane.res.status, 0);
+  assert.equal(pane.ready.nonce, 'n-1', 'the pane announced itself first');
+  assert.equal(pane.argv, null, 'claude was not started');
+  assert.ok(!pane.res.stdout.includes('must-not-be-read'));
+});
+
+test('11 the close marker acts only on the generation it names: a pane with another nonce starts claude, the named one exits', { skip: !onWindows }, () => {
+  const dir = fs.mkdtempSync(path.join(root, 'generation-'));
+  const readyFile = path.join(dir, 'ready.json');
+  fs.writeFileSync(`${readyFile}.closing.old-nonce`, '');
+  // The delayed pane of the closed generation: its own nonce is in the marker, so it never starts claude.
+  const oldPane = runPane({ readyFile, nonce: 'old-nonce' }, { input: 'must-not-be-read\r\n', timeout: 60_000 });
+  assert.equal(oldPane.res.status, 0);
+  assert.equal(oldPane.argv, null, 'the old generation does not start claude');
+  // A pane opened after the reopen has a new nonce: the old marker does not apply to it.
+  const newPane = runPane({ readyFile, nonce: 'new-nonce' }, { timeout: 60_000 });
+  assert.equal(newPane.res.status, 0);
+  assert.ok(newPane.argv && newPane.argv.length > 0, 'the new generation starts claude');
+  assert.equal(newPane.ready.nonce, 'new-nonce');
+  // And a failing claude in the new generation still keeps the pane open for the owner.
+  const failing = runPane({ readyFile, nonce: 'new-nonce' }, { input: 'owner-pressed-enter\r\n', timeout: 60_000, env: { ECHO_ARGS_EXIT: '1' } });
+  assert.match(failing.res.stdout, /owner-pressed-enter/);
+});
+
+test('12 a delayed pane of a closed generation never starts claude, even after later generations; an open marker file still stops it', { skip: !onWindows }, async () => {
+  const dir = fs.mkdtempSync(path.join(root, 'late-pane-'));
+  const readyFile = path.join(dir, 'ready.json');
+  // Generation A is closed, the task is reopened as B and B is closed: both markers stay.
+  fs.writeFileSync(`${readyFile}.closing.gen-a`, '');
+  fs.writeFileSync(`${readyFile}.closing.gen-b`, '');
+  const lateA = runPane({ readyFile, nonce: 'gen-a' }, { input: 'must-not-be-read\r\n', timeout: 60_000 });
+  assert.equal(lateA.res.status, 0);
+  assert.equal(lateA.argv, null, 'the delayed pane of the first generation does not start claude');
+  const fresh = runPane({ readyFile, nonce: 'gen-c' }, { timeout: 60_000 });
+  assert.ok(fresh.argv && fresh.argv.length > 0, 'a pane of a generation nobody closed is not affected');
+
+  // The marker is only looked up, never read: a copy another process holds open with no sharing still stops the pane.
+  const held = path.join(dir, 'held.json');
+  fs.writeFileSync(`${held}.closing.gen-h`, '');
+  const holder = spawn('powershell.exe', ['-NoProfile', '-Command',
+    `$f = [System.IO.File]::Open('${held}.closing.gen-h'.Replace("'", "''"), 'Open', 'ReadWrite', 'None'); Write-Output 'held'; Start-Sleep -Seconds 60`], { stdio: ['ignore', 'pipe', 'ignore'] });
+  try {
+    // The holder says so once the file is open with no sharing; a holder that never does, or ends first, fails the test.
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('the holder never reported that it holds the marker')), 30_000);
+      holder.stdout.once('data', () => { clearTimeout(timer); resolve(); });
+      holder.once('exit', () => { clearTimeout(timer); reject(new Error('the holder ended before it held the marker')); });
+    });
+    const pane = runPane({ readyFile: held, nonce: 'gen-h' }, { timeout: 60_000 });
+    assert.equal(pane.res.status, 0);
+    assert.equal(pane.argv, null, 'a marker held open still stops the pane');
+  } finally {
+    if (holder.exitCode === null && holder.signalCode === null) {
+      const gone = new Promise((resolve) => holder.once('exit', resolve));
+      holder.kill();
+      await gone; // the file is released only when the holder has ended
+    }
+  }
 });

@@ -32,6 +32,18 @@ export const readyFile = (hub, task) => path.join(hub, `${keyOf(task)}.ready.jso
 export const scriptFile = (hub, task) => path.join(hub, `${keyOf(task)}.pane.ps1`);
 const lockFile = (hub) => path.join(hub, '.lock');
 
+// A close leaves one empty marker per pane generation, `<ready file>.closing.<nonce>`, so a delayed pane of that generation never
+// starts claude. A reservation keeps them all except the task's markers that are older than a day (file time, not the injected clock).
+const MARKER_MAX_AGE_MS = 24 * 3600 * 1000;
+function dropOldMarkers(hub, task) {
+  const prefix = `${path.basename(readyFile(hub, task))}.closing.`;
+  for (const name of fs.readdirSync(hub)) {
+    if (!name.startsWith(prefix)) continue;
+    const file = path.join(hub, name);
+    try { if (Date.now() - fs.statSync(file).mtimeMs > MARKER_MAX_AGE_MS) fs.rmSync(file, { force: true }); } catch { /* a marker that cannot be judged stays */ }
+  }
+}
+
 const STARTING_FIELDS = {
   task: 'string', item: 'string', cwd: 'string', col: ['L', 'R'], row: [0, 1], nonce: 'string', opened: 'string', launcherPid: 'number', launcherStart: 'string',
 };
@@ -94,7 +106,7 @@ export function canonPath(p) {
 const overlaps = (a, b) => a === b || a.startsWith(`${b}\\`) || b.startsWith(`${a}\\`);
 
 // A process matches when it exists and has the recorded start time (and, when a name is given, the recorded image name).
-async function matches(deps, pid, start, name) {
+export async function matches(deps, pid, start, name) {
   const info = await deps.processInfo(pid);
   return Boolean(info) && String(info.start) === String(start) && (name === undefined || lc(info.name) === lc(name));
 }
@@ -130,14 +142,26 @@ async function readyState(hub, rec, deps) {
   let ready;
   try { ready = JSON.parse(fs.readFileSync(readyFile(hub, rec.task), 'utf8')); } catch { return { reason: 'no ready file' }; }
   if (!ready || ready.nonce !== rec.nonce || !Number.isInteger(ready.shellPid) || typeof ready.shellStart !== 'string') return { reason: 'no ready file' };
-  if (!(await matches(deps, ready.shellPid, ready.shellStart, deps.names.shell))) return { reason: 'ready file shell dead' };
+  if (!(await matches(deps, ready.shellPid, ready.shellStart, deps.names.shell))) return { reason: 'ready file shell dead', dead: { shellPid: ready.shellPid, shellStart: ready.shellStart } };
   return { shell: { shellPid: ready.shellPid, shellStart: ready.shellStart } };
 }
 
-// The claude child of a shell: right image name, started after the shell.
-async function findClaude(shell, deps) {
+/**
+ * The claude child of a recorded shell: right image name, started after the shell. While the recorded shell still matches, its
+ * children are the candidates. When its PID is now held by another process, only a claude that started after the recorded shell
+ * and before the holder can be the pane's own; one that started after the holder belongs to the holder. A holder that cannot be
+ * read makes the search fail (the query throws), and so does more than one candidate: the caller never picks one of several.
+ * Returns the child `{ pid, name, start }` or undefined.
+ */
+export async function findClaude(shell, deps) {
+  const after = deps.startsAfter ?? defaultStartsAfter;
+  // The children come first, the holder after: a process that takes the PID in between is then seen as the holder.
   const kids = await deps.children(shell.shellPid);
-  return kids.find((c) => lc(c.name) === lc(deps.names.claude) && (deps.startsAfter ?? defaultStartsAfter)(c.start, shell.shellStart));
+  const holder = await deps.processInfo(shell.shellPid);
+  const reused = Boolean(holder) && !(String(holder.start) === String(shell.shellStart) && lc(holder.name) === lc(deps.names.shell));
+  const own = kids.filter((c) => lc(c.name) === lc(deps.names.claude) && after(c.start, shell.shellStart) && (!reused || after(holder.start, c.start)));
+  if (own.length > 1) throw new Error('more than one claude child');
+  return own[0];
 }
 
 const startingPart = (rec) => Object.fromEntries(Object.keys(STARTING_FIELDS).map((k) => [k, rec[k]]));
@@ -145,23 +169,26 @@ const startingPart = (rec) => Object.fromEntries(Object.keys(STARTING_FIELDS).ma
 /**
  * Recovers interrupted startups. A `starting` record whose launcher is gone becomes an `orphan` when its ready file names a live
  * shell (the pane is open and running; a claude child found under it is recorded too), else `failed` (`no ready file`, or
- * `ready file shell dead`). A `failed` record with reason `no ready file` becomes an `orphan` when the ready file shows up late.
- * Caller holds the lock.
+ * `ready file shell dead`, which keeps the shell identity the ready file gave). A `failed` record with no shell identity becomes an
+ * `orphan` when a ready file with its nonce and a live shell shows up late, whatever its reason.
+ * With `only` (a task id), just that task's record is looked at and queried. Caller holds the lock.
  */
-export async function recoverRecords(hub, deps) {
+export async function recoverRecords(hub, deps, only) {
   const toOrphan = async (rec, shell) => {
     const claude = await findClaude(shell, deps);
     writeRecord(hub, { ...startingPart(rec), state: 'orphan', ...shell, ...(claude ? { claudePid: claude.pid, claudeStart: String(claude.start) } : {}) });
   };
-  for (const { record: rec } of readRecords(hub)) {
-    if (!rec) continue;
+  for (const { task, record: rec } of readRecords(hub)) {
+    if (!rec || (only !== undefined && task !== keyOf(only))) continue;
     if (rec.state === 'starting' && !(await matches(deps, rec.launcherPid, rec.launcherStart))) {
-      const { shell, reason } = await readyState(hub, rec, deps);
+      const { shell, reason, dead } = await readyState(hub, rec, deps);
       if (shell) await toOrphan(rec, shell);
-      else writeRecord(hub, { ...startingPart(rec), state: 'failed', reason });
-    } else if (rec.state === 'failed' && rec.reason === 'no ready file' && rec.shellPid === undefined) {
-      const { shell } = await readyState(hub, rec, deps);
+      // A shell that is gone keeps the identity the ready file gave it: its claude child may outlive it and is looked for on close.
+      else writeRecord(hub, { ...startingPart(rec), state: 'failed', reason, ...dead });
+    } else if (rec.state === 'failed' && rec.shellPid === undefined) {
+      const { shell, dead } = await readyState(hub, rec, deps);
       if (shell) await toOrphan(rec, shell);
+      else if (dead) writeRecord(hub, { ...rec, ...dead });
     }
   }
 }
@@ -187,8 +214,8 @@ const sleepReal = (ms) => new Promise((r) => setTimeout(r, ms));
 // The lock wait must outlast the longest hold: the accounts check plus the two 15 s startup phases plus the process queries.
 const BASE = { names: { shell: 'powershell.exe', claude: 'claude.exe' }, pollMs: 250, readyTimeoutMs: 15_000, claudeTimeoutMs: 15_000, lockTimeoutMs: 60_000, startsAfter: defaultStartsAfter };
 
-function psRows(command) {
-  const r = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command], { encoding: 'utf8', timeout: 20_000 });
+function psRows(command, timeoutMs = 20_000) {
+  const r = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command], { encoding: 'utf8', timeout: Math.min(20_000, Math.max(1, timeoutMs)) });
   if (r.status !== 0) throw new Error(`process query failed: ${r.error?.message ?? r.stderr}`);
   const text = r.stdout.trim();
   if (!text) return [];
@@ -202,16 +229,17 @@ function requireWindows() {
 /** The argv of the default memory check: the memcheck tool asked for `need` GB. */
 export const memcheckArgs = (need) => [fileURLToPath(new URL('../memcheck/memcheck.mjs', import.meta.url)), '--need', String(need)];
 const WINDOWS_DEPS = {
-  processInfo: async (pid) => {
+  // `opts.timeoutMs` caps how long one query may take (the default is 20 s).
+  processInfo: async (pid, opts) => {
     requireWindows();
     if (!Number.isInteger(pid)) return null;
-    const [row] = psRows(`Get-CimInstance Win32_Process -Filter "ProcessId=${pid}" ${SELECT}`);
+    const [row] = psRows(`Get-CimInstance Win32_Process -Filter "ProcessId=${pid}" ${SELECT}`, opts?.timeoutMs);
     return row ? { name: row.name, start: row.start } : null;
   },
-  children: async (pid) => {
+  children: async (pid, opts) => {
     requireWindows();
     if (!Number.isInteger(pid)) return [];
-    return psRows(`Get-CimInstance Win32_Process -Filter "ParentProcessId=${pid}" ${SELECT}`).map((r) => ({ pid: r.pid, name: r.name, start: r.start }));
+    return psRows(`Get-CimInstance Win32_Process -Filter "ParentProcessId=${pid}" ${SELECT}`, opts?.timeoutMs).map((r) => ({ pid: r.pid, name: r.name, start: r.start }));
   },
   memcheck: async (need) => spawnSync(process.execPath, memcheckArgs(need), { encoding: 'utf8' }).status,
   spawn: (call) => new Promise((resolve, reject) => {
@@ -221,7 +249,7 @@ const WINDOWS_DEPS = {
   }),
 };
 
-function withDefaults(deps) {
+export function withDefaults(deps) {
   const d = { ...BASE, now: Date.now, sleep: sleepReal, nonce: () => crypto.randomUUID(), ...WINDOWS_DEPS, ...deps };
   if (typeof d.accounts !== 'function') d.accounts = async () => ({ ok: false, reason: 'accounts check not configured' });
   return d;
@@ -377,7 +405,7 @@ async function admit(hub, { item, task, cwd, briefFile, configDir, window, claud
     launcherPid: deps.self.pid, launcherStart: deps.self.start,
   };
   fs.rmSync(readyFile(hub, task), { force: true });
-  fs.rmSync(`${readyFile(hub, task)}.closing`, { force: true });
+  dropOldMarkers(hub, task);
   writeRecord(hub, reserved);
 
   const publishFailed = (reason, extra = {}) => {

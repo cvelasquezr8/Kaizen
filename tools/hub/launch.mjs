@@ -102,8 +102,12 @@ const FULLY_QUALIFIED = /^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)/;
  * announces itself in `readyFile` with the nonce and its own process identity (PID and creation ticks, the identity the other
  * Kaizen tools use), then runs claude. The ready file gates claude: when the pane cannot write it, the pane shows the reason,
  * waits for Enter and exits without starting claude. The brief text never enters the script: claude is told to read `briefFile`.
- * A failed claude keeps the pane open until the owner presses Enter, unless `<readyFile>.closing` exists: whoever kills claude on
- * purpose writes that marker first, because a killed claude exits non-zero and the pane would otherwise wait for input forever.
+ * A failed claude keeps the pane open until the owner presses Enter, unless the empty file `<readyFile>.closing.<nonce>` exists:
+ * whoever kills claude on purpose creates that marker first (with the nonce of the record it closes), because a killed claude exits
+ * non-zero and the pane would otherwise wait for input forever. The marker also gates the start: a pane that finds its own file
+ * right after announcing itself exits without starting claude, so a close that found no ready file cannot be outrun by a late
+ * pane. Only the file's existence is checked. A marker of an earlier generation of the same task has another nonce in its name and
+ * does not apply to a newer pane; markers are never deleted by a close.
  * `configDir` must be fully qualified (see FULLY_QUALIFIED).
  */
 export function paneScript({ task, briefFile, configDir, readyFile, nonce, claudeExe = 'claude', paneTag }) {
@@ -124,6 +128,11 @@ export function paneScript({ task, briefFile, configDir, readyFile, nonce, claud
     "$env:KAIZEN_ROLE = 'worker'",
     `$env:KAIZEN_PANE = ${quote(tag)}`,
     `$readyFile = ${quote(readyFile)}`,
+    `$paneNonce = ${quote(nonce)}`,
+    // The close marker of this pane generation is the empty file `<ready>.closing.<nonce>`; only its existence is checked, never its content.
+    'function Test-Closing {',
+    "  Test-Path -LiteralPath ($readyFile + '.closing.' + $paneNonce)",
+    '}',
     'try {',
     '  $shellStart = [string](Get-CimInstance Win32_Process -Filter "ProcessId=$PID" -ErrorAction Stop).CreationDate.Ticks',
     "  if ([string]::IsNullOrEmpty($shellStart)) { throw 'the shell start time is unknown' }",
@@ -137,11 +146,13 @@ export function paneScript({ task, briefFile, configDir, readyFile, nonce, claud
     "  Read-Host 'the pane could not announce itself; press Enter to close this pane'",
     '  exit 0',
     '}',
+    // A close that began before this pane announced itself wrote the marker first: the pane must not start claude behind it.
+    'if (Test-Closing) { exit 0 }',
     `$claudeExe = ${quote(claudeExe)}`,
     `$paneName = ConvertTo-NativeArg ${quote(`worker ${task}`)}`,
     `$prompt = ConvertTo-NativeArg ${quote(`Read your brief at ${briefFile} and follow it.`)}`,
     '& $claudeExe --model sonnet --effort high --dangerously-skip-permissions --name $paneName $prompt',
-    "if ($LASTEXITCODE -ne 0 -and -not (Test-Path -LiteralPath ($readyFile + '.closing'))) { Read-Host 'claude exited with an error; press Enter to close this pane' }",
+    "if ($LASTEXITCODE -ne 0 -and -not (Test-Closing)) { Read-Host 'claude exited with an error; press Enter to close this pane' }",
     'exit 0',
     '',
   ].join('\r\n');

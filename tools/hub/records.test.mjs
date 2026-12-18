@@ -378,7 +378,7 @@ test('14 a launcher that died after the ready file leaves an orphan that still c
   assert.equal((await open(ctx, 'M', `${D}/w/s`)).status, 'opened', 'a dead orphan frees its folder');
 });
 
-test('15 a ready file that arrives after the timeout turns the failed record into an orphan', async () => {
+test('15 a ready file that arrives after the timeout turns a failed record with no shell into an orphan, whatever its reason', async () => {
   const ctx = world(newHub(), { onSpawn: livePane });
   put(ctx.hub, 'F', failedRec('F', `${D}/w/f`, 'L', 0, 'no ready file', { launcherPid: 100 }));
   ctx.alive(9);
@@ -386,13 +386,20 @@ test('15 a ready file that arrives after the timeout turns the failed record int
   const r = await open(ctx, 'N', `${D}/w/n`);
   assert.equal(r.status, 'opened', JSON.stringify(r));
   assert.deepEqual([get(ctx.hub, 'F').state, get(ctx.hub, 'F').shellPid], ['orphan', 9]);
-  // a failed record of another kind is not turned into an orphan by an unrelated ready file
-  const other = world(newHub());
+  // any failed record with no shell identity follows a ready file with its nonce, whatever its reason
+  const other = world(newHub(), { onSpawn: livePane });
   put(other.hub, 'G', failedRec('G', `${D}/w/g`, 'L', 0, 'claude did not start'));
   other.alive(9);
   announce(other, 'G', 9);
-  assert.equal((await open(other, 'N', `${D}/w/n`)).reason, '1 records need close');
-  assert.equal(get(other.hub, 'G').state, 'failed');
+  assert.equal((await open(other, 'N', `${D}/w/n`)).status, 'opened');
+  assert.deepEqual([get(other.hub, 'G').state, get(other.hub, 'G').shellPid], ['orphan', 9]);
+  // a ready file with another nonce is not followed
+  const wrong = world(newHub());
+  put(wrong.hub, 'H', failedRec('H', `${D}/w/h`, 'L', 0, 'launch failed: x'));
+  wrong.alive(9);
+  fs.writeFileSync(readyFile(wrong.hub, 'H'), JSON.stringify({ nonce: 'someone-else', shellPid: 9, shellStart: st(9) }));
+  assert.equal((await open(wrong, 'N', `${D}/w/n`)).reason, '1 records need close');
+  assert.equal(get(wrong.hub, 'H').state, 'failed');
 });
 
 test('16 a task id with a live record is refused; a dead one is replaced', async () => {
@@ -706,14 +713,26 @@ test('31 an orphan with no claude fields and a dead shell is live while a claude
   assert.equal(await classify(entry(), ctx.deps), 'live', 'fail closed when the child query fails');
 });
 
-test('32 the closing marker of a pane is removed at reservation together with the ready file', async () => {
+test('32 the ready file is removed at reservation but a closing marker stays: it names the generation it was written for', async () => {
   let atSpawn = null;
-  const ctx = world(newHub(), { onSpawn: (call, c) => { atSpawn = [fs.existsSync(`${readyFile(c.hub, 'N')}.closing`), fs.existsSync(readyFile(c.hub, 'N'))]; livePane(call, c); } });
-  fs.writeFileSync(`${readyFile(ctx.hub, 'N')}.closing`, 'x');
+  const ctx = world(newHub(), { onSpawn: (call, c) => { atSpawn = [fs.existsSync(`${readyFile(c.hub, 'N')}.closing.old-gen`), fs.existsSync(readyFile(c.hub, 'N'))]; livePane(call, c); } });
+  fs.writeFileSync(`${readyFile(ctx.hub, 'N')}.closing.old-gen`, '');
   fs.writeFileSync(readyFile(ctx.hub, 'N'), '{"nonce":"stale"}');
   assert.equal((await open(ctx, 'N', `${D}/w/n`)).status, 'opened');
-  assert.deepEqual(atSpawn, [false, false]);
-  assert.equal(fs.existsSync(`${readyFile(ctx.hub, 'N')}.closing`), false);
+  assert.deepEqual(atSpawn, [true, false]);
+  assert.equal(fs.existsSync(`${readyFile(ctx.hub, 'N')}.closing.old-gen`), true);
+});
+
+test('34 the reservation removes only closing markers of that task that are older than 24 hours', async () => {
+  const ctx = world(newHub(), { onSpawn: livePane });
+  const marker = (task, gen) => `${readyFile(ctx.hub, task)}.closing.${gen}`;
+  const old = (Date.now() - 25 * 3600 * 1000) / 1000;
+  for (const f of [marker('N', 'stale'), marker('M', 'stale')]) { fs.writeFileSync(f, ''); fs.utimesSync(f, old, old); }
+  fs.writeFileSync(marker('N', 'fresh'), '');
+  assert.equal((await open(ctx, 'N', `${D}/w/n`)).status, 'opened');
+  assert.equal(fs.existsSync(marker('N', 'stale')), false, 'a day-old marker of the task is removed');
+  assert.equal(fs.existsSync(marker('N', 'fresh')), true, 'a recent one stays');
+  assert.equal(fs.existsSync(marker('M', 'stale')), true, 'another task is not touched');
 });
 
 test('33 a claim path that exists but cannot be read ends in lock busy at the deadline instead of retrying forever', () => {
