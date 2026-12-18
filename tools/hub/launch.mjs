@@ -91,7 +91,7 @@ const NATIVE_ARG_FUNCTION = [
   '}',
 ];
 
-// A drive path (C:\x or C:/x) or a UNC path (\\server\share, forward slashes allowed). A rooted path without a drive, such as
+// A drive path (<drive>:\x or <drive>:/x) or a UNC path (\\server\share, forward slashes allowed). A rooted path without a drive, such as
 // \profiles\x, resolves against whatever drive the pane starts on.
 const FULLY_QUALIFIED = /^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)/;
 

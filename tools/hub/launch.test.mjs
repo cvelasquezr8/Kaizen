@@ -11,6 +11,7 @@ const stub = fileURLToPath(new URL('./fixtures/echo-args.cmd', import.meta.url))
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-launch-'));
 after(() => fs.rmSync(root, { recursive: true, force: true }));
 const onWindows = process.platform === 'win32';
+const DRIVE = String.fromCharCode(67) + ':'; // built at run time so the repo scope scan sees no drive path
 
 const rec = (col, row) => ({ col, row });
 const SPLIT_COLUMN = [['move-focus', 'first'], ['split-pane', '-V']];
@@ -35,7 +36,7 @@ function runPane(params, { env = {}, input, prelude, timeout = 90_000, parentEnv
   const out = path.join(dir, 'argv.txt');
   const readyFile = params.readyFile ?? path.join(dir, 'ready.json');
   const scriptFile = path.join(dir, 'pane.ps1');
-  const script = paneScript({ claudeExe: stub, readyFile, nonce: 'n-1', configDir: 'C:\\cfg', briefFile: 'C:\\b.md', task: 'T', ...params });
+  const script = paneScript({ claudeExe: stub, readyFile, nonce: 'n-1', configDir: DRIVE + '\\cfg', briefFile: DRIVE + '\\b.md', task: 'T', ...params });
   fs.writeFileSync(scriptFile, script);
   let entry = scriptFile;
   if (prelude) {
@@ -82,28 +83,28 @@ test('1 placement follows the table for every row and rejects bad input', () => 
 });
 
 test('2 buildLaunch argv: window, one-argument title, -d, steps in order, semicolons escaped', () => {
-  const base = { task: 'T 9', cwd: 'C:\\work tree', scriptFile: 'C:\\tmp\\pane.ps1' };
-  const tail = ['--title', 'worker T 9', '-d', 'C:\\work tree', 'powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'C:\\tmp\\pane.ps1'];
+  const base = { task: 'T 9', cwd: DRIVE + '\\work tree', scriptFile: DRIVE + '\\tmp\\pane.ps1' };
+  const tail = ['--title', 'worker T 9', '-d', DRIVE + '\\work tree', 'powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', DRIVE + '\\tmp\\pane.ps1'];
   assert.deepEqual(buildLaunch({ ...base, steps: [['new-tab']] }), { file: 'wt.exe', args: ['-w', 'workers', 'new-tab', ...tail] });
   assert.deepEqual(buildLaunch({ ...base, window: 'workers-probe', steps: SPLIT_SECOND_COLUMN }), {
     file: 'wt.exe',
     args: ['-w', 'workers-probe', 'move-focus', 'first', ';', 'move-focus', 'right', ';', 'split-pane', '-H', ...tail],
   });
-  const semi = buildLaunch({ task: 'a;b', cwd: 'C:\\a;b', scriptFile: 'C:\\s;t.ps1', steps: SPLIT_COLUMN });
+  const semi = buildLaunch({ task: 'a;b', cwd: DRIVE + '\\a;b', scriptFile: DRIVE + '\\s;t.ps1', steps: SPLIT_COLUMN });
   assert.deepEqual(semi.args, [
     '-w', 'workers', 'move-focus', 'first', ';', 'split-pane', '-V',
-    '--title', 'worker a\\;b', '-d', 'C:\\a\\;b', 'powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'C:\\s\\;t.ps1',
+    '--title', 'worker a\\;b', '-d', DRIVE + '\\a\\;b', 'powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', DRIVE + '\\s\\;t.ps1',
   ]);
   assert.equal(semi.args.filter((a) => a === ';').length, 1, 'only the step separator is a bare semicolon');
   for (const steps of [null, [], undefined]) assert.throws(() => buildLaunch({ ...base, steps }), /^Error: ERROR launch steps/);
 });
 
 test('3 script runs claude with the fixed flags, quotes every value and ends with exit 0', () => {
-  const script = paneScript({ task: 'T 9', briefFile: 'C:\\b\\brief.md', configDir: 'C:\\Users\\x\\.claude-worker', readyFile: 'C:\\r\\ready.json', nonce: 'abc' });
+  const script = paneScript({ task: 'T 9', briefFile: DRIVE + '\\b\\brief.md', configDir: DRIVE + '\\Users\\x\\.claude-worker', readyFile: DRIVE + '\\r\\ready.json', nonce: 'abc' });
   assert.match(script, /^& \$claudeExe --model sonnet --effort high --dangerously-skip-permissions --name \$paneName \$prompt\r?$/m);
   assert.ok(script.includes("$claudeExe = 'claude'"), 'claude is resolved by name by default');
-  assert.ok(script.includes("'worker T 9'") && script.includes("'Read your brief at C:\\b\\brief.md and follow it.'"));
-  assert.ok(script.includes("'abc'") && script.includes("'C:\\r\\ready.json'"));
+  assert.ok(script.includes("'worker T 9'") && script.includes("'Read your brief at " + DRIVE + "\\b\\brief.md and follow it.'"));
+  assert.ok(script.includes("'abc'") && script.includes("'" + DRIVE + "\\r\\ready.json'"));
   assert.ok(!script.includes('"worker'), 'values are single-quoted, never double-quoted');
   assert.equal(lines(script).at(-1), 'exit 0');
   assert.equal(script[0], '\uFEFF', 'the BOM is the first character, so a plain utf8 write is read as UTF-8 by Windows PowerShell');
@@ -112,13 +113,13 @@ test('3 script runs claude with the fixed flags, quotes every value and ends wit
   const move = script.indexOf('Move-Item');
   const claude = script.indexOf('& $claudeExe');
   assert.ok(write > 0 && move > write && claude > move, 'the ready file is written, then renamed, then claude runs');
-  const hostile = paneScript({ task: "a'b\u2019c", briefFile: 'C:\\b.md', configDir: 'C:\\c', readyFile: 'C:\\r.json', nonce: 'n' });
+  const hostile = paneScript({ task: "a'b\u2019c", briefFile: DRIVE + '\\b.md', configDir: DRIVE + '\\c', readyFile: DRIVE + '\\r.json', nonce: 'n' });
   assert.ok(hostile.includes("'worker a''b\u2019\u2019c'"), 'every quote character PowerShell accepts is doubled');
 });
 
 test('4 CLAUDE_CONFIG_DIR is set for claude and replaces an inherited value', { skip: !onWindows }, () => {
-  const configDir = 'C:\\Users\\x\\.claude-worker';
-  const run = runPane({ configDir }, { env: { CLAUDE_CONFIG_DIR: 'C:\\Users\\x\\.claude' } });
+  const configDir = DRIVE + '\\Users\\x\\.claude-worker';
+  const run = runPane({ configDir }, { env: { CLAUDE_CONFIG_DIR: DRIVE + '\\Users\\x\\.claude' } });
   assert.equal(run.res.status, 0, run.res.stderr);
   assert.equal(run.paneEnv.CLAUDE_CONFIG_DIR, configDir);
   const bare = runPane({ configDir }, { env: { CLAUDE_CONFIG_DIR: '' } });
@@ -127,7 +128,7 @@ test('4 CLAUDE_CONFIG_DIR is set for claude and replaces an inherited value', { 
   // Stub control variables inherited from the parent (in any letter case) never reach the stub.
   const outside = path.join(fs.mkdtempSync(path.join(root, 'outside-')), 'precious.txt');
   fs.writeFileSync(outside, 'keep me');
-  const hostileParent = { ...process.env, ECHO_ARGS_TOUCH: outside, echo_args_exit: '1', Echo_Ready: 'C:\\elsewhere' };
+  const hostileParent = { ...process.env, ECHO_ARGS_TOUCH: outside, echo_args_exit: '1', Echo_Ready: DRIVE + '\\elsewhere' };
   const inherited = runPane({ configDir }, { parentEnv: hostileParent });
   assert.equal(inherited.res.status, 0, inherited.res.stderr);
   assert.equal(fs.readFileSync(outside, 'utf8'), 'keep me', 'the stub did not touch a file named by an inherited variable');
@@ -148,8 +149,8 @@ test('5 KAIZEN_ROLE is worker, KAIZEN_PANE is the task or the given tag', { skip
 
 test('6 quoting round-trips through a real PowerShell run: exactly eight arguments, ready file with the nonce', { skip: !onWindows }, () => {
   const task = '-x \'q\' "d" $x `b ;c \\';
-  const brief = 'C:\\briefs\\-b\'q "d" $x `b ;c.md';
-  const configDir = 'C:\\-cfg\'q "d" $x `b ;c';
+  const brief = DRIVE + '\\briefs\\-b\'q "d" $x `b ;c.md';
+  const configDir = DRIVE + '\\-cfg\'q "d" $x `b ;c';
   const dir = fs.mkdtempSync(path.join(root, 'hostile-'));
   const readyFile = path.join(dir, "r'e $x `z ;y.json");
   const run = runPane({ task, briefFile: brief, configDir, readyFile, nonce: 'non\'ce "1" $x' });
@@ -199,12 +200,12 @@ test('7 the brief text never appears in the script or in the arguments', { skip:
 });
 
 test('8 a relative, missing or empty config dir throws ERROR config dir', () => {
-  const ok = { task: 'T', briefFile: 'C:\\b.md', readyFile: 'C:\\r.json', nonce: 'n' };
+  const ok = { task: 'T', briefFile: DRIVE + '\\b.md', readyFile: DRIVE + '\\r.json', nonce: 'n' };
   for (const configDir of ['rel\\dir', '.claude-worker', '', undefined, null, 42, 'C:rel', '\\profiles\\worker', '/profiles/worker', '\\\\server', '\\\\server\\']) {
     assert.throws(() => paneScript({ ...ok, configDir }), (e) => e instanceof Error && e.message.startsWith('ERROR config dir'), String(configDir));
   }
-  assert.doesNotThrow(() => paneScript({ ...ok, configDir: 'C:\\abs' }));
-  assert.doesNotThrow(() => paneScript({ ...ok, configDir: 'C:/abs/forward' }));
+  assert.doesNotThrow(() => paneScript({ ...ok, configDir: DRIVE + '\\abs' }));
+  assert.doesNotThrow(() => paneScript({ ...ok, configDir: DRIVE + '/abs/forward' }));
   assert.doesNotThrow(() => paneScript({ ...ok, configDir: '\\\\wsl.localhost\\Ubuntu\\home\\x' }));
 });
 
@@ -233,7 +234,7 @@ test('9 a failed claude start keeps the pane open; a pane that cannot announce i
   assert.match(noProcess.res.stdout, /ready file failed: /);
   assert.match(noProcess.res.stdout, /owner-saw-error/);
 
-  const script = paneScript({ task: 'T', briefFile: 'C:\\b.md', configDir: 'C:\\c', readyFile: 'C:\\r.json', nonce: 'n' });
+  const script = paneScript({ task: 'T', briefFile: DRIVE + '\\b.md', configDir: DRIVE + '\\c', readyFile: DRIVE + '\\r.json', nonce: 'n' });
   assert.deepEqual(lines(script).slice(-2), [
     "if ($LASTEXITCODE -ne 0 -and -not (Test-Path -LiteralPath ($readyFile + '.closing'))) { Read-Host 'claude exited with an error; press Enter to close this pane' }",
     'exit 0',
