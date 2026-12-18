@@ -215,7 +215,7 @@ const DC_RULES = [
   ['S6 blocking mapping', 'HOLD or REDESIGN in either cycle, and any product or business question, are blocking'],
 ];
 // Substring locks cannot catch added or contradictory text, so the whole file is pinned too.
-const DC_SKILL_SHA256 = 'e686d9c8a7124adc416c168b9477da2c8d4b823a3decd8b77a28d4c484d3374a';
+const DC_SKILL_SHA256 = '067e3f4908729a3e92ee03087b6d58e5b9cb40b3ff6e4d490168c3752731c3b9';
 const dcText = () => fs.readFileSync(`${REPO}/skills/decision-challenge/SKILL.md`, 'utf8');
 const dcMissing = (text) => DC_RULES.filter(([, s]) => !text.replace(/\r\n/g, '\n').includes(s)).map(([label]) => label);
 
@@ -267,4 +267,212 @@ test('decision-challenge pin catches weakened or contradictory text', () => {
     assert.notEqual(crypto.createHash('sha256').update(mutated).digest('hex'), DC_SKILL_SHA256, label);
     if (locked) assert.ok(dcMissing(mutated).length > 0, label + ': no lock fired');
   }
+});
+
+// A scratch root whose skills are generated: one folder per description (s1, s2, ...), each a minimal valid SKILL.md.
+function descRoot(descs) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-desc-')).replace(/\\/g, '/');
+  scratch.push(root);
+  for (const d of ['method', 'templates', 'catalog']) fs.cpSync(`${REPO}/${d}`, `${root}/${d}`, { recursive: true });
+  descs.forEach((desc, i) => {
+    const dir = `${root}/skills/s${i + 1}`;
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(`${dir}/SKILL.md`, `---\nname: s${i + 1}\ndescription: "${desc}"\n---\n\n# s${i + 1}\n`.replace(/\n/g, '\r\n'));
+  });
+  return root;
+}
+const bytesOf = (s) => Buffer.byteLength(s, 'utf8');
+
+test('a description of exactly 512 bytes passes the per-skill description cap', () => {
+  const r = check(descRoot(['a'.repeat(512)]), 's1');
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /^PASS s1 \| description <= 512 bytes \| 512 bytes$/m);
+});
+
+test('a description of 513 bytes fails the per-skill description cap', () => {
+  const r = check(descRoot(['a'.repeat(513)]), 's1');
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /^FAIL s1 \| description <= 512 bytes \| 513 bytes$/m);
+  assert.match(r.out, /^PASS s1 \| description non-empty and <= 1024 chars/m);
+});
+
+test('the per-skill description cap counts bytes, not characters', () => {
+  const inside = 'a'.repeat(510) + 'é'; // 511 chars, 512 bytes
+  assert.equal(bytesOf(inside), 512);
+  const ok = check(descRoot([inside]), 's1');
+  assert.equal(ok.code, 0, ok.out);
+  assert.match(ok.out, /^PASS s1 \| description <= 512 bytes \| 512 bytes$/m);
+  const over = 'a'.repeat(511) + 'é'; // 512 chars, 513 bytes
+  assert.equal(bytesOf(over), 513);
+  const bad = check(descRoot([over]), 's1');
+  assert.equal(bad.code, 1, bad.out);
+  assert.match(bad.out, /^FAIL s1 \| description <= 512 bytes \| 513 bytes$/m);
+});
+
+test('the total description cap passes at exactly 5120 bytes', () => {
+  const r = check(descRoot(Array(10).fill('a'.repeat(512))), 's1');
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /^PASS skills \| total description bytes <= 5120 \| 5120 bytes over 10 skills$/m);
+});
+
+test('the total description cap fails over 5120 bytes while every single description is under its cap', () => {
+  const r = check(descRoot(Array(11).fill('a'.repeat(500))), 's1');
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /^PASS s1 \| description <= 512 bytes \| 500 bytes$/m);
+  assert.match(r.out, /^FAIL skills \| total description bytes <= 5120 \| 5500 bytes over 11 skills$/m);
+  assert.match(r.out, /^SKILLS FAIL \(skills\)$/m);
+});
+
+test('the total description cap sums every skill folder, not only the ones named on the command line', () => {
+  const r = check(descRoot(Array(11).fill('a'.repeat(500))), 's2');
+  assert.match(r.out, /^FAIL skills \| total description bytes <= 5120 \| 5500 bytes over 11 skills$/m);
+  assert.doesNotMatch(r.out, /^(PASS|FAIL) s1 /m);
+});
+
+test('the total description cap skips a mod folder that has no SKILL.md', () => {
+  const root = descRoot(['a'.repeat(100)]);
+  fs.mkdirSync(`${root}/skills/sample-mod/.claude-plugin`, { recursive: true });
+  fs.writeFileSync(`${root}/skills/sample-mod/.claude-plugin/plugin.json`, '{ "name": "sample-mod" }\r\n');
+  const r = check(root, 's1');
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /^PASS skills \| total description bytes <= 5120 \| 100 bytes over 1 skills$/m);
+});
+
+test('this repo stays under both description caps', () => {
+  const r = check(REPO, 'tdd');
+  assert.match(r.out, /^PASS tdd \| description <= 512 bytes \| \d+ bytes$/m);
+  assert.match(r.out, /^PASS skills \| total description bytes <= 5120 \| \d+ bytes over \d+ skills$/m);
+});
+
+// ---- default run, block scalars and linked skill folders ----
+// A scratch copy of the whole method tree and every skill, so the no-argument run has all its expected folders.
+function repoCopy() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-copy-')).replace(/\\/g, '/');
+  scratch.push(root);
+  for (const d of ['method', 'templates', 'catalog', 'skills']) fs.cpSync(`${REPO}/${d}`, `${root}/${d}`, { recursive: true });
+  return root;
+}
+function checkAll(root) {
+  const r = spawnSync(process.execPath, [`${REPO}/checks/check-skills.mjs`], { encoding: 'utf8', env: { ...process.env, KAIZEN_ROOT: root, KAIZEN_ALLOW_NO_PRIVATE_TERMS: '1' } });
+  return { code: r.status, out: r.stdout };
+}
+const skillFolders = (root) => fs.readdirSync(`${root}/skills`, { withFileTypes: true }).filter((e) => e.isDirectory() && fs.existsSync(`${root}/skills/${e.name}/SKILL.md`)).map((e) => e.name);
+
+test('the default run checks a skill folder that is not in the built-in list', () => {
+  const root = repoCopy();
+  // Shrink every description so the total stays under its cap while the new skill is over the per-skill cap.
+  for (const name of skillFolders(root)) {
+    const file = `${root}/skills/${name}/SKILL.md`;
+    fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace(/^description: .*$/m, 'description: short'));
+  }
+  fs.mkdirSync(`${root}/skills/zz-new`);
+  fs.writeFileSync(`${root}/skills/zz-new/SKILL.md`, `---\nname: zz-new\ndescription: "${'a'.repeat(513)}"\n---\n\n# zz-new\n`.replace(/\n/g, '\r\n'));
+  const r = checkAll(root);
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /^FAIL zz-new \| description <= 512 bytes \| 513 bytes$/m);
+  assert.match(r.out, /^PASS skills \| total description bytes <= 5120 \|/m);
+});
+
+test('the default run on this repo prints the per-skill description cap for every skill folder', () => {
+  const r = checkAll(REPO);
+  for (const name of skillFolders(REPO)) {
+    assert.match(r.out, new RegExp(`^PASS ${name} \\| description <= 512 bytes \\| \\d+ bytes$`, 'm'), name);
+  }
+  assert.match(r.out, /^PASS task-rollover \| description <= 512 bytes/m);
+});
+
+// A scratch root with one skill whose frontmatter is written by hand (LF in `front` becomes CRLF).
+function rawRoot(front) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-raw-')).replace(/\\/g, '/');
+  scratch.push(root);
+  for (const d of ['method', 'templates', 'catalog']) fs.cpSync(`${REPO}/${d}`, `${root}/${d}`, { recursive: true });
+  fs.mkdirSync(`${root}/skills/s1`, { recursive: true });
+  fs.writeFileSync(`${root}/skills/s1/SKILL.md`, `---\nname: s1\n${front}---\n\n# s1\n`.replace(/\n/g, '\r\n'));
+  return root;
+}
+const LINE = 'a'.repeat(256);
+
+test('a literal block scalar description counts its lines after a blank line', () => {
+  const r = check(rawRoot(`description: |-\n  ${LINE}\n\n  ${LINE}\n`), 's1');
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /^FAIL s1 \| description <= 512 bytes \| 514 bytes$/m); // 256 + newline + blank line + newline + 256
+  assert.match(r.out, /^PASS s1 \| frontmatter is valid strict YAML/m);
+});
+
+test('a folded block scalar description counts its lines after a blank line', () => {
+  const r = check(rawRoot(`description: >-\n  ${LINE}\n\n  ${LINE}\n`), 's1');
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /^FAIL s1 \| description <= 512 bytes \| 513 bytes$/m); // 256 + one newline for the blank line + 256
+});
+
+test('a block scalar description ends at the next key and clips its trailing blank lines', () => {
+  const r = check(rawRoot(`description: |\n  ${'a'.repeat(100)}\n\n\nlicense: MIT\n`), 's1');
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /^PASS s1 \| description <= 512 bytes \| 101 bytes$/m); // clip chomping: 100 + the final newline
+});
+
+test('the total description cap counts a skill folder that is a link to a skill folder', (t) => {
+  const root = descRoot(Array(10).fill('a'.repeat(500)));
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-linked-')).replace(/\\/g, '/');
+  scratch.push(outside);
+  fs.writeFileSync(`${outside}/SKILL.md`, `---\nname: linked\ndescription: "${'b'.repeat(512)}"\n---\n\n# linked\n`.replace(/\n/g, '\r\n'));
+  try { fs.symlinkSync(outside, `${root}/skills/linked`, process.platform === 'win32' ? 'junction' : 'dir'); }
+  catch (e) { return t.skip(`cannot create a link here: ${e.code}`); }
+  const r = check(root, 's1');
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /^FAIL skills \| total description bytes <= 5120 \| 5512 bytes over 11 skills$/m);
+});
+
+test('the default run does not crash on a skill folder named like an inherited object property', () => {
+  const root = repoCopy();
+  fs.mkdirSync(`${root}/skills/constructor`);
+  fs.writeFileSync(`${root}/skills/constructor/SKILL.md`, `---\nname: constructor\ndescription: short\n---\n\n# constructor\n`.replace(/\n/g, '\r\n'));
+  const r = spawnSync(process.execPath, [`${REPO}/checks/check-skills.mjs`], { encoding: 'utf8', env: { ...process.env, KAIZEN_ROOT: root, KAIZEN_ALLOW_NO_PRIVATE_TERMS: '1' } });
+  assert.doesNotMatch(r.stderr, /TypeError/);
+  assert.match(r.stdout, /^PASS skills \| total description bytes <= 5120 \|/m);
+  assert.match(r.stdout, /^PASS constructor \| description <= 512 bytes \| 5 bytes$/m);
+});
+
+test('a double-quoted description decodes the YAML newline escape before counting bytes', () => {
+  const r = check(descRoot(['a'.repeat(510) + '\\nb']), 's1');
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /^PASS s1 \| description <= 512 bytes \| 512 bytes$/m);
+});
+
+test('a double-quoted description decodes a unicode escape to its UTF-8 bytes', () => {
+  const ok = check(descRoot(['a'.repeat(510) + '\\u00e9']), 's1');
+  assert.match(ok.out, /^PASS s1 \| description <= 512 bytes \| 512 bytes$/m); // e-acute is 2 bytes
+  const bad = check(descRoot(['a'.repeat(511) + '\\u00e9']), 's1');
+  assert.match(bad.out, /^FAIL s1 \| description <= 512 bytes \| 513 bytes$/m);
+});
+
+test('a double-quoted description decodes hex escapes, a backslash and leaves an unknown escape as written', () => {
+  const r = check(descRoot(['\\x41\\U0001F600\\\\\\q']), 's1'); // A + 4-byte emoji + backslash + backslash-q (1 + 4 + 1 + 2)
+  assert.match(r.out, /^PASS s1 \| description <= 512 bytes \| 8 bytes$/m);
+});
+
+test('a literal block scalar keeps the extra indentation of a more-indented line', () => {
+  const r = check(rawRoot(`description: |-\n  ${'a'.repeat(255)}\n    ${LINE}\n`), 's1');
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /^FAIL s1 \| description <= 512 bytes \| 514 bytes$/m); // 255 + newline + 2 spaces + 256
+});
+
+test('a literal block scalar with keep chomping counts every trailing blank line', () => {
+  const r = check(rawRoot(`description: |+\n  ${'a'.repeat(100)}\n\n\nlicense: MIT\n`), 's1');
+  assert.match(r.out, /^PASS s1 \| description <= 512 bytes \| 103 bytes$/m); // 100 + the final newline + two blank lines
+});
+
+test('a literal block scalar with strip chomping has no trailing newline', () => {
+  const r = check(rawRoot(`description: |-\n  ${'a'.repeat(100)}\n\n\nlicense: MIT\n`), 's1');
+  assert.match(r.out, /^PASS s1 \| description <= 512 bytes \| 100 bytes$/m);
+});
+
+test('a folded block scalar with clip chomping keeps one trailing newline', () => {
+  const r = check(rawRoot(`description: >\n  ${'a'.repeat(50)}\n  ${'b'.repeat(50)}\n\n\nlicense: MIT\n`), 's1');
+  assert.match(r.out, /^PASS s1 \| description <= 512 bytes \| 102 bytes$/m); // 50 + space + 50 + newline
+});
+
+test('a folded block scalar keeps the newlines around a more-indented line', () => {
+  const r = check(rawRoot(`description: >-\n  ${'a'.repeat(50)}\n    ${'b'.repeat(50)}\n  ${'c'.repeat(50)}\n`), 's1');
+  assert.match(r.out, /^PASS s1 \| description <= 512 bytes \| 154 bytes$/m); // 50 + newline + 2 spaces + 50 + newline + 50
 });

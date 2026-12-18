@@ -1,6 +1,7 @@
 // Read-only validator for the Kaizen skills (step 6a). No dependencies.
 // KAIZEN_ROOT overrides the repo root (default: the parent of this folder; used for mutation tests on a copy).
-// Usage: node checks/check-skills.mjs [folder ...]   (no argument = all 22 folders)
+// Usage: node checks/check-skills.mjs [folder ...]   (no argument = the built-in list, the vendored skills in the catalog and every folder under skills/ that holds a SKILL.md)
+// Per skill: frontmatter, description caps, size, CRLF, scope scan, excluded names, links. Once per run: the total description cap over every skill folder.
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -20,6 +21,13 @@ if (!PRIVATE_TERMS.length) {
 }
 const hasPrivate = (s) => PRIVATE_TERMS.some((t) => s.toLowerCase().includes(t));
 
+// Every model-invoked skill's description is loaded into every session's skill listing. Claude Code budgets that listing at 1% of
+// the context window and, when it overflows, drops the descriptions of the least-used skills (cap per skill 1536 chars). The per-skill
+// cap 512 is a third of that platform cap; the total cap 5120 sits just above the current Kaizen total (5035 bytes over 21 skills),
+// so it only ratchets down: a new or longer description must shorten another one or raise the cap with a stated reason.
+const DESC_BYTES_MAX = 512;
+const DESC_TOTAL_BYTES_MAX = 5120;
+
 const ROOT = process.env.KAIZEN_ROOT || path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 const SKILLS = path.join(ROOT, "skills");
 const ALL = [
@@ -28,7 +36,7 @@ const ALL = [
   "writing-for-agents", "go-testing",
   "discovery", "tdd", "docs",
   "executing-plans", "backend-check", "frontend-check", "judgment-day",
-  "item-tasks", "edit-collision", "hub-worker", "decision-challenge",
+  "item-tasks", "edit-collision", "hub-worker", "decision-challenge", "task-rollover",
 ];
 // Skills whose catalog row says the Source is vendored: their folder must carry the vendored markers.
 const catalogFile = path.join(ROOT, "catalog", "skills.md");
@@ -37,7 +45,13 @@ const CATALOG_VENDORED = fs.existsSync(catalogFile)
     .map((l) => l.replace(/^\|\s*/, "").replace(/\s*\|$/, "").split(/\s\|\s/).map((c) => c.trim()))
     .filter((c) => c.length > 1 && /vendored/i.test(c[1])).map((c) => c[0].replace(/`/g, ""))
   : [];
-const folders = process.argv.length > 2 ? process.argv.slice(2) : [...new Set([...ALL, ...CATALOG_VENDORED])];
+// A skill folder is a directory, or a link (symlink or junction) to one, that holds a SKILL.md; mods have none and are skipped here.
+const isDirEntry = (e) => e.isDirectory() || (e.isSymbolicLink() && (() => { try { return fs.statSync(path.join(SKILLS, e.name)).isDirectory(); } catch { return false; } })());
+const described = fs.existsSync(SKILLS)
+  ? fs.readdirSync(SKILLS, { withFileTypes: true }).filter((e) => isDirEntry(e) && fs.existsSync(path.join(SKILLS, e.name, "SKILL.md")))
+  : [];
+// Default run: the expected list (a missing expected folder still fails), the vendored skills, and every skill folder on disk so a new one cannot be skipped.
+const folders = process.argv.length > 2 ? process.argv.slice(2) : [...new Set([...ALL, ...CATALOG_VENDORED, ...described.map((e) => e.name)])];
 
 let failed = false;
 const failedFolders = new Set();
@@ -51,6 +65,43 @@ const walk = (d) => fs.readdirSync(d, { withFileTypes: true }).flatMap((e) => (e
 const isText = (buf) => !buf.includes(0);
 const rel = (f, base) => path.relative(base, f).replace(/\\/g, "/");
 
+// YAML double-quoted escapes, decoded in one left-to-right pass; an unknown escape stays as written.
+const DQ_ESC = { 0: "\0", a: "\x07", b: "\b", t: "\t", "\t": "\t", n: "\n", v: "\v", f: "\f", r: "\r", e: "\x1b", " ": " ", '"': '"', "/": "/", "\\": "\\", N: "\x85", _: "\xa0", L: "\u2028", P: "\u2029" };
+function unescapeDouble(s) {
+  return s.replace(/\\(x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|[\s\S])/g, (m, c) => {
+    if (c.length > 1) { const cp = parseInt(c.slice(1), 16); return cp <= 0x10ffff ? String.fromCodePoint(cp) : m; }
+    return Object.hasOwn(DQ_ESC, c) ? DQ_ESC[c] : m;
+  });
+}
+
+// Value of a block scalar (| literal, > folded) whose lines are raw: the indentation of the first content line is removed from every line, extra indentation stays, and the chomping indicator decides the trailing newlines.
+function blockScalar(indicator, raw) {
+  const lead = (l) => l.match(/^ */)[0].length;
+  const first = raw.find((l) => l.trim() !== "");
+  const base = first === undefined ? 0 : lead(first);
+  const body = raw.map((l) => (l.trim() === "" ? l.slice(base) : l.slice(Math.min(base, lead(l)))));
+  let trailing = 0;
+  while (body.length && body[body.length - 1] === "") { body.pop(); trailing++; }
+  let text = "";
+  if (indicator[0] === "|") text = body.join("\n");
+  else { // folded: adjacent lines at base indent join with a space, each blank line is a newline, a more-indented line keeps its newlines (approximate YAML folding; never undercounts)
+    const more = (l) => /^\s/.test(l);
+    let prev = -1;
+    body.forEach((cur, k) => {
+      if (cur === "") return;
+      const blanks = k - prev - 1;
+      if (prev < 0) text += "\n".repeat(blanks);
+      else if (blanks === 0) text += more(cur) || more(body[prev]) ? "\n" : " ";
+      else text += "\n".repeat(blanks + (more(cur) || more(body[prev]) ? 1 : 0));
+      text += cur;
+      prev = k;
+    });
+  }
+  if (body.length === 0) return indicator[1] === "+" ? "\n".repeat(trailing) : "";
+  if (indicator[1] === "-") return text;
+  return text + (indicator[1] === "+" ? "\n".repeat(trailing + 1) : "\n");
+}
+
 function frontmatter(text) {
   const lines = text.split(/\r?\n/);
   if (lines[0].trim() !== "---") return null;
@@ -61,11 +112,11 @@ function frontmatter(text) {
     const m = lines[i].match(/^([A-Za-z0-9_-]+):\s*(.*)$/);
     if (!m) continue;
     let v = m[2].trim();
-    if (/^[>|][+-]?$/.test(v)) { // block scalar: take the indented lines that follow
-      const parts = [];
-      while (i + 1 < end && /^\s+\S/.test(lines[i + 1])) parts.push(lines[++i].trim());
-      v = parts.join(" ");
-    } else if (/^".*"$/.test(v)) v = v.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, "\\");
+    if (/^[>|][+-]?$/.test(v)) { // block scalar: every blank or indented line up to the next non-indented line
+      const raw = [];
+      while (i + 1 < end && (lines[i + 1].trim() === "" || /^\s+\S/.test(lines[i + 1]))) raw.push(lines[++i]);
+      v = blockScalar(v, raw);
+    } else if (/^".*"$/.test(v)) v = unescapeDouble(v.slice(1, -1));
     else if (/^'.*'$/.test(v)) v = v.slice(1, -1).replace(/''/g, "'");
     fm[m[1]] = v;
   }
@@ -263,6 +314,8 @@ for (const folder of folders) {
     skillReport(folder, fm.name === folder, "frontmatter name equals folder", `name=${JSON.stringify(fm.name)}`);
     const d = fm.description || "";
     skillReport(folder, d.length > 0 && d.length <= 1024, "description non-empty and <= 1024 chars", `${d.length} chars`);
+    const dBytes = Buffer.byteLength(d, "utf8");
+    skillReport(folder, dBytes <= DESC_BYTES_MAX, `description <= ${DESC_BYTES_MAX} bytes`, `${dBytes} bytes`);
   }
   // A vendored skill is a third-party copy: its frontmatter names the license and source, and its folder keeps the license text and a notice.
   // The catalog row counts too, so removing every marker from the folder cannot turn the check off.
@@ -294,7 +347,7 @@ for (const folder of folders) {
   for (const x of files) for (const h of excludedHits(stripAttribution(textOf(x)))) exclBad.push(`${rel(x.f, dir)}: ${h}`);
   report(folder, exclBad.length === 0, "no excluded or replaced name as a dependency", exclBad.slice(0, 4).join(" || "));
 
-  if (MUST[folder]) {
+  if (Object.hasOwn(MUST, folder)) {
     const all = files.map(textOf).join("\n");
     const miss = MUST[folder].filter((alts) => !alts.some((t) => hasToken(all, t))).map((a) => a.join("|"));
     report(folder, miss.length === 0, "rewrite covers its dependency row", miss.length ? "missing mention of " + miss.join(", ") : MUST[folder].map((a) => a.join("|")).join(", "));
@@ -330,6 +383,10 @@ for (const folder of folders) {
   }
   report(folder, relBad.length === 0, "relative links inside the skill resolve", `${relCount} links${relBad.length ? ", missing: " + [...new Set(relBad)].join(", ") : ""}`);
 }
+
+// Total description bytes over every skill folder that has a SKILL.md (mods have none and are skipped), not only the folders named on the command line.
+const totalBytes = described.reduce((sum, e) => sum + Buffer.byteLength(frontmatter(fs.readFileSync(path.join(SKILLS, e.name, "SKILL.md"), "utf8"))?.description || "", "utf8"), 0);
+report("skills", totalBytes <= DESC_TOTAL_BYTES_MAX, `total description bytes <= ${DESC_TOTAL_BYTES_MAX}`, `${totalBytes} bytes over ${described.length} skills`);
 
 console.log(`folders checked: ${folders.length}; excluded/replaced names parsed: ${EXCL.size}`);
 console.log(failed ? `SKILLS FAIL (${[...failedFolders].join(", ")})` : "SKILLS OK");
