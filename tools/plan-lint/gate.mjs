@@ -4,6 +4,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { plain } from '../../hooks/lib/board-rows.mjs';
 import { scan, section, tablesIn, planOf } from './plan-lint.mjs';
 
@@ -305,12 +306,17 @@ function uncommented(lines, fenced) {
   });
 }
 
+// Where the plan's header ends: the first ## heading outside a fence, or the end of the text.
+const headerEnd = (s) => {
+  const end = s.lines.findIndex((l, i) => !s.fenced[i] && /^##\s/.test(l));
+  return end < 0 ? s.lines.length : end;
+};
+
 // The plan's Production code: yes or no, read before the first ## heading, outside fences, comments and indented code (s: the scan with comments removed); null (with a finding) when it is missing or contradicts itself.
 function production(s, add) {
   const { lines } = s;
-  const end = lines.findIndex((l, i) => !s.fenced[i] && /^##\s/.test(l));
   const values = new Map();
-  for (let i = 0; i < (end < 0 ? lines.length : end); i++) {
+  for (let i = 0; i < headerEnd(s); i++) {
     const m = !s.fenced[i] && PRODUCTION.exec(lines[i]);
     if (m && !values.has(m[1].toLowerCase())) values.set(m[1].toLowerCase(), i + 1);
   }
@@ -365,7 +371,49 @@ function failureLogs(s, add, line) {
   }
 }
 
-// Gate findings [{ line, rule, message }] sorted by line. `repos` are the folders searched for evidence locators.
+// ---- dependencies -------------------------------------------------------------------------------------------------
+
+const DEPENDS = /^ {0,3}Depends on:(.*)$/i;
+const HEX_SHA = /^[0-9a-f]{7,40}$/i;
+// The full ref name: a local branch or tag called origin/main must not stand in for the remote-tracking branch.
+const ORIGIN_MAIN = 'refs/remotes/origin/main';
+
+// True when the read-only git call succeeds in dir; a folder that is no repo, a missing folder and a missing git all count as no.
+const gitOk = (dir, args) => {
+  const r = spawnSync('git', args, { cwd: dir, stdio: 'ignore' });
+  return !r.error && r.status === 0;
+};
+
+// A plan is judged only when the work it depends on is on origin/main, so a plan that rests on a local or feature branch commit is not
+// ready: the header says `Depends on: none` or the commit shas it needs. Only local refs are read (no fetch, no network), so the answer
+// is as fresh as the last fetch. The ref is always origin/main: a branch name is not a dependency. s: the scan with comments removed.
+function dependencies(s, add, repos) {
+  const rule = 'depends-not-on-main';
+  const found = [];
+  for (let i = 0; i < headerEnd(s); i++) {
+    const m = !s.fenced[i] && DEPENDS.exec(s.lines[i]);
+    if (m) found.push({ line: i + 1, words: m[1].split(/\s+/).filter(Boolean) });
+  }
+  if (!found.length) return add(1, rule, 'no Depends on line');
+  for (const { line, words } of found) {
+    if (words.length === 1 && words[0].toLowerCase() === 'none') continue;
+    if (!words.length || !words.every((w) => HEX_SHA.test(w))) {
+      add(line, rule, 'malformed Depends on line');
+      continue;
+    }
+    const withMain = repos.filter((r) => gitOk(r, ['rev-parse', '--verify', '--quiet', `${ORIGIN_MAIN}^{commit}`]));
+    if (!withMain.length) {
+      add(line, rule, 'origin/main not found');
+      continue;
+    }
+    for (const sha of words) {
+      if (withMain.some((r) => gitOk(r, ['merge-base', '--is-ancestor', sha, ORIGIN_MAIN]))) continue;
+      add(line, rule, repos.some((r) => gitOk(r, ['cat-file', '-e', `${sha}^{commit}`])) ? `${sha} is not on origin/main` : `${sha} not found`);
+    }
+  }
+}
+
+// Gate findings [{ line, rule, message }] sorted by line. `repos` are the folders searched for evidence locators and for the commits a plan depends on.
 export function gateText(text, { file = '', repos = [] } = {}) {
   const s = scan(text);
   const out = [];
@@ -379,6 +427,7 @@ export function gateText(text, { file = '', repos = [] } = {}) {
   shape(s, live, add);
   const clean = { ...s, lines: uncommented(s.lines, s.fenced) };
   const declared = production(clean, add);
+  dependencies(clean, add, repos);
   if (declared?.yes) failureLogs(clean, add, declared.line);
   return out.sort((a, b) => a.line - b.line);
 }

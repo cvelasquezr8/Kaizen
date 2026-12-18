@@ -36,6 +36,7 @@ const at = (text, needle) => text.split('\n').findIndex((l) => l.includes(needle
 const GOOD = [
   '# Plan',
   '',
+  'Depends on: none',
   'Production code: no',
   'Shell: Git Bash',
   '',
@@ -956,4 +957,157 @@ test('logs: lookalike letters in logged fields fail', () => {
   const t = production(failureSection([withCell(IDS, `account_id, request_id, ${cyrillic}`)]));
   assert.match(run(t)[0].message, /non-ASCII letters in a logged field/);
   assert.deepEqual(found(production(failureSection([withCell(CAUSE, `${cyrillic} bounced`)]))), [], 'other cells are not scanned');
+});
+
+// ---- depends-not-on-main: the work a plan depends on is on origin/main -------------------------------------------------
+
+const GIT_ID = ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false'];
+function git(cwd, ...args) {
+  const r = spawnSync('git', [...GIT_ID, ...args], { cwd, encoding: 'utf8' });
+  assert.equal(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`);
+  return r.stdout.trim();
+}
+const commit = (cwd, message) => {
+  git(cwd, 'commit', '-q', '--allow-empty', '-m', message);
+  return git(cwd, 'rev-parse', 'HEAD');
+};
+// A repo whose origin is a throw-away bare repo, with `count` commits pushed to origin/main; returns the repo and those shas.
+function remoteRepo(count = 2) {
+  const bare = tmp('bare');
+  git(bare, 'init', '-q', '--bare');
+  git(bare, 'symbolic-ref', 'HEAD', 'refs/heads/main');
+  const work = tmp('work');
+  git(work, 'init', '-q');
+  git(work, 'remote', 'add', 'origin', bare);
+  git(work, 'checkout', '-q', '-B', 'main');
+  const shas = Array.from({ length: count }, (_, i) => commit(work, `pushed ${i}`));
+  git(work, 'push', '-q', 'origin', 'main');
+  return { work, shas };
+}
+const NONE = 'Depends on: none';
+const dependsFindings = (line, repos = []) => {
+  const t = mut(NONE, line);
+  return run(t, { repos }).map((f) => [f.rule, f.line, f.message]);
+};
+const dependsLine = (line) => at(mut(NONE, line), line);
+
+test('depends: none passes', () => {
+  assert.deepEqual(found(GOOD), []);
+  assert.deepEqual(dependsFindings('depends ON: NONE'), []);
+  assert.deepEqual(dependsFindings('Depends on:   none  '), []);
+  assert.deepEqual(found(mut(NONE, NONE).replace(/\n/g, '\r\n')), [], 'CRLF');
+});
+
+test('depends: ancestor of origin/main passes', () => {
+  const { work, shas } = remoteRepo(3);
+  assert.deepEqual(dependsFindings(`Depends on: ${shas[0].slice(0, 7)}`, [work]), []);
+  assert.deepEqual(dependsFindings(`Depends on: ${shas[0].slice(0, 7)} ${shas[1]}`, [work]), [], 'several shas, short and full');
+  assert.deepEqual(dependsFindings(`Depends on: ${shas[0].slice(0, 7).toUpperCase()}`, [work]), [], 'hex in any case');
+});
+
+test('depends: origin/main tip passes', () => {
+  const { work, shas } = remoteRepo(2);
+  assert.deepEqual(dependsFindings(`Depends on: ${shas.at(-1)}`, [work]), []);
+  assert.deepEqual(dependsFindings(`Depends on: ${shas.at(-1).slice(0, 7)}`, [work]), []);
+});
+
+test('depends: local-only commit fails', () => {
+  const { work, shas } = remoteRepo(1);
+  const local = commit(work, 'not pushed');
+  const line = `Depends on: ${shas[0].slice(0, 7)} ${local.slice(0, 7)}`;
+  assert.deepEqual(dependsFindings(line, [work]), [['depends-not-on-main', dependsLine(line), `${local.slice(0, 7)} is not on origin/main`]]);
+});
+
+test('depends: feature branch commit fails', () => {
+  const { work } = remoteRepo(1);
+  git(work, 'checkout', '-q', '-b', 'feature');
+  const onFeature = commit(work, 'feature only');
+  git(work, 'push', '-q', 'origin', 'feature');
+  git(work, 'checkout', '-q', 'main');
+  assert.ok(git(work, 'branch', '-r').includes('origin/feature'), 'the feature branch is a remote-tracking ref');
+  const line = `Depends on: ${onFeature}`;
+  assert.deepEqual(dependsFindings(line, [work]), [['depends-not-on-main', dependsLine(line), `${onFeature} is not on origin/main`]]);
+});
+
+test('depends: missing line fails', () => {
+  const t = mut(`${NONE}\n`, '');
+  assert.deepEqual(run(t).map((f) => [f.rule, f.line, f.message]), [['depends-not-on-main', 1, 'no Depends on line']]);
+  const fenced = mut(`${NONE}\n`, `\`\`\`\n${NONE}\n\`\`\`\n`);
+  assert.deepEqual(found(fenced), [['depends-not-on-main', 1]], 'inside a fence');
+  const late = mut('## Evidence\n', `## Evidence\n${NONE}\n`, mut(`${NONE}\n`, ''));
+  assert.deepEqual(found(late), [['depends-not-on-main', 1]], 'after the first heading');
+  assert.deepEqual(found(mut(NONE, `<!-- ${NONE} -->`)), [['depends-not-on-main', 1]], 'inside a comment');
+  assert.deepEqual(found(mut(NONE, `    ${NONE}`)), [['depends-not-on-main', 1]], 'indented code');
+});
+
+test('depends: malformed line fails', () => {
+  const { work, shas } = remoteRepo(1);
+  const sha = shas[0].slice(0, 7);
+  const bad = ['Depends on: soon', 'Depends on:', 'Depends on: origin/main', `Depends on: origin/feature ${sha}`, `Depends on: none ${sha}`, `Depends on: ${sha}, ${sha}`,
+    'Depends on: abc123', `Depends on: ${'a'.repeat(41)}`, `Depends on: ${sha}.`, 'Depends on: none none', 'Depends on: main'];
+  for (const line of bad) {
+    assert.deepEqual(dependsFindings(line, [work]), [['depends-not-on-main', dependsLine(line), 'malformed Depends on line']], line);
+  }
+});
+
+test('depends: unknown sha fails', () => {
+  const { work, shas } = remoteRepo(1);
+  const line = `Depends on: ${shas[0].slice(0, 7)} 0123abc`;
+  assert.deepEqual(dependsFindings(line, [work]), [['depends-not-on-main', dependsLine(line), '0123abc not found']]);
+});
+
+test('depends: missing origin/main fails', () => {
+  const lonely = tmp('lonely');
+  git(lonely, 'init', '-q');
+  const sha = commit(lonely, 'no remote');
+  const line = `Depends on: ${sha.slice(0, 7)} ${sha}`;
+  const expected = [['depends-not-on-main', dependsLine(line), 'origin/main not found']];
+  assert.deepEqual(dependsFindings(line, [lonely]), expected, 'a repo with no remote');
+  assert.deepEqual(dependsFindings(line, []), expected, 'no repo at all');
+  assert.deepEqual(dependsFindings(line, [path.join(scratch, 'missing-folder')]), expected, 'a folder that is not a repo');
+  assert.deepEqual(dependsFindings(NONE, [lonely]), [], 'none needs no repo');
+});
+
+test('depends: line inside a fence does not count', () => {
+  const { work, shas } = remoteRepo(1);
+  const fenced = mut(NONE, `\`\`\`\nDepends on: ${shas[0]}\n\`\`\`\nDepends on: soon`);
+  assert.deepEqual(run(fenced, { repos: [work] }).map((f) => [f.rule, f.line, f.message]), [['depends-not-on-main', at(fenced, 'Depends on: soon'), 'malformed Depends on line']], 'only the real line is read');
+  const onlyFenced = mut(`${NONE}\n`, `\`\`\`\nDepends on: ${shas[0]}\n\`\`\`\n`);
+  assert.deepEqual(run(onlyFenced, { repos: [work] }).map((f) => [f.rule, f.line, f.message]), [['depends-not-on-main', 1, 'no Depends on line']]);
+});
+
+test('depends: a repo that holds the sha is used among several', () => {
+  const { work, shas } = remoteRepo(1);
+  const lonely = tmp('lonely');
+  git(lonely, 'init', '-q');
+  commit(lonely, 'elsewhere');
+  assert.deepEqual(dependsFindings(`Depends on: ${shas[0]}`, [lonely, work]), []);
+  const local = commit(lonely, 'local only');
+  const line = `Depends on: ${local}`;
+  assert.deepEqual(dependsFindings(line, [work, lonely]), [['depends-not-on-main', dependsLine(line), `${local} is not on origin/main`]], 'found in a repo with no origin/main');
+});
+
+test('depends: the gate prints the finding with its file and line and exits 1', () => {
+  const { work, shas } = remoteRepo(1);
+  const local = commit(work, 'not pushed');
+  const t = mut(NONE, `Depends on: ${local.slice(0, 7)}`);
+  const f = place(t);
+  const r = cli(['--gate', f, '--repo', work]);
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.ok(r.lines.includes(`${f}:${at(t, 'Depends on:')}: depends-not-on-main: ${local.slice(0, 7)} is not on origin/main`), r.stdout);
+  const ok = cli(['--gate', place(mut(NONE, `Depends on: ${shas[0].slice(0, 7)}`)), '--repo', work]);
+  assert.equal(ok.status, 0, ok.stdout + ok.stderr);
+  const plain = cli([f, '--repo', work]);
+  assert.doesNotMatch(plain.stdout, /depends-not-on-main/, 'the rule runs only with --gate');
+});
+
+test('gate: docs plan without failure logs has no finding', () => {
+  const { work, shas } = remoteRepo(1);
+  const template = read('templates/plan.md').replace(/^Production code:.*$/m, 'Production code: no').replace(/^Depends on:.*$/m, `Depends on: ${shas[0].slice(0, 7)}`);
+  const docs = template.replace(/^## Failure and logs\n[\s\S]*?(?=^## )/m, '');
+  assert.notEqual(docs, template, 'the failure section was removed');
+  assert.doesNotMatch(docs, /^## Failure and logs/m);
+  assert.deepEqual(gateText(docs, { file: path.join(repoRoot, 'templates', 'plan.md'), repos: [work, repoRoot] }), []);
+  const production = docs.replace('Production code: no', 'Production code: yes');
+  assert.deepEqual(gateText(production, { file: path.join(repoRoot, 'templates', 'plan.md'), repos: [work, repoRoot] }).map((f) => f.rule), ['no-failure-logs'], 'a production plan still needs the section');
 });

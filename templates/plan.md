@@ -4,6 +4,7 @@ Pre-check before the judge, required when Production code is yes: `node tools/pl
 
 Shell: Git Bash
 Production code: yes
+Depends on: none
 
 ## Evidence
 - E1 VERIFIED (Windows, 2026-12-15): a validator is one runnable command plus an `Expected:` line (`method/planning.md:29`).
