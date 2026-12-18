@@ -5,6 +5,7 @@ Older entries: `changelog/2026-12-04.md` (2026-12-04), `changelog/2026-12-05.md`
 
 ## 2026-12-18
 - **blind critic auditor:** new read-only agent `critic` (Opus, high) replaces the validator's critical mode as the Codex fallback; `KAIZEN_SECOND_AUDITOR=critic` picks it without calling Codex (exit 3 `owner-choice`). Its brief has no chat, plan, author or other report. It attacks the diff blind, then checks the specs, tries to break the tests, and passes what it cannot break. check-auditor-prompts pins its blind-first lines.
+- **RAM queue:** heavy work (subagent launches, `Bash` and `PowerShell` tests and builds) waits in a machine-wide FIFO queue instead of being denied: admitted when oldest, memory enough (6 GB default, `need` overrides in `guards.json`) and 20 s after the last admission. The new `memcheck-release` hook ends a foreground lease; dead owners, silent waiters and old tickets expire. Denied only after 540 s, with queue position and lease holders. `node tools/memcheck/ramqueue.mjs --status` lists the queue; queue errors fail open.
 - **orchestrator effort:** CORE says the orchestrator runs at high effort and is the default session model; `checks/check-core.mjs` requires the phrase. The adopter sets it in the Claude Code user settings (`"model": "opus"` and `modelSettings` effortLevel high for the Opus model); the installer does not write it yet.
 
 ## 2026-12-17

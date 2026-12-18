@@ -2,9 +2,9 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Agent|Task|Bash",
+        "matcher": "Agent|Task|Bash|PowerShell",
         "hooks": [
-          { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/memcheck-hook/memcheck-hook.mjs\"", "timeout": 30 }
+          { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/memcheck-hook/memcheck-hook.mjs\"", "timeout": 600 }
         ]
       },
       {
@@ -55,6 +55,20 @@
         "matcher": "Agent|Task",
         "hooks": [
           { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/watchdog-auto-start/watchdog-auto-start.mjs\"", "asyncRewake": true, "timeout": 14400 }
+        ]
+      },
+      {
+        "matcher": "Agent|Task|Bash|PowerShell",
+        "hooks": [
+          { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/memcheck-release/memcheck-release.mjs\"", "timeout": 10 }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "Agent|Task|Bash|PowerShell",
+        "hooks": [
+          { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/memcheck-release/memcheck-release.mjs\"", "timeout": 10 }
         ]
       }
     ],

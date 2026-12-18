@@ -82,8 +82,9 @@ function readInput() {
 
 // guards.json: { guards: { <name>: { mode: 'log'|'enforce', rules?: { <rule>: 'log'|'enforce' } } }, allow: [{ guard, rule, match, reason }] }.
 // A rule without an entry in rules takes the guard mode. A missing file means no entries (every guard in log mode); an
-// unreadable or invalid one, or a rules entry that is not log or enforce, is an infrastructure failure.
-function loadConfig() {
+// unreadable or invalid one, or a rules entry that is not log or enforce, is an infrastructure failure. Exported so a hook that is not a
+// guard (memcheck-hook) can read its own entry of guards; other keys of an entry are ignored here.
+export function loadConfig() {
   const file = path.join(guardHome(), 'guards.json');
   const bad = (why) => new InfraFailure(`guards.json is not valid (${why}): ${file}`);
   let raw;

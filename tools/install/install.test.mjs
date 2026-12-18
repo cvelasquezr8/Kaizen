@@ -219,7 +219,7 @@ test('fresh install writes every owned file, the manifest, the core block and th
   const settings = json(`${target}/settings.json`);
   assert.equal(settings.theme, 'dark');
   assert.deepEqual(settings.hooks.Stop[0], SETTINGS.hooks.Stop[0]);
-  assert.deepEqual(m.hooks.map((h) => h.event).sort(), ['InstructionsLoaded', 'PostToolUse', 'PreCompact', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'SessionEnd', 'Stop', 'SubagentStop', 'SubagentStop', 'UserPromptSubmit']);
+  assert.deepEqual(m.hooks.map((h) => h.event).sort(), ['InstructionsLoaded', 'PostToolUse', 'PostToolUse', 'PostToolUseFailure', 'PreCompact', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'SessionEnd', 'Stop', 'SubagentStop', 'SubagentStop', 'UserPromptSubmit']);
   for (const h of m.hooks) {
     assert.ok(h.command.includes(`${target}/kaizen/hooks/`) && !h.command.includes('<KAIZEN_HOME>'));
     assert.ok(settings.hooks[h.event].some((g) => g.hooks.some((x) => x.command === h.command)));
@@ -524,7 +524,7 @@ test('[F8] uninstall removes every hook entry whose script it removed, also in a
   write(`${target}/settings.json`, settingsText(s));
   const r = await step(root, ['--target', target, '--uninstall', '--yes'], 5);
   assert.equal(r.code, 0, r.out + r.err);
-  assert.match(r.out, /^remove hook PreToolUse Agent\|Task\|Bash node /m);
+  assert.match(r.out, /^remove hook PreToolUse Agent\|Task\|Bash\|PowerShell node /m);
   assert.match(r.out, /^remove hook PreToolUse Edit node /m);
   assert.match(r.out, /^remove hook PostToolUse Agent\|Task node /m);
   assert.match(r.out, /^remove hook Stop \* node /m);
@@ -560,7 +560,7 @@ test('[F7] an upgrade removes a recorded hook that left the snippet, and its scr
   assert.match(r.out, /^remove kaizen\/hooks\/task-close-check\/task-close-check\.mjs$/m);
   assert.deepEqual(json(`${target}/settings.json`).hooks.Stop, SETTINGS.hooks.Stop);
   assert.ok(!fs.existsSync(`${target}/kaizen/hooks/task-close-check`));
-  assert.deepEqual(manifestOf(target).hooks.map((h) => h.event).sort(), ['InstructionsLoaded', 'PostToolUse', 'PreCompact', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'SessionEnd', 'SubagentStop', 'SubagentStop', 'UserPromptSubmit']);
+  assert.deepEqual(manifestOf(target).hooks.map((h) => h.event).sort(), ['InstructionsLoaded', 'PostToolUse', 'PostToolUse', 'PostToolUseFailure', 'PreCompact', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'SessionEnd', 'SubagentStop', 'SubagentStop', 'UserPromptSubmit']);
   assert.ok(fs.existsSync(`${target}/kaizen/backups/${stamp(5)}/settings.json`));
 });
 
