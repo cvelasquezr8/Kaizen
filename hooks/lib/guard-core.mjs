@@ -8,7 +8,9 @@
 //   finding = check() returns a falsy value (nothing found) or { verdict: 'deny'|'ask'|'info', reason, recover?, subject?, tokenClass? }
 //
 // reason is logged and shown to the agent, so a rule writes fixed text plus at most a token class, never the command
-// or a matched secret. subject is only matched against allowlist entries; it is never logged.
+// or a matched secret. subject is only matched against allowlist entries; it is never logged, and neither is an entry's match
+// text (it can name a folder). An allowed finding logs the entry's reason as `allowlist` and `allowEntry` = "<index in allow>:<first 12
+// hex of the sha256 of match>", so the log says which entry let it through.
 // Infrastructure failure (bad stdin, a bad guards.json, a throwing rule, a failed log write): a reason on stderr and
 // exit 1, which a hook registered with onFailure "block" turns into a blocked call in every mode.
 // Time: the budget counts from process start. ctx.deadline is its end as an absolute Date.now() value; a rule that loops
@@ -20,6 +22,7 @@
 // Environment, for tests only: KAIZEN_GUARD_HOME replaces the guard home (guards.json, logs/, state/);
 // KAIZEN_GUARD_FORCE_FAIL=<guard name> makes that guard (and no other) fail at once; KAIZEN_GUARD_BUDGET_MS=<n> replaces the
 // default budget of a guard that sets none, read only when KAIZEN_GUARD_TEST=1 is also set and n is a positive number.
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -285,15 +288,16 @@ export async function runGuard({ name, rules, budgetMs = testBudgetMs() ?? DEFAU
       respond(input, verdict, text);
     };
 
-    // Precedence: judge or critical deny > retry cap > ceiling > allowlist > hatch > mode (cap and ceiling only for a rule that
-    // acts in enforce mode: a rule with enforce: true, a rule set to enforce in guards.json, or any rule of an enforce guard).
+    // Precedence: judge or critical deny > allowlist (never counted, never braked) > retry cap > ceiling > hatch > mode (cap and
+    // ceiling only for a rule that acts in enforce mode: a rule with enforce: true, a rule set to enforce in guards.json, or any rule of an enforce guard).
     for (const f of findings) {
       if (f.verdict === 'info') { log(f, 'info'); continue; }
       if (f.rule.judge || f.rule.critical) { log(f, 'deny'); answer('deny', f, f.reason); return; }
 
-      const entry = config.allow.find((a) => a.guard === name && a.rule === f.rule.name && typeof f.subject === 'string' && a.re.test(f.subject));
+      const entryAt = config.allow.findIndex((a) => a.guard === name && a.rule === f.rule.name && typeof f.subject === 'string' && a.re.test(f.subject));
+      const entry = config.allow[entryAt];
       const hatchOk = !entry && hatch && hatch.rule === f.rule.name && (!f.rule.hatchValid || f.rule.hatchValid(hatch.reason, ctx));
-      const bypass = entry ? { allowlist: entry.reason } : hatchOk ? { hatch: hatchText(hatch.reason) } : null;
+      const bypass = entry ? { allowlist: entry.reason, allowEntry: `${entryAt}:${crypto.createHash('sha256').update(entry.match).digest('hex').slice(0, 12)}` } : hatchOk ? { hatch: hatchText(hatch.reason) } : null;
       const key = `${name}|${caller}|${f.rule.name}`; // per guard: two guards may share a rule name
       const ruleMode = modeOf(f.rule);
 
@@ -302,6 +306,7 @@ export async function runGuard({ name, rules, budgetMs = testBudgetMs() ?? DEFAU
         outcome = bypass ? 'allow' : ruleMode === 'enforce' ? 'ask' : 'would-ask';
       } else {
         const settle = (state) => {
+          if (entry) return 'allow'; // an owner-written allowlist entry counts toward neither the cap nor the ceiling
           const hits = state.hits[key] ?? 0;
           const forced = hits >= REPEAT_CAP - 1 ? 'repeat' : state.denies >= SESSION_CEILING ? 'ceiling' : '';
           if (!forced && bypass) return 'allow';

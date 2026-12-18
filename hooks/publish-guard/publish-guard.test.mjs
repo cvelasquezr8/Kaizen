@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import crypto from 'node:crypto';
 
 const guard = fileURLToPath(new URL('./publish-guard.mjs', import.meta.url));
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-publish-guard-'));
@@ -12,10 +13,11 @@ after(() => fs.rmSync(root, { recursive: true, force: true }));
 
 // mode: 'enforce' writes a guards.json that sets publish-guard to enforce; without it the guard runs in log mode.
 let n = 0;
-function send(command, { tool = 'Bash', agent, mode, env = {} } = {}) {
-  const home = fs.mkdtempSync(path.join(root, 'home-'));
-  if (mode) fs.writeFileSync(path.join(home, 'guards.json'), JSON.stringify({ guards: { 'publish-guard': { mode } }, allow: [] }));
-  const input = JSON.stringify({ hook_event_name: 'PreToolUse', session_id: `s${++n}`, tool_name: tool, tool_input: { command }, ...(agent ? { agent_id: 'a1', agent_type: agent } : {}) });
+// '@' before a slash stands for a drive letter, so the file holds no drive-letter path
+const drive = (t) => (typeof t === 'string' ? t.replace(/@(?=[\\/])/g, 'C:') : t);
+function send(command, { tool = 'Bash', agent, mode, env = {}, cwd, allow = [], session, home = fs.mkdtempSync(path.join(root, 'home-')) } = {}) {
+  if (mode) fs.writeFileSync(path.join(home, 'guards.json'), JSON.stringify({ guards: { 'publish-guard': { mode } }, allow: allow.map((a) => ({ ...a, match: drive(a.match) })) }));
+  const input = JSON.stringify({ hook_event_name: 'PreToolUse', session_id: session ?? `s${++n}`, tool_name: tool, tool_input: { command: drive(command) }, ...(cwd ? { cwd: drive(cwd) } : {}), ...(agent ? { agent_id: 'a1', agent_type: agent } : {}) });
   const r = spawnSync(process.execPath, [guard], { input, encoding: 'utf8', env: { ...process.env, KAIZEN_GUARD_HOME: home, ...env } });
   const file = path.join(home, 'logs', 'guards.jsonl');
   const log = fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
@@ -182,4 +184,162 @@ test('a forced failure (the crash switch of the guard core) exits 1 with a reaso
   const r = send('echo hi', { env: { KAIZEN_GUARD_FORCE_FAIL: 'publish-guard' } });
   assert.deepEqual([r.status, r.stdout], [1, '']);
   assert.match(r.stderr, /^publish-guard: /);
+});
+
+// ---- an allowlist entry can name the repository folder a plain push runs in ----
+const KZ = { guard: 'publish-guard', rule: 'push', match: '^@/Projects/Kaizen$', reason: 'owner allows pushes to this repository' };
+const pushOpts = (extra = {}) => ({ mode: 'enforce', allow: [KZ], cwd: '@/Projects/Kaizen', ...extra });
+const verdictOf = (r) => r.decision?.permissionDecision ?? 'allow';
+
+test('[push-subject] a push from the allowlisted repository passes and the log names the entry', () => {
+  for (const [cmd, opts] of [['git push', {}], ['git push origin main', {}], ['git -C @/Projects/Kaizen push', { cwd: '@/x' }], ['git -C Kaizen push', { cwd: '@/Projects' }],
+    ['git -C . push', {}], ['git push', { cwd: 'c' + ':\\Projects\\Kaizen\\' }], ['git push', { tool: 'PowerShell' }]]) {
+    const r = send(cmd, pushOpts(opts));
+    assert.deepEqual([r.status, r.stdout], [0, ''], cmd);
+    assert.ok(r.log.some((l) => l.rule === 'push' && l.verdict === 'allow' && l.allowlist === KZ.reason), cmd);
+  }
+});
+
+test('[push-subject] the allowlist is not brake-limited: the fourth and the twenty-fifth push in one session still pass', () => {
+  const home = fs.mkdtempSync(path.join(root, 'home-'));
+  for (let i = 0; i < 25; i++) assert.equal(verdictOf(send('git push', pushOpts({ home, session: 'same' }))), 'allow', String(i));
+});
+
+test('[push-subject] a push in another repository, or one the text does not place, is denied', () => {
+  for (const [cmd, opts] of [['git push', { cwd: '@/Projects/Other' }], ['git push', { cwd: '@/Projects/Kaizen2' }], ['git push', { cwd: '@/Projects/Kaizen/sub' }], ['git -C ../Other push', { cwd: '@/Projects/Kaizen' }],
+    ['git push', { cwd: undefined }], ['git push', { cwd: 'Projects/Kaizen' }], ['git -C "$d" push', {}], ['git --git-dir=@/x/.git push', {}], ['git --work-tree=@/x push', {}],
+    ['GIT_DIR=@/x/.git git push', {}], ['export GIT_WORK_TREE=@/x; git push', {}], ['git -c core.worktree=@/x push', {}],
+    ['git -C @/Projects/Kaizen push && git -C @/Projects/Other push', {}], ['git push; git -C /tmp/x push', {}], ['wsl -d Ubuntu --exec git push', {}], ['sudo git push', {}]]) {
+    assert.equal(verdictOf(send(cmd, pushOpts(opts))), 'deny', cmd);
+  }
+});
+
+test('[push-subject] a cd, Set-Location, pushd or subshell cd before the push names no repository', () => {
+  for (const [cmd, tool] of [['cd /tmp/x && git push', 'Bash'], ['cd @/Projects/Kaizen && git push', 'Bash'], ['(cd /tmp/x; git push)', 'Bash'], ['pushd /tmp/x; git push', 'Bash'], ['bash -c "cd /tmp/x && git push"', 'Bash'],
+    ['Set-Location @\\tmp; git push', 'PowerShell'], ['cd @\\tmp; git push', 'PowerShell'], ['git push; cd /tmp/x', 'Bash']]) {
+    assert.equal(verdictOf(send(cmd, pushOpts({ tool }))), 'deny', cmd);
+  }
+});
+
+test('[push-subject] force pushes, other publish commands and subagent pushes stay denied, and a hatch is still needed for them', () => {
+  for (const cmd of ['git push --force', 'git push -f origin main', 'git push origin +main', 'gh pr create', 'gh pr merge 1', 'git push && gh pr create']) assert.equal(verdictOf(send(cmd, pushOpts())), 'deny', cmd);
+  assert.equal(verdictOf(send('git push', pushOpts({ agent: 'worker' }))), 'deny');
+  assert.equal(verdictOf(send('git push', { ...pushOpts(), allow: [{ ...KZ, rule: 'force-push' }] })), 'deny');
+  assert.equal(verdictOf(send('git push --force', { ...pushOpts(), allow: [{ ...KZ, rule: 'force-push' }] })), 'deny');
+});
+
+test('[push-subject] a hatch after three denies in one session is still denied by the repeat brake', () => {
+  const home = fs.mkdtempSync(path.join(root, 'home-'));
+  const opts = { home, session: 'brake', mode: 'enforce', cwd: '@/Projects/Other' };
+  for (let i = 0; i < 2; i++) assert.equal(verdictOf(send('git push', opts)), 'deny');
+  assert.equal(verdictOf(send('# kaizen-allow push: "the owner said push"\ngit push', opts)), 'deny');
+});
+
+// ---- an allowlist entry only ever lets through a plain push of the repository to its origin remote ----
+const NOT_PLAIN = [
+  'git push --mirror', 'git push origin :main', 'git push --delete origin main', 'git push --prune origin', 'git push origin +main', 'git push -f', 'git push --force-with-lease',
+  'git -c remote.origin.push=+refs/heads/*:refs/heads/* push', 'git -c remote.origin.mirror=true push origin', 'git --config-env=remote.origin.mirror=X push',
+  'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=remote.origin.mirror GIT_CONFIG_VALUE_0=true git push',
+  "git -c 'alias.x=!git -C @/Projects/Other push' x", "git -c 'alias.x=!cd @/Projects/Other && git push' x",
+  'export GIT_D""IR=@/Projects/Other/.git; git push', 'GIT_COMMON_DIR=@/Projects/Other/.git git push', 'source ./move.sh; git push', '. ./move.sh; git push',
+  'git -C ~/../../Kaizen push', 'git -C /Projects/Kaizen push', 'git -C ../Kaizen push', 'git -C "$d/.." push', 'git -C @/Projects/Kaizen/../Other push',
+  'git push @/Projects/Other HEAD:main', 'git push https://example.invalid/x.git HEAD:main', 'git push upstream main', "git push origin 'refs/heads/*:refs/heads/*'",
+  'echo hi; git push', 'git status && git push', 'git push | cat', 'git push &', '(git push)', 'git push $(echo main)', 'git push origin main:', 'git push origin -- main', 'git push origin main --tags',
+  'git push -u origin main', 'git push --no-verify', 'git -C a -C b push', 'git -C Kaizen -c core.worktree=@/x push', 'git --git-dir=@/x/.git push', 'git -C @:Kaizen push', 'git -C Kaizen:x push',
+  'env GIT_DIR=@/x/.git git push', 'env X=1 git push', 'bash -c "git push"', 'wsl -d Ubuntu --exec git push',
+  '# kaizen-allow pr-create: "open it"\ngit push && gh pr create',
+];
+const NOT_PLAIN_PS = ['D:; git push', "Set-Item ('env:GIT_' + 'DIR') @/Projects/Other/.git; git push", 'git -C /Projects/Kaizen push', 'git -C \\Projects\\Kaizen push', 'git push --mirror', 'git -C ..\\Kaizen push'];
+
+test('[push-subject] only a plain push of the repository to origin passes: every other form keeps the deny', () => {
+  const bad = [...NOT_PLAIN.map((c) => [c, {}]), ...NOT_PLAIN_PS.map((c) => [c, PS])].filter(([c, o]) => verdictOf(send(c, pushOpts(o))) !== 'deny').map(([c]) => c);
+  assert.deepEqual(bad, []);
+});
+
+test('[push-subject] the plain forms pass in Bash and PowerShell', () => {
+  const plain = ['git push', 'git push origin', 'git push origin main', 'git push origin main:main', 'git push origin feat/x-1.2:refs/heads/feat_y', 'git -C @/Projects/Kaizen push origin main', 'git -C . push', 'git -C Kaizen push'];
+  const bad = [];
+  for (const [c, o] of [...plain.map((c) => [c, {}]), ...plain.map((c) => [c, PS])]) {
+    const opts = c.includes('Kaizen push') && !c.includes(':') ? { ...o, cwd: '@/Projects' } : o;
+    if (verdictOf(send(c, pushOpts(opts))) !== 'allow') bad.push(`${o.tool ?? 'Bash'}: ${c}`);
+  }
+  if (verdictOf(send('git -C @\\Projects\\Kaizen push', pushOpts(PS))) !== 'allow') bad.push('PowerShell: backslash drive path');
+  assert.deepEqual(bad, []);
+});
+
+test('[push-subject] hits must be exactly push, and the working folder must be an absolute drive path', () => {
+  assert.equal(verdictOf(send('git push && gh pr create', pushOpts())), 'deny');
+  assert.equal(verdictOf(send('# kaizen-allow pr-create: "open it"\ngit push && gh pr create', pushOpts())), 'deny');
+  for (const cwd of ['Projects/Kaizen', '/Projects/Kaizen', '.', '']) assert.equal(verdictOf(send('git push', pushOpts({ cwd }))), 'deny', cwd);
+  assert.equal(verdictOf(send('git -C @/Projects/Kaizen push', pushOpts({ cwd: 'x' }))), 'deny');
+});
+
+test('[push-subject] a command the parser cannot fully read gets no subject', () => {
+  for (const cmd of ['$x=1; git push', '$cmd git push', 'git push origin $branch', 'git $sub origin']) assert.equal(verdictOf(send(cmd, pushOpts())), 'deny', cmd);
+});
+
+test('[push-subject] the decision log of an allowlisted push identifies the entry that matched, never its text, and no other line does', () => {
+  const other = { guard: 'publish-guard', rule: 'force-push', match: '^@/Projects/Elsewhere$', reason: 'unrelated' };
+  const r = send('git push', pushOpts({ allow: [other, KZ] }));
+  const line = r.log.find((l) => l.rule === 'push' && l.verdict === 'allow');
+  assert.equal(line.allowlist, KZ.reason);
+  assert.equal(line.allowEntry, `1:${crypto.createHash('sha256').update(drive(KZ.match)).digest('hex').slice(0, 12)}`);
+  assert.ok(!/Projects/i.test(JSON.stringify(r.log)), 'neither the folder nor the match text is logged');
+  const hatched = send('# kaizen-allow push: "the owner said push"\ngit push origin main', { mode: 'enforce', cwd: '@/Projects/Other' });
+  assert.ok(hatched.log.every((l) => !('allowEntry' in l)));
+});
+
+// ---- hardening: the folder word, the program word, the refs and the raw text each deny on their own (non-anchored entry, so the check under test is the only thing that can deny) ----
+const OPEN = { ...KZ, match: '^@/Projects/Kaizen' };
+const openOpts = (extra = {}) => pushOpts({ allow: [OPEN], ...extra });
+const deniedWithOpenEntry = (cases) => cases.map(([c, o]) => [c, verdictOf(send(c, openOpts(o)))]).filter(([, v]) => v !== 'deny').map(([c]) => c);
+
+test('[push-subject] the -C word is ASCII text from a small alphabet: no brace list, no space-like or backtick character, no variable, home or percent form', () => {
+  const nbsp = '\u00a0';
+  assert.deepEqual(deniedWithOpenEntry([
+    [`git -C .${nbsp}-c${nbsp}remote.origin.mirror=true push`, PS], ['git -C @/Projects/Kaize`n push', PS], ['git -C {.,-c,remote.origin.mirror=true} push', {}],
+    ['git -C ~Kaizen push', {}], ["git -C '$x' push", {}], ['git -C %x% push', {}], ["git -C 'a`b' push", {}], ["git -C 'a=b' push", {}], ["git -C 'a;b' push", {}], ["git -C '' push", {}],
+  ]), []);
+});
+
+test('[push-subject] a drive-relative, rooted or parent folder is denied even when it lands inside the entry', () => {
+  assert.deepEqual(deniedWithOpenEntry([
+    ['git -C C:Kaizen push', {}], ['git -C /Projects/Kaizen/x push', {}], ['git -C \\Projects\\Kaizen\\x push', PS], ['git -C //host/share push', {}],
+    ['git -C .. push', { cwd: '@/Projects/Kaizen/sub' }], ['git -C ..\\Kaizen\\sub push', { ...PS, cwd: '@/Projects/Kaizen/sub' }], ['git -C sub/../sub push', {}],
+  ]), []);
+});
+
+test('[push-subject] the program word is exactly git or git.exe, with no path and no wrapper before it', () => {
+  assert.deepEqual(deniedWithOpenEntry([
+    ['./git push', {}], ['@/Other/git.exe push', {}], ["& '@/x/git.exe' push", PS], ['time git push', {}], ['command git push', {}], ['exec git push', {}], ['nohup git push', {}], ['env git push', {}],
+    ['"git" push', {}], ['& git push', PS], ['\\git push', {}], ['env -i git push', {}],
+  ]), []);
+  for (const c of ['git.exe push', 'GIT.EXE push', '# kaizen-allow pr-create: "open it, si"\ngit push']) assert.equal(verdictOf(send(c, openOpts())), 'allow', c);
+});
+
+test('[push-subject] the pushed ref must be a branch: no tag, meta, remote-tracking or HEAD destination', () => {
+  assert.deepEqual(deniedWithOpenEntry(['HEAD:refs/tags/x', 'main:refs/meta/config', 'x:refs/remotes/origin/y', 'refs/tags/v1', 'main:HEAD', 'main refs/notes/x', 'HEAD:tags/v9', 'HEAD:meta/config', 'main:remotes/origin/x', 'feat/x', 'refs/heads/feat/x', 'main:heads/a/b'].map((r) => [`git push origin ${r}`, {}])), []);
+  for (const r of ['HEAD:main', 'main:main', 'main', 'HEAD', 'refs/heads/x:refs/heads/y', 'refs/tags/v1:main', 'main:refs/heads/main', 'main:heads/main', 'feat/x-1.2:main']) assert.equal(verdictOf(send(`git push origin ${r}`, openOpts())), 'allow', r);
+});
+
+test('[push-subject] raw text with braces (Bash) or a backtick or non-ASCII character (either shell) in any word gives no subject', () => {
+  assert.deepEqual(deniedWithOpenEntry([['git push origin {main,x}', {}], ['git push origin GIT_X', {}], ['git push origin ma\u00efn', {}], ["git push origin ma\u00efn", PS], ['git push origin ma`in', PS],
+    ['git push # {a,b}', {}], ['git push # s\u00ed', {}], ['git push # s\u00ed', PS], ['git push # a`b', PS]]), []);
+});
+
+// Characters that let one word hide a command or split a word: expansions and redirects in Bash, control characters in both shells.
+test('[push-subject] expansion, input redirect and control characters in the command text give no subject, even with the anchored entry', () => {
+  const sh = ['git push <<E\n$(( $(git -C ../Other push --mirror) ))\nE', 'git push $X', 'git push < in.txt', 'git push\torigin main', 'git push `x`', 'git push > $f', 'git push > `f`', "git push > 'a`b'"];
+  const ps = ['git push\v<#x#>\v--mirror', 'git push\f--force', 'git push\torigin main', 'git push\x00--force'];
+  const bad = [...sh.map((c) => [c, {}]), ...ps.map((c) => [c, PS]), ...sh.slice(3, 4).map((c) => [c, PS])].filter(([c, o]) => verdictOf(send(c, pushOpts(o))) !== 'deny').map(([c]) => c);
+  assert.deepEqual(bad, []);
+  // a redirect of output and a hatch line holding these characters are still read as before
+  for (const c of ['git push 2>&1', 'git push > out.txt', '# kaizen-allow pr-create: "open $it\there"\ngit push']) assert.equal(verdictOf(send(c, pushOpts())), 'allow', c);
+});
+
+// PowerShell reads <# ... #> as a comment and still passes the words around it to git; a # starts a comment in Bash. Neither is plain text.
+test('[push-subject] a comment in the command line gives no subject, even with the anchored entry', () => {
+  const forms = ['git push <# c #> --mirror', 'git push <# c #> --force', 'git push origin <# c #> +main', 'git push origin <# c #> :main', 'git push <#c#> --delete origin main', 'git push # trailing note', 'git push < in.txt'];
+  const bad = forms.map((c) => [c, verdictOf(send(c, pushOpts(PS)))]).concat([['git push # trailing note', verdictOf(send('git push # trailing note', pushOpts()))]]).filter(([, v]) => v !== 'deny').map(([c]) => c);
+  assert.deepEqual(bad, []);
 });

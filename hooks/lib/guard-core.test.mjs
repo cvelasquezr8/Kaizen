@@ -1,5 +1,6 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -449,6 +450,8 @@ test('an allowlist entry allows a matching subject, is logged, and never matches
   const [line] = logLines(home);
   assert.equal(line.verdict, 'allow');
   assert.equal(line.allowlist, 'owner reviewed docs');
+  assert.equal(line.allowEntry, `0:${crypto.createHash('sha256').update('^docs/').digest('hex').slice(0, 12)}`);
+  assert.ok(!JSON.stringify(line).includes('docs/'), 'the match text is never logged');
 
   const other = newHome();
   enforce(other, { allow: [{ guard: 'fixture-guard', rule: 'allowable', match: '^src/', reason: 'elsewhere' }] });
@@ -531,13 +534,22 @@ test('the judge deny beats the ceiling, the allowlist and the hatch', () => {
   assert.equal(decision(run(home, call('# kaizen-allow judge-rule: please\nJUDGE'))).permissionDecision, 'deny');
 });
 
-test('the retry cap and the ceiling beat the allowlist and the hatch', () => {
+test('the retry cap and the ceiling beat the hatch, never an allowlist entry', () => {
   const home = newHomeEnforced();
   writeJson(statePath(home), { denies: 3, hits: { 'fixture-guard|main|bad-thing': 2 } });
   assert.match(decision(run(home, call('# kaizen-allow bad-thing: please\nBAD'))).permissionDecisionReason, /stop and ask the orchestrator/);
   const full = newHomeEnforced();
   writeJson(statePath(full), { denies: 20, hits: {} });
   assert.equal(decision(run(full, call('# kaizen-allow bad-thing: please\nBAD'))).permissionDecision, 'ask');
+});
+
+test('an allowlist match is allowed at the cap and at the ceiling and counts toward neither', () => {
+  const allow = [{ guard: 'fixture-guard', rule: 'allowable', match: '^docs/', reason: 'owner reviewed docs' }];
+  const home = perRuleHome('enforce', undefined, { allow });
+  writeJson(statePath(home), { denies: 20, hits: { 'fixture-guard|main|allowable': 9 } });
+  for (let i = 0; i < 5; i++) silent(run(home, call('ALLOWME')));
+  assert.deepEqual(logLines(home).map((l) => l.verdict), Array(5).fill('allow'));
+  assert.deepEqual(JSON.parse(fs.readFileSync(statePath(home), 'utf8')), { denies: 20, hits: { 'fixture-guard|main|allowable': 9 } });
 });
 
 test('a counter state that cannot be read or is not valid exits 1; a missing one is the first use', () => {
@@ -728,7 +740,7 @@ test('per-rule mode: after 20 log-mode would-denies in a session a per-rule enfo
   assert.match(d.permissionDecisionReason, /20 denies/);
 });
 
-test('per-rule mode: at the retry cap and at the ceiling a hatch or an allowlist entry does not get a per-rule enforce finding through', () => {
+test('per-rule mode: at the retry cap and at the ceiling a hatch does not get a per-rule enforce finding through, an allowlist entry does', () => {
   const allow = [{ guard: 'fixture-guard', rule: 'allowable', match: '^docs/', reason: 'owner reviewed docs' }];
   const capped = { denies: 3, hits: { 'fixture-guard|main|bad-thing': 2, 'fixture-guard|main|allowable': 2 } };
   const full = { denies: 20, hits: {} };
@@ -739,8 +751,8 @@ test('per-rule mode: at the retry cap and at the ceiling a hatch or an allowlist
     assert.equal(logLines(hatched).at(-1).verdict, verdict);
     const listed = perRuleHome('log', { allowable: 'enforce' }, { allow });
     writeJson(statePath(listed), state);
-    assert.equal(decision(run(listed, call('ALLOWME'))).permissionDecision, verdict);
-    assert.equal(logLines(listed).at(-1).verdict, verdict);
+    silent(run(listed, call('ALLOWME')));
+    assert.equal(logLines(listed).at(-1).verdict, 'allow');
   }
 });
 
