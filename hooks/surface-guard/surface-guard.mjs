@@ -102,6 +102,15 @@ function isLink(d) {
   }
 }
 
+// The folder names between the base folder and the file (none when the file is not under the base or the base cannot be resolved).
+function foldersBelow(base, file) {
+  try {
+    if (typeof base !== 'string' || !path.isAbsolute(base)) return [];
+    const rel = path.relative(realPath(path.resolve(gitBash(base))), file);
+    return !rel || path.isAbsolute(rel) || /^\.\.(?:[\\/]|$)/.test(rel) ? [] : rel.split(/[\\/]/).slice(0, -1);
+  } catch { return []; }
+}
+
 const isDir = (p) => { try { return fs.statSync(p).isDirectory(); } catch { return false; } };
 
 // One judgement per process, shared by both rules: { info: reason } | { deny: resolved path } | {} (inside).
@@ -131,11 +140,16 @@ function decide(input) {
       const e = sameDir(entry);
       return target === e || ((/[\\/]$/.test(v) || isDir(entry)) && target.startsWith(e.endsWith(path.sep) ? e : e + path.sep));
     });
-    return inside ? {} : { deny: real };
+    return inside ? {} : { deny: real, below: foldersBelow(roots[0] ?? input.cwd, real) };
   } catch (e) {
     return e instanceof Unresolved ? { deny: e.message } : { info: 'could not check' };
   }
 }
+
+// A test file by name (*.test.<ext>, *.spec.<ext>, *_test.<ext>, test_*.py), or by a folder named test, tests or __tests__ below the base folder.
+const TEST_NAME = /\.(?:test|spec)\.[^.]+$|_test\.[^.]+$|^test_.*\.py$/i;
+const TEST_DIR = /^(?:tests?|__tests__)$/i;
+const isTestFile = (p, below = []) => TEST_NAME.test(p.split(/[\\/]/).pop()) || below.some((d) => TEST_DIR.test(d));
 
 // Only a worker's editor call is judged, and no file is read before this holds.
 const inScope = (input) => input.agent_type === 'worker' && typeof input.agent_id === 'string' && input.agent_id !== '' && EDITORS.has(input.tool_name);
@@ -147,10 +161,12 @@ runGuard({
     check: ({ input }) => {
       if (!inScope(input)) return null;
       const j = judge(input);
-      return j.deny === undefined ? null : {
+      if (j.deny === undefined) return null;
+      const test = isTestFile(j.deny, j.below);
+      return {
         verdict: 'deny',
-        reason: 'This edit is outside the Surface lines of your brief.',
-        recover: 'stop and report the candidate path to the orchestrator (agents/worker.md, Before writing).',
+        reason: test ? 'This edit changes a test file outside the Surface lines of your brief; never edit, skip or loosen a test to make it pass.' : 'This edit is outside the Surface lines of your brief.',
+        recover: test ? 'stop and send the exact question to the orchestrator (agents/worker.md, While working).' : 'stop and report the candidate path to the orchestrator (agents/worker.md, Before writing).',
         subject: j.deny,
       };
     },

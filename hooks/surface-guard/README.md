@@ -33,6 +33,8 @@ Order: not a worker -> nothing; brief not found -> info; no `Surface:` line -> i
 | `outside-surface` | deny | `This edit is outside the Surface lines of your brief.` and `Recover:` stop and report the candidate path to the orchestrator |
 | `no-surface` | info (logged only) | `brief not found`, `no Surface line in the brief`, `ambiguous Surface root` or `could not check` |
 
+When the edited path is a test file (a name `*.test.<ext>`, `*.spec.<ext>`, `*_test.<ext>` or `test_*.py`, or a folder `test`, `tests` or `__tests__` below the `Surface root` (else the `cwd`), so a folder above it never counts; case-folded), the same `outside-surface` rule uses the fixed reason `This edit changes a test file outside the Surface lines of your brief; never edit, skip or loosen a test to make it pass.` and `Recover:` `stop and send the exact question to the orchestrator (agents/worker.md, While working).` The rule name is unchanged, so existing configs and allowlists keep covering test files.
+
 The rule catches its own errors: an unreadable transcript, a missing `file_path` or a relative path with a non-string `cwd` is an info line, never a deny.
 
 ## Mode

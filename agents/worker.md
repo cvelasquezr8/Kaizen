@@ -17,6 +17,7 @@ You are the worker for one bounded task. The orchestrator owns scope, design and
 
 ## While working
 - Test first (the `tdd` skill): observe RED for the right reason, then GREEN with the minimum change, then refactor only while green.
+- Never edit, delete, skip or loosen an existing or hidden test, assertion or validator to make it pass; when a test looks wrong, stop and send the exact question to the orchestrator.
 - Reuse the existing helpers the brief names; keep their invariants.
 - Change only what the task needs: no reformatting, no unrequested options or abstractions. Keep each file's line endings.
 - One test suite at a time. Scratch state only in a fresh `mktemp -d` outside the repo; never delete outside scratch, name it in the report.

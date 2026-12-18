@@ -559,3 +559,103 @@ test('S6 the shared session ceiling: 20 outside edits by 20 workers leave denies
   assert.equal(r.log.at(-1).rule, 'outside-surface');
   assert.equal(r.log.at(-1).verdict, 'would-ask');
 });
+
+// ---- S7 a test file outside the Surface gets the test-specific reason ----
+
+const GENERIC = 'This edit is outside the Surface lines of your brief.';
+const GENERIC_RECOVER = 'stop and report the candidate path to the orchestrator (agents/worker.md, Before writing).';
+const TEST_REASON = 'This edit changes a test file outside the Surface lines of your brief; never edit, skip or loosen a test to make it pass.';
+const TEST_RECOVER = 'stop and send the exact question to the orchestrator (agents/worker.md, While working).';
+
+test('S7 a *.test.mjs file outside the surface is a would-deny line with the test reason', () => {
+  const repo = folder('repo');
+  const line = wouldDeny(call({ brief: briefWith(repo, 'in.txt'), file: path.join(repo, 'x.test.mjs') }));
+  assert.equal(line.reason, TEST_REASON);
+});
+
+for (const name of ['x.spec.ts', 'x_test.go', 'test_x.py', 'x.judge.test.mjs']) {
+  test(`S7 ${name} outside the surface gets the test reason`, () => {
+    const repo = folder('repo');
+    assert.equal(wouldDeny(call({ brief: briefWith(repo, 'in.txt'), file: path.join(repo, name) })).reason, TEST_REASON);
+  });
+}
+
+for (const dir of ['tests', 'test', '__tests__']) {
+  test(`S7 a file under a ${dir} folder outside the surface gets the test reason`, () => {
+    const repo = folder('repo');
+    assert.equal(wouldDeny(call({ brief: briefWith(repo, 'in.txt'), file: path.join(repo, dir, 'helper.js') })).reason, TEST_REASON);
+  });
+}
+
+test('S7 enforce mode: a test file outside the surface is denied with the test reason and recover', () => {
+  const repo = folder('repo');
+  const r = call({ guards: ENFORCE, brief: briefWith(repo, 'in.txt'), file: path.join(repo, 'x.test.mjs') });
+  ok(r);
+  assert.equal(r.decision?.permissionDecision, 'deny');
+  assert.ok(r.decision.permissionDecisionReason.includes(TEST_REASON), r.decision.permissionDecisionReason);
+  assert.ok(r.decision.permissionDecisionReason.includes(`Recover: ${TEST_RECOVER}`), r.decision.permissionDecisionReason);
+  assert.deepEqual(r.log.map((l) => [l.guard, l.rule, l.verdict]), [['surface-guard', 'outside-surface', 'deny']]);
+});
+
+test('S7 an outside non-test file keeps the generic reason and recover', () => {
+  const repo = folder('repo');
+  assert.equal(wouldDeny(call({ brief: briefWith(repo, 'in.txt'), file: path.join(repo, 'out.mjs') })).reason, GENERIC);
+  const r = call({ guards: ENFORCE, brief: briefWith(repo, 'in.txt'), file: path.join(repo, 'out.mjs') });
+  assert.ok(r.decision.permissionDecisionReason.includes(GENERIC), r.decision.permissionDecisionReason);
+  assert.ok(r.decision.permissionDecisionReason.includes(`Recover: ${GENERIC_RECOVER}`), r.decision.permissionDecisionReason);
+});
+
+test('S7 a test file inside the surface gets no finding', () => {
+  const repo = folder('repo');
+  silent(call({ brief: briefWith(repo, 'x.test.mjs', 'tests/'), file: path.join(repo, 'x.test.mjs') }));
+  silent(call({ brief: briefWith(repo, 'x.test.mjs', 'tests/'), file: path.join(repo, 'tests', 'helper.js') }));
+});
+
+for (const rel of ['contest.mjs', 'latest/x.mjs', 'attest.test.mjs.bak', 'test.mjs', 'testing/x.mjs']) {
+  test(`S7 ${rel} is not a test file: generic reason`, () => {
+    const repo = folder('repo');
+    assert.equal(wouldDeny(call({ brief: briefWith(repo, 'in.txt'), file: path.join(repo, ...rel.split('/')) })).reason, GENERIC);
+  });
+}
+
+test('S7 the test reason is fixed text: no path or file name', () => {
+  const repo = folder('repo');
+  const line = wouldDeny(call({ brief: briefWith(repo, 'in.txt'), file: path.join(repo, 'sub', 'secret-name-xyz.test.mjs') }));
+  assert.equal(line.reason, TEST_REASON);
+});
+
+test('S7 an allowlist entry on outside-surface still covers a test file', () => {
+  const repo = folder('repo');
+  const guards = { ...ENFORCE, allow: [{ guard: 'surface-guard', rule: 'outside-surface', match: 'x\\.test\\.mjs', reason: 'test' }] };
+  oneLine(call({ guards, brief: briefWith(repo, 'in.txt'), file: path.join(repo, 'x.test.mjs') }), 'outside-surface', 'allow');
+});
+
+// The folder rule counts only the folders below the base (the Surface root, else the cwd): an ancestor above it never matters.
+const underTests = () => { const repo = path.join(folder('anc'), 'tests', 'repo'); fs.mkdirSync(repo, { recursive: true }); return repo; };
+
+test('S7 a repo under an ancestor folder named tests: an outside non-test edit keeps the generic reason', () => {
+  const repo = underTests();
+  assert.equal(wouldDeny(call({ brief: briefWith(repo, 'in.txt'), file: path.join(repo, 'out.mjs') })).reason, GENERIC);
+});
+
+test('S7 a repo under an ancestor folder named tests: a tests folder below the root still gets the test reason', () => {
+  const repo = underTests();
+  assert.equal(wouldDeny(call({ brief: briefWith(repo, 'in.txt'), file: path.join(repo, 'tests', 'helper.js') })).reason, TEST_REASON);
+});
+
+test('S7 a test file by name outside the base entirely still gets the test reason', () => {
+  const repo = folder('repo');
+  assert.equal(wouldDeny(call({ brief: briefWith(repo, 'in.txt'), file: path.join(folder('elsewhere'), 'x.test.mjs') })).reason, TEST_REASON);
+});
+
+test('S7 a file in a tests folder outside the base gets the generic reason', () => {
+  const repo = folder('repo');
+  assert.equal(wouldDeny(call({ brief: briefWith(repo, 'in.txt'), file: path.join(folder('elsewhere'), 'tests', 'helper.js') })).reason, GENERIC);
+});
+
+test('S7 with no Surface root the cwd is the base for the folder rule', () => {
+  const repo = underTests();
+  const brief = B('Surface: in.txt');
+  assert.equal(wouldDeny(call({ brief, cwd: repo, file: path.join(repo, 'tests', 'helper.js') })).reason, TEST_REASON);
+  assert.equal(wouldDeny(call({ brief, cwd: repo, file: path.join(repo, 'out.mjs') })).reason, GENERIC);
+});
