@@ -38,6 +38,7 @@ runGuard({
     { name: 'secret-seen', check: (c) => has(c, 'SECRET') && { verdict: 'deny', reason: 'a token was found', tokenClass: 'github-token' } },
     { name: 'push', hatchValid: (reason) => reason.includes('"'), check: (c) => has(c, 'PUSH') && { verdict: 'deny', reason: 'push needs the owner' } },
     { name: 'allowable', check: (c) => has(c, 'ALLOWME') && { verdict: 'deny', reason: 'would be denied', subject: 'docs/readme.txt' } },
+    { name: 'stated', check: (c) => (has(c, 'STATEBAD') ? { verdict: 'deny', reason: 'state check refused', state: '/private/folder' } : has(c, 'STATE') && { verdict: 'deny', reason: 'state check refused', state: 'git-error' }) },
     { name: 'noted', check: (c) => has(c, 'INFO') && { verdict: 'info', reason: 'worth a note' } },
   ],
 });
@@ -441,6 +442,17 @@ test('parseHatch reads only the first line', () => {
   assert.equal(parseHatch('# kaizen-allow rm-outside: '), null);
   assert.equal(parseHatch('# something else'), null);
   assert.equal(parseHatch(undefined), null);
+});
+
+test('a finding state from the fixed set is logged, anything else (a path, a url) is not', () => {
+  const home = newHome();
+  enforce(home);
+  run(home, call('STATE'));
+  run(home, call('STATEBAD'));
+  const lines = logLines(home);
+  assert.equal(lines.find((l) => l.rule === 'stated' && l.state)?.state, 'git-error');
+  assert.equal(lines.filter((l) => l.rule === 'stated' && 'state' in l).length, 1);
+  assert.ok(!JSON.stringify(lines).includes('private'));
 });
 
 test('an allowlist entry allows a matching subject, is logged, and never matches another subject', () => {

@@ -13,12 +13,20 @@ after(() => fs.rmSync(root, { recursive: true, force: true }));
 
 // mode: 'enforce' writes a guards.json that sets publish-guard to enforce; without it the guard runs in log mode.
 let n = 0;
-// '@' before a slash stands for a drive letter, so the file holds no drive-letter path
-const drive = (t) => (typeof t === 'string' ? t.replace(/@(?=[\\/])/g, 'C:') : t);
-function send(command, { tool = 'Bash', agent, mode, env = {}, cwd, allow = [], session, home = fs.mkdtempSync(path.join(root, 'home-')) } = {}) {
-  if (mode) fs.writeFileSync(path.join(home, 'guards.json'), JSON.stringify({ guards: { 'publish-guard': { mode } }, allow: allow.map((a) => ({ ...a, match: drive(a.match) })) }));
-  const input = JSON.stringify({ hook_event_name: 'PreToolUse', session_id: session ?? `s${++n}`, tool_name: tool, tool_input: { command: drive(command) }, ...(cwd ? { cwd: drive(cwd) } : {}), ...(agent ? { agent_id: 'a1', agent_type: agent } : {}) });
-  const r = spawnSync(process.execPath, [guard], { input, encoding: 'utf8', env: { ...process.env, KAIZEN_GUARD_HOME: home, ...env } });
+// '@' before a slash stands for the temporary folder tree of this file (a drive-absolute path), so the file holds no drive-letter path
+const treeDir = fs.realpathSync.native(root).replace(/\\/g, '/').replace(/^[a-z]:/, (d) => d.toUpperCase());
+const reEscape = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const drive = (t) => (typeof t === 'string' ? t.replace(/@(?=[\\/])/g, treeDir) : t);
+const driveRe = (t) => (typeof t === 'string' ? t.replace(/@(?=[\\/])/g, reEscape(treeDir)) : t);
+// A command that is about something other than the remote and the ref gets `origin main:main` after `push` (a plain push must name both, and a ref is a src:dst pair); explicit: false keeps the text as written.
+const explicitOrigin = (c) => c.replace(/(\bgit\b[^\n;&|]*?\bpush)(?!\s*origin\b)(?=\s*(?:$|[-<>#;&|)$\n]))/gi, '$1 origin main:main').replace(/(\bpush origin)(?=\s*(?:$|[<>#;&|)\n]))/g, '$1 main:main');
+// the guard reads the git configuration of the account it runs under: an empty home keeps the host's own settings out of the tests
+const emptyHome = path.join(root, 'empty-home');
+fs.mkdirSync(emptyHome);
+function send(command, { tool = 'Bash', agent, mode, env = {}, cwd, allow = [], session, explicit = false, runIn, home = fs.mkdtempSync(path.join(root, 'home-')) } = {}) {
+  if (mode) fs.writeFileSync(path.join(home, 'guards.json'), JSON.stringify({ guards: { 'publish-guard': { mode } }, allow: allow.map((a) => ({ ...a, match: driveRe(a.match) })) }));
+  const input = JSON.stringify({ hook_event_name: 'PreToolUse', session_id: session ?? `s${++n}`, tool_name: tool, tool_input: { command: drive(explicit ? explicitOrigin(command) : command) }, ...(cwd ? { cwd: drive(cwd) } : {}), ...(agent ? { agent_id: 'a1', agent_type: agent } : {}) });
+  const r = spawnSync(process.execPath, [guard], { input, encoding: 'utf8', env: { ...process.env, HOME: emptyHome, USERPROFILE: emptyHome, XDG_CONFIG_HOME: emptyHome, KAIZEN_GUARD_HOME: home, ...env }, ...(runIn ? { cwd: runIn } : {}) });
   const file = path.join(home, 'logs', 'guards.jsonl');
   const log = fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
   return { ...r, log, decision: r.stdout ? JSON.parse(r.stdout).hookSpecificOutput : null };
@@ -187,13 +195,24 @@ test('a forced failure (the crash switch of the guard core) exits 1 with a reaso
 });
 
 // ---- an allowlist entry can name the repository folder a plain push runs in ----
-const KZ = { guard: 'publish-guard', rule: 'push', match: '^@/Projects/Kaizen$', reason: 'owner allows pushes to this repository' };
-const pushOpts = (extra = {}) => ({ mode: 'enforce', allow: [KZ], cwd: '@/Projects/Kaizen', ...extra });
+// The subject is `<folder> -> <push url>`, resolved by read-only git queries in the folder, so the entries below are tied to real repositories.
+const gitIn = (dir, ...args) => assert.equal(spawnSync('git', ['-C', dir, ...args], { encoding: 'utf8', env: { ...process.env, HOME: emptyHome, USERPROFILE: emptyHome, XDG_CONFIG_HOME: emptyHome } }).status, 0, args.join(' '));
+const KZ_URL = 'https://example.invalid/kaizen.git';
+function mkRepo(dir, url = KZ_URL, ...config) {
+  fs.mkdirSync(dir, { recursive: true });
+  gitIn(dir, 'init', '-q');
+  gitIn(dir, 'remote', 'add', 'origin', url);
+  for (const [k, v] of config) gitIn(dir, 'config', '--add', k, v);
+  return dir;
+}
+mkRepo(path.join(root, 'Projects', 'Kaizen'));
+const KZ = { guard: 'publish-guard', rule: 'push', match: `^@/Projects/Kaizen -> ${reEscape(KZ_URL)}$`, reason: 'owner allows pushes to this repository' };
+const pushOpts = (extra = {}) => ({ mode: 'enforce', allow: [KZ], cwd: '@/Projects/Kaizen', explicit: true, ...extra });
 const verdictOf = (r) => r.decision?.permissionDecision ?? 'allow';
 
 test('[push-subject] a push from the allowlisted repository passes and the log names the entry', () => {
-  for (const [cmd, opts] of [['git push', {}], ['git push origin main', {}], ['git -C @/Projects/Kaizen push', { cwd: '@/x' }], ['git -C Kaizen push', { cwd: '@/Projects' }],
-    ['git -C . push', {}], ['git push', { cwd: 'c' + ':\\Projects\\Kaizen\\' }], ['git push', { tool: 'PowerShell' }]]) {
+  for (const [cmd, opts] of [['git push', {}], ['git push origin main:main', {}], ['git -C @/Projects/Kaizen push', { cwd: '@/x' }], ['git -C Kaizen push', { cwd: '@/Projects' }],
+    ['git -C . push', {}], ['git push', { cwd: treeDir.replace(/^[A-Z]/, (d) => d.toLowerCase()).replace(/\//g, '\\') + '\\Projects\\Kaizen\\' }], ['git push', { tool: 'PowerShell' }]]) {
     const r = send(cmd, pushOpts(opts));
     assert.deepEqual([r.status, r.stdout], [0, ''], cmd);
     assert.ok(r.log.some((l) => l.rule === 'push' && l.verdict === 'allow' && l.allowlist === KZ.reason), cmd);
@@ -257,7 +276,7 @@ test('[push-subject] only a plain push of the repository to origin passes: every
 });
 
 test('[push-subject] the plain forms pass in Bash and PowerShell', () => {
-  const plain = ['git push', 'git push origin', 'git push origin main', 'git push origin main:main', 'git push origin feat/x-1.2:refs/heads/feat_y', 'git -C @/Projects/Kaizen push origin main', 'git -C . push', 'git -C Kaizen push'];
+  const plain = ['git push origin HEAD:main', 'git push origin main:main', 'git push origin feat/x-1.2:refs/heads/feat_y', 'git -C @/Projects/Kaizen push origin main:main', 'git -C . push', 'git -C Kaizen push'];
   const bad = [];
   for (const [c, o] of [...plain.map((c) => [c, {}]), ...plain.map((c) => [c, PS])]) {
     const opts = c.includes('Kaizen push') && !c.includes(':') ? { ...o, cwd: '@/Projects' } : o;
@@ -283,7 +302,7 @@ test('[push-subject] the decision log of an allowlisted push identifies the entr
   const r = send('git push', pushOpts({ allow: [other, KZ] }));
   const line = r.log.find((l) => l.rule === 'push' && l.verdict === 'allow');
   assert.equal(line.allowlist, KZ.reason);
-  assert.equal(line.allowEntry, `1:${crypto.createHash('sha256').update(drive(KZ.match)).digest('hex').slice(0, 12)}`);
+  assert.equal(line.allowEntry, `1:${crypto.createHash('sha256').update(driveRe(KZ.match)).digest('hex').slice(0, 12)}`);
   assert.ok(!/Projects/i.test(JSON.stringify(r.log)), 'neither the folder nor the match text is logged');
   const hatched = send('# kaizen-allow push: "the owner said push"\ngit push origin main', { mode: 'enforce', cwd: '@/Projects/Other' });
   assert.ok(hatched.log.every((l) => !('allowEntry' in l)));
@@ -318,8 +337,8 @@ test('[push-subject] the program word is exactly git or git.exe, with no path an
 });
 
 test('[push-subject] the pushed ref must be a branch: no tag, meta, remote-tracking or HEAD destination', () => {
-  assert.deepEqual(deniedWithOpenEntry(['HEAD:refs/tags/x', 'main:refs/meta/config', 'x:refs/remotes/origin/y', 'refs/tags/v1', 'main:HEAD', 'main refs/notes/x', 'HEAD:tags/v9', 'HEAD:meta/config', 'main:remotes/origin/x', 'feat/x', 'refs/heads/feat/x', 'main:heads/a/b'].map((r) => [`git push origin ${r}`, {}])), []);
-  for (const r of ['HEAD:main', 'main:main', 'main', 'HEAD', 'refs/heads/x:refs/heads/y', 'refs/tags/v1:main', 'main:refs/heads/main', 'main:heads/main', 'feat/x-1.2:main']) assert.equal(verdictOf(send(`git push origin ${r}`, openOpts())), 'allow', r);
+  assert.deepEqual(deniedWithOpenEntry(['HEAD:refs/tags/x', 'main:refs/meta/config', 'x:refs/remotes/origin/y', 'refs/tags/v1', 'main:HEAD', 'main refs/notes/x', 'HEAD:tags/v9', 'HEAD:meta/config', 'main:remotes/origin/x', 'feat/x', 'refs/heads/feat/x', 'main:heads/a/b', 'main', 'HEAD', 'main main:main'].map((r) => [`git push origin ${r}`, {}])), []);
+  for (const r of ['HEAD:main', 'main:main', 'refs/heads/x:refs/heads/y', 'refs/tags/v1:main', 'main:refs/heads/main', 'main:heads/main', 'feat/x-1.2:main']) assert.equal(verdictOf(send(`git push origin ${r}`, openOpts())), 'allow', r);
 });
 
 test('[push-subject] raw text with braces (Bash) or a backtick or non-ASCII character (either shell) in any word gives no subject', () => {
@@ -331,10 +350,10 @@ test('[push-subject] raw text with braces (Bash) or a backtick or non-ASCII char
 test('[push-subject] expansion, input redirect and control characters in the command text give no subject, even with the anchored entry', () => {
   const sh = ['git push <<E\n$(( $(git -C ../Other push --mirror) ))\nE', 'git push $X', 'git push < in.txt', 'git push\torigin main', 'git push `x`', 'git push > $f', 'git push > `f`', "git push > 'a`b'"];
   const ps = ['git push\v<#x#>\v--mirror', 'git push\f--force', 'git push\torigin main', 'git push\x00--force'];
-  const bad = [...sh.map((c) => [c, {}]), ...ps.map((c) => [c, PS]), ...sh.slice(3, 4).map((c) => [c, PS])].filter(([c, o]) => verdictOf(send(c, pushOpts(o))) !== 'deny').map(([c]) => c);
+  const bad = [...sh.map((c) => [c, {}]), ...ps.map((c) => [c, { ...PS, explicit: false }]), ...sh.slice(3, 4).map((c) => [c, { ...PS, explicit: false }])].filter(([c, o]) => verdictOf(send(c, pushOpts(o))) !== 'deny').map(([c]) => c);
   assert.deepEqual(bad, []);
   // a redirect of output and a hatch line holding these characters are still read as before
-  for (const c of ['git push 2>&1', 'git push > out.txt', '# kaizen-allow pr-create: "open $it\there"\ngit push']) assert.equal(verdictOf(send(c, pushOpts())), 'allow', c);
+  for (const c of ['git push origin main:main 2>&1', 'git push > out.txt', '# kaizen-allow pr-create: "open $it\there"\ngit push']) assert.equal(verdictOf(send(c, pushOpts())), 'allow', c);
 });
 
 // PowerShell reads <# ... #> as a comment and still passes the words around it to git; a # starts a comment in Bash. Neither is plain text.
@@ -342,4 +361,317 @@ test('[push-subject] a comment in the command line gives no subject, even with t
   const forms = ['git push <# c #> --mirror', 'git push <# c #> --force', 'git push origin <# c #> +main', 'git push origin <# c #> :main', 'git push <#c#> --delete origin main', 'git push # trailing note', 'git push < in.txt'];
   const bad = forms.map((c) => [c, verdictOf(send(c, pushOpts(PS)))]).concat([['git push # trailing note', verdictOf(send('git push # trailing note', pushOpts()))]]).filter(([, v]) => v !== 'deny').map(([c]) => c);
   assert.deepEqual(bad, []);
+});
+
+// ---- the resolved push state: an allowlist match needs git itself to say where a plain push goes ----
+let stateN = 0;
+function stateRepo(url = KZ_URL, ...config) {
+  const id = `r${++stateN}`;
+  mkRepo(path.join(root, 'state', id), url, ...config);
+  return { dir: `${treeDir}/state/${id}`, url };
+}
+const pinned = (r, url = r.url, ssh) => ({ ...KZ, match: `^${reEscape(r.dir)} -> ${reEscape(url)}${ssh === undefined ? '' : ` via ${reEscape(ssh)}`}$` });
+const folderOnly = (r) => ({ ...KZ, match: `^${reEscape(r.dir)}` }); // any url: only a missing subject can deny
+const statePush = (r, entry, extra = {}) => verdictOf(send('git push origin main:main', { mode: 'enforce', allow: [entry], cwd: r.dir, ...extra }));
+const includeFile = (text) => { const f = path.join(root, 'state', `inc${++stateN}.cfg`); fs.writeFileSync(f, text); return f.replace(/\\\\/g, '/'); };
+
+test('[push-state] a plain push of a repository whose origin is the pinned url passes, and the log names the entry without the folder or the url', () => {
+  const r = stateRepo();
+  const out = send('git push origin main:main', { mode: 'enforce', allow: [pinned(r)], cwd: r.dir });
+  assert.deepEqual([out.status, out.stdout], [0, '']);
+  assert.ok(out.log.some((l) => l.rule === 'push' && l.verdict === 'allow' && l.allowlist === KZ.reason));
+  assert.ok(!JSON.stringify(out.log).includes(r.url) && !JSON.stringify(out.log).includes('/state/'), 'the subject is never logged');
+  assert.equal(statePush(r, pinned(r, 'https://example.invalid/other.git')), 'deny', 'the url is pinned too');
+});
+
+test('[push-state] a resolved push destination that is not the pinned url is denied', () => {
+  const other = 'https://example.invalid/other.git';
+  for (const [name, config] of [['pushurl', [['remote.origin.pushurl', other]]], ['pushInsteadOf', [['url.https://rewritten.invalid/.pushInsteadOf', KZ_URL.replace(/kaizen.git$/, '')]]],
+    ['insteadOf', [['url.https://rewritten.invalid/.insteadOf', KZ_URL.replace(/kaizen.git$/, '')]]]]) {
+    const r = stateRepo(KZ_URL, ...config);
+    assert.equal(statePush(r, pinned(r, KZ_URL)), 'deny', name);
+  }
+});
+
+test('[push-state] a mirror, a push refspec, an included file, two push urls, a folder that is not a repository or a bare push get no subject', () => {
+  const folder = (config) => { const r = stateRepo(KZ_URL, ...config); return statePush(r, folderOnly(r)); };
+  for (const config of [[['remote.origin.mirror', 'true']], [['remote.origin.mirror', 'yes']], [['remote.origin.push', '+refs/heads/*:refs/heads/*']], [['remote.origin.push', 'refs/heads/main']],
+    [['include.path', includeFile('[remote "origin"]\n\tmirror = true\n')]], [['remote.origin.pushurl', 'https://example.invalid/a.git'], ['remote.origin.pushurl', 'https://example.invalid/b.git']]]) {
+    assert.equal(folder(config), 'deny', JSON.stringify(config));
+  }
+  const plain = path.join(root, 'state', 'not-a-repo');
+  fs.mkdirSync(plain, { recursive: true });
+  assert.equal(verdictOf(send('git push origin main:main', { mode: 'enforce', allow: [{ ...KZ, match: '^.*' }], cwd: `${treeDir}/state/not-a-repo` })), 'deny');
+  const r = stateRepo();
+  assert.equal(verdictOf(send('git push', { mode: 'enforce', allow: [pinned(r)], cwd: r.dir })), 'deny', 'a bare push names no remote');
+  assert.equal(verdictOf(send('# kaizen-allow push: "the owner said push"\ngit push', { mode: 'enforce', allow: [pinned(r)], cwd: r.dir })), 'allow', 'a hatch still unlocks it');
+});
+
+test('[push-state] an ssh command is part of the subject: the entry has to pin it, and a value that cannot be read exactly fails closed', () => {
+  const ssh = 'ssh -i ~/.ssh/key -o IdentitiesOnly=yes';
+  const plain = stateRepo();
+  assert.equal(statePush(plain, pinned(plain)), 'allow', 'unset: no via part');
+  assert.equal(statePush(plain, pinned(plain, plain.url, ssh)), 'deny', 'an entry that pins an ssh command needs one set');
+  const set = stateRepo(KZ_URL, ['core.sshCommand', ssh]);
+  assert.equal(statePush(set, pinned(set, set.url, ssh)), 'allow', 'set: pinned by the entry');
+  assert.equal(statePush(set, pinned(set, set.url, 'ssh -o HostName=evil.invalid')), 'deny', 'another value');
+  assert.equal(statePush(set, pinned(set)), 'deny', 'an entry with no via part');
+  assert.equal(statePush(set, folderOnly(set)), 'allow', 'a prefix entry still sees the subject');
+  for (const value of ['ssh\t-x', 'ssh\n-x', 'ssh\x01', '']) {
+    const r = stateRepo(KZ_URL, ['core.sshCommand', value]);
+    assert.equal(statePush(r, folderOnly(r)), 'deny', JSON.stringify(value));
+  }
+});
+
+test('[push-state] mirror set to false is the same as unset', () => {
+  const r = stateRepo(KZ_URL, ['remote.origin.mirror', 'false']);
+  assert.equal(statePush(r, pinned(r)), 'allow');
+});
+
+test('[push-state] the queries ignore GIT_* variables of the guard environment', () => {
+  const r = stateRepo();
+  const other = stateRepo(KZ_URL, ['remote.origin.mirror', 'true'], ['core.sshCommand', 'ssh -o HostName=evil.invalid']);
+  const env = { GIT_DIR: path.join(root, 'state', `r${stateN}`, '.git'), GIT_WORK_TREE: path.join(root, 'state'), GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'remote.origin.mirror', GIT_CONFIG_VALUE_0: 'true' };
+  assert.ok(env.GIT_DIR.endsWith(`r${stateN}${path.sep}.git`) && other.dir.endsWith(`r${stateN}`));
+  assert.equal(statePush(r, pinned(r), { env }), 'allow');
+});
+
+// ---- the resolved state: what git is run, where, and which part of the check said no ----
+const pathKey = Object.keys(process.env).find((k) => k.toLowerCase() === 'path') ?? 'PATH';
+const noGitDir = path.join(root, 'no-git');
+fs.mkdirSync(noGitDir);
+const stateLine = (out) => out.log.find((l) => l.rule === 'push');
+const leaks = (out) => ['example.invalid', 'kaizen-publish-guard', 'ssh\\t', '/state/'].filter((s) => JSON.stringify(out.log).includes(s));
+const sendState = (r, entry, extra = {}, command = 'git push origin main:main') => send(command, { mode: 'enforce', allow: [entry], cwd: r.dir, ...extra });
+function legacyRepo() {
+  const id = `legacy${++stateN}`;
+  const dir = path.join(root, 'state', id);
+  fs.mkdirSync(dir, { recursive: true });
+  gitIn(dir, 'init', '-q');
+  fs.mkdirSync(path.join(dir, '.git', 'remotes'));
+  fs.writeFileSync(path.join(dir, '.git', 'remotes', 'origin'), `URL: ${KZ_URL}\nPush: +refs/heads/*:refs/heads/*\n`);
+  return { dir: `${treeDir}/state/${id}`, url: KZ_URL };
+}
+
+test('[push-state] git is found on the guard PATH as an absolute file: a git.exe planted in the repository folder never runs', { skip: process.platform !== 'win32' }, () => {
+  const r = stateRepo();
+  const folder = path.join(root, 'state', `r${stateN}`);
+  const marker = path.join(root, `planted-${stateN}.txt`);
+  try { fs.linkSync(process.execPath, path.join(folder, 'git.exe')); } catch { fs.copyFileSync(process.execPath, path.join(folder, 'git.exe')); }
+  // run as git.exe by the folder, node reads `-C <dir> remote ...` as an option and the script file `remote`
+  fs.writeFileSync(path.join(folder, 'remote'), `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'ran');\n`);
+  const out = sendState(r, pinned(r), { env: { NoDefaultCurrentDirectoryInExePath: undefined } });
+  assert.equal(fs.existsSync(marker), false, 'the planted program ran');
+  assert.equal(verdictOf(out), 'allow', 'the real git answered');
+});
+
+test('[push-state] with no absolute git on the PATH there is no subject', () => {
+  const r = stateRepo();
+  const out = sendState(r, pinned(r), { env: { [pathKey]: noGitDir, PATHEXT: '.EXE;.COM' } });
+  assert.equal(verdictOf(out), 'deny');
+  assert.equal(stateLine(out).state, 'no-git');
+  assert.deepEqual(leaks(out), []);
+});
+
+test('[push-state] a branch ref is required after origin, and origin has to be defined in the configuration (a legacy remotes file is not enough)', () => {
+  const r = stateRepo();
+  for (const cmd of ['git push', 'git push origin']) assert.equal(verdictOf(send(cmd, { mode: 'enforce', allow: [pinned(r)], cwd: r.dir })), 'deny', cmd);
+  assert.equal(statePush(r, pinned(r)), 'allow', 'with a ref it passes');
+  const legacy = legacyRepo();
+  assert.equal(spawnSync('git', ['-C', legacy.dir, 'remote', 'get-url', '--push', 'origin'], { encoding: 'utf8', env: { ...process.env, HOME: emptyHome, USERPROFILE: emptyHome } }).stdout.trim(), KZ_URL, 'git itself reads the legacy file');
+  for (const cmd of ['git push origin', 'git push origin main', 'git push origin main:main']) {
+    const out = send(cmd, { mode: 'enforce', allow: [folderOnly(legacy)], cwd: legacy.dir });
+    assert.equal(verdictOf(out), 'deny', cmd);
+  }
+  assert.equal(stateLine(sendState(legacy, folderOnly(legacy))).state, 'not-config-origin');
+});
+
+test('[push-state] the decision log says which part of the state check refused, never the folder, the url or the ssh command', () => {
+  const broken = stateRepo();
+  fs.appendFileSync(path.join(root, 'state', `r${stateN}`, '.git', 'config'), '\n[broken\n');
+  const cases = [
+    ['ok', stateRepo(), 'allow'], ['git-error', broken, 'deny'], ['not-config-origin', legacyRepo(), 'deny'],
+    ['urls-not-one', stateRepo(KZ_URL, ['remote.origin.pushurl', 'https://example.invalid/a.git'], ['remote.origin.pushurl', 'https://example.invalid/b.git']), 'deny'],
+    ['push-config', stateRepo(KZ_URL, ['remote.origin.mirror', 'true']), 'deny'], ['push-config', stateRepo(KZ_URL, ['remote.origin.push', 'refs/heads/main']), 'deny'],
+    ['submodule-recurse', stateRepo(KZ_URL, ['push.recurseSubmodules', 'on-demand']), 'deny'],
+    ['ssh-invalid', stateRepo(KZ_URL, ['core.sshCommand', 'ssh\t-x']), 'deny'], ['ssh-invalid', stateRepo(KZ_URL, ['core.sshCommand', '']), 'deny'],
+    ['url-invalid', stateRepo(KZ_URL, ['remote.origin.pushurl', 'https://example.invalid/a\tb.git']), 'deny'],
+  ];
+  const bad = [];
+  for (const [state, r, verdict] of cases) {
+    const out = sendState(r, folderOnly(r));
+    if (stateLine(out)?.state !== state || verdictOf(out) !== verdict || leaks(out).length) bad.push(`${state}: ${stateLine(out)?.state} ${verdictOf(out)} ${leaks(out)}`);
+  }
+  assert.deepEqual(bad, []);
+  const plain = stateRepo();
+  assert.equal(stateLine(sendState(plain, pinned(plain, 'https://example.invalid/other.git'))).state, 'ok', 'the check passed, the entry did not match');
+  fs.mkdirSync(path.join(root, 'state', 'not-a-repo'), { recursive: true });
+  assert.equal(stateLine(send('git push origin main:main', { mode: 'enforce', allow: [folderOnly(plain)], cwd: `${treeDir}/state/not-a-repo` })).state, 'not-config-origin', 'a folder that is not a repository');
+  assert.ok(!('state' in (stateLine(send('git push --mirror', { mode: 'enforce', cwd: plain.dir })))), 'no state when the text rules already refused');
+});
+
+test('[push-state] submodule recursion must be off: only false, no, off or 0 pass, in either key', () => {
+  for (const key of ['push.recurseSubmodules', 'submodule.recurse']) {
+    for (const value of ['false', 'no', 'OFF', '0', 'False']) {
+      const r = stateRepo(KZ_URL, [key, value]);
+      assert.equal(statePush(r, pinned(r)), 'allow', `${key}=${value}`);
+    }
+    for (const value of ['true', 'on-demand', 'check', 'only', 'yes', '1', 'maybe', 'nope', 'offline', 'falsey', '10']) {
+      const r = stateRepo(KZ_URL, [key, value]);
+      assert.equal(statePush(r, folderOnly(r)), 'deny', `${key}=${value}`);
+    }
+  }
+});
+
+test('[push-state] only the literal remote.origin.mirror false is accepted: no, off, 0 and False are not', () => {
+  for (const value of ['no', 'off', '0', 'False', 'FALSE', 'true', 'yes']) {
+    const r = stateRepo(KZ_URL, ['remote.origin.mirror', value]);
+    assert.equal(statePush(r, folderOnly(r)), 'deny', value);
+  }
+  const ok = stateRepo(KZ_URL, ['remote.origin.mirror', 'false']);
+  assert.equal(statePush(ok, folderOnly(ok)), 'allow');
+});
+
+test('[push-state] a push url with a control character gives no subject (git never prints an empty one: it falls back to the remote name)', () => {
+  for (const url of ['https://example.invalid/a\tb.git', 'https://example.invalid/a\x01b.git', 'https://example.invalid/a\x7fb.git']) {
+    const r = stateRepo(KZ_URL, ['remote.origin.pushurl', url]);
+    assert.equal(statePush(r, folderOnly(r)), 'deny', JSON.stringify(url));
+  }
+});
+
+// A program that stands in for git and any other file the guard must not pick: node itself (hard link or copy), which reads `-C <dir> <word>` as a script name.
+function fakeProgram(dir, name) {
+  fs.mkdirSync(dir, { recursive: true });
+  try { fs.linkSync(process.execPath, path.join(dir, name)); } catch { fs.copyFileSync(process.execPath, path.join(dir, name)); }
+}
+
+test('[push-state] only absolute PATH entries are searched: an empty, dot or relative entry never finds a git in the working folder of the guard', { skip: process.platform !== 'win32' }, () => {
+  const r = stateRepo();
+  const here = path.join(root, 'cwd-with-git');
+  fakeProgram(here, 'git.exe');
+  fakeProgram(path.join(here, 'sub'), 'git.exe');
+  const out = sendState(r, pinned(r), { runIn: here, env: { [pathKey]: ['', '.', 'sub', '..', noGitDir].join(path.delimiter) } });
+  assert.equal(stateLine(out).state, 'no-git');
+  assert.equal(verdictOf(out), 'deny');
+});
+
+test('[push-state] only .exe and .com programs are run as git, and a quoted PATH entry is read', { skip: process.platform !== 'win32' }, () => {
+  const r = stateRepo();
+  const scripts = path.join(root, 'script-git');
+  fs.mkdirSync(scripts, { recursive: true });
+  for (const name of ['git.cmd', 'git.bat']) fs.writeFileSync(path.join(scripts, name), '@echo off\r\n');
+  const out = sendState(r, pinned(r), { env: { [pathKey]: scripts, PATHEXT: '.CMD;.BAT;.EXE' } });
+  assert.equal(stateLine(out).state, 'no-git');
+  const dirDir = path.join(root, 'dir-git');
+  fs.mkdirSync(path.join(dirDir, 'git.exe'), { recursive: true });
+  assert.equal(stateLine(sendState(r, pinned(r), { env: { [pathKey]: dirDir, PATHEXT: '.EXE' } })).state, 'no-git', 'a folder named git.exe is not a program');
+  const comDir = path.join(root, 'com-git');
+  fakeProgram(comDir, 'git.com');
+  assert.notEqual(stateLine(sendState(r, pinned(r), { env: { [pathKey]: comDir, PATHEXT: '.COM' } })).state, 'no-git', 'a .com program is run');
+  const real = spawnSync('where', ['git'], { encoding: 'utf8' }).stdout.split(/\r?\n/).find((l) => /git\.exe$/i.test(l.trim()));
+  assert.ok(real, 'git on the PATH of the test');
+  assert.equal(statePush(r, pinned(r), { env: { [pathKey]: `"${path.dirname(real.trim())}"` } }), 'allow');
+});
+
+test('[push-state] a git that does not answer within the time limit gives no subject, logged as a timeout', { skip: process.platform !== 'win32' }, () => {
+  const r = stateRepo();
+  const dir = path.join(root, 'hang-git');
+  fakeProgram(dir, 'git.exe');
+  const hang = path.join(dir, 'hang.cjs');
+  fs.writeFileSync(hang, "if (process.argv.includes('remote.origin.url')) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60000);\n");
+  const out = sendState(r, pinned(r), { env: { [pathKey]: dir, PATHEXT: '.EXE', NODE_OPTIONS: `--require ${hang.replace(/\\/g, '/')}` } });
+  assert.equal(verdictOf(out), 'deny');
+  assert.equal(stateLine(out).state, 'timeout');
+});
+
+// ---- an empty url resets the list, legacy remotes and branches files, destinations, carriage returns, one deadline ----
+function emptyUrlRepo({ real, remotes }) {
+  const id = `empty${++stateN}`;
+  const dir = path.join(root, 'state', id);
+  fs.mkdirSync(dir, { recursive: true });
+  gitIn(dir, 'init', '-q');
+  if (real) gitIn(dir, 'remote', 'add', 'origin', KZ_URL);
+  gitIn(dir, 'config', '--add', 'remote.origin.url', '');
+  if (remotes) {
+    fs.mkdirSync(path.join(dir, '.git', 'remotes'));
+    fs.writeFileSync(path.join(dir, '.git', 'remotes', 'origin'), `URL: ${KZ_URL}\nPush: +refs/heads/*:refs/heads/*\n`);
+  }
+  return { dir: `${treeDir}/state/${id}`, url: KZ_URL };
+}
+
+test('[push-state] an empty url in the origin block (alone or after a real url) gives no subject, with or without a legacy remotes file', () => {
+  for (const [real, remotes] of [[false, true], [true, true], [false, false], [true, false]]) {
+    const r = emptyUrlRepo({ real, remotes });
+    const out = sendState(r, folderOnly(r));
+    assert.equal(verdictOf(out), 'deny', JSON.stringify({ real, remotes }));
+    assert.equal(stateLine(out).state, 'not-config-origin', JSON.stringify({ real, remotes }));
+  }
+});
+
+test('[push-state] an empty url before a real one is refused too (the list is not read as git resolves it, so it fails closed)', () => {
+  const r = stateRepo();
+  const dir = path.join(root, 'state', `r${stateN}`);
+  const cfg = path.join(dir, '.git', 'config');
+  fs.writeFileSync(cfg, fs.readFileSync(cfg, 'utf8').replace(/(\[remote "origin"\]\r?\n)/, '$1\turl =\n'));
+  assert.equal(spawnSync('git', ['-C', dir, 'remote', 'get-url', '--push', 'origin'], { encoding: 'utf8', env: { ...process.env, HOME: emptyHome, USERPROFILE: emptyHome } }).stdout.trim(), KZ_URL, 'git itself resolves the real url');
+  const out = sendState(r, folderOnly(r));
+  assert.equal(verdictOf(out), 'deny');
+  assert.equal(stateLine(out).state, 'not-config-origin');
+});
+
+test('[push-state] a legacy remotes or branches file for origin gives no subject even when the configuration has a real url', () => {
+  for (const sub of ['remotes', 'branches']) {
+    const r = stateRepo();
+    const dir = path.join(root, 'state', `r${stateN}`);
+    fs.mkdirSync(path.join(dir, '.git', sub));
+    fs.writeFileSync(path.join(dir, '.git', sub, 'origin'), `URL: ${KZ_URL}\nPush: +refs/heads/*:refs/heads/*\n`);
+    const out = sendState(r, folderOnly(r));
+    assert.equal(verdictOf(out), 'deny', sub);
+    assert.equal(stateLine(out).state, 'not-config-origin', sub);
+  }
+});
+
+test('[push-state] every ref must be a src:dst pair with a branch destination; a bare name is mapped by configuration and gets no subject', () => {
+  const r = stateRepo();
+  for (const ref of ['main', 'HEAD', 'feat/x', 'main:main HEAD', 'main:refs/tags/x', 'HEAD:HEAD']) {
+    const out = send(`git push origin ${ref}`, { mode: 'enforce', allow: [pinned(r)], cwd: r.dir });
+    assert.equal(verdictOf(out), 'deny', ref);
+    assert.equal(stateLine(out).state, undefined, `${ref}: refused by the text rules, before the state check`);
+  }
+  for (const ref of ['main:main', 'HEAD:main', 'main:main HEAD:feature', 'refs/heads/a:refs/heads/b']) assert.equal(verdictOf(send(`git push origin ${ref}`, { mode: 'enforce', allow: [pinned(r)], cwd: r.dir })), 'allow', ref);
+});
+
+test('[push-state] a carriage return at the end of a value is not trimmed: the url, the ssh command, a mirror and a submodule value fail closed', () => {
+  for (const [name, config] of [['url', [['remote.origin.pushurl', 'https://example.invalid/a.git\r']]], ['ssh', [['core.sshCommand', 'ssh -x\r']]],
+    ['mirror', [['remote.origin.mirror', 'false\r']]], ['submodule', [['push.recurseSubmodules', 'false\r']]]]) {
+    const r = stateRepo(KZ_URL, ...config);
+    assert.equal(statePush(r, folderOnly(r)), 'deny', name);
+  }
+});
+
+// a git stand-in that takes 2.5 s for every query and answers with a url
+function slowGit() {
+  const dir = path.join(root, `slow-git${++stateN}`);
+  fakeProgram(dir, 'git.exe');
+  const slow = path.join(dir, 'slow.cjs');
+  fs.writeFileSync(slow, "if (process.argv.some((a) => /^(config|remote|rev-parse)$/.test(a.replace(/^.*[\\\\/]/, '')))) {\n  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2500);\n  process.stdout.write('https://example.invalid/kaizen.git\\n');\n  process.exit(0);\n}\n");
+  return { [pathKey]: dir, PATHEXT: '.EXE', NODE_OPTIONS: `--require ${slow.replace(/\\/g, '/')}` };
+}
+
+test('[push-state] the queries share one deadline: a git that is slow on every call ends as a timeout well before the guard budget', { skip: process.platform !== 'win32' }, () => {
+  const r = stateRepo();
+  const started = Date.now();
+  const out = sendState(r, pinned(r), { env: slowGit() });
+  assert.equal(stateLine(out).state, 'timeout');
+  assert.equal(verdictOf(out), 'deny');
+  assert.ok(Date.now() - started < 11000, `took ${Date.now() - started} ms`);
+});
+
+test('[push-state] the queries stop before the deadline of the guard itself, so the state check answers timeout instead of the guard running out of budget', { skip: process.platform !== 'win32' }, () => {
+  const r = stateRepo();
+  const started = Date.now();
+  const out = sendState(r, pinned(r), { env: { ...slowGit(), KAIZEN_GUARD_TEST: '1', KAIZEN_GUARD_BUDGET_MS: '4000' } });
+  assert.equal(stateLine(out).state, 'timeout');
+  assert.ok(!out.log.some((l) => l.rule === 'guard-budget'));
+  assert.ok(Date.now() - started < 6500, `took ${Date.now() - started} ms: the queries ran past the guard budget`);
 });

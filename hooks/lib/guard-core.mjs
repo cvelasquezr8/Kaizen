@@ -5,12 +5,13 @@
 //   runGuard({ name, rules, budgetMs })
 //   rule    = { name, judge?, critical?, enforce?, hatchValid?(reason, ctx), check(ctx) }
 //   ctx     = { input, role, caller, isMain, mode, hatch, deadline }
-//   finding = check() returns a falsy value (nothing found) or { verdict: 'deny'|'ask'|'info', reason, recover?, subject?, tokenClass? }
+//   finding = check() returns a falsy value (nothing found) or { verdict: 'deny'|'ask'|'info', reason, recover?, subject?, state?, tokenClass? }
 //
 // reason is logged and shown to the agent, so a rule writes fixed text plus at most a token class, never the command
 // or a matched secret. subject is only matched against allowlist entries; it is never logged, and neither is an entry's match
 // text (it can name a folder). An allowed finding logs the entry's reason as `allowlist` and `allowEntry` = "<index in allow>:<first 12
-// hex of the sha256 of match>", so the log says which entry let it through.
+// hex of the sha256 of match>", so the log says which entry let it through. state is how far a check that decides the subject got: it is
+// logged only when it is one of STATES (a fixed set of names, never a path, url or command), so a deny that has no subject says why.
 // Infrastructure failure (bad stdin, a bad guards.json, a throwing rule, a failed log write): a reason on stderr and
 // exit 1, which a hook registered with onFailure "block" turns into a blocked call in every mode.
 // Time: the budget counts from process start. ctx.deadline is its end as an absolute Date.now() value; a rule that loops
@@ -29,6 +30,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tokenClass } from './token-shapes.mjs';
 
+// names a finding may carry in `state` (the push state check of publish-guard); anything else is dropped from the log
+const STATES = new Set(['no-git', 'git-error', 'timeout', 'not-config-origin', 'urls-not-one', 'push-config', 'submodule-recurse', 'ssh-invalid', 'url-invalid', 'ok']);
 const REPEAT_CAP = 3; // the same caller hitting the same rule this many times in one session is denied
 const SESSION_CEILING = 20; // denies in one session before every further flagged call is answered ask
 const DEFAULT_BUDGET_MS = 14000; // the hook timeout in settings.json is 15 s; node start costs about 0.1 s, so 14 s leaves 1 s to fail cleanly
@@ -281,6 +284,7 @@ export async function runGuard({ name, rules, budgetMs = testBudgetMs() ?? DEFAU
       allowlist: null,
       reason: f.reason,
       ...(f.tokenClass ? { tokenClass: f.tokenClass } : {}),
+      ...(STATES.has(f.state) ? { state: f.state } : {}),
       ...extra,
     });
     const answer = (verdict, f, reason, recover) => {
