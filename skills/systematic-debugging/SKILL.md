@@ -48,6 +48,10 @@ If a fix fails, return to Phase 1 with the new information. After three failed f
 - "I do not fully understand it, but this might work."
 - Another fix attempt after two failures.
 
+## After a production failure
+
+Write the postmortem from `templates/postmortem.md`, starting from what the logs showed and what they lacked. Each missing log answer becomes a row in the next plan's Failure and logs table.
+
 ## When the cause is external
 
 If the investigation shows the issue is environmental, timing-dependent or external, record what was checked, add the right handling (retry, timeout, clear error) and add logging for next time. Most "no root cause" cases are an unfinished investigation.

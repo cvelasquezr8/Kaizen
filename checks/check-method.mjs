@@ -36,6 +36,8 @@ const FILES = {
   'templates/gaps.md': ['Gap register'],
   'templates/tasks.md': ['Task table'],
   'templates/audit.md': ['Final review'],
+  'templates/postmortem.md': ['Timeline', 'What the logs showed', 'What was missing from the logs', 'Root cause', 'Fix'],
+  'templates/overrides.md': ['Logger conventions'],
   'templates/plain-report.md': ['Qué se pidió y por qué', 'Flujo', 'Pasos', 'Reglas de negocio', 'Antes y después', 'Pendientes y riesgos', 'Glosario'],
   'ROADMAP.md': ['Stage 1', 'Stage 2', 'Owner words'],
   'CHANGELOG.md': [],
@@ -61,7 +63,9 @@ const PHRASES = {
   'method/brain.md': ['rsc-harness', '`index.md`', '`faq.md`', '`inbox/`', '`gaps.md`', '`teach-back.md`', 'links the item folder', 'the owner asks for', 'without a brain'],
   'method/safety.md': ['local work-unit commits', 'Push only on the owner\'s order', 'history bundle'],
   'method/discovery.md': ['is a spec, not a claim', 'published in skills/discovery', 'report research in chat only', 'The flag only goes up', 'Normal removes nothing from Done means', 'Environment questions:', 'Never raise a timeout without first finding the correct behavior', 'A counterexample is a contradiction', 'VERIFIED (Development, 2026-12-15)'],
-  'method/lanes.md': ['moved to Change lane', 'Create no new Item artifacts', 'Reports research in chat only', 'Sets the risk flag'],
+  'method/lanes.md': ['moved to Change lane', 'Create no new Item artifacts', 'Reports research in chat only', 'Sets the risk flag', '`Production code: yes|no`', '`Failure point | Event | Level | Ids | Cause | Decision | Upstream status`'],
+  'templates/overrides.md': ['Logger:', 'Levels:', 'Id fields:', 'Redaction:', 'Where logs go:'],
+  'skills/systematic-debugging/SKILL.md': ['production failure', 'templates/postmortem.md'],
   'method/improve-loop.md': ['method lessons only', 'Principle now, mechanism later', 'Retiring needs evidence and the owner\'s OK', 'never retired for finding nothing', 'it never retires on its own', 'A lesson with no cited transcript moment is speculation', 'KEEP_BASE', 'helped, hurt, no-effect or confounded', 'Default confounded', 'At most one lesson per loop round', 'cue, lesson (Change), evidence (Probe result), confidence', 'never into CORE.md', 'a frozen case where the rule must not fire', 'accept, narrow, refine, keep_old or postpone', 'UNKNOWN, never zero'],
 };
 const NO_LINE2 = (f) => f.startsWith('evidence/');
@@ -298,6 +302,15 @@ for (const [file, heads] of Object.entries(FILES)) {
     rec(badPtr.length === 0, file, 'pointer line to changelog/ names exactly the archive files', ptr ? badPtr.join('; ') : badPtr[0]);
     rec(['ecc', 'egm', 'claude-code-setup', 'evidence/usage-2026-12-04.md', 'local work-unit commits'].every((x) => all.includes(x)), file, 'names cleanup plugins, usage evidence and commit policy');
   }
+}
+
+// ---- skill files: only the phrases that must stay (a skill has no Read when line) ----
+for (const file of Object.keys(PHRASES).filter((f) => f.startsWith('skills/'))) {
+  const p = path.join(ROOT, file);
+  if (!fs.existsSync(p)) { rec(false, file, 'exists'); continue; }
+  const text = fs.readFileSync(p, 'utf8');
+  const miss = PHRASES[file].filter((x) => !text.includes(x));
+  rec(miss.length === 0, file, 'decision phrases present', miss.join(' || '));
 }
 
 // ---- hooks/ and tools/ files: CRLF only and the scope scans ----
