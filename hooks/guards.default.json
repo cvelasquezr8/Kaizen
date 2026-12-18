@@ -4,7 +4,8 @@
       "mode": "log",
       "rules": {
         "reset-hard": "enforce",
-        "protected-branch-delete": "enforce"
+        "protected-branch-delete": "enforce",
+        "stdin-wait": "enforce"
       }
     },
     "sensitive-path-guard": {

@@ -1,7 +1,7 @@
 // danger-guard: PreToolUse hook for Bash and PowerShell. It stops destructive, outward and unrecoverable commands:
 // recursive or unrecoverable deletes, pushes, hard resets, protected branch deletes, process kills by name or of a PID
 // outside the calling session, SQL
-// without WHERE, `sed -i` on a CRLF file (ask), --no-verify, `git add` of a sensitive path, and commit/push/merge/rebase/tag/reset by a subagent.
+// without WHERE, `sed -i` on a CRLF file (ask), --no-verify, `git add` of a sensitive path, `cat` or `tee` that waits forever on stdin, and commit/push/merge/rebase/tag/reset by a subagent.
 // It only parses and classifies the command; it never runs it (it starts git, to check a delete, and reads the process list).
 // See README.md in this folder and hooks/lib/README.md for the modes and the hatch.
 import { spawnSync } from 'node:child_process';
@@ -90,11 +90,13 @@ const commitSkipsHooks = (rest) => {
 
 const CRLF_HEAD_BYTES = 64 * 1024;
 const NETWORK_PATH = /^[\\/]{2}/; // UNC, //host/share and \\?\UNC\: touching an unreachable share blocks for about 20 s
+const STDIN_READER = /^(?:.*\/)?(cat|tee)(?:\.exe)?$/i; // cat, tee, a path ending in /cat or /tee, cat.exe
+const INPUT_REDIRECTS = new Set(['<', '<<', '<<-', '<<<', '<>', '<&']); // a file, heredoc, here-string or descriptor feeds stdin
 const SED_FLAGS = 'bnrEsuz'; // short options that take no value (i, e, f and l are handled apart)
 
 const NAMES = [
   'unknown-command', 'subagent-git', 'recursive-delete', 'delete-unrecoverable', 'delete-recoverable', 'push', 'force-push', 'reset-hard',
-  'git-clean', 'protected-branch-delete', 'process-kill', 'subagent-process-kill', 'sql-no-where', 'no-verify', 'git-add-sensitive', 'sed-inplace-crlf',
+  'git-clean', 'protected-branch-delete', 'process-kill', 'subagent-process-kill', 'sql-no-where', 'no-verify', 'git-add-sensitive', 'sed-inplace-crlf', 'stdin-wait',
 ];
 
 // git in the command's cwd. An answer ("not a repository", "outside the repository") is not an error; anything else is.
@@ -323,6 +325,44 @@ function analyze(ctx) {
     return e === p + 2; // the substitution holds this command and nothing else
   };
 
+  // cat with no file operand, and tee always, read standard input: with nothing feeding it the command waits forever. Fail open: the
+  // rule is about hangs, not safety, and a false deny costs more than a miss. The parser drops the empty closers of a group, subshell,
+  // loop or if (`)`, `}`, `done`, `fi`) together with the pipe or input redirect that follows them, so a command inside or right after
+  // such a block may be fed and is never flagged. Left alone: a heredoc, here-string or input redirect; the right side of a pipe; a
+  // command that has a keyword (`{`, `do`, `then`) or follows one in its run, ends a subshell (`)`) or follows a command that did; a
+  // command in a subshell or pipeline at the top level, unless it is the left side of a pipe; a background job (bash gives it /dev/null
+  // as stdin); a wrapper that is itself fed or backgrounded; any substitution.
+  const feedsInput = (c) => c.heredocs.length > 0 || c.redirects.some((r) => INPUT_REDIRECTS.has(r.op));
+  const sameLevel = (k) => { // the commands before k at its own depth in the same run (deeper ones belong to a wrapper's text)
+    const out = [];
+    for (let j = k - 1; j >= 0 && cmds[j].depth >= cmds[k].depth; j--) if (cmds[j].depth === cmds[k].depth) out.push(cmds[j]);
+    return out;
+  };
+  const mayBeFed = (k) => {
+    const c = cmds[k];
+    const before = sameLevel(k);
+    if (feedsInput(c) || c.op === '&' || c.op === ')' || before[0]?.op === '|' || before[0]?.op === ')') return true;
+    if (c.keywords.length > 0 || before.some((o) => o.keywords.length > 0)) return true;
+    return c.depth === 0 && c.sub && c.op !== '|'; // inside ( ) or on the right of a pipe; a wrapper's inner commands are always `sub`
+  };
+  const stdinWait = (c, k) => {
+    if (c.shell !== 'sh' || input.tool_name === 'PowerShell' || c.unreadable || !STDIN_READER.test(c.argv[0])) return false;
+    let options = true;
+    for (const a of c.argv.slice(1)) {
+      if (options && (a === '--help' || a === '--version')) return false; // prints and exits
+      if (options && a === '--') options = false;
+      else if (c.name === 'cat' && !(options && a.length > 1 && a.startsWith('-')) && a !== '-') return false; // a file operand: the lone dash is stdin
+    }
+    let j = k;
+    for (;;) { // the command and every wrapper above it
+      if (cmds[j].via === 'subst' || mayBeFed(j)) return false;
+      let p = j - 1;
+      while (p >= 0 && cmds[p].depth >= cmds[j].depth) p--;
+      if (p < 0) return true;
+      j = p;
+    }
+  };
+
   // The temp-folder delete exemption is a strict allowlist, so no form that is not listed can hide a link or a move that runs first or at the
   // same time (fail closed). All must hold: the raw line holds only plain characters (no separator, quote other than ASCII, expansion,
   // redirect, group or comment); it is one parsed command, known, and a deleter; its first raw word is that deleter, not a wrapper the parser
@@ -342,6 +382,7 @@ function analyze(ctx) {
     else if (c.name === 'git') git(c);
     else if (c.name === 'sed') sed(c);
     else kill(c);
+    if (stdinWait(c, k)) add('stdin-wait', 'deny', 'This command reads standard input and nothing feeds it, so it waits forever.', 'give it its input: a heredoc (<<\'EOF\' ... EOF), a pipe, a < file, or a file operand; to write a file, use the Write tool.');
     if (c.name !== 'git' && !(c.name === 'wsl' && !c.unreadable) && !sqlData(c, k)) { // an unwrapped wsl only holds its program's words, which are scanned on the program
       const stmt = [...c.argv.slice(1), ...c.heredocs].flatMap((text) => [...hollow(text).matchAll(SQL)]);
       if (stmt.some((m) => !/\bwhere\b/i.test(m[0].replace(/--[^\n]*/g, ' ')))) add('sql-no-where', 'deny', 'DELETE or UPDATE without a WHERE clause.', 'add a WHERE clause that names the rows, or run it on a copy first.');

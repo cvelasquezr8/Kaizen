@@ -792,7 +792,7 @@ test('the shipped default config is the previous default plus the rules that nev
   const enforced = (...names) => Object.fromEntries(names.map((n) => [n, 'enforce']));
   assert.deepEqual(shipped, {
     guards: {
-      'danger-guard': { mode: 'log', rules: enforced('reset-hard', 'protected-branch-delete') },
+      'danger-guard': { mode: 'log', rules: enforced('reset-hard', 'protected-branch-delete', 'stdin-wait') },
       'sensitive-path-guard': { mode: 'log' },
       'commit-guard': { mode: 'log', rules: enforced('workflow-phrase', 'secret-token', 'diff-secret-token') },
       'install-gate': { mode: 'log', rules: enforced('install-unscanned', 'install-no-inventory', 'install-no-review', 'install-warn') },

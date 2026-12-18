@@ -1078,3 +1078,132 @@ for (const [name, command, opts] of [
 ]) {
   test(`[audit-fix] temp delete still blocked: ${name}`, async () => stops(command, 'recursive-delete', opts));
 }
+
+// ---- stdin-wait: cat and tee that read standard input while nothing feeds it ----
+const STDIN_WAIT_DENY = [
+  ['cat > out.txt 2>/dev/null || true', 'a redirect to a file with an error redirect and a fallback'],
+  ['cat > out.txt', 'a redirect to a file'],
+  ['cat >> out.txt', 'an append redirect'],
+  ['cat', 'a bare cat'],
+  ['cat -', 'a lone dash, which is stdin'],
+  ['cat -n', 'an option and no file'],
+  ['tee -- --help', '--help after -- is a file name for tee'],
+  ['tee out.txt', 'tee with a file'],
+  ['tee -a out.txt', 'tee with an option and a file'],
+  ['echo hi && cat > out.txt', 'after &&'],
+  ['false || cat > out.txt', 'after ||'],
+  ['echo hi; cat > out.txt', 'after ;'],
+  ['bash -c "cat > out.txt"', 'inside bash -c'],
+  ['env cat > out.txt', 'after env'],
+  ['/usr/bin/cat > out.txt', 'a path ending in /cat'],
+  ['cat.exe > out.txt', 'cat.exe'],
+  ['cat > a.txt 2>/dev/null || true\ncat > "$P" <<\'EOF\'\nbody\nEOF', 'the first line hangs even when the second line has a heredoc'],
+  ['cat | grep x', 'cat as the left side of a pipe'],
+];
+const STDIN_WAIT_ALLOW = [
+  ['cat file.txt', 'a file operand'],
+  ['cat a b > c', 'two file operands'],
+  ['cat -- -weird', 'an operand after --'],
+  ['cat -n file.txt', 'an option and a file'],
+  ["cat <<'EOF' > out.txt\nbody\nEOF", 'a heredoc before the redirect'],
+  ["cat > out.txt <<'EOF'\nbody\nEOF", 'a heredoc after the redirect'],
+  ['cat <<< "x" > out.txt', 'a here-string'],
+  ['cat < in.txt > out.txt', 'an input redirect'],
+  ['echo hi | cat > out.txt', 'the right side of a pipe'],
+  ['echo hi |& cat > out.txt', 'the right side of a |& pipe'],
+  ['echo hi | tee out.txt', 'tee fed by a pipe'],
+  ['printf x | tee -a out.txt > /dev/null', 'tee fed by a pipe, output discarded'],
+  ['git log | cat', 'cat at the end of a pipe'],
+  ['echo a | grep a | cat', 'cat at the end of a longer pipe'],
+  ['x=$(cat file)', 'a substitution'],
+  ['x=$(cat)', 'a bare cat inside a substitution (not read)'],
+  ['echo hi | bash -c "cat > out.txt"', 'bash -c fed by a pipe'],
+  ["bash <<'EOF'\ncat > out.txt\nEOF", 'a script fed by a heredoc'],
+  ['bash -c "cat > out.txt" < in.txt', 'bash -c fed by an input redirect'],
+  ['echo hi | { cat > out.txt; }', 'a group on the right side of a pipe'],
+  ['echo x | while read l; do cat > out.txt; done', 'a loop body fed by a pipe'],
+  ['mycat > out.txt', 'another program whose name only ends in cat'],
+  ['cat.cmd > out.txt', 'another extension'],
+  ['cat > out.txt &', 'a background job, which gets /dev/null as stdin'],
+  ['nohup cat > out.txt &', 'a background job behind nohup'],
+  ['cat --help', 'cat --help'],
+  ['cat --version', 'cat --version'],
+  ['tee --help', 'tee --help'],
+  ['tee --version', 'tee --version'],
+  ['(cd app && npm test) 2>&1 | tee test.log', 'a subshell piped into tee'],
+  ['{ a; b; } 2>&1 | tee out.log', 'a brace group piped into tee'],
+  ['for f in a b; do echo $f; done | tee list.txt', 'a loop piped into tee'],
+  ['if [ -f x ]; then echo y; fi | tee f', 'an if piped into tee'],
+  ['( set -o pipefail; npm test ) |& tee log', 'a subshell piped with |& into tee'],
+  ['(echo a) | cat', 'a subshell piped into cat'],
+  ['while read -r l; do printf x; done < in | tee out', 'a loop with an input redirect piped into tee'],
+  ['{ a; } | cat | b', 'cat in the middle of a pipeline after a group'],
+  ['while read l; do tee -a f; done < in', 'a loop body fed by the redirect of its done'],
+  ['{ cat > f; } < in', 'a group fed by the redirect of its closing brace'],
+  ['(cat > f) < in', 'a subshell fed by an input redirect'],
+  ['bash -c "(cat > f) < in"', 'a subshell fed by an input redirect inside bash -c'],
+  ['echo x | (true; cat > out.txt)', 'a ( ) group after a pipe'],
+  ['powershell -Command "cat"', 'a PowerShell command line (cat is Get-Content there)'],
+];
+
+// Not caught (fail open): the parser drops the closers of a group, subshell, loop or if, together with the pipe or the input redirect
+// that follows them, so a cat or tee inside one of these, or right after one, may be fed and is never flagged. These hang for real
+// without input, but a false deny costs more than the miss.
+const STDIN_WAIT_MISSED = [
+  ['{ cat > out.txt; }', 'a brace group'],
+  ['if true; then cat > out.txt; fi', 'an if'],
+  ['for f in a; do cat > out.txt; done', 'a loop'],
+  ['(cat > out.txt)', 'a subshell'],
+  ['(true; cat > out.txt)', 'a subshell with a command before it'],
+  ['(cat > out.txt; true)', 'a subshell with a command after it'],
+  ['(cd x); cat > out.txt', 'right after a subshell'],
+  ['if true; then :; fi; cat > out.txt', 'right after an if'],
+];
+
+const waits = async (command, opts) => {
+  const r = await send(command, opts);
+  assert.equal(problem(r, 'deny', 'stdin-wait'), '', command);
+  assert.match(r.decision.permissionDecisionReason, /reads standard input and nothing feeds it, so it waits forever/, command);
+  assert.match(r.decision.permissionDecisionReason, /Recover: give it its input: a heredoc \(<<'EOF' \.\.\. EOF\), a pipe, a < file, or a file operand; to write a file, use the Write tool/, command);
+};
+const feeds = async (command, opts) => {
+  const r = await send(command, opts);
+  assert.deepEqual([r.status, r.stdout, r.log.filter((l) => l.rule === 'stdin-wait')], [0, '', []], command);
+};
+
+for (const [command, why] of STDIN_WAIT_DENY) test(`stdin-wait denies: ${why}`, async () => waits(command));
+for (const [command, why] of STDIN_WAIT_ALLOW) test(`stdin-wait allows: ${why}`, async () => feeds(command));
+for (const [command, why] of STDIN_WAIT_MISSED) test(`stdin-wait not caught (fail open): ${why}`, async () => feeds(command));
+
+test('stdin-wait is for the Bash tool only: PowerShell cat is allowed', async () => {
+  await feeds('cat file.txt', { tool: 'PowerShell' });
+  await feeds('cat', { tool: 'PowerShell' });
+  await feeds('tee out.txt', { tool: 'PowerShell' });
+});
+
+test('stdin-wait is not read for a PowerShell tool call or a command line the parser cannot read', async () => {
+  await feeds('bash -c "cat > out.txt"', { tool: 'PowerShell' });
+  const r = await shipped('"$BIN/cat" > out.txt');
+  assert.ok(r.log.some((l) => l.rule === 'unknown-command'), 'the unreadable command is still reported');
+  assert.deepEqual([r.status, r.stdout, r.log.filter((l) => l.rule === 'stdin-wait')], [0, '', []]);
+});
+
+test('stdin-wait is denied in the shipped config and in a subagent', async () => {
+  assert.equal(problem(await shipped('cat > out.txt'), 'deny', 'stdin-wait'), '');
+  assert.equal(problem(await send('cat > out.txt', { agent: 'worker' }), 'deny', 'stdin-wait'), '');
+});
+
+test('stdin-wait hatch: the main thread can open one command with a plain reason; a subagent cannot', async () => {
+  const line = '# kaizen-allow stdin-wait: "waits on a terminal the owner types into"\ncat > out.txt';
+  const ok = await send(line);
+  assert.deepEqual([ok.status, ok.stdout], [0, '']);
+  assert.deepEqual(ok.log.filter((l) => l.rule === 'stdin-wait').map((l) => [l.verdict, l.hatch]), [['allow', '"waits on a terminal the owner types into"']]);
+  assert.equal(problem(await send(line, { agent: 'worker' }), 'deny', 'stdin-wait'), '');
+  const plain = await send('# kaizen-allow stdin-wait: no input needed\ncat > out.txt');
+  assert.deepEqual([plain.status, plain.stdout], [0, '']);
+});
+
+test('stdin-wait names its hatch line in the recover text for the main thread', async () => {
+  const r = await send('cat > out.txt');
+  assert.match(r.decision.permissionDecisionReason, /# kaizen-allow stdin-wait: <reason>/);
+});
