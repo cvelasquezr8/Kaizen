@@ -1,7 +1,5 @@
 // Builds the pieces of one worker pane: where it goes in the Windows Terminal window, the wt.exe command line that opens it,
 // and the PowerShell script that runs inside it. Node built-ins only; nothing here starts a process.
-import path from 'node:path';
-
 const fail = (what, detail) => new Error(`ERROR ${what}: ${detail}`);
 
 // Steps are sequences of wt subcommands that end with the one that creates the pane. A fresh copy per call, so callers can
@@ -93,17 +91,24 @@ const NATIVE_ARG_FUNCTION = [
   '}',
 ];
 
+// A drive path (C:\x or C:/x) or a UNC path (\\server\share, forward slashes allowed). A rooted path without a drive, such as
+// \profiles\x, resolves against whatever drive the pane starts on.
+const FULLY_QUALIFIED = /^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)/;
+
 /**
- * The PowerShell text a pane runs, as one string with CRLF line ends. Windows PowerShell 5.1 reads a file without a byte order
- * mark as ANSI, so save it as UTF-8 with a BOM when a value is not ASCII.
+ * The PowerShell text a pane runs, as one string with CRLF line ends. It starts with a byte order mark, so a plain UTF-8 write
+ * produces a file Windows PowerShell 5.1 reads as UTF-8 (without one it reads ANSI and misreads any non-ASCII value).
  * It points claude at the worker account folder, marks the shell as a worker (and tags it with `paneTag`, default the task),
  * announces itself in `readyFile` with the nonce and its own process identity (PID and creation ticks, the identity the other
- * Kaizen tools use), then runs claude. The brief text never enters the script: claude is told to read `briefFile`.
- * A failed claude keeps the pane open until the owner presses Enter. `configDir` must be an absolute Windows path.
+ * Kaizen tools use), then runs claude. The ready file gates claude: when the pane cannot write it, the pane shows the reason,
+ * waits for Enter and exits without starting claude. The brief text never enters the script: claude is told to read `briefFile`.
+ * A failed claude keeps the pane open until the owner presses Enter, unless `<readyFile>.closing` exists: whoever kills claude on
+ * purpose writes that marker first, because a killed claude exits non-zero and the pane would otherwise wait for input forever.
+ * `configDir` must be fully qualified (see FULLY_QUALIFIED).
  */
 export function paneScript({ task, briefFile, configDir, readyFile, nonce, claudeExe = 'claude', paneTag }) {
-  if (typeof configDir !== 'string' || configDir === '' || !path.win32.isAbsolute(configDir)) {
-    throw fail('config dir', `must be an absolute path, got ${JSON.stringify(configDir)}`);
+  if (typeof configDir !== 'string' || configDir === '' || !FULLY_QUALIFIED.test(configDir)) {
+    throw fail('config dir', `must be a drive or UNC path, got ${JSON.stringify(configDir)}`);
   }
   need('task', task);
   need('brief file', briefFile);
@@ -113,20 +118,28 @@ export function paneScript({ task, briefFile, configDir, readyFile, nonce, claud
   const tag = paneTag === undefined ? task : need('pane tag', paneTag);
 
   return [
-    ...NATIVE_ARG_FUNCTION,
+    '\uFEFF' + NATIVE_ARG_FUNCTION[0],
+    ...NATIVE_ARG_FUNCTION.slice(1),
     `$env:CLAUDE_CONFIG_DIR = ${quote(configDir)}`,
     "$env:KAIZEN_ROLE = 'worker'",
     `$env:KAIZEN_PANE = ${quote(tag)}`,
     `$readyFile = ${quote(readyFile)}`,
-    '$shellStart = [string](Get-CimInstance Win32_Process -Filter "ProcessId=$PID").CreationDate.Ticks',
-    `$ready = [ordered]@{ nonce = ${quote(nonce)}; shellPid = $PID; shellStart = $shellStart } | ConvertTo-Json -Compress`,
-    "[System.IO.File]::WriteAllText(($readyFile + '.tmp'), $ready, (New-Object System.Text.UTF8Encoding($false)))",
-    "Move-Item -LiteralPath ($readyFile + '.tmp') -Destination $readyFile -Force",
+    'try {',
+    '  $shellStart = [string](Get-CimInstance Win32_Process -Filter "ProcessId=$PID" -ErrorAction Stop).CreationDate.Ticks',
+    "  if ([string]::IsNullOrEmpty($shellStart)) { throw 'the shell start time is unknown' }",
+    `  $ready = [ordered]@{ nonce = ${quote(nonce)}; shellPid = $PID; shellStart = $shellStart } | ConvertTo-Json -Compress`,
+    "  [System.IO.File]::WriteAllText(($readyFile + '.tmp'), $ready, (New-Object System.Text.UTF8Encoding($false)))",
+    "  Move-Item -LiteralPath ($readyFile + '.tmp') -Destination $readyFile -Force -ErrorAction Stop",
+    '} catch {',
+    "  Write-Host ('ready file failed: ' + $_.Exception.Message)",
+    "  Read-Host 'the pane could not announce itself; press Enter to close this pane'",
+    '  exit 0',
+    '}',
     `$claudeExe = ${quote(claudeExe)}`,
     `$paneName = ConvertTo-NativeArg ${quote(`worker ${task}`)}`,
     `$prompt = ConvertTo-NativeArg ${quote(`Read your brief at ${briefFile} and follow it.`)}`,
     '& $claudeExe --model sonnet --effort high --dangerously-skip-permissions --name $paneName $prompt',
-    "if ($LASTEXITCODE -ne 0) { Read-Host 'claude exited with an error; press Enter to close this pane' }",
+    "if ($LASTEXITCODE -ne 0 -and -not (Test-Path -LiteralPath ($readyFile + '.closing'))) { Read-Host 'claude exited with an error; press Enter to close this pane' }",
     'exit 0',
     '',
   ].join('\r\n');

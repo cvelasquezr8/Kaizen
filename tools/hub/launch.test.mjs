@@ -19,15 +19,22 @@ const SPLIT_SECOND_COLUMN = [['move-focus', 'first'], ['move-focus', 'right'], [
 const lines = (text) => text.split(/\r?\n/).filter((l) => l !== '');
 
 // Writes the script to a fresh folder, runs it in a real Windows PowerShell and returns what the stub received.
-function runPane(params, { env = {}, input } = {}) {
+// The script is saved exactly as paneScript returns it. `prelude` is PowerShell run before the script in the same session
+// (to replace a command); `env` adds variables for the stub; `timeout` makes a pane that waits for input fail the test.
+function runPane(params, { env = {}, input, prelude, timeout = 90_000 } = {}) {
   const dir = fs.mkdtempSync(path.join(root, 'run-'));
   const out = path.join(dir, 'argv.txt');
   const readyFile = params.readyFile ?? path.join(dir, 'ready.json');
   const scriptFile = path.join(dir, 'pane.ps1');
   const script = paneScript({ claudeExe: stub, readyFile, nonce: 'n-1', configDir: 'C:\\cfg', briefFile: 'C:\\b.md', task: 'T', ...params });
   fs.writeFileSync(scriptFile, script);
-  const res = spawnSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptFile], {
-    env: { ...process.env, ECHO_ARGS_OUT: out, ...env }, input, encoding: 'utf8', timeout: 90_000,
+  let entry = scriptFile;
+  if (prelude) {
+    entry = path.join(dir, 'wrapper.ps1');
+    fs.writeFileSync(entry, `${prelude}\r\n. '${scriptFile}'\r\n`);
+  }
+  const res = spawnSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', entry], {
+    env: { ...process.env, ECHO_ARGS_OUT: out, ECHO_READY: readyFile, ...env }, input, encoding: 'utf8', timeout,
   });
   const read = (f) => (fs.existsSync(f) ? fs.readFileSync(f, 'utf8') : null);
   const envText = read(`${out}.env`);
@@ -90,6 +97,12 @@ test('3 script runs claude with the fixed flags, quotes every value and ends wit
   assert.ok(script.includes("'abc'") && script.includes("'C:\\r\\ready.json'"));
   assert.ok(!script.includes('"worker'), 'values are single-quoted, never double-quoted');
   assert.equal(lines(script).at(-1), 'exit 0');
+  assert.equal(script[0], '\uFEFF', 'the BOM is the first character, so a plain utf8 write is read as UTF-8 by Windows PowerShell');
+  assert.equal(script.indexOf('\uFEFF', 1), -1, 'one BOM only');
+  const write = script.indexOf("'.tmp'), $ready");
+  const move = script.indexOf('Move-Item');
+  const claude = script.indexOf('& $claudeExe');
+  assert.ok(write > 0 && move > write && claude > move, 'the ready file is written, then renamed, then claude runs');
   const hostile = paneScript({ task: "a'b\u2019c", briefFile: 'C:\\b.md', configDir: 'C:\\c', readyFile: 'C:\\r.json', nonce: 'n' });
   assert.ok(hostile.includes("'worker a''b\u2019\u2019c'"), 'every quote character PowerShell accepts is doubled');
 });
@@ -132,8 +145,23 @@ test('6 quoting round-trips through a real PowerShell run: exactly eight argumen
   assert.equal(typeof run.ready.shellPid, 'number');
   assert.match(run.ready.shellStart, /^\d{17,19}$/);
   assert.deepEqual(Object.keys(run.ready).sort(), ['nonce', 'shellPid', 'shellStart']);
+  assert.equal(run.paneEnv.READY_EXISTS, true, 'the ready file is in place before claude starts');
   assert.ok(!fs.existsSync(`${readyFile}.tmp`), 'the temporary file was renamed away');
   assert.ok(!fs.readFileSync(readyFile).subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf])), 'no byte order mark');
+
+  // Non-ASCII text in a value must not be misread as ANSI: in Windows-1252 the UTF-8 bytes of the first letter below end in a
+  // typographic quote that would close the string and run the rest as code.
+  const marker = path.join(dir, 'injected.txt');
+  const nasty = `Ñ; Set-Content -Path ${marker} -Value x #`;
+  const unicodeBrief = path.join(dir, '123 - DISEÑO', 'brief.md');
+  const unicode = runPane({ task: nasty, briefFile: unicodeBrief });
+  assert.equal(unicode.res.status, 0, unicode.res.stderr);
+  assert.ok(!fs.existsSync(marker), 'a value never runs as code');
+  assert.deepEqual(unicode.argv, [
+    '--model', 'sonnet', '--effort', 'high', '--dangerously-skip-permissions',
+    '--name', `worker ${nasty}`,
+    `Read your brief at ${unicodeBrief} and follow it.`,
+  ]);
 });
 
 test('7 the brief text never appears in the script or in the arguments', { skip: !onWindows }, () => {
@@ -152,7 +180,7 @@ test('7 the brief text never appears in the script or in the arguments', { skip:
 
 test('8 a relative, missing or empty config dir throws ERROR config dir', () => {
   const ok = { task: 'T', briefFile: 'C:\\b.md', readyFile: 'C:\\r.json', nonce: 'n' };
-  for (const configDir of ['rel\\dir', '.claude-worker', '', undefined, null, 42, 'C:rel']) {
+  for (const configDir of ['rel\\dir', '.claude-worker', '', undefined, null, 42, 'C:rel', '\\profiles\\worker', '/profiles/worker', '\\\\server', '\\\\server\\']) {
     assert.throws(() => paneScript({ ...ok, configDir }), (e) => e instanceof Error && e.message.startsWith('ERROR config dir'), String(configDir));
   }
   assert.doesNotThrow(() => paneScript({ ...ok, configDir: 'C:\\abs' }));
@@ -160,10 +188,24 @@ test('8 a relative, missing or empty config dir throws ERROR config dir', () => 
   assert.doesNotThrow(() => paneScript({ ...ok, configDir: '\\\\wsl.localhost\\Ubuntu\\home\\x' }));
 });
 
-test('9 a failed claude start keeps the pane open: Read-Host before exit 0', { skip: !onWindows }, () => {
+test('9 a failed claude start keeps the pane open; a pane that cannot announce itself never starts claude', { skip: !onWindows }, () => {
+  // The ready file gates claude: when the pane cannot publish it, claude must not run, and the owner sees why.
+  const noFolder = runPane({ readyFile: path.join(root, 'no-such-folder', 'ready.json') }, { input: 'owner-saw-error\r\n' });
+  assert.equal(noFolder.res.status, 0);
+  assert.equal(noFolder.argv, null, 'claude did not start');
+  assert.equal(noFolder.ready, null);
+  assert.match(noFolder.res.stdout, /ready file failed: /);
+  assert.match(noFolder.res.stdout, /owner-saw-error/, 'the pane waited for a line before exiting');
+  const noProcess = runPane({}, { input: 'owner-saw-error\r\n', prelude: 'function Get-CimInstance { [CmdletBinding()] param([Parameter(ValueFromRemainingArguments = $true)]$Rest) }' });
+  assert.equal(noProcess.res.status, 0);
+  assert.equal(noProcess.argv, null, 'claude did not start without a shell start time');
+  assert.equal(noProcess.ready, null, 'no ready file without a shell start time');
+  assert.match(noProcess.res.stdout, /ready file failed: /);
+  assert.match(noProcess.res.stdout, /owner-saw-error/);
+
   const script = paneScript({ task: 'T', briefFile: 'C:\\b.md', configDir: 'C:\\c', readyFile: 'C:\\r.json', nonce: 'n' });
   assert.deepEqual(lines(script).slice(-2), [
-    "if ($LASTEXITCODE -ne 0) { Read-Host 'claude exited with an error; press Enter to close this pane' }",
+    "if ($LASTEXITCODE -ne 0 -and -not (Test-Path -LiteralPath ($readyFile + '.closing'))) { Read-Host 'claude exited with an error; press Enter to close this pane' }",
     'exit 0',
   ]);
   // A claude that cannot start: the pane reads a line from the owner (Read-Host echoes it to the output) and then exits 0.
@@ -171,4 +213,17 @@ test('9 a failed claude start keeps the pane open: Read-Host before exit 0', { s
   assert.equal(missing.res.status, 0);
   assert.match(missing.res.stdout, /owner-pressed-enter/, 'the pane waited for a line before exiting');
   assert.equal(missing.ready.nonce, 'n-1', 'the ready file is written before claude starts');
+  const failed = runPane({}, { input: 'owner-pressed-enter\r\n', env: { ECHO_ARGS_EXIT: '1' } });
+  assert.equal(failed.res.status, 0);
+  assert.match(failed.res.stdout, /owner-pressed-enter/, 'a claude that exits with an error keeps the pane open');
+
+  // A close marker (written by whoever kills claude, before the kill) means the exit is on purpose: the shell ends by itself.
+  const dir = fs.mkdtempSync(path.join(root, 'closing-'));
+  const readyFile = path.join(dir, 'ready.json');
+  const closing = runPane({ readyFile }, {
+    input: 'must-not-be-read\r\n', timeout: 60_000, env: { ECHO_ARGS_EXIT: '1', ECHO_ARGS_TOUCH: `${readyFile}.closing` },
+  });
+  assert.equal(closing.res.status, 0, 'the shell ended on its own');
+  assert.ok(fs.existsSync(`${readyFile}.closing`));
+  assert.ok(!closing.res.stdout.includes('must-not-be-read'), 'no line was read from the owner');
 });
