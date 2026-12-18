@@ -19,10 +19,19 @@ const SPLIT_SECOND_COLUMN = [['move-focus', 'first'], ['move-focus', 'right'], [
 const lines = (text) => text.split(/\r?\n/).filter((l) => l !== '');
 
 // Writes the script to a fresh folder, runs it in a real Windows PowerShell and returns what the stub received.
+// The child environment: the parent's without any ECHO_* stub control variable (Windows names are case-insensitive), so a
+// variable inherited from the machine or a parent process cannot change the stub, plus only what the test sets.
+const childEnv = (parent, extra) => ({
+  ...Object.fromEntries(Object.entries(parent).filter(([name]) => !/^echo_/i.test(name))),
+  ...extra,
+});
+
 // The script is saved exactly as paneScript returns it. `prelude` is PowerShell run before the script in the same session
-// (to replace a command); `env` adds variables for the stub; `timeout` makes a pane that waits for input fail the test.
-function runPane(params, { env = {}, input, prelude, timeout = 90_000 } = {}) {
-  const dir = fs.mkdtempSync(path.join(root, 'run-'));
+// (to replace a command); `env` adds variables for the stub; `timeout` makes a pane that waits for input fail the test;
+// `parentEnv` stands in for the environment the test process inherited. The folder name holds a quote on purpose: every path
+// the helper and the script handle must survive it.
+function runPane(params, { env = {}, input, prelude, timeout = 90_000, parentEnv = process.env } = {}) {
+  const dir = fs.mkdtempSync(path.join(root, "run-o'neil-"));
   const out = path.join(dir, 'argv.txt');
   const readyFile = params.readyFile ?? path.join(dir, 'ready.json');
   const scriptFile = path.join(dir, 'pane.ps1');
@@ -31,12 +40,12 @@ function runPane(params, { env = {}, input, prelude, timeout = 90_000 } = {}) {
   let entry = scriptFile;
   if (prelude) {
     entry = path.join(dir, 'wrapper.ps1');
-    fs.writeFileSync(entry, `${prelude}\r\n. '${scriptFile}'\r\n`);
+    fs.writeFileSync(entry, `${prelude}\r\n. '${scriptFile.replace(/'/g, "''")}'\r\n`);
   }
   const res = spawnSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', entry], {
-    env: { ...process.env, ECHO_ARGS_OUT: out, ECHO_READY: readyFile, ...env }, input, encoding: 'utf8', timeout,
+    env: childEnv(parentEnv, { ECHO_ARGS_OUT: out, ECHO_READY: readyFile, ...env }), input, encoding: 'utf8', timeout,
   });
-  const read = (f) => (fs.existsSync(f) ? fs.readFileSync(f, 'utf8') : null);
+  const read = (f) => (fs.existsSync(f) && fs.statSync(f).isFile() ? fs.readFileSync(f, 'utf8') : null);
   const envText = read(`${out}.env`);
   return {
     res, script, readyFile,
@@ -114,6 +123,17 @@ test('4 CLAUDE_CONFIG_DIR is set for claude and replaces an inherited value', { 
   assert.equal(run.paneEnv.CLAUDE_CONFIG_DIR, configDir);
   const bare = runPane({ configDir }, { env: { CLAUDE_CONFIG_DIR: '' } });
   assert.equal(bare.paneEnv.CLAUDE_CONFIG_DIR, configDir);
+
+  // Stub control variables inherited from the parent (in any letter case) never reach the stub.
+  const outside = path.join(fs.mkdtempSync(path.join(root, 'outside-')), 'precious.txt');
+  fs.writeFileSync(outside, 'keep me');
+  const hostileParent = { ...process.env, ECHO_ARGS_TOUCH: outside, echo_args_exit: '1', Echo_Ready: 'C:\\elsewhere' };
+  const inherited = runPane({ configDir }, { parentEnv: hostileParent });
+  assert.equal(inherited.res.status, 0, inherited.res.stderr);
+  assert.equal(fs.readFileSync(outside, 'utf8'), 'keep me', 'the stub did not touch a file named by an inherited variable');
+  assert.equal(inherited.argv.length, 8);
+  assert.equal(inherited.paneEnv.READY_EXISTS, true, 'the stub saw the ready file of this run');
+  assert.ok(!inherited.res.stdout.includes('claude exited with an error'), 'an inherited exit code did not make the stub fail');
 });
 
 test('5 KAIZEN_ROLE is worker, KAIZEN_PANE is the task or the given tag', { skip: !onWindows }, () => {
@@ -196,6 +216,16 @@ test('9 a failed claude start keeps the pane open; a pane that cannot announce i
   assert.equal(noFolder.ready, null);
   assert.match(noFolder.res.stdout, /ready file failed: /);
   assert.match(noFolder.res.stdout, /owner-saw-error/, 'the pane waited for a line before exiting');
+  const readyDir = fs.mkdtempSync(path.join(root, 'ready-is-dir-'));
+  const dirAtReady = runPane({ readyFile: readyDir }, { input: 'owner-saw-error\r\n' });
+  assert.equal(dirAtReady.res.status, 0);
+  assert.equal(dirAtReady.argv, null, 'claude did not start while the ready file path is a directory');
+  assert.match(dirAtReady.res.stdout, /ready file failed: /);
+  assert.match(dirAtReady.res.stdout, /owner-saw-error/);
+  assert.deepEqual(fs.readdirSync(readyDir), [], 'nothing was moved into the directory');
+  const stale = path.join(fs.mkdtempSync(path.join(root, 'stale-')), 'ready.json');
+  fs.writeFileSync(stale, '{"nonce":"old"}');
+  assert.equal(runPane({ readyFile: stale }).ready.nonce, 'n-1', 'an existing regular file is replaced');
   const noProcess = runPane({}, { input: 'owner-saw-error\r\n', prelude: 'function Get-CimInstance { [CmdletBinding()] param([Parameter(ValueFromRemainingArguments = $true)]$Rest) }' });
   assert.equal(noProcess.res.status, 0);
   assert.equal(noProcess.argv, null, 'claude did not start without a shell start time');
