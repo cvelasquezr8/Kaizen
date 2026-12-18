@@ -235,6 +235,8 @@ function context(t, stamp) {
 }
 
 const HEX = /^[0-9a-f]{64}$/;
+// A matcher of plain tool names joined by | is the only shape the installer merges; anything else stays as the owner wrote it.
+const PLAIN_MATCHER = /^[A-Za-z0-9_]+(\|[A-Za-z0-9_]+)*$/;
 function readManifest(t) {
   const file = resolveIn(t, 'kaizen/manifest.json');
   if (!fs.existsSync(file)) return null;
@@ -481,17 +483,39 @@ function planInstall(t, kaizen, stamp, now, overlay) {
     const list = next.hooks[event] = next.hooks[event] || [];
     const live = list.flatMap((x) => (Array.isArray(x?.hooks) ? x.hooks : [])).filter((h) => h?.command === command);
     if (live.length) {
-      // A guard's timeout is part of its fail-closed contract, so an earlier install follows the snippet value; nothing else
-      // of the entry changes, and an entry that is not a guard keeps whatever the owner set.
+      // A guard's timeout is part of its fail-closed contract, so an earlier install follows the snippet value exactly. Any other
+      // Kaizen hook is only raised: a timeout below the snippet value kills the hook before its own budget ends, while a higher
+      // one never does and stays as the owner set it. The matcher gains the snippet alternatives it lacks and keeps the owner's
+      // extra ones; a group that holds a guard, or a hook Kaizen does not register on this event, is never widened.
       const want = group.hooks[0];
-      if (want.onFailure === 'block') for (const h of live) if (h.timeout !== want.timeout) { updated.push({ event, command, from: h.timeout ?? 'none', to: want.timeout }); h.timeout = want.timeout; }
+      for (const h of live) {
+        const behind = want.onFailure === 'block' ? h.timeout !== want.timeout : typeof h.timeout !== 'number' || h.timeout < want.timeout;
+        if (behind) { updated.push({ event, command, from: h.timeout ?? 'none', to: want.timeout }); h.timeout = want.timeout; }
+      }
+      if (typeof group.matcher !== 'string') continue;
+      for (const g of list) {
+        // An omitted, empty or wildcard matcher already covers every tool.
+        if (!Array.isArray(g?.hooks) || !g.hooks.some((h) => h?.command === command) || typeof g.matcher !== 'string' || !g.matcher || g.matcher === '*') continue;
+        if (!PLAIN_MATCHER.test(g.matcher)) { add(`hook matcher kept ${event} ${command}: not a plain tool list`); continue; }
+        const wantNames = group.matcher.split('|');
+        const have = g.matcher.split('|');
+        if (!wantNames.some((m) => !have.includes(m))) continue;
+        // Ownership is the command on this event: the same script the owner registered on another event is theirs. A guard keeps
+        // the exact matcher the doctor checks, so a group that holds one is never widened.
+        const owned = g.hooks.map((h) => wanted.find((w) => w.event === event && w.command === h?.command));
+        if (owned.some((w) => !w)) { add(`hook matcher kept ${event} ${command}: group shared with a non-Kaizen hook`); continue; }
+        if (owned.some((w) => w.group.hooks[0].onFailure === 'block')) { add(`hook matcher kept ${event} ${command}: group holds a guard`); continue; }
+        const merged = [...wantNames, ...have.filter((m) => !wantNames.includes(m))].join('|');
+        updated.push({ event, command, what: 'matcher', from: g.matcher, to: merged });
+        g.matcher = merged;
+      }
       continue;
     }
     list.push(group);
     added.push({ event, command });
   }
   const lines = [...removed.map((h) => `remove hook ${h.event} ${h.matcher} ${h.command}`),
-    ...foreign.flatMap((f) => f.group.hooks.map((h) => `remove hook ${f.event} ${f.group.matcher || '*'} ${h.command}`)), ...added.map((h) => `hook add ${h.event} ${h.command}`), ...updated.map((h) => `hook update ${h.event} ${h.command} timeout ${h.from} -> ${h.to}`)];
+    ...foreign.flatMap((f) => f.group.hooks.map((h) => `remove hook ${f.event} ${f.group.matcher || '*'} ${h.command}`)), ...added.map((h) => `hook add ${h.event} ${h.command}`), ...updated.map((h) => `hook update ${h.event} ${h.command} ${h.what ?? 'timeout'} ${h.from} -> ${h.to}`)];
 
   // Output style: set only when the overlay names one and the owner has not changed what we set; the manifest keeps the old
   // value so uninstall can put it back. A run that names none (or a plain rerun) leaves the setting and its record alone.

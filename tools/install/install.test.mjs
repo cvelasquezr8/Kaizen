@@ -1656,6 +1656,183 @@ test('a reinstall moves guard entries to the snippet timeout and prints hook upd
   assert.equal(read(settingsFile), settled);
 });
 
+// ---- advisory hook timeouts (raise only) and matchers (additive) follow the snippet ----
+const memcheckGroup = (s) => s.hooks.PreToolUse.find((g) => g.hooks.some((h) => h.command.includes('/hooks/memcheck-hook/')));
+const updateLines = (out) => out.split('\n').filter((l) => l.startsWith('hook update '));
+
+async function installed(mutate) {
+  const root = fakeRoot();
+  const { target } = profile();
+  write(`${target}/settings.json`, settingsText(SETTINGS));
+  assert.equal((await step(root, yes(target), 0)).code, 0);
+  const file = `${target}/settings.json`;
+  const s = json(file);
+  mutate(s, target);
+  write(file, settingsText(s));
+  return { root, target, file };
+}
+
+test('a reinstall raises an advisory hook timeout that is below the snippet and prints hook update', async () => {
+  const { root, target, file } = await installed((s) => { memcheckGroup(s).hooks[0].timeout = 30; });
+  const command = `node "${guardScript(target, 'memcheck-hook')}"`;
+  const plan = await step(root, ['--target', target, '--plan'], 1);
+  assert.deepEqual(updateLines(plan.out), [`hook update PreToolUse ${command} timeout 30 -> 600`]);
+  const applied = await step(root, yes(target), 2);
+  assert.equal(applied.code, 0, applied.out + applied.err);
+  assert.equal(memcheckGroup(json(file)).hooks[0].timeout, 600);
+  const settled = read(file);
+  const again = await step(root, yes(target), 3);
+  assert.doesNotMatch(again.out, /^hook update /m);
+  assert.equal(read(file), settled);
+});
+
+test('a reinstall sets a missing advisory hook timeout and keeps a higher one', async () => {
+  const { root, target, file } = await installed((s) => {
+    delete memcheckGroup(s).hooks[0].timeout;
+    s.hooks.InstructionsLoaded[0].hooks[0].timeout = 99;
+  });
+  const command = `node "${guardScript(target, 'memcheck-hook')}"`;
+  const applied = await step(root, yes(target), 1);
+  assert.deepEqual(updateLines(applied.out), [`hook update PreToolUse ${command} timeout none -> 600`]);
+  const now = json(file);
+  assert.equal(memcheckGroup(now).hooks[0].timeout, 600);
+  assert.equal(now.hooks.InstructionsLoaded[0].hooks[0].timeout, 99);
+});
+
+test('a hook reinstall adds the snippet matcher alternatives, keeps the owner extras and then changes nothing', async () => {
+  const { root, target, file } = await installed((s) => { memcheckGroup(s).matcher = 'Agent|Task|Bash|MyTool'; });
+  const command = `node "${guardScript(target, 'memcheck-hook')}"`;
+  const plan = await step(root, ['--target', target, '--plan'], 1);
+  assert.deepEqual(updateLines(plan.out), [`hook update PreToolUse ${command} matcher Agent|Task|Bash|MyTool -> Agent|Task|Bash|PowerShell|MyTool`]);
+  const applied = await step(root, yes(target), 2);
+  assert.equal(applied.code, 0, applied.out + applied.err);
+  assert.equal(memcheckGroup(json(file)).matcher, 'Agent|Task|Bash|PowerShell|MyTool');
+  const settled = read(file);
+  const again = await step(root, yes(target), 3);
+  assert.doesNotMatch(again.out, /^hook update /m);
+  assert.equal(read(file), settled);
+});
+
+test('a hook matcher that already covers the snippet alternatives is left alone', async () => {
+  const { root, target, file } = await installed((s) => { memcheckGroup(s).matcher = 'PowerShell|Bash|Task|Agent|Extra'; });
+  const before = read(file);
+  const applied = await step(root, yes(target), 1);
+  assert.doesNotMatch(applied.out, /^hook update /m);
+  assert.equal(read(file), before);
+});
+
+test('a group shared with a non-Kaizen hook keeps its matcher and the plan says so', async () => {
+  const { root, target, file } = await installed((s) => {
+    const g = memcheckGroup(s);
+    g.matcher = 'Agent|Task|Bash';
+    g.hooks.push({ type: 'command', command: 'echo owner', timeout: 7 });
+  });
+  const command = `node "${guardScript(target, 'memcheck-hook')}"`;
+  const plan = await step(root, ['--target', target, '--plan'], 1);
+  assert.deepEqual(updateLines(plan.out).filter((l) => l.includes(' matcher ')), []);
+  assert.match(plan.out, new RegExp(`^hook matcher kept PreToolUse ${command.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}: group shared with a non-Kaizen hook$`, 'm'));
+  const applied = await step(root, yes(target), 2);
+  assert.equal(applied.code, 0, applied.out + applied.err);
+  const g = memcheckGroup(json(file));
+  assert.equal(g.matcher, 'Agent|Task|Bash');
+  assert.deepEqual(g.hooks.at(-1), { type: 'command', command: 'echo owner', timeout: 7 });
+});
+
+const kept = (command) => new RegExp(`^hook matcher kept PreToolUse ${command.replace(/[.*+?^${}()|[\]\\]/g, (c) => `\\${c}`)}: not a plain tool list$`, 'm');
+
+test('a hook matcher that is a wildcard, omitted or empty is kept byte for byte and silently', async () => {
+  for (const matcher of ['*', '', undefined]) {
+    const { root, target, file } = await installed((s) => { const g = memcheckGroup(s); if (matcher === undefined) delete g.matcher; else g.matcher = matcher; });
+    const before = read(file);
+    const applied = await step(root, yes(target), 1);
+    assert.equal(applied.code, 0, applied.out + applied.err);
+    assert.doesNotMatch(applied.out, /^hook (update [^\n]* matcher |matcher kept)/m, String(matcher));
+    assert.equal(read(file), before, String(matcher));
+  }
+});
+
+test('a hook matcher with regex syntax or commas is kept byte for byte with a note', async () => {
+  for (const matcher of ['(Agent|Task)|Bash', 'Agent,Task,Bash', 'Agent|Task|Bash.*']) {
+    const { root, target, file } = await installed((s) => { memcheckGroup(s).matcher = matcher; });
+    const command = `node "${guardScript(target, 'memcheck-hook')}"`;
+    const before = read(file);
+    const applied = await step(root, yes(target), 1);
+    assert.equal(applied.code, 0, applied.out + applied.err);
+    assert.match(applied.out, kept(command), matcher);
+    assert.doesNotMatch(applied.out, /^hook update [^\n]* matcher /m, matcher);
+    assert.equal(read(file), before, matcher);
+  }
+});
+
+test('a hook guard group keeps its exact matcher and its block settings, and still follows the snippet timeout', async () => {
+  const isDanger = (x) => x.hooks.some((h) => h.command.includes('/hooks/danger-guard/'));
+  const { root, target, file } = await installed((s) => { const g = s.hooks.PreToolUse.find(isDanger); g.matcher = 'Bash'; g.hooks[0].timeout = 90; });
+  const applied = await step(root, yes(target), 1);
+  assert.match(applied.out, /^hook update PreToolUse [^\n]*danger-guard[^\n]* timeout 90 -> 15$/m);
+  assert.match(applied.out, /^hook matcher kept PreToolUse [^\n]*danger-guard[^\n]*: group holds a guard$/m);
+  const g = json(file).hooks.PreToolUse.find(isDanger);
+  assert.equal(g.matcher, 'Bash');
+  assert.equal(g.hooks[0].onFailure, 'block');
+  assert.equal(g.hooks[0].timeout, 15);
+});
+
+test('a hook group that holds a guard and memcheck-hook is not widened, the doctor passes and the exit code is 0', async () => {
+  const isDanger = (x) => x.hooks.some((h) => h.command.includes('/hooks/danger-guard/'));
+  const { root, target, file } = await installed((s) => {
+    const memcheck = memcheckGroup(s);
+    s.hooks.PreToolUse.splice(s.hooks.PreToolUse.indexOf(memcheck), 1);
+    memcheck.hooks[0].timeout = 30;
+    s.hooks.PreToolUse.find(isDanger).hooks.push(memcheck.hooks[0]);
+  });
+  const applied = await step(root, yes(target), 1);
+  assert.equal(applied.code, 0, applied.out + applied.err);
+  assert.match(applied.out, /^hook update PreToolUse [^\n]*memcheck-hook[^\n]* timeout 30 -> 600$/m);
+  assert.doesNotMatch(applied.out, /^hook update [^\n]* matcher /m);
+  const g = json(file).hooks.PreToolUse.find(isDanger);
+  assert.equal(g.matcher, 'Bash|PowerShell');
+  assert.equal(g.hooks.find((h) => h.command.includes('/hooks/memcheck-hook/')).timeout, 600);
+  const settled = read(file);
+  assert.equal((await step(root, yes(target), 2)).code, 0);
+  assert.equal(read(file), settled);
+});
+
+test('a hook command the owner registered on another event does not make its group widenable', async () => {
+  const { root, target, file } = await installed((s) => {
+    const failure = s.hooks.PostToolUseFailure[0];
+    failure.matcher = 'Agent|Task';
+    failure.hooks.push({ type: 'command', command: s.hooks.PostToolUse[0].hooks[0].command, asyncRewake: true, timeout: 14400 });
+  });
+  const before = json(file).hooks.PostToolUseFailure[0];
+  const applied = await step(root, yes(target), 1);
+  assert.equal(applied.code, 0, applied.out + applied.err);
+  assert.match(applied.out, /^hook matcher kept PostToolUseFailure [^\n]*memcheck-release[^\n]*: group shared with a non-Kaizen hook$/m);
+  assert.deepEqual(json(file).hooks.PostToolUseFailure[0], before);
+});
+
+test('a hook shared group prints no note when nothing would be added, or when its matcher is omitted', async () => {
+  for (const matcher of ['PowerShell|Bash|Task|Agent|Extra', undefined]) {
+    const { root, target, file } = await installed((s) => {
+      const g = memcheckGroup(s);
+      if (matcher === undefined) delete g.matcher; else g.matcher = matcher;
+      g.hooks.push({ type: 'command', command: 'echo owner', timeout: 7 });
+    });
+    const before = read(file);
+    const applied = await step(root, yes(target), 1);
+    assert.doesNotMatch(applied.out, /^hook matcher kept/m, String(matcher));
+    assert.equal(read(file), before, String(matcher));
+  }
+});
+
+test('a non-Kaizen hook is never touched by hook updates', async () => {
+  const { root, target, file } = await installed((s) => {
+    memcheckGroup(s).hooks[0].timeout = 30;
+    s.hooks.PreToolUse.push({ matcher: 'Bash', hooks: [{ type: 'command', command: 'echo owner', timeout: 1 }] });
+  });
+  const applied = await step(root, yes(target), 1);
+  assert.equal(applied.code, 0, applied.out + applied.err);
+  assert.deepEqual(json(file).hooks.PreToolUse.at(-1), { matcher: 'Bash', hooks: [{ type: 'command', command: 'echo owner', timeout: 1 }] });
+});
+
 test('with no earlier manifest an entry that already runs a wanted command is replaced by the snippet entry and recorded', async () => {
   const root = fakeRoot();
   const { target } = profile();
