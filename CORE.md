@@ -111,5 +111,4 @@ Pick one lane per request. Name it in one line before acting (`Kaizen: Answer`, 
 | Templates for goal, brief, gaps, task table, audit | `templates/` |
 | Future plans | `ROADMAP.md` |
 | Why the method changed | `CHANGELOG.md` |
-| The owner's profile, stack and experience | The owner profile file, for example `~/.claude/about-me.md` |
 | Rules that apply only to this project | `.kaizen/overrides.md` in the project root, when it exists (it survives core refresh and reinstall) |

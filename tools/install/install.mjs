@@ -9,7 +9,7 @@
 // the Kaizen files; see tools/install/deps.mjs. A scratch or project target never runs the tool layer.
 // Owned paths (all relative to the target): the core block in CLAUDE.md, skills/<name>/**, agents/*, kaizen/hooks/**,
 // kaizen/tools/**, the Kaizen hook entries of settings.json and kaizen/manifest.json. Nothing else is ever touched.
-// With --overlay <dir> (a private folder with owner-rules.md, about-me.md, RTK.md and output-styles/*.md) CLAUDE.md is the owner
+// With --overlay <dir> (a private folder with owner-rules.md, RTK.md and output-styles/*.md) CLAUDE.md is the owner
 // text plus the core block, and the other overlay files are owned files too. The overlay can also name an output style
 // (the outputStyle of a settings.json fragment, or the name: of its only output-styles/*.md): it is set in settings.json.
 import crypto from 'node:crypto';
@@ -34,7 +34,7 @@ const RETIRED = ['gentle-ai-explore.md', 'qa-runner-haiku.md'];
 const USAGE = 'usage: node tools/install/install.mjs [--target <dir>] [--overlay <dir>] [--plan] [--yes] [--uninstall]';
 const NO_RULES = 'overlay has no owner-rules.md, stopped';
 const BAD_FRAGMENT = 'overlay settings.json must be an object whose outputStyle is a non-empty string, stopped';
-const isOverlayPath = (rel) => rel === 'about-me.md' || rel === 'RTK.md' || rel.startsWith('output-styles/');
+const isOverlayPath = (rel) => rel === 'RTK.md' || rel.startsWith('output-styles/');
 const KAIZEN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..').replace(/\\/g, '/');
 
 // True when one folder is the other or holds it (links resolved, case-insensitive on Windows).
@@ -115,7 +115,7 @@ function readOverlay(dir) {
   };
   scan('');
   if (!all.includes('owner-rules.md')) throw new Stop(NO_RULES);
-  const files = new Map(all.filter((r) => r === 'about-me.md' || r === 'RTK.md' || (r.startsWith('output-styles/') && r.endsWith('.md'))).map((r) => [r, `${dir}/${r}`]));
+  const files = new Map(all.filter((r) => r === 'RTK.md' || (r.startsWith('output-styles/') && r.endsWith('.md'))).map((r) => [r, `${dir}/${r}`]));
 
   // The output style the overlay names: the outputStyle of its settings.json fragment (the only key honored, the others are
   // reported), else the name: of its only output-styles/*.md.
