@@ -150,7 +150,7 @@ test('missing adapters print MISSING with the fallback that applies and still ex
   const r = run(p);
   assert.equal(r.code, 0, r.out + r.err);
   assert.match(line(r, 'engram') ?? '', /^OK engram:/);
-  assert.match(line(r, 'codex') ?? '', /^MISSING codex: .*validator/);
+  assert.match(line(r, 'codex') ?? '', /^MISSING codex: .*critic/);
   assert.match(line(r, 'rtk') ?? '', /^MISSING rtk: .*none needed/);
   assert.match(line(r, 'gh') ?? '', /^MISSING gh: .*none needed/);
   assert.match(line(r, 'ccstatusline') ?? '', /^MISSING ccstatusline: .*optional/);

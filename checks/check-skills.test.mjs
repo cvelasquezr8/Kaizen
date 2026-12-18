@@ -215,7 +215,7 @@ const DC_RULES = [
   ['S6 blocking mapping', 'HOLD or REDESIGN in either cycle, and any product or business question, are blocking'],
 ];
 // Substring locks cannot catch added or contradictory text, so the whole file is pinned too.
-const DC_SKILL_SHA256 = '067e3f4908729a3e92ee03087b6d58e5b9cb40b3ff6e4d490168c3752731c3b9';
+const DC_SKILL_SHA256 = 'ed398acfba4af0e2ba11562efdd742a6d7e731c416115cf695b1a775fb9135ed';
 const dcText = () => fs.readFileSync(`${REPO}/skills/decision-challenge/SKILL.md`, 'utf8');
 const dcMissing = (text) => DC_RULES.filter(([, s]) => !text.replace(/\r\n/g, '\n').includes(s)).map(([label]) => label);
 
