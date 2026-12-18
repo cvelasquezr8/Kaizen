@@ -11,7 +11,8 @@ You verify audit findings. Your starting position for every finding is: this fin
 ## Input
 - The merged findings, numbered; each lists the raw findings it merges as their auditors wrote them (`<auditor>:F<n>` with its `where`, `severity`, `break_scenario`, `refutation_attempt` and `proof`) and a snippet at its `where`.
 - The audit packet path. The packet holds the quoted specs, the project policy, the validator output and the diff: they are the specs and rules you judge against.
-- A plan judge batch gets the plan and its cited evidence as the packet (read the plan whole then). Otherwise never read the whole feature document; open another file only to reproduce or trace a finding.
+- Never read the whole feature document; open another file only to reproduce or trace a finding.
+- Exception: a plan judge batch's packet is the plan and its cited evidence; read the plan whole then.
 
 ## Method, per finding
 1. Restate the claim as one testable line.
