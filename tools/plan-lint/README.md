@@ -3,12 +3,12 @@ Lints a feature document or a STATUS.md board against the task-table rules, and 
 
 ```
 node tools/plan-lint/plan-lint.mjs <file>... [--repo <dir>]... [--gate] [--proofs]
-node tools/plan-lint/plan-lint.mjs --score <report>
+node tools/plan-lint/plan-lint.mjs --score <report> [--verdicts <verifier report>]
 node tools/plan-lint/plan-lint.mjs --prove <out> --mutant "<what is broken>" -- "<command>"
 ```
 - Kind per file: a `## Tasks` or `## Task table` heading outside fences is a plan; else a table with Task and State columns is a board; else notes. A fourth outcome, could not check, is below.
 - `--repo` (repeatable) names the repos to search. Default: the git top level of the file's folder. A path that is not a git repo makes its claims unverifiable; it never crashes the run.
-- `--gate` adds the gate rules below to every file of kind plan; boards and notes get nothing more. `--proofs` adds the `no-fail-proof` rule (alone or with `--gate`). `--score <report>` and `--prove <out>` are separate modes (see Score and Fail proofs).
+- `--gate` adds the gate rules below to every file of kind plan; boards and notes get nothing more. `--proofs` adds the `no-fail-proof` rule (alone or with `--gate`). `--score <report>` (with its `--verdicts <verifier report>`) and `--prove <out>` are separate modes (see Score and Fail proofs).
 
 ## Rules
 Rows whose State starts with `dropped` are skipped and cover no spec. Fenced blocks and inline code never produce findings or claims.
@@ -50,11 +50,18 @@ A judge scores a validator 0 when it can false-succeed. The answer is proof: run
 - Exit codes of `--prove`: `0` the command failed as expected (`prove: FAILED AS EXPECTED (exit <n>) -> <out>`); `1` it passed on the mutant (`prove: the command passed on the mutant; it cannot be shown to fail`, the file is still written) or was ended by a signal (not a valid proof; the file is still written); `2` usage (no `<out>`, no or empty `--mutant`, no `--`, empty command, or combined with files, `--gate`, `--proofs` or `--score`) or more than one argument after `--` (`prove: pass the command as one quoted argument`); `3` bash could not be started.
 
 ## Score (--score)
-Reads a plan judge report and computes the total itself: the nine rubric rows, gates (a) to (g) and the stated total. Rows and gates are read only from table rows (`|`) and list items (`-`, `*`, `+`, `1.`), never from paragraphs or headings. In a table row the score is read only from the first cell after the row-name cell; in a list item from the rest of its text. A score is `x/y`, else `full`, `half`, `zero`, else the first number. A gate verdict is the first word after the gate letter (a list item) or the first cell after the label cell (a table row) and must be exactly `PASS` or `FAIL` (bold allowed); `- (a) Expected PASS; actual FAIL` is not a gate line. Only one report, no other file, no `--gate` and no `--proofs`. Output, problems first:
+Reads a plan judge report and computes the total itself: the nine rubric rows, gates (a) to (g), gate (h) when the report has it, and the stated total. Rows and gates are read only from table rows (`|`) and list items (`-`, `*`, `+`, `1.`), never from paragraphs or headings. In a table row the score is read only from the first cell after the row-name cell; in a list item from the rest of its text. A score is `x/y`, else `full`, `half`, `zero`, else the first number. A gate verdict is the first word after the gate letter (a list item) or the first cell after the label cell (a table row) and must be exactly `PASS` or `FAIL` (bold allowed); `- (a) Expected PASS; actual FAIL` is not a gate line. Only one report (and its `--verdicts` file), no other file, no `--gate` and no `--proofs`. Output, problems first:
 - `bad-denominator: <row> x/y (rubric <points>)`, `bad-score: <row> x/y` (a score that is not 0, half the points or the full points: not approved), `missing: <row>`, `missing: gate (<letter>)`.
 - `mismatch: stated <m>, rows sum <n>` when the stated total differs from the rows by more than 0.001.
-- `plan-score: <n>/100; stated <m|none>; gates <p> PASS <f> FAIL; APPROVED|NOT APPROVED`. APPROVED needs 90 or more and seven PASS gates.
-- Exit `0` approved and consistent; `1` not approved, a mismatch, a bad denominator or a bad score; `2` usage; `3` a row or gate is missing, or the report is unreadable (`plan-score: COULD NOT CHECK (<reason>)`).
+- `plan-score: <n>/100; stated <m|none>; gates <p> PASS <f> FAIL; APPROVED|NOT APPROVED`. APPROVED needs 90 or more and every gate PASS: (a) to (g), and (h) when the report has it (a report without (h) is not `missing`).
+- Exit `0` approved and consistent; `1` not approved, a mismatch, a bad denominator, a bad score or a bad cut; `2` usage; `3` a row or gate is missing, a cutting finding is unverified, or the report or verdicts file is unreadable (`plan-score: COULD NOT CHECK (<reason>)`).
+
+With `--verdicts <verifier report>` only the findings the finding verifier confirmed cut the score; without it nothing is restored and the lines above are all there is. `--verdicts` needs `--score` and a value.
+- Judge report finding: a list item or heading whose text starts with an id (`B1`, `F3`, `M12`; `#`, `*` and `_` allowed before it) and whose first line holds `cuts: <target>[, <target>...]`. A target is a rubric row name (any case, exact) or `gate (<a-h>)`; the list ends at the first `.` followed by a space, `*`, `_` or the end of the line, or at a `;`. A finding with no `cuts:` on its first line is an advisory and cuts nothing.
+- Verifier report: an entry `U<n> <text> - CONFIRMED|REFUTED|UNPROVEN` (more text may follow the verdict), then a `sources:` line of `<auditor>:<id>` entries separated by commas and ended by a `;` or the end of the line. A finding id takes the verdict of the first entry whose sources name it.
+- Per rubric row the judge scored below full: no CONFIRMED cutting finding restores it to full; every cutting finding CONFIRMED keeps the judge's score; some CONFIRMED and some not turns a zero into half and leaves a half as it is. A row with a `bad-score` or `bad-denominator` is not touched, and a CONFIRMED finding on a full row changes nothing. A gate FAIL stays only when a CONFIRMED finding cuts it, else it becomes PASS.
+- Output, before the `plan-score:` line: `restored: <row> <judge>/<points> -> <new>/<points>` per changed row, `restored: gate (<letter>) FAIL -> PASS` per restored gate, then `verdicts: <n> cutting findings, <k> confirmed, <r> refuted, <u> unproven`. The `plan-score:` line is computed from the adjusted rows and gates; the stated total is still compared with the judge's own rows, so a restore never adds a `mismatch`.
+- `unverified: <id>` for a cutting finding no verifier entry names (exit `3`; nothing is restored and there is no `verdicts:` line), and `bad-cut: <id> <target>` for a target that is no rubric row or gate (exit `1`, not approved).
 
 ## Claims
 Judged per sentence, outside fences and inline code. A sentence ends after `.` or `;` plus a space and at a table cell separator `|`, and it continues across the soft-wrapped lines of one paragraph (a blank line, heading, table row, fence or list item starts a new block). The finding or claim is reported on the line where the sha or the `GAP` word sits. Push wording: when a sentence holds only one polarity (only `pushed`, or only negated forms) every sha in it takes that status; when it holds both, each sha takes the wording of its own clause (cut at `,`, `;`, `and`, `but`, `while`, `whereas`, `though`, `although`, `yet`), and a sha in a clause with no push wording is a plain sha claim. A last-commit phrase claims the first sha after it in the same sentence (commas between are fine); other shas there are plain sha claims. In a plan, only sha existence is read in the Log. Verdicts: holds, stale, unverifiable. A stale claim fails the file; unverifiable never does and is only counted.
@@ -71,7 +78,7 @@ One line per finding `<file>:<line>: <rule>: <message>` and per stale claim `<fi
 Exit codes:
 - `0` pass.
 - `1` fail: any finding or stale claim in any file (wins over 3).
-- `2` usage error: no file, an unknown option, `--repo` or `--score` without a value, `--score` with another file, `--gate` or `--proofs`, or a bad `--prove` call.
+- `2` usage error: no file, an unknown option, `--repo`, `--score` or `--verdicts` without a value, `--verdicts` without `--score`, `--score` with another file, `--gate` or `--proofs`, or a bad `--prove` call.
 - `3` could not check: no failure, but a file is missing or unreadable, a `## Tasks` section has no table (list-shaped plans are not linted), or a notes file holds no claim at all.
 
 ## Limits
@@ -80,6 +87,6 @@ Exit codes:
 - A plan whose tasks are a list, not a table, is could not check.
 - A locator path holding spaces is read only as a whole backticked span `path:N` or `path:N-M`; outside backticks it is cut at the first space.
 
-Exports for other tools: `parsePlan(text)`, `lintText(text, kind)`, `checkClaims(text, kind, repos)`, `main(argv)`; `gateText(text, { file, repos })` and `proofsText(text, { file, repos })` from `gate.mjs`; `RUBRIC` and `scoreText(text)` from `score.mjs`.
+Exports for other tools: `parsePlan(text)`, `lintText(text, kind)`, `checkClaims(text, kind, repos)`, `main(argv)`; `gateText(text, { file, repos })` and `proofsText(text, { file, repos })` from `gate.mjs`; `RUBRIC`, `scoreText(text)` and `scoreVerdicts(reportText, verdictsText)` from `score.mjs`.
 
 Test: `node --test tools/plan-lint/plan-lint.test.mjs tools/plan-lint/gate.test.mjs tools/plan-lint/score.test.mjs` (builds throw-away git repos and plans in the temp folder).

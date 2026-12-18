@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { RUBRIC, scoreText } from './score.mjs';
+import { RUBRIC, scoreText, scoreVerdicts } from './score.mjs';
 
 const script = fileURLToPath(new URL('./plan-lint.mjs', import.meta.url));
 const planning = fileURLToPath(new URL('../../method/planning.md', import.meta.url));
@@ -205,4 +205,155 @@ test('a gate verdict is the first word after the gate letter and must be exactly
   assert.equal(cell.gates.a, 'PASS');
   assert.equal(cell.gates.b, 'PASS');
   assert.equal(cell.gates.c, 'FAIL', 'a table row whose first cell after the label is not PASS or FAIL is not a gate line');
+});
+
+// Judge reports whose findings carry `cuts:`, and the verifier report that judges them.
+const gatesH = (v = 'PASS') => gatesDash() + `\n- **(h) ${v}** — a reason.`;
+const cellsWith = (k, cell) => FULL.map((c, i) => (i === k ? cell : c));
+const cut = (id, targets) => `- ${id} cuts: ${targets}. a reason.`;
+const judged = (cells, findings, gates = gatesDash()) => {
+  const body = [gates, table(cells), '', ...findings].join('\n');
+  return `${body}\nTotal: ${scoreText(body).sum}/100`;
+};
+const verdicts = (...entries) => entries.map(([n, id, v]) => `U${n} the finding, checked - ${v}\n   sources: judge:${id}; where: the plan`).join('\n');
+
+test('verdicts: refuted-only cut is restored to full', () => {
+  const r = scoreVerdicts(judged(cellsWith(0, '5/10'), [cut('B1', 'Goal clarity')]), verdicts([1, 'B1', 'REFUTED']));
+  assert.equal(r.rows[0].score, 10);
+  assert.equal(r.sum, 100);
+  assert.deepEqual(r.lines, ['restored: Goal clarity 5/10 -> 10/10', 'verdicts: 1 cutting findings, 0 confirmed, 1 refuted, 0 unproven', 'plan-score: 100/100; stated 95; gates 7 PASS 0 FAIL; APPROVED']);
+  assert.equal(r.exit, 0);
+  const unproven = scoreVerdicts(judged(cellsWith(2, '0/15'), [cut('B1', 'Validator quality')]), verdicts([1, 'B1', 'UNPROVEN']));
+  assert.deepEqual(unproven.lines, ['restored: Validator quality 0/15 -> 15/15', 'verdicts: 1 cutting findings, 0 confirmed, 0 refuted, 1 unproven', 'plan-score: 100/100; stated 85; gates 7 PASS 0 FAIL; APPROVED']);
+});
+
+test('verdicts: confirmed finding keeps the cut', () => {
+  const r = scoreVerdicts(judged(cellsWith(2, '0/15'), [cut('B1', 'Validator quality')]), verdicts([1, 'B1', 'CONFIRMED']));
+  assert.equal(r.rows[2].score, 0);
+  assert.deepEqual(r.lines, ['verdicts: 1 cutting findings, 1 confirmed, 0 refuted, 0 unproven', 'plan-score: 85/100; stated 85; gates 7 PASS 0 FAIL; NOT APPROVED']);
+  assert.equal(r.exit, 1);
+});
+
+test('verdicts: zero row with partly refuted cuts becomes half', () => {
+  const r = scoreVerdicts(judged(cellsWith(2, '0/15'), [cut('B1', 'Validator quality'), cut('B2', 'Validator quality')]), verdicts([1, 'B1', 'CONFIRMED'], [2, 'B2', 'REFUTED']));
+  assert.equal(r.rows[2].score, 7.5);
+  assert.deepEqual(r.lines, ['restored: Validator quality 0/15 -> 7.5/15', 'verdicts: 2 cutting findings, 1 confirmed, 1 refuted, 0 unproven', 'plan-score: 92.5/100; stated 85; gates 7 PASS 0 FAIL; APPROVED']);
+  assert.equal(r.exit, 0);
+});
+
+test('verdicts: confirmed finding on a full row changes nothing', () => {
+  const r = scoreVerdicts(judged(FULL, [cut('B1', 'Goal clarity')]), verdicts([1, 'B1', 'CONFIRMED']));
+  assert.equal(r.sum, 100);
+  assert.deepEqual(r.lines, ['verdicts: 1 cutting findings, 1 confirmed, 0 refuted, 0 unproven', 'plan-score: 100/100; stated 100; gates 7 PASS 0 FAIL; APPROVED']);
+  assert.equal(r.exit, 0);
+});
+
+test('verdicts: half row with partly refuted cuts stays half', () => {
+  const r = scoreVerdicts(judged(cellsWith(2, '7.5/15'), [cut('B1', 'Validator quality'), cut('B2', 'Validator quality')]), verdicts([1, 'B1', 'CONFIRMED'], [2, 'B2', 'UNPROVEN']));
+  assert.equal(r.rows[2].score, 7.5);
+  assert.deepEqual(r.lines, ['verdicts: 2 cutting findings, 1 confirmed, 0 refuted, 1 unproven', 'plan-score: 92.5/100; stated 92.5; gates 7 PASS 0 FAIL; APPROVED']);
+});
+
+test('verdicts: gate fail cut by a confirmed finding stays fail', () => {
+  const r = scoreVerdicts(judged(FULL, [cut('B1', 'gate (c)')], gatesDash().replace('(c) PASS', '(c) FAIL')), verdicts([1, 'B1', 'CONFIRMED']));
+  assert.equal(r.gates.c, 'FAIL');
+  assert.deepEqual(r.lines, ['verdicts: 1 cutting findings, 1 confirmed, 0 refuted, 0 unproven', 'plan-score: 100/100; stated 100; gates 6 PASS 1 FAIL; NOT APPROVED']);
+  assert.equal(r.exit, 1);
+});
+
+test('verdicts: gate fail without confirmed finding passes', () => {
+  const failC = gatesDash().replace('(c) PASS', '(c) FAIL');
+  const r = scoreVerdicts(judged(FULL, [cut('B1', 'Gate (C)')], failC), verdicts([1, 'B1', 'REFUTED']));
+  assert.equal(r.gates.c, 'PASS');
+  assert.deepEqual(r.lines, ['restored: gate (c) FAIL -> PASS', 'verdicts: 1 cutting findings, 0 confirmed, 1 refuted, 0 unproven', 'plan-score: 100/100; stated 100; gates 7 PASS 0 FAIL; APPROVED']);
+  assert.equal(r.exit, 0);
+  const none = scoreVerdicts(judged(FULL, [], failC), '');
+  assert.deepEqual(none.lines, ['restored: gate (c) FAIL -> PASS', 'verdicts: 0 cutting findings, 0 confirmed, 0 refuted, 0 unproven', 'plan-score: 100/100; stated 100; gates 7 PASS 0 FAIL; APPROVED']);
+});
+
+test('verdicts: gate h fail without confirmed finding passes', () => {
+  const report = judged(FULL, [cut('B1', 'gate (h)')], gatesH('FAIL'));
+  assert.match(scoreText(report).lines.at(-1), /gates 7 PASS 1 FAIL; NOT APPROVED$/);
+  const r = scoreVerdicts(report, verdicts([1, 'B1', 'REFUTED']));
+  assert.equal(r.gates.h, 'PASS');
+  assert.deepEqual(r.lines, ['restored: gate (h) FAIL -> PASS', 'verdicts: 1 cutting findings, 0 confirmed, 1 refuted, 0 unproven', 'plan-score: 100/100; stated 100; gates 8 PASS 0 FAIL; APPROVED']);
+  assert.equal(r.exit, 0);
+  assert.equal(scoreVerdicts(report, verdicts([1, 'B1', 'CONFIRMED'])).gates.h, 'FAIL');
+});
+
+test('verdicts: finding without cuts is advisory', () => {
+  const findings = ['- B1 Goal clarity is thin, but nothing is cut for it.', '- B2 a thin point whose cut sits on its second line.', '  cuts: Goal clarity'];
+  const r = scoreVerdicts(judged(cellsWith(0, '5/10'), findings), verdicts([1, 'B1', 'CONFIRMED'], [2, 'B2', 'CONFIRMED']));
+  assert.equal(r.rows[0].score, 10);
+  assert.deepEqual(r.lines, ['restored: Goal clarity 5/10 -> 10/10', 'verdicts: 0 cutting findings, 0 confirmed, 0 refuted, 0 unproven', 'plan-score: 100/100; stated 95; gates 7 PASS 0 FAIL; APPROVED']);
+});
+
+test('verdicts: heading and bold finding ids are read', () => {
+  const findings = ['### F3 cuts: goal clarity, SIZE. a reason.', '**B2 cuts: Rollback.** a reason.', '- **M12** cuts: Validator quality. a reason.'];
+  const report = judged(['5/10', '10/10', '7.5/15', '10/10', '10/10', '10/10', '15/15', '5/10', '0/10'], findings);
+  const text = 'U1 first - REFUTED\n   sources: judge:F3, critic:B2; where: the plan\nU2 second - REFUTED (scoped: part of it holds)\n   sources: judge:M12';
+  const r = scoreVerdicts(report, text);
+  assert.deepEqual(r.lines, [
+    'restored: Goal clarity 5/10 -> 10/10',
+    'restored: Validator quality 7.5/15 -> 15/15',
+    'restored: Size 5/10 -> 10/10',
+    'restored: Rollback 0/10 -> 10/10',
+    'verdicts: 3 cutting findings, 0 confirmed, 3 refuted, 0 unproven',
+    'plan-score: 100/100; stated 72.5; gates 7 PASS 0 FAIL; APPROVED',
+  ]);
+});
+
+test('verdicts: restored report that reaches 90 exits 0', () => {
+  const half = ['5/10', '5/10', '7.5/15', '5/10', '5/10', '5/10', '7.5/15', '5/10', '5/10'];
+  const report = judged(half, [cut('B1', NAMES.join(', '))]);
+  const r = scoreVerdicts(report, verdicts([1, 'B1', 'REFUTED']));
+  assert.equal(r.exit, 0, r.lines.join('\n'));
+  assert.equal(r.status, 'APPROVED');
+  assert.equal(r.lines.some((l) => l.startsWith('mismatch')), false);
+  const run = cli(['--score', save('half.md', report), '--verdicts', save('half-verdicts.md', verdicts([1, 'B1', 'REFUTED']))]);
+  assert.equal(run.status, 0, run.stdout + run.stderr);
+  assert.match(run.stdout, /plan-score: 100\/100; stated 50; gates 7 PASS 0 FAIL; APPROVED\r?\n$/);
+});
+
+test('verdicts: unverified cutting finding could not check', () => {
+  const report = judged(cellsWith(0, '5/10'), [cut('B1', 'Goal clarity')]);
+  const r = scoreVerdicts(report, verdicts([1, 'B9', 'REFUTED']));
+  assert.ok(r.lines.includes('unverified: B1'), r.lines.join('\n'));
+  assert.equal(r.exit, 3);
+  assert.equal(r.status, 'NOT APPROVED');
+  const run = cli(['--score', save('open.md', report), '--verdicts', save('open-verdicts.md', verdicts([1, 'B9', 'REFUTED']))]);
+  assert.equal(run.status, 3);
+  assert.match(run.stdout, /^unverified: B1\r?\n/m);
+});
+
+test('verdicts: unknown cut target fails', () => {
+  const r = scoreVerdicts(judged(FULL, [cut('B1', 'Goalz')]), verdicts([1, 'B1', 'CONFIRMED']));
+  assert.ok(r.lines.includes('bad-cut: B1 Goalz'), r.lines.join('\n'));
+  assert.equal(r.exit, 1);
+  assert.equal(r.status, 'NOT APPROVED');
+  assert.ok(scoreVerdicts(judged(FULL, [cut('B2', 'gate (z)')]), verdicts([1, 'B2', 'CONFIRMED'])).lines.includes('bad-cut: B2 gate (z)'));
+  const run = cli(['--score', save('badcut.md', judged(FULL, [cut('B1', 'Goalz')])), '--verdicts', save('badcut-verdicts.md', verdicts([1, 'B1', 'CONFIRMED']))]);
+  assert.equal(run.status, 1);
+});
+
+test('verdicts: without verdicts the score is unchanged', () => {
+  const report = judged(cellsWith(0, '5/10'), [cut('B1', 'Goal clarity')]);
+  const run = cli(['--score', save('plain.md', report)]);
+  assert.equal(run.status, 0, run.stdout + run.stderr);
+  assert.match(run.stdout, /^plan-score: 95\/100; stated 95; gates 7 PASS 0 FAIL; APPROVED\r?\n$/);
+  assert.deepEqual(scoreText(report).lines, ['plan-score: 95/100; stated 95; gates 7 PASS 0 FAIL; APPROVED']);
+});
+
+test('score: report without gate h still scores', () => {
+  const r = scoreText([gatesDash(), table(FULL), 'Total: 100/100'].join('\n'));
+  assert.equal(r.gates.h, undefined);
+  assert.equal(r.exit, 0);
+  assert.deepEqual(r.lines, ['plan-score: 100/100; stated 100; gates 7 PASS 0 FAIL; APPROVED']);
+  const pass = scoreText([gatesH(), table(FULL), 'Total: 100/100'].join('\n'));
+  assert.equal(pass.gates.h, 'PASS');
+  assert.deepEqual(pass.lines, ['plan-score: 100/100; stated 100; gates 8 PASS 0 FAIL; APPROVED']);
+  const fail = scoreText([gatesH('FAIL'), table(FULL), 'Total: 100/100'].join('\n'));
+  assert.equal(fail.gates.h, 'FAIL');
+  assert.equal(fail.status, 'NOT APPROVED');
+  assert.equal(fail.exit, 1);
 });

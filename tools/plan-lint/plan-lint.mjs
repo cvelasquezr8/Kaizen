@@ -7,10 +7,10 @@ import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { cells, plain, findColumns } from '../../hooks/lib/board-rows.mjs';
 import { gateText, proofsText } from './gate.mjs';
-import { scoreText } from './score.mjs';
+import { scoreText, scoreVerdicts } from './score.mjs';
 
 const TASKS = /^##\s+(?:Tasks|Task table)\b/i;
-const USAGE = 'usage: node tools/plan-lint/plan-lint.mjs <file>... [--repo <dir>]... [--gate] [--proofs]\n       node tools/plan-lint/plan-lint.mjs --score <report>\n       node tools/plan-lint/plan-lint.mjs --prove <out> --mutant "<what is broken>" -- "<command>"';
+const USAGE = 'usage: node tools/plan-lint/plan-lint.mjs <file>... [--repo <dir>]... [--gate] [--proofs]\n       node tools/plan-lint/plan-lint.mjs --score <report> [--verdicts <verifier report>]\n       node tools/plan-lint/plan-lint.mjs --prove <out> --mutant "<what is broken>" -- "<command>"';
 
 // ---- text scanning ------------------------------------------------------------------------------------------------
 
@@ -390,16 +390,18 @@ function report(file, explicit, out, { gate, proofs }) {
   return status;
 }
 
-// Score mode: one judge report, nothing else. Prints the plan-score lines and returns the score exit code.
-function scoreReport(file) {
+// Score mode: one judge report and, optionally, the verifier report on its findings. Prints the plan-score lines and returns the score exit code.
+function scoreReport(file, verdictsFile) {
   let text;
+  let verdicts;
   try {
     text = fs.readFileSync(file, 'utf8');
+    if (verdictsFile !== null) verdicts = fs.readFileSync(verdictsFile, 'utf8');
   } catch (e) {
-    console.log(`plan-score: COULD NOT CHECK (${file}: ${e.code ?? e.message})`);
+    console.log(`plan-score: COULD NOT CHECK (${e.path ?? file}: ${e.code ?? e.message})`);
     return 3;
   }
-  const r = scoreText(text);
+  const r = verdicts === undefined ? scoreText(text) : scoreVerdicts(text, verdicts);
   console.log(r.lines.join('\n'));
   return r.exit;
 }
@@ -438,17 +440,20 @@ export function main(argv) {
   let gate = false;
   let proofs = false;
   let score = null;
+  let verdicts = null;
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--repo' && argv[i + 1]) repos.push(argv[++i]);
     else if (argv[i] === '--gate') gate = true;
     else if (argv[i] === '--proofs') proofs = true;
     else if (argv[i] === '--score' && score === null && argv[i + 1] && !argv[i + 1].startsWith('--')) score = argv[++i];
+    else if (argv[i] === '--verdicts' && verdicts === null && argv[i + 1] && !argv[i + 1].startsWith('--')) verdicts = argv[++i];
     else if (argv[i].startsWith('--')) { console.error(USAGE); return 2; }
     else files.push(argv[i]);
   }
+  if (verdicts !== null && score === null) { console.error(USAGE); return 2; }
   if (score !== null) {
     if (files.length || gate || proofs) { console.error(USAGE); return 2; }
-    return scoreReport(score);
+    return scoreReport(score, verdicts);
   }
   if (!files.length) { console.error(USAGE); return 2; }
   const out = [];

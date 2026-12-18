@@ -326,6 +326,20 @@ test('exit 2: no file argument or an unknown option', () => {
   assert.equal(cli([file('x'), '--repo']).status, 2);
 });
 
+test('usage: verdicts without score', () => {
+  const r = cli(['--verdicts', file('U1 x - REFUTED\n')]);
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /usage: node tools\/plan-lint\/plan-lint\.mjs <file>/);
+  assert.equal(cli([file('x'), '--verdicts', file('y')]).status, 2);
+});
+
+test('usage: verdicts without a value', () => {
+  const report = file('nothing here');
+  assert.equal(cli(['--score', report, '--verdicts']).status, 2);
+  assert.equal(cli(['--score', report, '--verdicts', '--gate']).status, 2);
+  assert.equal(cli(['--verdicts', '--score', report]).status, 2);
+});
+
 test('exit 3: a missing file, a list-shaped task section, a notes file with no claim', () => {
   const missing = path.join(scratch, 'nope.md');
   const r = cli([missing]);
