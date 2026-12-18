@@ -33,7 +33,7 @@ const makeRepo = (baseFiles = { 'README.md': 'base\n' }) => {
   const dir = path.join(scratch, `repo-${counter++}`);
   fs.mkdirSync(dir);
   git(dir, 'init', '-q');
-  git(dir, 'config', 'user.email', 'test@example.com');
+  git(dir, 'config', 'user.email', 't@t');
   git(dir, 'config', 'user.name', 'Test');
   git(dir, 'config', 'core.autocrlf', 'false');
   git(dir, 'config', 'commit.gpgsign', 'false');
@@ -373,7 +373,7 @@ test('negative: head id that is not 40 hex exits 2', () => {
   const dir = path.join(scratch, `sha256-${counter++}`);
   fs.mkdirSync(dir);
   git(dir, 'init', '-q', '--object-format=sha256');
-  git(dir, 'config', 'user.email', 'test@example.com');
+  git(dir, 'config', 'user.email', 't@t');
   git(dir, 'config', 'user.name', 'Test');
   git(dir, 'config', 'commit.gpgsign', 'false');
   const base = commit(dir, { 'README.md': 'base\n' });
