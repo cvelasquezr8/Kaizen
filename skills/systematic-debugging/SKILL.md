@@ -37,7 +37,7 @@ State one hypothesis: "X is the root cause because Y". Test it with the smallest
 1. The failing test from Phase 1 exists and fails.
 2. The worker implements one fix for the confirmed cause. No bundled refactoring, no "while here" changes.
 3. The test passes, nothing else broke, and the issue is gone. Prove it with `verification-before-completion` before claiming success.
-4. After the validators pass, the task closes with the two audits (`requesting-code-review`).
+4. After the validators pass, the task closes with the review of its risk tier (`requesting-code-review`, `method/judges.md`).
 
 If a fix fails, return to Phase 1 with the new information. After three failed fixes, stop: the problem is probably architectural (each fix exposes new coupling elsewhere, or needs a large refactor). Take it to the owner before trying a fourth.
 

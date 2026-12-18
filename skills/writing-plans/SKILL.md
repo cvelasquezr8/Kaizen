@@ -22,7 +22,7 @@ Fixed order, stable content first, growing log last:
 3. `## Risks`: risks, pre-mortem answers (assume the plan failed; why?), rollback per high task.
 4. `## Tasks`: the task table (`templates/tasks.md`): columns Task, State, Validator, Expected, Detail, Updated. Detail is `S#; worker (or inline); depends on Tn; risk <flag>; commit or RED/GREEN evidence`.
 5. `## Final review`: the audit table (`templates/audit.md`), created in the same change as the task table.
-6. `## Log`: `L1` is the user's original request, verbatim. Later user corrections go in verbatim with the date. Append rationale and evidence as work moves.
+6. `## Log`: `L1` is the user's original request, verbatim. Later user corrections go in verbatim with the date. Append decisions with the why, evidence and the next step as work moves.
 
 The document is the source of truth; `STATUS.md` and `AUDIT.md` (`table-tasks`, `table-audit`) are views copied from its tables. Update the document first.
 
@@ -49,7 +49,7 @@ Test-first: the worker writes the failing test, runs it to see the failure, impl
 
 Workers never commit. The orchestrator owns git and records the commit id as task evidence.
 
-Every task closes with its own two audits: the independent validator plus a second auditor, then merge duplicate findings and send serious ones to the finding verifier; only confirmed findings reopen a task. A final whole-feature audit before merge is extra, never a replacement.
+Every task closes with the review of its risk tier (`method/judges.md`): low the validator alone, medium the validator and Codex, high adds the three-lens panel; then merge duplicate findings and send serious ones to the finding verifier; only confirmed findings reopen a task. A final whole-feature audit before merge is extra, never a replacement.
 
 ## Self-review
 
@@ -66,8 +66,8 @@ Fix what you find inline and move on.
 
 ## Handoff
 
-Optional before the judge: run each validator once against its mutant with `--prove`, cite the file as `Fail proof:` in its row, and run `node "$KAIZEN_ROOT/tools/plan-lint/plan-lint.mjs" --gate --proofs <plan> --repo <repo>`. After each judge round, take the total from `node "$KAIZEN_ROOT/tools/plan-lint/plan-lint.mjs" --score <report>`, never from the report.
+Optional before the judge (probe: no score gain): run each validator once against its mutant with `--prove`, cite the file as `Fail proof:` in its row, and run `node "$KAIZEN_ROOT/tools/plan-lint/plan-lint.mjs" --gate --proofs <plan> --repo <repo>`. Save the judge report (codex-audit `-o`). After each judge round, take the total from `node "$KAIZEN_ROOT/tools/plan-lint/plan-lint.mjs" --score <report>`, never from the report.
 
-In the Item lane, a model that did not write the plan scores it first (`method/planning.md`, Plan judge rubric); approve only at 90/100 or more. Then show the owner the plan and ask whether it captures what they want. Wait for their review. Execution then goes through `executing-plans`: the orchestrator hands each task to a worker by reference (`Spec: <feature document>, T2, S3-S4`), checks the result against its validator, and checks the task off only after observing the outcome.
+In the Item lane, a model that did not write the plan scores it first (`method/planning.md`, Plan judge rubric); the rounds follow the plan tier (`method/planning.md`, Plan judge rubric). Plan tier: high when any task's risk flag is high; low when every task's declared edit surface is docs or config by the `tools/risk-tier` extension rule (package.json, lock files, tsconfig*.json and other extensions are not low) and no flag is high; medium otherwise. Low: one judge round; below 90 the owner decides. Medium and high: approve at 90/100 or more. At most 2 rescore rounds for either, after fixes; then the owner decides. Every medium or high plan gets the judge. Then show the owner the plan and ask whether it captures what they want. Wait for their review. Execution then goes through `executing-plans`: the orchestrator hands each task to a worker by reference (`Spec: <feature document>, T2, S3-S4`), checks the result against its validator, and checks the task off only after observing the outcome.
 
 Optional before approval, when the feature has UI and the desktop `design` plugin is installed: run `design:design-system`, then `design:design-handoff`; skip silently otherwise. If they change scope, update the affected Specs and tasks and rerun the plan judge; after approval, also reopen the affected tasks (`method/planning.md`, Changing a plan).

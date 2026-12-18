@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { RULES, TIER_FILES, isUnconditional, lowSkips, sentences, isTierStatement } from './check-review-tiers.mjs';
+import { RULES, TIER_FILES, planSkips, isUnconditional, lowSkips, sentences, isTierStatement } from './check-review-tiers.mjs';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..').replace(/\\/g, '/');
 const CHECK = `${REPO}/checks/check-review-tiers.mjs`;
@@ -49,6 +49,15 @@ const passes = (rule) => {
   assert.ok(r.out.split(/\r?\n/).some((l) => l.startsWith(`PASS method/judges.md | ${rule}`)), r.out);
 };
 const J = 'method/judges.md';
+const PLAN_FILES = ['method/planning.md', 'skills/writing-plans/SKILL.md'];
+// The plan rule holds in both texts and fails alone when its sentence is blanked in either.
+const planRule = (rule) => PLAN_FILES.forEach((file) => {
+  const r = run(REPO);
+  assert.ok(r.out.split(/\r?\n/).some((l) => l.startsWith(`PASS ${file} | ${rule}`)), r.out);
+  const re = RULES.find((x) => x.file === file && x.rule === rule).re;
+  const m = run(root((d) => edit(d, file, (t) => t.replace(re, 'X'))));
+  assert.deepEqual(m.fails, [`FAIL ${file} | ${rule}`]);
+});
 
 test('the repo passes: REVIEW TIERS OK and exit 0', () => {
   const r = run(REPO);
@@ -72,6 +81,36 @@ test('policy: missing tier file with high flag is high', () => {
 });
 test('policy: correction that raises the tier adds its auditors', () => { passes('correction-raises'); dropRule(J, 'correction-raises'); });
 
+test('policy: mixed plan is high', () => planRule('plan-mixed-high'));
+test('policy: low plan gets one round', () => planRule('plan-low-one-round'));
+test('policy: medium and high keep two rescores', () => planRule('plan-two-rescores'));
+test('policy: low plan uses the extension rule', () => planRule('plan-low-extension'));
+test('policy: low plan below 90 goes to the owner', () => planRule('plan-low-owner'));
+test('negative: medium plan without judge fails', () => planRule('plan-judge-required'));
+test('negative: a medium plan allowed to skip the judge fails', () => {
+  for (const s of ['A medium plan may skip the judge.', 'Low: two judge rounds, like medium.', 'Medium plans do not need the judge.', 'Medium plans: the judge may be skipped.', 'The judge is not required for a medium plan.', 'Medium and high plans go to the judge only when the owner asks.', 'Medium plans can bypass the judge.', 'Low plans get 3 rounds.', 'Low: one judge round, then up to 2 rescore rounds.', 'A low plan may be rescored twice.']) assert.ok(planSkips(s), s);
+  for (const s of ['Every medium or high plan gets the judge.', 'Low: one judge round.', 'Medium and high plans never skip the judge.', 'A medium or high plan is never exempt from the judge.', 'No medium plan goes without the judge.', 'Low plans get one judge round, never more judge rounds.']) assert.ok(!planSkips(s), s);
+  for (const file of PLAN_FILES) {
+    appendFails(file, 'plan-judge-skip', 'A medium plan may skip the judge.');
+    appendFails(file, 'plan-judge-skip', 'Low: two judge rounds, like medium.');
+  }
+});
+test('negative: writing-plans unconditional two audits fails', () => {
+  const S = 'skills/writing-plans/SKILL.md';
+  assert.ok(TIER_FILES.includes(S));
+  appendFails(S, 'unconditional', 'Every task closes with its own two audits.');
+  const r = run(root((d) => edit(d, S, (t) => t.replace(/risk tier/gi, 'risk level'))));
+  assert.deepEqual(r.fails, [`FAIL ${S} | tier-rule`]);
+});
+test('negative: every tier or low named with two auditors fails', () => {
+  assert.ok(isUnconditional('In every tier, high included, both auditors report.'));
+  assert.ok(isUnconditional('Low and medium tasks get two auditors.'));
+  assert.ok(isUnconditional('In every risk tier, high included, two auditors report.'));
+  assert.ok(isUnconditional('Two auditors at any tier, high included.'));
+  assert.ok(!isUnconditional('Medium and high tasks get two auditors.'));
+  assert.ok(!isUnconditional('Low runs the validator alone, medium and high run two auditors.'));
+  assert.ok(isUnconditional('Low and medium tasks get two auditors.'));
+});
 test('negative: unconditional two-auditor sentence fails', () => {
   assert.ok(isUnconditional('Every task closes with two auditors.'));
   assert.ok(!isUnconditional('Medium: two auditors, the validator and Codex.'));

@@ -10,7 +10,7 @@ Announce each step before invoking it. Do not skip any step unless the project c
 If a listed skill is not installed, say which one and go on; `catalog/skills.md` says how to get it.
 
 ## Roles
-This combo reviews. Edits that come out of it (fixing findings) go to a worker (`worker`) briefed by the orchestrator; the reviewing agent never edits inline. It does not replace a task's two auditors (`method/judges.md`).
+This combo reviews. Edits that come out of it (fixing findings) go to a worker (`worker`) briefed by the orchestrator; the reviewing agent never edits inline. It does not replace the review of the task's risk tier (`method/judges.md`).
 The `simplify` step runs only when the owner ordered changes (Change or Item lane). In a review request (Answer lane) list the simplifications as findings instead of running it.
 
 ## Execution Order

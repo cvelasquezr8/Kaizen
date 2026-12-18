@@ -25,13 +25,21 @@ export const TIER_FILES = [
   'templates/tasks.md',
   'catalog/tools.md',
   'catalog/skills.md',
+  'catalog/plugins.md',
+  'skills/backend-check/SKILL.md',
+  'skills/frontend-check/SKILL.md',
+  'skills/writing-plans/SKILL.md',
+  'skills/systematic-debugging/SKILL.md',
 ];
 
 // A sentence that demands two auditors (or both reports) for every task. Naming a tier does not exempt it: it must be scoped to
 // medium or high only, and never say every/each/all/any task, whatever, regardless, all three tiers, a normal flag or no high hit.
 export const UNCONDITIONAL = /\b(?:two|both) (?:independent )?(?:auditors?|audits?|audit reports?|reports)\b|\bboth reports\b|No task is exempt from them|Second auditor at the end of every task|Two auditors reported/i;
-const UNIVERSAL = /\b(?:every|each|all|any) (?:\w+ )?tasks?\b|\bwhatever\b|\bregardless\b|\blow,? medium,? (?:or|and) high\b|\bnormal flag\b|\bno high hit\b/i;
-export const isUnconditional = (s) => UNCONDITIONAL.test(s) && (!/\b(?:medium|high)\b/i.test(s) || UNIVERSAL.test(s));
+const UNIVERSAL = /\b(?:every|each|all|any) (?:\w+ )?(?:tasks?|tiers?)\b|\bwhatever\b|\bregardless\b|\blow,? medium,? (?:or|and) high\b|\bnormal flag\b|\bno high hit\b/i;
+// A sentence that names the low tier next to two auditors needs them for low tasks too.
+// A low tier given the validator alone is scoped, not a demand of two auditors for low.
+const lowNamed = (s) => /\blow\b/i.test(s) && !/\blow\b[^,;.]*\bvalidator alone\b/i.test(s);
+export const isUnconditional = (s) => UNCONDITIONAL.test(s) && (!/\b(?:medium|high)\b/i.test(s) || UNIVERSAL.test(s) || lowNamed(s));
 // A real tier statement: a sentence naming the risk tier together with a tier word or a pointer to the method.
 export const isTierStatement = (s) => /risk tier/i.test(s) && /\b(?:low|medium|high)\b|method\/judges\.md|CORE\.md/i.test(s);
 // A sentence about the low tier that lets it skip the validator or run no auditor.
@@ -63,6 +71,21 @@ const POLICY = [
   ['no-tier-file', /no tier file[^\n]*medium, or high when its risk flag is high/i],
   ['correction-raises', /correction[^\n]*higher tier[^\n]*adds[^\n]*auditors/i],
 ];
+// How many judge rounds a plan gets follows the plan tier (stated in the plan judge section and in the planning skill).
+const PLAN = [
+  ['plan-mixed-high', /high when any task's risk flag is high/],
+  ['plan-low-one-round', /Low: one judge round/],
+  ['plan-two-rescores', /Medium and high: approve at 90\/100 or more\. At most 2 rescore rounds for either/],
+  ['plan-low-owner', /below 90 the owner decides/],
+  ['plan-low-extension', /by the `tools\/risk-tier` extension rule \(package\.json, lock files, tsconfig\*\.json and other extensions are not low\)/],
+  ['plan-judge-required', /Every medium or high plan gets the judge/],
+];
+// A plan sentence that lets a medium or high plan skip the judge, or gives a low plan more than one round.
+const NEVER = /\b(?:never|cannot|must not)\b|^No (?:medium|high)\b/i;
+const MEDIUM_SKIP = /\b(?:skip|skips|skipped|skipping|bypass(?:es|ed)?|without|waived?|exempt|optional)\b|\bdo(?:es)? not need\b|\bnot (?:required|needed|necessary)\b|\bneeds? no\b|\bno judge\b|\bonly when\b/i;
+const LOW_MORE = /\b(?:two|2|three|3|four|4|several|more|extra|twice|rescored|up to \d)\b/i;
+export const planSkips = (s) => !NEVER.test(s) && ((/\b(?:medium|high)\b/i.test(s) && /\bplans?\b/i.test(s) && /\bjudge\b/i.test(s) && MEDIUM_SKIP.test(s))
+  || (/\blow\b/i.test(s) && /\bplans?\b|\bjudge\b|\brounds?\b/i.test(s) && LOW_MORE.test(s)));
 const COMMAND = 'node "$KAIZEN_ROOT/tools/risk-tier/risk-tier.mjs" --repo <repo> --base <baseline> --head <commit> [--raise high]';
 
 export const RULES = [
@@ -77,6 +100,10 @@ export const RULES = [
   ...TIER_FILES.map((file) => ({ file, rule: 'unconditional', absent: true, test: isUnconditional })),
   ...TIER_FILES.map((file) => ({ file, rule: 'low-skips', absent: true, test: lowSkips })),
   ...POLICY.map(([rule, re]) => ({ file: 'method/judges.md', rule, re })),
+  ...['method/planning.md', 'skills/writing-plans/SKILL.md'].flatMap((file) => [
+    ...PLAN.map(([rule, re]) => ({ file, rule, re })),
+    { file, rule: 'plan-judge-skip', absent: true, test: planSkips },
+  ]),
   { file: 'skills/requesting-code-review/SKILL.md', rule: 'tier-command', re: new RegExp(COMMAND.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')) },
   { file: 'skills/requesting-code-review/SKILL.md', rule: 'no-grep-tier', re: /grep -Ei '\(auth\|login/, absent: true },
 ];
