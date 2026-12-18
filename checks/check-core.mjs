@@ -53,7 +53,7 @@ const required = {
     "Status: v1 (method docs, templates, roadmap and changelog exist)."],
   Lanes: ["Kaizen: Answer", "Kaizen: Change", "Kaizen: Item", "read-only", "Writes no project files", "Memory saves are always allowed",
     "a validator command and an `Expected:` line", "Close with \"Done means\"", "discovery gate", "exact words", "Item-only"],
-  "Who decides": ["The owner decides product and business questions", "latest Opus model", "The orchestrator owns git",
+  "Who decides": ["The owner decides product and business questions", "strongest model at high effort", "latest Opus model", "The orchestrator owns git",
     "Sonnet at high effort", "Workers never commit", "Workers never decide", "never authored the work",
     "beat any installed skill", "Map that skill's steps onto these roles", "on your own", "never wait for the owner to name a skill"],
   Never: ["Never merge into a shared target branch", "without the owner's explicit order", "Never offer either",

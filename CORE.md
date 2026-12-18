@@ -15,7 +15,7 @@ Pick one lane per request. Name it in one line before acting (`Kaizen: Answer`, 
 
 ## Who decides
 - The owner decides product and business questions.
-- The orchestrator (the strongest model; today the latest Opus model) plans every task in detail with its validators, answers every worker question, reviews and approves results. The orchestrator owns git.
+- The orchestrator (the strongest model at high effort; today the latest Opus model, the default session model) plans every task in detail with its validators, answers every worker question, reviews and approves results. The orchestrator owns git.
 - Code and tests are written by a worker subagent (a cheaper model at high effort; today Sonnet at high effort). Workers never commit.
 - Model roles: Opus thinks and analyzes (plans, decides, audits, owns git). Sonnet at high effort does everything else, web research included. Haiku at high effort only reviews local documents (read-only search of local files).
 - Workers never decide. On any design doubt they stop and send the exact question to the orchestrator.
