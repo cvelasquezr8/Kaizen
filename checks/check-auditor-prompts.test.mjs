@@ -47,9 +47,57 @@ test('(a) the repo passes: AUDITOR PROMPTS OK and exit 0', () => {
   assert.match(r.out, /^AUDITOR PROMPTS OK$/m);
 });
 
+// Logs lens: the sentences are written out here, not derived from the table.
+const LOGS_QUESTION = 'From these logs alone, could an engineer who was not here explain this failure?';
+const LOGS_RULES = ['logs-lens', 'logs-trigger', 'logs-question', 'logs-blocker'];
+const logsFail = (file, rule, fn) => run(root((d) => edit(d, file, fn))).fails.some((l) => l.startsWith(`FAIL ${file} | ${rule}`));
+
+test('logs lens: every producer asks the logs question', () => {
+  const r = run(REPO);
+  for (const file of PRODUCERS) {
+    assert.ok(fs.readFileSync(`${REPO}/${file}`, 'utf8').includes(`"${LOGS_QUESTION}"`), `${file} lacks the question`);
+    for (const rule of LOGS_RULES) assert.match(r.out, new RegExp(`^PASS ${file.replace(/[./]/g, '\\$&')} \\| ${rule}$`, 'm'));
+  }
+});
+
+test('logs lens: a producer without the question fails', () => {
+  for (const file of PRODUCERS) {
+    assert.ok(logsFail(file, 'logs-question', (t) => t.replace(LOGS_QUESTION, 'Could an engineer explain this failure?')), file);
+  }
+});
+
+test('logs lens: a producer without the blocker clause fails', () => {
+  for (const file of PRODUCERS) {
+    assert.ok(logsFail(file, 'logs-blocker', (t) => t.replace('A "no" is a blocker finding (the work reopens).', 'A "no" is a note.')), file);
+  }
+});
+
+test('logs lens: coverage line names logs', () => {
+  for (const file of PRODUCERS) {
+    const line = fs.readFileSync(`${REPO}/${file}`, 'utf8').split('\n').find((l) => l.startsWith('Report order:'));
+    assert.match(line, /with the lenses spec, bugs, tests, security, policy, plan gaps, logs\./, file);
+    assert.ok(logsFail(file, 'coverage', (t) => t.replace('plan gaps, logs', 'plan gaps')), file);
+  }
+});
+
+test('logs lens: trigger sentence is pinned', () => {
+  for (const file of PRODUCERS) {
+    assert.ok(logsFail(file, 'logs-trigger', (t) => t.replace(', or when the diff changes code that runs for users or services, whatever the packet says', '')), `${file}: runtime clause cut`);
+    assert.ok(logsFail(file, 'logs-trigger', (t) => t.replace('Production code: yes', 'Production code: no')), `${file}: packet value changed`);
+    assert.ok(logsFail(file, 'logs-lens', (t) => t.replace('Logs lens, run with the spec lens in the first stage:', 'Logs lens, run last:')), `${file}: first stage cut`);
+  }
+});
+
+test('logs lens: boundary clause is pinned', () => {
+  for (const file of PRODUCERS) {
+    assert.ok(logsFail(file, 'logs-trigger', (t) => t.replace(' whose diff touches only docs, tests or config is not asked', ' is not asked')), `${file}: boundary cut`);
+    assert.ok(logsFail(file, 'logs-trigger', (t) => t.replace('docs, tests or config is not asked', 'docs, tests, config or code is not asked')), `${file}: boundary widened`);
+  }
+});
+
 test('the table has the expected size and every pair is unique', () => {
   assert.equal(new Set(RULES.map((r) => `${r.file} | ${r.rule}`)).size, RULES.length);
-  assert.equal(RULES.length, 3 * 25 + 12 + 2 + 9 + 5 + 3);
+  assert.equal(RULES.length, 3 * 29 + 12 + 2 + 9 + 5 + 3);
 });
 
 // (b) removing the lines one rule matches breaks that rule and no other.
