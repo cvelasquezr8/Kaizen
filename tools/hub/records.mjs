@@ -1,0 +1,443 @@
+// Pane records and the admission transaction of the worker launcher. The lock, the records and the cap are machine-wide: one
+// JSON file per task in one hub folder (default `<home>/.claude/kaizen/hub`), each record carrying the item it belongs to. Records
+// are written only as `<file>.tmp` and then renamed. Every mutation runs under the exclusive lock `<hub>/.lock`, whose owner is a
+// process identity (PID plus start time), so a lock left by a dead process is broken and a lock held by a live one never is.
+// Everything that touches the machine (processes, memory, accounts, the spawn itself, the clock) comes in through `deps`, so
+// the logic is testable without a terminal. Node built-ins only.
+import { spawn as spawnChild, spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { placement, buildLaunch, paneScript } from './launch.mjs';
+
+export const CAP = 4;
+export const MEMORY_NEED_GB = 7;
+const TASK_ID = /^[A-Za-z0-9_-]+$/;
+const RECORD_FILE = /^[A-Za-z0-9_-]+\.json$/; // `<task>.ready.json` has a second dot, so it never matches
+const EMPTY_LOCK_GRACE_MS = 10_000;
+// A drive path (<drive>:\x or <drive>:/x) or a UNC path (\\server\share, forward slashes allowed).
+const FULLY_QUALIFIED = /^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)/;
+// Device and extended-length prefixes and administrative shares (a drive letter and a dollar sign as the share) name a folder in a way the other checks cannot compare.
+const UNSAFE_SPELLING = /^[\\/]{2}(?:[?.][\\/]|[^\\/]+[\\/][A-Za-z]\$(?:[\\/]|$))/;
+
+/** The machine-wide hub folder used when none is injected. */
+export const defaultHubDir = () => path.join(os.homedir(), '.claude', 'kaizen', 'hub');
+
+// Task ids compare case-insensitively: every file name is derived from the lowercase key, the record keeps the spelling given.
+const keyOf = (task) => String(task).toLowerCase();
+export const recordFile = (hub, task) => path.join(hub, `${keyOf(task)}.json`);
+export const readyFile = (hub, task) => path.join(hub, `${keyOf(task)}.ready.json`);
+export const scriptFile = (hub, task) => path.join(hub, `${keyOf(task)}.pane.ps1`);
+const lockFile = (hub) => path.join(hub, '.lock');
+
+const STARTING_FIELDS = {
+  task: 'string', item: 'string', cwd: 'string', col: ['L', 'R'], row: [0, 1], nonce: 'string', opened: 'string', launcherPid: 'number', launcherStart: 'string',
+};
+const SHELL_FIELDS = { shellPid: 'number', shellStart: 'string' };
+const STATE_FIELDS = {
+  starting: {},
+  ready: { ...SHELL_FIELDS, claudePid: 'number', claudeStart: 'string' },
+  orphan: SHELL_FIELDS,
+  failed: { reason: 'string' },
+};
+// An orphan may also carry the claude child found when it was recovered: both fields or neither.
+const OPTIONAL_PAIR = { orphan: { claudePid: 'number', claudeStart: 'string' } };
+
+const fieldOk = (type, v) => (Array.isArray(type) ? type.includes(v) : typeof v === type && (type !== 'number' || Number.isInteger(v)));
+
+/** True when `rec` is an object of a known state that holds every field of that state with the right type. */
+export function isValidRecord(rec) {
+  if (!rec || typeof rec !== 'object' || Array.isArray(rec)) return false;
+  if (typeof rec.state !== 'string' || !Object.hasOwn(STATE_FIELDS, rec.state)) return false;
+  if (!Object.entries({ ...STARTING_FIELDS, ...STATE_FIELDS[rec.state] }).every(([name, type]) => fieldOk(type, rec[name]))) return false;
+  const pair = Object.entries(OPTIONAL_PAIR[rec.state] ?? {});
+  if (pair.some(([name]) => rec[name] !== undefined)) return pair.every(([name, type]) => fieldOk(type, rec[name]));
+  return true;
+}
+
+/** Every `<task>.json` in the hub as `{ task, file, record }` (`task` is the lowercase key); `record` is null when the file is broken (unreadable, not JSON, incomplete, or naming another task). */
+export function readRecords(hub) {
+  let names;
+  try { names = fs.readdirSync(hub); } catch (e) { if (e.code === 'ENOENT') return []; throw e; }
+  return names.filter((n) => RECORD_FILE.test(n)).sort().map((name) => {
+    const file = path.join(hub, name);
+    const task = keyOf(name.slice(0, -'.json'.length));
+    let record = null;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (isValidRecord(parsed) && keyOf(parsed.task) === task) record = parsed;
+    } catch { /* a broken record stays null: it fails closed */ }
+    return { task, file, record };
+  });
+}
+
+/** Writes a record as `<file>.tmp` and renames it over the final name. */
+export function writeRecord(hub, record) {
+  const file = recordFile(hub, record.task);
+  fs.mkdirSync(hub, { recursive: true });
+  fs.writeFileSync(`${file}.tmp`, JSON.stringify(record));
+  fs.renameSync(`${file}.tmp`, file);
+}
+
+const lc = (s) => String(s).toLowerCase();
+
+/** A folder as one comparable string: absolute, dot segments and duplicate separators resolved, case-folded, both WSL share prefixes as one. Null when not fully qualified. */
+export function canonPath(p) {
+  if (typeof p !== 'string' || !FULLY_QUALIFIED.test(p) || UNSAFE_SPELLING.test(p)) return null;
+  // Windows drops a trailing dot or space from a segment, so such a spelling names another folder than it shows.
+  if (p.split(/[\\/]/).some((seg) => seg !== '.' && seg !== '..' && /[. ]$/.test(seg))) return null;
+  const s = p.replace(/\//g, '\\').replace(/^\\\\wsl\$\\/i, '\\\\wsl.localhost\\');
+  return path.win32.resolve(s).toLowerCase().replace(/\\+$/, '');
+}
+const overlaps = (a, b) => a === b || a.startsWith(`${b}\\`) || b.startsWith(`${a}\\`);
+
+// A process matches when it exists and has the recorded start time (and, when a name is given, the recorded image name).
+async function matches(deps, pid, start, name) {
+  const info = await deps.processInfo(pid);
+  return Boolean(info) && String(info.start) === String(start) && (name === undefined || lc(info.name) === lc(name));
+}
+
+// Start times are Windows creation ticks. A child counts as started after its parent only when both are plain numbers and the
+// child's is larger; anything else fails closed.
+const defaultStartsAfter = (child, parent) => /^\d+$/.test(String(child)) && /^\d+$/.test(String(parent)) && BigInt(child) > BigInt(parent);
+
+/**
+ * What an entry counts as: `broken` and `failed` (both fail closed until closed), `live`, or `dead`.
+ * `ready` and `orphan` are live while their shell or their claude process matches; `starting` is live while its launcher matches
+ * and counts as `failed` once the launcher is gone.
+ */
+export async function classify(entry, deps) {
+  const rec = entry.record;
+  if (!rec) return 'broken';
+  if (rec.state === 'failed') return 'failed';
+  if (rec.state === 'starting') return (await matches(deps, rec.launcherPid, rec.launcherStart)) ? 'live' : 'failed';
+  if (await matches(deps, rec.shellPid, rec.shellStart, deps.names.shell)) return 'live';
+  if (rec.claudePid !== undefined) return (await matches(deps, rec.claudePid, rec.claudeStart, deps.names.claude)) ? 'live' : 'dead';
+  // An orphan recorded before claude started: its claude child may outlive the shell. A failed child query counts as live.
+  try { return (await findClaude(rec, deps)) ? 'live' : 'dead'; } catch { return 'live'; }
+}
+
+const classified = async (hub, deps) => {
+  const entries = readRecords(hub);
+  for (const e of entries) e.kind = await classify(e, deps);
+  return entries;
+};
+
+// What the ready file says: the shell that announced itself (right nonce, still the recorded process), or why there is none.
+async function readyState(hub, rec, deps) {
+  let ready;
+  try { ready = JSON.parse(fs.readFileSync(readyFile(hub, rec.task), 'utf8')); } catch { return { reason: 'no ready file' }; }
+  if (!ready || ready.nonce !== rec.nonce || !Number.isInteger(ready.shellPid) || typeof ready.shellStart !== 'string') return { reason: 'no ready file' };
+  if (!(await matches(deps, ready.shellPid, ready.shellStart, deps.names.shell))) return { reason: 'ready file shell dead' };
+  return { shell: { shellPid: ready.shellPid, shellStart: ready.shellStart } };
+}
+
+// The claude child of a shell: right image name, started after the shell.
+async function findClaude(shell, deps) {
+  const kids = await deps.children(shell.shellPid);
+  return kids.find((c) => lc(c.name) === lc(deps.names.claude) && (deps.startsAfter ?? defaultStartsAfter)(c.start, shell.shellStart));
+}
+
+const startingPart = (rec) => Object.fromEntries(Object.keys(STARTING_FIELDS).map((k) => [k, rec[k]]));
+
+/**
+ * Recovers interrupted startups. A `starting` record whose launcher is gone becomes an `orphan` when its ready file names a live
+ * shell (the pane is open and running; a claude child found under it is recorded too), else `failed` (`no ready file`, or
+ * `ready file shell dead`). A `failed` record with reason `no ready file` becomes an `orphan` when the ready file shows up late.
+ * Caller holds the lock.
+ */
+export async function recoverRecords(hub, deps) {
+  const toOrphan = async (rec, shell) => {
+    const claude = await findClaude(shell, deps);
+    writeRecord(hub, { ...startingPart(rec), state: 'orphan', ...shell, ...(claude ? { claudePid: claude.pid, claudeStart: String(claude.start) } : {}) });
+  };
+  for (const { record: rec } of readRecords(hub)) {
+    if (!rec) continue;
+    if (rec.state === 'starting' && !(await matches(deps, rec.launcherPid, rec.launcherStart))) {
+      const { shell, reason } = await readyState(hub, rec, deps);
+      if (shell) await toOrphan(rec, shell);
+      else writeRecord(hub, { ...startingPart(rec), state: 'failed', reason });
+    } else if (rec.state === 'failed' && rec.reason === 'no ready file' && rec.shellPid === undefined) {
+      const { shell } = await readyState(hub, rec, deps);
+      if (shell) await toOrphan(rec, shell);
+    }
+  }
+}
+
+/**
+ * Renumbers the live records of each column to rows 0..n-1 in their old order; an empty left column with a non-empty right one
+ * hands the right panes over as left. Writes back what changed. Dead, failed and broken records are not touched. Caller holds the lock.
+ */
+export async function normalizeRecords(hub, deps) {
+  const live = (await classified(hub, deps)).filter((e) => e.kind === 'live');
+  const column = (col) => live.filter((e) => e.record.col === col).sort((a, b) => a.record.row - b.record.row);
+  let left = column('L');
+  let right = column('R');
+  if (left.length === 0 && right.length > 0) [left, right] = [right, []];
+  for (const [col, list] of [['L', left], ['R', right]]) {
+    list.forEach((e, row) => {
+      if (e.record.col !== col || e.record.row !== row) writeRecord(hub, { ...e.record, col, row });
+    });
+  }
+}
+
+const sleepReal = (ms) => new Promise((r) => setTimeout(r, ms));
+// The lock wait must outlast the longest hold: the accounts check plus the two 15 s startup phases plus the process queries.
+const BASE = { names: { shell: 'powershell.exe', claude: 'claude.exe' }, pollMs: 250, readyTimeoutMs: 15_000, claudeTimeoutMs: 15_000, lockTimeoutMs: 60_000, startsAfter: defaultStartsAfter };
+
+function psRows(command) {
+  const r = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command], { encoding: 'utf8', timeout: 20_000 });
+  if (r.status !== 0) throw new Error(`process query failed: ${r.error?.message ?? r.stderr}`);
+  const text = r.stdout.trim();
+  if (!text) return [];
+  const parsed = JSON.parse(text);
+  return Array.isArray(parsed) ? parsed : [parsed];
+}
+const SELECT = '| ForEach-Object { [pscustomobject]@{ pid = [int]$_.ProcessId; name = $_.Name; start = [string]$_.CreationDate.Ticks } } | ConvertTo-Json -Compress';
+function requireWindows() {
+  if (process.platform !== 'win32') throw new Error('ERROR platform: process queries are implemented for Windows only');
+}
+/** The argv of the default memory check: the memcheck tool asked for `need` GB. */
+export const memcheckArgs = (need) => [fileURLToPath(new URL('../memcheck/memcheck.mjs', import.meta.url)), '--need', String(need)];
+const WINDOWS_DEPS = {
+  processInfo: async (pid) => {
+    requireWindows();
+    if (!Number.isInteger(pid)) return null;
+    const [row] = psRows(`Get-CimInstance Win32_Process -Filter "ProcessId=${pid}" ${SELECT}`);
+    return row ? { name: row.name, start: row.start } : null;
+  },
+  children: async (pid) => {
+    requireWindows();
+    if (!Number.isInteger(pid)) return [];
+    return psRows(`Get-CimInstance Win32_Process -Filter "ParentProcessId=${pid}" ${SELECT}`).map((r) => ({ pid: r.pid, name: r.name, start: r.start }));
+  },
+  memcheck: async (need) => spawnSync(process.execPath, memcheckArgs(need), { encoding: 'utf8' }).status,
+  spawn: (call) => new Promise((resolve, reject) => {
+    const child = spawnChild(call.file, call.args, { detached: true, stdio: 'ignore' });
+    child.once('error', reject);
+    child.once('spawn', () => { child.unref(); resolve(); });
+  }),
+};
+
+function withDefaults(deps) {
+  const d = { ...BASE, now: Date.now, sleep: sleepReal, nonce: () => crypto.randomUUID(), ...WINDOWS_DEPS, ...deps };
+  if (typeof d.accounts !== 'function') d.accounts = async () => ({ ok: false, reason: 'accounts check not configured' });
+  return d;
+}
+
+const codeError = (code, message) => Object.assign(new Error(message), { code });
+
+// Creates `file` holding `text`, failing with false when it exists. The content is written to a temp file first and linked into
+// place, so the file never exists empty; a filesystem without hard links falls back to an exclusive create.
+function createExclusive(file, text) {
+  const tmp = `${file}.${crypto.randomUUID()}.tmp`;
+  fs.writeFileSync(tmp, text);
+  try {
+    fs.linkSync(tmp, file);
+    return true;
+  } catch (e) {
+    if (e.code === 'EEXIST') return false;
+    if (!['EPERM', 'ENOSYS', 'ENOTSUP', 'EXDEV', 'EACCES', 'EOPNOTSUPP'].includes(e.code)) throw e;
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
+  let fd;
+  try { fd = fs.openSync(file, 'wx'); } catch (e) { if (e.code === 'EEXIST') return false; throw e; }
+  try { fs.writeSync(fd, text); } finally { fs.closeSync(fd); }
+  return true;
+}
+
+// Judges a lock or claim file: `{ stale, text }`. Stale when its owner process is gone or has another start time. A file with no
+// provable owner (empty, unparsable) is stale only after it has stayed the same for the grace period, measured on `deps.now`.
+async function judge(file, seen, deps) {
+  let text;
+  try { text = fs.readFileSync(file, 'utf8'); } catch { seen.text = null; return { stale: false, text: null }; }
+  let owner = null;
+  try { owner = JSON.parse(text); } catch { /* no provable owner */ }
+  if (owner && Number.isInteger(owner.pid) && typeof owner.start === 'string') return { stale: !(await matches(deps, owner.pid, owner.start)), text };
+  if (seen.text !== text) { seen.text = text; seen.since = deps.now(); }
+  return { stale: deps.now() - seen.since > EMPTY_LOCK_GRACE_MS, text };
+}
+
+const textKey = (text) => crypto.createHash('sha1').update(text).digest('hex').slice(0, 16);
+const MAX_CLAIM_DEPTH = 8;
+const MAX_UNREADABLE_RETRIES = 3;
+
+/** The claim path of the breakers of one stale lock: named by the lock's exact text, so a claim can only ever concern that lock. */
+export const claimPath = (hub, lockText) => `${lockFile(hub)}.break-${textKey(lockText)}`;
+
+// A process holds a claim only when its own exclusive create of that path succeeded. A claim file is never moved, restored or
+// deleted by anyone but its creator. A claim whose owner is gone stays where it is; the breakers then contend for the next path
+// in a chain named after that dead claim's text, so they again get exactly one winner. Returns the path held, or null when a live
+// process holds the claim (or the chain is too deep).
+async function takeClaim(base, mine, trackers, deps) {
+  let candidate = base;
+  let unreadable = 0;
+  for (let depth = 0; depth < MAX_CLAIM_DEPTH; depth += 1) {
+    if (createExclusive(candidate, mine)) return candidate;
+    const seen = (trackers.claims[candidate] ??= { text: null, since: 0 });
+    const j = await judge(candidate, seen, deps);
+    if (j.text === null) { // it vanished between the failed create and the read, or it cannot be read: try again a few times, then give up
+      if ((unreadable += 1) > MAX_UNREADABLE_RETRIES) return null;
+      depth -= 1;
+      continue;
+    }
+    if (!j.stale) return null;
+    candidate = `${candidate}+${textKey(j.text)}`;
+  }
+  return null;
+}
+
+// One breaker at a time, per stale lock: the claim is taken first, then the lock is read again and removed only if it still holds
+// the exact text that was judged stale. Nobody else removes a lock, and nobody creates one while it exists, so under the claim
+// that file cannot change between the read and the removal. True when the lock is gone and acquiring may retry.
+async function breakStale(file, lockText, mine, trackers, deps) {
+  const claim = await takeClaim(`${file}.break-${textKey(lockText)}`, mine, trackers, deps);
+  if (!claim) return false;
+  try {
+    let current;
+    try { current = fs.readFileSync(file, 'utf8'); } catch { return true; } // already gone
+    if (current !== lockText) return false; // another lock now: not the judged one
+    fs.rmSync(file, { force: true });
+    return true;
+  } finally {
+    try { if (fs.readFileSync(claim, 'utf8') === mine) fs.rmSync(claim, { force: true }); } catch { /* already gone */ }
+  }
+}
+
+/**
+ * Runs `fn(deps)` while holding the hub's exclusive lock; `fn` receives the deps with `self` set to the one identity captured for
+ * this run. Throws `lock busy` when a live owner keeps the lock past `deps.lockTimeoutMs`, and `own identity unknown` when this
+ * process has no start time to record.
+ */
+export async function withLock(hub, rawDeps, fn) {
+  const base = rawDeps.now && rawDeps.sleep && rawDeps.names && rawDeps.startsAfter ? rawDeps : withDefaults(rawDeps);
+  const self = base.self ?? { pid: process.pid, start: (await base.processInfo(process.pid))?.start };
+  if (!self.start) throw codeError('IDENTITY', 'own identity unknown');
+  const deps = { ...base, self: { pid: self.pid, start: String(self.start) } };
+  fs.mkdirSync(hub, { recursive: true });
+  const file = lockFile(hub);
+  const mine = JSON.stringify(deps.self);
+  const trackers = { lock: { text: null, since: 0 }, claims: {} };
+  const deadline = deps.now() + deps.lockTimeoutMs;
+  while (!createExclusive(file, mine)) {
+    const j = await judge(file, trackers.lock, deps);
+    const broke = j.stale && j.text !== null && (await breakStale(file, j.text, mine, trackers, deps));
+    if (deps.now() >= deadline) throw codeError('LOCK_BUSY', 'lock busy');
+    if (!broke) await deps.sleep(deps.pollMs);
+  }
+  try {
+    return await fn(deps);
+  } finally {
+    try { if (fs.readFileSync(file, 'utf8') === mine) fs.rmSync(file, { force: true }); } catch { /* already gone */ }
+  }
+}
+
+async function waitFor(deps, ms, probe) {
+  const end = deps.now() + ms;
+  for (;;) {
+    const value = await probe();
+    if (value) return value;
+    if (deps.now() >= end) return null;
+    await deps.sleep(deps.pollMs);
+  }
+}
+
+const queued = (reason) => ({ status: 'queued', reason });
+const error = (reason) => ({ status: 'error', reason });
+
+async function admit(hub, { item, task, cwd, briefFile, configDir, window, claudeExe, paneTag }, deps) {
+  let accounts;
+  try { accounts = await deps.accounts(); } catch (e) { return error(`accounts: ${e.message}`); }
+  if (!accounts || accounts.ok !== true) return error(`accounts: ${accounts?.reason ?? 'failed'}`);
+
+  await recoverRecords(hub, deps);
+  await normalizeRecords(hub, deps);
+  const entries = await classified(hub, deps);
+  const needClose = entries.filter((e) => e.kind === 'broken' || e.kind === 'failed');
+  if (needClose.length > 0) return queued(`${needClose.length} records need close`);
+  const live = entries.filter((e) => e.kind === 'live');
+  if (live.some((e) => e.task === keyOf(task))) return queued(`task ${task} already live`);
+  if (live.length >= CAP) return queued(`cap ${CAP} reached`);
+  const mine = canonPath(cwd);
+  if (live.some((e) => overlaps(canonPath(e.record.cwd) ?? e.record.cwd, mine))) return queued(`live session on ${cwd}`);
+
+  let code;
+  try { code = await deps.memcheck(MEMORY_NEED_GB); } catch (e) { return error(`memcheck failed: ${e.message}`); }
+  if (code === 2) return queued('memory low');
+  if (code !== 0) return error(`memcheck failed: exit ${code}`);
+
+  const place = placement(live.map((e) => ({ col: e.record.col, row: e.record.row })));
+  if (!place.steps) return queued(`cap ${CAP} reached`);
+
+  const reserved = {
+    state: 'starting', task, item, cwd, col: place.col, row: place.row, nonce: deps.nonce(), opened: new Date(deps.now()).toISOString(),
+    launcherPid: deps.self.pid, launcherStart: deps.self.start,
+  };
+  fs.rmSync(readyFile(hub, task), { force: true });
+  fs.rmSync(`${readyFile(hub, task)}.closing`, { force: true });
+  writeRecord(hub, reserved);
+
+  const publishFailed = (reason, extra = {}) => {
+    const record = { ...reserved, state: 'failed', reason, ...extra };
+    writeRecord(hub, record);
+    return { status: 'failed', reason, record };
+  };
+
+  try {
+    fs.writeFileSync(scriptFile(hub, task), paneScript({ task, briefFile, configDir, readyFile: readyFile(hub, task), nonce: reserved.nonce, claudeExe, paneTag }));
+    await deps.spawn(buildLaunch({ window, task, cwd, scriptFile: scriptFile(hub, task), steps: place.steps }));
+  } catch (e) {
+    return publishFailed(`launch failed: ${e.message}`);
+  }
+
+  let shell;
+  try {
+    shell = (await waitFor(deps, deps.readyTimeoutMs, async () => (await readyState(hub, reserved, deps)).shell)) ?? null;
+  } catch (e) {
+    return publishFailed(`startup error (ready file): ${e.message}`);
+  }
+  if (!shell) return publishFailed('no ready file');
+
+  try {
+    const claude = await waitFor(deps, deps.claudeTimeoutMs, () => findClaude(shell, deps));
+    const stillThere = claude
+      && (await matches(deps, claude.pid, claude.start, deps.names.claude))
+      && (await matches(deps, shell.shellPid, shell.shellStart, deps.names.shell));
+    if (!stillThere) return publishFailed('claude did not start', shell);
+    const record = { ...reserved, state: 'ready', ...shell, claudePid: claude.pid, claudeStart: String(claude.start) };
+    writeRecord(hub, record);
+    return { status: 'opened', task, col: place.col, row: place.row, record };
+  } catch (e) {
+    return publishFailed(`startup error (claude child): ${e.message}`, shell);
+  }
+}
+
+/**
+ * Admits one new pane. Returns `{ status, reason?, record? }`:
+ * `opened` (record is `ready`), `queued` (reason: `<n> records need close`, `task <id> already live`, `cap 4 reached`,
+ * `live session on <cwd>`, `memory low`), `failed` (a `failed` record was published: `no ready file`, `claude did not start`,
+ * `launch failed: ...`, `startup error (...)`) or `error` (`accounts: ...`, `memcheck failed...`, `lock busy`, `own identity unknown`,
+ * `bad task id`, `bad item`, `bad working folder`).
+ * The whole transaction, from the checks to the published record, runs under the hub's exclusive lock. The hub folder is
+ * `hubDir`, else `deps.hubDir`, else `defaultHubDir()`; the cap, the working-folder check and the task-id check cover every
+ * record in it, whatever its item. A working folder that equals, contains or lies inside a live one is refused.
+ * `deps`: `accounts()` -> `{ ok, reason }` (required), `memcheck(gb)` -> exit code, `spawn({ file, args })`, `processInfo(pid)` ->
+ * `{ name, start }` or null, `children(pid)` -> `[{ pid, name, start }]`, and optionally `names`, `self`, `now`, `sleep`, `nonce`,
+ * `startsAfter(child, parent)`, `pollMs`, `readyTimeoutMs`, `claudeTimeoutMs`, `lockTimeoutMs`. Missing process, memcheck and
+ * spawn deps use the Windows ones.
+ */
+export async function openTransaction({ item, task, cwd, briefFile, configDir, window, claudeExe, paneTag, hubDir, deps: given = {} }) {
+  if (typeof task !== 'string' || !TASK_ID.test(task)) return error(`bad task id ${JSON.stringify(task)}`);
+  if (canonPath(item) === null) return error('bad item');
+  if (canonPath(cwd) === null) return error('bad working folder');
+  const deps = withDefaults(given);
+  const hub = hubDir ?? deps.hubDir ?? defaultHubDir();
+  try {
+    return await withLock(hub, deps, (locked) => admit(hub, { item, task, cwd, briefFile, configDir, window, claudeExe, paneTag }, locked));
+  } catch (e) {
+    return error(e.message);
+  }
+}

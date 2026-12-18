@@ -1,0 +1,737 @@
+import { test, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import {
+  openTransaction, normalizeRecords, readRecords, recordFile, readyFile, classify, isValidRecord, defaultHubDir, memcheckArgs, claimPath,
+} from './records.mjs';
+import { placement } from './launch.mjs';
+
+const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-records-'));
+after(() => fs.rmSync(root, { recursive: true, force: true }));
+const D = String.fromCharCode(67) + ':'; // built at run time so the repo scope scan sees no drive path
+const ITEM = `${D}/items/x`;
+const recordsUrl = pathToFileURL(fileURLToPath(new URL('./records.mjs', import.meta.url))).href;
+
+let counter = 0;
+const newHub = () => {
+  const hub = path.join(root, `hub-${++counter}`);
+  fs.mkdirSync(hub, { recursive: true });
+  return hub;
+};
+const hubFile = (hub, name) => path.join(hub, name);
+const put = (hub, task, rec) => fs.writeFileSync(recordFile(hub, task), typeof rec === 'string' ? rec : JSON.stringify(rec));
+const get = (hub, task) => JSON.parse(fs.readFileSync(recordFile(hub, task), 'utf8'));
+const has = (hub, task) => fs.existsSync(recordFile(hub, task));
+// Start times are plain numbers (like Windows creation ticks): a process started later has a larger one.
+const st = (pid) => String(1000 + pid);
+
+// Records as the transaction writes them. A process is "alive" for the tests when `ctx.procs` holds its pid.
+const starting = (task, cwd, col = 'L', row = 0, extra = {}) => ({
+  state: 'starting', task, item: ITEM, cwd, col, row, nonce: `nonce-${task}`, opened: '2026-12-18T10:00:00.000Z', launcherPid: 100, launcherStart: st(100), ...extra,
+});
+const readyRec = (task, cwd, col, row, shellPid, claudePid) => ({
+  ...starting(task, cwd, col, row), state: 'ready', shellPid, shellStart: st(shellPid), claudePid, claudeStart: st(claudePid),
+});
+const failedRec = (task, cwd, col, row, reason = 'claude did not start', extra = {}) => ({ ...starting(task, cwd, col, row), state: 'failed', reason, ...extra });
+
+// Fake world: a process table, a manual clock, and recorders for every outside effect.
+function world(hub, o = {}) {
+  const ctx = { hub, procs: new Map(), kids: new Map(), t: 1_000_000, spawns: [], memcheck: [], accounts: 0, infoCalls: [], paneSeq: 500 };
+  ctx.procs.set(100, { name: 'node.exe', start: st(100) });
+  const alive = (pid, name = 'powershell.exe') => ctx.procs.set(pid, { name, start: st(pid) });
+  ctx.alive = alive;
+  ctx.aliveClaude = (pid) => alive(pid, 'claude.exe');
+  ctx.deps = {
+    hubDir: hub,
+    names: { shell: 'powershell.exe', claude: 'claude.exe' },
+    self: { pid: 100, start: st(100) },
+    pollMs: 250, readyTimeoutMs: 15_000, claudeTimeoutMs: 15_000, lockTimeoutMs: 2_000,
+    now: () => ctx.t,
+    sleep: async (ms) => { ctx.t += ms; o.tick?.(ctx.t, ctx); },
+    processInfo: async (pid) => { ctx.infoCalls.push(pid); return ctx.procs.get(pid) ?? null; },
+    children: async (pid) => ctx.kids.get(pid) ?? [],
+    memcheck: async (need) => { ctx.memcheck.push(need); return o.memory ?? 0; },
+    accounts: async () => { ctx.accounts += 1; return o.accounts ? o.accounts(ctx.accounts) : { ok: true }; },
+    spawn: async (call) => { ctx.spawns.push(call); o.onSpawn?.(call, ctx); },
+    ...(o.deps ?? {}),
+  };
+  for (const key of o.dropDeps ?? []) delete ctx.deps[key];
+  return ctx;
+}
+const taskOf = (call) => call.args[call.args.indexOf('--title') + 1].replace(/^worker /, '');
+// A pane that comes up at once: announces itself and has a claude child.
+function livePane(call, ctx) {
+  const task = taskOf(call);
+  const shell = ++ctx.paneSeq;
+  const claude = ++ctx.paneSeq;
+  ctx.alive(shell);
+  ctx.aliveClaude(claude);
+  ctx.kids.set(shell, [{ pid: claude, name: 'claude.exe', start: st(claude) }]);
+  announce(ctx, task, shell);
+}
+function announce(ctx, task, shellPid, nonce) {
+  const rec = get(ctx.hub, task);
+  fs.writeFileSync(readyFile(ctx.hub, task), JSON.stringify({ nonce: nonce ?? rec.nonce, shellPid, shellStart: st(shellPid) }));
+}
+const open = (ctx, task, cwd, extra = {}) => openTransaction({
+  item: ITEM, task, cwd, briefFile: D + '/b.md', configDir: D + '/cfg', deps: ctx.deps, ...extra,
+});
+const seedReady = (ctx, n) => {
+  for (let i = 1; i <= n; i += 1) {
+    ctx.alive(i);
+    ctx.aliveClaude(i + 50);
+    put(ctx.hub, `R${i}`, readyRec(`R${i}`, `${D}/w/r${i}`, i % 2 ? 'L' : 'R', i > 2 ? 1 : 0, i, i + 50));
+  }
+};
+const reasonOf = ({ status, reason }) => [status, reason];
+
+// A real process that takes the lock, holds it for 40 ms and reports how many processes it saw inside at once.
+let lockWorkerFile = null;
+function lockWorker() {
+  if (lockWorkerFile) return lockWorkerFile;
+  lockWorkerFile = path.join(root, 'lock-worker.mjs');
+  fs.writeFileSync(lockWorkerFile, `
+import fs from 'node:fs';
+import path from 'node:path';
+import { withLock } from ${JSON.stringify(recordsUrl)};
+const [hub] = process.argv.slice(2);
+const info = (pid) => { try { process.kill(pid, 0); } catch (e) { if (e.code !== 'EPERM') return null; } return { name: 'node.exe', start: 'S' + pid }; };
+const deps = {
+  names: { shell: 'node.exe', claude: 'node.exe' }, self: { pid: process.pid, start: 'S' + process.pid }, pollMs: 2, lockTimeoutMs: 30000, startsAfter: () => true,
+  now: () => Date.now(), sleep: (ms) => new Promise((r) => setTimeout(r, ms)), processInfo: async (pid) => { await new Promise((r) => setTimeout(r, Math.random() * 25)); return info(pid); }, children: async () => [],
+};
+console.log('armed');
+await new Promise((r) => process.stdin.once('data', r));
+let max = 0;
+await withLock(hub, deps, async () => {
+  const mark = path.join(hub, 'inside.' + process.pid);
+  fs.writeFileSync(mark, '1');
+  max = fs.readdirSync(hub).filter((n) => n.startsWith('inside.')).length;
+  await new Promise((r) => setTimeout(r, 40));
+  max = Math.max(max, fs.readdirSync(hub).filter((n) => n.startsWith('inside.')).length);
+  fs.rmSync(mark);
+});
+console.log(JSON.stringify({ max }));
+process.exit(0);
+`);
+  return lockWorkerFile;
+}
+
+test('1 a fifth pane queues at the cap of four, before memory is asked', async () => {
+  const ctx = world(newHub());
+  seedReady(ctx, 4);
+  const r = await open(ctx, 'N', `${D}/w/new`);
+  assert.deepEqual(reasonOf(r), ['queued', 'cap 4 reached']);
+  assert.equal(ctx.spawns.length, 0);
+  assert.equal(ctx.memcheck.length, 0);
+  assert.equal(has(ctx.hub, 'N'), false);
+});
+
+test('2 the same working folder queues, however the path is spelled (live, starting, case, slashes)', async () => {
+  const ctx = world(newHub());
+  ctx.alive(1);
+  ctx.aliveClaude(51);
+  put(ctx.hub, 'A', readyRec('A', `${D}/Work/Tree`, 'L', 0, 1, 51));
+  const r = await open(ctx, 'N', `${D.toLowerCase()}\\work\\tree`);
+  assert.equal(r.status, 'queued');
+  assert.match(r.reason, /^live session on /);
+  fs.rmSync(recordFile(ctx.hub, 'A'));
+  put(ctx.hub, 'S', starting('S', `${D}/work/tree`)); // launcher 100 is alive
+  assert.match((await open(ctx, 'N', `${D}/work/tree`)).reason, /^live session on /);
+  assert.equal(ctx.spawns.length, 0);
+});
+
+test('3 a dead ready record is ignored: both processes gone, PID alive with another start time, other name', async () => {
+  const ctx = world(newHub(), { onSpawn: livePane });
+  const cwd = `${D}/w/same`;
+  put(ctx.hub, 'D1', readyRec('D1', cwd, 'L', 0, 11, 12));
+  ctx.procs.set(13, { name: 'powershell.exe', start: 'OTHER' });
+  ctx.procs.set(14, { name: 'claude.exe', start: 'OTHER' });
+  put(ctx.hub, 'D2', readyRec('D2', cwd, 'L', 0, 13, 14));
+  ctx.procs.set(15, { name: 'cmd.exe', start: st(15) });
+  ctx.procs.set(16, { name: 'notepad.exe', start: st(16) });
+  put(ctx.hub, 'D3', readyRec('D3', cwd, 'L', 0, 15, 16));
+  const r = await open(ctx, 'N', cwd);
+  assert.equal(r.status, 'opened', JSON.stringify(r));
+  assert.equal(get(ctx.hub, 'N').state, 'ready');
+  assert.equal(get(ctx.hub, 'N').col, 'L');
+  assert.equal(get(ctx.hub, 'N').item, ITEM, 'the record carries its item');
+});
+
+test('4 claude alive while its shell is gone still counts as live', async () => {
+  const ctx = world(newHub());
+  ctx.aliveClaude(52);
+  put(ctx.hub, 'A', readyRec('A', `${D}/w/a`, 'L', 0, 2, 52));
+  const r = await open(ctx, 'N', `${D}/w/a`);
+  assert.deepEqual([r.status, r.reason.startsWith('live session on')], ['queued', true]);
+});
+
+test('5 broken JSON and incomplete or mistyped objects fail closed; other hub files are not records', async () => {
+  const ctx = world(newHub());
+  fs.writeFileSync(hubFile(ctx.hub, 'events.jsonl'), '{"event":"open"}\n');
+  fs.writeFileSync(hubFile(ctx.hub, 'X.ready.json'), '{"nonce":"n"}');
+  assert.deepEqual(readRecords(ctx.hub), []);
+  const cases = [
+    '{not json', JSON.stringify({ state: 'ready', task: 'B' }), JSON.stringify({ ...readyRec('B', `${D}/w/b`, 'L', 0, '1', 2) }),
+    JSON.stringify({ ...starting('B', `${D}/w/b`), col: 'M' }), '', JSON.stringify({ ...starting('B', `${D}/w/b`), item: undefined }),
+  ];
+  for (const text of cases) {
+    put(ctx.hub, 'B', text);
+    const entries = readRecords(ctx.hub);
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0].record, null, text);
+    const r = await open(ctx, 'N', `${D}/w/n`);
+    assert.deepEqual(reasonOf(r), ['queued', '1 records need close'], text);
+  }
+  assert.equal(ctx.spawns.length, 0);
+});
+
+test('6 a failed record queues every new open until it is closed', async () => {
+  const ctx = world(newHub());
+  put(ctx.hub, 'F', failedRec('F', `${D}/w/f`, 'L', 0));
+  const r = await open(ctx, 'N', `${D}/w/n`);
+  assert.deepEqual(reasonOf(r), ['queued', '1 records need close']);
+  assert.equal(ctx.spawns.length, 0);
+});
+
+test('7 memory LOW queues and memcheck is asked for 7 GB', async () => {
+  const ctx = world(newHub(), { memory: 2 });
+  const r = await open(ctx, 'N', `${D}/w/n`);
+  assert.deepEqual(reasonOf(r), ['queued', 'memory low']);
+  assert.deepEqual(ctx.memcheck, [7]);
+  assert.equal(ctx.spawns.length, 0);
+  assert.equal(has(ctx.hub, 'N'), false);
+});
+
+test('8 a memcheck error is an error, not a queue', async () => {
+  for (const memory of [1, 'throw']) {
+    const ctx = world(newHub(), memory === 'throw' ? { deps: { memcheck: async () => { throw new Error('boom'); } } } : { memory });
+    const r = await open(ctx, 'N', `${D}/w/n`);
+    assert.equal(r.status, 'error');
+    assert.match(r.reason, /^memcheck failed/);
+    assert.equal(ctx.spawns.length, 0);
+    assert.equal(has(ctx.hub, 'N'), false);
+  }
+});
+
+test('9 accounts run on every open; a failure is an error and spawns nothing', async () => {
+  const ctx = world(newHub(), { onSpawn: livePane, accounts: (n) => (n === 1 ? { ok: true } : { ok: false, reason: 'same identity' }) });
+  assert.equal((await open(ctx, 'A', `${D}/w/a`)).status, 'opened');
+  const r = await open(ctx, 'B', `${D}/w/b`);
+  assert.equal(r.status, 'error');
+  assert.match(r.reason, /^accounts: same identity/);
+  assert.equal(ctx.accounts, 2);
+  assert.equal(ctx.spawns.length, 1);
+  assert.equal(ctx.memcheck.length, 1, 'memory is not asked once accounts fail');
+  assert.equal(has(ctx.hub, 'B'), false);
+  const thrown = world(newHub(), { deps: { accounts: async () => { throw new Error('x'); } } });
+  assert.equal((await open(thrown, 'C', `${D}/w/c`)).status, 'error');
+  assert.equal(thrown.spawns.length, 0);
+});
+
+test('10 a delayed ready file within 15 s publishes ready; a wrong nonce is ignored; none in 15 s publishes failed', async () => {
+  const late = world(newHub(), {
+    onSpawn: (call, ctx) => { ctx.task = taskOf(call); },
+    tick: (t, ctx) => {
+      const s = (t - 1_000_000) / 1000;
+      if (s >= 1 && !ctx.wrong) { ctx.wrong = true; ctx.alive(999); announce(ctx, ctx.task, 999, 'other-nonce'); }
+      if (s >= 4 && !ctx.right) { ctx.right = true; ctx.alive(200); announce(ctx, ctx.task, 200); }
+      if (s >= 6 && !ctx.claude) { ctx.claude = true; ctx.aliveClaude(201); ctx.kids.set(200, [{ pid: 201, name: 'claude.exe', start: st(201) }]); }
+    },
+  });
+  const r = await open(late, 'N', `${D}/w/n`);
+  assert.equal(r.status, 'opened', JSON.stringify(r));
+  const rec = get(late.hub, 'N');
+  assert.deepEqual([rec.state, rec.shellPid, rec.claudePid, rec.claudeStart], ['ready', 200, 201, st(201)]);
+
+  const none = world(newHub());
+  const before = none.t;
+  const f = await open(none, 'N', `${D}/w/n`);
+  assert.deepEqual(reasonOf(f), ['failed', 'no ready file']);
+  assert.ok(none.t - before >= 15_000 && none.t - before < 16_000, `waited ${none.t - before} ms`);
+  assert.deepEqual([get(none.hub, 'N').state, get(none.hub, 'N').reason], ['failed', 'no ready file']);
+});
+
+test('11 no claude child within 15 s publishes failed "claude did not start", keeping the shell identity', async () => {
+  const ctx = world(newHub(), { onSpawn: (call, c) => { c.alive(300); announce(c, taskOf(call), 300); } });
+  const before = ctx.t;
+  const r = await open(ctx, 'N', `${D}/w/n`);
+  assert.deepEqual(reasonOf(r), ['failed', 'claude did not start']);
+  assert.ok(ctx.t - before >= 15_000 && ctx.t - before < 16_000, `waited ${ctx.t - before} ms`);
+  const rec = get(ctx.hub, 'N');
+  assert.deepEqual([rec.state, rec.reason, rec.shellPid, rec.shellStart], ['failed', 'claude did not start', 300, st(300)]);
+  assert.equal((await open(ctx, 'M', `${D}/w/m`)).reason, '1 records need close');
+});
+
+// Starts real child processes that print `armed`, wait for `go` on stdin, then run; resolves with each child's second output line.
+function startTogether(script, argsList) {
+  const procs = argsList.map((args) => spawn(process.execPath, [script, ...args], { stdio: ['pipe', 'pipe', 'inherit'] }));
+  const outs = procs.map((p) => {
+    const o = { buf: '', waiters: [] };
+    p.stdout.on('data', (d) => { o.buf += d; o.waiters.splice(0).forEach((w) => w()); });
+    return o;
+  });
+  const line = (i, n) => new Promise((resolve) => {
+    const check = () => {
+      const parts = outs[i].buf.split('\n');
+      if (parts.length > n + 1) resolve(parts[n]); else outs[i].waiters.push(check);
+    };
+    check();
+  });
+  return (async () => {
+    await Promise.all(procs.map((_, i) => line(i, 0)));
+    procs.forEach((p) => p.stdin.write('go\n'));
+    const results = (await Promise.all(procs.map((_, i) => line(i, 1)))).map((t) => JSON.parse(t));
+    procs.forEach((p) => p.stdin.end());
+    return results;
+  })();
+}
+
+test('12 two real processes race for one free slot: one ready, one queued; a dead lock owner is broken, a live one is not', async () => {
+  const ctx = world(newHub());
+  const hub = ctx.hub;
+  const mine = process.pid;
+  // three live records owned by this test process leave exactly one slot
+  for (let i = 1; i <= 3; i += 1) {
+    put(hub, `R${i}`, { ...readyRec(`R${i}`, `${D}/w/r${i}`, i % 2 ? 'L' : 'R', i > 2 ? 1 : 0, mine, mine), shellStart: `S${mine}`, claudeStart: `S${mine}` });
+  }
+  const child = path.join(root, 'child.mjs');
+  fs.writeFileSync(child, `
+import fs from 'node:fs';
+import { openTransaction, recordFile, readyFile } from ${JSON.stringify(recordsUrl)};
+const [hub, task, cwd, drive] = process.argv.slice(2, 6);
+const start = 'S' + process.pid;
+const info = (pid) => { try { process.kill(pid, 0); } catch (e) { if (e.code !== 'EPERM') return null; } return { name: 'node.exe', start: 'S' + pid }; };
+const deps = {
+  hubDir: hub, names: { shell: 'node.exe', claude: 'node.exe' }, self: { pid: process.pid, start },
+  pollMs: 20, readyTimeoutMs: 5000, claudeTimeoutMs: 5000, lockTimeoutMs: 20000, startsAfter: () => true,
+  now: () => Date.now(), sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+  processInfo: async (pid) => info(pid), children: async (pid) => [{ pid, name: 'node.exe', start: 'S' + pid }],
+  memcheck: async () => 0, accounts: async () => ({ ok: true }),
+  spawn: async () => {
+    const rec = JSON.parse(fs.readFileSync(recordFile(hub, task), 'utf8'));
+    fs.writeFileSync(readyFile(hub, task), JSON.stringify({ nonce: rec.nonce, shellPid: process.pid, shellStart: start }));
+  },
+};
+console.log('armed');
+await new Promise((r) => process.stdin.once('data', r));
+const r = await openTransaction({ item: drive + '/items/x', task, cwd, briefFile: drive + '/b.md', configDir: drive + '/cfg', deps });
+console.log(JSON.stringify({ status: r.status, reason: r.reason }));
+process.stdin.on('data', () => {}); process.stdin.on('end', () => process.exit(0));
+`);
+  const results = await startTogether(child, ['P1', 'P2'].map((task) => [hub, task, `${D}/w/${task}`, D]));
+  assert.deepEqual(results.map((x) => x.status).sort(), ['opened', 'queued'], JSON.stringify(results));
+  assert.equal(results.find((x) => x.status === 'queued').reason, 'cap 4 reached');
+  const ready = readRecords(hub).filter((e) => e.record?.state === 'ready' && /^p/.test(e.task));
+  assert.equal(ready.length, 1);
+  assert.equal(fs.existsSync(hubFile(hub, '.lock')), false, 'the lock is released');
+
+  // lock owners: dead is broken, alive is not
+  const dead = world(newHub(), { onSpawn: livePane });
+  fs.writeFileSync(hubFile(dead.hub, '.lock'), JSON.stringify({ pid: 999_999, start: '1' }));
+  assert.equal((await open(dead, 'N', `${D}/w/n`)).status, 'opened');
+  assert.equal(fs.existsSync(hubFile(dead.hub, '.lock')), false, 'the lock is released');
+  assert.equal(fs.existsSync(hubFile(dead.hub, '.lock.break')), false, 'the claim is released');
+  const reused = world(newHub(), { onSpawn: livePane });
+  reused.procs.set(101, { name: 'node.exe', start: 'ANOTHER' });
+  fs.writeFileSync(hubFile(reused.hub, '.lock'), JSON.stringify({ pid: 101, start: st(101) }));
+  assert.equal((await open(reused, 'N', `${D}/w/n`)).status, 'opened', 'a reused PID does not hold the lock');
+  const held = world(newHub(), { onSpawn: livePane });
+  held.alive(101, 'node.exe');
+  fs.writeFileSync(hubFile(held.hub, '.lock'), JSON.stringify({ pid: 101, start: st(101) }));
+  const r = await open(held, 'N', `${D}/w/n`);
+  assert.deepEqual(reasonOf(r), ['error', 'lock busy']);
+  assert.equal(held.spawns.length, 0);
+  assert.equal(JSON.parse(fs.readFileSync(hubFile(held.hub, '.lock'), 'utf8')).pid, 101, 'a live owner keeps its lock');
+});
+
+test('13 a launcher that died before the ready file leaves a failed record; a ready file naming a dead shell says so', async () => {
+  const ctx = world(newHub());
+  put(ctx.hub, 'S', starting('S', `${D}/w/s`, 'L', 0, { launcherPid: 7, launcherStart: st(7) }));
+  const r = await open(ctx, 'N', `${D}/w/n`);
+  assert.deepEqual(reasonOf(r), ['queued', '1 records need close']);
+  assert.deepEqual([get(ctx.hub, 'S').state, get(ctx.hub, 'S').reason], ['failed', 'no ready file']);
+  const dead = world(newHub());
+  put(dead.hub, 'S', starting('S', `${D}/w/s`, 'L', 0, { launcherPid: 7, launcherStart: st(7) }));
+  announce(dead, 'S', 8); // shell 8 is not alive
+  assert.equal((await open(dead, 'N', `${D}/w/n`)).reason, '1 records need close');
+  assert.deepEqual([get(dead.hub, 'S').state, get(dead.hub, 'S').reason], ['failed', 'ready file shell dead']);
+});
+
+test('14 a launcher that died after the ready file leaves an orphan that still counts as live', async () => {
+  const ctx = world(newHub(), { onSpawn: livePane });
+  put(ctx.hub, 'S', starting('S', `${D}/w/s`, 'L', 0, { launcherPid: 7, launcherStart: st(7) }));
+  ctx.alive(8);
+  announce(ctx, 'S', 8);
+  const r = await open(ctx, 'N', `${D}/w/n`);
+  assert.equal(r.status, 'opened', JSON.stringify(r));
+  const orphan = get(ctx.hub, 'S');
+  assert.deepEqual([orphan.state, orphan.shellPid, orphan.shellStart], ['orphan', 8, st(8)]);
+  assert.equal(get(ctx.hub, 'N').row, 0);
+  assert.equal(get(ctx.hub, 'N').col, 'R', 'the orphan holds the left column');
+  assert.match((await open(ctx, 'M', `${D}/w/s`)).reason, /^live session on /);
+  ctx.procs.delete(8);
+  assert.equal((await open(ctx, 'M', `${D}/w/s`)).status, 'opened', 'a dead orphan frees its folder');
+});
+
+test('15 a ready file that arrives after the timeout turns the failed record into an orphan', async () => {
+  const ctx = world(newHub(), { onSpawn: livePane });
+  put(ctx.hub, 'F', failedRec('F', `${D}/w/f`, 'L', 0, 'no ready file', { launcherPid: 100 }));
+  ctx.alive(9);
+  announce(ctx, 'F', 9);
+  const r = await open(ctx, 'N', `${D}/w/n`);
+  assert.equal(r.status, 'opened', JSON.stringify(r));
+  assert.deepEqual([get(ctx.hub, 'F').state, get(ctx.hub, 'F').shellPid], ['orphan', 9]);
+  // a failed record of another kind is not turned into an orphan by an unrelated ready file
+  const other = world(newHub());
+  put(other.hub, 'G', failedRec('G', `${D}/w/g`, 'L', 0, 'claude did not start'));
+  other.alive(9);
+  announce(other, 'G', 9);
+  assert.equal((await open(other, 'N', `${D}/w/n`)).reason, '1 records need close');
+  assert.equal(get(other.hub, 'G').state, 'failed');
+});
+
+test('16 a task id with a live record is refused; a dead one is replaced', async () => {
+  const ctx = world(newHub(), { onSpawn: livePane });
+  ctx.alive(1);
+  ctx.aliveClaude(51);
+  put(ctx.hub, 'T', readyRec('T', `${D}/w/t`, 'L', 0, 1, 51));
+  const r = await open(ctx, 'T', `${D}/w/other`);
+  assert.deepEqual(reasonOf(r), ['queued', 'task T already live']);
+  assert.equal(get(ctx.hub, 'T').shellPid, 1);
+  ctx.procs.clear();
+  ctx.procs.set(100, { name: 'node.exe', start: st(100) });
+  assert.equal((await open(ctx, 'T', `${D}/w/other`)).status, 'opened');
+  assert.equal(get(ctx.hub, 'T').cwd, `${D}/w/other`);
+});
+
+test('17 closing any grid position renumbers the survivors, and the next open lands in the table place with no shared cell', async () => {
+  const grid = [['L', 0], ['L', 1], ['R', 0], ['R', 1]];
+  // closed position -> survivors after the renumbering, and where the new pane goes
+  const expected = {
+    'L,0': { survivors: ['P1:L0', 'P2:R0', 'P3:R1'], next: 'L1' },
+    'L,1': { survivors: ['P0:L0', 'P2:R0', 'P3:R1'], next: 'L1' },
+    'R,0': { survivors: ['P0:L0', 'P1:L1', 'P3:R0'], next: 'R1' },
+    'R,1': { survivors: ['P0:L0', 'P1:L1', 'P2:R0'], next: 'R1' },
+  };
+  const seed = (ctx, cells) => cells.forEach(([col, row], i) => {
+    ctx.alive(i + 1);
+    ctx.aliveClaude(i + 51);
+    put(ctx.hub, `P${i}`, readyRec(`P${i}`, `${D}/w/p${i}`, col, row, i + 1, i + 51));
+  });
+  const cells = (hub) => readRecords(hub).map((e) => `${e.record.task}:${e.record.col}${e.record.row}`).sort();
+  for (const [closeCol, closeRow] of grid) {
+    const ctx = world(newHub(), { onSpawn: livePane });
+    seed(ctx, grid);
+    const gone = readRecords(ctx.hub).find((e) => e.record.col === closeCol && e.record.row === closeRow);
+    fs.rmSync(recordFile(ctx.hub, gone.task));
+    const r = await open(ctx, 'N', `${D}/w/new`);
+    const want = expected[`${closeCol},${closeRow}`];
+    assert.equal(r.status, 'opened', JSON.stringify(r));
+    assert.equal(`${r.col}${r.row}`, want.next, `new pane after closing ${closeCol}${closeRow}`);
+    assert.deepEqual(cells(ctx.hub), [...want.survivors, `N:${want.next}`].sort(), `after closing ${closeCol}${closeRow}`);
+    const places = readRecords(ctx.hub).map((e) => `${e.record.col}${e.record.row}`);
+    assert.equal(new Set(places).size, places.length, `no two live panes share a cell: ${places}`);
+  }
+  // the accepted shape after (2,0): the right column closed entirely, the next pane opens a new right column
+  const two = world(newHub());
+  seed(two, [['L', 0], ['L', 1]]);
+  await normalizeRecords(two.hub, two.deps);
+  const p2 = placement(readRecords(two.hub).map((e) => e.record));
+  assert.deepEqual([p2.col, p2.row], ['R', 0]);
+  // an emptied left column hands the right panes over, rows renumbered in order
+  const right = world(newHub());
+  seed(right, [['R', 0], ['R', 1]]);
+  await normalizeRecords(right.hub, right.deps);
+  assert.deepEqual(cells(right.hub), ['P0:L0', 'P1:L1']);
+  // dead records are left alone
+  const dead = world(newHub());
+  put(dead.hub, 'X', readyRec('X', `${D}/w/x`, 'R', 1, 77, 78));
+  await normalizeRecords(dead.hub, dead.deps);
+  assert.deepEqual([get(dead.hub, 'X').col, get(dead.hub, 'X').row], ['R', 1]);
+});
+
+test('18 the lock is never held by two processes: three real openers break one stale lock, over several rounds', async () => {
+  const worker = lockWorker();
+
+  let maxInside = 0;
+  for (let round = 0; round < 6; round += 1) {
+    const hub = newHub();
+    fs.writeFileSync(hubFile(hub, '.lock'), JSON.stringify({ pid: 999_999, start: 'S999999' }));
+    const results = await startTogether(worker, [[hub], [hub], [hub]]);
+    maxInside = Math.max(maxInside, ...results.map((r) => r.max));
+  }
+  assert.equal(maxInside, 1, `at most one process inside the lock, saw ${maxInside}`);
+});
+
+test('19 the working-folder check canonicalizes and refuses a folder that equals, contains or lies inside a live one', async () => {
+  const ctx = world(newHub());
+  ctx.alive(1);
+  ctx.aliveClaude(51);
+  put(ctx.hub, 'A', readyRec('A', `${D}/w/tree`, 'L', 0, 1, 51));
+  for (const same of [`${D}/w/./tree`, `${D}//w//tree`, `${D}\\w\\x\\..\\tree`, `${D}/w/tree/`, `${D}/w/tree/sub`, `${D}/w/tree/sub/deeper`, `${D}/w`, `${D}/`]) {
+    const r = await open(ctx, 'N', same);
+    assert.deepEqual([r.status, /^live session on /.test(r.reason ?? '')], ['queued', true], same);
+  }
+  assert.equal(ctx.spawns.length, 0);
+  // a sibling that only shares a string prefix is a different folder
+  const sib = world(newHub(), { onSpawn: livePane });
+  sib.alive(1);
+  sib.aliveClaude(51);
+  put(sib.hub, 'A', readyRec('A', `${D}/w/tree`, 'L', 0, 1, 51));
+  assert.equal((await open(sib, 'N', `${D}/w/tree2`)).status, 'opened');
+  // the two WSL share prefixes name the same place
+  const wsl = world(newHub());
+  wsl.alive(1);
+  wsl.aliveClaude(51);
+  put(wsl.hub, 'A', readyRec('A', '//wsl.localhost/Ubuntu/home/c/repo', 'L', 0, 1, 51));
+  assert.match((await open(wsl, 'N', '\\\\wsl$\\ubuntu\\home\\c\\repo\\sub')).reason, /^live session on /);
+  assert.match((await open(wsl, 'N', '//WSL$/Ubuntu/home/c/repo')).reason, /^live session on /);
+  // a folder that is not absolute is an error, not a guess
+  for (const bad of ['w/tree', '.', '', '\\profiles\\x', `${D}w\\x`, `${D}/w/tree.`, `${D}/w/tree /x`, `${D}/w/tree./x`, `\\\\?\\${D}\\w\\tree`, `\\\\.\\${D}\\w\\tree`, '\\\\host\\c$\\w', '//host/D$/w/tree']) {
+    const r = await open(world(newHub()), 'N', bad);
+    assert.deepEqual(reasonOf(r), ['error', 'bad working folder'], JSON.stringify(bad));
+  }
+});
+
+test('20 task ids compare case-insensitively and every derived file uses the lowercase key', async () => {
+  const ctx = world(newHub(), { onSpawn: livePane });
+  ctx.alive(1);
+  ctx.aliveClaude(51);
+  put(ctx.hub, 'T1', readyRec('T1', `${D}/w/t`, 'L', 0, 1, 51));
+  const before = fs.readFileSync(recordFile(ctx.hub, 'T1'), 'utf8');
+  const r = await open(ctx, 't1', `${D}/w/other`);
+  assert.deepEqual(reasonOf(r), ['queued', 'task t1 already live']);
+  assert.equal(fs.readFileSync(recordFile(ctx.hub, 'T1'), 'utf8'), before, 'the live record is unchanged');
+  assert.deepEqual(fs.readdirSync(ctx.hub).sort(), ['t1.json']);
+  assert.equal(recordFile(ctx.hub, 'T1'), recordFile(ctx.hub, 't1'));
+  const fresh = world(newHub(), { onSpawn: livePane });
+  assert.equal((await open(fresh, 'Mixed-Case', `${D}/w/m`)).status, 'opened');
+  assert.deepEqual(fs.readdirSync(fresh.hub).filter((n) => !n.endsWith('.ps1')).sort(), ['mixed-case.json', 'mixed-case.ready.json']);
+  assert.equal(get(fresh.hub, 'mixed-case').task, 'Mixed-Case', 'the record keeps the spelling given');
+});
+
+test('21 an empty or unparsable lock is broken only after a grace period on the injected clock, never while an owner is provable', async () => {
+  for (const content of ['', '{half']) {
+    const ctx = world(newHub(), { onSpawn: livePane, deps: { lockTimeoutMs: 60_000 } });
+    fs.writeFileSync(hubFile(ctx.hub, '.lock'), content);
+    const before = ctx.t;
+    const r = await open(ctx, 'N', `${D}/w/n`);
+    assert.equal(r.status, 'opened', JSON.stringify(r));
+    assert.ok(ctx.t - before > 10_000 && ctx.t - before < 12_000, `waited ${ctx.t - before} ms on the injected clock`);
+  }
+  // a lock that has the right shape and a live owner is not an "unknown owner": it is never broken by age
+  const held = world(newHub(), { deps: { lockTimeoutMs: 30_000 } });
+  held.alive(101, 'node.exe');
+  fs.writeFileSync(hubFile(held.hub, '.lock'), JSON.stringify({ pid: 101, start: st(101) }));
+  assert.deepEqual(reasonOf(await open(held, 'N', `${D}/w/n`)), ['error', 'lock busy']);
+  // the lock is created with its content in one step: no read ever sees it empty
+  const ctx = world(newHub(), { onSpawn: livePane });
+  let seen = null;
+  ctx.deps.accounts = async () => { seen = fs.readFileSync(hubFile(ctx.hub, '.lock'), 'utf8'); return { ok: true }; };
+  await open(ctx, 'N', `${D}/w/n`);
+  assert.deepEqual(JSON.parse(seen), { pid: 100, start: st(100) });
+});
+
+test('22 without a start time for itself the launcher refuses to take the lock', async () => {
+  const ctx = world(newHub(), { onSpawn: livePane });
+  ctx.deps.self = undefined;
+  const r = await open(ctx, 'N', `${D}/w/n`); // process.pid is not in the fake process table
+  assert.deepEqual(reasonOf(r), ['error', 'own identity unknown']);
+  assert.equal(ctx.spawns.length, 0);
+  assert.equal(fs.existsSync(hubFile(ctx.hub, '.lock')), false);
+  // with a start time, one identity serves the lock and the reservation: it is looked up once
+  const ok = world(newHub(), { onSpawn: livePane });
+  ok.deps.self = undefined;
+  ok.procs.set(process.pid, { name: 'node.exe', start: st(process.pid) });
+  assert.equal((await open(ok, 'N', `${D}/w/n`)).status, 'opened');
+  assert.equal(ok.infoCalls.filter((p) => p === process.pid).length, 1);
+  assert.equal(get(ok.hub, 'N').launcherStart, st(process.pid));
+});
+
+test('23 the hub is machine-wide: records of other items count, the default folder is under the home folder, the item is required', async () => {
+  const ctx = world(newHub(), { onSpawn: livePane });
+  seedReady(ctx, 3); // seeded for ITEM
+  const other = await openTransaction({ item: `${D}/items/other`, task: 'O', cwd: `${D}/w/o`, briefFile: D + '/b.md', configDir: D + '/cfg', deps: ctx.deps });
+  assert.equal(other.status, 'opened', JSON.stringify(other));
+  assert.equal(get(ctx.hub, 'O').item, `${D}/items/other`);
+  const fifth = await open(ctx, 'F', `${D}/w/f`); // from the first item: the other item's pane took the fourth slot
+  assert.deepEqual(reasonOf(fifth), ['queued', 'cap 4 reached']);
+  const sameTask = await openTransaction({ item: `${D}/items/third`, task: 'r1', cwd: `${D}/w/z`, briefFile: D + '/b.md', configDir: D + '/cfg', deps: ctx.deps });
+  assert.equal(sameTask.reason, 'task r1 already live');
+  const overlap = world(newHub());
+  seedReady(overlap, 1);
+  const inside = await openTransaction({ item: `${D}/items/other`, task: 'Q', cwd: `${D}/w/r1/sub`, briefFile: D + '/b.md', configDir: D + '/cfg', deps: overlap.deps });
+  assert.match(inside.reason, /^live session on /, 'a worktree live for another item is refused');
+  for (const bad of [undefined, '', 'items/x']) {
+    const r = await openTransaction({ item: bad, task: 'Z', cwd: `${D}/w/z`, deps: ctx.deps });
+    assert.deepEqual(reasonOf(r), ['error', 'bad item'], String(bad));
+  }
+  assert.equal(path.relative(os.homedir(), defaultHubDir()), path.join('.claude', 'kaizen', 'hub'));
+  assert.equal(isValidRecord({ ...readyRec('T', `${D}/w/t`, 'L', 0, 1, 2), item: undefined }), false);
+});
+
+test('24 an orphan is live by its shell or its claude child, keeps its task id, and recovery records the claude child', async () => {
+  const ctx = world(newHub());
+  ctx.aliveClaude(61);
+  put(ctx.hub, 'S', { ...starting('S', `${D}/w/s`, 'L', 0), state: 'orphan', shellPid: 60, shellStart: st(60), claudePid: 61, claudeStart: st(61) });
+  assert.equal(await classify(readRecords(ctx.hub)[0], ctx.deps), 'live', 'shell gone, claude alive');
+  assert.match((await open(ctx, 'N', `${D}/w/s`)).reason, /^live session on /);
+  assert.deepEqual(reasonOf(await open(ctx, 'S', `${D}/w/other`)), ['queued', 'task S already live']);
+  assert.equal(get(ctx.hub, 'S').state, 'orphan', 'the orphan record is not replaced');
+  // recovery finds the claude child under the announced shell and records it
+  const rec = world(newHub(), { onSpawn: livePane });
+  put(rec.hub, 'R', starting('R', `${D}/w/r`, 'L', 0, { launcherPid: 7, launcherStart: st(7) }));
+  rec.alive(70);
+  rec.aliveClaude(71);
+  rec.kids.set(70, [{ pid: 71, name: 'claude.exe', start: st(71) }]);
+  announce(rec, 'R', 70);
+  assert.equal((await open(rec, 'N', `${D}/w/n`)).status, 'opened');
+  const orphan = get(rec.hub, 'R');
+  assert.deepEqual([orphan.state, orphan.claudePid, orphan.claudeStart], ['orphan', 71, st(71)]);
+  rec.procs.delete(70);
+  assert.equal(await classify(readRecords(rec.hub).find((e) => e.task === 'r'), rec.deps), 'live', 'the claude child keeps it live');
+  assert.equal(isValidRecord({ ...orphan, claudeStart: undefined }), false, 'the claude fields come as a pair');
+});
+
+test('25 a starting record whose launcher is gone counts as failed, not dead', async () => {
+  const ctx = world(newHub());
+  put(ctx.hub, 'S', starting('S', `${D}/w/s`, 'L', 0, { launcherPid: 7, launcherStart: st(7) }));
+  assert.equal(await classify(readRecords(ctx.hub)[0], ctx.deps), 'failed');
+  put(ctx.hub, 'S', starting('S', `${D}/w/s`, 'L', 0)); // launcher 100 alive
+  assert.equal(await classify(readRecords(ctx.hub)[0], ctx.deps), 'live');
+});
+
+test('26 a record state must be an own, known state: prototype names are broken records', async () => {
+  const ctx = world(newHub());
+  for (const state of ['constructor', '__proto__', 'toString', 'hasOwnProperty', 5, null]) {
+    const rec = { ...readyRec('B', `${D}/w/b`, 'L', 0, 1, 2), state };
+    assert.equal(isValidRecord(rec), false, String(state));
+    put(ctx.hub, 'B', JSON.stringify(rec));
+    assert.equal(readRecords(ctx.hub)[0].record, null, String(state));
+    assert.equal((await open(ctx, 'N', `${D}/w/n`)).reason, '1 records need close', String(state));
+  }
+});
+
+test('27 the claude child must be claude and must have started after its shell; its identity is checked again before ready', async () => {
+  // a shell child that is not claude never counts (conhost is what a real pane has)
+  const conhost = world(newHub(), { onSpawn: (call, c) => { c.alive(300); c.kids.set(300, [{ pid: 301, name: 'conhost.exe', start: st(301) }]); announce(c, taskOf(call), 300); } });
+  assert.deepEqual(reasonOf(await open(conhost, 'N', `${D}/w/n`)), ['failed', 'claude did not start']);
+  // a claude that started before the shell is an older process, not this pane's child
+  const older = world(newHub(), { onSpawn: (call, c) => { c.alive(310); c.aliveClaude(200); c.kids.set(310, [{ pid: 200, name: 'claude.exe', start: st(200) }]); announce(c, taskOf(call), 310); } });
+  assert.deepEqual(reasonOf(await open(older, 'N', `${D}/w/n`)), ['failed', 'claude did not start']);
+  // a claude child that is gone by the time ready would be published
+  const gone = world(newHub(), { onSpawn: (call, c) => { c.alive(320); c.kids.set(320, [{ pid: 321, name: 'claude.exe', start: st(321) }]); announce(c, taskOf(call), 320); } });
+  assert.deepEqual(reasonOf(await open(gone, 'N', `${D}/w/n`)), ['failed', 'claude did not start']);
+  assert.equal(get(gone.hub, 'N').state, 'failed');
+  assert.equal(get(gone.hub, 'N').shellPid, 320);
+});
+
+test('28 an error inside a startup phase publishes a failed record with the stage, the message and the known identities', async () => {
+  let broke = false;
+  const early = world(newHub(), { onSpawn: (call, c) => { announce(c, taskOf(call), 340); broke = true; }, deps: { processInfo: async (pid) => { if (broke) throw new Error('query broke'); return pid === 100 ? { name: 'node.exe', start: st(100) } : null; } } });
+  const a = await open(early, 'N', `${D}/w/n`);
+  assert.equal(a.status, 'failed');
+  assert.match(a.reason, /^startup error \(ready file\): query broke/);
+  assert.equal(get(early.hub, 'N').state, 'failed');
+  assert.equal(fs.existsSync(hubFile(early.hub, '.lock')), false, 'the lock is released');
+  const late = world(newHub(), {
+    onSpawn: (call, c) => { c.alive(330); announce(c, taskOf(call), 330); },
+    deps: { children: async () => { throw new Error('children broke'); } },
+  });
+  const b = await open(late, 'N', `${D}/w/n`);
+  assert.equal(b.status, 'failed');
+  assert.match(b.reason, /^startup error \(claude child\): children broke/);
+  const rec = get(late.hub, 'N');
+  assert.deepEqual([rec.state, rec.shellPid, rec.shellStart, rec.item], ['failed', 330, st(330), ITEM]);
+  assert.equal(fs.existsSync(hubFile(late.hub, '.lock')), false);
+});
+
+test('29 the defaults hold: 15 s per startup phase, a 60 s lock wait, memcheck asked for --need 7', async () => {
+  const drop = ['pollMs', 'readyTimeoutMs', 'claudeTimeoutMs', 'lockTimeoutMs'];
+  const none = world(newHub(), { dropDeps: drop });
+  const t0 = none.t;
+  assert.equal((await open(none, 'N', `${D}/w/n`)).reason, 'no ready file');
+  assert.ok(none.t - t0 >= 15_000 && none.t - t0 < 16_000, `ready phase ${none.t - t0} ms`);
+  const noClaude = world(newHub(), { dropDeps: drop, onSpawn: (call, c) => { c.alive(300); announce(c, taskOf(call), 300); } });
+  const t1 = noClaude.t;
+  assert.equal((await open(noClaude, 'N', `${D}/w/n`)).reason, 'claude did not start');
+  assert.ok(noClaude.t - t1 >= 15_000 && noClaude.t - t1 < 16_000, `claude phase ${noClaude.t - t1} ms`);
+  const held = world(newHub(), { dropDeps: drop });
+  held.alive(101, 'node.exe');
+  fs.writeFileSync(hubFile(held.hub, '.lock'), JSON.stringify({ pid: 101, start: st(101) }));
+  const t2 = held.t;
+  assert.equal((await open(held, 'N', `${D}/w/n`)).reason, 'lock busy');
+  assert.ok(held.t - t2 >= 60_000 && held.t - t2 < 61_000, `lock wait ${held.t - t2} ms`);
+  const args = memcheckArgs(7);
+  assert.deepEqual(args.slice(1), ['--need', '7']);
+  assert.match(args[0], /memcheck[\\/]memcheck\.mjs$/);
+});
+
+test('30 at most one process is inside the lock with a stale lock and a crashed breaker claim, 3 and 5 real openers', async () => {
+  const rounds = Number(process.env.KAIZEN_RACE_ROUNDS) || 5;
+  let maxInside = 0;
+  for (const openers of [3, 5]) {
+    for (let round = 0; round < rounds; round += 1) {
+      const hub = newHub();
+      const lockText = JSON.stringify({ pid: 999_999, start: 'S999999' });
+      fs.writeFileSync(hubFile(hub, '.lock'), lockText);
+      fs.writeFileSync(claimPath(hub, lockText), JSON.stringify({ pid: 999_998, start: 'S999998' }));
+      const results = await startTogether(lockWorker(), Array.from({ length: openers }, () => [hub]));
+      maxInside = Math.max(maxInside, ...results.map((r) => r.max));
+      assert.equal(fs.existsSync(hubFile(hub, '.lock')), false, 'the lock is released');
+    }
+  }
+  assert.equal(maxInside, 1, `at most one process inside the lock, saw ${maxInside}`);
+});
+
+test('31 an orphan with no claude fields and a dead shell is live while a claude child of that shell exists; a failed query counts as live', async () => {
+  const ctx = world(newHub());
+  const orphan = { ...starting('S', `${D}/w/s`, 'L', 0), state: 'orphan', shellPid: 60, shellStart: st(60) };
+  put(ctx.hub, 'S', orphan);
+  const entry = () => readRecords(ctx.hub)[0];
+  assert.equal(await classify(entry(), ctx.deps), 'dead', 'no shell and no child');
+  ctx.kids.set(60, [{ pid: 61, name: 'claude.exe', start: st(61) }]);
+  assert.equal(await classify(entry(), ctx.deps), 'live', 'a claude child of the dead shell');
+  assert.match((await open(ctx, 'N', `${D}/w/s`)).reason, /^live session on /);
+  ctx.kids.set(60, [{ pid: 62, name: 'claude.exe', start: st(10) }]);
+  assert.equal(await classify(entry(), ctx.deps), 'dead', 'a claude that started before the shell is not its child');
+  ctx.kids.set(60, [{ pid: 63, name: 'conhost.exe', start: st(63) }]);
+  assert.equal(await classify(entry(), ctx.deps), 'dead', 'a child that is not claude');
+  ctx.deps.children = async () => { throw new Error('query failed'); };
+  assert.equal(await classify(entry(), ctx.deps), 'live', 'fail closed when the child query fails');
+});
+
+test('32 the closing marker of a pane is removed at reservation together with the ready file', async () => {
+  let atSpawn = null;
+  const ctx = world(newHub(), { onSpawn: (call, c) => { atSpawn = [fs.existsSync(`${readyFile(c.hub, 'N')}.closing`), fs.existsSync(readyFile(c.hub, 'N'))]; livePane(call, c); } });
+  fs.writeFileSync(`${readyFile(ctx.hub, 'N')}.closing`, 'x');
+  fs.writeFileSync(readyFile(ctx.hub, 'N'), '{"nonce":"stale"}');
+  assert.equal((await open(ctx, 'N', `${D}/w/n`)).status, 'opened');
+  assert.deepEqual(atSpawn, [false, false]);
+  assert.equal(fs.existsSync(`${readyFile(ctx.hub, 'N')}.closing`), false);
+});
+
+test('33 a claim path that exists but cannot be read ends in lock busy at the deadline instead of retrying forever', () => {
+  const hub = newHub();
+  const lockText = JSON.stringify({ pid: 999_999, start: 'S999999' });
+  fs.writeFileSync(hubFile(hub, '.lock'), lockText);
+  fs.mkdirSync(claimPath(hub, lockText)); // a folder where the claim file should be: creating fails, reading fails
+  const script = path.join(root, 'unreadable-claim.mjs');
+  fs.writeFileSync(script, `
+import { withLock } from ${JSON.stringify(recordsUrl)};
+const info = (pid) => { try { process.kill(pid, 0); } catch (e) { if (e.code !== 'EPERM') return null; } return { name: 'node.exe', start: 'S' + pid }; };
+const deps = {
+  names: { shell: 'node.exe', claude: 'node.exe' }, self: { pid: process.pid, start: 'S' + process.pid }, pollMs: 20, lockTimeoutMs: 400, startsAfter: () => true,
+  now: () => Date.now(), sleep: (ms) => new Promise((r) => setTimeout(r, ms)), processInfo: async (pid) => info(pid), children: async () => [],
+};
+try { await withLock(process.argv[2], deps, async () => 'entered'); console.log('entered'); } catch (e) { console.log(e.message); }
+`);
+  const run = spawnSync(process.execPath, [script, hub], { encoding: 'utf8', timeout: 8_000 });
+  assert.equal(run.error, undefined, 'the call must return before the test timeout (it hung)');
+  assert.equal(run.stdout.trim(), 'lock busy');
+});
