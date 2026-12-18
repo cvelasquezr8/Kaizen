@@ -1,6 +1,6 @@
 # Plan parts
 Read when: Templates for goal, brief, gaps, task table, audit
-Pre-check before every judge round: `node tools/plan-lint/plan-lint.mjs --gate <plan> --repo <repo>` (rules: `tools/plan-lint/README.md`). Worked example, to copy and adapt:
+Pre-check before every judge round: `node tools/plan-lint/plan-lint.mjs --gate <plan> --repo <repo>` (rules: `tools/plan-lint/README.md`); after each round, once the finding verifier has ruled, the total is `plan-lint --score <report> --verdicts <file>`. Worked example, to copy and adapt:
 
 Shell: Git Bash
 Production code: yes

@@ -158,6 +158,11 @@ test('pins: planning.md without a plan judge rule fails', () => {
   failsOnly(r, 'FAIL method/planning.md | decision phrases present | Only CONFIRMED findings fail a gate or cut a row');
 });
 
+test('pins: plan template without the verdicts total fails', () => {
+  const r = run(root((d) => edit(d, 'templates/plan.md', (x) => x.replaceAll('--verdicts', 'x'))));
+  failsOnly(r, 'FAIL templates/plan.md | decision phrases present | --verdicts');
+});
+
 test('pins: plan-judge template without the proportion rule fails', () => {
   const r = run(root((d) => edit(d, 'templates/plan-judge.md', (x) => x.replaceAll('Proof is sized to the deliverable', 'x'))));
   failsOnly(r, 'FAIL templates/plan-judge.md | decision phrases present | Proof is sized to the deliverable');

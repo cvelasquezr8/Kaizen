@@ -139,6 +139,17 @@ test('--score with an unreadable report prints COULD NOT CHECK and exits 3', () 
   assert.match(r.stdout, /^plan-score: COULD NOT CHECK \(.+\)\r?\n?$/);
 });
 
+test('--score with a missing report or verdicts file prints the path as given', () => {
+  const run = (args) => spawnSync(process.execPath, [script, ...args], { encoding: 'utf8', cwd: fs.mkdtempSync(path.join(scratch, 'cwd-')) });
+  const noReport = run(['--score', 'no-such-report.md']);
+  assert.equal(noReport.status, 3);
+  assert.equal(noReport.stdout.trim(), 'plan-score: COULD NOT CHECK (no-such-report.md: ENOENT)');
+  const report = save('present.md', [gatesDash(), table(FULL), 'Total: 100/100'].join('\n'));
+  const noVerdicts = run(['--score', report, '--verdicts', 'no-such-verdicts.md']);
+  assert.equal(noVerdicts.status, 3);
+  assert.equal(noVerdicts.stdout.trim(), 'plan-score: COULD NOT CHECK (no-such-verdicts.md: ENOENT)');
+});
+
 // A full report with one Score cell replaced; reason fills every Reason cell.
 const withCell = (k, cell, reason = 'a reason.') => {
   const cells = [...FULL];
@@ -268,7 +279,7 @@ test('verdicts: gate fail without confirmed finding passes', () => {
   assert.deepEqual(r.lines, ['restored: gate (c) FAIL -> PASS', 'verdicts: 1 cutting findings, 0 confirmed, 1 refuted, 0 unproven', 'plan-score: 100/100; stated 100; gates 7 PASS 0 FAIL; APPROVED']);
   assert.equal(r.exit, 0);
   const none = scoreVerdicts(judged(FULL, [], failC), '');
-  assert.deepEqual(none.lines, ['restored: gate (c) FAIL -> PASS', 'verdicts: 0 cutting findings, 0 confirmed, 0 refuted, 0 unproven', 'plan-score: 100/100; stated 100; gates 7 PASS 0 FAIL; APPROVED']);
+  assert.deepEqual(none.lines, ['restored: gate (c) FAIL -> PASS', 'warning: no cutting finding names gate (c)', 'verdicts: 0 cutting findings, 0 confirmed, 0 refuted, 0 unproven', 'plan-score: 100/100; stated 100; gates 7 PASS 0 FAIL; APPROVED']);
 });
 
 test('verdicts: gate h fail without confirmed finding passes', () => {
@@ -281,11 +292,44 @@ test('verdicts: gate h fail without confirmed finding passes', () => {
   assert.equal(scoreVerdicts(report, verdicts([1, 'B1', 'CONFIRMED'])).gates.h, 'FAIL');
 });
 
+test('verdicts: a capitalized Cuts: key still cuts', () => {
+  for (const key of ['Cuts:', 'CUTS:']) {
+    const r = scoreVerdicts(judged(cellsWith(0, '0/10'), [`- B1 ${key} Goal clarity. x`]), verdicts([1, 'B1', 'CONFIRMED']));
+    assert.equal(r.rows[0].score, 0, key);
+    assert.deepEqual(r.lines, ['verdicts: 1 cutting findings, 1 confirmed, 0 refuted, 0 unproven', 'plan-score: 90/100; stated 90; gates 7 PASS 0 FAIL; APPROVED'], key);
+  }
+});
+
+test('verdicts: a cut row or gate no finding names is restored with a warning', () => {
+  const failC = gatesDash().replace('(c) PASS', '(c) FAIL');
+  const r = scoreVerdicts(judged(cellsWith(1, '0/10'), [], failC), '');
+  assert.equal(r.rows[1].score, 10);
+  assert.equal(r.gates.c, 'PASS');
+  assert.deepEqual(r.lines, [
+    'restored: One outcome per task 0/10 -> 10/10',
+    'restored: gate (c) FAIL -> PASS',
+    'warning: no cutting finding names One outcome per task',
+    'warning: no cutting finding names gate (c)',
+    'verdicts: 0 cutting findings, 0 confirmed, 0 refuted, 0 unproven',
+    'plan-score: 100/100; stated 90; gates 7 PASS 0 FAIL; APPROVED',
+  ]);
+  assert.equal(r.exit, 0);
+});
+
+test('verdicts: a row named by a refuted cutting finding gets no warning', () => {
+  const failC = gatesDash().replace('(c) PASS', '(c) FAIL');
+  const cells = FULL.map((c, i) => (i === 0 ? '5/10' : i === 1 ? '0/10' : c));
+  const r = scoreVerdicts(judged(cells, [cut('B1', 'Goal clarity, gate (c)')], failC), verdicts([1, 'B1', 'REFUTED']));
+  assert.deepEqual(r.lines.filter((l) => l.startsWith('warning:')), ['warning: no cutting finding names One outcome per task']);
+  assert.equal(r.rows[0].score, 10);
+  assert.equal(r.gates.c, 'PASS');
+});
+
 test('verdicts: finding without cuts is advisory', () => {
   const findings = ['- B1 Goal clarity is thin, but nothing is cut for it.', '- B2 a thin point whose cut sits on its second line.', '  cuts: Goal clarity'];
   const r = scoreVerdicts(judged(cellsWith(0, '5/10'), findings), verdicts([1, 'B1', 'CONFIRMED'], [2, 'B2', 'CONFIRMED']));
   assert.equal(r.rows[0].score, 10);
-  assert.deepEqual(r.lines, ['restored: Goal clarity 5/10 -> 10/10', 'verdicts: 0 cutting findings, 0 confirmed, 0 refuted, 0 unproven', 'plan-score: 100/100; stated 95; gates 7 PASS 0 FAIL; APPROVED']);
+  assert.deepEqual(r.lines, ['restored: Goal clarity 5/10 -> 10/10', 'warning: no cutting finding names Goal clarity', 'verdicts: 0 cutting findings, 0 confirmed, 0 refuted, 0 unproven', 'plan-score: 100/100; stated 95; gates 7 PASS 0 FAIL; APPROVED']);
 });
 
 test('verdicts: heading and bold finding ids are read', () => {

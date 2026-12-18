@@ -394,11 +394,13 @@ function report(file, explicit, out, { gate, proofs }) {
 function scoreReport(file, verdictsFile) {
   let text;
   let verdicts;
+  let reading = file;
   try {
     text = fs.readFileSync(file, 'utf8');
+    reading = verdictsFile;
     if (verdictsFile !== null) verdicts = fs.readFileSync(verdictsFile, 'utf8');
   } catch (e) {
-    console.log(`plan-score: COULD NOT CHECK (${e.path ?? file}: ${e.code ?? e.message})`);
+    console.log(`plan-score: COULD NOT CHECK (${reading}: ${e.code ?? e.message})`);
     return 3;
   }
   const r = verdicts === undefined ? scoreText(text) : scoreVerdicts(text, verdicts);

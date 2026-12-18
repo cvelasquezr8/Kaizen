@@ -107,8 +107,8 @@ export function scoreText(text) {
 }
 
 // A finding of the judge report: a list item or heading whose text starts with an id (B1, F3, M12; bold allowed) and whose first line
-// holds `cuts: <target>[, <target>...]`. The targets end at the first sentence end or semicolon. A finding with no `cuts:` is an advisory.
-const FINDING = /^\s*(?:(?:[-*+]|\d+[.)])\s+)?[#*_\s]*([A-Z]+\d+)\b.*?\bcuts:(.*)$/;
+// holds `cuts: <target>[, <target>...]` (the key in any case). The targets end at the first sentence end or semicolon. A finding with no `cuts:` is an advisory.
+const FINDING = /^\s*(?:(?:[-*+]|\d+[.)])\s+)?[#*_\s]*([A-Z]+\d+)\b.*?\b[Cc][Uu][Tt][Ss]:(.*)$/;
 // A verifier entry: `U<n> <text> - CONFIRMED|REFUTED|UNPROVEN`, optionally followed by more text, then a `sources:` line.
 const ENTRY = /^\s*(?:[-*+]\s+)?[*_]*U\d+\b.*\s[-–—]\s+[*_]*(CONFIRMED|REFUTED|UNPROVEN)\b/;
 const SOURCES = /^\s*(?:[-*+]\s+)?[*_]*sources:[*_]*\s*([^;]*)/i;
@@ -168,9 +168,11 @@ export function scoreVerdicts(reportText, verdictsText) {
   if (errors.length) return finish(base.rows, base.gates, []);
   const confirmed = (f) => byId.get(f.id) === 'CONFIRMED';
   const restored = [];
+  const unnamed = [];
   const rows = base.rows.map((r, k) => {
     if (r.score === null || r.problem || r.score >= r.points) return r;
     const cuts = cutting.filter((f) => f.rows.has(k));
+    if (!cuts.length) unnamed.push(r.name);
     const kept = cuts.filter(confirmed).length;
     const score = kept === 0 ? r.points : kept === cuts.length ? r.score : Math.max(r.score, r.points / 2);
     if (score === r.score) return r;
@@ -179,11 +181,13 @@ export function scoreVerdicts(reportText, verdictsText) {
   });
   const gates = { ...base.gates };
   for (const g of ALL_GATES) {
-    if (gates[g] !== 'FAIL' || cutting.some((f) => f.gates.has(g) && confirmed(f))) continue;
+    if (gates[g] !== 'FAIL') continue;
+    if (!cutting.some((f) => f.gates.has(g))) unnamed.push(`gate (${g})`);
+    if (cutting.some((f) => f.gates.has(g) && confirmed(f))) continue;
     gates[g] = 'PASS';
     restored.push(`restored: gate (${g}) FAIL -> PASS`);
   }
   const count = (v) => cutting.filter((f) => byId.get(f.id) === v).length;
   const tally = `verdicts: ${cutting.length} cutting findings, ${count('CONFIRMED')} confirmed, ${count('REFUTED')} refuted, ${count('UNPROVEN')} unproven`;
-  return finish(rows, gates, [...restored, tally]);
+  return finish(rows, gates, [...restored, ...unnamed.map((t) => `warning: no cutting finding names ${t}`), tally]);
 }
