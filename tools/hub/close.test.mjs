@@ -888,3 +888,26 @@ test('41 a late kill gets its timeout after the ownership check, and no kill is 
   assert.deepEqual(b.seen, []);
   assert.equal(b.r.message, 'REFUSED T41: claude and shell still running');
 });
+
+test('item check: a close for another item is REFUSED before anything is killed; `seen` returns the record that was closed', async () => {
+  const hub = newHub();
+  const ctx = world(hub, { onKill: (pid, c) => { if (pid === 200) c.procs.delete(100); } });
+  ctx.alive(100); ctx.aliveClaude(200);
+  put(hub, 'T1', readyRec('T1', cwdOf('a'), 'L', 0, 100, 200));
+  const other = await close({ task: 'T1', item: `${D}/items/other`, hubDir: hub, deps: ctx.deps });
+  assert.deepEqual([other.status, other.message], ['refused', 'REFUSED T1: item mismatch']);
+  assert.deepEqual(ctx.kills, []);
+  assert.ok(has(hub, 'T1'), 'record kept');
+  assert.ok(!fs.existsSync(markerOf(hub, 'T1')), 'no close marker was written');
+  // the same item spelled differently (case, separators, a trailing slash) is the same item
+  const seen = {};
+  const same = await close({ task: 'T1', item: `${D.toLowerCase()}\\Items\\X\\`, hubDir: hub, deps: ctx.deps, seen });
+  assert.equal(same.message, 'CLOSED T1');
+  assert.deepEqual(ctx.kills, [200]);
+  assert.deepEqual([seen.record.item, seen.record.col, seen.record.row, seen.record.shellPid, seen.record.claudePid], [ITEM, 'L', 0, 100, 200]);
+  // without an item the old behaviour stands
+  const ctx2 = world(newHub(), { onKill: (pid, c) => { if (pid === 200) c.procs.delete(100); } });
+  ctx2.alive(100); ctx2.aliveClaude(200);
+  put(ctx2.hub, 'T2', readyRec('T2', cwdOf('b'), 'L', 0, 100, 200));
+  assert.equal((await close({ task: 'T2', hubDir: ctx2.hub, deps: ctx2.deps })).message, 'CLOSED T2');
+});

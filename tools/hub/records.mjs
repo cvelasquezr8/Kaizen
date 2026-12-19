@@ -376,7 +376,7 @@ async function waitFor(deps, ms, probe) {
 const queued = (reason) => ({ status: 'queued', reason });
 const error = (reason) => ({ status: 'error', reason });
 
-async function admit(hub, { item, task, cwd, briefFile, configDir, window, claudeExe, paneTag }, deps) {
+async function admit(hub, { item, task, cwd, briefFile, configDir, window, claudeExe, claudeArgs, paneTag }, deps) {
   let accounts;
   try { accounts = await deps.accounts(); } catch (e) { return error(`accounts: ${e.message}`); }
   if (!accounts || accounts.ok !== true) return error(`accounts: ${accounts?.reason ?? 'failed'}`);
@@ -415,7 +415,7 @@ async function admit(hub, { item, task, cwd, briefFile, configDir, window, claud
   };
 
   try {
-    fs.writeFileSync(scriptFile(hub, task), paneScript({ task, briefFile, configDir, readyFile: readyFile(hub, task), nonce: reserved.nonce, claudeExe, paneTag }));
+    fs.writeFileSync(scriptFile(hub, task), paneScript({ task, briefFile, configDir, readyFile: readyFile(hub, task), nonce: reserved.nonce, claudeExe, claudeArgs, paneTag }));
     await deps.spawn(buildLaunch({ window, task, cwd, scriptFile: scriptFile(hub, task), steps: place.steps }));
   } catch (e) {
     return publishFailed(`launch failed: ${e.message}`);
@@ -443,6 +443,10 @@ async function admit(hub, { item, task, cwd, briefFile, configDir, window, claud
   }
 }
 
+// Leading claude arguments are for the layout probe: fully qualified paths, and only with node.exe as the executable.
+const validClaudeArgs = (exe, args) => Array.isArray(args) && args.every((a) => canonPath(a) !== null)
+  && (args.length === 0 || path.win32.basename(String(exe ?? 'claude')).toLowerCase() === 'node.exe');
+
 /**
  * Admits one new pane. Returns `{ status, reason?, record? }`:
  * `opened` (record is `ready`), `queued` (reason: `<n> records need close`, `task <id> already live`, `cap 4 reached`,
@@ -456,15 +460,18 @@ async function admit(hub, { item, task, cwd, briefFile, configDir, window, claud
  * `{ name, start }` or null, `children(pid)` -> `[{ pid, name, start }]`, and optionally `names`, `self`, `now`, `sleep`, `nonce`,
  * `startsAfter(child, parent)`, `pollMs`, `readyTimeoutMs`, `claudeTimeoutMs`, `lockTimeoutMs`. Missing process, memcheck and
  * spawn deps use the Windows ones.
+ * `claudeExe` and `claudeArgs` are for the layout probe: a stub run by `node.exe` (`claudeArgs` are fully qualified paths placed before
+ * the claude flags; any other executable with arguments is `bad claude args`). Outside the probe leave both out.
  */
-export async function openTransaction({ item, task, cwd, briefFile, configDir, window, claudeExe, paneTag, hubDir, deps: given = {} }) {
+export async function openTransaction({ item, task, cwd, briefFile, configDir, window, claudeExe, claudeArgs, paneTag, hubDir, deps: given = {} }) {
   if (typeof task !== 'string' || !TASK_ID.test(task)) return error(`bad task id ${JSON.stringify(task)}`);
   if (canonPath(item) === null) return error('bad item');
   if (canonPath(cwd) === null) return error('bad working folder');
+  if (claudeArgs !== undefined && !validClaudeArgs(claudeExe, claudeArgs)) return error('bad claude args');
   const deps = withDefaults(given);
   const hub = hubDir ?? deps.hubDir ?? defaultHubDir();
   try {
-    return await withLock(hub, deps, (locked) => admit(hub, { item, task, cwd, briefFile, configDir, window, claudeExe, paneTag }, locked));
+    return await withLock(hub, deps, (locked) => admit(hub, { item, task, cwd, briefFile, configDir, window, claudeExe, claudeArgs, paneTag }, locked));
   } catch (e) {
     return error(e.message);
   }

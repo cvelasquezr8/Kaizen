@@ -754,3 +754,31 @@ try { await withLock(process.argv[2], deps, async () => 'entered'); console.log(
   assert.equal(run.error, undefined, 'the call must return before the test timeout (it hung)');
   assert.equal(run.stdout.trim(), 'lock busy');
 });
+
+test('28 claudeArgs reach the pane script with a path that holds a space; a non-node.exe executable with arguments is an error before anything is reserved', async () => {
+  const nodeExe = process.execPath;
+  const stubPath = `${D}/my stub/stub-claude.mjs`;
+  const ok = world(newHub(), { onSpawn: livePane });
+  const opened = await open(ok, 'N', `${D}/w/n`, { claudeExe: nodeExe, claudeArgs: [stubPath] });
+  assert.equal(opened.status, 'opened');
+  const text = fs.readFileSync(path.join(ok.hub, 'n.pane.ps1'), 'utf8');
+  assert.ok(text.includes(`$claudeExe = '${nodeExe}'`), 'the executable is the one given');
+  assert.ok(text.includes(`$claudeArgs = @((ConvertTo-NativeArg '${stubPath}'))`), 'the stub path is one quoted argument');
+  assert.match(text, /& \$claudeExe @claudeArgs --model sonnet /);
+
+  for (const bad of [
+    { claudeExe: undefined, claudeArgs: [stubPath] },
+    { claudeExe: `${D}/bin/claude.exe`, claudeArgs: [stubPath] },
+    { claudeExe: nodeExe, claudeArgs: [''] },
+    { claudeExe: nodeExe, claudeArgs: 'stub.mjs' },
+    { claudeExe: nodeExe, claudeArgs: ['relative/stub.mjs'] },
+  ]) {
+    const ctx = world(newHub(), { onSpawn: livePane });
+    const answer = await open(ctx, 'N', `${D}/w/n`, bad);
+    assert.equal(answer.status, 'error', JSON.stringify(bad));
+    assert.match(answer.reason, /^bad claude args/);
+    assert.equal(ctx.spawns.length, 0, 'nothing was spawned');
+    assert.equal(readRecords(ctx.hub).length, 0, 'no record was written');
+    assert.equal(ctx.memcheck.length, 0, 'the checks did not run');
+  }
+});

@@ -5,7 +5,7 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
-  withLock, readRecords, classify, recoverRecords, normalizeRecords, defaultHubDir, recordFile, readyFile, scriptFile, matches, findClaude,
+  withLock, readRecords, classify, recoverRecords, normalizeRecords, defaultHubDir, recordFile, readyFile, scriptFile, matches, findClaude, canonPath,
 } from './records.mjs';
 
 const TASK_ID = /^[A-Za-z0-9_-]+$/;
@@ -106,7 +106,7 @@ async function finish(hub, task, deps) {
   }
 }
 
-async function closeLocked(hub, task, deps) {
+async function closeLocked(hub, task, deps, item, seen) {
   const target = () => readRecords(hub).find((e) => e.task === keyOf(task));
   const recover = async () => {
     try { await recoverRecords(hub, deps, task); return null; } catch (e) { return refused(task, `cannot recover the record (${e.message})`); }
@@ -118,6 +118,9 @@ async function closeLocked(hub, task, deps) {
   if (!entry) return result('none', `NO RECORD ${task}`);
   if (!entry.record) return refused(task, `broken record ${entry.file}`);
   let rec = entry.record;
+  // A caller that names the item it believes the pane belongs to must be right: another item's pane is never touched.
+  if (item !== undefined && (canonPath(rec.item) ?? rec.item) !== (canonPath(item) ?? item)) return refused(task, 'item mismatch');
+  if (seen) seen.record = rec;
   if (rec.state === 'starting') return refused(task, 'still opening'); // its launcher is alive: an open owns it
 
   if (rec.state === 'failed' && rec.shellPid === undefined) {
@@ -130,6 +133,7 @@ async function closeLocked(hub, task, deps) {
     if (!entry) return result('none', `NO RECORD ${task}`);
     if (!entry.record) return refused(task, `broken record ${entry.file}`);
     rec = entry.record;
+    if (seen) seen.record = rec;
     if (rec.state === 'failed' && rec.shellPid === undefined) {
       return result('closed', `CLOSED ${task}${await finish(hub, task, deps)}`);
     }
@@ -242,18 +246,20 @@ async function closeLocked(hub, task, deps) {
  * `cannot find the claude process (<why>)`, `process query failed (<why>)`, `cannot recover the record (<why>)`),
  * `CLOSED <task> (renumber failed: <why>)` when the pane is gone but renumbering the others failed,
  * `NO RECORD <task>` (none) or `ERROR ...` (error: a bad task id, a lock that stays busy, or a bug).
+ * With `item`, a record that belongs to another item is `REFUSED <task>: item mismatch` (compared as folders) and nothing is touched.
+ * With `seen` (an object), `seen.record` is set to the record found under the lock, so the caller reports what was really closed.
  * Takes the hub's lock first (waits for an open that holds it). `deps` are those of records.mjs plus `kill({ pid, name, start }, opts)`
  * (default `killVerified`: ends that one process only while it still has that image and start time) and `closeTimeoutMs`
  * (default 10 s, the whole wait after the kill). `processInfo`, `children` and a kill made during the wait get `{ timeoutMs }`
  * (what is left of the budget) as their last argument. A kill that rejects with code `IDENTITY` is refused as changed; any other
  * string code starting with `E` is an OS error, printed with its `reason` when it has one.
  */
-export async function close({ task, hubDir, deps: given = {} }) {
+export async function close({ task, item, hubDir, deps: given = {}, seen }) {
   if (typeof task !== 'string' || !TASK_ID.test(task)) return result('error', `ERROR bad task id ${JSON.stringify(task)}`);
   const base = { kill: killVerified, closeTimeoutMs: CLOSE_TIMEOUT_MS, ...given };
   const hub = hubDir ?? base.hubDir ?? defaultHubDir();
   try {
-    return await withLock(hub, base, (deps) => closeLocked(hub, task, deps));
+    return await withLock(hub, base, (deps) => closeLocked(hub, task, deps, item, seen));
   } catch (e) {
     return result('error', `ERROR ${task}: ${e.message}`);
   }

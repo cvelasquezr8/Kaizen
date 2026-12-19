@@ -1,5 +1,6 @@
 // Builds the pieces of one worker pane: where it goes in the Windows Terminal window, the wt.exe command line that opens it,
 // and the PowerShell script that runs inside it. Node built-ins only; nothing here starts a process.
+import path from 'node:path';
 const fail = (what, detail) => new Error(`ERROR ${what}: ${detail}`);
 
 // Steps are sequences of wt subcommands that end with the one that creates the pane. A fresh copy per call, so callers can
@@ -55,7 +56,8 @@ const wtValue = (v) => String(v).replace(/;/g, '\\;');
 /**
  * The wt.exe command that opens one pane: `{ file: 'wt.exe', args }`. `steps` come from `placement` and the last one creates
  * the pane, so the title, working folder and command line follow it. Steps are joined by the bare `;` argument; every `;`
- * inside a value is escaped. `window` defaults to `workers`.
+ * inside a value is escaped. `window` defaults to `workers`. `--suppressApplicationTitle` keeps the pane titled `worker <task>`
+ * while claude runs (claude would otherwise rename the tab).
  */
 export function buildLaunch({ window = 'workers', task, cwd, scriptFile, steps }) {
   if (!Array.isArray(steps) || steps.length === 0) throw fail('launch steps', 'a pane needs at least one wt step');
@@ -65,7 +67,7 @@ export function buildLaunch({ window = 'workers', task, cwd, scriptFile, steps }
     if (i < steps.length - 1) args.push(';');
   });
   args.push(
-    '--title', wtValue(`worker ${task}`), '-d', wtValue(cwd),
+    '--title', wtValue(`worker ${task}`), '--suppressApplicationTitle', '-d', wtValue(cwd),
     'powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', wtValue(scriptFile),
   );
   return { file: 'wt.exe', args };
@@ -109,8 +111,10 @@ const FULLY_QUALIFIED = /^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)/;
  * pane. Only the file's existence is checked. A marker of an earlier generation of the same task has another nonce in its name and
  * does not apply to a newer pane; markers are never deleted by a close.
  * `configDir` must be fully qualified (see FULLY_QUALIFIED).
+ * `claudeArgs` (default none) is for the layout probe only: arguments placed between the executable and the fixed flags, so
+ * `node.exe` can run a stub script. A non-empty list is accepted only with an executable named `node.exe`.
  */
-export function paneScript({ task, briefFile, configDir, readyFile, nonce, claudeExe = 'claude', paneTag }) {
+export function paneScript({ task, briefFile, configDir, readyFile, nonce, claudeExe = 'claude', claudeArgs = [], paneTag }) {
   if (typeof configDir !== 'string' || configDir === '' || !FULLY_QUALIFIED.test(configDir)) {
     throw fail('config dir', `must be a drive or UNC path, got ${JSON.stringify(configDir)}`);
   }
@@ -119,6 +123,8 @@ export function paneScript({ task, briefFile, configDir, readyFile, nonce, claud
   need('ready file', readyFile);
   need('nonce', nonce);
   need('claude executable', claudeExe);
+  if (!Array.isArray(claudeArgs) || claudeArgs.some((a) => typeof a !== 'string' || a === '')) throw fail('claude args', 'a list of non-empty strings is required');
+  if (claudeArgs.length > 0 && path.win32.basename(claudeExe).toLowerCase() !== 'node.exe') throw fail('claude args', 'only node.exe takes leading arguments');
   const tag = paneTag === undefined ? task : need('pane tag', paneTag);
 
   return [
@@ -151,7 +157,8 @@ export function paneScript({ task, briefFile, configDir, readyFile, nonce, claud
     `$claudeExe = ${quote(claudeExe)}`,
     `$paneName = ConvertTo-NativeArg ${quote(`worker ${task}`)}`,
     `$prompt = ConvertTo-NativeArg ${quote(`Read your brief at ${briefFile} and follow it.`)}`,
-    '& $claudeExe --model sonnet --effort high --dangerously-skip-permissions --name $paneName $prompt',
+    ...(claudeArgs.length > 0 ? [`$claudeArgs = @(${claudeArgs.map((a) => `(ConvertTo-NativeArg ${quote(a)})`).join(', ')})`] : []),
+    `& $claudeExe ${claudeArgs.length > 0 ? '@claudeArgs ' : ''}--model sonnet --effort high --dangerously-skip-permissions --name $paneName $prompt`,
     "if ($LASTEXITCODE -ne 0 -and -not (Test-Closing)) { Read-Host 'claude exited with an error; press Enter to close this pane' }",
     'exit 0',
     '',

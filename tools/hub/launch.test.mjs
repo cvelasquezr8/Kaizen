@@ -84,7 +84,7 @@ test('1 placement follows the table for every row and rejects bad input', () => 
 
 test('2 buildLaunch argv: window, one-argument title, -d, steps in order, semicolons escaped', () => {
   const base = { task: 'T 9', cwd: DRIVE + '\\work tree', scriptFile: DRIVE + '\\tmp\\pane.ps1' };
-  const tail = ['--title', 'worker T 9', '-d', DRIVE + '\\work tree', 'powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', DRIVE + '\\tmp\\pane.ps1'];
+  const tail = ['--title', 'worker T 9', '--suppressApplicationTitle', '-d', DRIVE + '\\work tree', 'powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', DRIVE + '\\tmp\\pane.ps1'];
   assert.deepEqual(buildLaunch({ ...base, steps: [['new-tab']] }), { file: 'wt.exe', args: ['-w', 'workers', 'new-tab', ...tail] });
   assert.deepEqual(buildLaunch({ ...base, window: 'workers-probe', steps: SPLIT_SECOND_COLUMN }), {
     file: 'wt.exe',
@@ -93,7 +93,7 @@ test('2 buildLaunch argv: window, one-argument title, -d, steps in order, semico
   const semi = buildLaunch({ task: 'a;b', cwd: DRIVE + '\\a;b', scriptFile: DRIVE + '\\s;t.ps1', steps: SPLIT_COLUMN });
   assert.deepEqual(semi.args, [
     '-w', 'workers', 'move-focus', 'first', ';', 'split-pane', '-V',
-    '--title', 'worker a\\;b', '-d', DRIVE + '\\a\\;b', 'powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', DRIVE + '\\s\\;t.ps1',
+    '--title', 'worker a\\;b', '--suppressApplicationTitle', '-d', DRIVE + '\\a\\;b', 'powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', DRIVE + '\\s\\;t.ps1',
   ]);
   assert.equal(semi.args.filter((a) => a === ';').length, 1, 'only the step separator is a bare semicolon');
   for (const steps of [null, [], undefined]) assert.throws(() => buildLaunch({ ...base, steps }), /^Error: ERROR launch steps/);
@@ -329,5 +329,41 @@ test('12 a delayed pane of a closed generation never starts claude, even after l
       holder.kill();
       await gone; // the file is released only when the holder has ended
     }
+  }
+});
+
+test('13 claudeArgs go between the executable and the fixed flags, quoted, and only with node.exe', { skip: !onWindows }, () => {
+  const dir = fs.mkdtempSync(path.join(root, 'prefix-'));
+  const stubDir = path.join(dir, "my stub's dir");
+  fs.mkdirSync(stubDir);
+  const stubScript = path.join(stubDir, 'argv.mjs');
+  fs.writeFileSync(stubScript, "import fs from 'node:fs'; fs.writeFileSync(process.env.ECHO_ARGS_OUT, process.argv.slice(2).join('\\n') + '\\n');");
+  const run = runPane({ claudeExe: process.execPath, claudeArgs: [stubScript] });
+  assert.equal(run.res.status, 0, run.res.stderr);
+  assert.deepEqual(run.argv, [
+    '--model', 'sonnet', '--effort', 'high', '--dangerously-skip-permissions', '--name', 'worker T', `Read your brief at ${DRIVE}\\b.md and follow it.`,
+  ], 'the stub script got the eight claude arguments after its own path');
+
+  const two = runPane({ claudeExe: process.execPath, claudeArgs: [stubScript, 'extra one'] });
+  assert.equal(two.res.status, 0, two.res.stderr);
+  assert.deepEqual(two.argv.slice(0, 2), ['extra one', '--model'], 'every prefix argument is its own argument, in order');
+  assert.equal(two.argv.length, 9);
+
+  const script = paneScript({ task: 'T', briefFile: DRIVE + '\\b.md', configDir: DRIVE + '\\c', readyFile: DRIVE + '\\r.json', nonce: 'n', claudeExe: process.execPath, claudeArgs: [stubScript] });
+  assert.match(script, /^& \$claudeExe @claudeArgs --model sonnet /m);
+  const plain = paneScript({ task: 'T', briefFile: DRIVE + '\\b.md', configDir: DRIVE + '\\c', readyFile: DRIVE + '\\r.json', nonce: 'n' });
+  assert.ok(!plain.includes('claudeArgs'), 'no prefix, no variable: the default script is unchanged');
+});
+
+test('14 a non-empty claudeArgs with any executable other than node.exe is rejected; bad values are rejected', () => {
+  const base = { task: 'T', briefFile: DRIVE + '\\b.md', configDir: DRIVE + '\\c', readyFile: DRIVE + '\\r.json', nonce: 'n' };
+  const node = DRIVE + '\\Program Files\\nodejs\\NODE.EXE';
+  assert.doesNotThrow(() => paneScript({ ...base, claudeExe: node, claudeArgs: [DRIVE + '\\s.mjs'] }));
+  for (const exe of ['claude', DRIVE + '\\bin\\claude.exe', DRIVE + '\\bin\\node.cmd', DRIVE + '\\bin\\notnode.exe', DRIVE + '\\node.exe.bat']) {
+    assert.throws(() => paneScript({ ...base, claudeExe: exe, claudeArgs: [DRIVE + '\\s.mjs'] }), /^Error: ERROR claude args/, exe);
+  }
+  assert.doesNotThrow(() => paneScript({ ...base, claudeExe: 'claude', claudeArgs: [] }), 'an empty list is the default');
+  for (const bad of ['x', [''], [1], [null], {}]) {
+    assert.throws(() => paneScript({ ...base, claudeExe: node, claudeArgs: bad }), /^Error: ERROR claude args/, JSON.stringify(bad));
   }
 });

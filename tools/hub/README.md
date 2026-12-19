@@ -1,0 +1,105 @@
+# Worker pane launcher
+
+Opens, lists and closes visible CLI worker panes in one Windows Terminal window, and records each pane. Node built-ins only.
+The command line is `open-worker.mjs`; it works over three modules: `launch.mjs` (placement table, wt.exe command, pane script),
+`records.mjs` (records, the machine-wide lock, admission) and `close.mjs` (close by a single-PID kill, list, repair).
+
+## Commands
+
+```
+node tools/hub/open-worker.mjs open --task <id> --cwd <dir> --item <dir> --brief <file> [--config-dir <dir>] [--window <name>] [--run <id>] [--dry-run]
+node tools/hub/open-worker.mjs close --task <id> --item <dir> [--run <id>]
+node tools/hub/open-worker.mjs list [--item <dir>]
+node tools/hub/open-worker.mjs repair --task <id>
+node tools/hub/open-worker.mjs accounts
+```
+
+- `open` runs the checks in order (accounts, records that need a close, task already live, cap of 4, working folder in use, memory
+  `--need 7`), then opens one pane: `claude --model sonnet --effort high --dangerously-skip-permissions --name "worker <task>"`,
+  titled `worker <task>` (the title is pinned with `--suppressApplicationTitle`), in the window `workers`. `--window` accepts only
+  `workers` or a name starting with `workers-probe` (wt.exe gives names like `last` or `0` another meaning); anything else is `ERROR usage`. The new pane goes by the placement table (1 fills the window, 2 side by side, 3 two stacked plus one, 4 a 2x2 grid;
+  live panes never move after a close). `--config-dir` defaults to `<home>/.claude-worker`. `--cwd`, `--item`, `--brief` and
+  `--config-dir` must be drive or UNC paths without a double quote; the brief file must exist (claude reads it, its text never
+  enters the command line).
+- `--dry-run` prints the wt.exe command for the live panes (`DRY RUN ...` and the command) and changes nothing: no lock, record,
+  script, pane, event or manifest, and neither the accounts nor the memory check runs.
+- `--run <id>` tags the pane (`KAIZEN_PANE=<id>-<task>`) and writes `<item>/hub/runs/<id>.json` (`{ run, start }`) at the first event.
+- Every open, failed open and close appends `{ time, run, event, task, col, row, shellPid, claudePid }` to `<item>/hub/events.jsonl`
+  (`event` is `open`, `fail` or `close`; `run`, `col`, `row` and the PIDs are `null` when unknown). A write failure prints
+  `WARN events not written: ...` and changes neither the answer nor the exit code.
+- `close` kills only the recorded claude process (never a tree, never the shell); the pane script then exits and the pane goes. `--item`
+  must be the item the record belongs to (compared as folders); another item is `REFUSED <task>: item mismatch` (exit 2) and nothing is
+  touched. The close event goes to the record's item with the PIDs of the record found under the lock.
+- `list` prints one line per record and `<n> live`.
+- `repair` moves a broken record into `<hub>/quarantine/` (never deletes it); run it only after looking at the file.
+- `accounts` prints `ACCOUNTS UNCHECKED` and exits 2 until the real accounts check is wired in. While that holds, every `open`
+  stops with `ERROR <task>: accounts: ...` and nothing is spawned. Only code that calls `run(argv, { accounts })` in-process can
+  stub it (the layout probe does); there is no flag or variable that switches the check off.
+
+Records, the lock and the cap are machine-wide, in `<home>/.claude/kaizen/hub` (the `hubDir` dependency of `run` replaces it).
+Events and run manifests stay in the item folder.
+
+## Exit codes and answers
+
+| Exit | Meaning | Lines |
+| --- | --- | --- |
+| 0 | done | `OPENED <task> col=<c> row=<r> shell=<pid> claude=<pid>`, `CLOSED <task>`, `NOT LIVE <task>`, `REPAIRED <task>: <file>`, `ACCOUNTS OK (stub)`, the `list` lines, `DRY RUN ...` |
+| 2 | not done, state kept | `QUEUED <task>: <reason>` (`memory low`, `cap 4 reached`, `live session on <cwd>`, `task <id> already live`, `<n> records need close`), `REFUSED <task>: <why>`, `ACCOUNTS UNCHECKED` |
+| 1 | error | `ERROR <task>: <reason>` (a failed open is `ERROR <task>: no ready file` or `ERROR <task>: claude did not start`, and leaves a `failed` record that counts as live until `close`), `NO RECORD <task>`, `ERROR usage: ...` with the usage |
+
+`verify-probe` is not a command here (an unknown command is exit 1 with the usage).
+
+## Layout probe
+
+```
+node tools/hub/layout-probe.mjs --window workers-probe [--item <dir>]
+```
+
+Run by the person who watches the terminal, never by a test. It opens stub panes (`fixtures/stub-claude.mjs` run by `node.exe`, which
+waits until killed) in a window named `workers-probe`, using a temporary hub folder so real panes never count against it. Real memory
+check; accounts stubbed in-process. Sequence: open four (L0, R0, L1, R1), close the L1 pane, open one (L1 again), close all, open one
+(L0) and close it; then one forced failure (a stub script that does not exist): the open ends `ERROR p7: claude did not start`, the
+pane stays open at its error, `close` answers `REFUSED p7: pane open, close it by hand`, and the probe waits (up to 3 minutes) while the
+person presses Enter in that pane. Last it lists (`0 live`) and checks every shell and stub PID by PID, apart from the records.
+Prints `PROBE FILES <folder>` (temporary files, events), then `LAYOUT OK opened=6 failed=1 closed=6 live=0` or `LAYOUT FAIL <reason>`
+(exit 1; the probe then tries to close what it opened).
+
+Probe-only flags: `--claude-exe <fully qualified .mjs>` (runs `node.exe <script> <claude flags>`; open only), `--claude-name <image>`
+(the process image name open and close look for, default `claude.exe`; open, close, list, repair) and `--hub <dir>` (list, close and
+repair only: the hub folder of the probe, which must be `<temp folder>/kaizen-probe-*/hub`). All are rejected unless `--window` starts
+with `workers-probe`, and `--hub` also outside that temp folder (`ERROR usage`). Not for real work.
+
+The probe prints, before the first open, two `RECOVER ...` lines: the `list` and `close` commands with the right `--hub`, `--item`,
+`--window` and `--claude-name` for this run. It prints `WAIT do not press Enter in pane p7 until the ACTION line` before the failure
+step: pressing Enter in that pane earlier makes the pane close itself and fails the probe. When it fails it closes what it opened,
+prints every answer, lists, prints `LEFT <task> shell=<pid> claude=<pid>` for each process still alive (checked by PID) and repeats the
+`RECOVER` lines.
+
+## Review state
+
+```
+node tools/hub/review-state.mjs <plan> <id>...
+```
+
+Reads the table that starts right after the `## Final review` heading (it ends at the first line that is not a row; a later table
+under another heading is not read) by its header names and prints `REVIEW DONE <ids>` (exit 0) only when the State cell of every
+id's row is exactly `done`; otherwise `REVIEW NOT DONE <id>=<state> ...` (`missing` for an id with no row, `duplicate` for an id with
+two rows) or `REVIEW ERROR <reason>`, exit 1.
+
+## Tests
+
+```
+node --test tools/hub/open-worker.test.mjs tools/hub/review-state.test.mjs
+node --test tools/hub/
+```
+
+Unit tests inject every outside effect (processes, memory, accounts, the terminal, the clock, the kill): no pane is opened and no
+process is killed. The layout probe is the only live check.
+
+## Rollback
+
+Source: `git revert <commit>`. Nothing is installed by this folder. A probe that stopped half way leaves its temporary folder
+`<temp>/kaizen-probe-*` (hub, records, events) and maybe stub `node.exe` processes running `stub-claude.mjs`. Use the `RECOVER` lines
+the probe printed: `list --hub "<dir>" --window workers-probe --claude-name node.exe`, then `close --task <task> --item "<item>" --hub
+"<dir>" --window workers-probe --claude-name node.exe` for each record (a failed pane is closed by hand first, then `close` again).
+Do not delete the probe folder until `list` says `0 live`: its records are the only way to close those panes.
