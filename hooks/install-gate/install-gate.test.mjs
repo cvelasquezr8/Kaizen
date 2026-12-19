@@ -535,3 +535,42 @@ test('install-gate fails closed when skill-scan cannot load', async () => {
   assert.equal(r.stdout, '');
   allowed(await send('ls -la', { gatePath: copy }), 'a command that is not an install never needs the scanner');
 });
+
+// ---- the worker launcher passes: its command lines carry claude folders and quoted paths but are not installs ----
+// Characterization tests: they pin what the gate already does, so a later gate change cannot start asking about the launcher.
+const LAUNCHER = 'node tools/hub/open-worker.mjs';
+const LAUNCH_CWD = '"C:/Projects/demo/.claude/worktrees/x y"';
+const LAUNCH_ITEM = '"//wsl.localhost/Ubuntu/home/u/items/demo"';
+const PROBE_HUB = '"C:/Users/u/AppData/Local/Temp/kaizen-probe-1/hub"';
+const LAUNCHER_COMMANDS = [
+  ['open', `${LAUNCHER} open --task T1 --cwd ${LAUNCH_CWD} --item ${LAUNCH_ITEM} --brief "C:/b.md" --config-dir "C:/Users/u/.claude-worker"`],
+  ['open with a run id and a dry run', `${LAUNCHER} open --task T1 --run r1 --cwd ${LAUNCH_CWD} --item ${LAUNCH_ITEM} --brief "C:/b.md" --config-dir "C:/Users/u/.claude-worker" --dry-run`],
+  ['close', `${LAUNCHER} close --task T1 --item ${LAUNCH_ITEM}`],
+  ['close with a run id', `${LAUNCHER} close --task T1 --item ${LAUNCH_ITEM} --run r1`],
+  ['list', `${LAUNCHER} list`],
+  ['list for an item', `${LAUNCHER} list --item ${LAUNCH_ITEM}`],
+  ['accounts', `${LAUNCHER} accounts`],
+  ['open in the probe window', `${LAUNCHER} open --task T1 --cwd ${LAUNCH_CWD} --item ${LAUNCH_ITEM} --brief "C:/b.md" --config-dir "C:/Users/u/.claude-worker" --window workers-probe`],
+  ['open in the probe window with the probe stub', `${LAUNCHER} open --task T1 --cwd ${LAUNCH_CWD} --item ${LAUNCH_ITEM} --brief "C:/b.md" --window workers-probe --claude-exe "C:/Users/u/AppData/Local/Temp/kaizen-probe-1/stub-claude.mjs" --claude-name node.exe`],
+  ['close in the probe window with the probe hub', `${LAUNCHER} close --task T1 --item ${LAUNCH_ITEM} --window workers-probe --hub ${PROBE_HUB}`],
+  ['list in the probe window with the probe hub', `${LAUNCHER} list --window workers-probe --hub ${PROBE_HUB}`],
+];
+for (const tool of ['Bash', 'PowerShell']) {
+  for (const [name, command] of LAUNCHER_COMMANDS) {
+    test(`[launcher] ${tool}: ${name} gets no ask`, async () => {
+      allowed(await send(command, { tool }), command);
+      allowed(await send(command, { tool, mode: 'shipped' }), command);
+    });
+  }
+}
+
+test('[launcher] a subagent launching a worker pane gets no ask either', async () => {
+  allowed(await send(LAUNCHER_COMMANDS[0][1], { agent: 'worker' }), LAUNCHER_COMMANDS[0][1]);
+});
+
+test('[launcher] Start-Process claude -Wait still asks', async () => {
+  asked(await send('Start-Process claude -Wait', { tool: 'PowerShell' }), 'skill-install-direct');
+  const r = await send('Start-Process claude -Wait', { tool: 'PowerShell', mode: 'shipped' }); // the shipped config keeps this rule in log mode
+  assert.deepEqual([r.status, r.stdout], [0, '']);
+  assert.ok(r.log.some((l) => l.rule === 'skill-install-direct' && l.verdict === 'would-ask'), JSON.stringify(r.log));
+});
