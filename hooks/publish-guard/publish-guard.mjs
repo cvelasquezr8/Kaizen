@@ -10,6 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { runGuard, ownerQuote } from '../lib/guard-core.mjs';
 import { parse, gitArgs } from '../lib/shell-parse.mjs';
+import { workerPane, workerCheck, workerFinding } from '../lib/worker-role.mjs';
 
 const REASONS = {
   push: 'A git push publishes work to a remote, and only the owner decides what is published.',
@@ -196,11 +197,34 @@ function publishing(command, shell, cwd, deadline) {
   return { hits, ...(hits.size === 1 && hits.has('push') ? pushSubject(parsed, command, shell, cwd, deadline) : {}) };
 }
 
+
+// Worker panes (see hooks/lib/worker-role.mjs) may run only one read-only git or gh command per line. The rule is critical: it denies
+// before the allowlist and the hatch, in every mode, for every caller, and logs every decision. It never grants anything: a line it
+// lets through only writes an info row, and the other rules of this guard still judge that line.
+const decisions = new WeakMap();
+const workerDecision = (ctx) => {
+  if (!decisions.has(ctx)) {
+    const worker = workerPane();
+    decisions.set(ctx, worker ? { worker, check: workerCheck(ctx.input.tool_input?.command, ctx.input.tool_name === 'PowerShell' ? 'powershell' : 'sh') } : null);
+  }
+  return decisions.get(ctx)?.check ? decisions.get(ctx) : null;
+};
+const workerRule = {
+  name: 'worker-role',
+  critical: true,
+  check: (ctx) => { const d = workerDecision(ctx); return d && workerFinding(d.check, 'publish', d.worker); },
+};
+
+// A call the worker rule already denied stays a clean deny when another rule cannot inspect it (no repository, no git, over budget).
+const unlessDenied = (ctx, run) => {
+  try { return run(); } catch (e) { if (workerDecision(ctx)?.check.decision === 'deny') return null; throw e; }
+};
+
 const memo = new WeakMap();
-const rules = Object.entries(REASONS).map(([name, reason]) => ({
+const rules = [workerRule, ...Object.entries(REASONS).map(([name, reason]) => ({
   name,
   hatchValid: HATCH[name] ?? ownerQuote,
-  check: (ctx) => {
+  check: (ctx) => unlessDenied(ctx, () => {
     if (!memo.has(ctx)) memo.set(ctx, publishing(typeof ctx.input.tool_input?.command === 'string' ? ctx.input.tool_input.command : '', ctx.input.tool_name === 'PowerShell' ? 'powershell' : 'sh', ctx.input.cwd, ctx.deadline));
     const { hits, subject, state } = memo.get(ctx);
     if (!hits.has(name)) return null;
@@ -215,7 +239,7 @@ const rules = Object.entries(REASONS).map(([name, reason]) => ({
         ? `ask the owner; with their agreement the main thread may start the command with the line # kaizen-allow ${name}: "<the owner's words>", their own words in quotes${name === 'force-push' ? ', and the words must say force' : ''}.`
         : 'a subagent never publishes: ask the orchestrator, who asks the owner.',
     };
-  },
-}));
+  }),
+}))];
 
 runGuard({ name: 'publish-guard', rules });

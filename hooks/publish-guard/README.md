@@ -2,10 +2,11 @@
 PreToolUse guard for `Bash` and `PowerShell` (`tool_input.command`). What gets published, and which pull request is opened or merged, is the owner's decision, so an agent never does it on its own: it asks. The guard parses the command with `hooks/lib/shell-parse.mjs` (so `env`, `bash -c`, `powershell -Command`, `$( )`, a folder or `.exe` in the name and `git -C d -c k=v` are read too) and never runs it.
 
 ## Rules
-Seven rules, none `critical`, so the mode in `guards.json` applies (`hooks/guards.default.json` ships `publish-guard` in `enforce`; without a `guards.json` entry a guard runs in `log` and only records a would-deny). Each reason is fixed text (never the command).
+Eight rules. `worker-role` is `critical` (below); the other seven are not, so the mode in `guards.json` applies (`hooks/guards.default.json` ships `publish-guard` in `enforce`; without a `guards.json` entry a guard runs in `log` and only records a would-deny). Each reason is fixed text (never the command).
 
 | Rule | Denied | Allowed |
 | --- | --- | --- |
+| `worker-role` | in a worker pane the same read-only allowlist as in `commit-guard` (see its README): every git and gh command that is not read-only is denied, `gh pr create`, `gh pr merge`, `gh repo sync`, `git push` and `git subtree push` included, with the push text for a publishing command and the general text otherwise. Critical: it denies before the allowlist and the hatch, in every mode, for every caller; the other rules of this guard (and their git queries) say nothing about a call it decides, so an allowed read-only command is never denied as `unreadable`. Every decision is logged with `trigger`, `pane`, `class` and `head`. | read-only git and gh |
 | `push` | any `git push` without a force flag; `git subtree push`; any use of `git -c alias.<x>=<value naming push> ...`; `git -C d -c k=v push`, `--config-env` and `--attr-source` before `push`; behind `env`, `VAR=x`, `bash -c`, `$( )`, `powershell -Command`; with a full path or `git.exe`; `--help` too | `git status`, `commit`, `fetch`, `pull`, `remote`, `log`, `config alias.p push`, `git help push`, `git subtree split` |
 | `force-push` | a push with `-f` (alone or bundled, as in `-fu`), `--force`, `--force-with-lease`, `--force-if-includes` or a `+refspec`. It hits `force-push` only, never `push` | the same as `push` |
 | `pr-create` | `gh pr create` and its alias `gh pr new`, with `-R x` or `--repo x` before or after `pr` | `gh pr view`, `list`, `checkout`, `diff`, `status`, `gh issue create`, `gh help pr create` |

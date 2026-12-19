@@ -36,6 +36,7 @@ runGuard({
     { name: 'busy', check: (c) => { if (has(c, 'BUSY')) while (Date.now() < c.deadline); } },
     { name: 'throws-late', check: (c) => { if (has(c, 'LATE')) { while (Date.now() < c.deadline); throw new Error('late boom'); } } },
     { name: 'secret-seen', check: (c) => has(c, 'SECRET') && { verdict: 'deny', reason: 'a token was found', tokenClass: 'github-token' } },
+    { name: 'paned', check: (c) => has(c, 'PANED') && { verdict: 'deny', reason: 'pane finding', pane: 'run7-2', trigger: 'config-dir', class: 'read-only', head: 'log' } },
     { name: 'push', hatchValid: (reason) => reason.includes('"'), check: (c) => has(c, 'PUSH') && { verdict: 'deny', reason: 'push needs the owner' } },
     { name: 'allowable', check: (c) => has(c, 'ALLOWME') && { verdict: 'deny', reason: 'would be denied', subject: 'docs/readme.txt' } },
     { name: 'stated', check: (c) => (has(c, 'STATEBAD') ? { verdict: 'deny', reason: 'state check refused', state: '/private/folder' } : has(c, 'STATE') && { verdict: 'deny', reason: 'state check refused', state: 'git-error' }) },
@@ -648,6 +649,17 @@ test('the log has no command text and no matched secret, only the rule and the t
   const [line] = logLines(home);
   assert.equal(line.rule, 'secret-seen');
   assert.equal(line.tokenClass, 'github-token');
+});
+
+test('a finding with a pane logs it as the pane field; one without a pane logs no pane key', () => {
+  const home = newHome();
+  silent(run(home, call('PANED')));
+  silent(run(home, call('BAD'), {}));
+  const lines = logLines(home);
+  assert.equal(lines.find((l) => l.rule === 'paned').pane, 'run7-2');
+  assert.equal(lines.find((l) => l.rule === 'paned').trigger, 'config-dir');
+  assert.deepEqual([lines.find((l) => l.rule === 'paned').class, lines.find((l) => l.rule === 'paned').head], ['read-only', 'log']);
+  assert.ok(!('pane' in lines.find((l) => l.rule === 'bad-thing')) && !('trigger' in lines.find((l) => l.rule === 'bad-thing')) && !('class' in lines.find((l) => l.rule === 'bad-thing')) && !('head' in lines.find((l) => l.rule === 'bad-thing')));
 });
 
 test('the crash switch names one guard: that guard fails before any rule runs, any other value crashes nothing', () => {

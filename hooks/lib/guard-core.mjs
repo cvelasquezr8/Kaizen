@@ -5,7 +5,7 @@
 //   runGuard({ name, rules, budgetMs })
 //   rule    = { name, judge?, critical?, enforce?, hatchValid?(reason, ctx), check(ctx) }
 //   ctx     = { input, role, caller, isMain, mode, hatch, deadline }
-//   finding = check() returns a falsy value (nothing found) or { verdict: 'deny'|'ask'|'info', reason, recover?, subject?, state?, tokenClass? }
+//   finding = check() returns a falsy value (nothing found) or { verdict: 'deny'|'ask'|'info', reason, recover?, subject?, state?, tokenClass?, pane?, trigger?, class?, head? }
 //
 // reason is logged and shown to the agent, so a rule writes fixed text plus at most a token class, never the command
 // or a matched secret. subject is only matched against allowlist entries; it is never logged, and neither is an entry's match
@@ -285,6 +285,10 @@ export async function runGuard({ name, rules, budgetMs = testBudgetMs() ?? DEFAU
       reason: f.reason,
       ...(f.tokenClass ? { tokenClass: f.tokenClass } : {}),
       ...(STATES.has(f.state) ? { state: f.state } : {}),
+      ...(typeof f.pane === 'string' ? { pane: f.pane } : {}), // an opaque pane tag, set only by a rule that sanitized it
+      ...(typeof f.trigger === 'string' ? { trigger: f.trigger } : {}), // a fixed word naming what made the rule fire
+      ...(typeof f.class === 'string' ? { class: f.class } : {}), // a fixed word naming the kind of decision
+      ...(typeof f.head === 'string' ? { head: f.head } : {}), // the subcommand word that decided, in a fixed shape
       ...extra,
     });
     const answer = (verdict, f, reason, recover) => {

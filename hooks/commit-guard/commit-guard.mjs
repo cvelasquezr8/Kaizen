@@ -17,6 +17,7 @@ import { parse } from '../lib/shell-parse.mjs';
 import { enablePathCache, normalizePath, isInside, sensitiveKind } from '../lib/path-policy.mjs';
 import { tokenClass } from '../lib/token-shapes.mjs';
 import { certainCommitDir } from '../lib/scratch.mjs';
+import { workerPane, workerCheck, workerFinding } from '../lib/worker-role.mjs';
 
 enablePathCache(); // a guard process lives for one tool call, so the cache cannot go stale across calls; it skips the repeated realpath of shared prefixes
 
@@ -350,14 +351,37 @@ function analyze(ctx) {
   return found;
 }
 
+
+// Worker panes (see hooks/lib/worker-role.mjs) may run only one read-only git or gh command per line. The rule is critical: it denies
+// before the allowlist and the hatch, in every mode, for every caller, and logs every decision. It never grants anything: a line it
+// lets through only writes an info row, and the other rules of this guard still judge that line.
+const decisions = new WeakMap();
+const workerDecision = (ctx) => {
+  if (!decisions.has(ctx)) {
+    const worker = workerPane();
+    decisions.set(ctx, worker ? { worker, check: workerCheck(ctx.input.tool_input?.command, ctx.input.tool_name === 'PowerShell' ? 'powershell' : 'sh') } : null);
+  }
+  return decisions.get(ctx)?.check ? decisions.get(ctx) : null;
+};
+const workerRule = {
+  name: 'worker-role',
+  critical: true,
+  check: (ctx) => { const d = workerDecision(ctx); return d && workerFinding(d.check, 'commit', d.worker); },
+};
+
+// A call the worker rule already denied stays a clean deny when another rule cannot inspect it (no repository, no git, over budget).
+const unlessDenied = (ctx, run) => {
+  try { return run(); } catch (e) { if (workerDecision(ctx)?.check.decision === 'deny') return null; throw e; }
+};
+
 const memo = new WeakMap();
-const rules = NAMES.map((name) => ({
+const rules = [workerRule, ...NAMES.map((name) => ({
   name,
   hatchValid: name === 'unapproved-work' ? ownerQuote : undefined,
-  check: (ctx) => {
+  check: (ctx) => unlessDenied(ctx, () => {
     if (!memo.has(ctx)) memo.set(ctx, analyze(ctx));
     return memo.get(ctx).get(name);
-  },
-}));
+  }),
+}))];
 
 runGuard({ name: 'commit-guard', rules });

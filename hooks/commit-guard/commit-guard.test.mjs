@@ -6,6 +6,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+// A test run inside a worker pane must not turn the worker rule on for the guards it spawns.
+for (const k of ['KAIZEN_ROLE', 'KAIZEN_PANE', 'CLAUDE_CONFIG_DIR']) delete process.env[k];
 const guard = fileURLToPath(new URL('./commit-guard.mjs', import.meta.url));
 const DEFAULT_CONFIG = fileURLToPath(new URL('../guards.default.json', import.meta.url)); // the config a fresh install gets
 const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-commit-guard-')));
@@ -51,15 +53,18 @@ const BAD = mkRepo({ message: 'Added stuff' }); // HEAD holds a non-Conventional
 before(() => { fs.mkdirSync(R, { recursive: true }); fs.mkdirSync(SYS, { recursive: true }); });
 
 let n = 0;
-const send = (command, { tool = 'Bash', agent, cwd = REPO, mode = 'enforce', env = {}, raw, approved, terms, home, spawnCwd } = {}) => new Promise((resolve) => {
+const send = (command, { tool = 'Bash', agent, cwd = REPO, mode = 'enforce', env = {}, raw, approved, terms, home, spawnCwd, allow } = {}) => new Promise((resolve) => {
   const h = home ?? fs.mkdtempSync(path.join(root, 'home-'));
   if (mode === 'enforce') fs.writeFileSync(path.join(h, 'guards.json'), JSON.stringify({ guards: { 'commit-guard': { mode: 'enforce' } } }));
+  if (allow) fs.writeFileSync(path.join(h, 'guards.json'), JSON.stringify({ guards: { 'commit-guard': { mode: 'enforce' } }, allow }));
   if (mode === 'shipped') fs.copyFileSync(DEFAULT_CONFIG, path.join(h, 'guards.json'));
   if (terms !== undefined) fs.writeFileSync(path.join(h, 'private-terms.txt'), terms);
   if (approved !== null) { fs.mkdirSync(path.join(h, 'state'), { recursive: true }); fs.writeFileSync(path.join(h, 'state', 'approved-work.json'), typeof approved === 'string' ? approved : JSON.stringify(approved ?? APPROVED)); }
   const expanded = command.replace(/<REPO>/g, REPO).replace(/<BAD>/g, BAD).replace(/<R>/g, R);
   const input = raw ?? { hook_event_name: 'PreToolUse', session_id: `s${++n}`, cwd, tool_name: tool, tool_input: { command: expanded }, ...(agent ? { agent_id: 'a1', agent_type: agent } : {}) };
-  const p = spawn(process.execPath, [guard], { env: { ...process.env, KAIZEN_GUARD_HOME: h, KAIZEN_GUARD_TEMP_ROOT: SYS, ...env }, ...(spawnCwd ? { cwd: spawnCwd } : {}) });
+  const base = { ...process.env, ...env };
+  for (const k of ['KAIZEN_ROLE', 'KAIZEN_PANE', 'CLAUDE_CONFIG_DIR']) if (!(k in env)) delete base[k]; // the host session must not turn the worker rule on
+  const p = spawn(process.execPath, [guard], { env: { ...base, KAIZEN_GUARD_HOME: h, KAIZEN_GUARD_TEMP_ROOT: SYS }, ...(spawnCwd ? { cwd: spawnCwd } : {}) });
   let stdout = '';
   let stderr = '';
   p.stdout.on('data', (d) => { stdout += d; });
@@ -819,4 +824,191 @@ test('a reused revision is never read as an option: `commit -C --output=<file>` 
   const r = await send(`git commit -C --output=${out} -m "fix: x"`);
   assert.equal(fs.existsSync(out), false, 'git log did not write the file');
   assert.deepEqual([r.status, r.stdout], [1, ''], 'the bad revision is a git failure');
+});
+
+// ---- worker panes run only read-only git and gh commands (critical rule worker-role) ----
+const REASON_COMMIT = 'A worker pane never commits; the hub commits.';
+const REASON_OTHER = 'A worker pane may only run read-only git and gh commands; the hub does the rest.';
+const WORKER_ENVS = [
+  ['KAIZEN_ROLE=worker', { KAIZEN_ROLE: 'worker' }],
+  ['a .claude-worker config folder', { CLAUDE_CONFIG_DIR: path.join(root, '.claude-worker') }],
+  ['a .claude-worker config folder with a trailing slash and other case', { CLAUDE_CONFIG_DIR: `${path.join(root, '.Claude-Worker')}/` }],
+];
+const W = { KAIZEN_ROLE: 'worker' };
+const workerRows = (r) => r.log.filter((l) => l.guard === 'commit-guard' && l.rule === 'worker-role');
+// a worker-role deny: exit 0, one deny row with a fixed reason, and no other rule of the guard answered
+const workerDenied = (r, label, reason) => {
+  assert.equal(r.status, 0, `${label}: ${r.stderr}`);
+  assert.equal(r.decision?.permissionDecision, 'deny', label);
+  const rows = workerRows(r);
+  assert.deepEqual(rows.map((l) => l.verdict), ['deny'], label);
+  assert.ok([REASON_COMMIT, REASON_OTHER].includes(rows[0].reason), label);
+  if (reason) assert.equal(rows[0].reason, reason, label);
+  assert.ok(r.decision.permissionDecisionReason.startsWith(rows[0].reason), label);
+  assert.deepEqual(r.log.filter((l) => l.rule !== 'worker-role' && l.verdict !== 'info').map((l) => l.rule), [], `${label}: another rule answered`);
+};
+// a worker-role allow: silent, one info row
+const workerAllowed = (r, label) => {
+  assert.equal(silent(r), '', label);
+  assert.deepEqual(workerRows(r).map((l) => l.verdict), ['info'], label);
+};
+const triggerOf = (r) => workerRows(r)[0]?.trigger;
+
+const COMMIT_SET = ['git commit -m "chore: x"', 'git commit --amend --no-edit', 'git merge feat/x', 'git revert HEAD', 'git cherry-pick abc123', 'git am p.patch', 'git commit-tree T -m x', 'git rebase main', 'git pull', 'git pull --rebase origin main', 'git -C <REPO> merge --no-ff x'];
+const SUBTREE = ['git subtree add --prefix=x o main', 'git subtree -P x add o main', 'git subtree merge --prefix=x main', 'git subtree pull --prefix=x o main', 'git subtree -P docs push o main', 'git subtree --prefix docs push o main'];
+const OPTIONS = ['git --config-env core.pager=PAGER commit -m "chore: x"', 'git --config-env=core.pager=PAGER commit -m "chore: x"', 'git -p commit -m "chore: x"', 'git --no-pager commit -m "chore: x"',
+  'git --exec-path=/x commit -m "chore: x"', 'git --namespace n commit -m "chore: x"', 'git --git-dir <REPO>/.git commit -m "chore: x"', 'git --work-tree <REPO> commit -m "chore: x"', 'git -C <REPO> -c k=v commit -m "chore: x"'];
+const ALIASES = ['git -c alias.ci=commit ci -m "chore: x"', 'git -c alias.CI=commit ci', 'git -c Alias.ci=commit ci', 'git -c alias.ci=commit CI', 'git -c alias.ci="-p commit" ci', 'git -c alias.ci="-c x.y=z commit" ci',
+  'git -c alias.ci="--no-pager commit" ci', 'git -c alias.x="!git commit -m y" x', 'git -c alias.a=b -c alias.b=merge a', 'git -c alias.s=status s', 'git --config-env=alias.ci=X ci', 'git --config-env alias.ci=X ci', 'X=commit git --config-env=alias.ci=X ci'];
+const OPAQUE = ['git $sub -m "chore: x"', 'git "$sub" -m x', 'git $(echo commit) -m x', 'git `echo commit` -m x', 'git ${sub} x', 'git "$(printf commit)" -m x'];
+const WRAPPED = ['bash -lc \'git commit -m "chore: x"\'', 'wsl -d Ubuntu bash -lc \'cd /home/x && git commit -m "chore: x"\'', 'cmd /c "git commit -m x"', 'sudo git commit -m x', 'ssh host "git commit -m x"',
+  'wsl -d Ubuntu --exec git -C /home/x merge x', 'bash -lc \'git status; git rebase main\'', 'bash -lc \'(cd x && git.exe commit -m y)\'', 'bash -lc \'/usr/bin/git -c alias.c=commit c\'',
+  'wsl -d Ubuntu bash -lc \'git -C "/home/x/my repo" commit -m y\'', 'wsl -d Ubuntu bash -lc \'git -c "user.name=A B" commit -m y\'', 'wsl -d Ubuntu bash -lc \'git -C "/home/x/my repo" merge x\'',
+  'wsl -d Ubuntu bash -lc "git push&&echo ok"', 'bash -lc \'(git commit -m x)\'', 'bash -lc \'git status|git commit -m x\'', 'bash -lc \'{ git commit -m x;}\'', 'cmd /c "cd x&&git commit -m x"', 'wsl -d Ubuntu bash -lc \'git status\ngit commit -m x\''];
+const NOT_READ_ONLY = ['git fetch origin', 'git checkout -b x', 'git add -A', 'git reset --soft HEAD~1', 'git stash', 'git stash push -m wip', 'git stash pop', 'git branch -D x', 'git branch newname', 'git tag v1', 'git tag -d v1', 'git remote add o u',
+  'git remote -v show', 'git worktree add ../x', 'git config user.name x', 'git config --unset user.name', 'git config --get user.name --unset', 'git config -e', 'git help commit', 'git clean -fd', 'git restore f', 'git switch x', 'git mv a b', 'git rm a',
+  'git grep -O vi x', 'git log --output=out.txt', 'git push origin main', 'git -c core.pager=x log', 'git -c "$cfg" status'];
+// the allowlist: a line that is exactly one read-only command (optionally behind wsl -d <distro> [--exec], with one inert pipe)
+const READ_ONLY = ['git status', 'git status --short', 'git log --grep commit', 'git log --oneline -n 5', 'git diff', 'git diff --cached', 'git show HEAD', 'git blame a.txt', 'git ls-files', 'git ls-tree HEAD', 'git rev-parse HEAD', 'git cat-file -p HEAD',
+  'git describe --tags', 'git shortlog', 'git merge-base HEAD main', 'git branch', 'git branch -a', 'git branch -r -v', 'git branch --show-current', 'git branch --list', 'git tag', 'git tag -l', 'git remote', 'git remote -v', 'git config --get user.name', 'git config --list',
+  'git --no-pager diff', 'git -C <REPO> status', 'git -C "<REPO>" log --oneline -3', 'git diff | head', 'git log --oneline | head -5', 'git diff | grep -n foo', 'wsl -d Ubuntu --exec git -C /home/x log'];
+// read-only git that the strict allowlist no longer lets through: a wrapper, a compound line, an expansion, a mention in a string, a command that is not in the list
+const NOW_DENIED = ['git grep commit', 'git rev-list --count HEAD', 'git branch --list "feat/*"', 'git branch --contains HEAD', 'git tag -l "v*"', 'git stash list', 'git worktree list', 'git config --global --get-regexp "^user"', 'git --version', 'git -p log', 'git -C "$repo" status', 'git -C "$R" log --grep commit',
+  'git --git-dir=<REPO>/.git log', 'git status && git log', 'git log --grep "git commit"', 'bash -lc \'git log --grep commit\'', 'wsl -d Ubuntu bash -lc \'git log --grep commit\'', 'wsl -d Ubuntu bash -lc "git log --oneline | grep commit"', 'cmd /c "git status"', 'sudo git status',
+  'wsl -d Ubuntu bash -lc \'git -C $HOME/x status\'', 'wsl -d Ubuntu bash -lc \'git -C "/home/x/my repo" status\'', 'bash -lc \'git branch --list "f*"; git status\'', 'echo "git commit"', 'grep -r "git push" .'];
+
+test('[worker-role] the commit set is denied in every form, in both modes, from any caller, with the commit text', async () => {
+  for (const [label, env] of WORKER_ENVS) {
+    for (const cmd of COMMIT_SET) for (const mode of ['enforce', 'log']) workerDenied(await send(cmd, { env, mode }), `${label}: ${cmd} (${mode})`, REASON_COMMIT);
+    workerDenied(await send('git commit -m "chore: x"', { env, tool: 'PowerShell' }), `${label}: powershell`, REASON_COMMIT);
+    workerDenied(await send('git commit -m "chore: x"', { env, agent: 'worker' }), `${label}: subagent`, REASON_COMMIT);
+    workerDenied(await send('git commit -m "chore: x"', { env, cwd: R }), `${label}: outside a repository`, REASON_COMMIT);
+  }
+});
+test('[worker-role] subtree operations, global options, inline aliases (any case, option-leading values, joined config-env) and opaque subcommands cannot hide a commit', async () => {
+  for (const cmd of [...SUBTREE, ...OPTIONS, ...ALIASES, ...OPAQUE]) workerDenied(await send(cmd, { env: W }), cmd);
+  for (const cmd of [...OPTIONS.slice(0, 3), ...OPAQUE.slice(0, 2), ...ALIASES.slice(0, 3)]) workerDenied(await send(cmd, { env: W, tool: 'PowerShell' }), `powershell: ${cmd}`);
+});
+test('[worker-role] a command line inside a wrapper the parser cannot read is split on separators with its quotes kept together', async () => {
+  for (const cmd of WRAPPED) workerDenied(await send(cmd, { env: W }), cmd);
+});
+test('[worker-role] git that is not read-only is denied with the general text', async () => {
+  for (const cmd of NOT_READ_ONLY) workerDenied(await send(cmd, { env: W }), cmd, REASON_OTHER);
+});
+test('[worker-role] a line that is exactly one read-only command is allowed: silent, with one info row', async () => {
+  for (const cmd of READ_ONLY) workerAllowed(await send(cmd, { env: W }), cmd);
+  for (const cmd of ['git status', 'git log --grep commit', 'git diff --stat', '$x = git rev-parse HEAD']) workerAllowed(await send(cmd, { env: W, tool: 'PowerShell' }), `powershell: ${cmd}`);
+});
+test('[worker-role] read-only git the strict allowlist does not hold (a wrapper, a compound line, an expansion, a mention in a string) is denied with the general text', async () => {
+  for (const cmd of NOW_DENIED) workerDenied(await send(cmd, { env: W }), cmd, REASON_OTHER);
+});
+test('[worker-role] a command with no mention and literal command words gets no worker-role decision', async () => {
+  for (const cmd of ['ls', 'ls .git', 'cd .github', 'npm test', 'node -v', 'cat a.txt']) assert.deepEqual(workerRows(await send(cmd, { env: W })), [], cmd);
+});
+test('[worker-role] every decision is logged with the pane, the trigger, a class and the subcommand word, and the log holds no command text or path', async () => {
+  const allowed = await send('git -C "/secret/my repo" log --grep needle', { env: { ...W, KAIZEN_PANE: 'run7-2' } });
+  const denied = await send('git -C "/secret/my repo" merge needle', { env: { KAIZEN_ROLE: 'worker', KAIZEN_PANE: 'run7-2' } });
+  assert.deepEqual(workerRows(allowed).map((l) => [l.verdict, l.trigger, l.pane, l.class, l.head]), [['info', 'role', 'run7-2', 'read-only', 'log']]);
+  assert.deepEqual(workerRows(denied).map((l) => [l.verdict, l.trigger, l.pane, l.class, l.head]), [['deny', 'role', 'run7-2', 'not-allowlisted', 'merge']]);
+  for (const r of [allowed, denied]) assert.ok(!/secret|needle|my repo/.test(JSON.stringify(r.log)), 'the log holds the command or a path');
+  for (const [cmd, cls, head] of [['git -c alias.x=status x', 'not-allowlisted', 'other'], ['git $s x', 'not-allowlisted', 'other'], ['$s x', 'non-literal', 'other'], ['git fetch', 'not-allowlisted', 'fetch'], ['git subtree add x', 'not-allowlisted', 'subtree'], ['git branch', 'list-form', 'branch'], ['git config --get a', 'config-read', 'config'], ['gh pr view 1', 'gh-read', 'pr'], ['gh pr merge 1', 'not-allowlisted', 'other']]) {
+    assert.deepEqual(workerRows(await send(cmd, { env: W })).map((l) => [l.class, l.head]), [[cls, head]], cmd);
+  }
+});
+test('[worker-role] the config folder is resolved before its name is read', async () => {
+  for (const dir of [`${root}/.claude-worker/.`, `${root}/x/../.claude-worker`, `${root.replace(/\//g, '\\')}\\.claude-worker\\.\\`]) workerDenied(await send('git commit -m "chore: x"', { env: { CLAUDE_CONFIG_DIR: dir } }), dir);
+  for (const dir of [`${root}/.claude-worker/sub`, `${root}/.claude-worker.old`, `${root}/.claude`, '']) assert.deepEqual(workerRows(await send('git commit -m "chore: x"', { env: { CLAUDE_CONFIG_DIR: dir } })), [], dir);
+});
+test('[worker-role] the trigger is role or config-dir (the role wins when both are set); the pane tag is kept when plain, otherwise (empty included) invalid, and absent when unset', async () => {
+  assert.equal(triggerOf(await send('git commit -m "chore: x"', { env: W })), 'role');
+  assert.equal(triggerOf(await send('git commit -m "chore: x"', { env: { CLAUDE_CONFIG_DIR: `${root}/.claude-worker` } })), 'config-dir');
+  assert.equal(triggerOf(await send('git commit -m "chore: x"', { env: { ...W, CLAUDE_CONFIG_DIR: `${root}/.claude-worker` } })), 'role');
+  assert.equal(workerRows(await send('git commit -m "chore: x"', { env: { ...W, KAIZEN_PANE: 'run7-2' } }))[0].pane, 'run7-2');
+  for (const bad of ['', 'a b', 'x/../y', 'a'.repeat(65), 'run7\nx', '\u001b[31m']) assert.equal(workerRows(await send('git commit -m "chore: x"', { env: { ...W, KAIZEN_PANE: bad } }))[0].pane, 'invalid', JSON.stringify(bad));
+  assert.ok(!('pane' in workerRows(await send('git commit -m "chore: x"', { env: W }))[0]));
+});
+test('[worker-role] a hatch (for worker-role or for the rule the call would hit) and an allowlist entry that matches a main session do not lift it', async () => {
+  for (const rule of ['worker-role', 'commit-format', 'protected-branch', 'unapproved-work']) workerDenied(await send(`# kaizen-allow ${rule}: "the owner asked for it"\ngit merge x`, { env: W }), rule);
+  // entries that really match: a main session is let through by them, and the same call from a worker pane is a worker-role deny
+  letsThrough(await notesSend(`cd ${NOTES} && ${MSG}`, { cwd: R }));
+  workerDenied(await notesSend(`cd ${NOTES} && ${MSG}`, { cwd: R, env: W }), 'matching allowlist entries');
+  workerDenied(await notesSend(`cd ${NOTES} && ${MSG}`, { cwd: R, env: { CLAUDE_CONFIG_DIR: path.join(root, '.claude-worker') } }), 'matching allowlist entries, config folder');
+});
+test('[worker-role] a denied worker call stays a clean deny even when the other rules cannot inspect it, outside a repository', async () => {
+  workerDenied(await send('git merge x', { env: W, cwd: R }), 'outside a repository');
+  workerDenied(await send('git -C <R> commit -m "chore: x"', { env: W }), '-C outside a repository');
+});
+test('[worker-role] a main session is unchanged: other roles and folders do not turn the rule on', async () => {
+  for (const env of [{ KAIZEN_ROLE: 'hub' }, { KAIZEN_ROLE: '' }, { CLAUDE_CONFIG_DIR: path.join(root, '.claude') }, { CLAUDE_CONFIG_DIR: path.join(root, '.claude-worker-old') }, {}]) {
+    for (const cmd of ['git commit -m "chore: x"', 'git status', 'git fetch']) {
+      const r = await send(cmd, { env });
+      assert.equal(silent(r), '', `${JSON.stringify(env)} ${cmd}`);
+      assert.deepEqual(workerRows(r), [], JSON.stringify(env));
+    }
+  }
+  const bad = await send('git commit -m "add x"', { env: { KAIZEN_ROLE: 'hub' } });
+  assert.equal(problem(bad, 'deny', 'commit-format'), '');
+});
+
+// ---- correction batch 3: the indirect forms fail closed ----
+const R3_DENIED = ['echo push | xargs git', '"$(which git)" push', "echo 'git push' | bash", "bash <<< 'git push'", 'chronic git push', '$GIT push', '$X push',
+  'git --config-env=core.fsmonitor=X status', 'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=x GIT_CONFIG_VALUE_0=y git status', 'GIT_EXTERNAL_DIFF=x git diff', 'git grep --open=x foo', 'git grep -iO foo', 'git stash list --output=f', 'git log --outp=f',
+  "awk 'BEGIN{system(\"git push\")}'", "perl -e 'system(\"git push\")'", 'echo "git push" | bash', 'which git', 'timeout 5 git log', 'sudo -E chronic git push', 'sudo -i chronic git status',
+  'wsl -d Ubuntu --exec /usr/lib/git-core/git-push origin main', 'G=git; echo push | xargs $G', 'G=git; sudo $G push', 'G=git; timeout 5 $G push', 'G=git; ssh h $G push', 'rg --pre=git foo push', "GH_PAGER='git push' gh pr view 1", 'git status # git push', 'echo "git push"', 'grep -r "git push" . | head -3'];
+const R3_PUBLISH_DENIED = ['find . -exec git push \\;', "printf 'pr\\nmerge\\n1' | xargs gh", 'gh pr -b view merge 1', 'gh -R o/r pr merge 1', 'doas git push', 'sudo git push', "wsl -d Ubuntu git status ';' git push origin main", "ssh host git status ';' git push"];
+const R3_ALLOWED = ['git status', 'git -C "C:/a b" log --oneline -3', 'gh pr view 12', 'git log --oneline | head -5'];
+const R3_NO_DECISION = ['ls .git', 'cd .github', 'npm test'];
+test('[worker-role] r3: every indirect or option form of a commit or publish call is a worker-role deny with the general text', async () => {
+  for (const cmd of R3_DENIED) workerDenied(await send(cmd, { env: W }), cmd, REASON_OTHER);
+  for (const cmd of R3_PUBLISH_DENIED) workerDenied(await send(cmd, { env: W }), cmd, REASON_OTHER);
+  workerDenied(await send('git grep -iO foo', { env: W, tool: 'PowerShell' }), 'powershell grep -O', REASON_OTHER);
+  for (const cmd of ['[void](git commit -m x)', '@(git push)', '!(git push)', '[string](git log)']) workerDenied(await send(cmd, { env: W, tool: 'PowerShell' }), `powershell: ${cmd}`, REASON_OTHER);
+  workerDenied(await send('$env:GIT_EXTERNAL_DIFF="x"; git diff', { env: W, tool: 'PowerShell' }), 'powershell GIT_ env', REASON_OTHER);
+});
+test('[worker-role] r3: the ordinary read-only forms are still allowed or get no decision', async () => {
+  for (const cmd of R3_ALLOWED) workerAllowed(await send(cmd, { env: W }), cmd);
+  for (const cmd of R3_NO_DECISION) assert.deepEqual(workerRows(await send(cmd, { env: W })), [], cmd);
+  workerAllowed(await send('git diff --stat', { env: W, tool: 'PowerShell' }), 'powershell git diff --stat');
+});
+test('[worker-role] r3: a main session gets the same decision as before for the same strings', async () => {
+  for (const cmd of [...R3_DENIED, ...R3_PUBLISH_DENIED, ...R3_ALLOWED, ...R3_NO_DECISION]) {
+    const r = await send(cmd, { env: {} });
+    assert.deepEqual(workerRows(r), [], cmd);
+    assert.deepEqual([r.decision?.permissionDecision ?? 'none', ...r.log.filter((l) => l.verdict !== 'info').map((l) => l.rule)], ['none'], cmd); // none of these is a commit for a main session
+  }
+});
+
+// r5 addendum: brace expansion, a launcher with a non-literal word, an environment variable set before git, uppercase and .exe mentions
+const A_BRACE = ['{git,} push', '{git,} commit -m x', '{gh,} pr merge 1'];
+const A_LAUNCHER = ['nice ${X} push', 'nice ${G:-git} push', 'timeout 5 $G push', 'xargs $G push', 'nice -n 5 timeout 5 $G push', 'env $G push', 'sudo $G push', 'bash -c "$C"', "bash -c 'g\"\"it push'"];
+const A_LAUNCHER_PS = ['Start-Process $G push', 'Start-Process ("gi"+"t") commit', '& ("gi"+"t") push', '& ./x.ps1 $y', 'iex $c', 'Invoke-Expression $c'];
+const A_ENV_PS = ["$env:git_external_diff='x.cmd'; git diff", "[Environment]::SetEnvironmentVariable('GIT_EXTERNAL_DIFF','x.cmd','Process'); git diff"];
+const A_MENTION = ["echo '\"$@\"' | bash -s git push", 'echo "GIT push" | bash', 'echo "git.exe push" | bash', 'echo "gh pr merge 1" | bash', 'echo ${G:-git}', 'echo ${G:-gh}'];
+
+test('[worker-role] r5 addendum: brace expansion, launchers with a non-literal word, an environment variable before git and uppercase or .exe mentions are denied', async () => {
+  for (const cmd of [...A_BRACE, ...A_LAUNCHER, ...A_MENTION]) workerDenied(await send(cmd, { env: W }), cmd, REASON_OTHER);
+  for (const cmd of [...A_LAUNCHER_PS, ...A_ENV_PS]) workerDenied(await send(cmd, { env: W, tool: 'PowerShell' }), `powershell: ${cmd}`, REASON_OTHER);
+});
+test('[worker-role] r5: neither guard keeps a short-cut that skips its own rules after the worker rule', () => {
+  const src = fs.readFileSync(guard, 'utf8');
+  assert.ok(!/if \(workerDecision\(ctx\)\) return null/.test(src));
+});
+
+// r6: wsl without --exec, a quote that hides a quote in PowerShell, --%, eval and friends, PowerShell script-block runners; a quoted value assigned to a variable
+const T_WSL = ["wsl -d Ubuntu git -C '{.,commit,--allow-empty,-m}' status", "wsl -d Ubuntu git -C '{.,push,origin,HEAD:main,--repo}' status", 'wsl -d Ubuntu git status', 'wsl -d Ubuntu git log --oneline'];
+const T_QUOTE_PS = ['git -C \'." "commit" "--allow-empty" "-m z" "--trailer\' status', 'git -C \'." "push" "origin" "HEAD:main" "--repo\' status'];
+const T_PCT_PS = ['git -C --% status commit --allow-empty -m pct', 'git -C --% status push origin HEAD:main', 'Write-Output --% x'];
+const T_EVAL = ['eval $(echo gxt | tr x i) commit --allow-empty -m ev', 'exec $(echo gxt | tr x i) push', 'command $(echo gxt | tr x i) push', 'builtin eval $(echo gxt | tr x i) push', 'source $(echo x)'];
+const T_RUN_PS = ["$t = (Write-Output gxt_commit) -replace 'x','i'; $ExecutionContext.InvokeCommand.InvokeScript($t)", '[scriptblock]::Create("x")', 'Invoke-Command -ScriptBlock { 1 }', 'Invoke-Expression $c', 'iex $c', 'Write-Output iex', '$ExecutionContext'];
+const T_ASSIGN_CALL = ["$x = & 'C:/Program Files/G*/cmd/g?t.exe' commit --allow-empty -m feat:x", "$x = & 'C:/Program Files/G*/cmd/g?t.exe' push"];
+const T_VALUE_PS = ['$msg = "hello"; Write-Host $msg', "$p = 'C:/x'", '$a = "x"', "$p='C:/x'; Get-Item $p"];
+
+test('[worker-role] r6: wsl needs --exec, a PowerShell quote cannot hide a quote, --% and eval-like launchers and script-block runners are denied', async () => {
+  for (const cmd of T_WSL) { workerDenied(await send(cmd, { env: W }), cmd); workerDenied(await send(cmd, { env: W, tool: 'PowerShell' }), `powershell: ${cmd}`); }
+  for (const cmd of [...T_QUOTE_PS, ...T_PCT_PS, ...T_RUN_PS]) workerDenied(await send(cmd, { env: W, tool: 'PowerShell' }), `powershell: ${cmd}`);
+  for (const cmd of T_EVAL) workerDenied(await send(cmd, { env: W }), cmd);
+  workerAllowed(await send('wsl -d Ubuntu --exec git -C /home/x status', { env: W }), 'wsl --exec');
+});
+test('[worker-role] r7: a PowerShell variable assigned a quoted value, and a call through a globbed path, are denied', async () => {
+  for (const cmd of [...T_VALUE_PS, ...T_ASSIGN_CALL]) workerDenied(await send(cmd, { env: W, tool: 'PowerShell' }), `powershell: ${cmd}`);
 });
