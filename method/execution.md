@@ -61,7 +61,7 @@ Command: `node tools/metrics/metrics.mjs record <item-dir> <kind> key=value ...`
 - Record an `escaped` row when a defect is found after its task closed.
 
 ## Hub and worker session
-Only on the owner's order (`hub-worker` skill): the hub is this Opus session, the worker a second Sonnet session. The worker takes every work decision from the hub, never commits, and stops at its quota limit with a handoff file.
+Only on the owner's order: `/hub-worker`, `/hub-paralelo` or `/hub-orquestador` (`skills/hub-worker/lifecycle.md`). Hub Opus, workers Sonnet: they take every decision from the hub, never commit, stop at their quota with a handoff file.
 
 ## Skills precedence
 - (guidance) Map an installed skill's steps onto these roles and its status words onto the worker statuses: its "implementer" is the worker, its "reviewer" an auditor, its "controller" the orchestrator.

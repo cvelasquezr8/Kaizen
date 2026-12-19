@@ -47,6 +47,8 @@
   "skill:frontend-check": { "trigger": "request:\\bfrontend (check|review)\\b|\\breview my ui\\b|revisi[o\u00f3]n (de|del) frontend", "evidence": "scan:skill", "maxAgeDays": 7 },
   "skill:go-testing": { "trigger": "request:\\bgo test\\b|\\bgolang\\b", "evidence": "scan:skill", "maxAgeDays": 7 },
   "skill:grilling": { "trigger": "none", "evidence": "scan:skill", "maxAgeDays": 7 },
+  "skill:hub-orquestador": { "trigger": "none", "evidence": "scan:skill", "maxAgeDays": 7 },
+  "skill:hub-paralelo": { "trigger": "none", "evidence": "scan:skill", "maxAgeDays": 7 },
   "skill:hub-worker": { "trigger": "none", "evidence": "scan:skill", "maxAgeDays": 7 },
   "skill:judgment-day": { "trigger": "request:\\bjudgment day\\b|\\bdual review\\b", "evidence": "scan:skill", "maxAgeDays": 7 },
   "skill:requesting-code-review": { "trigger": "none", "evidence": "scan:skill", "maxAgeDays": 7 },

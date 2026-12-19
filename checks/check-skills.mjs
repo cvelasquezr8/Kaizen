@@ -36,7 +36,7 @@ const ALL = [
   "writing-for-agents", "go-testing",
   "discovery", "tdd", "docs",
   "executing-plans", "backend-check", "frontend-check", "judgment-day",
-  "item-tasks", "edit-collision", "hub-worker", "decision-challenge", "task-rollover",
+  "item-tasks", "edit-collision", "hub-worker", "hub-paralelo", "hub-orquestador", "decision-challenge", "task-rollover",
 ];
 // Skills whose catalog row says the Source is vendored: their folder must carry the vendored markers.
 const catalogFile = path.join(ROOT, "catalog", "skills.md");
