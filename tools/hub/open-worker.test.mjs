@@ -428,9 +428,12 @@ test('12 repair moves a broken record aside (exit 0) and refuses a healthy one (
 
 test('13 as a script: an unknown command is exit 1 with the usage; the probe command is not there (accounts is never run as a script here: it would start the real claude)', () => {
   const runCli = (...args) => spawnSync(process.execPath, [cli, ...args], { encoding: 'utf8', timeout: 20_000 });
-  const unknown = runCli('verify-probe');
+  const unknown = runCli('layout-probe');
   assert.equal(unknown.status, 1);
-  assert.match(unknown.stdout, /^ERROR usage: unknown command "verify-probe"/);
+  assert.match(unknown.stdout, /^ERROR usage: unknown command "layout-probe"/);
+  const verify = runCli('verify-probe');
+  assert.equal(verify.status, 1);
+  assert.match(verify.stdout, /^ERROR usage: verify-probe needs --item, --run/);
   const flagged = runCli('open', '--task', 'T', '--cwd', `${D}\\x`, '--item', `${D}\\y`, '--brief', `${D}\\z`, '--claude-name', 'node.exe');
   assert.equal(flagged.status, 1);
   assert.match(flagged.stdout, /^ERROR T: .*probe flags/);

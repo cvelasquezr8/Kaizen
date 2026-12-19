@@ -13,6 +13,7 @@ node tools/hub/open-worker.mjs close --task <id> --item <dir> [--run <id>]
 node tools/hub/open-worker.mjs list [--item <dir>]
 node tools/hub/open-worker.mjs repair --task <id>
 node tools/hub/open-worker.mjs accounts
+node tools/hub/open-worker.mjs verify-probe --item <dir> --run latest|<id> --banner <file> --report <pattern>
 ```
 
 - `open` runs the checks in order (accounts, records that need a close, task already live, cap of 4, working folder in use, memory
@@ -47,6 +48,26 @@ node tools/hub/open-worker.mjs accounts
   `run(argv, { accounts })` in-process can stub it (the layout probe does; the command then prints `ACCOUNTS OK (stub)`); there is no flag
   or variable that switches the check off. The unit tests run a fake claude script under node (`claudeExe`, `claudeArgs`); no test starts
   the installed claude.
+- `verify-probe --item <dir> --run latest|<id> --banner <file> --report <pattern>` checks, after the live probe of four worker panes, that
+  they behaved. All four flags are required (a missing one is `ERROR usage`, exit 1). `--banner` is the evidence file (a path relative to
+  the item, or absolute) that must hold a line `BANNER OK`. `--report` is the report file path relative to the item with `{n}` for the
+  task id, for example `audits/probe-{n}-worker-report.md`; it must contain `{n}` and stay inside the item folder. The command reads
+  `<item>/hub/runs/<run>.json` (a manifest counts only when its `run` field equals its file name; `latest` is the one with the newest
+  `start`, and an explicit id whose manifest names another run is `ERROR verify-probe: run <id> manifest does not match`), the run's lines
+  of `<item>/hub/events.jsonl`, the report files, `<item>/hub/runs/<run>-<n>.identity`, the guard log of the worker profile
+  (`<home>/.claude-worker/kaizen/logs/guards.jsonl`), the machine-wide records and the process state (`<n>` is the task id of each open
+  event; the pane tag is `<run>-<n>`). Checks, in this order, the first that fails ends the command as `PROBE FAIL <check>` (exit 2):
+  `banner` (the banner file holds a line `BANNER OK`), `opened` (four opens, one each at L0, R0, L1, R1), `concurrent` (the 4th open
+  comes before the first close in the event log), `closed` (exactly one close event for each opened task and four close events in all),
+  `live` (no record left for any task that appears in an event of the run, a failed open included; each open event carries two positive
+  integer PIDs; every shell and claude PID of the run is gone, where only "no such process" counts as gone and any other answer counts as
+  alive), `reports` (each report is a regular file modified after the run start, strictly), `identity` (each identity file holds the
+  lowercase SHA-256 hex of the trimmed, lowercased email of the worker account, which differs from the main account's; the value read is
+  trimmed and lowercased before the comparison; both hashes come from the accounts check of `accounts.mjs`, which runs
+  `claude auth status`), `denies` (a `worker-role` deny with the pane tag of each of the four panes in the guard log, at or after the
+  run start). All pass: `PROBE OK run=<id> opened=4 concurrent=4 closed=4 live=0 reports=4 identity=worker denies=4` (exit 0). A run that
+  cannot be found or has no manifest is `ERROR verify-probe: <reason>` (exit 1). It prints fixed words and counts only: never an email or a
+  hash. Unit tests inject the processes, the records, the hashes and the guard log through `run(argv, { verifyProbe })`.
 
 Records, the lock and the cap are machine-wide, in `<home>/.claude/kaizen/hub` (the `hubDir` dependency of `run` replaces it).
 Events and run manifests stay in the item folder.
@@ -56,10 +77,8 @@ Events and run manifests stay in the item folder.
 | Exit | Meaning | Lines |
 | --- | --- | --- |
 | 0 | done | `OPENED <task> col=<c> row=<r> shell=<pid> claude=<pid>`, `CLOSED <task>`, `NOT LIVE <task>`, `REPAIRED <task>: <file>`, `ACCOUNTS OK worker=loggedIn main=loggedIn distinct=yes` (`ACCOUNTS OK (stub)` when stubbed), the `list` lines, `DRY RUN ...` |
-| 2 | not done, state kept | `QUEUED <task>: <reason>` (`memory low`, `cap 4 reached`, `live session on <cwd>`, `task <id> already live`, `<n> records need close`), `REFUSED <task>: <why>`, `ACCOUNTS FAIL <reason>` |
-| 1 | error | `ERROR <task>: <reason>` (a failed open is `ERROR <task>: no ready file` or `ERROR <task>: claude did not start`, and leaves a `failed` record that counts as live until `close`), `NO RECORD <task>`, `ERROR usage: ...` with the usage |
-
-`verify-probe` is not a command here (an unknown command is exit 1 with the usage).
+| 2 | not done, state kept | `QUEUED <task>: <reason>` (`memory low`, `cap 4 reached`, `live session on <cwd>`, `task <id> already live`, `<n> records need close`), `REFUSED <task>: <why>`, `ACCOUNTS FAIL <reason>`, `PROBE FAIL <check>` |
+| 1 | error | `ERROR <task>: <reason>` (a failed open is `ERROR <task>: no ready file` or `ERROR <task>: claude did not start`, and leaves a `failed` record that counts as live until `close`), `NO RECORD <task>`, `ERROR verify-probe: <reason>`, `ERROR usage: ...` with the usage |
 
 ## Layout probe
 

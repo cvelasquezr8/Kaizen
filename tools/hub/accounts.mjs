@@ -68,7 +68,21 @@ const nonEmpty = (v) => typeof v === 'string' && v.trim() !== '';
  * `claude`) and `claudeArgs` (put before `auth status`; tests run a fake script under node), `accountsTimeoutMs`, `env` (default
  * `process.env`) and `homeDir`. The expected main dir is the launcher's own CLAUDE_CONFIG_DIR, else `<home>/.claude`.
  */
-export async function accounts({ workerDir, deps = {} } = {}) {
+export async function accounts(args = {}) {
+  const { hashes, ...answer } = await inspect(args);
+  return answer;
+}
+
+/**
+ * `identityHashes({ workerDir, deps })` -> `{ worker, main }` (the two SHA-256 hex hashes of the lowercased, trimmed emails) when the whole
+ * accounts check passes, else null. It exists for the probe verifier, which compares a hash a pane wrote with these two; no email is returned.
+ */
+export async function identityHashes(args = {}) {
+  const answer = await inspect(args);
+  return answer.ok ? answer.hashes : null;
+}
+
+async function inspect({ workerDir, deps = {} } = {}) {
   if (typeof workerDir !== 'string' || workerDir.trim() === '') return fail(FAIL.bad);
   const env = deps.env ?? process.env;
   const home = deps.homeDir ?? os.homedir();
@@ -93,5 +107,5 @@ export async function accounts({ workerDir, deps = {} } = {}) {
   if (!nonEmpty(worker.configDirectory)) return fail(`${FAIL.bad} (worker: field missing)`);
   if (canon(main.configDirectory) === canon(worker.configDirectory)) return fail(FAIL.sameDir);
   if (canon(worker.configDirectory) !== canon(workerDir) || canon(main.configDirectory) !== canon(mainDir)) return fail(FAIL.wrongDir);
-  return { ok: true, line: OK_LINE };
+  return { ok: true, line: OK_LINE, hashes: { worker: sha(same(worker.email)), main: sha(same(main.email)) } };
 }

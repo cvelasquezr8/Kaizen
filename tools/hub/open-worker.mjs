@@ -10,6 +10,7 @@ import { placement, buildLaunch } from './launch.mjs';
 import { openTransaction, readRecords, classify, withDefaults, canonPath, defaultHubDir, scriptFile } from './records.mjs';
 import { close, list, repair } from './close.mjs';
 import { accounts as checkAccounts, fixedReason } from './accounts.mjs';
+import { verifyProbe, reportPatternError } from './verify-probe.mjs';
 
 const TASK_ID = /^[A-Za-z0-9_-]+$/;
 const NAME = /^[A-Za-z0-9_-]+$/; // run ids
@@ -27,6 +28,7 @@ const USAGE = [
   '       open-worker.mjs repair --task <id>',
   '       --window is workers or a name starting with workers-probe; --claude-exe, --claude-name and --hub are layout-probe flags',
   '       open-worker.mjs accounts',
+  '       open-worker.mjs verify-probe --item <dir> --run latest|<id> --banner <file> --report <pattern>',
 ];
 
 // Per command: flags that take a value, boolean flags, and the ones that must be present. The probe flags are listed in PROBE_FLAGS.
@@ -36,6 +38,7 @@ const COMMANDS = {
   list: { values: ['item', 'window', 'claude-name', 'hub'], bools: [], required: [] },
   repair: { values: ['task', 'window', 'claude-name', 'hub'], bools: [], required: ['task'] },
   accounts: { values: [], bools: [], required: [] },
+  'verify-probe': { values: ['item', 'run', 'banner', 'report'], bools: [], required: ['item', 'run', 'banner', 'report'] },
 };
 const PROBE_FLAGS = ['claude-exe', 'claude-name'];
 
@@ -223,6 +226,7 @@ function withNames(deps, flags) {
  * plus `hubDir` (the machine-wide records folder, default `<home>/.claude/kaizen/hub`), `homeDir` (where the default worker config
  * folder lives) and `accounts()` -> `{ ok, reason }`, a stub that replaces the real check of accounts.mjs (the layout probe passes one;
  * without it every open and the `accounts` command run `claude auth status` through `deps.run`, `deps.env` and `deps.homeDir`).
+ * `verifyProbe` holds the injected dependencies of verify-probe.mjs (`alive`, `records`, `hashes`, `guardLog`, ...).
  */
 export async function run(argv, deps = {}) {
   const parsed = parse(argv);
@@ -236,6 +240,12 @@ export async function run(argv, deps = {}) {
       const answer = await accountsCheck(deps, path.join(deps.homeDir ?? os.homedir(), '.claude-worker'))();
       if (answer.ok !== true) return done(`ACCOUNTS FAIL ${answer.reason}`, 2);
       return done(deps.accounts ? 'ACCOUNTS OK (stub)' : answer.line, 0);
+    }
+    if (command === 'verify-probe') {
+      const bad = reportPatternError(flags.report);
+      if (bad) return usageError(bad);
+      const { code, lines } = await verifyProbe({ item: flags.item, run: flags.run, banner: flags.banner, report: flags.report, deps: { hubDir: hub, ...(deps.homeDir === undefined ? {} : { homeDir: deps.homeDir }), ...deps.verifyProbe } });
+      return done(lines, code);
     }
     if (command === 'open') return await openCommand(flags, deps, hub);
     if (command === 'close') return await closeCommand(flags, deps, hub);

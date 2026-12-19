@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { accounts, fixedReason } from './accounts.mjs';
+import { accounts, fixedReason, identityHashes } from './accounts.mjs';
 
 // Nothing here starts claude: `deps.run` is a fake that answers `claude auth status` from a table keyed by the config dir of the call.
 const HOME = 'C:\\Users\\Tester';
@@ -248,4 +248,17 @@ test('16 real runner: a claude planted in the working folder is not run (no shel
     process.chdir(before);
   }
   assert.equal(fs.existsSync(marker), false, 'the planted claude ran');
+});
+
+test('17 identityHashes returns only the two SHA-256 hashes when the check passes, and null otherwise', async () => {
+  const sha = (text) => crypto.createHash('sha256').update(text).digest('hex');
+  const f = fake({ main: okMain(), worker: okWorker() });
+  const r = await identityHashes({ workerDir: WORKER, deps: f.deps });
+  assert.deepEqual(r, { worker: sha(WORKER_EMAIL), main: sha(MAIN_EMAIL) });
+  assert.deepEqual(Object.keys(r).sort(), ['main', 'worker']);
+  const same = fake({ main: okMain({ email: 'same@example.test' }), worker: okWorker({ email: 'same@example.test' }) });
+  assert.equal(await identityHashes({ workerDir: WORKER, deps: same.deps }), null);
+  const out = fake({ main: okMain(), worker: okWorker({ loggedIn: false }) });
+  assert.equal(await identityHashes({ workerDir: WORKER, deps: out.deps }), null);
+  assert.equal(await identityHashes({ workerDir: '', deps: f.deps }), null);
 });
