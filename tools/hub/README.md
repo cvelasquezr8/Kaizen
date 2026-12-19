@@ -2,7 +2,8 @@
 
 Opens, lists and closes visible CLI worker panes in one Windows Terminal window, and records each pane. Node built-ins only.
 The command line is `open-worker.mjs`; it works over three modules: `launch.mjs` (placement table, wt.exe command, pane script),
-`records.mjs` (records, the machine-wide lock, admission) and `close.mjs` (close by a single-PID kill, list, repair).
+`records.mjs` (records, the machine-wide lock, admission) and `close.mjs` (close by a single-PID kill, list, repair); `accounts.mjs` is the
+accounts check they call.
 
 ## Commands
 
@@ -32,9 +33,20 @@ node tools/hub/open-worker.mjs accounts
   touched. The close event goes to the record's item with the PIDs of the record found under the lock.
 - `list` prints one line per record and `<n> live`.
 - `repair` moves a broken record into `<hub>/quarantine/` (never deletes it); run it only after looking at the file.
-- `accounts` prints `ACCOUNTS UNCHECKED` and exits 2 until the real accounts check is wired in. While that holds, every `open`
-  stops with `ERROR <task>: accounts: ...` and nothing is spawned. Only code that calls `run(argv, { accounts })` in-process can
-  stub it (the layout probe does); there is no flag or variable that switches the check off.
+- `accounts` runs `claude auth status` for the main profile (as the launcher sees it: its own `CLAUDE_CONFIG_DIR`, else `<home>/.claude`) and
+  again with `CLAUDE_CONFIG_DIR` set to the worker folder (`<home>/.claude-worker`; `open` uses its own `--config-dir`). Each run has no
+  shell, the home folder as working folder, the current folder left out of the executable search and a 10 s limit. It prints
+  `ACCOUNTS OK worker=loggedIn main=loggedIn distinct=yes` (exit 0) only when both runs exit 0, both are logged in, both have an `email`,
+  the SHA-256 hashes of the two addresses differ, and each profile reports the `configDirectory` it was asked for (compared after case
+  folding, `\` = `/`, no trailing separator). A run that exits non-zero never authorizes: a plain logged-out answer stays `logged out`,
+  anything else is `bad output`. Otherwise `ACCOUNTS FAIL <reason>` (exit 2), the reason one of `worker logged out`, `main logged out`,
+  `identity missing`, `same identity`, `same config dir`, `wrong config dir` or `bad output (<worker|main>: <not found|timed out|failed|not
+  JSON|field missing>)`. Only these fixed words are printed, for the command and for `open` alike: never an email, organization, token,
+  hash or anything claude printed, and an unknown reason or an exception becomes `bad output`. Every `open` runs the check again before
+  anything else (no cache), and a failure is `ERROR <task>: accounts: <reason>` with nothing spawned. Only code that calls
+  `run(argv, { accounts })` in-process can stub it (the layout probe does; the command then prints `ACCOUNTS OK (stub)`); there is no flag
+  or variable that switches the check off. The unit tests run a fake claude script under node (`claudeExe`, `claudeArgs`); no test starts
+  the installed claude.
 
 Records, the lock and the cap are machine-wide, in `<home>/.claude/kaizen/hub` (the `hubDir` dependency of `run` replaces it).
 Events and run manifests stay in the item folder.
@@ -43,8 +55,8 @@ Events and run manifests stay in the item folder.
 
 | Exit | Meaning | Lines |
 | --- | --- | --- |
-| 0 | done | `OPENED <task> col=<c> row=<r> shell=<pid> claude=<pid>`, `CLOSED <task>`, `NOT LIVE <task>`, `REPAIRED <task>: <file>`, `ACCOUNTS OK (stub)`, the `list` lines, `DRY RUN ...` |
-| 2 | not done, state kept | `QUEUED <task>: <reason>` (`memory low`, `cap 4 reached`, `live session on <cwd>`, `task <id> already live`, `<n> records need close`), `REFUSED <task>: <why>`, `ACCOUNTS UNCHECKED` |
+| 0 | done | `OPENED <task> col=<c> row=<r> shell=<pid> claude=<pid>`, `CLOSED <task>`, `NOT LIVE <task>`, `REPAIRED <task>: <file>`, `ACCOUNTS OK worker=loggedIn main=loggedIn distinct=yes` (`ACCOUNTS OK (stub)` when stubbed), the `list` lines, `DRY RUN ...` |
+| 2 | not done, state kept | `QUEUED <task>: <reason>` (`memory low`, `cap 4 reached`, `live session on <cwd>`, `task <id> already live`, `<n> records need close`), `REFUSED <task>: <why>`, `ACCOUNTS FAIL <reason>` |
 | 1 | error | `ERROR <task>: <reason>` (a failed open is `ERROR <task>: no ready file` or `ERROR <task>: claude did not start`, and leaves a `failed` record that counts as live until `close`), `NO RECORD <task>`, `ERROR usage: ...` with the usage |
 
 `verify-probe` is not a command here (an unknown command is exit 1 with the usage).

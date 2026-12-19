@@ -211,7 +211,8 @@ export async function normalizeRecords(hub, deps) {
 }
 
 const sleepReal = (ms) => new Promise((r) => setTimeout(r, ms));
-// The lock wait must outlast the longest hold: the accounts check plus the two 15 s startup phases plus the process queries.
+// The lock wait must outlast the longest hold: the accounts check (two claude runs of at most 10 s each) plus the two 15 s startup
+// phases plus the process queries.
 const BASE = { names: { shell: 'powershell.exe', claude: 'claude.exe' }, pollMs: 250, readyTimeoutMs: 15_000, claudeTimeoutMs: 15_000, lockTimeoutMs: 60_000, startsAfter: defaultStartsAfter };
 
 function psRows(command, timeoutMs = 20_000) {

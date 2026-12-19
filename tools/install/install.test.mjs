@@ -8,6 +8,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { coreUpdate, coreStrip } from './install.mjs';
+import { layerFor } from './deps.mjs';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..').replace(/\\/g, '/');
 const S = '<!-- kaizen-core:start -->';
@@ -243,6 +244,31 @@ test('install into a missing target creates it, with no backups', () => {
   assert.ok(!fs.existsSync(`${target}/kaizen/backups`));
   assert.ok(read(`${target}/CLAUDE.md`).startsWith(`${S}\r\n`));
   assert.deepEqual(Object.keys(json(`${target}/settings.json`)), ['hooks', 'env']);
+});
+
+test('worker profile target: a folder named .claude-worker gets the whole core, skips the doctor and runs no external tool', () => {
+  const root = fakeRoot();
+  const home = tmp();
+  const target = `${home}/.claude-worker`;
+  const r = cli(root, ['--target', target, '--yes']);
+  assert.equal(r.code, 0, r.out + r.err);
+  for (const rel of ['CLAUDE.md', 'skills/hub-worker/SKILL.md', 'agents/worker.md', 'kaizen/manifest.json']) assert.ok(fs.existsSync(`${target}/${rel}`), rel);
+  assert.ok(read(`${target}/CLAUDE.md`).startsWith(`${S}\r\n`));
+  const settings = json(`${target}/settings.json`);
+  const m = json(`${target}/kaizen/manifest.json`);
+  assert.ok(m.hooks.length > 0, 'the manifest records the hook entries');
+  for (const h of m.hooks) {
+    assert.ok(h.command.includes(`${target}/kaizen/hooks/`), h.command);
+    assert.ok(settings.hooks[h.event].some((g) => g.hooks.some((x) => x.command === h.command)), `settings.json lacks ${h.event} ${h.command}`);
+  }
+  assert.match(r.out, /^doctor skipped: target is not a \.claude folder$/m);
+  assert.doesNotMatch(r.out, /^OK core: /m, 'the doctor did not run');
+  assert.doesNotMatch(r.out, /^(present|install|upgrade|configure|verify|unsupported|failed|manual|not attempted|unchecked) /m, 'no external tool line');
+  // The external tools layer gets no runner for this target: its gate returns no layer, with or without a test context.
+  assert.equal(layerFor(target, {}), null);
+  assert.equal(layerFor(target, { NODE_TEST_CONTEXT: 'child-v8' }), null);
+  assert.equal(layerFor(path.join(os.homedir(), '.claude-worker'), {}), null, 'the real worker profile folder gets no layer either');
+  assert.deepEqual(Object.keys(snap(home)).filter((k) => !k.startsWith('.claude-worker')), [], 'nothing outside the target');
 });
 
 test('a settings.json with a byte order mark is read and kept', () => {

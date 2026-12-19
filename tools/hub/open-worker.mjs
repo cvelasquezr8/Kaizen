@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { placement, buildLaunch } from './launch.mjs';
 import { openTransaction, readRecords, classify, withDefaults, canonPath, defaultHubDir, scriptFile } from './records.mjs';
 import { close, list, repair } from './close.mjs';
+import { accounts as checkAccounts, fixedReason } from './accounts.mjs';
 
 const TASK_ID = /^[A-Za-z0-9_-]+$/;
 const NAME = /^[A-Za-z0-9_-]+$/; // run ids
@@ -86,6 +87,20 @@ function hubFlagError(flags) {
   return null;
 }
 
+// The accounts check as the open and the command see it: a stub or the real check, never throwing, and with only the fixed reason
+// words passing through (an unknown reason or an exception message could carry an identity).
+function accountsCheck(deps, workerDir) {
+  const check = deps.accounts ?? (() => checkAccounts({ workerDir, deps }));
+  return async () => {
+    try {
+      const answer = await check();
+      return answer?.ok === true ? answer : { ok: false, reason: fixedReason(answer?.reason) };
+    } catch {
+      return { ok: false, reason: 'bad output' };
+    }
+  };
+}
+
 const asLine = (who, reason) => `ERROR ${who}: ${reason}`;
 const display = (arg) => (/[\s"]/.test(arg) ? `"${arg.replace(/"/g, '\\"')}"` : arg);
 
@@ -142,7 +157,8 @@ async function openCommand(flags, deps, hub) {
     claudeArgs = [stub];
   }
   if (flags['claude-name'] !== undefined && !IMAGE_NAME.test(flags['claude-name'])) return done(asLine(who, '--claude-name must be an image name'), 1);
-  const given = withNames(deps, flags);
+  // Without a stubbed `accounts` dependency every open runs the real check against the config dir of this very open.
+  const given = withNames({ ...deps, accounts: accountsCheck(deps, configDir) }, flags);
 
   if (flags['dry-run']) return dryRun({ task, window, cwd: flags.cwd, hub, deps: given });
 
@@ -205,8 +221,8 @@ function withNames(deps, flags) {
  * Runs one command line (`argv` without the node and script words) and returns `{ code, lines }`.
  * `deps` are the ones of records.mjs and close.mjs (`processInfo`, `children`, `memcheck`, `spawn`, `kill`, `names`, `now`, `sleep`, ...)
  * plus `hubDir` (the machine-wide records folder, default `<home>/.claude/kaizen/hub`), `homeDir` (where the default worker config
- * folder lives) and `accounts()` -> `{ ok, reason }`. Without `accounts` every open stops with `ERROR <task>: accounts: ...` and the
- * `accounts` command prints `ACCOUNTS UNCHECKED` (the real check is not wired in yet).
+ * folder lives) and `accounts()` -> `{ ok, reason }`, a stub that replaces the real check of accounts.mjs (the layout probe passes one;
+ * without it every open and the `accounts` command run `claude auth status` through `deps.run`, `deps.env` and `deps.homeDir`).
  */
 export async function run(argv, deps = {}) {
   const parsed = parse(argv);
@@ -215,24 +231,24 @@ export async function run(argv, deps = {}) {
   const hubProblem = hubFlagError(flags);
   if (hubProblem) return usageError(hubProblem);
   const hub = flags.hub ?? deps.hubDir ?? defaultHubDir();
-  const withAccounts = { accounts: async () => ({ ok: false, reason: 'accounts check is not available yet' }), ...deps };
   try {
     if (command === 'accounts') {
-      const answer = await withAccounts.accounts();
-      return answer?.ok === true ? done('ACCOUNTS OK (stub)', 0) : done('ACCOUNTS UNCHECKED', 2);
+      const answer = await accountsCheck(deps, path.join(deps.homeDir ?? os.homedir(), '.claude-worker'))();
+      if (answer.ok !== true) return done(`ACCOUNTS FAIL ${answer.reason}`, 2);
+      return done(deps.accounts ? 'ACCOUNTS OK (stub)' : answer.line, 0);
     }
-    if (command === 'open') return await openCommand(flags, withAccounts, hub);
-    if (command === 'close') return await closeCommand(flags, withAccounts, hub);
+    if (command === 'open') return await openCommand(flags, deps, hub);
+    if (command === 'close') return await closeCommand(flags, deps, hub);
     if (command === 'repair') {
       if (!TASK_ID.test(flags.task)) return done(asLine(flags.task, `bad task id ${JSON.stringify(flags.task)}`), 1);
       const probe = probeFlagError(flags, flags.task);
       if (probe) return done(asLine(flags.task, probe), 1);
-      const result = await repair({ task: flags.task, hubDir: hub, deps: withNames(withAccounts, flags) });
+      const result = await repair({ task: flags.task, hubDir: hub, deps: withNames(deps, flags) });
       return done(result.message, MESSAGE_EXIT[result.status] ?? 1);
     }
     const probe = probeFlagError(flags, 'list');
     if (probe) return done(asLine('list', probe), 1);
-    const result = await list({ hubDir: hub, deps: withNames(withAccounts, flags) });
+    const result = await list({ hubDir: hub, deps: withNames(deps, flags) });
     return done(result.lines, 0);
   } catch (e) {
     return done(asLine(flags.task ?? command, e.message), 1);

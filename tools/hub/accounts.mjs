@@ -1,0 +1,97 @@
+// Accounts check of the worker launcher: the main and the worker login must be two different identities, each in its own config dir.
+// It runs `claude auth status` twice (the main profile as the launcher sees it, then with CLAUDE_CONFIG_DIR set to the worker dir),
+// compares SHA-256 hashes of the two `email` values and the reported `configDirectory` values, and answers with fixed words only:
+// an email, an organization, a token or a hash never leaves this module. Nothing is cached: every call asks claude again. Node built-ins only.
+// A run that did not exit 0 never authorizes anything, and nothing claude prints (stdout or stderr) is passed on: failures carry one fixed word.
+import crypto from 'node:crypto';
+import os from 'node:os';
+import { spawnSync } from 'node:child_process';
+
+const FAIL = {
+  workerOut: 'worker logged out',
+  mainOut: 'main logged out',
+  identity: 'identity missing',
+  sameIdentity: 'same identity',
+  sameDir: 'same config dir',
+  wrongDir: 'wrong config dir',
+  bad: 'bad output',
+};
+const ENV_NAME = /^claude_config_dir$/i; // Windows environment names ignore case
+const OK_LINE = 'ACCOUNTS OK worker=loggedIn main=loggedIn distinct=yes';
+// Two runs at 10 s plus the two 15 s startup phases of an open stay under the 60 s lock wait of records.mjs.
+const RUN_TIMEOUT_MS = 10_000;
+const FIXED_REASON = /^(?:worker logged out|main logged out|identity missing|same identity|same config dir|wrong config dir|bad output(?: \((?:worker|main): (?:not found|timed out|failed|not JSON|field missing)\))?)$/;
+
+/** The reason itself when it is one of the fixed words above, else `bad output`: callers print only what passes through here. */
+export const fixedReason = (reason) => (typeof reason === 'string' && FIXED_REASON.test(reason) ? reason : 'bad output');
+
+const fail = (reason) => ({ ok: false, reason, line: `ACCOUNTS FAIL ${reason}` });
+const sha = (text) => crypto.createHash('sha256').update(text).digest('hex');
+// Case folding, `\` = `/`, no trailing separator.
+const canon = (dir) => dir.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+
+// Real run of the claude CLI: a fixed command line with no user text, no shell, the user's home as working folder and the current
+// folder left out of the executable search, so a claude planted in the folder the hub was started from is never picked up.
+function runClaude(file, args, opts) {
+  const env = { ...opts.env, NoDefaultCurrentDirectoryInExePath: '1' };
+  const r = spawnSync(file, args, { shell: false, cwd: opts.cwd, env, timeout: opts.timeoutMs ?? RUN_TIMEOUT_MS, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8' });
+  if (r.error) throw r.error;
+  return { code: r.status, stdout: r.stdout ?? '' };
+}
+
+// One `claude auth status` run: `{ info }` (the parsed object) or `{ detail }`, one fixed word for what went wrong.
+async function status(deps, env, home) {
+  let out;
+  try {
+    out = await (deps.run ?? runClaude)(deps.claudeExe ?? 'claude', [...(deps.claudeArgs ?? []), 'auth', 'status'], { env, cwd: home, timeoutMs: deps.accountsTimeoutMs ?? RUN_TIMEOUT_MS });
+  } catch (e) {
+    return { detail: e?.code === 'ENOENT' ? 'not found' : e?.code === 'ETIMEDOUT' ? 'timed out' : 'failed' };
+  }
+  let parsed;
+  try { parsed = JSON.parse(String(out?.stdout ?? '')); } catch { return { detail: out?.code === 0 ? 'not JSON' : 'failed' }; }
+  const object = parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed);
+  // A run that exits non-zero authorizes nothing; only a plain logged-out answer is still read as logged out.
+  if (out?.code !== 0 && !(object && parsed.loggedIn === false)) return { detail: 'failed' };
+  if (!object || typeof parsed.loggedIn !== 'boolean') return { detail: 'field missing' };
+  return { info: parsed };
+}
+
+const nonEmpty = (v) => typeof v === 'string' && v.trim() !== '';
+
+/**
+ * `accounts({ workerDir, deps })` -> `{ ok: true, line }` or `{ ok: false, reason, line }` with `line` the one line to print:
+ * `ACCOUNTS OK worker=loggedIn main=loggedIn distinct=yes` or `ACCOUNTS FAIL <reason>`, the reason one of `worker logged out`,
+ * `main logged out`, `identity missing`, `same identity`, `same config dir`, `wrong config dir` (a profile reports another
+ * `configDirectory` than the one asked for) or `bad output (<worker|main>: <not found|timed out|failed|not JSON|field missing>)`: the run
+ * could not start, ran past the timeout, exited non-zero without a plain logged-out answer, did not print JSON, or lacked a field.
+ * `deps`: `run(file, args, { env, cwd, timeoutMs })` -> `{ code, stdout }` (default: the real claude, 10 s per run), `claudeExe` (default
+ * `claude`) and `claudeArgs` (put before `auth status`; tests run a fake script under node), `accountsTimeoutMs`, `env` (default
+ * `process.env`) and `homeDir`. The expected main dir is the launcher's own CLAUDE_CONFIG_DIR, else `<home>/.claude`.
+ */
+export async function accounts({ workerDir, deps = {} } = {}) {
+  if (typeof workerDir !== 'string' || workerDir.trim() === '') return fail(FAIL.bad);
+  const env = deps.env ?? process.env;
+  const home = deps.homeDir ?? os.homedir();
+
+  const inheritedKey = Object.keys(env).find((k) => ENV_NAME.test(k) && typeof env[k] === 'string' && env[k] !== '');
+  const mainDir = inheritedKey ? env[inheritedKey] : `${home}/.claude`;
+  const workerEnv = Object.fromEntries(Object.entries(env).filter(([k]) => !ENV_NAME.test(k)));
+  workerEnv.CLAUDE_CONFIG_DIR = workerDir;
+
+  const mainRun = await status(deps, env, home);
+  if (mainRun.detail) return fail(`${FAIL.bad} (main: ${mainRun.detail})`);
+  const workerRun = await status(deps, workerEnv, home);
+  if (workerRun.detail) return fail(`${FAIL.bad} (worker: ${workerRun.detail})`);
+  const { info: main } = mainRun;
+  const { info: worker } = workerRun;
+  if (worker.loggedIn !== true) return fail(FAIL.workerOut);
+  if (main.loggedIn !== true) return fail(FAIL.mainOut);
+  if (!nonEmpty(main.email) || !nonEmpty(worker.email)) return fail(FAIL.identity);
+  const same = (e) => e.trim().toLowerCase();
+  if (sha(same(main.email)) === sha(same(worker.email))) return fail(FAIL.sameIdentity);
+  if (!nonEmpty(main.configDirectory)) return fail(`${FAIL.bad} (main: field missing)`);
+  if (!nonEmpty(worker.configDirectory)) return fail(`${FAIL.bad} (worker: field missing)`);
+  if (canon(main.configDirectory) === canon(worker.configDirectory)) return fail(FAIL.sameDir);
+  if (canon(worker.configDirectory) !== canon(workerDir) || canon(main.configDirectory) !== canon(mainDir)) return fail(FAIL.wrongDir);
+  return { ok: true, line: OK_LINE };
+}

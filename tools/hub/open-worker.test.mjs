@@ -164,20 +164,124 @@ test('5 a pane that never announces itself or never starts claude is ERROR with 
   assert.equal(events(noClaude)[0].shellPid, readRecords(noClaude.hub)[0].record.shellPid);
 });
 
-test('6 accounts: not wired in yet means UNCHECKED (exit 2) and every open stops before anything is spawned', async () => {
-  const bare = world({ noAccounts: true });
-  assert.deepEqual(await go(bare, ['accounts']), { code: 2, lines: ['ACCOUNTS UNCHECKED'] });
-  const r = await go(bare, openArgs(bare, 'T1'));
-  assert.equal(r.code, 1);
-  assert.match(r.lines[0], /^ERROR T1: accounts: /);
-  assert.equal(bare.spawns.length, 0);
-  assert.equal(readRecords(bare.hub).length, 0);
+// A fake `claude auth status`: the main profile (no override) and the profile of each config dir named in `logins`.
+function fakeClaude(ctx, logins) {
+  ctx.claudeCalls = [];
+  ctx.logins = logins;
+  ctx.deps.env = { KEEP: 'yes' };
+  ctx.deps.run = async (file, args, opts) => {
+    const dir = opts.env.CLAUDE_CONFIG_DIR;
+    ctx.claudeCalls.push({ file, args, dir });
+    const login = dir === undefined ? ctx.logins.main : ctx.logins[dir] ?? ctx.logins.worker;
+    return { code: 0, stdout: JSON.stringify({ loggedIn: login.loggedIn ?? true, email: login.email, orgId: 'org-1', configDirectory: dir ?? `${ctx.home}/.claude` }) };
+  };
+}
+const OK_LINE = 'ACCOUNTS OK worker=loggedIn main=loggedIn distinct=yes';
+
+test('6 accounts: the command and every open run the real check through deps.run; a failure stops the open before anything is spawned', async () => {
+  const ctx = world({ noAccounts: true });
+  fakeClaude(ctx, { main: { email: 'a@example.test' }, worker: { email: 'b@example.test' } });
+  assert.deepEqual(await go(ctx, ['accounts']), { code: 0, lines: [OK_LINE] });
+  assert.deepEqual(ctx.claudeCalls.map((c) => [c.file, c.args, c.dir]), [['claude', ['auth', 'status'], undefined], ['claude', ['auth', 'status'], path.join(ctx.home, '.claude-worker')]]);
+  ctx.logins.worker = { email: 'a@example.test' };
+  assert.deepEqual(await go(ctx, ['accounts']), { code: 2, lines: ['ACCOUNTS FAIL same identity'] });
+  const r = await go(ctx, openArgs(ctx, 'T1'));
+  assert.deepEqual([r.code, r.lines], [1, ['ERROR T1: accounts: same identity']]);
+  assert.equal(ctx.spawns.length, 0);
+  assert.equal(readRecords(ctx.hub).length, 0);
+  ctx.logins.worker = { email: 'b@example.test', loggedIn: false };
+  assert.deepEqual(await go(ctx, ['accounts']), { code: 2, lines: ['ACCOUNTS FAIL worker logged out'] });
+  assert.equal((await go(ctx, ['accounts', '--x', '1'])).code, 1, 'accounts takes no flags');
+  assert.equal(ctx.memcheck.length, 0, 'memory is not asked while accounts fail');
+});
+
+test('6b every open asks again (a login that changed between two opens fails the second) and each --config-dir is checked against its own dir', async () => {
+  const ctx = world({ noAccounts: true });
+  fakeClaude(ctx, { main: { email: 'a@example.test' }, worker: { email: 'b@example.test' } });
+  const first = await go(ctx, openArgs(ctx, 'T1'));
+  assert.equal(first.code, 0, first.lines.join('\n'));
+  const before = ctx.claudeCalls.length;
+  ctx.logins.worker = { email: 'a@example.test' };
+  const second = await go(ctx, openArgs(ctx, 'T2'));
+  assert.deepEqual([second.code, second.lines], [1, ['ERROR T2: accounts: same identity']]);
+  assert.equal(ctx.claudeCalls.length, before + 2, 'the second open ran claude again');
+  assert.equal(readRecords(ctx.hub).length, 1);
+
+  // two overrides: the worker answer of each dir reports that dir, and the check asks for the dir of its own open
+  const other = path.join(ctx.base, 'other-profile');
+  ctx.logins.worker = { email: 'b@example.test' };
+  ctx.logins[other] = { email: 'c@example.test' };
+  const third = await go(ctx, openArgs(ctx, 'T3', ['--config-dir', other]));
+  assert.equal(third.code, 0, third.lines.join('\n'));
+  assert.equal(ctx.claudeCalls.at(-1).dir, other);
+  const wrong = world({ noAccounts: true });
+  fakeClaude(wrong, { main: { email: 'a@example.test' }, worker: { email: 'b@example.test' } });
+  wrong.deps.run = async (file, args, opts) => ({ code: 0, stdout: JSON.stringify({ loggedIn: true, email: opts.env.CLAUDE_CONFIG_DIR ? 'b@example.test' : 'a@example.test', configDirectory: opts.env.CLAUDE_CONFIG_DIR ? path.join(wrong.home, '.claude-worker') : `${wrong.home}/.claude` }) });
+  const bad = await go(wrong, openArgs(wrong, 'T1', ['--config-dir', other]));
+  assert.deepEqual([bad.code, bad.lines], [1, ['ERROR T1: accounts: wrong config dir']]);
+  assert.equal(wrong.spawns.length, 0);
+});
+
+test('6c a stubbed accounts dependency replaces the real check (the layout probe uses it): OK prints a stub line, a failure prints FAIL with exit 2', async () => {
   const ok = world();
+  ok.deps.run = async () => { throw new Error('claude must not run when accounts is stubbed'); };
   assert.deepEqual(await go(ok, ['accounts']), { code: 0, lines: ['ACCOUNTS OK (stub)'] });
+  assert.equal((await go(ok, openArgs(ok, 'T1'))).code, 0);
   ok.deps.accounts = async () => ({ ok: false, reason: 'same identity' });
-  assert.deepEqual(await go(ok, ['accounts']), { code: 2, lines: ['ACCOUNTS UNCHECKED'] });
-  assert.match((await go(ok, openArgs(ok, 'T1'))).lines[0], /^ERROR T1: accounts: same identity/);
-  assert.equal((await go(ok, ['accounts', '--x', '1'])).code, 1, 'accounts takes no flags');
+  assert.deepEqual(await go(ok, ['accounts']), { code: 2, lines: ['ACCOUNTS FAIL same identity'] });
+  assert.match((await go(ok, openArgs(ok, 'T2'))).lines[0], /^ERROR T2: accounts: same identity/);
+});
+
+test('6d only fixed reason words are printed: an unknown reason or an exception from the check becomes bad output, for accounts and for open', async () => {
+  const secret = 'leak.me@example.test';
+  const ctx = world();
+  const everything = (r) => JSON.stringify(r);
+  for (const bad of [async () => ({ ok: false, reason: `same identity for ${secret}` }), async () => ({ ok: false }), async () => ({ ok: false, reason: { email: secret } }), async () => null]) {
+    ctx.deps.accounts = bad;
+    const a = await go(ctx, ['accounts']);
+    assert.deepEqual(a, { code: 2, lines: ['ACCOUNTS FAIL bad output'] });
+    const o = await go(ctx, openArgs(ctx, 'T1'));
+    assert.deepEqual([o.code, o.lines], [1, ['ERROR T1: accounts: bad output']]);
+    assert.equal(everything(a).includes(secret) || everything(o).includes(secret), false);
+  }
+  ctx.deps.accounts = async () => { throw new Error(`boom ${secret}`); };
+  const a = await go(ctx, ['accounts']);
+  assert.deepEqual(a, { code: 2, lines: ['ACCOUNTS FAIL bad output'] });
+  const o = await go(ctx, openArgs(ctx, 'T1'));
+  assert.deepEqual([o.code, o.lines], [1, ['ERROR T1: accounts: bad output']]);
+  assert.equal(everything(a).includes(secret) || everything(o).includes(secret), false);
+  assert.equal(ctx.spawns.length, 0);
+  ctx.deps.accounts = async () => ({ ok: false, reason: 'bad output (worker: timed out)' });
+  assert.deepEqual(await go(ctx, ['accounts']), { code: 2, lines: ['ACCOUNTS FAIL bad output (worker: timed out)'] });
+});
+
+test('6e production wiring: with no deps.run, accounts and open really run claude (a fake script under node) and no pane opens on a failure', async () => {
+  const fake = path.join(root, 'fake-claude.mjs');
+  fs.writeFileSync(fake, [
+    'const e = process.env;',
+    "if (process.argv[2] !== 'auth' || process.argv[3] !== 'status') process.exit(9);",
+    'process.stdout.write(e.CLAUDE_CONFIG_DIR ? e.FAKE_WORKER : e.FAKE_MAIN);',
+    '',
+  ].join('\n'));
+  const ctx = world({ noAccounts: true });
+  fs.mkdirSync(ctx.home, { recursive: true }); // the real runner starts claude with the home folder as its working folder
+  const login = (email, dir) => JSON.stringify({ loggedIn: true, email, configDirectory: dir });
+  const env = (workerEmail) => ({
+    ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^claude_config_dir$/i.test(k))),
+    FAKE_MAIN: login('a@example.test', path.join(ctx.home, '.claude')),
+    FAKE_WORKER: login(workerEmail, path.join(ctx.home, '.claude-worker')),
+  });
+  Object.assign(ctx.deps, { claudeExe: process.execPath, claudeArgs: [fake], env: env('a@example.test') });
+  assert.deepEqual(await go(ctx, ['accounts']), { code: 2, lines: ['ACCOUNTS FAIL same identity'] });
+  const refused = await go(ctx, openArgs(ctx, 'T1'));
+  assert.deepEqual([refused.code, refused.lines], [1, ['ERROR T1: accounts: same identity']]);
+  assert.equal(ctx.spawns.length, 0);
+  assert.equal(readRecords(ctx.hub).length, 0);
+  ctx.deps.env = env('b@example.test');
+  assert.deepEqual(await go(ctx, ['accounts']), { code: 0, lines: [OK_LINE] });
+  const opened = await go(ctx, openArgs(ctx, 'T1'));
+  assert.equal(opened.code, 0, opened.lines.join('\n'));
+  assert.equal(ctx.spawns.length, 1);
 });
 
 test('7 probe flags need a workers-probe window: rejected otherwise, and with one they run node.exe on the stub script with that image name', async () => {
@@ -322,14 +426,11 @@ test('12 repair moves a broken record aside (exit 0) and refuses a healthy one (
   assert.equal((await go(ctx, ['repair', '--task', 'none'])).code, 1);
 });
 
-test('13 as a script: an unknown command is exit 1 with the usage; accounts says UNCHECKED with exit 2; the probe command is not there', () => {
+test('13 as a script: an unknown command is exit 1 with the usage; the probe command is not there (accounts is never run as a script here: it would start the real claude)', () => {
   const runCli = (...args) => spawnSync(process.execPath, [cli, ...args], { encoding: 'utf8', timeout: 20_000 });
   const unknown = runCli('verify-probe');
   assert.equal(unknown.status, 1);
   assert.match(unknown.stdout, /^ERROR usage: unknown command "verify-probe"/);
-  const accounts = runCli('accounts');
-  assert.equal(accounts.status, 2);
-  assert.equal(accounts.stdout.trim(), 'ACCOUNTS UNCHECKED');
   const flagged = runCli('open', '--task', 'T', '--cwd', `${D}\\x`, '--item', `${D}\\y`, '--brief', `${D}\\z`, '--claude-name', 'node.exe');
   assert.equal(flagged.status, 1);
   assert.match(flagged.stdout, /^ERROR T: .*probe flags/);
