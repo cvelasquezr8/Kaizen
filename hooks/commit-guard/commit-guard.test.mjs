@@ -836,6 +836,11 @@ const WORKER_ENVS = [
 ];
 const W = { KAIZEN_ROLE: 'worker' };
 const workerRows = (r) => r.log.filter((l) => l.guard === 'commit-guard' && l.rule === 'worker-role');
+// PowerShell lines a worker pane runs that hold no git or gh: a value statement, an assignment, Start-Process with quoted arguments
+const PS_NO_GIT = [
+  'node C:/Projects/Kaizen/tools/memcheck/memcheck.mjs --need 4; "exit=$LASTEXITCODE"',
+  "$env:NODE_ENV='development'; $p = Start-Process -FilePath node -ArgumentList 'node_modules/@nestjs/cli/bin/nest.js','start' -WorkingDirectory 'C:\\Projects\\app' -PassThru; \"PID=$($p.Id)\"",
+];
 // a worker-role deny: exit 0, one deny row with a fixed reason, and no other rule of the guard answered
 const workerDenied = (r, label, reason) => {
   assert.equal(r.status, 0, `${label}: ${r.stderr}`);
@@ -904,6 +909,10 @@ test('[worker-role] read-only git the strict allowlist does not hold (a wrapper,
 });
 test('[worker-role] a command with no mention and literal command words gets no worker-role decision', async () => {
   for (const cmd of ['ls', 'ls .git', 'cd .github', 'npm test', 'node -v', 'cat a.txt']) assert.deepEqual(workerRows(await send(cmd, { env: W })), [], cmd);
+});
+test('[worker-role] PowerShell lines with no git or gh (a value statement, an assignment, Start-Process with quoted arguments) get no decision; a commit in any segment is still denied', async () => {
+  for (const cmd of PS_NO_GIT) assert.deepEqual(workerRows(await send(cmd, { env: W, tool: 'PowerShell' })), [], cmd);
+  for (const cmd of ['"x"; git commit -m y', "$env:NODE_ENV='x'; node a.js; git commit -m y"]) workerDenied(await send(cmd, { env: W, tool: 'PowerShell' }), cmd, REASON_COMMIT);
 });
 test('[worker-role] every decision is logged with the pane, the trigger, a class and the subcommand word, and the log holds no command text or path', async () => {
   const allowed = await send('git -C "/secret/my repo" log --grep needle', { env: { ...W, KAIZEN_PANE: 'run7-2' } });
@@ -994,7 +1003,7 @@ test('[worker-role] r5: neither guard keeps a short-cut that skips its own rules
   assert.ok(!/if \(workerDecision\(ctx\)\) return null/.test(src));
 });
 
-// r6: wsl without --exec, a quote that hides a quote in PowerShell, --%, eval and friends, PowerShell script-block runners; a quoted value assigned to a variable
+// r6: wsl without --exec, a quote that hides a quote in PowerShell, --%, eval and friends, PowerShell script-block runners; a quoted value assigned to a variable gets no decision
 const T_WSL = ["wsl -d Ubuntu git -C '{.,commit,--allow-empty,-m}' status", "wsl -d Ubuntu git -C '{.,push,origin,HEAD:main,--repo}' status", 'wsl -d Ubuntu git status', 'wsl -d Ubuntu git log --oneline'];
 const T_QUOTE_PS = ['git -C \'." "commit" "--allow-empty" "-m z" "--trailer\' status', 'git -C \'." "push" "origin" "HEAD:main" "--repo\' status'];
 const T_PCT_PS = ['git -C --% status commit --allow-empty -m pct', 'git -C --% status push origin HEAD:main', 'Write-Output --% x'];
@@ -1009,6 +1018,7 @@ test('[worker-role] r6: wsl needs --exec, a PowerShell quote cannot hide a quote
   for (const cmd of T_EVAL) workerDenied(await send(cmd, { env: W }), cmd);
   workerAllowed(await send('wsl -d Ubuntu --exec git -C /home/x status', { env: W }), 'wsl --exec');
 });
-test('[worker-role] r7: a PowerShell variable assigned a quoted value, and a call through a globbed path, are denied', async () => {
-  for (const cmd of [...T_VALUE_PS, ...T_ASSIGN_CALL]) workerDenied(await send(cmd, { env: W, tool: 'PowerShell' }), `powershell: ${cmd}`);
+test('[worker-role] r7: a PowerShell variable assigned a quoted value gets no decision; a call through a globbed path is denied', async () => {
+  for (const cmd of T_VALUE_PS) assert.deepEqual(workerRows(await send(cmd, { env: W, tool: 'PowerShell' })), [], `powershell: ${cmd}`);
+  for (const cmd of T_ASSIGN_CALL) workerDenied(await send(cmd, { env: W, tool: 'PowerShell' }), `powershell: ${cmd}`);
 });

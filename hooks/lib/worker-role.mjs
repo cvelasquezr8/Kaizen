@@ -11,6 +11,7 @@
 //
 // The rule, in a worker context only (threat model in hooks/lib/README.md):
 //   R2  a command word of any segment that is not literal (an expansion, a glob, a quote, a group, a cast, a backslash escape) is denied;
+//       a PowerShell statement that starts with a quoted string outside a group is a value, not a command word;
 //   R3  any mention of git or gh in the raw line (git, git.exe, gh, gh.exe, git-<name>) is denied unless the WHOLE line is on the
 //       allowlist; there is no counting and no judging of pieces;
 //   R4  the allowlist is one read-only git or gh command, optionally behind a PowerShell `$name = ` or `wsl -d <distro> [--exec]` prefix
@@ -53,7 +54,12 @@ const SH_START = new Set(['if', 'then', 'else', 'elif', 'while', 'until', 'do', 
 const SH_NOT_START = new Set(['fi', 'done', 'esac', '}', 'in', 'for', 'select', 'case', 'function']);
 // R6: programs that start another program; every word after one of these must be literal, whatever the line mentions
 const LAUNCHERS = new Set(['nice', 'nohup', 'timeout', 'xargs', 'env', 'sudo', 'doas', 'su', 'ssh', 'wsl', 'bash', 'sh', 'zsh', 'pwsh', 'powershell', 'cmd', 'start-process', 'invoke-expression', 'iex', 'call', 'time', 'stdbuf', 'chronic', 'eval', 'exec', 'command', 'builtin', 'source', '.', '&']);
-const argLiteral = (w, ps) => !/[$`*?\[\]{}!"']|@\(/.test(w) && (ps || !w.includes('\\') || /^[A-Za-z]:[\\/]/.test(w));
+// PowerShell: a word of quoted strings joined by commas ('a','b'), each made only of characters that no program it reaches (bash, cmd,
+// a native program) can expand, escape, glob or split on, and a backslash only inside a Windows drive path, so it spells only itself
+const SAFE_QUOTED = /^(?:'[^']*'|"[^"]*")(?:,(?:'[^']*'|"[^"]*"))*$/;
+const SAFE_BODY = /^(?:[A-Za-z]:\\[\w \\/.:=@,+#-]*|[\w ./:=@,+#-]*)$/;
+const safeQuoted = (w) => SAFE_QUOTED.test(w) && w.match(/'[^']*'|"[^"]*"/g).every((q) => SAFE_BODY.test(q.slice(1, -1)));
+const argLiteral = (w, ps) => (ps && safeQuoted(w)) || (!/[$`*?\[\]{}!"']|@\(/.test(w) && (ps || !w.includes('\\') || /^[A-Za-z]:[\\/]/.test(w)));
 const ASSIGN = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const PS_VAR = /^\$[A-Za-z_][\w:.]*$/;
 
@@ -94,6 +100,10 @@ function badCommandWord(text, shell, launchers = false) {
       const m = /^(\$[A-Za-z_][\w:.]*)[+\-*\/%]?=(.*)$/.exec(w);
       if (m) { word = m[2]; return end(); }
       if (PS_VAR.test(w) && !afterCall) { atStart = false; expectOp = true; return false; }
+      // a statement that starts with a quoted string is a value: PowerShell runs a quoted name only after & or . (a $( ) inside
+      // double quotes was already scanned as its own line). Only outside a group: a grouped value is an argument of the command
+      // around it (Start-Process ("gi"+"t") push), so it must stay literal.
+      if (!afterCall && !open.length && (w[0] === '"' || w[0] === "'")) { atStart = false; return false; }
     }
     const lit = literalWord(w, shell, afterCall);
     if (launchers && LAUNCHERS.has(base(w))) launcher = true;

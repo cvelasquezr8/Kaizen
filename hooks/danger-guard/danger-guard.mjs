@@ -248,10 +248,11 @@ function analyze(ctx) {
   const kill = (c) => {
     const args = c.argv.slice(1);
     const low = args.map((a) => a.toLowerCase());
-    const why = (m) => add(killRule, 'deny', `Process kill ${m}.`,
-      `kill one process by a literal PID that you started (taskkill /PID <n>, Stop-Process -Id <n>, kill <n>); never by name, as a tree or with a target built at run time.${isMain ? '' : ' A subagent has no hatch: ask the orchestrator; the hatch needs the owner words in quotes.'}`);
+    const why = (m, recover = 'kill one process by a literal PID that you started (taskkill /PID <n>, Stop-Process -Id <n>, kill <n>); never by name, as a tree or with a target built at run time.') => add(killRule, 'deny', `Process kill ${m}.`,
+      `${recover}${isMain ? '' : ' A subagent has no hatch: ask the orchestrator; the hatch needs the owner words in quotes.'}`);
     const words = c.argv.map(baseName);
-    if (c.wsl && KILL_WORDS.has(c.name)) why('inside WSL, where a PID is not a Windows process'); // never a PID of this session, so it is never checked against its process table
+    // never a PID of this session, so it is never checked against its process table, and a literal PID is no way out
+    if (c.wsl && KILL_WORDS.has(c.name)) why('inside WSL, where a PID is not a Windows process', 'a Linux PID cannot be shown to be a process this session started, so even a kill of one literal PID inside WSL needs the owner; never kill by name, as a group or tree, or with a target built at run time.');
     else if (c.unreadable && (words.some((w) => KILL_WORDS.has(w)) || (words.includes('wmic') && low.some((a) => /^(delete|terminate)$/.test(a))))) why('inside a wrapper this guard cannot read');
     else if (c.name === 'taskkill') {
       const pids = [];
@@ -402,6 +403,8 @@ const rules = NAMES.map((name) => ({
   hatchValid: OWNER_RULES.has(name) ? ownerQuote : undefined,
   critical: name === 'subagent-process-kill', // a worker never kills by name or tree, in any mode, with no hatch
   enforce: name === 'process-kill', // the main thread is denied even while the guard is in log mode
+  // the owner's quoted allow line still works after earlier strikes: a kill inside WSL has no other way out
+  ownerOverCap: name === 'process-kill',
   check: (ctx) => {
     if (!memo.has(ctx)) memo.set(ctx, analyze(ctx));
     return memo.get(ctx).get(name);

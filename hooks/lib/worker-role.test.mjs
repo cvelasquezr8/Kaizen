@@ -105,7 +105,8 @@ const A_MENTION = ["echo '\"$@\"' | bash -s git push", 'echo "GIT push" | bash',
 
 test('workerCheck: brace expansion, launchers with a non-literal word, an environment variable before git and uppercase or .exe mentions are denied', () => {
   for (const c of [...A_BRACE, ...A_LAUNCHER]) assert.deepEqual(dc(c), NON_LITERAL, c);
-  for (const c of [...A_LAUNCHER_PS, ...A_ENV_PS]) assert.deepEqual(dc(c, 'powershell'), NON_LITERAL, c);
+  for (const c of A_LAUNCHER_PS) assert.deepEqual(dc(c, 'powershell'), NON_LITERAL, c);
+  for (const c of A_ENV_PS) assert.equal(verdict(c, 'powershell')?.[0], 'deny', c); // a quoted value is not a command word, so the git after it decides
   for (const c of A_MENTION) assert.deepEqual(dc(c), NOT_ALLOWLISTED, c);
 });
 test('workerCheck: a launcher with literal words, gh-pages and a name that only contains git get no decision; a quoted wsl argument on the allowlist stays allowed', () => {
@@ -114,7 +115,7 @@ test('workerCheck: a launcher with literal words, gh-pages and a name that only 
   assert.equal(workerCheck('wsl -d Ubuntu --exec git -C "/home/x y" status', 'sh').decision, 'allow');
 });
 
-// r6: wsl without --exec, a quote that hides a quote in PowerShell, --%, eval and friends, PowerShell script-block runners; a quoted value assigned to a variable is denied
+// r6: wsl without --exec, a quote that hides a quote in PowerShell, --%, eval and friends, PowerShell script-block runners; a quoted value assigned to a variable gets no decision
 const T_WSL = ["wsl -d Ubuntu git -C '{.,commit,--allow-empty,-m}' status", "wsl -d Ubuntu git -C '{.,push,origin,HEAD:main,--repo}' status", 'wsl -d Ubuntu git status', 'wsl -d Ubuntu git log --oneline'];
 const T_QUOTE_PS = ['git -C \'." "commit" "--allow-empty" "-m z" "--trailer\' status', 'git -C \'." "push" "origin" "HEAD:main" "--repo\' status'];
 const T_PCT_PS = ['git -C --% status commit --allow-empty -m pct', 'git -C --% status push origin HEAD:main', 'Write-Output --% x'];
@@ -133,7 +134,33 @@ test('workerCheck r6: wsl needs --exec, a PowerShell quote cannot hide a quote, 
   assert.deepEqual(dc("git -C 'a b' status", 'powershell'), ['allow', 'read-only']);
   assert.deepEqual(dc("git log --grep 'a \"b' ", 'sh'), ['allow', 'read-only']); // only PowerShell re-quotes native arguments
 });
-test('workerCheck r7: a PowerShell variable assigned a quoted value is a non-literal command word and is denied', () => {
-  for (const c of [...T_VALUE_PS, ...T_ASSIGN_CALL, '$x = "$(git push)"', '$x = "a$y"', '$x = "a(b)"', "$x = 'a'; git push"]) assert.equal(workerCheck(c, 'powershell')?.decision, 'deny', c);
+test('workerCheck r7: a PowerShell variable assigned a quoted value gets no decision; a call through & or a mention after it is denied', () => {
+  for (const c of [...T_VALUE_PS, '$x = "a$y"', '$x = "a(b)"']) assert.equal(workerCheck(c, 'powershell'), null, c);
+  for (const c of [...T_ASSIGN_CALL, '$x = "$(git push)"', "$x = 'a'; git push"]) assert.equal(workerCheck(c, 'powershell')?.decision, 'deny', c);
   for (const c of T_ASSIGN_CALL) assert.deepEqual(dc(c, 'powershell'), NON_LITERAL, c);
+});
+
+// r8: a PowerShell statement that starts with a quoted string is a value, not a command (PowerShell needs & or . to run a quoted
+// name), and a plain quoted argument of a launcher can neither expand nor split into another program name. Lines with no mention
+// in that shape get no decision; a run-time command name, an escape a launched program reads, or git in any segment stays denied.
+const R8_PASS_PS = [
+  'node C:/Projects/Kaizen/tools/memcheck/memcheck.mjs --need 4; "exit=$LASTEXITCODE"',
+  "$env:NODE_ENV='development'; $p = Start-Process -FilePath node -ArgumentList 'node_modules/@nestjs/cli/bin/nest.js','start' -WorkingDirectory 'C:\\Projects\\app api' -PassThru; \"PID=$($p.Id)\"",
+  "Start-Process -FilePath node -ArgumentList 'server.js' -WorkingDirectory 'C:/Projects/app'",
+  '"done"', "'a', 'b'", '"PID=$($p.Id)"', "$env:NODE_ENV='development'", '$msg = "hello"; Write-Host $msg', "$p = 'C:/x'", '$x = "a$y"', '$x = "a(b)"',
+];
+const R8_DENY_PS = [
+  '"x"; git commit -m y', "$env:NODE_ENV='x'; git push", 'node a.js; "ok"; git add .', '"$(git push)"', '$x = "$(git commit -m y)"',
+  '"$(& $g push)"', "'a' + (& $g push)", '& $g push', '. $g push', "& 'C:/Program Files/G*/cmd/g?t.exe' push", "$x = & 'C:/x/g?t.exe' push",
+  "Start-Process -FilePath ('gi'+'t') -ArgumentList 'push'", "Start-Process -FilePath bash -ArgumentList '-c','g\\it push'", "Start-Process -FilePath cmd -ArgumentList '/c','g^it push'",
+  "Start-Process -FilePath bash -ArgumentList '-c','gi\"\"t push'", 'Start-Process -FilePath bash -ArgumentList "-c","gi$x push"', "Start-Process -FilePath bash -ArgumentList '-c','gi''t push'",
+  "Start-Process -FilePath cmd -ArgumentList '/c','gi%x%t'", "Start-Process -FilePath bash -ArgumentList '-c','{gi,}t push'", "Start-Process -FilePath bash -ArgumentList '-c','a; b'",
+];
+test('workerCheck r8: a PowerShell value statement and plain quoted launcher arguments with no mention get no decision; git in any segment and run-time names stay denied', () => {
+  for (const c of R8_PASS_PS) assert.equal(workerCheck(c, 'powershell'), null, c);
+  for (const c of R8_DENY_PS) assert.equal(workerCheck(c, 'powershell')?.decision, 'deny', c);
+  assert.equal(workerCheck('"x"; git commit -m y', 'powershell').kind, 'commit');
+  assert.equal(workerCheck("$env:NODE_ENV='x'; git push", 'powershell').kind, 'publish');
+  // sh runs a quoted command word, so the value rule is PowerShell only
+  for (const c of ['"git" push', "'g''it' push", "nohup 'server.js'"]) assert.equal(workerCheck(c, 'sh')?.decision, 'deny', c);
 });

@@ -60,7 +60,7 @@ const tableFile = (rows) => { const file = path.join(root, `table-${++tables}.js
 const DEFAULT_TABLE = tableFile(SESSION);
 
 let n = 0;
-const send = (command, { tool = 'Bash', agent, scratch = S, cwd = R, mode = 'enforce', env = {}, raw, background } = {}) => new Promise((resolve) => {
+const send = (command, { tool = 'Bash', agent, scratch = S, cwd = R, mode = 'enforce', env = {}, raw, background, state } = {}) => new Promise((resolve) => {
   const home = fs.mkdtempSync(path.join(root, 'home-'));
   if (mode === 'enforce') fs.writeFileSync(path.join(home, 'guards.json'), JSON.stringify({ guards: { 'danger-guard': { mode: 'enforce' } } }));
   if (mode === 'shipped') fs.copyFileSync(DEFAULT_CONFIG, path.join(home, 'guards.json'));
@@ -68,6 +68,7 @@ const send = (command, { tool = 'Bash', agent, scratch = S, cwd = R, mode = 'enf
     hook_event_name: 'PreToolUse', session_id: `s${++n}`, cwd, tool_name: tool, tool_input: { command: expand(command), ...(background !== undefined ? { run_in_background: background } : {}) },
     ...(scratch ? { scratchpad_dir: scratch } : {}), ...(agent ? { agent_id: 'a1', agent_type: agent } : {}),
   };
+  if (state) { fs.mkdirSync(path.join(home, 'state')); fs.writeFileSync(path.join(home, 'state', `guards-${input.session_id}.json`), JSON.stringify(state)); } // earlier strikes of the session
   const p = spawn(process.execPath, [guard], { env: { ...process.env, KAIZEN_GUARD_HOME: home, KAIZEN_GUARD_TEST: '1', KAIZEN_GUARD_PROCESS_TABLE: DEFAULT_TABLE, KAIZEN_GUARD_SELF_PID: '100', KAIZEN_GUARD_TEMP_ROOT: SYS, ...env } });
   let stdout = '';
   let stderr = '';
@@ -375,6 +376,29 @@ test('a kill that runs inside wsl is denied for the main thread and a subagent, 
   const ok = await send('wsl -d Ubuntu --exec ls /tmp', { mode: 'log' });
   assert.deepEqual([ok.status, ok.stdout, ok.log], [0, '', []], 'a program that is not a kill is untouched');
   assert.deepEqual((await send('kill 4000', { mode: 'log' })).log, [], 'the same kill on Windows, in the session, stays allowed');
+});
+
+// A Linux PID cannot be traced to this session, so a literal-PID kill inside WSL needs the owner: the deny text must say so and must
+// not offer `kill <n>` as the way out, and the owner allow line must work even after the session's earlier strikes on the rule.
+test('a literal-PID kill inside wsl names the owner allow line as the way out, and that line is honoured after three strikes', async () => {
+  const r = await send('wsl -d Ubuntu --exec kill 18332', { tool: 'PowerShell' });
+  assert.equal(problem(r, 'deny', 'process-kill'), '');
+  const recover = r.decision.permissionDecisionReason.split('Recover:')[1];
+  assert.doesNotMatch(recover, /kill <n>/, 'the recover text must not offer a literal-PID kill, which is the denied command');
+  assert.match(recover, /owner/);
+  assert.match(recover, /# kaizen-allow process-kill: "<owner words>"/);
+  const struck = { denies: 3, hits: { 'danger-guard|main|process-kill': 3 } };
+  const capped = await send('wsl -d Ubuntu --exec kill 18332', { tool: 'PowerShell', state: struck });
+  assert.match(capped.decision.permissionDecisionReason, /3 or more times/, 'without the allow line the strike counter still stops it');
+  const owner = await send(killHatch('"Sí, ambas"') + 'wsl -d Ubuntu --exec kill 18332', { tool: 'PowerShell', state: struck });
+  assert.deepEqual([owner.status, owner.stdout, owner.log.map((l) => [l.rule, l.verdict])], [0, '', [['process-kill', 'allow']]]);
+  const plain = await send(killHatch('kill my server') + 'wsl -d Ubuntu --exec kill 18332', { tool: 'PowerShell', state: struck });
+  assert.equal(plain.decision?.permissionDecision, 'deny', 'a reason without the owner words is no allow line');
+  for (const c of ['wsl -d Ubuntu --exec pkill node', 'wsl -d Ubuntu --exec kill -- -18332', 'wsl -d Ubuntu --exec kill -9 $PID']) {
+    assert.equal(problem(await send(c), 'deny', 'process-kill'), '', c);
+    assert.equal(problem(await send(c, { agent: 'worker' }), 'deny', 'subagent-process-kill'), '', c);
+    assert.equal(problem(await send(killHatch('"Sí, ambas"') + c, { agent: 'worker', state: { denies: 3, hits: { 'danger-guard|worker:a1|subagent-process-kill': 3 } } }), 'deny', 'subagent-process-kill'), '', `a subagent has no hatch: ${c}`);
+  }
 });
 
 // The SQL scan reads the words of each command; the wsl command that wraps a program holds that program's words, which are read on the program itself.

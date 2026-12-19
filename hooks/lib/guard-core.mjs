@@ -3,7 +3,7 @@
 // writes the log and answers Claude Code. See README.md in this folder.
 //
 //   runGuard({ name, rules, budgetMs })
-//   rule    = { name, judge?, critical?, enforce?, hatchValid?(reason, ctx), check(ctx) }
+//   rule    = { name, judge?, critical?, enforce?, hatchValid?(reason, ctx), ownerOverCap?, check(ctx) }
 //   ctx     = { input, role, caller, isMain, mode, hatch, deadline }
 //   finding = check() returns a falsy value (nothing found) or { verdict: 'deny'|'ask'|'info', reason, recover?, subject?, state?, tokenClass?, pane?, trigger?, class?, head? }
 //
@@ -297,8 +297,11 @@ export async function runGuard({ name, rules, budgetMs = testBudgetMs() ?? DEFAU
       respond(input, verdict, text);
     };
 
-    // Precedence: judge or critical deny > allowlist (never counted, never braked) > retry cap > ceiling > hatch > mode (cap and
-    // ceiling only for a rule that acts in enforce mode: a rule with enforce: true, a rule set to enforce in guards.json, or any rule of an enforce guard).
+    // Precedence: judge or critical deny > allowlist (never counted, never braked) > owner hatch > retry cap > ceiling > hatch > mode
+    // (cap and ceiling only for a rule that acts in enforce mode: a rule with enforce: true, a rule set to enforce in guards.json, or any
+    // rule of an enforce guard). An owner hatch is a valid hatch for a rule with ownerOverCap and a hatchValid that demands the owner's
+    // words: the cap and the ceiling stop an agent that keeps retrying on its own, and for such a rule the owner's words are a decision
+    // they must not override. Any other hatch stays braked.
     for (const f of findings) {
       if (f.verdict === 'info') { log(f, 'info'); continue; }
       if (f.rule.judge || f.rule.critical) { log(f, 'deny'); answer('deny', f, f.reason); return; }
@@ -318,7 +321,7 @@ export async function runGuard({ name, rules, budgetMs = testBudgetMs() ?? DEFAU
           if (entry) return 'allow'; // an owner-written allowlist entry counts toward neither the cap nor the ceiling
           const hits = state.hits[key] ?? 0;
           const forced = hits >= REPEAT_CAP - 1 ? 'repeat' : state.denies >= SESSION_CEILING ? 'ceiling' : '';
-          if (!forced && bypass) return 'allow';
+          if (bypass && (!forced || (hatchOk && f.rule.hatchValid && f.rule.ownerOverCap))) return 'allow';
           state.hits[key] = hits + 1;
           state.denies += 1;
           // the cap and the ceiling brake only a rule that acts in enforce mode (ruleMode); otherwise they log what they would have done

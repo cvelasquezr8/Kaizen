@@ -38,6 +38,8 @@ runGuard({
     { name: 'secret-seen', check: (c) => has(c, 'SECRET') && { verdict: 'deny', reason: 'a token was found', tokenClass: 'github-token' } },
     { name: 'paned', check: (c) => has(c, 'PANED') && { verdict: 'deny', reason: 'pane finding', pane: 'run7-2', trigger: 'config-dir', class: 'read-only', head: 'log' } },
     { name: 'push', hatchValid: (reason) => reason.includes('"'), check: (c) => has(c, 'PUSH') && { verdict: 'deny', reason: 'push needs the owner' } },
+    { name: 'owner-kill', hatchValid: (reason) => reason.includes('"'), ownerOverCap: true, check: (c) => has(c, 'OKILL') && { verdict: 'deny', reason: 'kill needs the owner' } },
+    { name: 'loose-cap', ownerOverCap: true, check: (c) => has(c, 'LOOSE') && { verdict: 'deny', reason: 'no owner words demanded' } },
     { name: 'allowable', check: (c) => has(c, 'ALLOWME') && { verdict: 'deny', reason: 'would be denied', subject: 'docs/readme.txt' } },
     { name: 'stated', check: (c) => (has(c, 'STATEBAD') ? { verdict: 'deny', reason: 'state check refused', state: '/private/folder' } : has(c, 'STATE') && { verdict: 'deny', reason: 'state check refused', state: 'git-error' }) },
     { name: 'noted', check: (c) => has(c, 'INFO') && { verdict: 'info', reason: 'worth a note' } },
@@ -554,6 +556,19 @@ test('the retry cap and the ceiling beat the hatch, never an allowlist entry', (
   const full = newHomeEnforced();
   writeJson(statePath(full), { denies: 20, hits: {} });
   assert.equal(decision(run(full, call('# kaizen-allow bad-thing: please\nBAD'))).permissionDecision, 'ask');
+});
+
+test('an owner hatch (ownerOverCap and a hatchValid that demands the owner words) is honoured at the retry cap and at the ceiling; any other hatch stays braked', () => {
+  const capped = (rule) => ({ denies: 3, hits: { [`fixture-guard|main|${rule}`]: 2 } });
+  for (const [state, braked] of [[capped, 'deny'], [() => ({ denies: 20, hits: {} }), 'ask']]) {
+    const at = (rule, command) => { const home = newHomeEnforced(); writeJson(statePath(home), state(rule)); return [home, run(home, call(command))]; };
+    const [owner, ok] = at('owner-kill', '# kaizen-allow owner-kill: owner said "stop it"\nOKILL');
+    silent(ok);
+    assert.deepEqual([logLines(owner).at(-1).verdict, logLines(owner).at(-1).hatch], ['allow', 'owner said "stop it"']);
+    assert.equal(decision(at('owner-kill', '# kaizen-allow owner-kill: because\nOKILL')[1]).permissionDecision, braked, 'no owner words');
+    assert.equal(decision(at('push', '# kaizen-allow push: owner said "push it"\nPUSH')[1]).permissionDecision, braked, 'a rule without ownerOverCap');
+    assert.equal(decision(at('loose-cap', '# kaizen-allow loose-cap: owner said "go"\nLOOSE')[1]).permissionDecision, braked, 'ownerOverCap without a hatchValid');
+  }
 });
 
 test('an allowlist match is allowed at the cap and at the ceiling and counts toward neither', () => {
