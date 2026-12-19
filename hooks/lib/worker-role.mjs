@@ -54,9 +54,11 @@ const SH_START = new Set(['if', 'then', 'else', 'elif', 'while', 'until', 'do', 
 const SH_NOT_START = new Set(['fi', 'done', 'esac', '}', 'in', 'for', 'select', 'case', 'function']);
 // R6: programs that start another program; every word after one of these must be literal, whatever the line mentions
 const LAUNCHERS = new Set(['nice', 'nohup', 'timeout', 'xargs', 'env', 'sudo', 'doas', 'su', 'ssh', 'wsl', 'bash', 'sh', 'zsh', 'pwsh', 'powershell', 'cmd', 'start-process', 'invoke-expression', 'iex', 'call', 'time', 'stdbuf', 'chronic', 'eval', 'exec', 'command', 'builtin', 'source', '.', '&']);
-// PowerShell: a word of quoted strings joined by commas ('a','b'), each made only of characters that no program it reaches (bash, cmd,
-// a native program) can expand, escape, glob or split on, and a backslash only inside a Windows drive path, so it spells only itself
-const SAFE_QUOTED = /^(?:'[^']*'|"[^"]*")(?:,(?:'[^']*'|"[^"]*"))*$/;
+// PowerShell: a word of quoted strings joined by commas ('a','b', or 'a', 'b' split at the space), each made only of characters that
+// no program it reaches (bash, cmd, a native program) can expand, glob or split into a new word, and a backslash only in a string
+// that starts with a Windows drive path. A Linux shell still drops a backslash (wsl without --exec), so workerCheck also reads the
+// line with its backslashes removed when it looks for a mention.
+const SAFE_QUOTED = /^,?(?:'[^']*'|"[^"]*")(?:,(?:'[^']*'|"[^"]*"))*,?$/;
 const SAFE_BODY = /^(?:[A-Za-z]:\\[\w \\/.:=@,+#-]*|[\w ./:=@,+#-]*)$/;
 const safeQuoted = (w) => SAFE_QUOTED.test(w) && w.match(/'[^']*'|"[^"]*"/g).every((q) => SAFE_BODY.test(q.slice(1, -1)));
 const argLiteral = (w, ps) => (ps && safeQuoted(w)) || (!/[$`*?\[\]{}!"']|@\(/.test(w) && (ps || !w.includes('\\') || /^[A-Za-z]:[\\/]/.test(w)));
@@ -310,15 +312,19 @@ function hint(text, shell) {
 }
 
 export function workerCheck(command, shell) {
-  const text = typeof command === 'string' ? command : '';
+  const raw = typeof command === 'string' ? command : '';
+  // PowerShell reads the typographic quotes (U+2018-U+201B, U+201C-U+201E) as ' and ", so the scanner must too
+  const text = shell === 'powershell' ? raw.replace(/[\u2018-\u201B]/g, "'").replace(/[\u201C-\u201E]/g, '"') : raw;
   const nonLiteral = { decision: 'deny', cls: 'non-literal', head: 'other', kind: 'other' };
   // PowerShell: --% stops parsing, and these run a string as code
   if (shell === 'powershell' && (/(?:^|\s)--%(?:\s|$)/.test(text) || /\$ExecutionContext|\[scriptblock\]|InvokeScript|Invoke-Command|Invoke-Expression|(?<![\w-])iex(?![\w-])/i.test(text))) return { ...nonLiteral, kind: hint(text, shell).kind };
   if (badCommandWord(text, shell)) return nonLiteral;
-  const ok = mentions(text) ? allowlisted(text, shell) : null;
+  // a Linux shell drops a backslash (g\it is git), so a mention that appears once the backslashes are gone counts too
+  const mentioned = mentions(text) > 0 || mentions(text.replace(/\\/g, '')) > 0;
+  const ok = mentioned ? allowlisted(text, shell) : null;
   if (ok) return { decision: 'allow', cls: ok.cls, head: head(ok.head), kind: 'other' };
   if (badCommandWord(text, shell, true)) return { ...nonLiteral, kind: hint(text, shell).kind }; // the deny text still names a commit or a push
-  if (!mentions(text)) return null;
+  if (!mentioned) return null;
   const h = hint(text, shell);
   return { decision: 'deny', cls: 'not-allowlisted', head: h.head, kind: h.kind };
 }

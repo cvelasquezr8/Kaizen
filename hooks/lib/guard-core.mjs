@@ -334,7 +334,9 @@ export async function runGuard({ name, rules, budgetMs = testBudgetMs() ?? DEFAU
       if (outcome === 'allow') { log(f, 'allow', bypass); continue; }
       if (outcome === 'repeat') {
         log(f, 'deny');
-        answer('deny', f, `This caller hit rule ${f.rule.name} ${REPEAT_CAP} or more times in this session: stop and ask the orchestrator.`, 'stop retrying and ask the orchestrator for the next step.');
+        // an ownerOverCap rule keeps its own recover text, which names the owner allow line that still works at the cap
+        const recover = f.rule.ownerOverCap && f.recover ? `stop retrying; ${f.recover}` : 'stop retrying and ask the orchestrator for the next step.';
+        answer('deny', f, `This caller hit rule ${f.rule.name} ${REPEAT_CAP} or more times in this session: stop and ask the orchestrator.`, recover);
         return;
       }
       if (outcome === 'ceiling') {

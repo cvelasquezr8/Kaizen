@@ -390,6 +390,7 @@ test('a literal-PID kill inside wsl names the owner allow line as the way out, a
   const struck = { denies: 3, hits: { 'danger-guard|main|process-kill': 3 } };
   const capped = await send('wsl -d Ubuntu --exec kill 18332', { tool: 'PowerShell', state: struck });
   assert.match(capped.decision.permissionDecisionReason, /3 or more times/, 'without the allow line the strike counter still stops it');
+  assert.match(capped.decision.permissionDecisionReason.split('Recover:')[1], /# kaizen-allow process-kill: "<owner words>"/, 'at the cap the recover text still names the owner allow line');
   const owner = await send(killHatch('"Sí, ambas"') + 'wsl -d Ubuntu --exec kill 18332', { tool: 'PowerShell', state: struck });
   assert.deepEqual([owner.status, owner.stdout, owner.log.map((l) => [l.rule, l.verdict])], [0, '', [['process-kill', 'allow']]]);
   const plain = await send(killHatch('kill my server') + 'wsl -d Ubuntu --exec kill 18332', { tool: 'PowerShell', state: struck });
@@ -398,6 +399,15 @@ test('a literal-PID kill inside wsl names the owner allow line as the way out, a
     assert.equal(problem(await send(c), 'deny', 'process-kill'), '', c);
     assert.equal(problem(await send(c, { agent: 'worker' }), 'deny', 'subagent-process-kill'), '', c);
     assert.equal(problem(await send(killHatch('"Sí, ambas"') + c, { agent: 'worker', state: { denies: 3, hits: { 'danger-guard|worker:a1|subagent-process-kill': 3 } } }), 'deny', 'subagent-process-kill'), '', `a subagent has no hatch: ${c}`);
+  }
+});
+
+test('an owner allow line for push or force-push stays braked after three strikes; only process-kill sets ownerOverCap', async () => {
+  for (const [rule, cmd] of [['push', 'git push origin main'], ['force-push', 'git push --force origin main']]) {
+    const r = await send(`# kaizen-allow ${rule}: "owner said yes"\n${cmd}`, { state: { denies: 3, hits: { [`danger-guard|main|${rule}`]: 3 } } });
+    assert.equal(r.decision?.permissionDecision, 'deny', rule);
+    assert.match(r.decision.permissionDecisionReason, /3 or more times/, rule);
+    assert.match(r.decision.permissionDecisionReason, /Recover: stop retrying and ask the orchestrator/, `${rule}: the generic cap text stays`);
   }
 });
 

@@ -155,7 +155,25 @@ const R8_DENY_PS = [
   "Start-Process -FilePath ('gi'+'t') -ArgumentList 'push'", "Start-Process -FilePath bash -ArgumentList '-c','g\\it push'", "Start-Process -FilePath cmd -ArgumentList '/c','g^it push'",
   "Start-Process -FilePath bash -ArgumentList '-c','gi\"\"t push'", 'Start-Process -FilePath bash -ArgumentList "-c","gi$x push"', "Start-Process -FilePath bash -ArgumentList '-c','gi''t push'",
   "Start-Process -FilePath cmd -ArgumentList '/c','gi%x%t'", "Start-Process -FilePath bash -ArgumentList '-c','{gi,}t push'", "Start-Process -FilePath bash -ArgumentList '-c','a; b'",
+  '"x"; gh pr create --fill', "'a'; gh api -X POST repos/o/r/issues",
 ];
+// audit round 1: a drive-path string that Start-Process or cmd splits and a Linux shell (wsl without --exec) unescapes, the same
+// escape unquoted, and a Unicode quote that PowerShell reads as a closing quote
+const R8_DENY_R1_PS = [
+  "Start-Process wsl -ArgumentList '--cd','C:\\Projects\\Kaizen g\\it push origin main'", "Start-Process wsl -ArgumentList '--cd','C:\\x g\\it commit -am x'",
+  "cmd /c 'C:\\Windows\\System32\\wsl.exe g\\it push'", "powershell -c 'C:\\Windows\\System32\\wsl.exe g\\it commit -am x'",
+  "Start-Process -FilePath cmd -ArgumentList '/c','C:\\Windows\\System32\\wsl.exe g\\it add .'", "cmd /c 'C:\\Windows\\System32\\wsl.exe -d Ubuntu g\\h pr create -f'",
+  'wsl g\\it push', 'cmd /c C:\\Windows\\System32\\wsl.exe g\\it push',
+  "\"x\u201D; & ('gi'+'t') push #\"", "'x\u2019; & (\"gi\"+\"t\") push #'", "$v = \"x\u201D; & ('gi'+'t') push #\"", "Write-Output \"x\u201D; & ('gi'+'t') push #\"",
+];
+const R8_PASS_R1_PS = [
+  "$p = Start-Process -FilePath node -ArgumentList 'node_modules/@nestjs/cli/bin/nest.js', 'start' -PassThru", "Start-Process node -ArgumentList 'a.js' , 'b'", "Start-Process node -ArgumentList 'a.js' ,'b'",
+  'Write-Output "it\u2019s done"',
+];
+test('workerCheck r8 audit round 1: comma-space argument lists pass; a split and unescaped drive-path string, the unquoted escape and Unicode quotes stay denied', () => {
+  for (const c of R8_PASS_R1_PS) assert.equal(workerCheck(c, 'powershell'), null, c);
+  for (const c of R8_DENY_R1_PS) assert.equal(workerCheck(c, 'powershell')?.decision, 'deny', c);
+});
 test('workerCheck r8: a PowerShell value statement and plain quoted launcher arguments with no mention get no decision; git in any segment and run-time names stay denied', () => {
   for (const c of R8_PASS_PS) assert.equal(workerCheck(c, 'powershell'), null, c);
   for (const c of R8_DENY_PS) assert.equal(workerCheck(c, 'powershell')?.decision, 'deny', c);
