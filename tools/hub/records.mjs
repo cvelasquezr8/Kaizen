@@ -383,12 +383,15 @@ const NEW_PROJECT = () => ({ allowedTools: [], mcpContextUris: [], mcpServers: {
 const TRUST_ROOTS_ENV = 'KAIZEN_HUB_TRUST_ROOTS';
 const CONFIG_LOCK_WAIT_MS = 3_000;
 const RENAME_TRIES = 5;
-const configKey = (p) => path.win32.resolve(p).replace(/\\/g, '/');
+// The pane's shell spells the drive letter of its folder in capitals and claude keys projects by exact spelling.
+const configKey = (p) => path.win32.resolve(p).replace(/\\/g, '/').replace(/^[a-z]:/, (d) => d.toUpperCase());
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 
+// Only "not there" means absent; any other error (permissions, a dead share) must not pass for an empty answer.
+const absent = (e) => { if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return null; throw e; };
 const realIo = {
-  kind: (p) => { try { const s = fs.statSync(p); return s.isDirectory() ? 'dir' : s.isFile() ? 'file' : null; } catch { return null; } },
-  read: (p) => { try { return fs.readFileSync(p, 'utf8'); } catch { return null; } },
+  kind: (p) => { try { const s = fs.statSync(p); return s.isDirectory() ? 'dir' : s.isFile() ? 'file' : null; } catch (e) { return absent(e); } },
+  read: (p) => { try { return fs.readFileSync(p, 'utf8'); } catch (e) { return absent(e); } },
 };
 
 /**
@@ -396,9 +399,11 @@ const realIo = {
  * folder of the git checkout it lies in, and the root claude keys that checkout by. A `.git` file names the git dir (`gitdir:
  * <path>`, resolved against the checkout, so a POSIX path written by WSL git lands on the same `\\wsl.localhost\<distro>` share);
  * its `commondir` file, when there is one, leads to the common git dir. The root is that common git dir, or the folder above it
- * when it is a `.git` folder. Spelling is kept: claude compares keys as written. `io` is `{ kind(p), read(p) }`, for tests.
+ * when it is a `.git` folder. Spelling is kept, except that a drive letter is capitalized: claude compares keys as written. `io` is
+ * `{ kind(p), read(p) }`, for tests; a read or stat error other than "not there" is thrown. A git dir that `allowed(p)` refuses is not
+ * read for its `commondir`: it stands as the root candidate itself.
  */
-export function trustKeys(cwd, io = realIo) {
+export function trustKeys(cwd, io = realIo, allowed = () => true) {
   const dir = path.win32.resolve(cwd);
   const keys = [configKey(dir)];
   for (let d = dir; ;) {
@@ -410,7 +415,7 @@ export function trustKeys(cwd, io = realIo) {
       const gitdir = /^gitdir:\s*(.+?)\s*$/m.exec(io.read(dotGit) ?? '')?.[1];
       if (gitdir) {
         const gitDir = path.win32.resolve(d, gitdir);
-        const commonDir = io.read(path.win32.join(gitDir, 'commondir'))?.trim();
+        const commonDir = allowed(gitDir) ? io.read(path.win32.join(gitDir, 'commondir'))?.trim() : null;
         const common = commonDir ? path.win32.resolve(gitDir, commonDir) : gitDir;
         keys.push(configKey(path.win32.basename(common).toLowerCase() === '.git' ? path.win32.dirname(common) : common));
       }
@@ -429,23 +434,37 @@ const envValue = (env, name) => {
 };
 
 // `deps.trustRoots`, else the `;`-separated KAIZEN_HUB_TRUST_ROOTS. A root must name a folder below a drive or share root, since
-// a bare drive root or share root would trust everything; anything else is dropped. Returned canonical (see canonPath).
+// a bare drive root or share root would trust everything; anything else is dropped. Returned as boundaryPath.
 function trustRoots(deps) {
   const given = deps.trustRoots ?? (envValue(deps.env ?? process.env, TRUST_ROOTS_ENV) ?? '').split(';');
-  return given.map((r) => canonPath(typeof r === 'string' ? r.trim() : ''))
+  return given.map((r) => boundaryPath(typeof r === 'string' ? r.trim() : ''))
     .filter((c) => c !== null && path.win32.parse(c).root.replace(/\\+$/, '') !== c);
 }
+// A folder as the string a trust root is compared by: like canonPath, but the WSL share is case-sensitive below its distro name
+// (a Linux file system), so only the drive, host and distro part is case-folded there. Other paths are case-folded whole.
+function boundaryPath(p) {
+  if (canonPath(p) === null) return null;
+  const s = path.win32.resolve(p.replace(/\//g, '\\').replace(/^\\\\wsl\$\\/i, '\\\\wsl.localhost\\')).replace(/\\+$/, '');
+  const share = /^\\\\wsl\.localhost\\[^\\]+/i.exec(s);
+  return share ? share[0].toLowerCase() + s.slice(share[0].length) : s.toLowerCase();
+}
 const underRoot = (p, roots) => {
-  const c = canonPath(p);
+  const c = boundaryPath(p);
   return c !== null && roots.some((r) => c === r || c.startsWith(`${r}\\`));
 };
 
-// The main profile is never written: its default folder, the launcher's own CLAUDE_CONFIG_DIR, and `<home>/.claude.json`.
+// The main profile is never written: its default folder, the launcher's own CLAUDE_CONFIG_DIR, and `<home>/.claude.json`, under
+// any alias: a `:` past the drive letter (an alternate data stream spelling) is refused, and so is a folder that resolves to the same
+// real folder as a main one (junction, 8.3 short name). Only folders that exist can resolve, so a missing one is not compared.
 function isMainProfile(configDir, deps) {
   const home = deps.homeDir ?? os.homedir();
   const own = envValue(deps.env ?? process.env, 'CLAUDE_CONFIG_DIR');
   const dir = canonPath(configDir);
-  return dir === null || [path.join(home, '.claude'), ...(own ? [own] : [])].map(canonPath).includes(dir)
+  if (dir === null || configDir.indexOf(':', 2) !== -1) return true;
+  const mains = [path.join(home, '.claude'), ...(own ? [own] : [])];
+  const real = (p) => { try { return canonPath(fs.realpathSync.native(p)); } catch { return null; } };
+  const realDir = real(configDir);
+  return mains.map(canonPath).includes(dir) || (realDir !== null && mains.some((m) => real(m) === realDir))
     || canonPath(path.join(configDir, '.claude.json')) === canonPath(path.join(home, '.claude.json'));
 }
 
@@ -453,23 +472,25 @@ function isMainProfile(configDir, deps) {
 // it, and never removes a lock it did not create. Returns what `fn` returns, or the reason it did not run.
 async function withConfigLock(file, deps, fn) {
   const lock = `${file}.lock`;
+  const f = deps.trustFs ?? fs;
   const now = deps.now ?? Date.now;
   const end = now() + (deps.configLockWaitMs ?? CONFIG_LOCK_WAIT_MS);
   for (;;) {
-    try { fs.mkdirSync(lock); break; } catch (e) {
+    try { f.mkdirSync(lock); break; } catch (e) {
       if (e.code !== 'EEXIST') throw e;
       if (now() >= end) return 'worker config is locked';
       await (deps.sleep ?? sleepReal)(deps.pollMs ?? BASE.pollMs);
     }
   }
-  try { return await fn(); } finally { try { fs.rmdirSync(lock); } catch { /* already gone */ } }
+  try { return await fn(); } finally { try { f.rmdirSync(lock); } catch { /* already gone */ } }
 }
 
 // Read, modify, write a temp file, rename it over the config, read it back. Every other key and field stays as it was; the text
 // before the change is kept in `<file>.kaizen.bak`. Returns null when the flags are on disk, else the reason.
 async function writeTrust(file, keys, deps) {
+  const f = deps.trustFs ?? fs;
   let text;
-  try { text = fs.readFileSync(file, 'utf8'); } catch (e) { return e.code === 'ENOENT' ? 'worker config file missing' : `worker config file unreadable (${e.code})`; }
+  try { text = f.readFileSync(file, 'utf8'); } catch (e) { return e.code === 'ENOENT' ? 'worker config file missing' : `worker config file unreadable (${e.code})`; }
   let doc = null;
   try { doc = JSON.parse(text); } catch { /* reported below */ }
   if (!isObject(doc) || (doc.projects !== undefined && !isObject(doc.projects))) return 'worker config file is not a JSON object with a projects object';
@@ -483,22 +504,24 @@ async function writeTrust(file, keys, deps) {
   }
   if (!changed) return null;
   doc.projects = projects;
-  fs.writeFileSync(`${file}.kaizen.bak`, text);
+  f.writeFileSync(`${file}.kaizen.bak`, text);
   const tmp = `${file}.kaizen-${crypto.randomUUID()}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(doc, null, 2));
+  f.writeFileSync(tmp, JSON.stringify(doc, null, 2));
   try {
     // Windows refuses the rename while another process has the file open for a moment.
     for (let i = 1; ; i += 1) {
-      try { fs.renameSync(tmp, file); break; } catch (e) {
+      try { f.renameSync(tmp, file); break; } catch (e) {
         if (i >= RENAME_TRIES || !['EPERM', 'EBUSY', 'EACCES'].includes(e.code)) throw e;
         await (deps.sleep ?? sleepReal)(50);
       }
     }
   } finally {
-    fs.rmSync(tmp, { force: true });
+    f.rmSync(tmp, { force: true });
   }
-  let back = null;
-  try { back = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { /* reported below */ }
+  let backText;
+  try { backText = f.readFileSync(file, 'utf8'); } catch (e) { return `worker config unreadable after the write (${e.code})`; }
+  let back;
+  try { back = JSON.parse(backText); } catch { return 'worker config is not JSON after the write'; }
   const kept = keys.every((key) => TRUST_FLAGS.every((flag) => back?.projects?.[key]?.[flag] === true));
   return kept ? null : 'worker config changed during the write';
 }
@@ -508,9 +531,11 @@ async function writeTrust(file, keys, deps) {
  * `hasClaudeMdExternalIncludesWarningShown`) in `<configDir>/.claude.json` for every key of `trustKeys(cwd)` that lies under a trust
  * root, so the pane's claude asks nothing before it starts. Returns `{ keys, warning }`: the keys now accepted and null, or no keys
  * and why nothing was written (`no trust roots ...`, `<cwd> is outside the trust roots`, `the config dir is the main profile`,
- * `worker config is locked`, `worker config file ...`, `pre-accept failed: ...`). It never throws.
+ * `worker config is locked`, `worker config file ...`, `worker config ... after the write`, `pre-accept failed: ...`). Keys of the
+ * checkout that lie outside the roots are not written but reported: `keys` holds the written ones and `warning` is `checkout keys
+ * outside the trust roots: <keys>`. It never throws.
  * `deps`: `trustRoots` (else KAIZEN_HUB_TRUST_ROOTS of `env`, default `process.env`), `homeDir`, `now`, `sleep`, `pollMs`,
- * `configLockWaitMs` (default 3 s).
+ * `configLockWaitMs` (default 3 s); for tests, `trustIo` (a file system for trustKeys) and `trustFs` (the fs of the config write).
  */
 export async function preAcceptTrust({ cwd, configDir, deps = {} }) {
   try {
@@ -518,10 +543,13 @@ export async function preAcceptTrust({ cwd, configDir, deps = {} }) {
     if (roots.length === 0) return { keys: [], warning: `no trust roots (set ${TRUST_ROOTS_ENV})` };
     if (!underRoot(cwd, roots)) return { keys: [], warning: `${cwd} is outside the trust roots` };
     if (isMainProfile(configDir, deps)) return { keys: [], warning: 'the config dir is the main profile' };
-    const keys = trustKeys(cwd).filter((k) => underRoot(k, roots));
+    const wanted = trustKeys(cwd, deps.trustIo, (p) => underRoot(p, roots));
+    const keys = wanted.filter((k) => underRoot(k, roots));
+    const dropped = wanted.filter((k) => !keys.includes(k));
     const file = path.join(configDir, '.claude.json');
     const problem = await withConfigLock(file, deps, () => writeTrust(file, keys, deps));
-    return problem ? { keys: [], warning: problem } : { keys, warning: null };
+    if (problem) return { keys: [], warning: problem };
+    return { keys, warning: dropped.length > 0 ? `checkout keys outside the trust roots: ${dropped.join(', ')}` : null };
   } catch (e) {
     return { keys: [], warning: `pre-accept failed: ${e.message}` };
   }

@@ -538,4 +538,12 @@ test('17 open pre-accepts the first-run dialogs in the worker profile; when it c
   assert.equal(warned.code, 0, 'the pane still opens');
   assert.match(warned.lines[0], /^OPENED T2 /);
   assert.deepEqual(warned.lines.slice(1), ['WARN trust not pre-accepted: no trust roots (set KAIZEN_HUB_TRUST_ROOTS)']);
+
+  // A checkout whose top folder lies above the trust root is not written, and the line says which key was left out.
+  const above = world();
+  fs.mkdirSync(path.join(above.base, 'work', '.git'), { recursive: true });
+  above.deps.trustRoots = [above.cwd('T3')];
+  const partial = await go(above, openArgs(above, 'T3'));
+  assert.equal(partial.code, 0, 'the pane still opens');
+  assert.deepEqual(partial.lines.slice(1), [`WARN trust not pre-accepted: checkout keys outside the trust roots: ${path.win32.resolve(above.base, 'work').replace(/\\/g, '/')}`]);
 });

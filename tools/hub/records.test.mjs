@@ -871,7 +871,7 @@ test('37 pre-accept writes only keys under a trust root: a git root above the ro
   const bed = trustBed({ projects: {} });
   const { deps } = trustDeps({ trustRoots: [bed.cwd], homeDir: bed.home });
   const inside = await preAcceptTrust({ cwd: bed.cwd, configDir: bed.cfgDir, deps });
-  assert.equal(inside.warning, null);
+  assert.match(inside.warning, /^checkout keys outside the trust roots: .*repo/, 'a key left out is reported, not dropped silently');
   assert.deepEqual(inside.keys, [configKey(bed.cwd)]);
   assert.deepEqual(Object.keys(JSON.parse(bed.text()).projects), [configKey(bed.cwd)], 'the checkout root above the trust root is not written');
 
@@ -898,6 +898,12 @@ test('38 pre-accept without a usable trust root, or aimed at the main profile, c
   fs.writeFileSync(path.join(bed.home, '.claude.json'), '{}');
   for (const [extra, dir] of [[{}, mainDir], [{}, bed.home], [{ env: { claude_config_dir: bed.cfgDir } }, bed.cfgDir]]) {
     assert.match(await refused({ trustRoots: [bed.base], ...extra }, dir), /main profile/, dir);
+  }
+  // An alias of the main folder is the main profile too: a junction to it, or an alternate data stream spelling of it.
+  const alias = path.join(bed.base, 'alias');
+  fs.symlinkSync(mainDir, alias, 'junction');
+  for (const dir of [alias, `${mainDir}::$INDEX_ALLOCATION`]) {
+    assert.match(await refused({ trustRoots: [bed.base] }, dir), /main profile/, dir);
   }
   assert.equal(fs.readFileSync(path.join(mainDir, '.claude.json'), 'utf8'), '{}');
   assert.equal(fs.readFileSync(path.join(bed.home, '.claude.json'), 'utf8'), '{}');
@@ -956,4 +962,69 @@ test('40 an open pre-accepts before it spawns the pane; a pre-accept that cannot
   assert.equal(outside.status, 'opened');
   assert.equal(outside.warnings.length, 1);
   assert.match(outside.warnings[0], /^trust not pre-accepted: .* is outside the trust roots$/);
+});
+
+test('41 a key spells the drive letter in capitals, as the pane shell does; the rest of the spelling is kept', () => {
+  const io = fakeIo({ [`${D}/w/.git`]: DIR });
+  assert.deepEqual(trustKeys(`${D.toLowerCase()}\\w\\x`, io), [`${D}/w/x`, `${D}/w`]);
+  assert.deepEqual(trustKeys(`${D}\\W\\X`, io), [`${D}/W/X`, `${D}/W`]);
+});
+
+test('42 the trust root check is case-sensitive below a WSL distro and case-insensitive for drive paths', async () => {
+  const bed = trustBed({ projects: {} });
+  const run = async (trustRoots, cwd) => {
+    const { deps } = trustDeps({ trustRoots, homeDir: bed.home, trustIo: fakeIo({}) });
+    return (await preAcceptTrust({ cwd, configDir: bed.cfgDir, deps })).warning;
+  };
+  assert.equal(await run([WS], `${WS}/x`), null);
+  assert.match(await run([WS], '//wsl.localhost/Ubuntu/home/u/WS/x'), /is outside the trust roots$/, 'the WSL share tells ws from WS');
+  assert.equal(await run([WS], '\\\\WSL.LOCALHOST\\ubuntu\\home\\u\\ws\\x'), null, 'the host and the distro are not case-sensitive');
+  assert.equal(await run([WS], '//wsl$/Ubuntu/home/u/ws/x'), null, 'the old share name is the same share');
+  assert.equal(await run([bed.ws], bed.cwd.toUpperCase()), null, 'a drive path in another case is the same folder');
+  assert.equal(await run([bed.ws.toUpperCase()], bed.cwd), null);
+  assert.equal(await run(['//Remote-Host.invalid/Share/ws'], '//remote-host.invalid/share/WS/x'), null, 'other UNC paths stay case-insensitive');
+});
+
+test('43 a file system error other than "not there" is an error, not an absent file', async () => {
+  const denied = Object.assign(new Error('permission denied'), { code: 'EACCES' });
+  const files = fakeIo({ [`${WS}/x/.git`]: 'gitdir: ../g' });
+  const io = { kind: files.kind, read: (p) => { if (/commondir$/i.test(p)) throw denied; return files.read(p); } };
+  assert.throws(() => trustKeys(`${WS}/x`, io), /permission denied/);
+
+  const bed = trustBed({ projects: {} });
+  const text = bed.text();
+  const { deps } = trustDeps({ trustRoots: [WS], homeDir: bed.home, trustIo: io });
+  const answer = await preAcceptTrust({ cwd: `${WS}/x`, configDir: bed.cfgDir, deps });
+  assert.deepEqual(answer.keys, []);
+  assert.match(answer.warning, /^pre-accept failed: /);
+  assert.equal(bed.text(), text);
+  // A folder that is not there, or a path below a file, is only absent.
+  assert.deepEqual(trustKeys(path.join(bed.cwd, 'nope', 'deeper')).slice(0, 2), [configKey(path.join(bed.cwd, 'nope', 'deeper')), configKey(bed.repo)]);
+  assert.equal(trustKeys(path.join(bed.file, 'sub'))[0], configKey(path.join(bed.file, 'sub')));
+});
+
+test('44 the read-back after the write says why the config could not be confirmed', async () => {
+  const run = async (second) => {
+    const bed = trustBed({ projects: {} });
+    let reads = 0;
+    const trustFs = { ...fs, readFileSync: (p, ...rest) => (path.resolve(String(p)) === path.resolve(bed.file) && ++reads === 2 ? second() : fs.readFileSync(p, ...rest)) };
+    const { deps } = trustDeps({ trustRoots: [bed.base], homeDir: bed.home, trustFs });
+    return (await preAcceptTrust({ cwd: bed.cwd, configDir: bed.cfgDir, deps })).warning;
+  };
+  assert.equal(await run(() => { throw Object.assign(new Error('denied'), { code: 'EACCES' }); }), 'worker config unreadable after the write (EACCES)');
+  assert.equal(await run(() => '{'), 'worker config is not JSON after the write');
+  assert.equal(await run(() => '{"projects":{}}'), 'worker config changed during the write');
+});
+
+test('45 a git dir outside the trust roots is reported as a dropped key and its commondir is never read', async () => {
+  const bed = trustBed({ projects: {} });
+  const files = fakeIo({ [`${WS}/x/.git`]: 'gitdir: //remote-host.invalid/share/x' });
+  const seen = [];
+  const io = { kind: (p) => { seen.push(p); return files.kind(p); }, read: (p) => { seen.push(p); return files.read(p); } };
+  const { deps } = trustDeps({ trustRoots: [WS], homeDir: bed.home, trustIo: io });
+  const answer = await preAcceptTrust({ cwd: `${WS}/x`, configDir: bed.cfgDir, deps });
+  assert.deepEqual(answer.keys, [`${WS}/x`]);
+  assert.equal(answer.warning, 'checkout keys outside the trust roots: //remote-host.invalid/share/x');
+  assert.deepEqual(seen.filter((p) => /remote-host/i.test(p)), [], 'nothing under the remote share was read');
+  assert.deepEqual(trustKeys(`${WS}/x`, io, (p) => !/remote-host/i.test(p)), [`${WS}/x`, '//remote-host.invalid/share/x']);
 });
