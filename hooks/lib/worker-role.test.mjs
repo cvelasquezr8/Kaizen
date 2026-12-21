@@ -182,3 +182,27 @@ test('workerCheck r8: a PowerShell value statement and plain quoted launcher arg
   // sh runs a quoted command word, so the value rule is PowerShell only
   for (const c of ['"git" push', "'g''it' push", "nohup 'server.js'"]) assert.equal(workerCheck(c, 'sh')?.decision, 'deny', c);
 });
+// r9: Git Bash needs MSYS_NO_PATHCONV=1 before wsl so it does not rewrite /home/... into a Windows path
+const R9_ALLOW = [
+  ['MSYS_NO_PATHCONV=1 wsl -d Ubuntu --exec git -C /home/x/workspace/items ls-files --eol STATUS.md', 'ls-files'],
+  ['MSYS_NO_PATHCONV=1 wsl -d Ubuntu --exec git -C /home/x/workspace/items status --short', 'status'],
+  ['MSYS_NO_PATHCONV=1 git status --short', 'status'],
+  ['MSYS_NO_PATHCONV=1  wsl -d Ubuntu -e git -C /home/x log --oneline | head -5', 'log'],
+  ['MSYS_NO_PATHCONV=1 wsl -d Ubuntu --exec gh pr view 12', 'pr'],
+];
+const R9_DENY = [
+  'GIT_EXTERNAL_DIFF=x git diff', 'GIT_PAGER=x git log', 'WSLENV=GIT_EXTERNAL_DIFF/u GIT_EXTERNAL_DIFF=x wsl -d Ubuntu --exec git diff',
+  'MSYS_NO_PATHCONV=1 GIT_PAGER=x git log', 'GIT_PAGER=x MSYS_NO_PATHCONV=1 git log', 'MSYS_NO_PATHCONV=1 MSYS_NO_PATHCONV=1 git status',
+  'MSYS_NO_PATHCONV=$X git status', 'MSYS_NO_PATHCONV="1" git status', 'MSYS_NO_PATHCONV=1; git status', 'MSYS_NO_PATHCONV=1 env git status',
+  'MSYS_NO_PATHCONV=1 wsl -d Ubuntu git status', 'MSYS_NO_PATHCONV=1 wsl -d Ubuntu --exec git -C /home/x diff --ext-diff',
+];
+test('workerCheck r9: a leading MSYS_NO_PATHCONV assignment before a read-only git or gh line is allowed; any other assignment, a write or PowerShell stays denied', () => {
+  for (const [c, head] of R9_ALLOW) assert.deepEqual(verdict(c), ['allow', head === 'pr' ? 'gh-read' : 'read-only', head, 'other'], c);
+  for (const c of R9_DENY) assert.equal(workerCheck(c, 'sh')?.decision, 'deny', c);
+  assert.deepEqual(verdict('MSYS_NO_PATHCONV=1 wsl -d Ubuntu --exec git -C /home/x commit -m y'), ['deny', 'not-allowlisted', 'commit', 'commit']);
+  assert.deepEqual(verdict('MSYS_NO_PATHCONV=1 wsl -d Ubuntu --exec git -C /home/x push'), ['deny', 'not-allowlisted', 'push', 'publish']);
+  assert.deepEqual(verdict('MSYS_NO_PATHCONV=1 git merge x'), ['deny', 'not-allowlisted', 'merge', 'commit']);
+  assert.equal(verdict('MSYS_NO_PATHCONV=1 wsl -d Ubuntu --exec gh pr create -f')?.[3], 'publish');
+  // PowerShell has no assignment prefix: it runs MSYS_NO_PATHCONV=1 as a command
+  assert.equal(workerCheck('MSYS_NO_PATHCONV=1 git status', 'powershell')?.decision, 'deny');
+});

@@ -914,6 +914,14 @@ test('[worker-role] PowerShell lines with no git or gh (a value statement, an as
   for (const cmd of PS_NO_GIT) assert.deepEqual(workerRows(await send(cmd, { env: W, tool: 'PowerShell' })), [], cmd);
   for (const cmd of ['"x"; git commit -m y', "$env:NODE_ENV='x'; node a.js; git commit -m y"]) workerDenied(await send(cmd, { env: W, tool: 'PowerShell' }), cmd, REASON_COMMIT);
 });
+test('[worker-role] a Git Bash line with MSYS_NO_PATHCONV=1 before a read-only wsl git command is allowed; the same prefix before a commit is denied', async () => {
+  for (const cmd of ['MSYS_NO_PATHCONV=1 wsl -d Ubuntu --exec git -C /home/x/items ls-files --eol STATUS.md', 'MSYS_NO_PATHCONV=1 wsl -d Ubuntu --exec git -C /home/x/items status --short']) {
+    const r = await send(cmd, { env: W });
+    assert.notEqual(r.decision?.permissionDecision, 'deny', cmd);
+    assert.deepEqual(workerRows(r).map((l) => [l.verdict, l.class]), [['info', 'read-only']], cmd);
+  }
+  for (const cmd of ['MSYS_NO_PATHCONV=1 git commit -m y', 'GIT_EXTERNAL_DIFF=x git diff']) workerDenied(await send(cmd, { env: W }), cmd, cmd.includes('commit') ? REASON_COMMIT : undefined);
+});
 test('[worker-role] every decision is logged with the pane, the trigger, a class and the subcommand word, and the log holds no command text or path', async () => {
   const allowed = await send('git -C "/secret/my repo" log --grep needle', { env: { ...W, KAIZEN_PANE: 'run7-2' } });
   const denied = await send('git -C "/secret/my repo" merge needle', { env: { KAIZEN_ROLE: 'worker', KAIZEN_PANE: 'run7-2' } });

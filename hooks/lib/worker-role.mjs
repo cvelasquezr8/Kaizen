@@ -14,7 +14,8 @@
 //       a PowerShell statement that starts with a quoted string outside a group is a value, not a command word;
 //   R3  any mention of git or gh in the raw line (git, git.exe, gh, gh.exe, git-<name>) is denied unless the WHOLE line is on the
 //       allowlist; there is no counting and no judging of pieces;
-//   R4  the allowlist is one read-only git or gh command, optionally behind a PowerShell `$name = ` or `wsl -d <distro> [--exec]` prefix
+//   R4  the allowlist is one read-only git or gh command, optionally behind a PowerShell `$name = `, an sh `MSYS_NO_PATHCONV=<word> ` or
+//       `wsl -d <distro> [--exec]` prefix
 //       and optionally followed by one inert pipe, with only plain or safely quoted arguments;
 //   R5  a line with no mention and literal command words gets nothing from this rule.
 // The allow answer is an info row only: both guards run their own rules after it.
@@ -267,12 +268,15 @@ function ghAllowed(t) {
   return GH_READ[group]?.includes(action) ? { cls: 'gh-read', head: group } : null;
 }
 
-// The whole trimmed line is exactly: [PowerShell $name = ] [wsl -d <distro> [--exec]] <one read-only git or gh command> [| <inert program>]
+// The whole trimmed line is exactly: [PowerShell $name = | sh MSYS_NO_PATHCONV=<word> ] [wsl -d <distro> [--exec]] <one read-only git or gh command>
+// [| <inert program>]. Git Bash needs MSYS_NO_PATHCONV=1 so it does not rewrite a /home/... argument into a Windows path. No other
+// name is accepted: GIT_EXTERNAL_DIFF, GIT_PAGER, GIT_CONFIG_*, WSLENV and friends can make a read command run a program.
 function allowlisted(text, shell) {
   const ps = shell === 'powershell';
   let rest = text.trim();
   if (/[\n\r]/.test(rest)) return null;
   if (shell === 'powershell') rest = rest.replace(/^\$[A-Za-z_][A-Za-z0-9_]*[ \t]*=[ \t]*/, '');
+  else rest = rest.replace(/^MSYS_NO_PATHCONV=[A-Za-z0-9]+[ \t]+/, '');
   const wsl = /^wsl[ \t]+-d[ \t]+[A-Za-z0-9._-]+[ \t]+(?:--exec|-e)[ \t]+/.exec(rest);
   if (wsl) rest = rest.slice(wsl[0].length);
   const parts = rest.split('|');
