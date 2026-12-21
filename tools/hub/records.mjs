@@ -464,7 +464,7 @@ function isMainProfile(configDir, deps) {
   const mains = [path.join(home, '.claude'), ...(own ? [own] : [])];
   const real = (p) => { try { return canonPath(fs.realpathSync.native(p)); } catch { return null; } };
   const realDir = real(configDir);
-  return mains.map(canonPath).includes(dir) || (realDir !== null && mains.some((m) => real(m) === realDir))
+  return mains.map(canonPath).includes(dir) || (realDir !== null && [...mains, home].some((m) => real(m) === realDir))
     || canonPath(path.join(configDir, '.claude.json')) === canonPath(path.join(home, '.claude.json'));
 }
 

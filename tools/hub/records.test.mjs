@@ -902,7 +902,9 @@ test('38 pre-accept without a usable trust root, or aimed at the main profile, c
   // An alias of the main folder is the main profile too: a junction to it, or an alternate data stream spelling of it.
   const alias = path.join(bed.base, 'alias');
   fs.symlinkSync(mainDir, alias, 'junction');
-  for (const dir of [alias, `${mainDir}::$INDEX_ALLOCATION`]) {
+  const homeAlias = path.join(bed.base, 'homealias');
+  fs.symlinkSync(bed.home, homeAlias, 'junction');
+  for (const dir of [alias, `${mainDir}::$INDEX_ALLOCATION`, homeAlias]) {
     assert.match(await refused({ trustRoots: [bed.base] }, dir), /main profile/, dir);
   }
   assert.equal(fs.readFileSync(path.join(mainDir, '.claude.json'), 'utf8'), '{}');
