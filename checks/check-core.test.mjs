@@ -1,0 +1,124 @@
+// Rule 4 of checks/check-core.mjs (the "When X, read Y" pointer table holds exactly the canonical rows).
+// The script runs on scratch copies of CORE.md; the repo is never written.
+import { test, after } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..').replace(/\\/g, '/');
+const scratch = [];
+after(() => scratch.forEach((d) => fs.rmSync(d, { recursive: true, force: true })));
+
+// Index of the first data row of the pointer table (after the header and separator lines) and the row count.
+function tableRows(lines) {
+  const heading = lines.findIndex((l) => l === '## When X, read Y');
+  assert.ok(heading >= 0, 'CORE.md has the pointer table heading');
+  const first = lines.findIndex((l, i) => i > heading && l.startsWith('|')) + 2;
+  let end = first;
+  while (end < lines.length && lines[end].startsWith('|')) end++;
+  return { first, end };
+}
+
+// A scratch root holding a copy of CORE.md changed by `mutate(lines, firstDataRow, endRow)`; the catalog and the script are copied too.
+function rootWith(mutate) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-core-')).replace(/\\/g, '/');
+  scratch.push(root);
+  fs.cpSync(`${REPO}/catalog`, `${root}/catalog`, { recursive: true });
+  // The script runs from its own copy so no machine-local file next to the repo script can change the result.
+  fs.mkdirSync(`${root}/checks`);
+  fs.copyFileSync(`${REPO}/checks/check-core.mjs`, `${root}/checks/check-core.mjs`);
+  const lines = fs.readFileSync(`${REPO}/CORE.md`, 'utf8').split('\r\n');
+  const { first, end } = tableRows(lines);
+  const out = mutate ? mutate(lines, first, end) || lines : lines;
+  fs.writeFileSync(`${root}/CORE.md`, out.join('\r\n'));
+  return root;
+}
+function check(root) {
+  const r = spawnSync(process.execPath, [`${root}/checks/check-core.mjs`, root], { encoding: 'utf8', env: { ...process.env, KAIZEN_ALLOW_NO_PRIVATE_TERMS: '1' } });
+  const out = r.stdout;
+  return {
+    code: r.status,
+    out,
+    rule4: out.split(/\r?\n/).find((l) => /^(PASS|FAIL) 4 pointer table/.test(l)) || '',
+    failed: out.split(/\r?\n/).filter((l) => l.startsWith('FAIL')),
+  };
+}
+// The mutation must trip rule 4 and no other rule, so the failure is attributable to the table.
+function assertOnlyRule4Fails(r, expected) {
+  assert.equal(r.code, 1, r.out);
+  assert.equal(r.failed.length, 1, r.out);
+  assert.match(r.rule4, /^FAIL 4 pointer table/);
+  assert.match(r.rule4, expected);
+}
+
+test('a copy of the real CORE.md passes rule 4 with 15 rows and no mismatching row', () => {
+  const r = check(rootWith());
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.rule4, /^PASS 4 pointer table: 15 rows, mismatching rows \[\] against/);
+});
+
+test('the scratch run uses its own script copy, with no private terms file next to it', () => {
+  const root = rootWith();
+  assert.ok(fs.existsSync(`${root}/checks/check-core.mjs`));
+  assert.ok(!fs.existsSync(`${root}/checks/private-terms.local.txt`));
+  const r = check(root);
+  assert.match(r.out, /^NOTE no private-terms\.local\.txt/m);
+});
+
+test('a copy with one row removed fails rule 4', () => {
+  const r = check(rootWith((lines, first) => { lines.splice(first + 4, 1); }));
+  assertOnlyRule4Fails(r, /14 rows/);
+});
+
+test('a copy with the last row removed fails rule 4', () => {
+  const r = check(rootWith((lines, first, end) => { lines.splice(end - 1, 1); }));
+  assertOnlyRule4Fails(r, /14 rows/);
+});
+
+test('a copy with one row added fails rule 4', () => {
+  const r = check(rootWith((lines, first, end) => { lines.splice(end, 0, '| An extra situation | `method/extra.md` |'); }));
+  assertOnlyRule4Fails(r, /16 rows/);
+});
+
+test('a copy with a row duplicated fails rule 4', () => {
+  const r = check(rootWith((lines, first) => { lines.splice(first, 0, lines[first]); }));
+  assertOnlyRule4Fails(r, /16 rows/);
+});
+
+test('a copy with the When text of one row changed fails rule 4 and names the row', () => {
+  const r = check(rootWith((lines, first) => { lines[first + 2] = lines[first + 2].replace('Writing a task table', 'Drafting a task table'); }));
+  assertOnlyRule4Fails(r, /15 rows, mismatching rows \[3\]/);
+});
+
+test('a copy with a When cell cut to a prefix fails rule 4 and names the row', () => {
+  const r = check(rootWith((lines, first) => { lines[first + 4] = lines[first + 4].replace('| Closing a task, auditors, hidden judge, scoring |', '| Closing a task |'); }));
+  assertOnlyRule4Fails(r, /15 rows, mismatching rows \[5\]/);
+});
+
+test('a copy with a case-only change in a When cell fails rule 4 and names the row', () => {
+  const r = check(rootWith((lines, first) => { lines[first + 4] = lines[first + 4].replace('Closing a task', 'closing a task'); }));
+  assertOnlyRule4Fails(r, /15 rows, mismatching rows \[5\]/);
+});
+
+test('a copy with the backticks removed around a Read target fails rule 4 and names the row', () => {
+  const r = check(rootWith((lines, first) => { lines[first + 9] = lines[first + 9].replace('`method/docs.md`', 'method/docs.md'); }));
+  assertOnlyRule4Fails(r, /15 rows, mismatching rows \[10\]/);
+});
+
+test('a copy with the Read target of one row changed fails rule 4 and names the row', () => {
+  const r = check(rootWith((lines, first) => { lines[first + 7] = lines[first + 7].replace('`method/safety.md`', '`method/other.md`'); }));
+  assertOnlyRule4Fails(r, /15 rows, mismatching rows \[8\]/);
+});
+
+test('a copy with two rows swapped fails rule 4 and names both rows', () => {
+  const r = check(rootWith((lines, first) => { [lines[first + 1], lines[first + 9]] = [lines[first + 9], lines[first + 1]]; }));
+  assertOnlyRule4Fails(r, /15 rows, mismatching rows \[2,10\]/);
+});
+
+test('a copy with a changed table header fails rule 4', () => {
+  const r = check(rootWith((lines, first) => { lines[first - 2] = '| Situation | Read |'; }));
+  assertOnlyRule4Fails(r, /15 rows, mismatching rows \[\]/);
+});
