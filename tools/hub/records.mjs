@@ -211,8 +211,8 @@ export async function normalizeRecords(hub, deps) {
 }
 
 const sleepReal = (ms) => new Promise((r) => setTimeout(r, ms));
-// The lock wait must outlast the longest hold: the accounts check (two claude runs of at most 10 s each) plus the two 15 s startup
-// phases plus the process queries.
+// The lock wait must outlast the longest hold: the accounts check (two claude runs of at most 10 s each), the 3 s wait for the
+// worker config lock, the two 15 s startup phases and the process queries.
 const BASE = { names: { shell: 'powershell.exe', claude: 'claude.exe' }, pollMs: 250, readyTimeoutMs: 15_000, claudeTimeoutMs: 15_000, lockTimeoutMs: 60_000, startsAfter: defaultStartsAfter };
 
 function psRows(command, timeoutMs = 20_000) {
@@ -374,6 +374,159 @@ async function waitFor(deps, ms, probe) {
   }
 }
 
+// Trust pre-accept. A new claude session stops on its trust dialog and on its external CLAUDE.md imports dialog until the project
+// entry of its config (`projects[<key>]` in `<config dir>/.claude.json`) holds these flags, and no command-line flag skips them.
+// So the launcher sets them in the worker profile before a pane starts, for folders under the owner's trust roots only.
+const TRUST_FLAGS = ['hasTrustDialogAccepted', 'hasClaudeMdExternalIncludesApproved', 'hasClaudeMdExternalIncludesWarningShown'];
+// The fields claude gives a project entry it creates itself.
+const NEW_PROJECT = () => ({ allowedTools: [], mcpContextUris: [], mcpServers: {}, enabledMcpjsonServers: [], disabledMcpjsonServers: [] });
+const TRUST_ROOTS_ENV = 'KAIZEN_HUB_TRUST_ROOTS';
+const CONFIG_LOCK_WAIT_MS = 3_000;
+const RENAME_TRIES = 5;
+const configKey = (p) => path.win32.resolve(p).replace(/\\/g, '/');
+const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+
+const realIo = {
+  kind: (p) => { try { const s = fs.statSync(p); return s.isDirectory() ? 'dir' : s.isFile() ? 'file' : null; } catch { return null; } },
+  read: (p) => { try { return fs.readFileSync(p, 'utf8'); } catch { return null; } },
+};
+
+/**
+ * The config keys claude may read for a session started in `cwd`, in this order and without repeats: the folder itself, the top
+ * folder of the git checkout it lies in, and the root claude keys that checkout by. A `.git` file names the git dir (`gitdir:
+ * <path>`, resolved against the checkout, so a POSIX path written by WSL git lands on the same `\\wsl.localhost\<distro>` share);
+ * its `commondir` file, when there is one, leads to the common git dir. The root is that common git dir, or the folder above it
+ * when it is a `.git` folder. Spelling is kept: claude compares keys as written. `io` is `{ kind(p), read(p) }`, for tests.
+ */
+export function trustKeys(cwd, io = realIo) {
+  const dir = path.win32.resolve(cwd);
+  const keys = [configKey(dir)];
+  for (let d = dir; ;) {
+    const dotGit = path.win32.join(d, '.git');
+    const kind = io.kind(dotGit);
+    if (kind === 'dir') { keys.push(configKey(d)); break; }
+    if (kind === 'file') {
+      keys.push(configKey(d));
+      const gitdir = /^gitdir:\s*(.+?)\s*$/m.exec(io.read(dotGit) ?? '')?.[1];
+      if (gitdir) {
+        const gitDir = path.win32.resolve(d, gitdir);
+        const commonDir = io.read(path.win32.join(gitDir, 'commondir'))?.trim();
+        const common = commonDir ? path.win32.resolve(gitDir, commonDir) : gitDir;
+        keys.push(configKey(path.win32.basename(common).toLowerCase() === '.git' ? path.win32.dirname(common) : common));
+      }
+      break;
+    }
+    const parent = path.win32.dirname(d);
+    if (parent === d) break;
+    d = parent;
+  }
+  return [...new Set(keys)];
+}
+
+const envValue = (env, name) => {
+  const key = Object.keys(env).find((k) => k.toUpperCase() === name.toUpperCase() && typeof env[k] === 'string' && env[k] !== '');
+  return key === undefined ? undefined : env[key];
+};
+
+// `deps.trustRoots`, else the `;`-separated KAIZEN_HUB_TRUST_ROOTS. A root must name a folder below a drive or share root, since
+// a bare drive root or share root would trust everything; anything else is dropped. Returned canonical (see canonPath).
+function trustRoots(deps) {
+  const given = deps.trustRoots ?? (envValue(deps.env ?? process.env, TRUST_ROOTS_ENV) ?? '').split(';');
+  return given.map((r) => canonPath(typeof r === 'string' ? r.trim() : ''))
+    .filter((c) => c !== null && path.win32.parse(c).root.replace(/\\+$/, '') !== c);
+}
+const underRoot = (p, roots) => {
+  const c = canonPath(p);
+  return c !== null && roots.some((r) => c === r || c.startsWith(`${r}\\`));
+};
+
+// The main profile is never written: its default folder, the launcher's own CLAUDE_CONFIG_DIR, and `<home>/.claude.json`.
+function isMainProfile(configDir, deps) {
+  const home = deps.homeDir ?? os.homedir();
+  const own = envValue(deps.env ?? process.env, 'CLAUDE_CONFIG_DIR');
+  const dir = canonPath(configDir);
+  return dir === null || [path.join(home, '.claude'), ...(own ? [own] : [])].map(canonPath).includes(dir)
+    || canonPath(path.join(configDir, '.claude.json')) === canonPath(path.join(home, '.claude.json'));
+}
+
+// claude takes the directory `<file>.lock` while it saves its config. The launcher takes the same lock, waits a bounded time for
+// it, and never removes a lock it did not create. Returns what `fn` returns, or the reason it did not run.
+async function withConfigLock(file, deps, fn) {
+  const lock = `${file}.lock`;
+  const now = deps.now ?? Date.now;
+  const end = now() + (deps.configLockWaitMs ?? CONFIG_LOCK_WAIT_MS);
+  for (;;) {
+    try { fs.mkdirSync(lock); break; } catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+      if (now() >= end) return 'worker config is locked';
+      await (deps.sleep ?? sleepReal)(deps.pollMs ?? BASE.pollMs);
+    }
+  }
+  try { return await fn(); } finally { try { fs.rmdirSync(lock); } catch { /* already gone */ } }
+}
+
+// Read, modify, write a temp file, rename it over the config, read it back. Every other key and field stays as it was; the text
+// before the change is kept in `<file>.kaizen.bak`. Returns null when the flags are on disk, else the reason.
+async function writeTrust(file, keys, deps) {
+  let text;
+  try { text = fs.readFileSync(file, 'utf8'); } catch (e) { return e.code === 'ENOENT' ? 'worker config file missing' : `worker config file unreadable (${e.code})`; }
+  let doc = null;
+  try { doc = JSON.parse(text); } catch { /* reported below */ }
+  if (!isObject(doc) || (doc.projects !== undefined && !isObject(doc.projects))) return 'worker config file is not a JSON object with a projects object';
+  const projects = doc.projects ?? {};
+  let changed = false;
+  for (const key of keys) {
+    if (!Object.hasOwn(projects, key)) { projects[key] = NEW_PROJECT(); changed = true; }
+    const entry = projects[key];
+    if (!isObject(entry)) return 'worker config file has a project entry that is not an object';
+    for (const flag of TRUST_FLAGS) if (entry[flag] !== true) { entry[flag] = true; changed = true; }
+  }
+  if (!changed) return null;
+  doc.projects = projects;
+  fs.writeFileSync(`${file}.kaizen.bak`, text);
+  const tmp = `${file}.kaizen-${crypto.randomUUID()}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(doc, null, 2));
+  try {
+    // Windows refuses the rename while another process has the file open for a moment.
+    for (let i = 1; ; i += 1) {
+      try { fs.renameSync(tmp, file); break; } catch (e) {
+        if (i >= RENAME_TRIES || !['EPERM', 'EBUSY', 'EACCES'].includes(e.code)) throw e;
+        await (deps.sleep ?? sleepReal)(50);
+      }
+    }
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
+  let back = null;
+  try { back = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { /* reported below */ }
+  const kept = keys.every((key) => TRUST_FLAGS.every((flag) => back?.projects?.[key]?.[flag] === true));
+  return kept ? null : 'worker config changed during the write';
+}
+
+/**
+ * Sets the three first-run flags (`hasTrustDialogAccepted`, `hasClaudeMdExternalIncludesApproved`,
+ * `hasClaudeMdExternalIncludesWarningShown`) in `<configDir>/.claude.json` for every key of `trustKeys(cwd)` that lies under a trust
+ * root, so the pane's claude asks nothing before it starts. Returns `{ keys, warning }`: the keys now accepted and null, or no keys
+ * and why nothing was written (`no trust roots ...`, `<cwd> is outside the trust roots`, `the config dir is the main profile`,
+ * `worker config is locked`, `worker config file ...`, `pre-accept failed: ...`). It never throws.
+ * `deps`: `trustRoots` (else KAIZEN_HUB_TRUST_ROOTS of `env`, default `process.env`), `homeDir`, `now`, `sleep`, `pollMs`,
+ * `configLockWaitMs` (default 3 s).
+ */
+export async function preAcceptTrust({ cwd, configDir, deps = {} }) {
+  try {
+    const roots = trustRoots(deps);
+    if (roots.length === 0) return { keys: [], warning: `no trust roots (set ${TRUST_ROOTS_ENV})` };
+    if (!underRoot(cwd, roots)) return { keys: [], warning: `${cwd} is outside the trust roots` };
+    if (isMainProfile(configDir, deps)) return { keys: [], warning: 'the config dir is the main profile' };
+    const keys = trustKeys(cwd).filter((k) => underRoot(k, roots));
+    const file = path.join(configDir, '.claude.json');
+    const problem = await withConfigLock(file, deps, () => writeTrust(file, keys, deps));
+    return problem ? { keys: [], warning: problem } : { keys, warning: null };
+  } catch (e) {
+    return { keys: [], warning: `pre-accept failed: ${e.message}` };
+  }
+}
+
 const queued = (reason) => ({ status: 'queued', reason });
 const error = (reason) => ({ status: 'error', reason });
 
@@ -401,6 +554,10 @@ async function admit(hub, { item, task, cwd, briefFile, configDir, window, claud
   const place = placement(live.map((e) => ({ col: e.record.col, row: e.record.row })));
   if (!place.steps) return queued(`cap ${CAP} reached`);
 
+  // A pane whose first-run dialogs could not be pre-accepted still opens: it only stops on them, as it would without this step.
+  const trust = await preAcceptTrust({ cwd, configDir, deps });
+  const warnings = trust.warning ? [`trust not pre-accepted: ${trust.warning}`] : [];
+
   const reserved = {
     state: 'starting', task, item, cwd, col: place.col, row: place.row, nonce: deps.nonce(), opened: new Date(deps.now()).toISOString(),
     launcherPid: deps.self.pid, launcherStart: deps.self.start,
@@ -412,7 +569,7 @@ async function admit(hub, { item, task, cwd, briefFile, configDir, window, claud
   const publishFailed = (reason, extra = {}) => {
     const record = { ...reserved, state: 'failed', reason, ...extra };
     writeRecord(hub, record);
-    return { status: 'failed', reason, record };
+    return { status: 'failed', reason, record, warnings };
   };
 
   try {
@@ -438,7 +595,7 @@ async function admit(hub, { item, task, cwd, briefFile, configDir, window, claud
     if (!stillThere) return publishFailed('claude did not start', shell);
     const record = { ...reserved, state: 'ready', ...shell, claudePid: claude.pid, claudeStart: String(claude.start) };
     writeRecord(hub, record);
-    return { status: 'opened', task, col: place.col, row: place.row, record };
+    return { status: 'opened', task, col: place.col, row: place.row, record, warnings };
   } catch (e) {
     return publishFailed(`startup error (claude child): ${e.message}`, shell);
   }
@@ -449,18 +606,19 @@ const validClaudeArgs = (exe, args) => Array.isArray(args) && args.every((a) => 
   && (args.length === 0 || path.win32.basename(String(exe ?? 'claude')).toLowerCase() === 'node.exe');
 
 /**
- * Admits one new pane. Returns `{ status, reason?, record? }`:
+ * Admits one new pane. Returns `{ status, reason?, record?, warnings? }`:
  * `opened` (record is `ready`), `queued` (reason: `<n> records need close`, `task <id> already live`, `cap 4 reached`,
  * `live session on <cwd>`, `memory low`), `failed` (a `failed` record was published: `no ready file`, `claude did not start`,
  * `launch failed: ...`, `startup error (...)`) or `error` (`accounts: ...`, `memcheck failed...`, `lock busy`, `own identity unknown`,
- * `bad task id`, `bad item`, `bad working folder`).
+ * `bad task id`, `bad item`, `bad working folder`). `opened` and `failed` carry `warnings`: one `trust not pre-accepted: <reason>`
+ * line when the first-run dialogs of the pane's folder could not be pre-accepted in the worker profile (see preAcceptTrust).
  * The whole transaction, from the checks to the published record, runs under the hub's exclusive lock. The hub folder is
  * `hubDir`, else `deps.hubDir`, else `defaultHubDir()`; the cap, the working-folder check and the task-id check cover every
  * record in it, whatever its item. A working folder that equals, contains or lies inside a live one is refused.
  * `deps`: `accounts()` -> `{ ok, reason }` (required), `memcheck(gb)` -> exit code, `spawn({ file, args })`, `processInfo(pid)` ->
  * `{ name, start }` or null, `children(pid)` -> `[{ pid, name, start }]`, and optionally `names`, `self`, `now`, `sleep`, `nonce`,
- * `startsAfter(child, parent)`, `pollMs`, `readyTimeoutMs`, `claudeTimeoutMs`, `lockTimeoutMs`. Missing process, memcheck and
- * spawn deps use the Windows ones.
+ * `startsAfter(child, parent)`, `pollMs`, `readyTimeoutMs`, `claudeTimeoutMs`, `lockTimeoutMs`, and the trust deps of
+ * preAcceptTrust (`trustRoots`, `env`, `homeDir`, `configLockWaitMs`). Missing process, memcheck and spawn deps use the Windows ones.
  * `claudeExe` and `claudeArgs` are for the layout probe: a stub run by `node.exe` (`claudeArgs` are fully qualified paths placed before
  * the claude flags; any other executable with arguments is `bad claude args`). Outside the probe leave both out.
  */

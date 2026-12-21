@@ -170,14 +170,15 @@ async function openCommand(flags, deps, hub) {
     paneTag: run ? `${run}-${task}` : undefined, hubDir: hub, deps: given,
   });
   const now = deps.now ?? Date.now;
+  const trustLines = (result.warnings ?? []).map((w) => `WARN ${w}`);
   if (result.status === 'opened') {
     const rec = result.record;
     const warn = recordEvent(flags.item, run, 'open', task, rec, now);
-    return done([`OPENED ${task} col=${rec.col} row=${rec.row} shell=${rec.shellPid} claude=${rec.claudePid}`, ...(warn ? [warn] : [])], 0);
+    return done([`OPENED ${task} col=${rec.col} row=${rec.row} shell=${rec.shellPid} claude=${rec.claudePid}`, ...trustLines, ...(warn ? [warn] : [])], 0);
   }
   if (result.status === 'queued') return done(`QUEUED ${task}: ${result.reason}`, 2);
   const warn = result.status === 'failed' ? recordEvent(flags.item, run, 'fail', task, result.record, now) : null;
-  return done([asLine(task, result.reason), ...(warn ? [warn] : [])], 1);
+  return done([asLine(task, result.reason), ...trustLines, ...(warn ? [warn] : [])], 1);
 }
 
 // Prints the wt.exe command that `open` would run for the live records now, changing nothing: no lock, no record, no script file, no

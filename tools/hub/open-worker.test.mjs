@@ -26,11 +26,15 @@ function world(o = {}) {
   };
   fs.mkdirSync(ctx.item, { recursive: true });
   fs.writeFileSync(ctx.brief, 'brief');
+  // A worker profile with a config file, under a trust root that holds the whole test folder.
+  fs.mkdirSync(path.join(ctx.home, '.claude-worker'), { recursive: true });
+  fs.writeFileSync(path.join(ctx.home, '.claude-worker', '.claude.json'), '{}');
   ctx.procs.set(100, { name: 'node.exe', start: st(100) });
   ctx.cwd = (name) => path.join(base, 'work', name);
   ctx.deps = {
     hubDir: ctx.hub,
     homeDir: ctx.home,
+    trustRoots: [base],
     self: { pid: 100, start: st(100) },
     pollMs: 250, readyTimeoutMs: 15_000, claudeTimeoutMs: 15_000, lockTimeoutMs: 2_000, closeTimeoutMs: 10_000,
     now: () => ctx.t,
@@ -516,4 +520,22 @@ test('16 NOT LIVE (nothing left running) exits 0, removes the record and writes 
   assert.equal(readRecords(ctx.hub).length, 0);
   const last = events(ctx).at(-1);
   assert.deepEqual([last.event, last.task, last.run, last.col, last.row, last.shellPid, last.claudePid], ['close', 'T1', 'r2', 'L', 0, rec.shellPid, rec.claudePid]);
+});
+
+test('17 open pre-accepts the first-run dialogs in the worker profile; when it cannot, the pane still opens and a WARN line says why', async () => {
+  const ctx = world();
+  const r = await go(ctx, openArgs(ctx, 'T1'));
+  assert.equal(r.code, 0);
+  assert.equal(r.lines.length, 1, 'a pre-accept that worked prints nothing');
+  const projects = JSON.parse(fs.readFileSync(path.join(ctx.home, '.claude-worker', '.claude.json'), 'utf8')).projects;
+  const entry = projects[path.win32.resolve(ctx.cwd('T1')).replace(/\\/g, '/')];
+  assert.deepEqual([entry.hasTrustDialogAccepted, entry.hasClaudeMdExternalIncludesApproved, entry.hasClaudeMdExternalIncludesWarningShown], [true, true, true]);
+
+  const bare = world();
+  delete bare.deps.trustRoots;
+  bare.deps.env = {};
+  const warned = await go(bare, openArgs(bare, 'T2'));
+  assert.equal(warned.code, 0, 'the pane still opens');
+  assert.match(warned.lines[0], /^OPENED T2 /);
+  assert.deepEqual(warned.lines.slice(1), ['WARN trust not pre-accepted: no trust roots (set KAIZEN_HUB_TRUST_ROOTS)']);
 });

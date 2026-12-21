@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
-  openTransaction, normalizeRecords, readRecords, recordFile, readyFile, classify, isValidRecord, defaultHubDir, memcheckArgs, claimPath,
+  openTransaction, normalizeRecords, readRecords, recordFile, readyFile, classify, isValidRecord, defaultHubDir, memcheckArgs, claimPath, trustKeys, preAcceptTrust,
 } from './records.mjs';
 import { placement } from './launch.mjs';
 
@@ -57,6 +57,7 @@ function world(hub, o = {}) {
     memcheck: async (need) => { ctx.memcheck.push(need); return o.memory ?? 0; },
     accounts: async () => { ctx.accounts += 1; return o.accounts ? o.accounts(ctx.accounts) : { ok: true }; },
     spawn: async (call) => { ctx.spawns.push(call); o.onSpawn?.(call, ctx); },
+    trustRoots: [], // no trust root: an open skips the trust pre-accept unless a test gives one
     ...(o.deps ?? {}),
   };
   for (const key of o.dropDeps ?? []) delete ctx.deps[key];
@@ -781,4 +782,178 @@ test('28 claudeArgs reach the pane script with a path that holds a space; a non-
     assert.equal(readRecords(ctx.hub).length, 0, 'no record was written');
     assert.equal(ctx.memcheck.length, 0, 'the checks did not run');
   }
+});
+
+// Trust pre-accept: the worker profile's `projects` entries Claude Code reads before it shows its first-run dialogs.
+const TRUST_FLAGS = { hasTrustDialogAccepted: true, hasClaudeMdExternalIncludesApproved: true, hasClaudeMdExternalIncludesWarningShown: true };
+const NEW_ENTRY = { allowedTools: [], mcpContextUris: [], mcpServers: {}, enabledMcpjsonServers: [], disabledMcpjsonServers: [], ...TRUST_FLAGS };
+const configKey = (p) => path.win32.resolve(p).replace(/\\/g, '/');
+// A file system made of a table: a string is a file with that text, DIR is a folder. Lookups ignore case like Windows does.
+const DIR = Symbol('dir');
+const fakeIo = (files) => {
+  const norm = (p) => path.win32.resolve(p).toLowerCase();
+  const table = new Map(Object.entries(files).map(([p, v]) => [norm(p), v]));
+  return {
+    kind: (p) => { const v = table.get(norm(p)); return v === undefined ? null : v === DIR ? 'dir' : 'file'; },
+    read: (p) => { const v = table.get(norm(p)); return typeof v === 'string' ? v : null; },
+  };
+};
+const WS = '//wsl.localhost/Ubuntu/home/u/ws';
+// A clock and a sleep of their own, plus an empty environment, so the machine's settings never reach these tests.
+const trustDeps = (extra = {}) => {
+  const clock = { t: 5_000, slept: 0 };
+  return { clock, deps: { now: () => clock.t, sleep: async (ms) => { clock.t += ms; clock.slept += ms; }, pollMs: 100, env: {}, homeDir: path.join(root, 'no-home'), ...extra } };
+};
+let trustCounter = 0;
+// A trust root holding a git checkout (`repo` with a `.git` folder and a `pkg` folder in it) and a worker profile next to it.
+function trustBed(config) {
+  const base = path.join(root, `trust-${++trustCounter}`);
+  const ws = path.join(base, 'ws');
+  const repo = path.join(ws, 'repo');
+  const cwd = path.join(repo, 'pkg');
+  const cfgDir = path.join(base, 'worker');
+  for (const dir of [path.join(repo, '.git'), cwd, cfgDir, path.join(base, 'home')]) fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(cfgDir, '.claude.json');
+  if (config !== undefined) fs.writeFileSync(file, typeof config === 'string' ? config : JSON.stringify(config, null, 2));
+  return { base, ws, repo, cwd, cfgDir, file, home: path.join(base, 'home'), text: () => fs.readFileSync(file, 'utf8') };
+}
+
+test('35 trust keys: the working folder, the git top folder and the root Claude Code keys a checkout by (common dir, or its parent when it is a .git folder)', () => {
+  const io = fakeIo({
+    [`${WS}/worktrees/api/t1/.git`]: 'gitdir: /home/u/ws/R/.git/modules/API/worktrees/t1\n',
+    [`${WS}/R/.git/modules/API/worktrees/t1/commondir`]: '../..\n',
+    [`${WS}/items/.git`]: DIR,
+    [`${WS}/wts/feat/.git`]: 'gitdir: /home/u/ws/repo/.git/worktrees/feat',
+    [`${WS}/repo/.git/worktrees/feat/commondir`]: '../..',
+    [`${WS}/R/sub/.git`]: 'gitdir: ../.git/modules/sub\n',
+  });
+  // A linked worktree of a submodule, given with backslashes as the hub passes it: the POSIX gitdir resolves on the same share.
+  assert.deepEqual(trustKeys('\\\\wsl.localhost\\Ubuntu\\home\\u\\ws\\worktrees\\api\\t1', io), [`${WS}/worktrees/api/t1`, `${WS}/R/.git/modules/API`]);
+  assert.deepEqual(trustKeys(`${WS}/items/005/`, io), [`${WS}/items/005`, `${WS}/items`], 'a folder inside a checkout: its top folder');
+  assert.deepEqual(trustKeys(`${WS}/wts/feat`, io), [`${WS}/wts/feat`, `${WS}/repo`], 'a linked worktree of a plain repository: the main checkout');
+  assert.deepEqual(trustKeys(`${WS}/R/sub`, io), [`${WS}/R/sub`, `${WS}/R/.git/modules/sub`], 'a submodule checkout without commondir: its git dir');
+  assert.deepEqual(trustKeys(`${WS}/worktrees`, io), [`${WS}/worktrees`], 'no checkout: the folder alone');
+  assert.deepEqual(trustKeys(`${WS}/Items/005`, io), [`${WS}/Items/005`, `${WS}/Items`], 'the spelling given is kept: keys are compared as written');
+});
+
+test('36 pre-accept sets the three flags for every key under a trust root and keeps every other key, entry and field', async () => {
+  const before = { numStartups: 3, oauthAccount: { accountUuid: 'account-1' }, projects: { other: { hasTrustDialogAccepted: false } } };
+  const bed = trustBed(before);
+  const doc = JSON.parse(bed.text());
+  doc.projects[configKey(bed.repo)] = { allowedTools: ['Read'], hasTrustDialogAccepted: false, lastVersionBase: '2.1' };
+  fs.writeFileSync(bed.file, JSON.stringify(doc, null, 2));
+  const oldText = bed.text();
+  const { deps } = trustDeps({ env: { KAIZEN_HUB_TRUST_ROOTS: ` ${bed.ws} ; ` }, homeDir: bed.home });
+
+  const answer = await preAcceptTrust({ cwd: bed.cwd, configDir: bed.cfgDir, deps });
+  assert.equal(answer.warning, null);
+  assert.deepEqual(answer.keys, [configKey(bed.cwd), configKey(bed.repo)]);
+  const after = JSON.parse(bed.text());
+  assert.equal(bed.text(), JSON.stringify(after, null, 2), 'written as Claude Code writes it: two-space JSON');
+  assert.equal(after.numStartups, 3);
+  assert.deepEqual(after.oauthAccount, before.oauthAccount);
+  assert.deepEqual(after.projects.other, { hasTrustDialogAccepted: false }, 'another project is untouched');
+  assert.deepEqual(after.projects[configKey(bed.repo)], { allowedTools: ['Read'], hasTrustDialogAccepted: true, lastVersionBase: '2.1', hasClaudeMdExternalIncludesApproved: true, hasClaudeMdExternalIncludesWarningShown: true });
+  assert.deepEqual(after.projects[configKey(bed.cwd)], NEW_ENTRY, 'a new entry has the shape Claude Code gives one');
+  assert.equal(fs.readFileSync(`${bed.file}.kaizen.bak`, 'utf8'), oldText, 'the text before the write is kept as a backup');
+  assert.deepEqual(fs.readdirSync(bed.cfgDir).sort(), ['.claude.json', '.claude.json.kaizen.bak'], 'no temp file and no lock left behind');
+
+  // Already accepted: nothing is written again.
+  fs.rmSync(`${bed.file}.kaizen.bak`);
+  const same = bed.text();
+  const again = await preAcceptTrust({ cwd: bed.cwd, configDir: bed.cfgDir, deps });
+  assert.equal(again.warning, null);
+  assert.equal(bed.text(), same);
+  assert.equal(fs.existsSync(`${bed.file}.kaizen.bak`), false, 'no write, no backup');
+});
+
+test('37 pre-accept writes only keys under a trust root: a git root above the root stays out, a folder outside is refused', async () => {
+  const bed = trustBed({ projects: {} });
+  const { deps } = trustDeps({ trustRoots: [bed.cwd], homeDir: bed.home });
+  const inside = await preAcceptTrust({ cwd: bed.cwd, configDir: bed.cfgDir, deps });
+  assert.equal(inside.warning, null);
+  assert.deepEqual(inside.keys, [configKey(bed.cwd)]);
+  assert.deepEqual(Object.keys(JSON.parse(bed.text()).projects), [configKey(bed.cwd)], 'the checkout root above the trust root is not written');
+
+  const text = bed.text();
+  const outside = await preAcceptTrust({ cwd: bed.repo, configDir: bed.cfgDir, deps });
+  assert.match(outside.warning, /is outside the trust roots$/);
+  assert.equal(bed.text(), text);
+});
+
+test('38 pre-accept without a usable trust root, or aimed at the main profile, changes nothing', async () => {
+  const bed = trustBed({ projects: {} });
+  const text = bed.text();
+  const refused = async (extra, configDir = bed.cfgDir) => (await preAcceptTrust({ cwd: bed.cwd, configDir, deps: trustDeps({ homeDir: bed.home, ...extra }).deps })).warning;
+
+  assert.match(await refused({}), /^no trust roots/, 'no list and no environment variable');
+  assert.match(await refused({ env: { KAIZEN_HUB_TRUST_ROOTS: ' ; ' } }), /^no trust roots/);
+  // A drive or share root would trust everything; a relative path names no fixed place.
+  assert.match(await refused({ trustRoots: [`${D}/`, '//wsl.localhost/Ubuntu', '//wsl.localhost/Ubuntu/', 'ws/relative'] }), /^no trust roots/);
+
+  // The main profile: its default folder, a home folder whose .claude.json is the main config, or the launcher's own config dir.
+  const mainDir = path.join(bed.home, '.claude');
+  fs.mkdirSync(mainDir, { recursive: true });
+  fs.writeFileSync(path.join(mainDir, '.claude.json'), '{}');
+  fs.writeFileSync(path.join(bed.home, '.claude.json'), '{}');
+  for (const [extra, dir] of [[{}, mainDir], [{}, bed.home], [{ env: { claude_config_dir: bed.cfgDir } }, bed.cfgDir]]) {
+    assert.match(await refused({ trustRoots: [bed.base], ...extra }, dir), /main profile/, dir);
+  }
+  assert.equal(fs.readFileSync(path.join(mainDir, '.claude.json'), 'utf8'), '{}');
+  assert.equal(fs.readFileSync(path.join(bed.home, '.claude.json'), 'utf8'), '{}');
+  assert.equal(bed.text(), text);
+});
+
+test('39 pre-accept leaves a missing, broken or locked worker config alone and waits a bounded time for the lock', async () => {
+  const missing = trustBed();
+  const { deps } = trustDeps({ trustRoots: [missing.base], homeDir: missing.home });
+  assert.match((await preAcceptTrust({ cwd: missing.cwd, configDir: missing.cfgDir, deps })).warning, /worker config file missing/);
+  assert.deepEqual(fs.readdirSync(missing.cfgDir), [], 'nothing is created');
+
+  for (const bad of ['{"projects": ', '[]', '{"projects": []}']) {
+    const bed = trustBed(bad);
+    const answer = await preAcceptTrust({ cwd: bed.cwd, configDir: bed.cfgDir, deps: trustDeps({ trustRoots: [bed.base], homeDir: bed.home }).deps });
+    assert.match(answer.warning, /worker config file/, bad);
+    assert.equal(bed.text(), bad);
+  }
+  const odd = trustBed('{}');
+  const oddDoc = { projects: { [configKey(odd.cwd)]: 'not an object' } };
+  fs.writeFileSync(odd.file, JSON.stringify(oddDoc));
+  assert.match((await preAcceptTrust({ cwd: odd.cwd, configDir: odd.cfgDir, deps: trustDeps({ trustRoots: [odd.base], homeDir: odd.home }).deps })).warning, /worker config file/);
+  assert.equal(odd.text(), JSON.stringify(oddDoc));
+
+  // Claude Code holds `<file>.lock` while it saves: the launcher waits for it, then gives up and never removes another's lock.
+  const locked = trustBed({ projects: {} });
+  fs.mkdirSync(`${locked.file}.lock`);
+  const text = locked.text();
+  const { clock, deps: lockDeps } = trustDeps({ trustRoots: [locked.base], homeDir: locked.home });
+  assert.match((await preAcceptTrust({ cwd: locked.cwd, configDir: locked.cfgDir, deps: lockDeps })).warning, /worker config is locked/);
+  assert.ok(clock.slept >= 3_000 && clock.slept < 4_000, `waited ${clock.slept} ms`);
+  assert.ok(fs.existsSync(`${locked.file}.lock`), 'the lock of another process stays');
+  assert.equal(locked.text(), text);
+  fs.rmSync(`${locked.file}.lock`, { recursive: true });
+  // Released in time: the write goes through and the launcher's own lock is gone after it.
+  fs.mkdirSync(`${locked.file}.lock`);
+  const { deps: freedDeps } = trustDeps({ trustRoots: [locked.base], homeDir: locked.home });
+  const sleep = freedDeps.sleep;
+  freedDeps.sleep = async (ms) => { await sleep(ms); fs.rmSync(`${locked.file}.lock`, { recursive: true, force: true }); };
+  assert.equal((await preAcceptTrust({ cwd: locked.cwd, configDir: locked.cfgDir, deps: freedDeps })).warning, null);
+  assert.deepEqual(JSON.parse(locked.text()).projects[configKey(locked.cwd)], NEW_ENTRY);
+  assert.equal(fs.existsSync(`${locked.file}.lock`), false);
+});
+
+test('40 an open pre-accepts before it spawns the pane; a pre-accept that cannot run still opens and says why', async () => {
+  const bed = trustBed({ projects: {} });
+  let seenAtSpawn = null;
+  const ctx = world(newHub(), { deps: { trustRoots: [bed.ws], homeDir: bed.home }, onSpawn: (call, c) => { seenAtSpawn = JSON.parse(bed.text()).projects; livePane(call, c); } });
+  const opened = await open(ctx, 'TR', bed.cwd, { configDir: bed.cfgDir });
+  assert.equal(opened.status, 'opened');
+  assert.deepEqual(opened.warnings, []);
+  assert.deepEqual(seenAtSpawn[configKey(bed.cwd)], NEW_ENTRY, 'the flags are on disk before the pane starts');
+  assert.deepEqual(seenAtSpawn[configKey(bed.repo)], NEW_ENTRY);
+
+  const outside = await open(ctx, 'TO', path.join(bed.base, 'elsewhere'), { configDir: bed.cfgDir });
+  assert.equal(outside.status, 'opened');
+  assert.equal(outside.warnings.length, 1);
+  assert.match(outside.warnings[0], /^trust not pre-accepted: .* is outside the trust roots$/);
 });
