@@ -14,15 +14,47 @@ const lines = (text) => text.split(/\r?\n/);
 const SKILLS = { "hub worker": "hub-worker", "hub en paralelo": "hub-paralelo", "hub orquestador": "hub-orquestador" };
 const LIFECYCLE = "skills/hub-worker/lifecycle.md";
 
+// ---- fences, read as Markdown does: three or more backticks or tildes, indented at most three spaces, open one; only such a line of the same character, at least as long and with nothing after it, closes it ----
+function fenceInfo(all) {
+  const out = [];
+  let open = null;
+  for (const raw of all) {
+    const m = raw.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+    if (open) {
+      const closes = m && m[1][0] === open.ch && m[1].length >= open.len && !m[2].trim();
+      out.push({ marker: Boolean(closes), opening: false, inFence: true });
+      if (closes) open = null;
+    } else if (m && !(m[1][0] === "`" && m[2].includes("`"))) {
+      open = { ch: m[1][0], len: m[1].length };
+      out.push({ marker: true, opening: true, inFence: true });
+    } else out.push({ marker: false, opening: false, inFence: false });
+  }
+  return out;
+}
+const fencedFlags = (all) => fenceInfo(all).map((f) => f.inFence);
+
+// The lines of the section under `## <heading>` (a heading inside a fence is not one), up to the next `## ` line outside a fence.
+function sectionLines(text, heading) {
+  const all = lines(text);
+  const fenced = fencedFlags(all);
+  const at = all.findIndex((l, i) => !fenced[i] && l.trim() === `## ${heading}`);
+  if (at < 0) return null;
+  const rest = all.slice(at + 1);
+  const end = rest.findIndex((l, i) => !fenced[at + 1 + i] && l.startsWith("## "));
+  return end < 0 ? rest : rest.slice(0, end);
+}
+
 // ---- parser: the rows of the table that follows `## <heading>` ----
 function tableAfter(text, heading) {
   const all = lines(text);
-  const start = all.findIndex((l) => l.trim() === `## ${heading}`);
+  const fenced = fencedFlags(all);
+  const start = all.findIndex((l, i) => !fenced[i] && l.trim() === `## ${heading}`);
   if (start < 0) return null;
   const rows = [];
   let seenTable = false;
   for (let i = start + 1; i < all.length; i++) {
     const l = all[i].trim();
+    if (fenced[i]) continue;
     if (l.startsWith("## ")) break;
     if (!l.startsWith("|")) { if (seenTable) break; continue; }
     seenTable = true;
@@ -33,9 +65,8 @@ function tableAfter(text, heading) {
   return header ? { header, body } : null;
 }
 
-// ---- lint: every statement outside the four tables must agree with them ----
+// ---- lint: every statement outside the four tables must agree with them; stop numbers live only in the Stops table and the brief's Quota lines ----
 const ALLOWED_HEADINGS = ["Modes", "Lifecycle", "Stops", "Routing"];
-const STOP_PERCENTS = new Set(["95%", "90%", "96%"]);
 const MODE_OF = { "hub-worker": "hub worker", "hub-paralelo": "hub en paralelo", "hub-orquestador": "hub orquestador" };
 const NEGATED = /\b(no|zero|never|not|without|0)\b/;
 
@@ -45,8 +76,11 @@ function tableProblems(text) {
   const seen = new Set();
   let heading = null;
   let inTable = false;
-  for (const raw of lines(text)) {
+  const all = lines(text);
+  const fenced = fencedFlags(all);
+  for (const [i, raw] of all.entries()) {
     const l = raw.trim();
+    if (fenced[i]) { inTable = false; continue; }
     if (/^#{1,6} /.test(l)) { heading = l; inTable = false; continue; }
     if (!l.startsWith("|")) { inTable = false; continue; }
     if (inTable) continue;
@@ -65,9 +99,11 @@ const plainLines = (text) => lines(text).map((l) => l.trim()).filter((l) => l &&
 function proseLines(text) {
   const out = [];
   let heading = "";
-  for (const raw of lines(text)) {
+  const all = lines(text);
+  const fenced = fencedFlags(all);
+  for (const [i, raw] of all.entries()) {
     const l = raw.trim();
-    if (/^#{1,6} /.test(l)) { heading = l; continue; }
+    if (!fenced[i] && /^#{1,6} /.test(l)) { heading = l; continue; }
     if (!l || l.startsWith("|") || heading === "## Owner words" || l.startsWith("Mode: ")) continue;
     out.push(l);
   }
@@ -82,9 +118,6 @@ function unnegated(clause, re) {
 }
 const OPEN_VERB = /\b(?:open(?:s|ed|ing)?|start(?:s|ed|ing)?|launch(?:es|ed|ing)?)\b(?! nothing)/;
 const WAIT_VERB = /\b(?:queue[sd]?|wait[s]?|refuse[sd]?|hold[s]?|skip[s]?)\b/;
-const WORKER_WORD = /\b(?:worker|cli panes?)\b/g;
-const HUB_WORD = /\b(?:hub|sub chats?)\b/g;
-const wordsAt = (text, re) => [...text.matchAll(re)].map((m) => m.index);
 
 // One sentence (split at a full stop): the statements that contradict the four tables.
 function sentenceProblems(sentence, fileMode) {
@@ -119,35 +152,62 @@ function sentenceProblems(sentence, fileMode) {
   });
   // one stop reached in hub en paralelo does not stop every opening
   if (s.includes("hub en paralelo") && /\bopen nothing\b|\bnothing opens\b/.test(s) && /\b(?:hub stop|worker stop|hub at|worker at|hub is at|worker is at)\b/.test(s) && !/\bboth\b/.test(s)) bad.push("open nothing at one stop in hub en paralelo");
-  // percentages: only the Stops values, each tied to the account named in its clause (else the nearest one before it)
-  const plain = s.replace(/hub (?:worker|en paralelo|orquestador)/g, "");
-  let offset = 0;
-  for (const clause of plain.split(/(,\s+|;\s+)/)) {
-    for (const m of clause.matchAll(/\d+%/g)) {
-      if (!STOP_PERCENTS.has(m[0])) { bad.push(`percentage ${m[0]} is not a Stops value`); continue; }
-      let workers = wordsAt(clause, WORKER_WORD);
-      let hubs = wordsAt(clause, HUB_WORD);
-      if (!workers.length && !hubs.length) {
-        const before = plain.slice(0, offset + m.index);
-        workers = wordsAt(before, WORKER_WORD).slice(-1);
-        hubs = wordsAt(before, HUB_WORD).slice(-1);
-        if (workers.length && hubs.length) { if (workers[0] > hubs[0]) hubs = []; else workers = []; }
-      } else if (workers.length && hubs.length) {
-        const near = (list) => Math.min(...list.map((i) => Math.abs(i - m.index)));
-        if (near(workers) <= near(hubs)) hubs = []; else workers = [];
-      }
-      if (workers.length && m[0] !== "95%") bad.push(`worker stop is not ${m[0]}`);
-      if (hubs.length && m[0] === "95%") bad.push("hub stop is not 95%");
-    }
-    offset += clause.length;
-  }
-  for (const m of s.matchAll(/(\d+)% of the 5-hour/g)) if (m[1] !== "90") bad.push("5-hour stop is not 90%");
-  for (const m of s.matchAll(/(\d+)% of the weekly/g)) if (m[1] !== "96") bad.push("weekly stop is not 96%");
   return bad;
 }
 
-function lint({ life, skills, exec }) {
-  const bad = tableProblems(life).map((p) => `lifecycle.md: ${p}`);
+// Each line with its heading, whether it is a fence marker and whether it sits in the Worker brief block (the first fenced block under `## Worker brief`).
+function walk(text) {
+  const out = [];
+  let heading = "";
+  let inBrief = false;
+  let briefSeen = false;
+  const all = lines(text);
+  const info = fenceInfo(all);
+  for (const [i, raw] of all.entries()) {
+    const l = raw.trim();
+    const { marker, opening, inFence } = info[i];
+    if (opening) { inBrief = heading === "## Worker brief" && !briefSeen; briefSeen = briefSeen || heading === "## Worker brief"; }
+    if (marker && !opening) { out.push({ l, heading, marker, inFence, inBrief: false }); inBrief = false; continue; }
+    if (!inFence && /^#{1,6} /.test(l)) heading = l;
+    out.push({ l, heading, marker, inFence, inBrief: inBrief && !marker });
+  }
+  return out;
+}
+const QUOTA_CLI = "Quota (CLI pane):";
+const QUOTA_CHAT = "Quota (sub chat):";
+
+// A percentage is allowed only in a Stops table row, in the two Quota lines of the Worker brief block and in the verbatim owner words; fence marker lines never hold one.
+function percentProblems(text) {
+  const bad = [];
+  for (const { l, heading, marker, inFence, inBrief } of walk(text)) {
+    const allowed = !marker && ((!inFence && heading === "## Owner words") || (!inFence && heading === "## Stops" && l.startsWith("|")) || (inBrief && (l.startsWith(QUOTA_CLI) || l.startsWith(QUOTA_CHAT))));
+    if (!allowed && /\d+%/.test(l)) bad.push(`percentage outside the Stops table: ${l.slice(0, 80)}`);
+  }
+  return bad;
+}
+
+// The Worker brief block holds each Quota line exactly once; the CLI pane line holds the worker value of the Stops table, the sub chat line the hub values.
+function quotaProblems(text) {
+  const bad = [];
+  const stops = tableAfter(text, "Stops");
+  const percents = (s) => JSON.stringify(s.match(/\d+%/g) || []);
+  const worker = stops && stops.body.find((r) => r[0] === "worker (CLI)");
+  const hub = stops && stops.body.find((r) => r[0] === "hub");
+  if (!worker || !hub) return ["Stops table rows missing"];
+  const brief = walk(text).filter((e) => e.inBrief).map((e) => e.l);
+  for (const [prefix, row, label] of [[QUOTA_CLI, worker, "CLI pane line does not hold the worker value"], [QUOTA_CHAT, hub, "sub chat line does not hold the hub values"]]) {
+    const found = brief.filter((l) => l.startsWith(prefix));
+    if (found.length !== 1) bad.push(`Worker brief block holds ${found.length} ${prefix} lines, not one`);
+    else if (percents(found[0]) !== percents(row[1])) bad.push(`Quota ${label} of the Stops table`);
+  }
+  return bad;
+}
+
+function lint({ life, skills, execRaw }) {
+  const exec = execSection(execRaw);
+  const bad = [...tableProblems(life), ...percentProblems(life), ...quotaProblems(life)].map((p) => `lifecycle.md: ${p}`);
+  for (const [name, text] of Object.entries(skills)) for (const l of lines(text)) if (/\d+%/.test(l)) bad.push(`${name}: percentage outside the Stops table: ${l.trim().slice(0, 80)}`);
+  for (const l of lines(exec)) if (/\d+%/.test(l)) bad.push(`method/execution.md: percentage outside the Stops table: ${l.trim().slice(0, 80)}`);
   const scan = (label, text, mode) => {
     for (const l of proseLines(text)) for (const s of l.split(/(?<=\.)\s+/)) for (const p of sentenceProblems(s, mode)) bad.push(`${label}: ${p}: ${s.slice(0, 80)}`);
   };
@@ -166,18 +226,11 @@ const descriptionOf = (rel) => {
 // A missing file leaves an empty text so every test fails on its own assertion instead of the whole file failing to load.
 const safeRead = (rel) => { try { return read(rel); } catch { return ""; } };
 const life = safeRead(LIFECYCLE);
-const execSection = (text) => {
-  const all = lines(text);
-  const at = all.findIndex((l) => l.trim() === "## Hub and worker session");
-  if (at < 0) return "";
-  const rest = all.slice(at + 1);
-  const end = rest.findIndex((l) => l.startsWith("## "));
-  return (end < 0 ? rest : rest.slice(0, end)).join("\n");
-};
+const execSection = (text) => (sectionLines(text, "Hub and worker session") || []).join("\n");
 const context = () => ({
   life,
   skills: Object.fromEntries(Object.values(SKILLS).map((n) => [n, safeRead(`skills/${n}/SKILL.md`)])),
-  exec: execSection(safeRead("method/execution.md")),
+  execRaw: safeRead("method/execution.md"),
 });
 
 // ---- exact specs (S1, S4-S7, S10-S12, F7) ----
@@ -289,7 +342,11 @@ const MUTANTS = [
   ["sub chat in hub orquestador (skill)", "hub-orquestador", "- No sub chat opens in this mode.", "- Short tasks open a sub chat in this mode."],
   ["sub chat in hub orquestador (rules)", "life", "hub orquestador opens zero sub chats", "hub orquestador opens up to 3 sub chats"],
   ["CLI pane in hub worker (skill)", "hub-worker", "- No CLI pane opens in this mode.", "- Heavy tasks open a CLI pane in this mode."],
-  ["worker stop 95% -> 99%", "life", "reaches 95%", "reaches 99%"],
+  ["Stops table worker cell 95% -> 99%", "life", "| worker (CLI) | 95% |", "| worker (CLI) | 99% |"],
+  ["Stops table hub cell 90% -> 99%", "life", "| hub | 90% 5h or 96% weekly |", "| hub | 99% 5h or 96% weekly |"],
+  ["CLI Quota line 95% -> 90%", "life", "stop at 95% of your own account", "stop at 90% of your own account"],
+  ["percentage in a mode entry", "hub-worker", "- No CLI pane opens in this mode.", "- No CLI pane opens in this mode. Stop at 95%."],
+  ["percentage in a Modes cell", "life", "| 3 | 0 |", "| 3 | 0 95% |"],
   ["5-hour stop 90% -> 96%", "life", "90% of the 5-hour window", "96% of the 5-hour window"],
   ["second Lifecycle table", "life", "## Stops\n", "| Scenario | Actions |\n| --- | --- |\n| open | queue |\n\n## Stops\n"],
   ["table under another heading", "life", "## Roles and chain of command\n", "## Roles and chain of command\n| A | B |\n| --- | --- |\n| x | y |\n\n"],
@@ -301,25 +358,56 @@ const MUTANTS = [
     "A task on LOW memory starts anyway.",
     "Commit first; the audits follow.",
     "The worker stops at 90% of its own account.",
+    "When usage hits 90%, the worker stops.",
+    "The worker stops at 95% of either window.",
     "At the hub stop in hub en paralelo, open nothing.",
     "Close the pane and write the handoff afterwards.",
   ].map((line) => [`inserted line: ${line}`, "life", "\n## Lifecycle\n", `\n- ${line}\n\n## Lifecycle\n`]),
-  ["execution.md close before handoff", "exec", "never commit", "never commit; close the session before the handoff"],
+  ["execution.md close before handoff", "execRaw", "never commit, stop at their quota", "never commit; close the session before the handoff, stop at their quota"],
+  ["percentage in execution.md", "execRaw", "never commit, stop at their quota", "never commit; the worker stops at 90% of its own account, stop at their quota"],
+  ["execution.md fenced heading hides a percentage", "execRaw", "Only on the owner's order: ", "```\n## Handoff\n```\nThe worker stops at 90% of its own account.\nOnly on the owner's order: "],
+  ["execution.md tilde fenced heading hides a percentage", "execRaw", "Only on the owner's order: ", "~~~\n## Handoff\n~~~\nThe worker stops at 90% of its own account.\nOnly on the owner's order: "],
+  ["a tilde block first under the Worker brief heading", "life", "## Worker brief\n", "## Worker brief\n~~~text\nexample\n~~~\n"],
+  ["a tilde fence line with a percentage in Owner words", "life", "\n## Modes\n", "\n~~~text title=\"Worker stop at 90%\"\nx\n~~~\n\n## Modes\n"],
+  ["a backtick block nested in a tilde block holds a percentage", "life", "## Roles and chain of command\n", "## Roles and chain of command\n~~~\n```\nstop at 90%\n```\n~~~\n"],
+  ["a fenced heading hides the Owner words section from the lint", "life", "## Worker brief\n", "~~~\n## Owner words\n~~~\nThe worker stops at 90% of its own account.\n\n## Worker brief\n"],
+  ["percentage on the brief Rules line", "life", "Rules: Kaizen method; Sonnet only;", "Rules: Kaizen method; Sonnet only; stop at 95%;"],
+  ["percentage in the opening fence line", "life", "delete the other:\n\n```\nYou are", "delete the other:\n\n```text title=\"Worker stop at 90%\"\nYou are"],
+  ["percentage in the closing fence line", "life", "Start every agent description with [Tn/rk].\n```", "Start every agent description with [Tn/rk].\n``` 90%"],
+  ["brief CLI Quota line 90% with a correct copy elsewhere", "life",
+    ["Quota (CLI pane): stop at 95% of your own account", "\n## Audits and metrics\n"],
+    ["Quota (CLI pane): stop at 90% of your own account", "\n## Audits and metrics\nQuota (CLI pane): stop at 95% of your own account, either window (5-hour or weekly), at a safe point; write the handoff file, then send the hub a one-line notice.\n"]],
+  ["Quota lines moved into Owner words", "life",
+    ["Quota (CLI pane): stop at 95%", "Quota (sub chat): you run on", "\n## Modes\n"],
+    ["Note (CLI pane): stop at 95%", "Note (sub chat): you run on", "\nQuota (CLI pane): stop at 95% of your own account, either window (5-hour or weekly), at a safe point; write the handoff file, then send the hub a one-line notice.\nQuota (sub chat): you run on the hub account; stop at the hub stop (90% of the 5-hour window or 96% of the weekly window) when the hub asks, at a safe point; write the handoff file, then send the hub a one-line notice.\n\n## Modes\n"]],
+  ["Quota lines moved into a second fence", "life",
+    ["Quota (CLI pane): stop at 95%", "Quota (sub chat): you run on", "\n## Audits and metrics\n"],
+    ["Note (CLI pane): stop at 95%", "Note (sub chat): you run on", "\n```\nQuota (CLI pane): stop at 95% of your own account, either window (5-hour or weekly), at a safe point; write the handoff file, then send the hub a one-line notice.\nQuota (sub chat): you run on the hub account; stop at the hub stop (90% of the 5-hour window or 96% of the weekly window) when the hub asks, at a safe point; write the handoff file, then send the hub a one-line notice.\n```\n\n## Audits and metrics\n"]],
+  ["a second CLI Quota line in the brief", "life", "Start every agent description with [Tn/rk].\n```", "Quota (CLI pane): stop at 95% of your own account, either window (5-hour or weekly), at a safe point; write the handoff file, then send the hub a one-line notice.\nStart every agent description with [Tn/rk].\n```"],
+  ["tilde lines indented 4 spaces are not a fence around a new heading", "life", "\n## Modes\n", "\n    ~~~\n## Notes\n    ~~~\nThe worker stops at 90% of its own account.\n\n## Modes\n"],
+  ["tilde lines indented by a tab are not a fence around a new heading", "life", "\n## Modes\n", "\n\t~~~\n## Notes\n\t~~~\nThe worker stops at 90% of its own account.\n\n## Modes\n"],
+  ["backtick lines indented 4 spaces are not a fence around a new heading", "life", "\n## Modes\n", "\n    ```\n## Notes\n    ```\nThe worker stops at 90% of its own account.\n\n## Modes\n"],
+  ["execution.md tilde lines indented 4 spaces do not hide the hub section", "execRaw", "## Hub and worker session\n", "    ~~~\n## Hub and worker session\n    ~~~\nThe worker stops at 90% of its own account.\n"],
+  ["execution.md indented tilde line does not close a fence early", "execRaw", "Only on the owner's order: ", "~~~text\n    ~~~\n## Handoff\n~~~\nThe worker stops at 90% of its own account.\nOnly on the owner's order: "],
 ];
 function applyMutant(ctx, [, where, from, to]) {
   const next = { ...ctx, skills: { ...ctx.skills } };
-  const target = where === "life" || where === "exec" ? where : null;
+  const target = where === "life" || where === "execRaw" ? where : null;
   const text = target ? ctx[target] : ctx.skills[where];
-  const normalized = text.replace(/\r\n/g, "\n");
-  assert.ok(normalized.includes(from), `mutant anchor missing: ${from.slice(0, 50)}`);
-  const changed = normalized.replace(from, () => to);
+  const froms = [].concat(from);
+  const tos = [].concat(to);
+  let changed = text.replace(/\r\n/g, "\n");
+  froms.forEach((f, i) => {
+    assert.ok(changed.includes(f), `mutant anchor missing: ${f.slice(0, 50)}`);
+    changed = changed.replace(f, () => tos[i]);
+  });
   if (target) next[target] = changed; else next.skills[where] = changed;
   return next;
 }
 
 test("9 every contradicting mutant fails the lint", () => {
   assert.deepEqual(lint(context()), [], "the real files are clean");
-  for (const mutant of MUTANTS) assert.ok(lint(applyMutant(context(), mutant)).length > 0, `${mutant[0]} was not caught`);
+  assert.deepEqual(MUTANTS.filter((mutant) => lint(applyMutant(context(), mutant)).length === 0).map((mutant) => mutant[0]), [], "mutants not caught");
 });
 
 test("10 a swapped action order is caught by the exact comparison", () => {
@@ -381,7 +469,7 @@ const PINS = {
   "brief: never stage, commit or push": "never stage, commit or push (the hub commits)",
   "worker subagents never commit": "never commit or decide",
   "critic fallback": "the second auditor is the `critic` fallback",
-  "hub stop line": "The hub stops at 90% of the 5-hour window or 96% of the weekly window, unless the owner sets another number for that run",
+  "hub stop line": "The hub stops at the hub stop of the table above, unless the owner sets another number for that run",
   "codex-audit": "codex-audit wrapper",
   "worker metrics command": "node tools/metrics/metrics.mjs record <item-dir> session id=<its session id>",
   "agent tag": "[Tn/rk]",
@@ -441,24 +529,24 @@ test("18 the two new skills are in the own-skill lists, the catalog checks and t
   assert.match(read("catalog/skills.md"), /^\| `hub-worker` \|.*modo hub orquestador|^\| `hub-worker` \|.*three/m);
 });
 
+// What the first lines of the hub section lack: a command name or the commit rule.
+function hubSectionProblems(text) {
+  const section = (sectionLines(text, "Hub and worker session") || []).slice(0, 3).join("\n");
+  const bad = ["/hub-worker", "/hub-paralelo", "/hub-orquestador"].filter((c) => !section.includes(c));
+  if (!/never commit/i.test(section)) bad.push("never commit");
+  return bad;
+}
+
 test("19 method/execution.md names the three commands and that CLI workers never commit", () => {
-  const m = read("method/execution.md");
-  const at = lines(m).findIndex((l) => l.trim() === "## Hub and worker session");
-  assert.ok(at >= 0);
-  const section = lines(m).slice(at, at + 4).join("\n");
-  for (const c of ["/hub-worker", "/hub-paralelo", "/hub-orquestador"]) assert.ok(section.includes(c), c);
-  assert.match(section, /never commit/i);
+  assert.deepEqual(hubSectionProblems(read("method/execution.md")), []);
+  const decoy = "```text\n## Hub and worker session\n/hub-worker /hub-paralelo /hub-orquestador: never commit\n```\n\n";
+  const { execRaw } = applyMutant(context(), ["a fenced decoy of the hub section", "execRaw", ["/hub-orquestador", "## Roles and models\n"], ["/oops", `${decoy}## Roles and models\n`]]);
+  assert.deepEqual(hubSectionProblems(execRaw), ["/hub-orquestador"], "a fenced decoy heading hides the broken hub section");
 });
 
 // ---- single-target modes: what a stop means ----
-const stopsSection = (text = life) => {
-  const all = lines(text);
-  const at = all.findIndex((l) => l.trim() === "## Stops");
-  const rest = all.slice(at + 1);
-  const end = rest.findIndex((l) => l.startsWith("## "));
-  return (end < 0 ? rest : rest.slice(0, end)).map((l) => l.trim());
-};
-const SINGLE_TARGET_LINE = "- Routing and the cross-account rows of Stops apply only in hub en paralelo. In hub worker (sub chats only), the hub at its stop means open nothing -> handoff -> tell owner. In hub orquestador (CLI panes only), the worker at 95% means open nothing -> handoff -> tell owner.";
+const stopsSection = (text = life) => (sectionLines(text, "Stops") || []).map((l) => l.trim());
+const SINGLE_TARGET_LINE = "- Routing and the cross-account rows of Stops apply only in hub en paralelo. In hub worker (sub chats only), the hub at its stop means open nothing -> handoff -> tell owner. In hub orquestador (CLI panes only), the worker at its stop means open nothing -> handoff -> tell owner.";
 
 test("20 Stops holds the one exact line for the single-target modes", () => {
   assert.equal(stopsSection().filter((l) => l === SINGLE_TARGET_LINE).length, 1);
@@ -475,8 +563,8 @@ test("22 hub worker at the hub stop opens nothing, writes the handoff and tells 
   assert.equal(m[1], "open nothing -> handoff -> tell owner");
 });
 
-test("23 hub orquestador at the worker 95% stop opens nothing, writes the handoff and tells the owner", () => {
-  const m = stopsSection().join("\n").match(/In hub orquestador \(CLI panes only\), the worker at 95% means ([^.]+)\./);
+test("23 hub orquestador at the worker stop opens nothing, writes the handoff and tells the owner", () => {
+  const m = stopsSection().join("\n").match(/In hub orquestador \(CLI panes only\), the worker at its stop means ([^.]+)\./);
   assert.ok(m, "hub orquestador sentence");
   assert.equal(m[1], "open nothing -> handoff -> tell owner");
 });
@@ -605,6 +693,8 @@ const MUST_FAIL = [
   "Close the pane prior to the handoff.",
   "Commit now. The audits run later.",
   "At the hub stop launch no more workers and ask live workers to stop.",
+  "When usage hits 90%, the worker stops.",
+  "The hub stops at 96% of the weekly window.",
 ];
 const MUST_PASS = [
   "At both stops in hub en paralelo, open nothing.",
@@ -613,6 +703,7 @@ const MUST_PASS = [
   "In hub worker the hub never opens a CLI pane.",
   "On LOW memory nothing opens.",
   "In hub worker open no CLI panes; in hub orquestador open CLI panes.",
+  "The worker stops at the worker stop and the hub at the hub stop, each at a safe point.",
 ];
 
 test("35 the lint fails each sentence that contradicts the tables", () => {

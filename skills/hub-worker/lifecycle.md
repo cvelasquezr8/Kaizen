@@ -62,11 +62,11 @@ In every mode the hub (this Opus session) orchestrates, verifies, audits and com
 | hub | 90% 5h or 96% weekly | CLI panes |
 | both at stop | - | none: handoff -> tell owner |
 
-- The worker (CLI account) stops when either window (5 hours or weekly) reaches 95%, at a safe point (nothing half-edited, work logged, diff left for the hub), and writes the handoff file in the item folder with the exact resume point, then sends the hub a one-line notice. The trigger for `any, CLI at stop` is that notice or the handoff file in the item folder. The hub continues from that file, never from the worker's memory.
-- The hub stops at 90% of the 5-hour window or 96% of the weekly window, unless the owner sets another number for that run. Check at every task close and before every opening.
+- The worker (CLI account) stops at the worker stop of the table above, in either window (5 hours or weekly), at a safe point (nothing half-edited, work logged, diff left for the hub), and writes the handoff file in the item folder with the exact resume point, then sends the hub a one-line notice. The trigger for `any, CLI at stop` is that notice or the handoff file in the item folder. The hub continues from that file, never from the worker's memory.
+- The hub stops at the hub stop of the table above, unless the owner sets another number for that run. Check at every task close and before every opening.
 - At the hub stop the hub opens no more sub chats and asks live sub chats to stop at a safe point and report (`method/runtime.md`, Quota). In hub en paralelo new eligible tasks still go to CLI panes and live CLI panes keep working until their own stop; the hub keeps only the work needed to audit, commit and hand off. In hub worker the single-target line below applies.
 - At both stops nothing opens: the hub writes the handoff with each task's resume point and tells the owner.
-- Routing and the cross-account rows of Stops apply only in hub en paralelo. In hub worker (sub chats only), the hub at its stop means open nothing -> handoff -> tell owner. In hub orquestador (CLI panes only), the worker at 95% means open nothing -> handoff -> tell owner.
+- Routing and the cross-account rows of Stops apply only in hub en paralelo. In hub worker (sub chats only), the hub at its stop means open nothing -> handoff -> tell owner. In hub orquestador (CLI panes only), the worker at its stop means open nothing -> handoff -> tell owner.
 
 ## Routing
 | Task kind | Goes to |

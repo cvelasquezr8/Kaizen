@@ -25,7 +25,7 @@ Heavy work: test suites, builds, type checks, browser QA runners, and every suba
 - Two usage windows exist: the 5-hour quota and the weekly quota.
 - Read both from the app's usage card or the app's built-in usage tool (a desktop app built-in; the catalog does not touch it). If neither is available, ask the owner. If a window cannot be read, assume it is high and hand off.
 - Check at every task close and before launching a worker.
-- Stop at 90% of the 5-hour quota or 96% of the weekly quota, if work is not finished. Launch no more workers; ask running ones to stop at a safe point and report.
+- The hub or orchestrator session stops at 90% of the 5-hour quota or 96% of the weekly quota, if work is not finished: it launches no more workers on its own account and asks its running sub chats and subagents to stop at a safe point and report. CLI worker panes on another account follow `skills/hub-worker/lifecycle.md`, Stops.
 - Record each worker or auditor launch with `node tools/metrics/metrics.mjs record <item> launch` (a relaunch names its `event`) and each quota reading with its read time (`unknown` when it cannot be read, never a guess); `metrics.mjs runs` checks the retry and escalation limits of the reaction table (`reactions` in `tools/metrics/config.json`). After a quota death, one new attempt only on the owner's request (`event=quota-death owner=yes`). (not yet practiced)
 
 ## Handoff
