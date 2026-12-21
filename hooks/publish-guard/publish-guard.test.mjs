@@ -770,9 +770,12 @@ test('[worker-role] PowerShell lines with no git or gh (a value statement, an as
   for (const cmd of ['"x"; git push origin main', "$env:NODE_ENV='x'; node a.js; git push"]) workerDenied(send(cmd, { env: W, mode: 'enforce', ...PS }), cmd, REASON_PUBLISH);
 });
 test('[worker-role] a Git Bash line with MSYS_NO_PATHCONV=1 before a read-only wsl git command is allowed; the same prefix before a push is denied', () => {
-  const r = send('MSYS_NO_PATHCONV=1 wsl -d Ubuntu --exec git -C /home/x/items status --short', { env: W, mode: 'enforce' });
-  assert.notEqual(r.decision?.permissionDecision, 'deny');
-  assert.deepEqual(workerRows(r).map((l) => [l.verdict, l.class]), [['info', 'read-only']]);
+  for (const cmd of ['MSYS_NO_PATHCONV=1 wsl -d Ubuntu --exec git -C /home/x/items ls-files --eol STATUS.md', 'MSYS_NO_PATHCONV=1 wsl -d Ubuntu --exec git -C /home/x/items status --short']) {
+    const r = send(cmd, { env: W, mode: 'enforce' });
+    assert.notEqual(r.decision?.permissionDecision, 'deny', cmd);
+    assert.deepEqual(workerRows(r).map((l) => [l.verdict, l.class]), [['info', 'read-only']], cmd);
+  }
+  for (const cmd of ['GIT_EXTERNAL_DIFF=x git diff', 'MSYS_NO_PATHCONV=1 GIT_PAGER=x git log']) workerDenied(send(cmd, { env: W, mode: 'enforce' }), cmd, REASON_OTHER);
   for (const cmd of ['MSYS_NO_PATHCONV=1 wsl -d Ubuntu --exec git -C /home/x/items push', 'MSYS_NO_PATHCONV=1 git push origin main']) workerDenied(send(cmd, { env: W, mode: 'enforce' }), cmd, REASON_PUBLISH);
 });
 test('[worker-role] every decision is logged with the pane, the trigger, a class and the subcommand word, and the log holds no command text or path', () => {

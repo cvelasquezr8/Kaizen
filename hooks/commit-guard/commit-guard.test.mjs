@@ -920,7 +920,7 @@ test('[worker-role] a Git Bash line with MSYS_NO_PATHCONV=1 before a read-only w
     assert.notEqual(r.decision?.permissionDecision, 'deny', cmd);
     assert.deepEqual(workerRows(r).map((l) => [l.verdict, l.class]), [['info', 'read-only']], cmd);
   }
-  for (const cmd of ['MSYS_NO_PATHCONV=1 git commit -m y', 'GIT_EXTERNAL_DIFF=x git diff']) workerDenied(await send(cmd, { env: W }), cmd, cmd.includes('commit') ? REASON_COMMIT : undefined);
+  for (const cmd of ['MSYS_NO_PATHCONV=1 git commit -m y', 'GIT_EXTERNAL_DIFF=x git diff']) workerDenied(await send(cmd, { env: W }), cmd, cmd.includes('commit') ? REASON_COMMIT : REASON_OTHER);
 });
 test('[worker-role] every decision is logged with the pane, the trigger, a class and the subcommand word, and the log holds no command text or path', async () => {
   const allowed = await send('git -C "/secret/my repo" log --grep needle', { env: { ...W, KAIZEN_PANE: 'run7-2' } });

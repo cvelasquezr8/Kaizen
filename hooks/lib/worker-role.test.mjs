@@ -195,6 +195,9 @@ const R9_DENY = [
   'MSYS_NO_PATHCONV=1 GIT_PAGER=x git log', 'GIT_PAGER=x MSYS_NO_PATHCONV=1 git log', 'MSYS_NO_PATHCONV=1 MSYS_NO_PATHCONV=1 git status',
   'MSYS_NO_PATHCONV=$X git status', 'MSYS_NO_PATHCONV="1" git status', 'MSYS_NO_PATHCONV=1; git status', 'MSYS_NO_PATHCONV=1 env git status',
   'MSYS_NO_PATHCONV=1 wsl -d Ubuntu git status', 'MSYS_NO_PATHCONV=1 wsl -d Ubuntu --exec git -C /home/x diff --ext-diff',
+  'MSYS2_ARG_CONV_EXCL=x git status', 'MSYS=x git status', 'msys_no_pathconv=1 git status', 'MSYS_NO_PATHCONV=1 GIT_DIR=/tmp/x git status',
+  'MSYS_NO_PATHCONV=1 wsl -d Ubuntu --exec env GIT_PAGER=x git log', 'MSYS_NO_PATHCONV=1 git -c core.pager=x log', 'MSYS_NO_PATHCONV=1 exec git status',
+  'MSYS_NO_PATHCONV=1 | git status', 'MSYS_NO_PATHCONV=1 git status | sh', 'MSYS_NO_PATHCONV=1 git status && git push', 'MSYS_NO_PATHCONV=1\r\ngit status',
 ];
 test('workerCheck r9: a leading MSYS_NO_PATHCONV assignment before a read-only git or gh line is allowed; any other assignment, a write or PowerShell stays denied', () => {
   for (const [c, head] of R9_ALLOW) assert.deepEqual(verdict(c), ['allow', head === 'pr' ? 'gh-read' : 'read-only', head, 'other'], c);
