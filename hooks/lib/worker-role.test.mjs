@@ -144,7 +144,7 @@ test('workerCheck r7: a PowerShell variable assigned a quoted value gets no deci
 // name), and a plain quoted argument of a launcher can neither expand nor split into another program name. Lines with no mention
 // in that shape get no decision; a run-time command name, an escape a launched program reads, or git in any segment stays denied.
 const R8_PASS_PS = [
-  'node C:/Projects/Kaizen/tools/memcheck/memcheck.mjs --need 4; "exit=$LASTEXITCODE"',
+  'node C:/repo/tools/memcheck/memcheck.mjs --need 4; "exit=$LASTEXITCODE"',
   "$env:NODE_ENV='development'; $p = Start-Process -FilePath node -ArgumentList 'node_modules/@nestjs/cli/bin/nest.js','start' -WorkingDirectory 'C:\\Projects\\app api' -PassThru; \"PID=$($p.Id)\"",
   "Start-Process -FilePath node -ArgumentList 'server.js' -WorkingDirectory 'C:/Projects/app'",
   '"done"', "'a', 'b'", '"PID=$($p.Id)"', "$env:NODE_ENV='development'", '$msg = "hello"; Write-Host $msg', "$p = 'C:/x'", '$x = "a$y"', '$x = "a(b)"',
@@ -160,7 +160,7 @@ const R8_DENY_PS = [
 // audit round 1: a drive-path string that Start-Process or cmd splits and a Linux shell (wsl without --exec) unescapes, the same
 // escape unquoted, and a Unicode quote that PowerShell reads as a closing quote
 const R8_DENY_R1_PS = [
-  "Start-Process wsl -ArgumentList '--cd','C:\\Projects\\Kaizen g\\it push origin main'", "Start-Process wsl -ArgumentList '--cd','C:\\x g\\it commit -am x'",
+  "Start-Process wsl -ArgumentList '--cd','C:\\repo g\\it push origin main'", "Start-Process wsl -ArgumentList '--cd','C:\\x g\\it commit -am x'",
   "cmd /c 'C:\\Windows\\System32\\wsl.exe g\\it push'", "powershell -c 'C:\\Windows\\System32\\wsl.exe g\\it commit -am x'",
   "Start-Process -FilePath cmd -ArgumentList '/c','C:\\Windows\\System32\\wsl.exe g\\it add .'", "cmd /c 'C:\\Windows\\System32\\wsl.exe -d Ubuntu g\\h pr create -f'",
   'wsl g\\it push', 'cmd /c C:\\Windows\\System32\\wsl.exe g\\it push',
@@ -184,8 +184,8 @@ test('workerCheck r8: a PowerShell value statement and plain quoted launcher arg
 });
 // r9: Git Bash needs MSYS_NO_PATHCONV=1 before wsl so it does not rewrite /home/... into a Windows path
 const R9_ALLOW = [
-  ['MSYS_NO_PATHCONV=1 wsl -d Ubuntu --exec git -C /home/x/workspace/items ls-files --eol STATUS.md', 'ls-files'],
-  ['MSYS_NO_PATHCONV=1 wsl -d Ubuntu --exec git -C /home/x/workspace/items status --short', 'status'],
+  ['MSYS_NO_PATHCONV=1 wsl -d Ubuntu --exec git -C /home/u/repo ls-files --eol STATUS.md', 'ls-files'],
+  ['MSYS_NO_PATHCONV=1 wsl -d Ubuntu --exec git -C /home/u/repo status --short', 'status'],
   ['MSYS_NO_PATHCONV=1 git status --short', 'status'],
   ['MSYS_NO_PATHCONV=1  wsl -d Ubuntu -e git -C /home/x log --oneline | head -5', 'log'],
   ['MSYS_NO_PATHCONV=1 wsl -d Ubuntu --exec gh pr view 12', 'pr'],
@@ -208,4 +208,123 @@ test('workerCheck r9: a leading MSYS_NO_PATHCONV assignment before a read-only g
   assert.equal(verdict('MSYS_NO_PATHCONV=1 wsl -d Ubuntu --exec gh pr create -f')?.[3], 'publish');
   // PowerShell has no assignment prefix: it runs MSYS_NO_PATHCONV=1 as a command
   assert.equal(workerCheck('MSYS_NO_PATHCONV=1 git status', 'powershell')?.decision, 'deny');
+});
+
+// alias carriers: a cmdlet or builtin that turns a word into a command (Set-Alias, an alias: or function: path, a globbed Get-Command,
+// sh alias and hash -p) can run git under a name the text never shows; denied with its own class, with or without a mention
+const AC = ['alias-carrier'];
+const AC_PS = [
+  'Set-Alias q (Get-Command g?t.exe)[0].Source; q push', 'Set-Alias q (Get-Command g?t.exe)[0].Source', 'New-Alias q notepad', 'sal q C:\\x\\y.exe', 'Set-Item alias:q C:\\x\\y.exe', 'ni function:q -Value {x}', 'gcm g?t.exe',
+  'SET-ALIAS q x', 'set-alias -Name q -Value x', 'nal q x', 'Import-Alias f.txt', 'ipal f.txt', 'Microsoft.PowerShell.Utility\\Set-Alias q x', 'Microsoft.PowerShell.Core\\Get-Command g?t.exe',
+  'Set-Item Alias:\\q C:\\x\\y.exe', 'Set-Item Microsoft.PowerShell.Core\\alias:q x', 'Set-Item Microsoft.PowerShell.Core\\Function:q x', "New-Item -Path 'function:q' -Value {x}", 'Get-ChildItem alias:', '$function:q = { 1 }', '${function:q}',
+  'Set-Item al`ias:q x', 'Get-Command g*', "Get-Command 'g?t.exe'", 'Get-Command g[i]t', 'gcm -Name g?t* -All', '1; Set-Alias q x', '(Set-Alias q x -PassThru)', 'if ($true) { sal q x }', '$x = Set-Alias q x -PassThru', 'Write-Output ok | Set-Alias q',
+  // a Get-Command argument that is built at run time can hold a glob
+  'Get-Command $n', 'gcm $env:X', 'Get-Command "$n"', "gcm '$n'", 'gcm $(Get-Content f)', 'Get-Command (Get-Content f)', 'gcm @p', 'gcm -Name $n -All', 'Get-Command ($a + $b)', 'gcm node, (Get-Content f)',
+];
+const AC_SH = ["alias q='/c/x/y'", 'hash -p /c/x/y q', 'alias q=x', 'FOO=1 alias q=x', 'ls; alias q=x', 'hash -rp /x q', 'true && hash -p /x/y q', '(alias q=x)'];
+const AC_PASS_PS = ['Get-Command node', 'Get-Alias', 'Set-Location C:\\x', 'gcm node', 'Get-Command -Name node -All', 'Get-Alias -Name ls', '(Get-Command node).Source', '$p = (Get-Command node).Source', 'Get-Command node | Select-Object Source', 'Get-ChildItem C:\\x', 'Write-Output alias', 'Write-Output sal', 'Get-Command Set-Alias'];
+const AC_PASS_SH = ['alias', 'alias q', 'alias -p', 'hash', 'hash -r', 'hash git2', 'echo alias q=x'];
+test('workerCheck: an alias carrier is denied with its own class in a worker pane, with or without a mention', () => {
+  for (const c of AC_PS) assert.deepEqual(dc(c, 'powershell'), ['deny', ...AC], c);
+  for (const c of AC_SH) assert.deepEqual(dc(c, 'sh'), ['deny', ...AC], c);
+  assert.deepEqual(verdict('Set-Alias q (Get-Command g?t.exe)[0].Source; q push', 'powershell'), ['deny', 'alias-carrier', 'other', 'other']);
+  // the deny text still names a commit or a push when the line holds one
+  assert.equal(workerCheck('Set-Alias q x; git push origin main', 'powershell').kind, 'publish');
+  assert.equal(workerCheck('Set-Alias q x; git commit -m y', 'powershell').kind, 'commit');
+  assert.equal(workerCheck('alias q=x; git push', 'sh').kind, 'publish');
+});
+test('workerCheck: reading aliases, a Get-Command without a glob and text that only holds the words get no alias-carrier decision', () => {
+  for (const c of AC_PASS_PS) assert.equal(workerCheck(c, 'powershell'), null, c);
+  for (const c of AC_PASS_SH) assert.equal(workerCheck(c, 'sh'), null, c);
+  // sh has no alias: or function: drive and no PowerShell cmdlets
+  for (const c of ['Set-Alias q x', 'sal q x', 'gcm g?t', 'ls alias:q']) assert.notDeepEqual(dc(c, 'sh'), ['deny', ...AC], c);
+  for (const c of ['git status', "git log --grep 'a b'", "git -C 'C:\\repo' status"]) for (const sh of ['sh', 'powershell']) assert.equal(workerCheck(c, sh).decision, 'allow', `${sh}: ${c}`);
+});
+test('workerFinding: an alias-carrier deny keeps the general text and names its own recovery', () => {
+  const worker = { trigger: 'role' };
+  const f = workerFinding(workerCheck('Set-Alias q x', 'powershell'), 'commit', worker);
+  assert.deepEqual([f.verdict, f.reason, f.class, f.head], ['deny', WORKER_REASONS.other, 'alias-carrier', 'other']);
+  assert.match(f.recover, /^ask the hub; .*alias/);
+  assert.notEqual(f.recover, workerFinding(workerCheck('git push', 'sh'), 'commit', worker).recover);
+});
+
+// a quoted PowerShell argument that ends in a backslash: PowerShell re-quotes a native argument, so the closing quote can be read as an
+// escaped quote and the next words merge or split; the argument is not plain and is not literal for a launcher
+const BS_DENY_PS = ["git log --grep 'a b\\' ' --output=x", "git log --grep 'a b\\' ' --output=x'", "gh api 'repos/x\\' ' --method=PATCH'", "git log --grep 'a\\'", "git log --grep='a\\'", 'git log --grep "a\\"', "gh api 'repos/x\\'", "git -C 'C:\\x\\' status", "git log -- 'C:\\x\\'"];
+test('workerCheck: a PowerShell quoted argument that ends in a backslash is off the allowlist', () => {
+  for (const c of BS_DENY_PS) assert.deepEqual(dc(c, 'powershell'), NOT_ALLOWLISTED, c);
+  // sh does not re-quote: the same text is still on the allowlist; an unquoted trailing backslash is a plain path
+  for (const c of ["git log --grep 'a b\\'", "git -C 'C:\\x\\' status"]) assert.equal(workerCheck(c, 'sh').decision, 'allow', c);
+  assert.equal(workerCheck('git -C C:\\x\\ status', 'powershell').decision, 'allow');
+  assert.equal(workerCheck("git log --grep 'a b'", 'powershell').decision, 'allow');
+  assert.equal(workerCheck("git -C 'C:\\repo' status", 'powershell').decision, 'allow');
+});
+test('workerCheck: a launcher argument that ends in a backslash is not literal in PowerShell', () => {
+  for (const c of ["Start-Process -FilePath node -ArgumentList 'a.js' -WorkingDirectory 'C:\\app\\'", "Start-Process node -ArgumentList 'a\\'", "Start-Process node -ArgumentList 'a.js','C:\\x\\'", 'Start-Process node -ArgumentList "C:\\x\\"']) assert.deepEqual(dc(c, 'powershell'), NON_LITERAL, c);
+  for (const c of ["Start-Process -FilePath node -ArgumentList 'a.js' -WorkingDirectory 'C:\\app'", "Start-Process node -ArgumentList 'C:\\x\\y.js'"]) assert.equal(workerCheck(c, 'powershell'), null, c);
+});
+// a script block opens a new command position; New-PSDrive on the Alias or Function provider; a piped or splatted Get-Command; sh wrappers
+// of alias and hash and the BASH_CMDS and BASH_ALIASES tables; a substitution inside double quotes and inside a group
+const BLOCK_PS = [
+  '1 | % { Set-Alias q x }; q push', '1 | ForEach-Object { New-Alias q x }', 'ForEach-Object -Process { sal q x } -InputObject 1', 'Where-Object { sal q x }',
+  'New-Module -ScriptBlock { Set-Alias q x -Scope Global } | Import-Module', '1 | % { gcm g?t.exe }', 'try { sal q x } finally {}', 'do { sal q x } while ($false)', 'switch (1) { 1 { sal q x } }',
+  'try { 1 } catch { sal q x }', 'try { 1 } finally { sal q x }', 'trap { sal q x }', 'begin { 1 } process { sal q x } end { 1 }', '& { sal q x }', '1 | % { 2 | % { sal q x } }',
+];
+const PSDRIVE_PS = [
+  "New-PSDrive -Name zz -PSProvider Alias -Root ''", "ndr zz Function ''", "mount zz alias ''", "New-PSDrive zz $p ''", "New-PSDrive -Name zz -PSProvider 'Function' -Root ''",
+  'New-PSDrive -Name zz -PSProvider:Alias -Root ""', "New-PSDrive zz Microsoft.PowerShell.Core\\Alias ''", 'NEW-PSDRIVE zz ALIAS ""', 'New-PSDrive -Name zz -PSProvider $p -Root x',
+  '$p = "Alias"; New-PSDrive zz $p ""', 'New-PSDrive @a', 'Microsoft.PowerShell.Management\\New-PSDrive zz Alias x', 'ndr zz (Get-Content f) x', "New-PSDrive -PSProvider ('Ali'+'as') -Name zz -Root ''",
+];
+const PIPED_GCM_PS = ["'g?t.exe' | Get-Command", '$n | gcm', "'node' | gcm", '1 | gcm node', "Write-Output x | Get-Command -Name y", "'a' | Out-Null; 'g?t' | gcm", '(1 | gcm)'];
+const SPLAT_GCM_PS = ['Get-Command @($n)', 'gcm @($n)', 'gcm @(1)', 'gcm node, @($n)'];
+const SUBST_PS = ['"$(Set-Alias q x; q push)"', 'Write-Output "$(sal q x)"', '"a $(gcm g?t.exe) b"'];
+const BLOCK_SH = [
+  'builtin hash -p /x q', 'command hash -p /x q', 'builtin alias q=x', 'command alias q=x', 'command -- alias q=x', 'builtin builtin alias q=x', 'BASH_CMDS[q]=/x/y', 'printf -v "BASH_CMDS[q]" %s /x',
+  'BASH_CMDS+=([q]=/x)', 'declare -A BASH_CMDS', 'BASH_ALIASES[q]=x', 'alias $(true) q=x', 'hash $(true) -p /x q', 'alias `true` q=x',
+];
+const BLOCK_PASS_PS = [
+  "New-PSDrive -Name t -PSProvider FileSystem -Root C:\\x", 'ndr t FileSystem C:\\x', 'New-PSDrive -Name t -PSProvider FileSystem -Root $p', 'New-PSDrive -Name t -PSProvider Microsoft.PowerShell.Core\\FileSystem -Root C:\\x',
+  'New-PSDrive -Name r -PSProvider Registry -Root HKLM:\\Software', "mount t 'FileSystem' C:\\x", 'Get-PSDrive', 'Write-Output myalias:x', 'Get-ChildItem xfunction:y',
+  '1 | Out-Null; Get-Command node', '(Get-Date | Out-Null); gcm node', '$x = (1 | Out-Null); gcm node', 'Get-Date | Out-Null\nGet-Command node', "1 | % { 'a' }", 'Get-ChildItem | Where-Object { $_.Name -eq "x" }',
+  '1 | % { $_ * 2 }', 'try { Get-Date } catch { Write-Output "no" }',
+];
+const BLOCK_PASS_SH = ['command -v node', 'builtin echo hi', 'command hash -r', 'builtin alias', 'command alias q', 'echo BASH_CMD', 'command git2'];
+test('workerCheck: an alias carrier inside a script block, a PowerShell drive on the Alias or Function provider, a piped or splatted Get-Command and the sh wrappers are denied', () => {
+  for (const c of [...BLOCK_PS, ...PSDRIVE_PS, ...PIPED_GCM_PS, ...SPLAT_GCM_PS, ...SUBST_PS]) assert.deepEqual(dc(c, 'powershell'), ['deny', ...AC], c);
+  for (const c of BLOCK_SH) assert.deepEqual(dc(c, 'sh'), ['deny', ...AC], c);
+});
+test('workerCheck: a drive on another provider, a Get-Command that opens its pipeline and plain script blocks get no decision', () => {
+  for (const c of BLOCK_PASS_PS) assert.equal(workerCheck(c, 'powershell'), null, c);
+  for (const c of BLOCK_PASS_SH) assert.equal(workerCheck(c, 'sh'), null, c);
+});
+// a closing brace is never an argument or a command word; a glued { opens a block like a spaced one; the pipe survives a newline and a block
+// comment; & or . followed by a group; -Param: value; common parameters with a value
+const BRACE_PASS_PS = [
+  'if ($x) { Get-Command node }', '1 | % { gcm node }', 'try { Get-Command node } catch {}', 'try { Remove-Item x } catch { }', 'Get-ChildItem | ForEach-Object { }', '1 | % {gcm node}', '1 | % {$_}', 'if ($x) { gcm node } else { gcm node }',
+  'New-PSDrive -Name t -PSProvider: FileSystem -Root C:\\x', 'ndr -ea 0 zz FileSystem C:\\x', 'New-PSDrive -ErrorAction SilentlyContinue -Name t -PSProvider FileSystem -Root C:\\x', 'ndr -ov o zz FileSystem C:\\x',
+  '& node -v', "'a' | Out-Null\nGet-Command node", "'a' | Out-Null <# c #>\nGet-Command node", '<# c #> Get-Command node',
+];
+const BRACE_DENY_PS = [
+  // the comma forms keep a second block open after an empty one
+  'ForEach-Object -Begin {},{ sal g cmd }', '$b = {},{ sal g cmd }', '{} ,{ sal g cmd }', '1 | % -Begin {} ,{ sal g cmd }',
+  // a { glued to the word before it
+  "function q{ sal g g''it }; q; g push", 'filter q{ sal g cmd }', 'Start-Job -ScriptBlock:{ sal g cmd }', '1 | ForEach-Object -Process:{ gcm g?t.exe }', 'if($x){ sal q x }', 'try{ sal q x }finally{}',
+  // the pipe continues on the next line and behind a block comment
+  "'g?t.exe' |\nGet-Command | Select-Object -ExpandProperty Source", "'g?t.exe' |\r\nGet-Command", "'node' | <# c #> Get-Command", "'node' |\n\n# x\nGet-Command", "'g?t' | & Get-Command", '1 | & { sal q x }',
+  // -Param: value and common parameters with a value
+  'New-PSDrive -Name t -PSProvider: Alias -Root x', 'New-PSDrive -Name t -PSProvider: $p -Root x', 'ndr -ea 0 zz $p \'\'', "New-PSDrive -ErrorAction 0 zz $p ''", "ndr -ev e zz $p ''", "ndr -ErrorAction:Stop zz $p ''", "ndr -InformationAction Ignore zz $p ''",
+  "ndr -pv x zz $p ''", "ndr -wa 0 -ov o zz $p ''",
+  // openers inside a block, and the case of command and drive names
+  '1 | % { begin { sal q x } process { sal q x } end { sal q x } }', '& { begin { sal q x } }', 'GET-COMMAND g?t.exe', 'Get-COMMAND $n', 'Get-Item ALIAS:q', 'Get-Item FUNCTION:q', "NDR zz ALIAS ''",
+];
+const GROUP_CALL_PS = ['& (gcm sal) q cmd', '& (Get-Alias sal).ReferencedCommand q cmd', '. (gcm sal) q cmd', '&(gcm sal) q cmd', '1 | & (gcm sal) q cmd', '& $(gcm sal) q cmd'];
+test('workerCheck: a closing brace, -Param: value and common parameters with a value read like their spaced forms', () => {
+  for (const c of BRACE_PASS_PS) assert.equal(workerCheck(c, 'powershell'), null, c);
+  for (const c of BRACE_DENY_PS) assert.deepEqual(dc(c, 'powershell'), ['deny', ...AC], c);
+});
+test('workerCheck: the call operator or dot followed by a group is not a literal command; a literal name or path is as before', () => {
+  for (const c of GROUP_CALL_PS) assert.deepEqual(dc(c, 'powershell'), NON_LITERAL, c);
+  assert.deepEqual(dc("& 'C:\\x\\y.exe' a", 'powershell'), NON_LITERAL);
+  assert.equal(workerCheck('& node -v', 'powershell'), null);
+  assert.equal(workerCheck('. ./setup.ps1', 'powershell'), null);
 });

@@ -838,7 +838,7 @@ const W = { KAIZEN_ROLE: 'worker' };
 const workerRows = (r) => r.log.filter((l) => l.guard === 'commit-guard' && l.rule === 'worker-role');
 // PowerShell lines a worker pane runs that hold no git or gh: a value statement, an assignment, Start-Process with quoted arguments
 const PS_NO_GIT = [
-  'node C:/Projects/Kaizen/tools/memcheck/memcheck.mjs --need 4; "exit=$LASTEXITCODE"',
+  'node C:/repo/tools/memcheck/memcheck.mjs --need 4; "exit=$LASTEXITCODE"',
   "$env:NODE_ENV='development'; $p = Start-Process -FilePath node -ArgumentList 'node_modules/@nestjs/cli/bin/nest.js','start' -WorkingDirectory 'C:\\Projects\\app' -PassThru; \"PID=$($p.Id)\"",
 ];
 // a worker-role deny: exit 0, one deny row with a fixed reason, and no other rule of the guard answered
@@ -1029,4 +1029,61 @@ test('[worker-role] r6: wsl needs --exec, a PowerShell quote cannot hide a quote
 test('[worker-role] r7: a PowerShell variable assigned a quoted value gets no decision; a call through a globbed path is denied', async () => {
   for (const cmd of T_VALUE_PS) assert.deepEqual(workerRows(await send(cmd, { env: W, tool: 'PowerShell' })), [], `powershell: ${cmd}`);
   for (const cmd of T_ASSIGN_CALL) workerDenied(await send(cmd, { env: W, tool: 'PowerShell' }), `powershell: ${cmd}`);
+});
+
+// alias carriers (a name that turns into a command, so a literal-looking word can run git) and a PowerShell quoted argument that ends in a backslash
+const ALIAS_CARRIER_PS = [
+  'Set-Alias q (Get-Command g?t.exe)[0].Source; q push', 'Set-Alias q (Get-Command g?t.exe)[0].Source', 'New-Alias q notepad', 'sal q C:\\x\\y.exe', 'Set-Item alias:q C:\\x\\y.exe', 'ni function:q -Value {x}', 'gcm g?t.exe', 'Get-Command $n', 'gcm (Get-Content f)',
+  '1 | % { Set-Alias q x }; q push', '1 | ForEach-Object { New-Alias q x }', 'ForEach-Object -Process { sal q x } -InputObject 1', 'Where-Object { sal q x }', 'New-Module -ScriptBlock { Set-Alias q x -Scope Global } | Import-Module',
+  '1 | % { gcm g?t.exe }', 'try { sal q x } finally {}', 'do { sal q x } while ($false)', 'switch (1) { 1 { sal q x } }',
+  "New-PSDrive -Name zz -PSProvider Alias -Root ''", "ndr zz Function ''", "mount zz alias ''", "New-PSDrive zz $p ''",
+  "'g?t.exe' | Get-Command", '$n | gcm', 'Get-Command @($n)', 'gcm @($n)', '"$(Set-Alias q x; q push)"',
+  'ForEach-Object -Begin {},{ sal g cmd }', "function q{ sal g g''it }; q; g push", 'Start-Job -ScriptBlock:{ sal g cmd }', "'g?t.exe' |\nGet-Command | Select-Object -ExpandProperty Source", "'node' | <# c #> Get-Command",
+  "ndr -ea 0 zz $p ''", 'New-PSDrive -Name t -PSProvider: Alias -Root x',
+];
+const ALIAS_CARRIER_SH = [
+  "alias q='/c/x/y'", 'hash -p /c/x/y q', 'builtin hash -p /x q', 'command hash -p /x q', 'builtin alias q=x', 'command alias q=x', 'BASH_CMDS[q]=/x/y', 'printf -v "BASH_CMDS[q]" %s /x', 'BASH_CMDS+=([q]=/x)', 'declare -A BASH_CMDS',
+  'BASH_ALIASES[q]=x', 'alias $(true) q=x', 'hash $(true) -p /x q',
+];
+const TRAILING_BACKSLASH_PS = ["git log --grep 'a b\\' ' --output=x", "git log --grep 'a b\\' ' --output=x'", "gh api 'repos/x\\' ' --method=PATCH'"];
+const ALLOWED_LINES = ['git status', "git log --grep 'a b'", "git -C 'C:\\repo' status"];
+const NO_DECISION_PS = ['Get-Command node', 'Get-Alias', 'Set-Location C:\\x', '(Get-Command node).Source', 'New-PSDrive -Name t -PSProvider FileSystem -Root C:\\x', 'Write-Output myalias:x', '1 | Out-Null; Get-Command node', "1 | % { 'a' }", 'if ($x) { Get-Command node }', 'try { Remove-Item x } catch { }', 'New-PSDrive -Name t -PSProvider: FileSystem -Root C:\\x', 'ndr -ea 0 zz FileSystem C:\\x', '& node -v'];
+const NON_LITERAL_CALL_PS = ['& (gcm sal) q cmd', '. (gcm sal) q cmd', '& (Get-Alias sal).ReferencedCommand q cmd'];
+test('[worker-role] an alias carrier is denied with the general text, its own class and its own recovery', async () => {
+  for (const [tool, list] of [['PowerShell', ALIAS_CARRIER_PS], ['Bash', ALIAS_CARRIER_SH]]) {
+    for (const cmd of list) {
+      const r = await send(cmd, { env: W, tool });
+      workerDenied(r, `${tool}: ${cmd}`, REASON_OTHER);
+      assert.equal(workerRows(r)[0].class, 'alias-carrier', cmd);
+      assert.match(r.decision.permissionDecisionReason, /does not define aliases or functions/, cmd);
+    }
+  }
+});
+test('[worker-role] a PowerShell quoted argument that ends in a backslash is denied as not allowlisted; the same text in sh stays on the allowlist', async () => {
+  for (const cmd of TRAILING_BACKSLASH_PS) {
+    const r = await send(cmd, { env: W, tool: 'PowerShell' });
+    workerDenied(r, cmd);
+    assert.equal(workerRows(r)[0].class, 'not-allowlisted', cmd);
+  }
+  workerAllowed(await send("git log --grep 'a b\\'", { env: W }), 'sh: trailing backslash');
+});
+test('[worker-role] the call operator or dot followed by a group is denied as a non-literal command word', async () => {
+  for (const cmd of NON_LITERAL_CALL_PS) {
+    const r = await send(cmd, { env: W, tool: 'PowerShell' });
+    workerDenied(r, cmd, REASON_OTHER);
+    assert.equal(workerRows(r)[0].class, 'non-literal', cmd);
+  }
+});
+test('[worker-role] plain read-only lines stay allowed and alias reads get no decision next to the alias-carrier rule', async () => {
+  for (const cmd of ALLOWED_LINES) for (const tool of ['Bash', 'PowerShell']) workerAllowed(await send(cmd, { env: W, tool }), `${tool}: ${cmd}`);
+  for (const cmd of NO_DECISION_PS) assert.deepEqual(workerRows(await send(cmd, { env: W, tool: 'PowerShell' })), [], cmd);
+});
+test('[worker-role] a main session gets the same decision for the alias-carrier and trailing-backslash lines: no worker row', async () => {
+  for (const [tool, list] of [['PowerShell', [...ALIAS_CARRIER_PS, ...TRAILING_BACKSLASH_PS, ...ALLOWED_LINES, ...NO_DECISION_PS, ...NON_LITERAL_CALL_PS]], ['Bash', [...ALIAS_CARRIER_SH, ...ALLOWED_LINES]]]) {
+    for (const cmd of list) {
+      const r = await send(cmd, { env: {}, tool });
+      assert.deepEqual(workerRows(r), [], `${tool}: ${cmd}`);
+      assert.deepEqual([r.decision?.permissionDecision ?? 'none', ...r.log.filter((l) => l.verdict !== 'info').map((l) => l.rule)], ['none'], `${tool}: ${cmd}`);
+    }
+  }
 });

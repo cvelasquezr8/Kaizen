@@ -17,7 +17,8 @@
 //   R4  the allowlist is one read-only git or gh command, optionally behind a PowerShell `$name = `, an sh `MSYS_NO_PATHCONV=<letters or digits> `
 //       or `wsl -d <distro> --exec` (or `-e`) prefix
 //       and optionally followed by one inert pipe, with only plain or safely quoted arguments;
-//   R5  a line with no mention and literal command words gets nothing from this rule.
+//   R5  a line with no mention and literal command words gets nothing from this rule;
+//   R7  an alias carrier is denied with or without a mention: a command that turns a word into a command (see aliasCarrier).
 // The allow answer is an info row only: both guards run their own rules after it.
 import path from 'node:path';
 import { parse, gitArgs } from './shell-parse.mjs';
@@ -61,7 +62,8 @@ const LAUNCHERS = new Set(['nice', 'nohup', 'timeout', 'xargs', 'env', 'sudo', '
 // line with its backslashes removed when it looks for a mention.
 const SAFE_QUOTED = /^,?(?:'[^']*'|"[^"]*")(?:,(?:'[^']*'|"[^"]*"))*,?$/;
 const SAFE_BODY = /^(?:[A-Za-z]:\\[\w \\/.:=@,+#-]*|[\w ./:=@,+#-]*)$/;
-const safeQuoted = (w) => SAFE_QUOTED.test(w) && w.match(/'[^']*'|"[^"]*"/g).every((q) => SAFE_BODY.test(q.slice(1, -1)));
+// A backslash before the closing quote is read by PowerShell as an escaped quote when it hands the argument to a native program.
+const safeQuoted = (w) => SAFE_QUOTED.test(w) && w.match(/'[^']*'|"[^"]*"/g).every((q) => !q.endsWith('\\' + q.at(-1)) && SAFE_BODY.test(q.slice(1, -1)));
 const argLiteral = (w, ps) => (ps && safeQuoted(w)) || (!/[$`*?\[\]{}!"']|@\(/.test(w) && (ps || !w.includes('\\') || /^[A-Za-z]:[\\/]/.test(w)));
 const ASSIGN = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const PS_VAR = /^\$[A-Za-z_][\w:.]*$/;
@@ -76,8 +78,9 @@ function literalWord(w, shell, afterCall) {
 }
 
 // Scans raw text for the command word of every segment; returns true when one is not literal. Quoted text is skipped, except for a
-// substitution inside double quotes, which is scanned as its own line.
-function badCommandWord(text, shell, launchers = false) {
+// substitution inside double quotes, which is scanned as its own line. When segs is an array, every command word is pushed to it as
+// { cmd, args } (the raw words of its segment), up to the point where the scan stops.
+function badCommandWord(text, shell, launchers = false, segs = null) {
   const ps = shell === 'powershell';
   let atStart = true;
   let afterCall = false;
@@ -85,16 +88,27 @@ function badCommandWord(text, shell, launchers = false) {
   let word = '';
   const open = []; // the command position outside each open ( or backtick
   let launcher = false; // R6: the command word of this segment starts another program, so its words must be literal too
+  let cur = null; // the segment that collects its words in segs
+  let piped = false; // the next command word gets the output of an earlier command through a pipe
+  const blocks = []; // the segment that was collecting words outside each open script block
+  let afterPipe = false; // a | was the last token, so the pipe goes on across a newline
   const end = () => {
     if (!word) return false;
     const w = word;
     word = '';
+    afterPipe = false;
     if (!atStart) {
+      if (ps && w === '}') { cur = blocks.length ? blocks.pop() : null; return false; } // a closing brace ends a block: it is not an argument of the command before it
       if (expectOp) { expectOp = false; if (/^[+\-*\/%]?=$/.test(w)) atStart = true; }
+      cur?.args.push(w);
+      if (ps && w === '{') { blocks.push(cur); atStart = true; piped = false; } // a script block starts a command position of its own
       return launchers && launcher && !argLiteral(w, ps);
     }
+    cur = null;
     if (!ps && SH_START.has(w)) return false;
     if (ps && w === '.') { afterCall = true; launcher = true; return false; } // dot-sourcing: the next word is a command
+    if (ps && w === '{') { piped = false; blocks.push(cur); }
+    if (ps && w === '}') { cur = blocks.length ? blocks.pop() : null; return false; } // a lone closing brace (an empty block, or one that follows ;) is not a command word
     if (ps && (w === '{' || w === 'if' || w === 'else' || w === 'elseif' || w === 'while' || w === 'foreach')) return false;
     if (!ps && SH_NOT_START.has(w)) { atStart = false; return false; }
     if (!ps && ASSIGN.test(w)) return false;
@@ -108,6 +122,7 @@ function badCommandWord(text, shell, launchers = false) {
       // around it (Start-Process ("gi"+"t") push), so it must stay literal.
       if (!afterCall && !open.length && (w[0] === '"' || w[0] === "'")) { atStart = false; return false; }
     }
+    if (segs) segs.push(cur = { cmd: w, args: [], piped });
     const lit = literalWord(w, shell, afterCall);
     if (launchers && LAUNCHERS.has(base(w))) launcher = true;
     atStart = false;
@@ -126,7 +141,7 @@ function badCommandWord(text, shell, launchers = false) {
           let depth = 1;
           let k = j + 2;
           for (; k < text.length && depth > 0; k++) { if (text[k] === '(') depth++; else if (text[k] === ')') depth--; }
-          if (badCommandWord(text.slice(j + 2, k - 1), shell, launchers)) return true;
+          if (badCommandWord(text.slice(j + 2, k - 1), shell, launchers, segs)) return true;
           word += text.slice(j, k);
           j = k - 1;
           continue;
@@ -134,7 +149,7 @@ function badCommandWord(text, shell, launchers = false) {
         if (!ps && text[j] === '`') {
           const e = text.indexOf('`', j + 1);
           const stop = e < 0 ? text.length : e;
-          if (badCommandWord(text.slice(j + 1, stop), shell, launchers)) return true;
+          if (badCommandWord(text.slice(j + 1, stop), shell, launchers, segs)) return true;
           word += text.slice(j, stop + 1);
           j = stop;
           continue;
@@ -145,39 +160,122 @@ function badCommandWord(text, shell, launchers = false) {
       i = j;
       continue;
     }
+    if (ps && ch === '<' && text[i + 1] === '#' && !word) { const e = text.indexOf('#>', i + 2); i = e < 0 ? text.length : e + 1; continue; } // a block comment
     if (ch === '#' && !word) { const e = text.indexOf('\n', i); i = e < 0 ? text.length : e - 1; continue; }
     if (ch === '\\' && !ps && i + 1 < text.length) { word += text.slice(i, i + 2); i++; continue; }
     if (ps && ch === '`') { word += text.slice(i, i + 2); i++; continue; }
     if (/[ \t\r]/.test(ch)) { if (end()) return true; continue; }
     if (/[;|\n(){}]/.test(ch) || (!ps && ch === '`') || (ch === '&')) {
-      if ((ch === '(') && /(?:@|!)$/.test(word)) return true; // @(...) and !(...) in front of a command
+      if ((ch === '(') && /(?:@|!)$/.test(word)) { // @(...) and !(...) in front of a command
+        if (cur && !atStart) cur.args.push(word); // still an argument of the command around it, so Get-Command @($n) is seen
+        return true;
+      }
       if (ch === '{' || ch === '}') {
-        // a lone { or } is a block keyword; inside a word it is a brace expansion and stays part of the word
-        if (word) { word += ch; continue; }
+        // a lone { or } is a block keyword; inside an sh word it is a brace expansion and stays part of the word. In PowerShell a { after a
+        // word (q{, -Process:{, {},{) opens a script block, unless the word is @ or $ (a hash literal, ${name}); a } closes the block, unless
+        // the word holds an open @{ or ${.
+        if (word) {
+          const unclosed = (word.match(/\{/g) ?? []).length > (word.match(/\}/g) ?? []).length;
+          if (!ps || (ch === '{' ? /[@$]$/.test(word) : unclosed)) { word += ch; continue; }
+          if (end()) return true;
+        }
         if (ch === '{') { word = '{'; if (end()) return true; continue; }
         word = '}'; if (end()) return true; atStart = false; continue;
       }
       if (end()) return true;
+      if (ps && ch === '(' && afterCall && atStart) return true; // & or . followed by a group: the invoked command is not a literal name
       if (ch === '(' || (!ps && ch === '`')) {
-        if (!ps && ch === '`' && open.at(-1)?.bt) { atStart = open.pop().atStart; continue; } // the closing backtick
+        if (!ps && ch === '`' && open.at(-1)?.bt) { const o = open.pop(); atStart = o.atStart; cur = o.cur; piped = o.piped; continue; } // the closing backtick
         // a substitution that is itself the command word builds the command at run time
         if (!ps && ch === '`' && atStart) return true;
-        open.push({ atStart, bt: ch === '`' });
+        if (cur && !atStart && ch === '(') cur.args.push('('); // a group in an argument position is part of that argument
+        open.push({ atStart, bt: ch === '`', cur, piped });
+        piped = false;
         atStart = true;
         expectOp = false;
         continue;
       }
-      if (ch === ')') { atStart = open.length ? open.pop().atStart : true; expectOp = false; continue; }
+      if (ch === ')') { const o = open.pop(); atStart = o ? o.atStart : true; if (o) cur = o.cur; piped = o ? o.piped : false; expectOp = false; continue; }
       atStart = true;
       expectOp = false;
       launcher = ps && ch === '&' && text[i + 1] !== '&';
       afterCall = launcher;
+      // a single | pipes into the next command; the call operator & keeps the pipe; anything else starts a new pipeline
+      const single = text[i + 1] !== ch;
+      if (ch === '|') { piped = single; afterPipe = single; } else if (ch === '&' && ps && single) { /* the call operator keeps the pipe */ } else if (ch === '\n' && ps && afterPipe) { /* a trailing | goes on in the next line */ } else { piped = false; afterPipe = false; }
       if ((ch === '&' || ch === '|') && text[i + 1] === ch) i++;
       continue;
     }
     word += ch;
   }
   return end();
+}
+
+// ---- R7: alias carriers --------------------------------------------------------------------------------------------------------
+// A command that turns a word into a command lets a literal-looking name run git: PowerShell Set-Alias and friends, anything that
+// names the alias: or function: drive, a drive made on the Alias or Function provider (New-PSDrive), a Get-Command that resolves a glob
+// (g?t.exe), takes an argument built at run time (a variable, a group, a splat) or receives pipeline input and, in sh, alias with a
+// definition, hash -p (also behind builtin or command) and the BASH_CMDS and BASH_ALIASES tables.
+const ALIAS_CMDS = new Set(['set-alias', 'new-alias', 'sal', 'nal', 'import-alias', 'ipal']);
+const ALIAS_DRIVE = /(?<![\w.-])(?:alias|function):/i; // also behind a provider prefix (Microsoft.PowerShell.Core\alias:q) and in ${function:q}
+const cmdName = (w) => String(w).replace(/^.*[\\/]/, '');
+const DRIVE_CMDS = new Set(['new-psdrive', 'ndr', 'mount']);
+const DRIVE_PARAMS = ['name', 'psprovider', 'root', 'description', 'scope', 'credential'];
+const DRIVE_POSITIONAL = ['name', 'psprovider', 'root', 'description'];
+// common parameters that take a value, by full name and by alias; one of them never shifts the positional slots
+const COMMON_VALUE = ['erroraction', 'warningaction', 'informationaction', 'errorvariable', 'warningvariable', 'informationvariable', 'outvariable', 'outbuffer', 'pipelinevariable'];
+const COMMON_ALIAS = new Set(['ea', 'wa', 'infa', 'ev', 'wv', 'iv', 'ov', 'ob', 'pv']);
+const PROVIDER_NAME = /^(?:[A-Za-z][\w.]*\\)?[A-Za-z]\w*$/;
+const unquoted = (a) => (/^(['"])[^'"$`]*\1$/.test(a) ? a.slice(1, -1) : a);
+// an argument that names the Alias or Function provider, also as -PSProvider:Alias or behind a module prefix
+const aliasProvider = (a) => /^(?:[\w.]+\\)?(?:alias|function)$/i.test(unquoted(a).replace(/^-[A-Za-z]+:/, ''));
+// New-PSDrive, ndr and mount: true when a word names the Alias or Function provider, a splat could supply it, or the provider is not a plain name
+function psDriveCarrier(args) {
+  const bound = new Set();
+  const positional = [];
+  const given = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a.startsWith('@') || aliasProvider(a)) return true;
+    const m = /^-([A-Za-z]+)(?::(.*))?$/s.exec(a);
+    if (!m) { positional.push(a); continue; }
+    const n = m[1].toLowerCase();
+    const p = DRIVE_PARAMS.find((d) => d.startsWith(n));
+    if (!p) {
+      if (!m[2] && (COMMON_ALIAS.has(n) || COMMON_VALUE.some((c) => c.startsWith(n)))) i++; // -ErrorAction 0: skip its value
+      continue; // otherwise a switch such as -Persist
+    }
+    bound.add(p);
+    const v = m[2] || args[++i]; // -PSProvider: Alias takes the next word
+    if (p === 'psprovider') given.push(v);
+  }
+  const free = DRIVE_POSITIONAL.filter((d) => !bound.has(d));
+  positional.forEach((a, k) => { if (free[k] === 'psprovider') given.push(a); });
+  return given.some((v) => v === undefined || aliasProvider(v) || !PROVIDER_NAME.test(unquoted(v)));
+}
+// sh: alias with a definition and hash -p, also behind builtin or command (and their options)
+function shAliasCarrier(cmd, args) {
+  let c = cmdName(cmd);
+  let a = args;
+  while (c === 'builtin' || c === 'command') {
+    const i = a.findIndex((w) => !w.startsWith('-'));
+    if (i < 0) return false;
+    c = cmdName(a[i]);
+    a = a.slice(i + 1);
+  }
+  return (c === 'alias' && a.some((w) => w.includes('='))) || (c === 'hash' && a.some((w) => /^["']?-[A-Za-z]*p/.test(w)));
+}
+function aliasCarrier(text, shell) {
+  const ps = shell === 'powershell';
+  if (ps && ALIAS_DRIVE.test(text.replace(/`/g, ''))) return true; // a PowerShell backtick escape (al`ias:) is read as the letter
+  if (!ps && /BASH_(?:CMDS|ALIASES)/.test(text)) return true; // the tables behind hash and alias, written directly
+  const segs = [];
+  badCommandWord(text, shell, false, segs);
+  return segs.some(({ cmd, args, piped }) => {
+    const c = cmdName(cmd);
+    if (ps) return ALIAS_CMDS.has(c.toLowerCase()) || (DRIVE_CMDS.has(c.toLowerCase()) && psDriveCarrier(args)) || (/^(?:get-command|gcm)$/i.test(c) && (piped || args.some((a) => /[*?\[$`(){}@]/.test(a))));
+    return shAliasCarrier(cmd, args);
+  });
 }
 
 // ---- R4: the allowlist -------------------------------------------------------------------------------------------------------
@@ -232,6 +330,7 @@ function argOk(tok, ps) {
   if ((q !== "'" && q !== '"') || quoted.length < 2 || quoted.at(-1) !== q) return false;
   const body = quoted.slice(1, -1);
   if (ps && q === "'" && body.includes('"')) return false; // PowerShell re-quotes a native argument: a double quote inside single quotes can split it
+  if (ps && body.endsWith('\\')) return false; // and a backslash before the closing quote can be read as an escaped quote that merges the next words
   return !body.includes(q) && !/[$`();&|\n\r]/.test(body) && !(q === '"' && body.includes('\\')) && !mentions(body);
 }
 
@@ -323,6 +422,7 @@ export function workerCheck(command, shell) {
   const nonLiteral = { decision: 'deny', cls: 'non-literal', head: 'other', kind: 'other' };
   // PowerShell: --% stops parsing, and these run a string as code
   if (shell === 'powershell' && (/(?:^|\s)--%(?:\s|$)/.test(text) || /\$ExecutionContext|\[scriptblock\]|InvokeScript|Invoke-Command|Invoke-Expression|(?<![\w-])iex(?![\w-])/i.test(text))) return { ...nonLiteral, kind: hint(text, shell).kind };
+  if (aliasCarrier(text, shell)) return { decision: 'deny', cls: 'alias-carrier', head: 'other', kind: hint(text, shell).kind };
   if (badCommandWord(text, shell)) return nonLiteral;
   // a Linux shell drops a backslash (g\it is git), so a mention that appears once the backslashes are gone counts too
   const mentioned = mentions(text) > 0 || mentions(text.replace(/\\/g, '')) > 0;
@@ -342,8 +442,9 @@ const REASONS = {
   other: 'A worker pane may only run read-only git and gh commands; the hub does the rest.',
 };
 export const WORKER_REASONS = REASONS;
+const ALIAS_RECOVER = 'ask the hub; a worker pane does not define aliases or functions, since a literal-looking name can run git.';
 export function workerFinding(check, own, worker) {
   const fields = { trigger: worker.trigger, ...(worker.pane === undefined ? {} : { pane: worker.pane }), class: check.cls, head: check.head };
   if (check.decision === 'allow') return { verdict: 'info', reason: 'A read-only git or gh command is allowed in a worker pane.', ...fields };
-  return { verdict: 'deny', reason: REASONS[check.kind === own ? own : 'other'], recover: 'ask the hub; a worker pane only runs read-only git and gh commands.', ...fields };
+  return { verdict: 'deny', reason: REASONS[check.kind === own ? own : 'other'], recover: check.cls === 'alias-carrier' ? ALIAS_RECOVER : 'ask the hub; a worker pane only runs read-only git and gh commands.', ...fields };
 }
