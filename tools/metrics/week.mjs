@@ -19,7 +19,7 @@ const DAY_MS = 86400000;
 const DEFAULT_WEEKLY = { utcOffset: '-05:00', weekStartDay: 1, weekStartHour: 15, cwdItems: {}, accounts: {} };
 const FIELDS = Object.keys(tokensOf({}));
 
-export const WEEK_ARGS = 'node metrics.mjs week --out <dir> [--from <iso>] [--to <iso>] [--split <iso>] [--root <items-root>] [--claude-home <dir>] [--codex-home <dir>]... [--config <file>] [--notes <file>]';
+export const WEEK_ARGS = 'node metrics.mjs week --out <dir> [--from <iso>] [--to <iso>] [--split <iso>] [--root <items-root>] [--claude-home <dir>]... [--codex-home <dir>]... [--config <file>] [--notes <file>]';
 const WEEK_USAGE = `usage: ${WEEK_ARGS}`;
 
 const noBom = (s) => s.replace(/^\uFEFF/, '');
@@ -138,14 +138,15 @@ function accountOf(m, accounts) {
 const isToolResult = (c) => Array.isArray(c) && c.some((b) => b?.type === 'tool_result');
 const textOf = (c, sep = ' ') => (typeof c === 'string' ? c : Array.isArray(c) ? c.filter((b) => typeof b?.text === 'string').map((b) => b.text).join(sep) : '');
 
-async function readClaude({ home, from, to, prices, sources }) {
+async function readClaude({ homes, from, to, prices, sources }) {
   const responses = [];
   const seen = new Set();
   const owner = [];
   const [messageIds, interruptIds, questionIds, activityIds] = [new Set(), new Set(), new Set(), new Set()];
   // Per session, from its main transcript: where it ran, its titles, and its activity timestamps in the window.
   const meta = new Map();
-  const files = claudeFiles(home).map((f) => ({ ...f, old: fs.statSync(f.file).mtimeMs < from }));
+  // Homes in the given order share the sets above, so a transcript copied into a later home adds nothing.
+  const files = homes.flatMap((home) => claudeFiles(home)).map((f) => ({ ...f, old: fs.statSync(f.file).mtimeMs < from }));
   // A main transcript carries the session's account, cwd and titles: it is read when any file of its session is fresh.
   const live = new Set(files.filter((f) => !f.old).map((f) => f.session));
   for (const f of files) {
@@ -499,7 +500,9 @@ async function practice({ ledgers, fromMs, toMs, estimates: est, root, claudeHom
   }
   let tools;
   try {
-    const r = await live({ home: path.dirname(claudeHome), kaizen: kaizenRoot, items: root, since: fromMs, now: toMs });
+    // The scan takes the parent of the home, which for a trailing `/.` would be the home itself unless resolved first.
+    // Links are not followed: a linked home keeps its own parent.
+    const r = await live({ home: path.dirname(path.resolve(claudeHome)), kaizen: kaizenRoot, items: root, since: fromMs, now: toMs });
     tools = { counts: r.counts, idle: r.idle ?? [], lines: r.lines.filter((x) => !/^OK /.test(x)), error: null };
   } catch (e) { tools = { counts: null, lines: [], error: oneLine(e.message) }; }
   const withEstimate = est.tasks.filter((t) => t.estimateWallMs !== null).length;
@@ -525,7 +528,20 @@ async function practice({ ledgers, fromMs, toMs, estimates: est, root, claudeHom
   };
 }
 
-export async function buildWeek({ from, to, split, root, claudeHome = path.join(os.homedir(), '.claude'), codexHomes, configPath, out, now = new Date(), liveness = realLiveness, kaizenRoot = process.env.KAIZEN_ROOT ?? path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..') }) {
+// CLI worker panes run under their own profile folder, so its transcripts belong to the week too. Not every machine has
+// that folder, so it is a default only where it exists.
+function defaultClaudeHomes() {
+  const [main, worker] = ['.claude', '.claude-worker'].map((n) => path.join(os.homedir(), n));
+  // Only an absent folder is left out: statSync throws on any other failure, where existsSync would hide it.
+  return fs.statSync(worker, { throwIfNoEntry: false }) ? [main, worker] : [main];
+}
+
+// The folder a home really is, so that another spelling of it (letter case on Windows, a junction, a symlink) matches.
+function realHome(home) {
+  try { return fs.realpathSync.native(home); } catch (e) { if (e.code === 'ENOENT') return path.resolve(home); throw e; }
+}
+
+export async function buildWeek({ from, to, split, root, claudeHome = defaultClaudeHomes(), codexHomes, configPath, out, now = new Date(), liveness = realLiveness, kaizenRoot = process.env.KAIZEN_ROOT ?? path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..') }) {
   const config = loadConfig(configPath);
   const numbers = new Map();
   const ledgerOf = new Map();
@@ -547,12 +563,16 @@ export async function buildWeek({ from, to, split, root, claudeHome = path.join(
   const ctx = { ledgerOf, numbers, cwdItems };
   const [fromMs, toMs] = [new Date(from).getTime(), new Date(to).getTime()];
   const sources = { claude: { read: 0, skipped: 0 }, codex: { read: 0, skipped: 0 }, unreadable: 0, missing: [], command: null };
-  if (!fs.existsSync(path.join(claudeHome, 'projects'))) sources.missing.push(claudeHome);
+  // A folder given twice is one home, read under its first spelling: lines without an id would count once per read.
+  const given = [claudeHome].flat();
+  const real = given.map(realHome);
+  const claudeHomes = given.filter((_, i) => real.indexOf(real[i]) === i);
+  for (const home of claudeHomes) if (!fs.existsSync(path.join(home, 'projects'))) sources.missing.push(home);
   const codexRecords = await readCodex({
     homes: codexHomes ?? ['.codex', '.codex-personal'].map((n) => path.join(os.homedir(), n)).filter((h) => fs.existsSync(h)),
     from: fromMs, to: toMs, sources, itemOf: (cwd) => itemOfCwd(cwd, ctx.cwdItems, ctx.numbers) ?? 'unassigned',
   });
-  const { responses, owner, meta } = await readClaude({ home: claudeHome, from: fromMs, to: toMs, prices: config.prices, sources });
+  const { responses, owner, meta } = await readClaude({ homes: claudeHomes, from: fromMs, to: toMs, prices: config.prices, sources });
   const data = { responses, owner, meta, ledgers, codex: codexRecords, cutoffMs: config.idleCutoffMs ?? loadConfig().idleCutoffMs, attribute: (id, m) => attribute(id, m, ctx), account: (m) => accountOf(m, accounts) };
   const splitMs = split ? new Date(split).getTime() : null;
   if (splitMs !== null && !(splitMs > fromMs && splitMs < toMs)) throw new Error('split must be inside the window');
@@ -568,7 +588,7 @@ export async function buildWeek({ from, to, split, root, claudeHome = path.join(
     sources,
   };
   // Once, for the whole window: before the delta, which compares its numbers.
-  json.practice = await practice({ ledgers, fromMs, toMs, estimates: json.estimates, root, claudeHome, kaizenRoot, live: liveness });
+  json.practice = await practice({ ledgers, fromMs, toMs, estimates: json.estimates, root, claudeHome: claudeHomes[0], kaizenRoot, live: liveness });
   json.delta = out ? deltaVs(json, out) : { previous: null };
   const prev = json.delta.previous;
   if (prev) json.practice.weeklyRun = { previous: prev.file, previousTo: prev.to, missedWeeks: Math.floor((fromMs - Date.parse(prev.to)) / (7 * DAY_MS)) };
@@ -728,7 +748,7 @@ export function renderWeek(j) {
   return `# Weekly factory report ${j.from} -> ${j.to}\n\n${sections.map(([title, body]) => `## ${title}\n\n${body}`).join('\n\n')}\n`;
 }
 
-const VALUE = { '--from': 'from', '--to': 'to', '--split': 'split', '--out': 'out', '--root': 'root', '--claude-home': 'claudeHome', '--codex-home': 'codexHomes', '--config': 'configPath', '--notes': 'notes' };
+const VALUE = { '--from': 'from', '--to': 'to', '--split': 'split', '--out': 'out', '--root': 'root', '--claude-home': 'claudeHomes', '--codex-home': 'codexHomes', '--config': 'configPath', '--notes': 'notes' };
 
 // null on an unknown option, a missing value (absent or itself an option) or a stray argument.
 function parseArgs(argv) {
@@ -738,7 +758,7 @@ function parseArgs(argv) {
     const v = argv[i + 1];
     if (!key || v === undefined || v.startsWith('--')) return null;
     i++;
-    if (key === 'codexHomes') (o.codexHomes ??= []).push(v); else o[key] = v;
+    if (key === 'claudeHomes' || key === 'codexHomes') (o[key] ??= []).push(v); else o[key] = v;
   }
   return o;
 }
@@ -768,7 +788,7 @@ export async function main(argv, { now = new Date() } = {}) {
     if (!(from < to) || (a.split && !(split > from && split < to))) return usage();
     const notes = a.notes ? fs.readFileSync(a.notes, 'utf8') : null;
     fs.mkdirSync(a.out, { recursive: true });
-    const j = await buildWeek({ from, to, split, root, claudeHome: a.claudeHome, codexHomes: a.codexHomes, configPath: a.configPath, out: a.out, now });
+    const j = await buildWeek({ from, to, split, root, claudeHome: a.claudeHomes, codexHomes: a.codexHomes, configPath: a.configPath, out: a.out, now });
     j.notes = notes;
     j.sources.command = ['node tools/metrics/metrics.mjs week', ...argv.map((x) => (/[\s"]/.test(x) ? JSON.stringify(x) : x))].join(' ');
     // The file date is the end of the window on the configured wall clock.
