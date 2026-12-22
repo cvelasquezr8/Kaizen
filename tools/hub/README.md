@@ -3,7 +3,7 @@
 Opens, lists and closes visible CLI worker panes in one Windows Terminal window, and records each pane. Node built-ins only.
 The command line is `open-worker.mjs`; it works over three modules: `launch.mjs` (placement table, wt.exe command, pane script),
 `records.mjs` (records, the machine-wide lock, admission) and `close.mjs` (close by a single-PID kill, list, repair); `accounts.mjs` is the
-accounts check they call.
+accounts check they call, and `hub-identity.mjs` tells it which account the hub runs on.
 
 ## Commands
 
@@ -55,8 +55,24 @@ node tools/hub/open-worker.mjs verify-probe --item <dir> --run latest|<id> --ban
   touched. The close event goes to the record's item with the PIDs of the record found under the lock.
 - `list` prints one line per record and `<n> live`.
 - `repair` moves a broken record into `<hub>/quarantine/` (never deletes it); run it only after looking at the file.
-- `accounts` runs `claude auth status` for the main profile (as the launcher sees it: its own `CLAUDE_CONFIG_DIR`, else `<home>/.claude`) and
-  again with `CLAUDE_CONFIG_DIR` set to the worker folder (`<home>/.claude-worker`; `open` uses its own `--config-dir`). Each run has no
+- `accounts` checks that the worker is another account than the hub's. From a terminal or a pane the hub's account is the main
+  profile's login: it runs `claude auth status` for the main profile (as the launcher sees it: its own `CLAUDE_CONFIG_DIR`, else
+  `<home>/.claude`) and again with `CLAUDE_CONFIG_DIR` set to the worker folder (`<home>/.claude-worker`; `open` uses its own
+  `--config-dir`). In a Claude desktop session that login is not the hub's (`claude auth status` reports `<home>/.claude`, not the
+  account of the session), so the hub's account is the session's `CLAUDE_CODE_USER_EMAIL` and `CLAUDE_CODE_ACCOUNT_UUID`, and only the
+  worker profile is run: `<worker folder>/.claude.json` must name the email the run reports and an account UUID, neither equal to the
+  session's (one equal is `same identity`, a file that does not prove it `identity missing`), and the worker's `configDirectory` must
+  not be the main dir. Panes and nested shells inherit the session's variables, so who started the check is read from the process
+  ancestry (`hub-identity.mjs`: Windows only, one PowerShell run, 5 s limit). Any doubt is `hub account unknown (<detail>)` and
+  claude is not run. The detail says which part failed and what to do: `lookup failed` (the process query failed, timed out or
+  answered badly: run it again, and if it stays, check that Windows PowerShell can list processes); `process ancestry` (the command
+  did not come from the session's own CLI, as from a nested CLI, a detached shell or another desktop install: run it from a shell the
+  session itself started, or from a normal terminal; in Git Bash, `env NAME=1 node ...` hides the ancestry, so use `NAME=1 node ...`); `session variables` (the session does not give a well-formed email and account
+  UUID: start a new session); `not Windows` (the desktop check is for Windows only: run it from a normal terminal). Named limits: only
+  the packaged Windows desktop app is recognized (another install, or a desktop session off Windows, is refused); a nested CLI that
+  leaves the session's `CLAUDE_PID` in place would be taken for the session; with every `CLAUDE` variable removed inside a desktop
+  session the check answers as in a terminal; the session's variables are fixed when it starts, so after an account switch in the app
+  start a new session first. Each run has no
   shell, the home folder as working folder and a 10 s limit; on a timeout the whole process tree of the run is killed (Windows
   `taskkill /T /F`, POSIX the process group), not only the direct child, and a timed-out run never authorizes. Named residual: when
   `taskkill` cannot run (a broken environment) only the direct child is killed; the run still never authorizes. The check resolves
@@ -64,13 +80,13 @@ node tools/hub/open-worker.mjs verify-probe --item <dir> --run latest|<id> --ban
   absolute path: a relative entry (`.`, an empty entry, `..`, `bin`, `C:bin`, `\bin`) or a `claude` in the current folder is never run.
   On Windows a `.cmd` or `.bat` hit needs a shell, so it is skipped: an npm-only install (`claude.cmd` only) is not found. No resolvable
   `claude` is `bad output (<worker|main>: not found)`. Named residual: a `claude` planted in an absolute `PATH` folder
-  that comes before the real one is run; a writer of a `PATH` folder already runs code as the user, so this is not detected. It prints
+  that comes before the real one is run; a writer of a `PATH` folder already runs code as the user, so this is not detected. From a terminal or pane it prints
   `ACCOUNTS OK worker=loggedIn main=loggedIn distinct=yes` (exit 0) only when both runs exit 0, both are logged in, both have an `email`,
   the SHA-256 hashes of the two addresses differ, and each profile reports the `configDirectory` it was asked for (compared after case
   folding, `\` = `/`, no trailing separator). A run that exits non-zero never authorizes: a plain logged-out answer stays `logged out`,
   anything else is `bad output`. Otherwise `ACCOUNTS FAIL <reason>` (exit 2), the reason one of `worker logged out`, `main logged out`,
-  `identity missing`, `same identity`, `same config dir`, `wrong config dir` or `bad output (<worker|main>: <not found|timed out|failed|not
-  JSON|field missing>)`. Only these fixed words are printed, for the command and for `open` alike: never an email, organization, token,
+  `identity missing`, `same identity`, `same config dir`, `wrong config dir`, `hub account unknown (<detail>)` or `bad output (<worker|main>: <not
+  found|timed out|failed|not JSON|field missing>)`. Only these fixed words are printed, for the command and for `open` alike: never an email, organization, token,
   hash or anything claude printed, and an unknown reason or an exception becomes `bad output`. Every `open` runs the check again before
   anything else (no cache), and a failure is `ERROR <task>: accounts: <reason>` with nothing spawned. Only code that calls
   `run(argv, { accounts })` in-process can stub it (the layout probe does; the command then prints `ACCOUNTS OK (stub)`); there is no flag

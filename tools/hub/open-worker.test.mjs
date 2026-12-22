@@ -271,7 +271,7 @@ test('6e production wiring: with no deps.run, accounts and open really run claud
   fs.mkdirSync(ctx.home, { recursive: true }); // the real runner starts claude with the home folder as its working folder
   const login = (email, dir) => JSON.stringify({ loggedIn: true, email, configDirectory: dir });
   const env = (workerEmail) => ({
-    ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^claude_config_dir$/i.test(k))),
+    ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^claude/i.test(k))),
     FAKE_MAIN: login('a@example.test', path.join(ctx.home, '.claude')),
     FAKE_WORKER: login(workerEmail, path.join(ctx.home, '.claude-worker')),
   });

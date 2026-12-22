@@ -206,9 +206,10 @@ const realHome = path.join(scratch, 'home');
 fs.mkdirSync(realHome);
 const realMain = (o) => status({ email: MAIN_EMAIL, configDirectory: path.join(realHome, '.claude'), ...o });
 const realWorker = (o) => status({ email: WORKER_EMAIL, configDirectory: path.join(realHome, '.claude-worker'), ...o });
-// The environment of the check: this process's, minus any config dir override, plus what the fake script answers.
+// The environment of the check: this process's, minus every Claude variable (a config dir override, or the markers of the session the
+// tests run in), plus what the fake script answers.
 function realDeps(extra = {}, fakeEnv = {}) {
-  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^claude_config_dir$/i.test(k)));
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^claude/i.test(k)));
   Object.assign(env, { FAKE_MAIN: realMain(), FAKE_WORKER: realWorker(), ...fakeEnv });
   return { homeDir: realHome, env, claudeExe: process.execPath, claudeArgs: [FAKE], ...extra };
 }
@@ -491,4 +492,191 @@ test('30 real runner: a quoted absolute PATH entry is searched on Windows', { sk
   const dir = path.join(scratch, 'quoted 30');
   plantClaude(dir);
   assert.equal((await realCheck(pathDeps([`"${dir}"`]))).ok, true);
+});
+
+// ---- a hub inside a desktop session: the environment and the process ancestry are injected, the worker's account file is a real file ----
+const HUB_EMAIL = 'hub.person@example.test';
+const HUB_UUID = '11111111-2222-3333-4444-aaaaaaaaaaaa';
+const WORKER_UUID = '99999999-8888-7777-6666-bbbbbbbbbbbb';
+const APP = 'C:\\Program Files\\WindowsApps\\Claude_1.0.0.0_x64__pzs8sxrjxfjjc\\app\\Claude.exe';
+const chain = (...entries) => entries.map(([pid, name, file = `C:\\Tools\\${name}`], i) => ({ pid, name, path: file, start: String(1000 - i) }));
+const DESKTOP_CHAIN = chain([201, 'node.exe'], [202, 'bash.exe'], [4242, 'claude.exe'], [204, 'Claude.exe', APP]);
+const TERMINAL_CHAIN = chain([201, 'node.exe'], [202, 'bash.exe'], [4242, 'claude.exe'], [204, 'powershell.exe']);
+const DESKTOP_ENV = { CLAUDECODE: '1', CLAUDE_PID: '4242', CLAUDE_CODE_ENTRYPOINT: 'claude-desktop', CLAUDE_CODE_ACCOUNT_UUID: HUB_UUID, CLAUDE_CODE_USER_EMAIL: HUB_EMAIL };
+const sha256 = (text) => crypto.createHash('sha256').update(text).digest('hex');
+
+// One machine: `main` is the login of <home>/.claude, `worker` the login of the worker folder, whose .claude.json is written to disk
+// (`account` overrides its fields, `file: false` leaves it out). `calls` records which profile each claude run asked about.
+function desk({ main = MAIN_EMAIL, worker = WORKER_EMAIL, account = {}, file = true, env = DESKTOP_ENV, rows = DESKTOP_CHAIN, mainStatus = {}, workerStatus = {}, workerOutput, deps: extra = {} } = {}) {
+  const home = fs.mkdtempSync(path.join(scratch, 'desk-'));
+  const workerDir = path.join(home, '.claude-worker');
+  fs.mkdirSync(workerDir);
+  if (file) fs.writeFileSync(path.join(workerDir, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: WORKER_UUID, emailAddress: worker, ...account } }));
+  const calls = [];
+  const deps = {
+    homeDir: home,
+    env,
+    platform: 'win32',
+    lookup: () => rows,
+    run: async (claude, args, opts) => {
+      const isWorker = opts.env.CLAUDE_CONFIG_DIR === workerDir;
+      calls.push(isWorker ? 'worker' : 'main');
+      if (isWorker) return { code: 0, stdout: workerOutput ?? status({ email: worker, configDirectory: workerDir, ...workerStatus }) };
+      return { code: 0, stdout: status({ email: main, configDirectory: path.join(home, '.claude'), ...mainStatus }) };
+    },
+    ...extra,
+  };
+  return { deps, calls, home, workerDir, check: () => accounts({ workerDir, deps }), hashes: () => identityHashes({ workerDir, deps }) };
+}
+const OK = { ok: true, line: 'ACCOUNTS OK worker=loggedIn main=loggedIn distinct=yes' };
+const refusal = (reason) => ({ ok: false, reason, line: `ACCOUNTS FAIL ${reason}` });
+
+test('31 desktop: a worker on another account than the session is OK with one run, even when ~/.claude holds the worker account', async () => {
+  const d = desk({ main: WORKER_EMAIL });
+  assert.deepEqual(await d.check(), OK);
+  assert.deepEqual(d.calls, ['worker'], 'the main profile is not run: its login is not the one of the hub');
+});
+
+test('32 desktop: a worker on the session account is the same identity, whatever ~/.claude holds', async () => {
+  const d = desk({ main: MAIN_EMAIL, worker: HUB_EMAIL });
+  assert.deepEqual(await d.check(), refusal('same identity'));
+  assert.deepEqual(d.calls, ['worker']);
+  const spelled = desk({ worker: ` ${HUB_EMAIL.toUpperCase()} ` });
+  assert.deepEqual(await spelled.check(), refusal('same identity'));
+});
+
+test('33 desktop: the session account UUID under another email is the same identity', async () => {
+  assert.deepEqual(await desk({ account: { accountUuid: HUB_UUID.toUpperCase() } }).check(), refusal('same identity'));
+});
+
+test('34 desktop: whether the main profile is logged in does not matter', async () => {
+  const d = desk({ mainStatus: { loggedIn: false, email: undefined } });
+  assert.deepEqual(await d.check(), OK);
+  assert.deepEqual(d.calls, ['worker']);
+});
+
+test('35 a session that cannot be identified is refused before any claude run', async () => {
+  const without = (name) => Object.fromEntries(Object.entries(DESKTOP_ENV).filter(([k]) => k !== name));
+  const cases = {
+    'email missing': ['session variables', { env: without('CLAUDE_CODE_USER_EMAIL') }],
+    'email malformed': ['session variables', { env: { ...DESKTOP_ENV, CLAUDE_CODE_USER_EMAIL: 'no-at-sign' } }],
+    'UUID missing': ['session variables', { env: without('CLAUDE_CODE_ACCOUNT_UUID') }],
+    'UUID malformed': ['session variables', { env: { ...DESKTOP_ENV, CLAUDE_CODE_ACCOUNT_UUID: 'not-a-uuid' } }],
+    'another CLAUDE_PID': ['process ancestry', { env: { ...DESKTOP_ENV, CLAUDE_PID: '201' } }],
+    'the lookup throws': ['lookup failed', { deps: { lookup: () => { throw new Error(`boom ${HUB_EMAIL}`); } } }],
+    'a desktop marker off Windows': ['not Windows', { deps: { platform: 'linux' } }],
+  };
+  for (const [name, [detail, options]] of Object.entries(cases)) {
+    const d = desk(options);
+    assert.deepEqual(await d.check(), refusal(`hub account unknown (${detail})`), name);
+    assert.deepEqual(d.calls, [], name);
+    assert.equal(await d.hashes(), null, name);
+  }
+});
+
+test('36 a pane that inherited the desktop markers is checked like a terminal and still refused: both runs answer as the worker', async () => {
+  const d = desk({ rows: TERMINAL_CHAIN });
+  d.deps.env = { ...DESKTOP_ENV, CLAUDE_CONFIG_DIR: d.workerDir };
+  assert.deepEqual(await d.check(), refusal('same identity'));
+  assert.deepEqual(d.calls, ['worker', 'worker']);
+});
+
+test('37 a CLI in a terminal that inherited the desktop markers is checked as before: two runs, the same answers', async () => {
+  const ok = desk({ rows: TERMINAL_CHAIN });
+  assert.deepEqual(await ok.check(), OK);
+  assert.deepEqual(ok.calls, ['main', 'worker']);
+  assert.deepEqual(await ok.hashes(), { worker: sha256(WORKER_EMAIL), main: sha256(MAIN_EMAIL) });
+  assert.deepEqual(await desk({ rows: TERMINAL_CHAIN, main: WORKER_EMAIL }).check(), refusal('same identity'));
+  assert.deepEqual(await desk({ rows: TERMINAL_CHAIN, mainStatus: { loggedIn: false } }).check(), refusal('main logged out'));
+});
+
+test('38 desktop: a worker account file that does not prove the account is identity missing', async () => {
+  for (const options of [{ file: false }, { account: { accountUuid: 'not-a-uuid' } }, { account: { emailAddress: 'other@example.test' } }]) {
+    assert.deepEqual(await desk(options).check(), refusal('identity missing'), JSON.stringify(options));
+  }
+});
+
+test('39 desktop: the worker run and its profile are held to the same rules, in order', async () => {
+  const cases = [
+    ['bad output (worker: not JSON)', { workerOutput: 'plain text' }],
+    ['worker logged out', { workerStatus: { loggedIn: false, email: undefined } }],
+    ['identity missing', { workerStatus: { email: '' } }],
+    ['same identity', { worker: HUB_EMAIL, workerStatus: { configDirectory: undefined } }],
+    ['bad output (worker: field missing)', { workerStatus: { configDirectory: undefined } }],
+    ['wrong config dir', { workerStatus: { configDirectory: 'D:\\profiles\\other' } }],
+  ];
+  for (const [reason, options] of cases) assert.deepEqual(await desk(options).check(), refusal(reason), reason);
+  // the worker reports the main dir: the default one, or the launcher's own override
+  const byDefault = desk();
+  byDefault.deps.run = async () => ({ code: 0, stdout: status({ email: WORKER_EMAIL, configDirectory: path.join(byDefault.home, '.claude') }) });
+  assert.deepEqual(await byDefault.check(), refusal('same config dir'));
+  const own = 'D:\\profiles\\main';
+  assert.deepEqual(await desk({ env: { ...DESKTOP_ENV, CLAUDE_CONFIG_DIR: own }, workerStatus: { configDirectory: own } }).check(), refusal('same config dir'));
+});
+
+test('40 desktop: identityHashes gives the session email hash as main and the worker email hash as worker', async () => {
+  assert.deepEqual(await desk().hashes(), { worker: sha256(WORKER_EMAIL), main: sha256(HUB_EMAIL) });
+  assert.equal(await desk({ worker: HUB_EMAIL }).hashes(), null);
+});
+
+test('41 desktop: no answer holds an email, a UUID or a hash, and fixedReason keeps the new reason', async () => {
+  const secrets = [HUB_EMAIL, WORKER_EMAIL, MAIN_EMAIL, HUB_UUID, WORKER_UUID];
+  for (const options of [{}, { worker: HUB_EMAIL }, { account: { accountUuid: HUB_UUID } }, { file: false }, { env: { ...DESKTOP_ENV, CLAUDE_PID: '1' } }]) {
+    const text = JSON.stringify(await desk(options).check());
+    for (const secret of [...secrets, ...secrets.map(sha256)]) assert.equal(text.includes(secret), false, text);
+  }
+  assert.equal(fixedReason('hub account unknown'), 'hub account unknown');
+  assert.equal(fixedReason(`hub account unknown ${HUB_EMAIL}`), 'bad output');
+});
+
+test('42 desktop: a worker email that is not an address is identity missing', async () => {
+  const d = desk({ worker: 'no-at-sign' });
+  assert.deepEqual(await d.check(), refusal('identity missing'));
+  assert.equal(await d.hashes(), null);
+});
+
+test('43 fixedReason keeps the hub refusal bare or with one of its four details, and nothing else', () => {
+  for (const reason of ['hub account unknown', ...['lookup failed', 'process ancestry', 'session variables', 'not Windows'].map((detail) => `hub account unknown (${detail})`)]) {
+    assert.equal(fixedReason(reason), reason);
+  }
+  for (const reason of ['hub account unknown (other)', 'hub account unknown ()', `hub account unknown (${HUB_EMAIL})`, 'hub account unknown (lookup failed) x', 'same identity (lookup failed)']) {
+    assert.equal(fixedReason(reason), 'bad output', reason);
+  }
+});
+
+test('44 desktop: a nested CLI with its own CLAUDE_PID, or a caller right under the app, never authorizes', async () => {
+  const nested = chain([201, 'node.exe'], [43, 'node.exe'], [202, 'bash.exe'], [4242, 'claude.exe'], [204, 'Claude.exe', APP]);
+  const underApp = chain([201, 'node.exe'], [204, 'Claude.exe', APP]);
+  for (const options of [{ rows: nested, env: { ...DESKTOP_ENV, CLAUDE_PID: '43' } }, { rows: underApp }]) {
+    const d = desk(options);
+    const answer = await d.check();
+    assert.equal(answer.ok, false);
+    assert.match(answer.reason, /^hub account unknown/);
+    assert.deepEqual(d.calls, []);
+  }
+});
+
+test('45 desktop: with only CLAUDE_PID left, a worker on the session account is refused before any claude run', async () => {
+  const d = desk({ env: { CLAUDE_PID: '4242' }, worker: HUB_EMAIL });
+  assert.deepEqual(await d.check(), refusal('hub account unknown (session variables)'));
+  assert.equal(await d.hashes(), null);
+  assert.deepEqual(d.calls, []);
+});
+
+test('46 desktop: an ancestry cut before the CLI is refused while CLAUDE_PID is set', async () => {
+  const d = desk({ env: { CLAUDECODE: '1', CLAUDE_PID: '4242' }, rows: chain([201, 'node.exe'], [202, 'bash.exe']), worker: HUB_EMAIL });
+  assert.deepEqual(await d.check(), refusal('hub account unknown (process ancestry)'));
+  assert.equal(await d.hashes(), null);
+  assert.deepEqual(d.calls, []);
+});
+
+test('47 desktop: an email with an empty domain label never authorizes, from the session or from the worker', async () => {
+  for (const email of ['a@b..c', 'a@.b', 'a@b.']) {
+    const session = desk({ env: { ...DESKTOP_ENV, CLAUDE_CODE_USER_EMAIL: email } });
+    assert.deepEqual(await session.check(), refusal('hub account unknown (session variables)'), email);
+    assert.equal(await session.hashes(), null, email);
+    const worker = desk({ worker: email });
+    assert.deepEqual(await worker.check(), refusal('identity missing'), email);
+    assert.equal(await worker.hashes(), null, email);
+  }
 });

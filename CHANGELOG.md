@@ -4,6 +4,7 @@ Read when: Why the method changed
 Older entries: `changelog/2026-12-04.md` (2026-12-04), `changelog/2026-12-05.md` (2026-12-05 to 2026-12-09), `changelog/2026-12-10.md` (2026-12-10 to 2026-12-11), `changelog/2026-12-14.md` (2026-12-14), `changelog/2026-12-15.md` (2026-12-15, first part), `changelog/2026-12-16.md` (2026-12-15, second part), `changelog/2026-12-16b.md` (2026-12-16, first part), `changelog/2026-12-16c.md` (2026-12-16, second part), `changelog/2026-12-17.md` (2026-12-17, first part), `changelog/2026-12-17b.md` (2026-12-17, second part).
 
 ## 2026-12-21
+- **accounts check in desktop sessions:** `open-worker.mjs accounts`, and every `open`, now compares the worker with the account of the desktop session, not with the `~/.claude` login that `claude auth status` reports there. A terminal or pane is checked as before. A hub that cannot be identified is refused with `hub account unknown (<detail>)`, the detail one of `lookup failed`, `process ancestry`, `session variables` and `not Windows`.
 - **weekly report over several Claude homes:** `metrics week` takes `--claude-home` more than once and by default reads `~/.claude` plus `~/.claude-worker` when it exists, so CLI worker panes count in tokens, cost and active time. A folder given twice is read once and a copied transcript adds nothing. The liveness scan still uses the parent folder of the first home only.
 
 ## 2026-12-18

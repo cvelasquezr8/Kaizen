@@ -1,15 +1,18 @@
-// Accounts check of the worker launcher: the main and the worker login must be two different identities, each in its own config dir.
-// It runs `claude auth status` twice (the main profile as the launcher sees it, then with CLAUDE_CONFIG_DIR set to the worker dir),
-// compares SHA-256 hashes of the two `email` values and the reported `configDirectory` values, and answers with fixed words only:
-// an email, an organization, a token or a hash never leaves this module. Nothing is cached: every call asks claude again. Node built-ins only.
+// Accounts check of the worker launcher: the hub and the worker must be two different identities, each in its own config dir.
+// From a terminal it runs `claude auth status` twice (the main profile as the launcher sees it, then with CLAUDE_CONFIG_DIR set to
+// the worker dir) and compares SHA-256 hashes of the two `email` values and the reported `configDirectory` values. In a desktop
+// session the main profile's login is not the hub's account, so hub-identity.mjs supplies it and only the worker is run. It answers
+// with fixed words only: an email, an organization, a token or a hash never leaves this module. Nothing is cached: every call asks claude again. Node built-ins only.
 // A run that did not exit 0 never authorizes anything, and nothing claude prints (stdout or stderr) is passed on: failures carry one fixed word.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
+import { hubIdentity, sameAccountReason } from './hub-identity.mjs';
 
 const FAIL = {
+  hubUnknown: 'hub account unknown',
   workerOut: 'worker logged out',
   mainOut: 'main logged out',
   identity: 'identity missing',
@@ -20,9 +23,10 @@ const FAIL = {
 };
 const ENV_NAME = /^claude_config_dir$/i; // Windows environment names ignore case
 const OK_LINE = 'ACCOUNTS OK worker=loggedIn main=loggedIn distinct=yes';
-// Two runs at 10 s plus the two 15 s startup phases of an open stay under the 60 s lock wait of records.mjs.
+// The fixed waits of an open make 58 s: the 5 s hub lookup, two runs at 10 s, the 3 s worker config lock wait and two 15 s startup
+// phases, under the 60 s lock wait of records.mjs. The process queries and the memory check of records.mjs come on top of them.
 const RUN_TIMEOUT_MS = 10_000;
-const FIXED_REASON = /^(?:worker logged out|main logged out|identity missing|same identity|same config dir|wrong config dir|bad output(?: \((?:worker|main): (?:not found|timed out|failed|not JSON|field missing)\))?)$/;
+const FIXED_REASON = /^(?:hub account unknown(?: \((?:lookup failed|process ancestry|session variables|not Windows)\))?|worker logged out|main logged out|identity missing|same identity|same config dir|wrong config dir|bad output(?: \((?:worker|main): (?:not found|timed out|failed|not JSON|field missing)\))?)$/;
 
 /** The reason itself when it is one of the fixed words above, else `bad output`: callers print only what passes through here. */
 export const fixedReason = (reason) => (typeof reason === 'string' && FIXED_REASON.test(reason) ? reason : 'bad output');
@@ -136,13 +140,17 @@ const nonEmpty = (v) => typeof v === 'string' && v.trim() !== '';
 
 /**
  * `accounts({ workerDir, deps })` -> `{ ok: true, line }` or `{ ok: false, reason, line }` with `line` the one line to print:
- * `ACCOUNTS OK worker=loggedIn main=loggedIn distinct=yes` or `ACCOUNTS FAIL <reason>`, the reason one of `worker logged out`,
+ * `ACCOUNTS OK worker=loggedIn main=loggedIn distinct=yes` or `ACCOUNTS FAIL <reason>`, the reason one of
+ * `hub account unknown (<lookup failed|process ancestry|session variables|not Windows>)` (who the hub runs as cannot be told; claude is
+ * not run), `worker logged out`,
  * `main logged out`, `identity missing`, `same identity`, `same config dir`, `wrong config dir` (a profile reports another
  * `configDirectory` than the one asked for) or `bad output (<worker|main>: <not found|timed out|failed|not JSON|field missing>)`: the run
  * could not start, ran past the timeout, exited non-zero without a plain logged-out answer, did not print JSON, or lacked a field.
  * `deps`: `run(file, args, { env, cwd, timeoutMs })` -> `{ code, stdout }` (default: the real claude, 10 s per run), `claudeExe` (default
  * `claude`) and `claudeArgs` (put before `auth status`; tests run a fake script under node), `accountsTimeoutMs`, `env` (default
- * `process.env`) and `homeDir`. The expected main dir is the launcher's own CLAUDE_CONFIG_DIR, else `<home>/.claude`.
+ * `process.env`) and `homeDir`, plus `platform` and `lookup` for hubIdentity. The expected main dir is the launcher's own
+ * CLAUDE_CONFIG_DIR, else `<home>/.claude`. In a desktop session the main profile is not run: the worker must be another account than
+ * the session's (sameAccountReason), and its `configDirectory` must be the worker dir, not the main dir.
  */
 export async function accounts(args = {}) {
   const { hashes, ...answer } = await inspect(args);
@@ -152,6 +160,7 @@ export async function accounts(args = {}) {
 /**
  * `identityHashes({ workerDir, deps })` -> `{ worker, main }` (the two SHA-256 hex hashes of the lowercased, trimmed emails) when the whole
  * accounts check passes, else null. It exists for the probe verifier, which compares a hash a pane wrote with these two; no email is returned.
+ * In a desktop session `main` is the hash of the session's email, not of the main profile's login.
  */
 export async function identityHashes(args = {}) {
   const answer = await inspect(args);
@@ -162,11 +171,27 @@ async function inspect({ workerDir, deps = {} } = {}) {
   if (typeof workerDir !== 'string' || workerDir.trim() === '') return fail(FAIL.bad);
   const env = deps.env ?? process.env;
   const home = deps.homeDir ?? os.homedir();
+  const hub = hubIdentity({ env, platform: deps.platform, lookup: deps.lookup });
+  if (hub.kind === 'unknown') return fail(`${FAIL.hubUnknown} (${hub.detail})`);
 
   const inheritedKey = Object.keys(env).find((k) => ENV_NAME.test(k) && typeof env[k] === 'string' && env[k] !== '');
   const mainDir = inheritedKey ? env[inheritedKey] : `${home}/.claude`;
   const workerEnv = Object.fromEntries(Object.entries(env).filter(([k]) => !ENV_NAME.test(k)));
   workerEnv.CLAUDE_CONFIG_DIR = workerDir;
+
+  if (hub.kind === 'desktop') {
+    const run = await status(deps, workerEnv, home);
+    if (run.detail) return fail(`${FAIL.bad} (worker: ${run.detail})`);
+    const { info } = run;
+    if (info.loggedIn !== true) return fail(FAIL.workerOut);
+    if (!nonEmpty(info.email)) return fail(FAIL.identity);
+    const refused = sameAccountReason({ hub, workerEmail: info.email, workerDir });
+    if (refused) return fail(refused);
+    if (!nonEmpty(info.configDirectory)) return fail(`${FAIL.bad} (worker: field missing)`);
+    if (canon(info.configDirectory) === canon(mainDir)) return fail(FAIL.sameDir);
+    if (canon(info.configDirectory) !== canon(workerDir)) return fail(FAIL.wrongDir);
+    return { ok: true, line: OK_LINE, hashes: { worker: sha(info.email.trim().toLowerCase()), main: hub.emailHash } };
+  }
 
   const mainRun = await status(deps, env, home);
   if (mainRun.detail) return fail(`${FAIL.bad} (main: ${mainRun.detail})`);
