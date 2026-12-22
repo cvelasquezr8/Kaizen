@@ -416,7 +416,7 @@ test('an email with an empty domain label is malformed, for the session and for 
 });
 
 test('normal addresses and a one-label domain are still well formed', () => {
-  for (const email of ['a@example.com', 'first.last+tag@sub.example.co', 'a@localhost']) {
+  for (const email of ['a@example.com', 'first.last+tag@example.co', 'a@localhost', 'a@b.c.d']) {
     assert.equal(kindOf({ ...ENV, CLAUDE_CODE_USER_EMAIL: email }).kind, 'desktop', email);
     assert.equal(reason({ workerEmail: email, readText: workerFile({ emailAddress: email }) }), null, email);
   }
