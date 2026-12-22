@@ -52,7 +52,14 @@ node tools/hub/open-worker.mjs verify-probe --item <dir> --run latest|<id> --ban
 - `repair` moves a broken record into `<hub>/quarantine/` (never deletes it); run it only after looking at the file.
 - `accounts` runs `claude auth status` for the main profile (as the launcher sees it: its own `CLAUDE_CONFIG_DIR`, else `<home>/.claude`) and
   again with `CLAUDE_CONFIG_DIR` set to the worker folder (`<home>/.claude-worker`; `open` uses its own `--config-dir`). Each run has no
-  shell, the home folder as working folder, the current folder left out of the executable search and a 10 s limit. It prints
+  shell, the home folder as working folder and a 10 s limit; on a timeout the whole process tree of the run is killed (Windows
+  `taskkill /T /F`, POSIX the process group), not only the direct child, and a timed-out run never authorizes. Named residual: when
+  `taskkill` cannot run (a broken environment) only the direct child is killed; the run still never authorizes. The check resolves
+  `claude` itself, over the absolute `PATH` entries only (Windows: `PATHEXT` order; POSIX: the executable bit) and spawns the
+  absolute path: a relative entry (`.`, an empty entry, `..`, `bin`, `C:bin`, `\bin`) or a `claude` in the current folder is never run.
+  On Windows a `.cmd` or `.bat` hit needs a shell, so it is skipped: an npm-only install (`claude.cmd` only) is not found. No resolvable
+  `claude` is `bad output (<worker|main>: not found)`. Named residual: a `claude` planted in an absolute `PATH` folder
+  that comes before the real one is run; a writer of a `PATH` folder already runs code as the user, so this is not detected. It prints
   `ACCOUNTS OK worker=loggedIn main=loggedIn distinct=yes` (exit 0) only when both runs exit 0, both are logged in, both have an `email`,
   the SHA-256 hashes of the two addresses differ, and each profile reports the `configDirectory` it was asked for (compared after case
   folding, `\` = `/`, no trailing separator). A run that exits non-zero never authorizes: a plain logged-out answer stays `logged out`,

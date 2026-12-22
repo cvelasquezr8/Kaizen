@@ -4,8 +4,10 @@
 // an email, an organization, a token or a hash never leaves this module. Nothing is cached: every call asks claude again. Node built-ins only.
 // A run that did not exit 0 never authorizes anything, and nothing claude prints (stdout or stderr) is passed on: failures carry one fixed word.
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import os from 'node:os';
-import { spawnSync } from 'node:child_process';
+import path from 'node:path';
+import { spawn, spawnSync } from 'node:child_process';
 
 const FAIL = {
   workerOut: 'worker logged out',
@@ -30,13 +32,87 @@ const sha = (text) => crypto.createHash('sha256').update(text).digest('hex');
 // Case folding, `\` = `/`, no trailing separator.
 const canon = (dir) => dir.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
 
-// Real run of the claude CLI: a fixed command line with no user text, no shell, the user's home as working folder and the current
-// folder left out of the executable search, so a claude planted in the folder the hub was started from is never picked up.
+const WIN = process.platform === 'win32';
+// A full path only: relative entries (`.`, empty, `..`, `bin`, `C:bin`, `\bin`) depend on a working folder and are never searched.
+const ABSOLUTE_PATH = WIN ? /^(?:[a-z]:[\\/]|[\\/]{2}[^\\/])/i : /^\//;
+const PATHEXT_DEFAULT = '.COM;.EXE;.BAT;.CMD';
+// A .cmd or .bat file cannot be started without a shell.
+const SHELL_ONLY = /\.(?:cmd|bat)$/i;
+
+// Windows environment names ignore case.
+const envValue = (env, name) => {
+  const key = Object.keys(env).find((k) => (WIN ? k.toLowerCase() === name.toLowerCase() : k === name));
+  return key === undefined ? undefined : env[key];
+};
+
+function isRunnable(file) {
+  try {
+    if (!fs.statSync(file).isFile()) return false;
+    if (!WIN) fs.accessSync(file, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// The absolute path of the executable to run, or null. A bare name is looked up over the absolute PATH entries only, in order
+// (Windows: PATHEXT order, a .cmd or .bat hit skipped, so an npm-only install is not found; POSIX: the executable bit); a full path is
+// used as given; any other name with a separator is refused.
+function resolveExecutable(name, env) {
+  if (typeof name !== 'string' || name === '') return null;
+  if (/[\\/]/.test(name)) return ABSOLUTE_PATH.test(name) ? name : null;
+  const exts = WIN ? String(envValue(env, 'PATHEXT') || PATHEXT_DEFAULT).split(';').filter(Boolean) : [''];
+  const names = WIN && exts.some((e) => e.toLowerCase() === path.extname(name).toLowerCase()) ? [name, ...exts.map((e) => name + e)] : exts.map((e) => name + e);
+  for (let entry of String(envValue(env, 'PATH') ?? '').split(path.delimiter)) {
+    if (WIN) entry = entry.replace(/^"(.*)"$/, '$1');
+    if (!ABSOLUTE_PATH.test(entry)) continue;
+    for (const candidate of names) {
+      if (WIN && SHELL_ONLY.test(candidate)) continue;
+      const full = path.join(entry, candidate);
+      if (isRunnable(full)) return full;
+    }
+  }
+  return null;
+}
+
+// Kills the child and everything it started: Windows asks taskkill for the tree, POSIX kills the process group the child leads.
+function killTree(child) {
+  try {
+    if (WIN) spawnSync(path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'taskkill.exe'), ['/PID', String(child.pid), '/T', '/F'], { shell: false, windowsHide: true, stdio: 'ignore', timeout: 5000 });
+    else process.kill(-child.pid, 'SIGKILL');
+  } catch { /* the group is already gone */ }
+  try { child.kill('SIGKILL'); } catch { /* already gone */ }
+}
+
+// Real run of the claude CLI: a fixed command line with no user text, no shell, the user's home as working folder, the executable
+// resolved here over absolute PATH entries (so no relative entry or planted file in a working folder is ever run) and, on a timeout,
+// the whole process tree of the run killed, not only the direct child.
 function runClaude(file, args, opts) {
   const env = { ...opts.env, NoDefaultCurrentDirectoryInExePath: '1' };
-  const r = spawnSync(file, args, { shell: false, cwd: opts.cwd, env, timeout: opts.timeoutMs ?? RUN_TIMEOUT_MS, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8' });
-  if (r.error) throw r.error;
-  return { code: r.status, stdout: r.stdout ?? '' };
+  const exe = resolveExecutable(file, opts.env);
+  if (exe === null) return Promise.reject(Object.assign(new Error('claude not found'), { code: 'ENOENT' }));
+  return new Promise((resolve, reject) => {
+    const child = spawn(exe, args, { shell: false, cwd: opts.cwd, env, detached: !WIN, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    let stdout = '';
+    let settled = false;
+    const settle = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn(value);
+    };
+    const timer = setTimeout(() => {
+      killTree(child);
+      // A process the kill cannot reach (its parent already gone) may still hold the pipe: let go of it, or this process cannot exit.
+      child.stdout.destroy();
+      child.unref();
+      settle(reject, Object.assign(new Error('claude timed out'), { code: 'ETIMEDOUT' }));
+    }, opts.timeoutMs ?? RUN_TIMEOUT_MS);
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.on('error', (e) => settle(reject, e));
+    child.on('close', (code) => settle(resolve, { code, stdout }));
+  });
 }
 
 // One `claude auth status` run: `{ info }` (the parsed object) or `{ detail }`, one fixed word for what went wrong.

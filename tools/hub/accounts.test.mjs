@@ -4,6 +4,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { accounts, fixedReason, identityHashes } from './accounts.mjs';
 
 // Nothing here starts claude: `deps.run` is a fake that answers `claude auth status` from a table keyed by the config dir of the call.
@@ -239,7 +241,10 @@ test('16 real runner: a claude planted in the working folder is not run (no shel
   fs.copyFileSync(process.execPath, path.join(planted, 'claude.exe'));
   fs.writeFileSync(path.join(planted, 'claude.cmd'), `@echo ran> "${marker}"\r\n`);
   fs.writeFileSync(path.join(planted, 'mark.cjs'), `require('fs').writeFileSync(${JSON.stringify(marker)}, 'ran');`);
-  const deps = realDeps({ homeDir: planted, claudeExe: undefined, claudeArgs: undefined }, { PATH: path.join(planted, 'empty'), NODE_OPTIONS: `--require ${path.join(planted, 'mark.cjs').replace(/\\/g, '/')}` });
+  const deps = realDeps({ homeDir: planted, claudeExe: undefined, claudeArgs: undefined }, { NODE_OPTIONS: `--require ${path.join(planted, 'mark.cjs').replace(/\\/g, '/')}` });
+  // A shell may spell the inherited variable `Path`: every spelling goes, so only the empty folder is searched.
+  for (const k of Object.keys(deps.env)) if (/^path$/i.test(k)) delete deps.env[k];
+  deps.env.PATH = path.join(planted, 'empty');
   const before = process.cwd();
   try {
     process.chdir(planted);
@@ -261,4 +266,229 @@ test('17 identityHashes returns only the two SHA-256 hashes when the check passe
   const out = fake({ main: okMain(), worker: okWorker({ loggedIn: false }) });
   assert.equal(await identityHashes({ workerDir: WORKER, deps: out.deps }), null);
   assert.equal(await identityHashes({ workerDir: '', deps: f.deps }), null);
+});
+
+// ---- executable resolution and process-tree kill of the real runner ----
+const win = process.platform === 'win32';
+const CLAUDE_FILE = win ? 'claude.exe' : 'claude';
+// A stand-in claude: a copy of node (Windows) or a link to it (POSIX) that runs the fake script passed through `claudeArgs`.
+function plantClaude(dir, name = CLAUDE_FILE) {
+  fs.mkdirSync(dir, { recursive: true });
+  const target = path.join(dir, name);
+  if (win) fs.copyFileSync(process.execPath, target);
+  else fs.symlinkSync(process.execPath, target);
+  return target;
+}
+// The check's environment with its search path replaced (any letter case of the variable name is removed first).
+function pathDeps(entries, fakeEnv = {}, extra = {}) {
+  const deps = realDeps({ claudeExe: undefined, ...extra }, fakeEnv);
+  for (const k of Object.keys(deps.env)) if (/^path$/i.test(k)) delete deps.env[k];
+  deps.env.PATH = entries.join(path.delimiter);
+  deps.claudeArgs = [FAKE];
+  return deps;
+}
+const NOT_FOUND = 'bad output (main: not found)';
+
+test('18 real runner: a claude reachable only through a relative PATH entry is never run', async () => {
+  // The run starts in the home folder, so a relative entry would resolve there: that folder holds the planted claude.
+  const base = path.join(scratch, 'rel18');
+  const work = path.join(base, 'work');
+  plantClaude(base);
+  plantClaude(work);
+  plantClaude(path.join(work, 'bin'));
+  const answers = { FAKE_MAIN: status({ email: MAIN_EMAIL, configDirectory: path.join(work, '.claude') }), FAKE_WORKER: status({ email: WORKER_EMAIL, configDirectory: path.join(work, '.claude-worker') }) };
+  const planted = (entries) => accounts({ workerDir: path.join(work, '.claude-worker'), deps: pathDeps(entries, answers, { homeDir: work }) });
+  const before = process.cwd();
+  try {
+    process.chdir(work);
+    for (const entries of [['.'], [''], ['', ''], ['..'], ['bin'], [`.${path.sep}bin`], ['.', '', '..', 'bin']]) {
+      assert.equal((await planted(entries)).reason, NOT_FOUND, JSON.stringify(entries));
+    }
+    // a drive-relative or root-relative entry is not absolute either
+    if (win) {
+      for (const entries of [['C:bin'], ['\\bin']]) assert.equal((await planted(entries)).reason, NOT_FOUND, JSON.stringify(entries));
+    }
+  } finally {
+    process.chdir(before);
+  }
+});
+
+test('19 real runner: claude is resolved over the absolute PATH entries only, in order, and the relative ones are skipped', async () => {
+  const dir = path.join(scratch, 'abs19');
+  const empty = path.join(scratch, 'abs19-empty');
+  fs.mkdirSync(empty, { recursive: true });
+  plantClaude(dir);
+  const work = path.join(scratch, 'rel19');
+  fs.mkdirSync(work, { recursive: true });
+  const before = process.cwd();
+  try {
+    process.chdir(work);
+    assert.deepEqual(await realCheck(pathDeps([dir])), { ok: true, line: 'ACCOUNTS OK worker=loggedIn main=loggedIn distinct=yes' });
+    assert.equal((await realCheck(pathDeps(['.', '', empty, dir]))).ok, true);
+    assert.equal((await realCheck(pathDeps([empty]))).reason, NOT_FOUND);
+    assert.equal((await realCheck(pathDeps([]))).reason, NOT_FOUND);
+  } finally {
+    process.chdir(before);
+  }
+});
+
+test('20 real runner: the default executable is looked up by name, never as a path, and a missing PATH finds nothing', async () => {
+  const dir = path.join(scratch, 'abs20');
+  const target = plantClaude(dir, win ? 'other.exe' : 'other');
+  assert.equal((await realCheck(pathDeps([dir], {}, { claudeExe: 'other' }))).ok, true, 'a bare name is resolved over PATH');
+  assert.equal((await realCheck(pathDeps([dir], {}, { claudeExe: `.${path.sep}other` }))).reason, NOT_FOUND, 'a relative path is not resolved');
+  assert.equal((await realCheck(pathDeps([], {}, { claudeExe: target }))).ok, true, 'an absolute path is used as given');
+  const noPath = realDeps({ claudeExe: undefined, claudeArgs: [FAKE] });
+  for (const k of Object.keys(noPath.env)) if (/^path$/i.test(k)) delete noPath.env[k];
+  assert.equal((await realCheck(noPath)).reason, NOT_FOUND);
+});
+
+test('21 real runner: Windows follows PATHEXT order and skips a .cmd or .bat hit, which needs a shell', { skip: !win }, async () => {
+  const npmOnly = path.join(scratch, 'ext21-npm');
+  fs.mkdirSync(npmOnly, { recursive: true });
+  fs.writeFileSync(path.join(npmOnly, 'claude.cmd'), '@exit 0\r\n');
+  assert.equal((await realCheck(pathDeps([npmOnly], { PATHEXT: '.EXE;.CMD' }))).reason, NOT_FOUND, 'only a script: nothing to run');
+  fs.writeFileSync(path.join(npmOnly, 'claude.bat'), '@exit 0\r\n');
+  assert.equal((await realCheck(pathDeps([npmOnly], { PATHEXT: '.BAT;.CMD;.EXE' }))).reason, NOT_FOUND);
+  const dir = path.join(scratch, 'ext21');
+  plantClaude(dir);
+  assert.equal((await realCheck(pathDeps([npmOnly, dir], { PATHEXT: '.CMD;.EXE' }))).ok, true, 'the search goes on to a later folder');
+  // the order still counts among the files that can start: the empty .com cannot
+  fs.writeFileSync(path.join(dir, 'claude.com'), '');
+  assert.equal((await realCheck(pathDeps([dir], { PATHEXT: '.EXE;.COM' }))).ok, true, '.exe first runs the exe');
+  assert.equal((await realCheck(pathDeps([dir], { PATHEXT: '.COM;.EXE' }))).reason, 'bad output (main: failed)', '.com first picks it');
+});
+
+test('22 real runner: POSIX needs the executable bit', { skip: win }, async () => {
+  const first = path.join(scratch, 'x22-first');
+  const second = path.join(scratch, 'x22-second');
+  fs.mkdirSync(first, { recursive: true });
+  fs.writeFileSync(path.join(first, 'claude'), '#!/bin/sh\nexit 0\n', { mode: 0o644 });
+  plantClaude(second);
+  assert.equal((await realCheck(pathDeps([first, second]))).ok, true, 'the non-executable file is skipped');
+  assert.equal((await realCheck(pathDeps([first]))).reason, NOT_FOUND);
+});
+
+test('23 real runner: a timeout kills the whole process tree of the run and never authorizes', async () => {
+  const grand = path.join(scratch, 'grandparent.mjs');
+  fs.writeFileSync(grand, [
+    "import { spawn } from 'node:child_process';",
+    "import fs from 'node:fs';",
+    // On Windows a plain child can die with its parent; a detached one survives it unless the whole tree is killed.
+  "const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore', detached: process.platform === 'win32' });",
+    'child.unref();',
+    'fs.writeFileSync(process.env.FAKE_PIDFILE, String(child.pid));',
+    'await new Promise((r) => setTimeout(r, 60000));',
+    '',
+  ].join('\n'));
+  const pidFile = path.join(scratch, 'grandchild.pid');
+  const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  let pid;
+  try {
+    const r = await realCheck(realDeps({ accountsTimeoutMs: 3000, claudeArgs: [grand] }, { FAKE_PIDFILE: pidFile }));
+    assert.deepEqual(r, { ok: false, reason: 'bad output (main: timed out)', line: 'ACCOUNTS FAIL bad output (main: timed out)' });
+    pid = Number(fs.readFileSync(pidFile, 'utf8'));
+    assert.ok(pid > 0, 'the grandchild was started');
+    for (let i = 0; i < 30 && alive(pid); i++) await new Promise((r2) => setTimeout(r2, 100));
+    assert.equal(alive(pid), false, 'the grandchild is still running after the timeout');
+  } finally {
+    if (pid && alive(pid)) process.kill(pid, 'SIGKILL');
+  }
+});
+
+test('24 real runner: an orphan that keeps the output pipe open does not keep the process alive after the timeout', async () => {
+  // The fake claude answers, exits 0 and leaves a detached grandchild holding its stdout: no tree kill can reach that one.
+  const orphan = path.join(scratch, 'orphan.mjs');
+  fs.writeFileSync(orphan, [
+    "import { spawn } from 'node:child_process';",
+    "import fs from 'node:fs';",
+    // Its working folder is outside the scratch folder, which it would otherwise keep from being removed.
+    `const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 20000)'], { cwd: ${JSON.stringify(os.tmpdir())}, stdio: ['ignore', 'inherit', 'ignore'], detached: true });`,
+    'child.unref();',
+    'fs.writeFileSync(process.env.FAKE_PIDFILE, String(child.pid));',
+    'process.stdout.write(process.env.FAKE_MAIN);',
+    '',
+  ].join('\n'));
+  // The check runs in a node process of its own, so its exit shows whether anything still holds its event loop.
+  const caller = path.join(scratch, 'caller.mjs');
+  fs.writeFileSync(caller, [
+    `import { accounts } from ${JSON.stringify(new URL('./accounts.mjs', import.meta.url).href)};`,
+    'const [workerDir, homeDir, script] = process.argv.slice(2);',
+    'const r = await accounts({ workerDir, deps: { homeDir, env: process.env, claudeExe: process.execPath, claudeArgs: [script], accountsTimeoutMs: 1000 } });',
+    'process.stdout.write(r.line);',
+    '',
+  ].join('\n'));
+  const pidFile = path.join(scratch, 'orphan.pid');
+  const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  const { env } = realDeps({}, { FAKE_PIDFILE: pidFile });
+  try {
+    const started = Date.now();
+    const child = spawn(process.execPath, [caller, path.join(realHome, '.claude-worker'), realHome, orphan], { env, stdio: ['ignore', 'pipe', 'ignore'] });
+    let line = '';
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => { line += chunk; });
+    await once(child, 'close');
+    const elapsed = Date.now() - started;
+    assert.equal(line, 'ACCOUNTS FAIL bad output (main: timed out)');
+    assert.ok(elapsed < 4000, `the process took ${elapsed} ms to exit`);
+  } finally {
+    const pid = fs.existsSync(pidFile) ? Number(fs.readFileSync(pidFile, 'utf8')) : 0;
+    if (pid && alive(pid)) process.kill(pid, 'SIGKILL');
+    for (let i = 0; i < 30 && pid && alive(pid); i++) await new Promise((r) => setTimeout(r, 100));
+  }
+});
+
+test('25 real runner: a root-relative PATH entry (no drive) is never searched, even when it names a folder holding claude', { skip: !win }, async () => {
+  const dir = path.join(scratch, 'root25');
+  plantClaude(dir);
+  const rootRelative = dir.slice(path.parse(dir).root.length - 1); // `\Users\...\root25`, resolved against the current drive
+  assert.equal(fs.existsSync(rootRelative), true, 'the entry must point at the planted folder');
+  assert.equal((await realCheck(pathDeps([rootRelative]))).reason, NOT_FOUND);
+});
+
+test('26 real runner: a relative executable path is refused even when it would resolve to a real file', async () => {
+  const dir = path.join(scratch, 'exe26');
+  const name = win ? 'other.exe' : 'other';
+  plantClaude(dir, name);
+  const before = process.cwd();
+  try {
+    process.chdir(dir);
+    const deps = pathDeps([], {}, { claudeExe: `.${path.sep}${name}`, homeDir: dir });
+    assert.equal((await accounts({ workerDir: path.join(dir, '.claude-worker'), deps })).reason, NOT_FOUND);
+  } finally {
+    process.chdir(before);
+  }
+});
+
+test('27 real runner: the first absolute PATH entry holding claude wins', async () => {
+  const good = path.join(scratch, 'first27-good');
+  const broken = path.join(scratch, 'first27-broken');
+  plantClaude(good);
+  fs.mkdirSync(broken, { recursive: true });
+  fs.writeFileSync(path.join(broken, CLAUDE_FILE), '', { mode: 0o755 }); // an empty file cannot start
+  assert.equal((await realCheck(pathDeps([good, broken]))).ok, true, 'good first');
+  assert.equal((await realCheck(pathDeps([broken, good]))).reason, 'bad output (main: failed)', 'broken first');
+});
+
+test('28 real runner: on Windows the search path is found under any spelling of its name (shells give `Path`)', { skip: !win }, async () => {
+  const dir = path.join(scratch, 'key28');
+  plantClaude(dir);
+  const deps = pathDeps([]);
+  delete deps.env.PATH;
+  deps.env.Path = dir;
+  assert.equal((await realCheck(deps)).ok, true);
+});
+
+test('29 real runner: a folder named like claude is not an executable', async () => {
+  const decoy = path.join(scratch, 'decoy29');
+  const good = path.join(scratch, 'decoy29-good');
+  fs.mkdirSync(path.join(decoy, CLAUDE_FILE), { recursive: true });
+  plantClaude(good);
+  assert.equal((await realCheck(pathDeps([decoy, good]))).ok, true);
+});
+
+test('30 real runner: a quoted absolute PATH entry is searched on Windows', { skip: !win }, async () => {
+  const dir = path.join(scratch, 'quoted 30');
+  plantClaude(dir);
+  assert.equal((await realCheck(pathDeps([`"${dir}"`]))).ok, true);
 });
