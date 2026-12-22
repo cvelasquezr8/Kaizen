@@ -8,10 +8,12 @@
 // External tools (tools/install/deps.json): on <home>/.claude the plan also lists them and --yes installs the missing ones after
 // the Kaizen files; see tools/install/deps.mjs. A scratch or project target never runs the tool layer.
 // Owned paths (all relative to the target): the core block in CLAUDE.md, skills/<name>/**, agents/*, kaizen/hooks/**,
-// kaizen/tools/**, the Kaizen hook entries of settings.json and kaizen/manifest.json. Nothing else is ever touched.
+// kaizen/tools/**, the Kaizen hook entries of settings.json, the permissions.deny rules it added there and
+// kaizen/manifest.json. Nothing else is ever touched.
 // With --overlay <dir> (a private folder with owner-rules.md, RTK.md and output-styles/*.md) CLAUDE.md is the owner
 // text plus the core block, and the other overlay files are owned files too. The overlay can also name an output style
-// (the outputStyle of a settings.json fragment, or the name: of its only output-styles/*.md): it is set in settings.json.
+// (the outputStyle of a settings.json fragment, or the name: of its only output-styles/*.md): it is set in settings.json,
+// and add its own deny rules (the permissions.deny of that fragment) to the ones in deny-rules.json.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -34,6 +36,9 @@ const RETIRED = ['gentle-ai-explore.md', 'qa-runner-haiku.md'];
 const USAGE = 'usage: node tools/install/install.mjs [--target <dir>] [--overlay <dir>] [--plan] [--yes] [--uninstall]';
 const NO_RULES = 'overlay has no owner-rules.md, stopped';
 const BAD_FRAGMENT = 'overlay settings.json must be an object whose outputStyle is a non-empty string, stopped';
+const BAD_PERMISSIONS = 'settings.json permissions must be an object whose deny is an array of strings, stopped';
+const BAD_OVERLAY_PERMISSIONS = `overlay ${BAD_PERMISSIONS}`;
+const BAD_DENY_RULES = 'tools/install/deny-rules.json must be an array of strings, stopped';
 const isOverlayPath = (rel) => rel === 'RTK.md' || rel.startsWith('output-styles/');
 const KAIZEN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..').replace(/\\/g, '/');
 
@@ -90,6 +95,8 @@ const walk = (dir, rel = '') => fs.readdirSync(path.join(dir, rel), { withFileTy
   .flatMap((e) => (e.isDirectory() ? walk(dir, `${rel}${e.name}/`) : [`${rel}${e.name}`])).sort();
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const isString = (v) => typeof v === 'string';
+const isStrings = (v) => Array.isArray(v) && v.every(isString);
+const isPermissions = (v) => isObject(v) && (v.deny === undefined || isStrings(v.deny));
 
 // Everything Kaizen owns in a target: relative path -> source file.
 function ownedFiles(root) {
@@ -117,12 +124,13 @@ function readOverlay(dir) {
   if (!all.includes('owner-rules.md')) throw new Stop(NO_RULES);
   const files = new Map(all.filter((r) => r === 'RTK.md' || (r.startsWith('output-styles/') && r.endsWith('.md'))).map((r) => [r, `${dir}/${r}`]));
 
-  // The output style the overlay names: the outputStyle of its settings.json fragment (the only key honored, the others are
-  // reported), else the name: of its only output-styles/*.md.
+  // The output style the overlay names: the outputStyle of its settings.json fragment, else the name: of its only
+  // output-styles/*.md. The fragment's outputStyle and permissions.deny are the only keys honored, the others are reported.
   let fragment = {};
   if (all.includes('settings.json')) {
     try { fragment = JSON.parse(fs.readFileSync(`${dir}/settings.json`, 'utf8').replace(/^\uFEFF/, '')); } catch { fragment = null; }
     if (!isObject(fragment) || (fragment.outputStyle !== undefined && !(isString(fragment.outputStyle) && fragment.outputStyle.trim()))) throw new Stop(BAD_FRAGMENT);
+    if (fragment.permissions !== undefined && !isPermissions(fragment.permissions)) throw new Stop(BAD_OVERLAY_PERMISSIONS);
   }
   const styles = [...files.keys()].filter((r) => /^output-styles\/[^/]+\.md$/.test(r));
   // Like Claude Code: the name: line (same line, without a ` #comment` or quotes), else the file name without .md.
@@ -133,7 +141,25 @@ function readOverlay(dir) {
     const raw = (/^name:[ \t]*(.*)$/m.exec(front)?.[1] ?? '').replace(/(^|\s+)#.*$/, '').trim().replace(/^(["'])(.*)\1$/, '$2').trim();
     name = raw || path.posix.basename(styleFile, '.md');
   }
-  return { rules: fs.readFileSync(`${dir}/owner-rules.md`, 'latin1'), files, style: fragment.outputStyle ?? name, styleFile, ignored: Object.keys(fragment).filter((k) => k !== 'outputStyle') };
+  const ignored = [...Object.keys(fragment).filter((k) => k !== 'outputStyle' && k !== 'permissions'),
+    ...Object.keys(fragment.permissions ?? {}).filter((k) => k !== 'deny').map((k) => `permissions.${k}`)];
+  return { rules: fs.readFileSync(`${dir}/owner-rules.md`, 'latin1'), files, style: fragment.outputStyle ?? name, styleFile, deny: fragment.permissions?.deny ?? [], ignored };
+}
+
+// Kaizen's own deny rules. A clone without the file fails the run: read as empty it would take the added rules out again.
+function readDenyRules(root) {
+  const text = fs.readFileSync(`${root}/tools/install/deny-rules.json`, 'utf8').replace(/^\uFEFF/, '');
+  let rules = null;
+  try { rules = JSON.parse(text); } catch { /* reported below */ }
+  if (!isStrings(rules)) throw new Stop(BAD_DENY_RULES);
+  return rules;
+}
+
+// Writes permissions.deny; an empty list, and then an empty permissions object, are removed.
+function setDeny(settings, rules) {
+  const permissions = (settings.permissions ??= {});
+  if (rules.length) permissions.deny = rules; else delete permissions.deny;
+  if (!Object.keys(permissions).length) delete settings.permissions;
 }
 
 function version(root) {
@@ -251,6 +277,7 @@ function readManifest(t) {
     && (m.replaced === undefined || (Array.isArray(m.replaced) && m.replaced.every((r) => isObject(r) && isString(r.event) && Number.isInteger(r.at) && isObject(r.group) && Array.isArray(r.group.hooks))))
     && (m.settings === undefined || (isObject(m.settings) && typeof m.settings.created === 'boolean'))
     && (m.env === undefined || (isObject(m.env) && Object.values(m.env).every(isString)))
+    && (m.deny === undefined || (isObject(m.deny) && isStrings(m.deny.kaizen) && isStrings(m.deny.overlay)))
     && (m.outputStyle === undefined || (isObject(m.outputStyle) && isString(m.outputStyle.value) && (m.outputStyle.hadPrevious === undefined
       ? m.outputStyle.previous === null || isString(m.outputStyle.previous)
       : typeof m.outputStyle.hadPrevious === 'boolean' && (!m.outputStyle.hadPrevious || Object.hasOwn(m.outputStyle, 'previous')))));
@@ -265,6 +292,7 @@ function readSettings(t) {
   try { s = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '')); } catch { throw new Stop('cannot parse settings.json, stopped'); }
   if (!isObject(s) || (s.hooks !== undefined && !(isObject(s.hooks) && Object.values(s.hooks).every(Array.isArray)))) throw new Stop(BAD_HOOKS);
   if (s.env !== undefined && !(isObject(s.env) && (s.env.KAIZEN_ROOT === undefined || isString(s.env.KAIZEN_ROOT)))) throw new Stop(BAD_ENV);
+  if (s.permissions !== undefined && !isPermissions(s.permissions)) throw new Stop(BAD_PERMISSIONS);
   return s;
 }
 const writeSettings = (t, s) => () => {
@@ -549,6 +577,27 @@ function planInstall(t, kaizen, stamp, now, overlay) {
     lines.push(`set env KAIZEN_ROOT ${kaizen}`);
     env = { KAIZEN_ROOT: kaizen };
   } else if (root !== kaizen) add('keep existing env KAIZEN_ROOT');
+
+  // Deny rules: the missing ones are appended, and only a rule this installer added is ever taken out again. The record
+  // keeps the overlay's apart, so a run without --overlay leaves them as they are. One the owner took out leaves the record,
+  // so that run does not claim it again if the owner adds it back.
+  const general = readDenyRules(kaizen);
+  const recorded = [...(prev?.deny?.kaizen ?? []), ...(prev?.deny?.overlay ?? [])];
+  const haveDeny = next.permissions?.deny ?? [];
+  const keptDeny = overlay ? [] : (prev?.deny?.overlay ?? []).filter((r) => haveDeny.includes(r));
+  const wantedDeny = [...new Set([...general, ...(overlay?.deny ?? [])])];
+  const dropping = new Set(recorded.filter((r) => !wantedDeny.includes(r) && !keptDeny.includes(r)));
+  const fresh = wantedDeny.filter((r) => !haveDeny.includes(r));
+  const ours = new Set([...recorded, ...fresh]);
+  const fromOverlay = overlay ? [...new Set(overlay.deny)].filter((r) => ours.has(r)) : keptDeny;
+  const fromKaizen = [...new Set(general)].filter((r) => ours.has(r) && !fromOverlay.includes(r));
+  const dropped = [...new Set(haveDeny.filter((r) => dropping.has(r)))];
+  if (fresh.length || dropped.length) {
+    setDeny(next, [...haveDeny.filter((r) => !dropping.has(r)), ...fresh]);
+    lines.push(...dropped.map((r) => `remove deny ${r}`), ...fresh.map((r) => `add deny ${r}`));
+  }
+  const deny = fromKaizen.length || fromOverlay.length ? { kaizen: fromKaizen, overlay: fromOverlay } : undefined;
+
   if (lines.length) {
     if (settings) backup('settings.json', false);
     lines.forEach((line, i) => add(line, i === 0 ? writeSettings(t, next) : undefined));
@@ -556,8 +605,8 @@ function planInstall(t, kaizen, stamp, now, overlay) {
   const created = settings === null ? lines.length > 0 || (prev?.settings.created ?? false) : prev?.settings.created ?? false;
 
   const overlayPath = overlay ? overlay.dir : prev?.overlay;
-  const manifest = { version: version(kaizen), installedAt: now.toISOString(), files: Object.fromEntries(Object.entries(files).sort()), hooks, backups, core, settings: { created }, ...(replaced.length ? { replaced } : {}), ...(overlayPath ? { overlay: overlayPath } : {}), ...(outputStyle ? { outputStyle } : {}), ...(env ? { env } : {}) };
-  const same = (m) => JSON.stringify([m.version, m.files, m.hooks, m.backups, m.core, m.settings, m.overlay, m.outputStyle, m.replaced ?? [], m.env]);
+  const manifest = { version: version(kaizen), installedAt: now.toISOString(), files: Object.fromEntries(Object.entries(files).sort()), hooks, backups, core, settings: { created }, ...(replaced.length ? { replaced } : {}), ...(overlayPath ? { overlay: overlayPath } : {}), ...(outputStyle ? { outputStyle } : {}), ...(env ? { env } : {}), ...(deny ? { deny } : {}) };
+  const same = (m) => JSON.stringify([m.version, m.files, m.hooks, m.backups, m.core, m.settings, m.overlay, m.outputStyle, m.replaced ?? [], m.env, m.deny]);
   if (!prev || same(prev) !== same(manifest)) {
     const file = abs('kaizen/manifest.json');
     add(`${prev ? 'replace' : 'write'} kaizen/manifest.json`, () => {
@@ -612,6 +661,14 @@ function planUninstall(t, stamp) {
     delete settings.env.KAIZEN_ROOT;
     if (!Object.keys(settings.env).length) delete settings.env;
     lines.push('remove env KAIZEN_ROOT');
+  }
+  // Only the deny rules the install recorded as its own go.
+  const addedDeny = new Set([...(m.deny?.kaizen ?? []), ...(m.deny?.overlay ?? [])]);
+  const liveDeny = settings?.permissions?.deny ?? [];
+  const goneDeny = [...new Set(liveDeny.filter((r) => addedDeny.has(r)))];
+  if (goneDeny.length) {
+    setDeny(settings, liveDeny.filter((r) => !addedDeny.has(r)));
+    lines.push(...goneDeny.map((r) => `remove deny ${r}`));
   }
   if (lines.length) {
     backup('settings.json', false);
