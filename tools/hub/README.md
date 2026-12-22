@@ -77,10 +77,11 @@ node tools/hub/open-worker.mjs verify-probe --item <dir> --run latest|<id> --ban
   task id, for example `audits/probe-{n}-worker-report.md`; it must contain `{n}` and stay inside the item folder. The command reads
   `<item>/hub/runs/<run>.json` (a manifest counts only when its `run` field equals its file name; `latest` is the one with the newest
   `start`, and an explicit id whose manifest names another run is `ERROR verify-probe: run <id> manifest does not match`), the run's lines
-  of `<item>/hub/events.jsonl`, the report files, `<item>/hub/runs/<run>-<n>.identity`, the guard log of the worker profile
+  of `<item>/hub/events.jsonl` (and the open events of the other runs there, for `opened`), the report files, `<item>/hub/runs/<run>-<n>.identity`, the guard log of the worker profile
   (`<home>/.claude-worker/kaizen/logs/guards.jsonl`), the machine-wide records and the process state (`<n>` is the task id of each open
-  event; the pane tag is `<run>-<n>`). Checks, in this order, the first that fails ends the command as `PROBE FAIL <check>` (exit 2):
-  `banner` (the banner file holds a line `BANNER OK`), `opened` (four opens, one each at L0, R0, L1, R1), `concurrent` (the 4th open
+  event, digits only; the pane tag is `<run>-<n>`, matched against the exact run id given). Checks, in this order, the first that fails ends the command as `PROBE FAIL <check>` (exit 2):
+  `banner` (the banner file holds a line `BANNER OK`), `opened` (four opens, one each at L0, R0, L1, R1, with digit-only task ids, and no open of another run under the same tag: task `1` of
+  run `a-1` and task `1-1` of run `a` are both `a-1-1`), `concurrent` (the 4th open
   comes before the first close in the event log), `closed` (exactly one close event for each opened task and four close events in all),
   `live` (no record left for any task that appears in an event of the run, a failed open included; each open event carries two positive
   integer PIDs; every shell and claude PID of the run is gone, where only "no such process" counts as gone and any other answer counts as

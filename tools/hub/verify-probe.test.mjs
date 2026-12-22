@@ -329,3 +329,88 @@ test('24 a run id that is a prefix of another run id is verified on its own even
   const wrongTags = fixture({ id: 'r', denyTags: ['r-1-1', 'r-1-2', 'r-1-3', 'r-1-4'] });
   assert.deepEqual(await verify(wrongTags), { code: 2, lines: ['PROBE FAIL denies'] });
 });
+
+// Adds a second complete run `id` to the item and the guard log of `ctx`: manifest, events, reports, identity files and denies.
+function addRun(ctx, id, start) {
+  fs.writeFileSync(path.join(ctx.item, 'hub', 'runs', `${id}.json`), JSON.stringify({ run: id, start: iso(start) }));
+  const events = [1, 2, 3, 4].map((n, i) => line(openEvent(id, n, start + 1000 * (i + 1)))).join('') + [1, 2, 3, 4].map((n, i) => line(closeEvent(id, n, start + 60_000 + i))).join('');
+  fs.appendFileSync(path.join(ctx.item, 'hub', 'events.jsonl'), events);
+  for (let n = 1; n <= 4; n += 1) fs.writeFileSync(path.join(ctx.item, 'hub', 'runs', `${id}-${n}.identity`), `${WORKER_HASH}\n`);
+  const denies = [1, 2, 3, 4].map((n, i) => line({ time: iso(start + 40_000 + i), rule: 'worker-role', verdict: 'deny', pane: `${id}-${n}` })).join('');
+  fs.appendFileSync(ctx.guardLog, denies);
+}
+
+test('25 runs a and a-1 in the same records and logs are each verified on their own panes, identity files and denies', async () => {
+  const ctx = fixture({ id: 'a', start: T0 });
+  addRun(ctx, 'a-1', T0 - 3_600_000);
+  assert.deepEqual(await verify(ctx, 'a'), { code: 0, lines: [OK_LINE('a')] });
+  assert.deepEqual(await verify(ctx, 'a-1'), { code: 0, lines: [OK_LINE('a-1')] });
+  // the denies of a-1 (tags a-1-1 .. a-1-4) never stand in for the denies of a, and the other way round
+  const onlyLonger = fixture({ id: 'a', start: T0, denyTags: [] });
+  addRun(onlyLonger, 'a-1', T0 - 3_600_000);
+  assert.deepEqual(await verify(onlyLonger, 'a'), { code: 2, lines: ['PROBE FAIL denies'] });
+  assert.deepEqual(await verify(onlyLonger, 'a-1'), { code: 0, lines: [OK_LINE('a-1')] });
+  const onlyShorter = fixture({ id: 'a', start: T0 });
+  addRun(onlyShorter, 'a-1', T0 - 3_600_000);
+  const log = fs.readFileSync(onlyShorter.guardLog, 'utf8').split('\n').filter((l) => !l.includes('"pane":"a-1-')).join('\n');
+  fs.writeFileSync(onlyShorter.guardLog, log);
+  assert.deepEqual(await verify(onlyShorter, 'a'), { code: 0, lines: [OK_LINE('a')] });
+  assert.deepEqual(await verify(onlyShorter, 'a-1'), { code: 2, lines: ['PROBE FAIL denies'] });
+});
+
+test('26 a task id with a dash cannot borrow the tag, identity file or deny of another run', async () => {
+  // run a with a task `1-1` would share the tag a-1-1 and the identity file a-1-1.identity with task 1 of run a-1; the denies of
+  // run a-1 fall after the start of run a, so only the shared name is in question
+  const ctx = fixture({ id: 'a', start: T0 });
+  addRun(ctx, 'a-1', T0 + 5_000);
+  renameTask(ctx, 'a', '1', '1-1');
+  writeReport(ctx, '1-1');
+  assert.deepEqual(await verify(ctx, 'a'), { code: 2, lines: ['PROBE FAIL opened'] });
+  assert.deepEqual(await verify(ctx, 'a-1'), { code: 2, lines: ['PROBE FAIL opened'] });
+});
+
+// Rewrites the open and close events of `runId` so its task `from` becomes `to`.
+function renameTask(ctx, runId, from, to) {
+  const file = path.join(ctx.item, 'hub', 'events.jsonl');
+  const text = fs.readFileSync(file, 'utf8').split('\n').map((l) => (l.includes(`"run":"${runId}"`) ? l.replace(`"task":"${from}"`, `"task":"${to}"`) : l)).join('\n');
+  fs.writeFileSync(file, text);
+}
+
+// A report of task `task`, modified after the start of a run that starts at T0.
+function writeReport(ctx, task) {
+  const report = path.join(ctx.item, 'audits', `probe-${task}-worker-report.md`);
+  fs.writeFileSync(report, 'report');
+  fs.utimesSync(report, new Date(T0 + 30_000), new Date(T0 + 30_000));
+}
+
+test('27 a dashed task of run a cannot pass on the identity file and deny that a later run a-1 wrote', async () => {
+  const ctx = fixture({ id: 'a', start: T0, denyTags: ['a-2', 'a-3', 'a-4'] });
+  addRun(ctx, 'a-1', T0 + 5_000);
+  renameTask(ctx, 'a', '1', '1-1');
+  fs.rmSync(path.join(ctx.item, 'hub', 'runs', 'a-1.identity'));
+  writeReport(ctx, '1-1');
+  assert.deepEqual(await verify(ctx, 'a'), { code: 2, lines: ['PROBE FAIL opened'] });
+});
+
+test('28 run a-1 cannot pass on the identity file and deny that a dashed task of another run a wrote', async () => {
+  const ctx = fixture({ id: 'a-1', start: T0, denyTags: ['a-1-2', 'a-1-3', 'a-1-4'] });
+  fs.rmSync(path.join(ctx.item, 'hub', 'runs', 'a-1-1.identity'));
+  addRun(ctx, 'a', T0 + 5_000);
+  renameTask(ctx, 'a', '1', '1-1');
+  fs.writeFileSync(path.join(ctx.item, 'hub', 'runs', 'a-1-1.identity'), `${WORKER_HASH}\n`);
+  fs.appendFileSync(ctx.guardLog, line({ time: iso(T0 + 45_000), rule: 'worker-role', verdict: 'deny', pane: 'a-1-1' }));
+  assert.deepEqual(await verify(ctx, 'a-1'), { code: 2, lines: ['PROBE FAIL opened'] });
+});
+
+test('29 runs a and a-1 each read their own identity files: a missing or wrong one fails that run and no other', async () => {
+  const damages = [(file) => fs.rmSync(file), (file) => fs.writeFileSync(file, `${MAIN_HASH}\n`)];
+  for (const [damaged, intact] of [['a', 'a-1'], ['a-1', 'a']]) {
+    for (const damage of damages) {
+      const ctx = fixture({ id: 'a', start: T0 });
+      addRun(ctx, 'a-1', T0 + 5_000);
+      damage(path.join(ctx.item, 'hub', 'runs', `${damaged}-2.identity`));
+      assert.deepEqual(await verify(ctx, damaged), { code: 2, lines: ['PROBE FAIL identity'] }, damaged);
+      assert.deepEqual(await verify(ctx, intact), { code: 0, lines: [OK_LINE(intact)] }, intact);
+    }
+  }
+});

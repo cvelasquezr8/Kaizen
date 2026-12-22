@@ -11,6 +11,10 @@ import { defaultHubDir, readRecords } from './records.mjs';
 
 const NAME = /^[A-Za-z0-9_-]+$/;
 const HASH = /^[0-9a-f]{64}$/;
+// A probe task id is digits only: with a dash in it, the tag `<run>-<task>` of one run could equal the tag of another run
+// (`a` with task `1-2` and `a-1` with task `2` are both `a-1-2`), and so could its identity file name. This covers the tasks of
+// the run being verified; the `opened` check also looks for the same tag among the opens of the other runs.
+const TASK = /^[0-9]+$/;
 const BANNER = 'BANNER OK';
 const PLACES = ['L0', 'R0', 'L1', 'R1'];
 const isPid = (v) => Number.isInteger(v) && v > 0;
@@ -82,7 +86,9 @@ function resolveRun(item, wanted, d) {
  * run cannot be found (code 1). Checks, in order: banner, opened, concurrent, closed, live, reports, identity, denies.
  * `run` is a run id or `latest` (the newest manifest whose `run` field is its file name). `banner` is the evidence file (relative to the
  * item or absolute) that must hold a `BANNER OK` line; `report` is the report path relative to the item with `{n}` for the task id. The
- * tasks of the run are the tasks of its open events: pane `<n>` has the tag `<run>-<n>` and the identity file `hub/runs/<run>-<n>.identity`.
+ * tasks of the run are the tasks of its open events, each digits only: pane `<n>` has the tag `<run>-<n>` and the identity file
+ * `hub/runs/<run>-<n>.identity`, matched by the exact run id given. A tag of this run that an open of another run in the item also
+ * produces fails `opened`: what was left under that name cannot be told apart.
  * `deps` (all optional, real by default): `readText(file)` -> string|null, `modified(file)` -> ms|null, `alive(pid)` -> boolean,
  * `guardLog` (the path of the worker profile's guards.jsonl), `records()` -> `[{ task }]` (the machine-wide records, valid or broken),
  * `hashes()` -> `{ worker, main }` or null (the two SHA-256 hashes of the account emails, never an email), `homeDir`, `hubDir`.
@@ -97,7 +103,8 @@ export async function verifyProbe({ item, run, banner, report, deps = {} }) {
   const bannerText = d.readText(path.resolve(item, banner));
   if (!String(bannerText ?? '').split(/\r?\n/).some((l) => l.trim() === BANNER)) return fail('banner');
 
-  const events = jsonLines(d.readText(path.join(item, 'hub', 'events.jsonl'))).filter((e) => e && e.run === id);
+  const logged = jsonLines(d.readText(path.join(item, 'hub', 'events.jsonl'))).filter(Boolean);
+  const events = logged.filter((e) => e.run === id);
   const opens = events.filter((e) => e.event === 'open');
   const closes = events.filter((e) => e.event === 'close');
   const tasks = opens.map((e) => e.task);
@@ -105,7 +112,10 @@ export async function verifyProbe({ item, run, banner, report, deps = {} }) {
   // opened: four opens, one at each of L0, R0, L1 and R1
   const places = opens.map((e) => `${e.col}${e.row}`).sort();
   if (opens.length !== 4 || new Set(tasks).size !== 4 || places.join() !== [...PLACES].sort().join()) return fail('opened');
-  if (!tasks.every((t) => typeof t === 'string' && NAME.test(t))) return fail('opened');
+  if (!tasks.every((t) => typeof t === 'string' && TASK.test(t))) return fail('opened');
+  // no other run opened a pane under one of these tags (task `1` of run `a-1` and task `1-1` of run `a` share `a-1-1`)
+  const tags = new Set(tasks.map((t) => `${id}-${t}`));
+  if (logged.some((e) => e.event === 'open' && e.run !== id && typeof e.run === 'string' && tags.has(`${e.run}-${e.task}`))) return fail('opened');
 
   // concurrent: the 4th open came before the first close (the order of the lines, not the clock)
   const firstClose = events.findIndex((e) => e.event === 'close');
