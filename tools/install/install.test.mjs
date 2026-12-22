@@ -2223,7 +2223,7 @@ test('uninstall keeps the runtime data of the hooks (kaizen/logs and kaizen/stat
 // ---- deny rules ----
 const SECRET_NAMES = ['.env', ...['local', 'development', 'production', 'test', 'staging'].map((n) => `.env.${n}`),
   ...['development', 'production', 'test', 'staging'].map((n) => `.env.${n}.local`),
-  'auth.json', 'credentials.json', '.npmrc', '.netrc', '_netrc', '.git-credentials', '*.pem', '*.pfx', '*.p12', 'id_rsa', 'id_ed25519'];
+  'auth.json', 'credentials.json', '.credentials.json', '.npmrc', '.netrc', '_netrc', '.git-credentials', '*.pem', '*.key', '*.pfx', '*.p12', 'id_rsa', 'id_ed25519'];
 const RULES = [...SECRET_NAMES.map((n) => `//**/${n}`), '~/.ssh/**'].flatMap((p) => [`Read(${p})`, `Edit(${p})`]);
 const denyOf = (target) => settingsOf(target).permissions?.deny ?? [];
 const rulesFile = (root) => `${root}/tools/install/deny-rules.json`;

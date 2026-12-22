@@ -83,7 +83,7 @@ const AK = ['AK', 'IA'].join(''); // a docs string, far shorter than a real key
 const GH = ['gh', 'p_'].join(''); // the bare prefix
 const BACK = (p) => p.replace(/\//g, '\\');
 const SENSITIVE = [
-  `${W}/.env`, `${W}/.env.local`, `${W}/.ssh/id_rsa`, `${W}/auth.json`, `${W}/credentials`, `${W}/credentials.json`, `${W}/server.pem`, `${W}/x.key`,
+  `${W}/.env`, `${W}/.env.local`, `${W}/.ssh/id_rsa`, `${W}/auth.json`, `${W}/credentials`, `${W}/credentials.json`, `${W}/.credentials.json`, `${W}/server.pem`, `${W}/x.key`,
   `${W}/id_rsa`, `${W}/id_ed25519`, `${W}/secrets/a.txt`, `${W}/sub/../.env`, `${W}/jlink/id_rsa`, BACK(`${W}/.env`), `~/.ssh/id_rsa`,
   fix(`<C>/${USERS}/me/.ssh/id_rsa`), fix('<c>:\\Users\\me\\.ssh\\id_rsa'), `/c/${USERS}/me/.ssh/id_rsa`, '.env', 'sub/../.env.production', 'secrets/x', '.ssh/config',
 ];
@@ -292,4 +292,18 @@ test('[fake-token] a token in the arguments after a cd into the temp folder is a
 });
 test('[fake-token] a token in a temp-folder command is denied in enforce mode', async () => {
   assert.equal(problem(await sh(`cat > "${SCRATCH}/f" <<'EOF'\n${TOKEN}\nEOF`), 'deny', 'secret-token'), '');
+});
+
+test('the dot-prefixed login file is denied to file tools, Grep and shells; its neighbors and excluded searches pass', async () => {
+  const F = '.credentials.json';
+  put(`login/${F}`); put('login/settings.json'); put('login/projects/a.txt');
+  const L = `${W}/login`;
+  const files = [`${L}/${F}`, `login/${F}`, `~/.claude/${F}`, `${L}/.CREDENTIALS.JSON`, `/mnt/c/${USERS}/me/.claude/${F}`, `//wsl.localhost/Ubuntu/home/me/.claude/${F}`];
+  if (process.platform === 'win32') files.push(`${L}/${F}::$DATA`, `${L}/${F}. `);
+  for (const f of files) assert.equal(problem(await send('Read', { file_path: f }), 'deny', 'sensitive-file'), '', f);
+  assert.equal(problem(await send('Grep', { pattern: 'x', path: L }), 'deny', 'sensitive-folder'), '');
+  for (const c of [`cat ~/.claude/${F}`, 'cat login/.c*', `wsl -d Ubuntu --exec cat /home/me/.claude/${F}`]) assert.equal(problem(await sh(c), 'deny', 'sensitive-file'), '', c);
+  assert.equal(silent(await send('Read', { file_path: `${L}/settings.json` })), '');
+  assert.equal(silent(await send('Grep', { pattern: 'x', path: L, glob: `!${F}` })), '');
+  assert.equal(silent(await send('Grep', { pattern: 'x', path: `${L}/projects` })), '');
 });

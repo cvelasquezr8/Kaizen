@@ -93,7 +93,7 @@ export function sensitiveKind(input, opts = {}) {
   if (segments.includes('.ssh')) return 'ssh';
   if (segments.includes('secrets')) return 'secrets-folder';
   if (/^\.env(\..+)?$/.test(name) && !/^\.env\.(example|sample|template)$/.test(name)) return 'env-file';
-  if (/^(auth\.json|credentials(\.json)?|\.npmrc|\.netrc|_netrc|\.git-credentials)$/.test(name)) return 'credentials';
+  if (/^(auth\.json|credentials(\.json)?|\.credentials\.json|\.npmrc|\.netrc|_netrc|\.git-credentials)$/.test(name)) return 'credentials';
   if (/\.(pem|key|pfx|p12)$/.test(name) || name === 'id_rsa' || name === 'id_ed25519') return 'private-key';
   return null;
 }

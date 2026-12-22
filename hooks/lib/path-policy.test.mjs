@@ -62,6 +62,19 @@ test('package-registry, netrc, git credential and PKCS#12 files are sensitive, b
   }
 });
 
+test('the dot-prefixed login file and .key files are sensitive at any depth, their look-alikes are not', () => {
+  for (const p of ['.credentials.json', 'home/.claude/.credentials.json', '~/.claude/.credentials.json', 'a/b/.Credentials.JSON']) {
+    assert.equal(sensitiveKind(p, win), 'credentials', p);
+    assert.equal(sensitiveKind(p, posix), 'credentials', p);
+  }
+  for (const p of ['.credentials.json.', '.credentials.json ']) assert.equal(sensitiveKind(p, win), 'credentials', `Windows drops the trailing character: ${JSON.stringify(p)}`);
+  assert.equal(sensitiveKind('.credentials.json.', posix), null, 'only Windows ignores trailing dots');
+  for (const p of ['server.key', 'certs/TLS.KEY']) assert.equal(sensitiveKind(p, win), 'private-key', p);
+  for (const p of ['credentials.json.md', 'my.credentials.json.txt', 'credentials.jsonc', '.credentials.json.md', '.credentials.jsonc', 'keyboard.key.md', 'my.credentials.json', 'xcredentials.json', '.credentialsxjson', '.credentials']) {
+    assert.equal(sensitiveKind(p, win), null, `should be allowed: ${p}`);
+  }
+});
+
 test('relative paths are resolved against cwd before they are classified', () => {
   assert.equal(sensitiveKind('config', { ...win, cwd: fix('<C>\\home\\Dev\\.ssh') }), 'ssh');
   assert.equal(sensitiveKind('../.env', { ...win, cwd: fix('<C>\\proj\\sub') }), 'env-file');
