@@ -322,9 +322,143 @@ test('workerCheck: a closing brace, -Param: value and common parameters with a v
   for (const c of BRACE_PASS_PS) assert.equal(workerCheck(c, 'powershell'), null, c);
   for (const c of BRACE_DENY_PS) assert.deepEqual(dc(c, 'powershell'), ['deny', ...AC], c);
 });
+// the block of a statement (if, try, function, switch, ...) ends that statement, so PowerShell reads the next word on the same line
+// as a new command. A block passed to a command is an argument, and the words after it stay arguments.
+const AFTER_STATEMENT_PS = [
+  'if ($x) {} sal q x', "foreach ($i in 1) { } sal g g''it; g push", 'while ($false) { } sal q x', "try { 'a' } catch { } sal q x", "if ($true) { 'a' } sal g g''it; g push",
+  // other statement keywords, their case, a label and a second block of the same statement
+  'IF ($x) { } Sal q x', 'for (;$false;) { } sal q x', 'switch (1) { 1 { } } sal q x', 'function f { } sal q x', 'filter f($a) { } sal q x', 'trap { } sal q x', 'data { } sal q x', 'class C { } sal q x', 'enum E { A } sal q x',
+  ':lbl foreach ($i in 1) { } sal q x', 'if ($x) { } else { } sal q x', 'if ($x) { } elseif ($y) { } sal q x', 'try { } finally { } sal q x', 'try { } catch [System.Exception] { } sal q x', '$a = if ($x) { 1 } else { 2 } sal q x',
+  // newlines before a block and before the word that continues the statement, and nesting
+  'if ($x)\n{ } sal q x', 'try { }\ncatch { } sal q x', 'if ($x) { }\nelse { } sal q x', 'if ($a) { if ($b) { } } sal q x', '1 | % { if ($x) { } sal q x }', 'if ($x) { } . sal q x', 'if ($x) { } <# c #> sal q x',
+  // a hash literal, a braced variable or a quoted brace inside the block does not close it
+  'if ($x) { Write-Output @{ a = 1 } } sal q x', 'if ($x) { Write-Output @{ a = 1; b = 2 } } sal q x', "if ($x) { Write-Output @{a='1 2'} } sal q x", 'if ($x) { Write-Output ${my var} } sal q x', "if ($x) { Write-Output '{'} sal q x",
+];
+const STATEMENT_KEPT_PS = [
+  "if ($x) { 'a' } else { 'b' }", "try { 'a' } catch { 'b' } finally { 'c' }", "do { 'a' } while ($false)", 'do { } until ($x)', 'Get-ChildItem | ForEach-Object { $_.Name } | Sort-Object',
+  'if ($x) { 1 } elseif ($y) { 2 } else { 3 }', 'if ($x) { }\nwhile ($y) { }', "if ($x) {\n  'a'\n}\nelse {\n  'b'\n}", 'try { } catch [System.Exception] { }', 'Write-Output @{a=1}', 'Write-Output @{ a = 1 }', 'Write-Output ${name}',
+  // a block passed as an argument keeps the words after it
+  'Get-ChildItem | Where-Object { $_ } -OutVariable v', 'Where-Object { $_ } sal', '1 | ForEach-Object { } sal', '1 | foreach { } sal', '1 | % { } sal', '& { } sal', '. { } sal', 'Invoke-Thing -Begin {} -Process { } sal',
+];
+test('workerCheck: the word after a statement block is a command, so an alias carrier or a run-time name there is denied', () => {
+  for (const c of AFTER_STATEMENT_PS) assert.deepEqual(dc(c, 'powershell'), ['deny', ...AC], c);
+  for (const c of ['if ($x) {} g?t push', 'try { } catch { } Start-Process $g push']) assert.deepEqual(dc(c, 'powershell'), NON_LITERAL, c);
+});
+test('workerCheck: a statement that goes on after its block and words after an argument block get no decision', () => {
+  for (const c of STATEMENT_KEPT_PS) assert.equal(workerCheck(c, 'powershell'), null, c);
+});
+// the condition of a do loop comes after its block, so the ) that closes it ends the statement; the ) of an ordinary while or if
+// comes before its block and ends nothing
+const AFTER_DO_LOOP_PS = [
+  'do { } while ($false) sal q x', 'do { } until ($x) sal q x', "do { 'a' } while ($false) sal g g''it; g push", 'DO { } UNTIL ($x) Sal q x', ':lbl do { } while ($x) sal q x', 'do{}while($x)sal q x',
+  // newlines and comments between the block and its while or until
+  'do { }\nwhile ($false) sal q x', 'do { }\nuntil ($x) sal q x', 'do { }\r\n# c\r\nuntil ($x) sal q x', 'do { } <# c #> until ($x) sal q x', 'do { }\nwhile\n($x) sal q x',
+  // nesting of blocks, loops and parentheses
+  'if ($a) { do { } while ($x) sal q x }', 'if ($a) { do { } while ($x) } sal q x', 'do { while ($y) { } } while ($false) sal q x', 'do { do { } while ($a) } until ($b) sal q x', 'do { } while (($a) -and (1 -lt (2))) sal q x', '1 | % { do { } until ($x) sal q x }',
+  // a while after a statement block that is not a do block is an ordinary while, and its block is a statement block
+  'if ($x) { } while ($y) { } sal q x',
+];
+const DO_LOOP_KEPT_PS = [
+  "do { 'a' } while ($false)", 'do { } until ($x)', "while ($y) { 'a' }", 'if ($x) { }\nwhile ($y) { }', 'do { } while ($false); Get-Date', 'do { }\nuntil ($x)', '$b = { do { } while ($x) }', '1 | % { do { } until ($x) }',
+];
+test('workerCheck: the word after the condition of a do loop is a command, so an alias carrier there is denied', () => {
+  for (const c of AFTER_DO_LOOP_PS) assert.deepEqual(dc(c, 'powershell'), ['deny', ...AC], c);
+});
+test('workerCheck: a do loop with nothing after its condition and an ordinary while get no decision', () => {
+  for (const c of DO_LOOP_KEPT_PS) assert.equal(workerCheck(c, 'powershell'), null, c);
+});
 test('workerCheck: the call operator or dot followed by a group is not a literal command; a literal name or path is as before', () => {
   for (const c of GROUP_CALL_PS) assert.deepEqual(dc(c, 'powershell'), NON_LITERAL, c);
   assert.deepEqual(dc("& 'C:\\x\\y.exe' a", 'powershell'), NON_LITERAL);
   assert.equal(workerCheck('& node -v', 'powershell'), null);
   assert.equal(workerCheck('. ./setup.ps1', 'powershell'), null);
+});
+// an empty block after & or . must not hide the statement that follows
+const AFTER_EMPTY_CALL_PS = [
+  'if ($a) { & { } } switch (1) { 1 { } } sal q x', 'if ($a) { . { } } function f { } sal q x', 'if ($a) { & { } } do { } while ($x) sal q x',
+  'if ($a) { & { } } do { } until ($x) sal q x', 'if ($a) { & { } } :lbl foreach ($i in 1) { } sal q x',
+];
+const EMPTY_CALL_KEPT_PS = ["if ($a) { & { } } 'text'", 'if ($a) { & { } } (Get-Date)'];
+// a word that carries a statement on can sit on the next line, and a block passed to & or . inside it takes no part
+const CONTINUED_STATEMENT_PS = [
+  'if ($x) { }\nelseif ($y) { } sal q x', 'try { }\nfinally { } sal q x', 'try { . { } sal } catch { } sal q x', 'try { . { } sal } CATCH { } sal q x',
+  'try { & { } sal } finally { } sal q x', 'if ($x) { & { } sal } else { } sal q x', 'if ($x) { . { } sal } elseif ($y) { } sal q x',
+];
+// what a statement block or an empty one must leave as it was for the words after it
+const RESETS_KEPT_PS = [
+  '& foreach { } sal', '& if { } sal', '& :foo sal', '1 | & { gcm node }', 'trap { & node a } Write-Output $a', 'if ($x) { 1 | Out-Null } gcm node',
+  'if ($x) { $a } Write-Output = sal', 'if ($x) { } Write-Output else { } sal', 'Write-Output else { } sal', 'trap { . { } sal }', 'Invoke-Thing ($x) { } sal',
+  'Write-Output ${sal}', ':a-b while ($x) { } sal q x', 'Write-Output $(filter f { }) while ($x) { } sal q x',
+  'function f { begin { Start-Process node a } process { } end { } }', 'function f { begin { } process { & { } sal } end { & { } sal } } Write-Output $a',
+];
+test('workerCheck: an empty call block and a continued statement do not hide the next command', () => {
+  for (const c of [...AFTER_EMPTY_CALL_PS, ...CONTINUED_STATEMENT_PS]) assert.deepEqual(dc(c, 'powershell'), ['deny', ...AC], c);
+  for (const c of [...EMPTY_CALL_KEPT_PS, ...RESETS_KEPT_PS]) assert.equal(workerCheck(c, 'powershell'), null, c);
+});
+// the block of & or . has statements of its own, while the words after that block are still arguments of the call
+const INVOKED_BLOCK_PS = [
+  "if ($a) { & { } } switch (1) { 1 { 'b' } } sal g g''it; g push", "& { for ($i=0; $i -lt 3; $i+=1) { 'a' } sal q x }",
+  '. { do\n{ } until ($true) sal q x }', '& { try { } catch { } sal q x }',
+];
+const INVOKED_BLOCK_KEPT_PS = ['& { if ($x) { Get-Date } }', '& { $x = 1 }', ". { 'text' }", '& { if ($x) { } Write-Output $a }'];
+const INVOKED_ARGS_PS = [
+  '& { try { } catch { } } $g', '& { if ($x) { } } $g', '. { while ($x) { } } $g', '& { foreach ($i in 1) { } } $g', "& { if ($x) {\n  'a'\n} } $g",
+  '& { if ($x) { Get-Date; Get-Item a } } $g', '& { & { } } $g', '& { } $g',
+];
+test('workerCheck: an invoked block has statements of its own and the words after it must stay literal', () => {
+  for (const c of INVOKED_BLOCK_PS) assert.deepEqual(dc(c, 'powershell'), ['deny', ...AC], c);
+  for (const c of INVOKED_BLOCK_KEPT_PS) assert.equal(workerCheck(c, 'powershell'), null, c);
+  for (const c of INVOKED_ARGS_PS) assert.deepEqual(dc(c, 'powershell'), NON_LITERAL, c);
+});
+// a backtick at the end of a line continues it: PowerShell reads it as white space, so the statement goes on
+const CONTINUED_PS = [
+  "if ($x) { 'a' } `\nelse { 'b' }", "if ($x) { 'a' } `\r\nelse { 'b' }", 'if ($x) { 1 } `\nelseif ($y) { 2 }', "try { Get-Date } `\ncatch { 'b' }",
+  "try { Get-Date } `\nfinally { 'b' }", "do { 'a' } `\nwhile ($false)", 'do { } `\nuntil ($x)', 'do { } while ($false) `\n', "if ($x) { 'a' } `\n",
+  "if ($x) { 'a' }`\nelse { 'b' }", 'do { } `\r\nuntil ($x)', 'Get-Date; `\nGet-Date', 'Start-Process notepad `\r\n a.txt',
+];
+// glued to a bare word the backtick is not white space: PowerShell keeps the newline in that word, so the # after it starts no comment
+const CONTINUED_DENY_PS = [
+  'if ($x) { } `\nsal q x', 'do { } `\nwhile ($false) sal q x', 'if ($x) { } `\r\nsal q x', 'Set-Alias `\nq x', '1; `\r\n`\nsal q x',
+  '$a = `\nif ($x) { } sal q x', 'foo x`\n#x; sal q x',
+];
+test('workerCheck: a line continuation after a statement block is white space, not a command word', () => {
+  for (const c of CONTINUED_PS) assert.equal(workerCheck(c, 'powershell'), null, c);
+  for (const c of CONTINUED_DENY_PS) assert.deepEqual(dc(c, 'powershell'), ['deny', ...AC], c);
+});
+// a param block ends at its ), so a statement can follow it on the same line and end with its own block
+const AFTER_PARAM_PS = [
+  "function f { param($a) if ($a) { 'x' } sal g g''it; g push }", "function f { param($a) try { 'x' } catch { } sal q x }",
+  "function f { param($a) foreach ($i in $a) { 'x' } sal q x }", "function f { param($a) do { 'x' } while ($false) sal q x }",
+  "1 | ForEach-Object { param($a) if ($a) { 'x' } sal q x }",
+  "& { for ($i=0; $i -lt 3; $i+=1) { 'a' } sal q x }",
+];
+test('workerCheck: a statement after a param block or first in an invoked block ends with its block', () => {
+  for (const c of AFTER_PARAM_PS) assert.deepEqual(dc(c, 'powershell'), ['deny', ...AC], c);
+  for (const c of ["function f { param($a) if ($a) { 'x' } else { 'y' } }", 'function f { param($a) Write-Output sal }']) assert.equal(workerCheck(c, 'powershell'), null, c);
+});
+// the ) of a param block is followed by a command; behind & or . or a pipe, param is an ordinary command and so is a param with no )
+test('workerCheck: the word after a param block is a command', () => {
+  for (const c of ['param($a) sal q x', 'function f { param($a) sal q x }', 'PARAM($a = (Get-Date)) sal q x', '& { param($a) sal q x }', 'param\n($a) sal q x']) assert.deepEqual(dc(c, 'powershell'), ['deny', ...AC], c);
+  for (const c of ['& param($a) sal', '. param($a) sal', '1 | param($a) sal', 'param { } sal q x', 'function f { param($a) $a }']) assert.equal(workerCheck(c, 'powershell'), null, c);
+});
+// an assignment operator glued to the next word starts the right-hand side, as with spaces
+const GLUED_ASSIGN_PS = [
+  '$a =if ($true) { 1 } sal q x', '$a +=if ($true) { 1 } sal q x', '$a =foreach ($i in 1) { } sal q x', '$a =if($true) { 1 } sal q x', '$a =sal q x', '$a =$b =sal q x',
+];
+test('workerCheck: a command glued to an assignment operator is read as a command', () => {
+  for (const c of GLUED_ASSIGN_PS) assert.deepEqual(dc(c, 'powershell'), ['deny', ...AC], c);
+  assert.deepEqual(dc("$a =g''it push", 'powershell'), NON_LITERAL);
+  for (const c of ['$a =1', "$a ='x'", '$a =$b', '$a +=if ($x) { 1 }', '$a =Get-Date']) assert.equal(workerCheck(c, 'powershell'), null, c);
+});
+// begin, process, end, dynamicparam and clean are named blocks only first in a script block or after another named block
+const NOT_NAMED_BLOCK_PS = [
+  'clean { 1 } sal', 'Get-Date; process { 1 } sal', 'function clean { $args }; clean { 1 } sal', 'if ($x) { process { 1 } sal }', 'Get-Date; end { 1 } sal',
+  '1 | dynamicparam { 1 } sal', 'function f { Get-Date; begin { 1 } sal }',
+];
+const NAMED_BLOCK_KEPT_PS = [
+  'begin { Start-Process node a } process { } end { Write-Output $x }', 'begin { Start-Process node a }; process { Write-Output $x }',
+  'filter f($a) { begin { Start-Process node a } end { Write-Output $a } }', 'function f { param($a) process { Start-Process node a } end { Write-Output $a } }',
+];
+test('workerCheck: a named block keyword anywhere else is an ordinary command', () => {
+  for (const c of [...NOT_NAMED_BLOCK_PS, ...NAMED_BLOCK_KEPT_PS]) assert.equal(workerCheck(c, 'powershell'), null, c);
 });

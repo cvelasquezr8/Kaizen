@@ -54,6 +54,11 @@ export function workerPane(env = process.env) {
 // ---- R2: command words -------------------------------------------------------------------------------------------------------
 const SH_START = new Set(['if', 'then', 'else', 'elif', 'while', 'until', 'do', '{', '!', 'time', '&&', '||']); // a command follows
 const SH_NOT_START = new Set(['fi', 'done', 'esac', '}', 'in', 'for', 'select', 'case', 'function']);
+// PowerShell: the statements that own a script block, and the words that carry a statement on after its block
+const PS_STATEMENT = new Set(['if', 'elseif', 'else', 'while', 'for', 'foreach', 'switch', 'do', 'try', 'catch', 'finally', 'trap', 'function', 'filter', 'class', 'enum', 'data', 'begin', 'process', 'end', 'dynamicparam', 'clean']);
+const PS_CONTINUES = new Set(['catch', 'finally', 'else', 'elseif', 'while', 'until']);
+// these own a block only as named blocks: the first word of a script block, or right after another named block
+const PS_NAMED = new Set(['begin', 'process', 'end', 'dynamicparam', 'clean']);
 // R6: programs that start another program; every word after one of these must be literal, whatever the line mentions
 const LAUNCHERS = new Set(['nice', 'nohup', 'timeout', 'xargs', 'env', 'sudo', 'doas', 'su', 'ssh', 'wsl', 'bash', 'sh', 'zsh', 'pwsh', 'powershell', 'cmd', 'start-process', 'invoke-expression', 'iex', 'call', 'time', 'stdbuf', 'chronic', 'eval', 'exec', 'command', 'builtin', 'source', '.', '&']);
 // PowerShell: a word of quoted strings joined by commas ('a','b', or 'a', 'b' split at the space), each made only of characters that
@@ -90,26 +95,67 @@ function badCommandWord(text, shell, launchers = false, segs = null) {
   let launcher = false; // R6: the command word of this segment starts another program, so its words must be literal too
   let cur = null; // the segment that collects its words in segs
   let piped = false; // the next command word gets the output of an earlier command through a pipe
-  const blocks = []; // the segment that was collecting words outside each open script block
+  const blocks = []; // each open brace: the segment that was collecting words outside it, and what the brace opened
   let afterPipe = false; // a | was the last token, so the pipe goes on across a newline
+  let statement = false; // PowerShell: the next script block belongs to a statement, not to a command that takes it as an argument
+  let closedStatement = false; // the last token closed the block of a statement: its keyword, or true
+  let namedSlot = true; // PowerShell: a named block can start here
+  let closedDo = false; // PowerShell: that block was the body of a do loop, whose while or until can follow, also on a later line
+  const close = () => {
+    const b = blocks.pop();
+    cur = b?.cur ?? null;
+    closedStatement = b?.statement || false;
+    closedDo = closedStatement === 'do';
+    namedSlot = PS_NAMED.has(closedStatement);
+    launcher ||= !!b?.call; // the words after a block passed to & or . are arguments of that call
+  };
+  const openBlock = () => {
+    const owner = statement !== 'param' && statement; // param owns no block
+    namedSlot = !owner || owner === 'function' || owner === 'filter'; // a script block, not the body of a statement
+    blocks.push({ cur, statement: owner, call: afterCall });
+    statement = false;
+    afterCall = false; // the block body has command positions and statements of its own
+  };
   const end = () => {
     if (!word) return false;
     const w = word;
     word = '';
     afterPipe = false;
+    const named = namedSlot;
+    namedSlot = false;
+    // the while or until of a do loop only introduces the condition that ends the loop, so a command can follow that )
+    if (closedDo && /^(?:while|until)$/i.test(w)) { atStart = true; closedStatement = closedDo = false; return false; }
+    // else, catch and the like after a statement block are not a command: the same statement goes on
+    if (closedStatement && PS_CONTINUES.has(w.toLowerCase())) { atStart = false; statement = true; }
+    // only another named block can follow a named block: any other word there is not a command
+    else if (PS_NAMED.has(closedStatement) && !PS_NAMED.has(w.toLowerCase())) atStart = false;
+    closedStatement = closedDo = false;
     if (!atStart) {
-      if (ps && w === '}') { cur = blocks.length ? blocks.pop() : null; return false; } // a closing brace ends a block: it is not an argument of the command before it
-      if (expectOp) { expectOp = false; if (/^[+\-*\/%]?=$/.test(w)) atStart = true; }
+      if (ps && w === '}') { close(); return false; } // a closing brace ends a block: it is not an argument of the command before it
+      if (expectOp) {
+        expectOp = false;
+        const op = /^[+\-*\/%]?=(.*)$/s.exec(w);
+        if (op) {
+          atStart = true;
+          if (op[1]) { word = op[1]; return end(); } // glued to the operator: the right-hand side starts here
+        }
+      }
       cur?.args.push(w);
-      if (ps && w === '{') { blocks.push(cur); atStart = true; piped = false; } // a script block starts a command position of its own
+      if (ps && w === '{') { openBlock(); atStart = true; piped = false; } // a script block starts a command position of its own
       return launchers && launcher && !argLiteral(w, ps);
     }
     cur = null;
     if (!ps && SH_START.has(w)) return false;
     if (ps && w === '.') { afterCall = true; launcher = true; return false; } // dot-sourcing: the next word is a command
-    if (ps && w === '{') { piped = false; blocks.push(cur); }
-    if (ps && w === '}') { cur = blocks.length ? blocks.pop() : null; return false; } // a lone closing brace (an empty block, or one that follows ;) is not a command word
-    if (ps && (w === '{' || w === 'if' || w === 'else' || w === 'elseif' || w === 'while' || w === 'foreach')) return false;
+    if (ps && w === '{') { piped = false; openBlock(); return false; }
+    if (ps && w === '}') { close(); return false; } // a lone closing brace (an empty block, or one that follows ;) is not a command word
+    if (ps && !afterCall && /^:\w+$/.test(w)) return false; // a loop label: the statement follows
+    if (ps) {
+      const kw = w.toLowerCase();
+      // behind & or a pipe, foreach, param and the like are commands
+      statement = !afterCall && !piped && (PS_NAMED.has(kw) ? named : kw === 'param' || PS_STATEMENT.has(kw)) && kw;
+    }
+    if (ps && (w === 'if' || w === 'else' || w === 'elseif' || w === 'while' || w === 'foreach')) return false;
     if (!ps && SH_NOT_START.has(w)) { atStart = false; return false; }
     if (!ps && ASSIGN.test(w)) return false;
     if (!ps && (w === '[' || w === '[[')) { atStart = false; return false; }
@@ -163,7 +209,12 @@ function badCommandWord(text, shell, launchers = false, segs = null) {
     if (ps && ch === '<' && text[i + 1] === '#' && !word) { const e = text.indexOf('#>', i + 2); i = e < 0 ? text.length : e + 1; continue; } // a block comment
     if (ch === '#' && !word) { const e = text.indexOf('\n', i); i = e < 0 ? text.length : e - 1; continue; }
     if (ch === '\\' && !ps && i + 1 < text.length) { word += text.slice(i, i + 2); i++; continue; }
-    if (ps && ch === '`') { word += text.slice(i, i + 2); i++; continue; }
+    if (ps && ch === '`') {
+      // a backtick before a newline continues the line, so it is white space; glued to a word, the newline is part of that word
+      const eol = word ? 0 : text[i + 1] === '\n' ? 1 : text[i + 1] === '\r' && text[i + 2] === '\n' ? 2 : 0;
+      if (eol) { i += eol; continue; }
+      word += text.slice(i, i + 2); i++; continue;
+    }
     if (/[ \t\r]/.test(ch)) { if (end()) return true; continue; }
     if (/[;|\n(){}]/.test(ch) || (!ps && ch === '`') || (ch === '&')) {
       if ((ch === '(') && /(?:@|!)$/.test(word)) { // @(...) and !(...) in front of a command
@@ -175,31 +226,52 @@ function badCommandWord(text, shell, launchers = false, segs = null) {
         // word (q{, -Process:{, {},{) opens a script block, unless the word is @ or $ (a hash literal, ${name}); a } closes the block, unless
         // the word holds an open @{ or ${.
         if (word) {
+          // a brace of @{ or ${ is kept on the stack too, so its } never closes the script block around it
           const unclosed = (word.match(/\{/g) ?? []).length > (word.match(/\}/g) ?? []).length;
-          if (!ps || (ch === '{' ? /[@$]$/.test(word) : unclosed)) { word += ch; continue; }
+          if (!ps) { word += ch; continue; }
+          if (ch === '{' && /[@$]$/.test(word)) { blocks.push({ cur, value: true }); word += ch; continue; }
+          if (ch === '}' && unclosed && blocks.at(-1)?.value) { blocks.pop(); word += ch; continue; }
           if (end()) return true;
         }
         if (ch === '{') { word = '{'; if (end()) return true; continue; }
-        word = '}'; if (end()) return true; atStart = false; continue;
+        word = '}'; if (end()) return true;
+        atStart = !!closedStatement; // a statement ends with its block, so a new command can follow on the same line
+        if (atStart) { launcher = false; piped = false; expectOp = false; }
+        continue;
       }
       if (end()) return true;
+      closedStatement = false;
+      if (ch !== '\n') closedDo = false;
       if (ps && ch === '(' && afterCall && atStart) return true; // & or . followed by a group: the invoked command is not a literal name
       if (ch === '(' || (!ps && ch === '`')) {
         if (!ps && ch === '`' && open.at(-1)?.bt) { const o = open.pop(); atStart = o.atStart; cur = o.cur; piped = o.piped; continue; } // the closing backtick
         // a substitution that is itself the command word builds the command at run time
         if (!ps && ch === '`' && atStart) return true;
         if (cur && !atStart && ch === '(') cur.args.push('('); // a group in an argument position is part of that argument
-        open.push({ atStart, bt: ch === '`', cur, piped });
+        open.push({ atStart, bt: ch === '`', cur, piped, statement });
+        statement = false;
         piped = false;
         atStart = true;
         expectOp = false;
         continue;
       }
-      if (ch === ')') { const o = open.pop(); atStart = o ? o.atStart : true; if (o) cur = o.cur; piped = o ? o.piped : false; expectOp = false; continue; }
+      if (ch === ')') {
+        const o = open.pop();
+        const param = o?.statement === 'param'; // the ) of a param block ends it, so a command can follow
+        atStart = !o || o.atStart || param;
+        if (o) cur = o.cur;
+        piped = o ? o.piped : false;
+        statement = !param && (o?.statement || false);
+        namedSlot ||= param;
+        expectOp = false;
+        continue;
+      }
+      if (ch !== '\n') statement = false; // the condition and the block of a statement can sit on two lines
       atStart = true;
       expectOp = false;
       launcher = ps && ch === '&' && text[i + 1] !== '&';
       afterCall = launcher;
+      if (blocks.length) blocks.at(-1).call = false; // a command ended inside the invoked block: the words after it are not checked
       // a single | pipes into the next command; the call operator & keeps the pipe; anything else starts a new pipeline
       const single = text[i + 1] !== ch;
       if (ch === '|') { piped = single; afterPipe = single; } else if (ch === '&' && ps && single) { /* the call operator keeps the pipe */ } else if (ch === '\n' && ps && afterPipe) { /* a trailing | goes on in the next line */ } else { piped = false; afterPipe = false; }
