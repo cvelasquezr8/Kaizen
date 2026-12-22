@@ -33,29 +33,37 @@ function fenceInfo(all) {
 }
 const fencedFlags = (all) => fenceInfo(all).map((f) => f.inFence);
 
-// The lines of the section under `## <heading>` (a heading inside a fence is not one), up to the next `## ` line outside a fence.
+// A heading is indented at most three spaces, as Markdown reads it: four spaces or a tab make the line code, not a heading.
+const isHeading = (raw) => /^ {0,3}#{1,6} /.test(raw);
+
+// The line range of the section under `## <heading>` (a heading inside a fence is not one): from its heading up to the next `## ` heading outside a fence.
+function sectionRange(all, heading) {
+  const fenced = fencedFlags(all);
+  const at = all.findIndex((l, i) => !fenced[i] && isHeading(l) && l.trim() === `## ${heading}`);
+  if (at < 0) return null;
+  const end = all.findIndex((l, i) => i > at && !fenced[i] && isHeading(l) && l.trimStart().startsWith("## "));
+  return [at, end < 0 ? all.length : end];
+}
+
+// The lines under the heading of that section.
 function sectionLines(text, heading) {
   const all = lines(text);
-  const fenced = fencedFlags(all);
-  const at = all.findIndex((l, i) => !fenced[i] && l.trim() === `## ${heading}`);
-  if (at < 0) return null;
-  const rest = all.slice(at + 1);
-  const end = rest.findIndex((l, i) => !fenced[at + 1 + i] && l.startsWith("## "));
-  return end < 0 ? rest : rest.slice(0, end);
+  const range = sectionRange(all, heading);
+  return range && all.slice(range[0] + 1, range[1]);
 }
 
 // ---- parser: the rows of the table that follows `## <heading>` ----
 function tableAfter(text, heading) {
   const all = lines(text);
   const fenced = fencedFlags(all);
-  const start = all.findIndex((l, i) => !fenced[i] && l.trim() === `## ${heading}`);
+  const start = all.findIndex((l, i) => !fenced[i] && isHeading(l) && l.trim() === `## ${heading}`);
   if (start < 0) return null;
   const rows = [];
   let seenTable = false;
   for (let i = start + 1; i < all.length; i++) {
     const l = all[i].trim();
     if (fenced[i]) continue;
-    if (l.startsWith("## ")) break;
+    if (isHeading(all[i]) && l.startsWith("## ")) break;
     if (!l.startsWith("|")) { if (seenTable) break; continue; }
     seenTable = true;
     if (/^\|?[\s:|-]+\|?$/.test(l)) continue;
@@ -81,7 +89,7 @@ function tableProblems(text) {
   for (const [i, raw] of all.entries()) {
     const l = raw.trim();
     if (fenced[i]) { inTable = false; continue; }
-    if (/^#{1,6} /.test(l)) { heading = l; inTable = false; continue; }
+    if (isHeading(raw)) { heading = l; inTable = false; continue; }
     if (!l.startsWith("|")) { inTable = false; continue; }
     if (inTable) continue;
     inTable = true;
@@ -94,7 +102,7 @@ function tableProblems(text) {
 }
 
 // Lines that are neither headings nor table rows.
-const plainLines = (text) => lines(text).map((l) => l.trim()).filter((l) => l && !l.startsWith("|") && !/^#{1,6} /.test(l));
+const plainLines = (text) => lines(text).filter((l) => !isHeading(l)).map((l) => l.trim()).filter((l) => l && !l.startsWith("|"));
 // Prose to lint: plain lines without the verbatim owner words and without the Mode line.
 function proseLines(text) {
   const out = [];
@@ -103,7 +111,7 @@ function proseLines(text) {
   const fenced = fencedFlags(all);
   for (const [i, raw] of all.entries()) {
     const l = raw.trim();
-    if (!fenced[i] && /^#{1,6} /.test(l)) { heading = l; continue; }
+    if (!fenced[i] && isHeading(raw)) { heading = l; continue; }
     if (!l || l.startsWith("|") || heading === "## Owner words" || l.startsWith("Mode: ")) continue;
     out.push(l);
   }
@@ -168,7 +176,7 @@ function walk(text) {
     const { marker, opening, inFence } = info[i];
     if (opening) { inBrief = heading === "## Worker brief" && !briefSeen; briefSeen = briefSeen || heading === "## Worker brief"; }
     if (marker && !opening) { out.push({ l, heading, marker, inFence, inBrief: false }); inBrief = false; continue; }
-    if (!inFence && /^#{1,6} /.test(l)) heading = l;
+    if (!inFence && isHeading(raw)) heading = l;
     out.push({ l, heading, marker, inFence, inBrief: inBrief && !marker });
   }
   return out;
@@ -226,7 +234,8 @@ const descriptionOf = (rel) => {
 // A missing file leaves an empty text so every test fails on its own assertion instead of the whole file failing to load.
 const safeRead = (rel) => { try { return read(rel); } catch { return ""; } };
 const life = safeRead(LIFECYCLE);
-const execSection = (text) => (sectionLines(text, "Hub and worker session") || []).join("\n");
+const HUB_HEADING = "Hub and worker session";
+const execSection = (text) => (sectionLines(text, HUB_HEADING) || []).join("\n");
 const context = () => ({
   life,
   skills: Object.fromEntries(Object.values(SKILLS).map((n) => [n, safeRead(`skills/${n}/SKILL.md`)])),
@@ -389,6 +398,10 @@ const MUTANTS = [
   ["backtick lines indented 4 spaces are not a fence around a new heading", "life", "\n## Modes\n", "\n    ```\n## Notes\n    ```\nThe worker stops at 90% of its own account.\n\n## Modes\n"],
   ["execution.md tilde lines indented 4 spaces do not hide the hub section", "execRaw", "## Hub and worker session\n", "    ~~~\n## Hub and worker session\n    ~~~\nThe worker stops at 90% of its own account.\n"],
   ["execution.md indented tilde line does not close a fence early", "execRaw", "Only on the owner's order: ", "~~~text\n    ~~~\n## Handoff\n~~~\nThe worker stops at 90% of its own account.\nOnly on the owner's order: "],
+  ["a heading indented 4 spaces does not open Owner words", "life", "## Roles and chain of command\n", "    ## Owner words\n\nThe worker stops at 90% of its own account.\n\n## Roles and chain of command\n"],
+  ["a heading indented by a tab does not open Owner words", "life", "## Roles and chain of command\n", "\t## Owner words\n\nThe worker stops at 90% of its own account.\n\n## Roles and chain of command\n"],
+  ["an Owner words heading between indented tilde lines does not count", "life", "## Roles and chain of command\n", "    ~~~text\n    ## Owner words\n    ~~~\nThe worker stops at 90% of its own account.\n\n## Roles and chain of command\n"],
+  ["an indented Owner words heading does not exempt a sentence", "life", "## Roles and chain of command\n", "    ## Owner words\n\n- Close the pane before you hand off the task.\n\n## Roles and chain of command\n"],
 ];
 function applyMutant(ctx, [, where, from, to]) {
   const next = { ...ctx, skills: { ...ctx.skills } };
@@ -396,11 +409,21 @@ function applyMutant(ctx, [, where, from, to]) {
   const text = target ? ctx[target] : ctx.skills[where];
   const froms = [].concat(from);
   const tos = [].concat(to);
-  let changed = text.replace(/\r\n/g, "\n");
+  const whole = text.replace(/\r\n/g, "\n");
+  // execution.md is linted only through its hub section, so a mutant changes text there: an earlier example or mention may hold the same words.
+  let [start, end] = [0, whole.length];
+  if (where === "execRaw") {
+    const all = whole.split("\n");
+    const range = sectionRange(all, HUB_HEADING);
+    assert.ok(range, "hub section missing");
+    [start, end] = range.map((n) => all.slice(0, n).reduce((sum, l) => sum + l.length + 1, 0));
+  }
+  let part = whole.slice(start, end);
   froms.forEach((f, i) => {
-    assert.ok(changed.includes(f), `mutant anchor missing: ${f.slice(0, 50)}`);
-    changed = changed.replace(f, () => tos[i]);
+    assert.ok(part.includes(f), `mutant anchor missing: ${f.slice(0, 50)}`);
+    part = part.replace(f, () => tos[i]);
   });
+  const changed = whole.slice(0, start) + part + whole.slice(end);
   if (target) next[target] = changed; else next.skills[where] = changed;
   return next;
 }
@@ -531,17 +554,24 @@ test("18 the two new skills are in the own-skill lists, the catalog checks and t
 
 // What the first lines of the hub section lack: a command name or the commit rule.
 function hubSectionProblems(text) {
-  const section = (sectionLines(text, "Hub and worker session") || []).slice(0, 3).join("\n");
-  const bad = ["/hub-worker", "/hub-paralelo", "/hub-orquestador"].filter((c) => !section.includes(c));
+  const section = (sectionLines(text, HUB_HEADING) || []).slice(0, 3).join("\n");
+  // Each command is matched with its backticks: a path such as skills/hub-worker/lifecycle.md also holds the bare name.
+  const bad = ["/hub-worker", "/hub-paralelo", "/hub-orquestador"].filter((c) => !section.includes(`\`${c}\``));
   if (!/never commit/i.test(section)) bad.push("never commit");
   return bad;
 }
 
+// The document is clean as it is; with a broken command, a fenced decoy of the hub section before it hides nothing.
+// The decoy goes before the whole document: any line it could be anchored on may also sit inside an earlier example.
+function checkHubSection(document) {
+  assert.deepEqual(hubSectionProblems(document), []);
+  const decoy = "```text\n## Hub and worker session\n`/hub-worker` `/hub-paralelo` `/hub-orquestador`: never commit\n```\n\n";
+  const broken = applyMutant({ ...context(), execRaw: document }, ["a broken hub section", "execRaw", "/hub-orquestador", "/oops"]).execRaw;
+  assert.deepEqual(hubSectionProblems(decoy + broken), ["/hub-orquestador"], "a fenced decoy heading hides the broken hub section");
+}
+
 test("19 method/execution.md names the three commands and that CLI workers never commit", () => {
-  assert.deepEqual(hubSectionProblems(read("method/execution.md")), []);
-  const decoy = "```text\n## Hub and worker session\n/hub-worker /hub-paralelo /hub-orquestador: never commit\n```\n\n";
-  const { execRaw } = applyMutant(context(), ["a fenced decoy of the hub section", "execRaw", ["/hub-orquestador", "## Roles and models\n"], ["/oops", `${decoy}## Roles and models\n`]]);
-  assert.deepEqual(hubSectionProblems(execRaw), ["/hub-orquestador"], "a fenced decoy heading hides the broken hub section");
+  checkHubSection(read("method/execution.md"));
 });
 
 // ---- single-target modes: what a stop means ----
@@ -712,4 +742,61 @@ test("35 the lint fails each sentence that contradicts the tables", () => {
 
 test("36 the lint passes each correct sentence that uses the same words", () => {
   for (const line of MUST_PASS) assert.deepEqual(lint(insertLine(line)), [], `false positive: ${line}`);
+});
+
+test("37 a heading counts only with 0 to 3 spaces of indent", () => {
+  for (const pad of ["", " ", "  ", "   "]) {
+    const h = (name) => `${pad}## ${name}`;
+    const label = JSON.stringify(pad);
+    assert.deepEqual(sectionLines(`${h("A")}\nx\n${h("B")}\ny`, "A"), ["x"], `section ${label}`);
+    assert.deepEqual(tableAfter(`${h("A")}\n| h |\n| v |`, "A")?.body, [["v"]], `table start ${label}`);
+    assert.equal(tableAfter(`## A\n${h("B")}\n| h |`, "A"), null, `table end ${label}`);
+    assert.deepEqual(tableProblems(`## Stops\n${h("Notes")}\n| h |`), ["table under ## Notes"], `table heading ${label}`);
+    assert.deepEqual(percentProblems(`## A\n${h("Owner words")}\n9%`), [], `percentages ${label}`);
+    assert.deepEqual(proseLines(`## A\n${h("Owner words")}\nx`), [], `prose ${label}`);
+    assert.deepEqual(plainLines(h("A")), [], `plain lines ${label}`);
+  }
+  for (const pad of ["    ", "     ", "\t", "  \t"]) {
+    const h = (name) => `${pad}## ${name}`;
+    const label = JSON.stringify(pad);
+    assert.equal(sectionLines(`${h("A")}\nx`, "A"), null, `section start ${label}`);
+    assert.deepEqual(sectionLines(`## A\nx\n${h("B")}\ny`, "A"), ["x", h("B"), "y"], `section end ${label}`);
+    assert.equal(tableAfter(`${h("A")}\n| h |`, "A"), null, `table start ${label}`);
+    assert.deepEqual(tableAfter(`## A\n${h("B")}\n| h |`, "A")?.header, ["h"], `table end ${label}`);
+    assert.deepEqual(tableProblems(`## Stops\n${h("Notes")}\n| h |`), [], `table heading ${label}`);
+    assert.equal(percentProblems(`## A\n${h("Owner words")}\n9%`).length, 1, `percentages ${label}`);
+    assert.deepEqual(proseLines(`## A\n${h("Owner words")}\nx`), ["## Owner words", "x"], `prose ${label}`);
+    assert.deepEqual(plainLines(h("A")), ["## A"], `plain lines ${label}`);
+  }
+});
+
+test("38 an execution.md mutant changes the real hub section, not an earlier example or mention", () => {
+  const earlier = "~~~text\n## Hub and worker session\nOnly on the owner's order: never commit, stop at their quota\n~~~\nSee /hub-orquestador.\n\n";
+  const ctx = context();
+  ctx.execRaw = earlier + ctx.execRaw;
+  assert.deepEqual(lint(ctx), [], "the earlier text is clean");
+  const missed = MUTANTS.filter((m) => m[1] === "execRaw" && lint(applyMutant(ctx, m)).length === 0).map((m) => m[0]);
+  assert.deepEqual(missed, [], "mutants not caught");
+  const broken = applyMutant(ctx, ["broken hub section", "execRaw", "/hub-orquestador", "/oops"]);
+  assert.deepEqual(hubSectionProblems(broken.execRaw), ["/hub-orquestador"]);
+});
+
+const ROLES_LINE = "## Roles and models";
+const HUB_LINE = "## Hub and worker session";
+const COMMAND_LINE = "Only on the owner's order: `/hub-worker`, `/hub-paralelo` or `/hub-orquestador`; workers never commit.";
+for (const [name, example] of [
+  ["the Roles line, the hub heading and a command line", [ROLES_LINE, HUB_LINE, COMMAND_LINE]],
+  ["the hub heading, a command line and the Roles line", [HUB_LINE, COMMAND_LINE, ROLES_LINE]],
+  ["only the Roles line", [ROLES_LINE]],
+]) {
+  test(`39 the hub section check holds with an earlier backtick example: ${name}`, () => {
+    checkHubSection(`\`\`\`\n${example.join("\n")}\n\`\`\`\n\n${read("method/execution.md")}`);
+  });
+}
+
+test("40 each missing command is reported, also when a path holds its name", () => {
+  for (const command of ["/hub-worker", "/hub-paralelo", "/hub-orquestador"]) {
+    const { execRaw } = applyMutant(context(), ["a removed command", "execRaw", `\`${command}\``, ""]);
+    assert.deepEqual(hubSectionProblems(execRaw), [command], `${command} removed`);
+  }
 });
