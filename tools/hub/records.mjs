@@ -392,11 +392,12 @@ const RENAME_TRIES = 5;
 const configKey = (p) => path.win32.resolve(p).replace(/\\/g, '/').replace(/^[a-z]:/, (d) => d.toUpperCase());
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 
-// Only "not there" means absent; any other error (permissions, a dead share) must not pass for an empty answer.
+// Only "not there" means absent (for a read, so does a folder where a file belongs); any other error (permissions, a dead share)
+// must not pass for an empty answer.
 const absent = (e) => { if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return null; throw e; };
 const realIo = {
   kind: (p) => { try { const s = fs.statSync(p); return s.isDirectory() ? 'dir' : s.isFile() ? 'file' : null; } catch (e) { return absent(e); } },
-  read: (p) => { try { return fs.readFileSync(p, 'utf8'); } catch (e) { return absent(e); } },
+  read: (p) => { try { return fs.readFileSync(p, 'utf8'); } catch (e) { return e.code === 'EISDIR' ? null : absent(e); } },
 };
 
 // WSL git writes a drive folder as `/mnt/<letter>/...`; claude records the same folder under its Windows path.
@@ -406,17 +407,75 @@ const resolveGitPath = (base, p) => {
   return drive ? path.win32.resolve(`${drive[1].toUpperCase()}:${drive[2] || '/'}`) : path.win32.resolve(base, p);
 };
 
+// A config value as git writes it: plain or in quotes, with `"` and `\` escaped. Any other form reads as none.
+const CONFIG_VALUE = /^(?:"((?:[^"\\]|\\["\\])*)"|((?:[^"\\#;]|\\["\\])+))$/;
+// The last value of `key` in `[section]`: undefined when it is not set, null when it cannot be read. A key with no `=` counts as
+// `bare`, when that is given. Section and key names compare without case.
+function configValue(config, section, key, bare) {
+  const header = new RegExp(`^\\s*\\[${section}\\]\\s*(\\S?)`, 'i');
+  const entry = new RegExp(`^\\s*${key}\\s*(?:=(.*))?$`, 'i');
+  let inside = false;
+  let value;
+  for (const line of config.split(/\r?\n/)) {
+    const opened = header.exec(line);
+    // git may set the key on or after such a line, so a config with one is not read at all.
+    if (opened?.[1]) return null;
+    if (/^\s*\[/.test(line)) inside = opened !== null;
+    else if (inside) {
+      const set = entry.exec(line);
+      if (set) value = set[1]?.trim() ?? bare ?? value;
+    }
+  }
+  if (value === undefined) return undefined;
+  const read = CONFIG_VALUE.exec(value);
+  return read ? (read[1] ?? read[2]).replace(/\\(["\\])/g, '$1') : null;
+}
+
+// git moves `core.worktree` to `config.worktree` in a sparse submodule. It reads that file, after `config`, only when `config`
+// turns `extensions.worktreeConfig` on; otherwise anything may lie there.
+function coreWorktree(io, gitDir) {
+  const text = (name) => io.read(path.win32.join(gitDir, name)) ?? '';
+  const config = text('config');
+  const on = /^(true|yes|on|1)$/i.test(configValue(config, 'extensions', 'worktreeConfig', 'true') ?? '');
+  const own = on ? configValue(text('config.worktree'), 'core', 'worktree') : undefined;
+  return own === undefined ? configValue(config, 'core', 'worktree') : own;
+}
+
+// git links a real checkout in both directions. A linked worktree's git dir lies directly in `worktrees` of the common git dir and
+// names the checkout's `.git` file in its `gitdir` file; without a common dir (a submodule) the git dir names the checkout's top
+// folder in `core.worktree`. A `.git` file that came with an archive or a copy gets no such answer from the folder it names.
+// A common dir must also hold a `HEAD` file. That does not prove it is a git dir: it rules out an ordinary folder above, such as
+// the one an unpacked folder named `worktrees` lands in. A folder that already holds a file named `HEAD`, or gets one from an
+// archive unpacked loose into it, still passes; and an archive unpacked loose with a `config` that names one of its subfolders makes
+// the folder it was unpacked into trusted.
+function linksBack(io, top, gitDir, common) {
+  // A path that cannot be compared matches nothing, not even another one like it.
+  const same = (a, b) => { const c = boundaryPath(a); return c !== null && c === boundaryPath(b); };
+  // The place is checked first, so `HEAD` is only looked for two levels above the git dir, not wherever `commondir` points.
+  if (common !== null && (!same(path.win32.dirname(gitDir), path.win32.join(common, 'worktrees')) || io.kind(path.win32.join(common, 'HEAD')) !== 'file')) return false;
+  const back = common !== null
+    ? io.read(path.win32.join(gitDir, 'gitdir'))?.trim()
+    : coreWorktree(io, gitDir);
+  // A POSIX path written by WSL git names a folder inside its distro; read from a git dir on a drive it would land on that drive.
+  if (!back || (/^\/(?!\/)/.test(back) && !WSL_DRIVE.test(back) && /^[A-Za-z]:/.test(gitDir))) return false;
+  return same(resolveGitPath(gitDir, back), common !== null ? path.win32.join(top, '.git') : top);
+}
+
 /**
  * The config keys claude may read for a session started in `cwd`, in this order and without repeats: the folder itself, the top
  * folder of the git checkout it lies in, and the root claude keys that checkout by. A `.git` file names the git dir (`gitdir:
  * <path>`, resolved against the checkout, so a POSIX path written by WSL git lands on the same `\\wsl.localhost\<distro>` share,
  * except `/mnt/<letter>/...`, which is the drive `<LETTER>:`);
  * its `commondir` file, when there is one, leads to the common git dir. The root is that common git dir, or the folder above it
- * when it is a `.git` folder. Spelling is kept, except that a drive letter is capitalized: claude compares keys as written. `io` is
- * `{ kind(p), read(p) }`, for tests; a read or stat error other than "not there" is thrown. A git dir that `allowed(p)` refuses is not
- * read for its `commondir`: it stands as the root candidate itself.
+ * when it is a `.git` folder. That root is returned only when the git dir links back to this checkout (see linksBack): trust covers
+ * subfolders, so a `.git` file alone must not decide which folder gets trusted. Without the link only the first two keys come back,
+ * and claude asks for itself; `unlinked(top)` is then called with the key of the checkout top, so the caller can say why. Spelling
+ * is kept, except that a drive letter is capitalized: claude compares keys as written. `io` is
+ * `{ kind(p), read(p) }`, for tests; a read or stat error other than "not there" (a folder where a file is read counts as that) is
+ * thrown. Nothing is read in a git dir that `allowed(p)` refuses: it stands as the root candidate itself, for the caller to drop
+ * and report.
  */
-export function trustKeys(cwd, io = realIo, allowed = () => true) {
+export function trustKeys(cwd, io = realIo, allowed = () => true, unlinked = () => {}) {
   const dir = path.win32.resolve(cwd);
   const keys = [configKey(dir)];
   for (let d = dir; ;) {
@@ -428,9 +487,12 @@ export function trustKeys(cwd, io = realIo, allowed = () => true) {
       const gitdir = /^gitdir:\s*(.+?)\s*$/m.exec(io.read(dotGit) ?? '')?.[1];
       if (gitdir) {
         const gitDir = resolveGitPath(d, gitdir);
-        const commonDir = allowed(gitDir) ? io.read(path.win32.join(gitDir, 'commondir'))?.trim() : null;
+        const readable = allowed(gitDir);
+        const commonDir = readable ? io.read(path.win32.join(gitDir, 'commondir'))?.trim() : null;
         const common = commonDir ? resolveGitPath(gitDir, commonDir) : gitDir;
-        keys.push(configKey(path.win32.basename(common).toLowerCase() === '.git' ? path.win32.dirname(common) : common));
+        if (!readable || linksBack(io, d, gitDir, commonDir ? common : null)) {
+          keys.push(configKey(path.win32.basename(common).toLowerCase() === '.git' ? path.win32.dirname(common) : common));
+        } else unlinked(configKey(d));
       }
       break;
     }
@@ -563,9 +625,10 @@ async function writeTrust(file, keys, deps) {
  * and why nothing was written (`no trust roots ...`, `<cwd> is outside the trust roots`, `the config dir is the main profile`,
  * `worker config is locked`, `worker config lock could not be checked`, `worker config file ...`,
  * `worker config ... after the write`, `pre-accept failed: ...`). Keys of the checkout that lie outside the roots are not written
- * but reported: `keys` holds the written ones and `warning` is `checkout keys outside the trust roots: <keys>`. A config lock that
- * may still be there after a written config is reported the same way, `worker config lock left behind (<error code>)`, after the
- * other one and `; ` when both apply. It never throws.
+ * but reported: `keys` holds the written ones and `warning` is `checkout keys outside the trust roots: <keys>`. A checkout whose
+ * git dir does not link back to it (see trustKeys) is reported the same way, `the git dir of <checkout top> does not link back to
+ * it`, and so is a config lock that may still be there after a written config, `worker config lock left behind (<error code>)`;
+ * those that apply come in this order, joined by `; `. It never throws.
  * `deps`: `trustRoots` (else KAIZEN_HUB_TRUST_ROOTS of `env`, default `process.env`), `homeDir`, `now`, `sleep`, `pollMs`,
  * `configLockWaitMs` (default 3 s); for tests, `trustIo` (a file system for trustKeys) and `trustFs` (the fs of the config write).
  */
@@ -575,13 +638,14 @@ export async function preAcceptTrust({ cwd, configDir, deps = {} }) {
     if (roots.length === 0) return { keys: [], warning: `no trust roots (set ${TRUST_ROOTS_ENV})` };
     if (!underRoot(cwd, roots)) return { keys: [], warning: `${cwd} is outside the trust roots` };
     if (isMainProfile(configDir, deps)) return { keys: [], warning: 'the config dir is the main profile' };
-    const wanted = trustKeys(cwd, deps.trustIo, (p) => underRoot(p, roots));
+    let unlinked = null;
+    const wanted = trustKeys(cwd, deps.trustIo, (p) => underRoot(p, roots), (top) => { unlinked = `the git dir of ${top} does not link back to it`; });
     const keys = wanted.filter((k) => underRoot(k, roots));
     const dropped = wanted.filter((k) => !keys.includes(k));
     const file = path.join(configDir, '.claude.json');
     const { problem, leftover } = await withConfigLock(file, deps, () => writeTrust(file, keys, deps));
     if (problem) return { keys: [], warning: problem };
-    const notes = [dropped.length > 0 ? `checkout keys outside the trust roots: ${dropped.join(', ')}` : null, leftover];
+    const notes = [dropped.length > 0 ? `checkout keys outside the trust roots: ${dropped.join(', ')}` : null, unlinked, leftover];
     return { keys, warning: notes.filter(Boolean).join('; ') || null };
   } catch (e) {
     return { keys: [], warning: `pre-accept failed: ${e.message}` };

@@ -29,17 +29,29 @@ node tools/hub/open-worker.mjs verify-probe --item <dir> --run latest|<id> --ban
   `hasClaudeMdExternalIncludesWarningShown` to true in `<config dir>/.claude.json` under `projects[<key>]` for the working folder, the
   top folder of the git checkout it lies in, and the root claude keys that checkout by (the common git dir of a linked worktree, or
   the folder above it when that is a `.git` folder; a POSIX `gitdir` written by WSL git resolves on the same `\\wsl.localhost\<distro>`
-  share, and a `/mnt/<letter>/...` one resolves on that drive). Keys are forward-slash paths spelled as given, with the drive letter in capitals as the pane shell gives it. Only folders under a trust root are written: `KAIZEN_HUB_TRUST_ROOTS`, a
+  share, and a `/mnt/<letter>/...` one resolves on that drive). That third key is written only when the git dir links back to the
+  checkout, as git's own links do: the `gitdir` file of a linked worktree, whose git dir lies directly in `worktrees` of the common git
+  dir, names its `.git` file, and `core.worktree` of a submodule (in its `config`, or in `config.worktree`, where a sparse checkout
+  moves it and which counts only when `config` turns `extensions.worktreeConfig` on) names its top folder. Trust covers subfolders, so a `.git` file that came with an archive or a copy must not choose what
+  is trusted. The common dir of a linked worktree must also hold a `HEAD` file. That does not prove it is a git dir: it rules out an
+  ordinary folder above, but a folder that already holds a file named `HEAD`, or gets one from an archive unpacked loose into it,
+  still passes; and an archive unpacked loose with a `config` that names a subfolder makes the folder it was unpacked into trusted.
+  A checkout whose back link cannot be matched gets no third key and claude shows its own dialog; this can happen with a separate git
+  dir, with a worktree in a WSL distro whose repository is on a Windows drive, and with a checkout opened through a junction, a subst
+  drive or an 8.3 short name. Keys are forward-slash paths spelled as given, with the drive letter in capitals as the pane shell gives it. Only folders under a trust root are written: `KAIZEN_HUB_TRUST_ROOTS`, a
   `;`-separated list of drive or UNC folders below a drive or share root (set it in the `env` block of the hub's settings). The
   main profile (`<home>/.claude`, the launcher's own `CLAUDE_CONFIG_DIR`, `<home>/.claude.json`) is never written. The write is a
   read-modify-write under claude's own lock `<config>.lock` (waited for at most 3 s, released only while it is still the one taken, never removed when another process holds it; claude itself may write without that lock after its own wait, which the launcher cannot prevent):
   every other key stays, the old text goes to `<config>.kaizen.bak`, a temp file is renamed over the config and read back. When it
   cannot run (no root, folder outside the roots, main profile, lock busy, missing or broken config) the pane still opens and `open`
   prints `WARN trust not pre-accepted: <reason>` after its answer. A key of the checkout that lies outside the roots (for example a
-  git root above the trust root) is not written but is named the same way: `checkout keys outside the trust roots: <keys>`. A trust
+  git root above the trust root) is not written but is named the same way: `checkout keys outside the trust roots: <keys>`. A
+  checkout whose git dir does not link back keeps its first two keys and is named too: `the git dir of <checkout top> does not link
+  back to it`. A trust
   root compares case-insensitively, except below a `\\wsl.localhost\<distro>` share, which is case-sensitive; a config dir that
   resolves to a main profile folder (junction, short name, `:` stream spelling) counts as the main profile; and a read error other than
-  "not found" while looking for the checkout keys is a failed pre-accept, not an absent file.
+  "not found" (or a folder where a file of the git dir belongs) while looking for the checkout keys is a failed pre-accept, not an
+  absent file.
   A lock that cannot be checked right after it is made is removed and nothing is written (`worker config lock could not be checked`);
   one that cannot be checked or removed after a written config is named like a dropped key, as
   `worker config lock left behind (<error code>)`. A folder lock has no atomic remove-if-mine, so a takeover landing between the last

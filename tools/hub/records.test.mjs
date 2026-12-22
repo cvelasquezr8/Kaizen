@@ -823,10 +823,15 @@ test('35 trust keys: the working folder, the git top folder and the root Claude 
   const io = fakeIo({
     [`${WS}/worktrees/api/t1/.git`]: 'gitdir: /home/u/ws/R/.git/modules/API/worktrees/t1\n',
     [`${WS}/R/.git/modules/API/worktrees/t1/commondir`]: '../..\n',
+    [`${WS}/R/.git/modules/API/worktrees/t1/gitdir`]: '/home/u/ws/worktrees/api/t1/.git\n',
+    [`${WS}/R/.git/modules/API/HEAD`]: 'ref: refs/heads/main\n',
     [`${WS}/items/.git`]: DIR,
     [`${WS}/wts/feat/.git`]: 'gitdir: /home/u/ws/repo/.git/worktrees/feat',
     [`${WS}/repo/.git/worktrees/feat/commondir`]: '../..',
+    [`${WS}/repo/.git/worktrees/feat/gitdir`]: '/home/u/ws/wts/feat/.git',
+    [`${WS}/repo/.git/HEAD`]: 'ref: refs/heads/main\n',
     [`${WS}/R/sub/.git`]: 'gitdir: ../.git/modules/sub\n',
+    [`${WS}/R/.git/modules/sub/config`]: '[core]\n\tworktree = ../../../sub\n',
   });
   // A linked worktree of a submodule, given with backslashes as the hub passes it: the POSIX gitdir resolves on the same share.
   assert.deepEqual(trustKeys('\\\\wsl.localhost\\Ubuntu\\home\\u\\ws\\worktrees\\api\\t1', io), [`${WS}/worktrees/api/t1`, `${WS}/R/.git/modules/API`]);
@@ -1064,9 +1069,15 @@ test('47 a checkout whose git dir is a WSL /mnt/<drive>/ path is keyed by the Wi
   const io = fakeIo({
     [`${D}/ws/wt/.git`]: `gitdir: /mnt/${letter}/ws/main/.git/worktrees/wt\n`,
     [`${D}/ws/main/.git/worktrees/wt/commondir`]: '../..\n',
+    [`${D}/ws/main/.git/worktrees/wt/gitdir`]: `/mnt/${letter}/ws/wt/.git\n`,
     [`${D}/ws/sub/.git`]: `gitdir: /mnt/${letter.toUpperCase()}/ws/main/.git/modules/sub`,
-    [`${WS}/y/.git`]: `gitdir: /mnt/${letter}/ws/main/.git/worktrees/wt`,
+    [`${D}/ws/main/.git/modules/sub/config`]: '[core]\n\tworktree = ../../../../sub\n',
+    [`${WS}/y/.git`]: `gitdir: /mnt/${letter}/ws/main/.git/worktrees/y`,
+    [`${D}/ws/main/.git/worktrees/y/commondir`]: '../..\n',
+    [`${D}/ws/main/.git/worktrees/y/gitdir`]: `${WS}/y/.git\n`,
+    [`${D}/ws/main/.git/HEAD`]: 'ref: refs/heads/main\n',
     [`${WS}/z/.git`]: 'gitdir: /mnt/wsl/g',
+    ['//wsl.localhost/Ubuntu/mnt/wsl/g/config']: '[core]\n\tworktree = /home/u/ws/z\n',
   });
   assert.deepEqual(trustKeys(`${D}/ws/wt`, io), [`${D}/ws/wt`, `${D}/ws/main`], 'a linked worktree: the main checkout on the drive');
   assert.deepEqual(trustKeys(`${D}/ws/sub`, io), [`${D}/ws/sub`, `${D}/ws/main/.git/modules/sub`], 'a submodule: its git dir on the drive, whatever the letter case');
@@ -1081,9 +1092,11 @@ test('47 a checkout whose git dir is a WSL /mnt/<drive>/ path is keyed by the Wi
   fs.mkdirSync(gitDir, { recursive: true });
   fs.mkdirSync(wt, { recursive: true });
   fs.writeFileSync(path.join(gitDir, 'commondir'), '../..\n');
+  fs.writeFileSync(path.join(main, '.git', 'HEAD'), 'ref: refs/heads/main\n');
   const { root: driveRoot } = path.win32.parse(gitDir);
   const posix = `/mnt/${driveRoot[0].toLowerCase()}/${path.win32.relative(driveRoot, gitDir).replace(/\\/g, '/')}`;
   fs.writeFileSync(path.join(wt, '.git'), `gitdir: ${posix}\n`);
+  fs.writeFileSync(path.join(gitDir, 'gitdir'), `/mnt/${driveRoot[0].toLowerCase()}/${path.win32.relative(driveRoot, path.join(wt, '.git')).replace(/\\/g, '/')}\n`);
   const capital = (k) => k.replace(/^[a-z]:/, (d) => d.toUpperCase());
   assert.deepEqual(trustKeys(wt), [capital(configKey(wt)), capital(configKey(main))]);
 });
@@ -1332,7 +1345,7 @@ test('56 a replacement config lock that matches ours in only one of file id and 
 });
 
 test('57 only a leading /mnt/<letter>/ is a drive: one deeper in a WSL path stays on the share', () => {
-  const io = fakeIo({ [`${WS}/q/.git`]: 'gitdir: /home/u/mnt/c/repo/.git' });
+  const io = fakeIo({ [`${WS}/q/.git`]: 'gitdir: /home/u/mnt/c/repo/.git', ['//wsl.localhost/Ubuntu/home/u/mnt/c/repo/.git/config']: '[core]\n\tworktree = /home/u/ws/q\n' });
   assert.deepEqual(trustKeys(`${WS}/q`, io), [`${WS}/q`, '//wsl.localhost/Ubuntu/home/u/mnt/c/repo']);
 });
 
@@ -1341,6 +1354,8 @@ test('58 an absolute /mnt/<letter>/ commondir is the drive too', () => {
   const io = fakeIo({
     [`${D}/ws/wt/.git`]: `gitdir: ${posix}/worktrees/wt`,
     [`${D}/ws/main/.git/worktrees/wt/commondir`]: `${posix}\n`,
+    [`${D}/ws/main/.git/HEAD`]: 'ref: refs/heads/main\n',
+    [`${D}/ws/main/.git/worktrees/wt/gitdir`]: `/mnt/${D[0].toLowerCase()}/ws/wt/.git\n`,
   });
   assert.deepEqual(trustKeys(`${D}/ws/wt`, io), [`${D}/ws/wt`, `${D}/ws/main`]);
 });
@@ -1575,4 +1590,314 @@ test('75 a startup error while checking the announced shell carries the cause th
   const r = await open(ctx, 'N', `${D}/w/n`);
   assert.deepEqual(reasonOf(r), ['failed', 'startup error (ready file): boom']);
   assert.deepEqual([r.record.exitCode, r.record.cause], [1, 'Error: no brief']);
+});
+
+const unlinkedNote = (top) => `the git dir of ${configKey(top)} does not link back to it`;
+
+test('76 a .git file whose git dir does not link back gives no third key, and pre-accept writes only the first two', async () => {
+  const run = async (name, lay) => {
+    const bed = trustBed({ projects: {} });
+    const top = path.join(bed.ws, 'unpacked');
+    const cwd = path.join(top, 'pkg');
+    const other = path.join(bed.ws, 'other');
+    const write = (file, text) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text); };
+    fs.mkdirSync(cwd, { recursive: true });
+    for (const repo of [other, bed.ws]) {
+      write(path.join(repo, '.git', 'config'), '[core]\n\tbare = false\n');
+      write(path.join(repo, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+    }
+    write(path.join(top, '.git'), `gitdir: ${lay({ top, other, ws: bed.ws, write })}\n`);
+    const expected = [configKey(cwd), configKey(top)];
+    assert.deepEqual(trustKeys(cwd), expected, name);
+    const { deps } = trustDeps({ trustRoots: [bed.ws], homeDir: bed.home });
+    assert.deepEqual(await preAcceptTrust({ cwd, configDir: bed.cfgDir, deps }), { keys: expected, warning: unlinkedNote(top) }, name);
+    assert.deepEqual(Object.keys(JSON.parse(bed.text()).projects), expected, name);
+  };
+  await run('an unrelated folder', ({ other }) => other);
+  await run('the git folder of an unrelated checkout', ({ other }) => path.join(other, '.git'));
+  await run('the git folder of the parent', ({ ws }) => path.join(ws, '.git'));
+  // A git dir that came with the folder: its own back link is right, but it does not lie in `worktrees` of the common dir it names.
+  await run('a fake git dir with a commondir', ({ top, other, write }) => {
+    write(path.join(top, 'fake', 'commondir'), `${path.join(other, '.git')}\n`);
+    write(path.join(top, 'fake', 'gitdir'), '../.git\n');
+    return 'fake';
+  });
+});
+
+test('77 core.worktree counts as git writes it (plain, quoted, escaped; in [core]; the last one); any other form is no link', () => {
+  const keys = (config, name = 's') => trustKeys(`${WS}/R/${name}`, fakeIo({ [`${WS}/R/${name}/.git`]: 'gitdir: ../.git/modules/sub', [`${WS}/R/.git/modules/sub/config`]: config }));
+  const linked = (name = 's') => [`${WS}/R/${name}`, `${WS}/R/.git/modules/sub`];
+  assert.deepEqual(keys('[core]\n\tworktree = ../../../s\n'), linked());
+  assert.deepEqual(keys('[Core]\r\n\tWorkTree="../../../s"\r\n'), linked());
+  assert.deepEqual(keys('[core]\n\tworktree = "../../../s#\\"q"\n', 's#"q'), linked('s#"q'), 'quoted, with an escaped quote');
+  assert.deepEqual(keys('[core]\n\tworktree = ..\\\\..\\\\..\\\\s\n'), linked(), 'escaped backslashes');
+  assert.deepEqual(keys('[core]\n\tworktree = ../../../old\n\tworktree = ../../../s\n'), linked(), 'the last one wins');
+  for (const config of [
+    '[core]\n\tbare = false\n',
+    '[core]\n\tworktree = ../../../s\n\tworktree = ../../../other\n',
+    '[other]\n\tworktree = ../../../s\n',
+    '[core "x"]\n\tworktree = ../../../s\n',
+    '[core]\n\t# worktree = ../../../s\n',
+    '[core]\n\tworktree = "../../../s\n',
+    '[core]\n\tworktree = ../../../s # note\n',
+    '[core]\n\tworktree = ..\\..\\..\\s\n',
+    '[core]\n\tworktree =\n',
+  ]) assert.deepEqual(keys(config), [`${WS}/R/s`], JSON.stringify(config));
+});
+
+test('78 two paths that cannot be compared are not a link', () => {
+  const share = '//host.invalid/c$';
+  const sub = fakeIo({ [`${share}/R/s/.git`]: 'gitdir: ../g', [`${share}/R/g/config`]: '[core]\n\tworktree = ../s\n' });
+  assert.deepEqual(trustKeys(`${share}/R/s`, sub), [`${share}/R/s`]);
+  // Here the back link is right and only the place of the git dir cannot be judged.
+  const worktree = fakeIo({ [`${WS}/x/.git`]: `gitdir: ${share}/R/other/w`, [`${share}/R/other/w/commondir`]: '../..', [`${share}/R/other/w/gitdir`]: `${WS}/x/.git`, [`${share}/R/HEAD`]: 'ref: refs/heads/main\n' });
+  assert.deepEqual(trustKeys(`${WS}/x`, worktree), [`${WS}/x`]);
+});
+
+test('79 WSL and /mnt/<letter>/ paths give the third key only when the git dir links back to this checkout', () => {
+  const drive = `/mnt/${D[0].toLowerCase()}/ws`;
+  const onDrive = (back) => trustKeys(`${D}/ws/wt`, fakeIo({
+    [`${D}/ws/wt/.git`]: `gitdir: ${drive}/main/.git/worktrees/wt`,
+    [`${D}/ws/main/.git/worktrees/wt/commondir`]: '../..',
+    [`${D}/ws/main/.git/HEAD`]: 'ref: refs/heads/main\n',
+    ...(back ? { [`${D}/ws/main/.git/worktrees/wt/gitdir`]: `${back}\n` } : {}),
+  }));
+  assert.deepEqual(onDrive(`${drive}/wt/.git`), [`${D}/ws/wt`, `${D}/ws/main`]);
+  assert.deepEqual(onDrive(`${drive}/WT/.git`), [`${D}/ws/wt`, `${D}/ws/main`], 'a drive path in another case');
+  assert.deepEqual(onDrive(`${drive}/other/.git`), [`${D}/ws/wt`], 'it links another checkout');
+  assert.deepEqual(onDrive(null), [`${D}/ws/wt`], 'no back link');
+
+  const onShare = (back) => trustKeys(`${WS}/wts/f`, fakeIo({
+    [`${WS}/wts/f/.git`]: 'gitdir: /home/u/ws/repo/.git/worktrees/f',
+    [`${WS}/repo/.git/worktrees/f/commondir`]: '../..',
+    [`${WS}/repo/.git/HEAD`]: 'ref: refs/heads/main\n',
+    [`${WS}/repo/.git/worktrees/f/gitdir`]: back,
+  }));
+  assert.deepEqual(onShare('/home/u/ws/wts/f/.git'), [`${WS}/wts/f`, `${WS}/repo`]);
+  assert.deepEqual(onShare('//wsl$/Ubuntu/home/u/ws/wts/f/.git'), [`${WS}/wts/f`, `${WS}/repo`], 'the old share name');
+  assert.deepEqual(onShare('/home/u/ws/wts/F/.git'), [`${WS}/wts/f`], 'the share tells f from F');
+
+  const sub = (top, worktree) => trustKeys(`${top}/s`, fakeIo({ [`${top}/s/.git`]: 'gitdir: ../g', [`${top}/g/config`]: `[core]\n\tworktree = ${worktree}\n` }));
+  assert.deepEqual(sub(`${D}/ws`, `${drive}/s`), [`${D}/ws/s`, `${D}/ws/g`]);
+  assert.deepEqual(sub(`${D}/ws`, `${drive}/t`), [`${D}/ws/s`]);
+  assert.deepEqual(sub(WS, '/home/u/ws/s'), [`${WS}/s`, `${WS}/g`]);
+  assert.deepEqual(sub(WS, '/home/u/ws/S'), [`${WS}/s`]);
+});
+
+// Real checkouts made by git, with no global or system git settings.
+const runGit = (cwd, ...args) => {
+  const config = path.join(root, 'empty-gitconfig');
+  fs.writeFileSync(config, '');
+  const env = { ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^GIT_/i.test(name))), GIT_CONFIG_GLOBAL: config, GIT_CONFIG_NOSYSTEM: '1' };
+  return spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'protocol.file.allow=always', ...args], { cwd, env, encoding: 'utf8' });
+};
+const git = (cwd, ...args) => {
+  const r = runGit(cwd, ...args);
+  assert.equal(r.status, 0, `git ${args.join(' ')}: ${r.error?.message ?? r.stderr}`);
+};
+// Two repositories with one commit each. The folder is named by its real path, which is what git writes into its links.
+function gitRepos() {
+  const base = fs.realpathSync.native(fs.mkdtempSync(path.join(root, 'git-')));
+  const [main, lib] = ['main', 'lib'].map((name) => path.join(base, name));
+  for (const repo of [main, lib]) {
+    git(base, 'init', '-q', repo);
+    git(repo, 'commit', '-q', '--allow-empty', '-m', 'first');
+  }
+  return { base, main, lib };
+}
+
+test('80 real git: a linked worktree, a submodule and a worktree of the submodule keep the third key; a copied worktree does not', () => {
+  const { base, main, lib } = gitRepos();
+  const [wt, sub, subWt, copy] = [path.join(base, 'wt'), path.join(main, 'sub'), path.join(base, 'sub-wt'), path.join(base, 'copy')];
+  git(main, 'worktree', 'add', '-q', wt);
+  git(main, 'submodule', 'add', '-q', lib, 'sub');
+  git(sub, 'worktree', 'add', '-q', subWt);
+  const pkg = path.join(wt, 'pkg');
+  fs.mkdirSync(pkg);
+  const modules = path.join(main, '.git', 'modules', 'sub');
+  assert.deepEqual(trustKeys(pkg), [configKey(pkg), configKey(wt), configKey(main)]);
+  assert.deepEqual(trustKeys(sub), [configKey(sub), configKey(modules)]);
+  assert.deepEqual(trustKeys(subWt), [configKey(subWt), configKey(modules)]);
+  fs.cpSync(wt, copy, { recursive: true });
+  assert.deepEqual(trustKeys(copy), [configKey(copy)], 'git links the original, not its copy');
+});
+
+test('81 real git: a worktree with relative links keeps the third key', (t) => {
+  const { base, main } = gitRepos();
+  const wt = path.join(base, 'wt');
+  const added = runGit(main, 'worktree', 'add', '-q', '--relative-paths', wt);
+  if (added.status !== 0 && /unknown option/.test(added.stderr)) return t.skip('the installed git has no `worktree add --relative-paths`');
+  assert.equal(added.status, 0, added.stderr);
+  assert.match(fs.readFileSync(path.join(wt, '.git'), 'utf8'), /^gitdir: \.\./);
+  assert.match(fs.readFileSync(path.join(main, '.git', 'worktrees', 'wt', 'gitdir'), 'utf8'), /^\.\./);
+  assert.deepEqual(trustKeys(wt), [configKey(wt), configKey(main)]);
+});
+
+test('82 the common dir of a linked worktree must hold a HEAD file: the folder above an unpacked `worktrees` folder is not a git dir', async () => {
+  const bed = trustBed({ projects: {} });
+  const dest = path.join(bed.ws, 'dest');
+  const [top, gitDir] = ['sub', 'w'].map((name) => path.join(dest, 'worktrees', name));
+  for (const dir of [top, gitDir]) fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(top, '.git'), 'gitdir: ../w\n');
+  fs.writeFileSync(path.join(gitDir, 'commondir'), '../..\n');
+  fs.writeFileSync(path.join(gitDir, 'gitdir'), '../sub/.git\n');
+  assert.deepEqual(trustKeys(top), [configKey(top)]);
+  const { deps } = trustDeps({ trustRoots: [bed.ws], homeDir: bed.home });
+  assert.deepEqual(await preAcceptTrust({ cwd: top, configDir: bed.cfgDir, deps }), { keys: [configKey(top)], warning: unlinkedNote(top) });
+  assert.deepEqual(Object.keys(JSON.parse(bed.text()).projects), [configKey(top)]);
+  fs.mkdirSync(path.join(dest, 'HEAD'));
+  assert.deepEqual(trustKeys(top), [configKey(top)], 'a folder of that name is not a HEAD file');
+  fs.rmdirSync(path.join(dest, 'HEAD'));
+  fs.writeFileSync(path.join(dest, 'HEAD'), 'ref: refs/heads/main\n');
+  assert.deepEqual(trustKeys(top), [configKey(top), configKey(dest)], 'the HEAD file is what was missing');
+});
+
+test('83 a sparse submodule keeps the third key: git moves core.worktree to config.worktree, which is read after config', () => {
+  const { main, lib } = gitRepos();
+  fs.mkdirSync(path.join(lib, 'd'));
+  fs.writeFileSync(path.join(lib, 'd', 'f'), 'x\n');
+  git(lib, 'add', 'd/f');
+  git(lib, 'commit', '-q', '-m', 'second');
+  git(main, 'submodule', 'add', '-q', lib, 'sub');
+  const sub = path.join(main, 'sub');
+  git(sub, 'sparse-checkout', 'set', 'd');
+  const modules = path.join(main, '.git', 'modules', 'sub');
+  assert.match(fs.readFileSync(path.join(modules, 'config.worktree'), 'utf8'), /^\s*worktree\s*=/m);
+  assert.deepEqual(trustKeys(sub), [configKey(sub), configKey(modules)]);
+
+  const keys = (config, later) => trustKeys(`${WS}/R/s`, fakeIo({
+    [`${WS}/R/s/.git`]: 'gitdir: ../g',
+    [`${WS}/R/g/config`]: `[extensions]\n\tworktreeConfig = true\n[core]\n\tworktree = ../${config}\n`,
+    [`${WS}/R/g/config.worktree`]: `[core]\n\tworktree = ../${later}\n`,
+  }));
+  assert.deepEqual(keys('other', 's'), [`${WS}/R/s`, `${WS}/R/g`], 'the last value wins');
+  assert.deepEqual(keys('s', 'other'), [`${WS}/R/s`]);
+});
+
+// The keys of a submodule checkout `s` whose git dir `g` holds these two files.
+const keysWithOwn = (config, own) => trustKeys(`${WS}/R/s`, fakeIo({ [`${WS}/R/s/.git`]: 'gitdir: ../g', [`${WS}/R/g/config`]: config, [`${WS}/R/g/config.worktree`]: own }));
+const EXTENSION_ON = '[extensions]\n\tworktreeConfig = true\n';
+
+test('83b config.worktree counts for nothing unless config turns extensions.worktreeConfig on', () => {
+  for (const config of [
+    '',
+    '[core]\n\tbare = false\n',
+    '[extensions]\n\tworktreeConfig = false\n',
+    '[extensions]\n\tworktreeConfig = 0\n',
+    '[extensions]\n\tworktreeConfig =\n',
+    `${EXTENSION_ON}\tworktreeConfig = off\n`,
+    '[extensions]\n\tworktreeConfig = true # note\n',
+    '[extensions] # note\n\tworktreeConfig = true\n',
+    '[other]\n\tworktreeConfig = true\n',
+  ]) assert.deepEqual(keysWithOwn(config, '[core]\n\tworktree = ../s\n'), [`${WS}/R/s`], JSON.stringify(config));
+});
+
+test('83c config and config.worktree are read apart: a [core] left open in one does not cover lines of the other', () => {
+  assert.deepEqual(keysWithOwn(`${EXTENSION_ON}[core]\n\tbare = false\n`, '\tworktree = ../s\n'), [`${WS}/R/s`]);
+});
+
+test('83d with extensions.worktreeConfig on, core.worktree of config.worktree wins, and the one of config counts without it', () => {
+  const linked = [`${WS}/R/s`, `${WS}/R/g`];
+  const core = (folder) => `[core]\n\tworktree = ../${folder}\n`;
+  for (const on of [EXTENSION_ON, '[Extensions]\r\n\tWORKTREECONFIG\r\n', '[extensions]\n\tworktreeconfig = "Yes"\n', '[extensions]\n\tworktreeConfig = ON\n', '[extensions]\n\tworktreeConfig = 1\n']) {
+    assert.deepEqual(keysWithOwn(on, core('s')), linked, JSON.stringify(on));
+  }
+  assert.deepEqual(keysWithOwn(`${EXTENSION_ON}${core('other')}`, core('s')), linked);
+  assert.deepEqual(keysWithOwn(`${EXTENSION_ON}${core('s')}`, core('other')), [`${WS}/R/s`]);
+  assert.deepEqual(keysWithOwn(`${EXTENSION_ON}${core('s')}`, '[core]\n\tbare = false\n'), linked, 'not set in config.worktree');
+  assert.deepEqual(keysWithOwn(`${EXTENSION_ON}${core('s')}`, '[core]\n\tworktree = "../s\n'), [`${WS}/R/s`], 'a value that cannot be read still wins');
+});
+
+test('84 a POSIX back link read from a git dir on a drive matches nothing, unless it is a /mnt/<letter>/ path', () => {
+  const mnt = `/mnt/${D[0].toLowerCase()}`;
+  const worktree = (back) => trustKeys(`${D}/home/u/wt`, fakeIo({
+    [`${D}/home/u/wt/.git`]: `gitdir: ${D}/main/.git/worktrees/wt`,
+    [`${D}/main/.git/HEAD`]: 'ref: refs/heads/main\n',
+    [`${D}/main/.git/worktrees/wt/commondir`]: '../..',
+    [`${D}/main/.git/worktrees/wt/gitdir`]: back,
+  }));
+  assert.deepEqual(worktree('/home/u/wt/.git'), [`${D}/home/u/wt`], 'a folder inside a distro, not the one on this drive');
+  assert.deepEqual(worktree(`${mnt}/home/u/wt/.git`), [`${D}/home/u/wt`, `${D}/main`]);
+
+  const sub = (back) => trustKeys(`${D}/home/u/s`, fakeIo({ [`${D}/home/u/s/.git`]: 'gitdir: ../g', [`${D}/home/u/g/config`]: `[core]\n\tworktree = ${back}\n` }));
+  assert.deepEqual(sub('/home/u/s'), [`${D}/home/u/s`]);
+  assert.deepEqual(sub(`${mnt}/home/u/s`), [`${D}/home/u/s`, `${D}/home/u/g`]);
+});
+
+test('85 anything after [core] on its line makes the config unreadable: no link', () => {
+  const keys = (config) => trustKeys(`${WS}/R/s`, fakeIo({ [`${WS}/R/s/.git`]: 'gitdir: ../g', [`${WS}/R/g/config`]: config }));
+  assert.deepEqual(keys('[core]  \n\tworktree = ../s\n'), [`${WS}/R/s`, `${WS}/R/g`], 'spaces alone are nothing');
+  for (const config of [
+    '[core]\n\tworktree = ../s\n[core] # moved\n\tworktree = ../other\n',
+    '[core]\n\tworktree = ../s\n[Core] worktree = ../other\n',
+    '[core] ; note\n\tworktree = ../s\n',
+  ]) assert.deepEqual(keys(config), [`${WS}/R/s`], JSON.stringify(config));
+});
+
+test('86 a missing link is said: pre-accept names the checkout top, and trustKeys reports it through its fourth argument', async () => {
+  const bed = trustBed({ projects: {} });
+  const top = path.join(bed.ws, 'unpacked');
+  const cwd = path.join(top, 'pkg');
+  fs.mkdirSync(cwd, { recursive: true });
+  fs.writeFileSync(path.join(top, '.git'), `gitdir: ${path.join(bed.ws, 'elsewhere')}\n`);
+  const told = [];
+  const report = (folder) => told.push(folder);
+  assert.deepEqual(trustKeys(cwd, undefined, undefined, report), [configKey(cwd), configKey(top)]);
+  assert.deepEqual(told.splice(0), [configKey(top)]);
+  trustKeys(cwd, undefined, () => false, report);
+  trustKeys(`${WS}/R/s`, fakeIo({ [`${WS}/R/s/.git`]: 'gitdir: ../g', [`${WS}/R/g/config`]: '[core]\n\tworktree = ../s\n' }), undefined, report);
+  assert.deepEqual(told, [], 'nothing is said for a git dir that is not read, nor for a linked checkout');
+  const { deps } = trustDeps({ trustRoots: [bed.ws], homeDir: bed.home });
+  assert.deepEqual(await preAcceptTrust({ cwd, configDir: bed.cfgDir, deps }), { keys: [configKey(cwd), configKey(top)], warning: unlinkedNote(top) });
+});
+
+test('87 a directory where a file of the git dir is expected reads as not there: the opened folder keeps its keys', async () => {
+  const run = async (folder, files, gitdir = '../g') => {
+    const bed = trustBed({ projects: {} });
+    const top = path.join(bed.ws, 'top');
+    for (const [name, text] of Object.entries({ 'top/.git': `gitdir: ${gitdir}\n`, ...files })) {
+      fs.mkdirSync(path.dirname(path.join(bed.ws, name)), { recursive: true });
+      fs.writeFileSync(path.join(bed.ws, name), text);
+    }
+    fs.mkdirSync(path.join(bed.ws, folder), { recursive: true });
+    const { deps } = trustDeps({ trustRoots: [bed.ws], homeDir: bed.home });
+    return { ws: bed.ws, top, answer: await preAcceptTrust({ cwd: top, configDir: bed.cfgDir, deps }) };
+  };
+  const config = { 'g/config': '[extensions]\n\tworktreeConfig = true\n[core]\n\tworktree = ../top\n' };
+  for (const folder of ['g/config.worktree', 'g/commondir']) {
+    const { ws, top, answer } = await run(folder, config);
+    assert.deepEqual(answer, { keys: [configKey(top), configKey(path.join(ws, 'g'))], warning: null }, folder);
+  }
+  for (const [folder, files, gitdir] of [
+    ['g/config', {}],
+    ['main/.git/worktrees/w/gitdir', { 'main/.git/HEAD': 'ref: refs/heads/main\n', 'main/.git/worktrees/w/commondir': '../..\n' }, '../main/.git/worktrees/w'],
+  ]) {
+    const { top, answer } = await run(folder, files, gitdir);
+    assert.deepEqual(answer, { keys: [configKey(top)], warning: unlinkedNote(top) }, folder);
+  }
+});
+
+test('88 the git dir of a linked worktree counts only directly in `worktrees`, and only for the .git file it names', () => {
+  const keys = (place, back = '/home/u/ws/wt/.git') => trustKeys(`${WS}/wt`, fakeIo({
+    [`${WS}/wt/.git`]: `gitdir: /home/u/ws/main/.git/${place}`,
+    [`${WS}/main/.git/HEAD`]: 'ref: refs/heads/main\n',
+    [`${WS}/main/.git/${place}/commondir`]: place.split('/').map(() => '..').join('/'),
+    [`${WS}/main/.git/${place}/gitdir`]: back,
+  }));
+  assert.deepEqual(keys('worktrees/w'), [`${WS}/wt`, `${WS}/main`]);
+  for (const place of ['other/w', 'worktrees/deeper/w', 'w']) assert.deepEqual(keys(place), [`${WS}/wt`], place);
+  for (const back of ['/home/u/ws/wt', '/home/u/ws/wt/other', '/home/u/ws/wt/.git/x', '/home/u/ws/.git']) assert.deepEqual(keys('worktrees/w', back), [`${WS}/wt`], back);
+});
+
+test('89 a common dir the git dir does not lie in is never looked at, and a gitdir file that cannot be read is an error', () => {
+  const files = fakeIo({ [`${WS}/x/.git`]: 'gitdir: ../g', [`${WS}/g/commondir`]: '//remote-host.invalid/share/r' });
+  const seen = [];
+  const io = { kind: (p) => { seen.push(p); return files.kind(p); }, read: (p) => { seen.push(p); return files.read(p); } };
+  assert.deepEqual(trustKeys(`${WS}/x`, io), [`${WS}/x`]);
+  assert.deepEqual(seen.filter((p) => /remote-host/i.test(p)), []);
+
+  const denied = Object.assign(new Error('permission denied'), { code: 'EACCES' });
+  const worktree = fakeIo({ [`${WS}/x/.git`]: 'gitdir: ../main/.git/worktrees/x', [`${WS}/main/.git/HEAD`]: 'ref: refs/heads/main\n', [`${WS}/main/.git/worktrees/x/commondir`]: '../..' });
+  const locked = { kind: worktree.kind, read: (p) => { if (/[\\/]gitdir$/i.test(p)) throw denied; return worktree.read(p); } };
+  assert.throws(() => trustKeys(`${WS}/x`, locked), /permission denied/);
 });
