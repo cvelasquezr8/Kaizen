@@ -15,6 +15,8 @@ Hooks for Claude Code, plain Node 20+ with no dependencies. They import the help
 
 The nine hooks above are advisory: they fail open and say so in a `// class: advisory - <reason>` header line. The guards are different: `danger-guard`, `sensitive-path-guard` (it also holds the judge rules, which deny in every mode), `commit-guard`, `install-gate`, `codex-guard`, `publish-guard` and `surface-guard` (PreToolUse, each with its own README and `onFailure: "block"` in the snippet, so a crash blocks the call) run on the shared core in `lib/` and read `kaizen/guards.json` (every guard ships in `log` mode except `codex-guard`, whose one rule denies in every mode, and `publish-guard`, which ships in `enforce`: a push, a PR create and a PR merge need the owner's quoted words in the hatch; `surface-guard` runs on the editor tools `Write|Edit|MultiEdit|NotebookEdit`, judges a worker's edits against the `Surface:` lines of its brief and ships in `log` mode; the judge rules have no mode). `node checks/check-hooks.mjs` lints both kinds, and the doctor prints `OK guard-<name>: <mode>` per guard, `OK guard-judge: enforce`, `OK hook-tripwire: advisory`, and `instructions-core` (the core block loaded in the latest session).
 
+What the guards do and do not protect against, their accepted limits and the real boundary: [THREAT-MODEL.md](THREAT-MODEL.md).
+
 ## Install
 1. Copy `hooks/` and `tools/` to `~/.claude/kaizen/`, keeping the folder layout (the hooks import `../../tools`).
 2. Merge the `hooks` block of `hooks/settings.snippet.json` into `~/.claude/settings.json`, and copy `hooks/guards.default.json` to `~/.claude/kaizen/guards.json` when that file does not exist. In every command replace `<KAIZEN_HOME>` with the full path of `~/.claude/kaizen`.
