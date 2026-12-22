@@ -103,7 +103,9 @@ const FULLY_QUALIFIED = /^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)/;
  * It points claude at the worker account folder, marks the shell as a worker (and tags it with `paneTag`, default the task),
  * announces itself in `readyFile` with the nonce and its own process identity (PID and creation ticks, the identity the other
  * Kaizen tools use), then runs claude. The ready file gates claude: when the pane cannot write it, the pane shows the reason,
- * waits for Enter and exits without starting claude. The brief text never enters the script: claude is told to read `briefFile`.
+ * waits for Enter and exits without starting claude. The brief text never enters the script: claude gets `briefFile` as
+ * `--append-system-prompt-file`. The visible first prompt names the task and the folder of `item`, which is what the item-context
+ * hook finds the item by.
  * A failed claude keeps the pane open until the owner presses Enter, unless the empty file `<readyFile>.closing.<nonce>` exists:
  * whoever kills claude on purpose creates that marker first (with the nonce of the record it closes), because a killed claude exits
  * non-zero and the pane would otherwise wait for input forever. The marker also gates the start: a pane that finds its own file
@@ -114,11 +116,12 @@ const FULLY_QUALIFIED = /^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)/;
  * `claudeArgs` (default none) is for the layout probe only: arguments placed between the executable and the fixed flags, so
  * `node.exe` can run a stub script. A non-empty list is accepted only with an executable named `node.exe`.
  */
-export function paneScript({ task, briefFile, configDir, readyFile, nonce, claudeExe = 'claude', claudeArgs = [], paneTag }) {
+export function paneScript({ task, item, briefFile, configDir, readyFile, nonce, claudeExe = 'claude', claudeArgs = [], paneTag }) {
   if (typeof configDir !== 'string' || configDir === '' || !FULLY_QUALIFIED.test(configDir)) {
     throw fail('config dir', `must be a drive or UNC path, got ${JSON.stringify(configDir)}`);
   }
   need('task', task);
+  need('item', item);
   need('brief file', briefFile);
   need('ready file', readyFile);
   need('nonce', nonce);
@@ -156,9 +159,10 @@ export function paneScript({ task, briefFile, configDir, readyFile, nonce, claud
     'if (Test-Closing) { exit 0 }',
     `$claudeExe = ${quote(claudeExe)}`,
     `$paneName = ConvertTo-NativeArg ${quote(`worker ${task}`)}`,
-    `$prompt = ConvertTo-NativeArg ${quote(`Read your brief at ${briefFile} and follow it.`)}`,
+    `$briefFile = ConvertTo-NativeArg ${quote(briefFile)}`,
+    `$prompt = ConvertTo-NativeArg ${quote(`Start task ${task} of item ${path.win32.basename(path.win32.normalize(item))}.`)}`,
     ...(claudeArgs.length > 0 ? [`$claudeArgs = @(${claudeArgs.map((a) => `(ConvertTo-NativeArg ${quote(a)})`).join(', ')})`] : []),
-    `& $claudeExe ${claudeArgs.length > 0 ? '@claudeArgs ' : ''}--model sonnet --effort high --dangerously-skip-permissions --name $paneName $prompt`,
+    `& $claudeExe ${claudeArgs.length > 0 ? '@claudeArgs ' : ''}--model sonnet --effort high --dangerously-skip-permissions --append-system-prompt-file $briefFile --name $paneName $prompt`,
     "if ($LASTEXITCODE -ne 0 -and -not (Test-Closing)) { Read-Host 'claude exited with an error; press Enter to close this pane' }",
     'exit 0',
     '',

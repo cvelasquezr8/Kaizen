@@ -17,12 +17,13 @@ node tools/hub/open-worker.mjs verify-probe --item <dir> --run latest|<id> --ban
 ```
 
 - `open` runs the checks in order (accounts, records that need a close, task already live, cap of 4, working folder in use, memory
-  `--need 7`), then opens one pane: `claude --model sonnet --effort high --dangerously-skip-permissions --name "worker <task>"`,
+  `--need 7`), then opens one pane: `claude --model sonnet --effort high --dangerously-skip-permissions --append-system-prompt-file <brief> --name "worker <task>" "Start task <task> of item <item folder name>."`,
   titled `worker <task>` (the title is pinned with `--suppressApplicationTitle`), in the window `workers`. `--window` accepts only
   `workers` or a name starting with `workers-probe` (wt.exe gives names like `last` or `0` another meaning); anything else is `ERROR usage`. The new pane goes by the placement table (1 fills the window, 2 side by side, 3 two stacked plus one, 4 a 2x2 grid;
   live panes never move after a close). `--config-dir` defaults to `<home>/.claude-worker`. `--cwd`, `--item`, `--brief` and
-  `--config-dir` must be drive or UNC paths without a double quote; the brief file must exist (claude reads it, its text never
-  enters the command line).
+  `--config-dir` must be drive or UNC paths without a double quote; the brief file must exist (claude reads it as appended system
+  prompt, its text never enters the command line). The pane shows only the short first prompt, which names the item so the
+  item-context hook loads it.
 - Before the pane starts, `open` pre-accepts claude's first-run dialogs ("Trust this repository?" and "Allow external CLAUDE.md
   file imports?"); no command-line flag skips them. It sets `hasTrustDialogAccepted`, `hasClaudeMdExternalIncludesApproved` and
   `hasClaudeMdExternalIncludesWarningShown` to true in `<config dir>/.claude.json` under `projects[<key>]` for the working folder, the

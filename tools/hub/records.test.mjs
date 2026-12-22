@@ -766,6 +766,7 @@ test('28 claudeArgs reach the pane script with a path that holds a space; a non-
   assert.ok(text.includes(`$claudeExe = '${nodeExe}'`), 'the executable is the one given');
   assert.ok(text.includes(`$claudeArgs = @((ConvertTo-NativeArg '${stubPath}'))`), 'the stub path is one quoted argument');
   assert.match(text, /& \$claudeExe @claudeArgs --model sonnet /);
+  assert.ok(text.includes("$prompt = ConvertTo-NativeArg 'Start task N of item x.'"), 'the first prompt names the task and the item folder');
 
   for (const bad of [
     { claudeExe: undefined, claudeArgs: [stubPath] },

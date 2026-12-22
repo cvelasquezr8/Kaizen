@@ -629,7 +629,7 @@ async function admit(hub, { item, task, cwd, briefFile, configDir, window, claud
   };
 
   try {
-    fs.writeFileSync(scriptFile(hub, task), paneScript({ task, briefFile, configDir, readyFile: readyFile(hub, task), nonce: reserved.nonce, claudeExe, claudeArgs, paneTag }));
+    fs.writeFileSync(scriptFile(hub, task), paneScript({ task, item, briefFile, configDir, readyFile: readyFile(hub, task), nonce: reserved.nonce, claudeExe, claudeArgs, paneTag }));
     await deps.spawn(buildLaunch({ window, task, cwd, scriptFile: scriptFile(hub, task), steps: place.steps }));
   } catch (e) {
     return publishFailed(`launch failed: ${e.message}`);
