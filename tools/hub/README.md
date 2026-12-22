@@ -45,11 +45,22 @@ node tools/hub/open-worker.mjs verify-probe --item <dir> --run latest|<id> --ban
   `worker config lock left behind (<error code>)`. A folder lock has no atomic remove-if-mine, so a takeover landing between the last
   ownership check and the removal (microseconds) can still be removed; claude only takes over a lock it judges stale and the launcher
   holds it for milliseconds.
+- Timing: `open` waits up to 15 s for the pane's ready file and up to 15 s for its claude child, then watches the child and the shell
+  for 1.5 s before it says `OPENED` (a claude that cannot start lives a moment, long enough to be seen once). The open fails when
+  either is gone at the end of that window; the pane's exit file ends the last two waits at once, and also the first one when the
+  pane has already left.
+- Files of a pane in the hub folder: the record `<task>.json`, `<task>.ready.json`, the script `<task>.pane.ps1`, and per pane
+  generation (`<nonce>`) the close marker `<task>.ready.json.closing.<nonce>` and the exit file `<task>.ready.json.exit.<nonce>`. The
+  pane writes the exit file when claude exits with an error that no close asked for, before it waits for Enter: `{ exitCode, text }`,
+  the exit code (`null` when claude never ran) and the last 5 non-empty screen rows joined with ` | ` (a row filled to the edge joins the next with nothing), at most 500 characters, empty
+  when the screen cannot be read (claude's output cannot be redirected, it needs the terminal). `close` removes the record, ready
+  file, script and exit file; the next open of the task removes its markers and exit files older than a day.
 - `--dry-run` prints the wt.exe command for the live panes (`DRY RUN ...` and the command) and changes nothing: no lock, record,
   script, pane, event or manifest, and neither the accounts nor the memory check runs.
 - `--run <id>` tags the pane (`KAIZEN_PANE=<id>-<task>`) and writes `<item>/hub/runs/<id>.json` (`{ run, start }`) at the first event.
 - Every open, failed open and close appends `{ time, run, event, task, col, row, shellPid, claudePid }` to `<item>/hub/events.jsonl`
-  (`event` is `open`, `fail` or `close`; `run`, `col`, `row` and the PIDs are `null` when unknown). A write failure prints
+  (`event` is `open`, `fail` or `close`; `run`, `col`, `row` and the PIDs are `null` when unknown). A `fail` event of a pane that
+  wrote its exit file also has `exitCode` and `cause`. A write failure prints
   `WARN events not written: ...` and changes neither the answer nor the exit code.
 - `close` kills only the recorded claude process (never a tree, never the shell); the pane script then exits and the pane goes. `--item`
   must be the item the record belongs to (compared as folders); another item is `REFUSED <task>: item mismatch` (exit 2) and nothing is
@@ -124,7 +135,7 @@ Events and run manifests stay in the item folder.
 | --- | --- | --- |
 | 0 | done | `OPENED <task> col=<c> row=<r> shell=<pid> claude=<pid>`, `CLOSED <task>`, `NOT LIVE <task>`, `REPAIRED <task>: <file>`, `ACCOUNTS OK worker=loggedIn main=loggedIn distinct=yes` (`ACCOUNTS OK (stub)` when stubbed), the `list` lines, `DRY RUN ...` |
 | 2 | not done, state kept | `QUEUED <task>: <reason>` (`memory low`, `cap 4 reached`, `live session on <cwd>`, `task <id> already live`, `<n> records need close`), `REFUSED <task>: <why>`, `ACCOUNTS FAIL <reason>`, `PROBE FAIL <check>` |
-| 1 | error | `ERROR <task>: <reason>` (a failed open is `ERROR <task>: no ready file` or `ERROR <task>: claude did not start`, and leaves a `failed` record that counts as live until `close`), `NO RECORD <task>`, `ERROR verify-probe: <reason>`, `ERROR usage: ...` with the usage |
+| 1 | error | `ERROR <task>: <reason>` (a failed open is `ERROR <task>: no ready file` or `ERROR <task>: claude did not start`, and leaves a `failed` record that counts as live until `close`; when the pane said why (also after `startup error (ready file): ...` or `startup error (claude child): ...`), a second line `CAUSE <task>: exit <code>: <text>` follows, before any `WARN` line, with `exit unknown` for no code and no `: <text>` when it is empty), `NO RECORD <task>`, `ERROR verify-probe: <reason>`, `ERROR usage: ...` with the usage |
 
 ## Layout probe
 

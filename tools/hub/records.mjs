@@ -30,15 +30,18 @@ const keyOf = (task) => String(task).toLowerCase();
 export const recordFile = (hub, task) => path.join(hub, `${keyOf(task)}.json`);
 export const readyFile = (hub, task) => path.join(hub, `${keyOf(task)}.ready.json`);
 export const scriptFile = (hub, task) => path.join(hub, `${keyOf(task)}.pane.ps1`);
+// Written by the pane of generation `nonce` when its claude exits with an error (see paneScript).
+export const exitFile = (hub, task, nonce) => `${readyFile(hub, task)}.exit.${nonce}`;
 const lockFile = (hub) => path.join(hub, '.lock');
 
 // A close leaves one empty marker per pane generation, `<ready file>.closing.<nonce>`, so a delayed pane of that generation never
-// starts claude. A reservation keeps them all except the task's markers that are older than a day (file time, not the injected clock).
+// starts claude. A reservation keeps the markers and the exit files of the task, except those older than a day (file time, not the
+// injected clock).
 const MARKER_MAX_AGE_MS = 24 * 3600 * 1000;
 function dropOldMarkers(hub, task) {
-  const prefix = `${path.basename(readyFile(hub, task))}.closing.`;
+  const ready = path.basename(readyFile(hub, task));
   for (const name of fs.readdirSync(hub)) {
-    if (!name.startsWith(prefix)) continue;
+    if (!name.startsWith(`${ready}.closing.`) && !name.startsWith(`${ready}.exit.`)) continue;
     const file = path.join(hub, name);
     try { if (Date.now() - fs.statSync(file).mtimeMs > MARKER_MAX_AGE_MS) fs.rmSync(file, { force: true }); } catch { /* a marker that cannot be judged stays */ }
   }
@@ -212,8 +215,10 @@ export async function normalizeRecords(hub, deps) {
 
 const sleepReal = (ms) => new Promise((r) => setTimeout(r, ms));
 // The lock wait must outlast the longest hold: the accounts check (two claude runs of at most 10 s each), the 3 s wait for the
-// worker config lock, the two 15 s startup phases and the process queries.
-const BASE = { names: { shell: 'powershell.exe', claude: 'claude.exe' }, pollMs: 250, readyTimeoutMs: 15_000, claudeTimeoutMs: 15_000, lockTimeoutMs: 60_000, startsAfter: defaultStartsAfter };
+// worker config lock, the two 15 s startup phases and the 1.5 s settle window after the claude child appears: 54.5 s of fixed waits,
+// plus 5 s when the accounts check also looks up who the hub runs as. The rest is for the process queries and the memory check at
+// normal speed; it is not an absolute bound.
+const BASE = { names: { shell: 'powershell.exe', claude: 'claude.exe' }, pollMs: 250, readyTimeoutMs: 15_000, claudeTimeoutMs: 15_000, settleMs: 1_500, lockTimeoutMs: 75_000, startsAfter: defaultStartsAfter };
 
 function psRows(command, timeoutMs = 20_000) {
   const r = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command], { encoding: 'utf8', timeout: Math.min(20_000, Math.max(1, timeoutMs)) });
@@ -583,6 +588,44 @@ export async function preAcceptTrust({ cwd, configDir, deps = {} }) {
   }
 }
 
+const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]/g;
+
+// What the pane of this generation wrote when its claude exited with an error, as `{ exitCode, cause }`; null while there is no such
+// file or it does not hold that shape. The text comes off a screen, so it is flattened and capped before anything shows it.
+function readExit(hub, rec) {
+  let exit;
+  try { exit = JSON.parse(fs.readFileSync(exitFile(hub, rec.task, rec.nonce), 'utf8')); } catch { return null; }
+  const { exitCode, text } = exit ?? {};
+  if (!(exitCode === null || Number.isInteger(exitCode)) || typeof text !== 'string') return null;
+  return { exitCode, cause: text.replace(CONTROL_CHARS, ' ').slice(-500) };
+}
+
+// Waits for the claude child and then watches it for `deps.settleMs`: a claude that cannot start lives a moment, long enough to be
+// seen once. Returns `{ claude }` when it stayed, else `{ exit }`: what readExit gave, or null. The exit file ends both waits.
+async function watchClaude(hub, rec, shell, deps) {
+  let exit = null;
+  const claude = await waitFor(deps, deps.claudeTimeoutMs, async () => {
+    exit = readExit(hub, rec);
+    return exit ?? findClaude(shell, deps);
+  });
+  // Read once more when no child came: the file may have landed during the last child query.
+  if (exit || !claude) return { exit: exit ?? readExit(hub, rec) };
+  const end = deps.now() + deps.settleMs;
+  let gone = false;
+  for (;;) {
+    const last = deps.now() >= end; // the last look starts after the window, however long one query takes
+    // A file that is already there needs no process query.
+    exit = readExit(hub, rec);
+    if (exit) return { exit };
+    gone ||= !(await matches(deps, claude.pid, claude.start, deps.names.claude)) || !(await matches(deps, shell.shellPid, shell.shellStart, deps.names.shell));
+    // Read after the processes: a claude that is gone may have its file by now.
+    exit = readExit(hub, rec);
+    if (exit) return { exit };
+    if (last) return gone ? { exit: null } : { claude };
+    await deps.sleep(deps.pollMs);
+  }
+}
+
 const queued = (reason) => ({ status: 'queued', reason });
 const error = (reason) => ({ status: 'error', reason });
 
@@ -635,25 +678,28 @@ async function admit(hub, { item, task, cwd, briefFile, configDir, window, claud
     return publishFailed(`launch failed: ${e.message}`);
   }
 
-  let shell;
+  let shell = null;
+  let exit = null;
   try {
-    shell = (await waitFor(deps, deps.readyTimeoutMs, async () => (await readyState(hub, reserved, deps)).shell)) ?? null;
+    await waitFor(deps, deps.readyTimeoutMs, async () => {
+      shell = (await readyState(hub, reserved, deps)).shell ?? null;
+      // A pane that already left (Enter pressed right after the failure) shows only through its exit file.
+      if (!shell) exit = readExit(hub, reserved);
+      return shell ?? exit;
+    });
   } catch (e) {
-    return publishFailed(`startup error (ready file): ${e.message}`);
+    return publishFailed(`startup error (ready file): ${e.message}`, { ...readExit(hub, reserved) });
   }
-  if (!shell) return publishFailed('no ready file');
+  if (!shell) return exit ? publishFailed('claude did not start', exit) : publishFailed('no ready file');
 
   try {
-    const claude = await waitFor(deps, deps.claudeTimeoutMs, () => findClaude(shell, deps));
-    const stillThere = claude
-      && (await matches(deps, claude.pid, claude.start, deps.names.claude))
-      && (await matches(deps, shell.shellPid, shell.shellStart, deps.names.shell));
-    if (!stillThere) return publishFailed('claude did not start', shell);
+    const { claude, exit: cause } = await watchClaude(hub, reserved, shell, deps);
+    if (!claude) return publishFailed('claude did not start', { ...shell, ...cause });
     const record = { ...reserved, state: 'ready', ...shell, claudePid: claude.pid, claudeStart: String(claude.start) };
     writeRecord(hub, record);
     return { status: 'opened', task, col: place.col, row: place.row, record, warnings };
   } catch (e) {
-    return publishFailed(`startup error (claude child): ${e.message}`, shell);
+    return publishFailed(`startup error (claude child): ${e.message}`, { ...shell, ...readExit(hub, reserved) });
   }
 }
 
@@ -668,12 +714,16 @@ const validClaudeArgs = (exe, args) => Array.isArray(args) && args.every((a) => 
  * `launch failed: ...`, `startup error (...)`) or `error` (`accounts: ...`, `memcheck failed...`, `lock busy`, `own identity unknown`,
  * `bad task id`, `bad item`, `bad working folder`). `opened` and `failed` carry `warnings`: one `trust not pre-accepted: <reason>`
  * line when the first-run dialogs of the pane's folder could not be pre-accepted in the worker profile (see preAcceptTrust).
+ * A claude child counts as started only when it and its shell are still there `settleMs` after it was first seen and the pane wrote
+ * no exit file. When the pane wrote that file, the record of `claude did not start`, `startup error (ready file)` or
+ * `startup error (claude child)` also holds `exitCode` (null when unknown) and `cause` (the end of the pane's screen, may be empty);
+ * `claude did not start` has no shell identity when the pane left before its shell was seen, and `startup error (ready file)` never has one.
  * The whole transaction, from the checks to the published record, runs under the hub's exclusive lock. The hub folder is
  * `hubDir`, else `deps.hubDir`, else `defaultHubDir()`; the cap, the working-folder check and the task-id check cover every
  * record in it, whatever its item. A working folder that equals, contains or lies inside a live one is refused.
  * `deps`: `accounts()` -> `{ ok, reason }` (required), `memcheck(gb)` -> exit code, `spawn({ file, args })`, `processInfo(pid)` ->
  * `{ name, start }` or null, `children(pid)` -> `[{ pid, name, start }]`, and optionally `names`, `self`, `now`, `sleep`, `nonce`,
- * `startsAfter(child, parent)`, `pollMs`, `readyTimeoutMs`, `claudeTimeoutMs`, `lockTimeoutMs`, and the trust deps of
+ * `startsAfter(child, parent)`, `pollMs`, `readyTimeoutMs`, `claudeTimeoutMs`, `settleMs` (default 1.5 s), `lockTimeoutMs`, and the trust deps of
  * preAcceptTrust (`trustRoots`, `env`, `homeDir`, `configLockWaitMs`). Missing process, memcheck and spawn deps use the Windows ones.
  * `claudeExe` and `claudeArgs` are for the layout probe: a stub run by `node.exe` (`claudeArgs` are fully qualified paths placed before
  * the claude flags; any other executable with arguments is `bad claude args`). Outside the probe leave both out.

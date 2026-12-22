@@ -112,6 +112,9 @@ const FULLY_QUALIFIED = /^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)/;
  * right after announcing itself exits without starting claude, so a close that found no ready file cannot be outrun by a late
  * pane. Only the file's existence is checked. A marker of an earlier generation of the same task has another nonce in its name and
  * does not apply to a newer pane; markers are never deleted by a close.
+ * Before that wait the pane writes `<readyFile>.exit.<nonce>`, `{ exitCode, text }`: claude's exit code (null when claude never ran)
+ * and the last 5 non-empty screen rows joined with ` | ` (a row filled to the edge joins the next one with nothing), cut to the last 500 characters. The text is empty when the screen cannot
+ * be read. It is the only trace of why claude failed, because claude's output is not redirected: it needs the terminal.
  * `configDir` must be fully qualified (see FULLY_QUALIFIED).
  * `claudeArgs` (default none) is for the layout probe only: arguments placed between the executable and the fixed flags, so
  * `node.exe` can run a stub script. A non-empty list is accepted only with an executable named `node.exe`.
@@ -157,13 +160,47 @@ export function paneScript({ task, item, briefFile, configDir, readyFile, nonce,
     '}',
     // A close that began before this pane announced itself wrote the marker first: the pane must not start claude behind it.
     'if (Test-Closing) { exit 0 }',
+    // What the hub keeps as the cause of a failed claude: its exit code and the end of the screen, in `<ready>.exit.<nonce>`. The
+    // screen is read upwards from the window's end, so a long buffer costs no more than its last lines. Nothing here may stop the pane.
+    'function Write-ExitFile {',
+    '  try {',
+    '    $code = $LASTEXITCODE',
+    "    $text = ''",
+    '    try {',
+    '      $ui = $Host.UI.RawUI',
+    '      $right = $ui.BufferSize.Width - 1',
+    // The window's last row, not only the cursor: claude may have moved the cursor above what it printed.
+    '      $last = [Math]::Max($ui.CursorPosition.Y, $ui.WindowPosition.Y + $ui.WindowSize.Height - 1)',
+    '      $found = 0',
+    '      $below = $false',
+    '      for ($y = [Math]::Min($last, $ui.BufferSize.Height - 1); $y -ge 0 -and $found -lt 5; $y--) {',
+    '        $cells = $ui.GetBufferContents((New-Object System.Management.Automation.Host.Rectangle 0, $y, $right, $y))',
+    // A wide character fills two cells; the second one only repeats it.
+    "        $chars = foreach ($cell in $cells) { if ($cell.BufferCellType -ne 'Trailing') { $cell.Character } }",
+    '        $line = (-join $chars).TrimEnd()',
+    "        if ($line -ne '') {",
+    // A row filled to its last cell goes on in the row under it.
+    "          $join = if ($found -eq 0 -or ($below -and $cells[0, $right].Character -ne ' ')) { '' } else { ' | ' }",
+    '          $text = $line + $join + $text',
+    '          $found++',
+    '        }',
+    "        $below = $line -ne ''",
+    '      }',
+    '    } catch { }',
+    '    if ($text.Length -gt 500) { $text = $text.Substring($text.Length - 500) }',
+    '    $json = [ordered]@{ exitCode = $code; text = $text } | ConvertTo-Json -Compress',
+    "    $file = $readyFile + '.exit.' + $paneNonce",
+    "    [System.IO.File]::WriteAllText(($file + '.tmp'), $json, (New-Object System.Text.UTF8Encoding($false)))",
+    "    Move-Item -LiteralPath ($file + '.tmp') -Destination $file -Force -ErrorAction Stop",
+    '  } catch { }',
+    '}',
     `$claudeExe = ${quote(claudeExe)}`,
     `$paneName = ConvertTo-NativeArg ${quote(`worker ${task}`)}`,
     `$briefFile = ConvertTo-NativeArg ${quote(briefFile)}`,
     `$prompt = ConvertTo-NativeArg ${quote(`Start task ${task} of item ${path.win32.basename(path.win32.normalize(item))}.`)}`,
     ...(claudeArgs.length > 0 ? [`$claudeArgs = @(${claudeArgs.map((a) => `(ConvertTo-NativeArg ${quote(a)})`).join(', ')})`] : []),
     `& $claudeExe ${claudeArgs.length > 0 ? '@claudeArgs ' : ''}--model sonnet --effort high --dangerously-skip-permissions --remote-control --append-system-prompt-file $briefFile --name $paneName $prompt`,
-    "if ($LASTEXITCODE -ne 0 -and -not (Test-Closing)) { Read-Host 'claude exited with an error; press Enter to close this pane' }",
+    "if ($LASTEXITCODE -ne 0 -and -not (Test-Closing)) { Write-ExitFile; Read-Host 'claude exited with an error; press Enter to close this pane' }",
     'exit 0',
     '',
   ].join('\r\n');

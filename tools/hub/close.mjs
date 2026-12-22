@@ -5,7 +5,7 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
-  withLock, readRecords, classify, recoverRecords, normalizeRecords, defaultHubDir, recordFile, readyFile, scriptFile, matches, findClaude, canonPath,
+  withLock, readRecords, classify, recoverRecords, normalizeRecords, defaultHubDir, recordFile, readyFile, scriptFile, exitFile, matches, findClaude, canonPath,
 } from './records.mjs';
 
 const TASK_ID = /^[A-Za-z0-9_-]+$/;
@@ -20,6 +20,8 @@ const queryFail = (task, e) => refused(task, e.find ? `cannot find the claude pr
 
 const KILL_TIMEOUT_MS = 20_000;
 const CONTROL_CHARS = /[\u0000-\u001f\u007f]/g;
+// A nonce that may be part of a file name: anything else could name a file outside the hub.
+const FILE_NONCE = /^[A-Za-z0-9_-]+$/;
 
 // Exit codes of the kill script: 3 the process is not the recorded one, 4 it is already gone, 5 access denied, 6 anything else
 // (its first error line goes to stderr). Reading `$p.Handle` opens the operating system handle for that process object: from then on
@@ -89,15 +91,16 @@ export async function killVerified({ pid, name, start }, opts) {
 // script only checks that its own file exists, so nothing is read and nothing can fail half way. Markers are never deleted here;
 // the next reservation of the task removes the ones older than a day.
 const markGeneration = (hub, task, nonce) => {
-  if (typeof nonce !== 'string' || !/^[A-Za-z0-9_-]+$/.test(nonce)) throw new Error('the record nonce cannot name a marker file');
+  if (typeof nonce !== 'string' || !FILE_NONCE.test(nonce)) throw new Error('the record nonce cannot name a marker file');
   fs.closeSync(fs.openSync(`${readyFile(hub, task)}.closing.${nonce}`, 'a'));
 };
 
 // Removes everything a pane leaves behind, the record last (a failed cleanup then leaves a record to retry), then renumbers the
 // panes that stay (the next opening goes by the new places). The generation marker stays: a pane that may still start needs it.
-async function finish(hub, task, deps) {
+async function finish(hub, task, nonce, deps) {
   const ready = readyFile(hub, task);
-  for (const f of [ready, `${ready}.tmp`, scriptFile(hub, task), recordFile(hub, task)]) fs.rmSync(f, { force: true });
+  const exits = FILE_NONCE.test(nonce) ? [exitFile(hub, task, nonce), `${exitFile(hub, task, nonce)}.tmp`] : [];
+  for (const f of [ready, `${ready}.tmp`, ...exits, scriptFile(hub, task), recordFile(hub, task)]) fs.rmSync(f, { force: true });
   try {
     await normalizeRecords(hub, deps);
     return '';
@@ -135,7 +138,7 @@ async function closeLocked(hub, task, deps, item, seen) {
     rec = entry.record;
     if (seen) seen.record = rec;
     if (rec.state === 'failed' && rec.shellPid === undefined) {
-      return result('closed', `CLOSED ${task}${await finish(hub, task, deps)}`);
+      return result('closed', `CLOSED ${task}${await finish(hub, task, rec.nonce, deps)}`);
     }
   }
 
@@ -160,7 +163,7 @@ async function closeLocked(hub, task, deps, item, seen) {
     try {
       if (await matches(deps, shell.shellPid, shell.shellStart, deps.names.shell)) return refused(task, 'pane open, close it by hand');
       const kid = await searching(deps);
-      if (!kid) return result('closed', `CLOSED ${task}${await finish(hub, task, deps)}`);
+      if (!kid) return result('closed', `CLOSED ${task}${await finish(hub, task, rec.nonce, deps)}`);
       claude = { pid: kid.pid, start: String(kid.start) };
     } catch (e) {
       return queryFail(task, e);
@@ -200,7 +203,7 @@ async function closeLocked(hub, task, deps, item, seen) {
 
   let snapshot;
   try { snapshot = await observe(deps); } catch (e) { return queryFail(task, e); }
-  if (!snapshot.shellUp && !snapshot.claudeUp) return result('not-live', `NOT LIVE ${task}${await finish(hub, task, deps)}`);
+  if (!snapshot.shellUp && !snapshot.claudeUp) return result('not-live', `NOT LIVE ${task}${await finish(hub, task, rec.nonce, deps)}`);
 
   // The marker comes first: the pane script skips its "press Enter" pause when it exists, so the shell ends once claude is killed.
   markGeneration(hub, task, rec.nonce);
@@ -229,7 +232,7 @@ async function closeLocked(hub, task, deps, item, seen) {
       if (refusal === EXPIRED) break;
       if (refusal) return refusal;
     } else if (!now.shellUp && !now.claudeUp) {
-      return result('closed', `CLOSED ${task}${await finish(hub, task, deps)}`);
+      return result('closed', `CLOSED ${task}${await finish(hub, task, rec.nonce, deps)}`);
     }
     if (deps.now() >= end) break;
     await deps.sleep(deps.pollMs);

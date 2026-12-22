@@ -23,8 +23,9 @@ const FAIL = {
 };
 const ENV_NAME = /^claude_config_dir$/i; // Windows environment names ignore case
 const OK_LINE = 'ACCOUNTS OK worker=loggedIn main=loggedIn distinct=yes';
-// The fixed waits of an open make 58 s: the 5 s hub lookup, two runs at 10 s, the 3 s worker config lock wait and two 15 s startup
-// phases, under the 60 s lock wait of records.mjs. The process queries and the memory check of records.mjs come on top of them.
+// The fixed waits of an open make 59.5 s: the 5 s hub lookup, two runs at 10 s, the 3 s worker config lock wait, two 15 s startup
+// phases and the 1.5 s settle window, under the 75 s lock wait of records.mjs. The process queries and the memory check of
+// records.mjs come on top of them.
 const RUN_TIMEOUT_MS = 10_000;
 const FIXED_REASON = /^(?:hub account unknown(?: \((?:lookup failed|process ancestry|session variables|not Windows)\))?|worker logged out|main logged out|identity missing|same identity|same config dir|wrong config dir|bad output(?: \((?:worker|main): (?:not found|timed out|failed|not JSON|field missing)\))?)$/;
 

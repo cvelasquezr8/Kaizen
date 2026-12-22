@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
-  openTransaction, normalizeRecords, readRecords, recordFile, readyFile, classify, isValidRecord, defaultHubDir, memcheckArgs, claimPath, trustKeys, preAcceptTrust,
+  openTransaction, normalizeRecords, readRecords, recordFile, readyFile, classify, isValidRecord, defaultHubDir, memcheckArgs, claimPath, trustKeys, preAcceptTrust, withDefaults,
 } from './records.mjs';
 import { placement } from './launch.mjs';
 
@@ -659,7 +659,7 @@ test('28 an error inside a startup phase publishes a failed record with the stag
   assert.equal(fs.existsSync(hubFile(late.hub, '.lock')), false);
 });
 
-test('29 the defaults hold: 15 s per startup phase, a 60 s lock wait, memcheck asked for --need 7', async () => {
+test('29 the defaults hold: 15 s per startup phase, a 75 s lock wait, memcheck asked for --need 7', async () => {
   const drop = ['pollMs', 'readyTimeoutMs', 'claudeTimeoutMs', 'lockTimeoutMs'];
   const none = world(newHub(), { dropDeps: drop });
   const t0 = none.t;
@@ -674,7 +674,7 @@ test('29 the defaults hold: 15 s per startup phase, a 60 s lock wait, memcheck a
   fs.writeFileSync(hubFile(held.hub, '.lock'), JSON.stringify({ pid: 101, start: st(101) }));
   const t2 = held.t;
   assert.equal((await open(held, 'N', `${D}/w/n`)).reason, 'lock busy');
-  assert.ok(held.t - t2 >= 60_000 && held.t - t2 < 61_000, `lock wait ${held.t - t2} ms`);
+  assert.ok(held.t - t2 >= 75_000 && held.t - t2 < 76_000, `lock wait ${held.t - t2} ms`);
   const args = memcheckArgs(7);
   assert.deepEqual(args.slice(1), ['--need', '7']);
   assert.match(args[0], /memcheck[\\/]memcheck\.mjs$/);
@@ -1360,4 +1360,219 @@ test('59 the read-back wants every flag, as true, on every key', async () => {
   for (const entry of [{ ...all, hasClaudeMdExternalIncludesWarningShown: false }, { hasTrustDialogAccepted: true }, { ...all, hasClaudeMdExternalIncludesApproved: 'yes' }]) {
     assert.equal(await run(entry), 'worker config changed during the write', JSON.stringify(entry));
   }
+});
+
+// The file a pane leaves when its claude exits with an error. `content` is written as it is when it is a string.
+const exitPath = (hub, task, nonce) => `${readyFile(hub, task)}.exit.${nonce ?? get(hub, task).nonce}`;
+const leaveExit = (hub, task, content = { exitCode: 1, text: 'Error: no brief' }, nonce = undefined) =>
+  fs.writeFileSync(exitPath(hub, task, nonce), typeof content === 'string' ? content : JSON.stringify(content));
+// The fields a failed open published before there was a cause.
+const FAILED_KEYS = ['col', 'cwd', 'item', 'launcherPid', 'launcherStart', 'nonce', 'opened', 'reason', 'row', 'shellPid', 'shellStart', 'state', 'task'];
+// A live pane that, `ms` after the open began, does each step of `steps` once. `ctx.pane` holds its task, shell and claude.
+function dyingPane(steps, deps) {
+  return world(newHub(), {
+    deps,
+    onSpawn: (call, ctx) => {
+      livePane(call, ctx);
+      ctx.pane = { task: taskOf(call), shell: ctx.paneSeq - 1, claude: ctx.paneSeq };
+      ctx.todo = [...steps];
+    },
+    tick: (t, ctx) => {
+      while (ctx.todo?.length > 0 && t - 1_000_000 >= ctx.todo[0][0]) ctx.todo.shift()[1](ctx);
+    },
+  });
+}
+const claudeDies = (ctx) => ctx.procs.delete(ctx.pane.claude);
+const paneSays = (content) => (ctx) => leaveExit(ctx.hub, ctx.pane.task, content);
+
+test('60 an exit file ends the wait for the claude child at once and its cause is published with the failure', async () => {
+  const ctx = world(newHub(), { onSpawn: (call, c) => { c.alive(300); announce(c, taskOf(call), 300); leaveExit(c.hub, taskOf(call), { exitCode: null, text: 'not recognized' }); } });
+  const before = ctx.t;
+  const r = await open(ctx, 'N', `${D}/w/n`);
+  assert.deepEqual(reasonOf(r), ['failed', 'claude did not start']);
+  assert.ok(ctx.t - before < 1_000, `waited ${ctx.t - before} ms`);
+  const rec = get(ctx.hub, 'N');
+  assert.deepEqual([rec.state, rec.shellPid, rec.shellStart, rec.exitCode, rec.cause], ['failed', 300, st(300), null, 'not recognized']);
+  assert.deepEqual([r.record.exitCode, r.record.cause], [null, 'not recognized']);
+  assert.equal(isValidRecord(rec), true);
+});
+
+test('61 a claude seen alive that then fails inside the settle window is failed, not opened', async () => {
+  const ctx = dyingPane([[500, claudeDies], [500, paneSays({ exitCode: 1, text: 'Error: no brief' })]]);
+  const r = await open(ctx, 'N', `${D}/w/n`);
+  assert.deepEqual(reasonOf(r), ['failed', 'claude did not start']);
+  const rec = get(ctx.hub, 'N');
+  assert.deepEqual([rec.state, rec.exitCode, rec.cause, rec.shellPid], ['failed', 1, 'Error: no brief', ctx.pane.shell]);
+});
+
+test('62 a claude that is gone before its pane wrote the exit file still gets the cause when the file comes inside the window', async () => {
+  const ctx = dyingPane([[250, claudeDies], [1_250, paneSays({ exitCode: 3, text: 'late' })]]);
+  const r = await open(ctx, 'N', `${D}/w/n`);
+  assert.deepEqual(reasonOf(r), ['failed', 'claude did not start']);
+  assert.deepEqual([r.record.exitCode, r.record.cause], [3, 'late']);
+});
+
+test('63 a claude or a shell gone inside the window without an exit file is failed with no cause', async () => {
+  for (const gone of [claudeDies, (ctx) => ctx.procs.delete(ctx.pane.shell)]) {
+    const ctx = dyingPane([[500, gone]]);
+    const before = ctx.t;
+    const r = await open(ctx, 'N', `${D}/w/n`);
+    assert.deepEqual(reasonOf(r), ['failed', 'claude did not start']);
+    assert.ok(ctx.t - before >= 1_500, `the whole window was waited for the file, got ${ctx.t - before} ms`);
+    assert.deepEqual(Object.keys(get(ctx.hub, 'N')).sort(), FAILED_KEYS);
+  }
+});
+
+test('64 a healthy claude is opened after it was watched for the settle window, 1.5 s unless injected', async () => {
+  for (const [deps, window] of [[{}, 1_500], [{ settleMs: 4_000 }, 4_000]]) {
+    const ctx = dyingPane([], deps);
+    const before = ctx.t;
+    const r = await open(ctx, 'N', `${D}/w/n`);
+    assert.equal(r.status, 'opened', JSON.stringify(r));
+    assert.equal(get(ctx.hub, 'N').state, 'ready');
+    assert.ok(ctx.t - before >= window && ctx.t - before < window + 500, `waited ${ctx.t - before} ms`);
+  }
+});
+
+test('65 the look at the end of the window counts, however long one process query takes', async () => {
+  const ctx = dyingPane([]);
+  const look = ctx.deps.processInfo;
+  let slow = false;
+  // Every query of the pane takes longer than the whole window, and claude is gone after the first look at it.
+  ctx.deps.processInfo = async (pid) => {
+    const info = await look(pid);
+    if (ctx.pane && pid === ctx.pane.claude) { ctx.t += 2_000; if (!slow) { slow = true; claudeDies(ctx); } }
+    return info;
+  };
+  const r = await open(ctx, 'N', `${D}/w/n`);
+  assert.deepEqual(reasonOf(r), ['failed', 'claude did not start']);
+});
+
+test('66 an exit file of another generation, or one that is not the expected JSON, is ignored', async () => {
+  const bad = ['{not json', 'null', '[]', '"x"', '{"exitCode":1}', '{"text":"x"}', '{"exitCode":"1","text":"x"}', '{"exitCode":1.5,"text":"x"}', '{"exitCode":1,"text":5}'];
+  for (const content of bad) {
+    const healthy = dyingPane([[250, paneSays(content)]]);
+    assert.equal((await open(healthy, 'N', `${D}/w/n`)).status, 'opened', content);
+    const dead = dyingPane([[250, claudeDies], [250, paneSays(content)]]);
+    const r = await open(dead, 'N', `${D}/w/n`);
+    assert.deepEqual(reasonOf(r), ['failed', 'claude did not start'], content);
+    assert.deepEqual(Object.keys(r.record).sort(), FAILED_KEYS, content);
+  }
+  const other = dyingPane([[250, (ctx) => leaveExit(ctx.hub, ctx.pane.task, undefined, 'an-earlier-nonce')]]);
+  assert.equal((await open(other, 'N', `${D}/w/n`)).status, 'opened');
+});
+
+test('67 control characters in the cause become spaces and it is cut to its last 500 characters', async () => {
+  const ctx = dyingPane([[250, paneSays({ exitCode: -1, text: 'a\r\nb\tc\u0007d\u001be\u007ff' })]]);
+  const r = await open(ctx, 'N', `${D}/w/n`);
+  assert.deepEqual([r.record.exitCode, r.record.cause], [-1, 'a  b c d e f']);
+  const long = dyingPane([[250, paneSays({ exitCode: 1, text: `${'x'.repeat(200)}${'y'.repeat(500)}` })]]);
+  assert.equal((await open(long, 'N', `${D}/w/n`)).record.cause, 'y'.repeat(500));
+});
+
+test('68 a reservation drops the exit files of its task older than a day, and no exit file is ever a record', async () => {
+  const ctx = world(newHub(), { onSpawn: livePane });
+  const file = (task, tail) => `${readyFile(ctx.hub, task)}.exit.${tail}`;
+  const old = [file('N', 'old'), file('N', 'old.tmp')];
+  const kept = [file('N', 'fresh'), file('M', 'old')];
+  for (const f of [...old, ...kept]) fs.writeFileSync(f, '{"exitCode":1,"text":"x"}');
+  assert.deepEqual(readRecords(ctx.hub), [], 'exit files are not records');
+  const twoDaysAgo = new Date(Date.now() - 48 * 3600 * 1000);
+  for (const f of [...old, file('M', 'old')]) fs.utimesSync(f, twoDaysAgo, twoDaysAgo);
+  assert.equal((await open(ctx, 'N', `${D}/w/n`)).status, 'opened');
+  assert.deepEqual(old.filter((f) => fs.existsSync(f)), []);
+  assert.deepEqual(kept.filter((f) => fs.existsSync(f)), kept);
+  assert.deepEqual(readRecords(ctx.hub).map((e) => e.task), ['n']);
+});
+
+test('69 the default lock wait outlasts a slow open: three live panes, the longest waits and slow process queries', async () => {
+  const hub = newHub();
+  const base = fs.mkdtempSync(path.join(root, 'slow-'));
+  const cfg = path.join(base, 'cfg');
+  // claude's own lock on the worker config is held, so the pre-accept waits its whole 3 s.
+  fs.mkdirSync(path.join(cfg, '.claude.json.lock'), { recursive: true });
+  let start;
+  let claudeAt;
+  const ctx = world(hub, {
+    accounts: () => { start = ctx.t; ctx.t += 20_000; return { ok: true }; },
+    onSpawn: (call, c) => { c.spawnedAt = c.t; },
+    tick: (t, c) => { if (c.spawnedAt !== undefined && !c.up && t - c.spawnedAt >= 14_900) { c.up = true; c.alive(300); announce(c, 'N', 300); } },
+  });
+  const { processInfo, children } = ctx.deps;
+  ctx.deps.processInfo = async (pid) => {
+    ctx.t += 600;
+    if (pid === 300) claudeAt ??= ctx.t + 14_900;
+    return processInfo(pid);
+  };
+  ctx.deps.children = async (pid) => {
+    ctx.t += 600;
+    if (pid !== 300 || !(ctx.t >= claudeAt)) return children(pid);
+    ctx.aliveClaude(301);
+    return [{ pid: 301, name: 'claude.exe', start: st(301) }];
+  };
+  seedReady(ctx, 3);
+  Object.assign(ctx.deps, { trustRoots: [base], homeDir: base, env: {} });
+  const r = await openTransaction({ item: ITEM, task: 'N', cwd: path.join(base, 'work'), briefFile: D + '/b.md', configDir: cfg, deps: ctx.deps });
+  const held = ctx.t - start;
+  assert.equal(r.status, 'opened', JSON.stringify(r));
+  assert.deepEqual(r.warnings, ['trust not pre-accepted: worker config is locked']);
+  assert.ok(held > 60_000, `the scenario is slower than a minute, held ${held} ms`);
+  assert.ok(held < withDefaults({}).lockTimeoutMs, `held ${held} ms`);
+});
+
+test('70 a pane that already left when the ready file is looked for is a failed claude with its cause, at once', async () => {
+  const ctx = world(newHub(), { onSpawn: (call, c) => { announce(c, taskOf(call), 300); leaveExit(c.hub, taskOf(call)); } });
+  const before = ctx.t;
+  const r = await open(ctx, 'N', `${D}/w/n`);
+  assert.deepEqual(reasonOf(r), ['failed', 'claude did not start']);
+  assert.ok(ctx.t - before < 1_000, `waited ${ctx.t - before} ms`);
+  const rec = get(ctx.hub, 'N');
+  assert.deepEqual([rec.exitCode, rec.cause], [1, 'Error: no brief']);
+  assert.equal(rec.shellPid, undefined, 'a shell that was never seen alive is not recorded');
+});
+
+test('71 an exit file that lands during the last look for the claude child is still read', async () => {
+  for (const leaves of [true, false]) {
+    const ctx = world(newHub(), { deps: { claudeTimeoutMs: 0 }, onSpawn: (call, c) => { c.alive(300); announce(c, taskOf(call), 300); } });
+    ctx.deps.children = async () => { if (leaves) leaveExit(ctx.hub, 'N'); return []; };
+    const r = await open(ctx, 'N', `${D}/w/n`);
+    assert.deepEqual(reasonOf(r), ['failed', 'claude did not start']);
+    if (leaves) assert.deepEqual([r.record.exitCode, r.record.cause, r.record.shellPid], [1, 'Error: no brief', 300]);
+    else assert.deepEqual(Object.keys(r.record).sort(), FAILED_KEYS);
+  }
+});
+
+test('72 a startup error while looking for the claude child carries the cause the pane left, and no field without one', async () => {
+  for (const leaves of [true, false]) {
+    const ctx = world(newHub(), { onSpawn: (call, c) => { c.alive(300); announce(c, taskOf(call), 300); } });
+    ctx.deps.children = async () => { if (leaves) leaveExit(ctx.hub, 'N'); throw new Error('boom'); };
+    const r = await open(ctx, 'N', `${D}/w/n`);
+    assert.deepEqual(reasonOf(r), ['failed', 'startup error (claude child): boom']);
+    if (leaves) assert.deepEqual([r.record.exitCode, r.record.cause, r.record.shellPid], [1, 'Error: no brief', 300]);
+    else assert.deepEqual(Object.keys(r.record).sort(), FAILED_KEYS);
+  }
+});
+
+test('73 an exit file that is there before the processes are looked at decides without them', async () => {
+  const ctx = dyingPane([]);
+  const { children, processInfo } = ctx.deps;
+  ctx.deps.children = async (pid) => { leaveExit(ctx.hub, 'N'); return children(pid); };
+  ctx.deps.processInfo = async (pid) => { if (pid === ctx.pane?.claude) throw new Error('boom'); return processInfo(pid); };
+  const r = await open(ctx, 'N', `${D}/w/n`);
+  assert.deepEqual(reasonOf(r), ['failed', 'claude did not start']);
+  assert.equal(r.record.cause, 'Error: no brief');
+});
+
+test('74 the C1 control characters of the cause become spaces too, and nothing above them does', async () => {
+  const ctx = dyingPane([[250, paneSays({ exitCode: 1, text: 'a\u0080b\u0085c\u009bd\u009fe\u00a0f\u00f1' })]]);
+  assert.equal((await open(ctx, 'N', `${D}/w/n`)).record.cause, 'a b c d e\u00a0f\u00f1');
+});
+
+test('75 a startup error while checking the announced shell carries the cause the pane left', async () => {
+  const ctx = world(newHub(), { onSpawn: (call, c) => { c.alive(300); announce(c, taskOf(call), 300); } });
+  const { processInfo } = ctx.deps;
+  ctx.deps.processInfo = async (pid) => { if (pid === 300) { leaveExit(ctx.hub, 'N'); throw new Error('boom'); } return processInfo(pid); };
+  const r = await open(ctx, 'N', `${D}/w/n`);
+  assert.deepEqual(reasonOf(r), ['failed', 'startup error (ready file): boom']);
+  assert.deepEqual([r.record.exitCode, r.record.cause], [1, 'Error: no brief']);
 });

@@ -37,9 +37,10 @@ const childEnv = (parent, extra) => ({
 
 // The script is saved exactly as paneScript returns it. `prelude` is PowerShell run before the script in the same session
 // (to replace a command); `env` adds variables for the stub; `timeout` makes a pane that waits for input fail the test;
-// `parentEnv` stands in for the environment the test process inherited. The folder name holds a quote on purpose: every path
-// the helper and the script handle must survive it.
-function runPane(params, { env = {}, input, prelude, timeout = 90_000, parentEnv = process.env } = {}) {
+// `parentEnv` stands in for the environment the test process inherited. `ownConsole` gives the pane a hidden console of its own,
+// so its screen holds only what this run wrote. The folder name holds a quote on purpose: every path the helper and the script
+// handle must survive it.
+function runPane(params, { env = {}, input, prelude, timeout = 90_000, parentEnv = process.env, ownConsole = false } = {}) {
   const dir = fs.mkdtempSync(path.join(root, "run-o'neil-"));
   const out = path.join(dir, 'argv.txt');
   const readyFile = params.readyFile ?? path.join(dir, 'ready.json');
@@ -52,7 +53,7 @@ function runPane(params, { env = {}, input, prelude, timeout = 90_000, parentEnv
     fs.writeFileSync(entry, `${prelude}\r\n. '${scriptFile.replace(/'/g, "''")}'\r\n`);
   }
   const res = spawnSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', entry], {
-    env: childEnv(parentEnv, { ECHO_ARGS_OUT: out, ECHO_READY: readyFile, ...env }), input, encoding: 'utf8', timeout,
+    env: childEnv(parentEnv, { ECHO_ARGS_OUT: out, ECHO_READY: readyFile, ...env }), input, encoding: 'utf8', timeout, windowsHide: ownConsole,
   });
   const read = (f) => (fs.existsSync(f) && fs.statSync(f).isFile() ? fs.readFileSync(f, 'utf8') : null);
   const envText = read(`${out}.env`);
@@ -240,7 +241,7 @@ test('9 a failed claude start keeps the pane open; a pane that cannot announce i
 
   const script = paneScript({ task: 'T', item: ITEM, briefFile: DRIVE + '\\b.md', configDir: DRIVE + '\\c', readyFile: DRIVE + '\\r.json', nonce: 'n' });
   assert.deepEqual(lines(script).slice(-2), [
-    "if ($LASTEXITCODE -ne 0 -and -not (Test-Closing)) { Read-Host 'claude exited with an error; press Enter to close this pane' }",
+    "if ($LASTEXITCODE -ne 0 -and -not (Test-Closing)) { Write-ExitFile; Read-Host 'claude exited with an error; press Enter to close this pane' }",
     'exit 0',
   ]);
   // A claude that cannot start: the pane reads a line from the owner (Read-Host echoes it to the output) and then exits 0.
@@ -391,4 +392,83 @@ test('16 the visible prompt holds neither the brief path nor the word brief', { 
   assert.equal(prompt, 'Start task T33 of item 005 - New Flood Carrier.');
   assert.ok(!prompt.includes(briefFile));
   assert.doesNotMatch(prompt, /brief/i);
+});
+
+const exitFileOf = (readyFile, nonce = 'n-1') => `${readyFile}.exit.${nonce}`;
+const readExit = (run) => (fs.existsSync(exitFileOf(run.readyFile)) ? JSON.parse(fs.readFileSync(exitFileOf(run.readyFile), 'utf8')) : null);
+// A claude that writes to the console, as the real one does with its errors, and exits with `code`.
+function screenStub(printed, code, after = []) {
+  const file = path.join(fs.mkdtempSync(path.join(root, 'screen-')), 'claude.cmd');
+  fs.writeFileSync(file, ['@echo off', ...printed.map((l) => (l === '' ? '>CON echo.' : `>CON echo ${l}`)), ...after, `exit /b ${code}`, ''].join('\r\n'));
+  return file;
+}
+
+test('17 a failed claude leaves its exit code and the last five screen lines in the exit file before the pane waits', { skip: !onWindows }, () => {
+  const readyFile = path.join(fs.mkdtempSync(path.join(root, "exit-o'neil-")), 'ready.json');
+  const printed = ['one', 'two', '', 'three', 'four   ', '', '  five "q" \\ x', 'six', 'Error: no such file', ''];
+  // Stands in for the owner's Enter and reports whether the file was already there when the pane started to wait.
+  const prelude = `function Read-Host { param($Prompt) Write-Output ('waiting with file ' + (Test-Path -LiteralPath '${exitFileOf(readyFile).replace(/'/g, "''")}')) }`;
+  const run = runPane({ readyFile, claudeExe: screenStub(printed, 3) }, { ownConsole: true, prelude });
+  assert.equal(run.res.status, 0, run.res.stderr);
+  assert.match(run.res.stdout, /waiting with file True/);
+  assert.deepEqual(readExit(run), { exitCode: 3, text: 'three | four |   five "q" \\ x | six | Error: no such file' });
+  assert.ok(!fs.readFileSync(exitFileOf(readyFile)).subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf])), 'no byte order mark');
+  assert.ok(!fs.existsSync(`${exitFileOf(readyFile)}.tmp`), 'the temporary file was renamed away');
+});
+
+test('18 the screen text is cut to its last 500 characters', { skip: !onWindows }, () => {
+  const printed = ['a', 'b', 'c', 'd', 'e'].map((c) => c.repeat(110));
+  const run = runPane({ claudeExe: screenStub(printed, 1) }, { ownConsole: true, input: 'enter\r\n' });
+  assert.equal(run.res.status, 0, run.res.stderr);
+  assert.equal(readExit(run).text, printed.join(' | ').slice(-500));
+});
+
+test('19 a claude that never ran leaves a null exit code; with no console the text is empty', { skip: !onWindows }, () => {
+  const claudeExe = path.join(root, 'no-such-claude.exe');
+  const inConsole = runPane({ claudeExe }, { input: 'enter\r\n', ownConsole: true });
+  assert.equal(inConsole.res.status, 0, inConsole.res.stderr);
+  assert.equal(readExit(inConsole).exitCode, null);
+  const prelude = "$k = Add-Type -Name Console -Namespace Kaizen -PassThru -MemberDefinition '[DllImport(\"kernel32.dll\")] public static extern bool FreeConsole();'\r\n[void]$k::FreeConsole()";
+  const none = runPane({ claudeExe }, { input: 'enter\r\n', ownConsole: true, prelude });
+  assert.equal(none.res.status, 0, none.res.stderr);
+  assert.deepEqual(readExit(none), { exitCode: null, text: '' });
+});
+
+test('20 no exit file when claude exits 0, when it is closed on purpose or when it never gets to start', { skip: !onWindows }, () => {
+  const exitFiles = (readyFile) => fs.readdirSync(path.dirname(readyFile)).filter((n) => n.includes('.exit.'));
+  const fine = runPane({});
+  assert.equal(fine.res.status, 0, fine.res.stderr);
+  assert.deepEqual(exitFiles(fine.readyFile), []);
+  const dir = fs.mkdtempSync(path.join(root, 'no-exit-file-'));
+  const readyFile = path.join(dir, 'ready.json');
+  const closing = runPane({ readyFile }, { input: 'must-not-be-read\r\n', env: { ECHO_ARGS_EXIT: '1', ECHO_ARGS_TOUCH: `${readyFile}.closing.n-1` } });
+  assert.ok(closing.argv, 'claude ran');
+  assert.deepEqual(exitFiles(readyFile), []);
+  const gated = runPane({ readyFile }, { input: 'must-not-be-read\r\n' });
+  assert.equal(gated.argv, null, 'the marker of the run before keeps claude from starting');
+  assert.deepEqual(exitFiles(readyFile), []);
+});
+
+test('21 an exit file that cannot be written does not stop the pane from waiting for the owner', { skip: !onWindows }, () => {
+  const readyFile = path.join(fs.mkdtempSync(path.join(root, 'blocked-exit-')), 'ready.json');
+  fs.mkdirSync(`${exitFileOf(readyFile)}.tmp`);
+  const run = runPane({ readyFile }, { input: 'owner-pressed-enter\r\n', env: { ECHO_ARGS_EXIT: '1' } });
+  assert.equal(run.res.status, 0, run.res.stderr);
+  assert.match(run.res.stdout, /owner-pressed-enter/);
+  assert.ok(!fs.existsSync(exitFileOf(readyFile)));
+});
+
+
+test('22 text below a cursor that claude moved up still counts', { skip: !onWindows }, () => {
+  const up = 'powershell -NoProfile -Command "$Host.UI.RawUI.CursorPosition = New-Object System.Management.Automation.Host.Coordinates 0, 0"';
+  const run = runPane({ claudeExe: screenStub(['first', 'Error: no such file'], 1, [up]) }, { ownConsole: true, input: 'enter\r\n' });
+  assert.equal(run.res.status, 0, run.res.stderr);
+  assert.equal(readExit(run).text, 'first | Error: no such file');
+});
+
+test('23 a line that wrapped at the edge of the screen is kept whole', { skip: !onWindows }, () => {
+  const long = 'abcdefghij'.repeat(20);
+  const run = runPane({ claudeExe: screenStub([long, 'short'], 1) }, { ownConsole: true, input: 'enter\r\n' });
+  assert.equal(run.res.status, 0, run.res.stderr);
+  assert.equal(readExit(run).text, `${long} | short`);
 });

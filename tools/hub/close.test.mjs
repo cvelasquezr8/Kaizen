@@ -911,3 +911,43 @@ test('item check: a close for another item is REFUSED before anything is killed;
   put(ctx2.hub, 'T2', readyRec('T2', cwdOf('b'), 'L', 0, 100, 200));
   assert.equal((await close({ task: 'T2', hubDir: ctx2.hub, deps: ctx2.deps })).message, 'CLOSED T2');
 });
+
+test('exit files: a close removes the one of the record it closes, on every path that removes the record, and no other', async () => {
+  const exitOf = (hub, task, nonce = `nonce-${task}`) => `${readyFile(hub, task)}.exit.${nonce}`;
+  const cases = [
+    ['closed', readyRec('T1', cwdOf('a'), 'L', 0, 100, 200), (c) => { c.alive(100); c.aliveClaude(200); }],
+    ['not-live', readyRec('T1', cwdOf('a'), 'L', 0, 100, 200), () => {}],
+    ['closed', failedRec('T1', cwdOf('a'), 'L', 0, 'claude did not start', { shellPid: 100, shellStart: st(100) }), () => {}],
+    ['closed', failedRec('T1', cwdOf('a'), 'L', 0, 'no ready file'), () => {}],
+  ];
+  for (const [status, record, seed] of cases) {
+    const hub = newHub();
+    const ctx = world(hub, { onKill: (pid, c) => { if (pid === 200) c.procs.delete(100); } });
+    seed(ctx);
+    put(hub, 'T1', record);
+    const own = [exitOf(hub, 'T1'), `${exitOf(hub, 'T1')}.tmp`];
+    const others = [exitOf(hub, 'T1', 'earlier'), exitOf(hub, 'T2')];
+    for (const f of [...own, ...others]) fs.writeFileSync(f, '{"exitCode":1,"text":"x"}');
+    assert.equal((await run(ctx, 'T1')).status, status);
+    assert.deepEqual(own.filter((f) => fs.existsSync(f)), [], `${status} ${record.state}`);
+    assert.deepEqual(others.filter((f) => fs.existsSync(f)), others);
+  }
+});
+
+test('exit files: a record whose nonce could name another path still closes, and nothing outside the hub is removed', async () => {
+  for (const [status, record] of [
+    ['not-live', readyRec('T1', cwdOf('a'), 'L', 0, 100, 200)],
+    ['closed', failedRec('T1', cwdOf('a'), 'L', 0, 'claude did not start', { shellPid: 100, shellStart: st(100) })],
+  ]) {
+    const hub = newHub();
+    const ctx = world(hub);
+    const victim = path.join(root, `outside-${counter}.txt`);
+    fs.writeFileSync(victim, 'keep me');
+    // `<ready>.exit.<nonce>` with this nonce resolves to the victim, one folder above the hub.
+    put(hub, 'T1', { ...record, nonce: `\\..\\..\\${path.basename(victim)}` });
+    const r = await run(ctx, 'T1');
+    assert.equal(r.status, status, r.message);
+    assert.ok(!has(hub, 'T1'), 'the record is gone');
+    assert.equal(fs.existsSync(victim), true, status);
+  }
+});

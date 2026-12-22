@@ -110,8 +110,12 @@ const display = (arg) => (/[\s"]/.test(arg) ? `"${arg.replace(/"/g, '\\"')}"` : 
 // Everything an event needs from a record (a record that is gone leaves the fields out).
 const eventFields = (rec) => ({ col: rec?.col ?? null, row: rec?.row ?? null, shellPid: rec?.shellPid ?? null, claudePid: rec?.claudePid ?? null });
 
+// Why a pane failed, when its record holds it. Only the fail event carries it: a later close of that record is an ordinary event.
+const causeFields = (event, rec) => (event === 'fail' && rec?.cause !== undefined ? { exitCode: rec.exitCode, cause: rec.cause } : {});
+
 /**
- * Appends `{ time, run, event, task, col, row, shellPid, claudePid }` to `<item>/hub/events.jsonl`; with a run id the manifest
+ * Appends `{ time, run, event, task, col, row, shellPid, claudePid }` (plus `exitCode` and `cause` on a fail event whose record
+ * has them) to `<item>/hub/events.jsonl`; with a run id the manifest
  * `<item>/hub/runs/<run>.json` (`{ run, start }`) is created on the first event and kept after that. Returns a warning line when
  * the files cannot be written (the pane itself is already open or closed by then), else null.
  */
@@ -124,7 +128,7 @@ function recordEvent(item, run, event, task, rec, now) {
       fs.mkdirSync(path.join(dir, 'runs'), { recursive: true });
       try { fs.writeFileSync(path.join(dir, 'runs', `${run}.json`), JSON.stringify({ run, start: time }), { flag: 'wx' }); } catch (e) { if (e.code !== 'EEXIST') throw e; }
     }
-    fs.appendFileSync(path.join(dir, 'events.jsonl'), `${JSON.stringify({ time, run: run ?? null, event, task, ...eventFields(rec) })}\n`);
+    fs.appendFileSync(path.join(dir, 'events.jsonl'), `${JSON.stringify({ time, run: run ?? null, event, task, ...eventFields(rec), ...causeFields(event, rec) })}\n`);
     return null;
   } catch (e) {
     return `WARN events not written: ${e.message}`;
@@ -178,7 +182,10 @@ async function openCommand(flags, deps, hub) {
   }
   if (result.status === 'queued') return done(`QUEUED ${task}: ${result.reason}`, 2);
   const warn = result.status === 'failed' ? recordEvent(flags.item, run, 'fail', task, result.record, now) : null;
-  return done([asLine(task, result.reason), ...trustLines, ...(warn ? [warn] : [])], 1);
+  // The first line stays as it is (other tools compare it); the cause goes on its own line under it.
+  const { cause, exitCode } = result.record ?? {};
+  const causeLines = cause === undefined ? [] : [`CAUSE ${task}: exit ${exitCode ?? 'unknown'}${cause ? `: ${cause}` : ''}`];
+  return done([asLine(task, result.reason), ...causeLines, ...trustLines, ...(warn ? [warn] : [])], 1);
 }
 
 // Prints the wt.exe command that `open` would run for the live records now, changing nothing: no lock, no record, no script file, no

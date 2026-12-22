@@ -606,3 +606,73 @@ test('20 only an open that gets to start a pane touches the worker config; the m
   assert.equal(fs.readFileSync(path.join(mainDir, '.claude.json'), 'utf8'), '{}');
   assert.deepEqual(fs.readdirSync(mainDir), ['.claude.json']);
 });
+
+// A pane whose claude fails at once: it announces itself and leaves the exit file, with no claude child.
+function failingPane(ctx, exit) {
+  return async (call) => {
+    const task = taskOf(call);
+    const shell = ++ctx.paneSeq;
+    ctx.procs.set(shell, { name: 'powershell.exe', start: st(shell) });
+    const rec = JSON.parse(fs.readFileSync(recordFile(ctx.hub, task), 'utf8'));
+    const ready = path.join(ctx.hub, `${task.toLowerCase()}.ready.json`);
+    fs.writeFileSync(ready, JSON.stringify({ nonce: rec.nonce, shellPid: shell, shellStart: st(shell) }));
+    if (exit) fs.writeFileSync(`${ready}.exit.${rec.nonce}`, JSON.stringify(exit));
+  };
+}
+const EVENT_KEYS = ['claudePid', 'col', 'event', 'row', 'run', 'shellPid', 'task', 'time'];
+
+test('21 a failed open with a cause prints it on a second line, before the warnings, and logs it in the fail event only', async () => {
+  const ctx = world();
+  ctx.deps.trustRoots = [];
+  ctx.deps.spawn = failingPane(ctx, { exitCode: 1, text: 'Error: Append system prompt file not found: brief.md' });
+  const r = await go(ctx, openArgs(ctx, 'T1'));
+  assert.equal(r.code, 1);
+  assert.deepEqual(r.lines, [
+    'ERROR T1: claude did not start',
+    'CAUSE T1: exit 1: Error: Append system prompt file not found: brief.md',
+    'WARN trust not pre-accepted: no trust roots (set KAIZEN_HUB_TRUST_ROOTS)',
+  ]);
+  const [failure] = events(ctx);
+  assert.deepEqual(Object.keys(failure).sort(), ['cause', 'exitCode', ...EVENT_KEYS].sort());
+  assert.deepEqual([failure.event, failure.exitCode, failure.cause], ['fail', 1, 'Error: Append system prompt file not found: brief.md']);
+  // Closing that record later is an ordinary event.
+  ctx.procs.delete(failure.shellPid);
+  assert.deepEqual((await go(ctx, ['close', '--task', 'T1', '--item', ctx.item])).lines, ['CLOSED T1']);
+  assert.deepEqual(Object.keys(events(ctx)[1]).sort(), EVENT_KEYS);
+});
+
+test('22 the cause line says exit unknown for a null code and has no text part when there is no text', async () => {
+  for (const [exit, line] of [
+    [{ exitCode: null, text: '' }, 'CAUSE T1: exit unknown'],
+    [{ exitCode: null, text: 'not recognized' }, 'CAUSE T1: exit unknown: not recognized'],
+    [{ exitCode: 0, text: '' }, 'CAUSE T1: exit 0'],
+  ]) {
+    const ctx = world();
+    ctx.deps.spawn = failingPane(ctx, exit);
+    const r = await go(ctx, openArgs(ctx, 'T1'));
+    assert.deepEqual(r.lines, ['ERROR T1: claude did not start', line], JSON.stringify(exit));
+    assert.equal(events(ctx)[0].exitCode, exit.exitCode);
+    assert.equal(events(ctx)[0].cause, exit.text);
+  }
+});
+
+test('23 a failed open with no exit file keeps the one line and the event fields it had', async () => {
+  const ctx = world({ claudeName: 'other.exe' });
+  const r = await go(ctx, openArgs(ctx, 'T1'));
+  assert.deepEqual(r.lines, ['ERROR T1: claude did not start']);
+  assert.deepEqual(Object.keys(events(ctx)[0]).sort(), EVENT_KEYS);
+});
+
+test('24 the cause line follows any failed open whose record has a cause', async () => {
+  const ctx = world();
+  ctx.deps.spawn = failingPane(ctx);
+  // The pane writes its file while the child query is under way, and the query then fails.
+  ctx.deps.children = async () => {
+    const { nonce } = readRecords(ctx.hub)[0].record;
+    fs.writeFileSync(path.join(ctx.hub, `t1.ready.json.exit.${nonce}`), JSON.stringify({ exitCode: 1, text: 'no brief' }));
+    throw new Error('boom');
+  };
+  const r = await go(ctx, openArgs(ctx, 'T1'));
+  assert.deepEqual(r.lines, ['ERROR T1: startup error (claude child): boom', 'CAUSE T1: exit 1: no brief']);
+  assert.deepEqual([events(ctx)[0].exitCode, events(ctx)[0].cause], [1, 'no brief']);
+});
