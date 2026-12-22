@@ -167,3 +167,65 @@ test('pins: plan-judge template without the proportion rule fails', () => {
   const r = run(root((d) => edit(d, 'templates/plan-judge.md', (x) => x.replaceAll('Proof is sized to the deliverable', 'x'))));
   failsOnly(r, 'FAIL templates/plan-judge.md | decision phrases present | Proof is sized to the deliverable');
 });
+
+const write = (d, rel, ...lines) => {
+  const f = `${d}/${rel}`;
+  fs.mkdirSync(path.dirname(f), { recursive: true });
+  fs.writeFileSync(f, `${lines.join('\r\n')}\r\n`);
+};
+// The names of the checks that failed for one file.
+const failedChecks = (r, file) => r.out.split('\n').filter((l) => l.startsWith(`FAIL ${file} | `)).map((l) => l.split(' | ')[1]);
+
+test('scope scan: a test file may hold fixture drive and /Users/ paths, any other file may not', () => {
+  const exempt = ['hooks/zz-scope/x.test.mjs', 'tools/zz-scope/x.test.mjs'];
+  const scanned = ['hooks/zz-scope/x.mjs', 'hooks/zz-scope/README.md', 'tools/zz-scope/x.test.json'];
+  const r = run(root((d) => {
+    for (const f of [...exempt, ...scanned]) write(d, f, "const drive = 'C:/demo';", "const home = '/Users/u/demo';");
+    edit(d, 'method/lanes.md', (t) => `${t}See C:/demo.\r\n`);
+  }));
+  for (const f of exempt) {
+    assert.match(r.out, new RegExp(`^PASS ${esc(f)} \\| CRLF only$`, 'm'));
+    assert.deepEqual(failedChecks(r, f), [], f);
+  }
+  for (const f of scanned) assert.deepEqual(failedChecks(r, f), ['scope scan: drive-letter path', 'scope scan: /Users/ path'], f);
+  assert.ok(failedChecks(r, 'method/lanes.md').includes('scope scan: drive-letter path'), r.out);
+  assert.equal(r.code, 1, r.out);
+});
+
+test('scope scan: a test file passes only example.<label> email addresses, any other file none', () => {
+  const allowed = 'hooks/zz-mail/allowed.test.mjs';
+  const rejected = {
+    'tools/zz-mail/corp.test.mjs': 'person@corp.io',
+    'tools/zz-mail/subdomain.test.mjs': 'a@sub.example.test',
+    'tools/zz-mail/longer.test.mjs': 'a@example.corp.io',
+    'tools/zz-mail/prefix.test.mjs': 'a@example-corp.io',
+    'tools/zz-mail/mixed.test.mjs': 'a@example.test person@corp.io',
+    'tools/zz-mail/joined.test.mjs': 'a@example.co@corp.io',
+    'tools/zz-mail/x.mjs': 'a@example.test',
+  };
+  const r = run(root((d) => {
+    // Domain names ignore case.
+    write(d, allowed, "const a = 'a@example.test';", "const b = 'a@example.com'; // or a@example.org.", "const c = 'A@Example.TEST';");
+    for (const [f, address] of Object.entries(rejected)) write(d, f, `const a = '${address}';`);
+  }));
+  assert.match(r.out, new RegExp(`^PASS ${esc(allowed)} \\| scope scan: email$`, 'm'));
+  for (const f of Object.keys(rejected)) assert.deepEqual(failedChecks(r, f), ['scope scan: email'], f);
+});
+
+test('scope scan: secrets and private workspace paths still fail in a test file', () => {
+  const r = run(root((d) => {
+    write(d, 'hooks/zz-scope/secret.test.mjs', `const token = '${'gh'}p_fixture';`);
+    write(d, 'hooks/zz-scope/workspace.test.mjs', "const notes = '~/workspace/items/demo';");
+  }));
+  assert.deepEqual(failedChecks(r, 'hooks/zz-scope/secret.test.mjs'), ['scope scan: secret pattern']);
+  assert.deepEqual(failedChecks(r, 'hooks/zz-scope/workspace.test.mjs'), ['scope scan: private workspace path']);
+});
+
+test('scope scan: a private term still fails in a test file', () => {
+  const dir = root((d) => write(d, 'hooks/zz-scope/term.test.mjs', "const client = 'zzfixtureterm';"));
+  // The script reads the terms file next to itself, so a scratch copy of the script gets its own.
+  write(dir, 'checks/private-terms.local.txt', 'zzfixtureterm');
+  fs.copyFileSync(CHECK, `${dir}/checks/check-method.mjs`);
+  const r = spawnSync(process.execPath, [`${dir}/checks/check-method.mjs`, dir], { encoding: 'utf8' });
+  assert.deepEqual(failedChecks({ out: r.stdout }, 'hooks/zz-scope/term.test.mjs'), ['scope scan: private term']);
+});

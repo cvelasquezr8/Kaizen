@@ -318,6 +318,11 @@ for (const file of Object.keys(PHRASES).filter((f) => f.startsWith('skills/'))) 
 }
 
 // ---- hooks/ and tools/ files: CRLF only and the scope scans ----
+// Test files need fixture paths and addresses: they skip the two path scans and may use addresses at
+// example.<one label>, a domain that reaches nobody. Every other scan applies to them unchanged.
+const FIXTURE_EMAIL = /[A-Za-z0-9._%+-]+@(?!example\.[A-Za-z]{2,}(?![A-Za-z0-9-]|\.[A-Za-z0-9]))[A-Za-z0-9-]+\.[A-Za-z]{2,}/i;
+const FILE_SCANS = SCANS.filter(([l]) => l !== 'agent home path');
+const TEST_SCANS = FILE_SCANS.filter(([l]) => l !== 'drive-letter path' && l !== '/Users/ path').map(([l, re]) => [l, l === 'email' ? FIXTURE_EMAIL : re]);
 const walk = (d) => (fs.existsSync(d) ? fs.readdirSync(d, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(path.join(d, e.name)) : [path.join(d, e.name)])) : []);
 for (const abs of ['hooks', 'tools'].flatMap((d) => walk(path.join(ROOT, d))).filter((p) => /\.(mjs|md|json)$/.test(p))) {
   const file = path.relative(ROOT, abs).split(path.sep).join('/');
@@ -326,7 +331,7 @@ for (const abs of ['hooks', 'tools'].flatMap((d) => walk(path.join(ROOT, d))).fi
   const bareCR = /\r(?!\n)/.test(text);
   rec(!bareLF && !bareCR && text.includes('\r\n'), file, 'CRLF only', bareLF ? 'bare LF found' : bareCR ? 'bare CR found' : '');
   const lines = text.split(/\r?\n/);
-  for (const [label, re] of SCANS.filter(([l]) => l !== 'agent home path')) {
+  for (const [label, re] of file.endsWith('.test.mjs') ? TEST_SCANS : FILE_SCANS) {
     const bad = lines.map((l, i) => [l, i + 1]).filter(([l]) => re.test(l)).map(([l, n]) => `L${n}: ${l.trim().slice(0, 50)}`);
     rec(bad.length === 0, file, `scope scan: ${label}`, bad.slice(0, 3).join(' || '));
   }
