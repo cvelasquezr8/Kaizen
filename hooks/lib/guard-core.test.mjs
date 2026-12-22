@@ -889,3 +889,285 @@ test('rotation keeps exactly one older generation', () => {
   assert.equal(fs.statSync(path.join(logs, 'runs.1.jsonl')).size, RUN_LOG_MAX + 1);
   fs.rmSync(home, { recursive: true, force: true });
 });
+
+// Rotation races. The limit is shrunk through the test-only override, so the generations stay small.
+const SMALL_MAX = 4096;
+const OLD_GENERATION = `${'x'.repeat(SMALL_MAX)}\n`;
+const smallEnv = (home) => ({ KAIZEN_GUARD_HOME: home, KAIZEN_GUARD_TEST: '1', KAIZEN_GUARD_RUN_LOG_MAX: String(SMALL_MAX) });
+const inEnv = (env, fn) => {
+  const before = Object.fromEntries(Object.keys(env).map((k) => [k, process.env[k]]));
+  Object.assign(process.env, env);
+  try { return fn(); } finally {
+    for (const [k, v] of Object.entries(before)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+  }
+};
+const logFile = (home, name) => path.join(home, 'logs', name);
+const fullHome = () => {
+  const home = newHome();
+  fs.mkdirSync(path.join(home, 'logs'), { recursive: true });
+  fs.writeFileSync(logFile(home, 'runs.jsonl'), OLD_GENERATION);
+  return home;
+};
+const runFiles = (home) => fs.readdirSync(path.join(home, 'logs')).filter((f) => f.startsWith('runs')).sort();
+const componentsIn = (home, name) => (fs.existsSync(logFile(home, name)) ? [...fs.readFileSync(logFile(home, name), 'utf8').matchAll(/"component":"([^"]+)"/g)].map((m) => m[1]) : []);
+const logAs = (home, component) => inEnv(smallEnv(home), () => guardCore.logRun(component));
+const inChild = (home, script) => spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', env: { ...process.env, ...smallEnv(home) } });
+// Replaces one fs function for the length of fn: guard-core reads the same default fs object.
+const patched = (name, make, fn) => {
+  const real = fs[name];
+  fs[name] = make(real);
+  try { return fn(); } finally { fs[name] = real; }
+};
+
+test('processes that reach the limit together rotate once and lose no line', async () => {
+  const PROCESSES = 8;
+  const ROUNDS = 250;
+  const STEP_MS = 15;
+  const homes = Array.from({ length: ROUNDS }, () => {
+    const home = fullHome();
+    fs.writeFileSync(logFile(home, 'runs.1.jsonl'), 'older generation\n'); // the usual case: the rename replaces one
+    return home;
+  });
+  const list = path.join(root, 'racer-homes.json');
+  writeJson(list, homes);
+  const racer = path.join(root, 'racer.mjs');
+  fs.writeFileSync(racer, `import fs from 'node:fs';
+import { logRun } from ${JSON.stringify(core)};
+const [start, id, list] = process.argv.slice(2);
+const failed = [];
+JSON.parse(fs.readFileSync(list, 'utf8')).forEach((home, round) => {
+  while (Date.now() < Number(start) + round * ${STEP_MS});
+  // a random offset under 2 ms: some racers arrive while another is between its size check and its rename
+  for (const until = performance.now() + Math.random() * 2; performance.now() < until;);
+  process.env.KAIZEN_GUARD_HOME = home;
+  if (!logRun(id)) failed.push(round);
+});
+process.stdout.write(JSON.stringify(failed));
+`);
+  const start = Date.now() + 1500; // every racer is loaded before the first round starts
+  const ids = Array.from({ length: PROCESSES }, (_, i) => `racer-${i}`);
+  const results = await Promise.all(ids.map((id) => new Promise((resolve) => {
+    const p = spawn(process.execPath, [racer, String(start), id, list], { env: { ...process.env, ...smallEnv(homes[0]) } });
+    let out = '';
+    let err = '';
+    p.stdout.on('data', (d) => { out += d; });
+    p.stderr.on('data', (d) => { err += d; });
+    p.on('close', (status) => resolve([status, out, err]));
+  })));
+  for (const r of results) assert.deepEqual(r, [0, '[]', '']);
+  homes.forEach((home, round) => {
+    const old = fs.existsSync(logFile(home, 'runs.1.jsonl')) ? fs.readFileSync(logFile(home, 'runs.1.jsonl'), 'utf8') : '';
+    assert.ok(old.startsWith(OLD_GENERATION), `round ${round}: the old generation is gone from runs.1.jsonl`);
+    assert.deepEqual([...componentsIn(home, 'runs.1.jsonl'), ...componentsIn(home, 'runs.jsonl')].sort(), ids, `round ${round}`);
+    assert.deepEqual(runFiles(home), ['runs.1.jsonl', 'runs.jsonl'], `round ${round}`);
+  });
+});
+
+test('a hook that saw the old size does not rotate again after another one rotated', () => {
+  const home = fullHome();
+  let other;
+  // the other process rotates between this call's size check and its next step
+  patched('statSync', (real) => (p, ...rest) => {
+    const stat = real(p, ...rest);
+    if (!other && String(p).endsWith('runs.jsonl')) other = inChild(home, `import { logRun } from ${JSON.stringify(core)}; process.exit(logRun('other') ? 0 : 1);`);
+    return stat;
+  }, () => assert.equal(logAs(home, 'mine'), true));
+  assert.equal(other.status, 0, other.stderr);
+  assert.equal(fs.readFileSync(logFile(home, 'runs.1.jsonl'), 'utf8'), OLD_GENERATION);
+  assert.deepEqual(componentsIn(home, 'runs.jsonl'), ['other', 'mine']);
+  assert.deepEqual(runFiles(home), ['runs.1.jsonl', 'runs.jsonl']);
+});
+
+test('a rotation that fails keeps the line, returns true and is retried by the next call', () => {
+  for (const code of ['EPERM', 'EBUSY', 'EACCES']) {
+    const home = fullHome();
+    patched('renameSync', () => () => { throw Object.assign(new Error(code), { code }); }, () => assert.equal(logAs(home, 'blocked'), true, code));
+    assert.deepEqual(componentsIn(home, 'runs.jsonl'), ['blocked'], code);
+    assert.deepEqual(runFiles(home), ['runs.jsonl'], code);
+    assert.equal(logAs(home, 'next'), true);
+    assert.deepEqual(componentsIn(home, 'runs.1.jsonl'), ['blocked'], code);
+    assert.deepEqual(componentsIn(home, 'runs.jsonl'), ['next'], code);
+  }
+});
+
+// Windows refuses to rename over a file that a reader holds open; elsewhere the rotation just happens.
+test('a reader that holds runs.1.jsonl costs no run line', () => {
+  const home = fullHome();
+  fs.writeFileSync(logFile(home, 'runs.1.jsonl'), 'older generation\n');
+  const fd = fs.openSync(logFile(home, 'runs.1.jsonl'), 'r');
+  try { assert.equal(logAs(home, 'while-held'), true); } finally { fs.closeSync(fd); }
+  assert.deepEqual([...componentsIn(home, 'runs.1.jsonl'), ...componentsIn(home, 'runs.jsonl')], ['while-held']);
+  if (process.platform !== 'win32') return;
+  assert.equal(fs.readFileSync(logFile(home, 'runs.1.jsonl'), 'utf8'), 'older generation\n');
+  assert.equal(logAs(home, 'after'), true);
+  assert.deepEqual(componentsIn(home, 'runs.1.jsonl'), ['while-held']);
+  assert.deepEqual(componentsIn(home, 'runs.jsonl'), ['after']);
+});
+
+const backdate = (file) => { const old = new Date(Date.now() - 60000); fs.utimesSync(file, old, old); };
+
+test('the lock a crashed rotation leaves behind is not waited for while fresh and is broken once stale', () => {
+  const home = fullHome();
+  // the process dies between taking the rotation lock and the rename, as a killed hook would
+  const crashed = inChild(home, `import fs from 'node:fs';
+import { logRun } from ${JSON.stringify(core)};
+fs.renameSync = () => process.exit(7);
+logRun('crashed');`);
+  assert.equal(crashed.status, 7, crashed.stderr);
+  assert.deepEqual(runFiles(home), ['runs.jsonl', 'runs.jsonl.lock']);
+  const t = performance.now();
+  assert.equal(logAs(home, 'busy'), true);
+  assert.ok(performance.now() - t < 1000, 'a held lock is not waited for');
+  assert.deepEqual(componentsIn(home, 'runs.jsonl'), ['busy']);
+  assert.equal(fs.existsSync(logFile(home, 'runs.1.jsonl')), false);
+  backdate(logFile(home, 'runs.jsonl.lock'));
+  assert.equal(logAs(home, 'breaks'), true);
+  assert.equal(logAs(home, 'rotates'), true);
+  assert.deepEqual(componentsIn(home, 'runs.1.jsonl'), ['busy', 'breaks']);
+  assert.deepEqual(componentsIn(home, 'runs.jsonl'), ['rotates']);
+  assert.deepEqual(runFiles(home), ['runs.1.jsonl', 'runs.jsonl']);
+});
+
+// Only the holder of the break claim removes a stale lock, or a late hook could remove the fresh lock that replaced it.
+test('a stale lock is left alone while another hook breaks it, and a claim left by a crash is cleared', () => {
+  const home = fullHome();
+  const lock = logFile(home, 'runs.jsonl.lock');
+  const claim = `${lock}.break`;
+  fs.writeFileSync(lock, '');
+  backdate(lock);
+  fs.writeFileSync(claim, '');
+  assert.equal(logAs(home, 'one'), true);
+  assert.deepEqual(runFiles(home), ['runs.jsonl', 'runs.jsonl.lock', 'runs.jsonl.lock.break']);
+  backdate(claim);
+  for (const id of ['two', 'three', 'four']) assert.equal(logAs(home, id), true);
+  assert.deepEqual(componentsIn(home, 'runs.1.jsonl'), ['one', 'two', 'three']);
+  assert.deepEqual(componentsIn(home, 'runs.jsonl'), ['four']);
+  assert.deepEqual(runFiles(home), ['runs.1.jsonl', 'runs.jsonl']);
+});
+
+test('the run log limit override works only under KAIZEN_GUARD_TEST=1 with a positive number', () => {
+  for (const [flag, value] of [['', String(SMALL_MAX)], ['1', 'abc'], ['1', '0'], ['1', '-5'], ['1', '']]) {
+    const home = fullHome();
+    inEnv({ ...smallEnv(home), KAIZEN_GUARD_TEST: flag, KAIZEN_GUARD_RUN_LOG_MAX: value }, () => guardCore.logRun('kept'));
+    assert.deepEqual(runFiles(home), ['runs.jsonl'], `flag "${flag}" value "${value}"`);
+  }
+});
+
+// the age is read again under the break claim
+test('a hook that saw a stale lock does not remove the fresh lock that replaced it', () => {
+  const home = fullHome();
+  const lock = logFile(home, 'runs.jsonl.lock');
+  fs.writeFileSync(lock, '');
+  backdate(lock);
+  let replaced = false;
+  // another hook breaks the stale lock and takes a new one right after this call read the old age
+  patched('statSync', (real) => (p, ...rest) => {
+    const stat = real(p, ...rest);
+    if (!replaced && String(p) === lock) { replaced = true; fs.rmSync(lock); fs.writeFileSync(lock, ''); }
+    return stat;
+  }, () => assert.equal(logAs(home, 'late'), true));
+  assert.ok(replaced);
+  assert.deepEqual(runFiles(home), ['runs.jsonl', 'runs.jsonl.lock']);
+});
+
+// no extra work below the limit
+test('below the limit a call does one stat and opens no lock', () => {
+  const home = newHome();
+  assert.equal(logAs(home, 'first'), true);
+  const stats = [];
+  const locks = [];
+  patched('statSync', (real) => (p, ...rest) => { stats.push(path.basename(String(p))); return real(p, ...rest); }, () => {
+    patched('openSync', (real) => (p, ...rest) => { if (String(p).includes('.lock')) locks.push(String(p)); return real(p, ...rest); }, () => assert.equal(logAs(home, 'second'), true));
+  });
+  assert.deepEqual(stats, ['runs.jsonl']);
+  assert.deepEqual(locks, []);
+});
+
+// no wait over about 100 ms
+test('a taken rotation lock costs a call no wait', () => {
+  const home = fullHome();
+  fs.writeFileSync(logFile(home, 'runs.jsonl.lock'), '');
+  // the fastest of five calls: a busy machine slows some calls, a wait in the code slows every call
+  const times = Array.from({ length: 5 }, () => { const t = performance.now(); assert.equal(logAs(home, 'busy'), true); return performance.now() - t; });
+  assert.ok(Math.min(...times) < 100, `fastest call took ${Math.min(...times)} ms`);
+});
+
+// crash recovery boundary
+test('a rotation lock is stale after 10 s, not before', () => {
+  for (const [ageMs, left] of [[5000, true], [15000, false]]) {
+    const home = fullHome();
+    const lock = logFile(home, 'runs.jsonl.lock');
+    fs.writeFileSync(lock, '');
+    const then = new Date(Date.now() - ageMs);
+    fs.utimesSync(lock, then, then);
+    assert.equal(logAs(home, 'one'), true);
+    assert.equal(fs.existsSync(lock), left, `${ageMs} ms`);
+  }
+});
+
+// deterministic version of the race
+test('a hook that arrives while another one is renaming only appends', () => {
+  const home = fullHome();
+  let other;
+  patched('renameSync', (real) => (...args) => {
+    other ??= inChild(home, `import { logRun } from ${JSON.stringify(core)}; process.exit(logRun('other') ? 0 : 1);`);
+    return real(...args);
+  }, () => assert.equal(logAs(home, 'mine'), true));
+  assert.equal(other.status, 0, other.stderr);
+  assert.ok(fs.readFileSync(logFile(home, 'runs.1.jsonl'), 'utf8').startsWith(OLD_GENERATION));
+  assert.deepEqual(componentsIn(home, 'runs.1.jsonl'), ['other']);
+  assert.deepEqual(componentsIn(home, 'runs.jsonl'), ['mine']);
+});
+
+test('a rotation whose rename fails is noted once on stderr and keeps the line', () => {
+  const home = fullHome();
+  fs.mkdirSync(logFile(home, 'runs.1.jsonl')); // a folder in the way makes the rename itself fail
+  const r = inChild(home, `import { logRun } from ${JSON.stringify(core)}; process.exit(logRun('noted') ? 0 : 1);`);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stderr, /^noted: cannot rotate the run log now: .*rename.*\n$/);
+  assert.equal(r.stdout, '');
+  assert.ok(fs.readFileSync(logFile(home, 'runs.jsonl'), 'utf8').startsWith(OLD_GENERATION));
+  assert.deepEqual(componentsIn(home, 'runs.jsonl'), ['noted']);
+  // a note that cannot be written costs nothing
+  patched('writeSync', (real) => (fd, ...rest) => { if (fd === 2) throw new Error('stderr is closed'); return real(fd, ...rest); }, () => assert.equal(logAs(home, 'mute'), true));
+  assert.deepEqual(componentsIn(home, 'runs.jsonl'), ['noted', 'mute']);
+});
+
+test('a taken rotation lock or a file already renamed away is not noted', () => {
+  const taken = fullHome();
+  fs.writeFileSync(logFile(taken, 'runs.jsonl.lock'), '');
+  const gone = fullHome();
+  for (const [home, setup] of [
+    [taken, ''],
+    [gone, `import fs from 'node:fs'; fs.renameSync = () => { throw Object.assign(new Error('gone'), { code: 'ENOENT' }); };`],
+  ]) {
+    const r = inChild(home, `${setup}
+import { logRun } from ${JSON.stringify(core)}; process.exit(logRun('quiet') ? 0 : 1);`);
+    assert.deepEqual([r.status, r.stdout, r.stderr], [0, '', '']);
+    assert.deepEqual(componentsIn(home, 'runs.jsonl'), ['quiet']);
+  }
+});
+
+test('a hook removes the rotation lock only while it is still its own', () => {
+  const home = fullHome();
+  const lock = logFile(home, 'runs.jsonl.lock');
+  // while this hook renames, another one breaks its lock as stale and takes a new one
+  patched('renameSync', (real) => (...args) => {
+    fs.rmSync(lock);
+    fs.writeFileSync(lock, 'another-hook');
+    return real(...args);
+  }, () => assert.equal(logAs(home, 'slow-holder'), true));
+  assert.equal(fs.readFileSync(lock, 'utf8'), 'another-hook');
+  assert.equal(fs.readFileSync(logFile(home, 'runs.1.jsonl'), 'utf8'), OLD_GENERATION);
+  assert.deepEqual(componentsIn(home, 'runs.jsonl'), ['slow-holder']);
+});
+
+test('null options write the same run log line as no options', () => {
+  const home = newHome();
+  inEnv(smallEnv(home), () => {
+    assert.equal(guardCore.logRun('bare'), true);
+    assert.equal(guardCore.logRun('bare', null), true);
+  });
+  const [none, nulled] = fs.readFileSync(logFile(home, 'runs.jsonl'), 'utf8').trim().split('\n').map((l) => ({ ...JSON.parse(l), time: 'any' }));
+  assert.deepEqual(nulled, none);
+});

@@ -20,9 +20,11 @@
 // Run log: every run (allow, ask, deny, budget deny) appends one line to logs/runs.jsonl, so a guard that flags nothing still
 // shows it ran. logRun is exported for hooks that do not use runGuard. A failed write is noted on stderr and never fails the run:
 // the decision log is the fail-closed path.
+// Past RUN_LOG_MAX the run log rotates to runs.1.jsonl; a rotation that cannot run now costs no line and is retried later.
 // Environment, for tests only: KAIZEN_GUARD_HOME replaces the guard home (guards.json, logs/, state/);
 // KAIZEN_GUARD_FORCE_FAIL=<guard name> makes that guard (and no other) fail at once; KAIZEN_GUARD_BUDGET_MS=<n> replaces the
-// default budget of a guard that sets none, read only when KAIZEN_GUARD_TEST=1 is also set and n is a positive number.
+// default budget of a guard that sets none, and KAIZEN_GUARD_RUN_LOG_MAX=<bytes> the run log limit, both read only when
+// KAIZEN_GUARD_TEST=1 is also set and the value is a positive number.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -44,6 +46,8 @@ const HATCH_LOG_MAX = 200;
 // generation must hold 7 days: a busy day wrote 62,208 run lines (10.9 MB), and 96 MB holds 7 such days with room to spare.
 const RUN_LOG_MAX = 96 * 1024 * 1024;
 const SLOW_RUN_MS = 2000; // a run over this gets slow: true: node start plus the rules ran far longer than a normal call (the hook timeout is 15 s)
+// A test needs a limit it can reach without writing 96 MB.
+const runLogMax = () => { const n = Number(process.env.KAIZEN_GUARD_RUN_LOG_MAX); return process.env.KAIZEN_GUARD_TEST === '1' && n >= 1 ? n : RUN_LOG_MAX; };
 
 class InfraFailure extends Error {}
 // Answered as a deny, not exit 1: Claude Code would block the call with no log row. Exported so a guard can signal that a
@@ -130,18 +134,60 @@ function writeLog(entry) {
   }
 }
 
+// Takes a lock file that must not exist yet and writes the owner's token into it.
+const claim = (lock, owner = '') => {
+  try {
+    const fd = fs.openSync(lock, 'wx');
+    try { fs.writeSync(fd, owner); } finally { fs.closeSync(fd); }
+    return true;
+  } catch (e) { if (e.code !== 'EEXIST') throw e; return false; }
+};
+const isStale = (lock) => Date.now() - fs.statSync(lock).mtimeMs > LOCK_STALE_MS;
+
+// Hooks that reach the limit together must rotate once: a second rename would move the new, small file over runs.1.jsonl.
+// So only the holder of runs.jsonl.lock renames, and it reads the size again inside. Nobody waits: a hook that finds the lock
+// taken only appends. A lock older than LOCK_STALE_MS was left by a crashed hook; only the holder of <lock>.break removes it,
+// after reading its age again, so a hook that saw the old lock cannot remove the fresh one that replaced it.
+// shortcut: a .break left by a crash is removed on its age alone, so two hooks could then both hold it for a moment; that
+// takes two crashed hooks and a race within microseconds. A holder that sleeps over LOCK_STALE_MS between its size read and
+// its rename can still lose a generation: another hook breaks its lock and rotates, and the late rename replaces runs.1.jsonl.
+function rotateRunLog(dir, file, max, component) {
+  const lock = `${file}.lock`;
+  const owner = `${process.pid}.${Math.random().toString(36).slice(2)}`;
+  if (claim(lock, owner)) {
+    try {
+      if (fs.statSync(file).size > max) {
+        try { fs.renameSync(file, path.join(dir, 'runs.1.jsonl')); } catch (e) {
+          // ENOENT means the file is already gone. Any other error leaves the log growing past the limit, so it is said.
+          if (e.code !== 'ENOENT') try { fs.writeSync(2, `${component}: cannot rotate the run log now: ${e.message}\n`); } catch { /* nothing left to report to */ }
+        }
+      }
+    } finally {
+      try { if (fs.readFileSync(lock, 'utf8') === owner) fs.rmSync(lock, { force: true }); } catch { /* the lock was broken meanwhile */ }
+    }
+    return;
+  }
+  if (!isStale(lock)) return;
+  const breaker = `${lock}.break`;
+  if (!claim(breaker)) {
+    if (isStale(breaker)) fs.rmSync(breaker, { force: true });
+    return;
+  }
+  try { if (isStale(lock)) fs.rmSync(lock, { force: true }); } finally { fs.rmSync(breaker, { force: true }); }
+}
+
 // Appends { time, session, component, toolUseId, ms } (plus slow: true over SLOW_RUN_MS and any extra field) to logs/runs.jsonl.
 // Never throws: returns false and notes stderr when the line cannot be written.
-export function logRun(component, { session = '', toolUseId = null, ms = null, ...extra } = {}) {
+export function logRun(component, options) {
   try {
+    const { session = '', toolUseId = null, ms = null, ...extra } = options ?? {}; // null options mean none
     const dir = path.join(guardHome(), 'logs');
     const file = path.join(dir, 'runs.jsonl');
     fs.mkdirSync(dir, { recursive: true });
     try {
-      if (fs.statSync(file).size > RUN_LOG_MAX) fs.renameSync(file, path.join(dir, 'runs.1.jsonl'));
-    } catch (e) {
-      if (e.code !== 'ENOENT') throw e;
-    }
+      const max = runLogMax();
+      if (fs.statSync(file).size > max) rotateRunLog(dir, file, max, component);
+    } catch { /* no log yet, or it cannot rotate now (EPERM, EBUSY, EACCES): the line is still appended, a later call retries */ }
     fs.appendFileSync(file, `${JSON.stringify({ time: new Date().toISOString(), session: String(session ?? ''), component, toolUseId, ms, ...(ms > SLOW_RUN_MS ? { slow: true } : {}), ...extra })}\n`);
     return true;
   } catch (e) {
