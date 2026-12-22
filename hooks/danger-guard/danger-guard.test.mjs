@@ -25,8 +25,11 @@ const expand = (s, win = false) => {
   return win ? t.replace(/"[^"]*"/g, (m) => m.replace(/\//g, '\\')) : t;
 };
 
+// A fixture's git never inherits GIT_DIR, GIT_WORK_TREE and the like: they would point it at another repository than the folder it runs in.
+const gitEnv = (extra) => ({ ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k))), ...extra });
+const spawnGit = (cwd, args, env = {}) => spawnSync('git', ['-c', 'core.fsmonitor=false', ...args], { cwd, encoding: 'utf8', env: gitEnv(env) });
 const git = (cwd, ...args) => {
-  const r = spawnSync('git', ['-c', 'core.fsmonitor=false', '-c', 'user.name=x', '-c', 'user.email=x', '-c', 'commit.gpgsign=false', '-c', 'core.autocrlf=false', ...args], { cwd, encoding: 'utf8' });
+  const r = spawnGit(cwd, ['-c', 'user.name=x', '-c', 'user.email=x', '-c', 'commit.gpgsign=false', '-c', 'core.autocrlf=false', ...args]);
   assert.equal(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`);
 };
 
@@ -1240,4 +1243,358 @@ test('stdin-wait hatch: the main thread can open one command with a plain reason
 test('stdin-wait names its hatch line in the recover text for the main thread', async () => {
   const r = await send('cat > out.txt');
   assert.match(r.decision.permissionDecisionReason, /# kaizen-allow stdin-wait: <reason>/);
+});
+
+// ---- a protected branch is protected from an ordinary delete too: git drops it when its merge checks pass ----
+for (const [name, command] of [
+  ['-d', 'git branch -d main'],
+  ['--delete', 'git branch --delete develop'],
+  ['-d after the name', 'git branch master -d'],
+  ['--delete after the name', 'git branch developer --delete'],
+  ['-d next to another option', 'git branch -q -d main'],
+  ['-d clustered with q', 'git branch -qd main'],
+  ['-d among several names', 'git branch -d feature/x main'],
+  ['--delete with a repository option', 'git -C <REPO> branch --delete main'],
+  ['-d of a full ref name', 'git branch -d refs/heads/main'],
+  ['-d on the second line of bash -c', "bash -c 'echo start\ngit branch -d main'"],
+]) {
+  test(`[branch-delete] still blocked: ${name}`, async () => stops(command, 'protected-branch-delete'));
+}
+for (const [name, command] of [
+  ['-d of another branch', 'git branch -d feature/x'],
+  ['--delete of another branch', 'git branch --delete feature/x'],
+  ['-d of a branch whose name only starts with main', 'git branch -d main-old'],
+  ['a listing', 'git branch --list main'],
+  ['a rename', 'git branch -m main main-old'],
+  ['an upstream attached to -u that holds a d', 'git branch -udevelop main'],
+]) {
+  test(`[branch-delete] allowed: ${name}`, async () => passes(command));
+}
+test('[branch-delete] the shipped config denies an ordinary delete of a protected branch and lets another one through', async () => {
+  assert.equal(problem(await shipped('git branch -d main'), 'deny', 'protected-branch-delete'), '');
+  const r = await shipped('git branch -d feat/x');
+  assert.deepEqual([r.status, r.stdout, r.log], [0, '', []]);
+});
+
+// ---- `clean.requireForce` off makes git clean delete without -f ----
+test('[clean-config] git deletes without -f under each of these settings, and keeps the file when force is required', () => {
+  const dir = fs.mkdtempSync(path.join(root, 'clean-'));
+  git(dir, 'init', '-q');
+  const file = path.join(dir, 'untracked.txt');
+  const clean = (...globals) => {
+    fs.writeFileSync(file, 'x\n');
+    const r = spawnGit(dir, [...globals, 'clean', '-d'], { KAIZEN_REQUIRE_FORCE: 'false' });
+    return { failed: r.status !== 0, deleted: !fs.existsSync(file) };
+  };
+  // the clean below is real: go on only when git takes this folder as its work tree
+  assert.equal(fs.realpathSync.native(spawnGit(dir, ['rev-parse', '--show-toplevel']).stdout.trim()), fs.realpathSync.native(dir));
+  assert.deepEqual(clean('-c', 'clean.requireForce=true'), { failed: true, deleted: false });
+  for (const globals of [['-c', 'clean.requireForce=false'], ['-c', 'CLEAN.REQUIREFORCE=off'], ['--config-env=clean.requireForce=KAIZEN_REQUIRE_FORCE'], ['--config-env', 'clean.requireForce=KAIZEN_REQUIRE_FORCE']]) {
+    assert.deepEqual(clean(...globals), { failed: false, deleted: true }, globals.join(' '));
+  }
+});
+for (const [name, command, opts] of [
+  ['=false', 'git -c clean.requireForce=false clean -d'],
+  ['with no other option', 'git -c clean.requireForce=false clean'],
+  ['another letter case of the key', 'git -c CLEAN.RequireForce=false clean -d'],
+  ['=no', 'git -c clean.requireForce=no clean -d'],
+  ['=off', 'git -c clean.requireForce=off clean -d'],
+  ['=0', 'git -c clean.requireForce=0 clean -d'],
+  ['an empty value', 'git -c clean.requireForce= clean -d'],
+  ['a value from a variable', 'git -c clean.requireForce=$V clean -d'],
+  ['--config-env=', 'V=false git --config-env=clean.requireForce=V clean -d'],
+  ['--config-env as two words', 'git --config-env clean.requireForce=V clean -d'],
+  ['the last setting is off', 'git -c clean.requireForce=true -c clean.requireForce=false clean -d'],
+  ['among other global options', 'git -C <REPO> -c core.quotePath=false -c clean.requireForce=false clean -d'],
+  ['under PowerShell', 'git -c clean.requireForce=false clean -d', { tool: 'PowerShell' }],
+]) {
+  test(`[clean-config] still blocked: ${name}`, async () => stops(command, 'git-clean', opts));
+}
+for (const [name, command] of [
+  ['a dry run with the setting off', 'git -c clean.requireForce=false clean -n'],
+  ['a dry run with no setting', 'git clean -n'],
+  ['=true', 'git -c clean.requireForce=true clean -d'],
+  ['=yes', 'git -c clean.requireForce=yes clean -d'],
+  ['=1', 'git -c clean.requireForce=1 clean -d'],
+  ['a key with no value, which is true', 'git -c clean.requireForce clean -d'],
+  ['the last setting is true', 'git -c clean.requireForce=false -c clean.requireForce=true clean -d'],
+  ['another key', 'git -c core.quotePath=false clean -d'],
+  ['the setting on another subcommand', 'git -c clean.requireForce=false status'],
+]) {
+  test(`[clean-config] allowed: ${name}`, async () => passes(command));
+}
+
+// ---- an UPDATE that names its table by an alias still needs a WHERE ----
+for (const [name, command] of [
+  ['AS alias', 'psql -c "UPDATE users AS u SET x=1"'],
+  ['bare alias', 'psql -c "UPDATE users u SET x=1"'],
+  ['lower case with spaces around =', 'psql -c "update users as u set x = 1"'],
+  ['a schema and a quoted alias', `psql -c 'UPDATE public.users AS "u" SET x=1'`],
+  ['a column list', 'psql -c "UPDATE users u SET (a, b) = (1, 2)"'],
+  ['over two lines', 'psql -c "UPDATE users u\nSET x=1"'],
+  ['after a statement with a WHERE', 'psql -c "UPDATE t SET a=1 WHERE id=1; UPDATE users u SET x=1"'],
+  ['a heredoc piped into psql', "cat <<'SQL' | psql\nUPDATE users AS u SET x=1;\nSQL"],
+]) {
+  test(`[sql-alias] still blocked: ${name}`, async () => stops(command, 'sql-no-where'));
+}
+for (const [name, command] of [
+  ['AS alias with a WHERE', 'psql -c "UPDATE users AS u SET x=1 WHERE u.id = 2"'],
+  ['bare alias with a WHERE', 'psql -c "UPDATE users u SET x=1 WHERE u.id = 2"'],
+  ['prose with update and set', 'echo "please update the data set before the release"'],
+  ['prose with a parenthesis after set', 'echo "we update the data set (see the notes)"'],
+  ['prose with update, as and set', 'echo "update users as you set them up"'],
+  ['prose with and between update and an assignment', 'echo "update the config and set DEBUG=true"'],
+  ['prose with update alone', 'echo "update the notes when done"'],
+]) {
+  test(`[sql-alias] allowed: ${name}`, async () => passes(command));
+}
+
+// ---- a hard reset throws away uncommitted work whoever runs it, and a subagent has no allow line for it ----
+for (const [name, command] of [
+  ['bare', 'git reset --hard'],
+  ['to an earlier commit', 'git reset --hard HEAD~1'],
+  ['with a repository option', 'git -C /repo reset --hard'],
+  ['with an allow line in front', '# kaizen-allow reset-hard: the owner said "reset it"\ngit reset --hard'],
+]) {
+  test(`[reset-hard] the shipped config denies a subagent: ${name}`, async () => {
+    const r = await shipped(command, { agent: 'worker' });
+    assert.equal(problem(r, 'deny', 'reset-hard'), '');
+    assert.match(r.decision.permissionDecisionReason, /Recover: ask the orchestrator; a subagent has no hatch\.$/);
+  });
+}
+for (const [name, command] of [
+  ['--soft', 'git reset --soft HEAD~1'],
+  ['of a path', 'git reset -- file.txt'],
+]) {
+  test(`[reset-hard] a subagent reset ${name} stays a subagent-git would-deny in the shipped config`, async () => {
+    const r = await shipped(command, { agent: 'worker' });
+    assert.deepEqual([r.status, r.stdout, r.log.map((l) => [l.rule, l.verdict])], [0, '', [['subagent-git', 'would-deny']]]);
+  });
+}
+test('[reset-hard] the main thread is denied in the shipped config and its allow line still works', async () => {
+  const denied = await shipped('git reset --hard');
+  assert.equal(problem(denied, 'deny', 'reset-hard'), '');
+  assert.match(denied.decision.permissionDecisionReason, /# kaizen-allow reset-hard: <reason>/);
+  const allowed = await shipped('# kaizen-allow reset-hard: throwaway work\ngit reset --hard');
+  assert.deepEqual([allowed.status, allowed.stdout, allowed.log.map((l) => [l.rule, l.verdict])], [0, '', [['reset-hard', 'allow']]]);
+});
+test('[reset-hard] a subagent force push stays only a subagent-git would-deny in this guard', async () => {
+  const r = await shipped('git push --force', { agent: 'worker' });
+  assert.deepEqual([r.status, r.stdout, r.log.map((l) => [l.rule, l.verdict])], [0, '', [['subagent-git', 'would-deny']]]);
+});
+
+// ---- the word lists and value readers of the four checks above, each pinned by the input only it decides ----
+for (const [name, command] of [
+  ['and right after the table', 'echo "update config and set DEBUG=true"'],
+  ['or right after the table', 'echo "update config or set DEBUG=true"'],
+  ['then right after the table', 'echo "update config then set DEBUG=true"'],
+  ['to right after the table', 'echo "update it to set x = 1"'],
+]) test(`[sql-alias] allowed: prose with ${name}`, async () => passes(command));
+for (const [name, command] of [
+  ['an alias that starts with a reserved word', 'psql -c "UPDATE orders ord SET x=1"'],
+  ['a column list with no space before it', 'psql -c "UPDATE users u SET(a, b)=(1, 2)"'],
+  ['backtick names', "mysql -e 'UPDATE `users` `u` SET x=1'"],
+  ['bracket names', 'sqlcmd -Q "UPDATE [dbo].[users] [u] SET x=1"'],
+]) test(`[sql-alias] still blocked: ${name}`, async () => stops(command, 'sql-no-where'));
+for (const [name, command] of [
+  ['=TRUE', 'git -c clean.requireForce=TRUE clean -d'],
+  ['=on', 'git -c clean.requireForce=on clean -d'],
+  ['a number above 1', 'git -c clean.requireForce=10 clean -d'],
+  ['--config-env= of another key', 'git --config-env=core.pager=V clean -d'],
+  ['--config-env of another key as two words', 'git --config-env core.pager=V clean -d'],
+  ['--config-env and then a last setting of true', 'git --config-env=clean.requireForce=V -c clean.requireForce=true clean -d'],
+  ['the setting written as pathspecs', 'git clean -d -- -c clean.requireForce=false'],
+]) test(`[clean-config] allowed: ${name}`, async () => passes(command));
+test('[clean-config] still blocked: --config-env from a variable named like a true value', async () => stops('git --config-env=clean.requireForce=true clean -d', 'git-clean'));
+test('[branch-delete] still blocked: -d first in a cluster', async () => stops('git branch -dq main', 'protected-branch-delete'));
+test('[branch-delete] still blocked: -d as its own word after -t', async () => stops('git branch -t -d main', 'protected-branch-delete'));
+test('[branch-delete] allowed: a tracking mode attached to -t that holds a d', async () => passes('git branch -tdirect feature/x main'));
+test('[reset-hard] the main thread is told how to keep the work, not to ask the orchestrator', async () => {
+  const r = await shipped('git reset --hard');
+  assert.match(r.decision.permissionDecisionReason, /Recover: use git reset --soft or git stash/);
+});
+
+// ---- prose and comments that end in `set` before an assignment are not an aliased UPDATE ----
+for (const [name, command] of [
+  ['a code comment that ends in set before an assignment', "python - <<'PY'\n# update the result set\nrows = load()\nPY"],
+  ['prose that ends in set before a line with an assignment', 'gh pr create --body "update the rule set\nA = 1"'],
+  ['prose with an assignment on the same line', 'echo "update your config set timeout = 5"'],
+  ['an article as the table and a parenthesis after set', 'echo "We update the data set (n=100) weekly"'],
+  ['a sentence that ends before Set', 'gh issue comment 5 --body "Update both files. Set A=1"'],
+  ['an alias that ends a sentence', 'echo "update config files. Set A=1"'],
+  ['a table that ends a sentence', 'echo "update docs. Now set A=1"'],
+  ['a parenthesis that holds the assignment', 'echo "update config files set (n=100) weekly"'],
+  ['a parenthesis that is not a column list', 'echo "update config files set (see the notes) = done"'],
+  ['that right after the table', 'echo "update tests that set retries=3"'],
+  ['which right after the table', 'echo "update jobs which set retries=3"'],
+  ['but right after the table', 'echo "update config but set DEBUG=true"'],
+]) test(`[sql-alias] allowed: ${name}`, async () => passes(command));
+test('[sql-alias] allowed: an article, determiner or pronoun is not a table', async () => {
+  for (const word of ['the', 'A', 'an', 'this', 'that', 'these', 'those', 'my', 'our', 'your', 'his', 'her', 'its', 'their', 'all', 'each', 'every', 'both', 'some', 'any', 'no', 'another', 'other', 'it', 'them', 'me', 'us', 'him']) {
+    await passes(`echo "update ${word} config set x = 1"`);
+  }
+});
+for (const [name, command] of [
+  ['SET and its assignment on two lines', 'psql -c "UPDATE users u SET\n  x = 1"'],
+  ['a table that starts like an article', 'psql -c "UPDATE theme t SET x=1"'],
+  ['an alias that is also an article', 'psql -c "UPDATE accounts a SET x=1"'],
+  ['a qualified target', 'psql -c "UPDATE users u SET u.x = 1"'],
+  ['quoted names', `psql -c 'UPDATE "users" "u" SET "full name" = 1'`],
+  ['a backtick target', "mysql -e 'UPDATE `db`.`users` `u` SET `u`.`x` = 1'"],
+  ['a bracket target', 'sqlcmd -Q "UPDATE [dbo].[users] AS [u] SET [u].[x]=1"'],
+  ['a target with a letter outside ASCII', 'psql -c "UPDATE users u SET año = 1"'],
+  ['a compound assignment', 'sqlcmd -Q "UPDATE users u SET x+=1"'],
+  ['a bracket target with a space', 'sqlcmd -Q "UPDATE users u SET u.[first name] = 1"'],
+  ['a column list of bracket and backtick names with spaces', "mysql -e 'UPDATE users u SET ([first name], `last name`) = (1, 2)'"],
+  ['a column list over several lines', 'psql -c "UPDATE public.users u SET (\n  u.a,\n  u.b\n) = (1, 2)"'],
+]) test(`[sql-alias] still blocked: ${name}`, async () => stops(command, 'sql-no-where'));
+
+// ---- a statement that names its table by an alias does not hide the next one ----
+for (const [name, command] of [
+  ['template literals with no semicolons', "node - <<'EOF'\ndb.query(`UPDATE users u SET x=1 WHERE u.id=1`)\ndb.query(`DELETE FROM sessions`)\nEOF"],
+  ['psql \\g', "psql <<'SQL'\nUPDATE users u SET x=1 WHERE u.id=1 \\g\nDELETE FROM sessions \\g\nSQL"],
+  ['sqlplus /', "sqlplus me <<'SQL'\nUPDATE users AS u SET x=1 WHERE u.id=1\n/\nUPDATE accounts SET y=2\n/\nSQL"],
+]) {
+  test(`[sql-alias-next] still blocked: ${name}`, async () => stops(command, 'sql-no-where'));
+}
+test('[sql-alias-next] allowed: both statements have a WHERE', async () => passes("psql <<'SQL'\nUPDATE users u SET x=1 WHERE u.id=1 \\g\nDELETE FROM sessions WHERE id=2 \\g\nSQL"));
+
+// ---- git reads no option after `--`; a branch name there still counts ----
+for (const [name, command] of [
+  ['a path named --hard', 'git reset -- --hard'],
+  ['a list pattern named -d', 'git branch --list -- main -d'],
+  ['a list pattern named -D', 'git branch --list -- main -D'],
+  ['a list pattern named --delete', 'git branch --list -- main --delete'],
+]) test(`[options-end] allowed: ${name}`, async () => passes(command));
+test('[options-end] a subagent reset of a path named --hard is not a hard reset in the shipped config', async () => {
+  const r = await shipped('git reset -- --hard', { agent: 'worker' });
+  assert.deepEqual([r.status, r.stdout, r.log.map((l) => [l.rule, l.verdict])], [0, '', [['subagent-git', 'would-deny']]]);
+});
+for (const [name, command, rule] of [
+  ['-d before -- and the name after it', 'git branch -d -- main', 'protected-branch-delete'],
+  ['--delete before -- and the name after it', 'git branch --delete -- develop', 'protected-branch-delete'],
+  ['-D before -- and the name after it', 'git branch -D -- master', 'protected-branch-delete'],
+  ['--hard before --', 'git reset --hard --', 'reset-hard'],
+]) test(`[options-end] still blocked: ${name}`, async () => stops(command, rule));
+
+// ---- the value of a global option of git is never read as another option ----
+for (const option of ['-C', '--git-dir', '--work-tree', '--namespace', '--attr-source']) {
+  test(`[clean-config] still blocked: the setting after a value of ${option} that looks like -c`, async () => stops(`git ${option} -c -c clean.requireForce=false clean -d`, 'git-clean'));
+}
+test('[clean-config] allowed: a value of --namespace that looks like the setting', async () => passes('git --namespace --config-env=clean.requireForce=V clean -d'));
+
+// ---- the log says what raised git-clean with a fixed word, and no command text ----
+for (const [trigger, command] of [
+  ['force-option', 'git clean -fd'],
+  ['force-option', 'git clean --force'],
+  ['force-option', 'git -c clean.requireForce=false clean -fd'],
+  ['setting-off', 'git -c clean.requireForce=false clean -d'],
+  ['setting-env', 'V=false git --config-env=clean.requireForce=V clean -d'],
+  ['setting-env', 'git --config-env clean.requireForce=V clean -d'],
+]) {
+  test(`[clean-trigger] ${trigger}: ${command}`, async () => {
+    const r = await send(command);
+    assert.deepEqual(r.log.filter((l) => l.rule === 'git-clean').map((l) => l.trigger), [trigger]);
+    assert.doesNotMatch(JSON.stringify(r.log), /requireForce|-fd/);
+  });
+}
+
+// ---- a modal or auxiliary verb is not a bare alias; with AS written, no word list applies ----
+for (const [name, command] of [
+  ['must', 'echo "Update scripts must set DEBUG=false"'],
+  ['should', 'gh issue comment 5 --body "Update jobs should set RETRIES=3"'],
+  ['will', 'echo "Update workflow will set RETRIES=3"'],
+]) test(`[sql-alias] allowed: prose with ${name} before set`, async () => passes(command));
+test('[sql-alias] allowed: a modal or auxiliary verb, or a time or condition word, is not a bare alias', async () => {
+  for (const word of ['will', 'Would', 'must', 'should', 'shall', 'can', 'could', 'may', 'might', 'do', 'does', 'did', 'is', 'are', 'was', 'were', 'has', 'have', 'had', 'before', 'after', 'when', 'if']) {
+    await passes(`echo "update jobs ${word} set x = 1"`);
+  }
+});
+for (const [name, command] of [
+  ['an article as the table before AS', 'psql -c "UPDATE a AS t SET x=1"'],
+  ['a determiner as the table before AS', 'psql -c "UPDATE other AS o SET x=1"'],
+  ['a modal verb as the alias after AS', 'psql -c "UPDATE users AS may SET x=1"'],
+  ['a linking word as the alias after AS', 'psql -c "UPDATE users AS that SET x=1"'],
+  ['a bare alias that starts like an auxiliary verb', 'psql -c "UPDATE orders isbn SET x=1"'],
+]) test(`[sql-alias] still blocked: ${name}`, async () => stops(command, 'sql-no-where'));
+
+// ---- the value of an option of git branch or git reset is neither an option nor the `--` that ends them ----
+for (const [name, command, rule] of [
+  ['--format takes the -- as its value', 'git branch --format -- -D main', 'protected-branch-delete'],
+  ['--sort takes the -- as its value', 'git branch --sort -- -D main', 'protected-branch-delete'],
+  ['--merged takes the -- as its value', 'git branch --merged -- -D main', 'protected-branch-delete'],
+  ['-u at the end of a cluster takes the -- as its value', 'git branch -qu -- -D main', 'protected-branch-delete'],
+  ['a shortened --sort before -- does not end the options', 'git branch --sor -- -D main', 'protected-branch-delete'],
+  ['a value attached with = takes no other word', 'git branch --sort=refname -D main', 'protected-branch-delete'],
+  ['a value attached to -u takes no other word', 'git branch -uorigin/x -d main', 'protected-branch-delete'],
+  ['--pathspec-from-file takes the -- as its value', 'git reset --pathspec-from-file -- --hard', 'reset-hard'],
+]) test(`[option-value] still blocked: ${name}`, async () => stops(command, rule));
+for (const [name, command] of [
+  ['a format of -d', 'git branch --list --format -d main'],
+  ['a sort key of -D', 'git branch --list --sort -D main'],
+  ['an upstream named -d', 'git branch -u -d main'],
+  ['a pathspec file named --hard', 'git reset --pathspec-from-file --hard'],
+]) test(`[option-value] allowed: ${name}`, async () => passes(command));
+test('[option-value] a subagent reset from a pathspec file named --hard is not a hard reset in the shipped config', async () => {
+  const r = await shipped('git reset --pathspec-from-file --hard', { agent: 'worker' });
+  assert.deepEqual([r.status, r.stdout, r.log.map((l) => [l.rule, l.verdict])], [0, '', [['subagent-git', 'would-deny']]]);
+});
+test('[option-value] git reads the word after each listed option as its value', () => {
+  const dir = fs.mkdtempSync(path.join(root, 'arity-'));
+  git(dir, 'init', '-q');
+  const branch = ['-u', '--set-upstream-to', '--contains', '--no-contains', '--with', '--without', '--merged', '--no-merged', '--points-at', '--sort', '--format', '--forked', '--delete-merged'];
+  const cases = [...branch.map((o) => ['branch', o]), ...['-U', '--pathspec-from-file', '--unified', '--inter-hunk-context'].map((o) => ['reset', o]), ...['-e', '--exclude'].map((o) => ['clean', '-n', o])];
+  assert.match(spawnGit(dir, ['branch', '--list', '--zzz-not-an-option']).stderr, /unknown (?:option|switch) [`']zzz/); // an option with no value
+  for (const words of cases) {
+    const r = spawnGit(dir, [...words, '--zzz-not-an-option']);
+    assert.doesNotMatch(r.stderr, /unknown (?:option|switch) [`']zzz/, words.join(' '));
+  }
+});
+
+// ---- the log names the force option only when git reads one ----
+for (const [trigger, command] of [
+  ['setting-off', 'git -c clean.requireForce=false clean -d -- -f'],
+  ['setting-off', 'git -c clean.requireForce=false clean -d -efoo'],
+  ['setting-off', 'git -c clean.requireForce=false clean -d -e -f'],
+  ['setting-off', 'git -c clean.requireForce=false clean -d --exclude -f'],
+  ['setting-env', 'git --config-env=clean.requireForce=V clean -d -- -f'],
+  ['force-option', 'git -c clean.requireForce=false clean -fekeep.txt'],
+  ['force-option', 'git clean -d -e -- -f'],
+  [undefined, 'git clean -d -- -f'],
+]) {
+  test(`[clean-trigger] ${trigger ?? 'no trigger, still blocked'}: ${command}`, async () => {
+    const r = await send(command);
+    assert.equal(problem(r, 'deny', 'git-clean'), '');
+    assert.deepEqual(r.log.filter((l) => l.rule === 'git-clean').map((l) => l.trigger), [trigger]);
+  });
+}
+
+// ---- long runs of unclosed brackets are read in linear time ----
+test('[sql-alias] unclosed brackets take about as long as plain text', async () => {
+  const timed = async (part) => {
+    const start = Date.now();
+    await passes(`psql -c '${part.repeat(40000)}'`);
+    return Date.now() - start;
+  };
+  const plain = await timed('update b b set x');
+  const brackets = await timed('update b b set [');
+  assert.ok(brackets < plain + 2000, `plain ${plain} ms, brackets ${brackets} ms`);
+});
+test('[sql-alias] still blocked: a bracket name of 128 characters, the longest SQL Server takes', async () => stops(`sqlcmd -Q "UPDATE users u SET [${'a'.repeat(128)}] = 1"`, 'sql-no-where'));
+
+// ---- a test fixture runs git only in its own folder, whatever repository variables the tests were started with ----
+test('[fixture-env] fixture git ignores the repository variables of the caller', () => {
+  const own = fs.mkdtempSync(path.join(root, 'own-'));
+  const other = fs.mkdtempSync(path.join(root, 'other-'));
+  git(other, 'init', '-q');
+  const names = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_COMMON_DIR'];
+  const saved = names.map((k) => process.env[k]);
+  Object.assign(process.env, { GIT_DIR: `${other}/.git`, GIT_WORK_TREE: other, GIT_INDEX_FILE: `${other}/.git/index`, GIT_OBJECT_DIRECTORY: `${other}/.git/objects`, GIT_COMMON_DIR: `${other}/.git` });
+  try {
+    git(own, 'init', '-q');
+    assert.ok(fs.existsSync(path.join(own, '.git')));
+    assert.equal(fs.realpathSync.native(spawnGit(own, ['rev-parse', '--show-toplevel']).stdout.trim()), fs.realpathSync.native(own));
+  } finally {
+    names.forEach((k, i) => { if (saved[i] === undefined) delete process.env[k]; else process.env[k] = saved[i]; });
+  }
 });

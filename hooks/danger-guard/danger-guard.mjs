@@ -21,6 +21,18 @@ const UNRESOLVED = /[$%`]/; // a variable left in a path: the target is unknown
 const GLOB = /[*?[]/;
 const EXPANDS = /[$%`*?[{]/; // a word the shell may expand or split: its final text is not the text written
 const SQL = /\b(?:delete\s+from\s+[^\s;]+|update\s+[^\s;]+\s+set\b)[^;]*/gi;
+// An UPDATE may name its table by an alias (`users u`, `users AS u`). Two free words before `set` also read as prose, so that form counts
+// only when a name or a column list is assigned after SET and neither word ends in a dot. Without AS, the table is also not an article,
+// determiner or pronoun, and the alias is not a linking, modal or auxiliary word. It has an expression of its own, so a match of it never
+// takes the place of a match of SQL.
+const SQL_NAME = /[\w.$"`[\]]+/.source;
+// A name that is assigned to: any letter, and bracket or backtick names with spaces in them. Their length is bounded (SQL Server takes
+// 128 characters), so a long run of unclosed brackets is not scanned to its end from every `update`.
+const SQL_TARGET = /(?:\[[^\]\r\n]{0,128}\]|`[^`\r\n]{0,128}`|[\w.$"]|[^\x00-\x7F\s])+/.source;
+const SQL_COLUMNS = String.raw`\(\s*${SQL_TARGET}(?:\s*,\s*${SQL_TARGET})*\s*\)`;
+const NOT_A_TABLE = 'the|a|an|this|that|these|those|my|our|your|his|her|its|their|all|each|every|both|some|any|no|another|other|it|them|me|us|him';
+const NOT_AN_ALIAS = 'set|and|or|then|to|that|which|but|will|would|must|should|shall|can|could|may|might|do|does|did|is|are|was|were|has|have|had|before|after|when|if';
+const SQL_ALIASED = new RegExp(String.raw`\bupdate\s+(?:${SQL_NAME}(?<!\.)\s+as\s+|(?!(?:${NOT_A_TABLE})\s)${SQL_NAME}(?<!\.)\s+(?!(?:${NOT_AN_ALIAS})\b))${SQL_NAME}(?<!\.)\s+set(?=\s+${SQL_TARGET}(?:\s*=|[-+*/%&|^]=)|\s*${SQL_COLUMNS}\s*=)[^;]*`, 'gi');
 // shortcut: quotes are SQL-standard ('' and "" doubled), no backslash escapes; an unterminated quote or comment is left as is.
 const QUOTED_OR_COMMENT = /'(?:[^']|'')*'|"(?:[^"]|"")*"|\/\*[\s\S]*?\*\//g;
 const hollow = (text) => text.replace(QUOTED_OR_COMMENT, (m) => (m[0] === '/' ? ' ' : m[0] + m[0])); // text in a literal or comment is not SQL
@@ -60,6 +72,47 @@ const dryRun = (rest, shorts, longs) => {
     }
   }
   return dry;
+};
+
+// Options of git branch, reset and clean whose value may be the next word: that word is neither an option nor the `--` that ends them.
+// `short` is a cluster that ends in the letter taking the value (letters after it would be the value).
+const VALUE_OPTIONS = {
+  branch: { short: /^-[^-ut]*u$/, long: ['--set-upstream-to', '--contains', '--no-contains', '--with', '--without', '--merged', '--no-merged', '--points-at', '--sort', '--format', '--forked', '--delete-merged'] },
+  reset: { short: /^-[^-]*U$/, long: ['--pathspec-from-file', '--unified', '--inter-hunk-context'] },
+  clean: { short: /^-[^-e]*e$/, long: ['--exclude'] },
+};
+
+// The words git reads as options. A shortened long option is not read as taking a value; a `--` right after one is only not trusted to
+// end the options, so nothing behind it is missed.
+const optionWords = (rest, { short, long }) => {
+  const options = [];
+  for (let i = 0; i < rest.length && rest[i] !== '--'; i++) {
+    const a = rest[i];
+    options.push(a);
+    if (long.includes(a) || short.test(a) || (rest[i + 1] === '--' && a.length > 2 && long.some((o) => o.startsWith(a)))) i++;
+  }
+  return options;
+};
+
+// Options of git before the subcommand whose value is the next word, as in gitArgs: that value is never read as an option.
+const GIT_VALUE_OPTIONS = new Set(['-C', '--git-dir', '--work-tree', '--namespace', '--attr-source']);
+
+// `clean.requireForce` set to anything but true makes `git clean` delete without -f. The last setting wins; a value that comes from the
+// environment (--config-env) cannot be read here, so it counts as off. Returns what turned it off, for the log, or ''.
+const cleanNeedsNoForce = (globals) => {
+  let cause = '';
+  for (let i = 0; i < globals.length; i++) {
+    const a = globals[i];
+    if (GIT_VALUE_OPTIONS.has(a)) { i++; continue; }
+    const attached = a.startsWith('--config-env=');
+    const fromEnv = attached || a === '--config-env';
+    if (a !== '-c' && !fromEnv) continue;
+    const setting = /^clean\.requireforce(?:=(.*))?$/is.exec(attached ? a.slice('--config-env='.length) : globals[++i] ?? '');
+    if (!setting) continue;
+    if (fromEnv) cause = 'setting-env';
+    else cause = setting[1] === undefined || /^(?:true|yes|on|[1-9]\d*)$/i.test(setting[1]) ? '' : 'setting-off';
+  }
+  return cause;
 };
 
 // The options of `git commit` read in order, each with its arity: the value of an option is never an option, and nothing after `--` is
@@ -136,10 +189,10 @@ function analyze(ctx) {
   const command = typeof input.tool_input?.command === 'string' ? input.tool_input.command : '';
   const parsed = parse(command, input.tool_name === 'PowerShell' ? 'powershell' : 'sh');
   const found = new Map();
-  const add = (rule, verdict, reason, recover, subject) => {
+  const add = (rule, verdict, reason, recover, subject, trigger) => {
     const line = OWNER_RULES.has(rule) ? `# kaizen-allow ${rule}: "<owner words>", the owner's own words in quotes` : `"# kaizen-allow ${rule}: <reason>"`;
     const exception = isMain ? ` With the owner's agreement the main thread may start the command with the line ${line}.` : '';
-    if (!found.has(rule)) found.set(rule, { verdict, reason, recover: `${recover}${verdict === 'info' ? '' : exception}`, subject });
+    if (!found.has(rule)) found.set(rule, { verdict, reason, recover: `${recover}${verdict === 'info' ? '' : exception}`, subject, trigger });
   };
   if (parsed.unknown) add('unknown-command', 'ask', 'The command runs another command line this guard cannot read.', 'run the plain command without the wrapper, or ask the owner.');
 
@@ -191,15 +244,23 @@ function analyze(ctx) {
     const { sub, rest, dirs, workTree } = gitArgs(c.argv);
     const letters = rest.filter((a) => /^-[A-Za-z]+$/.test(a)).join('');
     const long = (re) => rest.some((a) => re.test(a));
+    const options = Object.hasOwn(VALUE_OPTIONS, sub) ? optionWords(rest, VALUE_OPTIONS[sub]) : [];
     if (!isMain && SUBAGENT_GIT.has(sub)) add('subagent-git', 'deny', `A subagent may not run git ${sub}.`, 'ask the orchestrator to run it; workers never commit, push or move history.');
     if (sub === 'commit' ? commitSkipsHooks(rest) : long(/^--no-verify$/)) add('no-verify', 'deny', 'Git hooks must not be skipped.', 'run the command without --no-verify and fix what the hooks report.');
     if (sub === 'push' && isMain && !dryRun(rest, 'nfuvq', ['--dry-run', '--force', '--set-upstream', '--verbose', '--quiet'])) {
       if (letters.includes('f') || long(/^--force(?:-with-lease|-if-includes)?(?:=|$)/) || rest.some((a) => /^\+[^+]/.test(a))) add('force-push', 'deny', 'A force push rewrites the remote history.', 'do not force push; ask the owner and quote the owner words in the hatch reason.');
       else add('push', 'deny', 'A push needs the owner.', 'ask the owner; the hatch reason must quote the owner words.');
     }
-    if (sub === 'reset' && isMain && long(/^--hard$/)) add('reset-hard', 'deny', 'git reset --hard throws away uncommitted work.', 'use git reset --soft or git stash, or move the work to a backup first.');
-    if (sub === 'clean' && (letters.includes('f') || long(/^--force$/)) && !dryRun(rest, 'nfdxXq', ['--dry-run', '--force', '--quiet'])) add('git-clean', 'deny', 'git clean -f deletes untracked files for good.', 'run git clean -n to list them and delete named files one by one.');
-    if (sub === 'branch' && (letters.includes('D') || ((letters.includes('d') || long(/^--delete$/)) && (letters.includes('f') || long(/^--force$/))))
+    if (sub === 'reset' && options.includes('--hard')) add('reset-hard', 'deny', 'git reset --hard throws away uncommitted work.', isMain ? 'use git reset --soft or git stash, or move the work to a backup first.' : 'ask the orchestrator; a subagent has no hatch.');
+    if (sub === 'clean' && !dryRun(rest, 'nfdxXq', ['--dry-run', '--force', '--quiet'])) {
+      const off = cleanNeedsNoForce(c.argv.slice(1, c.argv.length - rest.length - 1));
+      if (off || letters.includes('f') || long(/^--force$/)) { // any word with an f raises; the log names the force option only when git reads one
+        const forced = options.some((a) => a === '--force' || /^-[A-Za-df-z]*f/.test(a)); // after -e, the rest of a cluster is its value
+        add('git-clean', 'deny', 'git clean deletes untracked files for good.', 'run git clean -n to list them and delete named files one by one.', undefined, forced ? 'force-option' : off || undefined);
+      }
+    }
+    // git also drops a merged branch with -d. -u and -t take an attached value, so a `d` after them belongs to that value.
+    if (sub === 'branch' && options.some((a) => a === '--delete' || (/^-[A-Za-z]+$/.test(a) && (a.includes('D') || a.split(/[ut]/)[0].includes('d'))))
       && rest.some((a) => PROTECTED_BRANCHES.has(a.replace(/^refs\/heads\//, '')))) add('protected-branch-delete', 'deny', 'Deleting a protected branch.', 'keep main, master, developer and develop; ask the owner.');
     if (sub === 'add') {
       const base = dirs.reduce((b, d) => normalizePath(d, { cwd: b }), cwd);
@@ -385,7 +446,7 @@ function analyze(ctx) {
     else kill(c);
     if (stdinWait(c, k)) add('stdin-wait', 'deny', 'This command reads standard input and nothing feeds it, so it waits forever.', 'give it its input: a heredoc (<<\'EOF\' ... EOF), a pipe, a < file, or a file operand; to write a file, use the Write tool.');
     if (c.name !== 'git' && !(c.name === 'wsl' && !c.unreadable) && !sqlData(c, k)) { // an unwrapped wsl only holds its program's words, which are scanned on the program
-      const stmt = [...c.argv.slice(1), ...c.heredocs].flatMap((text) => [...hollow(text).matchAll(SQL)]);
+      const stmt = [...c.argv.slice(1), ...c.heredocs].flatMap((text) => [SQL, SQL_ALIASED].flatMap((re) => [...hollow(text).matchAll(re)]));
       if (stmt.some((m) => !/\bwhere\b/i.test(m[0].replace(/--[^\n]*/g, ' ')))) add('sql-no-where', 'deny', 'DELETE or UPDATE without a WHERE clause.', 'add a WHERE clause that names the rows, or run it on a copy first.');
     }
   }
