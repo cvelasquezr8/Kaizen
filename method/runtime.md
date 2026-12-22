@@ -52,3 +52,8 @@ Write one when the owner announces a session change, or when the context reaches
 - Inside double-quoted shell text, backticks run commands. Use single quotes.
 - A background `codex exec` needs stdin closed (`< /dev/null`) or it waits forever.
 - On macOS, set shell variables in the shell profile; there is no user registry.
+
+## Sandbox
+- Optional: Claude Code's shell sandbox, on macOS, Linux and WSL2. It is not available on native Windows: use WSL2 there.
+- Turn it on only with `sandbox.enabled` and `sandbox.failIfUnavailable` both `true`: Claude Code then exits at startup when the sandbox cannot start; without the second, commands run unsandboxed. Linux and WSL2 need `bubblewrap` and `socat` first.
+- It replaces no guard: it limits shell commands, not file tools, MCP servers or hooks.

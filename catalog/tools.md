@@ -24,3 +24,9 @@ Evidence date: 2026-12-04 (767 transcripts, last 60 days). Use = what was measur
 | `run-validator` | own. published: Kaizen tools/run-validator (Node, no dependencies); installed copy: ~/.claude/kaizen/tools/run-validator | At a task close: runs a task row's validator command, compares its output with the row's Expected literals, records the run per row and exits 0 pass, 1 fail, 3 could not run. | Command: `node tools/run-validator/run-validator.mjs <plan.md> [<row>...]` or `<item-dir> <task-id> [<row>...]`, options `--cwd <dir>`, `--timeout <s>`, `--out <dir>` (see its README); needs `bash` on PATH; exit 0 pass, 1 fail, 3 could not run (never done), 2 usage | Not measured (new) | own | Done is decided by the command's real output, not by a reading of it. |
 
 Project-specific tools stay in their project, out of Kaizen.
+
+Claude Code's built-in sandbox is `untouched`: optional on macOS, Linux and WSL2 (not available on native Windows: use WSL2 there). Docs: https://code.claude.com/docs/en/sandboxing ; keys: https://code.claude.com/docs/en/settings-reference#sandbox-settings
+- Keys: `sandbox.enabled` and `sandbox.failIfUnavailable: true`. Without the second, commands run unsandboxed when the sandbox cannot start.
+- It limits shell commands and their child processes only; file tools, hooks and local MCP servers run outside. It replaces no guard and is not a security boundary.
+- Most files and many credentials stay readable unless denied (`sandbox.credentials`, `sandbox.filesystem.denyRead`).
+- A command can be retried outside unless `sandbox.allowUnsandboxedCommands: false`; `sandbox.excludedCommands` and `!` commands still run outside.
