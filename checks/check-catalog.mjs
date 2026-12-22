@@ -1,5 +1,6 @@
 // Read-only validator for the Kaizen catalog. No dependencies.
-// KAIZEN_ROOT overrides the repo root (default: the parent of this folder).
+// Usage: node checks/check-catalog.mjs [<repo root>]
+// The argument wins over KAIZEN_ROOT, which overrides the default repo root (the parent of this folder).
 // KAIZEN_CATALOG_DIR overrides the catalog folder (used for mutation tests on a copy).
 // KAIZEN_THIRD_PARTY_JSON (optional) points at an external third-party skills list; unset skips that comparison.
 // When it is set, that file and the companion plugins list (KAIZEN_PLUGINS_JSON, default <list dir>/../config/claude/plugins.json) must load.
@@ -9,7 +10,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const home = os.homedir();
-const root = process.env.KAIZEN_ROOT || path.resolve(fileURLToPath(new URL("..", import.meta.url)));
+const root = process.argv[2] || process.env.KAIZEN_ROOT || path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 const dir = process.env.KAIZEN_CATALOG_DIR || path.join(root, "catalog");
 const thirdPartyJson = process.env.KAIZEN_THIRD_PARTY_JSON;
 const pluginsJson = process.env.KAIZEN_PLUGINS_JSON || (thirdPartyJson ? path.join(path.dirname(thirdPartyJson), "..", "config", "claude", "plugins.json") : "");
@@ -76,8 +77,10 @@ const DECISIONS = {
     "worker-report": "own-new",
     "instructions-log": "own-new",
     "precompact-nudge": "own-new",
+    "edit-collision": "own-new",
+    "item-tasks": "own-new",
   },
-  tools: { ...mk("keep", "memcheck watchdog item-context"), ...mk("own", "finding-verifier codex-audit memory-fallback doctor install metrics audit-packet session-archive plan-lint surprise-audit compliance factory-report run-validator"), "db read-only helper": "keep" },
+  tools: { ...mk("keep", "memcheck watchdog item-context"), ...mk("own", "finding-verifier codex-audit memory-fallback doctor install metrics audit-packet session-archive plan-lint surprise-audit compliance factory-report run-validator hub judge risk-tier scratch-ledger skill-scan"), "db read-only helper": "keep" },
 };
 
 // Parse the first contiguous table of a file: cells split on " | " after trimming outer pipes.
@@ -233,6 +236,23 @@ for (const f of files) for (const r of table[f]) {
   if (!fs.existsSync(path.join(dir, "..", "skills", m[1], "SKILL.md"))) pubBad.push(`${f}:${first(r)} -> skills/${m[1]}/SKILL.md`);
 }
 report(!pubBad.length, `published rows: ${pubCount} checked, ${pubBad.length} without skills/<name>/SKILL.md${pubBad.length ? " [" + pubBad.join("; ") + "]" : ""}`);
+
+// (i) every folder under hooks/ and tools/ has a row in its catalog file, found by the Source cell.
+// A link counts as a folder and is never followed; a folder with no entries is ignored.
+const NOT_COMPONENTS = ["lib", "fixtures"]; // shared code and test data
+const unlisted = [];
+let folderCount = 0;
+for (const f of ["hooks", "tools"]) {
+  if (!fs.existsSync(path.join(root, f))) { report(false, `component folders: missing folder ${f}/`); continue; }
+  for (const e of fs.readdirSync(path.join(root, f), { withFileTypes: true })) {
+    if (!(e.isDirectory() || e.isSymbolicLink()) || NOT_COMPONENTS.includes(e.name)) continue;
+    if (e.isDirectory() && !fs.readdirSync(path.join(root, f, e.name)).length) continue;
+    folderCount++;
+    const source = new RegExp(`${f}/${e.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w-])`);
+    if (!table[f].some((r) => source.test(r[1] || ""))) unlisted.push(`${f}/${e.name}`);
+  }
+}
+report(!unlisted.length, `component folders: ${folderCount} checked, ${unlisted.length} without a catalog row${unlisted.length ? " [" + unlisted.join(", ") + "]" : ""}`);
 
 // CRLF only
 const lf = files.filter((f) => /(^|[^\r])\n/.test(read(`${dir}/${f}.md`)));

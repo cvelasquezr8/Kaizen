@@ -68,7 +68,7 @@ test("a hook shipped in enforce mode is not described as log mode", () => {
 // The checker run on a profile the test builds: HOME and USERPROFILE point at a fresh folder, never the real one.
 const repo = fileURLToPath(new URL("..", import.meta.url));
 const PROFILE = { skills: ".claude/skills", agents: ".claude/agents", settings: ".claude/settings.json", mcp: ".claude.json" };
-function runOnProfile(t, { missing = [], settings = "{}", claudeJson = "{}" } = {}) {
+function runOnProfile(t, { missing = [], settings = "{}", claudeJson = "{}", vars = {}, args = [] } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "kaizen-catalog-home-"));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   fs.mkdirSync(path.join(home, ".claude"));
@@ -78,7 +78,7 @@ function runOnProfile(t, { missing = [], settings = "{}", claudeJson = "{}" } = 
   if (!missing.includes("mcp")) fs.writeFileSync(path.join(home, PROFILE.mcp), claudeJson);
   // Variable names are case-insensitive on Windows, so a differently-cased inherited key must go too.
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(home|userprofile|kaizen_third_party_json|kaizen_plugins_json|kaizen_catalog_dir|kaizen_root)$/i.test(k)));
-  const r = spawnSync(process.execPath, [path.join(repo, "checks", "check-catalog.mjs")], { encoding: "utf8", env: { ...env, HOME: home, USERPROFILE: home, KAIZEN_ROOT: repo } });
+  const r = spawnSync(process.execPath, [path.join(repo, "checks", "check-catalog.mjs"), ...args], { encoding: "utf8", env: { ...env, HOME: home, USERPROFILE: home, KAIZEN_ROOT: repo, ...vars } });
   const lines = r.stdout.split(/\r?\n/).filter(Boolean);
   return { r, lines, skips: lines.filter((l) => l.startsWith("SKIP ") && l.endsWith("missing)")) };
 }
@@ -119,4 +119,150 @@ test("a .claude.json holding null still fails the run, and is not mistaken for a
   const x = runOnProfile(t, { claudeJson: "null" });
   assert.notEqual(x.r.status, 0);
   assert.ok(!x.lines.some((l) => l.startsWith("SKIP mcp")), x.r.stdout);
+});
+
+// Every folder under hooks/ and tools/ needs a row in its catalog file. The fixture root holds those folders, each
+// with one file; the catalog read is the repo's own unless a test gives another.
+function folderRoot(t, folders) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "kaizen-catalog-root-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  for (const f of folders) {
+    fs.mkdirSync(path.join(root, f), { recursive: true });
+    fs.writeFileSync(path.join(root, f, "entry.mjs"), "");
+  }
+  if (fs.existsSync(path.join(root, "tools"))) fs.writeFileSync(path.join(root, "tools", "loose-file.mjs"), "");
+  return root;
+}
+function runOnRoot(t, root, { catalog = path.join(repo, "catalog"), env = root, args = [] } = {}) {
+  const x = runOnProfile(t, { missing: Object.keys(PROFILE), vars: { KAIZEN_ROOT: env, KAIZEN_CATALOG_DIR: catalog }, args });
+  return { ...x, line: x.lines.find((l) => / component folders: /.test(l)) ?? "" };
+}
+const runOnFolders = (t, folders, options) => runOnRoot(t, folderRoot(t, folders), options);
+const LISTED = ["hooks/danger-guard", "tools/memcheck", "hooks/lib", "hooks/fixtures", "tools/lib", "tools/fixtures"];
+
+test("folders with a row, and the excluded lib and fixtures folders, pass", (t) => {
+  const x = runOnFolders(t, LISTED);
+  assert.match(x.line, /^PASS component folders: 2 checked, 0 without a catalog row$/, x.r.stdout);
+  assert.equal(x.r.status, 0, x.r.stdout);
+});
+
+// tools/codex is a prefix of a listed tool, and tools/danger-guard is listed only in the other catalog file.
+for (const folder of ["hooks/unlisted-hook", "tools/unlisted-tool", "tools/codex", "tools/danger-guard"]) {
+  test(`${folder} with no row in its catalog file fails the run and is named`, (t) => {
+    const x = runOnFolders(t, [...LISTED, folder]);
+    assert.equal(x.line, `FAIL component folders: 3 checked, 1 without a catalog row [${folder}]`, x.r.stdout);
+    assert.equal(x.r.status, 1);
+    assert.equal(x.lines.at(-1), "CATALOG FAIL");
+  });
+}
+
+const failsNaming = (x, line) => {
+  assert.equal(x.line, line, x.r.stdout + x.r.stderr);
+  assert.equal(x.r.stderr, "");
+  assert.equal(x.r.status, 1);
+  assert.equal(x.lines.at(-1), "CATALOG FAIL");
+};
+
+// The dot of tools/h.b would match the listed tools/hub; the other names are not valid patterns.
+for (const folder of ["tools/h.b", "tools/a(b", "tools/c++", "tools/[x"]) {
+  test(`${folder} is matched as a literal name`, (t) => {
+    failsNaming(runOnFolders(t, [...LISTED, folder]), `FAIL component folders: 3 checked, 1 without a catalog row [${folder}]`);
+  });
+}
+
+// A catalog of its own: each file holds a header and the rows given as [Source, How].
+function catalogOf(t, rows) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kaizen-catalog-rows-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  for (const file of ["skills", "plugins", "agents", "mcp", "hooks", "tools"]) {
+    const lines = (rows[file] ?? []).map(([source, how], i) => `| row${i} | ${source} | when | ${how} | use | own | why |`);
+    fs.writeFileSync(path.join(dir, `${file}.md`), ["| Name | Source | When to use | How | Use | Decision | Why |", "| --- | --- | --- | --- | --- | --- | --- |", ...lines, ""].join("\r\n"));
+  }
+  return dir;
+}
+for (const [name, folder, rows] of [
+  ["a Source cell of the other catalog file", "tools/elsewhere", { hooks: [["tools/elsewhere", "how"]] }],
+  ["a cell other than Source", "tools/mentioned", { tools: [["own", "node tools/mentioned/run.mjs"]] }],
+  ["a Source path without the folder prefix", "tools/bare", { tools: [["skills/bare", "how"]] }],
+  ["a Source path in another letter case", "tools/casing", { tools: [["tools/Casing", "how"]] }],
+]) {
+  test(`${name} does not list ${folder}`, (t) => {
+    const catalog = catalogOf(t, { ...rows, tools: [["tools/memcheck", "how"], ...(rows.tools ?? [])] });
+    failsNaming(runOnFolders(t, ["hooks/lib", "tools/memcheck", folder], { catalog }), `FAIL component folders: 2 checked, 1 without a catalog row [${folder}]`);
+  });
+}
+
+test("a folder argument with an unlisted tool wins over a KAIZEN_ROOT that has none", (t) => {
+  const bad = folderRoot(t, [...LISTED, "tools/unlisted-tool"]);
+  failsNaming(runOnRoot(t, bad, { env: folderRoot(t, LISTED), args: [bad] }), "FAIL component folders: 3 checked, 1 without a catalog row [tools/unlisted-tool]");
+});
+
+test("a folder argument with every row wins over a KAIZEN_ROOT with an unlisted tool", (t) => {
+  const good = folderRoot(t, LISTED);
+  const x = runOnRoot(t, good, { env: folderRoot(t, [...LISTED, "tools/unlisted-tool"]), args: [good] });
+  assert.equal(x.line, "PASS component folders: 2 checked, 0 without a catalog row", x.r.stdout);
+  assert.equal(x.r.status, 0, x.r.stdout);
+});
+
+for (const gone of ["hooks", "tools"]) {
+  test(`a missing ${gone}/ folder fails the run and is named`, (t) => {
+    const root = folderRoot(t, LISTED.filter((f) => !f.startsWith(`${gone}/`)));
+    const x = runOnRoot(t, root);
+    assert.equal(x.r.stderr, "");
+    assert.ok(x.lines.includes(`FAIL component folders: missing folder ${gone}/`), x.r.stdout);
+    assert.equal(x.r.status, 1);
+    assert.equal(x.lines.at(-1), "CATALOG FAIL");
+  });
+}
+
+// "junction" needs no special rights on Windows and is ignored elsewhere. Neither target may be looked at:
+// one is an empty folder, the other does not exist.
+for (const [kind, target] of [["an empty folder", "empty-target"], ["a missing folder", "no-target"]]) {
+  test(`a linked folder under tools/ pointing at ${kind} needs its row`, (t) => {
+    const root = folderRoot(t, LISTED);
+    fs.mkdirSync(path.join(root, "empty-target"));
+    fs.symlinkSync(path.join(root, target), path.join(root, "tools", "linked-tool"), "junction");
+    failsNaming(runOnRoot(t, root), "FAIL component folders: 3 checked, 1 without a catalog row [tools/linked-tool]");
+  });
+}
+
+test("a folder with no entries is ignored", (t) => {
+  const root = folderRoot(t, LISTED);
+  for (const f of ["hooks/old-hook", "tools/old-tool"]) fs.mkdirSync(path.join(root, f));
+  const x = runOnRoot(t, root);
+  assert.equal(x.line, "PASS component folders: 2 checked, 0 without a catalog row", x.r.stdout);
+  assert.equal(x.r.status, 0, x.r.stdout);
+});
+
+test("a folder holding only an empty folder still needs its row", (t) => {
+  const root = folderRoot(t, LISTED);
+  fs.mkdirSync(path.join(root, "tools", "node_modules", "empty"), { recursive: true });
+  failsNaming(runOnRoot(t, root), "FAIL component folders: 3 checked, 1 without a catalog row [tools/node_modules]");
+});
+
+test("the scratch-ledger row puts a refused add under exit 2, as its README does", () => {
+  const row = read("catalog/tools.md").split(/\r?\n/).find((l) => l.startsWith("| `scratch-ledger` |"));
+  assert.match(read("tools/scratch-ledger/README.md"), /`2` usage error or a refused add/);
+  assert.match(row, /, 2 usage error or a refused add \|/);
+});
+
+test("every folder under hooks/ and tools/ of this repo has its catalog row", (t) => {
+  const x = runOnProfile(t, { missing: Object.keys(PROFILE) });
+  assert.match(x.r.stdout, /^PASS component folders: \d+ checked, 0 without a catalog row\r?$/m);
+  assert.equal(x.r.status, 0, x.r.stdout);
+});
+
+// A mod is a skills/ folder with a plugin manifest and no SKILL.md; its hooks module puts it in catalog/hooks.md.
+test("every mod has a row in catalog/hooks.md", () => {
+  const skills = path.join(repo, "skills");
+  const mods = fs.readdirSync(skills).filter((n) => fs.existsSync(path.join(skills, n, ".claude-plugin", "plugin.json")) && !fs.existsSync(path.join(skills, n, "SKILL.md")));
+  assert.ok(mods.length >= 2, `found ${mods.length}`);
+  assert.deepEqual(mods.filter((n) => !catalogRows.some((r) => new RegExp(`skills/${n}(?![\\w-])`).test(r[1] || ""))), []);
+});
+
+test("the danger-guard row names every rule that is enforced as shipped", () => {
+  const shipped = Object.entries(guardModes["danger-guard"].rules).filter(([, mode]) => mode === "enforce").map(([rule]) => rule);
+  const listed = /set to enforce \(([^)]*)\)/.exec(rowFor(catalogRows, "danger-guard").join(" "))?.[1] ?? "";
+  // process-kill is enforced in danger-guard.mjs itself, so guards.default.json does not list it.
+  assert.deepEqual((listed.match(/[a-z]+(-[a-z]+)+/g) ?? []).sort(), [...shipped, "process-kill"].sort());
 });
