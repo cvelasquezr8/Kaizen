@@ -547,3 +547,62 @@ test('17 open pre-accepts the first-run dialogs in the worker profile; when it c
   assert.equal(partial.code, 0, 'the pane still opens');
   assert.deepEqual(partial.lines.slice(1), [`WARN trust not pre-accepted: checkout keys outside the trust roots: ${path.win32.resolve(above.base, 'work').replace(/\\/g, '/')}`]);
 });
+
+test('18 the trust roots come from KAIZEN_HUB_TRUST_ROOTS under any spelling of the name; every other key and project of the worker config stays', async () => {
+  const ctx = world();
+  delete ctx.deps.trustRoots;
+  ctx.deps.env = { kaizen_hub_trust_roots: `${D}\\kaizen-no-such-root;${ctx.base}` };
+  const file = path.join(ctx.home, '.claude-worker', '.claude.json');
+  fs.writeFileSync(file, JSON.stringify({ numStartups: 4, projects: { other: { hasTrustDialogAccepted: false } } }));
+  const r = await go(ctx, openArgs(ctx, 'T1'));
+  assert.equal(r.code, 0);
+  assert.equal(r.lines.length, 1, 'a pre-accept that worked prints nothing');
+  const doc = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.equal(doc.numStartups, 4);
+  assert.deepEqual(doc.projects.other, { hasTrustDialogAccepted: false });
+  assert.equal(doc.projects[path.win32.resolve(ctx.cwd('T1')).replace(/\\/g, '/')].hasTrustDialogAccepted, true);
+});
+
+test('19 a failed open prints its ERROR line and then the trust WARN line, and exits 1', async () => {
+  const ctx = world({ noPane: true });
+  delete ctx.deps.trustRoots;
+  ctx.deps.env = {};
+  const r = await go(ctx, openArgs(ctx, 'T1'));
+  assert.equal(r.code, 1);
+  assert.match(r.lines[0], /^ERROR T1: /);
+  assert.deepEqual(r.lines.slice(1), ['WARN trust not pre-accepted: no trust roots (set KAIZEN_HUB_TRUST_ROOTS)']);
+});
+
+test('20 only an open that gets to start a pane touches the worker config; the main profile is never written', async () => {
+  const configOf = (ctx) => path.join(ctx.home, '.claude-worker', '.claude.json');
+  const untouched = (ctx) => {
+    assert.equal(fs.readFileSync(configOf(ctx), 'utf8'), '{}');
+    assert.deepEqual(fs.readdirSync(path.dirname(configOf(ctx))), ['.claude.json'], 'no backup and no temp file');
+  };
+
+  const low = world({ memory: 2 });
+  assert.deepEqual(await go(low, openArgs(low, 'T1')), { code: 2, lines: ['QUEUED T1: memory low'] });
+  untouched(low);
+
+  const refused = world();
+  refused.deps.accounts = async () => ({ ok: false, reason: 'bad output' });
+  assert.equal((await go(refused, openArgs(refused, 'T2'))).code, 1);
+  untouched(refused);
+
+  const dry = world();
+  const preview = await go(dry, openArgs(dry, 'T3', ['--dry-run']));
+  assert.match(preview.lines[0], /^DRY RUN T3 /);
+  untouched(dry);
+
+  // A config dir that is the main profile still opens the pane, says so, and leaves that profile alone.
+  const main = world();
+  const mainDir = path.join(main.home, '.claude');
+  fs.mkdirSync(mainDir, { recursive: true });
+  fs.writeFileSync(path.join(mainDir, '.claude.json'), '{}');
+  const r = await go(main, openArgs(main, 'T4', ['--config-dir', mainDir]));
+  assert.equal(r.code, 0);
+  assert.match(r.lines[0], /^OPENED T4 /);
+  assert.deepEqual(r.lines.slice(1), ['WARN trust not pre-accepted: the config dir is the main profile']);
+  assert.equal(fs.readFileSync(path.join(mainDir, '.claude.json'), 'utf8'), '{}');
+  assert.deepEqual(fs.readdirSync(mainDir), ['.claude.json']);
+});

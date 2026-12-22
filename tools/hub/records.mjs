@@ -394,10 +394,18 @@ const realIo = {
   read: (p) => { try { return fs.readFileSync(p, 'utf8'); } catch (e) { return absent(e); } },
 };
 
+// WSL git writes a drive folder as `/mnt/<letter>/...`; claude records the same folder under its Windows path.
+const WSL_DRIVE = /^\/mnt\/([A-Za-z])(?=\/|$)(.*)$/;
+const resolveGitPath = (base, p) => {
+  const drive = WSL_DRIVE.exec(p);
+  return drive ? path.win32.resolve(`${drive[1].toUpperCase()}:${drive[2] || '/'}`) : path.win32.resolve(base, p);
+};
+
 /**
  * The config keys claude may read for a session started in `cwd`, in this order and without repeats: the folder itself, the top
  * folder of the git checkout it lies in, and the root claude keys that checkout by. A `.git` file names the git dir (`gitdir:
- * <path>`, resolved against the checkout, so a POSIX path written by WSL git lands on the same `\\wsl.localhost\<distro>` share);
+ * <path>`, resolved against the checkout, so a POSIX path written by WSL git lands on the same `\\wsl.localhost\<distro>` share,
+ * except `/mnt/<letter>/...`, which is the drive `<LETTER>:`);
  * its `commondir` file, when there is one, leads to the common git dir. The root is that common git dir, or the folder above it
  * when it is a `.git` folder. Spelling is kept, except that a drive letter is capitalized: claude compares keys as written. `io` is
  * `{ kind(p), read(p) }`, for tests; a read or stat error other than "not there" is thrown. A git dir that `allowed(p)` refuses is not
@@ -414,9 +422,9 @@ export function trustKeys(cwd, io = realIo, allowed = () => true) {
       keys.push(configKey(d));
       const gitdir = /^gitdir:\s*(.+?)\s*$/m.exec(io.read(dotGit) ?? '')?.[1];
       if (gitdir) {
-        const gitDir = path.win32.resolve(d, gitdir);
+        const gitDir = resolveGitPath(d, gitdir);
         const commonDir = allowed(gitDir) ? io.read(path.win32.join(gitDir, 'commondir'))?.trim() : null;
-        const common = commonDir ? path.win32.resolve(gitDir, commonDir) : gitDir;
+        const common = commonDir ? resolveGitPath(gitDir, commonDir) : gitDir;
         keys.push(configKey(path.win32.basename(common).toLowerCase() === '.git' ? path.win32.dirname(common) : common));
       }
       break;
@@ -469,20 +477,37 @@ function isMainProfile(configDir, deps) {
 }
 
 // claude takes the directory `<file>.lock` while it saves its config. The launcher takes the same lock, waits a bounded time for
-// it, and never removes a lock it did not create. Returns what `fn` returns, or the reason it did not run.
+// it, and never removes a lock it did not create: the folder it made is recorded (file id and change time) and only a folder that
+// still matches is removed, so a lock another process made after breaking ours as stale stays. A lock that cannot be recorded is
+// removed at once and `fn` does not run. Returns `{ problem, leftover }`: what `fn` returns or the reason it did not run, and,
+// when the lock could not be checked or removed after `fn`, the reason it may still be there (else null).
 async function withConfigLock(file, deps, fn) {
   const lock = `${file}.lock`;
   const f = deps.trustFs ?? fs;
   const now = deps.now ?? Date.now;
   const end = now() + (deps.configLockWaitMs ?? CONFIG_LOCK_WAIT_MS);
+  const stamp = () => { const s = f.statSync(lock, { bigint: true }); return `${s.ino}:${s.mtimeNs}`; };
   for (;;) {
     try { f.mkdirSync(lock); break; } catch (e) {
       if (e.code !== 'EEXIST') throw e;
-      if (now() >= end) return 'worker config is locked';
+      if (now() >= end) return { problem: 'worker config is locked', leftover: null };
       await (deps.sleep ?? sleepReal)(deps.pollMs ?? BASE.pollMs);
     }
   }
-  try { return await fn(); } finally { try { f.rmdirSync(lock); } catch { /* already gone */ } }
+  let mine;
+  try { mine = stamp(); } catch {
+    // Just made, so still ours: without its record it could not be told from another process's lock later.
+    try { f.rmdirSync(lock); } catch { /* the reason below already says the lock is in doubt */ }
+    return { problem: 'worker config lock could not be checked', leftover: null };
+  }
+  let problem;
+  let leftover = null;
+  try { problem = await fn(); } finally {
+    try { if (stamp() === mine) f.rmdirSync(lock); } catch (e) {
+      if (e.code !== 'ENOENT') leftover = `worker config lock left behind (${e.code})`;
+    }
+  }
+  return { problem, leftover };
 }
 
 // Read, modify, write a temp file, rename it over the config, read it back. Every other key and field stays as it was; the text
@@ -531,9 +556,11 @@ async function writeTrust(file, keys, deps) {
  * `hasClaudeMdExternalIncludesWarningShown`) in `<configDir>/.claude.json` for every key of `trustKeys(cwd)` that lies under a trust
  * root, so the pane's claude asks nothing before it starts. Returns `{ keys, warning }`: the keys now accepted and null, or no keys
  * and why nothing was written (`no trust roots ...`, `<cwd> is outside the trust roots`, `the config dir is the main profile`,
- * `worker config is locked`, `worker config file ...`, `worker config ... after the write`, `pre-accept failed: ...`). Keys of the
- * checkout that lie outside the roots are not written but reported: `keys` holds the written ones and `warning` is `checkout keys
- * outside the trust roots: <keys>`. It never throws.
+ * `worker config is locked`, `worker config lock could not be checked`, `worker config file ...`,
+ * `worker config ... after the write`, `pre-accept failed: ...`). Keys of the checkout that lie outside the roots are not written
+ * but reported: `keys` holds the written ones and `warning` is `checkout keys outside the trust roots: <keys>`. A config lock that
+ * may still be there after a written config is reported the same way, `worker config lock left behind (<error code>)`, after the
+ * other one and `; ` when both apply. It never throws.
  * `deps`: `trustRoots` (else KAIZEN_HUB_TRUST_ROOTS of `env`, default `process.env`), `homeDir`, `now`, `sleep`, `pollMs`,
  * `configLockWaitMs` (default 3 s); for tests, `trustIo` (a file system for trustKeys) and `trustFs` (the fs of the config write).
  */
@@ -547,9 +574,10 @@ export async function preAcceptTrust({ cwd, configDir, deps = {} }) {
     const keys = wanted.filter((k) => underRoot(k, roots));
     const dropped = wanted.filter((k) => !keys.includes(k));
     const file = path.join(configDir, '.claude.json');
-    const problem = await withConfigLock(file, deps, () => writeTrust(file, keys, deps));
+    const { problem, leftover } = await withConfigLock(file, deps, () => writeTrust(file, keys, deps));
     if (problem) return { keys: [], warning: problem };
-    return { keys, warning: dropped.length > 0 ? `checkout keys outside the trust roots: ${dropped.join(', ')}` : null };
+    const notes = [dropped.length > 0 ? `checkout keys outside the trust roots: ${dropped.join(', ')}` : null, leftover];
+    return { keys, warning: notes.filter(Boolean).join('; ') || null };
   } catch (e) {
     return { keys: [], warning: `pre-accept failed: ${e.message}` };
   }

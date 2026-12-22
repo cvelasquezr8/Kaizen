@@ -1030,3 +1030,333 @@ test('45 a git dir outside the trust roots is reported as a dropped key and its 
   assert.deepEqual(seen.filter((p) => /remote-host/i.test(p)), [], 'nothing under the remote share was read');
   assert.deepEqual(trustKeys(`${WS}/x`, io, (p) => !/remote-host/i.test(p)), [`${WS}/x`, '//remote-host.invalid/share/x']);
 });
+
+// Wraps the real fs so a test can watch or change what the config write does. `hook(op, args)` runs before the real call.
+const spyFs = (hook) => new Proxy(fs, { get: (target, name) => (typeof target[name] === 'function' && typeof name === 'string' ? (...args) => { const out = hook(name, args); return out === undefined ? target[name](...args) : out.value; } : target[name]) });
+
+test('46 the launcher never removes a config lock it does not own: a replacement taken after a stale takeover stays', async () => {
+  const bed = trustBed({ projects: {} });
+  const lock = `${bed.file}.lock`;
+  // While the write runs, another process breaks our lock as stale and takes its own (new folder, different time).
+  const trustFs = spyFs((op) => {
+    if (op !== 'renameSync') return undefined;
+    fs.rmdirSync(lock);
+    fs.mkdirSync(lock);
+    const later = new Date(Date.now() + 60_000);
+    fs.utimesSync(lock, later, later);
+    return undefined;
+  });
+  const { deps } = trustDeps({ trustRoots: [bed.base], homeDir: bed.home, trustFs });
+  await preAcceptTrust({ cwd: bed.cwd, configDir: bed.cfgDir, deps });
+  assert.ok(fs.existsSync(lock), 'the lock of the other process is still there');
+
+  // The lock this launcher took itself is removed when it is done.
+  fs.rmdirSync(lock);
+  const mine = trustBed({ projects: {} });
+  const { deps: plain } = trustDeps({ trustRoots: [mine.base], homeDir: mine.home });
+  assert.equal((await preAcceptTrust({ cwd: mine.cwd, configDir: mine.cfgDir, deps: plain })).warning, null);
+  assert.equal(fs.existsSync(`${mine.file}.lock`), false, 'its own lock is gone after the write');
+});
+
+test('47 a checkout whose git dir is a WSL /mnt/<drive>/ path is keyed by the Windows path claude records', () => {
+  const letter = D[0].toLowerCase();
+  const io = fakeIo({
+    [`${D}/ws/wt/.git`]: `gitdir: /mnt/${letter}/ws/main/.git/worktrees/wt\n`,
+    [`${D}/ws/main/.git/worktrees/wt/commondir`]: '../..\n',
+    [`${D}/ws/sub/.git`]: `gitdir: /mnt/${letter.toUpperCase()}/ws/main/.git/modules/sub`,
+    [`${WS}/y/.git`]: `gitdir: /mnt/${letter}/ws/main/.git/worktrees/wt`,
+    [`${WS}/z/.git`]: 'gitdir: /mnt/wsl/g',
+  });
+  assert.deepEqual(trustKeys(`${D}/ws/wt`, io), [`${D}/ws/wt`, `${D}/ws/main`], 'a linked worktree: the main checkout on the drive');
+  assert.deepEqual(trustKeys(`${D}/ws/sub`, io), [`${D}/ws/sub`, `${D}/ws/main/.git/modules/sub`], 'a submodule: its git dir on the drive, whatever the letter case');
+  assert.deepEqual(trustKeys(`${WS}/y`, io), [`${WS}/y`, `${D}/ws/main`], 'the same mapping for a checkout on the WSL share');
+  assert.deepEqual(trustKeys(`${WS}/z`, io), [`${WS}/z`, '//wsl.localhost/Ubuntu/mnt/wsl/g'], 'a /mnt folder that is not a drive letter stays on the share');
+
+  // The same on a real file system: a worktree whose .git file was written by WSL git.
+  const base = path.join(root, `mnt-${++trustCounter}`);
+  const main = path.join(base, 'main');
+  const gitDir = path.join(main, '.git', 'worktrees', 'wt');
+  const wt = path.join(base, 'wt');
+  fs.mkdirSync(gitDir, { recursive: true });
+  fs.mkdirSync(wt, { recursive: true });
+  fs.writeFileSync(path.join(gitDir, 'commondir'), '../..\n');
+  const { root: driveRoot } = path.win32.parse(gitDir);
+  const posix = `/mnt/${driveRoot[0].toLowerCase()}/${path.win32.relative(driveRoot, gitDir).replace(/\\/g, '/')}`;
+  fs.writeFileSync(path.join(wt, '.git'), `gitdir: ${posix}\n`);
+  const capital = (k) => k.replace(/^[a-z]:/, (d) => d.toUpperCase());
+  assert.deepEqual(trustKeys(wt), [capital(configKey(wt)), capital(configKey(main))]);
+});
+
+test('48 the config is never written without the lock: not while another process holds it, not when it cannot be taken', async () => {
+  const ops = [];
+  const watch = (lock) => spyFs((op, args) => {
+    if (['writeFileSync', 'renameSync', 'rmSync'].includes(op)) ops.push([op, fs.existsSync(lock)]);
+    return undefined;
+  });
+  // Every write and rename of a normal run happens while the lock folder exists.
+  const bed = trustBed({ projects: {} });
+  const { deps } = trustDeps({ trustRoots: [bed.base], homeDir: bed.home, trustFs: watch(`${bed.file}.lock`) });
+  assert.equal((await preAcceptTrust({ cwd: bed.cwd, configDir: bed.cfgDir, deps })).warning, null);
+  assert.ok(ops.length >= 3, `${ops.length} writes seen`);
+  assert.deepEqual(ops.filter(([, locked]) => !locked), [], 'a write without the lock');
+
+  // Another process holds the lock all through the wait, and hands it to a third at once whenever it lets go: nothing is written.
+  const busy = trustBed({ projects: {} });
+  const lock = `${busy.file}.lock`;
+  fs.mkdirSync(lock);
+  const text = busy.text();
+  ops.length = 0;
+  const { deps: busyDeps } = trustDeps({ trustRoots: [busy.base], homeDir: busy.home, trustFs: watch(lock) });
+  const sleep = busyDeps.sleep;
+  busyDeps.sleep = async (ms) => { await sleep(ms); fs.rmdirSync(lock); fs.mkdirSync(lock); };
+  assert.match((await preAcceptTrust({ cwd: busy.cwd, configDir: busy.cfgDir, deps: busyDeps })).warning, /worker config is locked/);
+  assert.deepEqual(ops, [], 'no write at all');
+  assert.equal(busy.text(), text);
+  assert.deepEqual(fs.readdirSync(busy.cfgDir).sort(), ['.claude.json', '.claude.json.lock']);
+
+  // The lock folder cannot be made (not "already there"): that is a warning, not a write without a lock.
+  const refused = trustBed({ projects: {} });
+  const refusedText = refused.text();
+  const denied = spyFs((op, args) => (op === 'mkdirSync' && String(args[0]).endsWith('.lock') ? (() => { throw Object.assign(new Error('operation not permitted'), { code: 'EPERM' }); })() : undefined));
+  const { deps: refusedDeps } = trustDeps({ trustRoots: [refused.base], homeDir: refused.home, trustFs: denied });
+  const answer = await preAcceptTrust({ cwd: refused.cwd, configDir: refused.cfgDir, deps: refusedDeps });
+  assert.match(answer.warning, /^pre-accept failed: operation not permitted/);
+  assert.equal(refused.text(), refusedText);
+  assert.deepEqual(fs.readdirSync(refused.cfgDir), ['.claude.json']);
+});
+
+test('49 the config is replaced by renaming a complete temp file and read back afterwards', async () => {
+  const bed = trustBed({ projects: { keep: { a: 1 } } });
+  const oldText = bed.text();
+  const calls = [];
+  let atRename = null;
+  const trustFs = spyFs((op, args) => {
+    if (op === 'writeFileSync') calls.push(['write', path.resolve(String(args[0])) === path.resolve(bed.file) ? 'config' : 'other']);
+    if (op === 'renameSync') {
+      calls.push(['rename', path.resolve(String(args[1])) === path.resolve(bed.file) ? 'config' : 'other']);
+      atRename = { config: bed.text(), temp: JSON.parse(fs.readFileSync(args[0], 'utf8')) };
+    }
+    return undefined;
+  });
+  const { deps } = trustDeps({ trustRoots: [bed.base], homeDir: bed.home, trustFs });
+  assert.equal((await preAcceptTrust({ cwd: bed.cwd, configDir: bed.cfgDir, deps })).warning, null);
+  assert.deepEqual(calls, [['write', 'other'], ['write', 'other'], ['rename', 'config']], 'the backup and the temp file are written; the config itself only by the rename');
+  assert.equal(atRename.config, oldText, 'until the rename the old text is in place');
+  assert.equal(atRename.temp.projects[configKey(bed.cwd)].hasTrustDialogAccepted, true, 'the temp file is complete before the rename');
+
+  // Another writer replaces the file right after the rename and drops the flags: the read-back says so.
+  const raced = trustBed({ projects: {} });
+  const racing = spyFs((op, args) => {
+    if (op !== 'renameSync') return undefined;
+    fs.renameSync(...args);
+    fs.writeFileSync(raced.file, JSON.stringify({ projects: {} }));
+    return { value: undefined };
+  });
+  const { deps: racedDeps } = trustDeps({ trustRoots: [raced.base], homeDir: raced.home, trustFs: racing });
+  const answer = await preAcceptTrust({ cwd: raced.cwd, configDir: raced.cfgDir, deps: racedDeps });
+  assert.deepEqual([answer.keys, answer.warning], [[], 'worker config changed during the write']);
+});
+
+test('50 a folder that only shares the start of a trust root name is outside it, as a working folder and as a checkout key', async () => {
+  const bed = trustBed({ projects: {} });
+  const text = bed.text();
+  const { deps } = trustDeps({ trustRoots: [bed.ws], homeDir: bed.home });
+  const sibling = path.join(bed.base, 'ws-other', 'x');
+  const answer = await preAcceptTrust({ cwd: sibling, configDir: bed.cfgDir, deps });
+  assert.deepEqual(answer.keys, []);
+  assert.match(answer.warning, /is outside the trust roots$/);
+  assert.equal(bed.text(), text);
+
+  const io = fakeIo({ [`${WS}/x/.git`]: 'gitdir: ../../ws-evil/g' });
+  const { deps: shareDeps } = trustDeps({ trustRoots: [WS], homeDir: bed.home, trustIo: io });
+  const checkout = await preAcceptTrust({ cwd: `${WS}/x`, configDir: bed.cfgDir, deps: shareDeps });
+  assert.deepEqual(checkout.keys, [`${WS}/x`]);
+  assert.equal(checkout.warning, 'checkout keys outside the trust roots: //wsl.localhost/Ubuntu/home/u/ws-evil/g');
+});
+
+test('51 a refused open (accounts, memory, cap, live task, live folder) leaves the worker config as it was', async () => {
+  const check = async (setup, task, expected) => {
+    const bed = trustBed({ projects: {} });
+    const ctx = world(newHub(), { deps: { trustRoots: [bed.ws], homeDir: bed.home }, ...setup.options });
+    setup.seed?.(ctx, bed);
+    const before = fs.readdirSync(bed.cfgDir).map((n) => [n, fs.readFileSync(path.join(bed.cfgDir, n), 'utf8')]);
+    const r = await open(ctx, task, bed.cwd, { configDir: bed.cfgDir });
+    const want = typeof expected === 'function' ? expected(bed) : expected;
+    assert.deepEqual(reasonOf(r), want);
+    assert.deepEqual(fs.readdirSync(bed.cfgDir).map((n) => [n, fs.readFileSync(path.join(bed.cfgDir, n), 'utf8')]), before, `${want[1]}: the config and its folder are untouched`);
+    assert.equal(ctx.spawns.length, 0);
+  };
+  await check({ options: { accounts: () => ({ ok: false, reason: 'same identity' }) } }, 'N', ['error', 'accounts: same identity']);
+  await check({ options: { memory: 2 } }, 'N', ['queued', 'memory low']);
+  await check({ seed: (ctx) => seedReady(ctx, 4) }, 'N', ['queued', 'cap 4 reached']);
+  await check({ seed: (ctx) => seedReady(ctx, 1) }, 'R1', ['queued', 'task R1 already live']);
+  await check({
+    seed: (ctx, bed) => { ctx.alive(1); ctx.aliveClaude(51); put(ctx.hub, 'R1', readyRec('R1', bed.cwd, 'L', 0, 1, 51)); },
+  }, 'N', (bed) => ['queued', `live session on ${bed.cwd}`]);
+});
+
+test('52 a rename that fails for a moment (EPERM, EBUSY, EACCES) is retried; a lasting or other failure leaves no temp file and says why', async () => {
+  const flaky = (code, failures, log) => spyFs((op, args) => {
+    if (op !== 'renameSync') return undefined;
+    log.push(code);
+    if (log.length <= failures) throw Object.assign(new Error(`${code}: busy`), { code });
+    return undefined;
+  });
+  for (const code of ['EPERM', 'EBUSY', 'EACCES']) {
+    const bed = trustBed({ projects: {} });
+    const log = [];
+    const { clock, deps } = trustDeps({ trustRoots: [bed.base], homeDir: bed.home, trustFs: flaky(code, 2, log) });
+    const answer = await preAcceptTrust({ cwd: bed.cwd, configDir: bed.cfgDir, deps });
+    assert.equal(answer.warning, null, code);
+    assert.equal(log.length, 3, `${code}: two failures, then the rename that works`);
+    assert.ok(clock.slept >= 100, `${code}: it waited between tries`);
+    assert.deepEqual(JSON.parse(bed.text()).projects[configKey(bed.cwd)], NEW_ENTRY);
+    assert.deepEqual(fs.readdirSync(bed.cfgDir).sort(), ['.claude.json', '.claude.json.kaizen.bak']);
+  }
+  // Still busy after five tries: a warning, the old config in place, no temp file.
+  const stuck = trustBed({ projects: {} });
+  const text = stuck.text();
+  const tries = [];
+  const { deps: stuckDeps } = trustDeps({ trustRoots: [stuck.base], homeDir: stuck.home, trustFs: flaky('EBUSY', 99, tries) });
+  const failed = await preAcceptTrust({ cwd: stuck.cwd, configDir: stuck.cfgDir, deps: stuckDeps });
+  assert.match(failed.warning, /^pre-accept failed: EBUSY: busy/);
+  assert.equal(tries.length, 5);
+  assert.equal(stuck.text(), text);
+  assert.deepEqual(fs.readdirSync(stuck.cfgDir).sort(), ['.claude.json', '.claude.json.kaizen.bak'], 'the temp file and the lock are removed');
+  // Any other error is not retried.
+  const other = trustBed({ projects: {} });
+  const once = [];
+  const { deps: otherDeps } = trustDeps({ trustRoots: [other.base], homeDir: other.home, trustFs: flaky('EIO', 99, once) });
+  assert.match((await preAcceptTrust({ cwd: other.cwd, configDir: other.cfgDir, deps: otherDeps })).warning, /^pre-accept failed: EIO/);
+  assert.equal(once.length, 1);
+});
+
+test('53 the main profile is refused under another case or with a trailing slash, and a missing worker folder is only a warning', async () => {
+  const bed = trustBed({ projects: {} });
+  const mainDir = path.join(bed.home, '.claude');
+  fs.mkdirSync(mainDir, { recursive: true });
+  fs.writeFileSync(path.join(mainDir, '.claude.json'), '{}');
+  for (const dir of [mainDir.toUpperCase(), `${mainDir}${path.sep}`, `${mainDir}/`, path.join(mainDir, '.')]) {
+    const { deps } = trustDeps({ trustRoots: [bed.base], homeDir: bed.home });
+    assert.match((await preAcceptTrust({ cwd: bed.cwd, configDir: dir, deps })).warning, /main profile/, dir);
+  }
+  assert.equal(fs.readFileSync(path.join(mainDir, '.claude.json'), 'utf8'), '{}');
+
+  const gone = path.join(bed.base, 'no-such-worker');
+  const { deps } = trustDeps({ trustRoots: [bed.base], homeDir: bed.home });
+  const answer = await preAcceptTrust({ cwd: bed.cwd, configDir: gone, deps });
+  assert.deepEqual(answer.keys, []);
+  assert.match(answer.warning, /^pre-accept failed: /);
+  assert.equal(fs.existsSync(gone), false, 'nothing is created');
+});
+
+const failWith = (code) => { throw Object.assign(new Error(code), { code }); };
+
+test('54 a config lock that cannot be checked right after it is made is removed at once and nothing is written', async () => {
+  const bed = trustBed({ projects: {} });
+  const lock = `${bed.file}.lock`;
+  const text = bed.text();
+  const writes = [];
+  let stats = 0;
+  const trustFs = spyFs((op, args) => {
+    if (op === 'writeFileSync' || op === 'renameSync') writes.push(op);
+    return op === 'statSync' && String(args[0]) === lock && ++stats === 1 ? failWith('EIO') : undefined;
+  });
+  const { deps } = trustDeps({ trustRoots: [bed.base], homeDir: bed.home, trustFs });
+  const answer = await preAcceptTrust({ cwd: bed.cwd, configDir: bed.cfgDir, deps });
+  assert.deepEqual(answer, { keys: [], warning: 'worker config lock could not be checked' });
+  assert.deepEqual(writes, [], 'no write at all');
+  assert.equal(bed.text(), text);
+  assert.deepEqual(fs.readdirSync(bed.cfgDir), ['.claude.json'], 'the lock it had just made is gone');
+});
+
+test('55 a config lock that cannot be checked or removed after the write is reported, and the write stands', async () => {
+  // `hook(lock)` builds the fault; `roots(bed)` is the trust root of the run.
+  const run = async (hook, roots = (bed) => bed.base) => {
+    const bed = trustBed({ projects: {} });
+    const lock = `${bed.file}.lock`;
+    const { deps } = trustDeps({ trustRoots: [roots(bed)], homeDir: bed.home, trustFs: spyFs(hook(lock)) });
+    const answer = await preAcceptTrust({ cwd: bed.cwd, configDir: bed.cfgDir, deps });
+    return { bed, lock, answer, projects: JSON.parse(bed.text()).projects };
+  };
+  // The first stat records the lock that was just made; the second one is the check before its removal.
+  const statFails = (lock) => { let stats = 0; return (op, args) => (op === 'statSync' && String(args[0]) === lock && ++stats === 2 ? failWith('EIO') : undefined); };
+  const rmdirFails = (lock) => (op, args) => (op === 'rmdirSync' && String(args[0]) === lock ? failWith('EPERM') : undefined);
+  for (const [hook, code] of [[statFails, 'EIO'], [rmdirFails, 'EPERM']]) {
+    const { bed, lock, answer, projects } = await run(hook);
+    assert.deepEqual(answer, { keys: [configKey(bed.cwd), configKey(bed.repo)], warning: `worker config lock left behind (${code})` });
+    assert.deepEqual(projects[configKey(bed.cwd)], NEW_ENTRY);
+    assert.deepEqual(projects[configKey(bed.repo)], NEW_ENTRY);
+    assert.ok(fs.existsSync(lock), `${code}: the lock it could not remove is still there`);
+  }
+
+  // A lock folder that is gone by then is not left behind, whether the check or the removal finds it missing.
+  const goneAtStat = (lock) => (op) => { if (op === 'renameSync') fs.rmdirSync(lock); return undefined; };
+  const goneAtRmdir = (lock) => (op, args) => {
+    if (op !== 'rmdirSync' || String(args[0]) !== lock) return undefined;
+    fs.rmdirSync(lock);
+    return failWith('ENOENT');
+  };
+  for (const hook of [goneAtStat, goneAtRmdir]) assert.equal((await run(hook)).answer.warning, null);
+
+  // A dropped checkout key is still named next to it.
+  const both = await run(rmdirFails, (bed) => bed.cwd);
+  assert.equal(both.answer.warning, `checkout keys outside the trust roots: ${configKey(both.bed.repo)}; worker config lock left behind (EPERM)`);
+});
+
+test('56 a replacement config lock that matches ours in only one of file id and change time stays', async () => {
+  for (const same of ['mtimeNs', 'ino']) {
+    const bed = trustBed({ projects: {} });
+    const lock = `${bed.file}.lock`;
+    let first = null;
+    let replaced = false;
+    const trustFs = spyFs((op, args) => {
+      if (op === 'renameSync') {
+        fs.rmdirSync(lock);
+        fs.mkdirSync(lock);
+        replaced = true;
+      }
+      if (op !== 'statSync' || String(args[0]) !== lock) return undefined;
+      const now = fs.statSync(lock, { bigint: true });
+      if (first === null) first = now;
+      if (!replaced) return undefined;
+      // What the replacement reports: one part as recorded for our lock, the other one different.
+      const seen = same === 'ino' ? { ino: first.ino, mtimeNs: first.mtimeNs + 1_000_000_000n } : { ino: first.ino + 1n, mtimeNs: first.mtimeNs };
+      return { value: seen };
+    });
+    const { deps } = trustDeps({ trustRoots: [bed.base], homeDir: bed.home, trustFs });
+    assert.equal((await preAcceptTrust({ cwd: bed.cwd, configDir: bed.cfgDir, deps })).warning, null, same);
+    assert.ok(fs.existsSync(lock), `same ${same}: the replacement lock stays`);
+  }
+});
+
+test('57 only a leading /mnt/<letter>/ is a drive: one deeper in a WSL path stays on the share', () => {
+  const io = fakeIo({ [`${WS}/q/.git`]: 'gitdir: /home/u/mnt/c/repo/.git' });
+  assert.deepEqual(trustKeys(`${WS}/q`, io), [`${WS}/q`, '//wsl.localhost/Ubuntu/home/u/mnt/c/repo']);
+});
+
+test('58 an absolute /mnt/<letter>/ commondir is the drive too', () => {
+  const posix = `/mnt/${D[0].toLowerCase()}/ws/main/.git`;
+  const io = fakeIo({
+    [`${D}/ws/wt/.git`]: `gitdir: ${posix}/worktrees/wt`,
+    [`${D}/ws/main/.git/worktrees/wt/commondir`]: `${posix}\n`,
+  });
+  assert.deepEqual(trustKeys(`${D}/ws/wt`, io), [`${D}/ws/wt`, `${D}/ws/main`]);
+});
+
+test('59 the read-back wants every flag, as true, on every key', async () => {
+  const all = { hasTrustDialogAccepted: true, hasClaudeMdExternalIncludesApproved: true, hasClaudeMdExternalIncludesWarningShown: true };
+  // The second read is the read-back: it shows the first key complete and `entry` under the second one.
+  const run = async (entry) => {
+    const bed = trustBed({ projects: {} });
+    const back = JSON.stringify({ projects: { [configKey(bed.cwd)]: all, [configKey(bed.repo)]: entry } });
+    let reads = 0;
+    const trustFs = { ...fs, readFileSync: (p, ...rest) => (path.resolve(String(p)) === path.resolve(bed.file) && ++reads === 2 ? back : fs.readFileSync(p, ...rest)) };
+    const { deps } = trustDeps({ trustRoots: [bed.base], homeDir: bed.home, trustFs });
+    return (await preAcceptTrust({ cwd: bed.cwd, configDir: bed.cfgDir, deps })).warning;
+  };
+  assert.equal(await run(all), null);
+  for (const entry of [{ ...all, hasClaudeMdExternalIncludesWarningShown: false }, { hasTrustDialogAccepted: true }, { ...all, hasClaudeMdExternalIncludesApproved: 'yes' }]) {
+    assert.equal(await run(entry), 'worker config changed during the write', JSON.stringify(entry));
+  }
+});

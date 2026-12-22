@@ -28,10 +28,10 @@ node tools/hub/open-worker.mjs verify-probe --item <dir> --run latest|<id> --ban
   `hasClaudeMdExternalIncludesWarningShown` to true in `<config dir>/.claude.json` under `projects[<key>]` for the working folder, the
   top folder of the git checkout it lies in, and the root claude keys that checkout by (the common git dir of a linked worktree, or
   the folder above it when that is a `.git` folder; a POSIX `gitdir` written by WSL git resolves on the same `\\wsl.localhost\<distro>`
-  share). Keys are forward-slash paths spelled as given, with the drive letter in capitals as the pane shell gives it. Only folders under a trust root are written: `KAIZEN_HUB_TRUST_ROOTS`, a
+  share, and a `/mnt/<letter>/...` one resolves on that drive). Keys are forward-slash paths spelled as given, with the drive letter in capitals as the pane shell gives it. Only folders under a trust root are written: `KAIZEN_HUB_TRUST_ROOTS`, a
   `;`-separated list of drive or UNC folders below a drive or share root (set it in the `env` block of the hub's settings). The
   main profile (`<home>/.claude`, the launcher's own `CLAUDE_CONFIG_DIR`, `<home>/.claude.json`) is never written. The write is a
-  read-modify-write under claude's own lock `<config>.lock` (waited for at most 3 s, never removed when another process holds it):
+  read-modify-write under claude's own lock `<config>.lock` (waited for at most 3 s, released only while it is still the one taken, never removed when another process holds it; claude itself may write without that lock after its own wait, which the launcher cannot prevent):
   every other key stays, the old text goes to `<config>.kaizen.bak`, a temp file is renamed over the config and read back. When it
   cannot run (no root, folder outside the roots, main profile, lock busy, missing or broken config) the pane still opens and `open`
   prints `WARN trust not pre-accepted: <reason>` after its answer. A key of the checkout that lies outside the roots (for example a
@@ -39,6 +39,11 @@ node tools/hub/open-worker.mjs verify-probe --item <dir> --run latest|<id> --ban
   root compares case-insensitively, except below a `\\wsl.localhost\<distro>` share, which is case-sensitive; a config dir that
   resolves to a main profile folder (junction, short name, `:` stream spelling) counts as the main profile; and a read error other than
   "not found" while looking for the checkout keys is a failed pre-accept, not an absent file.
+  A lock that cannot be checked right after it is made is removed and nothing is written (`worker config lock could not be checked`);
+  one that cannot be checked or removed after a written config is named like a dropped key, as
+  `worker config lock left behind (<error code>)`. A folder lock has no atomic remove-if-mine, so a takeover landing between the last
+  ownership check and the removal (microseconds) can still be removed; claude only takes over a lock it judges stale and the launcher
+  holds it for milliseconds.
 - `--dry-run` prints the wt.exe command for the live panes (`DRY RUN ...` and the command) and changes nothing: no lock, record,
   script, pane, event or manifest, and neither the accounts nor the memory check runs.
 - `--run <id>` tags the pane (`KAIZEN_PANE=<id>-<task>`) and writes `<item>/hub/runs/<id>.json` (`{ run, start }`) at the first event.
