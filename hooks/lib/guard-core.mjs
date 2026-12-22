@@ -40,7 +40,9 @@ const testBudgetMs = () => { const n = Math.floor(Number(process.env.KAIZEN_GUAR
 const LOCK_WAIT_MS = 3000;
 const LOCK_STALE_MS = 10000;
 const HATCH_LOG_MAX = 200;
-const RUN_LOG_MAX = 10 * 1024 * 1024; // past this size runs.jsonl moves to runs.1.jsonl (one generation kept)
+// Past this size runs.jsonl moves to runs.1.jsonl (one generation kept). The liveness check judges a 7-day window, so one
+// generation must hold 7 days: a busy day wrote 62,208 run lines (10.9 MB), and 96 MB holds 7 such days with room to spare.
+const RUN_LOG_MAX = 96 * 1024 * 1024;
 const SLOW_RUN_MS = 2000; // a run over this gets slow: true: node start plus the rules ran far longer than a normal call (the hook timeout is 15 s)
 
 class InfraFailure extends Error {}

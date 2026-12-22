@@ -734,3 +734,178 @@ test('request: a request in a later text block, after a <system-reminder> block,
   const r = await run(goWorld({ transcripts: { [S]: [{ ...ask(S, hours(3), 'q1'), message: { role: 'user', content: blocks } }] } }));
   assert.match(lineOf(r, 'skill:go-testing'), /^DORMANT liveness-skill:go-testing: request q1 /);
 });
+
+// The run logs can hold a week of guard lines, tens of megabytes: the check reads them in pieces and keeps little of each.
+const RUN_PARTS = ['g1', 'g2', 'commit-guard', 'publish-guard', 'danger-guard', 'codex-guard', 'install-gate'];
+const guardLine = (msAgo, component, call) => JSON.stringify({ time: iso(msAgo), session: '00000000-0000-4000-8000-000000000001', component, toolUseId: `toolu_${String(call).padStart(24, '0')}`, ms: 42, verdict: 'allow' });
+const logDirOf = (w) => path.join(w.home, '.claude', 'kaizen', 'logs');
+// About `bytes` of guard lines, oldest first, spread from `from` to `to` milliseconds ago; one tool call leaves a line per guard.
+function bigLog(file, bytes, from, to, firstCall) {
+  const count = Math.round(bytes / (guardLine(from, 'danger-guard', 0).length + 1));
+  const fd = fs.openSync(file, 'w');
+  try {
+    for (let i = 0; i < count; i += 1000) {
+      const chunk = [];
+      for (let j = i; j < Math.min(i + 1000, count); j++) chunk.push(guardLine(from - Math.floor(((from - to) * j) / count), RUN_PARTS[j % RUN_PARTS.length], firstCall + Math.floor(j / RUN_PARTS.length)));
+      fs.writeSync(fd, `${chunk.join('\n')}\n`);
+    }
+  } finally { fs.closeSync(fd); }
+}
+// Runs liveness in its own process with a capped heap, and fails it if a run log is ever read as one string or in a
+// piece over 1 MB.
+const CAPPED_CHILD = `
+import fs from 'node:fs';
+const read = fs.readFileSync;
+fs.readFileSync = (file, ...rest) => { if (typeof file === 'number' || /runs(\\.1)?\\.jsonl$/.test(String(file))) throw new Error('a run log was read as one string'); return read(file, ...rest); };
+const readPiece = fs.readSync;
+fs.readSync = (fd, buffer, offset, length, ...rest) => { const n = typeof offset === 'object' && offset ? offset.length ?? buffer.length : length ?? buffer.length; if (n > (1 << 20)) throw new Error('a run log was read in a piece over 1 MB'); return readPiece(fd, buffer, offset, length, ...rest); };
+const { liveness } = await import(${JSON.stringify(new URL('./liveness.mjs', import.meta.url).href)});
+console.log((await liveness(JSON.parse(process.argv[1]))).lines.join('\\n'));
+`;
+
+test('a 50 MB run log inside the window is read in bounded memory, never as one string', () => {
+  const w = world({ transcripts: { [S]: bash('t1', hours(1)) } });
+  try {
+    fs.mkdirSync(logDirOf(w), { recursive: true });
+    bigLog(path.join(logDirOf(w), 'runs.1.jsonl'), 25 << 20, days(6), days(3), 0);
+    bigLog(path.join(logDirOf(w), 'runs.jsonl'), 25 << 20, days(3), hours(2), 100000);
+    fs.appendFileSync(path.join(logDirOf(w), 'runs.jsonl'), jsonl([run1('g1', 't1', hours(1)), run1('g2', 't1', hours(1))]));
+    const size = ['runs.jsonl', 'runs.1.jsonl'].reduce((sum, f) => sum + fs.statSync(path.join(logDirOf(w), f)).size, 0);
+    assert.ok(size >= 50e6, `fixture size ${size}`);
+    const r = spawnSync(process.execPath, ['--max-old-space-size=32', '--input-type=module', '-e', CAPPED_CHILD, JSON.stringify(w)], { encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr.slice(-800));
+    assert.match(r.stdout, /^OK liveness-hook:g1: live/m);
+    assert.match(r.stdout, /^OK liveness-hook:g2: live/m);
+  } finally {
+    fs.rmSync(w.home, { recursive: true, force: true });
+  }
+});
+
+test('run lines older than the window are not parsed, only the first one of a component is', async () => {
+  const old = Array.from({ length: 50 }, (_, i) => run1('g1', `old${i}`, days(9) - i * 1000));
+  const w = world({ logs: { runs: [...old, run1('g1', 'a', hours(2)), run1('g2', 'b', hours(2))] } });
+  const parse = JSON.parse;
+  let parsed = 0;
+  JSON.parse = (text, ...rest) => { if (String(text).includes('"toolUseId":"old')) parsed++; return parse(text, ...rest); };
+  let r;
+  try { r = await run(w); } finally { JSON.parse = parse; }
+  assert.equal(state(r, 'hook:g1'), 'OK');
+  assert.equal(parsed, 1);
+});
+
+test('a malformed run line older than the window is still UNKNOWN and names its line', async () => {
+  const torn = JSON.stringify(run1('g1', 'x', days(9))).slice(0, -1);
+  const r = await run(world({ logs: { runs: [run1('g1', 'w', days(9)), torn, run1('g1', 'a', hours(2)), run1('g2', 'b', hours(2))] } }));
+  assert.match(lineOf(r, 'hook:g1'), /^UNKNOWN liveness-hook:g1: runs\.jsonl line 2 is malformed/);
+});
+
+test('R1c: a rejected call whose run line is older than the window still counts as logged', async () => {
+  const r = await run(world({ ...TWO_BASH_GUARDS, logs: { runs: [run1('g1', 'older', days(9)), run1('g1', 't1', days(8)), run1('g3', 'x', hours(1))] }, transcripts: { [S]: rejectedCall('t1', hours(3)) } }));
+  assert.match(lineOf(r, 'hook:g1'), /^DORMANT liveness-hook:g1: trigger t1 /);
+  assert.match(lineOf(r, 'hook:g3'), /^DORMANT liveness-hook:g3: trigger t1 /);
+  assert.doesNotMatch(r.summary, /reached no hook/);
+});
+
+test('run lines split across reads, with multibyte text, CRLF ends and no final newline, all count', async () => {
+  const calls = Array.from({ length: 300 }, (_, i) => `${'\u00e9\u20ac'.repeat(60)}-${i}`);
+  const w = world({ comps: ['hook:g1'], transcripts: { [S]: calls.flatMap((id) => bash(id, hours(2))) } });
+  put(path.join(logDirOf(w), 'runs.jsonl'), calls.map((id) => JSON.stringify(run1('g1', id, hours(2)))).join('\r\n'));
+  const r = await run(w);
+  assert.match(lineOf(r, 'hook:g1'), /^OK liveness-hook:g1: live/);
+});
+
+test('a character split between two 64 KB reads still counts its run line', async () => {
+  const id = '\u20ac'.repeat(40);
+  const w = world({ comps: ['hook:g1'], transcripts: { [S]: bash(id, hours(2)) } });
+  const line = JSON.stringify(run1('g1', id, hours(2)));
+  const at = Buffer.byteLength(line.slice(0, line.indexOf('\u20ac'))) + 1; // the second byte of the first euro sign
+  const pad = (note) => JSON.stringify({ ...run1('g1', 'pad', hours(2)), note });
+  const fill = 65536 - at - Buffer.byteLength(pad('')) - 1;
+  const text = `${pad('x'.repeat(fill))}\n${line}\n`;
+  assert.equal(Buffer.from(text)[65536] & 0xc0, 0x80, 'the read boundary falls inside a character');
+  put(path.join(logDirOf(w), 'runs.jsonl'), text);
+  const r = await run(w);
+  assert.match(lineOf(r, 'hook:g1'), /^OK liveness-hook:g1: live/);
+});
+
+// A run line with more text before its closing brace.
+const withTail = (row, tail) => `${JSON.stringify(row).slice(0, -1)}${tail}}`;
+const oneGuard = (runs) => world({ comps: ['hook:g1'], transcripts: { [S]: bash('a', hours(2)) }, logs: { runs } });
+
+test('a run line that repeats a key reads as its last value, also when the key is written with an escape', async () => {
+  const first = run1('g1', 'w', days(9)); // makes the next old line one the check could skip
+  const old = run1('g1', 'a', days(8));
+  for (const key of ['"time"', '"\\u0074ime"']) {
+    const bad = await run(oneGuard([first, withTail(old, `,${key}:"bad"`)]));
+    assert.match(lineOf(bad, 'hook:g1'), /^UNKNOWN liveness-hook:g1: runs\.jsonl line 2 is malformed/, key);
+    const recent = await run(oneGuard([first, withTail(old, `,${key}:"${iso(hours(2))}"`)]));
+    assert.match(lineOf(recent, 'hook:g1'), /^OK liveness-hook:g1: live/, key);
+  }
+});
+
+test('R1c: a rejected call named by the last toolUseId of an old run line counts as logged', async () => {
+  const runs = [run1('g1', 'older', days(9)), withTail(run1('g1', 'zz', days(8)), ',"toolUseId":"t1"'), run1('g3', 'x', hours(1))];
+  const r = await run(world({ ...TWO_BASH_GUARDS, logs: { runs }, transcripts: { [S]: rejectedCall('t1', hours(3)) } }));
+  assert.match(lineOf(r, 'hook:g1'), /^DORMANT liveness-hook:g1: trigger t1 /);
+  assert.doesNotMatch(r.summary, /reached no hook/);
+});
+
+test('a run line with millions of extra fields reads like any other, and a torn one names its file and line', async () => {
+  const long = withTail(run1('g1', 'a', hours(2)), ',"x":1'.repeat(3e6));
+  const w = oneGuard([long]);
+  try {
+    assert.match(lineOf(await run(w), 'hook:g1'), /^OK liveness-hook:g1: live/);
+    put(path.join(logDirOf(w), 'runs.jsonl'), `${long.slice(0, -1)}\n`);
+    assert.match(lineOf(await run(w), 'hook:g1'), /^UNKNOWN liveness-hook:g1: runs\.jsonl line 1 is malformed/);
+  } finally {
+    fs.rmSync(w.home, { recursive: true, force: true });
+  }
+});
+
+test('a run line the quick match fails on is still read by the full parse', async () => {
+  const w = oneGuard([run1('g1', 'a', hours(2))]);
+  const exec = RegExp.prototype.exec;
+  let failed = 0;
+  RegExp.prototype.exec = function (text) {
+    if (this.source.includes('toolUseId') && String(text).startsWith('{"time":')) { failed++; throw new RangeError('Maximum call stack size exceeded'); }
+    return exec.call(this, text);
+  };
+  let r;
+  try { r = await run(w); } finally { RegExp.prototype.exec = exec; }
+  assert.ok(failed > 0, 'the failure was not injected');
+  assert.match(lineOf(r, 'hook:g1'), /^OK liveness-hook:g1: live/);
+});
+
+test('a 50 MB run log with no newline is read in linear time and names its file and line', async () => {
+  const w = oneGuard();
+  try {
+    put(path.join(logDirOf(w), 'runs.jsonl'), Buffer.alloc(50 << 20, 'x'));
+    const started = Date.now();
+    const r = await run(w);
+    const ms = Date.now() - started;
+    assert.match(lineOf(r, 'hook:g1'), /^UNKNOWN liveness-hook:g1: runs\.jsonl line 1 is malformed/);
+    assert.ok(ms < 5000, `${ms} ms`);
+  } finally {
+    fs.rmSync(w.home, { recursive: true, force: true });
+  }
+});
+
+// Runs liveness while closing a run log fails, after the file is really closed.
+async function runWithFailingClose(opts) {
+  const { openSync, closeSync } = fs;
+  const logFds = new Set();
+  fs.openSync = (file, ...rest) => { const fd = openSync(file, ...rest); if (/runs(\.1)?\.jsonl$/.test(String(file))) logFds.add(fd); return fd; };
+  fs.closeSync = (fd) => { closeSync(fd); if (logFds.delete(fd)) throw new Error('EIO: i/o error, close'); };
+  try { return await run(opts); } finally { Object.assign(fs, { openSync, closeSync }); }
+}
+
+test('a failing close of a run log never hides a malformed line', async () => {
+  const torn = JSON.stringify(run1('g1', 'x', hours(2))).slice(0, -1);
+  const r = await runWithFailingClose(oneGuard([run1('g1', 'a', hours(2)), torn]));
+  assert.match(lineOf(r, 'hook:g1'), /^UNKNOWN liveness-hook:g1: runs\.jsonl line 2 is malformed/);
+});
+
+test('a failing close of a run log is reported with its file name', async () => {
+  const r = await runWithFailingClose(oneGuard([run1('g1', 'a', hours(2))]));
+  assert.match(lineOf(r, 'hook:g1'), /^UNKNOWN liveness-hook:g1: runs\.jsonl: EIO: i\/o error, close/);
+});

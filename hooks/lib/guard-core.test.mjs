@@ -193,7 +193,7 @@ test('a failed log write exits 1 and prints no decision', () => {
 });
 
 // Run log: every answered run leaves one line in logs/runs.jsonl, whatever the verdict, so a guard that never flags anything still shows it ran.
-const RUN_LOG_MAX = 10 * 1024 * 1024;
+const RUN_LOG_MAX = 96 * 1024 * 1024;
 const runLines = (home) => {
   const file = path.join(home, 'logs', 'runs.jsonl');
   return fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
@@ -262,7 +262,7 @@ test('a run line that cannot be written is noted on stderr and the guard still a
   assert.equal(logLines(home).length, 1, 'the decision log is unaffected');
 });
 
-test('a run log over 10 MB is renamed to runs.1.jsonl before the append, replacing an older one', () => {
+test('a run log over 96 MB is renamed to runs.1.jsonl before the append, replacing an older one', () => {
   const home = newHome();
   const logs = path.join(home, 'logs');
   fs.mkdirSync(logs, { recursive: true });
@@ -273,7 +273,7 @@ test('a run log over 10 MB is renamed to runs.1.jsonl before the append, replaci
   assert.deepEqual(runLines(home).map((l) => l.toolUseId), ['toolu_after']);
 });
 
-test('a run log at or under 10 MB is appended to without rotation', () => {
+test('a run log at or under 96 MB is appended to without rotation', () => {
   const home = newHome();
   const logs = path.join(home, 'logs');
   fs.mkdirSync(logs, { recursive: true });
@@ -281,6 +281,41 @@ test('a run log at or under 10 MB is appended to without rotation', () => {
   silent(run(home, call('ls')));
   assert.equal(fs.existsSync(path.join(logs, 'runs.1.jsonl')), false);
   assert.ok(fs.statSync(path.join(logs, 'runs.jsonl')).size > RUN_LOG_MAX);
+});
+
+// Measured on a busy machine: 62,208 run lines (10.9 MB, 183 bytes a line) in the busiest day.
+const LINES_PER_DAY = 62208;
+const DAY_MS = 864e5;
+
+test('one run log generation holds 7 days of run lines at the measured rate, with headroom', () => {
+  const home = newHome();
+  const file = path.join(home, 'logs', 'runs.jsonl');
+  const guards = ['sensitive-path-guard', 'danger-guard', 'install-gate', 'codex-guard', 'commit-guard', 'publish-guard', 'memcheck-hook'];
+  const fields = { session: '00000000-0000-4000-8000-000000000001', toolUseId: `toolu_${'0'.repeat(24)}`, ms: 42, verdict: 'allow' };
+  process.env.KAIZEN_GUARD_HOME = home;
+  try {
+    // The shape of a line comes from logRun itself, so a new field shows up in the size below.
+    for (const g of guards) guardCore.logRun(g, fields);
+    const shapes = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean);
+    const start = Date.now() - 7 * DAY_MS;
+    fs.writeFileSync(file, '');
+    for (let day = 0; day < 7; day++) {
+      const lines = Array.from({ length: LINES_PER_DAY }, (_, i) => shapes[i % shapes.length].replace(/"time":"[^"]+"/, `"time":"${new Date(start + day * DAY_MS + Math.floor((i * DAY_MS) / LINES_PER_DAY)).toISOString()}"`));
+      fs.appendFileSync(file, `${lines.join('\n')}\n`);
+    }
+    const week = fs.statSync(file).size;
+    assert.ok(week / (7 * LINES_PER_DAY) >= 180, `a line of ${week / (7 * LINES_PER_DAY)} bytes is shorter than the real ones`);
+    assert.ok(week * 1.2 <= RUN_LOG_MAX, `7 days take ${week} bytes, over the limit of ${RUN_LOG_MAX} less 20% headroom`);
+    guardCore.logRun('other-hook', fields);
+    assert.equal(fs.existsSync(path.join(home, 'logs', 'runs.1.jsonl')), false, 'the week rotated away');
+    const head = Buffer.alloc(60);
+    const fd = fs.openSync(file, 'r');
+    try { fs.readSync(fd, head, 0, head.length, 0); } finally { fs.closeSync(fd); }
+    assert.ok(head.toString().startsWith(`{"time":"${new Date(start).toISOString()}"`), head.toString());
+  } finally {
+    delete process.env.KAIZEN_GUARD_HOME;
+    fs.rmSync(home, { recursive: true, force: true });
+  }
 });
 
 test('a run over 2000 ms gets slow: true on its run line and adds no row to the decision log', () => {
@@ -840,4 +875,17 @@ test('the shipped default config is the previous default plus the rules that nev
     },
     allow: [],
   });
+});
+
+test('rotation keeps exactly one older generation', () => {
+  const home = newHome();
+  const logs = path.join(home, 'logs');
+  fs.mkdirSync(logs, { recursive: true });
+  fs.writeFileSync(path.join(logs, 'runs.1.jsonl'), 'older generation\n');
+  fs.writeFileSync(path.join(logs, 'runs.jsonl'), Buffer.alloc(RUN_LOG_MAX + 1, 'x'));
+  process.env.KAIZEN_GUARD_HOME = home;
+  try { assert.equal(guardCore.logRun('other-hook', { session: 's1', toolUseId: 'toolu_after', ms: 1 }), true); } finally { delete process.env.KAIZEN_GUARD_HOME; }
+  assert.deepEqual(fs.readdirSync(logs).filter((f) => f.startsWith('runs')).sort(), ['runs.1.jsonl', 'runs.jsonl']);
+  assert.equal(fs.statSync(path.join(logs, 'runs.1.jsonl')).size, RUN_LOG_MAX + 1);
+  fs.rmSync(home, { recursive: true, force: true });
 });

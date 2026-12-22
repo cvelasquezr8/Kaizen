@@ -38,12 +38,24 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { scan } from './liveness-scan.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const DAY = 864e5;
 const HOOK_CMD = /kaizen[\\/]hooks[\\/]([\w-]+)[\\/]/;
+// A run line as logRun writes it: a match is a well-formed record, so time, session, component and toolUseId are read
+// without parsing it. Any other shape, a damaged line included, is left to the full parse. So is a later key that repeats
+// one of the four or is written with escapes (it could repeat one): the full parse keeps the last value of a key.
+const PLAIN = String.raw`"([^"\\\x00-\x1f]*)"`;
+const TEXT = String.raw`"[^"\\\x00-\x1f]*(?:\\(?:["\\/bfnrt]|u[\da-fA-F]{4})[^"\\\x00-\x1f]*)*"`;
+const VALUE = String.raw`(?:${TEXT}|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)`;
+const KEY = String.raw`"(?!(?:time|session|component|toolUseId)")[^"\\\x00-\x1f]*"`;
+const RUN_LINE = new RegExp(String.raw`^\{"time":${PLAIN},"session":${PLAIN},"component":${PLAIN},"toolUseId":(?:${PLAIN}|null)(?:,${KEY}:${VALUE})*\}$`);
+const QUICK_MAX = 4096; // logRun lines are about 180 characters; a far longer one can overflow the pattern's stack
+// The match of a run line, null when the full parse has to read it.
+const quickRun = (line) => { try { return line.length <= QUICK_MAX ? RUN_LINE.exec(line) : null; } catch { return null; } };
 const ymd = (ms) => new Date(ms).toISOString().slice(0, 10);
 const split = (s) => s.split(/:(.*)/s); // [kind, rest] on the first colon
 const wiredHooks = (settings) => new Set(Object.values(settings?.hooks || {}).flatMap((entries) => commands(entries)).flatMap((c) => HOOK_CMD.exec(c.command)?.[1] ?? []));
@@ -72,14 +84,88 @@ export function enumerate(kaizen, settings) {
 function readJsonl(file) {
   let text;
   try { text = fs.readFileSync(file, 'utf8'); } catch (e) { if (e.code === 'ENOENT') return []; throw new Error(`${path.basename(file)}: ${e.message}`); }
-  return text.split(/\r?\n/).flatMap((l, i) => {
-    if (!l.trim()) return [];
-    let o = null;
-    try { o = JSON.parse(l); } catch { /* reported below */ }
-    const t = o && typeof o === 'object' ? Date.parse(o.time) : NaN;
-    if (!Number.isFinite(t)) throw new Error(`${path.basename(file)} line ${i + 1} is malformed (not a JSON object with a valid time)`);
-    return [{ ...o, _t: t }];
+  return text.split(/\r?\n/).flatMap((l, i) => parseLine(l, file, i + 1) ?? []);
+}
+// One line as a row, null when it is blank.
+function parseLine(l, file, n) {
+  if (!l.trim()) return null;
+  let o = null;
+  try { o = JSON.parse(l); } catch { /* reported below */ }
+  const t = o && typeof o === 'object' ? Date.parse(o.time) : NaN;
+  if (!Number.isFinite(t)) throw new Error(`${path.basename(file)} line ${n} is malformed (not a JSON object with a valid time)`);
+  return { ...o, _t: t };
+}
+// Calls fn(line, number) for every line of a file, holding one piece of it and the unfinished line. A missing file has no
+// lines. The unfinished line is joined once, when its end arrives, so a line that spans many pieces costs linear time.
+// shortcut: a line is still parsed as one string, so a damaged file that is one single line is held whole.
+function eachLine(file, fn) {
+  const fail = (e) => new Error(`${path.basename(file)}: ${e.message}`);
+  let fd;
+  try { fd = fs.openSync(file, 'r'); } catch (e) { if (e.code === 'ENOENT') return; throw fail(e); }
+  let failed = true;
+  try {
+    const buffer = Buffer.alloc(64 << 10);
+    const decoder = new StringDecoder('utf8'); // a character can be split between two pieces
+    const rest = []; // the pieces of the unfinished line
+    let n = 0;
+    for (;;) {
+      let size;
+      try { size = fs.readSync(fd, buffer, 0, buffer.length, null); } catch (e) { throw fail(e); }
+      if (!size) break;
+      const lines = decoder.write(buffer.subarray(0, size)).split('\n');
+      const tail = lines.pop();
+      if (lines.length) {
+        lines[0] = rest.join('') + lines[0];
+        rest.length = 0;
+        for (const l of lines) fn(l.endsWith('\r') ? l.slice(0, -1) : l, ++n);
+      }
+      rest.push(tail);
+    }
+    fn(rest.join('') + decoder.end(), ++n);
+    failed = false;
+  } finally {
+    // A failing close never replaces an earlier error.
+    try { fs.closeSync(fd); } catch (e) { if (!failed) throw fail(e); }
+  }
+}
+// Both run logs, which can hold a week of guard runs. Runs from the cutoff on are kept, per component and in columns, far
+// smaller than an object per line. An older line matters only as the first run of its component (evidenceSince, a run rotated
+// away) or as the run of a rejected call, so any other old line is skipped unparsed. Equal strings are stored once: one call
+// leaves a line per guard. Returns rows(component), the time of the first run of any component and the rejected calls logged.
+function readRuns(dir, cutoff, rejected) {
+  const runs = new Map(); // component -> { time, session, id }
+  const oldest = new Map(); // component -> its earliest run before the cutoff
+  const logged = new Set();
+  const strings = new Map();
+  const once = (v) => { if (typeof v !== 'string') return v; if (!strings.has(v)) strings.set(v, v); return strings.get(v); };
+  let first = Infinity;
+  const add = (component, run) => {
+    let c = runs.get(component);
+    if (!c) runs.set(component, (c = { time: [], session: [], id: [] }));
+    c.time.push(run._t);
+    c.session.push(run.session);
+    c.id.push(run.id);
+    first = Math.min(first, run._t);
+  };
+  for (const name of ['runs.jsonl', 'runs.1.jsonl']) eachLine(path.join(dir, name), (line, n) => {
+    const m = quickRun(line);
+    if (m) {
+      const t = Date.parse(m[1]);
+      if (t < cutoff && oldest.get(m[3])?._t <= t && !rejected.has(`${m[2]}\0${m[4] ?? null}`)) return;
+    }
+    const r = parseLine(line, name, n);
+    if (!r) return;
+    const key = `${r.session}\0${r.toolUseId}`;
+    if (rejected.has(key)) logged.add(key);
+    const run = { _t: r._t, session: once(r.session), id: once(r.toolUseId) };
+    if (run._t >= cutoff) add(r.component, run); else if (!(oldest.get(r.component)?._t <= run._t)) oldest.set(r.component, run);
   });
+  for (const [component, run] of oldest) add(component, run);
+  const rows = (component) => {
+    const c = runs.get(component);
+    return c ? c.time.map((t, i) => ({ _t: t, session: c.session[i], id: c.id[i] })) : [];
+  };
+  return { rows, first, logged };
 }
 const readJson = (file) => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { throw new Error(`${path.basename(file)}: ${e.message}`); } };
 const listDir = (dir) => { try { return fs.readdirSync(dir); } catch (e) { if (e.code === 'ENOENT') return []; throw new Error(`${path.basename(dir)}: ${e.message}`); } };
@@ -142,8 +228,8 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
     if (!scanned) throw new Error(`transcript scan failed: ${scanErr}`);
     return scanned.events.map((e) => ({ ...e, _t: Date.parse(e.time) }));
   });
-  const allRuns = () => source('runs', () => ['runs.jsonl', 'runs.1.jsonl'].flatMap((f) => readJsonl(path.join(logs, f))));
-  const runs = () => win(allRuns());
+  const rejected = new Set((scanned?.events ?? []).filter((e) => e.type === 'tool_use' && e.outcome === 'rejected').map((e) => `${e.session}\0${e.id}`));
+  const runLog = () => source('runs', () => readRuns(logs, sinceMs, rejected));
   const tripwire = () => win(source('tripwire', () => readJsonl(path.join(home, '.kaizen', 'runs', 'tripwire.jsonl'))));
   const ledger = () => win(source('ledger', () => {
     if (!items) throw new Error('no items root (set KAIZEN_ITEMS_ROOT or pass --items)');
@@ -167,7 +253,7 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
   const evidenceRows = (id, spec) => {
     const [kind, arg] = split(spec.evidence);
     const [type, name] = split(id);
-    if (kind === 'runs' || kind === 'runs-session') return runs().filter((r) => r.component === (arg || name)).map((r) => ({ _t: r._t, session: r.session, id: r.toolUseId }));
+    if (kind === 'runs' || kind === 'runs-session') return win(runLog().rows(arg || name));
     if (kind === 'instructions') return log('instructions.jsonl');
     if (kind === 'tripwire') return tripwire();
     if (kind === 'ledger') return ledger().filter((r) => r.kind === arg);
@@ -216,7 +302,7 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
     // An unknown session start (no main transcript read) keeps the trigger: a gap must not hide a miss.
     if (since !== undefined && kind === 'session') t = t.filter((e) => !(Date.parse(scanned?.sessions?.[e.session]) < since));
     if (kind === 'tool_use') {
-      const logged = new Set(allRuns().map((r) => `${r.session}\0${r.toolUseId}`));
+      const { logged } = runLog();
       t = t.filter((e) => {
         const key = `${e.session}\0${e.id}`;
         const unseen = e.outcome === 'rejected' && !logged.has(key);
@@ -301,7 +387,7 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
     const last = rows.reduce((m, r) => Math.max(m, r._t), -Infinity);
     const missing = trig.length ? uncovered(spec, trig, rows) : null;
     // D4: the run log starts after the uncovered trigger, so its run line may have rotated away: unknown, not dormant.
-    const kept = missing && spec.evidence.startsWith('runs') ? attempt(() => allRuns().reduce((m, r) => Math.min(m, r._t), Infinity), Infinity) : Infinity;
+    const kept = missing && spec.evidence.startsWith('runs') ? attempt(() => runLog().first, Infinity) : Infinity;
     if (missing && missing._t < kept && Number.isFinite(kept)) unknown.add(`trigger ${missing.id} at ${ymd(missing._t)} is older than the oldest kept run line (${ymd(kept)})`);
     if (id.startsWith('hook:') && settingsErr) unknown.add(settingsErr);
     if (unknown.size) return { state: 'UNKNOWN', text: [...unknown].join('; ') };
