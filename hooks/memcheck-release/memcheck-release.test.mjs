@@ -32,7 +32,7 @@ const runLines = (home) => fs.readFileSync(path.join(home, 'logs', 'runs.jsonl')
 test('releases the lease of the tool_use_id and no other, silently', () => {
   const home = freshHome();
   lease(home, 'toolu_a');
-  lease(home, 'toolu_b');
+  lease(home, 'toolu_b', { session: 's2' });
   const r = run(home, post('toolu_a'));
   assert.equal(r.status, 0, r.stderr);
   assert.equal(r.stdout + r.stderr, '');
@@ -63,7 +63,7 @@ test('a background ticket survives the release hook, by its own flag and by the 
   lease(home, 'toolu_bg', { background: true });
   assert.equal(run(home, post('toolu_bg')).status, 0, 'the ticket says background');
   assert.deepEqual(left(home), ['toolu_bg']);
-  lease(home, 'toolu_fg');
+  lease(home, 'toolu_fg', { session: 's2' });
   assert.equal(run(home, post('toolu_fg', { tool_input: { command: 'npm test', run_in_background: true } })).status, 0, 'the input says background');
   assert.deepEqual(left(home), ['toolu_bg', 'toolu_fg']);
 });

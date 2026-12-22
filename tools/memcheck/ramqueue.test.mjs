@@ -129,7 +129,7 @@ test('enqueue writes one file per ticket with every field, younger than the exis
 test('FIFO: three tickets are admitted one at a time in arrival order', () => {
   const dir = freshDir();
   const c = clock();
-  const [a, b, d] = ['a', 'b', 'd'].map((n) => enqueue(fields({ toolUseId: n }), opts(dir, c)));
+  const [a, b, d] = ['a', 'b', 'd'].map((n) => enqueue(fields({ toolUseId: n, session: n === 'a' ? 's1' : `s-${n}` }), opts(dir, c)));
   assert.equal(tryAdmit(b.id, opts(dir, c)).why, 'queue');
   assert.equal(tryAdmit(d.id, opts(dir, c)).position, 3);
   assert.equal(tryAdmit(a.id, opts(dir, c)).admitted, true);
@@ -144,7 +144,7 @@ test('the grace window blocks a second admission within 20 s (injected clock)', 
   const dir = freshDir();
   const c = clock();
   const a = enqueue(fields({ toolUseId: 'a' }), opts(dir, c));
-  const b = enqueue(fields({ toolUseId: 'b' }), opts(dir, c));
+  const b = enqueue(fields({ toolUseId: 'b', session: 's2' }), opts(dir, c));
   assert.equal(tryAdmit(a.id, opts(dir, c)).admitted, true);
   let measured = 0;
   const counting = () => { measured++; return ok(); };
@@ -192,7 +192,7 @@ test('an admitted foreground ticket becomes a lease with the 2 h ttl; a backgrou
   const fg = enqueue(fields({ toolUseId: 'fg' }), opts(dir, c));
   tryAdmit(fg.id, opts(dir, c));
   c.t += GRACE_MS;
-  const bg = enqueue(fields({ toolUseId: 'bg', background: true }), opts(dir, c));
+  const bg = enqueue(fields({ toolUseId: 'bg', background: true, session: 's2' }), opts(dir, c));
   tryAdmit(bg.id, opts(dir, c));
   const v = view({ dir, now: c.now, isAlive: alive });
   assert.equal(v.waiting.length, 0);
@@ -700,4 +700,302 @@ test('the command a ticket keeps is only what the caller gives; status shows not
   const a = enqueue(fields({ command: 'npm test' }), opts(dir, c));
   assert.equal(JSON.parse(fs.readFileSync(path.join(dir, `${a.id}.json`), 'utf8')).command, 'npm test');
   assert.match(formatStatus(view({ dir, now: c.now, isAlive: alive })), /Bash: npm test/);
+});
+
+// ---- one queue, session turns, one suite per session, reservation -----------------------------------------------------
+
+const MIN = 60 * 1000;
+const turnsPath = (dir) => path.join(path.dirname(dir), 'state', 'session-turns.json');
+const entry = (session, state, at, over = {}) => ({ session, name: `name of ${session}`, state, priority: 50, reason: '', setAt: at, expiresAt: at + HOUR, ...over });
+const writeTurns = (dir, sessions, coordinator = null) => {
+  fs.mkdirSync(path.dirname(turnsPath(dir)), { recursive: true });
+  fs.writeFileSync(turnsPath(dir), JSON.stringify({ version: 1, coordinator, updatedAt: 0, sessions }));
+};
+const measuredGb = (freeGb) => (needGb) => ({ ok: freeGb >= needGb, freeGb });
+const counter = (take = ok) => { const c = (needGb) => { c.calls++; return take(needGb); }; c.calls = 0; return c; };
+// A queued ticket of one session, admitted when `admit` is set.
+const queued = (dir, c, over, admit = false) => {
+  const t = enqueue(fields({ toolUseId: over.session, ...over }), opts(dir, c));
+  if (admit) assert.equal(tryAdmit(t.id, opts(dir, c)).admitted, true, `set-up admission of ${over.session}`);
+  return t;
+};
+
+test('one queue: a copy installed in another profile uses <home>/.claude/kaizen/ramqueue, and KAIZEN_GUARD_HOME still wins', () => {
+  const home = fs.mkdtempSync(path.join(root, 'profiles-'));
+  const install = path.join(home, '.claude-worker', 'kaizen');
+  for (const part of [['tools', 'memcheck'], ['hooks', 'lib']]) {
+    fs.cpSync(fileURLToPath(new URL(`../../${part.join('/')}`, import.meta.url)), path.join(install, ...part), { recursive: true });
+  }
+  fs.writeFileSync(path.join(install, 'manifest.json'), '{}');
+  const override = path.join(home, 'override');
+  for (const [dir, cwd] of [[path.join(home, '.claude', 'kaizen', 'ramqueue'), '/shared'], [path.join(install, 'ramqueue'), '/own-install'], [path.join(override, 'ramqueue'), '/override']]) {
+    enqueue(fields({ cwd, ownerPid: null, hookPid: null }), { dir });
+  }
+  const status = (extra) => {
+    const env = { ...process.env, KAIZEN_GUARD_TEST: '1', KAIZEN_RAMQUEUE_USER_HOME: home };
+    delete env.KAIZEN_GUARD_HOME;
+    const r = spawnSync(process.execPath, [path.join(install, 'tools', 'memcheck', 'ramqueue.mjs'), '--status'], { encoding: 'utf8', env: { ...env, ...extra } });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout;
+  };
+  const shared = status({});
+  assert.match(shared, /\/shared/);
+  assert.doesNotMatch(shared, /\/own-install|\/override/);
+  const forced = status({ KAIZEN_GUARD_HOME: override });
+  assert.match(forced, /\/override/);
+  assert.doesNotMatch(forced, /\/shared|\/own-install/);
+});
+
+test('order: turn before unlisted before wait, then priority, then age; with no turns it is plain FIFO', () => {
+  const now = 10_000_000;
+  const tickets = ['waiting', 'plain', 'late-turn', 'urgent-turn', 'younger-turn'].map((s, i) => T(s, 100 * (i + 1), { session: s }));
+  const turns = [
+    entry('waiting', 'wait', now, { priority: 0 }),
+    entry('late-turn', 'turn', now, { priority: 20 }),
+    entry('urgent-turn', 'turn', now, { priority: 10 }),
+    entry('younger-turn', 'turn', now, { priority: 20 }),
+  ];
+  const order = ['urgent-turn', 'late-turn', 'younger-turn', 'plain', 'waiting'];
+  assert.deepEqual(waitingOf(tickets, turns).map((t) => t.id), order);
+  order.forEach((id, i) => {
+    const a = admission(tickets, null, id, { now, memoryOk: true, turns });
+    assert.deepEqual(a, i === 0 ? { admit: true, why: 'ok', position: 1 } : { admit: false, why: 'queue', position: i + 1 }, id);
+  });
+  assert.deepEqual(waitingOf(tickets).map((t) => t.id), ['waiting', 'plain', 'late-turn', 'urgent-turn', 'younger-turn']);
+});
+
+test('order: the turns file next to the queue folder moves a later session ahead, in admission and in the status', () => {
+  const dir = freshDir();
+  const c = clock();
+  const older = queued(dir, c, { session: 'older' });
+  const newer = queued(dir, c, { session: 'newer' });
+  writeTurns(dir, [entry('newer', 'turn', c.t)]);
+  assert.deepEqual(view({ dir, now: c.now, isAlive: alive }).waiting.map((t) => t.session), ['newer', 'older']);
+  assert.equal(tryAdmit(older.id, opts(dir, c)).position, 2);
+  assert.equal(tryAdmit(newer.id, opts(dir, c)).admitted, true);
+});
+
+test('pause: a waiter paused while it waits is told so, loses its ticket and is not measured; a paused launch too', () => {
+  for (const tool of ['Bash', 'Agent']) {
+    const dir = freshDir();
+    const c = clock();
+    const t = queued(dir, c, { session: 'p', tool });
+    writeTurns(dir, [entry('p', 'pause', c.t, { reason: 'not urgent' })]);
+    const measure = counter();
+    const r = tryAdmit(t.id, opts(dir, c, { measure }));
+    assert.equal(r.admitted, false);
+    assert.equal(r.why, 'paused');
+    assert.equal(r.pause.reason, 'not urgent');
+    assert.equal(measure.calls, 0);
+    assert.deepEqual(ids(dir), []);
+  }
+});
+
+test('pause: a lease already held is never touched', () => {
+  const dir = freshDir();
+  const c = clock();
+  const held = queued(dir, c, { session: 'p' }, true);
+  writeTurns(dir, [entry('p', 'pause', c.t)]);
+  assert.equal(tryAdmit(held.id, opts(dir, c)).why, 'held');
+  assert.equal(view({ dir, now: c.now, isAlive: alive }).held.length, 1);
+  assert.equal(release('p', opts(dir, c)), 1);
+});
+
+test('pause: a paused waiter never holds back the tickets behind it, and an expired pause no longer holds anyone', () => {
+  const dir = freshDir();
+  const c = clock();
+  const paused = queued(dir, c, { session: 'p' });
+  const behind = queued(dir, c, { session: 'q' });
+  writeTurns(dir, [entry('p', 'pause', c.t, { expiresAt: c.t + GRACE_MS })]);
+  assert.equal(tryAdmit(behind.id, opts(dir, c)).admitted, true);
+  c.t += GRACE_MS;
+  assert.equal(tryAdmit(paused.id, opts(dir, c)).admitted, true);
+});
+
+test('one suite per session: a second suite of the same session waits, is not measured, and the ticket behind it goes first', () => {
+  const dir = freshDir();
+  const c = clock();
+  queued(dir, c, { session: 's', toolUseId: 'first' }, true);
+  c.t += GRACE_MS;
+  const second = queued(dir, c, { session: 's', toolUseId: 'second' });
+  const other = queued(dir, c, { session: 'other' });
+  const measure = counter();
+  const r = tryAdmit(second.id, opts(dir, c, { measure }));
+  assert.equal(r.admitted, false);
+  assert.equal(r.why, 'session');
+  assert.equal(measure.calls, 0);
+  assert.equal(tryAdmit(other.id, opts(dir, c)).admitted, true);
+  release('first', opts(dir, c));
+  c.t += GRACE_MS;
+  assert.equal(tryAdmit(second.id, opts(dir, c)).admitted, true);
+});
+
+test('one suite per session: a background lease blocks its session for 5 minutes, a foreground one for 15', () => {
+  assert.equal(rq.RECENT_LEASE_MS, 5 * MIN);
+  assert.equal(rq.FOREGROUND_BLOCK_MS, 15 * MIN);
+  const now = 10_000_000;
+  const why = (lease, waiter = {}) => admission(
+    [T('lease', 1, { session: 's', ...lease }), T('next', 100, { session: 's', ...waiter })], null, 'next', { now, memoryOk: true },
+  ).why;
+  const background = (age) => ({ background: true, admittedAt: now - age });
+  const foreground = (age) => ({ background: false, admittedAt: now - age });
+  assert.equal(why(background(4 * MIN + 59_000)), 'session');
+  assert.equal(why(background(5 * MIN)), 'ok');
+  assert.equal(why(foreground(15 * MIN - 1)), 'session');
+  assert.equal(why(foreground(15 * MIN)), 'ok');
+  assert.equal(why({ ...foreground(MIN), tool: 'PowerShell' }), 'session', 'a PowerShell lease holds a Bash call');
+  assert.equal(why(foreground(MIN), { tool: 'PowerShell' }), 'session');
+  for (const tool of ['Agent', 'Task']) assert.equal(why(foreground(MIN), { tool }), 'ok', `${tool} is never held`);
+});
+
+test('one suite per session: tickets with no session id are not one session, and the 15 minutes change neither ttl nor grace', () => {
+  const now = 10_000_000;
+  const tickets = [T('lease', 1, { session: '', admittedAt: now - MIN }), T('next', 100, { session: '' })];
+  assert.equal(admission(tickets, null, 'next', { now, memoryOk: true }).why, 'ok');
+  assert.equal(TTL_FOREGROUND_MS, 2 * HOUR);
+  assert.equal(expiryOf(T('a', 1, { admittedAt: now - 16 * MIN, ttlMs: TTL_FOREGROUND_MS }), now, alive), null);
+});
+
+test('reservation: 12 GB free with a fresh 6 GB lease admits 6 GB and refuses 7; after 5 minutes both pass', () => {
+  for (const [needGb, age, admitted] of [[6, 0, true], [7, 0, false], [7, 5 * MIN - 1, false], [7, 5 * MIN, true]]) {
+    const dir = freshDir();
+    const c = clock();
+    queued(dir, c, { session: 'a', needGb: 6 }, true);
+    c.t += Math.max(age, GRACE_MS);
+    const t = queued(dir, c, { session: 'b', needGb });
+    const r = tryAdmit(t.id, opts(dir, c, { measure: measuredGb(12) }));
+    assert.equal(r.admitted, admitted, `need ${needGb} GB, ${age} ms later`);
+    assert.equal(r.reading.freeGb, 12, 'the measured number stays');
+    assert.equal(r.reading.reservedGb ?? 0, age >= 5 * MIN ? 0 : 6);
+  }
+});
+
+test('reservation: it sums every recent shell lease, ignores launches and old ones, and never goes below zero', () => {
+  const now = 10_000_000;
+  const lease = (id, over) => T(id, 1, { admittedAt: now - MIN, ...over });
+  const tickets = [lease('a', { needGb: 4 }), lease('b', { needGb: 3, tool: 'PowerShell', background: true }), lease('c', { needGb: 9, tool: 'Agent' }), lease('d', { needGb: 8, admittedAt: now - 5 * MIN }), T('w', 5, { needGb: 2 })];
+  assert.equal(rq.reservedGb(tickets, now), 7);
+  const reading = rq.withReservation({ ok: true, freeGb: 2 }, 0, 7);
+  assert.equal(reading.ok, true, '0 GB always fits');
+  assert.equal(rq.withReservation({ ok: true, freeGb: 2 }, 1, 7).ok, false);
+});
+
+test('reservation: the status shows the reserved amount only when it is not zero', () => {
+  const dir = freshDir();
+  const c = clock();
+  queued(dir, c, { session: 'a', needGb: 6 }, true);
+  const fresh = view({ dir, now: c.now, isAlive: alive });
+  assert.match(formatStatus(fresh), /^reserved +6 GB /m);
+  assert.equal(statusJson(fresh).reservedGb, 6);
+  c.t += 5 * MIN;
+  const later = view({ dir, now: c.now, isAlive: alive });
+  assert.doesNotMatch(formatStatus(later), /reserved/);
+  assert.equal('reservedGb' in statusJson(later), false);
+});
+
+test('early stop: 120 s of low readings in a row; an enough reading or losing the head of the line starts over', () => {
+  assert.equal(rq.EARLY_STOP_MS, 120_000);
+  const lowReading = { why: 'memory', reading: { ok: false } };
+  assert.equal(rq.lowSinceAfter(null, lowReading, 1000), 1000);
+  assert.equal(rq.lowSinceAfter(1000, lowReading, 9000), 1000);
+  assert.equal(rq.lowSinceAfter(1000, { why: 'grace' }, 9000), 1000, 'no reading, still the head');
+  assert.equal(rq.lowSinceAfter(1000, { why: 'measure-error' }, 9000), 1000);
+  assert.equal(rq.lowSinceAfter(1000, { why: 'grace', reading: { ok: true } }, 9000), null);
+  assert.equal(rq.lowSinceAfter(1000, { why: 'queue' }, 9000), null);
+  assert.equal(rq.lowSinceAfter(1000, { why: 'session' }, 9000), null);
+  assert.equal(rq.lowSinceAfter(1000, { why: 'queue', reading: { ok: false } }, 9000), null);
+  assert.equal(rq.earlyStopMs({ KAIZEN_MEMCHECK_EARLY_STOP_MS: '5' }), 120_000, 'ignored without the test switch');
+  assert.equal(rq.earlyStopMs({ KAIZEN_GUARD_TEST: '1', KAIZEN_MEMCHECK_EARLY_STOP_MS: '5' }), 5);
+});
+
+test('early stop: memory held back for a job just admitted is not a shortage; a low measurement is', () => {
+  const judged = (freeGb) => ({ why: 'memory', reading: rq.withReservation({ ok: freeGb >= 6, freeGb }, 6, 10) });
+  assert.equal(judged(12).reading.ok, false, 'the reservation still refuses the admission');
+  assert.equal(rq.lowSinceAfter(null, judged(12), 1000), null);
+  assert.equal(rq.lowSinceAfter(1000, judged(12), 9000), null, 'an enough measurement starts over');
+  assert.equal(rq.lowSinceAfter(null, judged(4), 1000), 1000);
+  assert.equal(rq.lowSinceAfter(1000, judged(4), 9000), 1000);
+});
+
+// ---- exact reservation, turns changed during a measurement, atomic writes ---------------------------------------------
+
+import * as mc from './memcheck.mjs';
+
+const GIB = 1024 ** 3;
+const machine = (freeGb) => ({ kind: 'fake machine', total: 64 * GIB, free: freeGb * GIB, procs: [], isOrphan: () => false });
+
+test('reservation: the threshold is judged on the exact free amount, and only messages round it', () => {
+  assert.equal(rq.withReservation({ ok: true, freeGb: 12, freeExactGb: 11.96 }, 6, 6).ok, false);
+  assert.equal(rq.withReservation({ ok: true, freeGb: 12, freeExactGb: 12 }, 6, 6).ok, true);
+  assert.equal(rq.withReservation({ ok: true, freeGb: 6.3, freeExactGb: 6.3 }, 6, 0.1 + 0.2).ok, true, 'a float error of the sum is not a shortage');
+  for (const [freeGb, admitted] of [[11.96, false], [12, true]]) {
+    const reading = mc.readingOf(machine(freeGb), 6);
+    assert.deepEqual([reading.freeGb, reading.freeExactGb, reading.ok], [12, freeGb, true]);
+    const dir = freshDir();
+    const c = clock();
+    queued(dir, c, { session: 'a', needGb: 6 }, true);
+    c.t += GRACE_MS;
+    const t = queued(dir, c, { session: 'b', needGb: 6 });
+    assert.equal(tryAdmit(t.id, opts(dir, c, { measure: () => reading })).admitted, admitted, `${freeGb} GB free`);
+  }
+});
+
+test('tryAdmit: a pause written during the measurement drops the ticket, and a turn written for another waiter goes first', () => {
+  for (const tool of ['Bash', 'Agent']) {
+    const dir = freshDir();
+    const c = clock();
+    const t = queued(dir, c, { session: 'p', tool });
+    const r = tryAdmit(t.id, opts(dir, c, { measure: () => { writeTurns(dir, [entry('p', 'pause', c.t)]); return ok(); } }));
+    assert.deepEqual([r.admitted, r.why], [false, 'paused'], tool);
+    assert.deepEqual(ids(dir), [], `${tool}: the ticket is removed`);
+    assert.equal(fs.existsSync(path.join(dir, 'meta.json')), false, `${tool}: no admission recorded`);
+  }
+  const dir = freshDir();
+  const c = clock();
+  const first = queued(dir, c, { session: 'first' });
+  queued(dir, c, { session: 'second' });
+  const r = tryAdmit(first.id, opts(dir, c, { measure: () => { writeTurns(dir, [entry('second', 'turn', c.t)]); return ok(); } }));
+  assert.deepEqual([r.admitted, r.why, r.position], [false, 'queue', 2]);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, `${first.id}.json`), 'utf8')).admittedAt, null);
+  assert.equal(fs.existsSync(path.join(dir, 'meta.json')), false, 'no admission recorded');
+});
+
+// Runs `run` while the first `times` renames fail with `code`. Returns how many renames were tried.
+const failingRename = (times, code, run) => {
+  const real = fs.renameSync;
+  let calls = 0;
+  fs.renameSync = (from, to) => {
+    if (++calls <= times) throw Object.assign(new Error(`${code}: rename`), { code });
+    return real(from, to);
+  };
+  try { run(); } finally { fs.renameSync = real; }
+  return calls;
+};
+const oldFile = () => {
+  const dir = fs.mkdtempSync(path.join(root, 'atomic-'));
+  const file = path.join(dir, 'turns.json');
+  fs.writeFileSync(file, '"old"');
+  return { dir, file };
+};
+
+test('writeAtomic retries a rename that a reader of the file refused for a moment', () => {
+  for (const code of ['EPERM', 'EACCES', 'EBUSY']) {
+    const { dir, file } = oldFile();
+    assert.equal(failingRename(2, code, () => rq.writeAtomic(file, 'new')), 3, code);
+    assert.equal(fs.readFileSync(file, 'utf8'), '"new"');
+    assert.deepEqual(fs.readdirSync(dir), ['turns.json']);
+  }
+});
+
+test('writeAtomic gives up within its bound: the old file stays whole and no temporary file is left', () => {
+  const busy = oldFile();
+  const started = Date.now();
+  const tries = failingRename(Infinity, 'EPERM', () => assert.throws(() => rq.writeAtomic(busy.file, 'new'), /EPERM/));
+  assert.ok(tries > 1 && Date.now() - started < 2000, `${tries} tries in ${Date.now() - started} ms`);
+  const other = oldFile();
+  assert.equal(failingRename(Infinity, 'EXDEV', () => assert.throws(() => rq.writeAtomic(other.file, 'new'), /EXDEV/)), 1, 'another error is not retried');
+  for (const { dir, file } of [busy, other]) {
+    assert.equal(fs.readFileSync(file, 'utf8'), '"old"');
+    assert.deepEqual(fs.readdirSync(dir), ['turns.json']);
+  }
 });

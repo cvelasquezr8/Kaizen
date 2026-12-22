@@ -46,6 +46,7 @@ In every mode the hub (this Opus session) orchestrates, verifies, audits and com
 | task start | create worktree -> create branch -> open |
 
 - `memcheck --need 7` is `node tools/memcheck/memcheck.mjs --need 7`: exit 0 opens, exit 2 (LOW) queues the task, exit 1 opens nothing. It keeps at least 6 GB free commit after the opening.
+- A pane denied for memory reports to its hub, and the hub talks to the session coordinator (`coordinador` skill).
 - Caps: at most 3 sub chats and 4 CLI panes live, and never more than the mode's own row of Modes. A full cap queues the task.
 - The failure counter counts every failed check of a task, verify or audit, in order: `verify fail 1` is the first failed check, `verify fail 2` the second, `verify fail 3` the third and the task is partial. `audit fail` keeps its actions and adds to the same counter; the third failed check runs the `verify fail 3` row. The handoff file exists before the session closes, so a closed session never loses its resume point. No commit without a passed audit.
 - `blocked replacement`: a queued task whose files overlap a live session waits and the next independent task opens. A replacement opens only after the old session is closed.

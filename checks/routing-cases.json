@@ -58,5 +58,8 @@
   { "prompt": "Quota pause: hand off this session and continue the task in a new session", "skill": "task-rollover", "expect": "trigger" },
   { "prompt": "The long task nears 40% of the context window, roll over to a new session", "skill": "task-rollover", "expect": "trigger" },
   { "prompt": "How does the final review stand? Squash, history bundle and publish are left", "skill": "table-audit", "expect": "trigger" },
-  { "prompt": "Show the final-review board in AUDIT.md", "skill": "table-audit", "expect": "trigger" }
+  { "prompt": "Show the final-review board in AUDIT.md", "skill": "table-audit", "expect": "trigger" },
+  { "prompt": "No hay memoria: coordiná las sesiones y decime qué sesión va primero", "skill": "coordinador", "expect": "trigger" },
+  { "prompt": "Low memory and several sessions stopped: decide which session goes first", "skill": "coordinador", "expect": "trigger" },
+  { "prompt": "Modo hub worker: un sub chat por tarea", "skill": "coordinador", "expect": "no-trigger" }
 ]

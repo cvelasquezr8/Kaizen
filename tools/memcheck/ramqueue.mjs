@@ -1,12 +1,15 @@
 #!/usr/bin/env node
-// Machine-wide FIFO queue for heavy work (test runs, builds, subagent launches), shared by every Claude session on this
+// Machine-wide queue for heavy work (test runs, builds, subagent launches), shared by every Claude session on this
 // machine. Free memory is a shared resource: when several sessions start heavy work at once, each one sees enough memory,
-// all start, and together they run the machine out. A heavy call takes a ticket and waits its turn; only the oldest waiter
-// is admitted, and only when memory is enough and the previous admission has had time to allocate its memory.
+// all start, and together they run the machine out. A heavy call takes a ticket and waits its turn; only the first eligible
+// waiter is admitted, and only when memory is enough and the previous admission has had time to allocate its memory.
+// The order is by arrival unless the session turns (turns.mjs) say otherwise. A session runs one suite at a time, and the memory
+// of jobs just admitted is held back from the next reading, because a job that just started has not allocated it yet.
 //
 // Usage: node ramqueue.mjs --status [--json]   (held leases and waiters)
 //
-// Queue = one JSON file per ticket (<id>.json) plus meta.json (the time of the last admission) in <guard home>/ramqueue.
+// Queue = one JSON file per ticket (<id>.json) plus meta.json (the time of the last admission) in <queue home>/ramqueue. The
+// queue home is shared by every profile: ~/.claude/kaizen, or KAIZEN_GUARD_HOME when it is set.
 // Every mutation runs under an exclusive lock file taken with openSync(..., 'wx'); a lock older than 10 s is stale.
 // The lock is never held across a memory measurement: the head-of-line waiter checks its turn under the lock, measures
 // outside it, then checks its turn again under the lock before it is admitted (and never after its deadline).
@@ -20,14 +23,17 @@
 // Nothing here kills a process. Callers fail open: a queue error must never block work.
 // Test-only environment (read only when KAIZEN_GUARD_TEST=1, as in guard-core): KAIZEN_RAMQUEUE_GRACE_MS (grace),
 // KAIZEN_RAMQUEUE_POLL_MS (poll interval), KAIZEN_RAMQUEUE_OWNER_PID (a pid, or "none"), KAIZEN_MEMCHECK_DEADLINE_MS (a shorter
-// wait budget; never longer than 540 s), KAIZEN_MEMCHECK_FAKE_FREE_GB or KAIZEN_MEMCHECK_FAKE_FREE_FILE (a file holding the number,
-// or the word error for a failing measurement): a fixed free-memory reading instead of a real measurement.
+// wait budget; never longer than 540 s), KAIZEN_MEMCHECK_EARLY_STOP_MS (replaces the 120 s early stop), KAIZEN_RAMQUEUE_USER_HOME
+// (turns.mjs), KAIZEN_MEMCHECK_FAKE_FREE_GB or KAIZEN_MEMCHECK_FAKE_FREE_FILE (a file holding the number, or the word error for a
+// failing measurement): a fixed free-memory reading instead of a real measurement.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { guardHome } from '../../hooks/lib/guard-core.mjs';
 import { measure, takeSnapshot } from './memcheck.mjs';
+import { FUTURE_SLACK_MS, clip, pauseOf, pidAlive, queueHome, readTurns, turnOrder, turnsFile } from './turns.mjs';
+
+export { pidAlive };
 
 export const GRACE_MS = 20000; // a just-admitted job has not allocated its memory yet: the next admission waits this long
 export const POLL_MS = 5000;
@@ -35,12 +41,25 @@ export const WAIT_BUDGET_MS = 540000; // the hook timeout is 600 s: budget + one
 export const TTL_WAITING_MS = 15 * 60 * 1000;
 export const TTL_BACKGROUND_MS = 30 * 60 * 1000;
 export const TTL_FOREGROUND_MS = 2 * 60 * 60 * 1000;
+// How long a lease counts as "just admitted". Until then the job may not have allocated its memory, so its need is held back from
+// the next reading; after it the memory is in the measurement, and holding it back would count it twice. A background lease also
+// blocks its own session only this long, because it outlives its process for up to its ttl.
+export const RECENT_LEASE_MS = 5 * 60 * 1000;
+// A foreground lease blocks its own session this long. A call rejected after it was admitted may never fire the release hook, and
+// its leftover lease must not hold the session for the whole ttl. It is above the default 10 minute limit of a foreground command.
+export const FOREGROUND_BLOCK_MS = 15 * 60 * 1000;
+export const EARLY_STOP_MS = 120000; // with nobody coordinating, a shortage this long ends the wait so that coordination starts
 export const LOCK_WAIT_MS = 3000;
 const LOCK_STALE_MS = 10000;
 const HEARTBEAT_MIN_MS = 30000;
-const FUTURE_SLACK_MS = 5000; // processes share one clock; this only absorbs the +1 ms bumps that keep arrival order strict
 const OWNER_NAME = /^claude(\.exe)?$/i;
 const SUBAGENT_TOOLS = new Set(['Agent', 'Task']);
+const SHELL_TOOLS = new Set(['Bash', 'PowerShell']);
+const FLOAT_ERROR_GB = 1e-9; // the reserved amount is a sum of decimals
+// A rename over a file that another process is reading can be refused for a moment (Windows): these waits add up to 500 ms, far
+// below the age at which a lock counts as stale.
+const RENAME_RETRY_MS = [10, 20, 40, 80, 150, 200];
+const BUSY_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
 
 const testSwitch = () => process.env.KAIZEN_GUARD_TEST === '1';
 const testNumber = (name, env = process.env) => (env.KAIZEN_GUARD_TEST === '1' && /^\d+$/.test(env[name] ?? '') ? Number(env[name]) : undefined);
@@ -48,19 +67,12 @@ export const graceMs = () => testNumber('KAIZEN_RAMQUEUE_GRACE_MS') ?? GRACE_MS;
 export const pollMs = () => testNumber('KAIZEN_RAMQUEUE_POLL_MS') ?? POLL_MS;
 export const waitBudgetMs = (env = process.env) => Math.min(testNumber('KAIZEN_MEMCHECK_DEADLINE_MS', env) ?? WAIT_BUDGET_MS, WAIT_BUDGET_MS);
 export const heartbeatLimitMs = (poll = pollMs()) => Math.max(HEARTBEAT_MIN_MS, 6 * poll);
-export const queueDir = () => path.join(guardHome(), 'ramqueue');
+export const earlyStopMs = (env = process.env) => testNumber('KAIZEN_MEMCHECK_EARLY_STOP_MS', env) ?? EARLY_STOP_MS;
+export const queueDir = () => path.join(queueHome(), 'ramqueue');
+// The turns file of a queue folder sits next to it, never inside it.
+const turnsOf = (dir, at) => readTurns(turnsFile(path.dirname(dir)), at).sessions;
 const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 export const sleep = sleepSync;
-
-// A process is alive unless the system says it does not exist; EPERM means it exists but belongs to someone else.
-export function pidAlive(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return e.code === 'EPERM';
-  }
-}
 
 // Pure: the nearest ancestor of startPid named claude (claude.exe on Windows), from a process list of { pid, ppid, name }.
 // null when there is none, the chain is broken, or it loops.
@@ -120,7 +132,11 @@ export function ramMeasure(needGb, deadline = Infinity) {
 // ---- pure rules -----------------------------------------------------------------------------------------------------
 
 const byAge = (a, b) => a.enqueuedAt - b.enqueuedAt || (a.id < b.id ? -1 : 1);
-export const waitingOf = (tickets) => tickets.filter((t) => t.admittedAt == null).sort(byAge);
+// The waiting order: the session turns first, then arrival. With no turns it is plain FIFO.
+export function waitingOf(tickets, turns = []) {
+  const order = turnOrder(turns);
+  return tickets.filter((t) => t.admittedAt == null).sort((a, b) => order(a, b) || byAge(a, b));
+}
 export const heldOf = (tickets) => tickets.filter((t) => t.admittedAt != null).sort((a, b) => a.admittedAt - b.admittedAt);
 
 // Pure: why a ticket is expired, or null. A waiting ticket also dies with its own hook process (it was interrupted) and when its
@@ -137,16 +153,49 @@ export function expiryOf(t, now, isAlive = pidAlive, poll = pollMs()) {
   return null;
 }
 
+const shellLeases = (tickets) => tickets.filter((t) => t.admittedAt != null && SHELL_TOOLS.has(t.tool));
+
+// One suite per session: a shell waiter is held while a shell lease of its own session still counts. Launches are never held, and
+// tickets without a session id are not one session.
+const sessionBusy = (tickets, t, now) => Boolean(t.session) && SHELL_TOOLS.has(t.tool)
+  && shellLeases(tickets).some((l) => l.session === t.session && now - l.admittedAt < (l.background ? RECENT_LEASE_MS : FOREGROUND_BLOCK_MS));
+
+// Pure: the memory held back for jobs admitted too recently to show in a measurement.
+export const reservedGb = (tickets, now) => shellLeases(tickets)
+  .filter((l) => now - l.admittedAt < RECENT_LEASE_MS)
+  .reduce((sum, l) => sum + l.needGb, 0);
+
+// Pure: a reading judged with the reservation taken off the exact free amount (freeGb is rounded for the messages: 11.96 GB shows
+// as 12). measuredOk keeps the verdict on the measurement alone: memory held back for a job that just started refuses an admission
+// but is not a shortage.
+export function withReservation(reading, needGb, reserved) {
+  if (!reserved) return reading;
+  const left = Math.max(0, (reading.freeExactGb ?? reading.freeGb) - reserved);
+  return { ...reading, ok: reading.ok === true && (!Number.isFinite(left) || left >= needGb - FLOAT_ERROR_GB), measuredOk: reading.ok === true, reservedGb: reserved };
+}
+
+// Pure: when the shortage seen by the head-of-line waiter began, or null. A measurement that is enough on its own, or losing the head
+// of the line, ends it; an attempt with no reading leaves it as it was.
+export function lowSinceAfter(since, { why, reading }, now) {
+  if (why === 'queue' || why === 'session' || reading?.ok === true || reading?.measuredOk === true) return null;
+  return reading ? since ?? now : since;
+}
+
 // Pure: may this ticket be admitted now? memoryOk is true or false after a measurement, null when not measured.
-// Order: held already, oldest waiter (FIFO), grace since the latest admission of any ticket (meta keeps it after a subagent
-// ticket is gone), then memory. why: held | gone | queue | grace | unmeasured | memory | ok.
-export function admission(tickets, meta, id, { now, graceMs: grace = GRACE_MS, memoryOk = null }) {
+// Order: held already, paused, first eligible waiter (turns, then arrival), grace since the latest admission of any ticket (meta
+// keeps it after a subagent ticket is gone), then memory. why: held | gone | paused | session | queue | grace | unmeasured |
+// memory | ok. turns are the live entries of the turns file.
+export function admission(tickets, meta, id, { now, graceMs: grace = GRACE_MS, memoryOk = null, turns = [] }) {
   const me = tickets.find((t) => t.id === id);
   if (!me) return { admit: false, why: 'gone' };
   if (me.admittedAt != null) return { admit: true, why: 'held', position: 0 };
-  const waiting = waitingOf(tickets);
+  const waiting = waitingOf(tickets, turns);
   const position = waiting.findIndex((t) => t.id === id) + 1;
-  if (position !== 1) return { admit: false, why: 'queue', position };
+  const pause = pauseOf(turns, me.session);
+  if (pause) return { admit: false, why: 'paused', position, pause };
+  // A waiter that is not eligible is stepped over: it never holds back the tickets behind it.
+  const head = waiting.find((t) => !pauseOf(turns, t.session) && !sessionBusy(tickets, t, now));
+  if (head !== me) return { admit: false, why: sessionBusy(tickets, me, now) ? 'session' : 'queue', position };
   const last = Math.max(meta?.lastAdmittedAt ?? 0, ...tickets.map((t) => t.admittedAt ?? 0));
   if (now - last < grace) return { admit: false, why: 'grace', position, graceLeftMs: grace - (now - last) };
   if (memoryOk === null) return { admit: false, why: 'unmeasured', position };
@@ -228,10 +277,21 @@ const validTicket = (t, id) => t && typeof t === 'object' && !Array.isArray(t) &
   && (t.admittedAt == null || finite(t.admittedAt)) && (t.heartbeatAt == null || finite(t.heartbeatAt))
   && (t.admittedAt != null || Number.isInteger(t.hookPid));
 
-function writeAtomic(file, data) {
+export function writeAtomic(file, data) {
   const tmp = `${file}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(data));
-  fs.renameSync(tmp, file);
+  for (let attempt = 0; ; attempt++) {
+    try {
+      fs.renameSync(tmp, file);
+      return;
+    } catch (e) {
+      if (!BUSY_CODES.has(e.code) || attempt === RENAME_RETRY_MS.length) {
+        try { fs.rmSync(tmp, { force: true }); } catch { /* the rename error is the one to report */ }
+        throw e;
+      }
+      sleepSync(RENAME_RETRY_MS[attempt]);
+    }
+  }
 }
 
 // Every ticket file that parses and has the right shape. With repair, a file that is not valid JSON or not a valid ticket is
@@ -291,8 +351,6 @@ function pruned(dir, now, isAlive) {
   return live;
 }
 
-const clip = (s, n) => String(s ?? '').replace(/[\r\n]+/g, ' ').slice(0, n);
-
 // Adds a waiting ticket, younger than every ticket already in the queue. fields: session, cwd, toolUseId, tool, command (the
 // matched keyword, never a command line), needGb, ownerPid, hookPid (this process when not given), background. Returns the ticket.
 export function enqueue(fields, { dir = queueDir(), now = Date.now, isAlive = pidAlive } = {}) {
@@ -323,7 +381,7 @@ export function enqueue(fields, { dir = queueDir(), now = Date.now, isAlive = pi
 }
 
 // One admission attempt for a waiting ticket; every attempt also refreshes the ticket's heartbeat. Returns
-// { admitted, why, position?, reading?, error? }.
+// { admitted, why, position?, reading?, error?, pause? }. A ticket whose session is paused is removed (why 'paused').
 // measure(needGb) returns { ok, ... } or throws; a throw comes back as why 'measure-error' with the error, so the caller
 // decides whether to keep waiting or to fail open. deadline (absolute ms) is the end of the caller's budget: an attempt at or
 // after it, or a measurement that ends after it, never admits (why 'deadline'). A queue failure (lock, filesystem) throws.
@@ -333,11 +391,13 @@ export function tryAdmit(id, { dir = queueDir(), now = Date.now, isAlive = pidAl
     const tickets = pruned(dir, at, isAlive);
     const me = tickets.find((t) => t.id === id);
     if (me && me.admittedAt == null) writeAtomic(ticketFile(dir, id), { ...me, heartbeatAt: at });
-    return { a: admission(tickets, readMeta(dir, at, true), id, { now: at, graceMs: grace }), me, at };
+    const a = admission(tickets, readMeta(dir, at, true), id, { now: at, graceMs: grace, turns: turnsOf(dir, at) });
+    if (a.why === 'paused') fs.rmSync(ticketFile(dir, id), { force: true });
+    return { a, me, at };
   });
   if (first.a.why === 'gone') throw new Error('the RAM queue ticket is gone');
   if (first.a.admit) return { admitted: true, why: first.a.why };
-  if (first.a.why !== 'unmeasured') return { admitted: false, why: first.a.why, position: first.a.position, graceLeftMs: first.a.graceLeftMs };
+  if (first.a.why !== 'unmeasured') return { admitted: false, why: first.a.why, position: first.a.position, graceLeftMs: first.a.graceLeftMs, pause: first.a.pause };
   if (first.at >= deadline) return { admitted: false, why: 'deadline', position: 1 };
   let reading;
   try {
@@ -347,18 +407,20 @@ export function tryAdmit(id, { dir = queueDir(), now = Date.now, isAlive = pidAl
   }
   const second = withLock(dir, () => {
     const at = now();
-    if (at >= deadline) return { admit: false, why: 'deadline', position: 1 };
     const tickets = pruned(dir, at, isAlive);
-    const a = admission(tickets, readMeta(dir, at, true), id, { now: at, graceMs: grace, memoryOk: reading.ok === true });
-    if (!a.admit) return a;
     const me = tickets.find((t) => t.id === id);
+    if (me) reading = withReservation(reading, me.needGb, reservedGb(tickets, at));
+    if (at >= deadline) return { admit: false, why: 'deadline', position: 1 };
+    const a = admission(tickets, readMeta(dir, at, true), id, { now: at, graceMs: grace, memoryOk: reading.ok === true, turns: turnsOf(dir, at) });
+    if (a.why === 'paused') fs.rmSync(ticketFile(dir, id), { force: true });
+    if (!a.admit) return a;
     writeAtomic(path.join(dir, 'meta.json'), { lastAdmittedAt: at });
     // A subagent launch is only gated: it holds no lease, so work started inside it never waits on its parent.
     if (SUBAGENT_TOOLS.has(me.tool)) fs.rmSync(ticketFile(dir, id), { force: true });
     else writeAtomic(ticketFile(dir, id), { ...me, admittedAt: at, ttlMs: me.background ? TTL_BACKGROUND_MS : TTL_FOREGROUND_MS });
     return a;
   });
-  return { admitted: second.admit, why: second.why, position: second.position, reading };
+  return { admitted: second.admit, why: second.why, position: second.position, reading, pause: second.pause };
 }
 
 // Removes a ticket by id with no lock: one unlink of a file only its own process writes, and readers skip a missing file.
@@ -386,7 +448,7 @@ export function release(toolUseId, { dir = queueDir(), now = Date.now, isAlive =
 export function view({ dir = queueDir(), now = Date.now, isAlive = pidAlive } = {}) {
   const at = now();
   const live = readTickets(dir).filter((t) => !expiryOf(t, at, isAlive));
-  return { time: at, held: heldOf(live), waiting: waitingOf(live), lastAdmittedAt: readMeta(dir, at).lastAdmittedAt };
+  return { time: at, held: heldOf(live), waiting: waitingOf(live, turnsOf(dir, at)), lastAdmittedAt: readMeta(dir, at).lastAdmittedAt, reservedGb: reservedGb(live, at) };
 }
 
 // ---- status ---------------------------------------------------------------------------------------------------------
@@ -403,12 +465,13 @@ export function formatStatus(v) {
   const lines = [`RAM queue: ${v.held.length} held, ${v.waiting.length} waiting`];
   for (const t of v.held) lines.push(`held     ${describe(t, v.time)}`);
   v.waiting.forEach((t, i) => lines.push(`wait ${String(i + 1).padEnd(3)} ${describe(t, v.time)}`));
+  if (v.reservedGb) lines.push(`reserved ${v.reservedGb} GB for jobs admitted less than ${RECENT_LEASE_MS / 60000} min ago`);
   return lines.join('\n');
 }
 
 export function statusJson(v) {
   const row = (t, position) => ({ ...t, ...(position ? { position } : {}), ageMs: v.time - (t.admittedAt ?? t.enqueuedAt) });
-  return { time: new Date(v.time).toISOString(), held: v.held.map((t) => row(t)), waiting: v.waiting.map((t, i) => row(t, i + 1)) };
+  return { time: new Date(v.time).toISOString(), held: v.held.map((t) => row(t)), waiting: v.waiting.map((t, i) => row(t, i + 1)), ...(v.reservedGb ? { reservedGb: v.reservedGb } : {}) };
 }
 
 function main(argv) {

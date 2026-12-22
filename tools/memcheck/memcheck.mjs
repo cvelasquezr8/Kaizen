@@ -10,6 +10,7 @@
 // Windows measures free commit (the limit that ran out in a crash), not free RAM. macOS has no commit limit, so it
 // measures available RAM (free + inactive + speculative + purgeable pages).
 // Linux measures MemAvailable from /proc/meminfo.
+// A LOW verdict adds one line: who coordinates the sessions (turns.mjs), the caller included, or that nobody does yet.
 // Orphan candidate = a node, jest, tsc, npm or npx process whose parent no longer exists (left behind by a crashed
 // session or a killed worker). On macOS and Linux that means its parent is pid 1: the system re-parents a dead parent's
 // children there, so a child kept by a subreaper (a user systemd, a WSL session init) is never listed.
@@ -24,6 +25,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { guardHome } from '../../hooks/lib/guard-core.mjs';
+import { currentCoordinator } from './turns.mjs';
 
 const GB = 1024 ** 3;
 // Every measurement or kill command gets at most this long, and never more than the caller's total budget.
@@ -144,20 +146,25 @@ export function selectOrphans(snapshot, selfPid = process.pid) {
   return snapshot.procs.filter((p) => p.pid !== selfPid && snapshot.isOrphan(p) && TOOL.test(p.name));
 }
 
-// Throws a "measurement error" when a command fails or times out, the budget (deadline, absolute ms) is spent,
-// or the reading is implausible.
-export function measure(needGb = 6, deadline = Infinity) {
-  const s = takeSnapshot(deadline);
+// Pure: the reading of one snapshot. freeGb is rounded for the messages; freeExactGb is the number to compare with.
+export function readingOf(s, needGb) {
   const top = [...s.procs].sort((a, b) => b.bytes - a.bytes).slice(0, 8);
   return {
     ok: s.free >= needGb * GB,
     measure: s.kind,
     freeGb: gb(s.free),
+    freeExactGb: s.free / GB,
     totalGb: gb(s.total),
     needGb,
     orphans: selectOrphans(s).map((p) => ({ ...brief(p), start: p.start })),
     top: top.map(brief),
   };
+}
+
+// Throws a "measurement error" when a command fails or times out, the budget (deadline, absolute ms) is spent,
+// or the reading is implausible.
+export function measure(needGb = 6, deadline = Infinity) {
+  return readingOf(takeSnapshot(deadline), needGb);
 }
 
 export const listingFile = () => path.join(guardHome(), 'state', 'memcheck-listing.json');
@@ -280,6 +287,12 @@ async function main() {
     console.error(`cannot save the orphan listing, --kill will refuse: ${e.message}`);
   }
   console.log(`${r.ok ? 'OK' : 'LOW'}: ${r.freeGb} GB free of ${r.totalGb} GB (${r.measure}); next task needs ${opts.need} GB`);
+  if (!r.ok) {
+    const coordinator = currentCoordinator();
+    if (!coordinator) console.log('coordinate: run the coordinador skill');
+    else if (coordinator.session === process.env.CLAUDE_CODE_SESSION_ID) console.log('coordinate: you are the coordinator');
+    else console.log(`coordinate: tell the live coordinator: ${JSON.stringify(coordinator.name || coordinator.session)}`);
+  }
   if (r.orphans.length) {
     console.log(`orphan candidates (${r.orphans.length}): node, jest, tsc, npm or npx processes whose parent is gone. Nothing was killed. If you are sure they are leftovers of a dead session, run: node ${fileURLToPath(import.meta.url)} --kill <pid>,<pid>`);
     for (const o of r.orphans) console.log(`  ${o.pid} ${o.name} ${o.mb} MB`);

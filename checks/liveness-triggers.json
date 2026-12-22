@@ -40,6 +40,7 @@
   "mod:item-tasks": { "trigger": "session", "evidence": "mod-heartbeat", "maxAgeDays": 7, "evidenceSince": "2026-12-16T16:23:14Z" },
   "skill:backend-check": { "trigger": "request:\\bbackend (check|review)\\b|revisi[o\u00f3]n (de|del) backend", "evidence": "scan:skill", "maxAgeDays": 7 },
   "skill:chained-pr": { "trigger": "request:\\b(chained|stacked) prs?\\b|\\bprs? encadenad", "evidence": "scan:skill", "maxAgeDays": 7 },
+  "skill:coordinador": { "trigger": "none", "evidence": "scan:skill", "maxAgeDays": 7 },
   "skill:decision-challenge": { "trigger": "none", "evidence": "scan:skill", "maxAgeDays": 7 },
   "skill:discovery": { "trigger": "none", "evidence": "scan:skill", "maxAgeDays": 7 },
   "skill:docs": { "trigger": "none", "evidence": "scan:skill", "maxAgeDays": 7 },

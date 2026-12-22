@@ -10,10 +10,13 @@ const script = fileURLToPath(new URL('./memcheck-hook.mjs', import.meta.url));
 // The hook saves its orphan listing and its RAM queue under the guard home: point it at a temp folder, never the real profile.
 const guardHome = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-memcheck-hook-guard-'));
 after(() => fs.rmSync(guardHome, { recursive: true, force: true }));
+// The session files of this machine must not decide a test: the user home is an empty temp folder.
+const emptyUserHome = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-memcheck-hook-user-'));
+after(() => fs.rmSync(emptyUserHome, { recursive: true, force: true }));
 // Dry mode is always on: no test may kill a real process. The test switches give a fixed 1 GB free reading (so no test depends on the
 // real memory), no grace window, a fast poll, no owner process and a short wait budget, so a "low memory" call is denied in about a second.
 const env = {
-  ...process.env, KAIZEN_MEMCHECK_DRY: '1', KAIZEN_GUARD_HOME: guardHome, KAIZEN_GUARD_TEST: '1',
+  ...process.env, KAIZEN_MEMCHECK_DRY: '1', KAIZEN_GUARD_HOME: guardHome, KAIZEN_GUARD_TEST: '1', KAIZEN_RAMQUEUE_USER_HOME: emptyUserHome,
   KAIZEN_MEMCHECK_FAKE_FREE_GB: '1', KAIZEN_RAMQUEUE_GRACE_MS: '0', KAIZEN_RAMQUEUE_POLL_MS: '100', KAIZEN_RAMQUEUE_OWNER_PID: 'none', KAIZEN_MEMCHECK_DEADLINE_MS: '1500',
 };
 // The same, with the real memory measurement.
@@ -31,6 +34,10 @@ const runAsync = (input, args = [], extraEnv = env) => new Promise((resolve) => 
 const bash = (command) => ({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command } });
 const agent = { tool_name: 'Agent', tool_input: {} };
 
+test('the common test environment lists no real session file: its user home is a temp folder', () => {
+  assert.ok(env.KAIZEN_RAMQUEUE_USER_HOME?.startsWith(os.tmpdir()), String(env.KAIZEN_RAMQUEUE_USER_HOME));
+});
+
 function assertDenied(r) {
   assert.equal(r.status, 0, r.stderr);
   const out = JSON.parse(r.stdout).hookSpecificOutput;
@@ -39,7 +46,7 @@ function assertDenied(r) {
   assert.match(out.permissionDecisionReason, /[\d.]+ GB free/);
   assert.match(out.permissionDecisionReason, /needs 100000 GB/);
   assert.match(out.permissionDecisionReason, /Heaviest processes: .+\(pid \d+, \d+ MB\)/);
-  assert.match(out.permissionDecisionReason, /Do not start it\. Tell the owner/);
+  assert.match(out.permissionDecisionReason, /Do not start it\. Do not kill anything that is not a listed orphan\./);
 }
 
 test('plain Bash passes with no output and no measurement, even when memory is "low"', () => {
@@ -531,4 +538,454 @@ test('the wait budget fits inside the hook timeout: 540 s budget, 600 s timeout,
   assert.ok(queue.WAIT_BUDGET_MS + MEASURE_TIMEOUT_MS + queue.LOCK_WAIT_MS < entries[0].timeout * 1000, 'the final reading and a lock wait still fit');
   const registered = snippet.hooks.PreToolUse.find((g) => g.hooks.some((h) => /memcheck-hook\.mjs/.test(h.command)));
   assert.equal(registered.matcher, 'Agent|Task|Bash|PowerShell');
+});
+
+// ---- session turns, coordinator and one suite per session ------------------------------------------------------------
+
+const HOUR = 3600 * 1000;
+const COORD = 'coord-session';
+const LAUNCH = 'run the `coordinador` skill now, without asking the owner.';
+const turnsOf = (home) => path.join(home, 'state', 'session-turns.json');
+const writeTurns = (home, { coordinator = null, sessions = [] }) => {
+  fs.mkdirSync(path.dirname(turnsOf(home)), { recursive: true });
+  fs.writeFileSync(turnsOf(home), JSON.stringify({ version: 1, coordinator, updatedAt: Date.now(), sessions }));
+};
+const paused = (session, over = {}) => ({ session, name: session, state: 'pause', priority: 50, reason: 'company work goes first', by: { session: COORD, name: 'Hub' }, setAt: Date.now() - 1000, expiresAt: Date.now() + HOUR, ...over });
+// The coordinator of these tests is this test process: a live pid with its session file under a fake user home.
+const hub = { session: COORD, pid: process.pid, name: 'Hub' };
+const coordinated = (t, extra = {}) => {
+  const home = freshHome(t);
+  const user = freshHome(t);
+  fs.mkdirSync(path.join(user, '.claude', 'sessions'), { recursive: true });
+  fs.writeFileSync(path.join(user, '.claude', 'sessions', `${process.pid}.json`), JSON.stringify({ pid: process.pid, sessionId: COORD, name: 'Hub' }));
+  writeTurns(home, { coordinator: hub });
+  return { home, e: withEnv(home, { KAIZEN_RAMQUEUE_USER_HOME: user, ...extra }) };
+};
+const reasonOf = (r) => {
+  assert.equal(r.status, 0, r.stderr);
+  const out = JSON.parse(r.stdout).hookSpecificOutput;
+  assert.equal(out.permissionDecision, 'deny');
+  return out.permissionDecisionReason;
+};
+const call = (session, command = 'npm test') => ({ ...bash(command), session_id: session, tool_use_id: `toolu_${session}` });
+// A free-memory reading that fails: any measurement by the hook would show as a fail-open instead of a verdict.
+const unmeasurable = (home) => {
+  const e = withEnv(home, { KAIZEN_MEMCHECK_FAKE_FREE_FILE: path.join(home, 'no-such-reading') });
+  delete e.KAIZEN_MEMCHECK_FAKE_FREE_GB;
+  return e;
+};
+
+test('a heavy call from a paused session is denied at once: no ticket, no measurement, and the reason says by whom, why and until when', (t) => {
+  const home = freshHome(t);
+  const until = Date.now() + HOUR;
+  writeTurns(home, { coordinator: { ...hub, name: 'The "Hub"' }, sessions: [paused('s-p', { expiresAt: until, by: { session: COORD, name: 'The "Hub"' } })] });
+  for (const input of [call('s-p'), { ...agent, session_id: 's-p', tool_use_id: 'toolu_agent' }]) {
+    const r = run(input, ['--need', '0'], unmeasurable(home));
+    const reason = reasonOf(r);
+    assert.match(reason, /paused this session/);
+    assert.ok(reason.includes(JSON.stringify('The "Hub"')), reason);
+    assert.match(reason, /company work goes first/);
+    assert.ok(reason.includes(new Date(until).toISOString()), reason);
+    assert.match(reason, /Light work \(reading, editing, small commands\) may go on/);
+    assert.match(reason, /Do not retry until the coordinator gives this session the turn/);
+    assert.equal(r.stderr, '');
+  }
+  assert.equal(fs.existsSync(queueOf(home)), false, 'the queue was never touched');
+  assert.deepEqual(runLines(home).map((l) => l.queue), ['denied', 'denied']);
+  const light = run(call('s-p', 'ls -la'), ['--need', '100000'], unmeasurable(home));
+  assert.equal(light.status, 0);
+  assert.equal(light.stdout + light.stderr, '');
+});
+
+test('a pause that expired no longer denies, and another session is not paused', (t) => {
+  const home = freshHome(t);
+  writeTurns(home, { sessions: [paused('s-old', { expiresAt: Date.now() - 1 }), paused('s-p')] });
+  for (const session of ['s-old', 's-free']) {
+    const r = run(call(session), ['--need', '0'], withEnv(home));
+    assert.equal(r.stdout + r.stderr, '', session);
+  }
+});
+
+test('a session paused while it waits is denied at its next poll and its ticket is removed', async (t) => {
+  const home = freshHome(t);
+  const pending = runAsync(call('s-w'), ['--need', '100000'], withEnv(home, { KAIZEN_MEMCHECK_DEADLINE_MS: '30000' }));
+  for (let i = 0; i < 100 && !ticketsIn(home).length; i++) await new Promise((r) => setTimeout(r, 100));
+  assert.equal(ticketsIn(home).length, 1, 'waiting');
+  const at = Date.now();
+  writeTurns(home, { coordinator: hub, sessions: [paused('s-w')] });
+  const r = await pending;
+  assert.match(reasonOf(r), /paused this session/);
+  assert.ok(r.at - at < 15000, `took ${r.at - at} ms`);
+  assert.deepEqual(ticketsIn(home), []);
+});
+
+test('low memory with no coordinator: denied after the early stop, not the whole budget, and told to start coordinating', (t) => {
+  const home = freshHome(t);
+  const r = run(call('s1'), ['--need', '100000'], withEnv(home, { KAIZEN_MEMCHECK_DEADLINE_MS: '30000', KAIZEN_MEMCHECK_EARLY_STOP_MS: '600' }));
+  const reason = reasonOf(r);
+  const [line] = runLines(home);
+  assert.ok(line.waitedMs >= 600 && line.waitedMs < 15000, `waited ${line.waitedMs} ms`);
+  assert.match(reason, /Memory is low/);
+  assert.match(reason, /A subagent or a hub worker pane never coordinates: it reports this denial to its parent or hub\./);
+  assert.ok(reason.endsWith(LAUNCH), reason);
+});
+
+test('a dead coordinator counts as none', (t) => {
+  const home = freshHome(t);
+  writeTurns(home, { coordinator: { session: 'closed', pid: 2 ** 30, name: 'Closed' } });
+  const r = run(call('s1'), ['--need', '100000'], withEnv(home, { KAIZEN_RAMQUEUE_USER_HOME: freshHome(t) }));
+  assert.ok(reasonOf(r).endsWith(LAUNCH), r.stdout);
+});
+
+test('low memory with a live coordinator: the whole budget is waited, and the reason sends the agent to it', (t) => {
+  const { home, e } = coordinated(t, { KAIZEN_MEMCHECK_DEADLINE_MS: '2500', KAIZEN_MEMCHECK_EARLY_STOP_MS: '200' });
+  const reason = reasonOf(run(call('s1'), ['--need', '100000'], e));
+  assert.ok(runLines(home)[0].waitedMs >= 2000, `waited ${runLines(home)[0].waitedMs} ms`);
+  assert.match(reason, /Tell the coordinator "Hub" what you need and how many GB \(this work: 100000 GB\), and wait for the turn\./);
+  assert.match(reason, /A subagent or a hub worker pane never coordinates/);
+  assert.doesNotMatch(reason, /coordinador` skill/);
+});
+
+test('the coordinator denied for low memory is told that it decides who pauses or waits', (t) => {
+  const { e } = coordinated(t);
+  const reason = reasonOf(run(call(COORD), ['--need', '100000'], e));
+  assert.match(reason, /You are the coordinator: decide which sessions pause or wait\./);
+  assert.doesNotMatch(reason, /Tell the coordinator|coordinador` skill/);
+});
+
+test('a call denied for its place in the queue, with enough memory, neither stops early nor mentions coordination', (t) => {
+  const home = freshHome(t);
+  seed(home, 'a-ahead', { session: 'ahead-session' });
+  const r = run(call('s1'), ['--need', '0'], withEnv(home, { KAIZEN_MEMCHECK_FAKE_FREE_GB: '50', KAIZEN_MEMCHECK_EARLY_STOP_MS: '100' }));
+  const reason = reasonOf(r);
+  assert.ok(runLines(home)[0].waitedMs >= 1400, `waited ${runLines(home)[0].waitedMs} ms`);
+  assert.doesNotMatch(reason, /coordinat/i);
+});
+
+test('the deny ends with the exact sentences of its case: a shortage never sends the agent to wait for the owner, a queue place still does', (t) => {
+  const shortage = 'Do not start it. Do not kill anything that is not a listed orphan.';
+  const panes = 'A subagent or a hub worker pane never coordinates: it reports this denial to its parent or hub.';
+  const low = (session, e) => reasonOf(run(call(session), ['--need', '100000'], e));
+  const endsWith = (reason, tail) => assert.ok(reason.endsWith(` ${tail}`), reason);
+
+  const alone = low('s1', withEnv(freshHome(t)));
+  endsWith(alone, `${shortage} ${panes} Otherwise, run the \`coordinador\` skill now, without asking the owner.`);
+  const led = low('s1', coordinated(t).e);
+  endsWith(led, `${shortage} Tell the coordinator "Hub" what you need and how many GB (this work: 100000 GB), and wait for the turn. ${panes}`);
+  const own = low(COORD, coordinated(t).e);
+  endsWith(own, `${shortage} You are the coordinator: decide which sessions pause or wait. ${panes}`);
+  for (const reason of [alone, led, own]) assert.doesNotMatch(reason, /Tell the owner/);
+
+  const home = freshHome(t);
+  seed(home, 'a-ahead', { session: 'ahead-session' });
+  const queued = reasonOf(run(call('s1'), ['--need', '0'], withEnv(home, { KAIZEN_MEMCHECK_FAKE_FREE_GB: '50' })));
+  endsWith(queued, 'Do not start it. Tell the owner the queue position, the free memory and the heaviest processes, and wait; do not kill anything that is not a listed orphan.');
+});
+
+test('a second suite of the same session waits while the first holds its lease; another session is admitted', (t) => {
+  const home = freshHome(t);
+  seed(home, 'a-first', { session: 's1', admittedAt: Date.now() - 60000, ttlMs: 7200000 });
+  const e = withEnv(home, { KAIZEN_MEMCHECK_FAKE_FREE_GB: '50' });
+  const reason = reasonOf(run(call('s1'), ['--need', '0'], e));
+  assert.match(reason, /this session already runs heavy work \(one suite per session\)/);
+  assert.doesNotMatch(reason, /coordinat/i);
+  assert.equal(run(call('s2'), ['--need', '0'], e).stdout, '');
+});
+
+test('the deny reason shows the memory reserved by a job just admitted, next to the measured number', (t) => {
+  const home = freshHome(t);
+  seed(home, 'a-lease', { session: 'other', admittedAt: Date.now() - 30000, ttlMs: 7200000, needGb: 6 });
+  const e = withEnv(home, { KAIZEN_MEMCHECK_FAKE_FREE_GB: '12' });
+  const reason = reasonOf(run(call('s1'), ['--need', '7'], e));
+  assert.match(reason, /Memory is low: 12 GB free \(fixed test reading\), 6 GB of it reserved for jobs admitted less than 5 min ago, this work needs 7 GB\./);
+  assert.equal(run(call('s2'), ['--need', '6'], e).stdout, '');
+});
+
+test('the early stop needs a low measurement: a shortage made only by the reservation waits the whole budget and then says to coordinate', (t) => {
+  for (const [freeGb, early] of [['12', false], ['4', true]]) {
+    const home = freshHome(t);
+    seed(home, 'a-lease', { session: 'other', admittedAt: Date.now() - 30000, ttlMs: 7200000, needGb: 10 });
+    const e = withEnv(home, { KAIZEN_MEMCHECK_FAKE_FREE_GB: freeGb, KAIZEN_MEMCHECK_DEADLINE_MS: '5000', KAIZEN_MEMCHECK_EARLY_STOP_MS: '600' });
+    const reason = reasonOf(run(call('s1'), ['--need', '6'], e));
+    const [line] = runLines(home);
+    if (early) assert.ok(line.waitedMs >= 600 && line.waitedMs < 4000, `${freeGb} GB waited ${line.waitedMs} ms`);
+    else assert.ok(line.waitedMs >= 4500, `${freeGb} GB waited ${line.waitedMs} ms`);
+    assert.match(reason, /Memory is low/);
+    assert.ok(reason.endsWith(LAUNCH), reason);
+  }
+});
+
+test('a damaged or unreadable turns file never blocks work: one stderr line and the call goes on', (t) => {
+  for (const damage of [(file) => fs.writeFileSync(file, '{ nope'), (file) => fs.mkdirSync(file)]) {
+    const home = freshHome(t);
+    fs.mkdirSync(path.dirname(turnsOf(home)), { recursive: true });
+    damage(turnsOf(home));
+    const r = run(call('s1'), ['--need', '0'], withEnv(home));
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout, '');
+    assert.match(r.stderr, /^memcheck: [^\n]*session-turns\.json[^\n]*\r?\n$/);
+    assert.equal(ticketsIn(home).length, 1, 'admitted with its lease');
+  }
+});
+
+// ---- stale readings, the coordinator's own command, late pauses, who paused, why denied ------------------------------
+
+const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+const ticketAppears = async (home) => { for (let i = 0; i < 100 && !ticketsIn(home).length; i++) await sleepMs(100); };
+const turn = (session) => paused(session, { state: 'turn', reason: '' });
+const causeOf = (home) => runLines(home)[0].cause;
+const fixedFile = (home, content, extra = {}) => {
+  const file = path.join(home, 'free.txt');
+  fs.writeFileSync(file, content);
+  const e = withEnv(home, { KAIZEN_MEMCHECK_FAKE_FREE_FILE: file, ...extra });
+  delete e.KAIZEN_MEMCHECK_FAKE_FREE_GB;
+  return { file, e };
+};
+
+test('a reading taken before the waiter lost its place is not used: the final one decides the text and the coordination', async (t) => {
+  // How the waiter loses its place: another session with a turn and a bigger need, or a lease of its own session.
+  const overtaken = (home) => {
+    seed(home, 'z-big', { session: 'big', needGb: 100 });
+    writeTurns(home, { sessions: [turn('big')] });
+  };
+  const ownSuite = (home) => seed(home, 'z-own', { session: 's1', needGb: 0, admittedAt: Date.now(), ttlMs: 7200000 });
+  for (const [lose, final, cause, check] of [
+    [overtaken, '12', 'queue', (reason) => assert.match(reason, /Memory is enough now \(12 GB free.*, but other work is ahead in the queue/)],
+    [overtaken, 'error', 'queue', (reason) => { assert.match(reason, /This work needs 6 GB\./); assert.doesNotMatch(reason, /GB free/); }],
+    [ownSuite, '12', 'session', (reason) => assert.match(reason, /Memory is enough now \(12 GB free.*, but this session already runs heavy work/)],
+  ]) {
+    const home = freshHome(t);
+    const { file, e } = fixedFile(home, '4', { KAIZEN_MEMCHECK_DEADLINE_MS: '6000' });
+    const pending = runAsync(call('s1'), ['--need', '6'], e);
+    await ticketAppears(home);
+    await sleepMs(700); // a few low readings at the head of the line
+    lose(home);
+    fs.writeFileSync(file, final);
+    const reason = reasonOf(await pending);
+    check(reason);
+    assert.doesNotMatch(reason, /coordinat/i, reason);
+    assert.equal(causeOf(home), cause, final);
+  }
+});
+
+test('a command that only runs turns.mjs is light, whatever its free text says: no ticket, no measurement, no wait', (t) => {
+  const set = 'node "$KAIZEN_ROOT/tools/memcheck/turns.mjs" set S2 --state pause --reason "the playwright run goes first"';
+  for (const input of [
+    bash(set), powershell(set),
+    bash("node C:/Kaizen/tools/memcheck/turns.mjs set S2 --state wait --priority=5 --reason 'jest goes first'"),
+    powershell('node $env:KAIZEN_ROOT/tools/memcheck/turns.mjs set local_ab-12 --state turn --hours 0.5 --reason "npm test, $5 left (tsc)"'),
+    bash("  node '/c/jest tools/memcheck/turns.mjs' claim --take-over\n"),
+  ]) {
+    const home = freshHome(t);
+    const r = run(input, ['--need', '100000'], unmeasurable(home));
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout + r.stderr, '', input.tool_input.command);
+    assert.equal(fs.existsSync(queueOf(home)), false, input.tool_input.command);
+  }
+});
+
+test('anything else around a turns.mjs call goes through the keyword check as before', (t) => {
+  const script = 'node "$KAIZEN_ROOT/tools/memcheck/turns.mjs"';
+  const set = `${script} set S2 --state pause --reason "the playwright run goes first"`;
+  for (const command of [
+    `${set} && npm test`,
+    `${set}; npm test`,
+    `${set}\nnpm test`,
+    `${set} | tsc`,
+    `${set} > npm test`,
+    `${set} & npm test`,
+    `${script} set S2 --state pause --reason "$(npm test)"`,
+    `${script} set S2 --state pause --reason "\`npm test\`"`,
+    `${script} set S2 --state pause --reason "a \\" ; npm test #"`,
+    `${script} set S2 --state pause --reason $(npm test)`,
+    `${script} set S2 --state pause --reason "one\nnpm test"`,
+    `${script} show (npm test)`,
+    `${script} run npm test`,
+    `cd x && ${set}`,
+    'node --test "$KAIZEN_ROOT/tools/memcheck/turns.mjs" show',
+    'node tools/other.mjs show "npm test"',
+  ]) {
+    const home = freshHome(t);
+    const r = run(bash(command), ['--need', '100000'], withEnv(home, { KAIZEN_MEMCHECK_DEADLINE_MS: '300' }));
+    assert.equal(JSON.parse(r.stdout || '{}').hookSpecificOutput?.permissionDecision, 'deny', command);
+  }
+});
+
+test('a turns.mjs call that a shell could split or expand into a second command is not light', (t) => {
+  const bashCall = 'node "$KAIZEN_ROOT/tools/memcheck/turns.mjs"';
+  const psCall = 'node "$env:KAIZEN_ROOT/tools/memcheck/turns.mjs"';
+  for (const input of [
+    // Bash 5.3 runs the command inside these braces, also from within double quotes.
+    bash(`${bashCall} show "\${ npm test; }"`),
+    bash(`${bashCall} show "\${| npm test; }"`),
+    bash(`${bashCall} show "\${x:-\${ npm test; }}"`),
+    bash('node "${ npm test; }/turns.mjs" show'),
+    // PowerShell closes a quoted string on a typographic quote too.
+    ...['\u201c', '\u201d', '\u201e'].map((q) => powershell(`${psCall} show "a${q} ; npm test ; ${q}b"`)),
+    ...['\u2018', '\u2019', '\u201a', '\u201b'].map((q) => powershell(`${psCall} show 'a${q} ; npm test ; ${q}b'`)),
+    powershell('node "a\u201d ; npm test ; \u201c/turns.mjs" show'),
+    powershell("node 'a\u2019 ; npm test ; \u2018/turns.mjs' show"),
+    // After --% PowerShell stops reading quotes, and @ splats or opens a here-string.
+    powershell(`${psCall} show --% 'a | npm test #'`),
+    powershell(`${psCall} clear @jest`),
+  ]) {
+    const home = freshHome(t);
+    const r = run(input, ['--need', '100000'], withEnv(home, { KAIZEN_MEMCHECK_DEADLINE_MS: '300' }));
+    assert.equal(JSON.parse(r.stdout || '{}').hookSpecificOutput?.permissionDecision, 'deny', `${input.tool_name}: ${input.tool_input.command}`);
+  }
+});
+
+test('the forms the coordinator uses stay light: the Kaizen path of each shell and a reason with accents', (t) => {
+  const reason = '--reason "\u00bfva primero la suite de playwright? s\u00ed, est\u00e1 en revisi\u00f3n"';
+  for (const input of [
+    bash(`node "$KAIZEN_ROOT/tools/memcheck/turns.mjs" set S2 --state wait ${reason}`),
+    powershell(`node "$env:KAIZEN_ROOT/tools/memcheck/turns.mjs" set S2 --state wait ${reason}`),
+    bash('node "$KAIZEN_ROOT/tools/memcheck/turns.mjs" show --json'),
+    powershell('node "$env:KAIZEN_ROOT/tools/memcheck/turns.mjs" release'),
+  ]) {
+    const home = freshHome(t);
+    const r = run(input, ['--need', '100000'], unmeasurable(home));
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout + r.stderr, '', input.tool_input.command);
+    assert.equal(fs.existsSync(queueOf(home)), false, input.tool_input.command);
+  }
+});
+
+test('a reading taken before another job was admitted is not used: the final one carries the current reservation', async (t) => {
+  const home = freshHome(t);
+  const { file, e } = fixedFile(home, '4', { KAIZEN_MEMCHECK_DEADLINE_MS: '6000', KAIZEN_RAMQUEUE_GRACE_MS: '60000' });
+  const pending = runAsync(call('s1'), ['--need', '6'], e);
+  await ticketAppears(home);
+  await sleepMs(700); // a few low readings at the head of the line
+  // The lease goes first: with the grace window open the waiter cannot be admitted on the recovered memory.
+  seed(home, 'z-other', { session: 'other', needGb: 2, admittedAt: Date.now(), ttlMs: 7200000 });
+  fs.writeFileSync(file, '12');
+  const reason = reasonOf(await pending);
+  assert.match(reason, /Memory is enough now \(12 GB free, fixed test reading, 2 GB of it reserved for jobs admitted less than 5 min ago, this work needs 6 GB\)/);
+  assert.doesNotMatch(reason, /coordinat/i, reason);
+  assert.equal(causeOf(home), 'queue');
+});
+
+// Runs the hook with `statements` executed inside it each time it takes a memory reading, before the reading file is read.
+const runOnMeasure = (home, statements, input, args, e) => {
+  const preload = path.join(home, 'on-measure.cjs');
+  fs.writeFileSync(preload, `const fs = require('node:fs');
+const real = fs.readFileSync;
+fs.readFileSync = function (file, ...rest) {
+  if (file === process.env.KAIZEN_MEMCHECK_FAKE_FREE_FILE && new Error().stack.includes('ramMeasure')) { ${statements} }
+  return real.call(this, file, ...rest);
+};
+`);
+  return spawnSync(process.execPath, ['--require', preload, script, ...args], { input: JSON.stringify(input), encoding: 'utf8', env: e });
+};
+const pauseNow = (home, session) => {
+  fs.mkdirSync(path.dirname(turnsOf(home)), { recursive: true });
+  const prepared = path.join(home, 'prepared.json');
+  fs.writeFileSync(prepared, JSON.stringify({ version: 1, coordinator: null, updatedAt: 0, sessions: [paused(session)] }));
+  return `fs.copyFileSync(${JSON.stringify(prepared)}, ${JSON.stringify(turnsOf(home))});`;
+};
+
+test('a pause set while a measurement fails is not skipped by the fail-open', (t) => {
+  const home = freshHome(t);
+  const { e } = fixedFile(home, 'error');
+  const r = runOnMeasure(home, pauseNow(home, 's1'), call('s1'), ['--need', '6'], e);
+  assert.match(reasonOf(r), /The session coordinator "Hub" paused this session\./);
+  assert.equal(r.stderr, '');
+  assert.equal(causeOf(home), 'paused');
+  assert.deepEqual(ticketsIn(home), []);
+});
+
+test('a pause set during the last reading of a waiter gives the pause deny', (t) => {
+  const home = freshHome(t);
+  seed(home, 'a-ahead', { session: 'ahead-session' });
+  const { e } = fixedFile(home, '50', { KAIZEN_MEMCHECK_DEADLINE_MS: '600' });
+  const r = runOnMeasure(home, pauseNow(home, 's1'), call('s1'), ['--need', '6'], e);
+  assert.match(reasonOf(r), /The session coordinator "Hub" paused this session\./);
+  assert.equal(causeOf(home), 'paused');
+});
+
+test('turns that cannot be read after a failed measurement leave the fail-open as it was', (t) => {
+  const home = freshHome(t);
+  const { e } = fixedFile(home, 'error');
+  const r = runOnMeasure(home, `fs.mkdirSync(${JSON.stringify(turnsOf(home))}, { recursive: true });`, call('s1'), ['--need', '6'], e);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout, '');
+  assert.match(r.stderr, /measurement failed, not blocking/);
+});
+
+const SKILL_LIFTS = 'No live session coordinates now. A subagent or a hub worker pane never coordinates: it reports this denial to its parent or hub. Otherwise, run the `coordinador` skill now: it can lift the pause.';
+
+test('the pause names who set it, and says who can lift it when that is no longer the same session', (t) => {
+  const old = { session: 'old-session', name: 'Old "Hub"' };
+  const pausedBy = (home, by, coordinator) => {
+    writeTurns(home, { coordinator, sessions: [paused('s-p', { by })] });
+  };
+  const deniedWith = (led, by) => {
+    const { home, e } = led ? coordinated(t) : { home: freshHome(t) };
+    pausedBy(home, by, led ? hub : null);
+    return reasonOf(run(call('s-p'), ['--need', '0'], e ?? withEnv(home)));
+  };
+
+  const taken = deniedWith(true, old);
+  assert.ok(taken.startsWith(`The session coordinator ${JSON.stringify(old.name)} paused this session.`), taken);
+  assert.ok(taken.endsWith(' The coordinator now is "Hub": ask it for the turn.'), taken);
+
+  const same = deniedWith(true, { session: COORD, name: 'Hub' });
+  assert.ok(same.startsWith('The session coordinator "Hub" paused this session.'), same);
+  assert.ok(same.endsWith('Do not retry until the coordinator gives this session the turn.'), same);
+
+  const gone = deniedWith(false, old);
+  assert.ok(gone.startsWith(`The session coordinator ${JSON.stringify(old.name)} paused this session.`), gone);
+  assert.ok(gone.endsWith(` ${SKILL_LIFTS}`), gone);
+
+  for (const [led, tail] of [[true, 'The coordinator now is "Hub": ask it for the turn.'], [false, SKILL_LIFTS]]) {
+    const unsigned = deniedWith(led, null);
+    assert.ok(unsigned.startsWith('This session is paused. Reason: "company work goes first".'), unsigned);
+    assert.ok(unsigned.endsWith(` ${tail}`), unsigned);
+  }
+});
+
+test('the run line of a denied call says why with one fixed word; an admitted one says nothing', (t) => {
+  const causes = [];
+  const record = (home, input, need, e) => {
+    reasonOf(run(input, ['--need', need], e));
+    const [line] = runLines(home);
+    assert.equal('reason' in line, false, 'no free text');
+    causes.push(line.cause);
+  };
+  let home = freshHome(t);
+  writeTurns(home, { sessions: [paused('s1')] });
+  record(home, call('s1'), '0', withEnv(home));
+  home = freshHome(t);
+  record(home, call('s1'), '100000', withEnv(home, { KAIZEN_MEMCHECK_DEADLINE_MS: '30000', KAIZEN_MEMCHECK_EARLY_STOP_MS: '200' }));
+  home = freshHome(t);
+  record(home, call('s1'), '100000', withEnv(home));
+  home = freshHome(t);
+  seed(home, 'a-lease', { session: 's1', admittedAt: Date.now() - 60000, ttlMs: 7200000 });
+  record(home, call('s1'), '0', withEnv(home));
+  home = freshHome(t);
+  seed(home, 'a-ahead', { session: 'ahead-session' });
+  record(home, call('s1'), '0', withEnv(home));
+  assert.deepEqual(causes, ['paused', 'early-stop', 'memory', 'session', 'queue']);
+  home = freshHome(t);
+  run(call('s1'), ['--need', '0'], withEnv(home));
+  assert.equal('cause' in runLines(home)[0], false);
+});
+
+test('a waiter that never reached the head is judged with the reservation: short of it, coordination; enough, none', (t) => {
+  for (const [need, short] of [['7', true], ['6', false]]) {
+    const home = freshHome(t);
+    seed(home, 'a-lease', { session: 'other', admittedAt: Date.now() - 30000, ttlMs: 7200000, needGb: 6 });
+    seed(home, 'b-ahead', { session: 'ahead-session' });
+    const reason = reasonOf(run(call('s1'), ['--need', need], withEnv(home, { KAIZEN_MEMCHECK_FAKE_FREE_GB: '12' })));
+    assert.match(reason, /12 GB free.*fixed test reading/);
+    assert.match(reason, /6 GB of it reserved for jobs admitted less than 5 min ago/);
+    if (short) {
+      assert.match(reason, /Memory is low/);
+      assert.ok(reason.endsWith(LAUNCH), reason);
+    } else {
+      assert.match(reason, /Memory is enough now/);
+      assert.doesNotMatch(reason, /coordinat/i);
+    }
+  }
 });
