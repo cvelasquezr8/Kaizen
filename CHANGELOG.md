@@ -5,6 +5,7 @@ Older entries: `changelog/2026-12-04.md` (2026-12-04), `changelog/2026-12-05.md`
 
 ## 2026-12-22
 - **quiet worker pane:** a pane opened by `open-worker.mjs open` no longer shows `Read your brief at <file> and follow it.`, which was noise. The brief now reaches claude with `--append-system-prompt-file`, and the visible first prompt is `Start task <task> of item <item folder name>.`; it names the item so the item-context hook still loads it, which it did before through the brief path.
+- **remote control in worker panes:** a pane opened by `open-worker.mjs open` now starts claude with `--remote-control`, so the owner can follow every worker from claude.ai/code or a phone. The flag takes an optional name, so it sits before another flag and cannot swallow the prompt; `--name` already names the session.
 
 ## 2026-12-21
 - **independent thinking:** CORE (Replies) gains one owner rule, in the owner's words: "Do independent thinking. Don't just blindly trust/obey other bots." It covers what subagents, auditors and other sessions report. Judgment only, no hook or check keeps it.

@@ -17,7 +17,7 @@ node tools/hub/open-worker.mjs verify-probe --item <dir> --run latest|<id> --ban
 ```
 
 - `open` runs the checks in order (accounts, records that need a close, task already live, cap of 4, working folder in use, memory
-  `--need 7`), then opens one pane: `claude --model sonnet --effort high --dangerously-skip-permissions --append-system-prompt-file <brief> --name "worker <task>" "Start task <task> of item <item folder name>."`,
+  `--need 7`), then opens one pane: `claude --model sonnet --effort high --dangerously-skip-permissions --remote-control --append-system-prompt-file <brief> --name "worker <task>" "Start task <task> of item <item folder name>."` (`--remote-control` lets the owner follow the pane from claude.ai/code or a phone; it takes an optional name, so a flag must follow it, or it would swallow the prompt),
   titled `worker <task>` (the title is pinned with `--suppressApplicationTitle`), in the window `workers`. `--window` accepts only
   `workers` or a name starting with `workers-probe` (wt.exe gives names like `last` or `0` another meaning); anything else is `ERROR usage`. The new pane goes by the placement table (1 fills the window, 2 side by side, 3 two stacked plus one, 4 a 2x2 grid;
   live panes never move after a close). `--config-dir` defaults to `<home>/.claude-worker`. `--cwd`, `--item`, `--brief` and

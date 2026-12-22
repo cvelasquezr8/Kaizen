@@ -105,7 +105,7 @@ const FULLY_QUALIFIED = /^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)/;
  * Kaizen tools use), then runs claude. The ready file gates claude: when the pane cannot write it, the pane shows the reason,
  * waits for Enter and exits without starting claude. The brief text never enters the script: claude gets `briefFile` as
  * `--append-system-prompt-file`. The visible first prompt names the task and the folder of `item`, which is what the item-context
- * hook finds the item by.
+ * hook finds the item by. `--remote-control` takes an optional name, so a flag must follow it, or it would swallow the prompt.
  * A failed claude keeps the pane open until the owner presses Enter, unless the empty file `<readyFile>.closing.<nonce>` exists:
  * whoever kills claude on purpose creates that marker first (with the nonce of the record it closes), because a killed claude exits
  * non-zero and the pane would otherwise wait for input forever. The marker also gates the start: a pane that finds its own file
@@ -162,7 +162,7 @@ export function paneScript({ task, item, briefFile, configDir, readyFile, nonce,
     `$briefFile = ConvertTo-NativeArg ${quote(briefFile)}`,
     `$prompt = ConvertTo-NativeArg ${quote(`Start task ${task} of item ${path.win32.basename(path.win32.normalize(item))}.`)}`,
     ...(claudeArgs.length > 0 ? [`$claudeArgs = @(${claudeArgs.map((a) => `(ConvertTo-NativeArg ${quote(a)})`).join(', ')})`] : []),
-    `& $claudeExe ${claudeArgs.length > 0 ? '@claudeArgs ' : ''}--model sonnet --effort high --dangerously-skip-permissions --append-system-prompt-file $briefFile --name $paneName $prompt`,
+    `& $claudeExe ${claudeArgs.length > 0 ? '@claudeArgs ' : ''}--model sonnet --effort high --dangerously-skip-permissions --remote-control --append-system-prompt-file $briefFile --name $paneName $prompt`,
     "if ($LASTEXITCODE -ne 0 -and -not (Test-Closing)) { Read-Host 'claude exited with an error; press Enter to close this pane' }",
     'exit 0',
     '',

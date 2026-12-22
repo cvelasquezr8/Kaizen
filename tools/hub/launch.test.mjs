@@ -15,7 +15,7 @@ const DRIVE = String.fromCharCode(67) + ':'; // built at run time so the repo sc
 const ITEM = DRIVE + '\\items\\005 - New Flood Carrier';
 // The arguments claude receives after any leading ones of the executable.
 const claudeArgv = (task, briefFile, item = '005 - New Flood Carrier') => [
-  '--model', 'sonnet', '--effort', 'high', '--dangerously-skip-permissions',
+  '--model', 'sonnet', '--effort', 'high', '--dangerously-skip-permissions', '--remote-control',
   '--append-system-prompt-file', briefFile,
   '--name', `worker ${task}`,
   `Start task ${task} of item ${item}.`,
@@ -109,7 +109,9 @@ test('2 buildLaunch argv: window, one-argument title, -d, steps in order, semico
 
 test('3 script runs claude with the fixed flags, quotes every value and ends with exit 0', () => {
   const script = paneScript({ task: 'T 9', item: ITEM, briefFile: DRIVE + '\\b\\brief.md', configDir: DRIVE + '\\Users\\x\\.claude-worker', readyFile: DRIVE + '\\r\\ready.json', nonce: 'abc' });
-  assert.match(script, /^& \$claudeExe --model sonnet --effort high --dangerously-skip-permissions --append-system-prompt-file \$briefFile --name \$paneName \$prompt\r?$/m);
+  assert.match(script, /^& \$claudeExe --model sonnet --effort high --dangerously-skip-permissions --remote-control --append-system-prompt-file \$briefFile --name \$paneName \$prompt\r?$/m);
+  const flags = script.match(/^& \$claudeExe (.*?)\r?$/m)[1].split(' ');
+  assert.ok(flags[flags.indexOf('--remote-control') + 1].startsWith('--'), 'a flag follows --remote-control, so its optional name takes nothing else');
   assert.ok(script.includes("$claudeExe = 'claude'"), 'claude is resolved by name by default');
   assert.ok(script.includes("'worker T 9'") && script.includes("'Start task T 9 of item 005 - New Flood Carrier.'"));
   assert.ok(script.includes("$briefFile = ConvertTo-NativeArg '" + DRIVE + "\\b\\brief.md'"), 'the brief path is a quoted value');
@@ -141,7 +143,7 @@ test('4 CLAUDE_CONFIG_DIR is set for claude and replaces an inherited value', { 
   const inherited = runPane({ configDir }, { parentEnv: hostileParent });
   assert.equal(inherited.res.status, 0, inherited.res.stderr);
   assert.equal(fs.readFileSync(outside, 'utf8'), 'keep me', 'the stub did not touch a file named by an inherited variable');
-  assert.equal(inherited.argv.length, 10);
+  assert.equal(inherited.argv.length, 11);
   assert.equal(inherited.paneEnv.READY_EXISTS, true, 'the stub saw the ready file of this run');
   assert.ok(!inherited.res.stdout.includes('claude exited with an error'), 'an inherited exit code did not make the stub fail');
 });
@@ -156,7 +158,7 @@ test('5 KAIZEN_ROLE is worker, KAIZEN_PANE is the task or the given tag', { skip
   assert.equal(tagged.paneEnv.KAIZEN_PANE, "run-1-2'x");
 });
 
-test('6 quoting round-trips through a real PowerShell run: exactly ten arguments, ready file with the nonce', { skip: !onWindows }, () => {
+test('6 quoting round-trips through a real PowerShell run: exactly eleven arguments, ready file with the nonce', { skip: !onWindows }, () => {
   const task = '-x \'q\' "d" $x `b ;c \\';
   const brief = DRIVE + '\\briefs\\-b\'q "d" $x `b ;c.md';
   const configDir = DRIVE + '\\-cfg\'q "d" $x `b ;c';
@@ -342,12 +344,12 @@ test('13 claudeArgs go between the executable and the fixed flags, quoted, and o
   fs.writeFileSync(stubScript, "import fs from 'node:fs'; fs.writeFileSync(process.env.ECHO_ARGS_OUT, process.argv.slice(2).join('\\n') + '\\n');");
   const run = runPane({ claudeExe: process.execPath, claudeArgs: [stubScript] });
   assert.equal(run.res.status, 0, run.res.stderr);
-  assert.deepEqual(run.argv, claudeArgv('T', DRIVE + '\\b.md'), 'the stub script got the ten claude arguments after its own path');
+  assert.deepEqual(run.argv, claudeArgv('T', DRIVE + '\\b.md'), 'the stub script got the eleven claude arguments after its own path');
 
   const two = runPane({ claudeExe: process.execPath, claudeArgs: [stubScript, 'extra one'] });
   assert.equal(two.res.status, 0, two.res.stderr);
   assert.deepEqual(two.argv.slice(0, 2), ['extra one', '--model'], 'every prefix argument is its own argument, in order');
-  assert.equal(two.argv.length, 11);
+  assert.equal(two.argv.length, 12);
 
   const script = paneScript({ task: 'T', item: ITEM, briefFile: DRIVE + '\\b.md', configDir: DRIVE + '\\c', readyFile: DRIVE + '\\r.json', nonce: 'n', claudeExe: process.execPath, claudeArgs: [stubScript] });
   assert.match(script, /^& \$claudeExe @claudeArgs --model sonnet /m);
