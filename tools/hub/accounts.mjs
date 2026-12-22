@@ -78,7 +78,7 @@ function resolveExecutable(name, env) {
 // Kills the child and everything it started: Windows asks taskkill for the tree, POSIX kills the process group the child leads.
 function killTree(child) {
   try {
-    if (WIN) spawnSync(path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'taskkill.exe'), ['/PID', String(child.pid), '/T', '/F'], { shell: false, windowsHide: true, stdio: 'ignore', timeout: 5000 });
+    if (WIN) { const root = process.env.SystemRoot || process.env.windir; if (root) spawnSync(path.join(root, 'System32', 'taskkill.exe'), ['/PID', String(child.pid), '/T', '/F'], { shell: false, windowsHide: true, stdio: 'ignore', timeout: 5000 }); }
     else process.kill(-child.pid, 'SIGKILL');
   } catch { /* the group is already gone */ }
   try { child.kill('SIGKILL'); } catch { /* already gone */ }
