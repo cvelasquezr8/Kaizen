@@ -237,10 +237,20 @@ for (const f of files) for (const r of table[f]) {
 }
 report(!pubBad.length, `published rows: ${pubCount} checked, ${pubBad.length} without skills/<name>/SKILL.md${pubBad.length ? " [" + pubBad.join("; ") + "]" : ""}`);
 
-// (i) every folder under hooks/ and tools/ has a row in its catalog file, found by the Source cell.
+// (i) every folder under hooks/ and tools/ has a row in its catalog file, found by the Source cell,
+// and an entry in the liveness trigger map (hook:<folder> or tool:<folder>), without which liveness reports it UNKNOWN.
 // A link counts as a folder and is never followed; a folder with no entries is ignored.
 const NOT_COMPONENTS = ["lib", "fixtures"]; // shared code and test data
+const TRIGGERS = "checks/liveness-triggers.json";
+const isObject = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
+let triggers; // stays undefined when the map cannot be used, after the failure is reported
+try {
+  const map = JSON.parse(read(path.join(root, TRIGGERS)));
+  if (isObject(map)) triggers = map;
+  else report(false, `trigger entries: ${TRIGGERS} is not an object`);
+} catch (e) { report(false, `trigger entries: cannot read ${TRIGGERS}: ${e.message}`); }
 const unlisted = [];
+const untriggered = [];
 let folderCount = 0;
 for (const f of ["hooks", "tools"]) {
   if (!fs.existsSync(path.join(root, f))) { report(false, `component folders: missing folder ${f}/`); continue; }
@@ -250,9 +260,13 @@ for (const f of ["hooks", "tools"]) {
     folderCount++;
     const source = new RegExp(`${f}/${e.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w-])`);
     if (!table[f].some((r) => source.test(r[1] || ""))) unlisted.push(`${f}/${e.name}`);
+    const id = `${f.slice(0, -1)}:${e.name}`;
+    // An entry that is not an object is no entry. An incomplete object, {} included, passes: liveness reports it.
+    if (triggers && !isObject(triggers[id])) untriggered.push(id);
   }
 }
 report(!unlisted.length, `component folders: ${folderCount} checked, ${unlisted.length} without a catalog row${unlisted.length ? " [" + unlisted.join(", ") + "]" : ""}`);
+if (triggers) report(!untriggered.length, `trigger entries: ${folderCount} checked, ${untriggered.length} without an entry in ${TRIGGERS}${untriggered.length ? " [" + untriggered.join(", ") + "]" : ""}`);
 
 // CRLF only
 const lf = files.filter((f) => /(^|[^\r])\n/.test(read(`${dir}/${f}.md`)));

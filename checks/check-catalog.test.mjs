@@ -123,7 +123,9 @@ test("a .claude.json holding null still fails the run, and is not mistaken for a
 
 // Every folder under hooks/ and tools/ needs a row in its catalog file. The fixture root holds those folders, each
 // with one file; the catalog read is the repo's own unless a test gives another.
-function folderRoot(t, folders) {
+// The root also gets a trigger map with an entry for every component folder, unless `entries` gives the keys.
+const triggerId = (folder) => folder.replace(/^(hook|tool)s\//, "$1:");
+function folderRoot(t, folders, { entries = folders.filter((f) => !/\/(lib|fixtures)$/.test(f)).map(triggerId) } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "kaizen-catalog-root-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   for (const f of folders) {
@@ -131,11 +133,14 @@ function folderRoot(t, folders) {
     fs.writeFileSync(path.join(root, f, "entry.mjs"), "");
   }
   if (fs.existsSync(path.join(root, "tools"))) fs.writeFileSync(path.join(root, "tools", "loose-file.mjs"), "");
+  fs.mkdirSync(path.join(root, "checks"));
+  fs.writeFileSync(path.join(root, "checks", "liveness-triggers.json"), JSON.stringify(Object.fromEntries(entries.map((id) => [id, {}]))));
   return root;
 }
 function runOnRoot(t, root, { catalog = path.join(repo, "catalog"), env = root, args = [] } = {}) {
   const x = runOnProfile(t, { missing: Object.keys(PROFILE), vars: { KAIZEN_ROOT: env, KAIZEN_CATALOG_DIR: catalog }, args });
-  return { ...x, line: x.lines.find((l) => / component folders: /.test(l)) ?? "" };
+  const lineOf = (rule) => x.lines.find((l) => l.includes(` ${rule}: `)) ?? "";
+  return { ...x, line: lineOf("component folders"), entries: lineOf("trigger entries") };
 }
 const runOnFolders = (t, folders, options) => runOnRoot(t, folderRoot(t, folders), options);
 const LISTED = ["hooks/danger-guard", "tools/memcheck", "hooks/lib", "hooks/fixtures", "tools/lib", "tools/fixtures"];
@@ -238,6 +243,83 @@ test("a folder holding only an empty folder still needs its row", (t) => {
   const root = folderRoot(t, LISTED);
   fs.mkdirSync(path.join(root, "tools", "node_modules", "empty"), { recursive: true });
   failsNaming(runOnRoot(t, root), "FAIL component folders: 3 checked, 1 without a catalog row [tools/node_modules]");
+});
+
+// Liveness reports a component with no entry in checks/liveness-triggers.json as UNKNOWN, so every component folder
+// needs one, under hook:<folder> or tool:<folder>.
+const failsEntries = (x, line) => {
+  assert.equal(x.entries, line, x.r.stdout + x.r.stderr);
+  assert.match(x.line, /^PASS component folders: /, x.r.stdout);
+  assert.equal(x.r.stderr, "");
+  assert.equal(x.r.status, 1);
+  assert.equal(x.lines.at(-1), "CATALOG FAIL");
+};
+
+test("folders with a trigger entry pass, and lib and fixtures need none", (t) => {
+  const x = runOnFolders(t, LISTED);
+  assert.equal(x.entries, "PASS trigger entries: 2 checked, 0 without an entry in checks/liveness-triggers.json", x.r.stdout);
+  assert.equal(x.r.status, 0, x.r.stdout);
+});
+
+for (const [name, entries, id] of [
+  ["a tool folder with a catalog row and no trigger entry", ["hook:danger-guard"], "tool:memcheck"],
+  ["a hook folder with a catalog row and no trigger entry", ["tool:memcheck"], "hook:danger-guard"],
+  ["a tool folder whose only entry has the hook name", ["hook:danger-guard", "hook:memcheck"], "tool:memcheck"],
+]) {
+  test(`${name} fails the run and is named`, (t) => {
+    const x = runOnRoot(t, folderRoot(t, LISTED, { entries }));
+    failsEntries(x, `FAIL trigger entries: 2 checked, 1 without an entry in checks/liveness-triggers.json [${id}]`);
+  });
+}
+
+test("the trigger map read is the one of the folder argument", (t) => {
+  const bad = folderRoot(t, LISTED, { entries: ["hook:danger-guard"] });
+  const x = runOnRoot(t, bad, { env: folderRoot(t, LISTED), args: [bad] });
+  failsEntries(x, "FAIL trigger entries: 2 checked, 1 without an entry in checks/liveness-triggers.json [tool:memcheck]");
+});
+
+for (const [name, damage] of [
+  ["missing", (file) => fs.rmSync(file)],
+  ["not JSON", (file) => fs.writeFileSync(file, "{ not json")],
+]) {
+  test(`a ${name} trigger map fails the run and is named`, (t) => {
+    const root = folderRoot(t, LISTED);
+    damage(path.join(root, "checks", "liveness-triggers.json"));
+    const x = runOnRoot(t, root);
+    assert.match(x.entries, /^FAIL trigger entries: cannot read checks\/liveness-triggers\.json: /, x.r.stdout + x.r.stderr);
+    assert.equal(x.r.stderr, "");
+    assert.equal(x.r.status, 1);
+    assert.equal(x.lines.at(-1), "CATALOG FAIL");
+  });
+}
+
+// Valid JSON of another type holds no entries, so it must fail and not be taken as a map with nothing to check.
+for (const [type, text] of [["false", "false"], ["zero", "0"], ["an empty string", '""'], ["a number", "42"], ["a string", '"text"'], ["an array", "[]"], ["null", "null"]]) {
+  test(`a trigger map holding ${type} fails the run as not an object`, (t) => {
+    const root = folderRoot(t, LISTED);
+    fs.writeFileSync(path.join(root, "checks", "liveness-triggers.json"), text);
+    const x = runOnRoot(t, root);
+    failsEntries(x, "FAIL trigger entries: checks/liveness-triggers.json is not an object");
+  });
+}
+
+for (const [type, value] of [["null", null], ["false", false], ["a number", 42], ["a string", "text"], ["an array", []]]) {
+  test(`a component whose trigger entry is ${type} has no entry and is named`, (t) => {
+    const root = folderRoot(t, LISTED);
+    fs.writeFileSync(path.join(root, "checks", "liveness-triggers.json"), JSON.stringify({ "hook:danger-guard": {}, "tool:memcheck": value }));
+    failsEntries(runOnRoot(t, root), "FAIL trigger entries: 2 checked, 1 without an entry in checks/liveness-triggers.json [tool:memcheck]");
+  });
+}
+
+test("every component folder of this repo has its trigger entry", (t) => {
+  const x = runOnProfile(t, { missing: Object.keys(PROFILE) });
+  assert.match(x.r.stdout, /^PASS trigger entries: \d+ checked, 0 without an entry in checks\/liveness-triggers\.json\r?$/m);
+});
+
+test("the backup tool is in the trigger map and in the README tools line", () => {
+  const map = JSON.parse(read("checks/liveness-triggers.json"));
+  assert.deepEqual(map["tool:engram-backup"], { trigger: "none", evidence: "scan:run", maxAgeDays: 7 });
+  assert.match(read("README.md").split(/\r?\n/).find((l) => l.startsWith("| `tools/` |")), /`engram-backup`/);
 });
 
 test("the scratch-ledger row puts a refused add under exit 2, as its README does", () => {
