@@ -254,8 +254,8 @@ function itemOfCwd(cwd, cwdItems, numbers) {
   return null;
 }
 
-// A title written as `NNN · ...` or `NNN - ...` states its item.
-const TITLE_ITEM = /^(\d{3}) [·-]/;
+// A title written as `NNN · ...` or `NNN - ...`, with or without a `🧠 ` or `🤖 ` role marker in front, states its item.
+const TITLE_ITEM = /^(?:(?:🧠|🤖) )?(\d{3}) [·-]/u;
 
 // First rule that matches: the brief marker line, the ledger, the working folder, a single item number in the titles,
 // else unassigned. One exception: a session gets a ledger row in every item its prompt names, so a title that states

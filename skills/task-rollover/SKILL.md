@@ -15,6 +15,7 @@ Several tiny tasks (a handful of tool calls each, same files) may share one sess
 
 ## Names
 - Session title: `<item id> · <task id> · <short task name>`. `<task id>` is the board row id; when the item's tasks are numbered T1..Tn write `T<n>/<total>` (`004 · T3/7 · Export API`), otherwise the id as is (`012 · B2 · Risk tiers`). No state suffix: the board holds the state.
+- Role marker: in a hub mode the title starts with exactly one role marker and one space: `🧠 ` for the hub session, `🤖 ` for a worker sub chat (`🤖 004 · T3/7 · Export API`). A session that never ran in a hub mode has no marker. A sub chat title with its marker stays under 60 characters, the `start_session` limit: shorten the short task name, never the ids.
 - Handoff file: `<item>/handoffs/<task>-to-<next task>.md` (`T3-to-T4.md`); a mid-task rollover writes `<task>-to-<task>.md`, and a second one the same day adds `-2`.
 
 ## Steps, in this order

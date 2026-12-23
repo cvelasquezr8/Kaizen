@@ -348,6 +348,32 @@ test('S4.t a title that starts with an item number beats a ledger tag for anothe
   assert.deepEqual(r.titleConflicts, [{ session: 's1', ledgerItem: '000 - Factory', titleItem: '005 - Flood' }]);
 });
 
+test('S4.x a worker marker before the item number is skipped', async (t) => {
+  const r = await week(fixture(t, {
+    files: { 'p/s1.jsonl': [custom('🤖 005 · M10c · front pieces'), asst('m1', MID)] },
+    items: BOTH,
+  }));
+  expectItem(r, 's1', '005 - Flood', 'title');
+  assert.deepEqual(r.titleConflicts, [{ session: 's1', ledgerItem: '000 - Factory', titleItem: '005 - Flood' }]);
+});
+
+test('S4.y a hub marker before the item number is skipped', async (t) => {
+  const r = await week(fixture(t, {
+    files: { 'p/s1.jsonl': [custom('🧠 005 - front pieces'), asst('m1', MID)] },
+    items: BOTH,
+  }));
+  expectItem(r, 's1', '005 - Flood', 'title');
+  assert.deepEqual(r.titleConflicts, [{ session: 's1', ledgerItem: '000 - Factory', titleItem: '005 - Flood' }]);
+});
+
+test('S4.z another emoji, a repeated marker, or a marker without exactly one space, does not state an item', async (t) => {
+  for (const title of ['🎉 005 · front pieces', '🤖005 · front pieces', '🧠 🤖 005 · front pieces', '🤖  005 · front pieces', '🤖\t005 · front pieces']) {
+    const r = await week(fixture(t, { files: { 'p/s1.jsonl': [custom(title), asst('m1', MID)] }, items: BOTH }));
+    expectItem(r, 's1', '000 - Factory', 'ledger');
+    assert.deepEqual(r.titleConflicts, []);
+  }
+});
+
 test('S4.u the conflict is printed under Notes, after any notes text', async (t) => {
   const r = await week(fixture(t, { files: { 'p/s1.jsonl': [ai('005 - front pieces'), asst('m1', MID)] }, items: BOTH }));
   expectItem(r, 's1', '005 - Flood', 'title');

@@ -175,7 +175,7 @@ export const parseItems = (names: string[]): ItemTasksItem[] => {
 }
 
 export const idFromTitle = (title: string): string | undefined =>
-  /^(\d{3})(?: - | )/.exec(title.trim())?.[1]
+  /^(?:(?:🧠|🤖) )?(\d{3})(?: - | )/u.exec(title.trim())?.[1]
 
 // Harness blocks quote other items (child reports, peer messages). Same list as hooks/item-context/item-context.mjs.
 // Each block becomes one NUL so the text around it never joins into an id or a name; an unclosed opening tag

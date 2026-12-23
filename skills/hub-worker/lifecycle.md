@@ -87,10 +87,12 @@ In every mode the hub (this Opus session) orchestrates, verifies, audits and com
 - Worker (Sonnet, high effort): implements, never decides, reports to the hub. The worker is not the `worker` agent role; its own subagents follow the roles of `method/execution.md` and never commit or decide.
 - Chain of command: the worker takes every work decision from the hub (approvals, design, priorities, scope). Owner decisions go hub, owner, hub. A worker asks the owner directly only for changes to the owner's config (settings.json, CLAUDE.md or core install, permissions), in one line, as the harness requires.
 - Old orders keep working: "trabajemos con worker" and "delegá a un worker" mean hub worker; "trabajemos a la par" and "modo doble" mean hub en paralelo.
+- When a mode starts, the hub renames its own session once with `set_session_title` (`session_id` "self"): `🧠 ` in front of its current title, nothing else changed; it skips the rename when the title already starts with `🧠 `. The marker stays until the session is archived, also when the mode ends. CLI pane titles are unchanged (`worker <task>`).
 
 ## Sub chats (hub worker, hub en paralelo)
 - One `start_session` per task: `initiation` "user_asked" (the owner's order for the mode is the ask), `context: "fresh"` with a `background` text of at least 80 characters, `use_worktree: true` only when the task touches repository files (a task with no repository files starts with `use_worktree: false` and its brief names the item folder), `source_branch` the base branch, `model` Sonnet. `start_session` creates the worktree and branch, and the hub records the branch from the result. For a CLI pane the hub creates them (`task start` row). The brief names the files, the validator and the report file. Start the description of every agent with `[Tn/rk]`.
 - After the task passes verification and its commit, `archive_session` that sub chat. Its note reaches the hub when its turn ends.
+- The `start_session` title of every sub chat is the worker title of `task-rollover` (Names): the session title with exactly one `🤖 ` marker in front.
 
 ## CLI panes (hub en paralelo, hub orquestador)
 - Panes open only through the launcher, never with `Start-Process claude` or a hand-made terminal:
