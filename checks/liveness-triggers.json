@@ -79,6 +79,7 @@
   "tool:scratch-ledger": { "trigger": "none", "evidence": "scan:run", "maxAgeDays": 7 },
   "tool:session-archive": { "trigger": "none", "evidence": "scan:run", "maxAgeDays": 7 },
   "tool:skill-scan": { "trigger": "none", "evidence": "scan:run", "maxAgeDays": 7 },
+  "tool:suite": { "trigger": "none", "evidence": "scan:run", "maxAgeDays": 7 },
   "tool:surprise-audit": { "trigger": "none", "evidence": "scan:run", "maxAgeDays": 7 },
   "tool:watchdog": { "trigger": "agent_launch:background", "evidence": "runs:watchdog-auto-start", "maxAgeDays": 7, "evidenceSince": "2026-12-16T16:24:00Z" }
 }

@@ -1,0 +1,710 @@
+// Every test runs suite.mjs on a throwaway root with its own RAM queue home and a fixed free-memory reading. The only run over the
+// real repository is --list, which runs nothing.
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { after, test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { enqueue, remove, tryAdmit } from '../memcheck/ramqueue.mjs';
+
+const SUITE = fileURLToPath(new URL('./suite.mjs', import.meta.url));
+const SESSION = 'suite-test-session';
+
+const scratch = [];
+after(() => scratch.forEach((dir) => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })));
+const tmp = () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'suite-'));
+  scratch.push(dir);
+  return dir;
+};
+const write = (root, rel, text) => {
+  const file = path.join(root, rel);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, text);
+};
+const fixture = (files) => {
+  const root = tmp();
+  for (const [rel, text] of Object.entries(files)) write(root, rel, text);
+  return root;
+};
+const read = (root, rel) => (fs.existsSync(path.join(root, rel)) ? fs.readFileSync(path.join(root, rel), 'utf8').trim().split('\n') : []);
+
+// NODE_TEST_CONTEXT stays in the environment on purpose: the suite must not pass it on, or the test runner it starts runs nothing.
+const env = (extra = {}) => {
+  const e = { ...process.env };
+  delete e.KAIZEN_ROOT;
+  delete e.KAIZEN_MEMCHECK_FAKE_FREE_FILE;
+  return {
+    ...e, KAIZEN_GUARD_HOME: tmp(), KAIZEN_GUARD_TEST: '1', KAIZEN_MEMCHECK_FAKE_FREE_GB: '50', KAIZEN_RAMQUEUE_GRACE_MS: '0',
+    KAIZEN_RAMQUEUE_POLL_MS: '50', CLAUDE_CODE_SESSION_ID: SESSION, ...extra,
+  };
+};
+const run = (args, e = env()) => {
+  const r = spawnSync(process.execPath, [SUITE, ...args], { env: e, encoding: 'utf8', timeout: 90000 });
+  // durations vary: 0.4s) reads as T)
+  const lines = `${r.stdout}${r.stderr}`.split(/\r?\n/).filter(Boolean).map((l) => l.replace(/\d+\.\d+s\)/, 'T)').replace(/^time \d+\.\d+s$/, 'time T'));
+  return { code: r.status, lines, out: lines.join('\n') };
+};
+
+const PASS = "import test from 'node:test';\ntest('passes', () => {});\n";
+const FAIL = "import test from 'node:test';\ntest('fails', () => { throw new Error('always'); });\n";
+const body = (code) => `import fs from 'node:fs';\nimport path from 'node:path';\nimport test from 'node:test';\ntest('t', async () => {\n${code}\n});\n`;
+const LOG = (name) => body(`fs.appendFileSync('order.log', '${name}\\n');`);
+// fails the first time it runs in this root, passes after that
+const FLAKY = body("fs.appendFileSync('order.log', 'flaky\\n');\nif (!fs.existsSync('flaky.seen')) { fs.writeFileSync('flaky.seen', ''); throw new Error('first run'); }");
+// fails when another file is running at the same time
+const ALONE = body("fs.closeSync(fs.openSync('busy', 'wx'));\nawait new Promise((r) => setTimeout(r, 300));\nfs.rmSync('busy');\nfs.appendFileSync('pids.log', process.pid + '\\n');");
+const HANG = "fs.appendFileSync('pids.log', process.pid + '\\n');\nawait new Promise((r) => setTimeout(r, 120000));";
+const TICKETS = `const dir = path.join(process.env.KAIZEN_GUARD_HOME, 'ramqueue');
+const names = fs.existsSync(dir) ? fs.readdirSync(dir).filter((n) => n.endsWith('.json') && n !== 'meta.json') : [];
+fs.appendFileSync('tickets.log', JSON.stringify(names.map((n) => JSON.parse(fs.readFileSync(path.join(dir, n), 'utf8')))) + '\\n');`;
+const ticketsIn = (home) => {
+  const dir = path.join(home, 'ramqueue');
+  return fs.existsSync(dir) ? fs.readdirSync(dir).filter((n) => n.endsWith('.json') && n !== 'meta.json') : [];
+};
+
+// ---- what runs ------------------------------------------------------------------------------------------------------
+
+test('checks run first, then every test file under the root, sorted', () => {
+  const root = fixture({
+    'sub/b.test.mjs': LOG('sub/b'),
+    'a.test.mjs': LOG('a'),
+    'checks/check-b.mjs': "import fs from 'node:fs';\nfs.appendFileSync('order.log', 'check-b\\n');\n",
+    'checks/check-a.mjs': "import fs from 'node:fs';\nfs.appendFileSync('order.log', 'check-a\\n');\n",
+  });
+  const r = run(['--root', root]);
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(read(root, 'order.log'), ['check-a', 'check-b', 'a', 'sub/b']);
+  assert.deepEqual(r.lines, [
+    'check ok checks/check-a.mjs (T)',
+    'check ok checks/check-b.mjs (T)',
+    'ok a.test.mjs (T)',
+    'ok sub/b.test.mjs (T)',
+    'checks ok 2, warn 0, fail 0',
+    'files 2',
+    'fail 0',
+    'flaky 0',
+    'time T',
+  ]);
+});
+
+test('node_modules, .git and folders with their own .git entry are left out; only checks/ of the root holds checks', () => {
+  const root = fixture({
+    'a.test.mjs': PASS,
+    '.hidden/h.test.mjs': PASS,
+    'checks/check-a.mjs': '',
+    'checks/check-a.test.mjs': PASS,
+    'checks/helper.mjs': '',
+    'sub/checks/check-no.mjs': '',
+    'sub/b.test.mjs': PASS,
+    'node_modules/m/x.test.mjs': FAIL,
+    '.git/g.test.mjs': FAIL,
+    'clone/.git/HEAD': 'ref: refs/heads/main\n',
+    'clone/c.test.mjs': FAIL,
+    'tree/.git': 'gitdir: elsewhere\n',
+    'tree/t.test.mjs': FAIL,
+    'sub/deep/tree/.git': 'gitdir: elsewhere\n',
+    'sub/deep/tree/d.test.mjs': FAIL,
+  });
+  const r = run(['--root', root, '--list']);
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(r.lines, ['checks/check-a.mjs', '.hidden/h.test.mjs', 'a.test.mjs', 'checks/check-a.test.mjs', 'sub/b.test.mjs']);
+});
+
+test('a test file under a dot folder is run, not only listed', () => {
+  const root = fixture({ '.hidden/h.test.mjs': LOG('hidden') });
+  const r = run(['--root', root]);
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(read(root, 'order.log'), ['hidden']);
+});
+
+test('each file runs alone, in its own process', () => {
+  const root = fixture({ 'a.test.mjs': ALONE, 'b.test.mjs': ALONE, 'c.test.mjs': ALONE });
+  const r = run(['--root', root]);
+  assert.equal(r.code, 0, r.out);
+  assert.equal(new Set(read(root, 'pids.log')).size, 3);
+});
+
+test('--list runs nothing', () => {
+  const root = fixture({ 'a.test.mjs': LOG('a'), 'checks/check-a.mjs': "import fs from 'node:fs';\nfs.writeFileSync('ran', '');\n" });
+  const r = run(['--root', root, '--list']);
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(r.lines, ['checks/check-a.mjs', 'a.test.mjs']);
+  assert.equal(fs.existsSync(path.join(root, 'ran')), false);
+  assert.equal(fs.existsSync(path.join(root, 'order.log')), false);
+});
+
+test('--only matches the path from the root, for checks and test files', () => {
+  const root = fixture({ 'a.test.mjs': LOG('a'), 'sub/b.test.mjs': LOG('b'), 'sub/deep/c.test.mjs': LOG('c'), 'checks/check-a.mjs': '', 'checks/check-a.test.mjs': PASS });
+  const list = (glob) => run(['--root', root, '--list', '--only', glob]).lines;
+  assert.deepEqual(list('*.test.mjs'), ['a.test.mjs']);
+  assert.deepEqual(list('**/*.test.mjs'), ['a.test.mjs', 'checks/check-a.test.mjs', 'sub/b.test.mjs', 'sub/deep/c.test.mjs']);
+  assert.deepEqual(list('sub/**'), ['sub/b.test.mjs', 'sub/deep/c.test.mjs']);
+  assert.deepEqual(list('sub/?.test.mjs'), ['sub/b.test.mjs']);
+  assert.deepEqual(list('sub\\b.test.mjs'), ['sub/b.test.mjs']);
+  assert.deepEqual(list('checks/*'), ['checks/check-a.mjs', 'checks/check-a.test.mjs']);
+  const r = run(['--root', root, '--only', 'sub/*']);
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(read(root, 'order.log'), ['b']);
+  assert.ok(r.lines.includes('checks ok 0, warn 0, fail 0') && r.lines.includes('files 1'), r.out);
+});
+
+test('a run that would do nothing exits 2', () => {
+  const root = fixture({ 'a.test.mjs': PASS });
+  for (const args of [['--root', root, '--only', 'nope*'], ['--root', root, '--only', 'nope*', '--list'], ['--root', tmp()]]) {
+    const r = run(args);
+    assert.equal(r.code, 2, `${args.join(' ')}\n${r.out}`);
+    assert.match(r.out, /^suite: nothing matches/);
+  }
+});
+
+test('bad arguments exit 2 with the usage line and run nothing', () => {
+  const root = fixture({ 'a.test.mjs': LOG('a') });
+  for (const extra of [['--nope'], ['--only'], ['--timeout'], ['--timeout', '0'], ['--timeout', 'abc'], ['--timeout', '2147484'], ['--root']]) {
+    const r = run(['--root', root, ...extra]);
+    assert.equal(r.code, 2, `${extra.join(' ')}\n${r.out}`);
+    assert.equal(r.out, 'usage: node tools/suite/suite.mjs [--root <dir>] [--only <glob>] [--list] [--timeout <seconds>]');
+  }
+  assert.equal(fs.existsSync(path.join(root, 'order.log')), false);
+  const r = run(['--root', path.join(root, 'missing')]);
+  assert.equal(r.code, 2, r.out);
+  assert.match(r.out, /^suite: not a folder: /);
+});
+
+test('the root is --root, else KAIZEN_ROOT, else the repository that holds suite.mjs', () => {
+  const one = fixture({ 'one.test.mjs': PASS });
+  const two = fixture({ 'two.test.mjs': PASS });
+  assert.deepEqual(run(['--list'], env({ KAIZEN_ROOT: one })).lines, ['one.test.mjs']);
+  assert.deepEqual(run(['--list', '--root', two], env({ KAIZEN_ROOT: one })).lines, ['two.test.mjs']);
+  const own = run(['--list']).lines;
+  assert.ok(own.includes('checks/check-core.mjs') && own.includes('tools/suite/suite.test.mjs'), own.join('\n'));
+});
+
+test('every check and test file gets the root as cwd and KAIZEN_ROOT, and a check gets no argument', () => {
+  const probe = `const real = (p) => fs.realpathSync.native(p);
+const root = real(path.dirname(fileURLToPath(import.meta.url)) + '/..');
+if (real(process.cwd()) !== root || real(process.env.KAIZEN_ROOT) !== root || process.argv.length !== 2) process.exit(1);
+`;
+  const root = fixture({
+    'checks/check-a.mjs': `import fs from 'node:fs';\nimport path from 'node:path';\nimport { fileURLToPath } from 'node:url';\n${probe}`,
+    'sub/a.test.mjs': body("if (fs.realpathSync.native(process.cwd()) !== fs.realpathSync.native(process.env.KAIZEN_ROOT) || !fs.existsSync('sub/a.test.mjs')) throw new Error('wrong root');"),
+  });
+  const r = run(['--root', root], env({ KAIZEN_ROOT: tmp() }));
+  assert.equal(r.code, 0, r.out);
+});
+
+// ---- results --------------------------------------------------------------------------------------------------------
+
+test('a failing file is run again alone at the end, and fails only when it fails twice', () => {
+  const root = fixture({ 'a.test.mjs': FAIL, 'b.test.mjs': FLAKY, 'c.test.mjs': LOG('c') });
+  const r = run(['--root', root]);
+  assert.equal(r.code, 1, r.out);
+  assert.deepEqual(read(root, 'order.log'), ['flaky', 'c', 'flaky']);
+  assert.deepEqual(r.lines.filter((l) => !l.startsWith('  | ')), [
+    'FAIL a.test.mjs (exit 1, T)',
+    'FAIL b.test.mjs (exit 1, T)',
+    'ok c.test.mjs (T)',
+    'rerun a.test.mjs',
+    'FAIL a.test.mjs (exit 1, T)',
+    'rerun b.test.mjs',
+    'ok b.test.mjs (T)',
+    'checks ok 0, warn 0, fail 0',
+    'files 3',
+    'fail 1: a.test.mjs',
+    'flaky 1: b.test.mjs',
+    'time T',
+  ]);
+});
+
+test('a flake alone exits 0', () => {
+  const r = run(['--root', fixture({ 'b.test.mjs': FLAKY })]);
+  assert.equal(r.code, 0, r.out);
+  assert.ok(r.lines.includes('fail 0') && r.lines.includes('flaky 1: b.test.mjs'), r.out);
+});
+
+test('a check is ok, warn or fail by its exit code and WARN lines, runs once, and a failed one makes the exit 1', () => {
+  const check = (output, code = 0) => `import fs from 'node:fs';\nimport { fileURLToPath } from 'node:url';\nfs.appendFileSync('order.log', fileURLToPath(import.meta.url).split(/[\\\\/]/).pop() + '\\n');\n${output}\nprocess.exit(${code});\n`;
+  const root = fixture({
+    'checks/check-a-ok.mjs': check("console.log('PASS 1 a WARN in the middle of a line');\nconsole.log('SKIP 2 nothing to do');\nconsole.log('WARNING: not the word');"),
+    'checks/check-b-warn.mjs': check("console.log('PASS 1');\nconsole.log('WARN x.md | budget | over');"),
+    'checks/check-c-warn.mjs': check("console.log('PROMPTS WARN (2 findings)');"),
+    'checks/check-d-warn.mjs': check("console.error('BRAIN-AGNOSTIC WARN (stderr)');"),
+    'checks/check-e-fail.mjs': check("console.log('WARN x');", 1),
+    'checks/check-f-fail.mjs': check("console.log('X COULD NOT CHECK');", 2),
+  });
+  const r = run(['--root', root]);
+  assert.equal(r.code, 1, r.out);
+  assert.deepEqual(r.lines.filter((l) => !l.startsWith('  | ')), [
+    'check ok checks/check-a-ok.mjs (T)',
+    'check WARN checks/check-b-warn.mjs (T)',
+    'check WARN checks/check-c-warn.mjs (T)',
+    'check WARN checks/check-d-warn.mjs (T)',
+    'check FAIL checks/check-e-fail.mjs (exit 1, T)',
+    'check FAIL checks/check-f-fail.mjs (exit 2, T)',
+    'checks ok 1, warn 3, fail 2',
+    'files 0',
+    'fail 0',
+    'flaky 0',
+    'time T',
+  ]);
+  assert.equal(read(root, 'order.log').length, 6);
+});
+
+test('a check that needs an argument is not run and counts as warn', () => {
+  const root = fixture({ 'checks/check-lessons.mjs': "import fs from 'node:fs';\nfs.writeFileSync('ran', '');\nprocess.exit(2);\n" });
+  const r = run(['--root', root]);
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(r.lines.slice(0, 2), ['check WARN checks/check-lessons.mjs: needs <item-dir>, not run', 'checks ok 0, warn 1, fail 0']);
+  assert.equal(fs.existsSync(path.join(root, 'ran')), false);
+});
+
+const gone = async (pid) => {
+  for (let i = 0; i < 100; i++) {
+    try { process.kill(pid, 0); } catch { return true; }
+    await delay(100);
+  }
+  return false;
+};
+
+test('a file over the time limit is killed with its processes and counts as a failure', async () => {
+  const root = fixture({ 'hang.test.mjs': body(HANG) });
+  const r = run(['--root', root, '--timeout', '3']);
+  assert.equal(r.code, 1, r.out);
+  assert.deepEqual(r.lines.slice(0, 3), ['FAIL hang.test.mjs (timeout after 3s)', 'rerun hang.test.mjs', 'FAIL hang.test.mjs (timeout after 3s)']);
+  assert.ok(r.lines.includes('fail 1: hang.test.mjs'), r.out);
+  const pids = read(root, 'pids.log').map(Number);
+  assert.equal(pids.length, 2);
+  for (const pid of pids) assert.ok(await gone(pid), `process ${pid} is still alive`);
+});
+
+test('a timed-out file gets the second run; a timed-out check does not', () => {
+  const root = fixture({
+    'once.test.mjs': body(`if (!fs.existsSync('once.seen')) { fs.writeFileSync('once.seen', ''); ${HANG} }`),
+    'checks/check-hang.mjs': 'setTimeout(() => {}, 120000);\n',
+  });
+  const r = run(['--root', root, '--timeout', '3']);
+  assert.equal(r.code, 1, r.out);
+  assert.deepEqual(r.lines.slice(0, 4), ['check FAIL checks/check-hang.mjs (timeout after 3s)', 'FAIL once.test.mjs (timeout after 3s)', 'rerun once.test.mjs', 'ok once.test.mjs (T)']);
+  assert.ok(r.lines.includes('checks ok 0, warn 0, fail 1') && r.lines.includes('flaky 1: once.test.mjs'), r.out);
+});
+
+// ---- the RAM queue --------------------------------------------------------------------------------------------------
+
+test('each test file holds its own lease while it runs; checks take none', () => {
+  const root = fixture({
+    'a.test.mjs': body(TICKETS),
+    'b.test.mjs': body(TICKETS),
+    'checks/check-a.mjs': `import fs from 'node:fs';\nimport path from 'node:path';\n${TICKETS}\n`,
+  });
+  const e = env();
+  const r = run(['--root', root], e);
+  assert.equal(r.code, 0, r.out);
+  const [check, first, second] = read(root, 'tickets.log').map((l) => JSON.parse(l));
+  assert.deepEqual(check, []);
+  for (const held of [first, second]) {
+    assert.equal(held.length, 1);
+    const [t] = held;
+    assert.deepEqual([t.session, t.tool, t.command, t.needGb, t.background], [SESSION, 'Bash', 'node --test', 6, false]);
+    assert.ok(t.admittedAt != null && Number.isInteger(t.ownerPid), JSON.stringify(t));
+  }
+  assert.notEqual(first[0].id, second[0].id);
+  assert.deepEqual(ticketsIn(e.KAIZEN_GUARD_HOME), []);
+});
+
+// Starts the runner without waiting for it, so a test can change the queue while it waits.
+function start(t, args, e) {
+  const child = spawn(process.execPath, [SUITE, ...args], { env: e });
+  t.after(() => child.kill());
+  let out = '';
+  child.stdout.on('data', (d) => { out += d; });
+  child.stderr.on('data', (d) => { out += d; });
+  const done = new Promise((resolve) => child.on('close', (code) => resolve({ code, out })));
+  const until = async (text) => {
+    const end = Date.now() + 30000;
+    while (!out.includes(text)) {
+      if (Date.now() > end || child.exitCode !== null) assert.fail(`no line "${text}"\n${out}`);
+      await delay(25);
+    }
+  };
+  return { done, until };
+}
+const times = (out, text) => out.split(text).length - 1;
+// a fixed reading that the test can change while the runner waits
+const memory = (gb) => {
+  const file = path.join(tmp(), 'free');
+  fs.writeFileSync(file, gb);
+  return { file, set: (v) => fs.writeFileSync(file, v), env: env({ KAIZEN_MEMCHECK_FAKE_FREE_FILE: file }) };
+};
+const LOW = 'waiting a.test.mjs: memory is low (1 GB free, needs 6 GB)';
+
+test('it waits for memory with no limit, says why once, and the time limit starts after the wait', { timeout: 60000 }, async (t) => {
+  const root = fixture({ 'a.test.mjs': LOG('a') });
+  const mem = memory('1');
+  const s = start(t, ['--root', root, '--timeout', '3'], mem.env);
+  await s.until(LOW);
+  await delay(4000);
+  assert.equal(fs.existsSync(path.join(root, 'order.log')), false);
+  mem.set('50');
+  const r = await s.done;
+  assert.equal(r.code, 0, r.out);
+  assert.equal(times(r.out, 'waiting a.test.mjs'), 1, r.out);
+});
+
+test('it says each new reason: a lease of its own session, then memory', { timeout: 60000 }, async (t) => {
+  const root = fixture({ 'a.test.mjs': LOG('a') });
+  const mem = memory('1');
+  const dir = path.join(mem.env.KAIZEN_GUARD_HOME, 'ramqueue');
+  const lease = enqueue({ session: SESSION, tool: 'Bash', command: 'npm test', needGb: 0, ownerPid: process.pid }, { dir });
+  assert.equal(tryAdmit(lease.id, { dir, graceMs: 0, measure: () => ({ ok: true, freeGb: 50 }) }).admitted, true);
+  const s = start(t, ['--root', root], mem.env);
+  await s.until('waiting a.test.mjs: this session already holds a heavy-work lease');
+  remove(lease.id, dir);
+  await s.until(LOW);
+  mem.set('50');
+  const r = await s.done;
+  assert.equal(r.code, 0, r.out);
+});
+
+test('it queues again when its waiting ticket is pruned', { timeout: 60000 }, async (t) => {
+  const root = fixture({ 'a.test.mjs': LOG('a') });
+  const mem = memory('1');
+  const home = mem.env.KAIZEN_GUARD_HOME;
+  const s = start(t, ['--root', root], mem.env);
+  await s.until(LOW);
+  const before = ticketsIn(home);
+  assert.equal(before.length, 1);
+  fs.rmSync(path.join(home, 'ramqueue', before[0]));
+  await s.until('waiting a.test.mjs: the waiting ticket was pruned, queuing again');
+  await s.until(`pruned, queuing again\n${LOW}`);
+  assert.equal(ticketsIn(home).length, 1);
+  assert.notDeepEqual(ticketsIn(home), before);
+  mem.set('50');
+  const r = await s.done;
+  assert.equal(r.code, 0, r.out);
+});
+
+test('a paused session waits, and goes on when the pause is lifted', { timeout: 60000 }, async (t) => {
+  const root = fixture({ 'a.test.mjs': LOG('a') });
+  const e = env();
+  const turns = path.join(e.KAIZEN_GUARD_HOME, 'state', 'session-turns.json');
+  write(e.KAIZEN_GUARD_HOME, 'state/session-turns.json', JSON.stringify({ version: 1, coordinator: null, sessions: [{ session: SESSION, state: 'pause', setAt: Date.now(), expiresAt: Date.now() + 600000 }] }));
+  const s = start(t, ['--root', root], e);
+  await s.until('waiting a.test.mjs: the session coordinator paused this session');
+  await delay(500);
+  assert.equal(fs.existsSync(path.join(root, 'order.log')), false);
+  fs.rmSync(turns);
+  const r = await s.done;
+  assert.equal(r.code, 0, r.out);
+  assert.equal(times(r.out, 'paused this session'), 1, r.out);
+});
+
+test('a queue error runs the file anyway', () => {
+  const root = fixture({ 'a.test.mjs': LOG('a') });
+  const home = path.join(tmp(), 'a-file');
+  fs.writeFileSync(home, '');
+  const r = run(['--root', root], env({ KAIZEN_GUARD_HOME: home }));
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.lines[0], /^RAM queue unavailable, running a\.test\.mjs anyway: /);
+  assert.deepEqual(read(root, 'order.log'), ['a']);
+});
+
+test('a measurement error runs the file anyway and leaves no ticket', () => {
+  const root = fixture({ 'a.test.mjs': LOG('a') });
+  const e = env({ KAIZEN_MEMCHECK_FAKE_FREE_GB: 'error' });
+  const r = run(['--root', root], e);
+  assert.equal(r.code, 0, r.out);
+  assert.equal(r.lines[0], 'memory measurement failed, running a.test.mjs anyway: measurement error: fixed test reading failed');
+  assert.deepEqual(read(root, 'order.log'), ['a']);
+  assert.deepEqual(ticketsIn(e.KAIZEN_GUARD_HOME), []);
+});
+
+// ---- exact file names -----------------------------------------------------------------------------------------------
+
+// Logs its own name, so a test sees which file really ran.
+const NAMED = (name, fails) => body(`fs.appendFileSync('order.log', '${name}\\n');${fails ? "\nthrow new Error('always');" : ''}`);
+
+test('a failing file whose name holds brackets is run and fails', () => {
+  const root = fixture({ '[id].test.mjs': NAMED('[id].test.mjs', true) });
+  const r = run(['--root', root]);
+  assert.equal(r.code, 1, r.out);
+  assert.deepEqual(read(root, 'order.log'), ['[id].test.mjs', '[id].test.mjs']);
+  assert.ok(r.lines.includes('fail 1: [id].test.mjs'), r.out);
+});
+
+test('a name that reads as a pattern runs as itself, not as the files it would match', () => {
+  // Windows file names cannot hold * or ?
+  const odd = ['[ab].test.mjs', 'br[1]/x y.test.mjs', '{a,b}.test.mjs', ...(process.platform === 'win32' ? [] : ['*.test.mjs', '?.test.mjs'])].sort();
+  const root = fixture({ 'a.test.mjs': NAMED('a.test.mjs'), ...Object.fromEntries(odd.map((f) => [f, NAMED(f, true)])) });
+  const r = run(['--root', root]);
+  assert.equal(r.code, 1, r.out);
+  assert.deepEqual(read(root, 'order.log').sort(), ['a.test.mjs', ...odd, ...odd].sort(), r.out);
+  assert.ok(r.lines.includes(`fail ${odd.length}: ${odd.join(', ')}`), r.out);
+});
+
+test('a passing file whose name holds brackets is ok', () => {
+  const root = fixture({ 'ok[1].test.mjs': NAMED('ok'), 'br[1]/{id} x.test.mjs': NAMED('br') });
+  const r = run(['--root', root]);
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(read(root, 'order.log').sort(), ['br', 'ok'], r.out);
+  assert.ok(r.lines.includes('fail 0') && r.lines.includes('flaky 0'), r.out);
+});
+
+test('a selected file that can no longer be run is a failure, never ok', () => {
+  const root = fixture({ 'a.test.mjs': body("fs.rmSync('b.test.mjs');"), 'b.test.mjs': PASS });
+  const r = run(['--root', root]);
+  assert.equal(r.code, 1, r.out);
+  assert.ok(r.lines.includes('fail 1: b.test.mjs'), r.out);
+});
+
+// ---- the caller's options -------------------------------------------------------------------------------------------
+
+test('a --test option in NODE_OPTIONS exits 2 with one line naming it and runs nothing', () => {
+  const root = fixture({ 'a.test.mjs': LOG('a'), 'checks/check-a.mjs': "import fs from 'node:fs';\nfs.writeFileSync('ran', '');\n" });
+  for (const [options, name] of [
+    ['--test-only', '--test-only'],
+    ['--no-warnings --test-name-pattern=zzz', '--test-name-pattern'],
+    ['--test-skip-pattern zzz', '--test-skip-pattern'],
+    ['"--test_only"', '--test_only'],
+  ]) {
+    const r = run(['--root', root], env({ NODE_OPTIONS: options }));
+    assert.equal(r.code, 2, `${options}\n${r.out}`);
+    assert.equal(r.out, `suite: NODE_OPTIONS holds ${name}, which changes which tests run or how they are counted`);
+  }
+  assert.equal(fs.existsSync(path.join(root, 'order.log')), false);
+  assert.equal(fs.existsSync(path.join(root, 'ran')), false);
+});
+
+test('NODE_OPTIONS without a --test option runs as usual, quoted values included', () => {
+  const root = fixture({ 'a.test.mjs': PASS });
+  const r = run(['--root', root], env({ NODE_OPTIONS: '--no-warnings --title="x --test-only"' }));
+  assert.equal(r.code, 0, r.out);
+});
+
+test('a repeated --only selects the union of its patterns', () => {
+  const root = fixture({ 'a.test.mjs': FAIL, 'b.test.mjs': PASS, 'c.test.mjs': FAIL });
+  const both = ['--root', root, '--only', 'a*', '--only', 'b*'];
+  assert.deepEqual(run([...both, '--list']).lines, ['a.test.mjs', 'b.test.mjs']);
+  const r = run(both);
+  assert.equal(r.code, 1, r.out);
+  assert.ok(r.lines.includes('files 2') && r.lines.includes('fail 1: a.test.mjs'), r.out);
+  const none = run(['--root', root, '--only', 'x*', '--only', 'y*']);
+  assert.equal(none.code, 2, none.out);
+  assert.match(none.out, /^suite: nothing matches x\* y\* under /);
+});
+
+// ---- the output of a failure ----------------------------------------------------------------------------------------
+
+// Each line of the runner with the output printed under it.
+const blocks = (lines) => lines.reduce((all, l) => {
+  if (l.startsWith('  | ')) all.at(-1).output.push(l.slice(4));
+  else all.push({ line: l, output: [] });
+  return all;
+}, []);
+
+test('a failed check prints the last 40 lines of its output under its FAIL line, a passing one nothing', () => {
+  const root = fixture({
+    'checks/check-a-long.mjs': "for (let i = 1; i <= 50; i++) console.log(`line ${i}`);\nprocess.exitCode = 1;\n",
+    'checks/check-b-err.mjs': "console.error('the cause');\nprocess.exitCode = 2;\n",
+    'checks/check-c-ok.mjs': "console.log('quiet');\n",
+  });
+  const r = run(['--root', root]);
+  assert.equal(r.code, 1, r.out);
+  assert.deepEqual(blocks(r.lines).slice(0, 4), [
+    { line: 'check FAIL checks/check-a-long.mjs (exit 1, T)', output: Array.from({ length: 40 }, (_, i) => `line ${i + 11}`) },
+    { line: 'check FAIL checks/check-b-err.mjs (exit 2, T)', output: ['the cause'] },
+    { line: 'check ok checks/check-c-ok.mjs (T)', output: [] },
+    { line: 'checks ok 1, warn 0, fail 2', output: [] },
+  ]);
+});
+
+test('each failed attempt of a test file prints its output, so the cause of a flake can be read', () => {
+  const root = fixture({ 'a.test.mjs': FAIL, 'b.test.mjs': FLAKY, 'c.test.mjs': body("console.log('quiet');") });
+  const r = run(['--root', root]);
+  assert.equal(r.code, 1, r.out);
+  const failed = blocks(r.lines).filter((b) => b.line.startsWith('FAIL '));
+  assert.deepEqual(failed.map((b) => b.line.split(' ')[1]), ['a.test.mjs', 'b.test.mjs', 'a.test.mjs'], r.out);
+  for (const [i, cause] of ['always', 'first run', 'always'].entries()) {
+    assert.ok(failed[i].output.length <= 40 && failed[i].output.join('\n').includes(cause), r.out);
+  }
+  assert.deepEqual(blocks(r.lines).filter((b) => !b.line.startsWith('FAIL ')).flatMap((b) => b.output), [], r.out);
+});
+
+// ---- what the runner itself does ------------------------------------------------------------------------------------
+
+test('a test file that ends with another exit code than 0 or 1 fails, and the line names it', () => {
+  const r = run(['--root', fixture({ 'a.test.mjs': 'process.exit(3);\n' })]);
+  assert.equal(r.code, 1, r.out);
+  assert.deepEqual(r.lines.filter((l) => !l.startsWith('  | ')).slice(0, 3), ['FAIL a.test.mjs (exit 3, T)', 'rerun a.test.mjs', 'FAIL a.test.mjs (exit 3, T)']);
+});
+
+test('a failed test that was printed counts, even when the file then forces exit code 0', () => {
+  const failed = "import test from 'node:test';\ntest('fails', () => { throw new Error('hidden'); });\n";
+  const root = fixture({
+    'a.test.mjs': `${failed}process.on('exit', () => { process.exitCode = 0; });\n`,
+    'b.test.mjs': `${failed}test('ends', async () => { await new Promise((r) => setTimeout(r, 200)); process.exit(0); });\n`,
+    // none of these is a failure, though two of them throw
+    'c.test.mjs': "import test from 'node:test';\ntest('later', { todo: true }, () => { throw new Error('todo'); });\ntest('skipped', { skip: true }, () => {});\n",
+  });
+  // coloured output must be read the same way
+  const r = run(['--root', root], env({ FORCE_COLOR: '1' }));
+  assert.equal(r.code, 1, r.out);
+  assert.deepEqual(r.lines.filter((l) => /^(ok|FAIL) /.test(l)).slice(0, 3), [
+    'FAIL a.test.mjs (exit 1, T)',
+    'FAIL b.test.mjs (exit 1, T)',
+    'ok c.test.mjs (T)',
+  ], r.out);
+  assert.ok(r.lines.includes('fail 2: a.test.mjs, b.test.mjs'), r.out);
+});
+
+// ---- a file runs as under the Node test runner ----------------------------------------------------------------------
+
+// The verdict of each test file's first attempt, by file name.
+const verdicts = (lines) => lines.reduce((all, l) => {
+  const [, verdict, file] = /^(ok|FAIL) (.+?) \(/.exec(l) ?? [];
+  if (file) all[file] ??= verdict;
+  return all;
+}, {});
+const all = (files, verdict) => Object.fromEntries(Object.keys(files).map((file) => [file, verdict]));
+const IMPORT = "import test, { after, afterEach, beforeEach, describe, it } from 'node:test';\n";
+const BOOM = "() => { throw new Error('x'); }";
+
+test('a failing test beside an only is run, whichever way the only is written', () => {
+  const bad = `test('bad', ${BOOM});\n`;
+  const files = {
+    'test-only.test.mjs': `${IMPORT}test.only('o', () => {});\n${bad}`,
+    'describe-only.test.mjs': `${IMPORT}describe.only('o', () => { it('i', () => {}); });\n${bad}`,
+    'option.test.mjs': `${IMPORT}test('o', { only: true }, () => {});\n${bad}`,
+    'nested.test.mjs': `${IMPORT}describe('s', () => { it.only('o', () => {}); it('bad', ${BOOM}); });\n`,
+  };
+  const r = run(['--root', fixture(files)]);
+  assert.equal(r.code, 1, r.out);
+  assert.deepEqual(verdicts(r.lines), all(files, 'FAIL'), r.out);
+});
+
+test('a test file sees the test context the Node test runner gives its children', () => {
+  const root = fixture({ 'a.test.mjs': body("fs.appendFileSync('context.log', String(process.env.NODE_TEST_CONTEXT) + '\\n');") });
+  // none from the caller, so what the file sees is what the suite gave it
+  const r = run(['--root', root], env({ NODE_TEST_CONTEXT: undefined }));
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(read(root, 'context.log'), ['child-v8']);
+});
+
+test('a passing file that prints a line that looks like a failure is ok', () => {
+  const print = "console.log('✖ nested case (1.2ms)');\nconsole.error('  ✖ nested case (1.2ms)');\nconsole.log('not ok 1 - nested');";
+  const r = run(['--root', fixture({ 'a.test.mjs': body(print) })]);
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(r.lines.slice(0, 2), ['ok a.test.mjs (T)', 'checks ok 0, warn 0, fail 0']);
+});
+
+test('each way a file can fail or pass reads as under the Node test runner', () => {
+  const failing = Object.fromEntries(Object.entries({
+    'one-of-three': `test('a', () => {});\ntest('b', ${BOOM});\ntest('c', () => {});`,
+    subtest: `test('p', async (t) => { await t.test('s', ${BOOM}); });`,
+    'suite-test': `describe('s', () => { it('i', ${BOOM}); });`,
+    'suite-hook': `describe('s', () => { beforeEach(${BOOM}); it('i', () => {}); });`,
+    'after-each': `describe('s', () => { afterEach(${BOOM}); it('i', () => {}); });`,
+    't-after': `test('p', (t) => { t.after(${BOOM}); });`,
+    plan: "test('p', (t) => { t.plan(2); t.assert.ok(true); });",
+    'root-after': `after(${BOOM});\ntest('p', () => {});`,
+    'top-throw': "throw new Error('x');",
+    'syntax-error': 'const = ;',
+    'missing-import': "await import('./nowhere.mjs');",
+    'rejection-top': "Promise.reject(new Error('x'));\ntest('p', () => {});",
+    'rejection-in-test': "test('p', async () => { Promise.reject(new Error('x')); await new Promise((r) => setTimeout(r, 100)); });",
+    'rejection-after-end': "test('p', () => { setTimeout(() => Promise.reject(new Error('x')), 100); });",
+  }).map(([name, code]) => [`${name}.test.mjs`, `${IMPORT}${code}\n`]));
+  failing['rejection-no-import.test.mjs'] = "Promise.reject(new Error('x'));\n";
+  const passing = {
+    'empty.test.mjs': '',
+    'no-tests.test.mjs': IMPORT,
+    'todo.test.mjs': `${IMPORT}test('t', { todo: true }, ${BOOM});\n`,
+    'todo-subtest.test.mjs': `${IMPORT}test('p', { todo: 'not built' }, async (t) => { await t.test('s', ${BOOM}); });\n`,
+    'skip.test.mjs': `${IMPORT}test('s', { skip: true }, ${BOOM});\n`,
+    // older versions do not know the option and report the throw
+    ...(Number(process.versions.node.split('.')[0]) < 25 ? {} : { 'expected.test.mjs': `${IMPORT}test('e', { expectFailure: true }, ${BOOM});\n` }),
+    // the working folder, KAIZEN_ROOT and argv[1] a file sees
+    'where.test.mjs': body("const real = (p) => fs.realpathSync.native(p);\nconst root = real(process.env.KAIZEN_ROOT);\nif (real(process.cwd()) !== root || real(process.argv[1]) !== path.join(root, 'where.test.mjs')) throw new Error('elsewhere');"),
+  };
+  const r = run(['--root', fixture({ ...failing, ...passing })]);
+  assert.equal(r.code, 1, r.out);
+  assert.deepEqual(verdicts(r.lines), { ...all(failing, 'FAIL'), ...all(passing, 'ok') }, r.out);
+});
+
+test('a file that never ends, or leaves a process holding its output, runs into the time limit', (t) => {
+  // detached, so it outlives the file and keeps its output open
+  const holder = `const { spawn } = await import('node:child_process');
+const c = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'inherit', detached: true, windowsHide: true });
+c.unref();
+fs.appendFileSync('started.log', c.pid + '\\n');`;
+  const files = {
+    'timer.test.mjs': `${IMPORT}test('p', () => { setInterval(() => {}, 1000); });\n`,
+    'open-handle.test.mjs': `${IMPORT}import net from 'node:net';\ntest('p', () => { net.createServer().listen(0); });\n`,
+    'busy-loop.test.mjs': `${IMPORT}test('p', () => { for (;;); });\n`,
+    'pending.test.mjs': `${IMPORT}test('p', async () => { setInterval(() => {}, 1000); await new Promise(() => {}); });\n`,
+    'holder.test.mjs': body(holder),
+  };
+  const root = fixture(files);
+  t.after(() => read(root, 'started.log').forEach((pid) => { try { process.kill(Number(pid)); } catch { /* already gone */ } }));
+  const r = run(['--root', root, '--timeout', '4']);
+  assert.equal(r.code, 1, r.out);
+  for (const file of Object.keys(files)) assert.equal(times(r.out, `FAIL ${file} (timeout after 4s)`), 2, `${file}\n${r.out}`);
+});
+
+// Runs the suite with a module loaded into the runner only, not into the files it runs.
+function runWith(preload, args, e = env()) {
+  const dir = tmp();
+  write(dir, 'preload.mjs', preload);
+  return spawnSync(process.execPath, ['--import', pathToFileURL(path.join(dir, 'preload.mjs')).href, SUITE, ...args], { env: e, encoding: 'utf8', timeout: 90000 });
+}
+
+test('the time limit is 1200 seconds unless --timeout says otherwise', () => {
+  const record = "import fs from 'node:fs';\nconst real = globalThis.setTimeout;\nglobalThis.setTimeout = (fn, ms, ...rest) => { fs.appendFileSync(process.env.SUITE_TIMERS, `${ms}\\n`); return real(fn, ms, ...rest); };\n";
+  const root = fixture({ 'a.test.mjs': PASS });
+  const delays = (args) => {
+    const file = path.join(tmp(), 'timers');
+    const r = runWith(record, ['--root', root, ...args], env({ SUITE_TIMERS: file }));
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    return read(path.dirname(file), 'timers');
+  };
+  assert.ok(delays([]).includes('1200000'));
+  const set = delays(['--timeout', '7']);
+  assert.ok(set.includes('7000') && !set.includes('1200000'), set.join(' '));
+});
+
+test('the runner itself owns its ticket, so the queue drops it when the runner dies', () => {
+  const root = fixture({ 'a.test.mjs': body(TICKETS) });
+  const r = spawnSync(process.execPath, [SUITE, '--root', root], { env: env(), encoding: 'utf8', timeout: 90000 });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  const [[ticket]] = read(root, 'tickets.log').map((l) => JSON.parse(l));
+  assert.equal(ticket.ownerPid, r.pid);
+});
+
+test('the time limit also ends the processes the file started', async (t) => {
+  // Detached on Windows, so it does not die with the file that started it; elsewhere it stays in the file's process group.
+  const leave = `const { spawn } = await import('node:child_process');
+const c = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore', detached: process.platform === 'win32' });
+fs.appendFileSync('started.log', c.pid + '\\n');
+${HANG}`;
+  const root = fixture({ 'hang.test.mjs': body(leave) });
+  const started = () => read(root, 'started.log').map(Number);
+  t.after(() => started().forEach((pid) => { try { process.kill(pid); } catch { /* already gone */ } }));
+  const r = run(['--root', root, '--timeout', '3']);
+  assert.equal(r.code, 1, r.out);
+  assert.equal(started().length, 2, r.out);
+  for (const pid of started()) assert.ok(await gone(pid), `process ${pid} is still alive`);
+});
+
+// Windows cannot send these signals to a process, so a module loaded into the runner raises one once the test file is up.
+const RAISE = "import fs from 'node:fs';\nconst poll = setInterval(() => { if (fs.existsSync(process.env.SUITE_UP)) { clearInterval(poll); process.emit(process.env.SUITE_SIGNAL); } }, 50);\npoll.unref();\n";
+for (const signal of ['SIGHUP', 'SIGINT', 'SIGTERM']) {
+  test(`${signal} on the runner ends the running file and exits 130`, async () => {
+    const root = fixture({ 'a.test.mjs': body(HANG) });
+    const r = runWith(RAISE, ['--root', root, '--timeout', '8'], env({ SUITE_UP: path.join(root, 'pids.log'), SUITE_SIGNAL: signal }));
+    assert.equal(r.status, 130, r.stdout + r.stderr);
+    const [pid] = read(root, 'pids.log').map(Number);
+    assert.ok(await gone(pid), `process ${pid} is still alive`);
+  });
+}
