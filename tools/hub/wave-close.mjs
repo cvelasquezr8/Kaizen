@@ -29,7 +29,8 @@ const limit = { ms: GIT_LIMIT_MS, passed: false };
 // git may have started git again (the launcher Git for Windows installs) and hooks or filters below it, and all of them have to be
 // stopped: a child left running would go on changing the repository after the call was given up.
 function stopTree(child) {
-  if (process.platform === 'win32') spawnSync(path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'taskkill.exe'), ['/T', '/F', '/PID', String(child.pid)], { stdio: 'ignore' });
+  if (process.platform === 'win32' && process.env.SystemRoot) spawnSync(path.join(process.env.SystemRoot, 'System32', 'taskkill.exe'), ['/T', '/F', '/PID', String(child.pid)], { stdio: 'ignore' });
+  else if (process.platform === 'win32') try { child.kill(); } catch { /* already gone */ }
   else try { process.kill(-child.pid, 'SIGKILL'); } catch { /* already gone */ }
 }
 
