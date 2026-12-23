@@ -330,23 +330,25 @@ export const bandRows = <T extends { plugin: string }>(rows: readonly T[], first
   return [...shown.filter(row => nameOf(row) === first), ...shown.filter(row => nameOf(row) !== first)]
 }
 
-// Physical memory in kB, and the idle and total processor time in milliseconds, summed over the processors.
-export type HostSample = { totalKb: number; freeKb: number; idle: number; ticks: number }
+// Physical memory in kB, the idle and total processor time in milliseconds summed over the processors,
+// and when the probe read them, in milliseconds by its own clock.
+export type HostSample = { totalKb: number; freeKb: number; idle: number; ticks: number; at: number }
 
-// One line: total and free physical memory in bytes, then the idle and the total processor time.
-// A console that forces color wraps each number in color codes.
+// One line: total and free physical memory in bytes, the idle and the total processor time, then the
+// probe's time. A console that forces color wraps each number in color codes.
 export const parseHost = (stdout: string): HostSample | null => {
   const fields = withoutColors(stdout).trim().split(/\s+/)
-  const [total = Number.NaN, free = Number.NaN, idle = Number.NaN, ticks = Number.NaN] = fields.map(Number)
-  const sample = { totalKb: total / 1024, freeKb: free / 1024, idle, ticks }
-  const isWhole = fields.length === 4 && Object.values(sample).every(Number.isFinite)
+  const [total = Number.NaN, free = Number.NaN, idle = Number.NaN, ticks = Number.NaN, at = Number.NaN] =
+    fields.map(Number)
+  const sample = { totalKb: total / 1024, freeKb: free / 1024, idle, ticks, at }
+  const isWhole = fields.length === 5 && Object.values(sample).every(Number.isFinite)
   const isMemory = sample.totalKb > 0 && sample.freeKb >= 0 && sample.freeKb <= sample.totalKb
 
-  return isWhole && isMemory && idle >= 0 && ticks >= 0 ? sample : null
+  return isWhole && isMemory && idle >= 0 && ticks >= 0 && at > 0 ? sample : null
 }
 
-// The processor times of a sample, with the clock time it was taken at.
-type HostTimes = Pick<HostSample, 'idle' | 'ticks'> & { at: number }
+// The part of a sample that the load is counted from.
+type HostTimes = Pick<HostSample, 'idle' | 'ticks' | 'at'>
 
 // Against an older sample the load would average too long a time: a sleep, a run of failures.
 const HOST_MAX_GAP_MS = 60_000

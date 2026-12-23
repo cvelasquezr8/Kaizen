@@ -28,8 +28,10 @@ const AUDIT = [
   '',
 ].join('\n')
 
-// A host reading: total and free bytes, then the idle and the total processor time in milliseconds.
-const probe = (idle: number, ticks: number) => `33972215808 19327352832 ${idle} ${ticks}\n`
+// A host reading: total and free bytes, the idle and the total processor time, then the probe's own time.
+const probe = (idle: number, ticks: number, at: number) => `33972215808 19327352832 ${idle} ${ticks} ${at}\n`
+// What a probe prints when it runs at `at`.
+const printing = (idle: number, ticks: number) => (at: number) => probe(idle, ticks, at)
 
 type Setup = {
   files?: Record<string, string>
@@ -129,7 +131,7 @@ const world = (on: On, setup: Setup = {}) => {
     value: { transcriptPath: '/t/s1.jsonl', ...(setup.platform === undefined ? {} : { platform: setup.platform }) },
   }))
   // What the host reading answers, and what holds it back; a test changes both.
-  const host = { stdout: probe(1_000_000, 4_000_000), exitCode: 0, isRejected: false, wait: Promise.resolve() }
+  const host = { stdout: printing(1_000_000, 4_000_000), exitCode: 0, isRejected: false, wait: Promise.resolve() }
   on('process.run', async (_, e) => {
     calls.ran.push({ argv: e.argv, timeoutMs: e.init?.timeoutMs })
     await host.wait
@@ -138,7 +140,7 @@ const world = (on: On, setup: Setup = {}) => {
     return {
       value: {
         exitCode: host.exitCode,
-        stdout: host.stdout,
+        stdout: host.stdout(clock.now()),
         stderr: '',
         isStdoutTruncated: false,
         isStderrTruncated: false,
@@ -1196,8 +1198,8 @@ const hostParts = async ($: Engine) => (await bandParts($)).filter(text => /GB R
 const MEMORY = '· 18/32 GB RAM'
 const CPU = '· CPU 25%'
 // Each one 80 s of processor time after the one before, three quarters of them idle: 25% load.
-const SECOND = probe(1_060_000, 4_080_000)
-const THIRD = probe(1_120_000, 4_160_000)
+const SECOND = printing(1_060_000, 4_080_000)
+const THIRD = printing(1_120_000, 4_160_000)
 
 type Clock = ReturnType<typeof world>['clock']
 
@@ -1239,8 +1241,8 @@ test('on Windows the first reading shows memory alone and the next adds the load
 
   const [program, flag, script, ...more] = calls.ran[0]?.argv ?? []
   expect([program, flag, more]).toEqual(['node', '-e', []])
-  // Printed in this order: total memory, free memory, the idle sum, the total sum.
-  expect(script).toMatch(/i\+=c\.idle;.*console\.log\(os\.totalmem\(\),os\.freemem\(\),i,t\)$/)
+  // Printed in this order: total memory, free memory, the idle sum, the total sum, the probe's time.
+  expect(script).toMatch(/i\+=c\.idle;.*console\.log\(os\.totalmem\(\),os\.freemem\(\),i,t,Date\.now\(\)\)$/)
   expect(calls.ran[0]?.timeoutMs).toBe(5_000)
   expect(calls.got.filter(key => key === 'host')).toEqual([])
   expect(store.has('host')).toBe(false)
@@ -1291,11 +1293,11 @@ test('counters that restarted give memory alone, and the load comes back from th
   await checks(clock, 1)
   expect(await hostParts($)).toEqual([MEMORY, CPU])
 
-  host.stdout = probe(5_000, 4_160_000)
+  host.stdout = printing(5_000, 4_160_000)
   await checks(clock, 1)
   expect(await hostParts($)).toEqual([MEMORY])
 
-  host.stdout = probe(65_000, 4_240_000)
+  host.stdout = printing(65_000, 4_240_000)
   await checks(clock, 1)
   expect(await hostParts($)).toEqual([MEMORY, CPU])
 })
@@ -1328,10 +1330,25 @@ test('a previous sample older than 60 s gives memory alone', async ($, on) => {
   expect(await hostParts($)).toEqual([MEMORY, CPU])
 })
 
+// The engine clock shows 10 s between the two returns: only the probes' own times are further apart.
+for (const [apart, shows, parts] of [
+  [60_050, 'memory alone', [MEMORY]],
+  [59_950, 'the load', [MEMORY, CPU]],
+] as const) {
+  test(`probes that ran ${apart} ms apart by their own time show ${shows}`, async ($, on) => {
+    const { clock, host } = world(on, WINDOWS)
+    await startAndRead($, clock)
+    host.stdout = () => probe(1_060_000, 4_080_000, NOW + apart)
+    await checks(clock, 1)
+
+    expect(await hostParts($)).toEqual([...parts])
+  })
+}
+
 const FAULTS = [
   ['that exits with an error', { exitCode: 1 }],
   ['that is rejected', { isRejected: true }],
-  ['that prints garbage', { stdout: 'no such module' }],
+  ['that prints garbage', { stdout: () => 'no such module' }],
 ] as const
 
 for (const [what, fault] of FAULTS) {
@@ -1386,6 +1403,30 @@ test('the session start does not wait for the probe', async ($, on) => {
   release()
   await clock.settle()
   expect(await hostParts($)).toEqual([MEMORY])
+})
+
+test('a slow refresh at the start leaves the first two readings 10 s apart', async ($, on) => {
+  const { clock, calls, gate } = world(on, WINDOWS)
+  const release = hold(gate)
+  gate.isHeld = true
+
+  const started = $.session.start(START)
+  await clock.settle()
+  expect(calls.ran.length).toBe(1)
+
+  await clock.advance(9_000)
+  release()
+  await started
+  await clock.settle()
+  expect(calls.ran.length).toBe(1)
+
+  await clock.advance(999)
+  await clock.settle()
+  expect(calls.ran.length).toBe(1)
+
+  await clock.advance(1)
+  await clock.settle()
+  expect(calls.ran.length).toBe(2)
 })
 
 test('a slow probe is not started a second time by the next check', async ($, on) => {

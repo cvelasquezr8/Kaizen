@@ -379,19 +379,19 @@ test('a prompt with no block gives the same answer as before', () => {
   expect(idFromPrompt('no item here', ITEMS)).toBeUndefined()
 })
 
-test('parseHost reads memory in kB and the processor times from one line', () => {
-  const line = '33972215808 10617225216 374919872 704198678'
-  const sample = { totalKb: 33175992, freeKb: 10368384, idle: 374919872, ticks: 704198678 }
+test('parseHost reads memory in kB, the processor times and the probe time from one line', () => {
+  const line = '33972215808 10617225216 374919872 704198678 1766500000000'
+  const sample = { totalKb: 33175992, freeKb: 10368384, idle: 374919872, ticks: 704198678, at: 1766500000000 }
 
   expect(parseHost(line)).toEqual(sample)
   expect(parseHost(`  ${line} \r\n`)).toEqual(sample)
-  expect(parseHost('2048 0 0 0')).toEqual({ totalKb: 2, freeKb: 0, idle: 0, ticks: 0 })
+  expect(parseHost('2048 0 0 0 1')).toEqual({ totalKb: 2, freeKb: 0, idle: 0, ticks: 0, at: 1 })
 })
 
 test('parseHost reads numbers that a forced-color console wraps in color codes', () => {
-  const colored = [2048, 1024, 5, 6].map(value => `\x1b[33m${value}\x1b[39m`).join(' ')
+  const colored = [2048, 1024, 5, 6, 7].map(value => `\x1b[33m${value}\x1b[39m`).join(' ')
 
-  expect(parseHost(`${colored}\n`)).toEqual({ totalKb: 2, freeKb: 1, idle: 5, ticks: 6 })
+  expect(parseHost(`${colored}\n`)).toEqual({ totalKb: 2, freeKb: 1, idle: 5, ticks: 6, at: 7 })
 })
 
 test('parseHost rejects an impossible or unreadable line', () => {
@@ -399,17 +399,21 @@ test('parseHost rejects an impossible or unreadable line', () => {
     '',
     '  \r\n',
     'node: bad option: -e',
-    'a b c d',
-    '2048 1024 5',
-    '2048 1024 5 6 7',
-    '2048 4096 5 6',
-    '0 0 5 6',
-    '2048 -1 5 6',
-    '2048 1024 -1 6',
-    '2048 1024 5 -6',
-    '2048 1024 x 6',
-    '2048 1024 12,5 6',
-    '2048 1024 5 Infinity',
+    'a b c d e',
+    '2048 1024 5 6',
+    '2048 1024 5 6 7 8',
+    '2048 4096 5 6 7',
+    '0 0 5 6 7',
+    '2048 -1 5 6 7',
+    '2048 1024 -1 6 7',
+    '2048 1024 5 -6 7',
+    '2048 1024 x 6 7',
+    '2048 1024 12,5 6 7',
+    '2048 1024 5 Infinity 7',
+    '2048 1024 5 6 0',
+    '2048 1024 5 6 -7',
+    '2048 1024 5 6 x',
+    '2048 1024 5 6 Infinity',
   ]
 
   for (const line of bad) {

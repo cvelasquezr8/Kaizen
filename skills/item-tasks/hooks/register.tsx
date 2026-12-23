@@ -32,12 +32,13 @@ const SAVE_FAIL = 'item-tasks: could not save the setting.'
 // How often a session reads the machine.
 const HOST_CHECK_MS = 10_000
 // Prints total and free physical memory in bytes, then the idle and the total processor time in
-// milliseconds, each summed over the processors. The load comes from two such samples. The irq time
-// stays out of the total: on Windows the system time already holds it.
+// milliseconds, each summed over the processors, then its own time. The load comes from two such
+// samples. The irq time stays out of the total: on Windows the system time already holds it.
+// Only the difference between two probe times is used, so that clock need not match the engine's.
 const HOST_ARGV = [
   'node',
   '-e',
-  "const os=require('os');let i=0,t=0;for(const {times:c} of os.cpus()){i+=c.idle;t+=c.user+c.nice+c.sys+c.idle}console.log(os.totalmem(),os.freemem(),i,t)",
+  "const os=require('os');let i=0,t=0;for(const {times:c} of os.cpus()){i+=c.idle;t+=c.user+c.nice+c.sys+c.idle}console.log(os.totalmem(),os.freemem(),i,t,Date.now())",
 ]
 
 // Prompts the person did not type may quote item names, so none of them names the item.
@@ -182,8 +183,8 @@ let ticker: { cancel: () => void } | undefined
 let isWindows: boolean | undefined
 // True while a host reading is under way: a slow one is not started again.
 let isReadingHost = false
-// The last host sample read, with its clock time: the next load is counted from it.
-let lastSample: (HostSample & { at: number }) | undefined
+// The last host sample read: the next load is counted from it.
+let lastSample: HostSample | undefined
 
 const load = async ($: EngineInterface): Promise<ItemTasksView | null> => {
   try {
@@ -288,12 +289,11 @@ const measureHost = async ($: EngineInterface) => {
     return null
   }
 
-  const taken = { ...sample, at: await $.clock.now() }
-  const cpu = loadBetween(lastSample, taken)
+  const cpu = loadBetween(lastSample, sample)
 
-  lastSample = taken
+  lastSample = sample
 
-  return { totalKb: taken.totalKb, freeKb: taken.freeKb, cpu }
+  return { totalKb: sample.totalKb, freeKb: sample.freeKb, cpu }
 }
 
 // Never throws: any failure clears the reading, so that a stale one is never shown.
@@ -391,13 +391,15 @@ export const register: Register = (on, options) => {
     $.clock.every(REFRESH_MS, () => {
       void refresh($)
     })
+    // The first reading and its timer start together, before the waits below: a slow refresh
+    // leaves the first two readings one check apart. Not waited for: a slow reading must not
+    // delay the session start.
     $.clock.every(HOST_CHECK_MS, () => {
       void refreshHost($)
     })
+    void refreshHost($)
     await refresh($)
     await refreshUsage($)
-    // Not waited for: a slow measurement must not delay the session start.
-    void refreshHost($)
 
     return next(e)
   })
