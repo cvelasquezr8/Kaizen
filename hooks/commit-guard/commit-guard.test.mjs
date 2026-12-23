@@ -890,10 +890,10 @@ const NOT_READ_ONLY = ['git fetch origin', 'git checkout -b x', 'git add -A', 'g
 // the allowlist: a line that is exactly one read-only command (optionally behind wsl -d <distro> [--exec], with one inert pipe)
 const READ_ONLY = ['git status', 'git status --short', 'git log --grep commit', 'git log --oneline -n 5', 'git diff', 'git diff --cached', 'git show HEAD', 'git blame a.txt', 'git ls-files', 'git ls-tree HEAD', 'git rev-parse HEAD', 'git cat-file -p HEAD',
   'git describe --tags', 'git shortlog', 'git merge-base HEAD main', 'git branch', 'git branch -a', 'git branch -r -v', 'git branch --show-current', 'git branch --list', 'git tag', 'git tag -l', 'git remote', 'git remote -v', 'git config --get user.name', 'git config --list',
-  'git --no-pager diff', 'git -C <REPO> status', 'git -C "<REPO>" log --oneline -3', 'git diff | head', 'git log --oneline | head -5', 'git diff | grep -n foo', 'wsl -d Ubuntu --exec git -C /home/x log'];
+  'git --no-pager diff', 'git -C <REPO> status', 'git -C "<REPO>" log --oneline -3', 'git diff | head', 'git log --oneline | head -5', 'git diff | grep -n foo', 'wsl -d Ubuntu --exec git -C /home/x log', 'git status && git log'];
 // read-only git that the strict allowlist no longer lets through: a wrapper, a compound line, an expansion, a mention in a string, a command that is not in the list
 const NOW_DENIED = ['git grep commit', 'git rev-list --count HEAD', 'git branch --list "feat/*"', 'git branch --contains HEAD', 'git tag -l "v*"', 'git stash list', 'git worktree list', 'git config --global --get-regexp "^user"', 'git --version', 'git -p log', 'git -C "$repo" status', 'git -C "$R" log --grep commit',
-  'git --git-dir=<REPO>/.git log', 'git status && git log', 'git log --grep "git commit"', 'bash -lc \'git log --grep commit\'', 'wsl -d Ubuntu bash -lc \'git log --grep commit\'', 'wsl -d Ubuntu bash -lc "git log --oneline | grep commit"', 'cmd /c "git status"', 'sudo git status',
+  'git --git-dir=<REPO>/.git log', 'git log --grep "git commit"', 'bash -lc \'git log --grep commit\'', 'wsl -d Ubuntu bash -lc \'git log --grep commit\'', 'wsl -d Ubuntu bash -lc "git log --oneline | grep commit"', 'cmd /c "git status"', 'sudo git status',
   'wsl -d Ubuntu bash -lc \'git -C $HOME/x status\'', 'wsl -d Ubuntu bash -lc \'git -C "/home/x/my repo" status\'', 'bash -lc \'git branch --list "f*"; git status\'', 'echo "git commit"', 'grep -r "git push" .'];
 
 test('[worker-role] the commit set is denied in every form, in both modes, from any caller, with the commit text', async () => {

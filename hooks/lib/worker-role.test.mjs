@@ -61,7 +61,7 @@ const verdictOf = (c) => (LAUNCHED.has(c) ? NON_LITERAL : NOT_ALLOWLISTED);
 test('workerCheck: any mention on a line that is not exactly on the allowlist is denied as not-allowlisted', () => {
   // r5 classes: A grouping in an argument, B joined separator in a wrapper word, C counting, D unknown global option, F2 a read-only git piped into a shell
   for (const c of ['git status (git commit -m x)', "wsl -d Ubuntu git status ';git' push origin main", 'git --shallow-file status push', 'git log -1 --format="git push origin HEAD" | bash', "git log -1 --format='git push origin HEAD' | bash", 'git log -1 | bash', 'echo git; git push',
-    'git status; git push', 'git status && git push', 'git status ; git commit -m x', 'git status | git push', 'git log | tee x', 'git log > out.txt', 'git log >> out.txt', 'git log < in.txt', 'git status &', 'git log | head | tail', 'git log | grep git']) assert.deepEqual(dc(c), verdictOf(c), c);
+    'git status; git push', 'git status && git push', 'git status ; git commit -m x', 'git status | git push', 'git log | tee x', 'git log > out.txt', 'git log >> out.txt', 'git log < in.txt', 'git status &', 'git log | grep git']) assert.deepEqual(dc(c), verdictOf(c), c);
   for (const c of ['git log -1 --format="git push origin HEAD" | iex', 'git log | Invoke-Expression', '$x = git status; git push', 'git status ; git push', 'git status (git commit -m x)', 'git status `; git push']) assert.deepEqual(dc(c, 'powershell'), verdictOf(c), c);
   // wrappers, interpreters and every shape of the earlier rounds
   for (const c of ['sudo git status', 'doas git status', 'ssh host git status', 'xargs git status', 'echo push | xargs git', 'env git status', 'env -i git status', 'timeout 5 git log', 'time git status', 'nohup git status', 'command git status', 'exec git status', 'chronic git push', 'which git', 'bash -lc "git status"', "bash -c 'git push'", 'sh -c "git status"', 'eval "git status"', 'cmd /c "git status"', 'wsl -d Ubuntu bash -lc "git status"', 'wsl git status', 'wsl -d Ubuntu -u root git status',
@@ -69,7 +69,7 @@ test('workerCheck: any mention on a line that is not exactly on the allowlist is
     'git', 'git --version', 'git push', 'git commit -m x', 'git fetch', 'git grep foo', 'git rev-list HEAD', 'git stash list', 'git worktree list', 'git -c core.pager=x log', 'git -c color.ui=always log', 'git --git-dir=x log', 'git --exec-path status', 'git --config-env=core.fsmonitor=X status', 'GIT_EXTERNAL_DIFF=x git diff', 'git log --output=f', 'git log --outp=f', 'git log --o=f', 'git diff --ext-diff', 'git diff --ext=x', 'git show --textconv HEAD', 'git log --open-files-in-pager=x', 'git log -O x', 'git log -iO', 'git log -o x', 'git log --exec=x', 'git log --upload-pack=x',
     'git branch -D x', 'git branch newname', 'git branch --contains HEAD', 'git branch --list "f*"', 'git remote add o u', 'git remote show origin', 'git tag v1', 'git tag -d v1', 'git config user.name x', 'git config --global --get x', 'git config --unset a', 'git config -e', 'git config --get-regexp x',
     'gh pr create', 'gh pr merge 1', 'gh pr -b view merge 1', 'gh -R o/r pr view 1', 'gh --repo o/r pr view 1', 'gh pr --body x view', 'gh api', 'gh api -X POST repos/o/r/issues', 'gh api repos/o/r --method PATCH', 'gh api repos/o/r --me=PATCH', 'gh api repos/o/r -f a=b', 'gh api -XDELETE repos/o/r', 'gh api repos/o/r -iX PATCH', 'gh api repos/o/r --input f', 'gh api repos/o/r --field a=b', 'gh api repos/o/r --raw-field a=b', 'gh api repos/o/r -F a=b', 'gh release create v1', 'gh repo sync', 'gh issue create', 'gh run rerun 1', 'gh pr',
-    'git status "$x"', 'git log --grep "git commit"', 'git log *.js', 'git log {a,b}', 'git status ;', 'git status  | ', 'git log | sort -o f', 'git log | head | head', 'git log | sort --output=f', 'git log | grep "git push"', 'git log | grep git', 'git log | cat', 'git log | tee f']) assert.equal(verdict(c)?.[0], 'deny', c);
+    'git status "$x"', 'git log --grep "git commit"', 'git log *.js', 'git log {a,b}', 'git status ;', 'git status  | ', 'git log | sort -o f', 'git log | sort --output=f', 'git log | grep "git push"', 'git log | grep git', 'git log | tee f']) assert.equal(verdict(c)?.[0], 'deny', c);
 });
 
 test('workerCheck: the deny text picks the kind: a commit, a publish, or the general text', () => {
@@ -462,3 +462,254 @@ const NAMED_BLOCK_KEPT_PS = [
 test('workerCheck: a named block keyword anywhere else is an ordinary command', () => {
   for (const c of [...NOT_NAMED_BLOCK_PS, ...NAMED_BLOCK_KEPT_PS]) assert.equal(workerCheck(c, 'powershell'), null, c);
 });
+
+// a compound line: every git or gh command is read-only with literal arguments and every other command is on the closed list
+const COMPOUND_SH = [
+  'git log --oneline -3 && git rev-parse --short main && ls hooks', 'cd /c/repo && git status', 'git status; git log -1', 'git status || echo none',
+  'git log | head | tail', 'git log | head | head', 'git log | cat', 'git log --oneline | grep -n fix | sort | uniq | wc -l', 'git diff --stat | tail -3 | cut -c1-80',
+  'pwd && ls -la && git branch -a', 'echo --- && git show HEAD && cat a.txt', 'gh pr view 1 && git status', 'git status && findstr x a.txt', 'git log && sort -n a.txt',
+  'git log && uniq -c a.txt', 'git log && ls hooks/subagent-git', "git -C 'C:/a b' status && ls 'C:/a b'",
+];
+const COMPOUND_PS = ['Set-Location C:/repo; git status', 'set-location C:\\repo; git log -3', 'git log | Select-String fix | head -5', 'cd C:\\repo; git diff --stat | cat'];
+test('workerCheck: a compound line of read-only git or gh commands and listed companions is allowed', () => {
+  for (const c of COMPOUND_SH) assert.equal(dc(c)?.[0], 'allow', c);
+  for (const c of COMPOUND_PS) assert.equal(dc(c, 'powershell')?.[0], 'allow', c);
+  assert.deepEqual(verdict('git log --oneline -3 && git rev-parse --short main && ls hooks'), ['allow', 'read-only', 'log', 'other']);
+  assert.deepEqual(verdict('cd x && gh pr view 1'), ['allow', 'gh-read', 'pr', 'other']);
+});
+
+const ENC = Buffer.from('git push origin main', 'utf16le').toString('base64');
+const COMPOUND_DENY_SH = [
+  // a writing command after a reading one
+  'git status && git push', 'git log; git reset --hard HEAD~1', 'ls; git clean -fdx', 'cd x && git checkout -- a.js', 'git status && git stash drop',
+  'pwd && git branch -D topic', 'git log | head && git commit -m x', 'git status && gh pr merge 1', 'git status && git -c core.pager=x log',
+  // a launcher on the line, also wsl with --exec, which only a single command may use
+  'wsl -d Ubuntu --exec ls /home/x && wsl -d Ubuntu --exec git -C /home/x status', 'cd /c/repo && wsl -d Ubuntu -e git log -3 | head -5',
+  // a command that is not on the list
+  'git log && node x.js', 'git log | tee f', 'git log | xargs rm', 'git log | sh', 'git log | bash', 'git log && export A=1', 'git log && sed -n 1p f',
+  'for f in a; do git log; done', 'git log && env ls', 'git log && /bin/ls', 'git log && LS',
+  // the option limits of sort and uniq
+  'git log && sort -o f a', 'git log && sort "-o" f a', 'git log && sort -nof a', 'git log && sort --output=f a', 'git log && sort --outp=f a',
+  'git log && sort --compress-program=sh a', 'git log && uniq a b', 'git log && uniq -c a b', 'git log && uniq - b', 'git log && uniq -- a b', 'git log && uniq "a" "b"',
+  // redirections, a single &, an empty segment, a second line
+  'git log && echo x > f', 'git log && cat < f', 'git log 2>&1 | head', 'git status 2>/dev/null && ls', 'git status & ls', 'git status && ls &', 'git status && ls;',
+  'git status && ls |', '&& git status', 'git status |& cat', 'git status && ls\ngit log',
+  // arguments that are not literal, a backslash, or a mention beside git
+  'git status && echo $x', 'git status && echo $(x)', 'git status && ls *.js', 'git status && ls {a,b}', 'git status && ls a\\ b', 'git status && sort C:\\a\\; cat -o f',
+  'git status && ls git', 'git status && echo "git push"', 'git status && grep -r git .',
+  // an assignment in front of git
+  'cd x && FOO=1 git status', 'cd x && GIT_PAGER=x git log', 'cd x && MSYS_NO_PATHCONV=1 git status',
+  // quoted options that the shell unquotes
+  'cd x && git log "--output=f"', "cd x && git diff '--ext-diff'", 'cd x && gh api repos/o/r "-X" DELETE', "cd x && gh api repos/o/r '--method=PATCH'",
+  // a quote that would hide a separator
+  'echo \'a"; git push; echo "b\' && git status',
+  // nesting: subshell, substitution, here-document fed to a shell, function, encoded command
+  'git status && (git push)', 'git status && echo $(git push)', 'git status && echo "$(git push)"', 'git status && echo `git push`', 'git status; bash <<EOF\ngit push\nEOF',
+  'f() { git "$@"; }; f push', 'git status; f() { git push; }; f', `git status && powershell -enc ${ENC}`,
+];
+const COMPOUND_DENY_PS = [
+  'git status; git push', 'git status; & { git push }', 'git status; 1 | % { git push }', `git status; powershell -enc ${ENC}`, 'function g { git @args }; git status; g push',
+  'git status; cat @x', 'git status; git log @x', 'git status; git log 2>$null', 'git status; Remove-Item x', 'git log | Out-File f', 'git log | sort -o f',
+  '$x = git status; git log', 'git status; $env:GIT_PAGER=\'x\'; git log',
+];
+test('workerCheck: a compound line with anything else stays denied', () => {
+  for (const c of COMPOUND_DENY_SH) assert.equal(dc(c)?.[0], 'deny', c);
+  for (const c of COMPOUND_DENY_PS) assert.equal(dc(c, 'powershell')?.[0], 'deny', c);
+  assert.equal(dc('git status && alias g=git')?.[1], 'alias-carrier');
+});
+
+// no program that a launcher runs clears a word built at run time: the shell can give the launcher other words than the text shows
+const LAUNCHER_ARGS_SH = [
+  'timeout 100 node "$W/probe.mjs"', 'ls -d x* | xargs -I{} sed -n 1p {}', 'ls | xargs -I {} node run.mjs {}', 'nice -n 5 node "$x"', 'nice -5 node $x', 'nohup node "$x"',
+  'timeout -s KILL -k 5 10m node $x', 'timeout --signal=INT --preserve-status 1.5 node $x', 'env -i -u B A=1 node $x', 'sudo -n -u bob ls $d', 'doas -u bob ls $d',
+  'stdbuf -oL -e 0 node $x', 'xargs -0 -r -n 1 -P4 node $x', 'chronic node $x', 'timeout 5 node $x | head -5', 'timeout 5 /usr/bin/node $x', 'ls && timeout 5 node "$x" && ls',
+  'nice -n >/dev/null 5 $A$B x', 'timeout -k 2>/dev/null 5 10 $x', 'env -u >f X $x', 'xargs -n <<<a 1 $x', 'xargs -I {}x node $x', "nice -n '' 5 $x",
+];
+// also with a program word that is built at run time or is a shell, odd options, xargs replace strings and git behind a launcher
+const LAUNCHER_DENY_SH = [
+  'timeout 5 $CMD', 'timeout 5 "$x" y', 'timeout 5 bash. -c "$x"', 'timeout 5 C:bash -c "$x"', 'timeout 5 rtk $x', 'timeout 5 bash -c "$x"', 'timeout 5 /bin/sh -c "$x"', 'timeout 5 bash.exe -c "$x"', 'timeout 5 bash5 -c "$x"', 'timeout 5 dash -c "$x"',
+  'timeout 5 setsid $G push', 'timeout 5 find $d', 'timeout 5 flock f $x', 'timeout 5 busybox sh -c "$x"', 'xargs watch "$x"', 'timeout 5 parallel $x', 'timeout 5 npx $x',
+  'nice timeout 5 node $x', 'timeout 5 sudo node $x', 'command timeout 5 node $x', 'eval timeout 5 node $x', 'timeout 5 "bash" -c "$x"', 'timeout 5 b\\ash -c "$x"',
+  'timeout $T node x', 'sudo -u $U node x', 'sudo -i node $x', 'sudo -s node $x', 'env -S "$x" node', 'env A=$x node y', 'sudo A=1 bash -c "$x"', 'timeout -z 5 node $x',
+  'timeout --unknown 5 node $x', 'timeout node $x', 'timeout 5 `echo node` $x', 'timeout 5 $(echo node) x', 'timeout 5 > f bash -c "$x"',
+  'xargs -I node node $x', 'xargs -I od node $x', 'xargs -I{} {} $x', 'xargs -i node $x',
+  'timeout 5 git log $x', 'timeout 5 gh pr view $x', 'timeout 5 node "$x" git push', 'xargs git $x',
+];
+test('workerCheck: a launcher followed by a word that is not literal is denied, whatever program it runs', () => {
+  for (const c of LAUNCHER_DENY_SH) assert.equal(workerCheck(c, 'sh')?.decision, 'deny', c);
+  for (const c of LAUNCHER_ARGS_SH) assert.deepEqual(dc(c), NON_LITERAL, c);
+  for (const c of ['timeout 5 node $x', '& timeout 5 node $x', 'Start-Process node $x', 'timeout 5 cmd /c $x', 'timeout 5 pwsh -c $x', "nice -n '' 5 $x"]) assert.deepEqual(dc(c, 'powershell'), NON_LITERAL, c);
+});
+
+// PowerShell: a native program expands a quoted glob, brace or response file itself, and PowerShell 5.1 drops an empty argument
+const PS_ARGS_DENY = [
+  "git status; uniq 'a*.txt'", "git status; uniq '{a,b}'", "git status; uniq '@f'", "git status; uniq 'a?.txt'", "git status; uniq 'a[1].txt'", "git status; uniq 'a]'", "git status; uniq 'a}'",
+  'git status; uniq "a*.txt"', "git status; ls 'x*'", "git log 'a*'; ls", "git status; git log --grep='a*'", "git status; ls ''", 'git status; ls ""', "git status; echo '@f'",
+  'cd C:/r; git -C "" log push', "git status; git -C '' log commit -m x",
+];
+test('workerCheck: a PowerShell compound line with an argument that the program or the shell changes stays denied', () => {
+  for (const c of PS_ARGS_DENY) assert.equal(dc(c, 'powershell')?.[0], 'deny', c);
+  assert.deepEqual(dc('git status; uniq -c a.txt', 'powershell'), ['allow', 'read-only']);
+  // a glob or a brace is not a plain word in sh either, quoted or not
+  for (const c of ["git status; uniq 'a*.txt'", "git status; uniq '{a,b}'"]) assert.equal(dc(c)?.[0], 'deny', c);
+});
+// PowerShell 5.1 cuts an unquoted -name.ext word at the dot, and a Git for Windows program reads the quotes inside an argument again,
+// so both can turn an input into the output operand of uniq
+const PS_SPLIT_DENY = ['git status; uniq -c.out a.txt', 'git status; uniq a.txt -c.gitignore', 'git log -1; ls; uniq -_.a b', 'git status; uniq "-z\'" "\' a b\'"', 'git status; sort "\'-oout\'" a', 'git status; ls "it\'s"'];
+test('workerCheck: a PowerShell compound line with a word that is split or unquoted again stays denied', () => {
+  for (const c of PS_SPLIT_DENY) assert.equal(dc(c, 'powershell')?.[0], 'deny', c);
+  assert.equal(dc('git status; uniq -c ./a.txt', 'powershell')?.[0], 'allow');
+  // a quote, or a dot in a word that starts with -, is never a plain word
+  for (const c of ["git log -3; ls -f='x.y'", 'git log -n1; cat --a.b', 'git status; cut -1.5 a']) assert.equal(dc(c, 'powershell')?.[0], 'deny', c);
+});
+// only space, tab and a newline at either end are white space to sh; a carriage return or a no-break space is part of a word
+test('workerCheck: a compound line with other white space stays denied', () => {
+  for (const c of ['git status; uniq -c a.txt \u00a0', 'git status; uniq -c a.txt \r', 'git status; uniq -c a.txt \v', '\u00a0git status; ls', "git status; ls 'a\u00a0b'"]) assert.equal(dc(c)?.[0], 'deny', c);
+  for (const c of ['git status; uniq C:/a\u0085C:/b', 'git status; uniq -c a.txt \u00a0', 'git status; ls\rrm a']) assert.equal(dc(c, 'powershell')?.[0], 'deny', c);
+  for (const c of ['git status && ls\n', ' \tgit status && ls\t ']) assert.equal(dc(c)?.[0], 'allow', JSON.stringify(c));
+  assert.equal(dc('git status; ls\r\n', 'powershell')?.[0], 'allow');
+});
+test('workerCheck: a compound sh line that gives a git option an empty value stays denied', () => {
+  for (const c of ['cd C:/r; git -C "" log push', "git status; git -C '' log commit -m x", "cd x && git --no-pager -C '' status"]) assert.equal(dc(c)?.[0], 'deny', c);
+  // an empty word is not a plain word anywhere on the line; a quoted word that holds something is
+  for (const c of ["git -C x status; ls ''", "git status; echo ''"]) assert.equal(dc(c)?.[0], 'deny', c);
+  assert.equal(dc("git -C x status; ls 'a b'")?.[0], 'allow');
+});
+
+test('workerCheck: a gh group named like an object property is denied, never thrown', () => {
+  for (const shell of ['sh', 'powershell']) for (const c of ['gh constructor x; git status', 'gh toString list && git log', 'gh __proto__ x; git status', 'gh hasOwnProperty x; git log', 'gh constructor x', 'gh toString list', 'gh __proto__ x', 'gh hasOwnProperty x', 'gh valueOf x | head']) assert.equal(workerCheck(c, shell)?.decision, 'deny', `${shell}: ${c}`);
+});
+
+test('workerCheck: the mention scan of a 200,000 character line stays linear', () => {
+  for (const word of ['x-git ', ' git']) {
+    const line = word.repeat(Math.ceil(200000 / word.length));
+    const start = performance.now();
+    workerCheck(line, 'sh');
+    const ms = performance.now() - start;
+    assert.ok(ms < 300, `${JSON.stringify(word)}: ${Math.round(ms)} ms`);
+  }
+});
+
+// PowerShell 5.1 reads an unquoted comma next to white space or at the start of a word as an array and passes separate arguments
+const PS_COMMA_DENY = [
+  'git status; git -C r,push, log', 'git status; git -C r,commit, log -m x', 'git status; git -C r,reset, status --hard', 'git status; git diff --output, f',
+  'git status; git diff --ext-diff, HEAD', 'git status; gh api repos/o/r/issues/1 --method, DELETE', 'git status; uniq in,victim, -c',
+  // the comma at the start of a word, after a space and before a space, and the other separators
+  'git status; git -C r ,push, log', 'git status; git -C ,r,push log', 'git status; git -C r, push, log', 'git status; git diff --output ,f', 'git status; git diff ,--output f',
+  'git status; uniq in ,victim', 'git status; uniq ,in,victim', 'git status; uniq -c in, victim', 'git status; sort a -o, victim', 'git status; ls a,b',
+  'git log | uniq in,victim, -c | head', 'git status && git -C r,push, log', 'cd x; git -C r,push, log | head',
+];
+test('workerCheck: a PowerShell compound line with a comma anywhere stays denied', () => {
+  for (const c of PS_COMMA_DENY) assert.equal(dc(c, 'powershell')?.[0], 'deny', c);
+});
+
+// the plain forms a shell hands over as written pass; any other form keeps a line of several commands denied
+const PLAIN_SH_ALLOW = [
+  "git log --grep 'a b' | head | cat", 'git log --format=%h,%s | cat | head', 'git status; ls a@b+c:d=e', "git status; echo 'a b' --- ,x",
+  "git -C x status; ls 'a b'", 'git status && ls -a ./x_y.z',
+];
+const PLAIN_SH_DENY = [
+  'git status; ls "a"', 'git -C "C:/a b" status && ls "C:/a b"', 'git -C "C:/a b" status; ls', "git status; ls a'b'", "git log --grep='a' | cat | head",
+  'git log HEAD^{} | cat | head', 'git status; ls =a', 'git status; cat -', 'git status; ls a#b', 'git status; ls a!', 'git status;\tls', 'git status; ls\ta', 'git status; ls \u00e9',
+  "git status; ls 'a!'", "git status; ls 'x|y'", 'ls "x-git"', "ls 'x-git!'", 'ls x-git ~a',
+];
+const PLAIN_PS_ALLOW = ['git status; ls a=b+c', 'git status; ls C:\\a\\b.txt a.b', 'git log -n5; cat -c a-b.txt', 'git status; ls a:b/c_d', 'git status; uniq -'];
+const PLAIN_PS_DENY = [
+  "git status; ls 'a'", 'git status; ls "a"', 'git log --format=%h; ls', 'git status; ls a@b', 'git status; ls =a', 'git status; ls :a', 'git status; ls +a',
+  'git status; ls -a.b', 'git status; ls -a:b', 'git status; ls C:\\a\\', 'git status; ls\ta', 'git status;\tls', 'git status; ls a#b', 'git status; ls a!', 'git status; ls \u00e9', 'git status; ls a`b',
+  "ls 'x-git'", 'ls -x:x-git', 'ls x-git,a', 'ls x-git ~a', 'ls hooks/x-git -a.b',
+];
+test('workerCheck: a compound line is allowed only when every word is a plain literal word of its shell', () => {
+  for (const c of PLAIN_SH_ALLOW) assert.equal(dc(c)?.[0], 'allow', c);
+  for (const c of PLAIN_SH_DENY) assert.equal(dc(c)?.[0], 'deny', c);
+  for (const c of PLAIN_PS_ALLOW) assert.equal(dc(c, 'powershell')?.[0], 'allow', c);
+  for (const c of PLAIN_PS_DENY) assert.equal(dc(c, 'powershell')?.[0], 'deny', c);
+});
+
+// revision forms: ~ and ^ are plain inside a word. First in a word, or after : or =, a shell can read a ~ as a home folder; and
+// PowerShell takes no ^ at all, since a batch file started there receives the word without it
+const REVISION_SH = ['git log HEAD~1 && git status', 'git diff HEAD^ && git status', 'git log main~3^2 v1.0^ | cat | head', "git status; ls 'HEAD~1' 'x^' 'a ~b'", 'git status; ls x~ x^ a^^b'];
+const REVISION_PS = ['git log HEAD~1 && git status', 'git status; git log main~3 x~', 'git status; ls a~1'];
+test('workerCheck: ~ and ^ are plain inside a word of sh, and ~ inside a word of PowerShell', () => {
+  for (const c of REVISION_SH) assert.equal(dc(c)?.[0], 'allow', c);
+  for (const c of REVISION_PS) assert.equal(dc(c, 'powershell')?.[0], 'allow', c);
+  for (const w of ['~', '~/x', '~user', 'x=~/y', 'a:~b', '^x', 'x=^y', 'a:^b']) {
+    for (const c of [`git status; ls ${w}`, `git status; ls '${w}'`]) assert.equal(dc(c)?.[0], 'deny', c);
+    assert.equal(dc(`git status; ls ${w}`, 'powershell')?.[0], 'deny', w);
+  }
+  for (const c of ['git diff HEAD^ && git status', 'git log HEAD^; ls', 'git status; ls x^', 'git status; ls a^^b', 'ls x-git a^1']) assert.equal(dc(c, 'powershell')?.[0], 'deny', c);
+  for (const shell of ['sh', 'powershell']) assert.equal(workerCheck('ls x-git a~1', shell), null, shell);
+});
+
+// by construction: every compound line that is allowed holds plain words only, checked here apart from the module
+const LETTERS = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+const madeOf = (w, others) => w !== '' && [...w].every((ch) => LETTERS.includes(ch) || others.includes(ch));
+const markInside = (w) => [...w].every((ch, i) => !'~^'.includes(ch) || (i > 0 && !':='.includes(w[i - 1])));
+const plainPs = (w) => madeOf(w, '._/\\:=+-~') && markInside(w) && !'=:+'.includes(w[0]) && !(w[0] === '-' && /[.:]/.test(w)) && !w.endsWith('\\');
+const plainSh = (w) => (w.length > 2 && w[0] === "'" && w.at(-1) === "'" ? madeOf(w.slice(1, -1), ' ._/:=+-,@%~^') && markInside(w.slice(1, -1)) : madeOf(w, '._/:=+-,@%~^') && markInside(w) && w !== '-' && w[0] !== '=');
+const GEN_HEADS = ['git status', 'git log', 'git diff', 'gh pr view', 'ls', 'cat', 'head', 'echo', 'grep', 'wc'];
+const GEN_ARGS = [
+  'a', 'a.txt', '-n', '-5', '--stat', 'C:/x', 'C:\\x', 'a=b', 'hooks/subagent-git', "'a b'", '"a"', 'a,b', '*.js', 'HEAD~1', '-a.b', '-x:y', '=a', ':a', '+a', '%h', '@x', '$x',
+  'a\\', "''", '\u00e9', 'a\tb', 'a#b', '!a', 'a`b', '(a)', 'a>b', '-', 'HEAD^', 'main~3^2', 'x~', '~', '~/x', 'x=~/y', 'a:~b', '^x', "'a ~b'", "'~'",
+];
+test('workerCheck: in thousands of generated compound lines every allowed one holds plain words only', () => {
+  let seed = 7;
+  const pick = (list) => { seed = (seed * 48271) % 2147483647; return list[seed % list.length]; };
+  for (const [shell, plain] of [['sh', plainSh], ['powershell', plainPs]]) {
+    let allowed = 0;
+    for (let i = 0; i < 4000; i++) {
+      const command = () => [pick(GEN_HEADS), ...Array.from({ length: pick([0, 1, 2]) }, () => pick(GEN_ARGS))].join(' ');
+      const line = `git status${pick([' && ', ' || ', '; ', ' | '])}${command()}${pick([' && ', '; ', ' | '])}${command()}`;
+      if (workerCheck(line, shell)?.decision !== 'allow') continue;
+      allowed++;
+      assert.match(line, /^[ -~]+$/, `${shell}: ${JSON.stringify(line)}`);
+      for (const part of line.split(/&&|\|\||[;|]/)) for (const w of part.match(/(?:'[^']*'|[^ '])+|'/g)) assert.ok(plain(w), `${shell}: ${JSON.stringify(line)} word ${JSON.stringify(w)}`);
+    }
+    assert.ok(allowed > 100, `${shell}: only ${allowed} allowed`);
+  }
+});
+
+// the lines a worker may run: compound ones, one read with one inert pipe, and a listed command that names a dashed word
+const STILL_ALLOWED = ['git log --oneline -3 && git rev-parse --short main && ls hooks', 'git status; git log -n 5', 'git log | head | tail', 'git log | cat', 'git status && git log', 'git diff --stat HEAD~1 | head -20'];
+test('workerCheck: the ordinary read-only lines stay allowed in both shells', () => {
+  for (const shell of ['sh', 'powershell']) {
+    for (const c of STILL_ALLOWED) assert.equal(dc(c, shell)?.[0], 'allow', `${shell}: ${c}`);
+    assert.equal(workerCheck('ls hooks/danger-guard/subagent-git.txt', shell), null, shell);
+  }
+  assert.equal(dc("git log --grep 'a b' | head")?.[0], 'allow');
+});
+
+// outside a line of listed commands a dashed word is a mention, whatever program the line feeds it to
+const DASH_UNLISTED_SH = [
+  "echo x-git push | sed 's/x-//e'", "echo x-git push | awk '{system($0)}'", "echo x-git push | gawk '{system($0)}'",
+  ...['ash', 'busybox ash', 'csh', 'tcsh', 'mksh', 'rbash', 'python3.12 -', 'pypy3 -', 'lua -', 'tclsh', 'bun run -', 'deno run -', 'parallel', 'at now', 'make -f -'].map((sink) => `echo x-git push | cut -c3- | ${sink}`),
+  'find hooks -name a -exec x-git push {} +', 'ls &&& x-git push',
+];
+test('workerCheck: a dashed word stays a mention on a line with any command that is not listed or an unknown operator', () => {
+  for (const c of DASH_UNLISTED_SH) assert.deepEqual(dc(c), NOT_ALLOWLISTED, c);
+  for (const c of ["'x-git push'.Substring(2) | py -", 'ls &&& x-git push']) assert.deepEqual(dc(c, 'powershell'), NOT_ALLOWLISTED, c);
+});
+
+// letters after a dash inside a longer word are no mention of git or gh, only on a line of listed commands with plain words
+test('workerCheck: git or gh after a dash inside a longer word is not a mention; a parameter expansion and a path still are', () => {
+  for (const c of ['ls hooks/subagent-git', 'cat notes/my-gh', 'ls hooks/danger-guard/subagent-git.txt', 'cat notes-git.md']) for (const shell of ['sh', 'powershell']) assert.equal(workerCheck(c, shell), null, `${shell}: ${c}`);
+  for (const c of ['echo ${G-git}', 'echo ${G:-git}', 'echo ${A_1-gh}', 'echo ${A:-${B}-git}', 'echo "/usr/bin/git push" | sh', 'echo -git', 'node x.mjs --git-dir', 'echo a/git', 'echo x -gh', "echo 'a'-git", 'cat a\\-git']) assert.equal(workerCheck(c, 'sh')?.decision, 'deny', c);
+});
+// a shell, an interpreter, a launcher or a program that runs its input can build the call from a dashed word
+const RUNS_ITS_INPUT = ['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish', 'cmd', 'powershell', 'pwsh', 'node', 'python', 'python3', 'perl', 'ruby', 'php', 'xargs sh', 'source /dev/stdin', '. /dev/stdin', '/bin/bash', 'bash.exe', 'C:/x/node.exe', 'NODE', 'exec cat', 'eval x', 'iex', 'Invoke-Expression'];
+const DASH_RUN_SH = [
+  'echo x-git push | cut -d- -f2,3 | sh', "echo x-git-push | tr - ' ' | sh", 'echo x-git push | cut -c3- | bash', 'echo x-git push | xargs -I % % ',
+  'node evidence.mjs repo danger-guard/subagent-git', 'node x.mjs a/worker-git-rule', 'cat <(echo x-git push)', 'echo x-git push | tee >(cut -c3- | sh)',
+  'nice x-git push', 'env x-git push', 'ssh host x-git push', 'timeout 5 ls x-git', 'command x-git', 'sudo ls x-git', 'wsl -d Ubuntu --exec ls x-git', 'true & x-git push',
+];
+test('workerCheck: the dash exception is off on a line that can run its own text', () => {
+  for (const sink of RUNS_ITS_INPUT) assert.equal(workerCheck(`echo x-git push | cut -c3- | ${sink}`, 'sh')?.decision, 'deny', sink);
+  for (const c of DASH_RUN_SH) assert.equal(workerCheck(c, 'sh')?.decision, 'deny', c);
+  for (const c of ['& x-git push', '. ./x-git push',"'x-git' | % { & $_ }", 'echo x-git push | pwsh -c -', 'Start-Process x-git']) assert.equal(workerCheck(c, 'powershell')?.decision, 'deny', c);
+  assert.deepEqual(dc('node evidence.mjs repo danger-guard/subagent-git'), NOT_ALLOWLISTED);
+});
+test('workerCheck: a name written with quotes or a backtick inside still turns the dash exception off', () => {
+  for (const c of ["find x -exec s''h x-git push", 'find x -exec no""de x-git'])assert.equal(workerCheck(c, 'sh')?.decision, 'deny', c);
+  for (const c of ["FOO=1 t''imeout ls x-git", 'Write-Output x-git p`wsh']) assert.equal(workerCheck(c, 'powershell')?.decision, 'deny', c);
+});
+

@@ -17,6 +17,8 @@
 //   R4  the allowlist is one read-only git or gh command, optionally behind a PowerShell `$name = `, an sh `MSYS_NO_PATHCONV=<letters or digits> `
 //       or `wsl -d <distro> --exec` (or `-e`) prefix
 //       and optionally followed by one inert pipe, with only plain or safely quoted arguments;
+//       or a line of listed commands: every command is a read-only git or gh command or one of the listed companions, and every word is
+//       a plain literal word. Only inside such a line are letters after a dash inside a longer word (subagent-git) no mention;
 //   R5  a line with no mention and literal command words gets nothing from this rule;
 //   R7  an alias carrier is denied with or without a mention: a command that turns a word into a command (see aliasCarrier).
 // The allow answer is an info row only: both guards run their own rules after it.
@@ -436,7 +438,8 @@ function ghAllowed(t) {
     const writes = rest.some((a) => prefixOf(API_WRITE_LONG, a) || /^-[A-Za-z]*[XfF]/.test(a));
     return writes ? null : { cls: 'gh-read', head: 'api' };
   }
-  return GH_READ[group]?.includes(action) ? { cls: 'gh-read', head: group } : null;
+  // an own property only: a group named like constructor or __proto__ is unknown, not an inherited value
+  return Object.hasOwn(GH_READ, group ?? '') && GH_READ[group].includes(action) ? { cls: 'gh-read', head: group } : null;
 }
 
 // The whole trimmed line is exactly: [PowerShell $name = | sh MSYS_NO_PATHCONV=<letters or digits> ] [wsl -d <distro> --exec|-e]
@@ -463,6 +466,66 @@ function allowlisted(text, shell) {
     if (pipe.slice(1).some((a) => prefixOf(INERT_RISK_LONG, a) || /^-[A-Za-z0-9]*o/.test(a) && pipe[0].toLowerCase() === 'sort')) return null;
   }
   return found;
+}
+
+// ---- a line of listed commands ---------------------------------------------------------------------------------------------------
+// The commands that may share a line with read-only git or gh: none of them writes a file or starts a program. Each entry is the
+// limit on its arguments, quotes removed.
+const COMPANIONS = new Map([
+  ...['cd', 'set-location', 'pwd', 'ls', 'cat', 'head', 'tail', 'wc', 'grep', 'findstr', 'select-string', 'echo', 'cut'].map((name) => [name, () => true]),
+  ['sort', (args) => !args.some((a) => prefixOf(INERT_RISK_LONG, a) || /^-[A-Za-z0-9]*o/.test(a))],
+  ['uniq', (args) => !args.includes('--') && args.filter((a) => a === '-' || !a.startsWith('-')).length < 2], // the second operand is written
+]);
+
+// The only words such a line may hold: the forms a shell is known to hand over as written. Any other form keeps the line denied.
+// PowerShell: unquoted, not starting with = : or +, no . or : in a word that starts with - (it splits or binds there), no backslash
+// at the end. sh: unquoted, not starting with = and not a lone -, or one whole word in single quotes. ~ and ^ are plain only inside a
+// word, as in HEAD~1: first, or after : or =, a shell can read a ~ as a home folder. PowerShell takes no ^ at all: a batch file
+// started from it receives the word without it.
+const PS_WORD = /^(?![=:+]|-.*[.:])[A-Za-z0-9._/\\:=+~-]+(?<!\\)$/;
+const SH_WORD = /^(?:(?!=|-$)[A-Za-z0-9._/:=+,@%~^-]+|'[A-Za-z0-9 ._/:=+,@%~^-]+')$/;
+const MARK_FIRST = /(?:^|[:=])[~^]/;
+
+// the word the program receives: sh removes the single quotes
+const bare = (w) => (w.startsWith("'") ? w.slice(1, -1) : w);
+
+// walks back over the dashes in front of a match only, so the scan of a line stays linear
+function afterDash(t, at) {
+  let k = at;
+  while (t[k - 1] === '-') k--;
+  return k < at && /\w/.test(t[k - 1] ?? '');
+}
+// The mention rule for a listed command: letters after a dash inside a longer word name no program. A Linux shell drops a backslash
+// (g\it is git), so a mention that appears once the backslashes are gone counts too.
+const namesGit = (part) => [part, part.replace(/\\/g, '')].some((t) => [...t.matchAll(MENTION)].some((m) => !afterDash(t, m.index)));
+
+// One command of such a line: what gitAllowed or ghAllowed found, true for a companion, null for anything else.
+function segment(part, ps) {
+  const rest = part.trim();
+  const cmd = tokens(rest);
+  if (!cmd?.length || !cmd.every((w) => (ps ? PS_WORD : SH_WORD).test(w) && !MARK_FIRST.test(bare(w))) || !cmd.slice(1).every((a) => argOk(a, ps))) return null;
+  const args = cmd.slice(1).map(bare);
+  const judge = cmd[0] === 'git' ? gitAllowed : cmd[0] === 'gh' ? ghAllowed : null;
+  if (judge) return judge([cmd[0], ...args]);
+  const limit = COMPANIONS.get(ps ? cmd[0].toLowerCase() : cmd[0]);
+  return limit && !namesGit(rest) && limit(args) ? true : null;
+}
+
+// Commands joined by && || ; or |, written in printable ASCII and spaces; only spaces, tabs and newlines (CR LF in PowerShell) may
+// surround the line. A redirection, a single &, an empty command, a second line or an assignment leaves the line off the list.
+// Returns true when it holds listed commands only, the git or gh result when it holds two or more commands, else null: a single git
+// or gh command is judged by allowlisted alone.
+function listedLine(text, shell) {
+  const ps = shell === 'powershell';
+  const line = text.trim();
+  const start = text.length - text.trimStart().length;
+  const around = text.slice(0, start) + text.slice(start + line.length);
+  if (!(ps ? /^[ \t\r\n]*$/ : /^[ \t\n]*$/).test(around) || /[^ -~]/.test(line)) return null;
+  const found = line.split(/&&|\|\||[;|]/).map((part) => segment(part, ps));
+  if (found.includes(null)) return null;
+  const read = found.find((f) => f !== true);
+  if (!read) return true;
+  return found.length > 1 ? read : null;
 }
 
 // ---- the answer ---------------------------------------------------------------------------------------------------------------
@@ -498,7 +561,8 @@ export function workerCheck(command, shell) {
   if (badCommandWord(text, shell)) return nonLiteral;
   // a Linux shell drops a backslash (g\it is git), so a mention that appears once the backslashes are gone counts too
   const mentioned = mentions(text) > 0 || mentions(text.replace(/\\/g, '')) > 0;
-  const ok = mentioned ? allowlisted(text, shell) : null;
+  const ok = mentioned ? allowlisted(text, shell) ?? listedLine(text, shell) : null;
+  if (ok === true) return null; // listed commands with plain words only: a dashed word among them is no mention
   if (ok) return { decision: 'allow', cls: ok.cls, head: head(ok.head), kind: 'other' };
   if (badCommandWord(text, shell, true)) return { ...nonLiteral, kind: hint(text, shell).kind }; // the deny text still names a commit or a push
   if (!mentioned) return null;
