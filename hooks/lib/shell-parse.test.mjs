@@ -1,6 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parse, gitArgs } from './shell-parse.mjs';
+import { readFileSync } from 'node:fs';
+import { parse as parseLine, gitArgs } from './shell-parse.mjs';
+
+// every text the tests below parse, for the preservation test at the end of this file
+const parsed = new Set();
+const parse = (command, shell, groups) => {
+  if (typeof command === 'string') parsed.add(command);
+  return parseLine(command, shell, groups);
+};
 
 // Drive letters are written as <C> and turned into `C:` here, so no test line carries a literal drive path.
 const fix = (s) => s.replace(/<([A-Za-z])>/g, '$1:');
@@ -390,4 +398,375 @@ test('[parse-wsl] the program under wsl --exec counts one level deeper, and the 
   assert.match(deep.unknown, /deep/);
   assert.ok(!deep.commands.some((c) => c.name === 'rm'));
   assert.equal(deep.commands.at(-1).name, 'wsl');
+});
+
+// ---- PowerShell groups: ( ), @( ) and $( ) run what they hold, as a command line of its own ----
+// parse() lists first the reading that leaves a group as plain text, then what the group reading adds, marked `grouped`.
+const all = (command) => parse(command, 'powershell').commands;
+const ungrouped = (command, shell = 'powershell') => parse(command, shell, false);
+const added = (command) => all(command).filter((c) => c.grouped);
+const inner = (command) => added(command).filter((c) => c.depth > 0);
+const words = (commands) => commands.map((c) => c.argv.join('|'));
+const has = (command, argv) => all(command).some((c) => c.argv.join(' ') === argv);
+const addedCommand = (command, name) => added(command).find((c) => c.name === name);
+const MOVES = ['cd', 'chdir', 'sl', 'set-location', 'pushd', 'popd', 'push-location', 'pop-location'];
+
+test('[ps-group] the reading without groups is the one that splits a group as plain text', () => {
+  const pin = (command, shell = 'powershell') => ungrouped(command, shell).commands.map((c) => [c.argv.join('|'), c.depth, c.via, c.op]);
+  assert.deepEqual(pin('Remove-Item (Join-Path $x y) -Recurse'), [['Remove-Item|(Join-Path|$x|y)|-Recurse', 0, '', '']]);
+  assert.deepEqual(pin('Write-Output (cd x); git push'), [['Write-Output|(cd|x)', 0, '', ';'], ['git|push', 0, '', '']]);
+  assert.deepEqual(pin("& claude @('plugin','install','x@m')"), [['claude|@(plugin,install,x@m)', 0, '', '']]);
+  assert.deepEqual(pin("powershell -Command \"bash -c cat @('a','b') | Out-Null\"", 'sh'), [
+    ["powershell|-Command|bash -c cat @('a','b') | Out-Null", 0, '', ''], ['bash|-c|cat|@(a,b)', 1, 'powershell', '|'], ['cat', 2, 'bash', ''], ['Out-Null', 1, 'powershell', ''],
+  ]);
+});
+
+// [command, the commands a group holds]
+const groupCommands = [
+  ['(claude plugin install x@m)', ['claude plugin install x@m']],
+  ['Write-Output (claude plugin install x@m)', ['claude plugin install x@m']],
+  ['node x.mjs --item (claude plugin install x@m)', ['claude plugin install x@m']],
+  ['Write-Output (Remove-Item <C>/x -Recurse -Force)', ['Remove-Item <C>/x -Recurse -Force']],
+  ['@(Remove-Item x)', ['Remove-Item x']],
+  ['Write-Output (Get-Item (Remove-Item x))', ['Get-Item (Remove-Item x)', 'Remove-Item x']],
+  ['Write-Output (\n  Remove-Item x\n)', ['Remove-Item x']],
+  ['Get-Item -Path:(Remove-Item x)', ['Remove-Item x']],
+  ['Write-Host(Remove-Item x)', ['Remove-Item x']],
+  ['if (Remove-Item x) { a }', ['Remove-Item x']],
+  ['@{a=(Remove-Item x); b=2}', ['Remove-Item x']],
+  ['Write-Output (1; $p.Kill())', ['$p.Kill()']],
+  ['Write-Output ($p.Kill())', ['$p.Kill()']],
+];
+
+test('[ps-group] a command inside a PowerShell group is read as a command of its own', () => {
+  for (const [command, held] of groupCommands) {
+    for (const argv of held) assert.ok(has(fix(command), fix(argv)), `${command}: ${argv}`);
+    assert.ok(inner(fix(command)).every((c) => c.sub && c.via === 'subst' && c.shell === 'powershell'), command);
+  }
+});
+
+test('[ps-group] a group that holds only values, and text that is not a group, adds no command', () => {
+  for (const command of [
+    "Write-Host ('a' + 'b')", 'Write-Host (1 + 2)', 'Write-Host ($a, $b)', 'Write-Host @(1, 2)', "Write-Host @('a','b')", 'Write-Host ($x -eq 1)',
+    "Write-Host '(Remove-Item x)'", 'Write-Host "(Remove-Item x)"', "Write-Host @'\n(Remove-Item x)\n'@", '# (Remove-Item x)', 'Write-Host <# (Remove-Item x) #> a',
+    '@{a=1; b=2}', 'Write-Host (@{a=1; b=2})', 'Write-Host ${a(b)}', 'Write-Host a\x60(b', '[int](1)', '$x.Trim()', "$x.Replace('a','b')",
+    'if ($x) { a }', 'while ($x -lt 3) { a }', 'foreach ($i in $list) { a }', 'if (-not ($x)) { a }',
+  ]) assert.deepEqual(inner(command).map(show), [], command);
+});
+
+test('[ps-group] sh and cmd read parentheses as before', () => {
+  assert.deepEqual(shown(parse('echo "(rm x)"')), ['echo <(rm x)>']);
+  assert.deepEqual(shown(parse('echo (rm x)', 'cmd')), ['echo (rm x)']);
+});
+
+test('[ps-group] the outer command is added with a group as one argument, after the split reading of it', () => {
+  assert.deepEqual(all('Remove-Item (Join-Path $x y) -Recurse').map((c) => [c.argv.join('|'), Boolean(c.grouped)]), [
+    ['Remove-Item|(Join-Path|$x|y)|-Recurse', false], ['Remove-Item|(Join-Path $x y)|-Recurse', true], ['Join-Path|$x|y', true],
+  ]);
+  assert.equal(added('Write-Host(x y)')[0].argv.join('|'), 'Write-Host|(x y)', '`(` ends a command name');
+  assert.equal(added('Remove-Item (Join-Path $x y) -Recurse')[0].literal[1], false);
+  for (const command of ['Get-ChildItem x', 'Write-Host ($x)', "git commit -m 'a (b c)'", '$x.Trim()', "$x.Replace('a','b')", '[int]$x', 'if ($x) { a }']) {
+    assert.deepEqual(added(command), [], command);
+  }
+  assert.equal(all('Write-Output ((if ($a) { git push }))').filter((c) => c.argv.join(' ') === 'git push').length, 1, 'not listed twice');
+  assert.deepEqual(all("Get-Date > ('a')").map((c) => [c.redirects[0].target, Boolean(c.grouped)]), [['(a)', false], ["('a')", true]]);
+});
+
+test('[ps-group] a program gets the items of a literal group as separate arguments', () => {
+  assert.deepEqual(words(all("npx @('skills','add','x')")), ['npx|@(skills,add,x)', 'npx|skills|add|x']);
+  assert.equal(addedCommand("& claude @('plugin', 'install', 'x@y')", 'claude').argv.join('|'), 'claude|plugin|install|x@y');
+  assert.equal(addedCommand('node x.mjs ("a b") 7 (\'it\'\'s\')', 'node').argv.join('|'), "node|x.mjs|a b|7|it's");
+  assert.equal(addedCommand("git $('push') origin", 'git').argv.join('|'), 'git|push|origin');
+  assert.ok(addedCommand("& ('claude') plugin list", 'claude'));
+  assert.deepEqual(addedCommand("git ('push') origin", 'git').literal, [true, true, true]);
+});
+
+test('[ps-group] a cmdlet or alias gets the items of a literal group as one comma list', () => {
+  const cmd = added("Remove-Item ('a', 'bb', 'c') -Force")[0];
+  assert.deepEqual([cmd.argv.join('|'), cmd.cuts[1], cmd.literal[1]], ['Remove-Item|a,bb,c|-Force', [1, 4], true]);
+  assert.equal(added("Get-Content ('a.txt')")[0].argv.join('|'), 'Get-Content|a.txt');
+  assert.equal(added("rm @('a','b')")[0].argv.join('|'), 'rm|a,b');
+  assert.deepEqual(added("Copy-Item -Destination:('d,e') s")[0].argv, ['Copy-Item', '-Destination:d,e', 's']);
+  assert.deepEqual(added("Remove-Item -Path:('a','bb') z")[0].cuts[1], [7], 'the cut counts the parameter name');
+});
+
+test('[ps-group] each literal form and separator gives its items, and a string with a variable gives none', () => {
+  for (const [command, argv] of [
+    ['node x (1, 2)', 'node|x|1|2'],
+    ["node x ('a'\n'b')", 'node|x|a|b'],
+    ["node x ('a';'b')", 'node|x|a|b'],
+    ['node x ("a""b")', 'node|x|a"b'],
+    ['node x ("$y")', 'node|x|("$y")'],
+    ["foo-bar ('a','b')", 'foo-bar|a|b'],
+    ["1 | foreach ('a')", 'foreach|a'],
+    ["node ab('c')", "node|ab('c')"],
+    ['node ab(git push)', 'node|ab(git push)'],
+    ["npx @(\n  'skills', # tool\n  'add',\n  'x'\n)", 'npx|skills|add|x'],
+    ["npx @(# first\n'skills','add','x' # last\n)", 'npx|skills|add|x'],
+    ["npx @('skills', <# c #> 'add', 'x')", 'npx|skills|add|x'],
+    ["npx @('skills', \x60\n'add', 'x')", 'npx|skills|add|x'],
+    ["npx @('skills',\n\n'add'\n\n,'x')", 'npx|skills|add|x'],
+    ["npx @('skills','add','x',1.5, -1, +2, .5)", 'npx|skills|add|x|1.5|-1|+2|.5'],
+    ["npx @('skills','add','x', 0x10, 0xFFul, 1kb, 2.5e3)", 'npx|skills|add|x|0x10|0xFFul|1kb|2.5e3'],
+    ["npx @('skills','add','a#b','<# c #>')", 'npx|skills|add|a#b|<# c #>'],
+    ["& claude @(\n 'plugin'\n 'install' # pinned\n 'x@m'\n)", 'claude|plugin|install|x@m'],
+  ]) assert.ok(all(command).some((c) => !c.unreadable && c.argv.join('|') === argv), command);
+  assert.notEqual(addedCommand("('claude') plugin", 'claude')?.name, 'claude', 'without `&` a string is a value');
+});
+
+test('[ps-group] a list that cannot be read is unreadable, not silently plain', () => {
+  for (const command of ["npx @(('skills', 'add'), 'x')", '& claude @("plugin","install","x\x60@m")', "npx -p:('a')", "npx @(,'skills','add')"]) {
+    const cmd = added(command).find((c) => c.depth === 0);
+    assert.equal(cmd?.unreadable, true, command);
+    assert.equal(parse(command, 'powershell').unknown, null, command);
+  }
+});
+
+test('[ps-group] what the groups add never sets or changes the unknown reason', () => {
+  for (const command of [
+    '& (Get-Command claude) plugin install x@y', 'Write-Output (Start-Process notepad -PassThru).Id', 'if (wsl -l -q) { a }', 'Write-Host (Invoke-Command -ScriptBlock { hostname })',
+    '((((((Remove-Item x))))))', 'Write-Output ((((((0xFF -band $m))))))', 'Write-Output ($p.Kill())', 'git ($sub)', 'Write-Output (Remove-Item x',
+  ]) assert.equal(parse(command, 'powershell').unknown, null, command);
+  assert.equal(typeof parse('Write-Output @(\n  $x\n)', 'powershell').unknown, 'string', 'the reason the split reading gives stays');
+});
+
+test('[ps-group] a command that moves the folder is never added', () => {
+  for (const command of [
+    'Set-Location (Join-Path $a b); ls', '(cd x)', '(cd x) | Out-Null; ls', 'if (Push-Location x -PassThru) { Pop-Location }; ls', '(Set-Location -Path x -PassThru) | Out-Null',
+    "$v = (powershell -NoProfile -Command 'cd x; ls')", 'Write-Output (cmd /c "cd x")',
+    ...MOVES.map((name) => `Write-Output (${name} x)`), ...MOVES.map((name) => `Write-Output @(1; ${name} x)`),
+  ]) assert.deepEqual(added(command).filter((c) => MOVES.includes(c.name)), [], command);
+  assert.deepEqual(all('Write-Output $(cd x)').filter((c) => c.name === 'cd').map((c) => [c.depth, Boolean(c.grouped)]), [[1, false]], 'a $( ) keeps its cd');
+});
+
+// [command, the commands the groups hold]
+const insideGroups = [
+  ['Write-Output ($a = Get-Item x)', ['Get-Item x']],
+  ['Write-Output ($a.b += Get-Item x)', ['Get-Item x']],
+  ["Write-Output (@{n = Get-Item y; m = 'z'; 'o p' = 1})", ['Get-Item y']],
+  ['Write-Output @(return Remove-Item x)', ['Remove-Item x']],
+  ['Write-Output @(if ($a) { b } else { c })', ['b', 'c']],
+  ['Write-Output (1..3 | foreach { Remove-Item $_ })', ['foreach', 'Remove-Item $_']],
+  ['Write-Output $((Remove-Item x).Length)', ['Remove-Item x']],
+  ['Write-Output $(Get-Item (Join-Path a b))', ['Get-Item (Join-Path a b)', 'Join-Path a b']],
+  ['$s.Add((Remove-Item x))', ['Remove-Item x']],
+  ['Write-Output ( <# (a) #> Get-Item x )', ['Get-Item x']],
+  ["Write-Output (& '7z' a)", ['7z a']],
+  ['Write-Output (7z a)', ['7z a']],
+  ['Write-Output ($p.Terminate())', ['$p.Terminate()']],
+  ['Write-Output (return $p.Kill())', ['return $p.Kill()']],
+  ['Write-Output (Get-Process x | % { $_.Kill() })', ['$_.Kill()']],
+  ['Write-Output ([int]$n = git push)', ['git push']],
+  ['Write-Output ($h[(git push)] = 1)', ['git push']],
+  ['Write-Output (1 |\n foreach { git push })', ['foreach', 'git push']],
+  ['Write-Output (1 | foreach { k = git push })', ['foreach', 'k = git push']],
+  ['Write-Output (@{ a = 1 }; k = git push)', ['k = git push']],
+];
+
+test('[ps-group] only what PowerShell runs as a command counts inside a group', () => {
+  for (const [command, held] of insideGroups) for (const argv of held) assert.ok(has(command, argv), `${command}: ${argv}`);
+  for (const command of ["Write-Output (@'\nit's (Remove-Item x)\n'@)", '[Parameter(Mandatory = $true, Position = 0)]']) assert.deepEqual(inner(command).map(show), [], command);
+  assert.equal(addedCommand('Write-Output (git ${a} x)', 'git').literal[1], false, 'a braced variable is not literal text');
+});
+
+test('[ps-group] the end of a group is found past strings, comments, here-strings and ${name}', () => {
+  for (const [command, held] of [
+    ['Write-Output ("a)"; git push)', ['git push']],
+    ["Write-Output ('a)'; git push)", ['git push']],
+    ['Write-Output ("a\x60"b)"; git push)', ['git push']],
+    ['Write-Output (1 # )\n git push)', ['git push']],
+    ['Write-Output (${a)b}; git push)', ['git push']],
+    ['Write-Output (@"\n) "\n"@ ; git push)', ['git push']],
+    ['Write-Output (@"\n$(git push)\n"@)', ['git push']],
+    ['Write-Output "a $("b\x60")"; git push)"', ['b")', 'git push']],
+    ['Write-Output (git status --% )\n)', ['git status --% )']],
+  ]) for (const argv of held) assert.ok(has(command, argv), `${command}: ${argv}`);
+  assert.deepEqual(added('Write-Output (Remove-Item x'), []);
+});
+
+test('[ps-group] the command a foreach loops over is a command', () => {
+  for (const [command, argv] of [
+    ['foreach ($f in git push) { $f }', 'git push'],
+    ['foreach ($line in git push origin main 2>&1) { a }', 'git push origin main'],
+    ['foreach($p in Stop-Process -Name node -PassThru) { a }', 'Stop-Process -Name node -PassThru'],
+    ['foreach ($f in claude plugin install x@m) { a }', 'claude plugin install x@m'],
+    ['foreach (${f} in\n Get-ChildItem x) { a }', 'Get-ChildItem x'],
+    ['foreach ($f in git push | Select-String e) { a }', 'git push'],
+  ]) assert.ok(has(command, argv), command);
+  assert.deepEqual(inner('foreach ($f in $list) { a }'), []);
+});
+
+test('[ps-group] a literal list that is data, not an argument of a command, keeps its raw text', () => {
+  for (const command of [
+    "$required = @('git', 'push')", "$cmds = @('git push', 'git status')", "$x += @('kill')", "[string[]]$x = @('git','push')", "$_.Name -notin @('git', 'push')",
+    "Get-Process | Where-Object { $_.Name -in @('kill', 'push') }", "return @('git', 'push')", "'git' -in @('push')", "if ($a) { 1 } elseif (@('push')) { 2 }",
+    "$x = git @('push')", "& $x @('push')",
+  ]) assert.deepEqual(added(command).filter((c) => c.argv.some((w) => w === 'push' || w === 'kill')), [], command);
+  assert.ok(addedCommand("& 'git' @('push')", 'git').argv.includes('push'), 'after `&` a literal name is a command');
+});
+
+test('[ps-group] quoted text that names a Kill call and a class member add no command', () => {
+  for (const command of [
+    "if ($code -like '*.Kill()*') { a }", "if ($src.Contains('child.Kill()')) { a }", "Write-Host ('$p.Kill()')", "while ($s -notlike '*.Terminate()*') { a }",
+    'if ((Get-Content a.js -Raw) -match "proc.kill(") { a }',
+  ]) assert.deepEqual(inner(command).filter((c) => c.argv.some((w) => /\.(?:kill|terminate)\(/i.test(w))), [], command);
+  for (const command of [
+    "class P {\n  Kill() { $this.Name = '' }\n}", 'class P\n{\n  Kill([int]$code) { a }\n}', 'class P {\n  static Kill() { a }\n  [void] Clear() { b }\n}',
+    'class P : Base {\n  [hashtable]$h = @{ kill = 1; clear = 2 }\n  Kill() { a }\n}',
+    '$v = class P {\n  Kill() { a }\n}', '$d = @{ k = class P {\n  Kill() { a }\n} }', '[Serializable()] class P { Kill() { a } }',
+  ]) assert.deepEqual(added(command).filter((c) => /^(?:kill|clear|static)$/.test(c.name) && c.argv.length < 3), [], command);
+  assert.ok(has('class P {\n  Go() { Write-Output (git push) }\n}', 'git push'), 'a method body is still read');
+  assert.ok(has("$x = 'class'; if ($a) { Write-Output (git push) }", 'git push'), 'the word alone opens no class body');
+});
+
+test('[ps-group] an assignment or a value that only quotes a Kill call is not added', () => {
+  const calls = (command) => added(command).filter((c) => /^[$([]/.test(c.argv[0]) && c.argv.some((w) => /\.(?:kill|terminate)\(/i.test(w)));
+  for (const command of [
+    "$p = @(\n  '.Kill('\n  '.Terminate('\n)", "$v = @(1; 'a.Kill()')", "(\n'a.Kill()'\n)", "$v = @(Get-Content a.txt | Select-String 'a.Kill()')", "$v.Add((\n'a.Kill()'\n))",
+    "[string[]]$v = (\n'a.Kill()',\n'x.Terminate()'\n)", "$v = @(1; 'a') -replace 'x.Kill()'", '$v = (1 # .Kill(\n)', "$v = @(\n@'\nit's a.Kill()\n'@\n)",
+  ]) assert.deepEqual(calls(command).map(show), [], command);
+  for (const command of ["$v = @(1; 'a' + $p.Kill())", '$v = @(1; $p.Terminate())', "(Get-Process 'a').Kill()"]) {
+    assert.ok(all(command).some((c) => /^[$([]/.test(c.argv[0]) && c.argv.some((w) => /\.(?:kill|terminate)\(/i.test(w))), command);
+  }
+  assert.equal(calls("$v = @(1; 'a' + $p.Kill())").length, 1, 'a call in code keeps the statement');
+});
+
+test('[ps-group] a hexadecimal number is a value', () => {
+  for (const command of ['Write-Output (0xFF -band $mask)', '[byte[]](0xEF,0xBB,0xBF)', 'if (0x1F -eq $x) { 1 }', '$b = @(0x80, 0x51)', 'Write-Output (0xFFul -band $m)', 'Write-Output (0x10kb -band 1)']) {
+    assert.deepEqual(inner(command).map(show), [], command);
+  }
+});
+
+test('[ps-group] a PowerShell script started from bash is read the same way, its additions at the end of the line', () => {
+  const r = parse("powershell -Command 'Write-Output (Remove-Item x)'; ls");
+  assert.deepEqual(r.commands.map((c) => [c.name, Boolean(c.grouped)]).slice(-3), [['ls', false], ['write-output', true], ['remove-item', true]]);
+  assert.equal(r.commands.at(-1).depth, 2);
+});
+
+test('[ps-group] a cmd or sh text inside a PowerShell line is read as before, and a keyword keeps its condition as written', () => {
+  assert.deepEqual(words(all('cmd /c "(git push)"')), ['cmd|/c|(git push)', '(git|push)']);
+  assert.deepEqual(words(all("bash -c '(rm x)'")), ['bash|-c|(rm x)', 'rm|x']);
+  assert.deepEqual(words(added('cmd /c (git push)')), ['cmd|/c|(git push)', 'git|push']);
+  for (const command of ["if ('a') { b }", "while ('a', 'b') { c }", "return ('a')"]) assert.ok(all(command).every((c) => !c.argv.includes('a')), command);
+});
+
+test('[ps-group] long texts are read in linear time', () => {
+  const n = 200_000;
+  const fill = (unit) => unit.repeat(Math.ceil(n / unit.length));
+  for (const [label, text] of Object.entries({
+    spaces: `npx (1${fill(' ')}$x)`, sum: `Write-Output (1${fill(' ')}+ $x)`, tabs: `Write-Output (1${fill('\t')}$x)`, list: `npx @('a'${fill(' ')}x)`, lines: `npx @('a'${fill('\n')}x)`,
+    equals: `Write-Output (a ${fill('=')})`, pairs: `Write-Output (${fill('a=')})`, spaced: `Write-Output (a ${fill('= ')})`,
+    nested: fill('('), closed: `${'('.repeat(n / 2)}${')'.repeat(n / 2)}`, adjacent: `x ${fill('()')}`, digits: `1${fill('1').slice(n / 2)}${fill('(x)').slice(n / 2)}`,
+    quotes: `x (${fill("'' ")})`, doubled: `x ("${fill('""')}$")`, escaped: `x ("${fill('\x60"')}$")`, open: `x (${fill('"\x60')})`,
+    here: `x (@"\n${fill('" ) ')}\n"@)`, comments: `x (${fill('<# ')})`, hashes: `x (${fill('#\n')})`, blocks: `x (${fill('<##>')})`,
+    items: `npx @(${fill("'a',")}'a')`, trailing: `npx @(${fill("'a',")})`, literal: `npx @('${fill('a')}')`,
+  })) {
+    const t = performance.now();
+    parse(text, 'powershell');
+    const ms = performance.now() - t;
+    assert.ok(ms < 2000, `${label}: ${Math.round(ms)} ms`);
+  }
+});
+
+test('[ps-group] an assignment or a value statement is not added; the commands of its groups are', () => {
+  const statements = (command) => added(command).filter((c) => /^[$([@]/.test(c.argv[0]));
+  for (const command of [
+    "$notes = @(\n  'Keep git history linear.'\n  'Never push from a worker.'\n)\n$notes -join \"\x60n\"", '$r = (& git stash push -m wip)\n$r',
+    '$n = ( git log --oneline | Select-String push ).Count', "@(\n  'Keep git history linear.'\n  'Never push.'\n) | Set-Content notes.md",
+    "[string[]]$steps = @(\n  'run git fetch'\n  'review, then push by hand'\n)", "$lines.AddRange(@(\n  'update git docs'\n  'review push rules'\n))",
+    "$env:NOTE = (\n  'update git docs ' +\n  'then push by hand')", '$null = @(cd src; git status)',
+  ]) assert.deepEqual(statements(command).map(show), [], command);
+  for (const command of ['(& $tool git push)', '(& $tool git push) | Out-Null', '$r = (& $tool git push)', 'if (& $tool git push) { 1 }', 'Write-Output (& $tool git push)']) {
+    assert.ok(addedCommand(command, '$tool'), command);
+  }
+  assert.ok(has('$r = (git fetch; git push)', 'git push'), 'the commands inside the group are added');
+});
+
+test('[ps-group] a class body opens only for a declaration', () => {
+  const push = "if ($x) { & git @('push', 'origin') }";
+  for (const command of [
+    "'class'; " + push, "$h = @{\n  class = 'btn'\n}\n" + push, "$h = @{ id = 'a'; class = 'btn' }; " + push, "$h = @{\n  class ='btn'\n}\n" + push,
+    "switch ($t) { class { & git @('push', 'origin') } }", 'class P; ' + push, 'class P | Out-Null\n' + push, 'class P\nGet-Date\n' + push, 'x { class P } ' + push,
+    "Write-Output x = 'class' P\n" + push,
+  ]) assert.ok(has(command, 'git push origin'), command);
+  for (const command of ['class P\n\n{\n  Kill() { a }\n}', 'class P # why\n{\n  Kill() { a }\n}', '$v = class P\n<# why #>\n{\n  Kill() { a }\n}']) {
+    assert.deepEqual(added(command).filter((c) => c.name === 'kill'), [], command);
+  }
+});
+
+test('[ps-group] the foreach header is read with any braced name, comments and line breaks', () => {
+  for (const command of [
+    'foreach (\x24{file name} in git push) { }', 'foreach ($f <# c #> in git push) { $f }', 'foreach ( # loop\n  $f in git push) { $f }',
+    'foreach (\n  <# a #>\n  <# b #> $f\n  # c\n  in git push) { $f }', 'foreach ($f \x60\n  in git push) { $f }', 'foreach (\x60\n$f\x60\nin git push) { $f }',
+  ]) assert.ok(has(command, 'git push'), command);
+  assert.ok(!has('Write-Output ($bin x)', 'x'), 'a name that ends in in is no header');
+});
+
+test('[ps-group] an escaped dollar makes a literal list unreadable, not a variable', () => {
+  for (const command of ["& claude @('plugin','install',\"x\x60$m\")", 'npx @("skills","add","\x60$x")']) {
+    assert.equal(added(command).find((c) => c.depth === 0)?.unreadable, true, command);
+  }
+  assert.notEqual(added('npx @("skills","add","\x60$x$y")').find((c) => c.depth === 0)?.unreadable, true, 'an unescaped $ is still a variable');
+});
+
+test('[ps-group] a block comment is skipped at every level by the group reading', () => {
+  const methods = (command) => added(command).filter((c) => c.name === 'kill');
+  for (const head of ['<# documentation #>\nclass P {', '<# documentation #> class P {', '<#\n.SYNOPSIS\nx\n#>\nclass P {', '<#\n.SYNOPSIS\nx\n#> class P {']) {
+    for (const member of ['Kill() { }', '[void] Kill() { }']) assert.deepEqual(methods(head + '\n    ' + member + '\n}'), [], head + member);
+  }
+  for (const command of ['<# c #> git push', 'git <# c #> push', '<# class notes #>\n{ Write-Output (git push) }']) assert.ok(has(command, 'git push'), command);
+  assert.ok(has("@'\nit's <#\nisn't\n'@\nWrite-Output (git push)", 'git push'), 'a comment mark inside a here-string opens no comment');
+});
+
+test('[ps-group] a class body stays a class body over a long header, inner braces and attributes', () => {
+  const methods = (command) => added(command).filter((c) => c.name === 'kill');
+  for (const head of [
+    'class R : A,\n  B\n{', 'class R :\n  A {', 'class R\n  : A {', 'class R : A\n  , B {', 'class R : D[\n  string, int\n  ] {',
+    "[Obsolete('a', $false)] class R {", "[Obsolete('a')]class R {", 'class R { H() { @{ a = 1 } }', 'class R { H() { \x24{env:TEMP} }',
+  ]) assert.deepEqual(methods(head + '\n  Kill() { a }\n}'), [], head);
+  for (const command of [
+    'class R : A\nWrite-Output x\n{ Write-Output (git push) }', '[Console]::Write($a[0]) class R\n{ Write-Output (git push) }',
+    'class R { H() { @{ a = 1 } } }\nWrite-Output (git push)', 'class R { H() { return @{ a = (git push) } } }',
+  ]) assert.ok(has(command, 'git push'), command);
+});
+
+// The literals of a test file as JavaScript reads them. A template variable stands for the literal the file declares it with,
+// and for its own name when the file builds it at run time.
+function literals(file) {
+  const source = readFileSync(new URL(file, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+  const stand = (name) => new Proxy(function () {}, { get: (_, key) => (key === Symbol.toPrimitive ? () => name : stand(name)), apply: () => stand(name) });
+  const values = Object.create(null);
+  const scope = new Proxy(values, { has: (_, name) => name in values || !(name in globalThis), get: (_, name) => (typeof name === 'symbol' ? undefined : values[name] ?? stand(name)) });
+  const token = /\/\/[^\n]*|\/\*[\s\S]*?\*\/|(?:\bconst (\w+) = (\([^()\n]*\) => )?)?('(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*"|\x60(?:[^\x60\\]|\\[\s\S])*\x60)/g;
+  const texts = [];
+  for (const [, name, head = '', literal] of source.matchAll(token)) {
+    if (literal === undefined) continue; // a comment
+    const value = new Function('scope', 'with (scope) return (' + head + literal + ');')(scope);
+    if (name) values[name] = value;
+    if (typeof value === 'string') texts.push(value);
+  }
+  return texts;
+}
+
+// Last in the file: it checks what the tests above parsed, and every literal of install-gate's tests, whose lines run in a guard process.
+test('[ps-group] the reading without groups comes first and untouched; what the groups add follows, marked', () => {
+  const gate = literals('../install-gate/install-gate.test.mjs');
+  assert.ok(gate.includes('Copy-Item (Join-Path $a b) ' + 'PROFILE/skills/r -Recurse'), 'a template is read');
+  assert.ok(parsed.has('Write-Output (' + 'sl x)'), 'a built line is recorded');
+  const texts = [...new Set([...parsed, ...gate])].filter((text) => text.length < 100_000); // the timing shapes are left out
+  assert.ok(texts.length > 500, texts.length + ' strings');
+  let groups = 0;
+  for (const text of texts) {
+    for (const shell of ['powershell', 'sh', 'cmd']) {
+      const before = parseLine(text, shell, false);
+      const r = parseLine(text, shell);
+      const head = before.commands.length;
+      assert.deepEqual(r.commands.slice(0, head), before.commands, text);
+      assert.equal(r.unknown, before.unknown, text);
+      assert.ok(r.commands.slice(head).every((c) => c.grouped && !MOVES.includes(c.name)), text);
+      assert.ok(before.commands.every((c) => !('grouped' in c)), text);
+      groups += r.commands.length - head;
+    }
+  }
+  assert.ok(groups > 50, groups + ' added commands');
 });

@@ -1101,3 +1101,18 @@ test('[worker-role] a main session gets the same decision for the alias-carrier 
     }
   }
 });
+
+test('PowerShell: a location command inside a group does not take a later commit out of the message rules', async () => {
+  const message = `git commit -m "fix: change it ${['as', 'agreed'].join(' ')}"`;
+  const commands = [
+    `(cd <R>/none); ${message}`,
+    `$v = (powershell -NoProfile -Command "cd <R>/none"); ${message}`,
+    `(Set-Location -Path <REPO> -PassThru) | Out-Null; ${message}`,
+    `$null = @(Set-Location -LiteralPath <REPO>; ${message}; git log -1)`,
+    `if (Set-Location -Path src -PassThru) { ${message} }`,
+  ];
+  for (const mode of ['shipped', 'enforce']) {
+    const results = await pool(commands, (command) => send(command, { tool: 'PowerShell', mode }));
+    assert.deepEqual(results.map((r, i) => (problem(r, 'deny', 'workflow-phrase') ? `${mode} ${commands[i]}: ${problem(r, 'deny', 'workflow-phrase')}` : '')).filter(Boolean), []);
+  }
+});

@@ -354,3 +354,16 @@ test('the store tool paths are allowed for the main thread and the auditors', as
   const results = await pool(items, (i) => send('Bash', { command: i.command }, { agent: i.role }));
   check('auditor tool path', items.map((i, k) => ({ ...i, r: results[k] })), (i) => silent(i.r));
 });
+
+test('PowerShell: a cd inside a group or a condition does not move the folder a later command is judged in', async () => {
+  const list = `Get-ChildItem ${path.basename(JHOME)}`; // relative to the parent of the store
+  const commands = [
+    `$v = (powershell -NoProfile -Command "cd ${fwd(SYS)}; ls"); ${list}`,
+    `if (powershell -NoProfile -Command "cd ${fwd(SYS)}") { ${list} }`,
+    `(Push-Location ${fwd(SYS)}; Pop-Location); ${list}`,
+    `if (Push-Location ${fwd(SYS)} -PassThru) { Pop-Location }; ${list}`,
+    `(cd ${fwd(SYS)}) | Out-Null; ${list}`,
+  ];
+  const results = await pool(commands, (command) => send('PowerShell', { command }, { agent: 'worker', cwd: fwd(root) }));
+  check('cd in a group', commands, (c) => denied(results[commands.indexOf(c)], 'judge-command'));
+});

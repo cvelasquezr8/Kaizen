@@ -1663,3 +1663,117 @@ test('[fixture-env] fixture git ignores the repository variables of the caller',
     names.forEach((k, i) => { if (saved[i] === undefined) delete process.env[k]; else process.env[k] = saved[i]; });
   }
 });
+
+test('PowerShell: a group next to a denied command does not turn the deny into an ask', async () => {
+  for (const [command, rule] of [
+    ['Write-Output (Start-Process notepad -PassThru).Id; Remove-Item <C>/data -Recurse', 'recursive-delete'],
+    ['if (wsl -l -q) { git push --force origin feature/x }', 'force-push'],
+    ['Write-Host (Invoke-Command -ScriptBlock { hostname }); git reset --hard HEAD~1', 'reset-hard'],
+  ]) assert.equal(problem(await send(command, { tool: 'PowerShell' }), 'deny', rule), '', command);
+});
+
+test('PowerShell from bash: a wrapper read twice is not taken as fed by its own pipe', async () => {
+  for (const command of [`powershell -Command "bash -c cat @('a','b') | Out-Null"`, `powershell -Command "@(Get-Date; bash -c tee; Get-Date)"`]) {
+    assert.equal(problem(await send(command, { mode: 'shipped' }), 'deny', 'stdin-wait'), '', command);
+  }
+});
+
+test('PowerShell: an allowlisted delete in a group does not cover another target', async () => {
+  const home = fs.mkdtempSync(path.join(root, 'allow-'));
+  fs.writeFileSync(path.join(home, 'guards.json'), JSON.stringify({ guards: { 'danger-guard': { mode: 'enforce' } }, allow: [{ guard: 'danger-guard', rule: 'delete-unrecoverable', match: '^[cC]:/allowx/', reason: 'a test exception' }] }));
+  const run = (command) => send(command, { tool: 'PowerShell', mode: 'allowlist', env: { KAIZEN_GUARD_HOME: home } });
+  const exempt = await run('Remove-Item <C>/allowx/a');
+  assert.deepEqual([exempt.status, exempt.stdout], [0, ''], 'the allowlist entry works');
+  for (const command of ["Remove-Item @('<C>/allowx/a','<C>/denyx/b')", "Remove-Item ('<C>/allowx/a','<C>/denyx/b')", '@(Remove-Item <C>/allowx/a); Remove-Item <C>/denyx/b']) {
+    assert.equal((await run(command)).decision?.permissionDecision, 'deny', command);
+  }
+});
+
+test('PowerShell: a list that is data, quoted text and a class method are not a process kill', async () => {
+  for (const command of [
+    "$banned = @('rm', 'kill', 'del')", "Get-Process | Where-Object { $_.Name -in @('kill', 'spps') }", "if ($code -like '*.Kill()*') { Write-Host hit }",
+    "Write-Host ('$p.Kill()')", "class P {\n  Kill() { $this.Name = '' }\n}",
+    "$patterns = @(\n  '.Kill('\n  '.Terminate('\n)", "$v = @(1; 'a.Kill()')", "(\n'a.Kill()'\n)", "$v = @(Get-Content a.txt | Select-String 'a.Kill()')",
+    "$v = class P {\n  Kill() { } }", "[Serializable()] class P { Kill() { } }",
+  ]) {
+    const r = await send(command, { tool: 'PowerShell' });
+    // the run-time name of a `$x = ...` line asks on its own in enforce mode; only a kill finding or a deny is wrong here
+    const kills = r.log.filter((l) => l.rule.endsWith('process-kill')).map((l) => l.rule);
+    assert.deepEqual([r.status, kills, r.decision?.permissionDecision === 'deny'], [0, [], false], command);
+  }
+  for (const command of ['Write-Output ($p.Kill())', 'Write-Output (1; $p.Terminate())', 'foreach ($p in Stop-Process -Name node -PassThru) { a }']) {
+    assert.equal(problem(await send(command, { tool: 'PowerShell' }), 'deny', 'process-kill'), '', command);
+  }
+});
+
+test('PowerShell: a block comment above a class does not turn its Kill method into a process kill', async () => {
+  for (const command of [
+    '<# documentation #>\nclass P {\n    Kill() { }\n}',
+    '<#\n.SYNOPSIS\nx\n#>\nclass P {\n    Kill() { }\n}',
+    '<# documentation #> class P {\n    [void] Kill() { }\n}',
+  ]) {
+    const r = await send(command, { tool: 'PowerShell' });
+    const kills = r.log.filter((l) => l.rule.endsWith('process-kill')).map((l) => l.rule);
+    assert.deepEqual([r.status, kills, r.decision?.permissionDecision === 'deny'], [0, [], false], command);
+  }
+  assert.equal(problem(await send('<# documentation #>\nStop-Process -Name node', { tool: 'PowerShell' }), 'deny', 'process-kill'), '');
+});
+
+const noKill = async (commands) => {
+  for (const command of commands) {
+    for (const mode of ['enforce', 'shipped']) {
+      const r = await send(command, { tool: 'PowerShell', mode });
+      const kills = r.log.filter((l) => l.rule.endsWith('process-kill')).map((l) => l.rule);
+      assert.deepEqual([r.status, kills, r.decision?.permissionDecision === 'deny'], [0, [], false], `${mode}: ${command}`);
+    }
+  }
+};
+
+test('PowerShell: a Kill method stays a method under a class header that goes over several lines', async () => {
+  await noKill([
+    'class Res : System.IDisposable,\n  System.ICloneable\n{\n  Kill() { }\n  Dispose() { }\n  [object] Clone() { return $this }\n}',
+    'class Res : System.IDisposable,\r\n  System.ICloneable\r\n{\r\n  Kill() { }\r\n}',
+    'class R :\n  System.Collections.ArrayList {\n  Kill() { }\n}',
+    'class R\n  : System.Collections.ArrayList {\n  Kill() { }\n}',
+    'class R\n:\nSystem.Collections.ArrayList\n{\n  Kill() { }\n}',
+    'class R : System.Collections.ArrayList\n  , System.IDisposable\n{\n  Kill() { }\n  [void] Dispose() { }\n}',
+    'class R : System.Collections.ArrayList, # why\n  System.IDisposable {\n  Kill() { }\n}',
+    'class R : System.Collections.Generic.Dictionary[string,\n  int] {\n  Kill() { }\n}',
+    'class R : System.Collections.Generic.Dictionary[\n  string, int] {\n  Kill() { }\n}',
+    'class R : System.Collections.Generic.Dictionary[string, int\n  ] {\n  Kill() { }\n}',
+  ]);
+});
+
+test('PowerShell: the braces of a hash literal or a braced variable in a class do not close its body', async () => {
+  await noKill([
+    "class P {\n  [hashtable] Info() { return @{ Name = 'x' } }\n  Kill() { Write-Host 'bye' }\n}",
+    'class P {\n  P() { $this.State = @{} }\n  Kill() { }\n}',
+    'class P {\n  [string] Home() { return \x24{env:TEMP} }\n  Kill() { }\n}',
+    'class P {\n  [string] $Home = \x24{env:TEMP}\n  Kill() { }\n}',
+    "class P {\n  [object] New() { return [pscustomobject]@{ Name = 'x' } }\n  Kill() { }\n}",
+    "class P {\n  [object] Ids() { return Get-Process | Select-Object @{ n = 'Id'; e = { $_.Id } } }\n  Kill() { }\n}",
+  ]);
+});
+
+test('PowerShell: an attribute with arguments on the class line does not turn its Kill method into a process kill', async () => {
+  await noKill([
+    "[System.Obsolete('use Task', $false)] class Job { Kill() { } }",
+    "[System.Obsolete('use Task')]class Job { Kill() { } }",
+    "[System.Obsolete('use Task', $false)] [Serializable()] class Job { Kill() { } }",
+    "[System.Obsolete('a ] b', $false)] <# c #> class Job {\n  Kill() { }\n}",
+  ]);
+});
+
+test('PowerShell: a process kill inside a class method body is still denied', async () => {
+  for (const command of [
+    'class A { Run() { Stop-Process -Name x } }', 'class A { Run() { taskkill /IM x.exe } }',
+    'class A { H() { return @{} } Run() { Stop-Process -Name x } }',
+    'class A : System.IDisposable,\n  System.ICloneable\n{\n  Run() { Stop-Process -Name x }\n}',
+    "[System.Obsolete('use Task', $false)] class A { Run() { Stop-Process -Name x } }",
+    'class A { H() { return @{} } }\nStop-Process -Name x',
+  ]) {
+    for (const mode of ['enforce', 'shipped']) {
+      assert.equal(problem(await send(command, { tool: 'PowerShell', mode }), 'deny', 'process-kill'), '', `${mode}: ${command}`);
+    }
+  }
+});

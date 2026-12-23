@@ -574,3 +574,40 @@ test('[launcher] Start-Process claude -Wait still asks', async () => {
   assert.deepEqual([r.status, r.stdout], [0, '']);
   assert.ok(r.log.some((l) => l.rule === 'skill-install-direct' && l.verdict === 'would-ask'), JSON.stringify(r.log));
 });
+
+test('PowerShell: an install inside a ( ) group or written as a literal list is judged like the plain line', async () => {
+  const ps = (c) => send(c, { tool: 'PowerShell' });
+  for (const c of [
+    '(claude plugin install x@m)',
+    'Write-Output (claude plugin install x@m)',
+    'node x.mjs --item (claude plugin install x@m)',
+    "& claude @('plugin','install','x@m')",
+  ]) denied(await ps(c), 'install-unscanned');
+  denied(await ps("npx @('skills','add','x')"), 'skill-install-direct');
+});
+
+test('PowerShell: a group before the destination of a copy does not hide the skills folder', async () => {
+  denied(await send(`Copy-Item (Join-Path $a b) ${PROFILE}/skills/r -Recurse`, { tool: 'PowerShell' }), 'skill-install-direct');
+});
+
+test('PowerShell: a comment or a number inside a literal argument list does not hide an install', async () => {
+  const ps = (c) => send(c, { tool: 'PowerShell' });
+  denied(await ps("& claude @(\n  'plugin'\n  'install' # pinned\n  'x@m'\n)"), 'install-unscanned');
+  denied(await ps("npx @('skills', <# c #> 'add', 'x', 1.5)"), 'skill-install-direct');
+});
+
+test('PowerShell: an install a foreach loops over is judged', async () => {
+  denied(await send('foreach ($f in claude plugin install x@m) { $f }', { tool: 'PowerShell' }), 'install-unscanned');
+});
+
+test('PowerShell: a cd inside a group does not move the folder a later clone is judged in', async () => {
+  denied(await send(`Write-Output (cd ${PROJ}) $(git clone https://example.invalid/a/b skills/b)`, { tool: 'PowerShell', cwd: PROFILE }), 'skill-install-direct');
+});
+
+test('PowerShell: the word class that declares nothing does not hide an install in the next block', async () => {
+  const ps = (c) => send(c, { tool: 'PowerShell' });
+  for (const c of [
+    "'class'; if ($true) { & claude @('plugin','install','x@m') }",
+    "$h = @{\n  class = 'btn'\n}\nif ($x) { & claude @('plugin', 'install', 'x@m') }",
+  ]) denied(await ps(c), 'install-unscanned');
+});

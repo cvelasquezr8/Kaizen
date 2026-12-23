@@ -3,12 +3,12 @@
 // (bash -c, eval, $( ), backticks, heredoc bodies, powershell -Command / -EncodedCommand, cmd /c, find -exec,
 // wsl [-d <distro>] --exec <program> <args...>).
 //
-//   parse(command, shell = 'sh')  // shell: 'sh' | 'powershell' | 'cmd'
+//   parse(command, shell = 'sh', groups = true)  // shell: 'sh' | 'powershell' | 'cmd'
 //   -> { hatch, commands, unknown }
 //   hatch    = { rule, reason } read from line 1 only, or null (see guard-core parseHatch)
-//   commands = [{ argv, name, env, redirects: [{ op, target }], heredocs: [body], depth, shell, via, sub, literal, cuts, op, keywords, wsl, unreadable }]
+//   commands = [{ argv, name, env, redirects: [{ op, target }], heredocs: [body], depth, shell, via, sub, literal, cuts, op, keywords, wsl, unreadable, grouped }]
 //              name = lowercase program name without folder or .exe/.cmd/.bat/.com; depth = how many wrappers deep;
-//              via = what unwrapped it ('' at top level, 'subst' for $( ) and backticks, else the wrapper's name);
+//              via = what unwrapped it ('' at top level, 'subst' for $( ), backticks and PowerShell groups, else the wrapper's name);
 //              sub = true inside a ( ) group, a pipeline (bash) or any wrapper or substitution (a `cd` there does not move the shell);
 //              literal[i] = argv[i] holds no substitution or variable the shell would expand, so `$(`, a backtick or `$x`
 //              in it is plain text (single quotes, escapes); cuts[i] = indexes in argv[i] of the unquoted commas that
@@ -25,8 +25,11 @@
 //              plain literal text, a program that starts with `-` or a WSLENV in its own env prefix.
 //   unknown  = null, or the first reason a part could not be read (unknown wrapper, command built at run time,
 //              more than MAX_DEPTH levels). A guard answers ask for it.
+// PowerShell groups: the list above reads `( )` and `@( )` as plain text. What a second reading adds, one that takes each group as a command
+// line of its own and keeps it as one argument of the outer command, comes after it, marked `grouped: true`. It never changes
+// an entry or `unknown` and never adds a command that moves the folder. `groups = false` gives the first reading alone.
 // shortcut: variables are never expanded (a word keeps its raw text, `$HOME` included), `$'..'` quoting and PowerShell
-// here-strings are read as plain words, and `bash <<EOF` is the only stdin-fed shell; upgrade when a corpus case needs it.
+// here-strings outside a group are read as plain words, and `bash <<EOF` is the only stdin-fed shell; upgrade when a corpus case needs it.
 import { parseHatch } from './guard-core.mjs';
 
 const MAX_DEPTH = 4;
@@ -37,6 +40,130 @@ const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'ash']);
 // Programs that run another command line this parser cannot read.
 const UNREADABLE = new Set(['xargs', 'sudo', 'su', 'doas', 'ssh', 'watch', 'timeout', 'nice', 'setsid', 'stdbuf', 'busybox', 'ionice', 'taskset', 'chroot', 'unbuffer', 'start', 'start-process', 'invoke-expression', 'iex', 'invoke-command', 'icm']);
 const PS_TAKES_ARG = /^-(executionpolicy|ep|windowstyle|w|inputformat|outputformat|version|configurationname|workingdirectory|wd|psconsolefile|encodedarguments)$/i;
+
+// A cmdlet is a name with an approved verb and a dash (also ForEach-, Sort-, Tee- and Where-Object), or a built-in alias.
+const PS_CMDLET = /^(?:add|approve|assert|backup|block|checkpoint|clear|close|compare|complete|compress|confirm|connect|convert|convertfrom|convertto|copy|debug|deny|deploy|disable|disconnect|dismount|edit|enable|enter|exit|expand|export|find|foreach|format|get|grant|group|hide|import|initialize|install|invoke|join|limit|lock|measure|merge|mount|move|new|open|optimize|out|ping|pop|protect|publish|push|read|receive|redo|register|remove|rename|repair|request|reset|resize|resolve|restart|restore|resume|revoke|save|search|select|send|set|show|skip|sort|split|start|step|stop|submit|suspend|switch|sync|tee|test|trace|unblock|undo|uninstall|unlock|unprotect|unpublish|unregister|update|use|wait|watch|where|write)-\w+$/;
+const PS_ALIASES = new Set(('ac cat cd chdir clc clear clhy cli clp cls clv cnsn compare copy cp cpi cpp curl cvpa dbp del diff dir dnsn ebp echo epal epcsv epsn erase etsn exsn fc fhx fl foreach ft fw gal gbp gc gci gcm gcs gdr ghy gi gin gjb gl gm gmo gp gps gpv group gsn gsnp gsv gtz gu gv gwmi '
+  + 'h history icm iex ihy ii ipal ipcsv ipmo ipsn irm ise iwmi iwr kill lp ls man md measure mi mount move mp mv nal ndr ni nmo npssc nsn nv ogv oh popd ps pushd pwd r rbp rcjb rcsn rd rdr ren ri rjb rm rmdir rmo rni rnp rp rsn rsnp rujb rv rvpa rwmi sajb sal saps sasv sbp sc select set shcm si sl sleep sls sort sp spjb spps spsv start sujb sv swmi tee trcm type wget where wjb write ? %').split(' '));
+const PS_MOVES = new Set(['cd', 'chdir', 'pushd', 'popd', 'set-location', 'sl', 'push-location', 'pop-location']); // the commands that move the folder
+const NUMBER = String.raw`(?:0x[0-9a-f]+(?:u[ysl]?|[ylsn])?|(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?[dluy]?)(?:[kmgtp]b)?`;
+// A statement of a group that starts like this is a value, not a command (read at the statement's first character).
+const PS_VALUE = new RegExp(String.raw`(?:['"$@([{!+,)\]-]|\.\d|${NUMBER}(?![\w\\/]))`, 'iy');
+const PS_STATEMENT = /^(?:if|elseif|else|foreach|for|while|switch|do|until|try|catch|finally|function|filter|param|begin|process|end|dynamicparam|break|continue|trap|class|enum|data|in|workflow|configuration)$/i;
+const PS_KILL = /(?<=\.(?:kill|terminate))\(/iy; // the `(` of a method call that ends a process
+// Text where a `(` opens no group: single-quoted strings and here-strings, comments, ${name} and what follows `--%`.
+const PS_VERBATIM = /@'[ \t]*(?=\n)[\s\S]*?(?:\n'@|$)|'(?:[^']|'')*(?:'|$)|<#[\s\S]*?(?:#>|$)|(?<![^\s;|&(){},])#[^\n]*|\$\{[^}]*\}?|(?<!\S)--%[^\n|]*/y;
+const PS_HERE_DOUBLE = /@"[ \t]*(?=\n)/y;
+// In a group these are read whole: a block comment, a here-string and ${name}.
+const PS_OPAQUE = /<#[\s\S]*?(?:#>|$)|@(['"])[ \t]*(?=\n)[\s\S]*?(?:\n\1@|$)|\$\{[^}]*\}?/y;
+// The strings, comments, backtick line breaks and numbers of a group's text; a string left open runs to the end.
+const PS_TOKEN = new RegExp(String.raw`'((?:[^']|'')*)(?:'|$)|"((?:[^"\x60]|\x60[\s\S]|"")*)(?:"|\x60?$)|<#[\s\S]*?(?:#>|$)|#[^\n]*|\x60\n|(?<![\w.])([+-]?${NUMBER})(?![\w.])`, 'gi');
+
+const KILL_CALL = /\.(?:kill|terminate)\(/i;
+// What a text only quotes or comments out: the here-strings and block comments of a group, then its strings and comments.
+const PS_QUOTED = new RegExp(`${PS_OPAQUE.source}|${PS_TOKEN.source}`, 'gi');
+// What may stand around the variable of `foreach ($x in <command line>)`. Each use is taken whole (a lookahead and its
+// backreference), so a long run of comment marks is not retried in every possible split.
+const PS_GAP = String.raw`(?:\s|\x60\n|<#[\s\S]*?#>|#[^\n]*)*`;
+const PS_FOREACH = new RegExp(String.raw`^(?=(${PS_GAP}))\1\$(?:\{[^}]*\}|[\w:]+)(?=(${PS_GAP}))\2(?<![\w:])in(?=\s)`, 'i');
+
+const programName = (w) => w.replace(/^.*[\\/]/, '').toLowerCase().replace(/\.(exe|cmd|bat|com)$/, '');
+
+// The index of the `)` of every `(` that is code in a PowerShell text, keyed by the index of the `(`, and the index past every
+// block comment that is code, keyed by the index of its `<`. One pass over the text.
+function psPairs(s) {
+  const pairs = new Map();
+  const open = [{}]; // what the scan is inside: {} code, { at } the code after the `(` at that index, { quote } a string
+  const sticky = (re, i) => { re.lastIndex = i; return re.exec(s)?.[0]; };
+  for (let i = 0; i < s.length;) {
+    const c = s[i];
+    const { quote, at } = open.at(-1);
+    let skip;
+    if (c === '`') i += 2;
+    else if (quote) {
+      if (c === '$' && s[i + 1] === '(') { open.push({ at: i + 1 }); i += 2; }
+      else if (quote === '"' && c === '"' && s[i + 1] === '"') i += 2;
+      else if (quote === '"' ? c === '"' : c === '\n' && s.startsWith('"@', i + 1)) { open.pop(); i += quote === '"' ? 1 : 3; }
+      else i++;
+    } else if ((skip = sticky(PS_VERBATIM, i))) {
+      if (skip[0] === '<') pairs.set(i, i + skip.length);
+      i += skip.length;
+    } else if ((skip = sticky(PS_HERE_DOUBLE, i))) { open.push({ quote: '@"' }); i += skip.length; }
+    else {
+      if (c === '"') open.push({ quote: '"' });
+      else if (c === '(') open.push({ at: i });
+      else if (c === ')' && at !== undefined) { pairs.set(at, i); open.pop(); }
+      i++;
+    }
+  }
+  return pairs;
+}
+
+// Is the statement a `class` declaration behind attributes with arguments? Such an attribute spans several words, and `class` may
+// be glued to it, so the text is read: `[...]` groups, then `class` and a name.
+function attributedClass(text) {
+  if (!/\(\s*[^\s)]/.test(text)) return false;
+  const bare = text.replace(PS_QUOTED, (t) => (/^[\d.+-]/.test(t) ? t : ' '));
+  let depth = 0;
+  let i = 0;
+  for (; i < bare.length; i++) {
+    if (bare[i] === '[') depth++;
+    else if (bare[i] === ']') depth--;
+    else if (!depth && !/\s/.test(bare[i])) break;
+  }
+  return bare[0] === '[' && depth === 0 && /^class\s+[^\s=]/i.test(bare.slice(i));
+}
+
+// The items of a group that holds only plain literals, as { list }; { uncertain } when it holds only literals that cannot be read as they
+// stand (more parentheses, which PowerShell may flatten, or a backtick escape); null for any other group.
+function literalGroup(inner) {
+  const list = [];
+  let escaped = false;
+  // every literal becomes a `'` and comments become white space: no other `'` or `"` is left but that of a string holding a variable
+  const shape = inner.replace(PS_TOKEN, (token, single, double, number) => {
+    // an escaped `$` names no variable
+    const value = single?.replaceAll("''", "'") ?? (double?.replace(/\x60[\s\S]/g, '').includes('$') === false ? double.replaceAll('""', '"') : number);
+    if (value === undefined) return token[0] === '"' ? '"' : ' ';
+    escaped ||= Boolean(double?.includes('`'));
+    list.push(value);
+    return "'";
+  });
+  if (!list.length || !/^[\s,;@()']*$/.test(shape)) return null;
+  return !escaped && /^\s*'(?:(?:\s*,|[ \t]*[;\n])\s*')*\s*$/.test(shape) ? { list } : { uncertain: true };
+}
+
+// What a word that ends in a group at `prefix` gives as literal items: { list | uncertain, param } (param = a `-Name:` before it) or null.
+function literalsOf(prefix, inner) {
+  if (!/^(?:-[\w?]+:)?@?$/.test(prefix)) return null;
+  const found = literalGroup(inner);
+  return found && { ...found, param: prefix.replace(/@$/, '') };
+}
+
+// Hands the literal groups of a command over as PowerShell does: a cmdlet or alias gets one argument, the items joined with `,` (cut at
+// those commas); a program gets one per item. Only a command has arguments: after `&` a literal name, else a first word that is no
+// value (`value`), statement keyword or assignment. A list anywhere else is data.
+function psArguments(cmd, value) {
+  const [first] = cmd.items;
+  if (cmd.after === '&' && first?.list?.length === 1 && !first.param) [cmd.words[0], cmd.lit[0], cmd.cuts[0]] = [first.list[0], true, []];
+  const name = programName(cmd.words[0]);
+  const statement = cmd.after !== '|' && (PS_STATEMENT.test(name) || /^(?:return|throw|exit)$/.test(name));
+  if (cmd.after === '&' ? !cmd.lit[0] : value || statement || /^[-+*/%?]*=/.test(cmd.words[1] ?? '')) return;
+  const cmdlet = PS_CMDLET.test(name) || PS_ALIASES.has(name);
+  const out = { words: [], lit: [], cuts: [], esc: [] };
+  cmd.words.forEach((word, k) => {
+    const group = k > 0 && cmd.items[k];
+    let values = [[word, cmd.lit[k], cmd.cuts[k]]];
+    if (group && cmdlet && group.list) {
+      let comma = group.param.length - 1;
+      values = [[group.param + group.list.join(','), true, group.list.slice(0, -1).map((item) => (comma += item.length + 1))]];
+    } else if (group && !cmdlet) {
+      if (group.list && !group.param) values = group.list.map((item) => [item, true, []]);
+      else cmd.unreadable = true;
+    }
+    for (const [w, lit, cuts] of values) { out.words.push(w); out.lit.push(lit); out.cuts.push(cuts); out.esc.push(cmd.esc[k]); }
+  });
+  Object.assign(cmd, out);
+}
 
 const quote = (w) => `'${w.replace(/'/g, "'\\''")}'`;
 export const isParam = (a, full, min) => a.length - 1 >= min && full.startsWith(a.slice(1).toLowerCase());
@@ -59,7 +186,7 @@ export function gitArgs(argv) {
   return { sub: argv[i], rest: argv.slice(i + 1), dirs, gitDir, workTree };
 }
 
-const blank = () => ({ words: [], lit: [], cuts: [], esc: [], sub: false, redirects: [], heredocs: [], subs: [], op: '' });
+const blank = () => ({ words: [], lit: [], cuts: [], esc: [], at: [], items: [], after: '', sub: false, redirects: [], heredocs: [], subs: [], op: '' });
 const dynamic = (w, shell) => (shell === 'sh' ? /[$`]/ : shell === 'powershell' ? /^\$/ : /%/).test(w);
 
 // Index just past the heredoc that starts at `<<` in t (its body and closing delimiter line), or i + 2 when it has no delimiter.
@@ -93,9 +220,9 @@ function closeParen(t, i) {
 }
 
 // A `$( )` or backtick substitution at j: { raw, inner, next, arith }, or null.
-function substAt(t, j, sh) {
+function substAt(t, j, sh, pairs) {
   if (t[j] === '$' && t[j + 1] === '(') {
-    const end = closeParen(t, j + 2);
+    const end = pairs?.get(j + 1) ?? closeParen(t, j + 2);
     return { raw: t.slice(j, end + 1), inner: t.slice(j + 2, end), next: end + 1, arith: t[j + 2] === '(' };
   }
   if (sh && t[j] === '`') {
@@ -106,11 +233,14 @@ function substAt(t, j, sh) {
   return null;
 }
 
-// Splits a command line into simple commands: { words, redirects, heredocs, subs } (subs = texts of $( ) and backticks).
-function split(input, shell) {
+// Splits a command line into simple commands: { words, redirects, heredocs, subs } (subs = texts of $( ) and backticks, and
+// { group: text } for what only PowerShell runs). `groups` reads PowerShell groups; `inGroup` = the text is inside a ( ) or @( ).
+function split(input, shell, groups, inGroup) {
   const s = input.replace(/\r\n?/g, '\n');
   const sh = shell === 'sh';
   const ps = shell === 'powershell';
+  const grouped = ps && groups; // a sh or cmd text inside a PowerShell line is read as ever
+  const pairs = grouped ? psPairs(s) : undefined;
   const esc = sh ? '\\' : ps ? '`' : '^';
   const cmds = [];
   const pending = []; // heredocs waiting for their body at the next newline
@@ -118,14 +248,19 @@ function split(input, shell) {
   let word = null; // null: no word in progress ('' is a real empty word)
   let quoted = false;
   let redir = null;
-  let braces = 0;
+  const blocks = []; // the PowerShell { } the scan is inside: 'code', 'hash', 'class' (a class body) or 'member' (code in one)
+  let classNext = ''; // the last word of a `class` header whose { has not come yet, or ''
+  const inClass = () => blocks.at(-1) === 'class' || blocks.at(-1) === 'member';
   let parens = 0; // ( ) groups the command is inside
   let piped = false; // the command before the `|` just read
   let dyn = false; // the word in progress holds something the shell would expand
   let cuts = []; // where the word in progress has an unquoted PowerShell comma
   let escd = false; // PowerShell only: a backtick escape consumed a character of the word in progress (quoted or not); read only by wslExec
   let i = 0;
-  const add = (t) => { word = (word ?? '') + t; };
+  let began = 0; // where the word in progress starts
+  let group = null; // the group that ends the word in progress, for its literal items
+  const add = (t) => { if (word === null) began = i; word = (word ?? '') + t; };
+  const valueAt = (pos) => { PS_VALUE.lastIndex = pos; return PS_VALUE.test(s); };
   const push = () => {
     if (word === null) return;
     if (redir) {
@@ -137,23 +272,71 @@ function split(input, shell) {
       cur.lit.push(!dyn);
       cur.cuts.push(cuts);
       cur.esc.push(escd);
+      cur.at.push(began);
+      cur.items.push(group && group.to === word.length ? literalsOf(word.slice(0, group.from), group.text) : null);
     }
+    group = null;
     word = null;
     quoted = false;
     dyn = false;
     cuts = [];
     escd = false;
   };
+  // In a group only what PowerShell runs as a command counts: a leading return, throw or exit is skipped, and the words of a value or
+  // a statement keyword are dropped. A call of .Kill( or .Terminate( stays, so a guard still sees a process being ended. A class
+  // body holds only members, so none of its own statements is a command. Nor is an assignment or a value wherever it stands: with
+  // its group as one word it reads as a line a guard cannot read. It stays after `&`, where it names the program, and when a method
+  // call in code ends a process; text that only quotes such a call would read as the call.
+  const keepCommand = () => {
+    const data = /^[$([@]/.test(cur.words[0]) && (cur.after !== '&' || cur.words.some((w) => KILL_CALL.test(w))) && !KILL_CALL.test(s.slice(cur.at[0], i).replace(PS_QUOTED, ' '));
+    let k = 0;
+    if (data || blocks.at(-1) === 'class') k = cur.words.length;
+    else if (!inGroup || cur.kill) return;
+    while (cur.after !== '&' && k < cur.words.length) {
+      if (valueAt(cur.at[k])) k = cur.words.length;
+      else if (/^(?:return|throw|exit)$/i.test(cur.words[k])) k++;
+      else {
+        if (k === 0 && cur.after !== '|' && PS_STATEMENT.test(cur.words[0])) k = cur.words.length;
+        break;
+      }
+    }
+    for (const list of [cur.words, cur.lit, cur.cuts, cur.esc, cur.at, cur.items]) list.splice(0, k);
+  };
   const end = (op = '') => {
     const pipe = op === '|';
     push();
+    if (grouped) {
+      // A class is declared by an unquoted `class` that opens its statement or follows `=` or attributes, with a name after it
+      // (a hash key is followed by `=`). Only line breaks may stand between the declaration and its `{`, and its header goes
+      // on over one where a base list does: after `,`, `:` or `[`, or before `,`, `:` or `]`.
+      if (cur.words.length || (op && op !== '\n')) {
+        const declares = (classNext && (/[,:[]$/.test(classNext) || /^[,:\]]/.test(cur.words[0] ?? '')))
+          || cur.words.some((w, k) => /^class$/i.test(w) && /^c/i.test(s[cur.at[k]])
+            && (k === 0 || /^(?:=|\[.*\])$/.test(cur.words[k - 1])) && /^[^=]/.test(cur.words[k + 1] ?? ''))
+          || (cur.words[0]?.startsWith('[') && attributedClass(s.slice(cur.at[0], i)));
+        classNext = declares && (!op || op === '\n') ? cur.words.at(-1) ?? '' : '';
+      }
+      keepCommand();
+      if (cur.items.some(Boolean)) psArguments(cur, valueAt(cur.at[0]));
+    }
     cur.op = op;
     cur.sub = parens > 0 || (sh && (piped || pipe)); // bash runs every part of a pipeline in a subshell
     piped = pipe;
-    if (cur.words.length || cur.redirects.length) cmds.push(cur);
+    const empty = !cur.words.length && !cur.redirects.length;
+    const after = empty && op === '\n' && cur.after === '|' ? '|' : op; // a pipeline goes on over a line break
+    if (!empty || cur.subs.length) cmds.push(cur);
     cur = blank();
+    cur.after = after;
   };
-  const takeSubst = (r) => { add(r.raw); dyn = true; if (!r.arith) cur.subs.push(r.inner); i = r.next; };
+  const takeSubst = (r, bare) => {
+    const from = (word ?? '').length;
+    add(r.raw);
+    dyn = true;
+    if (!r.arith) cur.subs.push(r.inner);
+    else if (grouped) cur.subs.push({ group: r.inner }); // PowerShell has no arithmetic form: `$((` holds a group
+    if (bare && grouped && !r.arith) group = { from, to: word.length, text: r.inner };
+    i = r.next;
+  };
 
   while (i < s.length) {
     const c = s[i];
@@ -180,6 +363,23 @@ function split(input, shell) {
       continue;
     }
     if (c === ' ' || c === '\t') { push(); i++; continue; }
+    if (c === '<' && pairs?.has(i)) { push(); i = pairs.get(i); continue; } // a block comment, at any level
+    if (inGroup) {
+      PS_OPAQUE.lastIndex = i;
+      const whole = PS_OPAQUE.exec(s)?.[0];
+      if (whole?.[0] === '<') { push(); i += whole.length; continue; }
+      if (whole) {
+        add(whole);
+        quoted = true;
+        dyn ||= whole[0] === '$';
+        if (whole[1] === '"') for (let j = i; j < i + whole.length; j++) {
+          if (s[j] === '`') j++;
+          else { const r = substAt(s, j, false, pairs); if (r) { cur.subs.push(r.inner); j = r.next - 1; } }
+        }
+        i += whole.length;
+        continue;
+      }
+    }
     if (c === '#' && !(shell === 'cmd') && word === null) { while (i < s.length && s[i] !== '\n') i++; continue; }
     if (c === esc) {
       const n = s[i + 1];
@@ -209,7 +409,7 @@ function split(input, shell) {
       while (i < s.length) {
         const d = s[i];
         if (d === '"' && !(ps && s[i + 1] === '"')) break;
-        const r = substAt(s, i, sh);
+        const r = substAt(s, i, sh, pairs);
         if (r && shell !== 'cmd') takeSubst(r);
         else if (d === '"') { add('"'); i += 2; } else if (d === esc && esc !== '^') {
           const n = s[i + 1];
@@ -220,8 +420,8 @@ function split(input, shell) {
       continue;
     }
     if (shell !== 'cmd' && (c === '$' || (sh && c === '`'))) {
-      const r = substAt(s, i, sh);
-      if (r) { takeSubst(r); continue; }
+      const r = substAt(s, i, sh, pairs);
+      if (r) { takeSubst(r, true); continue; }
     }
     if (sh && (c === '<' || c === '>') && s[i + 1] === '(') {
       const e = closeParen(s, i + 2);
@@ -246,8 +446,54 @@ function split(input, shell) {
       i++;
       continue;
     }
-    if (ps && c === '{' && s[i - 1] !== '$' && s[i - 1] !== '@') { end(); braces++; i++; continue; }
-    if (ps && c === '}' && braces > 0) { end(); braces--; i++; continue; }
+    if (grouped && c === '(') {
+      PS_KILL.lastIndex = i;
+      cur.kill ||= PS_KILL.test(s);
+      // `(` right after a name, in a word that is a value, is a method call or an attribute: it opens no group
+      if (pairs.has(i) && !(word !== null && /\w/.test(s[i - 1]) && /^['"$@([]/.test(s[began]))) {
+        if (word !== null && !cur.words.length && !redir && !group && !valueAt(began)) push(); // `(` ends a command name
+        const close = pairs.get(i);
+        const from = (word ?? '').length;
+        const text = s.slice(i + 1, close);
+        add(s.slice(i, close + 1));
+        dyn = true;
+        cur.subs.push({ group: text.replace(PS_FOREACH, '') }); // `foreach ($x in <command line>)`
+        group = { from, to: word.length, text };
+        i = close + 1;
+        continue;
+      }
+    }
+    // In a group, `$x =` and the key of a hash entry are not the command: what follows the `=` is read on its own
+    if (inGroup && c === '=' && s[i - 1] !== '=') {
+      const count = cur.words.length + (word === null ? 0 : 1);
+      const operator = count === 2 ? word ?? cur.words[1] : ''; // the `+` of `$x +=`; tested only when short
+      if (count === 1 || (operator.length > 0 && operator.length < 3 && /^[-+*/%?]+$/.test(operator))) {
+        const lead = s[cur.words.length ? cur.at[0] : began];
+        if (blocks.at(-1) === 'hash' || lead === '$' || lead === '[') {
+          cur = { ...blank(), subs: cur.subs, after: cur.after };
+          word = null;
+          quoted = false;
+          dyn = false;
+          cuts = [];
+          escd = false;
+          group = null;
+          i++;
+          continue;
+        }
+      }
+    }
+    // `@{` opens a hash literal in a group, whose keys are not commands, and a value in a class body
+    if (grouped && c === '{' && s[i - 1] === '@' && (inGroup || blocks.at(-1) === 'class')) {
+      word = word?.slice(0, -1) || null;
+      end();
+      blocks.push(inGroup ? 'hash' : 'class');
+      i++;
+      continue;
+    }
+    // In a class the `}` of `@{ }` or `${name}` must not close the body around it, so their `{` repeats that body on the stack
+    if (grouped && c === '{' && (s[i - 1] === '@' || s[i - 1] === '$') && inClass()) blocks.push(blocks.at(-1));
+    if (ps && c === '{' && s[i - 1] !== '$' && s[i - 1] !== '@') { end(); blocks.push(classNext ? 'class' : inClass() ? 'member' : 'code'); classNext = ''; i++; continue; }
+    if (ps && c === '}' && blocks.length) { end(); blocks.pop(); classNext = ''; i++; continue; }
     if (ps && c === ',') cuts.push((word ?? '').length);
     dyn ||= dynamic(c, shell);
     add(c);
@@ -332,7 +578,7 @@ function handle(raw, shell, depth, via, out, wsl) {
   const argv = raw.words.slice();
   const env = {};
   const keywords = [];
-  let unreadable = false;
+  let unreadable = Boolean(raw.unreadable); // a literal list that cannot be read
   for (;;) {
     const [w, opt] = argv;
     if (shell !== 'sh' || w === undefined) break;
@@ -362,16 +608,36 @@ function handle(raw, shell, depth, via, out, wsl) {
       else handle({ words: argv.slice(exec.at), lit: literal.slice(exec.at), cuts: cmd.cuts.slice(exec.at), esc: raw.esc.slice(skip + exec.at), sub: true, redirects: [], heredocs: raw.heredocs, subs: [], op: raw.op }, 'sh', depth + 1, 'wsl', out, { distro: exec.distro });
     } else for (const item of unwrap(cmd, out)) walk(item.text, item.shell, depth + 1, name, out, wsl);
   }
-  for (const sub of raw.subs) walk(sub, shell, depth + 1, 'subst', out, wsl);
+  for (const sub of raw.subs) walk(sub.group ?? sub, shell, depth + 1, 'subst', out, wsl, sub.group !== undefined);
 }
 
-function walk(text, shell, depth, via, out, wsl) {
+function walk(text, shell, depth, via, out, wsl, inGroup) {
   if (depth > MAX_DEPTH) { out.unknown ??= `commands nested more than ${MAX_DEPTH} levels deep`; return; }
-  for (const raw of split(text, shell)) handle(raw, shell, depth, via, out, wsl);
+  for (const raw of split(text, shell, out.groups, inGroup)) handle(raw, shell, depth, via, out, wsl);
 }
 
-export function parse(command, shell = 'sh') {
-  const out = { hatch: parseHatch(command), commands: [], unknown: null };
-  walk(typeof command === 'string' ? command : '', shell, 0, '', out, null);
-  return out;
+// What the group reading adds to the first one, marked. A command the first one already lists (same words, redirects and place
+// it runs) is not listed again. A folder move never is: a guard follows every `cd` it sees, so one seen twice, or only here,
+// would move the folder it judges in.
+function added(first, grouped) {
+  const key = (c) => JSON.stringify([c.argv, c.env, c.redirects, c.heredocs, c.shell, c.wsl, c.unreadable]);
+  const seen = new Map();
+  for (const c of first) seen.set(key(c), (seen.get(key(c)) ?? 0) + 1);
+  return grouped.filter((c) => {
+    const k = key(c);
+    if (!seen.get(k)) return !PS_MOVES.has(c.name);
+    seen.set(k, seen.get(k) - 1);
+    return false;
+  }).map((c) => ({ ...c, grouped: true }));
+}
+
+export function parse(command, shell = 'sh', groups = true) {
+  const read = (withGroups) => {
+    const out = { groups: withGroups, commands: [], unknown: null };
+    walk(typeof command === 'string' ? command : '', shell, 0, '', out, null);
+    return out;
+  };
+  let { commands, unknown } = read(false);
+  if (groups && (shell === 'powershell' || commands.some((c) => c.shell === 'powershell'))) commands = commands.concat(added(commands, read(true).commands));
+  return { hatch: parseHatch(command), commands, unknown };
 }

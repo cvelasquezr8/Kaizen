@@ -55,7 +55,7 @@ const DENY = [
   ['gh release create v1', 'release-create'], ['gh release create v1', 'release-create', PS], ['gh repo create x --public --push', 'repo-push'], ['gh repo sync', 'repo-push'],
   // a subcommand the parser reads as text that is not the word the shell runs fails closed
   ["git $'push' origin main", 'unreadable'], ["gh $'pr' create", 'unreadable'], ['git $"push" x', 'unreadable'], ['git $sub origin main', 'unreadable'], ['gh pr $action 1', 'unreadable'],
-  ["git ('push') origin main", 'unreadable', PS], ["gh ('pr') ('create')", 'unreadable', PS], ["gh pr ('merge') 1", 'unreadable', PS],
+  ["git ('push') origin main", 'push', PS], ["gh ('pr') ('create')", 'pr-create', PS], ["gh pr ('merge') 1", 'pr-merge', PS],
   // a command the parser cannot read fails closed when its own words name a publish command
   ['wsl.exe -d Ubuntu --exec --% git push origin main', 'unreadable', PS], ['wsl --exec git "" push origin main', 'unreadable'],
   ['wsl -d Ubuntu`0 --exec git push origin main', 'unreadable', PS],
@@ -950,4 +950,50 @@ test('[worker-role] a main session gets the same decision for the alias-carrier 
       assert.deepEqual([r.decision?.permissionDecision ?? 'none', ...r.log.filter((l) => l.verdict !== 'info').map((l) => l.rule).sort()], ['none'], `${opts.tool ?? 'Bash'}: ${cmd}`);
     }
   }
+});
+
+test('PowerShell: a list of command names kept as data is not a publish', async () => {
+  const commands = ["$required = @('git', 'push')", "$cmds = @('git push', 'git status', 'gh pr view 1')", "$x += @('git','push')", "Get-Process | Where-Object { $_.Name -notin @('git', 'push') }"];
+  for (const command of commands) {
+    const r = await send(command, { tool: 'PowerShell', mode: 'enforce' });
+    assert.deepEqual([r.status, r.stdout], [0, ''], command);
+  }
+});
+
+test('PowerShell: an assignment or a value that only names git and push is not a publish; a call through a variable still is', () => {
+  const answer = (command) => verdictOf(send(command, { ...PS, mode: 'enforce' }));
+  for (const command of [
+    "$notes = @(\n  'Keep git history linear.'\n  'Never push from a worker.'\n)\n$notes -join \"\x60n\"",
+    "$out = @(\n  git remote -v | Select-String push\n  git status --short\n)\n$out",
+    "$commits = @(\n  git log --oneline --grep push\n)\n$commits.Count",
+    '$r = (& git stash push -m wip)\n$r',
+    "$summary = (@(\n  '- git reads are allowed'\n  '- push needs the owner'\n) -join \"\x60n\")\n$summary",
+    "$info = @(\n  git branch --show-current\n  Select-String -Path hooks/*.mjs -Pattern push\n)\n$info",
+    "$todo = @(\n  'update git docs',\n  'review push rules'\n)\n$todo.Count",
+    "$log = @(\n  git log --oneline -5 -- hooks/publish-guard\n  git log --oneline -5 --author push\n)\n$log",
+    "$msg = (\"fix: read git groups\x60n\x60n\" +\n  \"The guard now reads push inside a group.\")\n$msg.Length",
+    "$sections = @(\n  '## Rules'\n  'Workers never run git commit or push .'\n  '## Notes'\n)\n$sections | Set-Content rules.md",
+    "$usage = @(\n  'gh auth status first'\n  'then gh pr view'\n  'and create nothing'\n)\n$usage",
+    "$lines.AddRange(@(\n  'update git docs'\n  'review push rules'\n))",
+    "$notes += @(\n  'update git docs'\n  'review push rules'\n)",
+    "$env:NOTE = (\n  'update git docs ' +\n  'then push by hand')",
+    "$b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((\n  'update git docs ' +\n  'then push by hand')))",
+    '$n = @( git log --oneline | Select-String push ).Count',
+    '$n = ( git log --oneline | Select-String push ).Count',
+    '$url = (cd $repo; git log --grep push )',
+  ]) assert.equal(answer(command), 'allow', command);
+  for (const command of [
+    '(& $tool git push)', '$r = (& $tool git push)', 'if (& $runner git push) { 1 }', '$r = (& $tool git push origin main)',
+    '$r = (& $env:ComSpec /c git push)', '(& $tool git push) | Out-Null',
+  ]) assert.equal(answer(command), 'deny', command);
+});
+
+test('PowerShell: a hash key or a switch label named class does not hide a publish in the next block', () => {
+  for (const command of [
+    "$h = @{\n  class = 'btn'\n}\nif ($x) { & git @('push', 'origin') }",
+    "$h = @{ id = 'a'; class = 'btn' }; if ($x) { & git @('push', 'origin') }",
+    "switch ($t) { class { & git @('push','origin') } }",
+    "foreach (\x24{file name} in git push) { }",
+    "foreach ($f <# c #> in git push) { $f }",
+  ]) assert.equal(verdictOf(send(command, { ...PS, mode: 'enforce' })), 'deny', command);
 });
