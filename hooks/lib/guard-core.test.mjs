@@ -17,6 +17,7 @@ after(() => fs.rmSync(root, { recursive: true, force: true }));
 // A small guard built on the core. The command text picks which rule fires.
 const fixture = path.join(root, 'fixture-guard.mjs');
 fs.writeFileSync(fixture, `import { runGuard } from ${JSON.stringify(core)};
+import * as guardCore from ${JSON.stringify(core)};
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const has = (c, word) => String(c.input.tool_input?.command ?? '').includes(word);
 runGuard({
@@ -43,6 +44,7 @@ runGuard({
     { name: 'allowable', check: (c) => has(c, 'ALLOWME') && { verdict: 'deny', reason: 'would be denied', subject: 'docs/readme.txt' } },
     { name: 'stated', check: (c) => (has(c, 'STATEBAD') ? { verdict: 'deny', reason: 'state check refused', state: '/private/folder' } : has(c, 'STATE') && { verdict: 'deny', reason: 'state check refused', state: 'git-error' }) },
     { name: 'noted', check: (c) => has(c, 'INFO') && { verdict: 'info', reason: 'worth a note' } },
+    { name: 'refuses', check: (c) => { if (has(c, 'REFUSE')) throw new guardCore.GuardRefusal('the call cannot be inspected', 'cannot inspect /private/folder', has(c, 'PLAIN') ? undefined : 'name the folder.'); } },
   ],
 });
 `);
@@ -133,6 +135,45 @@ test('a deny finding behind a held state lock at the default budget: guard-budge
   assert.deepEqual(logLines(home).map((l) => [l.guard, l.rule, l.verdict]), [['fixture-guard', 'guard-budget', 'deny']]);
   assert.ok(ms < 15000, `took ${ms} ms`);
   assert.equal(fs.existsSync(statePath(home)), false, 'a budget deny never touches the counters');
+});
+
+// A refusal is a decision the guard takes on purpose (it cannot inspect the call): a deny answer, never a hook failure.
+test('a refusal is a deny in log and enforce mode: exit 0, a guard-refusal row with the fixed reason, one run line, no counter', () => {
+  for (const home of [newHome(), newHomeEnforced()]) {
+    const r = run(home, call('REFUSE', { tool_use_id: 'toolu_refused' }));
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stderr, '');
+    assert.equal(decision(r).permissionDecision, 'deny');
+    assert.equal(decision(r).permissionDecisionReason, 'cannot inspect /private/folder. Recover: name the folder.');
+    assert.deepEqual(logLines(home).map(({ time, ...row }) => row), [{ session: 's1', caller: 'main', guard: 'fixture-guard', rule: 'guard-refusal', verdict: 'deny', hatch: null, allowlist: null, reason: 'the call cannot be inspected' }]);
+    assert.deepEqual(runLines(home).map((l) => [l.component, l.toolUseId, l.verdict]), [['fixture-guard', 'toolu_refused', 'deny']]);
+    assert.equal(fs.existsSync(statePath(home)), false);
+  }
+});
+
+test('a refusal comes before the allowlist and the hatch, settles no finding and is not counted however often it repeats', () => {
+  const home = newHome();
+  enforce(home, { allow: [{ guard: 'fixture-guard', rule: 'guard-refusal', match: '.*', reason: 'never consulted' }] });
+  for (let i = 0; i < 3; i++) {
+    const r = run(home, call('# kaizen-allow refuses: the owner said "go"\nBAD REFUSE', worker('a1')));
+    assert.equal(decision(r).permissionDecision, 'deny');
+    assert.doesNotMatch(decision(r).permissionDecisionReason, /stop and ask/);
+  }
+  const main = run(home, call('# kaizen-allow refuses: the owner said "go"\nREFUSE'));
+  assert.equal(decision(main).permissionDecision, 'deny');
+  assert.deepEqual(logLines(home).map((l) => [l.rule, l.verdict, l.hatch]), Array(4).fill(['guard-refusal', 'deny', null]));
+  assert.equal(fs.existsSync(statePath(home)), false);
+});
+
+test('a refusal with no recover text gets the default one; one that cannot be logged exits 1 and prints no decision', () => {
+  assert.equal(decision(run(newHome(), call('REFUSE PLAIN'))).permissionDecisionReason, 'cannot inspect /private/folder. Recover: stop and ask the orchestrator.');
+  const home = newHome();
+  fs.mkdirSync(home, { recursive: true });
+  fs.writeFileSync(path.join(home, 'logs'), 'a file where the log folder should be');
+  const r = run(home, call('REFUSE'));
+  assert.equal(r.status, 1);
+  assert.equal(r.stdout, '');
+  assert.match(r.stderr, /log/);
 });
 
 // (a rule that throws well inside the budget still exits 1: see "a rule that throws exits 1")

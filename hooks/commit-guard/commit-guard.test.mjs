@@ -90,6 +90,27 @@ const problem = (r, verdict, rule) => {
   return '';
 };
 const silent = (r) => (r.status === 0 && r.stdout === '' ? '' : `exit ${r.status}, output ${r.stdout || r.stderr}`);
+// A commit the guard cannot inspect: a deny answer and one guard-refusal row, exit 0, no counter. The row holds a fixed text
+// (no path, no git output); the agent is shown the whole message and what to do.
+const RECOVER = 'Recover: fix what the reason names and run the commit again, or ask the orchestrator.';
+const REFUSED = {
+  git: 'git answered with an error, so the commit cannot be inspected',
+  top: 'git gave no repository top folder, so the commit cannot be inspected',
+  init: 'the repository is created by a git init in this same command, so the commit cannot be inspected',
+  linuxDir: 'a commit run through wsl --exec names no absolute Linux path in -C',
+  wslEnv: 'WSLENV names a GIT_ variable, so a commit run through wsl --exec cannot be inspected',
+  wslRepo: 'a repository variable or option on a commit run through wsl --exec is not supported',
+};
+const refused = (r, shown, logged, label) => {
+  assert.equal(r.status, 0, `${label}: ${r.stderr}`);
+  assert.equal(r.stderr, '', label);
+  assert.equal(r.decision?.permissionDecision, 'deny', label);
+  assert.match(r.decision.permissionDecisionReason, shown, label);
+  assert.ok(r.decision.permissionDecisionReason.endsWith(RECOVER), `${label}: ${r.decision.permissionDecisionReason}`);
+  assert.deepEqual(r.log.map((l) => [l.guard, l.rule, l.verdict, l.reason]), [['commit-guard', 'guard-refusal', 'deny', logged]], label);
+  assert.deepEqual(fs.readFileSync(path.join(r.home, 'logs', 'runs.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l).verdict), ['deny'], label);
+  assert.ok(!fs.existsSync(path.join(r.home, 'state')) || !fs.readdirSync(path.join(r.home, 'state')).some((f) => f.startsWith('guards-')), `${label}: no counter`);
+};
 const heredoc = (msg) => `git commit -m "$(cat <<'EOF'\n${msg}\nEOF\n)"`;
 
 // [command, rule, options]. Every command is tried plain, inside bash -c and (unless `sh`) inside powershell -Command.
@@ -290,9 +311,10 @@ test('log mode (the default) never blocks: exit 0, no output, would-deny lines w
   assert.ok(!JSON.stringify(r.log).includes('update'));
 });
 
-test('any git error is an infrastructure failure: exit 1 with a reason and no output', async () => {
+test('a git that answers with an error is a refusal; a git that cannot run is an infrastructure failure: exit 1 with a reason and no output', async () => {
   const noGit = Object.fromEntries(Object.entries(process.env).filter(([k]) => k.toLowerCase() !== 'path'));
-  for (const [cmd, opts] of [['git commit -m "feat: x"', { cwd: R }], ['git commit -m "feat: x"', { env: { ...noGit, PATH: root } }], ['git commit -m "feat: x"', { cwd: `${root}/missing-folder` }], ['git commit --amend --no-edit', { cwd: mkRepo({ listed: true }).replace(/repo\d+$/, 'nope') }]]) {
+  refused(await send('git commit -m "feat: x"', { cwd: R }), /^git rev-parse failed: fatal: not a git repository/, REFUSED.top, 'no repository');
+  for (const [cmd, opts] of [['git commit -m "feat: x"', { env: { ...noGit, PATH: root } }], ['git commit -m "feat: x"', { cwd: `${root}/missing-folder` }], ['git commit --amend --no-edit', { cwd: mkRepo({ listed: true }).replace(/repo\d+$/, 'nope') }]]) {
     const r = await send(cmd, opts);
     assert.deepEqual([r.status, r.stdout], [1, ''], cmd);
     assert.match(r.stderr, /^commit-guard: /);
@@ -320,10 +342,10 @@ test('a cd target or -C folder that does not exist yet is an ask that names the 
 });
 
 // A repository the command creates itself (`git init` earlier in the same line) does not exist when the guard looks: it cannot read
-// the staged files or the branch, so it fails closed with a message that says to run git init in its own call. An error, never an ask:
+// the staged files or the branch, so it fails closed with a message that says to run git init in its own call. A refusal, never an ask:
 // an ask would only be logged in log mode and a hatch could lift it, letting an uninspected commit through.
-const CLEAN_INIT = /^commit-guard: the repository is created by a git init in this same command, so the commit cannot be inspected; run git init in its own call, then commit in a separate command/;
-test('a commit after a git init of the same command fails closed with a clean message, in every mode, and no hatch lifts it', async () => {
+const CLEAN_INIT = /^the repository is created by a git init in this same command, so the commit cannot be inspected; run git init in its own call, then commit in a separate command\./;
+test('a commit after a git init of the same command is refused with a clean message, in every mode, and no hatch lifts it', async () => {
   const shapes = ['cd <R> && git init -q && git add -A && git commit -m "feat: x"', 'git init -q <R> && git -C <R> commit -m "feat: x"', 'cd <R>; git init; git commit -m "feat: x"',
     'cd <R> && git init -q && git commit --amend --no-edit', 'cd <R> && git init -q && git commit -C HEAD', 'git init -q <R>/a && git -C <R> commit -m "feat: x"',
     `cd <R> && git init -q && git commit -m "feat: ${T.token}"`, 'cd <R> && git init -q && git commit -m "Added stuff"',
@@ -331,8 +353,7 @@ test('a commit after a git init of the same command fails closed with a clean me
   for (const mode of ['enforce', 'shipped', 'log']) {
     for (const cmd of shapes) {
       const r = await send(cmd, { mode });
-      assert.deepEqual([r.status, r.stdout], [1, ''], `${mode}: ${cmd}`);
-      assert.match(r.stderr, CLEAN_INIT, `${mode}: ${cmd}`);
+      refused(r, CLEAN_INIT, REFUSED.init, `${mode}: ${cmd}`);
     }
   }
 });
@@ -340,16 +361,14 @@ test('a commit after a git init of the same command fails closed with a clean me
 test('without a git init before the commit the old error stays: init after the commit, or inside a string, is not an init', async () => {
   for (const cmd of ['cd <R> && git commit -m "feat: x" && git init -q', 'echo "git init" && cd <R> && git commit -m "feat: x"']) {
     const r = await send(cmd);
-    assert.deepEqual([r.status, r.stdout], [1, ''], cmd);
-    assert.match(r.stderr, /^commit-guard: git rev-parse failed: fatal: not a git repository/, cmd);
+    refused(r, /^git rev-parse failed: fatal: not a git repository/, REFUSED.top, cmd);
   }
 });
 
-test('an existing folder that is not a repository, reached by cd or -C, is still an infrastructure failure', async () => {
+test('an existing folder that is not a repository, reached by cd or -C, is still blocked: a refusal', async () => {
   for (const cmd of ['cd <R> && git commit -m "feat: x"', 'git -C <R> commit -m "feat: x"']) {
     const r = await send(cmd);
-    assert.deepEqual([r.status, r.stdout], [1, ''], cmd);
-    assert.match(r.stderr, /^commit-guard: git /, cmd);
+    refused(r, /^git rev-parse failed: /, REFUSED.top, cmd);
   }
 });
 
@@ -699,13 +718,13 @@ test('[wsl] -F - reads the heredoc of the line', async () => {
   assert.equal(silent(await wslSend(`${WSL} -C ${lx(REPO)} commit -F - <<'EOF'\nfix: tidy the parser\nEOF`)), '');
 });
 
-test('[wsl] a repository that is not named by an absolute Linux -C is an infrastructure failure, and nothing is allowed or run', async () => {
+test('[wsl] a repository that is not named by an absolute Linux -C is refused, and nothing is allowed or run', async () => {
   for (const cmd of [`${WSL} commit -m "fix: x"`, `${WSL} -C relative/dir commit -m "fix: x"`, `${WSL} -C '$HOME/x' commit -m "fix: x"`, `${WSL} -C '~/x' commit -m "fix: x"`,
-    `${WSL} -C ${lx(REPO)} -C '$HOME/x' commit -m "fix: x"`, `${WSL} -C <R> commit -m "fix: x"`]) {
+    `${WSL} -C ${lx(REPO)} -C '$HOME/x' commit -m "fix: x"`, `${WSL} -C <R> commit -m "fix: x"`, `${WSL} -C "$DIR/x" commit -m "fix: x"`]) {
     const r = await wslSend(cmd);
-    assert.equal(r.status, 1, cmd);
-    assert.equal(r.stdout, '', cmd);
-    assert.match(r.stderr, /^commit-guard: .*absolute Linux path in -C/, cmd);
+    refused(r, /absolute Linux path in -C/, REFUSED.linuxDir, cmd);
+    // only a variable gets the extra advice: the guard never resolves one
+    assert.equal(r.decision.permissionDecisionReason.includes('write the path literally: a variable does not count'), cmd.includes('$'), cmd);
     assert.deepEqual(wslCalls(), [], 'no git ran');
   }
 });
@@ -729,13 +748,11 @@ test('[wsl] a -F file relative to the -C chain is read through the same raw stri
   assert.deepEqual(wslCalls().filter((c) => c.argv[0] === 'cat').map((c) => c.argv), [['cat', '--', `${lx(repo)}/sub/m.txt`]], 'an absolute -F is used as it is');
 });
 
-test('[wsl] GIT_DIR, GIT_INDEX_FILE, GIT_WORK_TREE and --git-dir/--work-tree are not supported inside wsl: infrastructure failure', async () => {
+test('[wsl] GIT_DIR, GIT_INDEX_FILE, GIT_WORK_TREE and --git-dir/--work-tree are not supported inside wsl: refused', async () => {
   for (const cmd of [`wsl -d Ubuntu --exec env GIT_DIR=/x/.git git -C ${lx(REPO)} commit -m "fix: x"`, `wsl -d Ubuntu --exec env GIT_INDEX_FILE=/x git -C ${lx(REPO)} commit -m "fix: x"`,
     `wsl -d Ubuntu --exec env GIT_WORK_TREE=/x git -C ${lx(REPO)} commit -m "fix: x"`, `${WSL} -C ${lx(REPO)} --git-dir=/x/.git commit -m "fix: x"`, `${WSL} -C ${lx(REPO)} --work-tree /x commit -m "fix: x"`]) {
     const r = await wslSend(cmd);
-    assert.equal(r.status, 1, cmd);
-    assert.equal(r.stdout, '', cmd);
-    assert.match(r.stderr, /^commit-guard: .*(?:GIT_DIR|--git-dir)/, cmd);
+    refused(r, /(?:GIT_DIR|--git-dir)/, REFUSED.wslRepo, cmd);
     assert.deepEqual(wslCalls(), [], 'no git ran');
   }
 });
@@ -743,8 +760,7 @@ test('[wsl] GIT_DIR, GIT_INDEX_FILE, GIT_WORK_TREE and --git-dir/--work-tree are
 test('[wsl] a Windows cd does not matter for a Linux -C, and a Linux folder is never tested as a Windows one (no missing-folder ask)', async () => {
   assert.equal(silent(await wslSend(`cd <R>/no-such-windows-folder && ${WSL} -C ${lx(REPO)} commit -m "fix: tidy the parser"`, { cwd: R })), '');
   const r = await wslSend(`${WSL} -C /no-such-linux-folder commit -m "fix: tidy the parser"`);
-  assert.deepEqual([r.status, r.stdout], [1, ''], 'git inside wsl fails: an infrastructure failure, not a missing-folder ask');
-  assert.match(r.stderr, /^commit-guard: git /);
+  refused(r, /^git rev-parse failed: /, REFUSED.top, 'git inside wsl fails: a refusal, not a missing-folder ask');
 });
 
 test('[wsl] a wsl that goes through a Linux shell is not unwrapped: this guard sees no commit in it', async () => {
@@ -772,13 +788,11 @@ test('[wsl] approval of a WSL commit needs the entry //wsl.localhost/<distro>/<p
   assert.equal(silent(await wslSend(`wsl --exec git -C ${lx(repo)} commit -m "fix: tidy the parser"`, { agent: 'worker', approved: [] })), '', 'a subagent is not asked for approval');
 });
 
-test('[wsl] WSLENV that carries a GIT_ variable into Linux is an infrastructure failure; other names pass', async () => {
+test('[wsl] WSLENV that carries a GIT_ variable into Linux is refused; other names pass', async () => {
   const cmd = `${WSL} -C ${lx(REPO)} commit -m "fix: tidy the parser"`;
   for (const w of ['GIT_DIR/u', 'PATH/l:GIT_INDEX_FILE/p', 'git_work_tree', 'GIT_CONFIG_COUNT/u']) {
     const r = await wslSend(cmd, { env: { WSLENV: w } });
-    assert.equal(r.status, 1, w);
-    assert.equal(r.stdout, '', w);
-    assert.match(r.stderr, /^commit-guard: .*WSLENV/, w);
+    refused(r, /^WSLENV /, REFUSED.wslEnv, w);
     assert.deepEqual(wslCalls(), [], 'no git ran');
   }
   assert.equal(silent(await wslSend(cmd, { env: { WSLENV: 'PATH/l:FOO/u' } })), '');
@@ -823,7 +837,7 @@ test('a reused revision is never read as an option: `commit -C --output=<file>` 
   const out = fwd(path.join(root, 'reuse-output.txt'));
   const r = await send(`git commit -C --output=${out} -m "fix: x"`);
   assert.equal(fs.existsSync(out), false, 'git log did not write the file');
-  assert.deepEqual([r.status, r.stdout], [1, ''], 'the bad revision is a git failure');
+  refused(r, /^git log failed: /, REFUSED.git, 'the bad revision is a git failure');
 });
 
 // ---- worker panes run only read-only git and gh commands (critical rule worker-role) ----

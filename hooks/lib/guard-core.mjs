@@ -17,6 +17,8 @@
 // Time: the budget counts from process start. ctx.deadline is its end as an absolute Date.now() value; a rule that loops
 // or starts a process checks it. A guard that runs out of time (a rule or the state lock overran, or a rule threw after
 // the deadline) is not an infrastructure failure: it answers deny, logs the rule guard-budget and exits 0.
+// Refusal: a rule that cannot inspect a call on purpose throws GuardRefusal. That is not an infrastructure failure either: it
+// answers deny in every mode, logs the rule guard-refusal and exits 0.
 // Run log: every run (allow, ask, deny, budget deny) appends one line to logs/runs.jsonl, so a guard that flags nothing still
 // shows it ran. logRun is exported for hooks that do not use runGuard. A failed write is noted on stderr and never fails the run:
 // the decision log is the fail-closed path.
@@ -53,6 +55,15 @@ class InfraFailure extends Error {}
 // Answered as a deny, not exit 1: Claude Code would block the call with no log row. Exported so a guard can signal that a
 // subprocess it started was killed by its own timeout (a process cut short before the deadline is still an overrun).
 export class BudgetExceeded extends InfraFailure {}
+// The one way for a guard to refuse a call it will not let through unread. `reason` is logged, so it is fixed text with no
+// path and no program output; `message` and `recover` are only shown to the agent.
+export class GuardRefusal extends Error {
+  constructor(reason, message, recover = 'stop and ask the orchestrator.') {
+    super(message);
+    this.reason = reason;
+    this.recover = recover;
+  }
+}
 
 // The guard home is the kaizen/ folder the guard was installed into (<target>/kaizen/hooks/lib/guard-core.mjs, with the
 // installer's manifest.json two folders up), so a project-scope install keeps its own config, log and state. A copy run
@@ -282,15 +293,22 @@ async function evaluate(rules, ctx, deadline) {
 
 const respond = (input, verdict, text) => fs.writeSync(1, JSON.stringify({ hookSpecificOutput: { hookEventName: input.hook_event_name || 'PreToolUse', permissionDecision: verdict, permissionDecisionReason: text } }));
 
-// Core-level deny for a guard that ran out of time. It does not take the state lock (the lock may be what is stuck) and
-// counts toward neither the retry cap nor the ceiling. The process exits at once: a rule's timer may still be pending.
-function budgetDeny(name, input, caller, budgetMs) {
-  const reason = `${name} could not finish in ${budgetMs} ms; retry the call, and tell the orchestrator if it repeats`;
-  writeLog({ time: new Date().toISOString(), session: String(input.session_id ?? ''), caller, guard: name, rule: 'guard-budget', verdict: 'deny', hatch: null, allowlist: null, reason });
-  respond(input, 'deny', `${reason}.`);
+// Core-level deny, outside the findings (a guard that ran out of time, or a refusal): no allowlist and no hatch. It does not
+// take the state lock (the lock may be what is stuck) and counts toward neither the retry cap nor the ceiling. The process
+// exits at once: a rule's timer may still be pending.
+function coreDeny(name, input, caller, rule, reason, text) {
+  writeLog({ time: new Date().toISOString(), session: String(input.session_id ?? ''), caller, guard: name, rule, verdict: 'deny', hatch: null, allowlist: null, reason });
+  respond(input, 'deny', text);
   logGuardRun(name, input, 'deny');
   process.exit(0);
 }
+
+function budgetDeny(name, input, caller, budgetMs) {
+  const reason = `${name} could not finish in ${budgetMs} ms; retry the call, and tell the orchestrator if it repeats`;
+  coreDeny(name, input, caller, 'guard-budget', reason, `${reason}.`);
+}
+
+const refusalDeny = (name, input, caller, e) => coreDeny(name, input, caller, 'guard-refusal', e.reason, `${e.message.replace(/\.?$/, '.')} Recover: ${e.recover}`);
 
 export async function runGuard({ name, rules, budgetMs = testBudgetMs() ?? DEFAULT_BUDGET_MS }) {
   const deadline = Math.floor(Date.now() - performance.now()) + budgetMs; // whole ms (a child process timeout must be an integer); performance.now() counts from process start, so node start-up is inside the budget
@@ -410,8 +428,11 @@ export async function runGuard({ name, rules, budgetMs = testBudgetMs() ?? DEFAU
     }
     held?.();
   } catch (e) {
-    if (e instanceof BudgetExceeded && input) {
-      try { budgetDeny(name, input, caller, budgetMs); } catch (logFailure) { e = logFailure; } // a failed decision-log write stays fail closed
+    if ((e instanceof BudgetExceeded || e instanceof GuardRefusal) && input) {
+      try { // a failed decision-log write stays fail closed
+        if (e instanceof GuardRefusal) refusalDeny(name, input, caller, e);
+        else budgetDeny(name, input, caller, budgetMs);
+      } catch (logFailure) { e = logFailure; }
     }
     try { fs.writeSync(2, `${name}: ${e.message}\n`); } catch { /* nothing left to report to */ }
     process.exit(1);

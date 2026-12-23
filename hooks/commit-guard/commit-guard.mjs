@@ -4,15 +4,15 @@
 // the approved-work list. It parses and classifies the command; it never runs it (the one process it starts is git).
 // A commit run through `wsl [-d <distro>] --exec git -C <linux dir> commit ...` is read like a native one, but every process the guard
 // starts for it (git, and `cat` for -F) runs inside WSL through `wsl --exec`, never Windows git on a Linux path; without an absolute
-// Linux -C, with GIT_DIR / GIT_INDEX_FILE / GIT_WORK_TREE / --git-dir / --work-tree, or with a GIT_ name in WSLENV, it fails closed
-// (an error: exit 1). The approved-work entry of a WSL repository is //wsl.localhost/<distro>/<Linux path> (see README.md).
+// Linux -C, with GIT_DIR / GIT_INDEX_FILE / GIT_WORK_TREE / --git-dir / --work-tree, or with a GIT_ name in WSLENV, it is refused
+// (a deny in every mode). The approved-work entry of a WSL repository is //wsl.localhost/<distro>/<Linux path> (see README.md).
 // Environment, tests only, read only when KAIZEN_GUARD_TEST=1 is also set: KAIZEN_GUARD_WSL=<path to a node script> runs
 // `node <script> <same wsl arguments>` instead of `wsl`.
 // See README.md in this folder and hooks/lib/README.md for the modes and the hatch.
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { runGuard, guardHome, BudgetExceeded } from '../lib/guard-core.mjs';
+import { runGuard, guardHome, BudgetExceeded, GuardRefusal } from '../lib/guard-core.mjs';
 import { parse } from '../lib/shell-parse.mjs';
 import { enablePathCache, normalizePath, isInside, sensitiveKind } from '../lib/path-policy.mjs';
 import { tokenClass } from '../lib/token-shapes.mjs';
@@ -53,6 +53,10 @@ const NAMES = [
   'staged-sensitive', 'protected-branch', 'unapproved-work', 'unreadable-message', 'private-terms-missing', 'missing-folder',
 ];
 
+// A commit the guard cannot inspect is refused: a deny the agent can act on, not a failed hook. `reason` is what gets
+// logged (fixed text); `message` may quote git and is only shown.
+const refusal = (reason, message) => new GuardRefusal(reason, message, 'fix what the reason names and run the commit again, or ask the orchestrator.');
+
 // Only ENOENT means "not created yet"; any other stat error is not a missing folder and stays an error.
 function missing(dir) {
   try { fs.statSync(dir); return false; } catch (e) {
@@ -75,7 +79,8 @@ function inWsl(distro, argv) {
   });
 }
 
-// git in `dir` (a Linux folder inside WSL when `wsl` = { distro } is given). Any failure is an error: a commit that cannot be inspected is not let through.
+// git in `dir` (a Linux folder inside WSL when `wsl` = { distro } is given). Any failure blocks: a commit that cannot be inspected is not let through.
+// An error git answers with is a refusal; a git that cannot run at all is an infrastructure failure.
 function git(dir, env, args, okStatus = [0], wsl = null) {
   // The guard only reads: fsmonitor would start a daemon in every repo it inspects and change the git process count.
   const r = wsl ? inWsl(wsl.distro, ['git', '--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'core.quotepath=off', '-C', dir, ...args])
@@ -84,14 +89,14 @@ function git(dir, env, args, okStatus = [0], wsl = null) {
     });
   if (r.error?.code === 'ETIMEDOUT') throw new BudgetExceeded(`git ${args[0]} timed out`); // killed by its own timeout, maybe before the deadline: an overrun
   if (r.error || r.status === null) throw new Error(`git ${args[0]} could not run: ${r.error?.message ?? 'timed out'}`);
-  if (!okStatus.includes(r.status)) throw new Error(`git ${args[0]} failed: ${r.stderr.replace(/\0/g, '').trim().slice(0, 200)}`); // wsl's own messages come out as UTF-16
+  if (!okStatus.includes(r.status)) throw refusal('git answered with an error, so the commit cannot be inspected', `git ${args[0]} failed: ${r.stderr.replace(/\0/g, '').trim().slice(0, 200)}`); // wsl's own messages come out as UTF-16
   return r;
 }
 
 // The folder of a git command that runs inside WSL: its `-C` chain as one raw string (an absolute word replaces it, a relative one is
 // appended). It is never normalized: git changes folder one `-C` at a time and Linux resolves `..` after a symlink physically, so only
 // the kernel, given the whole string, ends up where git does. The Linux shell's own folder is invisible from here, so with no absolute
-// `-C` the folder is unknown and the commit cannot be inspected: an error, which blocks the call. A word with `$`, a backtick or a
+// `-C` the folder is unknown and the commit cannot be inspected: a refusal, which blocks the call. A word with `$`, a backtick or a
 // leading `~` may name anything.
 function linuxDir(dirs) {
   let dir = null;
@@ -100,7 +105,10 @@ function linuxDir(dirs) {
     else if (d.startsWith('/')) dir = d;
     else if (dir !== null) dir = `${dir}/${d}`;
   }
-  if (dir === null) throw new Error('a git commit run through wsl --exec must name its repository with an absolute Linux path in -C; this guard cannot tell which Linux folder it starts in');
+  if (dir === null) {
+    const variable = dirs.some((d) => d.includes('$')) ? '; write the path literally: a variable does not count' : '';
+    throw refusal('a commit run through wsl --exec names no absolute Linux path in -C', `a git commit run through wsl --exec must name its repository with an absolute Linux path in -C; this guard cannot tell which Linux folder it starts in${variable}`);
+  }
   return dir;
 }
 
@@ -108,7 +116,7 @@ function linuxDir(dirs) {
 function checkWslEnv() {
   const names = (process.env.WSLENV ?? '').split(':').map((e) => e.split('/')[0]);
   const hit = names.find((n) => /^git_/i.test(n));
-  if (hit) throw new Error(`WSLENV passes ${hit} into WSL, where it would change the repository git reads; this guard cannot inspect a commit run that way`);
+  if (hit) throw refusal('WSLENV names a GIT_ variable, so a commit run through wsl --exec cannot be inspected', `WSLENV passes ${hit} into WSL, where it would change the repository git reads; this guard cannot inspect a commit run that way`);
 }
 
 // `git [-C dir] [-c k=v] [--git-dir=d] [--work-tree=d] <sub> <rest>`; the two repository options come back as GIT_* values.
@@ -246,12 +254,13 @@ function analyze(ctx) {
       // The repository variables and options are Windows paths in this guard; none of them is read for a Linux repository.
       checkWslEnv();
       for (const k of ['GIT_DIR', 'GIT_INDEX_FILE', 'GIT_WORK_TREE']) {
-        if (given[k] !== undefined) throw new Error(`${k} or --git-dir / --work-tree on a git commit run through wsl --exec is not supported by this guard; run the commit in the repository with -C only`);
+        if (given[k] !== undefined) throw refusal('a repository variable or option on a commit run through wsl --exec is not supported', `${k} or --git-dir / --work-tree on a git commit run through wsl --exec is not supported by this guard; run the commit in the repository with -C only`);
       }
     } else for (const k of ['GIT_DIR', 'GIT_INDEX_FILE', 'GIT_WORK_TREE']) if (given[k] && !/[$%`]/.test(given[k])) env[k] = normalizePath(given[k], { cwd: dir });
     // A repository the same command creates with git init does not exist yet, so every read of it fails with "not a git repository":
-    // the commit cannot be inspected. It fails closed (an error, exit 1, no hatch) with a message that says what to do.
-    const initFail = () => new Error('the repository is created by a git init in this same command, so the commit cannot be inspected; run git init in its own call, then commit in a separate command');
+    // the commit cannot be inspected. It is refused (a deny in every mode, no hatch) with a message that says what to do.
+    const initWhy = 'the repository is created by a git init in this same command, so the commit cannot be inspected';
+    const initFail = () => refusal(initWhy, `${initWhy}; run git init in its own call, then commit in a separate command`);
     const run = (args, okStatus) => {
       try { return git(dir, env, args, okStatus, wsl); } catch (e) {
         throw inited && /^git \S+ failed: fatal: not a git repository/.test(e.message) ? initFail() : e;
@@ -303,7 +312,7 @@ function analyze(ctx) {
     const state = run(['rev-parse', '--show-toplevel', '--abbrev-ref', 'HEAD'], [0, 128]);
     const [top, abbrev] = state.stdout.split('\n').map((l) => l.trim());
     if (!top && inited && /^fatal: not a git repository/m.test(state.stderr.replace(/\0/g, ''))) throw initFail();
-    if (!top) throw new Error(`git rev-parse failed: ${state.stderr.trim().slice(0, 200)}`);
+    if (!top) throw refusal('git gave no repository top folder, so the commit cannot be inspected', `git rev-parse failed: ${state.stderr.trim().slice(0, 200)}`);
     // The index, plus the working tree of tracked files with -a / --all or of the named paths. One diff per scope gives the
     // file names (the raw block of -z output, ended by an empty field) and the patch.
     const scopes = [['--cached'], ...(o.all || o.paths.length ? [[]] : [])];
