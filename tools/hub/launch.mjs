@@ -93,6 +93,13 @@ const NATIVE_ARG_FUNCTION = [
   '}',
 ];
 
+// A tool schema costs context in every pane, used or not. By default a pane gets neither these environment switches' tools nor
+// the denied ones; `fullTools` leaves them all in. The connectors of the account are only switched off on request, because some
+// panes use them. Both only ever add a switch: an inherited value is not cleared.
+const UNUSED_TOOL_SWITCHES = ["$env:CLAUDE_CODE_DISABLE_ARTIFACT = '1'", "$env:CLAUDE_CODE_DISABLE_WORKFLOWS = '1'"];
+const NO_CONNECTORS_SWITCH = "$env:ENABLE_CLAUDEAI_MCP_SERVERS = 'false'";
+const DENIED_TOOLS = 'ScheduleWakeup,ReportFindings,ShareOnboardingGuide';
+
 // A drive path (<drive>:\x or <drive>:/x) or a UNC path (\\server\share, forward slashes allowed). A rooted path without a drive, such as
 // \profiles\x, resolves against whatever drive the pane starts on.
 const FULLY_QUALIFIED = /^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)/;
@@ -116,10 +123,12 @@ const FULLY_QUALIFIED = /^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)/;
  * and the last 5 non-empty screen rows joined with ` | ` (a row filled to the edge joins the next one with nothing), cut to the last 500 characters. The text is empty when the screen cannot
  * be read. It is the only trace of why claude failed, because claude's output is not redirected: it needs the terminal.
  * `configDir` must be fully qualified (see FULLY_QUALIFIED).
+ * Unless `fullTools`, the pane switches off the Artifact and Workflow tools and denies DENIED_TOOLS; `noConnectors` also
+ * switches off the connectors of the account. A flag follows the denied list, which takes any number of values.
  * `claudeArgs` (default none) is for the layout probe only: arguments placed between the executable and the fixed flags, so
  * `node.exe` can run a stub script. A non-empty list is accepted only with an executable named `node.exe`.
  */
-export function paneScript({ task, item, briefFile, configDir, readyFile, nonce, claudeExe = 'claude', claudeArgs = [], paneTag }) {
+export function paneScript({ task, item, briefFile, configDir, readyFile, nonce, claudeExe = 'claude', claudeArgs = [], paneTag, fullTools = false, noConnectors = false }) {
   if (typeof configDir !== 'string' || configDir === '' || !FULLY_QUALIFIED.test(configDir)) {
     throw fail('config dir', `must be a drive or UNC path, got ${JSON.stringify(configDir)}`);
   }
@@ -139,6 +148,8 @@ export function paneScript({ task, item, briefFile, configDir, readyFile, nonce,
     `$env:CLAUDE_CONFIG_DIR = ${quote(configDir)}`,
     "$env:KAIZEN_ROLE = 'worker'",
     `$env:KAIZEN_PANE = ${quote(tag)}`,
+    ...(fullTools ? [] : UNUSED_TOOL_SWITCHES),
+    ...(noConnectors ? [NO_CONNECTORS_SWITCH] : []),
     `$readyFile = ${quote(readyFile)}`,
     `$paneNonce = ${quote(nonce)}`,
     // The close marker of this pane generation is the empty file `<ready>.closing.<nonce>`; only its existence is checked, never its content.
@@ -199,7 +210,7 @@ export function paneScript({ task, item, briefFile, configDir, readyFile, nonce,
     `$briefFile = ConvertTo-NativeArg ${quote(briefFile)}`,
     `$prompt = ConvertTo-NativeArg ${quote(`Start task ${task} of item ${path.win32.basename(path.win32.normalize(item))}.`)}`,
     ...(claudeArgs.length > 0 ? [`$claudeArgs = @(${claudeArgs.map((a) => `(ConvertTo-NativeArg ${quote(a)})`).join(', ')})`] : []),
-    `& $claudeExe ${claudeArgs.length > 0 ? '@claudeArgs ' : ''}--model sonnet --effort high --dangerously-skip-permissions --remote-control --append-system-prompt-file $briefFile --name $paneName $prompt`,
+    `& $claudeExe ${claudeArgs.length > 0 ? '@claudeArgs ' : ''}--model sonnet --effort high --dangerously-skip-permissions ${fullTools ? '' : `--disallowedTools ${quote(DENIED_TOOLS)} `}--remote-control --append-system-prompt-file $briefFile --name $paneName $prompt`,
     "if ($LASTEXITCODE -ne 0 -and -not (Test-Closing)) { Write-ExitFile; Read-Host 'claude exited with an error; press Enter to close this pane' }",
     'exit 0',
     '',

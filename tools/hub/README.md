@@ -8,7 +8,7 @@ accounts check they call, and `hub-identity.mjs` tells it which account the hub 
 ## Commands
 
 ```
-node tools/hub/open-worker.mjs open --task <id> --cwd <dir> --item <dir> --brief <file> [--config-dir <dir>] [--window <name>] [--run <id>] [--dry-run]
+node tools/hub/open-worker.mjs open --task <id> --cwd <dir> --item <dir> --brief <file> [--config-dir <dir>] [--window <name>] [--run <id>] [--full-tools] [--no-connectors] [--dry-run]
 node tools/hub/open-worker.mjs close --task <id> --item <dir> [--run <id>]
 node tools/hub/open-worker.mjs list [--item <dir>]
 node tools/hub/open-worker.mjs repair --task <id>
@@ -17,13 +17,17 @@ node tools/hub/open-worker.mjs verify-probe --item <dir> --run latest|<id> --ban
 ```
 
 - `open` runs the checks in order (accounts, records that need a close, task already live, cap of 4, working folder in use, memory
-  `--need 7`), then opens one pane: `claude --model sonnet --effort high --dangerously-skip-permissions --remote-control --append-system-prompt-file <brief> --name "worker <task>" "Start task <task> of item <item folder name>."` (`--remote-control` lets the owner follow the pane from claude.ai/code or a phone; it takes an optional name, so a flag must follow it, or it would swallow the prompt),
+  `--need 7`), then opens one pane: `claude --model sonnet --effort high --dangerously-skip-permissions --disallowedTools ScheduleWakeup,ReportFindings,ShareOnboardingGuide --remote-control --append-system-prompt-file <brief> --name "worker <task>" "Start task <task> of item <item folder name>."` (`--remote-control` lets the owner follow the pane from claude.ai/code or a phone; it takes an optional name, so a flag must follow it, or it would swallow the prompt),
   titled `worker <task>` (the title is pinned with `--suppressApplicationTitle`), in the window `workers`. `--window` accepts only
   `workers` or a name starting with `workers-probe` (wt.exe gives names like `last` or `0` another meaning); anything else is `ERROR usage`. The new pane goes by the placement table (1 fills the window, 2 side by side, 3 two stacked plus one, 4 a 2x2 grid;
   live panes never move after a close). `--config-dir` defaults to `<home>/.claude-worker`. `--cwd`, `--item`, `--brief` and
   `--config-dir` must be drive or UNC paths without a double quote; the brief file must exist (claude reads it as appended system
   prompt, its text never enters the command line). The pane shows only the short first prompt, which names the item so the
   item-context hook loads it.
+- By default a pane also gets `CLAUDE_CODE_DISABLE_ARTIFACT=1`, `CLAUDE_CODE_DISABLE_WORKFLOWS=1` and the `--disallowedTools` list
+  above: tools a worker does not use, whose schemas cost context. `--full-tools` leaves all of them in; `--no-connectors` adds
+  `ENABLE_CLAUDEAI_MCP_SERVERS=false` (no connectors of the account). A switch the pane inherits is never cleared.
+  The record and the `OPENED` line say which: `tools=reduced|full`, `connectors=on|off`.
 - Before the pane starts, `open` pre-accepts claude's first-run dialogs ("Trust this repository?" and "Allow external CLAUDE.md
   file imports?"); no command-line flag skips them. It sets `hasTrustDialogAccepted`, `hasClaudeMdExternalIncludesApproved` and
   `hasClaudeMdExternalIncludesWarningShown` to true in `<config dir>/.claude.json` under `projects[<key>]` for the working folder, the
@@ -145,7 +149,7 @@ Events and run manifests stay in the item folder.
 
 | Exit | Meaning | Lines |
 | --- | --- | --- |
-| 0 | done | `OPENED <task> col=<c> row=<r> shell=<pid> claude=<pid>`, `CLOSED <task>`, `NOT LIVE <task>`, `REPAIRED <task>: <file>`, `ACCOUNTS OK worker=loggedIn main=loggedIn distinct=yes` (`ACCOUNTS OK (stub)` when stubbed), the `list` lines, `DRY RUN ...` |
+| 0 | done | `OPENED <task> col=<c> row=<r> shell=<pid> claude=<pid> tools=<reduced\|full> connectors=<on\|off>`, `CLOSED <task>`, `NOT LIVE <task>`, `REPAIRED <task>: <file>`, `ACCOUNTS OK worker=loggedIn main=loggedIn distinct=yes` (`ACCOUNTS OK (stub)` when stubbed), the `list` lines, `DRY RUN ...` |
 | 2 | not done, state kept | `QUEUED <task>: <reason>` (`memory low`, `cap 4 reached`, `live session on <cwd>`, `task <id> already live`, `<n> records need close`), `REFUSED <task>: <why>`, `ACCOUNTS FAIL <reason>`, `PROBE FAIL <check>` |
 | 1 | error | `ERROR <task>: <reason>` (a failed open is `ERROR <task>: no ready file` or `ERROR <task>: claude did not start`, and leaves a `failed` record that counts as live until `close`; when the pane said why (also after `startup error (ready file): ...` or `startup error (claude child): ...`), a second line `CAUSE <task>: exit <code>: <text>` follows, before any `WARN` line, with `exit unknown` for no code and no `: <text>` when it is empty), `NO RECORD <task>`, `ERROR verify-probe: <reason>`, `ERROR usage: ...` with the usage |
 

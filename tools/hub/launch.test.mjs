@@ -13,9 +13,11 @@ after(() => fs.rmSync(root, { recursive: true, force: true }));
 const onWindows = process.platform === 'win32';
 const DRIVE = String.fromCharCode(67) + ':'; // built at run time so the repo scope scan sees no drive path
 const ITEM = DRIVE + '\\items\\005 - New Flood Carrier';
-// The arguments claude receives after any leading ones of the executable.
-const claudeArgv = (task, briefFile, item = '005 - New Flood Carrier') => [
-  '--model', 'sonnet', '--effort', 'high', '--dangerously-skip-permissions', '--remote-control',
+const DISALLOWED = 'ScheduleWakeup,ReportFindings,ShareOnboardingGuide';
+// The arguments claude receives after any leading ones of the executable. `reduced` is the default pane: unused tools denied.
+const claudeArgv = (task, briefFile, item = '005 - New Flood Carrier', reduced = true) => [
+  '--model', 'sonnet', '--effort', 'high', '--dangerously-skip-permissions',
+  ...(reduced ? ['--disallowedTools', DISALLOWED] : []), '--remote-control',
   '--append-system-prompt-file', briefFile,
   '--name', `worker ${task}`,
   `Start task ${task} of item ${item}.`,
@@ -110,9 +112,10 @@ test('2 buildLaunch argv: window, one-argument title, -d, steps in order, semico
 
 test('3 script runs claude with the fixed flags, quotes every value and ends with exit 0', () => {
   const script = paneScript({ task: 'T 9', item: ITEM, briefFile: DRIVE + '\\b\\brief.md', configDir: DRIVE + '\\Users\\x\\.claude-worker', readyFile: DRIVE + '\\r\\ready.json', nonce: 'abc' });
-  assert.match(script, /^& \$claudeExe --model sonnet --effort high --dangerously-skip-permissions --remote-control --append-system-prompt-file \$briefFile --name \$paneName \$prompt\r?$/m);
+  assert.match(script, /^& \$claudeExe --model sonnet --effort high --dangerously-skip-permissions --disallowedTools 'ScheduleWakeup,ReportFindings,ShareOnboardingGuide' --remote-control --append-system-prompt-file \$briefFile --name \$paneName \$prompt\r?$/m);
   const flags = script.match(/^& \$claudeExe (.*?)\r?$/m)[1].split(' ');
   assert.ok(flags[flags.indexOf('--remote-control') + 1].startsWith('--'), 'a flag follows --remote-control, so its optional name takes nothing else');
+  assert.ok(flags[flags.indexOf('--disallowedTools') + 2].startsWith('--'), 'a flag follows the denied tools, so the list takes nothing else');
   assert.ok(script.includes("$claudeExe = 'claude'"), 'claude is resolved by name by default');
   assert.ok(script.includes("'worker T 9'") && script.includes("'Start task T 9 of item 005 - New Flood Carrier.'"));
   assert.ok(script.includes("$briefFile = ConvertTo-NativeArg '" + DRIVE + "\\b\\brief.md'"), 'the brief path is a quoted value');
@@ -144,7 +147,7 @@ test('4 CLAUDE_CONFIG_DIR is set for claude and replaces an inherited value', { 
   const inherited = runPane({ configDir }, { parentEnv: hostileParent });
   assert.equal(inherited.res.status, 0, inherited.res.stderr);
   assert.equal(fs.readFileSync(outside, 'utf8'), 'keep me', 'the stub did not touch a file named by an inherited variable');
-  assert.equal(inherited.argv.length, 11);
+  assert.equal(inherited.argv.length, 13);
   assert.equal(inherited.paneEnv.READY_EXISTS, true, 'the stub saw the ready file of this run');
   assert.ok(!inherited.res.stdout.includes('claude exited with an error'), 'an inherited exit code did not make the stub fail');
 });
@@ -159,7 +162,7 @@ test('5 KAIZEN_ROLE is worker, KAIZEN_PANE is the task or the given tag', { skip
   assert.equal(tagged.paneEnv.KAIZEN_PANE, "run-1-2'x");
 });
 
-test('6 quoting round-trips through a real PowerShell run: exactly eleven arguments, ready file with the nonce', { skip: !onWindows }, () => {
+test('6 quoting round-trips through a real PowerShell run: exactly thirteen arguments, ready file with the nonce', { skip: !onWindows }, () => {
   const task = '-x \'q\' "d" $x `b ;c \\';
   const brief = DRIVE + '\\briefs\\-b\'q "d" $x `b ;c.md';
   const configDir = DRIVE + '\\-cfg\'q "d" $x `b ;c';
@@ -345,12 +348,12 @@ test('13 claudeArgs go between the executable and the fixed flags, quoted, and o
   fs.writeFileSync(stubScript, "import fs from 'node:fs'; fs.writeFileSync(process.env.ECHO_ARGS_OUT, process.argv.slice(2).join('\\n') + '\\n');");
   const run = runPane({ claudeExe: process.execPath, claudeArgs: [stubScript] });
   assert.equal(run.res.status, 0, run.res.stderr);
-  assert.deepEqual(run.argv, claudeArgv('T', DRIVE + '\\b.md'), 'the stub script got the eleven claude arguments after its own path');
+  assert.deepEqual(run.argv, claudeArgv('T', DRIVE + '\\b.md'), 'the stub script got the thirteen claude arguments after its own path');
 
   const two = runPane({ claudeExe: process.execPath, claudeArgs: [stubScript, 'extra one'] });
   assert.equal(two.res.status, 0, two.res.stderr);
   assert.deepEqual(two.argv.slice(0, 2), ['extra one', '--model'], 'every prefix argument is its own argument, in order');
-  assert.equal(two.argv.length, 12);
+  assert.equal(two.argv.length, 14);
 
   const script = paneScript({ task: 'T', item: ITEM, briefFile: DRIVE + '\\b.md', configDir: DRIVE + '\\c', readyFile: DRIVE + '\\r.json', nonce: 'n', claudeExe: process.execPath, claudeArgs: [stubScript] });
   assert.match(script, /^& \$claudeExe @claudeArgs --model sonnet /m);
@@ -471,4 +474,47 @@ test('23 a line that wrapped at the edge of the screen is kept whole', { skip: !
   const run = runPane({ claudeExe: screenStub([long, 'short'], 1) }, { ownConsole: true, input: 'enter\r\n' });
   assert.equal(run.res.status, 0, run.res.stderr);
   assert.equal(readExit(run).text, `${long} | short`);
+});
+
+// What each pair of options must set in the pane (the value of each switch, null when unset) and do to the denied tools.
+const SWITCHES = ['CLAUDE_CODE_DISABLE_ARTIFACT', 'CLAUDE_CODE_DISABLE_WORKFLOWS', 'ENABLE_CLAUDEAI_MCP_SERVERS'];
+const MODES = [
+  { name: 'default', options: {}, env: ['1', '1', null], reduced: true },
+  { name: 'no connectors', options: { noConnectors: true }, env: ['1', '1', 'false'], reduced: true },
+  { name: 'full tools', options: { fullTools: true }, env: [null, null, null], reduced: false },
+  { name: 'full tools and no connectors', options: { fullTools: true, noConnectors: true }, env: [null, null, 'false'], reduced: false },
+];
+
+test('24 the pane switches off unused tools by default; fullTools and noConnectors each change only their own part', () => {
+  const base = { task: 'T', item: ITEM, briefFile: DRIVE + '\\b.md', configDir: DRIVE + '\\c', readyFile: DRIVE + '\\r.json', nonce: 'n' };
+  for (const mode of MODES) {
+    const script = paneScript({ ...base, ...mode.options });
+    const set = lines(script).filter((l) => SWITCHES.some((n) => l.startsWith(`$env:${n} `)));
+    assert.deepEqual(set, SWITCHES.flatMap((n, i) => (mode.env[i] === null ? [] : [`$env:${n} = '${mode.env[i]}'`])), mode.name);
+    assert.equal(
+      script.match(/^& \$claudeExe (.*?)\r?$/m)[1],
+      `--model sonnet --effort high --dangerously-skip-permissions ${mode.reduced ? `--disallowedTools '${DISALLOWED}' ` : ''}--remote-control --append-system-prompt-file $briefFile --name $paneName $prompt`,
+      mode.name,
+    );
+  }
+});
+
+test('25 claude receives the switches and the denied tools of its mode; an inherited switch is never cleared', { skip: !onWindows }, () => {
+  const stubScript = path.join(fs.mkdtempSync(path.join(root, 'modes-')), 'env.mjs');
+  fs.writeFileSync(stubScript, [
+    "import fs from 'node:fs';",
+    "fs.writeFileSync(process.env.ECHO_ARGS_OUT, process.argv.slice(2).join('\\n') + '\\n');",
+    `fs.writeFileSync(process.env.ECHO_ARGS_OUT + '.env', JSON.stringify(${JSON.stringify(SWITCHES)}.map((n) => process.env[n] ?? null)));`,
+  ].join('\n'));
+  // The parent's environment without the switches, so the machine that runs the test cannot set them for the pane.
+  const clean = Object.fromEntries(Object.entries(process.env).filter(([n]) => !SWITCHES.includes(n.toUpperCase())));
+  const pane = (options, parentEnv) => runPane({ claudeExe: process.execPath, claudeArgs: [stubScript], ...options }, { parentEnv });
+  for (const mode of MODES) {
+    const run = pane(mode.options, clean);
+    assert.equal(run.res.status, 0, run.res.stderr);
+    assert.deepEqual(run.paneEnv, mode.env, mode.name);
+    assert.deepEqual(run.argv, claudeArgv('T', DRIVE + '\\b.md', undefined, mode.reduced), mode.name);
+  }
+  const inherited = pane({ fullTools: true }, { ...clean, CLAUDE_CODE_DISABLE_ARTIFACT: '1', ENABLE_CLAUDEAI_MCP_SERVERS: 'false' });
+  assert.deepEqual(inherited.paneEnv, ['1', null, 'false'], 'the launcher only adds switches');
 });

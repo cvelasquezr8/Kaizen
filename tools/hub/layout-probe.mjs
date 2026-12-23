@@ -17,7 +17,7 @@ const PROBE_WINDOW = 'workers-probe';
 const STUB_IMAGE = 'node.exe';
 // An image name no process has, so a pane whose stub never starts is not mistaken for a claude child.
 const NO_SUCH_IMAGE = 'probe-no-such-image.exe';
-const OPENED = /^OPENED (\S+) col=([LR]) row=([01]) shell=\d+ claude=\d+$/;
+const OPENED = /^OPENED (\S+) col=([LR]) row=([01]) shell=\d+ claude=\d+ tools=(?:reduced|full) connectors=(?:on|off)$/;
 
 class ProbeFail extends Error {}
 const stop = (reason) => { throw new ProbeFail(reason); };

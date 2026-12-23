@@ -94,7 +94,7 @@ test('2 open: OPENED line and exit 0, wt gets the title and keeps it, the defaul
   const r = await go(ctx, openArgs(ctx, 'T1'));
   assert.equal(r.code, 0);
   const rec = readRecords(ctx.hub)[0].record;
-  assert.deepEqual(r.lines, [`OPENED T1 col=L row=0 shell=${rec.shellPid} claude=${rec.claudePid}`]);
+  assert.deepEqual(r.lines, [`OPENED T1 col=L row=0 shell=${rec.shellPid} claude=${rec.claudePid} tools=reduced connectors=on`]);
   assert.equal(ctx.spawns.length, 1);
   const { file, args } = ctx.spawns[0];
   assert.equal(file, 'wt.exe');
@@ -675,4 +675,27 @@ test('24 the cause line follows any failed open whose record has a cause', async
   const r = await go(ctx, openArgs(ctx, 'T1'));
   assert.deepEqual(r.lines, ['ERROR T1: startup error (claude child): boom', 'CAUSE T1: exit 1: no brief']);
   assert.deepEqual([events(ctx)[0].exitCode, events(ctx)[0].cause], [1, 'no brief']);
+});
+
+test('25 open: --no-connectors and --full-tools set the pane mode, which the OPENED line, the record and the script show', async () => {
+  for (const [flags, tools, connectors] of [
+    [['--no-connectors'], 'reduced', 'off'], [['--full-tools'], 'full', 'on'], [['--full-tools', '--no-connectors'], 'full', 'off'],
+  ]) {
+    const ctx = world();
+    const r = await go(ctx, openArgs(ctx, 'T1', flags));
+    assert.equal(r.code, 0, JSON.stringify(r.lines));
+    const rec = readRecords(ctx.hub)[0].record;
+    assert.deepEqual(r.lines, [`OPENED T1 col=L row=0 shell=${rec.shellPid} claude=${rec.claudePid} tools=${tools} connectors=${connectors}`]);
+    assert.deepEqual([rec.tools, rec.connectors], [tools, connectors]);
+    assert.equal(script(ctx, 'T1').includes('CLAUDE_CODE_DISABLE_ARTIFACT'), tools === 'reduced', flags.join(' '));
+    assert.equal(script(ctx, 'T1').includes('ENABLE_CLAUDEAI_MCP_SERVERS'), connectors === 'off', flags.join(' '));
+  }
+  const ctx = world();
+  for (const argv of [openArgs(ctx, 'T1', ['--full-tools', '--full-tools']), ['close', '--task', 'T1', '--item', ctx.item, '--no-connectors']]) {
+    const r = await go(ctx, argv);
+    assert.equal(r.code, 1, JSON.stringify(argv));
+    assert.match(r.lines[0], /^ERROR usage: /);
+    assert.ok(r.lines.some((l) => l.includes('[--full-tools] [--no-connectors]')), 'the usage names both options');
+  }
+  assert.equal(ctx.spawns.length, 0);
 });

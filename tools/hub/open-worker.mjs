@@ -22,7 +22,7 @@ const PROBE_WINDOW = 'workers-probe';
 const UNSAFE_VALUE = /["\u0000-\u001f\u007f]/;
 
 const USAGE = [
-  'usage: open-worker.mjs open --task <id> --cwd <dir> --item <dir> --brief <file> [--config-dir <dir>] [--window <name>] [--run <id>] [--dry-run]',
+  'usage: open-worker.mjs open --task <id> --cwd <dir> --item <dir> --brief <file> [--config-dir <dir>] [--window <name>] [--run <id>] [--full-tools] [--no-connectors] [--dry-run]',
   '       open-worker.mjs close --task <id> --item <dir> [--run <id>]',
   '       open-worker.mjs list [--item <dir>]',
   '       open-worker.mjs repair --task <id>',
@@ -33,7 +33,7 @@ const USAGE = [
 
 // Per command: flags that take a value, boolean flags, and the ones that must be present. The probe flags are listed in PROBE_FLAGS.
 const COMMANDS = {
-  open: { values: ['task', 'cwd', 'item', 'brief', 'config-dir', 'window', 'run', 'claude-exe', 'claude-name'], bools: ['dry-run'], required: ['task', 'cwd', 'item', 'brief'] },
+  open: { values: ['task', 'cwd', 'item', 'brief', 'config-dir', 'window', 'run', 'claude-exe', 'claude-name'], bools: ['dry-run', 'full-tools', 'no-connectors'], required: ['task', 'cwd', 'item', 'brief'] },
   close: { values: ['task', 'item', 'run', 'window', 'claude-name', 'hub'], bools: [], required: ['task', 'item'] },
   list: { values: ['item', 'window', 'claude-name', 'hub'], bools: [], required: [] },
   repair: { values: ['task', 'window', 'claude-name', 'hub'], bools: [], required: ['task'] },
@@ -171,14 +171,14 @@ async function openCommand(flags, deps, hub) {
 
   const result = await openTransaction({
     item: flags.item, task, cwd: flags.cwd, briefFile: flags.brief, configDir, window, claudeExe, claudeArgs,
-    paneTag: run ? `${run}-${task}` : undefined, hubDir: hub, deps: given,
+    paneTag: run ? `${run}-${task}` : undefined, fullTools: flags['full-tools'], noConnectors: flags['no-connectors'], hubDir: hub, deps: given,
   });
   const now = deps.now ?? Date.now;
   const trustLines = (result.warnings ?? []).map((w) => `WARN ${w}`);
   if (result.status === 'opened') {
     const rec = result.record;
     const warn = recordEvent(flags.item, run, 'open', task, rec, now);
-    return done([`OPENED ${task} col=${rec.col} row=${rec.row} shell=${rec.shellPid} claude=${rec.claudePid}`, ...trustLines, ...(warn ? [warn] : [])], 0);
+    return done([`OPENED ${task} col=${rec.col} row=${rec.row} shell=${rec.shellPid} claude=${rec.claudePid} tools=${rec.tools} connectors=${rec.connectors}`, ...trustLines, ...(warn ? [warn] : [])], 0);
   }
   if (result.status === 'queued') return done(`QUEUED ${task}: ${result.reason}`, 2);
   const warn = result.status === 'failed' ? recordEvent(flags.item, run, 'fail', task, result.record, now) : null;

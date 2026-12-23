@@ -167,7 +167,9 @@ export async function findClaude(shell, deps) {
   return own[0];
 }
 
-const startingPart = (rec) => Object.fromEntries(Object.keys(STARTING_FIELDS).map((k) => [k, rec[k]]));
+// The pane's mode travels with a recovered record. It is not a required field: a record without it stays valid.
+const MODE_FIELDS = ['tools', 'connectors'];
+const startingPart = (rec) => Object.fromEntries([...Object.keys(STARTING_FIELDS), ...MODE_FIELDS].map((k) => [k, rec[k]]));
 
 /**
  * Recovers interrupted startups. A `starting` record whose launcher is gone becomes an `orphan` when its ready file names a live
@@ -693,7 +695,7 @@ async function watchClaude(hub, rec, shell, deps) {
 const queued = (reason) => ({ status: 'queued', reason });
 const error = (reason) => ({ status: 'error', reason });
 
-async function admit(hub, { item, task, cwd, briefFile, configDir, window, claudeExe, claudeArgs, paneTag }, deps) {
+async function admit(hub, { item, task, cwd, briefFile, configDir, window, claudeExe, claudeArgs, paneTag, fullTools, noConnectors }, deps) {
   let accounts;
   try { accounts = await deps.accounts(); } catch (e) { return error(`accounts: ${e.message}`); }
   if (!accounts || accounts.ok !== true) return error(`accounts: ${accounts?.reason ?? 'failed'}`);
@@ -724,6 +726,7 @@ async function admit(hub, { item, task, cwd, briefFile, configDir, window, claud
   const reserved = {
     state: 'starting', task, item, cwd, col: place.col, row: place.row, nonce: deps.nonce(), opened: new Date(deps.now()).toISOString(),
     launcherPid: deps.self.pid, launcherStart: deps.self.start,
+    tools: fullTools ? 'full' : 'reduced', connectors: noConnectors ? 'off' : 'on',
   };
   fs.rmSync(readyFile(hub, task), { force: true });
   dropOldMarkers(hub, task);
@@ -736,7 +739,7 @@ async function admit(hub, { item, task, cwd, briefFile, configDir, window, claud
   };
 
   try {
-    fs.writeFileSync(scriptFile(hub, task), paneScript({ task, item, briefFile, configDir, readyFile: readyFile(hub, task), nonce: reserved.nonce, claudeExe, claudeArgs, paneTag }));
+    fs.writeFileSync(scriptFile(hub, task), paneScript({ task, item, briefFile, configDir, readyFile: readyFile(hub, task), nonce: reserved.nonce, claudeExe, claudeArgs, paneTag, fullTools, noConnectors }));
     await deps.spawn(buildLaunch({ window, task, cwd, scriptFile: scriptFile(hub, task), steps: place.steps }));
   } catch (e) {
     return publishFailed(`launch failed: ${e.message}`);
@@ -791,8 +794,10 @@ const validClaudeArgs = (exe, args) => Array.isArray(args) && args.every((a) => 
  * preAcceptTrust (`trustRoots`, `env`, `homeDir`, `configLockWaitMs`). Missing process, memcheck and spawn deps use the Windows ones.
  * `claudeExe` and `claudeArgs` are for the layout probe: a stub run by `node.exe` (`claudeArgs` are fully qualified paths placed before
  * the claude flags; any other executable with arguments is `bad claude args`). Outside the probe leave both out.
+ * `fullTools` and `noConnectors` go to paneScript; every record says which mode its pane got, as `tools` (`reduced` or `full`)
+ * and `connectors` (`on` or `off`).
  */
-export async function openTransaction({ item, task, cwd, briefFile, configDir, window, claudeExe, claudeArgs, paneTag, hubDir, deps: given = {} }) {
+export async function openTransaction({ item, task, cwd, briefFile, configDir, window, claudeExe, claudeArgs, paneTag, fullTools, noConnectors, hubDir, deps: given = {} }) {
   if (typeof task !== 'string' || !TASK_ID.test(task)) return error(`bad task id ${JSON.stringify(task)}`);
   if (canonPath(item) === null) return error('bad item');
   if (canonPath(cwd) === null) return error('bad working folder');
@@ -800,7 +805,7 @@ export async function openTransaction({ item, task, cwd, briefFile, configDir, w
   const deps = withDefaults(given);
   const hub = hubDir ?? deps.hubDir ?? defaultHubDir();
   try {
-    return await withLock(hub, deps, (locked) => admit(hub, { item, task, cwd, briefFile, configDir, window, claudeExe, claudeArgs, paneTag }, locked));
+    return await withLock(hub, deps, (locked) => admit(hub, { item, task, cwd, briefFile, configDir, window, claudeExe, claudeArgs, paneTag, fullTools, noConnectors }, locked));
   } catch (e) {
     return error(e.message);
   }

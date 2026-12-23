@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
-  openTransaction, normalizeRecords, readRecords, recordFile, readyFile, classify, isValidRecord, defaultHubDir, memcheckArgs, claimPath, trustKeys, preAcceptTrust, withDefaults,
+  openTransaction, normalizeRecords, readRecords, recordFile, readyFile, classify, isValidRecord, defaultHubDir, memcheckArgs, claimPath, trustKeys, preAcceptTrust, withDefaults, recoverRecords,
 } from './records.mjs';
 import { placement } from './launch.mjs';
 
@@ -1381,8 +1381,8 @@ test('59 the read-back wants every flag, as true, on every key', async () => {
 const exitPath = (hub, task, nonce) => `${readyFile(hub, task)}.exit.${nonce ?? get(hub, task).nonce}`;
 const leaveExit = (hub, task, content = { exitCode: 1, text: 'Error: no brief' }, nonce = undefined) =>
   fs.writeFileSync(exitPath(hub, task, nonce), typeof content === 'string' ? content : JSON.stringify(content));
-// The fields a failed open published before there was a cause.
-const FAILED_KEYS = ['col', 'cwd', 'item', 'launcherPid', 'launcherStart', 'nonce', 'opened', 'reason', 'row', 'shellPid', 'shellStart', 'state', 'task'];
+// The fields a failed open publishes without a cause.
+const FAILED_KEYS = ['col', 'connectors', 'cwd', 'item', 'launcherPid', 'launcherStart', 'nonce', 'opened', 'reason', 'row', 'shellPid', 'shellStart', 'state', 'task', 'tools'];
 // A live pane that, `ms` after the open began, does each step of `steps` once. `ctx.pane` holds its task, shell and claude.
 function dyingPane(steps, deps) {
   return world(newHub(), {
@@ -1900,4 +1900,37 @@ test('89 a common dir the git dir does not lie in is never looked at, and a gitd
   const worktree = fakeIo({ [`${WS}/x/.git`]: 'gitdir: ../main/.git/worktrees/x', [`${WS}/main/.git/HEAD`]: 'ref: refs/heads/main\n', [`${WS}/main/.git/worktrees/x/commondir`]: '../..' });
   const locked = { kind: worktree.kind, read: (p) => { if (/[\\/]gitdir$/i.test(p)) throw denied; return worktree.read(p); } };
   assert.throws(() => trustKeys(`${WS}/x`, locked), /permission denied/);
+});
+
+test('90 the pane options reach the pane script, and the record says which mode the pane got', async () => {
+  for (const [options, tools, connectors] of [
+    [{}, 'reduced', 'on'], [{ noConnectors: true }, 'reduced', 'off'], [{ fullTools: true }, 'full', 'on'], [{ fullTools: true, noConnectors: true }, 'full', 'off'],
+  ]) {
+    const ctx = world(newHub(), { onSpawn: livePane });
+    const r = await open(ctx, 'N', `${D}/w/n`, options);
+    assert.equal(r.status, 'opened', JSON.stringify(r));
+    assert.deepEqual([r.record.tools, r.record.connectors], [tools, connectors]);
+    assert.deepEqual([get(ctx.hub, 'N').tools, get(ctx.hub, 'N').connectors], [tools, connectors]);
+    const script = fs.readFileSync(path.join(ctx.hub, 'n.pane.ps1'), 'utf8');
+    assert.equal(script.includes('--disallowedTools'), tools === 'reduced', `${tools} ${connectors}`);
+    assert.equal(script.includes('ENABLE_CLAUDEAI_MCP_SERVERS'), connectors === 'off', `${tools} ${connectors}`);
+  }
+});
+
+test('91 a recovered record keeps the mode of its pane, and a record written without one stays valid without one', async () => {
+  const mode = { tools: 'full', connectors: 'off' };
+  for (const [extra, expected] of [[mode, ['full', 'off']], [{}, [undefined, undefined]]]) {
+    // Both launchers are gone: one pane announced itself (orphan), the other never did (failed).
+    const ctx = world(newHub());
+    ctx.alive(300);
+    put(ctx.hub, 'O', starting('O', `${D}/w/o`, 'L', 0, { ...extra, launcherPid: 999, launcherStart: st(999) }));
+    put(ctx.hub, 'F', starting('F', `${D}/w/f`, 'R', 0, { ...extra, launcherPid: 999, launcherStart: st(999) }));
+    announce(ctx, 'O', 300);
+    await recoverRecords(ctx.hub, ctx.deps);
+    for (const [task, state] of [['O', 'orphan'], ['F', 'failed']]) {
+      const rec = get(ctx.hub, task);
+      assert.deepEqual([rec.state, rec.tools, rec.connectors], [state, ...expected], task);
+      assert.equal(isValidRecord(rec), true, task);
+    }
+  }
 });
