@@ -24,3 +24,12 @@ The original finding (file:line, claim, expected fix), the correction diff or ch
 - `notes`: one line, only if a new problem appears in the touched lines.
 
 The verdict sets the `finding` row `outcome`: `RESOLVED` -> `RESOLVED`, `NOT_RESOLVED` or `PARTIAL` -> `OPEN`.
+End the report with this block (the last one counts), `candidate` copied from the brief:
+```kaizen-gate
+status: PASS | FAIL
+blocking: yes | no
+blockers: none | <blocker ids, comma-separated>
+candidate: <the candidate the brief names>
+suggested_next: <one line>
+```
+`status: PASS` and `blocking: no` only when the report has no blocker; then `blockers: none`.

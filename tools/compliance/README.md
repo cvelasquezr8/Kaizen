@@ -96,4 +96,6 @@ One line per task, `PASS <id>` or one `GAP <id> <check>: <detail>` per gap, then
 
 `hooks/task-close-check` runs these checks for each close it records, without the memory check. See its README for the log and enforce switch (`KAIZEN_COMPLIANCE`).
 
+An item with `metrics/close-gate.json` also gets a close gate, which the hook runs before writing the close row through the exported `closeGate(dir, id, { row, detail, ledger })`. It returns the gaps as strings and throws, naming the report, when one cannot be read. It differs from the `gate` check above: every name of a report is read and links are not followed, a required report needs a well-formed block even after a recheck, a recheck report supersedes the first-round gates except a FAIL written after it, critic and panel reports are read too, `delivered:` is read from the Detail cell only, and ledger rows never count. `deliveredDiffer(details)` tells the hook whether the rows of a repeated id name different delivered work. The command line output is the same with or without the switch.
+
 Test: `node --test tools/compliance/compliance.test.mjs tools/compliance/readme-status.test.mjs`.

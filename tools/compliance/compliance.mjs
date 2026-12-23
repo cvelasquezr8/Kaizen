@@ -1,5 +1,6 @@
 // Proves the Done-means artifacts of the closed tasks of an item. Read-only except with --sync-readme.
-// Also exports readBlock, the parser of the fenced name/value blocks (audit gate, closing record) that the close hook reuses.
+// Also exports readBlock, the parser of the fenced name/value blocks (audit gate, closing record), tierOf and closeGate, which
+// the close hook reuses.
 // Usage: node compliance.mjs <item-dir> [--last N | --task <id> ...] [--memory-project <p> | --no-memory]
 //                            [--kaizen-root <dir>] [--sync-readme]
 // Prints `PASS <id>` or one `GAP <id> <check>: <detail>` per gap for each task, `GAP item <check>: <detail>` for the item
@@ -149,19 +150,133 @@ export function tierOf(dir, id, row, ledger) {
   return { tier: 'low', hasFile: true };
 }
 
+// The last gate block of a report (path relative to the item folder): { fields } or { error }, with missing when there is none.
+function readGate(dir, rel) {
+  const b = readBlock(fs.readFileSync(path.join(dir, rel), 'utf8'), 'kaizen-gate', GATE_FIELDS);
+  if (b.found === false) return { missing: true, error: `no kaizen-gate block in ${rel}` };
+  // A blocking gate lists its blockers, a non-blocking one lists none.
+  const bad = b.error ?? ((b.fields.blocking === 'yes') === (b.fields.blockers === 'none') ? `bad blockers: ${b.fields.blockers}` : undefined);
+  return bad ? { error: `malformed kaizen-gate block in ${rel}: ${bad}` } : { fields: b.fields };
+}
+
+// The legacy reports of an item folder, named `audits-<ids>-<kind>.md` at its root.
+const legacyReports = (dir) => fs.readdirSync(dir).map((f) => /^audits-(.+)-(validator|codex)\.md$/.exec(f)).filter(Boolean);
+
+// The report of one kind for a task (path relative to the item folder), a legacy root file included, or undefined.
+function reportOf(dir, id, kind, legacy) {
+  const report = `audits/${id}-${kind}.md`;
+  if (fs.existsSync(path.join(dir, report))) return report;
+  return legacy.find((m) => m[2] === kind && legacyMatch(m[1], id))?.[0];
+}
+
+const there = (file) => Boolean(fs.lstatSync(file, { throwIfNoEntry: false }));
+
+// True for a link or junction, and for a path whose real place is outside the item folder.
+function isLinked(dir, rel) {
+  const file = path.join(dir, rel);
+  if (fs.lstatSync(file).isSymbolicLink()) return true;
+  const to = path.relative(fs.realpathSync(dir), fs.realpathSync(file));
+  return to.startsWith('..') || path.isAbsolute(to);
+}
+
+// The gate block of a report the close gate must read: anything but a readable file fails the gate, with the report named.
+function readReport(dir, rel) {
+  try {
+    if (!fs.statSync(path.join(dir, rel)).isFile()) throw new Error('not a regular file');
+    return readGate(dir, rel);
+  } catch (err) {
+    throw new Error(`${rel} cannot be read: ${err.code ?? err.message}`);
+  }
+}
+
+const writtenAt = (dir, rel) => fs.statSync(path.join(dir, rel), { bigint: true }).mtimeNs;
+
+// The close gate of one done row, for the close hook of an item that switched it on: what keeps the close from being recorded.
+// Every report of the task is read, under every name it is known by; a link is not followed. The reports the review tier asks
+// for must be there with a well-formed block. The first-round gates count, a critic or panel report when it holds one, until a
+// recheck exists: then the latest recheck counts, and a FAIL written after it still does. The work they name must be the row's
+// `delivered:` token, read from the Detail cell, and the same in all of them. row: all the cells of the board row, joined.
+// Throws when a report cannot be read.
+export function closeGate(dir, id, { row, detail, ledger }) {
+  const gaps = [];
+  const required = tierOf(dir, id, row, ledger).tier === 'low' ? ['validator'] : ['validator', 'codex'];
+  const audits = path.join(dir, 'audits');
+  const linkedFolder = there(audits) && isLinked(dir, 'audits');
+  // What follows the id in the name of each report of this task.
+  const names = (there(audits) && !linkedFolder ? fs.readdirSync(audits) : []).filter((f) => f.startsWith(`${id}-`) && f.endsWith('.md')).map((f) => f.slice(id.length + 1, -3));
+  const legacy = legacyReports(dir);
+  const first = [];
+  for (const kind of ['validator', 'codex']) {
+    const report = `audits/${id}-${kind}.md`;
+    const found = [...(!linkedFolder && there(path.join(dir, report)) ? [report] : []), ...legacy.filter((m) => m[2] === kind && legacyMatch(m[1], id)).map((m) => m[0])];
+    const needed = required.includes(kind);
+    if (needed && linkedFolder) gaps.push(`missing ${report}: is a link`);
+    else if (needed && !found.length) gaps.push(`missing ${report}`);
+    first.push(...found.map((rel) => ({ rel, needed })));
+  }
+  // A lens may be named anything; a name that ends in `-r<n>` is a later round, not a first-round report.
+  for (const name of names.filter((n) => n === 'critic' || (/^panel(?:-.+)?$/.test(n) && !/-r\d+$/.test(n))).sort()) first.push({ rel: `audits/${id}-${name}.md`, needed: false });
+  // `recheck` is the oldest, then `recheck-r<n>` by number.
+  const latest = names.map((n) => /^recheck(?:-r(\d+))?$/.exec(n)).filter(Boolean).sort((a, b) => Number(a[1] ?? 0) - Number(b[1] ?? 0)).at(-1);
+  let recheck = latest && `audits/${id}-${latest[0]}.md`;
+  if (recheck && isLinked(dir, recheck)) {
+    gaps.push(`missing ${recheck}: is a link`);
+    recheck = undefined;
+  }
+
+  const judged = [];
+  for (const { rel, needed } of recheck ? [...first, { rel: recheck, needed: true }] : first) {
+    if (isLinked(dir, rel)) {
+      gaps.push(`missing ${rel}: is a link`);
+      continue;
+    }
+    const gate = readReport(dir, rel);
+    if (gate.missing && !needed) continue;
+    const superseded = Boolean(recheck) && rel !== recheck;
+    // Equal times are not "after": files written one after the other often carry the same one.
+    const late = superseded && writtenAt(dir, rel) > writtenAt(dir, recheck);
+    if (gate.error) {
+      if (!superseded || needed || late) gaps.push(gate.error);
+      continue;
+    }
+    const { status, blocking, blockers, candidate } = gate.fields;
+    const contradiction = status === 'PASS' && blocking === 'yes' ? `malformed kaizen-gate block in ${rel}: status PASS with blocking yes` : undefined;
+    if (superseded) {
+      if (late && status === 'FAIL') gaps.push(`${rel} says FAIL after the latest recheck`);
+      else if (contradiction && (needed || late)) gaps.push(contradiction);
+      continue;
+    }
+    if (status === 'FAIL') gaps.push(`${rel} says FAIL (blockers ${blockers}) and no later recheck clears it`);
+    else if (contradiction) gaps.push(contradiction);
+    judged.push({ rel, candidate });
+  }
+  const delivered = [...detail.matchAll(DELIVERED)].map((m) => m[1].toLowerCase());
+  const wrong = delivered.length === 1 ? judged.filter((j) => !sameWork(j.candidate, delivered[0])) : [];
+  if (!delivered.length) gaps.push('the row names no delivered: <sha or digest>');
+  else if (delivered.length > 1) gaps.push(`the row names ${delivered.length} delivered: values`);
+  else for (const { rel, candidate } of wrong) gaps.push(`${rel} candidate ${candidate} is not the delivered ${delivered[0]}`);
+  // Two longer names can both start with a short delivered one and still be different work.
+  const clash = wrong.length ? undefined : judged.flatMap((a, i) => judged.slice(i + 1).map((b) => [a, b])).find(([a, b]) => !sameWork(a.candidate, b.candidate));
+  if (clash) gaps.push(`${clash[0].rel} and ${clash[1].rel} gates name different candidates: ${clash[0].candidate} and ${clash[1].candidate}`);
+  return gaps;
+}
+
+// Whether the rows of one task name delivered work that differs between them.
+export function deliveredDiffer(details) {
+  const named = details.flatMap((d) => [...d.matchAll(DELIVERED)].map((m) => m[1].toLowerCase()));
+  return named.some((a) => named.some((b) => !sameWork(a, b)));
+}
+
 // Gate gaps of the audit reports found (kind -> path relative to the item folder): each report ends with a valid gate block that
 // passes, and the candidates named are the one delivered by the task row. Returns detail strings.
 function gateGaps(dir, found, row) {
   const out = [];
   const last = {};
   for (const [kind, rel] of Object.entries(found)) {
-    const b = readBlock(fs.readFileSync(path.join(dir, rel), 'utf8'), 'kaizen-gate', GATE_FIELDS);
-    if (b.found === false) out.push(`no kaizen-gate block in ${rel}`);
-    else if (b.error) out.push(`malformed kaizen-gate block in ${rel}: ${b.error}`);
-    // A blocking gate lists its blockers, a non-blocking one lists none.
-    else if ((b.fields.blocking === 'yes') === (b.fields.blockers === 'none')) out.push(`malformed kaizen-gate block in ${rel}: bad blockers: ${b.fields.blockers}`);
+    const gate = readGate(dir, rel);
+    if (gate.error) out.push(gate.error);
     else {
-      const { status, blocking, blockers, candidate } = b.fields;
+      const { status, blocking, blockers, candidate } = gate.fields;
       last[kind] = { rel, candidate };
       if (status !== 'PASS' || blocking !== 'no') out.push(`${rel} gate says status ${status}, blocking ${blocking}, blockers ${blockers}`);
     }
@@ -186,14 +301,12 @@ function taskGaps(dir, id, validator, row, ledger, memory, root) {
   // Only a verified low tier takes the validator alone; every other task also needs the codex report and row.
   const needsCodex = review.tier !== 'low';
 
-  const legacy = fs.readdirSync(dir).map((f) => /^audits-(.+)-(validator|codex)\.md$/.exec(f)).filter(Boolean);
+  const legacy = legacyReports(dir);
   const found = {};
   for (const kind of ['validator', 'codex']) {
-    const report = `audits/${id}-${kind}.md`;
-    const old = legacy.find((m) => m[2] === kind && legacyMatch(m[1], id));
-    if (fs.existsSync(path.join(dir, report))) found[kind] = report;
-    else if (old) found[kind] = old[0];
-    else if (kind === 'validator' || needsCodex) gap('reports', `missing ${report}`);
+    const report = reportOf(dir, id, kind, legacy);
+    if (report) found[kind] = report;
+    else if (kind === 'validator' || needsCodex) gap('reports', `missing audits/${id}-${kind}.md`);
   }
   for (const detail of gateGaps(dir, found, row)) gap('gate', detail);
 

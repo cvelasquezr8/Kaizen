@@ -1285,3 +1285,402 @@ test('negative: compliance off still requires codex for a stale low', (t) => {
   assert.equal(r.status, 2, r.stderr);
   assert.ok(lines(r).includes(`${path.join(w.dir, 'STATUS.md')}: task T1 is done but audits/T1-codex.md is missing`), r.stderr);
 });
+
+// Close gate: an item with metrics/close-gate.json gets no close row (enforce) or a `would refuse` line (log) when the
+// audit record of a done row is incomplete.
+const daysFromToday = (n) => { const d = new Date(); d.setDate(d.getDate() + n); return localDate(d); };
+const SAMPLE = '001 - Sample';
+const refusedLine = (id, gap) => `task-close-check: close of ${id} in ${SAMPLE} refused: ${gap}`;
+const FIX_LINE = 'Fix what is named; the close row is written only when nothing is refused.';
+const BOTH = { 'T1-validator.md': gateText(), 'T1-codex.md': gateText() };
+const gateRow = (id, updated = today, detail = 'delivered: aaaaaaa', validator = '`npm test`') => `| ${id} Export | done | ${validator} | ${detail} | ${updated} |`;
+const writeSwitch = (dir, text) => { fs.mkdirSync(path.join(dir, 'metrics'), { recursive: true }); fs.writeFileSync(path.join(dir, 'metrics', 'close-gate.json'), text); };
+const switchOf = (mode = 'enforce', since = daysFromToday(-3)) => JSON.stringify({ mode, since });
+
+// One item whose session edited nothing: the board was written by a script, only the session row names the item.
+// reports: file name in audits/ -> text (null makes a folder of that name, which cannot be read).
+function gateWorld(t, { rows = [gateRow('T1')], reports = BOTH, switchText = switchOf() } = {}) {
+  const w = closeWorld(t);
+  const dir = w.item(SAMPLE, { rows, sessions: ['sess-1'] });
+  if (switchText !== null) writeSwitch(dir, switchText);
+  fs.mkdirSync(path.join(dir, 'audits'));
+  for (const [name, text] of Object.entries(reports)) {
+    if (text === null) fs.mkdirSync(path.join(dir, 'audits', name));
+    else fs.writeFileSync(path.join(dir, 'audits', name), text);
+  }
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-gate-home-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  return { ...w, dir, home, kaizenRoot: stubRoot(t), log: path.join(home, 'logs', 'compliance.jsonl') };
+}
+const runGate = (w, { input = w.input(), env = {}, hook = script } = {}) => {
+  const base = { ...process.env, KAIZEN_ITEMS_ROOT: w.root, KAIZEN_GUARD_HOME: w.home, KAIZEN_ROOT: w.kaizenRoot };
+  delete base.KAIZEN_COMPLIANCE;
+  delete base.KAIZEN_ROLE;
+  return spawnSync(process.execPath, [hook], { input: JSON.stringify(input), encoding: 'utf8', env: { ...base, ...env } });
+};
+// Every line but those of the older compliance step.
+const gateOnly = (r) => lines(r).filter((l) => !l.startsWith('task-close-check: compliance '));
+const closedIds = (w) => closes(w.dir).map((x) => x.task);
+// The exact refusal of T1 in enforce mode: exit 2, the gaps in order, the last line, and no close row.
+function assertRefused(t, options, gaps) {
+  const w = gateWorld(t, options);
+  const r = runGate(w);
+  assert.equal(r.status, 2, r.stderr);
+  assert.deepEqual(gateOnly(r), [...gaps.map((g) => refusedLine('T1', g)), FIX_LINE]);
+  assert.deepEqual(closedIds(w), []);
+}
+const assertClosed = (t, options) => {
+  const w = gateWorld(t, options);
+  const r = runGate(w);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(gateOnly(r), [recorded('T1', SAMPLE)]);
+  assert.deepEqual(closedIds(w), ['T1']);
+};
+const failGate = (blockers = 'F1', candidate = 'aaaaaaa') => gateText(candidate, { status: 'FAIL', blocking: 'yes', blockers });
+const saysFail = (report, blockers = 'F1') => `${report} says FAIL (blockers ${blockers}) and no later recheck clears it`;
+
+test('CG.a enforce: a done row with no gate block writes no close row and is refused again at the next stop', (t) => {
+  const w = gateWorld(t, { reports: { 'T1-validator.md': 'ok', 'T1-codex.md': 'ok' } });
+  const expected = [refusedLine('T1', 'no kaizen-gate block in audits/T1-validator.md'), refusedLine('T1', 'no kaizen-gate block in audits/T1-codex.md'), FIX_LINE];
+  for (const stop of ['first', 'next']) {
+    const r = runGate(w);
+    assert.equal(r.status, 2, `${stop}: ${r.stderr}`);
+    assert.deepEqual(gateOnly(r), expected, stop);
+    assert.deepEqual(closedIds(w), [], stop);
+  }
+  const again = runGate(w, { input: w.input([], { stop_hook_active: true }) });
+  assert.equal(again.status, 0, again.stderr);
+  assert.deepEqual(gateOnly(again), expected);
+  assert.deepEqual(closedIds(w), []);
+  // Fixed reports: the next stop writes the close row.
+  for (const [name, text] of Object.entries(BOTH)) fs.writeFileSync(path.join(w.dir, 'audits', name), text);
+  const fixed = runGate(w);
+  assert.equal(fixed.status, 0, fixed.stderr);
+  assert.deepEqual(gateOnly(fixed), [recorded('T1', SAMPLE)]);
+  assert.deepEqual(closedIds(w), ['T1']);
+});
+
+test('CG.b enforce: a complete record closes, and no task, tdd or codex ledger row is needed to close', (t) => {
+  assertClosed(t, {});
+});
+
+test('CG.c the gate takes every done row updated on or after `since`, edited by any tool, and no other', (t) => {
+  const rows = [gateRow('T1', daysFromToday(-2)), gateRow('T2', daysFromToday(-5)), gateRow('T3', 'soon'), gateRow('T4', daysFromToday(-3))];
+  const reports = Object.fromEntries(['T1', 'T2', 'T3', 'T4'].flatMap((id) => [[`${id}-validator.md`, gateText()], [`${id}-codex.md`, gateText()]]));
+  const w = gateWorld(t, { rows, reports });
+  const r = runGate(w);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(closedIds(w), ['T1', 'T4']);
+});
+
+test('CG.d a row updated today before a later `since` is not gated and closes as without the switch', (t) => {
+  assertClosed(t, { switchText: switchOf('enforce', daysFromToday(2)), reports: {} });
+});
+
+test('CG.e the messages: missing reports, a FAIL, delivered and candidate problems, malformed blocks', (t) => {
+  assertRefused(t, { reports: {} }, ['missing audits/T1-validator.md', 'missing audits/T1-codex.md']);
+  assertRefused(t, { reports: { ...BOTH, 'T1-codex.md': failGate('F1, F2') } }, [saysFail('audits/T1-codex.md', 'F1, F2')]);
+  assertRefused(t, { rows: [gateRow('T1', today, 'landed')] }, ['the row names no delivered: <sha or digest>']);
+  // Only the Detail cell names the delivered work.
+  assertRefused(t, { rows: [gateRow('T1', today, 'landed', '`npm test` delivered: aaaaaaa')] }, ['the row names no delivered: <sha or digest>']);
+  assertRefused(t, { rows: [gateRow('T1', today, 'delivered: aaaaaaa; delivered: bbbbbbb')] }, ['the row names 2 delivered: values']);
+  assertRefused(t, { reports: { ...BOTH, 'T1-validator.md': gateText('bbbbbbb') } }, ['audits/T1-validator.md candidate bbbbbbb is not the delivered aaaaaaa']);
+  assertRefused(t, { reports: { ...BOTH, 'T1-codex.md': gateText('aaaaaaa', { status: 'MAYBE' }) } }, ['malformed kaizen-gate block in audits/T1-codex.md: bad status: MAYBE']);
+  assertRefused(t, { reports: { ...BOTH, 'T1-codex.md': gateText('aaaaaaa', { blockers: 'F1' }) } }, ['malformed kaizen-gate block in audits/T1-codex.md: bad blockers: F1']);
+  assertRefused(t, { reports: { ...BOTH, 'T1-codex.md': gateText('aaaaaaa', { blocking: 'yes', blockers: 'F1' }) } }, ['malformed kaizen-gate block in audits/T1-codex.md: status PASS with blocking yes']);
+});
+
+test('CG.f every first-round report that holds a gate block is read; a panel or critic report is never required', (t) => {
+  for (const name of ['T1-critic.md', 'T1-panel.md', 'T1-panel-correctness.md', 'T1-panel-security.md', 'T1-panel-tests.md']) {
+    assertRefused(t, { reports: { ...BOTH, [name]: failGate() } }, [saysFail(`audits/${name}`)]);
+  }
+  assertRefused(t, { reports: { ...BOTH, 'T1-panel.md': gateText('bbbbbbb') } }, ['audits/T1-panel.md candidate bbbbbbb is not the delivered aaaaaaa']);
+  // No block: not read. Another task's report, a later round and a verdicts file: not first-round reports of T1.
+  assertClosed(t, { reports: { ...BOTH, 'T1-panel-tests.md': 'notes only', 'T1-a-panel.md': failGate(), 'T1-panel-security-r2.md': failGate(), 'T1-verdicts-r1.md': failGate() } });
+});
+
+test('CG.g the latest recheck supersedes the first-round gates', (t) => {
+  const failed = { 'T1-validator.md': failGate('F1', 'bbbbbbb'), 'T1-codex.md': failGate('F2', 'bbbbbbb'), 'T1-panel.md': failGate('F3', 'bbbbbbb') };
+  assertClosed(t, { reports: { ...failed, 'T1-recheck.md': gateText() } });
+  // The highest round wins, by number.
+  assertClosed(t, { reports: { ...failed, 'T1-recheck.md': failGate(), 'T1-recheck-r2.md': failGate(), 'T1-recheck-r10.md': gateText() } });
+  assertRefused(t, { reports: { ...failed, 'T1-recheck.md': gateText(), 'T1-recheck-r2.md': failGate('F1') } }, [saysFail('audits/T1-recheck-r2.md')]);
+  assertRefused(t, { reports: { ...failed, 'T1-recheck.md': gateText(), 'T1-recheck-r2.md': 'ok' } }, ['no kaizen-gate block in audits/T1-recheck-r2.md']);
+  assertRefused(t, { reports: { ...failed, 'T1-recheck.md': gateText('bbbbbbb') } }, ['audits/T1-recheck.md candidate bbbbbbb is not the delivered aaaaaaa']);
+  // A recheck replaces gates, not the required reports.
+  assertRefused(t, { reports: { 'T1-validator.md': gateText(), 'T1-recheck.md': gateText() } }, ['missing audits/T1-codex.md']);
+});
+
+test('CG.h a proven low tier closes on the validator report alone; an unproven one only asks for the codex report', (t) => {
+  // Not a worker pane, whatever the environment of the test run says: the gate does nothing there.
+  const hubPane = { KAIZEN_ROLE: '' };
+  const proven = tierItem(t, [{ id: 'T1' }]);
+  writeSwitch(proven.dir, switchOf());
+  const ok = runCompliance(proven, proven.input(proven.calls), hubPane);
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.deepEqual(gateOnly(ok), [recorded('T1', SAMPLE)]);
+  assert.equal(tierClose(proven, 'T1').tier, 'low');
+  const forged = tierItem(t, [{ id: 'T1', steps: JS_STEPS, forge: true }]);
+  writeSwitch(forged.dir, switchOf());
+  const r = runCompliance(forged, forged.input(forged.calls), hubPane);
+  assert.equal(r.status, 2, r.stderr);
+  assert.deepEqual(gateOnly(r).filter((l) => l.includes(' refused: ')), [refusedLine('T1', 'missing audits/T1-codex.md')]);
+  assert.deepEqual(closedIds(forged), []);
+});
+
+test('CG.i log mode: the close row is written as today and each gap is one `would refuse` line and log row', (t) => {
+  const w = gateWorld(t, { switchText: switchOf('log'), rows: [gateRow('T1', daysFromToday(-1), 'landed')], reports: { 'T1-validator.md': gateText() } });
+  const r = runGate(w);
+  assert.equal(r.status, 0, r.stderr);
+  const messages = [refusedLine('T1', 'missing audits/T1-codex.md'), refusedLine('T1', 'the row names no delivered: <sha or digest>')];
+  assert.deepEqual(gateOnly(r), [...messages.map((m) => `would refuse: ${m}`), recorded('T1', SAMPLE)]);
+  assert.deepEqual(closedIds(w), ['T1']);
+  const entries = complianceLog(w).filter((x) => x.check === 'would refuse');
+  assert.deepEqual(entries.map((x) => ({ ...x, time: typeof x.time })), messages.map((detail) => ({ time: 'string', mode: 'log', item: SAMPLE, task: 'T1', check: 'would refuse', detail })));
+  const next = runGate(w);
+  assert.equal(next.status, 0, next.stderr);
+  assert.equal(next.stderr, '');
+});
+
+test('CG.j a switch file that cannot be used is one line and today\'s behaviour', (t) => {
+  const bad = ['{nope', 'null', '[]', JSON.stringify({ mode: 'warn', since: today }), JSON.stringify({ mode: 'enforce' }), JSON.stringify({ mode: 'enforce', since: '2026-02-30' }), JSON.stringify({ mode: 'enforce', since: 'yesterday' })];
+  for (const switchText of bad) {
+    const w = gateWorld(t, { switchText, rows: [gateRow('T1'), gateRow('T2', daysFromToday(-1))], reports: {} });
+    const r = runGate(w);
+    assert.equal(r.status, 0, `${switchText}: ${r.stderr}`);
+    assert.equal(lines(r).filter((l) => l.startsWith(`task-close-check: close gate of ${SAMPLE} ignored: `)).length, 1, `${switchText}: ${r.stderr}`);
+    assert.ok(!r.stderr.includes('refuse'), `${switchText}: ${r.stderr}`);
+    assert.deepEqual(closedIds(w), ['T1'], switchText);
+  }
+});
+
+test('CG.k a switch file written with a byte order mark applies', (t) => {
+  assertRefused(t, { switchText: `﻿${switchOf()}\r\n`, reports: {} }, ['missing audits/T1-validator.md', 'missing audits/T1-codex.md']);
+});
+
+test('CG.l without a switch file the gate is silent and an older done row gets no close row', (t) => {
+  const w = gateWorld(t, { switchText: null, rows: [gateRow('T1'), gateRow('T2', daysFromToday(-1))], reports: {} });
+  const r = runGate(w);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(gateOnly(r), [recorded('T1', SAMPLE)]);
+  assert.deepEqual(closedIds(w), ['T1']);
+});
+
+test('CG.m KAIZEN_COMPLIANCE=off wins over the switch file', (t) => {
+  const w = gateWorld(t, { rows: [gateRow('T1'), gateRow('T2', daysFromToday(-1))], reports: {} });
+  const r = runGate(w, { env: { KAIZEN_COMPLIANCE: 'off' } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(lines(r), [recorded('T1', SAMPLE)]);
+});
+
+test('CG.n a worker pane writes no close row for a gated item and refuses nothing', (t) => {
+  for (const mode of ['enforce', 'log']) {
+    const w = gateWorld(t, { switchText: switchOf(mode), rows: [gateRow('T1'), gateRow('T2', daysFromToday(-1))], reports: {} });
+    const r = runGate(w, { env: { KAIZEN_ROLE: 'worker' } });
+    assert.equal(r.status, 0, `${mode}: ${r.stderr}`);
+    assert.ok(!r.stderr.includes('refuse'), `${mode}: ${r.stderr}`);
+    assert.deepEqual(closedIds(w), [], mode);
+  }
+});
+
+const gateFailed = (r) => lines(r).filter((l) => l.startsWith(`task-close-check: close gate of T1 in ${SAMPLE} failed: `));
+
+test('CG.o a report that cannot be read is the gate\'s own failure: enforce writes no close row and never blocks, log closes', (t) => {
+  const reports = { ...BOTH, 'T1-validator.md': null };
+  const w = gateWorld(t, { reports });
+  for (const stop of ['first', 'next']) {
+    const r = runGate(w);
+    assert.equal(r.status, 0, `${stop}: ${r.stderr}`);
+    assert.equal(gateFailed(r).length, 1, `${stop}: ${r.stderr}`);
+    assert.deepEqual(closedIds(w), [], stop);
+  }
+  const logged = gateWorld(t, { switchText: switchOf('log'), reports });
+  const r = runGate(logged);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(gateFailed(r).length, 1, r.stderr);
+  assert.deepEqual(closedIds(logged), ['T1']);
+});
+
+test('CG.p a compliance module that does not load is the gate\'s own failure too', (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-close-check-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const here = path.dirname(script);
+  for (const rel of ['hooks/task-close-check/task-close-check.mjs', 'hooks/lib/board-rows.mjs', 'hooks/lib/item-ledger.mjs', 'tools/metrics/ledger.mjs', 'tools/metrics/instructions.mjs', 'hooks/lib/guard-core.mjs', 'hooks/lib/token-shapes.mjs']) {
+    fs.mkdirSync(path.dirname(path.join(tmp, rel)), { recursive: true });
+    fs.copyFileSync(path.join(here, '..', '..', rel), path.join(tmp, rel));
+  }
+  fs.mkdirSync(path.join(tmp, 'tools', 'compliance'), { recursive: true });
+  for (const name of ['compliance.mjs', 'readme-status.mjs']) fs.writeFileSync(path.join(tmp, 'tools', 'compliance', name), 'this is not javascript (\n');
+  const hook = path.join(tmp, 'hooks/task-close-check/task-close-check.mjs');
+  for (const [mode, expected] of [['enforce', []], ['log', ['T1']]]) {
+    const w = gateWorld(t, { switchText: switchOf(mode) });
+    const r = runGate(w, { hook });
+    assert.equal(r.status, 0, `${mode}: ${r.stderr}`);
+    assert.equal(gateFailed(r).length, 1, `${mode}: ${r.stderr}`);
+    assert.deepEqual(closedIds(w), expected, mode);
+  }
+});
+
+test('CG.q on a gated item the older compliance step only prints, and drops its reports and gate lines', (t) => {
+  const stepLines = (r) => lines(r).filter((l) => l.startsWith('task-close-check: compliance 001 - Sample T1 '));
+  // A close the gate accepts: the step still names the missing ledger rows, and exits 0 even under enforce.
+  const clean = gateWorld(t);
+  const ok = runGate(clean, { env: { KAIZEN_COMPLIANCE: 'enforce' } });
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.ok(stepLines(ok).includes('task-close-check: compliance 001 - Sample T1 ledger: no task row'), ok.stderr);
+  // The second pass of enforce, over the rows the session edited, is print only too: a passing recheck is not contradicted.
+  const w = gateWorld(t, { reports: { 'T1-validator.md': failGate(), 'T1-codex.md': failGate(), 'T1-recheck.md': gateText() } });
+  const calls = [toolUse('Edit', { file_path: path.join(w.dir, 'STATUS.md'), old_string: 'x', new_string: gateRow('T1') }), toolUse('mcp__engram__mem_save', { title: 'x' })];
+  const r = runGate(w, { input: w.input(calls), env: { KAIZEN_COMPLIANCE: 'enforce' } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(!stepLines(r).some((l) => / T1 (gate|reports): /.test(l)), r.stderr);
+  // Log mode of the gate: the step adds no reports or gate line either.
+  const logged = gateWorld(t, { switchText: switchOf('log'), reports: { 'T1-validator.md': 'ok' } });
+  const l = runGate(logged);
+  assert.ok(!stepLines(l).some((x) => / T1 (gate|reports): /.test(x)), l.stderr);
+  assert.ok(l.stderr.includes('would refuse: '), l.stderr);
+});
+
+test('CG.r enforce: a refusal stands when the transcript cannot be read, and follows the report nudge of an edited row', (t) => {
+  const w = gateWorld(t, { reports: {} });
+  const unreadable = runGate(w, { input: { ...w.input(), transcript_path: path.join(w.dir, 'absent.jsonl') } });
+  assert.equal(unreadable.status, 2, unreadable.stderr);
+  assert.ok(lines(unreadable).includes(refusedLine('T1', 'missing audits/T1-validator.md')), unreadable.stderr);
+  const status = path.join(w.dir, 'STATUS.md');
+  const calls = [toolUse('Edit', { file_path: status, old_string: 'x', new_string: gateRow('T1') }), toolUse('mcp__engram__mem_save', { title: 'x' })];
+  const both = runGate(w, { input: w.input(calls) });
+  assert.equal(both.status, 2, both.stderr);
+  assert.deepEqual(gateOnly(both), [`${status}: task T1 is done but audits/T1-validator.md is missing`, `${status}: task T1 is done but audits/T1-codex.md is missing`, STOP_LINE,
+    refusedLine('T1', 'missing audits/T1-validator.md'), refusedLine('T1', 'missing audits/T1-codex.md'), FIX_LINE]);
+});
+
+test('CG.s every done row of a repeated id is checked, and their delivered values must be the same work', (t) => {
+  const second = (detail) => gateRow('T1', today, detail);
+  assertRefused(t, { rows: [gateRow('T1'), second('landed')] }, ['the row names no delivered: <sha or digest>']);
+  const differ = 'the board holds 2 done rows for T1 with different delivered values';
+  const other = ['audits/T1-validator.md candidate aaaaaaa is not the delivered bbbbbbb', 'audits/T1-codex.md candidate aaaaaaa is not the delivered bbbbbbb'];
+  assertRefused(t, { rows: [gateRow('T1'), second('delivered: bbbbbbb')] }, [...other, differ]);
+  assertRefused(t, { rows: [second('delivered: bbbbbbb'), gateRow('T1')] }, [...other, differ]);
+  // Two longer names that each match the reports and not each other.
+  assertRefused(t, { rows: [second('delivered: aaaaaaa1'), second('delivered: aaaaaaa2')] }, [differ]);
+  // A gap both rows share is one line.
+  assertRefused(t, { rows: [gateRow('T1'), gateRow('T1')], reports: {} }, ['missing audits/T1-validator.md', 'missing audits/T1-codex.md']);
+  // Short and full name of one commit, and a row the gate does not take, do not differ.
+  assertClosed(t, { rows: [gateRow('T1'), second('delivered: aaaaaaa0123')] });
+  assertClosed(t, { rows: [gateRow('T1'), gateRow('T1', daysFromToday(-5), 'delivered: bbbbbbb')] });
+});
+
+const notRead = (why) => `task-close-check: close gate of ${SAMPLE} not read: metrics/close-gate.json (${why}); no close row is written at this stop`;
+const rowsOf = (w, check) => complianceLog(w).filter((x) => x.check === check).map((x) => ({ ...x, time: typeof x.time }));
+const logged = (mode, task, check, detail) => ({ time: 'string', mode, item: SAMPLE, task, check, detail });
+const switchFile = (w) => path.join(w.dir, 'metrics', 'close-gate.json');
+
+test('CG.t a switch file that exists and cannot be read writes no close row at all, and the next stop tries again', (t) => {
+  // T1 is done today, which an absent switch would close; T2 is one the gate takes.
+  const w = gateWorld(t, { switchText: null, rows: [gateRow('T1'), gateRow('T2', daysFromToday(-1))], reports: { ...BOTH, 'T2-validator.md': gateText(), 'T2-codex.md': gateText() } });
+  fs.mkdirSync(switchFile(w), { recursive: true });
+  for (const stop of ['first', 'next']) {
+    const r = runGate(w);
+    assert.equal(r.status, 0, `${stop}: ${r.stderr}`);
+    assert.deepEqual(gateOnly(r), [notRead('EISDIR')], stop);
+    assert.deepEqual(closedIds(w), [], stop);
+  }
+  assert.deepEqual(rowsOf(w, 'switch'), [logged('unknown', '-', 'switch', notRead('EISDIR')), logged('unknown', '-', 'switch', notRead('EISDIR'))]);
+  // The older step stays print only on such an item: it never blocks the stop.
+  const calls = [toolUse('Edit', { file_path: path.join(w.dir, 'STATUS.md'), old_string: 'x', new_string: gateRow('T1') }), toolUse('mcp__engram__mem_save', { title: 'x' })];
+  const enforced = runGate(w, { input: w.input(calls), env: { KAIZEN_COMPLIANCE: 'enforce' } });
+  assert.equal(enforced.status, 0, enforced.stderr);
+  assert.deepEqual(closedIds(w), []);
+  // A worker pane prints the line and writes nothing.
+  const before = fs.readFileSync(w.log, 'utf8');
+  const worker = runGate(w, { env: { KAIZEN_ROLE: 'worker' } });
+  assert.equal(worker.status, 0, worker.stderr);
+  assert.deepEqual(gateOnly(worker), [notRead('EISDIR')]);
+  assert.deepEqual(closedIds(w), []);
+  assert.equal(fs.readFileSync(w.log, 'utf8'), before);
+  // Readable again: the next stop checks the rows.
+  fs.rmSync(switchFile(w), { recursive: true });
+  writeSwitch(w.dir, switchOf());
+  const r = runGate(w);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(closedIds(w), ['T1', 'T2']);
+});
+
+test('CG.u a switch file that is a link, or lies outside the item, counts as one that cannot be read', (t) => {
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-gate-outside-'));
+  t.after(() => fs.rmSync(outside, { recursive: true, force: true }));
+  // The whole metrics folder, ledger included, is a junction out of the item.
+  const moved = gateWorld(t, { reports: {} });
+  const metrics = path.join(moved.dir, 'metrics');
+  fs.cpSync(metrics, path.join(outside, 'metrics'), { recursive: true });
+  fs.rmSync(metrics, { recursive: true });
+  fs.symlinkSync(path.join(outside, 'metrics'), metrics, 'junction');
+  const before = fs.readFileSync(path.join(outside, 'metrics', 'ledger.jsonl'), 'utf8');
+  const r = runGate(moved);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(gateOnly(r), [notRead('is a link')]);
+  assert.equal(fs.readFileSync(path.join(outside, 'metrics', 'ledger.jsonl'), 'utf8'), before);
+  // The file alone is a link.
+  const linked = gateWorld(t, { switchText: null, reports: {} });
+  fs.writeFileSync(path.join(outside, 'switch.json'), switchOf('log'));
+  try { fs.symlinkSync(path.join(outside, 'switch.json'), switchFile(linked), 'file'); } catch (e) { if (e.code === 'EPERM') return t.skip('no right to create a file link'); throw e; }
+  const l = runGate(linked);
+  assert.equal(l.status, 0, l.stderr);
+  assert.deepEqual(gateOnly(l), [notRead('is a link')]);
+  assert.deepEqual(closedIds(linked), []);
+});
+
+test('CG.v an unusable switch file and a failed gate each add one row to the compliance log', (t) => {
+  const bad = gateWorld(t, { switchText: '{nope' });
+  const r = runGate(bad);
+  const ignored = lines(r).filter((l) => l.startsWith(`task-close-check: close gate of ${SAMPLE} ignored: `));
+  assert.equal(ignored.length, 1, r.stderr);
+  assert.deepEqual(rowsOf(bad, 'switch'), [logged('unknown', '-', 'switch', ignored[0])]);
+  for (const mode of ['enforce', 'log']) {
+    const w = gateWorld(t, { switchText: switchOf(mode), reports: { ...BOTH, 'T1-recheck.md': gateText(), 'T1-codex.md': null } });
+    const failed = runGate(w);
+    assert.equal(failed.status, 0, `${mode}: ${failed.stderr}`);
+    const line = `task-close-check: close gate of T1 in ${SAMPLE} failed: audits/T1-codex.md cannot be read: not a regular file`;
+    assert.deepEqual(gateFailed(failed), [line], mode);
+    assert.deepEqual(closedIds(w), mode === 'log' ? ['T1'] : [], mode);
+    assert.deepEqual(rowsOf(w, 'gate failed'), [logged(mode, 'T1', 'gate failed', line)], mode);
+  }
+});
+
+test('CG.w the same refusal of a task is logged once a day and printed at every stop', (t) => {
+  const w = gateWorld(t, { reports: {} });
+  const messages = [refusedLine('T1', 'missing audits/T1-validator.md'), refusedLine('T1', 'missing audits/T1-codex.md')];
+  const expected = messages.map((m) => logged('enforce', 'T1', 'refused', m));
+  for (const input of [w.input(), w.input(), w.input([], { stop_hook_active: true })]) {
+    const r = runGate(w, { input });
+    assert.deepEqual(gateOnly(r), [...messages, FIX_LINE]);
+  }
+  assert.deepEqual(rowsOf(w, 'refused'), expected);
+  // A row of an earlier day does not stand for today, and a damaged line is passed over.
+  const earlier = new Date(Date.now() - 3 * 86400000).toISOString();
+  fs.writeFileSync(w.log, `not json\nnull\n${complianceLog(w).map((x) => JSON.stringify({ ...x, time: earlier })).join('\n')}\n`);
+  runGate(w);
+  runGate(w);
+  const rows = fs.readFileSync(w.log, 'utf8').split('\n').filter((l) => l.startsWith('{')).map((l) => JSON.parse(l)).filter((x) => x.check === 'refused');
+  assert.deepEqual(rows.map((x) => x.detail), [...messages, ...messages]);
+});
+
+test('CG.x a proven low tier still reads the second auditor report: a FAIL in it refuses the close', (t) => {
+  const w = tierItem(t, [{ id: 'T1' }]);
+  writeSwitch(w.dir, switchOf());
+  const sha = /candidate: ([0-9a-f]+)/.exec(fs.readFileSync(path.join(w.dir, 'audits', 'T1-validator.md'), 'utf8'))[1];
+  fs.writeFileSync(path.join(w.dir, 'audits', 'T1-codex.md'), failGate('F1', sha));
+  const r = runCompliance(w, w.input(w.calls), { KAIZEN_ROLE: '' });
+  assert.equal(r.status, 2, r.stderr);
+  assert.deepEqual(gateOnly(r).filter((l) => l.includes(' refused: ')), [refusedLine('T1', saysFail('audits/T1-codex.md'))]);
+  assert.deepEqual(closedIds(w), []);
+});
+
+test('CG.y a board without a Detail column names no delivered work, whatever its other cells say', (t) => {
+  const w = gateWorld(t);
+  fs.writeFileSync(path.join(w.dir, 'STATUS.md'), ['# Board', '', '| Task | State | Validator | Updated |', '| --- | --- | --- | --- |', `| T1 Export | done | \`npm test\` delivered: aaaaaaa | ${today} |`, ''].join('\n'));
+  const r = runGate(w);
+  assert.equal(r.status, 2, r.stderr);
+  assert.deepEqual(gateOnly(r), [refusedLine('T1', 'the row names no delivered: <sha or digest>'), FIX_LINE]);
+  assert.deepEqual(closedIds(w), []);
+});

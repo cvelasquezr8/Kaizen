@@ -811,3 +811,156 @@ test('negative: a 64-hex low candidate is tier file unreadable', (t) => {
   assert.ok(gapLines(r).includes('GAP T1 tier: tier file unreadable'), r.stdout);
   assert.ok(gapLines(r).includes('GAP T1 reports: missing audits/T1-codex.md'), r.stdout);
 });
+
+test('close gate: a legacy root report counts as the required report, and the gaps come back without a prefix', (t) => {
+  const w = world(t, { reports: [], legacy: ['audits-T1-validator.md', 'audits-T1-codex.md'] });
+  const facts = { row: taskRow('T1'), detail: 'delivered: aaaaaaa', ledger: [] };
+  assert.deepEqual(mod.closeGate(w.dir, 'T1', facts), []);
+  assert.deepEqual(mod.closeGate(w.dir, 'T1', { ...facts, detail: '' }), ['the row names no delivered: <sha or digest>']);
+});
+
+const PASSED = gateText();
+const FAILED = gateText('aaaaaaa', { status: 'FAIL', blocking: 'yes', blockers: 'F1' });
+const BOTH_PASS = { 'T1-validator.md': PASSED, 'T1-codex.md': PASSED };
+const saysFail = (report) => `${report} says FAIL (blockers F1) and no later recheck clears it`;
+// An item whose reports are exactly these (name -> text): `reports` in audits/, `legacy` at the item root.
+const gateItem = (t, { reports = BOTH_PASS, legacy = {} } = {}) => world(t, { reports: Object.keys(reports), legacy: Object.keys(legacy), texts: { ...reports, ...legacy } });
+const gapsOf = (w, detail = 'delivered: aaaaaaa') => mod.closeGate(w.dir, 'T1', { row: taskRow('T1'), detail, ledger: [] });
+
+test('close gate: every name of a report is read, so no name hides a FAIL in another', (t) => {
+  for (const name of ['audits-T1-codex.md', 'audits-T1-validator.md']) {
+    assert.deepEqual(gapsOf(gateItem(t, { legacy: { [name]: FAILED } })), [saysFail(name)], name);
+  }
+  // Two legacy files of one kind.
+  const two = gateItem(t, { reports: { 'T1-validator.md': PASSED }, legacy: { 'audits-T1-codex.md': PASSED, 'audits-T1-T2-codex.md': FAILED } });
+  assert.deepEqual(gapsOf(two), [saysFail('audits-T1-T2-codex.md')]);
+});
+
+test('close gate: a required report needs a well-formed block, also once a recheck exists', (t) => {
+  const cases = [
+    ['notes only', 'no kaizen-gate block in audits/T1-codex.md'],
+    ['', 'no kaizen-gate block in audits/T1-codex.md'],
+    [gateText('aaaaaaa', { status: 'MAYBE' }), 'malformed kaizen-gate block in audits/T1-codex.md: bad status: MAYBE'],
+    [gateText('aaaaaaa', { blocking: 'yes', blockers: 'F1' }), 'malformed kaizen-gate block in audits/T1-codex.md: status PASS with blocking yes'],
+  ];
+  for (const [text, gap] of cases) assert.deepEqual(gapsOf(gateItem(t, { reports: { ...BOTH_PASS, 'T1-codex.md': text, 'T1-recheck.md': PASSED } })), [gap], gap);
+});
+
+test('close gate: a report that is not a readable file fails the gate and is named, with or without a recheck', (t) => {
+  for (const rel of ['audits/T1-validator.md', 'audits/T1-codex.md', 'audits/T1-panel.md', 'audits/T1-recheck.md', 'audits-T1-codex.md']) {
+    for (const recheck of [{}, { 'T1-recheck.md': PASSED }]) {
+      const w = gateItem(t, { reports: { ...BOTH_PASS, ...recheck } });
+      fs.rmSync(path.join(w.dir, rel), { force: true });
+      fs.mkdirSync(path.join(w.dir, rel));
+      assert.throws(() => gapsOf(w), { message: `${rel} cannot be read: not a regular file` }, `${rel} ${Object.keys(recheck)}`);
+    }
+  }
+});
+
+test('close gate: reports that name different candidates are a gap, also when each matches the delivered one', (t) => {
+  const two = gateItem(t, { reports: { 'T1-validator.md': gateText('aaaaaaa1'), 'T1-codex.md': gateText('aaaaaaa2') } });
+  assert.deepEqual(gapsOf(two), ['audits/T1-validator.md and audits/T1-codex.md gates name different candidates: aaaaaaa1 and aaaaaaa2']);
+  // A short candidate matches both of two longer ones that differ.
+  const three = gateItem(t, { reports: { 'T1-validator.md': PASSED, 'T1-codex.md': gateText('aaaaaaa1'), 'T1-critic.md': gateText('aaaaaaa2') } });
+  assert.deepEqual(gapsOf(three), ['audits/T1-codex.md and audits/T1-critic.md gates name different candidates: aaaaaaa1 and aaaaaaa2']);
+  // The short and the long name of one commit are not different.
+  assert.deepEqual(gapsOf(gateItem(t, { reports: { 'T1-validator.md': PASSED, 'T1-codex.md': gateText('aaaaaaa1') } })), []);
+});
+
+// A folder outside the item holding these files (name -> text).
+function outsideFolder(t, files) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-gate-outside-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  for (const [name, text] of Object.entries(files)) fs.writeFileSync(path.join(dir, name), text);
+  return dir;
+}
+const linked = (report) => `missing ${report}: is a link`;
+
+test('close gate: an audits folder that is a junction is not read', (t) => {
+  const w = gateItem(t, { reports: {} });
+  fs.rmSync(path.join(w.dir, 'audits'), { recursive: true });
+  fs.symlinkSync(outsideFolder(t, BOTH_PASS), path.join(w.dir, 'audits'), 'junction');
+  assert.deepEqual(gapsOf(w), [linked('audits/T1-validator.md'), linked('audits/T1-codex.md')]);
+  // A real legacy file does not make up for the folder.
+  fs.writeFileSync(path.join(w.dir, 'audits-T1-codex.md'), PASSED);
+  assert.deepEqual(gapsOf(w), [linked('audits/T1-validator.md'), linked('audits/T1-codex.md')]);
+});
+
+test('close gate: a report that is a link is not read, wherever it points', (t) => {
+  const out = outsideFolder(t, { 'pass.md': PASSED });
+  // Returns false where the account has no right to create a file link.
+  const link = (w, rel, target = path.join(out, 'pass.md')) => {
+    fs.rmSync(path.join(w.dir, rel), { force: true });
+    try { fs.symlinkSync(target, path.join(w.dir, rel), 'file'); } catch (e) { if (e.code === 'EPERM') return false; throw e; }
+    return true;
+  };
+  const codex = gateItem(t);
+  if (!link(codex, 'audits/T1-codex.md')) return t.skip('no right to create a file link');
+  assert.deepEqual(gapsOf(codex), [linked('audits/T1-codex.md')]);
+  // A link to a file of the same item, a link to nothing, a panel report and a legacy file.
+  const inside = gateItem(t);
+  link(inside, 'audits/T1-codex.md', path.join(inside.dir, 'audits', 'T1-validator.md'));
+  assert.deepEqual(gapsOf(inside), [linked('audits/T1-codex.md')]);
+  const dangling = gateItem(t);
+  link(dangling, 'audits/T1-codex.md', path.join(out, 'absent.md'));
+  assert.deepEqual(gapsOf(dangling), [linked('audits/T1-codex.md')]);
+  for (const rel of ['audits/T1-panel.md', 'audits-T1-codex.md']) {
+    const w = gateItem(t);
+    link(w, rel);
+    assert.deepEqual(gapsOf(w), [linked(rel)], rel);
+  }
+  // A linked recheck clears nothing.
+  const recheck = gateItem(t, { reports: { ...BOTH_PASS, 'T1-codex.md': FAILED } });
+  link(recheck, 'audits/T1-recheck.md');
+  assert.deepEqual(gapsOf(recheck), [linked('audits/T1-recheck.md'), saysFail('audits/T1-codex.md')]);
+});
+
+test('close gate: a lens report is read whatever its lens name holds', (t) => {
+  for (const name of ['T1-panel-data-loss.md', 'T1-panel-perf2.md', 'T1-panel-Tests.md', 'T1-panel-a_b.v 2.md']) {
+    assert.deepEqual(gapsOf(gateItem(t, { reports: { ...BOTH_PASS, [name]: FAILED } })), [saysFail(`audits/${name}`)], name);
+  }
+});
+
+// Sets the modification time of a file of the item, in seconds.
+const writtenAt = (w, rel, seconds) => fs.utimesSync(path.join(w.dir, rel), seconds, seconds);
+const after = (report) => `${report} says FAIL after the latest recheck`;
+
+test('close gate: a recheck does not clear a FAIL written after it', (t) => {
+  const w = gateItem(t, { reports: { ...BOTH_PASS, 'T1-codex.md': FAILED, 'T1-recheck.md': PASSED } });
+  writtenAt(w, 'audits/T1-codex.md', 1000);
+  writtenAt(w, 'audits/T1-recheck.md', 2000);
+  assert.deepEqual(gapsOf(w), []);
+  writtenAt(w, 'audits/T1-codex.md', 2000);
+  assert.deepEqual(gapsOf(w), [], 'the same time is not later');
+  writtenAt(w, 'audits/T1-codex.md', 2001);
+  assert.deepEqual(gapsOf(w), [after('audits/T1-codex.md')]);
+  // The latest recheck by number is the one that counts.
+  fs.writeFileSync(path.join(w.dir, 'audits', 'T1-recheck-r2.md'), PASSED);
+  writtenAt(w, 'audits/T1-recheck-r2.md', 3000);
+  writtenAt(w, 'audits/T1-recheck.md', 500);
+  assert.deepEqual(gapsOf(w), []);
+  // Every first-round name, a legacy one included.
+  for (const rel of ['audits/T1-validator.md', 'audits/T1-critic.md', 'audits/T1-panel-tests.md', 'audits-T1-codex.md']) {
+    const late = gateItem(t, { reports: { ...BOTH_PASS, 'T1-recheck.md': PASSED } });
+    fs.writeFileSync(path.join(late.dir, rel), FAILED);
+    writtenAt(late, 'audits/T1-recheck.md', 2000);
+    writtenAt(late, rel, 3000);
+    assert.deepEqual(gapsOf(late), [after(rel)], rel);
+  }
+});
+
+test('close gate: a lens report with a broken block written after the recheck is a gap, an older one is not', (t) => {
+  const w = gateItem(t, { reports: { ...BOTH_PASS, 'T1-panel.md': gateText('aaaaaaa', { status: 'MAYBE' }), 'T1-recheck.md': PASSED } });
+  writtenAt(w, 'audits/T1-recheck.md', 2000);
+  writtenAt(w, 'audits/T1-panel.md', 1000);
+  assert.deepEqual(gapsOf(w), []);
+  writtenAt(w, 'audits/T1-panel.md', 3000);
+  assert.deepEqual(gapsOf(w), ['malformed kaizen-gate block in audits/T1-panel.md: bad status: MAYBE']);
+});
+
+test('the recheck agent ends its report with the gate block, in the words of the validator agent', () => {
+  const agent = (name) => fs.readFileSync(fileURLToPath(new URL(`../../agents/${name}.md`, import.meta.url)), 'utf8').replace(/\r/g, '');
+  const validator = agent('validator');
+  const block = validator.slice(validator.indexOf('End the report with this block')).trimEnd();
+  assert.ok(agent('review-validator').includes(block), 'agents/review-validator.md holds no such block');
+});

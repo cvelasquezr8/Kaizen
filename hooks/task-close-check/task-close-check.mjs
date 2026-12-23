@@ -17,7 +17,9 @@
 // Exit 2 with one gap per stderr line makes the agent keep working; it nudges once (stop_hook_active ends the loop).
 // Any failure of the hook itself exits 0 with a message on stderr: it never blocks on its own error.
 // Before those checks, on every Stop event, it writes the missing `close` ledger row of each `done` row updated today in the
-// items of this session (see recordCloses); that step never changes the exit code or the messages above.
+// items of this session (see recordCloses); that step never changes the exit code or the messages above, except for an item
+// with `metrics/close-gate.json`: there a done row whose audit record is incomplete is reported (mode `log`) or gets no close
+// row and exits 2 (mode `enforce`).
 // Then the compliance step (see complianceStep) syncs the README status of those items and checks each close it recorded:
 // by default a gap is one stderr line and one log line; with KAIZEN_COMPLIANCE=enforce the gaps also join the gaps above,
 // with KAIZEN_COMPLIANCE=off the whole step (README sync and checks) is skipped. The same step checks the closing record of
@@ -137,14 +139,107 @@ function comparison(estimateVsActual, rows, close) {
   try { const text = estimateVsActual(rows, close); return text ? `; ${text}` : ''; } catch { return ''; }
 }
 
+// The close gate switch of an item, `metrics/close-gate.json`: { mode: log|enforce, since: YYYY-MM-DD }. No file, or
+// KAIZEN_COMPLIANCE=off, is no gate; a file that reads but cannot be used is one stderr line and no gate either. A file that is
+// there and cannot be read is `{ unreadable: true }`: the mode is unknown, so the item gets no close row at this Stop.
+const switches = new Map();
+const isDate = (s) => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s) && !Number.isNaN(Date.parse(s)) && new Date(s).toISOString().startsWith(s);
+// The switch text, never read through a link or from outside the item folder.
+function switchText(dir) {
+  const file = path.join(dir, 'metrics', 'close-gate.json');
+  const link = fs.lstatSync(file).isSymbolicLink();
+  const to = link ? '' : path.relative(fs.realpathSync(dir), fs.realpathSync(file));
+  if (link || to.startsWith('..') || path.isAbsolute(to)) throw Object.assign(new Error('is a link'), { code: 'is a link' });
+  return fs.readFileSync(file, 'utf8');
+}
+// One stderr line about the switch of an item, and its log row; a worker pane writes nothing.
+function switchProblem(name, line) {
+  console.error(line);
+  if (process.env.KAIZEN_ROLE !== 'worker') logLine('unknown', name, '-', 'switch', line);
+}
+function closeGateSwitch(dir, name) {
+  if (compliance === 'off') return null;
+  const key = realOrNull(dir) ?? dir;
+  if (switches.has(key)) return switches.get(key);
+  let found = null;
+  let text;
+  try {
+    text = switchText(dir);
+  } catch (err) {
+    // ENOTDIR: `metrics` is not a folder, so there is no switch file either.
+    if (err.code !== 'ENOENT' && err.code !== 'ENOTDIR') {
+      found = { unreadable: true };
+      switchProblem(name, `task-close-check: close gate of ${name} not read: metrics/close-gate.json (${err.code ?? oneLine(err.message)}); no close row is written at this stop`);
+    }
+  }
+  if (text !== undefined) {
+    try {
+      // A byte order mark is what Windows PowerShell writes.
+      const { mode, since } = JSON.parse(text.replace(/^\uFEFF/, '')) ?? {};
+      if (mode !== 'log' && mode !== 'enforce') throw new Error('mode is not log or enforce');
+      if (!isDate(since)) throw new Error('since is not a YYYY-MM-DD date');
+      found = { mode, since };
+    } catch (err) {
+      switchProblem(name, `task-close-check: close gate of ${name} ignored: ${oneLine(err.message)}`);
+    }
+  }
+  switches.set(key, found);
+  return found;
+}
+
+// The refusals already logged today, read from the log at the first one: the same refusal of the same task is one row a day.
+let loggedToday;
+function logRefusal(mode, item, task, check, detail) {
+  if (!loggedToday) {
+    loggedToday = new Set();
+    let past = [];
+    try { past = fs.readFileSync(logFile, 'utf8').split('\n'); } catch { /* no log yet */ }
+    for (const line of past) {
+      try {
+        const x = JSON.parse(line);
+        if (localDate(new Date(x.time)) === localDate()) loggedToday.add(`${x.check}\n${x.detail}`);
+      } catch { /* a damaged line stands for no refusal */ }
+    }
+  }
+  const key = `${check}\n${detail}`;
+  if (loggedToday.has(key)) return;
+  loggedToday.add(key);
+  logLine(mode, item, task, check, detail);
+}
+
+// Runs the close gate of one done row. True when its close row is to be written: always in log mode, where each gap is a
+// `would refuse` line, and in enforce mode only without a gap. A gate that fails itself writes no close row under enforce,
+// so the next Stop tries again, and never changes the exit code.
+function passesGate(checker, mode, { dir, name, id, rows, ledger }) {
+  let gaps;
+  try {
+    if (checker.loadError) throw checker.loadError;
+    // Every done row of the id is checked; a gap they share is one line.
+    gaps = [...new Set(rows.flatMap(({ row, detail }) => checker.closeGate(dir, id, { row, detail, ledger })))];
+    if (rows.length > 1 && checker.deliveredDiffer(rows.map((r) => r.detail))) gaps.push(`the board holds ${rows.length} done rows for ${id} with different delivered values`);
+  } catch (err) {
+    const line = `task-close-check: close gate of ${id} in ${name} failed: ${oneLine(err.message)}`;
+    console.error(line);
+    logLine(mode, name, id, 'gate failed', line);
+    return mode === 'log';
+  }
+  for (const gap of gaps) {
+    const message = `task-close-check: close of ${id} in ${name} refused: ${gap}`;
+    if (mode === 'enforce') refusals.push(message); else console.error(`would refuse: ${message}`);
+    logRefusal(mode, name, id, mode === 'enforce' ? 'refused' : 'would refuse', message);
+  }
+  return mode === 'log' || !gaps.length;
+}
+
 async function recordCloses() {
   const root = process.env.KAIZEN_ITEMS_ROOT;
   if (!root) return;
   try {
     const { readLedger, estimateVsActual } = await import('../../tools/metrics/ledger.mjs');
     const { recordInItem } = await import('../lib/item-ledger.mjs');
-    // A failure to load the tier reader leaves the close row without a tier field.
-    const tierOf = await import('../../tools/compliance/compliance.mjs').then((m) => m.tierOf, () => null);
+    // A failure to load the tier reader leaves the close row without a tier field, and is the close gate's own failure.
+    const checker = await import('../../tools/compliance/compliance.mjs').catch((err) => ({ loadError: err }));
+    const { tierOf } = checker;
     const rootReal = realOrNull(root);
     if (!rootReal) return;
     const inside = (real) => { const r = path.relative(rootReal, real); return !r.startsWith('..') && !path.isAbsolute(r); };
@@ -180,11 +275,26 @@ async function recordCloses() {
           if (!cols) continue;
           const work = { dir, name: e.name, sync: true, ids: [] };
           closeWork.push(work);
+          const gate = closeGateSwitch(dir, e.name);
+          // An unreadable switch writes no close row. A worker pane writes none for a gated item either: a row written there
+          // would end the gate for good.
+          if (gate && (gate.unreadable || process.env.KAIZEN_ROLE === 'worker')) continue;
           const closed = new Set(rows.filter((x) => x.kind === 'close').map((x) => x.task));
-          const ids = new Set(cols.rows
-            .filter((c) => plain(c[cols.state] ?? '') === 'done' && plain(c[cols.updated] ?? '') === today)
-            .map((c) => taskId(c[cols.task] ?? '')).filter((id) => id && !closed.has(id)));
+          const doneRows = cols.rows.filter((c) => plain(c[cols.state] ?? '') === 'done');
+          // With the switch, every done row updated on or after `since` is gated, all the rows of a repeated id together.
+          const gated = new Map();
+          for (const c of gate ? doneRows : []) {
+            const id = taskId(c[cols.task] ?? '');
+            const updated = plain(c[cols.updated] ?? '');
+            if (id && isDate(updated) && updated >= gate.since) gated.set(id, [...(gated.get(id) ?? []), c]);
+          }
+          const detailAt = cells(text.split(/\r?\n/)[cols.at]).map((c) => plain(c).toLowerCase()).indexOf('detail');
+          const ids = new Set([...gated.keys(), ...doneRows
+            .filter((c) => plain(c[cols.updated] ?? '') === today)
+            .map((c) => taskId(c[cols.task] ?? ''))].filter((id) => id && !closed.has(id)));
           for (const id of ids) {
+            const taken = gated.get(id)?.map((c) => ({ row: c.join(' '), detail: c[detailAt] ?? '' }));
+            if (taken && !passesGate(checker, gate.mode, { dir, name: e.name, id, rows: taken, ledger: rows })) continue;
             const fields = { task: id };
             try {
               const review = tierOf?.(dir, id, cols.rows.find((c) => taskId(c[cols.task] ?? '') === id && plain(c[cols.state] ?? '') === 'done')?.join(' ') ?? '', rows);
@@ -215,6 +325,8 @@ const hookRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'
 // Same rule as guardHome in hooks/lib/guard-core.mjs.
 const logFile = path.join(process.env.KAIZEN_GUARD_HOME || (fs.existsSync(path.join(hookRoot, 'manifest.json')) ? hookRoot : path.join(os.homedir(), '.claude', 'kaizen')), 'logs', 'compliance.jsonl');
 const enforceGaps = [];
+// Refusals of the close gate of items switched to enforce: they exit 2 on their own.
+const refusals = [];
 const reported = new Set();
 let tools;
 let logFailed = false;
@@ -249,9 +361,13 @@ function emitGap(text, item, task, check, detail, blocking = true) {
   if (reported.has(text)) return;
   reported.add(text);
   if (enforce && blocking) enforceGaps.push(text); else console.error(text);
+  logLine(enforce ? 'enforce' : 'log', item, task, check, detail);
+}
+
+function logLine(mode, item, task, check, detail) {
   try {
     fs.mkdirSync(path.dirname(logFile), { recursive: true });
-    fs.appendFileSync(logFile, `${JSON.stringify({ time: new Date().toISOString(), mode: enforce ? 'enforce' : 'log', item, task, check, detail })}\n`);
+    fs.appendFileSync(logFile, `${JSON.stringify({ time: new Date().toISOString(), mode, item, task, check, detail })}\n`);
   } catch (err) {
     if (!logFailed) console.error(`task-close-check: compliance log write failed: ${oneLine(err.message)}`);
     logFailed = true;
@@ -276,9 +392,12 @@ async function complianceStep(work) {
       }
       if (!ids.length) continue;
       const r = tools.checkItem(dir, { ids, onMissingScript: 'skip' });
+      // On a gated item the close gate owns the reports: this step only prints, without its reports and gate lines.
+      const gated = Boolean(closeGateSwitch(dir, name));
       for (const g of [...r.tasks.flatMap((t) => t.gaps.map((x) => ({ task: t.id, ...x }))), ...r.item.map((x) => ({ task: 'item', ...x }))]) {
+        if (gated && (g.check === 'reports' || g.check === 'gate')) continue;
         const text = g.check === 'skipped' ? `task-close-check: compliance ${name} item checks skipped: ${g.detail} (set KAIZEN_ROOT)` : `task-close-check: compliance ${name} ${g.task} ${g.check}: ${g.detail}`;
-        emitGap(text, name, g.task, g.check, g.detail, g.check !== 'skipped');
+        emitGap(text, name, g.task, g.check, g.detail, !gated && g.check !== 'skipped');
       }
     }
   } catch (err) {
@@ -289,18 +408,21 @@ async function complianceStep(work) {
 await recordCloses();
 await complianceStep(closeWork);
 
+const refusal = refusals.length ? [...refusals, 'Fix what is named; the close row is written only when nothing is refused.'] : [];
 if (input.stop_hook_active === true) {
   // Enforce cannot block this Stop, but its gaps are still shown: this is the only Stop that sees these closes.
-  if (enforceGaps.length) console.error(enforceGaps.join('\n'));
+  if (enforceGaps.length || refusal.length) console.error([...enforceGaps, ...refusal].join('\n'));
   process.exit(0);
 }
 if (transcriptError) {
   console.error(`task-close-check: cannot read the transcript: ${transcriptError.message}`);
-  process.exit(0);
+  // The close gate reads the board and the reports, not the transcript: its refusal stands.
+  if (refusal.length) console.error(refusal.join('\n'));
+  process.exit(refusal.length ? 2 : 0);
 }
 // A damaged line is reported but never blocks.
 if (malformed.length) console.error(`task-close-check: skipped ${malformed.length} malformed transcript line(s), first at line ${malformed.slice(0, 5).join(', ')}`);
-if (!statusEdits.size && !enforceGaps.length) process.exit(0);
+if (!statusEdits.size && !enforceGaps.length && !refusal.length) process.exit(0);
 
 const gaps = [];
 const counted = [];
@@ -362,7 +484,6 @@ gaps.push(...enforceGaps);
 const saveFile = counted.reduce((best, f) => (best === undefined || lastEditAt.get(f) > lastEditAt.get(best) ? f : best), undefined);
 if (saveFile !== undefined && lastSave < lastEditAt.get(saveFile)) gaps.push(`${saveFile}: no ${MEM_SAVE} call after the last STATUS.md edit`);
 
-if (gaps.length) {
-  console.error([...gaps, 'Before stopping: write each missing audit report (the validator report always, the codex report unless the task\'s tier file proves the low tier), add the closing record of a Change, save the task close with mem_save, or with the memory fallback when Engram is missing, then stop.'].join('\n'));
-  process.exit(2);
-}
+if (gaps.length) console.error([...gaps, 'Before stopping: write each missing audit report (the validator report always, the codex report unless the task\'s tier file proves the low tier), add the closing record of a Change, save the task close with mem_save, or with the memory fallback when Engram is missing, then stop.'].join('\n'));
+if (refusal.length) console.error(refusal.join('\n'));
+if (gaps.length || refusal.length) process.exit(2);
