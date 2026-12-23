@@ -80,9 +80,11 @@ function parseBoard(text, warnings, prefix = '') {
 function readEvents(itemDir, warnings) {
   const events = [];
   let bad = 0;
-  // Blank lines at the very end are not lines; a blank one before the end is a bad one.
-  const text = (readText(path.join(itemDir, 'hub', 'events.jsonl')) ?? '').trimEnd();
-  for (const line of text ? text.split(/\r?\n/) : []) {
+  const lines = (readText(path.join(itemDir, 'hub', 'events.jsonl')) ?? '').split(/\r?\n/);
+  // Blank lines at the very end are not lines; a blank one before the end is a bad one. Every other line stays as written:
+  // trimming it would let through what is not JSON.
+  while (lines.length && !lines.at(-1).trim()) lines.pop();
+  for (const line of lines) {
     try {
       const { time, event, task } = JSON.parse(line);
       if ([time, event, task].every((v) => typeof v === 'string')) events.push({ time, event, task });
@@ -159,7 +161,9 @@ function reportName(names, { base, round }) {
     .filter((n) => n.toLowerCase().startsWith(stem))
     .map((name) => ({ name, k: /^-r(\d+)\.md$/i.exec(name.slice(stem.length))?.[1] }))
     .filter((r) => r.k !== undefined)
-    .sort((a, b) => b.k - a.k);
+    // As BigInt: a number cannot tell every long round apart.
+    .map(({ name, k }) => ({ name, k: BigInt(k) }))
+    .sort((a, b) => (a.k < b.k) - (a.k > b.k));
   return rounds[0]?.name ?? named(`${stem}.md`);
 }
 

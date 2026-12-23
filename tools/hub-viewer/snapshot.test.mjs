@@ -191,6 +191,13 @@ test('report file', (t) => {
   fs.rmSync(path.join(fx.itemDir, 'audits', 't2-Worker-Report-r10.md'));
   fx.writeReport('T2-worker-report-r3.md', 'three');
   assert.deepEqual(report('777-T2'), [true, 'T2-worker-report-r3.md']);
+  // Rounds are compared exactly, past the integers a number can tell apart.
+  const [lower, higher] = ['T2-worker-report-r9007199254740992.md', 'T2-worker-report-r9007199254740993.md'];
+  for (const order of [[lower, higher], [higher, lower]]) {
+    for (const name of order) fs.rmSync(path.join(fx.itemDir, 'audits', name), { force: true });
+    for (const name of order) fx.writeReport(name, name);
+    assert.deepEqual(report('777-T2'), [true, higher]);
+  }
 
   fx.appendEvent('777-T1-r2', 'close', 2);
   fx.writeReport('T1-worker-report.md', 'first round');
@@ -226,6 +233,17 @@ test('events', (t) => {
   assert.deepEqual(snap(fx).warnings, ['1 bad event line']);
   fs.writeFileSync(eventsFile(fx), `${line(1)}\n\n  \r\n\n`);
   assert.deepEqual(snap(fx).warnings, []);
+
+  // Only blank lines are dropped at the end: the last line is parsed as written, other white space included.
+  const closing = JSON.stringify({ time: ago(1), run: null, event: 'close', task: '777-T9' });
+  const rejected = () => {
+    const { warnings, workers } = snap(fx);
+    return [warnings, workers.some((w) => w.task === '777-T9')];
+  };
+  fs.writeFileSync(eventsFile(fx), `${line(1)}\n${closing}\u00a0\n`);
+  assert.deepEqual(rejected(), [['1 bad event line'], false]);
+  fs.appendFileSync(eventsFile(fx), `${line(2)}\n`);
+  assert.deepEqual(rejected(), [['1 bad event line'], false]);
 
   fs.rmSync(eventsFile(fx));
   const none = snap(fx);
