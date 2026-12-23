@@ -72,6 +72,21 @@ Binding: the task row names what the close delivers in exactly one `delivered: <
 
 The parser is `readBlock(text, name, fields)`, exported by this tool and also used by the close hook for the `kaizen-close` record (an optional fourth argument names fields that may be absent; the record's `tier` is one): a fence line is exactly three backticks (plus the name for the opener; trailing spaces and a CR are allowed), only the last opener counts, and an unclosed fence, a malformed line, an unknown, repeated or missing field and a value its rule rejects are errors.
 
+## Findings block
+
+A verdicts file, `audits/<id>-verdicts-r<n>.md`, ends with the list of the round's merged findings, which the close gate turns into ledger rows:
+
+```kaizen-findings
+U1 CONFIRMED validator:F2,codex:F1
+U2 REFUTED codex:F3
+```
+
+Each non-blank line is `U<n>`, a verdict (`CONFIRMED`, `REFUTED`, `UNPROVEN` or `UNVERIFIED`) and the raw findings it merges as `<auditor>:<id>`, comma-separated with no spaces; or the block is the single line `none`. `<auditor>` is a role of `auditor_roles` in `tools/metrics/config.json` (`validator`, `codex`, `verifier`, `recheck`: a recheck auditor is `recheck`, whatever agent ran it) or `critic`, `panel` or `panel-<lens>`, or `hub` or `orchestrator` for a finding the orchestrator raised itself (a source only: it gets no zero row and never counts as an auditor with a report). Fences work as in the gate block and only the last opener counts. Unlike a gate block, this one is the last thing in the file: any non-blank line after its closing fence rejects it (`bad kaizen-findings block: text after the block at line <n>`), which also refuses an example inside a longer fence. The block is taken whole or not at all: a line of another shape, an unknown auditor, a repeated id, a source listed twice, `none` beside other lines, an empty block or an unclosed fence rejects it, naming the line of the file (`bad kaizen-findings line <n>: <why>`). Reported = sources, unique = lines, confirmed = `CONFIRMED` lines.
+
+Only `<id>-verdicts-r<n>.md`, with `n` from 1 and no leading zero, is a verdicts file. Any other name in `audits/` that starts `<id>-verdicts` is a gap. A bad-line or bad-block gap starts with the file, `audits/<file>: `.
+
+`readFindings(text)` is the parser, `findingRounds(dir, id)` gives the rows the verdicts files of a task call for and `missingRows(rounds, id, ledger)` those the ledger lacks. Audit rows are the ones `metrics findings --record` derives, plus a zero row for a validator, codex or recheck report of the round with no line: the first reports and legacy root files are round 1, a report named `-r<n>` is round `n`, a bare recheck is round 2. Panel and critic reports get no row. A round differs, and gets nothing, when the ledger holds a finding the block does not give, or other sources, verdict or counts; `outcome`, `where` and the rows of other auditor names are free. A round with an audit row of any name is sealed: when it lacks a finding the block gives, it gets nothing either.
+
 ## Memory
 
 With a memory project (`--memory-project`, else `KAIZEN_MEMORY_PROJECT`) the tool runs `engram search <id> --project <p> --limit 10` and looks for a result line `[n] #<num> (<type>) — <title>` whose title holds the id as a whole word (case-sensitive; inside a dash-joined list `T21-T17` each id matches, `A5b-5` is not `A5b`). `KAIZEN_ENGRAM_BIN` replaces the `engram` command (a path ending in `.mjs` or `.js` runs with Node). When Engram is not installed, the memory fallback under `<kaizen root>/tools/memory-fallback/` is searched instead. A call that takes longer than `KAIZEN_ENGRAM_TIMEOUT_MS` (default 10000) is a gap that says it timed out. With neither source, or without a project, the gap is `memory save not provable`. `--no-memory` skips the check (the close hook proves the save from the transcript).
@@ -96,6 +111,6 @@ One line per task, `PASS <id>` or one `GAP <id> <check>: <detail>` per gap, then
 
 `hooks/task-close-check` runs these checks for each close it records, without the memory check. See its README for the log and enforce switch (`KAIZEN_COMPLIANCE`).
 
-An item with `metrics/close-gate.json` also gets a close gate, which the hook runs before writing the close row through the exported `closeGate(dir, id, { row, detail, ledger })`. It returns the gaps as strings and throws, naming the report, when one cannot be read. It differs from the `gate` check above: every name of a report is read and links are not followed, a required report needs a well-formed block even after a recheck, a recheck report supersedes the first-round gates except a FAIL written after it, critic and panel reports are read too, `delivered:` is read from the Detail cell only, and ledger rows never count. `deliveredDiffer(details)` tells the hook whether the rows of a repeated id name different delivered work. The command line output is the same with or without the switch.
+An item with `metrics/close-gate.json` also gets a close gate, which the hook runs before writing the close row through the exported `closeGate(dir, id, { row, detail, ledger })`. It returns the gaps as strings and throws, naming the report, when one cannot be read. It differs from the `gate` check above: every name of a report is read and links are not followed, a required report needs a well-formed block even after a recheck, a recheck report supersedes the first-round gates except a FAIL written after it, critic and panel reports are read too, `delivered:` is read from the Detail cell only, and ledger rows never count. `deliveredDiffer(details)` tells the hook whether the rows of a repeated id name different delivered work. For a task that would close, the hook also writes the rows of the findings blocks (see Findings block). The command line output is the same with or without the switch.
 
 Test: `node --test tools/compliance/compliance.test.mjs tools/compliance/readme-status.test.mjs`.

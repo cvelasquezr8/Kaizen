@@ -10,7 +10,9 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { cells, findColumns, plain } from '../../hooks/lib/board-rows.mjs';
-import { readLedger } from '../metrics/ledger.mjs';
+import { derivedRows, findingStats } from '../metrics/findings.mjs';
+import { normalize, readLedger } from '../metrics/ledger.mjs';
+import { loadConfig } from '../metrics/session.mjs';
 import { computeTier } from '../risk-tier/risk-tier.mjs';
 import { syncReadme, taskId } from './readme-status.mjs';
 
@@ -60,18 +62,27 @@ const FENCE = '```';
 // A line without its trailing spaces and CR; a loop, not a regex, so a long run of spaces costs nothing extra.
 const trimEndBlank = (l) => { let e = l.length; while (e > 0 && (l[e - 1] === ' ' || l[e - 1] === '\r')) e--; return l.slice(0, e); };
 
-// The last fenced block `name` of text: { found: false }, { error } or { fields }. A fence line is exactly three backticks (the
-// opener also the name), trailing spaces or a CR aside. fields maps each allowed field to its rule, a RegExp or a function of the
-// value; a field named in optional may be absent. Inside, each non-blank line is `field: value`; the first problem in line order is the error (line numbers are the text's),
-// then the first missing field in the order of fields.
-export function readBlock(text, name, fields, optional = []) {
-  const lines = String(text).split('\n');
+// The last fenced block `name` among the lines: the index of its opener and of its closer (lines.length when it never closes),
+// or undefined when there is none. A fence line is exactly three backticks (the opener also the name), trailing spaces or a CR
+// aside.
+function lastFence(lines, name) {
   const open = FENCE + name;
   let at = -1;
   for (let i = 0; i < lines.length; i++) if (lines[i].startsWith(open) && trimEndBlank(lines[i]) === open) at = i;
-  if (at < 0) return { found: false };
+  if (at < 0) return undefined;
   let end = at + 1;
   while (end < lines.length && trimEndBlank(lines[end]) !== FENCE) end++;
+  return { at, end };
+}
+
+// The last fenced block `name` of text: { found: false }, { error } or { fields }. fields maps each allowed field to its rule, a
+// RegExp or a function of the value; a field named in optional may be absent. Inside, each non-blank line is `field: value`; the
+// first problem in line order is the error (line numbers are the text's), then the first missing field in the order of fields.
+export function readBlock(text, name, fields, optional = []) {
+  const lines = String(text).split('\n');
+  const fence = lastFence(lines, name);
+  if (!fence) return { found: false };
+  const { at, end } = fence;
   if (end >= lines.length) return { error: 'unclosed fence' };
   const got = {};
   for (let i = at + 1; i < end; i++) {
@@ -179,15 +190,32 @@ function isLinked(dir, rel) {
   return to.startsWith('..') || path.isAbsolute(to);
 }
 
-// The gate block of a report the close gate must read: anything but a readable file fails the gate, with the report named.
-function readReport(dir, rel) {
+// What read makes of a file the close gate must read: anything but a readable file fails the gate, with the file named.
+function mustRead(dir, rel, read) {
   try {
     if (!fs.statSync(path.join(dir, rel)).isFile()) throw new Error('not a regular file');
-    return readGate(dir, rel);
+    return read();
   } catch (err) {
     throw new Error(`${rel} cannot be read: ${err.code ?? err.message}`);
   }
 }
+
+// The gate block of a report.
+const readReport = (dir, rel) => mustRead(dir, rel, () => readGate(dir, rel));
+
+// The audits folder of an item: whether it is a link, the files in it, and what follows the id in the name of each report of
+// this task.
+function auditsOf(dir, id) {
+  const audits = path.join(dir, 'audits');
+  const linkedFolder = there(audits) && isLinked(dir, 'audits');
+  const files = there(audits) && !linkedFolder ? fs.readdirSync(audits) : [];
+  const names = files.filter((f) => f.startsWith(`${id}-`) && f.endsWith('.md')).map((f) => f.slice(id.length + 1, -3));
+  return { linkedFolder, files, names };
+}
+
+// What follows the id in the name of a critic or panel report: a lens may be named anything, and a name that ends in `-r<n>`
+// is a later round of it.
+const isLensReport = (name) => name === 'critic' || (/^panel(?:-.+)?$/.test(name) && !/-r\d+$/.test(name));
 
 const writtenAt = (dir, rel) => fs.statSync(path.join(dir, rel), { bigint: true }).mtimeNs;
 
@@ -200,10 +228,7 @@ const writtenAt = (dir, rel) => fs.statSync(path.join(dir, rel), { bigint: true 
 export function closeGate(dir, id, { row, detail, ledger }) {
   const gaps = [];
   const required = tierOf(dir, id, row, ledger).tier === 'low' ? ['validator'] : ['validator', 'codex'];
-  const audits = path.join(dir, 'audits');
-  const linkedFolder = there(audits) && isLinked(dir, 'audits');
-  // What follows the id in the name of each report of this task.
-  const names = (there(audits) && !linkedFolder ? fs.readdirSync(audits) : []).filter((f) => f.startsWith(`${id}-`) && f.endsWith('.md')).map((f) => f.slice(id.length + 1, -3));
+  const { linkedFolder, names } = auditsOf(dir, id);
   const legacy = legacyReports(dir);
   const first = [];
   for (const kind of ['validator', 'codex']) {
@@ -214,8 +239,7 @@ export function closeGate(dir, id, { row, detail, ledger }) {
     else if (needed && !found.length) gaps.push(`missing ${report}`);
     first.push(...found.map((rel) => ({ rel, needed })));
   }
-  // A lens may be named anything; a name that ends in `-r<n>` is a later round, not a first-round report.
-  for (const name of names.filter((n) => n === 'critic' || (/^panel(?:-.+)?$/.test(n) && !/-r\d+$/.test(n))).sort()) first.push({ rel: `audits/${id}-${name}.md`, needed: false });
+  for (const name of names.filter(isLensReport).sort()) first.push({ rel: `audits/${id}-${name}.md`, needed: false });
   // `recheck` is the oldest, then `recheck-r<n>` by number.
   const latest = names.map((n) => /^recheck(?:-r(\d+))?$/.exec(n)).filter(Boolean).sort((a, b) => Number(a[1] ?? 0) - Number(b[1] ?? 0)).at(-1);
   let recheck = latest && `audits/${id}-${latest[0]}.md`;
@@ -265,6 +289,148 @@ export function closeGate(dir, id, { row, detail, ledger }) {
 export function deliveredDiffer(details) {
   const named = details.flatMap((d) => [...d.matchAll(DELIVERED)].map((m) => m[1].toLowerCase()));
   return named.some((a) => named.some((b) => !sameWork(a, b)));
+}
+
+const VERDICT_FORM = 'expected U<n> <verdict> <auditor>:<id>[,<auditor>:<id>...]';
+
+// The orchestrator under either name, for a finding it raised itself: a source only, never an auditor with a report.
+const RAISERS = ['hub', 'orchestrator'];
+
+// The last `kaizen-findings` block of a verdicts file: { found: false }, { line, why }, { textAfter: line } or
+// { findings: [{ id, verdict, sources }] }. Each non-blank line is one merged finding, or the block is the single line `none`.
+// The whole block is taken or nothing: the rows made from it are append-only, so a half-read list would stay wrong for good.
+// For the same reason the block must be the last thing in the file, unlike a gate block: text after it may withdraw it, or the
+// block may be an example inside a longer fence.
+export function readFindings(text) {
+  const lines = String(text).split('\n');
+  const fence = lastFence(lines, 'kaizen-findings');
+  if (!fence) return { found: false };
+  const { at, end } = fence;
+  const bad = (i, why) => ({ line: i + 1, why });
+  if (end >= lines.length) return bad(at, 'unclosed fence');
+  const after = lines.findIndex((l, i) => i > end && l.trim() !== '');
+  if (after >= 0) return { textAfter: after + 1 };
+  // An auditor is named as the metrics config names its role, or as its critic or panel report is named. Any other name
+  // would leave the auditor that was meant with a zero row.
+  const roles = loadConfig().auditor_roles ?? {};
+  const body = lines.slice(at + 1, end).map((l, i) => ({ line: l.trim(), i: at + 1 + i })).filter((l) => l.line);
+  if (!body.length) return bad(at, 'empty block');
+  if (body.length === 1 && body[0].line === 'none') return { findings: [] };
+  const findings = [];
+  const ids = new Set();
+  const listed = new Set();
+  for (const { line, i } of body) {
+    if (line === 'none') return bad(i, '`none` must be the only line');
+    const parts = line.split(/\s+/);
+    const [id, verdict, sources] = parts;
+    if (parts.length !== 3 || !/^U\d+$/.test(id)) return bad(i, VERDICT_FORM);
+    // The verdict and source rules are the ledger's own.
+    try { normalize('finding', { task: id, round: 1, id, sources, verdict }); } catch (e) { return bad(i, e.message); }
+    if (ids.has(id)) return bad(i, `repeated id ${id}`);
+    ids.add(id);
+    for (const source of sources.split(',')) {
+      const auditor = source.slice(0, source.indexOf(':'));
+      if (!Object.hasOwn(roles, auditor) && !isLensReport(auditor) && !RAISERS.includes(auditor)) return bad(i, `unknown auditor ${auditor}`);
+      if (listed.has(source)) return bad(i, `repeated source ${source}`);
+      listed.add(source);
+    }
+    findings.push({ id, verdict, sources });
+  }
+  return { findings };
+}
+
+// The auditors that get an audit row from a report of their own.
+const REPORTING = ['validator', 'codex', 'recheck'];
+
+// Which of them have a report in a round: the first reports, legacy root files included, are round 1, a report named `-r<n>` is
+// round n and a bare recheck is round 2. A link is not read, so it is no report. Panel and critic reports get no row.
+function reportedIn(dir, id, names, legacy, round) {
+  const real = (rel) => there(path.join(dir, rel)) && !isLinked(dir, rel);
+  return REPORTING.filter((kind) => {
+    const later = names.some((name) => {
+      const m = /^(validator|codex|recheck)(?:-r(\d+))?$/.exec(name);
+      if (m?.[1] !== kind || !real(`audits/${id}-${name}.md`)) return false;
+      return (m[2] ? Number(m[2]) : kind === 'recheck' ? 2 : 1) === round;
+    });
+    return later || (round === 1 && legacy.some((m) => m[2] === kind && legacyMatch(m[1], id) && real(m[0])));
+  });
+}
+
+// The rows the verdicts files of a task call for: { gaps, rounds: [{ round, finding, audit }] }. A round is a numbered
+// `audits/<id>-verdicts-r<n>.md`; one with no block or a bad one is a gap and gives no row. Any other file whose name starts
+// `<id>-verdicts` is a gap too: ignored, it would let the task close without its rows. Audit rows are those `findings
+// --record` derives, then a zero row for each auditor with a report in the round and no line. A task with no verdicts file
+// calls for nothing. Throws when a verdicts file cannot be read, or the ledger is a link out of the item.
+export function findingRounds(dir, id) {
+  const gaps = [];
+  const rounds = [];
+  const { files, names } = auditsOf(dir, id);
+  const numbers = [];
+  for (const file of files.filter((f) => f.startsWith(`${id}-verdicts`)).sort()) {
+    const n = /^-r([1-9]\d*)\.md$/.exec(file.slice(`${id}-verdicts`.length))?.[1];
+    if (n) numbers.push(Number(n));
+    else gaps.push(`audits/${file} is not a verdicts file name, name it ${id}-verdicts-r<n>.md`);
+  }
+  numbers.sort((a, b) => a - b);
+  const legacy = legacyReports(dir);
+  for (const round of numbers) {
+    const rel = `audits/${id}-verdicts-r${round}.md`;
+    if (isLinked(dir, rel)) {
+      gaps.push(`missing ${rel}: is a link`);
+      continue;
+    }
+    const block = mustRead(dir, rel, () => readFindings(fs.readFileSync(path.join(dir, rel), 'utf8')));
+    if (block.found === false) gaps.push(`no kaizen-findings block in ${rel}`);
+    else if (block.textAfter) gaps.push(`${rel}: bad kaizen-findings block: text after the block at line ${block.textAfter}`);
+    else if (block.why) gaps.push(`${rel}: bad kaizen-findings line ${block.line}: ${block.why}`);
+    else {
+      const finding = block.findings.map((f) => ({ task: id, round, ...f }));
+      const stats = findingStats(finding.map((f) => ({ kind: 'finding', ...f })), [], { task: id, round });
+      const audit = finding.length ? derivedRows(stats) : [];
+      for (const auditor of reportedIn(dir, id, names, legacy, round)) {
+        if (!audit.some((a) => a.auditor === auditor)) audit.push({ task: id, round, auditor, reported: 0, unique: 0, confirmed: 0, refuted: 0, unproven: 0, found_confirmed: 0 });
+      }
+      rounds.push({ round, finding, audit });
+    }
+  }
+  const ledger = 'metrics/ledger.jsonl';
+  if (rounds.length && there(path.join(dir, ledger)) && isLinked(dir, ledger)) throw new Error(`${ledger} is a link`);
+  return { gaps, rounds };
+}
+
+const COUNTS = ['reported', 'unique', 'confirmed', 'refuted', 'unproven', 'found_confirmed'];
+
+// What the ledger rows lack of those rounds: { differing: [round], finding, audit }, with `sealed: [{ round, id }]` when a
+// round has such. A round where the ledger holds a finding the block does not give, or other sources, verdict or counts for
+// one it does, is differing and gets nothing: a recorded row is never overwritten. Outcome and where are free, and so are the
+// counts in the audit rows of other auditor names. An audit row of any name seals the findings of its round: a sealed round
+// that lacks a finding gets nothing either, each missing id in `sealed`.
+export function missingRows(rounds, id, ledger) {
+  const out = { differing: [], finding: [], audit: [] };
+  const derived = Object.keys(loadConfig().auditor_roles ?? {});
+  for (const { round, finding, audit } of rounds) {
+    const recorded = ledger.filter((r) => r.task === id && r.round === round);
+    const latest = new Map(recorded.filter((r) => r.kind === 'finding').map((r) => [r.id, r]));
+    const audits = recorded.filter((r) => r.kind === 'audit' && derived.includes(r.auditor));
+    const otherFinding = [...latest.values()].some((r) => !finding.some((f) => f.id === r.id && f.sources === r.sources && f.verdict === r.verdict));
+    // No row for an auditor is the same as a row of zeros.
+    const otherCounts = audits.some((r) => {
+      const wanted = audit.find((a) => a.auditor === r.auditor);
+      return COUNTS.some((c) => r[c] !== undefined && (wanted ? wanted[c] !== undefined && wanted[c] !== r[c] : r[c] !== 0));
+    });
+    if (otherFinding || otherCounts) {
+      out.differing.push(round);
+      continue;
+    }
+    const lacking = finding.filter((f) => !latest.has(f.id));
+    if (lacking.length && recorded.some((r) => r.kind === 'audit')) {
+      (out.sealed ??= []).push(...lacking.map((f) => ({ round, id: f.id })));
+      continue;
+    }
+    out.finding.push(...lacking);
+    out.audit.push(...audit.filter((a) => !audits.some((r) => r.auditor === a.auditor)));
+  }
+  return out;
 }
 
 // Gate gaps of the audit reports found (kind -> path relative to the item folder): each report ends with a valid gate block that

@@ -19,7 +19,8 @@
 // Before those checks, on every Stop event, it writes the missing `close` ledger row of each `done` row updated today in the
 // items of this session (see recordCloses); that step never changes the exit code or the messages above, except for an item
 // with `metrics/close-gate.json`: there a done row whose audit record is incomplete is reported (mode `log`) or gets no close
-// row and exits 2 (mode `enforce`).
+// row and exits 2 (mode `enforce`), and a task that closes gets the finding and audit rows of the `kaizen-findings` block of
+// each of its `audits/<id>-verdicts-r<n>.md` files.
 // Then the compliance step (see complianceStep) syncs the README status of those items and checks each close it recorded:
 // by default a gap is one stderr line and one log line; with KAIZEN_COMPLIANCE=enforce the gaps also join the gaps above,
 // with KAIZEN_COMPLIANCE=off the whole step (README sync and checks) is skipped. The same step checks the closing record of
@@ -207,35 +208,98 @@ function logRefusal(mode, item, task, check, detail) {
   logLine(mode, item, task, check, detail);
 }
 
-// Runs the close gate of one done row. True when its close row is to be written: always in log mode, where each gap is a
-// `would refuse` line, and in enforce mode only without a gap. A gate that fails itself writes no close row under enforce,
-// so the next Stop tries again, and never changes the exit code.
-function passesGate(checker, mode, { dir, name, id, rows, ledger }) {
-  let gaps;
+// Appends the finding and audit rows the verdicts files call for and the ledger lacks, finding rows first: an audit row seals
+// the findings of its round. Each write reads the ledger again under its lock, so a row written meanwhile is not repeated, and
+// stops when a round no longer matches or is now sealed. That check is the seal of these rows: recordMany runs none itself.
+// Every row is marked `by: close`.
+function writeRows(checker, recordMany, { dir, id, rounds, ledger }) {
+  const lacking = checker.missingRows(rounds, id, ledger);
+  // A round that differs or is sealed is already named as a gap and takes nothing.
+  const left = new Set([...lacking.differing, ...(lacking.sealed ?? []).map((s) => s.round)]);
+  const open = rounds.filter((r) => !left.has(r.round));
+  for (const kind of ['finding', 'audit']) {
+    if (!lacking[kind].length) continue;
+    recordMany(dir, kind, ({ rows, errors }) => {
+      if (errors.length) throw new Error(`ledger has ${errors.length} error line(s), fix them first`);
+      const now = checker.missingRows(open, id, rows);
+      if (now.differing.length || now.sealed) throw new Error('the ledger changed while its rows were written');
+      return now[kind];
+    }, { by: 'close' });
+  }
+}
+
+// Whether audits/ holds a verdicts file of the task, or cannot be listed: asked when the compliance module does not load.
+function mayHoldVerdicts(dir, id) {
+  try {
+    return fs.readdirSync(path.join(dir, 'audits')).some((n) => n.startsWith(`${id}-verdicts`));
+  } catch (err) {
+    return err.code !== 'ENOENT';
+  }
+}
+
+// Runs the close gate of one done row. True when its close row is to be written: in log mode, where each gap is a
+// `would refuse` line, and in enforce mode only without a gap. A task that would close also gets the rows of its verdicts
+// files, written before the close row. A gate that fails itself writes no close row under enforce, so the next Stop tries
+// again. When those rows, or the ledger, cannot be read or written, no mode writes a close row, as it would end the
+// retries. Neither changes the exit code.
+function passesGate(checker, mode, { dir, name, id, rows, ledger, unreadLedger, recordMany }) {
+  const failed = (err, after = '') => {
+    const line = `task-close-check: close gate of ${id} in ${name} failed: ${oneLine(err.message)}${after}`;
+    console.error(line);
+    logLine(mode, name, id, 'gate failed', line);
+  };
+  const retry = (err) => {
+    failed(err, '; the close row is not written, the next stop tries again');
+    return false;
+  };
+  if (unreadLedger) return retry(unreadLedger);
+  let gaps = [];
   try {
     if (checker.loadError) throw checker.loadError;
     // Every done row of the id is checked; a gap they share is one line.
     gaps = [...new Set(rows.flatMap(({ row, detail }) => checker.closeGate(dir, id, { row, detail, ledger })))];
     if (rows.length > 1 && checker.deliveredDiffer(rows.map((r) => r.detail))) gaps.push(`the board holds ${rows.length} done rows for ${id} with different delivered values`);
   } catch (err) {
-    const line = `task-close-check: close gate of ${id} in ${name} failed: ${oneLine(err.message)}`;
-    console.error(line);
-    logLine(mode, name, id, 'gate failed', line);
-    return mode === 'log';
+    // Without the module the rows of a verdicts file cannot be derived.
+    if (checker.loadError && mayHoldVerdicts(dir, id)) return retry(err);
+    failed(err);
+    if (mode === 'enforce') return false;
+    if (checker.loadError) return true;
+  }
+  let rounds = [];
+  let unread;
+  // Only a task that would close has its verdicts read; in log mode every gated task does.
+  if (mode === 'log' || !gaps.length) {
+    try {
+      const found = checker.findingRounds(dir, id);
+      rounds = found.rounds;
+      const { differing, sealed = [] } = checker.missingRows(rounds, id, ledger);
+      gaps.push(...found.gaps, ...differing.map((n) => `the ledger already holds different rows for round ${n}`));
+      gaps.push(...sealed.map((s) => `the ledger already holds audit rows for round ${s.round} without finding ${s.id}`));
+    } catch (err) {
+      unread = err;
+    }
   }
   for (const gap of gaps) {
     const message = `task-close-check: close of ${id} in ${name} refused: ${gap}`;
     if (mode === 'enforce') refusals.push(message); else console.error(`would refuse: ${message}`);
     logRefusal(mode, name, id, mode === 'enforce' ? 'refused' : 'would refuse', message);
   }
-  return mode === 'log' || !gaps.length;
+  if (unread) return retry(unread);
+  if (mode === 'enforce' && gaps.length) return false;
+  try {
+    writeRows(checker, recordMany, { dir, id, rounds, ledger });
+  } catch (err) {
+    return retry(err);
+  }
+  return true;
 }
 
 async function recordCloses() {
   const root = process.env.KAIZEN_ITEMS_ROOT;
   if (!root) return;
   try {
-    const { readLedger, estimateVsActual } = await import('../../tools/metrics/ledger.mjs');
+    const { readLedger, estimateVsActual, recordMany } = await import('../../tools/metrics/ledger.mjs');
     const { recordInItem } = await import('../lib/item-ledger.mjs');
     // A failure to load the tier reader leaves the close row without a tier field, and is the close gate's own failure.
     const checker = await import('../../tools/compliance/compliance.mjs').catch((err) => ({ loadError: err }));
@@ -267,7 +331,9 @@ async function recordCloses() {
             continue;
           }
           // The ledger is read once: its rows give the session check and the ids that already have a close.
-          const rows = readLedger(dir).rows;
+          let rows = [];
+          let unreadLedger;
+          try { rows = readLedger(dir, { strict: true }).rows; } catch (err) { unreadLedger = err; }
           if (!editedDirs.has(real) && !(sid && rows.some((x) => x.kind === 'session' && x.id === sid))) continue;
           let text;
           try { text = fs.readFileSync(path.join(dir, 'STATUS.md'), 'utf8'); } catch (err) { if (err.code === 'ENOENT') continue; throw err; }
@@ -294,7 +360,7 @@ async function recordCloses() {
             .map((c) => taskId(c[cols.task] ?? ''))].filter((id) => id && !closed.has(id)));
           for (const id of ids) {
             const taken = gated.get(id)?.map((c) => ({ row: c.join(' '), detail: c[detailAt] ?? '' }));
-            if (taken && !passesGate(checker, gate.mode, { dir, name: e.name, id, rows: taken, ledger: rows })) continue;
+            if (taken && !passesGate(checker, gate.mode, { dir, name: e.name, id, rows: taken, ledger: rows, unreadLedger, recordMany })) continue;
             const fields = { task: id };
             try {
               const review = tierOf?.(dir, id, cols.rows.find((c) => taskId(c[cols.task] ?? '') === id && plain(c[cols.state] ?? '') === 'done')?.join(' ') ?? '', rows);

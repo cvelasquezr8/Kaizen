@@ -133,7 +133,12 @@ const SCHEMA = {
 };
 // Fields the code derives and stores; accepted on read, refused on input.
 const instructionsHash = matching(/^[0-9a-f]{64}$/, 'instructions');
-const DERIVED = { codex: [{ tokens: count }, { model: nullableText, account: nullableText }], task: [{}, { instructions: instructionsHash }], close: [{}, { instructions: instructionsHash }] };
+// Marks a finding or audit row the close hook wrote: its time is that of the close, not of any work.
+const writer = oneOf(['close']);
+const DERIVED = {
+  codex: [{ tokens: count }, { model: nullableText, account: nullableText }], task: [{}, { instructions: instructionsHash }], close: [{}, { instructions: instructionsHash }],
+  finding: [{}, { by: writer }], audit: [{}, { by: writer }],
+};
 
 // One row per key for these kinds; the key is the field that names the row.
 const UNIQUE = { session: 'id', task: 'task', close: 'task' };
@@ -170,11 +175,12 @@ export function parseCodexLog(logText) {
 
 export const errorPct = (estimate, actual) => (estimate ? Math.round(((actual - estimate) / estimate) * 100) : null);
 
-// Wall time of a task up to its close: the close time minus the task's earliest other non-backfilled row.
+// Wall time of a task up to its close: the close time minus the task's earliest other non-backfilled row. A row the close
+// hook wrote (`by`) was written at the close, so it starts nothing.
 // Null for a backfilled close, a task with no such row, or a negative difference.
 export function actualWallMs(rows, close) {
   if (close.backfilled) return null;
-  const start = Math.min(...rows.filter((r) => r.task === close.task && r.kind !== 'close' && !r.backfilled).map((r) => Date.parse(r.time)));
+  const start = Math.min(...rows.filter((r) => r.task === close.task && r.kind !== 'close' && !r.backfilled && !r.by).map((r) => Date.parse(r.time)));
   const actual = Date.parse(close.time) - start;
   return actual >= 0 ? actual : null;
 }
@@ -285,11 +291,12 @@ export function record(itemDir, kind, fields) {
 
 // Several rows of one kind in one write: build(ledger) sees the ledger read under the lock and returns the field
 // objects (or throws a refusal); they get the same input checks as record() and are appended together or not at all.
-export function recordMany(itemDir, kind, build) {
+// by: the mark of the writer, for finding and audit rows the close hook writes.
+export function recordMany(itemDir, kind, build, { by } = {}) {
   if (!Object.hasOwn(SCHEMA, kind)) throw refuse(`unknown kind: ${kind}`);
   return locked(itemDir, () => {
     const time = new Date().toISOString();
-    const rows = build(readStrict(itemDir)).map((f) => ({ kind, time, ...normalizeInput(kind, f) }));
+    const rows = build(readStrict(itemDir)).map((f) => ({ kind, time, ...normalizeInput(kind, f), ...(by && { by }) }));
     if (rows.length) appendRows(itemDir, rows);
     return rows;
   });

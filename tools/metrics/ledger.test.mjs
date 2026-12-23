@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { record, recordMany, readLedger, parseCodexLog, main, estimateVsActual, errorPct } from './ledger.mjs';
+import { record, recordMany, readLedger, parseCodexLog, main, estimateVsActual, actualWallMs, errorPct } from './ledger.mjs';
 import { instructionHash } from './instructions.mjs';
 import { recordInItem } from '../../hooks/lib/item-ledger.mjs';
 
@@ -1071,4 +1071,36 @@ test('boundary: reader accepts a close with tier', (t) => {
   const r = readLedger(bad);
   assert.equal(r.rows.length, 0);
   assert.deepEqual(r.errors.map((e) => e.line), [1, 2, 3]);
+});
+
+test('a row the close hook writes is marked: it reads back, is refused as input and takes no other value', (t) => {
+  const item = scratch(t);
+  assert.equal(recordMany(item, 'finding', () => [FINDING], { by: 'close' })[0].by, 'close');
+  recordMany(item, 'audit', () => [AUDIT], { by: 'close' });
+  assert.deepEqual(readLedger(item).errors, []);
+  assert.deepEqual(readLedger(item).rows.map((r) => r.by), ['close', 'close']);
+  // Without the option nothing is added.
+  assert.equal(Object.hasOwn(recordMany(item, 'audit', () => [AUDIT])[0], 'by'), false);
+  // The seal is the same for a marked row: only outcome and where may change.
+  record(item, 'finding', { ...FINDING, outcome: 'RESOLVED' });
+  refusedFinding(() => record(item, 'finding', { ...FINDING, id: 'U2' }));
+  unchanged(item, () => {
+    refused(() => record(item, 'finding', { ...FINDING, by: 'close' }));
+    refused(() => record(item, 'audit', { ...AUDIT, by: 'close' }));
+    refused(() => recordMany(item, 'audit', () => [{ ...AUDIT, by: 'close' }]));
+  });
+  // Another value, or another kind with the field, is a ledger problem.
+  fs.appendFileSync(ledgerFile(item), [{ kind: 'audit', ...AUDIT, by: 'hand' }, { kind: 'close', task: 'T3', by: 'close' }]
+    .map((r) => `${JSON.stringify({ time: '2026-01-01T00:00:00.000Z', ...r })}\n`).join(''));
+  assert.equal(readLedger(item).errors.length, 2);
+});
+
+test('wall time: a row the close hook wrote starts no task', () => {
+  const written = [{ kind: 'finding', time: at(0), task: 'C1', by: 'close' }, { kind: 'audit', time: at(0), task: 'C1', by: 'close' }];
+  const close = { kind: 'close', time: at(1), task: 'C1' };
+  assert.equal(actualWallMs(written, close), null);
+  assert.equal(estimateVsActual(written, close), null);
+  assert.equal(actualWallMs([{ kind: 'tag', time: at(-30), task: 'C1' }, ...written], close), 31 * MIN);
+  // A row of the same kind recorded by hand still starts it.
+  assert.equal(actualWallMs([{ kind: 'audit', time: at(-9), task: 'C1' }, ...written], close), 10 * MIN);
 });

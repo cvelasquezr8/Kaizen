@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { record, readLedger } from './ledger.mjs';
+import { record, recordMany, readLedger } from './ledger.mjs';
 import { run } from './findings.mjs';
 
 const metrics = fileURLToPath(new URL('./metrics.mjs', import.meta.url));
@@ -467,4 +467,30 @@ test('findings: a later row without where removes the earlier where from the war
   assert.equal(json(cli(item, '--json')).warnings.length, 1);
   record(item, 'finding', { task: 'T1', round: 1, id: 'U2', sources: 'codex:C-F1', verdict: 'CONFIRMED' });
   assert.deepEqual(json(cli(item, '--json')).warnings, []);
+});
+
+test('derivedRows is exported: one audit row per configured auditor with entries, then the verifier', async () => {
+  const { derivedRows, findingStats } = await import('./findings.mjs');
+  const rows = [
+    { kind: 'finding', task: 'T1', round: 2, id: 'U1', sources: 'recheck:F1,panel:F1', verdict: 'CONFIRMED' },
+    { kind: 'finding', task: 'T1', round: 2, id: 'U2', sources: 'validator:F2', verdict: 'REFUTED' },
+  ];
+  assert.deepEqual(derivedRows(findingStats(rows, [], { task: 'T1', round: 2 })), [
+    { task: 'T1', round: 2, auditor: 'validator', reported: 1, unique: 1, confirmed: 0, refuted: 1, unproven: 0, found_confirmed: 0 },
+    { task: 'T1', round: 2, auditor: 'recheck', reported: 1, unique: 1, confirmed: 1, refuted: 0, unproven: 0, found_confirmed: 1 },
+    { task: 'T1', round: 2, auditor: 'verifier', reported: 3, unique: 2, confirmed: 1, refuted: 1, unproven: 0 },
+  ]);
+});
+
+test('findings --record counts the audit rows the close hook marked as the rows it would write', (t) => {
+  const item = scratch(t);
+  recordMany(item, 'finding', () => [{ task: 'T1', round: 1, id: 'U1', sources: 'validator:V-F1', verdict: 'CONFIRMED' }], { by: 'close' });
+  const counts = { task: 'T1', round: 1, reported: 1, unique: 1, confirmed: 1, refuted: 0, unproven: 0 };
+  recordMany(item, 'audit', () => [{ ...counts, auditor: 'validator', found_confirmed: 1 }], { by: 'close' });
+  // A cut-off write of the hook is completed, and nothing is written twice.
+  assert.equal(cli(item, '--task', 'T1', '--round', '1', '--record').stdout, 'recorded 1 audit rows (resumed after 1)\n');
+  const before = bytes(item);
+  assert.equal(cli(item, '--task', 'T1', '--round', '1', '--record').stdout, 'recorded 0 audit rows (already recorded)\n');
+  assert.equal(bytes(item), before);
+  assert.deepEqual(rowsOf(item).map((r) => [r.kind, r.by]), [['finding', 'close'], ['audit', 'close'], ['audit', undefined]]);
 });

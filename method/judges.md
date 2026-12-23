@@ -31,6 +31,7 @@ Agent `finding-verifier`, read-only, starts from "each finding is false". It get
 5. Log the count: `N reported, M unique, K confirmed`. N counts every listed finding, advisories included.
 6. If the auditors disagree with the plan or specs, the orchestrator rules and logs why.
 7. Plan judge findings go to the verifier the same way: every finding with `cuts:`, not only serious ones, in one batch; the plan and cited evidence are the packet; verdicts feed `plan-lint --score <report> --verdicts <file>`.
+8. A task's verdicts file, `audits/<task>-verdicts-r<n>.md`, ends with a `kaizen-findings` block, from which the close hook writes the finding and audit rows on an item with the close gate switch, for a task dated on or after its `since`, with compliance not `off`.
 
 ## Corrections and recheck
 - One correction batch fixes every CONFIRMED finding. The worker is told which findings to fix and nothing else.

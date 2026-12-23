@@ -964,3 +964,195 @@ test('the recheck agent ends its report with the gate block, in the words of the
   const block = validator.slice(validator.indexOf('End the report with this block')).trimEnd();
   assert.ok(agent('review-validator').includes(block), 'agents/review-validator.md holds no such block');
 });
+
+// Findings block: the list at the end of a verdicts file, and the rows it implies.
+const findingsBlock = (...lines) => ['# Verdicts', '', '```kaizen-findings', ...lines, '```', ''].join('\n');
+
+test('findings block: each line is one finding, and `none` is an empty list', () => {
+  assert.deepEqual(mod.readFindings(findingsBlock('U1 CONFIRMED validator:F2,codex:F1', '', '  U2   UNVERIFIED panel-security:F.3 ')), { findings: [
+    { id: 'U1', verdict: 'CONFIRMED', sources: 'validator:F2,codex:F1' },
+    { id: 'U2', verdict: 'UNVERIFIED', sources: 'panel-security:F.3' },
+  ] });
+  assert.deepEqual(mod.readFindings(findingsBlock('none')), { findings: [] });
+  assert.deepEqual(mod.readFindings(findingsBlock('U1 REFUTED codex:F1').replace(/\n/g, '\r\n')), { findings: [{ id: 'U1', verdict: 'REFUTED', sources: 'codex:F1' }] });
+  assert.deepEqual(mod.readFindings('U1 CONFIRMED codex:F1'), { found: false });
+  // Only the last block counts.
+  assert.deepEqual(mod.readFindings(findingsBlock('broken') + findingsBlock('none')), { findings: [] });
+});
+
+test('findings block: any bad line rejects the whole block and names its line of the file', () => {
+  const form = 'expected U<n> <verdict> <auditor>:<id>[,<auditor>:<id>...]';
+  const verdict = 'bad value: verdict must be one of CONFIRMED, REFUTED, UNPROVEN, UNVERIFIED';
+  const sources = 'bad sources: sources must be a comma list of <auditor>:<ref> with no spaces';
+  const alone = '`none` must be the only line';
+  const cases = [
+    [['U1 CONFIRMED codex:F1', 'U2 CONFIRMED'], 5, form],
+    [['U1 CONFIRMED codex:F1 extra'], 4, form],
+    [['X1 CONFIRMED codex:F1'], 4, form],
+    [['U1 MAYBE codex:F1'], 4, verdict],
+    [['U1 CONFIRMED codex'], 4, sources],
+    [['U1 CONFIRMED codex:F1,'], 4, sources],
+    [['U1 CONFIRMED codex:F1', 'U1 REFUTED codex:F2'], 5, 'repeated id U1'],
+    [['U1 CONFIRMED codex:F1,codex:F1'], 4, 'repeated source codex:F1'],
+    [['U1 CONFIRMED codex:F1', 'U2 REFUTED codex:F1'], 5, 'repeated source codex:F1'],
+    [['none', 'U1 REFUTED codex:F1'], 4, alone],
+    [['U1 REFUTED codex:F1', 'none'], 5, alone],
+    [[], 3, 'empty block'],
+  ];
+  for (const [lines, line, why] of cases) assert.deepEqual(mod.readFindings(findingsBlock(...lines)), { line, why }, lines.join(' / '));
+  assert.deepEqual(mod.readFindings('```kaizen-findings\nnone\n'), { line: 1, why: 'unclosed fence' });
+});
+
+const zero = (auditor, round = 1) => ({ task: 'T1', round, auditor, reported: 0, unique: 0, confirmed: 0, refuted: 0, unproven: 0, found_confirmed: 0 });
+const roundsOf = (w) => mod.findingRounds(w.dir, 'T1');
+
+test('finding rounds: each numbered verdicts file gives its finding rows, the audit rows and a zero row per silent report', (t) => {
+  const w = gateItem(t, { reports: {
+    ...BOTH_PASS, 'T1-panel.md': PASSED, 'T1-critic.md': PASSED, 'T1-recheck.md': PASSED, 'T1-codex-r2.md': PASSED, 'T1-validator-r3.md': PASSED,
+    'T1-verdicts-r1.md': findingsBlock('U1 CONFIRMED validator:F1,panel:F1'), 'T1-verdicts-r2.md': findingsBlock('none'),
+  } });
+  assert.deepEqual(roundsOf(w), { gaps: [], rounds: [
+    { round: 1, finding: [{ task: 'T1', round: 1, id: 'U1', verdict: 'CONFIRMED', sources: 'validator:F1,panel:F1' }], audit: [
+      { task: 'T1', round: 1, auditor: 'validator', reported: 1, unique: 1, confirmed: 1, refuted: 0, unproven: 0, found_confirmed: 1 },
+      { task: 'T1', round: 1, auditor: 'verifier', reported: 2, unique: 1, confirmed: 1, refuted: 0, unproven: 0 },
+      zero('codex'),
+    ] },
+    // A bare recheck is round 2, and `none` gives no verifier row.
+    { round: 2, finding: [], audit: [zero('codex', 2), zero('recheck', 2)] },
+  ] });
+  // A legacy root file is a first-round report.
+  const legacy = gateItem(t, { reports: { 'T1-verdicts-r1.md': findingsBlock('none') }, legacy: { 'audits-T1-codex.md': PASSED } });
+  assert.deepEqual(roundsOf(legacy).rounds[0].audit, [zero('codex')]);
+});
+
+test('finding rounds: a missing block, a bad line and an unnumbered file are named, and the good rounds stay', (t) => {
+  const w = gateItem(t, { reports: {
+    ...BOTH_PASS, 'T1-verdicts.md': findingsBlock('none'), 'T1-verdicts-r1.md': 'notes only', 'T1-verdicts-r2.md': findingsBlock('U1 MAYBE codex:F1'),
+    'T1-verdicts-r10.md': findingsBlock('none'), 'T1-a-verdicts-r1.md': 'another task',
+  } });
+  const found = roundsOf(w);
+  assert.deepEqual(found.gaps, [
+    'audits/T1-verdicts.md is not a verdicts file name, name it T1-verdicts-r<n>.md',
+    'no kaizen-findings block in audits/T1-verdicts-r1.md',
+    'audits/T1-verdicts-r2.md: bad kaizen-findings line 4: bad value: verdict must be one of CONFIRMED, REFUTED, UNPROVEN, UNVERIFIED',
+  ]);
+  assert.deepEqual(found.rounds.map((r) => r.round), [10]);
+  assert.deepEqual(roundsOf(gateItem(t)), { gaps: [], rounds: [] });
+});
+
+test('finding rounds: a verdicts file that is not a readable file fails and is named', (t) => {
+  const w = gateItem(t);
+  fs.mkdirSync(path.join(w.dir, 'audits', 'T1-verdicts-r1.md'));
+  assert.throws(() => roundsOf(w), { message: 'audits/T1-verdicts-r1.md cannot be read: not a regular file' });
+});
+
+test('missing rows: what the ledger holds is left out, and a different row drops its round', () => {
+  const finding = { task: 'T1', round: 1, id: 'U1', verdict: 'CONFIRMED', sources: 'codex:F1' };
+  const audit = { task: 'T1', round: 1, auditor: 'codex', reported: 1, unique: 1, confirmed: 1, refuted: 0, unproven: 0, found_confirmed: 1 };
+  const rounds = [{ round: 1, finding: [finding], audit: [audit, zero('validator')] }];
+  const held = (...rows) => mod.missingRows(rounds, 'T1', rows);
+  const f = (over) => ({ kind: 'finding', time: T, ...finding, ...over });
+  const a = (over) => ({ kind: 'audit', time: T, ...audit, ...over });
+  assert.deepEqual(held(), { differing: [], finding: [finding], audit: [audit, zero('validator')] });
+  // Outcome and where are free; rows of another task, round or unconfigured auditor do not count.
+  assert.deepEqual(held(f({ outcome: 'RESOLVED', where: 'a.mjs:1' }), a(), a({ auditor: 'panel', reported: 9 }), f({ task: 'T2', id: 'U9' }), f({ round: 2, id: 'U9' })), { differing: [], finding: [], audit: [zero('validator')] });
+  // The latest row of an id stands for it.
+  assert.deepEqual(held(f({ verdict: 'REFUTED' }), f()).differing, []);
+  for (const rows of [[f({ id: 'U2' })], [f({ sources: 'codex:F2' })], [f({ verdict: 'REFUTED' })], [a({ confirmed: 0 })], [a({ found_confirmed: 0 })], [a({ auditor: 'recheck' })], [a({ auditor: 'verifier' })]]) {
+    assert.deepEqual(held(...rows), { differing: [1], finding: [], audit: [] }, JSON.stringify(rows));
+  }
+  // A zero row for an auditor the block gives no row is the same as no row.
+  assert.deepEqual(held({ kind: 'audit', time: T, ...zero('recheck') }).differing, []);
+});
+
+const notVerdicts = (name) => `audits/${name} is not a verdicts file name, name it T1-verdicts-r<n>.md`;
+
+test('finding rounds: any other file name that starts <id>-verdicts is a gap and gives no row', (t) => {
+  const upper = `T1-verdicts-${'r'.toUpperCase()}1.md`;
+  for (const name of ['T1-verdicts.md', 'T1-verdicts-r01.md', 'T1-verdicts-r0.md', upper, 'T1-verdicts-1.md', 'T1-verdicts-r1-final.md', 'T1-verdicts-r1.txt', 'T1-verdicts-r1.MD']) {
+    const w = gateItem(t, { reports: { ...BOTH_PASS, [name]: findingsBlock('none') } });
+    assert.deepEqual(roundsOf(w), { gaps: [notVerdicts(name)], rounds: [] }, name);
+  }
+  // Another task whose id only starts the same is not this one's.
+  const others = gateItem(t, { reports: { ...BOTH_PASS, 'T10-verdicts-r01.md': 'another task', 'T10-verdicts.md': 'another task', 'T1-a-verdicts-r0.md': 'another task' } });
+  assert.deepEqual(roundsOf(others), { gaps: [], rounds: [] });
+});
+
+test('findings block: a source whose name is no auditor key is a bad line', () => {
+  for (const name of ['review-validator', 'Codex', 'validater', 'critic-1', 'panel-security-r2']) {
+    assert.deepEqual(mod.readFindings(findingsBlock('U1 CONFIRMED codex:F1', `U2 CONFIRMED ${name}:F2`)), { line: 5, why: `unknown auditor ${name}` }, name);
+  }
+  // The roles of the metrics config, then the critic and panel report names.
+  const sources = ['validator', 'codex', 'recheck', 'verifier', 'critic', 'panel', 'panel-tests', 'panel-data-loss'].map((name) => `${name}:F1`).join(',');
+  assert.deepEqual(mod.readFindings(findingsBlock(`U1 CONFIRMED ${sources}`)), { findings: [{ id: 'U1', verdict: 'CONFIRMED', sources }] });
+});
+
+test('findings block: any non-blank line after the closing fence makes the block bad', () => {
+  const block = findingsBlock('U1 CONFIRMED codex:F1');
+  const read = { findings: [{ id: 'U1', verdict: 'CONFIRMED', sources: 'codex:F1' }] };
+  assert.deepEqual(mod.readFindings(`${block}\nWithdrawn.\n`), { textAfter: 7 });
+  assert.deepEqual(mod.readFindings(`${block}\`\`\`text\nx\n\`\`\`\n`), { textAfter: 6 });
+  // An example inside a longer fence is followed by the closer of that fence.
+  assert.deepEqual(mod.readFindings(['~~~~markdown', '```kaizen-findings', 'U1 CONFIRMED codex:F1', '```', '~~~~', ''].join('\n')), { textAfter: 5 });
+  assert.deepEqual(mod.readFindings(['````markdown', '```kaizen-findings', 'none', '```', '````', ''].join('\n')), { textAfter: 5 });
+  // Blank lines, spaces and CR included, are nothing.
+  assert.deepEqual(mod.readFindings(`${block}\n   \n\r\n`), read);
+});
+
+test('finding rounds: text after the block is a gap that names the file and the line', (t) => {
+  const w = gateItem(t, { reports: { ...BOTH_PASS, 'T1-verdicts-r1.md': `${findingsBlock('U1 CONFIRMED codex:F1')}Withdrawn.\n` } });
+  assert.deepEqual(roundsOf(w), { gaps: ['audits/T1-verdicts-r1.md: bad kaizen-findings block: text after the block at line 6'], rounds: [] });
+});
+
+test('close gate: a gate block followed by text is still read', (t) => {
+  const w = gateItem(t, { reports: { 'T1-validator.md': `${PASSED}\nMore notes.\n`, 'T1-codex.md': `${FAILED}\nMore notes.\n` } });
+  assert.deepEqual(gapsOf(w), [saysFail('audits/T1-codex.md')]);
+});
+
+test('missing rows: a round with an audit row takes no new finding', () => {
+  const finding = (id) => ({ task: 'T1', round: 1, id, verdict: 'CONFIRMED', sources: `codex:${id}` });
+  const audit = { task: 'T1', round: 1, auditor: 'codex', reported: 2, unique: 2, confirmed: 2, refuted: 0, unproven: 0, found_confirmed: 2 };
+  const rounds = [{ round: 1, finding: [finding('U1'), finding('U2')], audit: [audit, zero('validator')] }];
+  const held = (...rows) => mod.missingRows(rounds, 'T1', rows);
+  const f = (id) => ({ kind: 'finding', time: T, ...finding(id) });
+  const a = (row) => ({ kind: 'audit', time: T, ...row });
+  // Any audit row seals, a hand-recorded zero row of another name too.
+  for (const row of [audit, zero('panel'), zero('critic')]) {
+    assert.deepEqual(held(a(row), f('U1')), { differing: [], sealed: [{ round: 1, id: 'U2' }], finding: [], audit: [] }, row.auditor);
+  }
+  // With every finding there only audit rows are missing, as after a cut-off write.
+  assert.deepEqual(held(f('U1'), f('U2'), a(audit)), { differing: [], finding: [], audit: [zero('validator')] });
+  // The audit rows of another round or task seal nothing.
+  assert.deepEqual(held(a({ ...audit, round: 2 }), a({ ...audit, task: 'T2' })), { differing: [], finding: [finding('U1'), finding('U2')], audit: [audit, zero('validator')] });
+});
+
+// Puts a file link at rel to a new file outside the item; false where the account has no right to create one.
+function linkOut(t, w, rel, text) {
+  const target = path.join(outsideFolder(t, { 'target.md': text }), 'target.md');
+  fs.rmSync(path.join(w.dir, rel), { force: true });
+  try { fs.symlinkSync(target, path.join(w.dir, rel), 'file'); } catch (e) { if (e.code === 'EPERM') return false; throw e; }
+  return true;
+}
+
+test('finding rounds: a linked verdicts file is named and gives no row', (t) => {
+  const w = gateItem(t, { reports: {} });
+  if (!linkOut(t, w, 'audits/T1-verdicts-r1.md', findingsBlock('U1 CONFIRMED codex:F1'))) return t.skip('no right to create a file link');
+  assert.deepEqual(roundsOf(w), { gaps: ['missing audits/T1-verdicts-r1.md: is a link'], rounds: [] });
+});
+
+test('finding rounds: a linked report is no report, so it gets no zero row', (t) => {
+  const w = gateItem(t, { reports: { 'T1-verdicts-r1.md': findingsBlock('none'), 'T1-verdicts-r2.md': findingsBlock('none') } });
+  if (!linkOut(t, w, 'audits/T1-codex-r2.md', PASSED)) return t.skip('no right to create a file link');
+  linkOut(t, w, 'audits-T1-validator.md', PASSED);
+  assert.deepEqual(roundsOf(w).rounds.map((r) => r.audit), [[], []]);
+});
+
+test('findings block: hub and orchestrator are sources only, with no audit row of their own', (t) => {
+  const sources = 'hub:H1,orchestrator:O1';
+  assert.deepEqual(mod.readFindings(findingsBlock(`U1 CONFIRMED ${sources}`)), { findings: [{ id: 'U1', verdict: 'CONFIRMED', sources }] });
+  const w = gateItem(t, { reports: { ...BOTH_PASS, 'T1-hub.md': PASSED, 'T1-orchestrator.md': PASSED, 'T1-verdicts-r1.md': findingsBlock(`U1 CONFIRMED ${sources}`) } });
+  assert.deepEqual(roundsOf(w).rounds[0].audit, [
+    { task: 'T1', round: 1, auditor: 'verifier', reported: 2, unique: 1, confirmed: 1, refuted: 0, unproven: 0 },
+    zero('validator'), zero('codex'),
+  ]);
+});

@@ -42,3 +42,9 @@ Summary: K confirmed, R refuted, U unproven.
 Noticed, not verified: <one line each, or none>
 Scratch: <paths, or none>
 ```
+End the report with this block: one line per `U<n>` entry above (id, verdict, sources), or the single line `none` when there is no finding. A source's auditor is one of these keys: `validator`, `codex`, `recheck` (a recheck auditor, whatever agent ran it), `verifier`, `critic`, `panel` or `panel-<lens>`, or, for a finding the orchestrator raised itself, `hub` or `orchestrator` (a source only, never an auditor with a report). Nothing may follow the block. The close hook reads it from the saved verdicts file and takes nothing from a block with a bad line.
+
+```kaizen-findings
+U1 CONFIRMED validator:F2,codex:F1
+U2 REFUTED codex:F3
+```

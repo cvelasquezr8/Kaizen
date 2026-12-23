@@ -84,7 +84,7 @@ export function formatFindings(s) {
 }
 
 // The audit rows the findings of one task and round imply: one per configured auditor with entries, then the verifier.
-function derivedRows(s, config) {
+export function derivedRows(s, config = loadConfig()) {
   const [g] = s.groups;
   const base = { task: g.task, round: g.round };
   const perAuditor = Object.keys(config.auditor_roles ?? {}).filter((a) => a !== 'verifier')
@@ -94,7 +94,8 @@ function derivedRows(s, config) {
   return [...perAuditor, verifier].map((r) => normalize('audit', r));
 }
 
-const strip = ({ kind, time, ...r }) => JSON.stringify(r);
+// What two audit rows are compared by: not when they were written, nor by whom.
+const strip = ({ kind, time, by, ...r }) => JSON.stringify(r);
 
 // One lock: re-read, check, append what is missing. Rows written by a cut-off run are completed, never repeated.
 function recordDerived(itemDir, task, round) {

@@ -1312,11 +1312,12 @@ function gateWorld(t, { rows = [gateRow('T1')], reports = BOTH, switchText = swi
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   return { ...w, dir, home, kaizenRoot: stubRoot(t), log: path.join(home, 'logs', 'compliance.jsonl') };
 }
-const runGate = (w, { input = w.input(), env = {}, hook = script } = {}) => {
+const runGate = (w, { input = w.input(), env = {}, hook = script, preload } = {}) => {
   const base = { ...process.env, KAIZEN_ITEMS_ROOT: w.root, KAIZEN_GUARD_HOME: w.home, KAIZEN_ROOT: w.kaizenRoot };
   delete base.KAIZEN_COMPLIANCE;
   delete base.KAIZEN_ROLE;
-  return spawnSync(process.execPath, [hook], { input: JSON.stringify(input), encoding: 'utf8', env: { ...base, ...env } });
+  const load = preload ? ['--import', pathToFileURL(preload).href] : [];
+  return spawnSync(process.execPath, [...load, hook], { input: JSON.stringify(input), encoding: 'utf8', env: { ...base, ...env } });
 };
 // Every line but those of the older compliance step.
 const gateOnly = (r) => lines(r).filter((l) => !l.startsWith('task-close-check: compliance '));
@@ -1396,7 +1397,7 @@ test('CG.f every first-round report that holds a gate block is read; a panel or 
   }
   assertRefused(t, { reports: { ...BOTH, 'T1-panel.md': gateText('bbbbbbb') } }, ['audits/T1-panel.md candidate bbbbbbb is not the delivered aaaaaaa']);
   // No block: not read. Another task's report, a later round and a verdicts file: not first-round reports of T1.
-  assertClosed(t, { reports: { ...BOTH, 'T1-panel-tests.md': 'notes only', 'T1-a-panel.md': failGate(), 'T1-panel-security-r2.md': failGate(), 'T1-verdicts-r1.md': failGate() } });
+  assertClosed(t, { reports: { ...BOTH, 'T1-panel-tests.md': 'notes only', 'T1-a-panel.md': failGate(), 'T1-panel-security-r2.md': failGate(), 'T1-verdicts-r1.md': `${failGate()}\n\`\`\`kaizen-findings\nnone\n\`\`\`\n` } });
 });
 
 test('CG.g the latest recheck supersedes the first-round gates', (t) => {
@@ -1683,4 +1684,335 @@ test('CG.y a board without a Detail column names no delivered work, whatever its
   assert.equal(r.status, 2, r.stderr);
   assert.deepEqual(gateOnly(r), [refusedLine('T1', 'the row names no delivered: <sha or digest>'), FIX_LINE]);
   assert.deepEqual(closedIds(w), []);
+});
+
+// Findings block: with the switch, the verdicts files of a closing task become its finding and audit rows.
+const verdicts = (...lines) => ['# Verdicts', '', '```kaizen-findings', ...lines, '```', ''].join('\n');
+const VERDICTS = { ...BOTH, 'T1-verdicts-r1.md': verdicts('U1 CONFIRMED validator:F2') };
+// Every ledger row the hook wrote, in order, without its time.
+const writtenRows = (w) => ledgerOf(w.dir).filter((x) => x.kind !== 'session').map(({ time, instructions, ...x }) => x);
+const findingRow = (over = {}) => ({ kind: 'finding', task: 'T1', round: 1, id: 'U1', sources: 'validator:F2', verdict: 'CONFIRMED', ...over });
+const auditRow = (auditor, n, over = {}) => ({ kind: 'audit', task: 'T1', round: 1, auditor, reported: n, unique: n, confirmed: n, refuted: 0, unproven: 0, ...(auditor === 'verifier' ? {} : { found_confirmed: n }), ...over });
+const closeRow = { kind: 'close', task: 'T1' };
+// The same rows as the hook writes them: each finding and audit row carries the mark of the close.
+const hooked = (...rows) => rows.map((x) => ({ ...x, by: 'close' }));
+const ALL_ROWS = [...hooked(findingRow(), auditRow('validator', 1), auditRow('verifier', 1), auditRow('codex', 0)), closeRow];
+const appendLedger = (w, ...rows) => fs.appendFileSync(ledgerFile(w.dir), rows.map((x) => `${JSON.stringify({ time: new Date().toISOString(), ...x })}\n`).join(''));
+const DIFFERENT = 'the ledger already holds different rows for round 1';
+// The line of a failure to read or write the rows: no close row, so the next stop tries again.
+const RETRY = '; the close row is not written, the next stop tries again';
+const unwritten = (why) => `task-close-check: close gate of T1 in ${SAMPLE} failed: ${why}${RETRY}`;
+
+test('CF.a a verdicts file with a kaizen-findings block writes finding, audit and close rows', (t) => {
+  for (const mode of ['enforce', 'log']) {
+    const w = gateWorld(t, { switchText: switchOf(mode), reports: VERDICTS });
+    const r = runGate(w);
+    assert.equal(r.status, 0, `${mode}: ${r.stderr}`);
+    assert.deepEqual(gateOnly(r), [recorded('T1', SAMPLE)], mode);
+    assert.deepEqual(writtenRows(w), ALL_ROWS, mode);
+  }
+});
+
+test('CF.b a second stop writes nothing new, and rows already there are completed, not repeated', (t) => {
+  const w = gateWorld(t, { reports: VERDICTS });
+  runGate(w);
+  const bytes = fs.readFileSync(ledgerFile(w.dir), 'utf8');
+  const again = runGate(w);
+  assert.equal(again.status, 0, again.stderr);
+  assert.equal(fs.readFileSync(ledgerFile(w.dir), 'utf8'), bytes);
+  // Rows recorded by hand or left by a cut-off run: only the missing ones are appended.
+  const half = gateWorld(t, { reports: VERDICTS });
+  const byHand = [findingRow({ outcome: 'RESOLVED', where: 'a.mjs:1' }), auditRow('validator', 1), auditRow('panel', 0)];
+  appendLedger(half, ...byHand);
+  const r = runGate(half);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(writtenRows(half), [...byHand, ...hooked(auditRow('verifier', 1), auditRow('codex', 0)), closeRow]);
+});
+
+test('CF.c a bad line writes no row: enforce refuses, log prints it and closes', (t) => {
+  const reports = { ...BOTH, 'T1-verdicts-r1.md': verdicts('U1 CONFIRMED validator:F2', 'U2 MAYBE codex:F1') };
+  const gap = 'audits/T1-verdicts-r1.md: bad kaizen-findings line 5: bad value: verdict must be one of CONFIRMED, REFUTED, UNPROVEN, UNVERIFIED';
+  const w = gateWorld(t, { reports });
+  const r = runGate(w);
+  assert.equal(r.status, 2, r.stderr);
+  assert.deepEqual(gateOnly(r), [refusedLine('T1', gap), FIX_LINE]);
+  assert.deepEqual(writtenRows(w), []);
+  const logging = gateWorld(t, { switchText: switchOf('log'), reports });
+  const l = runGate(logging);
+  assert.equal(l.status, 0, l.stderr);
+  assert.deepEqual(gateOnly(l), [`would refuse: ${refusedLine('T1', gap)}`, recorded('T1', SAMPLE)]);
+  assert.deepEqual(writtenRows(logging), [closeRow]);
+  assert.deepEqual(rowsOf(logging, 'would refuse').map((x) => x.detail), [refusedLine('T1', gap)]);
+});
+
+test('CF.d a verdicts file with no block or no round number is a gap', (t) => {
+  assertRefused(t, { reports: { ...BOTH, 'T1-verdicts-r1.md': 'notes only' } }, ['no kaizen-findings block in audits/T1-verdicts-r1.md']);
+  assertRefused(t, { reports: { ...BOTH, 'T1-verdicts.md': verdicts('none') } }, ['audits/T1-verdicts.md is not a verdicts file name, name it T1-verdicts-r<n>.md']);
+});
+
+test('CF.e rows that differ are never overwritten: the round is named and left alone', (t) => {
+  const held = findingRow({ verdict: 'REFUTED' });
+  const w = gateWorld(t, { reports: VERDICTS });
+  appendLedger(w, held);
+  const r = runGate(w);
+  assert.equal(r.status, 2, r.stderr);
+  assert.deepEqual(gateOnly(r), [refusedLine('T1', DIFFERENT), FIX_LINE]);
+  assert.deepEqual(writtenRows(w), [held]);
+  // Log mode writes the other rounds and the close row.
+  const two = { ...VERDICTS, 'T1-recheck.md': gateText(), 'T1-verdicts-r2.md': verdicts('none') };
+  const logging = gateWorld(t, { switchText: switchOf('log'), reports: two });
+  appendLedger(logging, held);
+  const l = runGate(logging);
+  assert.equal(l.status, 0, l.stderr);
+  assert.deepEqual(gateOnly(l), [`would refuse: ${refusedLine('T1', DIFFERENT)}`, recorded('T1', SAMPLE)]);
+  assert.deepEqual(writtenRows(logging), [held, ...hooked(auditRow('recheck', 0, { round: 2 })), closeRow]);
+});
+
+test('CF.f a gap of the gate: enforce writes no row at all, log writes the rows', (t) => {
+  const reports = { 'T1-validator.md': gateText(), 'T1-verdicts-r1.md': VERDICTS['T1-verdicts-r1.md'] };
+  const w = gateWorld(t, { reports });
+  const r = runGate(w);
+  assert.equal(r.status, 2, r.stderr);
+  assert.deepEqual(gateOnly(r), [refusedLine('T1', 'missing audits/T1-codex.md'), FIX_LINE]);
+  assert.deepEqual(writtenRows(w), []);
+  const logging = gateWorld(t, { switchText: switchOf('log'), reports });
+  assert.equal(runGate(logging).status, 0);
+  assert.deepEqual(writtenRows(logging), [...hooked(findingRow(), auditRow('validator', 1), auditRow('verifier', 1)), closeRow]);
+});
+
+test('CF.g without a switch file, or in a worker pane, a verdicts file writes no finding or audit row', (t) => {
+  const off = gateWorld(t, { switchText: null, reports: VERDICTS });
+  const r = runGate(off);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(writtenRows(off), [closeRow]);
+  const worker = gateWorld(t, { reports: VERDICTS });
+  assert.equal(runGate(worker, { env: { KAIZEN_ROLE: 'worker' } }).status, 0);
+  assert.deepEqual(writtenRows(worker), []);
+});
+
+test('CF.h a ledger with a bad line takes no rows and no close row, in either mode, and the next stop completes', (t) => {
+  const line = unwritten('ledger has 1 error line(s), fix them first');
+  const w = gateWorld(t, { reports: VERDICTS });
+  const before = fs.readFileSync(ledgerFile(w.dir), 'utf8');
+  fs.appendFileSync(ledgerFile(w.dir), 'not json\n');
+  const r = runGate(w);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(gateFailed(r), [line]);
+  assert.equal(fs.readFileSync(ledgerFile(w.dir), 'utf8'), `${before}not json\n`);
+  fs.writeFileSync(ledgerFile(w.dir), before);
+  assert.equal(runGate(w).status, 0);
+  assert.deepEqual(writtenRows(w), ALL_ROWS);
+  const logging = gateWorld(t, { switchText: switchOf('log'), reports: VERDICTS });
+  const sound = fs.readFileSync(ledgerFile(logging.dir), 'utf8');
+  fs.appendFileSync(ledgerFile(logging.dir), 'not json\n');
+  const l = runGate(logging);
+  assert.equal(l.status, 0, l.stderr);
+  assert.deepEqual(gateOnly(l), [line]);
+  assert.equal(fs.readFileSync(ledgerFile(logging.dir), 'utf8'), `${sound}not json\n`);
+  fs.writeFileSync(ledgerFile(logging.dir), sound);
+  assert.equal(runGate(logging).status, 0);
+  assert.deepEqual(writtenRows(logging), ALL_ROWS);
+});
+
+// Runs the hook with a module loaded first that changes node:fs, to act at one exact point of the run.
+function runPatched(t, w, patch, options = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-gate-patch-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const preload = path.join(dir, 'patch.mjs');
+  fs.writeFileSync(preload, `import fs from 'node:fs';\nimport { spawnSync } from 'node:child_process';\n${patch}\n`);
+  return runGate(w, { ...options, preload });
+}
+// Runs `code` once, after the hook has read the ledger and just before it first takes the ledger lock.
+const beforeLock = (code) => `const open = fs.openSync;
+let done = false;
+fs.openSync = (file, flag, ...rest) => {
+  if (!done && flag === 'wx' && String(file).endsWith('ledger.lock')) {
+    done = true;
+    ${code}
+  }
+  return open(file, flag, ...rest);
+};`;
+// Every write of a row of that kind fails; the other writes work.
+const failWrite = (kind) => `const append = fs.appendFileSync;
+fs.appendFileSync = (file, data, ...rest) => {
+  if (String(data).includes('"kind":"${kind}"')) throw new Error('disk full');
+  return append(file, data, ...rest);
+};`;
+const SEALED = 'the ledger already holds audit rows for round 1 without finding U1';
+
+test('CF.i a failed write of the finding or audit rows writes no close row, in log mode too, and the next stop completes', (t) => {
+  const line = unwritten('disk full');
+  for (const mode of ['log', 'enforce']) {
+    for (const kind of ['finding', 'audit']) {
+      const w = gateWorld(t, { switchText: switchOf(mode), reports: VERDICTS });
+      const r = runPatched(t, w, failWrite(kind));
+      assert.equal(r.status, 0, `${mode} ${kind}: ${r.stderr}`);
+      assert.deepEqual(gateOnly(r), [line], `${mode} ${kind}`);
+      assert.deepEqual(writtenRows(w), kind === 'audit' ? hooked(findingRow()) : [], `${mode} ${kind}`);
+      assert.equal(runGate(w).status, 0);
+      assert.deepEqual(writtenRows(w), ALL_ROWS, `${mode} ${kind}`);
+    }
+  }
+});
+
+test('CF.j a round with an audit row and a finding missing is a gap, and nothing is appended to it', (t) => {
+  for (const held of [auditRow('codex', 0), auditRow('panel', 0)]) {
+    const w = gateWorld(t, { reports: VERDICTS });
+    appendLedger(w, held);
+    const r = runGate(w);
+    assert.equal(r.status, 2, r.stderr);
+    assert.deepEqual(gateOnly(r), [refusedLine('T1', SEALED), FIX_LINE], held.auditor);
+    assert.deepEqual(writtenRows(w), [held], held.auditor);
+    const logging = gateWorld(t, { switchText: switchOf('log'), reports: VERDICTS });
+    appendLedger(logging, held);
+    const l = runGate(logging);
+    assert.equal(l.status, 0, l.stderr);
+    assert.deepEqual(gateOnly(l), [`would refuse: ${refusedLine('T1', SEALED)}`, recorded('T1', SAMPLE)], held.auditor);
+    assert.deepEqual(writtenRows(logging), [held, closeRow], held.auditor);
+  }
+});
+
+test('CF.k a near-miss file name, text after the block and an unknown auditor are refused and write no row', (t) => {
+  for (const [reports, gap] of [
+    [{ 'T1-verdicts-r01.md': verdicts('none') }, 'audits/T1-verdicts-r01.md is not a verdicts file name, name it T1-verdicts-r<n>.md'],
+    [{ 'T1-verdicts-r1.md': `${verdicts('U1 CONFIRMED validator:F2')}Withdrawn.\n` }, 'audits/T1-verdicts-r1.md: bad kaizen-findings block: text after the block at line 6'],
+    [{ 'T1-verdicts-r1.md': verdicts('U1 CONFIRMED review-validator:F2') }, 'audits/T1-verdicts-r1.md: bad kaizen-findings line 4: unknown auditor review-validator'],
+  ]) {
+    const w = gateWorld(t, { reports: { ...BOTH, ...reports } });
+    const r = runGate(w);
+    assert.equal(r.status, 2, r.stderr);
+    assert.deepEqual(gateOnly(r), [refusedLine('T1', gap), FIX_LINE]);
+    assert.deepEqual(writtenRows(w), []);
+  }
+});
+
+test('CF.l the rows the hook writes start no wall time, and a cut-off run is completed with the close row alone', (t) => {
+  const w = gateWorld(t, { reports: VERDICTS });
+  const closeLines = (r) => rawLines(r).filter((l) => l.includes('recorded close'));
+  // The task has no other row, so it has no start and the line holds no comparison.
+  assert.deepEqual(closeLines(runGate(w)), [recorded('T1', SAMPLE)]);
+  fs.writeFileSync(ledgerFile(w.dir), fs.readFileSync(ledgerFile(w.dir), 'utf8').split('\n').filter((l) => !l.includes('"kind":"close"')).join('\n'));
+  assert.deepEqual(closeLines(runGate(w)), [recorded('T1', SAMPLE)]);
+  assert.deepEqual(writtenRows(w), ALL_ROWS);
+});
+
+test('CF.m two stops at once write each row once: the ledger is read again under the lock', (t) => {
+  const w = gateWorld(t, { reports: VERDICTS });
+  // A whole second stop runs between this one's read and its first write.
+  const second = `spawnSync(process.execPath, [${JSON.stringify(script)}], { input: ${JSON.stringify(JSON.stringify(w.input()))}, env: process.env });`;
+  const r = runPatched(t, w, beforeLock(second));
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(gateOnly(r), []);
+  assert.deepEqual(writtenRows(w), ALL_ROWS);
+});
+
+test('CF.n a row written between the read and the lock that differs or seals the round stops the write and the close', (t) => {
+  const line = unwritten('the ledger changed while its rows were written');
+  for (const [mode, held, gap] of [['enforce', findingRow({ verdict: 'REFUTED' }), DIFFERENT], ['log', auditRow('panel', 0), SEALED]]) {
+    const w = gateWorld(t, { switchText: switchOf(mode), reports: VERDICTS });
+    const row = `${JSON.stringify({ time: new Date().toISOString(), ...held })}\n`;
+    const r = runPatched(t, w, beforeLock(`fs.appendFileSync(${JSON.stringify(ledgerFile(w.dir))}, ${JSON.stringify(row)});`));
+    assert.equal(r.status, 0, `${mode}: ${r.stderr}`);
+    assert.deepEqual(gateOnly(r), [line], mode);
+    assert.deepEqual(writtenRows(w), [held], mode);
+    // The next stop names what the ledger holds.
+    const next = runGate(w);
+    if (mode === 'enforce') assert.deepEqual(gateOnly(next), [refusedLine('T1', gap), FIX_LINE]);
+    else assert.deepEqual(gateOnly(next), [`would refuse: ${refusedLine('T1', gap)}`, recorded('T1', SAMPLE)]);
+  }
+});
+
+test('CF.o a ledger that is a file link takes no finding or audit row through it', (t) => {
+  const w = gateWorld(t, { reports: VERDICTS });
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-gate-ledger-'));
+  t.after(() => fs.rmSync(outside, { recursive: true, force: true }));
+  const target = path.join(outside, 'ledger.jsonl');
+  fs.renameSync(ledgerFile(w.dir), target);
+  try { fs.symlinkSync(target, ledgerFile(w.dir), 'file'); } catch (e) { if (e.code === 'EPERM') return t.skip('no right to create a file link'); throw e; }
+  const before = fs.readFileSync(target, 'utf8');
+  const r = runGate(w);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(gateOnly(r), [unwritten('metrics/ledger.jsonl is a link')]);
+  assert.equal(fs.readFileSync(target, 'utf8'), before);
+});
+
+// Every read of the ledger fails, as for a file that is there and cannot be opened.
+const failLedgerReads = `const read = fs.readFileSync;
+fs.readFileSync = (file, ...rest) => {
+  if (String(file).endsWith('ledger.jsonl')) throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
+  return read(file, ...rest);
+};`;
+// The session row cannot be read then, so the session must have edited the board.
+const editedBoard = (w) => w.input([toolUse('Edit', { file_path: path.join(w.dir, 'STATUS.md'), old_string: 'x', new_string: gateRow('T1') }), toolUse('mcp__engram__mem_save', { title: 'x' })]);
+
+test('CF.p a verdicts file or a ledger that cannot be read writes no close row, in either mode, and the next stop completes', (t) => {
+  for (const mode of ['log', 'enforce']) {
+    const w = gateWorld(t, { switchText: switchOf(mode), reports: { ...BOTH, 'T1-verdicts-r1.md': null } });
+    const r = runGate(w);
+    assert.equal(r.status, 0, `${mode}: ${r.stderr}`);
+    assert.deepEqual(gateOnly(r), [unwritten('audits/T1-verdicts-r1.md cannot be read: not a regular file')], mode);
+    assert.deepEqual(writtenRows(w), [], mode);
+    fs.rmdirSync(path.join(w.dir, 'audits', 'T1-verdicts-r1.md'));
+    fs.writeFileSync(path.join(w.dir, 'audits', 'T1-verdicts-r1.md'), VERDICTS['T1-verdicts-r1.md']);
+    assert.equal(runGate(w).status, 0);
+    assert.deepEqual(writtenRows(w), ALL_ROWS, mode);
+    // Without a verdicts file too: what the ledger already holds is not known.
+    for (const [reports, rows] of [[VERDICTS, ALL_ROWS], [BOTH, [closeRow]]]) {
+      const locked = gateWorld(t, { switchText: switchOf(mode), reports });
+      const l = runPatched(t, locked, failLedgerReads, { input: editedBoard(locked) });
+      assert.equal(l.status, 0, `${mode}: ${l.stderr}`);
+      assert.deepEqual(gateOnly(l), [unwritten('ledger unreadable: EACCES: permission denied')], mode);
+      assert.deepEqual(writtenRows(locked), [], mode);
+      assert.equal(runGate(locked).status, 0);
+      assert.deepEqual(writtenRows(locked), rows, mode);
+    }
+  }
+});
+
+test('CF.q in log mode a report that cannot be read still leaves the findings rows ahead of the close row', (t) => {
+  const reports = { ...VERDICTS, 'T1-validator.md': null };
+  const unread = `task-close-check: close gate of T1 in ${SAMPLE} failed: audits/T1-validator.md cannot be read: not a regular file`;
+  const w = gateWorld(t, { switchText: switchOf('log'), reports });
+  const r = runGate(w);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(gateOnly(r), [unread, recorded('T1', SAMPLE)]);
+  assert.deepEqual(writtenRows(w), ALL_ROWS);
+  // When the rows cannot be written either, there is no close row.
+  const full = gateWorld(t, { switchText: switchOf('log'), reports });
+  const l = runPatched(t, full, failWrite('finding'));
+  assert.equal(l.status, 0, l.stderr);
+  assert.deepEqual(gateOnly(l), [unread, unwritten('disk full')]);
+  assert.deepEqual(writtenRows(full), []);
+});
+
+test('CF.r a compliance module that does not load writes no close row while a verdicts file may be there', (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-close-check-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const here = path.dirname(script);
+  for (const rel of ['hooks/task-close-check/task-close-check.mjs', 'hooks/lib/board-rows.mjs', 'hooks/lib/item-ledger.mjs', 'tools/metrics/ledger.mjs', 'tools/metrics/instructions.mjs', 'hooks/lib/guard-core.mjs', 'hooks/lib/token-shapes.mjs']) {
+    fs.mkdirSync(path.dirname(path.join(tmp, rel)), { recursive: true });
+    fs.copyFileSync(path.join(here, '..', '..', rel), path.join(tmp, rel));
+  }
+  fs.mkdirSync(path.join(tmp, 'tools', 'compliance'), { recursive: true });
+  for (const name of ['compliance.mjs', 'readme-status.mjs']) fs.writeFileSync(path.join(tmp, 'tools', 'compliance', name), 'this is not javascript (\n');
+  const hook = path.join(tmp, 'hooks/task-close-check/task-close-check.mjs');
+  const w = gateWorld(t, { switchText: switchOf('log'), reports: VERDICTS });
+  const r = runGate(w, { hook });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(gateFailed(r).length, 1, r.stderr);
+  assert.ok(gateFailed(r)[0].endsWith(RETRY), r.stderr);
+  assert.deepEqual(writtenRows(w), []);
+  assert.equal(runGate(w).status, 0);
+  assert.deepEqual(writtenRows(w), ALL_ROWS);
+  // An audits folder that cannot be listed may hold one.
+  const blind = gateWorld(t, { switchText: switchOf('log') });
+  const list = `const readdir = fs.readdirSync;
+fs.readdirSync = (dir, ...rest) => {
+  if (String(dir).endsWith('audits')) throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
+  return readdir(dir, ...rest);
+};`;
+  const l = runPatched(t, blind, list, { hook });
+  assert.equal(l.status, 0, l.stderr);
+  assert.ok(gateFailed(l)[0].endsWith(RETRY), l.stderr);
+  assert.deepEqual(writtenRows(blind), []);
 });
