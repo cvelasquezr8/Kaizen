@@ -11,13 +11,13 @@ import {
   loadBetween,
   parseHost,
   parseItems,
-  parseStoredHost,
   parseTable,
   parseTestRun,
   pickItem,
   strayRows,
   summaryParts,
 } from './parse'
+import type { HostSample } from './parse'
 
 const PANE = 'item-tasks'
 const REFRESH_MS = 30_000
@@ -29,19 +29,15 @@ const USAGE = 'Usage: /item-tasks [NNN | clear | root [<path> | clear]]'
 const NO_ROOT = 'No items root. Set it in the mod settings or run /item-tasks root <path>.'
 const READ_FAIL = 'item-tasks: could not read the item folders.'
 const SAVE_FAIL = 'item-tasks: could not save the setting.'
-// The machine reading is stored for all sessions: one of them measures when it is this old.
-const HOST_FRESH_MS = 30_000
-// How often a session looks at the stored reading.
+// How often a session reads the machine.
 const HOST_CHECK_MS = 10_000
-// Prints total and available physical memory in bytes, the raw idle-time counter of the processors
-// and its timestamp, space separated. The load comes from two such samples: a load asked for directly
-// would mostly measure the start of this very process.
+// Prints total and free physical memory in bytes, then the idle and the total processor time in
+// milliseconds, each summed over the processors. The load comes from two such samples. The irq time
+// stays out of the total: on Windows the system time already holds it.
 const HOST_ARGV = [
-  'powershell.exe',
-  '-NoProfile',
-  '-NonInteractive',
-  '-Command',
-  "Add-Type -AssemblyName Microsoft.VisualBasic; $m = New-Object Microsoft.VisualBasic.Devices.ComputerInfo; $s = (New-Object System.Diagnostics.PerformanceCounter('Processor', '% Processor Time', '_Total')).NextSample(); @($m.TotalPhysicalMemory, $m.AvailablePhysicalMemory, $s.RawValue, $s.TimeStamp100nSec) -join ' '",
+  'node',
+  '-e',
+  "const os=require('os');let i=0,t=0;for(const {times:c} of os.cpus()){i+=c.idle;t+=c.user+c.nice+c.sys+c.idle}console.log(os.totalmem(),os.freemem(),i,t)",
 ]
 
 // Prompts the person did not type may quote item names, so none of them names the item.
@@ -186,6 +182,8 @@ let ticker: { cancel: () => void } | undefined
 let isWindows: boolean | undefined
 // True while a host reading is under way: a slow one is not started again.
 let isReadingHost = false
+// The last host sample read, with its clock time: the next load is counted from it.
+let lastSample: (HostSample & { at: number }) | undefined
 
 const load = async ($: EngineInterface): Promise<ItemTasksView | null> => {
   try {
@@ -281,29 +279,21 @@ const refreshUsage = async ($: EngineInterface) => {
   }
 }
 
-// The stored reading while it is fresh, else a new one, stored for the other sessions; null when
-// the measurement fails. A time ahead of the clock is not fresh: the clock was set back.
+// The memory and the load now; null when the reading fails, which keeps the last sample.
 const measureHost = async ($: EngineInterface) => {
-  const now = await $.clock.now()
-  const last = parseStoredHost(await $.store.get('host'))
-
-  if (last !== null && now >= last.at && now - last.at < HOST_FRESH_MS) {
-    return last
-  }
-
-  const { exitCode, stdout } = await $.process.run(HOST_ARGV, { timeoutMs: 10_000 })
+  const { exitCode, stdout } = await $.process.run(HOST_ARGV, { timeoutMs: 5000 })
   const sample = exitCode === 0 ? parseHost(stdout) : null
 
   if (sample === null) {
     return null
   }
 
-  const next = { ...sample, at: now, cpu: loadBetween(last, sample) }
+  const taken = { ...sample, at: await $.clock.now() }
+  const cpu = loadBetween(lastSample, taken)
 
-  // A store that fails leaves this session with its own reading.
-  await stored($.store.set('host', next))
+  lastSample = taken
 
-  return next
+  return { totalKb: taken.totalKb, freeKb: taken.freeKb, cpu }
 }
 
 // Never throws: any failure clears the reading, so that a stale one is never shown.
@@ -314,14 +304,11 @@ const refreshHost = async ($: EngineInterface) => {
 
   isReadingHost = true
 
-  let next: { totalKb: number; freeKb: number; cpu: number | null } | null = null
+  let next: Awaited<ReturnType<typeof measureHost>> = null
 
   try {
     isWindows ??= (await $.session.info()).platform === 'windows'
-
-    const reading = isWindows ? await measureHost($) : null
-
-    next = reading === null ? null : { totalKb: reading.totalKb, freeKb: reading.freeKb, cpu: reading.cpu }
+    next = isWindows ? await measureHost($) : null
   } catch {
     // The reading stays null.
   }

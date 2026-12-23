@@ -295,13 +295,15 @@ const lastCount = (text: string, patterns: RegExp[]) => {
   return best?.count
 }
 
+const withoutColors = (output: string) => output.replace(/\x1b\[[0-9;]*m/g, '')
+
 const PASSED = [/(\d+) (?:passed|passing)\b/g, /(?<![A-Za-z])pass (\d+)\b/g, /(\d+) pass\b/g]
 const FAILED = [/(\d+) (?:failed|failing)\b/g, /(?<![A-Za-z])fail (\d+)\b/g, /(\d+) fail\b/g]
 
 // The totals a test runner printed, or null when the output holds none.
 export const parseTestRun = (output: string): { passed: number; failed: number } | null => {
   // Color codes sit between a number and its word in a colored summary.
-  const text = output.replace(/\x1b\[[0-9;]*m/g, '')
+  const text = withoutColors(output)
   const passed = lastCount(text, PASSED)
   const failed = lastCount(text, FAILED)
 
@@ -328,53 +330,38 @@ export const bandRows = <T extends { plugin: string }>(rows: readonly T[], first
   return [...shown.filter(row => nameOf(row) === first), ...shown.filter(row => nameOf(row) !== first)]
 }
 
-// Physical memory in kB, and the processors' idle-time counter with its timestamp, both in 100 ns ticks.
-type HostSample = { totalKb: number; freeKb: number; idle: number; stamp: number }
+// Physical memory in kB, and the idle and total processor time in milliseconds, summed over the processors.
+export type HostSample = { totalKb: number; freeKb: number; idle: number; ticks: number }
 
-const isHostSample = ({ totalKb, freeKb, idle, stamp }: HostSample) =>
-  [totalKb, freeKb, idle, stamp].every(Number.isFinite) &&
-  totalKb > 0 &&
-  freeKb >= 0 &&
-  freeKb <= totalKb &&
-  idle >= 0 &&
-  stamp >= 0
-
-// One line: total and available physical memory in bytes, the idle-time counter and its timestamp.
-// The timestamp exceeds 2^53, but only differences of it are used and Number is precise enough for those.
+// One line: total and free physical memory in bytes, then the idle and the total processor time.
+// A console that forces color wraps each number in color codes.
 export const parseHost = (stdout: string): HostSample | null => {
-  const fields = stdout.trim().split(/\s+/)
-  const [total = Number.NaN, free = Number.NaN, idle = Number.NaN, stamp = Number.NaN] = fields.map(Number)
-  const sample = { totalKb: total / 1024, freeKb: free / 1024, idle, stamp }
+  const fields = withoutColors(stdout).trim().split(/\s+/)
+  const [total = Number.NaN, free = Number.NaN, idle = Number.NaN, ticks = Number.NaN] = fields.map(Number)
+  const sample = { totalKb: total / 1024, freeKb: free / 1024, idle, ticks }
+  const isWhole = fields.length === 4 && Object.values(sample).every(Number.isFinite)
+  const isMemory = sample.totalKb > 0 && sample.freeKb >= 0 && sample.freeKb <= sample.totalKb
 
-  return fields.length === 4 && isHostSample(sample) ? sample : null
+  return isWhole && isMemory && idle >= 0 && ticks >= 0 ? sample : null
 }
 
-// A sample with the clock time it was taken at and the load it gave.
-type StoredHost = HostSample & { at: number; cpu: number | null }
+// The processor times of a sample, with the clock time it was taken at.
+type HostTimes = Pick<HostSample, 'idle' | 'ticks'> & { at: number }
 
-// The stored reading that sessions share, or null when the value is not one.
-export const parseStoredHost = (value: unknown): StoredHost | null => {
-  const held = (value ?? {}) as StoredHost
-  const isLoad = held.cpu === null || (Number.isFinite(held.cpu) && held.cpu >= 0 && held.cpu <= 100)
+// Against an older sample the load would average too long a time: a sleep, a run of failures.
+const HOST_MAX_GAP_MS = 60_000
 
-  return Number.isFinite(held.at) && isLoad && isHostSample(held) ? held : null
-}
-
-// Five minutes in 100 ns ticks: against an older sample the load would average too long a time.
-const MAX_SAMPLE_GAP = 3_000_000_000
-
-// The average processor load between two samples, in percent; null without a usable earlier one.
-export const loadBetween = (
-  previous: Pick<HostSample, 'idle' | 'stamp'> | null | undefined,
-  next: Pick<HostSample, 'idle' | 'stamp'>,
-) => {
-  const elapsed = previous ? next.stamp - previous.stamp : 0
-
-  if (!previous || elapsed <= 0 || elapsed > MAX_SAMPLE_GAP) {
+// The processor load between two samples, in percent. Null without a recent earlier sample, or when
+// the idle time went back: the counters restarted.
+export const loadBetween = (previous: HostTimes | null | undefined, next: HostTimes) => {
+  if (!previous || next.at - previous.at > HOST_MAX_GAP_MS) {
     return null
   }
 
-  return Math.min(100, Math.max(0, 100 * (1 - (next.idle - previous.idle) / elapsed)))
+  const ticks = next.ticks - previous.ticks
+  const idle = next.idle - previous.idle
+
+  return ticks <= 0 || idle < 0 ? null : Math.min(100, Math.max(0, 100 * (1 - idle / ticks)))
 }
 
 const toGib = (kb: number) => Math.round(kb / 1_048_576)

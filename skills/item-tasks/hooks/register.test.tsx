@@ -28,8 +28,8 @@ const AUDIT = [
   '',
 ].join('\n')
 
-// A host reading: total and available bytes, the idle-time counter and its timestamp in 100 ns ticks.
-const probe = (idle: number, stamp: number) => `33972215808 19327352832 ${idle} ${stamp}\r\n`
+// A host reading: total and free bytes, then the idle and the total processor time in milliseconds.
+const probe = (idle: number, ticks: number) => `33972215808 19327352832 ${idle} ${ticks}\n`
 
 type Setup = {
   files?: Record<string, string>
@@ -129,7 +129,7 @@ const world = (on: On, setup: Setup = {}) => {
     value: { transcriptPath: '/t/s1.jsonl', ...(setup.platform === undefined ? {} : { platform: setup.platform }) },
   }))
   // What the host reading answers, and what holds it back; a test changes both.
-  const host = { stdout: probe(1_000_000_000, 5_000_000_000), exitCode: 0, isRejected: false, wait: Promise.resolve() }
+  const host = { stdout: probe(1_000_000, 4_000_000), exitCode: 0, isRejected: false, wait: Promise.resolve() }
   on('process.run', async (_, e) => {
     calls.ran.push({ argv: e.argv, timeoutMs: e.init?.timeoutMs })
     await host.wait
@@ -1194,10 +1194,10 @@ const bandParts = async ($: Engine, surface: 'terminal' | 'desktop' = 'terminal'
 const hostParts = async ($: Engine) => (await bandParts($)).filter(text => /GB RAM|CPU/.test(text))
 
 const MEMORY = '· 18/32 GB RAM'
-// 30 s after the first reading, three quarters of them idle: 25% load.
-const SECOND = probe(1_225_000_000, 5_300_000_000)
-// What a chat stores for the others, taken from the first reading.
-const STORED = { totalKb: 33175992, freeKb: 18874368, idle: 1_000_000_000, stamp: 5_000_000_000, cpu: 42 }
+const CPU = '· CPU 25%'
+// Each one 80 s of processor time after the one before, three quarters of them idle: 25% load.
+const SECOND = probe(1_060_000, 4_080_000)
+const THIRD = probe(1_120_000, 4_160_000)
 
 type Clock = ReturnType<typeof world>['clock']
 
@@ -1215,8 +1215,10 @@ const checks = async (clock: Clock, count: number) => {
   }
 }
 
+const WINDOWS = { title: '101 - x', platform: 'windows' } as const
+
 test('on Windows the first reading shows memory alone and the next adds the load, between cost and tests', async ($, on) => {
-  const { usage, run, calls, clock, host, store } = world(on, { title: '101 - x', platform: 'windows' })
+  const { usage, run, calls, clock, host, store } = world(on, WINDOWS)
   usage.cost = { usd: 1.23 }
   run.text = '# pass 13\n# fail 0\n'
   await startAndRead($, clock)
@@ -1224,10 +1226,10 @@ test('on Windows the first reading shows memory alone and the next adds the load
   expect(await bandParts($)).toEqual(['· $1.23', MEMORY, '· ✓ 13 tests'])
 
   host.stdout = SECOND
-  await checks(clock, 3)
+  await checks(clock, 1)
 
   for (const surface of ['terminal', 'desktop'] as const) {
-    expect(await bandParts($, surface)).toEqual(['· $1.23', MEMORY, '· CPU 25%', '· ✓ 13 tests'])
+    expect(await bandParts($, surface)).toEqual(['· $1.23', MEMORY, CPU, '· ✓ 13 tests'])
   }
 
   const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
@@ -1235,21 +1237,31 @@ test('on Windows the first reading shows memory alone and the next adds the load
   expect((await ui.find({ type: 'Text', text: /CPU/ }))?.props.dimColor).toBe(true)
   await ui.unmount()
 
-  expect(store.get('host')).toEqual({
-    ...STORED,
-    idle: 1_225_000_000,
-    stamp: 5_300_000_000,
-    cpu: 25,
-    at: NOW + 30_000,
-  })
-  expect(calls.ran.length).toBe(2)
-  expect(calls.ran[0]?.argv.slice(0, 4)).toEqual(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command'])
-  expect(calls.ran[0]?.argv.length).toBe(5)
-  expect(calls.ran[0]?.timeoutMs).toBe(10_000)
+  const [program, flag, script, ...more] = calls.ran[0]?.argv ?? []
+  expect([program, flag, more]).toEqual(['node', '-e', []])
+  // Printed in this order: total memory, free memory, the idle sum, the total sum.
+  expect(script).toMatch(/i\+=c\.idle;.*console\.log\(os\.totalmem\(\),os\.freemem\(\),i,t\)$/)
+  expect(calls.ran[0]?.timeoutMs).toBe(5_000)
+  expect(calls.got.filter(key => key === 'host')).toEqual([])
+  expect(store.has('host')).toBe(false)
 })
 
-test('a check within 30 seconds runs no process, and the reading is written only when it changed', async ($, on) => {
-  const setup: Setup = { title: '101 - x', platform: 'windows' }
+test('the machine is read at the start and then every 10 seconds', async ($, on) => {
+  const { clock, calls } = world(on, WINDOWS)
+  await startAndRead($, clock)
+  expect(calls.ran.length).toBe(1)
+
+  await clock.advance(9_999)
+  await clock.settle()
+  expect(calls.ran.length).toBe(1)
+
+  await clock.advance(1)
+  await clock.settle()
+  expect(calls.ran.length).toBe(2)
+})
+
+test('the reading is written only when it changed, and the platform is asked once', async ($, on) => {
+  const setup: Setup = { ...WINDOWS }
   const { clock, host, calls } = world(on, setup)
   const written = { host: 0 }
   on('state.set', (_, e, next) => {
@@ -1258,105 +1270,117 @@ test('a check within 30 seconds runs no process, and the reading is written only
     return next(e)
   })
   await startAndRead($, clock)
-  await checks(clock, 2)
-  expect(calls.ran.length).toBe(1)
   expect(written.host).toBe(1)
 
+  setup.platform = 'linux'
   host.stdout = SECOND
   await checks(clock, 1)
-  expect(calls.ran.length).toBe(2)
   expect(written.host).toBe(2)
 
-  // The platform was read at the start: it is not asked for again.
-  setup.platform = 'linux'
-  host.stdout = probe(1_450_000_000, 5_600_000_000)
-  await checks(clock, 3)
+  // The same memory and the same load again.
+  host.stdout = THIRD
+  await checks(clock, 1)
   expect(calls.ran.length).toBe(3)
   expect(written.host).toBe(2)
 })
 
-test('a fresh reading stored by another chat is shown with no process call', async ($, on) => {
-  const { clock, calls, store } = world(on, { title: '101 - x', platform: 'windows' })
-  store.set('host', { ...STORED, at: NOW - 29_999 })
+test('counters that restarted give memory alone, and the load comes back from the new sample', async ($, on) => {
+  const { clock, host } = world(on, WINDOWS)
   await startAndRead($, clock)
-
-  expect(await hostParts($)).toEqual([MEMORY, '· CPU 42%'])
-  expect(calls.ran).toEqual([])
-})
-
-test('a stale stored reading is measured again, the load taken against its sample', async ($, on) => {
-  const { clock, calls, host, store } = world(on, { title: '101 - x', platform: 'windows' })
-  store.set('host', { ...STORED, at: NOW - 30_000 })
   host.stdout = SECOND
-  await startAndRead($, clock)
+  await checks(clock, 1)
+  expect(await hostParts($)).toEqual([MEMORY, CPU])
 
-  expect(await hostParts($)).toEqual([MEMORY, '· CPU 25%'])
-  expect(calls.ran.length).toBe(1)
-  expect(store.get('host')).toMatchObject({ at: NOW, idle: 1_225_000_000, cpu: 25 })
+  host.stdout = probe(5_000, 4_160_000)
+  await checks(clock, 1)
+  expect(await hostParts($)).toEqual([MEMORY])
+
+  host.stdout = probe(65_000, 4_240_000)
+  await checks(clock, 1)
+  expect(await hostParts($)).toEqual([MEMORY, CPU])
 })
 
-test('a malformed stored reading, or one from the future, counts as absent', async ($, on) => {
-  const { clock, calls, store } = world(on, { title: '101 - x', platform: 'windows' })
+test('a previous sample 60 s old still gives the load', async ($, on) => {
+  const { clock, host } = world(on, WINDOWS)
   await startAndRead($, clock)
-  const flaws = [
-    'garbage',
-    null,
-    { totalKb: '33175992' },
-    { freeKb: -1 },
-    { idle: undefined },
-    { stamp: null },
-    { cpu: '42' },
-    { cpu: 101 },
-    { at: 'now' },
-    { at: NOW + 3_600_000 },
-  ]
+  host.exitCode = 1
+  await checks(clock, 5)
 
-  for (const [index, flaw] of flaws.entries()) {
-    // Stamped with the time of the check, so that only the flaw makes it unusable.
-    const at = NOW + (index + 1) * 10_000
-    store.set('host', typeof flaw === 'object' && flaw !== null ? { ...STORED, at, ...flaw } : flaw)
+  host.exitCode = 0
+  host.stdout = SECOND
+  await checks(clock, 1)
+  expect(await hostParts($)).toEqual([MEMORY, CPU])
+})
+
+test('a previous sample older than 60 s gives memory alone', async ($, on) => {
+  const { clock, host } = world(on, WINDOWS)
+  await startAndRead($, clock)
+  host.exitCode = 1
+  await checks(clock, 6)
+
+  host.exitCode = 0
+  host.stdout = SECOND
+  await checks(clock, 1)
+  expect(await hostParts($)).toEqual([MEMORY])
+
+  host.stdout = THIRD
+  await checks(clock, 1)
+  expect(await hostParts($)).toEqual([MEMORY, CPU])
+})
+
+const FAULTS = [
+  ['that exits with an error', { exitCode: 1 }],
+  ['that is rejected', { isRejected: true }],
+  ['that prints garbage', { stdout: 'no such module' }],
+] as const
+
+for (const [what, fault] of FAULTS) {
+  test(`a probe ${what} clears a shown reading at the next check, and the one after tries again`, async ($, on) => {
+    const { clock, host } = world(on, WINDOWS)
+    await startAndRead($, clock)
+    host.stdout = SECOND
     await checks(clock, 1)
-    expect(calls.ran.length).toBe(index + 2)
-  }
-})
-
-test('a probe that fails, rejects or cannot be parsed shows nothing and leaves the store as it was', async ($, on) => {
-  const { clock, host, store } = world(on, { title: '101 - x', platform: 'windows' })
-  await startAndRead($, clock)
-
-  for (const fault of [{ exitCode: 1 }, { isRejected: true }, { stdout: 'no such class' }]) {
-    const good = { ...host }
-    const kept = store.get('host')
-    expect(await hostParts($)).toEqual([MEMORY])
+    expect(await hostParts($)).toEqual([MEMORY, CPU])
 
     Object.assign(host, fault)
-    await checks(clock, 3)
-    expect(await hostParts($)).toEqual([])
-    expect(store.get('host')).toEqual(kept)
-
-    Object.assign(host, good)
     await checks(clock, 1)
-  }
-})
+    expect(await hostParts($)).toEqual([])
 
-test('a reading that cannot be stored is still shown', async ($, on) => {
-  const { clock, store } = world(on, { title: '101 - x', platform: 'windows', isSaveBroken: true })
-  await startAndRead($, clock)
+    Object.assign(host, { exitCode: 0, isRejected: false, stdout: THIRD })
+    await checks(clock, 1)
+    expect(await hostParts($)).toEqual([MEMORY, CPU])
+  })
 
-  expect(await hostParts($)).toEqual([MEMORY])
-  expect(store.has('host')).toBe(false)
-})
+  test(`60 s of a probe ${what} runs it once per check and never shows a text`, async ($, on) => {
+    const { clock, calls, host } = world(on, WINDOWS)
+    Object.assign(host, fault)
+    await startAndRead($, clock)
+    expect(await hostParts($)).toEqual([])
 
-test('the session start does not wait for the probe, and a slow one is not started twice', async ($, on) => {
-  const { clock, calls, host } = world(on, { title: '101 - x', platform: 'windows' })
+    for (let check = 0; check < 6; check += 1) {
+      await checks(clock, 1)
+      expect(await hostParts($)).toEqual([])
+    }
+
+    expect(calls.ran.length).toBe(7)
+  })
+}
+
+// Holds the probe back until the test calls what this returns.
+const hold = (host: { wait: Promise<void> }) => {
   let release = () => {}
   host.wait = new Promise<void>(done => {
     release = done
   })
 
+  return release
+}
+
+test('the session start does not wait for the probe', async ($, on) => {
+  const { clock, host } = world(on, WINDOWS)
+  const release = hold(host)
+
   await $.session.start(START)
-  await checks(clock, 4)
-  expect(calls.ran.length).toBe(1)
   expect(await hostParts($)).toEqual([])
 
   release()
@@ -1364,22 +1388,28 @@ test('the session start does not wait for the probe, and a slow one is not start
   expect(await hostParts($)).toEqual([MEMORY])
 })
 
-test('off Windows no process runs, the stored reading is not read and the band shows neither', async ($, on) => {
-  const { clock, calls } = world(on, { title: '101 - x', platform: 'linux' })
-  await startAndRead($, clock)
-  await checks(clock, 6)
+test('a slow probe is not started a second time by the next check', async ($, on) => {
+  const { clock, calls, host } = world(on, WINDOWS)
+  const release = hold(host)
+  await $.session.start(START)
+  await checks(clock, 1)
+  expect(calls.ran.length).toBe(1)
 
-  expect(calls.ran).toEqual([])
-  expect(calls.got.filter(key => key === 'host')).toEqual([])
-  expect(await hostParts($)).toEqual([])
+  release()
+  await clock.settle()
+  await checks(clock, 1)
+  expect(calls.ran.length).toBe(2)
 })
 
-test('with no platform reported no process runs and no stored reading is read', async ($, on) => {
-  const { clock, calls } = world(on, { title: '101 - x' })
-  await startAndRead($, clock)
-  await checks(clock, 3)
+for (const platform of ['wsl', 'macos', 'unknown', 'linux', undefined] as const) {
+  test(`on ${platform ?? 'no reported'} platform no process runs and no host text shows`, async ($, on) => {
+    const { clock, calls, store } = world(on, { title: '101 - x', platform })
+    await startAndRead($, clock)
+    await checks(clock, 6)
 
-  expect(calls.ran).toEqual([])
-  expect(calls.got.filter(key => key === 'host')).toEqual([])
-  expect(await hostParts($)).toEqual([])
-})
+    expect(calls.ran).toEqual([])
+    expect(calls.got.filter(key => key === 'host')).toEqual([])
+    expect(store.has('host')).toBe(false)
+    expect(await hostParts($)).toEqual([])
+  })
+}

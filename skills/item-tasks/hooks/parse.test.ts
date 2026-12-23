@@ -379,20 +379,26 @@ test('a prompt with no block gives the same answer as before', () => {
   expect(idFromPrompt('no item here', ITEMS)).toBeUndefined()
 })
 
-test('parseHost reads memory in kB and the raw load sample from one line', () => {
-  const line = '33972215808 13350211584 466820019531 134425177300523008'
-  const sample = { totalKb: 33175992, freeKb: 13037316, idle: 466820019531, stamp: Number('134425177300523008') }
+test('parseHost reads memory in kB and the processor times from one line', () => {
+  const line = '33972215808 10617225216 374919872 704198678'
+  const sample = { totalKb: 33175992, freeKb: 10368384, idle: 374919872, ticks: 704198678 }
 
   expect(parseHost(line)).toEqual(sample)
   expect(parseHost(`  ${line} \r\n`)).toEqual(sample)
-  expect(parseHost('2048 0 0 0')).toEqual({ totalKb: 2, freeKb: 0, idle: 0, stamp: 0 })
+  expect(parseHost('2048 0 0 0')).toEqual({ totalKb: 2, freeKb: 0, idle: 0, ticks: 0 })
+})
+
+test('parseHost reads numbers that a forced-color console wraps in color codes', () => {
+  const colored = [2048, 1024, 5, 6].map(value => `\x1b[33m${value}\x1b[39m`).join(' ')
+
+  expect(parseHost(`${colored}\n`)).toEqual({ totalKb: 2, freeKb: 1, idle: 5, ticks: 6 })
 })
 
 test('parseHost rejects an impossible or unreadable line', () => {
   const bad = [
     '',
     '  \r\n',
-    'Add-Type : Cannot add type',
+    'node: bad option: -e',
     'a b c d',
     '2048 1024 5',
     '2048 1024 5 6 7',
@@ -411,27 +417,31 @@ test('parseHost rejects an impossible or unreadable line', () => {
   }
 })
 
-const BEFORE = { idle: 1_000_000_000, stamp: 5_000_000_000 }
+const BEFORE = { idle: 1_000_000, ticks: 4_000_000, at: 5_000 }
 
-// The sample `ticks` later, of which `idle` were spent idle.
-const later = (ticks: number, idle: number) => ({ idle: BEFORE.idle + idle, stamp: BEFORE.stamp + ticks })
-
-test('loadBetween is the share of the time between two samples that was not idle', () => {
-  expect(loadBetween(BEFORE, later(300_000_000, 225_000_000))).toBe(25)
+// The sample `ms` later by the clock: `ticks` of processor time later, `idle` of them spent idle.
+const later = (ticks: number, idle: number, ms = 10_000) => ({
+  idle: BEFORE.idle + idle,
+  ticks: BEFORE.ticks + ticks,
+  at: BEFORE.at + ms,
 })
 
-test('loadBetween has no load without an earlier sample that is recent enough', () => {
-  expect(loadBetween(null, BEFORE)).toBeNull()
+test('loadBetween is the share of the processor time between two samples that was not idle', () => {
+  expect(loadBetween(BEFORE, later(80_000, 60_000))).toBe(25)
+})
+
+test('loadBetween has no load without a recent earlier sample from the same counters', () => {
   expect(loadBetween(undefined, BEFORE)).toBeNull()
   expect(loadBetween(BEFORE, later(0, 0))).toBeNull()
-  expect(loadBetween(BEFORE, later(-300_000_000, 0))).toBeNull()
-  expect(loadBetween(BEFORE, later(3_000_000_000, 1_500_000_000))).toBe(50)
-  expect(loadBetween(BEFORE, later(3_000_000_001, 1_500_000_000))).toBeNull()
+  expect(loadBetween(BEFORE, later(-80_000, 0))).toBeNull()
+  expect(loadBetween(BEFORE, later(80_000, -1))).toBeNull()
+  expect(loadBetween(BEFORE, later(80_000, 60_000, 60_000))).toBe(25)
+  expect(loadBetween(BEFORE, later(80_000, 60_000, 60_001))).toBeNull()
 })
 
 test('loadBetween stays within 0 and 100', () => {
-  expect(loadBetween(BEFORE, later(300_000_000, 310_000_000))).toBe(0)
-  expect(loadBetween(BEFORE, later(300_000_000, -10_000_000))).toBe(100)
+  expect(loadBetween(BEFORE, later(80_000, 90_000))).toBe(0)
+  expect(loadBetween(BEFORE, later(80_000, 0))).toBe(100)
 })
 
 test('formatHost shows free and total memory in whole GiB and the load in whole percent', () => {
