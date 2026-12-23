@@ -5,14 +5,19 @@ import {
   formatCountdown,
   formatHost,
   groupRows,
+  hostParts,
   idFromPrompt,
   idFromTitle,
   loadBetween,
+  meter,
+  pageCells,
   parseHost,
   parseItems,
   parseTable,
   parseTestRun,
+  percentColor,
   pickItem,
+  splitTask,
   strayRows,
   summarize,
   summaryParts,
@@ -467,4 +472,95 @@ test('formatHost shows free and total memory in whole GiB and the load in whole 
   })
   expect(formatHost({ totalKb: 16777216, freeKb: 0, cpu: 12.5 })).toEqual({ memory: '0/16 GB RAM', cpu: 'CPU 13%' })
   expect(formatHost({ totalKb: 16777216, freeKb: 1572864, cpu: null })).toEqual({ memory: '2/16 GB RAM', cpu: null })
+})
+
+test('splitTask takes the new mark and the short code off a task', () => {
+  expect(splitTask('🆕 ZED42 Sort the shelf')).toEqual({ isNew: true, id: 'ZED42', name: 'Sort the shelf' })
+  expect(splitTask('Q7a Paint the fence')).toEqual({ isNew: false, id: 'Q7a', name: 'Paint the fence' })
+  expect(splitTask('XY3-Z x y')).toEqual({ isNew: false, id: 'XY3-Z', name: 'x y' })
+  expect(splitTask('🆕 better search')).toEqual({ isNew: true, id: '', name: 'better search' })
+  // Only a leading mark counts.
+  expect(splitTask('T1 parser 🆕')).toEqual({ isNew: false, id: 'T1', name: 'parser 🆕' })
+})
+
+test('splitTask leaves a task with no code as it is', () => {
+  for (const task of ['Phase 0 notes', 'A backup', 'ZED', 'ZED123456 too long', 'ab1 lower start']) {
+    expect(splitTask(task)).toEqual({ isNew: false, id: '', name: task })
+  }
+})
+
+test('pageCells shows every page while there are 7 or fewer', () => {
+  expect(pageCells(1, 0)).toEqual([0])
+  for (const current of [0, 3, 6]) {
+    expect(pageCells(7, current)).toEqual([0, 1, 2, 3, 4, 5, 6])
+  }
+})
+
+test('pageCells keeps the ends, the current page and its neighbors, with null where two pages or more are skipped', () => {
+  expect(pageCells(8, 0)).toEqual([0, 1, null, 7])
+  expect(pageCells(8, 2)).toEqual([0, 1, 2, 3, null, 7])
+  expect(pageCells(8, 3)).toEqual([0, 1, 2, 3, 4, null, 7])
+  expect(pageCells(8, 4)).toEqual([0, null, 3, 4, 5, 6, 7])
+  expect(pageCells(9, 4)).toEqual([0, null, 3, 4, 5, null, 8])
+  expect(pageCells(8, 7)).toEqual([0, null, 6, 7])
+  expect(pageCells(37, 0)).toEqual([0, 1, null, 36])
+  expect(pageCells(37, 18)).toEqual([0, null, 17, 18, 19, null, 36])
+  expect(pageCells(37, 36)).toEqual([0, null, 35, 36])
+})
+
+test('hostParts shows free and total memory in whole GiB, colored by how much is free', () => {
+  const GIB = 1_048_576
+
+  expect(hostParts({ totalKb: 33175992, freeKb: 18874368 })).toEqual({ memory: '18 / 32 GB', color: '#4ADE80' })
+  expect(hostParts({ totalKb: 16777216, freeKb: 1572864 })).toEqual({ memory: '2 / 16 GB', color: '#F87171' })
+  // Red up to 6 GiB free, yellow up to 12, green above, by the rounded figure shown.
+  expect([0, 6, 7, 12, 13].map(free => hostParts({ totalKb: 32 * GIB, freeKb: free * GIB }).color)).toEqual([
+    '#F87171',
+    '#F87171',
+    '#FACC15',
+    '#FACC15',
+    '#4ADE80',
+  ])
+})
+
+test('hostParts colors by the figure shown, not by the exact free memory', () => {
+  const GIB = 1_048_576
+  const shown = (free: number) => hostParts({ totalKb: 32 * GIB, freeKb: free * GIB })
+
+  expect(shown(6.4)).toEqual({ memory: '6 / 32 GB', color: '#F87171' })
+  expect(shown(12.4)).toEqual({ memory: '12 / 32 GB', color: '#FACC15' })
+})
+
+test('meter counts the rows and reads all zeros without a table', () => {
+  const none = { 'done': 0, 'pending': 0, 'in progress': 0, 'question': 0, 'blocked': 0, 'dropped': 0, 'other': 0 }
+
+  expect(meter(null)).toEqual({ done: 0, base: 0, percent: 0, counts: none })
+  expect(meter(parseTable(LF))).toEqual({
+    done: 2,
+    base: 7,
+    percent: 29,
+    counts: { ...none, 'done': 2, 'pending': 1, 'in progress': 1, 'question': 1, 'blocked': 1, 'dropped': 1, 'other': 1 },
+  })
+})
+
+test('splitTask takes a code only when it holds a digit', () => {
+  for (const task of ['Go live', 'Do x', 'API docs', 'README update', 'ZED x', 'B12']) {
+    expect(splitTask(task)).toEqual({ isNew: false, id: '', name: task })
+  }
+  expect(splitTask('K9 thing')).toEqual({ isNew: false, id: 'K9', name: 'thing' })
+})
+
+test('splitTask stays quick on a long run of blanks', () => {
+  const task = `R1${' '.repeat(100_000)}x\u2028y`
+  const started = Date.now()
+  const split = splitTask(task)
+
+  expect(Date.now() - started).toBeLessThan(200)
+  expect(split).toEqual({ isNew: false, id: 'R1', name: 'x\u2028y' })
+})
+
+test('the percent is white under half, yellow from half and green from three quarters', () => {
+  expect([0, 49].map(percentColor)).toEqual(['#FFFFFF', '#FFFFFF'])
+  expect([50, 74].map(percentColor)).toEqual(['#FACC15', '#FACC15'])
+  expect([75, 84, 100].map(percentColor)).toEqual(['#4ADE80', '#4ADE80', '#4ADE80'])
 })

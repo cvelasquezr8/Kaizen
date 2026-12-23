@@ -42,8 +42,9 @@ declare module 'claude-code' {
       // The machine's memory in kB and processor load in percent (null without a recent earlier sample); null off
       // Windows or when the reading failed, which includes `node` missing from the PATH.
       host: Shaped<{ totalKb: number; freeKb: number; cpu: number | null } | null>
-      // True while the floating card over the chat is shown; the Table button toggles it.
-      isCardOpen: boolean
+      // What the table pane shows off the terminal: the tab, the page from 0 and the search text, and the item they
+      // were last used with (null before any): another item starts over.
+      table: Shaped<{ item: string | null; tab: number; page: number; query: string }>
     }
   }
 }

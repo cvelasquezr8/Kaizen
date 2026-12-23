@@ -160,6 +160,32 @@ export const summarize = (rows: ItemTasksRow[]) => {
   return { total: rows.length, base, done: counts.done, percent, counts }
 }
 
+// The color of the done percent: plain under half, yellow from half, and from three quarters the green of a clean test run.
+export const percentColor = (percent: number) => (percent >= 75 ? '#4ADE80' : percent >= 50 ? '#FACC15' : '#FFFFFF')
+
+// The counts the drawn meters need, all zero when there is no table to read.
+export const meter = (rows: ItemTasksRow[] | null) => {
+  const { done, base, percent, counts } = summarize(rows ?? [])
+
+  return { done, base, percent, counts }
+}
+
+// A short code such as `A1`, `ZED42` or `XY3-Z`: two to eight characters, a capital first, a digit among
+// them and at most one small letter at the end. The digit keeps an ordinary first word from being one.
+const TASK_ID = /^(?=.{2,8}$)[A-Z][A-Z0-9-]*\d[A-Z0-9-]*[a-z]?$/
+
+// A task cell may open with a new mark and a short code: the pane draws each in its own column.
+export const splitTask = (task: string) => {
+  const isNew = task.startsWith('🆕')
+  const text = isNew ? task.replace(/^🆕\s*/u, '') : task
+  // Cut at the first blank: one pattern over the whole cell backtracks for seconds on a long run of blanks.
+  const at = text.search(/\s/)
+  const id = at < 0 ? '' : text.slice(0, at)
+  const name = text.slice(id.length).trimStart()
+
+  return name !== '' && TASK_ID.test(id) ? { isNew, id, name } : { isNew, id: '', name: text }
+}
+
 export const parseItems = (names: string[]): ItemTasksItem[] => {
   const items: ItemTasksItem[] = []
 
@@ -262,6 +288,8 @@ const emptyParts = (label: string): Part[] => [
   { text: `${label === '' ? '' : `${label} · `}0/0`, isWarning: false },
 ]
 
+export const strayText = (strays: number) => `${strays} row${strays === 1 ? '' : 's'} outside the table`
+
 export const summaryParts = (rows: ItemTasksRow[] | null, label = '', strays = 0): Part[] => {
   if (rows === null) {
     return emptyParts(label)
@@ -270,7 +298,7 @@ export const summaryParts = (rows: ItemTasksRow[] | null, label = '', strays = 0
   const { base, done, percent, counts } = summarize(rows)
   const head = `${label === '' ? '' : `${label} · `}${done}/${base} done · ${percent}% ${bar(percent)}`
 
-  const stray = { text: `${strays} row${strays === 1 ? '' : 's'} outside the table`, isWarning: true }
+  const stray = { text: strayText(strays), isWarning: true }
 
   return [{ text: head, isWarning: false }, ...countParts(counts), ...(strays > 0 ? [stray] : [])]
 }
@@ -279,6 +307,31 @@ export const groupRows = (rows: ItemTasksRow[]): { title: string; rows: ItemTask
   GROUPS.map(([state, title]) => ({ title, rows: rows.filter(row => row.state === state) })).filter(
     group => group.rows.length > 0,
   )
+
+// The page numbers the pager shows at most before it skips some.
+const PAGER_CELLS = 7
+
+// The pages a pager shows, from 0: all of them while they fit, else the first, the last, and the current one with
+// its neighbors, with null where two pages or more are skipped. A single one is shown: the dots would take its place.
+export const pageCells = (pages: number, current: number): (number | null)[] => {
+  const all = Array.from({ length: pages }, (_, at) => at)
+
+  if (pages <= PAGER_CELLS) {
+    return all
+  }
+
+  const kept = all.filter(at => at === 0 || at === pages - 1 || Math.abs(at - current) <= 1)
+
+  return kept.flatMap((at, index) => {
+    const skipped = index === 0 ? 0 : at - (kept[index - 1] ?? 0) - 1
+
+    return skipped > 1 ? [null, at] : skipped === 1 ? [at - 1, at] : [at]
+  })
+}
+
+// The first `max` code units of a text, one fewer rather than half of a character that takes two.
+export const cutAt = (text: string, max: number) =>
+  text.length <= max ? text : text.slice(0, max).replace(/[\uD800-\uDBFF]$/, '')
 
 // The last count of each kind wins: a runner prints its totals after the per-suite lines.
 const lastCount = (text: string, patterns: RegExp[]) => {
@@ -373,3 +426,14 @@ export const formatHost = ({ totalKb, freeKb, cpu }: { totalKb: number; freeKb: 
   memory: `${toGib(freeKb)}/${toGib(totalKb)} GB RAM`,
   cpu: cpu === null ? null : `CPU ${Math.round(cpu)}%`,
 })
+
+// The memory of the same reading as a value beside its picture, in the same order and rounding. Its color says how
+// much is free, by the figure shown: red up to 6 GiB, yellow up to 12, green above.
+export const hostParts = ({ totalKb, freeKb }: { totalKb: number; freeKb: number }) => {
+  const free = toGib(freeKb)
+
+  return {
+    memory: `${free} / ${toGib(totalKb)} GB`,
+    color: free <= 6 ? '#F87171' : free <= 12 ? '#FACC15' : '#4ADE80',
+  }
+}
