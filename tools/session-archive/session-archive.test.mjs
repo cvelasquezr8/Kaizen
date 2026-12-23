@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -853,4 +854,442 @@ test('SA.y a lock that someone else removed just before the release is not an er
   assert.equal(r.stdout.trim(), `archived ${path.join(item, DATED)}: 1 files, 0 redactions, 0 binary skipped, index row added`);
   assert.deepEqual(L.fired(), [0]);
   assert.deepEqual(fs.readdirSync(path.join(item, 'archived-sessions')).sort(), ['2026-12-14-s1', 'INDEX.md']);
+});
+
+// ---- one transcript per archived session ----
+
+const SID = '0f8a2b3c-1111-4222-8333-944455556666';
+const MAIN = `${SID}.jsonl`;
+const COPY = 'transcript.jsonl';
+const sha = (body) => createHash('sha256').update(body).digest('hex');
+
+function session(root, name, files) {
+  const dir = path.join(root, name);
+  fs.mkdirSync(dir, { recursive: true });
+  for (const [rel, body] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+    fs.writeFileSync(path.join(dir, rel), body);
+  }
+  return dir;
+}
+
+// Every file (with its bytes and write time) and folder under dir, to prove what a run wrote.
+const state = (dir) => fs.readdirSync(dir, { recursive: true }).sort().map((p) => {
+  const s = fs.lstatSync(path.join(dir, p));
+  return s.isFile() ? `${p}:${s.mtimeMs}:${sha(fs.readFileSync(path.join(dir, p)))}` : p;
+});
+
+// Runs the script with a preload that patches fs, to stand in for failures the file system will not give on demand.
+const preloaded = (dir, lines, args, env = {}) => {
+  const preload = path.join(dir, 'preload.mjs');
+  fs.writeFileSync(preload, ["import fs from 'node:fs';", "import path from 'node:path';", ...lines].join('\n'));
+  return spawnSync(process.execPath, ['--import', pathToFileURL(preload).href, script, ...args], { encoding: 'utf8', env: { ...process.env, ...env } });
+};
+
+const lineOf = (r, folder) => r.stdout.split(/\r?\n/).find((l) => l.startsWith(`${folder}: `)) ?? '';
+
+test('SD.a an archive keeps one transcript: the copy that equals <session id>.jsonl is left out', needZip, (t) => {
+  const dir = scratch(t);
+  const item = makeItem(dir);
+  const body = `{"type":"user","message":"key ${ANT}"}\n`;
+  const zip = makeZip(dir, { [MAIN]: body, [COPY]: body, [`${SID}/subagents/agent-a1.jsonl`]: 'sub\n', 'metadata.json': '{}\n' });
+  const r = run(...base(zip, item));
+  assert.equal(r.status, 0, r.stderr);
+  const folder = path.join(item, DATED);
+  assert.deepEqual(fs.readdirSync(folder).sort(), [SID, MAIN, 'metadata.json'].sort());
+  assert.ok(fs.readFileSync(path.join(folder, MAIN), 'utf8').includes('s' + 'k-ant-[REDACTED]'));
+  assert.equal(fs.readFileSync(path.join(folder, SID, 'subagents', 'agent-a1.jsonl'), 'utf8'), 'sub\n');
+  assert.equal(r.stdout.trim(), `archived ${folder}: 3 files, 2 redactions, 0 binary skipped, index row added`);
+});
+
+test('SD.b an archive drops nothing when the two differ, when a name is alone, ambiguous or below the top folder', needZip, (t) => {
+  const dir = scratch(t);
+  const cases = {
+    unequal: { [MAIN]: 'one\n', [COPY]: 'two\n' },
+    'copy-only': { [COPY]: 'one\n' },
+    'main-only': { [MAIN]: 'one\n' },
+    'two-others': { [MAIN]: 'one\n', 'other.jsonl': 'one\n', [COPY]: 'one\n' },
+    nested: { [`deep/${MAIN}`]: 'one\n', [`deep/${COPY}`]: 'one\n' },
+  };
+  for (const [label, files] of Object.entries(cases)) {
+    const item = freshItem(dir, label);
+    const r = run(...base(makeZip(dir, files, `${label}.zip`), item));
+    assert.equal(r.status, 0, `${label}: ${r.stderr}`);
+    assert.deepEqual(filesUnder(path.join(item, DATED)).map((p) => p.replaceAll('\\', '/')).sort(), Object.keys(files).sort(), label);
+  }
+});
+
+test('SD.c dedupe without --apply lists both files with size and SHA-256, sums the bytes and writes nothing', (t) => {
+  const root = path.join(scratch(t), 'archived-sessions');
+  const body = 'same transcript\n';
+  session(root, '2026-12-01-equal', { [MAIN]: body, [COPY]: body, 'metadata.json': '{}' });
+  session(root, '2026-12-02-unequal', { [MAIN]: 'aaaa\n', [COPY]: 'bbbb\n' });
+  session(root, '2026-12-03-single', { [MAIN]: body });
+  session(root, '2026-12-04-none', { 'metadata.json': '{}' });
+  session(root, '2026-12-05-many', { [MAIN]: body, 'other.jsonl': body, [COPY]: body });
+  session(root, '.index.lock', {});
+  fs.writeFileSync(path.join(root, 'INDEX.md'), '# Archived sessions\n');
+  const before = state(root);
+  const r = run('dedupe', root);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(state(root), before);
+  assert.equal(lineOf(r, '2026-12-01-equal'), '2026-12-01-equal: equal');
+  for (const name of [MAIN, COPY]) assert.ok(r.stdout.includes(`  ${name}  ${body.length} bytes  sha256 ${sha(body)}`), name);
+  assert.equal(lineOf(r, '2026-12-02-unequal'), '2026-12-02-unequal: not equal, left untouched');
+  assert.ok(r.stdout.includes(sha('aaaa\n')) && r.stdout.includes(sha('bbbb\n')));
+  assert.equal(lineOf(r, '2026-12-03-single'), `2026-12-03-single: left untouched: only one transcript file (${MAIN})`);
+  assert.equal(lineOf(r, '2026-12-04-none'), '2026-12-04-none: left untouched: no transcript file');
+  assert.equal(lineOf(r, '2026-12-05-many'), `2026-12-05-many: left untouched: more than one other .jsonl file (${MAIN}, other.jsonl)`);
+  assert.ok(!r.stdout.includes('.index.lock'));
+  assert.equal(r.stdout.trimEnd().split(/\r?\n/).at(-1), `5 session folders, 1 with an equal pair, ${body.length} bytes would be freed`);
+});
+
+test('SD.d dedupe --apply deletes only transcript.jsonl of an equal pair and leaves every other file', (t) => {
+  const root = path.join(scratch(t), 'archived-sessions');
+  const body = 'same transcript\n';
+  const equal = session(root, '2026-12-01-equal', { [MAIN]: body, [COPY]: body, 'metadata.json': '{}', [`${SID}/subagents/agent-a1.jsonl`]: body, [`${SID}/subagents/${COPY}`]: body });
+  session(root, '2026-12-02-unequal', { [MAIN]: 'aaaa\n', [COPY]: 'bbbb\n' });
+  session(root, '2026-12-03-single', { [COPY]: body });
+  fs.writeFileSync(path.join(root, 'INDEX.md'), '# Archived sessions\n');
+  const gone = path.join('2026-12-01-equal', COPY);
+  const expected = state(root).filter((l) => !l.startsWith(`${gone}:`));
+  const r = run('dedupe', root, '--apply');
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(state(root), expected);
+  assert.ok(!fs.existsSync(path.join(equal, COPY)));
+  assert.equal(lineOf(r, '2026-12-01-equal'), `2026-12-01-equal: equal, deleted ${COPY}`);
+  assert.equal(r.stdout.trimEnd().split(/\r?\n/).at(-1), `3 session folders, 1 deleted, ${body.length} bytes freed`);
+  const again = run('dedupe', root, '--apply');
+  assert.equal(again.status, 0, again.stderr);
+  assert.match(again.stdout, /3 session folders, 0 deleted, 0 bytes freed/);
+});
+
+test('SD.e a file that cannot be read leaves its folder untouched with the reason', (t) => {
+  const dir = scratch(t);
+  const root = path.join(dir, 'archived-sessions');
+  session(root, '2026-12-01-locked', { [MAIN]: 'x\n', [COPY]: 'x\n' });
+  session(root, '2026-12-02-fine', { [MAIN]: 'y\n', [COPY]: 'y\n' });
+  const r = preloaded(dir, [
+    'const real = fs.createReadStream;',
+    'fs.createReadStream = (p, o) => {',
+    "  if (String(p).includes('2026-12-01-locked') && String(p).endsWith('transcript.jsonl')) throw Object.assign(new Error('denied'), { code: 'EACCES' });",
+    '  return real(p, o);',
+    '};',
+  ], ['dedupe', root, '--apply']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(lineOf(r, '2026-12-01-locked'), `2026-12-01-locked: left untouched: cannot read ${COPY} (EACCES)`);
+  assert.deepEqual(fs.readdirSync(path.join(root, '2026-12-01-locked')).sort(), [MAIN, COPY].sort());
+  assert.deepEqual(fs.readdirSync(path.join(root, '2026-12-02-fine')), [MAIN]);
+});
+
+test('SD.f dedupe never follows a link: a linked session folder, a linked file and a linked root are left alone', (t) => {
+  const dir = scratch(t);
+  const root = path.join(dir, 'archived-sessions');
+  const outside = session(dir, 'outside', { [MAIN]: 'x\n', [COPY]: 'x\n' });
+  fs.mkdirSync(root);
+  fs.symlinkSync(outside, path.join(root, '2026-12-01-linked'), 'junction');
+  const inside = session(root, '2026-12-02-linkedfile', { [MAIN]: 'x\n' });
+  // A junction needs no privilege on Windows; on other systems this is a symbolic link to a folder.
+  fs.symlinkSync(outside, path.join(inside, COPY), 'junction');
+  const before = state(outside);
+  const r = run('dedupe', root, '--apply');
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(state(outside), before);
+  assert.equal(lineOf(r, '2026-12-01-linked'), '2026-12-01-linked: left untouched: a link, not followed');
+  assert.equal(lineOf(r, '2026-12-02-linkedfile'), `2026-12-02-linkedfile: left untouched: ${COPY} is a link or not a file`);
+  assert.ok(fs.lstatSync(path.join(inside, COPY)).isSymbolicLink());
+
+  const alias = path.join(dir, 'alias');
+  fs.symlinkSync(root, alias, 'junction');
+  const refused = run('dedupe', alias, '--apply');
+  assert.equal(refused.status, 2, refused.stdout);
+  assert.equal(stderrLines(refused), 1);
+  assert.match(refused.stderr, /is a link/);
+});
+
+test('SD.g large files are hashed through a stream, over the whole file', (t) => {
+  const dir = scratch(t);
+  const root = path.join(dir, 'archived-sessions');
+  const big = Buffer.alloc(300_000, 'a');
+  const lastByte = Buffer.from(big);
+  lastByte[lastByte.length - 1] = 0x62;
+  session(root, '2026-12-01-equal', { [MAIN]: big, [COPY]: big });
+  session(root, '2026-12-02-lastbyte', { [MAIN]: big, [COPY]: lastByte });
+  const log = path.join(dir, 'chunks.log');
+  // Counts the chunks of every stream and refuses a whole-file read of a transcript.
+  const r = preloaded(dir, [
+    'const real = fs.createReadStream;',
+    'const whole = fs.readFileSync;',
+    "fs.readFileSync = (p, o) => { if (String(p).endsWith('.jsonl')) throw new Error('whole-file read of a transcript'); return whole(p, o); };",
+    'fs.createReadStream = (p, o) => {',
+    '  const s = real(p, o);',
+    '  const emit = s.emit.bind(s);',
+    '  let chunks = 0;',
+    "  s.emit = (name, ...a) => { if (name === 'data') chunks++; if (name === 'end') fs.appendFileSync(process.env.CHUNK_LOG, `${chunks}\\n`); return emit(name, ...a); };",
+    '  return s;',
+    '};',
+  ], ['dedupe', root], { CHUNK_LOG: log });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(lineOf(r, '2026-12-01-equal'), '2026-12-01-equal: equal');
+  assert.equal(lineOf(r, '2026-12-02-lastbyte'), '2026-12-02-lastbyte: not equal, left untouched');
+  assert.ok(r.stdout.includes(`300000 bytes  sha256 ${sha(big)}`) && r.stdout.includes(sha(lastByte)));
+  const chunks = fs.readFileSync(log, 'utf8').trim().split('\n').map(Number);
+  assert.equal(chunks.length, 4);
+  assert.ok(chunks.every((n) => n > 1), `chunks per file: ${chunks}`);
+});
+
+test('SD.h --apply hashes again right before the delete and keeps a pair that changed', (t) => {
+  const dir = scratch(t);
+  const root = path.join(dir, 'archived-sessions');
+  const folder = session(root, '2026-12-01-changing', { [MAIN]: 'x\n', [COPY]: 'x\n' });
+  // The second read of the copy is the one before the delete: the file changes just before it.
+  const r = preloaded(dir, [
+    'const real = fs.createReadStream;',
+    'let reads = 0;',
+    'fs.createReadStream = (p, o) => {',
+    "  if (path.basename(String(p)) === 'transcript.jsonl' && ++reads === 2) fs.appendFileSync(p, 'late line\\n');",
+    '  return real(p, o);',
+    '};',
+  ], ['dedupe', root, '--apply']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(fs.readFileSync(path.join(folder, COPY), 'utf8'), 'x\nlate line\n');
+  assert.equal(fs.readFileSync(path.join(folder, MAIN), 'utf8'), 'x\n');
+  assert.equal(lineOf(r, '2026-12-01-changing'), '2026-12-01-changing: left untouched: changed before the delete');
+  assert.match(r.stdout, /1 session folders, 0 deleted, 0 bytes freed/);
+});
+
+test('SD.i a failed delete is reported, the run continues and exits 1', (t) => {
+  const dir = scratch(t);
+  const root = path.join(dir, 'archived-sessions');
+  session(root, '2026-12-01-stuck', { [MAIN]: 'x\n', [COPY]: 'x\n' });
+  session(root, '2026-12-02-fine', { [MAIN]: 'y\n', [COPY]: 'y\n' });
+  const r = preloaded(dir, [
+    'const real = fs.unlinkSync;',
+    "fs.unlinkSync = (p) => { if (String(p).includes('2026-12-01-stuck')) throw Object.assign(new Error('io'), { code: 'EIO' }); return real(p); };",
+  ], ['dedupe', root, '--apply']);
+  assert.equal(r.status, 1, r.stdout);
+  assert.equal(lineOf(r, '2026-12-01-stuck'), '2026-12-01-stuck: equal, delete failed (EIO)');
+  assert.equal(lineOf(r, '2026-12-02-fine'), `2026-12-02-fine: equal, deleted ${COPY}`);
+  assert.ok(fs.existsSync(path.join(root, '2026-12-01-stuck', COPY)));
+  assert.match(r.stdout, /2 session folders, 1 deleted, 2 bytes freed/);
+});
+
+test('SD.j dedupe usage errors exit 2 with one stderr line and write nothing', (t) => {
+  const dir = scratch(t);
+  const root = path.join(dir, 'archived-sessions');
+  session(root, '2026-12-01-equal', { [MAIN]: 'x\n', [COPY]: 'x\n' });
+  const before = state(dir);
+  const cases = {
+    'no folder': ['dedupe'],
+    'two folders': ['dedupe', root, root],
+    'unknown flag': ['dedupe', root, '--force'],
+    'repeated flag': ['dedupe', root, '--apply', '--apply'],
+    'missing folder': ['dedupe', path.join(dir, 'nope')],
+    'a file': ['dedupe', path.join(root, '2026-12-01-equal', MAIN), '--apply'],
+  };
+  for (const [label, args] of Object.entries(cases)) {
+    const r = run(...args);
+    assert.equal(r.status, 2, `${label}: ${r.status} ${r.stderr}`);
+    assert.equal(stderrLines(r), 1, `${label}: ${r.stderr}`);
+    assert.match(r.stderr, /dedupe <archived-sessions folder>/, label);
+    assert.equal(r.stdout, '', label);
+    assert.deepEqual(state(dir), before, label);
+  }
+});
+
+const REPLACED = 'the folder is a link or was replaced after it was listed';
+// A link to a file needs a privilege on Windows that not every account has.
+const needFileLink = { skip: canLinkFiles() ? false : 'no right to create a link to a file' };
+function canLinkFiles() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-session-archive-'));
+  try {
+    fs.symlinkSync('target', path.join(dir, 'link'), 'file');
+    return true;
+  } catch {
+    return false;
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test('SD.k --apply keeps both files when the kept one is rewritten while the copy is hashed again', (t) => {
+  const dir = scratch(t);
+  const root = path.join(dir, 'archived-sessions');
+  const folder = session(root, '2026-12-01-rewritten', { [MAIN]: 'x\n', [COPY]: 'x\n' });
+  // The kept file is already hashed for the second time when the second stream of the copy opens.
+  const r = preloaded(dir, [
+    'const real = fs.createReadStream;',
+    'let reads = 0;',
+    'fs.createReadStream = (p, o) => {',
+    `  if (path.basename(String(p)) === 'transcript.jsonl' && ++reads === 2) fs.writeFileSync(path.join(path.dirname(String(p)), '${MAIN}'), 'rewritten\\n');`,
+    '  return real(p, o);',
+    '};',
+  ], ['dedupe', root, '--apply']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(fs.readFileSync(path.join(folder, COPY), 'utf8'), 'x\n');
+  assert.equal(lineOf(r, '2026-12-01-rewritten'), '2026-12-01-rewritten: left untouched: changed while checking');
+  assert.match(r.stdout, /1 session folders, 0 deleted, 0 bytes freed/);
+});
+
+test('SD.l a delete that is retried after a lock checks the pair again: a copy that changed meanwhile is kept', (t) => {
+  const dir = scratch(t);
+  const root = path.join(dir, 'archived-sessions');
+  const folder = session(root, '2026-12-01-busy', { [MAIN]: 'x\n', [COPY]: 'x\n' });
+  const r = preloaded(dir, [
+    'const real = fs.unlinkSync;',
+    'let tries = 0;',
+    'fs.unlinkSync = (p) => {',
+    "  if (++tries === 1) { fs.appendFileSync(p, 'late line\\n'); throw Object.assign(new Error('busy'), { code: 'EBUSY' }); }",
+    '  return real(p);',
+    '};',
+  ], ['dedupe', root, '--apply']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(fs.readFileSync(path.join(folder, COPY), 'utf8'), 'x\nlate line\n');
+  assert.equal(lineOf(r, '2026-12-01-busy'), '2026-12-01-busy: left untouched: changed before the delete');
+});
+
+test('SD.m a session folder replaced by a link during the run is not followed', (t) => {
+  const dir = scratch(t);
+  const root = path.join(dir, 'archived-sessions');
+  session(root, 'a', { [MAIN]: 'x\n', [COPY]: 'x\n' });
+  const second = session(root, 'b', { [MAIN]: 'y\n', [COPY]: 'y\n' });
+  const outside = session(dir, 'outside', { [MAIN]: 'z\n', [COPY]: 'z\n' });
+  const r = preloaded(dir, [
+    'const real = fs.createReadStream;',
+    'let done = false;',
+    'fs.createReadStream = (p, o) => {',
+    `  if (!done) { done = true; fs.renameSync(${JSON.stringify(second)}, ${JSON.stringify(path.join(dir, 'moved'))}); fs.symlinkSync(${JSON.stringify(outside)}, ${JSON.stringify(second)}, 'junction'); }`,
+    '  return real(p, o);',
+    '};',
+  ], ['dedupe', root, '--apply']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(fs.readdirSync(outside).sort(), [MAIN, COPY].sort());
+  assert.equal(lineOf(r, 'b'), `b: left untouched: ${REPLACED}`);
+  assert.ok(!r.stdout.includes(sha('z\n')), 'nothing outside the root is read');
+});
+
+test('SD.n an empty folder argument is a usage error, not the current folder', (t) => {
+  const root = path.join(scratch(t), 'archived-sessions');
+  const folder = session(root, '2026-12-01-equal', { [MAIN]: 'x\n', [COPY]: 'x\n' });
+  for (const empty of ['', '  ']) {
+    const r = spawnSync(process.execPath, [script, 'dedupe', empty, '--apply'], { encoding: 'utf8', cwd: root });
+    assert.equal(r.status, 2, r.stdout);
+    assert.equal(stderrLines(r), 1, r.stderr);
+    assert.match(r.stderr, /dedupe <archived-sessions folder>/);
+    assert.equal(r.stdout, '');
+    assert.ok(fs.existsSync(path.join(folder, COPY)));
+  }
+});
+
+test('SD.o a session folder swapped for another folder between two delete tries is left alone', (t) => {
+  const dir = scratch(t);
+  const root = path.join(dir, 'archived-sessions');
+  const folder = session(root, '2026-12-01-swapped', { [MAIN]: 'x\n', [COPY]: 'x\n' });
+  const other = session(dir, 'other', { [MAIN]: 'x\n', [COPY]: 'x\n' });
+  const r = preloaded(dir, [
+    'const real = fs.unlinkSync;',
+    'let tries = 0;',
+    'fs.unlinkSync = (p) => {',
+    '  if (++tries === 1) {',
+    `    fs.renameSync(${JSON.stringify(folder)}, ${JSON.stringify(path.join(dir, 'moved'))});`,
+    `    fs.renameSync(${JSON.stringify(other)}, ${JSON.stringify(folder)});`,
+    "    throw Object.assign(new Error('busy'), { code: 'EBUSY' });",
+    '  }',
+    '  return real(p);',
+    '};',
+  ], ['dedupe', root, '--apply']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(fs.readdirSync(folder).sort(), [MAIN, COPY].sort());
+  assert.equal(lineOf(r, '2026-12-01-swapped'), `2026-12-01-swapped: left untouched: ${REPLACED}`);
+});
+
+test('SD.p a kept file that becomes a link to the copy while the pair is checked again costs nothing', needFileLink, (t) => {
+  const dir = scratch(t);
+  const root = path.join(dir, 'archived-sessions');
+  const folder = session(root, '2026-12-01-relinked', { [MAIN]: 'x\n', [COPY]: 'x\n' });
+  const main = JSON.stringify(path.join(folder, MAIN));
+  const r = preloaded(dir, [
+    'const real = fs.createReadStream;',
+    'let reads = 0;',
+    'fs.createReadStream = (p, o) => {',
+    `  if (path.basename(String(p)) === 'transcript.jsonl' && ++reads === 2) { fs.rmSync(${main}); fs.symlinkSync('transcript.jsonl', ${main}, 'file'); }`,
+    '  return real(p, o);',
+    '};',
+  ], ['dedupe', root, '--apply']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(fs.readFileSync(path.join(folder, COPY), 'utf8'), 'x\n');
+  assert.equal(lineOf(r, '2026-12-01-relinked'), `2026-12-01-relinked: left untouched: ${MAIN} is a link or not a file`);
+});
+
+test('SD.q a file link between the two names is never followed: the only real file survives', needFileLink, (t) => {
+  const root = path.join(scratch(t), 'archived-sessions');
+  const cases = { 'main-is-link': [MAIN, COPY], 'copy-is-link': [COPY, MAIN] };
+  for (const [label, [link, only]] of Object.entries(cases)) {
+    const folder = session(root, label, { [only]: 'x\n' });
+    fs.symlinkSync(only, path.join(folder, link), 'file');
+  }
+  const r = run('dedupe', root, '--apply');
+  assert.equal(r.status, 0, r.stderr);
+  for (const [label, [link, only]] of Object.entries(cases)) {
+    assert.equal(fs.readFileSync(path.join(root, label, only), 'utf8'), 'x\n', label);
+    assert.ok(fs.lstatSync(path.join(root, label, link)).isSymbolicLink(), label);
+    assert.equal(lineOf(r, label), `${label}: left untouched: ${link} is a link or not a file`);
+  }
+});
+
+test('SD.r a delete that is locked once is tried again and succeeds', (t) => {
+  const dir = scratch(t);
+  const root = path.join(dir, 'archived-sessions');
+  const folder = session(root, '2026-12-01-busy', { [MAIN]: 'x\n', [COPY]: 'x\n' });
+  const r = preloaded(dir, [
+    'const real = fs.unlinkSync;',
+    'let tries = 0;',
+    "fs.unlinkSync = (p) => { if (++tries === 1) throw Object.assign(new Error('busy'), { code: 'EBUSY' }); return real(p); };",
+  ], ['dedupe', root, '--apply']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(fs.readdirSync(folder), [MAIN]);
+  assert.equal(lineOf(r, '2026-12-01-busy'), `2026-12-01-busy: equal, deleted ${COPY}`);
+});
+
+test('SD.s a pair that is one file under two names is reported as such and frees 0 bytes', (t) => {
+  const root = path.join(scratch(t), 'archived-sessions');
+  const folder = session(root, '2026-12-01-hard', { [MAIN]: 'same\n' });
+  fs.linkSync(path.join(folder, MAIN), path.join(folder, COPY));
+  const listed = run('dedupe', root);
+  assert.equal(listed.status, 0, listed.stderr);
+  assert.equal(lineOf(listed, '2026-12-01-hard'), '2026-12-01-hard: equal, one file under two names');
+  assert.match(listed.stdout, /1 session folders, 1 with an equal pair, 0 bytes would be freed/);
+  const r = run('dedupe', root, '--apply');
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(lineOf(r, '2026-12-01-hard'), `2026-12-01-hard: equal, one file under two names, deleted ${COPY}`);
+  assert.match(r.stdout, /1 session folders, 1 deleted, 0 bytes freed/);
+  assert.deepEqual(fs.readdirSync(folder), [MAIN]);
+  assert.equal(fs.readFileSync(path.join(folder, MAIN), 'utf8'), 'same\n');
+});
+
+test('SD.t the archive step compares the two copies through streams', needZip, (t) => {
+  const dir = scratch(t);
+  const item = makeItem(dir);
+  const log = path.join(dir, 'streams.log');
+  const r = preloaded(dir, [
+    'const real = fs.createReadStream;',
+    'fs.createReadStream = (p, o) => { fs.appendFileSync(process.env.STREAM_LOG, `${path.basename(String(p))}\\n`); return real(p, o); };',
+  ], base(makeZip(dir, { [MAIN]: 'x\n', [COPY]: 'x\n' }), item), { STREAM_LOG: log });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(fs.readdirSync(path.join(item, DATED)), [MAIN]);
+  const streamed = fs.existsSync(log) ? fs.readFileSync(log, 'utf8').split('\n') : [];
+  for (const name of [MAIN, COPY]) assert.ok(streamed.includes(name), `${name} is read as a stream`);
+});
+
+test('SD.u where the file system gives no file identity nothing is deleted', (t) => {
+  const dir = scratch(t);
+  const root = path.join(dir, 'archived-sessions');
+  const folder = session(root, '2026-12-01-anonymous', { [MAIN]: 'x\n', [COPY]: 'x\n' });
+  const r = preloaded(dir, [
+    'const real = fs.lstatSync;',
+    'fs.lstatSync = (p, o) => { const s = real(p, o); if (s) s.ino = o?.bigint ? 0n : 0; return s; };',
+  ], ['dedupe', root, '--apply']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(fs.readdirSync(folder).sort(), [MAIN, COPY].sort());
+  assert.equal(lineOf(r, '2026-12-01-anonymous'), '2026-12-01-anonymous: left untouched: no file identity, the folder cannot be checked');
 });

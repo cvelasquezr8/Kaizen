@@ -2,12 +2,16 @@
 // Archives one exported session zip into an Item: extracts it into a staging folder under os.tmpdir() (never inside the
 // item), redacts secrets in every text file, rescans, copies the clean tree to <item-dir>/archived-sessions/<date>-<slug>/
 // and appends one row to archived-sessions/INDEX.md. A file that is momentarily locked (EBUSY, EPERM, EACCES) is retried.
+// An export holds the session transcript twice; only <session id>.jsonl, the name transcript readers go by, is kept.
+// `dedupe` removes the second copy from folders archived before that.
 //
 // Usage: node session-archive.mjs <zip> <item-dir> --slug <slug> --title <title> --id <session-id> --what <text> --outputs <text> [--date YYYY-MM-DD]
-// Exit: 0 archived, 1 extraction, link, redaction or index failure (the dated folder is removed, except when the rescan
-// still finds a secret: then the staging folder is kept for inspection; a folder that cannot be removed is named as
-// LEFTOVER in the one stderr line), 2 usage error (nothing written).
+//        node session-archive.mjs dedupe <archived-sessions folder> [--apply]
+// Exit: 0 archived or listed, 1 extraction, link, redaction or index failure (the dated folder is removed, except when the
+// rescan still finds a secret: then the staging folder is kept for inspection; a folder that cannot be removed is named as
+// LEFTOVER in the one stderr line) or a delete that failed in dedupe, 2 usage error (nothing written).
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -15,9 +19,12 @@ import { pathToFileURL } from 'node:url';
 import { redactCount } from './redact.mjs';
 
 const USAGE = 'usage: node session-archive.mjs <zip> <item-dir> --slug <slug> --title <title> --id <session-id> --what <text> --outputs <text> [--date YYYY-MM-DD]';
+const DEDUPE_USAGE = 'usage: node session-archive.mjs dedupe <archived-sessions folder> [--apply]';
 const REQUIRED = ['slug', 'title', 'id', 'what', 'outputs'];
+const TRANSCRIPT_COPY = 'transcript.jsonl';
 const BINARY_PROBE = 8192;
 const MAX_PASSES = 5;
+const CHANGED_WHILE_CHECKING = 'changed while checking';
 const LOCK_CODES = new Set(['EBUSY', 'EPERM', 'EACCES']);
 const RETRY_WAITS_MS = [100, 200, 400, 800, 1600];
 
@@ -41,12 +48,21 @@ function retry(op) {
     try {
       return op();
     } catch (e) {
-      if (!LOCK_CODES.has(e.code) || i >= RETRY_WAITS_MS.length) throw e;
-      sleep(RETRY_WAITS_MS[i]);
+      waitForLock(e, i);
     }
   }
 }
+// Waits before try i + 1 after a lock error; any other error, or a lock that outlasts the tries, is thrown.
+function waitForLock(e, i) {
+  if (!LOCK_CODES.has(e.code) || i >= RETRY_WAITS_MS.length) throw e;
+  sleep(RETRY_WAITS_MS[i]);
+}
 const isOutside = (rel) => rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel);
+// The file transcript.jsonl is a second copy of: the one other .jsonl beside it, or null when that is not clear.
+const mainTranscript = (names) => {
+  const others = names.filter((n) => n !== TRANSCRIPT_COPY);
+  return names.includes(TRANSCRIPT_COPY) && others.length === 1 ? others[0] : null;
+};
 
 function parseArgs(argv) {
   const o = {};
@@ -226,7 +242,7 @@ function publishIndexRow(archived, heading, row) {
   }
 }
 
-function archive(o) {
+async function archive(o) {
   let redactions = 0;
   const redact = (s) => {
     const r = redactFixed(s);
@@ -254,6 +270,7 @@ function archive(o) {
   }
   const skipped = [];
   let files;
+  let stored;
   let staging;
   let keepStaging = false;
   try {
@@ -275,6 +292,13 @@ function archive(o) {
       keepStaging = true;
       throw new ArchiveError(`secret-shaped text remains after redaction, staging folder kept: ${left.join(', ')}`);
     }
+    stored = files.length;
+    const main = mainTranscript(fs.readdirSync(staging, { withFileTypes: true }).filter((e) => e.isFile() && e.name.endsWith('.jsonl')).map((e) => e.name));
+    const copy = path.join(staging, TRANSCRIPT_COPY);
+    if (main && (await digest(copy)).sha256 === (await digest(path.join(staging, main))).sha256) {
+      retry(() => fs.rmSync(copy, { force: true }));
+      stored--;
+    }
     retry(() => fs.cpSync(staging, folder, { recursive: true, force: true }));
     publishIndexRow(archived, redact(`# Archived sessions - ${path.basename(path.resolve(o.item))}`),
       redact(`| ${o.date} | ${title} | ${id} | ${what} | ${outputs}; \`${o.date}-${o.slug}/\` |`));
@@ -295,17 +319,170 @@ function archive(o) {
   } catch (e) {
     console.error(`session-archive: warning: staging folder ${staging} could not be removed (${e.code})`);
   }
-  return `${skipped.map((s) => `skipped binary: ${s}\n`).join('')}archived ${folder}: ${files.length} files, ${redactions} redactions, ${skipped.length} binary skipped, index row added`;
+  return `${skipped.map((s) => `skipped binary: ${s}\n`).join('')}archived ${folder}: ${stored} files, ${redactions} redactions, ${skipped.length} binary skipped, index row added`;
 }
 
-function main() {
+function parseDedupeArgs(argv) {
+  const flags = argv.filter((a) => a.startsWith('--'));
+  const folders = argv.filter((a) => !a.startsWith('--'));
+  const unknown = flags.find((f) => f !== '--apply');
+  if (unknown) throw new UsageError(`unknown flag ${unknown}`);
+  if (flags.length > 1) throw new UsageError('--apply is repeated');
+  if (folders.length !== 1) throw new UsageError('expected one folder');
+  // An unset variable arrives as an empty argument, which would resolve to the current folder.
+  if (!folders[0].trim()) throw new UsageError('the folder argument is empty');
+  const root = path.resolve(folders[0]);
+  if (fs.lstatSync(root, { throwIfNoEntry: false })?.isSymbolicLink()) throw new UsageError(`${root} is a link`);
+  if (!isDir(root)) throw new UsageError(`${root} is not a folder`);
+  return { root, apply: flags.length === 1 };
+}
+
+// Read as a stream: a transcript can be large.
+async function digest(file) {
+  const hash = createHash('sha256');
+  let size = 0;
+  for await (const chunk of fs.createReadStream(file)) {
+    hash.update(chunk);
+    size += chunk.length;
+  }
+  return { size, sha256: hash.digest('hex') };
+}
+
+// The entry itself, never a link's target; bigint, so that two file ids never round to the same number.
+const look = (p) => fs.lstatSync(p, { bigint: true, throwIfNoEntry: false });
+const sameEntry = (a, b) => a.dev === b.dev && a.ino === b.ino;
+
+// Why dir may not be used: null while it is still the real folder that was listed.
+function folderProblem(dir, listed) {
   try {
-    console.log(archive(parseArgs(process.argv.slice(2))));
+    const now = look(dir);
+    if (!now?.isDirectory() || !listed || !sameEntry(now, listed)) return 'the folder is a link or was replaced after it was listed';
+    return now.ino ? null : 'no file identity, the folder cannot be checked';
+  } catch (e) {
+    return `cannot read the folder (${e.code})`;
+  }
+}
+
+// The .jsonl files at the top of one session folder with size and hash, and why the folder is left alone (null when it
+// holds a readable pair). A link is never followed. Each file is looked at before the hashing and again after it:
+// moved says that one of them changed in between, so the hashes may not describe what is there now.
+async function inspect(dir, listed) {
+  const files = [];
+  let moved = false;
+  let reason = folderProblem(dir, listed);
+  if (reason) return { files, reason, equal: false, moved };
+  let names;
+  try {
+    names = fs.readdirSync(dir).filter((n) => n.endsWith('.jsonl')).sort();
+  } catch (e) {
+    return { files, reason: `cannot read the folder (${e.code})`, equal: false, moved };
+  }
+  const before = new Map();
+  for (const name of names) {
+    try {
+      const entry = look(path.join(dir, name));
+      if (!entry?.isFile()) reason ??= `${name} is a link or not a file`;
+      else before.set(name, entry);
+    } catch (e) {
+      reason ??= `cannot read ${name} (${e.code})`;
+    }
+  }
+  for (const name of before.keys()) {
+    try {
+      files.push({ name, ...(await digest(path.join(dir, name))) });
+    } catch (e) {
+      reason ??= `cannot read ${name} (${e.code})`;
+    }
+  }
+  // Nothing is awaited from here on, so a delete follows these looks at once.
+  for (const [name, was] of before) {
+    try {
+      const now = look(path.join(dir, name));
+      if (now && !now.isFile()) reason ??= `${name} is a link or not a file`;
+      else if (!now || !sameEntry(was, now) || was.size !== now.size || was.mtimeNs !== now.mtimeNs) moved = true;
+    } catch (e) {
+      reason ??= `cannot read ${name} (${e.code})`;
+    }
+  }
+  reason ??= folderProblem(dir, listed);
+  if (!mainTranscript(names)) {
+    if (!names.length) reason ??= 'no transcript file';
+    else if (names.length === 1) reason ??= `only one transcript file (${names[0]})`;
+    else reason ??= `more than one other .jsonl file (${names.filter((n) => n !== TRANSCRIPT_COPY).join(', ')})`;
+  }
+  const equal = !reason && files[0].sha256 === files[1].sha256;
+  // Hard links: both names lead to the same bytes on disk, so removing one frees nothing.
+  const oneFile = equal && sameEntry(before.get(names[0]), before.get(names[1]));
+  return { files, reason, equal, moved, oneFile };
+}
+
+const copySize = (found) => (found.oneFile ? 0 : found.files.find((f) => f.name === TRANSCRIPT_COPY).size);
+
+// Deletes the second copy of the pair in dir. Every try, the first and each one after a lock, follows the whole check
+// again, so that an identical copy has just been seen to remain. Returns why nothing was deleted (kept) or the bytes
+// freed; a delete that fails for good throws.
+async function deleteCopy(dir, listed) {
+  for (let i = 0; ; i++) {
+    const now = await inspect(dir, listed);
+    const kept = now.reason ?? (!now.equal ? 'changed before the delete' : now.moved ? CHANGED_WHILE_CHECKING : null);
+    if (kept) return { kept };
+    try {
+      fs.unlinkSync(path.join(dir, TRANSCRIPT_COPY));
+      return { freed: copySize(now) };
+    } catch (e) {
+      waitForLock(e, i);
+    }
+  }
+}
+
+// Prints one block per session folder and a total; true when a delete failed.
+async function dedupe({ root, apply }) {
+  const folders = fs.readdirSync(root, { withFileTypes: true })
+    .filter((e) => !e.name.startsWith('.') && (e.isDirectory() || e.isSymbolicLink()))
+    .sort((a, b) => (a.name < b.name ? -1 : 1));
+  // What each folder is now, before any is read: the one later checked and deleted from must be this same one.
+  const listed = new Map(folders.map((e) => [e.name, look(path.join(root, e.name))]));
+  let pairs = 0;
+  let bytes = 0;
+  let failed = false;
+  for (const e of folders) {
+    const dir = path.join(root, e.name);
+    const found = e.isSymbolicLink() ? { files: [], reason: 'a link, not followed', equal: false } : await inspect(dir, listed.get(e.name));
+    const unsure = found.reason ?? (found.moved ? CHANGED_WHILE_CHECKING : null);
+    let status = unsure ? `left untouched: ${unsure}` : !found.equal ? 'not equal, left untouched' : found.oneFile ? 'equal, one file under two names' : 'equal';
+    let freed = !unsure && found.equal ? copySize(found) : null;
+    if (apply && freed !== null) {
+      try {
+        const done = await deleteCopy(dir, listed.get(e.name));
+        status = done.kept ? `left untouched: ${done.kept}` : `${status}, deleted ${TRANSCRIPT_COPY}`;
+        freed = done.kept ? null : done.freed;
+      } catch (err) {
+        status = `${status}, delete failed (${err.code})`;
+        freed = null;
+        failed = true;
+      }
+    }
+    if (freed !== null) {
+      pairs++;
+      bytes += freed;
+    }
+    console.log([`${e.name}: ${status}`, ...found.files.map((f) => `  ${f.name}  ${f.size} bytes  sha256 ${f.sha256}`)].join('\n'));
+  }
+  console.log(`${folders.length} session folders, ${pairs} ${apply ? 'deleted' : 'with an equal pair'}, ${bytes} bytes ${apply ? 'freed' : 'would be freed'}`);
+  return failed;
+}
+
+async function main() {
+  const [first, ...rest] = process.argv.slice(2);
+  const deduping = first === 'dedupe';
+  try {
+    if (!deduping) console.log(await archive(parseArgs(process.argv.slice(2))));
+    else if (await dedupe(parseDedupeArgs(rest))) process.exitCode = 1;
   } catch (e) {
     const usage = e instanceof UsageError;
-    console.error(`session-archive: ${e.message.split(/\r?\n/)[0]}${usage ? ` (${USAGE})` : ''}`);
+    console.error(`session-archive: ${e.message.split(/\r?\n/)[0]}${usage ? ` (${deduping ? DEDUPE_USAGE : USAGE})` : ''}`);
     process.exitCode = usage ? 2 : 1;
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) main();
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) await main();
