@@ -1171,3 +1171,166 @@ test('null options write the same run log line as no options', () => {
   const [none, nulled] = fs.readFileSync(logFile(home, 'runs.jsonl'), 'utf8').trim().split('\n').map((l) => ({ ...JSON.parse(l), time: 'any' }));
   assert.deepEqual(nulled, none);
 });
+
+// An enforced deny wins over an enforced ask and over a ceiling ask. The fixture's PANED rule is declared after its ask rule.
+const ledger = (home) => logLines(home).map((l) => [l.rule, l.verdict]);
+const counters = (home) => (fs.existsSync(statePath(home)) ? JSON.parse(fs.readFileSync(statePath(home), 'utf8')) : null);
+const hit = (rule) => `fixture-guard|main|${rule}`;
+
+test('an enforced deny from a later rule wins over an enforced ask; both rows are logged and the deny is not counted', () => {
+  const home = newHomeEnforced();
+  const d = decision(run(home, call('ASK PANED')));
+  assert.equal(d.permissionDecision, 'deny');
+  assert.match(d.permissionDecisionReason, /pane finding/);
+  assert.deepEqual(ledger(home), [['unknown-wrapper', 'ask'], ['paned', 'deny']]);
+  assert.equal(counters(home), null);
+  assert.equal(runLines(home).at(-1).verdict, 'deny');
+});
+
+// Counting the winning deny would bring the ceiling one call closer and answer a later deny with an ask.
+test('the deny that wins over an ask leaves the counters alone, so the next deny of the session is still a deny', () => {
+  const home = newHomeEnforced();
+  writeJson(statePath(home), { denies: 19, hits: {} });
+  assert.equal(decision(run(home, call('ASK PANED'))).permissionDecision, 'deny');
+  const afterFirst = counters(home);
+  assert.equal(decision(run(home, call('BAD'))).permissionDecision, 'deny');
+  assert.deepEqual(afterFirst, { denies: 19, hits: {} });
+  assert.deepEqual(counters(home), { denies: 20, hits: { [hit('bad-thing')]: 1 } });
+});
+
+test('the deny also wins when the ask rule outranks it because guards.json names it', () => {
+  const home = perRuleHome('enforce', { 'unknown-wrapper': 'enforce' });
+  assert.equal(decision(run(home, call('ASK PANED'))).permissionDecision, 'deny');
+});
+
+test('with no enforced deny behind it the ask stays, and nothing past it is logged or counted', () => {
+  const allow = [{ guard: 'fixture-guard', rule: 'allowable', match: '^docs/', reason: 'owner reviewed docs' }];
+  const home = perRuleHome('enforce', { paned: 'log' }, { allow });
+  const d = decision(run(home, call('# kaizen-allow bad-thing: owner asked for it\nASK BAD PANED ALLOWME INFO')));
+  assert.equal(d.permissionDecision, 'ask');
+  assert.match(d.permissionDecisionReason, /cannot tell what this runs/);
+  // bad-thing is declared before the ask rule, so its hatch allow is settled and logged first
+  assert.deepEqual(ledger(home), [['bad-thing', 'allow'], ['unknown-wrapper', 'ask']]);
+  assert.equal(counters(home), null);
+});
+
+test('a later rule at its retry cap turns an enforced ask into its repeat deny', () => {
+  const home = newHomeEnforced();
+  writeJson(statePath(home), { denies: 3, hits: { [hit('paned')]: 2 } });
+  const d = decision(run(home, call('ASK PANED')));
+  assert.equal(d.permissionDecision, 'deny');
+  assert.match(d.permissionDecisionReason, /hit rule paned 3 or more times/);
+  assert.deepEqual(ledger(home), [['unknown-wrapper', 'ask'], ['paned', 'deny']]);
+  assert.deepEqual(counters(home), { denies: 3, hits: { [hit('paned')]: 2 } });
+});
+
+test('past the ceiling a later rule under its retry cap leaves the ask as it is and is not counted', () => {
+  const home = newHomeEnforced();
+  writeJson(statePath(home), { denies: 20, hits: {} });
+  assert.equal(decision(run(home, call('ASK PANED'))).permissionDecision, 'ask');
+  assert.deepEqual(ledger(home), [['unknown-wrapper', 'ask']]);
+  assert.deepEqual(counters(home), { denies: 20, hits: {} });
+});
+
+test('a ceiling ask stays when the other findings are under their cap; only the first deny rule is counted', () => {
+  const home = newHomeEnforced();
+  writeJson(statePath(home), { denies: 20, hits: {} });
+  const d = decision(run(home, call('BAD ASK PANED')));
+  assert.equal(d.permissionDecision, 'ask');
+  assert.match(d.permissionDecisionReason, /20 denies/);
+  assert.deepEqual(ledger(home), [['bad-thing', 'ask']]);
+  assert.deepEqual(counters(home), { denies: 21, hits: { [hit('bad-thing')]: 1 } });
+});
+
+test('past the ceiling a later rule at its retry cap wins over the ceiling ask', () => {
+  const home = newHomeEnforced();
+  writeJson(statePath(home), { denies: 20, hits: { [hit('paned')]: 2 } });
+  const d = decision(run(home, call('BAD PANED')));
+  assert.equal(d.permissionDecision, 'deny');
+  assert.match(d.permissionDecisionReason, /hit rule paned 3 or more times/);
+  assert.deepEqual(ledger(home), [['bad-thing', 'ask'], ['paned', 'deny']]);
+  assert.deepEqual(counters(home), { denies: 21, hits: { [hit('bad-thing')]: 1, [hit('paned')]: 2 } });
+});
+
+// The winning deny still needs the counters (is its rule at the retry cap?). When they cannot be had the call is blocked,
+// and the log must say why: the ask row is already written and would read as if the call had been asked.
+const STATE_ROW = /the guard state could not be read or was locked/;
+
+test('an ask followed by an enforced deny fails closed on a damaged counter state and logs why, while an ask alone still asks', () => {
+  const both = newHomeEnforced();
+  writeJson(statePath(both), '{bad');
+  const r = run(both, call('ASK PANED'));
+  assert.equal(r.status, 1);
+  assert.equal(r.stdout, '');
+  assert.match(r.stderr, /cannot read the guard state/);
+  assert.equal(fs.readFileSync(statePath(both), 'utf8'), '{bad');
+  assert.deepEqual(ledger(both), [['unknown-wrapper', 'ask'], ['paned', 'deny']]);
+  assert.match(logLines(both)[1].reason, STATE_ROW);
+  const alone = newHomeEnforced();
+  writeJson(statePath(alone), '{bad');
+  assert.equal(decision(run(alone, call('ASK'))).permissionDecision, 'ask');
+  assert.deepEqual(ledger(alone), [['unknown-wrapper', 'ask']]);
+});
+
+test('an ask followed by an enforced deny behind a held state lock is a budget deny that logs why, not the ask', () => {
+  const home = newHomeEnforced();
+  writeJson(`${statePath(home)}.lock`, 'someone');
+  assert.equal(decision(run(home, call('ASK PANED'))).permissionDecision, 'deny');
+  assert.deepEqual(ledger(home), [['unknown-wrapper', 'ask'], ['paned', 'deny'], ['guard-budget', 'deny']]);
+  assert.match(logLines(home)[1].reason, STATE_ROW);
+});
+
+test('a hatched or allowlisted deny behind an ask leaves the ask; a hatched deny at its retry cap does not', () => {
+  const hatch = '# kaizen-allow paned: reason\nASK PANED';
+  assert.equal(decision(run(newHomeEnforced(), call(hatch))).permissionDecision, 'ask');
+  const listed = newHome();
+  enforce(listed, { allow: [{ guard: 'fixture-guard', rule: 'allowable', match: '^docs/', reason: 'owner reviewed docs' }] });
+  assert.equal(decision(run(listed, call('ASK ALLOWME'))).permissionDecision, 'ask');
+  const capped = newHomeEnforced();
+  writeJson(statePath(capped), { denies: 2, hits: { [hit('paned')]: 2 } });
+  assert.equal(decision(run(capped, call(hatch))).permissionDecision, 'deny');
+  assert.deepEqual(counters(capped), { denies: 2, hits: { [hit('paned')]: 2 } });
+});
+
+test('in log mode an ask and a deny on one call still allow it and record would-ask and would-deny', () => {
+  const home = newHome();
+  silent(run(home, call('ASK PANED')));
+  assert.deepEqual(ledger(home), [['unknown-wrapper', 'would-ask'], ['paned', 'would-deny']]);
+});
+
+// The same precedence with the shipped guards: each command raises an ask, and in the second call a deny rule matches too.
+// The guards read KAIZEN_ROLE and CLAUDE_CONFIG_DIR; both are emptied so the machine running the test changes nothing.
+const workDir = fs.mkdtempSync(path.join(root, 'work-'));
+fs.writeFileSync(path.join(workDir, 'crlf.txt'), 'a\r\nb\r\n');
+const realDecision = (guard, command, settings, state) => {
+  const home = newHome();
+  config(home, settings);
+  if (state) writeJson(statePath(home), state);
+  const script = fileURLToPath(new URL(`../${guard}/${guard}.mjs`, import.meta.url));
+  const r = spawnSync(process.execPath, [script], { input: JSON.stringify(call(command, { cwd: workDir })), encoding: 'utf8', env: spawnEnv(home, { KAIZEN_ROLE: '', CLAUDE_CONFIG_DIR: '' }) });
+  assert.equal(r.status, 0, r.stderr);
+  return decision(r).permissionDecision;
+};
+const dangerEnforced = { guards: { 'danger-guard': { mode: 'enforce' } } };
+const shipped = () => JSON.parse(fs.readFileSync(fileURLToPath(new URL('../guards.default.json', import.meta.url)), 'utf8'));
+
+test('danger-guard: the unknown-command ask gives way to a deny, and stays without one', () => {
+  assert.equal(realDecision('danger-guard', 'eval "$X"', dangerEnforced), 'ask');
+  assert.equal(realDecision('danger-guard', 'eval "$X"; git reset --hard', dangerEnforced), 'deny');
+});
+
+test('danger-guard in enforce: the sed -i ask gives way to a deny, and stays without one', () => {
+  const sed = 'powershell -Command "sed -i s/a/b/ crlf.txt"';
+  assert.equal(realDecision('danger-guard', sed, dangerEnforced), 'ask');
+  assert.equal(realDecision('danger-guard', `cat; ${sed}`, dangerEnforced), 'deny');
+});
+
+test('shipped config at the session ceiling: a rule at its retry cap denies, otherwise the call is asked', () => {
+  const full = (...capped) => ({ denies: 20, hits: Object.fromEntries(capped.map((k) => [k, 2])) });
+  const push = 'git push origin x; git push --force origin y';
+  assert.equal(realDecision('publish-guard', push, shipped(), full()), 'ask');
+  assert.equal(realDecision('publish-guard', push, shipped(), full('publish-guard|main|force-push')), 'deny');
+  const reset = 'git reset --hard; cat';
+  assert.equal(realDecision('danger-guard', reset, shipped(), full()), 'ask');
+  assert.equal(realDecision('danger-guard', reset, shipped(), full('danger-guard|main|stdin-wait')), 'deny');
+});

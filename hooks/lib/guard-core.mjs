@@ -350,7 +350,13 @@ export async function runGuard({ name, rules, budgetMs = testBudgetMs() ?? DEFAU
     // rule of an enforce guard). An owner hatch is a valid hatch for a rule with ownerOverCap and a hatchValid that demands the owner's
     // words: the cap and the ceiling stop an agent that keeps retrying on its own, and for such a rule the owner's words are a decision
     // they must not override. Any other hatch stays braked.
+    // An enforced deny also beats an enforced ask and a ceiling ask, whatever the rule order: an ask can be approved, so it must
+    // not stand in for a deny. The first ask is therefore held while the later findings are read. Past it only an enforced deny
+    // is settled and logged, and nothing is counted: a count here would bring the ceiling closer, and a later deny of the
+    // session would be answered ask.
+    let held; // answers the held ask when no deny follows
     for (const f of findings) {
+      if (held && (f.verdict !== 'deny' || modeOf(f.rule) !== 'enforce')) continue;
       if (f.verdict === 'info') { log(f, 'info'); continue; }
       if (f.rule.judge || f.rule.critical) { log(f, 'deny'); answer('deny', f, f.reason); return; }
 
@@ -370,15 +376,21 @@ export async function runGuard({ name, rules, budgetMs = testBudgetMs() ?? DEFAU
           const hits = state.hits[key] ?? 0;
           const forced = hits >= REPEAT_CAP - 1 ? 'repeat' : state.denies >= SESSION_CEILING ? 'ceiling' : '';
           if (bypass && (!forced || (hatchOk && f.rule.hatchValid && f.rule.ownerOverCap))) return 'allow';
+          if (held) return forced || 'deny'; // past a held ask the counters are only read (the ceiling would just ask again)
           state.hits[key] = hits + 1;
           state.denies += 1;
           // the cap and the ceiling brake only a rule that acts in enforce mode (ruleMode); otherwise they log what they would have done
           if (forced) return ruleMode === 'enforce' ? forced : forced === 'repeat' ? 'would-deny' : 'would-ask';
           return ruleMode === 'enforce' ? 'deny' : 'would-deny';
         };
-        try { outcome = withState(input.session_id, settle, deadline); } catch (e) { throw Date.now() >= deadline && !(e instanceof BudgetExceeded) ? new BudgetExceeded(e.message) : e; }
+        try { outcome = withState(input.session_id, settle, deadline); } catch (e) {
+          // the held ask already has its row: without this one the log would read as if the call had been asked
+          if (held) log(f, 'deny', { reason: 'the guard state could not be read or was locked, so this call is blocked instead of asked' });
+          throw Date.now() >= deadline && !(e instanceof BudgetExceeded) ? new BudgetExceeded(e.message) : e;
+        }
       }
 
+      if (held && outcome !== 'deny' && outcome !== 'repeat') continue;
       if (outcome === 'allow') { log(f, 'allow', bypass); continue; }
       if (outcome === 'repeat') {
         log(f, 'deny');
@@ -389,12 +401,14 @@ export async function runGuard({ name, rules, budgetMs = testBudgetMs() ?? DEFAU
       }
       if (outcome === 'ceiling') {
         log(f, 'ask');
-        answer('ask', f, `This session already has ${SESSION_CEILING} denies: every further flagged call needs a decision.`, 'ask the owner before continuing.');
-        return;
+        held = () => answer('ask', f, `This session already has ${SESSION_CEILING} denies: every further flagged call needs a decision.`, 'ask the owner before continuing.');
+        continue;
       }
       log(f, outcome);
-      if (outcome === 'deny' || outcome === 'ask') { answer(outcome, f, f.reason); return; }
+      if (outcome === 'deny') { answer('deny', f, f.reason); return; }
+      if (outcome === 'ask') held = () => answer('ask', f, f.reason);
     }
+    held?.();
   } catch (e) {
     if (e instanceof BudgetExceeded && input) {
       try { budgetDeny(name, input, caller, budgetMs); } catch (logFailure) { e = logFailure; } // a failed decision-log write stays fail closed
