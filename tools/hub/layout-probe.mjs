@@ -10,6 +10,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { paneTitle } from './launch.mjs';
 import { run } from './open-worker.mjs';
 import { readRecords, withDefaults } from './records.mjs';
 
@@ -105,7 +106,7 @@ export async function runProbe(p) {
     const first = await closeTask('p7');
     say(first.lines);
     if (!/^REFUSED p7: pane open, close it by hand$/.test(first.lines[0])) stop(`p7: the failed pane did not stay open (${first.lines[0]})`);
-    p.log('ACTION close the pane titled "worker p7" by hand now (press Enter in it)');
+    p.log(`ACTION close the pane titled "${paneTitle('p7')}" by hand now (press Enter in it)`);
     for (let waited = 0; ; waited += p.pollMs) {
       const again = await closeTask('p7');
       if (/^(CLOSED|NOT LIVE) p7/.test(again.lines[0])) { say(again.lines); stillOpen.delete('p7'); break; }

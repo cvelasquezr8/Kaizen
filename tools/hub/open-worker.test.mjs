@@ -57,7 +57,7 @@ function world(o = {}) {
   if (o.noAccounts) delete ctx.deps.accounts;
   return ctx;
 }
-const taskOf = (call) => call.args[call.args.indexOf('--title') + 1].replace(/^worker /, '');
+const taskOf = (call) => call.args[call.args.indexOf('--title') + 1].replace(/^🤖 worker /, '');
 function livePane(ctx, call) {
   const task = taskOf(call);
   const shell = ++ctx.paneSeq;
@@ -100,7 +100,7 @@ test('2 open: OPENED line and exit 0, wt gets the title and keeps it, the defaul
   assert.equal(file, 'wt.exe');
   assert.deepEqual(args.slice(0, 3), ['-w', 'workers', 'new-tab']);
   const t = args.indexOf('--title');
-  assert.deepEqual(args.slice(t, t + 3), ['--title', 'worker T1', '--suppressApplicationTitle'], 'the pane stays titled while claude runs');
+  assert.deepEqual(args.slice(t, t + 3), ['--title', '🤖 worker T1', '--suppressApplicationTitle'], 'the pane stays titled while claude runs');
   assert.deepEqual(ctx.memcheck, [7]);
   const text = script(ctx, 'T1');
   assert.ok(text.includes(`$env:CLAUDE_CONFIG_DIR = '${path.join(ctx.home, '.claude-worker')}'`), 'default config dir is <home>/.claude-worker');
@@ -329,7 +329,7 @@ test('8 dry run prints the wt command for the live panes and changes nothing', a
   const dry = await go(ctx, openArgs(ctx, 'T1', ['--dry-run']));
   assert.equal(dry.code, 0);
   assert.match(dry.lines[0], /^DRY RUN T1 col=L row=0 /);
-  assert.match(dry.lines[1], /^wt\.exe -w workers new-tab --title "worker T1" --suppressApplicationTitle -d /);
+  assert.match(dry.lines[1], /^wt\.exe -w workers new-tab --title "🤖 worker T1" --suppressApplicationTitle -d /);
   assert.ok(dry.lines[1].includes(`-File ${scriptFile(ctx.hub, 'T1')}`) || dry.lines[1].includes(`-File "${scriptFile(ctx.hub, 'T1')}"`));
   assert.equal(ctx.spawns.length, 0);
   assert.equal(fs.existsSync(ctx.hub), false, 'no hub folder, no lock, no record, no script');

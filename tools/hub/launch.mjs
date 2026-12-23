@@ -53,10 +53,13 @@ export function placement(live) {
 // wt.exe splits its whole command line on `;`, even inside one argument. `\;` keeps a literal semicolon in a value.
 const wtValue = (v) => String(v).replace(/;/g, '\\;');
 
+/** The name of a worker pane. The marker tells it apart from a hub session, in the terminal and in the session list. */
+export const paneTitle = (task) => `🤖 worker ${task}`;
+
 /**
  * The wt.exe command that opens one pane: `{ file: 'wt.exe', args }`. `steps` come from `placement` and the last one creates
  * the pane, so the title, working folder and command line follow it. Steps are joined by the bare `;` argument; every `;`
- * inside a value is escaped. `window` defaults to `workers`. `--suppressApplicationTitle` keeps the pane titled `worker <task>`
+ * inside a value is escaped. `window` defaults to `workers`. `--suppressApplicationTitle` keeps the pane titled `🤖 worker <task>`
  * while claude runs (claude would otherwise rename the tab).
  */
 export function buildLaunch({ window = 'workers', task, cwd, scriptFile, steps }) {
@@ -67,7 +70,7 @@ export function buildLaunch({ window = 'workers', task, cwd, scriptFile, steps }
     if (i < steps.length - 1) args.push(';');
   });
   args.push(
-    '--title', wtValue(`worker ${task}`), '--suppressApplicationTitle', '-d', wtValue(cwd),
+    '--title', wtValue(paneTitle(task)), '--suppressApplicationTitle', '-d', wtValue(cwd),
     'powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', wtValue(scriptFile),
   );
   return { file: 'wt.exe', args };
@@ -206,7 +209,7 @@ export function paneScript({ task, item, briefFile, configDir, readyFile, nonce,
     '  } catch { }',
     '}',
     `$claudeExe = ${quote(claudeExe)}`,
-    `$paneName = ConvertTo-NativeArg ${quote(`worker ${task}`)}`,
+    `$paneName = ConvertTo-NativeArg ${quote(paneTitle(task))}`,
     `$briefFile = ConvertTo-NativeArg ${quote(briefFile)}`,
     `$prompt = ConvertTo-NativeArg ${quote(`Start task ${task} of item ${path.win32.basename(path.win32.normalize(item))}.`)}`,
     ...(claudeArgs.length > 0 ? [`$claudeArgs = @(${claudeArgs.map((a) => `(ConvertTo-NativeArg ${quote(a)})`).join(', ')})`] : []),

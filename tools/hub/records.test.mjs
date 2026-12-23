@@ -63,7 +63,7 @@ function world(hub, o = {}) {
   for (const key of o.dropDeps ?? []) delete ctx.deps[key];
   return ctx;
 }
-const taskOf = (call) => call.args[call.args.indexOf('--title') + 1].replace(/^worker /, '');
+const taskOf = (call) => call.args[call.args.indexOf('--title') + 1].replace(/^🤖 worker /, '');
 // A pane that comes up at once: announces itself and has a claude child.
 function livePane(call, ctx) {
   const task = taskOf(call);

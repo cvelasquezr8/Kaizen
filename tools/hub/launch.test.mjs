@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { placement, buildLaunch, paneScript } from './launch.mjs';
+import { placement, buildLaunch, paneScript, paneTitle } from './launch.mjs';
 
 const stub = fileURLToPath(new URL('./fixtures/echo-args.cmd', import.meta.url));
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-launch-'));
@@ -19,7 +19,7 @@ const claudeArgv = (task, briefFile, item = '005 - New Flood Carrier', reduced =
   '--model', 'sonnet', '--effort', 'high', '--dangerously-skip-permissions',
   ...(reduced ? ['--disallowedTools', DISALLOWED] : []), '--remote-control',
   '--append-system-prompt-file', briefFile,
-  '--name', `worker ${task}`,
+  '--name', `🤖 worker ${task}`,
   `Start task ${task} of item ${item}.`,
 ];
 
@@ -95,7 +95,7 @@ test('1 placement follows the table for every row and rejects bad input', () => 
 
 test('2 buildLaunch argv: window, one-argument title, -d, steps in order, semicolons escaped', () => {
   const base = { task: 'T 9', cwd: DRIVE + '\\work tree', scriptFile: DRIVE + '\\tmp\\pane.ps1' };
-  const tail = ['--title', 'worker T 9', '--suppressApplicationTitle', '-d', DRIVE + '\\work tree', 'powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', DRIVE + '\\tmp\\pane.ps1'];
+  const tail = ['--title', '🤖 worker T 9', '--suppressApplicationTitle', '-d', DRIVE + '\\work tree', 'powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', DRIVE + '\\tmp\\pane.ps1'];
   assert.deepEqual(buildLaunch({ ...base, steps: [['new-tab']] }), { file: 'wt.exe', args: ['-w', 'workers', 'new-tab', ...tail] });
   assert.deepEqual(buildLaunch({ ...base, window: 'workers-probe', steps: SPLIT_SECOND_COLUMN }), {
     file: 'wt.exe',
@@ -104,7 +104,7 @@ test('2 buildLaunch argv: window, one-argument title, -d, steps in order, semico
   const semi = buildLaunch({ task: 'a;b', cwd: DRIVE + '\\a;b', scriptFile: DRIVE + '\\s;t.ps1', steps: SPLIT_COLUMN });
   assert.deepEqual(semi.args, [
     '-w', 'workers', 'move-focus', 'first', ';', 'split-pane', '-V',
-    '--title', 'worker a\\;b', '--suppressApplicationTitle', '-d', DRIVE + '\\a\\;b', 'powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', DRIVE + '\\s\\;t.ps1',
+    '--title', '🤖 worker a\\;b', '--suppressApplicationTitle', '-d', DRIVE + '\\a\\;b', 'powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', DRIVE + '\\s\\;t.ps1',
   ]);
   assert.equal(semi.args.filter((a) => a === ';').length, 1, 'only the step separator is a bare semicolon');
   for (const steps of [null, [], undefined]) assert.throws(() => buildLaunch({ ...base, steps }), /^Error: ERROR launch steps/);
@@ -117,10 +117,10 @@ test('3 script runs claude with the fixed flags, quotes every value and ends wit
   assert.ok(flags[flags.indexOf('--remote-control') + 1].startsWith('--'), 'a flag follows --remote-control, so its optional name takes nothing else');
   assert.ok(flags[flags.indexOf('--disallowedTools') + 2].startsWith('--'), 'a flag follows the denied tools, so the list takes nothing else');
   assert.ok(script.includes("$claudeExe = 'claude'"), 'claude is resolved by name by default');
-  assert.ok(script.includes("'worker T 9'") && script.includes("'Start task T 9 of item 005 - New Flood Carrier.'"));
+  assert.ok(script.includes("'🤖 worker T 9'") && script.includes("'Start task T 9 of item 005 - New Flood Carrier.'"));
   assert.ok(script.includes("$briefFile = ConvertTo-NativeArg '" + DRIVE + "\\b\\brief.md'"), 'the brief path is a quoted value');
   assert.ok(script.includes("'abc'") && script.includes("'" + DRIVE + "\\r\\ready.json'"));
-  assert.ok(!script.includes('"worker'), 'values are single-quoted, never double-quoted');
+  assert.ok(!script.includes('"worker') && !script.includes('"🤖'), 'values are single-quoted, never double-quoted');
   assert.equal(lines(script).at(-1), 'exit 0');
   assert.equal(script[0], '\uFEFF', 'the BOM is the first character, so a plain utf8 write is read as UTF-8 by Windows PowerShell');
   assert.equal(script.indexOf('\uFEFF', 1), -1, 'one BOM only');
@@ -129,7 +129,7 @@ test('3 script runs claude with the fixed flags, quotes every value and ends wit
   const claude = script.indexOf('& $claudeExe');
   assert.ok(write > 0 && move > write && claude > move, 'the ready file is written, then renamed, then claude runs');
   const hostile = paneScript({ task: "a'b\u2019c", item: ITEM, briefFile: DRIVE + '\\b.md', configDir: DRIVE + '\\c', readyFile: DRIVE + '\\r.json', nonce: 'n' });
-  assert.ok(hostile.includes("'worker a''b\u2019\u2019c'"), 'every quote character PowerShell accepts is doubled');
+  assert.ok(hostile.includes("'🤖 worker a''b\u2019\u2019c'"), 'every quote character PowerShell accepts is doubled');
 });
 
 test('4 CLAUDE_CONFIG_DIR is set for claude and replaces an inherited value', { skip: !onWindows }, () => {
@@ -517,4 +517,11 @@ test('25 claude receives the switches and the denied tools of its mode; an inher
   }
   const inherited = pane({ fullTools: true }, { ...clean, CLAUDE_CODE_DISABLE_ARTIFACT: '1', ENABLE_CLAUDEAI_MCP_SERVERS: 'false' });
   assert.deepEqual(inherited.paneEnv, ['1', null, 'false'], 'the launcher only adds switches');
+});
+
+test('26 a worker pane is named with the worker marker in front, in the pane script too', () => {
+  assert.equal(paneTitle('T 9'), '🤖 worker T 9');
+  const script = paneScript({ task: 'T 9', item: ITEM, briefFile: DRIVE + '\\b.md', configDir: DRIVE + '\\c', readyFile: DRIVE + '\\r.json', nonce: 'n' });
+  assert.ok(script.includes("$paneName = ConvertTo-NativeArg '🤖 worker T 9'\r\n"), 'claude is named with the marker, as one single-quoted value');
+  assert.ok(script.startsWith('\uFEFF'), 'Windows PowerShell 5.1 needs the byte order mark to read the marker as UTF-8');
 });

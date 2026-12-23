@@ -34,7 +34,7 @@ function world(o = {}) {
     accounts: async () => ({ ok: true }),
     spawn: async (call) => {
       ctx.spawns.push(call);
-      const task = call.args[call.args.indexOf('--title') + 1].replace(/^worker /, '');
+      const task = call.args[call.args.indexOf('--title') + 1].replace(/^🤖 worker /, '');
       const shell = ++ctx.seq;
       const claude = ++ctx.seq;
       ctx.procs.set(shell, { name: 'powershell.exe', start: st(shell) });
@@ -92,6 +92,7 @@ test('1 the probe opens in the places L0 R0 L1 R1, reuses L1, closes by PID and 
   assert.equal(events.filter((e) => e.event === 'close').length, 7, 'six closes plus the pane closed by hand');
   assert.ok(events.every((e) => e.run === 'probe-1'));
   assert.ok(ctx.log.some((l) => /^ACTION /.test(l)), 'the owner is told which pane to close by hand');
+  assert.ok(ctx.log.includes('ACTION close the pane titled "🤖 worker p7" by hand now (press Enter in it)'), 'the pane is named by its title');
 });
 
 test('2 the forced failure uses a missing stub and an image name nothing matches; a pane nobody closes by hand fails the probe and is reported', async () => {
