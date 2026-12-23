@@ -8,7 +8,7 @@ node tools/approve-work/approve-work.mjs remove --repo <path> --branch <name>
 node tools/approve-work/approve-work.mjs list
 ```
 
-Run `add` right after the owner approves a plan, once per repository or worktree that will take its commits, and `remove` when the branch lands or the task closes.
+Run `add` right after the owner approves a plan, once per repository or worktree that will take its commits, and `remove` when the branch lands or the last task on it closes.
 
 - `add` reads the repository top and the branch from git in `<dir>`; neither is ever typed. A linked worktree is its own repository for the guard, so give the worktree folder.
 - It refuses a detached HEAD and the branches `main`, `master`, `developer` and `develop` in any letter case (also written behind `heads/`), and needs a non-empty `--quote` with the owner's words.
