@@ -21,5 +21,7 @@
     { "event": "quota-death", "retries": 0, "escalateAfterMin": 0 }
   ],
   "historyDirs": [],
+  "factoryItem": "000",
+  "factoryShareCap": 30,
   "weekly": { "utcOffset": "-05:00", "weekStartDay": 1, "weekStartHour": 15, "cwdItems": {}, "accounts": {} }
 }

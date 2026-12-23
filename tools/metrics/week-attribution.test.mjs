@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { buildWeek } from './week.mjs';
+import { buildWeek, renderWeek } from './week.mjs';
 import { loadConfig } from './session.mjs';
 
 // Drive paths are built at run time, so no literal drive-letter path sits in the source.
@@ -329,4 +329,67 @@ test('S4.s a slash-command line is not the brief', async (t) => {
     items: { '001 - Alpha': [sessionRow('s1', '2026-12-09T10:00:00Z')], '002 - Beta': [] },
   }));
   expectItem(r, 's1', '002 - Beta', 'marker');
+});
+
+const BOTH = { '000 - Factory': [sessionRow('s1', '2026-12-09T10:00:00Z')], '005 - Flood': [sessionRow('s1', '2026-12-09T10:00:01Z')] };
+const notesOf = (r, notes) => {
+  const md = renderWeek({ ...r, notes, sources: { ...r.sources, command: null } });
+  return md.slice(md.indexOf('## Notes'), md.indexOf('## Sources'));
+};
+
+test('S4.t a title that starts with an item number beats a ledger tag for another item', async (t) => {
+  const r = await week(fixture(t, {
+    files: { 'p/s1.jsonl': [custom('005 · M10c · front pieces'), asst('m1', MID, { input: 9 })] },
+    items: BOTH,
+  }));
+  expectItem(r, 's1', '005 - Flood', 'title');
+  assert.equal(r.byItem['005 - Flood'].tokens.total, 9);
+  assert.equal(r.byItem['000 - Factory'], undefined);
+  assert.deepEqual(r.titleConflicts, [{ session: 's1', ledgerItem: '000 - Factory', titleItem: '005 - Flood' }]);
+});
+
+test('S4.u the conflict is printed under Notes, after any notes text', async (t) => {
+  const r = await week(fixture(t, { files: { 'p/s1.jsonl': [ai('005 - front pieces'), asst('m1', MID)] }, items: BOTH }));
+  expectItem(r, 's1', '005 - Flood', 'title');
+  const line = '- title conflict: session s1 is titled for 005 - Flood, the ledger says 000 - Factory; the title wins';
+  assert.ok(notesOf(r, null).includes(line));
+  assert.ok(!notesOf(r, null).includes('(none)'));
+  const both = notesOf(r, 'hand written');
+  assert.ok(both.indexOf('hand written') >= 0 && both.indexOf('hand written') < both.indexOf(line));
+});
+
+test('S4.v without the title shape, or without a ledger conflict, the order of rules is unchanged', async (t) => {
+  const ledgered = ['same', 'bare', 'late', 'nofolder', 'custom', 'marked'];
+  const r = await week(fixture(t, {
+    files: {
+      'p/same.jsonl': [custom('000 · factory work'), asst('m1', MID)],
+      'p/bare.jsonl': [custom('005 front pieces'), asst('m2', MID)],
+      'p/late.jsonl': [custom('fix 005 · front'), asst('m3', MID)],
+      'p/nofolder.jsonl': [custom('099 · gone'), asst('m4', MID)],
+      'p/custom.jsonl': [ai('005 · old ai title'), custom('plain name'), asst('m5', MID)],
+      'p/marked.jsonl': [brief(MID, 'Kaizen task: 000 T1'), custom('005 · front'), asst('m6', MID)],
+      'p/noledger.jsonl': [cwdLine(drive('D', '/', 'work', '000 - Factory')), custom('005 · front'), asst('m7', MID)],
+    },
+    items: { '000 - Factory': ledgered.map((id) => sessionRow(id, MID)), '005 - Flood': [] },
+  }));
+  for (const id of ['same', 'bare', 'late', 'nofolder', 'custom']) expectItem(r, id, '000 - Factory', 'ledger');
+  expectItem(r, 'marked', '000 - Factory', 'marker');
+  expectItem(r, 'noledger', '000 - Factory', 'cwd');
+  assert.deepEqual(r.titleConflicts, []);
+  assert.match(notesOf(r, null), /^\(none\)$/m);
+});
+
+test('S4.w a title number that two folders share does not override the ledger and is called ambiguous', async (t) => {
+  const r = await week(fixture(t, {
+    files: { 'p/s1.jsonl': [custom('005 · x'), asst('m1', MID)], 'p/s2.jsonl': [ai('005 - y'), asst('m2', MID)] },
+    items: { '000 - Factory': [sessionRow('s1', MID)], '005 - Flood': [], '005 - Old': [sessionRow('s2', MID)] },
+  }));
+  expectItem(r, 's1', '000 - Factory', 'ledger');
+  expectItem(r, 's2', '005 - Old', 'ledger');
+  assert.deepEqual(r.titleConflicts, [
+    { session: 's1', ledgerItem: '000 - Factory', ambiguous: '005' },
+    { session: 's2', ledgerItem: '005 - Old', ambiguous: '005' },
+  ]);
+  const line = '- title conflict: session s2 is titled for item 005, a number that more than one item folder carries (ambiguous); the ledger item 005 - Old stays';
+  assert.ok(notesOf(r, null).includes(line), notesOf(r, null));
 });

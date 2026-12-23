@@ -9,6 +9,7 @@ import { run as runRuns } from './runs.mjs';
 import { readHistory, formatHistory } from './history.mjs';
 import { loadTasks, buildEstimate, formatEstimate, recordPlanEstimate } from './estimate.mjs';
 import { main as week, WEEK_ARGS } from './week.mjs';
+import { boardCheck } from './board-check.mjs';
 
 const USAGE = [
   'usage: node metrics.mjs session <session-id|file.jsonl> [--claude-home <dir>] [--json] [--check-cost]',
@@ -19,6 +20,7 @@ const USAGE = [
   '       node metrics.mjs estimate <plan.md> --record <item-dir> --task <id> --type <type> [--row <Tn>] [--base <sha>] [--risk <normal|high>]',
   '       node metrics.mjs findings <item-dir> [--task <id>] [--round <n>] [--json] [--record]',
   '       node metrics.mjs runs <item-dir> [--task <id>] [--json]',
+  '       node metrics.mjs board-check <item-dir>',
   `       ${WEEK_ARGS}`,
 ].join('\n');
 
@@ -149,6 +151,11 @@ function runs(args) {
   return runRuns(dir, opts);
 }
 
+function board(args) {
+  if (args.length !== 1 || args[0].startsWith('--')) { console.error(USAGE); return 1; }
+  return boardCheck(args[0]);
+}
+
 export async function main(argv) {
   switch (argv[0]) {
     case 'session': return session(argv.slice(1));
@@ -159,6 +166,7 @@ export async function main(argv) {
     case 'findings': return findings(argv.slice(1));
     case 'runs': return runs(argv.slice(1));
     case 'week': return week(argv.slice(1));
+    case 'board-check': return board(argv.slice(1));
     default: console.error(USAGE); return 1;
   }
 }

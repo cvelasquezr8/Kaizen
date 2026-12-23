@@ -254,12 +254,23 @@ function itemOfCwd(cwd, cwdItems, numbers) {
   return null;
 }
 
+// A title written as `NNN · ...` or `NNN - ...` states its item.
+const TITLE_ITEM = /^(\d{3}) [·-]/;
+
 // First rule that matches: the brief marker line, the ledger, the working folder, a single item number in the titles,
-// else unassigned.
-function attribute(id, m, { ledgerOf, numbers, cwdItems }) {
+// else unassigned. One exception: a session gets a ledger row in every item its prompt names, so a title that states
+// another item than the ledger's wins, and the conflict keeps the ledger's item as `ledgerItem`. A title cannot tell apart
+// folders that share its number, so then the ledger stays and the conflict keeps the number as `ambiguous`.
+function attribute(id, m, { ledgerOf, numbers, shared, cwdItems }) {
   const marked = (m?.markers ?? []).find((n) => numbers.has(n));
   if (marked) return { item: numbers.get(marked), attribution: 'marker' };
-  if (ledgerOf.has(id)) return { item: ledgerOf.get(id).item, attribution: 'ledger' };
+  if (ledgerOf.has(id)) {
+    const ledgerItem = ledgerOf.get(id).item;
+    const number = TITLE_ITEM.exec(m?.custom ?? m?.ai ?? '')?.[1];
+    if (shared.has(number)) return { item: ledgerItem, attribution: 'ledger', ledgerItem, ambiguous: number };
+    const titled = numbers.get(number);
+    return titled && titled !== ledgerItem ? { item: titled, attribution: 'title', ledgerItem } : { item: ledgerItem, attribution: 'ledger' };
+  }
   const byCwd = itemOfCwd(m?.cwd, cwdItems, numbers);
   if (byCwd) return { item: byCwd, attribution: 'cwd' };
   const text = [m?.custom, m?.ai, m?.firstMessage].filter((x) => typeof x === 'string').join('\n');
@@ -414,6 +425,7 @@ function summarize(d, from, to) {
     totals,
     byItem: Object.fromEntries(items),
     sessions,
+    titleConflicts: sessions.filter((s) => s.ledgerItem).map((s) => ({ session: s.id, ledgerItem: s.ledgerItem, ...(s.ambiguous ? { ambiguous: s.ambiguous } : { titleItem: s.item }) })),
     owner,
     codex,
     quality: q,
@@ -528,6 +540,20 @@ async function practice({ ledgers, fromMs, toMs, estimates: est, root, claudeHom
   };
 }
 
+// The share of the window's Claude cost spent on the factory item (the one that works on the method itself), counted by
+// item number, so a `weekly.cwdItems` label that is only the number counts too. The share is null when it cannot be
+// computed (not exactly one folder carries the number, told as `cause`; unknown or zero total), so it never reads as
+// under the cap.
+function factoryShare({ totals, byItem }, ledgers, config) {
+  const item = String(config.factoryItem ?? '000');
+  const numbered = (name) => ITEM_NUMBER.exec(name)?.[1] === item;
+  const folders = ledgers.map((l) => l.item).filter(numbered);
+  const cause = folders.length === 1 ? null : folders.length ? `${folders.length} item folders carry number ${item}: ${folders.join(', ')}` : `no item folder carries number ${item}`;
+  const spent = Object.entries(byItem).filter(([name]) => name === item || numbered(name)).reduce((n, [, g]) => n + g.cost, 0);
+  const sharePct = cause || !totals.cost ? null : (spent / totals.cost) * 100;
+  return { item, sharePct, cap: config.factoryShareCap ?? null, ...(cause ? { cause } : {}) };
+}
+
 // CLI worker panes run under their own profile folder, so its transcripts belong to the week too. Not every machine has
 // that folder, so it is a default only where it exists.
 function defaultClaudeHomes() {
@@ -544,12 +570,14 @@ function realHome(home) {
 export async function buildWeek({ from, to, split, root, claudeHome = defaultClaudeHomes(), codexHomes, configPath, out, now = new Date(), liveness = realLiveness, kaizenRoot = process.env.KAIZEN_ROOT ?? path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..') }) {
   const config = loadConfig(configPath);
   const numbers = new Map();
+  const shared = new Set();
   const ledgerOf = new Map();
   const ledgers = [];
   for (const dir of itemDirs(root, config)) {
     const item = path.basename(dir);
     const number = ITEM_NUMBER.exec(item)?.[1];
     if (number && !numbers.has(number)) numbers.set(number, item);
+    else if (number) shared.add(number);
     const { rows, errors } = readLedger(dir);
     ledgers.push({ item, dir, rows, problems: errors.length });
     // A session in several ledgers belongs to the item with the earliest row.
@@ -560,7 +588,7 @@ export async function buildWeek({ from, to, split, root, claudeHome = defaultCla
   }
   const { cwdItems, accounts: configured } = weeklyOf(config);
   const accounts = typeof configured === 'object' && configured !== null ? configured : {};
-  const ctx = { ledgerOf, numbers, cwdItems };
+  const ctx = { ledgerOf, numbers, shared, cwdItems };
   const [fromMs, toMs] = [new Date(from).getTime(), new Date(to).getTime()];
   const sources = { claude: { read: 0, skipped: 0 }, codex: { read: 0, skipped: 0 }, unreadable: 0, missing: [], command: null };
   // A folder given twice is one home, read under its first spelling: lines without an id would count once per read.
@@ -587,6 +615,7 @@ export async function buildWeek({ from, to, split, root, claudeHome = defaultCla
     ...(splitMs === null ? {} : { periods: { before: period(fromMs, splitMs), after: period(splitMs, toMs) } }),
     sources,
   };
+  json.factory = factoryShare(json, ledgers, config);
   // Once, for the whole window: before the delta, which compares its numbers.
   json.practice = await practice({ ledgers, fromMs, toMs, estimates: json.estimates, root, claudeHome: claudeHomes[0], kaizenRoot, live: liveness });
   json.delta = out ? deltaVs(json, out) : { previous: null };
@@ -696,7 +725,19 @@ function practiceSection(p) {
   ].join('\n\n');
 }
 
+// The cap is a percent; a share equal to it is within it.
+function factoryLine({ item, sharePct, cap }) {
+  const text = `factory item ${item}: ${sharePct === null ? 'n/a' : `${sharePct.toFixed(1)}%`} of spend`;
+  if (cap === null) return text;
+  if (!Number.isFinite(cap)) return `${text}, cap n/a, n/a`;
+  // The tolerance keeps a share that equals the cap from reading as above it through rounding.
+  return `${text}, cap ${cap}%, ${sharePct === null ? 'n/a' : sharePct - cap > 1e-9 ? 'OVER' : 'OK'}`;
+}
+
 export function renderWeek(j) {
+  const conflicts = (j.titleConflicts ?? []).map((c) => `- title conflict: session ${c.session} is titled for ${c.ambiguous
+    ? `item ${c.ambiguous}, a number that more than one item folder carries (ambiguous); the ledger item ${c.ledgerItem} stays`
+    : `${c.titleItem}, the ledger says ${c.ledgerItem}; the title wins`}`).join('\n');
   const named = (obj) => Object.entries(obj).map(([name, g]) => ({ name, ...g }));
   const top = (title, rows) => [`${title} (top 5 by cost):`, ...byCost(rows).slice(0, 5).map((r) => `- ${r.name}: ${money(r.cost)} (${share(r.cost, j.totals.cost)})`)].join('\n');
   const groupTable = (label, obj) => table([label, 'Responses', 'Tokens', 'Cost'], byCost(named(obj)).map((r) => [r.name, r.responses, r.tokens.total, money(r.cost)]));
@@ -736,7 +777,7 @@ export function renderWeek(j) {
     ['Owner interactions', bullets([['owner messages', j.owner.ownerMessages], ['interrupts', j.owner.interrupts], ['questions asked', j.owner.questionsAsked], ['avoidable', 'unknown (not marked)'], ['supervision time', 'unknown']])],
     ...(j.periods ? [['Before / after split', splitTable(j.periods)]] : []),
     ['Delta vs previous week', j.delta?.previous ? deltaTable(j.delta) : 'no previous week'],
-    ['Notes', j.notes ?? '(none)'],
+    ['Notes', conflicts ? [j.notes, conflicts].filter(Boolean).join('\n\n') : j.notes ?? '(none)'],
     ['Sources', bullets([
       ['claude transcripts', `read ${j.sources.claude.read}, skipped ${j.sources.claude.skipped}`],
       ['codex rollouts', `read ${j.sources.codex.read}, skipped ${j.sources.codex.skipped}`],
@@ -745,7 +786,9 @@ export function renderWeek(j) {
       ['command', j.sources.command === null ? 'n/a' : `\`${j.sources.command}\``],
     ])],
   ];
-  return `# Weekly factory report ${j.from} -> ${j.to}\n\n${sections.map(([title, body]) => `## ${title}\n\n${body}`).join('\n\n')}\n`;
+  // A saved report from before the factory share has no factory key.
+  const factory = j.factory ? `${factoryLine(j.factory)}${j.factory.cause ? ` (${j.factory.cause})` : ''}\n\n` : '';
+  return `# Weekly factory report ${j.from} -> ${j.to}\n\n${factory}${sections.map(([title, body]) => `## ${title}\n\n${body}`).join('\n\n')}\n`;
 }
 
 const VALUE = { '--from': 'from', '--to': 'to', '--split': 'split', '--out': 'out', '--root': 'root', '--claude-home': 'claudeHomes', '--codex-home': 'codexHomes', '--config': 'configPath', '--notes': 'notes' };

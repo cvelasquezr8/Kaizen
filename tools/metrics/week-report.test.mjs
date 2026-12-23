@@ -288,3 +288,85 @@ test('boundary: older report renders not computed', async (t) => {
   delete r.byTier;
   assert.match(mdOf(r), /^## By tier\r?\n\r?\nnot computed \(report made before the By tier section\)$/m);
 });
+
+// Factory share: cost of an opus response = input x 4 / 1e6, so the inputs below are the shares.
+const shareLine = (md) => md.split('\n').filter((l) => l.startsWith('factory item '));
+const factoryConfig = (t, keys) => {
+  const file = path.join(scratch(t), 'config.json');
+  fs.writeFileSync(file, JSON.stringify({ ...loadConfig(), factoryItem: undefined, factoryShareCap: undefined, ...keys }));
+  return file;
+};
+const split = (factory, other) => ({
+  f: { item: '000 - Factory', lines: [asst('m1', factory)] },
+  o: { item: '005 - Flood', lines: [asst('m2', other)] },
+});
+const renderedWith = async (t, sessions, keys) => {
+  const fx = fixture(t, sessions);
+  return renderWeek(await buildWeek({ from: FROM, to: TO, root: fx.root, claudeHome: fx.home, codexHomes: [fx.codex], configPath: factoryConfig(t, keys) }));
+};
+const lineOf = async (t, sessions, keys) => shareLine(await renderedWith(t, sessions, keys));
+
+test('S10.o the factory share is one line at the top, without a verdict when there is no cap', async (t) => {
+  const md = await renderedWith(t, split(750000, 250000), {});
+  assert.deepEqual(shareLine(md), ['factory item 000: 75.0% of spend']);
+  assert.ok(md.indexOf('factory item ') < md.indexOf('## Totals'));
+});
+
+test('S10.p the cap is a percent: OVER only above it, equal is OK', async (t) => {
+  const cap = { factoryItem: '000', factoryShareCap: 30 };
+  assert.deepEqual(await lineOf(t, split(250000, 750000), cap), ['factory item 000: 25.0% of spend, cap 30%, OK']);
+  assert.deepEqual(await lineOf(t, split(300000, 700000), cap), ['factory item 000: 30.0% of spend, cap 30%, OK']);
+  assert.deepEqual(await lineOf(t, split(750000, 250000), cap), ['factory item 000: 75.0% of spend, cap 30%, OVER']);
+  assert.deepEqual(await lineOf(t, split(70000, 930000), { factoryShareCap: 7 }), ['factory item 000: 7.0% of spend, cap 7%, OK']);
+  assert.deepEqual(await lineOf(t, split(750000, 250000), { factoryItem: '005', factoryShareCap: 30 }), ['factory item 005: 25.0% of spend, cap 30%, OK']);
+});
+
+test('S10.q a share that cannot be computed is n/a, never OK', async (t) => {
+  const na = ['factory item 000: n/a of spend, cap 30%, n/a'];
+  const cap = { factoryShareCap: 30 };
+  const unpriced = { f: { item: '000 - Factory', lines: [asst('m1', 10)] }, o: { item: '005 - Flood', lines: [asst('m2', 10, 'claude-unpriced-9')] } };
+  assert.deepEqual(await lineOf(t, unpriced, cap), na);
+  assert.deepEqual(await lineOf(t, split(0, 0), cap), na);
+  assert.deepEqual(await lineOf(t, { o: { item: '005 - Flood', lines: [asst('m2', 10)] } }, cap), [`${na[0]} (no item folder carries number 000)`], 'no folder for the factory item');
+  assert.deepEqual(await lineOf(t, split(1, 1), { factoryShareCap: '30' }), ['factory item 000: 50.0% of spend, cap n/a, n/a'], 'a cap that is not a number');
+});
+
+test('S10.r the shipped config names the factory item and caps it at 30 percent', () => {
+  const config = loadConfig();
+  assert.equal(config.factoryItem, '000');
+  assert.equal(config.factoryShareCap, 30);
+});
+
+test('S10.s a share above the cap by less than one point is OVER', async (t) => {
+  assert.deepEqual(await lineOf(t, split(301000, 699000), { factoryShareCap: 30 }), ['factory item 000: 30.1% of spend, cap 30%, OVER']);
+});
+
+test('S10.t a saved report without the factory share renders without the line', async (t) => {
+  const r = await buildOf(fixture(t, split(1, 1)));
+  delete r.factory;
+  const md = mdOf(r);
+  assert.deepEqual(shareLine(md), []);
+  assert.match(md, /^# Weekly factory report [^\n]*\n\n## Totals\n/);
+});
+
+test('S10.u without exactly one folder for the number the share is n/a and names the cause', async (t) => {
+  const two = {
+    f: { item: '000 - Factory', lines: [asst('m1', 100)] },
+    z: { item: '000 - Zother', lines: [asst('m2', 900)] },
+  };
+  const cause = '(2 item folders carry number 000: 000 - Factory, 000 - Zother)';
+  assert.deepEqual(await lineOf(t, two, { factoryShareCap: 30 }), [`factory item 000: n/a of spend, cap 30%, n/a ${cause}`]);
+  assert.deepEqual(await lineOf(t, two, {}), [`factory item 000: n/a of spend ${cause}`]);
+  assert.deepEqual(await lineOf(t, { o: { item: '005 - Flood', lines: [asst('m2', 10)] } }, { factoryShareCap: 30 }),
+    ['factory item 000: n/a of spend, cap 30%, n/a (no item folder carries number 000)']);
+});
+
+test('S10.v spend under a label that is only the factory number counts for the factory item', async (t) => {
+  const sessions = {
+    f: { item: '000 - Factory', lines: [asst('m1', 100)] },
+    c: { lines: [JSON.stringify({ type: 'system', timestamp: MID, cwd: '/work/factory' }), asst('m2', 900)] },
+    o: { item: '005 - Flood', lines: [asst('m3', 1000)] },
+  };
+  const weekly = { ...loadConfig().weekly, cwdItems: { '/work/factory': '000' } };
+  assert.deepEqual(await lineOf(t, sessions, { factoryShareCap: 30, weekly }), ['factory item 000: 50.0% of spend, cap 30%, OVER']);
+});
