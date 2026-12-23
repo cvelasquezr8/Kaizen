@@ -30,13 +30,17 @@ const write = (p, text) => { fs.mkdirSync(path.dirname(p), { recursive: true });
 const json = (p) => JSON.parse(read(p));
 
 // A copy of the Kaizen folders the installer reads, with the script under test inside it (it finds its root from its own path).
-function fakeRoot() {
+// An install into a `.claude` folder ends by running the clone's doctor, which costs more than the install itself, so the
+// root holds a stub that passes; a test that depends on what the doctor finds asks for the real one.
+function fakeRoot({ doctor = 'stub' } = {}) {
   const root = tmp();
   for (const d of ['skills', 'agents', 'hooks', 'tools']) fs.cpSync(`${REPO}/${d}`, `${root}/${d}`, { recursive: true });
   fs.copyFileSync(`${REPO}/CORE.md`, `${root}/CORE.md`);
   fs.mkdirSync(`${root}/checks`);
-  // The doctor loads the liveness check by path from the clone; a root without it would fail the doctor.
-  for (const f of ['doctor.mjs', 'liveness.mjs', 'liveness-scan.mjs', 'liveness-triggers.json']) fs.copyFileSync(`${REPO}/checks/${f}`, `${root}/checks/${f}`);
+  if (doctor === 'real') {
+    // The doctor loads the liveness check by path from the clone; a root without it would fail the doctor.
+    for (const f of ['doctor.mjs', 'liveness.mjs', 'liveness-scan.mjs', 'liveness-triggers.json']) fs.copyFileSync(`${REPO}/checks/${f}`, `${root}/checks/${f}`);
+  } else write(`${root}/checks/doctor.mjs`, "console.log('doctor stub: nothing checked');\n");
   return root;
 }
 // A home folder with the target `<home>/.claude`; the target folder is not created.
@@ -192,7 +196,7 @@ test('--plan prints one line per action, writes nothing (no folder either) and e
 
 // ---- fresh install ----
 test('fresh install writes every owned file, the manifest, the core block and the hooks, and keeps owner data', () => {
-  const root = fakeRoot();
+  const root = fakeRoot({ doctor: 'real' });
   const { home, target } = profile();
   write(`${target}/CLAUDE.md`, 'my notes\r\n');
   write(`${target}/settings.json`, settingsText(SETTINGS));
@@ -248,7 +252,7 @@ test('install into a missing target creates it, with no backups', () => {
 });
 
 test('worker profile target: a folder named .claude-worker gets the whole core, skips the doctor and runs no external tool', () => {
-  const root = fakeRoot();
+  const root = fakeRoot({ doctor: 'real' });
   const home = tmp();
   const target = `${home}/.claude-worker`;
   const r = cli(root, ['--target', target, '--yes']);
@@ -298,7 +302,7 @@ test('a rerun makes no write at all: tree, bytes and mtimes are identical', asyn
 
 // ---- upgrade ----
 test('upgrade replaces changed files, keeps owner-edited ones, drops files Kaizen removed and refreshes the core', async () => {
-  const root = fakeRoot();
+  const root = fakeRoot({ doctor: 'real' });
   write(`${root}/skills/zz-retired/SKILL.md`, SKILL('zz-retired'));
   const { target } = profile();
   assert.equal((await step(root, ['--target', target, '--yes'], 0)).code, 0);
@@ -412,7 +416,7 @@ test('retired agents are moved to the backups and restored by uninstall', async 
 
 // ---- uninstall ----
 test('uninstall of a project-scope install leaves the project as before except the backups', async () => {
-  const root = fakeRoot();
+  const root = fakeRoot({ doctor: 'real' });
   const project = tmp();
   const target = `${project}/.claude`;
   write(`${project}/.kaizen/overrides.md`, 'project overrides\r\n');
@@ -528,7 +532,7 @@ test('[F1a] an owner file that is not in the manifest is backed up even when its
 });
 
 test('[F1b] the manifest records every snippet hook command, also one that was already in settings.json', async () => {
-  const root = fakeRoot();
+  const root = fakeRoot({ doctor: 'real' });
   const { target } = profile();
   const hooks = {};
   for (const h of snippetHooks(target)) (hooks[h.event] ??= []).push(h.group);
@@ -784,7 +788,7 @@ test('[F12] a manifest of the wrong shape stops install and uninstall with exit 
 });
 
 test('the doctor is skipped when the target is not a .claude folder', () => {
-  const root = fakeRoot();
+  const root = fakeRoot({ doctor: 'real' });
   const { home } = profile();
   const r = cli(root, ['--target', `${home}/custom`, '--yes']);
   assert.equal(r.code, 0, r.out + r.err);
@@ -1186,7 +1190,7 @@ const onlyStyle = (name) => ({ 'output-styles/terse.md': styleFile(name), 'outpu
 const settingsOf = (target) => json(`${target}/settings.json`);
 
 test('[style] the overlay settings.json fragment names the style; any other key is reported and ignored', async () => {
-  const root = fakeRoot();
+  const root = fakeRoot({ doctor: 'real' });
   const { target } = profile();
   write(`${target}/settings.json`, settingsText({ theme: 'dark' }));
   const dir = overlay(fragment({ outputStyle: 'Fancy', theme: 'light', model: 'x' }));
@@ -1406,7 +1410,7 @@ const PLUGIN_SKILL = 'ponytail';
 const withPlugin = (enabled) => settingsText({ theme: 'dark', enabledPlugins: { 'ponytail@ponytail': enabled } });
 
 test('a skill that an enabled plugin provides is skipped, and written again once the plugin is disabled', async () => {
-  const root = fakeRoot();
+  const root = fakeRoot({ doctor: 'real' });
   write(`${root}/skills/${PLUGIN_SKILL}/SKILL.md`, SKILL(PLUGIN_SKILL));
   const { target } = profile();
   write(`${target}/settings.json`, withPlugin(true));
@@ -1565,7 +1569,7 @@ test('a guards.json the owner edited is kept on rerun and on uninstall', async (
 });
 
 test('the clone private terms file is copied to the guard home, never printed, and uninstall removes it with guards.json and the guard entries', async () => {
-  const root = fakeRoot();
+  const root = fakeRoot({ doctor: 'real' });
   const { target } = profile();
   write(`${root}/checks/private-terms.local.txt`, '# fake terms\r\nfake-company\r\nfake-person\r\n');
   write(`${target}/settings.json`, settingsText(SETTINGS));
@@ -1687,8 +1691,8 @@ test('a reinstall moves guard entries to the snippet timeout and prints hook upd
 const memcheckGroup = (s) => s.hooks.PreToolUse.find((g) => g.hooks.some((h) => h.command.includes('/hooks/memcheck-hook/')));
 const updateLines = (out) => out.split('\n').filter((l) => l.startsWith('hook update '));
 
-async function installed(mutate) {
-  const root = fakeRoot();
+async function installed(mutate, fixture) {
+  const root = fakeRoot(fixture);
   const { target } = profile();
   write(`${target}/settings.json`, settingsText(SETTINGS));
   assert.equal((await step(root, yes(target), 0)).code, 0);
@@ -1810,7 +1814,7 @@ test('a hook group that holds a guard and memcheck-hook is not widened, the doct
     s.hooks.PreToolUse.splice(s.hooks.PreToolUse.indexOf(memcheck), 1);
     memcheck.hooks[0].timeout = 30;
     s.hooks.PreToolUse.find(isDanger).hooks.push(memcheck.hooks[0]);
-  });
+  }, { doctor: 'real' });
   const applied = await step(root, yes(target), 1);
   assert.equal(applied.code, 0, applied.out + applied.err);
   assert.match(applied.out, /^hook update PreToolUse [^\n]*memcheck-hook[^\n]* timeout 30 -> 600$/m);
@@ -1962,7 +1966,7 @@ test('a doctor that exits 1 or 2 still fails the install', () => {
 });
 
 test('a fresh install of a Kaizen clone with no run evidence exits 0 although liveness fails', () => {
-  const root = fakeRoot();
+  const root = fakeRoot({ doctor: 'real' });
   const git = (...a) => spawnSync('git', ['-C', root, '-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', ...a], { stdio: 'ignore' });
   git('init', '-q'); git('add', '.'); git('commit', '-q', '-m', 'fixture');
   const { target } = profile();
@@ -2114,7 +2118,7 @@ test(`${OLD_NO_GIT}: no git executable on PATH`, async () => {
 const rootLine = (root) => new RegExp(`^set env KAIZEN_ROOT ${root.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'm');
 
 test('KAIZEN_ROOT is set in the settings env and recorded, a rerun writes nothing, and uninstall removes it', async () => {
-  const root = fakeRoot();
+  const root = fakeRoot({ doctor: 'real' });
   const { home, target } = profile();
   const r = await step(root, yes(target), 0);
   assert.equal(r.code, 0, r.out + r.err);
@@ -2243,7 +2247,7 @@ test('[deny] deny-rules.json denies Read and Edit of every named secret file and
 });
 
 test('[deny] a fresh install adds every rule and no other permissions key, and uninstall takes them out', async () => {
-  const root = fakeRoot();
+  const root = fakeRoot({ doctor: 'real' });
   const { target } = profile();
   const r = await step(root, yes(target), 0);
   assert.equal(r.code, 0, r.out + r.err);
