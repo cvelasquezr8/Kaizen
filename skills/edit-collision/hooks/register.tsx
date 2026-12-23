@@ -325,15 +325,18 @@ export const register: Register = on => {
       $.ui.toast(`edit-collision: /edit-collision was not registered (${why})`)
     }
 
-    // After a reload this runs again with a ledger already on disk: keep it alive without waiting for an edit.
+    // After a reload or a resume this runs with a ledger already on disk: keep it alive without waiting for an
+    // edit, and rewrite it at once, as it may already be older than the liveness time.
     try {
       const dir = await ledgerDir($)
       const id = await $.session.id()
       const saved = dir === undefined ? undefined : await savedOf($, dir, id)
 
       if (dir !== undefined && saved !== undefined && !saved.ended) {
-        await ledgerOf($, dir, id, await $.session.cwd())
+        const ledger = await ledgerOf($, dir, id, await $.session.cwd())
+
         startBeat($)
+        await save($, dir, ledger, (await settings($)).windowMin)
       }
     } catch {
       // The next edit opens the ledger and the heartbeat.

@@ -28,8 +28,9 @@ export type StatusInput = {
 }
 
 export const DEFAULT_WINDOW_MIN = 30
-// How long after its last heartbeat another session still counts as open.
-export const LIVE_MS = 15 * 60_000
+// How long after its last heartbeat another session still counts as open: three
+// missed 60 s heartbeats mean it is gone, for example its process was killed.
+export const LIVE_MS = 3 * 60_000
 
 const MINUTE = 60_000
 const TITLE_MAX = 80

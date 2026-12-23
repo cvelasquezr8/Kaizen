@@ -800,3 +800,11 @@ test("40 each missing command is reported, also when a path holds its name", () 
     assert.deepEqual(hubSectionProblems(execRaw), [command], `${command} removed`);
   }
 });
+
+test("41 correction round, plain-command validator and read-only board rules are stated", () => {
+  assert.match(life, /correction round continues in the session that did the work while that session is open/);
+  assert.match(life, /at least 3 minutes after the close, in a new pane or in a worker subagent of the hub/);
+  assert.match(life, /one per line and each line run as its own call, with no `bash -c`, quotes, variables or `&&`/);
+  const brief = walk(life).filter((e) => e.inBrief).map((e) => e.l).join("\n");
+  assert.match(brief, /Board files are read-only for you: write only the files you own, your own report and your handoff file\./);
+});

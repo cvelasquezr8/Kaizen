@@ -54,6 +54,8 @@ In every mode the hub (this Opus session) orchestrates, verifies, audits and com
 - `task start`: every task runs in its own worktree and local branch. A task with no repo files runs in the item folder (cwd is the item folder, no worktree). A worktree already assigned to a live task is refused.
 - `suite running`: one test suite at a time across all sessions; heavy tests wait for the running one.
 - `report`: the worker writes `audits/<task>-worker-report.md` in the item folder and sends a short SendMessage as a notice. The file is the report: a lost message leaves it, no file means no acceptance and no commit.
+- `correction`: a correction round continues in the session that did the work while that session is open. When it is already closed, the round starts at least 3 minutes after the close, in a new pane or in a worker subagent of the hub: the `edit-collision` check counts a closed pane as an open session until 3 minutes after its last heartbeat, in every session that edits the same files, and a session stopped on its `Collision` question does nothing until the owner answers.
+- Validator in a pane brief: plain commands, one per line and each line run as its own call, with no `bash -c`, quotes, variables or `&&`. The pane guard refuses a command whose command word is quoted or computed, and a compound line that names git or gh next to a command outside its read-only list, so that validator never runs.
 - Close of a task: sub chat, `archive_session` of that session; CLI pane, `node tools/hub/open-worker.mjs close --task <task>`; the launcher kills only the process it recorded, so never kill a pane process by hand.
 
 ## Stops
@@ -108,6 +110,7 @@ You are the worker; I am the hub. Follow my orders; take every work decision fro
 Board: <path of STATUS.md and feature document>
 Rules: Kaizen method; Sonnet only; never stage, commit or push (the hub commits); never decide design or scope.
 Mode: <hub worker | hub en paralelo | hub orquestador>. Files you own: <paths>.
+Board files are read-only for you: write only the files you own, your own report and your handoff file.
 Report: write <item>/audits/<task>-worker-report.md (status, files changed, outputs, "N reported, M unique, K confirmed", open questions), then send me one SendMessage line as a notice.
 Quota (CLI pane): stop at 95% of your own account, either window (5-hour or weekly), at a safe point; write the handoff file, then send the hub a one-line notice.
 Quota (sub chat): you run on the hub account; stop at the hub stop (90% of the 5-hour window or 96% of the weekly window) when the hub asks, at a safe point; write the handoff file, then send the hub a one-line notice.

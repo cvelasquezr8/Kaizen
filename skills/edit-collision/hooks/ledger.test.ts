@@ -75,10 +75,10 @@ test('parseLedger drops file entries without a time and defaults a missing title
   expect(parseLedger(JSON.stringify(raw))).toEqual({ ...ledger(), title: '', files: { '/b': { path: '/b', at: 1 } } })
 })
 
-test('isLive wants a session that is not ended and beat in the last 15 minutes', () => {
+test('isLive wants a session that is not ended and beat in the last 3 minutes', () => {
   expect(isLive(ledger(), NOW)).toBe(true)
-  expect(isLive(ledger({ updatedAt: NOW - 15 * MIN }), NOW)).toBe(true)
-  expect(isLive(ledger({ updatedAt: NOW - 15 * MIN - 1 }), NOW)).toBe(false)
+  expect(isLive(ledger({ updatedAt: NOW - 3 * MIN }), NOW)).toBe(true)
+  expect(isLive(ledger({ updatedAt: NOW - 3 * MIN - 1 }), NOW)).toBe(false)
   expect(isLive(ledger({ ended: true }), NOW)).toBe(false)
 })
 
@@ -109,7 +109,7 @@ test('findCollision picks a live session that edited the file inside the window'
 test('findCollision ignores ended, stale and old edits and other files', () => {
   const none = (one: Ledger, key = '/repo/a.ts') => findCollision([one], key, NOW, 30 * MIN, new Map())
   expect(none(ledger({ ended: true }))).toBeUndefined()
-  expect(none(ledger({ updatedAt: NOW - 16 * MIN }))).toBeUndefined()
+  expect(none(ledger({ updatedAt: NOW - 3 * MIN - 1 }))).toBeUndefined()
   expect(none(ledger({ files: { '/repo/a.ts': { path: '/repo/a.ts', at: NOW - 31 * MIN } } }))).toBeUndefined()
   expect(none(ledger(), '/repo/b.ts')).toBeUndefined()
 })

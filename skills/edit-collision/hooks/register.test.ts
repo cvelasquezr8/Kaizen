@@ -326,7 +326,7 @@ test('an edit made a moment ago reads just now', async ($, on) => {
 
 const QUIET: [string, Partial<Ledger>][] = [
   ['another session that ended', { ended: true }],
-  ['another session whose heartbeat is older than 15 minutes', { updatedAt: NOW - 15 * MIN - 1 }],
+  ['another session whose heartbeat is older than 3 minutes', { updatedAt: NOW - 3 * MIN - 1 }],
   ['an edit older than the window', { files: { [FILE]: { path: FILE, at: NOW - 31 * MIN } } }],
   ['an edit to another file', { files: { '/repo/b.ts': { path: '/repo/b.ts', at: NOW } } }],
 ]
@@ -342,9 +342,27 @@ for (const [name, over] of QUIET) {
   })
 }
 
-test('a ledger file untouched for over 15 minutes is not even read', async ($, on) => {
+test('a session that was killed without ending asks nothing 3 minutes after its last heartbeat', async ($, on) => {
   const { calls, put } = world(on, { answer: 'Cancel' })
-  put(other({ updatedAt: NOW - 16 * MIN }))
+  put(other({ ended: false, updatedAt: NOW - 3 * MIN - 1, files: { [FILE]: { path: FILE, at: NOW - 5 * MIN } } }))
+  await $.session.start(START)
+
+  expect((await edit($)).deny).toBeUndefined()
+  expect(calls.asked).toEqual([])
+})
+
+test('a session whose last heartbeat is exactly 3 minutes old still asks', async ($, on) => {
+  const { calls, put } = world(on, { answer: 'Cancel' })
+  put(other({ ended: false, updatedAt: NOW - 3 * MIN, files: { [FILE]: { path: FILE, at: NOW - 5 * MIN } } }))
+  await $.session.start(START)
+
+  expect((await edit($)).deny).toMatch(/the person cancelled this edit/)
+  expect(calls.asked).toHaveLength(1)
+})
+
+test('a ledger file untouched for over 3 minutes is not even read', async ($, on) => {
+  const { calls, put } = world(on, { answer: 'Cancel' })
+  put(other({ updatedAt: NOW - 3 * MIN - 1 }))
   await $.session.start(START)
 
   await edit($)
@@ -506,6 +524,24 @@ test('the heartbeat rewrites updatedAt every minute and keeps the files', async 
   await clock.advance(MIN)
   expect(mine()?.updatedAt).toBe(NOW + 2 * MIN)
   expect(mine()?.files[FILE]?.at).toBe(NOW)
+})
+
+test('two failed heartbeats in a row still leave the ledger inside the liveness time', async ($, on) => {
+  const { clock, mine, state } = world(on)
+  await $.session.start(START)
+  await edit($)
+  state.isRenameBroken = true
+  await clock.advance(2 * MIN)
+  state.isRenameBroken = false
+  await clock.advance(MIN)
+  expect(mine()?.updatedAt).toBe(NOW + 3 * MIN)
+})
+
+test('a resumed session refreshes its stale ledger at session start', async ($, on) => {
+  const { put, mine } = world(on)
+  put({ id: 's1', title: 'Kept', cwd: '/repo', updatedAt: NOW - 10 * MIN, ended: false, files: { [FILE]: { path: FILE, at: NOW - 12 * MIN } } })
+  await $.session.start(START)
+  expect(mine()?.updatedAt).toBe(NOW)
 })
 
 test('the heartbeat drops own entries older than twice the window', async ($, on) => {
