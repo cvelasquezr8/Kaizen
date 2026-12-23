@@ -1,6 +1,7 @@
 # Execution
-Read when: Briefing a worker, roles and models, TDD, code details (lint, CRLF exceptions, comments), relaying a blocking choice
+Read when: Roles and models, TDD, code details (lint, CRLF exceptions, comments), relaying a blocking choice
 Core rule: see CORE.md, Who decides and Code. This file adds only what CORE.md does not say.
+Worker brief: `method/worker-brief.md`.
 
 ## Roles and models
 | Role | Model | Does | Never |
@@ -8,27 +9,13 @@ Core rule: see CORE.md, Who decides and Code. This file adds only what CORE.md d
 | Owner | person | product and business decisions | - |
 | Orchestrator | latest Opus | plans each task with validators, briefs workers, answers every worker question, checks diffs, owns git, decides on findings | writes code or tests |
 | Worker | Sonnet, high effort (`worker`) | code, tests, fixes, focused checks for one bounded task | decide, commit, stage, push, delegate |
-| Test-writer | Sonnet, high effort, a different worker | hidden judge tests from the specs, before the worker starts (`method/judges.md`) | touch product code |
+| Test-writer | Sonnet, high effort, a different worker | hidden judge tests from the specs, before the worker starts (`method/hidden-judge.md`) | touch product code |
 | Auditors | any model that did not author the work | `method/judges.md` | audit own work |
 
 - A worker with a design doubt, a spec conflict or a plan defect stops and sends the exact question, with options, to the orchestrator. Kill only processes you started, by PID; never by name or as a tree.
 - After an auditor asks for corrections, the worker reports the full finding (check, evidence, `file:line`, suggested fix) and waits for the exact instruction.
 - `maxTurns` in the agent file caps one run (`worker` 300, `validator` 150). A capped run stops marked partial. A capped worker is relayed with its handoff block (`executing-plans`, Turn-capped worker): never restart it from zero or finish it on the main thread. A capped validator is rerun.
 - Hub and task chats: one orchestrator chat (the hub) per item. Each task runs in its own session titled `<item id> · <task id> · <short task name>` (`task-rollover` skill), in task order. A task blocked on an owner decision moves to the question state; the hub goes on with independent tasks. No task is done until the hub confirms it. One topic per session: the hub keeps its item; another topic or a long task gets its own session.
-
-## Worker brief
-Reference, never paraphrase. An Item brief holds:
-- Feature document path, task id and linked specs (`Spec: <feature doc>, T2, S3-S4`). The worker reads down to the Log heading, not past it.
-- Agent descriptions start with `[Tn/rk]` (`[T3/r2]`; `[T3]` = round 1). Tokens and cost roll up per task and round (`tools/metrics/README.md`).
-- Allowed edit surfaces: `Surface root: <absolute repo root>`, then one `Surface: <path>` per file or folder (`/` ends a folder), the scratch folder too, each at line start (`hooks/surface-guard/README.md`); nothing wider, more needs a new brief. Never the hidden judge path.
-- Existing helpers to reuse for shared state (a record, list entry, file or setting other commands also touch) and the invariants they keep (ordering, uniqueness, validation, normalization). Never re-implement that step inline.
-- Acceptance criteria, quoted from the specs.
-- Validation commands, exact, run in the foreground, each with its `Expected:` result.
-- Known environmental failures: each exact command line that fails in the baseline run before the worker starts, with its failing tests; only those may be `KNOWN_FAIL`.
-- Skill paths to load, only those that match the task. Planning advice: about 400 changed lines per task, never a hard cap.
-- "One test suite at a time, never in the background or in parallel."
-- Return format: the `agents/worker.md` report block, as written there (`worker-report` fence, statuses DONE, DONE_WITH_CONCERNS, PARTIAL, BLOCKED, NEEDS_CONTEXT; a human choice is NEEDS_CONTEXT with a closed list of options). Unmet specs go in `summary`. The orchestrator, never the worker, removes scratch.
-Change-lane variant: no feature document, no spec ids. The brief holds the owner's request verbatim, the short plan, `Surface:` lines, acceptance criteria, and the validator command with its `Expected:` line, plus the return format.
 
 ## Test-first
 Skill: `tdd` (published in skills/tdd). This section is the rule it implements.
@@ -53,7 +40,7 @@ CORE.md, Code, is the base. Also:
 
 ## Metrics rows
 Command: `node tools/metrics/metrics.mjs record <item-dir> <kind> key=value ...` (fields: `tools/metrics/README.md`).
-- Record a `session` row with each session id of the item (the transcript file name without `.jsonl`, `method/runtime.md`) when the item starts and when a new session joins; record a `tag` row for an agent that ran without a tag.
+- Record a `session` row with each session id of the item (the transcript file name without `.jsonl`, `method/watchdog.md`) when the item starts and when a new session joins; record a `tag` row for an agent that ran without a tag.
 - Record an `audit` row per auditor (`auditor=validator|codex|verifier|recheck`, agents in `tools/metrics/README.md`; a Codex fallback run as a validator agent is `validator`; the merged row is `verifier`) once, after the verifier's verdict, with `found_confirmed` (append-only); record a `codex` row after each Codex audit with its saved log (`> <log> 2>&1`).
 - Record a `correction` row when a correction batch starts, and a `tdd` row after the worker reports RED and GREEN.
 - At approval record a `task` row per task: `metrics estimate <plan> --record <item> --task <id> --type <type> --row <Tn> --base <baseline sha> --risk <flag>`. Types: guard/hook, tool, doc/method, migration, product feature, bugfix, other.

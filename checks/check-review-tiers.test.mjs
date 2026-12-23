@@ -135,8 +135,8 @@ test('negative: unconditional two-auditor sentence fails', () => {
   }
 });
 // Appends text to one file and expects exactly that rule to fail there.
-const appendFails = (file, rule, add) => {
-  const r = run(root((d) => edit(d, file, (t) => `${t}\n${add}\n`)));
+const appendFails = (file, rule, add, prepare = () => {}) => {
+  const r = run(root((d) => { prepare(d); edit(d, file, (t) => `${t}\n${add}\n`); }));
   assert.equal(r.code, 1, r.out);
   assert.deepEqual(r.fails, [`FAIL ${file} | ${rule}`]);
 };
@@ -179,6 +179,19 @@ test('negative: a low tier that skips the validator or has no auditor fails', ()
   assert.ok(!lowSkips('Low: the validator alone.'));
   appendFails('templates/tasks.md', 'low-skips', 'Low tasks skip the validator.');
   appendFails('CORE.md', 'low-skips', 'At the low tier no auditor runs.');
+});
+// These files hold text moved out of other method files. They state no tier, so only the two "absent" rules read them.
+// Each is copied here so the case does not depend on the rule table already naming it.
+test('negative: a split file that demands two auditors or lets low skip fails', () => {
+  for (const name of ['risk', 'worker-brief', 'lessons', 'hidden-judge', 'watchdog']) {
+    const file = `method/${name}.md`;
+    for (const [rule, add] of [['unconditional', 'Two auditors report on every task.'], ['low-skips', 'Low tasks skip the validator.']]) {
+      appendFails(file, rule, add, (d) => {
+        fs.mkdirSync(`${d}/method`, { recursive: true });
+        fs.copyFileSync(`${REPO}/${file}`, `${d}/${file}`);
+      });
+    }
+  }
 });
 test('negative: low without validator fails', () => {
   const r = run(root((d) => edit(d, J, (t) => t.replace(/validator alone/, 'no audit'))));

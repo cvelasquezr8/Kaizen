@@ -25,7 +25,7 @@ Codex writes the same object to the report file (`-o`). Anything outside the obj
 
 ## Fix Worker Brief
 
-The orchestrator sends this to `worker`, filled in. Same shape as the worker brief in `method/execution.md`.
+The orchestrator sends this to `worker`, filled in. Same shape as the worker brief in `method/worker-brief.md`.
 
 ```markdown
 You are the bounded Judgment Day fix worker.

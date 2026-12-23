@@ -62,7 +62,7 @@ Check the finished plan against the specs. This is a checklist you run, not a su
 3. Type consistency: names and signatures in later tasks match earlier ones.
 4. Uncovered inputs: list the few inputs or failure modes the specs imply but no task tests, most likely to bite first, and add a test for each to the task that owns the code.
 5. Proportion: a plan several times longer than its specs is a transcript of the program. Replace bodies with signatures, test names and assertions.
-6. Risk flags: every task has one; any trigger or uncertainty signal (`method/discovery.md`, Risk flag) makes it high, and each high task has its `## Risks` entry. Each confirmed risk of a high task has an executable validator, or, if not reproducible, a residual-risk entry with evidence; an unanswered environment question is a blocking gap.
+6. Risk flags: every task has one; any trigger or uncertainty signal (`method/risk.md`, Risk flag) makes it high, and each high task has its `## Risks` entry. Each confirmed risk of a high task has an executable validator, or, if not reproducible, a residual-risk entry with evidence; an unanswered environment question is a blocking gap.
 
 Fix what you find inline and move on.
 

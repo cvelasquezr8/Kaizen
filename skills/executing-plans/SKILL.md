@@ -7,7 +7,7 @@ source: https://github.com/obra/superpowers
 
 # Executing Plans
 
-Method: `method/execution.md` (roles, brief, test-first), `method/judges.md` (closing a task), `method/safety.md` (git), `method/planning.md` (document and delivery).
+Method: `method/execution.md` (roles, tdd), `method/worker-brief.md`, `method/judges.md` (closing a task), `method/safety.md` (git), `method/planning.md` (document and delivery).
 Execute the feature document one task at a time. The orchestrator plans, briefs, checks and commits. A worker writes all code and tests. Risk tier auditors close every task.
 
 The document is the plan and the ledger. Its `## Specs` are the authority, `## Tasks` is the progress record, `## Final review` holds the last checks, `## Log` holds decisions and evidence. There is no separate plan file.
@@ -63,9 +63,9 @@ Workers never decide. A question, a spec conflict or a plan defect goes back to 
    In the brief, each `Surface root:` and `Surface:` line starts its line (an optional `- ` or `* ` bullet, never inside a fence), one path per line: spaces need no quotes, a note may follow only a backticked path. The surface-guard hook reads them (`hooks/surface-guard/README.md`). More surface for a running worker needs a new brief.
 
    Test-first is `tdd`: RED observed, then GREEN, then one test per touched existing behavior. Never name a hidden judge path in the brief.
-   Every agent description starts with `[Tn/rk]`. Launch independent units together in one turn. Give each background worker a watchdog; never poll (`method/runtime.md`).
-3. **Hidden judge**, only if the plan names one (`method/judges.md`): brief the test-writer from the specs before the worker starts; store the tests with `judge.mjs put`, run them with `node tools/judge/judge.mjs test <item> <task>` (add `--into <temp copy of the result>` when they import files next to them), and log the score with `judge.mjs score`.
-4. **Handle the report** with the table below. Read the diff, check it against the allowed surfaces and `git diff --stat` (revert formatting noise), re-run one reported command. Check each `KNOWN_FAIL` line against the baseline list (`parseReport(text, { knownFailures })` in `checks/worker-report.test.mjs`, with `knownFailures` = the listed commands); one not in the list, or a listed one whose failing tests differ from the baseline's, counts as a failing check. A trigger or signal in the diff raises the task to `risk high: <signal>`, with a Log line and its `## Risks` entry (`method/discovery.md`, Risk flag).
+   Every agent description starts with `[Tn/rk]`. Launch independent units together in one turn. Give each background worker a watchdog; never poll (`method/watchdog.md`).
+3. **Hidden judge**, only if the plan names one (`method/hidden-judge.md`): brief the test-writer from the specs before the worker starts; store the tests with `judge.mjs put`, run them with `node tools/judge/judge.mjs test <item> <task>` (add `--into <temp copy of the result>` when they import files next to them), and log the score with `judge.mjs score`.
+4. **Handle the report** with the table below. Read the diff, check it against the allowed surfaces and `git diff --stat` (revert formatting noise), re-run one reported command. Check each `KNOWN_FAIL` line against the baseline list (`parseReport(text, { knownFailures })` in `checks/worker-report.test.mjs`, with `knownFailures` = the listed commands); one not in the list, or a listed one whose failing tests differ from the baseline's, counts as a failing check. A trigger or signal in the diff raises the task to `risk high: <signal>`, with a Log line and its `## Risks` entry (`method/risk.md`, Risk flag).
 5. **Commit** the task: a local work-unit commit on the feature branch (`method/safety.md`, Branches and commits); Conventional Commit, no AI attribution, no internal ids. Never push; push and PR only on the owner's order.
 6. **Audit** the commit (see "Closing a task"); fixes are new commits.
 7. **Record.** Update the task row (state, validator result, commit in Detail) and add a `## Log` entry with the evidence. Update the document first, then the views (`table-tasks`), refresh the memory mirror, and show the table to the owner.

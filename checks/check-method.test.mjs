@@ -82,9 +82,9 @@ test('a pointer that names a folder inside changelog/ fails', () => {
   failsOnly(r, `FAIL CHANGELOG.md | ${NAME} | not an archive file: changelog/sub`);
 });
 
-test('an improve-loop without the unmeasured-cost phrase fails the decision phrases check', () => {
-  const r = run(root((d) => { const f = `${d}/method/improve-loop.md`; fs.writeFileSync(f, fs.readFileSync(f, 'utf8').replace('UNKNOWN, never zero', 'unknown')); }));
-  failsOnly(r, 'FAIL method/improve-loop.md | decision phrases present | UNKNOWN, never zero');
+test('a lessons file without the unmeasured-cost phrase fails the decision phrases check', () => {
+  const r = run(root((d) => { const f = `${d}/method/lessons.md`; fs.writeFileSync(f, fs.readFileSync(f, 'utf8').replace('UNKNOWN, never zero', 'unknown')); }));
+  failsOnly(r, 'FAIL method/lessons.md | decision phrases present | UNKNOWN, never zero');
 });
 
 test('a plain report template without its glossary heading fails the required headings check', () => {
@@ -188,6 +188,49 @@ test('size: each of the two planning files stays at or under 7,000 bytes', () =>
     assert.equal(at.code, 0, at.out);
     failsOnly(sized(7001), `FAIL ${file} | size <= 7000 | 7001 bytes`);
   }
+});
+
+// The method files that hold the sections moved out of five fuller files: their headings and decision phrases.
+const SPLIT_OUT = {
+  risk: { heads: ['Risk flag', 'Challenge step'], phrases: ['The flag only goes up', 'Normal removes nothing from Done means', 'Environment questions:', 'Never raise a timeout without first finding the correct behavior', 'A counterexample is a contradiction'] },
+  'worker-brief': { heads: ['Worker brief'], phrases: ['Change-lane variant'] },
+  lessons: { heads: ['Library', 'Ladder', 'Retire'], phrases: ['method lessons only', 'Principle now, mechanism later', "Retiring needs evidence and the owner's OK", 'never retired for finding nothing', 'it never retires on its own', 'A lesson with no cited transcript moment is speculation', 'helped, hurt, no-effect or confounded', 'Default confounded', 'At most one lesson per loop round', 'cue, lesson (Change), evidence (Probe result), confidence', 'never into CORE.md', 'a frozen case where the rule must not fire', 'accept, narrow, refine, keep_old or postpone', 'UNKNOWN, never zero'] },
+  'hidden-judge': { heads: ['Hidden judge', 'Hidden score'], phrases: ['node tools/judge/judge.mjs test <item> <task>', '~/.kaizen/scores/<project>.md', 'not by file permissions', 'passed hidden assertions / total hidden assertions x 100', 'test-writer'] },
+  watchdog: { heads: ['Watchdog'], phrases: ['`C--work-app`'] },
+};
+
+test('split files: each one is checked for its headings', () => {
+  for (const [name, { heads }] of Object.entries(SPLIT_OUT)) {
+    for (const h of heads) {
+      const r = run(root((d) => edit(d, `method/${name}.md`, (x) => x.replace(`## ${h}\r\n`, ''))));
+      failsOnly(r, `FAIL method/${name}.md | required headings present | ${h}`);
+    }
+  }
+});
+
+test('pins: a split file without one of its moved rules fails', () => {
+  for (const [name, { phrases }] of Object.entries(SPLIT_OUT)) {
+    for (const phrase of phrases) {
+      const r = run(root((d) => edit(d, `method/${name}.md`, (x) => x.replaceAll(phrase, 'x'))));
+      failsOnly(r, `FAIL method/${name}.md | decision phrases present | ${phrase}`);
+    }
+  }
+});
+
+test('size: each split file stays at or under 8,192 bytes', () => {
+  for (const name of Object.keys(SPLIT_OUT)) {
+    const file = `method/${name}.md`;
+    const sized = (bytes) => run(root((d) => edit(d, file, (x) => `${x}${'x'.repeat(bytes - Buffer.byteLength(x) - 2)}\r\n`)));
+    const at = sized(8192);
+    assert.equal(at.code, 0, at.out);
+    failsOnly(sized(8193), `FAIL ${file} | size <= 8192 | 8193 bytes`);
+  }
+});
+
+test('the session row of the metrics rules cites the file that says where a transcript lives', () => {
+  const row = fs.readFileSync(`${REPO}/method/execution.md`, 'utf8').split(/\r?\n/).find((l) => l.startsWith('- Record a `session` row'));
+  const cited = row.match(/the transcript file name without `\.jsonl`, `(method\/[a-z-]+\.md)`/)[1];
+  assert.ok(fs.readFileSync(`${REPO}/${cited}`, 'utf8').includes('<session-id>.jsonl'), `${cited} does not say where a transcript lives`);
 });
 
 test('pins: plan template without the verdicts total fails', () => {

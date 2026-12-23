@@ -29,7 +29,7 @@ Workers read down to `## Log` and report which S# they covered. Auditors read th
 - Every task and subtask has one runnable command and one `Expected:` line, written before work starts.
 - The command can fail. No `echo ok`, no check of its own output only.
 - Done = `node tools/run-validator/run-validator.mjs <plan> <row>` exits 0: output matched `Expected:`, logged (3 = not run). Risk tier audits: CORE.md.
-- Hidden judge tests: `method/judges.md`. In a task table their validator is `node tools/judge/judge.mjs test <item> <task>`, never a store path.
+- Hidden judge tests: `method/hidden-judge.md`. In a task table their validator is `node tools/judge/judge.mjs test <item> <task>`, never a store path.
 - Plan judge (rubric, scoring, approval bar, when it is skipped): `method/plan-judge.md`.
 
 ## Audit table

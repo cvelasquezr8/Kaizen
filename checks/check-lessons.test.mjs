@@ -308,9 +308,11 @@ test('route project: the Where file must contain the lesson text', () => {
 // The repo docs that describe the check (S1, S2).
 const read = (f) => fs.readFileSync(`${REPO}/${f}`, 'utf8');
 
-test('docs: improve-loop.md and lessons/README.md describe the check', () => {
+test('docs: method/lessons.md and lessons/README.md describe the check', () => {
+  const library = read('method/lessons.md');
   const loop = read('method/improve-loop.md');
-  for (const text of ['node checks/check-lessons.mjs', '.kaizen/overrides.md', 'Every `Lesson:` line']) assert.ok(loop.includes(text), `improve-loop.md lacks ${text}`);
+  for (const text of ['node checks/check-lessons.mjs', '.kaizen/overrides.md', 'Every `Lesson:` line']) assert.ok(library.includes(text), `lessons.md lacks ${text}`);
+  assert.ok(Buffer.byteLength(library) <= 8192, 'lessons.md is over 8192 bytes');
   assert.ok(Buffer.byteLength(loop) <= 8192, 'improve-loop.md is over 8192 bytes');
   const readme = read('lessons/README.md');
   for (const text of ['| Date | Lesson | Route | Where | Reason |', 'unprobed', 'guard-report.mjs', 'METRICS-REPORT.md']) assert.ok(readme.includes(text), `lessons/README.md lacks ${text}`);

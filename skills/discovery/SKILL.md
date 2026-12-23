@@ -59,7 +59,7 @@ Verify every `OWNER-SAID` claim, in this order: item folder docs (and the brain 
 - Evidence agrees: retag `VERIFIED` and cite it.
 - No evidence found: it stays `OWNER-SAID`. If a task depends on it, open a blocking gap.
 - Evidence contradicts: stop. Show the owner's words, the evidence and where it is. Ask which one holds. Plan on neither side meanwhile. Never correct the owner silently.
-- Challenge (`method/discovery.md`, Challenge step): when an uncertainty signal appears, test each `VERIFIED` rule the affected tasks rest on for its limits, its environment and date, and a counterexample in read-only data. One not verified again where the task runs becomes `ASSUMED`; a counterexample makes the rule a blocking gap until the owner decides.
+- Challenge (`method/risk.md`, Challenge step): when an uncertainty signal appears, test each `VERIFIED` rule the affected tasks rest on for its limits, its environment and date, and a counterexample in read-only data. One not verified again where the task runs becomes `ASSUMED`; a counterexample makes the rule a blocking gap until the owner decides.
 - Check: no unverified `OWNER-SAID` claim sits on the critical path.
 
 ### 5. Gap register
@@ -93,7 +93,7 @@ All must hold:
 - [ ] The goal file (the filled copy of `templates/goal.md`) is complete.
 - [ ] Every claim carries a tag and no unverified `OWNER-SAID` is on the critical path.
 
-Then hand off to `writing-plans`: the settled decisions become numbered specs quoting the owner's words, the rounds go to the Log, the brief and the gap register are linked from the plan. The signals found here (a base rule not VERIFIED, a contradiction, a first item in a module) set the risk flag of the tasks that rest on them (`method/discovery.md`, Risk flag).
+Then hand off to `writing-plans`: the settled decisions become numbered specs quoting the owner's words, the rounds go to the Log, the brief and the gap register are linked from the plan. The signals found here (a base rule not VERIFIED, a contradiction, a first item in a module) set the risk flag of the tasks that rest on them (`method/risk.md`, Risk flag).
 
 ## Pitfalls
 

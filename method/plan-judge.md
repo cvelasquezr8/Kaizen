@@ -11,7 +11,7 @@ Hard gates, checked before scoring; any failure blocks approval:
 - (c) No claim about existing behavior on the critical path is still OWNER-SAID or ASSUMED.
 - (d) No open blocking gap.
 - (e) The paired audit table exists, with validators.
-- (f) Every task has a risk flag; one with a trigger or signal (`method/discovery.md`, Risk flag) is high and has its `## Risks` entry.
+- (f) Every task has a risk flag; one with a trigger or signal (`method/risk.md`, Risk flag) is high and has its `## Risks` entry.
 - (g) Each confirmed risk of a high task has an executable validator, or, if not reproducible, a residual-risk entry with evidence.
 - (h) Every task and review row has `est <n> min`.
 
@@ -30,7 +30,7 @@ Score each row full, half or zero (INVEST, Definition of Ready, pre-mortem).
 | Rollback | 10 | each high task has an undo / some / none |
 | Total | 100 | |
 
-The orchestrator logs the result. A plan score is not the hidden task score (`method/judges.md`).
+The orchestrator logs the result. A plan score is not the hidden task score (`method/hidden-judge.md`).
 
 ## When the plan judge is skipped
 No plan judge when every task of the plan corrects a finding that a finding verifier already CONFIRMED, or when the plan's risk tier is low. `plan-lint --gate` stays mandatory for every plan. A skipped judge is written in the plan's Log as "plan judge skipped: <which of the two reasons>". Nothing else skips it.

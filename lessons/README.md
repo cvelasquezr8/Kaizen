@@ -1,5 +1,5 @@
 # Lessons library
-Method lessons of Kaizen, one file per lesson. Entry fields and rules: `method/improve-loop.md`, Library.
+Method lessons of Kaizen, one file per lesson. Entry fields and rules: `method/lessons.md`, Library.
 
 ## Routing
 Owner rule: a Kaizen lesson goes into Kaizen; a project lesson (a page down because of the project's cache server, say) is a rule or lesson of that project, not of Kaizen.

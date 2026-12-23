@@ -32,6 +32,10 @@ export const TIER_FILES = [
   'skills/systematic-debugging/SKILL.md',
 ];
 
+// Method files holding sections moved out of fuller ones. They need no tier statement, but no text moved there may
+// demand two auditors for every task or let a low task skip the validator.
+const MOVED_FILES = ['method/risk.md', 'method/worker-brief.md', 'method/lessons.md', 'method/hidden-judge.md', 'method/watchdog.md'];
+
 // A sentence that demands two auditors (or both reports) for every task. Naming a tier does not exempt it: it must be scoped to
 // medium or high only, and never say every/each/all/any task, whatever, regardless, all three tiers, a normal flag or no high hit.
 export const UNCONDITIONAL = /\b(?:two|both) (?:independent )?(?:auditors?|audits?|audit reports?|reports)\b|\bboth reports\b|No task is exempt from them|Second auditor at the end of every task|Two auditors reported/i;
@@ -101,8 +105,8 @@ export const RULES = [
     { file, rule: 'tier-medium', test: (s) => /\bmedium\b[^.]*\b(?:Codex|second model)\b/i.test(s) },
   ]),
   { file: 'skills/executing-plans/SKILL.md', rule: 'codex-tier-limit', test: (s) => /at medium and high, Codex\b/.test(s) },
-  ...TIER_FILES.map((file) => ({ file, rule: 'unconditional', absent: true, test: isUnconditional })),
-  ...TIER_FILES.map((file) => ({ file, rule: 'low-skips', absent: true, test: lowSkips })),
+  ...[...TIER_FILES, ...MOVED_FILES].map((file) => ({ file, rule: 'unconditional', absent: true, test: isUnconditional })),
+  ...[...TIER_FILES, ...MOVED_FILES].map((file) => ({ file, rule: 'low-skips', absent: true, test: lowSkips })),
   ...POLICY.map(([rule, re]) => ({ file: 'method/judges.md', rule, re })),
   ...['method/plan-judge.md', 'skills/writing-plans/SKILL.md'].flatMap((file) => [
     ...PLAN.map(([rule, re]) => ({ file, rule, re })),

@@ -99,14 +99,14 @@ Pick one lane per request. Name it in one line before acting (`Kaizen: Answer`, 
 | When | Read |
 | --- | --- |
 | Unsure which lane fits | `method/lanes.md` |
-| Starting an Item, research, claim tags, risk flag, gaps, teach-back | `method/discovery.md` |
+| Starting an Item, research, claim tags, gaps, teach-back | `method/discovery.md` |
 | Writing a task table, validators, receiving owner evidence, closing an item, notes-repo hygiene | `method/planning.md` |
-| Briefing a worker, roles and models, TDD, code details (lint, CRLF exceptions, comments), relaying a blocking choice | `method/execution.md` |
-| Closing a task, auditors, hidden judge, scoring | `method/judges.md` |
+| Roles and models, TDD, code details (lint, CRLF exceptions, comments), relaying a blocking choice | `method/execution.md` |
+| Closing a task, auditors, finding verifier, corrections | `method/judges.md` |
 | An owner correction, a CONFIRMED finding, improving the method | `method/improve-loop.md` |
 | Memory, item folder or brain, graph queries, inbox and gaps | `method/brain.md` |
 | Git, branches, commits, merge rules, secrets, destructive actions | `method/safety.md` |
-| Free-RAM checks, watchdog, quota, handoff, Windows and macOS | `method/runtime.md` |
+| Free-RAM checks, quota, handoff, Windows and macOS | `method/runtime.md` |
 | Writing technical or business docs | `method/docs.md` |
 | A task matches a skill, plugin, agent, MCP server, hook or tool: use it on your own, never wait for the owner to name it; how to get it | `catalog/*.md` |
 | Templates for goal, brief, gaps, task table, audit | `templates/` |
@@ -114,3 +114,8 @@ Pick one lane per request. Name it in one line before acting (`Kaizen: Answer`, 
 | Why the method changed | `CHANGELOG.md` |
 | Rules that apply only to this project | `.kaizen/overrides.md` in the project root, when it exists (it survives core refresh and reinstall) |
 | The plan judge: rubric, scoring, approval bar, when it is skipped | `method/plan-judge.md` |
+| Setting a risk flag, the challenge step | `method/risk.md` |
+| Writing a worker brief | `method/worker-brief.md` |
+| Recording, placing or retiring a lesson | `method/lessons.md` |
+| Writing, running or scoring a hidden judge | `method/hidden-judge.md` |
+| Watching a background worker | `method/watchdog.md` |
