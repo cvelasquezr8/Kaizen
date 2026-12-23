@@ -105,7 +105,7 @@ for (const b of noNegation) console.log(`  no negative word: ${b.slice(0, 70)}`)
 const canonical = [
   ["Unsure which lane fits", "`method/lanes.md`"],
   ["Starting an Item, research, claim tags, risk flag, gaps, teach-back", "`method/discovery.md`"],
-  ["Writing a task table, validators, the plan judge rubric, receiving owner evidence, closing an item, notes-repo hygiene", "`method/planning.md`"],
+  ["Writing a task table, validators, receiving owner evidence, closing an item, notes-repo hygiene", "`method/planning.md`"],
   ["Briefing a worker, roles and models, TDD, code details (lint, CRLF exceptions, comments), relaying a blocking choice", "`method/execution.md`"],
   ["Closing a task, auditors, hidden judge, scoring", "`method/judges.md`"],
   ["An owner correction, a CONFIRMED finding, improving the method", "`method/improve-loop.md`"],
@@ -118,11 +118,12 @@ const canonical = [
   ["Future plans", "`ROADMAP.md`"],
   ["Why the method changed", "`CHANGELOG.md`"],
   ["Rules that apply only to this project", "`.kaizen/overrides.md` in the project root, when it exists (it survives core refresh and reinstall)"],
+  ["The plan judge: rubric, scoring, approval bar, when it is skipped", "`method/plan-judge.md`"],
 ];
 const tbl = section("When X, read Y").filter((l) => l.startsWith("|"));
 const rows = tbl.slice(2).map((l) => l.split("|").map((c) => c.trim()).slice(1, -1));
 const badRows = canonical.map((c, i) => (rows[i] && rows[i][0] === c[0] && rows[i][1] === c[1] ? null : i + 1)).filter(Boolean);
-line(tbl.length > 1 && tbl[0].replace(/\s/g, "") === "|When|Read|" && rows.length === 15 && badRows.length === 0,
+line(tbl.length > 1 && tbl[0].replace(/\s/g, "") === "|When|Read|" && rows.length === 16 && badRows.length === 0,
   `4 pointer table: ${rows.length} rows, mismatching rows [${badRows.join(",")}] against the canonical list`);
 let pending = 0;
 const exists = (i) => {
@@ -137,7 +138,7 @@ canonical.forEach((c, i) => {
   if (!e) pending++;
   console.log(`  ${e ? "exists " : "pending"} ${c[1].replace(/`/g, "")}`);
 });
-console.log(`  pending count: ${pending} of 15 (${strict ? "strict: must be 0" : "allowed now"})`);
+console.log(`  pending count: ${pending} of 16 (${strict ? "strict: must be 0" : "allowed now"})`);
 if (strict) line(pending === 0, `4b strict pointer targets: ${pending} pending`);
 
 // 5. CRLF only

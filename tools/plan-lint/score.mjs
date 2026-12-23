@@ -2,7 +2,7 @@
 // and the stated total, and decides approval from the rows, never from the judge's own sum. Pure text in, result out.
 import { cells } from '../../hooks/lib/board-rows.mjs';
 
-// Same names and points as the Plan judge rubric table of method/planning.md (a test compares them).
+// Same names and points as the Plan judge rubric table of method/plan-judge.md (a test compares them).
 export const RUBRIC = [
   ['Goal clarity', 10],
   ['One outcome per task', 10],

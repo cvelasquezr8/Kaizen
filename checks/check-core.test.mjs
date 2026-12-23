@@ -54,10 +54,10 @@ function assertOnlyRule4Fails(r, expected) {
   assert.match(r.rule4, expected);
 }
 
-test('a copy of the real CORE.md passes rule 4 with 15 rows and no mismatching row', () => {
+test('a copy of the real CORE.md passes rule 4 with 16 rows and no mismatching row', () => {
   const r = check(rootWith());
   assert.equal(r.code, 0, r.out);
-  assert.match(r.rule4, /^PASS 4 pointer table: 15 rows, mismatching rows \[\] against/);
+  assert.match(r.rule4, /^PASS 4 pointer table: 16 rows, mismatching rows \[\] against/);
 });
 
 test('the scratch run uses its own script copy, with no private terms file next to it', () => {
@@ -70,55 +70,62 @@ test('the scratch run uses its own script copy, with no private terms file next 
 
 test('a copy with one row removed fails rule 4', () => {
   const r = check(rootWith((lines, first) => { lines.splice(first + 4, 1); }));
-  assertOnlyRule4Fails(r, /14 rows/);
+  assertOnlyRule4Fails(r, /15 rows/);
 });
 
 test('a copy with the last row removed fails rule 4', () => {
   const r = check(rootWith((lines, first, end) => { lines.splice(end - 1, 1); }));
-  assertOnlyRule4Fails(r, /14 rows/);
+  assertOnlyRule4Fails(r, /15 rows/);
 });
 
 test('a copy with one row added fails rule 4', () => {
   const r = check(rootWith((lines, first, end) => { lines.splice(end, 0, '| An extra situation | `method/extra.md` |'); }));
-  assertOnlyRule4Fails(r, /16 rows/);
+  assertOnlyRule4Fails(r, /17 rows/);
 });
 
 test('a copy with a row duplicated fails rule 4', () => {
   const r = check(rootWith((lines, first) => { lines.splice(first, 0, lines[first]); }));
-  assertOnlyRule4Fails(r, /16 rows/);
+  assertOnlyRule4Fails(r, /17 rows/);
 });
 
 test('a copy with the When text of one row changed fails rule 4 and names the row', () => {
   const r = check(rootWith((lines, first) => { lines[first + 2] = lines[first + 2].replace('Writing a task table', 'Drafting a task table'); }));
-  assertOnlyRule4Fails(r, /15 rows, mismatching rows \[3\]/);
+  assertOnlyRule4Fails(r, /16 rows, mismatching rows \[3\]/);
 });
 
 test('a copy with a When cell cut to a prefix fails rule 4 and names the row', () => {
   const r = check(rootWith((lines, first) => { lines[first + 4] = lines[first + 4].replace('| Closing a task, auditors, hidden judge, scoring |', '| Closing a task |'); }));
-  assertOnlyRule4Fails(r, /15 rows, mismatching rows \[5\]/);
+  assertOnlyRule4Fails(r, /16 rows, mismatching rows \[5\]/);
 });
 
 test('a copy with a case-only change in a When cell fails rule 4 and names the row', () => {
   const r = check(rootWith((lines, first) => { lines[first + 4] = lines[first + 4].replace('Closing a task', 'closing a task'); }));
-  assertOnlyRule4Fails(r, /15 rows, mismatching rows \[5\]/);
+  assertOnlyRule4Fails(r, /16 rows, mismatching rows \[5\]/);
 });
 
 test('a copy with the backticks removed around a Read target fails rule 4 and names the row', () => {
   const r = check(rootWith((lines, first) => { lines[first + 9] = lines[first + 9].replace('`method/docs.md`', 'method/docs.md'); }));
-  assertOnlyRule4Fails(r, /15 rows, mismatching rows \[10\]/);
+  assertOnlyRule4Fails(r, /16 rows, mismatching rows \[10\]/);
 });
 
 test('a copy with the Read target of one row changed fails rule 4 and names the row', () => {
   const r = check(rootWith((lines, first) => { lines[first + 7] = lines[first + 7].replace('`method/safety.md`', '`method/other.md`'); }));
-  assertOnlyRule4Fails(r, /15 rows, mismatching rows \[8\]/);
+  assertOnlyRule4Fails(r, /16 rows, mismatching rows \[8\]/);
 });
 
 test('a copy with two rows swapped fails rule 4 and names both rows', () => {
   const r = check(rootWith((lines, first) => { [lines[first + 1], lines[first + 9]] = [lines[first + 9], lines[first + 1]]; }));
-  assertOnlyRule4Fails(r, /15 rows, mismatching rows \[2,10\]/);
+  assertOnlyRule4Fails(r, /16 rows, mismatching rows \[2,10\]/);
 });
 
 test('a copy with a changed table header fails rule 4', () => {
   const r = check(rootWith((lines, first) => { lines[first - 2] = '| Situation | Read |'; }));
-  assertOnlyRule4Fails(r, /15 rows, mismatching rows \[\]/);
+  assertOnlyRule4Fails(r, /16 rows, mismatching rows \[\]/);
+});
+
+test('a copy without the plan judge row or with another target for it fails rule 4 and names row 16', () => {
+  const gone = check(rootWith((lines, first, end) => { lines.splice(end - 1, 1); }));
+  assertOnlyRule4Fails(gone, /15 rows, mismatching rows \[16\]/);
+  const moved = check(rootWith((lines, first) => { lines[first + 15] = lines[first + 15].replace('`method/plan-judge.md`', '`method/planning.md`'); }));
+  assertOnlyRule4Fails(moved, /16 rows, mismatching rows \[16\]/);
 });

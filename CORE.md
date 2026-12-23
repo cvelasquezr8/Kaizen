@@ -100,7 +100,7 @@ Pick one lane per request. Name it in one line before acting (`Kaizen: Answer`, 
 | --- | --- |
 | Unsure which lane fits | `method/lanes.md` |
 | Starting an Item, research, claim tags, risk flag, gaps, teach-back | `method/discovery.md` |
-| Writing a task table, validators, the plan judge rubric, receiving owner evidence, closing an item, notes-repo hygiene | `method/planning.md` |
+| Writing a task table, validators, receiving owner evidence, closing an item, notes-repo hygiene | `method/planning.md` |
 | Briefing a worker, roles and models, TDD, code details (lint, CRLF exceptions, comments), relaying a blocking choice | `method/execution.md` |
 | Closing a task, auditors, hidden judge, scoring | `method/judges.md` |
 | An owner correction, a CONFIRMED finding, improving the method | `method/improve-loop.md` |
@@ -113,3 +113,4 @@ Pick one lane per request. Name it in one line before acting (`Kaizen: Answer`, 
 | Future plans | `ROADMAP.md` |
 | Why the method changed | `CHANGELOG.md` |
 | Rules that apply only to this project | `.kaizen/overrides.md` in the project root, when it exists (it survives core refresh and reinstall) |
+| The plan judge: rubric, scoring, approval bar, when it is skipped | `method/plan-judge.md` |

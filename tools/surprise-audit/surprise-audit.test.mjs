@@ -108,6 +108,16 @@ test('picker: the catalog covers the ten method processes and every rule heading
   }
 });
 
+test('picker: the plan gate reads the plan judge file and accepts a logged skip for one of its two reasons', () => {
+  const gate = CATALOG.find((c) => c.id === 'plan-gate');
+  assert.deepEqual(gate.sources.slice(1), [
+    { file: 'method/plan-judge.md', heading: 'Plan judge rubric' },
+    { file: 'method/plan-judge.md', heading: 'When the plan judge is skipped' },
+  ]);
+  for (const part of [/90 or more/, /accepted exception/, /Log records `plan judge skipped: <reason>`/, /already CONFIRMED/, /risk tier is low/]) assert.match(gate.checks[1], part);
+  assert.match(readRule(kaizen, gate.sources[2]), /plan judge skipped: /);
+});
+
 test('picker: resolved items and items without a done row are skipped', () => {
   const root = makeRoot();
   for (let s = 1; s <= 30; s++) assert.equal(pickFn(root, s).item, '100 - Alpha');

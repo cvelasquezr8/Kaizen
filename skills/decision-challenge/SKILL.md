@@ -8,7 +8,7 @@ An irreversible choice gets one adversarial pass before anyone acts on it. The a
 ## When
 - Before an action that cannot be undone or costs a lot to undo: deleting or migrating stored data, a shared schema change, a public API or file contract others consume, publishing, sending or pushing anything outward, rewriting git history, switching a guard rule to enforce, adopting a dependency or vendor that is hard to remove.
 - The owner asks to challenge, stress-test or second-guess a decision.
-- Not for: a reversible change covered by tests (do it), approving a plan (plan judge, `method/planning.md`), reviewing finished work (`requesting-code-review`).
+- Not for: a reversible change covered by tests (do it), approving a plan (plan judge, `method/plan-judge.md`), reviewing finished work (`requesting-code-review`).
 
 ## Roles
 - The author (usually the orchestrator) frames the decision and changes it between cycles.

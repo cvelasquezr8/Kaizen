@@ -153,9 +153,41 @@ test('templates: extra sections are allowed', () => {
   assert.equal((r.out.match(/^FAIL /gm) || []).length, 0, r.out);
 });
 
-test('pins: planning.md without a plan judge rule fails', () => {
-  const r = run(root((d) => edit(d, 'method/planning.md', (x) => x.replaceAll('Only CONFIRMED findings fail a gate or cut a row', 'x'))));
-  failsOnly(r, 'FAIL method/planning.md | decision phrases present | Only CONFIRMED findings fail a gate or cut a row');
+test('pins: plan-judge.md without a plan judge rule fails', () => {
+  const r = run(root((d) => edit(d, 'method/plan-judge.md', (x) => x.replaceAll('Only CONFIRMED findings fail a gate or cut a row', 'x'))));
+  failsOnly(r, 'FAIL method/plan-judge.md | decision phrases present | Only CONFIRMED findings fail a gate or cut a row');
+});
+
+test('pins: plan-judge.md without any part of the skip rule fails', () => {
+  for (const phrase of [
+    'No plan judge when every task of the plan corrects a finding that a finding verifier already CONFIRMED',
+    "or when the plan's risk tier is low",
+    '`plan-lint --gate` stays mandatory for every plan',
+    'plan judge skipped: <which of the two reasons>',
+    'Nothing else skips it',
+  ]) {
+    const r = run(root((d) => edit(d, 'method/plan-judge.md', (x) => x.replaceAll(phrase, 'x'))));
+    failsOnly(r, `FAIL method/plan-judge.md | decision phrases present | ${phrase}`);
+  }
+});
+
+test('pins: planning.md without the pointer to plan-judge.md fails', () => {
+  const r = run(root((d) => edit(d, 'method/planning.md', (x) => x.replaceAll('`method/plan-judge.md`', 'x'))));
+  failsOnly(r, 'FAIL method/planning.md | decision phrases present | `method/plan-judge.md`');
+});
+
+test('pins: a rubric that does not sum to 100 fails in plan-judge.md', () => {
+  const r = run(root((d) => edit(d, 'method/plan-judge.md', (x) => x.replace('| Rollback | 10 |', '| Rollback | 9 |'))));
+  failsOnly(r, 'FAIL method/plan-judge.md | rubric rows sum to 100 | rows=9 sum=99 total=100');
+});
+
+test('size: each of the two planning files stays at or under 7,000 bytes', () => {
+  for (const file of ['method/planning.md', 'method/plan-judge.md']) {
+    const sized = (bytes) => run(root((d) => edit(d, file, (x) => `${x}${'x'.repeat(bytes - Buffer.byteLength(x) - 2)}\r\n`)));
+    const at = sized(7000);
+    assert.equal(at.code, 0, at.out);
+    failsOnly(sized(7001), `FAIL ${file} | size <= 7000 | 7001 bytes`);
+  }
 });
 
 test('pins: plan template without the verdicts total fails', () => {

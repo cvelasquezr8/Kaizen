@@ -23,9 +23,9 @@ exit: 0 ok or PASS, 4 FAIL report written, 3 Codex unavailable (FALLBACK validat
 
 // Processes derived from the method: each names where its rule is written and what the auditor checks.
 export const CATALOG = [
-  { id: 'plan-gate', name: 'Plan gate', sources: [{ file: 'CORE.md', heading: 'Planning gate (Item lane)' }, { file: 'method/planning.md', heading: 'Plan judge rubric' }],
+  { id: 'plan-gate', name: 'Plan gate', sources: [{ file: 'CORE.md', heading: 'Planning gate (Item lane)' }, { file: 'method/plan-judge.md', heading: 'Plan judge rubric' }, { file: 'method/plan-judge.md', heading: 'When the plan judge is skipped' }],
     checks: ['The plan of this task (feature document or plan file in the item) exists and every task in it has one runnable validator command and an Expected line.',
-      'A plan judge report is saved in the item and its total from `plan-lint --score` (with `--verdicts` when the report lists cutting findings) is 90 or more, or an accepted exception for this plan is recorded in the item.',
+      'A plan judge report is saved in the item and its total from `plan-lint --score` (with `--verdicts` when the report lists cutting findings) is 90 or more, or an accepted exception for this plan is recorded in the item, or the plan\'s Log records `plan judge skipped: <reason>` where the reason holds for this plan: every task corrects a finding that a finding verifier already CONFIRMED, or the plan\'s risk tier is low.',
       'Every task of the plan carries a risk flag (normal or high).'] },
   { id: 'done-means', name: 'Task close (Done means)', sources: [{ file: 'CORE.md', heading: 'Done means' }],
     checks: ['The task validator ran and its output is recorded (board Validator cell, log or a saved file).',

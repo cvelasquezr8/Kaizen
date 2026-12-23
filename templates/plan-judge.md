@@ -1,12 +1,12 @@
 # Plan judge brief
 Read when: Templates for goal, brief, gaps, task table, audit
-Fill in and give to the plan judge. Rubric and gates: `method/planning.md`, Plan judge rubric.
+Fill in and give to the plan judge. Rubric and gates: `method/plan-judge.md`, Plan judge rubric.
 
 ## Plan judge brief
 You are blind: you did not write this plan and you know nothing else about the work. Your only job is to refute the plan: find what would make it fail. Work at high effort and read-only. Edit no repository file; keep scratch files in a `mktemp -d` folder outside the repo and report its path.
 
 ## Input
-- The plan, the gap register, the business brief, the rubric in `method/planning.md` and the project policy.
+- The plan, the gap register, the business brief, the rubric in `method/plan-judge.md` and the project policy.
 - No Log of earlier rounds and no earlier findings: judge this version alone.
 
 ## Proof is sized to the deliverable

@@ -49,7 +49,7 @@ const passes = (rule) => {
   assert.ok(r.out.split(/\r?\n/).some((l) => l.startsWith(`PASS method/judges.md | ${rule}`)), r.out);
 };
 const J = 'method/judges.md';
-const PLAN_FILES = ['method/planning.md', 'skills/writing-plans/SKILL.md'];
+const PLAN_FILES = ['method/plan-judge.md', 'skills/writing-plans/SKILL.md'];
 // The plan rule holds in both texts and fails alone when its sentence is blanked in either.
 const planRule = (rule) => PLAN_FILES.forEach((file) => {
   const r = run(REPO);
@@ -82,10 +82,10 @@ test('policy: missing tier file with high flag is high', () => {
 test('policy: correction that raises the tier adds its auditors', () => { passes('correction-raises'); dropRule(J, 'correction-raises'); });
 
 test('policy: mixed plan is high', () => planRule('plan-mixed-high'));
-test('policy: low plan gets one round', () => planRule('plan-low-one-round'));
+test('policy: a plan that corrects only confirmed findings skips the judge', () => planRule('plan-skip-confirmed'));
 test('policy: medium and high keep two rescores', () => planRule('plan-two-rescores'));
 test('policy: low plan uses the extension rule', () => planRule('plan-low-extension'));
-test('policy: low plan below 90 goes to the owner', () => planRule('plan-low-owner'));
+test('policy: a low tier plan skips the judge', () => planRule('plan-skip-low'));
 test('negative: medium plan without judge fails', () => planRule('plan-judge-required'));
 test('negative: a medium plan allowed to skip the judge fails', () => {
   for (const s of ['A medium plan may skip the judge.', 'Low: two judge rounds, like medium.', 'Medium plans do not need the judge.', 'Medium plans: the judge may be skipped.', 'The judge is not required for a medium plan.', 'Medium and high plans go to the judge only when the owner asks.', 'Medium plans can bypass the judge.', 'Low plans get 3 rounds.', 'Low: one judge round, then up to 2 rescore rounds.', 'A low plan may be rescored twice.']) assert.ok(planSkips(s), s);
@@ -99,8 +99,22 @@ test('negative: writing-plans unconditional two audits fails', () => {
   const S = 'skills/writing-plans/SKILL.md';
   assert.ok(TIER_FILES.includes(S));
   appendFails(S, 'unconditional', 'Every task closes with its own two audits.');
-  const r = run(root((d) => edit(d, S, (t) => t.replace(/risk tier/gi, 'risk level'))));
+  // The plan skip reason keeps its own "risk tier": it has its own pin and must not stand in for the task review.
+  const r = run(root((d) => edit(d, S, (t) => t.replace(/(?<!plan's )risk tier/gi, 'risk level'))));
   assert.deepEqual(r.fails, [`FAIL ${S} | tier-rule`]);
+});
+test('negative: writing-plans without its task review sentence fails the tier rule', () => {
+  const S = 'skills/writing-plans/SKILL.md';
+  const r = run(root((d) => edit(d, S, (t) => t.split('\n').filter((l) => !l.startsWith('Every task closes with the review of its risk tier')).join('\n'))));
+  assert.deepEqual(r.fails, [`FAIL ${S} | tier-rule`]);
+});
+test('negative: a low skip reason on another criterion than the risk tier fails', () => {
+  for (const file of PLAN_FILES) {
+    for (const word of ['flag', 'score']) {
+      const r = run(root((d) => edit(d, file, (t) => t.replace("the plan's risk tier is low", `the plan's risk ${word} is low`))));
+      assert.deepEqual(r.fails, [`FAIL ${file} | plan-skip-low`], `${file} | ${word}`);
+    }
+  }
 });
 test('negative: every tier or low named with two auditors fails', () => {
   assert.ok(isUnconditional('In every tier, high included, both auditors report.'));

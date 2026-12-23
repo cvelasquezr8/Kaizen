@@ -23,7 +23,8 @@ const ROOT = process.argv[2] || process.env.KAIZEN_ROOT || path.resolve(fileURLT
 const FILES = {
   'method/lanes.md': ['Pick a lane', 'Answer', 'Change', 'Item', 'Switching lanes', 'Examples'],
   'method/discovery.md': ['Clean goal', 'Research first', 'Business brief', 'Claim tags', 'Risk flag', 'Challenge step', 'Gap register', 'Teach-back', 'Question rounds', 'Exit criteria'],
-  'method/planning.md': ['Feature document', 'Task table', 'Validators', 'Plan judge rubric', 'Audit table', 'Changing a plan'],
+  'method/planning.md': ['Feature document', 'Task table', 'Validators', 'Audit table', 'Changing a plan'],
+  'method/plan-judge.md': ['Plan judge rubric', 'When the plan judge is skipped'],
   'method/execution.md': ['Roles and models', 'Worker brief', 'Test-first', 'Code rules', 'Commits', 'Skills precedence'],
   'method/judges.md': ['Hidden judge', 'Hidden score', 'Two auditors', 'Finding verifier', 'Corrections and recheck', 'Unavailable auditors'],
   'method/improve-loop.md': ['Signals', 'Trace', 'Editors', 'Probe', 'Compose', 'Library', 'Ladder', 'Retire', 'Cost'],
@@ -58,7 +59,8 @@ const TABLES = {
 // Decisions that must stay written down (substring, case-sensitive).
 const PHRASES = {
   'templates/plain-report.md': ['| Regla | Ejemplo con números reales | Fuente |', 'does a reader with no context understand it?'],
-  'method/planning.md': ['Hard gates', '## Risks', '## Final review', 'Detail: `S#; worker; depends on Tn; risk <flag>; commit or RED/GREEN evidence`', 'STATUS.md', 'codex-audit', 'At most 2 rescore rounds', 'squash commit per repo', 'Full / half / zero', 'Files already in the item keep their path', '(f) Every task has a risk flag', '(g) Each confirmed risk of a high task', 'cite evidence, environment and date', 'PLAIN-REPORT.md', '`templates/plain-report.md`', 'separate delivery branch', 'Only CONFIRMED findings fail a gate or cut a row', 'Proof is sized to the deliverable', 'A plan is judged only when the work it depends on is on origin main'],
+  'method/planning.md': ['## Risks', '## Final review', 'Detail: `S#; worker; depends on Tn; risk <flag>; commit or RED/GREEN evidence`', 'STATUS.md', 'squash commit per repo', 'Files already in the item keep their path', 'PLAIN-REPORT.md', '`templates/plain-report.md`', 'separate delivery branch', '`method/plan-judge.md`'],
+  'method/plan-judge.md': ['Hard gates', 'codex-audit', 'At most 2 rescore rounds', 'Full / half / zero', '(f) Every task has a risk flag', '(g) Each confirmed risk of a high task', 'cite evidence, environment and date', 'Only CONFIRMED findings fail a gate or cut a row', 'Proof is sized to the deliverable', 'A plan is judged only when the work it depends on is on origin main', 'No plan judge when every task of the plan corrects a finding that a finding verifier already CONFIRMED', 'or when the plan\'s risk tier is low', '`plan-lint --gate` stays mandatory for every plan', 'plan judge skipped: <which of the two reasons>', 'Nothing else skips it'],
   'method/judges.md': ['Plan judge findings go to the verifier the same way', 'node tools/judge/judge.mjs test <item> <task>', '~/.kaizen/scores/<project>.md', 'not by file permissions', 'codex-audit.mjs', 'passed hidden assertions / total hidden assertions x 100', 'test-writer', 'results, not task states'],
   'method/execution.md': ['Change-lane variant', 'Test-writer', '`tdd` (published in skills/tdd)'],
   'method/runtime.md': ['usage card', 'assume it is high and hand off', 'about 60% of the window', '`C--work-app`'],
@@ -73,7 +75,9 @@ const PHRASES = {
   'method/improve-loop.md': ['method lessons only', 'Principle now, mechanism later', 'Retiring needs evidence and the owner\'s OK', 'never retired for finding nothing', 'it never retires on its own', 'A lesson with no cited transcript moment is speculation', 'KEEP_BASE', 'helped, hurt, no-effect or confounded', 'Default confounded', 'At most one lesson per loop round', 'cue, lesson (Change), evidence (Probe result), confidence', 'never into CORE.md', 'a frozen case where the rule must not fire', 'accept, narrow, refine, keep_old or postpone', 'UNKNOWN, never zero'],
 };
 const NO_LINE2 = (f) => f.startsWith('evidence/');
-const MAX = (f) => (f.startsWith('templates/') ? 3072 : 8192);
+// The plan method is split in two files; the lower cap keeps room in both for the next rule.
+const SPLIT = ['method/planning.md', 'method/plan-judge.md'];
+const MAX = (f) => (f.startsWith('templates/') ? 3072 : SPLIT.includes(f) ? 7000 : 8192);
 
 let fails = 0;
 const out = [];
@@ -206,7 +210,7 @@ for (const [file, heads] of Object.entries(FILES)) {
     rec(!!cells && JSON.stringify(cells) === JSON.stringify(TABLES[file]), file, 'table columns exact', cells ? cells.join(' / ') : 'no table');
   }
 
-  if (file === 'method/planning.md') {
+  if (file === 'method/plan-judge.md') {
     const s = secs.find((x) => x.name === 'Plan judge rubric');
     let sum = 0, total = null, rows = 0;
     if (s) {

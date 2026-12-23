@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { RUBRIC, scoreText, scoreVerdicts } from './score.mjs';
 
 const script = fileURLToPath(new URL('./plan-lint.mjs', import.meta.url));
-const planning = fileURLToPath(new URL('../../method/planning.md', import.meta.url));
+const planning = fileURLToPath(new URL('../../method/plan-judge.md', import.meta.url));
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-score-'));
 after(() => fs.rmSync(scratch, { recursive: true, force: true }));
 
@@ -18,7 +18,7 @@ const table = (cells) => ['| Criterion | Score | Reason |', '|---|---:|---|', ..
 const FULL = ['10/10', '10/10', '15/15', '10/10', '10/10', '10/10', '15/15', '10/10', '10/10'];
 const gatesDash = (v = 'PASS') => 'abcdefg'.split('').map((l) => `- **(${l}) ${v}** — a reason.`).join('\n');
 
-test('RUBRIC equals the Criterion and Points table of method/planning.md', () => {
+test('RUBRIC equals the Criterion and Points table of method/plan-judge.md', () => {
   const lines = fs.readFileSync(planning, 'utf8').split(/\r?\n/);
   const head = lines.findIndex((l) => /^\|\s*Criterion\s*\|\s*Points\s*\|/.test(l));
   assert.ok(head >= 0, 'rubric table not found');

@@ -71,12 +71,12 @@ const POLICY = [
   ['no-tier-file', /no tier file[^\n]*medium, or high when its risk flag is high/i],
   ['correction-raises', /correction[^\n]*higher tier[^\n]*adds[^\n]*auditors/i],
 ];
-// How many judge rounds a plan gets follows the plan tier (stated in the plan judge section and in the planning skill).
+// Which plans get the judge and how many rounds follow the plan tier (stated in the plan judge file and in the planning skill).
 const PLAN = [
   ['plan-mixed-high', /high when any task's risk flag is high/],
-  ['plan-low-one-round', /Low: one judge round/],
+  ['plan-skip-confirmed', /No plan judge when every task of the plan corrects a finding that a finding verifier already CONFIRMED/],
   ['plan-two-rescores', /Medium and high: approve at 90\/100 or more\. At most 2 rescore rounds for either/],
-  ['plan-low-owner', /below 90 the owner decides/],
+  ['plan-skip-low', /or when the plan's risk tier is low/],
   ['plan-low-extension', /by the `tools\/risk-tier` extension rule \(package\.json, lock files, tsconfig\*\.json and other extensions are not low\)/],
   ['plan-judge-required', /Every medium or high plan gets the judge/],
 ];
@@ -87,10 +87,14 @@ const LOW_MORE = /\b(?:two|2|three|3|four|4|several|more|extra|twice|rescored|up
 export const planSkips = (s) => !NEVER.test(s) && ((/\b(?:medium|high)\b/i.test(s) && /\bplans?\b/i.test(s) && /\bjudge\b/i.test(s) && MEDIUM_SKIP.test(s))
   || (/\blow\b/i.test(s) && /\bplans?\b|\bjudge\b|\brounds?\b/i.test(s) && LOW_MORE.test(s)));
 const COMMAND = 'node "$KAIZEN_ROOT/tools/risk-tier/risk-tier.mjs" --repo <repo> --base <baseline> --head <commit> [--raise high]';
+// A file that names the risk tier in a second sentence too pins its tier rule to its own one, so the other cannot stand in for it.
+const OWN_TIER = {
+  'skills/writing-plans/SKILL.md': (s) => isTierStatement(s) && /\btask closes with the review of its risk tier\b/i.test(s),
+};
 
 export const RULES = [
   // method/judges.md states the tiers in full; the policy rules below pin it.
-  ...TIER_FILES.filter((file) => file !== 'method/judges.md').map((file) => ({ file, rule: 'tier-rule', test: isTierStatement })),
+  ...TIER_FILES.filter((file) => file !== 'method/judges.md').map((file) => ({ file, rule: 'tier-rule', test: OWN_TIER[file] ?? isTierStatement })),
   // The homes of the policy name what each tier runs.
   ...['CORE.md', 'skills/requesting-code-review/SKILL.md', 'skills/verification-before-completion/SKILL.md'].flatMap((file) => [
     { file, rule: 'tier-low', test: (s) => /\blow\b[^.]*\bvalidator\b[^.]*\balone\b/i.test(s) },
@@ -100,7 +104,7 @@ export const RULES = [
   ...TIER_FILES.map((file) => ({ file, rule: 'unconditional', absent: true, test: isUnconditional })),
   ...TIER_FILES.map((file) => ({ file, rule: 'low-skips', absent: true, test: lowSkips })),
   ...POLICY.map(([rule, re]) => ({ file: 'method/judges.md', rule, re })),
-  ...['method/planning.md', 'skills/writing-plans/SKILL.md'].flatMap((file) => [
+  ...['method/plan-judge.md', 'skills/writing-plans/SKILL.md'].flatMap((file) => [
     ...PLAN.map(([rule, re]) => ({ file, rule, re })),
     { file, rule: 'plan-judge-skip', absent: true, test: planSkips },
   ]),
