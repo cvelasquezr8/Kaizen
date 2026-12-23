@@ -10,6 +10,9 @@
 //   agent_launch  an executed Agent call; background is true only when its result has status async_launched.
 //   hook_failure  an error result with the harness prefix; name is the hook number, outcome failed | timed out.
 //   skill, agent, run   executed only: Skill call or /<name>, subagent_type, node running a tools/ or checks/ script.
+//   skill_read    a successful Read of a skill's own file (skills/<name>/SKILL.md in any copy), kept apart from skill so a
+//                 caller never takes a read for a call. A transcript that edits any file of a skill, or reads four or more
+//                 skills, is maintaining skills and emits none; that is judged on the whole file, window or not.
 //   prompt        a user prompt; only session, time and id are kept.
 //   request       { session, time, type, name, id }: a prompt that names an on-request component. name is the component id
 //                 from the `requests` option ({ [componentId]: regex source, case-insensitive }); id is the prompt uuid.
@@ -21,6 +24,10 @@
 // A run starts a shell segment (not quotes, `node -e` text, printf text or heredoc bodies); test runs (--test,
 // *.test.mjs), --help and SKILL.md reads are not runs. A replayed tool_use id or api-request-blob line is not a
 // second event. An unreadable folder or file throws; malformed lines are counted and skipped.
+// Profiles: without --projects the default profile is read, and the worker profile when its folder exists. An event
+// of a transcript copied into a later profile is counted once; events of a later profile carry profile: <index>. Every
+// event of a session found in more than one profile carries ambiguous: true, as either one may have produced it. Copies
+// of a call that disagree on its outcome keep the one that leaves the call a trigger.
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
@@ -80,8 +87,17 @@ function runNames(cmd) {
 const text = (c) => (typeof c === 'string' ? c : Array.isArray(c) ? c.map((x) => x.text || '').join(' ') : '');
 const DENIED = /^\s*(\w+:\w*\s+hook (error|blocking error)|Permission to use)/;
 const REJECTED = /doesn't want to proceed|was rejected/;
+// A declined or skipped call never ran. These count only as the whole result (trimmed): a command that ran can print
+// text that starts the same way or quotes them. A decline may carry the harness's fixed note after it.
+const DECLINE = "The user doesn't want to take this action right now. STOP what you are doing and wait for the user to tell you how to proceed.";
+const DECLINE_NOTE = "\n\nNote: The user's next message may contain a correction or preference. Pay close attention \u2014 if they explain what went wrong or how they'd prefer you to work, consider saving that to memory for future sessions.";
+const SKIPPED = '[Tool call skipped: your task was stopped before this call ran. Run it only if a later message tells you to continue.]';
+const NEVER_RAN = new Set([DECLINE, DECLINE + DECLINE_NOTE, SKIPPED]);
 const INVALID = /^\s*<tool_use_error>/; // the harness refused the call while validating it, before any PreToolUse hook ran
 const HOOK_FAIL = /^\s*\w+(?::\w+)?\s+hook (?:error|blocking error):\s*\[command hook (\d+)\]:\s*(failed|timed out)/;
+// How surely an outcome leaves a call a trigger: a run or a denied one always, an unanswered one once it is old, a
+// rejected one only with a run line, an invalid one never.
+const STRICTNESS = { invalid: 0, rejected: 1, unknown: 2, executed: 3, denied: 3 };
 
 async function* readLines(file) {
   const stream = fs.createReadStream(file);
@@ -111,23 +127,72 @@ function transcriptFiles(projectsDir) {
   return files;
 }
 
+const absent = (stat, p) => { try { return !stat(p, { throwIfNoEntry: false }); } catch { return false; } }; // any other failure is reported by the read
+const realPath = (p) => { try { return fs.realpathSync.native(p); } catch { return p; } };
+
+// The profile folders under a user folder: the default one, then the worker panes' one when it exists and is another folder.
+export function profileHomes(home = os.homedir()) {
+  const [main, worker] = ['.claude', '.claude-worker'].map((n) => path.join(home, n));
+  return absent(fs.statSync, worker) || realPath(worker) === realPath(main) ? [main] : [main, worker];
+}
+
+// The projects folder of each profile, null for one without transcripts yet. A dangling link is kept: its scan fails.
+export const projectsOf = (homes) => homes.map((h) => path.join(h, 'projects')).map((d) => (absent(fs.lstatSync, d) ? null : d));
+
+// With no transcripts in any profile the default folder is scanned anyway, so a missing one is an error.
+function defaultProjects() {
+  const homes = profileHomes();
+  const dirs = projectsOf(homes);
+  return dirs.some(Boolean) ? dirs : [path.join(homes[0], 'projects')];
+}
+
+const OWN_SKILL_FILE = /(?:^|\/)skills\/([\w.-]+)\/SKILL\.md$/;
+const ANY_SKILL_FILE = /(?:^|\/)skills\/[\w.-]+\//;
+const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
+const MANY_SKILLS = 4;
+const target = (c) => String(c.input?.file_path ?? c.input?.notebook_path ?? '').replace(/\\/g, '/');
+
+// What one transcript did with skill files, over all its lines: see() takes each content block, used(id) tells whether a
+// read of a skill file is reported: it succeeded and the transcript is not maintaining skills.
+function skillFiles() {
+  const waiting = new Map(); // tool_use id -> the skill it reads, or null for an edit, until its result
+  const reads = new Map(); // tool_use id -> skill, successful reads only
+  let edited = false;
+  return {
+    see(c) {
+      if (c.type === 'tool_use') {
+        const own = c.name === 'Read' && OWN_SKILL_FILE.exec(target(c));
+        if (own) waiting.set(c.id, own[1]); else if (EDIT_TOOLS.has(c.name) && ANY_SKILL_FILE.test(target(c))) waiting.set(c.id, null);
+      } else if (c.type === 'tool_result' && waiting.has(c.tool_use_id)) {
+        const skill = waiting.get(c.tool_use_id);
+        waiting.delete(c.tool_use_id);
+        if (c.is_error) return;
+        if (skill === null) edited = true; else reads.set(c.tool_use_id, skill);
+      }
+    },
+    used: (id) => !edited && reads.has(id) && new Set(reads.values()).size < MANY_SKILLS,
+  };
+}
+
 // Reads every transcript touched since `since` (Date, ms or date string; default: the 7 days before `now`, which
 // defaults to the current time and is injectable so a test gets the same window on any day) and returns
 // { files, events, malformed, sessions }; sessions maps each main transcript's session to its first timestamp, read
 // even when that is older than the window (when the session started, for evidence only newer sessions can have).
-export async function scan({ projectsDir = path.join(os.homedir(), '.claude', 'projects'), since, now = Date.now(), requests = {} } = {}) {
+// The folders are those of projectsDirs (one per profile, null to skip one), else projectsDir, else the profiles'.
+export async function scan({ projectsDir, projectsDirs = projectsDir ? [projectsDir] : defaultProjects(), since, now = Date.now(), requests = {} } = {}) {
   const sinceMs = since === undefined ? new Date(now).getTime() - 7 * 864e5 : new Date(since).getTime();
   const asks = Object.entries(requests).map(([id, src]) => [id, new RegExp(src, 'i')]);
   const events = [];
   let files = 0;
   let malformed = 0;
   const sessions = {};
-  for (const f of transcriptFiles(projectsDir)) {
-    if (fs.statSync(f).mtimeMs < sinceMs) continue;
+  const readTranscript = async (f) => {
     files++;
     const fileSession = path.basename(path.basename(path.dirname(f)) === 'subagents' ? path.dirname(path.dirname(f)) : f, '.jsonl');
     const pending = new Map(); // tool_use id -> { make(outcome, background), ... } waiting for its result
     const seen = new Set();
+    const skills = skillFiles();
+    const skillReads = []; // skill_read events in the window, kept only if the whole transcript is not maintenance
     const isSub = path.basename(path.dirname(f)) === 'subagents';
     let started = isSub; // only main transcripts say when a session started
     for await (const line of readLines(f)) {
@@ -144,11 +209,12 @@ export async function scan({ projectsDir = path.join(os.homedir(), '.claude', 'p
       let o;
       try { o = JSON.parse(line); } catch { malformed++; continue; }
       if (o.type !== 'user' && o.type !== 'assistant') continue; // drops api-request-blob replays
+      const content = o.message?.content;
+      if (Array.isArray(content)) for (const c of content) skills.see(c);
       const time = o.timestamp || '';
       if (!time || Date.parse(time) < sinceMs) continue;
       const session = o.sessionId || fileSession;
       const ev = (type, name, id, outcome = null, background = false, at = time) => events.push({ session, time: at, type, name, id, outcome, background });
-      const content = o.message?.content;
       if (o.type === 'user' && !o.isMeta && !o.toolUseResult) {
         const txt = text(content);
         const cm = /<command-name>\/?([\w:-]+)<\/command-name>/.exec(txt);
@@ -168,7 +234,7 @@ export async function scan({ projectsDir = path.join(os.homedir(), '.claude', 'p
           if (!p) continue;
           pending.delete(c.tool_use_id);
           const t = text(c.content);
-          const outcome = !c.is_error ? 'executed' : DENIED.test(t) ? 'denied' : REJECTED.test(t) ? 'rejected' : INVALID.test(t) ? 'invalid' : 'executed';
+          const outcome = !c.is_error ? 'executed' : DENIED.test(t) ? 'denied' : REJECTED.test(t) || NEVER_RAN.has(t.trim()) ? 'rejected' : INVALID.test(t) ? 'invalid' : 'executed';
           const hm = c.is_error && HOOK_FAIL.exec(t);
           if (hm) ev('hook_failure', hm[1], c.tool_use_id, hm[2], false, time);
           p(outcome, o.toolUseResult?.status === 'async_launched');
@@ -177,6 +243,8 @@ export async function scan({ projectsDir = path.join(os.homedir(), '.claude', 'p
         if (c.type !== 'tool_use' || seen.has(c.id)) continue;
         seen.add(c.id);
         const inp = c.input || {};
+        const own = c.name === 'Read' && OWN_SKILL_FILE.exec(target(c));
+        if (own) skillReads.push({ session, time, type: 'skill_read', name: own[1], id: c.id, outcome: 'executed', background: false });
         const derived = []; // [type, name] events that exist only when the call really executed
         if (c.name === 'Skill' && inp.skill) derived.push(['skill', String(inp.skill).split(':').pop()]);
         if ((c.name === 'Agent' || c.name === 'Task') && inp.subagent_type) derived.push(['agent', String(inp.subagent_type).split(':').pop()], ['agent_launch', inp.subagent_type]);
@@ -188,7 +256,32 @@ export async function scan({ projectsDir = path.join(os.homedir(), '.claude', 'p
       }
     }
     for (const finish of pending.values()) finish('unknown', false); // no result: still a trigger
+    events.push(...skillReads.filter((e) => skills.used(e.id)));
+  };
+  const earlier = new Map(); // key -> the event kept from the profiles already read
+  const firstIn = new Map(); // session -> the first profile with events of it
+  const shared = new Set(); // sessions with events in more than one profile
+  // The session is part of the key: two sessions can share a call id. An event without an id is known by its time.
+  const keyOf = (e) => `${e.session}\0${e.type}\0${e.name}\0${e.id == null ? `at\0${e.time}` : `id\0${e.id}`}`;
+  for (const [profile, dir] of projectsDirs.entries()) {
+    if (dir === null) continue;
+    const from = events.length;
+    for (const f of transcriptFiles(dir)) if (fs.statSync(f).mtimeMs >= sinceMs) await readTranscript(f);
+    const found = events.splice(from);
+    for (const { session } of found) if (!firstIn.has(session)) firstIn.set(session, profile); else if (firstIn.get(session) !== profile) shared.add(session);
+    const added = [];
+    for (const e of found) {
+      const copy = earlier.get(keyOf(e));
+      if (!copy) added.push(e);
+      else if (STRICTNESS[e.outcome] > STRICTNESS[copy.outcome]) copy.outcome = e.outcome; // whichever profile holds it
+    }
+    for (const e of added) {
+      const own = profile ? { ...e, profile } : e;
+      events.push(own);
+      earlier.set(keyOf(e), own);
+    }
   }
+  for (const e of events) if (shared.has(e.session)) e.ambiguous = true;
   events.sort((a, b) => (a.time < b.time ? -1 : a.time > b.time ? 1 : 0));
   return { files, events, malformed, sessions };
 }
@@ -224,8 +317,9 @@ function main(argv) {
     } else usage(`unknown argument ${argv[i]}`);
   }
   if (o.since !== undefined && (!/^\d{4}-\d{2}-\d{2}$/.test(o.since) || Number.isNaN(Date.parse(o.since)))) usage('--since must be YYYY-MM-DD');
+  const profiles = o.projects ? 1 : profileHomes().length;
   scan({ projectsDir: o.projects, since: o.since }).then((r) => {
-    console.log(o.json ? JSON.stringify(r) : `SCAN OK: ${r.files} transcript files, ${r.events.length} events`);
+    console.log(o.json ? JSON.stringify(r) : `SCAN OK: ${r.files} transcript files, ${r.events.length} events${profiles > 1 ? `, ${profiles} profiles read` : ''}`);
   }, (e) => { console.error(`SCAN FAIL: ${e.code || ''} ${e.message}`.replace('FAIL:  ', 'FAIL: ')); process.exit(1); });
 }
 

@@ -253,3 +253,143 @@ test('request: each text block is judged alone, so a request after a <system-rem
   const r = await runReq([ask('p1', blocks, 1), ask('p2', [{ type: 'text', text: '<task-notification>backend review</task-notification>' }], 2)]);
   assert.deepEqual(ofType(r, 'request').map((e) => [e.id, e.name]), [['p1', 'skill:backend-check']]);
 });
+
+// The harness's own messages for a call that never ran, and the fixed note it may append to a decline.
+const DECLINE = "The user doesn't want to take this action right now. STOP what you are doing and wait for the user to tell you how to proceed.";
+const NOTE = "\n\nNote: The user's next message may contain a correction or preference. Pay close attention \u2014 if they explain what went wrong or how they'd prefer you to work, consider saving that to memory for future sessions.";
+const SKIPPED = '[Tool call skipped: your task was stopped before this call ran. Run it only if a later message tells you to continue.]';
+const outcomeOf = async (content, error = true) => (await run([bash('t1', 'ls', 1), result('t1', content, 2, { error })])).events.map((e) => e.outcome);
+
+test('a declined or a skipped call is rejected when the error result is that message', async () => {
+  for (const text of [DECLINE, DECLINE + NOTE, SKIPPED]) {
+    assert.deepEqual(await outcomeOf(text), ['rejected'], text);
+    assert.deepEqual(await outcomeOf(`Exit code 1\nthe log says: ${text}`), ['executed'], `quoted: ${text}`);
+    assert.deepEqual(await outcomeOf(text, false), ['executed'], `not an error: ${text}`);
+  }
+  assert.deepEqual(await outcomeOf([{ type: 'text', text: `\n  ${SKIPPED}  \n` }]), ['rejected'], 'blocks and outer blanks');
+});
+
+test('an error result that only starts like a decline or a skip did run', async () => {
+  const [bare, skip] = ["The user doesn't want to take this action right now", '[Tool call skipped: your task was stopped before this call ran'];
+  const texts = [`${bare} because validation failed.`, `${skip}] is the fixture under test.`, `${DECLINE} More text.`, `${DECLINE}${NOTE} More text.`, `${DECLINE}\n\nExit code 1`, `${SKIPPED}\nExit code 1`];
+  for (const text of texts) assert.deepEqual(await outcomeOf(text), ['executed'], text);
+});
+
+// Skill use by reading: a session opens a skill's own SKILL.md with the Read tool.
+const read = (id, file_path, sec) => use(id, 'Read', { file_path }, sec);
+const skillFile = (name) => `D:/Projects/Kaizen/skills/${name}/SKILL.md`;
+const readOk = (id, file, sec) => [read(id, file, sec), result(id, 'text', sec)];
+const reads = (r) => ofType(r, 'skill_read').map((e) => [e.name, e.id]);
+
+test('a Read of a skill\'s own SKILL.md is a skill_read event, whatever the copy or the separators', async () => {
+  const r = await run([
+    ...readOk('a', skillFile('tdd'), 1),
+    ...readOk('b', 'C:\\Users\\x\\.claude\\plugins\\cache\\m\\kaizen\\1\\skills\\docs\\SKILL.md', 2),
+    ...readOk('c', '/home/x/.claude/skills/discovery/SKILL.md', 3),
+  ]);
+  assert.deepEqual(reads(r), [['tdd', 'a'], ['docs', 'b'], ['discovery', 'c']]);
+  assert.deepEqual(ofType(r, 'skill_read')[0], { session: SID, time: T(1), type: 'skill_read', name: 'tdd', id: 'a', outcome: 'executed', background: false });
+  assert.deepEqual(ofType(r, 'skill'), []);
+});
+
+test('a failed, denied or unanswered Read, another file and a look-alike path are not a skill_read', async () => {
+  const r = await run([
+    read('a', skillFile('tdd'), 1), result('a', 'File does not exist.', 2, { error: true }),
+    read('b', skillFile('docs'), 3), result('b', DENY, 4, { error: true }),
+    read('c', skillFile('discovery'), 5),
+    ...readOk('d', 'D:/K/skills/tdd/reference.md', 6),
+    ...readOk('e', 'D:/K/docs/tdd/SKILL.md', 7),
+    ...readOk('f', 'D:/K/myskills/tdd/SKILL.md', 8),
+    use('g', 'Grep', { path: skillFile('tdd') }, 9), result('g', 'ok', 9),
+  ]);
+  assert.deepEqual(reads(r), []);
+});
+
+test('three different skills read count; a fourth makes the transcript maintenance and none counts', async () => {
+  const names = ['tdd', 'docs', 'discovery', 'grilling'];
+  const lines = (k) => names.slice(0, k).flatMap((name, i) => readOk(name, skillFile(name), i + 1));
+  assert.equal(reads(await run(lines(3))).length, 3);
+  assert.deepEqual(reads(await run(lines(4))), []);
+  const copies = ['D:/K', 'D:/K/wt', 'C:/u/.claude', 'C:/u/.claude-worker'].flatMap((dir, i) => readOk(`c${i}`, `${dir}/skills/tdd/SKILL.md`, i + 1));
+  assert.equal(reads(await run(copies)).length, 4, 'one skill read from four copies is one skill');
+});
+
+test('a transcript that edits a file under a skill folder is maintenance: its reads do not count, its Skill calls do', async () => {
+  const change = (tool, input, text = 'ok', error = false) => run([
+    ...readOk('r', skillFile('tdd'), 1),
+    use('e', tool, input, 2), result('e', text, 3, { error }),
+    use('s', 'Skill', { skill: 'docs' }, 4), result('s', 'ok', 5),
+  ]);
+  for (const [tool, input] of [['Edit', { file_path: skillFile('grilling') }], ['Write', { file_path: 'D:/K/skills/docs/notes.md' }], ['MultiEdit', { file_path: skillFile('tdd') }], ['NotebookEdit', { notebook_path: 'D:\\K\\skills\\docs\\a.ipynb' }]]) {
+    const r = await change(tool, input);
+    assert.deepEqual(reads(r), [], tool);
+    assert.deepEqual(ofType(r, 'skill').map((e) => e.name), ['docs'], tool);
+  }
+  assert.deepEqual(reads(await change('Edit', { file_path: skillFile('tdd') }, 'File has not been read yet.', true)), [['tdd', 'r']], 'a failed edit changes nothing');
+  assert.deepEqual(reads(await change('Edit', { file_path: 'D:/K/checks/README.md' })), [['tdd', 'r']], 'an edit outside skills');
+});
+
+test('maintenance is judged on the whole transcript file, also outside the window, and per file', async () => {
+  const edit = [use('e', 'Edit', { file_path: skillFile('docs') }, 1), result('e', 'ok', 2)].map((l) => l.replace('2026-12-10', '2026-12-01'));
+  const r = await scan({ projectsDir: fixture([...edit, ...readOk('r', skillFile('tdd'), 3)]), since: '2026-12-05' });
+  assert.deepEqual(reads(r), []);
+  const projectsDir = fixture(readOk('r', skillFile('tdd'), 3));
+  const sub = path.join(projectsDir, 'proj', SID, 'subagents');
+  fs.mkdirSync(sub, { recursive: true });
+  fs.writeFileSync(path.join(sub, 'agent-a1.jsonl'), `${[use('x', 'Edit', { file_path: skillFile('docs') }, 4), result('x', 'ok', 5)].join('\n')}\n`);
+  assert.deepEqual(reads(await scan({ projectsDir, since: SINCE })), [['tdd', 'r']]);
+});
+
+// Profiles: with no --projects the default profile and the worker profile are read. A scratch home stands for the user's.
+function profileHome(main, worker) {
+  const home = path.join(root, `h${n++}`);
+  for (const [dir, lines] of [['.claude', main], ['.claude-worker', worker]]) {
+    if (!lines) continue;
+    const project = path.join(home, dir, 'projects', 'proj');
+    fs.mkdirSync(project, { recursive: true });
+    fs.writeFileSync(path.join(project, `${SID}.jsonl`), `${lines.join('\n')}\n`);
+  }
+  return home;
+}
+const inHome = (home, ...args) => spawnSync(process.execPath, [SCRIPT, '--since', '2026-12-01', ...args], { encoding: 'utf8', env: { ...process.env, HOME: home, USERPROFILE: home } });
+const ONE = [bash('t1', 'ls', 1), result('t1', 'ok', 2)];
+const TWO = [bash('t2', 'ls', 3), result('t2', 'ok', 4)];
+
+test('profiles: both are read by default, the summary says so, and worker events carry their profile', () => {
+  const home = profileHome(ONE, TWO);
+  assert.equal(inHome(home).stdout.trim(), 'SCAN OK: 2 transcript files, 2 events, 2 profiles read');
+  assert.deepEqual(JSON.parse(inHome(home, '--json').stdout).events.map((e) => [e.id, e.profile]), [['t1', undefined], ['t2', 1]]);
+});
+
+test('profiles: without a worker folder one is read, and a worker folder without transcripts still counts', () => {
+  assert.equal(inHome(profileHome(ONE)).stdout.trim(), 'SCAN OK: 1 transcript files, 1 events');
+  const home = profileHome(ONE);
+  fs.mkdirSync(path.join(home, '.claude-worker'));
+  assert.equal(inHome(home).stdout.trim(), 'SCAN OK: 1 transcript files, 1 events, 2 profiles read');
+});
+
+test('profiles: a transcript present in both counts once, and one folder given twice is one home', () => {
+  assert.equal(inHome(profileHome(ONE, [...ONE, ...TWO])).stdout.trim(), 'SCAN OK: 2 transcript files, 2 events, 2 profiles read');
+  const linked = profileHome(ONE);
+  fs.symlinkSync(path.join(linked, '.claude'), path.join(linked, '.claude-worker'), 'junction');
+  assert.equal(inHome(linked).stdout.trim(), 'SCAN OK: 1 transcript files, 1 events');
+});
+
+const json = (home) => JSON.parse(inHome(home, '--json').stdout).events;
+
+test('profiles: two sessions that share a call id are two calls', () => {
+  const other = [use('t1', 'Bash', { command: 'ls' }, 1, 'sess-2'), result('t1', 'ok', 2, { sessionId: 'sess-2' })];
+  assert.deepEqual(json(profileHome(ONE, other)).map((e) => [e.session, e.id]), [[SID, 't1'], ['sess-2', 't1']]);
+});
+
+test('profiles: a copied event without an id counts once; another time or session is another event', () => {
+  const prompt = (sec, sessionId = SID) => JSON.stringify({ type: 'user', sessionId, timestamp: T(sec), message: { role: 'user', content: 'hello' } });
+  const events = json(profileHome([prompt(1)], [prompt(1), prompt(2), prompt(1, 'sess-2')]));
+  assert.deepEqual(events.map((e) => [e.type, e.session, e.time]), [['prompt', SID, T(1)], ['prompt', 'sess-2', T(1)], ['prompt', SID, T(2)]]);
+});
+
+test('profiles: every event of a session present in both is marked ambiguous, and no other', () => {
+  const alone = (id, sec, sessionId) => [use(id, 'Bash', { command: 'ls' }, sec, sessionId), result(id, 'ok', sec, { sessionId })];
+  const events = json(profileHome([...ONE, ...alone('d1', 5, 'sess-d')], [...ONE, ...TWO, ...alone('w1', 6, 'sess-w')]));
+  assert.deepEqual(events.map((e) => [e.id, e.ambiguous]), [['t1', true], ['t2', true], ['d1', undefined], ['w1', undefined]]);
+});

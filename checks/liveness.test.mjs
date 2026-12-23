@@ -1109,3 +1109,362 @@ test('idle-by-design: with a settings.json that cannot be read a hook reads as i
     assert.equal(classed.ok, false, what);
   }
 });
+
+// Inputs with no decline or skip text, no young unanswered call, no skill-file read and no second profile: their state
+// and text stay exactly as they are.
+test('unchanged states: every state reads as before for inputs without the new evidence', async () => {
+  const G1 = 'hook:g1';
+  const g1 = (o = {}) => g1World({ triggers: G1_PLAIN, ...o });
+  const on = dateOf(hours(2));
+  const ran = { runs: [run1('g1', 't1', hours(2))] };
+  const call = { [S]: bash('t1', hours(2)) };
+  const answered = (text) => ({ [S]: [use('t1', 'Bash', { command: 'ls' }, hours(2)), res('t1', text, hours(2), { error: true })] });
+  const failed = answered('PreToolUse:Bash hook error: [command hook 2]: failed; blocking because onFailure is "block"');
+  const skill = (o) => world({ comps: ['skill:tdd'], triggers: { 'skill:tdd': { trigger: 'none', evidence: 'scan:skill', maxAgeDays: 7 } }, ...o });
+  const exceptions = [{ component: G1, owner: 'The owner wrote "not now"', expires: dateOf(-days(2)) }];
+  const missed = `DORMANT liveness-hook:g1: trigger t1 at ${on} has no run (owner: none)`;
+  const ok = `OK liveness-hook:g1: live (last ${on})`;
+  const cases = [
+    ['a trigger with its run', g1({ logs: ran, transcripts: call }), G1, ok],
+    ['a recent run and no trigger', g1({ logs: ran }), G1, ok],
+    ['a user rejection no hook saw', g1({ logs: { runs: [run1('g1', 'x', hours(2))] }, transcripts: answered("The user doesn't want to proceed with this tool use. The tool use was rejected") }), G1, ok],
+    ['a missed trigger', g1({ logs: { runs: [run1('g2', 't1', hours(2))] }, transcripts: call }), G1, missed],
+    ['an old unanswered call', g1({ transcripts: { [S]: [use('t1', 'Bash', { command: 'ls' }, hours(2))] } }), G1, missed],
+    ['an errored call', g1({ transcripts: answered('Exit code 1') }), G1, missed],
+    ['no trigger and no run', g1(), G1, 'DORMANT liveness-hook:g1: trigger not yet met and no run in the last 7 days (last: none) (owner: none)'],
+    ['a run older than the window', g1({ logs: { runs: [run1('g1', 'a', days(9))] } }), G1, 'DORMANT liveness-hook:g1: trigger not yet met and no run in the last 7 days (last: none) (owner: none)'],
+    ['a hook failure', g1({ logs: ran, transcripts: failed }), G1, `BROKEN liveness-hook:g1: "[command hook 2]: failed" on ${on} (owner: none)`],
+    ['a guard-budget deny', g1({ logs: { ...ran, guards: [DENY_ROW] } }), G1, `BROKEN liveness-hook:g1: guard-budget deny: "slow" on ${dateOf(hours(1))} (owner: none)`],
+    ['an unwired hook', g1({ pre: [], logs: ran }), G1, 'BROKEN liveness-hook:g1: not wired in settings.json (owner: none)'],
+    ['a verdict that could not be checked', tripwireWorld([verdict('could-not-check', 'transcript missing')]), TRIPWIRE_HOOK, `BROKEN liveness-hook:judge-tripwire: "could-not-check: transcript missing" on ${dateOf(hours(3))} (owner: none)`],
+    ['no map entry', world({ comps: ['tool:x'] }), 'tool:x', 'UNKNOWN liveness-tool:x: no entry in the trigger map (checks/liveness-triggers.json) (owner: none)'],
+    ['an incomplete entry', g1({ triggers: { [G1]: { trigger: 'none' } } }), G1, 'UNKNOWN liveness-hook:g1: the trigger map entry is incomplete (trigger, evidence, maxAgeDays) (owner: none)'],
+    ['a torn run log', g1({ logs: { runs: ['{torn'] } }), G1, 'UNKNOWN liveness-hook:g1: runs.jsonl line 1 is malformed (not a JSON object with a valid time) (owner: none)'],
+    ['an unreadable settings.json', g1({ settings: '{not json' }), G1, /^UNKNOWN liveness-hook:g1: settings\.json: /],
+    ['an owner exception', g1({ exceptions }), G1, `EXCEPTION liveness-hook:g1: until ${dateOf(-days(2))}, "not now" (owner: none)`],
+    ['a request nobody made', goWorld(), 'skill:go-testing', 'IDLE liveness-skill:go-testing: not requested in the last 7 days (last run: none)'],
+    ['a request with its run', goWorld({ transcripts: { [S]: [ask(S, hours(3), 'p1'), ...skillCall('k1', hours(2))] } }), 'skill:go-testing', `OK liveness-skill:go-testing: live (last ${on})`],
+    ['a request without a run', goWorld({ transcripts: { [S]: [ask(S, hours(2), 'p1')] } }), 'skill:go-testing', `DORMANT liveness-skill:go-testing: request p1 at ${on} has no run (owner: none)`],
+    ['idle by design', g1World({ triggers: BY_DESIGN() }), G1, 'IDLE-BY-DESIGN liveness-hook:g1: runs only on demand'],
+    ['a trigger older than the log', g1({ logs: { runs: LOG }, transcripts: { [S]: bash('t1', hours(30)) } }), G1, `STALE-TRIGGER liveness-hook:g1: trigger older than the log window (t1 at ${dateOf(hours(30))}, the log starts ${dateOf(hours(5))})`],
+    ['a called skill', skill({ transcripts: { [S]: [use('k1', 'Skill', { skill: 'tdd' }, hours(2)), res('k1', 'ok', hours(2))] } }), 'skill:tdd', `OK liveness-skill:tdd: live (last ${on})`],
+    ['an unused skill', skill(), 'skill:tdd', 'DORMANT liveness-skill:tdd: trigger not yet met and no run in the last 7 days (last: none) (owner: none)'],
+    ['a ledger close with its evidence', judgeWorld([CLOSE('x', hours(5))], judgeRun('r1', hours(2))), 'tool:judge', `OK liveness-tool:judge: live (last ${on})`],
+  ];
+  for (const [what, w, id, expected] of cases) {
+    const r = await run(w);
+    if (expected instanceof RegExp) assert.match(lineOf(r, id), expected, what); else assert.equal(lineOf(r, id), expected, what);
+    assert.doesNotMatch(r.summary, /profiles read/, what);
+  }
+});
+
+// A call with no result may still be waiting for its hooks.
+const asked = (id, ago) => ({ [S]: [use(id, 'Bash', { command: 'ls' }, ago)] });
+const OTHER = run1('g1', 'other', hours(1));
+
+test('an unanswered call with no run line is no trigger while it is younger than 600 s', async () => {
+  for (const age of [30e3, 599e3]) {
+    const r = await run(g1World({ triggers: G1_PLAIN, logs: { runs: [OTHER] }, transcripts: asked('t1', age) }));
+    assert.equal(lineOf(r, 'hook:g1'), `OK liveness-hook:g1: live (last ${dateOf(hours(1))})`, `${age}`);
+    assert.doesNotMatch(r.summary, /reached no hook/);
+  }
+  for (const age of [600e3, 660e3]) {
+    const r = await run(g1World({ triggers: G1_PLAIN, logs: { runs: [OTHER] }, transcripts: asked('t1', age) }));
+    assert.match(lineOf(r, 'hook:g1'), /^DORMANT liveness-hook:g1: trigger t1 /, `${age}`);
+  }
+});
+
+test('a young unanswered call that another guard logged stays a trigger', async () => {
+  const r = await run(g1World({ triggers: G1_PLAIN, logs: { runs: [OTHER, run1('g2', 't1', 20e3)] }, transcripts: asked('t1', 30e3) }));
+  assert.match(lineOf(r, 'hook:g1'), /^DORMANT liveness-hook:g1: trigger t1 /);
+});
+
+// Skill use by reading the skill's own file.
+const readSkill = (id, name, ago) => [use(id, 'Read', { file_path: `D:/K/skills/${name}/SKILL.md` }, ago), res(id, 'text', ago - 1000)];
+const calledTdd = (id, ago) => [use(id, 'Skill', { skill: 'tdd' }, ago), res(id, 'ok', ago - 1000)];
+const tddWorld = (lines) => world({ comps: ['skill:tdd'], triggers: { 'skill:tdd': { trigger: 'none', evidence: 'scan:skill', maxAgeDays: 7 } }, transcripts: { [S]: lines } });
+
+const UNUSED = 'trigger not yet met and no run in the last 7 days (last: none) (owner: none)';
+
+test('a skill that was only read is not live: the newest read is noted after its state', async () => {
+  const r = await run(tddWorld([...readSkill('r1', 'tdd', days(2)), ...readSkill('r2', 'tdd', hours(2))]));
+  assert.equal(lineOf(r, 'skill:tdd'), `DORMANT liveness-skill:tdd: ${UNUSED} (read ${dateOf(hours(2))})`);
+  assert.equal(r.ok, false);
+  assert.equal(r.counts.live, 0);
+  assert.equal(r.counts.dormant, 1);
+});
+
+test('a called skill is dated by its call and notes a read apart', async () => {
+  const r = await run(tddWorld([...calledTdd('k1', days(3)), ...readSkill('r1', 'tdd', hours(2))]));
+  assert.equal(lineOf(r, 'skill:tdd'), `OK liveness-skill:tdd: live (last ${dateOf(days(3))}) (read ${dateOf(hours(2))})`);
+});
+
+test('a read does not cover a request', async () => {
+  const r = await run(goWorld({ transcripts: { [S]: [ask(S, hours(3), 'p1'), ...readSkill('r1', 'go-testing', hours(2))] } }));
+  assert.equal(lineOf(r, 'skill:go-testing'), `DORMANT liveness-skill:go-testing: request p1 at ${dateOf(hours(3))} has no run (owner: none) (read ${dateOf(hours(2))})`);
+});
+
+test('a read changes no state: the line without it only gains the note, and the counts stay', async () => {
+  const entry = { trigger: 'none', evidence: 'scan:skill', maxAgeDays: 7 };
+  const tdd = (over, o = {}) => (lines) => world({ comps: ['skill:tdd'], triggers: { 'skill:tdd': { ...entry, ...over } }, transcripts: { [S]: lines }, ...o });
+  const cases = {
+    'not requested': [(lines) => goWorld({ transcripts: { [S]: lines } }), 'go-testing', 'IDLE'],
+    'idle by design': [tdd({ class: 'idle-by-design', reason: 'runs only on demand' }), 'tdd', 'IDLE-BY-DESIGN'],
+    'a cut date later than the read': [tdd({ evidenceSince: iso(hours(1)) }), 'tdd', 'DORMANT'],
+    'an owner exception': [tdd({}, { exceptions: [{ component: 'skill:tdd', owner: 'The owner wrote "not now"', expires: dateOf(-days(2)) }] }), 'tdd', 'EXCEPTION'],
+  };
+  for (const [what, [make, name, expected]] of Object.entries(cases)) {
+    const plain = await run(make([]));
+    const r = await run(make(readSkill('r1', name, hours(2))));
+    assert.equal(state(r, `skill:${name}`), expected, what);
+    assert.equal(lineOf(r, `skill:${name}`), `${lineOf(plain, `skill:${name}`)} (read ${dateOf(hours(2))})`, what);
+    assert.deepEqual(r.counts, plain.counts, what);
+  }
+});
+
+test('a read in a transcript that edits a skill counts for nothing', async () => {
+  const edit = [use('e1', 'Edit', { file_path: 'D:/K/skills/docs/SKILL.md' }, hours(1)), res('e1', 'ok', hours(1) - 1000)];
+  const r = await run(tddWorld([...readSkill('r1', 'tdd', hours(2)), ...edit]));
+  assert.equal(state(r, 'skill:tdd'), 'DORMANT');
+  assert.equal(lineOf(r, 'skill:tdd'), `DORMANT liveness-skill:tdd: ${UNUSED}`);
+});
+
+// The worker profile beside the default one. Its settings have their own hook order: no non-Kaizen hook comes first.
+const W = 'w1';
+function addWorker(w, { pre = GUARDS, settings, logs = {}, transcripts = {}, store, modsData, exceptions, owners } = {}) {
+  const dir = path.join(w.home, '.claude-worker');
+  put(path.join(dir, 'settings.json'), settings ?? JSON.stringify({ hooks: { PreToolUse: pre.map(([name, matcher]) => ({ matcher, hooks: [{ type: 'command', command: KAIZEN_CMD(w.home, name) }] })) } }));
+  for (const [file, rows] of Object.entries({ 'guards.jsonl': logs.guards, 'runs.jsonl': logs.runs, 'instructions.jsonl': logs.instructions })) if (rows) put(path.join(dir, 'kaizen', 'logs', file), jsonl(rows));
+  for (const [session, lines] of Object.entries(transcripts)) put(path.join(dir, 'projects', 'p', `${session}.jsonl`), jsonl(lines));
+  for (const [file, obj] of Object.entries(store || {})) put(path.join(dir, 'plugins', 'store', file), JSON.stringify(obj));
+  for (const [file, obj] of Object.entries(modsData || {})) put(path.join(dir, 'mods-data', file), JSON.stringify(obj));
+  if (exceptions) put(path.join(dir, 'kaizen', 'liveness-exceptions.json'), JSON.stringify(exceptions));
+  if (owners) put(path.join(dir, 'kaizen', 'liveness-owners.json'), JSON.stringify(owners));
+  return w;
+}
+const plainWorld = (o) => g1World({ triggers: G1_PLAIN, ...o });
+const failedAs = (id, n, ago, session) => [use(id, 'Bash', { command: 'ls' }, ago, session), res(id, `PreToolUse:Bash hook error: [command hook ${n}]: failed; blocking because onFailure is "block"`, ago - 1000, { error: true, session })];
+
+test('profiles: a worker call is covered by the worker run log, and the summary says two profiles were read', async () => {
+  const r = await run(addWorker(plainWorld(), { logs: { runs: [run1('g1', 't1', hours(2), W)] }, transcripts: { [W]: bash('t1', hours(2), W) } }));
+  assert.equal(lineOf(r, 'hook:g1'), `OK liveness-hook:g1: live (last ${dateOf(hours(2))})`);
+  assert.match(r.summary, /^liveness: 1\/1 live, 0 dormant, 0 broken, 0 unknown, 2 profiles read \(\d+ ms\)$/);
+});
+
+test('profiles: a worker call with no run line in either log is DORMANT', async () => {
+  const r = await run(addWorker(plainWorld({ logs: { runs: [run1('g1', 'other', hours(3))] } }), { transcripts: { [W]: bash('t1', hours(2), W) } }));
+  assert.match(lineOf(r, 'hook:g1'), /^DORMANT liveness-hook:g1: trigger t1 /);
+});
+
+test('profiles: a guard-budget deny in the worker log is BROKEN', async () => {
+  const r = await run(addWorker(plainWorld({ logs: { runs: [OTHER] } }), { logs: { guards: [DENY_ROW] } }));
+  assert.match(lineOf(r, 'hook:g1'), /^BROKEN liveness-hook:g1: guard-budget deny: "slow"/);
+});
+
+test('profiles: a hook failure is numbered by the settings of the profile whose transcript produced it', async () => {
+  const both = { runs: [run1('g1', 'f1', hours(2), W), run1('g2', 'f1', hours(2), W)] };
+  const failing = async (number, inWorker) => {
+    const transcripts = { [W]: failedAs('f1', number, hours(2), W) };
+    const w = world(inWorker ? { logs: { runs: [OTHER] } } : { logs: both, transcripts });
+    const r = await run(addWorker(w, inWorker ? { logs: both, transcripts } : {}));
+    return ['hook:g1', 'hook:g2'].filter((id) => state(r, id) === 'BROKEN');
+  };
+  assert.deepEqual(await failing(1, true), ['hook:g1']);
+  assert.deepEqual(await failing(2, true), ['hook:g2']);
+  assert.deepEqual(await failing(2, false), ['hook:g1']);
+});
+
+test('profiles: the settings matcher of the producing profile decides which of its calls trigger a hook', async () => {
+  const w = world({ logs: { runs: [run1('g1', 'other', hours(4)), run1('g2', 'other', hours(4))] } });
+  const transcripts = { [W]: [use('w-read', 'Read', { file_path: 'a' }, hours(3), W), res('w-read', 'ok', hours(3), { session: W }), ...bash('w-bash', hours(2), W)] };
+  const r = await run(addWorker(w, { pre: [['g1', 'Read']], transcripts }));
+  assert.match(lineOf(r, 'hook:g1'), /^DORMANT liveness-hook:g1: trigger w-read /);
+  assert.equal(state(r, 'hook:g2'), 'OK', 'a hook the worker profile does not wire has no trigger there');
+});
+
+test('profiles: each one has its own log start for a trigger older than the log', async () => {
+  const worker = { logs: { runs: [run1('g2', 'b', hours(5), W)] }, transcripts: { [W]: bash('t1', hours(30), W) } };
+  const lapsedLog = { runs: [run1('g2', 'old', days(5))] };
+  const stale = await run(addWorker(g1World({ triggers: lapsed, logs: lapsedLog }), worker));
+  assert.equal(lineOf(stale, 'hook:g1'), `STALE-TRIGGER liveness-hook:g1: trigger older than the log window (t1 at ${dateOf(hours(30))}, the log starts ${dateOf(hours(5))})`);
+  const missed = await run(addWorker(g1World({ triggers: lapsed, logs: lapsedLog, transcripts: { [S]: bash('t2', hours(30)) } }), worker));
+  assert.match(lineOf(missed, 'hook:g1'), /^DORMANT liveness-hook:g1: trigger t2 /);
+});
+
+test('profiles: run logs, instruction lines, heartbeats and mod data of the worker profile are evidence', async () => {
+  const map = {
+    'hook:instructions-log': { trigger: 'none', evidence: 'instructions', maxAgeDays: 7 },
+    'mod:item-tasks': { trigger: 'none', evidence: 'mod-heartbeat', maxAgeDays: 7 },
+    'mod:edit-collision': { trigger: 'none', evidence: 'mod-data', maxAgeDays: 7 },
+    'hook:g1': { trigger: 'none', evidence: 'runs', maxAgeDays: 7 },
+  };
+  const w = addWorker(world({ comps: Object.keys(map), triggers: map }), {
+    logs: { runs: [run1('g1', 'a', hours(2), W)], instructions: [{ time: iso(hours(2)), session: W }] },
+    store: { 'item-tasks_1.json': { [`heartbeat:${W}`]: { time: iso(hours(2)) } } },
+    modsData: { 'edit-collision/w.json': { id: W, updatedAt: NOW - hours(2) } },
+  });
+  const r = await run(w);
+  for (const id of Object.keys(map)) assert.equal(state(r, id), 'OK', `${id}: ${lineOf(r, id)}`);
+});
+
+test('profiles: an unreadable source of the worker profile is UNKNOWN', async () => {
+  const ran = () => plainWorld({ logs: { runs: [OTHER] } });
+  const torn = await run(addWorker(ran(), { logs: { runs: ['{torn'] } }));
+  assert.match(lineOf(torn, 'hook:g1'), /^UNKNOWN liveness-hook:g1: .*runs\.jsonl line 1 is malformed/);
+  const call = { settings: '{not json', transcripts: { [W]: bash('t1', hours(2), W) } };
+  for (const triggers of [G1_PLAIN, BY_DESIGN()]) {
+    const r = await run(addWorker(g1World({ triggers, logs: { runs: [OTHER] } }), call));
+    assert.match(lineOf(r, 'hook:g1'), /^UNKNOWN liveness-hook:g1: .*settings\.json: /, JSON.stringify(triggers));
+  }
+  const scanned = addWorker(world({ comps: ['check:liveness-scan'], triggers: { 'check:liveness-scan': { trigger: 'none', evidence: 'self', maxAgeDays: 7 } } }), {});
+  put(path.join(scanned.home, '.claude-worker', 'projects'), 'not a folder');
+  assert.match(lineOf(await run(scanned), 'check:liveness-scan'), /^UNKNOWN liveness-check:liveness-scan: .*transcript scan failed/);
+});
+
+test('profiles: a transcript present in both counts once, so one run covers it', async () => {
+  const copy = bash('t1', hours(2), W);
+  const r = await run(addWorker(plainWorld({ logs: { runs: [run1('g1', 't1', hours(2), W)] }, transcripts: { [W]: copy } }), { transcripts: { [W]: copy } }));
+  assert.equal(state(r, 'hook:g1'), 'OK');
+});
+
+test('profiles: one folder given twice is one home', async () => {
+  const w = plainWorld({ logs: { runs: [OTHER] } });
+  fs.symlinkSync(path.join(w.home, '.claude'), path.join(w.home, '.claude-worker'), 'junction');
+  const r = await run(w);
+  assert.equal(state(r, 'hook:g1'), 'OK');
+  assert.doesNotMatch(r.summary, /profiles read/);
+});
+
+test('profiles: which hooks exist and are wired, exceptions and owners come from the default profile only', async () => {
+  const exceptions = [{ component: 'hook:g1', owner: 'The owner wrote "not now"', expires: dateOf(-days(2)) }];
+  const w = addWorker(plainWorld({ transcripts: { [S]: bash('t1', hours(2)) } }), { pre: [...GUARDS, ['g9', 'Bash']], exceptions, owners: { 'hook:g1': 'T-9' } });
+  const r = await run(w);
+  assert.match(lineOf(r, 'hook:g1'), /^DORMANT liveness-hook:g1: trigger t1 .*\(owner: none\)$/);
+  assert.equal(lineOf(r, 'hook:g9'), undefined);
+});
+
+test('profiles: a worker folder with logs and no transcripts is read, and the check still sees transcripts', async () => {
+  const r = await run(addWorker(plainWorld(), { logs: { runs: [run1('g1', 'a', hours(2), W)] } }));
+  assert.equal(state(r, 'hook:g1'), 'OK');
+  assert.match(r.summary, /2 profiles read/);
+  assert.doesNotMatch(r.summary, /no transcripts yet/);
+});
+
+test('profiles: a call id another session also has does not hide the call that never ran a hook', async () => {
+  const w = plainWorld({ logs: { runs: [run1('g1', 't1', hours(2))] }, transcripts: { [S]: bash('t1', hours(2)) } });
+  const r = await run(addWorker(w, { logs: { runs: [run1('g1', 'other', hours(3), W)] }, transcripts: { [W]: bash('t1', hours(2), W) } }));
+  assert.match(lineOf(r, 'hook:g1'), /^DORMANT liveness-hook:g1: trigger t1 /);
+});
+
+test('profiles: a copied prompt without an id is one request, so the used skill stays live', async () => {
+  const { uuid, ...prompt } = ask(S, hours(3), 'p1');
+  const lines = [prompt, ...skillCall('k1', hours(2))];
+  const r = await run(addWorker(goWorld({ transcripts: { [S]: lines } }), { transcripts: { [S]: lines } }));
+  assert.equal(lineOf(r, 'skill:go-testing'), `OK liveness-skill:go-testing: live (last ${dateOf(hours(2))})`);
+});
+
+// A transcript present in both profiles does not say which settings ran its hooks: both are applied, the stricter wins.
+const inBoth = (lines, { world: base = {}, worker = {} } = {}) => addWorker(plainWorld({ transcripts: { [W]: lines }, ...base }), { transcripts: { [W]: lines }, ...worker });
+const bothRan = { runs: [run1('g1', 'f1', hours(2), W), run1('g2', 'f1', hours(2), W)] };
+const brokenAs = (id, n) => `BROKEN liveness-${id}: "[command hook ${n}]: failed" on ${dateOf(hours(2))}, profile ambiguous (owner: none)`;
+
+test('profiles: a failure in a transcript of both profiles breaks every hook either numbering names', async () => {
+  // Default: the non-Kaizen hook is 1, g1 is 2, g2 is 3. Worker: g1 is 1, g2 is 2.
+  const failing = (n) => run(inBoth(failedAs('f1', n, hours(2), W), { world: { comps: ['hook:g1', 'hook:g2'], triggers: MAP(), logs: bothRan } }));
+  const first = await failing(1);
+  assert.equal(lineOf(first, 'hook:g1'), brokenAs('hook:g1', 1));
+  assert.equal(state(first, 'hook:g2'), 'OK');
+  assert.equal(first.ok, false);
+  const second = await failing(2);
+  assert.equal(lineOf(second, 'hook:g1'), brokenAs('hook:g1', 2));
+  assert.equal(lineOf(second, 'hook:g2'), brokenAs('hook:g2', 2));
+  const third = await failing(3);
+  assert.equal(lineOf(third, 'hook:g2'), brokenAs('hook:g2', 3), 'beyond the worker hooks, named by the default ones');
+  assert.match(lineOf(third, 'hook:g1'), /^UNKNOWN liveness-hook:g1: .*\[command hook 3\]" is beyond the 2 PreToolUse hooks/);
+});
+
+test('profiles: a failure in a transcript of one profile is not marked ambiguous', async () => {
+  const r = await run(addWorker(world({ logs: bothRan }), { transcripts: { [W]: failedAs('f1', 1, hours(2), W) } }));
+  assert.equal(lineOf(r, 'hook:g1'), `BROKEN liveness-hook:g1: "[command hook 1]: failed" on ${dateOf(hours(2))} (owner: none)`);
+});
+
+test('profiles: a call in a transcript of both profiles is a trigger when either matcher gives it', async () => {
+  const log = { runs: [run1('g1', 'other', hours(3))] };
+  for (const [main, worker] of [['Read', 'Bash'], ['Bash', 'Read']]) {
+    const w = inBoth(bash('t1', hours(2), W), { world: { pre: [['g1', main]], logs: log }, worker: { pre: [['g1', worker]] } });
+    assert.equal(lineOf(await run(w), 'hook:g1'), `DORMANT liveness-hook:g1: trigger t1 at ${dateOf(hours(2))} has no run, profile ambiguous (owner: none)`, `default ${main}, worker ${worker}`);
+  }
+  const unread = inBoth(bash('t1', hours(2), W), { world: { logs: { runs: [run1('g1', 't1', hours(2), W)] } }, worker: { settings: '{not json' } });
+  assert.match(lineOf(await run(unread), 'hook:g1'), /^UNKNOWN liveness-hook:g1: \.claude-worker settings\.json: /);
+  const old = inBoth(bash('t1', hours(30), W), { world: { triggers: lapsed, logs: { runs: LOG } }, worker: { logs: { runs: LOG } } });
+  assert.equal(lineOf(await run(old), 'hook:g1'), `STALE-TRIGGER liveness-hook:g1: trigger older than the log window (t1 at ${dateOf(hours(30))}, the log starts ${dateOf(hours(5))}), profile ambiguous`);
+});
+
+test('profiles: an error about an unreadable log of the worker profile names that profile', async () => {
+  const unknownAs = async (w, id, message) => assert.match(lineOf(await run(w), id), new RegExp(`^UNKNOWN liveness-${id}: \\.claude-worker: ${message}`));
+  const ran = () => plainWorld({ logs: { runs: [OTHER] } });
+  await unknownAs(addWorker(ran(), { logs: { guards: ['{torn'] } }), 'hook:g1', 'guards\\.jsonl line 1 is malformed');
+  const closed = addWorker(ran(), {});
+  fs.mkdirSync(path.join(closed.home, '.claude-worker', 'kaizen', 'logs', 'guards.jsonl'), { recursive: true });
+  await unknownAs(closed, 'hook:g1', 'guards\\.jsonl: ');
+  const map = {
+    'hook:instructions-log': { trigger: 'none', evidence: 'instructions', maxAgeDays: 7 },
+    'mod:item-tasks': { trigger: 'none', evidence: 'mod-heartbeat', maxAgeDays: 7 },
+    'mod:edit-collision': { trigger: 'none', evidence: 'mod-data', maxAgeDays: 7 },
+  };
+  const w = addWorker(world({ comps: Object.keys(map), triggers: map }), { logs: { instructions: ['{torn'] }, store: { 'item-tasks_1.json': { [`heartbeat:${W}`]: { time: 'never' } } } });
+  put(path.join(w.home, '.claude-worker', 'mods-data', 'edit-collision', 'w.json'), '{torn');
+  await unknownAs(w, 'hook:instructions-log', 'instructions\\.jsonl line 1 is malformed');
+  await unknownAs(w, 'mod:item-tasks', 'item-tasks_1\\.json: ');
+  await unknownAs(w, 'mod:edit-collision', 'w\\.json: ');
+});
+
+test('profiles: a trigger of a session in both is never OK where one profile alone reads DORMANT or STALE-TRIGGER', async () => {
+  const other = (component, ago) => run1(component, 'other', ago);
+  const both = (mainRuns, workerRuns, over = {}) => inBoth(bash('t1', hours(30), W), { world: { triggers: { 'hook:g1': { ...lapsed['hook:g1'], ...over } }, logs: { runs: mainRuns } }, worker: { logs: { runs: workerRuns } } });
+  const recent = [other('g1', hours(5))]; // a log that starts after the call and holds a recent run
+  const long = [other('g2', hours(48)), other('g1', hours(3))]; // a log that reaches back past the call
+  const stale = [other('g2', hours(5))]; // a log that starts after the call and holds no run of g1
+  const dormant = `DORMANT liveness-hook:g1: trigger t1 at ${dateOf(hours(30))} has no run, profile ambiguous (owner: none)`;
+  const staleLine = `STALE-TRIGGER liveness-hook:g1: trigger older than the log window (t1 at ${dateOf(hours(30))}, the log starts ${dateOf(hours(5))}), profile ambiguous`;
+  for (const over of [{}, { trigger: 'tool_use:Bash' }]) {
+    const lineFor = async (main, worker) => lineOf(await run(both(main, worker, over)), 'hook:g1');
+    assert.equal(await lineFor(recent, long), dormant, 'the worker log can judge it');
+    assert.equal(await lineFor(long, recent), dormant, 'the default log can judge it');
+    assert.equal(await lineFor(recent, undefined), dormant, 'a profile without a run log judges every trigger');
+    assert.equal(await lineFor(recent, stale), staleLine, 'no recent run in the worker log');
+    assert.equal(await lineFor(stale, recent), staleLine, 'no recent run in the default log');
+    assert.match(await lineFor(recent, recent), /^OK liveness-hook:g1: live/, 'both logs drop it');
+  }
+});
+
+test('profiles: copies of a call that disagree on its outcome keep the one that leaves it a trigger, in either order', async () => {
+  const answer = (text, error, ago) => [use('t1', 'Bash', { command: 'ls' }, ago, W), res('t1', text, ago - 1000, { error, session: W })];
+  const variants = {
+    skipped: ['[Tool call skipped: your task was stopped before this call ran. Run it only if a later message tells you to continue.]', hours(2)],
+    declined: ["The user doesn't want to take this action right now. STOP what you are doing and wait for the user to tell you how to proceed.", hours(2)],
+    invalid: ['<tool_use_error>not run</tool_use_error>', hours(2)],
+    young: [null, 30e3],
+  };
+  const lines = {};
+  const expected = {};
+  const judge = async (main, worker) => {
+    const w = addWorker(plainWorld({ transcripts: { [W]: main }, logs: { runs: [run1('g1', 'other', hours(3))] } }), { transcripts: { [W]: worker } });
+    const r = await run(w);
+    return `${lineOf(r, 'hook:g1')}${/reached no hook/.test(r.summary) ? ' + counted as reaching no hook' : ''}`;
+  };
+  for (const [what, [text, ago]] of Object.entries(variants)) {
+    const ran = answer('ok', false, ago);
+    const not = text === null ? ran.slice(0, 1) : answer(text, true, ago);
+    const dormant = `DORMANT liveness-hook:g1: trigger t1 at ${dateOf(ago)} has no run, profile ambiguous (owner: none)`;
+    lines[`${what}, then ran`] = await judge(not, ran);
+    lines[`ran, then ${what}`] = await judge(ran, not);
+    expected[`${what}, then ran`] = expected[`ran, then ${what}`] = dormant;
+  }
+  const open = answer('ok', false, hours(2)).slice(0, 1); // unanswered and old: still a trigger
+  const skip = answer(variants.skipped[0], true, hours(2));
+  lines['skipped, then unanswered'] = await judge(skip, open);
+  expected['skipped, then unanswered'] = `DORMANT liveness-hook:g1: trigger t1 at ${dateOf(hours(2))} has no run, profile ambiguous (owner: none)`;
+  assert.deepEqual(lines, expected);
+  assert.match(await judge(skip, skip), /^OK liveness-hook:g1: live \(last \S+\) \+ counted as reaching no hook$/, 'copies that agree stay as they are');
+});
