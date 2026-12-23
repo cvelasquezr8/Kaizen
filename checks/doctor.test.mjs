@@ -993,6 +993,32 @@ test('IDLE: liveness OK with one idle component prints one IDLE line with its id
   assert.deepEqual(r.lines.filter((l) => l.startsWith('IDLE ')), ['IDLE 1: skill:go-testing']);
 });
 
+const classifyAll = (k, extra) => {
+  const file = `${k}/checks/liveness-triggers.json`;
+  const map = JSON.parse(fs.readFileSync(file, 'utf8'));
+  for (const id of Object.keys(map)) map[id] = { ...map[id], class: 'idle-by-design', ...extra };
+  w(file, JSON.stringify(map));
+};
+
+test('liveness: components idle by design do not fail the check, exit 0 without any exception', () => {
+  const k = kaizenCopy();
+  classifyAll(k, { reason: 'fixture reason' });
+  const p = profile(k);
+  fs.rmSync(EXCEPTIONS(p));
+  const r = run(p);
+  assert.equal(r.code, 0, r.out);
+  assert.match(line(r, 'liveness') ?? '', /^OK liveness: .*0 dormant, 0 broken, 0 unknown, \d+ idle-by-design \(\d+ ms\)/);
+  assert.ok(r.lines.some((l) => /^IDLE-BY-DESIGN liveness-\S+: fixture reason$/.test(l)), r.out);
+});
+
+test('liveness: a class without a reason is UNKNOWN and names the entry, exit 3', () => {
+  const k = kaizenCopy();
+  classifyAll(k, {});
+  const r = run(profile(k));
+  assert.match(line(r, 'liveness') ?? '', /^UNKNOWN liveness: .*\S+ has a class without a reason/);
+  assert.equal(r.code, 3, r.out);
+});
+
 test('liveness: the only failing check exits 4 and lists each failing component under its line', () => {
   const p = profile();
   fs.rmSync(EXCEPTIONS(p));

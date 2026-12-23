@@ -608,9 +608,9 @@ test('R1d: a plain close, or one with a falsy backfilled, is still a trigger eve
 });
 
 const G1_PLAIN = { 'hook:g1': { trigger: 'tool_use:settings', evidence: 'runs', maxAgeDays: 7 } };
-test('D4: a trigger older than the oldest kept run line makes the component UNKNOWN', async () => {
+test('D4: a trigger older than the oldest kept run line makes the component STALE-TRIGGER', async () => {
   const r = await run(g1World({ triggers: G1_PLAIN, logs: { runs: [run1('g2', 'b', hours(5))] }, transcripts: { [S]: bash('t1', hours(30)) } }));
-  assert.match(lineOf(r, 'hook:g1'), new RegExp(`^UNKNOWN liveness-hook:g1: trigger t1 at ${dateOf(hours(30))} is older than the oldest kept run line \\(${dateOf(hours(5))}\\)`));
+  assert.match(lineOf(r, 'hook:g1'), new RegExp(`^STALE-TRIGGER liveness-hook:g1: trigger older than the log window \\(t1 at ${dateOf(hours(30))}, the log starts ${dateOf(hours(5))}\\)$`));
 });
 
 test('D4: no run log, a trigger after the oldest line, or an oldest line outside the window give no such UNKNOWN', async () => {
@@ -908,4 +908,204 @@ test('a failing close of a run log never hides a malformed line', async () => {
 test('a failing close of a run log is reported with its file name', async () => {
   const r = await runWithFailingClose(oneGuard([run1('g1', 'a', hours(2))]));
   assert.match(lineOf(r, 'hook:g1'), /^UNKNOWN liveness-hook:g1: runs\.jsonl: EIO: i\/o error, close/);
+});
+
+// Triggers older than the kept run log cannot be judged: their run line may have rotated away.
+const LOG = [run1('g2', 'b', hours(5))]; // the kept log starts 5 hours ago
+const lapsed = { 'hook:g1': { ...G1_PLAIN['hook:g1'], maxAgeDays: 1 } };
+
+test('stale-trigger: it does not fail the check, has its own count and is not hidden by an exception', async () => {
+  const exceptions = [{ component: 'hook:g1', owner: 'The owner wrote "not now"', expires: dateOf(-days(2)) }];
+  const r = await run(g1World({ triggers: G1_PLAIN, logs: { runs: LOG }, transcripts: { [S]: bash('t1', hours(30)) }, exceptions }));
+  assert.equal(state(r, 'hook:g1'), 'STALE-TRIGGER');
+  assert.equal(r.ok, true);
+  assert.equal(r.counts['stale-trigger'], 1);
+  assert.equal(r.counts.excepted, 0);
+  assert.match(r.summary, /^liveness: 0\/1 live, 0 dormant, 0 broken, 0 unknown, 1 stale-trigger \(\d+ ms\)/);
+});
+
+test('stale-trigger: a run within maxAgeDays drops the old trigger; an older run does not', async () => {
+  const recent = await run(g1World({ triggers: G1_PLAIN, logs: { runs: [run1('g1', 'other', hours(2)), ...LOG] }, transcripts: { [S]: bash('t1', hours(30)) } }));
+  assert.match(lineOf(recent, 'hook:g1'), /^OK liveness-hook:g1: live/);
+  const old = await run(g1World({ triggers: lapsed, logs: { runs: [run1('g1', 'other', days(3))] }, transcripts: { [S]: bash('t1', days(4)) } }));
+  assert.equal(state(old, 'hook:g1'), 'STALE-TRIGGER');
+});
+
+test('stale-trigger: an unreadable run log stays UNKNOWN', async () => {
+  const r = await run(g1World({ triggers: G1_PLAIN, logs: { runs: [...LOG, '{torn'] }, transcripts: { [S]: bash('t1', hours(30)) } }));
+  assert.match(lineOf(r, 'hook:g1'), /^UNKNOWN liveness-hook:g1: runs\.jsonl line 2 is malformed/);
+});
+
+test('a missed trigger inside the log is DORMANT and names the newest one, whatever older triggers there are', async () => {
+  const transcripts = { [S]: [...bash('t1', hours(30)), ...bash('t2', hours(3)), ...bash('t3', hours(2))] };
+  for (const runs of [LOG, [run1('g1', 'other', hours(1)), ...LOG]]) {
+    const r = await run(g1World({ triggers: G1_PLAIN, logs: { runs }, transcripts }));
+    assert.match(lineOf(r, 'hook:g1'), new RegExp(`^DORMANT liveness-hook:g1: trigger t3 at ${dateOf(hours(2))} has no run`));
+    assert.equal(r.ok, false);
+  }
+});
+
+test('a missed trigger of evidence without a run log also names the newest one', async () => {
+  const r = await run(judgeWorld([CLOSE('x', hours(5)), CLOSE('y', hours(2))], []));
+  assert.match(lineOf(r, 'tool:judge'), /^DORMANT liveness-tool:judge: trigger y /);
+});
+
+test('a recorded failure wins over stale-trigger', async () => {
+  const guards = [{ time: iso(hours(1)), session: S, guard: 'g1', rule: 'guard-budget', verdict: 'deny', reason: 'slow' }];
+  const r = await run(g1World({ triggers: G1_PLAIN, logs: { runs: LOG, guards }, transcripts: { [S]: bash('t1', hours(30)) } }));
+  assert.equal(state(r, 'hook:g1'), 'BROKEN');
+});
+
+// A component classified as idle by design: no use is expected of it, a failure still counts.
+const BY_DESIGN = (extra = {}) => ({ 'hook:g1': { ...G1_PLAIN['hook:g1'], class: 'idle-by-design', reason: 'runs only on demand', ...extra } });
+const DENY_ROW = { time: iso(hours(1)), session: S, guard: 'g1', rule: 'guard-budget', verdict: 'deny', reason: 'slow' };
+
+test('idle-by-design: no recorded use is IDLE-BY-DESIGN with its reason, never DORMANT, UNKNOWN or stale', async () => {
+  const cases = {
+    'never ran': {},
+    'missed trigger': { logs: { runs: LOG }, transcripts: { [S]: bash('t1', hours(2)) } },
+    'old trigger': { logs: { runs: LOG }, transcripts: { [S]: bash('t1', hours(30)) } },
+    'unreadable log': { logs: { runs: ['{torn'] } },
+    'use outside the window': { logs: { runs: [run1('g1', 'a', days(9))] } },
+  };
+  for (const [what, o] of Object.entries(cases)) {
+    const r = await run(g1World({ triggers: BY_DESIGN(), ...o }));
+    assert.equal(lineOf(r, 'hook:g1'), 'IDLE-BY-DESIGN liveness-hook:g1: runs only on demand', what);
+    assert.equal(r.ok, true, what);
+    assert.equal(r.counts['idle-by-design'], 1, what);
+    assert.match(r.summary, /^liveness: 0\/1 live, 0 dormant, 0 broken, 0 unknown, 1 idle-by-design \(\d+ ms\)/, what);
+  }
+});
+
+test('idle-by-design: an owner exception does not hide it', async () => {
+  const exceptions = [{ component: 'hook:g1', owner: 'The owner wrote "not now"', expires: dateOf(-days(2)) }];
+  const r = await run(g1World({ triggers: BY_DESIGN(), exceptions }));
+  assert.equal(state(r, 'hook:g1'), 'IDLE-BY-DESIGN');
+  assert.equal(r.counts.excepted, 0);
+});
+
+test('idle-by-design: recorded use in the window is live, even with a missed trigger', async () => {
+  const r = await run(g1World({ triggers: BY_DESIGN(), logs: { runs: [run1('g1', 'other', hours(3))] }, transcripts: { [S]: bash('t1', hours(2)) } }));
+  assert.match(lineOf(r, 'hook:g1'), /^OK liveness-hook:g1: live/);
+});
+
+test('idle-by-design: a broken component stays BROKEN', async () => {
+  const failed = await run(g1World({ triggers: BY_DESIGN(), logs: { runs: [run1('g1', 'a', hours(2))], guards: [DENY_ROW] } }));
+  assert.equal(state(failed, 'hook:g1'), 'BROKEN');
+  assert.equal(failed.ok, false);
+  const unwired = await run(g1World({ pre: [], triggers: BY_DESIGN() }));
+  assert.match(lineOf(unwired, 'hook:g1'), /^BROKEN liveness-hook:g1: not wired in settings\.json/);
+  const w = g1World({ triggers: BY_DESIGN(), logs: { guards: [DENY_ROW] } });
+  unreadableProjects(w);
+  assert.equal(state(await run(w), 'hook:g1'), 'BROKEN', 'a failed scan does not lose a recorded failure');
+});
+
+test('idle-by-design: a class without a reason or an unknown class fails the check and names the entry', async () => {
+  for (const over of [{ reason: undefined }, { reason: '' }, { reason: '  ' }, { reason: 5 }]) {
+    await assert.rejects(run(g1World({ triggers: BY_DESIGN(over) })), /hook:g1 has a class without a reason/, JSON.stringify(over));
+  }
+  for (const value of ['sleeping-secret', null]) {
+    await assert.rejects(run(g1World({ triggers: BY_DESIGN({ class: value }) })), (e) => /hook:g1 has an unknown class/.test(e.message) && !e.message.includes('secret'), String(value));
+  }
+});
+
+// The class excuses the absence of use only: a recorded failure is kept, whatever else in its sources cannot be read.
+const FAILED = (id, n, ago) => [use(id, 'Bash', { command: 'ls' }, ago), res(id, `PreToolUse:Bash hook error: [command hook ${n}]: failed; blocking because onFailure is "block"`, ago - 1000, { error: true })];
+const OWN = 2; // the number of g1: the non-Kaizen hook is 1
+const GONE = 9; // no hook has this number any more
+
+test('idle-by-design: a hook failure is kept whatever the order of one no hook number maps to', async () => {
+  for (const [a, b] of [[OWN, GONE], [GONE, OWN]]) {
+    for (const runs of [undefined, [run1('g1', 'other', hours(2))]]) {
+      const transcripts = { [S]: [...FAILED('fa', a, hours(4)), ...FAILED('fb', b, hours(3))] };
+      const r = await run(g1World({ triggers: BY_DESIGN(), logs: { runs }, transcripts }));
+      assert.match(lineOf(r, 'hook:g1'), /^BROKEN liveness-hook:g1: "\[command hook 2\]: failed"/, `hook ${a} then ${b}`);
+      assert.equal(r.ok, false);
+    }
+  }
+});
+
+test('idle-by-design: a guard-budget deny is kept beside a torn line of its log', async () => {
+  for (const guards of [[DENY_ROW, '{torn'], ['{torn', DENY_ROW]]) {
+    const r = await run(g1World({ triggers: BY_DESIGN(), logs: { guards } }));
+    assert.match(lineOf(r, 'hook:g1'), /^BROKEN liveness-hook:g1: guard-budget deny: "slow"/);
+  }
+});
+
+test('idle-by-design: a hook failure is kept when the guard log is torn or cannot be opened', async () => {
+  const transcripts = { [S]: FAILED('fa', OWN, hours(3)) };
+  const torn = await run(g1World({ triggers: BY_DESIGN(), logs: { guards: ['{torn'] }, transcripts }));
+  assert.match(lineOf(torn, 'hook:g1'), /^BROKEN liveness-hook:g1: "\[command hook 2\]: failed"/);
+  const w = g1World({ triggers: BY_DESIGN(), transcripts });
+  fs.mkdirSync(path.join(w.home, '.claude', 'kaizen', 'logs', 'guards.jsonl'), { recursive: true });
+  assert.match(lineOf(await run(w), 'hook:g1'), /^BROKEN liveness-hook:g1: "\[command hook 2\]: failed"/);
+});
+
+const TRIPWIRE_HOOK = 'hook:judge-tripwire';
+const tripwireWorld = (tripwire) => world({ comps: [TRIPWIRE_HOOK], triggers: { [TRIPWIRE_HOOK]: { trigger: 'none', evidence: 'tripwire', maxAgeDays: 7, class: 'idle-by-design', reason: 'runs only on demand' } }, logs: { tripwire } });
+const verdict = (v, reason) => ({ time: iso(hours(3)), session: S, verdict: v, reason });
+
+test('idle-by-design: a could-not-check is kept beside a torn line of the verdict log; without one the component is UNKNOWN', async () => {
+  const bad = verdict('could-not-check', 'transcript missing');
+  for (const rows of [[bad, '{torn'], ['{torn', bad]]) {
+    const r = await run(tripwireWorld(rows));
+    assert.match(lineOf(r, TRIPWIRE_HOOK), /^BROKEN liveness-hook:judge-tripwire: "could-not-check: transcript missing"/);
+  }
+  const clean = await run(tripwireWorld([verdict('clean', 'ok'), '{torn']));
+  assert.match(lineOf(clean, TRIPWIRE_HOOK), /^UNKNOWN liveness-hook:judge-tripwire: tripwire\.jsonl line 2 is malformed/);
+  assert.equal(clean.ok, false);
+});
+
+test('idle-by-design: a failure source that cannot be fully read, with no failure kept, is UNKNOWN', async () => {
+  const unscanned = g1World({ triggers: BY_DESIGN() });
+  unreadableProjects(unscanned);
+  const cases = {
+    'unmappable hook number': [g1World({ triggers: BY_DESIGN(), transcripts: { [S]: FAILED('fa', GONE, hours(3)) } }), /\[command hook 9\]/],
+    'torn guard log': [g1World({ triggers: BY_DESIGN(), logs: { guards: ['{torn'] } }), /guards\.jsonl line 1 is malformed/],
+    'torn guard log beside a use': [g1World({ triggers: BY_DESIGN(), logs: { runs: [run1('g1', 'a', hours(2))], guards: ['{torn'] } }), /guards\.jsonl line 1 is malformed/],
+    'failed transcript scan': [unscanned, /transcript scan failed/],
+  };
+  for (const [what, [w, cause]] of Object.entries(cases)) {
+    const r = await run(w);
+    assert.equal(state(r, 'hook:g1'), 'UNKNOWN', what);
+    assert.match(lineOf(r, 'hook:g1'), cause, what);
+    assert.equal(r.ok, false, what);
+    assert.equal(r.counts['idle-by-design'], 0, what);
+  }
+});
+
+test('idle-by-design: an invalid evidence or trigger setting reads as it does without the class', async () => {
+  const wrong = [{ evidence: 'rnus:g1' }, { trigger: 'tool_us:settings' }, { trigger: 'request:[' }, { trigger: 'tool_use:(' }];
+  const logs = { 'not used': {}, used: { runs: [run1('g1', 'a', hours(2))] }, denied: { guards: [DENY_ROW] } };
+  for (const over of wrong) {
+    for (const [what, l] of Object.entries(logs)) {
+      const at = `${JSON.stringify(over)} ${what}`;
+      const classed = await run(g1World({ triggers: BY_DESIGN(over), logs: l }));
+      const plain = await run(g1World({ triggers: { 'hook:g1': { ...G1_PLAIN['hook:g1'], ...over } }, logs: l }));
+      assert.match(lineOf(classed, 'hook:g1'), /^UNKNOWN liveness-hook:g1: /, at);
+      assert.equal(lineOf(classed, 'hook:g1'), lineOf(plain, 'hook:g1'), at);
+      assert.equal(classed.ok, false, at);
+    }
+  }
+});
+
+test('idle-by-design: a settings.json that cannot be read never reads as an unwired hook', async () => {
+  const r = await run(g1World({ settings: '{not json', triggers: BY_DESIGN() }));
+  assert.doesNotMatch(lineOf(r, 'hook:g1'), /^BROKEN|not wired/);
+});
+
+test('idle-by-design: with a settings.json that cannot be read a hook reads as it does without the class', async () => {
+  const cases = {
+    'not used': {},
+    used: { logs: { runs: [run1('g1', 'a', hours(2))] } },
+    'guard deny': { logs: { guards: [DENY_ROW] } },
+    'hook failure': { transcripts: { [S]: FAILED('fa', OWN, hours(3)) } },
+  };
+  for (const [what, o] of Object.entries(cases)) {
+    const classed = await run(g1World({ settings: '{not json', triggers: BY_DESIGN(), ...o }));
+    const plain = await run(g1World({ settings: '{not json', triggers: G1_PLAIN, ...o }));
+    assert.match(lineOf(classed, 'hook:g1'), /^UNKNOWN liveness-hook:g1: settings\.json: /, what);
+    assert.equal(lineOf(classed, 'hook:g1'), lineOf(plain, 'hook:g1'), what);
+    assert.equal(classed.ok, false, what);
+  }
 });

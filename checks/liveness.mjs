@@ -1,5 +1,6 @@
-// Liveness check: every Kaizen component must be live. Reports one line per component (OK, BROKEN, DORMANT,
-// UNKNOWN, EXCEPTION or IDLE) and exits 1 on anything that is not live (fail closed: if something fails, all fail).
+// Liveness check: every Kaizen component must be live. Reports one line per component (OK, BROKEN, DORMANT, UNKNOWN,
+// EXCEPTION, IDLE, IDLE-BY-DESIGN or STALE-TRIGGER) and exits 1 on any BROKEN, DORMANT or UNKNOWN (fail closed: if
+// something fails, all fail).
 //
 //   node checks/liveness.mjs [--home <dir>] [--kaizen <dir>] [--items <dir>] [--since YYYY-MM-DD]
 //
@@ -20,8 +21,14 @@
 //   R1d a ledger close row with a truthy backfilled is not a trigger event.
 //   R1e id-keyed run lines (not ledger or runs-session) are deduplicated by (session, id) before R1: a start line plus
 //      an exit line of one call cover it once. Lines without an id are not deduplicated.
-//   D4  an uncovered trigger older than the oldest kept run line (both run files, whole log) is UNKNOWN for runs
-//      evidence: the log may have rotated its run away, so DORMANT would be a guess. No run log at all: no such rule.
+//   D4  an uncovered trigger older than the oldest kept run line (both run files, whole log) cannot be judged for runs
+//      evidence: the log may have rotated its run away, so DORMANT would be a guess. A run within maxAgeDays drops it
+//      (live); without one the component is STALE-TRIGGER, counted apart, and does not fail the check. A missed trigger
+//      inside the log is still DORMANT (the newest one is named). No run log at all: no such rule.
+//   CLASS a map entry may carry class "idle-by-design" with a reason: BROKEN on a failure, live on a recorded use in
+//      the window, else IDLE-BY-DESIGN, never DORMANT. It is UNKNOWN, as without the class, when the entry is wrong
+//      (incomplete, an invalid setting), a hook's settings.json cannot be read, or a failure source cannot be fully read
+//      and no failure was kept. A class without a reason or an unknown class stops the check.
 //   IDLE a request component (below) that nobody asked for in the window and that has no run within maxAgeDays is IDLE:
 //      nothing failed and nothing is live. It is counted apart (counts.idle, `, <n> idle (<ids>)` in the summary), never
 //      excepted, never counted live, and does not fail the check; an unanswered request is DORMANT like any trigger.
@@ -45,6 +52,8 @@ import { scan } from './liveness-scan.mjs';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const DAY = 864e5;
 const HOOK_CMD = /kaizen[\\/]hooks[\\/]([\w-]+)[\\/]/;
+const BY_DESIGN = 'idle-by-design';
+const PASSING = new Set(['OK', 'IDLE', 'IDLE-BY-DESIGN', 'STALE-TRIGGER']); // no failure: never excepted, no owner task
 // A run line as logRun writes it: a match is a well-formed record, so time, session, component and toolUseId are read
 // without parsing it. Any other shape, a damaged line included, is left to the full parse. So is a later key that repeats
 // one of the four or is written with escapes (it could repeat one): the full parse keeps the last value of a key.
@@ -81,10 +90,13 @@ export function enumerate(kaizen, settings) {
 }
 
 // A missing file is no evidence; an unreadable file or any line that is not a JSON object with a valid time is an error.
-function readJsonl(file) {
+// With `bad`, the error of such a line is collected there instead and every other line is still returned.
+function readJsonl(file, bad) {
   let text;
   try { text = fs.readFileSync(file, 'utf8'); } catch (e) { if (e.code === 'ENOENT') return []; throw new Error(`${path.basename(file)}: ${e.message}`); }
-  return text.split(/\r?\n/).flatMap((l, i) => parseLine(l, file, i + 1) ?? []);
+  return text.split(/\r?\n/).flatMap((l, i) => {
+    try { return parseLine(l, file, i + 1) ?? []; } catch (e) { if (!bad) throw e; bad.push(e); return []; }
+  });
 }
 // One line as a row, null when it is blank.
 function parseLine(l, file, n) {
@@ -169,6 +181,8 @@ function readRuns(dir, cutoff, rejected) {
 }
 const readJson = (file) => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { throw new Error(`${path.basename(file)}: ${e.message}`); } };
 const listDir = (dir) => { try { return fs.readdirSync(dir); } catch (e) { if (e.code === 'ENOENT') return []; throw new Error(`${path.basename(dir)}: ${e.message}`); } };
+// An error in the map entry itself, not in what it points at: no class excuses it.
+const mapError = (msg) => Object.assign(new Error(msg), { inMap: true });
 
 // Exceptions count only with a quoted owner sentence of 3+ characters and a real expiry date that is not before today.
 function readExceptions(file, today) {
@@ -187,6 +201,12 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
   const started = Date.now();
   const sinceMs = since === undefined ? now - 7 * DAY : typeof since === 'number' ? since : Date.parse(since);
   const map = triggers ?? JSON.parse(fs.readFileSync(path.join(here, 'liveness-triggers.json'), 'utf8'));
+  // A class excuses the absence of use, so a wrong one stops the check. Its value is not echoed: doctor prints the message.
+  for (const [id, s] of Object.entries(map)) {
+    if (s?.class === undefined) continue;
+    if (s.class !== BY_DESIGN) throw new Error(`liveness-triggers.json: ${id} has an unknown class`);
+    if (typeof s.reason !== 'string' || !s.reason.trim()) throw new Error(`liveness-triggers.json: ${id} has a class without a reason`);
+  }
   const claude = path.join(home, '.claude');
   const logs = path.join(claude, 'kaizen', 'logs');
   let settings = null;
@@ -230,7 +250,8 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
   });
   const rejected = new Set((scanned?.events ?? []).filter((e) => e.type === 'tool_use' && e.outcome === 'rejected').map((e) => `${e.session}\0${e.id}`));
   const runLog = () => source('runs', () => readRuns(logs, sinceMs, rejected));
-  const tripwire = () => win(source('tripwire', () => readJsonl(path.join(home, '.kaizen', 'runs', 'tripwire.jsonl'))));
+  const tripwireFile = path.join(home, '.kaizen', 'runs', 'tripwire.jsonl');
+  const tripwire = () => win(source('tripwire', () => readJsonl(tripwireFile)));
   const ledger = () => win(source('ledger', () => {
     if (!items) throw new Error('no items root (set KAIZEN_ITEMS_ROOT or pass --items)');
     return listDir(items).flatMap((d) => readJsonl(path.join(items, d, 'metrics', 'ledger.jsonl')));
@@ -261,7 +282,7 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
     if (kind === 'mod-data') return modData(name);
     if (kind === 'self') { events(); return [{ _t: now }]; } // a failed scan throws: the check cannot vouch for itself then
     if (kind === 'scan') return events().filter((e) => e.type === arg && (arg !== 'run' ? e.name === name : type === 'tool' ? e.name.startsWith(`tools/${name}/`) : e.name === `checks/${name}.mjs`));
-    throw new Error(`unsupported evidence kind "${spec.evidence}"`);
+    throw mapError(`unsupported evidence kind "${spec.evidence}"`);
   };
 
   // Trigger events the component must answer, from the scan.
@@ -276,7 +297,7 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
       return [...first.values()];
     }
     if (kind === 'request') {
-      if (badRequest.has(id)) throw new Error(`request pattern is not a valid regex: ${badRequest.get(id)}`);
+      if (badRequest.has(id)) throw mapError(`request pattern is not a valid regex: ${badRequest.get(id)}`);
       return events().filter((e) => e.type === 'request' && e.name === id);
     }
     if (kind === 'agent_launch') return events().filter((e) => e.type === 'agent_launch' && (arg === 'any' || e.background === (arg === 'background')));
@@ -288,10 +309,11 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
         if (!p) { if (!wired.has(split(id)[1])) return []; throw new Error('not a PreToolUse hook in settings.json'); } // an unwired hook is reported BROKEN, not UNKNOWN
         matcher = p.matcher;
       }
-      const re = !matcher || matcher === '*' ? null : new RegExp(`^(?:${matcher})$`);
+      let re = null;
+      try { if (matcher && matcher !== '*') re = new RegExp(`^(?:${matcher})$`); } catch (e) { throw arg === 'settings' ? e : mapError(e.message); }
       return events().filter((e) => e.type === 'tool_use' && e.outcome !== 'invalid' && (!re || re.test(e.name))); // denied and rejected calls still triggered the guards; an invalid one was refused before any hook ran
     }
-    throw new Error(`unsupported trigger kind "${spec.trigger}"`);
+    throw mapError(`unsupported trigger kind "${spec.trigger}"`);
   };
 
   // R1a and R1c on the trigger events of one component.
@@ -317,20 +339,34 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
   // after it (file order, not timestamp: the log is append-only and clocks can tie).
   const superseded = (rows, i) => typeof rows[i].agent === 'string' && rows[i].agent !== '' && rows.slice(i + 1).some((x) => x.agent === rows[i].agent && (x.verdict === 'clean' || x.verdict === 'contaminated'));
   // R3 sources: guard-budget rows, hook failed or timed out results mapped by hook number, could-not-check verdicts.
-  const failures = (id, spec) => {
+  // Every failure that can be read is pushed into out: a source that cannot be opened, a torn line or a hook number that
+  // maps to no hook never hides another one. The first such problem is thrown after all sources were read.
+  const failures = (id, spec, out) => {
     const [type, name] = split(id);
-    const out = [];
-    if (type === 'hook' && spec.evidence.startsWith('runs')) for (const r of log('guards.jsonl')) if (r.guard === name && r.rule === 'guard-budget' && r.verdict === 'deny') out.push({ _t: r._t, text: `guard-budget deny: "${r.reason || 'the guard could not finish in its budget'}"` });
-    const p = type === 'hook' && pre.find((x) => x.name === name);
-    if (p) for (const e of events().filter((x) => x.type === 'hook_failure')) {
-      if (e.name === String(p.n)) out.push({ _t: e._t, text: `"[command hook ${e.name}]: ${e.outcome}"` });
-      else if (+e.name > pre.length) throw new Error(`hook failure "[command hook ${e.name}]" is beyond the ${pre.length} PreToolUse hooks of settings.json`);
-    }
-    if (spec.evidence === 'tripwire') tripwire().forEach((r, i, rows) => { if (r.verdict === 'could-not-check' || (r.verdict === 'no-verdict' && !superseded(rows, i))) out.push({ _t: r._t, text: `"${r.verdict}: ${r.reason}"` }); });
-    return out;
+    let unread = null;
+    const part = (fn) => { try { fn(); } catch (e) { unread ??= e; } };
+    const readable = (file) => {
+      const { rows, bad } = source(`readable:${file}`, () => { const bad = []; return { rows: readJsonl(file, bad), bad }; });
+      unread ??= bad[0];
+      return win(rows);
+    };
+    part(() => {
+      if (type === 'hook' && spec.evidence.startsWith('runs')) for (const r of readable(path.join(logs, 'guards.jsonl'))) if (r.guard === name && r.rule === 'guard-budget' && r.verdict === 'deny') out.push({ _t: r._t, text: `guard-budget deny: "${r.reason || 'the guard could not finish in its budget'}"` });
+    });
+    part(() => {
+      const p = type === 'hook' && pre.find((x) => x.name === name);
+      if (p) for (const e of events().filter((x) => x.type === 'hook_failure')) {
+        if (e.name === String(p.n)) out.push({ _t: e._t, text: `"[command hook ${e.name}]: ${e.outcome}"` });
+        else if (+e.name > pre.length) unread ??= new Error(`hook failure "[command hook ${e.name}]" is beyond the ${pre.length} PreToolUse hooks of settings.json`);
+      }
+    });
+    part(() => {
+      if (spec.evidence === 'tripwire') readable(tripwireFile).forEach((r, i, rows) => { if (r.verdict === 'could-not-check' || (r.verdict === 'no-verdict' && !superseded(rows, i))) out.push({ _t: r._t, text: `"${r.verdict}: ${r.reason}"` }); });
+    });
+    if (unread) throw unread;
   };
 
-  // R1: the earliest trigger without its own run. Run lines are consumed once, so one run never covers two triggers.
+  // R1: the triggers without their own run, oldest first. Run lines are consumed once, so one run never covers two triggers.
   const uncovered = (spec, trig, rows) => {
     const missing = [];
     if (split(spec.trigger)[0] === 'ledger') {
@@ -361,7 +397,7 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
         if (pool.get(k) > 0) pool.set(k, pool.get(k) - 1); else missing.push(t);
       }
     }
-    return missing.sort((a, b) => a._t - b._t)[0] ?? null;
+    return missing.sort((a, b) => a._t - b._t);
   };
 
   const evaluate = (id) => {
@@ -374,7 +410,8 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
       if (!Number.isFinite(since)) return { state: 'UNKNOWN', text: 'evidenceSince is not a valid time' };
     }
     const unknown = new Set();
-    const attempt = (fn, fallback = []) => { try { return fn(); } catch (e) { unknown.add(e.message); return fallback; } };
+    let inMap = false;
+    const attempt = (fn, fallback = []) => { try { return fn(); } catch (e) { unknown.add(e.message); inMap ||= e.inMap === true; return fallback; } };
     const rows = attempt(() => evidenceRows(id, spec));
     // A cut date later than the first evidence row would hide the misses before it: that row must not exist.
     const first = since === undefined ? Infinity : attempt(() => {
@@ -382,43 +419,57 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
       try { return evidenceRows(id, spec).reduce((m, r) => Math.min(m, r._t), Infinity); } finally { wide = false; }
     }, Infinity);
     if (first < since) unknown.add(`evidenceSince ${new Date(since).toISOString()} is later than its first evidence row ${new Date(first).toISOString()}`);
-    const broken = attempt(() => failures(id, spec));
+    const broken = [];
+    let unread = false; // a failure source could not be fully read
+    attempt(() => { try { failures(id, spec, broken); } catch (e) { unread = true; throw e; } });
     const trig = attempt(() => refine(spec, triggerEvents(id, spec), since));
     const last = rows.reduce((m, r) => Math.max(m, r._t), -Infinity);
-    const missing = trig.length ? uncovered(spec, trig, rows) : null;
-    // D4: the run log starts after the uncovered trigger, so its run line may have rotated away: unknown, not dormant.
-    const kept = missing && spec.evidence.startsWith('runs') ? attempt(() => runLog().first, Infinity) : Infinity;
-    if (missing && missing._t < kept && Number.isFinite(kept)) unknown.add(`trigger ${missing.id} at ${ymd(missing._t)} is older than the oldest kept run line (${ymd(kept)})`);
-    if (id.startsWith('hook:') && settingsErr) unknown.add(settingsErr);
-    if (unknown.size) return { state: 'UNKNOWN', text: [...unknown].join('; ') };
+    const missing = trig.length ? uncovered(spec, trig, rows) : [];
+    // D4: a trigger before the first kept run line cannot be judged, its run line may have rotated away.
+    const logStart = missing.length && spec.evidence.startsWith('runs') ? attempt(() => runLog().first, Infinity) : Infinity;
+    const judged = Number.isFinite(logStart) ? missing.filter((t) => t._t >= logStart) : missing;
+    // A hook's wiring and hook numbers come from settings.json: unread, the class can vouch for neither.
+    const blind = id.startsWith('hook:') && settingsErr !== null;
+    if (blind) unknown.add(settingsErr);
+    const designed = spec.class === BY_DESIGN && !inMap && !blind;
+    // The class cannot vouch for an absence of failures when a source was not fully read and none was kept.
+    if (unknown.size && (!designed || (unread && !broken.length))) return { state: 'UNKNOWN', text: [...unknown].join('; ') };
     if (id.startsWith('hook:') && !wired.has(split(id)[1])) return { state: 'BROKEN', text: 'not wired in settings.json' };
     if (broken.length) {
       const b = broken.reduce((x, y) => (y._t > x._t ? y : x));
       return { state: 'BROKEN', text: `${b.text} on ${ymd(b._t)}${broken.length > 1 ? ` (+${broken.length - 1} more)` : ''}` };
     }
+    const live = () => ({ state: 'OK', text: `live (last ${ymd(last)})` });
+    if (designed) return rows.length ? live() : { state: 'IDLE-BY-DESIGN', text: spec.reason.trim().replace(/\s+/g, ' ') };
     const request = split(spec.trigger)[0] === 'request';
-    if (missing) return { state: 'DORMANT', text: `${request ? 'request' : 'trigger'} ${missing.id} at ${ymd(missing._t)} has no run` };
-    if (!trig.length && (last === -Infinity || Math.floor((now - last) / DAY) > spec.maxAgeDays)) {
+    const newest = judged.at(-1);
+    if (newest) return { state: 'DORMANT', text: `${request ? 'request' : 'trigger'} ${newest.id} at ${ymd(newest._t)} has no run` };
+    const recent = last !== -Infinity && Math.floor((now - last) / DAY) <= spec.maxAgeDays;
+    // Anything still uncovered is older than the log: a recent run drops it, without one it is reported and passes.
+    const old = missing.at(-1);
+    if (old && !recent) return { state: 'STALE-TRIGGER', text: `trigger older than the log window (${old.id} at ${ymd(old._t)}, the log starts ${ymd(logStart)})` };
+    if (!trig.length && !recent) {
       const lastRun = last === -Infinity ? 'none' : ymd(last);
       if (request) return { state: 'IDLE', text: `not requested in the last ${spec.maxAgeDays} days (last run: ${lastRun})` };
       return { state: 'DORMANT', text: `trigger not yet met and no run in the last ${spec.maxAgeDays} days (last: ${lastRun})` };
     }
-    return { state: 'OK', text: `live (last ${ymd(last)})` };
+    return live();
   };
 
   const exceptions = readExceptions(path.join(claude, 'kaizen', 'liveness-exceptions.json'), ymd(now));
   let owners = {};
   try { owners = JSON.parse(fs.readFileSync(path.join(claude, 'kaizen', 'liveness-owners.json'), 'utf8')) || {}; } catch { /* optional */ }
-  const counts = { total: ids.length, live: 0, dormant: 0, broken: 0, unknown: 0, excepted: 0, idle: 0 };
+  const counts = { total: ids.length, live: 0, dormant: 0, broken: 0, unknown: 0, excepted: 0, idle: 0, [BY_DESIGN]: 0, 'stale-trigger': 0 };
   const idle = [];
   const lines = ids.map((id) => {
     let r = evaluate(id);
     const x = exceptions.get(id);
     if (r.state === 'IDLE') idle.push(id);
-    if (x && r.state !== 'OK' && r.state !== 'IDLE') { counts.excepted++; r = { state: 'EXCEPTION', text: `until ${x.until}, "${x.words}"` }; } else counts[r.state === 'OK' ? 'live' : r.state.toLowerCase()]++;
-    return `${r.state} liveness-${id}: ${r.text}${r.state === 'OK' || r.state === 'IDLE' ? '' : ` (owner: ${owners[id] || 'none'})`}`;
+    if (x && !PASSING.has(r.state)) { counts.excepted++; r = { state: 'EXCEPTION', text: `until ${x.until}, "${x.words}"` }; } else counts[r.state === 'OK' ? 'live' : r.state.toLowerCase()]++;
+    return `${r.state} liveness-${id}: ${r.text}${PASSING.has(r.state) ? '' : ` (owner: ${owners[id] || 'none'})`}`;
   });
-  const summary = `liveness: ${counts.live}/${counts.total} live, ${counts.dormant} dormant, ${counts.broken} broken, ${counts.unknown} unknown${counts.excepted ? `, ${counts.excepted} excepted` : ''}${idle.length ? `, ${idle.length} idle (${idle.join(', ')})` : ''}${noHook.size ? `, ${noHook.size} calls reached no hook` : ''} (${Date.now() - started} ms)${noTranscripts ? ' (no transcripts yet)' : ''}`;
+  const passed = [BY_DESIGN, 'stale-trigger'].map((k) => (counts[k] ? `, ${counts[k]} ${k}` : '')).join('');
+  const summary = `liveness: ${counts.live}/${counts.total} live, ${counts.dormant} dormant, ${counts.broken} broken, ${counts.unknown} unknown${counts.excepted ? `, ${counts.excepted} excepted` : ''}${idle.length ? `, ${idle.length} idle (${idle.join(', ')})` : ''}${passed}${noHook.size ? `, ${noHook.size} calls reached no hook` : ''} (${Date.now() - started} ms)${noTranscripts ? ' (no transcripts yet)' : ''}`;
   return { lines, summary, counts, idle, ok: !counts.dormant && !counts.broken && !counts.unknown };
 }
 

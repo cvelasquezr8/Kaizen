@@ -17,8 +17,9 @@
 //
 // Usage: node checks/doctor.mjs [--home <dir>] [--kaizen <dir>] [--project <dir>]   (default: the home folder and the repo root)
 //        --project <dir>: MCP servers also count from <dir>/.mcp.json (a project entry overrides the user entry of the same name).
-// `liveness` runs checks/liveness.mjs from the Kaizen folder (7-day window): OK when every component is live, excepted or
-// idle (nobody asked for it; one `IDLE <n>: <ids>` line names them, OK or not),
+// `liveness` runs checks/liveness.mjs from the Kaizen folder (7-day window): OK when no component is broken, dormant or
+// unknown. Excepted, idle-by-design and stale-trigger ones pass, and so do idle ones (nobody asked for it; one
+// `IDLE <n>: <ids>` line names them, OK or not),
 // BROKEN when one is not (each non-OK component line follows it), UNKNOWN when the check cannot run, BROKEN when the file is
 // missing or cannot be loaded (a broken install).
 // Exit:  1 any item BROKEN, else 5 when only required external tools are missing (besides liveness), else 4 when liveness is
