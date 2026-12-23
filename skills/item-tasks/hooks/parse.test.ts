@@ -3,9 +3,12 @@ import { expect, test } from 'claude-code/testing'
 import {
   bandRows,
   formatCountdown,
+  formatHost,
   groupRows,
   idFromPrompt,
   idFromTitle,
+  loadBetween,
+  parseHost,
   parseItems,
   parseTable,
   parseTestRun,
@@ -374,4 +377,68 @@ test('a prompt with no block gives the same answer as before', () => {
   expect(idFromPrompt('a < b and 1 > 0, then other-item', ITEMS)).toBe('102')
   expect(idFromPrompt('a </system-reminder> stray close, 102', ITEMS)).toBe('102')
   expect(idFromPrompt('no item here', ITEMS)).toBeUndefined()
+})
+
+test('parseHost reads memory in kB and the raw load sample from one line', () => {
+  const line = '33972215808 13350211584 466820019531 134425177300523008'
+  const sample = { totalKb: 33175992, freeKb: 13037316, idle: 466820019531, stamp: Number('134425177300523008') }
+
+  expect(parseHost(line)).toEqual(sample)
+  expect(parseHost(`  ${line} \r\n`)).toEqual(sample)
+  expect(parseHost('2048 0 0 0')).toEqual({ totalKb: 2, freeKb: 0, idle: 0, stamp: 0 })
+})
+
+test('parseHost rejects an impossible or unreadable line', () => {
+  const bad = [
+    '',
+    '  \r\n',
+    'Add-Type : Cannot add type',
+    'a b c d',
+    '2048 1024 5',
+    '2048 1024 5 6 7',
+    '2048 4096 5 6',
+    '0 0 5 6',
+    '2048 -1 5 6',
+    '2048 1024 -1 6',
+    '2048 1024 5 -6',
+    '2048 1024 x 6',
+    '2048 1024 12,5 6',
+    '2048 1024 5 Infinity',
+  ]
+
+  for (const line of bad) {
+    expect(parseHost(line)).toBeNull()
+  }
+})
+
+const BEFORE = { idle: 1_000_000_000, stamp: 5_000_000_000 }
+
+// The sample `ticks` later, of which `idle` were spent idle.
+const later = (ticks: number, idle: number) => ({ idle: BEFORE.idle + idle, stamp: BEFORE.stamp + ticks })
+
+test('loadBetween is the share of the time between two samples that was not idle', () => {
+  expect(loadBetween(BEFORE, later(300_000_000, 225_000_000))).toBe(25)
+})
+
+test('loadBetween has no load without an earlier sample that is recent enough', () => {
+  expect(loadBetween(null, BEFORE)).toBeNull()
+  expect(loadBetween(undefined, BEFORE)).toBeNull()
+  expect(loadBetween(BEFORE, later(0, 0))).toBeNull()
+  expect(loadBetween(BEFORE, later(-300_000_000, 0))).toBeNull()
+  expect(loadBetween(BEFORE, later(3_000_000_000, 1_500_000_000))).toBe(50)
+  expect(loadBetween(BEFORE, later(3_000_000_001, 1_500_000_000))).toBeNull()
+})
+
+test('loadBetween stays within 0 and 100', () => {
+  expect(loadBetween(BEFORE, later(300_000_000, 310_000_000))).toBe(0)
+  expect(loadBetween(BEFORE, later(300_000_000, -10_000_000))).toBe(100)
+})
+
+test('formatHost shows free and total memory in whole GiB and the load in whole percent', () => {
+  expect(formatHost({ totalKb: 33175992, freeKb: 18874368, cpu: 12.4 })).toEqual({
+    memory: '18/32 GB RAM',
+    cpu: 'CPU 12%',
+  })
+  expect(formatHost({ totalKb: 16777216, freeKb: 0, cpu: 12.5 })).toEqual({ memory: '0/16 GB RAM', cpu: 'CPU 13%' })
+  expect(formatHost({ totalKb: 16777216, freeKb: 1572864, cpu: null })).toEqual({ memory: '2/16 GB RAM', cpu: null })
 })

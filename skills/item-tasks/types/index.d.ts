@@ -39,6 +39,8 @@ declare module 'claude-code' {
       clockNow: number
       // The totals of the last test run a shell tool finished; null before any.
       tests: Shaped<{ passed: number; failed: number } | null>
+      // The machine's memory in kB and processor load in percent (null without an earlier sample); null off Windows or when the reading failed.
+      host: Shaped<{ totalKb: number; freeKb: number; cpu: number | null } | null>
       // True while the floating card over the chat is shown; the Table button toggles it.
       isCardOpen: boolean
     }

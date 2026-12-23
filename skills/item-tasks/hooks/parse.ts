@@ -327,3 +327,60 @@ export const bandRows = <T extends { plugin: string }>(rows: readonly T[], first
 
   return [...shown.filter(row => nameOf(row) === first), ...shown.filter(row => nameOf(row) !== first)]
 }
+
+// Physical memory in kB, and the processors' idle-time counter with its timestamp, both in 100 ns ticks.
+type HostSample = { totalKb: number; freeKb: number; idle: number; stamp: number }
+
+const isHostSample = ({ totalKb, freeKb, idle, stamp }: HostSample) =>
+  [totalKb, freeKb, idle, stamp].every(Number.isFinite) &&
+  totalKb > 0 &&
+  freeKb >= 0 &&
+  freeKb <= totalKb &&
+  idle >= 0 &&
+  stamp >= 0
+
+// One line: total and available physical memory in bytes, the idle-time counter and its timestamp.
+// The timestamp exceeds 2^53, but only differences of it are used and Number is precise enough for those.
+export const parseHost = (stdout: string): HostSample | null => {
+  const fields = stdout.trim().split(/\s+/)
+  const [total = Number.NaN, free = Number.NaN, idle = Number.NaN, stamp = Number.NaN] = fields.map(Number)
+  const sample = { totalKb: total / 1024, freeKb: free / 1024, idle, stamp }
+
+  return fields.length === 4 && isHostSample(sample) ? sample : null
+}
+
+// A sample with the clock time it was taken at and the load it gave.
+type StoredHost = HostSample & { at: number; cpu: number | null }
+
+// The stored reading that sessions share, or null when the value is not one.
+export const parseStoredHost = (value: unknown): StoredHost | null => {
+  const held = (value ?? {}) as StoredHost
+  const isLoad = held.cpu === null || (Number.isFinite(held.cpu) && held.cpu >= 0 && held.cpu <= 100)
+
+  return Number.isFinite(held.at) && isLoad && isHostSample(held) ? held : null
+}
+
+// Five minutes in 100 ns ticks: against an older sample the load would average too long a time.
+const MAX_SAMPLE_GAP = 3_000_000_000
+
+// The average processor load between two samples, in percent; null without a usable earlier one.
+export const loadBetween = (
+  previous: Pick<HostSample, 'idle' | 'stamp'> | null | undefined,
+  next: Pick<HostSample, 'idle' | 'stamp'>,
+) => {
+  const elapsed = previous ? next.stamp - previous.stamp : 0
+
+  if (!previous || elapsed <= 0 || elapsed > MAX_SAMPLE_GAP) {
+    return null
+  }
+
+  return Math.min(100, Math.max(0, 100 * (1 - (next.idle - previous.idle) / elapsed)))
+}
+
+const toGib = (kb: number) => Math.round(kb / 1_048_576)
+
+// The band texts of a host reading: free before total memory, and no load text without a load.
+export const formatHost = ({ totalKb, freeKb, cpu }: { totalKb: number; freeKb: number; cpu: number | null }) => ({
+  memory: `${toGib(freeKb)}/${toGib(totalKb)} GB RAM`,
+  cpu: cpu === null ? null : `CPU ${Math.round(cpu)}%`,
+})
