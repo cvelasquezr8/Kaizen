@@ -9,9 +9,9 @@ import { canonPath, defaultHubDir, readRecords } from '../hub/records.mjs';
 
 // State word of a State cell to the key that counts it.
 const COUNT_KEYS = { done: 'done', 'in progress': 'inProgress', question: 'question', blocked: 'blocked', pending: 'pending', dropped: 'dropped', other: 'other' };
-// The text in the first parentheses, which may hold one more pair.
-const NOTE = /\(((?:[^()]|\([^()]*\))*)\)/;
 const CLOSED_FOR_MS = 12 * 3600 * 1000;
+// How far after `now` a close may be dated: the log is read after `now` is taken, and clocks drift a little.
+const AHEAD_MS = 60 * 1000;
 const EVENT_TAIL = 50;
 
 // Signal 0 sends nothing: it only asks whether the process exists. EPERM means it does, under another user.
@@ -24,6 +24,20 @@ const gb = (bytes) => Math.round((bytes / 1024 ** 3) * 10) / 10;
 const orMissing = (read, fallback) => { try { return read(); } catch (e) { if (e.code === 'ENOENT') return fallback; throw e; } };
 const readText = (file) => orMissing(() => fs.readFileSync(file, 'utf8'), null);
 const codeError = (code, message) => Object.assign(new Error(message), { code });
+
+// The text inside the first parentheses, whatever they nest; '' when there are none or they are never closed.
+function noteOf(cell) {
+  const open = cell.indexOf('(');
+  let depth = 0;
+  for (let i = open; i >= 0 && i < cell.length; i += 1) {
+    if (cell[i] === '(') depth += 1;
+    else if (cell[i] === ')') {
+      depth -= 1;
+      if (depth === 0) return cell.slice(open + 1, i).trim();
+    }
+  }
+  return '';
+}
 
 // The task table of a board text as `{ rows, counts, stray }`, or null when it has none. What was skipped or looks wrong is
 // added to `warnings` after `prefix`: a row cut short is a half-saved board, a long one holds an unescaped pipe.
@@ -48,7 +62,7 @@ function parseBoard(text, warnings, prefix = '') {
       id: taskId(row[columns.task]) ?? '',
       task: row[columns.task],
       state,
-      note: NOTE.exec(row[columns.state])?.[1].trim() ?? '',
+      note: noteOf(row[columns.state]),
       validator: row[columns.validator] ?? '',
       expected: row[expected] ?? '',
       detail: row[detail] ?? '',
@@ -66,8 +80,9 @@ function parseBoard(text, warnings, prefix = '') {
 function readEvents(itemDir, warnings) {
   const events = [];
   let bad = 0;
-  for (const line of (readText(path.join(itemDir, 'hub', 'events.jsonl')) ?? '').split(/\r?\n/)) {
-    if (!line.trim()) continue;
+  // Blank lines at the very end are not lines; a blank one before the end is a bad one.
+  const text = (readText(path.join(itemDir, 'hub', 'events.jsonl')) ?? '').trimEnd();
+  for (const line of text ? text.split(/\r?\n/) : []) {
     try {
       const { time, event, task } = JSON.parse(line);
       if ([time, event, task].every((v) => typeof v === 'string')) events.push({ time, event, task });
@@ -112,7 +127,9 @@ function eventsByTask(events) {
 function closedWorkers(tasks, recorded, now) {
   const workers = [];
   for (const [key, { last, opened }] of tasks) {
-    if (recorded.has(key) || last.event !== 'close' || !(now - Date.parse(last.time) < CLOSED_FOR_MS)) continue;
+    const age = now - Date.parse(last.time);
+    // A time that does not parse gives no age and fails both bounds.
+    if (recorded.has(key) || last.event !== 'close' || !(age >= -AHEAD_MS && age < CLOSED_FOR_MS)) continue;
     const elapsedMs = opened === null ? null : Date.parse(last.time) - Date.parse(opened);
     workers.push({ task: last.task, pane: 'closed', col: null, row: null, opened, closed: last.time, elapsedMs });
   }
@@ -122,7 +139,8 @@ function closedWorkers(tasks, recorded, now) {
 // A pane task as the board and the report files name it: without the item prefix, and with a `-r<n>` correction round apart.
 function workerId(task, itemId) {
   const prefix = `${itemId}-`;
-  const [, base, round = null] = /^(.*?)(?:-r(\d+))?$/.exec(itemId && task.startsWith(prefix) ? task.slice(prefix.length) : task);
+  // With the `s` flag the pattern matches any string, one with a line break included.
+  const [, base, round = null] = /^(.*?)(?:-r(\d+))?$/s.exec(itemId && task.startsWith(prefix) ? task.slice(prefix.length) : task);
   return { base, round };
 }
 

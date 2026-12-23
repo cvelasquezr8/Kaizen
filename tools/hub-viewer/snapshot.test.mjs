@@ -23,9 +23,9 @@ const editRecord = (fx, task, changes) => {
   const file = path.join(fx.hubDir, `${task.toLowerCase()}.json`);
   fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), ...changes }));
 };
-const filesUnder = (dir) => fs.readdirSync(dir, { recursive: true }).sort().map((name) => {
+const filesUnder = (dir) => ['.', ...fs.readdirSync(dir, { recursive: true }).sort()].map((name) => {
   const stat = fs.statSync(path.join(dir, name));
-  return [name, stat.isDirectory() ? 'dir' : stat.size, stat.isDirectory() ? 0 : stat.mtimeMs];
+  return [name, stat.isDirectory() ? 'dir' : stat.size, stat.mtimeMs];
 });
 
 test('board counts', (t) => {
@@ -40,7 +40,8 @@ test('board counts', (t) => {
 });
 
 test('state, note and id', (t) => {
-  const { rows } = snap(setup(t)).board;
+  const fx = setup(t);
+  const { rows } = snap(fx).board;
   assert.deepEqual(rows[1], {
     id: 'T2', task: '🆕 T2 Add pane', state: 'in progress', note: 'half way',
     validator: 'node pane', expected: 'pane', detail: 'second', updated: '2026-01-02',
@@ -48,6 +49,23 @@ test('state, note and id', (t) => {
   assert.deepEqual([rows[2].state, rows[2].note], ['question', 'which port?']);
   assert.deepEqual([rows[0].state, rows[0].note], ['done', '']);
   assert.deepEqual([rows[6].state, rows[6].task], ['other', 'T7 <b>Odd</b>']);
+
+  fx.writeBoard([
+    '| Task | State |',
+    '| --- | --- |',
+    '| T1 | blocked (waiting for review (API (v2))) |',
+    '| T2 | blocked (a (b (c)) d) |',
+    '| T3 | blocked (cut (x) |',
+    '| T4 | **Done** |',
+    '| T5 | In Progress (half) |',
+  ].join('\n'));
+  assert.deepEqual(snap(fx).board.rows.map((r) => [r.state, r.note]), [
+    ['blocked', 'waiting for review (API (v2))'],
+    ['blocked', 'a (b (c)) d'],
+    ['blocked', ''],
+    ['done', ''],
+    ['in progress', 'half'],
+  ]);
 });
 
 test('stray rows', (t) => {
@@ -79,6 +97,8 @@ test('audit', (t) => {
   // A warning of the audit board says so, to tell it from the same one of the board.
   fs.writeFileSync(path.join(fx.itemDir, 'AUDIT.md'), '| Task | State |\n| --- | --- |\n| A1 Tests | done | extra |\n');
   assert.deepEqual(snap(fx).warnings, ['audit: 1 long row']);
+  fs.writeFileSync(path.join(fx.itemDir, 'AUDIT.md'), '| Task | State |\n| --- | --- |\n| A1 Tests | done |\n| A2 |\n\n| A3 Late | pending |\n');
+  assert.deepEqual(snap(fx).warnings, ['audit: 1 short row skipped', 'audit: 1 row outside the table']);
 });
 
 test('live worker', (t) => {
@@ -128,6 +148,19 @@ test('closed worker', (t) => {
   );
   const unopened = workerOf(result, '777-T8');
   assert.deepEqual([unopened.opened, unopened.elapsedMs], [null, null]);
+
+  const base = setup(t);
+  const listed = () => snap(base).workers.map((w) => [w.task, w.pane]);
+  // A record hides its own close.
+  base.appendEvent('777-T2', 'close', 1);
+  assert.deepEqual(listed(), [['777-T2', 'live'], ['777-T1', 'closed']]);
+  // A close may be a little ahead of `now`, not far ahead.
+  base.appendEvent('777-T3', 'close', -0.5);
+  base.appendEvent('777-T4', 'close', -60);
+  assert.deepEqual(listed(), [['777-T2', 'live'], ['777-T3', 'closed'], ['777-T1', 'closed']]);
+  // A task with a line break is a task like any other.
+  base.appendEvent('777-T9\nretry', 'close', 5);
+  assert.deepEqual(listed(), [['777-T2', 'live'], ['777-T3', 'closed'], ['777-T9\nretry', 'closed'], ['777-T1', 'closed']]);
 });
 
 test('board join', (t) => {
@@ -189,6 +222,11 @@ test('events', (t) => {
   fs.appendFileSync(eventsFile(fx), 'null\n{"time":1,"event":"open","task":"777-T1"}\n');
   assert.deepEqual(snap(fx).warnings, ['3 bad event lines']);
 
+  fs.writeFileSync(eventsFile(fx), `${line(1)}\n \t \n${line(2)}\n`);
+  assert.deepEqual(snap(fx).warnings, ['1 bad event line']);
+  fs.writeFileSync(eventsFile(fx), `${line(1)}\n\n  \r\n\n`);
+  assert.deepEqual(snap(fx).warnings, []);
+
   fs.rmSync(eventsFile(fx));
   const none = snap(fx);
   assert.deepEqual([none.events, none.warnings], [[], []]);
@@ -231,6 +269,9 @@ test('nothing written', (t) => {
   const fx = setup(t);
   fx.writeBrokenRecord('777-t9.json');
   fs.writeFileSync(path.join(fx.itemDir, 'AUDIT.md'), '| Task | State |\n| --- | --- |\n| A1 Tests | done |\n');
+  // With every folder dated in the past, a file created and removed again would show.
+  const past = new Date('2020-01-01T00:00:00Z');
+  for (const [name, size] of filesUnder(fx.root)) if (size === 'dir') fs.utimesSync(path.join(fx.root, name), past, past);
   const before = filesUnder(fx.root);
   assert.equal(snap(fx).workers.length, 2);
   assert.equal(snap(fx).workers.length, 2);
@@ -310,6 +351,11 @@ test('dead process', (t) => {
   assert.deepEqual(panes(), ['dead', 'orphan']);
   editRecord(fx, '777-T2', { shellPid: process.pid, claudePid: process.pid });
   assert.deepEqual(panes(), ['live', 'orphan']);
+
+  // A process of another user answers EPERM: it exists.
+  editRecord(fx, '777-T2', { shellPid: exited, claudePid: exited });
+  t.mock.method(process, 'kill', () => { throw Object.assign(new Error('not permitted'), { code: 'EPERM' }); });
+  assert.equal(panes()[0], 'live');
 });
 
 test('join fallbacks', (t) => {
