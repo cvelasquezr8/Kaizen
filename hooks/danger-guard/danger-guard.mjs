@@ -38,6 +38,8 @@ const QUOTED_OR_COMMENT = /'(?:[^']|'')*'|"(?:[^"]|"")*"|\/\*[\s\S]*?\*\//g;
 const hollow = (text) => text.replace(QUOTED_OR_COMMENT, (m) => (m[0] === '/' ? ' ' : m[0] + m[0])); // text in a literal or comment is not SQL
 
 const OWNER_RULES = new Set(['push', 'force-push', 'process-kill']); // their hatch reason must quote the owner
+// The finding for a delete of a path whose state cannot be read: it is logged under delete-unrecoverable, as a critical rule of its own.
+const UNREADABLE = 'delete-unreadable';
 const isPid = (s) => /^[1-9]\d*$/.test(s);
 const baseName = (w) => w.replace(/^.*[\\/]/, '').toLowerCase().replace(/\.(exe|cmd|bat|com)$/, '');
 const KILL_WORDS = new Set(['taskkill', 'kill', 'pkill', 'killall', 'stop-process', 'spps', 'invoke-cimmethod', 'invoke-wmimethod', 'icim', 'iwmi']);
@@ -161,9 +163,15 @@ function gitOut(cwd, args) {
   throw new Error(`git ${args[0]} failed: ${r.stderr.trim().slice(0, 200)}`);
 }
 
+// The lstat of a target: undefined when nothing is there, { unreadable: <error code> } when its state cannot be read (Windows answers
+// EISDIR for a Linux symlink over a WSL share).
+function lstatOf(abs) {
+  try { return fs.lstatSync(abs, { throwIfNoEntry: false }); } catch (e) { return { unreadable: e.code ?? 'no error code' }; }
+}
+
 // One named file that git tracks and has no uncommitted change in: `git checkout` brings it back.
-function recoverable(cwd, abs) {
-  if (!fs.lstatSync(abs, { throwIfNoEntry: false })?.isFile()) return false; // a folder lists its files; a missing file has nothing to delete
+function recoverable(cwd, abs, stat) {
+  if (!stat?.isFile()) return false; // a folder lists its files; a missing file has nothing to delete
   const tracked = gitOut(cwd, ['ls-files', '-z', '--', abs]);
   if (tracked === null || tracked.split('\0').filter(Boolean).length !== 1) return false;
   return gitOut(cwd, ['status', '--porcelain=v1', '-z', '--', abs]) === '';
@@ -192,7 +200,7 @@ function analyze(ctx) {
   const add = (rule, verdict, reason, recover, subject, trigger) => {
     const line = OWNER_RULES.has(rule) ? `# kaizen-allow ${rule}: "<owner words>", the owner's own words in quotes` : `"# kaizen-allow ${rule}: <reason>"`;
     const exception = isMain ? ` With the owner's agreement the main thread may start the command with the line ${line}.` : '';
-    if (!found.has(rule)) found.set(rule, { verdict, reason, recover: `${recover}${verdict === 'info' ? '' : exception}`, subject, trigger });
+    if (!found.has(rule)) found.set(rule, { verdict, reason, recover: `${recover}${verdict === 'info' || rule === UNREADABLE ? '' : exception}`, subject, trigger });
   };
   if (parsed.unknown) add('unknown-command', 'ask', 'The command runs another command line this guard cannot read.', 'run the plain command without the wrapper, or ask the owner.');
 
@@ -234,7 +242,11 @@ function analyze(ctx) {
     if (targets.length && !outside.length) return; // everything is inside the scratchpad or the temp folder
     const subject = outside[0]?.p ?? undefined;
     if (recursive) return add('recursive-delete', 'deny', 'Recursive delete of a folder outside the scratchpad directory.', 'delete only inside the scratchpad directory, or move the folder to a backup instead of deleting it.', subject);
-    if (!globbed && outside.length && outside.every(({ p }) => p && !GLOB.test(p) && !UNRESOLVED.test(p) && recoverable(start, p))) {
+    // every named path is read before git is asked, so an unreadable one is found wherever it stands on the line
+    const stats = outside.map(({ p }) => (p && !GLOB.test(p) && !UNRESOLVED.test(p) ? lstatOf(p) : null));
+    const unread = stats.find((s) => s?.unreadable)?.unreadable;
+    if (unread) return add(UNREADABLE, 'deny', `Delete of a path whose state cannot be read (lstat failed: ${unread}), so git cannot be shown to restore it.`, 'find out why the path cannot be read, move it to a backup instead of deleting it, or stop and ask the owner; no allow line opens this case.', subject);
+    if (!globbed && outside.length && outside.every(({ p }, i) => stats[i] && recoverable(start, p, stats[i]))) {
       return add('delete-recoverable', 'info', 'Delete of one tracked file with no uncommitted changes (git checkout restores it).', '', subject);
     }
     add('delete-unrecoverable', 'deny', 'Delete of a file git cannot restore: untracked, modified, a folder, a pattern or an unnamed target.', 'name one tracked file with no uncommitted changes, move it to a backup, or delete inside the scratchpad directory.', subject);
@@ -459,10 +471,11 @@ function analyze(ctx) {
 }
 
 const memo = new WeakMap();
-const rules = NAMES.map((name) => ({
-  name,
+const rules = [...NAMES, UNREADABLE].map((name) => ({
+  name: name === UNREADABLE ? 'delete-unrecoverable' : name,
   hatchValid: OWNER_RULES.has(name) ? ownerQuote : undefined,
-  critical: name === 'subagent-process-kill', // a worker never kills by name or tree, in any mode, with no hatch
+  // a worker never kills by name or tree, and a path that cannot be read is never deleted: in any mode, with no hatch and no allowlist
+  critical: name === 'subagent-process-kill' || name === UNREADABLE,
   enforce: name === 'process-kill', // the main thread is denied even while the guard is in log mode
   // the owner's quoted allow line still works after earlier strikes: a kill inside WSL has no other way out
   ownerOverCap: name === 'process-kill',

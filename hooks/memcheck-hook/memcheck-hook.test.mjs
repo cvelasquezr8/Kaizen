@@ -162,10 +162,12 @@ const freshHome = (t) => {
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   return home;
 };
-const runLines = (home) => {
+const allRunLines = (home) => {
   const file = path.join(home, 'logs', 'runs.jsonl');
   return fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
 };
+// The line each call writes when it ends. A call that goes to the queue also has an earlier `waiting` line, tested at the end of this file.
+const runLines = (home) => allRunLines(home).filter((l) => l.queue !== 'waiting');
 
 test('every call leaves one run line with its session and tool_use_id, whatever the verdict', (t) => {
   const cases = [
@@ -988,4 +990,65 @@ test('a waiter that never reached the head is judged with the reservation: short
       assert.doesNotMatch(reason, /coordinat/i);
     }
   }
+});
+
+// ---- the run line of a waiting call ----------------------------------------------------------------------------------
+
+test('a hook killed while it waits still leaves one run line, with its tool_use_id', async (t) => {
+  const home = freshHome(t);
+  const p = spawn(process.execPath, [script, '--need', '100000'], { env: withEnv(home, { KAIZEN_MEMCHECK_DEADLINE_MS: '30000' }), stdio: ['pipe', 'ignore', 'ignore'] });
+  t.after(() => p.kill('SIGKILL'));
+  const closed = new Promise((resolve) => p.on('close', resolve));
+  p.stdin.end(JSON.stringify(call('s-k')));
+  await ticketAppears(home);
+  assert.equal(ticketsIn(home).length, 1, 'waiting');
+  p.kill('SIGKILL');
+  await closed;
+  const lines = allRunLines(home);
+  assert.deepEqual(lines.map((l) => [l.component, l.session, l.toolUseId, l.queue]), [['memcheck-hook', 's-k', 'toolu_s-k', 'waiting']]);
+});
+
+test('a call that waits and ends leaves the waiting line and then the exit line, with the same ids', async (t) => {
+  const home = freshHome(t);
+  const file = path.join(home, 'free-gb.txt');
+  fs.writeFileSync(file, '1');
+  const e = withEnv(home, { KAIZEN_MEMCHECK_DEADLINE_MS: '20000', KAIZEN_MEMCHECK_FAKE_FREE_FILE: file });
+  delete e.KAIZEN_MEMCHECK_FAKE_FREE_GB;
+  const pending = runAsync(call('s-w'), ['--need', '6'], e);
+  await ticketAppears(home);
+  fs.writeFileSync(file, '12');
+  const r = await pending;
+  assert.equal(r.status, 0, r.stderr);
+  const lines = allRunLines(home);
+  assert.deepEqual(lines.map((l) => [l.session, l.toolUseId, l.queue]), [['s-w', 'toolu_s-w', 'waiting'], ['s-w', 'toolu_s-w', 'admitted']]);
+  assert.equal('waitedMs' in lines[0], false);
+});
+
+test('a call that never goes to the queue leaves exactly one run line, with no waiting line', (t) => {
+  const cases = [
+    ['a light call', { ...bash('ls'), session_id: 's-l', tool_use_id: 'toolu_l' }, undefined],
+    ['input that cannot be read', 'not json', undefined],
+    ['a paused call', call('s-p'), 'denied'],
+  ];
+  for (const [name, input, queue] of cases) {
+    const home = freshHome(t);
+    writeTurns(home, { sessions: [paused('s-p')] });
+    run(input, ['--need', '100000'], withEnv(home));
+    assert.deepEqual(allRunLines(home).map((l) => [l.component, l.queue]), [['memcheck-hook', queue]], name);
+  }
+});
+
+test('a hook killed before it joins the queue has already left its waiting line', async (t) => {
+  const home = freshHome(t);
+  fs.mkdirSync(queueOf(home), { recursive: true });
+  fs.writeFileSync(path.join(queueOf(home), 'queue.lock'), 'someone.else'); // fresh: the hook cannot take a ticket while it is there
+  const p = spawn(process.execPath, [script, '--need', '0'], { env: withEnv(home), stdio: ['pipe', 'ignore', 'ignore'] });
+  t.after(() => p.kill('SIGKILL'));
+  const closed = new Promise((resolve) => p.on('close', resolve));
+  p.stdin.end(JSON.stringify(call('s-q')));
+  for (let i = 0; i < 200 && !allRunLines(home).length; i++) await sleepMs(50);
+  p.kill('SIGKILL');
+  await closed;
+  assert.equal(ticketsIn(home).length, 0, 'no ticket was taken');
+  assert.deepEqual(allRunLines(home).map((l) => [l.toolUseId, l.queue]), [['toolu_s-q', 'waiting']]);
 });

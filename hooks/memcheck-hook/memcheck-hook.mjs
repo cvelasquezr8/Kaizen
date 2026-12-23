@@ -22,6 +22,8 @@
 // hook that stays silent still shows it ran; a call that reached the queue adds the outcome (queue: admitted, denied or open), the time
 // waited and, for an open outcome, the reason (the error message), or, for a denied one, the cause (paused, early-stop, memory,
 // session or queue). A line that cannot be written is noted on stderr and changes nothing.
+// A call that goes to the queue also leaves a first line (queue: waiting) before it can wait, because a killed or cancelled hook never
+// runs its exit handler. Both lines carry the same session and tool_use_id: they are one run.
 // KAIZEN_MEMCHECK_DEADLINE_MS shortens the 540 s budget (never lengthens it) and is read only with KAIZEN_GUARD_TEST=1; tests only.
 // The other test switches are in ramqueue.mjs.
 import fs from 'node:fs';
@@ -53,14 +55,15 @@ let outcome = null; // admitted | denied | open
 let reason = null; // why a fail-open happened
 let cause = null; // why a call was denied: one fixed word, never free text
 const startedAt = Date.now();
+const runLine = (fields) => logRun('memcheck-hook', {
+  session: input?.session_id,
+  toolUseId: typeof input?.tool_use_id === 'string' ? input.tool_use_id : null,
+  ms: Math.round(performance.now()),
+  ...fields,
+});
 process.on('exit', () => {
   if (ticket && !admitted) remove(ticket.id); // an error, a deny or a fail-open leaves no waiter behind
-  logRun('memcheck-hook', {
-    session: input?.session_id,
-    toolUseId: typeof input?.tool_use_id === 'string' ? input.tool_use_id : null,
-    ms: Math.round(performance.now()),
-    ...(outcome ? { queue: outcome, waitedMs: Date.now() - startedAt, ...(reason ? { reason: reason.slice(0, 200) } : {}), ...(cause ? { cause } : {}) } : {}),
-  });
+  runLine(outcome ? { queue: outcome, waitedMs: Date.now() - startedAt, ...(reason ? { reason: reason.slice(0, 200) } : {}), ...(cause ? { cause } : {}) } : {});
 });
 
 const failOpen = (message, why = message) => {
@@ -200,6 +203,7 @@ const denyPaused = (pause) => deny('paused', pauseReason(pause));
 function gate() {
   const pause = pauseNow();
   if (pause) return denyPaused(pause);
+  runLine({ queue: 'waiting' }); // a hook killed or cancelled from here on never runs its exit handler
   try {
     ticket = enqueue({
       session: input.session_id,

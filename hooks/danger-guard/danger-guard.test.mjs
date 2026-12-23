@@ -292,6 +292,71 @@ test('recoverable deletion: one named tracked file with no uncommitted changes i
   assert.equal(problem(await send('rm untracked.txt', { cwd: R }), 'deny', 'delete-unrecoverable'), '');
 });
 
+test('a target that cannot be stated counts as not recoverable: the guard answers with a decision instead of exiting 1', async () => {
+  // Windows answers EISDIR for the lstat of a Linux symlink read through a WSL share; the preload gives that answer for one file.
+  const preload = path.join(root, 'failing-lstat.mjs');
+  fs.writeFileSync(preload, [
+    "import fs from 'node:fs';",
+    'const { lstatSync } = fs;',
+    'fs.lstatSync = (p, ...a) => {',
+    "  if (String(p).endsWith('clean.txt')) throw Object.assign(new Error('EISDIR: illegal operation on a directory, lstat'), { code: 'EISDIR' });",
+    '  return lstatSync(p, ...a);',
+    '};',
+    '',
+  ].join('\n'));
+  const r = await send('rm clean.txt', { cwd: REPO, env: { NODE_OPTIONS: `--import=file:///${fwd(preload)}` } });
+  assert.equal(problem(r, 'deny', 'delete-unrecoverable'), '');
+});
+
+// The lstat of clean.txt fails with the given error code; every other path is read as usual.
+const unreadable = (command, code, opts = {}) => {
+  const preload = path.join(root, 'failing-lstat-code.mjs');
+  fs.writeFileSync(preload, [
+    "import fs from 'node:fs';",
+    'const { lstatSync } = fs;',
+    'fs.lstatSync = (p, ...a) => {',
+    "  if (String(p).endsWith('clean.txt')) throw Object.assign(new Error('fake lstat failure'), { code: process.env.FAKE_LSTAT_CODE });",
+    '  return lstatSync(p, ...a);',
+    '};',
+    '',
+  ].join('\n'));
+  return send(command, { cwd: REPO, ...opts, env: { NODE_OPTIONS: `--import=file:///${fwd(preload)}`, FAKE_LSTAT_CODE: code, ...opts.env } });
+};
+const unreadableReason = (code) => `Delete of a path whose state cannot be read (lstat failed: ${code}), so git cannot be shown to restore it.`;
+
+test('a delete of a path whose state cannot be read is denied in every mode, whatever the error code', async () => {
+  for (const mode of ['log', 'shipped', 'enforce']) {
+    for (const code of ['EACCES', 'EPERM', 'ENAMETOOLONG']) {
+      const r = await unreadable('rm clean.txt', code, { mode });
+      const label = `${mode} ${code}`;
+      assert.equal(problem(r, 'deny', 'delete-unrecoverable'), '', label);
+      // the reason names the error code and never the path
+      assert.deepEqual(r.log.map((l) => [l.rule, l.verdict, l.reason]), [['delete-unrecoverable', 'deny', unreadableReason(code)]], label);
+      assert.ok(r.decision.permissionDecisionReason.startsWith(`${unreadableReason(code)} Recover: `), label);
+      assert.doesNotMatch(r.decision.permissionDecisionReason, /kaizen-allow/, `${label}: no allow line is offered`);
+    }
+  }
+});
+
+test('no allow line, allowlist entry, subagent or other target opens the deny of an unreadable path', async () => {
+  const hatched = await unreadable('# kaizen-allow delete-unrecoverable: cleanup\nrm clean.txt', 'EACCES');
+  assert.equal(problem(hatched, 'deny', 'delete-unrecoverable'), '', 'allow line');
+  const home = fs.mkdtempSync(path.join(root, 'allow-'));
+  fs.writeFileSync(path.join(home, 'guards.json'), JSON.stringify({ allow: [{ guard: 'danger-guard', rule: 'delete-unrecoverable', match: '.', reason: 'x' }] }));
+  const listed = await unreadable('rm clean.txt', 'EACCES', { mode: 'log', env: { KAIZEN_GUARD_HOME: home } });
+  assert.equal(problem(listed, 'deny'), '', 'allowlist entry');
+  assert.equal(problem(await unreadable('rm clean.txt', 'EACCES', { mode: 'log', agent: 'worker' }), 'deny', 'delete-unrecoverable'), '', 'subagent');
+  // the unreadable target is found wherever it stands, also behind one that is already not recoverable
+  for (const c of ['rm dirty.txt clean.txt', 'rm *.txt clean.txt', 'rm clean.txt dirty.txt']) {
+    assert.equal(problem(await unreadable(c, 'EACCES', { mode: 'log' }), 'deny', 'delete-unrecoverable'), '', c);
+  }
+  // a path that can be read, or that is not there, keeps the configured mode
+  for (const c of ['rm dirty.txt', 'rm gone.txt']) {
+    const r = await unreadable(c, 'EACCES', { mode: 'log' });
+    assert.deepEqual([r.status, r.stdout, r.log.map((l) => [l.rule, l.verdict])], [0, '', [['delete-unrecoverable', 'would-deny']]], c);
+  }
+});
+
 test('a git failure is an infrastructure failure: exit 1 with a reason on stderr and no output', async () => {
   const noGit = Object.fromEntries(Object.entries(process.env).filter(([k]) => k.toLowerCase() !== 'path'));
   const r = await send('rm <REPO>/clean.txt', { cwd: REPO, env: { ...noGit, PATH: root } });
