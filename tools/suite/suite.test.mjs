@@ -633,6 +633,31 @@ test('each way a file can fail or pass reads as under the Node test runner', () 
   assert.deepEqual(verdicts(r.lines), { ...all(failing, 'FAIL'), ...all(passing, 'ok') }, r.out);
 });
 
+// t.skip() marks the test but does not stop its body, and the runner reports a throw after it as test:fail with the skip mark
+test('a test that skips itself and then throws is not a failure, and hides no failure or bad end of its file', () => {
+  const skips = (reason = '') => `test('s', (t) => { t.skip(${reason}); throw new Error('x'); });\n`;
+  const passing = {
+    'bare.test.mjs': `${IMPORT}${skips()}`,
+    'reason.test.mjs': `${IMPORT}${skips("'why'")}`,
+    'empty-reason.test.mjs': `${IMPORT}${skips("''")}`,
+  };
+  // once a test of a file was reported as failed, the runner gives no test:fail for a file that then ends badly
+  const failing = {
+    'beside.test.mjs': `${IMPORT}${skips()}test('bad', ${BOOM});\n`,
+    'subtest.test.mjs': `${IMPORT}test('p', async (t) => { t.skip(); await t.test('s', ${BOOM}); });\n`,
+    // the Node test runner fails the parent of a test that skips itself and throws
+    'in-suite.test.mjs': `${IMPORT}describe('s', () => { it('i', (t) => { t.skip(); throw new Error('x'); }); });\n`,
+    'in-test.test.mjs': `${IMPORT}test('p', async (t) => { await t.test('s', (c) => { c.skip(); throw new Error('x'); }); });\n`,
+    'skip-false.test.mjs': `${IMPORT}test('s', { skip: false }, ${BOOM});\n`,
+    'exit-code.test.mjs': `${IMPORT}${skips()}process.exitCode = 3;\n`,
+    'crash.test.mjs': `${IMPORT}${skips()}setTimeout(${BOOM}, 100);\n`,
+  };
+  const r = run(['--root', fixture({ ...passing, ...failing })]);
+  assert.equal(r.code, 1, r.out);
+  assert.deepEqual(verdicts(r.lines), { ...all(failing, 'FAIL'), ...all(passing, 'ok') }, r.out);
+  for (const file of Object.keys(failing)) assert.ok(r.lines.includes(`FAIL ${file} (exit 1, T)`), r.out);
+});
+
 test('a file that never ends, or leaves a process holding its output, runs into the time limit', (t) => {
   // detached, so it outlives the file and keeps its output open
   const holder = `const { spawn } = await import('node:child_process');
