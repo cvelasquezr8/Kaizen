@@ -101,7 +101,22 @@ test('logs lens: boundary clause is pinned', () => {
 
 test('the table has the expected size and every pair is unique', () => {
   assert.equal(new Set(RULES.map((r) => `${r.file} | ${r.rule}`)).size, RULES.length);
-  assert.equal(RULES.length, 3 * 29 + 3 + 12 + 2 + 9 + 5 + 3);
+  assert.equal(RULES.length, 3 * 29 + 3 + 12 + 2 + 9 + 5 + 3 + 1);
+});
+
+// Codex reads no agent file, so the judge prompt it is sent has to carry the style line itself.
+const JUDGE = 'skills/judgment-day/references/prompts-and-formats.md';
+
+test('the judge prompt carries the validator\'s skip-style line right after its criteria', () => {
+  const lines = (f) => fs.readFileSync(`${REPO}/${f}`, 'utf8').split(/\r?\n/);
+  const style = lines('agents/validator.md').find((l) => l.startsWith('Skip style:'));
+  const judge = lines(JUDGE);
+  assert.equal(judge[judge.findIndex((l) => l.startsWith('Criteria:')) + 1], style);
+});
+
+test('the judge prompt is pinned by the producers\' skip-style rule itself', () => {
+  const rule = (file) => RULES.find((r) => r.file === file && r.rule === 'skip-style')?.re;
+  assert.equal(rule(JUDGE), rule('agents/validator.md'));
 });
 
 // (b) removing the lines one rule matches breaks that rule and no other.
@@ -242,7 +257,7 @@ mutations.push(
 for (const file of STAGED_PRODUCERS) {
   mutations.push({ name: `${file}: staged review made unconditional`, file, rule: 'staged', fn: (t) => t.replace('only when no spec or policy rule failed', 'always') });
 }
-for (const file of PRODUCERS) {
+for (const file of [...PRODUCERS, JUDGE]) {
   mutations.push({ name: `${file}: style preferences made findings`, file, rule: 'skip-style', fn: (t) => t.replace('are not findings', 'are findings') });
 }
 // The critic-only rules: each sentence is written out here, not derived from the table.

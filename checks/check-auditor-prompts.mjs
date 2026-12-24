@@ -72,6 +72,8 @@ const producerRules = (file) => {
   return [...common.map((r) => CRITIC_RULES[r[0]] ?? r), ...CRITIC_RULES.extra];
 };
 const BY_FILE = {
+  // Codex reads no agent file, so the judge prompt it is sent carries the style line itself.
+  'skills/judgment-day/references/prompts-and-formats.md': [SCHEMA.find(([rule]) => rule === 'skip-style')],
   'agents/finding-verifier.md': [
     ['refute-first', sub('Your starting position for every finding is: this finding is false.')],
     ['ledger-id', field('U<n> <claim> - CONFIRMED | REFUTED | UNPROVEN')],
