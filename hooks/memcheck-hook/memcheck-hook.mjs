@@ -24,6 +24,7 @@
 // hook that stays silent still shows it ran; a call that reached the queue adds the outcome (queue: admitted, denied, denied-elsewhere
 // or open), the time waited and, for an open outcome, the reason (the error message), or, for a denied one, the cause (paused,
 // early-stop, memory, session or queue). A line that cannot be written is noted on stderr and changes nothing.
+// A call that gave back a lost lease adds how many (released), so the log shows that it happened.
 // A call that goes to the queue also leaves a first line (queue: waiting) before it can wait, because a killed or cancelled hook never
 // runs its exit handler. Both lines carry the same session and tool_use_id: they are one run.
 // KAIZEN_MEMCHECK_DEADLINE_MS shortens the 540 s budget (never lengthens it) and is read only with KAIZEN_GUARD_TEST=1; tests only.
@@ -57,6 +58,7 @@ let admitted = false;
 let outcome = null; // admitted | denied | denied-elsewhere | open
 let reason = null; // why a fail-open happened
 let cause = null; // why a call was denied: one fixed word, never free text
+let released = 0; // how many lost leases this call gave back
 const startedAt = Date.now();
 const runLine = (fields) => logRun('memcheck-hook', {
   session: input?.session_id,
@@ -66,7 +68,7 @@ const runLine = (fields) => logRun('memcheck-hook', {
 });
 process.on('exit', () => {
   if (ticket && !admitted) remove(ticket.id); // an error, a deny or a fail-open leaves no waiter behind
-  runLine(outcome ? { queue: outcome, waitedMs: Date.now() - startedAt, ...(reason ? { reason: reason.slice(0, 200) } : {}), ...(cause ? { cause } : {}) } : {});
+  runLine(outcome ? { queue: outcome, waitedMs: Date.now() - startedAt, ...(reason ? { reason: reason.slice(0, 200) } : {}), ...(cause ? { cause } : {}), ...(released ? { released } : {}) } : {});
 });
 
 const failOpen = (message, why = message) => {
@@ -240,7 +242,7 @@ function leaveDenied() {
 function releaseDeniedLeases() {
   try {
     const ids = view().held.filter((t) => t.session === ticket.session && t.toolUseId).map((t) => t.toolUseId);
-    if (ids.length) for (const id of deniedElsewhere(ids)) release(id, { neverRan: true });
+    if (ids.length) for (const id of deniedElsewhere(ids)) released += release(id, { neverRan: true });
   } catch { /* the next attempt reports a queue that cannot be used */ }
 }
 

@@ -1116,6 +1116,7 @@ test('only a deny of another component for this tool_use_id counts: anything els
     ['ask', guardRow('toolu_s1', 'ask')],
     ['info', guardRow('toolu_s1', 'info')],
     ['would-deny of log mode', guardRow('toolu_s1', 'would-deny')],
+    ['an allow whose row says "deny" in another field', JSON.stringify({ ...JSON.parse(guardRow('toolu_s1', 'allow')), rule: 'deny' })],
     ['no row for this call', guardRow('toolu_other')],
     ['a row without a tool_use_id', guardRow(null)],
     ['its own component', guardRow('toolu_s1', 'deny', 'memcheck-hook')],
@@ -1192,6 +1193,7 @@ test('each look reads the last 1 MiB of the run log: a deny row inside it counts
   const block = filler.repeat(Math.ceil((1024 * 1024) / filler.length));
   for (const [name, content, queueWord] of [
     ['inside', `${block}${guardRow('toolu_s1')}\n`, 'denied-elsewhere'],
+    ['deep inside', `${block}${guardRow('toolu_s1')}\n${filler.repeat(Math.floor((900 * 1024) / filler.length))}`, 'denied-elsewhere'],
     ['before', `${guardRow('toolu_s1')}\n${block}`, 'admitted'],
   ]) {
     const home = freshHome(t);
@@ -1201,5 +1203,64 @@ test('each look reads the last 1 MiB of the run log: a deny row inside it counts
     // Only the end of the log is parsed here too: the filler rows are not this call.
     const own = fs.readFileSync(runLog(home), 'utf8').split('\n').filter((l) => l.includes('"memcheck-hook"')).map((l) => JSON.parse(l));
     assert.equal(own.at(-1).queue, queueWord, name);
+  }
+});
+
+test('a run log that cannot be opened changes nothing: the call is admitted with its lease', (t) => {
+  const home = freshHome(t);
+  const preload = path.join(home, 'busy.cjs');
+  fs.writeFileSync(preload, `const fs = require('node:fs');
+const real = fs.openSync;
+fs.openSync = function (file, flags, ...rest) {
+  if (flags === 'r' && String(file).endsWith('runs.jsonl')) throw Object.assign(new Error('EBUSY'), { code: 'EBUSY' });
+  return real.call(this, file, flags, ...rest);
+};
+`);
+  assertSilent(spawnSync(process.execPath, ['--require', preload, script, '--need', '0'], { input: JSON.stringify(call('s1')), encoding: 'utf8', env: withEnv(home) }));
+  assert.equal(ticketsIn(home).filter((x) => x.admittedAt != null).length, 1);
+});
+
+test('a damaged line does not hide a later deny', (t) => {
+  const home = freshHome(t);
+  appendLog(home, '{ nope "deny"', guardRow('toolu_s1'));
+  assertSilent(run(call('s1'), ['--need', '0'], withEnv(home)));
+  assert.deepEqual(ticketsIn(home), []);
+});
+
+test('a call with no tool_use_id is not matched by a deny row with none', (t) => {
+  const home = freshHome(t);
+  appendLog(home, guardRow(null));
+  assertSilent(run({ ...call('s1'), tool_use_id: null }, ['--need', '0'], withEnv(home)));
+  assert.equal(ticketsIn(home).length, 1);
+});
+
+test('the run line of a call that gave back lost leases says how many, whatever its outcome', (t) => {
+  for (const [name, ids, need, queueWord] of [
+    ['one lease, then admitted', ['toolu_lost'], '0', 'admitted'],
+    ['two leases', ['toolu_lost', 'toolu_lost_too'], '0', 'admitted'],
+    ['one lease, then denied for memory', ['toolu_lost'], '100000', 'denied'],
+  ]) {
+    const home = freshHome(t);
+    ids.forEach((id, i) => lease(home, `a-lost-${i}`, id));
+    appendLog(home, ...ids.map((id) => guardRow(id)));
+    const r = run(call('s1'), ['--need', need], withEnv(home));
+    assert.equal(r.status, 0, r.stderr);
+    const [line] = ownRows(home);
+    assert.equal(line.queue, queueWord, name);
+    assert.strictEqual(line.released, ids.length, name);
+  }
+});
+
+test('the run line of a call that gave back no lease has no released field', (t) => {
+  for (const [name, arrange] of [
+    ['no lease at all', () => {}],
+    ['a lease that is kept', (home) => lease(home, 'a-own', 'toolu_own')],
+  ]) {
+    const home = freshHome(t);
+    arrange(home);
+    const r = run(call('s1'), ['--need', '0'], withEnv(home));
+    assert.equal(r.status, 0, r.stderr);
+    const [line] = ownRows(home);
+    assert.equal('released' in line, false, name);
   }
 });
