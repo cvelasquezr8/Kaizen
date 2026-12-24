@@ -75,23 +75,75 @@ function git(root, args) {
   return r.stdout;
 }
 
+// True for each line outside code fences and HTML comments, so a quoted heading is never taken for a real one. Text that
+// only quotes an opener must hide nothing: a comment opens only at the start of a line, a backtick fence line has no
+// other backtick, and a fence closes only on a bare run.
+function plainLines(lines) {
+  let open = null;
+  let comment = false;
+  return lines.map((l) => {
+    const m = /^\s*(`{3,}|~{3,})/.exec(l);
+    const rest = m ? l.slice(m[0].length) : '';
+    if (open) { if (m && m[1][0] === open[0] && m[1].length >= open.length && !rest.trim()) open = null; return false; }
+    if (comment) { comment = !l.includes('-->'); return false; }
+    if (/^ {0,3}<!--/.test(l)) { comment = !l.includes('-->'); return false; }
+    if (m && !(m[1][0] === '`' && rest.includes('`'))) { open = m[1]; return false; }
+    return true;
+  });
+}
+
+// The rulings of a spec file as [from, to) line ranges, in file order and never overlapping: every level 3 to 6 heading
+// inside `## Specs` that ends with the word "rulings", and every level 2 section whose title starts with that word
+// (real titles go on to say whose rulings they are). Each one runs to the next heading of the same or a higher level.
+function rulingRanges(lines, specs) {
+  const plain = plainLines(lines);
+  const level = (i) => (plain[i] && /^(#{1,6})(\s|$)/.exec(lines[i])?.[1].length) || 0;
+  const endOf = (from, max) => {
+    let i = from + 1;
+    while (i < lines.length && !(level(i) && level(i) <= max)) i++;
+    return i;
+  };
+  const specsEnd = endOf(specs, 2);
+  const ranges = [];
+  let covered = 0;
+  lines.forEach((l, i) => {
+    if (i < covered) return;
+    const n = level(i);
+    const wanted = n === 2 ? /^##\s+rulings\b/i.test(l) :n > 2 && i > specs && i < specsEnd && /\brulings\s*$/i.test(l);
+    if (wanted) ranges.push([i, covered = endOf(i, n)]);
+  });
+  return ranges;
+}
+
 // The `## Specs` section verbatim, or only the bullets `- S<n> ...` of the named ids (in the order named), each with
-// its continuation lines up to the next `- S<digit>` bullet, the next heading or the end of the section.
+// its continuation lines up to the next `- S<digit>` bullet, the next heading or the end of the section. The file's
+// rulings follow in both cases: an audit that misses them judges the work against specs they have since changed.
 export function readSpecs(file, sections) {
   if (sensitiveKind(file, { real: false }) || sensitiveKind(file, { real: true })) throw new UsageError('spec path is sensitive');
   const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/);
   const start = lines.findIndex((l) => /^## Specs\s*$/.test(l));
   if (start < 0) throw new UsageError(`${file} has no "## Specs" heading`);
   const next = lines.findIndex((l, i) => i > start && /^## /.test(l));
-  const body = lines.slice(start + 1, next < 0 ? lines.length : next);
-  if (!sections) return body.join('\n').trim();
-  return sections.split(',').map((x) => x.trim()).map((id) => {
+  const bodyEnd = next < 0 ? lines.length : next;
+  const body = lines.slice(start + 1, bodyEnd);
+  const rulings = rulingRanges(lines, start);
+  // A level 2 heading would end the packet's own Specs section, so it is written one level down.
+  const quote = ([from, to]) => lines.slice(from, to).join('\n').trimEnd().replace(/^##(?!#)/, '###');
+  if (!sections) {
+    // A ruling that starts in the body is already quoted; one that a fenced `## ` line cut short is completed.
+    const inBody = ([from]) => from > start && from < bodyEnd;
+    const stop = Math.max(bodyEnd, ...rulings.filter(inBody).map(([, to]) => to));
+    const whole = lines.slice(start + 1, stop).join('\n').trim();
+    return [whole, ...rulings.filter((r) => !inBody(r)).map(quote)].filter(Boolean).join('\n\n');
+  }
+  const picked = sections.split(',').map((x) => x.trim()).map((id) => {
     const at = body.findIndex((l) => l.startsWith(`- ${id} `));
     if (at < 0) throw new UsageError(`unknown section ${id} in ${file}`);
     let end = at + 1;
     while (end < body.length && !/^- S\d/.test(body[end]) && !/^#{1,6}\s/.test(body[end])) end++;
     return body.slice(at, end).join('\n').trimEnd();
   }).join('\n');
+  return [picked, ...rulings.map(quote)].join('\n\n');
 }
 
 // The plan's production declaration: the `Production code: yes|no` line (key and value in any case, at most 3 leading
@@ -100,16 +152,7 @@ export function readSpecs(file, sections) {
 // (null when missing or empty).
 export function readProduction(file) {
   const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/);
-  let open = null;
-  let comment = false;
-  const plain = lines.map((l) => {
-    const m = /^\s*(`{3,}|~{3,})/.exec(l);
-    if (open) { if (m && m[1][0] === open[0] && m[1].length >= open.length) open = null; return false; }
-    if (comment) { comment = !l.includes('-->'); return false; }
-    if (l.includes('<!--')) { comment = !l.slice(l.indexOf('<!--')).includes('-->'); return false; }
-    if (m) { open = m[1]; return false; }
-    return true;
-  });
+  const plain = plainLines(lines);
   const heading = (i) => plain[i] && /^##(\s|$)/.test(lines[i]);
   const first = lines.findIndex((l, i) => heading(i));
   const declared = new Set(lines.slice(0, first < 0 ? lines.length : first)

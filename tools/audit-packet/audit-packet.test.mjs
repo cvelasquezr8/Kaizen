@@ -856,3 +856,115 @@ test('production: a no plan line with --failure-logs runs no --run command', () 
   assert.match(r.stderr, /--failure-logs cannot go with a plan that is not production code \(Production code: no\)/);
   assert.ok(!r.stderr.includes('--production no'), 'the message names an option the user did not pass');
 });
+
+// The text of the packet's own Specs section, with LF line ends.
+const quotedSpecs = (spec, extra = []) => {
+  const r = packet(makeRepo(), extra, makeSpec(spec));
+  assert.equal(r.status, 0, r.stderr);
+  const head = '\r\n## Specs\r\n';
+  return r.text.slice(r.text.indexOf(head) + head.length, r.text.indexOf('\r\n\r\n## Project policy')).replaceAll('\r\n', '\n');
+};
+
+test('rulings: --sections still carries every level 3 to 6 heading of Specs that ends with "rulings"', () => {
+  const spec = [
+    '## Specs', '- S1 First rule.', '- S2 Second rule.', '',
+    '### Owner rulings', '- ruling one', '#### Detail', 'kept with its parent', '#### Later rulings', 'nested, once', '',
+    '### Notes', 'not a ruling', '### Overrulings', 'not the word', '### Rulings pending', 'not at the end', '',
+    '###### SECOND RULINGS', 'level six', '##### Higher level ends it', 'out', '',
+    '## Log', '### Old rulings', 'outside Specs', '',
+  ].join('\n');
+  assert.equal(quotedSpecs(spec, ['--sections', 'S1']), [
+    '- S1 First rule.', '',
+    '### Owner rulings', '- ruling one', '#### Detail', 'kept with its parent', '#### Later rulings', 'nested, once', '',
+    '###### SECOND RULINGS', 'level six',
+  ].join('\n'));
+});
+
+test('rulings: a level 2 rulings section is quoted after the specs, with or without --sections, in file order', () => {
+  const spec = [
+    '## RULINGS', 'written before the specs', '### Sub', 'still inside', '',
+    '## Specs', '- S1 First rule.', '- S2 Second rule.', '',
+    '## Rulingset', 'another word', '## Owner rulings', 'does not start with it', '# Rulings', 'level one', '',
+    '## rulings', 'last one', '# Appendix', 'out', '',
+  ].join('\n');
+  const rulings = ['### RULINGS', 'written before the specs', '### Sub', 'still inside', '', '### rulings', 'last one'];
+  assert.equal(quotedSpecs(spec, ['--sections', 'S2']), ['- S2 Second rule.', '', ...rulings].join('\n'));
+  assert.equal(quotedSpecs(spec), ['- S1 First rule.', '- S2 Second rule.', '', ...rulings].join('\n'));
+});
+
+test('rulings: without --sections a heading inside Specs is not repeated', () => {
+  const spec = '## Specs\n- S1 First rule.\n\n### Rulings\nonly once\n\n## Rulings\nown section\n';
+  assert.equal(quotedSpecs(spec), '- S1 First rule.\n\n### Rulings\nonly once\n\n### Rulings\nown section');
+});
+
+test('rulings: a heading inside a code fence or an HTML comment is not one', () => {
+  const spec = '## Specs\n- S1 First rule.\n### Example\n```\n### Fenced rulings\n## Rulings\n```\n<!--\n### Hidden rulings\n-->\n';
+  assert.equal(quotedSpecs(spec, ['--sections', 'S1']), '- S1 First rule.');
+});
+
+test('rulings: a fenced heading does not end a ruling, inside Specs or in its own section', () => {
+  const block = ['### Rulings', 'quoted:', '```', '## Fenced', '```', 'after the fence'];
+  const own = ['## Rulings', '~~~', '## Fenced too', '~~~', 'the end'];
+  const spec = ['## Specs', '- S1 First rule.', '', ...block, '', ...own, ''].join('\n');
+  const want = ['- S1 First rule.', '', ...block, '', '### Rulings', ...own.slice(1)].join('\n');
+  assert.equal(quotedSpecs(spec, ['--sections', 'S1']), want);
+  assert.equal(quotedSpecs(spec), want);
+});
+
+test('rulings: a fenced "## " line before a ruling does not take it out of Specs', () => {
+  const spec = '## Specs\n- S1 First rule.\n```\n## Fenced\n```\n### Rulings\nstill carried\n';
+  assert.equal(quotedSpecs(spec), '- S1 First rule.\n```\n\n### Rulings\nstill carried');
+});
+
+// Both modes must give the same text when S1 is the only spec bullet.
+const bothModes = (lines, want) => {
+  const spec = `${lines.join('\n')}\n`;
+  assert.equal(quotedSpecs(spec, ['--sections', 'S1']), want.join('\n'));
+  assert.equal(quotedSpecs(spec), want.join('\n'));
+};
+
+test('rulings: a level 2 title that goes on after the word "Rulings" counts, its heading written at level 3', () => {
+  const title = 'Rulings already made by the orchestrator (orders, not findings)';
+  bothModes(
+    ['## Specs', '- S1 First rule.', '', `## ${title}`, '- one order', '', '## Rulings and notes', 'kept', '', '## Log', 'out'],
+    ['- S1 First rule.', '', `### ${title}`, '- one order', '', '### Rulings and notes', 'kept'],
+  );
+});
+
+test('rulings: a comment opener quoted in a line does not hide a later ruling', () => {
+  const lines = ['## Specs', '- S1 Lines after `<!--` are ignored.', '', '### Owner rulings', 'kept', '', '## Rulings', 'own'];
+  bothModes(lines, ['- S1 Lines after `<!--` are ignored.', '', '### Owner rulings', 'kept', '', '### Rulings', 'own']);
+});
+
+test('rulings: a comment opener quoted inside a ruling does not extend it', () => {
+  const ruling = ['### Owner rulings', 'Keep `<!--` as text.'];
+  bothModes(['## Specs', '- S1 One.', '', ...ruling, '', '## Log', 'private'], ['- S1 One.', '', ...ruling]);
+});
+
+test('rulings: a line that starts with inline triple backticks opens no fence', () => {
+  const lines = ['## Specs', '- S1 One.', '```code``` is quoted', '', '### Owner rulings', 'kept', '', '## Log', 'private'];
+  bothModes(lines, ['- S1 One.', '```code``` is quoted', '', '### Owner rulings', 'kept']);
+});
+
+test('rulings: a fence run followed by a language word does not close the fence', () => {
+  const ruling = ['### Rulings', '```', '```js', '## Fenced', '```', 'after the fence'];
+  bothModes(['## Specs', '- S1 One.', '', ...ruling, '', '## Log', 'private'], ['- S1 One.', '', ...ruling]);
+});
+
+test('rulings: only rulings titles and headings inside Specs count, in file order and verbatim', () => {
+  const spec = [
+    '### Early rulings', 'before Specs', '# Rulings', 'level one', '## Rulings', 'first', '',
+    '## Specs', '- S1 First rule.', '',
+    '### Notes', '````', '```', '### Quoted rulings', '```', '````', '```', '~~~', '### Quoted rulings', '~~~', '```', '',
+    '   <!--', '### Hidden rulings', '-->', '',
+    '### Owner rulings', '- item', '', '  indented line', '',
+    '# Appendix', '### Appendix rulings', 'out', '## Owner rulings', 'does not start with the word', '',
+  ].join('\n');
+  assert.equal(quotedSpecs(spec, ['--sections', 'S1']),
+    ['- S1 First rule.', '', '### Rulings', 'first', '', '### Owner rulings', '- item', '', '  indented line'].join('\n'));
+});
+
+test('production: a comment opener quoted in a header line does not hide the declaration', () => {
+  const r = packet(makeRepo(), [], makeSpec(prodPlan('The `<!--` marker is text.\nProduction code: yes')));
+  assert.match(r.text, /^Production code: yes\r?$/m);
+});
