@@ -713,3 +713,99 @@ test('workerCheck: a name written with quotes or a backtick inside still turns t
   for (const c of ["FOO=1 t''imeout ls x-git", 'Write-Output x-git p`wsh']) assert.equal(workerCheck(c, 'powershell')?.decision, 'deny', c);
 });
 
+// one git or gh command, optionally with one pipe: every option check reads the word the program receives, so a quoted word cannot
+// pass a check that its unquoted twin fails
+const QUOTED_OPTION_DENY = [
+  'git log "--output=f"', "git log '--output=f'", 'git diff "--ext-diff"', 'gh api repos/o/r "-X" DELETE', "gh api repos/o/r '--method' DELETE",
+  'git log | sort "-o" f', 'git log "-o" x', 'git log "--textconv"', 'git log --grep "-o"', 'gh api "-X" repos/o/r', "gh api repos/o/r '--method=PATCH'",
+  'git config --get "-x"', 'git log | grep "--output=f"', 'git log | sort "--compress-program=x" a', "git log | sort '--outp=f'",
+];
+test('workerCheck: a quoted option of a single command is judged without its quotes', () => {
+  for (const shell of ['sh', 'powershell']) for (const c of QUOTED_OPTION_DENY) assert.deepEqual(dc(c, shell), NOT_ALLOWLISTED, `${shell}: ${c}`);
+  // PowerShell 5.1 drops an empty quoted word, so -C takes the next word and the one after it is the subcommand; sh hands it over
+  for (const c of ['git -C "" log push', "git -C '' log commit -m x"]) assert.deepEqual(dc(c, 'powershell'), NOT_ALLOWLISTED, c);
+  for (const c of ['git -C "" log push', "git -C '' log commit"]) assert.deepEqual(dc(c, 'sh'), ['allow', 'read-only'], c);
+});
+
+const PIPE_LIMIT_DENY = [
+  'git log | uniq a b', 'git log | uniq -c a b', 'git log | uniq "a" "b"', 'git log | uniq - b', 'git log | uniq -- a', 'git log | UNIQ a b', 'git log | uniq -f 1 a',
+  'gh pr view 1 | uniq a b', 'git log | uniq "--output=f"', 'git log | uniq "--compress-program=x"',
+  'git log | sort -o f a', 'git log | sort -nof a', 'git log | sort --output=f a', 'git log | sort --compress-program=x a',
+];
+// PowerShell only: a word that the shell cuts, or that the program expands or reads again, is not one operand
+const PIPE_WORD_DENY_PS = ['git log | uniq -c.out a.txt', 'git log | uniq "a*.txt"', "git log | uniq '{a,b}'", "git log | uniq '@f'", 'git log | uniq "-z\'" "\' a b\'"', 'git log | sort "\'-oout\'" a'];
+test('workerCheck: the piped program has the operand limits of a compound line', () => {
+  for (const shell of ['sh', 'powershell']) for (const c of PIPE_LIMIT_DENY) assert.deepEqual(dc(c, shell), NOT_ALLOWLISTED, `${shell}: ${c}`);
+  for (const c of PIPE_WORD_DENY_PS) assert.deepEqual(dc(c, 'powershell'), NOT_ALLOWLISTED, c);
+  // the limits are those of a longer line, so a long option of uniq that writes nothing passes, quoted or not
+  for (const shell of ['sh', 'powershell']) {
+    for (const c of ['git log | uniq', 'git log | uniq -c', 'git log | uniq -c a.txt', 'git log | uniq --count', 'git log | uniq "--count"', 'git log | uniq --skip-fields=1', '$x = git log | uniq --count', 'git log | sort -n a.txt', 'git log | head -5']) {
+      if (shell === 'sh' && c.startsWith('$')) continue; // only PowerShell assigns this way
+      assert.deepEqual(dc(c, shell), ['allow', 'read-only'], `${shell}: ${c}`);
+    }
+  }
+});
+
+test('workerCheck: an unquoted comma in a single PowerShell command can make an array, so the line is off the allowlist', () => {
+  for (const c of ['git log --format=%H,%an', 'git -C r,push, log', 'git -C r ,push log', 'gh pr view 1,2', 'git log | grep a,b', 'git log | head -1,2']) assert.deepEqual(dc(c, 'powershell'), NOT_ALLOWLISTED, c);
+  for (const c of ['git log --format="%H,%an"', "git log --format='%H,%an'", 'git log "--format=%H,%an"', "git log | grep 'a,b'"]) assert.deepEqual(dc(c, 'powershell'), ['allow', 'read-only'], c);
+  // sh has no comma arrays
+  for (const c of ['git log --format=%H,%an', 'git -C r,push, log']) assert.deepEqual(dc(c, 'sh'), ['allow', 'read-only'], c);
+});
+
+// words that reach the program as other words than the line shows
+test('workerCheck: an unquoted PowerShell word that starts with @ is a splat, which can vanish', () => {
+  for (const c of ['git -C @x log push', 'git -C @args log commit -m x', 'git -C @nope log commit -m x', 'git log @f', '$x = git log @f', 'git log | grep @x']) assert.deepEqual(dc(c, 'powershell'), NOT_ALLOWLISTED, c);
+  for (const c of ['git log "@{u}"', "git log '@f'", 'git log main@x', 'git log HEAD@1']) assert.deepEqual(dc(c, 'powershell'), ['allow', 'read-only'], c);
+  assert.deepEqual(dc('git log @f', 'sh'), ['allow', 'read-only']);
+});
+
+test('workerCheck: an unquoted sh word that ends in a backslash joins what follows, so the line is off the allowlist', () => {
+  for (const c of ['git -C C:\\a\\ log push', 'git log C:\\a\\| head --ext-diff', 'git log C:\\a\\| head --textconv', 'git log C:\\a\\ | head', 'git log C:\\a\\', 'git log | grep C:\\a\\']) assert.deepEqual(dc(c, 'sh'), NOT_ALLOWLISTED, c);
+  assert.deepEqual(dc('git log C:\\a\\b', 'sh'), ['allow', 'read-only']);
+  assert.deepEqual(dc('git log C:\\a\\', 'powershell'), ['allow', 'read-only']);
+});
+
+test('workerCheck: behind the wsl prefix an empty quoted word is dropped before judging', () => {
+  for (const shell of ['sh', 'powershell']) {
+    for (const c of ['wsl -d Ubuntu -e git -C "" log push', "wsl -d Ubuntu --exec git -C '' log commit -m x", 'MSYS_NO_PATHCONV=1 wsl -d Ubuntu --exec git -C "" log push']) assert.equal(dc(c, shell)?.[0], 'deny', `${shell}: ${c}`);
+    assert.deepEqual(dc('wsl -d Ubuntu --exec git log', shell), ['allow', 'read-only'], shell);
+  }
+  assert.deepEqual(dc('git -C "" log', 'sh'), ['allow', 'read-only']);
+});
+
+test('workerCheck: an unquoted word with a control character is off the allowlist', () => {
+  for (const shell of ['sh', 'powershell']) {
+    for (const c of ['git log --grep C:/x\u0085--output=f', 'git log C:/x\u0001', 'git log C:/x\u001fy', 'git log C:/x\u007f', 'git -C C:/x\u009f log', 'git log | grep C:/x\u0085y']) assert.deepEqual(dc(c, shell), NOT_ALLOWLISTED, `${shell}: ${JSON.stringify(c)}`);
+    assert.deepEqual(dc('git log C:/\u00f1/x', shell), ['allow', 'read-only'], shell);
+  }
+  // at an end of the line too: sh keeps these as a word of their own, which trimming would hide
+  for (const c of ['git log | uniq a \u000b', 'git log | uniq a \u000c', 'git log | uniq a \r', '\u000cgit log']) assert.deepEqual(dc(c, 'sh'), NOT_ALLOWLISTED, JSON.stringify(c));
+  for (const shell of ['sh', 'powershell']) assert.deepEqual(dc('git log \r\n', shell), ['allow', 'read-only'], shell);
+});
+
+test('workerCheck: a piped uniq or sort in PowerShell takes no leading ~', () => {
+  for (const c of ['git log | uniq ~', "git log | uniq '~'", 'git log | uniq "~/x"', 'git log | sort x=~/y']) assert.deepEqual(dc(c, 'powershell'), NOT_ALLOWLISTED, c);
+  assert.deepEqual(dc('git log | uniq HEAD~1', 'powershell'), ['allow', 'read-only']);
+  assert.deepEqual(dc('git log | uniq ~/x', 'sh'), ['allow', 'read-only']);
+});
+
+test('workerCheck: a comma in a Windows path is an array in PowerShell too', () => {
+  assert.deepEqual(dc('git -C C:\\r,push log', 'powershell'), NOT_ALLOWLISTED);
+});
+
+test('workerCheck: a quoted word that the typed form refuses stays refused', () => {
+  for (const shell of ['sh', 'powershell']) for (const c of ['git --no-pager branch "-a"', 'git -C r "log"', 'git "--no-pager" log', 'gh "api" repos/o/r -i']) assert.deepEqual(dc(c, shell), NOT_ALLOWLISTED, `${shell}: ${c}`);
+});
+
+test('workerCheck: the piped word limits deny no more than they need', () => {
+  for (const c of ['git log | uniq ""', 'git log | uniq --files0-from="f"']) assert.equal(dc(c, 'powershell')?.[0], 'allow', c);
+  for (const c of ['git log | sort "*"', 'git log | uniq "@f"']) assert.equal(dc(c, 'sh')?.[0], 'allow', c);
+});
+
+test('workerCheck: a quoted value of a single command that is no forbidden option stays allowed', () => {
+  for (const shell of ['sh', 'powershell']) {
+    for (const c of ['git -C "/home/x y" status', 'git log --grep "a b"', 'git log --format="%h %s"', 'git config --get "user.name"', 'git log | uniq -c', 'git log --format="-o"', "git log --grep 'a b' | grep 'c d'"]) assert.equal(dc(c, shell)?.[0], 'allow', `${shell}: ${c}`);
+  }
+});
+

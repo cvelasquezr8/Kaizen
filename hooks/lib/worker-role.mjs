@@ -16,7 +16,7 @@
 //       allowlist; there is no counting and no judging of pieces;
 //   R4  the allowlist is one read-only git or gh command, optionally behind a PowerShell `$name = `, an sh `MSYS_NO_PATHCONV=<letters or digits> `
 //       or `wsl -d <distro> --exec` (or `-e`) prefix
-//       and optionally followed by one inert pipe, with only plain or safely quoted arguments;
+//       and optionally followed by one inert pipe, with only plain or safely quoted arguments, every option read without its quotes;
 //       or a line of listed commands: every command is a read-only git or gh command or one of the listed companions, and every word is
 //       a plain literal word. Only inside such a line are letters after a dash inside a longer word (subagent-git) no mention;
 //   R5  a line with no mention and literal command words gets nothing from this rule;
@@ -394,9 +394,18 @@ function tokens(part) {
   return out;
 }
 
+// the word the program receives: the shell removes the quotes of a whole word, or of a value glued to --option=
+const bare = (w) => w.replace(/^((?:--?[A-Za-z][A-Za-z0-9-]*=)?)(['"])(.*)\2$/s, '$1$3');
+// the words of a command as the program receives them: PowerShell 5.1 also drops an empty one, so the word after it moves up (and
+// behind wsl it is taken as dropped too)
+const received = (words, drops) => words.map(bare).filter((w) => !drops || w !== '');
+
 // A plain word or a Windows path, or a quoted string that holds none of $ ` ( ) ; & | a newline (nor a backslash in double quotes) and
 // no mention.
 function argOk(tok, ps) {
+  // unquoted, these reach the program as other words than written: a control character (PowerShell splits at U+0085), in sh a
+  // backslash at the end (it joins what follows), in PowerShell an array (a comma) or a splat (a leading @), which can vanish
+  if (!/['"]/.test(tok) && (/[\x00-\x1f\x7f-\x9f]/.test(tok) || (ps ? tok.includes(',') || tok.startsWith('@') : tok.endsWith('\\')))) return false;
   if (PLAIN.test(tok) || WIN_PATH.test(tok)) return !tok.startsWith('#'); // a word that starts with # is a comment
   const glued = /^--?[A-Za-z][A-Za-z0-9-]*=(?=['"])/.exec(tok);
   const quoted = glued ? tok.slice(glued[0].length) : tok;
@@ -442,6 +451,16 @@ function ghAllowed(t) {
   return Object.hasOwn(GH_READ, group ?? '') && GH_READ[group].includes(action) ? { cls: 'gh-read', head: group } : null;
 }
 
+// The piped program, judged by the words it receives: no long option that writes or starts a program, and the operand limits of a
+// line of listed commands.
+function pipeOk([program, ...words], ps) {
+  const name = program.toLowerCase();
+  const args = received(words, ps);
+  if (args.some((a) => prefixOf(INERT_RISK_LONG, a)) || !COMPANIONS.get(name)(args)) return false;
+  // PowerShell: uniq and sort write a file by operand or option, so every word has to arrive as one: not cut, expanded or read again
+  return !ps || (name !== 'uniq' && name !== 'sort') || args.every((a) => PS_WORD.test(a) && !MARK_FIRST.test(a));
+}
+
 // The whole trimmed line is exactly: [PowerShell $name = | sh MSYS_NO_PATHCONV=<letters or digits> ] [wsl -d <distro> --exec|-e]
 // <one read-only git or gh command>
 // [| <inert program>]. Git Bash needs MSYS_NO_PATHCONV=1 so it does not rewrite a /home/... argument into a Windows path. No other
@@ -450,6 +469,8 @@ function allowlisted(text, shell) {
   const ps = shell === 'powershell';
   let rest = text.trim();
   if (/[\n\r]/.test(rest)) return null;
+  // trim also takes control characters that sh keeps as a word of their own: a vertical tab, a form feed, a CR with no LF
+  if (!ps && /[\v\f]|\r(?!\n)/.test(text.slice(0, text.length - text.trimStart().length) + text.slice(text.trimEnd().length))) return null;
   if (shell === 'powershell') rest = rest.replace(/^\$[A-Za-z_][A-Za-z0-9_]*[ \t]*=[ \t]*/, '');
   else rest = rest.replace(/^MSYS_NO_PATHCONV=[A-Za-z0-9]+[ \t]+/, '');
   const wsl = /^wsl[ \t]+-d[ \t]+[A-Za-z0-9._-]+[ \t]+(?:--exec|-e)[ \t]+/.exec(rest);
@@ -458,14 +479,16 @@ function allowlisted(text, shell) {
   if (parts.length > 2) return null;
   const cmd = tokens(parts[0]);
   if (!cmd?.length || !cmd.slice(1).every((a) => argOk(a, ps))) return null;
-  const found = cmd[0] === 'git' ? gitAllowed(cmd) : cmd[0] === 'gh' ? ghAllowed(cmd) : null;
-  if (!found) return null;
+  const judge = cmd[0] === 'git' ? gitAllowed : cmd[0] === 'gh' ? ghAllowed : null;
+  if (!judge) return null;
   if (parts.length === 2) {
     const pipe = tokens(parts[1]);
     if (!pipe?.length || !INERT.has(pipe[0].toLowerCase()) || mentions(parts[1]) || !pipe.slice(1).every((a) => argOk(a, ps))) return null;
-    if (pipe.slice(1).some((a) => prefixOf(INERT_RISK_LONG, a) || /^-[A-Za-z0-9]*o/.test(a) && pipe[0].toLowerCase() === 'sort')) return null;
+    if (!pipeOk(pipe, ps)) return null;
   }
-  return found;
+  // as typed and as the program receives it: both have to pass, so reading past the quotes only takes lines off the list
+  const found = judge(cmd);
+  return found && judge(received(cmd, ps || wsl)) ? found : null;
 }
 
 // ---- a line of listed commands ---------------------------------------------------------------------------------------------------
@@ -485,9 +508,6 @@ const COMPANIONS = new Map([
 const PS_WORD = /^(?![=:+]|-.*[.:])[A-Za-z0-9._/\\:=+~-]+(?<!\\)$/;
 const SH_WORD = /^(?:(?!=|-$)[A-Za-z0-9._/:=+,@%~^-]+|'[A-Za-z0-9 ._/:=+,@%~^-]+')$/;
 const MARK_FIRST = /(?:^|[:=])[~^]/;
-
-// the word the program receives: sh removes the single quotes
-const bare = (w) => (w.startsWith("'") ? w.slice(1, -1) : w);
 
 // walks back over the dashes in front of a match only, so the scan of a line stays linear
 function afterDash(t, at) {
