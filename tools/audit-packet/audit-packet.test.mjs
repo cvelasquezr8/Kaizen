@@ -968,3 +968,28 @@ test('production: a comment opener quoted in a header line does not hide the dec
   const r = packet(makeRepo(), [], makeSpec(prodPlan('The `<!--` marker is text.\nProduction code: yes')));
   assert.match(r.text, /^Production code: yes\r?$/m);
 });
+
+// A block left open hides every later heading, so the ruling that holds it would carry the sections after it.
+const AFTER_RULINGS = ['', '## Log', 'PRIVATE-LOG-LINE', ''];
+for (const [label, lines, heading, line] of [
+  ['a backtick fence', ['## Specs', '- S1 One.', '', '### Rulings', '```', 'quoted'], '### Rulings', 5],
+  ['a tilde fence in a level 2 section', ['## Specs', '- S1 One.', '', '## Rulings', '~~~js', 'quoted'], '## Rulings', 5],
+  ['an HTML comment', ['## Specs', '- S1 One.', '', '### Owner rulings', 'kept', '<!-- left open'], '### Owner rulings', 6],
+  ['a fence after a closed fence and a closed comment', ['## Specs', '- S1 One.', '', '### Rulings', '```', 'a', '```', '<!--', 'b', '-->', '````', '```'], '### Rulings', 11],
+  ['a comment under a nested heading of the second ruling', ['## Specs', '- S1 One.', '', '### First rulings', 'ok', '### Later rulings', '#### Detail', '   <!--'], '### Later rulings', 8],
+  ['a fence in a ruling written before the specs', ['## Rulings', '```', '## Specs', '- S1 One.'], '## Rulings', 2],
+]) {
+  test(`rulings: ${label} left open is refused and nothing is written`, () => {
+    for (const extra of [[], ['--sections', 'S1']]) {
+      const spec = makeSpec([...lines, ...AFTER_RULINGS].join('\n'));
+      const flag = path.join(tmp('ran'), 'ran.flag');
+      const r = packet(makeRepo(), [...extra, '--run', `touch "${slash(flag)}"`], spec);
+      assertRefused({ r, flag }, `${spec}: the ruling "${heading}" ends with a fence or comment still open, opened on line ${line}`, 'PRIVATE-LOG-LINE');
+    }
+  });
+}
+
+test('rulings: closed fences and comments are carried, and an open one after the rulings refuses nothing', () => {
+  const ruling = ['### Rulings', '<!-- one line -->', '<!--', 'hidden', '-->', '~~~', 'quoted', '~~~', 'the end'];
+  bothModes(['## Specs', '- S1 One.', '', ...ruling, '', '## Log', '```', 'left open'], ['- S1 One.', '', ...ruling]);
+});

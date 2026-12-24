@@ -6,8 +6,8 @@
 //          [--policy <file>]... [--production yes|no] [--failure-logs <text>] --out <file> [--context <n>=3]
 //          [--max-bytes <n>=150000]
 // Exit: 0 packet written (over --max-bytes it is still written, with a warning on stderr), 1 git or I/O error,
-// 2 usage error (including a spec file without a `## Specs` heading, an unknown --sections id, a --production value
-// other than yes or no, and --failure-logs on a plan that is no).
+// 2 usage error (including a spec file without a `## Specs` heading, a ruling that leaves a code fence or comment open,
+// an unknown --sections id, a --production value other than yes or no, and --failure-logs on a plan that is no).
 // The last section, ## Production and logs, holds the spec file's `Production code:` header line and its
 // `## Failure and logs` section; --production and --failure-logs replace them (a Change keeps its plan in chat).
 // A path that sensitiveKind flags (.env files, keys, credentials, ...) is never read: the packet only names it.
@@ -77,19 +77,22 @@ function git(root, args) {
 
 // True for each line outside code fences and HTML comments, so a quoted heading is never taken for a real one. Text that
 // only quotes an opener must hide nothing: a comment opens only at the start of a line, a backtick fence line has no
-// other backtick, and a fence closes only on a bare run.
+// other backtick, and a fence closes only on a bare run. `unclosedAt` on the result is the index of the line that opened
+// a fence or comment still open at the end, else -1.
 function plainLines(lines) {
   let open = null;
   let comment = false;
-  return lines.map((l) => {
+  let openedAt = -1;
+  const plain = lines.map((l, i) => {
     const m = /^\s*(`{3,}|~{3,})/.exec(l);
     const rest = m ? l.slice(m[0].length) : '';
     if (open) { if (m && m[1][0] === open[0] && m[1].length >= open.length && !rest.trim()) open = null; return false; }
     if (comment) { comment = !l.includes('-->'); return false; }
-    if (/^ {0,3}<!--/.test(l)) { comment = !l.includes('-->'); return false; }
-    if (m && !(m[1][0] === '`' && rest.includes('`'))) { open = m[1]; return false; }
+    if (/^ {0,3}<!--/.test(l)) { comment = !l.includes('-->'); openedAt = i; return false; }
+    if (m && !(m[1][0] === '`' && rest.includes('`'))) { open = m[1]; openedAt = i; return false; }
     return true;
   });
+  return Object.assign(plain, { unclosedAt: open || comment ? openedAt : -1 });
 }
 
 // The rulings of a spec file as [from, to) line ranges, in file order and never overlapping: every level 3 to 6 heading
@@ -127,6 +130,10 @@ export function readSpecs(file, sections) {
   const bodyEnd = next < 0 ? lines.length : next;
   const body = lines.slice(start + 1, bodyEnd);
   const rulings = rulingRanges(lines, start);
+  // A block left open hides every later heading, so the ruling that holds it would carry the rest of the file.
+  const { unclosedAt } = plainLines(lines);
+  const unclosed = rulings.find(([from, to]) => unclosedAt > from && unclosedAt < to);
+  if (unclosed) throw new UsageError(`${file}: the ruling "${lines[unclosed[0]].trim()}" ends with a fence or comment still open, opened on line ${unclosedAt + 1}`);
   // A level 2 heading would end the packet's own Specs section, so it is written one level down.
   const quote = ([from, to]) => lines.slice(from, to).join('\n').trimEnd().replace(/^##(?!#)/, '###');
   if (!sections) {
