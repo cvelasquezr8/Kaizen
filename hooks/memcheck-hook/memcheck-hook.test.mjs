@@ -1052,3 +1052,154 @@ test('a hook killed before it joins the queue has already left its waiting line'
   assert.equal(ticketsIn(home).length, 0, 'no ticket was taken');
   assert.deepEqual(allRunLines(home).map((l) => [l.toolUseId, l.queue]), [['toolu_s-q', 'waiting']]);
 });
+
+// ---- a call that another hook of the same call already denied ---------------------------------------------------------
+
+const runLog = (home) => path.join(home, 'logs', 'runs.jsonl');
+// A run row as another guard writes it: the same keys, in the same order, as logRun.
+const guardRow = (toolUseId, verdict = 'deny', component = 'danger-guard') => JSON.stringify({ time: new Date().toISOString(), session: 's1', component, toolUseId, ms: 120, verdict });
+const appendLog = (home, ...lines) => {
+  fs.mkdirSync(path.dirname(runLog(home)), { recursive: true });
+  fs.appendFileSync(runLog(home), lines.map((line) => `${line}\n`).join(''));
+};
+const ownRows = (home) => runLines(home).filter((l) => l.component === 'memcheck-hook');
+const admissionTaken = (home) => fs.existsSync(path.join(queueOf(home), 'meta.json'));
+const lease = (home, name, toolUseId, over = {}) => seed(home, name, { session: 's1', toolUseId, admittedAt: Date.now() - 60000, ttlMs: 7200000, ...over });
+const assertSilent = (r) => {
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout, '');
+  assert.equal(r.stderr, '');
+};
+
+test('a waiting call that another hook denies leaves the queue with no output, and its run line has its own outcome', async (t) => {
+  const home = freshHome(t);
+  const pending = runAsync(call('s1'), ['--need', '100000'], withEnv(home, { KAIZEN_MEMCHECK_DEADLINE_MS: '30000' }));
+  await ticketAppears(home);
+  assert.equal(ticketsIn(home).length, 1, 'waiting');
+  const at = Date.now();
+  appendLog(home, guardRow('toolu_s1'));
+  const r = await pending;
+  assertSilent(r);
+  assert.ok(r.at - at < 15000, `took ${r.at - at} ms`);
+  assert.deepEqual(ticketsIn(home), []);
+  const [line] = ownRows(home);
+  assert.equal(line.queue, 'denied-elsewhere');
+  assert.equal(typeof line.waitedMs, 'number');
+  assert.equal('cause' in line, false);
+});
+
+test('a call already denied by another hook takes no turn from an empty queue: no lease, no admission time', (t) => {
+  for (const input of [call('s1'), { ...agent, session_id: 's1', tool_use_id: 'toolu_s1' }]) {
+    const home = freshHome(t);
+    appendLog(home, guardRow('toolu_s1'));
+    assertSilent(run(input, ['--need', '0'], withEnv(home)));
+    assert.deepEqual(ticketsIn(home), [], input.tool_name);
+    assert.equal(admissionTaken(home), false, input.tool_name);
+    assert.deepEqual(ownRows(home).map((l) => l.queue), ['denied-elsewhere'], input.tool_name);
+  }
+});
+
+test('a deny written while the memory is measured stops the admission before it is committed', (t) => {
+  const home = freshHome(t);
+  const { e } = fixedFile(home, '50');
+  fs.mkdirSync(path.dirname(runLog(home)), { recursive: true });
+  const write = `fs.appendFileSync(${JSON.stringify(runLog(home))}, ${JSON.stringify(`${guardRow('toolu_s1')}\n`)});`;
+  assertSilent(runOnMeasure(home, write, call('s1'), ['--need', '6'], e));
+  assert.deepEqual(ticketsIn(home), []);
+  assert.equal(admissionTaken(home), false);
+  assert.deepEqual(ownRows(home).map((l) => l.queue), ['denied-elsewhere']);
+});
+
+test('only a deny of another component for this tool_use_id counts: anything else leaves the call admitted', (t) => {
+  for (const [name, line] of [
+    ['allow', guardRow('toolu_s1', 'allow')],
+    ['ask', guardRow('toolu_s1', 'ask')],
+    ['info', guardRow('toolu_s1', 'info')],
+    ['would-deny of log mode', guardRow('toolu_s1', 'would-deny')],
+    ['no row for this call', guardRow('toolu_other')],
+    ['a row without a tool_use_id', guardRow(null)],
+    ['its own component', guardRow('toolu_s1', 'deny', 'memcheck-hook')],
+    ['a damaged line', guardRow('toolu_s1').slice(0, -5)],
+  ]) {
+    const home = freshHome(t);
+    appendLog(home, line);
+    assertSilent(run(call('s1'), ['--need', '0'], withEnv(home)));
+    assert.equal(ticketsIn(home).filter((x) => x.admittedAt != null).length, 1, name);
+  }
+});
+
+test('a lease of the same session whose call was denied is released and the waiter is admitted', (t) => {
+  for (const background of [false, true]) {
+    const home = freshHome(t);
+    lease(home, 'a-lost', 'toolu_lost', { background });
+    appendLog(home, guardRow('toolu_lost'));
+    const r = run(call('s1'), ['--need', '0'], withEnv(home));
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout, '', `background ${background}`);
+    assert.match(r.stderr, /^memcheck-hook: waited \d+s in the RAM queue\r?\n$/);
+    assert.deepEqual(ticketsIn(home).map((x) => x.toolUseId), ['toolu_s1']);
+  }
+});
+
+test('a lease of another session is kept, whatever the run log says about its call', (t) => {
+  const home = freshHome(t);
+  lease(home, 'a-own', 'toolu_own');
+  lease(home, 'b-other', 'toolu_other', { session: 'other' });
+  appendLog(home, guardRow('toolu_other'));
+  assert.match(reasonOf(run(call('s1'), ['--need', '0'], withEnv(home))), /position 1 of 1 waiting/);
+  assert.deepEqual(ticketsIn(home).map((x) => x.id), ['a-own', 'b-other']);
+});
+
+test('a lease whose call has an allow, an ask, a would-deny, a row with no tool_use_id or no row is kept', (t) => {
+  for (const [name, lines] of [
+    ['allow', [guardRow('toolu_own', 'allow')]],
+    ['ask', [guardRow('toolu_own', 'ask')]],
+    ['would-deny', [guardRow('toolu_own', 'would-deny')]],
+    ['no tool_use_id', [guardRow(null)]],
+    ['no row', []],
+  ]) {
+    const home = freshHome(t);
+    lease(home, 'a-own', 'toolu_own');
+    appendLog(home, ...lines);
+    assert.match(reasonOf(run(call('s1'), ['--need', '0'], withEnv(home))), /this session already runs heavy work/, name);
+    assert.deepEqual(ticketsIn(home).map((x) => x.id), ['a-own'], name);
+  }
+});
+
+test('a missing, damaged or unreadable run log behaves as before: the call is admitted, a lease is kept', (t) => {
+  for (const [name, damage] of [
+    ['missing', () => {}],
+    ['damaged', (home) => appendLog(home, '{ nope "deny" toolu_own toolu_s1', 'null', '"deny"', '{"verdict":"deny"')],
+    ['a folder in its place', (home) => fs.mkdirSync(runLog(home), { recursive: true })],
+  ]) {
+    const free = freshHome(t);
+    damage(free);
+    const admitted = run(call('s1'), ['--need', '0'], withEnv(free));
+    assert.equal(admitted.status, 0, admitted.stderr);
+    assert.equal(admitted.stdout, '', name);
+    assert.equal(ticketsIn(free).length, 1, name);
+
+    const home = freshHome(t);
+    lease(home, 'a-own', 'toolu_own');
+    damage(home);
+    assert.match(reasonOf(run(call('s1'), ['--need', '0'], withEnv(home))), /this session already runs heavy work/, name);
+    assert.deepEqual(ticketsIn(home).map((x) => x.id), ['a-own'], name);
+  }
+});
+
+test('each look reads the last 1 MiB of the run log: a deny row inside it counts, one before it does not', (t) => {
+  const filler = `${guardRow('toolu_filler', 'allow')}\n`;
+  const block = filler.repeat(Math.ceil((1024 * 1024) / filler.length));
+  for (const [name, content, queueWord] of [
+    ['inside', `${block}${guardRow('toolu_s1')}\n`, 'denied-elsewhere'],
+    ['before', `${guardRow('toolu_s1')}\n${block}`, 'admitted'],
+  ]) {
+    const home = freshHome(t);
+    fs.mkdirSync(path.dirname(runLog(home)), { recursive: true });
+    fs.writeFileSync(runLog(home), content);
+    assertSilent(run(call('s1'), ['--need', '0'], withEnv(home)));
+    // Only the end of the log is parsed here too: the filler rows are not this call.
+    const own = fs.readFileSync(runLog(home), 'utf8').split('\n').filter((l) => l.includes('"memcheck-hook"')).map((l) => JSON.parse(l));
+    assert.equal(own.at(-1).queue, queueWord, name);
+  }
+});

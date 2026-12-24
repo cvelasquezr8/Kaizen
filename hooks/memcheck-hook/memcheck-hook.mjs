@@ -18,19 +18,22 @@
 // unwritable folder) exits 0 with one message on stderr: it never blocks work on its own error. A damaged ticket file is not an error:
 // the queue removes it and goes on. A measurement error after a reading only keeps the call waiting.
 // The ticket keeps the tool name, the folder and the matched keyword (for example "npm test"), never the command line.
+// PreToolUse hooks run side by side, and a call another one denies never runs, so no PostToolUse hook would end its lease. The run
+// log shows that deny: a call it names takes no turn, and a lease of this session that it names is given back when it holds a call up.
 // Every call leaves one run line (logs/runs.jsonl under the guard home, through logRun) when the process ends, whatever the verdict, so a
-// hook that stays silent still shows it ran; a call that reached the queue adds the outcome (queue: admitted, denied or open), the time
-// waited and, for an open outcome, the reason (the error message), or, for a denied one, the cause (paused, early-stop, memory,
-// session or queue). A line that cannot be written is noted on stderr and changes nothing.
+// hook that stays silent still shows it ran; a call that reached the queue adds the outcome (queue: admitted, denied, denied-elsewhere
+// or open), the time waited and, for an open outcome, the reason (the error message), or, for a denied one, the cause (paused,
+// early-stop, memory, session or queue). A line that cannot be written is noted on stderr and changes nothing.
 // A call that goes to the queue also leaves a first line (queue: waiting) before it can wait, because a killed or cancelled hook never
 // runs its exit handler. Both lines carry the same session and tool_use_id: they are one run.
 // KAIZEN_MEMCHECK_DEADLINE_MS shortens the 540 s budget (never lengthens it) and is read only with KAIZEN_GUARD_TEST=1; tests only.
 // The other test switches are in ramqueue.mjs.
 import fs from 'node:fs';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { logRun, loadConfig } from '../lib/guard-core.mjs';
+import { guardHome, logRun, loadConfig } from '../lib/guard-core.mjs';
 import { recordListing, MEASURE_TIMEOUT_MS } from '../../tools/memcheck/memcheck.mjs';
-import { enqueue, tryAdmit, remove, view, findOwnerPid, ramMeasure, usesRealMeasure, pollMs, waitBudgetMs, earlyStopMs, lowSinceAfter, withReservation, sleep, describe, RECENT_LEASE_MS } from '../../tools/memcheck/ramqueue.mjs';
+import { enqueue, tryAdmit, release, remove, view, findOwnerPid, ramMeasure, usesRealMeasure, pollMs, waitBudgetMs, earlyStopMs, lowSinceAfter, withReservation, sleep, describe, RECENT_LEASE_MS } from '../../tools/memcheck/ramqueue.mjs';
 import { currentCoordinator, pauseOf, readTurns } from '../../tools/memcheck/turns.mjs';
 
 // Case-insensitive; .cmd or .exe may follow the program name (Windows).
@@ -51,7 +54,7 @@ const MIN_MEASURE_WINDOW_MS = MEASURE_TIMEOUT_MS + 1000; // a real measurement m
 let input;
 let ticket = null; // the ticket this call holds in the queue, if any
 let admitted = false;
-let outcome = null; // admitted | denied | open
+let outcome = null; // admitted | denied | denied-elsewhere | open
 let reason = null; // why a fail-open happened
 let cause = null; // why a call was denied: one fixed word, never free text
 const startedAt = Date.now();
@@ -199,6 +202,48 @@ function denyReason(position, last, why) {
 
 const denyPaused = (pause) => deny('paused', pauseReason(pause));
 
+const RUN_LOG_TAIL_BYTES = 1024 * 1024; // bounds each look: a deny row of a live call is at the very end of the log
+
+// Which of these tool_use_ids another hook denied, from the end of the run log. Only a real deny counts: a deny that is merely
+// logged answers allow, and the call runs. Never throws: a log that is missing or cannot be read says that nothing was denied.
+function deniedElsewhere(ids) {
+  const denied = new Set();
+  let fd;
+  try {
+    fd = fs.openSync(path.join(guardHome(), 'logs', 'runs.jsonl'), 'r');
+    const { size } = fs.fstatSync(fd);
+    const tail = Buffer.alloc(Math.min(size, RUN_LOG_TAIL_BYTES));
+    const read = fs.readSync(fd, tail, 0, tail.length, size - tail.length);
+    for (const line of tail.toString('utf8', 0, read).split('\n')) {
+      if (!line.includes('"deny"')) continue;
+      try {
+        const row = JSON.parse(line);
+        if (row.verdict === 'deny' && row.component !== 'memcheck-hook' && ids.includes(row.toolUseId)) denied.add(row.toolUseId);
+      } catch { /* a damaged line, or the first one of the tail, cut in the middle */ }
+    }
+  } catch { /* nothing to read */ } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+  return denied;
+}
+
+const ownCallDenied = () => typeof input.tool_use_id === 'string' && input.tool_use_id !== '' && deniedElsewhere([input.tool_use_id]).size > 0;
+
+// The other hook's deny decides: nothing is printed, and the exit handler removes the ticket.
+function leaveDenied() {
+  outcome = 'denied-elsewhere';
+  process.exit(0);
+}
+
+// A deny that came after the admission left a lease nothing will end, and it holds up every later call of its session. Only this
+// session's leases: another one may run under another profile, with another log. A queue failure changes nothing: the wait goes on.
+function releaseDeniedLeases() {
+  try {
+    const ids = view().held.filter((t) => t.session === ticket.session && t.toolUseId).map((t) => t.toolUseId);
+    if (ids.length) for (const id of deniedElsewhere(ids)) release(id, { neverRan: true });
+  } catch { /* the next attempt reports a queue that cannot be used */ }
+}
+
 // Waits for the turn of this call, and answers with a deny when it does not come.
 function gate() {
   const pause = pauseNow();
@@ -228,12 +273,13 @@ function gate() {
   let lowSince = null;
   let waited = false;
   for (;;) {
+    if (ownCallDenied()) leaveDenied();
     // No attempt without time for it: a real measurement needs up to 10 s, and nothing may be admitted after the budget.
     const left = deadline - Date.now();
     if (left <= 0 || (usesRealMeasure() && left < MIN_MEASURE_WINDOW_MS)) break;
     let r;
     try {
-      r = tryAdmit(ticket.id, { deadline, measure: (gb) => ramMeasure(gb, deadline) });
+      r = tryAdmit(ticket.id, { deadline, measure: (gb) => ramMeasure(gb, deadline), withdrawn: ownCallDenied });
     } catch (e) {
       failOpen(`RAM queue unavailable, not blocking: ${e.message}`, e.message);
     }
@@ -250,7 +296,9 @@ function gate() {
       if (waited) fs.writeSync(2, `memcheck-hook: waited ${seconds(Date.now() - startedAt)}s in the RAM queue\n`);
       process.exit(0);
     }
+    if (r.why === 'withdrawn') leaveDenied();
     if (r.why === 'paused') return denyPaused(r.pause);
+    if (r.why === 'session') releaseDeniedLeases();
     // A measurement that failed with no reading yet is a failure of the check itself, not a reason to block. One that failed because
     // the time ran out is not: the call goes on to the deny below.
     if (r.why === 'measure-error' && !last && Date.now() < deadline && !/out of time/.test(r.error.message)) {

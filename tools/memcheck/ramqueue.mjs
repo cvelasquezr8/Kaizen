@@ -385,7 +385,9 @@ export function enqueue(fields, { dir = queueDir(), now = Date.now, isAlive = pi
 // measure(needGb) returns { ok, ... } or throws; a throw comes back as why 'measure-error' with the error, so the caller
 // decides whether to keep waiting or to fail open. deadline (absolute ms) is the end of the caller's budget: an attempt at or
 // after it, or a measurement that ends after it, never admits (why 'deadline'). A queue failure (lock, filesystem) throws.
-export function tryAdmit(id, { dir = queueDir(), now = Date.now, isAlive = pidAlive, graceMs: grace = graceMs(), measure: take = ramMeasure, deadline = Infinity } = {}) {
+// withdrawn() is asked under the lock right before an admission is committed: when it says true, the call will never run, so its
+// ticket is removed and no turn is taken (why 'withdrawn'). It must not throw.
+export function tryAdmit(id, { dir = queueDir(), now = Date.now, isAlive = pidAlive, graceMs: grace = graceMs(), measure: take = ramMeasure, deadline = Infinity, withdrawn = () => false } = {}) {
   const first = withLock(dir, () => {
     const at = now();
     const tickets = pruned(dir, at, isAlive);
@@ -414,6 +416,10 @@ export function tryAdmit(id, { dir = queueDir(), now = Date.now, isAlive = pidAl
     const a = admission(tickets, readMeta(dir, at, true), id, { now: at, graceMs: grace, memoryOk: reading.ok === true, turns: turnsOf(dir, at) });
     if (a.why === 'paused') fs.rmSync(ticketFile(dir, id), { force: true });
     if (!a.admit) return a;
+    if (withdrawn()) {
+      fs.rmSync(ticketFile(dir, id), { force: true });
+      return { admit: false, why: 'withdrawn', position: a.position };
+    }
     writeAtomic(path.join(dir, 'meta.json'), { lastAdmittedAt: at });
     // A subagent launch is only gated: it holds no lease, so work started inside it never waits on its parent.
     if (SUBAGENT_TOOLS.has(me.tool)) fs.rmSync(ticketFile(dir, id), { force: true });
@@ -428,14 +434,15 @@ export function remove(id, dir = queueDir()) {
   try { fs.rmSync(ticketFile(dir, id), { force: true }); } catch { /* nothing to do */ }
 }
 
-// Ends the foreground leases of one tool call. A background ticket stays until its owner dies or its ttl runs out.
+// Ends the foreground leases of one tool call. A background ticket stays until its owner dies or its ttl runs out, unless
+// neverRan says the call was denied: then no process exists behind it, and its background lease ends too.
 // Returns how many tickets were removed.
-export function release(toolUseId, { dir = queueDir(), now = Date.now, isAlive = pidAlive } = {}) {
+export function release(toolUseId, { dir = queueDir(), now = Date.now, isAlive = pidAlive, neverRan = false } = {}) {
   if (typeof toolUseId !== 'string' || !toolUseId) return 0;
   return withLock(dir, () => {
     let n = 0;
     for (const t of pruned(dir, now(), isAlive)) {
-      if (t.toolUseId === toolUseId && !t.background) {
+      if (t.toolUseId === toolUseId && (neverRan || !t.background)) {
         fs.rmSync(ticketFile(dir, t.id), { force: true });
         n++;
       }

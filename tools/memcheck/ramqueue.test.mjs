@@ -237,6 +237,46 @@ test('release leaves a background ticket in place', () => {
   assert.deepEqual(ids(dir), [`${bg.id}.json`]);
 });
 
+test('release of a call that never ran ends its background lease too, and no other ticket', () => {
+  const dir = freshDir();
+  const c = clock();
+  const bg = enqueue(fields({ toolUseId: 'toolu_bg', background: true }), opts(dir, c));
+  tryAdmit(bg.id, opts(dir, c));
+  c.t += GRACE_MS;
+  const other = enqueue(fields({ session: 's2', toolUseId: 'toolu_other', background: true }), opts(dir, c));
+  tryAdmit(other.id, opts(dir, c));
+  assert.equal(release('toolu_bg', opts(dir, c, { neverRan: true })), 1);
+  assert.deepEqual(ids(dir), [`${other.id}.json`]);
+});
+
+test('tryAdmit: a ticket withdrawn right before its admission is committed takes no turn and leaves the queue', () => {
+  const dir = freshDir();
+  const c = clock();
+  const t = enqueue(fields(), opts(dir, c));
+  const asked = [];
+  const withdrawn = () => { asked.push(fs.existsSync(path.join(dir, 'queue.lock'))); return true; };
+  const r = tryAdmit(t.id, opts(dir, c, { withdrawn }));
+  assert.equal(r.admitted, false);
+  assert.equal(r.why, 'withdrawn');
+  assert.deepEqual(asked, [true], 'asked once, under the queue lock');
+  assert.deepEqual(ids(dir), []);
+  assert.equal(fs.existsSync(path.join(dir, 'meta.json')), false, 'no admission time: the next call does not wait a grace window');
+});
+
+test('tryAdmit: nobody is asked about a withdrawal while the ticket cannot be admitted, and a ticket not withdrawn is admitted', () => {
+  const dir = freshDir();
+  const c = clock();
+  const first = enqueue(fields({ session: 'a' }), opts(dir, c));
+  const second = enqueue(fields({ session: 'b' }), opts(dir, c));
+  let asked = 0;
+  const withdrawn = () => { asked++; return false; };
+  assert.equal(tryAdmit(second.id, opts(dir, c, { withdrawn })).why, 'queue');
+  assert.equal(tryAdmit(first.id, opts(dir, c, { withdrawn, measure: low })).why, 'memory');
+  assert.equal(asked, 0);
+  assert.equal(tryAdmit(first.id, opts(dir, c, { withdrawn })).admitted, true);
+  assert.equal(asked, 1);
+});
+
 test('expiry is pruned on every operation: a dead owner frees the line', () => {
   const dir = freshDir();
   const c = clock();
