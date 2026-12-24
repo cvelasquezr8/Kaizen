@@ -22,6 +22,7 @@ The original finding (file:line, claim, expected fix), the correction diff or ch
 - `verdict`: RESOLVED | NOT_RESOLVED | PARTIAL.
 - `evidence`: path:line and command output.
 - `notes`: one line, only if a new problem appears in the touched lines.
+Skip style: formatting, naming and wording preferences are not findings unless a quoted spec or policy rule requires them.
 
 The verdict sets the `finding` row `outcome`: `RESOLVED` -> `RESOLVED`, `NOT_RESOLVED` or `PARTIAL` -> `OPEN`.
 End the report with this block (the last one counts), `candidate` copied from the brief:

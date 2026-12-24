@@ -88,6 +88,8 @@ const BY_FILE = {
     ['no-old-step2', sub('a test or the spec already covers it'), true],
   ],
   'agents/review-validator.md': [
+    // A recheck may note a new problem, so it can report findings of its own.
+    SCHEMA.find(([rule]) => rule === 'skip-style'),
     ['outcome-map', sub(`The verdict sets the ${BT}finding${BT} row ${BT}outcome${BT}: ${BT}RESOLVED${BT} -> ${BT}RESOLVED${BT}, ${BT}NOT_RESOLVED${BT} or ${BT}PARTIAL${BT} -> ${BT}OPEN${BT}.`)],
   ],
   'skills/requesting-code-review/SKILL.md': [
