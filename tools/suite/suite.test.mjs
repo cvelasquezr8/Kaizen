@@ -655,7 +655,34 @@ test('a test that skips itself and then throws is not a failure, and hides no fa
   const r = run(['--root', fixture({ ...passing, ...failing })]);
   assert.equal(r.code, 1, r.out);
   assert.deepEqual(verdicts(r.lines), { ...all(failing, 'FAIL'), ...all(passing, 'ok') }, r.out);
-  for (const file of Object.keys(failing)) assert.ok(r.lines.includes(`FAIL ${file} (exit 1, T)`), r.out);
+  for (const file of Object.keys(failing)) assert.ok(r.lines.includes(`FAIL ${file} (exit ${file === 'exit-code.test.mjs' ? 3 : 1}, T)`), r.out);
+});
+
+// a failed todo or skipped test is not a failure, yet after it the runner gives no test:fail for a file that then ends badly
+test('a failed todo or skipped test hides no bad end of its file, and the line shows the exit code of the file', () => {
+  const todo = `test('t', { todo: true }, ${BOOM});\n`;
+  const skipped = "test('s', (t) => { t.skip(); throw new Error('x'); });\n";
+  // what each file holds, and the exit code it ends with
+  const failing = {
+    'late-throw.test.mjs': [`${todo}setTimeout(${BOOM}, 100);`, 1],
+    'late-exit.test.mjs': [`${todo}setTimeout(() => process.exit(3), 100);`, 3],
+    'exit-code.test.mjs': [`${todo}process.exitCode = 5;`, 5],
+    'skip-late-exit.test.mjs': [`${skipped}setTimeout(() => process.exit(4), 100);`, 4],
+    'skip-exit-code.test.mjs': [`${skipped}process.exitCode = 7;`, 7],
+  };
+  // none of these ends badly, whichever way the todo is written
+  const passing = {
+    'runtime.test.mjs': `${IMPORT}test('t', (t) => { t.todo(); throw new Error('x'); });\n`,
+    'suite.test.mjs': `${IMPORT}describe('s', { todo: true }, () => { it('i', ${BOOM}); });\n`,
+    'hook.test.mjs': `${IMPORT}describe('s', { todo: true }, () => { beforeEach(${BOOM}); it('i', () => {}); });\n`,
+    't-after.test.mjs': `${IMPORT}test('t', { todo: true }, (t) => { t.after(${BOOM}); });\n`,
+    'both.test.mjs': `${IMPORT}${todo}${skipped}`,
+  };
+  const files = Object.fromEntries(Object.entries(failing).map(([file, [code]]) => [file, `${IMPORT}${code}\n`]));
+  const r = run(['--root', fixture({ ...files, ...passing })]);
+  assert.equal(r.code, 1, r.out);
+  assert.deepEqual(verdicts(r.lines), { ...all(failing, 'FAIL'), ...all(passing, 'ok') }, r.out);
+  for (const [file, [, exit]] of Object.entries(failing)) assert.ok(r.lines.includes(`FAIL ${file} (exit ${exit}, T)`), r.out);
 });
 
 test('a file that never ends, or leaves a process holding its output, runs into the time limit', (t) => {
