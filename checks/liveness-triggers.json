@@ -69,6 +69,7 @@
   "tool:engram-backup": { "trigger": "none", "evidence": "scan:run", "maxAgeDays": 7 },
   "tool:factory-report": { "trigger": "none", "evidence": "scan:run", "maxAgeDays": 7 },
   "tool:hub": { "trigger": "none", "evidence": "scan:run", "maxAgeDays": 7 },
+  "tool:hub-viewer": { "trigger": "none", "evidence": "scan:run", "maxAgeDays": 7 },
   "tool:install": { "trigger": "none", "evidence": "scan:run", "maxAgeDays": 7 },
   "tool:judge": { "trigger": "ledger:close", "evidence": "scan:run", "maxAgeDays": 7 },
   "tool:memcheck": { "trigger": "none", "evidence": "scan:run", "maxAgeDays": 7 },
