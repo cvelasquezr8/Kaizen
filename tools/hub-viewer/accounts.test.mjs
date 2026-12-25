@@ -439,6 +439,73 @@ test('the other argument errors have their fixed words', (t) => {
   assert.deepEqual(fx.calls(), []);
 });
 
+test('a usage file that is a link is not read', async (t) => {
+  const fx = setup(t);
+  const target = path.join(fx.folder('elsewhere'), 'other.json');
+  fs.writeFileSync(target, JSON.stringify({ schema: 1, windows: both() }));
+  const home = fx.claude('linked');
+  fs.mkdirSync(path.dirname(usageFile(home)), { recursive: true });
+  try {
+    fs.symlinkSync(target, usageFile(home), 'file');
+  } catch (e) {
+    t.skip(`no link to a file can be made here (${e.code})`);
+    return;
+  }
+  const [account] = (await accounts({ accounts: [{ product: 'claude', label: 'Personal', home }], now: NOW, env: fx.env })).accounts;
+  assert.deepEqual([account.windows, account.readAt, account.error], [NO_WINDOWS, null, null]);
+});
+
+test('a value out of its form gives none for its window only', async (t) => {
+  const fx = setup(t);
+  const good = stored(62, at(3), at(-1));
+  const bad = [
+    stored(-5, at(3), at(-1)),
+    stored(250, at(3), at(-1)),
+    stored(31, at(3), '0'),
+    stored(31, '2099-02-30T00:00:00.000Z', at(-1)),
+    stored(31, at(3), '2026-02-30T11:00:00.000Z'),
+    stored(31, '2099-01-01', at(-1)),
+    stored(31, at(3), '2026-01-10T11:00:00+00:00'),
+  ];
+  // The ends of the range are readings, and so is a time with no fraction or a longer one.
+  const fine = [stored(0, '2026-01-10T15:00:00Z', at(-1)), stored(100, at(3), '2026-01-10T11:00:00.123456Z')];
+  const list = [...bad, ...fine].map((five_hour, i) => ({ product: 'claude', label: 'Personal', home: fx.claude(`claude-${i}`, { windows: { five_hour, seven_day: good } }) }));
+  const claude = await accounts({ accounts: list, now: NOW, env: fx.env });
+  assert.deepEqual(claude.accounts.map(states), [...bad.map(() => ['none', 'read']), ...fine.map(() => ['read', 'read'])]);
+
+  const week = { used_percent: 40, window_minutes: 10080, resets_at: null };
+  const snapshots = [
+    { used_percent: -5, window_minutes: 300, resets_at: null },
+    { used_percent: 250, window_minutes: 300, resets_at: null },
+    { used_percent: 31, window_minutes: 300, resets_at: '4102444800' },
+    { used_percent: 31, window_minutes: 300, resets_at: Infinity },
+  ].map((fiveHour) => ({ windows: [fiveHour, week], time: NOW }));
+  const codex = await accounts({
+    accounts: snapshots.map((usage, i) => ({ product: 'codex', label: 'Personal', home: String(i) })),
+    now: NOW,
+    env: fx.env,
+    readers: { codexUsage: (home) => snapshots[home] },
+  });
+  assert.deepEqual(codex.accounts.map(states), snapshots.map(() => ['none', 'read']));
+});
+
+test('a bad label or product with an at sign is not echoed', (t) => {
+  const fx = setup(t);
+  const home = fx.claude('claude');
+  const refused = (product, label) => {
+    const { status, stdout, stderr } = fx.run(option(product, label, home));
+    return [status, stdout, stderr];
+  };
+  // The second one has its sign past the part of a value that is shown.
+  for (const address of [MAIL, `${'a'.repeat(50)}${MAIL}`]) {
+    assert.deepEqual(refused('claude', address), [1, '', 'accounts: bad label\n']);
+    assert.deepEqual(refused(address, 'Personal'), [1, '', 'accounts: bad product\n']);
+  }
+  assert.deepEqual(refused('claude', 'Home'), [1, '', 'accounts: bad label Home\n']);
+  assert.deepEqual(refused('gpt', 'Personal'), [1, '', 'accounts: bad product gpt\n']);
+  assert.deepEqual(fx.calls(), []);
+});
+
 test('the command answers when it is started through a link to its folder', (t) => {
   const fx = setup(t);
   const holder = fs.mkdtempSync(path.join(os.tmpdir(), 'accounts-link-'));

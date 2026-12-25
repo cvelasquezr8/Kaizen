@@ -16,29 +16,40 @@ const LIMITS = { accountMs: 6000, planMs: 4000 };
 // How long a killed plan call is waited for. Ending before its process tree is gone could leave a child of it running.
 const KILL_MS = 1000;
 const PLAN_WORD = /^[A-Za-z0-9_-]{1,32}$/;
+// The form the writers of the usage file store a time in.
+const UTC_TIME = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(\.\d+)?Z$/;
 
 // Also false for a number that no date can hold.
 const isTime = (ms) => typeof ms === 'number' && !Number.isNaN(new Date(ms).getTime());
 const iso = (ms) => new Date(ms).toISOString();
+const isPercent = (value) => Number.isFinite(value) && value >= 0 && value <= 100;
+
+// A time of the usage file in milliseconds, NaN for anything else. `Date.parse` alone takes far more forms, and moves a day
+// that the calendar does not have into the next month.
+function storedTime(value) {
+  const match = typeof value === 'string' && UTC_TIME.exec(value);
+  const ms = match ? Date.parse(value) : NaN;
+  return isTime(ms) && iso(ms).startsWith(match[1]) ? ms : NaN;
+}
 
 // A source holds a window as { usedPercent, resetsAt, readAt }, its times in milliseconds and `resetsAt` null when it names
 // no reset. These two give that form, or null when the source holds no figure.
 function claudeFigure(window) {
   if (!window) return null;
-  const time = (value) => (typeof value === 'string' ? Date.parse(value) : NaN);
-  return { usedPercent: window.usedPercent, resetsAt: window.resetsAt === null ? null : time(window.resetsAt), readAt: time(window.readAt) };
+  return { usedPercent: window.usedPercent, resetsAt: window.resetsAt === null ? null : storedTime(window.resetsAt), readAt: storedTime(window.readAt) };
 }
 
 function codexFigure(usage, minutes) {
   const window = usage?.windows.find((w) => w.window_minutes === minutes);
   if (!window) return null;
-  return { usedPercent: window.used_percent, resetsAt: window.resets_at === null ? null : window.resets_at * 1000, readAt: usage.time };
+  const seconds = (value) => (typeof value === 'number' ? value * 1000 : NaN);
+  return { usedPercent: window.used_percent, resetsAt: window.resets_at === null ? null : seconds(window.resets_at), readAt: usage.time };
 }
 
 // One window of the output. After its reset the old percent says nothing about the account, so it is not passed on.
 function windowOf(kind, figure, now) {
   const { usedPercent, resetsAt, readAt } = figure ?? {};
-  if (!Number.isFinite(usedPercent) || !isTime(readAt) || !(resetsAt === null || isTime(resetsAt))) {
+  if (!isPercent(usedPercent) || !isTime(readAt) || !(resetsAt === null || isTime(resetsAt))) {
     return { kind, usedPercent: null, resetsAt: null, readAt: null, state: 'none' };
   }
   const passed = resetsAt !== null && resetsAt <= now;
@@ -54,7 +65,10 @@ function windowOf(kind, figure, now) {
 // The windows of the usage file of a Claude home, as stored; null when there is no file that can be used.
 async function claudeWindows(home) {
   try {
-    const stored = JSON.parse(await fs.promises.readFile(usageFile(home), 'utf8'));
+    const file = usageFile(home);
+    // A link could point at any file, a login file among them, so only a plain file is read.
+    if (!(await fs.promises.lstat(file)).isFile()) return null;
+    const stored = JSON.parse(await fs.promises.readFile(file, 'utf8'));
     return stored?.schema === 1 ? stored.windows : null;
   } catch {
     return null;
@@ -72,7 +86,8 @@ function planWord(answer) {
   }
 }
 
-// Kills the program with all it started: it can be a script or a launcher that runs the work in a child.
+// Kills the program with all it started: it can be a script or a launcher that runs the work in a child. On Windows that
+// holds only while the program itself still runs: a worker left by a launcher that has already ended is not found.
 function killTree(child) {
   if (process.platform !== 'win32') {
     try { process.kill(-child.pid, 'SIGKILL'); } catch { /* already gone */ }
@@ -200,8 +215,12 @@ export async function accounts({ accounts: list, now = Date.now(), env = process
   return { schema: 1, readAt: iso(now), accounts: await Promise.all(list.map((account) => readAccount(account, context))) };
 }
 
-// A value as typed, short and without control characters, to name it in an error.
-const typed = (value) => Array.from(value.replace(/\p{Cc}/gu, '')).slice(0, 40).join('');
+// The words for a refused value, which name it as typed, short and without control characters. One with an at sign can be a
+// mail address typed by mistake, so it is not repeated.
+function refused(what, value) {
+  if (value.includes('@')) return `bad ${what}`;
+  return `bad ${what} ${Array.from(value.replace(/\p{Cc}/gu, '')).slice(0, 40).join('')}`;
+}
 
 // The accounts of the command line, or the fixed words for what is wrong with it. A home is never part of them.
 function parse(argv) {
@@ -212,8 +231,8 @@ function parse(argv) {
     const [product, label, ...rest] = (argv[i + 1] ?? '').split('=');
     const home = rest.join('=');
     if (!home) return { wrong: 'bad account' };
-    if (!PRODUCTS.includes(product)) return { wrong: `bad product ${typed(product)}` };
-    if (!LABELS.includes(label)) return { wrong: `bad label ${typed(label)}` };
+    if (!PRODUCTS.includes(product)) return { wrong: refused('product', product) };
+    if (!LABELS.includes(label)) return { wrong: refused('label', label) };
     list.push({ product, label, home });
   }
   return list.length ? { list } : { wrong: 'no account given' };
@@ -243,7 +262,8 @@ function isProgram(started) {
 
 if (isProgram(process.argv[1])) {
   const code = await main(process.argv.slice(2));
-  // Ends here, not when nothing is left to wait for: a source that never answered, or a process that was left, could keep
-  // the command alive. The empty writes return once the text before them is out.
+  // Ends here, not when nothing is left to wait for: a call that never settled, or a process that was left, could keep the
+  // command alive. A read that hangs, as of a usage file on a path that does not answer, is not covered: the command may
+  // then stay until its caller ends it. The empty writes return once the text before them is out.
   process.stderr.write('', () => process.stdout.write('', () => process.exit(code)));
 }

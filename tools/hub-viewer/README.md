@@ -54,8 +54,13 @@ Where the figures come from:
 
 The plan call prints the mail address of the account. The command keeps `subscriptionType` only (1 to 32 letters, digits, hyphens or underscores, else null), throws the standard error of the program away and repeats no text of it. It opens no file of a login, writes nothing into a home and starts no model turn.
 
-Time limits: the accounts are read side by side. Each has 6 seconds; what has not come by then stays empty and `error` is `timeout`. The plan call has 4 of them, after which the program and its children are killed and `plan` is null. A program that is not there, that fails or that prints something else also gives a null `plan`. In these cases `error` stays null. The Codex records are read in one synchronous step, which the 6 seconds cannot cut short.
+Time limits: the accounts are read side by side. Each has 6 seconds; what has not come by then stays empty and `error` is `timeout`. The plan call has 4 of them, after which the program is killed with what it started (on Windows see the limits below) and `plan` is null. A program that is not there, that fails or that prints something else also gives a null `plan`. In these cases `error` stays null. The Codex records are read in one synchronous step, which the 6 seconds cannot cut short.
 
-On a bad command line it prints `accounts: ` and one of `bad product <value>`, `bad label <value>`, `bad account`, `no account given` or `unknown option` on stderr, nothing on stdout, and exits 1. The value is the one typed, without control characters and cut to 40 characters.
+Known limits:
+- Finding the `claude` program checks the folders of `PATH` one after another, with no way to cut a check short: a `PATH` folder on a share that does not answer can hold the whole command past its limits. The limit of the caller is what ends it then.
+- A usage file on a path that hangs: the account is answered at its limit with `error: timeout`, but the command may not end by itself afterwards. The limit of the caller ends it.
+- On Windows the plan call and what it started are ended only while the started program itself still runs: a worker left by a launcher that has already ended is not found.
+
+On a bad command line it prints `accounts: ` and one of `bad product <value>`, `bad label <value>`, `bad account`, `no account given` or `unknown option` on stderr, nothing on stdout, and exits 1. The value is the one typed, without control characters and cut to 40 characters; one that holds an `@` is not repeated.
 
 Tests: `node --test tools/hub-viewer/snapshot.test.mjs`, `node --test tools/hub-viewer/home.test.mjs` and `node --test tools/hub-viewer/accounts.test.mjs` (fixtures in temp folders, and a stand-in `claude`).
