@@ -80,7 +80,7 @@ const DECISIONS = {
     "edit-collision": "own-new",
     "item-tasks": "own-new",
   },
-  tools: { ...mk("keep", "memcheck watchdog item-context"), ...mk("own", "finding-verifier codex-audit memory-fallback doctor install metrics audit-packet session-archive plan-lint surprise-audit compliance factory-report run-validator hub judge risk-tier scratch-ledger skill-scan engram-backup suite approve-work"), "db read-only helper": "keep" },
+  tools: { ...mk("keep", "memcheck watchdog item-context"), ...mk("own", "finding-verifier codex-audit memory-fallback doctor install metrics audit-packet session-archive plan-lint surprise-audit compliance factory-report run-validator hub judge risk-tier scratch-ledger skill-scan engram-backup suite approve-work usage"), "db read-only helper": "keep" },
 };
 
 // Parse the first contiguous table of a file: cells split on " | " after trimming outer pipes.
