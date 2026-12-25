@@ -45,8 +45,32 @@ One line on standard error, exit code of the wrapped command (0 with none):
 - Two runs that overlap can lose one reading. A rerun with no new response does not write it again; the next response of a session of the account does.
 - On Windows without Git Bash the wrapped command runs through PowerShell, which reports the failing exit code of a program it runs as 1.
 
+## Recording by a session
+```
+node tools/usage/record.mjs set --home <config folder> [--five-hour <percent> <reset time>] [--seven-day <percent> <reset time>]
+```
+For a session where no status line runs, such as one of the desktop app: the session gives the figures the app shows it, and the command writes them to the usage file of the profile. Its arguments are its only input: it reads no login file and starts no model turn. It neither reads nor writes the sessions file.
+
+- `--home` is the config folder of the profile: an existing folder that holds a file `settings.json`. No folder is created for it.
+- `--five-hour` and `--seven-day` name a window, each with a percent and a reset time. Give one or both.
+- A percent is a plain decimal number from 0 to 100, such as `41.5`, with no `%` sign.
+- A reset time is an ISO 8601 date and time with its zone (`Z` or `+hh:mm`/`-hh:mm`), such as `2099-01-01T15:00:00-05:00`, later than now. It is stored in UTC.
+- The time of the reading is now. A window not named keeps its value and its old `readAt`, unless its reset time has passed; then it becomes `null`.
+- What it is given is written, also when the percentage is lower than the stored one.
+
+Success is one line on standard output, exit 0: `USAGE RECORDED windows=<names written>`, the names in the order `five_hour,seven_day`.
+
+A failure is one line on standard error. With exit 2 the input was refused and nothing was written, even when another window was good:
+- `record: usage: set --home <config folder> [--five-hour <percent> <reset time>] [--seven-day <percent> <reset time>]`: another subcommand, no `--home`, an unknown or repeated option, a missing value or no window.
+- `record: not a Claude config folder`
+- `record: bad percent`
+- `record: bad reset time`: not such a time, or not after now.
+
+With exit 1, `record: write failed cause=<code>`: the file cannot be written, and the earlier one stays. `<code>` is the code of the system error, else `other`; neither the message of the error nor a path is printed.
+
 ## Tests
 ```
 node --test tools/usage/record-statusline.test.mjs
+node --test tools/usage/record.test.mjs
 ```
 The tests use scratch folders only.
