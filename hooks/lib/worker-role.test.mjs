@@ -861,3 +861,55 @@ test('workerCheck: read-only lines without a filter, a signature check or %G in 
   assert.deepEqual(dc('git status; git log --format=%H', 'sh'), ['allow', 'read-only']);
 });
 
+// harmless lines the rule refuses anyway: --filter is a prefix of --filters, %%G is a literal %G, and the word after --pretty is
+// read as its value
+const ACCEPTED_FALSE_DENIES = ['git log --filter=blob:none', 'git log --format=%%G', 'git log --pretty --grep=%G'];
+test('workerCheck: the accepted false denies of the filter and format checks stay denied', () => {
+  for (const shell of ['sh', 'powershell']) for (const c of ACCEPTED_FALSE_DENIES) assert.deepEqual(dc(c, shell), NOT_ALLOWLISTED, `${shell}: ${c}`);
+});
+
+test('workerCheck: every format option of a line is read, not only the first one', () => {
+  for (const shell of ['sh', 'powershell']) for (const c of ['git log --format=%H --pretty=%GK', 'git log --format=%H --format %GK', 'git log --pretty short --format=%GK']) assert.deepEqual(dc(c, shell), NOT_ALLOWLISTED, `${shell}: ${c}`);
+  assert.deepEqual(dc('git status; git log --format=%H --pretty=%GK', 'sh'), NOT_ALLOWLISTED);
+});
+
+// shortlog --group takes a format too, with or without format:, so the same placeholder checks the signature there
+const SIGNATURE_GROUP = [
+  'git shortlog --group=format:%GK', 'git shortlog --group=%GK', 'git shortlog --group %GK', 'git shortlog --group format:%GK',
+  'git shortlog --group="format:%GK"', "git shortlog --group='%GK'", 'git shortlog "--group=%GK"', "git shortlog '--group=format:%GK'",
+  'git shortlog --group "format:%GK"', "git shortlog --group '%GK'", 'git shortlog "--group" %GK', "git shortlog --group 'format:%h %G?'",
+  'git shortlog --group="%+GK"', 'git shortlog --group="format:%-G?"', 'git shortlog --group "% GK"', 'git shortlog --gro=%GK',
+  'git shortlog --group=author --group=%GK', 'git shortlog -sn --group=%GK', 'git shortlog --group=%GK | head',
+  'git -C r --no-pager shortlog --group=%GK', 'wsl -d Ubuntu --exec git shortlog --group=format:%GK',
+];
+test('workerCheck: a shortlog group format with %G is off the allowlist', () => {
+  for (const shell of ['sh', 'powershell']) for (const c of SIGNATURE_GROUP) assert.deepEqual(dc(c, shell), NOT_ALLOWLISTED, `${shell}: ${c}`);
+  assert.deepEqual(dc('$x = git shortlog --group=%GK', 'powershell'), NOT_ALLOWLISTED);
+});
+
+const COMPOUND_GROUP_SH = [
+  'git status; git shortlog --group=format:%GK', 'git status; git shortlog --group=%GK', 'git status && git shortlog --group %GK',
+  "git status; git shortlog --group 'format:%GK'", "git status; git shortlog '--group=%GK'", 'git shortlog --group=%+GK | cat | head',
+  'cd x; git shortlog --group format:%GK', "git status; git shortlog --group '% GK'",
+];
+test('workerCheck: a shortlog group format with %G is refused in a compound line', () => {
+  for (const c of COMPOUND_GROUP_SH) assert.deepEqual(dc(c, 'sh'), NOT_ALLOWLISTED, c);
+});
+
+const NO_SIGNATURE_GROUP = [
+  'git shortlog -sn', 'git shortlog -s -n --all', 'git shortlog --summary --numbered', 'git shortlog -sne HEAD~5..HEAD', 'git shortlog -c',
+  'git shortlog --committer', 'git shortlog --group=author', 'git shortlog --group author', 'git shortlog --group=committer -s',
+  'git shortlog --group=trailer:Reviewed-by', 'git shortlog --group trailer:Co-authored-by', 'git shortlog --group=author --group=committer',
+  'git shortlog --group=format:%an', 'git shortlog --group=%an', 'git shortlog --group format:%cn', 'git shortlog --group="format:%an <%ae>"',
+  'git shortlog --group=format:%gD', 'git shortlog --format=%s', 'git shortlog --since=1.week', 'git log --grep %G',
+  'git log --date=format:%G', 'git log --graph --oneline',
+];
+test('workerCheck: read-only lines without %G in a group format keep their verdict', () => {
+  assert.ok(NO_SIGNATURE_GROUP.length >= 20);
+  for (const shell of ['sh', 'powershell']) {
+    for (const c of NO_SIGNATURE_GROUP) assert.deepEqual(dc(c, shell), ['allow', 'read-only'], `${shell}: ${c}`);
+    for (const c of ['git status; git shortlog -sn', 'git status && git shortlog --group=author']) assert.deepEqual(dc(c, shell), ['allow', 'read-only'], `${shell}: ${c}`);
+  }
+  assert.deepEqual(dc('git status; git shortlog --group=format:%an', 'sh'), ['allow', 'read-only']);
+});
+

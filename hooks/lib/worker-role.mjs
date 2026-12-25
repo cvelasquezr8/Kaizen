@@ -360,7 +360,7 @@ const GH_READ = { pr: ['view', 'list', 'diff', 'checks', 'status'], issue: ['vie
 const INERT = new Set(['head', 'tail', 'grep', 'wc', 'sort', 'uniq', 'findstr', 'select-string']);
 // long options git accepts by unique prefix, and the ones that write a file or start a program
 const FORBIDDEN_LONG = ['--output', '--open-files-in-pager', '--ext-diff', '--textconv', '--filters', '--show-signature', '--exec', '--upload-pack'];
-const FORMAT_LONG = ['--format', '--pretty'];
+const FORMAT_LONG = ['--format', '--pretty', '--group'];
 const API_WRITE_LONG = ['--method', '--field', '--raw-field', '--input'];
 const INERT_RISK_LONG = ['--output', '--compress-program'];
 
@@ -421,7 +421,7 @@ function argOk(tok, ps) {
 // the short-option cluster with o or O (-o, -O, -iO, -no) writes a file or opens a pager in the commands this allowlist holds
 const badGitOption = (a) => /^-[A-Za-z0-9]*[oO]/.test(a) || prefixOf(FORBIDDEN_LONG, a);
 // a %G placeholder in a format makes git check the commit signature, which starts the program named in gpg.program; git also takes
-// one +, - or space after the %, and the value is glued with = or is the next word
+// one +, - or space after the %, and the value is glued with = or is the next word; shortlog --group takes a format too
 const signatureFormat = (args) => args.some((a, i) => prefixOf(FORMAT_LONG, a) && /%[-+ ]?G/.test(a.includes('=') ? a : args[i + 1] ?? ''));
 
 function gitAllowed(t) {
