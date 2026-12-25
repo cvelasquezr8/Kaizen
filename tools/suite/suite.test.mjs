@@ -685,6 +685,52 @@ test('a failed todo or skipped test hides no bad end of its file, and the line s
   for (const [file, [, exit]] of Object.entries(failing)) assert.ok(r.lines.includes(`FAIL ${file} (exit ${exit}, T)`), r.out);
 });
 
+const RUN_FILE = fileURLToPath(new URL('./run-file.mjs', import.meta.url));
+// the report of the Node test runner and nothing else, to compare run-file.mjs with
+const REPORT_ONLY = "import { run } from 'node:test';\nimport { spec } from 'node:test/reporters';\nrun({ files: [process.argv[2]] }).compose(new spec()).pipe(process.stdout);\n";
+const untimed = (text) => text.replace(/\d+(\.\d+)?ms\b/g, 'Tms').replace(/duration_ms \d+(\.\d+)?/, 'duration_ms T');
+const told = (end) => `✖ the file ${end}, though no test is counted as failed`;
+
+test('a bad end that the summary does not count gets one line after the report, and nothing else changes', () => {
+  const todo = `test('t', { todo: true }, ${BOOM});\n`;
+  const skipped = "test('s', (t) => { t.skip(); throw new Error('x'); });\n";
+  const bad = `test('bad', ${BOOM});\n`;
+  const exitsLate = 'setTimeout(() => process.exit(3), 100);';
+  // what each file holds, the exit code, the failures its summary counts, and the end the added line names
+  const cases = {
+    'late-exit': [`${todo}${exitsLate}`, 3, 0, 'ended with exit code 3'],
+    'late-throw': [`${todo}setTimeout(${BOOM}, 100);`, 1, 0, 'ended with exit code 1'],
+    'exit-code': [`${todo}process.exitCode = 5;`, 5, 0, 'ended with exit code 5'],
+    'skip-exit-code': [`${skipped}process.exitCode = 7;`, 7, 0, 'ended with exit code 7'],
+    // a failed suite hook is not counted as a failed test
+    'suite-hook': [`${todo}describe('s', () => { after(${BOOM}); it('i', () => {}); });`, 1, 0, 'ended with exit code 1'],
+    // Windows has no signals to end a process with
+    ...(process.platform === 'win32' ? {} : { signal: [`${todo}setTimeout(() => process.kill(process.pid, 'SIGKILL'), 100);`, 1, 0, 'was ended by SIGKILL, exit code 1'] }),
+    clean: ["test('a', () => {});", 0, 0],
+    'clean-left-out': [`${todo}${skipped}`, 0, 0],
+    'counted-exit-code': [`${todo}${bad}process.exitCode = 5;`, 1, 1],
+    'counted-late-exit': [`${skipped}${bad}${exitsLate}`, 1, 1],
+    'counted-only': [`${bad}process.exitCode = 5;`, 1, 1],
+    // a diagnostic of a test is not the summary of the report
+    'counted-says-none': [`${todo}${bad}test('p', async (t) => { await t.test('s', (c) => c.diagnostic('fail 0')); });\nprocess.exitCode = 5;`, 1, 1],
+  };
+  const root = fixture(Object.fromEntries(Object.entries(cases).map(([name, [code]]) => [`${name}.test.mjs`, `${IMPORT}${code}\n`])));
+  const reportOnly = path.join(tmp(), 'report-only.mjs');
+  fs.writeFileSync(reportOnly, REPORT_ONLY);
+  const e = env({ NODE_TEST_CONTEXT: undefined, FORCE_COLOR: undefined });
+  for (const [name, [, exit, failed, end]] of Object.entries(cases)) {
+    const [own, plain] = [RUN_FILE, reportOnly].map((runner) => spawnSync(process.execPath, [runner, path.join(root, `${name}.test.mjs`)], { cwd: root, env: e, encoding: 'utf8', timeout: 60000 }));
+    assert.match(plain.stdout, new RegExp(`^ℹ fail ${failed}$`, 'm'), name);
+    assert.equal(untimed(own.stdout), `${untimed(plain.stdout)}${end ? `${told(end)}\n` : ''}`, name);
+    assert.equal(own.status, exit, name);
+  }
+  // the suite prints the end of a failed output, so the line is read under its FAIL line
+  const r = run(['--root', root, '--only', 'late-exit.test.mjs']);
+  const attempts = blocks(r.lines).filter((b) => b.line.startsWith('FAIL '));
+  const expected = ['FAIL late-exit.test.mjs (exit 3, T)', told('ended with exit code 3')];
+  assert.deepEqual(attempts.map((b) => [b.line, b.output.at(-1)]), [expected, expected], r.out);
+});
+
 test('a file that never ends, or leaves a process holding its output, runs into the time limit', (t) => {
   // detached, so it outlives the file and keeps its output open
   const holder = `const { spawn } = await import('node:child_process');

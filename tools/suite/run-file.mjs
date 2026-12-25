@@ -13,7 +13,21 @@ stream.on('test:fail', ({ todo, skip, details }) => {
 });
 // After a test was reported as failed, the runner gives no test:fail for a file that then crashes or exits non-zero. Only the file's
 // test:complete still has its exit code (null after a signal), and a failure left out above must not hide that end.
+let badEnd;
 stream.on('test:complete', ({ details }) => {
-  if (leftOut && details.error?.exitCode !== undefined) process.exitCode ||= details.error.exitCode || 1;
+  if (leftOut && details.error?.exitCode !== undefined) {
+    process.exitCode ||= details.error.exitCode || 1;
+    badEnd = details.error;
+  }
 });
-stream.compose(new spec()).pipe(process.stdout);
+// The report of such a file can count no failed test (`fail 0`) and so not say why the file failed: one line after it does. The count
+// is read from the report's own summary line; a diagnostic of a test carries its file, the summary does not.
+let noneCounted = false;
+stream.on('test:diagnostic', ({ file, message }) => {
+  if (file === undefined && message === 'fail 0') noneCounted = true;
+});
+stream.compose(new spec()).on('end', () => {
+  if (!badEnd || !noneCounted) return;
+  const end = badEnd.signal ? `was ended by ${badEnd.signal}, exit code ${process.exitCode}` : `ended with exit code ${badEnd.exitCode}`;
+  console.log(`✖ the file ${end}, though no test is counted as failed`);
+}).pipe(process.stdout);
