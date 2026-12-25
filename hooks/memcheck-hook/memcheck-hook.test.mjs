@@ -166,8 +166,10 @@ const allRunLines = (home) => {
   const file = path.join(home, 'logs', 'runs.jsonl');
   return fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
 };
-// The line each call writes when it ends. A call that goes to the queue also has an earlier `waiting` line, tested at the end of this file.
-const runLines = (home) => allRunLines(home).filter((l) => l.queue !== 'waiting');
+// The line each call writes when it ends. A call that goes to the queue also has earlier lines, tested at the end of this file: a
+// `waiting` one, and one for each lease it released or failed to release.
+const EARLIER_LINES = ['waiting', 'released', 'release-failed'];
+const runLines = (home) => allRunLines(home).filter((l) => !EARLIER_LINES.includes(l.queue));
 
 test('every call leaves one run line with its session and tool_use_id, whatever the verdict', (t) => {
   const cases = [
@@ -1263,4 +1265,180 @@ test('the run line of a call that gave back no lease has no released field', (t)
     const [line] = ownRows(home);
     assert.equal('released' in line, false, name);
   }
+});
+
+test('a call that gave back a lost lease and is then denied by another hook still says how many', async (t) => {
+  const home = freshHome(t);
+  lease(home, 'a-lost', 'toolu_lost');
+  appendLog(home, guardRow('toolu_lost'));
+  const pending = runAsync(call('s1'), ['--need', '100000'], withEnv(home, { KAIZEN_MEMCHECK_DEADLINE_MS: '30000' }));
+  const lost = path.join(queueOf(home), 'a-lost.json');
+  for (let i = 0; i < 200 && fs.existsSync(lost); i++) await sleepMs(50);
+  appendLog(home, guardRow('toolu_s1'));
+  assertSilent(await pending);
+  const [line] = ownRows(home);
+  assert.equal(line.queue, 'denied-elsewhere');
+  assert.strictEqual(line.released, 1);
+});
+
+test('a call that gave back a lost lease and then failed open still says how many', (t) => {
+  const home = freshHome(t);
+  lease(home, 'a-lost', 'toolu_lost', { background: true });
+  appendLog(home, guardRow('toolu_lost'));
+  // The failure comes at the attempt after the release: the budget must not run out first on a loaded machine.
+  assert.equal(run(call('s1'), ['--need', '0'], { ...unmeasurable(home), KAIZEN_MEMCHECK_DEADLINE_MS: '30000' }).status, 0);
+  const [line] = ownRows(home);
+  assert.equal(line.queue, 'open');
+  assert.strictEqual(line.released, 1);
+});
+
+// ---- the run line of a release ---------------------------------------------------------------------------------------
+
+const hookRows = (home) => allRunLines(home).filter((l) => l.component === 'memcheck-hook');
+// A release and the admission after it take two attempts: an explicit budget keeps a loaded machine from ending the wait between them.
+const budget = (ms) => ({ KAIZEN_MEMCHECK_DEADLINE_MS: String(ms) });
+// Runs the hook with a preload that changes what its file system calls do.
+const runWithPreload = (home, source, ms) => {
+  const preload = path.join(home, 'preload.cjs');
+  fs.writeFileSync(preload, `const fs = require('node:fs');\n${source}\n`);
+  return spawnSync(process.execPath, ['--require', preload, script, '--need', '0'], { input: JSON.stringify(call('s1')), encoding: 'utf8', env: withEnv(home, budget(ms)) });
+};
+
+test('a hook killed after it released a lost lease has already left a row for the release', async (t) => {
+  const home = freshHome(t);
+  lease(home, 'a-lost', 'toolu_lost');
+  appendLog(home, guardRow('toolu_lost'));
+  const p = spawn(process.execPath, [script, '--need', '100000'], { env: withEnv(home, { KAIZEN_MEMCHECK_DEADLINE_MS: '30000' }), stdio: ['pipe', 'ignore', 'ignore'] });
+  t.after(() => p.kill('SIGKILL'));
+  const closed = new Promise((resolve) => p.on('close', resolve));
+  p.stdin.end(JSON.stringify(call('s1')));
+  const lost = path.join(queueOf(home), 'a-lost.json');
+  for (let i = 0; i < 200 && fs.existsSync(lost); i++) await sleepMs(50);
+  assert.equal(fs.existsSync(lost), false, 'the lost lease was released');
+  // The next attempt refreshes the heartbeat: by then whatever the release writes is on disk.
+  const beat = ticketsIn(home)[0].heartbeatAt;
+  for (let i = 0; i < 200 && ticketsIn(home)[0].heartbeatAt === beat; i++) await sleepMs(50);
+  p.kill('SIGKILL');
+  await closed;
+  assert.deepEqual(hookRows(home).map((l) => [l.session, l.toolUseId, l.queue]), [['s1', 'toolu_s1', 'waiting'], ['s1', 'toolu_lost', 'released']], fs.readFileSync(runLog(home), 'utf8'));
+});
+
+test('each released lease leaves its own row with the id of its call, before the exit row that counts them', (t) => {
+  for (const [name, denied, kept, exit] of [
+    ['one lease', ['toolu_lost'], [], ['admitted', 1]],
+    ['the leases of two calls', ['toolu_lost', 'toolu_lost_too'], [], ['admitted', 2]],
+    ['two leases of one call', ['toolu_lost', 'toolu_lost'], [], ['admitted', 2]],
+    ['one released and one kept', ['toolu_lost'], ['toolu_own'], ['denied', 1]],
+  ]) {
+    const home = freshHome(t);
+    [...denied, ...kept].forEach((id, i) => lease(home, `a-lease-${i}`, id));
+    appendLog(home, ...[...new Set(denied)].map((id) => guardRow(id)));
+    const r = run(call('s1'), ['--need', '0'], withEnv(home, budget(kept.length ? 4000 : 30000)));
+    assert.equal(r.status, 0, r.stderr);
+    const rows = hookRows(home).filter((l) => l.queue !== 'waiting');
+    assert.deepEqual(rows.map((l) => [l.session, l.toolUseId, l.queue, l.released]), [...denied.map((id) => ['s1', id, 'released', undefined]), ['s1', 'toolu_s1', ...exit]], name);
+  }
+});
+
+// Makes the removal of these lease files throw, for as many attempts as given, and writes one line for each attempt that threw.
+const failingRemoval = (home, attempts) => `const real = fs.rmSync;
+const left = ${JSON.stringify(attempts)};
+fs.rmSync = function (file, ...rest) {
+  const name = require('node:path').basename(String(file));
+  if (left[name] === undefined || left[name]-- === 0) return real.call(this, file, ...rest);
+  fs.appendFileSync(${JSON.stringify(path.join(home, 'thrown.txt'))}, name + '\\n');
+  throw Object.assign(new Error('EPERM'), { code: 'EPERM' });
+};`;
+const thrownFor = (home, name) => fs.readFileSync(path.join(home, 'thrown.txt'), 'utf8').split('\n').filter((l) => l === name).length;
+
+test('a release that throws at every poll leaves one row that says so and changes nothing else', (t) => {
+  const home = freshHome(t);
+  lease(home, 'a-lost', 'toolu_lost');
+  appendLog(home, guardRow('toolu_lost'));
+  const r = runWithPreload(home, failingRemoval(home, { 'a-lost.json': -1 }), 4000);
+  assert.match(reasonOf(r), /this session already runs heavy work/);
+  assert.equal(r.stderr, '');
+  assert.deepEqual(ticketsIn(home).map((x) => x.id), ['a-lost']);
+  assert.ok(thrownFor(home, 'a-lost.json') > 1, 'the release is still retried');
+  const rows = hookRows(home).filter((l) => l.queue !== 'waiting');
+  assert.deepEqual(rows.map((l) => [l.session, l.toolUseId, l.queue, l.reason, l.cause]), [['s1', 'toolu_lost', 'release-failed', 'EPERM', undefined], ['s1', 'toolu_s1', 'denied', undefined, 'session']], fs.readFileSync(runLog(home), 'utf8'));
+  assert.equal('released' in rows.at(-1), false);
+});
+
+test('a second lease whose release throws leaves its own row', (t) => {
+  const home = freshHome(t);
+  lease(home, 'a-lost', 'toolu_lost');
+  lease(home, 'b-lost', 'toolu_lost_too');
+  appendLog(home, guardRow('toolu_lost'), guardRow('toolu_lost_too'));
+  // A failed release ends that attempt, so the second lease is reached only once the first one is given back.
+  const r = runWithPreload(home, failingRemoval(home, { 'a-lost.json': 3, 'b-lost.json': -1 }), 8000);
+  assert.match(reasonOf(r), /this session already runs heavy work/);
+  assert.deepEqual(ticketsIn(home).map((x) => x.id), ['b-lost']);
+  assert.ok(thrownFor(home, 'b-lost.json') > 1, 'the release is still retried');
+  const rows = hookRows(home).filter((l) => l.queue !== 'waiting');
+  assert.deepEqual(rows.map((l) => [l.toolUseId, l.queue, l.released]), [['toolu_lost', 'release-failed', undefined], ['toolu_lost', 'released', undefined], ['toolu_lost_too', 'release-failed', undefined], ['toolu_s1', 'denied', 1]], fs.readFileSync(runLog(home), 'utf8'));
+});
+
+test('a run log that cannot be written does not stop a release: the lease is given back and the call is admitted', (t) => {
+  const home = freshHome(t);
+  lease(home, 'a-lost', 'toolu_lost');
+  appendLog(home, guardRow('toolu_lost'));
+  const r = runWithPreload(home, `const real = fs.appendFileSync;
+fs.appendFileSync = function (file, ...rest) {
+  if (String(file).endsWith('runs.jsonl')) throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+  return real.call(this, file, ...rest);
+};`, 30000);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout, '');
+  assert.match(r.stderr, /memcheck-hook: cannot write the run log: EACCES/);
+  assert.deepEqual(ticketsIn(home).map((x) => x.toolUseId), ['toolu_s1']);
+});
+
+// The rows are keyed by the released call, not by the lease: the queue gives back by call id, and in every state the hooks produce a
+// call holds one lease. Two leases under one id are seeded by hand here: the one removed just before the throw gets no row and no count.
+test('two leases of one call, the second removal failing once: one failure row and one release row for the call', (t) => {
+  const home = freshHome(t);
+  lease(home, 'a-lost', 'toolu_lost');
+  lease(home, 'b-lost', 'toolu_lost');
+  appendLog(home, guardRow('toolu_lost'));
+  const r = runWithPreload(home, failingRemoval(home, { 'b-lost.json': 1 }), 30000);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout, '');
+  assert.equal(thrownFor(home, 'b-lost.json'), 1);
+  assert.deepEqual(ticketsIn(home).map((x) => x.toolUseId), ['toolu_s1']);
+  const rows = hookRows(home).filter((l) => l.queue !== 'waiting');
+  assert.deepEqual(rows.map((l) => [l.toolUseId, l.queue, l.released]), [['toolu_lost', 'release-failed', undefined], ['toolu_lost', 'released', undefined], ['toolu_s1', 'admitted', 1]], fs.readFileSync(runLog(home), 'utf8'));
+});
+
+test('the reason of a failed release is cut to 200 characters', (t) => {
+  const home = freshHome(t);
+  lease(home, 'a-lost', 'toolu_lost');
+  appendLog(home, guardRow('toolu_lost'));
+  const r = runWithPreload(home, `const real = fs.rmSync;
+let left = 1;
+fs.rmSync = function (file, ...rest) {
+  if (String(file).endsWith('a-lost.json') && left-- > 0) throw new Error('E'.repeat(500));
+  return real.call(this, file, ...rest);
+};`, 30000);
+  assert.equal(r.status, 0, r.stderr);
+  const failed = hookRows(home).filter((l) => l.queue === 'release-failed');
+  assert.deepEqual(failed.map((l) => l.reason), ['E'.repeat(200)]);
+});
+
+// A lease can end between the look at the queue and its release: here the second lost lease goes away while the first is removed.
+test('a release that gives back nothing leaves no row', (t) => {
+  const home = freshHome(t);
+  lease(home, 'a-lost', 'toolu_lost');
+  lease(home, 'b-lost', 'toolu_lost_too');
+  appendLog(home, guardRow('toolu_lost'), guardRow('toolu_lost_too'));
+  const r = runWithPreload(home, `const path = require('node:path');
+const real = fs.rmSync;
+fs.rmSync = function (file, ...rest) {
+  if (path.basename(String(file)) === 'a-lost.json') real.call(this, path.join(path.dirname(String(file)), 'b-lost.json'), ...rest);
+  return real.call(this, file, ...rest);
+};`, 30000);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(ticketsIn(home).map((x) => x.toolUseId), ['toolu_s1']);
+  const rows = hookRows(home).filter((l) => l.queue !== 'waiting');
+  assert.deepEqual(rows.map((l) => [l.toolUseId, l.queue, l.released]), [['toolu_lost', 'released', undefined], ['toolu_s1', 'admitted', 1]], fs.readFileSync(runLog(home), 'utf8'));
 });

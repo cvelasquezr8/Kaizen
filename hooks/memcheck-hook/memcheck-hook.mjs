@@ -24,7 +24,8 @@
 // hook that stays silent still shows it ran; a call that reached the queue adds the outcome (queue: admitted, denied, denied-elsewhere
 // or open), the time waited and, for an open outcome, the reason (the error message), or, for a denied one, the cause (paused,
 // early-stop, memory, session or queue). A line that cannot be written is noted on stderr and changes nothing.
-// A call that gave back a lost lease adds how many (released), so the log shows that it happened.
+// A call that gave back a lost lease adds how many (released), so the log shows that it happened. Each release also writes its own
+// line at once (queue: released, or, the first time only, release-failed with the reason), because a killed hook never writes that count.
 // A call that goes to the queue also leaves a first line (queue: waiting) before it can wait, because a killed or cancelled hook never
 // runs its exit handler. Both lines carry the same session and tool_use_id: they are one run.
 // KAIZEN_MEMCHECK_DEADLINE_MS shortens the 540 s budget (never lengthens it) and is read only with KAIZEN_GUARD_TEST=1; tests only.
@@ -242,8 +243,25 @@ function leaveDenied() {
 function releaseDeniedLeases() {
   try {
     const ids = view().held.filter((t) => t.session === ticket.session && t.toolUseId).map((t) => t.toolUseId);
-    if (ids.length) for (const id of deniedElsewhere(ids)) released += release(id, { neverRan: true });
+    if (ids.length) for (const id of deniedElsewhere(ids)) releaseLease(id);
   } catch { /* the next attempt reports a queue that cannot be used */ }
+}
+
+const failedReleases = new Set(); // ids whose failed release already has its row
+
+// Each release leaves its row at once, with the id of the released call: a hook killed before its exit writes no count. A release
+// that throws is tried again at every poll, so only its first failure is written.
+function releaseLease(id) {
+  let removed;
+  try {
+    removed = release(id, { neverRan: true });
+  } catch (e) {
+    if (!failedReleases.has(id)) runLine({ queue: 'release-failed', toolUseId: id, reason: e.message.slice(0, 200) });
+    failedReleases.add(id);
+    throw e;
+  }
+  released += removed;
+  for (let i = 0; i < removed; i++) runLine({ queue: 'released', toolUseId: id });
 }
 
 // Waits for the turn of this call, and answers with a deny when it does not come.
