@@ -39,9 +39,12 @@ function setup(t) {
     if (todo !== undefined) put(dir, 'TODO.md', 'notes\n', todo);
     return dir;
   };
-  const stat = (file) => ({ ...fs.statSync(file), mtimeMs: times.get(file) ?? fs.statSync(file).mtimeMs });
+  const stat = (file) => {
+    const real = fs.statSync(file);
+    return { mtimeMs: times.get(file) ?? real.mtimeMs, isFile: () => real.isFile() };
+  };
   const read = (options = {}) => home({ itemsRoot: root, now: NOW, os: fakeOs, stat, ...options });
-  return { root, item, put, read };
+  return { root, item, put, read, stat, times };
 }
 
 const folders = (result) => result.items.map((i) => i.folder);
@@ -197,4 +200,161 @@ test('the command refuses a missing root, a bad limit and a root that is a file'
   for (const limit of ['0', '51', '1.5', 'x', '']) assert.deepEqual(run('--root', fx.root, `--limit=${limit}`), [1, '', 'home: bad limit\n'], limit);
   assert.deepEqual(run('--root', fx.root, '--limit'), [1, '', 'home: bad limit\n']);
   assert.deepEqual(run('--root', file), [1, '', 'home: root not found\n']);
+});
+
+const denied = () => { throw Object.assign(new Error('denied'), { code: 'EACCES' }); };
+
+// The command started as `script`, with `env` over the environment of this process.
+const start = (script, args, env = {}) => spawnSync(process.execPath, [script, ...args], { encoding: 'utf8', env: { ...process.env, ...env } });
+
+test('the command answers when it is started through a link to its folder', (t) => {
+  const fx = setup(t);
+  fx.item('001 - One', { status: 1 });
+  const holder = fs.mkdtempSync(path.join(os.tmpdir(), 'home-link-'));
+  const link = path.join(holder, 'viewer');
+  // The link goes first: a recursive delete must never reach what it points at.
+  t.after(() => { fs.rmSync(link, { force: true, recursive: false }); fs.rmdirSync(holder); });
+  try {
+    fs.symlinkSync(path.dirname(COMMAND), link, 'junction');
+  } catch (e) {
+    t.skip(`no link to a folder can be made here (${e.code})`);
+    return;
+  }
+  const ok = start(path.join(link, 'home.mjs'), ['--root', fx.root]);
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.equal(JSON.parse(ok.stdout).items.length, 1);
+  const missing = start(path.join(link, 'home.mjs'), ['--root', path.join(fx.root, 'absent')]);
+  assert.deepEqual([missing.status, missing.stdout, missing.stderr], [1, '', 'home: root not found\n']);
+});
+
+test('an unusable pane-record folder does not empty a good board', (t) => {
+  const fx = setup(t);
+  fx.item('001 - One', { status: 1, states: ['done', 'blocked'] });
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'home-profile-'));
+  t.after(() => fs.rmSync(profile, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(profile, '.claude', 'kaizen'), { recursive: true });
+  fs.writeFileSync(path.join(profile, '.claude', 'kaizen', 'hub'), 'a file where the folder of the records belongs');
+  const run = start(COMMAND, ['--root', fx.root], { HOME: profile, USERPROFILE: profile });
+  const result = JSON.parse(run.stdout);
+  assert.deepEqual([result.items[0].counts.total, result.totals.blocked, result.warnings], [2, { folder: '001 - One', count: 1 }, []]);
+});
+
+test('rows the collector leaves out are reported and do not change the state', (t) => {
+  const fx = setup(t);
+  const stray = fx.item('003 - Stray rows', { status: 1 });
+  fx.put(stray, 'STATUS.md', `${boardText(['done'])}\n| T8 Later | pending | cmd | ok | | 2030-01-01 |\n| T9 Later | blocked | cmd | ok | | 2030-01-01 |\n`, 1);
+  const cut = fx.item('002 - Cut row', { status: 2 });
+  fx.put(cut, 'STATUS.md', `${boardText(['done'])}| T2 Cut | pending |\n`, 2);
+  const result = fx.read();
+  assert.deepEqual(result.items.map((i) => i.state), ['complete', 'complete']);
+  assert.deepEqual(result.warnings, [
+    { folder: '003 - Stray rows', reason: 'skipped_rows', count: 2 },
+    { folder: '003 - Stray rows', reason: 'board_warnings', count: 1 },
+    { folder: '002 - Cut row', reason: 'board_warnings', count: 1 },
+  ]);
+});
+
+test('an item whose change times cannot be read comes last, with no time and a warning', (t) => {
+  const fx = setup(t);
+  fx.item('001 - Timed', { status: 500 });
+  fx.item('002 - Locked', { status: 1, states: ['blocked'] });
+  fx.item('003 - Locked too', { status: 1, todo: 1, resolved: true });
+  const stat = (file) => (file.includes('Locked') && fs.existsSync(file) ? denied() : fx.stat(file));
+  const result = fx.read({ stat });
+  assert.deepEqual(result.items.map((i) => [i.folder, i.lastWorked]), [
+    ['001 - Timed', new Date(NOW - 500 * HOUR).toISOString()], ['003 - Locked too', null], ['002 - Locked', null],
+  ]);
+  assert.deepEqual(result.totals, { activeItems: 2, tasksOpen: 2, tasksTotal: 2, blocked: { folder: '002 - Locked', count: 1 } });
+  assert.deepEqual(result.warnings, [{ folder: '003 - Locked too', reason: 'no_time' }, { folder: '002 - Locked', reason: 'no_time' }]);
+});
+
+test('a folder named like a board file is not one', (t) => {
+  const fx = setup(t);
+  const asFolder = (dir, hoursAgo) => {
+    fs.mkdirSync(path.join(dir, 'TODO.md'));
+    fx.times.set(path.join(dir, 'TODO.md'), NOW - hoursAgo * HOUR);
+  };
+  asFolder(fx.item('001 - Only a folder'), 0);
+  asFolder(fx.item('002 - Old board', { status: 30 }), 0);
+  fx.item('003 - Newer board', { status: 10 });
+  const result = fx.read();
+  assert.deepEqual(folders(result), ['003 - Newer board', '002 - Old board']);
+  assert.equal(result.totals.activeItems, 2);
+});
+
+test('the blocked total names the folder with the most blocked rows, not the newest one with any', (t) => {
+  const fx = setup(t);
+  fx.item('001 - Newest', { status: 1, states: ['blocked'] });
+  fx.item('002 - Most', { status: 5, states: ['blocked', 'blocked', 'blocked'] });
+  fx.item('003 - Oldest', { status: 9, states: ['blocked', 'blocked'] });
+  assert.deepEqual(fx.read().totals.blocked, { folder: '002 - Most', count: 3 });
+});
+
+test('only a folder named with three digits, a spaced dash and a name is an item', (t) => {
+  const fx = setup(t);
+  fx.item('001 - One', { status: 9 });
+  for (const name of ['1000 - Four digits', '002-Tight', '003 -Half', '004 Name']) fx.item(name, { status: 0 });
+  assert.deepEqual(folders(fx.read({ limit: 50 })), ['001 - One']);
+});
+
+test('equal times and equal numbers are ordered by the rest of the folder name', (t) => {
+  const fx = setup(t);
+  fx.item('014 - Alpha', { status: 5 });
+  fx.item('014 - Beta', { status: 5 });
+  assert.deepEqual(folders(fx.read()), ['014 - Beta', '014 - Alpha']);
+});
+
+test('a board with only dropped rows is in progress', (t) => {
+  const fx = setup(t);
+  fx.item('001 - All dropped', { status: 1, states: ['dropped', 'dropped'] });
+  const [item] = fx.read().items;
+  assert.deepEqual([item.state, item.counts.dropped, item.counts.total], ['in_progress', 2, 0]);
+});
+
+test('warnings cover the unlisted folders of the totals and not the unlisted resolved ones', (t) => {
+  const fx = setup(t);
+  fx.item('001 - Listed', { status: 1 });
+  fx.item('002 - Not listed', { todo: 5 });
+  fx.item('003 - Resolved', { todo: 6, resolved: true });
+  assert.deepEqual(fx.read({ limit: 1 }).warnings, [{ folder: '002 - Not listed', reason: 'no_status' }]);
+});
+
+test('one readable change time is enough, with no warning', (t) => {
+  const fx = setup(t);
+  fx.item('001 - One', { status: 4, todo: 1 });
+  const result = fx.read({ stat: (file) => (file.endsWith('TODO.md') ? denied() : fx.stat(file)) });
+  assert.equal(result.items[0].lastWorked, new Date(NOW - 4 * HOUR).toISOString());
+  assert.deepEqual(result.warnings, []);
+});
+
+test('a root or a resolved folder that is there and cannot be listed is not readable', (t) => {
+  const fx = setup(t);
+  fx.item('001 - One', { status: 1 });
+  const list = fs.readdirSync;
+  for (const locked of [fx.root, path.join(fx.root, 'items-resolved')]) {
+    const mock = t.mock.method(fs, 'readdirSync', (dir, ...rest) => (dir === locked ? denied() : list(dir, ...rest)));
+    assert.throws(() => fx.read(), { message: 'root not readable' });
+    mock.mock.restore();
+  }
+});
+
+test('the command lists three items without --limit and takes 50', (t) => {
+  const fx = setup(t);
+  for (const n of [1, 2, 3, 4]) fx.item(`00${n} - Item`, { status: 1 });
+  const count = (...args) => JSON.parse(start(COMMAND, ['--root', fx.root, ...args]).stdout).items.length;
+  assert.equal(count(), 3);
+  assert.equal(count('--limit', '50'), 4);
+});
+
+test('reading leaves the items root as it was', (t) => {
+  const fx = setup(t);
+  fx.item('001 - One', { status: 1, todo: 2 });
+  fx.item('002 - Two', { status: 3, resolved: true });
+  const tree = () => fs.readdirSync(fx.root, { recursive: true }).sort().map((name) => {
+    const { size, mtimeMs } = fs.statSync(path.join(fx.root, name));
+    return [name, size, mtimeMs];
+  });
+  const before = tree();
+  fx.read();
+  assert.deepEqual(tree(), before);
 });
