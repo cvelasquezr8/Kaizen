@@ -993,3 +993,96 @@ test('rulings: closed fences and comments are carried, and an open one after the
   const ruling = ['### Rulings', '<!-- one line -->', '<!--', 'hidden', '-->', '~~~', 'quoted', '~~~', 'the end'];
   bothModes(['## Specs', '- S1 One.', '', ...ruling, '', '## Log', '```', 'left open'], ['- S1 One.', '', ...ruling]);
 });
+
+// The same holds for every section the packet carries, and an open block must not make a ruling vanish either.
+const ENDS = (what) => `${what} ends with a fence or comment still open`;
+const HIDDEN = (what) => `${what} is hidden by a fence or comment still open`;
+// A later pair of fences (or of comment marks) closes the open block and opens another one further down.
+const FENCE_PAIR = ['', '## Log', '```', 'PRIVATE-LOG-LINE', '```', 'tail'];
+const COMMENT_PAIR = ['', '## Log', 'PRIVATE-LOG-LINE -->', '<!-- reopened'];
+// The same pair around text with a heading of its own: test output, or one more section.
+const OUTPUT_PAIR = ['', '## Log', 'PRIVATE-LOG-LINE', '```', '# tests 113', '```', 'tail'];
+const SECTION_PAIR = ['', '## Log', 'PRIVATE-LOG-LINE', '```', '## Notes', '```', 'tail'];
+// A closed block with a shell comment, which reads like a level 1 heading.
+const SHELL = ['```bash', '# install first', '```'];
+const FAILURE = ['Production code: yes', '', '## Specs', '- S1 One.', '', '## Failure and logs', 'a row'];
+for (const [label, lines, problem, line, tail = AFTER_RULINGS] of [
+  ['a fence left open in the Specs section', ['## Specs', '- S1 One.', '```', 'left open'], ENDS('the section "## Specs"'), 3],
+  ['a comment left open in the specs before a ruling', ['## Specs', '- S1 One.', '<!-- left open', '', '### Rulings', 'R1'], ENDS('the section "## Specs"'), 3],
+  ['a fence left open in the specs before a level 2 ruling', ['## Specs', '- S1 One.', '~~~', '', '## Rulings', 'R1'], ENDS('the section "## Specs"'), 3],
+  ['a fence left open above the specs before a level 2 ruling', ['## Goal', '```', '## Specs', '- S1 One.', '', '## Rulings', 'R1'], HIDDEN('the ruling "## Rulings"'), 2],
+  ['a fence left open under a "# " heading the specs still quote', ['## Specs', '- S1 One.', '', '# Appendix', '```', 'left open'], ENDS('the section "## Specs"'), 5],
+  ['a fence left open in Failure and logs', [...FAILURE, '```', 'left open'], ENDS('the section "## Failure and logs"'), 8],
+  ['a comment left open in Failure and logs', [...FAILURE, '<!-- left open'], ENDS('the section "## Failure and logs"'), 8],
+  ['a fence left open before a level 2 ruling', ['## Specs', '- S1 One.', '', '## Tasks', '```', '', '## Rulings', 'R1'], HIDDEN('the ruling "## Rulings"'), 5],
+  ['a second open fence behind the first one', ['## Specs', '- S1 One.', '', '## Tasks', '```', '```js', '## Rulings', 'R1'], HIDDEN('the ruling "## Rulings"'), 5],
+  ['a ruling reopened by a later fence pair', ['## Specs', '- S1 One.', '', '### Rulings', '```', 'quoted'], ENDS('the ruling "### Rulings"'), 5, FENCE_PAIR],
+  ['a ruling reopened by a later comment pair', ['## Specs', '- S1 One.', '', '### Rulings', '<!--', 'quoted'], ENDS('the ruling "### Rulings"'), 5, COMMENT_PAIR],
+  ['a Specs section reopened by a later fence pair', ['## Specs', '- S1 One.', '```', 'quoted'], ENDS('the section "## Specs"'), 3, FENCE_PAIR],
+  ['a Failure and logs section reopened by a later fence pair', [...FAILURE, '```', 'quoted'], ENDS('the section "## Failure and logs"'), 8, FENCE_PAIR],
+  ['a comment that holds a fence run', ['## Specs', '- S1 One.', '<!--', '```', 'left open'], ENDS('the section "## Specs"'), 3],
+  ['a fence that holds a comment opener', [...FAILURE, '```', '<!--', 'left open'], ENDS('the section "## Failure and logs"'), 8],
+  ['a ruling left open after a closed fence with a shell comment', ['## Specs', '- S1 One.', '', '### Rulings', ...SHELL, '```js', 'left open'], ENDS('the ruling "### Rulings"'), 8],
+  ['a level 2 ruling left open after a closed fence with a shell comment', ['## Specs', '- S1 One.', '', '## Rulings', ...SHELL, '<!-- left open'], ENDS('the ruling "## Rulings"'), 8],
+  ['a ruling behind a fence that a later pair closes', ['## Specs', '- S1 One.', '', '## Tasks', '```', '', '## Rulings', 'R1'], HIDDEN('the ruling "## Rulings"'), 5, FENCE_PAIR],
+  ['a ruling behind a comment that a later pair closes', ['## Specs', '- S1 One.', '', '## Tasks', '<!--', '', '## Rulings', 'R1'], HIDDEN('the ruling "## Rulings"'), 5, COMMENT_PAIR],
+  ['a ruling reopened by a pair around test output', ['## Specs', '- S1 One.', '', '### Rulings', '```', 'quoted'], ENDS('the ruling "### Rulings"'), 5, OUTPUT_PAIR],
+  ['a level 2 ruling reopened by a pair around test output', ['## Specs', '- S1 One.', '', '## Rulings', '```', 'quoted'], ENDS('the ruling "## Rulings"'), 5, OUTPUT_PAIR],
+  ['a Specs section reopened by a pair around test output', ['## Specs', '- S1 One.', '```', 'quoted', '', '## Rulings', 'R1'], ENDS('the section "## Specs"'), 3, OUTPUT_PAIR],
+  ['a ruling reopened by a pair around one more section', ['## Specs', '- S1 One.', '', '### Rulings', '```', 'quoted'], ENDS('the ruling "### Rulings"'), 5, SECTION_PAIR],
+  ['a level 2 ruling hidden by a fence above the specs that a later pair closes', ['## Goal', '```', '## Specs', '- S1 One.', '', '## Rulings', 'R1'], HIDDEN('the ruling "## Rulings"'), 2, FENCE_PAIR],
+  ['a ruling inside Specs hidden by a fence above them that a later pair closes', ['## Goal', '```', '## Specs', '- S1 One.', '', '### Rulings', 'R1'], HIDDEN('the ruling "### Rulings"'), 2, FENCE_PAIR],
+]) {
+  test(`open blocks: ${label} is refused and nothing is written`, () => {
+    for (const extra of [[], ['--sections', 'S1']]) {
+      const spec = makeSpec([...lines, ...tail].join('\n'));
+      const flag = path.join(tmp('ran'), 'ran.flag');
+      const r = packet(makeRepo(), [...extra, '--run', `touch "${slash(flag)}"`], spec);
+      assertRefused({ r, flag }, `${spec}: ${problem}, opened on line ${line}`, 'PRIVATE-LOG-LINE');
+    }
+  });
+}
+
+test('open blocks: a fenced "## " line of the specs does not hide a fence left open after it', () => {
+  const lines = ['## Specs', '- S1 One.', '```', '## Quoted', '```', '', '```', 'left open'];
+  const r = packet(makeRepo(), [], makeSpec(lines.join('\n')));
+  assert.equal(r.status, 2, r.stderr);
+  assert.match(r.stderr, /the section "## Specs" ends with a fence or comment still open/);
+  assert.equal(r.text, null);
+});
+
+test('open blocks: a Failure and logs section the packet does not carry refuses nothing', () => {
+  const open = ['## Specs', '- S1 One.', '', '## Failure and logs', '```', 'left open', '', '## Log', 'PRIVATE-LOG-LINE'];
+  for (const [header, extra] of [['Production code: no', []], ['Production code: yes', ['--production', 'no']], ['Production code: yes', ['--failure-logs', 'from the option']]]) {
+    const r = packet(makeRepo(), extra, makeSpec([header, '', ...open].join('\n')));
+    assert.equal(r.status, 0, r.stderr);
+    assert.ok(!r.text.includes('PRIVATE-LOG-LINE'), r.text);
+  }
+});
+
+test('open blocks: one that opens after every carried section and hides no ruling refuses nothing', () => {
+  const lines = ['## Specs', '- S1 One.', '', '## Failure and logs', 'a row', '', '## Tasks', '```', '### Rulings', 'outside Specs', '## Rulingset'];
+  const r = packet(makeRepo(), ['--production', 'yes'], makeSpec(lines.join('\n')));
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(!r.text.includes('outside Specs'), r.text);
+});
+
+test('open blocks: one above the specs that a later pair closes refuses nothing when it hides no ruling', () => {
+  for (const extra of [[], ['--sections', 'S1']]) {
+    const r = packet(makeRepo(), extra, makeSpec(['## Goal', '```', '## Specs', '- S1 One.', ...FENCE_PAIR].join('\n')));
+    assert.equal(r.status, 0, r.stderr);
+    assert.ok(r.text.includes('- S1 One.') && !r.text.includes('PRIVATE-LOG-LINE'), r.text);
+  }
+});
+
+test('open blocks: a real "# " heading ends a ruling, so a fence left open under it refuses nothing', () => {
+  const r = packet(makeRepo(), [], makeSpec(['## Specs', '- S1 One.', '', '## Rulings', 'R1', '', '# Appendix', '```', 'left open'].join('\n')));
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(r.text.includes('R1') && !r.text.includes('left open'), r.text);
+});
+
+test('open blocks: a "### " ruling quoted inside Specs is not a hidden one when a later block is left open', () => {
+  const r = packet(makeRepo(), [], makeSpec(['## Specs', '- S1 One.', '```', '### Old rulings', '```', '', '## Log', '```', 'left open'].join('\n')));
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(!r.text.includes('left open'), r.text);
+});

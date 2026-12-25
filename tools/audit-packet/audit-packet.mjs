@@ -6,8 +6,9 @@
 //          [--policy <file>]... [--production yes|no] [--failure-logs <text>] --out <file> [--context <n>=3]
 //          [--max-bytes <n>=150000]
 // Exit: 0 packet written (over --max-bytes it is still written, with a warning on stderr), 1 git or I/O error,
-// 2 usage error (including a spec file without a `## Specs` heading, a ruling that leaves a code fence or comment open,
-// an unknown --sections id, a --production value other than yes or no, and --failure-logs on a plan that is no).
+// 2 usage error (including a spec file without a `## Specs` heading, a carried section or ruling that leaves a code
+// fence or comment open, an open block that hides a rulings heading, an unknown --sections id, a --production value
+// other than yes or no, and --failure-logs on a plan that is no).
 // The last section, ## Production and logs, holds the spec file's `Production code:` header line and its
 // `## Failure and logs` section; --production and --failure-logs replace them (a Change keeps its plan in chat).
 // A path that sensitiveKind flags (.env files, keys, credentials, ...) is never read: the packet only names it.
@@ -118,6 +119,38 @@ function rulingRanges(lines, specs) {
   return ranges;
 }
 
+// The line (counted from 1) that opened the block a section ends inside: the one open where the section's next heading
+// is written. A later pair of fences can close that block and open another one, which is not the one to name.
+function openerLine(lines, from, heading) {
+  const next = lines.findIndex((l, i) => i > from && heading.test(l));
+  return plainLines(next < 0 ? lines : lines.slice(0, next)).unclosedAt + 1;
+}
+
+const stillOpen = (file, problem, line) => new UsageError(`${file}: ${problem} a fence or comment still open, opened on line ${line}`);
+
+// A block left open hides every later heading: a section the packet carries would take the rest of the file with it,
+// and a rulings heading behind the block would be dropped without a word. Both are refused.
+function refuseOpenBlocks(file, lines, specs, rulings) {
+  const plain = plainLines(lines);
+  if (plain.unclosedAt < 0) return;
+  // A later pair of fences can close the open block and open another one, which moves where the headings seem to be.
+  // So each carried section is judged at its next written heading, quoted or not. A `# ` line does not count as one:
+  // inside a fence it is a shell comment.
+  for (const [from, to] of rulings) {
+    const level = /^#+/.exec(lines[from])[0].length;
+    const line = openerLine(lines.slice(0, to), from, new RegExp(`^#{2,${level}}(\\s|$)`));
+    if (line > from + 1) throw stillOpen(file, `the ruling "${lines[from].trim()}" ends with`, line);
+  }
+  // A block that opens above Specs is not part of what is quoted, and only matters if it hides a ruling.
+  const line = openerLine(lines, specs, /^## /);
+  if (line > specs + 1) throw stillOpen(file, 'the section "## Specs" ends with', line);
+  // The rulings as written, every block ignored. A hidden `## ` one would be dropped. A deeper one is lost only when
+  // `## Specs` is hidden too; otherwise it is quoted inside that section.
+  const written = rulingRanges(lines.map((l) => (l.startsWith('#') ? l : '')), specs);
+  const hidden = written.find(([from]) => !plain[from] && (/^##(?!#)/.test(lines[from]) || !plain[specs]));
+  if (hidden) throw stillOpen(file, `the ruling "${lines[hidden[0]].trim()}" is hidden by`, plainLines(lines.slice(0, hidden[0])).unclosedAt + 1);
+}
+
 // The `## Specs` section verbatim, or only the bullets `- S<n> ...` of the named ids (in the order named), each with
 // its continuation lines up to the next `- S<digit>` bullet, the next heading or the end of the section. The file's
 // rulings follow in both cases: an audit that misses them judges the work against specs they have since changed.
@@ -130,10 +163,7 @@ export function readSpecs(file, sections) {
   const bodyEnd = next < 0 ? lines.length : next;
   const body = lines.slice(start + 1, bodyEnd);
   const rulings = rulingRanges(lines, start);
-  // A block left open hides every later heading, so the ruling that holds it would carry the rest of the file.
-  const { unclosedAt } = plainLines(lines);
-  const unclosed = rulings.find(([from, to]) => unclosedAt > from && unclosedAt < to);
-  if (unclosed) throw new UsageError(`${file}: the ruling "${lines[unclosed[0]].trim()}" ends with a fence or comment still open, opened on line ${unclosedAt + 1}`);
+  refuseOpenBlocks(file, lines, start, rulings);
   // A level 2 heading would end the packet's own Specs section, so it is written one level down.
   const quote = ([from, to]) => lines.slice(from, to).join('\n').trimEnd().replace(/^##(?!#)/, '###');
   if (!sections) {
@@ -156,7 +186,7 @@ export function readSpecs(file, sections) {
 // The plan's production declaration: the `Production code: yes|no` line (key and value in any case, at most 3 leading
 // spaces, nothing after the value; only in the header, before the first `##` heading, outside code fences and HTML
 // comments; no line, or two lines that disagree, give 'unknown') and the body of its `## Failure and logs` section
-// (null when missing or empty).
+// (null when missing or empty). `openLine` is set when that section ends inside a block the file never closes.
 export function readProduction(file) {
   const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/);
   const plain = plainLines(lines);
@@ -166,17 +196,21 @@ export function readProduction(file) {
     .map((l, i) => plain[i] && /^ {0,3}Production code:[ \t]*(yes|no)[ \t]*$/i.exec(l)?.[1].toLowerCase()).filter(Boolean));
   const start = lines.findIndex((l, i) => plain[i] && /^## Failure and logs\s*$/.test(l));
   let failureLogs = null;
+  let openLine = null;
   if (start >= 0) {
     const next = lines.findIndex((l, i) => i > start && heading(i));
+    if (next < 0 && plain.unclosedAt >= 0) openLine = openerLine(lines, start, /^##(\s|$)/);
     failureLogs = lines.slice(start + 1, next < 0 ? lines.length : next).join('\n').trim() || null;
   }
-  return { production: declared.size === 1 ? [...declared][0] : 'unknown', failureLogs };
+  return { production: declared.size === 1 ? [...declared][0] : 'unknown', failureLogs, openLine };
 }
 
 // The last packet section. The options replace what the file says; a no plan carries no table.
 function productionSection(o, plan) {
   const production = o.production ?? plan.production;
   if (production === 'no' && o.failureLogs !== undefined) throw new UsageError('--failure-logs cannot go with a plan that is not production code (Production code: no)');
+  // Only a section the packet would carry is refused: a no plan carries none, and --failure-logs replaces it.
+  if (production !== 'no' && o.failureLogs === undefined && plan.openLine) throw stillOpen(o.spec, 'the section "## Failure and logs" ends with', plan.openLine);
   const logs = production === 'no' ? null : ((o.failureLogs ?? plan.failureLogs ?? '').trim() || null);
   const table = logs ? [`Failure and logs:\n${fence(logs)}`] : production === 'yes' ? ['Failure and logs: missing'] : [];
   return ['## Production and logs', `Production code: ${production}`, ...table];
