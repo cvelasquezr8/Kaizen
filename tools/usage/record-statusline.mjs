@@ -7,7 +7,7 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { findBash } from '../audit-packet/audit-packet.mjs';
-import { configDir, usageFile, writeUsage } from './usage-file.mjs';
+import { configDir, sessionMarker, storeMarker, usageFile, writeUsage } from './usage-file.mjs';
 
 // One value of a log line: on one line, quoted when it holds a space, a quote or a backslash.
 function field(value) {
@@ -23,6 +23,9 @@ function isoTime(value) {
 
 const windowOf = (w) => (Number.isFinite(w?.used_percentage) ? { usedPercent: w.used_percentage, resetsAt: isoTime(w.resets_at) } : null);
 
+// The code of a system error tells the causes apart; its message is never printed, since it can hold the path.
+const causeOf = (e) => (/^[A-Z0-9_]+$/.test(e?.code) ? e.code : 'other');
+
 function record(input) {
   let data;
   try {
@@ -34,14 +37,21 @@ function record(input) {
   const limits = data?.rate_limits;
   if (!limits) return; // no model response in this session yet: the file keeps what it has
   const dir = configDir();
+  // The status line also runs with no new model response, and then repeats figures that may be older than the stored ones.
+  // The time the session has waited on the API moves with a response, so an unchanged one brings no new reading.
+  const marker = data.cost?.total_api_duration_ms;
+  const marked = typeof data.session_id === 'string' && Number.isFinite(marker);
+  if (marked && sessionMarker(dir, data.session_id) === marker) return;
   try {
     writeUsage(dir, { five_hour: windowOf(limits.five_hour), seven_day: windowOf(limits.seven_day) });
-  } catch {
+  } catch (e) {
     // The path may name the user, so the line carries its hash only.
     const session = typeof data.session_id === 'string' ? data.session_id : 'unknown';
     const hash = createHash('sha256').update(usageFile(dir)).digest('hex').slice(0, 16);
-    process.stderr.write(`ts=${new Date().toISOString()} level=warn event=usage_write_failed session_id=${field(session)} path_hash=${hash}\n`);
+    process.stderr.write(`ts=${new Date().toISOString()} level=warn event=usage_write_failed session_id=${field(session)} path_hash=${hash} cause=${causeOf(e)}\n`);
+    return;
   }
+  if (marked) storeMarker(dir, data.session_id, marker);
 }
 
 // The command runs in the shell Claude Code starts a status line in: on Windows Git Bash, else PowerShell, so a .cmd or

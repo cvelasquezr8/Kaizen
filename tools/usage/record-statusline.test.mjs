@@ -191,8 +191,207 @@ test('a_folder_that_cannot_be_written_ends_with_exit_0', (t) => {
     assert.equal(r.stdout.toString(), 'still here');
     const hash = createHash('sha256').update(usageFile(dir)).digest('hex').slice(0, 16);
     const line = r.stderr.toString();
-    assert.match(line, /^ts=\d{4}-\d\d-\d\dT[\d:.]+Z level=warn event=usage_write_failed session_id=abc-123 path_hash=[0-9a-f]{16}\n$/);
-    assert.ok(line.endsWith(` path_hash=${hash}\n`), line);
+    assert.match(line, /^ts=\d{4}-\d\d-\d\dT[\d:.]+Z level=warn event=usage_write_failed session_id=abc-123 path_hash=[0-9a-f]{16} cause=[A-Z0-9_]+\n$/);
+    assert.ok(line.includes(` path_hash=${hash} cause=`), line);
   }
   assert.equal(fs.existsSync(missing), false);
+});
+
+test('the_file_is_replaced_by_a_rename_and_survives_a_failed_one', (t) => {
+  const dir = scratch(t);
+  writeUsage(dir, { five_hour: { usedPercent: 12, resetsAt: FIVE_RESET } });
+  const bytes = fs.readFileSync(fileOf(dir));
+  // A second name of the old file: a rename leaves it as it was, a write in place changes it.
+  const link = path.join(dir, 'old-link.json');
+  fs.linkSync(fileOf(dir), link);
+  assert.equal(run(dir, limits(FIVE, WEEK)).status, 0);
+  assert.deepEqual(fs.readFileSync(link), bytes);
+  const now = fs.readFileSync(fileOf(dir));
+  t.mock.method(fs, 'renameSync', () => { throw new Error('locked'); });
+  assert.throws(() => writeUsage(dir, { five_hour: { usedPercent: 50, resetsAt: FIVE_RESET } }), /locked/);
+  assert.deepEqual(fs.readFileSync(fileOf(dir)), now);
+  assert.deepEqual(fs.readdirSync(path.dirname(fileOf(dir))), ['usage-claude.json']);
+});
+
+test('a_failed_recording_with_no_wrapped_command_exits_0', (t) => {
+  const missing = path.join(scratch(t), 'no-profile');
+  const r = run(scratch(t), { rate_limits: { five_hour: FIVE } }, [], { CLAUDE_CONFIG_DIR: missing });
+  assert.equal(r.status, 0);
+  assert.match(r.stderr.toString(), / event=usage_write_failed session_id=unknown path_hash=/);
+  assert.equal(run(scratch(t), 'nope').status, 0);
+});
+
+test('the_words_after_the_dashes_are_one_command_line', (t) => {
+  const r = run(scratch(t), limits(FIVE), ['--', 'echo', 'a', '--', 'b']);
+  assert.equal(r.stdout.toString().trim(), 'a -- b');
+});
+
+test('a_window_with_no_readable_reset_time_is_kept_with_null', (t) => {
+  const dir = scratch(t);
+  for (const resets_at of [undefined, 'soon', 1e20]) {
+    assert.equal(run(dir, limits({ used_percentage: 5, resets_at })).status, 0);
+    const { readAt, ...rest } = read(dir).windows.five_hour;
+    assert.deepEqual(rest, { usedPercent: 5, resetsAt: null });
+  }
+  assert.equal(run(dir, limits(null, WEEK)).status, 0);
+  assert.equal(read(dir).windows.five_hour.usedPercent, 5);
+});
+
+const warningLine = (dir, cause) => {
+  const hash = createHash('sha256').update(usageFile(dir)).digest('hex').slice(0, 16);
+  return new RegExp(`^ts=\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d\\.\\d{3}Z level=warn event=usage_write_failed session_id=abc-123 path_hash=${hash} cause=${cause}\\n$`);
+};
+
+test('the_warning_line_names_the_cause', (t) => {
+  const missing = path.join(scratch(t), 'no-profile');
+  const notAFolder = path.join(scratch(t), 'profile');
+  fs.writeFileSync(notAFolder, 'a file where the config folder goes');
+  const taken = scratch(t);
+  fs.mkdirSync(fileOf(taken), { recursive: true });
+  for (const [dir, cause] of [[missing, 'ENOENT'], [notAFolder, 'ENOTDIR'], [taken, 'EISDIR']]) {
+    const r = run(scratch(t), limits(FIVE), [], { CLAUDE_CONFIG_DIR: dir });
+    assert.equal(r.status, 0);
+    assert.match(r.stderr.toString(), warningLine(dir, cause));
+  }
+});
+
+test('an_error_with_no_system_code_gives_the_cause_other', (t) => {
+  const dir = scratch(t);
+  // Loaded into the recorder: the rename fails with a message that names the path, and with the code asked for.
+  const preload = path.join(dir, 'fail-rename.cjs');
+  fs.writeFileSync(preload, `require('node:fs').renameSync = (from) => {
+    throw Object.assign(new Error('cannot rename ' + from), { code: process.env.KAIZEN_TEST_CODE });
+  };`);
+  const NODE_OPTIONS = `--require "${preload.replaceAll('\\', '/')}"`;
+  for (const [code, cause] of [['EPERM', 'EPERM'], [undefined, 'other'], [`${dir} is locked`, 'other']]) {
+    const r = run(dir, limits(FIVE), [], { NODE_OPTIONS, KAIZEN_TEST_CODE: code });
+    assert.equal(r.status, 0);
+    assert.match(r.stderr.toString(), warningLine(dir, cause));
+  }
+});
+
+const sessionsOf = (dir) => path.join(dir, 'kaizen', 'state', 'usage-sessions.json');
+const sessions = (dir) => JSON.parse(fs.readFileSync(sessionsOf(dir), 'utf8')).sessions;
+// An input of one session after the response that left its API time at `marker`.
+const response = (marker, used = 41.5, session = 'abc-123') => ({
+  ...limits({ used_percentage: used, resets_at: epoch(FIVE_RESET) }, WEEK),
+  session_id: session,
+  cost: { total_api_duration_ms: marker },
+});
+const used = (dir) => read(dir).windows.five_hour.usedPercent;
+
+test('the_same_response_leaves_the_file_untouched', (t) => {
+  const dir = scratch(t);
+  assert.equal(run(dir, response(1200)).status, 0);
+  const past = new Date('2020-05-05T05:05:05.000Z');
+  fs.utimesSync(fileOf(dir), past, past);
+  const bytes = fs.readFileSync(fileOf(dir));
+  const markers = () => (fs.existsSync(sessionsOf(dir)) ? fs.readFileSync(sessionsOf(dir), 'utf8') : null);
+  const stored = markers();
+  for (const figure of [41.5, 3, 99]) {
+    const r = run(dir, response(1200, figure), ['--', 'echo', 'shown']);
+    assert.equal(r.status, 0);
+    assert.equal(r.stdout.toString().trim(), 'shown');
+    assert.equal(r.stderr.toString(), '');
+    assert.deepEqual(fs.readFileSync(fileOf(dir)), bytes);
+    assert.equal(fs.statSync(fileOf(dir)).mtimeMs, past.getTime());
+    assert.equal(markers(), stored);
+  }
+});
+
+test('a_new_response_of_the_session_is_recorded', (t) => {
+  const dir = scratch(t);
+  for (const [marker, figure] of [[1200, 41.5], [1300, 50], [900, 2]]) {
+    const before = Date.now();
+    assert.equal(run(dir, response(marker, figure)).status, 0);
+    assert.equal(used(dir), figure);
+    const { at } = sessions(dir)['abc-123'];
+    assertReadNow(at, before, Date.now());
+    assert.deepEqual(JSON.parse(fs.readFileSync(sessionsOf(dir), 'utf8')), { schema: 1, sessions: { 'abc-123': { marker, at } } });
+  }
+  assert.deepEqual(fs.readdirSync(path.dirname(fileOf(dir))).sort(), ['usage-claude.json', 'usage-sessions.json']);
+  // A run with no figures records nothing, so it remembers no response either.
+  const stored = fs.readFileSync(sessionsOf(dir), 'utf8');
+  assert.equal(run(dir, { session_id: 'abc-123', cost: { total_api_duration_ms: 1400 } }).status, 0);
+  assert.equal(fs.readFileSync(sessionsOf(dir), 'utf8'), stored);
+});
+
+test('another_session_is_recorded_and_each_keeps_its_own_marker', (t) => {
+  const dir = scratch(t);
+  assert.equal(run(dir, response(1200, 10)).status, 0);
+  assert.equal(run(dir, response(1200, 50, 'other')).status, 0);
+  assert.equal(used(dir), 50);
+  assert.equal(run(dir, response(1200, 10)).status, 0);
+  assert.equal(used(dir), 50);
+  assert.equal(run(dir, response(7, 60, 'third')).status, 0);
+  assert.equal(used(dir), 60);
+});
+
+test('a_run_with_no_marker_or_no_session_is_recorded', (t) => {
+  const noCost = (figure) => ({ ...response(0, figure), cost: undefined });
+  const noNumber = (figure) => response('1200', figure);
+  const noSession = (figure) => ({ ...response(1200, figure), session_id: undefined });
+  for (const input of [noCost, noNumber, noSession]) {
+    const dir = scratch(t);
+    for (const figure of [10, 20]) {
+      assert.equal(run(dir, input(figure)).status, 0);
+      assert.equal(used(dir), figure);
+    }
+    assert.equal(fs.existsSync(sessionsOf(dir)), false);
+  }
+});
+
+test('the_markers_file_keeps_32_sessions_and_drops_the_oldest', (t) => {
+  const dir = scratch(t);
+  fs.mkdirSync(path.dirname(sessionsOf(dir)), { recursive: true });
+  // The order in the file is not the order in time: s12 is the oldest.
+  const minute = (i) => String((i + 20) % 32).padStart(2, '0');
+  const seeded = Object.fromEntries(Array.from({ length: 32 }, (_, i) => [`s${i}`, { marker: i, at: `2020-01-01T00:${minute(i)}:00.000Z` }]));
+  fs.writeFileSync(sessionsOf(dir), JSON.stringify({ schema: 1, sessions: seeded }));
+  assert.equal(run(dir, response(1, 10, 'new')).status, 0);
+  const expected = [...Object.keys(seeded).filter((id) => id !== 's12'), 'new'].sort();
+  assert.deepEqual(Object.keys(sessions(dir)).sort(), expected);
+  assert.deepEqual(sessions(dir).s5, seeded.s5);
+  // A session already in the file takes no other one's place.
+  assert.equal(run(dir, response(99, 20, 's5')).status, 0);
+  assert.deepEqual(Object.keys(sessions(dir)).sort(), expected);
+  assert.equal(sessions(dir).s5.marker, 99);
+});
+
+test('a_markers_file_that_is_not_json_counts_as_empty', (t) => {
+  for (const text of ['{nope', 'null', '{"schema":1,"sessions":null}', '{"schema":1,"sessions":{"abc-123":null}}']) {
+    const dir = scratch(t);
+    fs.mkdirSync(path.dirname(sessionsOf(dir)), { recursive: true });
+    fs.writeFileSync(sessionsOf(dir), text);
+    const r = run(dir, response(1200, 10));
+    assert.equal(r.status, 0);
+    assert.equal(r.stderr.toString(), '');
+    assert.equal(used(dir), 10);
+    assert.equal(sessions(dir)['abc-123'].marker, 1200);
+  }
+});
+
+test('a_markers_file_that_cannot_be_used_does_not_stop_the_recording', (t) => {
+  const dir = scratch(t);
+  fs.mkdirSync(sessionsOf(dir), { recursive: true });
+  for (const figure of [10, 20]) {
+    const r = run(dir, response(1200, figure), ['--', 'echo', 'shown']);
+    assert.equal(r.status, 0);
+    assert.equal(r.stdout.toString().trim(), 'shown');
+    assert.equal(r.stderr.toString(), '');
+    assert.equal(used(dir), figure);
+  }
+  assert.deepEqual(fs.readdirSync(path.dirname(fileOf(dir))).sort(), ['usage-claude.json', 'usage-sessions.json']);
+});
+
+test('a_failed_write_stores_no_marker', (t) => {
+  const dir = scratch(t);
+  fs.mkdirSync(fileOf(dir), { recursive: true });
+  const failed = run(dir, response(1200, 10));
+  assert.equal(failed.status, 0);
+  assert.match(failed.stderr.toString(), / event=usage_write_failed /);
+  assert.equal(fs.existsSync(sessionsOf(dir)), false);
+  fs.rmdirSync(fileOf(dir));
+  assert.equal(run(dir, response(1200, 10)).status, 0);
+  assert.equal(used(dir), 10);
 });
