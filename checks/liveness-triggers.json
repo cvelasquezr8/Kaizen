@@ -64,6 +64,7 @@
   "skill:writing-plans": { "trigger": "none", "evidence": "scan:skill", "maxAgeDays": 7 },
   "tool:approve-work": { "trigger": "none", "evidence": "scan:run", "maxAgeDays": 7 },
   "tool:audit-packet": { "trigger": "none", "evidence": "scan:run", "maxAgeDays": 7 },
+  "tool:codex-account": { "trigger": "none", "evidence": "scan:run", "maxAgeDays": 7 },
   "tool:codex-audit": { "trigger": "none", "evidence": "scan:run", "maxAgeDays": 7 },
   "tool:compliance": { "trigger": "none", "evidence": "scan:run", "maxAgeDays": 7 },
   "tool:engram-backup": { "trigger": "none", "evidence": "scan:run", "maxAgeDays": 7 },
