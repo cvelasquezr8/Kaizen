@@ -69,8 +69,12 @@ function killTree(child) {
     try { process.kill(-child.pid, 'SIGKILL'); } catch { /* already gone */ }
     return;
   }
-  // By its full path, and detached so that it finishes its work when the probe ends right after it.
-  const taskkill = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'taskkill.exe');
+  // The helper is started by its full path, never by a bare name that the search path could give to another program.
+  // Without the system folder there is no full path, so only the started process is killed.
+  const system = process.env.SystemRoot || process.env.windir;
+  if (!system) { child.kill(); return; }
+  // Detached so that it finishes its work when the probe ends right after it.
+  const taskkill = path.join(system, 'System32', 'taskkill.exe');
   spawn(taskkill, ['/pid', String(child.pid), '/t', '/f'], { stdio: 'ignore', detached: true, windowsHide: true })
     .on('error', () => child.kill())
     .unref();

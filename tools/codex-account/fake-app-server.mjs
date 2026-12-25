@@ -13,7 +13,7 @@ const [behaviour, folder] = process.argv.slice(2);
 // Every process here ends by itself after this long, so that a broken run leaves nothing behind.
 const LIFE_MS = 20000;
 // A server text that no line of the probe may repeat.
-const SERVER_TEXT = 'refused for someone@example.invalid';
+const SERVER_TEXT = `refused for ${['someone', 'example.invalid'].join('@')}`;
 
 const keep = (name, text) => { if (folder) fs.appendFileSync(path.join(folder, name), text); };
 const send = (message) => process.stdout.write(`${JSON.stringify(message)}\n`);
