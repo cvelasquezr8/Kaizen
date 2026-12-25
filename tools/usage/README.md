@@ -11,7 +11,7 @@ A status line command for Claude Code. Claude Code gives the status line the lim
 - Claude Code also runs a status line with no new response, for example on a permission mode change, and such a run can carry old figures. So the recorder remembers per session the `cost.total_api_duration_ms` of the last response it recorded, and a run of that session with the same value leaves the usage file as it is. This assumes the field moves only with a response: it is documented as the time spent waiting for API responses, but the documentation does not promise that.
 - With a command after `--`, runs it with the same input and passes its output and exit code on. It runs in the shell Claude Code starts a status line in: on Windows Git Bash (PowerShell when there is no bash), elsewhere `/bin/sh`. The words after `--` are joined with spaces, so give a command with quotes or spaces of its own as one argument. With no command it prints nothing.
 - It never ends with an error of its own, and the command runs whatever happened to the recording.
-- It does not set itself up: it records only where a profile names it as its status line command.
+- It records only where a profile names it as its status line command. `install.mjs` sets that up: see [Installing the recorder](#installing-the-recorder).
 
 ## The usage file
 `<config folder>/kaizen/state/usage-claude.json`, where the config folder is `CLAUDE_CONFIG_DIR`, else `.claude` under the home folder.
@@ -72,9 +72,61 @@ With exit 1 the command could not do its work, and the earlier usage file stays:
 
 `<code>` is the code of the system error, else `other`; neither the message of the error nor a path is printed.
 
+## Installing the recorder
+```
+node tools/usage/install.mjs --apply <config folder>...
+node tools/usage/install.mjs --remove <config folder>...
+node tools/usage/install.mjs --check <config folder>...
+```
+Sets the recorder as the status line of one or more profiles, and undoes it. A config folder is one that holds `settings.json`; only the `statusLine` key of that file changes. To undo it: `node tools/usage/install.mjs --remove <config folder>`.
+
+- `--apply` saves the `statusLine` value each profile has, then sets `statusLine.command` to `node "<root>/tools/usage/record-statusline.mjs"`, followed by `-- ' <earlier command>'` when there was one. The other keys of `statusLine` are kept, and a `statusLine` with no `type` gets `"type": "command"`; the saved value does not get it. A `statusLine` of another type is refused. A folder whose command is already the recorder of this root, alone or followed by ` -- `, is left as it is.
+- The space in front of the earlier command is for Git Bash, which rewrites an argument that starts with a path before a Windows program receives it. The shell that runs the command skips the space.
+- `<root>` is the Kaizen folder the command runs from. `--apply` refuses it, before it reads any folder, when:
+  - its path holds a double quote, `$`, a backtick, a line break, or a backslash that does not separate folders: the path is written inside double quotes, where a shell would not keep them;
+  - it is a linked git worktree: that is removed once its work is done, and every session would then name a missing file;
+  - its `tools/usage/record-statusline.mjs` is not a file.
+- The saved value goes to `<config folder>/kaizen/state/statusline-before.json` as `{ "schema": 1, "had": true, "statusLine": { ... } }`, with `had` false and `statusLine` null when the profile had none. Nothing else of `settings.json` is copied there. A file of any other content counts as no saved value.
+- Two profiles that share their state folder through a link cannot both be installed, since one saved file would hold the value of one of them only. Folders of one command line that lead to one saved file are refused. Separate runs are not compared, so do not apply a second profile that way.
+- `--remove` puts the saved value back, or removes the key when there was none, and deletes the saved file. It undoes a recorder of any root. When the status line was changed since and is no longer a recorder command, it is refused, and both files stay as they are.
+- `--check` passes a folder whose status line has `"type": "command"` and runs the recorder of this root, when the recorder is a file. It writes nothing.
+- `--apply` and `--remove` read every folder before they write any, so one refused folder leaves all of them as they were. A read or write that fails later stops there: the folders already done keep their change and have their line.
+
+The settings file is rewritten with the indent, the line ends, the closing line end, the byte order mark and the key order it had; a new `statusLine` key goes last. So `--apply` followed by `--remove` gives a file in the usual form back byte for byte. That is the form `JSON.stringify` writes: one value per line with one indent, or all on one line with no spaces. A file in any other form is still handled, and its line ends with ` reformatted`: it was written in the usual form, so byte-for-byte restoring does not hold for it. A linked settings file is written where the link leads, and stays a link.
+
+Known limits of the command:
+- `--check` judges the text of the status line: it does not run it.
+- The command is written for a POSIX shell, on Windows that of Git Bash. Without Git Bash the status line runs in PowerShell, where an earlier command that holds a single quote does not reach the recorder intact.
+- A number too big for JavaScript to keep exactly loses digits when the settings file is rewritten; the line of that folder then ends with ` reformatted`.
+
+Success is on standard output, exit 0, one line per folder:
+- `applied <folder> saved=<hash>`: the first 16 hex characters of the SHA-256 of the JSON text of the saved value, `none` when there was none.
+- `unchanged <folder>`
+- `removed <folder>`
+- `--check` prints one line when every folder passes: `USAGE RECORDER OK profiles=<n>`.
+
+A refusal or a failure is on standard error, exit 1:
+- `install: the path of the checkout holds a character a status line cannot carry`
+- `install: run --apply from the main checkout`
+- `install: the recorder file is missing`
+- `install: <folder>: no settings file`
+- `install: <folder>: settings.json is not valid JSON`: also when it holds no object.
+- `install: <folder>: wrapped by another root, run --remove first`: also for any other command that names the recorder and is not the recorder command of this root.
+- `install: <folder>: the status line is not of type command`
+- `install: <folder>: shares its saved file with another folder`
+- `install: <folder>: no saved value`
+- `install: <folder>: the status line is not the recorder`
+- `install: <folder>: not applied`: from `--check`, one line per folder that does not pass.
+- `install: <folder>: read failed cause=<code>` or `write failed cause=<code>`. A failed write leaves the file it would have replaced as it was. The cause `readback` is a temporary file that did not read back as written.
+- `install: <folder>: restored, the saved file could not be deleted cause=<code>`: from `--remove`. The status line is already back; only `statusline-before.json` is left in that folder, and it can be deleted by hand.
+- `install: failed cause=<code>`: any other error.
+
+`<folder>` is the folder as it was typed. No other path, no value of a file and no message of a system error is printed. Any other command line prints `install: usage: --apply|--remove|--check <config folder>...` and exits 2.
+
 ## Tests
 ```
 node --test tools/usage/record-statusline.test.mjs
 node --test tools/usage/record.test.mjs
+node --test tools/usage/install.test.mjs
 ```
 The tests use scratch folders only.
