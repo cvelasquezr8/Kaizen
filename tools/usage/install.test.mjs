@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { findBash } from '../audit-packet/audit-packet.mjs';
 import { apply, check, remove } from './install.mjs';
 
@@ -69,7 +69,8 @@ test('apply_wraps_the_earlier_status_line', (t) => {
   assert.deepEqual(Object.keys(settings.statusLine), ['type', 'command', 'padding', 'extra']);
   assert.deepEqual({ ...settings.statusLine, command }, earlier);
   assert.ok(settings.statusLine.command.startsWith(`${lineOf(root)} -- '`), settings.statusLine.command);
-  assert.deepEqual(argumentsOf(settings.statusLine.command), ['--', command]);
+  // The space in front keeps Git Bash from rewriting a command that starts with a path; a shell runs it the same.
+  assert.deepEqual(argumentsOf(settings.statusLine.command), ['--', ` ${command}`]);
   // Nothing of the settings but the earlier status line is copied or printed.
   assert.deepEqual(savedOf(dir), { schema: 1, had: true, statusLine: earlier });
   assert.equal(fs.readFileSync(savedFile(dir), 'utf8').includes('secret-value'), false);
@@ -358,6 +359,163 @@ test('check_fails_a_status_line_whose_type_is_not_command', (t) => {
   }
   fs.writeFileSync(settingsFile(dir), usual({ statusLine: { type: 'command', command } }));
   assert.deepEqual(check({ root, folders: [dir] }), done('USAGE RECORDER OK profiles=1'));
+});
+
+const NO_GIT_BASH = process.platform !== 'win32' ? 'Git Bash rewrites arguments on Windows only' : !findBash() && 'no Git Bash found';
+
+test('a_wrapped_command_reaches_its_shell_unchanged_through_git_bash', { skip: NO_GIT_BASH }, (t) => {
+  // The real recorder of this checkout, behind a scratch root: apply would refuse the checkout itself when it is a worktree.
+  const root = kaizen(t);
+  const real = new URL('./record-statusline.mjs', import.meta.url).href;
+  fs.writeFileSync(path.join(root, 'tools', 'usage', 'record-statusline.mjs'), `await import(${JSON.stringify(real)});\n`);
+  const input = JSON.stringify({ session_id: 'abc', rate_limits: { five_hour: { used_percentage: 1, resets_at: 4070908800 } } });
+  for (const command of [
+    '/usr/bin/env bash ~/line.sh a b',
+    '/usr/bin/env echo --x=/usr/y',
+    '/usr/bin/env echo /a:/b',
+    'PATH=/usr/bin:/bin echo ok',
+  ]) {
+    const dir = profile(t, { statusLine: { type: 'command', command } });
+    fs.writeFileSync(path.join(dir, 'line.sh'), 'echo "LINE:$#:$*"\n');
+    const env = { ...process.env, HOME: dir, USERPROFILE: dir, CLAUDE_CONFIG_DIR: dir };
+    // Either of these would switch the rewriting off and prove nothing.
+    delete env.MSYS_NO_PATHCONV;
+    delete env.MSYS2_ARG_CONV_EXCL;
+    const run = (line) => {
+      const r = spawnSync(line, { shell: findBash(), input, env, timeout: 60000 });
+      return { status: r.status, stdout: r.stdout.toString(), stderr: r.stderr.toString() };
+    };
+    const direct = run(command);
+    assert.equal(direct.status, 0, direct.stderr);
+    assert.equal(apply({ root, folders: [dir] }).status, 0);
+    assert.deepEqual(run(settingsOf(dir).statusLine.command), direct, command);
+    assert.deepEqual(check({ root, folders: [dir] }), done('USAGE RECORDER OK profiles=1'));
+    assert.equal(fs.existsSync(path.join(dir, 'kaizen', 'state', 'usage-claude.json')), true);
+  }
+});
+
+// Makes one folder of a profile lead to a folder another profile leads to as well.
+function share(folders, ...parts) {
+  const shared = path.join(path.dirname(folders[0]), `${path.basename(folders[0])}-shared`);
+  fs.mkdirSync(shared);
+  for (const dir of folders) {
+    fs.mkdirSync(path.dirname(path.join(dir, ...parts)), { recursive: true });
+    fs.symlinkSync(shared, path.join(dir, ...parts), 'junction');
+  }
+  return shared;
+}
+
+test('folders_that_share_a_saved_file_are_refused', (t) => {
+  const root = kaizen(t);
+  const shares = (dir) => `${dir}: shares its saved file with another folder`;
+  // The whole state folder is shared, or a folder above it where the state folder is still to be made.
+  for (const parts of [['kaizen', 'state'], ['kaizen']]) {
+    const folders = ['echo A', 'echo B'].map((command) => profile(t, { statusLine: { type: 'command', command } }));
+    const shared = share(folders, ...parts);
+    t.after(() => fs.rmSync(shared, { recursive: true, force: true }));
+    const before = folders.map(bytesOf);
+    assert.deepEqual(apply({ root, folders }), refused(...folders.map(shares)));
+    assert.deepEqual(folders.map(bytesOf), before);
+    assert.deepEqual(fs.readdirSync(shared), []);
+    for (const dir of folders) assert.equal(apply({ root, folders: [dir] }).status, 0);
+    const applied = folders.map(bytesOf);
+    assert.deepEqual(remove({ root, folders }), refused(...folders.map(shares)));
+    assert.deepEqual(folders.map(bytesOf), applied);
+  }
+  const twice = profile(t);
+  assert.deepEqual(apply({ root, folders: [twice, `${twice}${path.sep}.`] }), refused(shares(twice), shares(`${twice}${path.sep}.`)));
+  assert.deepEqual(fs.readdirSync(twice), ['settings.json']);
+});
+
+test('a_saved_file_that_contradicts_itself_counts_as_none', (t) => {
+  const root = kaizen(t);
+  const dir = profile(t, { statusLine: { type: 'command', command: 'echo one' } });
+  apply({ root, folders: [dir] });
+  const bytes = bytesOf(dir);
+  const value = '{"type":"command","command":"echo one"}';
+  for (const text of [`{"schema":1,"had":false,"statusLine":${value}}`, '{"schema":1,"had":false}', '{"schema":1,"had":true}']) {
+    fs.writeFileSync(savedFile(dir), text);
+    assert.deepEqual(remove({ root, folders: [dir] }), refused(`${dir}: no saved value`), text);
+    assert.deepEqual(bytesOf(dir), bytes);
+    assert.equal(fs.readFileSync(savedFile(dir), 'utf8'), text);
+  }
+});
+
+test('a_root_a_status_line_cannot_carry_is_refused_before_any_folder_is_read', (t) => {
+  const base = scratch(t);
+  const names = ['a"b', 'a$b', 'a`b', 'a\nb', 'a\rb'];
+  // Where a backslash separates folders it is no part of a name.
+  if (path.sep === '/') names.push('a\\b');
+  const missing = path.join(base, 'missing');
+  for (const name of names) {
+    assert.deepEqual(
+      apply({ root: path.join(base, name), folders: [missing] }),
+      refused('the path of the checkout holds a character a status line cannot carry'),
+      JSON.stringify(name),
+    );
+  }
+});
+
+test('a_saved_file_that_cannot_be_deleted_is_not_told_as_a_failed_restore', (t) => {
+  const root = kaizen(t);
+  const text = usual({ statusLine: { type: 'command', command: 'echo one' } });
+  const dir = profile(t, undefined, text);
+  apply({ root, folders: [dir] });
+  const { rmSync } = fs;
+  const mock = t.mock.method(fs, 'rmSync', (file, ...rest) => {
+    if (String(file) === savedFile(dir)) throw Object.assign(new Error(`locked ${file}`), { code: 'EPERM' });
+    return rmSync(file, ...rest);
+  });
+  const r = remove({ root, folders: [dir] });
+  mock.mock.restore();
+  assert.deepEqual(r, refused(`${dir}: restored, the saved file could not be deleted cause=EPERM`));
+  assert.equal(bytesOf(dir).toString(), text);
+  assert.equal(fs.existsSync(savedFile(dir)), true);
+});
+
+test('a_status_line_of_another_type_is_refused', (t) => {
+  const root = kaizen(t);
+  const good = profile(t);
+  const goodBytes = bytesOf(good);
+  for (const type of ['static', null, '']) {
+    const dir = profile(t, { statusLine: { type, command: 'echo one' } });
+    const bytes = bytesOf(dir);
+    assert.deepEqual(apply({ root, folders: [good, dir] }), refused(`${dir}: the status line is not of type command`), String(type));
+    assert.deepEqual(bytesOf(dir), bytes);
+    assert.deepEqual(fs.readdirSync(dir), ['settings.json']);
+  }
+  assert.deepEqual(bytesOf(good), goodBytes);
+});
+
+test('a_command_that_only_starts_like_the_recorder_is_not_applied', (t) => {
+  const root = kaizen(t);
+  const recorder = lineOf(root);
+  for (const command of [`${recorder}.old`, `${recorder} extra`, `${recorder} --`, `${recorder}|cat`]) {
+    const dir = profile(t, { statusLine: { type: 'command', command } });
+    const bytes = bytesOf(dir);
+    assert.deepEqual(check({ root, folders: [dir] }), refused(`${dir}: not applied`), command);
+    assert.deepEqual(apply({ root, folders: [dir] }), refused(`${dir}: wrapped by another root, run --remove first`), command);
+    assert.deepEqual(bytesOf(dir), bytes);
+  }
+  for (const command of [recorder, `${recorder} -- ' echo one'`]) {
+    const dir = profile(t, { statusLine: { type: 'command', command } });
+    assert.deepEqual(check({ root, folders: [dir] }), done('USAGE RECORDER OK profiles=1'), command);
+    assert.deepEqual(apply({ root, folders: [dir] }), done(`unchanged ${dir}`), command);
+  }
+});
+
+test('a_recorder_that_is_no_file_fails_apply_and_check', (t) => {
+  const root = kaizen(t);
+  const recorder = path.join(root, 'tools', 'usage', 'record-statusline.mjs');
+  const applied = profile(t);
+  apply({ root, folders: [applied] });
+  const missing = path.join(applied, 'missing');
+  for (const make of [() => {}, () => fs.mkdirSync(recorder)]) {
+    fs.rmSync(recorder, { recursive: true, force: true });
+    make();
+    assert.deepEqual(apply({ root, folders: [missing] }), refused('the recorder file is missing'));
+    assert.deepEqual(check({ root, folders: [applied] }), refused(`${applied}: not applied`));
+  }
 });
 
 test('the_program_names_the_root_it_runs_from', (t) => {

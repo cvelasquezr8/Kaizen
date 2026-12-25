@@ -31,11 +31,42 @@ const causeOf = (e) => (/^[A-Z0-9_]+$/.test(e?.code) ? e.code : 'other');
 const isMissing = (e) => e?.code === 'ENOENT' || e?.code === 'ENOTDIR';
 const isObject = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
 
-const recorderCommand = (root) => `node "${root.split(path.sep).join('/')}/${RECORDER}"`;
+const forward = (file) => file.split(path.sep).join('/');
+const recorderCommand = (root) => `node "${forward(root)}/${RECORDER}"`;
+// The root is written inside double quotes, where the shell reads these instead of keeping them. A backslash that is left
+// after the separators are turned is part of a name.
+const cannotCarry = (root) => /["$`\\\r\n]/.test(forward(root));
+// Whether a status line command is the recorder of this command line: it alone, or with a command to wrap. A longer name
+// that only starts the same is another file.
+const runs = (current, command) => current === command || current.startsWith(`${command} -- `);
 const commandOf = (statusLine) => (typeof statusLine?.command === 'string' ? statusLine.command : '');
 // One word of a POSIX shell, so the recorder receives the earlier command as the single argument it was.
 const quoted = (text) => `'${text.replaceAll("'", "'\\''")}'`;
 const savedFile = (folder) => path.join(folder, 'kaizen', 'state', 'statusline-before.json');
+
+// Where the saved file of a folder really is, or will be: the real path of the nearest parent that exists, then the rest.
+// Two folders that lead to one place would save over each other, and the status line of one would be lost.
+function savedPlace(folder) {
+  const file = path.resolve(savedFile(folder));
+  const rest = [path.basename(file)];
+  for (let parent = path.dirname(file); ; parent = path.dirname(parent)) {
+    try {
+      return path.join(fs.realpathSync.native(parent), ...rest);
+    } catch {
+      // Not there, or not readable: the planner of the folder reports a read that fails.
+      if (parent === path.dirname(parent)) return file;
+      rest.unshift(path.basename(parent));
+    }
+  }
+}
+
+function isRegularFile(file) {
+  try {
+    return fs.statSync(file).isFile();
+  } catch {
+    return false;
+  }
+}
 
 // The object a JSON file holds, or null. The decoder takes off a byte order mark. Bytes that are not UTF-8 are turned down,
 // since writing the object back would turn them into other characters.
@@ -92,7 +123,9 @@ function readSaved(folder) {
     throw isMissing(e) ? new Refusal('no saved value') : new Failure('read', e);
   }
   const saved = parseObject(bytes);
-  const complete = saved?.schema === 1 && typeof saved.had === 'boolean' && (!saved.had || 'statusLine' in saved);
+  // A value that contradicts itself is no value: acting on it would delete the one copy of an earlier status line.
+  const complete =
+    saved?.schema === 1 && ((saved.had === true && 'statusLine' in saved) || (saved.had === false && saved.statusLine === null));
   if (!complete) throw new Refusal('no saved value');
   return saved;
 }
@@ -130,12 +163,18 @@ function planApply(folder, command) {
   const settings = readSettings(folder);
   const had = Object.hasOwn(settings.data, 'statusLine');
   const earlier = had ? settings.data.statusLine : null;
+  // Claude Code runs a status line of type command only, and another type is a choice this command does not overrule.
+  if (isObject(earlier) && Object.hasOwn(earlier, 'type') && earlier.type !== 'command') {
+    throw new Refusal('the status line is not of type command');
+  }
   const current = commandOf(earlier);
-  if (current.startsWith(command)) return () => `unchanged ${folder}`;
+  if (runs(current, command)) return () => `unchanged ${folder}`;
   // Wrapping a recorder would leave two of them, and the outer one would save the inner one as the value to go back to.
   if (current.includes(path.posix.basename(RECORDER))) throw new Refusal('wrapped by another root, run --remove first');
-  const wrapping = current ? `${command} -- ${quoted(current)}` : command;
-  // Claude Code runs a status line of type command, so one that names no type gets it; a type that is there is kept.
+  // Git Bash rewrites an argument that starts with a path before a Windows program such as node receives it. The space in
+  // front keeps it as typed, and the shell that runs the command skips it.
+  const wrapping = current ? `${command} -- ${quoted(` ${current}`)}` : command;
+  // A status line that names no type gets one.
   const statusLine = { type: 'command', ...(isObject(earlier) ? earlier : {}), command: wrapping };
   const hash = had ? createHash('sha256').update(JSON.stringify(earlier)).digest('hex').slice(0, 16) : 'none';
   return () => {
@@ -159,7 +198,8 @@ function planRemove(folder) {
     try {
       fs.rmSync(savedFile(folder), { force: true });
     } catch (e) {
-      throw new Failure('write', e);
+      // The status line is already back, so this must not read as a restore that failed.
+      throw new Refusal(`restored, the saved file could not be deleted cause=${causeOf(e)}`);
     }
     return `removed ${folder}${settings.note}`;
   };
@@ -177,13 +217,16 @@ function refusalOf(folder, e) {
 function change(folders, plan) {
   const steps = [];
   const refused = [];
-  for (const folder of folders) {
+  const places = folders.map(savedPlace);
+  folders.forEach((folder, i) => {
     try {
-      steps.push({ folder, step: plan(folder) });
+      const step = plan(folder);
+      if (places.indexOf(places[i]) !== places.lastIndexOf(places[i])) throw new Refusal('shares its saved file with another folder');
+      steps.push({ folder, step });
     } catch (e) {
       refused.push(refusalOf(folder, e));
     }
-  }
+  });
   if (refused.length) return outcome(1, [], refused);
   const lines = [];
   for (const { folder, step } of steps) {
@@ -202,7 +245,10 @@ const isLinkedWorktree = (root) => fs.statSync(path.join(root, '.git'), { throwI
 
 // Each of the three takes the Kaizen root the recorder is named in, and returns { status, stdout, stderr }.
 export function apply({ root, folders }) {
-  if (isLinkedWorktree(root)) return outcome(1, [], ['install: run --apply from the main checkout']);
+  const refuse = (words) => outcome(1, [], [`install: ${words}`]);
+  if (cannotCarry(root)) return refuse('the path of the checkout holds a character a status line cannot carry');
+  if (isLinkedWorktree(root)) return refuse('run --apply from the main checkout');
+  if (!isRegularFile(path.join(root, RECORDER))) return refuse('the recorder file is missing');
   const command = recorderCommand(root);
   return change(folders, (folder) => planApply(folder, command));
 }
@@ -211,13 +257,13 @@ export const remove = ({ folders }) => change(folders, planRemove);
 
 export function check({ root, folders }) {
   const command = recorderCommand(root);
-  const installed = fs.existsSync(path.join(root, RECORDER));
+  const installed = isRegularFile(path.join(root, RECORDER));
   const failing = [];
   const notApplied = (folder) => `install: ${folder}: not applied`;
   for (const folder of folders) {
     try {
       const { statusLine } = readSettings(folder).data;
-      const applied = statusLine?.type === 'command' && commandOf(statusLine).startsWith(command);
+      const applied = statusLine?.type === 'command' && runs(commandOf(statusLine), command);
       if (!applied || !installed) failing.push(notApplied(folder));
     } catch (e) {
       // A folder with no usable settings file runs no recorder; a read that failed says so, since the folder may be fine.
