@@ -124,7 +124,7 @@ export function windowsDefaults(args, env, platform = process.platform) {
   return { args: [...flags, ...args], env: clean };
 }
 
-function commandFor(bin, args) {
+export function commandFor(bin, args) {
   if (/\.m?js$/i.test(bin)) return { file: process.execPath, args: [bin, ...args] };
   if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(bin)) return { file: process.execPath, args: [shimScript(bin), ...args] };
   return { file: bin, args };
