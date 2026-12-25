@@ -809,3 +809,55 @@ test('workerCheck: a quoted value of a single command that is no forbidden optio
   }
 });
 
+// these start a program named in the repository's config: a smudge filter, or gpg.program to check a signature
+const FILTER_AND_SIGNATURE = [
+  'git cat-file --filters HEAD:f', 'git cat-file --filt HEAD:f', 'git cat-file "--filters" HEAD:f', "git cat-file '--filters' HEAD:f",
+  'git log --show-signature', 'git show --show-signature', 'git log --show-sig', 'git log "--show-signature"', "git log '--show-signature'",
+  'git log --show-signature | head', 'git -C r --no-pager show --show-signature', 'wsl -d Ubuntu --exec git log --show-signature',
+];
+const SIGNATURE_FORMAT = [
+  'git log --format=%G?', 'git log --format=%GK', 'git log --format="%GK"', "git log --format='%G?'", 'git log "--format=%GK"', "git log '--format=%GK'",
+  'git log --pretty="%GK"', "git log --pretty='format:%h %G?'", 'git log --pretty=tformat:%GS', 'git show -s --format=%GG',
+  'git log --format "%GK"', "git log --pretty '%G?'", 'git log --format %GF', 'git log --pretty %GP', 'git log "--format" %GT', 'git shortlog --format=%GK',
+  'git log --format=%GK | head', 'wsl -d Ubuntu --exec git log --format=%GK',
+  // git takes +, - or a space between % and the placeholder, and the signature is still checked
+  'git log --format="%+GK"', 'git log --format="%-G?"', 'git log --format="% GK"', "git log --pretty '%-G?'",
+];
+test('workerCheck: an option that runs a filter or checks a signature is off the allowlist, and so is a format with %G', () => {
+  for (const shell of ['sh', 'powershell']) for (const c of [...FILTER_AND_SIGNATURE, ...SIGNATURE_FORMAT]) assert.deepEqual(dc(c, shell), NOT_ALLOWLISTED, `${shell}: ${c}`);
+  for (const c of ['$x = git log --format=%GK', '$x = git log --show-signature']) assert.deepEqual(dc(c, 'powershell'), NOT_ALLOWLISTED, c);
+});
+
+const COMPOUND_PROGRAM_SH = [
+  'git status; git log --format=%GK', "git status; git log --format '%GK'", "git status; git log --pretty '%GS'", 'git status && git show -s --format=%GG',
+  'git log --pretty=%GK | cat | head', "cd x && git log '--show-signature'",
+  'git status; git log --format=%+GK', 'git status; git log --format=%-GK', "git status; git log --format '% GK'",
+];
+const COMPOUND_PROGRAM = [
+  'git status; git log --show-signature', 'git status && git show --show-signature', 'git status; git cat-file --filters HEAD:f',
+  'git log --show-sig | cat | head', 'cd x; git cat-file --filt HEAD:f', 'git status; git log --format=%GK',
+  'git status; git log --format="%+GK"', 'git status; git log --format="%-G?"', 'git status; git log --format="% GK"',
+];
+test('workerCheck: the same options and formats are refused in a compound line', () => {
+  for (const c of COMPOUND_PROGRAM_SH) assert.deepEqual(dc(c, 'sh'), NOT_ALLOWLISTED, c);
+  for (const shell of ['sh', 'powershell']) for (const c of COMPOUND_PROGRAM) assert.deepEqual(dc(c, shell), NOT_ALLOWLISTED, `${shell}: ${c}`);
+});
+
+const NO_PROGRAM = [
+  'git log --format=%H', 'git log --pretty=oneline', 'git cat-file -p HEAD', 'git show --stat', 'git log --format=%h', 'git log --format="%h %s"',
+  'git log --format=%g', 'git log --format=%gD', 'git log --pretty=format:%H', "git log --pretty='format:%an <%ae>'", 'git log --format "%h %s"',
+  'git log --pretty short', 'git log --grep=%G', 'git log -S%G', 'git log --no-show-signature', 'git log --show-pulls', 'git show --show-notes',
+  'git rev-parse --show-toplevel', 'git rev-parse --show-prefix', 'git status --short', 'git status --show-stash', 'git diff --stat',
+  'git diff --shortstat HEAD~1', 'git log --since=1.day', 'git log --follow -- a.txt', 'git log --first-parent', 'git log --full-history',
+  'git log --find-renames', 'git log --source --all', 'git cat-file -t HEAD', 'git cat-file --batch-check', 'git ls-files --full-name',
+  'git shortlog -sn', 'git describe --tags', 'git show --format=%H --no-patch', 'git log --format=%H | head',
+];
+test('workerCheck: read-only lines without a filter, a signature check or %G in a format keep their verdict', () => {
+  assert.ok(NO_PROGRAM.length >= 30);
+  for (const shell of ['sh', 'powershell']) {
+    for (const c of NO_PROGRAM) assert.deepEqual(dc(c, shell), ['allow', 'read-only'], `${shell}: ${c}`);
+    for (const c of ['git status && git show --stat', 'git status; git cat-file -p HEAD', 'git log --no-show-signature | cat | head']) assert.deepEqual(dc(c, shell), ['allow', 'read-only'], `${shell}: ${c}`);
+  }
+  assert.deepEqual(dc('git status; git log --format=%H', 'sh'), ['allow', 'read-only']);
+});
+
