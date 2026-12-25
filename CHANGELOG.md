@@ -3,6 +3,9 @@ Read when: Why the method changed
 
 Older entries: `changelog/2026-12-04.md` (2026-12-04), `changelog/2026-12-05.md` (2026-12-05 to 2026-12-09), `changelog/2026-12-10.md` (2026-12-10 to 2026-12-11), `changelog/2026-12-14.md` (2026-12-14), `changelog/2026-12-15.md` (2026-12-15, first part), `changelog/2026-12-16.md` (2026-12-15, second part), `changelog/2026-12-16b.md` (2026-12-16, first part), `changelog/2026-12-16c.md` (2026-12-16, second part), `changelog/2026-12-17.md` (2026-12-17, first part), `changelog/2026-12-17b.md` (2026-12-17, second part).
 
+## 2026-12-24
+- **hub-viewer:** read-only collector of an item's state in `tools/hub-viewer`; writes nothing.
+
 ## 2026-12-23
 - **role marker in session titles:** in hub modes the hub title starts with `🧠 ` and a worker sub chat title with `🤖 `, so the owner can tell them apart in the session list. The two title parsers (`item-tasks`, `metrics week`) skip the marker. A worker CLI pane is titled `🤖 worker <task>`.
 - **dead session in edit-collision:** a killed session (a worker pane closed by the launcher) counted as open for 15 minutes and stopped the next pane on the Collision question. It now counts for 3 minutes after its last heartbeat, and a resumed session rewrites its ledger at once. `skills/hub-worker/lifecycle.md` says where a correction round runs, how a pane validator is written, and that board files are read-only for the worker.
