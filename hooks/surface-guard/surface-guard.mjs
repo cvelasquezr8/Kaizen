@@ -1,6 +1,7 @@
 // surface-guard: PreToolUse hook for the editor tools (Write, Edit, MultiEdit, NotebookEdit). It judges only the calls of a
 // `worker` subagent: the edited file must lie inside the `Surface:` lines its brief declares (the first user message of the
-// worker's transcript). An edit outside them is a deny finding (log mode by default, so it is only logged until the guard is
+// worker's transcript) or inside the session scratch folder.
+// An edit anywhere else is a deny finding (log mode by default, so it is only logged until the guard is
 // switched to enforce); a brief it cannot read or judge is an info line, never a deny. It only reads the transcript and
 // resolves paths; it never runs git or a command, and it does not judge shell writes, other agents or the main thread.
 // See README.md in this folder.
@@ -113,6 +114,19 @@ function foldersBelow(base, file) {
 
 const isDir = (p) => { try { return fs.statSync(p).isDirectory(); } catch { return false; } };
 
+// The session scratch folder (scratchpad_dir of the hook input) is inside too. It exempts only when it is an absolute,
+// existing folder that is no filesystem root and holds neither the cwd nor the Surface root; any doubt means no exemption.
+function inScratch(input, root, target) {
+  try {
+    const real = (p) => realPath(resolveFrom(null, gitBash(p)));
+    const scratch = real(input.scratchpad_dir);
+    if (!isDir(scratch) || scratch === path.parse(scratch).root) return false;
+    const under = sameDir(scratch) + path.sep;
+    if ([input.cwd, root ?? input.cwd].some((p) => (sameDir(real(p)) + path.sep).startsWith(under))) return false;
+    return target.startsWith(under);
+  } catch { return false; }
+}
+
 // One judgement per process, shared by both rules: { info: reason } | { deny: resolved path } | {} (inside).
 let judged;
 function judge(input) {
@@ -140,7 +154,7 @@ function decide(input) {
       const e = sameDir(entry);
       return target === e || ((/[\\/]$/.test(v) || isDir(entry)) && target.startsWith(e.endsWith(path.sep) ? e : e + path.sep));
     });
-    return inside ? {} : { deny: real, below: foldersBelow(roots[0] ?? input.cwd, real) };
+    return inside || inScratch(input, roots[0], target) ? {} : { deny: real, below: foldersBelow(roots[0] ?? input.cwd, real) };
   } catch (e) {
     return e instanceof Unresolved ? { deny: e.message } : { info: 'could not check' };
   }

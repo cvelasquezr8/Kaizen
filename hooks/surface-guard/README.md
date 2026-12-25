@@ -16,7 +16,7 @@ The brief is the first user message of the worker's transcript. The guard reads 
 - A value ending in `/` or `\`, or naming an existing folder, is a folder and covers everything under it (a look-alike such as `hooks/sg-x/` is not under `hooks/sg/`); any other value is exactly one file.
 - No globs: `[`, `*` and `?` are literal characters.
 - Lines between two ``` fence lines are ignored, so a brief that quotes a template is not changed by it.
-- There is no temp exemption: the worker's scratch folder is one more `Surface:` line (an absolute folder ending in `/`). Another worker's scratch stays outside.
+- A file whose real path is inside the session scratch folder (`scratchpad_dir` of the hook input, shared by the main thread and its subagents) is inside without a `Surface:` line; no other temp folder is exempt. The exemption is off when that value is missing, relative, not an existing folder, a filesystem root, or holds the `cwd` or the `Surface root`.
 - The surface is fixed by the first brief: more surface needs a new brief (a new worker).
 - On Windows a Git Bash path `/d/x` names the folder `x` on drive D.
 
@@ -26,7 +26,7 @@ Paths are resolved with `path.resolve` (so `..` collapses), then to the real pat
 The ids must match `^[A-Za-z0-9_-]+$`. The transcript is, in order: `agent_transcript_path` when given; `transcript_path` when its file name is `agent-<agent_id>.jsonl`; else `<dirname of transcript_path>/<session_id>/subagents/agent-<agent_id>.jsonl`. Only the first 1 MiB is read; the first row with `type` user is the brief (its content is a string or text blocks). A first line that does not end inside 1 MiB is not found.
 
 ## Verdicts
-Order: not a worker -> nothing; brief not found -> info; no `Surface:` line -> info; two roots or a relative root -> info; inside an entry -> nothing; else deny finding. A link on the edited path that cannot be resolved (hop limit, loop, unreadable) is a deny finding too, never inside. A `Surface:` entry whose own path cannot be resolved matches nothing; the other entries are judged as usual. The text is fixed (never a path, a file name or brief text).
+Order: not a worker -> nothing; brief not found -> info; no `Surface:` line -> info; two roots or a relative root -> info; inside an entry or the session scratch folder -> nothing; else deny finding. A link on the edited path that cannot be resolved (hop limit, loop, unreadable) is a deny finding too, never inside. A `Surface:` entry whose own path cannot be resolved matches nothing; the other entries are judged as usual. The text is fixed (never a path, a file name or brief text).
 
 | Rule | Verdict | Reason |
 | --- | --- | --- |

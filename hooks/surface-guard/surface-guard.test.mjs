@@ -52,6 +52,7 @@ function call(o = {}) {
     transcript_path: form === 'b' ? worker : main,
     ...(form === 'a' ? { agent_transcript_path: worker } : {}),
     cwd: 'cwd' in o ? o.cwd : root,
+    ...('scratch' in o ? { scratchpad_dir: o.scratch } : {}),
     ...(o.noAgent ? {} : { agent_id: agent, agent_type: o.agentType ?? 'worker' }),
     tool_name: tool,
     tool_input: toolInput,
@@ -658,4 +659,167 @@ test('S7 with no Surface root the cwd is the base for the folder rule', () => {
   const brief = B('Surface: in.txt');
   assert.equal(wouldDeny(call({ brief, cwd: repo, file: path.join(repo, 'tests', 'helper.js') })).reason, TEST_REASON);
   assert.equal(wouldDeny(call({ brief, cwd: repo, file: path.join(repo, 'out.mjs') })).reason, GENERIC);
+});
+
+// ---- S8 the session scratch folder (the hook input's scratchpad_dir) is inside ----
+
+// A repo with one allowed file, and a scratch folder beside it, outside every Surface line.
+const session = () => { const repo = folder('repo'); return { repo, scratch: folder('scratch'), brief: briefWith(repo, 'in.txt') }; };
+// Two junctions that point at each other: nothing behind them can be resolved.
+const loop = () => {
+  const dir = folder('loop');
+  const a = path.join(dir, 'ja');
+  const b = path.join(dir, 'jb');
+  fs.symlinkSync(b, a, 'junction');
+  fs.symlinkSync(a, b, 'junction');
+  return a;
+};
+
+test('S8 an existing file and a new file inside the scratch folder get no finding', () => {
+  const { scratch, brief } = session();
+  put(path.join(scratch, 'old.txt'), 'x');
+  silent(call({ brief, scratch, file: path.join(scratch, 'old.txt') }));
+  silent(call({ brief, scratch, file: path.join(scratch, 'new.txt') }));
+});
+
+test('S8 a new file in new subfolders of the scratch folder gets no finding', () => {
+  const { scratch, brief } = session();
+  silent(call({ brief, scratch, file: path.join(scratch, 'a', 'b', 'c.txt') }));
+});
+
+test('S8 a test file inside the scratch folder gets no finding', () => {
+  const { scratch, brief } = session();
+  silent(call({ brief, scratch, file: path.join(scratch, 'x.test.mjs') }));
+  silent(call({ brief, scratch, file: path.join(scratch, 'tests', 'helper.js') }));
+});
+
+test('S8 enforce mode: a file inside the scratch folder leaves no output and no line', () => {
+  const { scratch, brief } = session();
+  silent(call({ guards: ENFORCE, brief, scratch, file: path.join(scratch, 'f.txt') }));
+});
+
+test('S8 a scratch folder given through a junction is judged by its real path', () => {
+  const { scratch, brief } = session();
+  const link = path.join(folder('alias'), 'scratch');
+  fs.symlinkSync(scratch, link, 'junction');
+  silent(call({ brief, scratch: link, file: path.join(scratch, 'f.txt') }));
+  silent(call({ brief, scratch, file: path.join(link, 'f.txt') }));
+});
+
+test('S8 allow a case difference in the scratch folder on Windows', { skip: process.platform !== 'win32' }, () => {
+  const { scratch, brief } = session();
+  silent(call({ brief, scratch: scratch.toUpperCase(), file: path.join(scratch, 'f.txt') }));
+});
+
+test('S8 deny a look-alike sibling of the scratch folder and any other temp folder', () => {
+  const { scratch, brief } = session();
+  wouldDeny(call({ brief, scratch, file: path.join(`${scratch}-x`, 'f.txt') }));
+  wouldDeny(call({ brief, scratch, file: path.join(folder('other'), 'f.txt') }));
+});
+
+test('S8 a test file outside the scratch folder keeps the test reason', () => {
+  const { repo, scratch, brief } = session();
+  assert.equal(wouldDeny(call({ brief, scratch, file: path.join(repo, 'x.test.mjs') })).reason, TEST_REASON);
+});
+
+test('S8 deny an edit through a junction that leads out of the scratch folder', () => {
+  const { repo, scratch, brief } = session();
+  const link = path.join(scratch, 'link');
+  fs.symlinkSync(repo, link, 'junction');
+  wouldDeny(call({ brief, scratch, file: path.join(link, 'out.txt') }));
+});
+
+test('S8 deny an edit through a dangling junction that leads out of the scratch folder', () => {
+  const { scratch, brief } = session();
+  const link = dangling(scratch, 'dang', folder('outside'));
+  wouldDeny(call({ brief, scratch, file: path.join(link, 'f.txt') }));
+});
+
+test('S8 deny an edit through a chain of links that never ends inside the scratch folder', () => {
+  const { scratch, brief } = session();
+  const a = path.join(scratch, 'ja');
+  const b = path.join(scratch, 'jb');
+  fs.symlinkSync(b, a, 'junction');
+  fs.symlinkSync(a, b, 'junction');
+  wouldDeny(call({ brief, scratch, file: path.join(a, 'f.txt') }));
+});
+
+// Each value below would cover the edited file if it were trusted; the finding stays.
+for (const [label, value] of [['missing', undefined], ['empty', ''], ['a number', 42], ['null', null], ['a list', (s) => [s]]]) {
+  test(`S8 a scratchpad_dir that is ${label} exempts nothing`, () => {
+    const { scratch, brief } = session();
+    const given = typeof value === 'function' ? value(scratch) : value;
+    wouldDeny(call({ brief, ...(label === 'missing' ? {} : { scratch: given }), file: path.join(scratch, 'f.txt') }));
+  });
+}
+
+test('S8 a relative scratchpad_dir exempts nothing', () => {
+  const { brief } = session();
+  const cwd = folder('cwd');
+  fs.mkdirSync(path.join(cwd, 'rel'));
+  wouldDeny(call({ brief, cwd, scratch: 'rel', file: path.join(cwd, 'rel', 'f.txt') }));
+});
+
+test('S8 a scratchpad_dir that does not exist exempts nothing', () => {
+  const { brief } = session();
+  const gone = path.join(folder('parent'), 'gone');
+  wouldDeny(call({ brief, scratch: gone, file: path.join(gone, 'f.txt') }));
+});
+
+test('S8 a scratchpad_dir that is a file exempts nothing', () => {
+  const { brief } = session();
+  const file = path.join(folder('parent'), 'plain.txt');
+  put(file, 'x');
+  wouldDeny(call({ brief, scratch: file, file: path.join(file, 'f.txt') }));
+});
+
+test('S8 a scratchpad_dir that cannot be resolved exempts nothing and changes no other verdict', () => {
+  const { repo, brief } = session();
+  const scratch = loop();
+  wouldDeny(call({ brief, scratch, file: path.join(repo, 'out.txt') }));
+  assert.equal(wouldDeny(call({ brief, scratch, file: path.join(repo, 'tests', 'helper.js') })).reason, TEST_REASON);
+  silent(call({ brief, scratch, file: path.join(repo, 'in.txt') }));
+});
+
+test('S8 a filesystem root as scratchpad_dir exempts nothing', () => {
+  const { repo, brief } = session();
+  wouldDeny(call({ brief, scratch: path.parse(repo).root, file: path.join(repo, 'out.txt') }));
+});
+
+test('S8 a scratch folder that is the cwd or holds it exempts nothing', () => {
+  const { scratch, brief } = session();
+  const below = path.join(scratch, 'work');
+  fs.mkdirSync(below);
+  wouldDeny(call({ brief, scratch, cwd: scratch, file: path.join(scratch, 'f.txt') }));
+  wouldDeny(call({ brief, scratch, cwd: below, file: path.join(scratch, 'f.txt') }));
+});
+
+test('S8 a cwd that reaches into the scratch folder through a junction counts as held', () => {
+  const { scratch, brief } = session();
+  fs.mkdirSync(path.join(scratch, 'work'));
+  const link = path.join(folder('alias'), 'work');
+  fs.symlinkSync(path.join(scratch, 'work'), link, 'junction');
+  wouldDeny(call({ brief, scratch, cwd: link, file: path.join(scratch, 'f.txt') }));
+});
+
+test('S8 a scratch folder that is the Surface root or holds it exempts nothing', () => {
+  const scratch = folder('scratch');
+  const repo = path.join(scratch, 'repo');
+  fs.mkdirSync(repo);
+  wouldDeny(call({ brief: briefWith(repo, 'in.txt'), scratch, file: path.join(scratch, 'f.txt') }));
+  wouldDeny(call({ brief: briefWith(scratch, 'in.txt'), scratch, file: path.join(scratch, 'f.txt') }));
+});
+
+test('S8 a cwd that is not a string leaves the folder unjudged: no exemption', () => {
+  const { scratch, brief } = session();
+  wouldDeny(call({ brief, scratch, cwd: 42, file: path.join(scratch, 'f.txt') }));
+});
+
+test('S8 the info verdicts stay as they are for a file inside the scratch folder', () => {
+  const { repo, scratch } = session();
+  const file = path.join(scratch, 'f.txt');
+  info(call({ scratch, file }), /brief not found/);
+  info(call({ scratch, file, brief: B('## Allowed edit surfaces', '- in.txt') }), /no Surface line in the brief/);
+  info(call({ scratch, file, brief: B('Surface root: some/relative', 'Surface: f.txt') }), /ambiguous Surface root/);
+  info(call({ scratch, toolInput: {}, brief: briefWith(repo, 'in.txt') }), /could not check/);
 });
