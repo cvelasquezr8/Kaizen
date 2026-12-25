@@ -26,16 +26,28 @@ class Refusal extends Error {
   }
 }
 
-function isConfigFolder(home) {
-  try {
-    return fs.statSync(path.join(home, 'settings.json')).isFile();
-  } catch {
-    return false;
+// The lookup of the settings file failed for another reason than a missing file, so what the folder is stays unknown.
+class LookupFailure extends Error {
+  constructor(error) {
+    super('the lookup failed');
+    this.code = error?.code;
   }
 }
 
+function isConfigFolder(home) {
+  try {
+    return fs.statSync(path.join(home, 'settings.json')).isFile();
+  } catch (e) {
+    if (e?.code === 'ENOENT' || e?.code === 'ENOTDIR') return false;
+    throw new LookupFailure(e);
+  }
+}
+
+// The bound is judged on the text: converted to a number, a percent just above 100 loses its last digits and reads as 100.
 function percentOf(text) {
-  if (!/^\d+(\.\d+)?$/.test(text) || Number(text) > 100) throw new Refusal('bad percent');
+  const [, whole, fraction = ''] = /^(\d+)(?:\.(\d+))?$/.exec(text) ?? [];
+  const over = Number(whole) > 100 || (Number(whole) === 100 && /[1-9]/.test(fraction));
+  if (whole === undefined || over) throw new Refusal('bad percent');
   return Number(text);
 }
 
@@ -90,7 +102,8 @@ function main(args) {
       return;
     }
     // The code of a system error tells the causes apart; its message is never printed, since it can hold the path.
-    process.stderr.write(`record: write failed cause=${/^[A-Z0-9_]+$/.test(e?.code) ? e.code : 'other'}\n`);
+    const step = e instanceof LookupFailure ? 'read' : 'write';
+    process.stderr.write(`record: ${step} failed cause=${/^[A-Z0-9_]+$/.test(e?.code) ? e.code : 'other'}\n`);
     process.exitCode = 1;
   }
 }

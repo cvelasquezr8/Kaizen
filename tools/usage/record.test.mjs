@@ -190,6 +190,52 @@ test('a_write_that_fails_exits_1_and_leaves_the_old_file', (t) => {
   assert.match(r.stderr, /^record: write failed cause=[A-Z0-9_]+\n$/);
 });
 
+test('a_percent_just_above_100_is_refused', (t) => {
+  const dir = profile(t);
+  writeUsage(dir, { five_hour: { usedPercent: 12, resetsAt: FIVE_RESET } });
+  const bytes = fs.readFileSync(fileOf(dir));
+  // Each of these is above 100 in its text, while some of them are exactly 100 once converted to a number.
+  for (const percent of ['100.000000000000001', '100.00000000000000000001', '0100.000000000000001', '1000', '100000000000000000000']) {
+    assert.deepEqual(set(dir, '--five-hour', percent, FIVE_RESET), refused('bad percent'), percent);
+    assert.deepEqual(set(dir, '--five-hour', '5', FIVE_RESET, '--seven-day', percent, WEEK_RESET), refused('bad percent'), percent);
+  }
+  assert.deepEqual(fs.readFileSync(fileOf(dir)), bytes);
+  for (const [percent, stored] of [['100', 100], ['100.0', 100], ['100.0000', 100], ['0100', 100], ['007.5', 7.5], ['99.999', 99.999]]) {
+    assert.deepEqual(set(dir, '--five-hour', percent, FIVE_RESET), recorded('five_hour'), percent);
+    assert.equal(read(dir).windows.five_hour.usedPercent, stored, percent);
+  }
+});
+
+test('a_lookup_that_fails_is_reported_as_a_failed_read', (t) => {
+  const dir = profile(t);
+  writeUsage(dir, { five_hour: { usedPercent: 12, resetsAt: FIVE_RESET } });
+  const bytes = fs.readFileSync(fileOf(dir));
+  // Loaded before the command, this makes the lookup of the settings file fail on every system, with an error that names a path.
+  const preload = path.join(dir, 'denied.mjs');
+  fs.writeFileSync(
+    preload,
+    [
+      "import fs from 'node:fs';",
+      'const stat = fs.statSync;',
+      'fs.statSync = (file, ...rest) => {',
+      "  if (String(file).endsWith('settings.json')) throw Object.assign(new Error(`denied ${file}`), { code: process.env.FAIL_CODE });",
+      '  return stat(file, ...rest);',
+      '};',
+      '',
+    ].join('\n'),
+  );
+  const fail = (code) =>
+    run(dir, ['set', '--home', dir, '--five-hour', '50', FIVE_RESET], { node: ['--import', pathToFileURL(preload).href], env: { FAIL_CODE: code } });
+  const readFailed = (cause) => ({ status: 1, stdout: '', stderr: `record: read failed cause=${cause}\n` });
+  for (const [code, cause] of [['EACCES', 'EACCES'], ['EPERM', 'EPERM'], ['bad code', 'other'], [dir, 'other'], [undefined, 'other']]) {
+    assert.deepEqual(fail(code), readFailed(cause), String(code));
+  }
+  // A path that leads nowhere is still a folder that is no config folder.
+  for (const code of ['ENOENT', 'ENOTDIR']) assert.deepEqual(fail(code), refused('not a Claude config folder'), code);
+  assert.deepEqual(fs.readFileSync(fileOf(dir)), bytes);
+  assert.deepEqual(fs.readdirSync(path.dirname(fileOf(dir))), ['usage-claude.json']);
+});
+
 test('any_other_command_line_is_answered_with_the_usage', (t) => {
   const dir = profile(t);
   const five = ['--five-hour', '5', FIVE_RESET];

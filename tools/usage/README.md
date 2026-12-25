@@ -66,7 +66,11 @@ A failure is one line on standard error. With exit 2 the input was refused and n
 - `record: bad percent`
 - `record: bad reset time`: not such a time, or not after now.
 
-With exit 1, `record: write failed cause=<code>`: the file cannot be written, and the earlier one stays. `<code>` is the code of the system error, else `other`; neither the message of the error nor a path is printed.
+With exit 1 the command could not do its work, and the earlier usage file stays:
+- `record: read failed cause=<code>`: looking up `settings.json` in the config folder failed for another reason than a missing file, such as no permission to enter the folder (`EACCES`, `EPERM`). Nothing is written.
+- `record: write failed cause=<code>`: the usage file cannot be written.
+
+`<code>` is the code of the system error, else `other`; neither the message of the error nor a path is printed.
 
 ## Tests
 ```
