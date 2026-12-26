@@ -18,7 +18,8 @@
 // or starts a process checks it. A guard that runs out of time (a rule or the state lock overran, or a rule threw after
 // the deadline) is not an infrastructure failure: it answers deny, logs the rule guard-budget and exits 0.
 // Refusal: a rule that cannot inspect a call on purpose throws GuardRefusal. That is not an infrastructure failure either: it
-// answers deny in every mode, logs the rule guard-refusal and exits 0.
+// answers deny in every mode, logs the rule guard-refusal and exits 0. A refusal may carry the findings collected before it:
+// they are settled (logged and counted) as in any other run, and the answer is still the refusal's deny.
 // Run log: every run (allow, ask, deny, budget deny) appends one line to logs/runs.jsonl, so a guard that flags nothing still
 // shows it ran. logRun is exported for hooks that do not use runGuard. A failed write is noted on stderr and never fails the run:
 // the decision log is the fail-closed path.
@@ -56,12 +57,14 @@ class InfraFailure extends Error {}
 // subprocess it started was killed by its own timeout (a process cut short before the deadline is still an overrun).
 export class BudgetExceeded extends InfraFailure {}
 // The one way for a guard to refuse a call it will not let through unread. `reason` is logged, so it is fixed text with no
-// path and no program output; `message` and `recover` are only shown to the agent.
+// path and no program output; `message` and `recover` are only shown to the agent. `findings` (optional) maps a rule name of
+// this guard to what that rule had already found: without settling them, a refused call would never count towards the retry cap.
 export class GuardRefusal extends Error {
-  constructor(reason, message, recover = 'stop and ask the orchestrator.') {
+  constructor(reason, message, recover = 'stop and ask the orchestrator.', findings) {
     super(message);
     this.reason = reason;
     this.recover = recover;
+    this.findings = findings;
   }
 }
 
@@ -337,7 +340,14 @@ export async function runGuard({ name, rules, budgetMs = testBudgetMs() ?? DEFAU
     const modeOf = (rule) => (rule.enforce ? 'enforce' : configured(rule) ?? mode);
     // fixed denies first, then rules set to enforce in code or in guards.json, so an ask from another rule cannot hide their deny
     const rank = (f) => (f.rule.judge || f.rule.critical ? 0 : f.rule.enforce || configured(f.rule) === 'enforce' ? 1 : 2);
-    const findings = (await evaluate(rules, ctx, deadline)).sort((a, b) => rank(a) - rank(b));
+    let refusal; // a refusal that carries findings: they are settled below, then it is thrown again to answer
+    let found;
+    try { found = await evaluate(rules, ctx, deadline); } catch (e) {
+      if (!(e instanceof GuardRefusal) || !e.findings) throw e;
+      refusal = e;
+      found = rules.flatMap((rule) => (e.findings.has(rule.name) ? [{ ...e.findings.get(rule.name), rule }] : []));
+    }
+    const findings = found.sort((a, b) => rank(a) - rank(b));
 
     const log = (f, verdict, extra = {}) => writeLog({
       time: new Date().toISOString(),
@@ -358,6 +368,7 @@ export async function runGuard({ name, rules, budgetMs = testBudgetMs() ?? DEFAU
       ...extra,
     });
     const answer = (verdict, f, reason, recover) => {
+      if (refusal) return; // the refusal answers, whatever the findings settle to
       const text = `${reason} Recover: ${recover ?? f.recover ?? 'stop and ask the orchestrator.'}`;
       answered = verdict;
       respond(input, verdict, text);
@@ -376,7 +387,7 @@ export async function runGuard({ name, rules, budgetMs = testBudgetMs() ?? DEFAU
     for (const f of findings) {
       if (held && (f.verdict !== 'deny' || modeOf(f.rule) !== 'enforce')) continue;
       if (f.verdict === 'info') { log(f, 'info'); continue; }
-      if (f.rule.judge || f.rule.critical) { log(f, 'deny'); answer('deny', f, f.reason); return; }
+      if (f.rule.judge || f.rule.critical) { log(f, 'deny'); answer('deny', f, f.reason); break; } // nothing is held yet: this rank comes first
 
       const entryAt = config.allow.findIndex((a) => a.guard === name && a.rule === f.rule.name && typeof f.subject === 'string' && a.re.test(f.subject));
       const entry = config.allow[entryAt];
@@ -415,7 +426,8 @@ export async function runGuard({ name, rules, budgetMs = testBudgetMs() ?? DEFAU
         // an ownerOverCap rule keeps its own recover text, which names the owner allow line that still works at the cap
         const recover = f.rule.ownerOverCap && f.recover ? `stop retrying; ${f.recover}` : 'stop retrying and ask the orchestrator for the next step.';
         answer('deny', f, `This caller hit rule ${f.rule.name} ${REPEAT_CAP} or more times in this session: stop and ask the orchestrator.`, recover);
-        return;
+        held = undefined; // answered: the held ask must not answer too
+        break;
       }
       if (outcome === 'ceiling') {
         log(f, 'ask');
@@ -423,10 +435,11 @@ export async function runGuard({ name, rules, budgetMs = testBudgetMs() ?? DEFAU
         continue;
       }
       log(f, outcome);
-      if (outcome === 'deny') { answer('deny', f, f.reason); return; }
+      if (outcome === 'deny') { answer('deny', f, f.reason); held = undefined; break; }
       if (outcome === 'ask') held = () => answer('ask', f, f.reason);
     }
     held?.();
+    if (refusal) throw refusal;
   } catch (e) {
     if ((e instanceof BudgetExceeded || e instanceof GuardRefusal) && input) {
       try { // a failed decision-log write stays fail closed

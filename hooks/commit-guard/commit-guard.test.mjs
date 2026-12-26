@@ -360,11 +360,31 @@ test('a commit after a git init of the same command is refused with a clean mess
 // The folder not existing yet changes nothing: an ask would only be logged in log mode and the commit would pass uninspected.
 test('a commit after a git init in a folder that does not exist yet gets the same refusal, not the missing-folder ask', async () => {
   const shapes = ['cd <R>/new-dir && git init -q -b feat/x rp && git -C rp add a && git -C rp commit -m "feat: x"',
-    'git -C <R>/new-dir init && git -C <R>/new-dir commit -m "feat: x"'];
+    'git -C <R>/new-dir init && git -C <R>/new-dir commit -m "feat: x"', 'cd <R>/new-dir && git init && git commit -m "feat: x"'];
   for (const mode of ['log', 'enforce']) {
     for (const cmd of shapes) {
       const r = await send(cmd, { mode });
       refused(r, CLEAN_INIT, REFUSED.init, `${mode}: ${cmd}`);
+    }
+  }
+});
+
+// What the other commits of the command raise must still count: without it, retries never reach the cap and a later hatch
+// would get through. The order of the commits does not matter.
+test('a refusal for a missing folder still counts the findings of the other commits of the command', async () => {
+  const earlier = 'git commit --allow-empty -m "fix: as agreed"';
+  const refusing = 'git init new-dir && git -C new-dir commit --allow-empty -m "feat: x"';
+  for (const mode of ['shipped', 'enforce']) {
+    for (const cmd of [`${earlier} && ${refusing}`, `${refusing} && ${earlier}`]) {
+      const home = fs.mkdtempSync(path.join(root, 'home-'));
+      const call = (command) => send('', { mode, home, raw: JSON.stringify({ hook_event_name: 'PreToolUse', session_id: 'retries', cwd: REPO, tool_name: 'Bash', tool_input: { command } }) });
+      for (const n of [1, 2]) {
+        const r = await call(cmd);
+        assert.equal(r.decision?.permissionDecision, 'deny', `${mode} call ${n}: ${cmd}`);
+        assert.match(r.decision.permissionDecisionReason, CLEAN_INIT, `${mode} call ${n}: ${cmd}`);
+      }
+      const last = await call(`# kaizen-allow workflow-phrase: owner approved this wording\n${earlier}`);
+      assert.equal(problem(last, 'deny', 'workflow-phrase'), '', `${mode} call 3: ${cmd}`);
     }
   }
 });

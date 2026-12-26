@@ -44,7 +44,7 @@ runGuard({
     { name: 'allowable', check: (c) => has(c, 'ALLOWME') && { verdict: 'deny', reason: 'would be denied', subject: 'docs/readme.txt' } },
     { name: 'stated', check: (c) => (has(c, 'STATEBAD') ? { verdict: 'deny', reason: 'state check refused', state: '/private/folder' } : has(c, 'STATE') && { verdict: 'deny', reason: 'state check refused', state: 'git-error' }) },
     { name: 'noted', check: (c) => has(c, 'INFO') && { verdict: 'info', reason: 'worth a note' } },
-    { name: 'refuses', check: (c) => { if (has(c, 'REFUSE')) throw new guardCore.GuardRefusal('the call cannot be inspected', 'cannot inspect /private/folder', has(c, 'PLAIN') ? undefined : 'name the folder.'); } },
+    { name: 'refuses', check: (c) => { if (has(c, 'REFUSE')) throw new guardCore.GuardRefusal('the call cannot be inspected', 'cannot inspect /private/folder', has(c, 'PLAIN') ? undefined : 'name the folder.', has(c, 'FOUND') ? new Map([['bad-thing', { verdict: 'deny', reason: 'bad thing found' }]]) : undefined); } },
   ],
 });
 `);
@@ -163,6 +163,31 @@ test('a refusal comes before the allowlist and the hatch, settles no finding and
   assert.equal(decision(main).permissionDecision, 'deny');
   assert.deepEqual(logLines(home).map((l) => [l.rule, l.verdict, l.hatch]), Array(4).fill(['guard-refusal', 'deny', null]));
   assert.equal(fs.existsSync(statePath(home)), false);
+});
+
+// A rule may have found something before it had to refuse: those findings are settled as in any run, so retries stay counted.
+test('a refusal that carries findings settles them as usual and then answers with its own deny, which nothing lifts', () => {
+  const REFUSAL = 'cannot inspect /private/folder. Recover: name the folder.';
+  const key = 'fixture-guard|main|bad-thing';
+  for (const [home, verdict] of [[newHome(), 'would-deny'], [newHomeEnforced(), 'deny']]) {
+    const r = run(home, call('REFUSE FOUND'));
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual([decision(r).permissionDecision, decision(r).permissionDecisionReason], ['deny', REFUSAL]);
+    assert.deepEqual(logLines(home).map((l) => [l.rule, l.verdict]), [['bad-thing', verdict], ['guard-refusal', 'deny']]);
+    assert.deepEqual(JSON.parse(fs.readFileSync(statePath(home), 'utf8')), { denies: 1, hits: { [key]: 1 } });
+    assert.deepEqual(runLines(home).map((l) => l.verdict), ['deny']);
+  }
+  const home = newHomeEnforced();
+  const hatched = run(home, call('# kaizen-allow bad-thing: owner asked for it\nREFUSE FOUND'));
+  assert.equal(decision(hatched).permissionDecisionReason, REFUSAL);
+  assert.deepEqual(logLines(home).map((l) => [l.rule, l.verdict]), [['bad-thing', 'allow'], ['guard-refusal', 'deny']]);
+  const allowed = newHome();
+  enforce(allowed, { allow: [{ guard: 'fixture-guard', rule: 'guard-refusal', match: '.*', reason: 'never consulted' }] });
+  assert.equal(decision(run(allowed, call('REFUSE FOUND'))).permissionDecisionReason, REFUSAL);
+  const repeated = newHomeEnforced();
+  for (let i = 0; i < 3; i++) assert.equal(decision(run(repeated, call('REFUSE FOUND'))).permissionDecisionReason, REFUSAL);
+  assert.deepEqual(logLines(repeated).filter((l) => l.rule === 'bad-thing').map((l) => l.verdict), ['deny', 'deny', 'deny']);
+  assert.match(decision(run(repeated, call('BAD'))).permissionDecisionReason, /3 or more times/);
 });
 
 test('a refusal with no recover text gets the default one; one that cannot be logged exits 1 and prints no decision', () => {

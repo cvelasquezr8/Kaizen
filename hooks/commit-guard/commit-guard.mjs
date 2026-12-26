@@ -55,7 +55,7 @@ const NAMES = [
 
 // A commit the guard cannot inspect is refused: a deny the agent can act on, not a failed hook. `reason` is what gets
 // logged (fixed text); `message` may quote git and is only shown.
-const refusal = (reason, message) => new GuardRefusal(reason, message, 'fix what the reason names and run the commit again, or ask the orchestrator.');
+const refusal = (reason, message, findings) => new GuardRefusal(reason, message, 'fix what the reason names and run the commit again, or ask the orchestrator.', findings);
 
 // Only ENOENT means "not created yet"; any other stat error is not a missing folder and stays an error.
 function missing(dir) {
@@ -224,6 +224,11 @@ function analyze(ctx) {
   let cwd = typeof input.cwd === 'string' && input.cwd ? input.cwd : process.cwd();
   let moved = false; // a cd in the command changed the folder
   let inited = false; // a git init ran earlier in the command: the repository it creates does not exist yet when the guard looks
+  // A repository the same command creates with git init does not exist yet, so the commit cannot be inspected. It is refused
+  // (a deny in every mode, no hatch) with a message that says what to do.
+  const initWhy = 'the repository is created by a git init in this same command, so the commit cannot be inspected';
+  const initFail = (findings) => refusal(initWhy, `${initWhy}; run git init in its own call, then commit in a separate command`, findings);
+  let missingInit = false; // such a commit also has a folder that does not exist yet
   const tool = input.tool_name === 'PowerShell' ? 'PowerShell' : 'Bash';
   const parsed = parse(command, tool === 'PowerShell' ? 'powershell' : 'sh');
   for (const [k, c] of parsed.commands.entries()) {
@@ -243,13 +248,10 @@ function analyze(ctx) {
     // to inspect, and spawning git there would crash. The hook's own folder is not checked: if it is gone, that stays an error.
     // A Linux folder is not a Windows path, so it is not tested here: a missing one fails in git inside WSL, an error as well.
     const gone = wsl ? '' : dirs.length && !missing(cwd) ? '-C folder' : moved && missing(cwd) ? 'cd target' : '';
-    // A repository the same command creates with git init does not exist yet, so the commit cannot be inspected. It is refused
-    // (a deny in every mode, no hatch) with a message that says what to do, also when its folder does not exist yet: an ask would
-    // only be logged in log mode and the commit would pass uninspected.
-    const initWhy = 'the repository is created by a git init in this same command, so the commit cannot be inspected';
-    const initFail = () => refusal(initWhy, `${initWhy}; run git init in its own call, then commit in a separate command`);
     if (gone && missing(dir)) {
-      if (inited) throw initFail();
+      // After a git init this is refused too: an ask would only be logged in log mode and the commit would pass uninspected.
+      // The refusal waits for the other commits, so what they raise still counts towards the retry cap.
+      if (inited) { missingInit = true; continue; }
       add('missing-folder', 'ask', `The folder ${gone} does not exist yet, so the commit cannot be inspected.`, 'create the folder before the commit and commit in a separate command, or ask the owner.');
       fold();
       continue;
@@ -360,6 +362,7 @@ function analyze(ctx) {
     const key = normalizePath(top);
     fold(certain && certain === dir ? (process.platform === 'win32' || process.platform === 'darwin' ? key.toLowerCase() : key) : undefined);
   }
+  if (missingInit) throw initFail(found);
   return found;
 }
 
