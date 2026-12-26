@@ -109,8 +109,9 @@ export const PROMISES = [
     } },
   { id: 'estimate', label: 'estimate recorded', question: 'Why is there no estimate for this finished task?',
     check(row, ctx) {
-      const t = rowsOf(ctx, row.id, KINDS.task).find((r) => typeof r.estimate === 'number' || typeof r.estimate?.wallMs === 'number');
-      return t ? hit(VERIFIED, `ledger:${t.n} ${typeof t.estimate === 'number' ? t.estimate : Math.round(t.estimate.wallMs / 60000)} min`, [t.n, t.estimate]) : hit(MISSING, 'no task row with an estimate', rowsOf(ctx, row.id, KINDS.task).map((r) => r.n));
+      // An estimate written after the fact is no estimate: a backfilled row does not count (the ledger stores "yes").
+      const t = rowsOf(ctx, row.id, KINDS.task).find((r) => !r.backfilled && (typeof r.estimate === 'number' || typeof r.estimate?.wallMs === 'number'));
+      return t ? hit(VERIFIED, `ledger:${t.n} ${typeof t.estimate === 'number' ? t.estimate : Math.round(t.estimate.wallMs / 60000)} min`, [t.n, t.estimate]) : hit(MISSING, 'no task row with an estimate written before the work (a backfilled row does not count)', rowsOf(ctx, row.id, KINDS.task).map((r) => r.n));
     } },
   { id: 'real-time', label: 'real time', question: 'Why can the real time of this finished task not be read?',
     check(row, ctx) {
@@ -120,7 +121,9 @@ export const PROMISES = [
       if (r && r.actual && r.actual !== 'n/a') return hit(VERIFIED, `METRICS-REPORT.md:${r.n} ${r.actual}`, [r.actual]);
       const h = ctx.history?.get(row.id);
       if (typeof h?.wallMs === 'number') return hit(VERIFIED, `metrics history ${Math.round(h.wallMs / 60000)} min`, [h.wallMs]);
-      if (r || h) return hit(UNKNOWN, r ? `METRICS-REPORT.md:${r.n} actual wall n/a` : 'metrics history has no wall time', [r?.actual ?? null, h?.wallMs ?? null]);
+      // No value: the fingerprint is the same whichever source said so, so a report that turns stale or fresh brings no
+      // task back.
+      if (r || h) return hit(UNKNOWN, r ? `METRICS-REPORT.md:${r.n} actual wall n/a` : 'metrics history has no wall time', []);
       return metricsCurrent(ctx) ? hit(MISSING, 'no measure row and no time in the metrics report or history', []) : hit(UNKNOWN, 'no current metrics report and no history read', []);
     } },
   { id: 'tokens', label: 'tokens', question: 'Why can the tokens of this finished task not be read?',
@@ -131,7 +134,7 @@ export const PROMISES = [
       if (n) return hit(VERIFIED, `METRICS-REPORT.md:${n}`, [n]);
       const h = ctx.history?.get(row.id);
       if (h?.tokens > 0) return hit(VERIFIED, `metrics history ${h.tokens} tokens`, [h.tokens]);
-      if (h) return hit(UNKNOWN, 'metrics history found no tokens for the task (sessions untagged or transcripts gone)', [h.tokens ?? null]);
+      if (h) return hit(UNKNOWN, 'metrics history found no tokens for the task (sessions untagged or transcripts gone)', []);
       return metricsCurrent(ctx) ? hit(MISSING, 'no measure row and no tokens in the metrics report or history', []) : hit(UNKNOWN, 'no current metrics report and no history read', []);
     } },
   { id: 'validator-cost', label: 'validator cost', question: 'Why is the cost of validating this task not on record?',
@@ -157,7 +160,9 @@ export const PROMISES = [
       if (l) {
         return l.note === 'none' && signals.length ? hit(MISSING, `ledger:${l.n} lesson is none but the task has a signal (${signals.join(', ')})`, [l.n, l.note, signals]) : hit(VERIFIED, `ledger:${l.n} ${String(l.note).slice(0, 40)}`, [l.n, l.note, signals]);
       }
-      const line = logOf(ctx, row.id).find((x) => /\blessons?( for [^:]{1,40})?:/i.test(x.l));
+      // The Log line must name the task and hold `Lesson:` itself; `Lesson for <other task>:` or a quoted `lessons:`
+      // subject is no lesson of this task.
+      const line = logOf(ctx, row.id).find((x) => /\blesson:/i.test(x.l));
       if (line) return hit(VERIFIED, `TODO.md:${line.n}`, [line.n, line.l]);
       return hit(MISSING, signals.length ? `no lesson, and the task has a signal (${signals.join(', ')})` : 'no lesson row and no Lesson line in the Log', [signals]);
     } },
@@ -166,7 +171,9 @@ export const PROMISES = [
       const f = filesOf(ctx, row.id).find(isValidatorFile);
       if (f) return hit(VERIFIED, `audits/${row.id}-${f}`, [f]);
       const cell = row.text.trim().replace(/^\|/, '').split(/(?<!\\)\|/)[2]?.trim() ?? '';
-      return cell && /pass|ok\b|exit 0|->/i.test(cell) ? hit(VERIFIED, `board:${row.line} Validator cell`, [cell]) : hit(MISSING, 'no validator report file and no result in the Validator cell', [cell]);
+      // A result in the cell, case-sensitive and by whole word: a lowercase ok, or a word that only holds the letters
+      // (bypass, TOKEN, passing), is not one.
+      return cell && /\b(pass|PASS|OK)\b|exit 0|->/.test(cell) ? hit(VERIFIED, `board:${row.line} Validator cell`, [cell]) : hit(MISSING, 'no validator report file and no result in the Validator cell', [cell]);
     } },
   { id: 'tier-audits', label: 'audits of the risk tier present', question: 'Which audits of its risk tier did this task get, and where are they?',
     check(row, ctx) {
@@ -252,12 +259,14 @@ export function repeatedWork(ctx, from, to) {
   return REPEAT_PHRASES.map(([phrase, re]) => ({ phrase, lines: lines.filter((x) => re.test(x.l)).map((x) => x.n) })).filter((x) => x.lines.length >= REPEAT_MIN);
 }
 
-// `--since auto`: new closes are read from the date of the last index line of the item (a run or a skip), and from
-// LEAD_DAYS back when the item has no index yet.
+// `--since auto`: new closes are read from the date of the last real run of the item. A skip never moves the start:
+// closes that arrive a few at a time must add up until a run can sample them. Before any real run the start is
+// LEAD_DAYS before the first skip line, or before today when the item has no index line at all, so it does not slide.
 export function autoSince(index, date) {
-  const last = index.map((r) => r.date).filter((d) => /^\d{4}-\d\d-\d\d$/.test(d ?? '')).at(-1);
-  if (last) return last;
-  const d = new Date(`${date}T00:00:00Z`);
+  const dates = (kind) => index.filter((r) => r.kind === kind).map((r) => r.date).filter((d) => /^\d{4}-\d\d-\d\d$/.test(d ?? ''));
+  const lastRun = dates('run').at(-1);
+  if (lastRun) return lastRun;
+  const d = new Date(`${dates('skip')[0] ?? date}T00:00:00Z`);
   d.setUTCDate(d.getUTCDate() - LEAD_DAYS);
   return d.toISOString().slice(0, 10);
 }
@@ -276,15 +285,29 @@ export function leadWindow(index, date) {
   return { from: d.toISOString().slice(0, 10), to: date };
 }
 
-// One ready board row per promise under the threshold. Printed for the session that reads the report; no board is
-// ever written by this tool.
-export function boardRows(percents, date, reportName) {
-  return percents.filter((p) => p.pct < ROW_THRESHOLD).map((p, i) => `| 🆕 SPOT-${date}-${i + 1} Spot check: ${p.label} at ${p.pct}% (${p.ok} of ${p.of} sampled tasks) | pending | | new; audits/surprise/${reportName}; ${p.question} | ${date} |`);
+// The method's own item is the one whose folder name holds "Kaizen", or the folder named with --method-item; every
+// other item is a project.
+export const isMethodItem = (item, named) => (named ? item === named : /kaizen/i.test(item));
+// Where the answer to a repeated-work lead goes. Work that repeats inside a project gets a hook, script or skill of
+// that project, kept on this installation and never published with the method; only the method's own repeated work
+// is answered in Kaizen itself. The tool names the destination and builds nothing.
+export const leadAnswer = (methodItem) => (methodItem ? 'the answer to a lead is a hook, script or skill in Kaizen' : 'the answer to a lead is a project hook, script or skill, local to this installation of Kaizen and never published');
+
+// Ready board rows: one per promise under the threshold, and one for the repeated-work leads when there are any.
+// Printed for the session that reads the report; no board is ever written by this tool.
+export function boardRows(percents, date, reportName, leads = [], methodItem = false) {
+  const base = reportName.replace(/\.md$/, '');
+  const rows = percents.filter((p) => p.pct < ROW_THRESHOLD).map((p, i) => `| 🆕 ${base}-${i + 1} Spot check: ${p.label} at ${p.pct}% (${p.ok} of ${p.of} sampled tasks) | pending | | new; audits/surprise/${reportName}; ${p.question} | ${date} |`);
+  if (leads.length) {
+    const top = [...leads].sort((a, b) => b.lines.length - a.lines.length).slice(0, 3).map((l) => l.phrase).join(', ');
+    rows.push(`| 🆕 ${base}-R Spot check: ${leads.length} repeated-work lead${leads.length === 1 ? '' : 's'} in the Log (${top}) | pending | | new; audits/surprise/${reportName}; ${leadAnswer(methodItem)} | ${date} |`);
+  }
+  return rows;
 }
 
 const cellOf = (v) => (v.verdict === MISSING ? `${MISSING} ${v.where}` : `${v.verdict} ${v.where}`).replace(/\|/g, '/');
 
-export function buildReport({ date, seed, item, counts, sample, verdicts, percents, leads, window, rows, reportName, skippedIds }) {
+export function buildReport({ date, seed, item, counts, sample, verdicts, percents, leads, window, rows, reportName, skippedIds, methodItem = false }) {
   const lines = [
     `# Spot check ${date}: ${item}`,
     '',
@@ -321,13 +344,13 @@ export function buildReport({ date, seed, item, counts, sample, verdicts, percen
     '',
     '## Repeated work',
     '',
-    `Phrases found on ${REPEAT_MIN} or more Log lines dated ${window.from} to ${window.to}. Each is a lead, not a conclusion: read the lines, then ask why no skill, script or hook does this work.`,
+    `Phrases found on ${REPEAT_MIN} or more Log lines dated ${window.from} to ${window.to}. Each is a lead, not a conclusion: read the lines, then ask why no skill, script or hook does this work. Where it does repeat, ${leadAnswer(methodItem)}.`,
     '',
     ...(leads.length ? ['| Phrase | Lines | Where |', '| --- | --- | --- |', ...leads.map((l) => `| ${l.phrase} | ${l.lines.length} | ${l.lines.slice(0, 12).map((n) => `TODO.md:${n}`).join(', ')}${l.lines.length > 12 ? ', ...' : ''} |`)] : ['None found.']),
     '',
     '## Board rows to add',
     '',
-    ...(rows.length ? [`One row per promise under ${ROW_THRESHOLD}%. The tool printed them and wrote no board; the hub adds the ones it accepts.`, '', ...rows] : ['None.']),
+    ...(rows.length ? [`One row per promise under ${ROW_THRESHOLD}%, and one for the repeated-work leads when there are any. The tool printed them and wrote no board; the hub adds the ones it accepts.`, '', ...rows] : ['None.']),
     '',
     '## What this check cannot see',
     '',

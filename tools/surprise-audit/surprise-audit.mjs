@@ -9,7 +9,7 @@ import crypto from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { record } from '../metrics/ledger.mjs';
-import { MIN_DRAWABLE, autoSince, logLine, boardRows, buildReport, drawSample, drawable, evaluate, indexPath, leadWindow, loadItem, percentsOf, readIndex, repeatedWork } from './sample.mjs';
+import { MIN_DRAWABLE, ROW_THRESHOLD, autoSince, isMethodItem, logLine, boardRows, buildReport, drawSample, drawable, evaluate, indexPath, leadWindow, loadItem, percentsOf, readIndex, repeatedWork } from './sample.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const KAIZEN = path.resolve(HERE, '..', '..');
@@ -18,7 +18,7 @@ const RECENT = 10;
 const USAGE = `usage: node surprise-audit.mjs pick [--seed N] [--items-root DIR] [--item DIR] [--task ID] [--json]
        node surprise-audit.mjs run [--seed N] [--items-root DIR] [--item DIR] [--task ID] [--sample P] [--date YYYY-MM-DD] [--timeout-min M]
        node surprise-audit.mjs report --brief FILE --verdict FILE --vendor validator
-       node surprise-audit.mjs sample [--seed N] [--items-root DIR] [--item DIR] [--date YYYY-MM-DD] [--since YYYY-MM-DD|auto] [--repo DIR]... [--no-history] [--dry-run] [--json]
+       node surprise-audit.mjs sample [--seed N] [--items-root DIR] [--item DIR] [--date YYYY-MM-DD] [--since YYYY-MM-DD|auto] [--repo DIR]... [--method-item NAME] [--no-history] [--dry-run] [--json]
        node surprise-audit.mjs next-time [--seed N] [--now ISO]
        node surprise-audit.mjs window [--now ISO]
        node surprise-audit.mjs check <item>/audits/surprise
@@ -28,7 +28,7 @@ exit: 0 ok or PASS, 4 FAIL report written (sample: a promise under its threshold
 export const CATALOG = [
   { id: 'plan-gate', name: 'Plan gate', sources: [{ file: 'CORE.md', heading: 'Planning gate (Item lane)' }, { file: 'method/plan-judge.md', heading: 'Plan judge rubric' }, { file: 'method/plan-judge.md', heading: 'When the plan judge is skipped' }],
     checks: ['The plan of this task (feature document or plan file in the item) exists and every task in it has one runnable validator command and an Expected line.',
-      'A plan judge report is saved in the item and its total from `plan-lint --score` (with `--verdicts` when the report lists cutting findings) is 90 or more, or an accepted exception for this plan is recorded in the item, or the plan\'s Log records `plan judge skipped: <reason>` where the reason holds for this plan: every task corrects a finding that a finding verifier already CONFIRMED, or the plan\'s risk tier is low.',
+      'A plan judge report is saved in the item and the plan is approved by it: the hard gates pass, every confirmed cutting finding is fixed and a blind recheck finds the fixes in place (the score is advice), or an accepted exception for this plan is recorded in the item, or the plan\'s Log records `plan judge skipped: <reason>` where the reason holds for this plan: every task corrects a finding that a finding verifier already CONFIRMED, or the plan\'s risk tier is low.',
       'Every task of the plan carries a risk flag (normal or high).'] },
   { id: 'done-means', name: 'Task close (Done means)', sources: [{ file: 'CORE.md', heading: 'Done means' }],
     checks: ['The task validator ran and its output is recorded (board Validator cell, log or a saved file).',
@@ -354,7 +354,7 @@ function runCodex(brief, itemDir, rawFile, timeoutMs) {
 
 function parseArgs(argv) {
   const o = { _: [] };
-  const valued = new Set(['--seed', '--items-root', '--item', '--task', '--sample', '--date', '--timeout-min', '--brief', '--verdict', '--vendor', '--now', '--since']);
+  const valued = new Set(['--seed', '--items-root', '--item', '--task', '--sample', '--date', '--timeout-min', '--brief', '--verdict', '--vendor', '--now', '--since', '--method-item']);
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--json' || a === '--dry-run' || a === '--no-history') o[a.slice(2)] = true;
@@ -423,10 +423,10 @@ function check(dir) {
   return problems.length ? 1 : 0;
 }
 
-// The rows of `metrics history` for one item, or null when the command fails: tokens and time are then UNKNOWN.
-function historyOf(itemDir) {
-  const r = spawnSync(process.execPath, [path.join(KAIZEN, 'tools', 'metrics', 'metrics.mjs'), 'history', '--json', '--root', path.dirname(itemDir)], { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, timeout: 10 * 60e3 });
-  try { return JSON.parse(r.stdout).rows.filter((h) => h.item === path.basename(itemDir)); } catch { return null; }
+// The rows of `metrics history` for an items root, or null when the command fails: tokens and time are then UNKNOWN.
+function historyOf(itemsRoot) {
+  const r = spawnSync(process.execPath, [path.join(KAIZEN, 'tools', 'metrics', 'metrics.mjs'), 'history', '--json', '--root', itemsRoot], { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, timeout: 10 * 60e3 });
+  try { return JSON.parse(r.stdout).rows; } catch { return null; }
 }
 
 // The spot check: a seeded sample of closed tasks against the promises of a finished task. See sample.mjs.
@@ -449,8 +449,18 @@ function sample(o) {
     dirs = names.filter((e) => e.isDirectory() && /^\d{3} - /.test(e.name)).map((e) => path.join(root, e.name)).sort();
     if (!dirs.length) throw new Usage(`no item folder in ${root}`);
   }
+  // Tokens and time come from the item's metrics report while it is newer than the last close; else from the history
+  // command, read once per items root and before the draw, so the draw and the verdicts see the same evidence.
+  const histories = new Map();
+  const historyFor = (dir) => {
+    const root = path.dirname(dir);
+    if (!histories.has(root)) histories.set(root, historyOf(root));
+    const rows = histories.get(root);
+    return rows ? rows.filter((h) => h.item === path.basename(dir)) : null;
+  };
   const load = (dir) => {
     const ctx = loadItem(dir, { repos });
+    if (!ctx.report.fresh && !o['no-history']) { const rows = historyFor(dir); if (rows) ctx.history = new Map(rows.map((h) => [h.task, h])); }
     const index = readIndex(dir);
     // --since limits the new closes only: a task that comes back after its fix keeps its old date.
     const since = o.since === 'auto' ? autoSince(index, date) : o.since;
@@ -475,8 +485,6 @@ function sample(o) {
   const item = path.basename(it.dir);
   const population = [...it.fresh, ...it.returned].sort((a, b) => a.line - b.line);
   const picked = drawSample(population, rng);
-  // Tokens and time come from the item's metrics report while it is newer than the last close; else from history.
-  if (!it.ctx.report.fresh && !o['no-history']) { const rows = historyOf(it.dir); if (rows) it.ctx.history = new Map(rows.map((h) => [h.task, h])); }
   const verdicts = picked.flatMap((row) => evaluate(row, it.ctx));
   const percents = percentsOf(verdicts, picked.length);
   const window = leadWindow(it.index, date);
@@ -487,7 +495,8 @@ function sample(o) {
   const dir = surpriseDir(it.dir);
   let reportName = `SPOT-${date}.md`;
   let text;
-  const build = () => { const rows = boardRows(percents, date, reportName); text = buildReport({ date, seed, item, counts: { fresh: it.fresh.length, returned: it.returned.length }, sample: picked, verdicts, percents, leads, window, rows, reportName, skippedIds }).text; return rows; };
+  const methodItem = isMethodItem(item, o['method-item']);
+  const build = () => { const rows = boardRows(percents, date, reportName, leads, methodItem); text = buildReport({ date, seed, item, counts: { fresh: it.fresh.length, returned: it.returned.length }, sample: picked, verdicts, percents, leads, window, rows, reportName, skippedIds, methodItem }).text; return rows; };
   let rows = build();
   if (!o['dry-run']) {
     fs.mkdirSync(dir, { recursive: true });
@@ -500,7 +509,7 @@ function sample(o) {
     const index = [{ kind: 'run', date, seed, report: reportName, population: population.map((r) => r.id), sample: picked.map((r) => r.id) }, ...verdicts.map((v) => ({ kind: 'verdict', date, report: reportName, ...v }))];
     fs.appendFileSync(indexPath(it.dir), index.map((r) => `${JSON.stringify(r)}\n`).join(''));
   }
-  const exit = rows.length ? 4 : 0;
+  const exit = percents.some((p) => p.pct < ROW_THRESHOLD) ? 4 : 0;
   const forLog = o['dry-run'] ? null : logLine({ date, seed, item, sampleSize: picked.length, populationSize: population.length, percents, reportName, exit });
   if (o.json) console.log(JSON.stringify({ seed, item, date, population: population.map((r) => r.id), fresh: it.fresh.length, returned: it.returned.length, sample: picked.map((r) => r.id), verdicts, percents: percents.map(({ id, ok, of, pct }) => ({ id, ok, of, pct })), leads, rows, report: o['dry-run'] ? null : reportName, logLine: forLog }));
   else {

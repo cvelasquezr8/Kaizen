@@ -114,7 +114,9 @@ test('picker: the plan gate reads the plan judge file and accepts a logged skip 
     { file: 'method/plan-judge.md', heading: 'Plan judge rubric' },
     { file: 'method/plan-judge.md', heading: 'When the plan judge is skipped' },
   ]);
-  for (const part of [/90 or more/, /accepted exception/, /Log records `plan judge skipped: <reason>`/, /already CONFIRMED/, /risk tier is low/]) assert.match(gate.checks[1], part);
+  for (const part of [/hard gates pass/, /every confirmed cutting finding is fixed/, /blind recheck finds the fixes in place/, /score is advice/, /accepted exception/, /Log records `plan judge skipped: <reason>`/, /already CONFIRMED/, /risk tier is low/]) assert.match(gate.checks[1], part);
+  // Approval no longer rests on a score.
+  assert.doesNotMatch(gate.checks[1], /90 or more/);
   assert.match(readRule(kaizen, gate.sources[2]), /plan judge skipped: /);
 });
 
@@ -677,6 +679,91 @@ test('spot: repeated work: a phrase on three or more Log lines of the window is 
   assert.match(section, /lead/i);
 });
 
+test('spot: repeated work: one ready row per run names where the answer to a lead goes, by project or method item', async () => {
+  const { isMethodItem } = await import('./sample.mjs');
+  const log = ['- 2026-01-25 hub: installed copy synced by hand.', '- 2026-01-26 hub: ledger rows typed by hand.', '- 2026-01-27 hub: board row fixed by hand.'];
+  const lead = (out) => out.split(/\r?\n/).filter((l) => /^\| 🆕 SPOT-[0-9-]+-R /.test(l));
+  // A project item: the answer is a project hook, local to this installation, never one published with the method.
+  const project = makeSpotRoot(24, log);
+  const p = cli(spotArgs(project.dir));
+  assert.deepEqual(lead(p.out), ['| 🆕 SPOT-2026-02-03-R Spot check: 1 repeated-work lead in the Log (by hand) | pending | | new; audits/surprise/SPOT-2026-02-03.md; the answer to a lead is a project hook, script or skill, local to this installation of Kaizen and never published | 2026-02-03 |']);
+  assert.deepEqual(parseBoard(['| Task | State | Validator | Detail | Updated |', '|---|---|---|---|---|', ...lead(p.out)].join('\n')).map((x) => [x.id, x.state]), [['SPOT-2026-02-03-R', 'pending']]);
+  const report = fs.readFileSync(path.join(project.dir, 'audits', 'surprise', 'SPOT-2026-02-03.md'), 'utf8');
+  assert.match(/## Repeated work[\s\S]*?(?=\n## )/.exec(report)[0], /a project hook, script or skill, local to this installation of Kaizen and never published/);
+  assert.match(/## Board rows to add[\s\S]*?(?=\n## )/.exec(report)[0], /SPOT-2026-02-03-R /);
+  // The method's own item: the answer goes in Kaizen. By folder name, or named with --method-item.
+  const method = makeSpotRoot(24, log);
+  const m = cli([...spotArgs(method.dir), '--method-item', '200 - Gamma', '--dry-run']);
+  assert.match(lead(m.out)[0], /; the answer to a lead is a hook, script or skill in Kaizen \| 2026-02-03 \|$/);
+  assert.doesNotMatch(lead(m.out)[0], /never published/);
+  assert.equal(isMethodItem('000 - Kaizen'), true);
+  assert.equal(isMethodItem('007 - kaizen tools'), true);
+  assert.equal(isMethodItem('015 - Alvis'), false);
+  assert.equal(isMethodItem('015 - Alvis', '015 - Alvis'), true);
+  assert.equal(isMethodItem('000 - Kaizen', '015 - Alvis'), false);
+  // No lead, no such row.
+  const quiet = makeSpotRoot(24);
+  assert.deepEqual(lead(cli([...spotArgs(quiet.dir), '--dry-run']).out), []);
+});
+
+// S2
+test('spot: sample draw: closes that a skipped run could not sample stay in the next --since auto population', () => {
+  const { dir } = makeSpotRoot(0);
+  const board = (k) => fs.writeFileSync(path.join(dir, 'STATUS.md'), ['| Task | State | Validator | Detail | Updated |', '|---|---|---|---|---|', ...Array.from({ length: k }, (_, i) => `| Q${i + 1} Task | done | v -> pass | d | 2026-05-0${4 + Math.floor(i / 4)} |`), ''].join('\n'));
+  let last;
+  for (let d = 0; d < 5; d++) { board(4 * (d + 1)); last = cli(['sample', '--item', dir, '--seed', '3', '--date', `2026-05-0${4 + d}`, '--since', 'auto', '--no-history']); }
+  assert.ok(spotIndex(dir).some((r) => r.kind === 'run'), `20 closes in five days and no task audited: ${last.out}`);
+});
+
+test('spot: sample draw: before any real run the --since auto start counts from the first skip, so it never slides', () => {
+  const { dir } = makeSpotRoot(0);
+  // One close every two days from 2026-05-01: Q1 on the 1st, Q2 on the 3rd, ... A run on each close date.
+  const dateOf = (i) => `2026-05-${String(1 + 2 * i).padStart(2, '0')}`;
+  const board = (k) => fs.writeFileSync(path.join(dir, 'STATUS.md'), ['| Task | State | Validator | Detail | Updated |', '|---|---|---|---|---|', ...Array.from({ length: k }, (_, i) => `| Q${i + 1} Task | done | v -> pass | d | ${dateOf(i)} |`), ''].join('\n'));
+  const outs = [];
+  for (let i = 0; i < 10; i++) { board(i + 1); outs.push(cli(['sample', '--item', dir, '--seed', '3', '--date', dateOf(i), '--since', 'auto', '--no-history']).out); }
+  // Nine skips whose count grows by one, then the tenth close makes a real run of ten.
+  for (let i = 0; i < 9; i++) assert.match(outs[i], new RegExp(`sample skipped \\(${i + 1} closed tasks`), outs[i]);
+  assert.match(outs[9], /population=10 \(fresh 10, returned 0\) sample=3: /);
+});
+
+// S3
+test('spot: sample draw: a failed task whose evidence did not change stays out when the first run read metrics history', () => {
+  const { dir } = makeSpotRoot(40);
+  const old = new Date('2025-12-01T00:00:00Z');
+  fs.utimesSync(path.join(dir, 'METRICS-REPORT.md'), old, old);
+  fs.writeFileSync(path.join(dir, 'metrics', 'ledger.jsonl'), Array.from({ length: 40 }, (_, i) => JSON.stringify({ kind: 'close', time: '2026-01-28T10:00:00.000Z', task: `G${i + 1}`, tier: 'low' })).join('\n') + '\n');
+  const run = (seed, date) => cli(['sample', '--item', dir, '--seed', String(seed), '--date', date]).out;
+  assert.match(run(5, '2026-02-03'), /population=40 \(fresh 40, returned 0\)/);
+  assert.match(run(6, '2026-02-04'), /sample skipped \(0 closed tasks to draw from/);
+  // The same holds when the metrics report is fresh again on the next run, and stale again on the one after.
+  const now = new Date();
+  fs.utimesSync(path.join(dir, 'METRICS-REPORT.md'), now, now);
+  assert.match(run(7, '2026-02-05'), /sample skipped \(0 closed tasks to draw from/);
+  fs.utimesSync(path.join(dir, 'METRICS-REPORT.md'), old, old);
+  assert.match(run(8, '2026-02-06'), /sample skipped \(0 closed tasks to draw from/);
+});
+
+// S4
+test('spot: promises: a lesson for another task, a quoted commit subject and a backfilled estimate keep no promise', () => {
+  const { dir } = makeSpotRoot(10, ['- 2026-01-02 G2 closed. Lesson for G99: archive first.', '- 2026-01-04 G4 closed. Pending: "lessons: first retirement review".']);
+  fs.appendFileSync(path.join(dir, 'metrics', 'ledger.jsonl'), JSON.stringify({ kind: 'task', time: '2026-01-02T10:00:00.000Z', task: 'G2', backfilled: true, estimate: { wallMs: 600000 } }) + '\n' + JSON.stringify({ kind: 'task', time: '2026-01-04T10:00:00.000Z', task: 'G4', backfilled: 'yes', estimate: { wallMs: 600000 } }) + '\n');
+  const bad = new Set();
+  const seen = new Set();
+  for (let seed = 1; seed <= 16; seed++) for (const v of JSON.parse(cli(['sample', '--item', dir, '--seed', String(seed), '--date', '2026-02-03', '--no-history', '--dry-run', '--json']).out).verdicts) if (['G2', 'G4'].includes(v.task) && ['lesson', 'estimate'].includes(v.promise)) { seen.add(v.task); if (v.verdict === 'VERIFIED') bad.add(`${v.task} ${v.promise}`); }
+  assert.deepEqual([...seen].sort(), ['G2', 'G4']);
+  assert.deepEqual([...bad], []);
+});
+
+test('spot: promises: the validator output needs a result in the cell, not a bare ok or an owner quote', () => {
+  const { dir } = makeSpotRoot(0);
+  const cells = { V1: 'ok', V2: 'owner approved ("ok sigamos")', V3: 'pre-commit hook', V4: '`node t.mjs` -> 5 pass 0 fail', V5: 'checks OK', V6: '`node t.mjs` exit 0', V7: 'suite PASS', V8: 'looked at it', V9: 'n/a', V10: '' };
+  fs.writeFileSync(path.join(dir, 'STATUS.md'), ['| Task | State | Validator | Detail | Updated |', '|---|---|---|---|---|', ...Object.entries(cells).map(([id, c]) => `| ${id} Task | done | ${c} | d | 2026-01-05 |`), ''].join('\n'));
+  const got = {};
+  for (let seed = 1; seed <= 60 && Object.keys(got).length < 10; seed++) for (const v of JSON.parse(cli(['sample', '--item', dir, '--seed', String(seed), '--date', '2026-02-03', '--no-history', '--dry-run', '--json']).out).verdicts) if (v.promise === 'validator-output') got[v.task] = v.verdict;
+  assert.deepEqual(got, { V1: 'MISSING', V2: 'MISSING', V3: 'MISSING', V4: 'VERIFIED', V5: 'VERIFIED', V6: 'VERIFIED', V7: 'VERIFIED', V8: 'MISSING', V9: 'MISSING', V10: 'MISSING' });
+});
+
 test('spot: window: exit 0 inside Monday to Friday 08:00 to 17:00 local, 5 outside, 2 on a bad date', () => {
   const at = (d) => cli(['window', '--now', d.toISOString()]);
   assert.equal(at(new Date(2026, 2, 4, 8, 0)).code, 0);
@@ -695,4 +782,13 @@ test('spot: sample with an items root draws one item among those with ten or mor
   fs.writeFileSync(path.join(a.root, '201 - Delta', 'STATUS.md'), ['| Task | State | Validator | Detail | Updated |', '|---|---|---|---|---|', '| D1 One | done | v | d | 2026-01-02 |', ''].join('\n'));
   for (const seed of [1, 2, 3, 4]) assert.match(cli(['sample', '--items-root', a.root, '--seed', String(seed), '--date', '2026-02-03', '--no-history', '--dry-run']).out, /item=200 - Gamma population=24/);
   assert.equal(cli(['sample', '--date', '2026-02-03']).code, 2);
+});
+
+test('spot: promises: the validator output counts whole words only, so bypass, TOKEN or passing are no result', () => {
+  const { dir } = makeSpotRoot(0);
+  const cells = { W1: 'bypass noted', W2: 'TOKEN stored', W3: 'passing soon', W4: 'OKAY', W5: '3 pass', W6: 'PASS', W7: 'all OK.', W8: 'x -> y', W9: 'ended with exit 0', W10: 'compass' };
+  fs.writeFileSync(path.join(dir, 'STATUS.md'), ['| Task | State | Validator | Detail | Updated |', '|---|---|---|---|---|', ...Object.entries(cells).map(([id, c]) => `| ${id} Task | done | ${c} | d | 2026-01-05 |`), ''].join('\n'));
+  const got = {};
+  for (let seed = 1; seed <= 60 && Object.keys(got).length < 10; seed++) for (const v of JSON.parse(cli(['sample', '--item', dir, '--seed', String(seed), '--date', '2026-02-03', '--no-history', '--dry-run', '--json']).out).verdicts) if (v.promise === 'validator-output') got[v.task] = v.verdict;
+  assert.deepEqual(got, { W1: 'MISSING', W2: 'MISSING', W3: 'MISSING', W4: 'MISSING', W5: 'VERIFIED', W6: 'VERIFIED', W7: 'VERIFIED', W8: 'VERIFIED', W9: 'VERIFIED', W10: 'MISSING' });
 });
