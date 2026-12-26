@@ -997,3 +997,18 @@ test('PowerShell: a hash key or a switch label named class does not hide a publi
     "foreach ($f <# c #> in git push) { $f }",
   ]) assert.equal(verdictOf(send(command, { ...PS, mode: 'enforce' })), 'deny', command);
 });
+
+test('the body of `function name { ... }` is read: a publish in it is found', () => {
+  for (const [command, rule] of [
+    ['function g { git push origin main; }; g', 'push'],
+    ['function g { git "$@"; }; g push origin main', 'unreadable'],
+    ['bash -c "function g { git push origin main; }; g"', 'push'],
+    ['function g () for i do git push origin main; done; g x', 'unreadable'],
+  ]) {
+    const r = send(command, { mode: 'enforce' });
+    assert.ok(r.log.some((l) => l.rule === rule && l.verdict === 'deny'), `${command}: ${r.log.map((l) => l.rule)}`);
+    assert.equal(verdictOf(r), 'deny', command);
+  }
+  // an array element is data: nothing is defined and nothing is published
+  assert.equal(verdictOf(send('words=(function git push)', { mode: 'enforce' })), 'allow');
+});

@@ -28,6 +28,12 @@
 // PowerShell groups: the list above reads `( )` and `@( )` as plain text. What a second reading adds, one that takes each group as a command
 // line of its own and keeps it as one argument of the outer command, comes after it, marked `grouped: true`. It never changes
 // an entry or `unknown` and never adds a command that moves the folder. `groups = false` gives the first reading alone.
+// Function definitions in sh: where a bare `function` comes first (or behind `if`, `then`, `{`, `time` ...), with a plain name and the
+// start of a body in the same command, that command stays as it was read and the body command that shares its words
+// (`function g { git push; }`) is read again on its own, with its `depth` counted from the definition's. Those come last of all, so
+// none takes the place of another command; a guard therefore judges it in the folder the line ends in. Any other `function` is a word
+// like the rest, as is one inside `name=( )` or another `(` glued to a word, right after it, inside `[[ ]]` or inside `${ }`.
+// Past MAX_DEPTH definitions inside one another, or where the body is `for x do cmd`, the body is not read and the line is unknown.
 // shortcut: variables are never expanded (a word keeps its raw text, `$HOME` included), `$'..'` quoting and PowerShell
 // here-strings outside a group are read as plain words, and `bash <<EOF` is the only stdin-fed shell; upgrade when a corpus case needs it.
 import { parseHatch } from './guard-core.mjs';
@@ -36,6 +42,7 @@ const MAX_DEPTH = 4;
 const ASSIGN = /^[A-Za-z_]\w*=/;
 const KEYWORDS = new Set(['if', 'then', 'elif', 'else', 'do', 'while', 'until', '!', '{', '}', 'fi', 'done', 'esac']);
 const PASS = new Set(['env', 'command', 'exec', 'nohup', 'time', 'builtin']); // run the next command as it is
+const BEFORE_FN = new Set(['if', 'then', 'elif', 'else', 'do', 'while', 'until', '!', '{', 'time']); // the shell still takes a keyword after these
 const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'ash']);
 // Programs that run another command line this parser cannot read.
 const UNREADABLE = new Set(['xargs', 'sudo', 'su', 'doas', 'ssh', 'watch', 'timeout', 'nice', 'setsid', 'stdbuf', 'busybox', 'ionice', 'taskset', 'chroot', 'unbuffer', 'start', 'start-process', 'invoke-expression', 'iex', 'invoke-command', 'icm']);
@@ -66,6 +73,19 @@ const PS_QUOTED = new RegExp(`${PS_OPAQUE.source}|${PS_TOKEN.source}`, 'gi');
 // backreference), so a long run of comment marks is not retried in every possible split.
 const PS_GAP = String.raw`(?:\s|\x60\n|<#[\s\S]*?#>|#[^\n]*)*`;
 const PS_FOREACH = new RegExp(String.raw`^(?=(${PS_GAP}))\1\$(?:\{[^}]*\}|[\w:]+)(?=(${PS_GAP}))\2(?<![\w:])in(?=\s)`, 'i');
+
+// What follows the keyword `function` in a definition: a plain name, an optional `()` and a compound command, here or on a later line.
+// Bash takes line continuations out before it reads a word, so one may stand inside the name, the `[[` or the reserved word, and
+// `{` is the keyword before any metacharacter.
+const CONT = String.raw`(?:\\\n)*`;
+const NAME = String.raw`[^\s'"\x60\\$;&|()<>]`;
+const COMPOUND = ['if', 'for', 'while', 'until', 'case', 'select'].map((w) => [...w].join(CONT)).join('|');
+const FN_BODY = new RegExp(String.raw`(?:[ \t]|\\\n)+(?!#)${NAME}(?:${CONT}${NAME})*(?!${CONT}${NAME})(?:(?:[ \t]|\\\n)*\([ \t]*\))?(?:\s|\\\n|#[^\n]*(?![^\n]))*(?:\{(?=${CONT}[\s;&|()<>])|\((?![ \t\n]*\))|\[${CONT}\[(?=${CONT}\s)|(${COMPOUND})(?!${CONT}(?!\\\n)[^\s;|&()<>]))`, 'yd'); // group 1 = the reserved word
+// After the `for` or `select` that starts a body: its name, `do`, and a command on the same line with no separator before it. That
+// command is not read.
+const LOOP_DO = new RegExp(String.raw`(?:[ \t]|\\\n)+${NAME}(?:${CONT}${NAME})*(?:[ \t]|\\\n)+d${CONT}o(?!${CONT}(?!\\\n)[^\s;|&()<>])(?=(?:[ \t]|\\\n)*[^\s#;|&()\\])`, 'y');
+const EMPTY_PARENS = /\((?:[ \t]|\\\n)*\)/y;
+const GROUP_AFTER = new Set([...BEFORE_FN, 'for', 'coproc']); // where one of these is a keyword, a `(` glued to it opens a group
 
 const programName = (w) => w.replace(/^.*[\\/]/, '').toLowerCase().replace(/\.(exe|cmd|bat|com)$/, '');
 
@@ -186,7 +206,7 @@ export function gitArgs(argv) {
   return { sub: argv[i], rest: argv.slice(i + 1), dirs, gitDir, workTree };
 }
 
-const blank = () => ({ words: [], lit: [], cuts: [], esc: [], at: [], items: [], after: '', sub: false, redirects: [], heredocs: [], subs: [], op: '' });
+const blank = () => ({ words: [], lit: [], cuts: [], esc: [], at: [], items: [], fns: new Set(), lead: 0, after: '', sub: false, redirects: [], heredocs: [], subs: [], op: '' });
 const dynamic = (w, shell) => (shell === 'sh' ? /[$`]/ : shell === 'powershell' ? /^\$/ : /%/).test(w);
 
 // Index just past the heredoc that starts at `<<` in t (its body and closing delimiter line), or i + 2 when it has no delimiter.
@@ -252,6 +272,11 @@ function split(input, shell, groups, inGroup) {
   let classNext = ''; // the last word of a `class` header whose { has not come yet, or ''
   const inClass = () => blocks.at(-1) === 'class' || blocks.at(-1) === 'member';
   let parens = 0; // ( ) groups the command is inside
+  // Where sh takes no keyword: inside a `(` glued to a word (an array, a pattern), counted up to its own `)`; inside `[[ ]]`; inside `${ }`.
+  let inert = 0;
+  let cond = null; // the `parens` level an open `[[` was read at
+  let param = 0;
+  const loops = new Set(); // where a `for` or `select` stands that starts a body and whose first command is not read
   let piped = false; // the command before the `|` just read
   let dyn = false; // the word in progress holds something the shell would expand
   let cuts = []; // where the word in progress has an unquoted PowerShell comma
@@ -274,6 +299,23 @@ function split(input, shell, groups, inGroup) {
       cur.esc.push(escd);
       cur.at.push(began);
       cur.items.push(group && group.to === word.length ? literalsOf(word.slice(0, group.from), group.text) : null);
+      // `cur.lead` counts the first words that leave the next one where the shell still takes a keyword: bare openers and the
+      // `function name` of a definition. A `function` there, with a name and a body after it, is kept by where it starts.
+      const bare = () => s.slice(began, i).replaceAll('\\\n', '') === word;
+      if (cond !== null) { if (word === ']]' && bare()) cond = null; }
+      else if (sh && !inert && !param && !cur.redirects.length && cur.lead === cur.words.length - 1
+        && (word === 'function' || word === '[[' || BEFORE_FN.has(word)) && bare()) {
+        FN_BODY.lastIndex = i;
+        let head;
+        if (word === '[[') cond = parens;
+        else if (word !== 'function') cur.lead += 1;
+        else if ((head = FN_BODY.exec(s))) {
+          cur.fns.add(began);
+          cur.lead += 2;
+          LOOP_DO.lastIndex = FN_BODY.lastIndex;
+          if (/^(?:for|select)$/.test(head[1]?.replaceAll('\\\n', '')) && LOOP_DO.test(s)) loops.add(head.indices[1][0]);
+        }
+      }
     }
     group = null;
     word = null;
@@ -380,7 +422,19 @@ function split(input, shell, groups, inGroup) {
         continue;
       }
     }
-    if (c === '#' && !(shell === 'cmd') && word === null) { while (i < s.length && s[i] !== '\n') i++; continue; }
+    if (c === '#' && !(shell === 'cmd') && word === null) {
+      // Inside `${ }`, inside the parentheses of a `[[ ]]`, or right after the `(` or `|` of a pattern, bash reads this `#` as text.
+      // The rest of the line is skipped here all the same, so what it closes is closed: a state left open would silence every
+      // later definition.
+      const text = sh && (param > 0 || (cond !== null && parens > cond) || s[i - 1] === '|' || (s[i - 1] === '(' && s[i - 2] !== '='));
+      for (; i < s.length && s[i] !== '\n'; i++) {
+        if (!text) continue;
+        if (param && s[i] === '}') param--;
+        else if (inert && s[i] === ')') inert--;
+        else if (s.startsWith(']]', i)) cond = null;
+      }
+      continue;
+    }
     if (c === esc) {
       const n = s[i + 1];
       if (n !== undefined && n !== '\n') { add(n); escd ||= ps; }
@@ -419,6 +473,13 @@ function split(input, shell, groups, inGroup) {
       i++;
       continue;
     }
+    if (sh && c === '$' && s[i + 1] === '{' && s[i - 1] !== '$') { // `${`, not the `{` after `$$`
+      param++;
+      add('${');
+      dyn = true;
+      i += 2;
+      continue;
+    }
     if (shell !== 'cmd' && (c === '$' || (sh && c === '`'))) {
       const r = substAt(s, i, sh, pairs);
       if (r) { takeSubst(r, true); continue; }
@@ -441,8 +502,17 @@ function split(input, shell, groups, inGroup) {
     }
     if (s.startsWith('&&', i) || s.startsWith('||', i)) { end(s.slice(i, i + 2)); i += 2; continue; }
     if (c === ';' || c === '|' || c === '&' || (sh && (c === '(' || c === ')'))) {
+      // A `(` glued to a word opens an array or a pattern, not a group, unless the word is a reserved one or the name of a
+      // definition, or the `()` is empty. Read before end() takes the word.
+      EMPTY_PARENS.lastIndex = i;
+      const glued = sh && c === '(' && word !== null
+        && !(cur.lead > cur.words.length || (cur.lead === cur.words.length && GROUP_AFTER.has(word)) || word === 'in' || (!word.endsWith('=') && EMPTY_PARENS.test(s)));
       end(c);
+      if (c === ')' && cond === parens) cond = null; // a `)` nothing opened since: that `[[` was the pattern of a `case`
       if (c === '(') parens++; else if (c === ')' && parens > 0) parens--;
+      if (c === '(' && !param && (inert || glued)) inert++;
+      // the word after an array or a pattern is an argument
+      else if (c === ')' && !param && inert && !--inert) cur.lead = -1;
       i++;
       continue;
     }
@@ -495,11 +565,14 @@ function split(input, shell, groups, inGroup) {
     if (ps && c === '{' && s[i - 1] !== '$' && s[i - 1] !== '@') { end(); blocks.push(classNext ? 'class' : inClass() ? 'member' : 'code'); classNext = ''; i++; continue; }
     if (ps && c === '}' && blocks.length) { end(); blocks.pop(); classNext = ''; i++; continue; }
     if (ps && c === ',') cuts.push((word ?? '').length);
+    if (param && c === '}') param--;
     dyn ||= dynamic(c, shell);
     add(c);
     i++;
   }
   end();
+  // the header itself, or the command after its `()` or line break: the one that holds the words nothing reads
+  if (loops.size) for (const c of cmds) c.loop = c.at.some((a) => loops.has(a));
   return cmds;
 }
 
@@ -596,8 +669,14 @@ function handle(raw, shell, depth, via, out, wsl) {
     // WSLENV on the wsl command itself can carry any variable (GIT_DIR ...) into Linux, so that wsl is not read either.
     const exec = name === 'wsl' && !Object.keys(env).some((k) => k.toUpperCase() === 'WSLENV') ? wslExec(argv, literal, shell, raw.esc.slice(skip)) : null;
     const cannot = UNREADABLE.has(name) || (name === 'wsl' && !exec);
-    const cmd = { argv, name, env, redirects: raw.redirects, heredocs: raw.heredocs, depth, shell, via, sub: raw.sub || depth > 0, literal, cuts: raw.cuts.slice(skip), op: raw.op, keywords, wsl: wsl ?? null, unreadable: unreadable || dynamic(argv[0], shell) || cannot };
+    // a definition whose body starts among the words of this command, after `function` and the name
+    const defines = argv.length > 2 && argv[0] === 'function' && Boolean(raw.fns?.has(raw.at?.[skip]));
+    // a body `for x do cmd` / `select x do cmd`, whose first command is not read, or a definition nested past the depth limit
+    const unread = Boolean(raw.loop) || (defines && out.nest >= MAX_DEPTH);
+    const cmd = { argv, name, env, redirects: raw.redirects, heredocs: raw.heredocs, depth, shell, via, sub: raw.sub || depth > 0, literal, cuts: raw.cuts.slice(skip), op: raw.op, keywords, wsl: wsl ?? null, unreadable: unreadable || dynamic(argv[0], shell) || cannot || unread };
     out.commands.push(cmd);
+    if (unread) out.unknown ??= 'a function definition cannot be read';
+    else if (defines) readBody(raw, skip + 2, shell, depth, via, out, wsl);
     if (dynamic(argv[0], shell)) out.unknown ??= 'the command name is built at run time';
     else if (cannot) out.unknown ??= `${name} runs a command line that cannot be read`;
     else if (exec) {
@@ -609,6 +688,20 @@ function handle(raw, shell, depth, via, out, wsl) {
     } else for (const item of unwrap(cmd, out)) walk(item.text, item.shell, depth + 1, name, out, wsl);
   }
   for (const sub of raw.subs) walk(sub.group ?? sub, shell, depth + 1, 'subst', out, wsl, sub.group !== undefined);
+}
+
+// Reads the words of a definition's header from `from` on as the first command of its body, into `out.hidden`. Its substitutions
+// were read with the header. The depth is counted from the header's: the command listed before it does not run it.
+function readBody(raw, from, shell, depth, via, out, wsl) {
+  const [words, lit, cuts, esc, at] = [raw.words, raw.lit, raw.cuts, raw.esc, raw.at].map((list) => list.slice(from));
+  const { commands } = out;
+  const start = out.hidden.length;
+  out.commands = out.hidden;
+  out.nest++;
+  handle({ ...raw, words, lit, cuts, esc, at, subs: [] }, shell, depth, via, out, wsl);
+  out.nest--;
+  out.commands = commands;
+  if (commands !== out.hidden) for (const c of out.hidden.slice(start)) c.depth -= depth;
 }
 
 function walk(text, shell, depth, via, out, wsl, inGroup) {
@@ -633,11 +726,15 @@ function added(first, grouped) {
 
 export function parse(command, shell = 'sh', groups = true) {
   const read = (withGroups) => {
-    const out = { groups: withGroups, commands: [], unknown: null };
+    const out = { groups: withGroups, commands: [], hidden: [], nest: 0, unknown: null };
     walk(typeof command === 'string' ? command : '', shell, 0, '', out, null);
     return out;
   };
-  let { commands, unknown } = read(false);
-  if (groups && (shell === 'powershell' || commands.some((c) => c.shell === 'powershell'))) commands = commands.concat(added(commands, read(true).commands));
-  return { hatch: parseHatch(command), commands, unknown };
+  let { commands, hidden, unknown } = read(false);
+  if (groups && (shell === 'powershell' || commands.concat(hidden).some((c) => c.shell === 'powershell'))) {
+    const again = read(true);
+    commands = commands.concat(added(commands, again.commands));
+    hidden = hidden.concat(added(hidden, again.hidden));
+  }
+  return { hatch: parseHatch(command), commands: commands.concat(hidden), unknown };
 }

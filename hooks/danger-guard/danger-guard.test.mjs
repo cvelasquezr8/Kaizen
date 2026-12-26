@@ -1777,3 +1777,16 @@ test('PowerShell: a process kill inside a class method body is still denied', as
     }
   }
 });
+
+test('the body of `function name { ... }` is read: a push or delete in it is found, and a cd in it does not move the folder of what follows', async () => {
+  for (const [command, rule] of [
+    ['function g { git push origin main; }; g', 'push'],
+    ['function g { rm -rf <R>/data; }; g', 'recursive-delete'],
+    ['function g { cd <S>; }; rm -rf data', 'recursive-delete'],
+  ]) assert.equal(problem(await send(command), 'deny', rule), '', command);
+  // a case pattern, an array element or a word behind `env` defines nothing: the line has no finding
+  for (const command of ['case "$1" in\n  function) ls ;;\nesac', 'kinds=(function class)\nls', 'env function g { git push origin main; }']) {
+    const r = await send(command);
+    assert.deepEqual([r.status, r.decision, r.log.map((l) => l.rule)], [0, null, []], command);
+  }
+});

@@ -1116,3 +1116,11 @@ test('PowerShell: a location command inside a group does not take a later commit
     assert.deepEqual(results.map((r, i) => (problem(r, 'deny', 'workflow-phrase') ? `${mode} ${commands[i]}: ${problem(r, 'deny', 'workflow-phrase')}` : '')).filter(Boolean), []);
   }
 });
+
+test('the body of `function name { ... }` is read: a commit in it is judged, and a cd in it does not move the folder of what follows', async () => {
+  for (const command of [
+    'function g { git commit -m x; }; g',
+    'bash -c "function g { git commit -m x; }; g"',
+    'function g { cd <R>; }; git commit -m x',
+  ]) assert.equal(problem(await send(command), 'deny', 'commit-format'), '', command);
+});

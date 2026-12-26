@@ -748,6 +748,212 @@ function literals(file) {
   return texts;
 }
 
+// `function name { x; ... }`: `x` shares the words of the definition's header, so it is listed again on its own, after every other command.
+test('[function] the body of a `function` definition is read; the header stays as it was and the hidden command comes last', () => {
+  for (const [line, want] of [
+    ['function g { git push origin main; }; g', ['function g { git push origin main', 'g', 'git push origin main']],
+    ['function g { git "$@"; }; g push origin main', ['function g { git $@', 'g push origin main', 'git $@']],
+    ['function g { git commit -m x; }; g', ['function g { git commit -m x', 'g', 'git commit -m x']],
+    ['function g() { git push origin main; }; g', ['function g', 'git push origin main', 'g']],
+    ['function g {\n  git push origin main\n}\ng', ['function g {', 'git push origin main', 'g']],
+    ['function g ( git push origin main ); g', ['function g', 'git push origin main', 'g']],
+    ['function g if true; then git push origin main; fi; g', ['function g if true', 'git push origin main', 'g', 'true']],
+    ['function g if git push origin main; then :; fi', ['function g if git push origin main', ':', 'git push origin main']],
+    ['bash -c "function g { git push origin main; }; g"', ['bash -c <function g { git push origin main; }; g>', 'function g { git push origin main', 'g', 'git push origin main']],
+    ['function a { function b { git push; }; b; }; a', ['function a { function b { git push', 'b', 'a', 'function b { git push', 'git push']],
+    ['function g { rm -rf a; }; rm -rf b', ['function g { rm -rf a', 'rm -rf b', 'rm -rf a']],
+    ['func\\\ntion g { git push; }', ['function g { git push', 'git push']],
+    ['! function g { git push; }', ['function g { git push', 'git push']],
+    ['time function g { git push; }', ['function g { git push', 'git push']],
+    ['{ function g { git push; }; }', ['function g { git push', 'git push']],
+    ['if :; then function g { git push; }; fi', [':', 'function g { git push', 'git push']],
+    ['case x in x) function g { git push; };; esac', ['case x in x', 'function g { git push', 'git push']],
+    ['kinds=(a b); function g { git push; }', ['a b', 'function g { git push', 'git push']],
+  ]) {
+    const r = parse(line);
+    assert.deepEqual(shown(r), want, line);
+    assert.equal(r.unknown, null, line);
+  }
+  const inner = parse('bash -c "function g { git push origin main; }; g"').commands.at(-1);
+  assert.deepEqual([inner.depth, inner.via, inner.sub, inner.keywords], [0, 'bash', true, ['{']]);
+  assert.ok(shown(parse('function g { bash <<EOF\ngit push\nEOF\n}')).includes('git push'), 'a heredoc of the hidden command is read');
+});
+
+test('[function] every command of a `name() { ... }` body is also a command of the `function name { ... }` form, field by field', () => {
+  for (const body of [
+    'git push origin main', 'X=1 git commit -m x && ls', 'git push > out | cat', 'rm a; rm b', 'cat < in', 'echo $(git push)',
+    'bash -c "git push"', 'cd /x && git commit -m x', 'wsl --exec git push', 'sudo git push', 'time git push', 'git "$x"',
+  ]) {
+    const named = parse(`g() { ${body}; }`);
+    const keyword = parse(`function g { ${body}; }`);
+    const listed = new Set(keyword.commands.map((c) => JSON.stringify(c)));
+    assert.ok(named.commands.length > 1, body);
+    for (const c of named.commands.slice(1)) assert.ok(listed.has(JSON.stringify(c)), `${body}: ${show(c)}`);
+    assert.equal(keyword.unknown, named.unknown, body);
+  }
+});
+
+test('[function] a `function` that is quoted, escaped, an argument, a pattern or plain text defines nothing', () => {
+  for (const line of [
+    "'function' g { git push; }", '"function" g { git push; }', '\\function g { git push; }', 'function"" g { git push; }',
+    'echo function g { git push; }', 'grep -e function f', "echo 'function g { git push; }'", 'cat <<EOF\nfunction g { git push; }\nEOF',
+    '# function g { git push; }', 'ls function',
+  ]) {
+    const r = parse(line);
+    assert.ok(!shown(r).includes('git push'), line);
+    assert.equal(r.unknown, null, line);
+  }
+});
+
+// Bash defines nothing in any of these lines, so nothing is hidden: they read as if `function` were any other word.
+test('[function] a `function` that is not the first word of a whole definition header adds nothing and leaves the line readable', () => {
+  for (const [line, want] of [
+    ['case "$1" in\n  function) git push ;;\nesac', ['case $1 in', 'function', 'git push']],
+    ['case "$1" in\n  class|function) git push ;;\nesac', ['case $1 in', 'class', 'function', 'git push']],
+    ['case "$1" in\n  (function) git push ;;\nesac', ['case $1 in', 'function', 'git push']],
+    ['kinds=(function class)\ngit push', ['function class', 'git push']],
+    ['words=(function git push)', ['function git push']],
+    ['words=(function g { x )', ['function g { x']],
+    ['words=(\n  function g if\n)', ['function g if']],
+    ['words+=(function g case x)', ['words+=', 'function g case x']],
+    ['function', ['function']],
+    ['function; git push', ['function', 'git push']],
+    ['function g', ['function g']],
+    ['function g git push', ['function g git push']],
+    ['function g ()', ['function g']],
+    ['function g # { \ngit push', ['function g', 'git push']],
+    ['function $x { git push; }', ['function $x { git push']],
+    ['function "g" { git push; }', ['function g { git push']],
+    ['function g {git push; }', ['function g {git push']],
+    ['bash -c "function g git push"', ['bash -c <function g git push>', 'function g git push']],
+    ['X=1 function g { git push; }', ['function g { git push']],
+    ['env function g { git push; }', ['function g { git push']],
+    ['command function g { git push; }', ['function g { git push']],
+    ['builtin function g { git push; }', ['function g { git push']],
+    ['nohup function g { git push; }', ['function g { git push']],
+    ['exec function g { git push; }', ['function g { git push']],
+    ['>out function g { git push; }', ['function g { git push']],
+    ["'!' function g { git push; }", ['function g { git push']],
+  ]) {
+    const r = parse(line);
+    assert.deepEqual(shown(r), want, line);
+    assert.equal(r.unknown, null, line);
+    assert.ok(!r.commands.some((c) => c.name === 'function' && c.unreadable), line);
+  }
+});
+
+test('[function] every header form with a body on its line is a definition, and nesting has a limit', () => {
+  for (const line of [
+    'function g\n{\n  git push\n}', 'function g()\n# c\n{ :; }', 'function g # note\n{ :; }', 'function g (\n:\n)', 'function g ( ) { :; }',
+    'function g for x in a; do :; done', 'function g ((1))', 'function g [[ -n x ]]', 'function a-b.c::d { :; }', 'function g case x in x) :;; esac',
+  ]) assert.equal(parse(line).unknown, null, line);
+  // definitions nested past the parser's depth limit: the line is unknown, not read without end
+  const nested = parse('function g { '.repeat(5000) + 'git push; }');
+  assert.ok(nested.unknown);
+  assert.ok(nested.commands.length < 10 && nested.commands.at(-1).unreadable);
+});
+
+// The group reading has to reach the hidden command too. Not recorded for the last test of this file, for the reason given below.
+test('[function] a PowerShell group in the body of a `function` is read from sh', () => {
+  assert.ok(shown(parseLine('function g { powershell -c "Write-Output (git push)"; }; g')).includes('git push'));
+});
+
+test('[function] a definition nested inside `bash -c` keeps one depth', () => {
+  const inner = parse('bash -c "function a { function b { git push; }; b; }"').commands.at(-1);
+  assert.deepEqual([show(inner), inner.depth], ['git push', 0]);
+});
+
+// Not recorded for the last test of this file: it takes the reading without groups as the start of the list, and here what the
+// groups add comes before the hidden command, which is last of all.
+test('[function] in PowerShell what the groups add comes before the hidden command of a `bash -c` text', () => {
+  const list = shown(parseLine('bash -c "function g { rm a; }"; Write-Output (rm b)', 'powershell'));
+  assert.ok(list.includes('rm b'), list.join(' | '));
+  assert.equal(list.at(-1), 'rm a');
+});
+
+// Bash takes `{` or a reserved word as the start of a body before any metacharacter, and takes a line continuation out first.
+test('[function] every way bash starts a body is read', () => {
+  for (const line of [
+    'function g {</dev/null git push origin main; }; g',
+    'function g {>/dev/null git push origin main; }; g',
+    'function g {>>/dev/null git push origin main; }; g',
+    'function g {&>/dev/null git push origin main; }; g',
+    'function g {<<<x git push origin main; }; g',
+    'function g {\\\n git push origin main; }; g',
+    'function g {\\\n\\\n</dev/null git push origin main; }; g',
+    'function g\\\nk {</dev/null git push origin main; }; gk',
+    'function g i\\\nf git push origin main; then :; fi; g',
+    'function g if\\\n git push origin main; then :; fi; g',
+    'function g whi\\\nle git push origin main; do break; done; g',
+  ]) {
+    const r = parse(line);
+    assert.ok(shown(r).includes('git push origin main'), line);
+    assert.equal(r.unknown, null, line);
+  }
+  assert.ok(shown(parse('function g [\\\n[ -n x ]]')).includes('[[ -n x ]]'));
+  // a loop whose `do` has no separator before its first command: that command cannot be read, so the line says so
+  for (const line of [
+    'function g for i do git push origin main; done; g x', 'function g select i do git push origin main; done',
+    'function g () for i do git push origin main; done; g x', 'function g\nfor i do git push origin main; done; g x',
+    'function g () select i do git push origin main; done; g x', 'function g() # c\nfor i \\\ndo git push origin main; done',
+  ]) {
+    const r = parse(line);
+    assert.ok(r.unknown, line);
+    // the mark is on the command that holds the unread words, so a guard that looks at them sees it
+    assert.ok(r.commands.some((c) => c.unreadable && c.argv.includes('origin')), line);
+  }
+  // with a separator the command is read
+  const read = parse('function g () for i\ndo git push origin main; done; g x');
+  assert.ok(shown(read).includes('git push origin main'));
+  assert.equal(read.unknown, null);
+  assert.equal(parse('function g for i do\n:\ndone').unknown, null);
+});
+
+// Bash reads a `#` inside `${ }`, an extglob pattern or a regex as text, while the parser skips the rest of that line, closer and all.
+// What it waits for must not stay open: each of these lines defines the function and runs the push in bash.
+test('[function] a definition stays one after a `${ }`, `[[ ]]` or pattern whose closer is not seen', () => {
+  const c = 'function g {</dev/null git push origin main; }; g';
+  for (const line of [
+    `echo \${x:- #}\n${c}`, `echo \${x:-;#}; :\n${c}`, `echo \${x#(#)}\n${c}`,
+    `[[ x =~ ^(#|$) ]] || :\n${c}`, `[[ x == @(a|#*) ]] || :\n${c}`, `case x in @(#*)) :;; esac\n${c}`, `case x in @(a|#*)) :;; esac\n${c}`, `echo !(#*)\n${c}`,
+    // inside the parentheses of a condition a `#` after a blank is text too
+    `[[ x =~ ( #|$) ]] || :\n${c}`, `[[ x == @(a| #*) ]] || :\n${c}`,
+    // `[[` as the pattern of a `case` opens no condition
+    `case x in\n [[) :;; esac; ${c}`, `case x in a|[[) :;; esac; ${c}`, `(case x in\n[[) :;; esac); ${c}`,
+  ]) assert.ok(shown(parse(line)).includes('git push origin main'), line);
+  // in an array a `#` after a blank or after its `(` is a comment to bash too: the array stays open over it
+  const f = 'function g { git push origin main';
+  for (const line of [`a=( # (x)\n${f} )`, `a=(# (x)\n${f} )`]) assert.ok(!shown(parse(line)).includes('git push origin main'), line);
+});
+
+// Bash defines nothing in these: `function` is an element of an array, a word after it, or text of a pattern, a condition or an expansion.
+test('[function] a `function` inside an array, a glued parenthesis, `[[ ]]` or `${ }`, or right after an array, is a word like the rest', () => {
+  const f = 'function g { git push origin main';
+  for (const line of [
+    `a=( @(x|y) ${f} )`, `a=( *.!(js) ${f} )`, `a=(x\n+(y)\n${f}\n)`, 'kws=( ?(x) function name if for while )', `a=( !(js) *(y) ${f} )`,
+    `kinds=(a b) ${f}`, `a=(1 2) ${f}`, `kws+=( x) ${f}`, `a=() ${f}`,
+    `[[ $l =~ (${f}) ]]`, `[[ $l == @(${f}) ]]`, `[[ x == @( ${f} ) ]]`, `[[ x == @(y|${f} ) ]]`, `[[ -n x && ( ${f} ) ]]`,
+    `echo \${l#(${f})}`, `echo \${l/(${f} )/x}`, `echo \${x:-; ${f} }`, `echo \${x#a | ${f} }`, `echo \${x:-\n${f} }`,
+    `ls @(${f} )`, `ls a!(b|${f} )`, `ls *(${f} )`, `ls !(${f} )`,
+  ]) {
+    const r = parse(line);
+    assert.deepEqual(shown(r), shown(parse(line.replace('function', 'funktion'))).map((c) => c.replace('funktion', 'function')), line);
+    assert.equal(r.unknown, null, line);
+  }
+});
+
+// Each of these runs the push in bash, so none of what the test above sets aside may reach them.
+test('[function] a real group, or a definition after an array, a condition or an expansion, stays a definition', () => {
+  const c = 'function g { git push origin main; }; g';
+  for (const line of [
+    `( ${c} )`, `echo [[; ${c}`, `[[ -n x ]] && ${c}`, `if [[ -n x ]]; then ${c}; fi`, `[[ -n x ]]\n${c}`, `[[ x == @(a) ]] || :; ${c}`,
+    `echo \${x}; ${c}`, `echo "\${x}" \${y:-z}; ${c}`, `echo \\\${; ${c}`, `echo $\${x}; ${c}`, `echo $\${; ${c}`, `a=(x y); ${c}`, `a=(x y)\n${c}`, `a=(); ${c}`,
+    `for((i=0;i<1;i++)) do ${c}; done`, `case x in(x) ${c};; esac`, `case x in @(x)) ${c};; esac`, `case x in x@(a)) :;; *) ${c};; esac`,
+    `f() { ${c}; }; f`, `f(){ ${c}; }; f`, `if(${c}) then :; fi`, `while(${c}; false) do :; done`, `{(${c}); }`, `time(${c})`,
+    `!(${c})`, `! (${c})`, `ls @(x); ${c}`, 'function a(function b { git push origin main; }; b); a',
+  ]) assert.ok(shown(parse(line)).includes('git push origin main'), line);
+});
+
 // Last in the file: it checks what the tests above parsed, and every literal of install-gate's tests, whose lines run in a guard process.
 test('[ps-group] the reading without groups comes first and untouched; what the groups add follows, marked', () => {
   const gate = literals('../install-gate/install-gate.test.mjs');
