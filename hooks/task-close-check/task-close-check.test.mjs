@@ -730,7 +730,7 @@ function complianceWorld(t, { without = ['codex'], closed = false, readme = sync
   return { ...w, dir, home, kaizenRoot: stubRoot(t, checks), log: path.join(home, 'logs', 'compliance.jsonl') };
 }
 const runCompliance = (w, input, env = {}) => {
-  const base = { ...process.env, KAIZEN_ITEMS_ROOT: w.root, KAIZEN_GUARD_HOME: w.home, KAIZEN_ROOT: w.kaizenRoot };
+  const base = { ...process.env, KAIZEN_ITEMS_ROOT: w.root, KAIZEN_GUARD_HOME: w.home, KAIZEN_ROOT: w.kaizenRoot, KAIZEN_METRICS_GATE: 'off' };
   delete base.KAIZEN_COMPLIANCE;
   return spawnSync(process.execPath, [script], { input: JSON.stringify(input), encoding: 'utf8', env: { ...base, ...env } });
 };
@@ -1313,7 +1313,7 @@ function gateWorld(t, { rows = [gateRow('T1')], reports = BOTH, switchText = swi
   return { ...w, dir, home, kaizenRoot: stubRoot(t), log: path.join(home, 'logs', 'compliance.jsonl') };
 }
 const runGate = (w, { input = w.input(), env = {}, hook = script, preload } = {}) => {
-  const base = { ...process.env, KAIZEN_ITEMS_ROOT: w.root, KAIZEN_GUARD_HOME: w.home, KAIZEN_ROOT: w.kaizenRoot };
+  const base = { ...process.env, KAIZEN_ITEMS_ROOT: w.root, KAIZEN_GUARD_HOME: w.home, KAIZEN_ROOT: w.kaizenRoot, KAIZEN_METRICS_GATE: 'off' };
   delete base.KAIZEN_COMPLIANCE;
   delete base.KAIZEN_ROLE;
   const load = preload ? ['--import', pathToFileURL(preload).href] : [];
@@ -2015,4 +2015,224 @@ fs.readdirSync = (dir, ...rest) => {
   assert.equal(l.status, 0, l.stderr);
   assert.ok(gateFailed(l)[0].endsWith(RETRY), l.stderr);
   assert.deepEqual(writtenRows(blind), []);
+});
+
+// Metrics rule: a done row without its estimate and audit rows in the item ledger sends back the session that worked on it.
+const ALPHA = '001 - Alpha';
+const slashed = (p) => p.replaceAll('\\', '/');
+const METRICS_TOOL = slashed(fileURLToPath(new URL('../../tools/metrics/metrics.mjs', import.meta.url)));
+const METRICS_LAST = 'Record the rows named above with the commands given, then stop.';
+const gapOf = (w, id, what, rest) => `task-close-check: metrics of ${id} in ${ALPHA} missing: ${what}: run node "${METRICS_TOOL}" record "${slashed(w.dir)}" ${rest}`;
+const noEstimate = (w, id = 'T1') => gapOf(w, id, 'no estimate in minutes', `task task=${id} type=<type> backfilled=yes estimate='{"activeMs":null,"wallMs":<minutes x 60000>,"tokens":null,"costUsd":null}'`);
+const noAudit = (w, id = 'T1') => gapOf(w, id, 'no audit row', `audit task=${id} round=1 auditor=validator reported=<n> unique=<n> confirmed=<n> refuted=<n> unproven=<n>`);
+const noCodex = (w, id = 'T1') => gapOf(w, id, 'no codex row', `codex task=${id} round=<n> log=<file>`);
+const bothGaps = (w, id = 'T1') => [noEstimate(w, id), noAudit(w, id), METRICS_LAST];
+
+// An old Updated date: no close row is written, and the metrics rule never reads that cell.
+const mrow = (id, state, detail = 'first note') => `| ${id} Export | ${state} | \`npm test\` | ${detail} | 2000-01-01 |`;
+const ledgerRow = (kind, id, fields = {}) => ({ kind, time: stamp, task: id, ...fields });
+const taskEntry = (id = 'T1', wallMs = 60000, extra = {}) => ledgerRow('task', id, { type: 'tool', estimate: { activeMs: null, wallMs, tokens: null, costUsd: null }, ...extra });
+const auditEntry = (id = 'T1', auditor = 'validator') => ledgerRow('audit', id, { round: 1, auditor, reported: 0, unique: 0, confirmed: 0, refuted: 0, unproven: 0 });
+const codexEntry = (id = 'T1') => ledgerRow('codex', id, { round: 1, log: 'x.log', tokens: 1 });
+
+// An item of the session (its ledger holds the session row) with both audit reports of T1 and T2, so only the metrics
+// rule can refuse.
+function metricsWorld(t, { rows = [mrow('T1', 'done')], ledger = [] } = {}) {
+  const w = closeWorld(t);
+  const dir = w.item(ALPHA, { rows, sessions: ['sess-1'] });
+  if (ledger.length) fs.appendFileSync(ledgerFile(dir), ledger.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  fs.mkdirSync(path.join(dir, 'audits'));
+  for (const f of ['T1-validator.md', 'T1-codex.md', 'T2-validator.md', 'T2-codex.md']) fs.writeFileSync(path.join(dir, 'audits', f), 'ok');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-metrics-home-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  return { ...w, dir, home, status: path.join(dir, 'STATUS.md'), kaizenRoot: stubRoot(t), log: path.join(home, 'logs', 'compliance.jsonl') };
+}
+// A shell call that names the id and one of the three files the rule looks for.
+const named = (id, file = 'STATUS.md') => toolUse('Bash', { command: `grep -n "${id}" ${file}` });
+const saved = toolUse('mcp__engram__mem_save', { title: 'x' });
+const editOf = (w, old, text) => toolUse('Edit', { file_path: w.status, old_string: old, new_string: text });
+// The same edit with its result entry, which holds the changed lines.
+const patchedEdit = (w, old, text, changed) => [
+  JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', id: 'edit-1', name: 'Edit', input: { file_path: w.status, old_string: old, new_string: text } }] } }),
+  JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'edit-1', content: 'ok' }] }, toolUseResult: { filePath: w.status, structuredPatch: [{ oldStart: 5, oldLines: 1, newStart: 5, newLines: 1, lines: changed }] } }),
+];
+// gate: the KAIZEN_METRICS_GATE value, null for unset.
+function runMetrics(w, calls = [named('T1')], { gate = 'enforce', env = {}, hook = script, preload, extra = {}, input } = {}) {
+  const base = { ...process.env, KAIZEN_ITEMS_ROOT: w.root, KAIZEN_GUARD_HOME: w.home, KAIZEN_ROOT: w.kaizenRoot, KAIZEN_METRICS_GATE: gate };
+  delete base.KAIZEN_COMPLIANCE;
+  delete base.KAIZEN_ROLE;
+  if (gate === null) delete base.KAIZEN_METRICS_GATE;
+  const load = preload ? ['--import', pathToFileURL(preload).href] : [];
+  return spawnSync(process.execPath, [...load, hook], { input: JSON.stringify(input ?? w.input(calls, extra)), encoding: 'utf8', env: { ...base, ...env } });
+}
+const metricsLog = (w) => complianceLog(w).filter((x) => x.check === 'metrics').map(({ time, ...rest }) => rest);
+const metricsRow = (mode, detail, id = 'T1') => ({ mode, item: ALPHA, task: id, check: 'metrics', detail });
+const refusedWith = (r, lines) => {
+  assert.equal(r.status, 2, r.stderr);
+  assert.equal(r.stdout, '');
+  assert.deepEqual(rawLines(r), lines);
+};
+
+test('metrics gate: a done row with only a session row exits 2 with the estimate and audit gaps, in order, and the last line', (t) => {
+  const w = metricsWorld(t);
+  refusedWith(runMetrics(w, [editOf(w, mrow('T1', 'pending'), mrow('T1', 'done')), saved]), bothGaps(w));
+  assert.deepEqual(metricsLog(w), [metricsRow('enforce', noEstimate(w)), metricsRow('enforce', noAudit(w))]);
+});
+
+test('metrics gate: a close row recorded by hand does not hide the gaps', (t) => {
+  const w = metricsWorld(t, { ledger: [ledgerRow('close', 'T1')] });
+  refusedWith(runMetrics(w), bothGaps(w));
+});
+
+test('metrics gate: a board written with no edit tool, named in a Bash call, is refused', (t) => {
+  const commands = [
+    "cat <<'EOF' >> STATUS.md\nT1 done\nEOF",
+    'node tools/metrics/metrics.mjs record . tdd task=T1 red=yes green=yes tests_added=1',
+    'grep -c T1. metrics/ledger.jsonl',
+  ];
+  for (const command of commands) {
+    const w = metricsWorld(t);
+    refusedWith(runMetrics(w, [toolUse('Bash', { command })]), bothGaps(w));
+  }
+});
+
+test('metrics gate: an Edit that changed only the State cell is refused, with and without the changed lines in the transcript', (t) => {
+  const cells = (state) => `| ${state} | \`npm test\` |`;
+  const plainEdit = metricsWorld(t);
+  refusedWith(runMetrics(plainEdit, [editOf(plainEdit, cells('pending'), cells('done')), saved]), bothGaps(plainEdit));
+  // A bare `done` found in two rows names no row: only the changed lines do.
+  const two = () => metricsWorld(t, { rows: [mrow('T1', 'done'), mrow('T2', 'done')], ledger: [taskEntry('T2'), auditEntry('T2')] });
+  const w = two();
+  refusedWith(runMetrics(w, [...patchedEdit(w, 'pending', 'done', [`-${mrow('T1', 'pending')}`, `+${mrow('T1', 'done')}`]), saved]), bothGaps(w));
+  // A row that was done before the edit did not change to done, in either form.
+  const kept = metricsWorld(t, { rows: [mrow('T1', 'done', 'second note')] });
+  silent(runMetrics(kept, [editOf(kept, 'first note', 'second note'), saved]));
+  const lines = metricsWorld(t, { rows: [mrow('T1', 'done', 'second note')] });
+  silent(runMetrics(lines, [...patchedEdit(lines, 'first note', 'second note', [`-${mrow('T1', 'done')}`, `+${mrow('T1', 'done', 'second note')}`]), saved]));
+});
+
+test('metrics gate: complete rows exit 0 with no metrics line', (t) => {
+  const w = metricsWorld(t, { ledger: [taskEntry(), auditEntry()] });
+  silent(runMetrics(w, [editOf(w, mrow('T1', 'pending'), mrow('T1', 'done')), saved, named('T1')]));
+  assert.deepEqual(metricsLog(w), []);
+});
+
+test('metrics gate: an audit row by codex without a codex row is a gap, and a missing tdd row never is', (t) => {
+  const w = metricsWorld(t, { ledger: [taskEntry(), auditEntry('T1', 'codex')] });
+  refusedWith(runMetrics(w), [noCodex(w), METRICS_LAST]);
+  silent(runMetrics(metricsWorld(t, { ledger: [taskEntry(), auditEntry('T1', 'codex'), codexEntry()] })));
+  silent(runMetrics(metricsWorld(t, { ledger: [taskEntry(), auditEntry()] })));
+});
+
+test('metrics gate: an estimate of 0 counts; a backfilled task row without minutes does not', (t) => {
+  silent(runMetrics(metricsWorld(t, { ledger: [taskEntry('T1', 0), auditEntry()] })));
+  for (const entry of [ledgerRow('task', 'T1', { type: 'tool', backfilled: 'yes' }), taskEntry('T1', null, { backfilled: 'yes' })]) {
+    const w = metricsWorld(t, { ledger: [entry, auditEntry()] });
+    refusedWith(runMetrics(w), [noEstimate(w), METRICS_LAST]);
+  }
+});
+
+test('metrics gate: a session that never named the task exits 0 and logs one metrics row; T1a and T1-b do not name T1', (t) => {
+  const sessions = [
+    [],
+    [named('T1a'), named('T1-b'), named('AT1'), named('T1.2')],
+    // The id without one of the three files, and one of the files without the id.
+    [toolUse('Bash', { command: 'echo T1 done' }), toolUse('Read', { file_path: '/items/STATUS.md' })],
+  ];
+  for (const calls of sessions) {
+    const w = metricsWorld(t, { ledger: [taskEntry()] });
+    silent(runMetrics(w, calls));
+    assert.deepEqual(metricsLog(w), [metricsRow('enforce', noAudit(w))]);
+  }
+});
+
+test('metrics gate: an id without digits after letters is refused under that id', (t) => {
+  const w = metricsWorld(t, { rows: [mrow('GRD-PUSH', 'done')] });
+  refusedWith(runMetrics(w, [named('GRD-PUSH')]), bothGaps(w, 'GRD-PUSH'));
+});
+
+test('metrics gate: log mode exits 0, prints nothing and logs the gap', (t) => {
+  const w = metricsWorld(t);
+  silent(runMetrics(w, [named('T1')], { gate: 'log' }));
+  assert.deepEqual(metricsLog(w), [metricsRow('log', noEstimate(w)), metricsRow('log', noAudit(w))]);
+});
+
+test('metrics gate: off, KAIZEN_COMPLIANCE=off and a worker pane are silent; a bad value is one line and the shipped constants', (t) => {
+  for (const options of [{ gate: 'off' }, { env: { KAIZEN_COMPLIANCE: 'off' } }, { env: { KAIZEN_ROLE: 'worker' } }]) {
+    const w = metricsWorld(t);
+    silent(runMetrics(w, [named('T1')], options));
+    assert.deepEqual(metricsLog(w), [], JSON.stringify(options));
+  }
+  const w = metricsWorld(t);
+  const unset = runMetrics(w, [named('T1')], { gate: null });
+  for (const value of ['on', 'enforce:2026-12-01', 'enforce:yesterday']) {
+    const r = runMetrics(w, [named('T1')], { gate: value });
+    assert.equal(r.status, unset.status, r.stderr);
+    assert.deepEqual(rawLines(r), [`task-close-check: unknown KAIZEN_METRICS_GATE value "${value}", using the shipped settings`, ...rawLines(unset)], value);
+  }
+  const timed = metricsWorld(t);
+  refusedWith(runMetrics(timed, [named('T1')], { gate: 'enforce:2026-12-01T00:00:00-05:00' }), bothGaps(timed));
+});
+
+test('metrics gate: a missing items root, an unreadable ledger, an unreadable transcript and a module that does not load exit 0', (t) => {
+  const rootless = metricsWorld(t);
+  silent(runMetrics(rootless, [named('T1')], { env: { KAIZEN_ITEMS_ROOT: path.join(rootless.base, 'nowhere') } }));
+
+  // A folder where the ledger should be cannot be read; the edit makes the item part of the session.
+  const locked = metricsWorld(t);
+  fs.rmSync(ledgerFile(locked.dir));
+  fs.mkdirSync(ledgerFile(locked.dir));
+  const unread = runMetrics(locked, [editOf(locked, mrow('T1', 'pending'), mrow('T1', 'done')), saved]);
+  assert.equal(unread.status, 0, unread.stderr);
+  assert.equal(rawLines(unread).length, 1, unread.stderr);
+  assert.ok(rawLines(unread)[0].startsWith(`task-close-check: metrics of ${ALPHA} not checked: ledger unreadable: `), unread.stderr);
+
+  const mute = metricsWorld(t);
+  const gone = runMetrics(mute, [], { input: { ...mute.input(), transcript_path: path.join(mute.base, 'gone.jsonl') } });
+  assert.equal(gone.status, 0, gone.stderr);
+  assert.equal(rawLines(gone).length, 1, gone.stderr);
+  assert.ok(rawLines(gone)[0].startsWith('task-close-check: cannot read the transcript: '), gone.stderr);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-metrics-module-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const here = path.dirname(script);
+  for (const rel of ['hooks/task-close-check/task-close-check.mjs', 'hooks/lib/board-rows.mjs', 'hooks/lib/item-ledger.mjs', 'tools/metrics/ledger.mjs', 'tools/metrics/instructions.mjs', 'tools/metrics/board-check.mjs', 'hooks/lib/guard-core.mjs', 'hooks/lib/token-shapes.mjs']) {
+    fs.mkdirSync(path.dirname(path.join(tmp, rel)), { recursive: true });
+    fs.copyFileSync(path.join(here, '..', '..', rel), path.join(tmp, rel));
+  }
+  fs.mkdirSync(path.join(tmp, 'tools', 'compliance'), { recursive: true });
+  for (const name of ['compliance.mjs', 'readme-status.mjs']) fs.writeFileSync(path.join(tmp, 'tools', 'compliance', name), 'this is not javascript (\n');
+  const broken = metricsWorld(t);
+  const r = runMetrics(broken, [named('T1')], { hook: path.join(tmp, 'hooks/task-close-check/task-close-check.mjs') });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(rawLines(r).filter((l) => l.startsWith('task-close-check: metrics rule failed: ')).length, 1, r.stderr);
+  assert.ok(!rawLines(r).includes(METRICS_LAST), r.stderr);
+});
+
+test('metrics gate: stop_hook_active prints and exits 0; the next Stop refuses again', (t) => {
+  const w = metricsWorld(t);
+  const r = runMetrics(w, [named('T1')], { extra: { stop_hook_active: true } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(rawLines(r), bothGaps(w));
+  refusedWith(runMetrics(w), bothGaps(w));
+});
+
+test('metrics gate: a refusal beside another item\'s file error exits 2 and stderr holds no missing-file phrase', (t) => {
+  const w = metricsWorld(t);
+  w.item('002 - Beta', { rows: [mrow('T9', 'done')], sessions: ['sess-1'] });
+  // The exit code of a refusal is discarded when stderr reads like a script that could not be opened.
+  const preload = path.join(w.base, 'file-error.mjs');
+  fs.writeFileSync(preload, [
+    "import fs from 'node:fs';",
+    'const read = fs.readFileSync;',
+    "fs.readFileSync = (p, ...rest) => {",
+    "  if (String(p).includes('002 - Beta') && String(p).endsWith('STATUS.md')) throw Object.assign(new Error(\"ENOENT: No Such File or directory, open 'x' (Can't Open)\"), { code: 'EIO' });",
+    '  return read(p, ...rest);',
+    '};',
+  ].join('\n'));
+  const r = runMetrics(w, [named('T1')], { preload });
+  assert.equal(r.status, 2, r.stderr);
+  for (const line of bothGaps(w)) assert.ok(rawLines(r).includes(line), r.stderr);
+  assert.match(r.stderr, /missing file or directory, open 'x' \(cannot open\)/);
+  assert.doesNotMatch(r.stderr, /no such file|can't open/i);
 });

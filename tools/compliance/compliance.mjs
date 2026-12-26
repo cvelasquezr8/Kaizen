@@ -433,6 +433,22 @@ export function missingRows(rounds, id, ledger) {
   return out;
 }
 
+// What a done task lacks of the metrics rows the close hook asks for, each as `<what>: run <command>`, so that a refusal
+// says how to clear itself; `<...>` in a command is for the reader to fill in. ledger: the rows of the item ledger. tool:
+// absolute path of metrics.mjs. A codex row is asked for only when an audit row says Codex audited: with another second
+// auditor there is no log to record. The paths are written with forward slashes: a POSIX shell eats a doubled backslash
+// inside double quotes, which breaks a network share path.
+export function metricsGaps(dir, id, { ledger, tool }) {
+  const record = (rest) => `run node "${tool.replaceAll('\\', '/')}" record "${dir.replaceAll('\\', '/')}" ${rest}`;
+  const mine = ledger.filter((x) => x.task === id);
+  const audits = mine.filter((x) => x.kind === 'audit');
+  const gaps = [];
+  if (!mine.some((x) => x.kind === 'task' && typeof x.estimate?.wallMs === 'number')) gaps.push(`no estimate in minutes: ${record(`task task=${id} type=<type> backfilled=yes estimate='{"activeMs":null,"wallMs":<minutes x 60000>,"tokens":null,"costUsd":null}'`)}`);
+  if (!audits.length) gaps.push(`no audit row: ${record(`audit task=${id} round=1 auditor=validator reported=<n> unique=<n> confirmed=<n> refuted=<n> unproven=<n>`)}`);
+  if (audits.some((x) => x.auditor === 'codex') && !mine.some((x) => x.kind === 'codex')) gaps.push(`no codex row: ${record(`codex task=${id} round=<n> log=<file>`)}`);
+  return gaps;
+}
+
 // Gate gaps of the audit reports found (kind -> path relative to the item folder): each report ends with a valid gate block that
 // passes, and the candidates named are the one delivered by the task row. Returns detail strings.
 function gateGaps(dir, found, row) {

@@ -10,7 +10,7 @@ const SETTLED = ['done', 'dropped'];
 // A row is the task named by its first word that holds a letter or digit: a marker in front is skipped and an id named
 // later in the cell is never taken. The word keeps the characters the ledger accepts in a task id, less one closing dot,
 // which punctuates the cell (a closing colon or comma is not an id character).
-const rowId = (cell) => plain(cell).split(/\s+/).find((w) => /[A-Za-z0-9]/.test(w))?.replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9._-]+$/g, '').replace(/\.$/, '');
+export const rowId = (cell) => plain(cell).split(/\s+/).find((w) => /[A-Za-z0-9]/.test(w))?.replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9._-]+$/g, '').replace(/\.$/, '');
 
 // Board text with its control characters escaped, so that a cell cannot rewrite a printed line on a terminal.
 const shown = (text) => text.replace(/\p{Cc}/gu, (c) => `\\x${c.charCodeAt(0).toString(16).padStart(2, '0')}`);

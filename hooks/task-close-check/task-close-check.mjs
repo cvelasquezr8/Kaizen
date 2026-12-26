@@ -26,6 +26,9 @@
 // with KAIZEN_COMPLIANCE=off the whole step (README sync and checks) is skipped. The same step checks the closing record of
 // a Change: when the latest lane line of the transcript says Change and a commit follows it, the last `kaizen-close` block
 // written after the last commit must be valid (see changeRecordGap).
+// Last, the metrics rule (see metricsStep): every done row of the items of this session needs its estimate and audit rows in
+// the ledger, whatever tool wrote the board. It ships in log mode (one log line per gap, nothing printed); enforced, a
+// session that worked on the row exits 2 with the command that records each missing row.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -34,6 +37,11 @@ import { fileURLToPath } from 'node:url';
 const MEM_SAVE = 'mcp__engram__mem_save';
 const EDIT_TOOLS = ['Edit', 'MultiEdit', 'Write'];
 const TASK_ID = /^[A-Za-z]+\d+[A-Za-z0-9-]*$/;
+
+// An exit 2 is discarded, as a hook that failed to start, when stderr says a file or a script could not be opened: no line
+// written here may carry either phrase, whatever error text it quotes.
+const writeError = console.error.bind(console);
+console.error = (...args) => writeError(args.join(' ').replace(/no such file/gi, 'missing file').replace(/can't open/gi, 'cannot open'));
 
 let input;
 try {
@@ -56,13 +64,18 @@ try {
 // A Bash call that runs the memory fallback with the `save` subcommand (search and get are not saves).
 const isFallbackSave = (item) => item.name === 'Bash' && /memory-fallback\.mjs[\s\S]*\ssave(\s|$)/.test(String(item.input?.command));
 
-// New text an edit tool call wrote: Edit new_string, every MultiEdit edits[].new_string, Write content.
-function writtenText(name, toolInput) {
-  const strings = name === 'Edit' ? [toolInput.new_string]
-    : name === 'MultiEdit' ? (Array.isArray(toolInput.edits) ? toolInput.edits.map((e) => e?.new_string) : [])
-      : name === 'Write' ? [toolInput.content] : [];
-  return strings.filter((x) => typeof x === 'string');
-}
+// For the metrics rule: each edit call of a STATUS.md with what it replaced and, from its result entry, the changed lines;
+// and the input text of every call that names the board, the ledger or the metrics tool.
+const boardEdits = [];
+const editById = new Map();
+const boardCalls = [];
+const BOARD_FILES = /STATUS\.md|ledger\.jsonl|metrics\.mjs/;
+const stringsOf = (v) => (typeof v === 'string' ? [v] : v && typeof v === 'object' ? Object.values(v).flatMap(stringsOf) : []);
+// The replaced and written text of an edit tool call: Edit, every MultiEdit edits[] entry, or Write content, which names
+// nothing it replaces.
+const editPieces = (name, toolInput) => (name === 'Write' ? [{ written: toolInput.content }]
+  : (name === 'MultiEdit' ? (Array.isArray(toolInput.edits) ? toolInput.edits : []) : [toolInput]).map((e) => ({ old: e?.old_string, written: e?.new_string })))
+  .filter((p) => typeof p.written === 'string');
 
 // Tool calls in transcript order: the text written to each STATUS.md, the position of the last edit of each file and of the last mem_save.
 const statusEdits = new Map();
@@ -92,16 +105,26 @@ try {
         if (committed) textsAfterCommit.push(item.text);
         continue;
       }
+      if (item?.type === 'tool_result') {
+        const patch = entry.toolUseResult?.structuredPatch;
+        if (editById.has(item.tool_use_id) && Array.isArray(patch) && patch.length) editById.get(item.tool_use_id).patch = patch;
+        continue;
+      }
       if (item?.type !== 'tool_use') continue;
       pos++;
+      const said = stringsOf(item.input).join('\n');
+      if (BOARD_FILES.test(said)) boardCalls.push(said);
       if (item.name === 'Bash' && GIT_COMMIT.test(String(item.input?.command))) { committed = true; textsAfterCommit = []; }
       const file = item.input?.file_path;
       // Only the edit tools write a STATUS.md: a Read of it is not an edit.
-      const written = typeof file === 'string' && EDIT_TOOLS.includes(item.name) && file.split(/[\\/]/).pop() === 'STATUS.md' ? writtenText(item.name, item.input) : null;
-      if (written) {
+      const pieces = typeof file === 'string' && EDIT_TOOLS.includes(item.name) && file.split(/[\\/]/).pop() === 'STATUS.md' ? editPieces(item.name, item.input) : null;
+      if (pieces) {
         const key = path.resolve(input.cwd ?? '.', file);
-        statusEdits.set(key, [...(statusEdits.get(key) ?? []), ...written]);
+        statusEdits.set(key, [...(statusEdits.get(key) ?? []), ...pieces.map((p) => p.written)]);
         lastEditAt.set(key, pos);
+        const edit = { key, pieces };
+        boardEdits.push(edit);
+        if (item.id) editById.set(item.id, edit);
       } else if (item.name === MEM_SAVE || isFallbackSave(item)) lastSave = pos;
     }
   });
@@ -124,6 +147,8 @@ function wholeLines(text, piece) {
   return text.slice(start, end < 0 ? text.length : end);
 }
 
+const saysDone = (c, cols) => plain(c[cols.state] ?? '').replace(/[^A-Za-z]/g, '').toLowerCase() === 'done';
+
 // Close rows: a `done` row updated today in an item of this session gets its `close` ledger row, so a close is
 // recorded even when the board was edited through a script. The items are the `NNN - Name` folders of the items root and of
 // its items-resolved folder whose ledger has this session's row, plus the folder of every STATUS.md this session edited.
@@ -133,6 +158,8 @@ const realOrNull = (p) => { try { return fs.realpathSync(p); } catch { return nu
 
 // Items of this session with a readable board: the compliance step syncs their README and checks the closes recorded here.
 const closeWork = [];
+// Every item of this session, for the metrics rule, which reads the board on its own.
+const sessionItems = [];
 
 // The estimate against the wall time, from the rows already read. Only a courtesy: a missing function, an exception or
 // nothing to compare leaves the plain line.
@@ -335,6 +362,7 @@ async function recordCloses() {
           let unreadLedger;
           try { rows = readLedger(dir, { strict: true }).rows; } catch (err) { unreadLedger = err; }
           if (!editedDirs.has(real) && !(sid && rows.some((x) => x.kind === 'session' && x.id === sid))) continue;
+          sessionItems.push({ dir, name: e.name, real });
           let text;
           try { text = fs.readFileSync(path.join(dir, 'STATUS.md'), 'utf8'); } catch (err) { if (err.code === 'ENOENT') continue; throw err; }
           const cols = findColumns(text, true);
@@ -471,13 +499,112 @@ async function complianceStep(work) {
   }
 }
 
+// The shipped settings of the metrics rule. KAIZEN_METRICS_GATE=<off|log|enforce>[:<ISO time with offset>] replaces the
+// mode and, after the colon, the start time of the rule (`since`). No done row is exempt by that time.
+const METRICS_GATE = { mode: 'log', since: '2026-12-26T00:00:00-05:00' };
+const GATE_VALUE = /^(off|log|enforce)(?::(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})))?$/;
+// { mode, since }, or null when the rule is off. A value that cannot be used is one line and the shipped settings.
+function metricsGate() {
+  if (compliance === 'off') return null;
+  const value = process.env.KAIZEN_METRICS_GATE;
+  let { mode, since } = METRICS_GATE;
+  if (value) {
+    const m = GATE_VALUE.exec(value);
+    if (m && !(m[2] && Number.isNaN(Date.parse(m[2])))) {
+      mode = m[1];
+      since = m[2] ?? since;
+    } else console.error(`task-close-check: unknown KAIZEN_METRICS_GATE value "${value}", using the shipped settings`);
+  }
+  return mode === 'off' ? null : { mode, since };
+}
+
+// The ids whose row an edit call changed to done: done after the call and not before it, read by id in the changed lines
+// the transcript kept, else in the written text widened to whole lines of the current board, with the replaced text put
+// back for the row as it was.
+function turnedDone(board, cols, idOf, edits) {
+  const doneIds = (lines) => lines.filter((l) => l.includes('|')).map(cells).filter((c) => saysDone(c, cols)).map(idOf).filter(Boolean);
+  const bare = (s) => s.replace(/[\r\n]+$/, '');
+  const ids = new Set();
+  for (const { pieces, patch } of edits) {
+    const marked = (mark) => patch.flatMap((hunk) => hunk.lines ?? []).filter((l) => l.startsWith(mark)).map((l) => l.slice(1));
+    const sides = patch ? [[marked('-'), marked('+')]] : pieces.map(({ old, written }) => {
+      const after = wholeLines(board, written);
+      const before = typeof old === 'string' ? after.replace(bare(written), () => bare(old)) : '';
+      return [before.split(/\r?\n/), after.split(/\r?\n/)];
+    });
+    for (const [before, after] of sides) {
+      const was = new Set(doneIds(before));
+      for (const id of doneIds(after)) if (!was.has(id)) ids.add(id);
+    }
+  }
+  return ids;
+}
+
+// Whether a call that names the board, the ledger or the metrics tool also names the id as a whole word.
+function namedInCalls(id) {
+  const word = new RegExp(`(?<![A-Za-z0-9_-]|[A-Za-z0-9]\\.)${id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![A-Za-z0-9_-]|\\.[A-Za-z0-9])`);
+  return boardCalls.some((call) => word.test(call));
+}
+
+const metricsRefusals = [];
+// The metrics rule. Every done row of an item of this session is judged by the state of the board, after the close rows,
+// which may have added the audit rows of a task. A gap is one log line; in enforce mode it also refuses the Stop of a
+// session that worked on the row. A worker pane is exempt, and any failure of the step is one line and no refusal.
+async function metricsStep() {
+  if (process.env.KAIZEN_ROLE === 'worker') return;
+  const gate = metricsGate();
+  if (!gate || !sessionItems.length) return;
+  try {
+    const { metricsGaps } = await import('../../tools/compliance/compliance.mjs');
+    const { readLedger } = await import('../../tools/metrics/ledger.mjs');
+    const { rowId } = await import('../../tools/metrics/board-check.mjs');
+    const tool = path.join(hookRoot, 'tools', 'metrics', 'metrics.mjs');
+    for (const { dir, name, real } of sessionItems) {
+      try {
+        let board;
+        try { board = fs.readFileSync(path.join(dir, 'STATUS.md'), 'utf8'); } catch (err) { if (err.code === 'ENOENT') continue; throw err; }
+        const cols = findColumns(board);
+        if (!cols) continue;
+        // A row with no id of letters then digits is named as the board check names it.
+        const idOf = (c) => taskId(c[cols.task] ?? '') ?? rowId(c[cols.task] ?? '');
+        const done = new Map();
+        for (const c of cols.rows) {
+          const id = saysDone(c, cols) ? idOf(c) : undefined;
+          if (id) done.set(id, (done.get(id) ?? 0) + 1);
+        }
+        if (!done.size) continue;
+        const ledger = readLedger(dir, { strict: true }).rows;
+        const turned = turnedDone(board, cols, idOf, boardEdits.filter((e) => realOrNull(path.dirname(e.key)) === real));
+        for (const [id, doneRows] of done) {
+          const gaps = metricsGaps(dir, id, { ledger, tool, doneRows });
+          if (!gaps.length) continue;
+          // Without the transcript nothing says who worked on the row.
+          const mine = !transcriptError && (turned.has(id) || namedInCalls(id));
+          for (const gap of gaps) {
+            const message = `task-close-check: metrics of ${id} in ${name} missing: ${gap}`;
+            logRefusal(gate.mode, name, id, 'metrics', message);
+            if (mine && gate.mode === 'enforce') metricsRefusals.push(message);
+          }
+        }
+      } catch (err) {
+        console.error(`task-close-check: metrics of ${name} not checked: ${oneLine(err.message)}`);
+      }
+    }
+  } catch (err) {
+    console.error(`task-close-check: metrics rule failed: ${oneLine(err.message)}`);
+  }
+}
+
 await recordCloses();
 await complianceStep(closeWork);
+await metricsStep();
 
 const refusal = refusals.length ? [...refusals, 'Fix what is named; the close row is written only when nothing is refused.'] : [];
+const unrecorded = metricsRefusals.length ? [...metricsRefusals, 'Record the rows named above with the commands given, then stop.'] : [];
+const blocked = [...refusal, ...unrecorded];
 if (input.stop_hook_active === true) {
   // Enforce cannot block this Stop, but its gaps are still shown: this is the only Stop that sees these closes.
-  if (enforceGaps.length || refusal.length) console.error([...enforceGaps, ...refusal].join('\n'));
+  if (enforceGaps.length || blocked.length) console.error([...enforceGaps, ...blocked].join('\n'));
   process.exit(0);
 }
 if (transcriptError) {
@@ -488,7 +615,7 @@ if (transcriptError) {
 }
 // A damaged line is reported but never blocks.
 if (malformed.length) console.error(`task-close-check: skipped ${malformed.length} malformed transcript line(s), first at line ${malformed.slice(0, 5).join(', ')}`);
-if (!statusEdits.size && !enforceGaps.length && !refusal.length) process.exit(0);
+if (!statusEdits.size && !enforceGaps.length && !blocked.length) process.exit(0);
 
 const gaps = [];
 const counted = [];
@@ -506,7 +633,7 @@ for (const [file, pieces] of statusEdits) {
   if (stray) gaps.push(`${file}: ${stray} task row(s) outside the main table (first at line ${first}); move them into the table`);
   const cols = findColumns(text);
   if (!cols) continue;
-  const isDone = (c) => plain(c[cols.state] ?? '').replace(/[^A-Za-z]/g, '').toLowerCase() === 'done';
+  const isDone = (c) => saysDone(c, cols);
   // Ids whose row, as an edit wrote it, said done.
   const candidates = new Set();
   for (const piece of pieces) {
@@ -551,5 +678,5 @@ const saveFile = counted.reduce((best, f) => (best === undefined || lastEditAt.g
 if (saveFile !== undefined && lastSave < lastEditAt.get(saveFile)) gaps.push(`${saveFile}: no ${MEM_SAVE} call after the last STATUS.md edit`);
 
 if (gaps.length) console.error([...gaps, 'Before stopping: write each missing audit report (the validator report always, the codex report unless the task\'s tier file proves the low tier), add the closing record of a Change, save the task close with mem_save, or with the memory fallback when Engram is missing, then stop.'].join('\n'));
-if (refusal.length) console.error(refusal.join('\n'));
-if (gaps.length || refusal.length) process.exit(2);
+if (blocked.length) console.error(blocked.join('\n'));
+if (gaps.length || blocked.length) process.exit(2);
