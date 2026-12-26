@@ -342,18 +342,35 @@ test('run: check rejects a tampered report and accepts a genuine lowercase answe
 });
 
 // --- trigger ---
-test('trigger: next-time stays between one and twenty-four hours ahead with the local offset', () => {
+test('trigger: office window: next-time lands Monday to Friday from 08:00 up to 17:00 local, at least one hour ahead', () => {
+  // Local wall-clock dates (2026-03-01 is a Sunday), so the test holds in any time zone.
+  const cases = {
+    'Friday 16:59': new Date(2026, 2, 6, 16, 59),
+    'Friday 10:00': new Date(2026, 2, 6, 10, 0),
+    'Saturday noon': new Date(2026, 2, 7, 12, 0),
+    'Sunday 23:00': new Date(2026, 2, 1, 23, 0),
+    'Monday 07:00': new Date(2026, 2, 2, 7, 0),
+    'Wednesday 10:00': new Date(2026, 2, 4, 10, 0),
+    // A clock with milliseconds: the printed whole-second time must still be at least one hour ahead.
+    'Wednesday 10:00 and 1 ms': new Date(2026, 2, 4, 10, 0, 0, 1),
+  };
+  for (const [name, now] of Object.entries(cases)) {
+    const days = new Set();
+    for (let s = 1; s <= 400; s++) {
+      const t = nextTime(mulberry32(s), now);
+      const where = `${name}, seed ${s}: ${t}`;
+      assert.ok(t.getDay() >= 1 && t.getDay() <= 5, where);
+      assert.ok(t.getHours() >= 8 && t.getHours() < 17, where);
+      const ahead = Math.floor(t.getTime() / 1000) * 1000 - now.getTime();
+      assert.ok(ahead >= 3600e3 && ahead <= 4 * 24 * 3600e3, where);
+      days.add(t.getDay());
+    }
+    // From Friday afternoon, Saturday and Sunday the only window left is Monday's.
+    if (/Friday 16|Saturday|Sunday/.test(name)) assert.deepEqual([...days], [1], name);
+  }
+  // Inside a working week the draw stays within about a day, so the audit keeps a daily rhythm.
+  for (let s = 1; s <= 400; s++) assert.ok(nextTime(mulberry32(s), cases['Wednesday 10:00']).getTime() - cases['Wednesday 10:00'].getTime() <= 24 * 3600e3);
   const now = new Date('2026-03-01T10:00:00Z');
-  for (let s = 1; s <= 300; s++) {
-    const t = nextTime(mulberry32(s), now).getTime() - now.getTime();
-    assert.ok(t >= 3600e3 && t <= 24 * 3600e3, `seed ${s}: ${t}`);
-  }
-  // A clock with milliseconds: the printed whole-second time must still be at least one hour ahead.
-  const odd = new Date('2026-03-01T10:00:00.001Z');
-  for (let s = 1; s <= 300; s++) {
-    const t = Math.floor(nextTime(mulberry32(s), odd).getTime() / 1000) * 1000 - odd.getTime();
-    assert.ok(t >= 3600e3 && t <= 24 * 3600e3, `seed ${s}: ${t}`);
-  }
   const r = cli(['next-time', '--seed', '9', '--now', now.toISOString()]);
   assert.equal(r.code, 0, r.err);
   const iso = r.out.trim();
@@ -408,4 +425,274 @@ test('docs: the README documents every subcommand of the usage text', () => {
 test('docs: the tools catalog has a surprise-audit row', () => {
   const cat = fs.readFileSync(path.join(kaizen, 'catalog', 'tools.md'), 'utf8');
   assert.match(cat, /^\| `surprise-audit` \|/m);
+  assert.match(/^\| `surprise-audit` \|.*$/m.exec(cat)[0], /surprise-audit\.mjs sample/);
+});
+
+// --- spot check: the model-free sampler ---
+const PROMISE_IDS = ['commit', 'estimate', 'real-time', 'tokens', 'validator-cost', 'findings', 'lesson', 'validator-output', 'tier-audits', 'auditors'];
+const headSha = () => spawnSync('git', ['-C', kaizen, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout.trim();
+const day = (i) => `2026-01-${String(((i - 1) % 28) + 1).padStart(2, '0')}`;
+// A done row that keeps every promise (odd numbers) or none (even numbers).
+function spotRow(i, sha) {
+  return i % 2 ? `| G${i} Task ${i} | done | \`node t.mjs\` -> 5 pass 0 fail | commit ${sha} | ${day(i)} |` : `| G${i} Task ${i} | done | | detail | ${day(i)} |`;
+}
+function spotLedger(i) {
+  if (i % 2 === 0) return [];
+  const time = `${day(i)}T10:00:00.000Z`;
+  const task = `G${i}`;
+  return [
+    { kind: 'task', time, task, type: 'tool', estimate: { activeMs: null, wallMs: 600000, tokens: null, costUsd: null } },
+    { kind: 'audit', time, task, round: 1, auditor: 'validator', reported: 1, unique: 1, confirmed: 0, refuted: 1, unproven: 0 },
+    { kind: 'lesson', time, task, note: 'none' },
+    { kind: 'measure', time, task, wallMs: 600000, activeMs: 300000, tokens: 1000, costUsd: 0.5, validatorTokens: 200, validatorCostUsd: 0.1, codexTokens: null, reasons: { codexTokens: 'Codex did not audit' } },
+    { kind: 'close', time, task, tier: 'low' },
+  ];
+}
+// Item Gamma: `done` done rows G1..Gn and one pending row; a metrics report newer than every close.
+function makeSpotRoot(done = 24, log = ['- 2026-01-12 G12 closed.']) {
+  const root = path.join(tmp, `spot-${++n}`);
+  const dir = path.join(root, '200 - Gamma');
+  fs.mkdirSync(path.join(dir, 'audits'), { recursive: true });
+  fs.mkdirSync(path.join(dir, 'metrics'));
+  const sha = headSha();
+  const ids = Array.from({ length: done }, (_, i) => i + 1);
+  const write = () => {
+    fs.writeFileSync(path.join(dir, 'STATUS.md'), ['# Board', '', '| Task | State | Validator | Detail | Updated |', '|---|---|---|---|---|', ...ids.map((i) => spotRow(i, sha)), '| G999 Later task | pending | | detail | 2026-01-30 |', ''].join('\n'));
+    fs.writeFileSync(path.join(dir, 'metrics', 'ledger.jsonl'), ids.flatMap(spotLedger).map((r) => JSON.stringify(r)).join('\n') + '\n');
+    for (const i of ids) if (i % 2) fs.writeFileSync(path.join(dir, 'audits', `G${i}-validator.md`), 'PASS\n');
+  };
+  write();
+  fs.writeFileSync(path.join(dir, 'TODO.md'), ['# TODO', '', '## Log', ...log, ''].join('\n'));
+  fs.writeFileSync(path.join(dir, 'METRICS-REPORT.md'), ['# Metrics report', '', '## Per task and round', '| Task | Round |', '| --- | --- |', '', '## Estimate vs actual', '| Task | Type |', '| --- | --- |', '', '## Codex', ''].join('\n'));
+  return { root, dir, add: (k) => { for (let j = 0; j < k; j++) ids.push(ids.length + 1); write(); } };
+}
+const spotArgs = (dir, seed = 5, date = '2026-02-03') => ['sample', '--item', dir, '--seed', String(seed), '--date', date, '--no-history'];
+const spotIndex = (dir) => { try { return fs.readFileSync(path.join(dir, 'audits', 'surprise', 'sample-index.jsonl'), 'utf8').split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
+const spotReports = (dir) => (fs.existsSync(path.join(dir, 'audits', 'surprise')) ? fs.readdirSync(path.join(dir, 'audits', 'surprise')).filter((f) => /^SPOT-.+\.md$/.test(f)) : []);
+const sampled = (out) => (/ sample=\d+: (.*)$/m.exec(out) ?? ['', ''])[1].trim().split(/\s+/).filter(Boolean);
+const percents = (out) => Object.fromEntries([...out.matchAll(/^surprise-audit: promise (\S+) (\d+)\/(\d+) = (\d+)%$/gm)].map((m) => [m[1], { ok: Number(m[2]), of: Number(m[3]), pct: Number(m[4]) }]));
+
+test('spot: sample draw: 3 of every 10 closed tasks, repeatable by its seed, and a dry run writes nothing', () => {
+  const { root, dir } = makeSpotRoot(24);
+  const before = listTree(root);
+  const a = cli([...spotArgs(dir), '--dry-run']);
+  assert.ok(a.code === 0 || a.code === 4, a.err);
+  assert.match(a.out, /surprise-audit: sample seed=5 item=200 - Gamma population=24 \(fresh 24, returned 0\) sample=7: /);
+  const picked = sampled(a.out);
+  assert.equal(picked.length, 7);
+  assert.equal(new Set(picked).size, 7);
+  // Blocks of ten in board order: three from G1-G10, three from G11-G20, one from G21-G24.
+  const num = picked.map((t) => Number(t.slice(1)));
+  assert.deepEqual([num.filter((x) => x <= 10).length, num.filter((x) => x > 10 && x <= 20).length, num.filter((x) => x > 20).length], [3, 3, 1]);
+  assert.deepEqual(sampled(cli([...spotArgs(dir), '--dry-run']).out), picked);
+  const others = [6, 7, 8, 9].map((s) => sampled(cli([...spotArgs(dir, s), '--dry-run']).out).join(' '));
+  assert.ok(others.some((o) => o !== picked.join(' ')), 'other seeds give other samples');
+  assert.deepEqual(listTree(root), before);
+  // With no --seed the seed is random and printed, so the run can be replayed.
+  const free = cli(['sample', '--item', dir, '--date', '2026-02-03', '--no-history', '--dry-run']);
+  assert.match(free.out, /sample seed=\d+ item=/);
+});
+
+test('spot: sample draw: fewer than ten closed tasks to draw from is a skip that leaves one index line', () => {
+  const { dir } = makeSpotRoot(9);
+  const r = cli(spotArgs(dir));
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /surprise-audit: sample skipped \(9 closed tasks to draw from, fewer than 10\) item=200 - Gamma/);
+  assert.deepEqual(spotReports(dir), []);
+  const index = spotIndex(dir);
+  assert.equal(index.length, 1);
+  assert.deepEqual([index[0].kind, index[0].date, index[0].seed, index[0].drawable], ['skip', '2026-02-03', 5, 9]);
+});
+
+test('spot: sample draw: a task already in a draw is not drawn again, and only new closes make the next population', () => {
+  const spot = makeSpotRoot(24);
+  const first = cli(spotArgs(spot.dir));
+  assert.ok(first.code === 0 || first.code === 4, first.err);
+  const again = cli(spotArgs(spot.dir, 6, '2026-02-04'));
+  assert.match(again.out, /sample skipped \(0 closed tasks to draw from/);
+  spot.add(10);
+  const next = cli(spotArgs(spot.dir, 7, '2026-02-05'));
+  assert.match(next.out, /population=10 \(fresh 10, returned 0\) sample=3: /);
+  for (const t of sampled(next.out)) assert.ok(Number(t.slice(1)) > 24, t);
+  assert.equal(spotReports(spot.dir).length, 2);
+});
+
+test('spot: sample draw: a failed task returns to the draw once its evidence changes, a passed one never does', () => {
+  const spot = makeSpotRoot(24);
+  const first = cli(spotArgs(spot.dir));
+  const failed = sampled(first.out).find((t) => Number(t.slice(1)) % 2 === 0);
+  assert.ok(failed, 'the sample holds a task that keeps no promise');
+  // Nothing changed: the failed task stays out. Nine new closes alone are under the floor of ten.
+  spot.add(9);
+  assert.match(cli(spotArgs(spot.dir, 6, '2026-02-04')).out, /sample skipped \(9 closed tasks/);
+  // Its fix arrives (a lesson row): it returns, and with the nine new closes the draw has ten tasks.
+  fs.appendFileSync(path.join(spot.dir, 'metrics', 'ledger.jsonl'), JSON.stringify({ kind: 'lesson', time: '2026-02-04T09:00:00.000Z', task: failed, note: 'dropped:nothing new' }) + '\n');
+  const back = cli(spotArgs(spot.dir, 7, '2026-02-05'));
+  assert.match(back.out, /population=10 \(fresh 9, returned 1\)/);
+  const run = spotIndex(spot.dir).filter((r) => r.kind === 'run').at(-1);
+  assert.ok(run.population.includes(failed));
+});
+
+test('spot: sample draw: --since auto reads new closes from 14 days back on the first run, then from the last index line', () => {
+  // Rows G1..G24 are dated 2026-01-01..24.
+  const spot = makeSpotRoot(24);
+  const auto = (date, seed, extra = []) => cli(['sample', '--item', spot.dir, '--seed', String(seed), '--date', date, '--since', 'auto', '--no-history', ...extra]);
+  // First run on 2026-01-25: 14 days back is 2026-01-11, so G11..G24.
+  const first = auto('2026-01-25', 5);
+  assert.match(first.out, /population=14 \(fresh 14, returned 0\)/);
+  for (const t of sampled(first.out)) assert.ok(Number(t.slice(1)) >= 11, t);
+  // A dry run or a pass leaves a Log line only when a report was written.
+  assert.equal(auto('2026-01-25', 5, ['--dry-run']).out.split(/\r?\n/).filter((l) => l.startsWith('- ')).length, 0);
+  // Ten more rows: G25..G28 are dated 2026-01-25..28, G29..G34 fall back to 2026-01-01..06. From the last index line
+  // (2026-01-25) on, four are new.
+  spot.add(10);
+  const second = JSON.parse(auto('2026-01-28', 6, ['--dry-run', '--json']).out);
+  assert.deepEqual([second.skipped, second.drawable], [true, 4]);
+  // A task that failed and was fixed comes back whatever its date.
+  const failed = sampled(first.out).find((t) => Number(t.slice(1)) % 2 === 0);
+  fs.appendFileSync(path.join(spot.dir, 'metrics', 'ledger.jsonl'), JSON.stringify({ kind: 'lesson', time: '2026-01-27T09:00:00.000Z', task: failed, note: 'dropped:nothing new' }) + '\n');
+  assert.equal(JSON.parse(auto('2026-01-28', 6, ['--dry-run', '--json']).out).drawable, 5);
+  assert.equal(cli(['sample', '--item', spot.dir, '--since', 'lately']).code, 2);
+});
+
+test('spot: promises: one verdict per task and promise, a percent per promise, a report and an index', () => {
+  const { dir } = makeSpotRoot(24);
+  const board = fs.readFileSync(path.join(dir, 'STATUS.md'), 'utf8');
+  const ledger = fs.readFileSync(path.join(dir, 'metrics', 'ledger.jsonl'), 'utf8');
+  const r = cli(spotArgs(dir));
+  const picked = sampled(r.out);
+  const kept = picked.filter((t) => Number(t.slice(1)) % 2).length;
+  assert.ok(kept > 0 && kept < picked.length, `seed 5 samples both kinds: ${picked}`);
+  const p = percents(r.out);
+  assert.deepEqual(Object.keys(p), PROMISE_IDS);
+  for (const id of PROMISE_IDS) assert.deepEqual(p[id], { ok: kept, of: picked.length, pct: Math.round((kept / picked.length) * 100) }, id);
+  // Under 90 percent: exit 4 and one ready board row per promise, printed only.
+  assert.equal(r.code, 4);
+  const rows = r.out.split(/\r?\n/).filter((l) => l.startsWith('| '));
+  assert.equal(rows.length, PROMISE_IDS.length);
+  assert.deepEqual(parseBoard(['| Task | State | Validator | Detail | Updated |', '|---|---|---|---|---|', ...rows].join('\n')).map((x) => [x.id, x.state]), PROMISE_IDS.map((_, i) => [`SPOT-2026-02-03-${i + 1}`, 'pending']));
+  assert.equal(fs.readFileSync(path.join(dir, 'STATUS.md'), 'utf8'), board);
+  assert.equal(fs.readFileSync(path.join(dir, 'metrics', 'ledger.jsonl'), 'utf8'), ledger);
+  // The report: seed, one row per sampled task, every cell VERIFIED for a task that keeps its promises.
+  assert.deepEqual(spotReports(dir), ['SPOT-2026-02-03.md']);
+  const report = fs.readFileSync(path.join(dir, 'audits', 'surprise', 'SPOT-2026-02-03.md'), 'utf8');
+  assert.match(report, /^\| Seed \| 5 \|$/m);
+  for (const t of picked) {
+    const cells = new RegExp(`^\\| ${t} \\| \\d+ \\| (.*) \\|$`, 'm').exec(report)[1].split(' | ');
+    assert.equal(cells.length, PROMISE_IDS.length, t);
+    for (const c of cells) assert.match(c, Number(t.slice(1)) % 2 ? /^VERIFIED / : /^MISSING/, `${t}: ${c}`);
+  }
+  assert.match(report, /^## Questions for the hub$/m);
+  // One ready Log line for the session that ran it: date, seed, item, sample size, the percents under 90, report, exit.
+  const pct = Math.round((kept / picked.length) * 100);
+  const logLines = r.out.split(/\r?\n/).filter((l) => l.startsWith('- '));
+  assert.deepEqual(logLines, [`- 2026-02-03 Spot check (surprise-audit sample): seed 5, item 200 - Gamma, sample ${picked.length} of 24, under 90%: ${PROMISE_IDS.map((id) => `${id} ${pct}%`).join(', ')}; report audits/surprise/SPOT-2026-02-03.md; exit 4.`]);
+  // The index: one run row with the population, one verdict row per task and promise with a fingerprint.
+  const index = spotIndex(dir);
+  const run = index.filter((x) => x.kind === 'run');
+  assert.equal(run.length, 1);
+  assert.deepEqual([run[0].seed, run[0].report, run[0].population.length, run[0].sample], [5, 'SPOT-2026-02-03.md', 24, picked]);
+  const verdicts = index.filter((x) => x.kind === 'verdict');
+  assert.equal(verdicts.length, picked.length * PROMISE_IDS.length);
+  for (const v of verdicts) assert.match(v.fingerprint, /^[0-9a-f]{16}$/);
+  // A second report of the same day never replaces the first.
+  const { dir: other } = makeSpotRoot(24);
+  cli(spotArgs(other));
+  fs.rmSync(path.join(other, 'audits', 'surprise', 'sample-index.jsonl'));
+  cli(spotArgs(other));
+  assert.deepEqual(spotReports(other).sort(), ['SPOT-2026-02-03-2.md', 'SPOT-2026-02-03.md']);
+});
+
+test('spot: promises: every promise at 90 percent or more exits 0 and prints no board row', () => {
+  const { dir } = makeSpotRoot(0);
+  const sha = headSha();
+  const ids = Array.from({ length: 10 }, (_, i) => 2 * i + 1);
+  fs.writeFileSync(path.join(dir, 'STATUS.md'), ['| Task | State | Validator | Detail | Updated |', '|---|---|---|---|---|', ...ids.map((i) => spotRow(i, sha)), ''].join('\n'));
+  fs.writeFileSync(path.join(dir, 'metrics', 'ledger.jsonl'), ids.flatMap(spotLedger).map((x) => JSON.stringify(x)).join('\n') + '\n');
+  for (const i of ids) fs.writeFileSync(path.join(dir, 'audits', `G${i}-validator.md`), 'PASS\n');
+  const r = cli(spotArgs(dir));
+  assert.equal(r.code, 0, r.out + r.err);
+  for (const v of Object.values(percents(r.out))) assert.equal(v.pct, 100);
+  assert.equal(r.out.split(/\r?\n/).filter((l) => l.startsWith('| ')).length, 0);
+});
+
+test('spot: promises: a value that cannot be derived is UNKNOWN, never zero, and counts against the promise', () => {
+  const { dir } = makeSpotRoot(0);
+  const sha = headSha();
+  const ids = Array.from({ length: 10 }, (_, i) => 2 * i + 1);
+  fs.writeFileSync(path.join(dir, 'STATUS.md'), ['| Task | State | Validator | Detail | Updated |', '|---|---|---|---|---|', ...ids.map((i) => spotRow(i, sha).replace(`commit ${sha}`, 'commit 0123abc')), ''].join('\n'));
+  const rows = ids.flatMap(spotLedger).map((x) => (x.kind === 'measure' ? { ...x, tokens: null, validatorTokens: null, validatorCostUsd: null, reasons: { ...x.reasons, tokens: 'transcripts gone', validatorTokens: 'transcripts gone', validatorCostUsd: 'transcripts gone' } } : x));
+  fs.writeFileSync(path.join(dir, 'metrics', 'ledger.jsonl'), rows.map((x) => JSON.stringify(x)).join('\n') + '\n');
+  for (const i of ids) fs.writeFileSync(path.join(dir, 'audits', `G${i}-validator.md`), 'PASS\n');
+  const r = cli(spotArgs(dir));
+  const p = percents(r.out);
+  assert.equal(p.tokens.pct, 0);
+  assert.equal(p['validator-cost'].pct, 0);
+  assert.equal(p.commit.pct, 0);
+  assert.equal(p['real-time'].pct, 100);
+  const report = fs.readFileSync(path.join(dir, 'audits', 'surprise', 'SPOT-2026-02-03.md'), 'utf8');
+  assert.match(report, /UNKNOWN [^|]*transcripts gone/);
+  assert.match(report, /UNKNOWN [^|]*0123abc[^|]*not a commit/);
+  assert.doesNotMatch(report, /\| 0 tokens|tokens 0\b/);
+});
+
+test('spot: promises: old tasks without the new row kinds are read from the Log, and a lesson of none with a signal is refused', () => {
+  const log = ['- 2026-01-03 G2 closed: validator PASS, Codex 2 findings. Audits 3 reported, 2 unique, 1 confirmed. Lesson: check the path first.', '- 2026-01-04 G4 closed.'];
+  const { dir } = makeSpotRoot(10, log);
+  // G1 keeps every row, but its audit confirmed a finding: a lesson of `none` is no lesson then.
+  const file = path.join(dir, 'metrics', 'ledger.jsonl');
+  fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('"task":"G1","round":1,"auditor":"validator","reported":1,"unique":1,"confirmed":0', '"task":"G1","round":1,"auditor":"validator","reported":1,"unique":1,"confirmed":1'));
+  // Three of ten are drawn per seed; dry runs over a few seeds meet each of the three cases at least once.
+  const seen = new Set();
+  for (let seed = 1; seed <= 16 && seen.size < 3; seed++) {
+    const json = JSON.parse(cli(['sample', '--item', dir, '--seed', String(seed), '--date', '2026-02-03', '--no-history', '--dry-run', '--json']).out);
+    const of = (task, promise) => json.verdicts.find((v) => v.task === task && v.promise === promise);
+    if (of('G1', 'lesson')) { assert.equal(of('G1', 'lesson').verdict, 'MISSING'); assert.match(of('G1', 'lesson').where, /none.*signal/); seen.add('G1'); }
+    if (of('G2', 'lesson')) {
+      assert.equal(of('G2', 'lesson').verdict, 'VERIFIED');
+      assert.match(of('G2', 'lesson').where, /^TODO\.md:4/);
+      assert.equal(of('G2', 'findings').verdict, 'VERIFIED');
+      assert.equal(of('G2', 'estimate').verdict, 'MISSING');
+      seen.add('G2');
+    }
+    if (of('G4', 'lesson')) { assert.equal(of('G4', 'lesson').verdict, 'MISSING'); seen.add('G4'); }
+  }
+  assert.deepEqual([...seen].sort(), ['G1', 'G2', 'G4']);
+});
+
+test('spot: repeated work: a phrase on three or more Log lines of the window is a lead with its lines, fewer is not', () => {
+  const log = [
+    '- 2026-01-25 hub: installed copy synced by hand.',
+    '- 2026-01-26 hub: ledger rows typed by hand.',
+    '- 2026-01-27 hub: board row fixed by hand; one stale copy.',
+    '- 2026-01-28 hub: one more stale copy.',
+    '- 2025-11-01 hub: old line, by hand, stale, outside the window.',
+  ];
+  const { dir } = makeSpotRoot(24, log);
+  cli(spotArgs(dir));
+  const report = fs.readFileSync(path.join(dir, 'audits', 'surprise', 'SPOT-2026-02-03.md'), 'utf8');
+  const section = /## Repeated work[\s\S]*?(?=\n## )/.exec(report)[0];
+  assert.match(section, /^\| by hand \| 3 \| TODO\.md:4, TODO\.md:5, TODO\.md:6 \|$/m);
+  assert.doesNotMatch(section, /^\| stale /m);
+  assert.match(section, /lead/i);
+});
+
+test('spot: window: exit 0 inside Monday to Friday 08:00 to 17:00 local, 5 outside, 2 on a bad date', () => {
+  const at = (d) => cli(['window', '--now', d.toISOString()]);
+  assert.equal(at(new Date(2026, 2, 4, 8, 0)).code, 0);
+  assert.equal(at(new Date(2026, 2, 6, 16, 59)).code, 0);
+  assert.equal(at(new Date(2026, 2, 6, 17, 0)).code, 5);
+  assert.equal(at(new Date(2026, 2, 4, 7, 59)).code, 5);
+  assert.equal(at(new Date(2026, 2, 7, 12, 0)).code, 5);
+  assert.equal(at(new Date(2026, 2, 1, 12, 0)).code, 5);
+  assert.match(at(new Date(2026, 2, 7, 12, 0)).out, /outside the office window/);
+  assert.equal(cli(['window', '--now', 'sometime']).code, 2);
+});
+
+test('spot: sample with an items root draws one item among those with ten or more tasks to draw from', () => {
+  const a = makeSpotRoot(24);
+  fs.mkdirSync(path.join(a.root, '201 - Delta'));
+  fs.writeFileSync(path.join(a.root, '201 - Delta', 'STATUS.md'), ['| Task | State | Validator | Detail | Updated |', '|---|---|---|---|---|', '| D1 One | done | v | d | 2026-01-02 |', ''].join('\n'));
+  for (const seed of [1, 2, 3, 4]) assert.match(cli(['sample', '--items-root', a.root, '--seed', String(seed), '--date', '2026-02-03', '--no-history', '--dry-run']).out, /item=200 - Gamma population=24/);
+  assert.equal(cli(['sample', '--date', '2026-02-03']).code, 2);
 });

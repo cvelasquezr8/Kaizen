@@ -9,6 +9,7 @@ import crypto from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { record } from '../metrics/ledger.mjs';
+import { MIN_DRAWABLE, autoSince, logLine, boardRows, buildReport, drawSample, drawable, evaluate, indexPath, leadWindow, loadItem, percentsOf, readIndex, repeatedWork } from './sample.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const KAIZEN = path.resolve(HERE, '..', '..');
@@ -17,9 +18,11 @@ const RECENT = 10;
 const USAGE = `usage: node surprise-audit.mjs pick [--seed N] [--items-root DIR] [--item DIR] [--task ID] [--json]
        node surprise-audit.mjs run [--seed N] [--items-root DIR] [--item DIR] [--task ID] [--sample P] [--date YYYY-MM-DD] [--timeout-min M]
        node surprise-audit.mjs report --brief FILE --verdict FILE --vendor validator
+       node surprise-audit.mjs sample [--seed N] [--items-root DIR] [--item DIR] [--date YYYY-MM-DD] [--since YYYY-MM-DD|auto] [--repo DIR]... [--no-history] [--dry-run] [--json]
        node surprise-audit.mjs next-time [--seed N] [--now ISO]
+       node surprise-audit.mjs window [--now ISO]
        node surprise-audit.mjs check <item>/audits/surprise
-exit: 0 ok or PASS, 4 FAIL report written, 3 Codex unavailable (FALLBACK validator), 1 error, 2 usage`;
+exit: 0 ok or PASS, 4 FAIL report written (sample: a promise under its threshold), 3 Codex unavailable (FALLBACK validator), 5 outside the office window (window), 1 error, 2 usage`;
 
 // Processes derived from the method: each names where its rule is written and what the auditor checks.
 export const CATALOG = [
@@ -138,9 +141,33 @@ export function pick({ seed, itemsRoot, item, task, rng = mulberry32(seed) }) {
   return { seed, process: process_.id, itemDir: c.d, item: path.basename(c.d), task: row.id, row };
 }
 
-// Uniform in [now + 1 h, now + 24 h].
+// The office window, in local time: the scheduled audit fires only on these weekdays (0 is Sunday), from startHour up
+// to endHour.
+export const WINDOW = { days: [1, 2, 3, 4, 5], startHour: 8, endHour: 17 };
+export const inWindow = (d) => WINDOW.days.includes(d.getDay()) && d.getHours() >= WINDOW.startHour && d.getHours() < WINDOW.endHour;
+
+// Uniform over the office-window seconds that lie between one and twenty-four hours from now; when none do (a Friday
+// afternoon, a weekend), uniform over what is left of the first later window.
 export function nextTime(rng, now = new Date()) {
-  return new Date(Math.ceil(now.getTime() / 1000) * 1000 + 3600e3 + Math.floor(rng() * 23 * 3600) * 1000);
+  const from = Math.ceil(now.getTime() / 1000) * 1000 + 3600e3;
+  const to = from + 23 * 3600e3;
+  const windows = [];
+  for (let i = 0; i <= 8; i++) {
+    const day = new Date(now.getFullYear(), now.getMonth(), now.getDate() + i);
+    if (!WINDOW.days.includes(day.getDay())) continue;
+    const at = (hour) => new Date(day.getFullYear(), day.getMonth(), day.getDate(), hour).getTime();
+    if (at(WINDOW.endHour) > from) windows.push([Math.max(at(WINDOW.startHour), from), at(WINDOW.endHour)]);
+  }
+  const near = windows.map(([a, b]) => [a, Math.min(b, to)]).filter(([a, b]) => b > a);
+  const spans = near.length ? near : windows.slice(0, 1);
+  const total = spans.reduce((sum, [a, b]) => sum + (b - a) / 1000, 0);
+  let k = Math.floor(rng() * total);
+  for (const [a, b] of spans) {
+    const len = (b - a) / 1000;
+    if (k < len) return new Date(a + k * 1000);
+    k -= len;
+  }
+  return new Date(spans[0][0]);
 }
 const pad = (n) => String(n).padStart(2, '0');
 function localIso(d) {
@@ -327,10 +354,11 @@ function runCodex(brief, itemDir, rawFile, timeoutMs) {
 
 function parseArgs(argv) {
   const o = { _: [] };
-  const valued = new Set(['--seed', '--items-root', '--item', '--task', '--sample', '--date', '--timeout-min', '--brief', '--verdict', '--vendor', '--now']);
+  const valued = new Set(['--seed', '--items-root', '--item', '--task', '--sample', '--date', '--timeout-min', '--brief', '--verdict', '--vendor', '--now', '--since']);
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === '--json') o.json = true;
+    if (a === '--json' || a === '--dry-run' || a === '--no-history') o[a.slice(2)] = true;
+    else if (a === '--repo') { if (i + 1 >= argv.length) throw new Usage('--repo needs a value'); (o.repo ??= []).push(argv[++i]); }
     else if (valued.has(a)) { if (i + 1 >= argv.length) throw new Usage(`${a} needs a value`); o[a.slice(2)] = argv[++i]; }
     else if (a.startsWith('--')) throw new Usage(`unknown option: ${a}`);
     else o._.push(a);
@@ -395,9 +423,109 @@ function check(dir) {
   return problems.length ? 1 : 0;
 }
 
+// The rows of `metrics history` for one item, or null when the command fails: tokens and time are then UNKNOWN.
+function historyOf(itemDir) {
+  const r = spawnSync(process.execPath, [path.join(KAIZEN, 'tools', 'metrics', 'metrics.mjs'), 'history', '--json', '--root', path.dirname(itemDir)], { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, timeout: 10 * 60e3 });
+  try { return JSON.parse(r.stdout).rows.filter((h) => h.item === path.basename(itemDir)); } catch { return null; }
+}
+
+// The spot check: a seeded sample of closed tasks against the promises of a finished task. See sample.mjs.
+function sample(o) {
+  const seed = seedOf(o);
+  const rng = mulberry32(seed);
+  const date = o.date ?? today();
+  if (!/^\d{4}-\d\d-\d\d$/.test(date)) throw new Usage(`--date must be YYYY-MM-DD: ${date}`);
+  if (o.since !== undefined && o.since !== 'auto' && !/^\d{4}-\d\d-\d\d$/.test(o.since)) throw new Usage(`--since must be YYYY-MM-DD or auto: ${o.since}`);
+  const repos = o.repo?.length ? o.repo.map((r) => path.resolve(r)) : [KAIZEN];
+  let dirs;
+  if (o.item) {
+    dirs = [path.resolve(o.item)];
+    if (!fs.existsSync(path.join(dirs[0], 'STATUS.md'))) throw new Usage(`no STATUS.md in ${dirs[0]}`);
+  } else {
+    const root = itemsRootOf(o);
+    if (!root) throw new Usage('no items root: pass --items-root or --item, or set KAIZEN_ITEMS_ROOT');
+    let names;
+    try { names = fs.readdirSync(root, { withFileTypes: true }); } catch { throw new Usage(`items root not found: ${root}`); }
+    dirs = names.filter((e) => e.isDirectory() && /^\d{3} - /.test(e.name)).map((e) => path.join(root, e.name)).sort();
+    if (!dirs.length) throw new Usage(`no item folder in ${root}`);
+  }
+  const load = (dir) => {
+    const ctx = loadItem(dir, { repos });
+    const index = readIndex(dir);
+    // --since limits the new closes only: a task that comes back after its fix keeps its old date.
+    const since = o.since === 'auto' ? autoSince(index, date) : o.since;
+    const all = drawable(readBoard(dir).filter((r) => r.state === 'done'), index, ctx);
+    const fresh = since ? all.fresh.filter((r) => (/\d{4}-\d\d-\d\d/.exec(r.updated) ?? [''])[0] >= since) : all.fresh;
+    return { dir, ctx, index, fresh, returned: all.returned, n: fresh.length + all.returned.length };
+  };
+  const loaded = dirs.map(load);
+  const ready = loaded.filter((x) => x.n >= MIN_DRAWABLE);
+  if (!ready.length) {
+    // Too few closed tasks to draw from. The skip leaves one index line, so a sampler that never runs can be told
+    // from one that had nothing to do.
+    const most = [...loaded].sort((a, b) => b.n - a.n)[0];
+    if (!o['dry-run']) {
+      fs.mkdirSync(path.dirname(indexPath(most.dir)), { recursive: true });
+      fs.appendFileSync(indexPath(most.dir), `${JSON.stringify({ kind: 'skip', date, seed, drawable: most.n })}\n`);
+    }
+    console.log(o.json ? JSON.stringify({ seed, item: path.basename(most.dir), skipped: true, drawable: most.n }) : `surprise-audit: sample skipped (${most.n} closed tasks to draw from, fewer than ${MIN_DRAWABLE}) item=${path.basename(most.dir)}`);
+    return 0;
+  }
+  const it = o.item ? ready[0] : draw(rng, ready);
+  const item = path.basename(it.dir);
+  const population = [...it.fresh, ...it.returned].sort((a, b) => a.line - b.line);
+  const picked = drawSample(population, rng);
+  // Tokens and time come from the item's metrics report while it is newer than the last close; else from history.
+  if (!it.ctx.report.fresh && !o['no-history']) { const rows = historyOf(it.dir); if (rows) it.ctx.history = new Map(rows.map((h) => [h.task, h])); }
+  const verdicts = picked.flatMap((row) => evaluate(row, it.ctx));
+  const percents = percentsOf(verdicts, picked.length);
+  const window = leadWindow(it.index, date);
+  const leads = repeatedWork(it.ctx, window.from, window.to);
+  // Done rows the board parser gives no task id to are outside the sample; the report counts them.
+  const boardText = fs.readFileSync(path.join(it.dir, 'STATUS.md'), 'utf8');
+  const skippedIds = Math.max(0, boardText.split(/\r?\n/).filter((l) => /^\s*\|[^|]*\|\s*done\s*\|/.test(l)).length - readBoard(it.dir).filter((r) => r.state === 'done').length);
+  const dir = surpriseDir(it.dir);
+  let reportName = `SPOT-${date}.md`;
+  let text;
+  const build = () => { const rows = boardRows(percents, date, reportName); text = buildReport({ date, seed, item, counts: { fresh: it.fresh.length, returned: it.returned.length }, sample: picked, verdicts, percents, leads, window, rows, reportName, skippedIds }).text; return rows; };
+  let rows = build();
+  if (!o['dry-run']) {
+    fs.mkdirSync(dir, { recursive: true });
+    // An exclusive create: a second report of the same day gets -2, -3, and none is ever replaced.
+    for (let k = 1; ; k++) {
+      reportName = k === 1 ? `SPOT-${date}.md` : `SPOT-${date}-${k}.md`;
+      rows = build();
+      try { fs.writeFileSync(path.join(dir, reportName), text, { flag: 'wx' }); break; } catch (e) { if (e.code !== 'EEXIST') throw e; }
+    }
+    const index = [{ kind: 'run', date, seed, report: reportName, population: population.map((r) => r.id), sample: picked.map((r) => r.id) }, ...verdicts.map((v) => ({ kind: 'verdict', date, report: reportName, ...v }))];
+    fs.appendFileSync(indexPath(it.dir), index.map((r) => `${JSON.stringify(r)}\n`).join(''));
+  }
+  const exit = rows.length ? 4 : 0;
+  const forLog = o['dry-run'] ? null : logLine({ date, seed, item, sampleSize: picked.length, populationSize: population.length, percents, reportName, exit });
+  if (o.json) console.log(JSON.stringify({ seed, item, date, population: population.map((r) => r.id), fresh: it.fresh.length, returned: it.returned.length, sample: picked.map((r) => r.id), verdicts, percents: percents.map(({ id, ok, of, pct }) => ({ id, ok, of, pct })), leads, rows, report: o['dry-run'] ? null : reportName, logLine: forLog }));
+  else {
+    console.log(`surprise-audit: sample seed=${seed} item=${item} population=${population.length} (fresh ${it.fresh.length}, returned ${it.returned.length}) sample=${picked.length}: ${picked.map((r) => r.id).join(' ')}`);
+    for (const p of percents) console.log(`surprise-audit: promise ${p.id} ${p.ok}/${p.of} = ${p.pct}%`);
+    for (const l of leads) console.log(`surprise-audit: repeated ${l.phrase}: ${l.lines.length} Log lines`);
+    for (const r of rows) console.log(r);
+    console.log(o['dry-run'] ? 'surprise-audit: dry run, nothing written' : `surprise-audit: report ${path.join(dir, reportName)}`);
+    // The tool writes no Log: it prints the line, and the session that ran it appends it unchanged.
+    if (forLog) console.log(`surprise-audit: Log line for ${path.join(it.dir, 'TODO.md')}:\n${forLog}`);
+  }
+  return exit;
+}
+
 async function main(argv) {
   const o = parseArgs(argv);
   const cmd = o._[0];
+  if (cmd === 'sample') return sample(o);
+  if (cmd === 'window') {
+    const now = o.now === undefined ? new Date() : new Date(o.now);
+    if (Number.isNaN(now.getTime())) throw new Usage(`--now is not a date: ${o.now}`);
+    const inside = inWindow(now);
+    console.log(`surprise-audit: ${inside ? 'inside' : 'outside'} the office window (Monday to Friday, ${String(WINDOW.startHour).padStart(2, '0')}:00 to ${String(WINDOW.endHour).padStart(2, '0')}:00 local)`);
+    return inside ? 0 : 5;
+  }
   if (cmd === 'pick') {
     const sel = pick({ seed: seedOf(o), itemsRoot: itemsRootOf(o), item: o.item, task: o.task });
     const out = { seed: sel.seed, process: sel.process, item: sel.item, task: sel.task, line: sel.row.line };

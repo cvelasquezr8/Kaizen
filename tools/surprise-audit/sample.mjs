@@ -1,0 +1,341 @@
+// Spot check: a seeded sample of closed tasks, each checked against the promises a finished task must keep, from the
+// item's records only. No model is called: every verdict is a lookup in the board, the ledger, the metrics report,
+// the audits folder and the Log. See README.md, "The spot check".
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { spawnSync } from 'node:child_process';
+
+// Ledger row kinds, named once. `lesson`, `measure` and `ownerCorrection` are newer than most closed tasks: every
+// check below also reads the older records, so a task without them is judged on what it has.
+export const KINDS = { task: 'task', close: 'close', audit: 'audit', finding: 'finding', correction: 'correction', launch: 'launch', lesson: 'lesson', measure: 'measure', ownerCorrection: 'owner-correction' };
+
+export const BLOCK = 10; // closed tasks per block, in board order
+export const PER_BLOCK = 3; // tasks drawn from each block
+export const MIN_DRAWABLE = 10; // fewer tasks to draw from than this: the run is skipped
+export const ROW_THRESHOLD = 90; // a promise under this percent in a run gets a ready board row
+export const REPEAT_MIN = 3; // Log lines with the same phrase that make a repeated-work lead
+export const LEAD_DAYS = 14; // Log window of the first run; later runs start at the previous run
+export const INDEX_FILE = 'sample-index.jsonl';
+
+// Phrases that mark work done by hand or done again. A lead, not a conclusion: the report says so.
+export const REPEAT_PHRASES = [
+  ['by hand', /\bby hand\b/i], ['manual', /\bmanual(ly)?\b/i], ['rerun', /\bre-?r[ua]n\b|\bran again\b/i], ['reinstall', /\breinstall/i],
+  ['stale', /\bstale\b/i], ['not pushed', /\bnot pushed\b/i], ['not recorded', /\bnot recorded\b/i], ['out of quota', /out of (quota|credits)/i],
+  ['fallback', /\bfallback\b/i], ['flaky', /\bflak/i], ['timed out', /\btimed out\b|\btimeout\b/i], ['push guard', /\bpush guard\b/i],
+  ['owner correction', /\bowner correction\b/i], ['not done', /\bnot done\b/i], ['forgot or missed', /\bforgot\b|\bmissed\b/i],
+];
+
+const VERIFIED = 'VERIFIED';
+const MISSING = 'MISSING';
+const UNKNOWN = 'UNKNOWN';
+const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const readText = (file) => { try { return fs.readFileSync(file, 'utf8'); } catch { return null; } };
+const firstDate = (s) => (/\d{4}-\d\d-\d\d/.exec(s ?? '') ?? [null])[0];
+
+function gitCommitExists(repos, hash) {
+  return repos.some((repo) => spawnSync('git', ['-C', repo, 'cat-file', '-e', `${hash}^{commit}`], { stdio: 'ignore' }).status === 0);
+}
+
+// Everything the checks read from one item, loaded once. `history` is the rows of `metrics history --json` for this
+// item, or null when it was not run.
+export function loadItem(itemDir, { repos = [], history = null, commitExists = (h) => gitCommitExists(repos, h) } = {}) {
+  const ledger = (readText(path.join(itemDir, 'metrics', 'ledger.jsonl')) ?? '').split(/\r?\n/)
+    .map((l, i) => { try { return { ...JSON.parse(l), n: i + 1 }; } catch { return null; } }).filter((r) => r && typeof r === 'object');
+  let auditFiles = [];
+  try { auditFiles = fs.readdirSync(path.join(itemDir, 'audits')); } catch { /* no audits folder */ }
+  const log = (readText(path.join(itemDir, 'TODO.md')) ?? '').split(/\r?\n/).map((l, i) => ({ n: i + 1, l, date: (/^- (\d{4}-\d\d-\d\d)/.exec(l) ?? [])[1] })).filter((x) => x.date);
+  // The metrics report, when the item has one: its two per-task tables.
+  const reportFile = path.join(itemDir, 'METRICS-REPORT.md');
+  const reportText = readText(reportFile);
+  const report = { tokens: new Map(), wall: new Map(), fresh: false };
+  if (reportText !== null) {
+    const lines = reportText.split(/\r?\n/);
+    const section = (heading) => {
+      const a = lines.indexOf(heading);
+      if (a < 0) return [];
+      const b = lines.findIndex((l, i) => i > a && l.startsWith('## '));
+      return lines.slice(a + 1, b < 0 ? lines.length : b).map((l, i) => ({ n: a + 2 + i, cells: l.split('|').map((c) => c.trim()) })).filter((x) => x.cells.length > 2 && x.cells[0] === '');
+    };
+    for (const r of section('## Per task and round')) if (!report.tokens.has(r.cells[1])) report.tokens.set(r.cells[1], r.n);
+    for (const r of section('## Estimate vs actual')) report.wall.set(r.cells[1], { n: r.n, actual: r.cells[7] });
+    const lastClose = ledger.filter((r) => r.kind === KINDS.close).map((r) => Date.parse(r.time)).filter(Number.isFinite).sort((a, b) => b - a)[0];
+    report.fresh = lastClose === undefined || fs.statSync(reportFile).mtimeMs >= lastClose;
+  }
+  return { itemDir, ledger, auditFiles, log, report, history: history ? new Map(history.map((h) => [h.task, h])) : null, commitExists };
+}
+
+const rowsOf = (ctx, id, kind) => ctx.ledger.filter((r) => r.task === id && r.kind === kind);
+const latest = (ctx, id, kind) => rowsOf(ctx, id, kind).at(-1);
+const filesOf = (ctx, id) => ctx.auditFiles.filter((f) => f.startsWith(`${id}-`)).map((f) => f.slice(id.length + 1)).sort();
+// Log lines that name the task as a whole word (N49 does not match N49c or N49-2).
+const logOf = (ctx, id) => { const re = new RegExp(`(^|[^A-Za-z0-9-])${esc(id)}(?![A-Za-z0-9]|-[0-9a-z])`); return ctx.log.filter((x) => re.test(x.l)); };
+// A source for tokens and time was read and is current, so a task it does not name has no record (MISSING); without
+// one the value cannot be derived (UNKNOWN).
+const metricsCurrent = (ctx) => ctx.report.fresh || ctx.history !== null;
+const isValidatorFile = (f) => /(^|\d-)validator/.test(f);
+const isSecondFile = (f) => /codex|critic|second-auditor/.test(f);
+const isPanelFile = (f) => /panel/.test(f);
+// A task has a signal when a finding was confirmed, a correction batch ran, or the owner corrected it.
+export function signalsOf(ctx, id) {
+  const out = [];
+  if (rowsOf(ctx, id, KINDS.finding).some((r) => r.verdict === 'CONFIRMED') || rowsOf(ctx, id, KINDS.audit).some((r) => r.confirmed > 0)) out.push('confirmed finding');
+  if (rowsOf(ctx, id, KINDS.correction).length) out.push('correction');
+  if (rowsOf(ctx, id, KINDS.ownerCorrection).length) out.push('owner correction');
+  return out;
+}
+const hit = (verdict, where, inputs) => ({ verdict, where, inputs });
+// A number read from the latest measure row: a value, or UNKNOWN with the reason the row gives for its null.
+function measured(ctx, id, fields, positive = false) {
+  const m = latest(ctx, id, KINDS.measure);
+  if (!m) return null;
+  const f = fields.find((k) => typeof m[k] === 'number' && (!positive || m[k] > 0));
+  if (f) return hit(VERIFIED, `ledger:${m.n} ${f}=${m[f]}`, [m.n, f, m[f]]);
+  const reason = fields.map((k) => m.reasons?.[k]).find(Boolean) ?? 'no reason given';
+  return hit(UNKNOWN, `ledger:${m.n} ${fields[0]} not derived (${reason})`, [m.n, fields, reason]);
+}
+
+// One entry per promise: what a finished task must have on record, the question a gap raises, and the check. A check
+// returns VERIFIED with where the record is, MISSING when there is none, or UNKNOWN when a record exists but its
+// value cannot be derived; UNKNOWN counts against the promise like MISSING. `inputs` is what the check read: its hash
+// is the fingerprint that tells a later run whether the evidence changed.
+export const PROMISES = [
+  { id: 'commit', label: 'commit named and real', question: 'Why does a done row name no commit that exists?',
+    check(row, ctx) {
+      const hashes = [...new Set(row.text.match(/\b[0-9a-f]{7,40}\b/g) ?? [])].filter((h) => /[a-f]/.test(h) && /\d/.test(h)).slice(0, 8);
+      if (!hashes.length) return hit(MISSING, 'no commit hash in the board row', []);
+      const real = hashes.find((h) => ctx.commitExists(h));
+      return real ? hit(VERIFIED, `board:${row.line} ${real.slice(0, 12)}`, [hashes, real]) : hit(UNKNOWN, `board:${row.line} ${hashes[0].slice(0, 12)} is not a commit of the repositories read`, [hashes]);
+    } },
+  { id: 'estimate', label: 'estimate recorded', question: 'Why is there no estimate for this finished task?',
+    check(row, ctx) {
+      const t = rowsOf(ctx, row.id, KINDS.task).find((r) => typeof r.estimate === 'number' || typeof r.estimate?.wallMs === 'number');
+      return t ? hit(VERIFIED, `ledger:${t.n} ${typeof t.estimate === 'number' ? t.estimate : Math.round(t.estimate.wallMs / 60000)} min`, [t.n, t.estimate]) : hit(MISSING, 'no task row with an estimate', rowsOf(ctx, row.id, KINDS.task).map((r) => r.n));
+    } },
+  { id: 'real-time', label: 'real time', question: 'Why can the real time of this finished task not be read?',
+    check(row, ctx) {
+      const m = measured(ctx, row.id, ['wallMs']);
+      if (m) return m;
+      const r = ctx.report.wall.get(row.id);
+      if (r && r.actual && r.actual !== 'n/a') return hit(VERIFIED, `METRICS-REPORT.md:${r.n} ${r.actual}`, [r.actual]);
+      const h = ctx.history?.get(row.id);
+      if (typeof h?.wallMs === 'number') return hit(VERIFIED, `metrics history ${Math.round(h.wallMs / 60000)} min`, [h.wallMs]);
+      if (r || h) return hit(UNKNOWN, r ? `METRICS-REPORT.md:${r.n} actual wall n/a` : 'metrics history has no wall time', [r?.actual ?? null, h?.wallMs ?? null]);
+      return metricsCurrent(ctx) ? hit(MISSING, 'no measure row and no time in the metrics report or history', []) : hit(UNKNOWN, 'no current metrics report and no history read', []);
+    } },
+  { id: 'tokens', label: 'tokens', question: 'Why can the tokens of this finished task not be read?',
+    check(row, ctx) {
+      const m = measured(ctx, row.id, ['tokens'], true);
+      if (m) return m;
+      const n = ctx.report.tokens.get(row.id);
+      if (n) return hit(VERIFIED, `METRICS-REPORT.md:${n}`, [n]);
+      const h = ctx.history?.get(row.id);
+      if (h?.tokens > 0) return hit(VERIFIED, `metrics history ${h.tokens} tokens`, [h.tokens]);
+      if (h) return hit(UNKNOWN, 'metrics history found no tokens for the task (sessions untagged or transcripts gone)', [h.tokens ?? null]);
+      return metricsCurrent(ctx) ? hit(MISSING, 'no measure row and no tokens in the metrics report or history', []) : hit(UNKNOWN, 'no current metrics report and no history read', []);
+    } },
+  { id: 'validator-cost', label: 'validator cost', question: 'Why is the cost of validating this task not on record?',
+    check(row, ctx) {
+      const m = measured(ctx, row.id, ['validatorTokens', 'validatorCostUsd']);
+      if (m) return m;
+      const l = rowsOf(ctx, row.id, KINDS.launch).find((r) => /validator/.test(r.role ?? ''));
+      return l ? hit(VERIFIED, `ledger:${l.n} validator launch`, [l.n]) : hit(MISSING, 'no measure row and no validator launch row', []);
+    } },
+  { id: 'findings', label: 'findings counted', question: 'Why are the findings of this task not counted?',
+    check(row, ctx) {
+      const a = [...rowsOf(ctx, row.id, KINDS.audit), ...rowsOf(ctx, row.id, KINDS.finding)];
+      if (a.length) return hit(VERIFIED, `ledger:${a[0].n} (${a.length} rows)`, a.map((r) => r.n));
+      const m = latest(ctx, row.id, KINDS.measure);
+      if (typeof m?.reported === 'number') return hit(VERIFIED, `ledger:${m.n} reported=${m.reported}`, [m.n, m.reported]);
+      const l = logOf(ctx, row.id).find((x) => /\d+ reported/i.test(x.l));
+      return l ? hit(VERIFIED, `TODO.md:${l.n}`, [l.n, l.l]) : hit(MISSING, 'no audit or finding row and no count in the Log', []);
+    } },
+  { id: 'lesson', label: 'lesson recorded, or none with a reason', question: 'Why did this task leave no lesson, not even "none"?',
+    check(row, ctx) {
+      const signals = signalsOf(ctx, row.id);
+      const l = latest(ctx, row.id, KINDS.lesson);
+      if (l) {
+        return l.note === 'none' && signals.length ? hit(MISSING, `ledger:${l.n} lesson is none but the task has a signal (${signals.join(', ')})`, [l.n, l.note, signals]) : hit(VERIFIED, `ledger:${l.n} ${String(l.note).slice(0, 40)}`, [l.n, l.note, signals]);
+      }
+      const line = logOf(ctx, row.id).find((x) => /\blessons?( for [^:]{1,40})?:/i.test(x.l));
+      if (line) return hit(VERIFIED, `TODO.md:${line.n}`, [line.n, line.l]);
+      return hit(MISSING, signals.length ? `no lesson, and the task has a signal (${signals.join(', ')})` : 'no lesson row and no Lesson line in the Log', [signals]);
+    } },
+  { id: 'validator-output', label: 'validator output recorded', question: 'Where is the output of the validator of this task?',
+    check(row, ctx) {
+      const f = filesOf(ctx, row.id).find(isValidatorFile);
+      if (f) return hit(VERIFIED, `audits/${row.id}-${f}`, [f]);
+      const cell = row.text.trim().replace(/^\|/, '').split(/(?<!\\)\|/)[2]?.trim() ?? '';
+      return cell && /pass|ok\b|exit 0|->/i.test(cell) ? hit(VERIFIED, `board:${row.line} Validator cell`, [cell]) : hit(MISSING, 'no validator report file and no result in the Validator cell', [cell]);
+    } },
+  { id: 'tier-audits', label: 'audits of the risk tier present', question: 'Which audits of its risk tier did this task get, and where are they?',
+    check(row, ctx) {
+      const files = filesOf(ctx, row.id);
+      const auditors = rowsOf(ctx, row.id, KINDS.audit).map((r) => String(r.auditor ?? ''));
+      const tierFile = ctx.auditFiles.filter((f) => f.startsWith(`${row.id}-tier`)).sort().at(-1);
+      const fromFile = tierFile ? (/TIER (low|medium|high)/.exec(readText(path.join(ctx.itemDir, 'audits', tierFile)) ?? '') ?? [])[1] : undefined;
+      const fromClose = latest(ctx, row.id, KINDS.close)?.tier;
+      // No tier on record: medium, as the method says.
+      const tier = fromFile ?? fromClose ?? 'medium';
+      const source = fromFile ? 'tier file' : fromClose ? 'close row' : 'default';
+      const lacking = [];
+      if (!files.some(isValidatorFile) && !auditors.some((a) => /^validator/.test(a))) lacking.push('validator');
+      if (tier !== 'low' && !files.some(isSecondFile) && !auditors.some((a) => /codex|critic/.test(a))) lacking.push('second auditor');
+      if (tier === 'high' && !files.some(isPanelFile)) lacking.push('panel');
+      const inputs = [tier, source, files, auditors];
+      if (lacking.length) return hit(MISSING, `${tier} (${source}): no ${lacking.join(', ')} on record`, inputs);
+      if (fromFile && fromClose && fromFile !== fromClose) return hit(UNKNOWN, `tier file says ${fromFile}, close row says ${fromClose}`, inputs);
+      return hit(VERIFIED, `${tier} (${source})`, inputs);
+    } },
+  { id: 'auditors', label: 'auditors named, not the worker', question: 'Who audited this task?',
+    check(row, ctx) {
+      const a = rowsOf(ctx, row.id, KINDS.audit).filter((r) => r.auditor);
+      if (a.length) return hit(VERIFIED, `ledger:${a[0].n} ${[...new Set(a.map((r) => r.auditor))].join(', ')}`, a.map((r) => [r.n, r.auditor]));
+      const f = filesOf(ctx, row.id).filter((x) => isValidatorFile(x) || isSecondFile(x) || isPanelFile(x));
+      return f.length ? hit(VERIFIED, `audits/${row.id}-${f[0]}`, f) : hit(MISSING, 'no audit row and no auditor report file', []);
+    } },
+];
+
+export function evaluate(row, ctx) {
+  return PROMISES.map((p) => {
+    const r = p.check(row, ctx);
+    return { task: row.id, promise: p.id, verdict: r.verdict, where: r.where, fingerprint: crypto.createHash('sha256').update(JSON.stringify(r.inputs)).digest('hex').slice(0, 16) };
+  });
+}
+
+export const indexPath = (itemDir) => path.join(itemDir, 'audits', 'surprise', INDEX_FILE);
+export function readIndex(itemDir) {
+  return (readText(indexPath(itemDir)) ?? '').split(/\r?\n/).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+}
+
+// The tasks a run draws from: closed tasks no earlier run had in its population (fresh), plus tasks whose last
+// verdict on some promise was not VERIFIED and whose evidence for that promise has changed since (returned).
+export function drawable(doneRows, index, ctx) {
+  const seen = new Set(index.filter((r) => r.kind === 'run').flatMap((r) => r.population ?? []));
+  const last = new Map();
+  for (const r of index) if (r.kind === 'verdict') last.set(`${r.task}\n${r.promise}`, r);
+  const fresh = [];
+  const returned = [];
+  for (const row of doneRows) {
+    if (!seen.has(row.id)) { fresh.push(row); continue; }
+    const now = evaluate(row, ctx);
+    if (now.some((v) => { const was = last.get(`${v.task}\n${v.promise}`); return was && was.verdict !== VERIFIED && was.fingerprint !== v.fingerprint; })) returned.push(row);
+  }
+  return { fresh, returned };
+}
+
+// Blocks of ten in board order, three from each; a short last block gives its rounded share.
+export function drawSample(rows, rng) {
+  const out = [];
+  for (let start = 0; start < rows.length; start += BLOCK) {
+    const block = rows.slice(start, start + BLOCK);
+    const take = Math.round((block.length * PER_BLOCK) / BLOCK);
+    for (let i = block.length - 1; i > 0; i--) {
+      const j = Math.floor(rng() * (i + 1));
+      [block[i], block[j]] = [block[j], block[i]];
+    }
+    out.push(...block.slice(0, take).sort((a, b) => a.line - b.line));
+  }
+  return out;
+}
+
+export function percentsOf(verdicts, sampleSize) {
+  return PROMISES.map((p) => {
+    const ok = verdicts.filter((v) => v.promise === p.id && v.verdict === VERIFIED).length;
+    return { id: p.id, label: p.label, question: p.question, ok, of: sampleSize, pct: sampleSize ? Math.round((ok / sampleSize) * 100) : 0 };
+  });
+}
+
+// Phrases found on REPEAT_MIN or more Log lines dated from `from` to `to`, with their line numbers.
+export function repeatedWork(ctx, from, to) {
+  const lines = ctx.log.filter((x) => x.date >= from && x.date <= to);
+  return REPEAT_PHRASES.map(([phrase, re]) => ({ phrase, lines: lines.filter((x) => re.test(x.l)).map((x) => x.n) })).filter((x) => x.lines.length >= REPEAT_MIN);
+}
+
+// `--since auto`: new closes are read from the date of the last index line of the item (a run or a skip), and from
+// LEAD_DAYS back when the item has no index yet.
+export function autoSince(index, date) {
+  const last = index.map((r) => r.date).filter((d) => /^\d{4}-\d\d-\d\d$/.test(d ?? '')).at(-1);
+  if (last) return last;
+  const d = new Date(`${date}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() - LEAD_DAYS);
+  return d.toISOString().slice(0, 10);
+}
+
+// The one line the session that ran a spot check appends to the item's Log: what ran and where the report is.
+export function logLine({ date, seed, item, sampleSize, populationSize, percents, reportName, exit }) {
+  const low = percents.filter((p) => p.pct < ROW_THRESHOLD).map((p) => `${p.id} ${p.pct}%`);
+  return `- ${date} Spot check (surprise-audit sample): seed ${seed}, item ${item}, sample ${sampleSize} of ${populationSize}, under ${ROW_THRESHOLD}%: ${low.length ? low.join(', ') : 'none'}; report audits/surprise/${reportName}; exit ${exit}.`;
+}
+
+export function leadWindow(index, date) {
+  const prev = index.filter((r) => r.kind === 'run' && r.date < date).map((r) => r.date).sort().at(-1);
+  if (prev) return { from: prev, to: date };
+  const d = new Date(`${date}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() - LEAD_DAYS);
+  return { from: d.toISOString().slice(0, 10), to: date };
+}
+
+// One ready board row per promise under the threshold. Printed for the session that reads the report; no board is
+// ever written by this tool.
+export function boardRows(percents, date, reportName) {
+  return percents.filter((p) => p.pct < ROW_THRESHOLD).map((p, i) => `| 🆕 SPOT-${date}-${i + 1} Spot check: ${p.label} at ${p.pct}% (${p.ok} of ${p.of} sampled tasks) | pending | | new; audits/surprise/${reportName}; ${p.question} | ${date} |`);
+}
+
+const cellOf = (v) => (v.verdict === MISSING ? `${MISSING} ${v.where}` : `${v.verdict} ${v.where}`).replace(/\|/g, '/');
+
+export function buildReport({ date, seed, item, counts, sample, verdicts, percents, leads, window, rows, reportName, skippedIds }) {
+  const lines = [
+    `# Spot check ${date}: ${item}`,
+    '',
+    'A seeded sample of closed tasks, checked against the promises of a finished task from the records only. No model was called and nothing was fixed.',
+    '',
+    '| Field | Value |',
+    '| --- | --- |',
+    `| Date | ${date} |`,
+    `| Seed | ${seed} |`,
+    `| Item | ${item} |`,
+    `| Population | ${counts.fresh + counts.returned} closed tasks (${counts.fresh} new, ${counts.returned} back after a change) |`,
+    `| Sample | ${sample.length}: ${PER_BLOCK} of every ${BLOCK} in board order |`,
+    `| Replay | \`node tools/surprise-audit/surprise-audit.mjs sample --item <item> --seed ${seed} --date ${date} --dry-run\` on the same files |`,
+    '',
+    '## Verdicts',
+    '',
+    'VERIFIED names where the record is. MISSING: no record. UNKNOWN: a record exists but its value cannot be derived; it counts against the promise.',
+    '',
+    `| Task | Board line | ${PROMISES.map((p) => p.id).join(' | ')} |`,
+    `| --- | --- | ${PROMISES.map(() => '---').join(' | ')} |`,
+    ...sample.map((row) => `| ${row.id} | ${row.line} | ${PROMISES.map((p) => cellOf(verdicts.find((v) => v.task === row.id && v.promise === p.id))).join(' | ')} |`),
+    '',
+    '## Compliance per promise',
+    '',
+    '| Promise | VERIFIED | Percent |',
+    '| --- | --- | --- |',
+    ...percents.map((p) => `| ${p.label} | ${p.ok}/${p.of} | ${p.pct}% |`),
+    '',
+    '## Questions for the hub',
+    '',
+    ...(percents.some((p) => p.pct < ROW_THRESHOLD)
+      ? percents.filter((p) => p.pct < ROW_THRESHOLD).map((p, i) => `${i + 1}. ${p.label}, ${p.pct}%: ${p.question} Tasks: ${sample.filter((row) => verdicts.some((v) => v.task === row.id && v.promise === p.id && v.verdict !== VERIFIED)).map((row) => row.id).join(', ')}.`)
+      : [`None: every promise is at ${ROW_THRESHOLD}% or more in this sample.`]),
+    '',
+    '## Repeated work',
+    '',
+    `Phrases found on ${REPEAT_MIN} or more Log lines dated ${window.from} to ${window.to}. Each is a lead, not a conclusion: read the lines, then ask why no skill, script or hook does this work.`,
+    '',
+    ...(leads.length ? ['| Phrase | Lines | Where |', '| --- | --- | --- |', ...leads.map((l) => `| ${l.phrase} | ${l.lines.length} | ${l.lines.slice(0, 12).map((n) => `TODO.md:${n}`).join(', ')}${l.lines.length > 12 ? ', ...' : ''} |`)] : ['None found.']),
+    '',
+    '## Board rows to add',
+    '',
+    ...(rows.length ? [`One row per promise under ${ROW_THRESHOLD}%. The tool printed them and wrote no board; the hub adds the ones it accepts.`, '', ...rows] : ['None.']),
+    '',
+    '## What this check cannot see',
+    '',
+    '- Work with no board row, and a task whose records carry another id.',
+    '- Whether a record is true: it proves a validator output or an audit report exists, not that the run was honest.',
+    '- Who wrote the work: the records name auditor roles, not the worker beside them.',
+    ...(skippedIds ? [`- ${skippedIds} done rows whose first cell holds no task id with a digit were not read.`] : []),
+    '',
+  ];
+  return { name: reportName, text: lines.join('\n') };
+}

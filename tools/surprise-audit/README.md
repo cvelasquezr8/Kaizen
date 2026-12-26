@@ -1,6 +1,10 @@
 # surprise-audit: a random auditor from outside the factory
 
-Why: rules that rely on a model remembering get skipped, and the close checks only see what each close chose to show. A surprise auditor from another vendor (Codex) picks, at random, one process of the method and one recently closed task, reads the written rule, looks for the evidence where the rule says it must be, and leaves a dated pass/fail report. Nobody chooses what gets audited or when.
+Why: rules that rely on a model remembering get skipped, and the close checks only see what each close chose to show. This tool checks afterwards, at a time and on tasks nobody chose, and it is no part of a task close: it adds no step and no time to any task.
+
+It has two parts:
+- The spot check (`sample`): a seeded sample of closed tasks, each checked against the promises of a finished task from the item's records. No model is called.
+- The deeper look (`run`): a surprise auditor from another vendor (Codex) takes one process of the method and one closed task, reads the written rule, looks for the evidence where the rule says it must be, and leaves a dated pass/fail report.
 
 ```bash
 node tools/surprise-audit/surprise-audit.mjs run --items-root <items-root> < /dev/null
@@ -15,10 +19,50 @@ Node 20+, no dependencies, Windows and macOS. Codex runs through `tools/codex-au
 | `node surprise-audit.mjs pick [--seed N] [--items-root DIR] [--item DIR] [--task ID] [--json]` | Prints the pick only: seed, process, item, task. Writes nothing. |
 | `node surprise-audit.mjs run [--seed N] [--items-root DIR] [--item DIR] [--task ID] [--sample P] [--date YYYY-MM-DD] [--timeout-min M]` | Picks, writes the brief, runs Codex, writes the report (below). |
 | `node surprise-audit.mjs report --brief FILE --verdict FILE --vendor validator` | Finishes a run whose Codex call fell back: the validator agent's answer becomes the report. Refuses (exit 2, nothing changed) when that brief already has its report, or when the brief's header does not match its own file name and `audits/surprise` folder. |
-| `node surprise-audit.mjs next-time [--seed N] [--now ISO]` | Prints a random time between 1 and 24 hours from now, ISO with the local offset (the seed goes to stderr). |
+| `node surprise-audit.mjs sample [--seed N] [--items-root DIR] [--item DIR] [--date YYYY-MM-DD] [--since YYYY-MM-DD|auto] [--repo DIR]... [--no-history] [--dry-run] [--json]` | The spot check (below): draws the sample, writes the report and the index rows, prints the ready board rows. |
+| `node surprise-audit.mjs next-time [--seed N] [--now ISO]` | Prints a random time inside the office window, Monday to Friday from 08:00 up to 17:00 local, at least one hour from now, ISO with the local offset (the seed goes to stderr). The draw covers the window seconds of the next 24 hours; when there are none (a Friday afternoon, a weekend) it covers the first later window. |
+| `node surprise-audit.mjs window [--now ISO]` | Says whether now is inside the office window: exit `0` inside, `5` outside. |
 | `node surprise-audit.mjs check <item>/audits/surprise` | Checks every report in the folder; prints `SURPRISE REPORTS OK <n>` or one line per problem (below). |
 
-Exit codes: `0` PASS (or a sample miss, or a command that succeeded), `4` FAIL report written, `3` Codex unavailable (fallback), `1` error (Codex failure, timeout, an auditor answer with no verdict), `2` usage (bad option, unknown task, no closed task, a rule heading not found).
+Exit codes: `0` PASS (or a sample miss, a skipped spot check, a spot check with every promise at 90 percent or more, or a command that succeeded), `4` FAIL report written (spot check: a promise under 90 percent), `3` Codex unavailable (fallback), `5` outside the office window (`window` only), `1` error (Codex failure, timeout, an auditor answer with no verdict), `2` usage (bad option, unknown task, no closed task, a rule heading not found).
+
+## The spot check
+
+```bash
+node tools/surprise-audit/surprise-audit.mjs sample --items-root <items-root>
+```
+
+- Item: with `--items-root`, one item drawn among the `NNN - Name` folders that have at least 10 closed tasks to draw from; `--item DIR` pins it.
+- Population: the `done` rows of the board that no earlier spot check had in its population, plus the tasks that come back (below). `--since <date>` keeps only the new closes whose Updated cell holds that date or a later one; `--since auto` takes the date of the last line of the item's index (a run or a skip), and 14 days back when the item has no index yet. A task that comes back keeps its old date and is not filtered. Limit: a done row whose first cell has no task id with a digit (a name such as `WC` or `GRD-PUSH`) is given no id by the board reader, so it is never sampled; the report counts those rows.
+- Sample: blocks of ten in board order, three from each block (a short last block gives its rounded share), drawn by one seeded generator. `--seed`, else a random seed; the report records it, and the same seed on the same files gives the same sample.
+- Fewer than 10 tasks to draw from: nothing is audited, the command prints `sample skipped` and appends one `skip` line to the index, so a sampler that never runs can be told from one that had nothing to do.
+- Not drawn twice: a task that was in a population is never fresh again, drawn or not. A task comes back only when its last verdict on some promise was not VERIFIED and the evidence for that promise has changed since (its fingerprint differs), which is what a fix does.
+
+Promises (the `PROMISES` table in `sample.mjs`; the ledger row kinds are named once in `KINDS`):
+
+| Promise | VERIFIED when |
+| --- | --- |
+| `commit` | a hash in the board row is a commit of a repository read (`--repo`, default the Kaizen clone); a hash that is no commit there is UNKNOWN |
+| `estimate` | a `task` ledger row with an estimate (0 minutes counts) |
+| `real-time` | the latest `measure` row has `wallMs`, else the item's `METRICS-REPORT.md` or `metrics history` gives a wall time |
+| `tokens` | the latest `measure` row has `tokens` above 0, else the metrics report or `metrics history` gives tokens |
+| `validator-cost` | the latest `measure` row has `validatorTokens` or `validatorCostUsd`, else a `launch` row with the validator role |
+| `findings` | an `audit` or `finding` row, a `measure` row with `reported`, or a Log line that names the task and says `N reported` |
+| `lesson` | the latest `lesson` row; `none` is refused when the task has a signal (a confirmed finding, a `correction` row or an `owner-correction` row); without the row, a Log line that names the task and holds `Lesson:` |
+| `validator-output` | a validator report file `audits/<task>-...validator...`, else a Validator cell on the board that shows a result |
+| `tier-audits` | tier from `audits/<task>-tier*.txt`, else the close row, else medium; low needs the validator, medium adds a second auditor, high adds the panel, each read from `audits/` file names or `audit` rows; a tier file and a close row that disagree are UNKNOWN |
+| `auditors` | an `audit` row or an auditor report file names who audited |
+
+- Verdicts: VERIFIED with where the record is; MISSING when there is no record; UNKNOWN when a record exists but its value cannot be derived (a null `measure` field with its reason, an `n/a` in the report, tokens that `metrics history` cannot find). UNKNOWN is never shown as zero and counts against the promise like MISSING.
+- Tokens and time: read from `METRICS-REPORT.md` while it is newer than the last `close` row; else the command runs `node tools/metrics/metrics.mjs history --json` on the items root (about half a minute; `--no-history` skips it, and a task no source names is then UNKNOWN).
+- The `lesson`, `measure` and `owner-correction` row kinds are newer than most closed tasks: a task without them is judged on the older records.
+- Report: `<item>/audits/surprise/SPOT-<date>.md` (a second one that day gets `-2`; none is replaced): seed, the table of one row per task and one column per promise, the percent per promise, one question per promise under 90 percent with its tasks, the repeated work, the board rows, and what the check cannot see.
+- Repeated work: the phrases of `REPEAT_PHRASES` found on three or more Log lines (`TODO.md` lines that start with `- <date>`) dated since the previous spot check (the last 14 days on the first run), with their line numbers. They are leads, not conclusions: the reader decides whether a skill, script or hook is missing.
+- Board rows: for each promise under 90 percent in the run the command prints one ready row, `| 🆕 SPOT-<date>-<n> Spot check: <promise> at <p>% (<k> of <n> sampled tasks) | pending | | new; audits/surprise/<report>; <question> | <date> |`, and exits `4`. The tool never edits `STATUS.md`: the hub adds the rows it accepts.
+- Log line: after a report is written the command prints one ready line for the item's `TODO.md` Log, `- <date> Spot check (surprise-audit sample): seed <n>, item <item>, sample <k> of <population>, under 90%: <promise p%, ...|none>; report audits/surprise/<report>; exit <code>.` The tool writes no Log: the session that ran it appends the line unchanged.
+- Index: `<item>/audits/surprise/sample-index.jsonl`, append only, one JSON object per line: `{kind: "run", date, seed, report, population, sample}`, `{kind: "verdict", date, report, task, promise, verdict, where, fingerprint}` and `{kind: "skip", date, seed, drawable}`.
+- `--dry-run` prints the sample, the percents and the rows and writes nothing; `--json` prints one JSON object with the verdicts.
+- Cost: no model call. Local file reads, one `git cat-file` per hash named in a sampled row, and the history command when the report is stale.
 
 ## The pick
 
@@ -43,22 +87,24 @@ Codex fallback (wrapper exit 3): the tool prints `surprise-audit: FALLBACK valid
 
 ## When it runs
 
-Random in time: a one-time desktop scheduled task that re-arms itself at a random time within the next 24 hours. Never a cloud routine (it cannot read the local items) and never an in-conversation timer (it dies with the session). The task runs while the desktop app is open; a run missed while the app was closed fires at the next launch.
+Random in time, inside office hours: a one-time desktop scheduled task that re-arms itself at a random time of the office window (Monday to Friday, 08:00 to 17:00 local; `next-time`). Never a cloud routine (it cannot read the local items) and never an in-conversation timer (it dies with the session). The task runs while the desktop app is open; a run missed while the machine or the app was off fires at the next start: inside the window it runs, outside it only re-arms (`window`).
 
 Create it once with `create_scheduled_task` (`taskId` `kaizen-surprise-audit`, `fireAt` from `next-time`) and this prompt, with `<kaizen>` and `<items-root>` replaced by real paths:
 
 ```text
-Kaizen surprise audit. Self-contained: do every step, ask nothing.
+Kaizen surprise audit. Self-contained: do every step, ask nothing. Never edit a STATUS.md, never commit, never push.
 1. Re-arm first: run `node <kaizen>/tools/surprise-audit/surprise-audit.mjs next-time` and call update_scheduled_task with taskId "kaizen-surprise-audit" and fireAt set to the printed time.
-2. Run `node <kaizen>/tools/memcheck/memcheck.mjs --need 2`. Exit 2 (LOW): stop here and reply "surprise audit skipped: low memory".
-3. Run `node <kaizen>/tools/surprise-audit/surprise-audit.mjs run --items-root "<items-root>" < /dev/null` and keep its output.
-4. Exit 3: read the brief file named on the FALLBACK line, start the validator agent with that brief as its whole prompt (read-only), save its answer to a file in your scratch folder, then run the `report` command the output printed, with --verdict set to that file, once. Its exit 0, 4 and 1 mean the same as for run (exit 4: go to step 5); never run report again for the same brief.
-5. Exit 4 (FAIL): append the printed board row, unchanged, as the last row of the board table in the audited item's STATUS.md.
-6. If the item folder is in a git repo, commit locally only the new files under audits/surprise, metrics/ledger.jsonl and STATUS.md of that item, message "docs(audit): surprise audit <process> <verdict>". Never push.
-7. Reply in one line: verdict, process, item, task, report path. Exit 1: reply with the error lines.
+2. Run `node <kaizen>/tools/surprise-audit/surprise-audit.mjs window`. Exit 5 (outside Monday to Friday 08:00 to 17:00): stop here and reply "surprise audit: outside the office window, re-armed".
+3. Run `node <kaizen>/tools/memcheck/memcheck.mjs --need 2`. Exit 2 (LOW): stop here and reply "surprise audit skipped: low memory".
+4. Spot check: run `node <kaizen>/tools/surprise-audit/surprise-audit.mjs sample --items-root "<items-root>" --since auto` and keep its output. It calls no model. A `sample skipped` line: reply with that line and stop. Exit 1 or 2: reply with the error lines and stop.
+5. Exit 0 or 4: the output ends with `Log line for <path of TODO.md>:` and one line that starts with `- `. Append that line, unchanged, as the last line of that TODO.md. Write nothing else in the item. Exit 0: reply in one line: the item, the report path, "every promise at 90 percent or more". Stop.
+6. Exit 4 (a promise under 90 percent), deeper look on one task: open the report named on the `report` line, take the first task named in question 1 of its `Questions for the hub`, and run `node <kaizen>/tools/surprise-audit/surprise-audit.mjs run --item "<the item folder of the report>" --task <that task> < /dev/null`. Exit 3: read the brief file named on the FALLBACK line, start the validator agent with that brief as its whole prompt (read-only), save its answer to a file in your scratch folder, then run the `report` command the output printed, with --verdict set to that file, once; never run report again for the same brief.
+7. Reply: the item, the spot report path, each `promise` line under 90 percent, every board row the two commands printed (unchanged, for the hub to add), and the verdict and report path of the deeper look. Exit 1 there: add its error lines.
 ```
 
-Close-time sample (optional, for the close step): `node surprise-audit.mjs run --item <item> --task <closed id> --sample 0.2` audits the task just closed about one time in five; a miss prints `surprise-audit: skipped (sample 0.2, draw <x>)`, writes nothing and exits 0.
+The session that runs it writes one thing: the printed Log line, appended to the item's `TODO.md`. Everything else comes from the tool: the reports, the index and, on a FAIL of the deeper look, the `escaped` ledger row. No board is edited by the tool or by the session: the board rows of the spot check and the row of a failed `run` are only printed, and the hub of the item adds the ones it accepts. No message is sent to another session; the Log line is how the next hub learns of the run.
+
+Close-time sample of the deeper look (optional, for a close step; unrelated to the `sample` command): `node surprise-audit.mjs run --item <item> --task <closed id> --sample 0.2` audits the task just closed about one time in five; a miss prints `surprise-audit: skipped (sample 0.2, draw <x>)`, writes nothing and exits 0.
 
 ## Test
 
