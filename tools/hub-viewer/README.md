@@ -3,7 +3,7 @@ One read-only picture of an item: its task board, its audit board, the workers i
 
 `snapshot.mjs` exports one function, `snapshot({ itemDir, hubDir, now, os, cpu, isAlive })`. It has no command line.
 `home.mjs` lists the items worked on last: a command, and the function `home({ itemsRoot, limit, now, os, stat })`.
-`accounts.mjs` prints the usage windows and the plan of each account: a command, and the function `accounts({ accounts, now, env, limits, readers })`.
+`accounts.mjs` prints the usage windows, the plan and the free reset credits of each account: a command, and the function `accounts({ accounts, now, env, limits, readers })`.
 
 ## What `snapshot` reads
 - `<itemDir>/STATUS.md`: the task table. Without the file it throws an error with code `NO_STATUS`, without a task table one with code `NO_TABLE`.
@@ -40,7 +40,7 @@ node tools/hub-viewer/accounts.mjs --account <product>=<label>=<home> [--account
 ```
 Give `--account` once per account: `<product>` is `claude` or `codex`, `<label>` is `Personal` or `Trabajo`, and `<home>` is the config folder of the account (it may hold `=`). It prints one JSON object and exits 0:
 - `schema` (1) and `readAt`.
-- `accounts`, in the order of the command line: `product`, `label`, `plan`, `readAt` (that of its newest window, or null), `windows`, `resetCredits` (null for now) and `error` (null or `timeout`).
+- `accounts`, in the order of the command line: `product`, `label`, `plan`, `readAt` (that of its newest window, or null), `windows`, `resetCredits` (for a Codex account the count of free resets, a whole number of 0 or more; else null) and `error` (null or `timeout`).
 - `windows`: always `five_hour`, then `seven_day`, each with `kind`, `usedPercent`, `resetsAt`, `readAt` and `state`.
 
 The three states:
@@ -50,11 +50,11 @@ The three states:
 
 Where the figures come from:
 - `claude`: the windows from `<home>/kaizen/state/usage-claude.json` (written by `tools/usage`); the plan from `claude auth status`, run with `CLAUDE_CONFIG_DIR` set to the home. `claude` is looked up on `PATH` as `codex-audit` looks up `codex`. A home that is no folder gets no call.
-- `codex`: the windows of 300 and 10080 minutes from the local records of the home (`readUsage` of `tools/codex-audit`). `plan` is null.
+- `codex`: the windows of 300 and 10080 minutes from the local records of the home (`readUsage` of `tools/codex-audit`). `plan` is null. The count of reset credits from the read of `tools/codex-account` (`codex app-server`, started with `CODEX_HOME` set to the home; `KAIZEN_CODEX_BIN` picks the binary), in the same process. A home that is no folder gets no call, and a Claude account is never asked.
 
-The plan call prints the mail address of the account. The command keeps `subscriptionType` only (1 to 32 letters, digits, hyphens or underscores, else null), throws the standard error of the program away and repeats no text of it. It opens no file of a login, writes nothing into a home and starts no model turn.
+The plan call prints the mail address of the account. The command keeps `subscriptionType` only (1 to 32 letters, digits, hyphens or underscores, else null), throws the standard error of the program away and repeats no text of it. It opens no file of a login, writes nothing into a home and starts no model turn. It does start the local Codex server once per Codex home, and what that server writes into its own home is not in the hands of this command.
 
-Time limits: the accounts are read side by side. Each has 6 seconds; what has not come by then stays empty and `error` is `timeout`. The plan call has 4 of them, after which the program is killed with what it started (on Windows see the limits below) and `plan` is null. A program that is not there, that fails or that prints something else also gives a null `plan`. In these cases `error` stays null. The Codex records are read in one synchronous step, which the 6 seconds cannot cut short.
+Time limits: the accounts are read side by side. Each has 6 seconds; what has not come by then stays empty and `error` is `timeout`. The plan call has 4 of them, after which the program is killed with what it started (on Windows see the limits below) and `plan` is null. A program that is not there, that fails or that prints something else also gives a null `plan`. In these cases `error` stays null. The read of the reset credits has 3 of the 6 seconds, or what the account has left when that is less; one that fails or does not come in its time gives a null `resetCredits` and never sets `error`. The Codex records are read in one synchronous step, which the 6 seconds cannot cut short.
 
 Known limits:
 - Finding the `claude` program checks the folders of `PATH` one after another, with no way to cut a check short: a `PATH` folder on a share that does not answer can hold the whole command past its limits. The limit of the caller is what ends it then.
@@ -63,4 +63,4 @@ Known limits:
 
 On a bad command line it prints `accounts: ` and one of `bad product <value>`, `bad label <value>`, `bad account`, `no account given` or `unknown option` on stderr, nothing on stdout, and exits 1. The value is the one typed, without control characters and cut to 40 characters; one that holds an `@` is not repeated.
 
-Tests: `node --test tools/hub-viewer/snapshot.test.mjs`, `node --test tools/hub-viewer/home.test.mjs` and `node --test tools/hub-viewer/accounts.test.mjs` (fixtures in temp folders, and a stand-in `claude`).
+Tests: `node --test tools/hub-viewer/snapshot.test.mjs`, `node --test tools/hub-viewer/home.test.mjs` and `node --test tools/hub-viewer/accounts.test.mjs` (fixtures in temp folders, and a stand-in `claude`; the Codex server is the stand-in of `tools/codex-account`).

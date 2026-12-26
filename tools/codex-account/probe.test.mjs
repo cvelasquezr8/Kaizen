@@ -228,6 +228,12 @@ test('a good answer ends with the ok line, after the initialisation and the one 
   assert.deepEqual(received(folder), [initializeMessage(), initializedMessage(), rateLimitsMessage()]);
 });
 
+test('the server is started with the environment it is given', async (t) => {
+  const folder = scratch(t);
+  await probe.ask({ file: process.execPath, args: [FAKE, 'good', folder] }, undefined, { env: { ...process.env, STAND_IN_MARK: 'given' } });
+  assert.equal(JSON.parse(fs.readFileSync(path.join(folder, 'environment.json'), 'utf8')).mark, 'given');
+});
+
 test('a server that ends before it answers is named with its stage and exit code', async (t) => {
   for (const [behaviour, failed] of [
     ['exit-at-initialize', 'failed reading=read stage=initialize cause=exit exit_code=2'],
