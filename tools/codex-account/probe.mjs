@@ -100,11 +100,11 @@ async function end(child, closed, deadline) {
 }
 
 // Starts the server, sends the initialisation and the read, and ends the server, all within `limitMs`. Rejects only when
-// it cannot be started.
-export async function ask({ file, args }, limitMs = LIMIT_MS) {
+// it cannot be started. `env` is the environment of the server; without it the server gets that of this process.
+export async function ask({ file, args }, limitMs = LIMIT_MS, { env } = {}) {
   const started = Date.now();
   // Its stderr is dropped: it may name the account. Outside Windows it leads its own group, so that all of it can be killed.
-  const child = spawn(file, args, { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true, detached: process.platform !== 'win32' });
+  const child = spawn(file, args, { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true, detached: process.platform !== 'win32', env });
   const closed = new Promise((resolve) => child.once('close', resolve));
   const answer = await new Promise((resolve, reject) => {
     let stage = 'initialize';

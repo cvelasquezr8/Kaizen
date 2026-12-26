@@ -4,12 +4,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { readUsage } from '../codex-audit/codex-audit.mjs';
 import { usageFile } from '../usage/usage-file.mjs';
 import { accounts } from './accounts.mjs';
 
 const COMMAND = fileURLToPath(new URL('./accounts.mjs', import.meta.url));
+const APP_SERVER = new URL('../codex-account/fake-app-server.mjs', import.meta.url).href;
 // In the past of the real clock: the Codex usage reader drops a record stamped ahead of it.
 const NOW = Date.parse('2026-01-10T12:00:00.000Z');
 const HOUR = 3600 * 1000;
@@ -63,7 +64,7 @@ function setup(t) {
   if (process.platform === 'win32') fs.writeFileSync(path.join(bin, 'claude.cmd'), '@echo off\r\n"%~dp0\\stand-in.cjs" %*\r\n');
   else fs.writeFileSync(path.join(bin, 'claude'), `#!/bin/sh\nexec "${process.execPath}" "${script}" "$@"\n`, { mode: 0o755 });
 
-  const replaced = ['PATH', 'PATHEXT', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME'];
+  const replaced = ['PATH', 'PATHEXT', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'KAIZEN_CODEX_BIN'];
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !replaced.includes(key.toUpperCase())));
   Object.assign(env, { PATH: bin, PATHEXT: '.CMD' });
 
@@ -109,8 +110,16 @@ function setup(t) {
     return dir;
   };
   // The command with the stand-in as the only `claude`.
-  const run = (args, options = {}) => spawnSync(process.execPath, [options.script ?? COMMAND, ...args], { encoding: 'utf8', env, timeout: 30000 });
-  return { root, env, folder, claude, codex, calls, run };
+  const run = (args, options = {}) => spawnSync(process.execPath, [options.script ?? COMMAND, ...args], { encoding: 'utf8', env: options.env ?? env, timeout: 30000 });
+  // An environment whose codex is the stand-in server playing `behaviour`, and what that server noted.
+  const appServer = (behaviour) => {
+    const notes = folder(`notes-${behaviour}`);
+    const program = path.join(bin, `codex-${behaviour}.mjs`);
+    fs.writeFileSync(program, `process.argv.splice(2, 1, ${JSON.stringify(behaviour)}, ${JSON.stringify(notes)});\nawait import(${JSON.stringify(APP_SERVER)});\n`);
+    const note = (name) => fs.readFileSync(path.join(notes, name), 'utf8');
+    return { env: { ...env, KAIZEN_CODEX_BIN: program }, note };
+  };
+  return { root, env, folder, claude, codex, calls, run, appServer };
 }
 
 const gone = async (pids) => {
@@ -521,4 +530,153 @@ test('the command answers when it is started through a link to its folder', (t) 
   const result = fx.run(option('codex', 'Personal', fx.codex('codex')), { script: path.join(link, 'accounts.mjs') });
   assert.equal(result.status, 0, result.stderr);
   assert.equal(JSON.parse(result.stdout).accounts.length, 1);
+});
+
+test('a_codex_account_shows_the_count_of_the_stand_in', async (t) => {
+  const fx = setup(t);
+  const server = fx.appServer('two-credits');
+  const home = fx.codex('codex', { primary: codexWindow(12.5, 300, at(2)) });
+  const before = contents(home);
+  const list = [{ product: 'codex', label: 'Personal', home }, { product: 'claude', label: 'Trabajo', home: fx.claude('claude') }];
+  const result = await accounts({ accounts: list, now: NOW, env: server.env });
+  assert.deepEqual(result.accounts.map((a) => [a.resetCredits, a.error, states(a)]), [[2, null, ['read', 'none']], [null, null, ['none', 'none']]]);
+  assert.equal(JSON.parse(server.note('environment.json')).codexHome, home);
+  assert.deepEqual(contents(home), before);
+
+  // Only a Codex account whose home is a folder asks for the count.
+  const asked = [];
+  const none = [{ product: 'claude', label: 'Personal', home: fx.claude('other') }, { product: 'codex', label: 'Trabajo', home: path.join(fx.root, 'absent') }];
+  const unasked = await accounts({ accounts: none, now: NOW, env: fx.env, readers: { codexCredits: (dir) => asked.push(dir) } });
+  assert.deepEqual([asked, unasked.accounts.map((a) => a.resetCredits)], [[], [null, null]]);
+});
+
+test('a_count_that_does_not_come_in_its_time_gives_null_and_no_error', async (t) => {
+  const fx = setup(t);
+  const home = fx.codex('codex', { primary: codexWindow(12.5, 300, at(2)) });
+  const list = [{ product: 'codex', label: 'Personal', home }];
+  const shown = async (options) => {
+    const [account] = (await accounts({ accounts: list, now: NOW, env: fx.env, ...options })).accounts;
+    return [account, [account.resetCredits, account.error, states(account)]];
+  };
+  const NO_COUNT = [null, null, ['read', 'none']];
+
+  // Through the real source, with a server that never answers.
+  const server = fx.appServer('silent');
+  assert.deepEqual((await shown({ env: server.env, limits: { creditsMs: 4000 } }))[1], NO_COUNT);
+  assert.deepEqual(await gone([Number(server.note('server.pid'))]), []);
+
+  // A source that answers late is told to stop, and its answer changes nothing.
+  let told;
+  let answer;
+  const late = (dir, limitMs, signal) => new Promise((resolve) => { told = { limitMs, signal }; answer = resolve; });
+  const [account, figures] = await shown({ readers: { codexCredits: late }, limits: { creditsMs: 200 } });
+  assert.deepEqual(figures, NO_COUNT);
+  assert.ok(told.limitMs > 0 && told.limitMs <= 200, `${told.limitMs} ms`);
+  assert.equal(told.signal.aborted, true);
+  answer(5);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(account.resetCredits, null);
+
+  // The time the account has left is the limit when it is the shorter one, and running out of it is no error either.
+  assert.deepEqual((await shown({ readers: { codexCredits: late }, limits: { accountMs: 400 } }))[1], NO_COUNT);
+  assert.ok(told.limitMs <= 400, `${told.limitMs} ms`);
+
+  for (const codexCredits of [() => { throw new Error('no'); }, () => Promise.reject(new Error('no')), () => -1, () => 1.5, () => '2']) {
+    assert.deepEqual((await shown({ readers: { codexCredits } }))[1], NO_COUNT);
+  }
+});
+
+const codexUsageOf = (usedPercent) => ({ windows: [{ used_percent: usedPercent, window_minutes: 300, resets_at: null }], time: NOW });
+const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+
+test('a count that comes after its limit is not shown, also when the records come later still', async (t) => {
+  const fx = setup(t);
+  const [account] = (await accounts({
+    accounts: [{ product: 'codex', label: 'Personal', home: fx.codex('codex') }],
+    now: NOW,
+    env: fx.env,
+    limits: { creditsMs: 100 },
+    readers: { codexCredits: () => sleep(400).then(() => 2), codexUsage: () => sleep(900).then(() => codexUsageOf(5)) },
+  })).accounts;
+  assert.deepEqual([account.resetCredits, account.error, states(account)], [null, null, ['read', 'none']]);
+});
+
+test('the limit of the count starts when the source of the count is called', async (t) => {
+  const fx = setup(t);
+  let told;
+  // The records are read in one step that keeps everything else waiting.
+  const codexUsage = () => {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 700);
+    return codexUsageOf(5);
+  };
+  const codexCredits = (home, limitMs) => {
+    told = limitMs;
+    return sleep(20).then(() => 4);
+  };
+  const [account] = (await accounts({
+    accounts: [{ product: 'codex', label: 'Personal', home: fx.codex('codex') }],
+    now: NOW,
+    env: fx.env,
+    limits: { creditsMs: 300 },
+    readers: { codexUsage, codexCredits },
+  })).accounts;
+  assert.deepEqual([told, account.resetCredits, account.error], [300, 4, null]);
+});
+
+test('the command reads a count, and names on stderr the one it could not read', (t) => {
+  const fx = setup(t);
+  const home = fx.codex('codex', { primary: codexWindow(1, 300, FAR) });
+  const run = (behaviour) => fx.run(option('codex', 'Personal', home), { env: fx.appServer(behaviour).env });
+  const good = run('two-credits');
+  assert.deepEqual([good.status, good.stderr], [0, '']);
+  const [account] = JSON.parse(good.stdout).accounts;
+  assert.equal(account.resetCredits, 2);
+
+  // The whole line is pinned, so it holds no text of the server and no path.
+  const bad = run('error-at-read');
+  assert.deepEqual([bad.status, bad.stderr], [0, 'accounts: credits not read label=Personal cause=error-answer rpc_code=-32601\n']);
+  assert.deepEqual(Object.keys(JSON.parse(bad.stdout)), ['schema', 'readAt', 'accounts']);
+  assert.deepEqual(JSON.parse(bad.stdout).accounts, [{ ...account, resetCredits: null }]);
+});
+
+test('a count that could not be read is handed to the caller with its cause word, and nothing is written', async (t) => {
+  const fx = setup(t);
+  const home = fx.codex('codex');
+  const written = t.mock.method(process.stderr, 'write');
+  const noted = async (options, list = [{ product: 'codex', label: 'Trabajo', home }]) => {
+    const notes = [];
+    const result = await accounts({ accounts: list, now: NOW, env: fx.env, notes, ...options });
+    assert.deepEqual(result.accounts.map((a) => [a.resetCredits, a.error]), list.map(() => [null, null]));
+    assert.deepEqual(Object.keys(result), ['schema', 'readAt', 'accounts']);
+    return notes;
+  };
+  const failing = (failure) => ({ readers: { codexCredits: () => Promise.reject(failure) } });
+  const line = (words) => [`credits not read label=Trabajo cause=${words}`];
+
+  for (const [failure, words] of [
+    [{ cause: 'timeout' }, 'timeout'],
+    [{ cause: 'exit', exitCode: 2 }, 'exit exit_code=2'],
+    [{ cause: 'exit', exitCode: 'signal' }, 'exit exit_code=signal'],
+    [{ cause: 'error-answer', rpcCode: -32601 }, 'error-answer rpc_code=-32601'],
+    [{ cause: 'bad-output' }, 'bad-output'],
+    [{ cause: 'bad_shim' }, 'bad_shim'],
+    [{ cause: 'bad_home' }, 'bad_home'],
+    [{ cause: 'spawn_failed' }, 'spawn_failed'],
+    [{ cause: 'spawn_failed code=ENOENT' }, 'spawn_failed code=ENOENT'],
+    // Nothing that is not of its form is printed.
+    [{ cause: MAIL, exitCode: MAIL, rpcCode: home }, 'failed'],
+    [{ cause: `timeout ${home}` }, 'failed'],
+    [{ cause: `spawn_failed code=${home}` }, 'failed'],
+    [new Error(MAIL), 'failed'],
+    [null, 'failed'],
+  ]) assert.deepEqual(await noted(failing(failure)), line(words), words);
+  // No codex on the search path, through the real source.
+  assert.deepEqual(await noted({}), line('not_found'));
+  assert.deepEqual(await noted({ limits: { creditsMs: 100 }, readers: { codexCredits: never } }), line('timeout'));
+
+  // No line for an answer that names no count, for a Claude account or for a home that is no folder.
+  assert.deepEqual(await noted({ readers: { codexCredits: () => null } }), []);
+  const others = [{ product: 'claude', label: 'Personal', home: fx.claude('claude') }, { product: 'codex', label: 'Trabajo', home: path.join(fx.root, 'absent') }];
+  assert.deepEqual(await noted({}, others), []);
+  assert.equal(written.mock.callCount(), 0);
 });

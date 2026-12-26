@@ -1,9 +1,11 @@
-// The usage windows and the plan of each account, for a home screen. A reader of this output never opens the home of an
-// account. It opens no file of a login, writes nothing into a home and starts no model turn. No dependencies.
+// The usage windows, the plan and the free reset credits of each account, for a home screen. A reader of this output never
+// opens the home of an account. It opens no file of a login, writes nothing into a home and starts no model turn. For the
+// reset credits it starts the local Codex server once per Codex home. No dependencies.
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { readCredits } from '../codex-account/codex-account.mjs';
 import { commandFor, readUsage, resolveBin } from '../codex-audit/codex-audit.mjs';
 import { usageFile } from '../usage/usage-file.mjs';
 
@@ -11,11 +13,15 @@ import { usageFile } from '../usage/usage-file.mjs';
 const WINDOWS = [{ kind: 'five_hour', minutes: 300 }, { kind: 'seven_day', minutes: 10080 }];
 const PRODUCTS = ['claude', 'codex'];
 const LABELS = ['Personal', 'Trabajo'];
-// The time an account has in all, and how much of it the plan call may take.
-const LIMITS = { accountMs: 6000, planMs: 4000 };
-// How long a killed plan call is waited for. Ending before its process tree is gone could leave a child of it running.
+// The time an account has in all, and how much of it the plan call and the read of the reset credits may take.
+const LIMITS = { accountMs: 6000, planMs: 4000, creditsMs: 3000 };
+// How long a killed plan call, or a count that did not come, is waited for. Ending before its
+// process tree is gone could leave a child of it running.
 const KILL_MS = 1000;
 const PLAN_WORD = /^[A-Za-z0-9_-]{1,32}$/;
+// The words a read of the reset credits fails with. A cause of any other form could be free text, so it is not printed.
+const CREDITS_CAUSE = /^(timeout|exit|error-answer|bad-output|not_found|bad_shim|bad_home|spawn_failed( code=[A-Z0-9_]+)?)$/;
+const CREDITS_LATE = { cause: 'timeout' };
 // The form the writers of the usage file store a time in.
 const UTC_TIME = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(\.\d+)?Z$/;
 
@@ -157,8 +163,33 @@ function within(promise, ms, late) {
   return Promise.race([promise, limit]).finally(() => clearTimeout(timer));
 }
 
+// The read of the reset credits of a Codex home: `{ count }` with what the source gave, `{ failure }` when it failed or did
+// not come in its time (then with the call that is still `pending`), and nothing when the home is no folder. It gives the
+// first of the two that settles, so that nothing a late source does can reach the account.
+async function creditsOf(home, { creditsMs, deadline, signal }, source) {
+  const stats = fs.promises.stat(home).then((found) => found.isDirectory(), () => false);
+  const isFolder = await within(stats, deadline - Date.now(), null);
+  if (isFolder === false) return {};
+  // Counted from here, not from the start of the account: what ran before, as the blocking read of the records, does not
+  // take the time of this call.
+  const limitMs = Math.min(creditsMs, deadline - Date.now());
+  if (!isFolder || limitMs <= 0) return { failure: CREDITS_LATE };
+  const call = Promise.resolve()
+    .then(() => source(home, limitMs, signal))
+    .then((count) => ({ count }), (error) => ({ failure: error ?? {} }));
+  return within(call, limitMs, { failure: CREDITS_LATE, pending: call });
+}
+
+// Why a count could not be read, in words that hold no free text.
+function creditsNote(label, { cause, exitCode, rpcCode }) {
+  const word = typeof cause === 'string' && CREDITS_CAUSE.test(cause) ? cause : 'failed';
+  const exit = Number.isInteger(exitCode) || exitCode === 'signal' ? ` exit_code=${exitCode}` : '';
+  const rpc = Number.isInteger(rpcCode) ? ` rpc_code=${rpcCode}` : '';
+  return `credits not read label=${label} cause=${word}${exit}${rpc}`;
+}
+
 // One account within `limits.accountMs`: what has not come by then stays empty, and the account says so.
-async function readAccount({ product, label, home }, { now, limits, readers }) {
+async function readAccount({ product, label, home }, { now, limits, readers, notes }) {
   const deadline = Date.now() + limits.accountMs;
   const ended = new AbortController();
   // A source that fails holds no figure. Its error is dropped: the text could name a path or the account.
@@ -178,6 +209,11 @@ async function readAccount({ product, label, home }, { now, limits, readers }) {
     if (!(await fs.promises.stat(home)).isDirectory() || ended.signal.aborted) return;
     plan = await readers.claudePlan(home, Math.max(0, Math.min(limits.planMs, deadline - Date.now())), ended.signal);
   });
+  // The count has its own limit, never past that of the account, and is not part of what can leave the account unanswered:
+  // without it the account is shown as it is.
+  const credits = product === 'codex'
+    ? creditsOf(home, { creditsMs: limits.creditsMs, deadline, signal: ended.signal }, readers.codexCredits)
+    : {};
   const answered = await within(Promise.all([windows, planCall]).then(() => true), limits.accountMs, false);
   // Built at the limit, so that nothing that comes later changes it.
   const shown = WINDOWS.map(({ kind }, i) => windowOf(kind, figures[i], now));
@@ -190,25 +226,33 @@ async function readAccount({ product, label, home }, { now, limits, readers }) {
     resetCredits: null,
     error: answered ? null : 'timeout',
   };
-  if (!answered) {
+  const { count, failure, pending } = await credits;
+  if (Number.isInteger(count) && count >= 0) account.resetCredits = count;
+  if (failure) notes?.push(creditsNote(label, failure));
+  if (!answered || pending) {
     ended.abort();
-    await within(planCall, KILL_MS);
+    await within(Promise.all([planCall, pending]), KILL_MS);
   }
   return account;
 }
 
 /**
- * The usage windows and the plan of each of `accounts` ({ product, label, home }), in their order, all read side by side.
- * `limits` are the times an account and its plan call have; `readers` replaces the sources.
+ * The usage windows, the plan and the reset credits of each of `accounts` ({ product, label, home }), in their order, all read
+ * side by side.
+ * `limits` are the times an account, its plan call and its read of the credits have; `readers` replaces the sources. A list
+ * given as `notes` gets a line for each count that could not be read; this function writes nothing itself.
  */
-export async function accounts({ accounts: list, now = Date.now(), env = process.env, limits, readers }) {
+export async function accounts({ accounts: list, now = Date.now(), env = process.env, limits, readers, notes }) {
   const context = {
     now,
+    notes,
     limits: { ...LIMITS, ...limits },
     readers: {
       claudeWindows,
       codexUsage: readUsage,
       claudePlan: (home, limitMs, signal) => planOf(home, limitMs, env, signal),
+      // The read ends its server by its own limit, which is never past that of the account.
+      codexCredits: async (home, limitMs) => (await readCredits(home, { limitMs, env })).resetCredits,
       ...readers,
     },
   };
@@ -244,7 +288,11 @@ async function main(argv) {
     process.stderr.write(`accounts: ${wrong}\n`);
     return 1;
   }
-  process.stdout.write(`${JSON.stringify(await accounts({ accounts: list }))}\n`);
+  const notes = [];
+  const result = await accounts({ accounts: list, notes });
+  // On standard error, so that a caller that reads the object is not touched.
+  for (const note of notes) process.stderr.write(`accounts: ${note}\n`);
+  process.stdout.write(`${JSON.stringify(result)}\n`);
   return 0;
 }
 

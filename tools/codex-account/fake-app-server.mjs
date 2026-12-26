@@ -2,7 +2,7 @@
 // behaviour on its standard input and output.
 //
 // Usage: node fake-app-server.mjs <behaviour> [folder]   With a folder it writes there the lines it received, its process
-// id and the id of the child it started.
+// id, the id of the child it started and the home it was pointed at with the mark of its environment.
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -17,6 +17,16 @@ const SERVER_TEXT = `refused for ${['someone', 'example.invalid'].join('@')}`;
 
 const keep = (name, text) => { if (folder) fs.appendFileSync(path.join(folder, name), text); };
 const send = (message) => process.stdout.write(`${JSON.stringify(message)}\n`);
+const limits = { rateLimits: { primary: { usedPercent: 1 }, secondary: { usedPercent: 2 } }, rateLimitResetCredits: { availableCount: 3 } };
+// Answers that differ from the usual one only in what they say of the reset credits.
+const answers = {
+  'two-credits': { ...limits, rateLimitResetCredits: { availableCount: 2 } },
+  'no-credits-left': { ...limits, rateLimitResetCredits: { availableCount: 0 } },
+  'odd-credits': { ...limits, rateLimitResetCredits: { availableCount: '2' } },
+  'negative-credits': { ...limits, rateLimitResetCredits: { availableCount: -1 } },
+  'fraction-credits': { ...limits, rateLimitResetCredits: { availableCount: 1.5 } },
+  'no-credits-object': { rateLimits: { primary: limits.rateLimits.primary } },
+};
 const stay = () => setTimeout(() => {}, LIFE_MS);
 // A child that holds the pipes of this server open.
 const startHolder = (detached) => {
@@ -24,9 +34,11 @@ const startHolder = (detached) => {
   keep('holder.pid', String(child.pid));
   child.unref();
 };
-const limits = { rateLimits: { primary: { usedPercent: 1 }, secondary: { usedPercent: 2 } }, rateLimitResetCredits: { availableCount: 3 } };
 
-if (behaviour !== 'start-holder') keep('server.pid', String(process.pid));
+if (behaviour !== 'start-holder') {
+  keep('server.pid', String(process.pid));
+  keep('environment.json', JSON.stringify({ codexHome: process.env.CODEX_HOME, mark: process.env.STAND_IN_MARK }));
+}
 if (['silent', 'good-then-stays', 'good-then-stays-with-child', 'leaves-holder'].includes(behaviour)) stay();
 // On Windows the child is found through its parent while that one runs, and has to be detached to outlive it. Elsewhere
 // it has to stay in the group of its parent to be part of the same tree.
@@ -48,5 +60,5 @@ if (behaviour !== 'leaves-holder') readline.createInterface({ input: process.std
   }
   if (behaviour === 'exit-at-read') process.exit(1);
   if (behaviour === 'error-at-read') send({ id, error: { code: -32601, message: SERVER_TEXT, data: SERVER_TEXT } });
-  else send({ id, result: limits });
+  else send({ id, result: answers[behaviour] ?? limits });
 });
