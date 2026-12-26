@@ -69,11 +69,13 @@ export function blocks(content) {
 export const sentences = (content) => blocks(content).flatMap((b) => b.split(/(?<=[.!?])\s+(?=[A-Z`])|;\s*/));
 
 // The high tier runs one critic by default. A sentence that asks for three reviews must name when they apply.
-const THREE_REVIEWS = /\bthree[- ]lens (?:risk )?panel\b|\bthree (?:read-only |separate |independent |blind )?(?:one-lens )?(?:reviews?|reviewers|agents|validators|audits|reports|critics)\b|\bone lens each\b/i;
-const THREE_WHEN = /\b(?:only when|when|if)\b[^.]*\bhooks\//i;
-export const isOldPanel = (s) => THREE_REVIEWS.test(s) && !THREE_WHEN.test(s);
+const THREE_REVIEWS = /\bthree[- ]lens (?:risk )?panel\b|\bthree (?:[\w-]+ ){0,3}(?:reviews?|reviewers|agents|subagents|auditors|validators|audits|reports|critics)\b|\bone lens each\b/i;
+// They apply to a guard or parser diff, or when the plan's flag asks in its own words.
+const THREE_WHEN = /\b(?:only when|when|if)\b[^.]*\bhooks\/|`risk high, three-agent panel`/i;
+const THREE_ALWAYS = /\bnot only\b|\b(?:every|each|any|all) (?:[\w-]+ ){0,2}tasks?\b/i;
+export const isOldPanel = (s) => THREE_REVIEWS.test(s) && (THREE_ALWAYS.test(s) || !THREE_WHEN.test(s));
 // The plan score is advice. A sentence that makes 90 the approval bar states the old rule.
-export const isOldBar = (s) => /\b90(?:\/100)?\s+(?:points )?or\s+(?:more|higher|above|better)\b|\bat least 90\b|\bbelow 90\b|\b(?:needs?|requires?)\s+90\b|\bapprov\w*(?:\s+only)?\s+(?:at|above|from|with)\s+90\b/i.test(s);
+export const isOldBar = (s) => /\b90(?:\/100)?\s+(?:points )?or\s+(?:more|higher|above|better)\b|\bat least 90\b|\bbelow 90\b|\b(?:needs?|requires?)\s+90\b|\bapprov\w*(?:\s+only)?\s+(?:at|above|from|with)\s+90\b|\bapprov\w*\b[^.]*\b(?:if|when|once|unless)\b[^.]*\bscor(?:es?|ed|ing)\b[^.]*\b90\b|\bmust\s+score\s+90\b|\bbar\s+is\s+90\b/i.test(s);
 // Every text that states the panel or the plan approval rule.
 const RULE_FILES = [...TIER_FILES, 'method/risk.md', 'method/plan-judge.md', 'templates/plan.md', 'templates/plan-judge.md', 'agents/critic.md', 'catalog/agents.md'];
 
@@ -118,6 +120,8 @@ export const RULES = [
     { file, rule: 'tier-low', test: (s) => /\blow\b[^.]*\bvalidator\b[^.]*\balone\b/i.test(s) },
     { file, rule: 'tier-medium', test: (s) => /\bmedium\b[^.]*\b(?:Codex|second model)\b/i.test(s) },
   ]),
+  // The tool still words its verdict from a score; its README must say that word approves nothing.
+  { file: 'tools/plan-lint/README.md', rule: 'verdict-word-not-gate', re: /That word is not the approval rule: the score is advice/ },
   { file: 'skills/executing-plans/SKILL.md', rule: 'codex-tier-limit', test: (s) => /at medium and high, Codex\b/.test(s) },
   ...[...TIER_FILES, ...MOVED_FILES].map((file) => ({ file, rule: 'unconditional', absent: true, test: isUnconditional })),
   ...[...TIER_FILES, ...MOVED_FILES].map((file) => ({ file, rule: 'low-skips', absent: true, test: lowSkips })),

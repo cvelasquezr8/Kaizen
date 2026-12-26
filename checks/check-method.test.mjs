@@ -175,6 +175,10 @@ test('plan score: the changelog may still quote the old bar as history', () => {
   assert.equal(r.code, 0, r.out);
 });
 
+test('pins: execution.md without the panel audit row fails', () => {
+  const r = run(root((d) => edit(d, 'method/execution.md', (x) => x.replace('; a panel round gets one `panel` row, `skills/requesting-code-review` step 2', ''))));
+  failsOnly(r, 'FAIL method/execution.md | decision phrases present | a panel round gets one `panel` row');
+});
 test('pins: plan-judge.md without a plan judge rule fails', () => {
   const r = run(root((d) => edit(d, 'method/plan-judge.md', (x) => x.replaceAll('Only CONFIRMED findings fail a gate or cut a row', 'x'))));
   failsOnly(r, 'FAIL method/plan-judge.md | decision phrases present | Only CONFIRMED findings fail a gate or cut a row');

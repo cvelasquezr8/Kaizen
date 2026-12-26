@@ -68,7 +68,7 @@ const PHRASES = {
   'method/plan-judge.md': ['Hard gates', 'codex-audit', 'At most 2 rescore rounds', 'Full / half / zero', '(f) Every task has a risk flag', '(g) Each confirmed risk of a high task', 'cite evidence, environment and date', 'Only CONFIRMED findings fail a gate or cut a row', 'Proof is sized to the deliverable', 'A plan is judged only when the work it depends on is on origin main', 'No plan judge when every task of the plan corrects a finding that a finding verifier already CONFIRMED', 'or when the plan\'s risk tier is low', '`plan-lint --gate` stays mandatory for every plan', 'plan judge skipped: <which of the two reasons>', 'Nothing else skips it'],
   'method/judges.md': ['Plan judge findings go to the verifier the same way', 'codex-audit.mjs', 'results, not task states'],
   'method/hidden-judge.md': ['node tools/judge/judge.mjs test <item> <task>', '~/.kaizen/scores/<project>.md', 'not by file permissions', 'passed hidden assertions / total hidden assertions x 100', 'test-writer'],
-  'method/execution.md': ['Test-writer', '`tdd` (published in skills/tdd)'],
+  'method/execution.md': ['a panel round gets one `panel` row', 'Test-writer', '`tdd` (published in skills/tdd)'],
   'method/worker-brief.md': ['Change-lane variant'],
   'method/runtime.md': ['usage card', 'assume it is high and hand off', 'Context limit:'],
   'method/watchdog.md': ['`C--work-app`'],

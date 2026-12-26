@@ -105,6 +105,13 @@ test('a copy without the three-agent flag form fails rule 3', () => {
   failsRule3('- Auditors reported by risk tier', (l) => l.replace(' (`risk high, three-agent panel`)', ''), 'risk high, three-agent panel');
 });
 
+test('a copy whose recheck need not find the fixes fails rule 3', () => {
+  failsRule3('- Plan judge:', (l) => l.replace('finds those fixes in place.', 'does not need to find the fixes.'), 'finds those fixes in place');
+});
+
+test('a copy without the not yet practiced marker on the plan judge fails rule 3', () => {
+  failsRule3('- Plan judge:', (l) => l.replace(' (not yet practiced)', ''), '(not yet practiced)');
+});
 test('a copy with one row added fails rule 4', () => {
   const r = check(rootWith((lines, first, end) => { lines.splice(end, 0, '| An extra situation | `method/extra.md` |'); }));
   assertOnlyRule4Fails(r, /22 rows/);

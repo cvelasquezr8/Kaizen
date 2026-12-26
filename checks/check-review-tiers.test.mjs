@@ -72,9 +72,9 @@ test('policy: high keeps the panel', () => { passes('high-panel'); dropRule(J, '
 test('policy: three panel agents only for guard or parser diffs, or on request', () => { passes('panel-three-agents'); dropRule(J, 'panel-three-agents'); });
 test('policy: the panel round gets one ledger audit row', () => { passes('panel-row'); dropRule(J, 'panel-row'); });
 test('policy: the risk flag form that asks for three agents is named', () => {
-  for (const [file, rule] of [['method/risk.md', 'panel-flag-form'], [J, 'panel-three-agents']]) {
+  for (const [file, rules] of [['method/risk.md', ['old-panel', 'panel-flag-form']], [J, ['panel-three-agents']]]) {
     const r = run(root((d) => edit(d, file, (t) => t.replace('`risk high, three-agent panel`', '`risk high`'))));
-    assert.deepEqual(r.fails, [`FAIL ${file} | ${rule}`]);
+    assert.deepEqual(r.fails, rules.map((rule) => `FAIL ${file} | ${rule}`));
   }
 });
 test('policy: missing tier file with normal flag is medium', () => {
@@ -251,4 +251,36 @@ test('the requesting-code-review skill holds the risk-tier command and no grep t
   const S = 'skills/requesting-code-review/SKILL.md';
   assert.deepEqual(run(root((d) => edit(d, S, (t) => t.replace('risk-tier.mjs', 'tier.mjs')))).fails, [`FAIL ${S} | tier-command`]);
   assert.deepEqual(run(root((d) => edit(d, S, (t) => `${t}\ngrep -Ei '(auth|login|billing)'\n`))).fails, [`FAIL ${S} | no-grep-tier`]);
+});
+
+test('negative: an added sentence that makes 90 the gate fails', () => {
+  for (const s of ['Approve only if the plan scores 90/100.', 'A plan must score 90.', 'The approval bar is 90/100.']) {
+    assert.ok(tiers.isOldBar(s), s);
+    appendFails('method/plan-judge.md', 'old-plan-bar', s);
+  }
+});
+test('negative: three agents on every high task in other words fails', () => {
+  for (const s of [
+    'At high, both plus three validator agents, one per lens.',
+    'High adds three independent subagents.',
+    'Three separate one-lens agents run not only when the diff touches `hooks/`.',
+    'Three separate one-lens agents run on every high task when `hooks/` changes.',
+  ]) assert.ok(tiers.isOldPanel(s), s);
+  assert.ok(!tiers.isOldPanel('A plan that wants three separate lens agents writes its flag as `risk high, three-agent panel`.'));
+  for (const [file, from, to] of [
+    ['skills/verification-before-completion/SKILL.md', 'high, both plus the risk panel.', 'high, both plus three validator agents, one per lens.'],
+    [J, 'run instead only when the diff touches', 'run on every high task, not only when the diff touches'],
+  ]) {
+    const r = run(root((d) => edit(d, file, (t) => t.replace(from, to))));
+    assert.deepEqual(r.fails, [`FAIL ${file} | old-panel`]);
+  }
+});
+test('negative: the plan-lint README that keeps only the tool verdict bar fails', () => {
+  const R = 'tools/plan-lint/README.md';
+  const r = run(root((d) => {
+    fs.mkdirSync(`${d}/tools/plan-lint`, { recursive: true });
+    fs.copyFileSync(`${REPO}/${R}`, `${d}/${R}`);
+    edit(d, R, (t) => t.replace(/The tool prints `APPROVED`.*?\(`method\/plan-judge\.md`\)\./, 'APPROVED needs 90 or more and every gate PASS.'));
+  }));
+  assert.deepEqual(r.fails, [`FAIL ${R} | verdict-word-not-gate`]);
 });
