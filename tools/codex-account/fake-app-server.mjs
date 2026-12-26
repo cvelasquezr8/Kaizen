@@ -23,6 +23,8 @@ const answers = {
   'two-credits': { ...limits, rateLimitResetCredits: { availableCount: 2 } },
   'no-credits-left': { ...limits, rateLimitResetCredits: { availableCount: 0 } },
   'odd-credits': { ...limits, rateLimitResetCredits: { availableCount: '2' } },
+  'negative-credits': { ...limits, rateLimitResetCredits: { availableCount: -1 } },
+  'fraction-credits': { ...limits, rateLimitResetCredits: { availableCount: 1.5 } },
   'no-credits-object': { rateLimits: { primary: limits.rateLimits.primary } },
 };
 const stay = () => setTimeout(() => {}, LIFE_MS);

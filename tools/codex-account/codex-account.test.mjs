@@ -40,7 +40,9 @@ function standIn(t, behaviour) {
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
   const env = { ...process.env, KAIZEN_CODEX_BIN: bin };
-  return { root, home, env, note, pid };
+  // When the server noted its id, so just after it started.
+  const startedAt = () => fs.statSync(path.join(folder, 'server.pid')).mtimeMs;
+  return { root, home, env, note, pid, startedAt };
 }
 
 // Runs the command, with the stand-in as the only codex it can find.
@@ -70,16 +72,21 @@ test('read_with_no_credits_left', async (t) => {
 test('a_server_that_names_no_credits_gives_null', async (t) => {
   const none = standIn(t, 'no-credits-object');
   assert.deepEqual(await read(none), { status: 0, stdout: printed(null, false), stderr: '' });
-  const odd = standIn(t, 'odd-credits');
-  assert.deepEqual(await read(odd), { status: 0, stdout: printed(null), stderr: '' });
+  // A count that is text, below 0 or not whole is no count.
+  for (const behaviour of ['odd-credits', 'negative-credits', 'fraction-credits']) {
+    assert.deepEqual(await read(standIn(t, behaviour)), { status: 0, stdout: printed(null), stderr: '' }, behaviour);
+  }
 });
 
 test('no_answer_in_the_limit_exits_1', async (t) => {
   const fx = standIn(t, 'silent');
   const started = Date.now();
   assert.deepEqual(await read(fx), failed('timeout'));
-  const elapsed = Date.now() - started;
-  assert.ok(elapsed < 4000, `${elapsed} ms`);
+  const ended = Date.now();
+  // The limit runs from the start of the server, so the time is taken from there: what a loaded machine needs to start the
+  // command does not count. The second bound is under the 20 seconds after which the stand-in would end by itself.
+  assert.ok(ended - fx.startedAt() < 4000, `${ended - fx.startedAt()} ms after the start of the server`);
+  assert.ok(ended - started < 15000, `${ended - started} ms`);
   assert.ok(await gone(fx.pid()), 'the server is still running');
 
   const short = standIn(t, 'silent');

@@ -110,7 +110,7 @@ function setup(t) {
     return dir;
   };
   // The command with the stand-in as the only `claude`.
-  const run = (args, options = {}) => spawnSync(process.execPath, [options.script ?? COMMAND, ...args], { encoding: 'utf8', env, timeout: 30000 });
+  const run = (args, options = {}) => spawnSync(process.execPath, [options.script ?? COMMAND, ...args], { encoding: 'utf8', env: options.env ?? env, timeout: 30000 });
   // An environment whose codex is the stand-in server playing `behaviour`, and what that server noted.
   const appServer = (behaviour) => {
     const notes = folder(`notes-${behaviour}`);
@@ -562,7 +562,7 @@ test('a_count_that_does_not_come_in_its_time_gives_null_and_no_error', async (t)
 
   // Through the real source, with a server that never answers.
   const server = fx.appServer('silent');
-  assert.deepEqual((await shown({ env: server.env, limits: { creditsMs: 600 } }))[1], NO_COUNT);
+  assert.deepEqual((await shown({ env: server.env, limits: { creditsMs: 4000 } }))[1], NO_COUNT);
   assert.deepEqual(await gone([Number(server.note('server.pid'))]), []);
 
   // A source that answers late is told to stop, and its answer changes nothing.
@@ -584,4 +584,99 @@ test('a_count_that_does_not_come_in_its_time_gives_null_and_no_error', async (t)
   for (const codexCredits of [() => { throw new Error('no'); }, () => Promise.reject(new Error('no')), () => -1, () => 1.5, () => '2']) {
     assert.deepEqual((await shown({ readers: { codexCredits } }))[1], NO_COUNT);
   }
+});
+
+const codexUsageOf = (usedPercent) => ({ windows: [{ used_percent: usedPercent, window_minutes: 300, resets_at: null }], time: NOW });
+const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+
+test('a count that comes after its limit is not shown, also when the records come later still', async (t) => {
+  const fx = setup(t);
+  const [account] = (await accounts({
+    accounts: [{ product: 'codex', label: 'Personal', home: fx.codex('codex') }],
+    now: NOW,
+    env: fx.env,
+    limits: { creditsMs: 100 },
+    readers: { codexCredits: () => sleep(400).then(() => 2), codexUsage: () => sleep(900).then(() => codexUsageOf(5)) },
+  })).accounts;
+  assert.deepEqual([account.resetCredits, account.error, states(account)], [null, null, ['read', 'none']]);
+});
+
+test('the limit of the count starts when the source of the count is called', async (t) => {
+  const fx = setup(t);
+  let told;
+  // The records are read in one step that keeps everything else waiting.
+  const codexUsage = () => {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 700);
+    return codexUsageOf(5);
+  };
+  const codexCredits = (home, limitMs) => {
+    told = limitMs;
+    return sleep(20).then(() => 4);
+  };
+  const [account] = (await accounts({
+    accounts: [{ product: 'codex', label: 'Personal', home: fx.codex('codex') }],
+    now: NOW,
+    env: fx.env,
+    limits: { creditsMs: 300 },
+    readers: { codexUsage, codexCredits },
+  })).accounts;
+  assert.deepEqual([told, account.resetCredits, account.error], [300, 4, null]);
+});
+
+test('the command reads a count, and names on stderr the one it could not read', (t) => {
+  const fx = setup(t);
+  const home = fx.codex('codex', { primary: codexWindow(1, 300, FAR) });
+  const run = (behaviour) => fx.run(option('codex', 'Personal', home), { env: fx.appServer(behaviour).env });
+  const good = run('two-credits');
+  assert.deepEqual([good.status, good.stderr], [0, '']);
+  const [account] = JSON.parse(good.stdout).accounts;
+  assert.equal(account.resetCredits, 2);
+
+  // The whole line is pinned, so it holds no text of the server and no path.
+  const bad = run('error-at-read');
+  assert.deepEqual([bad.status, bad.stderr], [0, 'accounts: credits not read label=Personal cause=error-answer rpc_code=-32601\n']);
+  assert.deepEqual(Object.keys(JSON.parse(bad.stdout)), ['schema', 'readAt', 'accounts']);
+  assert.deepEqual(JSON.parse(bad.stdout).accounts, [{ ...account, resetCredits: null }]);
+});
+
+test('a count that could not be read is handed to the caller with its cause word, and nothing is written', async (t) => {
+  const fx = setup(t);
+  const home = fx.codex('codex');
+  const written = t.mock.method(process.stderr, 'write');
+  const noted = async (options, list = [{ product: 'codex', label: 'Trabajo', home }]) => {
+    const notes = [];
+    const result = await accounts({ accounts: list, now: NOW, env: fx.env, notes, ...options });
+    assert.deepEqual(result.accounts.map((a) => [a.resetCredits, a.error]), list.map(() => [null, null]));
+    assert.deepEqual(Object.keys(result), ['schema', 'readAt', 'accounts']);
+    return notes;
+  };
+  const failing = (failure) => ({ readers: { codexCredits: () => Promise.reject(failure) } });
+  const line = (words) => [`credits not read label=Trabajo cause=${words}`];
+
+  for (const [failure, words] of [
+    [{ cause: 'timeout' }, 'timeout'],
+    [{ cause: 'exit', exitCode: 2 }, 'exit exit_code=2'],
+    [{ cause: 'exit', exitCode: 'signal' }, 'exit exit_code=signal'],
+    [{ cause: 'error-answer', rpcCode: -32601 }, 'error-answer rpc_code=-32601'],
+    [{ cause: 'bad-output' }, 'bad-output'],
+    [{ cause: 'bad_shim' }, 'bad_shim'],
+    [{ cause: 'bad_home' }, 'bad_home'],
+    [{ cause: 'spawn_failed' }, 'spawn_failed'],
+    [{ cause: 'spawn_failed code=ENOENT' }, 'spawn_failed code=ENOENT'],
+    // Nothing that is not of its form is printed.
+    [{ cause: MAIL, exitCode: MAIL, rpcCode: home }, 'failed'],
+    [{ cause: `timeout ${home}` }, 'failed'],
+    [{ cause: `spawn_failed code=${home}` }, 'failed'],
+    [new Error(MAIL), 'failed'],
+    [null, 'failed'],
+  ]) assert.deepEqual(await noted(failing(failure)), line(words), words);
+  // No codex on the search path, through the real source.
+  assert.deepEqual(await noted({}), line('not_found'));
+  assert.deepEqual(await noted({ limits: { creditsMs: 100 }, readers: { codexCredits: never } }), line('timeout'));
+
+  // No line for an answer that names no count, for a Claude account or for a home that is no folder.
+  assert.deepEqual(await noted({ readers: { codexCredits: () => null } }), []);
+  const others = [{ product: 'claude', label: 'Personal', home: fx.claude('claude') }, { product: 'codex', label: 'Trabajo', home: path.join(fx.root, 'absent') }];
+  assert.deepEqual(await noted({}, others), []);
+  assert.equal(written.mock.callCount(), 0);
 });
