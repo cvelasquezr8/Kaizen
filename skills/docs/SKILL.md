@@ -5,7 +5,7 @@ description: "Write the two docs every worked topic gets: a technical doc for de
 
 # docs
 
-Executable checklist of `method/docs.md` (Kaizen repo, `KAIZEN_ROOT`). Where docs live (the item folder; the brain when one exists) and graph queries: `method/brain.md`, Docs first. Claim tags: `method/discovery.md`, Claim tags.
+Executable checklist of `method/docs.md` (Kaizen repo, `KAIZEN_ROOT`). Where docs live (the item folder; the brain when one exists): `method/brain.md`, Docs first. Graph queries: `catalog/mcp.md`. Claim tags: `method/discovery.md`, Claim tags.
 
 Roles: the orchestrator decides what to document and checks the result. A worker (`worker`) may draft or update the files; `local-docs-explorer` (local) or `web-researcher` (web) may fetch facts. Workers never decide or commit. The owner decides sharing. Owner rules beat this skill.
 

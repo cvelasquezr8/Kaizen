@@ -19,12 +19,9 @@ const BRAIN = [
   '',
   '## Docs first',
   '- Change: write to the notes repo.',
-  '- Item: brief.md, teach-back.md, inbox/, gaps.md, docs/index.md',
+  '- Item: brief.md, teach-back.md, gaps.md, docs/index.md',
   '- docs/<axis-1>/<axis-2>/technical.md',
   '- docs/<axis-1>/<axis-2>/business.md',
-  '',
-  '## Graph queries',
-  'Answer without a brain, from the item folder.',
   '',
 ].join('\n');
 
@@ -138,10 +135,6 @@ test('fixture: a line making the brain mandatory fails', () => {
 
 test('fixture: brain.md without "the owner asks for" fails', () => {
   bad(run(root({ 'method/brain.md': BRAIN.replace('the owner asks for', 'the owner wants') })), /^FAIL method\/brain\.md: lacks "the owner asks for"$/m);
-});
-
-test('fixture: a Graph queries section without "without a brain" fails', () => {
-  bad(run(root({ 'method/brain.md': BRAIN.replace('without a brain', 'with nothing') })), /^FAIL method\/brain\.md: Graph queries lacks "without a brain"$/m);
 });
 
 test('fixture: a root that does not exist exits 2 with COULD NOT CHECK', () => {

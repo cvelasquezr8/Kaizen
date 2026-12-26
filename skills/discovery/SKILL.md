@@ -31,7 +31,7 @@ Each step ends on its check. Do not start the next step before the check holds.
 
 ### 2. Research first, in this order
 Stop at the first level that answers the question. Record every source next to its finding.
-1. Past work: the item folders (`docs/index.md`, past briefs and docs), and the brain when one exists (`graphify query "<question>"`, its index and FAQ). New findings go to the item folder inbox (inside an approved Item only).
+1. Past work: the item folders (`docs/index.md`, past briefs and docs), and the brain when one exists (`graphify query "<question>"`, its index and FAQ). New findings go to the business brief and unknowns to the gap register (inside an approved Item only).
 2. Code: read what the system really does. Cite `file:line`.
 3. Read-only data: SELECT only, in a read-only transaction, through the project's read-only helper. Cite the query and the result. Never write.
 4. Project docs and library docs.

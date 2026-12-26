@@ -1,5 +1,5 @@
 # Brain and memory
-Read when: Memory, item folder or brain, graph queries, inbox and gaps
+Read when: Memory, item folder or brain, gaps
 Core rule: see CORE.md, Memory and brain. This file holds the detail.
 
 ## Memory
@@ -23,7 +23,6 @@ Core rule: see CORE.md, Memory and brain. This file holds the detail.
 Kaizen works the same without a brain. The item folder is always the home of an item's knowledge, and future questions are answered from it before the code (guidance); the `hooks/item-context/item-context.mjs` hook loads it when an item is named. Without a brain the item folder holds:
 - `brief.md`: the business brief (`templates/brief.md`).
 - `teach-back.md`: the teach-back, the business doc draft.
-- `inbox/`: raw research.
 - `gaps.md`: the gap register (`templates/gaps.md`).
 - `docs/index.md`: the domain axes, one line per doc.
 - `docs/<axis-1>/<axis-2>/technical.md` and `docs/<axis-1>/<axis-2>/business.md`: the two docs per topic (`method/docs.md`).
@@ -39,22 +38,13 @@ A Change with no item keeps its topic docs in a folder for its topic in the note
 A brain is an optional index on top of the item folders: it makes searching documents, processes and rules easier, and nothing in the method waits for it. Creating one is a task the owner asks for. Where it lives: the folder the project chooses, for example `<project>/brain/`, or a separate brain repo the owner names. Never inside Kaizen. Skeleton:
 - `index.md`: the domain axes, one line per doc that links the item folder file (the index links the item folder docs; it does not replace them).
 - `faq.md`: answers to questions already asked.
-- `inbox/` and `gaps.md`: research and unknowns that span items.
+- `gaps.md`: unknowns that span items.
 - `domain/<axis-1>/<axis-2>/`: links to, or copies of, the item folder docs.
 
-## Graph queries
-- (not yet practiced) Tool: graphify (see `catalog/mcp.md`). It turns code, docs and PDFs into one queryable graph. It works without a brain: build it over the code and the item folders.
-- Build once per project: `/graphify .` in the assistant. Rebuild after large changes.
-- Then ask: `graphify query "<question>"`, `graphify path "<A>" "<B>"`, `graphify explain "<X>"`.
-- The `.md` files stay the source of truth. The graph is how you query them, never a replacement.
-- Check the graph is not stale before trusting it. If it is, rebuild or read the files.
-
-## Inbox and gaps
-(not yet practiced) Idea of inbox plus gaps plus a wiki from https://github.com/ericrisco/rsc-harness. Both live in the item folder (Docs first).
-- `inbox/`: raw research lands here first (links, notes, query results). Consolidate it into topic pages, then clear it.
+## Gaps
 - `gaps.md`: every unknown, with how to close it (a query to run, a person to ask, a file to read). Use `templates/gaps.md`.
 - A blocking gap stops plan approval until closed.
-- Tag claims in consolidated pages with the tags defined in `method/discovery.md`, Claim tags.
+- Tag claims in topic pages with the tags defined in `method/discovery.md`, Claim tags.
 
 ## Domain docs
 Every worked topic gets two docs in the item folder (`docs/`, Docs first), linked from the brain index when one exists. Axes, outlines and sharing: `method/docs.md`. (not yet practiced)

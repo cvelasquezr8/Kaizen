@@ -68,7 +68,7 @@ else {
   if (!docs) fail(`${BRAIN}: no "## Docs first" section`);
   else {
     const text = docs.join('\n');
-    for (const entry of ['brief.md', 'teach-back.md', 'inbox/', 'gaps.md', 'docs/index.md', 'docs/<axis-1>/<axis-2>/technical.md', 'docs/<axis-1>/<axis-2>/business.md']) {
+    for (const entry of ['brief.md', 'teach-back.md', 'gaps.md', 'docs/index.md', 'docs/<axis-1>/<axis-2>/technical.md', 'docs/<axis-1>/<axis-2>/business.md']) {
       if (!text.includes(entry)) fail(`${BRAIN}: Docs first lacks ${entry}`);
     }
     if (!docs.some((l) => l.includes('Change') && l.includes('notes repo'))) fail(`${BRAIN}: Docs first lacks the Change line`);
@@ -76,8 +76,6 @@ else {
   const all = lines.join('\n');
   if (!all.includes('links the item folder')) fail(`${BRAIN}: lacks "links the item folder"`);
   if (!all.includes('the owner asks for')) fail(`${BRAIN}: lacks "the owner asks for"`);
-  const graph = section('Graph queries');
-  if (!graph || !graph.join('\n').includes('without a brain')) fail(`${BRAIN}: Graph queries lacks "without a brain"`);
 }
 
 if (problems.length) console.log(problems.join('\n'));

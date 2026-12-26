@@ -14,7 +14,7 @@ Name the lane in one line before acting. If two lanes fit, take the lighter one 
 Does: read code, item folders, the brain when one exists and read-only data; explain, investigate, review, compare, propose.
 Writes: nothing in the project. Memory saves are always allowed.
 Does not write: files, plans, tables, topic docs, branches.
-Reports research in chat only. Research inbox writes happen inside an approved Change or Item. A research answer tags its claims and cites evidence (`method/discovery.md`, Claim tags).
+Reports research in chat only. Business brief and gap register writes happen inside an approved Item. A research answer tags its claims and cites evidence (`method/discovery.md`, Claim tags).
 
 ## Change
 Does: one understood change, any number of files. Short plan in chat first: one validator command and one `Expected:` line. Explore in proportion, observe RED when a runnable test exists, then GREEN, then the focused test and the suite once each. A worker writes the code and tests; the orchestrator plans and owns git.

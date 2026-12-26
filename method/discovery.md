@@ -13,7 +13,7 @@ Do not add a requirement the owner did not ask for. Mark assumptions as assumpti
 
 ## Research first
 (guidance) The owner may be new to the domain, so facts are looked up, not asked. Go in this order and stop when the question is answered:
-1. Past work: the item folders, and the brain when one exists (`graphify query`, the index, past briefs and docs). Save new findings to the item folder inbox. Inbox writes happen inside an approved Change or Item; in the Answer lane report research in chat only.
+1. Past work: the item folders, and the brain when one exists (`graphify query`, the index, past briefs and docs). Save new findings to the business brief and unknowns to the gap register. Those writes happen inside an approved Item; in the Answer lane report research in chat only.
 2. Code: read what the system really does. Cite file:line.
 3. Read-only data: SELECT-only access in a read-only transaction. Cite the query and the result. Never write.
 4. Docs: the project's own docs and library docs.

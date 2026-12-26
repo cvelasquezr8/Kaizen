@@ -31,7 +31,7 @@ Pick one lane per request. Name it in one line before acting (`Kaizen: Answer`, 
 - Never clone, commit or push in a new project before the owner says which GitHub account to use. Set that identity per folder; never change the global identity or remove other credentials.
 - Never read, print or commit secrets (`.env*`, tokens, keys, credentials).
 - Never put internal ids (item numbers, task or log ids), private note paths, or people's names as the source of a decision into project code, comments, tests, fixture names, log and error messages, or commit messages, nor phrases that cite internal decisions or workflow ("hub decision", "as agreed"). Comments explain the problem, the solution and the why, author-agnostic.
-- Never create files, folders or scaffolding outside the approved work. The method's own artifacts (task document, task and audit tables, research inbox, gaps and topic docs, lessons) belong to an approved Change or Item. Propose anything else in chat first.
+- Never create files, folders or scaffolding outside the approved work. The method's own artifacts (task document, task and audit tables, business brief, gap register and topic docs, lessons) belong to an approved Change or Item. Propose anything else in chat first.
 - Never reformat untouched code (quotes, wrapping, indentation, blank lines) or run formatters on whole files. The diff shows only the requested change.
 - Never install a skill, plugin or tool before checking that nothing already installed covers it.
 - Never trust an owner answer on business logic without trying to verify it. The owner may be new to the domain.
@@ -69,9 +69,8 @@ Pick one lane per request. Name it in one line before acting (`Kaizen: Answer`, 
 - Resolve the memory project before the first memory read and fail closed (`method/brain.md`, Memory project). A memory save never replaces the final answer, and a memory failure never blocks it.
 - Start and resume: before working, always consult memory, the item folder and the brain when one exists. When a work item or topic is named, search memory and its log first and state in one line where it stopped before acting. Before ending a session that touched it, log the next step and save memory.
 - Docs first, code second: answer from the item folder docs (and the brain when one exists) and follow their citations; open code only for what they lack or to verify before editing (guidance). The item-context hook (`hooks/item-context/item-context.mjs`) loads the item folder's handoff, status and Log when an item is named.
-- Research goes to the research inbox; unknowns go to the gaps list. Both live in the item folder. (not yet practiced)
 - Every worked topic gets a technical doc (for developers) and a business-logic doc, classified by the project's domain axes (for an insurance rater: line of business, then carrier), inside the item folder.
-- Kaizen works the same without a brain: the item folder holds what a brain would (brief, teach-back, inbox, gaps, topic docs; `method/brain.md`, Docs first). A brain, when one exists, is only an optional index on top.
+- Kaizen works the same without a brain: the item folder holds what a brain would (brief, teach-back, gaps, topic docs; `method/brain.md`, Docs first). A brain, when one exists, is only an optional index on top.
 
 ## Code
 - CRLF line endings, except `*.sh` and `.husky/*` (LF).
@@ -104,7 +103,7 @@ Pick one lane per request. Name it in one line before acting (`Kaizen: Answer`, 
 | Roles and models, TDD, code details (lint, CRLF exceptions, comments), relaying a blocking choice | `method/execution.md` |
 | Closing a task, auditors, finding verifier, corrections | `method/judges.md` |
 | An owner correction, a CONFIRMED finding, improving the method | `method/improve-loop.md` |
-| Memory, item folder or brain, graph queries, inbox and gaps | `method/brain.md` |
+| Memory, item folder or brain, gaps | `method/brain.md` |
 | Git, branches, commits, merge rules, secrets, destructive actions | `method/safety.md` |
 | Free-RAM checks, quota, handoff, Windows and macOS | `method/runtime.md` |
 | Writing technical or business docs | `method/docs.md` |

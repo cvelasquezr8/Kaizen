@@ -143,6 +143,11 @@ test('debugging: production failure points to the postmortem', () => {
   }
 });
 
+test('pins: brain.md without the Gaps section fails the required headings check', () => {
+  const r = run(root((d) => edit(d, 'method/brain.md', (t) => t.replace('## Gaps\r\n', ''))));
+  failsOnly(r, 'FAIL method/brain.md | required headings present | Gaps');
+});
+
 test('templates: extra sections are allowed', () => {
   const r = run(root((d) => {
     edit(d, 'templates/postmortem.md', (x) => x.replace('## What the logs showed\r\n', '## Extra notes\r\nAnything else worth keeping.\r\n\r\n## What the logs showed\r\n'));

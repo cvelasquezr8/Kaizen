@@ -5,6 +5,7 @@ Older entries: `changelog/2026-12-04.md` (2026-12-04), `changelog/2026-12-05.md`
 
 ## 2026-12-25
 - **context limit:** What: one `Context limit:` line in `method/runtime.md` (200k tokens, hub and task sessions alike) replaces the percent of the window and its cap; the other places point to it and `check-method` fails when another place states a context limit. Why: a share of the window is not one number, because windows differ.
+- **inbox and graph queries retired:** What: the research inbox rule and the `inbox/` folder are gone; research results go in the business brief and unknowns in the gap register, written inside an approved Item. The `Graph queries` section of `method/brain.md` is gone; the graphify row stays in `catalog/mcp.md`, and the `docs` skill points there for graph queries. Why: both were marked rules never practiced, and the brief and the register already hold what the inbox held.
 
 ## 2026-12-24
 - **hub-viewer:** read-only collector of an item's state in `tools/hub-viewer`; writes nothing.

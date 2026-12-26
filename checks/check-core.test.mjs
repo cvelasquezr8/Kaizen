@@ -98,6 +98,11 @@ test('a copy with a When cell cut to a prefix fails rule 4 and names the row', (
   assertOnlyRule4Fails(r, /21 rows, mismatching rows \[5\]/);
 });
 
+test('a copy with the memory row still naming graph queries and an inbox fails rule 4 and names row 7', () => {
+  const r = check(rootWith((lines, first) => { lines[first + 6] = '| Memory, item folder or brain, graph queries, inbox and gaps | `method/brain.md` |'; }));
+  assertOnlyRule4Fails(r, /21 rows, mismatching rows \[7\]/);
+});
+
 test('a copy with a case-only change in a When cell fails rule 4 and names the row', () => {
   const r = check(rootWith((lines, first) => { lines[first + 4] = lines[first + 4].replace('Closing a task', 'closing a task'); }));
   assertOnlyRule4Fails(r, /21 rows, mismatching rows \[5\]/);
