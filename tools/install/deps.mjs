@@ -319,6 +319,30 @@ export function planTools({ manifest, local = EMPTY_LOCAL, platform, arch, home,
     return { ok: have !== null && meets(t.check, have), have };
   };
 
+  // The binary {bin} stands for: where a release is about to land, else where the tool is found.
+  const binaryOf = (t, item) => {
+    const e = item.entry;
+    const fresh = item.action === 'install' || item.action === 'upgrade';
+    return e?.channel === 'github-release' && fresh ? path.join(localBin, e.bin)
+      : resolveBin(e?.bin ?? t.check.argv?.[0] ?? t.name, binEnv) ?? path.join(localBin, e?.bin ?? t.name);
+  };
+  const fill = (token, binary) => token.replace(/\{(bin|npmroot)\}/g, (_, k) => (k === 'bin' ? binary() : npmroot()));
+
+  // True when the user's entry is not what `claude mcp add` would store for this tool. A token built from a placeholder is a
+  // path, and Windows names one file in any case and with either separator. The npm global root is asked for only when nothing
+  // else already tells the entries apart; when it cannot be read, nothing is claimed.
+  const differs = (entry, template, binary) => {
+    if (!isObject(entry) || (entry.type ?? 'stdio') !== 'stdio' || Object.keys(entry.env ?? {}).length || !Array.isArray(entry.args ?? [])) return true;
+    const have = [entry.command, ...(entry.args ?? [])];
+    if (have.length !== template.length || !have.every(isString)) return true;
+    const spell = (p) => (platform === 'win32' ? p.replace(/\\/g, '/').toLowerCase() : p);
+    const same = (i, want) => (/\{\w+\}/.test(template[i]) ? spell(have[i]) === spell(want) : have[i] === want);
+    const rooted = (x) => x.includes('{npmroot}');
+    const known = template.every((x, i) => (rooted(x) ? spell(have[i]).endsWith(spell(x.replace('{npmroot}', ''))) : same(i, fill(x, binary))));
+    if (!known) return true;
+    try { return !template.every((x, i) => !rooted(x) || same(i, fill(x, binary))); } catch { return false; }
+  };
+
   const items = [];
   const main = [];
   const manual = [];
@@ -344,9 +368,7 @@ export function planTools({ manifest, local = EMPTY_LOCAL, platform, arch, home,
     // Configure runs for a tool that is (or will be) installed and has no user-scope entry; an existing entry is the owner's and is never replaced.
     if (wantsEntry && ['present', 'install', 'upgrade'].includes(item.action)) {
       try {
-        const fresh = item.action === 'install' || item.action === 'upgrade';
-        const binary = e?.channel === 'github-release' && fresh ? path.join(localBin, e.bin)
-          : resolveBin(e?.bin ?? t.check.argv?.[0] ?? t.name, binEnv) ?? path.join(localBin, e?.bin ?? t.name);
+        const binary = binaryOf(t, item);
         const safe = (p) => { if (UNSAFE_PATH.test(p)) throw new Error('a path has a forbidden character'); return p; };
         const argv = t.configure.mcp.argv.map((x) => x.replace(/\{(bin|npmroot)\}/g, (_, k) => safe(k === 'bin' ? binary : npmroot())));
         item.configure = ['claude', 'mcp', 'add', '-s', 'user', t.configure.mcp.name, '--', ...argv];
@@ -363,6 +385,11 @@ export function planTools({ manifest, local = EMPTY_LOCAL, platform, arch, home,
     }
     main.push(...['head', 'configure', 'verify'].flatMap((k) => item.lines[k] ?? []));
     item.manual = manualLines(t, item.action === 'manual' ? e.steps : [], local.values);
+    // The owner's entry is never replaced; a different one is only named, so no command, argument or environment is printed.
+    if (t.configure !== undefined && !wantsEntry && ['present', 'install', 'upgrade'].includes(item.action)
+      && differs(entries()[t.configure.mcp.name], t.configure.mcp.argv, () => binaryOf(t, item))) {
+      item.manual.unshift(`manual ${t.name}: the MCP entry is not the one deps.json would write; it is kept as it is`);
+    }
     manual.push(...item.manual);
   }
   return { items, lines: [...main, ...manual], manual };
@@ -503,6 +530,8 @@ export function applyTools(plan, ctx) {
       if (there?.isSymbolicLink()) return `${fwd(dest)} is a link, refused`;
       if (there) {
         if (!there.isFile()) return `${fwd(dest)} is not a file`;
+        // A copy onto a hard link writes into every name of that file, also one outside the home.
+        if (there.nlink > 1) return `${fwd(dest)} is a hard link, refused`;
         saved = path.join(ctx.backupDir, 'external', item.name, e.bin);
         if (fs.existsSync(saved)) return `backup ${fwd(saved)} already exists`;
         io.mkdir(path.dirname(saved));
@@ -521,8 +550,13 @@ export function applyTools(plan, ctx) {
     } catch (err) {
       return err.message;
     } finally {
-      io.rm(work);
-      try { fs.rmdirSync(path.dirname(work)); } catch { /* not empty or already gone */ }
+      // A throw here would replace the reason above and lose the run record.
+      try {
+        io.rm(work);
+        try { fs.rmdirSync(path.dirname(work)); } catch { /* not empty or already gone */ }
+      } catch (err) {
+        lines.push(`cleanup failed ${item.name}: ${err.message}`);
+      }
     }
   };
 

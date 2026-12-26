@@ -998,3 +998,156 @@ test('catalog lists every deps.json tool', () => {
     .map((l) => l.split('|').slice(1, 3).map((c) => c.trim().replace(/`/g, '')));
   assert.deepEqual(rows, manifest.tools.map((t) => [t.name, t.tier]));
 });
+
+// ---- an MCP entry that is not the one deps.json would write ----
+const DIFFERS = (name) => `manual ${name}: the MCP entry is not the one deps.json would write; it is kept as it is`;
+const NPM_ROOT = '/opt/node/lib/node_modules';
+const CHROME_JS = `${NPM_ROOT}/chrome-devtools-mcp/build/src/bin/chrome-devtools-mcp.js`;
+// Entries in the shape `claude mcp add` stores them.
+const stdio = (command, args, env = {}) => ({ type: 'stdio', command, args, env });
+const engramEntry = (w, over = {}) => ({ ...stdio(BIN(w, 'engram.exe'), ['mcp', '--tools=agent']), ...over });
+const chromeEntry = (over = {}) => ({ ...stdio('node', [CHROME_JS, '--browser-url=http://127.0.0.1:9222']), ...over });
+// A world with every tool present and these two user-scope entries; an override is (w) => entry.
+function entryWorld({ engram = engramEntry, chrome = () => chromeEntry(), results = {}, platform } = {}) {
+  const w = world({ 'npm root -g': ok(`${NPM_ROOT}\n`), ...results }, { platform });
+  write(`${w.home}/.claude.json`, JSON.stringify({ mcpServers: { engram: engram(w), 'chrome-qa': chrome(w) } }));
+  return w;
+}
+const differing = (w) => planOf(w).lines.filter((l) => l.includes('is not the one deps.json would write'));
+const PRIVATE = /made-up|MADE_UP|other-program|example\.invalid/i;
+
+test('plan reports a differing MCP entry by tool name only and changes nothing', () => {
+  const w = entryWorld({ engram: () => stdio('other-program', ['--made-up-flag'], { MADE_UP: 'made-up-value' }) });
+  const before = read(`${w.home}/.claude.json`);
+  const p = planOf(w);
+  assert.deepEqual(p.lines.filter((l) => l.includes('deps.json would write')), [DIFFERS('engram')]);
+  assert.ok(!p.lines.some((l) => l.startsWith('configure ')), p.lines.join('\n'));
+  assert.ok(!PRIVATE.test(p.lines.join('\n')), p.lines.join('\n'));
+  const a = deps.applyTools(p, ctxOf(w));
+  assert.ok(a.manual.includes(DIFFERS('engram')), a.manual.join('\n'));
+  assert.ok(!PRIVATE.test([...a.lines, ...a.manual].join('\n')));
+  assert.ok(!w.run.calls.some((c) => c.startsWith('claude mcp ')), w.run.calls.join('\n'));
+  assert.equal(read(`${w.home}/.claude.json`), before, 'the entry stays as the owner left it');
+});
+
+test('plan reports every way an entry can differ', () => {
+  const cases = [
+    ['engram', { engram: (w) => engramEntry(w, { command: 'other-program' }) }],
+    ['engram', { engram: (w) => engramEntry(w, { args: ['mcp'] }) }],
+    ['engram', { engram: (w) => engramEntry(w, { args: ['mcp', '--tools=agent', '--made-up-flag'] }) }],
+    ['engram', { engram: (w) => engramEntry(w, { env: { MADE_UP: 'made-up-value' } }) }],
+    ['engram', { engram: () => ({ type: 'http', url: 'https://example.invalid/mcp' }) }],
+    ['engram', { engram: (w) => engramEntry(w, { type: 'sse' }) }],
+    ['engram', { engram: () => null }],
+    ['engram', { engram: (w) => engramEntry(w, { args: 5 }) }],
+    ['engram', { engram: (w) => engramEntry(w, { args: 'mcp' }) }],
+    ['chrome-qa', { chrome: () => chromeEntry({ args: [`/elsewhere${CHROME_JS}`, '--browser-url=http://127.0.0.1:9222'] }) }],
+    ['chrome-qa', { chrome: () => chromeEntry({ args: [CHROME_JS, '--browser-url=http://127.0.0.1:9333'] }) }],
+  ];
+  for (const [name, over] of cases) assert.deepEqual(differing(entryWorld(over)), [DIFFERS(name)], JSON.stringify(Object.values(over).map(String)));
+  // Off Windows a path is compared as written.
+  const linux = entryWorld({ platform: 'linux', engram: (w) => stdio(path.join(w.home, '.local', 'bin', 'ENGRAM'), ['mcp', '--tools=agent']) });
+  assert.ok(differing(linux).includes(DIFFERS('engram')), planOf(linux).lines.join('\n'));
+});
+
+test('plan says nothing about the entry deps.json would write', () => {
+  assert.deepEqual(differing(entryWorld()), []);
+  // Windows names one file in any case and with either separator; an entry may also omit type and env.
+  const spelled = entryWorld({ engram: (w) => ({ command: BIN(w, 'engram.exe').replace(/\\/g, '/').toUpperCase(), args: ['mcp', '--tools=agent'] }), chrome: () => chromeEntry({ args: [CHROME_JS.replace(/\//g, '\\'), '--browser-url=http://127.0.0.1:9222'] }) });
+  assert.deepEqual(differing(spelled), []);
+  // A binary that is about to be installed is compared with where it will land.
+  assert.deepEqual(differing(entryWorld({ results: { 'engram version': { status: 127 } } })), []);
+  // Without the npm global root the wanted path is unknown: nothing is claimed and the tool stays present.
+  const noRoot = entryWorld({ results: { 'npm root -g': { status: 1 } } });
+  assert.deepEqual(differing(noRoot), []);
+  assert.ok(planOf(noRoot).lines.includes('present chrome-qa mcp'));
+});
+
+test('installer prints the differing entry line with and without --yes', () => {
+  const w = entryWorld({ engram: () => stdio('other-program', ['--made-up-flag'], { MADE_UP: 'made-up-value' }) });
+  const before = read(`${w.home}/.claude.json`);
+  const file = fakeFile(w);
+  for (const flag of ['--plan', '--yes']) {
+    const r = withFake(file, () => install([flag, '--target', target(w)]));
+    assert.equal(r.code, 0, r.text);
+    assert.equal(r.out.filter((l) => l === DIFFERS('engram')).length, 1, r.text);
+    assert.ok(!PRIVATE.test(r.text), r.text);
+  }
+  assert.equal(read(`${w.home}/.claude.json`), before);
+  assert.ok(!callsOf(file).some((c) => c.startsWith('claude mcp ')));
+});
+
+// ---- a cleanup that fails ----
+// claude-code is upgraded before engram, so the run has something to record.
+function upgradedThenEngram() {
+  const w = releaseWorld();
+  Object.assign(w.fake.results, { 'claude --version': [ok('2.0.0 (Claude Code)\n'), ok('2.1.348 (Claude Code)\n')], 'npm install -g @anthropic-ai/claude-code@2.1.348': ok() });
+  return w;
+}
+const outsideDir = () => {
+  const d = tmp();
+  write(`${d}/engram/sentinel.txt`, 'same');
+  return d;
+};
+
+test('release cleanup failure keeps the failed line and the run record', () => {
+  const w = upgradedThenEngram();
+  const outside = outsideDir();
+  const link = `${w.home}/.kaizen-deps`;
+  fs.symlinkSync(outside, link, 'junction');
+  try {
+    const a = applyOf(w);
+    assert.ok(a.lines.some((l) => /^failed engram: .* is outside the home, refused$/.test(l)), a.lines.join('\n'));
+    assert.ok(a.lines.some((l) => /^cleanup failed engram: .* is outside the home, refused$/.test(l)), a.lines.join('\n'));
+    assert.equal(a.requiredFailed, true);
+    assert.deepEqual(JSON.parse(read(ctxOf(w).recordFile)).tools.map((t) => t.name), ['claude-code']);
+    assert.deepEqual(listing(outside), ['engram', path.join('engram', 'sentinel.txt')]);
+  } finally {
+    unlink(link);
+  }
+});
+
+test('release cleanup failure after the binary landed is only reported', () => {
+  const w = releaseWorld();
+  const outside = outsideDir();
+  const link = `${w.home}/.kaizen-deps`;
+  try {
+    // The work folder becomes a link out of the home between the copy and the cleanup.
+    const a = applyOf(w, undefined, { copyFile: (from, to) => { fs.copyFileSync(from, to); fs.renameSync(link, `${link}-moved`); fs.symlinkSync(outside, link, 'junction'); } });
+    assert.deepEqual(a.failed, [], a.lines.join('\n'));
+    assert.ok(a.lines.some((l) => /^cleanup failed engram: .* is outside the home, refused$/.test(l)), a.lines.join('\n'));
+    assert.equal(JSON.parse(read(ctxOf(w).recordFile)).tools[0].binary.sha256, sha('BINARY'));
+    assert.equal(read(`${outside}/engram/sentinel.txt`), 'same');
+  } finally {
+    if (fs.lstatSync(link, { throwIfNoEntry: false })?.isSymbolicLink()) unlink(link);
+  }
+});
+
+test('installer cleanup failure keeps the exit code of the failed tool', () => {
+  const w = upgradedThenEngram();
+  const link = `${w.home}/.kaizen-deps`;
+  fs.symlinkSync(outsideDir(), link, 'junction');
+  try {
+    const r = withFake(fakeFile(w), () => install(['--yes', '--target', target(w)]));
+    assert.equal(r.code, 5, `${r.text}\n${r.err}`);
+    assert.match(r.text, /^failed engram: /m);
+    assert.match(r.text, /^cleanup failed engram: /m);
+    assert.ok(fs.existsSync(`${target(w)}/kaizen/backups/20260101-000000/external-tools.json`), 'the run record is saved');
+  } finally {
+    unlink(link);
+  }
+});
+
+// ---- a hard link at the release destination ----
+test('release destination hard link is refused and the other name keeps its content', () => {
+  const w = releaseWorld({ have: '3.0.0' });
+  const other = `${tmp()}/not-ours.exe`;
+  write(other, 'OWNER');
+  fs.mkdirSync(path.dirname(placed(w)), { recursive: true });
+  fs.linkSync(other, placed(w));
+  const a = applyOf(w);
+  assert.ok(a.lines.includes(`failed engram: ${placed(w).replace(/\\/g, '/')} is a hard link, refused`), a.lines.join('\n'));
+  assert.equal(read(other), 'OWNER');
+  assert.equal(read(placed(w)), 'OWNER');
+  assert.ok(!fs.existsSync(path.dirname(backupOf(w))), 'no backup is taken of a hard link');
+});
