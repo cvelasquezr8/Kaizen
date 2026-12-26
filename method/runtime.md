@@ -22,8 +22,9 @@ Heavy work: test suites, builds, type checks, browser QA runners, and every suba
 
 ## Handoff
 Write one when the owner announces a session change, or when the session reaches the context limit. A stop on the usage limits (see above) also needs one. The hub (`method/execution.md`) coordinates every task, so its context must stay small.
-Context limit: 200k tokens, an absolute count, for every session, hub and task alike.
+Context limit: 600k tokens, an absolute count, for every session, hub and task alike. A probe on the worker model showed no quality difference up to about 280k and no clear cost difference; nothing above that was probed; the limit is the owner's choice (`lessons/2026-12-26-context-limit-cost.md`).
 - Item work runs one session per task: at a task close, at the context limit on a long task, or when usage limits pause the work, the `task-rollover` skill writes the handoff, archives the session into the item and starts the next one.
+- A request unrelated to the session's work goes to a new or cleared session, so nothing of the old one is carried along; a quick question or a few tool calls stay. (guidance)
 - File content: goal, current state, decisions and rules agreed, tasks done, in progress and pending (each with its exact resume point), blockers, next steps, key paths, suggested skills (the skills the next agent calls with the Skill tool).
 - File location: the item folder for an Item; otherwise the OS temp folder (`$TMPDIR`, else `/tmp`; `%TEMP%` on Windows). Never inside the project worktree.
 - Do not copy what other artifacts hold (specs, plans, issues, commits, diffs): reference them by path or URL.

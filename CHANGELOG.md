@@ -3,6 +3,9 @@ Read when: Why the method changed
 
 Older entries: `changelog/2026-12-04.md` (2026-12-04), `changelog/2026-12-05.md` (2026-12-05 to 2026-12-09), `changelog/2026-12-10.md` (2026-12-10 to 2026-12-11), `changelog/2026-12-14.md` (2026-12-14), `changelog/2026-12-15.md` (2026-12-15, first part), `changelog/2026-12-16.md` (2026-12-15, second part), `changelog/2026-12-16b.md` (2026-12-16, first part), `changelog/2026-12-16c.md` (2026-12-16, second part), `changelog/2026-12-17.md` (2026-12-17, first part), `changelog/2026-12-17b.md` (2026-12-17, second part), `changelog/2026-12-18.md` (2026-12-18).
 
+## 2026-12-26
+- **context limit:** What: the `Context limit:` line in `method/runtime.md` goes from 200k to 600k tokens and says what a probe showed (no quality difference up to about 280k, no clear cost difference, nothing above that probed) and that the limit is the owner's choice; a guidance line sends a request unrelated to the session's work to a new or cleared session; the probe is recorded in `lessons/2026-12-26-context-limit-cost.md`. Why: the limit was adopted without a probe, and sessions were closing too early at 200k.
+
 ## 2026-12-25
 - **context limit:** What: one `Context limit:` line in `method/runtime.md` (200k tokens, hub and task sessions alike) replaces the percent of the window and its cap; the other places point to it and `check-method` fails when another place states a context limit. Why: a share of the window is not one number, because windows differ.
 - **inbox and graph queries retired:** What: the research inbox rule and the `inbox/` folder are gone; research results go in the business brief and unknowns in the gap register, written inside an approved Item. The `Graph queries` section of `method/brain.md` is gone; the graphify row stays in `catalog/mcp.md`, and the `docs` skill points there for graph queries. Why: both were marked rules never practiced, and the brief and the register already hold what the inbox held.
