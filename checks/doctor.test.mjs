@@ -1182,3 +1182,142 @@ test('doctor node out of range is BROKEN with exit 5', () => {
   assert.equal(old.code, 5, old.out);
   for (const v of ['v20.19.0', 'v22.12.0', 'v23.0.0']) assert.match(line(run(p, [], { env: { KAIZEN_NODE_VERSION: v } }), 'node') ?? '', /^OK node: /, v);
 });
+
+// ---- the informational list of configured MCP servers ----
+test('mcp-servers lists the server names of the scopes read, sorted, and never a value', () => {
+  const p = profile(kaizenCopy());
+  const proj = tmp();
+  saveMcp(p, {
+    zeta: { command: process.execPath, args: ['MARK-ARG'], env: { KEY: 'MARK-ENV' } },
+    alpha: { url: 'https://MARK-URL.invalid/mcp', headers: { Authorization: 'MARK-HEADER' } },
+  });
+  w(`${proj}/.mcp.json`, JSON.stringify({ mcpServers: { mid: { command: 'MARK-COMMAND' }, alpha: GOOD_MCP } }));
+  const user = run(p);
+  assert.equal(line(user, 'mcp-servers'), 'OK mcp-servers: alpha, engram, zeta (plugin servers are not listed)', user.out);
+  assert.equal(user.code, 0, user.out);
+  const both = run(p, ['--project', proj]);
+  assert.equal(line(both, 'mcp-servers'), 'OK mcp-servers: alpha, engram, mid, zeta (plugin servers are not listed)', both.out);
+  for (const r of [user, both]) assert.doesNotMatch(r.out + r.err, /MARK-/);
+});
+
+test('mcp-servers moves no exit code: no server at all, and a config that cannot be read', () => {
+  const p = profile(kaizenCopy());
+  saveMcp(p, { engram: undefined });
+  const none = run(p);
+  assert.equal(line(none, 'mcp-servers'), 'OK mcp-servers: none (plugin servers are not listed)', none.out);
+  assert.equal(none.code, 5, none.out);
+  w(`${p.home}/.claude.json`, '{ "MARK-ENV": ');
+  const bad = run(p);
+  assert.equal(line(bad, 'mcp-servers'), 'OK mcp-servers: none; cannot read .claude.json (plugin servers are not listed)', bad.out);
+  assert.equal(bad.code, 3, bad.out);
+  assert.doesNotMatch(bad.out + bad.err, /MARK-/);
+});
+
+// ---- --user-home ----
+// The sessions of a project also load the servers of the user's own config, which --home and --project do not hold.
+const saveServers = (file, servers) => w(file, JSON.stringify({ mcpServers: servers }));
+
+test('--user-home: a server of that home counts, the line names its file, and only with the option', () => {
+  const p = profile(kaizenCopy());
+  const user = tmp();
+  saveMcp(p, { engram: undefined });
+  saveServers(`${user}/.claude.json`, { engram: GOOD_MCP, 'user-only': { command: 'MARK-COMMAND', args: ['MARK-ARG'], env: { KEY: 'MARK-ENV' } } });
+  // Without the option no other home is read, not even the one the environment names.
+  const hand = run(p, [], { env: { HOME: user, USERPROFILE: user } });
+  assert.match(line(hand, 'engram') ?? '', /^BROKEN engram: MCP server is not configured/, hand.out);
+  assert.equal(hand.code, 5, hand.out);
+  const r = run(p, ['--user-home', user]);
+  assert.equal(line(r, 'engram'), `OK engram: MCP server configured (${user}/.claude.json)`, r.out + r.err);
+  assert.equal(line(r, 'mcp-servers'), 'OK mcp-servers: engram, user-only (plugin servers are not listed)', r.out);
+  assert.equal(r.code, 0, r.out);
+  assert.doesNotMatch(r.out + r.err, /MARK-/);
+});
+
+test('--user-home has the lowest precedence: --home overrides it and the project overrides both', () => {
+  const p = profile(kaizenCopy());
+  const [user, proj] = [tmp(), tmp()];
+  const broken = { command: 'no-such-binary-' + 'zzz' };
+  const engram = () => line(run(p, ['--user-home', user, '--project', proj]), 'engram');
+  saveServers(`${user}/.claude.json`, { engram: broken });
+  assert.equal(engram(), `OK engram: MCP server configured (${p.home}/.claude.json)`);
+  saveMcp(p, { engram: broken });
+  saveServers(`${proj}/.mcp.json`, { engram: GOOD_MCP });
+  assert.equal(engram(), `OK engram: MCP server configured (${proj}/.mcp.json)`);
+  saveMcp(p, { engram: undefined });
+  saveServers(`${user}/.claude.json`, { engram: GOOD_MCP });
+  saveServers(`${proj}/.mcp.json`, { engram: broken });
+  assert.equal(engram(), `BROKEN engram: MCP server is configured but command is not on PATH and not an existing absolute path (${proj}/.mcp.json)`);
+});
+
+test('--user-home: a user config that cannot be read is UNKNOWN and named by its path, with no value of it', () => {
+  const p = profile(kaizenCopy());
+  const user = tmp();
+  w(`${user}/.claude.json`, '{ "MARK-ENV": ');
+  const r = run(p, ['--user-home', user]);
+  assert.ok((line(r, 'engram') ?? '').startsWith(`UNKNOWN engram: cannot read ${user}/.claude.json: invalid JSON`), r.out);
+  assert.equal(line(r, 'mcp-servers'), `OK mcp-servers: engram; cannot read ${user}/.claude.json (plugin servers are not listed)`, r.out);
+  assert.equal(r.code, 3, r.out);
+  assert.doesNotMatch(r.out + r.err, /MARK-/);
+});
+
+test('--user-home without a value, or followed by another option, exits 2', () => {
+  const home = tmp();
+  for (const args of [['--user-home'], ['--user-home', '--project'], ['--project', '--user-home']]) {
+    const r = spawnSync(process.execPath, [DOCTOR, '--home', home, ...args], { encoding: 'utf8' });
+    assert.equal(r.status, 2, args.join(' '));
+    assert.match(r.stderr, /^usage: node checks\/doctor\.mjs .*\[--user-home <dir>\]/);
+    assert.equal(r.stdout, '');
+  }
+});
+
+test('--user-home: a server of that home counts for presence only, with no command lookup and never BROKEN', () => {
+  const p = profile(kaizenCopy());
+  const user = tmp();
+  saveMcp(p, { engram: undefined });
+  saveServers(`${user}/.claude.json`, { engram: { command: `${user}/USER-COMMAND/engram` }, context7: { command: 'no-such-binary-' + 'zzz' }, 'chrome-qa': {} });
+  // Loaded into the doctor: records each file test on a path that holds the marker.
+  const spy = `${tmp()}/spy.cjs`;
+  const log = `${spy}.log`;
+  w(spy, [
+    "const fs = require('node:fs');",
+    "for (const name of ['statSync', 'lstatSync', 'existsSync', 'accessSync']) {",
+    '  const real = fs[name];',
+    '  fs[name] = (p, ...rest) => {',
+    `    if (String(p).includes('USER-COMMAND')) fs.appendFileSync(${JSON.stringify(log)}, name + ' ' + p + '\\n');`,
+    '    return real(p, ...rest);',
+    '  };',
+    '}',
+  ].join('\n'));
+  const env = { NODE_OPTIONS: `--require "${spy}"` };
+  const r = run(p, ['--user-home', user], { env });
+  for (const name of ['engram', 'chrome-qa', 'context7']) assert.equal(line(r, name), `OK ${name}: MCP server configured (${user}/.claude.json)`, r.out + r.err);
+  assert.equal(r.code, 0, r.out);
+  assert.ok(!fs.existsSync(log), 'no command of the user home was looked up');
+  // The spy does see a lookup: the same entry in the home that is checked is looked up.
+  saveMcp(p, { engram: { command: `${user}/USER-COMMAND/engram` } });
+  run(p, ['--user-home', user], { env });
+  assert.ok(fs.existsSync(log), 'the spy records the lookup of a --home entry');
+});
+
+test('--user-home: a required server in no file names the user home that was read', () => {
+  const p = profile(kaizenCopy());
+  const user = tmp();
+  saveMcp(p, { engram: undefined });
+  const r = run(p, ['--user-home', user]);
+  assert.equal(line(r, 'engram'), `BROKEN engram: MCP server is not configured (user home read: ${user}); run the installer with --yes`, r.out);
+  assert.equal(r.code, 5, r.out);
+  assert.equal(line(run(p), 'engram'), 'BROKEN engram: MCP server is not configured; run the installer with --yes');
+});
+
+test('a name read from a config file is printed with each control character replaced', () => {
+  const p = profile(kaizenCopy());
+  fs.rmSync(EXCEPTIONS(p));
+  saveMcp(p, { 'esc\u001b[2Jbel\u0007': GOOD_MCP, 'del\u007fcsi\u009b': GOOD_MCP, 'line\nOK forged: yes': GOOD_MCP });
+  const target = liveLines(run(p))[0].split(' ')[1].replace(/:$/, '').slice('liveness-'.length);
+  w(`${p.claude}/kaizen/liveness-owners.json`, JSON.stringify({ [target]: 'T\u001b[31mowner\nOK forged: yes' }));
+  const r = run(p);
+  assert.doesNotMatch(r.out, /[\x00-\x09\x0b-\x1f\x7f-\x9f]/);
+  assert.equal(line(r, 'mcp-servers'), 'OK mcp-servers: del?csi?, engram, esc?[2Jbel?, line OK forged: yes (plugin servers are not listed)', r.out);
+  assert.ok(liveLines(r).some((l) => l.includes(` liveness-${target}: `) && l.endsWith('(owner: T?[31mowner?OK forged: yes)')), r.out);
+  assert.ok(!r.lines.some((l) => l.startsWith('OK forged')), r.out);
+});

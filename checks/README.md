@@ -26,6 +26,10 @@ node checks/check-prompts.mjs [root] [--base <ref>] [--strict]
 Each other check exits 1 and prints a FAIL line on any failed check. `check-hooks.mjs` exits 3 when `hooks/settings.snippet.json` cannot be read.
 `doctor.mjs` runs `liveness.mjs` as its `liveness` line: exit 4 when liveness is the only failing item (any other BROKEN item keeps exit 1; 4 wins over 3), and `tools/install/install.mjs` treats 4 like 3 (install exit 0, lines printed). A missing `checks/liveness.mjs` is an ordinary BROKEN line (exit 1). No hook reads the liveness result.
 
+`doctor.mjs` also prints `OK mcp-servers: <names>`: the names of the MCP servers in `<home>/.claude.json` (and `<dir>/.mcp.json` with `--project <dir>`), sorted, never a value; plugin servers are not listed. It is informational and changes no exit code; a file that cannot be read is named on the line.
+
+`doctor.mjs --user-home <dir>` also counts the MCP servers of `<dir>/.claude.json`, at the lowest precedence, for presence only: no command of that file is looked up and such a server is never BROKEN. With it each tool line of a configured server, and each file that cannot be read, names the file by its path, and a required server found in no file names the user home that was read. Without it no other home is read. `tools/install/install.mjs` passes it, without `--project`, for a `<project>/.claude` target whose tools layer did not run, so a required entry of the user config is not reported as not configured. No line the doctor prints holds a control character: each one is replaced by `?`.
+
 ## Liveness classes and closing rule
 - The check closes when broken, dormant and unknown are all 0. Excepted, idle, idle-by-design and stale-trigger pass.
 - An entry of `liveness-triggers.json` may carry `"class": "idle-by-design"` with a non-empty `"reason"`: broken on a failure, live on a use in the window, else `IDLE-BY-DESIGN`. Any other class, or no reason, fails the check.

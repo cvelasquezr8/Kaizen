@@ -15,8 +15,13 @@
 // ~/.claude/CLAUDE.md and it holds the core markers, BROKEN when that session's records lack it, UNKNOWN with no records yet.
 // UNKNOWN: the item could not be read or parsed. Parser messages and config values are never printed.
 //
-// Usage: node checks/doctor.mjs [--home <dir>] [--kaizen <dir>] [--project <dir>]   (default: the home folder and the repo root)
+// Usage: node checks/doctor.mjs [--home <dir>] [--kaizen <dir>] [--project <dir>] [--user-home <dir>]   (default: the home folder and the repo root)
 //        --project <dir>: MCP servers also count from <dir>/.mcp.json (a project entry overrides the user entry of the same name).
+//        --user-home <dir>: MCP servers also count from <dir>/.claude.json, at the lowest precedence, and each tool line of a
+//        configured server names the file it came from. No default: without it no other home is read. A server found there
+//        counts for presence only: its command is not looked up, so it is never BROKEN.
+// `mcp-servers` is informational: the names (never a value) of the servers in those files, sorted. Plugin servers are not listed.
+// No printed line holds a control character: names come from config files, and each one is replaced by `?`.
 // `liveness` runs checks/liveness.mjs from the Kaizen folder (7-day window): OK when no component is broken, dormant or
 // unknown. Excepted, idle-by-design and stale-trigger ones pass, and so do idle ones (nobody asked for it; one
 // `IDLE <n>: <ids>` line names them, OK or not),
@@ -41,7 +46,7 @@ const MAX_LISTED = 8;
 // The plugin that supplies the smallest-change rule: the key is `<plugin>@<marketplace>`.
 const PONYTAIL_PLUGIN = 'ponytail@ponytail';
 
-const OPTIONS = /^--(home|kaizen|project)$/;
+const OPTIONS = /^--(home|kaizen|project|user-home)$/;
 function parseArgs(argv) {
   const o = { home: os.homedir(), kaizen: path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..') };
   for (let i = 0; i < argv.length; i += 2) {
@@ -55,10 +60,10 @@ function parseArgs(argv) {
 
 const args = parseArgs(process.argv.slice(2));
 if (!args) {
-  console.error('usage: node checks/doctor.mjs [--home <dir>] [--kaizen <dir>] [--project <dir>]');
+  console.error('usage: node checks/doctor.mjs [--home <dir>] [--kaizen <dir>] [--project <dir>] [--user-home <dir>]');
   process.exit(2);
 }
-const { home, kaizen, project } = args;
+const { home, kaizen, project, 'user-home': userHome } = args;
 const claude = path.join(home, '.claude');
 
 const results = [];
@@ -376,8 +381,13 @@ function adapter(item, present, fallback, detail = 'present') {
   check(item, () => (present() ? ['OK', detail] : ['MISSING', fallback]));
 }
 
-// User-scope servers first, so a project entry of the same name overrides them.
-const mcpFiles = [['.claude.json', loadJson(path.join(home, '.claude.json'))], ...(project ? [['.mcp.json', loadJson(path.join(project, '.mcp.json'))]] : [])];
+// Lowest precedence first: the user home (only with --user-home), then the home, then the project, so a later entry of the
+// same name overrides an earlier one. With --user-home two files share a name, so every file is named by its path.
+// The user home is read for presence only: its entries are started by sessions this run cannot speak for.
+const slashed = (p) => p.replace(/\\/g, '/');
+const mcpFile = (dir, name, presenceOnly = false) => [userHome ? slashed(path.join(dir, name)) : name, loadJson(path.join(dir, name)), presenceOnly];
+const mcpFiles = [...(userHome ? [mcpFile(userHome, '.claude.json', true)] : []), mcpFile(home, '.claude.json'), ...(project ? [mcpFile(project, '.mcp.json')] : [])];
+const serversOf = (json) => (isObject(json.data?.mcpServers) ? json.data.mcpServers : {});
 // A configured MCP server needs a command that exists or a url; only the problem is reported, never the values.
 function mcpProblem(entry) {
   if (!isObject(entry)) return 'entry is not an object';
@@ -405,12 +415,21 @@ for (const t of toolList ?? []) {
     if (d.bin) return resolveBin(d.bin) ? ['OK', 'present'] : absent(`${d.bin} is not on PATH`);
     const unreadable = mcpFiles.find(([, j]) => j.error);
     if (unreadable) return ['UNKNOWN', `cannot read ${unreadable[0]}: ${unreadable[1].error}`];
-    const servers = Object.assign({}, ...mcpFiles.map(([, j]) => (isObject(j.data?.mcpServers) ? j.data.mcpServers : {})));
-    if (!Object.hasOwn(servers, d.mcp)) return absent('MCP server is not configured');
-    const problem = mcpProblem(servers[d.mcp]);
-    return problem ? ['BROKEN', `MCP server is configured but ${problem}`] : ['OK', 'MCP server configured'];
+    const counted = mcpFiles.findLast(([, j]) => Object.hasOwn(serversOf(j), d.mcp));
+    if (!counted) return absent(`MCP server is not configured${userHome ? ` (user home read: ${slashed(userHome)})` : ''}`);
+    const [file, json, presenceOnly] = counted;
+    const problem = presenceOnly ? null : mcpProblem(serversOf(json)[d.mcp]);
+    const from = userHome ? ` (${file})` : '';
+    return problem ? ['BROKEN', `MCP server is configured but ${problem}${from}`] : ['OK', `MCP server configured${from}`];
   });
 }
+// What loads: the names of the configured servers, never a command, argument, header or environment value. Always OK, so it
+// moves no exit code; a file that cannot be read is named.
+check('mcp-servers', () => {
+  const found = [...new Set(mcpFiles.flatMap(([, j]) => Object.keys(serversOf(j))))].sort();
+  const unread = mcpFiles.filter(([, j]) => j.error).map(([name]) => `; cannot read ${name}`).join('');
+  return ['OK', `${found.join(', ') || 'none'}${unread} (plugin servers are not listed)`];
+});
 adapter('skill-router', () => isFile(path.join(claude, 'skill-router', 'router.mjs')), 'optional adapter; without it Claude Code matches skills by their description');
 // The plugin is the only source: it must be enabled in settings.json.
 check('ponytail', () => {
@@ -451,7 +470,8 @@ check('liveness', () => {
   return [live.ok ? 'OK' : 'BROKEN', live.summary.replace(/^liveness: /, ''), extra, !live.ok];
 });
 
-for (const r of results) console.log([`${r.status} ${r.item}: ${r.detail}`, ...r.extra].join('\n'));
+const printable = (l) => l.replace(/\p{Cc}/gu, '?');
+for (const r of results) console.log([`${r.status} ${r.item}: ${r.detail}`, ...r.extra].map(printable).join('\n'));
 // 5: a required external tool is absent and nothing else is hard-broken. 4: only liveness failed; the components are not live
 // yet, which is not a broken install, so the installer accepts it.
 const broken = results.filter((r) => r.status === 'BROKEN');

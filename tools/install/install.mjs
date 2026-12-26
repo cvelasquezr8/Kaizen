@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 // One-command installer for the Kaizen core, skills, agents, hooks and tools. No dependencies; Node 20+.
 //
-// Usage: node tools/install/install.mjs [--target <dir>] [--overlay <dir>] [--plan] [--yes] [--uninstall]
+// Usage: node tools/install/install.mjs [--target <dir>] [--overlay <dir>] [--plan] [--yes] [--uninstall] [--no-tools]
 // Default target: <home>/.claude. Without --yes and without --plan the plan is printed and nothing is written (exit 2).
 // Exit: 0 done, 1 stopped (message printed, nothing written: the whole plan is built and checked before the first write),
 // 2 usage error or --yes missing, 5 a required external tool could not be installed (the Kaizen install is kept).
 // External tools (tools/install/deps.json): on <home>/.claude the plan also lists them and --yes installs the missing ones after
-// the Kaizen files; see tools/install/deps.mjs. A scratch or project target never runs the tool layer.
+// the Kaizen files; see tools/install/deps.mjs. A scratch or project target never runs the tool layer, and neither does
+// --no-tools (a Kaizen-only run: no tool is checked, planned or installed, and a missing one does not fail the run).
 // Owned paths (all relative to the target): the core block in CLAUDE.md, skills/<name>/**, agents/*, kaizen/hooks/**,
 // kaizen/tools/**, the Kaizen hook entries of settings.json, the permissions.deny rules it added there and
 // kaizen/manifest.json. Nothing else is ever touched.
@@ -33,7 +34,7 @@ const BAD_MANIFEST = 'manifest is invalid, stopped';
 const PLUGIN_OF = { ponytail: 'ponytail@ponytail' };
 const GUARDS_FILE = 'kaizen/guards.json';
 const RETIRED = ['gentle-ai-explore.md', 'qa-runner-haiku.md'];
-const USAGE = 'usage: node tools/install/install.mjs [--target <dir>] [--overlay <dir>] [--plan] [--yes] [--uninstall]';
+const USAGE = 'usage: node tools/install/install.mjs [--target <dir>] [--overlay <dir>] [--plan] [--yes] [--uninstall] [--no-tools]';
 const NO_RULES = 'overlay has no owner-rules.md, stopped';
 const BAD_FRAGMENT = 'overlay settings.json must be an object whose outputStyle is a non-empty string, stopped';
 const BAD_PERMISSIONS = 'settings.json permissions must be an object whose deny is an array of strings, stopped';
@@ -53,6 +54,22 @@ const nested = (a, b) => {
   const [x, y] = [norm(a), norm(b)];
   return x === y || x.startsWith(`${y}/`) || y.startsWith(`${x}/`);
 };
+
+// True when both name one folder (links resolved, case-insensitive on Windows).
+const sameFolder = (a, b) => {
+  const real = (p) => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
+  return path.relative(real(a), real(b)) === '';
+};
+
+// What the doctor reads beyond the home of a project target (`<project>/.claude`): the user's MCP config, whose servers the
+// project sessions load too; the doctor counts them as present and looks up no command of theirs. The project's own
+// `.mcp.json` is not passed: a repository's file must not decide what an install looks up or how it exits. Not for the user
+// target, when the tools layer ran, or under `node --test` (the gate the tools layer uses: a test never reads the real
+// profile).
+function doctorScopes(project, tools) {
+  if (tools || process.env.NODE_TEST_CONTEXT || sameFolder(project, os.homedir())) return [];
+  return ['--user-home', os.homedir()];
+}
 
 // A planned stop: the message is printed and the exit code is 1.
 class Stop extends Error {}
@@ -705,7 +722,7 @@ function parse(argv) {
     } else if (a === '--overlay') {
       o.overlay = argv[++i];
       if (!o.overlay || o.overlay.startsWith('--')) return null;
-    } else if (a === '--plan' || a === '--yes' || a === '--uninstall') o[a.slice(2)] = true;
+    } else if (a === '--plan' || a === '--yes' || a === '--uninstall' || a === '--no-tools') o[a.slice(2)] = true;
     else return null;
   }
   return (o.plan && o.yes) || (o.uninstall && o.overlay) ? null : o;
@@ -726,7 +743,7 @@ export function execute(argv, now = new Date()) {
     let tools = null;
     const stamp = stampOf(now);
     try {
-      layer = o.uninstall ? null : layerFor(t);
+      layer = o.uninstall || o['no-tools'] ? null : layerFor(t);
       tools = layer?.plan(dir) ?? null;
     } catch (e) { throw new Stop(e.message); }
     const overlay = dir ? { ...readOverlay(dir), dir } : undefined;
@@ -746,12 +763,12 @@ export function execute(argv, now = new Date()) {
       out.push(...r.lines, ...r.manual);
       toolFailed = r.requiredFailed;
     }
-    // The doctor reads <home>/.claude only.
+    // The doctor checks an install in <home>/.claude, so any other target folder is skipped.
     if (path.basename(t) !== '.claude') return { code: toolFailed ? 5 : 0, out: [...out, 'doctor skipped: target is not a .claude folder'] };
     // Exit 3 means some adapter is unknown, which is normal in a scratch target; exit 4 means only liveness failed (components
     // not live yet), which the doctor lines report and a fresh install cannot fix. Exit 5 (a required external tool is absent) is
     // kept only when the tool layer ran; a scratch or project install cannot fix it.
-    const d = spawnSync(process.execPath, [`${KAIZEN}/checks/doctor.mjs`, '--home', path.dirname(t), '--kaizen', KAIZEN], { encoding: 'utf8' });
+    const d = spawnSync(process.execPath, [`${KAIZEN}/checks/doctor.mjs`, '--home', path.dirname(t), '--kaizen', KAIZEN, ...doctorScopes(path.dirname(t), tools)], { encoding: 'utf8' });
     out.push(d.stdout.trimEnd());
     const code = d.status === 3 || d.status === 4 || (d.status === 5 && !tools) ? 0 : d.status ?? 1;
     return { code: code === 1 ? 1 : toolFailed ? 5 : code, out, err: d.stderr };
