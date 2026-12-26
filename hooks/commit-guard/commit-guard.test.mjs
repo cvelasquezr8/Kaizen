@@ -324,7 +324,6 @@ test('a git that answers with an error is a refusal; a git that cannot run is an
 
 // A folder the command has not created yet leaves no repository to inspect: ask, with a fixed word for the folder and never its path.
 const ASK_MISSING = [
-  ['cd <R>/new-dir && git init -q -b feat/x rp && git -C rp add a && git -C rp commit -m "feat: x"', {}, 'cd target'],
   ['cd <R>/new-dir && git commit -m "feat: x"', {}, 'cd target'],
   ['git -C no-such-folder commit -m "feat: x"', {}, '-C folder'],
   ['git -C <R>/new-dir commit -m "feat: x"', {}, '-C folder'],
@@ -351,6 +350,18 @@ test('a commit after a git init of the same command is refused with a clean mess
     `cd <R> && git init -q && git commit -m "feat: ${T.token}"`, 'cd <R> && git init -q && git commit -m "Added stuff"',
     '# kaizen-allow missing-folder: the owner said "run it"\ncd <R> && git init -q && git commit -m "feat: x"'];
   for (const mode of ['enforce', 'shipped', 'log']) {
+    for (const cmd of shapes) {
+      const r = await send(cmd, { mode });
+      refused(r, CLEAN_INIT, REFUSED.init, `${mode}: ${cmd}`);
+    }
+  }
+});
+
+// The folder not existing yet changes nothing: an ask would only be logged in log mode and the commit would pass uninspected.
+test('a commit after a git init in a folder that does not exist yet gets the same refusal, not the missing-folder ask', async () => {
+  const shapes = ['cd <R>/new-dir && git init -q -b feat/x rp && git -C rp add a && git -C rp commit -m "feat: x"',
+    'git -C <R>/new-dir init && git -C <R>/new-dir commit -m "feat: x"'];
+  for (const mode of ['log', 'enforce']) {
     for (const cmd of shapes) {
       const r = await send(cmd, { mode });
       refused(r, CLEAN_INIT, REFUSED.init, `${mode}: ${cmd}`);

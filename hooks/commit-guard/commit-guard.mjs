@@ -243,7 +243,13 @@ function analyze(ctx) {
     // to inspect, and spawning git there would crash. The hook's own folder is not checked: if it is gone, that stays an error.
     // A Linux folder is not a Windows path, so it is not tested here: a missing one fails in git inside WSL, an error as well.
     const gone = wsl ? '' : dirs.length && !missing(cwd) ? '-C folder' : moved && missing(cwd) ? 'cd target' : '';
+    // A repository the same command creates with git init does not exist yet, so the commit cannot be inspected. It is refused
+    // (a deny in every mode, no hatch) with a message that says what to do, also when its folder does not exist yet: an ask would
+    // only be logged in log mode and the commit would pass uninspected.
+    const initWhy = 'the repository is created by a git init in this same command, so the commit cannot be inspected';
+    const initFail = () => refusal(initWhy, `${initWhy}; run git init in its own call, then commit in a separate command`);
     if (gone && missing(dir)) {
+      if (inited) throw initFail();
       add('missing-folder', 'ask', `The folder ${gone} does not exist yet, so the commit cannot be inspected.`, 'create the folder before the commit and commit in a separate command, or ask the owner.');
       fold();
       continue;
@@ -257,10 +263,7 @@ function analyze(ctx) {
         if (given[k] !== undefined) throw refusal('a repository variable or option on a commit run through wsl --exec is not supported', `${k} or --git-dir / --work-tree on a git commit run through wsl --exec is not supported by this guard; run the commit in the repository with -C only`);
       }
     } else for (const k of ['GIT_DIR', 'GIT_INDEX_FILE', 'GIT_WORK_TREE']) if (given[k] && !/[$%`]/.test(given[k])) env[k] = normalizePath(given[k], { cwd: dir });
-    // A repository the same command creates with git init does not exist yet, so every read of it fails with "not a git repository":
-    // the commit cannot be inspected. It is refused (a deny in every mode, no hatch) with a message that says what to do.
-    const initWhy = 'the repository is created by a git init in this same command, so the commit cannot be inspected';
-    const initFail = () => refusal(initWhy, `${initWhy}; run git init in its own call, then commit in a separate command`);
+    // In an existing folder, every read of a repository that git init has yet to create fails with "not a git repository".
     const run = (args, okStatus) => {
       try { return git(dir, env, args, okStatus, wsl); } catch (e) {
         throw inited && /^git \S+ failed: fatal: not a git repository/.test(e.message) ? initFail() : e;
