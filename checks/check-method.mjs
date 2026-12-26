@@ -70,7 +70,7 @@ const PHRASES = {
   'method/hidden-judge.md': ['node tools/judge/judge.mjs test <item> <task>', '~/.kaizen/scores/<project>.md', 'not by file permissions', 'passed hidden assertions / total hidden assertions x 100', 'test-writer'],
   'method/execution.md': ['Test-writer', '`tdd` (published in skills/tdd)'],
   'method/worker-brief.md': ['Change-lane variant'],
-  'method/runtime.md': ['usage card', 'assume it is high and hand off', 'about 60% of the window'],
+  'method/runtime.md': ['usage card', 'assume it is high and hand off', 'Context limit:'],
   'method/watchdog.md': ['`C--work-app`'],
   'method/brain.md': ['rsc-harness', '`index.md`', '`faq.md`', '`inbox/`', '`gaps.md`', '`teach-back.md`', 'links the item folder', 'the owner asks for', 'without a brain'],
   'method/safety.md': ['local work-unit commits', 'Push only on the owner\'s order', 'history bundle'],
@@ -350,6 +350,28 @@ for (const abs of ['hooks', 'tools'].flatMap((d) => walk(path.join(ROOT, d))).fi
     rec(bad.length === 0, file, `scope scan: ${label}`, bad.slice(0, 3).join(' || '));
   }
 }
+
+// ---- context limit: one number, on one line of method/runtime.md ----
+// A threshold is a share of the context window, a count of tokens or a cap. The patterns read one line at a time and
+// only digits, so a paraphrase (half the window) passes. Test files hold threshold sentences as fixtures.
+const LIMIT_FILE = 'method/runtime.md';
+const THRESHOLD = new RegExp([
+  String.raw`\d{1,3}\s?(?:%|percent)\s+of\s+(?:(?:the|a|its|your)\s+)?(?:context|window)\b`,
+  String.raw`\b(?:\d{2,4}\s?k|\d{1,3}(?:,\d{3})+|\d{5,7})\s+(?:context\s+)?tokens\b`,
+  String.raw`\bcontext\b[^.|]{0,60}?\b\d{2,4}k\b`,
+  String.raw`\bcapped at \d+\s?k\b`,
+].join('|'), 'i');
+const stray = [];
+let limitLines = 0;
+for (const abs of ['method', 'skills', 'catalog', 'checks'].flatMap((d) => walk(path.join(ROOT, d))).filter((p) => /\.(md|json|mjs|js|ts|tsx)$/.test(p) && !/\.test\.(mjs|js|ts|tsx)$/.test(p))) {
+  const file = path.relative(ROOT, abs).split(path.sep).join('/');
+  fs.readFileSync(abs, 'utf8').split(/\r?\n/).forEach((l, i) => {
+    if (file === LIMIT_FILE && l.startsWith('Context limit:')) limitLines++;
+    else if (THRESHOLD.test(l)) stray.push(`${file}:${i + 1}: ${l.trim().slice(0, 60)}`);
+  });
+}
+rec(stray.length === 0, 'context limit', 'no context threshold outside the limit line', stray.slice(0, 3).join(' || '));
+rec(limitLines === 1, LIMIT_FILE, 'exactly one "Context limit:" line', limitLines === 1 ? '' : `${limitLines} lines`);
 
 console.log(out.join('\n'));
 console.log(`catalog excluded/replaced names parsed: ${EXCL.size}; CORE triggers parsed: ${Object.keys(coreTrig).length}`);

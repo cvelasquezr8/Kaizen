@@ -1,14 +1,14 @@
 ---
 name: task-rollover
-description: "One session per task. When an Item task closes and a next task exists, a long task nears 40% of the context window, on a quota pause, or when the owner announces a session change: hand off, archive this session into the item and continue in a new session named after the task, unasked. Desktop app for the session steps; in the CLI write the handoff and give the owner the prompt."
+description: "One session per task. When an Item task closes and a next task exists, a long task nears the context limit, on a quota pause, or when the owner announces a session change: hand off, archive this session into the item and continue in a new session named after the task, unasked. Desktop app for the session steps; in the CLI write the handoff and give the owner the prompt."
 ---
 
 The work of an Item moves through sessions, one task each: task done, session archived in the item, new session with the next task's name, same item until it ends. Nobody has to ask for it. Method: `method/runtime.md`, Handoff.
 
 ## When
 - A task of the Item is closed (its "Done means" ran, board and log updated, memory saved) and the board has a next task.
-- A long task reaches about 40% of the context window: roll over to a fresh session on the same task.
-- Quota pause: 90% of the 5-hour quota or 96% of the weekly quota with work left (see Quota pause below).
+- A long task reaches the context limit (`method/runtime.md`, Handoff): roll over to a fresh session on the same task.
+- Quota pause: 90% of the 5-hour quota or 96% of the weekly quota with work left (see Quota pause below); a CLI pane follows `skills/hub-worker/lifecycle.md`, Stops.
 - The owner announces a session change.
 
 Several tiny tasks (a handful of tool calls each, same files) may share one session; the handoff names every task the session covered. A hub that runs one sub-session per task does these steps for each sub-session it closes.

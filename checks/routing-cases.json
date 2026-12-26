@@ -56,7 +56,7 @@
   { "prompt": "Add a regression test for this bugfix before the implementation code", "skill": "tdd", "expect": "trigger" },
   { "prompt": "Brief the worker on tests: RED GREEN, test first", "skill": "tdd", "expect": "trigger" },
   { "prompt": "Quota pause: hand off this session and continue the task in a new session", "skill": "task-rollover", "expect": "trigger" },
-  { "prompt": "The long task nears 40% of the context window, roll over to a new session", "skill": "task-rollover", "expect": "trigger" },
+  { "prompt": "The long task nears the context limit, roll over to a new session", "skill": "task-rollover", "expect": "trigger" },
   { "prompt": "How does the final review stand? Squash, history bundle and publish are left", "skill": "table-audit", "expect": "trigger" },
   { "prompt": "Show the final-review board in AUDIT.md", "skill": "table-audit", "expect": "trigger" },
   { "prompt": "No hay memoria: coordiná las sesiones y decime qué sesión va primero", "skill": "coordinador", "expect": "trigger" },

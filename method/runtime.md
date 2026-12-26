@@ -14,14 +14,16 @@ Heavy work: test suites, builds, type checks, browser QA runners, and every suba
 ## Quota
 - Two usage windows exist: the 5-hour quota and the weekly quota.
 - Read both from the app's usage card or the app's built-in usage tool (a desktop app built-in; the catalog does not touch it). If neither is available, ask the owner. If a window cannot be read, assume it is high and hand off.
+- A CLI pane that cannot read its context size or usage is the exception: it works until the harness warns of the limit or the hub orders a stop.
 - Check at every task close and before launching a worker.
 - The hub or orchestrator session stops at 90% of the 5-hour quota or 96% of the weekly quota, if work is not finished: it launches no more workers on its own account and asks its running sub chats and subagents to stop at a safe point and report. CLI worker panes on another account follow `skills/hub-worker/lifecycle.md`, Stops.
 - Record each worker or auditor launch with `node tools/metrics/metrics.mjs record <item> launch` (a relaunch names its `event`) and each quota reading with its read time (`unknown` when it cannot be read, never a guess); `metrics.mjs runs` checks the retry and escalation limits of the reaction table (`reactions` in `tools/metrics/config.json`). After a quota death, one new attempt only on the owner's request (`event=quota-death owner=yes`). (not yet practiced)
 - In a session where no status line runs (the desktop app), the hub also records each quota reading of its own account, beside the ledger row, with `node tools/usage/record.mjs set --home <config folder>` and the windows the app gives it (the weekly figure is the one for all models; arguments in `tools/usage/README.md`), so a program that shows the limits reads a current figure. (not yet practiced)
 
 ## Handoff
-Write one when the owner announces a session change, or when the context reaches about 60% of the window, capped at 600k tokens. A stop on the usage limits (see above) also needs one. The hub (`method/execution.md`) hands off earlier, at about 40% of the window: it coordinates every task, so its context must stay small.
-- Item work runs one session per task: at a task close, at about 40% of the window on a long task, or when usage limits pause the work, the `task-rollover` skill writes the handoff, archives the session into the item and starts the next one.
+Write one when the owner announces a session change, or when the session reaches the context limit. A stop on the usage limits (see above) also needs one. The hub (`method/execution.md`) coordinates every task, so its context must stay small.
+Context limit: 200k tokens, an absolute count, for every session, hub and task alike.
+- Item work runs one session per task: at a task close, at the context limit on a long task, or when usage limits pause the work, the `task-rollover` skill writes the handoff, archives the session into the item and starts the next one.
 - File content: goal, current state, decisions and rules agreed, tasks done, in progress and pending (each with its exact resume point), blockers, next steps, key paths, suggested skills (the skills the next agent calls with the Skill tool).
 - File location: the item folder for an Item; otherwise the OS temp folder (`$TMPDIR`, else `/tmp`; `%TEMP%` on Windows). Never inside the project worktree.
 - Do not copy what other artifacts hold (specs, plans, issues, commits, diffs): reference them by path or URL.

@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..').replace(/\\/g, '/');
 const CHECK = `${REPO}/checks/check-method.mjs`;
-const READS = ['method', 'templates', 'skills/systematic-debugging', 'catalog', 'evidence', 'lessons', 'changelog', 'hooks', 'tools', 'ROADMAP.md', 'CHANGELOG.md', 'CORE.md'];
+const READS = ['method', 'templates', 'skills', 'catalog', 'checks', 'evidence', 'lessons', 'changelog', 'hooks', 'tools', 'ROADMAP.md', 'CHANGELOG.md', 'CORE.md'];
 const scratch = [];
 after(() => scratch.forEach((d) => fs.rmSync(d, { recursive: true, force: true })));
 
@@ -303,4 +303,56 @@ test('scope scan: a private term still fails in a test file', () => {
   fs.copyFileSync(CHECK, `${dir}/checks/check-method.mjs`);
   const r = spawnSync(process.execPath, [`${dir}/checks/check-method.mjs`, dir], { encoding: 'utf8' });
   assert.deepEqual(failedChecks({ out: r.stdout }, 'hooks/zz-scope/term.test.mjs'), ['scope scan: private term']);
+});
+
+const STRAY = 'FAIL context limit | no context threshold outside the limit line';
+const ONE_LINE = 'FAIL method/runtime.md | exactly one "Context limit:" line';
+const append = (d, rel, line) => edit(d, rel, (t) => `${t}${line}\r\n`);
+const lastLine = (d, rel) => fs.readFileSync(`${d}/${rel}`, 'utf8').split('\n').length - 1;
+const dropLimit = (d) => edit(d, 'method/runtime.md', (t) => t.replace(/^Context limit:.*\r\n/m, ''));
+
+test('context limit: a threshold in a copied skill fails and names file and line', () => {
+  const rel = 'skills/task-rollover/SKILL.md';
+  const dir = root((d) => append(d, rel, 'Roll over at 40% of the context window.'));
+  failsOnly(run(dir), `${STRAY} | ${rel}:${lastLine(dir, rel)}: Roll over at 40% of the context window.`);
+});
+
+test('context limit: every threshold form fails in each scanned folder', () => {
+  const cases = [
+    ['method/brain.md', 'Hand off at 40 percent of the window.'],
+    ['method/brain.md', 'Hand off at about 60% of its context window.'],
+    ['skills/tdd/SKILL.md', 'Stop near 200k tokens.'],
+    ['skills/tdd/SKILL.md', 'Stop near 200,000 tokens.'],
+    ['catalog/tools.md', 'Roll over when the context passes 150k.'],
+    ['checks/README.md', 'The window is capped at 600k.'],
+    ['skills/tdd/zz-limit.mjs', '// hand off at 150k context tokens'],
+    // A limit line counts as the one place only in method/runtime.md.
+    ['skills/tdd/SKILL.md', 'Context limit: 300k tokens.'],
+  ];
+  for (const [rel, line] of cases) {
+    const r = run(root((d) => (fs.existsSync(`${d}/${rel}`) ? append(d, rel, line) : write(d, rel, line))));
+    assert.equal(r.code, 1, `${rel}: ${line}`);
+    assert.match(r.out, new RegExp(`^${esc(STRAY)} \\| ${esc(rel)}:\\d+: ${esc(line)}$`, 'm'), `${rel}: ${line}`);
+  }
+});
+
+test('context limit: usage quota numbers and test files are not context thresholds', () => {
+  const r = run(root((d) => {
+    append(d, 'skills/tdd/SKILL.md', 'Stop at 90% of the 5-hour window or 95% of the weekly window.');
+    write(d, 'skills/tdd/zz-limit.test.mjs', "const stray = 'Roll over at 40% of the context window.';");
+  }));
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /^PASS context limit \| no context threshold outside the limit line$/m);
+});
+
+test('context limit: two limit lines in method/runtime.md fail', () => {
+  failsOnly(run(root((d) => append(d, 'method/runtime.md', 'Context limit: 300k tokens.'))), `${ONE_LINE} | 2 lines`);
+});
+
+test('context limit: no limit line in method/runtime.md fails, and the pinned phrase with it', () => {
+  const r = run(root(dropLimit));
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /^FAIL method\/runtime\.md \| decision phrases present \| Context limit:$/m);
+  assert.match(r.out, new RegExp(`^${esc(ONE_LINE)} \\| 0 lines$`, 'm'));
+  assert.equal((r.out.match(/^FAIL /gm) || []).length, 2, r.out);
 });
