@@ -42,7 +42,7 @@ Words like "should", "probably" and "seems to" mean step 2 was skipped.
 2. The auditors of the risk tier reported (`method/judges.md`): low, the
    independent validator (`validator`) alone; medium, the validator and Codex
    in read-only critical mode, or another model that did not write the code;
-   high, both plus the three-lens panel.
+   high, both plus the risk panel.
 3. The orchestrator decided on every serious finding after `finding-verifier`
    and logged why. A second correction runs only when the same finding still
    fails after the recheck; findings still open after that leave the task

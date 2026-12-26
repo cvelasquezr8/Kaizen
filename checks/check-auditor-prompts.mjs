@@ -64,6 +64,7 @@ const CRITIC_RULES = {
     ['blind-first-read', sub(`Read only ${BT}## Changed files${BT} and ${BT}## Diff${BT} first.`)],
     ['calibration', sub('If the work is sound and you could not break it, say so plainly and pass it')],
     ['break-tests', sub('Try to break the tests and the code')],
+    ['risk-panel', sub('With the reason `risk-panel`, report the three lenses (correctness, security, tests) in three separate sections of the one report')],
   ],
 };
 const producerRules = (file) => {
@@ -97,7 +98,9 @@ const BY_FILE = {
     ['skill-rows', sub(`Record one ${BT}finding${BT} ledger row per merged finding: the verifier's entries with their verdict, the merged findings not sent to it as ${BT}UNVERIFIED${BT}, numbered after the verifier's last ${BT}U<n>${BT}, never reusing one.`)],
     ['skill-record', sub(`Then run ${BT}node "$KAIZEN_ROOT/tools/metrics/metrics.mjs" findings <item> --task <task> --round <n> --record${BT}; after it, record a zero ${BT}audit${BT} row (${BT}node "$KAIZEN_ROOT/tools/metrics/metrics.mjs" record <item> audit task=<task> round=<n> auditor=<name> reported=0 unique=0 confirmed=0 refuted=0 unproven=0 found_confirmed=0${BT}) for an auditor with no findings; with no findings at all, record only the zero rows.`)],
     ['verifier-brief', sub(CLAUSE)],
-    ['risk-panel', sub('also run three read-only reviews from the same packet, one lens each (correctness, security, tests)')],
+    ['risk-panel', sub('also run one blind `critic` that applies the three lenses (correctness, security, tests) in three separate sections of one report')],
+    ['panel-exception', sub('Three separate one-lens agents run instead only when the diff touches a guard or the shell parser (`hooks/`, `hooks/lib/`), or when the plan\'s risk flag asks for it (`risk high, three-agent panel`)')],
+    ['panel-row', sub('Either way the hub records one `audit` ledger row for the panel round (auditor `panel`) with its reported, unique and confirmed counts')],
     ['risk-tier', field('node "$KAIZEN_ROOT/tools/risk-tier/risk-tier.mjs" --repo <repo> --base <baseline> --head <commit> [--raise high]')],
     ['staged-recheck', sub('when an audit stopped at a failed spec or policy rule, the recheck also runs its skipped quality lenses over the whole diff')],
     ['staged-refuted', sub('A staged audit whose stopping finding is REFUTED or UNPROVEN runs its skipped quality lenses on the same packet before the task closes.')],
@@ -105,9 +108,9 @@ const BY_FILE = {
   'method/judges.md': [
     ['pointer', new RegExp(`^${esc(`- One report per auditor per task, schema and gate per ${BT}checks/check-auditor-prompts.mjs${BT}, to the orchestrator, who rules and logs why`)}\\.`)],
     ['verifier-brief', sub(CLAUSE)],
-    ['codex-brief', sub('Brief: `skills/requesting-code-review/code-reviewer.md` filled; `agents/critic.md` is only for the Claude fallback (exit 3).')],
+    ['codex-brief', sub('Brief: `skills/requesting-code-review/code-reviewer.md` filled; `agents/critic.md` is only for the Claude fallback (exit 3) and the risk panel.')],
     ['tier-low', sub('- Low (docs and config only): the validator alone, plus the finding verifier for serious findings and the correction rules.')],
-    ['risk-panel', sub('adds three one-lens reviews (correctness, security, tests) on top of the validator and Codex.')],
+    ['risk-panel', sub('on top of the validator and Codex: one blind `critic` that applies three lenses (correctness, security, tests) in three separate sections of one report.')],
     ['staged-recheck', sub('An audit that stopped at a failed spec or policy rule skipped its quality lenses: its recheck also runs them over the whole diff; if that finding is REFUTED or UNPROVEN, the auditor runs them on the same packet before the task closes.')],
   ],
   'skills/executing-plans/SKILL.md': [

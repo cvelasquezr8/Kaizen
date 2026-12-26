@@ -7,6 +7,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { RULES, TIER_FILES, planSkips, isUnconditional, lowSkips, sentences, isTierStatement } from './check-review-tiers.mjs';
+import * as tiers from './check-review-tiers.mjs';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..').replace(/\\/g, '/');
 const CHECK = `${REPO}/checks/check-review-tiers.mjs`;
@@ -68,6 +69,14 @@ test('the repo passes: REVIEW TIERS OK and exit 0', () => {
 test('policy: low runs the validator only', () => { passes('low-validator-only'); dropRule(J, 'low-validator-only'); });
 test('policy: medium keeps both auditors', () => { passes('medium-both'); dropRule(J, 'medium-both'); });
 test('policy: high keeps the panel', () => { passes('high-panel'); dropRule(J, 'high-panel'); });
+test('policy: three panel agents only for guard or parser diffs, or on request', () => { passes('panel-three-agents'); dropRule(J, 'panel-three-agents'); });
+test('policy: the panel round gets one ledger audit row', () => { passes('panel-row'); dropRule(J, 'panel-row'); });
+test('policy: the risk flag form that asks for three agents is named', () => {
+  for (const [file, rule] of [['method/risk.md', 'panel-flag-form'], [J, 'panel-three-agents']]) {
+    const r = run(root((d) => edit(d, file, (t) => t.replace('`risk high, three-agent panel`', '`risk high`'))));
+    assert.deepEqual(r.fails, [`FAIL ${file} | ${rule}`]);
+  }
+});
 test('policy: missing tier file with normal flag is medium', () => {
   passes('no-tier-file');
   const t = fs.readFileSync(`${REPO}/${J}`, 'utf8');
@@ -84,6 +93,9 @@ test('policy: correction that raises the tier adds its auditors', () => { passes
 test('policy: mixed plan is high', () => planRule('plan-mixed-high'));
 test('policy: a plan that corrects only confirmed findings skips the judge', () => planRule('plan-skip-confirmed'));
 test('policy: medium and high keep two rescores', () => planRule('plan-two-rescores'));
+test('policy: a plan is approved on gates, fixed findings and one recheck', () => planRule('plan-approval'));
+test('policy: the plan score is advice, never the gate', () => planRule('plan-score-advice'));
+test('policy: a new recheck finding starts no full round by itself', () => planRule('plan-recheck-finding'));
 test('policy: low plan uses the extension rule', () => planRule('plan-low-extension'));
 test('policy: a low tier plan skips the judge', () => planRule('plan-skip-low'));
 test('negative: medium plan without judge fails', () => planRule('plan-judge-required'));
@@ -202,7 +214,38 @@ test('a file without the tier rule fails, a deleted file fails as missing', () =
   const r = run(root((d) => edit(d, 'templates/tasks.md', (t) => t.replace(/risk tier/gi, 'risk level'))));
   assert.deepEqual(r.fails, ['FAIL templates/tasks.md | tier-rule']);
   const m = run(root((d) => fs.rmSync(`${d}/catalog/skills.md`)));
-  assert.ok(m.fails.every((l) => l.includes('catalog/skills.md')) && m.fails.length === 3, m.out);
+  assert.ok(m.fails.every((l) => l.includes('catalog/skills.md')) && m.fails.length === 5, m.out);
+});
+// Every text that states the panel or the plan approval rule.
+const RULE_FILES = [...TIER_FILES, 'method/risk.md', 'method/plan-judge.md', 'templates/plan.md', 'templates/plan-judge.md', 'agents/critic.md', 'catalog/agents.md'];
+test('negative: a text that states the old panel rule fails', () => {
+  for (const s of [
+    'High: the three-lens risk panel, which adds three one-lens reviews (correctness, security, tests) on top of the validator and Codex.',
+    'At high, both plus the three-lens panel.',
+    'Also run three read-only reviews from the same packet, one lens each.',
+    'A high task gets three separate agents.',
+  ]) assert.ok(tiers.isOldPanel(s), s);
+  for (const s of [
+    'One blind `critic` applies three lenses in three separate sections of one report.',
+    'Three separate one-lens agents run instead only when the diff touches `hooks/`.',
+    'High adds the risk panel.',
+  ]) assert.ok(!tiers.isOldPanel(s), s);
+  for (const file of RULE_FILES) appendFails(file, 'old-panel', 'At high, both plus the three-lens panel.');
+});
+test('negative: a text that states the old plan bar fails', () => {
+  for (const s of [
+    'Approve only at 90/100 or more.',
+    'Medium and high: approve at 90/100 or more.',
+    'APPROVED needs 90 or more and every gate PASS.',
+    'A plan is approved with at least 90 points.',
+    'A plan below 90 is not approved.',
+  ]) assert.ok(tiers.isOldBar(s), s);
+  for (const s of [
+    'The score is advice, recorded each round: 90/100 is what a plan is expected to reach, never the gate.',
+    'The score is advice (90/100 expected).',
+    'The session stops at 90% or more of the quota.',
+  ]) assert.ok(!tiers.isOldBar(s), s);
+  for (const file of RULE_FILES) appendFails(file, 'old-plan-bar', 'Approve only at 90/100 or more.');
 });
 test('the requesting-code-review skill holds the risk-tier command and no grep tier', () => {
   const S = 'skills/requesting-code-review/SKILL.md';

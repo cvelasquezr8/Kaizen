@@ -262,18 +262,22 @@ for (const [file, heads] of Object.entries(FILES)) {
   }
   rec(badLinks.length === 0, file, 'internal links exist', [...new Set(badLinks)].slice(0, 4).join(', '));
 
-  // consistency numbers
+  // consistency numbers. The plan score is advice: 90/100 is the only figure, and it gates nothing.
+  // The changelog records what was true then, so it may still name the old bar.
+  const history = file === 'CHANGELOG.md' || file.startsWith('changelog/');
   const thrBad = [];
   lines.forEach((l, i) => {
     const gate = /approv\w*\s+(?:only\s+)?(?:at|above|from)\b|threshold/i.test(l);
     const thr = gate || /plan judge|rubric|approv\w*\s+(?:only\s+)?(?:with|when|if|below|score|needs|requires)\b/i.test(l);
     if (!thr) return;
-    if (gate && !/\b90\/100\b/.test(l)) thrBad.push(`L${i + 1}: no 90/100`);
+    if (gate && !history) thrBad.push(`L${i + 1}: score gate`);
+    if (gate && history && !/\b90\/100\b/.test(l)) thrBad.push(`L${i + 1}: no 90/100`);
+    if (!history && /\b90(?:\/100)?\s+or\s+(?:more|higher|above)\b|\bat least 90\b/i.test(l)) thrBad.push(`L${i + 1}: 90 as a minimum`);
     for (const m of l.matchAll(new RegExp(`\\b(${NUM})\\s*(?:\\/|out of)\\s*(${NUM})`, 'gi'))) if (!(m[1] === '90' && m[2] === '100')) thrBad.push(`L${i + 1}: ${m[0]}`);
     for (const m of l.matchAll(new RegExp(`\\b${NUM}\\s*(?:points?|pts|percent|%)`, 'gi'))) thrBad.push(`L${i + 1}: ${m[0]}`);
     for (const m of l.matchAll(/approv\w*\s+(?:only\s+)?(?:at|above|from)\s+(?!90\/100\b)(\S+)/gi)) thrBad.push(`L${i + 1}: approve at ${m[1]}`);
   });
-  rec(thrBad.length === 0, file, 'plan judge threshold is exactly 90/100', thrBad.slice(0, 3).join(' || '));
+  rec(thrBad.length === 0, file, 'no score gates plan approval (90/100 is only the expected score)', thrBad.slice(0, 3).join(' || '));
 
   const qBad = [];
   lines.forEach((l, i) => {

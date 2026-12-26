@@ -158,6 +158,23 @@ test('templates: extra sections are allowed', () => {
   assert.equal((r.out.match(/^FAIL /gm) || []).length, 0, r.out);
 });
 
+const SCORE_GATE = 'no score gates plan approval (90/100 is only the expected score)';
+const addLine = (dir, file, text) => fs.appendFileSync(`${dir}/${file}`, `${text}\r\n`);
+
+test('plan score: a method file that makes a score the approval gate fails', () => {
+  for (const s of ['Approve only at 90/100 or more.', 'Approve the plan when the rubric gives 90/100 or more.', 'The plan judge threshold is 90/100.', 'Approve at 85/100.']) {
+    const r = run(root((d) => addLine(d, 'method/planning.md', s)));
+    assert.equal(r.code, 1, `${s}\n${r.out}`);
+    assert.match(r.out, new RegExp(`^FAIL method/planning\\.md \\| ${esc(SCORE_GATE)}`, 'm'), s);
+    assert.equal((r.out.match(/^FAIL /gm) || []).length, 1, r.out);
+  }
+});
+
+test('plan score: the changelog may still quote the old bar as history', () => {
+  const r = run(root((d) => addLine(d, 'CHANGELOG.md', 'The plan judge used to approve at 90/100 or more.')));
+  assert.equal(r.code, 0, r.out);
+});
+
 test('pins: plan-judge.md without a plan judge rule fails', () => {
   const r = run(root((d) => edit(d, 'method/plan-judge.md', (x) => x.replaceAll('Only CONFIRMED findings fail a gate or cut a row', 'x'))));
   failsOnly(r, 'FAIL method/plan-judge.md | decision phrases present | Only CONFIRMED findings fail a gate or cut a row');

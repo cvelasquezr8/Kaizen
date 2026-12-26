@@ -101,7 +101,7 @@ test('logs lens: boundary clause is pinned', () => {
 
 test('the table has the expected size and every pair is unique', () => {
   assert.equal(new Set(RULES.map((r) => `${r.file} | ${r.rule}`)).size, RULES.length);
-  assert.equal(RULES.length, 3 * 29 + 3 + 12 + 3 + 9 + 5 + 3 + 1);
+  assert.equal(RULES.length, 3 * 29 + 3 + 12 + 3 + 9 + 5 + 3 + 1 + 3);
 });
 
 // Codex reads no agent file, so the judge prompt it is sent has to carry the style line itself.
@@ -261,6 +261,12 @@ mutations.push(
   { name: 'judges: low tier gets a second auditor', file: 'method/judges.md', rule: 'tier-low', fn: (t) => t.replace('the validator alone, plus', 'the validator and Codex, plus') },
   { name: 'judges: panel lenses cut to one', file: 'method/judges.md', rule: 'risk-panel', fn: (t) => t.replace('(correctness, security, tests)', '(correctness)') },
   { name: 'executing-plans: risk panel skipped', file: 'skills/executing-plans/SKILL.md', rule: 'risk-panel', fn: (t) => t.replace('Add the risk panel when it applies', 'Skip the risk panel') },
+  { name: 'requesting-code-review: the panel goes back to three agents', file: 'skills/requesting-code-review/SKILL.md', rule: 'risk-panel', fn: (t) => t.replace('also run one blind `critic`', 'also run three read-only reviews, not one `critic`') },
+  { name: 'requesting-code-review: three agents on every high task', file: 'skills/requesting-code-review/SKILL.md', rule: 'panel-exception', fn: (t) => t.replace('only when the diff touches', 'also when the diff touches') },
+  { name: 'requesting-code-review: the panel flag form is lost', file: 'skills/requesting-code-review/SKILL.md', rule: 'panel-exception', fn: (t) => t.replace(' (`risk high, three-agent panel`)', '') },
+  { name: 'requesting-code-review: the panel row is optional',file: 'skills/requesting-code-review/SKILL.md', rule: 'panel-row', fn: (t) => t.replace('the hub records one', 'the hub may record one') },
+  { name: 'judges: the panel goes back to three agents', file: 'method/judges.md', rule: 'risk-panel', fn: (t) => t.replace('one blind `critic`', 'three one-lens reviews by a `critic`') },
+  { name: 'critic: the panel lenses share one section', file: CRITIC, rule: 'risk-panel', fn: (t) => t.replace('in three separate sections of the one report', 'in one section') },
   { name: 'judges: Codex brief allowed to use the fallback prompt', file: 'method/judges.md', rule: 'codex-brief', fn: (t) => t.replace('is only for the Claude fallback', 'is also fine for Codex') },
   { name: 'judges: Codex brief names the fallback prompt', file: 'method/judges.md', rule: 'codex-brief', fn: (t) => t.replace(`Brief: ${BT}skills/requesting-code-review/code-reviewer.md${BT} filled`, `Brief: ${BT}agents/critic.md${BT} filled`) },
   { name: 'judges: staged-refuted narrowed to REFUTED', file: 'method/judges.md', rule: 'staged-recheck', fn: (t) => t.replace('REFUTED or UNPROVEN, the auditor runs them', 'REFUTED, the auditor runs them') },

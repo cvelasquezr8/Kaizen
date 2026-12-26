@@ -68,10 +68,21 @@ export function blocks(content) {
 // Sentences: blocks split at every ';' and at . ! ? before a capital letter or a backtick.
 export const sentences = (content) => blocks(content).flatMap((b) => b.split(/(?<=[.!?])\s+(?=[A-Z`])|;\s*/));
 
+// The high tier runs one critic by default. A sentence that asks for three reviews must name when they apply.
+const THREE_REVIEWS = /\bthree[- ]lens (?:risk )?panel\b|\bthree (?:read-only |separate |independent |blind )?(?:one-lens )?(?:reviews?|reviewers|agents|validators|audits|reports|critics)\b|\bone lens each\b/i;
+const THREE_WHEN = /\b(?:only when|when|if)\b[^.]*\bhooks\//i;
+export const isOldPanel = (s) => THREE_REVIEWS.test(s) && !THREE_WHEN.test(s);
+// The plan score is advice. A sentence that makes 90 the approval bar states the old rule.
+export const isOldBar = (s) => /\b90(?:\/100)?\s+(?:points )?or\s+(?:more|higher|above|better)\b|\bat least 90\b|\bbelow 90\b|\b(?:needs?|requires?)\s+90\b|\bapprov\w*(?:\s+only)?\s+(?:at|above|from|with)\s+90\b/i.test(s);
+// Every text that states the panel or the plan approval rule.
+const RULE_FILES = [...TIER_FILES, 'method/risk.md', 'method/plan-judge.md', 'templates/plan.md', 'templates/plan-judge.md', 'agents/critic.md', 'catalog/agents.md'];
+
 const POLICY = [
   ['low-validator-only', /\bLow\b[^\n]*validator alone/],
   ['medium-both', /\bMedium\b[^\n]*validator and Codex/],
-  ['high-panel', /\bHigh\b[^\n]*three-lens/],
+  ['high-panel', /\bHigh\b[^\n]*one blind `critic`[^\n]*three lenses/],
+  ['panel-three-agents', /three separate one-lens agents[^\n]*only when the diff touches a guard or the shell parser \(`hooks\/`, `hooks\/lib\/`\), or when the plan's risk flag asks for it \(`risk high, three-agent panel`\)/],
+  ['panel-row', /records one `audit` ledger row for the panel round \(auditor `panel`\) with its reported, unique and confirmed counts/],
   ['no-tier-file', /no tier file[^\n]*medium, or high when its risk flag is high/i],
   ['correction-raises', /correction[^\n]*higher tier[^\n]*adds[^\n]*auditors/i],
 ];
@@ -79,7 +90,10 @@ const POLICY = [
 const PLAN = [
   ['plan-mixed-high', /high when any task's risk flag is high/],
   ['plan-skip-confirmed', /No plan judge when every task of the plan corrects a finding that a finding verifier already CONFIRMED/],
-  ['plan-two-rescores', /Medium and high: approve at 90\/100 or more\. At most 2 rescore rounds for either/],
+  ['plan-two-rescores', /At most 2 rescore rounds for either/],
+  ['plan-approval', /Medium and high: approve when every hard gate of the plan lint passes, every cutting finding the finding verifier CONFIRMED is fixed and one recheck by a blind model that did not write the plan finds those fixes in place\./],
+  ['plan-score-advice', /The score is advice, recorded each round: 90\/100 is what a plan is expected to reach, never the gate\./],
+  ['plan-recheck-finding', /A new finding in that recheck goes to the verifier like any other and does not start another full round by itself\./],
   ['plan-skip-low', /or when the plan's risk tier is low/],
   ['plan-low-extension', /by the `tools\/risk-tier` extension rule \(package\.json, lock files, tsconfig\*\.json and other extensions are not low\)/],
   ['plan-judge-required', /Every medium or high plan gets the judge/],
@@ -107,7 +121,10 @@ export const RULES = [
   { file: 'skills/executing-plans/SKILL.md', rule: 'codex-tier-limit', test: (s) => /at medium and high, Codex\b/.test(s) },
   ...[...TIER_FILES, ...MOVED_FILES].map((file) => ({ file, rule: 'unconditional', absent: true, test: isUnconditional })),
   ...[...TIER_FILES, ...MOVED_FILES].map((file) => ({ file, rule: 'low-skips', absent: true, test: lowSkips })),
+  ...RULE_FILES.map((file) => ({ file, rule: 'old-panel', absent: true, test: isOldPanel })),
+  ...RULE_FILES.map((file) => ({ file, rule: 'old-plan-bar', absent: true, test: isOldBar })),
   ...POLICY.map(([rule, re]) => ({ file: 'method/judges.md', rule, re })),
+  { file: 'method/risk.md', rule: 'panel-flag-form', re: /A plan that wants three separate lens agents writes its flag as `risk high, three-agent panel`/ },
   ...['method/plan-judge.md', 'skills/writing-plans/SKILL.md'].flatMap((file) => [
     ...PLAN.map(([rule, re]) => ({ file, rule, re })),
     { file, rule: 'plan-judge-skip', absent: true, test: planSkips },

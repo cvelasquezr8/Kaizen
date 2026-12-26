@@ -78,6 +78,33 @@ test('a copy with the last row removed fails rule 4', () => {
   assertOnlyRule4Fails(r, /20 rows/);
 });
 
+// A copy whose one line starting with `start` is rewritten by `fn` must fail the required phrases rule, naming `missing`.
+function failsRule3(start, fn, missing) {
+  const r = check(rootWith((lines) => {
+    const i = lines.findIndex((l) => l.startsWith(start));
+    assert.ok(i >= 0, start);
+    const changed = fn(lines[i]);
+    assert.notEqual(changed, lines[i], 'the mutation changed nothing');
+    lines[i] = changed;
+  }));
+  assert.equal(r.code, 1, r.out);
+  assert.equal(r.failed.length, 1, r.out);
+  assert.match(r.failed[0], /^FAIL 3 required phrases/);
+  assert.ok(r.out.includes(missing), r.out);
+}
+
+test('a copy with the old plan bar fails rule 3', () => {
+  failsRule3('- Plan judge:', () => '- Plan judge: a blind model that did not write the plan refutes it against the rubric; only findings the finding verifier confirms cut the score. Approve only at 90/100 or more. (not yet practiced)', 'The score is advice');
+});
+
+test('a copy with the old panel rule fails rule 3', () => {
+  failsRule3('- Auditors reported by risk tier', (l) => l.replace(/high adds the risk panel:.*?(?= A tool computes)/, 'high adds the three-lens panel.'), 'one blind `critic`');
+});
+
+test('a copy without the three-agent flag form fails rule 3', () => {
+  failsRule3('- Auditors reported by risk tier', (l) => l.replace(' (`risk high, three-agent panel`)', ''), 'risk high, three-agent panel');
+});
+
 test('a copy with one row added fails rule 4', () => {
   const r = check(rootWith((lines, first, end) => { lines.splice(end, 0, '| An extra situation | `method/extra.md` |'); }));
   assertOnlyRule4Fails(r, /22 rows/);
