@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { readSession, loadConfig } from './session.mjs';
+import { readSession, loadConfig, costOf } from './session.mjs';
 
 const metrics = fileURLToPath(new URL('./metrics.mjs', import.meta.url));
 const cli = (...args) => spawnSync(process.execPath, [metrics, ...args], { encoding: 'utf8' });
@@ -620,4 +620,13 @@ test('strictMeta: a meta file that cannot be read throws and names it, an absent
   await assert.rejects(readSession(file, { strictMeta: true }), (e) => e.message.startsWith('agent meta unreadable: ') && e.message.includes('agent-a1.meta.json'));
   fs.rmSync(path.join(path.dirname(file), path.basename(file, '.jsonl'), 'subagents', 'agent-a1.meta.json'));
   assert.equal((await readSession(file, { strictMeta: true })).agents[1].role, 'unknown');
+});
+
+test('config: the 5.6 models have a price, and no fast price', () => {
+  const { prices } = loadConfig();
+  const tokens = { input: 1e6, output: 1e6, cache_read: 1e6, cache_write_5m: 1e6, cache_write_1h: 1e6 };
+  for (const [model, cost] of [['claude-opus-5-6', 37.2], ['claude-sonnet-5-6', 18.6]]) {
+    near(costOf(model, tokens, 'standard', prices), cost);
+    assert.equal(costOf(model, tokens, 'fast', prices), null, model);
+  }
 });
