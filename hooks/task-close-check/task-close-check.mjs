@@ -27,8 +27,9 @@
 // a Change: when the latest lane line of the transcript says Change and a commit follows it, the last `kaizen-close` block
 // written after the last commit must be valid (see changeRecordGap).
 // Last, the metrics rule (see metricsStep): every done row of the items of this session needs its estimate and audit rows in
-// the ledger, whatever tool wrote the board. It ships in log mode (one log line per gap, nothing printed); enforced, a
-// session that worked on the row exits 2 with the command that records each missing row.
+// the ledger, whatever tool wrote the board, unless the baseline of its item says it was done before the rule started (see
+// tools/metrics/baseline.mjs). It ships in log mode (one log line per gap, nothing printed); enforced, a session that worked
+// on the row exits 2 with the command that records each missing row.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -369,7 +370,8 @@ async function recordCloses() {
           let unreadLedger;
           try { rows = readLedger(dir, { strict: true }).rows; } catch (err) { unreadLedger = err; }
           if (!editedDirs.has(real) && !(sid && rows.some((x) => x.kind === 'session' && x.id === sid))) continue;
-          sessionItems.push({ dir, name: e.name, real });
+          // The rows as they were before this Stop writes any, for the metrics baseline.
+          sessionItems.push({ dir, name: e.name, real, before: rows, unread: unreadLedger });
           let text;
           try { text = fs.readFileSync(path.join(dir, 'STATUS.md'), 'utf8'); } catch (err) { if (err.code === 'ENOENT') continue; throw err; }
           const cols = findColumns(text, true);
@@ -507,7 +509,8 @@ async function complianceStep(work) {
 }
 
 // The shipped settings of the metrics rule. KAIZEN_METRICS_GATE=<off|log|enforce>[:<ISO time with offset>] replaces the
-// mode and, after the colon, the start time of the rule (`since`). No done row is exempt by that time.
+// mode and, after the colon, the start time of the rule (`since`). That time goes into the baseline of an item that has none;
+// an item that has one keeps the start written there.
 const METRICS_GATE = { mode: 'log', since: '2026-12-26T00:00:00-05:00' };
 const GATE_VALUE = /^(off|log|enforce)(?::(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})))?$/;
 // { mode, since }, or null when the rule is off. A value that cannot be used is one line and the shipped settings.
@@ -557,35 +560,37 @@ function namedInCalls(id) {
 }
 
 const metricsRefusals = [];
-// The metrics rule. Every done row of an item of this session is judged by the state of the board, after the close rows,
-// which may have added the audit rows of a task. A gap is one log line; in enforce mode it also refuses the Stop of a
+// The metrics rule. Every done row of an item of this session that its baseline does not exempt is judged by the state of
+// the board, after the close rows, which may have added the audit rows of a task. A gap is one log line; in enforce mode it also refuses the Stop of a
 // session that worked on the row. A worker pane is exempt, and any failure of the step is one line and no refusal.
 async function metricsStep() {
   if (process.env.KAIZEN_ROLE === 'worker') return;
   const gate = metricsGate();
   if (!gate || !sessionItems.length) return;
   try {
-    const { metricsGaps, shellWord } = await import('../../tools/compliance/compliance.mjs');
+    const { errorText, metricsGaps, shellWord } = await import('../../tools/compliance/compliance.mjs');
     const { readLedger } = await import('../../tools/metrics/ledger.mjs');
-    const { rowId } = await import('../../tools/metrics/board-check.mjs');
+    const { boardId, inScope, stopBaseline } = await import('../../tools/metrics/baseline.mjs');
     const tool = path.join(hookRoot, 'tools', 'metrics', 'metrics.mjs');
-    for (const { dir, name, real } of sessionItems) {
+    for (const { dir, name, real, before, unread } of sessionItems) {
       try {
         let board;
         try { board = fs.readFileSync(path.join(dir, 'STATUS.md'), 'utf8'); } catch (err) { if (err.code === 'ENOENT') continue; throw err; }
         const cols = findColumns(board);
         if (!cols) continue;
-        // A row with no id of letters then digits is named as the board check names it.
-        const idOf = (c) => taskId(c[cols.task] ?? '') ?? rowId(c[cols.task] ?? '');
+        const idOf = (c) => boardId(c[cols.task] ?? '');
         const done = new Map();
         for (const c of cols.rows) {
           const id = saysDone(c, cols) ? idOf(c) : undefined;
           if (id) done.set(id, (done.get(id) ?? 0) + 1);
         }
-        if (!done.size) continue;
+        if (unread) throw unread;
         const ledger = readLedger(dir, { strict: true }).rows;
+        // Even with no done row the board is read into the baseline: a task reopened now is seen only now.
+        const baseline = stopBaseline(dir, { board, before, ledger, since: gate.since });
         const turned = turnedDone(board, cols, idOf, boardEdits.filter((e) => !e.failed && realOrNull(path.dirname(e.key)) === real));
         for (const [id, doneRows] of done) {
+          if (!inScope(id, { count: doneRows, baseline, ledger })) continue;
           const gaps = metricsGaps(dir, id, { ledger, tool, doneRows });
           if (!gaps.length) continue;
           // Without the transcript nothing says who worked on the row.
@@ -597,7 +602,7 @@ async function metricsStep() {
           }
         }
       } catch (err) {
-        console.error(`task-close-check: metrics of ${shellWord(name)} not checked: ${oneLine(err.message)}`);
+        console.error(`task-close-check: metrics of ${shellWord(name)} not checked: ${errorText(err)}`);
       }
     }
   } catch (err) {

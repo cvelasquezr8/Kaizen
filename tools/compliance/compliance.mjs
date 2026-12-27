@@ -437,10 +437,14 @@ export function missingRows(rounds, id, ledger) {
 // folder name or a path goes inside single quotes, and one that holds any of these characters is never part of a command:
 // quotes, expansions, operators, brackets, percent signs and control characters. PowerShell reads the curly single quotes
 // as single quotes too.
-const UNSAFE = /['\u2018-\u201b$`;&|<>(){}%\p{Cc}]/u;
-// A value printed outside a command: as it is, or, with such a character, as quoted data with each one written as its code.
+const UNSAFE = /["'\u2018-\u201b$`;&|<>(){}%\p{Cc}]/u;
+// A value printed outside a command: as it is, or, with such a character, as quoted data with each one written as its code;
+// a double quote does nothing between single quotes and stays itself.
 const code = (c) => (c.codePointAt(0) < 256 ? `\\x${c.codePointAt(0).toString(16).padStart(2, '0')}` : `\\u${c.codePointAt(0).toString(16)}`);
-export const shellWord = (s) => (UNSAFE.test(s) ? `'${String(s).replace(new RegExp(UNSAFE, 'gu'), code)}'` : String(s));
+export const shellWord = (s) => (UNSAFE.test(s) ? `'${String(s).replace(new RegExp(UNSAFE, 'gu'), (c) => (c === '"' ? c : code(c)))}'` : String(s));
+// The text of a file error for a printed line. Node ends it with the path it used, between single quotes: a path a shell
+// would act on is written there as data too.
+export const errorText = (err) => String(err.message).replace(/'(.*)'$/s, (quoted, p) => (UNSAFE.test(p) ? shellWord(p) : quoted)).replace(/\s+/g, ' ').trim();
 
 // What a done task lacks of the metrics rows the close hook asks for, each as `<what>: run <command>`, so that a refusal
 // says how to clear itself; `<...>` in a command is for the reader to fill in. ledger: the rows of the item ledger. tool:

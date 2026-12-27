@@ -10,6 +10,7 @@ import { readHistory, formatHistory } from './history.mjs';
 import { loadTasks, buildEstimate, formatEstimate, recordPlanEstimate } from './estimate.mjs';
 import { main as week, WEEK_ARGS } from './week.mjs';
 import { boardCheck } from './board-check.mjs';
+import { isStartTime, writeBaselines } from './baseline.mjs';
 
 const USAGE = [
   'usage: node metrics.mjs session <session-id|file.jsonl> [--claude-home <dir>] [--json] [--check-cost]',
@@ -21,6 +22,7 @@ const USAGE = [
   '       node metrics.mjs findings <item-dir> [--task <id>] [--round <n>] [--json] [--record]',
   '       node metrics.mjs runs <item-dir> [--task <id>] [--json]',
   '       node metrics.mjs board-check <item-dir>',
+  '       node metrics.mjs baseline <items-root> --since <ISO time with offset>',
   `       ${WEEK_ARGS}`,
 ].join('\n');
 
@@ -156,6 +158,17 @@ function board(args) {
   return boardCheck(args[0]);
 }
 
+async function baseline(args) {
+  const [root, flag, since] = args;
+  if (args.length !== 3 || root.startsWith('--') || flag !== '--since' || !isStartTime(since)) { console.error(USAGE); return 1; }
+  const { errorText, shellWord } = await import('../compliance/compliance.mjs');
+  let out;
+  try { out = writeBaselines(root, since); } catch (e) { console.error(`baseline: ${errorText(e)}`); return 1; }
+  for (const { name, error } of out.failed) console.error(`baseline: ${shellWord(name)} not written: ${errorText(error)}`);
+  console.log(`BASELINES ${out.written} of ${out.boards}`);
+  return out.failed.length ? 1 : 0;
+}
+
 export async function main(argv) {
   switch (argv[0]) {
     case 'session': return session(argv.slice(1));
@@ -167,6 +180,7 @@ export async function main(argv) {
     case 'runs': return runs(argv.slice(1));
     case 'week': return week(argv.slice(1));
     case 'board-check': return board(argv.slice(1));
+    case 'baseline': return baseline(argv.slice(1));
     default: console.error(USAGE); return 1;
   }
 }

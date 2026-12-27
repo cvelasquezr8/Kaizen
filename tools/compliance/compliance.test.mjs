@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { metricsGaps, shellWord } from './compliance.mjs';
 
 const tool = fileURLToPath(new URL('./compliance.mjs', import.meta.url));
 const fallbackScript = fileURLToPath(new URL('../memory-fallback/memory-fallback.mjs', import.meta.url));
@@ -1155,4 +1156,23 @@ test('findings block: hub and orchestrator are sources only, with no audit row o
     { task: 'T1', round: 1, auditor: 'verifier', reported: 2, unique: 1, confirmed: 1, refuted: 0, unproven: 0 },
     zero('validator'), zero('codex'),
   ]);
+});
+
+test('a path with a character a shell reads gets no metrics command, and any other path stands single-quoted in one', () => {
+  const tool = '/k/tools/metrics/metrics.mjs';
+  const unsafe = ["'", '\u2018', '\u2019', '\u201a', '\u201b', '"', '$', '`', ';', '&', '|', '<', '>', '(', ')', '{', '}', '%', '\n', '\r', '\t', '\u001b'];
+  for (const ch of unsafe) {
+    for (const [item, script] of [[`/items/a${ch}b`, tool], ['/items/ab', `/k${ch}/metrics.mjs`]]) {
+      const gaps = metricsGaps(item, 'T1', { ledger: [], tool: script });
+      assert.equal(gaps.length, 2);
+      for (const gap of gaps) {
+        assert.ok(gap.includes(': no command is printed, first fix the folder name in '), `${JSON.stringify(ch)}: ${gap}`);
+        assert.ok(!gap.includes('run node'), `${JSON.stringify(ch)}: ${gap}`);
+      }
+    }
+  }
+  const item = '/items/000 - Kaizen #1 @x [a] ~ b';
+  const [gap] = metricsGaps(item, 'T1', { ledger: [], tool });
+  assert.ok(gap.startsWith(`no estimate in minutes: run node '${tool}' record '${item}' task task='T1' `), gap);
+  assert.equal(shellWord('a"b'), `'a"b'`);
 });
