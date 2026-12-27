@@ -1223,3 +1223,27 @@ test('lesson row: a refused row leaves the ledger unchanged', (t) => {
     assert.throws(() => recordMany(item, 'lesson', () => [{ task: 'T1', note: 'none' }, { task: 'T2', note: 'kaizen:absent.md' }]), (e) => e.code === 'REFUSED');
   });
 });
+
+test('owner correction row: it is stored with its note, several per task, and reads back', (t) => {
+  const item = scratch(t);
+  record(item, 'owner-correction', { task: 'T1', note: 'keep the old header' });
+  assert.equal(main([item, 'owner-correction', 'task=T1', 'note=and the old order', 'backfilled=yes']), 0);
+  const { rows, errors } = readLedger(item);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(rows.map(({ time, ...row }) => row), [
+    { kind: 'owner-correction', task: 'T1', note: 'keep the old header' },
+    { kind: 'owner-correction', task: 'T1', note: 'and the old order', backfilled: 'yes' },
+  ]);
+});
+
+test('owner correction row: a missing note, a bad task or another field is refused and leaves the ledger unchanged', (t) => {
+  const item = scratch(t);
+  record(item, 'owner-correction', { task: 'T1', note: 'keep the old header' });
+  unchanged(item, () => {
+    for (const pairs of [['task=T1'], ['task=T1', 'note='], ['note=x'], ['task=a b', 'note=x'], ['task=T1', 'note=x', 'round=2']]) {
+      const r = run(item, 'owner-correction', ...pairs);
+      assert.equal(r.status, 2, pairs.join(' '));
+      assert.match(r.stderr, /^ledger: [^\n]+\n$/, pairs.join(' '));
+    }
+  });
+});

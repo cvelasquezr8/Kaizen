@@ -142,6 +142,8 @@ const SCHEMA = {
   correction: [{ task, round: int(2) }, {}],
   escaped: [{ task, note: text }, {}],
   lesson: [{ task, note: lessonNote }, { backfilled }],
+  // What the owner had to correct in a task, recorded by the orchestrator.
+  'owner-correction': [{ task, note: text }, { backfilled }],
   finding: [{ task, round, id: matching(REF, 'id'), sources, verdict: oneOf(['CONFIRMED', 'REFUTED', 'UNPROVEN', 'UNVERIFIED']) },
     { outcome: oneOf(['RESOLVED', 'OPEN', 'PARKED', 'INTENTIONAL', 'IRRELEVANT']), where: text }, findingRules],
   launch: [{ task, round, role: present(agent) }, { event: present(matching(REF, 'event')), owner: yesNo, note: text }, launchRules],

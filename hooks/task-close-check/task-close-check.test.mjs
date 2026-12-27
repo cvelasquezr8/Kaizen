@@ -2466,14 +2466,14 @@ test('gate baseline: a reopened task lowers the count, gets its reopened time on
 });
 
 test('gate baseline: an audit, correction or owner-correction row after the start puts an old task in scope', async (t) => {
-  const cases = [[auditEntry(), (w) => [noEstimate(w), METRICS_LAST]], [ledgerRow('correction', 'T1', { round: 2 }), bothGaps]];
+  const cases = [[auditEntry(), (w) => [noEstimate(w), METRICS_LAST]], [ledgerRow('correction', 'T1', { round: 2 }), (w) => [...bothGaps(w).slice(0, 2), emptyLesson(w, 'correction'), METRICS_LAST]]];
   for (const [entry, gaps] of cases) {
     const w = metricsWorld(t, { ledger: [closedBefore()] });
     silent(stopAt(w));
     fs.appendFileSync(ledgerFile(w.dir), `${JSON.stringify(at(AFTER, entry))}\n`);
     refusedWith(stopAt(w), gaps(w));
   }
-  // The ledger does not take an owner-correction row yet, so the rule is asked directly.
+  // The rule itself, asked directly, one kind at a time.
   const { inScope } = await import('../../tools/metrics/baseline.mjs');
   const baseline = { since: START, done: { T1: 1 }, open: {}, reopened: {} };
   const asked = (ledger, state = baseline) => inScope('T1', { count: 1, baseline: state, ledger });
@@ -2968,4 +2968,55 @@ test('lesson gate: none passes on a task with no signal', async (t) => {
   record(w.dir, 'lesson', { task: 'T1', note: 'none' });
   silent(runMetrics(w, [editOf(w, mrow('T1', 'pending'), mrow('T1', 'done')), saved, named('T1')]));
   assert.deepEqual(metricsLog(w), []);
+});
+
+// A task with a signal keeps what it taught: `none` is no answer for it.
+const emptyLesson = (w, signals, id = 'T1') => gapOf(w, id, `the lesson is none but the task has a signal (${signals})`, `lesson task='${id}' 'note=<kaizen:FILE, project:FILE or dropped:REASON>'`);
+const findingEntry = (verdict = 'CONFIRMED') => ledgerRow('finding', 'T1', { round: 1, id: 'U1', sources: 'validator:F2', verdict });
+// Every row is there and the seeded lesson is `none`, so only a signal can leave a gap.
+const signalWorld = (t, ...rows) => metricsWorld(t, { ledger: [taskEntry(), auditEntry(), ...rows] });
+const refusedForNone = (w, signals) => {
+  refusedWith(runMetrics(w), [emptyLesson(w, signals), METRICS_LAST]);
+  assert.deepEqual(metricsLog(w), [metricsRow('enforce', emptyLesson(w, signals))]);
+};
+
+test('signal gate: none is refused with a CONFIRMED finding row', (t) => {
+  refusedForNone(signalWorld(t, findingEntry()), 'finding');
+});
+
+test('signal gate: none is refused with an audit row of confirmed 1', (t) => {
+  refusedForNone(signalWorld(t, { ...auditEntry(), reported: 1, unique: 1, confirmed: 1 }), 'finding');
+});
+
+test('signal gate: none is refused with a correction row', (t) => {
+  refusedForNone(signalWorld(t, ledgerRow('correction', 'T1', { round: 2 })), 'correction');
+});
+
+test('signal gate: none is refused with an owner-correction row', async (t) => {
+  const w = signalWorld(t);
+  const { record } = await import('../../tools/metrics/ledger.mjs');
+  record(w.dir, 'owner-correction', { task: 'T1', note: 'the export must keep the old header' });
+  refusedForNone(w, 'owner-correction');
+});
+
+test('signal gate: a dropped lesson with its reason passes with a signal, recorded by the printed command', async (t) => {
+  const w = signalWorld(t, findingEntry(), ledgerRow('correction', 'T1', { round: 2 }));
+  refusedWith(runMetrics(w), [emptyLesson(w, 'finding, correction'), METRICS_LAST]);
+  const command = emptyLesson(w, 'finding, correction').split(': run ')[1].replace(/<kaizen[^>]*>/, 'dropped:a one-off slip');
+  const ran = runShell(command, emptyDir(t));
+  assert.equal(ran.status, 0, ran.stderr);
+  silent(runMetrics(w));
+  // The latest lesson is the one that counts.
+  const { record } = await import('../../tools/metrics/ledger.mjs');
+  record(w.dir, 'lesson', { task: 'T1', note: 'none' });
+  refusedWith(runMetrics(w), [emptyLesson(w, 'finding, correction'), METRICS_LAST]);
+});
+
+test('signal gate: a REFUTED finding is no signal', (t) => {
+  const w = signalWorld(t, findingEntry('REFUTED'));
+  silent(runMetrics(w));
+  assert.deepEqual(metricsLog(w), []);
+  // The same finding, judged again and confirmed, is one.
+  appendLedger(w, findingEntry());
+  refusedWith(runMetrics(w), [emptyLesson(w, 'finding'), METRICS_LAST]);
 });

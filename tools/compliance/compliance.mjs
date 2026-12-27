@@ -446,6 +446,14 @@ export const shellWord = (s) => (UNSAFE.test(s) ? `'${String(s).replace(new RegE
 // would act on is written there as data too.
 export const errorText = (err) => String(err.message).replace(/'(.*)'$/s, (quoted, p) => (UNSAFE.test(p) ? shellWord(p) : quoted)).replace(/\s+/g, ' ').trim();
 
+// What shows that a task had something to teach, so that `none` is no answer for its lesson: a confirmed finding (a finding
+// row, whose latest row holds its verdict, or an audit row that counted one), a correction batch or an owner correction.
+export function signalsOf(ledger, id) {
+  const mine = ledger.filter((x) => x.task === id);
+  const found = findingStats(mine, [], { task: id }).groups.some((g) => g.confirmed > 0) || mine.some((x) => x.kind === 'audit' && x.confirmed > 0);
+  return [found && 'finding', ...['correction', 'owner-correction'].map((kind) => mine.some((x) => x.kind === kind) && kind)].filter(Boolean);
+}
+
 // What a done task lacks of the metrics rows the close hook asks for, each as `<what>: run <command>`, so that a refusal
 // says how to clear itself; `<...>` in a command is for the reader to fill in. ledger: the rows of the item ledger. tool:
 // absolute path of metrics.mjs. A codex row is asked for only when an audit row says Codex audited: with another second
@@ -467,7 +475,13 @@ export function metricsGaps(dir, id, { ledger, tool }) {
   if (!audits.length) gaps.push(`no audit row: ${record(`audit task='${id}' round=1 auditor=validator reported=<n> unique=<n> confirmed=<n> refuted=<n> unproven=<n>`)}`);
   if (audits.some((x) => x.auditor === 'codex') && !mine.some((x) => x.kind === 'codex')) gaps.push(`no codex row: ${record(`codex task='${id}' round=<n> log=<file>`)}`);
   // The note is the one free text to fill in: the quotes hold its name too, so a reason typed there reaches the tool whole.
-  if (!mine.some((x) => x.kind === 'lesson')) gaps.push(`no lesson row: ${record(`lesson task='${id}' 'note=<none, kaizen:FILE, project:FILE or dropped:REASON>'`)}`);
+  const note = (forms) => record(`lesson task='${id}' 'note=<${forms}>'`);
+  const kept = 'kaizen:FILE, project:FILE or dropped:REASON';
+  // The latest lesson is the one that counts.
+  const lesson = mine.findLast((x) => x.kind === 'lesson');
+  const signals = lesson?.note === 'none' ? signalsOf(ledger, id) : [];
+  if (!lesson) gaps.push(`no lesson row: ${note(`none, ${kept}`)}`);
+  else if (signals.length) gaps.push(`the lesson is none but the task has a signal (${signals.join(', ')}): ${note(kept)}`);
   return gaps;
 }
 

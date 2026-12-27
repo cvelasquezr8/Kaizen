@@ -17,6 +17,8 @@ Core rule: CORE.md, Learning. The loop: `method/improve-loop.md`; its three sign
 - Decision: adopted, dropped or deferred.
 - Why: so nobody retries the same idea in two months without the evidence.
 
+Each task records what it taught in its item ledger, as a `lesson` row (`task`, `note`): `none`, `kaizen:<file>`, `project:<file>` or `dropped:<reason>`; `none` is refused when the task had a signal.
+
 Read the library before proposing a change; a dropped idea needs new evidence to return.
 
 ## Ladder

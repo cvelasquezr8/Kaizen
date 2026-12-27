@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { metricsGaps, shellWord } from './compliance.mjs';
+import { metricsGaps, shellWord, signalsOf } from './compliance.mjs';
 
 const tool = fileURLToPath(new URL('./compliance.mjs', import.meta.url));
 const fallbackScript = fileURLToPath(new URL('../memory-fallback/memory-fallback.mjs', import.meta.url));
@@ -1190,4 +1190,31 @@ test('lesson gap: it comes after the codex gap, only a lesson row of the task cl
 test('lesson gap: the note stands with its name inside single quotes, so a reason typed there stays one argument', () => {
   const gap = metricsGaps('/items/ab', 'T1', { ledger: [], tool: '/k/tools/metrics/metrics.mjs' }).at(-1);
   assert.match(gap, / lesson task='T1' 'note=<none, kaizen:FILE, project:FILE or dropped:REASON>'$/);
+});
+
+test('signals: a confirmed finding, a correction and an owner correction of the task, each named once and in that order', () => {
+  const finding = (verdict, over = {}) => ({ kind: 'finding', task: 'T1', round: 1, id: 'U1', sources: 'validator:F2', verdict, ...over });
+  const audit = (confirmed, task = 'T1') => ({ kind: 'audit', task, auditor: 'validator', confirmed });
+  assert.deepEqual(signalsOf([], 'T1'), []);
+  assert.deepEqual(signalsOf([finding('REFUTED'), finding('UNPROVEN', { id: 'U2' }), finding('UNVERIFIED', { id: 'U3' }), audit(0)], 'T1'), []);
+  // The latest row of a finding holds its verdict.
+  assert.deepEqual(signalsOf([finding('CONFIRMED'), finding('REFUTED')], 'T1'), []);
+  assert.deepEqual(signalsOf([finding('CONFIRMED'), finding('REFUTED', { round: 2 })], 'T1'), ['finding']);
+  assert.deepEqual(signalsOf([audit(1, 'T2'), { kind: 'correction', task: 'T2' }, { kind: 'owner-correction', task: 'T2' }, finding('CONFIRMED', { task: 'T2' })], 'T1'), []);
+  assert.deepEqual(signalsOf([audit(2)], 'T1'), ['finding']);
+  assert.deepEqual(signalsOf([{ kind: 'owner-correction', task: 'T1' }, { kind: 'correction', task: 'T1' }, finding('CONFIRMED'), audit(1)], 'T1'), ['finding', 'correction', 'owner-correction']);
+});
+
+test('signal gap: a latest lesson of none with a signal is named last, and an unsafe path gets no command', () => {
+  const tool = '/k/tools/metrics/metrics.mjs';
+  const none = { kind: 'lesson', task: 'T1', note: 'none' };
+  const dropped = { kind: 'lesson', task: 'T1', note: 'dropped:a one-off slip' };
+  const signal = [{ kind: 'audit', task: 'T1', auditor: 'codex' }, { kind: 'owner-correction', task: 'T1' }];
+  const gaps = metricsGaps('/items/ab', 'T1', { ledger: [...signal, dropped, none], tool });
+  assert.deepEqual(gaps.map((g) => g.slice(0, g.indexOf(':'))), ['no estimate in minutes', 'no codex row', 'the lesson is none but the task has a signal (owner-correction)']);
+  assert.equal(gaps.at(-1), `the lesson is none but the task has a signal (owner-correction): run node '${tool}' record '/items/ab' lesson task='T1' 'note=<kaizen:FILE, project:FILE or dropped:REASON>'`);
+  for (const lessons of [[none, dropped], [{ ...none, note: 'kaizen:quoting.md' }], [{ ...none, note: 'project:notes.md' }]]) {
+    assert.equal(metricsGaps('/items/ab', 'T1', { ledger: [...signal, ...lessons], tool }).length, 2, lessons.at(-1).note);
+  }
+  assert.equal(metricsGaps('/items/a$b', 'T1', { ledger: [...signal, none], tool }).at(-1), "the lesson is none but the task has a signal (owner-correction): no command is printed, first fix the folder name in '/items/a\\x24b', which holds a character a shell reads");
 });
