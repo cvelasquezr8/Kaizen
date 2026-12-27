@@ -2,14 +2,20 @@
 // `-> <model>/<effort> (<event>)` link per relaunch. Every tool that reads the token imports this parser.
 const MODELS = ['haiku', 'sonnet', 'opus', 'fable'];
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
-const TOKEN = /\bworker\s+([\w.-]+)\/([\w-]+)/;
+// The word on its own: `non-worker` is another word.
+const TOKEN = /(?<![\w-])worker\s+([\w.-]+)\/([\w-]+)/g;
 const LINK = /^\s*->\s*([\w.-]+)\/([\w-]+)\s*\([^)]*\)/;
 
-// null when the text has no token; { ok: false } when a model, an effort or a link cannot be read, so that a bad chain
-// is never taken for a shorter good one; else { ok: true, settings: ['sonnet/low', ...] } in the order declared.
+// null when the text has no `worker x/y` pair; { ok: false } when the setting cannot be read: a model, an effort or a link
+// is wrong, so that a bad chain is never taken for a shorter good one, or there are two settings and which one holds
+// cannot be told. Else { ok: true, settings: ['sonnet/low', ...] } in the order declared.
 export function parseWorkerSetting(text) {
-  let m = TOKEN.exec(text);
-  if (!m) return null;
+  const pairs = [...text.matchAll(TOKEN)];
+  if (!pairs.length) return null;
+  // `worker tools/metrics` is prose: a pair is a setting when its model or its effort is a known one.
+  const tokens = pairs.filter((p) => MODELS.includes(p[1]) || EFFORTS.includes(p[2]));
+  if (tokens.length !== 1) return { ok: false };
+  let [m] = tokens;
   let rest = text.slice(m.index + m[0].length);
   const settings = [];
   while (m) {

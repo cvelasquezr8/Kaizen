@@ -663,3 +663,9 @@ test('boundary: named model from meta', (t) => {
   assert.deepEqual(JSON.parse(r.stdout).agents.map((a) => [a.id, a.namedModel, a.effort]),
     [['main', null, null], ['a1', true, 'high'], ['a2', false, 'high'], ['a3', false, 'high'], ['a4', null, 'high']]);
 });
+
+test('boundary: the effort of a cost-state line counts too', async (t) => {
+  const lines = [...effortLines('low'), withEffort(costState(1, {}), 'high')];
+  const { file } = makeSession(t, [asst('m1', OPUS, { input: 1 })], { agents: { a1: { lines } } });
+  assert.equal((await readSession(file)).agents.find((x) => x.id === 'a1').effort, 'high');
+});

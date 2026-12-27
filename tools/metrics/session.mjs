@@ -65,9 +65,9 @@ async function readTranscript(file, prices) {
     if (!line.trim()) continue;
     let o;
     try { o = JSON.parse(line); } catch { skipped++; continue; }
-    if (o?.type === 'cost-state') { costState = { totalCostUSD: o.totalCostUSD, modelUsage: o.modelUsage }; cutoff = lastTs; continue; }
     // Deleted before it is set again, so the map runs from the effort seen longest ago to the latest.
     if (typeof o?.effort === 'string') { const n = (efforts.get(o.effort) ?? 0) + 1; efforts.delete(o.effort); efforts.set(o.effort, n); }
+    if (o?.type === 'cost-state') { costState = { totalCostUSD: o.totalCostUSD, modelUsage: o.modelUsage }; cutoff = lastTs; continue; }
     if (o?.timestamp) {
       lastTs = Date.parse(o.timestamp);
       // Only user and assistant lines are activity; queue, system, attachment and other lines would bridge idle gaps.

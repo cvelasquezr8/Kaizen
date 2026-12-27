@@ -22,3 +22,17 @@ test('negative: unknown effort does not parse', () => {
     'worker sonnet/low -> sonnet/high',
   ]) assert.deepEqual(parseWorkerSetting(detail), { ok: false }, detail);
 });
+
+test('boundary: only the word worker with a known model or effort is the token, and a second one makes it unreadable', () => {
+  const low = { ok: true, settings: ['sonnet/low'] };
+  assert.deepEqual(parseWorkerSetting('edits worker tools/metrics; worker sonnet/low'), low);
+  assert.deepEqual(parseWorkerSetting('worker sonnet/low; edits worker tools/metrics'), low);
+  assert.deepEqual(parseWorkerSetting('non-worker sonnet/high; worker sonnet/low'), low);
+  assert.equal(parseWorkerSetting('non-worker sonnet/low'), null);
+  for (const detail of [
+    'not worker sonnet/low but worker sonnet/high',
+    'worker sonnet/low -> sonnet/high (worker-failed); worker sonnet/high',
+    'worker sonnet/ultra; worker sonnet/low',
+    'worker gpt/ultra',
+  ]) assert.deepEqual(parseWorkerSetting(detail), { ok: false }, detail);
+});

@@ -51,24 +51,36 @@ function groupBy(agents, keyOf, compare) {
 const observed = (agents) => [...new Set(agents.filter((a) => a.role === 'worker')
   .flatMap((a) => a.models.map((m) => `${/claude-([a-z]+)/.exec(m)?.[1] ?? m}/${a.effort ?? '-'}`)))].sort(natural);
 
-// Id and Detail of the live rows of the plan's task table. A plan without one is refused: it would pass with nothing checked.
+// Id and Detail of the live rows of the plan's task table. A plan without one, or with task rows that would not be read,
+// is refused: it would pass with tasks left unchecked.
 function planTasks(file) {
+  const refuse = (what) => { throw new Error(`${what}: ${file}`); };
   const s = scan(fs.readFileSync(file, 'utf8'));
-  const sec = section(s, /^##\s+Tasks\b/i);
-  const t = sec && tablesIn(s, sec.from, sec.to)[0];
-  const col = (...names) => t.names.findIndex((n) => names.includes(n));
-  if (!t || col('task', 'id') < 0) throw new Error(`no task table under ## Tasks: ${file}`);
-  const [id, state, detail] = [col('task', 'id'), col('state', 'status'), col('detail')];
+  const heading = /^##\s+Tasks\b/i;
+  if (s.lines.filter((l, i) => !s.fenced[i] && heading.test(l)).length > 1) refuse('two headings start with ## Tasks');
+  const sec = section(s, heading);
+  const tables = sec ? tablesIn(s, sec.from, sec.to) : [];
+  const [t, ...others] = tables;
+  const col = (table, ...names) => table.names.findIndex((n) => names.includes(n));
+  if (!t || col(t, 'task', 'id') < 0) refuse('no task table under ## Tasks');
+  if (others.some((o) => col(o, 'task', 'id') >= 0 && col(o, 'state', 'status') >= 0)) refuse('a second task table under ## Tasks');
+  // A header, its delimiter and its rows. Any other line that starts with a pipe is a row no table holds.
+  const inTable = new Set(tables.flatMap((x) => Array.from({ length: x.rows.length + 2 }, (_, k) => x.at + k)));
+  if (s.lines.some((l, i) => i >= sec.from && i < sec.to && !s.fenced[i] && !inTable.has(i) && l.trim().startsWith('|'))) {
+    refuse('table rows outside the first table under ## Tasks');
+  }
+  const [id, state, detail] = [col(t, 'task', 'id'), col(t, 'state', 'status'), col(t, 'detail')];
   return t.rows.filter((r) => !/^dropped/i.test(plain(r.cells[state] ?? '')))
     .map((r) => ({ id: plain(r.cells[id] ?? '').split(/\s+/)[0], detail: r.cells[detail] ?? '' }));
 }
 
 // Each live task against what its worker agents ran with. Agents of a task the plan does not list are not looked at.
-// Sessions that were not found hold agents nobody looked at: they are named, and leave the verdict as it is.
+// Sessions that were not found, and agents whose role or model is unknown, may hide a worker: both are counted, and leave
+// the verdict as it is.
 function checkSettings(tasks, agents, notFound) {
   const problems = tasks.flatMap(({ id, detail }) => {
     const declared = parseWorkerSetting(detail);
-    if (!declared?.ok) return [`setting undeclared ${id}: no worker setting`];
+    if (!declared?.ok) return [`setting undeclared ${id}: ${declared ? 'unreadable' : 'no'} worker setting`];
     const mine = agents.filter((a) => a.task === id);
     if (!observed(mine).length) return [`setting unobserved ${id}: no worker agent`];
     return [...new Set(mine.map((a) => a.round))].sort((a, b) => a - b).flatMap((round) => observed(mine.filter((a) => a.round === round))
@@ -76,8 +88,13 @@ function checkSettings(tasks, agents, notFound) {
       .map((setting) => `setting mismatch ${id} r${round}: declared ${declared.settings.join(',')}, observed ${setting}`));
   });
   const ok = problems.length === 0;
-  const notSeen = notFound ? [`setting not seen: ${notFound} sessions of the ledger were not found`] : [];
-  return { ok, lines: [...problems, ...notSeen, ok ? `setting OK ${tasks.length} tasks` : `setting FAIL ${problems.length} problems`] };
+  const ids = new Set(tasks.map((t) => t.id));
+  const unknown = agents.filter((a) => a.role === 'unknown' || (a.role === 'worker' && ids.has(a.task) && !a.models.length)).length;
+  const notes = [
+    ...(notFound ? [`setting not seen: ${notFound} sessions of the ledger were not found`] : []),
+    ...(unknown ? [`setting not known: ${unknown} agents have no role, tag or model`] : []),
+  ];
+  return { ok, lines: [...problems, ...notes, ok ? `setting OK ${tasks.length} tasks` : `setting FAIL ${problems.length} problems`] };
 }
 
 // [line number, parsed row] of every readable ledger line; readLedger drops the line numbers of valid rows.

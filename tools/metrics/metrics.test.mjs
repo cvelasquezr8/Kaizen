@@ -93,7 +93,7 @@ test('negative: a row without a readable worker setting prints undeclared and ex
     ['T1 Build', 'done', 'S1; worker; risk high'],
     ['T2 Docs', 'pending', 'S2; worker sonnet/ultra'],
   ]);
-  check(f, 1, ['setting undeclared T1: no worker setting', 'setting undeclared T2: no worker setting', 'setting FAIL 2 problems']);
+  check(f, 1, ['setting undeclared T1: no worker setting', 'setting undeclared T2: unreadable worker setting', 'setting FAIL 2 problems']);
 });
 
 test('negative: no plan prints no worker setting section', (t) => {
@@ -128,6 +128,53 @@ test('boundary: ledger sessions that were not found are named before the verdict
   const bad = fixture(t, [worker('[T1/r1] build', 'low')], rows);
   record(bad.item, 'session', { id: 'sess-gone' });
   check(bad, 1, ['setting mismatch T1 r1: declared sonnet/high, observed sonnet/low', 'setting not seen: 1 sessions of the ledger were not found', 'setting FAIL 1 problems']);
+});
+
+test('negative: workers with no model and agents with no role are counted before the verdict', (t) => {
+  const f = fixture(t, ['T1', 'T1', 'T9', 'T1', 'T1'].map((task) => worker(`[${task}/r1] build`, 'high')), [['T1 Build', 'done', 'S1; worker sonnet/high']]);
+  const sub = path.join(f.home, 'projects', 'proj', 'sess-a', 'subagents');
+  // a1 and a2 never got a response, a3 lost its meta file, a4 is a validator with no response.
+  for (const id of ['a1', 'a2', 'a4']) fs.writeFileSync(path.join(sub, `agent-${id}.jsonl`), `${JSON.stringify({ type: 'assistant', effort: 'high' })}\n`);
+  fs.rmSync(path.join(sub, 'agent-a3.meta.json'));
+  fs.writeFileSync(path.join(sub, 'agent-a4.meta.json'), JSON.stringify({ agentType: 'validator', description: '[T1/r1] audit' }));
+  check(f, 0, ['setting not known: 2 agents have no role, tag or model', 'setting OK 1 tasks']);
+});
+
+test('negative: a plan with task rows that would not be checked is refused', (t) => {
+  const f = fixture(t, [worker('[T1/r1] build', 'high')], []);
+  const table = (...rows) => ['| Task | State | Detail |', '| --- | --- | --- |', ...rows];
+  const t1 = '| T1 Build | done | S1; worker sonnet/high |';
+  const t2 = '| T2 Docs | pending | S2; worker sonnet/low |';
+  const write = (...lines) => fs.writeFileSync(f.plan, ['# Plan', '', ...lines, ''].join('\r\n'));
+  for (const [message, ...lines] of [
+    ['two headings start with ## Tasks', '## Tasks completed earlier', ...table(t1), '', '## Tasks', ...table(t2)],
+    ['a second task table under ## Tasks', '## Tasks', ...table(t1), '', '### Phase 2', ...table(t2)],
+    ['table rows outside the first table under ## Tasks', '## Tasks', ...table(t1), '', t2],
+  ]) {
+    write(...lines);
+    const r = report(f, '--plan', f.plan);
+    assert.deepEqual([r.status, r.stdout, r.stderr], [1, '', `${message}: ${f.plan}\n`], message);
+  }
+  assert.equal(fs.existsSync(path.join(f.item, 'METRICS-REPORT.md')), false);
+  // A longer heading, a table that lists no tasks and an example in a fence hide no task.
+  write('## Tasks (as drafted)', ...table(t1), '', '| Risk | Answer |', '| --- | --- |', '| none | none |', '', '```', '## Tasks', t2, '```');
+  check(f, 0, ['setting OK 1 tasks']);
+});
+
+test('boundary: a model family other than sonnet is compared by its own name', (t) => {
+  const f = fixture(t, [worker('[T1/r1] build', 'high', 'claude-opus-5-5'), worker('[T2/r1] build', 'high', 'claude-haiku-5-5')], [
+    ['T1 Build', 'done', 'S1; worker opus/high'],
+    ['T2 Docs', 'pending', 'S2; worker sonnet/high'],
+  ]);
+  check(f, 1, ['setting mismatch T2 r1: declared sonnet/high, observed haiku/high', 'setting FAIL 1 problems']);
+});
+
+test('boundary: T1 and T10 keep their own agents', (t) => {
+  const f = fixture(t, [worker('[T10/r1] build', 'low')], [
+    ['T1 Build', 'done', 'S1; worker sonnet/high'],
+    ['T10 Docs', 'pending', 'S2; worker sonnet/low'],
+  ]);
+  check(f, 1, ['setting unobserved T1: no worker agent', 'setting FAIL 1 problems']);
 });
 
 // ---- the installed copy ----
