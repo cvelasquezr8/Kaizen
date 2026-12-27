@@ -44,7 +44,9 @@ Command: `node tools/metrics/metrics.mjs record <item-dir> <kind> key=value ...`
 - Record an `audit` row per auditor (`auditor=validator|codex|verifier|recheck`, agents in `tools/metrics/README.md`; a Codex fallback run as a validator agent is `validator`; the merged row is `verifier`; a panel round gets one `panel` row, `skills/requesting-code-review` step 2) once, after the verifier's verdict, with `found_confirmed` (append-only); record a `codex` row after each Codex audit with its saved log (`> <log> 2>&1`).
 - Record a `correction` row when a correction batch starts, and a `tdd` row after the worker reports RED and GREEN.
 - At approval record a `task` row per task: `metrics estimate <plan> --record <item> --task <id> --type <type> --row <Tn> --base <baseline sha> --risk <flag>`. Types: guard/hook, tool, doc/method, migration, product feature, bugfix, other.
-- Record a `close` row at task close.
+- Before a task closes it needs five rows: `task` with the estimate in minutes, `audit`, `lesson`, `measure`, and `codex` when Codex audited.
+- The orchestrator records an `owner-correction` row (`task`, `note`) when the owner corrects something in the task.
+- Run `metrics measure` after the task's audit rows are in the ledger and its board row says `done`.
 - Record an `escaped` row when a defect is found after its task closed.
 
 ## Hub and worker session

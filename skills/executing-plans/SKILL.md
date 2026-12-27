@@ -94,7 +94,8 @@ Done means (CORE.md): the validator ran and its output matched `Expected:` (see 
 2. Merge duplicate findings. Send every serious one (it would reopen or block the task) in one batch to `finding-verifier`, with their `where` snippets and the packet path, never the feature document.
 3. Only CONFIRMED reopens the task. REFUTED goes in the Log with its reason. UNPROVEN does not block and goes to the Log as a follow-up. A REFUTED or UNPROVEN finding that stopped a staged audit still sends that audit to its skipped quality lenses (step 4).
 4. One correction batch by the worker fixes every CONFIRMED finding (one brief, same surfaces, nothing else). One recheck limited to those findings (`review-validator` fits); an audit that stopped at a failed spec or policy rule also runs its skipped quality lenses there, or on the same packet when its stopping finding is REFUTED or UNPROVEN. Those lenses run over the whole diff. A second correction runs only when the same finding still fails; a new finding never earns one. Still open after that: the task stays `partial` with the finding named; ask the owner only for a real decision.
-5. Log `N reported, M unique, K confirmed`, the decisions and why. Record a `close` row at task close. The task-close-check hook records it when the row turns `done` with today's Updated date; record it by hand only for a task closed on an earlier day. Then mark the row `done`.
+5. Log `N reported, M unique, K confirmed`, the decisions and why. Then mark the row `done`.
+   The task-close-check hook records the `close` row; record it by hand only for a task closed on an earlier day, and run `metrics measure` last.
 
 Every task gets its own tier audits. A whole-feature audit is extra, never a replacement.
 
