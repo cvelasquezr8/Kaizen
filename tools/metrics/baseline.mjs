@@ -181,8 +181,8 @@ const doneBefore = (ledger, start) => (id) => {
 // The baseline of an item at a Stop: read, or made when the item has none, brought up to the board and written when a value
 // changes. The last ledger row is what is judged by. A file that differs from it, is missing or cannot be read is left as it
 // is, `ignored` says why, and the values move on in the ledger alone, so that a task reopened meanwhile is still known. With no
-// row at all, an unreadable file throws, and an unrecorded one is not used: close rows before the start are then the only
-// proof. `damaged` is the line of a baseline row that does not read back. A table split by a stray row is not to be trusted:
+// row at all, a file that is unrecorded or cannot be read is not used and nothing is written: close rows before the start are
+// then the only proof, so a bad file never switches the check off. `damaged` is the line of a baseline row that does not read back. A table split by a stray row is not to be trusted:
 // nothing is written or lowered. A write reads the board, the ledger and the file again under the ledger lock, so that two
 // Stops cannot undo each other. A write that fails never throws: `unsaved` holds why, and what was computed still judges.
 // Returns the board and ledger rows it judged by.
@@ -197,7 +197,6 @@ export function stopBaseline(dir, { readBoard, since }) {
     try {
       stored = readBaseline(dir);
     } catch (err) {
-      if (!record) throw err;
       unread = err.message;
     }
     const ignored = unread ?? whyIgnored(stored, record);

@@ -2492,23 +2492,19 @@ test('gate baseline: a changed Detail or Updated cell does not put an old task i
   assert.deepEqual(metricsLog(w), []);
 });
 
-test('gate baseline: a baseline that cannot be read exits 0 with one line', async (t) => {
-  const line = (why) => `task-close-check: metrics of ${ALPHA} not checked: baseline unreadable: ${why}`;
+test('gate baseline: a baseline that cannot be read is named, and the task is judged for the rows it lacks', async (t) => {
+  const line = (why) => `task-close-check: metrics of ${ALPHA}: baseline ignored: baseline unreadable: ${why}`;
   const shaped = (fields) => JSON.stringify({ since: START, done: {}, open: {}, reopened: {}, ...fields });
   const cases = [['{ "since": ', 'not JSON'], ['null', 'wrong shape'], [shaped({ since: 'yesterday' }), 'wrong shape'], [shaped({ done: { T1: '1' } }), 'wrong shape'], [shaped({ open: [] }), 'wrong shape'], [shaped({ reopened: { T1: 1 } }), 'wrong shape']];
   for (const [text, why] of cases) {
     const w = metricsWorld(t);
     fs.writeFileSync(baselineIn(w.dir), text);
-    const r = stopAt(w);
-    assert.equal(r.status, 0, r.stderr);
-    assert.deepEqual(rawLines(r), [line(why)], text);
+    refusedWith(stopAt(w), [line(why), ...bothGaps(w)]);
     assert.equal(baselineText(w), text);
   }
   const folder = metricsWorld(t);
   fs.mkdirSync(baselineIn(folder.dir));
-  const r = stopAt(folder);
-  assert.equal(r.status, 0, r.stderr);
-  assert.deepEqual(rawLines(r), [line('EISDIR')]);
+  refusedWith(stopAt(folder), [line('EISDIR'), ...bothGaps(folder)]);
   // A byte order mark is what Windows PowerShell writes.
   const marked = metricsWorld(t);
   const { writeBaseline } = await import('../../tools/metrics/baseline.mjs');
@@ -2739,11 +2735,11 @@ test('gate baseline: with no baseline only a close row written before the start 
 });
 
 test('gate baseline: a damaged or linked baseline also leaves one row in the compliance log', (t) => {
-  const line = (why) => `task-close-check: metrics of ${ALPHA} not checked: ${why}`;
   const damaged = metricsWorld(t);
   fs.writeFileSync(baselineIn(damaged.dir), '{');
-  for (let stop = 0; stop < 2; stop++) assert.deepEqual(rawLines(stopAt(damaged)), [line('baseline unreadable: not JSON')]);
-  assert.deepEqual(metricsLog(damaged), [logRow(line('baseline unreadable: not JSON'))]);
+  const named = ignoredLine('baseline unreadable: not JSON');
+  for (let stop = 0; stop < 2; stop++) refusedWith(stopAt(damaged), [named, ...bothGaps(damaged)]);
+  assert.deepEqual(metricsLog(damaged), [logRow(named), metricsRow('enforce', noEstimate(damaged)), metricsRow('enforce', noAudit(damaged))]);
   const linked = metricsWorld(t, { rows: [mrow('T1', 'done')] });
   const away = path.join(linked.base, 'away');
   fs.renameSync(path.join(linked.dir, 'metrics'), away);
@@ -2918,4 +2914,35 @@ test('gate baseline: a baseline row cut short is named as damaged', (t) => {
   assert.equal(r.status, 0, r.stderr);
   assert.deepEqual(rawLines(r), [line]);
   assert.deepEqual(metricsLog(w), [logRow(line)]);
+});
+
+test('gate baseline: with no baseline row, a file that cannot be read does not switch the check off', (t) => {
+  const shapes = [
+    [(w) => fs.writeFileSync(baselineIn(w.dir), '{'), 'not JSON'],
+    [(w) => fs.writeFileSync(baselineIn(w.dir), '{}'), 'wrong shape'],
+    [(w) => fs.mkdirSync(baselineIn(w.dir)), 'EISDIR'],
+    // A junction needs no privilege on Windows; elsewhere it is an ordinary link.
+    [(w) => fs.symlinkSync(w.base, baselineIn(w.dir), 'junction'), 'is a link'],
+  ];
+  for (const [spoil, why] of shapes) {
+    const line = ignoredLine(`baseline unreadable: ${why}`);
+    for (const mode of ['enforce', 'log']) {
+      const w = metricsWorld(t);
+      spoil(w);
+      const r = stopAt(w, [named('T1')], { gate: `${mode}:${START}` });
+      if (mode === 'enforce') refusedWith(r, [line, ...bothGaps(w)]);
+      else {
+        assert.equal(r.status, 0, r.stderr);
+        assert.deepEqual(rawLines(r), [line], why);
+      }
+      assert.deepEqual(metricsLog(w), [logRow(line, mode), metricsRow(mode, noEstimate(w)), metricsRow(mode, noAudit(w))], why);
+      assert.equal(baselineRows(w).length, 0, why);
+    }
+    // The file is never by itself the reason: a task a close row proves done before the start is not refused.
+    const proven = metricsWorld(t, { ledger: [closedBefore()] });
+    spoil(proven);
+    const r = stopAt(proven);
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(rawLines(r), [line], why);
+  }
 });
