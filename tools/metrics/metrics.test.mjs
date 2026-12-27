@@ -109,6 +109,18 @@ test('boundary: an inline row without a setting is left out', (t) => {
   check(judged, 1, ['setting undeclared T2: no worker setting', 'setting unobserved T3: no worker agent', 'setting FAIL 2 problems']);
 });
 
+test('negative: an item that only starts with inline is judged', (t) => {
+  const f = fixture(t, [worker('[T1/r1] build', 'high')], [
+    ['T1 Build', 'done', 'S1; worker sonnet/high'],
+    ['T2 Docs', 'done', 'S2; worker; inline help text only'],
+    ['T3 Notes', 'done', 'S3; inline-help'],
+    ['T4 Check', 'done', 'S4; inline (docs) plus a worker for the check'],
+    ['T5 Hub', 'done', 'S5; inline (hub)'],
+  ]);
+  const undeclared = (id) => `setting undeclared ${id}: no worker setting`;
+  check(f, 1, [undeclared('T2'), undeclared('T3'), undeclared('T4'), 'setting FAIL 3 problems']);
+});
+
 test('negative: no plan prints no worker setting section', (t) => {
   const f = fixture(t, [worker('[T1/r1] build', 'high')], [['T1 Build', 'done', 'S1; worker sonnet/low']]);
   const r = report(f);

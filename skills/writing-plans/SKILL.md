@@ -17,7 +17,7 @@ Method: `method/planning.md`; templates: `templates/tasks.md`, `templates/audit.
 
 Fixed order, stable content first, growing log last:
 
-1. Header, four lines: goal; branch; delivery strategy and test runner; then one line `Production code: yes` or `Production code: no`. Yes means code that runs for the project's users or services; tests, docs, config and Kaizen's own method, hooks and tools are no.
+1. Header, five lines: goal; branch; delivery strategy and test runner; the line `Worker setting: declared`, written exactly so; then one line `Production code: yes` or `Production code: no`. Yes means code that runs for the project's users or services; tests, docs, config and Kaizen's own method, hooks and tools are no.
 2. `## Specs`: numbered `S1`..`Sn`. Quote the user's exact strings, error messages and examples verbatim, never summarized. Add no requirement the user did not ask for; mark assumptions as assumptions.
 3. `## Risks`: risks, pre-mortem answers (assume the plan failed; why?), rollback per high task.
 4. `## Tasks`: the task table (`templates/tasks.md`): columns Task, State, Validator, Expected, Files, Detail, Updated. Detail is `S#; worker sonnet/high (or inline); depends on Tn; risk <flag>; commit or RED/GREEN evidence`.

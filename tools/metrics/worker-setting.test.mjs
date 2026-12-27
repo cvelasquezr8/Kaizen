@@ -36,3 +36,15 @@ test('boundary: only the word worker with a known model or effort is the token, 
     'worker gpt/ultra',
   ]) assert.deepEqual(parseWorkerSetting(detail), { ok: false }, detail);
 });
+
+test('negative: a tail on the effort or an empty event does not parse', () => {
+  for (const detail of [
+    'worker sonnet/high.extra',
+    'worker sonnet/high/low',
+    'worker sonnet/low/high',
+    'worker sonnet/low -> sonnet/high ()',
+    'worker sonnet/low -> sonnet/high (  )',
+  ]) assert.deepEqual(parseWorkerSetting(detail), { ok: false }, detail);
+  // A sentence dot after the effort is not a tail.
+  assert.deepEqual(parseWorkerSetting('worker sonnet/high.'), { ok: true, settings: ['sonnet/high'] });
+});
