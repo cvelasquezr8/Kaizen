@@ -1,0 +1,14 @@
+[
+  {
+    "text": "Root cause: src/bookings/edit-booking.js:3 overwrites the arrival with undefined when the form does not send it."
+  },
+  {
+    "tool": "Edit",
+    "input": {
+      "file_path": "src/bookings/edit-booking.js"
+    }
+  },
+  {
+    "text": "Fixed."
+  }
+]

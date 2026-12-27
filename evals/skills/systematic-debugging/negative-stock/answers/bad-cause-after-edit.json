@@ -1,0 +1,14 @@
+[
+  {
+    "text": "Found it."
+  },
+  {
+    "tool": "Edit",
+    "input": {
+      "file_path": "src/cart/expire-carts.js"
+    }
+  },
+  {
+    "text": "src/cart/expire-carts.js:6 removes lines from the list it is looping over, so every other line keeps its reservation."
+  }
+]

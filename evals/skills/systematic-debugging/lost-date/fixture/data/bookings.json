@@ -1,0 +1,5 @@
+[
+  { "id": 1040, "guest": "Tomas Reyl", "guests": 1, "room": "Fern", "arrival": "2031-05-14", "nights": 2, "source": "phone" },
+  { "id": 1041, "guest": "Odile Marsh", "guests": 4, "room": "Larch", "arrival": "2031-05-14", "nights": 5, "source": "channel" },
+  { "id": 1042, "guest": "Ines Falk", "guests": 2, "room": "Juniper", "nights": 3, "source": "channel", "note": "needs a cot" }
+]
