@@ -466,6 +466,7 @@ export function metricsGaps(dir, id, { ledger, tool }) {
   if (!mine.some((x) => x.kind === 'task' && typeof x.estimate?.wallMs === 'number')) gaps.push(`no estimate in minutes: ${record(`task task='${id}' type=<type> backfilled=yes estimate='{"activeMs":null,"wallMs":<minutes x 60000>,"tokens":null,"costUsd":null}'`)}`);
   if (!audits.length) gaps.push(`no audit row: ${record(`audit task='${id}' round=1 auditor=validator reported=<n> unique=<n> confirmed=<n> refuted=<n> unproven=<n>`)}`);
   if (audits.some((x) => x.auditor === 'codex') && !mine.some((x) => x.kind === 'codex')) gaps.push(`no codex row: ${record(`codex task='${id}' round=<n> log=<file>`)}`);
+  if (!mine.some((x) => x.kind === 'lesson')) gaps.push(`no lesson row: ${record(`lesson task='${id}' note=<none, kaizen:FILE, project:FILE or dropped:REASON>`)}`);
   return gaps;
 }
 

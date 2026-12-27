@@ -79,6 +79,14 @@ const oneOf = (values) => (k, v) => {
   if (!values.includes(v)) throw refuse(`bad value: ${k} must be one of ${values.join(', ')}`);
   return v;
 };
+// What was learned from a task: nothing, the file that holds the lesson, or why it was not kept. Never free text, so that
+// the rows can be counted.
+const LESSON_NOTE = /^(?:none|(?:kaizen|project|dropped):\s*\S[\s\S]*)$/;
+const lessonNote = (k, v) => {
+  const note = text(k, v);
+  if (!LESSON_NOTE.test(note)) throw refuse(`bad ${k}: ${k} must be none, kaizen:<file>, project:<file> or dropped:<reason>`);
+  return note;
+};
 // Cross-field rule, checked on input and on read: a finding is only RESOLVED or OPEN when it was confirmed.
 const findingRules = (o) => {
   if ((o.outcome === 'RESOLVED' || o.outcome === 'OPEN') && o.verdict !== 'CONFIRMED') throw refuse(`bad value: outcome ${o.outcome} needs verdict CONFIRMED`);
@@ -133,6 +141,7 @@ const SCHEMA = {
   tdd: [{ task, red: yesNo, green: yesNo, tests_added: count }, {}],
   correction: [{ task, round: int(2) }, {}],
   escaped: [{ task, note: text }, {}],
+  lesson: [{ task, note: lessonNote }, { backfilled }],
   finding: [{ task, round, id: matching(REF, 'id'), sources, verdict: oneOf(['CONFIRMED', 'REFUTED', 'UNPROVEN', 'UNVERIFIED']) },
     { outcome: oneOf(['RESOLVED', 'OPEN', 'PARKED', 'INTENTIONAL', 'IRRELEVANT']), where: text }, findingRules],
   launch: [{ task, round, role: present(agent) }, { event: present(matching(REF, 'event')), owner: yesNo, note: text }, launchRules],
@@ -266,16 +275,34 @@ function checkSeal(rows, f) {
   if (!prev || prev.sources !== f.sources || prev.verdict !== f.verdict) throw refuse(`findings sealed: ${f.task} round ${f.round} already has audit rows`);
 }
 
-// Input-only: a hand-written row with a far-future read time still reads back.
-function normalizeInput(kind, fields) {
+const toolRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+
+// The lesson file a note names must be there: a `kaizen:` one under lessons/ of the Kaizen root, a `project:` one by its
+// absolute path or inside the item folder.
+function checkLessonFile(itemDir, note) {
+  const [, form, name] = /^(kaizen|project):([\s\S]*)$/.exec(note) ?? [];
+  if (!form) return;
+  const base = path.resolve(form === 'kaizen' ? path.join(process.env.KAIZEN_ROOT || toolRoot, 'lessons') : itemDir);
+  const file = path.resolve(base, name);
+  const to = path.relative(base, file);
+  const inside = !to.startsWith('..') && !path.isAbsolute(to);
+  let found = false;
+  try { found = (inside || (form === 'project' && path.isAbsolute(name))) && fs.statSync(file).isFile(); } catch { /* not there */ }
+  if (!found) throw refuse(`no lesson file for note ${note}: name a file under ${form === 'kaizen' ? 'lessons/ of KAIZEN_ROOT' : 'the item folder, or by its absolute path'}`);
+}
+
+// Input-only rules: a hand-written row with a far-future read time still reads back, and so does a lesson row whose file
+// has moved since it was written.
+function normalizeInput(itemDir, kind, fields) {
   const norm = normalize(kind, fields);
+  if (kind === 'lesson') checkLessonFile(itemDir, norm.note);
   if (kind === 'quota' && norm.read_at !== 'unknown' && Date.parse(norm.read_at) > Date.now() + CLOCK_SKEW_MS) throw refuse('bad time: read_at is in the future');
   return norm;
 }
 
 export function record(itemDir, kind, fields) {
   if (!Object.hasOwn(SCHEMA, kind)) throw refuse(`unknown kind: ${kind}`);
-  const norm = normalizeInput(kind, fields);
+  const norm = normalizeInput(itemDir, kind, fields);
   if (kind === 'codex') {
     let log;
     try { log = fs.readFileSync(norm.log, 'utf8'); } catch { throw refuse(`codex log unreadable: ${norm.log}`); }
@@ -306,7 +333,7 @@ export function recordMany(itemDir, kind, build, { by } = {}) {
   if (!Object.hasOwn(SCHEMA, kind)) throw refuse(`unknown kind: ${kind}`);
   return locked(itemDir, () => {
     const time = new Date().toISOString();
-    const rows = build(readStrict(itemDir)).map((f) => ({ kind, time, ...normalizeInput(kind, f), ...(by && { by }) }));
+    const rows = build(readStrict(itemDir)).map((f) => ({ kind, time, ...normalizeInput(itemDir, kind, f), ...(by && { by }) }));
     if (rows.length) appendRows(itemDir, rows);
     return rows;
   });

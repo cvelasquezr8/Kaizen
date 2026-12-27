@@ -2037,11 +2037,14 @@ const auditEntry = (id = 'T1', auditor = 'validator') => ledgerRow('audit', id, 
 const codexEntry = (id = 'T1') => ledgerRow('codex', id, { round: 1, log: 'x.log', tokens: 1 });
 
 // An item of the session (its ledger holds the session row) with both audit reports of T1 and T2, so only the metrics
-// rule can refuse.
-function metricsWorld(t, { rows = [mrow('T1', 'done')], ledger = [], name = ALPHA } = {}) {
+// rule can refuse. Each task of the rows already has its lesson, dated long before any start, so that a case shows only the
+// rows it leaves out; lessons: false leaves them out too.
+function metricsWorld(t, { rows = [mrow('T1', 'done')], ledger = [], name = ALPHA, lessons = true } = {}) {
   const w = closeWorld(t);
   const dir = w.item(name, { rows, sessions: ['sess-1'] });
-  if (ledger.length) fs.appendFileSync(ledgerFile(dir), ledger.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  const ids = lessons ? [...new Set(rows.map((r) => /^\| (T\d+|GRD-PUSH) /.exec(r)?.[1]).filter(Boolean))] : [];
+  const seeded = [...ids.map((id) => at('2000-01-01T00:00:00.000Z', ledgerRow('lesson', id, { note: 'none' }))), ...ledger];
+  if (seeded.length) fs.appendFileSync(ledgerFile(dir), seeded.map((r) => JSON.stringify(r)).join('\n') + '\n');
   fs.mkdirSync(path.join(dir, 'audits'));
   for (const f of ['T1-validator.md', 'T1-codex.md', 'T2-validator.md', 'T2-codex.md']) fs.writeFileSync(path.join(dir, 'audits', f), 'ok');
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-metrics-home-'));
@@ -2828,7 +2831,7 @@ test('gate baseline: a damaged baseline row is printed and logged, and the item 
   const w = metricsWorld(t);
   refusedWith(stopAt(w), bothGaps(w));
   fs.appendFileSync(ledgerFile(w.dir), `${JSON.stringify({ kind: 'baseline', time: AFTER, since: START, done: { T1: 1.5 }, open: {}, reopened: {} })}\n`);
-  const line = `task-close-check: metrics of ${ALPHA}: baseline row damaged at ledger line 3`;
+  const line = `task-close-check: metrics of ${ALPHA}: baseline row damaged at ledger line 4`;
   refusedWith(stopAt(w), [line, ...bothGaps(w)]);
   refusedWith(stopAt(w), [line, ...bothGaps(w)]);
   assert.deepEqual(metricsLog(w).filter((x) => x.task === '-'), [logRow(line)]);
@@ -2945,4 +2948,24 @@ test('gate baseline: with no baseline row, a file that cannot be read does not s
     assert.equal(r.status, 0, r.stderr);
     assert.deepEqual(rawLines(r), [line], why);
   }
+});
+
+const noLesson = (w, id = 'T1') => gapOf(w, id, 'no lesson row', `lesson task='${id}' note=<none, kaizen:FILE, project:FILE or dropped:REASON>`);
+
+test('lesson gate: a task with everything but the lesson is refused with that one gap, and the printed command clears it', (t) => {
+  const w = metricsWorld(t, { lessons: false, ledger: [taskEntry(), auditEntry('T1', 'codex'), codexEntry(), ledgerRow('close', 'T1')] });
+  refusedWith(runMetrics(w), [noLesson(w), METRICS_LAST]);
+  assert.deepEqual(metricsLog(w), [metricsRow('enforce', noLesson(w))]);
+  const command = noLesson(w).split(': run ')[1].replace(/<none[^>]*>/, 'none');
+  const ran = runShell(command, emptyDir(t));
+  assert.equal(ran.status, 0, ran.stderr);
+  silent(runMetrics(w));
+});
+
+test('lesson gate: none passes on a task with no signal', async (t) => {
+  const w = metricsWorld(t, { lessons: false, ledger: [taskEntry(), auditEntry()] });
+  const { record } = await import('../../tools/metrics/ledger.mjs');
+  record(w.dir, 'lesson', { task: 'T1', note: 'none' });
+  silent(runMetrics(w, [editOf(w, mrow('T1', 'pending'), mrow('T1', 'done')), saved, named('T1')]));
+  assert.deepEqual(metricsLog(w), []);
 });

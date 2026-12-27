@@ -1131,3 +1131,82 @@ test('a ledger line that is not JSON still says its kind when the line names one
   fs.appendFileSync(ledgerFile(item), '{"kind":"baseline","time":"2026-12-20T12:00:00Z","since":\n{"time":"x", "kind" : "baseline"\n{"kind":"audit","task":\nnot json at all\n{"note":"\\"kind\\":\\"baseline\\""\n');
   assert.deepEqual(readLedger(item).errors.map(({ line, kind }) => [line, kind]), [[2, 'baseline'], [3, 'baseline'], [4, 'audit'], [5, undefined], [6, undefined]]);
 });
+
+const NOTE_FORMS = 'bad note: note must be none, kaizen:<file>, project:<file> or dropped:<reason>';
+// An item folder and a Kaizen root that holds one lesson; the record check finds lessons under that root.
+function lessonScratch(t) {
+  const item = scratch(t);
+  const root = scratch(t);
+  fs.mkdirSync(path.join(root, 'lessons'));
+  fs.writeFileSync(path.join(root, 'lessons', 'quoting.md'), 'x');
+  fs.writeFileSync(path.join(root, 'outside.md'), 'x');
+  fs.writeFileSync(path.join(item, 'notes.md'), 'x');
+  const before = process.env.KAIZEN_ROOT;
+  process.env.KAIZEN_ROOT = root;
+  t.after(() => { if (before === undefined) delete process.env.KAIZEN_ROOT; else process.env.KAIZEN_ROOT = before; });
+  return { item, root };
+}
+const lessonRefused = (item, note, message) => assert.throws(() => record(item, 'lesson', { task: 'T1', note }), (e) => e.code === 'REFUSED' && !/\n/.test(e.message) && e.message === message, JSON.stringify(note));
+
+test('lesson row: each of the four forms is stored', (t) => {
+  const { item, root } = lessonScratch(t);
+  const elsewhere = path.join(scratch(t), 'elsewhere.md');
+  fs.writeFileSync(elsewhere, 'x');
+  const notes = ['none', 'kaizen:quoting.md', 'project:notes.md', `project:${elsewhere}`, 'dropped:the fix was a typo'];
+  for (const note of notes) record(item, 'lesson', { task: 'T1', note });
+  assert.equal(main([item, 'lesson', 'task=T2', 'note=none', 'backfilled=yes']), 0);
+  const written = [...notes.map((note) => ({ kind: 'lesson', task: 'T1', note })), { kind: 'lesson', task: 'T2', note: 'none', backfilled: 'yes' }];
+  const read = () => readLedger(item).rows.map(({ time, ...row }) => row);
+  assert.deepEqual(read(), written);
+  // The file is checked when the row is written, not when it is read: a lesson moved later leaves its row standing.
+  fs.rmSync(path.join(root, 'lessons'), { recursive: true });
+  fs.rmSync(path.join(item, 'notes.md'));
+  assert.deepEqual(read(), written);
+  assert.deepEqual(readLedger(item).errors, []);
+});
+
+test('lesson row: free text is refused', (t) => {
+  const { item } = lessonScratch(t);
+  for (const note of ['learned to quote paths', 'None', 'none ', 'none: nothing new', 'kaizen quoting.md', 'lesson:quoting.md']) lessonRefused(item, note, NOTE_FORMS);
+  assert.equal(fs.existsSync(path.join(item, 'metrics')), false);
+});
+
+test('lesson row: an empty reason is refused', (t) => {
+  const { item } = lessonScratch(t);
+  for (const note of ['dropped:', 'dropped:   ', 'kaizen:', 'project: ']) lessonRefused(item, note, NOTE_FORMS);
+  for (const note of ['', undefined]) lessonRefused(item, note, 'missing field: note');
+  assert.equal(fs.existsSync(path.join(item, 'metrics')), false);
+});
+
+test('lesson row: a missing file is refused', (t) => {
+  const { item, root } = lessonScratch(t);
+  fs.writeFileSync(path.join(path.dirname(item), `${path.basename(item)}.md`), 'x');
+  t.after(() => fs.rmSync(`${item}.md`, { force: true }));
+  const cases = [
+    'kaizen:absent.md',
+    // A folder is not a lesson file.
+    'kaizen:.',
+    // There, but not under lessons/.
+    'kaizen:../outside.md',
+    `kaizen:${path.join(root, 'outside.md')}`,
+    'project:absent.md',
+    `project:${path.join(item, 'absent.md')}`,
+    // There, but a relative path may not leave the item folder.
+    `project:../${path.basename(item)}.md`,
+  ];
+  for (const note of cases) lessonRefused(item, note, `no lesson file for note ${note}: name a file under ${note.startsWith('kaizen:') ? 'lessons/ of KAIZEN_ROOT' : 'the item folder, or by its absolute path'}`);
+  assert.equal(fs.existsSync(path.join(item, 'metrics')), false);
+});
+
+test('lesson row: a refused row leaves the ledger unchanged', (t) => {
+  const { item } = lessonScratch(t);
+  record(item, 'lesson', { task: 'T1', note: 'none' });
+  unchanged(item, () => {
+    for (const pairs of [['note=free text'], ['note=dropped:'], ['note=kaizen:absent.md'], ['note=project:absent.md'], [], ['note=none', 'extra=1']]) {
+      const r = run(item, 'lesson', 'task=T1', ...pairs);
+      assert.equal(r.status, 2, pairs.join(' '));
+      assert.match(r.stderr, /^ledger: [^\n]+\n$/, pairs.join(' '));
+    }
+    assert.throws(() => recordMany(item, 'lesson', () => [{ task: 'T1', note: 'none' }, { task: 'T2', note: 'kaizen:absent.md' }]), (e) => e.code === 'REFUSED');
+  });
+});
