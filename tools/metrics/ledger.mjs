@@ -387,10 +387,10 @@ export function recordMany(itemDir, kind, build, { by } = {}) {
 // The one writer of a measure row, for the measure command: its numbers are measured, so none is taken from input. A task
 // can have several, and readers take the latest. counted: the ledger rows the numbers were computed from. When the task has
 // got another row since, nothing is written: the measure row would look newer than a row it did not count. The same for
-// a tag row of any task, which can move one of its agents away.
+// a tag row of any task, which can move one of its agents away, and for a session row, which can hold more of its work.
 export function recordMeasure(itemDir, fields, counted) {
   const norm = validate(fields, SCHEMA.measure, DERIVED.measure);
-  const ofTask = (rows) => JSON.stringify(rows.filter((r) => r.task === norm.task || r.kind === 'tag'));
+  const ofTask = (rows) => JSON.stringify(rows.filter((r) => r.task === norm.task || r.kind === 'tag' || r.kind === 'session'));
   return locked(itemDir, () => {
     if (ofTask(readLedger(itemDir, { strict: true }).rows) !== ofTask(counted)) throw refuse(`the ledger changed while measuring ${norm.task}: run the command again`);
     const row = { kind: 'measure', time: new Date().toISOString(), ...norm };

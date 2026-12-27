@@ -591,3 +591,68 @@ test('a tag keyed main does not count', (t) => {
   });
   refused(fix.item, () => cli(fix.item, fix.home), 2, /^measure: no tagged agent or session for T1$/m);
 });
+
+test('a token count that is not a whole number of 0 or more exits 1 and names the session and the agent', (t) => {
+  for (const usage of [{ input: '10' }, { output: -5 }, { input: 1.5 }]) {
+    const fix = plain(t, { agents: {
+      w1: agent('worker', '[T1] build', reply('10:00', usage)),
+      v1: agent('validator', '[T1] audit', reply('10:10', { model: OPUS, input: 50 })),
+    } });
+    refused(fix.item, () => cli(fix.item, fix.home), 1, /^measure: session S1, agent w1: a token count is not a whole number of 0 or more$/m);
+  }
+});
+
+test('a session row written while measuring refuses the measure', async (t) => {
+  const fix = plain(t);
+  let after;
+  const { status, printed } = await measureWhile(t, fix, () => {
+    record(fix.item, 'session', { id: 'S2' });
+    after = ledgerText(fix.item);
+  });
+  assert.equal(status, 2);
+  assert.deepEqual(printed, ['measure: the ledger changed while measuring T1: run the command again']);
+  assert.equal(ledgerText(fix.item), after);
+});
+
+test('the no-price reason names only what the responses of the task lack', async (t) => {
+  const fast = JSON.stringify({ type: 'assistant', timestamp: at('10:20'), message: { id: 'fast', model: SONNET, usage: { input_tokens: 1, speed: 'fast' } } });
+  const fix = plain(t, { agents: {
+    w1: agent('worker', '[T1] build', reply('10:00', { input: 100 }), reply('10:01', { model: 'claude-mystery-9', input: 1 })),
+    v1: agent('validator', '[T1] audit', reply('10:10', { model: OPUS, input: 50 })),
+    o1: agent('worker', '[T9] other', fast),
+  } });
+  await measure(fix.item, 'T1', { homes: [fix.home] });
+  assert.deepEqual(measured(fix.item).reasons, { costUsd: 'no price for claude-mystery-9' });
+});
+
+test('main thread time of no task is not counted for a task named orchestration', async (t) => {
+  const dir = scratch(t);
+  const home = path.join(dir, 'home');
+  session(home, 'S1', {
+    main: [reply('12:00', { input: 1 }), reply('12:01', { input: 1 })],
+    agents: { v1: agent('validator', '[orchestration] audit', reply('10:00', { input: 1 }), reply('10:02', { input: 1 })) },
+  });
+  const made = item(dir, [sessionRow('S1')], [['orchestration', 'done']]);
+  await measure(made, 'orchestration', { homes: [home], reasons: { reported: 'no audit', confirmed: 'no audit' } });
+  assert.equal(measured(made).activeMs, 2 * MIN);
+});
+
+test('a BOM counts as one on the first line only, for the start as for the totals', async (t) => {
+  const fix = plain(t, { agents: {
+    w1: agent('worker', '[T1] build', '\uFEFF' + reply('10:00', { input: 100 }), '\uFEFF' + reply('09:30', { input: 7 })),
+    v1: agent('validator', '[T1] audit', reply('10:10', { model: OPUS, input: 50 })),
+  } });
+  const made = item(path.join(fix.dir, 'late'), [sessionRow('S1'), audit('10:30', 'validator'), closeRow('11:00')]);
+  t.mock.method(console, 'error', () => {});
+  await measure(made, 'T1', { homes: [fix.home] });
+  assert.deepEqual([measured(made).wallMs, measured(made).tokens], [60 * MIN, 150]);
+});
+
+test('a transcript that cannot be read is named', (t) => {
+  const fix = plain(t);
+  // A folder in the place of a transcript opens, and fails only when it is read.
+  const broken = path.join(path.dirname(fix.agentFile('w1')), 'agent-x.jsonl');
+  fs.mkdirSync(broken);
+  const err = refused(fix.item, () => cli(fix.item, fix.home), 1, /^measure: EISDIR/);
+  assert.ok(err.includes(broken), err);
+});

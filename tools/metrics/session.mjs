@@ -171,7 +171,8 @@ export async function readSession(target, { claudeHome = path.join(os.homedir(),
   // Only a tag keyed by the session id tags the main thread; one keyed `main` stays ignored.
   const mainTag = Object.hasOwn(overrides, session) && overrides[session] ? { task: overrides[session].task, round: overrides[session].round ?? 1 } : null;
   for (const t of transcripts) {
-    const r = await readTranscript(t.file, prices);
+    // An error after the file was opened names no file.
+    const r = await readTranscript(t.file, prices).catch((e) => { if (!e.path) e.message = `${e.message}: ${t.file}`; throw e; });
     skipped_lines += r.skipped;
     if (t.id === 'main') { costState = r.costState; cutoff = r.cutoff; mainTs = r.responses.map((x) => x.ts).filter(Number.isFinite); }
     agentEvents.push(r.events);
@@ -179,7 +180,7 @@ export async function readSession(target, { claudeHome = path.join(os.homedir(),
     const ov = Object.hasOwn(overrides, t.id) ? overrides[t.id] : undefined;
     const tag = t.id === 'main' ? mainTag ?? { task: 'untagged', round: null } : ov ? { task: ov.task, round: ov.round ?? 1 } : parseTag(t.description);
     const parts = [...r.perModel.values()];
-    const a = { id: t.id, role: t.role, ...tag, description: t.description, models: [...r.perModel.keys()], ...rollup(parts), ...spans(r.events, cutoffMs) };
+    const a = { id: t.id, role: t.role, ...tag, description: t.description, models: [...r.perModel.keys()], unpriced: [...r.perModel].filter(([, p]) => p.unpriced).map(([m]) => m), ...rollup(parts), ...spans(r.events, cutoffMs) };
     delete a.agents;
     a.cost = parts.some((p) => p.unpriced) ? null : a.cost_priced;
     agents.push(a);

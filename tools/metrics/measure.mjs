@@ -67,9 +67,11 @@ function lastWritten(file) {
 // The earliest user or assistant line of a transcript, the lines session.mjs counts as activity; Infinity without one.
 async function firstEvent(file) {
   let first = Infinity;
-  for await (const line of readline.createInterface({ input: fs.createReadStream(file, 'utf8'), crlfDelay: Infinity })) {
+  let top = true;
+  for await (let line of readline.createInterface({ input: fs.createReadStream(file, 'utf8'), crlfDelay: Infinity })) {
+    if (top) { line = line.replace(/^\uFEFF/, ''); top = false; }
     let o;
-    try { o = JSON.parse(line.replace(/^\uFEFF/, '')); } catch { continue; }
+    try { o = JSON.parse(line); } catch { continue; }
     const ms = o?.type === 'user' || o?.type === 'assistant' ? Date.parse(o.timestamp) : NaN;
     if (ms < first) first = ms;
   }
@@ -77,10 +79,10 @@ async function firstEvent(file) {
 }
 
 const bucket = () => ({ agents: 0, tokens: 0, cost: 0, unpriced: new Set() });
-function add(into, agent, unpriced) {
+function add(into, agent) {
   into.agents++;
   into.tokens += sumOf(Object.values(agent.tokens), (n) => n);
-  if (agent.cost === null) for (const m of agent.models.filter((x) => unpriced.has(x))) into.unpriced.add(m);
+  if (agent.cost === null) for (const m of agent.unpriced) into.unpriced.add(m);
   else into.cost += agent.cost;
 }
 
@@ -100,11 +102,12 @@ async function readSessions(ids, { task, homes, configPath, overrides, since, ro
     if (since !== null && lastWritten(file) < since) continue;
     const session = await readSession(file, { configPath, overrides, strictMeta: true });
     got.skipped += session.skipped_lines;
-    const unpriced = new Set(session.unpriced.map((u) => u.model));
     for (const agent of session.agents) {
       if (agent.task === task) {
-        add(got.all, agent, unpriced);
-        if (roles.has(agent.role)) add(got.validators, agent, unpriced);
+        // A text or a negative count in a transcript would join the sum as a wrong number.
+        if (!Object.values(agent.tokens).every((n) => Number.isSafeInteger(n) && n >= 0)) throw new Error(`session ${id}, agent ${agent.id}: a token count is not a whole number of 0 or more`);
+        add(got.all, agent);
+        if (roles.has(agent.role)) add(got.validators, agent);
         got.rounds.add(agent.round);
         // Without a task row the first tagged agent is where the task began.
         if (since === null) got.firstMs = Math.min(got.firstMs, await firstEvent(agentFile(file, agent.id)));
@@ -112,7 +115,8 @@ async function readSessions(ids, { task, homes, configPath, overrides, since, ro
         got.untagged.push({ id: agent.id, role: agent.role, description: agent.description, at: writtenAt(agentFile(file, agent.id)) });
       }
     }
-    for (const d of session.durations) if (d.task === task && d.activeMs !== null) got.activeMs = (got.activeMs ?? 0) + d.activeMs;
+    // Main-thread time of no task is filed with no round, under a word a task may have as its id.
+    for (const d of session.durations) if (d.task === task && d.round !== null && d.activeMs !== null) got.activeMs = (got.activeMs ?? 0) + d.activeMs;
   }
   return got;
 }
@@ -141,8 +145,8 @@ function tagFirst(what, { itemDir, task, untagged, start }) {
 }
 
 // Writes the measure row of a done task. Throws with code REFUSED, writing nothing, when the board has no done row for it,
-// no agent or validator is tagged, a value is null with no reason, or the task got a ledger row, or any agent a tag row,
-// while it was measured.
+// no agent or validator is tagged, a value is null with no reason, or the ledger got a row of the task, a tag row or a
+// session row while it was measured.
 // Returns the fields of reasons that were not needed.
 export async function measureTask(itemDir, task, { homes = defaultHomes(), configPath, now = new Date(), reasons = {} } = {}) {
   // session.mjs files every agent without a tag under this word: measured as a task, it would take them all.
