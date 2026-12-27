@@ -23,6 +23,7 @@ const USAGE = [
   '       node metrics.mjs runs <item-dir> [--task <id>] [--json]',
   '       node metrics.mjs board-check <item-dir>',
   '       node metrics.mjs baseline <items-root> --since <ISO time with offset>',
+  '       node metrics.mjs measure <item-dir> --task <id> [--claude-home <dir>]... [--reason <field>=<text>]...',
   `       ${WEEK_ARGS}`,
 ].join('\n');
 
@@ -184,6 +185,7 @@ export async function main(argv) {
     case 'week': return week(argv.slice(1));
     case 'board-check': return board(argv.slice(1));
     case 'baseline': return baseline(argv.slice(1));
+    case 'measure': return (await import('./measure.mjs')).main(argv.slice(1));
     default: console.error(USAGE); return 1;
   }
 }

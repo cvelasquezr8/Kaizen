@@ -139,6 +139,29 @@ const byId = (test, what) => (k, v) => {
 const counts = byId((n) => Number.isSafeInteger(n) && n >= 0, 'integers >= 0');
 const times = byId((t) => { try { return Boolean(isoTime('time', t)); } catch { return false; } }, 'ISO times');
 
+// The numbers of a measured task. One that could not be measured is null and carries the reason why.
+const orNull = (fn) => (k, v) => (v === null ? null : fn(k, v));
+const amount = (k, v) => {
+  if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) throw refuse(`bad number: ${k} must be a finite number >= 0`);
+  return v;
+};
+const whole = orNull(count);
+const cost = orNull(amount);
+const MEASURED = {
+  wallMs: whole, activeMs: whole, tokens: whole, costUsd: cost, validatorTokens: whole, validatorCostUsd: cost,
+  codexTokens: whole, rounds: whole, reported: whole, confirmed: whole, sessions: whole, missingSessions: whole, doneRows: whole,
+};
+export const MEASURE_FIELDS = Object.keys(MEASURED);
+const reasonTexts = (k, v) => {
+  if (!v || typeof v !== 'object' || Array.isArray(v) || !Object.values(v).every((t) => typeof t === 'string' && t.trim())) throw refuse(`bad value: ${k} must map fields to texts`);
+  return v;
+};
+// Cross-field rule, checked on write and on read: a null says why, field by field.
+const measureRules = (o) => {
+  const bare = MEASURE_FIELDS.find((f) => o[f] === null && !Object.hasOwn(o.reasons, f));
+  if (bare) throw refuse(`bad value: null ${bare} needs a reason`);
+};
+
 // kind -> [required fields, optional fields], each field -> normalizer
 const SCHEMA = {
   session: [{ id: text }, { note: text, backfilled }],
@@ -160,6 +183,8 @@ const SCHEMA = {
   escalation: [{ task, event: present(matching(REF, 'event')), to: oneOf(['hub', 'owner']) }, { note: text }],
   // One row per write of an item's metrics baseline, holding all of it: the last one is what the baseline file must hold.
   baseline: [{ since: isoTime, done: counts, open: counts, reopened: times }, {}],
+  // Everything but the task is measured: see DERIVED and recordMeasure.
+  measure: [{ task }, {}, measureRules],
 };
 // Fields the code derives and stores; accepted on read, refused on input.
 const instructionsHash = matching(/^[0-9a-f]{64}$/, 'instructions');
@@ -168,6 +193,7 @@ const writer = oneOf(['close']);
 const DERIVED = {
   codex: [{ tokens: count }, { model: nullableText, account: nullableText }], task: [{}, { instructions: instructionsHash }], close: [{}, { instructions: instructionsHash }],
   finding: [{}, { by: writer }], audit: [{}, { by: writer }],
+  measure: [{ ...MEASURED, reasons: reasonTexts }, {}],
 };
 
 // One row per key for these kinds; the key is the field that names the row.
@@ -306,6 +332,7 @@ function checkLessonFile(itemDir, note) {
 // Input-only rules: a hand-written row with a far-future read time still reads back, and so does a lesson row whose file
 // has moved since it was written.
 function normalizeInput(itemDir, kind, fields) {
+  if (kind === 'measure') throw refuse('measure rows are written by the measure command only: node metrics.mjs measure <item-dir> --task <id>');
   const norm = normalize(kind, kind === 'task' && fields?.minutes !== undefined ? fromMinutes(fields) : fields);
   if (kind === 'lesson') checkLessonFile(itemDir, norm.note);
   if (kind === 'quota' && norm.read_at !== 'unknown' && Date.parse(norm.read_at) > Date.now() + CLOCK_SKEW_MS) throw refuse('bad time: read_at is in the future');
@@ -354,6 +381,20 @@ export function recordMany(itemDir, kind, build, { by } = {}) {
     const rows = build(readStrict(itemDir)).map((f) => ({ kind, time, ...normalizeInput(itemDir, kind, f), ...(by && { by }) }));
     if (rows.length) appendRows(itemDir, rows);
     return rows;
+  });
+}
+
+// The one writer of a measure row, for the measure command: its numbers are measured, so none is taken from input. A task
+// can have several, and readers take the latest. counted: the ledger rows the numbers were computed from. When the task has
+// got another row since, nothing is written: the measure row would look newer than a row it did not count.
+export function recordMeasure(itemDir, fields, counted) {
+  const norm = validate(fields, SCHEMA.measure, DERIVED.measure);
+  const ofTask = (rows) => JSON.stringify(rows.filter((r) => r.task === norm.task));
+  return locked(itemDir, () => {
+    if (ofTask(readLedger(itemDir, { strict: true }).rows) !== ofTask(counted)) throw refuse(`the ledger changed while measuring ${norm.task}: run the command again`);
+    const row = { kind: 'measure', time: new Date().toISOString(), ...norm };
+    appendRows(itemDir, [row]);
+    return row;
   });
 }
 

@@ -1365,3 +1365,47 @@ test('task minutes: a negative or non-number value and both forms together are r
     assert.equal(run(item, 'close', 'task=T1', 'minutes=25').stderr, 'ledger: unknown field: minutes\n');
   });
 });
+
+const MEASURE = { task: 'T1', wallMs: 1, activeMs: 2, tokens: 3, costUsd: 0.5, validatorTokens: 4, validatorCostUsd: 0.25, codexTokens: null, rounds: 1, reported: 0, confirmed: 0, sessions: 1, missingSessions: 0, doneRows: 1, reasons: { codexTokens: 'Codex did not audit' } };
+
+test('a measure row is appended whole, and more than one per task is kept', async (t) => {
+  const { recordMeasure } = await import('./ledger.mjs');
+  const item = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-measure-row-')), 'item');
+  t.after(() => fs.rmSync(path.dirname(item), { recursive: true, force: true }));
+  recordMeasure(item, MEASURE, []);
+  recordMeasure(item, { ...MEASURE, doneRows: 2 }, readLedger(item).rows);
+  const { rows, errors } = readLedger(item);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(rows.map(({ kind, time, ...r }) => r), [MEASURE, { ...MEASURE, doneRows: 2 }]);
+});
+
+test('a measure row with a null and no reason is refused on write and on read', async (t) => {
+  const { recordMeasure } = await import('./ledger.mjs');
+  const item = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-measure-row-')), 'item');
+  t.after(() => fs.rmSync(path.dirname(item), { recursive: true, force: true }));
+  const bad = [{ reasons: {} }, { reasons: { codexTokens: '' } }, { tokens: -1 }, { tokens: 1.5 }, { costUsd: -0.5 }, { wallMs: undefined }, { reasons: undefined }, { extra: 1 }];
+  for (const change of bad) assert.throws(() => recordMeasure(item, { ...MEASURE, ...change }), (e) => e.code === 'REFUSED', JSON.stringify(change));
+  assert.equal(fs.existsSync(path.join(item, 'metrics', 'ledger.jsonl')), false);
+  assert.throws(() => recordMany(item, 'measure', () => [{ task: 'T1' }]), /written by the measure command only/);
+  fs.mkdirSync(path.join(item, 'metrics'), { recursive: true });
+  fs.writeFileSync(path.join(item, 'metrics', 'ledger.jsonl'), `${JSON.stringify({ kind: 'measure', time: '2026-01-05T10:00:00Z', ...MEASURE, reasons: {} })}\n`);
+  const { rows, errors } = readLedger(item);
+  assert.deepEqual(rows, []);
+  assert.deepEqual(errors, [{ line: 1, message: 'bad value: null codexTokens needs a reason', kind: 'measure' }]);
+});
+
+test('a measure row is refused when its task has a row it did not count', async (t) => {
+  const { recordMeasure } = await import('./ledger.mjs');
+  const item = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-measure-row-')), 'item');
+  t.after(() => fs.rmSync(path.dirname(item), { recursive: true, force: true }));
+  record(item, 'correction', { task: 'T1', round: 2 });
+  const counted = readLedger(item).rows;
+  record(item, 'correction', { task: 'T2', round: 2 });
+  recordMeasure(item, MEASURE, counted);
+
+  const seen = readLedger(item).rows;
+  record(item, 'correction', { task: 'T1', round: 3 });
+  const before = fs.readFileSync(path.join(item, 'metrics', 'ledger.jsonl'), 'utf8');
+  assert.throws(() => recordMeasure(item, MEASURE, seen), (e) => e.code === 'REFUSED' && e.message === 'the ledger changed while measuring T1: run the command again');
+  assert.equal(fs.readFileSync(path.join(item, 'metrics', 'ledger.jsonl'), 'utf8'), before);
+});

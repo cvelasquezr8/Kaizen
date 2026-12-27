@@ -1,0 +1,450 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { readLedger, record } from './ledger.mjs';
+
+const metrics = fileURLToPath(new URL('./metrics.mjs', import.meta.url));
+// Imported inside each test, so that a missing module fails every test on its own.
+const measure = async (...args) => (await import('./measure.mjs')).measureTask(...args);
+
+const OPUS = 'claude-opus-5-5';
+const SONNET = 'claude-sonnet-5-5';
+const MIN = 60000;
+
+function scratch(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-measure-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+// A time of the fixture day, long past, so that a transcript written by the test is always newer than every row.
+const at = (clock) => `2026-01-05T${clock}:00.000Z`;
+let messages = 0;
+const reply = (clock, { model = SONNET, input = 0, output = 0, read = 0, write = 0 } = {}) => JSON.stringify({
+  type: 'assistant', timestamp: at(clock),
+  message: { id: `m${++messages}`, model, usage: { input_tokens: input, output_tokens: output, cache_read_input_tokens: read, cache_creation_input_tokens: write } },
+});
+const said = (clock) => JSON.stringify({ type: 'user', timestamp: at(clock), message: { content: 'go' } });
+const agent = (type, description, ...lines) => ({ type, description, lines });
+
+// <home>/projects/proj/<id>.jsonl and its subagent files.
+function session(home, id, { main = [said('09:00')], agents = {} } = {}) {
+  const proj = path.join(home, 'projects', 'proj');
+  const sub = path.join(proj, id, 'subagents');
+  fs.mkdirSync(sub, { recursive: true });
+  const file = path.join(proj, `${id}.jsonl`);
+  fs.writeFileSync(file, main.join('\n') + '\n');
+  for (const [name, a] of Object.entries(agents)) {
+    fs.writeFileSync(path.join(sub, `agent-${name}.jsonl`), a.lines.join('\n') + '\n');
+    fs.writeFileSync(path.join(sub, `agent-${name}.meta.json`), JSON.stringify({ agentType: a.type, description: a.description }));
+  }
+  return { file, agentFile: (name) => path.join(sub, `agent-${name}.jsonl`) };
+}
+const written = (file, clock) => fs.utimesSync(file, new Date(at(clock)), new Date(at(clock)));
+
+const row = (kind, clock, fields) => ({ kind, time: at(clock), ...fields });
+const taskRow = (clock, extra = {}) => row('task', clock, { task: 'T1', type: 'tool', ...extra });
+const sessionRow = (id) => row('session', '08:00', { id });
+const audit = (clock, auditor, { round = 1, reported = 0, confirmed = 0 } = {}) => row('audit', clock, { task: 'T1', round, auditor, reported, unique: reported, confirmed, refuted: 0, unproven: 0 });
+const codex = (clock, tokens) => row('codex', clock, { task: 'T1', round: 1, log: 'codex.log', tokens });
+const closeRow = (clock, extra = {}) => row('close', clock, { task: 'T1', ...extra });
+
+const board = (rows) => ['# Item', '', '| Task | State | Updated |', '| --- | --- | --- |', ...rows.map(([task, state]) => `| ${task} | ${state} | 2026-01-05 |`), ''].join('\r\n');
+function item(dir, rows, states = [['T1 Build', 'done']]) {
+  const made = path.join(dir, '000 - Fixture');
+  fs.mkdirSync(path.join(made, 'metrics'), { recursive: true });
+  fs.writeFileSync(path.join(made, 'STATUS.md'), board(states));
+  fs.writeFileSync(path.join(made, 'metrics', 'ledger.jsonl'), rows.map((r) => JSON.stringify(r) + '\n').join(''));
+  return made;
+}
+const ledgerText = (dir) => fs.readFileSync(path.join(dir, 'metrics', 'ledger.jsonl'), 'utf8');
+function measured(dir) {
+  const { rows, errors } = readLedger(dir);
+  assert.deepEqual(errors, []);
+  const found = rows.filter((r) => r.kind === 'measure');
+  assert.equal(found.length, 1);
+  const { kind, time, ...fields } = found[0];
+  return fields;
+}
+
+function cli(dir, home, ...args) {
+  const fake = path.join(path.dirname(home), 'no-user');
+  return spawnSync(process.execPath, [metrics, 'measure', dir, '--task', 'T1', ...(home ? ['--claude-home', home] : []), ...args], { encoding: 'utf8', env: { ...process.env, HOME: fake, USERPROFILE: fake } });
+}
+const reasonArgs = (fields, text = 'not measurable') => fields.flatMap((f) => ['--reason', `${f}=${text}`]);
+const near = (a, b) => assert.ok(Math.abs(a - b) < 1e-9, `${a} is not ${b}`);
+// A refusal writes nothing.
+function refused(dir, run, status, message) {
+  const before = ledgerText(dir);
+  const r = run();
+  assert.equal(r.status, status, r.stderr);
+  if (message) assert.match(r.stderr, message);
+  assert.equal(r.stdout, '');
+  assert.equal(ledgerText(dir), before);
+  return r.stderr;
+}
+
+// One worker and one validator, a task row, an audit row and a close: everything is measured but Codex.
+function plain(t, { rows = [], agents, states, main } = {}) {
+  const dir = scratch(t);
+  const home = path.join(dir, 'home');
+  const made = session(home, 'S1', {
+    main,
+    agents: agents ?? {
+      w1: agent('worker', '[T1] build', reply('10:00', { input: 100 }), reply('10:01', { output: 10 })),
+      v1: agent('validator', '[T1] audit', reply('10:10', { model: OPUS, input: 50 }), reply('10:12', { model: OPUS, output: 5 })),
+    },
+  });
+  const made2 = item(dir, [taskRow('09:50'), sessionRow('S1'), audit('10:30', 'validator', { reported: 2, confirmed: 1 }), codex('10:31', 40), closeRow('11:00'), ...rows], states);
+  return { dir, home, item: made2, ...made };
+}
+
+test('every value of a finished task, from a fixture', async (t) => {
+  const dir = scratch(t);
+  const home = path.join(dir, 'home');
+  session(home, 'S1', {
+    agents: {
+      a1: agent('worker', '[T1] build', reply('10:00', { input: 1000, output: 500 }), reply('10:01', { input: 100, read: 200 })),
+      a2: agent('validator', '[T1/r1] audit', reply('10:10', { model: OPUS, input: 100, output: 10 }), reply('10:12', { model: OPUS, input: 100 })),
+      a3: agent('worker', '[T1/r2] fix', reply('10:20', { input: 50, write: 10 }), reply('10:21', { output: 40 })),
+      a4: agent('worker', '[T9] other', reply('10:40', { input: 999999 })),
+    },
+  });
+  const made = item(dir, [
+    taskRow('09:50'), sessionRow('S1'),
+    audit('10:13', 'validator', { reported: 3, confirmed: 1 }), audit('10:14', 'verifier', { reported: 3, confirmed: 2 }),
+    row('correction', '10:19', { task: 'T1', round: 2 }), audit('10:25', 'recheck', { round: 3, reported: 1 }),
+    codex('10:30', 700), codex('10:31', 300), closeRow('11:00'),
+  ], [['T1 Build', 'done'], ['T1 again', 'Done'], ['T2 Next', 'pending']]);
+
+  const result = await measure(made, 'T1', { homes: [home] });
+  assert.deepEqual(result.ignored, []);
+  const { costUsd, validatorCostUsd, ...fields } = measured(made);
+  near(costUsd, 0.008745);
+  near(validatorCostUsd, 0.001);
+  assert.deepEqual(fields, {
+    task: 'T1', wallMs: 70 * MIN, activeMs: 4 * MIN, tokens: 2110, validatorTokens: 210, codexTokens: 1000,
+    rounds: 3, reported: 3, confirmed: 2, sessions: 1, missingSessions: 0, doneRows: 2, reasons: {},
+  });
+});
+
+test('a session found only in the second home is counted', async (t) => {
+  const fix = plain(t, { rows: [sessionRow('S2')] });
+  const second = path.join(fix.dir, 'second');
+  session(second, 'S2', { agents: { w2: agent('worker', '[T1] more', reply('10:40', { input: 1000 })) } });
+
+  const r = cli(fix.item, fix.home, '--claude-home', second);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout, 'recorded measure T1\n');
+  const got = measured(fix.item);
+  assert.deepEqual([got.tokens, got.sessions, got.missingSessions], [1165, 2, 0]);
+});
+
+test('the default homes are the user profile and the worker profile', (t) => {
+  const fix = plain(t);
+  const user = path.join(fix.dir, 'user');
+  fs.cpSync(fix.home, path.join(user, '.claude-worker'), { recursive: true });
+  fs.mkdirSync(path.join(user, '.claude', 'projects'), { recursive: true });
+
+  const r = spawnSync(process.execPath, [metrics, 'measure', fix.item, '--task', 'T1'], { encoding: 'utf8', env: { ...process.env, HOME: user, USERPROFILE: user } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(measured(fix.item).tokens, 165);
+});
+
+test('a main thread is tagged by its session id', async (t) => {
+  const fix = plain(t, {
+    main: [said('10:40'), reply('10:41', { input: 5000 })],
+    rows: [row('tag', '10:45', { agent: 'S1', task: 'T1', round: 2 })],
+  });
+  await measure(fix.item, 'T1', { homes: [fix.home] });
+  const got = measured(fix.item);
+  assert.deepEqual([got.tokens, got.validatorTokens, got.rounds], [5165, 55, 2]);
+});
+
+test('no tag exits 2, lists the untagged agents with the command and writes nothing', (t) => {
+  const fix = plain(t, {
+    agents: {
+      old: agent('worker', 'before the task', reply('09:00', { input: 1 })),
+      u1: agent('worker', 'first run', reply('10:00', { input: 1 })),
+      u2: agent('validator', 'second run', reply('10:10', { input: 1 })),
+      o1: agent('worker', '[T9] other task', reply('10:20', { input: 1 })),
+    },
+  });
+  written(fix.agentFile('old'), '09:00');
+  written(fix.agentFile('u1'), '10:00');
+  written(fix.agentFile('u2'), '10:10');
+
+  const err = refused(fix.item, () => cli(fix.item, fix.home, ...reasonArgs(['tokens', 'costUsd', 'validatorTokens', 'validatorCostUsd'])), 2, /^measure: no tagged agent or session for T1$/m);
+  const command = (id) => `node '${metrics.split(path.sep).join('/')}' record '${fix.item.split(path.sep).join('/')}' tag agent='${id}' task='T1' 'round=<n>'`;
+  assert.ok(err.indexOf(command('u2')) > 0 && err.indexOf(command('u2')) < err.indexOf(command('u1')), err);
+  assert.ok(!err.includes("agent='old'") && !err.includes("agent='o1'"), err);
+});
+
+test('no tagged validator exits 2 the same way', (t) => {
+  const fix = plain(t, {
+    agents: {
+      w1: agent('worker', '[T1] build', reply('10:00', { input: 100 })),
+      u1: agent('validator', 'audit of the build', reply('10:10', { input: 1 })),
+    },
+  });
+  const err = refused(fix.item, () => cli(fix.item, fix.home), 2, /^measure: no tagged validator for T1$/m);
+  assert.match(err, /tag agent='u1' task='T1' 'round=<n>'/);
+  assert.match(err, /--reason validatorTokens=<text> and --reason validatorCostUsd=<text>/);
+  // One of the two reasons leaves the other value unexplained.
+  refused(fix.item, () => cli(fix.item, fix.home, ...reasonArgs(['validatorTokens'])), 2, /no tagged validator/);
+});
+
+test('the untagged list shows the 20 latest, newest first, and counts the rest', (t) => {
+  const agents = Object.fromEntries(Array.from({ length: 23 }, (_, i) => [`u${i}`, agent('worker', `run (${i})`, reply('10:00', { input: 1 }))]));
+  const fix = plain(t, { agents });
+  for (let i = 0; i < 23; i++) written(fix.agentFile(`u${i}`), `10:${String(i).padStart(2, '0')}`);
+
+  const err = refused(fix.item, () => cli(fix.item, fix.home), 2, /^and 3 more$/m);
+  const listed = [...err.matchAll(/tag agent='(u\d+)'/g)].map((m) => m[1]);
+  assert.deepEqual(listed, Array.from({ length: 20 }, (_, i) => `u${22 - i}`));
+  // A description with a character a shell reads is printed as quoted data.
+  assert.match(err, /^- 'run \\x2822\\x29' /m);
+});
+
+test('a given reason writes a value that cannot be read as null', async (t) => {
+  // The tag names an agent of a session that is gone, while another session is still there.
+  const fix = plain(t, {
+    agents: { o1: agent('worker', '[T9] other', reply('10:00', { input: 1 })) },
+    rows: [sessionRow('S-gone'), row('tag', '10:45', { agent: 'lost', task: 'T1', round: 1 })],
+  });
+  const r = cli(fix.item, fix.home, ...reasonArgs(['tokens', 'costUsd', 'activeMs', 'validatorTokens', 'validatorCostUsd'], 'the transcript was removed'));
+  assert.equal(r.status, 0, r.stderr);
+  const got = measured(fix.item);
+  assert.deepEqual([got.tokens, got.costUsd, got.activeMs, got.sessions, got.missingSessions], [null, null, null, 1, 1]);
+  assert.equal(got.reasons.tokens, 'the transcript was removed');
+  assert.deepEqual(Object.keys(got.reasons).sort(), ['activeMs', 'costUsd', 'tokens', 'validatorCostUsd', 'validatorTokens']);
+});
+
+test('a null with no reason writes nothing', (t) => {
+  const fix = plain(t, { rows: [] });
+  const made = item(path.join(fix.dir, 'no-audit'), [taskRow('09:50'), sessionRow('S1'), closeRow('11:00')]);
+  refused(made, () => cli(made, fix.home), 2, /^measure: no reason for null reported, confirmed: give --reason <field>=<text> for each$/m);
+  refused(made, () => cli(made, fix.home, ...reasonArgs(['reported'])), 2, /no reason for null confirmed:/);
+});
+
+test('transcripts that are all gone give the tool own reason', async (t) => {
+  const fix = plain(t, { rows: [sessionRow('S2')] });
+  fs.rmSync(path.join(fix.home, 'projects'), { recursive: true });
+  fs.mkdirSync(path.join(fix.home, 'projects'));
+
+  const r = cli(fix.item, fix.home, '--reason', 'tokens=typed by hand');
+  assert.equal(r.status, 0, r.stderr);
+  const got = measured(fix.item);
+  const gone = 'transcripts gone: 2 of 2';
+  assert.deepEqual(got.reasons, { activeMs: gone, tokens: gone, costUsd: gone, validatorTokens: gone, validatorCostUsd: gone });
+  assert.deepEqual([got.sessions, got.missingSessions, got.wallMs, got.codexTokens, got.confirmed, got.rounds], [0, 2, 70 * MIN, 40, 1, 1]);
+});
+
+test('when some sessions are gone the values cover the ones found', async (t) => {
+  const fix = plain(t, { rows: [sessionRow('S2')] });
+  await measure(fix.item, 'T1', { homes: [fix.home] });
+  const got = measured(fix.item);
+  assert.deepEqual([got.tokens, got.sessions, got.missingSessions, got.reasons], [165, 1, 1, {}]);
+});
+
+test('real time after a backfilled task row comes from the first agent', async (t) => {
+  const fix = plain(t);
+  const made = item(path.join(fix.dir, 'late'), [sessionRow('S1'), taskRow('10:50', { backfilled: 'yes' }), audit('10:55', 'validator'), codex('10:56', 1), closeRow('11:00')]);
+  await measure(made, 'T1', { homes: [fix.home] });
+  assert.equal(measured(made).wallMs, 60 * MIN);
+
+  // With no start at all the tool says so itself.
+  const none = item(path.join(fix.dir, 'none'), [audit('10:55', 'validator'), codex('10:56', 1), closeRow('11:00')]);
+  await measure(none, 'T1', { homes: [fix.home], reasons: Object.fromEntries(['activeMs', 'tokens', 'costUsd', 'validatorTokens', 'validatorCostUsd'].map((f) => [f, 'no session'])), now: new Date(at('12:00')) }).then(
+    () => assert.fail('a task with no tag is refused'),
+    (e) => assert.match(e.message, /no tagged agent or session/),
+  );
+  const tagged = item(path.join(fix.dir, 'tagged'), [row('tag', '10:00', { agent: 'lost', task: 'T1', round: 1 }), audit('10:55', 'validator'), codex('10:56', 1), closeRow('11:00')]);
+  await measure(tagged, 'T1', { homes: [fix.home], reasons: Object.fromEntries(['activeMs', 'tokens', 'costUsd', 'validatorTokens', 'validatorCostUsd'].map((f) => [f, 'no session'])) });
+  assert.deepEqual([measured(tagged).wallMs, measured(tagged).reasons.wallMs], [null, 'no start recorded']);
+});
+
+test('sessions last written before the task row are skipped', async (t) => {
+  const fix = plain(t, { rows: [sessionRow('OLD'), sessionRow('LIVE')] });
+  const old = session(fix.home, 'OLD', { main: [said('09:00')], agents: { o1: agent('worker', '[T1] earlier', reply('09:10', { input: 7000 })) } });
+  written(old.file, '09:30');
+  written(old.agentFile('o1'), '09:30');
+  // A main thread written long before is still read when one of its subagents was written after the task row.
+  const live = session(fix.home, 'LIVE', { agents: { l1: agent('worker', '[T1] later', reply('10:00', { input: 1000 })) } });
+  written(live.file, '09:30');
+
+  await measure(fix.item, 'T1', { homes: [fix.home] });
+  const got = measured(fix.item);
+  assert.deepEqual([got.tokens, got.sessions, got.missingSessions], [1165, 3, 0]);
+});
+
+test('an unpriced model gives a null cost with the model as reason', async (t) => {
+  const fix = plain(t, {
+    agents: {
+      w1: agent('worker', '[T1] build', reply('10:00', { model: 'claude-mystery-9', input: 100 })),
+      v1: agent('validator', '[T1] audit', reply('10:10', { model: OPUS, input: 50 })),
+    },
+  });
+  await measure(fix.item, 'T1', { homes: [fix.home] });
+  const got = measured(fix.item);
+  assert.equal(got.costUsd, null);
+  assert.deepEqual(got.reasons, { costUsd: 'no price for claude-mystery-9' });
+  near(got.validatorCostUsd, 0.0002);
+  assert.equal(got.tokens, 150);
+});
+
+test('Codex tokens are summed, and without rows Codex did not audit', async (t) => {
+  const fix = plain(t, { rows: [codex('10:32', 2)] });
+  await measure(fix.item, 'T1', { homes: [fix.home] });
+  assert.equal(measured(fix.item).codexTokens, 42);
+
+  const without = item(path.join(fix.dir, 'without'), [taskRow('09:50'), sessionRow('S1'), audit('10:30', 'validator'), closeRow('11:00')]);
+  await measure(without, 'T1', { homes: [fix.home] });
+  assert.deepEqual([measured(without).codexTokens, measured(without).reasons], [null, { codexTokens: 'Codex did not audit' }]);
+
+  // An audit row by Codex proves that it did audit: the missing count has no cause the tool knows.
+  const audited = item(path.join(fix.dir, 'audited'), [taskRow('09:50'), sessionRow('S1'), audit('10:30', 'codex'), closeRow('11:00')]);
+  refused(audited, () => cli(audited, fix.home), 2, /no reason for null codexTokens:/);
+});
+
+test('record measure is refused', (t) => {
+  const fix = plain(t);
+  const before = ledgerText(fix.item);
+  const r = spawnSync(process.execPath, [metrics, 'record', fix.item, 'measure', 'task=T1'], { encoding: 'utf8' });
+  assert.equal(r.status, 2);
+  assert.equal(r.stderr, 'ledger: measure rows are written by the measure command only: node metrics.mjs measure <item-dir> --task <id>\n');
+  assert.equal(ledgerText(fix.item), before);
+});
+
+test('a task with no done row exits 2', (t) => {
+  const fix = plain(t, { states: [['T1 Build', 'in progress'], ['T2 Next', 'done']] });
+  refused(fix.item, () => cli(fix.item, fix.home), 2, /^measure: no done row for T1 on the board$/m);
+});
+
+test('an unreadable board or ledger exits 1 and writes nothing', (t) => {
+  const fix = plain(t);
+  fs.writeFileSync(path.join(fix.item, 'STATUS.md'), '# no table\r\n');
+  refused(fix.item, () => cli(fix.item, fix.home), 1, /^measure: STATUS\.md has no table/);
+  fs.rmSync(path.join(fix.item, 'STATUS.md'));
+  refused(fix.item, () => cli(fix.item, fix.home), 1, /^measure: .*STATUS\.md/);
+
+  const broken = path.join(fix.dir, 'broken');
+  fs.mkdirSync(path.join(broken, 'metrics', 'ledger.jsonl'), { recursive: true });
+  fs.writeFileSync(path.join(broken, 'STATUS.md'), board([['T1', 'done']]));
+  const r = cli(broken, fix.home);
+  assert.equal(r.status, 1, r.stderr);
+  assert.match(r.stderr, /^measure: ledger unreadable: /);
+  assert.deepEqual(fs.readdirSync(path.join(broken, 'metrics')), ['ledger.jsonl']);
+});
+
+test('a tagged critic counts as validator cost', async (t) => {
+  const fix = plain(t, {
+    agents: {
+      w1: agent('worker', '[T1] build', reply('10:00', { input: 100 })),
+      c1: agent('critic', '[T1] review', reply('10:10', { model: OPUS, input: 1000 })),
+    },
+  });
+  await measure(fix.item, 'T1', { homes: [fix.home] });
+  const got = measured(fix.item);
+  assert.equal(got.validatorTokens, 1000);
+  near(got.validatorCostUsd, 0.004);
+});
+
+test('the two validator reasons lift a missing validator', (t) => {
+  const fix = plain(t, { agents: { w1: agent('worker', '[T1] build', reply('10:00', { input: 100 })) } });
+  const r = cli(fix.item, fix.home, ...reasonArgs(['validatorTokens', 'validatorCostUsd'], 'the validator ran as its own session'));
+  assert.equal(r.status, 0, r.stderr);
+  const got = measured(fix.item);
+  assert.deepEqual([got.tokens, got.validatorTokens, got.validatorCostUsd], [100, null, null]);
+  assert.deepEqual(got.reasons, { validatorTokens: 'the validator ran as its own session', validatorCostUsd: 'the validator ran as its own session' });
+});
+
+test('work after an old close row extends real time to its last audit or correction row', async (t) => {
+  const fix = plain(t);
+  const rows = [taskRow('10:00'), sessionRow('S1'), codex('10:31', 1), closeRow('11:00'), audit('10:30', 'validator')];
+  const cases = [
+    ['audit', audit('12:00', 'recheck', { round: 2 }), 120],
+    ['correction', row('correction', '12:30', { task: 'T1', round: 2 }), 150],
+    ['owner', row('owner-correction', '13:00', { task: 'T1', note: 'wrong' }), 180],
+  ];
+  for (const [name, later, minutes] of cases) {
+    const made = item(path.join(fix.dir, name), [...rows, later]);
+    await measure(made, 'T1', { homes: [fix.home] });
+    assert.equal(measured(made).wallMs, minutes * MIN, name);
+  }
+  // Without a close row the task is measured up to now.
+  const open = item(path.join(fix.dir, 'open'), [taskRow('10:00'), sessionRow('S1'), audit('10:30', 'validator'), codex('10:31', 1)]);
+  await measure(open, 'T1', { homes: [fix.home], now: new Date(at('14:00')) });
+  assert.equal(measured(open).wallMs, 240 * MIN);
+});
+
+test('a backfilled correction never moves the end, and a backfilled close gives no real time', async (t) => {
+  const fix = plain(t, { rows: [row('owner-correction', '15:00', { task: 'T1', note: 'added later', backfilled: 'yes' })] });
+  await measure(fix.item, 'T1', { homes: [fix.home] });
+  assert.equal(measured(fix.item).wallMs, 70 * MIN);
+
+  const made = item(path.join(fix.dir, 'late-close'), [taskRow('09:50'), sessionRow('S1'), audit('10:30', 'validator'), codex('10:31', 1), closeRow('11:00', { backfilled: 'yes' })]);
+  await measure(made, 'T1', { homes: [fix.home] });
+  assert.deepEqual([measured(made).wallMs, measured(made).reasons], [null, { wallMs: 'close row is backfilled' }]);
+});
+
+test('a reason on a measured value is not stored, and a bad reason or option writes nothing', (t) => {
+  const fix = plain(t);
+  for (const args of [
+    ['--reason', 'speed=fast'], ['--reason', 'task=x'], ['--reason', 'tokens='], ['--reason', 'tokens=  '], ['--reason', 'tokens'],
+    ['--reason', 'tokens=a', '--reason', 'tokens=b'], ['--reason'], ['--task', 'T1'], ['--claude-home'], ['--verbose'], ['other-folder'],
+  ]) {
+    refused(fix.item, () => cli(fix.item, fix.home, ...args), 2, /^(measure:|usage:)/);
+  }
+  const r = cli(fix.item, fix.home, '--reason', 'tokens=typed');
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stderr, 'measure: --reason tokens not stored: the field has a measured value\n');
+  assert.deepEqual([measured(fix.item).tokens, measured(fix.item).reasons], [165, {}]);
+});
+
+// The command reads the ledger before its first await, so a row recorded right after the call lands between read and write.
+async function measureWhile(t, fix, write) {
+  const { main } = await import('./measure.mjs');
+  const errors = t.mock.method(console, 'error', () => {});
+  t.mock.method(console, 'log', () => {});
+  const running = main([fix.item, '--task', 'T1', '--claude-home', fix.home]);
+  write();
+  return { status: await running, printed: errors.mock.calls.map((c) => c.arguments.join(' ')) };
+}
+
+test('a row of the task written while measuring refuses the measure', async (t) => {
+  const fix = plain(t);
+  let after;
+  const { status, printed } = await measureWhile(t, fix, () => {
+    record(fix.item, 'correction', { task: 'T1', round: 2 });
+    after = ledgerText(fix.item);
+  });
+  assert.equal(status, 2);
+  assert.deepEqual(printed, ['measure: the ledger changed while measuring T1: run the command again']);
+  assert.equal(ledgerText(fix.item), after);
+});
+
+test('a row of another task written while measuring does not refuse the measure', async (t) => {
+  const fix = plain(t);
+  const { status, printed } = await measureWhile(t, fix, () => record(fix.item, 'correction', { task: 'T2', round: 2 }));
+  assert.equal(status, 0);
+  assert.deepEqual(printed, []);
+  assert.equal(measured(fix.item).tokens, 165);
+});
+
+test('damaged ledger lines are counted in one line and leave the exit code', (t) => {
+  const fix = plain(t);
+  fs.appendFileSync(path.join(fix.item, 'metrics', 'ledger.jsonl'), 'not json\n{"kind":"audit"\n');
+  const warning = 'measure: 2 damaged ledger line(s), not counted\n';
+  const ok = cli(fix.item, fix.home);
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.equal(ok.stderr, warning);
+  // A refusal says it too.
+  const made = item(path.join(fix.dir, 'no-audit'), [taskRow('09:50'), sessionRow('S1')]);
+  fs.appendFileSync(path.join(made, 'metrics', 'ledger.jsonl'), 'not json\n{\n');
+  refused(made, () => cli(made, fix.home), 2, /^measure: 2 damaged ledger line\(s\), not counted\nmeasure: no reason for null reported, confirmed:/);
+});

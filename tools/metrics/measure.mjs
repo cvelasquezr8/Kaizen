@@ -1,0 +1,262 @@
+// Measures one finished task from the item ledger and the session transcripts, and writes one `measure` row: real and
+// active time, tokens, costs and audit counts. Nobody types those numbers: one that cannot be measured is null and carries
+// the reason, taken from this tool when it can prove the cause and from --reason otherwise.
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import readline from 'node:readline';
+import { fileURLToPath } from 'node:url';
+import { findColumns } from '../../hooks/lib/board-rows.mjs';
+import { errorText, shellWord } from '../compliance/compliance.mjs';
+import { doneCounts } from './baseline.mjs';
+import { actualWallMs, MEASURE_FIELDS, normalize, readLedger, recordMeasure } from './ledger.mjs';
+import { taskScores } from './score.mjs';
+import { loadConfig, readSession } from './session.mjs';
+
+const USAGE = 'usage: node metrics.mjs measure <item-dir> --task <id> [--claude-home <dir>]... [--reason <field>=<text>]...';
+// Untagged subagents named in a refusal; an item can have hundreds.
+const LISTED = 20;
+// Rows that show work on a task after its close.
+const REWORK = ['audit', 'correction', 'owner-correction'];
+const tool = fileURLToPath(new URL('./metrics.mjs', import.meta.url));
+
+const refuse = (m) => Object.assign(new Error(m), { code: 'REFUSED' });
+const sumOf = (list, of) => list.reduce((n, x) => n + of(x), 0);
+
+// The CLI worker panes keep their transcripts in a profile folder of their own.
+function defaultHomes() {
+  const [main, worker] = ['.claude', '.claude-worker'].map((n) => path.join(os.homedir(), n));
+  return fs.existsSync(worker) ? [main, worker] : [main];
+}
+
+const isThere = (file) => {
+  try { return fs.statSync(file).isFile(); } catch (e) { if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return false; throw e; }
+};
+const namesIn = (dir) => {
+  try { return fs.readdirSync(dir); } catch (e) { if (e.code === 'ENOENT') return []; throw e; }
+};
+const subagentsOf = (file) => path.join(path.dirname(file), path.basename(file, '.jsonl'), 'subagents');
+const agentFile = (file, id) => (id === 'main' ? file : path.join(subagentsOf(file), `agent-${id}.jsonl`));
+const writtenAt = (file) => fs.statSync(file).mtimeMs;
+
+// The transcript of a recorded session, from the first home that holds it; null when none does. A folder that cannot be
+// read is an error: it must not pass for a transcript that is gone.
+function findTranscript(id, homes) {
+  // The id becomes part of a path: no separators and no `..`.
+  if (!/^[A-Za-z0-9._-]+$/.test(id) || id.includes('..')) return null;
+  for (const home of homes) {
+    const root = path.join(home, 'projects');
+    const hits = namesIn(root).map((d) => path.join(root, d, `${id}.jsonl`)).filter(isThere);
+    if (hits.length > 1) throw new Error(`${hits.length} transcripts of session ${id}: ${hits.join(', ')}`);
+    if (hits.length) return hits[0];
+  }
+  return null;
+}
+
+// When any transcript of the session was last written, its subagents included.
+function lastWritten(file) {
+  const dir = subagentsOf(file);
+  const agents = namesIn(dir).filter((n) => /^agent-.+\.jsonl$/.test(n));
+  return Math.max(writtenAt(file), ...agents.map((n) => writtenAt(path.join(dir, n))));
+}
+
+// The earliest user or assistant line of a transcript, the lines session.mjs counts as activity; Infinity without one.
+async function firstEvent(file) {
+  let first = Infinity;
+  for await (const line of readline.createInterface({ input: fs.createReadStream(file, 'utf8'), crlfDelay: Infinity })) {
+    let o;
+    try { o = JSON.parse(line.replace(/^\uFEFF/, '')); } catch { continue; }
+    const ms = o?.type === 'user' || o?.type === 'assistant' ? Date.parse(o.timestamp) : NaN;
+    if (ms < first) first = ms;
+  }
+  return first;
+}
+
+const bucket = () => ({ agents: 0, tokens: 0, cost: 0, unpriced: new Set() });
+function add(into, agent, unpriced) {
+  into.agents++;
+  into.tokens += sumOf(Object.values(agent.tokens), (n) => n);
+  if (agent.cost === null) for (const m of agent.models.filter((x) => unpriced.has(x))) into.unpriced.add(m);
+  else into.cost += agent.cost;
+}
+
+// What the recorded sessions hold of the task. Transcripts are large: one session is read at a time, only sums are kept,
+// and one last written before the task began is not opened.
+async function readSessions(ids, { task, homes, configPath, overrides, since, roles }) {
+  const got = { found: 0, missing: 0, all: bucket(), validators: bucket(), activeMs: null, rounds: new Set(), firstMs: Infinity, untagged: [] };
+  for (const id of ids) {
+    const file = findTranscript(id, homes);
+    if (!file) { got.missing++; continue; }
+    got.found++;
+    if (since !== null && lastWritten(file) < since) continue;
+    const session = await readSession(file, { configPath, overrides });
+    const unpriced = new Set(session.unpriced.map((u) => u.model));
+    for (const agent of session.agents) {
+      if (agent.task === task) {
+        add(got.all, agent, unpriced);
+        if (roles.has(agent.role)) add(got.validators, agent, unpriced);
+        got.rounds.add(agent.round);
+        // Without a task row the first tagged agent is where the task began.
+        if (since === null) got.firstMs = Math.min(got.firstMs, await firstEvent(agentFile(file, agent.id)));
+      } else if (agent.id !== 'main' && agent.task === 'untagged') {
+        got.untagged.push({ id: agent.id, role: agent.role, description: agent.description, at: writtenAt(agentFile(file, agent.id)) });
+      }
+    }
+    for (const d of session.durations) if (d.task === task && d.activeMs !== null) got.activeMs = (got.activeMs ?? 0) + d.activeMs;
+  }
+  return got;
+}
+
+// Why nothing was written for lack of a tag: the subagents that may be the missing ones, newest first, each with the
+// command that tags it. A path a shell would act on gets the name to fix in place of the command, as in the close check.
+function tagFirst(what, { itemDir, task, untagged, start }) {
+  const [item, script] = [path.resolve(itemDir), tool].map((p) => p.split(path.sep).join('/'));
+  const unsafe = [item, script].find((p) => shellWord(p) !== p);
+  const command = (id) => (unsafe
+    ? `no command is printed, first fix the folder name in ${shellWord(unsafe)}, which holds a character a shell reads`
+    : `node '${script}' record '${item}' tag agent='${id}' task='${task}' 'round=<n>'`);
+  const commandFor = (id) => {
+    try { normalize('tag', { agent: id, task, round: 1 }); } catch { return 'no command, the ledger does not accept this id'; }
+    return command(id);
+  };
+  const since = start === null ? '' : ' since the task began';
+  const list = untagged.filter((a) => start === null || a.at >= start).sort((a, b) => b.at - a.at);
+  if (!list.length) return [what, `no untagged subagent${since}; tag the agent or session that did the work:`, command('<id>')];
+  return [
+    what,
+    `untagged subagents${since}:`,
+    ...list.slice(0, LISTED).map((a) => `- ${shellWord(String(a.description).replace(/\s+/g, ' ').trim() || '(no description)')} (${shellWord(a.role)}): ${commandFor(a.id)}`),
+    ...(list.length > LISTED ? [`and ${list.length - LISTED} more`] : []),
+  ];
+}
+
+// Writes the measure row of a done task. Throws with code REFUSED, writing nothing, when the board has no done row for it,
+// no agent or validator is tagged, a value is null with no reason, or the task got a ledger row while it was measured.
+// Returns the fields of reasons that were not needed.
+export async function measureTask(itemDir, task, { homes = defaultHomes(), configPath, now = new Date(), reasons = {} } = {}) {
+  const board = fs.readFileSync(path.join(itemDir, 'STATUS.md'), 'utf8');
+  if (!findColumns(board)) throw new Error('STATUS.md has no table with Task and State columns');
+  // Counted as the close hook counts them, which compares this number with the board later.
+  const done = doneCounts(board);
+  if (!Object.hasOwn(done, task)) throw refuse(`no done row for ${task} on the board`);
+  const { rows, errors } = readLedger(itemDir, { strict: true });
+  if (errors.length) console.error(`measure: ${errors.length} damaged ledger line(s), not counted`);
+  const config = loadConfig(configPath);
+  const mine = rows.filter((r) => r.task === task);
+  // A later tag row for the same agent wins, as in the report.
+  const overrides = Object.fromEntries(rows.filter((r) => r.kind === 'tag').map((r) => [r.agent, { task: r.task, round: r.round }]));
+  const recorded = [...new Set(rows.filter((r) => r.kind === 'session').map((r) => r.id))];
+  // A row written at the end of a task, a backfilled one included, never says when it started.
+  const taskRow = mine.find((r) => r.kind === 'task' && !r.backfilled);
+  const since = taskRow ? Date.parse(taskRow.time) : null;
+  const roles = new Set(Object.values(config.auditor_roles ?? {}).filter(Boolean));
+  const got = await readSessions(recorded, { task, homes, configPath, overrides, since, roles });
+  const start = since ?? (Number.isFinite(got.firstMs) ? got.firstMs : null);
+
+  // With every transcript gone there is nothing left to tag.
+  const gone = recorded.length && got.missing === recorded.length ? `transcripts gone: ${got.missing} of ${recorded.length}` : undefined;
+  if (!gone) {
+    const list = { itemDir, task, untagged: got.untagged, start };
+    const tagged = got.all.agents || Object.entries(overrides).some(([agent, o]) => agent !== 'main' && o.task === task);
+    if (!tagged) throw refuse(tagFirst(`no tagged agent or session for ${task}`, list).join('\n'));
+    // A validator run as its own session has no tag to give: both of its values then need their reason.
+    if (!got.validators.agents && !(reasons.validatorTokens && reasons.validatorCostUsd)) {
+      throw refuse([...tagFirst(`no tagged validator for ${task}`, list), 'or give --reason validatorTokens=<text> and --reason validatorCostUsd=<text> for a validator run as its own session'].join('\n'));
+    }
+  }
+
+  const audits = mine.filter((r) => r.kind === 'audit');
+  const verified = audits.filter((r) => r.auditor === 'verifier');
+  const codexRows = mine.filter((r) => r.kind === 'codex');
+  const close = mine.find((r) => r.kind === 'close');
+  const rounds = new Set([...got.rounds, ...audits.map((r) => r.round)]);
+  // Work after the close, a correction for one, moves the end. A backfilled row was written later than what it tells of.
+  let wallMs = null;
+  if (!close?.backfilled && start !== null) {
+    const end = close ? Math.max(Date.parse(close.time), ...mine.filter((r) => REWORK.includes(r.kind) && !r.backfilled).map((r) => Date.parse(r.time))) : now.getTime();
+    wallMs = actualWallMs([{ kind: 'task', task, time: new Date(start).toISOString() }], { task, time: new Date(end).toISOString() });
+  }
+  const tokensIn = (b) => (b.agents ? b.tokens : null);
+  const costIn = (b) => (b.agents && !b.unpriced.size ? b.cost : null);
+  const values = {
+    wallMs,
+    activeMs: got.activeMs,
+    tokens: tokensIn(got.all),
+    costUsd: costIn(got.all),
+    validatorTokens: tokensIn(got.validators),
+    validatorCostUsd: costIn(got.validators),
+    codexTokens: codexRows.length ? sumOf(codexRows, (r) => r.tokens) : null,
+    rounds: rounds.size || null,
+    reported: audits.length ? sumOf(verified.length ? verified : audits, (r) => r.reported) : null,
+    confirmed: audits.length ? taskScores(rows, config.score).find((s) => s.task === task).confirmed : null,
+    sessions: got.found,
+    missingSessions: got.missing,
+    doneRows: done[task],
+  };
+
+  // The causes this tool can prove.
+  const noPrice = (b) => (b.unpriced.size ? `no price for ${[...b.unpriced].join(', ')}` : gone);
+  const proven = {
+    wallMs: close?.backfilled ? 'close row is backfilled' : start === null ? gone ?? 'no start recorded' : undefined,
+    activeMs: gone,
+    tokens: gone,
+    costUsd: noPrice(got.all),
+    validatorTokens: gone,
+    validatorCostUsd: noPrice(got.validators),
+    codexTokens: codexRows.length || audits.some((r) => r.auditor === 'codex') ? undefined : 'Codex did not audit',
+    rounds: gone,
+  };
+  const why = {};
+  const bare = [];
+  for (const field of MEASURE_FIELDS.filter((f) => values[f] === null)) {
+    const text = proven[field] ?? reasons[field];
+    if (text === undefined) bare.push(field);
+    else why[field] = text;
+  }
+  if (bare.length) throw refuse(`no reason for null ${bare.join(', ')}: give --reason <field>=<text> for each`);
+
+  recordMeasure(itemDir, { task, ...values, reasons: why }, rows);
+  return { ignored: Object.keys(reasons).filter((f) => values[f] !== null) };
+}
+
+// Exit 0 written, 1 read error, 2 bad usage or refused. Only 0 writes a row.
+export async function main(argv) {
+  const usage = (why) => { console.error(why ? `measure: ${why}` : USAGE); return 2; };
+  const homes = [];
+  const reasons = {};
+  let dir;
+  let task;
+  for (let i = 0; i < argv.length; i++) {
+    const option = argv[i];
+    if (!option.startsWith('--')) {
+      if (dir !== undefined) return usage();
+      dir = option;
+      continue;
+    }
+    const value = argv[++i];
+    if (value === undefined || value.startsWith('--')) return usage();
+    if (option === '--task' && task === undefined) task = value;
+    else if (option === '--claude-home') homes.push(value);
+    else if (option === '--reason') {
+      const cut = value.indexOf('=');
+      const field = value.slice(0, cut);
+      const text = value.slice(cut + 1).trim();
+      if (cut < 1 || !MEASURE_FIELDS.includes(field)) return usage(`--reason takes <field>=<text>, with a field of: ${MEASURE_FIELDS.join(', ')}`);
+      if (!text) return usage(`--reason ${field} has no text`);
+      if (Object.hasOwn(reasons, field)) return usage(`--reason ${field} is given twice`);
+      reasons[field] = text;
+    } else return usage();
+  }
+  if (!dir || !task) return usage();
+  try { normalize('close', { task }); } catch (e) { return usage(e.message); }
+  try {
+    const { ignored } = await measureTask(dir, task, { reasons, ...(homes.length && { homes }) });
+    for (const field of ignored) console.error(`measure: --reason ${field} not stored: the field has a measured value`);
+    console.log(`recorded measure ${task}`);
+    return 0;
+  } catch (e) {
+    if (e.code === 'REFUSED') { console.error(`measure: ${e.message}`); return 2; }
+    console.error(`measure: ${errorText(e)}`);
+    return 1;
+  }
+}

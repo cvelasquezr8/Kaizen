@@ -1028,6 +1028,7 @@ test('finding rounds: each numbered verdicts file gives its finding rows, the au
   assert.deepEqual(roundsOf(w), { gaps: [], rounds: [
     { round: 1, finding: [{ task: 'T1', round: 1, id: 'U1', verdict: 'CONFIRMED', sources: 'validator:F1,panel:F1' }], audit: [
       { task: 'T1', round: 1, auditor: 'validator', reported: 1, unique: 1, confirmed: 1, refuted: 0, unproven: 0, found_confirmed: 1 },
+      { task: 'T1', round: 1, auditor: 'panel', reported: 1, unique: 1, confirmed: 1, refuted: 0, unproven: 0, found_confirmed: 1 },
       { task: 'T1', round: 1, auditor: 'verifier', reported: 2, unique: 1, confirmed: 1, refuted: 0, unproven: 0 },
       zero('codex'),
     ] },
@@ -1069,7 +1070,7 @@ test('missing rows: what the ledger holds is left out, and a different row drops
   const a = (over) => ({ kind: 'audit', time: T, ...audit, ...over });
   assert.deepEqual(held(), { differing: [], finding: [finding], audit: [audit, zero('validator')] });
   // Outcome and where are free; rows of another task, round or unconfigured auditor do not count.
-  assert.deepEqual(held(f({ outcome: 'RESOLVED', where: 'a.mjs:1' }), a(), a({ auditor: 'panel', reported: 9 }), f({ task: 'T2', id: 'U9' }), f({ round: 2, id: 'U9' })), { differing: [], finding: [], audit: [zero('validator')] });
+  assert.deepEqual(held(f({ outcome: 'RESOLVED', where: 'a.mjs:1' }), a(), a({ auditor: 'orchestrator', reported: 9 }), f({ task: 'T2', id: 'U9' }), f({ round: 2, id: 'U9' })), { differing: [], finding: [], audit: [zero('validator')] });
   // The latest row of an id stands for it.
   assert.deepEqual(held(f({ verdict: 'REFUTED' }), f()).differing, []);
   for (const rows of [[f({ id: 'U2' })], [f({ sources: 'codex:F2' })], [f({ verdict: 'REFUTED' })], [a({ confirmed: 0 })], [a({ found_confirmed: 0 })], [a({ auditor: 'recheck' })], [a({ auditor: 'verifier' })]]) {
