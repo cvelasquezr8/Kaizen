@@ -285,7 +285,8 @@ function checkLessonFile(itemDir, note) {
   const base = path.resolve(form === 'kaizen' ? path.join(process.env.KAIZEN_ROOT || toolRoot, 'lessons') : itemDir);
   const file = path.resolve(base, name);
   const to = path.relative(base, file);
-  const inside = !to.startsWith('..') && !path.isAbsolute(to);
+  // Only a whole `..` segment leaves the folder: a file name may itself begin with two dots.
+  const inside = to !== '..' && !to.startsWith('..' + path.sep) && !path.isAbsolute(to);
   let found = false;
   try { found = (inside || (form === 'project' && path.isAbsolute(name))) && fs.statSync(file).isFile(); } catch { /* not there */ }
   if (!found) throw refuse(`no lesson file for note ${note}: name a file under ${form === 'kaizen' ? 'lessons/ of KAIZEN_ROOT' : 'the item folder, or by its absolute path'}`);

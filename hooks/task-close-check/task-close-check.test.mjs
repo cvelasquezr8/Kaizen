@@ -2950,7 +2950,7 @@ test('gate baseline: with no baseline row, a file that cannot be read does not s
   }
 });
 
-const noLesson = (w, id = 'T1') => gapOf(w, id, 'no lesson row', `lesson task='${id}' note=<none, kaizen:FILE, project:FILE or dropped:REASON>`);
+const noLesson = (w, id = 'T1') => gapOf(w, id, 'no lesson row', `lesson task='${id}' 'note=<none, kaizen:FILE, project:FILE or dropped:REASON>'`);
 
 test('lesson gate: a task with everything but the lesson is refused with that one gap, and the printed command clears it', (t) => {
   const w = metricsWorld(t, { lessons: false, ledger: [taskEntry(), auditEntry('T1', 'codex'), codexEntry(), ledgerRow('close', 'T1')] });

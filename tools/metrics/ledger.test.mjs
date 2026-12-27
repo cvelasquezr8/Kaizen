@@ -1198,6 +1198,19 @@ test('lesson row: a missing file is refused', (t) => {
   assert.equal(fs.existsSync(path.join(item, 'metrics')), false);
 });
 
+test('lesson row: a file name that begins with two dots is stored, a .. segment still leaves the folder', (t) => {
+  const { item, root } = lessonScratch(t);
+  // The item folder stands one level down, so that the file above it is in scratch.
+  const inner = path.join(item, 'inner');
+  fs.mkdirSync(inner);
+  for (const file of [path.join(root, 'lessons', '..odd.md'), path.join(inner, '..odd.md'), path.join(root, 'x.md'), path.join(item, 'x.md')]) fs.writeFileSync(file, 'x');
+  const notes = ['kaizen:..odd.md', 'project:..odd.md'];
+  for (const note of notes) record(inner, 'lesson', { task: 'T1', note });
+  lessonRefused(inner, 'kaizen:../x.md', 'no lesson file for note kaizen:../x.md: name a file under lessons/ of KAIZEN_ROOT');
+  lessonRefused(inner, 'project:../x.md', 'no lesson file for note project:../x.md: name a file under the item folder, or by its absolute path');
+  assert.deepEqual(readLedger(inner).rows.map((row) => row.note), notes);
+});
+
 test('lesson row: a refused row leaves the ledger unchanged', (t) => {
   const { item } = lessonScratch(t);
   record(item, 'lesson', { task: 'T1', note: 'none' });

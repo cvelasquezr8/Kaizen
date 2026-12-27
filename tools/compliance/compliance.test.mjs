@@ -1182,7 +1182,12 @@ test('lesson gap: it comes after the codex gap, only a lesson row of the task cl
   const ledger = [{ kind: 'audit', task: 'T1', auditor: 'codex' }, { kind: 'lesson', task: 'T2', note: 'none' }];
   const gaps = metricsGaps('/items/ab', 'T1', { ledger, tool });
   assert.deepEqual(gaps.map((g) => g.slice(0, g.indexOf(':'))), ['no estimate in minutes', 'no codex row', 'no lesson row']);
-  assert.equal(gaps.at(-1), `no lesson row: run node '${tool}' record '/items/ab' lesson task='T1' note=<none, kaizen:FILE, project:FILE or dropped:REASON>`);
+  assert.equal(gaps.at(-1), `no lesson row: run node '${tool}' record '/items/ab' lesson task='T1' 'note=<none, kaizen:FILE, project:FILE or dropped:REASON>'`);
   assert.equal(metricsGaps('/items/a$b', 'T1', { ledger: [], tool }).at(-1), "no lesson row: no command is printed, first fix the folder name in '/items/a\\x24b', which holds a character a shell reads");
   assert.equal(metricsGaps('/items/ab', 'T1', { ledger: [...ledger, { kind: 'lesson', task: 'T1', note: 'none' }], tool }).length, 2);
+});
+
+test('lesson gap: the note stands with its name inside single quotes, so a reason typed there stays one argument', () => {
+  const gap = metricsGaps('/items/ab', 'T1', { ledger: [], tool: '/k/tools/metrics/metrics.mjs' }).at(-1);
+  assert.match(gap, / lesson task='T1' 'note=<none, kaizen:FILE, project:FILE or dropped:REASON>'$/);
 });
