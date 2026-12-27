@@ -46,12 +46,14 @@ export function costOf(model, tokens, speed, prices) {
 }
 
 // One pass over a transcript: each message id counts once; the last cost-state line wins. The cutoff is the last line
-// timestamp seen before that cost-state, so later responses can be told apart from the snapshot.
+// timestamp seen before that cost-state, so later responses can be told apart from the snapshot. The effort is the one
+// most lines carry; on a tie, the one seen last; null when no line has one.
 async function readTranscript(file, prices) {
   const seen = new Set();
   const perModel = new Map();
   const responses = [];
   const events = [];
+  const efforts = new Map();
   let skipped = 0;
   let costState = null;
   let lastTs = null;
@@ -64,6 +66,8 @@ async function readTranscript(file, prices) {
     let o;
     try { o = JSON.parse(line); } catch { skipped++; continue; }
     if (o?.type === 'cost-state') { costState = { totalCostUSD: o.totalCostUSD, modelUsage: o.modelUsage }; cutoff = lastTs; continue; }
+    // Deleted before it is set again, so the map runs from the effort seen longest ago to the latest.
+    if (typeof o?.effort === 'string') { const n = (efforts.get(o.effort) ?? 0) + 1; efforts.delete(o.effort); efforts.set(o.effort, n); }
     if (o?.timestamp) {
       lastTs = Date.parse(o.timestamp);
       // Only user and assistant lines are activity; queue, system, attachment and other lines would bridge idle gaps.
@@ -81,8 +85,12 @@ async function readTranscript(file, prices) {
     if (cost === null) acc.unpriced = true; else acc.cost_priced += cost;
     perModel.set(m.model, acc);
   }
-  return { perModel, responses, events, skipped, costState, cutoff };
+  const effort = [...efforts].reduce((best, e) => (best && best[1] > e[1] ? best : e), null)?.[0] ?? null;
+  return { perModel, responses, events, skipped, costState, cutoff, effort };
 }
+
+// Whether the launch named the agent's model; null when the meta file does not say.
+const namedModelOf = (meta) => (meta.launchedOnNamedModel === true ? true : meta.modelNotNamed === true || meta.launchedWithDefaults === true ? false : null);
 
 // Wall is last - first over the sorted events (a clock jump cannot add time); gaps strictly below the cutoff are active.
 function spans(events, cutoffMs) {
@@ -150,12 +158,12 @@ export async function readSession(target, { claudeHome = path.join(os.homedir(),
   const cutoffMs = config.idleCutoffMs ?? loadConfig().idleCutoffMs;
   const file = resolveTarget(target, claudeHome);
   const session = path.basename(file, '.jsonl');
-  const transcripts = [{ id: 'main', role: 'orchestrator', description: '', file }];
+  const transcripts = [{ id: 'main', role: 'orchestrator', description: '', namedModel: null, file }];
   const subDir = path.join(path.dirname(file), session, 'subagents');
   if (fs.existsSync(subDir)) {
     for (const f of fs.readdirSync(subDir).filter((n) => /^agent-.+\.jsonl$/.test(n)).sort()) {
       const meta = readMeta(path.join(subDir, f.replace(/\.jsonl$/, '.meta.json')), strictMeta);
-      transcripts.push({ id: f.slice(6, -6), role: meta.agentType ?? 'unknown', description: meta.description ?? '', file: path.join(subDir, f) });
+      transcripts.push({ id: f.slice(6, -6), role: meta.agentType ?? 'unknown', description: meta.description ?? '', namedModel: namedModelOf(meta), file: path.join(subDir, f) });
     }
   }
 
@@ -180,7 +188,7 @@ export async function readSession(target, { claudeHome = path.join(os.homedir(),
     const ov = Object.hasOwn(overrides, t.id) ? overrides[t.id] : undefined;
     const tag = t.id === 'main' ? mainTag ?? { task: 'untagged', round: null } : ov ? { task: ov.task, round: ov.round ?? 1 } : parseTag(t.description);
     const parts = [...r.perModel.values()];
-    const a = { id: t.id, role: t.role, ...tag, description: t.description, models: [...r.perModel.keys()], unpriced: [...r.perModel].filter(([, p]) => p.unpriced).map(([m]) => m), ...rollup(parts), ...spans(r.events, cutoffMs) };
+    const a = { id: t.id, role: t.role, ...tag, description: t.description, effort: r.effort, namedModel: t.namedModel, models: [...r.perModel.keys()], unpriced: [...r.perModel].filter(([, p]) => p.unpriced).map(([m]) => m), ...rollup(parts), ...spans(r.events, cutoffMs) };
     delete a.agents;
     a.cost = parts.some((p) => p.unpriced) ? null : a.cost_priced;
     agents.push(a);

@@ -100,7 +100,7 @@ test('every section is present, in order, with the exact table headers', async (
   assert.match(markdown, /^Sessions: 2$/m);
   assert.equal(header(section(markdown, 'Per session')), 'Session | Responses | Input | Output | Cache read | Cache write 5m | Cache write 1h | Cost | Claude Code reported');
   assert.equal(header(section(markdown, 'Per role')), 'Role | Agents | Responses | Input | Output | Cache read | Cache write 5m | Cache write 1h | Cost | Share');
-  assert.equal(header(section(markdown, 'Per task and round')), 'Task | Round | Agents | Responses | Input | Output | Cache read | Cache write 5m | Cache write 1h | Cost | Share');
+  assert.equal(header(section(markdown, 'Per task and round')), 'Task | Round | Agents | Responses | Input | Output | Cache read | Cache write 5m | Cache write 1h | Cost | Share | Setting');
   assert.equal(header(section(markdown, 'Codex')), 'Task | Round | Tokens | Model | Account | Cost');
   assert.equal(header(section(markdown, 'Quality per task')), 'Task | Confirmed | Rounds | Escaped | Score | RED | GREEN | Tests added | Judge');
   assert.match(section(markdown, 'Which steps paid off'), /^\| Auditor \| Audit rows \| Confirmed found \| Claude cost \| Cost per confirmed \|$/m);
@@ -555,12 +555,12 @@ Total cost: $9.40 (Claude Code reported $9.00, unattributed $-0.40)
 | worker | 2 | 2 | 1,100,000 | 100,000 | 0 | 0 | 0 | $3.20 | 34.0% |
 
 ## Per task and round
-| Task | Round | Agents | Responses | Input | Output | Cache read | Cache write 5m | Cache write 1h | Cost | Share |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| T1 | 1 | 3 | 3 | 1,600,000 | 100,000 | 0 | 0 | 0 | $4.20 | 44.7% |
-| T1 | 2 | 1 | 1 | 500,000 | 0 | 0 | 0 | 0 | $1.00 | 10.6% |
-| T2 | 1 | 1 | 1 | 100,000 | 0 | 0 | 0 | 0 | $0.20 | 2.1% |
-| untagged | - | 1 | 1 | 1,000,000 | 0 | 0 | 0 | 0 | $4.00 | 42.6% |
+| Task | Round | Agents | Responses | Input | Output | Cache read | Cache write 5m | Cache write 1h | Cost | Share | Setting |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| T1 | 1 | 3 | 3 | 1,600,000 | 100,000 | 0 | 0 | 0 | $4.20 | 44.7% | sonnet/- |
+| T1 | 2 | 1 | 1 | 500,000 | 0 | 0 | 0 | 0 | $1.00 | 10.6% | - |
+| T2 | 1 | 1 | 1 | 100,000 | 0 | 0 | 0 | 0 | $0.20 | 2.1% | sonnet/- |
+| untagged | - | 1 | 1 | 1,000,000 | 0 | 0 | 0 | 0 | $4.00 | 42.6% | - |
 
 ## Estimate vs actual
 No task rows.
@@ -824,4 +824,25 @@ test('report: a ledger that exists and cannot be read is exit 1 and writes no re
   assert.match(r.stderr, /^ledger unreadable: EISDIR/);
   assert.equal(r.stdout, '');
   assert.equal(fs.readFileSync(written, 'utf8'), before);
+});
+
+test('boundary: task with two settings shows both', async (t) => {
+  const base = scratch(t);
+  const home = path.join(base, 'claude');
+  const item = path.join(base, '042 Sample item');
+  fs.mkdirSync(item);
+  const run = (id, role, description, model, effort) => ({ role, description, lines: [JSON.stringify({ ...JSON.parse(asst(id, model, 1)), effort })] });
+  makeSession(home, 'sess-e', [asst('m1', OPUS, 1)], {
+    a: run('a', 'worker', '[T1/r1] build', SONNET, 'low'),
+    b: run('b', 'worker', '[T1/r1] build again', SONNET, 'high'),
+    c: run('c', 'worker', '[T1/r1] same setting', SONNET, 'low'),
+    d: run('d', 'validator', '[T1/r1] audit', OPUS, 'max'),
+    e: run('e', 'validator', '[T1/r2] recheck', OPUS, 'max'),
+    f: run('f', 'worker', '[T2/r1] no effort line', SONNET, undefined),
+  });
+  record(item, 'session', { id: 'sess-e' });
+  const { markdown } = await buildReport(item, { claudeHome: home });
+  const settings = body(section(markdown, 'Per task and round')).map((r) => [r[0], r[1], r.at(-1)]);
+  assert.deepEqual(settings, [['T1', '1', 'sonnet/high,sonnet/low'], ['T1', '2', '-'], ['T2', '1', 'sonnet/-'], ['untagged', '-', '-']]);
+  assert.match(fs.readFileSync(template, 'utf8'), /`Setting`/);
 });

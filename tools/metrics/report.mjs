@@ -1,5 +1,5 @@
 // Item metrics report: reads the item ledger and every session it lists, writes <item>/METRICS-REPORT.md.
-// Section order and names follow templates/metrics-report.md. Usage: node metrics.mjs report <itemDir> [--close].
+// Section order and names follow templates/metrics-report.md. Usage: node metrics.mjs report <itemDir> [--close] [--plan <plan.md>].
 import fs from 'node:fs';
 import path from 'node:path';
 import { readSession, loadConfig, untaggedLines } from './session.mjs';
@@ -10,6 +10,9 @@ import { errorPct, calibrationRows, percentile, dur } from './estimate.mjs';
 import { findingStats, formatFindings } from './findings.mjs';
 import { runStats, formatRuns } from './runs.mjs';
 import { signalsOf } from '../compliance/compliance.mjs';
+import { scan, section, tablesIn } from '../plan-lint/plan-lint.mjs';
+import { plain } from '../../hooks/lib/board-rows.mjs';
+import { parseWorkerSetting } from './worker-setting.mjs';
 
 const TOKENS = ['input', 'output', 'cache_read', 'cache_write_5m', 'cache_write_1h'];
 const JUDGE_NAME = /^[A-Za-z0-9][A-Za-z0-9._ -]*$/;
@@ -34,12 +37,47 @@ function sum(items) {
 const share = (cost, total) => (cost === null || total === null || total === 0 ? 'n/a' : pct((cost / total) * 100));
 const tokenCells = (s) => [s.responses, ...TOKENS.map((f) => num(s.tokens[f]))];
 const allTokens = (s) => TOKENS.reduce((n, f) => n + s.tokens[f], 0);
+const taskRound = (a) => `${a.task}\n${a.round ?? '-'}`;
 
 // Groups agents by a string key and returns [key, sum] sorted by the key list's own order.
 function groupBy(agents, keyOf, compare) {
   const g = new Map();
   for (const a of agents) g.set(keyOf(a), [...(g.get(keyOf(a)) ?? []), a]);
   return [...g].sort(([a], [b]) => compare(a, b)).map(([k, v]) => [k, sum(v)]);
+}
+
+// The settings the worker agents ran with, distinct and sorted. The family is the word after `claude-` in the model id;
+// an agent with no response has no model, so it shows nothing.
+const observed = (agents) => [...new Set(agents.filter((a) => a.role === 'worker')
+  .flatMap((a) => a.models.map((m) => `${/claude-([a-z]+)/.exec(m)?.[1] ?? m}/${a.effort ?? '-'}`)))].sort(natural);
+
+// Id and Detail of the live rows of the plan's task table. A plan without one is refused: it would pass with nothing checked.
+function planTasks(file) {
+  const s = scan(fs.readFileSync(file, 'utf8'));
+  const sec = section(s, /^##\s+Tasks\b/i);
+  const t = sec && tablesIn(s, sec.from, sec.to)[0];
+  const col = (...names) => t.names.findIndex((n) => names.includes(n));
+  if (!t || col('task', 'id') < 0) throw new Error(`no task table under ## Tasks: ${file}`);
+  const [id, state, detail] = [col('task', 'id'), col('state', 'status'), col('detail')];
+  return t.rows.filter((r) => !/^dropped/i.test(plain(r.cells[state] ?? '')))
+    .map((r) => ({ id: plain(r.cells[id] ?? '').split(/\s+/)[0], detail: r.cells[detail] ?? '' }));
+}
+
+// Each live task against what its worker agents ran with. Agents of a task the plan does not list are not looked at.
+// Sessions that were not found hold agents nobody looked at: they are named, and leave the verdict as it is.
+function checkSettings(tasks, agents, notFound) {
+  const problems = tasks.flatMap(({ id, detail }) => {
+    const declared = parseWorkerSetting(detail);
+    if (!declared?.ok) return [`setting undeclared ${id}: no worker setting`];
+    const mine = agents.filter((a) => a.task === id);
+    if (!observed(mine).length) return [`setting unobserved ${id}: no worker agent`];
+    return [...new Set(mine.map((a) => a.round))].sort((a, b) => a - b).flatMap((round) => observed(mine.filter((a) => a.round === round))
+      .filter((setting) => !declared.settings.includes(setting))
+      .map((setting) => `setting mismatch ${id} r${round}: declared ${declared.settings.join(',')}, observed ${setting}`));
+  });
+  const ok = problems.length === 0;
+  const notSeen = notFound ? [`setting not seen: ${notFound} sessions of the ledger were not found`] : [];
+  return { ok, lines: [...problems, ...notSeen, ok ? `setting OK ${tasks.length} tasks` : `setting FAIL ${problems.length} problems`] };
 }
 
 // [line number, parsed row] of every readable ledger line; readLedger drops the line numbers of valid rows.
@@ -87,10 +125,12 @@ function readJudge(judgeHome, name) {
   return scores;
 }
 
-export async function buildReport(itemDir, { close = false, judgeItem, claudeHome, configPath, judgeHome, out } = {}) {
+export async function buildReport(itemDir, { close = false, judgeItem, claudeHome, configPath, judgeHome, out, plan } = {}) {
   if (!fs.statSync(itemDir, { throwIfNoEntry: false })?.isDirectory()) throw new Error(`item folder not found: ${itemDir}`);
   const config = loadConfig(configPath);
   const itemName = path.basename(path.resolve(itemDir));
+  // Read before the sessions, so that a bad plan fails at once and writes nothing.
+  const planned = plan === undefined ? null : planTasks(plan);
   const { rows, errors } = readLedger(itemDir, { strict: true });
 
   // A later tag row for the same agent wins, as in the session reader's overrides.
@@ -116,6 +156,7 @@ export async function buildReport(itemDir, { close = false, judgeItem, claudeHom
   const unpriced = [...new Set(sessions.flatMap((s) => s.unpriced.map((u) => u.model)))];
   const roles = groupBy(agents, (a) => a.role, natural);
   const tasks = groupBy(agents, (a) => a.task, natural);
+  const setting = planned && checkSettings(planned, agents, missing.length);
   
   const scores = taskScores(rows, config.score);
   const judge = close ? readJudge(judgeHome ?? defaultJudgeHome(), judgeItem ?? itemName) : null;
@@ -193,12 +234,13 @@ export async function buildReport(itemDir, { close = false, judgeItem, claudeHom
       roles.map(([r, s]) => [r, s.agents, ...tokenCells(s), money(s.cost), share(s.cost, total.cost)])),
     '',
     '## Per task and round',
-    table(['Task', 'Round', 'Agents', 'Responses', 'Input', 'Output', 'Cache read', 'Cache write 5m', 'Cache write 1h', 'Cost', 'Share'],
-      groupBy(agents, (a) => `${a.task}\n${a.round ?? '-'}`, (a, b) => natural(a, b)).map(([k, s]) => {
+    table(['Task', 'Round', 'Agents', 'Responses', 'Input', 'Output', 'Cache read', 'Cache write 5m', 'Cache write 1h', 'Cost', 'Share', 'Setting'],
+      groupBy(agents, taskRound, (a, b) => natural(a, b)).map(([k, s]) => {
         const [task, round] = k.split('\n');
-        return [task, round, s.agents, ...tokenCells(s), money(s.cost), share(s.cost, total.cost)];
+        return [task, round, s.agents, ...tokenCells(s), money(s.cost), share(s.cost, total.cost), observed(agents.filter((a) => taskRound(a) === k)).join(',') || '-'];
       })),
     ...(untaggedLines(agents).length ? ['', ...untaggedLines(agents)] : []),
+    ...(setting ? ['', '## Worker setting', ...setting.lines] : []),
     '',
     '## Estimate vs actual',
     ...(estimateRows.length === 0 ? ['No task rows.'] : [
@@ -249,5 +291,5 @@ export async function buildReport(itemDir, { close = false, judgeItem, claudeHom
 
   const file = out ?? path.join(itemDir, 'METRICS-REPORT.md');
   fs.writeFileSync(file, md);
-  return { markdown: md, file };
+  return { markdown: md, file, setting };
 }

@@ -15,7 +15,7 @@ import { isStartTime, writeBaselines } from './baseline.mjs';
 const USAGE = [
   'usage: node metrics.mjs session <session-id|file.jsonl> [--claude-home <dir>] [--json] [--check-cost]',
   '       node metrics.mjs record <item-dir> <kind> key=value ...',
-  '       node metrics.mjs report <item-dir> [--close] [--judge-item <name>] [--claude-home <dir>] [--out <file>]',
+  '       node metrics.mjs report <item-dir> [--close] [--judge-item <name>] [--claude-home <dir>] [--out <file>] [--plan <plan.md>]',
   '       node metrics.mjs history [--json] [--root <items-root>] [--claude-home <dir>]',
   '       node metrics.mjs estimate <plan.md|tasks.json> [--json] [--header] [--root <items-root>] [--claude-home <dir>]',
   '       node metrics.mjs estimate <plan.md> --record <item-dir> --task <id> --type <type> [--row <Tn>] [--base <sha>] [--risk <normal|high>]',
@@ -52,7 +52,7 @@ async function session(args) {
 async function report(args) {
   const opts = {};
   let dir;
-  const value = { '--judge-item': 'judgeItem', '--claude-home': 'claudeHome', '--out': 'out' };
+  const value = { '--judge-item': 'judgeItem', '--claude-home': 'claudeHome', '--out': 'out', '--plan': 'plan' };
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--close') opts.close = true;
     else if (Object.hasOwn(value, args[i])) {
@@ -64,7 +64,11 @@ async function report(args) {
     else dir = args[i];
   }
   if (!dir) { console.error(USAGE); return 1; }
-  try { console.log(`wrote ${(await buildReport(dir, opts)).file}`); return 0; } catch (e) { console.error(e.message); return 1; }
+  try {
+    const { file, setting } = await buildReport(dir, opts);
+    console.log([`wrote ${file}`, ...(setting?.lines ?? [])].join('\n'));
+    return setting && !setting.ok ? 1 : 0;
+  } catch (e) { console.error(e.message); return 1; }
 }
 
 async function history(args) {

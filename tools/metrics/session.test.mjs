@@ -630,3 +630,36 @@ test('config: the 5.6 models have a price, and no fast price', () => {
     assert.equal(costOf(model, tokens, 'fast', prices), null, model);
   }
 });
+
+const withEffort = (line, effort) => JSON.stringify({ ...JSON.parse(line), effort });
+// One agent line per effort given; undefined is a line that has none.
+const effortLines = (...efforts) => efforts.map((e, i) => withEffort(asst(`e${i}`, OPUS, { input: 1 }), e));
+async function effortOf(t, ...efforts) {
+  const { file } = makeSession(t, [asst('m1', OPUS, { input: 1 })], { agents: { a1: { lines: effortLines(...efforts) } } });
+  return (await readSession(file)).agents.find((x) => x.id === 'a1').effort;
+}
+
+test('boundary: majority line effort wins', async (t) => {
+  assert.equal(await effortOf(t, 'low', 'low', 'low', 'high'), 'low');
+  assert.equal(await effortOf(t, 'high', 'low', undefined, undefined, undefined), 'low');
+});
+
+test('boundary: effort tie takes the later', async (t) => {
+  assert.equal(await effortOf(t, 'low', 'low', 'high', 'high'), 'high');
+  assert.equal(await effortOf(t, 'high', 'high', 'low', 'low'), 'low');
+  assert.equal(await effortOf(t, 'low', 'high', 'high', 'low'), 'low');
+});
+
+test('boundary: agent without effort lines is null', async (t) => {
+  assert.equal(await effortOf(t, undefined, undefined), null);
+});
+
+test('boundary: named model from meta', (t) => {
+  const metas = { a1: { launchedOnNamedModel: true }, a2: { modelNotNamed: true }, a3: { launchedWithDefaults: true }, a4: {} };
+  const agents = Object.fromEntries(Object.entries(metas).map(([id, meta]) => [id, { lines: [withEffort(asst(id, OPUS, { input: 1 }), 'high')], meta: JSON.stringify({ agentType: 'worker', ...meta }) }]));
+  const { home, id } = makeSession(t, [asst('m1', OPUS, { input: 1 })], { agents });
+  const r = cli('session', id, '--claude-home', home, '--json');
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(JSON.parse(r.stdout).agents.map((a) => [a.id, a.namedModel, a.effort]),
+    [['main', null, null], ['a1', true, 'high'], ['a2', false, 'high'], ['a3', false, 'high'], ['a4', null, 'high']]);
+});
