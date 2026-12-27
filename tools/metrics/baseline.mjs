@@ -16,7 +16,7 @@ const LINKED = `metrics/${NAME} is a link`;
 // An error about the baseline itself: the hook also logs it, so that an item left unjudged leaves a lasting record.
 const broken = (message) => Object.assign(new Error(message), { baseline: true });
 // The rows that say a finished task was worked on again.
-const REWORK = ['audit', 'correction', 'owner-correction'];
+export const REWORK = ['audit', 'correction', 'owner-correction'];
 const ITEM_FOLDER = /^\d{3} - /;
 
 const TIME = /^(\d{4}-\d{2}-\d{2})T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/;
@@ -162,13 +162,15 @@ function firstBaseline(counts, { since, ledger, exempt }) {
 
 // The baseline brought up to the board. An id first seen done gets a count of 0. A count comes down only while a row of the
 // id is still there and not done: a row that left the board whole says nothing. A new open row of a finished id sets the time
-// it was seen.
+// it was seen. That time goes when the open row ends dropped, as nothing was delivered again; no count of the rows at the
+// reopening is kept, so an id that already had an older dropped row loses it even when the open row ends done.
 function advance({ since, done, open, reopened }, counts, ledger) {
   const known = { ...Object.fromEntries(Object.keys(counts.done).map((id) => [id, 0])), ...done };
   const lowered = Object.fromEntries(Object.entries(known).map(([id, n]) => [id, at(counts.open, id) || at(counts.dropped, id) ? Math.min(n, at(counts.done, id)) : n]));
   const now = new Date().toISOString();
   const seen = Object.entries(counts.open).filter(([id, n]) => n > at(open, id) && (Object.hasOwn(known, id) || closed(ledger, id))).map(([id]) => [id, now]);
-  return { since, done: lowered, open: counts.open, reopened: { ...reopened, ...Object.fromEntries(seen) } };
+  const kept = Object.entries(reopened).filter(([id]) => !(at(open, id) && !at(counts.open, id) && at(counts.dropped, id)));
+  return { since, done: lowered, open: counts.open, reopened: Object.fromEntries([...kept, ...seen]) };
 }
 
 // Proof that an id was done before the start, for an item with no usable baseline: a close row written before it, and no row

@@ -2038,6 +2038,8 @@ const noEstimate = (w, id = 'T1') => gapOf(w, id, 'no estimate in minutes', `tas
 const noAudit = (w, id = 'T1') => gapOf(w, id, 'no audit row', `audit task='${id}' round=1 auditor=validator reported=<n> unique=<n> confirmed=<n> refuted=<n> unproven=<n>`);
 const noCodex = (w, id = 'T1') => gapOf(w, id, 'no codex row', `codex task='${id}' round=<n> log=<file>`);
 const bothGaps = (w, id = 'T1') => [noEstimate(w, id), noAudit(w, id), METRICS_LAST];
+// A reopened task is a new delivery: the lesson and the measure of the first one no longer count.
+const reopenedGaps = (w, id = 'T1') => [noEstimate(w, id), noAudit(w, id), noLesson(w, id), noMeasure(w, id)];
 
 // An old Updated date: no close row is written, and the metrics rule never reads that cell.
 const mrow = (id, state, detail = 'first note') => `| ${id} Export | ${state} | \`npm test\` | ${detail} | 2000-01-01 |`;
@@ -2045,15 +2047,29 @@ const ledgerRow = (kind, id, fields = {}) => ({ kind, time: stamp, task: id, ...
 const taskEntry = (id = 'T1', wallMs = 60000, extra = {}) => ledgerRow('task', id, { type: 'tool', estimate: { activeMs: null, wallMs, tokens: null, costUsd: null }, ...extra });
 const auditEntry = (id = 'T1', auditor = 'validator') => ledgerRow('audit', id, { round: 1, auditor, reported: 0, unique: 0, confirmed: 0, refuted: 0, unproven: 0 });
 const codexEntry = (id = 'T1') => ledgerRow('codex', id, { round: 1, log: 'x.log', tokens: 1 });
+const measureEntry = (id = 'T1', fields = {}) => ledgerRow('measure', id, {
+  wallMs: 1, activeMs: 1, tokens: 1, costUsd: 1, validatorTokens: 1, validatorCostUsd: 1, codexTokens: 1, rounds: 1, reported: 0, confirmed: 0,
+  sessions: 1, missingSessions: 0, doneRows: 1, reasons: {}, ...fields,
+});
 
 // An item of the session (its ledger holds the session row) with both audit reports of T1 and T2, so only the metrics
 // rule can refuse. Each task of the rows already has its lesson, dated long before any start, so that a case shows only the
-// rows it leaves out; lessons: false leaves them out too.
-function metricsWorld(t, { rows = [mrow('T1', 'done')], ledger = [], name = ALPHA, lessons = true } = {}) {
+// rows it leaves out; lessons: false leaves them out too. Each also has its measure, unless measures is false: dated long
+// ago for a task whose rows are all from before the start, so that it stays done before it, and far ahead for any other, so
+// that no row a case records makes it stale.
+function metricsWorld(t, { rows = [mrow('T1', 'done')], ledger = [], name = ALPHA, lessons = true, measures = true } = {}) {
   const w = closeWorld(t);
   const dir = w.item(name, { rows, sessions: ['sess-1'] });
-  const ids = lessons ? [...new Set(rows.map((r) => /^\| (T\d+|GRD-PUSH) /.exec(r)?.[1]).filter(Boolean))] : [];
-  const seeded = [...ids.map((id) => at('2000-01-01T00:00:00.000Z', ledgerRow('lesson', id, { note: 'none' }))), ...ledger];
+  const ids = [...new Set(rows.map((r) => /^\| (T\d+|GRD-PUSH) /.exec(r)?.[1]).filter(Boolean))];
+  const measuredAt = (id) => {
+    const mine = ledger.filter((r) => r.task === id);
+    return mine.length && mine.every((r) => r.time < START) ? '2000-01-01T00:00:00.000Z' : '2999-01-01T00:00:00.000Z';
+  };
+  const seeded = [
+    ...(lessons ? ids : []).map((id) => at('2000-01-01T00:00:00.000Z', ledgerRow('lesson', id, { note: 'none' }))),
+    ...ledger,
+    ...(measures ? ids : []).map((id) => at(measuredAt(id), measureEntry(id, { doneRows: 99 }))),
+  ];
   if (seeded.length) fs.appendFileSync(ledgerFile(dir), seeded.map((r) => JSON.stringify(r)).join('\n') + '\n');
   fs.mkdirSync(path.join(dir, 'audits'));
   for (const f of ['T1-validator.md', 'T1-codex.md', 'T2-validator.md', 'T2-codex.md']) fs.writeFileSync(path.join(dir, 'audits', f), 'ok');
@@ -2433,7 +2449,7 @@ test('gate baseline: an open task with an old close row is refused when it turns
   silent(stopAt(w));
   assert.deepEqual(baselineOf(w), { since: START, done: {}, open: { T1: 1 }, reopened: { T1: START } });
   writeBoard(w, mrow('T1', 'done'));
-  refusedWith(stopAt(w), bothGaps(w));
+  refusedWith(stopAt(w), [...reopenedGaps(w), METRICS_LAST]);
 });
 
 test('gate baseline: a repeated id is refused when one more of its rows is done, not when an open row changes state or another is open', (t) => {
@@ -2448,7 +2464,7 @@ test('gate baseline: a repeated id is refused when one more of its rows is done,
   writeBoard(w, mrow('T1', 'done'), mrow('T1', 'done', 'second'), mrow('T1', 'blocked', 'third'));
   silent(stopAt(w));
   writeBoard(w, mrow('T1', 'done'), mrow('T1', 'done', 'second'));
-  refusedWith(stopAt(w), bothGaps(w));
+  refusedWith(stopAt(w), [...reopenedGaps(w), METRICS_LAST]);
 });
 
 test('gate baseline: a reopened task lowers the count, gets its reopened time once and is refused when done again', (t) => {
@@ -2466,17 +2482,17 @@ test('gate baseline: a reopened task lowers the count, gets its reopened time on
   silent(stopAt(w, calls));
   assert.deepEqual(baselineOf(w).reopened, reopened);
   writeBoard(w, mrow('T1', 'done'), mrow('T2', 'done'));
-  refusedWith(stopAt(w, calls), bothGaps(w));
+  refusedWith(stopAt(w, calls), [...reopenedGaps(w), METRICS_LAST]);
   // A done row that is dropped lowers the count too, and gets no reopened time.
   writeBoard(w, mrow('T1', 'done'), mrow('T2', 'dropped'));
-  refusedWith(stopAt(w, calls), bothGaps(w));
+  refusedWith(stopAt(w, calls), [...reopenedGaps(w), METRICS_LAST]);
   assert.deepEqual([baselineOf(w).done, baselineOf(w).reopened], [{ T1: 0, T2: 0 }, reopened]);
   writeBoard(w, mrow('T1', 'done'), mrow('T2', 'done'));
-  refusedWith(stopAt(w, calls), [...bothGaps(w).slice(0, 2), ...bothGaps(w, 'T2')]);
+  refusedWith(stopAt(w, calls), [...reopenedGaps(w), ...bothGaps(w, 'T2')]);
 });
 
 test('gate baseline: an audit, correction or owner-correction row after the start puts an old task in scope', async (t) => {
-  const cases = [[auditEntry(), (w) => [noEstimate(w), METRICS_LAST]], [ledgerRow('correction', 'T1', { round: 2 }), (w) => [...bothGaps(w).slice(0, 2), emptyLesson(w, 'correction'), METRICS_LAST]]];
+  const cases = [[auditEntry(), (w) => [noEstimate(w), measureGap(w, 'the measure row is older than the last audit row'), METRICS_LAST]], [ledgerRow('correction', 'T1', { round: 2 }), (w) => [...bothGaps(w).slice(0, 2), emptyLesson(w, 'correction'), measureGap(w, 'the measure row is older than the last correction row'), METRICS_LAST]]];
   for (const [entry, gaps] of cases) {
     const w = metricsWorld(t, { ledger: [closedBefore()] });
     silent(stopAt(w));
@@ -2832,7 +2848,7 @@ test('gate baseline: an old task reopened and finished again is refused whatever
       assert.deepEqual(rawLines(reopened), before ? [ignoredLine(why)] : []);
       if (!before) spoil(w);
       writeBoard(w, mrow('T1', 'done'));
-      refusedWith(stopAt(w), [ignoredLine(why), ...bothGaps(w)]);
+      refusedWith(stopAt(w), [ignoredLine(why), ...reopenedGaps(w), METRICS_LAST]);
     }
   }
 });
@@ -2841,7 +2857,7 @@ test('gate baseline: a damaged baseline row is printed and logged, and the item 
   const w = metricsWorld(t);
   refusedWith(stopAt(w), bothGaps(w));
   fs.appendFileSync(ledgerFile(w.dir), `${JSON.stringify({ kind: 'baseline', time: AFTER, since: START, done: { T1: 1.5 }, open: {}, reopened: {} })}\n`);
-  const line = `task-close-check: metrics of ${ALPHA}: baseline row damaged at ledger line 4`;
+  const line = `task-close-check: metrics of ${ALPHA}: baseline row damaged at ledger line 5`;
   refusedWith(stopAt(w), [line, ...bothGaps(w)]);
   refusedWith(stopAt(w), [line, ...bothGaps(w)]);
   assert.deepEqual(metricsLog(w).filter((x) => x.task === '-'), [logRow(line)]);
@@ -3041,4 +3057,104 @@ test('metrics gate: the printed estimate command, filled in, clears the gap, wit
     assert.equal(ran.status, 0, ran.stderr);
     silent(runMetrics(w));
   }
+});
+
+// The measure row: every other row of the task is there, dated after the start of the rule, so only the measure can be wrong.
+const measureGap = (w, what, id = 'T1') => `task-close-check: metrics of ${id} in ${ALPHA} missing: ${what}: run node '${METRICS_TOOL}' measure '${slashed(w.dir)}' --task '${id}'`;
+const noMeasure = (w, id = 'T1') => measureGap(w, 'no measure row', id);
+// The fixture rows are stamped now, so the times of these tests count from there.
+const later = (minutes) => new Date(Date.parse(stamp) + minutes * 60000).toISOString();
+const fullRows = () => [taskEntry(), auditEntry(), at(AFTER, ledgerRow('lesson', 'T1', { note: 'dropped:a one-off slip' }))];
+const measureWorld = (t, rows = [], options = {}) => metricsWorld(t, { lessons: false, measures: false, ledger: [...fullRows(), ...rows], ...options });
+
+test('measure gate: a task with every row but the measure is refused with the command that measures it', (t) => {
+  const w = measureWorld(t);
+  refusedWith(runMetrics(w), [noMeasure(w), METRICS_LAST]);
+  assert.deepEqual(metricsLog(w), [metricsRow('enforce', noMeasure(w))]);
+  // The printed line clears the gap. Its home is a fixture with no transcript, so the row holds that as its reason.
+  const home = emptyDir(t);
+  fs.mkdirSync(path.join(home, '.claude', 'projects'), { recursive: true });
+  const command = noMeasure(w).split(': run ')[1];
+  const ran = spawnSync(findBash(), ['-c', command], { cwd: emptyDir(t), encoding: 'utf8', env: { ...process.env, HOME: home, USERPROFILE: home } });
+  assert.equal(ran.status, 0, ran.stderr);
+  silent(runMetrics(w));
+});
+
+test('measure gate: a measure older than an audit, correction or owner-correction row is refused and names the latest kind', (t) => {
+  const reworked = { audit: auditEntry(), correction: ledgerRow('correction', 'T1', { round: 2 }), 'owner-correction': ledgerRow('owner-correction', 'T1', { note: 'keep the old header' }) };
+  for (const [kind, row] of Object.entries(reworked)) {
+    const w = measureWorld(t, [at(later(1), measureEntry()), at(later(2), row)]);
+    refusedWith(runMetrics(w), [measureGap(w, `the measure row is older than the last ${kind} row`), METRICS_LAST]);
+  }
+  // Of two later rows the latest one is named, wherever it stands.
+  const two = measureWorld(t, [at(later(1), measureEntry()), at(later(3), reworked.correction), at(later(2), reworked.audit)]);
+  refusedWith(runMetrics(two), [measureGap(two, 'the measure row is older than the last correction row'), METRICS_LAST]);
+  // At equal times the place in the ledger tells which came first.
+  const after = measureWorld(t, [at(later(1), measureEntry()), at(later(1), reworked.audit)]);
+  refusedWith(runMetrics(after), [measureGap(after, 'the measure row is older than the last audit row'), METRICS_LAST]);
+  silent(runMetrics(measureWorld(t, [at(later(1), reworked.audit), at(later(1), measureEntry())])));
+  // A new measure clears the gap.
+  appendLedger(two, at(later(4), measureEntry()));
+  silent(runMetrics(two));
+});
+
+test('measure gate: a measure taken with fewer done rows than the board has is refused', (t) => {
+  const rows = [mrow('T1', 'done'), mrow('T1', 'done', 'second')];
+  const w = measureWorld(t, [at(later(1), measureEntry('T1', { doneRows: 1 }))], { rows });
+  refusedWith(runMetrics(w), [measureGap(w, 'the measure row was taken before the row was done'), METRICS_LAST]);
+  silent(runMetrics(measureWorld(t, [at(later(1), measureEntry('T1', { doneRows: 2 }))], { rows })));
+});
+
+test('measure gate: a null with no reason is a bad line that counts as no row, and the gap names the field', async (t) => {
+  const w = measureWorld(t, [at(later(1), measureEntry('T1', { tokens: null }))]);
+  refusedWith(runMetrics(w), [noMeasure(w), METRICS_LAST]);
+  const { readLedger } = await import('../../tools/metrics/ledger.mjs');
+  assert.deepEqual(readLedger(w.dir).errors.map((e) => e.message), ['bad value: null tokens needs a reason']);
+  // The reader drops such a row, so the text for it is asked of the rule itself.
+  const { metricsGaps } = await import('../../tools/compliance/compliance.mjs');
+  const gaps = metricsGaps(w.dir, 'T1', { ledger: [...fullRows(), at(later(1), measureEntry('T1', { tokens: null }))], tool: METRICS_TOOL, doneRows: 1 });
+  assert.deepEqual(gaps, [`the measure row has no reason for null tokens: run node '${METRICS_TOOL}' measure '${slashed(w.dir)}' --task 'T1'`]);
+});
+
+test('measure gate: a null with a reason passes', (t) => {
+  const reasons = { tokens: 'transcripts gone: 1 of 1', doneRows: 'not counted' };
+  const w = measureWorld(t, [at(later(1), measureEntry('T1', { tokens: null, doneRows: null, reasons }))]);
+  silent(runMetrics(w));
+  assert.deepEqual(metricsLog(w), []);
+});
+
+test('measure gate: a close row written after the measure does not make it stale', (t) => {
+  const w = measureWorld(t, [at(later(1), measureEntry()), at(later(2), ledgerRow('close', 'T1'))]);
+  silent(runMetrics(w));
+  assert.deepEqual(metricsLog(w), []);
+});
+
+test('measure gate: a reopened task is asked again for its audit, lesson and measure, not for its estimate', (t) => {
+  // The first delivery's measure is dated before the reopening, like every other row of it.
+  const w = measureWorld(t, [measureEntry()]);
+  silent(stopAt(w));
+  writeBoard(w, mrow('T1', 'pending'));
+  silent(stopAt(w));
+  writeBoard(w, mrow('T1', 'done'));
+  const lesson = gapOf(w, 'T1', 'no lesson row', `lesson task='T1' 'note=<none, kaizen:FILE, project:FILE or dropped:REASON>'`);
+  refusedWith(stopAt(w), [noAudit(w), lesson, noMeasure(w), METRICS_LAST]);
+  // Rows written after the reopening count.
+  appendLedger(w, { ...auditEntry(), time: new Date().toISOString() }, { ...ledgerRow('lesson', 'T1', { note: 'none' }), time: new Date().toISOString() }, { ...measureEntry(), time: new Date().toISOString() });
+  silent(stopAt(w));
+});
+
+test('measure gate: with a signal and no lesson row the suggested command does not offer none', (t) => {
+  const w = metricsWorld(t, { lessons: false, ledger: [taskEntry(), auditEntry(), ledgerRow('owner-correction', 'T1', { note: 'keep the old header' })] });
+  refusedWith(runMetrics(w), [gapOf(w, 'T1', 'no lesson row', `lesson task='T1' 'note=<kaizen:FILE, project:FILE or dropped:REASON>'`), METRICS_LAST]);
+});
+
+test('measure gate: a second row that ends dropped clears the reopened time', (t) => {
+  const w = measureWorld(t, [measureEntry()]);
+  silent(stopAt(w));
+  writeBoard(w, mrow('T1', 'done'), mrow('T1', 'pending', 'second'));
+  silent(stopAt(w));
+  assert.deepEqual(Object.keys(baselineOf(w).reopened), ['T1']);
+  writeBoard(w, mrow('T1', 'done'), mrow('T1', 'dropped', 'second'));
+  silent(stopAt(w));
+  assert.deepEqual(baselineOf(w).reopened, {});
 });

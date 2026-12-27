@@ -26,10 +26,10 @@
 // with KAIZEN_COMPLIANCE=off the whole step (README sync and checks) is skipped. The same step checks the closing record of
 // a Change: when the latest lane line of the transcript says Change and a commit follows it, the last `kaizen-close` block
 // written after the last commit must be valid (see changeRecordGap).
-// Last, the metrics rule (see metricsStep): every done row of the items of this session needs its estimate and audit rows in
-// the ledger, whatever tool wrote the board, unless the baseline of its item says it was done before the rule started (see
-// tools/metrics/baseline.mjs). It ships in log mode (one log line per gap, nothing printed); enforced, a session that worked
-// on the row exits 2 with the command that records each missing row.
+// Last, the metrics rule (see metricsStep): every done row of the items of this session needs its estimate, audit, lesson
+// and measure rows in the ledger, and a codex row when Codex audited, whatever tool wrote the board, unless the baseline of
+// its item says it was done before the rule started (see tools/metrics/baseline.mjs). It ships in log mode (one log line per
+// gap, nothing printed); enforced, a session that worked on the row exits 2 with the command that writes each missing row.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -597,7 +597,8 @@ async function metricsStep() {
         const turned = turnedDone(board, cols, idOf, boardEdits.filter((e) => !e.failed && realOrNull(path.dirname(e.key)) === real));
         for (const [id, doneRows] of done) {
           if (!inScope(id, { count: doneRows, baseline, ledger })) continue;
-          const gaps = metricsGaps(dir, id, { ledger, tool, doneRows });
+          const reopened = Object.hasOwn(baseline.reopened, id) ? baseline.reopened[id] : undefined;
+          const gaps = metricsGaps(dir, id, { ledger, tool, doneRows, reopened });
           if (!gaps.length) continue;
           // Without the transcript nothing says who worked on the row.
           const mine = !transcriptError && (turned.has(id) || namedInCalls(id));

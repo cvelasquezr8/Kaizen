@@ -86,6 +86,24 @@ test('a second reopening takes the time it is seen', (t) => {
   assert.ok(Date.parse(stop(dir).baseline.reopened.T1) > Date.parse(first));
 });
 
+test('a reopened time is cleared when the open row ends dropped, and kept when it ends done, is still open or leaves the board whole', (t) => {
+  const first = row('T1', 'done');
+  const cases = [
+    ['ends dropped', [first, row('T1', 'dropped')], []],
+    ['ends done', [first, row('T1', 'done')], ['T1']],
+    ['still open', [first, row('T1', 'blocked'), row('T1', 'dropped')], ['T1']],
+    ['leaves the board', [first], ['T1']],
+  ];
+  for (const [what, rows, kept] of cases) {
+    const dir = item(t, [first], [closeRow('T1')]);
+    stop(dir);
+    writeBoard(dir, first, row('T1', 'pending'));
+    assert.deepEqual(reopenedIds(dir), ['T1'], what);
+    writeBoard(dir, ...rows);
+    assert.deepEqual(reopenedIds(dir), kept, what);
+  }
+});
+
 test('at the first write a finished id with an open row gets the start, close row or not', (t) => {
   const dir = item(t, [row('T1', 'done'), row('T1', 'pending')]);
   assert.deepEqual(stop(dir).baseline.reopened, { T1: START });
