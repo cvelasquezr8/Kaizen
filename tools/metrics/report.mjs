@@ -3,12 +3,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { readSession, loadConfig, untaggedLines } from './session.mjs';
-import { readLedger, actualWallMs } from './ledger.mjs';
+import { readLedger, actualWallMs, MEASURE_FIELDS } from './ledger.mjs';
 import { taskScores, firstPassYield } from './score.mjs';
 import { home as defaultJudgeHome } from '../judge/judge.mjs';
 import { errorPct, calibrationRows, percentile, dur } from './estimate.mjs';
 import { findingStats, formatFindings } from './findings.mjs';
 import { runStats, formatRuns } from './runs.mjs';
+import { signalsOf } from '../compliance/compliance.mjs';
 
 const TOKENS = ['input', 'output', 'cache_read', 'cache_write_5m', 'cache_write_1h'];
 const JUDGE_NAME = /^[A-Za-z0-9][A-Za-z0-9._ -]*$/;
@@ -46,6 +47,31 @@ function ledgerLines(itemDir) {
   let raw;
   try { raw = fs.readFileSync(path.join(itemDir, 'metrics', 'ledger.jsonl'), 'utf8'); } catch { return []; }
   return raw.replace(/^\uFEFF/, '').split(/\r?\n/).flatMap((l, i) => { try { return [[i + 1, JSON.parse(l)]]; } catch { return []; } });
+}
+
+// Lesson coverage of the tasks that had a signal, and what the measures could not read, per field and reason. The latest
+// lesson and measure row of a task is the one that counts.
+function coverage(rows, yieldLine) {
+  const latest = (kind) => new Map(rows.filter((r) => r.kind === kind).map((r) => [r.task, r]));
+  const lessons = latest('lesson');
+  const signalled = [...new Set(rows.map((r) => r.task).filter((t) => t !== undefined))].filter((t) => signalsOf(rows, t).length);
+  const forms = signalled.map((t) => lessons.get(t)?.note.split(':')[0]);
+  const count = (...wanted) => forms.filter((f) => wanted.includes(f)).length;
+  const covered = count('kaizen', 'project');
+  const dropped = count('dropped');
+  const ofSignalled = (n) => pct((n / signalled.length) * 100);
+  const measures = [...latest('measure').values()];
+  const nulls = MEASURE_FIELDS.flatMap((field) => {
+    // A reason is free text: one line, so that it cannot open a heading or a row.
+    const why = measures.filter((m) => m[field] === null).map((m) => m.reasons[field].replace(/\s+/g, ' ').trim());
+    if (!why.length) return [];
+    const reasons = [...new Set(why)].sort(natural).map((w) => `${cell(w)} x${why.filter((x) => x === w).length}`);
+    return [`${field}: ${why.length} null (${reasons.join(', ')})`];
+  });
+  const share = signalled.length
+    ? `${covered}/${signalled.length} (${ofSignalled(covered)}), dropped ${dropped} (${ofSignalled(dropped)})`
+    : 'n/a';
+  return [`Lesson coverage of signals: ${share}`, yieldLine, `Tasks measured: ${measures.length}`, ...nulls];
 }
 
 // Last value per task from the judge score table; only called at item close.
@@ -95,6 +121,7 @@ export async function buildReport(itemDir, { close = false, judgeItem, claudeHom
   const judge = close ? readJudge(judgeHome ?? defaultJudgeHome(), judgeItem ?? itemName) : null;
   const judgeCell = (task) => (!close ? 'hidden until close' : judge?.get(task) ?? 'no scores');
   const yieldValue = firstPassYield(rows);
+  const yieldLine = `First-pass yield: ${yieldValue === null ? 'n/a' : pct(yieldValue * 100)}`;
   const top = (groups, name) => table([name, 'Tokens', 'Cost', 'Share'],
     [...groups].sort(([, a], [, b]) => (b.cost ?? -1) - (a.cost ?? -1)).slice(0, 5).map(([k, s]) => [k, num(allTokens(s)), money(s.cost), share(s.cost, total.cost)]));
 
@@ -196,7 +223,10 @@ export async function buildReport(itemDir, { close = false, judgeItem, claudeHom
     '## First-pass yield',
     'Tasks with 0 confirmed findings in round 1 / tasks audited in round 1.',
     '',
-    `First-pass yield: ${yieldValue === null ? 'n/a' : pct(yieldValue * 100)}`,
+    yieldLine,
+    '',
+    '## Metrics coverage',
+    ...coverage(rows, yieldLine),
     '',
     '## Where tokens went',
     top(roles, 'Role'),

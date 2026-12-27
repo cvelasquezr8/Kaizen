@@ -26,6 +26,9 @@ Confirmed findings, rounds, escaped defects, the 0-100 score, RED, GREEN, tests 
 ## First-pass yield
 Tasks with 0 confirmed findings in round 1 / tasks audited in round 1.
 
+## Metrics coverage
+`Lesson coverage of signals: <n>/<m> (<p>%), dropped <d> (<q>%)`, or `n/a` when no task had a signal (a confirmed finding, a correction or an owner correction): `<m>` tasks had one, `<n>` of them have a `kaizen` or `project` lesson and `<d>` a `dropped` one (`<p>` and `<q>` are their shares of `<m>`). Then `First-pass yield: <p>%`, `Tasks measured: <n>` and one line per measured field with nulls: `<field>: <n> null (<reason> x<k>, ...)`. The latest lesson and measure row of a task counts.
+
 ## Where tokens went
 Top 5 roles and top 5 tasks by cost share.
 

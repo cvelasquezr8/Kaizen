@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildReport } from './report.mjs';
-import { record, readLedger } from './ledger.mjs';
+import { record, readLedger, MEASURE_FIELDS } from './ledger.mjs';
 import { readHistory } from './history.mjs';
 import { taskScores, firstPassYield } from './score.mjs';
 import { loadConfig } from './session.mjs';
@@ -14,7 +14,7 @@ import { buildWeek } from './week.mjs';
 
 const metrics = fileURLToPath(new URL('./metrics.mjs', import.meta.url));
 const template = fileURLToPath(new URL('../../templates/metrics-report.md', import.meta.url));
-const SECTIONS = ['Totals', 'Per session', 'Per role', 'Per task and round', 'Estimate vs actual', 'Codex', 'Quality per task', 'First-pass yield', 'Where tokens went', 'Which steps paid off', 'Score formula'];
+const SECTIONS = ['Totals', 'Per session', 'Per role', 'Per task and round', 'Estimate vs actual', 'Codex', 'Quality per task', 'First-pass yield', 'Metrics coverage', 'Where tokens went', 'Which steps paid off', 'Score formula'];
 const OPUS = 'claude-opus-5-5';
 const SONNET = 'claude-sonnet-5-5';
 
@@ -580,6 +580,11 @@ Tasks with 0 confirmed findings in round 1 / tasks audited in round 1.
 
 First-pass yield: 0.0%
 
+## Metrics coverage
+Lesson coverage of signals: 0/1 (0.0%), dropped 0 (0.0%)
+First-pass yield: 0.0%
+Tasks measured: 0
+
 ## Where tokens went
 | Role | Tokens | Cost | Share |
 | --- | --- | --- | --- |
@@ -636,7 +641,10 @@ test('with finding rows the report gains a Findings section between Which steps 
   assert.match(text, /^T7 r1: 3 reported, 2 unique, 1 confirmed, 1 refuted, 0 unproven, 0 unverified$/m);
   assert.match(text, /^\| codex \| 2 \| 2 \| 1 \| 1 \| 0 \| 0 \| 50\.0% \|$/m);
   assert.match(text, /^problems: 0$/m);
-  assert.equal(volatile(markdown.replace(/^## Findings\n[\s\S]*?(?=^## )/m, '')), volatile(plain));
+  // A confirmed finding is a signal, so the coverage counts one more task; nothing else changes.
+  assert.match(section(markdown, 'Metrics coverage'), /^Lesson coverage of signals: 0\/2 \(0\.0%\), dropped 0 \(0\.0%\)$/m);
+  const rest = (md) => volatile(md.replace(/^## (?:Findings|Metrics coverage)\n[\s\S]*?(?=^## )/gm, ''));
+  assert.equal(rest(markdown), rest(plain));
 });
 
 test('finding rows change no other number: history, task scores and first-pass yield stay the same', async (t) => {
@@ -723,4 +731,70 @@ test('a ledger with only a task row has no Runs section', async (t) => {
   const { markdown } = await buildReport(item, { claudeHome: home });
   assert.doesNotMatch(markdown, /^## Runs$/m);
   assert.doesNotMatch(markdown, /launches,/);
+});
+
+// An item that holds only a ledger, written by hand: the rows stand for work already recorded.
+function ledgerItem(t, ledger) {
+  const base = scratch(t);
+  const item = path.join(base, '043 Coverage item');
+  fs.mkdirSync(path.join(item, 'metrics'), { recursive: true });
+  fs.writeFileSync(path.join(item, 'metrics', 'ledger.jsonl'), ledger.map((r) => JSON.stringify({ time: '2026-12-20T10:00:00.000Z', ...r })).join('\n') + '\n');
+  return { item, home: path.join(base, 'claude') };
+}
+async function coverage(t, ledger) {
+  const { item, home } = ledgerItem(t, ledger);
+  const { markdown } = await buildReport(item, { claudeHome: home });
+  return section(markdown, 'Metrics coverage').split('\n').filter(Boolean);
+}
+const corrected = (task) => ({ kind: 'correction', task, round: 2 });
+const lesson = (task, note) => ({ kind: 'lesson', task, note });
+const audited = (task, confirmed) => ({ kind: 'audit', task, round: 1, auditor: 'validator', reported: confirmed, unique: confirmed, confirmed, refuted: 0, unproven: 0 });
+const measured = (task, nulls = {}) => ({
+  kind: 'measure', task,
+  ...Object.fromEntries(MEASURE_FIELDS.map((f) => [f, Object.hasOwn(nulls, f) ? null : 1])),
+  reasons: nulls,
+});
+
+test('coverage: a task with a signal is covered by a kaizen or project lesson, and dropped is counted apart', async (t) => {
+  const lines = await coverage(t, [
+    corrected('T1'), lesson('T1', 'kaizen:one.md'),
+    { kind: 'owner-correction', task: 'T2', note: 'wrong total' }, lesson('T2', 'project:notes.md'),
+    { kind: 'finding', task: 'T3', round: 1, id: 'F1', sources: 'validator:1', verdict: 'CONFIRMED' }, lesson('T3', 'dropped: one-off'),
+    audited('T4', 1), lesson('T4', 'none'),
+    corrected('T5'),
+    audited('T6', 0), lesson('T6', 'kaizen:six.md'),
+  ]);
+  assert.deepEqual(lines, ['Lesson coverage of signals: 2/5 (40.0%), dropped 1 (20.0%)', 'First-pass yield: 50.0%', 'Tasks measured: 0']);
+});
+
+test('coverage: with no signal the lesson coverage is n/a', async (t) => {
+  const lines = await coverage(t, [
+    lesson('T1', 'none'),
+    { kind: 'finding', task: 'T2', round: 1, id: 'F1', sources: 'validator:1', verdict: 'REFUTED' },
+  ]);
+  assert.deepEqual(lines, ['Lesson coverage of signals: n/a', 'First-pass yield: n/a', 'Tasks measured: 0']);
+});
+
+test('coverage: the latest lesson row of a task counts', async (t) => {
+  const lines = await coverage(t, [
+    corrected('T1'), lesson('T1', 'none'), lesson('T1', 'kaizen:one.md'),
+    corrected('T2'), lesson('T2', 'project:two.md'), lesson('T2', 'dropped:no repeat'),
+    corrected('T3'), lesson('T3', 'kaizen:three.md'), lesson('T3', 'none'),
+  ]);
+  assert.equal(lines[0], 'Lesson coverage of signals: 1/3 (33.3%), dropped 1 (33.3%)');
+});
+
+test('coverage: nulls are counted per field and reason over the latest measure row of each task', async (t) => {
+  const lines = await coverage(t, [
+    measured('T1', { tokens: 'superseded', wallMs: 'superseded' }),
+    measured('T1', { costUsd: 'no price for x', codexTokens: 'Codex did not audit' }),
+    measured('T2', { costUsd: 'no price for x', codexTokens: 'Codex did not audit' }),
+    measured('T3', { codexTokens: 'log a|b\r\n## lost' }),
+    measured('T4'),
+  ]);
+  assert.deepEqual(lines.slice(2), [
+    'Tasks measured: 4',
+    'costUsd: 2 null (no price for x x2)',
+    'codexTokens: 3 null (Codex did not audit x2, log a\\|b ## lost x1)',
+  ]);
 });
