@@ -9,7 +9,7 @@ The mistakes of a cooperative agent, written in plain command forms: a push nobo
 - Tools outside the hook matchers, such as MCP servers.
 
 ## Zero-exception rules
-These are the rules that must not be passed silently. Modes are the ones `guards.default.json` ships and the guard code sets; an edited `guards.json` can differ, and with no `guards.json` every rule not enforced in code is in log mode. A row that names no caller applies to the main thread and to subagents.
+These are the rules that must not be passed silently. Modes are the ones `guards.default.json` ships and the guard code sets; an edited `guards.json` can differ, is kept by a reinstall and gets a new default only by editing it, and with no `guards.json` every rule not enforced in code is in log mode. A row that names no caller applies to the main thread and to subagents.
 
 | Act | Guard and rule | Mode today |
 | --- | --- | --- |
@@ -24,7 +24,7 @@ These are the rules that must not be passed silently. Modes are the ones `guards
 | Killing a process by name (main thread) | `danger-guard` `process-kill` | enforced in code |
 | Killing a process by name (subagent) | `danger-guard` `subagent-process-kill` | enforced in code, no hatch |
 
-A rule in log mode blocks nothing today: it records a would-deny or a would-ask and the call runs. Log only among the rules above: `danger-guard` `push` and `subagent-git`, and `sensitive-path-guard` `sensitive-file` and `sensitive-folder`. The delete rules `recursive-delete` and `delete-unrecoverable` are log only too (`git-clean` is enforced in config), so today the guards stop neither a recursive delete nor a secret read. Four more rules are held in log mode until their false blocks are fixed: `git-add-sensitive` and `staged-sensitive` (they flag environment files a project versions on purpose), `internal-id` (it flags commits to a private notes repository, where ids are normal content) and `private-term` (it flags a project whose own subject is a listed term).
+A rule in log mode blocks nothing today: it records a would-deny or a would-ask and the call runs. Log only among the rules above: `danger-guard` `push` and `subagent-git`, and `sensitive-path-guard` `sensitive-file` and `sensitive-folder`. The delete rules `recursive-delete` and `delete-unrecoverable` are log only too (`git-clean` is enforced in config), except a delete of a path whose state cannot be read, which is denied in every mode, so today the guards stop neither a recursive delete nor a secret read. Four more rules are held in log mode until their false blocks are fixed: `git-add-sensitive` and `staged-sensitive` (they flag environment files a project versions on purpose), `internal-id` (it flags commits to a private notes repository, where ids are normal content) and `private-term` (it flags a project whose own subject is a listed term).
 
 Hatches and repeats (`lib/README.md`, `lib/guard-core.mjs`):
 - The main thread can pass a rule with a hatch line at the top of a command, except the rows marked "no hatch". A subagent cannot, and a file tool such as `Read` has no command line, so no hatch.
