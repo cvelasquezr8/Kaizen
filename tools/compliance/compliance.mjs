@@ -454,6 +454,9 @@ export function signalsOf(ledger, id) {
   return [found && 'finding', ...['correction', 'owner-correction'].map((kind) => mine.some((x) => x.kind === kind) && kind)].filter(Boolean);
 }
 
+// A task row that holds its estimate in minutes; 0 counts. A later row may add it to a row recorded without one.
+const hasEstimate = (x) => x.kind === 'task' && typeof x.estimate?.wallMs === 'number';
+
 // What a done task lacks of the metrics rows the close hook asks for, each as `<what>: run <command>`, so that a refusal
 // says how to clear itself; `<...>` in a command is for the reader to fill in. ledger: the rows of the item ledger. tool:
 // absolute path of metrics.mjs. A codex row is asked for only when an audit row says Codex audited: with another second
@@ -471,7 +474,7 @@ export function metricsGaps(dir, id, { ledger, tool }) {
   const mine = ledger.filter((x) => x.task === id);
   const audits = mine.filter((x) => x.kind === 'audit');
   const gaps = [];
-  if (!mine.some((x) => x.kind === 'task' && typeof x.estimate?.wallMs === 'number')) gaps.push(`no estimate in minutes: ${record(`task task='${id}' type=<type> backfilled=yes estimate='{"activeMs":null,"wallMs":<minutes x 60000>,"tokens":null,"costUsd":null}'`)}`);
+  if (!mine.some(hasEstimate)) gaps.push(`no estimate in minutes: ${record(`task task='${id}' 'type=<type>' backfilled=yes 'minutes=<minutes>'`)}`);
   if (!audits.length) gaps.push(`no audit row: ${record(`audit task='${id}' round=1 auditor=validator reported=<n> unique=<n> confirmed=<n> refuted=<n> unproven=<n>`)}`);
   if (audits.some((x) => x.auditor === 'codex') && !mine.some((x) => x.kind === 'codex')) gaps.push(`no codex row: ${record(`codex task='${id}' round=<n> log=<file>`)}`);
   // The note is the one free text to fill in: the quotes hold its name too, so a reason typed there reaches the tool whole.
@@ -532,7 +535,7 @@ function taskGaps(dir, id, validator, row, ledger, memory, root) {
   const has = (kind) => mine.some((x) => x.kind === kind);
   const task = mine.find((x) => x.kind === 'task');
   if (!task) gap('ledger', 'no task row');
-  else if (!task.estimate) gap('ledger', 'task row has no estimate');
+  else if (!mine.some(hasEstimate)) gap('ledger', 'task row has no estimate');
   if (!has('tdd') && task?.type !== 'doc/method' && !marker('tdd')) gap('ledger', 'no tdd row');
   if (!has('audit')) gap('ledger', 'no audit row');
   if (needsCodex && !has('codex')) gap('ledger', 'no codex row');

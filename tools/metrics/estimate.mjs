@@ -101,6 +101,10 @@ export { errorPct };
 // that row (its name is the first word of the Task cell). `base` and `risk` are stored as given. Any refusal leaves the ledger alone.
 export function recordPlanEstimate(file, itemDir, task, type, { row, base, risk } = {}) {
   const refuse = (m) => Object.assign(new Error(m), { code: 'REFUSED' });
+  // The ledger writer creates the folders it needs, so a mistyped item folder would become a new one.
+  let found = false;
+  try { found = fs.statSync(itemDir).isDirectory(); } catch { /* not there */ }
+  if (!found) throw refuse(`no item folder: ${itemDir}`);
   let rows = estimateRows(fs.readFileSync(file, 'utf8'));
   if (row !== undefined) {
     rows = rows.filter((r) => r.name.split(/\s+/)[0] === row);

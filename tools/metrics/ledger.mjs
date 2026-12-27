@@ -51,6 +51,15 @@ const estimate = (k, v) => {
   if (o.tokens !== null && !Number.isSafeInteger(o.tokens)) throw refuse(`bad number: ${k}.tokens must be an integer >= 0`);
   return o;
 };
+const hasMinutes = (row) => typeof row.estimate?.wallMs === 'number';
+// `minutes=<n>` is a task estimate typed by hand: a plain number of wall minutes, so that no JSON has to pass through a shell
+// that drops its quotes. Input only: the row stores it as `estimate`.
+function fromMinutes({ minutes, ...fields }) {
+  if (fields.estimate !== undefined) throw refuse('give minutes= or estimate=, not both');
+  const n = typeof minutes === 'string' && /^\d+(\.\d+)?$/.test(minutes) ? Number(minutes) : minutes;
+  if (!Number.isFinite(n) || n < 0) throw refuse('bad number: minutes must be a number >= 0');
+  return { ...fields, estimate: { activeMs: null, wallMs: Math.round(n * 60000), tokens: null, costUsd: null } };
+}
 // Review depth facts: the baseline commit and risk flag recorded at plan approval, and the tier a task closed under.
 const baseSha = matching(/^[0-9a-f]{40}$/, 'base');
 const risk = (k, v) => {
@@ -210,7 +219,7 @@ export function actualWallMs(rows, close) {
 export function estimateVsActual(rows, close) {
   const actual = actualWallMs(rows, close);
   if (actual === null) return null;
-  const est = rows.find((r) => r.kind === 'task' && r.task === close.task)?.estimate?.wallMs;
+  const est = rows.find((r) => r.kind === 'task' && r.task === close.task && hasMinutes(r))?.estimate.wallMs;
   const min = (ms) => Math.round(ms / 60000);
   const head = `estimate vs actual ${close.task}:`;
   // A zero estimate is still an estimate (the reports show it), but it has no percentage error.
@@ -297,11 +306,14 @@ function checkLessonFile(itemDir, note) {
 // Input-only rules: a hand-written row with a far-future read time still reads back, and so does a lesson row whose file
 // has moved since it was written.
 function normalizeInput(itemDir, kind, fields) {
-  const norm = normalize(kind, fields);
+  const norm = normalize(kind, kind === 'task' && fields?.minutes !== undefined ? fromMinutes(fields) : fields);
   if (kind === 'lesson') checkLessonFile(itemDir, norm.note);
   if (kind === 'quota' && norm.read_at !== 'unknown' && Date.parse(norm.read_at) > Date.now() + CLOCK_SKEW_MS) throw refuse('bad time: read_at is in the future');
   return norm;
 }
+
+// The one second row a key allows: a backfilled task row with minutes, after a single task row that has none.
+const completes = (row, earlier) => row.kind === 'task' && Boolean(row.backfilled) && hasMinutes(row) && earlier.length === 1 && !hasMinutes(earlier[0]);
 
 export function record(itemDir, kind, fields) {
   if (!Object.hasOwn(SCHEMA, kind)) throw refuse(`unknown kind: ${kind}`);
@@ -321,9 +333,12 @@ export function record(itemDir, kind, fields) {
   }
   const key = UNIQUE[kind];
   return locked(itemDir, () => {
-    if (key && readLedger(itemDir).rows.some((x) => x.kind === kind && x[key] === norm[key])) throw refuse(`duplicate ${kind}: ${norm[key]}`);
-    if (kind === 'finding') checkSeal(readStrict(itemDir).rows, norm);
     const row = { kind, time: new Date().toISOString(), ...norm };
+    if (key) {
+      const earlier = readLedger(itemDir).rows.filter((x) => x.kind === kind && x[key] === norm[key]);
+      if (earlier.length && !completes(row, earlier)) throw refuse(`duplicate ${kind}: ${norm[key]}`);
+    }
+    if (kind === 'finding') checkSeal(readStrict(itemDir).rows, norm);
     appendRows(itemDir, [row]);
     return row;
   });

@@ -106,6 +106,19 @@ test('a task row without an estimate object is a ledger gap', (t) => {
   assert.match(r.stdout, /^GAP T1 ledger: .*estimate/m);
 });
 
+test('a later task row with minutes clears the estimate gap; a first row without minutes alone does not', (t) => {
+  const rest = everyRow('T1').filter((x) => x.kind !== 'task');
+  const bare = { kind: 'task', time: T, task: 'T1', type: 'tool' };
+  const late = { ...ledgerRow.task('T1'), estimate: { activeMs: null, wallMs: 0, tokens: null, costUsd: null }, backfilled: 'yes' };
+  for (const first of [bare, { ...bare, estimate: { activeMs: null, wallMs: null, tokens: null, costUsd: null } }]) {
+    const both = check(world(t, { ledger: [first, late, ...rest] }));
+    assert.equal(both.status, 0, both.stdout);
+    const alone = check(world(t, { ledger: [first, ...rest] }));
+    assert.equal(alone.status, 1, alone.stdout);
+    assert.ok(outLines(alone).includes('GAP T1 ledger: task row has no estimate'), alone.stdout);
+  }
+});
+
 test('a doc/method task needs no tdd row, a tool task does', (t) => {
   const noTdd = (type) => everyRow('T1', type).filter((x) => x.kind !== 'tdd');
   assert.equal(check(world(t, { ledger: noTdd('doc/method') })).status, 0);

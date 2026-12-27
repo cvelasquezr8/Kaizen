@@ -1247,3 +1247,100 @@ test('owner correction row: a missing note, a bad task or another field is refus
     }
   });
 });
+
+// A task row without minutes can be completed once, by a backfilled row that has them.
+const LATE = { task: 'T1', type: 'tool', estimate: wall(25), backfilled: 'yes' };
+const refusedTaskRow = (item, fields) => unchanged(item, () => {
+  assert.throws(() => record(item, 'task', fields), (e) => e.code === 'REFUSED' && e.message === 'duplicate task: T1');
+});
+
+test('late task row: accepted after a row without minutes, and the comparison reads its estimate', (t) => {
+  for (const first of [{}, { estimate: { ...wall(1), wallMs: null } }, { backfilled: 'yes' }]) {
+    const item = scratch(t);
+    record(item, 'task', { task: 'T1', type: 'tool', ...first });
+    record(item, 'task', LATE);
+    const { rows, errors } = readLedger(item);
+    assert.deepEqual(errors, []);
+    assert.deepEqual(rows.map((r) => r.estimate?.wallMs ?? null), [null, 25 * MIN], JSON.stringify(first));
+  }
+  const rows = [
+    { kind: 'tag', time: at(0), agent: 'a', task: 'T1', round: 1 },
+    { kind: 'task', time: at(1), task: 'T1', type: 'tool' },
+    { kind: 'task', time: at(2), task: 'T1', type: 'tool', estimate: { ...wall(1), wallMs: null } },
+    { kind: 'task', time: at(3), ...LATE },
+  ];
+  assert.equal(estimateVsActual(rows, { kind: 'close', time: at(50), task: 'T1' }), 'estimate vs actual T1: estimate 25 min wall, actual 50 min wall, error 100%');
+});
+
+test('late task row: refused after a row that has minutes, 0 included', (t) => {
+  for (const minutes of [10, 0]) {
+    const item = scratch(t);
+    record(item, 'task', { task: 'T1', type: 'tool', estimate: wall(minutes) });
+    refusedTaskRow(item, LATE);
+  }
+});
+
+test('late task row: refused when it is not backfilled', (t) => {
+  const item = scratch(t);
+  record(item, 'task', { task: 'T1', type: 'tool' });
+  const { backfilled, ...live } = LATE;
+  refusedTaskRow(item, live);
+});
+
+test('late task row: refused without minutes', (t) => {
+  const item = scratch(t);
+  record(item, 'task', { task: 'T1', type: 'tool' });
+  const { estimate, ...bare } = LATE;
+  for (const fields of [bare, { ...LATE, estimate: { ...estimate, wallMs: null } }]) refusedTaskRow(item, fields);
+});
+
+test('late task row: a third row is refused', (t) => {
+  const item = scratch(t);
+  record(item, 'task', { task: 'T1', type: 'tool' });
+  record(item, 'task', LATE);
+  refusedTaskRow(item, LATE);
+  assert.equal(lines(item).length, 2);
+});
+
+// The estimate typed by hand: a plain number of minutes, so that no JSON has to pass through the shell.
+const cliTask = (item, ...pairs) => spawnSync(process.execPath, [metricsScript, 'record', item, 'task', 'type=tool', ...pairs], { encoding: 'utf8' });
+
+test('task minutes: stored as the wall estimate, the other measures null', (t) => {
+  const item = scratch(t);
+  for (const [task, minutes, wallMs] of [['T1', '25', 25 * MIN], ['T2', '1.5', 90000]]) {
+    const r = cliTask(item, `task=${task}`, `minutes=${minutes}`);
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(lines(item).at(-1).estimate, { activeMs: null, wallMs, tokens: null, costUsd: null });
+    assert.equal('minutes' in lines(item).at(-1), false);
+  }
+  assert.equal(record(item, 'task', { task: 'T3', type: 'tool', minutes: 2 }).estimate.wallMs, 2 * MIN);
+  assert.deepEqual(readLedger(item).errors, []);
+});
+
+test('task minutes: 0 counts, and completes a row without minutes', (t) => {
+  const item = scratch(t);
+  record(item, 'task', { task: 'T1', type: 'tool' });
+  const r = cliTask(item, 'task=T1', 'minutes=0', 'backfilled=yes');
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(lines(item)[1].estimate.wallMs, 0);
+});
+
+test('task minutes: a negative or non-number value and both forms together are refused, ledger unchanged', (t) => {
+  const item = scratch(t);
+  record(item, 'task', { task: 'T0', type: 'tool' });
+  unchanged(item, () => {
+    for (const minutes of ['-1', 'ten', '', ' 25', '0x10', '1e3', 'NaN', 'Infinity', '9'.repeat(400)]) {
+      const r = cliTask(item, 'task=T1', `minutes=${minutes}`);
+      assert.equal(r.status, 2, minutes);
+      assert.equal(r.stderr, 'ledger: bad number: minutes must be a number >= 0\n', minutes);
+    }
+    for (const minutes of [-1, NaN, Infinity, null]) {
+      assert.throws(() => record(item, 'task', { task: 'T1', type: 'tool', minutes }), (e) => e.code === 'REFUSED' && e.message === 'bad number: minutes must be a number >= 0', String(minutes));
+    }
+    const both = cliTask(item, 'task=T1', 'minutes=25', `estimate=${JSON.stringify(wall(25))}`);
+    assert.equal(both.status, 2);
+    assert.equal(both.stderr, 'ledger: give minutes= or estimate=, not both\n');
+    // Only a task row takes minutes.
+    assert.equal(run(item, 'close', 'task=T1', 'minutes=25').stderr, 'ledger: unknown field: minutes\n');
+  });
+});

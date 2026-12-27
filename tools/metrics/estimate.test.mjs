@@ -346,6 +346,21 @@ test('estimate --record refuses an unknown type and a second task row, and a pla
   assert.deepEqual(empty.rows(), []);
 });
 
+test('estimate --record refuses a missing item folder and creates nothing', (t) => {
+  const c = recordCli(t, minutesPlan());
+  const dir = path.dirname(c.item);
+  const tree = () => fs.readdirSync(dir, { recursive: true }).sort();
+  const before = tree();
+  // By name (from the working folder), by path, and a file in the place of a folder.
+  for (const missing of ['absent', path.join(dir, 'absent'), 'plan.md']) {
+    const r = c.run('--record', missing, '--task', 'P1', '--type', 'tool');
+    assert.equal(r.status, 2, missing);
+    assert.equal(r.stderr, `no item folder: ${missing}\n`);
+    assert.equal(r.stdout, '');
+    assert.deepEqual(tree(), before);
+  }
+});
+
 test('estimate --record is a usage error without --task or --type, and --task alone is one too', (t) => {
   const c = recordCli(t, minutesPlan());
   for (const args of [['--record', c.item, '--type', 'tool'], ['--record', c.item, '--task', 'P1'], ['--record'], ['--task', 'P1', '--type', 'tool']]) {

@@ -2024,7 +2024,7 @@ const slashed = (p) => p.replaceAll('\\', '/');
 const METRICS_TOOL = slashed(fileURLToPath(new URL('../../tools/metrics/metrics.mjs', import.meta.url)));
 const METRICS_LAST = 'Record the rows named above with the commands given, then stop.';
 const gapOf = (w, id, what, rest) => `task-close-check: metrics of ${id} in ${ALPHA} missing: ${what}: run node '${METRICS_TOOL}' record '${slashed(w.dir)}' ${rest}`;
-const noEstimate = (w, id = 'T1') => gapOf(w, id, 'no estimate in minutes', `task task='${id}' type=<type> backfilled=yes estimate='{"activeMs":null,"wallMs":<minutes x 60000>,"tokens":null,"costUsd":null}'`);
+const noEstimate = (w, id = 'T1') => gapOf(w, id, 'no estimate in minutes', `task task='${id}' 'type=<type>' backfilled=yes 'minutes=<minutes>'`);
 const noAudit = (w, id = 'T1') => gapOf(w, id, 'no audit row', `audit task='${id}' round=1 auditor=validator reported=<n> unique=<n> confirmed=<n> refuted=<n> unproven=<n>`);
 const noCodex = (w, id = 'T1') => gapOf(w, id, 'no codex row', `codex task='${id}' round=<n> log=<file>`);
 const bothGaps = (w, id = 'T1') => [noEstimate(w, id), noAudit(w, id), METRICS_LAST];
@@ -2297,7 +2297,7 @@ test('metrics gate: an ordinary item path with spaces gets a single-quoted comma
   const tool = 'C:/Users/A B/kaizen/tools/metrics/metrics.mjs';
   const share = '//wsl.localhost/Ubuntu/home/a/items/000 - Kaizen';
   const [gap] = metricsGaps(share, 'T1', { ledger: [], tool });
-  assert.ok(gap.startsWith(`no estimate in minutes: run node '${tool}' record '${share}' task task='T1' type=<type> `), gap);
+  assert.ok(gap.startsWith(`no estimate in minutes: run node '${tool}' record '${share}' task task='T1' 'type=<type>' `), gap);
 });
 
 test('metrics gate: a tool input nested thousands of levels deep leaves the report check standing', (t) => {
