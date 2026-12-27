@@ -69,7 +69,8 @@ const isFallbackSave = (item) => item.name === 'Bash' && /memory-fallback\.mjs[\
 const boardEdits = [];
 const editById = new Map();
 const boardCalls = [];
-const BOARD_FILES = /STATUS\.md|ledger\.jsonl|metrics\.mjs/;
+// The names stand alone: `mySTATUS.md.bak` or `other-metrics.mjs` is another file.
+const BOARD_FILES = /(?<![\w.-])(?:STATUS\.md|ledger\.jsonl|metrics\.mjs)(?![\w-]|\.\w)/;
 const stringsOf = (v) => (typeof v === 'string' ? [v] : v && typeof v === 'object' ? Object.values(v).flatMap(stringsOf) : []);
 // The replaced and written text of an edit tool call: Edit, every MultiEdit edits[] entry, or Write content, which names
 // nothing it replaces.
@@ -106,14 +107,20 @@ try {
         continue;
       }
       if (item?.type === 'tool_result') {
+        const edit = editById.get(item.tool_use_id);
         const patch = entry.toolUseResult?.structuredPatch;
-        if (editById.has(item.tool_use_id) && Array.isArray(patch) && patch.length) editById.get(item.tool_use_id).patch = patch;
+        // An edit that failed changed no row.
+        if (edit && item.is_error) edit.failed = true;
+        else if (edit && Array.isArray(patch) && patch.length) edit.patch = patch;
         continue;
       }
       if (item?.type !== 'tool_use') continue;
       pos++;
-      const said = stringsOf(item.input).join('\n');
-      if (BOARD_FILES.test(said)) boardCalls.push(said);
+      // An input nested too deep to walk only leaves this call out: the checks of the transcript go on.
+      try {
+        const said = stringsOf(item.input).join('\n');
+        if (BOARD_FILES.test(said)) boardCalls.push(said);
+      } catch { /* not a call that names the board */ }
       if (item.name === 'Bash' && GIT_COMMIT.test(String(item.input?.command))) { committed = true; textsAfterCommit = []; }
       const file = item.input?.file_path;
       // Only the edit tools write a STATUS.md: a Read of it is not an edit.
@@ -510,7 +517,8 @@ function metricsGate() {
   let { mode, since } = METRICS_GATE;
   if (value) {
     const m = GATE_VALUE.exec(value);
-    if (m && !(m[2] && Number.isNaN(Date.parse(m[2])))) {
+    // Date.parse moves a day that does not exist into the next month, so the day is checked on its own.
+    if (m && (!m[2] || (isDate(m[2].slice(0, 10)) && !Number.isNaN(Date.parse(m[2]))))) {
       mode = m[1];
       since = m[2] ?? since;
     } else console.error(`task-close-check: unknown KAIZEN_METRICS_GATE value "${value}", using the shipped settings`);
@@ -518,9 +526,9 @@ function metricsGate() {
   return mode === 'off' ? null : { mode, since };
 }
 
-// The ids whose row an edit call changed to done: done after the call and not before it, read by id in the changed lines
-// the transcript kept, else in the written text widened to whole lines of the current board, with the replaced text put
-// back for the row as it was.
+// The ids whose row an edit call changed to done: more done rows of the id after the call than before it, read in the
+// changed lines the transcript kept, else in the written text widened to whole lines of the current board, with the replaced
+// text put back for the rows as they were.
 function turnedDone(board, cols, idOf, edits) {
   const doneIds = (lines) => lines.filter((l) => l.includes('|')).map(cells).filter((c) => saysDone(c, cols)).map(idOf).filter(Boolean);
   const bare = (s) => s.replace(/[\r\n]+$/, '');
@@ -533,8 +541,10 @@ function turnedDone(board, cols, idOf, edits) {
       return [before.split(/\r?\n/), after.split(/\r?\n/)];
     });
     for (const [before, after] of sides) {
-      const was = new Set(doneIds(before));
-      for (const id of doneIds(after)) if (!was.has(id)) ids.add(id);
+      const was = doneIds(before);
+      const now = doneIds(after);
+      const count = (list, id) => list.filter((x) => x === id).length;
+      for (const id of now) if (count(now, id) > count(was, id)) ids.add(id);
     }
   }
   return ids;
@@ -555,7 +565,7 @@ async function metricsStep() {
   const gate = metricsGate();
   if (!gate || !sessionItems.length) return;
   try {
-    const { metricsGaps } = await import('../../tools/compliance/compliance.mjs');
+    const { metricsGaps, shellWord } = await import('../../tools/compliance/compliance.mjs');
     const { readLedger } = await import('../../tools/metrics/ledger.mjs');
     const { rowId } = await import('../../tools/metrics/board-check.mjs');
     const tool = path.join(hookRoot, 'tools', 'metrics', 'metrics.mjs');
@@ -574,20 +584,20 @@ async function metricsStep() {
         }
         if (!done.size) continue;
         const ledger = readLedger(dir, { strict: true }).rows;
-        const turned = turnedDone(board, cols, idOf, boardEdits.filter((e) => realOrNull(path.dirname(e.key)) === real));
+        const turned = turnedDone(board, cols, idOf, boardEdits.filter((e) => !e.failed && realOrNull(path.dirname(e.key)) === real));
         for (const [id, doneRows] of done) {
           const gaps = metricsGaps(dir, id, { ledger, tool, doneRows });
           if (!gaps.length) continue;
           // Without the transcript nothing says who worked on the row.
           const mine = !transcriptError && (turned.has(id) || namedInCalls(id));
           for (const gap of gaps) {
-            const message = `task-close-check: metrics of ${id} in ${name} missing: ${gap}`;
+            const message = `task-close-check: metrics of ${shellWord(id)} in ${shellWord(name)} missing: ${gap}`;
             logRefusal(gate.mode, name, id, 'metrics', message);
             if (mine && gate.mode === 'enforce') metricsRefusals.push(message);
           }
         }
       } catch (err) {
-        console.error(`task-close-check: metrics of ${name} not checked: ${oneLine(err.message)}`);
+        console.error(`task-close-check: metrics of ${shellWord(name)} not checked: ${oneLine(err.message)}`);
       }
     }
   } catch (err) {

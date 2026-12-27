@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { findBash } from '../../tools/audit-packet/audit-packet.mjs';
 
 const script = fileURLToPath(new URL('./task-close-check.mjs', import.meta.url));
 // Every spawn of the hook runs with a temp guard home and the compliance step off, so no case writes to the real home.
@@ -2022,10 +2023,10 @@ const ALPHA = '001 - Alpha';
 const slashed = (p) => p.replaceAll('\\', '/');
 const METRICS_TOOL = slashed(fileURLToPath(new URL('../../tools/metrics/metrics.mjs', import.meta.url)));
 const METRICS_LAST = 'Record the rows named above with the commands given, then stop.';
-const gapOf = (w, id, what, rest) => `task-close-check: metrics of ${id} in ${ALPHA} missing: ${what}: run node "${METRICS_TOOL}" record "${slashed(w.dir)}" ${rest}`;
-const noEstimate = (w, id = 'T1') => gapOf(w, id, 'no estimate in minutes', `task task=${id} type=<type> backfilled=yes estimate='{"activeMs":null,"wallMs":<minutes x 60000>,"tokens":null,"costUsd":null}'`);
-const noAudit = (w, id = 'T1') => gapOf(w, id, 'no audit row', `audit task=${id} round=1 auditor=validator reported=<n> unique=<n> confirmed=<n> refuted=<n> unproven=<n>`);
-const noCodex = (w, id = 'T1') => gapOf(w, id, 'no codex row', `codex task=${id} round=<n> log=<file>`);
+const gapOf = (w, id, what, rest) => `task-close-check: metrics of ${id} in ${ALPHA} missing: ${what}: run node '${METRICS_TOOL}' record '${slashed(w.dir)}' ${rest}`;
+const noEstimate = (w, id = 'T1') => gapOf(w, id, 'no estimate in minutes', `task task='${id}' type=<type> backfilled=yes estimate='{"activeMs":null,"wallMs":<minutes x 60000>,"tokens":null,"costUsd":null}'`);
+const noAudit = (w, id = 'T1') => gapOf(w, id, 'no audit row', `audit task='${id}' round=1 auditor=validator reported=<n> unique=<n> confirmed=<n> refuted=<n> unproven=<n>`);
+const noCodex = (w, id = 'T1') => gapOf(w, id, 'no codex row', `codex task='${id}' round=<n> log=<file>`);
 const bothGaps = (w, id = 'T1') => [noEstimate(w, id), noAudit(w, id), METRICS_LAST];
 
 // An old Updated date: no close row is written, and the metrics rule never reads that cell.
@@ -2037,9 +2038,9 @@ const codexEntry = (id = 'T1') => ledgerRow('codex', id, { round: 1, log: 'x.log
 
 // An item of the session (its ledger holds the session row) with both audit reports of T1 and T2, so only the metrics
 // rule can refuse.
-function metricsWorld(t, { rows = [mrow('T1', 'done')], ledger = [] } = {}) {
+function metricsWorld(t, { rows = [mrow('T1', 'done')], ledger = [], name = ALPHA } = {}) {
   const w = closeWorld(t);
-  const dir = w.item(ALPHA, { rows, sessions: ['sess-1'] });
+  const dir = w.item(name, { rows, sessions: ['sess-1'] });
   if (ledger.length) fs.appendFileSync(ledgerFile(dir), ledger.map((r) => JSON.stringify(r)).join('\n') + '\n');
   fs.mkdirSync(path.join(dir, 'audits'));
   for (const f of ['T1-validator.md', 'T1-codex.md', 'T2-validator.md', 'T2-codex.md']) fs.writeFileSync(path.join(dir, 'audits', f), 'ok');
@@ -2235,4 +2236,130 @@ test('metrics gate: a refusal beside another item\'s file error exits 2 and stde
   for (const line of bothGaps(w)) assert.ok(rawLines(r).includes(line), r.stderr);
   assert.match(r.stderr, /missing file or directory, open 'x' \(cannot open\)/);
   assert.doesNotMatch(r.stderr, /no such file|can't open/i);
+});
+
+// A printed line may be pasted into a POSIX shell or into PowerShell: a value from a board cell or a folder name that a
+// shell would act on gets no command, and is named as data with those characters written as codes.
+const BAD_ID = 'no task id the ledger accepts: fix the id in its Task cell first';
+const emptyDir = (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-metrics-shell-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+};
+const runShell = (line, cwd) => spawnSync(findBash(), ['-c', line], { cwd, encoding: 'utf8' });
+
+test('metrics gate: an id the ledger refuses gets no command, and its printed line runs nothing', (t) => {
+  const touch = '\\x24\\x28touch\\x24\\x7bIFS\\x7dPWNED\\x29';
+  const cases = [
+    ['fix$(touch${IFS}PWNED)it', `'fix${touch}it'`],
+    ['a\\$(touch${IFS}PWNED)b', `'a\\${touch}b'`],
+    ['say"$(touch${IFS}PWNED)"x', `'say"${touch}"x'`],
+    ['X;>PWNED', "'X\\x3b\\x3ePWNED'"],
+    ['a\u2019;b', "'a\\u2019\\x3bb'"],
+    ['A\u001bB', "'A\\x1bB'"],
+    ['Preparación', 'Preparación'],
+  ];
+  for (const [id, shown] of cases) {
+    const w = metricsWorld(t, { rows: [mrow(id, 'done')] });
+    const r = runMetrics(w, [named(id)]);
+    refusedWith(r, [`task-close-check: metrics of ${shown} in ${ALPHA} missing: ${BAD_ID}`, METRICS_LAST]);
+    const cwd = emptyDir(t);
+    for (const line of rawLines(r)) runShell(line, cwd);
+    assert.deepEqual(fs.readdirSync(cwd), [], id);
+  }
+});
+
+test('metrics gate: a folder name a shell would act on gets no command, only its name as data', (t) => {
+  const code = (name) => name.replace(/['\u2019$`;&|<>(){}%]/g, (c) => (c === '\u2019' ? '\\u2019' : `\\x${c.charCodeAt(0).toString(16)}`));
+  const names = ['001 - De$(touch PWNED)mo', '001 - a;touch PWNED', '001 - b`touch PWNED`c', "001 - it's", '001 - it\u2019s', '001 - a&b', '001 - {a}', '001 - 100%'];
+  for (const name of names) {
+    const w = metricsWorld(t, { name, ledger: [taskEntry()] });
+    const r = runMetrics(w);
+    refusedWith(r, [`task-close-check: metrics of T1 in '${code(name)}' missing: no audit row: no command is printed, first fix the folder name in '${code(slashed(w.dir))}', which holds a character a shell reads`, METRICS_LAST]);
+    const cwd = emptyDir(t);
+    for (const line of rawLines(r)) runShell(line, cwd);
+    assert.deepEqual(fs.readdirSync(cwd), [], name);
+  }
+});
+
+test('metrics gate: an ordinary item path with spaces gets a single-quoted command that records the row', async (t) => {
+  const w = metricsWorld(t, { name: '000 - Kaizen', ledger: [taskEntry()] });
+  const line = `task-close-check: metrics of T1 in 000 - Kaizen missing: no audit row: run node '${METRICS_TOOL}' record '${slashed(w.dir)}' audit task='T1' round=1 auditor=validator reported=<n> unique=<n> confirmed=<n> refuted=<n> unproven=<n>`;
+  refusedWith(runMetrics(w), [line, METRICS_LAST]);
+  const ran = runShell(line.slice(line.indexOf(': run ') + ': run '.length).replaceAll('<n>', '0'), emptyDir(t));
+  assert.equal(ran.status, 0, ran.stderr);
+  assert.ok(ledgerOf(w.dir).some((x) => x.kind === 'audit'));
+  // A drive path and a network share path, both with spaces.
+  const { metricsGaps } = await import('../../tools/compliance/compliance.mjs');
+  const tool = 'C:/Users/A B/kaizen/tools/metrics/metrics.mjs';
+  const share = '//wsl.localhost/Ubuntu/home/a/items/000 - Kaizen';
+  const [gap] = metricsGaps(share, 'T1', { ledger: [], tool });
+  assert.ok(gap.startsWith(`no estimate in minutes: run node '${tool}' record '${share}' task task='T1' type=<type> `), gap);
+});
+
+test('metrics gate: a tool input nested thousands of levels deep leaves the report check standing', (t) => {
+  const deep = `{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","name":"Bash","input":{"command":"ls","extra":${'['.repeat(5000)}${']'.repeat(5000)}}}]}}`;
+  for (const gate of [null, 'off', 'enforce']) {
+    const w = metricsWorld(t, { ledger: [taskEntry(), auditEntry()] });
+    fs.rmSync(path.join(w.dir, 'audits'), { recursive: true });
+    const r = runMetrics(w, [editOf(w, mrow('T1', 'pending'), mrow('T1', 'done')), deep], { gate });
+    refusedWith(r, [...gapLines(w, 'T1'), `${w.status}: no mcp__engram__mem_save call after the last STATUS.md edit`, STOP_LINE]);
+  }
+});
+
+test('metrics gate: an edit that failed did not change the row to done', (t) => {
+  const cells = (state) => `| ${state} | \`npm test\` |`;
+  const answered = (w, isError) => [
+    JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', id: 'edit-1', name: 'Edit', input: { file_path: w.status, old_string: cells('pending'), new_string: cells('done') } }] } }),
+    JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'edit-1', content: 'x', is_error: isError }] } }),
+    saved,
+  ];
+  const failed = metricsWorld(t);
+  silent(runMetrics(failed, answered(failed, true)));
+  assert.deepEqual(metricsLog(failed), [metricsRow('enforce', noEstimate(failed)), metricsRow('enforce', noAudit(failed))]);
+  const made = metricsWorld(t);
+  refusedWith(runMetrics(made, answered(made, false)), bothGaps(made));
+});
+
+test('metrics gate: a repeated id is refused when one more of its rows turns done', (t) => {
+  const rows = [mrow('T1', 'done'), mrow('T1', 'done', 'second note')];
+  const both = [`-${mrow('T1', 'done')}`, `-${mrow('T1', 'pending', 'second note')}`, `+${mrow('T1', 'done')}`, `+${mrow('T1', 'done', 'second note')}`];
+  const w = metricsWorld(t, { rows });
+  refusedWith(runMetrics(w, [...patchedEdit(w, 'pending', 'done', both), saved]), bothGaps(w));
+  const kept = metricsWorld(t, { rows });
+  const same = runMetrics(kept, [...patchedEdit(kept, 'old note', 'first note', [`-${mrow('T1', 'done', 'old note')}`, `+${mrow('T1', 'done')}`]), saved]);
+  assert.equal(same.status, 0, same.stderr);
+  // The report check names a repeated id; the metrics rule refuses nothing.
+  assert.deepEqual(rawLines(same), [`task-close-check: ${kept.status}: task T1 appears in 2 rows`]);
+});
+
+test('metrics gate: a start time on a day that does not exist is a bad value', (t) => {
+  const w = metricsWorld(t);
+  const unset = runMetrics(w, [named('T1')], { gate: null });
+  for (const value of ['enforce:2026-02-29T12:00:00-05:00', 'enforce:2026-02-30T00:00:00Z', 'enforce:2026-04-31T00:00:00+01:00']) {
+    const r = runMetrics(w, [named('T1')], { gate: value });
+    assert.equal(r.status, unset.status, r.stderr);
+    assert.deepEqual(rawLines(r), [`task-close-check: unknown KAIZEN_METRICS_GATE value "${value}", using the shipped settings`, ...rawLines(unset)], value);
+  }
+  const leap = metricsWorld(t);
+  refusedWith(runMetrics(leap, [named('T1')], { gate: 'enforce:2028-02-29T00:00:00Z' }), bothGaps(leap));
+});
+
+test('metrics gate: a look-alike file name is not the board, the ledger or the tool', (t) => {
+  for (const command of ['node other-metrics.mjs --task T1', 'grep T1 mySTATUS.md.bak', 'grep T1 old-ledger.jsonl', 'grep T1 STATUS.md.orig', 'grep T1 board.STATUS.md', 'node metrics.mjs2 T1']) {
+    const w = metricsWorld(t);
+    silent(runMetrics(w, [toolUse('Bash', { command })]));
+  }
+  for (const command of ['grep T1 items/x/STATUS.md', 'findstr T1 items\\x\\metrics\\ledger.jsonl', 'node "tools/metrics/metrics.mjs" T1', 'grep T1 in STATUS.md.']) {
+    const w = metricsWorld(t);
+    refusedWith(runMetrics(w, [toolUse('Bash', { command })]), bothGaps(w));
+  }
+});
+
+test('metrics gate: a row that is pending, in progress, partial or dropped is not reported', (t) => {
+  for (const state of ['pending', 'in progress', 'partial', 'dropped']) {
+    const w = metricsWorld(t, { rows: [mrow('T1', state)] });
+    silent(runMetrics(w));
+    assert.deepEqual(metricsLog(w), [], state);
+  }
 });

@@ -433,19 +433,35 @@ export function missingRows(rounds, id, ledger) {
   return out;
 }
 
+// A printed line may be pasted into a POSIX shell or into PowerShell, so one rule serves both: a value from a board, a
+// folder name or a path goes inside single quotes, and one that holds any of these characters is never part of a command:
+// quotes, expansions, operators, brackets, percent signs and control characters. PowerShell reads the curly single quotes
+// as single quotes too.
+const UNSAFE = /['\u2018-\u201b$`;&|<>(){}%\p{Cc}]/u;
+// A value printed outside a command: as it is, or, with such a character, as quoted data with each one written as its code.
+const code = (c) => (c.codePointAt(0) < 256 ? `\\x${c.codePointAt(0).toString(16).padStart(2, '0')}` : `\\u${c.codePointAt(0).toString(16)}`);
+export const shellWord = (s) => (UNSAFE.test(s) ? `'${String(s).replace(new RegExp(UNSAFE, 'gu'), code)}'` : String(s));
+
 // What a done task lacks of the metrics rows the close hook asks for, each as `<what>: run <command>`, so that a refusal
 // says how to clear itself; `<...>` in a command is for the reader to fill in. ledger: the rows of the item ledger. tool:
 // absolute path of metrics.mjs. A codex row is asked for only when an audit row says Codex audited: with another second
-// auditor there is no log to record. The paths are written with forward slashes: a POSIX shell eats a doubled backslash
-// inside double quotes, which breaks a network share path.
+// auditor there is no log to record. An id the ledger would refuse gets no command, as no row could be written under it,
+// and a path a shell would act on gets the name to fix in place of the command. Paths are written with forward slashes,
+// which Node reads on every system.
 export function metricsGaps(dir, id, { ledger, tool }) {
-  const record = (rest) => `run node "${tool.replaceAll('\\', '/')}" record "${dir.replaceAll('\\', '/')}" ${rest}`;
+  // The ledger's own rule for a task id; an id it accepts holds nothing a shell acts on.
+  try { normalize('close', { task: id }); } catch { return ['no task id the ledger accepts: fix the id in its Task cell first']; }
+  const [item, script] = [dir, tool].map((p) => p.split(path.sep).join('/'));
+  const unsafe = [item, script].find((p) => UNSAFE.test(p));
+  const record = (rest) => (unsafe
+    ? `no command is printed, first fix the folder name in ${shellWord(unsafe)}, which holds a character a shell reads`
+    : `run node '${script}' record '${item}' ${rest}`);
   const mine = ledger.filter((x) => x.task === id);
   const audits = mine.filter((x) => x.kind === 'audit');
   const gaps = [];
-  if (!mine.some((x) => x.kind === 'task' && typeof x.estimate?.wallMs === 'number')) gaps.push(`no estimate in minutes: ${record(`task task=${id} type=<type> backfilled=yes estimate='{"activeMs":null,"wallMs":<minutes x 60000>,"tokens":null,"costUsd":null}'`)}`);
-  if (!audits.length) gaps.push(`no audit row: ${record(`audit task=${id} round=1 auditor=validator reported=<n> unique=<n> confirmed=<n> refuted=<n> unproven=<n>`)}`);
-  if (audits.some((x) => x.auditor === 'codex') && !mine.some((x) => x.kind === 'codex')) gaps.push(`no codex row: ${record(`codex task=${id} round=<n> log=<file>`)}`);
+  if (!mine.some((x) => x.kind === 'task' && typeof x.estimate?.wallMs === 'number')) gaps.push(`no estimate in minutes: ${record(`task task='${id}' type=<type> backfilled=yes estimate='{"activeMs":null,"wallMs":<minutes x 60000>,"tokens":null,"costUsd":null}'`)}`);
+  if (!audits.length) gaps.push(`no audit row: ${record(`audit task='${id}' round=1 auditor=validator reported=<n> unique=<n> confirmed=<n> refuted=<n> unproven=<n>`)}`);
+  if (audits.some((x) => x.auditor === 'codex') && !mine.some((x) => x.kind === 'codex')) gaps.push(`no codex row: ${record(`codex task='${id}' round=<n> log=<file>`)}`);
   return gaps;
 }
 
