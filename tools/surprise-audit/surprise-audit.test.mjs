@@ -1,6 +1,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -920,4 +921,125 @@ test('spot: promises: percents are floored, so 26 of 29 is 89 percent and gets i
   const rows = boardRows(p, '2026-02-03', 'SPOT-2026-02-03.md');
   assert.equal(rows.length, 1);
   assert.match(rows[0], /Spot check: estimate recorded at 89% \(26 of 29 sampled tasks\)/);
+});
+
+// --- spot check: what it cannot read is an error, never an empty answer ---
+// A path that exists and cannot be read as a file on any platform: a folder in its place.
+const makeUnreadable = (file) => { fs.rmSync(file, { force: true, recursive: true }); fs.mkdirSync(file); };
+// One stderr line that names the file, a non-zero exit, no skip line, and not one file more in the items root.
+function assertStopped(r, root, before, names) {
+  assert.equal(r.code, 1, r.out + r.err);
+  const lines = r.err.split(/\r?\n/).filter(Boolean);
+  assert.equal(lines.length, 1, r.err);
+  assert.match(lines[0], /^surprise-audit: /);
+  assert.match(lines[0], names);
+  assert.doesNotMatch(r.out, /sample skipped|population=/);
+  assert.deepEqual(listTree(root), before);
+}
+
+test('spot: unreadable: a board that cannot be read, has no header or is cut by a blank line stops the run and writes nothing', () => {
+  const header = ['| Task | State | Validator | Detail | Updated |', '|---|---|---|---|---|'];
+  const rows = (from, to) => Array.from({ length: to - from + 1 }, (_, i) => `| B${from + i} Task | done | v -> pass | d | 2026-01-05 |`);
+  const cases = {
+    'a folder in its place': (file) => makeUnreadable(file),
+    'no Task | State header': (file) => fs.writeFileSync(file, ['| Tasks | State | Validator | Detail | Updated |', header[1], ...rows(1, 30), ''].join('\n')),
+    'cut by a blank line': (file) => fs.writeFileSync(file, [...header, ...rows(1, 12), '', ...rows(13, 40), ''].join('\n')),
+  };
+  for (const [name, breakIt] of Object.entries(cases)) {
+    const { root, dir } = makeSpotRoot(24);
+    breakIt(path.join(dir, 'STATUS.md'));
+    const before = listTree(root);
+    assertStopped(cli(spotArgs(dir)), root, before, /STATUS\.md/);
+    if (name === 'cut by a blank line') assert.match(cli(spotArgs(dir)).err, /STATUS\.md:16: /, name);
+  }
+  // A second, whole table under the board is no cut: the board is read as before.
+  const ok = makeSpotRoot(24);
+  fs.appendFileSync(path.join(ok.dir, 'STATUS.md'), ['', '## Notes', '', '| Key | Value |', '|---|---|', '| a | b |', '', '```', '| not a table row, a fenced example |', '```', ''].join('\n'));
+  assert.match(cli([...spotArgs(ok.dir), '--dry-run']).out, /population=24 /);
+});
+
+test('spot: unreadable: with an items root a broken board stops the run by name, and a folder with no board is not an item', () => {
+  // A broken item beside a healthy one: the run stops and names it, whatever the seed would have drawn.
+  const a = makeSpotRoot(24);
+  fs.mkdirSync(path.join(a.root, '201 - Broken'));
+  fs.writeFileSync(path.join(a.root, '201 - Broken', 'STATUS.md'), ['| Tasks | State |', '|---|---|', '| X1 One | done |', ''].join('\n'));
+  const before = listTree(a.root);
+  for (const seed of [1, 2, 3]) assertStopped(cli(['sample', '--items-root', a.root, '--seed', String(seed), '--date', '2026-02-03', '--no-history']), a.root, before, /201 - Broken.STATUS\.md/);
+  // A folder with no STATUS.md beside a healthy item is passed over and gets no file.
+  const b = makeSpotRoot(24);
+  fs.mkdirSync(path.join(b.root, '202 - Empty'));
+  const r = cli(['sample', '--items-root', b.root, '--seed', '1', '--date', '2026-02-03', '--no-history']);
+  assert.match(r.out, /item=200 - Gamma population=24/);
+  assert.deepEqual(fs.readdirSync(path.join(b.root, '202 - Empty')), []);
+  // A root whose only folder has no board: nothing to audit, exit 2, and nothing is written there.
+  const c = path.join(tmp, `foreign-${++n}`);
+  fs.mkdirSync(path.join(c, '123 - Foreign'), { recursive: true });
+  const none = cli(['sample', '--items-root', c, '--seed', '1', '--date', '2026-02-03', '--no-history']);
+  assert.equal(none.code, 2, none.out + none.err);
+  assert.deepEqual(listTree(c), [path.join(c, '123 - Foreign')]);
+  // With --item, a folder with no board is the same one-line error.
+  const d = makeSpotRoot(24);
+  fs.rmSync(path.join(d.dir, 'STATUS.md'));
+  assertStopped(cli(spotArgs(d.dir)), d.root, listTree(d.root), /STATUS\.md/);
+});
+
+test('spot: unreadable: a Log or a ledger that cannot be read is an error, and one that does not exist reads as absent', () => {
+  for (const rel of ['TODO.md', path.join('metrics', 'ledger.jsonl')]) {
+    const { root, dir } = makeSpotRoot(24);
+    makeUnreadable(path.join(dir, rel));
+    assertStopped(cli(spotArgs(dir)), root, listTree(root), new RegExp(path.basename(rel).replace('.', '\\.')));
+  }
+  // No Log and no ledger at all: an item that never had them is still sampled.
+  const { dir } = makeSpotRoot(24);
+  fs.rmSync(path.join(dir, 'TODO.md'));
+  fs.rmSync(path.join(dir, 'metrics', 'ledger.jsonl'));
+  const r = cli(spotArgs(dir));
+  assert.equal(r.code, 4, r.out + r.err);
+  assert.match(r.out, /population=24 /);
+  assert.equal(r.err, '');
+});
+
+test('spot: unreadable: an index that cannot be read or holds a torn line stops the run, so no audited task turns fresh', () => {
+  for (const kind of ['a folder in its place', 'a torn last line', 'a torn line in the middle']) {
+    const { root, dir } = makeSpotRoot(24);
+    cli(spotArgs(dir));
+    const index = path.join(dir, 'audits', 'surprise', 'sample-index.jsonl');
+    const lines = fs.readFileSync(index, 'utf8').split('\n').filter(Boolean);
+    if (kind === 'a folder in its place') makeUnreadable(index);
+    if (kind === 'a torn last line') fs.writeFileSync(index, lines.join('\n') + '\n{"kind":"run","date":"2026-02-0');
+    if (kind === 'a torn line in the middle') fs.writeFileSync(index, [lines[0].slice(0, 40), ...lines.slice(1)].join('\n') + '\n');
+    const before = listTree(root);
+    const state = kind === 'a folder in its place' ? null : fs.readFileSync(index, 'utf8');
+    const r = cli(spotArgs(dir, 6, '2026-02-04'));
+    assertStopped(r, root, before, /sample-index\.jsonl/);
+    if (kind === 'a torn last line') assert.match(r.err, new RegExp(`sample-index\\.jsonl:${lines.length + 1}: `), r.err);
+    if (kind === 'a torn line in the middle') assert.match(r.err, /sample-index\.jsonl:1: /, r.err);
+    if (state !== null) assert.equal(fs.readFileSync(index, 'utf8'), state);
+    assert.deepEqual(spotReports(dir), ['SPOT-2026-02-03.md']);
+  }
+});
+
+test('spot: promises: a commit id made only of letters counts when git knows it, and a word of such letters does not', () => {
+  // A scratch repository with one commit object whose id starts with seven hex letters, found by trying messages.
+  // The object is written directly, so no commit command, identity or hook is involved.
+  const repo = path.join(tmp, `letters-${++n}`);
+  fs.mkdirSync(repo);
+  const git = (args, input) => spawnSync('git', ['-C', repo, ...args], { encoding: 'utf8', input });
+  assert.equal(git(['init', '-q']).status, 0);
+  const tree = git(['mktree'], '').stdout.trim();
+  assert.match(tree, /^[0-9a-f]{40}$/);
+  let body;
+  let id;
+  for (let k = 0; ; k++) {
+    body = `tree ${tree}\nauthor T <t@example.invalid> 1700000000 +0000\ncommitter T <t@example.invalid> 1700000000 +0000\n\ntry ${k}\n`;
+    id = crypto.createHash('sha1').update(`commit ${Buffer.byteLength(body)}\0${body}`).digest('hex');
+    if (/^[a-f]{7}/.test(id)) break;
+  }
+  assert.equal(git(['hash-object', '-t', 'commit', '-w', '--stdin'], body).stdout.trim(), id);
+  const { dir } = makeSpotRoot(0);
+  const cells = { L1: `landed as ${id.slice(0, 7)}`, L2: 'the facade was defaced' };
+  fs.writeFileSync(path.join(dir, 'STATUS.md'), ['| Task | State | Validator | Detail | Updated |', '|---|---|---|---|---|', ...Array.from({ length: 10 }, (_, i) => `| L${i + 1} Task | done | v | ${cells[`L${i + 1}`] ?? 'd'} | 2026-01-05 |`), ''].join('\n'));
+  const got = verdictsOf(dir, ['L1', 'L2'], ['--repo', repo]);
+  assert.equal(got.L1.commit.verdict, 'VERIFIED', got.L1.commit.where);
+  assert.equal(got.L2.commit.verdict, 'MISSING', got.L2.commit.where);
 });

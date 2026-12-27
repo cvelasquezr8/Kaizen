@@ -30,7 +30,38 @@ const VERIFIED = 'VERIFIED';
 const MISSING = 'MISSING';
 const UNKNOWN = 'UNKNOWN';
 const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-const readText = (file) => { try { return fs.readFileSync(file, 'utf8'); } catch { return null; } };
+// A file the check needs is there but cannot be read or understood. The run stops on it before anything is written:
+// an empty answer would look like an item with nothing to audit, or like promises at 0 percent.
+export class Unreadable extends Error {}
+// The text of a file, or null when the file does not exist. Any other failure is an error, never "absent".
+const readText = (file) => {
+  try { return fs.readFileSync(file, 'utf8'); } catch (e) {
+    if (e.code === 'ENOENT') return null;
+    throw new Unreadable(`cannot read ${file}: ${e.code ?? e.message}`);
+  }
+};
+
+// Refuses a board the sampler would read only in part: no board table, or a table row left outside any table, which
+// is what a blank line in the middle of the board does to the rows under it.
+export function assertBoard(text, file) {
+  const lines = text.split(/\r?\n/);
+  const cells = (l) => l.trim().replace(/^\|/, '').replace(/\|$/, '').split(/(?<!\\)\|/).map((c) => c.trim());
+  const isRow = (l) => /^\s*\|/.test(l ?? '');
+  const isSeparator = (l) => /^\s*\|?\s*:?-{3,}/.test(l ?? '');
+  const head = lines.findIndex((l, i) => isRow(l) && isSeparator(lines[i + 1]) && cells(l)[0] === 'Task' && cells(l)[1] === 'State');
+  if (head < 0) throw new Unreadable(`${file}: no board table (a header row that starts with Task | State, then a separator row)`);
+  let i = head + 2;
+  while (isRow(lines[i])) i++;
+  const boardEnd = i;
+  let fenced = false;
+  for (; i < lines.length; i++) {
+    if (/^\s*(```|~~~)/.test(lines[i])) { fenced = !fenced; continue; }
+    if (fenced || !isRow(lines[i])) continue;
+    // A later table of its own (header and separator) is fine; its rows are skipped.
+    if (isSeparator(lines[i + 1])) { i += 2; while (isRow(lines[i])) i++; i--; continue; }
+    throw new Unreadable(`${file}:${i + 1}: a table row outside any table; the board table ends at line ${boardEnd}, so the rows after it would not be read`);
+  }
+}
 const firstDate = (s) => (/\d{4}-\d\d-\d\d/.exec(s ?? '') ?? [null])[0];
 
 function gitCommitExists(repos, hash) {
@@ -225,8 +256,16 @@ export function evaluate(row, ctx) {
 }
 
 export const indexPath = (itemDir) => path.join(itemDir, 'audits', 'surprise', INDEX_FILE);
+// The index rows. A line that is not JSON (a write cut short) is an error: read past it, the tasks of that run would
+// look never audited and be drawn again.
 export function readIndex(itemDir) {
-  return (readText(indexPath(itemDir)) ?? '').split(/\r?\n/).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+  const file = indexPath(itemDir);
+  const rows = [];
+  (readText(file) ?? '').split(/\r?\n/).forEach((l, i) => {
+    if (!l.trim()) return;
+    try { rows.push(JSON.parse(l)); } catch { throw new Unreadable(`${file}:${i + 1}: not a JSON line; repair or remove that line by hand, then run again`); }
+  });
+  return rows;
 }
 
 // The tasks a run draws from: closed tasks no earlier run had in its population (fresh), plus tasks whose last

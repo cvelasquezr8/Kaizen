@@ -9,7 +9,7 @@ import crypto from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { record } from '../metrics/ledger.mjs';
-import { MIN_DRAWABLE, ROW_THRESHOLD, autoSince, isMethodItem, logLine, boardRows, buildReport, drawSample, drawable, evaluate, indexPath, leadWindow, loadItem, percentsOf, readIndex, repeatedWork } from './sample.mjs';
+import { MIN_DRAWABLE, ROW_THRESHOLD, Unreadable, assertBoard, autoSince, isMethodItem, logLine, boardRows, buildReport, drawSample, drawable, evaluate, indexPath, leadWindow, loadItem, percentsOf, readIndex, repeatedWork } from './sample.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const KAIZEN = path.resolve(HERE, '..', '..');
@@ -454,10 +454,8 @@ function sample(o) {
   if (o.since !== undefined && o.since !== 'auto' && !/^\d{4}-\d\d-\d\d$/.test(o.since)) throw new Usage(`--since must be YYYY-MM-DD or auto: ${o.since}`);
   const repos = o.repo?.length ? o.repo.map((r) => path.resolve(r)) : [KAIZEN];
   let dirs;
-  if (o.item) {
-    dirs = [path.resolve(o.item)];
-    if (!fs.existsSync(path.join(dirs[0], 'STATUS.md'))) throw new Usage(`no STATUS.md in ${dirs[0]}`);
-  } else {
+  if (o.item) dirs = [path.resolve(o.item)];
+  else {
     const root = itemsRootOf(o);
     if (!root) throw new Usage('no items root: pass --items-root or --item, or set KAIZEN_ITEMS_ROOT');
     let names;
@@ -477,8 +475,18 @@ function sample(o) {
     const rows = histories.get(root);
     return rows ? rows.filter((h) => h.item === path.basename(dir)) : null;
   };
+  // Everything a run reads is read here, before the first write. A board, Log, ledger or index that is there and
+  // cannot be read, or a board that would be read only in part, stops the run with one line that names the file.
   const load = (dir) => {
-    const board = readBoard(dir);
+    const boardFile = path.join(dir, 'STATUS.md');
+    let boardText;
+    try { boardText = fs.readFileSync(boardFile, 'utf8'); } catch (e) {
+      // Under an items root a folder with no board is not an item. A named item must have one.
+      if (e.code === 'ENOENT' && !o.item) return null;
+      throw new Unreadable(`cannot read ${boardFile}: ${e.code === 'ENOENT' ? 'no such file' : e.code ?? e.message}`);
+    }
+    assertBoard(boardText, boardFile);
+    const board = parseBoard(boardText);
     const ctx = loadItem(dir, { repos, ids: board.map((r) => r.id) });
     if (!o['no-history']) { const rows = historyFor(dir); if (rows) ctx.history = new Map(rows.map((h) => [h.task, h])); }
     // One row per task id: an id written on two done rows is one task, read from its last row.
@@ -491,9 +499,10 @@ function sample(o) {
     const since = o.since === 'auto' ? autoSince(index, date) : o.since;
     const all = drawable(done, index, ctx);
     const fresh = since ? all.fresh.filter((r) => (/\d{4}-\d\d-\d\d/.exec(r.updated) ?? [''])[0] >= since) : all.fresh;
-    return { dir, ctx, index, fresh, returned: all.returned, n: fresh.length + all.returned.length, repeatedIds };
+    return { dir, ctx, index, fresh, returned: all.returned, n: fresh.length + all.returned.length, repeatedIds, board, boardText };
   };
-  const loaded = dirs.map(load);
+  const loaded = dirs.map(load).filter(Boolean);
+  if (!loaded.length) throw new Usage(`no item with a board (STATUS.md) in ${itemsRootOf(o)}`);
   const ready = loaded.filter((x) => x.n >= MIN_DRAWABLE);
   if (!ready.length) {
     // Too few closed tasks to draw from. The skip leaves one index line, so a sampler that never runs can be told
@@ -516,8 +525,7 @@ function sample(o) {
   const window = leadWindow(it.index, date);
   const leads = repeatedWork(it.ctx, window.from, window.to);
   // Done rows the board parser gives no task id to are outside the sample; the report counts them.
-  const boardText = fs.readFileSync(path.join(it.dir, 'STATUS.md'), 'utf8');
-  const skippedIds = Math.max(0, boardText.split(/\r?\n/).filter((l) => /^\s*\|[^|]*\|\s*done\s*\|/.test(l)).length - readBoard(it.dir).filter((r) => r.state === 'done').length);
+  const skippedIds = Math.max(0, it.boardText.split(/\r?\n/).filter((l) => /^\s*\|[^|]*\|\s*done\s*\|/.test(l)).length - it.board.filter((r) => r.state === 'done').length);
   const dir = surpriseDir(it.dir);
   let reportName = `SPOT-${date}.md`;
   let text;
@@ -630,6 +638,8 @@ async function main(argv) {
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   main(process.argv.slice(2)).then((code) => { process.exitCode = code; }, (e) => {
     if (e instanceof Usage) { console.error(`surprise-audit: ${e.message}\n${USAGE}`); process.exitCode = 2; }
+    // One line that names the file: nothing was written, and the cause is in the item, not in the command.
+    else if (e instanceof Unreadable) { console.error(`surprise-audit: ${e.message}`); process.exitCode = 1; }
     else { console.error(`surprise-audit: ${e.stack ?? e}`); process.exitCode = 1; }
   });
 }
