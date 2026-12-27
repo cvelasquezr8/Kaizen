@@ -1249,7 +1249,7 @@ const gapNames = (ledger, reopened = T0) => metricsGaps('/items/ab', 'T1', { led
 
 test('reopened gap: a row counts only when written after the reopened time, compared as times and not as text', () => {
   assert.deepEqual(gapNames(delivered()), []);
-  assert.deepEqual(gapNames(delivered({ audit: { time: T0 }, lesson: { time: T0 }, measure: { time: T0 } })), ['no audit row', 'no lesson row', 'no measure row']);
+  assert.deepEqual(gapNames(delivered({ audit: { time: T0 }, lesson: { time: T0 }, measure: { time: T0 } })), ['no audit row', 'no lesson row', 'no measure row'].map((gap) => `${gap} since the task was reopened at ${T0}`));
   // 14:00+05:00 is 09:00Z: as text it reads later than every row, as a time it is before them.
   assert.deepEqual(gapNames(delivered(), '2026-12-20T14:00:00+05:00'), []);
 });
@@ -1258,7 +1258,7 @@ test('reopened gap: a signal from before the reopening still refuses none, and i
   const signal = { kind: 'correction', task: 'T1', time: minute(-5), round: 2 };
   assert.deepEqual(gapNames([signal, ...delivered()]), ['the lesson is none but the task has a signal (correction)']);
   const missing = metricsGaps('/items/ab', 'T1', { ledger: [signal, ...delivered({ lesson: { time: minute(-4) } })], tool: '/k/metrics.mjs', doneRows: 1, reopened: T0 });
-  assert.deepEqual(missing, ["no lesson row: run node '/k/metrics.mjs' record '/items/ab' lesson task='T1' 'note=<kaizen:FILE, project:FILE or dropped:REASON>'"]);
+  assert.deepEqual(missing, ["no lesson row since the task was reopened at 2026-12-20T12:00:00.000Z: run node '/k/metrics.mjs' record '/items/ab' lesson task='T1' 'note=<kaizen:FILE, project:FILE or dropped:REASON>'"]);
 });
 
 test('reopened gap: a codex row from before the reopening still counts', () => {
@@ -1281,4 +1281,11 @@ test('measure gap: each null field needs its own reason, and the first one witho
 
 test('metrics gaps: the word for no tag is not a task id and gets no command', () => {
   assert.deepEqual(metricsGaps('/items/ab', 'untagged', { ledger: [], tool: '/k/metrics.mjs', doneRows: 1 }), ['no task id the ledger accepts: fix the id in its Task cell first']);
+});
+
+test('reopened gap: the audit command names the round after the highest one the ledger has, 1 when it has none', () => {
+  const roundOf = (ledger) => /audit task='T1' round=(\d+) /.exec(metricsGaps('/items/ab', 'T1', { ledger, tool: '/k/metrics.mjs', doneRows: 1, reopened: T0 }).join('\n'))[1];
+  const audit = (round, task = 'T1') => ({ kind: 'audit', task, time: minute(-5), round, auditor: 'validator', confirmed: 0 });
+  assert.equal(roundOf([]), '1');
+  assert.equal(roundOf([audit(3), audit(1), audit(9, 'T2')]), '4');
 });

@@ -459,9 +459,9 @@ const hasEstimate = (x) => x.kind === 'task' && typeof x.estimate?.wallMs === 'n
 
 // Why the latest measure row of a task does not stand, or undefined. mine: the rows of the task in ledger order. A rework row
 // later than the measure makes it stale; a close row only records the end of the work. Times are compared, and the place in
-// the ledger when two are equal.
-function measureGap(mine, measure, doneRows) {
-  if (!measure) return 'no measure row';
+// the ledger when two are equal. since: what follows the text for a missing row.
+function measureGap(mine, measure, doneRows, since) {
+  if (!measure) return `no measure row${since}`;
   const time = (row) => Date.parse(row.time);
   const after = (a, b) => time(a) > time(b) || (time(a) === time(b) && mine.indexOf(a) > mine.indexOf(b));
   const rework = mine.filter((x) => REWORK.includes(x.kind)).reduce((last, x) => (!last || after(x, last) ? x : last), undefined);
@@ -476,7 +476,8 @@ function measureGap(mine, measure, doneRows) {
 // What a done task lacks of the metrics rows the close hook asks for, each as `<what>: run <command>`, so that a refusal
 // says how to clear itself; `<...>` in a command is for the reader to fill in. ledger: the rows of the item ledger. tool:
 // absolute path of metrics.mjs. doneRows: how many done rows the board has for the id. reopened: when the task opened
-// again, if it did; a second delivery needs its own audit, lesson and measure, so only those written later count. A codex
+// again, if it did; a second delivery needs its own audit, lesson and measure, so only those written later count, and the text
+// for a missing one says since when. The audit command names a new round, so that no earlier round is rewritten. A codex
 // row is asked for only when an audit row says Codex audited: with another second auditor there is no log to record. An id
 // the ledger would refuse gets no command, as no row could be written under it, and a path a shell would act on gets the
 // name to fix in place of the command. Paths are written with forward slashes, which Node reads on every system.
@@ -495,9 +496,11 @@ export function metricsGaps(dir, id, { ledger, tool, doneRows, reopened }) {
   const mine = ledger.filter((x) => x.task === id);
   const counts = (row) => reopened === undefined || Date.parse(row.time) > Date.parse(reopened);
   const audits = mine.filter((x) => x.kind === 'audit' && counts(x));
+  const since = reopened === undefined ? '' : ` since the task was reopened at ${reopened}`;
+  const round = 1 + mine.reduce((n, x) => (x.kind === 'audit' ? Math.max(n, x.round) : n), 0);
   const gaps = [];
   if (!mine.some(hasEstimate)) gaps.push(`no estimate in minutes: ${record(`task task='${id}' 'type=<type>' backfilled=yes 'minutes=<minutes>'`)}`);
-  if (!audits.length) gaps.push(`no audit row: ${record(`audit task='${id}' round=1 auditor=validator reported=<n> unique=<n> confirmed=<n> refuted=<n> unproven=<n>`)}`);
+  if (!audits.length) gaps.push(`no audit row${since}: ${record(`audit task='${id}' round=${round} auditor=validator reported=<n> unique=<n> confirmed=<n> refuted=<n> unproven=<n>`)}`);
   if (audits.some((x) => x.auditor === 'codex') && !mine.some((x) => x.kind === 'codex')) gaps.push(`no codex row: ${record(`codex task='${id}' round=<n> log=<file>`)}`);
   // The note is the one free text to fill in: the quotes hold its name too, so a reason typed there reaches the tool whole.
   const note = (forms) => record(`lesson task='${id}' 'note=<${forms}>'`);
@@ -505,9 +508,9 @@ export function metricsGaps(dir, id, { ledger, tool, doneRows, reopened }) {
   // The latest lesson is the one that counts.
   const lesson = mine.findLast((x) => x.kind === 'lesson' && counts(x));
   const signals = !lesson || lesson.note === 'none' ? signalsOf(ledger, id) : [];
-  if (!lesson) gaps.push(`no lesson row: ${note(signals.length ? kept : `none, ${kept}`)}`);
+  if (!lesson) gaps.push(`no lesson row${since}: ${note(signals.length ? kept : `none, ${kept}`)}`);
   else if (signals.length) gaps.push(`the lesson is none but the task has a signal (${signals.join(', ')}): ${note(kept)}`);
-  const unmeasured = measureGap(mine, mine.findLast((x) => x.kind === 'measure' && counts(x)), doneRows);
+  const unmeasured = measureGap(mine, mine.findLast((x) => x.kind === 'measure' && counts(x)), doneRows, since);
   if (unmeasured) gaps.push(`${unmeasured}: ${run(`measure '${item}' --task '${id}'`)}`);
   return gaps;
 }

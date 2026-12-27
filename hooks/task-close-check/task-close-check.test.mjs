@@ -2039,7 +2039,9 @@ const noAudit = (w, id = 'T1') => gapOf(w, id, 'no audit row', `audit task='${id
 const noCodex = (w, id = 'T1') => gapOf(w, id, 'no codex row', `codex task='${id}' round=<n> log=<file>`);
 const bothGaps = (w, id = 'T1') => [noEstimate(w, id), noAudit(w, id), METRICS_LAST];
 // A reopened task is a new delivery: the lesson and the measure of the first one no longer count.
-const reopenedGaps = (w, id = 'T1') => [noEstimate(w, id), noAudit(w, id), noLesson(w, id), noMeasure(w, id)];
+// The text of a missing row of a reopened task: it names the time the baseline holds.
+const sinceReopened = (w, line, id = 'T1') => line.replace(': run ', ` since the task was reopened at ${baselineRows(w).at(-1).reopened[id]}: run `);
+const reopenedGaps = (w, id = 'T1') => [noEstimate(w, id), ...[noAudit, noLesson, noMeasure].map((gap) => sinceReopened(w, gap(w, id), id))];
 
 // An old Updated date: no close row is written, and the metrics rule never reads that cell.
 const mrow = (id, state, detail = 'first note') => `| ${id} Export | ${state} | \`npm test\` | ${detail} | 2000-01-01 |`;
@@ -3137,7 +3139,9 @@ test('measure gate: a reopened task is asked again for its audit, lesson and mea
   silent(stopAt(w));
   writeBoard(w, mrow('T1', 'done'));
   const lesson = gapOf(w, 'T1', 'no lesson row', `lesson task='T1' 'note=<none, kaizen:FILE, project:FILE or dropped:REASON>'`);
-  refusedWith(stopAt(w), [noAudit(w), lesson, noMeasure(w), METRICS_LAST]);
+  const stopped = stopAt(w);
+  // The first delivery was audited in round 1.
+  refusedWith(stopped, [...[noAudit(w).replace('round=1', 'round=2'), lesson, noMeasure(w)].map((line) => sinceReopened(w, line)), METRICS_LAST]);
   // Rows written after the reopening count.
   appendLedger(w, { ...auditEntry(), time: new Date().toISOString() }, { ...ledgerRow('lesson', 'T1', { note: 'none' }), time: new Date().toISOString() }, { ...measureEntry(), time: new Date().toISOString() });
   silent(stopAt(w));
@@ -3196,7 +3200,9 @@ test('measure gate: a row that goes done, pending, dropped and done again keeps 
   }
   writeBoard(w, mrow('T1', 'done'));
   const lesson = gapOf(w, 'T1', 'no lesson row', `lesson task='T1' 'note=<none, kaizen:FILE, project:FILE or dropped:REASON>'`);
-  refusedWith(stopAt(w), [noAudit(w), lesson, noMeasure(w), METRICS_LAST]);
+  const stopped = stopAt(w);
+  // The first delivery was audited in round 1.
+  refusedWith(stopped, [...[noAudit(w).replace('round=1', 'round=2'), lesson, noMeasure(w)].map((line) => sinceReopened(w, line)), METRICS_LAST]);
 });
 
 // A copy of the hook and its tools without the metrics baseline module, as a partial install would leave them.
@@ -3220,4 +3226,43 @@ test('CG.z the close gate and the report check do not need the metrics baseline 
   assert.equal(passed.status, 0, passed.stderr);
   assert.deepEqual(lines(passed), [recorded('T1', SAMPLE)]);
   assert.equal(tierClose(low, 'T1').tier, 'low');
+});
+
+test('measure gate: the log tells a task reopened after its rows from one that never had them', (t) => {
+  const w = metricsWorld(t, { lessons: false, measures: false, ledger: [taskEntry()] });
+  const lesson = gapOf(w, 'T1', 'no lesson row', `lesson task='T1' 'note=<none, kaizen:FILE, project:FILE or dropped:REASON>'`);
+  const never = [noAudit(w), lesson, noMeasure(w)];
+  refusedWith(stopAt(w), [...never, METRICS_LAST]);
+  appendLedger(w, auditEntry(), ledgerRow('lesson', 'T1', { note: 'none' }), measureEntry());
+  silent(stopAt(w));
+  writeBoard(w, mrow('T1', 'pending'));
+  silent(stopAt(w));
+  writeBoard(w, mrow('T1', 'done'));
+  const stopped = stopAt(w);
+  const again = never.map((line) => sinceReopened(w, line).replace('round=1', 'round=2'));
+  refusedWith(stopped, [...again, METRICS_LAST]);
+  assert.deepEqual(metricsLog(w), [...never, ...again].map((line) => metricsRow('enforce', line)));
+});
+
+test('measure gate: the printed audit command of a reopened task leaves the first round as it was', async (t) => {
+  const { firstPassYield, taskScores } = await import('../../tools/metrics/score.mjs');
+  const { readLedger } = await import('../../tools/metrics/ledger.mjs');
+  const weights = { start: 100, per_confirmed: 10, per_extra_round: 5, per_escaped: 20, floor: 0 };
+  // A verifier row wins over the other rows of its round, so a finding added to that round would be lost.
+  for (const auditor of ['validator', 'verifier']) {
+    const w = measureWorld(t, [measureEntry()], { ledger: [taskEntry(), auditEntry('T1', auditor), ledgerRow('lesson', 'T1', { note: 'none' }), measureEntry()] });
+    silent(stopAt(w));
+    writeBoard(w, mrow('T1', 'pending'));
+    silent(stopAt(w));
+    writeBoard(w, mrow('T1', 'done'));
+    const printed = rawLines(stopAt(w)).find((line) => line.includes(' audit task='));
+    const command = printed.split(': run ')[1].replace('reported=<n> unique=<n> confirmed=<n> refuted=<n> unproven=<n>', 'reported=1 unique=1 confirmed=1 refuted=0 unproven=0');
+    const ran = runShell(command, emptyDir(t));
+    assert.equal(ran.status, 0, ran.stderr);
+    const { rows } = readLedger(w.dir);
+    assert.equal(firstPassYield(rows), 1, auditor);
+    assert.equal(taskScores(rows.filter((r) => r.kind === 'audit' && r.round === 1), weights)[0].confirmed, 0, auditor);
+    const [score] = taskScores(rows, weights);
+    assert.deepEqual([score.confirmed, score.rounds], [1, 2], auditor);
+  }
 });
