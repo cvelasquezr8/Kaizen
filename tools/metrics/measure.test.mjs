@@ -448,3 +448,146 @@ test('damaged ledger lines are counted in one line and leave the exit code', (t)
   fs.appendFileSync(path.join(made, 'metrics', 'ledger.jsonl'), 'not json\n{\n');
   refused(made, () => cli(made, fix.home), 2, /^measure: 2 damaged ledger line\(s\), not counted\nmeasure: no reason for null reported, confirmed:/);
 });
+
+test('a Claude home with no projects folder is a read error, not a transcript that is gone', (t) => {
+  const fix = plain(t);
+  // Misspelled, the projects folder instead of its parent, and a tilde no shell expanded.
+  for (const home of [path.join(fix.dir, 'typo'), path.join(fix.home, 'projects'), '~/.claude']) {
+    const err = refused(fix.item, () => cli(fix.item, home), 1);
+    assert.equal(err, `measure: no projects folder in the Claude home ${home}\n`);
+  }
+  // One mistyped home of two: what the other holds would pass for the whole.
+  const second = path.join(fix.dir, 'secnod');
+  const err = refused(fix.item, () => cli(fix.item, fix.home, '--claude-home', second), 1);
+  assert.equal(err, `measure: no projects folder in the Claude home ${second}\n`);
+});
+
+test('the default worker home counts only with a projects folder, the user home is always one', (t) => {
+  const fix = plain(t);
+  const user = path.join(fix.dir, 'user');
+  fs.mkdirSync(path.join(user, '.claude-worker'), { recursive: true });
+  const run = () => spawnSync(process.execPath, [metrics, 'measure', fix.item, '--task', 'T1'], { encoding: 'utf8', env: { ...process.env, HOME: user, USERPROFILE: user } });
+
+  const err = refused(fix.item, run, 1);
+  assert.equal(err, `measure: no projects folder in the Claude home ${path.join(user, '.claude')}\n`);
+  fs.cpSync(fix.home, path.join(user, '.claude'), { recursive: true });
+  const r = run();
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(measured(fix.item).tokens, 165);
+});
+
+test('an agent meta file that cannot be read or parsed exits 1 and names the file', (t) => {
+  const fix = plain(t);
+  const meta = fix.agentFile('w1').replace(/\.jsonl$/, '.meta.json');
+  const named = () => assert.ok(refused(fix.item, () => cli(fix.item, fix.home), 1, /^measure: agent meta unreadable: /).includes(meta));
+  fs.writeFileSync(meta, '{"agentType":');
+  named();
+  // A folder in its place cannot be read.
+  fs.rmSync(meta);
+  fs.mkdirSync(meta);
+  named();
+  // An absent meta file is an agent with no tag, as before.
+  fs.rmdirSync(meta);
+  const r = cli(fix.item, fix.home);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(measured(fix.item).tokens, 55);
+});
+
+test('a session id is looked for unless it could name another path', async (t) => {
+  const paths = ['../proj/S3', '..', 'proj/S3', 'proj\\S3', 'S1:x', 'S\u00003'];
+  const fix = plain(t, { rows: [sessionRow('S+2'), ...paths.map(sessionRow)] });
+  session(fix.home, 'S+2', { agents: { w2: agent('worker', '[T1] more', reply('10:40', { input: 1000 })) } });
+  session(fix.home, 'S3', { agents: { w3: agent('worker', '[T1] unrecorded', reply('10:45', { input: 7000 })) } });
+
+  await measure(fix.item, 'T1', { homes: [fix.home] });
+  const got = measured(fix.item);
+  assert.deepEqual([got.tokens, got.sessions, got.missingSessions], [1165, 2, paths.length]);
+});
+
+test('a transcript recorded under another spelling is counted once', async (t) => {
+  // A file system that ignores case finds the one file under both ids; another finds it under one.
+  const fix = plain(t, { rows: [sessionRow('s1')] });
+  await measure(fix.item, 'T1', { homes: [fix.home] });
+  const got = measured(fix.item);
+  assert.deepEqual([got.tokens, got.activeMs, got.sessions], [165, 3 * MIN, 1]);
+});
+
+test('a tag row of an agent moved to another task while measuring refuses the measure', async (t) => {
+  const fix = plain(t);
+  let after;
+  const { status, printed } = await measureWhile(t, fix, () => {
+    record(fix.item, 'tag', { agent: 'w1', task: 'T2', round: 1 });
+    after = ledgerText(fix.item);
+  });
+  assert.equal(status, 2);
+  assert.deepEqual(printed, ['measure: the ledger changed while measuring T1: run the command again']);
+  assert.equal(ledgerText(fix.item), after);
+});
+
+test('a finding Codex raised proves that it audited', (t) => {
+  const fix = plain(t);
+  const finding = row('finding', '10:30', { task: 'T1', round: 1, id: 'U1', sources: 'validator:F1,codex:F2', verdict: 'CONFIRMED' });
+  const made = item(path.join(fix.dir, 'raised'), [taskRow('09:50'), sessionRow('S1'), finding, audit('10:30', 'validator'), closeRow('11:00')]);
+  refused(made, () => cli(made, fix.home), 2, /no reason for null codexTokens:/);
+});
+
+test('the word for no tag is not a task id', (t) => {
+  const fix = plain(t, { states: [['untagged', 'done']], agents: { u1: agent('worker', 'no tag', reply('10:00', { input: 5 })) } });
+  const run = () => spawnSync(process.execPath, [metrics, 'measure', fix.item, '--task', 'untagged', '--claude-home', fix.home, ...reasonArgs(['activeMs'])], { encoding: 'utf8' });
+  refused(fix.item, run, 2, /^measure: untagged is the word for no tag, not a task id$/m);
+});
+
+test('transcript lines that cannot be read are counted in one line and leave the exit code', (t) => {
+  const fix = plain(t, {
+    main: [said('09:00'), 'not json', ''],
+    agents: {
+      w1: agent('worker', '[T1] build', reply('10:00', { input: 100 }), '{"type":'),
+      v1: agent('validator', '[T1] audit', reply('10:10', { model: OPUS, input: 50 })),
+    },
+  });
+  const r = cli(fix.item, fix.home);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stderr, 'measure: 2 unreadable transcript line(s), not counted\n');
+  assert.equal(measured(fix.item).tokens, 150);
+});
+
+test('a later tag row of an agent wins', async (t) => {
+  const tag = (clock, agentId, task) => row('tag', clock, { agent: agentId, task, round: 1 });
+  const fix = plain(t, { rows: [tag('10:40', 'w1', 'T1'), tag('10:41', 'u1', 'T9'), tag('10:45', 'w1', 'T9'), tag('10:46', 'u1', 'T1')], agents: {
+    w1: agent('worker', 'moved away', reply('10:00', { input: 100 })),
+    u1: agent('worker', 'moved here', reply('10:05', { input: 1000 })),
+    v1: agent('validator', '[T1] audit', reply('10:10', { model: OPUS, input: 50 })),
+  } });
+  await measure(fix.item, 'T1', { homes: [fix.home] });
+  assert.equal(measured(fix.item).tokens, 1050);
+});
+
+test('two transcripts of one session in one home exit 1', (t) => {
+  const fix = plain(t);
+  const other = path.join(fix.home, 'projects', 'other');
+  fs.mkdirSync(other);
+  fs.copyFileSync(fix.file, path.join(other, 'S1.jsonl'));
+  refused(fix.item, () => cli(fix.item, fix.home), 1, /^measure: 2 transcripts of session S1: /);
+});
+
+test('an item folder name a shell reads prints no command', (t) => {
+  const fix = plain(t, { agents: { u1: agent('worker', 'no tag', reply('10:00', { input: 1 })) } });
+  const made = item(path.join(fix.dir, "it's"), [taskRow('09:50'), sessionRow('S1')]);
+  const err = refused(made, () => cli(made, fix.home), 2, /: no command is printed, first fix the folder name in /);
+  assert.ok(!err.includes('tag agent='), err);
+});
+
+test('an agent id the ledger refuses prints no command', (t) => {
+  const fix = plain(t, { agents: { 'a.b': agent('worker', 'no tag', reply('10:00', { input: 1 })) } });
+  const err = refused(fix.item, () => cli(fix.item, fix.home), 2, /^- no tag \(worker\): no command, the ledger does not accept this id$/m);
+  assert.ok(!err.includes("agent='a.b'"), err);
+});
+
+test('a tag keyed main does not count', (t) => {
+  const fix = plain(t, {
+    main: [said('10:40'), reply('10:41', { input: 5000 })],
+    agents: { u1: agent('worker', 'no tag', reply('10:00', { input: 1 })) },
+    rows: [row('tag', '10:45', { agent: 'main', task: 'T1', round: 1 })],
+  });
+  refused(fix.item, () => cli(fix.item, fix.home), 2, /^measure: no tagged agent or session for T1$/m);
+});

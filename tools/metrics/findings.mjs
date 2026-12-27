@@ -83,11 +83,15 @@ export function formatFindings(s) {
   ].join('\n');
 }
 
+// The panel reports, one critic or one per lens: their audit row is recorded by hand, as the judges method orders, so none is
+// derived from findings and none is compared with them.
+export const HAND_RECORDED = ['critic', 'panel'];
+
 // The audit rows the findings of one task and round imply: one per configured auditor with entries, then the verifier.
 export function derivedRows(s, config = loadConfig()) {
   const [g] = s.groups;
   const base = { task: g.task, round: g.round };
-  const perAuditor = Object.keys(config.auditor_roles ?? {}).filter((a) => a !== 'verifier')
+  const perAuditor = Object.keys(config.auditor_roles ?? {}).filter((a) => a !== 'verifier' && !HAND_RECORDED.includes(a))
     .map((a) => s.auditors.find((x) => x.auditor === a)).filter(Boolean)
     .map((a) => ({ ...base, auditor: a.auditor, reported: a.reported, unique: a.unique, confirmed: a.confirmed, refuted: a.refuted, unproven: a.unproven, found_confirmed: a.confirmed }));
   const verifier = { ...base, auditor: 'verifier', reported: g.reported, unique: g.unique, confirmed: g.confirmed, refuted: g.refuted, unproven: g.unproven };

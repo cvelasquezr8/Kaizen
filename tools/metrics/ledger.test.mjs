@@ -1409,3 +1409,10 @@ test('a measure row is refused when its task has a row it did not count', async 
   assert.throws(() => recordMeasure(item, MEASURE, seen), (e) => e.code === 'REFUSED' && e.message === 'the ledger changed while measuring T1: run the command again');
   assert.equal(fs.readFileSync(path.join(item, 'metrics', 'ledger.jsonl'), 'utf8'), before);
 });
+
+test('wall time: a measure row starts no task', () => {
+  const measure = { kind: 'measure', time: at(-30), task: 'C1' };
+  const close = { kind: 'close', time: at(1), task: 'C1' };
+  assert.equal(actualWallMs([measure], close), null);
+  assert.equal(actualWallMs([measure, { kind: 'audit', time: at(-9), task: 'C1' }], close), 10 * MIN);
+});

@@ -23,15 +23,19 @@ const tool = fileURLToPath(new URL('./metrics.mjs', import.meta.url));
 const refuse = (m) => Object.assign(new Error(m), { code: 'REFUSED' });
 const sumOf = (list, of) => list.reduce((n, x) => n + of(x), 0);
 
-// The CLI worker panes keep their transcripts in a profile folder of their own.
+// Null when there is nothing there; any other failure is a read error.
+const statOf = (file) => {
+  try { return fs.statSync(file); } catch (e) { if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return null; throw e; }
+};
+const isThere = (file) => Boolean(statOf(file)?.isFile());
+const hasProjects = (home) => Boolean(statOf(path.join(home, 'projects'))?.isDirectory());
+
+// The CLI worker panes keep their transcripts in a profile folder of their own; one that never held a session is left out.
 function defaultHomes() {
   const [main, worker] = ['.claude', '.claude-worker'].map((n) => path.join(os.homedir(), n));
-  return fs.existsSync(worker) ? [main, worker] : [main];
+  return hasProjects(worker) ? [main, worker] : [main];
 }
 
-const isThere = (file) => {
-  try { return fs.statSync(file).isFile(); } catch (e) { if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return false; throw e; }
-};
 const namesIn = (dir) => {
   try { return fs.readdirSync(dir); } catch (e) { if (e.code === 'ENOENT') return []; throw e; }
 };
@@ -42,8 +46,8 @@ const writtenAt = (file) => fs.statSync(file).mtimeMs;
 // The transcript of a recorded session, from the first home that holds it; null when none does. A folder that cannot be
 // read is an error: it must not pass for a transcript that is gone.
 function findTranscript(id, homes) {
-  // The id becomes part of a path: no separators and no `..`.
-  if (!/^[A-Za-z0-9._-]+$/.test(id) || id.includes('..')) return null;
+  // The id becomes part of a path: one that could name another file or folder is not looked for.
+  if (/[/\\:\0]/.test(id) || id.includes('..')) return null;
   for (const home of homes) {
     const root = path.join(home, 'projects');
     const hits = namesIn(root).map((d) => path.join(root, d, `${id}.jsonl`)).filter(isThere);
@@ -83,13 +87,19 @@ function add(into, agent, unpriced) {
 // What the recorded sessions hold of the task. Transcripts are large: one session is read at a time, only sums are kept,
 // and one last written before the task began is not opened.
 async function readSessions(ids, { task, homes, configPath, overrides, since, roles }) {
-  const got = { found: 0, missing: 0, all: bucket(), validators: bucket(), activeMs: null, rounds: new Set(), firstMs: Infinity, untagged: [] };
+  const got = { found: 0, missing: 0, skipped: 0, all: bucket(), validators: bucket(), activeMs: null, rounds: new Set(), firstMs: Infinity, untagged: [] };
+  // A file system that ignores case finds one transcript under two spellings of its id.
+  const seen = new Set();
   for (const id of ids) {
     const file = findTranscript(id, homes);
     if (!file) { got.missing++; continue; }
+    const real = fs.realpathSync.native(file);
+    if (seen.has(real)) continue;
+    seen.add(real);
     got.found++;
     if (since !== null && lastWritten(file) < since) continue;
-    const session = await readSession(file, { configPath, overrides });
+    const session = await readSession(file, { configPath, overrides, strictMeta: true });
+    got.skipped += session.skipped_lines;
     const unpriced = new Set(session.unpriced.map((u) => u.model));
     for (const agent of session.agents) {
       if (agent.task === task) {
@@ -131,9 +141,15 @@ function tagFirst(what, { itemDir, task, untagged, start }) {
 }
 
 // Writes the measure row of a done task. Throws with code REFUSED, writing nothing, when the board has no done row for it,
-// no agent or validator is tagged, a value is null with no reason, or the task got a ledger row while it was measured.
+// no agent or validator is tagged, a value is null with no reason, or the task got a ledger row, or any agent a tag row,
+// while it was measured.
 // Returns the fields of reasons that were not needed.
 export async function measureTask(itemDir, task, { homes = defaultHomes(), configPath, now = new Date(), reasons = {} } = {}) {
+  // session.mjs files every agent without a tag under this word: measured as a task, it would take them all.
+  if (task === 'untagged') throw refuse('untagged is the word for no tag, not a task id');
+  // A home that is not there holds no transcript, which would read as transcripts gone.
+  const noProjects = homes.find((home) => !hasProjects(home));
+  if (noProjects !== undefined) throw new Error(`no projects folder in the Claude home ${noProjects}`);
   const board = fs.readFileSync(path.join(itemDir, 'STATUS.md'), 'utf8');
   if (!findColumns(board)) throw new Error('STATUS.md has no table with Task and State columns');
   // Counted as the close hook counts them, which compares this number with the board later.
@@ -151,6 +167,7 @@ export async function measureTask(itemDir, task, { homes = defaultHomes(), confi
   const since = taskRow ? Date.parse(taskRow.time) : null;
   const roles = new Set(Object.values(config.auditor_roles ?? {}).filter(Boolean));
   const got = await readSessions(recorded, { task, homes, configPath, overrides, since, roles });
+  if (got.skipped) console.error(`measure: ${got.skipped} unreadable transcript line(s), not counted`);
   const start = since ?? (Number.isFinite(got.firstMs) ? got.firstMs : null);
 
   // With every transcript gone there is nothing left to tag.
@@ -194,6 +211,10 @@ export async function measureTask(itemDir, task, { homes = defaultHomes(), confi
     doneRows: done[task],
   };
 
+  // An audit row by Codex, or a finding it raised, shows that it audited.
+  const codexAudited = audits.some((r) => r.auditor === 'codex')
+    || mine.some((r) => r.kind === 'finding' && r.sources.split(',').some((s) => s.startsWith('codex:')));
+
   // The causes this tool can prove.
   const noPrice = (b) => (b.unpriced.size ? `no price for ${[...b.unpriced].join(', ')}` : gone);
   const noStart = () => {
@@ -208,7 +229,7 @@ export async function measureTask(itemDir, task, { homes = defaultHomes(), confi
     costUsd: noPrice(got.all),
     validatorTokens: gone,
     validatorCostUsd: noPrice(got.validators),
-    codexTokens: codexRows.length || audits.some((r) => r.auditor === 'codex') ? undefined : 'Codex did not audit',
+    codexTokens: codexRows.length || codexAudited ? undefined : 'Codex did not audit',
     rounds: gone,
   };
   const why = {};

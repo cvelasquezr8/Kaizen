@@ -478,7 +478,6 @@ test('derivedRows is exported: one audit row per configured auditor with entries
   assert.deepEqual(derivedRows(findingStats(rows, [], { task: 'T1', round: 2 })), [
     { task: 'T1', round: 2, auditor: 'validator', reported: 1, unique: 1, confirmed: 0, refuted: 1, unproven: 0, found_confirmed: 0 },
     { task: 'T1', round: 2, auditor: 'recheck', reported: 1, unique: 1, confirmed: 1, refuted: 0, unproven: 0, found_confirmed: 1 },
-    { task: 'T1', round: 2, auditor: 'panel', reported: 1, unique: 1, confirmed: 1, refuted: 0, unproven: 0, found_confirmed: 1 },
     { task: 'T1', round: 2, auditor: 'verifier', reported: 3, unique: 2, confirmed: 1, refuted: 1, unproven: 0 },
   ]);
 });
@@ -496,15 +495,14 @@ test('findings --record counts the audit rows the close hook marked as the rows 
   assert.deepEqual(rowsOf(item).map((r) => [r.kind, r.by]), [['finding', 'close'], ['audit', 'close'], ['audit', undefined]]);
 });
 
-test('critic and panel reports are derived and compared like the other auditors', async () => {
+test('critic and panel rows are recorded by hand: none is derived from findings or compared with them', async () => {
   const { derivedRows, findingStats } = await import('./findings.mjs');
   const { missingRows } = await import('../compliance/compliance.mjs');
   const finding = [{ task: 'T1', round: 1, id: 'U1', sources: 'critic:F1,panel:F1', verdict: 'CONFIRMED' }];
   const audit = derivedRows(findingStats(finding.map((f) => ({ kind: 'finding', ...f })), [], { task: 'T1', round: 1 }));
-  assert.deepEqual(audit.map((r) => [r.auditor, r.reported, r.confirmed]), [['critic', 1, 1], ['panel', 1, 1], ['verifier', 2, 1]]);
-  const rounds = [{ round: 1, finding, audit }];
+  assert.deepEqual(audit.map((r) => [r.auditor, r.reported, r.confirmed]), [['verifier', 2, 1]]);
   const recorded = finding.map((f) => ({ kind: 'finding', ...f }));
-  assert.deepEqual(missingRows(rounds, 'T1', recorded).audit.map((r) => r.auditor), ['critic', 'panel', 'verifier']);
-  const other = { kind: 'audit', ...audit[1], reported: 9 };
-  assert.deepEqual(missingRows(rounds, 'T1', [...recorded, other]).differing, [1]);
+  const byHand = ['critic', 'panel'].map((auditor) => ({ kind: 'audit', ...audit[0], auditor, reported: 9 }));
+  const got = missingRows([{ round: 1, finding, audit }], 'T1', [...recorded, ...byHand]);
+  assert.deepEqual([got.differing, got.audit.map((r) => r.auditor)], [[], ['verifier']]);
 });

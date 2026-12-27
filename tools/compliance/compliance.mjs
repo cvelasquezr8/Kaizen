@@ -10,7 +10,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { cells, findColumns, plain } from '../../hooks/lib/board-rows.mjs';
-import { derivedRows, findingStats } from '../metrics/findings.mjs';
+import { derivedRows, findingStats, HAND_RECORDED } from '../metrics/findings.mjs';
 import { normalize, readLedger } from '../metrics/ledger.mjs';
 import { loadConfig } from '../metrics/session.mjs';
 import { computeTier } from '../risk-tier/risk-tier.mjs';
@@ -407,7 +407,7 @@ const COUNTS = ['reported', 'unique', 'confirmed', 'refuted', 'unproven', 'found
 // that lacks a finding gets nothing either, each missing id in `sealed`.
 export function missingRows(rounds, id, ledger) {
   const out = { differing: [], finding: [], audit: [] };
-  const derived = Object.keys(loadConfig().auditor_roles ?? {});
+  const derived = Object.keys(loadConfig().auditor_roles ?? {}).filter((a) => !HAND_RECORDED.includes(a));
   for (const { round, finding, audit } of rounds) {
     const recorded = ledger.filter((r) => r.task === id && r.round === round);
     const latest = new Map(recorded.filter((r) => r.kind === 'finding').map((r) => [r.id, r]));

@@ -610,3 +610,14 @@ test('MT.g without the override nothing changes; a tag for agent main is ignored
   assert.deepEqual(await readSession(file, { overrides: { other: { task: 'T1' } } }), base);
   assert.notEqual(id, 'main');
 });
+
+test('config: a panel report has no role of its own', () => {
+  assert.equal(loadConfig().auditor_roles.panel, null);
+});
+
+test('strictMeta: a meta file that cannot be read throws and names it, an absent one does not', async (t) => {
+  const { file } = makeSession(t, [asst('m1', OPUS, { input: 1 })], { agents: { a1: { lines: [asst('s1', OPUS, { input: 1 })], meta: '{broken' } } });
+  await assert.rejects(readSession(file, { strictMeta: true }), (e) => e.message.startsWith('agent meta unreadable: ') && e.message.includes('agent-a1.meta.json'));
+  fs.rmSync(path.join(path.dirname(file), path.basename(file, '.jsonl'), 'subagents', 'agent-a1.meta.json'));
+  assert.equal((await readSession(file, { strictMeta: true })).agents[1].role, 'unknown');
+});

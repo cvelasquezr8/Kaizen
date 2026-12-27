@@ -232,11 +232,11 @@ export function parseCodexLog(logText) {
 export const errorPct = (estimate, actual) => (estimate ? Math.round(((actual - estimate) / estimate) * 100) : null);
 
 // Wall time of a task up to its close: the close time minus the task's earliest other non-backfilled row. A row the close
-// hook wrote (`by`) was written at the close, so it starts nothing.
+// hook wrote (`by`) was written at the close, and a measure row is written about work already done, so neither starts anything.
 // Null for a backfilled close, a task with no such row, or a negative difference.
 export function actualWallMs(rows, close) {
   if (close.backfilled) return null;
-  const start = Math.min(...rows.filter((r) => r.task === close.task && r.kind !== 'close' && !r.backfilled && !r.by).map((r) => Date.parse(r.time)));
+  const start = Math.min(...rows.filter((r) => r.task === close.task && r.kind !== 'close' && r.kind !== 'measure' && !r.backfilled && !r.by).map((r) => Date.parse(r.time)));
   const actual = Date.parse(close.time) - start;
   return actual >= 0 ? actual : null;
 }
@@ -386,10 +386,11 @@ export function recordMany(itemDir, kind, build, { by } = {}) {
 
 // The one writer of a measure row, for the measure command: its numbers are measured, so none is taken from input. A task
 // can have several, and readers take the latest. counted: the ledger rows the numbers were computed from. When the task has
-// got another row since, nothing is written: the measure row would look newer than a row it did not count.
+// got another row since, nothing is written: the measure row would look newer than a row it did not count. The same for
+// a tag row of any task, which can move one of its agents away.
 export function recordMeasure(itemDir, fields, counted) {
   const norm = validate(fields, SCHEMA.measure, DERIVED.measure);
-  const ofTask = (rows) => JSON.stringify(rows.filter((r) => r.task === norm.task));
+  const ofTask = (rows) => JSON.stringify(rows.filter((r) => r.task === norm.task || r.kind === 'tag'));
   return locked(itemDir, () => {
     if (ofTask(readLedger(itemDir, { strict: true }).rows) !== ofTask(counted)) throw refuse(`the ledger changed while measuring ${norm.task}: run the command again`);
     const row = { kind: 'measure', time: new Date().toISOString(), ...norm };

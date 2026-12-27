@@ -97,11 +97,16 @@ function spans(events, cutoffMs) {
   return { wallMs, activeMs, waitingMs: wallMs - activeMs };
 }
 
-function readMeta(file) {
+// An absent meta file leaves the agent unnamed. So does a damaged one, unless the caller is strict: without it the agent
+// loses its tag, and a total for a task would leave its tokens out in silence.
+function readMeta(file, strict) {
   try {
     const meta = JSON.parse(noBom(fs.readFileSync(file, 'utf8')));
     return meta && typeof meta === 'object' ? meta : {};
-  } catch { return {}; }
+  } catch (e) {
+    if (strict && e.code !== 'ENOENT') throw new Error(`agent meta unreadable: ${file}: ${e.message}`);
+    return {};
+  }
 }
 
 function resolveTarget(target, claudeHome) {
@@ -139,7 +144,7 @@ const group = (items, keyOf) => {
   return Object.fromEntries([...g].map(([k, v]) => [k, rollup(v)]));
 };
 
-export async function readSession(target, { claudeHome = path.join(os.homedir(), '.claude'), configPath, overrides = {} } = {}) {
+export async function readSession(target, { claudeHome = path.join(os.homedir(), '.claude'), configPath, overrides = {}, strictMeta = false } = {}) {
   const config = loadConfig(configPath);
   const prices = config.prices;
   const cutoffMs = config.idleCutoffMs ?? loadConfig().idleCutoffMs;
@@ -149,7 +154,7 @@ export async function readSession(target, { claudeHome = path.join(os.homedir(),
   const subDir = path.join(path.dirname(file), session, 'subagents');
   if (fs.existsSync(subDir)) {
     for (const f of fs.readdirSync(subDir).filter((n) => /^agent-.+\.jsonl$/.test(n)).sort()) {
-      const meta = readMeta(path.join(subDir, f.replace(/\.jsonl$/, '.meta.json')));
+      const meta = readMeta(path.join(subDir, f.replace(/\.jsonl$/, '.meta.json')), strictMeta);
       transcripts.push({ id: f.slice(6, -6), role: meta.agentType ?? 'unknown', description: meta.description ?? '', file: path.join(subDir, f) });
     }
   }

@@ -2018,6 +2018,16 @@ fs.readdirSync = (dir, ...rest) => {
   assert.deepEqual(writtenRows(blind), []);
 });
 
+test('CF.s a panel row recorded by hand does not stop the close when the findings name a critic or a lens report', (t) => {
+  for (const source of ['critic:F1', 'panel-security:F1']) {
+    const w = gateWorld(t, { reports: { ...BOTH, 'T1-verdicts-r1.md': verdicts(`U1 CONFIRMED ${source}`) } });
+    appendLedger(w, findingRow({ sources: source }), auditRow('verifier', 1), auditRow('panel', 1));
+    const r = runGate(w);
+    assert.equal(r.status, 0, `${source}: ${r.stderr}`);
+    assert.deepEqual(closedIds(w), ['T1'], source);
+  }
+});
+
 // Metrics rule: a done row without its estimate and audit rows in the item ledger sends back the session that worked on it.
 const ALPHA = '001 - Alpha';
 const slashed = (p) => p.replaceAll('\\', '/');
