@@ -3020,3 +3020,15 @@ test('signal gate: a REFUTED finding is no signal', (t) => {
   appendLedger(w, findingEntry());
   refusedWith(runMetrics(w), [emptyLesson(w, 'finding'), METRICS_LAST]);
 });
+
+test('metrics gate: the printed estimate command, filled in, clears the gap, with no task row and after a row without minutes', (t) => {
+  for (const first of [[], [ledgerRow('task', 'T1', { type: 'tool' })]]) {
+    const w = metricsWorld(t, { ledger: [...first, auditEntry()] });
+    const r = runMetrics(w);
+    refusedWith(r, [noEstimate(w), METRICS_LAST]);
+    const command = rawLines(r)[0].split(': run ')[1].replace('<type>', 'product feature').replace('<minutes>', '0');
+    const ran = runShell(command, emptyDir(t));
+    assert.equal(ran.status, 0, ran.stderr);
+    silent(runMetrics(w));
+  }
+});

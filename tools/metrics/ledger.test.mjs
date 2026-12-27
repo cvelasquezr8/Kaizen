@@ -1302,6 +1302,27 @@ test('late task row: a third row is refused', (t) => {
   assert.equal(lines(item).length, 2);
 });
 
+test('late task row: refused when the ledger cannot be read, ledger unchanged', (t) => {
+  const item = scratch(t);
+  record(item, 'task', { task: 'T1', type: 'tool' });
+  record(item, 'task', LATE);
+  const before = fs.readFileSync(ledgerFile(item));
+  failReads(t, ledgerFile(item));
+  const stderr = t.mock.method(console, 'error', () => {});
+  const status = main([item, 'task', 'task=T1', 'type=tool', 'backfilled=yes', 'minutes=15']);
+  const printed = stderr.mock.calls.map((c) => c.arguments.join(' '));
+  t.mock.restoreAll();
+  assert.equal(status, 2);
+  assert.deepEqual(printed, ['ledger: ledger unreadable: EACCES: permission denied']);
+  assert.deepEqual(fs.readFileSync(ledgerFile(item)), before);
+});
+
+test('late task row: the first row of an item with no ledger yet is stored', (t) => {
+  const item = scratch(t);
+  record(item, 'task', { task: 'T1', type: 'tool' });
+  assert.deepEqual(lines(item).map((r) => r.task), ['T1']);
+});
+
 // The estimate typed by hand: a plain number of minutes, so that no JSON has to pass through the shell.
 const cliTask = (item, ...pairs) => spawnSync(process.execPath, [metricsScript, 'record', item, 'task', 'type=tool', ...pairs], { encoding: 'utf8' });
 

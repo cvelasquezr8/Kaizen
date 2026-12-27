@@ -100,7 +100,7 @@ export { errorPct };
 // Sums the `est <n> min` minutes of the live plan rows into the task row of the item ledger; with `row` only the minutes of
 // that row (its name is the first word of the Task cell). `base` and `risk` are stored as given. Any refusal leaves the ledger alone.
 export function recordPlanEstimate(file, itemDir, task, type, { row, base, risk } = {}) {
-  const refuse = (m) => Object.assign(new Error(m), { code: 'REFUSED' });
+  const refuse = (m) => Object.assign(new Error(String(m).replace(/\s+/g, ' ')), { code: 'REFUSED' });
   // The ledger writer creates the folders it needs, so a mistyped item folder would become a new one.
   let found = false;
   try { found = fs.statSync(itemDir).isDirectory(); } catch { /* not there */ }

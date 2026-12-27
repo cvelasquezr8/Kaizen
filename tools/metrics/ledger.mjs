@@ -335,7 +335,7 @@ export function record(itemDir, kind, fields) {
   return locked(itemDir, () => {
     const row = { kind, time: new Date().toISOString(), ...norm };
     if (key) {
-      const earlier = readLedger(itemDir).rows.filter((x) => x.kind === kind && x[key] === norm[key]);
+      const earlier = readStrict(itemDir).rows.filter((x) => x.kind === kind && x[key] === norm[key]);
       if (earlier.length && !completes(row, earlier)) throw refuse(`duplicate ${kind}: ${norm[key]}`);
     }
     if (kind === 'finding') checkSeal(readStrict(itemDir).rows, norm);
