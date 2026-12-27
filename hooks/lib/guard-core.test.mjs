@@ -927,14 +927,14 @@ test('per-rule mode: a guard without rules, or with an empty rules object, keeps
   }
 });
 
-test('the shipped default config is the previous default plus the rules that never fired and have no known false block, set to enforce', () => {
+test('the shipped default config is log mode per guard plus the rules with no recorded false block, set to enforce', () => {
   const shipped = JSON.parse(fs.readFileSync(fileURLToPath(new URL('../guards.default.json', import.meta.url)), 'utf8'));
   const enforced = (...names) => Object.fromEntries(names.map((n) => [n, 'enforce']));
   assert.deepEqual(shipped, {
     guards: {
-      'danger-guard': { mode: 'log', rules: enforced('reset-hard', 'protected-branch-delete', 'stdin-wait') },
+      'danger-guard': { mode: 'log', rules: enforced('reset-hard', 'protected-branch-delete', 'stdin-wait', 'force-push', 'git-clean', 'no-verify') },
       'sensitive-path-guard': { mode: 'log' },
-      'commit-guard': { mode: 'log', rules: enforced('workflow-phrase', 'secret-token', 'diff-secret-token') },
+      'commit-guard': { mode: 'log', rules: enforced('workflow-phrase', 'secret-token', 'diff-secret-token', 'ai-attribution') },
       'install-gate': { mode: 'log', rules: enforced('install-unscanned', 'install-no-inventory', 'install-no-review', 'install-warn') },
       'codex-guard': { mode: 'enforce' },
       'publish-guard': { mode: 'enforce' },

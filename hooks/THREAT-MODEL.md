@@ -16,7 +16,7 @@ These are the rules that must not be passed silently. Modes are the ones `guards
 | Push | `publish-guard` `push` | enforced in config |
 | Push (main thread) | `danger-guard` `push` | log |
 | Force push | `publish-guard` `force-push` | enforced in config |
-| Force push (main thread) | `danger-guard` `force-push` | log |
+| Force push (main thread) | `danger-guard` `force-push` | enforced in config |
 | Push or force push (subagent) | `danger-guard` `subagent-git` | log |
 | Push or commit from a worker pane | `publish-guard` and `commit-guard` `worker-role` | enforced in code, no hatch |
 | Reading a secret file | `sensitive-path-guard` `sensitive-file`, `sensitive-folder` | log |
@@ -24,7 +24,7 @@ These are the rules that must not be passed silently. Modes are the ones `guards
 | Killing a process by name (main thread) | `danger-guard` `process-kill` | enforced in code |
 | Killing a process by name (subagent) | `danger-guard` `subagent-process-kill` | enforced in code, no hatch |
 
-A rule in log mode blocks nothing today: it records a would-deny or a would-ask and the call runs. Log only among the rules above: `danger-guard` `push`, `force-push` and `subagent-git`, and `sensitive-path-guard` `sensitive-file` and `sensitive-folder`. The delete rules (`recursive-delete`, `delete-unrecoverable`, `git-clean`) are log only too, so today the guards stop neither a recursive delete nor a secret read.
+A rule in log mode blocks nothing today: it records a would-deny or a would-ask and the call runs. Log only among the rules above: `danger-guard` `push` and `subagent-git`, and `sensitive-path-guard` `sensitive-file` and `sensitive-folder`. The delete rules `recursive-delete` and `delete-unrecoverable` are log only too (`git-clean` is enforced in config), so today the guards stop neither a recursive delete nor a secret read. Four more rules are held in log mode until their false blocks are fixed: `git-add-sensitive` and `staged-sensitive` (they flag environment files a project versions on purpose), `internal-id` (it flags commits to a private notes repository, where ids are normal content) and `private-term` (it flags a project whose own subject is a listed term).
 
 Hatches and repeats (`lib/README.md`, `lib/guard-core.mjs`):
 - The main thread can pass a rule with a hatch line at the top of a command, except the rows marked "no hatch". A subagent cannot, and a file tool such as `Read` has no command line, so no hatch.

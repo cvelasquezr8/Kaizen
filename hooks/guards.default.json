@@ -5,7 +5,10 @@
       "rules": {
         "reset-hard": "enforce",
         "protected-branch-delete": "enforce",
-        "stdin-wait": "enforce"
+        "stdin-wait": "enforce",
+        "force-push": "enforce",
+        "git-clean": "enforce",
+        "no-verify": "enforce"
       }
     },
     "sensitive-path-guard": {
@@ -16,7 +19,8 @@
       "rules": {
         "workflow-phrase": "enforce",
         "secret-token": "enforce",
-        "diff-secret-token": "enforce"
+        "diff-secret-token": "enforce",
+        "ai-attribution": "enforce"
       }
     },
     "install-gate": {

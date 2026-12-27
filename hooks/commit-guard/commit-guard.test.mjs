@@ -452,13 +452,14 @@ if (slowGit) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20000)
   assert.ok(ms < 5000, `took ${ms} ms`);
 });
 
-// The shipped default config enforces the rules that never fired in the guard log and have no known false block, one by one:
+// The shipped default config enforces rules with no recorded false block, one by one:
 // each needs a commit it denies and the nearest safe commit it lets through.
 const shipped = (command, opts = {}) => send(command, { ...opts, mode: 'shipped' });
 const SHIPPED_ENFORCED = [
   ['workflow-phrase', 'git commit -m "feat: add x as agreed"', 'git commit -m "feat: add x"', {}, {}],
   ['secret-token', `git commit -m "feat: add x ${T.token}"`, 'git commit -m "feat: add x"', {}, {}],
   ['diff-secret-token', 'git commit -m "feat: x"', 'git commit -m "feat: x"', { cwd: mkRepo({ staged: { 'a.txt': `x = "${T.token}"\n` } }) }, { cwd: mkRepo({ staged: { 'a.txt': 'fine\n' } }) }],
+  ['ai-attribution', 'git commit -m "feat: x" -m "Co-Authored-By: Claude"', 'git commit -m "feat: add x" -m "Body text."', {}, {}],
 ];
 for (const [rule, block, allow, blockOpts, allowOpts] of SHIPPED_ENFORCED) {
   test(`shipped config: ${rule} is denied for the main thread`, async () => {
@@ -470,11 +471,18 @@ for (const [rule, block, allow, blockOpts, allowOpts] of SHIPPED_ENFORCED) {
   });
 }
 
-// ai-attribution denies a message that credits a tool, and the shipped default keeps it in log mode until the owner switches it.
+// Each of these rules denies a commit it covers, and the shipped default keeps it in log mode: each one still stops normal work.
 test('shipped config: rules with known false blocks stay in log mode', async () => {
-  const r = await shipped('git commit -m "feat: x" -m "Generated with Claude Code"');
-  assert.deepEqual([r.status, r.stdout], [0, '']);
-  assert.deepEqual(r.log.filter((l) => l.rule === 'ai-attribution').map((l) => l.verdict), ['would-deny']);
+  const env = mkRepo({ staged: { '.env.sandbox': 'A=1\n' } });
+  for (const [rule, command, opts] of [
+    ['internal-id', `git commit -m "feat: ${T.id} done"`, {}],
+    ['private-term', 'git commit -m "feat: add acmecorp rule"', { terms: 'acmecorp\n' }],
+    ['staged-sensitive', 'git commit -m "chore: x"', { cwd: env }],
+  ]) {
+    const r = await shipped(command, opts);
+    assert.deepEqual([r.status, r.stdout], [0, ''], rule);
+    assert.deepEqual(r.log.filter((l) => l.verdict !== 'info').map((l) => [l.rule, l.verdict]), [[rule, 'would-deny']], rule);
+  }
 });
 
 test('shipped config: a commit on a protected branch stays in log mode', async () => {

@@ -784,12 +784,15 @@ test('the other rules stay in log mode: a recursive delete is allowed and logged
   assert.deepEqual([r.status, r.stdout, r.log.map((l) => [l.rule, l.verdict])], [0, '', [['recursive-delete', 'would-deny']]]);
 });
 
-// The shipped default config enforces the rules that never fired in the guard log and have no known false block, one by one:
+// The shipped default config enforces rules with no recorded false block, one by one:
 // each needs a call it denies and the nearest safe call it lets through.
 const shipped = (command, opts = {}) => send(command, { ...opts, mode: 'shipped' });
 const SHIPPED_ENFORCED = [
   ['reset-hard', 'git reset --hard HEAD~1', 'git reset --soft HEAD~1'],
   ['protected-branch-delete', 'git branch -D main', 'git branch -D feat/x'],
+  ['force-push', 'git push --force origin main', 'git push origin feat/x'],
+  ['git-clean', 'git clean -fd', 'git clean -nd'],
+  ['no-verify', 'git commit --no-verify -m x', 'git commit -m x'],
 ];
 for (const [rule, block, allow] of SHIPPED_ENFORCED) {
   test(`shipped config: ${rule} is denied for the main thread`, async () => {
@@ -801,12 +804,17 @@ for (const [rule, block, allow] of SHIPPED_ENFORCED) {
   });
 }
 
-// Each of these rules denies a command that does the dangerous thing, and the shipped default keeps it in log mode until the owner switches it.
+test('shipped config: ordinary commands pass with nothing logged', async () => {
+  for (const command of ['git status', 'git commit -m "feat: add x"', 'ls']) {
+    const r = await shipped(command);
+    assert.deepEqual([r.status, r.stdout, r.log], [0, '', []], command);
+  }
+});
+
+// Each of these rules denies a command it covers, and the shipped default keeps it in log mode until the owner switches it.
 const SHIPPED_FALSE_BLOCKS = [
   ['sql-no-where', "cat <<'SQL' | psql\nDELETE FROM users;\nSQL"],
-  ['git-clean', 'git clean -fd'],
-  ['force-push', 'git push --force origin main'],
-  ['no-verify', 'git commit -n -m x'],
+  ['git-add-sensitive', 'git add .env'],
 ];
 
 test('shipped config: rules with known false blocks stay in log mode', async () => {
