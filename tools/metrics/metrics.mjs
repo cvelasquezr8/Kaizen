@@ -161,6 +161,9 @@ function board(args) {
 async function baseline(args) {
   const [root, flag, since] = args;
   if (args.length !== 3 || root.startsWith('--') || flag !== '--since' || !isStartTime(since)) { console.error(USAGE); return 1; }
+  // The command states what was done before a time: a worker does not state it, and a later time has nothing to state yet.
+  if (process.env.KAIZEN_ROLE === 'worker') { console.error('baseline: not run from a worker pane'); return 1; }
+  if (Date.parse(since) > Date.now()) { console.error('baseline: the start is in the future'); return 1; }
   const { errorText, shellWord } = await import('../compliance/compliance.mjs');
   let out;
   try { out = writeBaselines(root, since); } catch (e) { console.error(`baseline: ${errorText(e)}`); return 1; }

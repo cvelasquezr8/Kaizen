@@ -1104,3 +1104,23 @@ test('wall time: a row the close hook wrote starts no task', () => {
   // A row of the same kind recorded by hand still starts it.
   assert.equal(actualWallMs([{ kind: 'audit', time: at(-9), task: 'C1' }, ...written], close), 10 * MIN);
 });
+
+test('a baseline row holds the start and the counts, one per write, and refuses anything else', (t) => {
+  const item = scratch(t);
+  const fields = { since: '2026-12-20T12:00:00Z', done: { T1: 1, toString: 0 }, open: { T2: 2 }, reopened: { T1: '2026-12-21T00:00:00.000Z' } };
+  record(item, 'baseline', fields);
+  record(item, 'baseline', { ...fields, since: '2026-12-20T07:00:00-05:00' });
+  const { rows, errors } = readLedger(item);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(rows.map(({ time, ...row }) => row), [{ kind: 'baseline', ...fields }, { kind: 'baseline', ...fields, since: '2026-12-20T07:00:00-05:00' }]);
+  const { since, done, open, reopened } = fields;
+  unchanged(item, () => {
+    const bad = [{ done, open, reopened }, { since, open, reopened }, { since, done, reopened }, { since, done, open }, { ...fields, since: '2026-12-20' },
+      { ...fields, done: { T1: -1 } }, { ...fields, done: { T1: 1.5 } }, { ...fields, open: { T1: '1' } }, { ...fields, done: [1] }, { ...fields, done: null },
+      { ...fields, reopened: { T1: 1 } }, { ...fields, reopened: { T1: 'yesterday' } }, { ...fields, digest: 'a'.repeat(64) }, { ...fields, task: 'T1' }];
+    for (const value of bad) assert.throws(() => record(item, 'baseline', value), (e) => e.code === 'REFUSED', JSON.stringify(value));
+  });
+  // A line of this kind that does not read back is reported as one.
+  fs.appendFileSync(ledgerFile(item), `${JSON.stringify({ kind: 'baseline', time: fields.since, ...fields, done: { T1: -1 } })}\n`);
+  assert.deepEqual(readLedger(item).errors.map(({ line, kind }) => ({ line, kind })), [{ line: 3, kind: 'baseline' }]);
+});

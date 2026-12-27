@@ -1,15 +1,20 @@
 // The start of the metrics rule for one item, `metrics/gate-baseline.json`. The rule does not ask what was done before it for
-// rows nobody recorded then, so the file keeps: since, the start time; done, how many done rows each exempt id had; open,
-// the last seen count of its rows that are neither done nor dropped; reopened, when a finished id was last seen reopened.
-// The counts, not the Updated cell, tell an old row from a new delivery, so a board needs no migration.
+// rows nobody recorded then, so the file keeps: since, the start time; done, for each id seen finished, how many of its done
+// rows are exempt; open, the last seen count of its rows that are neither done nor dropped; reopened, when a finished id was
+// last seen reopened. The counts, not the Updated cell, tell an old row from a new delivery, so a board needs no migration.
+// Whoever the rule checks can edit the file, so each write is also a `baseline` ledger row holding all of it: the last such
+// row is the truth, the file is a copy, and a file that differs is not used.
 import fs from 'node:fs';
 import path from 'node:path';
 import { boardRows, findColumns, plain } from '../../hooks/lib/board-rows.mjs';
 import { rowId } from './board-check.mjs';
-import { readLedger } from './ledger.mjs';
+import { readLedger, recordMany } from './ledger.mjs';
 
 const NAME = 'gate-baseline.json';
 const baselinePath = (dir) => path.join(dir, 'metrics', NAME);
+const LINKED = `metrics/${NAME} is a link`;
+// An error about the baseline itself: the hook also logs it, so that an item left unjudged leaves a lasting record.
+const broken = (message) => Object.assign(new Error(message), { baseline: true });
 // The rows that say a finished task was worked on again.
 const REWORK = ['audit', 'correction', 'owner-correction'];
 const ITEM_FOLDER = /^\d{3} - /;
@@ -43,6 +48,10 @@ function boardCounts(boardText) {
   return Object.fromEntries(Object.entries(counts).map(([state, list]) => [state, Object.fromEntries(list)]));
 }
 
+// Whether a task row stands outside the main table. The shared reader looks for one only on lines that start with a pipe,
+// and a table without outer pipes splits the same way, so every line that holds a pipe is given one first; fence lines stay.
+const isSplit = (boardText) => boardRows(boardText.replace(/^(?![ \t]*(?:\||`{3}|~{3}))(?=.*\|)/gm, '| ')).stray > 0;
+
 export const doneCounts = (boardText) => boardCounts(boardText).done;
 
 const outside = (base, target) => {
@@ -52,12 +61,20 @@ const outside = (base, target) => {
 // A baseline that is a link, or that stands outside the item folder, is neither read nor written.
 const linked = (dir, file) => fs.lstatSync(file).isSymbolicLink() || outside(dir, file);
 
+// The lock, the ledger row and the file are all written under metrics/: none of them may leave the item folder.
+function refuseLinks(dir, { file = true } = {}) {
+  const targets = [[path.join(dir, 'metrics'), outside], [path.join(dir, 'metrics', 'ledger.jsonl'), outside], ...(file ? [[baselinePath(dir), linked]] : [])];
+  for (const [target, leaves] of targets) {
+    try { if (leaves(dir, target)) throw broken(LINKED); } catch (err) { if (err.code !== 'ENOENT') throw err; }
+  }
+}
+
 const isMap = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
 const mapOf = (v, test) => isMap(v) && Object.values(v).every(test);
 const isCount = (n) => Number.isSafeInteger(n) && n >= 0;
-const unreadable = (why) => new Error(`baseline unreadable: ${why}`);
+const unreadable = (why) => broken(`baseline unreadable: ${why}`);
 
-// The baseline of the item, or null when it has none. One that is there and cannot be used throws: the reason names no
+// The baseline file of the item, or null when it has none. One that is there and cannot be used throws: the reason names no
 // content of the file.
 export function readBaseline(dir) {
   const file = baselinePath(dir);
@@ -77,12 +94,24 @@ export function readBaseline(dir) {
   return { since, done, open, reopened };
 }
 
-// Written whole, through a temporary file, and never through a link that leaves the item folder.
-export function writeBaseline(dir, { since, done, open, reopened }) {
-  const folder = path.join(dir, 'metrics');
+// Equal values give equal text, in whatever order the keys stand. Keys are compared alone: an id can be any word, `toString`
+// included, and sorting whole entries would turn their objects into text.
+const stable = (value) => JSON.stringify(value, (key, v) => (isMap(v) ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => (a < b ? -1 : 1))) : v));
+// What a baseline file and a baseline ledger row both hold.
+const valuesOf = ({ since, done, open, reopened }) => ({ since, done, open, reopened });
+const same = (a, b) => stable(valuesOf(a)) === stable(valuesOf(b));
+const lastRecord = (rows) => rows.findLast((x) => x.kind === 'baseline');
+
+// Why the file is not used, or null: the last baseline row of the ledger holds what the file must hold.
+function whyIgnored(stored, record) {
+  if (!record) return stored ? 'no ledger row records the file' : null;
+  if (!stored) return 'the file is missing';
+  return same(record, stored) ? null : 'the file differs from its ledger row';
+}
+
+// The file, written whole through a temporary one.
+function saveFile(dir, { since, done, open, reopened }) {
   const file = baselinePath(dir);
-  fs.mkdirSync(folder, { recursive: true });
-  if (outside(dir, folder) || (fs.existsSync(file) && linked(dir, file))) throw new Error(`metrics/${NAME} is a link`);
   const temp = `${file}.${process.pid}.tmp`;
   // `wx` fails on a file or link already there instead of writing through it.
   fs.writeFileSync(temp, `${JSON.stringify({ since, done, open, reopened })}\n`, { flag: 'wx' });
@@ -92,6 +121,23 @@ export function writeBaseline(dir, { since, done, open, reopened }) {
     fs.rmSync(temp, { force: true });
     throw err;
   }
+}
+
+// Every write of a baseline: under the ledger lock, the file and then the ledger row that holds the same. make(ledger) gets
+// what the ledger holds under the lock and gives nothing, or { next, fileStays }: a file that is not used is left as it is
+// and only the row moves on.
+function underLock(dir, make) {
+  recordMany(dir, 'baseline', (ledger) => {
+    const made = make(ledger);
+    if (!made) return [];
+    if (!made.fileStays) saveFile(dir, made.next);
+    return [valuesOf(made.next)];
+  });
+}
+
+export function writeBaseline(dir, baseline) {
+  refuseLinks(dir);
+  underLock(dir, () => ({ next: baseline }));
 }
 
 // Whether the rule covers the id: it has more done rows than its baseline, or an audit, correction or owner-correction row
@@ -105,51 +151,81 @@ export function inScope(id, { count, baseline, ledger }) {
 
 const closed = (ledger, id) => ledger.some((x) => x.kind === 'close' && x.task === id);
 
-// The first baseline of an item. exempt(id) says whether the done rows of an id were done before the start. An id that is
-// open now and was finished once counts as reopened at the start.
+// The first baseline of an item. exempt(id) says whether the done rows of an id were done before the start; every done id
+// gets a count, 0 when it is not exempt, so that it is known as finished if it opens again. An id that is open now and was
+// finished once counts as reopened at the start.
 function firstBaseline(counts, { since, ledger, exempt }) {
-  const done = Object.fromEntries(Object.entries(counts.done).filter(([id]) => exempt(id)));
-  const finished = Object.keys(counts.open).filter((id) => Object.hasOwn(counts.done, id) || closed(ledger, id));
+  const done = Object.fromEntries(Object.entries(counts.done).map(([id, n]) => [id, exempt(id) ? n : 0]));
+  const finished = Object.keys(counts.open).filter((id) => Object.hasOwn(done, id) || closed(ledger, id));
   return { since, done, open: counts.open, reopened: Object.fromEntries(finished.map((id) => [id, since])) };
 }
 
-// The baseline brought up to the board. A count comes down only while a row of the id is still there and not done: a row
-// that left the board whole says nothing. A new open row of a finished id sets the time it was seen.
+// The baseline brought up to the board. An id first seen done gets a count of 0. A count comes down only while a row of the
+// id is still there and not done: a row that left the board whole says nothing. A new open row of a finished id sets the time
+// it was seen.
 function advance({ since, done, open, reopened }, counts, ledger) {
-  const lowered = Object.fromEntries(Object.entries(done).map(([id, n]) => [id, at(counts.open, id) || at(counts.dropped, id) ? Math.min(n, at(counts.done, id)) : n]));
+  const known = { ...Object.fromEntries(Object.keys(counts.done).map((id) => [id, 0])), ...done };
+  const lowered = Object.fromEntries(Object.entries(known).map(([id, n]) => [id, at(counts.open, id) || at(counts.dropped, id) ? Math.min(n, at(counts.done, id)) : n]));
   const now = new Date().toISOString();
-  const seen = Object.entries(counts.open).filter(([id, n]) => n > at(open, id) && (Object.hasOwn(done, id) || closed(ledger, id))).map(([id]) => [id, now]);
+  const seen = Object.entries(counts.open).filter(([id, n]) => n > at(open, id) && (Object.hasOwn(known, id) || closed(ledger, id))).map(([id]) => [id, now]);
   return { since, done: lowered, open: counts.open, reopened: { ...reopened, ...Object.fromEntries(seen) } };
 }
 
-// Equal values, in whatever order the keys stand.
-const stable = (baseline) => JSON.stringify(baseline, (key, v) => (isMap(v) ? Object.fromEntries(Object.entries(v).sort()) : v));
+// Proof that an id was done before the start, for an item with no usable baseline: a close row written before it, and no row
+// of the id since. Any other row only shows that the task was planned or worked on.
+const doneBefore = (ledger, start) => (id) => {
+  const mine = ledger.filter((x) => x.task === id);
+  return mine.some((x) => x.kind === 'close') && mine.every((x) => Date.parse(x.time) < start);
+};
 
 // The baseline of an item at a Stop: read, or made when the item has none, brought up to the board and written when a value
-// changes. before: the ledger rows as they were before this Stop wrote any, so that a row it just wrote does not make an old
-// task look new. ledger: the rows now. A table split by a stray row is not to be trusted: nothing is written or lowered.
-export function stopBaseline(dir, { board, before, ledger, since }) {
-  const counts = boardCounts(board);
-  const stray = boardRows(board).stray > 0;
-  const stored = readBaseline(dir);
-  const start = Date.parse(since);
-  // Done before the start: the id has rows, and every one is older than it.
-  const exempt = (id) => {
-    const mine = before.filter((x) => x.task === id);
-    return mine.length > 0 && mine.every((x) => Date.parse(x.time) < start);
+// changes. The last ledger row is what is judged by. A file that differs from it, is missing or cannot be read is left as it
+// is, `ignored` says why, and the values move on in the ledger alone, so that a task reopened meanwhile is still known. With no
+// row at all, an unreadable file throws, and an unrecorded one is not used: close rows before the start are then the only
+// proof. `damaged` is the line of a baseline row that does not read back. A table split by a stray row is not to be trusted:
+// nothing is written or lowered. A write reads the board, the ledger and the file again under the ledger lock, so that two
+// Stops cannot undo each other. Returns the board and ledger rows it judged by.
+export function stopBaseline(dir, { readBoard, since }) {
+  const look = ({ rows, errors }) => {
+    const board = readBoard();
+    const counts = boardCounts(board);
+    const split = isSplit(board);
+    const record = lastRecord(rows);
+    let stored = null;
+    let unread;
+    try {
+      stored = readBaseline(dir);
+    } catch (err) {
+      if (!record) throw err;
+      unread = err.message;
+    }
+    const ignored = unread ?? whyIgnored(stored, record);
+    let next;
+    if (record) next = split ? valuesOf(record) : advance(valuesOf(record), counts, rows);
+    else next = firstBaseline(counts, { since, ledger: rows, exempt: doneBefore(rows, Date.parse(since)) });
+    const changed = !split && (record ? !same(record, next) : !ignored);
+    const damaged = errors.find((e) => e.kind === 'baseline')?.line ?? null;
+    return { board, ledger: rows, baseline: { ...next, open: counts.open }, ignored, damaged, write: changed ? { next, fileStays: Boolean(ignored) } : null };
   };
-  let next = stored;
-  if (!stored) next = firstBaseline(counts, { since, ledger: before, exempt });
-  else if (!stray) next = advance(stored, counts, ledger);
-  if (!stray && (!stored || stable(stored) !== stable(next))) writeBaseline(dir, next);
-  return { ...next, open: counts.open };
+  let seen = look(readLedger(dir, { strict: true }));
+  if (seen.write) {
+    try {
+      refuseLinks(dir, { file: !seen.write.fileStays });
+      underLock(dir, (ledger) => (seen = look(ledger)).write);
+    } catch (err) {
+      // A file already set aside that cannot be followed by a row, its folder being a link: the recorded values still judge.
+      if (!(seen.ignored && err.baseline)) throw err;
+    }
+  }
+  return seen;
 }
 
 // Writes the baseline of every item with a board under the items root and its items-resolved folder, every done row counted
-// as done before the start. An existing one is kept. Returns how many boards there are, how many have a usable baseline
-// now and, for each that has none, why.
+// as done before the start unless the ledger has a row of its id after it. A recorded baseline is never written again.
+// Returns how many boards there are, how many have a usable baseline now and, for each that has none, why.
 export function writeBaselines(root, since) {
   const rootReal = fs.realpathSync(root);
+  const start = Date.parse(since);
   const out = { boards: 0, written: 0, failed: [] };
   for (const parent of [root, path.join(root, 'items-resolved')]) {
     let entries;
@@ -164,16 +240,27 @@ export function writeBaselines(root, since) {
       const dir = path.join(parent, entry.name);
       try {
         if (outside(rootReal, dir)) throw new Error('outside the items root');
+        const readBoard = () => fs.readFileSync(path.join(dir, 'STATUS.md'), 'utf8');
         let board;
-        try { board = fs.readFileSync(path.join(dir, 'STATUS.md'), 'utf8'); } catch (err) { if (err.code === 'ENOENT') continue; throw err; }
+        try { board = readBoard(); } catch (err) { if (err.code === 'ENOENT') continue; throw err; }
         if (!findColumns(board)) continue;
         out.boards++;
-        if (!readBaseline(dir)) {
+        refuseLinks(dir);
+        underLock(dir, ({ rows, errors }) => {
+          const stored = readBaseline(dir);
+          const record = lastRecord(rows);
+          if (record) {
+            if (whyIgnored(stored, record)) throw new Error('its baseline is already recorded and the file does not match it');
+            return null;
+          }
+          if (errors.some((e) => e.kind === 'baseline')) throw new Error('its baseline row in the ledger is damaged');
+          if (stored) throw new Error('its baseline file has no ledger row, remove the file first');
+          const now = readBoard();
           // A table split by a stray row would count too few done rows, and the rest would look new after its repair.
-          if (boardRows(board).stray) throw new Error('task rows outside the main table, fix the board first');
-          const ledger = readLedger(dir, { strict: true }).rows;
-          writeBaseline(dir, firstBaseline(boardCounts(board), { since, ledger, exempt: () => true }));
-        }
+          if (isSplit(now)) throw new Error('task rows outside the main table, fix the board first');
+          const exempt = (id) => !rows.some((x) => x.task === id && Date.parse(x.time) > start);
+          return { next: firstBaseline(boardCounts(now), { since, ledger: rows, exempt }) };
+        });
         out.written++;
       } catch (err) {
         out.failed.push({ name: entry.name, error: err });

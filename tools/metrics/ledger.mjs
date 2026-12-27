@@ -114,6 +114,14 @@ const launchRules = (o) => {
 };
 const CLOCK_SKEW_MS = 60000;
 
+// A map from task id to a value, every value passing test.
+const byId = (test, what) => (k, v) => {
+  if (!v || typeof v !== 'object' || Array.isArray(v) || !Object.values(v).every(test)) throw refuse(`bad value: ${k} must map task ids to ${what}`);
+  return v;
+};
+const counts = byId((n) => Number.isSafeInteger(n) && n >= 0, 'integers >= 0');
+const times = byId((t) => { try { return Boolean(isoTime('time', t)); } catch { return false; } }, 'ISO times');
+
 // kind -> [required fields, optional fields], each field -> normalizer
 const SCHEMA = {
   session: [{ id: text }, { note: text, backfilled }],
@@ -130,6 +138,8 @@ const SCHEMA = {
   launch: [{ task, round, role: present(agent) }, { event: present(matching(REF, 'event')), owner: yesNo, note: text }, launchRules],
   quota: [{ source: present(agent), window: oneOf(['5h', 'weekly']), used: usedPct, read_at: readAt }, { resets_at: isoTime, account: text, note: text }],
   escalation: [{ task, event: present(matching(REF, 'event')), to: oneOf(['hub', 'owner']) }, { note: text }],
+  // One row per write of an item's metrics baseline, holding all of it: the last one is what the baseline file must hold.
+  baseline: [{ since: isoTime, done: counts, open: counts, reopened: times }, {}],
 };
 // Fields the code derives and stores; accepted on read, refused on input.
 const instructionsHash = matching(/^[0-9a-f]{64}$/, 'instructions');
@@ -312,13 +322,16 @@ export function readLedger(itemDir, { strict = false } = {}) {
   }
   raw.replace(/^\uFEFF/, '').split(/\r?\n/).forEach((l, i) => {
     if (!l.trim()) return;
+    let parsed;
     try {
-      const { kind, time, ...rest } = JSON.parse(l);
+      parsed = JSON.parse(l);
+      const { kind, time, ...rest } = parsed;
       if (!Object.hasOwn(SCHEMA, kind)) throw new Error(`unknown kind: ${kind}`);
       if (typeof time !== 'string' || Number.isNaN(Date.parse(time))) throw new Error('bad time');
       out.rows.push({ kind, time, ...validate(rest, SCHEMA[kind], DERIVED[kind]) });
     } catch (e) {
-      out.errors.push({ line: i + 1, message: e.message });
+      // The kind, when the line says one: a reader can tell which of its rows did not read back.
+      out.errors.push({ line: i + 1, message: e.message, ...(typeof parsed?.kind === 'string' && { kind: parsed.kind }) });
     }
   });
   return out;

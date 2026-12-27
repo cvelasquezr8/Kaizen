@@ -370,8 +370,7 @@ async function recordCloses() {
           let unreadLedger;
           try { rows = readLedger(dir, { strict: true }).rows; } catch (err) { unreadLedger = err; }
           if (!editedDirs.has(real) && !(sid && rows.some((x) => x.kind === 'session' && x.id === sid))) continue;
-          // The rows as they were before this Stop writes any, for the metrics baseline.
-          sessionItems.push({ dir, name: e.name, real, before: rows, unread: unreadLedger });
+          sessionItems.push({ dir, name: e.name, real });
           let text;
           try { text = fs.readFileSync(path.join(dir, 'STATUS.md'), 'utf8'); } catch (err) { if (err.code === 'ENOENT') continue; throw err; }
           const cols = findColumns(text, true);
@@ -412,7 +411,8 @@ async function recordCloses() {
             }
           }
         } catch (err) {
-          console.error(`task-close-check: close rows of ${e.name}: ${err.message.replace(/\s+/g, ' ')}`);
+          // Without the module that quotes them, neither the folder name nor the error text is printed.
+          console.error(`task-close-check: close rows of ${checker.loadError ? `one item: ${err.code ?? 'error'}` : `${checker.shellWord(e.name)}: ${checker.errorText(err)}`}`);
         }
       }
     }
@@ -569,13 +569,21 @@ async function metricsStep() {
   if (!gate || !sessionItems.length) return;
   try {
     const { errorText, metricsGaps, shellWord } = await import('../../tools/compliance/compliance.mjs');
-    const { readLedger } = await import('../../tools/metrics/ledger.mjs');
     const { boardId, inScope, stopBaseline } = await import('../../tools/metrics/baseline.mjs');
     const tool = path.join(hookRoot, 'tools', 'metrics', 'metrics.mjs');
-    for (const { dir, name, real, before, unread } of sessionItems) {
+    for (const { dir, name, real } of sessionItems) {
       try {
-        let board;
-        try { board = fs.readFileSync(path.join(dir, 'STATUS.md'), 'utf8'); } catch (err) { if (err.code === 'ENOENT') continue; throw err; }
+        const readBoard = () => fs.readFileSync(path.join(dir, 'STATUS.md'), 'utf8');
+        let found;
+        try { found = readBoard(); } catch (err) { if (err.code === 'ENOENT') continue; throw err; }
+        if (!findColumns(found)) continue;
+        // Even with no done row the board goes into the baseline: a task reopened now is seen only now.
+        const { board, ledger, baseline, ignored, damaged } = stopBaseline(dir, { readBoard, since: gate.since });
+        for (const problem of [ignored && `baseline ignored: ${ignored}`, damaged && `baseline row damaged at ledger line ${damaged}`].filter(Boolean)) {
+          const line = `task-close-check: metrics of ${shellWord(name)}: ${problem}`;
+          console.error(line);
+          logRefusal(gate.mode, name, '-', 'metrics', line);
+        }
         const cols = findColumns(board);
         if (!cols) continue;
         const idOf = (c) => boardId(c[cols.task] ?? '');
@@ -584,10 +592,6 @@ async function metricsStep() {
           const id = saysDone(c, cols) ? idOf(c) : undefined;
           if (id) done.set(id, (done.get(id) ?? 0) + 1);
         }
-        if (unread) throw unread;
-        const ledger = readLedger(dir, { strict: true }).rows;
-        // Even with no done row the board is read into the baseline: a task reopened now is seen only now.
-        const baseline = stopBaseline(dir, { board, before, ledger, since: gate.since });
         const turned = turnedDone(board, cols, idOf, boardEdits.filter((e) => !e.failed && realOrNull(path.dirname(e.key)) === real));
         for (const [id, doneRows] of done) {
           if (!inScope(id, { count: doneRows, baseline, ledger })) continue;
@@ -602,7 +606,9 @@ async function metricsStep() {
           }
         }
       } catch (err) {
-        console.error(`task-close-check: metrics of ${shellWord(name)} not checked: ${errorText(err)}`);
+        const line = `task-close-check: metrics of ${shellWord(name)} not checked: ${errorText(err)}`;
+        console.error(line);
+        if (err.baseline) logRefusal(gate.mode, name, '-', 'metrics', line);
       }
     }
   } catch (err) {
@@ -640,8 +646,9 @@ for (const [file, pieces] of statusEdits) {
   try {
     text = fs.readFileSync(file, 'utf8');
   } catch {
-    // The raw error text is left out: it adds nothing the hook can act on.
-    console.error(`task-close-check: cannot read ${file}, skipped`);
+    // The raw error text is left out: it adds nothing the hook can act on. The path is printed by the rule for printed lines.
+    const { shellWord } = await import('../../tools/compliance/compliance.mjs').catch(() => ({ shellWord: () => 'a STATUS.md' }));
+    console.error(`task-close-check: cannot read ${shellWord(file)}, skipped`);
     continue;
   }
   const { stray, first } = boardRows(text);

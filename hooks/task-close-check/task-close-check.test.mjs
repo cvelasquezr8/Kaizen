@@ -2384,11 +2384,10 @@ const noMetrics = (r) => {
 
 test('gate baseline: a task done before the start is exempt', (t) => {
   // T2 was updated today, so this Stop writes its close row: the baseline reads the ledger as it was before that.
-  const w = metricsWorld(t, { rows: [mrow('T1', 'done'), row('T2', 'done', today)], ledger: [closedBefore('T1'), tddAt(BEFORE, 'T2')] });
+  const w = metricsWorld(t, { rows: [mrow('T1', 'done'), row('T2', 'done', today)], ledger: [closedBefore('T1'), closedBefore('T2')] });
   const calls = [named('T1'), named('T2')];
   const first = stopAt(w, calls);
   noMetrics(first);
-  assert.ok(rawLines(first).some((l) => l.startsWith(recorded('T2', ALPHA))), first.stderr);
   assert.deepEqual(baselineOf(w), { since: START, done: { T1: 1, T2: 1 }, open: {}, reopened: {} });
   noMetrics(stopAt(w, calls));
   assert.deepEqual(metricsLog(w), []);
@@ -2398,7 +2397,7 @@ test('gate baseline: a task done after the start is refused', (t) => {
   for (const ledger of [[tddAt(AFTER)], [tddAt(BEFORE), tddAt(AFTER)]]) {
     const w = metricsWorld(t, { ledger });
     refusedWith(stopAt(w), bothGaps(w));
-    assert.deepEqual(baselineOf(w).done, {});
+    assert.deepEqual(baselineOf(w).done, { T1: 0 });
     refusedWith(stopAt(w), bothGaps(w));
   }
 });
@@ -2406,14 +2405,14 @@ test('gate baseline: a task done after the start is refused', (t) => {
 test('gate baseline: the same day, a task closed one minute before the start is exempt and one minute after is not', (t) => {
   const w = metricsWorld(t, { rows: [mrow('T1', 'done'), mrow('T2', 'done')], ledger: [closedBefore('T1'), at(AFTER, ledgerRow('close', 'T2'))] });
   refusedWith(stopAt(w, [named('T1'), named('T2')]), bothGaps(w, 'T2'));
-  assert.deepEqual(baselineOf(w).done, { T1: 1 });
+  assert.deepEqual(baselineOf(w).done, { T1: 1, T2: 0 });
 });
 
 test('gate baseline: a new item with no baseline refuses its first task, finished by a shell edit and with no ledger row', (t) => {
   const w = metricsWorld(t);
   assert.ok(!fs.existsSync(baselineIn(w.dir)));
   refusedWith(stopAt(w, [toolUse('Bash', { command: "sed -i '/T1/s/pending/done/' STATUS.md" })]), bothGaps(w));
-  assert.deepEqual(baselineOf(w), { since: START, done: {}, open: {}, reopened: {} });
+  assert.deepEqual(baselineOf(w), { since: START, done: { T1: 0 }, open: {}, reopened: {} });
 });
 
 test('gate baseline: an open task with an old close row is refused when it turns done', (t) => {
@@ -2484,18 +2483,16 @@ test('gate baseline: an audit, correction or owner-correction row after the star
 });
 
 test('gate baseline: a changed Detail or Updated cell does not put an old task in scope', (t) => {
-  const w = metricsWorld(t, { ledger: [tddAt(BEFORE)] });
+  const w = metricsWorld(t, { ledger: [closedBefore()] });
   silent(stopAt(w));
   writeBoard(w, row('T1', 'done', today));
   const calls = [editOf(w, 'first note', 'delivered: aaaaaaa'), saved, named('T1')];
-  const changed = stopAt(w, calls);
-  noMetrics(changed);
-  assert.ok(rawLines(changed).some((l) => l.startsWith(recorded('T1', ALPHA))), changed.stderr);
+  noMetrics(stopAt(w, calls));
   noMetrics(stopAt(w, calls));
   assert.deepEqual(metricsLog(w), []);
 });
 
-test('gate baseline: a baseline that cannot be read exits 0 with one line', (t) => {
+test('gate baseline: a baseline that cannot be read exits 0 with one line', async (t) => {
   const line = (why) => `task-close-check: metrics of ${ALPHA} not checked: baseline unreadable: ${why}`;
   const shaped = (fields) => JSON.stringify({ since: START, done: {}, open: {}, reopened: {}, ...fields });
   const cases = [['{ "since": ', 'not JSON'], ['null', 'wrong shape'], [shaped({ since: 'yesterday' }), 'wrong shape'], [shaped({ done: { T1: '1' } }), 'wrong shape'], [shaped({ open: [] }), 'wrong shape'], [shaped({ reopened: { T1: 1 } }), 'wrong shape']];
@@ -2514,7 +2511,9 @@ test('gate baseline: a baseline that cannot be read exits 0 with one line', (t) 
   assert.deepEqual(rawLines(r), [line('EISDIR')]);
   // A byte order mark is what Windows PowerShell writes.
   const marked = metricsWorld(t);
-  fs.writeFileSync(baselineIn(marked.dir), `\uFEFF${shaped({ done: { T1: 1 } })}`);
+  const { writeBaseline } = await import('../../tools/metrics/baseline.mjs');
+  writeBaseline(marked.dir, JSON.parse(shaped({ done: { T1: 1 } })));
+  fs.writeFileSync(baselineIn(marked.dir), `\uFEFF${baselineText(marked)}`);
   silent(stopAt(marked));
 });
 
@@ -2534,15 +2533,15 @@ test('gate baseline: enforce:<ISO> sets the mode and the start', (t) => {
   assert.deepEqual(metricsLog(logged), [metricsRow('log', noEstimate(logged)), metricsRow('log', noAudit(logged))]);
 });
 
-test('gate baseline: metrics baseline writes every item, keeps an existing file and refuses a link', (t) => {
+test('gate baseline: metrics baseline writes every item, keeps an existing file and refuses a link', async (t) => {
   const w = closeWorld(t);
   const alpha = w.item(ALPHA, { rows: [mrow('T1', 'done'), mrow('T2', 'pending'), mrow('T3', 'dropped')], sessions: ['sess-1'] });
   fs.appendFileSync(ledgerFile(alpha), `${JSON.stringify(ledgerRow('close', 'T2'))}\n`);
   const old = w.item('002 - Old', { rows: [mrow('T1', 'done'), mrow('T1', 'done', 'second')], parent: path.join(w.root, 'items-resolved') });
   const kept = w.item('003 - Kept', { rows: [mrow('T1', 'done')] });
-  const own = '{"since":"2026-12-01T00:00:00Z","done":{},"open":{},"reopened":{}}';
-  fs.mkdirSync(path.join(kept, 'metrics'));
-  fs.writeFileSync(baselineIn(kept), own);
+  const { writeBaseline } = await import('../../tools/metrics/baseline.mjs');
+  writeBaseline(kept, { since: '2026-12-01T00:00:00Z', done: {}, open: {}, reopened: {} });
+  const own = fs.readFileSync(baselineIn(kept), 'utf8');
   // Neither has a board.
   fs.mkdirSync(path.join(w.root, '004 - Empty'));
   fs.writeFileSync(path.join(w.item('007 - Notes'), 'STATUS.md'), '# Notes\n');
@@ -2551,7 +2550,7 @@ test('gate baseline: metrics baseline writes every item, keeps an existing file 
   const linked = w.item('005 - Linked', { rows: [mrow('T1', 'done')] });
   fs.symlinkSync(outside, path.join(linked, 'metrics'), 'junction');
   const split = w.item('006 - Split', { rows: [mrow('T1', 'done'), '', mrow('T2', 'done')] });
-  const command = (...args) => spawnSync(process.execPath, [METRICS_TOOL, 'baseline', ...args], { encoding: 'utf8' });
+  const command = (...args) => spawnSync(process.execPath, [METRICS_TOOL, 'baseline', ...args], { encoding: 'utf8', env: { ...process.env, KAIZEN_ROLE: '' } });
 
   for (const args of [[w.root], [w.root, '--since'], [w.root, '--since', '2026-12-20'], [w.root, '--since', '2026-02-30T00:00:00Z'], [w.root, '--since', START, '--force'], [path.join(w.base, 'nowhere'), '--since', START]]) {
     const r = command(...args);
@@ -2639,4 +2638,203 @@ test('metrics gate: a file error that names an unsafe path prints the path as da
     for (const l of unchecked) runShell(l, cwd);
     assert.deepEqual(fs.readdirSync(cwd), [], name);
   }
+});
+
+// The agent whose work the gate checks can edit any file of the item and run the baseline command: no rule rests on the
+// baseline file being as it was left.
+const baselineRows = (w) => ledgerOf(w.dir).filter((x) => x.kind === 'baseline');
+const ignoredLine = (why) => `task-close-check: metrics of ${ALPHA}: baseline ignored: ${why}`;
+const logRow = (detail, mode = 'enforce') => metricsRow(mode, detail, '-');
+
+test('gate baseline: a board row named like a property of every object breaks nothing at the second Stop', (t) => {
+  const w = metricsWorld(t, { rows: [mrow('T1', 'done'), mrow('toString', 'pending'), mrow('constructor', 'pending'), mrow('valueOf', 'pending')] });
+  refusedWith(stopAt(w), bothGaps(w));
+  refusedWith(stopAt(w), bothGaps(w));
+});
+
+test('gate baseline: a blank line in a table without outer pipes lowers no exemption', (t) => {
+  const w = metricsWorld(t, { ledger: [closedBefore()] });
+  const set = (...rows) => fs.writeFileSync(w.status, ['# Board', '', 'Task | State | Updated', '--- | --- | ---', ...rows, ''].join('\n'));
+  set('T1 | done | 2000-01-01');
+  silent(stopAt(w));
+  const written = baselineText(w);
+  set('T1 | pending | 2000-01-01', '', 'T1 | done | 2000-01-01');
+  silent(stopAt(w));
+  assert.equal(baselineText(w), written);
+  set('T1 | done | 2000-01-01');
+  silent(stopAt(w));
+});
+
+test('gate baseline: the ledger lock is held from the read of the board to the write of the file', (t) => {
+  const w = metricsWorld(t, { ledger: [closedBefore()] });
+  const seen = path.join(w.base, 'locked.json');
+  const preload = path.join(w.base, 'watch.mjs');
+  fs.writeFileSync(preload, [
+    "import fs from 'node:fs';",
+    "import path from 'node:path';",
+    `const lock = ${JSON.stringify(path.join(w.dir, 'metrics', 'ledger.lock'))};`,
+    'const read = fs.readFileSync;',
+    'const rename = fs.renameSync;',
+    'let atRead = false;',
+    "fs.readFileSync = (p, ...rest) => { if (path.basename(String(p)) === 'STATUS.md') atRead = fs.existsSync(lock); return read(p, ...rest); };",
+    `fs.renameSync = (from, to) => { if (String(to).endsWith('gate-baseline.json')) fs.writeFileSync(${JSON.stringify(seen)}, JSON.stringify({ read: atRead, rename: fs.existsSync(lock) })); return rename(from, to); };`,
+  ].join('\n'));
+  silent(stopAt(w, [named('T1')], { preload }));
+  assert.deepEqual(JSON.parse(fs.readFileSync(seen, 'utf8')), { read: true, rename: true });
+});
+
+test('gate baseline: each write is also one ledger row with the start and the counts', (t) => {
+  const w = metricsWorld(t, { rows: [mrow('T1', 'pending')] });
+  silent(stopAt(w));
+  silent(stopAt(w));
+  assert.equal(baselineRows(w).length, 1);
+  const held = ({ kind, time, ...values }) => values;
+  assert.deepEqual(held(baselineRows(w)[0]), baselineOf(w));
+  writeBoard(w, mrow('T1', 'done'));
+  refusedWith(stopAt(w), bothGaps(w));
+  assert.equal(baselineRows(w).length, 2);
+  assert.deepEqual(held(baselineRows(w)[1]), baselineOf(w));
+  assert.deepEqual(baselineRows(w)[1].done, { T1: 0 });
+});
+
+test('gate baseline: a file edited, removed or never recorded is ignored for the Stop, and the difference is logged', (t) => {
+  const edits = [
+    [(w) => fs.writeFileSync(baselineIn(w.dir), baselineText(w).replace('"done":{"T1":0}', '"done":{"T1":1}')), 'the file differs from its ledger row'],
+    [(w) => fs.writeFileSync(baselineIn(w.dir), baselineText(w).replace(START, '2099-01-01T00:00:00Z')), 'the file differs from its ledger row'],
+    [(w) => fs.rmSync(baselineIn(w.dir)), 'the file is missing'],
+  ];
+  for (const [edit, why] of edits) {
+    const w = metricsWorld(t);
+    refusedWith(stopAt(w), bothGaps(w));
+    edit(w);
+    const left = fs.existsSync(baselineIn(w.dir)) ? baselineText(w) : null;
+    refusedWith(stopAt(w), [ignoredLine(why), ...bothGaps(w)]);
+    assert.equal(fs.existsSync(baselineIn(w.dir)) ? baselineText(w) : null, left, why);
+    assert.equal(baselineRows(w).length, 1, why);
+    assert.deepEqual(metricsLog(w).filter((x) => x.task === '-'), [logRow(ignoredLine(why))], why);
+  }
+  // A file written by hand for an item that has no baseline row.
+  const forged = metricsWorld(t);
+  fs.writeFileSync(baselineIn(forged.dir), JSON.stringify({ since: START, done: { T1: 1 }, open: {}, reopened: {} }));
+  refusedWith(stopAt(forged), [ignoredLine('no ledger row records the file'), ...bothGaps(forged)]);
+  // With the file gone, the recorded start holds, not the start of this Stop.
+  const moved = metricsWorld(t, { rows: [mrow('T1', 'pending')] });
+  silent(stopAt(moved));
+  fs.rmSync(baselineIn(moved.dir));
+  fs.appendFileSync(ledgerFile(moved.dir), `${JSON.stringify(at(AFTER, ledgerRow('close', 'T1')))}\n`);
+  writeBoard(moved, mrow('T1', 'done'));
+  refusedWith(stopAt(moved, [named('T1')], { gate: 'enforce:2026-12-22T00:00:00Z' }), [ignoredLine('the file is missing'), ...bothGaps(moved)]);
+  // The recorded values move on in the ledger; the file is not made again.
+  assert.deepEqual(baselineRows(moved).map((x) => [x.since, x.done]), [[START, {}], [START, { T1: 0 }]]);
+  assert.ok(!fs.existsSync(baselineIn(moved.dir)));
+});
+
+test('gate baseline: with no baseline only a close row written before the start proves a task done before it', (t) => {
+  const estimate = at(BEFORE, taskEntry());
+  for (const [ledger, gaps] of [[[tddAt(BEFORE)], bothGaps], [[estimate], (w) => [noAudit(w), METRICS_LAST]], [[closedBefore(), tddAt(AFTER)], bothGaps]]) {
+    const w = metricsWorld(t, { ledger });
+    refusedWith(stopAt(w), gaps(w));
+    assert.deepEqual(baselineOf(w).done, { T1: 0 }, JSON.stringify(ledger));
+  }
+});
+
+test('gate baseline: a damaged or linked baseline also leaves one row in the compliance log', (t) => {
+  const line = (why) => `task-close-check: metrics of ${ALPHA} not checked: ${why}`;
+  const damaged = metricsWorld(t);
+  fs.writeFileSync(baselineIn(damaged.dir), '{');
+  for (let stop = 0; stop < 2; stop++) assert.deepEqual(rawLines(stopAt(damaged)), [line('baseline unreadable: not JSON')]);
+  assert.deepEqual(metricsLog(damaged), [logRow(line('baseline unreadable: not JSON'))]);
+  const linked = metricsWorld(t, { rows: [mrow('T1', 'done')] });
+  const away = path.join(linked.base, 'away');
+  fs.renameSync(path.join(linked.dir, 'metrics'), away);
+  fs.symlinkSync(away, path.join(linked.dir, 'metrics'), 'junction');
+  const r = stopAt(linked);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(rawLines(r), [line('metrics/gate-baseline.json is a link')]);
+  assert.deepEqual(metricsLog(linked), [logRow(line('metrics/gate-baseline.json is a link'))]);
+  assert.deepEqual(fs.readdirSync(away), ['ledger.jsonl']);
+});
+
+test('gate baseline: a task done after the start and closed gets a reopened time when it opens again', (t) => {
+  const w = metricsWorld(t, { ledger: [at(AFTER, ledgerRow('close', 'T1')), taskEntry(), auditEntry()] });
+  silent(stopAt(w));
+  assert.deepEqual([baselineOf(w).done, baselineOf(w).reopened], [{ T1: 0 }, {}]);
+  writeBoard(w, mrow('T1', 'pending'));
+  silent(stopAt(w));
+  assert.deepEqual(Object.keys(baselineOf(w).reopened), ['T1']);
+});
+
+test('gate baseline: on a split table an open row still keeps its finished sibling out of scope', (t) => {
+  const w = metricsWorld(t, { ledger: [closedBefore()] });
+  silent(stopAt(w));
+  const written = baselineText(w);
+  writeBoard(w, mrow('T1', 'done'), mrow('T1', 'done', 'second'), mrow('T1', 'pending', 'third'), '', mrow('T2', 'done'));
+  silent(stopAt(w));
+  assert.equal(baselineText(w), written);
+});
+
+test('gate baseline: a row written exactly at the start is neither before nor after it', async (t) => {
+  const w = metricsWorld(t, { ledger: [at(START, ledgerRow('close', 'T1'))] });
+  refusedWith(stopAt(w), bothGaps(w));
+  const { inScope } = await import('../../tools/metrics/baseline.mjs');
+  const baseline = { since: START, done: { T1: 1 }, open: {}, reopened: {} };
+  assert.equal(inScope('T1', { count: 1, baseline, ledger: [{ kind: 'audit', task: 'T1', time: START }] }), false);
+});
+
+test('metrics gate: the close rows line and the cannot read line print an unsafe name or path as data', (t) => {
+  const code = (text) => text.replace(/['$()]/g, (c) => `\\x${c.charCodeAt(0).toString(16)}`);
+  const name = "001 - it's $(touch PWNED)'x";
+  const quiet = (r, part) => {
+    const printed = rawLines(r).filter((l) => l.includes(part));
+    const cwd = emptyDir(t);
+    for (const l of printed) runShell(l, cwd);
+    assert.deepEqual(fs.readdirSync(cwd), [], r.stderr);
+    return printed;
+  };
+  const w = metricsWorld(t, { name });
+  const preload = path.join(w.base, 'denied.mjs');
+  fs.writeFileSync(preload, [
+    "import fs from 'node:fs';",
+    'const read = fs.readFileSync;',
+    'fs.readFileSync = (p, ...rest) => {',
+    "  if (String(p).endsWith('STATUS.md')) throw Object.assign(new Error(`EACCES: permission denied, open '${p}'`), { code: 'EACCES' });",
+    '  return read(p, ...rest);',
+    '};',
+  ].join('\n'));
+  const r = runMetrics(w, [editOf(w, mrow('T1', 'pending'), mrow('T1', 'done')), saved], { preload });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(quiet(r, 'close rows of'), [`task-close-check: close rows of '${code(name)}': EACCES: permission denied, open '${code(w.status)}'`]);
+  assert.deepEqual(quiet(r, 'cannot read'), [`task-close-check: cannot read '${code(w.status)}', skipped`]);
+});
+
+test('gate baseline: an old task reopened and finished again is refused whatever was done to the baseline file', (t) => {
+  const spoils = [
+    [(w) => fs.writeFileSync(baselineIn(w.dir), baselineText(w).replace(/"done":\{[^}]*\}/, '"done":{"T1":9}')), 'the file differs from its ledger row'],
+    [(w) => fs.writeFileSync(baselineIn(w.dir), '{'), 'baseline unreadable: not JSON'],
+    [(w) => fs.rmSync(baselineIn(w.dir)), 'the file is missing'],
+  ];
+  for (const [spoil, why] of spoils) {
+    for (const before of [true, false]) {
+      const w = metricsWorld(t, { ledger: [closedBefore()] });
+      silent(stopAt(w));
+      if (before) spoil(w);
+      writeBoard(w, mrow('T1', 'pending'));
+      const reopened = stopAt(w);
+      assert.equal(reopened.status, 0, reopened.stderr);
+      assert.deepEqual(rawLines(reopened), before ? [ignoredLine(why)] : []);
+      if (!before) spoil(w);
+      writeBoard(w, mrow('T1', 'done'));
+      refusedWith(stopAt(w), [ignoredLine(why), ...bothGaps(w)]);
+    }
+  }
+});
+
+test('gate baseline: a damaged baseline row is printed and logged, and the item is judged by the last good one', (t) => {
+  const w = metricsWorld(t);
+  refusedWith(stopAt(w), bothGaps(w));
+  fs.appendFileSync(ledgerFile(w.dir), `${JSON.stringify({ kind: 'baseline', time: AFTER, since: START, done: { T1: 1.5 }, open: {}, reopened: {} })}\n`);
+  const line = `task-close-check: metrics of ${ALPHA}: baseline row damaged at ledger line 3`;
+  refusedWith(stopAt(w), [line, ...bothGaps(w)]);
+  refusedWith(stopAt(w), [line, ...bothGaps(w)]);
+  assert.deepEqual(metricsLog(w).filter((x) => x.task === '-'), [logRow(line)]);
 });
