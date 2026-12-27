@@ -20,7 +20,7 @@ Fixed order, stable content first, growing log last:
 1. Header, four lines: goal; branch; delivery strategy and test runner; then one line `Production code: yes` or `Production code: no`. Yes means code that runs for the project's users or services; tests, docs, config and Kaizen's own method, hooks and tools are no.
 2. `## Specs`: numbered `S1`..`Sn`. Quote the user's exact strings, error messages and examples verbatim, never summarized. Add no requirement the user did not ask for; mark assumptions as assumptions.
 3. `## Risks`: risks, pre-mortem answers (assume the plan failed; why?), rollback per high task.
-4. `## Tasks`: the task table (`templates/tasks.md`): columns Task, State, Validator, Expected, Files, Detail, Updated. Detail is `S#; worker (or inline); depends on Tn; risk <flag>; commit or RED/GREEN evidence`.
+4. `## Tasks`: the task table (`templates/tasks.md`): columns Task, State, Validator, Expected, Files, Detail, Updated. Detail is `S#; worker sonnet/high (or inline); depends on Tn; risk <flag>; commit or RED/GREEN evidence`.
 5. `## Final review`: the audit table (`templates/audit.md`), created in the same change as the task table.
 6. `## Log`: `L1` is the user's original request, verbatim. Later user corrections go in verbatim with the date. Append decisions with the why, evidence and the next step as work moves.
 

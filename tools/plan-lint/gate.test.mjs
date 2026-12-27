@@ -1111,3 +1111,115 @@ test('gate: docs plan without failure logs has no finding', () => {
   const production = docs.replace('Production code: no', 'Production code: yes');
   assert.deepEqual(gateText(production, { file: path.join(repoRoot, 'templates', 'plan.md'), repos: [work, repoRoot] }).map((f) => f.rule), ['no-failure-logs'], 'a production plan still needs the section');
 });
+
+// ---- worker setting -------------------------------------------------------------------------------------------------
+
+const UNDECLARED_ROW = '| T1 Alpha | pending | `node --test a.test.mjs` | `# fail 0` | S1; worker; depends on none; est 30 min; risk high | 2026-12-15 |';
+const DECLARED = mut('Shell: Git Bash', 'Shell: Git Bash\nWorker setting: declared');
+// The declared plan with the task row's Detail replaced.
+const detailed = (detail) => mut('S1; worker; depends on none; est 30 min; risk high', detail, DECLARED);
+const lowRow = (surface, risk = 'normal') => detailed(`S1; worker sonnet/low; depends on none; est 30 min; risk ${risk}; edit surface ${surface}`);
+const onRow = (t, rule) => [[rule, at(t, '| T1 Alpha')]];
+
+test('boundary: low setting passes', () => {
+  for (const surface of ['docs/a.md', 'docs/a.md (one line), config/b.yaml, c.toml', 'item folder only']) assert.deepEqual(found(lowRow(surface)), [], surface);
+  assert.deepEqual(found(detailed('S1; worker sonnet/high; depends on none; est 30 min; risk high; edit surface tools/x.mjs, method/a.md')), []);
+  // An abbreviation is not a file name.
+  assert.deepEqual(found(detailed('S1; worker sonnet/low; depends on none; est 30 min; risk normal; one note, e.g. the header, i.e. line 1')), []);
+});
+
+test('boundary: relaunch chain passes', () => {
+  assert.deepEqual(found(detailed('S1; worker sonnet/low -> sonnet/high (worker-failed); depends on none; est 30 min; risk normal')), []);
+});
+
+test('boundary: dropped row is exempt', () => {
+  assert.deepEqual(found(mut(UNDECLARED_ROW, `${UNDECLARED_ROW.replace('| pending |', '| dropped |')}\n${UNDECLARED_ROW.replace('T1 Alpha', 'T2 Beta').replace('S1; worker;', 'S1; worker sonnet/high;').replace('risk high', 'risk normal')}`, DECLARED)), []);
+});
+
+test('boundary: final review row is exempt', () => {
+  const t = detailed('S1; worker sonnet/high; depends on none; est 30 min; risk high');
+  assert.ok(!/\| A1 Audit \|.*worker/.test(t));
+  assert.deepEqual(found(t), []);
+});
+
+test('boundary: plan without the header line is exempt', () => {
+  assert.deepEqual(found(GOOD), []);
+  const bad = 'S1; worker sonnet/ultra; depends on none; est 30 min; risk high';
+  assert.deepEqual(found(mut('S1; worker; depends on none; est 30 min; risk high', bad)), []);
+  // The line counts only in the header, outside fences and comments.
+  for (const hidden of ['```\nWorker setting: declared\n```', '<!-- Worker setting: declared -->']) assert.deepEqual(found(mut('Shell: Git Bash', `Shell: Git Bash\n${hidden}`)), [], hidden);
+  assert.deepEqual(found(mut('- E2 OWNER-SAID: the owner wants it quick.', '- E2 OWNER-SAID: the owner wants it quick.\n\nWorker setting: declared')), []);
+});
+
+test('boundary: inline row is exempt', () => {
+  for (const detail of ['S1; inline; depends on none; est 30 min; risk high', 'inline; S1; depends on none; est 30 min; risk high']) assert.deepEqual(found(detailed(detail)), [], detail);
+  // The word inside other prose is not the row's own item.
+  const prose = detailed('S1; edits the inline help; depends on none; est 30 min; risk high');
+  assert.deepEqual(found(prose), onRow(prose, 'no-worker-setting'));
+  // A row that declares a setting is judged by it.
+  const token = detailed('S1; inline; worker sonnet/ultra; depends on none; est 30 min; risk high');
+  assert.deepEqual(found(token), onRow(token, 'bad-worker-setting'));
+});
+
+test('negative: missing setting fails', () => {
+  assert.deepEqual(found(DECLARED), onRow(DECLARED, 'no-worker-setting'));
+  // The token is read from the Detail cell only.
+  const elsewhere = mut('| T1 Alpha |', '| T1 worker sonnet/high |', DECLARED);
+  assert.deepEqual(found(elsewhere), onRow(elsewhere.replace('T1 worker', 'T1 Alpha'), 'no-worker-setting'));
+});
+
+test('negative: unknown effort fails', () => {
+  const t = detailed('S1; worker sonnet/ultra; depends on none; est 30 min; risk high');
+  assert.deepEqual(found(t), onRow(t, 'bad-worker-setting'));
+});
+
+test('negative: unknown model fails', () => {
+  const t = detailed('S1; worker gpt/high; depends on none; est 30 min; risk high');
+  assert.deepEqual(found(t), onRow(t, 'bad-worker-setting'));
+});
+
+test('negative: low on a high-risk row fails', () => {
+  const t = lowRow('docs/a.md', 'high');
+  assert.deepEqual(found(t), onRow(t, 'low-worker-not-eligible'));
+  const relaunched = detailed('S1; worker sonnet/low -> sonnet/high (stalled); depends on none; est 30 min; risk high');
+  assert.deepEqual(found(relaunched), onRow(relaunched, 'low-worker-not-eligible'));
+  // A Risk column that says normal does not hide a high flag written in the Detail cell.
+  const column = lowRow('docs/a.md', 'high').replace('| Detail | Updated |\n| --- | --- | --- | --- | --- | --- |\n| T1', '| Detail | Risk |\n| --- | --- | --- | --- | --- | --- |\n| T1').replace('docs/a.md | 2026-12-15 |', 'docs/a.md | normal |');
+  assert.deepEqual(found(column), onRow(column, 'low-worker-not-eligible'));
+});
+
+test('negative: low on an instruction surface fails', () => {
+  for (const surface of ['method/execution.md', 'CLAUDE.md', 'docs/AGENTS.md', 'CORE.md', '.kaizen/overrides.md', 'skills/tdd/notes.md', 'agents/critic.md', 'docs/MY-SKILL.md', '`method\\execution.md`', 'method/']) {
+    const t = lowRow(surface);
+    assert.deepEqual(found(t), onRow(t, 'low-worker-not-eligible'), surface);
+  }
+  // Named anywhere in the Detail cell, not only as the edit surface.
+  const named = detailed('S1; worker sonnet/low; depends on none; est 30 min; risk normal; follows method/judges.md');
+  assert.deepEqual(found(named), onRow(named, 'low-worker-not-eligible'));
+});
+
+test('negative: low on a code surface fails', () => {
+  for (const surface of ['tools/x.mjs', 'docs/a.md, tools/x.mjs:12-20 (one line)', 'package.json', 'web/package-lock.json', 'yarn.lock', 'tsconfig.build.json', 'tools/metrics', 'src/app/']) {
+    const t = lowRow(surface);
+    assert.deepEqual(found(t), onRow(t, 'low-worker-not-eligible'), surface);
+  }
+  // The Files column is the edit surface too: every entry there counts, with or without an extension.
+  const withFiles = (cell) => detailed('S1; worker sonnet/low; depends on none; est 30 min; risk normal')
+    .replace('| Expected | Detail |', '| Expected | Files | Detail |')
+    .replace('| --- | --- | --- | --- | --- | --- |\n| T1', '| --- | --- | --- | --- | --- | --- | --- |\n| T1')
+    .replace('| `# fail 0` |', `| \`# fail 0\` | ${cell} |`);
+  for (const cell of ['src/export.js', 'docs/a.md, Makefile', '`bin/run`']) {
+    const t = withFiles(cell);
+    assert.deepEqual(found(t), onRow(t, 'low-worker-not-eligible'), cell);
+  }
+  for (const cell of ['docs/a.md, b.json', 'none', 'item folder only']) assert.deepEqual(found(withFiles(cell)), [], cell);
+});
+
+test('docs: the templates, the skill and the README show the worker token', () => {
+  const plan = read('templates/plan.md');
+  assert.match(plan, /^Worker setting: declared$/m);
+  assert.match(plan, /^\| T1 [^\n]*; worker sonnet\/high;/m);
+  const bare = plan.replace('; worker sonnet/high;', '; worker;');
+  assert.deepEqual(gateText(bare, { file: path.join(repoRoot, 'templates', 'plan.md'), repos: [repoRoot] }).map((f) => f.rule), ['no-worker-setting']);
+  for (const rel of ['templates/tasks.md', 'skills/writing-plans/SKILL.md', 'tools/plan-lint/README.md']) assert.match(read(rel), /worker sonnet\/high/, rel);
+});

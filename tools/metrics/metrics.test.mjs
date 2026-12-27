@@ -96,6 +96,19 @@ test('negative: a row without a readable worker setting prints undeclared and ex
   check(f, 1, ['setting undeclared T1: no worker setting', 'setting undeclared T2: unreadable worker setting', 'setting FAIL 2 problems']);
 });
 
+test('boundary: an inline row without a setting is left out', (t) => {
+  const built = worker('[T1/r1] build', 'high');
+  const inline = fixture(t, [built], [['T1 Build', 'done', 'S1; worker sonnet/high'], ['T2 Docs', 'done', 'S2; inline; depends on T1']]);
+  check(inline, 0, ['setting OK 1 tasks']);
+  // The word inside other prose does not leave a row out, and a row that declares a setting is checked against it.
+  const judged = fixture(t, [built], [
+    ['T1 Build', 'done', 'S1; worker sonnet/high'],
+    ['T2 Docs', 'done', 'S2; edits the inline help'],
+    ['T3 Notes', 'done', 'S3; inline; worker sonnet/high'],
+  ]);
+  check(judged, 1, ['setting undeclared T2: no worker setting', 'setting unobserved T3: no worker agent', 'setting FAIL 2 problems']);
+});
+
 test('negative: no plan prints no worker setting section', (t) => {
   const f = fixture(t, [worker('[T1/r1] build', 'high')], [['T1 Build', 'done', 'S1; worker sonnet/low']]);
   const r = report(f);

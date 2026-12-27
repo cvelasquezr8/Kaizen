@@ -12,7 +12,7 @@ import { runStats, formatRuns } from './runs.mjs';
 import { signalsOf } from '../compliance/compliance.mjs';
 import { scan, section, tablesIn } from '../plan-lint/plan-lint.mjs';
 import { plain } from '../../hooks/lib/board-rows.mjs';
-import { parseWorkerSetting } from './worker-setting.mjs';
+import { parseWorkerSetting, isInlineRow } from './worker-setting.mjs';
 
 const TOKENS = ['input', 'output', 'cache_read', 'cache_write_5m', 'cache_write_1h'];
 const JUDGE_NAME = /^[A-Za-z0-9][A-Za-z0-9._ -]*$/;
@@ -71,7 +71,8 @@ function planTasks(file) {
   }
   const [id, state, detail] = [col(t, 'task', 'id'), col(t, 'state', 'status'), col(t, 'detail')];
   return t.rows.filter((r) => !/^dropped/i.test(plain(r.cells[state] ?? '')))
-    .map((r) => ({ id: plain(r.cells[id] ?? '').split(/\s+/)[0], detail: r.cells[detail] ?? '' }));
+    .map((r) => ({ id: plain(r.cells[id] ?? '').split(/\s+/)[0], detail: r.cells[detail] ?? '' }))
+    .filter((r) => !isInlineRow(r.detail));
 }
 
 // Each live task against what its worker agents ran with. Agents of a task the plan does not list are not looked at.

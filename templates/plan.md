@@ -5,6 +5,7 @@ Pre-check before every judge round and, for every plan, judged or not, before it
 Shell: Git Bash
 Production code: yes
 Depends on: none
+Worker setting: declared
 
 ## Evidence
 - E1 VERIFIED (Windows, 2026-12-15): a validator is one runnable command plus an `Expected:` line (`method/planning.md:29`).
@@ -22,7 +23,7 @@ Only when Production code is yes: one row per failure point. Ids and Event name 
 ## Tasks
 | Task | State | Validator | Expected | Files | Detail | Updated |
 | --- | --- | --- | --- | --- | --- | --- |
-| T1 Export header | pending | `npm test -- export.spec` | `12 passed, 0 failed` | src/export.js | S1; worker; depends on none; risk high: public file format; est 30 min; Fail proof: proofs/T1.txt | 2026-12-15 |
+| T1 Export header | pending | `npm test -- export.spec` | `12 passed, 0 failed` | src/export.js | S1; worker sonnet/high; depends on none; risk high: public file format; est 30 min; Fail proof: proofs/T1.txt | 2026-12-15 |
 
 ## Final review
 | Task | State | Validator | Expected | Detail | Updated |

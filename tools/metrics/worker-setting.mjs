@@ -26,3 +26,7 @@ export function parseWorkerSetting(text) {
   }
   return /^\s*->/.test(rest) ? { ok: false } : { ok: true, settings };
 }
+
+// A row whose Detail says `inline` as its own item launches no worker, so it needs no setting. One that declares a setting
+// all the same is judged by it.
+export const isInlineRow = (detail) => /(?:^|;)\s*inline\b/.test(detail) && parseWorkerSetting(detail) === null;

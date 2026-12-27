@@ -7,6 +7,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { plain } from '../../hooks/lib/board-rows.mjs';
 import { scan, section, tablesIn, planOf } from './plan-lint.mjs';
+import { parseWorkerSetting, isInlineRow } from '../metrics/worker-setting.mjs';
 
 const SPEC = /^\s*(?:[-*+]\s+)?(?:\*\*|__)?(S\d+)\b/;
 const ITEM = /^\s{0,3}(?:[-*+]|\d+[.)])\s/;
@@ -371,6 +372,60 @@ function failureLogs(s, add, line) {
   }
 }
 
+// ---- worker setting -----------------------------------------------------------------------------------------------
+
+const DECLARES_SETTINGS = /^ {0,3}Worker setting:\s*declared\s*$/i;
+const TASKS_HEADING = /^##\s+(?:Tasks|Task table)\b/i;
+// Files an agent reads as instructions: a change to one is never low-effort work, whatever its extension.
+const INSTRUCTION_PATH = /(?:^|\/)(?:(?:CLAUDE|AGENTS|CORE)\.md|[^/]*SKILL\.md)$|(?:^|\/)(?:\.kaizen|method|skills|agents)\//i;
+// The same docs-and-config rule the review risk tier applies to changed paths (tools/risk-tier).
+const DOCS_OR_CONFIG = /\.(?:md|txt|json|jsonc|yml|yaml|toml|ini|csv)$/i;
+const CODE_CONFIG = /(?:^|\/)(?:package\.json|package-lock\.json|[^/]*\.lock|tsconfig[^/]*\.json)$/i;
+const docsOrConfig = (p) => DOCS_OR_CONFIG.test(p) && !CODE_CONFIG.test(p);
+
+// The words of a cell as paths: forward slashes, without quotes, brackets, trailing punctuation or a line suffix; URLs are not paths.
+const pathWords = (cell) => cell.split(/[\s,;|]+/)
+  .map((w) => w.replace(/\\/g, '/').replace(/^[`'"(*]+|[`'")*.:]+$/g, '').replace(/:\d+(?:[-–]\d+)?$/, ''))
+  .filter((w) => w && !w.includes('://') && !/^(?:e\.g|i\.e)$/i.test(w));
+
+// Every path a row names as its edit surface. Prose also holds slashes, so a Detail word is a path when it ends in a file extension,
+// or holds a slash inside an `edit surface` clause; a Files entry is always one.
+function surfaceOf(detail, files) {
+  const listed = files.replace(/\([^)]*\)/g, ' ').split(/[,;]/)
+    .filter((e) => !/^\s*(?:none|item folder only|-|—)?\s*$/i.test(e))
+    .flatMap(pathWords);
+  const clauses = [...detail.matchAll(/\bedit surface\b([^;]*)/gi)].flatMap((m) => pathWords(m[1])).filter((w) => w.includes('/'));
+  const named = pathWords(detail).filter((w) => /\.[A-Za-z]\w*$/.test(w));
+  const instructions = [...pathWords(detail), ...pathWords(files)].filter((w) => INSTRUCTION_PATH.test(w));
+  return { instructions, code: [...listed, ...clauses, ...named].filter((w) => !docsOrConfig(w)) };
+}
+
+// A plan whose header says `Worker setting: declared` names, on every live task row, the model and effort of its worker, and gives
+// low effort only to normal-risk docs and config work. Older plans have no such line and are not read. s: the scan with comments removed.
+function workerSettings(s, live, add) {
+  if (!s.lines.slice(0, headerEnd(s)).some((l, i) => !s.fenced[i] && DECLARES_SETTINGS.test(l))) return;
+  const sec = section(s, TASKS_HEADING);
+  const table = sec && tablesIn(s, sec.from, sec.to)[0];
+  if (!table) return;
+  const cellsOf = new Map(table.rows.map((r) => [r.line, r.cells]));
+  for (const r of live) {
+    const cell = (column) => cellsOf.get(r.line)?.[table.names.indexOf(column)] ?? '';
+    const name = plain(r.id) || `row ${r.line}`;
+    const detail = cell('detail');
+    if (isInlineRow(detail)) continue;
+    const declared = parseWorkerSetting(detail);
+    if (!declared) add(r.line, 'no-worker-setting', `${name} declares no worker setting (worker <model>/<effort> in Detail)`);
+    else if (!declared.ok) add(r.line, 'bad-worker-setting', `${name}: the worker setting cannot be read (one per row; model haiku, sonnet, opus or fable; effort low, medium, high, xhigh or max)`);
+    else if (declared.settings.some((x) => x.endsWith('/low'))) {
+      const { instructions, code } = surfaceOf(detail, cell('files'));
+      const why = r.risk === 'high' || /\brisk\s+high\b/i.test(detail) ? 'the task is risk high'
+        : instructions.length ? `${instructions[0]} is an instruction path`
+          : code.length ? `${code[0]} is not docs or config` : '';
+      if (why) add(r.line, 'low-worker-not-eligible', `${name}: low effort is not allowed: ${why}`);
+    }
+  }
+}
+
 // ---- dependencies -------------------------------------------------------------------------------------------------
 
 const DEPENDS = /^ {0,3}Depends on:(.*)$/i;
@@ -428,6 +483,7 @@ export function gateText(text, { file = '', repos = [] } = {}) {
   const clean = { ...s, lines: uncommented(s.lines, s.fenced) };
   const declared = production(clean, add);
   dependencies(clean, add, repos);
+  workerSettings(clean, live, add);
   if (declared?.yes) failureLogs(clean, add, declared.line);
   return out.sort((a, b) => a.line - b.line);
 }
