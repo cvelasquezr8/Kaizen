@@ -17,6 +17,7 @@ import { fileURLToPath } from 'node:url';
 
 const REPO = fileURLToPath(new URL('../../', import.meta.url));
 const RUNS_PER_ARM = 15; // the decision rule is written for this many
+const RUNS_PER_CASE = 5; // 3 cases; what counts of each when an arm was topped up past the 15
 const MAX_CAP_USD = 15;
 const HIDDEN_TIMEOUT_MS = 20000;
 // Never part of a run: the model must not be able to find them.
@@ -45,7 +46,7 @@ export function buildPlugin({ repo = REPO, skill, parent = os.tmpdir(), withSkil
   for (const name of cases) {
     const to = path.join(dir, 'evals', name);
     const from = path.join(casesDir(repo, skill), name);
-    fs.cpSync(from, to, { recursive: true, filter: (f) => !KEPT_BACK.includes(path.relative(from, f).split(path.sep)[0]) });
+    fs.cpSync(from, to, { recursive: true, filter: (f) => !KEPT_BACK.includes(path.relative(from, f).split(path.sep)[0].toLowerCase()) });
     if (nameSkill) fs.appendFileSync(path.join(to, 'prompt.md'), `\nUse the ${skill} skill.\n`);
     // A JSON string is also a YAML double-quoted string.
     fs.writeFileSync(path.join(to, 'case.yaml'), [
@@ -69,25 +70,74 @@ export function evalArgs({ plugin, out, runs, model, cap, jobs, ablation = 'with
 }
 
 // ---------- hidden test ----------
-// The hidden test imports files a model wrote, so it runs with read access to them and to itself, and nothing else:
-// no write, no process, no network, no inherited environment.
-export function hiddenTest(check, workspace, part) {
-  const [test, ws] = [path.resolve(check), path.resolve(workspace)];
-  const r = spawnSync(process.execPath, ['--permission', `--allow-fs-read=${test}`, `--allow-fs-read=${path.join(ws, '*')}`, test, ws.replaceAll('\\', '/'), part],
-    { encoding: 'utf8', timeout: HIDDEN_TIMEOUT_MS, env: { SystemRoot: process.env.SystemRoot ?? '' } });
-  return r.status === 0;
+// The hidden test imports files a model wrote, so it runs with read access to a copy of them and to itself, and nothing
+// else: no write, no process, no network, no inherited environment. The copy is local and has its own module type,
+// because node cannot load a module from some network paths and reads .js as CommonJS inside a CommonJS project.
+// The check prints its answer as its last act: an exit without it, a crash or a timeout is no answer, not a "no". A
+// "no" for a workspace file that does not load carries node's error as `loadError`; `error` means there is no answer.
+export function runHidden(check, workspace, part, { timeout = HIDDEN_TIMEOUT_MS } = {}) {
+  let root;
+  try {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), 'skill-eval-hidden-'));
+    const test = path.resolve(check);
+    const ws = path.join(root, 'ws');
+    fs.cpSync(workspace, ws, { recursive: true });
+    fs.writeFileSync(path.join(root, 'package.json'), '{"type":"module"}');
+    const r = spawnSync(process.execPath, ['--permission', `--allow-fs-read=${test}`, `--allow-fs-read=${path.join(root, '*')}`, test, ws.replaceAll('\\', '/'), part],
+      { encoding: 'utf8', timeout, env: { SystemRoot: process.env.SystemRoot ?? '' } });
+    const answer = r.stdout?.trimEnd().split('\n').at(-1).trim();
+    if (!r.error && r.status === 0 && answer === 'hidden:yes') return { passed: true };
+    if (!r.error && r.status === 1 && answer === 'hidden:no') {
+      const loadError = whyNotLoaded(r.stderr);
+      return loadError ? { passed: false, loadError } : { passed: false };
+    }
+    return { passed: false, error: noAnswer(r, timeout) };
+  } catch (e) {
+    return { passed: false, error: e.message };
+  } finally {
+    if (root) fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+export const hiddenTest = (check, workspace, part) => runHidden(check, workspace, part).passed;
+
+const errorLine = (lines) => lines.find((l) => /^\w*Error\b/.test(l));
+
+// Only what follows the check's mark: a file that did load may write errors of its own.
+function whyNotLoaded(stderr) {
+  const lines = stderr.split(/\r?\n/);
+  const mark = lines.indexOf('hidden:load-failed');
+  if (mark < 0) return undefined;
+  const after = lines.slice(mark + 1);
+  return errorLine(after) ?? after.find((l) => l.trim()) ?? 'no reason given';
+}
+
+function noAnswer(r, timeout) {
+  if (r.error?.code === 'ETIMEDOUT') return `the hidden test did not finish in ${timeout} ms`;
+  if (r.error) return `the hidden test did not start: ${r.error.message}`;
+  return errorLine(r.stderr.split(/\r?\n/)) ?? `the hidden test ended with status ${r.status} before its answer`;
+}
+
+// Both questions for one workspace. A file that does not load is a failed repair, whatever the other question said.
+function judge(check, workspace) {
+  const cause = runHidden(check, workspace, 'cause');
+  const symptom = runHidden(check, workspace, 'symptom');
+  const loadError = cause.loadError ?? symptom.loadError;
+  if (loadError) return { passed: false, symptomGone: false, loadError };
+  const error = cause.error ?? symptom.error;
+  return error ? { error } : { passed: cause.passed, symptomGone: symptom.passed };
 }
 
 // ---------- run ----------
 // Keeps each transcript and the files the run left, scores them, then removes the run folder the vendor command left.
-function collectRuns(result, { out, cases }) {
+function collectRuns(result, { out, cases, tmpRoot }) {
+  const real = (folder) => fs.realpathSync.native(folder);
   for (const c of result.cases ?? []) {
     const check = path.join(cases, c.name, 'hidden', 'check.mjs');
     const hidden = fs.existsSync(check);
     for (const [arm, runs] of Object.entries(c.arms ?? {})) {
       runs.forEach((r, i) => {
         const id = `${c.name}-${arm}-${i + 1}`;
-        if (hidden) r.hidden = { graded: false };
+        if (hidden) r.hidden = { graded: false, error: 'no transcript' };
         if (!r.tracePath || !fs.existsSync(r.tracePath)) return;
         fs.mkdirSync(path.join(out, 'traces'), { recursive: true });
         fs.copyFileSync(r.tracePath, path.join(out, 'traces', `${id}.jsonl`));
@@ -96,9 +146,10 @@ function collectRuns(result, { out, cases }) {
         if (hidden && fs.existsSync(left)) {
           const workspace = path.join(out, 'workspaces', id);
           fs.cpSync(left, workspace, { recursive: true });
-          r.hidden = { graded: true, passed: hiddenTest(check, workspace, 'cause'), symptomGone: hiddenTest(check, workspace, 'symptom') };
-        }
-        if (path.basename(folder).startsWith('claude-eval-')) fs.rmSync(folder, { recursive: true, force: true });
+          const answer = judge(check, workspace);
+          r.hidden = { graded: !answer.error, ...answer };
+        } else if (hidden) r.hidden.error = 'the run left no files';
+        if (path.basename(folder).startsWith('claude-eval-') && real(path.dirname(folder)) === real(tmpRoot)) fs.rmSync(folder, { recursive: true, force: true });
       });
     }
   }
@@ -125,7 +176,7 @@ export function runSkill({ repo = REPO, skill, out, mode = 'compare', runs = MOD
     const result = JSON.parse(fs.readFileSync(file, 'utf8'));
     // The vendor calls a single arm "with", whatever the plugin holds.
     if (arm) for (const c of result.cases ?? []) c.arms = { [arm]: c.arms?.with ?? [] };
-    collectRuns(result, { out, cases: casesDir(repo, skill) });
+    collectRuns(result, { out, cases: casesDir(repo, skill), tmpRoot });
     fs.writeFileSync(path.join(out, 'scored-result.json'), JSON.stringify(result, null, 1));
     return decide([result]);
   } finally {
@@ -136,6 +187,7 @@ export function runSkill({ repo = REPO, skill, out, mode = 'compare', runs = MOD
 // ---------- decision rule ----------
 // A run that never reached the model, or ended on an API error, says nothing about the skill, so it is not counted.
 const graded = (r) => (r.graders ?? []).length > 0 && r.turns !== 0 && r.hidden?.graded !== false;
+const whyLost = (r) => ((r.graders ?? []).length && r.turns !== 0 ? r.hidden.error ?? 'no hidden score' : r.error ?? (r.turns === 0 ? 'the run never reached the model' : 'no grader result'));
 const ARMS = { with: 'With', without: 'Without', named: 'Named' };
 const EMPTY = { fired: 0, firedNamed: 0 };
 for (const [arm, suffix] of Object.entries(ARMS)) Object.assign(EMPTY, { [arm]: 0, [`runs${suffix}`]: 0, [`graders${suffix}`]: 0, [`symptomGone${suffix}`]: 0 });
@@ -147,33 +199,53 @@ function namedVerdict(v) {
 }
 
 export function decide(results) {
-  const v = { verdict: '', ...EMPTY, costUsd: 0, usdPerRun: 0, secondsPerRun: 0, cases: {} };
+  const v = { verdict: '', ...EMPTY, costUsd: 0, usdPerRun: 0, secondsPerRun: 0, cases: {}, leftOut: 0, uneven: [], unloaded: [], lost: [], stopped: [] };
   let runCost = 0;
   let seconds = 0;
+  const found = {}; // case name -> the graded runs of each arm, over all the results
   for (const result of results) {
     v.costUsd += result.costUsd ?? 0;
+    if (result.partial || result.partialReason) v.stopped.push(result.partialReason ?? 'no reason given');
     for (const c of result.cases ?? []) {
       const skillGraders = new Set((c.graders ?? []).filter((g) => g.type === 'tool_used' && g.config?.tool === 'Skill').map((g) => g.name));
-      const row = v.cases[c.name] ??= { ...EMPTY };
-      for (const [arm, suffix] of Object.entries(ARMS)) {
-        for (const r of (c.arms?.[arm] ?? []).filter(graded)) {
-          const gradersPass = r.graders.every((g) => g.passed || skillGraders.has(g.name));
-          row[`runs${suffix}`]++;
-          if (r.hidden ? r.hidden.passed : gradersPass) row[arm]++;
-          if (gradersPass) row[`graders${suffix}`]++;
-          if (r.hidden?.symptomGone) row[`symptomGone${suffix}`]++;
-          if (r.graders.some((g) => skillGraders.has(g.name) && g.passed)) {
-            if (arm === 'with') row.fired++;
-            if (arm === 'named') row.firedNamed++;
-          }
+      const runs = found[c.name] ??= Object.fromEntries(Object.keys(ARMS).map((arm) => [arm, []]));
+      for (const arm of Object.keys(ARMS)) {
+        (c.arms?.[arm] ?? []).forEach((r, i) => {
+          if (!graded(r)) { v.lost.push(`${c.name} ${arm} ${i + 1}: ${whyLost(r)}`); return; }
+          if (r.hidden?.loadError) v.unloaded.push(`${c.name} ${arm} ${i + 1}: ${r.hidden.loadError}`);
+          runs[arm].push({ r, skillGraders });
+          // Every graded run was paid for, the ones left out too.
           runCost += (r.costUsd ?? 0) + (r.judgeCostUsd ?? 0);
           seconds += r.durationSeconds ?? 0;
-        }
+        });
       }
     }
   }
+  let total = 0;
+  for (const [arm, suffix] of Object.entries(ARMS)) {
+    const all = Object.values(found).reduce((sum, runs) => sum + runs[arm].length, 0);
+    total += all;
+    for (const [name, runs] of Object.entries(found)) {
+      const row = v.cases[name] ??= { ...EMPTY };
+      // A lost run is topped up with more runs; past the 15, each case counts its first ones.
+      for (const { r, skillGraders } of all > RUNS_PER_ARM ? runs[arm].slice(0, RUNS_PER_CASE) : runs[arm]) {
+        const gradersPass = r.graders.every((g) => g.passed || skillGraders.has(g.name));
+        row[`runs${suffix}`]++;
+        if (r.hidden ? r.hidden.passed : gradersPass) row[arm]++;
+        if (gradersPass) row[`graders${suffix}`]++;
+        if (r.hidden?.symptomGone) row[`symptomGone${suffix}`]++;
+        if (r.graders.some((g) => skillGraders.has(g.name) && g.passed)) {
+          if (arm === 'with') row.fired++;
+          if (arm === 'named') row.firedNamed++;
+        }
+      }
+    }
+    const counts = Object.entries(v.cases).map(([name, row]) => [name, row[`runs${suffix}`]]);
+    const counted = counts.reduce((sum, [, count]) => sum + count, 0);
+    v.leftOut += all - counted;
+    if (counted && new Set(counts.map(([, count]) => count)).size > 1) v.uneven.push(`${arm}: ${counts.map((c) => c.join(' ')).join(', ')}`);
+  }
   for (const row of Object.values(v.cases)) for (const k of Object.keys(row)) v[k] += row[k];
-  const total = v.runsWith + v.runsWithout + v.runsNamed;
   if (total) { v.usdPerRun = runCost / total; v.secondsPerRun = seconds / total; }
   v.delta = v.with - v.without;
   if (v.runsWith !== RUNS_PER_ARM || v.runsWithout !== RUNS_PER_ARM) v.verdict = 'incomplete';
@@ -205,6 +277,11 @@ const format = (v) => [
   ...(v.runsNamed ? [`named ${v.named}/${v.runsNamed}, gain over without ${v.named - v.without}, fired ${v.firedNamed}/${v.runsNamed}; symptom gone ${v.symptomGoneNamed}, graders pass ${v.gradersNamed}`,
     ...Object.entries(v.cases).map(([name, c]) => `  ${name}: named ${c.named}/${c.runsNamed}, fired ${c.firedNamed}/${c.runsNamed}`)] : []),
   `cost ${v.costUsd.toFixed(2)} USD, ${v.usdPerRun.toFixed(3)} USD and ${v.secondsPerRun.toFixed(0)} s a run`,
+  ...(v.leftOut ? [`left out ${v.leftOut} graded runs: an arm over ${RUNS_PER_ARM} counts the first ${RUNS_PER_CASE} of each case`] : []),
+  ...v.uneven.map((counts) => `warning: the cases do not have the same number of runs (${counts})`),
+  ...v.unloaded.map((run) => `failed, did not load: ${run}`),
+  ...v.lost.map((run) => `not graded: ${run}`),
+  ...v.stopped.map((reason) => `a batch stopped early: ${reason}`),
 ].join('\n');
 
 // ---------- case check ----------
@@ -251,8 +328,12 @@ function checkHidden(dir) {
       const ws = path.join(tmp, name || 'fixture');
       fs.cpSync(path.join(dir, 'fixture'), ws, { recursive: true });
       if (name) fs.cpSync(path.join(root, name), ws, { recursive: true });
-      const passed = hiddenTest(check, ws, 'cause');
-      const symptomGone = hiddenTest(check, ws, 'symptom');
+      const { passed, symptomGone, loadError, error } = judge(check, ws);
+      // A wrong fix that is only broken proves nothing about the hidden test.
+      if (loadError || error) {
+        problems.push(`${name || 'the fixture'}: ${loadError ? 'a file does not load' : 'the hidden test gave no answer'}: ${loadError ?? error}`);
+        continue;
+      }
       if (!name) {
         if (passed) problems.push('the fixture passes the hidden test');
         if (symptomGone) problems.push('the fixture does not show the symptom');
@@ -294,7 +375,24 @@ export function checkCases({ repo = REPO, skill }) {
 }
 
 // ---------- command line ----------
-export function main(argv) {
+// A slip in the list of files gives a believable wrong verdict, so it is refused here.
+function readResults(files, repo = REPO) {
+  const dir = path.join(repo, 'evals', 'skills');
+  const hidden = new Set((fs.existsSync(dir) ? fs.readdirSync(dir) : []).flatMap((skill) =>
+    caseNames(path.join(dir, skill)).filter((name) => fs.existsSync(path.join(dir, skill, name, 'hidden', 'check.mjs')))));
+  const seen = new Set();
+  return files.map((file) => {
+    const result = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const text = JSON.stringify(result);
+    if (seen.has(text)) throw new Fail(`${file}: the same result is given twice`);
+    seen.add(text);
+    const unscored = (result.cases ?? []).find((c) => hidden.has(c.name) && Object.values(c.arms ?? {}).flat().some((r) => !r.hidden));
+    if (unscored) throw new Fail(`${file}: ${unscored.name} has a hidden test and no hidden score here; give scored-result.json`);
+    return result;
+  });
+}
+
+export function main(argv, { repo, spawn, tmpRoot } = {}) {
   const [command, ...rest] = argv;
   const pos = [];
   const opt = {};
@@ -305,14 +403,14 @@ export function main(argv) {
     opt[key] = rest[++i];
   }
   if (command === 'check' && pos.length === 1) {
-    const problems = checkCases({ skill: pos[0] });
+    const problems = checkCases({ repo, skill: pos[0] });
     if (problems.length) throw new CaseFail(problems.join('\n'));
     console.log('every good answer passes and every bad answer fails');
   } else if (['run', 'calibrate', 'named'].includes(command) && pos.length === 1 && opt.out) {
     const number = (key) => (opt[key] === undefined ? undefined : Number(opt[key]));
-    console.log(format(runSkill({ skill: pos[0], mode: command === 'run' ? 'compare' : command, out: opt.out, model: opt.model, only: opt.case, cap: number('cap'), runs: number('runs'), jobs: number('jobs') })));
+    console.log(format(runSkill({ repo, spawn, tmpRoot, skill: pos[0], mode: command === 'run' ? 'compare' : command, out: opt.out, model: opt.model, only: opt.case, cap: number('cap'), runs: number('runs'), jobs: number('jobs') })));
   } else if (command === 'verdict' && pos.length) {
-    console.log(format(decide(pos.map((f) => JSON.parse(fs.readFileSync(f, 'utf8'))))));
+    console.log(format(decide(readResults(pos, repo))));
   } else throw new Fail(USAGE);
   return 0;
 }

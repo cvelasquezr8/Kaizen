@@ -1,5 +1,5 @@
 # skill-eval
-Does a skill add anything over the core text alone? Runs each case with and without the skill through `claude plugin eval` and turns the passes into one verdict. No dependencies; Node 24+ (`--permission`), Claude Code 2.1.269+. Runs are real model calls on the signed-in account.
+Does a skill add anything over the core text alone? Runs each case with and without the skill through `claude plugin eval` and turns the passes into one verdict. No dependencies; Node 25+ (`--permission` blocks the network only from 25), Claude Code 2.1.269+. Runs are real model calls on the signed-in account.
 
 ```
 node tools/skill-eval/skill-eval.mjs check <skill>
@@ -9,21 +9,23 @@ node tools/skill-eval/skill-eval.mjs named <skill> --out <new folder> --cap <usd
 node tools/skill-eval/skill-eval.mjs verdict <scored-result.json>...
 ```
 - `check`: every scored grader of every case against the hand-written answers: each `good*` must pass, each `bad*` must fail. With a hidden test, the untouched fixture must show the symptom and fail it, each `bad*` fix must hide the symptom and still fail it, each `good*` fix must pass it. Free. `run` does it first and refuses on a problem.
-- `run`: builds a temporary plugin (the skill and its cases), runs it, keeps `aggregate-result.json`, `scored-result.json`, `report.html`, `traces/` and `workspaces/` (the files each run left) in `--out`, removes the temporary folders, prints the verdict. Always `--no-publish`. `--cap` is required, at most 15 USD; runs already started finish, so spend can pass it by up to `--jobs` runs.
+- `run`: builds a temporary plugin (the skill and its cases), runs it, keeps `aggregate-result.json`, `scored-result.json`, `report.html`, `traces/` and `workspaces/` (the files each run left) in `--out`, removes the temporary folders, prints the verdict. Always `--no-publish`. `--cap` is required, at most 15 USD; runs already started finish, so spend can pass it by up to `--jobs` runs. The cap is per call: subtract what earlier calls spent.
 - `calibrate`: the no-skill arm alone, to learn whether the cases are too easy before paying for both arms.
 - `named`: the skill arm alone, with the line "Use the <skill> skill." after each prompt. Only for a `rerun-named` verdict.
-- `verdict`: adds up several result files of the same, unchanged cases, named runs included.
+- `verdict`: adds up several result files of the same, unchanged cases, named runs included. Give each `scored-result.json` once: it refuses a result given twice, and a case with a hidden test whose runs hold no hidden score. It warns when the cases do not have the same number of runs.
 - Exit: `0` done, whatever the verdict; `1` a case fails its check; `3` refused or failed.
 
 ## Cases
 `evals/skills/<skill>/<case>/`: `prompt.md` (vendor frontmatter, then the request), `fixture/` (copied into the empty workspace), `graders/*.md`, `answers/good*.json` and `bad*.json` (a list of `{ "text" }` and `{ "tool", "input" }` steps, for the graders), `answers/good*/` and `bad*/` (changed files, laid over the fixture), `hidden/check.mjs`. Answers and hidden test are never copied into a run. Synthetic content only.
 
-The hidden test decides the pass when a case has one: `check.mjs <workspace> cause|symptom` exits 0 when the cause is fixed or the symptom is gone. It loads files a model wrote, so it runs under `node --permission` with read access only. The graders then become a secondary count. Without a hidden test, a run passes when every scored grader passes. A `tool_used: Skill` grader only counts how often the skill loaded. `check` supports `regex` and `tool_used` graders.
+The hidden test decides the pass when a case has one: `check.mjs <workspace> cause|symptom` answers whether the cause is fixed or the symptom is gone: as its last act it prints `hidden:yes` and exits 0, or prints `hidden:no` and exits 1. It counts a throw from the code it calls as a no, and so a workspace file that does not load (syntax error, missing module, missing export, a throw at import): it then writes a `hidden:load-failed` line and node's error to stderr before the `hidden:no`. It loads files a model wrote, so it runs under `node --permission` with read access only, on a temporary local copy of the workspace that is an ES module package. The graders then become a secondary count. Without a hidden test, a run passes when every scored grader passes. A `tool_used: Skill` grader only counts how often the skill loaded. `check` supports `regex` and `tool_used` graders. The `cause-before-edit` count of the cases only says that the location of the cause was mentioned before the first edit, not that it was diagnosed.
 
 `CORE.md` goes into the system prompt of both arms, so the difference is what the skill adds to the core.
 
 ## Verdict
-Needs 15 graded runs in each arm (3 cases x 5 runs). A run that ended on an API error is not counted.
+Needs 15 graded runs in each arm (3 cases x 5 runs). A run lost to an error can be topped up with more runs: when an arm has more than 15 graded runs, the first 5 graded runs of each case count and the output says how many were left out; an arm with a case under 5 stays incomplete.
+
+Ungraded, so not counted, with the reason printed: a run that ended on an API error or never reached the model, and a run of a case with a hidden test that left no transcript or no files, or whose hidden test gave no answer (it could not start, a process ended early, a crash of the check's own code, a timeout). The reason of the last is node's first error line, kept in `scored-result.json`. A workspace file that does not load is not one of these: it is a failed repair, so the run is graded, does not pass and does not count as symptom gone; its first error line is kept there as `loadError` and printed as `failed, did not load:`. `check` reports such a file as a problem, in the fixture or in any answer. A batch the vendor stopped prints why.
 
 | Result, first match | Verdict |
 |---|---|

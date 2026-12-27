@@ -1,6 +1,7 @@
 // Tests for the skill eval runner. No model call: the vendor command is a fake passed in by the test.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -224,7 +225,9 @@ test('run: no result file is an error, not a verdict', async () => {
 const CHECK = `import fs from 'node:fs';
 const [ws, part] = process.argv.slice(2);
 const text = fs.readFileSync(ws + '/src/key.js', 'utf8');
-process.exit((part === 'symptom' ? !text.includes('crash') : text.includes('right')) ? 0 : 1);
+const yes = part === 'symptom' ? !text.includes('crash') : text.includes('right');
+fs.writeSync(1, yes ? 'hidden:yes\\n' : 'hidden:no\\n');
+process.exit(yes ? 0 : 1);
 `;
 const hiddenRepo = (over = {}) => repo({
   'evals/skills/demo/one/fixture/src/key.js': 'crash\n',
@@ -378,3 +381,284 @@ for (const skill of fs.existsSync(path.join(REPO, 'evals/skills')) ? fs.readdirS
     assert.deepEqual(checkCases({ repo: REPO, skill }), []);
   });
 }
+
+// ---------- a hidden test that gives no answer ----------
+// A check that loads the model's file the way the real ones do, then answers.
+const LOADS = `import { writeSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
+const { value } = await import(pathToFileURL(process.argv[2] + '/src/key.js').href);
+writeSync(1, value === 'right' ? 'hidden:yes\\n' : 'hidden:no\\n');
+process.exit(value === 'right' ? 0 : 1);
+`;
+const loaded = (code, pkg) => {
+  const dir = write(path.join(tmp, `ws-${n++}`), { 'check.mjs': LOADS, 'around/ws/src/key.js': code, ...(pkg ? { 'around/package.json': pkg } : {}) });
+  return [path.join(dir, 'check.mjs'), path.join(dir, 'around', 'ws')];
+};
+
+test('hidden: a workspace inside a CommonJS project is judged the same', async () => {
+  const { runHidden } = await load();
+  assert.deepEqual(runHidden(...loaded("export const value = 'right';", '{"type":"commonjs"}'), 'cause'), { passed: true });
+  assert.deepEqual(runHidden(...loaded("export const value = 'guard';", '{"type":"commonjs"}'), 'cause'), { passed: false });
+});
+
+test('hidden: a crash, an early exit or a timeout is no answer, and says why', async () => {
+  const { runHidden } = await load();
+  const run = (code, options) => runHidden(...loaded(code), 'cause', options);
+  assert.match(run('export const value = ;').error, /^SyntaxError/);
+  assert.match(run("throw new TypeError('boom');").error, /^TypeError: boom/);
+  for (const code of ['process.exit(0);', 'process.exit(1);']) {
+    const r = run(code);
+    assert.equal(r.passed, false, code);
+    assert.match(r.error, /before its answer/, code);
+  }
+  assert.match(run('for (;;);', { timeout: 500 }).error, /did not finish in 500 ms/);
+});
+
+test('hidden: the check sees nothing of the environment', async () => {
+  const { runHidden } = await load();
+  process.env.SKILL_EVAL_PROBE = 'x';
+  try {
+    assert.deepEqual(runHidden(...loaded("export const value = process.env.SKILL_EVAL_PROBE ? 'guard' : 'right';"), 'cause'), { passed: true });
+  } finally {
+    delete process.env.SKILL_EVAL_PROBE;
+  }
+});
+
+test('hidden: a run whose test gave no answer is not graded, and the reason is kept and printed', async () => {
+  const { main } = await load();
+  const out = path.join(tmp, `out-${n++}`);
+  const root = hiddenRepo({ 'evals/skills/demo/one/hidden/check.mjs': CHECK.replace('const yes', "if (text.includes('boom')) throw new Error('the check broke');\nconst yes") });
+  const vendor = fakeVendor((a, i) => (a === 'with' && i === 0 ? 'boom' : 'guard'));
+  const text = printed(() => main(['run', 'demo', '--out', out, '--cap', '3'], { repo: root, spawn: vendor, tmpRoot: tmp }));
+  const saved = JSON.parse(fs.readFileSync(path.join(out, 'scored-result.json'), 'utf8')).cases[0].arms.with;
+  assert.deepEqual(saved[0].hidden, { graded: false, error: 'Error: the check broke' });
+  assert.deepEqual(saved[1].hidden, { graded: true, passed: false, symptomGone: true });
+  assert.match(text, /with 0\/4, without 0\/5/);
+  assert.match(text, /not graded: one with 1: Error: the check broke/);
+});
+
+test('check: a hidden test that gives no answer is a problem, never a "no"', async () => {
+  const { checkCases } = await load();
+  const root = hiddenRepo({ 'evals/skills/demo/one/answers/bad-fix/src/key.js': 'boom\n', 'evals/skills/demo/one/hidden/check.mjs': CHECK.replace('const yes', "if (text.includes('boom')) process.exit(1);\nconst yes") });
+  assert.match(checkCases({ repo: root, skill: 'demo' }).join('\n'), /bad-fix: the hidden test gave no answer: .*before its answer/);
+});
+
+// ---------- a workspace file that does not load ----------
+// The protocol of the real checks: a file that does not load answers "no", with a mark and node's error on stderr.
+const LOAD_CHECK = `import { writeSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
+const [ws, part] = process.argv.slice(2);
+const load = (file) => import(pathToFileURL(ws + '/' + file).href).catch((error) => {
+  writeSync(2, '\\nhidden:load-failed\\n' + (error?.stack ?? error) + '\\n');
+  writeSync(1, '\\nhidden:no\\n');
+  process.exit(1);
+});
+const { value } = await load('src/key.js');
+// Loaded for the cause alone, so the symptom can be answered before the load fails.
+if (part === 'cause' && value === 'late') await load('src/gone.js');
+const yes = part === 'symptom' ? value !== 'crash' : value === 'right';
+writeSync(1, yes ? 'hidden:yes\\n' : 'hidden:no\\n');
+process.exit(yes ? 0 : 1);
+`;
+const js = (value) => `export const value = '${value}';\n`;
+const BROKEN = 'export const value = ;\n';
+const loadRepo = (over = {}) => hiddenRepo({
+  'evals/skills/demo/one/fixture/src/key.js': js('crash'),
+  'evals/skills/demo/one/hidden/check.mjs': LOAD_CHECK,
+  'evals/skills/demo/one/answers/good-fix/src/key.js': js('right'),
+  'evals/skills/demo/one/answers/bad-fix/src/key.js': js('guard'),
+  ...over,
+});
+
+test('hidden: a run whose file does not load is a failed graded run, and its reason is kept and printed', async () => {
+  const { main } = await load();
+  const out = path.join(tmp, `out-${n++}`);
+  const vendor = fakeVendor((a, i) => js(a === 'with' && i === 1 ? 'late' : 'right') + (a === 'with' && i === 0 ? BROKEN : ''));
+  const text = printed(() => main(['run', 'demo', '--out', out, '--cap', '3'], { repo: loadRepo(), spawn: vendor, tmpRoot: tmp }));
+  const file = path.join(out, 'scored-result.json');
+  const runs = JSON.parse(fs.readFileSync(file, 'utf8')).cases[0].arms.with;
+  for (const [i, reason] of [[0, /^SyntaxError/], [1, /Cannot find module/]]) {
+    const { loadError, ...hidden } = runs[i].hidden;
+    assert.deepEqual(hidden, { graded: true, passed: false, symptomGone: false });
+    assert.match(loadError, reason);
+  }
+  for (const output of [text, printed(() => main(['verdict', file], { repo: loadRepo() }))]) {
+    assert.match(output, /with 3\/5, without 5\/5/);
+    assert.match(output, /symptom gone with 3, without 5/);
+    assert.match(output, /failed, did not load: one with 1: SyntaxError/);
+    assert.match(output, /failed, did not load: one with 2: .*Cannot find module/);
+    assert.equal(output.match(/did not load/g).length, 2);
+    assert.ok(!output.includes('not graded'), output);
+  }
+});
+
+test('hidden: what a loaded file writes to stderr is not a load failure', async () => {
+  const { runHidden } = await load();
+  const dir = write(path.join(tmp, `ws-${n++}`), { 'check.mjs': LOAD_CHECK, 'ws/src/key.js': `console.error(new Error('no stock'));\n${js('guard')}` });
+  assert.deepEqual(runHidden(path.join(dir, 'check.mjs'), path.join(dir, 'ws'), 'cause'), { passed: false });
+});
+
+test('check: a file that does not load is a problem, in the fixture and in every answer', async () => {
+  const { checkCases } = await load();
+  const at = 'evals/skills/demo/one/';
+  const problems = (over) => checkCases({ repo: loadRepo(over), skill: 'demo' }).join('\n');
+  assert.equal(problems({}), '');
+  assert.match(problems({ [`${at}fixture/src/key.js`]: BROKEN }), /the fixture: a file does not load: SyntaxError/);
+  for (const a of ['good-fix', 'bad-fix']) {
+    assert.match(problems({ [`${at}answers/${a}/src/key.js`]: BROKEN }), new RegExp(`${a}: a file does not load: SyntaxError`));
+  }
+  // The symptom is gone and the cause says "no", as for a bad fix, but only because a file is missing.
+  assert.match(problems({ [`${at}answers/bad-fix/src/key.js`]: js('late') }), /bad-fix: a file does not load: .*Cannot find module/);
+});
+
+// The checks of this repository, each with one file it loads to judge the cause.
+for (const [name, file] of [['lost-date', 'src/store.js'], ['negative-stock', 'src/shop.js'], ['wrong-price', 'src/mail/trade-letter.js']]) {
+  test(`hidden: ${name} answers "no" with node's error when a workspace file does not load`, async () => {
+    const { runHidden } = await load();
+    const dir = path.join(REPO, 'evals/skills/systematic-debugging', name);
+    const check = path.join(dir, 'hidden', 'check.mjs');
+    const run = (code, options) => {
+      const ws = path.join(tmp, `ws-${n++}`);
+      fs.cpSync(path.join(dir, 'fixture'), ws, { recursive: true });
+      return runHidden(check, write(ws, { [file]: code }), 'cause', options);
+    };
+    for (const [code, reason] of [
+      ['export const = ;', /^SyntaxError/],
+      ["import './gone.js';", /Cannot find module/],
+      ["import { gone } from 'node:fs';", /^SyntaxError.*gone/],
+      ["throw new TypeError('boom');", /^TypeError: boom/],
+      ["throw 'plain';", /^plain$/],
+    ]) {
+      const r = run(code);
+      assert.equal(r.passed, false, code);
+      assert.match(r.loadError ?? '', reason, code);
+      assert.equal(r.error, undefined, code);
+    }
+    // Still no answer: the process ended or hung while loading, or the test could not start.
+    for (const code of ['process.exit(1);', 'await new Promise(() => {});']) assert.match(run(code).error, /before its answer/, code);
+    assert.match(run('for (;;);', { timeout: 2000 }).error, /did not finish in 2000 ms/);
+    assert.ok(runHidden(check, path.join(tmp, 'nowhere'), 'cause').error);
+  });
+}
+
+// ---------- cleanup and kept back folders ----------
+test('run: a vendor-named folder that is not directly in the temp folder is never removed', async () => {
+  const { runSkill } = await load();
+  const out = path.join(tmp, `out-${n++}`);
+  const nested = write(path.join(tmp, `history-${n++}`, 'claude-eval-history'), { 'out/trace.jsonl': '{}\n' });
+  const spawn = (cmd, args) => {
+    const r = result(12, 5);
+    r.cases[0].arms.with[0].tracePath = path.join(nested, 'out', 'trace.jsonl');
+    write(args[args.indexOf('--output-dir') + 1], { 'aggregate-result.json': JSON.stringify(r) });
+    return { status: 0 };
+  };
+  runSkill({ repo: repo(), skill: 'demo', out, runs: 5, cap: 3, spawn, tmpRoot: tmp });
+  assert.ok(fs.existsSync(nested));
+});
+
+test('build: the folders kept back are recognised in any case', async () => {
+  const { buildPlugin } = await load();
+  const root = repo({ 'evals/skills/demo/two/prompt.md': 'Fix it.\n', 'evals/skills/demo/two/Answers/good.json': GOOD, 'evals/skills/demo/two/HIDDEN/check.mjs': CHECK });
+  const dir = buildPlugin({ repo: root, skill: 'demo', parent: tmp });
+  assert.deepEqual(fs.readdirSync(path.join(dir, 'evals/two')).sort(), ['case.yaml', 'prompt.md', 'scaffold.sh']);
+});
+
+// ---------- verdict files ----------
+function printed(run) {
+  const lines = [];
+  const log = console.log;
+  console.log = (line) => lines.push(line);
+  try { run(); } finally { console.log = log; }
+  return lines.join('\n');
+}
+const saved = (doc) => path.join(write(path.join(tmp, `saved-${n++}`), { 'scored-result.json': JSON.stringify(doc) }), 'scored-result.json');
+// A result of several cases: `runs` gives each case its number of runs an arm; the first `pass` of each pass with the skill.
+const casesResult = (runs, { pass = 5, errors = {} } = {}) => ({
+  costUsd: 1,
+  cases: Object.entries(runs).map(([name, total]) => ({
+    name, graders: [{ name: 'cause', type: 'regex' }, { name: 'fired', type: 'tool_used', config: { tool: 'Skill' } }],
+    arms: { with: arm(total, pass, { errors: errors[name], fired: total }), without: arm(total, 0) },
+  })),
+});
+
+test('verdict: the same file twice is refused', async () => {
+  const { main } = await load();
+  const file = saved(result(5, 1, { total: 5, fired: 5 }));
+  const copy = saved(result(5, 1, { total: 5, fired: 5 }));
+  assert.throws(() => main(['verdict', file, file]), /twice/);
+  assert.throws(() => main(['verdict', file, copy]), /twice/);
+});
+
+test('verdict: a case with a hidden test and no hidden score is refused', async () => {
+  const { main } = await load();
+  const root = hiddenRepo();
+  const doc = result(12, 5);
+  assert.throws(() => main(['verdict', saved(doc)], { repo: root }), /one has a hidden test and no hidden score/);
+  for (const runs of Object.values(doc.cases[0].arms)) for (const r of runs) r.hidden = { graded: true, passed: r.passed, symptomGone: true };
+  assert.match(printed(() => main(['verdict', saved(doc)], { repo: root })), /verdict: keep/);
+});
+
+test('verdict: cases with different numbers of runs are warned about', async () => {
+  const { main } = await load();
+  const even = printed(() => main(['verdict', saved(casesResult({ a: 5, b: 5, c: 5 }))]));
+  assert.ok(!even.includes('warning'), even);
+  const uneven = printed(() => main(['verdict', saved(casesResult({ a: 7, b: 4, c: 4 }))]));
+  assert.match(uneven, /warning: the cases do not have the same number of runs \(with: a 7, b 4, c 4\)/);
+});
+
+test('verdict: an arm over 15 counts the first 5 graded runs of each case and says how many were left out', async () => {
+  const { decide, main } = await load();
+  // Case a lost one run and was topped up with two: its sixth graded run is left out, in both arms.
+  const files = [casesResult({ a: 5, b: 5, c: 5 }, { pass: 4, errors: { a: 1 } }), casesResult({ a: 2 }, { pass: 2 })];
+  files[1].costUsd = 2;
+  const v = decide(files);
+  assert.deepEqual([v.runsWith, v.runsWithout, v.with, v.without, v.leftOut, v.verdict], [15, 15, 13, 0, 3, 'keep']);
+  assert.ok(Math.abs(v.usdPerRun - 0.1) < 1e-9, String(v.usdPerRun));
+  assert.match(printed(() => main(['verdict', ...files.map(saved)])), /left out 3 graded runs/);
+});
+
+test('verdict: an arm over 15 with a case under 5 stays incomplete', async () => {
+  const { decide } = await load();
+  const v = decide([casesResult({ a: 4, b: 6, c: 6 })]);
+  assert.deepEqual([v.runsWith, v.verdict], [14, 'incomplete']);
+});
+
+test('verdict: a lost run and a batch the vendor stopped print their reason', async () => {
+  const { main } = await load();
+  const doc = result(12, 5, { errors: 1, partial: true });
+  doc.cases[0].arms.without[0] = { ...doc.cases[0].arms.without[0], turns: 0 };
+  const text = printed(() => main(['verdict', saved(doc)]));
+  assert.match(text, /not graded: one with 15: API error 429/);
+  assert.match(text, /not graded: one without 1: the run never reached the model/);
+  assert.match(text, /a batch stopped early: cost_ceiling/);
+});
+
+test('verdict: a run of zero turns is not counted, even with graders', async () => {
+  const { decide } = await load();
+  const r = result(12, 5);
+  r.cases[0].arms.with[14].turns = 0;
+  assert.equal(decide([r]).verdict, 'incomplete');
+});
+
+// ---------- command line ----------
+test('command line: run honours --cap and --runs, keeps the run folders and compares both arms', async () => {
+  const { main } = await load();
+  let seen;
+  const vendor = fakeVendor(() => 'right');
+  const spawn = (cmd, args) => { seen = args; return vendor(cmd, args); };
+  const value = (flag) => seen[seen.indexOf(flag) + 1];
+  printed(() => main(['run', 'demo', '--out', path.join(tmp, `out-${n++}`), '--cap', '2.5'], { repo: hiddenRepo(), spawn, tmpRoot: tmp }));
+  assert.deepEqual([value('--max-cost-usd'), value('--runs'), value('--ablation')], ['2.5', '5', 'with-without']);
+  for (const flag of ['--keep-temp', '--trust-plugin', '--scaffold', '--no-publish']) assert.ok(seen.includes(flag), flag);
+  assert.throws(() => main(['run', 'demo', '--out', path.join(tmp, `out-${n++}`), '--cap', '99'], { repo: hiddenRepo(), spawn: () => assert.fail('no spend'), tmpRoot: tmp }), /cap/);
+});
+
+test('command line: exit 0 done, 1 a failed case check, 3 a usage error or a refusal', () => {
+  const cli = fileURLToPath(new URL('./skill-eval.mjs', import.meta.url));
+  const exit = (...args) => spawnSync(process.execPath, [cli, ...args], { encoding: 'utf8' }).status;
+  const file = saved(casesResult({ a: 5 }));
+  assert.equal(exit('verdict', file), 0);
+  assert.equal(exit('check', 'no-such-skill'), 1);
+  assert.equal(exit('check'), 3);
+  assert.equal(exit('verdict', file, file), 3);
+});
