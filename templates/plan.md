@@ -20,9 +20,9 @@ Only when Production code is yes: one row per failure point. Ids and Event name 
 | Storage call times out | export_failed | error | account_id, request_id, payload_hash | storage timeout | retry twice, then return the error | HTTP 503 from storage |
 
 ## Tasks
-| Task | State | Validator | Expected | Detail | Updated |
-| --- | --- | --- | --- | --- | --- |
-| T1 Export header | pending | `npm test -- export.spec` | `12 passed, 0 failed` | S1; worker; depends on none; risk high: public file format; est 30 min; Fail proof: proofs/T1.txt | 2026-12-15 |
+| Task | State | Validator | Expected | Files | Detail | Updated |
+| --- | --- | --- | --- | --- | --- | --- |
+| T1 Export header | pending | `npm test -- export.spec` | `12 passed, 0 failed` | src/export.js | S1; worker; depends on none; risk high: public file format; est 30 min; Fail proof: proofs/T1.txt | 2026-12-15 |
 
 ## Final review
 | Task | State | Validator | Expected | Detail | Updated |

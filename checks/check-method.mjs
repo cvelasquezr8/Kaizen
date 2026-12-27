@@ -58,7 +58,7 @@ const ARCHIVES = ARCHIVE_ENTRIES.filter((e) => e.isFile()).map((e) => `changelog
 for (const f of ARCHIVES) FILES[f] = [];
 const TABLES = {
   'templates/gaps.md': ['ID', 'Question', 'Why it matters', 'How to close', 'Blocks', 'State'],
-  'templates/tasks.md': ['Task', 'State', 'Validator', 'Expected', 'Detail', 'Updated'],
+  'templates/tasks.md': ['Task', 'State', 'Validator', 'Expected', 'Files', 'Detail', 'Updated'],
   'templates/audit.md': ['Task', 'State', 'Validator', 'Expected', 'Updated'],
 };
 // Decisions that must stay written down (substring, case-sensitive).
