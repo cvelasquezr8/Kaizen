@@ -100,14 +100,16 @@ test('the start kept for an item judges it, not the start of this Stop', (t) => 
   assert.equal(stop(dir, START).baseline.since, later);
 });
 
-test('a write that fails throws, keeps the old file and leaves no temporary file and no ledger row', (t) => {
+test('a write that fails comes back with the computed values, keeps the old file and leaves no temporary file and no ledger row', (t) => {
   const dir = item(t, [row('T1', 'done')], [closeRow('T1')]);
   stop(dir);
   const kept = fs.readFileSync(baselineFile(dir), 'utf8');
   const recorded = records(dir).length;
   writeBoard(dir, row('T1', 'pending'));
   t.mock.method(fs, 'renameSync', () => { throw Object.assign(new Error('EPERM: operation not permitted'), { code: 'EPERM' }); });
-  assert.throws(() => stop(dir), /EPERM/);
+  const found = stop(dir);
+  assert.equal(found.unsaved.code, 'EPERM');
+  assert.deepEqual([found.baseline.done, found.baseline.open], [{ T1: 0 }, { T1: 1 }]);
   assert.equal(fs.readFileSync(baselineFile(dir), 'utf8'), kept);
   assert.equal(records(dir).length, recorded);
   assert.deepEqual(fs.readdirSync(path.join(dir, 'metrics')).sort(), ['gate-baseline.json', 'ledger.jsonl']);
@@ -117,7 +119,7 @@ test('the write never goes through a temporary file that is already there', (t) 
   const dir = item(t, [row('T1', 'done')]);
   const temp = `${baselineFile(dir)}.${process.pid}.tmp`;
   fs.writeFileSync(temp, 'not ours');
-  assert.throws(() => stop(dir), /EEXIST/);
+  assert.equal(stop(dir).unsaved.code, 'EEXIST');
   assert.equal(fs.readFileSync(temp, 'utf8'), 'not ours');
   assert.equal(fs.existsSync(baselineFile(dir)), false);
 });
@@ -194,7 +196,7 @@ test('the board that is written is the one read under the ledger lock', (t) => {
   assert.equal(records(dir).length, 1);
   fs.writeFileSync(lock, '');
   writeBoard(dir, row('T1', 'pending'));
-  assert.throws(() => stop(dir), /ledger is busy/);
+  assert.match(stop(dir).unsaved.message, /ledger is busy/);
   assert.equal(records(dir).length, 1);
 });
 

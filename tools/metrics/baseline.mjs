@@ -184,7 +184,8 @@ const doneBefore = (ledger, start) => (id) => {
 // row at all, an unreadable file throws, and an unrecorded one is not used: close rows before the start are then the only
 // proof. `damaged` is the line of a baseline row that does not read back. A table split by a stray row is not to be trusted:
 // nothing is written or lowered. A write reads the board, the ledger and the file again under the ledger lock, so that two
-// Stops cannot undo each other. Returns the board and ledger rows it judged by.
+// Stops cannot undo each other. A write that fails never throws: `unsaved` holds why, and what was computed still judges.
+// Returns the board and ledger rows it judged by.
 export function stopBaseline(dir, { readBoard, since }) {
   const look = ({ rows, errors }) => {
     const board = readBoard();
@@ -213,8 +214,8 @@ export function stopBaseline(dir, { readBoard, since }) {
       refuseLinks(dir, { file: !seen.write.fileStays });
       underLock(dir, (ledger) => (seen = look(ledger)).write);
     } catch (err) {
-      // A file already set aside that cannot be followed by a row, its folder being a link: the recorded values still judge.
-      if (!(seen.ignored && err.baseline)) throw err;
+      // Whatever stops the write, a read-only file or a lock that cannot be taken, must not stop the check with it.
+      seen.unsaved = err;
     }
   }
   return seen;

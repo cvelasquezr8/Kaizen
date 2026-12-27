@@ -330,8 +330,9 @@ export function readLedger(itemDir, { strict = false } = {}) {
       if (typeof time !== 'string' || Number.isNaN(Date.parse(time))) throw new Error('bad time');
       out.rows.push({ kind, time, ...validate(rest, SCHEMA[kind], DERIVED[kind]) });
     } catch (e) {
-      // The kind, when the line says one: a reader can tell which of its rows did not read back.
-      out.errors.push({ line: i + 1, message: e.message, ...(typeof parsed?.kind === 'string' && { kind: parsed.kind }) });
+      // The kind, when the line names one, a line cut short included: a reader can tell which of its rows did not read back.
+      const kind = typeof parsed?.kind === 'string' ? parsed.kind : /"kind"\s*:\s*"([a-z-]+)"/.exec(l)?.[1];
+      out.errors.push({ line: i + 1, message: e.message, ...(kind && { kind }) });
     }
   });
   return out;

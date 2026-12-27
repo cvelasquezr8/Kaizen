@@ -2748,10 +2748,9 @@ test('gate baseline: a damaged or linked baseline also leaves one row in the com
   const away = path.join(linked.base, 'away');
   fs.renameSync(path.join(linked.dir, 'metrics'), away);
   fs.symlinkSync(away, path.join(linked.dir, 'metrics'), 'junction');
-  const r = stopAt(linked);
-  assert.equal(r.status, 0, r.stderr);
-  assert.deepEqual(rawLines(r), [line('metrics/gate-baseline.json is a link')]);
-  assert.deepEqual(metricsLog(linked), [logRow(line('metrics/gate-baseline.json is a link'))]);
+  const unsaved = unsavedLine('metrics/gate-baseline.json is a link');
+  refusedWith(stopAt(linked), [unsaved, ...bothGaps(linked)]);
+  assert.deepEqual(metricsLog(linked), [logRow(unsaved), metricsRow('enforce', noEstimate(linked)), metricsRow('enforce', noAudit(linked))]);
   assert.deepEqual(fs.readdirSync(away), ['ledger.jsonl']);
 });
 
@@ -2837,4 +2836,86 @@ test('gate baseline: a damaged baseline row is printed and logged, and the item 
   refusedWith(stopAt(w), [line, ...bothGaps(w)]);
   refusedWith(stopAt(w), [line, ...bothGaps(w)]);
   assert.deepEqual(metricsLog(w).filter((x) => x.task === '-'), [logRow(line)]);
+});
+
+const unsavedLine = (why) => `task-close-check: metrics of ${ALPHA}: baseline not saved: ${why}`;
+// What a Stop that cannot save says and logs: the reason, then the gaps as without a baseline to write.
+function judgedUnsaved(w, why, mode, calls) {
+  const r = stopAt(w, calls, { gate: `${mode}:${START}` });
+  if (mode === 'enforce') refusedWith(r, [unsavedLine(why), ...bothGaps(w)]);
+  else {
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(rawLines(r), [unsavedLine(why)]);
+  }
+  assert.deepEqual(metricsLog(w), [logRow(unsavedLine(why), mode), metricsRow(mode, noEstimate(w)), metricsRow(mode, noAudit(w))]);
+}
+
+test('gate baseline: a read-only baseline file does not switch the check off', (t) => {
+  for (const mode of ['enforce', 'log']) {
+    const w = metricsWorld(t, { rows: [mrow('T1', 'pending')] });
+    silent(stopAt(w, [named('T1')], { gate: `${mode}:${START}` }));
+    const file = baselineIn(w.dir);
+    const written = baselineText(w);
+    writeBoard(w, mrow('T1', 'done'));
+    // A read-only file refuses the rename on Windows; elsewhere the rename is made to fail the same way.
+    const preload = path.join(w.base, 'read-only.mjs');
+    fs.writeFileSync(preload, process.platform === 'win32' ? '' : [
+      "import fs from 'node:fs';",
+      'const rename = fs.renameSync;',
+      "fs.renameSync = (from, to) => { if (String(to).endsWith('gate-baseline.json')) throw Object.assign(new Error('EPERM: operation not permitted'), { code: 'EPERM' }); return rename(from, to); };",
+    ].join('\n'));
+    fs.chmodSync(file, 0o444);
+    t.after(() => { try { fs.chmodSync(file, 0o666); } catch { /* already removed */ } });
+    const r = runMetrics(w, [named('T1')], { gate: `${mode}:${START}`, preload });
+    const unsaved = unsavedLine('EPERM');
+    if (mode === 'enforce') refusedWith(r, [unsaved, ...bothGaps(w)]);
+    else {
+      assert.equal(r.status, 0, r.stderr);
+      assert.deepEqual(rawLines(r), [unsaved]);
+    }
+    assert.deepEqual(metricsLog(w), [logRow(unsaved, mode), metricsRow(mode, noEstimate(w)), metricsRow(mode, noAudit(w))]);
+    assert.equal(baselineText(w), written);
+  }
+});
+
+test('gate baseline: a folder where the ledger lock should be does not switch the check off', (t) => {
+  const busy = 'ledger is busy, try again';
+  for (const mode of ['enforce', 'log']) {
+    // Recorded before the folder was there, then never recorded at all.
+    const recorded = metricsWorld(t, { rows: [mrow('T1', 'pending')] });
+    silent(stopAt(recorded, [named('T1')], { gate: `${mode}:${START}` }));
+    writeBoard(recorded, mrow('T1', 'done'));
+    fs.mkdirSync(path.join(recorded.dir, 'metrics', 'ledger.lock'));
+    judgedUnsaved(recorded, busy, mode);
+    const fresh = metricsWorld(t);
+    fs.mkdirSync(path.join(fresh.dir, 'metrics', 'ledger.lock'));
+    judgedUnsaved(fresh, busy, mode);
+    assert.ok(!fs.existsSync(baselineIn(fresh.dir)));
+  }
+  // What a close row proves stays exempt when nothing can be written, and a healthy item says nothing of saving.
+  const exempt = metricsWorld(t, { ledger: [closedBefore()] });
+  fs.mkdirSync(path.join(exempt.dir, 'metrics', 'ledger.lock'));
+  const r = stopAt(exempt);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(rawLines(r), [unsavedLine(busy)]);
+  const healthy = metricsWorld(t);
+  refusedWith(stopAt(healthy), bothGaps(healthy));
+});
+
+test('gate baseline: a baseline row cut short is named as damaged', (t) => {
+  const w = metricsWorld(t, { ledger: [closedBefore()] });
+  silent(stopAt(w));
+  const older = baselineText(w);
+  writeBoard(w, mrow('T1', 'pending'));
+  silent(stopAt(w));
+  // The last row is cut short and the older file put back, which then matches the row before it.
+  const rows = fs.readFileSync(ledgerFile(w.dir), 'utf8').trimEnd().split('\n');
+  fs.writeFileSync(ledgerFile(w.dir), [...rows.slice(0, -1), rows.at(-1).slice(0, 60), ''].join('\n'));
+  fs.writeFileSync(baselineIn(w.dir), older);
+  writeBoard(w, mrow('T1', 'done'));
+  const line = `task-close-check: metrics of ${ALPHA}: baseline row damaged at ledger line ${rows.length}`;
+  const r = stopAt(w);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(rawLines(r), [line]);
+  assert.deepEqual(metricsLog(w), [logRow(line)]);
 });

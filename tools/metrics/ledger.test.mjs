@@ -1124,3 +1124,10 @@ test('a baseline row holds the start and the counts, one per write, and refuses 
   fs.appendFileSync(ledgerFile(item), `${JSON.stringify({ kind: 'baseline', time: fields.since, ...fields, done: { T1: -1 } })}\n`);
   assert.deepEqual(readLedger(item).errors.map(({ line, kind }) => ({ line, kind })), [{ line: 3, kind: 'baseline' }]);
 });
+
+test('a ledger line that is not JSON still says its kind when the line names one', (t) => {
+  const item = scratch(t);
+  record(item, 'session', { id: 's1' });
+  fs.appendFileSync(ledgerFile(item), '{"kind":"baseline","time":"2026-12-20T12:00:00Z","since":\n{"time":"x", "kind" : "baseline"\n{"kind":"audit","task":\nnot json at all\n{"note":"\\"kind\\":\\"baseline\\""\n');
+  assert.deepEqual(readLedger(item).errors.map(({ line, kind }) => [line, kind]), [[2, 'baseline'], [3, 'baseline'], [4, 'audit'], [5, undefined], [6, undefined]]);
+});
