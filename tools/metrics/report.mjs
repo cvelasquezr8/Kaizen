@@ -91,7 +91,7 @@ export async function buildReport(itemDir, { close = false, judgeItem, claudeHom
   if (!fs.statSync(itemDir, { throwIfNoEntry: false })?.isDirectory()) throw new Error(`item folder not found: ${itemDir}`);
   const config = loadConfig(configPath);
   const itemName = path.basename(path.resolve(itemDir));
-  const { rows, errors } = readLedger(itemDir);
+  const { rows, errors } = readLedger(itemDir, { strict: true });
 
   // A later tag row for the same agent wins, as in the session reader's overrides.
   const overrides = Object.fromEntries(rows.filter((r) => r.kind === 'tag').map((r) => [r.agent, { task: r.task, round: r.round }]));

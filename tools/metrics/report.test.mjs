@@ -798,3 +798,30 @@ test('coverage: nulls are counted per field and reason over the latest measure r
     'codexTokens: 3 null (Codex did not audit x2, log a\\|b ## lost x1)',
   ]);
 });
+
+test('coverage: a measured 0 is not a null', async (t) => {
+  const zero = { ...measured('T1'), ...Object.fromEntries(MEASURE_FIELDS.map((f) => [f, 0])) };
+  assert.deepEqual((await coverage(t, [zero])).slice(2), ['Tasks measured: 1']);
+});
+
+test('coverage: reasons are sorted in natural order and compared without outer spaces', async (t) => {
+  const lines = await coverage(t, ['r10', 'r2', ' r2 '].map((why, i) => measured(`T${i}`, { tokens: why })));
+  assert.equal(lines[3], 'tokens: 3 null (r2 x2, r10 x1)');
+});
+
+test('report: a ledger that exists and cannot be read is exit 1 and writes no report', (t) => {
+  const item = path.join(scratch(t), '001 - Unreadable');
+  const written = path.join(item, 'METRICS-REPORT.md');
+  fs.mkdirSync(item);
+  const report = () => spawnSync(process.execPath, [metrics, 'report', item], { encoding: 'utf8' });
+  // No ledger at all is an empty one.
+  assert.equal(report().status, 0);
+  const before = fs.readFileSync(written, 'utf8');
+  // A folder where the ledger should be cannot be read.
+  fs.mkdirSync(path.join(item, 'metrics', 'ledger.jsonl'), { recursive: true });
+  const r = report();
+  assert.equal(r.status, 1, r.stderr);
+  assert.match(r.stderr, /^ledger unreadable: EISDIR/);
+  assert.equal(r.stdout, '');
+  assert.equal(fs.readFileSync(written, 'utf8'), before);
+});
