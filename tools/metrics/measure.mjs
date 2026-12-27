@@ -196,8 +196,13 @@ export async function measureTask(itemDir, task, { homes = defaultHomes(), confi
 
   // The causes this tool can prove.
   const noPrice = (b) => (b.unpriced.size ? `no price for ${[...b.unpriced].join(', ')}` : gone);
+  const noStart = () => {
+    if (close?.backfilled) return 'close row is backfilled';
+    if (start === null) return gone ?? 'no start recorded';
+    return undefined;
+  };
   const proven = {
-    wallMs: close?.backfilled ? 'close row is backfilled' : start === null ? gone ?? 'no start recorded' : undefined,
+    wallMs: noStart(),
     activeMs: gone,
     tokens: gone,
     costUsd: noPrice(got.all),
