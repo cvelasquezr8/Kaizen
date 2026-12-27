@@ -1,4 +1,4 @@
-import { test } from 'node:test';
+import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -6,6 +6,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { record } from './ledger.mjs';
+import { WEEK_ARGS } from './week.mjs';
+import { execute } from '../install/install.mjs';
 
 const metrics = fileURLToPath(new URL('./metrics.mjs', import.meta.url));
 
@@ -126,4 +128,89 @@ test('boundary: ledger sessions that were not found are named before the verdict
   const bad = fixture(t, [worker('[T1/r1] build', 'low')], rows);
   record(bad.item, 'session', { id: 'sess-gone' });
   check(bad, 1, ['setting mismatch T1 r1: declared sonnet/high, observed sonnet/low', 'setting not seen: 1 sessions of the ledger were not found', 'setting FAIL 1 problems']);
+});
+
+// ---- the installed copy ----
+// The layout the installer writes, from its own file list, in a scratch profile; made once, on the first use.
+let profile;
+after(() => profile && fs.rmSync(path.dirname(profile), { recursive: true, force: true }));
+function installedMetrics() {
+  if (!profile) {
+    profile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-metrics-install-')), 'profile');
+    const r = execute(['--yes', '--no-tools', '--target', profile]);
+    assert.equal(r.code, 0, r.out.join('\n'));
+  }
+  return path.join(profile, 'kaizen', 'tools', 'metrics', 'metrics.mjs');
+}
+
+// Runs one script on each argument list in turn, in one folder that is also its home: no real profile is read.
+function session(script, cwd, commands) {
+  const env = { ...process.env, HOME: cwd, USERPROFILE: cwd };
+  for (const k of ['KAIZEN_ROLE', 'KAIZEN_ROOT', 'KAIZEN_ITEMS_ROOT']) delete env[k];
+  const kaizen = path.resolve(path.dirname(script), '..', '..');
+  // The folders differ between the two copies, and a command may print them.
+  const plain = (text) => [[cwd, '<dir>'], [kaizen, '<kaizen>']].reduce((out, [dir, name]) =>
+    [dir, dir.replace(/\\/g, '/'), dir.replace(/\\/g, '\\\\')].reduce((o, d) => o.replaceAll(d, name), out), text);
+  return commands.map((args) => {
+    const r = spawnSync(process.execPath, [script, ...args], { cwd, env, encoding: 'utf8' });
+    return { args: args.join(' '), status: r.status, stdout: plain(r.stdout), stderr: plain(r.stderr) };
+  });
+}
+
+// An items root with one finished task, and a Claude home with its session, all under relative paths.
+function itemsFolder(t) {
+  const base = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-metrics-run-')));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const project = path.join(base, 'claude', 'projects', 'proj');
+  const item = path.join(base, 'items', '042 - Sample item');
+  fs.mkdirSync(path.join(project, 'sess-a', 'subagents'), { recursive: true });
+  fs.mkdirSync(item, { recursive: true });
+  const at = (id, model) => `${JSON.stringify({ type: 'assistant', timestamp: '2026-01-01T00:00:00Z', effort: 'high', message: { id, model, usage: { input_tokens: 1, output_tokens: 1 } } })}\n`;
+  fs.writeFileSync(path.join(project, 'sess-a.jsonl'), at('m1', 'claude-opus-5-5'));
+  ['worker', 'validator'].forEach((role, i) => {
+    fs.writeFileSync(path.join(project, 'sess-a', 'subagents', `agent-a${i}.jsonl`), at(`a${i}`, 'claude-sonnet-5-5'));
+    fs.writeFileSync(path.join(project, 'sess-a', 'subagents', `agent-a${i}.meta.json`), JSON.stringify({ agentType: role, description: '[T1/r1] build' }));
+  });
+  fs.writeFileSync(path.join(item, 'STATUS.md'), ['| Task | State | Updated |', '| --- | --- | --- |', '| T1 Build | done | 2026-01-01 |', ''].join('\r\n'));
+  fs.writeFileSync(path.join(base, 'tasks.json'), JSON.stringify([{ task: 'T1', type: 'bugfix' }]));
+  return base;
+}
+
+const ITEM = 'items/042 - Sample item';
+const HOME_ARGS = ['--claude-home', 'claude'];
+
+test('the installed copy runs every subcommand but week as the repository does', (t) => {
+  const commands = [
+    [],
+    ['session', 'sess-a', ...HOME_ARGS],
+    ['record', ITEM, 'session', 'id=sess-a'],
+    ['record', ITEM, 'close', 'task=T1'],
+    ['measure', ITEM, '--task', 'T1', ...HOME_ARGS, ...['activeMs', 'reported', 'confirmed'].flatMap((f) => ['--reason', `${f}=not audited`])],
+    ['report', ITEM, ...HOME_ARGS],
+    ['history', '--root', 'items', ...HOME_ARGS],
+    ['estimate', 'tasks.json', '--root', 'items', ...HOME_ARGS],
+    ['findings', ITEM],
+    ['runs', ITEM],
+    ['board-check', ITEM],
+    ['baseline', 'items', '--since', '2026-01-02T00:00:00Z'],
+  ];
+  const repo = session(metrics, itemsFolder(t), commands);
+  assert.deepEqual(session(installedMetrics(), itemsFolder(t), commands), repo);
+  // Each subcommand did its work, so the two copies agree on more than a refusal.
+  assert.deepEqual(repo.filter((r) => r.status !== 0).map((r) => r.args), ['']);
+  assert.ok(repo[0].stderr.includes(`\n       ${WEEK_ARGS}\n`), repo[0].stderr);
+});
+
+test('negative: week in the installed copy says it runs from the repository only and exits 1', (t) => {
+  const base = itemsFolder(t);
+  const [bare, full] = session(installedMetrics(), base, [['week'], ['week', '--out', 'out', '--root', 'items', ...HOME_ARGS]]);
+  for (const r of [bare, full]) assert.deepEqual([r.status, r.stdout, r.stderr], [1, '', 'week: runs from the Kaizen repository only\n'], r.args);
+  assert.ok(!fs.existsSync(path.join(base, 'out')), 'nothing is written');
+});
+
+test('week in the repository writes its report', (t) => {
+  const base = itemsFolder(t);
+  const [r] = session(metrics, base, [['week', '--out', 'out', '--root', 'items', ...HOME_ARGS]]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(fs.readdirSync(path.join(base, 'out')).some((f) => f.startsWith('WEEKLY-REPORT-')), r.stdout);
 });

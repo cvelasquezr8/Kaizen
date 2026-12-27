@@ -1151,3 +1151,32 @@ test('release destination hard link is refused and the other name keeps its cont
   assert.equal(read(placed(w)), 'OWNER');
   assert.ok(!fs.existsSync(path.dirname(backupOf(w))), 'no backup is taken of a hard link');
 });
+
+// ---- what the installed scripts import ----
+// The installer copies skills, agents, hooks and tools, so a script that imports from another folder of the repository starts
+// there and not in an install.
+// Copied, but it needs the repository: it may only be loaded through `import()`, by a caller that first checks it can run.
+const REPO_ONLY = new Set(['kaizen/tools/metrics/week.mjs']);
+// The relative specifiers of a module: group 1 and 2 are static imports and re-exports, group 3 is `import()`.
+const IMPORTS = /^[ \t]*(?:import|export)\b[^'"`;()=]*?\bfrom\s*['"](\.[^'"]+)['"]|^[ \t]*import\s*['"](\.[^'"]+)['"]|\bimport\(\s*['"`](\.[^'"`]+)['"`]/gm;
+
+test('installed scripts import only files the installer copies', () => {
+  const t = `${tmp()}/profile`;
+  const r = install(['--yes', '--no-tools', '--target', t]);
+  assert.equal(r.code, 0, r.text);
+  // Every installed script a hook, a skill or a printed command can start, then everything those load.
+  const queue = fs.readdirSync(t, { recursive: true }).map((f) => f.replace(/\\/g, '/'))
+    .filter((f) => f.endsWith('.mjs') && !f.endsWith('.test.mjs') && !REPO_ONLY.has(f));
+  const seen = new Set(queue);
+  const missing = [];
+  for (const from of queue) {
+    for (const [, named, bare, dynamic] of read(`${t}/${from}`).matchAll(IMPORTS)) {
+      const to = path.posix.join(path.posix.dirname(from), named ?? bare ?? dynamic);
+      if (dynamic && REPO_ONLY.has(to)) continue;
+      if (!fs.existsSync(`${t}/${to}`)) missing.push(`${from} imports ${to}`);
+      else if (!seen.has(to)) { seen.add(to); queue.push(to); }
+    }
+  }
+  assert.ok(seen.has('kaizen/tools/metrics/metrics.mjs') && seen.has('kaizen/hooks/lib/board-rows.mjs'), 'the walk saw the installed scripts');
+  assert.deepEqual(missing, []);
+});

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // Factory metrics CLI. One command per task; this file only dispatches.
+import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { readSession, formatText, isOvercount } from './session.mjs';
 import { main as record } from './ledger.mjs';
@@ -8,9 +9,11 @@ import { run as runFindings } from './findings.mjs';
 import { run as runRuns } from './runs.mjs';
 import { readHistory, formatHistory } from './history.mjs';
 import { loadTasks, buildEstimate, formatEstimate, recordPlanEstimate } from './estimate.mjs';
-import { main as week, WEEK_ARGS } from './week.mjs';
 import { boardCheck } from './board-check.mjs';
 import { isStartTime, writeBaselines } from './baseline.mjs';
+
+// Written out here, not imported: week.mjs needs the repository, and the installed copy prints this text too.
+const WEEK_ARGS = 'node metrics.mjs week --out <dir> [--from <iso>] [--to <iso>] [--split <iso>] [--root <items-root>] [--claude-home <dir>]... [--codex-home <dir>]... [--config <file>] [--notes <file>]';
 
 const USAGE = [
   'usage: node metrics.mjs session <session-id|file.jsonl> [--claude-home <dir>] [--json] [--check-cost]',
@@ -175,6 +178,12 @@ async function baseline(args) {
   for (const { name, error } of out.failed) console.error(`baseline: ${shellWord(name)} not written: ${errorText(error)}`);
   console.log(`BASELINES ${out.written} of ${out.boards}`);
   return out.failed.length ? 1 : 0;
+}
+
+// week.mjs reads checks/, which the installer does not copy, so it is loaded only here and only where that folder is.
+async function week(args) {
+  if (!fs.existsSync(new URL('../../checks/liveness.mjs', import.meta.url))) { console.error('week: runs from the Kaizen repository only'); return 1; }
+  return (await import('./week.mjs')).main(args);
 }
 
 export async function main(argv) {
