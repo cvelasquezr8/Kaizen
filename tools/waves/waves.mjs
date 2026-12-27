@@ -33,6 +33,9 @@ const STATES = ['done', 'dropped', 'in progress', 'pending', 'question', 'blocke
 const CODE_SPAN = /(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)/g;
 // Where the list after "after" ends.
 const CLAUSE_END = /;|\.(?=\s|$)/;
+// A list that ends in a joiner has lost an id. Closing parentheses after the joiner do not complete it.
+const DANGLING = /([,/+&]|(?<![^\s,/+&()])and)[\s)]*$/i;
+const ESTIMATE = /\best\s+(\d+)\s*min\b/gi;
 const HEADING = /^ {0,3}#{1,6}(?:\s|$)/;
 
 class PlanError extends Error {
@@ -109,6 +112,17 @@ function filesOf(cell, refuse) {
 const overlap = (a, b) => a === '.' || b === '.' || a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
 const conflicts = (x, y) => x.files.some((a) => y.files.some((b) => overlap(a, b)));
 
+// True when a "(" is never closed, as in the "(T1" left of "(T1; T2)". A ")" with no "(" is left alone: in
+// "Build it (after T1)" the list is "T1)".
+function isUnclosed(text) {
+  let depth = 0;
+  for (const ch of text) {
+    if (ch === '(') depth++;
+    else if (ch === ')' && depth) depth--;
+  }
+  return depth > 0;
+}
+
 // The ids of a list such as "T1, (T2) and **T3**". A word that is not in the table is refused, unless it is shaped like an
 // id: the caller reports those together as unknown.
 function idList(text, known, unread) {
@@ -138,6 +152,10 @@ function idsInDetail(detail, known, refuse) {
     const end = rest.search(CLAUSE_END);
     const clause = (end < 0 ? rest : rest.slice(0, end)).trim();
     if (!clause) unread(`nothing is listed after "${m[0]}"`);
+    // Either one means the list was cut short, and what was cut would be dropped without a word.
+    if (isUnclosed(clause)) unread('a parenthesis has no partner');
+    const joiner = clause.match(DANGLING)?.[1];
+    if (joiner) unread(`the list ends with "${joiner}" and no id after it`);
     return idList(clause, known, unread);
   });
 }
@@ -175,10 +193,15 @@ function refuseBrokenTable(s, table, tables) {
   throw new PlanError(`${id}: the table continues after a ${blank ? 'blank line' : 'heading'} (line ${next + 1}): "${row}"`, 1);
 }
 
+// The indexes of the lines that the table reader took as part of a table.
+const linesOf = (tables) => new Set(tables.flatMap((t) => Array.from({ length: t.rows.length + 2 }, (_, i) => t.at + i)));
+
+const strayLine = (i, line) => new PlanError(`line ${i + 1} is a table line outside any table: "${line}"`, 1);
+
 // A table the reader does not see (cut off from its header, or with a delimiter row it cannot read) would drop its tasks
 // without a word, so every table line has to belong to some table.
 function refuseStrayLines(s, table, tables) {
-  const owned = new Set(tables.flatMap((t) => Array.from({ length: t.rows.length + 2 }, (_, i) => t.at + i)));
+  const owned = linesOf(tables);
   const piped = s.lines[table.at].trim().startsWith('|');
   s.lines.forEach((raw, i) => {
     if (s.fenced[i] || owned.has(i)) return;
@@ -186,10 +209,15 @@ function refuseStrayLines(s, table, tables) {
     const bare = line.replace(CODE_SPAN, '');
     // Rows without outer pipes look like prose, so only a line as wide as the task table counts.
     const row = !piped && bare.includes('|') && cells(bare).length === table.names.length;
-    if (line.startsWith('|') || DELIMITER.test(line) || row) {
-      throw new PlanError(`line ${i + 1} is a table line outside any table: "${line}"`, 1);
-    }
+    if (line.startsWith('|') || DELIMITER.test(line) || row) throw strayLine(i, line);
   });
+}
+
+// With a delimiter row too short to read, the task table is not seen, and "no table" would hide that it is there.
+function refuseUnreadDelimiter(s, tables) {
+  const owned = linesOf(tables);
+  const at = s.lines.findIndex((l, i) => !s.fenced[i] && !owned.has(i) && DELIMITER.test(l.trim()));
+  if (at >= 0) throw strayLine(at, s.lines[at].trim());
 }
 
 // The open tasks of the only table with Task and Files columns, in table order; `deps` holds indexes into the list.
@@ -200,7 +228,10 @@ function tasksOf(text) {
   const s = scan(text);
   const tables = tablesIn(s, 0, s.lines.length);
   const [table, second] = tables.filter((t) => t.names.includes('task') && t.names.includes('files'));
-  if (!table) throw new PlanError('no table with Task and Files columns', 2);
+  if (!table) {
+    refuseUnreadDelimiter(s, tables);
+    throw new PlanError('no table with Task and Files columns', 2);
+  }
   // Which one is the plan cannot be told: the other may be an example, an old copy or the rest of the tasks.
   if (second) {
     throw new PlanError(`line ${second.at + 1} starts a second table with Task and Files columns `
@@ -214,6 +245,7 @@ function tasksOf(text) {
   const doubled = ['task', 'state', 'detail', 'files'].find((n) => table.names.indexOf(n) !== table.names.lastIndexOf(n));
   if (doubled) throw new PlanError(`the table has two "${doubled}" columns`, 1);
   const refuseFor = (id) => (why) => { throw new PlanError(`${id}: ${why}`, 1); };
+  const seenOn = new Map();
   const rows = table.rows.map((r) => {
     const cell = (name) => r.cells[table.names.indexOf(name)] ?? '';
     const id = idOf(cell('task'));
@@ -225,6 +257,11 @@ function tasksOf(text) {
       refuseFor(id)(`line ${r.line} has ${r.cells.length} cells where the header has ${table.names.length}: "${line}"`);
     }
     if (!id) throw new PlanError(`line ${r.line} has an empty Task cell: "${line}"`, 1);
+    // A dependency on an id that two rows carry cannot tell which task it means.
+    if (seenOn.has(id)) {
+      refuseFor(id)(`this id is in two rows, on line ${seenOn.get(id)} and on line ${r.line}: give each task its own id`);
+    }
+    seenOn.set(id, r.line);
     const state = table.names.includes('state') ? stateOf(cell('state'), refuseFor(id)) : 'pending';
     const open = state !== 'done' && state !== 'dropped';
     return {
@@ -249,7 +286,9 @@ function tasksOf(text) {
     unknown.push(...ids.filter((id) => !known.has(id)).map((id) => `${id} (named by ${t.id})`));
     // A dependency on a done or dropped task has no open row, so it is already met.
     t.deps = tasks.flatMap((other, i) => (ids.includes(other.id) ? [i] : []));
-    t.minutes = Number(t.detail.match(/\best\s+(\d+)\s*min\b/i)?.[1] ?? DEFAULT_MINUTES);
+    const estimates = [...t.detail.matchAll(ESTIMATE)];
+    if (estimates.length > 1) refuse(`the Detail cell has more than one estimate, keep one "est N min": "${t.detail}"`);
+    t.minutes = Number(estimates[0]?.[1] ?? DEFAULT_MINUTES);
   }
   if (unknown.length) throw new PlanError(`unknown dependency id: ${unknown.join(', ')}`, 1);
   return tasks;

@@ -38,6 +38,13 @@ Lists of ids (`Depends`, and after `after` or `depends on` in `Detail`) are join
 
 A `State` may carry emphasis marks and one note in parentheses. Every row has as many cells as the header and a `Task` cell; the table ends at a blank line or a heading, and no row may follow it; `Task`, `State`, `Detail` and `Files` appear once. A pipe inside a code span is written `\|`.
 
+Also refused, with exit 1:
+
+- an id in more than one row of the task table, done and dropped rows included; the line names the id and both line numbers;
+- in a `Detail` list after `after` or `depends on`, a `(` that is never closed (`after (T1; T2)`) or a joiner with no id after it (`after T1,`, `after T1 and`); `Build it (after T1)` is read;
+- more than one `est N min` in the `Detail` cell of a task that is not `done` or `dropped`;
+- in a file where no task table is seen, a delimiter row that belongs to no table, such as `|--|--|`; the line names it.
+
 Two tasks conflict when they name the same path, or one path is a folder that holds the other. `./` is the whole repository and conflicts with every path.
 
 Output:
@@ -68,6 +75,8 @@ Limits:
 - Letter case counts when paths are compared.
 - Rows glued with no blank line under another table are rows of that table, and are not seen.
 - An example table with `Task` and `Files` in an HTML comment is planned when it is the only one, also if the real table has no `Files` column.
+- A cut-off row with no leading pipe under a piped table is not seen.
+- A table headed `_Task_` or `_Files_` is not a candidate.
 
 Exit codes: 0 printed; 1 a table or cell it cannot read, an unknown dependency id or a cycle (the task or ids are named); 2 usage, unreadable file, no such table, or a cell longer than 10,000 characters.
 

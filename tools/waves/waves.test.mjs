@@ -499,3 +499,58 @@ test('the task table templates are tables the tool can plan', () => {
     assert.match(r.out, /^Wave 1: T1 \(\d+ min\)$/m, name);
   }
 });
+
+test('an id in more than one row is refused with both lines, whatever the state of the rows', () => {
+  const twice = 'T1: this id is in two rows, on line 3 and on line 4: give each task its own id';
+  refused(table('Task | Files', 'T1 | a.js', 'T1 | b.js'), twice);
+  refused(table('Task | Files', '**T1**: Export | a.js', 'T1 Import | b.js'), twice);
+  for (const [first, second] of [['done', 'pending'], ['pending', 'dropped'], ['done', 'done'], ['dropped', 'done']]) {
+    refused(table('Task | State | Files', `T1 | ${first} | a.js`, `T1 | ${second} | b.js`), twice);
+  }
+  assert.deepEqual(ids(table('Task | Files', 'T1 | a.js', 't1 | b.js')), [['T1', 't1']]);
+});
+
+const unreadDetail = (detail, why) => refused(chain(detail), `T3: cannot read the dependencies in "${detail}": ${why}`);
+
+test('a parenthesis left open in the list after "after" is refused, a closing one alone is not', () => {
+  for (const detail of ['after (T1; T2)', 'after (T1. T2)', 'depends on (T1', 'after T1) and (T2', 'after T1 (']) {
+    unreadDetail(detail, 'a parenthesis has no partner');
+  }
+  for (const detail of ['Build it (after T2)', 'after (T1) and (T2)', 'after (T1, T2). Then the review']) {
+    assert.deepEqual(ids(chain(detail)), [['T1'], ['T2'], ['T3']], detail);
+  }
+});
+
+test('a list after "after" that ends in a joiner is refused', () => {
+  const cases = [
+    ['after T1,', ','], ['after T1 /', '/'], ['after T1 +', '+'], ['after T1&', '&'], ['after T1 and', 'and'],
+    ['after T1, AND; T2 reviews it', 'AND'], ['depends on T1,. Then the rest', ','], ['(after T1 and)', 'and'], ['after and', 'and'],
+  ];
+  for (const [detail, joiner] of cases) unreadDetail(detail, `the list ends with "${joiner}" and no id after it`);
+  const named = table('Task | Files | Detail', 'brand | a.js |', 'b | b.js | after brand');
+  assert.deepEqual(ids(named), [['brand'], ['b']]);
+});
+
+test('more than one estimate in a Detail cell is refused', () => {
+  const plan = (detail) => table('Task | Files | Detail', `T1 | a.js | ${detail}`);
+  for (const detail of ['est 5 min, est 10 min', 'est 5 min; EST 5 MIN']) {
+    refused(plan(detail), `T1: the Detail cell has more than one estimate, keep one "est N min": "${detail}"`);
+  }
+  assert.equal(planWaves(plan('est 5 min, was estimated 10 min')).totalMinutes, 5);
+});
+
+test('a delimiter row too short for a table is refused with its line, not reported as no table', (t) => {
+  const short = '| Task | Files |\n|--|--|\n| T1 | a.js |\n';
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'waves-'));
+  const file = path.join(scratch, 'plan.md');
+  fs.writeFileSync(file, short);
+  t.after(() => {
+    fs.unlinkSync(file);
+    fs.rmdirSync(scratch);
+  });
+  assert.deepEqual(run(file), { code: 1, out: '', err: 'waves: line 2 is a table line outside any table: "|--|--|"\n' });
+  refused(`${table('K | V', 'x | y')}\n\nTask | Files\n--|--\nT1 | a.js\n`, 'line 6 is a table line outside any table: "--|--"');
+  const none = 'no table with Task and Files columns';
+  refused(`\`\`\`\n${short}\`\`\`\n`, none, 2);
+  refused(`${table('K | V', 'x | y')}\n\nA rule:\n\n---\n`, none, 2);
+});
