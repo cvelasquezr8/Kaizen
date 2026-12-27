@@ -18,7 +18,8 @@ const RECENT = 10;
 const USAGE = `usage: node surprise-audit.mjs pick [--seed N] [--items-root DIR] [--item DIR] [--task ID] [--json]
        node surprise-audit.mjs run [--seed N] [--items-root DIR] [--item DIR] [--task ID] [--sample P] [--date YYYY-MM-DD] [--timeout-min M]
        node surprise-audit.mjs report --brief FILE --verdict FILE --vendor validator
-       node surprise-audit.mjs sample [--seed N] [--items-root DIR] [--item DIR] [--date YYYY-MM-DD] [--since YYYY-MM-DD|auto] [--repo DIR]... [--method-item NAME] [--no-history] [--dry-run] [--json]
+       node surprise-audit.mjs sample [--seed N] [--items-root DIR] [--item DIR] [--date YYYY-MM-DD] [--since YYYY-MM-DD|auto] [--repo DIR]... [--method-item NAME] [--no-history] [--history-file FILE] [--dry-run] [--json]
+       node surprise-audit.mjs sample --item DIR --replay REPORT
        node surprise-audit.mjs next-time [--seed N] [--now ISO]
        node surprise-audit.mjs window [--now ISO]
        node surprise-audit.mjs check <item>/audits/surprise
@@ -354,7 +355,7 @@ function runCodex(brief, itemDir, rawFile, timeoutMs) {
 
 function parseArgs(argv) {
   const o = { _: [] };
-  const valued = new Set(['--seed', '--items-root', '--item', '--task', '--sample', '--date', '--timeout-min', '--brief', '--verdict', '--vendor', '--now', '--since', '--method-item']);
+  const valued = new Set(['--seed', '--items-root', '--item', '--task', '--sample', '--date', '--timeout-min', '--brief', '--verdict', '--vendor', '--now', '--since', '--method-item', '--history-file', '--replay']);
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--json' || a === '--dry-run' || a === '--no-history') o[a.slice(2)] = true;
@@ -430,7 +431,22 @@ function historyOf(itemsRoot) {
 }
 
 // The spot check: a seeded sample of closed tasks against the promises of a finished task. See sample.mjs.
+// Replays the draw of an earlier spot check from what its index line stored: the seed and the population. The files
+// have moved on since (the audited tasks left the population), so only the stored population gives the same sample.
+function replay(o) {
+  if (!o.item) throw new Usage('--replay needs --item');
+  const name = path.basename(o.replay);
+  const run = readIndex(path.resolve(o.item)).find((r) => r.kind === 'run' && r.report === name);
+  if (!run) throw new Usage(`no run of ${name} in the sample index of ${path.resolve(o.item)}`);
+  const picked = drawSample(run.population.map((id, line) => ({ id, line })), mulberry32(run.seed)).map((r) => r.id);
+  console.log(`surprise-audit: replay of ${name} seed=${run.seed} population=${run.population.length} sample=${picked.length}: ${picked.join(' ')}`);
+  const same = picked.join('\n') === run.sample.join('\n');
+  console.log(same ? 'surprise-audit: the same sample as the run' : `surprise-audit: the sample differs from the run's: ${run.sample.join(' ')}`);
+  return same ? 0 : 1;
+}
+
 function sample(o) {
+  if (o.replay !== undefined) return replay(o);
   const seed = seedOf(o);
   const rng = mulberry32(seed);
   const date = o.date ?? today();
@@ -449,24 +465,33 @@ function sample(o) {
     dirs = names.filter((e) => e.isDirectory() && /^\d{3} - /.test(e.name)).map((e) => path.join(root, e.name)).sort();
     if (!dirs.length) throw new Usage(`no item folder in ${root}`);
   }
-  // Tokens and time come from the item's metrics report while it is newer than the last close; else from the history
-  // command, read once per items root and before the draw, so the draw and the verdicts see the same evidence.
+  // Tokens and time come from the item's metrics report, else from the history command. History is read on every run,
+  // once per items root and before the draw: a run must see the same sources whether the report is fresh or stale, or
+  // a report that ages would change a verdict and bring an audited task back.
+  let historyFile = null;
+  if (o['history-file'] !== undefined) { try { historyFile = JSON.parse(fs.readFileSync(o['history-file'], 'utf8')).rows; } catch { throw new Usage(`--history-file is not a saved metrics history: ${o['history-file']}`); } }
   const histories = new Map();
   const historyFor = (dir) => {
     const root = path.dirname(dir);
-    if (!histories.has(root)) histories.set(root, historyOf(root));
+    if (!histories.has(root)) histories.set(root, historyFile ?? historyOf(root));
     const rows = histories.get(root);
     return rows ? rows.filter((h) => h.item === path.basename(dir)) : null;
   };
   const load = (dir) => {
-    const ctx = loadItem(dir, { repos });
-    if (!ctx.report.fresh && !o['no-history']) { const rows = historyFor(dir); if (rows) ctx.history = new Map(rows.map((h) => [h.task, h])); }
+    const board = readBoard(dir);
+    const ctx = loadItem(dir, { repos, ids: board.map((r) => r.id) });
+    if (!o['no-history']) { const rows = historyFor(dir); if (rows) ctx.history = new Map(rows.map((h) => [h.task, h])); }
+    // One row per task id: an id written on two done rows is one task, read from its last row.
+    const byId = new Map();
+    for (const r of board) if (r.state === 'done') byId.set(r.id, r);
+    const done = [...byId.values()].sort((a, b) => a.line - b.line);
+    const repeatedIds = board.filter((r) => r.state === 'done').length - done.length;
     const index = readIndex(dir);
     // --since limits the new closes only: a task that comes back after its fix keeps its old date.
     const since = o.since === 'auto' ? autoSince(index, date) : o.since;
-    const all = drawable(readBoard(dir).filter((r) => r.state === 'done'), index, ctx);
+    const all = drawable(done, index, ctx);
     const fresh = since ? all.fresh.filter((r) => (/\d{4}-\d\d-\d\d/.exec(r.updated) ?? [''])[0] >= since) : all.fresh;
-    return { dir, ctx, index, fresh, returned: all.returned, n: fresh.length + all.returned.length };
+    return { dir, ctx, index, fresh, returned: all.returned, n: fresh.length + all.returned.length, repeatedIds };
   };
   const loaded = dirs.map(load);
   const ready = loaded.filter((x) => x.n >= MIN_DRAWABLE);
@@ -484,7 +509,8 @@ function sample(o) {
   const it = o.item ? ready[0] : draw(rng, ready);
   const item = path.basename(it.dir);
   const population = [...it.fresh, ...it.returned].sort((a, b) => a.line - b.line);
-  const picked = drawSample(population, rng);
+  // The sample has its own generator: it depends on the seed and the population alone, not on the draw of the item.
+  const picked = drawSample(population, mulberry32(seed));
   const verdicts = picked.flatMap((row) => evaluate(row, it.ctx));
   const percents = percentsOf(verdicts, picked.length);
   const window = leadWindow(it.index, date);
@@ -496,7 +522,7 @@ function sample(o) {
   let reportName = `SPOT-${date}.md`;
   let text;
   const methodItem = isMethodItem(item, o['method-item']);
-  const build = () => { const rows = boardRows(percents, date, reportName, leads, methodItem); text = buildReport({ date, seed, item, counts: { fresh: it.fresh.length, returned: it.returned.length }, sample: picked, verdicts, percents, leads, window, rows, reportName, skippedIds, methodItem }).text; return rows; };
+  const build = () => { const rows = boardRows(percents, date, reportName, leads, methodItem); text = buildReport({ date, seed, item, counts: { fresh: it.fresh.length, returned: it.returned.length }, sample: picked, verdicts, percents, leads, window, rows, reportName, skippedIds, repeatedIds: it.repeatedIds, methodItem }).text; return rows; };
   let rows = build();
   if (!o['dry-run']) {
     fs.mkdirSync(dir, { recursive: true });

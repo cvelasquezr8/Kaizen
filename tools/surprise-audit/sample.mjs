@@ -39,7 +39,7 @@ function gitCommitExists(repos, hash) {
 
 // Everything the checks read from one item, loaded once. `history` is the rows of `metrics history --json` for this
 // item, or null when it was not run.
-export function loadItem(itemDir, { repos = [], history = null, commitExists = (h) => gitCommitExists(repos, h) } = {}) {
+export function loadItem(itemDir, { repos = [], history = null, ids = [], commitExists = (h) => gitCommitExists(repos, h) } = {}) {
   const ledger = (readText(path.join(itemDir, 'metrics', 'ledger.jsonl')) ?? '').split(/\r?\n/)
     .map((l, i) => { try { return { ...JSON.parse(l), n: i + 1 }; } catch { return null; } }).filter((r) => r && typeof r === 'object');
   let auditFiles = [];
@@ -62,12 +62,17 @@ export function loadItem(itemDir, { repos = [], history = null, commitExists = (
     const lastClose = ledger.filter((r) => r.kind === KINDS.close).map((r) => Date.parse(r.time)).filter(Number.isFinite).sort((a, b) => b - a)[0];
     report.fresh = lastClose === undefined || fs.statSync(reportFile).mtimeMs >= lastClose;
   }
-  return { itemDir, ledger, auditFiles, log, report, history: history ? new Map(history.map((h) => [h.task, h])) : null, commitExists };
+  return { itemDir, ledger, auditFiles, log, report, ids, history: history ? new Map(history.map((h) => [h.task, h])) : null, commitExists };
 }
 
 const rowsOf = (ctx, id, kind) => ctx.ledger.filter((r) => r.task === id && r.kind === kind);
 const latest = (ctx, id, kind) => rowsOf(ctx, id, kind).at(-1);
-const filesOf = (ctx, id) => ctx.auditFiles.filter((f) => f.startsWith(`${id}-`)).map((f) => f.slice(id.length + 1)).sort();
+// The audit files of a task: `<id>-...`, less the files of a longer id of the same board (`R26b-2-validator.md` belongs
+// to R26b-2, not to R26b). A parent row inherits nothing from the rows under it.
+const filesOf = (ctx, id) => {
+  const longer = ctx.ids.filter((x) => x !== id && x.startsWith(`${id}-`));
+  return ctx.auditFiles.filter((f) => f.startsWith(`${id}-`) && !longer.some((x) => f.startsWith(`${x}-`))).map((f) => f.slice(id.length + 1)).sort();
+};
 // Log lines that name the task as a whole word (N49 does not match N49c or N49-2).
 const logOf = (ctx, id) => { const re = new RegExp(`(^|[^A-Za-z0-9-])${esc(id)}(?![A-Za-z0-9]|-[0-9a-z])`); return ctx.log.filter((x) => re.test(x.l)); };
 // A source for tokens and time was read and is current, so a task it does not name has no record (MISSING); without
@@ -90,28 +95,32 @@ function measured(ctx, id, fields, positive = false) {
   const m = latest(ctx, id, KINDS.measure);
   if (!m) return null;
   const f = fields.find((k) => typeof m[k] === 'number' && (!positive || m[k] > 0));
-  if (f) return hit(VERIFIED, `ledger:${m.n} ${f}=${m[f]}`, [m.n, f, m[f]]);
+  if (f) return hit(VERIFIED, `ledger:${m.n} ${f}=${m[f]}`, [f, m[f]]);
   const reason = fields.map((k) => m.reasons?.[k]).find(Boolean) ?? 'no reason given';
-  return hit(UNKNOWN, `ledger:${m.n} ${fields[0]} not derived (${reason})`, [m.n, fields, reason]);
+  return hit(UNKNOWN, `ledger:${m.n} ${fields[0]} not derived (${reason})`, [fields[0], reason]);
 }
 
 // One entry per promise: what a finished task must have on record, the question a gap raises, and the check. A check
 // returns VERIFIED with where the record is, MISSING when there is none, or UNKNOWN when a record exists but its
-// value cannot be derived; UNKNOWN counts against the promise like MISSING. `inputs` is what the check read: its hash
-// is the fingerprint that tells a later run whether the evidence changed.
+// value cannot be derived; UNKNOWN counts against the promise like MISSING. `inputs` is what the verdict rests on, and
+// only that: its hash is the fingerprint that tells a later run whether the evidence changed, so it holds no line
+// number and no file list that can move while the evidence stays the same.
 export const PROMISES = [
   { id: 'commit', label: 'commit named and real', question: 'Why does a done row name no commit that exists?',
     check(row, ctx) {
-      const hashes = [...new Set(row.text.match(/\b[0-9a-f]{7,40}\b/g) ?? [])].filter((h) => /[a-f]/.test(h) && /\d/.test(h)).slice(0, 8);
-      if (!hashes.length) return hit(MISSING, 'no commit hash in the board row', []);
-      const real = hashes.find((h) => ctx.commitExists(h));
-      return real ? hit(VERIFIED, `board:${row.line} ${real.slice(0, 12)}`, [hashes, real]) : hit(UNKNOWN, `board:${row.line} ${hashes[0].slice(0, 12)} is not a commit of the repositories read`, [hashes]);
+      // A word of 7 to 40 hex characters with a letter and a digit reads as a commit id. One made only of digits or only
+      // of letters may be a commit id too, or a date or a word: it is tried, and counts only when git knows it.
+      const words = [...new Set(row.text.match(/\b[0-9a-f]{7,40}\b/g) ?? [])];
+      const mixed = words.filter((h) => /[a-f]/.test(h) && /\d/.test(h));
+      const real = [...mixed, ...words.filter((h) => !mixed.includes(h))].slice(0, 12).find((h) => ctx.commitExists(h));
+      if (real) return hit(VERIFIED, `board:${row.line} ${real.slice(0, 12)}`, [real]);
+      return mixed.length ? hit(UNKNOWN, `board:${row.line} ${mixed[0].slice(0, 12)} is not a commit of the repositories read`, [mixed]) : hit(MISSING, 'no commit hash in the board row', []);
     } },
   { id: 'estimate', label: 'estimate recorded', question: 'Why is there no estimate for this finished task?',
     check(row, ctx) {
       // An estimate written after the fact is no estimate: a backfilled row does not count (the ledger stores "yes").
       const t = rowsOf(ctx, row.id, KINDS.task).find((r) => !r.backfilled && (typeof r.estimate === 'number' || typeof r.estimate?.wallMs === 'number'));
-      return t ? hit(VERIFIED, `ledger:${t.n} ${typeof t.estimate === 'number' ? t.estimate : Math.round(t.estimate.wallMs / 60000)} min`, [t.n, t.estimate]) : hit(MISSING, 'no task row with an estimate written before the work (a backfilled row does not count)', rowsOf(ctx, row.id, KINDS.task).map((r) => r.n));
+      return t ? hit(VERIFIED, `ledger:${t.n} ${typeof t.estimate === 'number' ? t.estimate : Math.round(t.estimate.wallMs / 60000)} min`, [t.n, t.estimate]) : hit(MISSING, 'no task row with an estimate written before the work (a backfilled row does not count)', []);
     } },
   { id: 'real-time', label: 'real time', question: 'Why can the real time of this finished task not be read?',
     check(row, ctx) {
@@ -156,15 +165,20 @@ export const PROMISES = [
   { id: 'lesson', label: 'lesson recorded, or none with a reason', question: 'Why did this task leave no lesson, not even "none"?',
     check(row, ctx) {
       const signals = signalsOf(ctx, row.id);
+      // "None" is an answer only for a task with no signal, wherever it is written: the ledger note or the Log line.
+      const refused = (where) => hit(MISSING, `${where} lesson is none but the task has a signal (${signals.join(', ')})`, ['none', signals]);
       const l = latest(ctx, row.id, KINDS.lesson);
-      if (l) {
-        return l.note === 'none' && signals.length ? hit(MISSING, `ledger:${l.n} lesson is none but the task has a signal (${signals.join(', ')})`, [l.n, l.note, signals]) : hit(VERIFIED, `ledger:${l.n} ${String(l.note).slice(0, 40)}`, [l.n, l.note, signals]);
-      }
+      // A lesson row with no note says nothing: the task is judged as if the row were not there.
+      const note = typeof l?.note === 'string' ? l.note.trim() : '';
+      if (note) return /^none$/i.test(note) && signals.length ? refused(`ledger:${l.n}`) : hit(VERIFIED, `ledger:${l.n} ${note.slice(0, 40)}`, [note, signals]);
       // The Log line must name the task and hold `Lesson:` itself; `Lesson for <other task>:` or a quoted `lessons:`
       // subject is no lesson of this task.
       const line = logOf(ctx, row.id).find((x) => /\blesson:/i.test(x.l));
-      if (line) return hit(VERIFIED, `TODO.md:${line.n}`, [line.n, line.l]);
-      return hit(MISSING, signals.length ? `no lesson, and the task has a signal (${signals.join(', ')})` : 'no lesson row and no Lesson line in the Log', [signals]);
+      if (line) {
+        const said = (/\blesson:\s*([^.;,]*)/i.exec(line.l) ?? ['', ''])[1].trim();
+        return /^none$/i.test(said) && signals.length ? refused(`TODO.md:${line.n}`) : hit(VERIFIED, `TODO.md:${line.n}`, [line.l, signals]);
+      }
+      return hit(MISSING, signals.length ? `no lesson, and the task has a signal (${signals.join(', ')})` : l ? `ledger:${l.n} lesson row has no note, and no Lesson line in the Log` : 'no lesson row and no Lesson line in the Log', [signals]);
     } },
   { id: 'validator-output', label: 'validator output recorded', question: 'Where is the output of the validator of this task?',
     check(row, ctx) {
@@ -179,8 +193,8 @@ export const PROMISES = [
     check(row, ctx) {
       const files = filesOf(ctx, row.id);
       const auditors = rowsOf(ctx, row.id, KINDS.audit).map((r) => String(r.auditor ?? ''));
-      const tierFile = ctx.auditFiles.filter((f) => f.startsWith(`${row.id}-tier`)).sort().at(-1);
-      const fromFile = tierFile ? (/TIER (low|medium|high)/.exec(readText(path.join(ctx.itemDir, 'audits', tierFile)) ?? '') ?? [])[1] : undefined;
+      const tierFile = files.filter((f) => f.startsWith('tier')).at(-1);
+      const fromFile = tierFile ? (/TIER (low|medium|high)/.exec(readText(path.join(ctx.itemDir, 'audits', `${row.id}-${tierFile}`)) ?? '') ?? [])[1] : undefined;
       const fromClose = latest(ctx, row.id, KINDS.close)?.tier;
       // No tier on record: medium, as the method says.
       const tier = fromFile ?? fromClose ?? 'medium';
@@ -189,7 +203,7 @@ export const PROMISES = [
       if (!files.some(isValidatorFile) && !auditors.some((a) => /^validator/.test(a))) lacking.push('validator');
       if (tier !== 'low' && !files.some(isSecondFile) && !auditors.some((a) => /codex|critic/.test(a))) lacking.push('second auditor');
       if (tier === 'high' && !files.some(isPanelFile)) lacking.push('panel');
-      const inputs = [tier, source, files, auditors];
+      const inputs = [fromFile ?? null, fromClose ?? null, lacking];
       if (lacking.length) return hit(MISSING, `${tier} (${source}): no ${lacking.join(', ')} on record`, inputs);
       if (fromFile && fromClose && fromFile !== fromClose) return hit(UNKNOWN, `tier file says ${fromFile}, close row says ${fromClose}`, inputs);
       return hit(VERIFIED, `${tier} (${source})`, inputs);
@@ -197,7 +211,7 @@ export const PROMISES = [
   { id: 'auditors', label: 'auditors named, not the worker', question: 'Who audited this task?',
     check(row, ctx) {
       const a = rowsOf(ctx, row.id, KINDS.audit).filter((r) => r.auditor);
-      if (a.length) return hit(VERIFIED, `ledger:${a[0].n} ${[...new Set(a.map((r) => r.auditor))].join(', ')}`, a.map((r) => [r.n, r.auditor]));
+      if (a.length) return hit(VERIFIED, `ledger:${a[0].n} ${[...new Set(a.map((r) => r.auditor))].join(', ')}`, [...new Set(a.map((r) => r.auditor))]);
       const f = filesOf(ctx, row.id).filter((x) => isValidatorFile(x) || isSecondFile(x) || isPanelFile(x));
       return f.length ? hit(VERIFIED, `audits/${row.id}-${f[0]}`, f) : hit(MISSING, 'no audit row and no auditor report file', []);
     } },
@@ -249,7 +263,8 @@ export function drawSample(rows, rng) {
 export function percentsOf(verdicts, sampleSize) {
   return PROMISES.map((p) => {
     const ok = verdicts.filter((v) => v.promise === p.id && v.verdict === VERIFIED).length;
-    return { id: p.id, label: p.label, question: p.question, ok, of: sampleSize, pct: sampleSize ? Math.round((ok / sampleSize) * 100) : 0 };
+    // Rounded down: 26 of 29 is 89 percent, under the threshold, and must not show as 90.
+    return { id: p.id, label: p.label, question: p.question, ok, of: sampleSize, pct: sampleSize ? Math.floor((ok / sampleSize) * 100) : 0 };
   });
 }
 
@@ -307,7 +322,7 @@ export function boardRows(percents, date, reportName, leads = [], methodItem = f
 
 const cellOf = (v) => (v.verdict === MISSING ? `${MISSING} ${v.where}` : `${v.verdict} ${v.where}`).replace(/\|/g, '/');
 
-export function buildReport({ date, seed, item, counts, sample, verdicts, percents, leads, window, rows, reportName, skippedIds, methodItem = false }) {
+export function buildReport({ date, seed, item, counts, sample, verdicts, percents, leads, window, rows, reportName, skippedIds, repeatedIds = 0, methodItem = false }) {
   const lines = [
     `# Spot check ${date}: ${item}`,
     '',
@@ -320,7 +335,7 @@ export function buildReport({ date, seed, item, counts, sample, verdicts, percen
     `| Item | ${item} |`,
     `| Population | ${counts.fresh + counts.returned} closed tasks (${counts.fresh} new, ${counts.returned} back after a change) |`,
     `| Sample | ${sample.length}: ${PER_BLOCK} of every ${BLOCK} in board order |`,
-    `| Replay | \`node tools/surprise-audit/surprise-audit.mjs sample --item <item> --seed ${seed} --date ${date} --dry-run\` on the same files |`,
+    `| Replay | \`node tools/surprise-audit/surprise-audit.mjs sample --item <item> --replay ${reportName}\` |`,
     '',
     '## Verdicts',
     '',
@@ -358,6 +373,7 @@ export function buildReport({ date, seed, item, counts, sample, verdicts, percen
     '- Whether a record is true: it proves a validator output or an audit report exists, not that the run was honest.',
     '- Who wrote the work: the records name auditor roles, not the worker beside them.',
     ...(skippedIds ? [`- ${skippedIds} done rows whose first cell holds no task id with a digit were not read.`] : []),
+    ...(repeatedIds ? [`- ${repeatedIds} done row${repeatedIds === 1 ? ' repeats' : 's repeat'} a task id of an earlier row; the last row of each id was read.`] : []),
     '',
   ];
   return { name: reportName, text: lines.join('\n') };
