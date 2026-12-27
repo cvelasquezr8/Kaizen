@@ -116,9 +116,9 @@ Board files are read-only for you: write only the files you own, your own report
 Report: write <item>/audits/<task>-worker-report.md (status, files changed, outputs, "N reported, M unique, K confirmed", open questions), then send me one SendMessage line as a notice.
 Quota (CLI pane): stop at 95% of your own account, either window (5-hour or weekly), at a safe point; write the handoff file, then send the hub a one-line notice.
 Quota (sub chat): you run on the hub account; stop at the hub stop (90% of the 5-hour window or 96% of the weekly window) when the hub asks, at a safe point; write the handoff file, then send the hub a one-line notice.
-Start every agent description with [Tn/rk].
+Start every agent description with [Tn/rk], where Tn is the id of the board row.
 ```
 
 ## Audits and metrics
 - The hub runs the audits of the risk tier on each worker diff (`method/judges.md`): an Opus validator, plus Codex through the codex-audit wrapper at medium and high. When the worker wrote the code with Codex, Codex cannot audit it; the second auditor is the `critic` fallback of `method/judges.md`. Audits run before the commit.
-- Every agent description starts with `[Tn/rk]`. Record ledger rows with `tools/metrics` (`method/execution.md`, Metrics rows) so every session is measured; a worker session records its own row with `node tools/metrics/metrics.mjs record <item-dir> session id=<its session id>`.
+- Every agent description starts with `[Tn/rk]`, where `Tn` is the id of the board row. Record ledger rows with `tools/metrics` (`method/execution.md`, Metrics rows) so every session is measured; a worker session records its own row with `node tools/metrics/metrics.mjs record <item-dir> session id=<its session id>`.

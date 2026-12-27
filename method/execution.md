@@ -46,7 +46,10 @@ Command: `node tools/metrics/metrics.mjs record <item-dir> <kind> key=value ...`
 - At approval record a `task` row per task: `metrics estimate <plan> --record <item> --task <id> --type <type> --row <Tn> --base <baseline sha> --risk <flag>`. Types: guard/hook, tool, doc/method, migration, product feature, bugfix, other.
 - Before a task closes it needs five rows: `task` with the estimate in minutes, `audit`, `lesson`, `measure`, and `codex` when Codex audited.
 - The orchestrator records an `owner-correction` row (`task`, `note`) when the owner corrects something in the task.
-- Run `metrics measure` after the task's audit rows are in the ledger and its board row says `done`.
+- Run `metrics measure` after the task's audit rows are in the ledger and its board row says `done`. Measure again after any later audit, correction or owner-correction row.
+- Without `metrics/close-gate.json`, the hook writes the `close` row only for a board row dated today.
+- At a close, record the audit rows and the lesson row, mark the row `done`, then measure.
+- On an item with `metrics/close-gate.json` the hook writes the audit and `close` rows itself: end the turn once after marking the row `done`, then measure. There, do not record a `close` row by hand, also not for an earlier day.
 - Record an `escaped` row when a defect is found after its task closed.
 
 ## Hub and worker session

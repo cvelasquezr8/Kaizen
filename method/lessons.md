@@ -17,7 +17,7 @@ Core rule: CORE.md, Learning. The loop: `method/improve-loop.md`; its three sign
 - Decision: adopted, dropped or deferred.
 - Why: so nobody retries the same idea in two months without the evidence.
 
-Each task records what it taught in its item ledger, as a `lesson` row (`task`, `note`): `none`, `kaizen:<file>`, `project:<file>` or `dropped:<reason>`. `none` after a signal is reported by the close check, and refused once the rule blocks.
+Each task records what it taught in its item ledger, as a `lesson` row (`task`, `note`): `none`, `kaizen:<file>`, `project:<file>` or `dropped:<reason>`. `none` after a signal is reported by the close check, and refused once the rule blocks. For this row a signal is a confirmed finding, any `correction` row or any `owner-correction` row, which is wider than what starts the improvement loop. In log mode the gap is written to the compliance log and not shown; `metrics report` shows the coverage.
 
 Read the library before proposing a change; a dropped idea needs new evidence to return.
 
