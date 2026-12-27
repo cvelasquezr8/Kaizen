@@ -140,6 +140,12 @@ const ARMS = { with: 'With', without: 'Without', named: 'Named' };
 const EMPTY = { fired: 0, firedNamed: 0 };
 for (const [arm, suffix] of Object.entries(ARMS)) Object.assign(EMPTY, { [arm]: 0, [`runs${suffix}`]: 0, [`graders${suffix}`]: 0, [`symptomGone${suffix}`]: 0 });
 
+function namedVerdict(v) {
+  if (v.runsNamed !== RUNS_PER_ARM) return 'rerun-named';
+  if (v.named - v.without >= 6) return 'merge';
+  return 'retire-named';
+}
+
 export function decide(results) {
   const v = { verdict: '', ...EMPTY, costUsd: 0, usdPerRun: 0, secondsPerRun: 0, cases: {} };
   let runCost = 0;
@@ -173,7 +179,7 @@ export function decide(results) {
   if (v.runsWith !== RUNS_PER_ARM || v.runsWithout !== RUNS_PER_ARM) v.verdict = 'incomplete';
   else if (v.with <= 2 && v.without <= 2) v.verdict = 'floor';
   else if (v.without >= 13) v.verdict = 'too-easy';
-  else if (v.fired < 10) v.verdict = v.runsNamed !== RUNS_PER_ARM ? 'rerun-named' : v.named - v.without >= 6 ? 'merge' : 'retire-named';
+  else if (v.fired < 10) v.verdict = namedVerdict(v);
   else if (v.delta >= 6) v.verdict = 'keep';
   else if (v.delta <= 1) v.verdict = 'retire';
   else v.verdict = 'unresolved';
