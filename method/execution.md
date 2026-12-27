@@ -49,7 +49,7 @@ Command: `node tools/metrics/metrics.mjs record <item-dir> <kind> key=value ...`
 - Run `metrics measure` after the task's audit rows are in the ledger and its board row says `done`. Measure again after any later audit, correction or owner-correction row.
 - Without `metrics/close-gate.json`, the hook writes the `close` row only for a board row dated today.
 - At a close, record the audit rows and the lesson row, mark the row `done`, then measure.
-- On an item with `metrics/close-gate.json` the hook writes the audit and `close` rows itself: end the turn once after marking the row `done`, then measure. There, do not record a `close` row by hand, also not for an earlier day.
+- On an item with `metrics/close-gate.json` the hook writes the audit and `close` rows itself: end the turn once after marking the row `done`, then measure. There, for a task dated on or after its `since`, do not record a `close` row by hand, also not for an earlier day.
 - Record an `escaped` row when a defect is found after its task closed.
 
 ## Hub and worker session
