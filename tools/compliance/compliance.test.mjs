@@ -1231,3 +1231,54 @@ test('signal gap: a latest lesson of none with a signal is named last, and an un
   }
   assert.equal(metricsGaps('/items/a$b', 'T1', { ledger: [...signal, none], tool }).at(-2), "the lesson is none but the task has a signal (owner-correction): no command is printed, first fix the folder name in '/items/a\\x24b', which holds a character a shell reads");
 });
+
+// One finished task with every row it needs, all written after the reopening at T0 unless a case says otherwise.
+const T0 = '2026-12-20T12:00:00.000Z';
+const minute = (n) => new Date(Date.parse(T0) + n * 60000).toISOString();
+const measured = (fields = {}) => ({
+  kind: 'measure', task: 'T1', time: minute(3), wallMs: 1, activeMs: 1, tokens: 1, costUsd: 1, validatorTokens: 1, validatorCostUsd: 1,
+  codexTokens: 1, rounds: 1, reported: 0, confirmed: 0, sessions: 1, missingSessions: 0, doneRows: 1, reasons: {}, ...fields,
+});
+const delivered = ({ audit = {}, lesson = {}, measure = {} } = {}) => [
+  { kind: 'task', task: 'T1', time: minute(-9), estimate: { wallMs: 0 } },
+  { kind: 'audit', task: 'T1', time: minute(1), auditor: 'validator', confirmed: 0, ...audit },
+  { kind: 'lesson', task: 'T1', time: minute(2), note: 'none', ...lesson },
+  measured(measure),
+];
+const gapNames = (ledger, reopened = T0) => metricsGaps('/items/ab', 'T1', { ledger, tool: '/k/metrics.mjs', doneRows: 1, reopened }).map((g) => g.slice(0, g.indexOf(': ')));
+
+test('reopened gap: a row counts only when written after the reopened time, compared as times and not as text', () => {
+  assert.deepEqual(gapNames(delivered()), []);
+  assert.deepEqual(gapNames(delivered({ audit: { time: T0 }, lesson: { time: T0 }, measure: { time: T0 } })), ['no audit row', 'no lesson row', 'no measure row']);
+  // 14:00+05:00 is 09:00Z: as text it reads later than every row, as a time it is before them.
+  assert.deepEqual(gapNames(delivered(), '2026-12-20T14:00:00+05:00'), []);
+});
+
+test('reopened gap: a signal from before the reopening still refuses none, and is not offered when the lesson is missing', () => {
+  const signal = { kind: 'correction', task: 'T1', time: minute(-5), round: 2 };
+  assert.deepEqual(gapNames([signal, ...delivered()]), ['the lesson is none but the task has a signal (correction)']);
+  const missing = metricsGaps('/items/ab', 'T1', { ledger: [signal, ...delivered({ lesson: { time: minute(-4) } })], tool: '/k/metrics.mjs', doneRows: 1, reopened: T0 });
+  assert.deepEqual(missing, ["no lesson row: run node '/k/metrics.mjs' record '/items/ab' lesson task='T1' 'note=<kaizen:FILE, project:FILE or dropped:REASON>'"]);
+});
+
+test('reopened gap: a codex row from before the reopening still counts', () => {
+  const codex = { kind: 'codex', task: 'T1', time: minute(-5), round: 1, log: 'x.log', tokens: 1 };
+  assert.deepEqual(gapNames([codex, ...delivered({ audit: { auditor: 'codex' } })]), []);
+});
+
+test('measure gap: a later audit or correction of another task does not make the measure stale', () => {
+  const other = ['audit', 'correction', 'owner-correction'].map((kind) => ({ kind, task: 'T2', time: minute(9) }));
+  assert.deepEqual(gapNames([...delivered(), ...other]), []);
+});
+
+test('measure gap: each null field needs its own reason, and the first one without it is named', async () => {
+  const { MEASURE_FIELDS } = await import('../metrics/ledger.mjs');
+  for (const field of MEASURE_FIELDS) {
+    const other = MEASURE_FIELDS.find((f) => f !== field);
+    assert.deepEqual(gapNames(delivered({ measure: { [field]: null, [other]: null, reasons: { [other]: 'not known' } } })), [`the measure row has no reason for null ${field}`]);
+  }
+});
+
+test('metrics gaps: the word for no tag is not a task id and gets no command', () => {
+  assert.deepEqual(metricsGaps('/items/ab', 'untagged', { ledger: [], tool: '/k/metrics.mjs', doneRows: 1 }), ['no task id the ledger accepts: fix the id in its Task cell first']);
+});

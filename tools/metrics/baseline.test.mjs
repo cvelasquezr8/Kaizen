@@ -390,3 +390,15 @@ test('a metrics folder that became a link is judged from the recorded row, and n
   assert.equal(stop(dir).ignored, 'baseline unreadable: is a link');
   assert.equal(fs.readFileSync(path.join(away, 'ledger.jsonl'), 'utf8'), kept);
 });
+
+test('a reopened time stays when a done row is dropped later, with no open row at the last write', (t) => {
+  const first = row('T1', 'done');
+  const dir = item(t, [first], [closeRow('T1')]);
+  stop(dir);
+  writeBoard(dir, first, row('T1', 'pending'));
+  assert.deepEqual(reopenedIds(dir), ['T1']);
+  writeBoard(dir, first, row('T1', 'done'));
+  assert.deepEqual(reopenedIds(dir), ['T1']);
+  writeBoard(dir, row('T1', 'dropped'), row('T1', 'done'));
+  assert.deepEqual(reopenedIds(dir), ['T1']);
+});

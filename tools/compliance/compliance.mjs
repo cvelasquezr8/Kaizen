@@ -10,9 +10,8 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { cells, findColumns, plain } from '../../hooks/lib/board-rows.mjs';
-import { REWORK } from '../metrics/baseline.mjs';
 import { derivedRows, findingStats, HAND_RECORDED } from '../metrics/findings.mjs';
-import { MEASURE_FIELDS, normalize, readLedger } from '../metrics/ledger.mjs';
+import { MEASURE_FIELDS, normalize, readLedger, REWORK } from '../metrics/ledger.mjs';
 import { loadConfig } from '../metrics/session.mjs';
 import { computeTier } from '../risk-tier/risk-tier.mjs';
 import { syncReadme, taskId } from './readme-status.mjs';
@@ -482,8 +481,11 @@ function measureGap(mine, measure, doneRows) {
 // the ledger would refuse gets no command, as no row could be written under it, and a path a shell would act on gets the
 // name to fix in place of the command. Paths are written with forward slashes, which Node reads on every system.
 export function metricsGaps(dir, id, { ledger, tool, doneRows, reopened }) {
+  const noId = ['no task id the ledger accepts: fix the id in its Task cell first'];
+  // The word for no tag, which the measure command refuses as an id.
+  if (id === 'untagged') return noId;
   // The ledger's own rule for a task id; an id it accepts holds nothing a shell acts on.
-  try { normalize('close', { task: id }); } catch { return ['no task id the ledger accepts: fix the id in its Task cell first']; }
+  try { normalize('close', { task: id }); } catch { return noId; }
   const [item, script] = [dir, tool].map((p) => p.split(path.sep).join('/'));
   const unsafe = [item, script].find((p) => UNSAFE.test(p));
   const run = (args) => (unsafe

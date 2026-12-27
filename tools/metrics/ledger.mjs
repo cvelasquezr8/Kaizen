@@ -32,6 +32,8 @@ const taskType = (k, v) => {
   if (!TYPES.includes(v)) throw refuse(`bad type: ${k} must be one of ${TYPES.join(', ')}`);
   return v;
 };
+// The rows that say a finished task was worked on again.
+export const REWORK = ['audit', 'correction', 'owner-correction'];
 const backfilled = (k, v) => {
   if (v !== 'yes') throw refuse(`bad value: ${k} must be yes`);
   return v;

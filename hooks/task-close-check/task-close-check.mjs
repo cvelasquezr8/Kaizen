@@ -578,10 +578,10 @@ async function metricsStep() {
         try { found = readBoard(); } catch (err) { if (err.code === 'ENOENT') continue; throw err; }
         if (!findColumns(found)) continue;
         // Even with no done row the board goes into the baseline: a task reopened now is seen only now.
-        const { board, ledger, baseline, ignored, damaged, unsaved } = stopBaseline(dir, { readBoard, since: gate.since });
+        const { board, ledger, baseline, ignored, damaged, damagedMeasure, unsaved } = stopBaseline(dir, { readBoard, since: gate.since });
         // The code of a system error says enough; a refusal of the ledger is told by its text.
         const why = unsaved && (unsaved.code && unsaved.code !== 'REFUSED' ? unsaved.code : errorText(unsaved));
-        for (const problem of [ignored && `baseline ignored: ${ignored}`, damaged && `baseline row damaged at ledger line ${damaged}`, unsaved && `baseline not saved: ${why}`].filter(Boolean)) {
+        for (const problem of [ignored && `baseline ignored: ${ignored}`, damaged && `baseline row damaged at ledger line ${damaged}`, damagedMeasure && `measure row damaged at ledger line ${damagedMeasure}`, unsaved && `baseline not saved: ${why}`].filter(Boolean)) {
           const line = `task-close-check: metrics of ${shellWord(name)}: ${problem}`;
           console.error(line);
           logRefusal(gate.mode, name, '-', 'metrics', line);

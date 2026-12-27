@@ -9,15 +9,13 @@ import { fileURLToPath } from 'node:url';
 import { findColumns } from '../../hooks/lib/board-rows.mjs';
 import { errorText, shellWord } from '../compliance/compliance.mjs';
 import { doneCounts } from './baseline.mjs';
-import { actualWallMs, MEASURE_FIELDS, normalize, readLedger, recordMeasure } from './ledger.mjs';
+import { actualWallMs, MEASURE_FIELDS, normalize, readLedger, recordMeasure, REWORK } from './ledger.mjs';
 import { taskScores } from './score.mjs';
 import { loadConfig, readSession } from './session.mjs';
 
 const USAGE = 'usage: node metrics.mjs measure <item-dir> --task <id> [--claude-home <dir>]... [--reason <field>=<text>]...';
 // Untagged subagents named in a refusal; an item can have hundreds.
 const LISTED = 20;
-// Rows that show work on a task after its close.
-const REWORK = ['audit', 'correction', 'owner-correction'];
 const tool = fileURLToPath(new URL('./metrics.mjs', import.meta.url));
 
 const refuse = (m) => Object.assign(new Error(m), { code: 'REFUSED' });

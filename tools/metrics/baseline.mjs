@@ -8,15 +8,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { boardRows, findColumns, plain } from '../../hooks/lib/board-rows.mjs';
 import { rowId } from './board-check.mjs';
-import { readLedger, recordMany } from './ledger.mjs';
+import { readLedger, recordMany, REWORK } from './ledger.mjs';
 
 const NAME = 'gate-baseline.json';
 const baselinePath = (dir) => path.join(dir, 'metrics', NAME);
 const LINKED = `metrics/${NAME} is a link`;
 // An error about the baseline itself: the hook also logs it, so that an item left unjudged leaves a lasting record.
 const broken = (message) => Object.assign(new Error(message), { baseline: true });
-// The rows that say a finished task was worked on again.
-export const REWORK = ['audit', 'correction', 'owner-correction'];
 const ITEM_FOLDER = /^\d{3} - /;
 
 const TIME = /^(\d{4}-\d{2}-\d{2})T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/;
@@ -162,14 +160,15 @@ function firstBaseline(counts, { since, ledger, exempt }) {
 
 // The baseline brought up to the board. An id first seen done gets a count of 0. A count comes down only while a row of the
 // id is still there and not done: a row that left the board whole says nothing. A new open row of a finished id sets the time
-// it was seen. That time goes when the open row ends dropped, as nothing was delivered again; no count of the rows at the
-// reopening is kept, so an id that already had an older dropped row loses it even when the open row ends done.
+// it was seen. That time goes when the open row ends dropped and a done row of the id is still there, as nothing was delivered
+// again; with no done row left, a later delivery still needs its own rows. No count of the rows at the reopening is kept, so an
+// id that already had an older dropped row loses the time even when the open row ends done.
 function advance({ since, done, open, reopened }, counts, ledger) {
   const known = { ...Object.fromEntries(Object.keys(counts.done).map((id) => [id, 0])), ...done };
   const lowered = Object.fromEntries(Object.entries(known).map(([id, n]) => [id, at(counts.open, id) || at(counts.dropped, id) ? Math.min(n, at(counts.done, id)) : n]));
   const now = new Date().toISOString();
   const seen = Object.entries(counts.open).filter(([id, n]) => n > at(open, id) && (Object.hasOwn(known, id) || closed(ledger, id))).map(([id]) => [id, now]);
-  const kept = Object.entries(reopened).filter(([id]) => !(at(open, id) && !at(counts.open, id) && at(counts.dropped, id)));
+  const kept = Object.entries(reopened).filter(([id]) => !(at(open, id) && !at(counts.open, id) && at(counts.dropped, id) && at(counts.done, id)));
   return { since, done: lowered, open: counts.open, reopened: Object.fromEntries([...kept, ...seen]) };
 }
 
@@ -184,7 +183,7 @@ const doneBefore = (ledger, start) => (id) => {
 // changes. The last ledger row is what is judged by. A file that differs from it, is missing or cannot be read is left as it
 // is, `ignored` says why, and the values move on in the ledger alone, so that a task reopened meanwhile is still known. With no
 // row at all, a file that is unrecorded or cannot be read is not used and nothing is written: close rows before the start are
-// then the only proof, so a bad file never switches the check off. `damaged` is the line of a baseline row that does not read back. A table split by a stray row is not to be trusted:
+// then the only proof, so a bad file never switches the check off. `damaged` is the line of a baseline row that does not read back, `damagedMeasure` of a measure row. A table split by a stray row is not to be trusted:
 // nothing is written or lowered. A write reads the board, the ledger and the file again under the ledger lock, so that two
 // Stops cannot undo each other. A write that fails never throws: `unsaved` holds why, and what was computed still judges.
 // Returns the board and ledger rows it judged by.
@@ -206,8 +205,8 @@ export function stopBaseline(dir, { readBoard, since }) {
     if (record) next = split ? valuesOf(record) : advance(valuesOf(record), counts, rows);
     else next = firstBaseline(counts, { since, ledger: rows, exempt: doneBefore(rows, Date.parse(since)) });
     const changed = !split && (record ? !same(record, next) : !ignored);
-    const damaged = errors.find((e) => e.kind === 'baseline')?.line ?? null;
-    return { board, ledger: rows, baseline: { ...next, open: counts.open }, ignored, damaged, write: changed ? { next, fileStays: Boolean(ignored) } : null };
+    const damagedAt = (kind) => errors.find((e) => e.kind === kind)?.line ?? null;
+    return { board, ledger: rows, baseline: { ...next, open: counts.open }, ignored, damaged: damagedAt('baseline'), damagedMeasure: damagedAt('measure'), write: changed ? { next, fileStays: Boolean(ignored) } : null };
   };
   let seen = look(readLedger(dir, { strict: true }));
   if (seen.write) {

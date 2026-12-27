@@ -3107,7 +3107,7 @@ test('measure gate: a measure taken with fewer done rows than the board has is r
 
 test('measure gate: a null with no reason is a bad line that counts as no row, and the gap names the field', async (t) => {
   const w = measureWorld(t, [at(later(1), measureEntry('T1', { tokens: null }))]);
-  refusedWith(runMetrics(w), [noMeasure(w), METRICS_LAST]);
+  refusedWith(runMetrics(w), [`task-close-check: metrics of ${ALPHA}: measure row damaged at ledger line 5`, noMeasure(w), METRICS_LAST]);
   const { readLedger } = await import('../../tools/metrics/ledger.mjs');
   assert.deepEqual(readLedger(w.dir).errors.map((e) => e.message), ['bad value: null tokens needs a reason']);
   // The reader drops such a row, so the text for it is asked of the rule itself.
@@ -3157,4 +3157,67 @@ test('measure gate: a second row that ends dropped clears the reopened time', (t
   writeBoard(w, mrow('T1', 'done'), mrow('T1', 'dropped', 'second'));
   silent(stopAt(w));
   assert.deepEqual(baselineOf(w).reopened, {});
+});
+
+test('measure gate: an id that is also the name of an object member has no reopened time of its own', (t) => {
+  const id = 'constructor';
+  const lesson = ledgerRow('lesson', id, { note: 'none' });
+  const w = metricsWorld(t, { rows: [mrow(id, 'done')], ledger: [taskEntry(id), auditEntry(id), lesson, at(later(1), measureEntry(id))] });
+  silent(stopAt(w, [named(id)]));
+  assert.deepEqual(metricsLog(w), []);
+});
+
+test('measure gate: a measure row that does not read back is one line per Stop naming its ledger line, and an earlier valid one counts', (t) => {
+  const bare = at(later(2), measureEntry('T1', { tokens: null }));
+  const w = measureWorld(t, [at(later(1), measureEntry()), bare]);
+  // A second one, cut short: only the first is named.
+  fs.appendFileSync(ledgerFile(w.dir), `${JSON.stringify(bare).slice(0, 60)}\n`);
+  const line = `task-close-check: metrics of ${ALPHA}: measure row damaged at ledger line 6`;
+  for (let stop = 0; stop < 2; stop++) {
+    const r = runMetrics(w);
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(rawLines(r), [line]);
+  }
+  // The log keeps one row for a line it already holds.
+  assert.deepEqual(metricsLog(w), [logRow(line)]);
+  // With no valid measure row the gap is refused too.
+  const alone = measureWorld(t, [bare]);
+  const only = `task-close-check: metrics of ${ALPHA}: measure row damaged at ledger line 5`;
+  refusedWith(runMetrics(alone), [only, noMeasure(alone), METRICS_LAST]);
+  assert.deepEqual(metricsLog(alone), [logRow(only), metricsRow('enforce', noMeasure(alone))]);
+});
+
+test('measure gate: a row that goes done, pending, dropped and done again keeps its reopened time and needs its own rows', (t) => {
+  const w = measureWorld(t, [measureEntry()]);
+  silent(stopAt(w));
+  for (const state of ['pending', 'dropped']) {
+    writeBoard(w, mrow('T1', state));
+    silent(stopAt(w));
+  }
+  writeBoard(w, mrow('T1', 'done'));
+  const lesson = gapOf(w, 'T1', 'no lesson row', `lesson task='T1' 'note=<none, kaizen:FILE, project:FILE or dropped:REASON>'`);
+  refusedWith(stopAt(w), [noAudit(w), lesson, noMeasure(w), METRICS_LAST]);
+});
+
+// A copy of the hook and its tools without the metrics baseline module, as a partial install would leave them.
+test('CG.z the close gate and the report check do not need the metrics baseline module', (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-close-check-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const repo = path.join(path.dirname(script), '..', '..');
+  const filter = (from) => !from.endsWith('.test.mjs') && path.basename(from) !== 'baseline.mjs';
+  for (const part of ['hooks', 'tools']) fs.cpSync(path.join(repo, part), path.join(tmp, part), { recursive: true, filter });
+  const hook = path.join(tmp, 'hooks', 'task-close-check', 'task-close-check.mjs');
+
+  const w = gateWorld(t, { reports: {} });
+  const refused = runGate(w, { hook });
+  assert.equal(refused.status, 2, refused.stderr);
+  assert.deepEqual(gateOnly(refused), [refusedLine('T1', 'missing audits/T1-validator.md'), refusedLine('T1', 'missing audits/T1-codex.md'), FIX_LINE]);
+  assert.deepEqual(closedIds(w), []);
+
+  const low = tierItem(t, [{ id: 'T1' }]);
+  writeSwitch(low.dir, switchOf());
+  const passed = runGate(low, { hook, input: low.input(low.calls) });
+  assert.equal(passed.status, 0, passed.stderr);
+  assert.deepEqual(lines(passed), [recorded('T1', SAMPLE)]);
+  assert.equal(tierClose(low, 'T1').tier, 'low');
 });

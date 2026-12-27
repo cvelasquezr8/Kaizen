@@ -19,6 +19,8 @@ const tally = (list) => {
 // D4: refuted over every finding the auditor had judged; null when none was judged.
 const falseRate = ({ confirmed, refuted, unproven }) => (confirmed + refuted + unproven === 0 ? null : refuted / (confirmed + refuted + unproven));
 const sameWhere = (w) => w.trim().toLowerCase().replaceAll('\\', '/');
+// Adds to the list of a key in place: copying the list for each row makes a large group slow.
+const addTo = (map, key, value) => { const list = map.get(key); if (list) list.push(value); else map.set(key, [value]); };
 
 // rows and errors come from readLedger; task and round narrow the finding rows. Never merges findings: the recorded map decides.
 export function findingStats(rows, errors, { task, round } = {}) {
@@ -29,7 +31,7 @@ export function findingStats(rows, errors, { task, round } = {}) {
   if (!list.length) return out;
 
   const byGroup = new Map();
-  for (const f of list) byGroup.set(`${f.task}\n${f.round}`, [...(byGroup.get(`${f.task}\n${f.round}`) ?? []), f]);
+  for (const f of list) addTo(byGroup, `${f.task}\n${f.round}`, f);
   const groups = [...byGroup.values()].sort((a, b) => natural(a[0].task, b[0].task) || a[0].round - b[0].round);
   for (const g of groups) {
     const { task: t, round: r } = g[0];
@@ -43,8 +45,8 @@ export function findingStats(rows, errors, { task, round } = {}) {
     const owners = new Map();
     const wheres = new Map();
     for (const f of g) {
-      for (const e of entriesOf(f)) owners.set(e, [...(owners.get(e) ?? []), f.id]);
-      if (f.where !== undefined) wheres.set(sameWhere(f.where), [...(wheres.get(sameWhere(f.where)) ?? []), f.id]);
+      for (const e of entriesOf(f)) addTo(owners, e, f.id);
+      if (f.where !== undefined) addTo(wheres, sameWhere(f.where), f.id);
     }
     for (const [e, ids] of owners) if (ids.length > 1) out.problems.push(`${t} r${r}: ${e} listed ${ids.length} times (${ids.join(', ')})`);
     for (const [w, ids] of wheres) if (ids.length > 1) out.warnings.push(`${t} r${r}: ${ids.join(' and ')} share where "${w}"`);
@@ -58,7 +60,7 @@ export function findingStats(rows, errors, { task, round } = {}) {
   });
 
   const rounds = new Map();
-  for (const f of list) if (f.verdict === 'CONFIRMED') rounds.set(`${f.task}\n${f.id}`, [...(rounds.get(`${f.task}\n${f.id}`) ?? []), f.round]);
+  for (const f of list) if (f.verdict === 'CONFIRMED') addTo(rounds, `${f.task}\n${f.id}`, f.round);
   for (const [k, rs] of rounds) if (rs.length > 1) out.repeats.push({ task: k.split('\n')[0], id: k.split('\n')[1], rounds: rs.sort((a, b) => a - b) });
   out.repeats.sort((a, b) => natural(a.task, b.task) || natural(a.id, b.id));
   return out;

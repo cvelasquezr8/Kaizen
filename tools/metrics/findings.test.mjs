@@ -506,3 +506,16 @@ test('critic and panel rows are recorded by hand: none is derived from findings 
   const got = missingRows([{ round: 1, finding, audit }], 'T1', [...recorded, ...byHand]);
   assert.deepEqual([got.differing, got.audit.map((r) => r.auditor)], [[], ['verifier']]);
 });
+
+// Every row shares its task, round, source entry and place, so that each list the count keeps per key holds all of them.
+test('findingStats counts 20,000 rows of one task and round', async () => {
+  const { findingStats } = await import('./findings.mjs');
+  const rows = Array.from({ length: 20000 }, (_, i) => ({ kind: 'finding', task: 'T1', round: 1, id: `U${i + 1}`, sources: 'validator:F1', verdict: i % 2 ? 'REFUTED' : 'CONFIRMED', where: 'a.mjs:1' }));
+  const ids = rows.map((r) => r.id).join(', ');
+  const got = findingStats(rows, []);
+  assert.deepEqual(got.groups, [{ task: 'T1', round: 1, reported: 20000, unique: 20000, confirmed: 10000, refuted: 10000, unproven: 0, unverified: 0, outcomes: { none: 20000 } }]);
+  assert.deepEqual(got.auditors, [{ auditor: 'validator', reported: 20000, unique: 20000, confirmed: 10000, refuted: 10000, unproven: 0, unverified: 0, falseRate: 0.5 }]);
+  assert.deepEqual(got.problems, [`T1 r1: validator:F1 listed 20000 times (${ids})`]);
+  assert.deepEqual(got.warnings, [`T1 r1: ${ids.replaceAll(', ', ' and ')} share where "a.mjs:1"`]);
+  assert.deepEqual(got.repeats, []);
+});
