@@ -12,7 +12,7 @@ const escape = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 export function fakeShare(dir, distro) {
   const root = fs.realpathSync.native(dir);
   const write = (name, text) => { const f = path.join(root, name); fs.writeFileSync(f, text); return f; };
-  const preload = write('share.cjs', `const fs = require('fs');
+  const preload = write('share.cjs', `const fs = process.getBuiltinModule('fs');
 const root = ${JSON.stringify(root)};
 const names = JSON.parse(process.env.FAKE_SHARE_NAMES || '{}');
 const back = Object.fromEntries(Object.entries(names).map(([linux, folder]) => [folder, linux]));
