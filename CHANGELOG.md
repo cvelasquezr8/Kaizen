@@ -5,6 +5,7 @@ Older entries: `changelog/2026-12-04.md` (2026-12-04), `changelog/2026-12-05.md`
 
 ## 2026-12-28
 - **suite lease, start budget, `go-testing` excluded:** `tools/suite/README.md`, `checks/README.md`, `catalog/skills.md`.
+- **weekly report:** partial weeks, first-pass yield: `tools/metrics/README.md`.
 
 ## 2026-12-27
 - **metrics on every task:** the Stop hook checks each done task for its estimate, audit, lesson and measure rows.

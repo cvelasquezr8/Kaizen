@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { buildWeek } from './week.mjs';
+import { buildWeek, renderWeek } from './week.mjs';
 
 const FROM = '2026-12-07T20:00:00Z';
 const TO = '2026-12-14T20:00:00Z';
@@ -69,16 +69,16 @@ test('S7.a only ledger rows in the window count, per item and in total', async (
   assert.equal(r.quality.confirmed, 2);
 });
 
-test('S7.b first-pass yield sees a correction older than the window, in the same ledger only', async (t) => {
+test('S7.b a correction row does not decide first-pass yield: without a round 1 audit it is null', async (t) => {
   const r = await week(t, {
     items: {
       '001 - Alpha': [correction('T1', OLD), close('T1'), close('T2')],
       '002 - Beta': [correction('T2', MID), correction('B1', MID), close('B1')],
     },
   });
-  assert.equal(r.byItem['001 - Alpha'].quality.firstPassYield, 0.5);
-  assert.equal(r.byItem['002 - Beta'].quality.firstPassYield, 0);
-  assert.equal(r.quality.firstPassYield, 1 / 3);
+  assert.equal(r.byItem['001 - Alpha'].quality.firstPassYield, null);
+  assert.equal(r.byItem['002 - Beta'].quality.firstPassYield, null);
+  assert.equal(r.quality.firstPassYield, null);
 });
 
 test('S7.c unreadable ledger lines are counted and the good rows still count', async (t) => {
@@ -95,7 +95,7 @@ test('S7.d backfilled close rows are not counted and are shown apart', async (t)
   for (const q of [r.quality, r.byItem['001 - Alpha'].quality]) {
     assert.equal(q.closedTasks, 1);
     assert.equal(q.backfilledCloses, 2);
-    assert.equal(q.firstPassYield, 1);
+    assert.equal(q.firstPassYield, null);
   }
   assert.equal(r.normalized.costPerClosedTask, 4);
   assert.equal(r.normalized.tokensPerClosedTask, 1e6);
@@ -129,4 +129,72 @@ test('S8.c a null cost gives null, token metrics stay', async (t) => {
   assert.equal(r.normalized.costPerConfirmedFinding, null);
   assert.equal(r.normalized.tokensPerClosedTask, 1000);
   assert.equal(r.normalized.confirmedPerClosedTask, 2);
+});
+
+const firstPassOf = (q) => [q.firstPassed, q.firstPassAudited, q.firstPassYield];
+const firstPassLine = (r) => renderWeek({ ...r, sources: { ...r.sources, command: null } }).split('\n').find((l) => l.startsWith('- first pass yield:'));
+
+test('first-pass yield counts only closed tasks with a round 1 audit, whenever the audit was written', async (t) => {
+  const r = await week(t, {
+    items: {
+      '001 - Alpha': [
+        close('T1'), audit('T1', OLD),
+        close('T2'), audit('T2', MID, { confirmed: 2 }), audit('T2', MID, { round: 2 }),
+        close('T3'),
+        close('T4'), audit('T4', MID, { round: 2 }),
+        audit('T5', MID),
+        close('T6', OLD), audit('T6', MID),
+        { ...close('T7'), backfilled: 'yes' }, audit('T7', MID),
+      ],
+    },
+  });
+  assert.equal(r.quality.closedTasks, 4);
+  assert.deepEqual(firstPassOf(r.quality), [1, 2, 0.5]);
+  assert.deepEqual(firstPassOf(r.byItem['001 - Alpha'].quality), [1, 2, 0.5]);
+});
+
+test('first-pass yield follows the score rule: the verifier row wins, else the highest auditor count', async (t) => {
+  const r = await week(t, {
+    items: {
+      '001 - Alpha': [
+        close('T1'), audit('T1', MID, { confirmed: 3 }), audit('T1', MID, { auditor: 'verifier' }),
+        close('T2'), audit('T2', MID), audit('T2', MID, { auditor: 'codex', confirmed: 1 }),
+      ],
+    },
+  });
+  assert.deepEqual(firstPassOf(r.quality), [1, 2, 0.5]);
+});
+
+test('first-pass yield counts each ledger alone and a task closed twice once', async (t) => {
+  const r = await week(t, {
+    items: {
+      '001 - Alpha': [close('T1'), close('T1'), audit('T1', MID)],
+      '002 - Beta': [close('T1'), audit('T1', MID, { confirmed: 1 })],
+    },
+  });
+  assert.equal(r.quality.closedTasks, 3);
+  assert.deepEqual(firstPassOf(r.byItem['001 - Alpha'].quality), [1, 1, 1]);
+  assert.deepEqual(firstPassOf(r.byItem['002 - Beta'].quality), [0, 1, 0]);
+  assert.deepEqual(firstPassOf(r.quality), [1, 2, 0.5]);
+  assert.equal(firstPassLine(r), '- first pass yield: 50.0% (1 of 2 closed tasks with a round 1 audit; 0 without one are left out)');
+});
+
+test('the first-pass line says how many distinct closed tasks are left out', async (t) => {
+  const r = await week(t, {
+    items: { '001 - Alpha': [close('T1'), audit('T1', MID), close('T2'), close('T2'), close('T3')], '002 - Beta': [close('T2')] },
+  });
+  assert.equal(firstPassLine(r), '- first pass yield: 100.0% (1 of 1 closed tasks with a round 1 audit; 3 without one are left out)');
+});
+
+test('with no audited task the first-pass yield is null and reads n/a', async (t) => {
+  const r = await week(t, { items: { '001 - Alpha': [close('T1'), close('T2')] } });
+  assert.deepEqual(firstPassOf(r.quality), [0, 0, null]);
+  assert.equal(firstPassLine(r), '- first pass yield: n/a (0 of 0 closed tasks with a round 1 audit; 2 without one are left out)');
+});
+
+test('a saved report from before the first-pass counts renders the percent alone', async (t) => {
+  const r = await week(t, { items: { '001 - Alpha': [close('T1'), audit('T1', MID)] } });
+  delete r.quality.firstPassed;
+  delete r.quality.firstPassAudited;
+  assert.equal(firstPassLine(r), '- first pass yield: 100.0%');
 });

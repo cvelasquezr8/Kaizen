@@ -14,6 +14,7 @@ import { stripBlocks, markerIds } from '../../hooks/item-context/marker.mjs';
 import { checkItem } from '../compliance/compliance.mjs';
 import { liveness as realLiveness } from '../../checks/liveness.mjs';
 import { findingStats } from './findings.mjs';
+import { firstPassCounts } from './score.mjs';
 
 const DAY_MS = 86400000;
 const DEFAULT_WEEKLY = { utcOffset: '-05:00', weekStartDay: 1, weekStartHour: 15, cwdItems: {}, accounts: {} };
@@ -24,6 +25,22 @@ const WEEK_USAGE = `usage: ${WEEK_ARGS}`;
 
 const noBom = (s) => s.replace(/^\uFEFF/, '');
 const weeklyOf = (config) => ({ ...DEFAULT_WEEKLY, ...config?.weekly });
+
+// The spans whose usage data (transcripts, Codex rollouts) is known to be missing. A span that cannot be read throws:
+// ignoring it would compare a partial week as if it were complete.
+function usageGapsOf(config) {
+  const gaps = weeklyOf(config).usageGaps;
+  if (gaps === undefined) return [];
+  const bad = (what) => { throw new Error(`bad weekly.usageGaps${what}`); };
+  if (!Array.isArray(gaps)) bad(': not a list');
+  return gaps.map((g, i) => {
+    const [fromMs, toMs] = [g?.from, g?.to].map((s) => (typeof s === 'string' ? isoMs(s) : NaN));
+    if (Number.isNaN(fromMs) || Number.isNaN(toMs)) bad(`[${i}]: from and to must be ISO 8601 dates with an offset`);
+    if (!(fromMs < toMs)) bad(`[${i}]: from must be before to`);
+    if (typeof g.reason !== 'string' || !g.reason.trim()) bad(`[${i}]: reason is missing or empty`);
+    return { from: g.from, to: g.to, reason: g.reason, fromMs, toMs };
+  });
+}
 
 function offsetMs(s) {
   const m = /^([+-])(\d{2}):(\d{2})$/.exec(s);
@@ -257,18 +274,42 @@ function itemOfCwd(cwd, cwdItems, numbers) {
 // A title written as `NNN · ...` or `NNN - ...`, with or without a `🧠 ` or `🤖 ` role marker in front, states its item.
 const TITLE_ITEM = /^(?:(?:🧠|🤖) )?(\d{3}) [·-]/u;
 
+// The source as a whole word or phrase: a letter or digit on either side, accented ones included, makes it part of a
+// longer word.
+const wholeWords = (source, flags = 'iu') => new RegExp(`(?<![\\p{L}\\p{M}\\p{N}])(?:${source})(?![\\p{L}\\p{M}\\p{N}])`, flags);
+const literal = (s) => s.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&');
+
+// The item a title without the `NNN ·` shape names, when it names exactly one and there is more to go on than the word
+// itself: the session also has a ledger row in that item (`tagged`), or the title holds its number directly before its
+// name. A number that several folders carry is a mention of its own, so it never names an item.
+function mentionedItem(title, tagged, { items, numbers, shared }) {
+  const found = new Set();
+  for (const [number] of title.matchAll(wholeWords('\\d{3}', 'gu'))) if (numbers.has(number)) found.add(shared.has(number) ? number : numbers.get(number));
+  for (const item of items) {
+    const name = item.replace(ITEM_NUMBER, '');
+    if (name !== item && wholeWords(literal(name)).test(title)) found.add(item);
+  }
+  const [only] = found;
+  const number = ITEM_NUMBER.exec(only ?? '')?.[1];
+  if (found.size !== 1 || !number) return undefined;
+  return tagged.has(only) || wholeWords(`${number} (?:- )?${literal(only.replace(ITEM_NUMBER, ''))}`).test(title) ? only : undefined;
+}
+
 // First rule that matches: the brief marker line, the ledger, the working folder, a single item number in the titles,
-// else unassigned. One exception: a session gets a ledger row in every item its prompt names, so a title that states
-// another item than the ledger's wins, and the conflict keeps the ledger's item as `ledgerItem`. A title cannot tell apart
-// folders that share its number, so then the ledger stays and the conflict keeps the number as `ambiguous`.
-function attribute(id, m, { ledgerOf, numbers, shared, cwdItems }) {
+// else unassigned. One exception: a session gets a ledger row in every item its prompt names, so a title that states or
+// names another item than the ledger's wins, and the conflict keeps the ledger's item as `ledgerItem`. A title cannot tell
+// apart folders that share its number, so then the ledger stays and, for a title that states it, the conflict keeps the
+// number as `ambiguous`.
+function attribute(id, m, ctx) {
+  const { ledgerOf, numbers, shared, cwdItems } = ctx;
   const marked = (m?.markers ?? []).find((n) => numbers.has(n));
   if (marked) return { item: numbers.get(marked), attribution: 'marker' };
   if (ledgerOf.has(id)) {
-    const ledgerItem = ledgerOf.get(id).item;
-    const number = TITLE_ITEM.exec(m?.custom ?? m?.ai ?? '')?.[1];
+    const { item: ledgerItem, items: tagged } = ledgerOf.get(id);
+    const title = m?.custom ?? m?.ai ?? '';
+    const number = TITLE_ITEM.exec(title)?.[1];
     if (shared.has(number)) return { item: ledgerItem, attribution: 'ledger', ledgerItem, ambiguous: number };
-    const titled = numbers.get(number);
+    const titled = number ? numbers.get(number) : mentionedItem(title, tagged, ctx);
     return titled && titled !== ledgerItem ? { item: titled, attribution: 'title', ledgerItem } : { item: ledgerItem, attribution: 'ledger' };
   }
   const byCwd = itemOfCwd(m?.cwd, cwdItems, numbers);
@@ -286,27 +327,30 @@ function activeOf(events, cutoffMs) {
 
 const AUDIT_SUMS = ['reported', 'unique', 'confirmed', 'refuted', 'unproven'];
 
-// Ledger counts for rows with `time` in [from, to). A closed task passes first time when its own ledger never holds a
-// correction row for it, whenever that row was written. A backfilled row was written after the work it describes, so its
-// time says nothing about the week: backfilled closes are only counted apart, other backfilled rows are left out.
+// Ledger counts for rows with `time` in [from, to). First-pass yield is score.mjs's rule over the tasks closed in the
+// window, on their round 1 audit rows whenever those were written: a closed task without one was never judged, so it
+// counts neither way. A backfilled row was written after the work it describes, so its time says nothing about the week:
+// backfilled closes are only counted apart, other backfilled rows are left out.
 function quality(ledgers, from, to) {
-  const q = { closedTasks: 0, backfilledCloses: 0, ...Object.fromEntries(AUDIT_SUMS.map((k) => [k, 0])), corrections: 0, escaped: 0, tddRed: 0, firstPassYield: null, ledgerProblems: 0 };
-  let firstPass = 0;
+  const q = { closedTasks: 0, backfilledCloses: 0, ...Object.fromEntries(AUDIT_SUMS.map((k) => [k, 0])), corrections: 0, escaped: 0, tddRed: 0, firstPassYield: null, firstPassed: 0, firstPassAudited: 0, ledgerProblems: 0 };
   for (const l of ledgers) {
     q.ledgerProblems += l.problems;
-    const corrected = new Set(l.rows.filter((r) => r.kind === 'correction').map((r) => r.task));
+    const closed = new Set();
     for (const r of l.rows) {
       const time = Date.parse(r.time);
       if (!(time >= from && time < to)) continue;
       if (r.backfilled === 'yes') { if (r.kind === 'close') q.backfilledCloses++; }
-      else if (r.kind === 'close') { q.closedTasks++; if (!corrected.has(r.task)) firstPass++; }
+      else if (r.kind === 'close') { q.closedTasks++; closed.add(r.task); }
       else if (r.kind === 'audit') for (const k of AUDIT_SUMS) q[k] += r[k];
       else if (r.kind === 'correction') q.corrections++;
       else if (r.kind === 'escaped') q.escaped++;
       else if (r.kind === 'tdd' && r.red === 'yes') q.tddRed++;
     }
+    const { passed, audited } = firstPassCounts(l.rows.filter((r) => closed.has(r.task)));
+    q.firstPassed += passed;
+    q.firstPassAudited += audited;
   }
-  q.firstPassYield = q.closedTasks ? firstPass / q.closedTasks : null;
+  q.firstPassYield = q.firstPassAudited ? q.firstPassed / q.firstPassAudited : null;
   return q;
 }
 
@@ -569,6 +613,7 @@ function realHome(home) {
 
 export async function buildWeek({ from, to, split, root, claudeHome = defaultClaudeHomes(), codexHomes, configPath, out, now = new Date(), liveness = realLiveness, kaizenRoot = process.env.KAIZEN_ROOT ?? path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..') }) {
   const config = loadConfig(configPath);
+  const gaps = usageGapsOf(config);
   const numbers = new Map();
   const shared = new Set();
   const ledgerOf = new Map();
@@ -580,15 +625,18 @@ export async function buildWeek({ from, to, split, root, claudeHome = defaultCla
     else if (number) shared.add(number);
     const { rows, errors } = readLedger(dir);
     ledgers.push({ item, dir, rows, problems: errors.length });
-    // A session in several ledgers belongs to the item with the earliest row.
+    // A session in several ledgers belongs to the item with the earliest row; every item that holds one is kept too.
     for (const r of rows.filter((x) => x.kind === 'session')) {
       const time = Date.parse(r.time);
-      if (!ledgerOf.has(r.id) || time < ledgerOf.get(r.id).time) ledgerOf.set(r.id, { item, time });
+      const held = ledgerOf.get(r.id) ?? { item, time, items: new Set() };
+      held.items.add(item);
+      if (time < held.time) Object.assign(held, { item, time });
+      ledgerOf.set(r.id, held);
     }
   }
   const { cwdItems, accounts: configured } = weeklyOf(config);
   const accounts = typeof configured === 'object' && configured !== null ? configured : {};
-  const ctx = { ledgerOf, numbers, shared, cwdItems };
+  const ctx = { ledgerOf, numbers, shared, cwdItems, items: ledgers.map((l) => l.item) };
   const [fromMs, toMs] = [new Date(from).getTime(), new Date(to).getTime()];
   const sources = { claude: { read: 0, skipped: 0 }, codex: { read: 0, skipped: 0 }, unreadable: 0, missing: [], command: null };
   // A folder given twice is one home, read under its first spelling: lines without an id would count once per read.
@@ -618,7 +666,7 @@ export async function buildWeek({ from, to, split, root, claudeHome = defaultCla
   json.factory = factoryShare(json, ledgers, config);
   // Once, for the whole window: before the delta, which compares its numbers.
   json.practice = await practice({ ledgers, fromMs, toMs, estimates: json.estimates, root, claudeHome: claudeHomes[0], kaizenRoot, live: liveness });
-  json.delta = out ? deltaVs(json, out) : { previous: null };
+  json.delta = deltaVs(json, out, gaps);
   const prev = json.delta.previous;
   if (prev) json.practice.weeklyRun = { previous: prev.file, previousTo: prev.to, missedWeeks: Math.floor((fromMs - Date.parse(prev.to)) / (7 * DAY_MS)) };
   return json;
@@ -651,25 +699,69 @@ const DELTA_METRICS = {
 };
 const finite = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
 
+// Counted from the usage data alone: a partial week is skipped for them, back to the newest complete one.
+const USAGE_METRICS = ['tokens', 'cost', 'responses', 'ownerMessages', 'codexTokens'];
+// Usage mixed with the ledger, or read from this machine's transcripts: an older week is no substitute, because the rest
+// of the measure belongs to its own week.
+const MIXED_METRICS = ['costPerClosedTask', 'tokensPerClosedTask', 'costPerConfirmedFinding', 'ownerMessagesPerClosedTask', 'codexTokensPerClosedTask', 'toolsNotLive'];
+
+// The gaps that overlap a report's window [from, to); touching an edge is not overlapping. A saved report without its
+// start covers the default week before its end.
+function gapsIn({ from, to }, gaps) {
+  const end = Date.parse(to);
+  const start = Date.parse(from);
+  const begin = Number.isNaN(start) ? end - 7 * DAY_MS : start;
+  return gaps.filter((g) => g.fromMs < end && g.toMs > begin);
+}
+
 // The change against the newest earlier report in `out` (its end is at or before this week's start); an unreadable
-// report file is not a candidate.
-function deltaVs(current, out) {
-  let prev = null;
-  for (const e of entries(out)) {
+// report file is not a candidate. A week with a usage gap is never compared as if it were complete.
+function deltaVs(current, out, gaps) {
+  const earlier = [];
+  for (const e of out ? entries(out) : []) {
     if (!e.isFile() || !/^WEEKLY-REPORT-.+\.json$/.test(e.name)) continue;
     try {
       const json = JSON.parse(noBom(fs.readFileSync(path.join(out, e.name), 'utf8')));
       const to = Date.parse(json.to);
-      if (to <= Date.parse(current.from) && (!prev || to > prev.to)) prev = { file: e.name, to, json };
+      if (to <= Date.parse(current.from)) earlier.push({ file: e.name, to, json });
     } catch { /* not a report */ }
   }
-  if (!prev) return { previous: null };
-  const change = (read) => {
-    const [now, before] = [finite(read(current)), finite(read(prev.json))];
-    const abs = now === null || before === null ? null : now - before;
-    return { previous: before, current: now, abs, pct: abs === null || before === 0 ? null : Math.round((abs / before) * 1000) / 10 };
+  earlier.sort((a, b) => b.to - a.to);
+  const prev = earlier[0];
+  const complete = earlier.find((r) => !gapsIn(r.json, gaps).length);
+  const ref = (r) => (r ? { file: r.file, from: r.json.from ?? null, to: r.json.to } : null);
+  const listOf = (report, file) => gapsIn(report, gaps).map(({ from, to, reason }) => ({ file, from, to, reason }));
+  const before = prev ? listOf(prev.json, prev.file) : [];
+  const now = listOf(current, null);
+  const found = { previous: ref(prev), usagePrevious: ref(complete), usageGaps: [...before, ...now] };
+  if (!prev) return found;
+  const baseOf = (k) => {
+    if (USAGE_METRICS.includes(k)) return now.length ? null : complete?.json;
+    if (MIXED_METRICS.includes(k)) return now.length || before.length ? null : prev.json;
+    return prev.json;
   };
-  return { previous: { file: prev.file, from: prev.json.from ?? null, to: prev.json.to }, ...Object.fromEntries(Object.entries(DELTA_METRICS).map(([k, read]) => [k, change(read)])) };
+  const change = (k, read) => {
+    const base = baseOf(k);
+    const [value, previous] = [finite(read(current)), base ? finite(read(base)) : null];
+    const abs = value === null || previous === null ? null : value - previous;
+    return { previous, current: value, abs, pct: abs === null || previous === 0 ? null : Math.round((abs / previous) * 1000) / 10 };
+  };
+  return { ...found, ...Object.fromEntries(Object.entries(DELTA_METRICS).map(([k, read]) => [k, change(k, read)])) };
+}
+
+// What a gap takes out of the comparison, in plain lines. No line without a gap.
+function gapLines({ previous, usagePrevious, usageGaps }) {
+  // A saved report from before usage gaps has no usageGaps key.
+  if (!usageGaps?.length) return [];
+  const lines = usageGaps.map((g) => `- partial report: ${g.file ?? 'this one'} lacks usage data from ${g.from} to ${g.to} (${oneLine(g.reason)})`);
+  if (!previous) return lines;
+  const current = usageGaps.some((g) => g.file === null);
+  const usage = current ? 'none, this report is partial' : usagePrevious ? `${usagePrevious.file} (to ${usagePrevious.to})` : 'none, there is no complete earlier report';
+  const skipped = [
+    ...(current || !usagePrevious ? USAGE_METRICS : []),
+    ...(current || usageGaps.some((g) => g.file !== null) ? MIXED_METRICS : []),
+  ];
+  return [...lines, `- usage measures compared with: ${usage}`, `- not compared: ${skipped.map(words).join(', ')}`];
 }
 
 function deltaTable(d) {
@@ -677,7 +769,8 @@ function deltaTable(d) {
   const pct = orNa((n) => `${n.toFixed(1)}%`);
   // A report saved before a metric existed has no key for it.
   const rows = Object.keys(DELTA_METRICS).map((k) => { const v = d[k] ?? {}; return [words(k), show(k)(v.previous), show(k)(v.current), show(k)(v.abs), pct(v.pct)]; });
-  return [`previous report: ${d.previous.file} (to ${d.previous.to})`, table(['Measure', 'Previous', 'Current', 'Change', 'Change %'], rows)].join('\n\n');
+  const gaps = gapLines(d);
+  return [`previous report: ${d.previous.file} (to ${d.previous.to})`, ...(gaps.length ? [gaps.join('\n')] : []), table(['Measure', 'Previous', 'Current', 'Change', 'Change %'], rows)].join('\n\n');
 }
 
 // The same measures, side by side for the two periods of a split.
@@ -725,6 +818,15 @@ function practiceSection(p) {
   ].join('\n\n');
 }
 
+// The yield with the counts behind it: a percent over a few audited tasks must not read as one over every closed task.
+// The closes listed under estimates are the same ones quality counts.
+function firstPassText({ quality: q, estimates }) {
+  // A saved report from before the counts, or without the estimates the closed tasks are read from, has the percent only.
+  if (q.firstPassAudited === undefined || estimates === undefined) return percent(q.firstPassYield);
+  const closed = new Set(estimates.tasks.map((t) => JSON.stringify([t.item, t.task]))).size;
+  return `${percent(q.firstPassYield)} (${q.firstPassed} of ${q.firstPassAudited} closed tasks with a round 1 audit; ${closed - q.firstPassAudited} without one are left out)`;
+}
+
 // The cap is a percent; a share equal to it is within it.
 function factoryLine({ item, sharePct, cap }) {
   const text = `factory item ${item}: ${sharePct === null ? 'n/a' : `${sharePct.toFixed(1)}%`} of spend`;
@@ -761,7 +863,7 @@ export function renderWeek(j) {
     ].join('\n\n')],
     ['Codex', [bullets([['total tokens', j.codex.totals.total], ['cost', 'n/a (tokens only)']]), codexTable('Home', j.codex.byHome), codexTable('Item', j.codex.byItem), codexTable('Model', j.codex.byModel)].join('\n\n')],
     ['Quality', bullets([['closed tasks', q.closedTasks], ['backfilled closes (not counted)', q.backfilledCloses], ['audit reported', q.reported], ['audit unique', q.unique], ['audit confirmed', q.confirmed], ['audit refuted', q.refuted], ['audit unproven', q.unproven],
-      ['corrections', q.corrections], ['escaped', q.escaped], ['tdd red', q.tddRed], ['first pass yield', percent(q.firstPassYield)], ['ledger problems', q.ledgerProblems]])],
+      ['corrections', q.corrections], ['escaped', q.escaped], ['tdd red', q.tddRed], ['first pass yield', firstPassText(j)], ['ledger problems', q.ledgerProblems]])],
     // A saved report from before this section has no estimates key.
     ['Estimate vs actual', j.estimates === undefined ? 'not computed (report made before the Estimate section)' : j.estimates.tasks.length === 0 ? 'No closed tasks.' : [
       table(['Item', 'Task', 'Type', 'Estimate wall', 'Actual wall', 'Error'], j.estimates.tasks.map((t) => [t.item, t.task, t.type ?? 'n/a',
@@ -776,7 +878,7 @@ export function renderWeek(j) {
     ['Practice', practiceSection(j.practice)],
     ['Owner interactions', bullets([['owner messages', j.owner.ownerMessages], ['interrupts', j.owner.interrupts], ['questions asked', j.owner.questionsAsked], ['avoidable', 'unknown (not marked)'], ['supervision time', 'unknown']])],
     ...(j.periods ? [['Before / after split', splitTable(j.periods)]] : []),
-    ['Delta vs previous week', j.delta?.previous ? deltaTable(j.delta) : 'no previous week'],
+    ['Delta vs previous week', j.delta?.previous ? deltaTable(j.delta) : [gapLines(j.delta ?? {}).join('\n'), 'no previous week'].filter(Boolean).join('\n\n')],
     ['Notes', conflicts ? [j.notes, conflicts].filter(Boolean).join('\n\n') : j.notes ?? '(none)'],
     ['Sources', bullets([
       ['claude transcripts', `read ${j.sources.claude.read}, skipped ${j.sources.claude.skipped}`],
@@ -825,6 +927,8 @@ export async function main(argv, { now = new Date() } = {}) {
   if (!a?.out || !root) return usage();
   try {
     const config = loadConfig(a.configPath);
+    // Checked before the out folder is made, so a bad span leaves nothing behind.
+    usageGapsOf(config);
     const to = a.to ? isoMs(a.to) : Date.parse(weekWindow(now, config).to);
     const from = a.from ? isoMs(a.from) : to - 7 * DAY_MS;
     const split = a.split ? isoMs(a.split) : null;

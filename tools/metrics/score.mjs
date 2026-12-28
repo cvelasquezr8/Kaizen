@@ -27,10 +27,15 @@ export function taskScores(rows, weights) {
   });
 }
 
+// Of the tasks with a round 1 audit row, how many had 0 confirmed findings in it. The two counts are given apart so
+// that several ledgers can be added up without mixing tasks that share an id.
+export function firstPassCounts(rows) {
+  const confirmed = [...new Set(rows.filter((r) => r.kind === 'audit' && r.round === 1).map((r) => r.task))]
+    .map((name) => confirmedByRound(rows.filter((r) => r.kind === 'audit' && r.task === name)).get(1));
+  return { passed: confirmed.filter((c) => c === 0).length, audited: confirmed.length };
+}
+
 export function firstPassYield(rows) {
-  const audited = new Map();
-  for (const name of new Set(rows.filter((r) => r.kind === 'audit' && r.round === 1).map((r) => r.task))) {
-    audited.set(name, confirmedByRound(rows.filter((r) => r.kind === 'audit' && r.task === name)).get(1));
-  }
-  return audited.size === 0 ? null : [...audited.values()].filter((c) => c === 0).length / audited.size;
+  const { passed, audited } = firstPassCounts(rows);
+  return audited === 0 ? null : passed / audited;
 }

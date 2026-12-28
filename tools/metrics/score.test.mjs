@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { taskScores, firstPassYield } from './score.mjs';
+import { taskScores, firstPassYield, firstPassCounts } from './score.mjs';
 
 const W = { start: 100, per_confirmed: 15, per_extra_round: 20, per_escaped: 30, floor: 0 };
 const audit = (task, round, auditor, confirmed) => ({ kind: 'audit', task, round, auditor, reported: confirmed, unique: confirmed, confirmed, refuted: 0, unproven: 0 });
@@ -101,4 +101,16 @@ test('combined: 2 confirmed in round 1, a round 2 correction and 1 escaped -> 20
   const s = one(rows, 'T1');
   assert.equal(s.rounds, 2);
   assert.equal(s.score, 100 - 30 - 20 - 30);
+});
+
+test('first-pass counts: the two numbers behind the yield, over the rows given', () => {
+  const rows = [
+    audit('T1', 1, 'validator', 0),
+    audit('T2', 1, 'validator', 2),
+    audit('T3', 1, 'validator', 3), audit('T3', 1, 'verifier', 0),
+    audit('T4', 2, 'validator', 0),
+    escaped('T5'),
+  ];
+  assert.deepEqual(firstPassCounts(rows), { passed: 2, audited: 3 });
+  assert.deepEqual(firstPassCounts([escaped('T1')]), { passed: 0, audited: 0 });
 });
