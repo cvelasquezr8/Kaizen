@@ -368,7 +368,7 @@ test('S4.y a hub marker before the item number is skipped', async (t) => {
 
 test('S4.z another emoji, a repeated marker, or a marker without exactly one space, does not state an item', async (t) => {
   for (const title of ['🎉 005 · front pieces', '🤖005 · front pieces', '🧠 🤖 005 · front pieces', '🤖  005 · front pieces', '🤖\t005 · front pieces']) {
-    const r = await week(fixture(t, { files: { 'p/s1.jsonl': [custom(title), asst('m1', MID)] }, items: BOTH }));
+    const r = await week(fixture(t, { files: { 'p/s1.jsonl': [custom(title), asst('m1', MID)] }, items: { '000 - Factory': BOTH['000 - Factory'], '005 - Flood': [] } }));
     expectItem(r, 's1', '000 - Factory', 'ledger');
     assert.deepEqual(r.titleConflicts, []);
   }
@@ -418,4 +418,95 @@ test('S4.w a title number that two folders share does not override the ledger an
   ]);
   const line = '- title conflict: session s2 is titled for item 005, a number that more than one item folder carries (ambiguous); the ledger item 005 - Old stays';
   assert.ok(notesOf(r, null).includes(line), notesOf(r, null));
+});
+
+// One session with the given title and a ledger row in 000 - Factory, plus a later one in 005 - Flood when `both`.
+const ROWS_000 = { '000 - Factory': BOTH['000 - Factory'], '005 - Flood': [] };
+const titled = async (t, title, items = BOTH, lines = [custom(title)]) => week(fixture(t, { files: { 'p/s1.jsonl': [...lines, asst('m1', MID)] }, items }));
+const assertMoves = async (t, title, items) => {
+  const r = await titled(t, title, items);
+  expectItem(r, 's1', '005 - Flood', 'title');
+  assert.deepEqual(r.titleConflicts, [{ session: 's1', ledgerItem: '000 - Factory', titleItem: '005 - Flood' }], title);
+};
+const assertStays = async (t, title, items) => {
+  const r = await titled(t, title, items);
+  expectItem(r, 's1', '000 - Factory', 'ledger');
+  assert.deepEqual(r.titleConflicts, [], title);
+};
+
+test('title mention: a title that names one item moves the session there when it has a ledger row in it', async (t) => {
+  for (const title of ['🧠 Sub Hub Flood', 'Diseño del chat Flood, T2', '🧠 005 T1 · Panel Inicio: hub, una tarea a la vez', 'Hub avatar showman, 005 Flood (T3 a T4)', 'sub hub FLOOD']) {
+    await assertMoves(t, title);
+  }
+});
+
+test('title mention: without a row in that item only the number followed by the name moves the session', async (t) => {
+  for (const title of ['🧠 Panel Inicio T1, 005 Flood', 'Panel Inicio, 005 - Flood', 'panel (005 flood)']) await assertMoves(t, title, ROWS_000);
+  for (const title of ['fix 005 · front', '🧠 Sub Hub Flood', 'Flood 005', '005 T1 flood', 'T005 Flood', 'v 005 Floods']) await assertStays(t, title, ROWS_000);
+});
+
+test('title mention: a title that names both items keeps the ledger item', async (t) => {
+  for (const title of ['Factory y Flood', '000 y 005', 'Factory, 005 Flood']) await assertStays(t, title);
+});
+
+test('title mention: a letter or digit next to the name or the number breaks the mention', async (t) => {
+  for (const title of ['Floods', 'Floodé notes', 'éFlood', 'Flood2', '2Flood', 'T005', '0050', 'é005']) await assertStays(t, title);
+});
+
+test('title mention: the AI title is read when there is no custom one, and a custom title hides it', async (t) => {
+  const fromAi = await titled(t, '', BOTH, [ai('Sub Hub Flood')]);
+  expectItem(fromAi, 's1', '005 - Flood', 'title');
+  const hidden = await titled(t, '', BOTH, [ai('Sub Hub Flood'), custom('plain name')]);
+  expectItem(hidden, 's1', '000 - Factory', 'ledger');
+});
+
+test('title mention: a moved session is listed under Notes like any title conflict', async (t) => {
+  const r = await titled(t, '🧠 Sub Hub Flood');
+  assert.ok(notesOf(r, null).includes('- title conflict: session s1 is titled for 005 - Flood, the ledger says 000 - Factory; the title wins'), notesOf(r, null));
+});
+
+test('title mention: a name of several words is matched as one phrase', async (t) => {
+  const items = { '000 - Factory': BOTH['000 - Factory'], '005 - Flood Rater (v2)': [sessionRow('s1', MID)] };
+  const r = await titled(t, 'hub del flood rater (v2)', items);
+  expectItem(r, 's1', '005 - Flood Rater (v2)', 'title');
+  await assertStays(t, 'flood and rater (v2)', items);
+});
+
+test('title mention: a number that two folders share never wins and leaves no note', async (t) => {
+  const items = { ...BOTH, '005 - Old': [sessionRow('s1', MID)] };
+  for (const title of ['🧠 005 T1 · Panel', 'hub, 005 Flood', '005 y Factory']) await assertStays(t, title, items);
+});
+
+test('title mention: without a ledger row an item name in the title changes nothing', async (t) => {
+  const r = await titled(t, 'Sub Hub Flood', { '000 - Factory': [], '005 - Flood': [] });
+  expectItem(r, 's1', 'unassigned', 'unassigned');
+  assert.deepEqual(r.titleConflicts, []);
+});
+
+// One session with the title and a ledger row in each item of `rows`; the first of them is the earliest.
+const sessionIn = async (t, title, folders, rows) => week(fixture(t, {
+  files: { 'p/s1.jsonl': [custom(title), asst('m1', MID)] },
+  items: Object.fromEntries(folders.map((f) => [f, rows.includes(f) ? [sessionRow('s1', `2026-12-09T10:00:0${rows.indexOf(f)}Z`)] : []])),
+}));
+const NESTED = ['000 - Factory', '014 - Factory Hub Viewer'];
+
+test('title mention: a folder name inside a longer matched one is not a mention of its own', async (t) => {
+  expectItem(await sessionIn(t, 'Sub Hub Factory Hub Viewer', NESTED, NESTED), 's1', '014 - Factory Hub Viewer', 'title');
+  expectItem(await sessionIn(t, 'Panel T3, 014 Factory Hub Viewer', NESTED, ['000 - Factory']), 's1', '014 - Factory Hub Viewer', 'title');
+  expectItem(await sessionIn(t, 'Factory and Factory Hub Viewer', NESTED, NESTED), 's1', '000 - Factory', 'ledger');
+  expectItem(await sessionIn(t, 'Factory Hub Viewer, then factory', NESTED, NESTED), 's1', '000 - Factory', 'ledger');
+  const own = await sessionIn(t, 'Sub Hub Factory Hub Viewer', NESTED, ['014 - Factory Hub Viewer', '000 - Factory']);
+  expectItem(own, 's1', '014 - Factory Hub Viewer', 'ledger');
+  assert.deepEqual(own.titleConflicts, []);
+});
+
+test('title mention: a title and a folder name match across Unicode forms, and the item keeps the folder spelling', async (t) => {
+  const composed = 'Caf\u00e9';
+  const decomposed = 'Cafe\u0301';
+  for (const [folder, written] of [[composed, decomposed], [decomposed, composed]]) {
+    const item = `005 - ${folder}`;
+    const items = ['000 - Factory', item];
+    expectItem(await sessionIn(t, `Sub Hub ${written}`, items, items), 's1', item, 'title');
+    expectItem(await sessionIn(t, `Panel, 005 ${written}`, items, ['000 - Factory']), 's1', item, 'title');
+  }
 });
