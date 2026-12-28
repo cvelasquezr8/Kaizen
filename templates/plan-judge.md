@@ -20,3 +20,23 @@ A docs, catalog or config change is proven by the checks that already read it: i
 
 ## After the report
 The orchestrator sends every finding with `cuts:` to `finding-verifier`, then takes the total from `plan-lint --score <report> --verdicts <file>`. Only confirmed findings cut.
+
+## Plan recheck brief
+For the one recheck after the fixes. Run it with a model that did not write the plan, blind and read-only like the judge.
+
+Input: the fixed plan and the confirmed findings, each with its where and fix. No score, no verifier rulings.
+
+Question: is each fix in place in the plan text?
+
+Output:
+1. One line per finding: `<id> RESOLVED`, `PARTIAL` or `NOT RESOLVED`, with the plan line that shows it.
+2. New findings apart, each with `cuts:`. They go to `finding-verifier` and start no new round.
+3. The gate block. `PASS` only when every finding is `RESOLVED`; the blockers are the ids that are not.
+
+```kaizen-gate
+status: PASS | FAIL
+blocking: yes | no
+blockers: none | <ids, comma-separated>
+candidate: <the candidate the brief names>
+suggested_next: <one line>
+```

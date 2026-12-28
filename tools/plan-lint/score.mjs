@@ -1,5 +1,6 @@
 // Plan judge report scorer: sums the nine rubric rows of a judge report, reads the seven hard gates (and an eighth when the report has one)
-// and the stated total, and decides approval from the rows, never from the judge's own sum. Pure text in, result out.
+// and the stated total. The score is summed from the rows, never taken from the judge's own sum, and is advice: the tool words no
+// approval, only whether the hard gates pass. Pure text in, result out.
 import { cells } from '../../hooks/lib/board-rows.mjs';
 
 // Same names and points as the Plan judge rubric table of method/plan-judge.md (a test compares them).
@@ -53,18 +54,17 @@ function gateOf(r) {
   return word === 'PASS' || word === 'FAIL' ? [m[1], word] : null;
 }
 
-// Status, exit code and plan-score line of rows and gates. Gates a to g must all PASS; h only counts when the report has it. A problem
-// that starts with missing: or unverified: means the report could not be fully checked (exit 3); a bad-score row or a bad-cut finding is
-// never approved.
+// Hard gates result, exit code and plan-score line of rows and gates. Gates a to g must all PASS; h only counts when the report has it.
+// A problem that starts with missing: or unverified: means the report could not be fully checked (NOT CHECKED, exit 3), even beside a
+// failed gate. Any other problem (mismatch, bad denominator, score or cut) exits 1. The score itself never changes the exit code.
 function conclude(rows, gates, problems, stated) {
   const sum = sumOf(rows);
   const pass = ALL_GATES.filter((g) => gates[g] === 'PASS').length;
   const fail = ALL_GATES.filter((g) => gates[g] === 'FAIL').length;
   const unchecked = problems.some((p) => /^(missing|unverified):/.test(p));
-  const invalid = rows.some((r) => r.problem.startsWith('bad-score')) || problems.some((p) => p.startsWith('bad-cut:'));
-  const status = sum >= 90 && !fail && !unchecked && !invalid ? 'APPROVED' : 'NOT APPROVED';
-  const exit = unchecked ? 3 : status !== 'APPROVED' || problems.length ? 1 : 0;
-  const summary = `plan-score: ${fmt(sum)}/100; stated ${stated === null ? 'none' : fmt(stated)}; gates ${pass} PASS ${fail} FAIL; ${status}`;
+  const status = unchecked ? 'NOT CHECKED' : fail ? 'FAIL' : 'PASS';
+  const exit = unchecked ? 3 : fail || problems.length ? 1 : 0;
+  const summary = `plan-score: ${fmt(sum)}/100 (advice; 90 expected); stated ${stated === null ? 'none' : fmt(stated)}; gates ${pass} PASS ${fail} FAIL; hard gates ${status}`;
   return { sum, status, exit, summary };
 }
 
@@ -160,13 +160,16 @@ export function scoreVerdicts(reportText, verdictsText) {
     ...cutting.flatMap((f) => f.bad.map((t) => `bad-cut: ${f.id} ${t}`)),
     ...cutting.filter((f) => !byId.has(f.id)).map((f) => `unverified: ${f.id}`),
   ];
+  const confirmed = (f) => byId.get(f.id) === 'CONFIRMED';
+  // A confirmed finding must be fixed whatever it does to the score, so it is named even when the report cannot be fully checked.
+  const ids = cutting.filter(confirmed).map((f) => f.id);
+  const toFix = ids.length ? [`to fix before the recheck: ${ids.join(', ')}`] : [];
   const finish = (rows, gates, lines) => {
     const problems = [...base.problems, ...errors];
     const { sum, status, exit, summary } = conclude(rows, gates, problems, base.stated);
-    return { rows, sum, stated: base.stated, gates, problems, status, exit, lines: [...problems, ...lines, summary] };
+    return { rows, sum, stated: base.stated, gates, problems, status, exit, lines: [...problems, ...lines, ...toFix, summary] };
   };
   if (errors.length) return finish(base.rows, base.gates, []);
-  const confirmed = (f) => byId.get(f.id) === 'CONFIRMED';
   const restored = [];
   const unnamed = [];
   const rows = base.rows.map((r, k) => {

@@ -275,12 +275,10 @@ test('negative: three agents on every high task in other words fails', () => {
     assert.deepEqual(r.fails, [`FAIL ${file} | old-panel`]);
   }
 });
-test('negative: the plan-lint README that keeps only the tool verdict bar fails', () => {
+test('negative: a plan-lint README that makes a score of 90 the approval rule fails', () => {
   const R = 'tools/plan-lint/README.md';
-  const r = run(root((d) => {
-    fs.mkdirSync(`${d}/tools/plan-lint`, { recursive: true });
-    fs.copyFileSync(`${REPO}/${R}`, `${d}/${R}`);
-    edit(d, R, (t) => t.replace(/The tool prints `APPROVED`.*?\(`method\/plan-judge\.md`\)\./, 'APPROVED needs 90 or more and every gate PASS.'));
-  }));
-  assert.deepEqual(r.fails, [`FAIL ${R} | verdict-word-not-gate`]);
+  const bar = 'APPROVED needs 90 or more and every gate PASS.';
+  appendFails(R, 'old-plan-bar', bar);
+  const r = run(root((d) => edit(d, R, (t) => t.replace('The tool words no approval: the score is advice (`method/plan-judge.md`).', bar))));
+  assert.deepEqual(r.fails, [`FAIL ${R} | score-advice`, `FAIL ${R} | old-plan-bar`]);
 });
