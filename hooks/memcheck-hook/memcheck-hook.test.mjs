@@ -1656,3 +1656,14 @@ test('a release that fails does not stop the release of the other ended calls', 
   assert.deepEqual(ticketsIn(home).map((x) => x.id), ['a-lost']);
   assert.deepEqual(hookRows(home).filter((l) => l.queue !== 'waiting').map((l) => [l.toolUseId, l.queue]), [['toolu_lost', 'release-failed'], ['toolu_lost_too', 'released'], ['toolu_s1', 'denied']]);
 });
+
+test('a wait ends the background work before it wherever it stands in its job, outside quotes', (t) => {
+  const commands = [
+    'npm test & p=$!; if ! wait $p; then echo failed; fi; npm run build',
+    'npm test & if wait $!; then npm run build; fi',
+    'npm test & while ! wait $!; do sleep 1; done; npm run build',
+    'npm test & time wait; npm run build',
+  ];
+  assert.deepEqual(commands.map((c) => [c, needOf(t, bash(c))]), commands.map((c) => [c, 2]));
+  assert.equal(needOf(t, bash('npm test & echo "please wait"; npm run build')), 4, 'a quoted word waits for nothing');
+});

@@ -73,7 +73,7 @@ const JOB_END = /(;|\n|(?<!(?:^|[&|;({=<>\n])[ \t]*)&(?![&>]))/;
 const MOST_PROCS = 4;
 // A group in braces sent to the background: the command that ends it goes with it, whatever the group redirects.
 const BEFORE_GROUP_END = /[;\n]\s*(?=\}(?:&>|>&|[^;&|\n])*&(?![&>]))/g;
-const WAIT = /(?:^|&&|\|\||[{(]|\b(?:do|then|else))\s*wait(?![\w-])/;
+const WAIT = /(?<![^\s(){}<>])wait(?![^\s(){}<>])/; // the word on its own, anywhere in a job: in doubt the work has ended
 const WORD = /(?:"[^"]*"?|'[^']*'?|[^\s"'])+/g;
 // An xargs option whose value is the next word unless it is written against it.
 const XARGS_VALUE = /^(-[0rtpxo]*[adEILnPs]|--(?:arg-file|delimiter|max-args|max-chars|max-procs|process-slot-var))=?(.*)$/;
@@ -108,7 +108,7 @@ function heavyProcs(command, tool) {
   let most = 1;
   for (let i = 0; i < parts.length; i += 2) {
     const job = parts[i].trim();
-    if (WAIT.test(job)) {
+    if (WAIT.test(job.replace(/"[^"]*"?|'[^']*'?/g, '""'))) { // a quoted word waits for nothing
       running = 0;
       for (const loop of loops) loop.waits = true;
     }
