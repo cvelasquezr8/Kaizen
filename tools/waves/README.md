@@ -19,7 +19,7 @@ A file it could read only by guessing is refused, with the line:
 | `Task` | the id is the first word of the cell, without marks or one trailing colon, dot or comma |
 | `State` | `done`, `dropped`, `in progress`, `pending`, `question` or `blocked`; `pending` when there is no column |
 | `Depends` | a list of ids. A column named `Depends on` or `Dependencies` is read the same way |
-| `Detail` | the list of ids after `after` or `depends on`, up to the next full stop, semicolon or end of the cell; `est N min` is the estimate, 60 when absent |
+| `Detail` | the list of ids after `after` or `depends on`, up to the next full stop, semicolon or end of the cell; `est N min` is the estimate (also `est N minutes`, `est N h` for hours, and `est: N` with any of the three units), 60 when absent |
 | `Files` | paths, in the strict format below |
 
 ## Strict format
@@ -42,8 +42,10 @@ Also refused, with exit 1:
 
 - an id in more than one row of the task table, done and dropped rows included; the line names the id and both line numbers;
 - in a `Detail` list after `after` or `depends on`, a `(` that is never closed (`after (T1; T2)`) or a joiner with no id after it (`after T1,`, `after T1 and`); `Build it (after T1)` is read;
-- more than one `est N min` in the `Detail` cell of a task that is not `done` or `dropped`;
-- in a file where no task table is seen, a delimiter row that belongs to no table, such as `|--|--|`; the line names it.
+- in a `Detail` list, ids of the table alone behind the `;` that ends it, up to the next full stop, semicolon or closing parenthesis (`after T1; T2`); `S4 (after T1; est 30 min)` is read;
+- two ids glued by a dot (`T1.T2`, also with code ticks or emphasis marks around each); an id of the table that holds a dot (`T1.2`) is read;
+- more than one estimate in the `Detail` cell of a task that is not `done` or `dropped`, or a number after the word `est` in any other form (`est 2 days`, `est. 30 min`, `est 1 h 30 min`);
+- in a file where no task table is seen, a delimiter row that belongs to no table, such as `|--|--|`; the line names it. A valid table of one column is not such a row.
 
 Two tasks conflict when they name the same path, or one path is a folder that holds the other. `./` is the whole repository and conflicts with every path.
 
@@ -71,13 +73,14 @@ Limits:
 
 - A dependency written without `after` or `depends on` in `Detail` (`needs T1`) is not read.
 - A note in parentheses is not read: a path or an id written only there is not seen.
-- An estimate is read only as `est N min`.
+- A duration written without the word `est` (`30 min`) is not read.
+- Behind the `;` of a list, text that holds any other word is not read, ids included (`after T1; T2 as well`).
 - Letter case counts when paths are compared.
 - Rows glued with no blank line under another table are rows of that table, and are not seen.
 - An example table with `Task` and `Files` in an HTML comment is planned when it is the only one, also if the real table has no `Files` column.
 - A cut-off row with no leading pipe under a piped table is not seen.
 - A table headed `_Task_` or `_Files_` is not a candidate.
 
-Exit codes: 0 printed; 1 a table or cell it cannot read, an unknown dependency id or a cycle (the task or ids are named); 2 usage, unreadable file, no such table, or a cell longer than 10,000 characters.
+Exit codes: 0 printed; 1 a table or cell it cannot read, an unknown dependency id or a cycle (the task or ids are named); 2 usage, unreadable file, no such table (the header line of a table with a `Task` column and no `Files` column is named), or a cell longer than 10,000 characters.
 
 Test: `node --test --test-reporter=tap tools/waves/waves.test.mjs`
