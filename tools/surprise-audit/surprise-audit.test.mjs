@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CATALOG, readRule, mulberry32, nextTime, pick, parseBoard } from './surprise-audit.mjs';
+import { taskHistory } from './evidence.mjs';
 
 const script = fileURLToPath(new URL('./surprise-audit.mjs', import.meta.url));
 const kaizen = path.resolve(path.dirname(script), '..', '..');
@@ -15,7 +16,10 @@ const kaizen = path.resolve(path.dirname(script), '..', '..');
 // wrapper runs a .mjs KAIZEN_CODEX_BIN with the current node, so the real wrapper sits between the tool and the fake.
 const FAKE = [
   "import fs from 'node:fs';",
+  "import path from 'node:path';",
   "const a = process.argv.slice(2);",
+  // What the auditor finds in the folder it is started in, read while it runs.
+  "if (process.env.FAKE_SEEN) { const dir = a[a.indexOf('-C') + 1]; fs.writeFileSync(process.env.FAKE_SEEN, JSON.stringify({ dir, files: treeOf(dir) })); }",
   "fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify(a) + '\\n');",
   "const mode = process.env.FAKE_MODE;",
   "if (mode === 'quota') { console.error(\"ERROR: You've hit your usage limit.\"); process.exit(1); }",
@@ -23,18 +27,28 @@ const FAKE = [
   "if (mode === 'sleep') { fs.writeFileSync(process.env.FAKE_PIDFILE, String(process.pid)); setTimeout(() => process.exit(0), 20000); }",
   "else {",
   "  let brief = ''; try { brief = fs.readFileSync(0, 'utf8'); } catch {}",
-  "  const out = process.env.FAKE_OUT === 'AUTO_PASS' || process.env.FAKE_OUT === 'AUTO_FAIL' ? answerFor(brief, process.env.FAKE_OUT === 'AUTO_FAIL') : process.env.FAKE_OUT;",
+  "  const out = /^AUTO_/.test(process.env.FAKE_OUT) ? answerFor(brief, process.env.FAKE_OUT === 'AUTO_FAIL', process.env.FAKE_OUT === 'AUTO_UNREADABLE') : process.env.FAKE_OUT;",
   "  fs.writeFileSync(a[a.indexOf('-o') + 1], out); console.error('tokens used\\n100'); process.exit(0);",
   "}",
 ].join('\n');
 
-// A complete answer for the brief's own checks: one CHECK line per numbered check, the last one FAIL when asked.
-function answerFor(brief, fail = false) {
+// A complete answer for the brief's own checks: one CHECK line per numbered check, the last one FAIL when asked. With
+// unreadable, the first check could not be opened and every other one fails.
+function answerFor(brief, fail = false, unreadable = false) {
   const n = ((/## Checks\n([\s\S]*?)\n## /.exec(brief.replace(/\r/g, '')) ?? ['', ''])[1].match(/^\d+\. /gm) ?? []).length;
   const lines = Array.from({ length: n }, (_, i) => `CHECK ${i + 1}: ${fail && i === n - 1 ? 'FAIL' : 'PASS'} - STATUS.md:${i + 3} evidence`);
+  if (unreadable) return `${['CHECK 1: UNREADABLE - TODO.md: access denied', ...lines.slice(1).map((l) => l.replace(': PASS', ': FAIL'))].join('\n')}\nVERDICT: FAIL\n`;
   return `${lines.join('\n')}\nVERDICT: ${fail ? 'FAIL' : 'PASS'}\n`;
 }
-const FAKE_WITH_ANSWER = `${FAKE}\n${answerFor.toString()}\n`;
+function treeOf(dir, under = '', out = {}) {
+  for (const e of fs.readdirSync(path.join(dir, under), { withFileTypes: true })) {
+    const rel = under ? `${under}/${e.name}` : e.name;
+    if (e.isDirectory()) treeOf(dir, rel, out);
+    else out[rel] = fs.statSync(path.join(dir, rel)).size > 100000 ? 'big' : fs.readFileSync(path.join(dir, rel), 'utf8');
+  }
+  return out;
+}
+const FAKE_WITH_ANSWER = `${FAKE}\n${answerFor.toString()}\n${treeOf.toString()}\n`;
 const PASS_OUT = 'AUTO_PASS';
 const FAIL_OUT = 'AUTO_FAIL';
 
@@ -1368,4 +1382,283 @@ test('spot: sample draw: a skip counts the undated rows of every item read and s
   assert.match(skip(['--items-root', a.root]), /; 3 done rows hold no date .* Counted over all 2 items read\./);
   // One item read: nothing to say about others.
   assert.match(skip(['--item', a.dir]), /; 1 done row holds no date in its last cell and was left out of the new closes by `--since`\.\s*$/);
+});
+
+// --- the deeper look: a copy of the evidence ---
+function put(dir, rel, text = `${rel}\n`) {
+  const f = path.join(dir, rel);
+  fs.mkdirSync(path.dirname(f), { recursive: true });
+  fs.writeFileSync(f, text);
+}
+const pinned = (root) => ['run', '--item', alphaDir(root), '--task', 'T12', '--seed', '7', '--date', '2026-02-03'];
+// Runs the audit of T12 with its own temp folder, and reads back what the fake auditor found in its working folder.
+function seenRun(root, env = {}, extra = []) {
+  const k = ++n;
+  const scratch = path.join(tmp, `scratch-${k}`);
+  fs.mkdirSync(scratch);
+  const file = path.join(tmp, `seen-${k}.json`);
+  const r = cli([...pinned(root), ...extra], { FAKE_SEEN: file, TEMP: scratch, TMP: scratch, TMPDIR: scratch, ...env });
+  const seen = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null;
+  return { ...r, seen, stayed: fs.readdirSync(scratch).filter((f) => f.startsWith('surprise-audit-')) };
+}
+const briefOf = (root) => fs.readFileSync(path.join(surpriseDir(root), fs.readdirSync(surpriseDir(root)).find((f) => f.endsWith('.brief.md'))), 'utf8');
+const copied = (seen) => Object.keys(seen.files).sort();
+function setRowDetail(root, detail) {
+  const f = path.join(alphaDir(root), 'STATUS.md');
+  fs.writeFileSync(f, fs.readFileSync(f, 'utf8').replace(/^(\| T12 .*)\| detail \|/m, (_, head) => `${head}| ${detail} |`));
+}
+
+test('copy: the auditor works in a copy that holds the listed evidence at its item paths and nothing else', () => {
+  const root = makeRoot();
+  const dir = alphaDir(root);
+  const wanted = ['AUDIT.md', 'FOLLOWUPS.md', 'LESSONS.md', 'METRICS-REPORT.md', 'metrics/ledger.jsonl', 'archived-sessions/INDEX.md', 'handoffs/H1.md', 'handoffs/H2.md', 'audits/T12-validator.md', 'audits/T12-tier.txt', 't12/notes.md', 't12/logs/red.txt'];
+  const others = ['INBOX.md', 'metrics/other.json', 'archived-sessions/s1.md', 'handoffs/old/H0.md', 'handoffs/notes.txt', 'audits/T1-validator.md', 't13/x.md'];
+  for (const rel of [...wanted, ...others]) put(dir, rel);
+  put(dir, 'audits/T12-shot.png', 'PNG\0\0binary');
+  const r = seenRun(root);
+  assert.equal(r.code, 0, r.err);
+  assert.notEqual(path.resolve(r.seen.dir), path.resolve(dir));
+  assert.deepEqual(copied(r.seen), [...wanted, 'STATUS.md', 'TODO.md'].sort());
+  for (const rel of copied(r.seen)) assert.equal(r.seen.files[rel], fs.readFileSync(path.join(dir, rel), 'utf8'), rel);
+  assert.ok(!fs.existsSync(r.seen.dir), 'the copy stays behind');
+  assert.deepEqual(r.stayed, []);
+  const brief = briefOf(root);
+  assert.match(brief, /\(present: T12-tier\.txt, T12-validator\.md\)/);
+  assert.match(brief, /^- audits\/T12-shot\.png: not a text file$/m);
+});
+
+test('copy: plan and report files that name the task, and the item paths written in the board row, come along', () => {
+  const root = makeRoot();
+  const dir = alphaDir(root);
+  setRowDetail(root, 'see docs/where.md, `docs/spec.txt`, sub/ and docs/missing.md; not ../outside.md nor archived-sessions/old-plan.md');
+  for (const rel of ['docs/where.md', 'docs/spec.txt', 'docs/unnamed.md', 'sub/a.md']) put(dir, rel);
+  put(dir, 'plans/MY-PLAN.md', 'for T12.\n');
+  put(dir, 'weekly/Report-1.txt', '(T12)\n');
+  put(dir, 'plans/OTHER-PLAN.md', 'T123, XT12 and T12a\n');
+  for (const rel of ['audits/FINAL-REPORT.md', 'archived-sessions/old-plan.md', 'node_modules/x/plan.md', '.git/PLAN', 'notes/T12.md']) put(dir, rel, 'T12\n');
+  put(root, 'outside.md', 'T12\n');
+  const r = seenRun(root);
+  assert.equal(r.code, 0, r.err);
+  const named = ['docs/spec.txt', 'docs/where.md', 'plans/MY-PLAN.md', 'sub/a.md', 'weekly/Report-1.txt'];
+  assert.deepEqual(copied(r.seen), [...named, 'STATUS.md', 'TODO.md'].sort());
+  const brief = briefOf(root);
+  for (const rel of named) assert.ok(brief.includes(path.join(r.seen.dir, rel)), rel);
+});
+
+test('copy: a sensitive path, a link that leaves the item and a file over 5 MB are left out and listed', () => {
+  const root = makeRoot();
+  const dir = alphaDir(root);
+  const outside = path.join(tmp, `outside-${n}`);
+  put(outside, 'PLAN-far.md', 'T12 hunter2\n');
+  put(dir, 't12/ok.md');
+  put(dir, 't12/.env', 'TOKEN=hunter2\n');
+  put(dir, 't12/deploy.key', 'hunter2\n');
+  put(dir, 't12/node_modules/m.js');
+  put(dir, 'secrets/PLAN-s.md', 'T12 hunter2\n');
+  put(dir, 'notes/n.md');
+  put(dir, 'archived-sessions/s.jsonl', 'T12 hunter2\n');
+  const max = 5 * 1024 * 1024;
+  put(dir, 't12/exact.log', 'a'.repeat(max));
+  put(dir, 't12/over.log', 'a'.repeat(max + 1));
+  put(dir, 'plans/BIG-PLAN.md', `T12 ${'a'.repeat(max)}`);
+  // 'junction' needs no privilege on Windows and is an ordinary directory link elsewhere.
+  for (const [link, target] of [['out', outside], ['in', path.join(dir, 'notes')], ['innocent', path.join(dir, 'secrets')], ['sessions', path.join(dir, 'archived-sessions')]]) fs.symlinkSync(target, path.join(dir, 't12', link), 'junction');
+  const r = seenRun(root);
+  assert.equal(r.code, 0, r.err);
+  assert.deepEqual(copied(r.seen), ['STATUS.md', 'TODO.md', 't12/exact.log', 't12/in/n.md', 't12/ok.md']);
+  const brief = briefOf(root);
+  for (const line of ['t12/.env: sensitive path (env-file)', 't12/deploy.key: sensitive path (private-key)', 'secrets/: sensitive path (secrets-folder)', 't12/innocent/: sensitive path (secrets-folder)', 't12/out/: link that leaves the item', 't12/over.log: over 5 MB', 'plans/BIG-PLAN.md: over 5 MB']) assert.ok(brief.split('\n').includes(`- ${line}`), `${line}\n${brief.slice(brief.indexOf('## Left out'))}`);
+  assert.match(brief, /a check that needs a file left out is answered UNREADABLE/i);
+  assert.ok(fs.existsSync(path.join(outside, 'PLAN-far.md')) && fs.existsSync(path.join(dir, 'secrets', 'PLAN-s.md')), 'removing the copy removed a source file');
+});
+
+test('copy: the brief names the evidence by the copy, says what the copy is, and the report keeps the real folder', () => {
+  const root = makeRoot();
+  const dir = alphaDir(root);
+  put(dir, 'metrics/ledger.jsonl', '{"kind":"task","task":"T12"}\n');
+  put(dir, 'LESSONS.md');
+  const r = seenRun(root);
+  assert.equal(r.code, 0, r.err);
+  const brief = briefOf(root);
+  for (const rel of ['STATUS.md', 'TODO.md', 'metrics/ledger.jsonl', 'archived-sessions/INDEX.md', 'LESSONS.md']) assert.ok(brief.includes(path.join(r.seen.dir, rel)), rel);
+  assert.ok(!brief.includes(dir) && !brief.includes(JSON.stringify(dir).slice(1, -1)), 'the brief names the real folder');
+  assert.match(brief, /copy of the item's evidence, taken when this run started/);
+  assert.match(brief, /history of the item's repository is not in it/);
+  const report = fs.readFileSync(path.join(surpriseDir(root), reports(root)[0]), 'utf8');
+  assert.match(report, /^\| Item \| 100 - Alpha \|$/m);
+  assert.ok(report.split('\n').includes(`| Folder | ${dir} |`), report);
+  assert.ok(/^\| Invocation \| .* -s read-only -C (.*) --skip-git-repo-check /m.exec(report)[1].includes(r.seen.dir));
+  assert.equal(cli(['check', surpriseDir(root)]).code, 0);
+});
+
+test('copy: the copy is removed after a Codex failure and after a timeout', () => {
+  for (const [mode, extra] of [['crash', []], ['sleep', ['--timeout-min', '0.03']]]) {
+    const root = makeRoot();
+    const r = seenRun(root, { FAKE_MODE: mode, FAKE_PIDFILE: path.join(tmp, `pid-copy-${n}.txt`) }, extra);
+    assert.equal(r.code, 1, mode);
+    assert.notEqual(path.resolve(r.seen.dir), path.resolve(alphaDir(root)), mode);
+    assert.ok(!fs.existsSync(r.seen.dir), mode);
+    assert.deepEqual(r.stayed, [], mode);
+  }
+});
+
+test('copy: a Codex fallback rewrites the brief with the real item paths, and report still finishes it', () => {
+  const root = makeRoot();
+  const dir = alphaDir(root);
+  const r = seenRun(root, { FAKE_MODE: 'quota' });
+  assert.equal(r.code, 3, r.err);
+  assert.notEqual(path.resolve(r.seen.dir), path.resolve(dir));
+  assert.ok(!fs.existsSync(r.seen.dir));
+  assert.deepEqual(r.stayed, []);
+  const file = /FALLBACK validator (.+\.brief\.md)/.exec(r.out)[1];
+  const brief = fs.readFileSync(file, 'utf8');
+  for (const rel of ['STATUS.md', 'TODO.md', path.join('metrics', 'ledger.jsonl')]) assert.ok(brief.includes(path.join(dir, rel)), rel);
+  assert.ok(!brief.includes(r.seen.dir));
+  assert.doesNotMatch(brief, /copy/i);
+  const verdict = path.join(tmp, `verdict-copy-${n}.md`);
+  fs.writeFileSync(verdict, answerFor(brief));
+  assert.equal(cli(['report', '--brief', file, '--verdict', verdict, '--vendor', 'validator']).code, 0);
+  assert.equal(cli(['check', surpriseDir(root)]).code, 0);
+});
+
+test('copy: a file that cannot be copied stops the run before the auditor and leaves only the brief', () => {
+  const root = makeRoot();
+  const dir = alphaDir(root);
+  // A folder where a file is read: the one unreadable file every platform allows.
+  fs.mkdirSync(path.join(dir, 'AUDIT.md'));
+  const r = seenRun(root);
+  assert.equal(r.code, 1, r.out + r.err);
+  assert.match(r.err, /^surprise-audit: cannot copy evidence .*AUDIT\.md: /m);
+  assert.equal(r.seen, null, 'the auditor ran');
+  assert.deepEqual(r.stayed, []);
+  assert.deepEqual(fs.readdirSync(surpriseDir(root)).map((f) => f.endsWith('.brief.md')), [true]);
+  assert.equal(ledger(root), '');
+});
+
+// --- the deeper look: the history of the board ---
+function git(dir, ...args) {
+  const r = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=no-hooks', '-c', 'core.autocrlf=false', '-C', dir, ...args], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  return r.stdout.trim();
+}
+
+test('history: the copy holds the commits and lines of STATUS.md that name the task, and nothing else of the history', () => {
+  const root = makeRoot();
+  const board = path.join(alphaDir(root), 'STATUS.md');
+  const change = (from, to, subject) => {
+    if (from) fs.writeFileSync(board, fs.readFileSync(board, 'utf8').replace(from, to));
+    else fs.appendFileSync(path.join(alphaDir(root), 'TODO.md'), `${subject}\n`);
+    git(root, 'commit', '-q', '-am', subject);
+    return git(root, 'rev-parse', 'HEAD');
+  };
+  git(root, 'init', '-q');
+  git(root, 'add', '.');
+  git(root, 'commit', '-q', '-m', 'Add the boards');
+  const first = git(root, 'rev-parse', 'HEAD');
+  const second = change('| detail | 2026-01-12 |', '| reworded | 2026-01-12 |', 'Reword the twelfth row');
+  const third = change('| T1 Task 1 |', '| T1 Task one |', 'Rename the first row');
+  const fourth = change(null, null, 'Touch the log only');
+  const r = seenRun(root);
+  assert.equal(r.code, 0, r.err);
+  const history = r.seen.files['STATUS-history.txt'];
+  assert.ok(history, copied(r.seen).join(', '));
+  assert.match(history, new RegExp(`^commit ${second} \\d{4}-\\d\\d-\\d\\d Reword the twelfth row\\n-\\| T12 Task 12 \\|.*\\| detail \\|.*\\n\\+\\| T12 Task 12 \\|.*\\| reworded \\|`, 'm'));
+  assert.match(history, new RegExp(`^commit ${first} .* Add the boards\\n\\+\\| T12 `, 'm'));
+  for (const no of [third, fourth, 'T1 Task', '@@', 'diff --git', '+++', '---']) assert.ok(!history.includes(no), `${no}\n${history}`);
+  const brief = briefOf(root);
+  assert.ok(brief.includes(path.join(r.seen.dir, 'STATUS-history.txt')));
+  assert.doesNotMatch(brief, /history is not available/);
+});
+
+test('history: without a repository no history file is made and the brief says what to answer', () => {
+  const root = makeRoot();
+  const r = seenRun(root);
+  assert.equal(r.code, 0, r.err);
+  assert.ok(!('STATUS-history.txt' in r.seen.files));
+  assert.match(briefOf(root), /history is not available: a check that needs it is answered UNREADABLE/);
+});
+
+const RAW_LOG = ['commit aaa 2026-01-02 close', 'diff --git a/STATUS.md b/STATUS.md', 'index 1..2 100644', '--- a/STATUS.md', '+++ b/STATUS.md', '@@ -5 +5 @@ under T12', '-| T12 old |', '+| T12 new |', '@@ -9 +9,2 @@', '-| T123 x |', '+-- a rule about T12', '+| T12.5 |', 'commit bbb 2026-01-03 other T12', 'diff --git a/STATUS.md b/STATUS.md', '@@ -1 +1 @@', '-| T1 |', '+| T1 b |', ''].join('\n');
+const FILTERED_LOG = 'commit aaa 2026-01-02 close\n-| T12 old |\n+| T12 new |\n+-- a rule about T12\n+| T12.5 |\n';
+function fakeRunner(answer) {
+  const calls = [];
+  return { calls, run: (...c) => { calls.push(c); return answer; } };
+}
+
+test('history: a WSL share is read by git inside the distro, with an argument array and no shell', () => {
+  const cases = [['\\\\wsl.localhost\\Ubuntu\\home\\u\\items\\000 - X $HOME', 'Ubuntu', '/home/u/items/000 - X $HOME'], ['\\\\wsl$\\Debian\\srv\\i', 'Debian', '/srv/i'], ['//wsl.localhost/Ubuntu/home/u/i', 'Ubuntu', '/home/u/i']];
+  for (const [dir, distro, inside] of cases) {
+    const fk = fakeRunner({ status: 0, stdout: RAW_LOG });
+    assert.equal(taskHistory(dir, 'T12', { run: fk.run }), FILTERED_LOG, dir);
+    const [[command, args, options]] = fk.calls;
+    assert.equal(command, 'wsl');
+    assert.deepEqual(args.slice(0, 7), ['-d', distro, '--exec', 'git', '-C', inside, 'log']);
+    assert.deepEqual(args.slice(-2), ['--', 'STATUS.md']);
+    assert.ok(args.includes('-p') && args.includes('-U0'));
+    assert.equal(options.timeout, 60000);
+    assert.ok(!options.shell);
+  }
+});
+
+test('history: a normal folder is read by git in that folder', () => {
+  const fk = fakeRunner({ status: 0, stdout: RAW_LOG });
+  assert.equal(taskHistory(path.join(tmp, 'somewhere'), 'T12', { run: fk.run }), FILTERED_LOG);
+  const [[command, args, options]] = fk.calls;
+  assert.equal(command, 'git');
+  assert.deepEqual(args.slice(0, 3), ['-C', path.join(tmp, 'somewhere'), 'log']);
+  // Not a working folder: a program there would be run in git's place on Windows.
+  assert.equal(options.cwd, undefined);
+  assert.equal(options.timeout, 60000);
+  assert.ok(!options.shell);
+});
+
+test('history: git missing, failing, timing out or with nothing to show gives no history', () => {
+  const missing = Object.assign(new Error('spawn git ENOENT'), { code: 'ENOENT' });
+  const slow = Object.assign(new Error('spawnSync git ETIMEDOUT'), { code: 'ETIMEDOUT' });
+  for (const answer of [{ error: missing, status: null }, { status: 128, stdout: '' }, { error: slow, status: null, stdout: RAW_LOG }, { status: 0, stdout: '' }]) {
+    assert.equal(taskHistory(tmp, 'T12', { run: fakeRunner(answer).run }), null, JSON.stringify(answer.status));
+  }
+});
+
+// --- the deeper look: evidence that could not be opened ---
+test('unreadable answer: one UNREADABLE check makes the run an ERROR with the reason, no escaped row and no board row', () => {
+  const root = makeRoot();
+  const r = cli(runArgs(root), { FAKE_OUT: 'AUTO_UNREADABLE' });
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.err, /check 1 could not be read: TODO\.md: access denied/);
+  assert.match(r.err, /no ledger row written/);
+  const text = fs.readFileSync(path.join(surpriseDir(root), reports(root)[0]), 'utf8');
+  assert.match(text, /^\| Verdict \| ERROR \|/m);
+  assert.match(text, /^- CHECK 1: UNREADABLE - TODO\.md: access denied/m);
+  assert.equal(ledger(root), '');
+  assert.doesNotMatch(r.out, /🆕/);
+});
+
+test('unreadable answer: report and check follow the same rule', () => {
+  const root = makeRoot();
+  const brief = /FALLBACK validator (.+\.brief\.md)/.exec(cli(runArgs(root), { FAKE_MODE: 'quota' }).out)[1];
+  const verdict = path.join(tmp, `verdict-unreadable-${n}.md`);
+  fs.writeFileSync(verdict, answerFor(fs.readFileSync(brief, 'utf8'), false, true));
+  const r = cli(['report', '--brief', brief, '--verdict', verdict, '--vendor', 'validator']);
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.err, /check 1 could not be read: TODO\.md: access denied/);
+  assert.equal(ledger(root), '');
+  const [rep] = reports(root);
+  const file = path.join(surpriseDir(root), rep);
+  const index = path.join(surpriseDir(root), 'INDEX.md');
+  assert.equal(cli(['check', surpriseDir(root)]).code, 1);
+  fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('| Verdict | ERROR |', '| Verdict | PASS |'));
+  fs.writeFileSync(index, fs.readFileSync(index, 'utf8').replace('| ERROR |', '| PASS |'));
+  const c = cli(['check', surpriseDir(root)]);
+  assert.equal(c.code, 1);
+  assert.match(c.out, /Verdict PASS is not what the auditor output gives \(ERROR\)/);
+});
+
+test('unreadable answer: the brief offers UNREADABLE and keeps missing evidence a FAIL', () => {
+  const root = makeRoot();
+  assert.equal(cli(runArgs(root)).code, 0);
+  const brief = briefOf(root);
+  assert.match(brief, /`CHECK n: UNREADABLE - <what and why>`/);
+  assert.match(brief, /Missing evidence is FAIL\./);
+  assert.doesNotMatch(brief, /Missing or unreadable/);
 });
