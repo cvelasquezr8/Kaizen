@@ -1,7 +1,10 @@
 #!/usr/bin/env node
-// One command for every check and every test file of a repository, one file at a time, each in its own process. Before a test file
-// starts it waits for its turn in the machine-wide RAM queue (tools/memcheck/ramqueue.mjs), like any other heavy work, and holds the
-// lease until the file ends. A test file that fails is run once more at the end: passing then makes it a flake, not a failure.
+// One command for every check and every test file of a repository, one file at a time, each in its own process. Before the first test
+// file it waits for its turn in the machine-wide RAM queue (tools/memcheck/ramqueue.mjs), like any other heavy work, and keeps the
+// lease for all the test files: a new turn for each one spaces them by the admission grace and puts each at the back of the queue.
+// Before each later file the lease is given back, and a new turn awaited, when it is gone, its session is paused, memory no longer
+// covers the need or another session has waited too long. A test file that fails is run once more at the end: passing then makes it
+// a flake, not a failure.
 // Usage: node suite.mjs [--root <dir>] [--only <glob>] [--list] [--timeout <seconds>]
 // Exit: 0 no check and no test file failed (a flake alone included), 1 one failed, 2 bad arguments, a --test option in NODE_OPTIONS
 // or nothing to run.
@@ -9,10 +12,12 @@ import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { enqueue, pollMs, remove, sleep, tryAdmit } from '../memcheck/ramqueue.mjs';
+import { enqueue, pollMs, ramMeasure, remove, reservedGb, sleep, tryAdmit, view, withReservation } from '../memcheck/ramqueue.mjs';
+import { pauseOf, readTurns } from '../memcheck/turns.mjs';
 
 const USAGE = 'usage: node tools/suite/suite.mjs [--root <dir>] [--only <glob>] [--list] [--timeout <seconds>]';
 const NEED_GB = 6; // one test run, as in memcheck
+const WAITER_LIMIT_MS = 60000; // another session waiting longer than this for its turn takes it before the next file
 const DEFAULT_TIMEOUT_S = 1200;
 const MAX_TIMEOUT_S = 2147483; // the longest delay setTimeout can hold
 const WIN = process.platform === 'win32';
@@ -108,6 +113,8 @@ const reasonOf = (r) => ({
   session: 'this session already holds a heavy-work lease',
   memory: `memory is low (${r.reading?.freeGb} GB free, needs ${NEED_GB} GB${r.reading?.reservedGb ? `, ${r.reading.reservedGb} GB reserved for new jobs` : ''})`,
   paused: 'the session coordinator paused this session',
+  lost: 'the lease is no longer in the queue',
+  waiter: `another session has waited more than ${WAITER_LIMIT_MS / 1000} s`,
   gone: 'the waiting ticket was pruned, queuing again',
 }[r.why] ?? r.why);
 
@@ -142,6 +149,38 @@ function waitTurn(file, root) {
   }
 }
 
+// Why the lease may no longer serve the next file, as reasonOf reads it, or null when it may. A check that cannot be made never
+// blocks work: the file runs under the lease already held.
+function lostTurn(id, file) {
+  let failed = 'RAM queue unavailable';
+  try {
+    const snap = view();
+    const mine = snap.held.find((t) => t.id === id);
+    if (!mine) return { why: 'lost' };
+    if (pauseOf(readTurns().sessions, mine.session)) return { why: 'paused' };
+    failed = 'memory measurement failed';
+    // judged as the queue judges an admission: what other jobs just admitted have not allocated yet is not free
+    const reading = withReservation(ramMeasure(NEED_GB), NEED_GB, reservedGb(snap.held.filter((t) => t !== mine), snap.time));
+    if (!reading.ok) return { why: 'memory', reading };
+    const theirs = (t) => !mine.session || t.session !== mine.session; // tickets without a session id are not one session
+    return snap.waiting.some((t) => theirs(t) && snap.time - t.enqueuedAt > WAITER_LIMIT_MS) ? { why: 'waiter' } : null;
+  } catch (e) {
+    console.log(`${failed}, running ${file} anyway: ${e.message}`);
+    return null;
+  }
+}
+
+// The lease the next file runs under: the one held while it may still serve, else a new turn. Null as from waitTurn.
+function turnFor(lease, file, root) {
+  if (lease) {
+    const lost = lostTurn(lease, file);
+    if (!lost) return lease;
+    console.log(`new turn for ${file}: ${reasonOf(lost)}`);
+    remove(lease);
+  }
+  return waitTurn(file, root);
+}
+
 const seconds = (since) => `${((Date.now() - since) / 1000).toFixed(1)}s`;
 const failure = (r, started, timeout) => (r.timedOut ? `timeout after ${timeout}s` : `exit ${r.code}, ${seconds(started)}`);
 
@@ -169,19 +208,15 @@ async function runCheck(file, opts) {
   return verdict;
 }
 
-// True when the test file passed.
-async function runTest(file, opts) {
-  const ticket = waitTurn(file, opts.root);
-  try {
-    const started = Date.now(); // the time limit counts from here, not from the start of the wait
-    const r = await runNode([RUN_FILE, path.join(opts.root, file)], opts);
-    const passed = r.code === 0 && !r.timedOut;
-    console.log(passed ? `ok ${file} (${seconds(started)})` : `FAIL ${file} (${failure(r, started, opts.timeout)})`);
-    if (!passed) printTail(r.output);
-    return passed;
-  } finally {
-    if (ticket) remove(ticket);
-  }
+// True when the test file passed. turn.lease is the ticket the whole run keeps; the caller removes it at the end.
+async function runTest(file, opts, turn) {
+  turn.lease = turnFor(turn.lease, file, opts.root);
+  const started = Date.now(); // the time limit counts from here, not from the start of the wait
+  const r = await runNode([RUN_FILE, path.join(opts.root, file)], opts);
+  const passed = r.code === 0 && !r.timedOut;
+  console.log(passed ? `ok ${file} (${seconds(started)})` : `FAIL ${file} (${failure(r, started, opts.timeout)})`);
+  if (!passed) printTail(r.output);
+  return passed;
 }
 
 const counted = (label, files) => `${label} ${files.length}${files.length ? `: ${files.join(', ')}` : ''}`;
@@ -220,12 +255,17 @@ async function main(argv) {
   const verdicts = [];
   for (const file of checks) verdicts.push(await runCheck(file, opts));
   const failedOnce = [];
-  for (const file of tests) if (!(await runTest(file, opts))) failedOnce.push(file);
   const failed = [];
   const flaky = [];
-  for (const file of failedOnce) {
-    console.log(`rerun ${file}`);
-    ((await runTest(file, opts)) ? flaky : failed).push(file);
+  const turn = { lease: null };
+  try {
+    for (const file of tests) if (!(await runTest(file, opts, turn))) failedOnce.push(file);
+    for (const file of failedOnce) {
+      console.log(`rerun ${file}`);
+      ((await runTest(file, opts, turn)) ? flaky : failed).push(file);
+    }
+  } finally {
+    if (turn.lease) remove(turn.lease);
   }
 
   const count = (verdict) => verdicts.filter((v) => v === verdict).length;

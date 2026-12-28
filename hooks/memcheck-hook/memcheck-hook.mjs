@@ -10,6 +10,8 @@
 // Admitted: exit 0 with no output (one stderr note, "waited Ns in the RAM queue", when it had to wait). A subagent launch only passes the
 // gate; a foreground Bash or PowerShell command keeps a lease until the memcheck-release hook ends it. Not admitted within the wait budget:
 // the ticket is removed and the call is denied with the queue position, who holds leases, the last reading and the heaviest processes.
+// One shell command that starts several heavy processes at once (xargs -P, "a & b", a background job in a loop) needs the memory of
+// each one, so its need is multiplied by their number, up to 8.
 // A deny for low memory also says what to do about it: start coordinating when no live coordinator exists (the wait then ends after
 // 120 s of low measurements, not 540 s, so coordination starts while the shortage is fresh), else tell the coordinator.
 // The wait is one 540 s budget (the hook timeout is 600 s). When less than one measurement's time is left (10 s plus 1 s), the hook stops
@@ -20,6 +22,9 @@
 // The ticket keeps the tool name, the folder and the matched keyword (for example "npm test"), never the command line.
 // PreToolUse hooks run side by side, and a call another one denies never runs, so no PostToolUse hook would end its lease. The run
 // log shows that deny: a call it names takes no turn, and a lease of this session that it names is given back when it holds a call up.
+// A denial that writes no run row, and any release hook that never ran, still leave the call's result in the session's transcripts:
+// such a lease is given back too, when it holds a call up. A foreground call with any result is over; a background call answers at
+// once and goes on, so only an error result says that it never started.
 // Every call leaves one run line (logs/runs.jsonl under the guard home, through logRun) when the process ends, whatever the verdict, so a
 // hook that stays silent still shows it ran; a call that reached the queue adds the outcome (queue: admitted, denied, denied-elsewhere
 // or open), the time waited and, for an open outcome, the reason (the error message), or, for a denied one, the cause (paused,
@@ -50,6 +55,56 @@ const HEAVY = [
 // a "$" that does not start a variable name (Bash runs what "$(...)" and "${ ...; }" hold), a typographic quote (PowerShell closes a
 // string on U+2018 to U+201F), and in a bare word "%" or "@" (PowerShell stops parsing at --% and splats or opens a text block at @).
 const TURNS_COMMAND = /^node[ \t]+(?!["']?-)(?:'[^'\r\n\u2018-\u201F]*\/turns\.mjs'|"(?:[^"`\\$\r\n\u2018-\u201F]|\$(?=\w))*\/turns\.mjs"|(?:\$(?=\w)|[\w./:~-])*\/turns\.mjs)[ \t]+(?:show|claim|set|clear|release)(?:[ \t]+(?:'[^'\r\n\u2018-\u201F]*'|"(?:[^"`\\$\r\n\u2018-\u201F]|\$(?=\w))*"|(?:\$(?=\w)|[\w./:=+,~-])+))*$/;
+// Operators inside quotes and comments separate nothing, and an escaped operator is plain text.
+const QUOTED = {
+  Bash: /\\[\s\S]|'[^']*'?|"(?:\\[\s\S]|[^"\\])*"?|(?<![^\s;&|(])#[^\n]*/g,
+  PowerShell: /`[\s\S]|'[^']*'?|"(?:`[\s\S]|[^"`])*"?|(?<![^\s;&|(])#[^\n]*/g,
+};
+const bareOf = (command, tool) => command.replace(QUOTED[tool], (found) => {
+  if (found[0] === '#') return '';
+  if (found[0] === '\\' || found[0] === '`') return /\w/.test(found[1]) ? found : '  '; // a Windows path keeps its letters
+  return found.replace(/[&;|\r\n]/g, ' ');
+});
+// A job ends at ";", at a newline or at a single "&", which also sends it to the background. An "&" that is part of "&&", of a
+// redirection or of "|&" is none of these, and one that opens a command is PowerShell's call operator.
+const JOB_END = /(;|\n|(?<!(?:^|[&|;({=<>\n])[ \t]*)&(?![&>]))/;
+const XARGS_PROCS = /(?:^|\s)(?:-[0rtx]*P\s*|--max-procs(?:=|\s+))(\d+)/;
+const UNCOUNTED_PROCS = 4; // assumed where the text sets no number: xargs -P 0 (no limit) and a background job in a loop
+const MOST_PROCS = 8;
+
+// The processes an xargs of this job runs at once, when what it runs is heavy.
+function xargsProcs(job) {
+  for (const part of job.split('|')) {
+    const at = part.search(/\bxargs\b/);
+    if (at < 0) continue;
+    const args = part.slice(at);
+    const heavyAt = Math.min(...HEAVY.map((re) => re.exec(args)?.index ?? Infinity));
+    const procs = heavyAt === Infinity ? undefined : XARGS_PROCS.exec(args.slice(0, heavyAt))?.[1];
+    if (procs !== undefined) return Number(procs) || UNCOUNTED_PROCS;
+  }
+  return 1;
+}
+
+// The most heavy processes a shell command has running at once, as far as its text tells.
+function heavyProcs(command, tool) {
+  const parts = bareOf(command, tool).split(JOB_END); // job, end, job, end, ..., job
+  let loops = 0; // the "do ... done" blocks around the job
+  let running = 0; // heavy processes left in the background
+  let most = 1;
+  for (let i = 0; i < parts.length; i += 2) {
+    const job = parts[i].trim();
+    if (/^done\b/.test(job)) loops--;
+    else if (/^do\b(?!\s*\{)/.test(job)) loops++; // "do {" is PowerShell's do-while, which has no "done"
+    if (job === 'wait') running = 0;
+    if (!HEAVY.some((re) => re.test(job))) continue;
+    const background = parts[i + 1] === '&';
+    const procs = xargsProcs(job) * (background && loops > 0 ? UNCOUNTED_PROCS : 1);
+    most = Math.max(most, running + procs);
+    if (background) running += procs;
+  }
+  return Math.min(most, MOST_PROCS);
+}
+
 const deadline = Date.now() + waitBudgetMs();
 const MIN_MEASURE_WINDOW_MS = MEASURE_TIMEOUT_MS + 1000; // a real measurement may take up to 10 s: less time than this is not enough for one
 
@@ -131,7 +186,8 @@ function needOverrides() {
 
 // The command text of a shell call, or the description of a subagent launch. Used here only to pick the need; never stored.
 const matchText = isShell ? command : String(input.tool_input?.description ?? '');
-const needGb = needOverrides().find((o) => o.re.test(matchText))?.gb ?? Number(defaultNeed);
+const oneNeedGb = needOverrides().find((o) => o.re.test(matchText))?.gb ?? Number(defaultNeed);
+const needGb = oneNeedGb * (keyword ? heavyProcs(command, input.tool_name) : 1);
 
 const seconds = (ms) => Math.round(ms / 1000);
 
@@ -205,27 +261,35 @@ function denyReason(position, last, why) {
 
 const denyPaused = (pause) => deny('paused', pauseReason(pause));
 
-const RUN_LOG_TAIL_BYTES = 1024 * 1024; // bounds each look: a deny row of a live call is at the very end of the log
+const TAIL_BYTES = 1024 * 1024; // bounds each look: what says that a live call is over is at the very end of a log or a transcript
 
-// Which of these tool_use_ids another hook denied, from the end of the run log. Only a real deny counts: a deny that is merely
-// logged answers allow, and the call runs. Never throws: a log that is missing or cannot be read says that nothing was denied.
-function deniedElsewhere(ids) {
-  const denied = new Set();
+// The lines of the end of a file, the first of them maybe cut in the middle. Never throws: a file that is missing or cannot be
+// read has none.
+function tailLines(file) {
   let fd;
   try {
-    fd = fs.openSync(path.join(guardHome(), 'logs', 'runs.jsonl'), 'r');
+    fd = fs.openSync(file, 'r');
     const { size } = fs.fstatSync(fd);
-    const tail = Buffer.alloc(Math.min(size, RUN_LOG_TAIL_BYTES));
+    const tail = Buffer.alloc(Math.min(size, TAIL_BYTES));
     const read = fs.readSync(fd, tail, 0, tail.length, size - tail.length);
-    for (const line of tail.toString('utf8', 0, read).split('\n')) {
-      if (!line.includes('"deny"')) continue;
-      try {
-        const row = JSON.parse(line);
-        if (row.verdict === 'deny' && row.component !== 'memcheck-hook' && ids.includes(row.toolUseId)) denied.add(row.toolUseId);
-      } catch { /* a damaged line, or the first one of the tail, cut in the middle */ }
-    }
-  } catch { /* nothing to read */ } finally {
+    return tail.toString('utf8', 0, read).split('\n');
+  } catch {
+    return [];
+  } finally {
     if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+
+// Which of these tool_use_ids another hook denied, from the end of the run log. Only a real deny counts: a deny that is merely
+// logged answers allow, and the call runs. A log that is missing or cannot be read says that nothing was denied.
+function deniedElsewhere(ids) {
+  const denied = new Set();
+  for (const line of tailLines(path.join(guardHome(), 'logs', 'runs.jsonl'))) {
+    if (!line.includes('"deny"')) continue;
+    try {
+      const row = JSON.parse(line);
+      if (row.verdict === 'deny' && row.component !== 'memcheck-hook' && ids.includes(row.toolUseId)) denied.add(row.toolUseId);
+    } catch { /* a damaged line, or the first one of the tail, cut in the middle */ }
   }
   return denied;
 }
@@ -238,12 +302,64 @@ function leaveDenied() {
   process.exit(0);
 }
 
-// A deny that came after the admission left a lease nothing will end, and it holds up every later call of its session. Only this
-// session's leases: another one may run under another profile, with another log. A queue failure changes nothing: the wait goes on.
-function releaseDeniedLeases() {
+// The transcripts that can hold the result of a call of this session, each with the leases it is read for: the main one and the
+// one the input names for every lease, a subagent's only for the leases admitted before it was last written. The input of a
+// subagent may name its own file, in the folder beside the main transcript.
+function transcriptsFor(leases) {
+  const named = input.transcript_path;
+  if (typeof named !== 'string' || !named) return [];
+  const session = /^[\w-]+$/.test(input.session_id ?? '') ? input.session_id : null; // it becomes part of a path
+  const dir = path.dirname(named);
+  const fromSubagent = session && path.basename(dir) === 'subagents' && path.basename(path.dirname(dir)) === session;
+  const main = fromSubagent ? path.join(dir, '..', '..', `${session}.jsonl`) : named;
+  const files = new Map([[named, leases], [main, leases]]);
+  if (!session) return [...files];
+  const folder = path.join(path.dirname(main), session, 'subagents');
+  let names = [];
+  try { names = fs.readdirSync(folder); } catch { /* no subagent ran */ }
+  for (const name of names) {
+    const file = path.join(folder, name);
+    if (!/^agent-.*\.jsonl$/.test(name) || files.has(file)) continue;
+    try {
+      const { mtimeMs } = fs.statSync(file);
+      const since = leases.filter((t) => mtimeMs >= t.admittedAt);
+      if (since.length) files.set(file, since);
+    } catch { /* removed meanwhile */ }
+  }
+  return [...files];
+}
+
+// Which calls of these leases are over, by their result in a transcript. Only the fields of a parsed result count: transcripts
+// quote other ids inside results, and rows of other types repeat the blocks of older turns.
+function endedCalls(leases) {
+  const ended = new Set();
+  for (const [file, wanted] of transcriptsFor(leases)) {
+    for (const line of tailLines(file)) {
+      if (!line.includes('"tool_result"')) continue;
+      try {
+        const row = JSON.parse(line);
+        if (row.type !== 'user' || !Array.isArray(row.message?.content)) continue;
+        for (const block of row.message.content) {
+          if (block?.type !== 'tool_result') continue;
+          const lease = wanted.find((t) => t.toolUseId === block.tool_use_id);
+          if (lease && (!lease.background || block.is_error === true)) ended.add(lease.toolUseId);
+        }
+      } catch { /* a damaged line, or the first one of the tail, cut in the middle */ }
+    }
+  }
+  return ended;
+}
+
+// A call that was denied after the admission, or that ended with no release hook, left a lease nothing will end, and it holds up
+// every later call of its session. Only this session's leases: another one may run under another profile, with another log and
+// other transcripts. A queue failure changes nothing: the wait goes on.
+function releaseEndedLeases() {
   try {
-    const ids = view().held.filter((t) => t.session === ticket.session && t.toolUseId).map((t) => t.toolUseId);
-    if (ids.length) for (const id of deniedElsewhere(ids)) releaseLease(id);
+    const leases = view().held.filter((t) => t.session === ticket.session && t.toolUseId);
+    if (!leases.length) return;
+    const over = deniedElsewhere(leases.map((t) => t.toolUseId));
+    for (const id of endedCalls(leases)) over.add(id);
+    for (const id of over) releaseLease(id);
   } catch { /* the next attempt reports a queue that cannot be used */ }
 }
 
@@ -318,7 +434,7 @@ function gate() {
     }
     if (r.why === 'withdrawn') leaveDenied();
     if (r.why === 'paused') return denyPaused(r.pause);
-    if (r.why === 'session') releaseDeniedLeases();
+    if (r.why === 'session') releaseEndedLeases();
     // A measurement that failed with no reading yet is a failure of the check itself, not a reason to block. One that failed because
     // the time ran out is not: the call goes on to the deny below.
     if (r.why === 'measure-error' && !last && Date.now() < deadline && !/out of time/.test(r.error.message)) {

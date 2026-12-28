@@ -1442,3 +1442,188 @@ fs.rmSync = function (file, ...rest) {
   const rows = hookRows(home).filter((l) => l.queue !== 'waiting');
   assert.deepEqual(rows.map((l) => [l.toolUseId, l.queue, l.released]), [['toolu_lost', 'released', undefined], ['toolu_s1', 'admitted', 1]], fs.readFileSync(runLog(home), 'utf8'));
 });
+
+// ---- a lease whose call already has its result in a transcript ---------------------------------------------------------
+
+const DENIAL = 'Permission for this command was denied by a built-in Claude Code safety check';
+const resultRow = (id, { error = false, content = error ? DENIAL : 'done', type = 'user' } = {}) => JSON.stringify({
+  type, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content, ...(error ? { is_error: true } : {}) }] },
+});
+const writeRows = (file, ...lines) => {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, lines.map((line) => `${line}\n`).join(''));
+  return file;
+};
+// The transcripts of session s1 as the app lays them out: the main one, and one file for each subagent in a folder beside it.
+const transcriptsIn = (home) => ({
+  main: path.join(home, 'projects', 's1.jsonl'),
+  agent: (id) => path.join(home, 'projects', 's1', 'subagents', `agent-${id}.jsonl`),
+});
+const waitingCall = (home, transcript) => run({ ...call('s1'), transcript_path: transcript }, ['--need', '0'], withEnv(home, { KAIZEN_MEMCHECK_DEADLINE_MS: '5000' }));
+const stays = (home, transcript, name) => {
+  assert.match(reasonOf(run({ ...call('s1'), transcript_path: transcript }, ['--need', '0'], withEnv(home, { KAIZEN_MEMCHECK_DEADLINE_MS: '800' }))), /this session already runs heavy work/, name);
+  assert.equal(ticketsIn(home).filter((x) => x.toolUseId === 'toolu_old').length, 1, name);
+};
+const released = (home, transcript, name) => {
+  const r = waitingCall(home, transcript);
+  assert.equal(r.status, 0, `${name}: ${r.stderr}`);
+  assert.equal(r.stdout, '', name);
+  assert.deepEqual(ticketsIn(home).map((x) => x.toolUseId), ['toolu_s1'], name);
+  assert.deepEqual(hookRows(home).filter((l) => l.queue !== 'waiting').map((l) => [l.toolUseId, l.queue, l.released]), [['toolu_old', 'released', undefined], ['toolu_s1', 'admitted', 1]], name);
+};
+const held = (t, over) => {
+  const home = freshHome(t);
+  lease(home, 'a-old', 'toolu_old', over);
+  return { home, ...transcriptsIn(home) };
+};
+
+test('a foreground lease whose call has any result in the transcript is given back: denied or finished', (t) => {
+  for (const [name, error] of [['denied', true], ['finished', false]]) {
+    const { home, main } = held(t);
+    writeRows(main, resultRow('toolu_old', { error }));
+    released(home, main, name);
+  }
+});
+
+test('a foreground lease with no result stays', (t) => {
+  const { home, main } = held(t);
+  writeRows(main, resultRow('toolu_other', { error: true }), JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'toolu_old', name: 'Bash' }] } }));
+  stays(home, main);
+});
+
+test('a background lease stays after its first answer, and is given back when the result is an error', (t) => {
+  const ran = held(t, { background: true });
+  writeRows(ran.main, resultRow('toolu_old', { content: 'Command running in background' }));
+  stays(ran.home, ran.main);
+  const denied = held(t, { background: true });
+  writeRows(denied.main, resultRow('toolu_old', { error: true }));
+  released(denied.home, denied.main, 'error');
+});
+
+test('an id only quoted inside another result, or in a row of another type, gives nothing back', (t) => {
+  const { home, main } = held(t);
+  writeRows(main,
+    resultRow('toolu_other', { content: `{"type":"tool_result","tool_use_id":"toolu_old"} ${DENIAL}` }),
+    resultRow('toolu_other', { content: [{ type: 'tool_result', tool_use_id: 'toolu_old', is_error: true }] }),
+    resultRow('toolu_old', { error: true, type: 'api-request-blob' }),
+    resultRow('toolu_old', { error: true, type: 'assistant' }),
+    JSON.stringify({ type: 'user', message: { content: 'the call toolu_old has a "tool_result"' } }),
+    'null');
+  stays(home, main);
+});
+
+test('a result in a subagent transcript of the session is read, whichever transcript the hook input names', (t) => {
+  for (const [name, holds, named] of [
+    ['a subagent file, main input', 'b', 'main'],
+    ['the main file, subagent input', 'main', 'a'],
+    ['another subagent file, subagent input', 'b', 'a'],
+    ['the own subagent file', 'a', 'a'],
+  ]) {
+    const paths = held(t);
+    const file = (key) => (key === 'main' ? paths.main : paths.agent(key));
+    for (const key of ['main', 'a', 'b']) writeRows(file(key), ...(key === holds ? [resultRow('toolu_old', { error: true })] : []));
+    released(paths.home, file(named), name);
+  }
+});
+
+test('a subagent transcript last written before the lease was admitted is not read', (t) => {
+  const { home, main, agent: sub } = held(t);
+  writeRows(main);
+  writeRows(sub('a'), resultRow('toolu_old', { error: true }));
+  const before = new Date(Date.now() - 3600000);
+  fs.utimesSync(sub('a'), before, before);
+  stays(home, main);
+});
+
+test('a lease of another session is kept, whatever a transcript says about its call', (t) => {
+  const { home, main } = held(t, { session: 'other' });
+  lease(home, 'b-own', 'toolu_own');
+  writeRows(main, resultRow('toolu_old', { error: true }), resultRow('toolu_own'));
+  const r = waitingCall(home, main);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(ticketsIn(home).map((x) => x.toolUseId), ['toolu_old', 'toolu_s1']);
+});
+
+test('a missing, damaged or unreadable transcript neither blocks nor gives a lease back', (t) => {
+  for (const [name, make] of [
+    ['missing', () => {}],
+    ['damaged', (main) => writeRows(main, resultRow('toolu_old', { error: true }).slice(0, -3), '{')],
+    ['a folder', (main) => fs.mkdirSync(main, { recursive: true })],
+  ]) {
+    const { home, main } = held(t);
+    make(main);
+    stays(home, main, name);
+  }
+  for (const transcript of [undefined, 42]) {
+    const { home } = held(t);
+    stays(home, transcript, String(transcript));
+  }
+});
+
+test('a damaged line does not hide a later result', (t) => {
+  const { home, main } = held(t);
+  writeRows(main, '{"type":"user","message":{"content":[{"type":"tool_result"', resultRow('toolu_old', { error: true }));
+  released(home, main, 'damaged first');
+});
+
+test('only the last 1 MiB of a transcript is read', (t) => {
+  const filler = 'x'.repeat(1024 * 1024);
+  const before = held(t);
+  writeRows(before.main, resultRow('toolu_old', { error: true }), filler);
+  stays(before.home, before.main);
+  const inside = held(t);
+  writeRows(inside.main, filler, resultRow('toolu_old', { error: true }));
+  released(inside.home, inside.main, 'inside');
+});
+
+// ---- heavy processes one command starts at once ------------------------------------------------------------------------
+
+// The need kept in the ticket of an admitted call, for a --need of 2 GB.
+const needOf = (t, input, extra = {}) => {
+  const home = freshHome(t);
+  if (extra.config) fs.writeFileSync(path.join(home, 'guards.json'), JSON.stringify(extra.config));
+  const r = run({ ...input, session_id: 's1', tool_use_id: 'toolu_n' }, ['--need', '2'], withEnv(home, { KAIZEN_MEMCHECK_FAKE_FREE_GB: '100' }));
+  assert.equal(r.status, 0, r.stderr);
+  return ticketsIn(home)[0]?.needGb;
+};
+
+test('a command that starts several heavy processes at once needs memory for each, up to 8', (t) => {
+  for (const [command, count] of [
+    ['find . -name "*.test.mjs" | xargs -P 4 -n 1 node --test', 4],
+    ['ls *.mjs | xargs -P4 node --test', 4],
+    ['ls | xargs --max-procs=3 node --test', 3],
+    ['ls | xargs --max-procs 3 node --test', 3],
+    ['ls | xargs -0 -rP 2 npx jest', 2],
+    ['ls | xargs -P 0 node --test', 4],
+    ['ls | xargs -P 32 node --test', 8],
+    ["cat list | xargs -P 2 -I{} sh -c 'cd {} && npm test'", 2],
+    ['npm test & npm run build', 2],
+    ['node --test a.mjs & node --test b.mjs & wait', 2],
+    ['npm test &\nnpm test &\nnpm test\nwait', 3],
+    ['npm test & sleep 5; npm test', 2],
+    ['npm test 2>&1 & npm run build &> log', 2],
+    ['for f in a b; do node --test $f & done; wait', 4],
+    ['for f in a b\ndo\n  node --test "$f" &\ndone', 4],
+    ['while read f; do npm test & sleep 1; done < list', 4],
+    [`${'npm test & '.repeat(12)}wait`, 8],
+  ]) assert.equal(needOf(t, bash(command)), 2 * count, command);
+});
+
+test('a command with one heavy process at a time keeps its need', (t) => {
+  for (const command of [
+    'npm test', 'npm test &', 'npm test 2>&1', 'npm run build && npm test', 'npm test &> out.log; npm run build', 'npm test >&2; npm run build',
+    'npm test |& tee log; npm run build', 'npm test & wait; npm run build', 'npm test & sleep 5', 'ls | xargs -n 1 node --test',
+    'npm test; ls | xargs -P 8 rm', 'echo "npm test & npm test"', '# npm test & npm test\nnpm test', "npm test -- -t 'a & b'; npm run build",
+    'for f in a b; do node --test $f; done; npm test &',
+  ]) assert.equal(needOf(t, bash(command)), 2, command);
+  for (const command of ['& npm test', 'npm run build; & npm test', 'npm run build\n& node --test', '$r = & node --test', 'if ($x) { & npm test }; & npm test', 'npm test -- -t "a`" & b"']) {
+    assert.equal(needOf(t, powershell(command)), 2, command);
+  }
+});
+
+test('the multiplied need starts from the guards.json need and shows in the deny text', (t) => {
+  const config = { guards: { 'memcheck-hook': { mode: 'log', need: [{ match: 'jest', gb: 3 }] } } };
+  assert.equal(needOf(t, bash('ls | xargs -P 3 npx jest'), { config }), 9);
+  const r = run(call('s1', 'npm test & npm test'), ['--need', '100000'], withEnv(freshHome(t)));
+  assert.match(reasonOf(r), /this work needs 200000 GB/);
+});

@@ -19,9 +19,10 @@ node tools/suite/suite.mjs [--root <dir>] [--only <glob>] [--list] [--timeout <s
 - Exit: `0` no check and no file failed (flakes included), `1` something failed, `2` bad arguments, a `--test` option in `NODE_OPTIONS`, or nothing matches.
 
 ## The RAM queue
-Before each test file the runner takes a ticket in the queue of `tools/memcheck/ramqueue.mjs` (6 GB, as `node --test`) and holds the lease until the file ends. It waits with no limit, prints a line when the reason changes, and queues again when its ticket is pruned or its session is paused. The time limit starts after admission. A queue or measurement error runs the file anyway.
+Before its first test file the runner takes a ticket in the queue of `tools/memcheck/ramqueue.mjs` (6 GB, as `node --test`) and keeps that one lease for all the test files, second runs included. It waits with no limit, prints a line when the reason changes, and queues again when its ticket is pruned or its session is paused. The time limit starts after admission. A queue or measurement error runs the file anyway. Checks take no lease.
 
-- Time floor: the queue spaces admissions 20 s apart, so each test file costs at least about 20 s, however fast it is. A repository with 100 test files takes 33 minutes or more: run the suite in the background. Each file takes a new turn at the back of the queue, so a busy machine can take minutes per file.
+- Before each later file it checks, without a new turn, and gives the lease back when one of these fails, printing `new turn for <file>: <why>` and waiting as for the first one: the lease is still in the queue (a foreground lease expires after 2 h); its session is not paused; a memory reading covers the need, with what other jobs admitted less than 5 min ago have not allocated yet held back; no waiter of another session has been waiting for more than 60 s. A check that cannot be made runs the file under the lease already held. The lease is removed at the end of the run; a runner that dies leaves it to the queue, which drops it.
+- A file costs no turn of its own, so the suite takes about as long as its files: run it in the background when that is long.
 - Run it in a command of its own. A session holds one heavy lease at a time, so the suite waits (up to 15 minutes) behind another heavy command of the same session, such as `node --test` on the same line.
 
 A linked worktree has no `checks/private-terms.local.txt` (it is not tracked), so the checks that read it fail there: copy the file or set `KAIZEN_ALLOW_NO_PRIVATE_TERMS=1`.

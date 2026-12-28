@@ -293,7 +293,7 @@ test('a timed-out file gets the second run; a timed-out check does not', () => {
 
 // ---- the RAM queue --------------------------------------------------------------------------------------------------
 
-test('each test file holds its own lease while it runs; checks take none', () => {
+test('one lease covers every test file, held while each runs and gone at the end; checks take none', () => {
   const root = fixture({
     'a.test.mjs': body(TICKETS),
     'b.test.mjs': body(TICKETS),
@@ -310,7 +310,8 @@ test('each test file holds its own lease while it runs; checks take none', () =>
     assert.deepEqual([t.session, t.tool, t.command, t.needGb, t.background], [SESSION, 'Bash', 'node --test', 6, false]);
     assert.ok(t.admittedAt != null && Number.isInteger(t.ownerPid), JSON.stringify(t));
   }
-  assert.notEqual(first[0].id, second[0].id);
+  assert.deepEqual([second[0].id, second[0].admittedAt], [first[0].id, first[0].admittedAt]);
+  assert.doesNotMatch(r.out, /waiting|new turn/);
   assert.deepEqual(ticketsIn(e.KAIZEN_GUARD_HOME), []);
 });
 
@@ -419,6 +420,123 @@ test('a measurement error runs the file anyway and leaves no ticket', () => {
   assert.equal(r.lines[0], 'memory measurement failed, running a.test.mjs anyway: measurement error: fixed test reading failed');
   assert.deepEqual(read(root, 'order.log'), ['a']);
   assert.deepEqual(ticketsIn(e.KAIZEN_GUARD_HOME), []);
+});
+
+// ---- one lease for the whole run ------------------------------------------------------------------------------------
+
+// The ticket ids each test file saw in the queue while it ran, one list for each run of a file.
+const seenIds = (root) => read(root, 'tickets.log').map((l) => JSON.parse(l).filter((t) => t.admittedAt != null && t.session === SESSION).map((t) => t.id));
+// Run by a test file: it leaves the queue a ticket of another caller, as that caller would have written it.
+const TICKET_OF = (id, fields) => `fs.writeFileSync(path.join(process.env.KAIZEN_GUARD_HOME, 'ramqueue', '${id}.json'), JSON.stringify({ id: '${id}', cwd: '/w', toolUseId: null, tool: 'Bash', command: 'npm test', needGb: 6, ownerPid: null, hookPid: ${process.pid}, background: false, ttlMs: 900000, ${fields} }));`;
+const WAITER = (id, session, ageS) => TICKET_OF(id, `session: '${session}', enqueuedAt: Date.now() - ${ageS * 1000}, heartbeatAt: Date.now(), admittedAt: null`);
+// a.test.mjs does something to the queue or the machine after it noted its lease; b.test.mjs only notes what it sees.
+const between = (action) => fixture({ 'a.test.mjs': body(`${TICKETS}\n${action}`), 'b.test.mjs': body(TICKETS) });
+const oneLease = (root, e, r) => {
+  assert.equal(r.code, 0, r.out);
+  const [first, second] = seenIds(root);
+  assert.equal(first.length, 1, r.out);
+  assert.deepEqual(second, first, r.out);
+  assert.deepEqual(ticketsIn(e.KAIZEN_GUARD_HOME), []);
+};
+// The lease was given back before b.test.mjs, which ran under another one; none is left.
+const newLease = (root, home) => {
+  const [first, second] = seenIds(root);
+  assert.equal(second.length, 1);
+  assert.notDeepEqual(second, first);
+  assert.deepEqual(ticketsIn(home), []);
+};
+
+test('second runs keep the same lease, and none is left after a failure', () => {
+  const root = fixture({ 'a.test.mjs': body(`${TICKETS}\nthrow new Error('always');`), 'b.test.mjs': body(TICKETS) });
+  const e = env();
+  const r = run(['--root', root], e);
+  assert.equal(r.code, 1, r.out);
+  const ids = seenIds(root);
+  assert.equal(ids.length, 3, r.out);
+  assert.equal(new Set(ids.flat()).size, 1, r.out);
+  assert.doesNotMatch(r.out, /waiting|new turn/);
+  assert.deepEqual(ticketsIn(e.KAIZEN_GUARD_HOME), []);
+});
+
+test('memory too low before a later file gives the lease back, says why and waits for a new turn', { timeout: 60000 }, async (t) => {
+  const root = between("fs.writeFileSync(process.env.KAIZEN_MEMCHECK_FAKE_FREE_FILE, '1');");
+  const mem = memory('50');
+  const s = start(t, ['--root', root], mem.env);
+  await s.until('new turn for b.test.mjs: memory is low (1 GB free, needs 6 GB)');
+  await s.until('waiting b.test.mjs: memory is low (1 GB free, needs 6 GB)');
+  mem.set('50');
+  const r = await s.done;
+  assert.equal(r.code, 0, r.out);
+  newLease(root, mem.env.KAIZEN_GUARD_HOME);
+});
+
+test('memory held back for a job another session just started counts before a later file', { timeout: 60000 }, async (t) => {
+  const root = between(TICKET_OF('other-lease', "session: 'other', enqueuedAt: Date.now(), admittedAt: Date.now()"));
+  const e = env({ KAIZEN_MEMCHECK_FAKE_FREE_GB: '8' });
+  const s = start(t, ['--root', root], e);
+  await s.until('new turn for b.test.mjs: memory is low (8 GB free, needs 6 GB, 6 GB reserved for new jobs)');
+  remove('other-lease', path.join(e.KAIZEN_GUARD_HOME, 'ramqueue'));
+  const r = await s.done;
+  assert.equal(r.code, 0, r.out);
+  newLease(root, e.KAIZEN_GUARD_HOME);
+});
+
+test('a session paused before a later file gives the lease back and waits for the pause to end', { timeout: 60000 }, async (t) => {
+  const pause = `fs.mkdirSync(path.join(process.env.KAIZEN_GUARD_HOME, 'state'), { recursive: true });
+fs.writeFileSync(path.join(process.env.KAIZEN_GUARD_HOME, 'state', 'session-turns.json'), JSON.stringify({ version: 1, coordinator: null, sessions: [{ session: '${SESSION}', state: 'pause', setAt: Date.now(), expiresAt: Date.now() + 600000 }] }));`;
+  const root = between(pause);
+  const e = env();
+  const s = start(t, ['--root', root], e);
+  await s.until('new turn for b.test.mjs: the session coordinator paused this session');
+  await s.until('waiting b.test.mjs: the session coordinator paused this session');
+  assert.equal(seenIds(root).length, 1, 'b has not run');
+  assert.deepEqual(ticketsIn(e.KAIZEN_GUARD_HOME), []);
+  fs.rmSync(path.join(e.KAIZEN_GUARD_HOME, 'state', 'session-turns.json'));
+  const r = await s.done;
+  assert.equal(r.code, 0, r.out);
+  newLease(root, e.KAIZEN_GUARD_HOME);
+});
+
+test('a lease pruned before a later file is replaced by a new turn', () => {
+  const root = between('for (const name of names) fs.rmSync(path.join(dir, name));');
+  const e = env();
+  const r = run(['--root', root], e);
+  assert.equal(r.code, 0, r.out);
+  assert.ok(r.lines.includes('new turn for b.test.mjs: the lease is no longer in the queue'), r.out);
+  newLease(root, e.KAIZEN_GUARD_HOME);
+});
+
+test('a waiter of another session that waited more than 60 s goes first: the lease is given back', { timeout: 60000 }, async (t) => {
+  const root = between(WAITER('waiter', 'other', 61));
+  const e = env();
+  const s = start(t, ['--root', root], e);
+  await s.until('new turn for b.test.mjs: another session has waited more than 60 s');
+  await s.until('waiting b.test.mjs: other work is ahead in the RAM queue');
+  assert.equal(seenIds(root).length, 1, 'b has not run');
+  remove('waiter', path.join(e.KAIZEN_GUARD_HOME, 'ramqueue'));
+  const r = await s.done;
+  assert.equal(r.code, 0, r.out);
+  newLease(root, e.KAIZEN_GUARD_HOME);
+});
+
+test('a waiter of the same session, or a young one of another session, takes no lease away', () => {
+  const root = between(`${WAITER('same', SESSION, 3600)}\n${WAITER('young', 'other', 30)}`);
+  // the two waiters stay in the queue, so only the lease itself is compared
+  const e = env();
+  const r = run(['--root', root], e);
+  assert.equal(r.code, 0, r.out);
+  const [first, second] = seenIds(root);
+  assert.deepEqual(second, first, r.out);
+  assert.doesNotMatch(r.out, /new turn/);
+  assert.deepEqual(ticketsIn(e.KAIZEN_GUARD_HOME).sort(), ['same.json', 'young.json']);
+});
+
+test('a measurement error before a later file runs it anyway, under the lease already held', () => {
+  const root = between("fs.writeFileSync(process.env.KAIZEN_MEMCHECK_FAKE_FREE_FILE, 'error');");
+  const mem = memory('50');
+  const r = run(['--root', root], mem.env);
+  assert.ok(r.lines.includes('memory measurement failed, running b.test.mjs anyway: measurement error: fixed test reading failed'), r.out);
+  oneLease(root, mem.env, r);
 });
 
 // ---- exact file names -----------------------------------------------------------------------------------------------
