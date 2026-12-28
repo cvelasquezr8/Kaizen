@@ -138,18 +138,18 @@ test('--score prints the lines and exits with the score exit code', () => {
 test('--score with an unreadable report prints COULD NOT CHECK and exits 3', () => {
   const r = cli(['--score', path.join(scratch, 'nope.md')]);
   assert.equal(r.status, 3);
-  assert.match(r.stdout, /^plan-score: COULD NOT CHECK \(.+\)\r?\n?$/);
+  assert.match(r.stdout, /^plan-score: COULD NOT CHECK \(.+\); hard gates NOT CHECKED\r?\n?$/);
 });
 
 test('--score with a missing report or verdicts file prints the path as given', () => {
   const run = (args) => spawnSync(process.execPath, [script, ...args], { encoding: 'utf8', cwd: fs.mkdtempSync(path.join(scratch, 'cwd-')) });
   const noReport = run(['--score', 'no-such-report.md']);
   assert.equal(noReport.status, 3);
-  assert.equal(noReport.stdout.trim(), 'plan-score: COULD NOT CHECK (no-such-report.md: ENOENT)');
+  assert.equal(noReport.stdout.trim(), 'plan-score: COULD NOT CHECK (no-such-report.md: ENOENT); hard gates NOT CHECKED');
   const report = save('present.md', [gatesDash(), table(FULL), 'Total: 100/100'].join('\n'));
   const noVerdicts = run(['--score', report, '--verdicts', 'no-such-verdicts.md']);
   assert.equal(noVerdicts.status, 3);
-  assert.equal(noVerdicts.stdout.trim(), 'plan-score: COULD NOT CHECK (no-such-verdicts.md: ENOENT)');
+  assert.equal(noVerdicts.stdout.trim(), 'plan-score: COULD NOT CHECK (no-such-verdicts.md: ENOENT); hard gates NOT CHECKED');
 });
 
 // A full report with one Score cell replaced; reason fills every Reason cell.
@@ -441,3 +441,94 @@ test('verdicts: every confirmed cutting finding is named to be fixed, also when 
   assert.equal(badCut.exit, 1);
 });
 
+
+const toFixLines = (r) => r.lines.filter((l) => l.startsWith('to fix before the recheck:'));
+const confirmedB1 = verdicts([1, 'B1', 'CONFIRMED']);
+
+test('verdicts: an id wrapped in underscores is read like a bold one', () => {
+  const failC = gatesDash().replace('(c) PASS', '(c) FAIL');
+  const scored = (id) => scoreVerdicts(judged(cellsWith(2, '0/15'), [`- ${id} cuts: gate (c), Validator quality.`], failC), confirmedB1);
+  const bold = scored('**B1**');
+  assert.equal(bold.exit, 1);
+  for (const id of ['__B1__', '_B1_']) assert.deepEqual(scored(id).lines, bold.lines, id);
+});
+
+test('a gate label or verdict in underscores or code ticks is read; a gate (h) line that cannot be read is missing', () => {
+  const report = (...lines) => [gatesDash(), ...lines, table(FULL)].join('\n');
+  for (const line of ['- (h) __FAIL__', '- (h) _FAIL_', '- (h) `FAIL`', '- __(h)__ FAIL', '- `(h)` FAIL', '__(h)__ FAIL', '`(h)` FAIL', '| h | __FAIL__ |', '| `h` | `FAIL` |']) {
+    const r = scoreText(report(line));
+    assert.equal(r.gates.h, 'FAIL', line);
+    assert.equal(r.exit, 1, line);
+  }
+  const c = scoreText(report().replace('- **(c) PASS** — a reason.', '- (c) __FAIL__'));
+  assert.equal(c.gates.c, 'FAIL');
+  assert.equal(c.exit, 1);
+  const pass = scoreText(report('- (h) __PASS__'));
+  assert.equal(pass.gates.h, 'PASS');
+  assert.equal(pass.exit, 0, pass.lines.join('\n'));
+  for (const line of ['- (h) N/A', '- (h) does not PASS', '- (h) PASS_WITH_NOTES', '| h | |']) {
+    const r = scoreText(report(line));
+    assert.ok(r.problems.includes('missing: gate (h)'), line + ': ' + r.lines.join('|'));
+    assert.equal(r.status, 'NOT CHECKED', line);
+    assert.equal(r.exit, 3, line);
+  }
+  const later = scoreText(report('- (h) Expected PASS', '- (h) PASS'));
+  assert.equal(later.exit, 0, later.lines.join('\n'));
+});
+
+test('verdicts: a cuts: key with no target is a bad cut and restores nothing', () => {
+  const failC = gatesDash().replace('(c) PASS', '(c) FAIL');
+  for (const finding of ['- B1 cuts:', '- B1 cuts:\n  Validator quality, gate (c).']) {
+    const r = scoreVerdicts(judged(cellsWith(2, '0/15'), [finding], failC), confirmedB1);
+    assert.ok(r.lines.includes('bad-cut: B1 (no target)'), r.lines.join('\n'));
+    assert.equal(r.lines.some((l) => l.startsWith('restored:')), false, finding);
+    assert.deepEqual(toFixLines(r), ['to fix before the recheck: B1']);
+    assert.equal(r.exit, 1);
+  }
+  for (const finding of ['- B1 cuts: Validator quality.', '- B1 names no cut.']) {
+    const r = scoreVerdicts(judged(cellsWith(2, '0/15'), [finding]), confirmedB1);
+    assert.equal(r.exit, 0, r.lines.join('\n'));
+  }
+});
+
+test('a decimal denominator and a minus sign are read as written', () => {
+  const scored = (cells, ...more) => scoreText([gatesDash(), ...more, table(cells)].join('\n'));
+  const decimal = scored(cellsWith(2, '0/15.5'));
+  assert.ok(decimal.problems.includes('bad-denominator: Validator quality 0/15.5 (rubric 15)'), decimal.lines.join('\n'));
+  assert.equal(decimal.exit, 1);
+  const minus = scored(cellsWith(7, '-10'));
+  assert.ok(minus.problems.includes('bad-score: Size -10/10'), minus.lines.join('\n'));
+  assert.equal(minus.exit, 1);
+  const total = scored(cellsWith(2, '0/15'), 'Total: -85/100');
+  assert.equal(total.stated, -85);
+  assert.equal(total.exit, 1);
+  const list = scored(FULL, '- Size - 10');
+  assert.equal(list.rows[7].score, 10);
+  assert.equal(list.exit, 0, list.lines.join('\n'));
+  const twin = scored(cellsWith(2, '0/15. Weak'), 'Total - 85/100');
+  assert.equal(twin.stated, 85);
+  assert.equal(twin.exit, 0, twin.lines.join('\n'));
+});
+
+const template = fs.readFileSync(fileURLToPath(new URL('../../templates/plan-judge.md', import.meta.url)), 'utf8').replace(/\r/g, '');
+const section = (name) => template.split(/^## /m).find((s) => s.startsWith(name)) ?? '';
+
+test('the recheck brief lists in its input the candidate its gate block asks for', () => {
+  const recheck = section('Plan recheck brief');
+  assert.match(recheck, /^candidate: <the candidate the brief names>$/m);
+  assert.match(recheck.split('\n').find((l) => l.startsWith('Input:')), /the candidate \(commit sha, or sha256 of the plan file\)/);
+});
+
+test('the judge brief asks for the where and fix the recheck is given, and new findings carry an id', () => {
+  assert.match(section('Output, in this order'), /under each finding with `cuts:`[^\n]*`where:`[^\n]*`fix:`/i);
+  assert.match(section('Plan recheck brief'), /New findings[^\n]*an id and `cuts:`/);
+  const scored = (findings) => scoreVerdicts(judged(cellsWith(2, '0/15'), findings), confirmedB1).lines;
+  const plain = [cut('B1', 'Validator quality')];
+  assert.deepEqual(scored([...plain, '   where: the plan, T1', '   fix: state the Expected line']), scored(plain));
+});
+
+test('verdicts: an id on two lines is named once to be fixed', () => {
+  const scored = (second) => scoreVerdicts(judged(FULL, [cut('B1', 'Goal clarity'), cut(second, 'Size')]), verdicts([1, 'B1', 'CONFIRMED'], [2, 'B2', 'CONFIRMED']));
+  assert.deepEqual(toFixLines(scored('B1')), ['to fix before the recheck: B1']);
+  assert.deepEqual(toFixLines(scored('B2')), ['to fix before the recheck: B1, B2']);
+});
