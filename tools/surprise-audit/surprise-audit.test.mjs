@@ -455,11 +455,15 @@ const day = (i) => `2026-01-${String(((i - 1) % 28) + 1).padStart(2, '0')}`;
 function spotRow(i, sha) {
   return i % 2 ? `| G${i} Task ${i} | done | \`node t.mjs\` -> 5 pass 0 fail | commit ${sha} | ${day(i)} |` : `| G${i} Task ${i} | done | | detail | ${day(i)} |`;
 }
+// A baseline that covers every task of an item: no id was done before it. The rows of G1 carry its ledger row, so every
+// fixture that writes the rows of its tasks records it.
+const COVERING = { since: '2025-12-01T00:00:00Z', done: {}, open: {}, reopened: {} };
 function spotLedger(i) {
   if (i % 2 === 0) return [];
   const time = `${day(i)}T10:00:00.000Z`;
   const task = `G${i}`;
   return [
+    ...(i === 1 ? [{ kind: 'baseline', time: COVERING.since, ...COVERING }] : []),
     { kind: 'task', time, task, type: 'tool', estimate: { activeMs: null, wallMs: 600000, tokens: null, costUsd: null } },
     { kind: 'audit', time, task, round: 1, auditor: 'validator', reported: 1, unique: 1, confirmed: 0, refuted: 1, unproven: 0 },
     { kind: 'lesson', time, task, note: 'none' },
@@ -481,6 +485,7 @@ function makeSpotRoot(done = 24, log = ['- 2026-01-12 G12 closed.']) {
     for (const i of ids) if (i % 2) fs.writeFileSync(path.join(dir, 'audits', `G${i}-validator.md`), 'PASS\n');
   };
   write();
+  fs.writeFileSync(path.join(dir, 'metrics', 'gate-baseline.json'), `${JSON.stringify(COVERING)}\n`);
   fs.writeFileSync(path.join(dir, 'TODO.md'), ['# TODO', '', '## Log', ...log, ''].join('\n'));
   fs.writeFileSync(path.join(dir, 'METRICS-REPORT.md'), ['# Metrics report', '', '## Per task and round', '| Task | Round |', '| --- | --- |', '', '## Estimate vs actual', '| Task | Type |', '| --- | --- |', '', '## Codex', ''].join('\n'));
   return { root, dir, add: (k) => { for (let j = 0; j < k; j++) ids.push(ids.length + 1); write(); } };
@@ -896,7 +901,7 @@ test('spot: promises: the audit files of a longer task id are not credited to th
   addBoardRows(dir, ['| G2-1 Child of G2 | done | | d | 2026-01-21 |']);
   for (const name of ['G2-1-validator.md', 'G2-1-codex.md']) fs.writeFileSync(path.join(dir, 'audits', name), 'PASS\n');
   const got = verdictsOf(dir, ['G2', 'G2-1']);
-  for (const promise of ['validator-output', 'tier-audits', 'auditors']) assert.equal(got.G2[promise].verdict, 'MISSING', `G2 ${promise}: ${got.G2[promise].where}`);
+  for (const promise of ['validator-output', 'tier-audits', 'auditors']) assert.deepEqual([got.G2[promise].verdict, got.G2[promise].where], ['EXEMPT', 'parent of G2-1'], `G2 ${promise}`);
   for (const promise of ['validator-output', 'tier-audits', 'auditors']) assert.equal(got['G2-1'][promise].verdict, 'VERIFIED', `G2-1 ${promise}: ${got['G2-1'][promise].where}`);
 });
 
@@ -1920,4 +1925,202 @@ test('copy: a plan file that cannot be read is evidence that stops the run', (t)
   const dir = makeItem({ 'plans/X-PLAN.md': 'T12\n' });
   failOn(t, fs, 'readFileSync', /X-PLAN\.md$/, 'EACCES');
   assert.deepEqual(planEvidence(dir, 'T12', '').broken, [{ rel: 'plans/X-PLAN.md', why: 'EACCES' }]);
+});
+
+// --- spot check: what is asked of each task ---
+// The promises the metrics rule decides, and those a parent row may owe to the rows under it.
+const RULED = ['estimate', 'real-time', 'tokens', 'validator-cost', 'lesson'];
+const INHERITABLE = ['commit', 'findings', 'validator-output', 'tier-audits', 'auditors'];
+const doneRow = (id, detail = 'd', cell = '') => `| ${id} Task | done | ${cell} | ${detail} | 2026-01-05 |`;
+const auditRow = (task, time = '2026-01-11T10:00:00.000Z') => ({ kind: 'audit', time, task, round: 1, auditor: 'validator', reported: 1, unique: 1, confirmed: 0, refuted: 1, unproven: 0 });
+// A made-up item judged through the exported functions, with no process started. `baseline` is written as the file and,
+// unless `recorded` says otherwise, as the ledger row that records it; `file` replaces the text of the file.
+async function judged(rows, { baseline = COVERING, recorded = baseline ? [baseline] : [], file, ledger = [], audits = {}, commits = [] } = {}) {
+  const { loadItem, evaluate } = await import('./sample.mjs');
+  const dir = path.join(tmp, `judged-${++n}`);
+  for (const sub of ['audits', 'metrics']) fs.mkdirSync(path.join(dir, sub), { recursive: true });
+  const text = [...BOARD_HEAD, ...rows, ''].join('\n');
+  fs.writeFileSync(path.join(dir, 'STATUS.md'), text);
+  const stored = file ?? (baseline && JSON.stringify(baseline));
+  if (stored) fs.writeFileSync(path.join(dir, 'metrics', 'gate-baseline.json'), stored);
+  const records = [...ledger, ...recorded.map((b) => ({ kind: 'baseline', time: '2026-01-01T00:00:00Z', ...b }))];
+  fs.writeFileSync(path.join(dir, 'metrics', 'ledger.jsonl'), records.map((r) => `${JSON.stringify(r)}\n`).join(''));
+  for (const [name, content] of Object.entries(audits)) fs.writeFileSync(path.join(dir, 'audits', name), content);
+  // A current metrics report that names no task: a time or a token count with no record is MISSING, not UNKNOWN.
+  fs.writeFileSync(path.join(dir, 'METRICS-REPORT.md'), '# Metrics report\n');
+  const board = parseBoard(text);
+  const done = board.filter((r) => r.state === 'done');
+  const ctx = loadItem(dir, { ids: board.map((r) => r.id), commitExists: (h) => commits.includes(h) });
+  const of = (id) => Object.fromEntries(evaluate(done.find((r) => r.id === id), ctx).map((v) => [v.promise, v]));
+  return { dir, ctx, done, of };
+}
+const words = (verdicts, promises) => promises.map((p) => verdicts[p].verdict);
+const all = (word) => Array(5).fill(word);
+
+test('spot: asked: the five promises of the metrics rule are asked only of a task it covers', async () => {
+  const baseline = { since: '2026-01-10T00:00:00Z', done: { G1: 1, G3: 1, G5: 1 }, open: {}, reopened: {} };
+  const rows = [doneRow('G1'), doneRow('G2'), doneRow('G3'), doneRow('G4'), '| **G5** Old, marked | done | | d | 2026-01-05 |', '| G4 Task again | pending | | d | 2026-01-06 |'];
+  const { of } = await judged(rows, { baseline, ledger: [auditRow('G3'), auditRow('G5', '2026-01-09T10:00:00.000Z')] });
+  // Done before the start, or with a row of the id still open: not asked, and the reason says which rule.
+  for (const id of ['G1', 'G4', 'G5']) {
+    assert.deepEqual(words(of(id), RULED), all('EXEMPT'), id);
+    for (const p of RULED) assert.match(of(id)[p].where, /metrics rule.*2026-01-10T00:00:00Z/, `${id} ${p}`);
+    assert.equal(of(id).commit.verdict, 'MISSING', `${id}: the other promises are asked of every task`);
+  }
+  // New since the start, or reworked after it: asked.
+  assert.deepEqual(words(of('G2'), RULED), all('MISSING'));
+  assert.ok(RULED.every((p) => of('G3')[p].verdict !== 'EXEMPT'), 'G3 was audited after the start');
+});
+
+test('spot: asked: the open rows are those of the board now, not those of the last baseline write', async () => {
+  // G1 was open when the baseline was written and is done now. The others are done, each with a second row of its id.
+  const baseline = { ...COVERING, open: { G1: 1 } };
+  const second = (id, state) => `| ${id} Task again | ${state} | | d | 2026-01-06 |`;
+  const rows = [doneRow('G1'), doneRow('G2'), second('G2', 'pending'), doneRow('G3'), second('G3', '**In progress**'), doneRow('G4'), second('G4', 'dropped'), doneRow('G5'), second('G5', '**done**')];
+  const { of } = await judged(rows, { baseline });
+  for (const id of ['G1', 'G4', 'G5']) assert.ok(RULED.every((p) => of(id)[p].verdict !== 'EXEMPT'), `${id} is asked`);
+  for (const id of ['G2', 'G3']) assert.deepEqual(words(of(id), RULED), all('EXEMPT'), id);
+});
+
+test('spot: asked: with no usable baseline the five promises are not judged, and nothing is written', async () => {
+  const older = { ...COVERING, since: '2025-11-01T00:00:00Z' };
+  const unusable = {
+    'no baseline file': [{ baseline: null, recorded: [COVERING] }, /no baseline file/],
+    'not JSON': [{ file: '{ torn' }, /baseline unreadable: not JSON/],
+    'wrong shape': [{ file: '{"since":"yesterday"}' }, /baseline unreadable: wrong shape/],
+    'no ledger row': [{ recorded: [] }, /no ledger row records the baseline file/],
+    'a file that differs': [{ recorded: [older] }, /differs from its ledger row/],
+    'only an older row matches': [{ recorded: [COVERING, older] }, /differs from its ledger row/],
+  };
+  for (const [name, [options, why]] of Object.entries(unusable)) {
+    const { dir, of } = await judged([doneRow('G1')], options);
+    const before = listTree(dir);
+    assert.deepEqual(words(of('G1'), RULED), all('EXEMPT'), name);
+    assert.match(of('G1').tokens.where, /no usable metrics baseline/, name);
+    assert.match(of('G1').tokens.where, why, name);
+    assert.deepEqual(listTree(dir), before, name);
+  }
+  // A folder in place of the file is a read error, not a stop.
+  const { loadItem } = await import('./sample.mjs');
+  const broken = await judged([doneRow('G1')], { baseline: null, recorded: [COVERING] });
+  fs.mkdirSync(path.join(broken.dir, 'metrics', 'gate-baseline.json'));
+  assert.match(loadItem(broken.dir).rule.why, /^baseline unreadable: /);
+  // Usable: the last row holds the same values, in whatever order the keys stand, and older rows may differ.
+  const two = { ...COVERING, done: { A1: 1, B1: 2 } };
+  const same = await judged([doneRow('G1')], { file: JSON.stringify({ reopened: {}, open: {}, done: { B1: 2, A1: 1 }, since: two.since }), recorded: [older, two] });
+  assert.deepEqual(words(same.of('G1'), RULED), all('MISSING'));
+});
+
+test('spot: asked: a percent is over the tasks asked, and a promise asked of none is not low', async () => {
+  const { PROMISES, percentsOf, boardRows, buildReport, logLine } = await import('./sample.mjs');
+  const sample = Array.from({ length: 4 }, (_, i) => ({ id: `T${i + 1}`, line: i + 3 }));
+  // estimate: T1 exempt, T2 kept, T3 and T4 missing. tokens: asked of nobody.
+  const word = (p, i) => (p === 'tokens' || (p === 'estimate' && i === 0) ? 'EXEMPT' : p === 'estimate' && i > 1 ? 'MISSING' : 'VERIFIED');
+  const verdicts = sample.flatMap((row, i) => PROMISES.map((p) => ({ task: row.id, promise: p.id, verdict: word(p.id, i), where: 'x' })));
+  const percents = percentsOf(verdicts);
+  const by = Object.fromEntries(percents.map((p) => [p.id, [p.ok, p.of]]));
+  assert.deepEqual([by.estimate, by.tokens, by.commit], [[1, 3], [0, 0], [4, 4]]);
+  const rows = boardRows(percents, '2026-02-03', 'SPOT-2026-02-03.md');
+  assert.equal(rows.length, 1);
+  assert.match(rows[0], /SPOT-2026-02-03-1 Spot check: estimate recorded at 33% \(1 of 3 sampled tasks\)/);
+  assert.match(logLine({ date: '2026-02-03', seed: 1, item: 'x', sampleSize: 4, populationSize: 4, percents, reportName: 'r.md', exit: 4 }), /under 90%: estimate 33%;/);
+  const { text } = buildReport({ date: '2026-02-03', seed: 1, item: 'x', counts: { fresh: 4, returned: 0 }, sample, verdicts, percents, leads: [], window: { from: 'a', to: 'b' }, rows, reportName: 'r.md', skippedIds: 0 });
+  assert.match(text, /^\| estimate recorded \| 1\/3 \| 33% \|$/m);
+  assert.match(text, /^\| tokens \| not asked \| not asked \|$/m);
+  assert.match(text, /^1\. estimate recorded, 33%: .* Tasks: T3, T4\.$/m);
+  assert.doesNotMatch(text, /^\d+\. tokens,/m);
+  assert.match(text, /^\| T1 \| 3 \| .*EXEMPT x.* \|$/m);
+});
+
+test('spot: asked: a parent row is not asked for what only the done rows under it record', async () => {
+  const under = (id) => [doneRow(`${id}-1`), doneRow(`${id}-2`)];
+  const rows = [
+    doneRow('P1'), ...under('P1'),
+    doneRow('P2', 'commit 0123abc', 'node t.mjs -> 1 pass'), ...under('P2'),
+    doneRow('P3'), ...under('P3'),
+    doneRow('P4'), ...under('P4'),
+    doneRow('P5'), ...under('P5'),
+    doneRow('P6'), '| P6-1 Task | pending | | d | 2026-01-05 |',
+    doneRow('P7'), doneRow('P7-1'), '| P7-2 Task | pending | | d | 2026-01-05 |',
+    doneRow('P8'), ...under('P8'),
+  ];
+  const { of } = await judged(rows, {
+    ledger: [auditRow('P2'), auditRow('P5'), { kind: 'close', time: '2026-01-11T10:00:00.000Z', task: 'P4', tier: 'low' }],
+    audits: { 'P1-1-validator.md': 'PASS\n', 'P1-2-codex.md': 'PASS\n', 'P2-tier.txt': 'TIER medium\n', 'P3-validator.md': 'PASS\n', 'P8-tier.txt': 'TIER low\n' },
+  });
+  // No record of its own: every one of the five is exempt, and the reason names the done rows under it.
+  assert.deepEqual(words(of('P1'), INHERITABLE), all('EXEMPT'));
+  for (const p of INHERITABLE) assert.equal(of('P1')[p].where, 'parent of P1-1, P1-2', p);
+  assert.ok(RULED.every((p) => of('P1')[p].verdict === 'MISSING'), 'the rule of the metrics promises does not change for a parent');
+  // A record of its own is judged as today, a missing auditor included.
+  assert.deepEqual(words(of('P2'), INHERITABLE), ['UNKNOWN', 'VERIFIED', 'VERIFIED', 'MISSING', 'VERIFIED']);
+  assert.match(of('P2')['tier-audits'].where, /no second auditor/);
+  assert.deepEqual(words(of('P3'), INHERITABLE), ['EXEMPT', 'EXEMPT', 'VERIFIED', 'MISSING', 'VERIFIED']);
+  assert.deepEqual(words(of('P4'), INHERITABLE), ['EXEMPT', 'EXEMPT', 'EXEMPT', 'MISSING', 'EXEMPT']);
+  assert.deepEqual(words(of('P5'), ['tier-audits', 'auditors', 'validator-output']), ['MISSING', 'VERIFIED', 'EXEMPT']);
+  assert.equal(of('P8')['tier-audits'].verdict, 'MISSING', 'its own tier file');
+  // No done row under it: judged as today. One done row among them is enough.
+  assert.deepEqual(words(of('P6'), INHERITABLE), all('MISSING'));
+  assert.equal(of('P7').commit.where, 'parent of P7-1');
+});
+
+test('spot: asked: commit: n/a with a reason exempts a row that names no commit', async () => {
+  const cells = {
+    C1: 'commit: n/a docs only', C2: 'Commit: N/A no code changed; nothing else', C3: 'commit: n/a', C4: 'commit: n/a ; docs only',
+    C5: 'commit: n/a 42', C6: 'commit: n/a docs only, then abc1234', C7: 'commit: n/a docs only, then abc1235',
+    C8: 'commit: n/a docs since 20261214', C9: 'commit: n/a docs only, then 1234567',
+  };
+  const rows = [...Object.entries(cells).map(([id, detail]) => doneRow(id, detail)), '| C10 Task | done | commit: n/a | docs only | 2026-01-05 |'];
+  const { of } = await judged(rows, { commits: ['abc1235', '1234567'] });
+  const got = Object.fromEntries([...Object.keys(cells), 'C10'].map((id) => [id, of(id).commit.verdict]));
+  assert.deepEqual(got, { C1: 'EXEMPT', C2: 'EXEMPT', C3: 'MISSING', C4: 'MISSING', C5: 'MISSING', C6: 'UNKNOWN', C7: 'VERIFIED', C8: 'EXEMPT', C9: 'VERIFIED', C10: 'MISSING' });
+  assert.match(of('C1').commit.where, /^board:\d+ commit: n\/a docs only$/);
+  assert.match(of('C2').commit.where, /^board:\d+ commit: n\/a no code changed$/);
+});
+
+test('spot: asked: an EXEMPT promise or verdict brings no task back, and an index with an unknown word still reads', async () => {
+  const { drawable, readIndex, indexPath } = await import('./sample.mjs');
+  const baseline = { since: '2026-01-10T00:00:00Z', done: { G1: 1 }, open: {}, reopened: {} };
+  const { dir, ctx, done, of } = await judged([doneRow('G1'), doneRow('G2'), doneRow('G3'), doneRow('P1'), doneRow('P1-1')], { baseline });
+  const was = (task, promise, verdict) => ({ kind: 'verdict', date: '2026-01-06', report: 'r.md', task, promise, verdict, where: 'x', fingerprint: '0'.repeat(16) });
+  const index = [
+    { kind: 'run', date: '2026-01-06', seed: 1, report: 'r.md', population: done.map((r) => r.id), sample: [] },
+    // G1 is exempt now, whatever its old verdicts say; so is what P1 owes to the row under it.
+    ...RULED.map((p) => was('G1', p, 'MISSING')), was('G1', 'commit', 'VERIFIED'), was('P1', 'auditors', 'MISSING'),
+    // G2 is asked now, and its old verdict was EXEMPT.
+    was('G2', 'estimate', 'EXEMPT'),
+    // G3 was missing something it is still asked for: it comes back.
+    was('G3', 'estimate', 'MISSING'),
+    // A verdict word of a later version, on evidence that has not changed.
+    { ...was('G1', 'findings', 'SOMETHING-NEWER'), fingerprint: of('G1').findings.fingerprint },
+  ];
+  fs.mkdirSync(path.dirname(indexPath(dir)), { recursive: true });
+  fs.writeFileSync(indexPath(dir), index.map((r) => `${JSON.stringify(r)}\n`).join(''));
+  assert.deepEqual(readIndex(dir), index);
+  assert.deepEqual(drawable(done, readIndex(dir), ctx).returned.map((r) => r.id), ['G3']);
+});
+
+test('spot: asked: a run on an item with no baseline says not asked, exits 0 and keeps the EXEMPT verdicts', () => {
+  const { dir } = makeSpotRoot(0);
+  const sha = headSha();
+  const ids = Array.from({ length: 10 }, (_, i) => 2 * i + 1);
+  fs.writeFileSync(path.join(dir, 'STATUS.md'), [...BOARD_HEAD, ...ids.map((i) => spotRow(i, sha)), ''].join('\n'));
+  fs.writeFileSync(path.join(dir, 'metrics', 'ledger.jsonl'), ids.flatMap(spotLedger).filter((r) => r.kind !== 'baseline').map((r) => `${JSON.stringify(r)}\n`).join(''));
+  for (const i of ids) fs.writeFileSync(path.join(dir, 'audits', `G${i}-validator.md`), 'PASS\n');
+  fs.rmSync(path.join(dir, 'metrics', 'gate-baseline.json'));
+  const r = cli(spotArgs(dir));
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.deepEqual(Object.keys(percents(r.out)), INHERITABLE);
+  for (const p of RULED) assert.match(r.out, new RegExp(`^surprise-audit: promise ${p} not asked\\r?$`, 'm'));
+  assert.equal(r.out.split(/\r?\n/).filter((l) => l.startsWith('| ')).length, 0);
+  assert.match(r.out, /under 90%: none; /);
+  const report = spotReport(dir);
+  assert.match(report, /^- estimate, real-time, tokens, validator-cost and lesson were not judged for any task: this item has no usable metrics baseline \(no baseline file\)\.$/m);
+  assert.equal(spotIndex(dir).filter((x) => x.verdict === 'EXEMPT').length, 3 * RULED.length);
+  assert.ok(!fs.existsSync(path.join(dir, 'metrics', 'gate-baseline.json')));
+  assert.match(cli(['sample', '--item', dir, '--replay', 'SPOT-2026-02-03.md']).out, /the same sample as the run/);
+  // A baseline that appears later brings no audited task back.
+  fs.writeFileSync(path.join(dir, 'metrics', 'gate-baseline.json'), `${JSON.stringify(COVERING)}\n`);
+  fs.appendFileSync(path.join(dir, 'metrics', 'ledger.jsonl'), `${JSON.stringify({ kind: 'baseline', time: COVERING.since, ...COVERING })}\n`);
+  assert.match(cli(spotArgs(dir, 6, '2026-02-04')).out, /sample skipped \(0 closed tasks to draw from/);
 });

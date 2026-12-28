@@ -10,7 +10,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { record } from '../metrics/ledger.mjs';
 import { HISTORY_FILE, copyEvidence, planEvidence, taskHistory } from './evidence.mjs';
-import { MIN_DRAWABLE, ROW_THRESHOLD, Unreadable, assertBoard, autoSince, isMethodItem, logLine, boardRows, buildReport, drawSample, drawable, evaluate, indexPath, leadWindow, loadItem, percentsOf, readIndex, repeatedWork, undatedNote } from './sample.mjs';
+import { MIN_DRAWABLE, Unreadable, assertBoard, autoSince, isLow, isMethodItem, logLine, boardRows, buildReport, drawSample, drawable, evaluate, indexPath, leadWindow, loadItem, percentsOf, readIndex, repeatedWork, undatedNote } from './sample.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const KAIZEN = path.resolve(HERE, '..', '..');
@@ -526,7 +526,7 @@ function sample(o) {
     }
     assertBoard(boardText, boardFile);
     const board = parseBoard(boardText);
-    const ctx = loadItem(dir, { repos, ids: board.map((r) => r.id) });
+    const ctx = loadItem(dir, { repos, ids: board.map((r) => r.id), boardText });
     if (!o['no-history']) { const rows = historyFor(dir); if (rows) ctx.history = new Map(rows.map((h) => [h.task, h])); }
     // One row per task id: an id written on two done rows is one task, read from its last row.
     const byId = new Map();
@@ -564,7 +564,7 @@ function sample(o) {
   // The sample has its own generator: it depends on the seed and the population alone, not on the draw of the item.
   const picked = drawSample(population, mulberry32(seed));
   const verdicts = picked.flatMap((row) => evaluate(row, it.ctx));
-  const percents = percentsOf(verdicts, picked.length);
+  const percents = percentsOf(verdicts);
   const window = leadWindow(it.index, date);
   const leads = repeatedWork(it.ctx, window.from, window.to);
   // Done rows the board parser gives no task id to are outside the sample; the report counts them.
@@ -573,7 +573,7 @@ function sample(o) {
   let reportName = `SPOT-${date}.md`;
   let text;
   const methodItem = isMethodItem(item, o['method-item']);
-  const build = () => { const rows = boardRows(percents, date, reportName, leads, methodItem); text = buildReport({ date, seed, item, counts: { fresh: it.fresh.length, returned: it.returned.length }, sample: picked, verdicts, percents, leads, window, rows, reportName, skippedIds, repeatedIds: it.repeatedIds, undated: it.undated, methodItem }).text; return rows; };
+  const build = () => { const rows = boardRows(percents, date, reportName, leads, methodItem); text = buildReport({ date, seed, item, counts: { fresh: it.fresh.length, returned: it.returned.length }, sample: picked, verdicts, percents, leads, window, rows, reportName, skippedIds, repeatedIds: it.repeatedIds, undated: it.undated, unjudged: it.ctx.rule.why, methodItem }).text; return rows; };
   let rows = build();
   if (!o['dry-run']) {
     fs.mkdirSync(dir, { recursive: true });
@@ -586,12 +586,12 @@ function sample(o) {
     const index = [{ kind: 'run', date, seed, report: reportName, population: population.map((r) => r.id), sample: picked.map((r) => r.id) }, ...verdicts.map((v) => ({ kind: 'verdict', date, report: reportName, ...v }))];
     fs.appendFileSync(indexPath(it.dir), index.map((r) => `${JSON.stringify(r)}\n`).join(''));
   }
-  const exit = percents.some((p) => p.pct < ROW_THRESHOLD) ? 4 : 0;
+  const exit = percents.some(isLow) ? 4 : 0;
   const forLog = o['dry-run'] ? null : logLine({ date, seed, item, sampleSize: picked.length, populationSize: population.length, percents, reportName, exit });
   if (o.json) console.log(JSON.stringify({ seed, item, date, population: population.map((r) => r.id), fresh: it.fresh.length, returned: it.returned.length, sample: picked.map((r) => r.id), verdicts, percents: percents.map(({ id, ok, of, pct }) => ({ id, ok, of, pct })), leads, rows, report: o['dry-run'] ? null : reportName, logLine: forLog }));
   else {
     console.log(`surprise-audit: sample seed=${seed} item=${item} population=${population.length} (fresh ${it.fresh.length}, returned ${it.returned.length}) sample=${picked.length}: ${picked.map((r) => r.id).join(' ')}`);
-    for (const p of percents) console.log(`surprise-audit: promise ${p.id} ${p.ok}/${p.of} = ${p.pct}%`);
+    for (const p of percents) console.log(`surprise-audit: promise ${p.id} ${p.of ? `${p.ok}/${p.of} = ${p.pct}%` : 'not asked'}`);
     for (const l of leads) console.log(`surprise-audit: repeated ${l.phrase}: ${l.lines.length} Log lines`);
     for (const r of rows) console.log(r);
     console.log(o['dry-run'] ? 'surprise-audit: dry run, nothing written' : `surprise-audit: report ${path.join(dir, reportName)}`);
