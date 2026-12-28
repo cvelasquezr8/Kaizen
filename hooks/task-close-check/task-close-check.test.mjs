@@ -2040,7 +2040,8 @@ const noCodex = (w, id = 'T1') => gapOf(w, id, 'no codex row', `codex task='${id
 const bothGaps = (w, id = 'T1') => [noEstimate(w, id), noAudit(w, id), METRICS_LAST];
 // A reopened task is a new delivery: the lesson and the measure of the first one no longer count.
 // The text of a missing row of a reopened task: it names the time the baseline holds.
-const sinceReopened = (w, line, id = 'T1') => line.replace(': run ', ` since the task was reopened at ${baselineRows(w).at(-1).reopened[id]}: run `);
+// The audit command of a reopened task also leaves its row unmarked.
+const sinceReopened = (w, line, id = 'T1') => line.replace(' backfilled=yes', '').replace(': run ', ` since the task was reopened at ${baselineRows(w).at(-1).reopened[id]}: run `);
 const reopenedGaps = (w, id = 'T1') => [noEstimate(w, id), ...[noAudit, noLesson, noMeasure].map((gap) => sinceReopened(w, gap(w, id), id))];
 
 // An old Updated date: no close row is written, and the metrics rule never reads that cell.

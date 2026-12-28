@@ -137,14 +137,19 @@ function codexReports(itemDir, task) {
 }
 
 // What to run when Codex audited and the ledger has no row of it: one command for each log it left, else one to fill in.
-function recordCodex(itemDir, task, files) {
+function recordCodex(itemDir, task, files, audited) {
   const command = (log) => recordLine(itemDir, `codex task='${task}' 'round=<n>' ${log}`);
   const logCommand = (name) => (shellWord(name) === name
     ? command(`log='${slashed(path.resolve(itemDir, 'audits', name))}'`)
     : noCommand('file', `audits/${name}`));
   const logs = files.filter((n) => n.endsWith('.log'));
   const found = files.length ? `in the item folder: ${files.map((n) => shellWord(`audits/${n}`)).join(', ')}` : 'an audit row or a finding shows that Codex audited';
-  return [`no codex row for ${task}; ${found}`, ...(logs.length ? logs.map(logCommand) : [command("'log=<file>'")])];
+  return [
+    `no codex row for ${task}; ${found}`,
+    ...(logs.length ? logs.map(logCommand) : [command("'log=<file>'")]),
+    // A file can carry that name without Codex having written it; an audit row or a finding cannot.
+    ...(audited ? [] : ['for a report another model wrote, give --reason codexTokens=<text>']),
+  ];
 }
 
 // Why nothing was written for lack of a tag: the subagents that may be the missing ones, newest first, each with the
@@ -196,21 +201,29 @@ export async function measureTask(itemDir, task, { homes = defaultHomes(), confi
   if (got.skipped) console.error(`measure: ${got.skipped} unreadable transcript line(s), not counted`);
   const start = since ?? (Number.isFinite(got.firstMs) ? got.firstMs : null);
 
+  const audits = mine.filter((r) => r.kind === 'audit');
+  const codexRows = mine.filter((r) => r.kind === 'codex');
+  // An audit row by Codex, or a finding it raised, shows that it audited.
+  const codexAudited = audits.some((r) => r.auditor === 'codex')
+    || mine.some((r) => r.kind === 'finding' && r.sources.split(',').some((s) => s.startsWith('codex:')));
+  // A report or a log in the item shows it too: the ledger may only lack its row.
+  const codexFiles = codexRows.length ? [] : codexReports(itemDir, task);
+  // A refusal for a missing tag asks for that row as well, so that one run tells everything there is to record.
+  const unrecorded = () => (codexFiles.length ? recordCodex(itemDir, task, codexFiles, codexAudited) : []);
+
   // With every transcript gone there is nothing left to tag.
   const gone = recorded.length && got.missing === recorded.length ? `transcripts gone: ${got.missing} of ${recorded.length}` : undefined;
   if (!gone) {
     const list = { itemDir, task, untagged: got.untagged, start };
     const tagged = got.all.agents || Object.entries(overrides).some(([agent, o]) => agent !== 'main' && o.task === task);
-    if (!tagged) throw refuse(tagFirst(`no tagged agent or session for ${task}`, list).join('\n'));
+    if (!tagged) throw refuse([...tagFirst(`no tagged agent or session for ${task}`, list), ...unrecorded()].join('\n'));
     // A validator run as its own session has no tag to give: both of its values then need their reason.
     if (!got.validators.agents && !(reasons.validatorTokens && reasons.validatorCostUsd)) {
-      throw refuse([...tagFirst(`no tagged validator for ${task}`, list), 'or give --reason validatorTokens=<text> and --reason validatorCostUsd=<text> for a validator run as its own session'].join('\n'));
+      throw refuse([...tagFirst(`no tagged validator for ${task}`, list), 'or give --reason validatorTokens=<text> and --reason validatorCostUsd=<text> for a validator run as its own session', ...unrecorded()].join('\n'));
     }
   }
 
-  const audits = mine.filter((r) => r.kind === 'audit');
   const verified = audits.filter((r) => r.auditor === 'verifier');
-  const codexRows = mine.filter((r) => r.kind === 'codex');
   const close = mine.find((r) => r.kind === 'close');
   const rounds = new Set([...got.rounds, ...audits.map((r) => r.round)]);
   // Work after the close, a correction for one, moves the end. A backfilled row was written later than what it tells of.
@@ -236,12 +249,6 @@ export async function measureTask(itemDir, task, { homes = defaultHomes(), confi
     missingSessions: got.missing,
     doneRows: done[task],
   };
-
-  // An audit row by Codex, or a finding it raised, shows that it audited.
-  const codexAudited = audits.some((r) => r.auditor === 'codex')
-    || mine.some((r) => r.kind === 'finding' && r.sources.split(',').some((s) => s.startsWith('codex:')));
-  // A report or a log in the item shows it too: the ledger may only lack its row.
-  const codexFiles = codexRows.length ? [] : codexReports(itemDir, task);
 
   // The causes this tool can prove.
   const noPrice = (b) => (b.unpriced.size ? `no price for ${[...b.unpriced].join(', ')}` : gone);
@@ -270,9 +277,7 @@ export async function measureTask(itemDir, task, { homes = defaultHomes(), confi
   if (bare.length) {
     const lines = [`no reason for null ${bare.join(', ')}: give --reason <field>=<text> for each`];
     if (bare.includes('codexTokens') && (codexAudited || codexFiles.length)) {
-      lines.push(...recordCodex(itemDir, task, codexFiles));
-      // A file can carry that name without Codex having written it; the ledger rows cannot.
-      if (!codexAudited) lines.push('for a report another model wrote, give --reason codexTokens=<text>');
+      lines.push(...recordCodex(itemDir, task, codexFiles, codexAudited));
     }
     throw refuse(lines.join('\n'));
   }

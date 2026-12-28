@@ -777,3 +777,48 @@ test('late rows: a backfilled audit or correction row never moves the end of the
   const got = measured(fix.item);
   assert.deepEqual([got.wallMs, got.rounds, got.reported, got.confirmed], [70 * MIN, 2, 5, 2]);
 });
+
+test('late rows: the audit row of a reopened task, written by the printed command, ends its real time', async (t) => {
+  const { metricsGaps } = await import('../compliance/compliance.mjs');
+  const fix = plain(t);
+  // Reopened after the close: the close row stays the first one, so the new audit row says when the work ended.
+  const gap = metricsGaps(fix.item, 'T1', { ledger: readLedger(fix.item).rows, tool: metrics, doneRows: 1, reopened: at('12:00') }).find((g) => g.includes(' audit task='));
+  const [kind, ...pairs] = gap.slice(gap.indexOf(' audit task=') + 1).replace(/<n>/g, '0').replace(/'/g, '').split(' ');
+  const written = record(fix.item, kind, Object.fromEntries(pairs.map((p) => p.split('='))));
+  await measure(fix.item, 'T1', { homes: [fix.home] });
+  assert.equal(measured(fix.item).wallMs, Date.parse(written.time) - Date.parse(at('09:50')));
+});
+
+// Codex files with no codex row, and no tag for the task: none at all, or only a worker's.
+test('late rows: a refusal for a missing tag also asks for the codex row the files call for', (t) => {
+  const reason = 'for a report another model wrote, give --reason codexTokens=<text>';
+  for (const [first, agents] of [
+    ['measure: no tagged agent or session for T1', { u1: agent('worker', 'no tag', reply('10:00', { input: 1 })) }],
+    ['measure: no tagged validator for T1', { w1: agent('worker', '[T1] build', reply('10:00', { input: 1 })) }],
+  ]) {
+    const without = plain(t, { agents });
+    const rows = [taskRow('09:50'), sessionRow('S1'), audit('10:30', 'validator'), closeRow('11:00')];
+    const bare = item(path.join(without.dir, 'bare'), rows);
+    const before = printedLines(refused(bare, () => cli(bare, without.home), 2));
+    assert.equal(before[0], first);
+
+    const made = item(path.join(without.dir, 'filed'), rows);
+    fs.mkdirSync(path.join(made, 'audits'));
+    fs.writeFileSync(path.join(made, 'audits', 'T1-codex.log'), 'tokens used\n5\n');
+    const lines = printedLines(refused(made, () => cli(made, without.home), 2));
+    // The lines of the tag refusal stay as they are, with the codex ones after them.
+    const own = lines.slice(0, before.length);
+    assert.deepEqual(own, before.map((line) => line.split(slashed(bare)).join(slashed(made))));
+    const added = lines.slice(before.length);
+    assert.ok(added[0].includes('audits/T1-codex.log'), added.join('\n'));
+    assert.deepEqual(added.slice(1), [codexCommand(made, logArg(made, 'T1-codex.log')), reason]);
+
+    // With the codex row there, nothing is added.
+    record(made, 'codex', { task: 'T1', round: 1, log: path.join(made, 'audits', 'T1-codex.log') });
+    assert.equal(printedLines(refused(made, () => cli(made, without.home), 2)).length, before.length);
+
+    const unreadable = item(path.join(without.dir, 'unreadable'), rows);
+    fs.writeFileSync(path.join(unreadable, 'audits'), 'not a folder');
+    refused(unreadable, () => cli(unreadable, without.home), 1, /^measure: ENOTDIR/);
+  }
+});

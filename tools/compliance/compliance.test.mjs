@@ -1303,3 +1303,8 @@ test('late rows: a backfilled audit or correction row counts like any other for 
     assert.ok(gapNames([...delivered(), after]).includes(`the measure row is older than the last ${kind} row`), kind);
   }
 });
+
+test('late rows: for a reopened task the printed audit command has no backfilled mark', () => {
+  const [gap] = metricsGaps('/items/ab', 'T1', { ledger: delivered({ audit: { round: 1 } }), tool: '/k/metrics.mjs', doneRows: 1, reopened: minute(9) });
+  assert.equal(gap, `no audit row since the task was reopened at ${minute(9)}: run node '/k/metrics.mjs' record '/items/ab' audit task='T1' round=2 auditor=validator reported=<n> unique=<n> confirmed=<n> refuted=<n> unproven=<n>`);
+});
