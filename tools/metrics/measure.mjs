@@ -119,14 +119,38 @@ async function readSessions(ids, { task, homes, configPath, overrides, since, ro
   return got;
 }
 
+const slashed = (p) => p.split(path.sep).join('/');
+const noCommand = (what, name) => `no command is printed, first fix the ${what} name in ${shellWord(name)}, which holds a character a shell reads`;
+// `record <item> <rest>` as a line to paste. A path a shell would act on gets the name to fix in place of the command, as
+// in the close check.
+function recordLine(itemDir, rest) {
+  const [item, script] = [path.resolve(itemDir), tool].map(slashed);
+  const unsafe = [item, script].find((p) => shellWord(p) !== p);
+  return unsafe ? noCommand('folder', unsafe) : `node '${script}' record '${item}' ${rest}`;
+}
+
+// The files of the item's audits folder that Codex wrote for the task: <id>-codex.* and <id>-codex-*, the id whole.
+function codexReports(itemDir, task) {
+  const dir = path.join(itemDir, 'audits');
+  const own = [`${task}-codex.`, `${task}-codex-`];
+  return namesIn(dir).filter((n) => own.some((start) => n.startsWith(start)) && !statOf(path.join(dir, n))?.isDirectory()).sort();
+}
+
+// What to run when Codex audited and the ledger has no row of it: one command for each log it left, else one to fill in.
+function recordCodex(itemDir, task, files) {
+  const command = (log) => recordLine(itemDir, `codex task='${task}' 'round=<n>' ${log}`);
+  const logCommand = (name) => (shellWord(name) === name
+    ? command(`log='${slashed(path.resolve(itemDir, 'audits', name))}'`)
+    : noCommand('file', `audits/${name}`));
+  const logs = files.filter((n) => n.endsWith('.log'));
+  const found = files.length ? `in the item folder: ${files.map((n) => shellWord(`audits/${n}`)).join(', ')}` : 'an audit row or a finding shows that Codex audited';
+  return [`no codex row for ${task}; ${found}`, ...(logs.length ? logs.map(logCommand) : [command("'log=<file>'")])];
+}
+
 // Why nothing was written for lack of a tag: the subagents that may be the missing ones, newest first, each with the
 // command that tags it. A path a shell would act on gets the name to fix in place of the command, as in the close check.
 function tagFirst(what, { itemDir, task, untagged, start }) {
-  const [item, script] = [path.resolve(itemDir), tool].map((p) => p.split(path.sep).join('/'));
-  const unsafe = [item, script].find((p) => shellWord(p) !== p);
-  const command = (id) => (unsafe
-    ? `no command is printed, first fix the folder name in ${shellWord(unsafe)}, which holds a character a shell reads`
-    : `node '${script}' record '${item}' tag agent='${id}' task='${task}' 'round=<n>'`);
+  const command = (id) => recordLine(itemDir, `tag agent='${id}' task='${task}' 'round=<n>'`);
   const commandFor = (id) => {
     try { normalize('tag', { agent: id, task, round: 1 }); } catch { return 'no command, the ledger does not accept this id'; }
     return command(id);
@@ -216,6 +240,8 @@ export async function measureTask(itemDir, task, { homes = defaultHomes(), confi
   // An audit row by Codex, or a finding it raised, shows that it audited.
   const codexAudited = audits.some((r) => r.auditor === 'codex')
     || mine.some((r) => r.kind === 'finding' && r.sources.split(',').some((s) => s.startsWith('codex:')));
+  // A report or a log in the item shows it too: the ledger may only lack its row.
+  const codexFiles = codexRows.length ? [] : codexReports(itemDir, task);
 
   // The causes this tool can prove.
   const noPrice = (b) => (b.unpriced.size ? `no price for ${[...b.unpriced].join(', ')}` : gone);
@@ -231,7 +257,7 @@ export async function measureTask(itemDir, task, { homes = defaultHomes(), confi
     costUsd: noPrice(got.all),
     validatorTokens: gone,
     validatorCostUsd: noPrice(got.validators),
-    codexTokens: codexRows.length || codexAudited ? undefined : 'Codex did not audit',
+    codexTokens: codexRows.length || codexAudited || codexFiles.length ? undefined : 'Codex did not audit',
     rounds: gone,
   };
   const why = {};
@@ -241,7 +267,15 @@ export async function measureTask(itemDir, task, { homes = defaultHomes(), confi
     if (text === undefined) bare.push(field);
     else why[field] = text;
   }
-  if (bare.length) throw refuse(`no reason for null ${bare.join(', ')}: give --reason <field>=<text> for each`);
+  if (bare.length) {
+    const lines = [`no reason for null ${bare.join(', ')}: give --reason <field>=<text> for each`];
+    if (bare.includes('codexTokens') && (codexAudited || codexFiles.length)) {
+      lines.push(...recordCodex(itemDir, task, codexFiles));
+      // A file can carry that name without Codex having written it; the ledger rows cannot.
+      if (!codexAudited) lines.push('for a report another model wrote, give --reason codexTokens=<text>');
+    }
+    throw refuse(lines.join('\n'));
+  }
 
   recordMeasure(itemDir, { task, ...values, reasons: why }, rows);
   return { ignored: Object.keys(reasons).filter((f) => values[f] !== null) };

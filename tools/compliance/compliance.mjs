@@ -477,7 +477,8 @@ function measureGap(mine, measure, doneRows, since) {
 // says how to clear itself; `<...>` in a command is for the reader to fill in. ledger: the rows of the item ledger. tool:
 // absolute path of metrics.mjs. doneRows: how many done rows the board has for the id. reopened: when the task opened
 // again, if it did; a second delivery needs its own audit, lesson and measure, so only those written later count, and the text
-// for a missing one says since when. The audit command names a new round, so that no earlier round is rewritten. A codex
+// for a missing one says since when. The audit command names a new round, so that no earlier round is rewritten, and marks
+// its row backfilled: it is printed for a task already done, so the row is written after the work it tells of. A codex
 // row is asked for only when an audit row says Codex audited: with another second auditor there is no log to record. An id
 // the ledger would refuse gets no command, as no row could be written under it, and a path a shell would act on gets the
 // name to fix in place of the command. Paths are written with forward slashes, which Node reads on every system.
@@ -500,7 +501,7 @@ export function metricsGaps(dir, id, { ledger, tool, doneRows, reopened }) {
   const round = 1 + mine.reduce((n, x) => (x.kind === 'audit' ? Math.max(n, x.round) : n), 0);
   const gaps = [];
   if (!mine.some(hasEstimate)) gaps.push(`no estimate in minutes: ${record(`task task='${id}' 'type=<type>' backfilled=yes 'minutes=<minutes>'`)}`);
-  if (!audits.length) gaps.push(`no audit row${since}: ${record(`audit task='${id}' round=${round} auditor=validator reported=<n> unique=<n> confirmed=<n> refuted=<n> unproven=<n>`)}`);
+  if (!audits.length) gaps.push(`no audit row${since}: ${record(`audit task='${id}' round=${round} auditor=validator reported=<n> unique=<n> confirmed=<n> refuted=<n> unproven=<n> backfilled=yes`)}`);
   if (audits.some((x) => x.auditor === 'codex') && !mine.some((x) => x.kind === 'codex')) gaps.push(`no codex row: ${record(`codex task='${id}' round=<n> log=<file>`)}`);
   // The note is the one free text to fill in: the quotes hold its name too, so a reason typed there reaches the tool whole.
   const note = (forms) => record(`lesson task='${id}' 'note=<${forms}>'`);

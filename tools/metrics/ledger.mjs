@@ -170,10 +170,10 @@ const SCHEMA = {
   tag: [{ agent, task, round }, { backfilled }],
   task: [{ task, type: taskType }, { estimate, backfilled, base: baseSha, risk }],
   close: [{ task }, { backfilled, tier }],
-  audit: [{ task, round, auditor: text, reported: count, unique: count, confirmed: count, refuted: count, unproven: count }, { found_confirmed: count }],
+  audit: [{ task, round, auditor: text, reported: count, unique: count, confirmed: count, refuted: count, unproven: count }, { found_confirmed: count, backfilled }],
   codex: [{ task, round, log: text }, {}],
   tdd: [{ task, red: yesNo, green: yesNo, tests_added: count }, {}],
-  correction: [{ task, round: int(2) }, {}],
+  correction: [{ task, round: int(2) }, { backfilled }],
   escaped: [{ task, note: text }, {}],
   lesson: [{ task, note: lessonNote }, { backfilled }],
   // What the owner had to correct in a task, recorded by the orchestrator.

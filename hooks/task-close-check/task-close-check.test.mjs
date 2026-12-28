@@ -2035,7 +2035,7 @@ const METRICS_TOOL = slashed(fileURLToPath(new URL('../../tools/metrics/metrics.
 const METRICS_LAST = 'Record the rows named above with the commands given, then stop.';
 const gapOf = (w, id, what, rest) => `task-close-check: metrics of ${id} in ${ALPHA} missing: ${what}: run node '${METRICS_TOOL}' record '${slashed(w.dir)}' ${rest}`;
 const noEstimate = (w, id = 'T1') => gapOf(w, id, 'no estimate in minutes', `task task='${id}' 'type=<type>' backfilled=yes 'minutes=<minutes>'`);
-const noAudit = (w, id = 'T1') => gapOf(w, id, 'no audit row', `audit task='${id}' round=1 auditor=validator reported=<n> unique=<n> confirmed=<n> refuted=<n> unproven=<n>`);
+const noAudit = (w, id = 'T1') => gapOf(w, id, 'no audit row', `audit task='${id}' round=1 auditor=validator reported=<n> unique=<n> confirmed=<n> refuted=<n> unproven=<n> backfilled=yes`);
 const noCodex = (w, id = 'T1') => gapOf(w, id, 'no codex row', `codex task='${id}' round=<n> log=<file>`);
 const bothGaps = (w, id = 'T1') => [noEstimate(w, id), noAudit(w, id), METRICS_LAST];
 // A reopened task is a new delivery: the lesson and the measure of the first one no longer count.
@@ -2315,7 +2315,7 @@ test('metrics gate: a folder name a shell would act on gets no command, only its
 
 test('metrics gate: an ordinary item path with spaces gets a single-quoted command that records the row', async (t) => {
   const w = metricsWorld(t, { name: '000 - Kaizen', ledger: [taskEntry()] });
-  const line = `task-close-check: metrics of T1 in 000 - Kaizen missing: no audit row: run node '${METRICS_TOOL}' record '${slashed(w.dir)}' audit task='T1' round=1 auditor=validator reported=<n> unique=<n> confirmed=<n> refuted=<n> unproven=<n>`;
+  const line = `task-close-check: metrics of T1 in 000 - Kaizen missing: no audit row: run node '${METRICS_TOOL}' record '${slashed(w.dir)}' audit task='T1' round=1 auditor=validator reported=<n> unique=<n> confirmed=<n> refuted=<n> unproven=<n> backfilled=yes`;
   refusedWith(runMetrics(w), [line, METRICS_LAST]);
   const ran = runShell(line.slice(line.indexOf(': run ') + ': run '.length).replaceAll('<n>', '0'), emptyDir(t));
   assert.equal(ran.status, 0, ran.stderr);
@@ -3069,15 +3069,36 @@ const later = (minutes) => new Date(Date.parse(stamp) + minutes * 60000).toISOSt
 const fullRows = () => [taskEntry(), auditEntry(), at(AFTER, ledgerRow('lesson', 'T1', { note: 'dropped:a one-off slip' }))];
 const measureWorld = (t, rows = [], options = {}) => metricsWorld(t, { lessons: false, measures: false, ledger: [...fullRows(), ...rows], ...options });
 
+// Runs a printed line with a fixture Claude home that holds no transcript.
+function runWithNoTranscript(t, line) {
+  const home = emptyDir(t);
+  fs.mkdirSync(path.join(home, '.claude', 'projects'), { recursive: true });
+  return spawnSync(findBash(), ['-c', line], { cwd: emptyDir(t), encoding: 'utf8', env: { ...process.env, HOME: home, USERPROFILE: home } });
+}
+
 test('measure gate: a task with every row but the measure is refused with the command that measures it', (t) => {
   const w = measureWorld(t);
+  // A Codex report with no codex row would make the measure command ask for that row.
+  fs.rmSync(path.join(w.dir, 'audits', 'T1-codex.md'));
   refusedWith(runMetrics(w), [noMeasure(w), METRICS_LAST]);
   assert.deepEqual(metricsLog(w), [metricsRow('enforce', noMeasure(w))]);
   // The printed line clears the gap. Its home is a fixture with no transcript, so the row holds that as its reason.
-  const home = emptyDir(t);
-  fs.mkdirSync(path.join(home, '.claude', 'projects'), { recursive: true });
+  const ran = runWithNoTranscript(t, noMeasure(w).split(': run ')[1]);
+  assert.equal(ran.status, 0, ran.stderr);
+  silent(runMetrics(w));
+});
+
+test('late rows: with a Codex report and no codex row the printed measure command asks for that row, or for a reason', (t) => {
+  const w = measureWorld(t);
+  refusedWith(runMetrics(w), [noMeasure(w), METRICS_LAST]);
   const command = noMeasure(w).split(': run ')[1];
-  const ran = spawnSync(findBash(), ['-c', command], { cwd: emptyDir(t), encoding: 'utf8', env: { ...process.env, HOME: home, USERPROFILE: home } });
+  const before = fs.readFileSync(ledgerFile(w.dir), 'utf8');
+  const refused = runWithNoTranscript(t, command);
+  assert.equal(refused.status, 2, refused.stderr);
+  assert.ok(rawLines(refused).includes(`node '${METRICS_TOOL}' record '${slashed(w.dir)}' codex task='T1' 'round=<n>' 'log=<file>'`), refused.stderr);
+  assert.equal(fs.readFileSync(ledgerFile(w.dir), 'utf8'), before);
+  // A report another model wrote under that name needs a reason, not a row.
+  const ran = runWithNoTranscript(t, `${command} --reason 'codexTokens=another model wrote the report'`);
   assert.equal(ran.status, 0, ran.stderr);
   silent(runMetrics(w));
 });

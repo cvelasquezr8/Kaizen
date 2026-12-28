@@ -1289,3 +1289,17 @@ test('reopened gap: the audit command names the round after the highest one the 
   assert.equal(roundOf([]), '1');
   assert.equal(roundOf([audit(3), audit(1), audit(9, 'T2')]), '4');
 });
+
+test('late rows: the printed audit command ends with backfilled=yes', () => {
+  const [gap] = metricsGaps('/items/ab', 'T1', { ledger: [{ kind: 'task', task: 'T1', estimate: { wallMs: 0 } }], tool: '/k/metrics.mjs' });
+  assert.equal(gap, "no audit row: run node '/k/metrics.mjs' record '/items/ab' audit task='T1' round=1 auditor=validator reported=<n> unique=<n> confirmed=<n> refuted=<n> unproven=<n> backfilled=yes");
+});
+
+test('late rows: a backfilled audit or correction row counts like any other for the metrics rule', () => {
+  const late = delivered({ audit: { auditor: 'codex', backfilled: 'yes' } });
+  assert.deepEqual(gapNames(late), ['no codex row']);
+  for (const kind of ['audit', 'correction']) {
+    const after = { kind, task: 'T1', time: minute(9), backfilled: 'yes', confirmed: 0 };
+    assert.ok(gapNames([...delivered(), after]).includes(`the measure row is older than the last ${kind} row`), kind);
+  }
+});

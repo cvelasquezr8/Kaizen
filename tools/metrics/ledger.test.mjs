@@ -1416,3 +1416,30 @@ test('wall time: a measure row starts no task', () => {
   assert.equal(actualWallMs([measure], close), null);
   assert.equal(actualWallMs([measure, { kind: 'audit', time: at(-9), task: 'C1' }], close), 10 * MIN);
 });
+
+test('late rows: audit and correction rows take backfilled=yes and no other value', (t) => {
+  const item = scratch(t);
+  assert.equal(main([item, 'audit', 'task=T3', 'round=1', 'auditor=validator', 'reported=4', 'unique=3', 'confirmed=2', 'refuted=1', 'unproven=0', 'backfilled=yes']), 0);
+  assert.equal(main([item, 'correction', 'task=T3', 'round=2', 'backfilled=yes']), 0);
+  const { rows, errors } = readLedger(item);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(rows.map(({ time, ...r }) => r), [
+    { kind: 'audit', ...AUDIT, backfilled: 'yes' },
+    { kind: 'correction', task: 'T3', round: 2, backfilled: 'yes' },
+  ]);
+  const before = fs.readFileSync(ledgerFile(item), 'utf8');
+  for (const backfilled of ['no', 'true', '', 1]) {
+    refused(() => record(item, 'audit', { ...AUDIT, backfilled }));
+    refused(() => record(item, 'correction', { task: 'T3', round: 2, backfilled }));
+  }
+  assert.equal(fs.readFileSync(ledgerFile(item), 'utf8'), before);
+});
+
+test('late rows: a backfilled audit or correction row starts no wall time', () => {
+  const close = { kind: 'close', time: at(1), task: 'C1' };
+  for (const kind of ['audit', 'correction']) {
+    const late = { kind, time: at(-30), task: 'C1', backfilled: 'yes' };
+    assert.equal(actualWallMs([late], close), null, kind);
+    assert.equal(actualWallMs([late, { kind: 'tag', time: at(-9), task: 'C1' }], close), 10 * MIN, kind);
+  }
+});

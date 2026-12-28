@@ -656,3 +656,124 @@ test('a transcript that cannot be read is named', (t) => {
   const err = refused(fix.item, () => cli(fix.item, fix.home), 1, /^measure: EISDIR/);
   assert.ok(err.includes(broken), err);
 });
+
+// An item with no codex row whose audits folder holds the given names; a name ending in a slash is a folder.
+function codexWorld(t, files, { id = 'T1', rows = [], name } = {}) {
+  const dir = scratch(t);
+  const home = path.join(dir, 'home');
+  session(home, 'S1', {
+    agents: {
+      w1: agent('worker', `[${id}] build`, reply('10:00', { input: 100 })),
+      v1: agent('validator', `[${id}] audit`, reply('10:10', { model: OPUS, input: 50 })),
+    },
+  });
+  const ledger = [taskRow('09:50'), sessionRow('S1'), audit('10:30', 'validator'), closeRow('11:00'), ...rows];
+  const made = item(name ? path.join(dir, name) : dir, ledger.map((r) => (r.task === 'T1' ? { ...r, task: id } : r)), [[`${id} Build`, 'done']]);
+  if (files) {
+    fs.mkdirSync(path.join(made, 'audits'));
+    for (const file of files) {
+      if (file.endsWith('/')) fs.mkdirSync(path.join(made, 'audits', file));
+      else fs.writeFileSync(path.join(made, 'audits', file), 'model: gpt-synth-1\ntokens used\n1,200\n');
+    }
+  }
+  return { dir, home, item: made };
+}
+const slashed = (p) => p.split(path.sep).join('/');
+const codexCommand = (made, log, id = 'T1') => `node '${slashed(metrics)}' record '${slashed(made)}' codex task='${id}' 'round=<n>' ${log}`;
+const logArg = (made, name) => `log='${slashed(made)}/audits/${name}'`;
+const printedLines = (err) => err.split(/\r?\n/).filter(Boolean);
+const commandsIn = (err) => printedLines(err).filter((line) => line.startsWith('node '));
+const NO_CODEX_REASON = /^measure: no reason for null codexTokens: give --reason <field>=<text> for each$/m;
+
+test('late rows: a Codex report with no codex row writes nothing, names the file and prints the record command', (t) => {
+  const fix = codexWorld(t, ['T1-codex.md']);
+  const err = refused(fix.item, () => cli(fix.item, fix.home), 2, NO_CODEX_REASON);
+  assert.ok(err.includes('audits/T1-codex.md'), err);
+  assert.deepEqual(commandsIn(err), [codexCommand(fix.item, "'log=<file>'")]);
+  assert.ok(printedLines(err).includes('for a report another model wrote, give --reason codexTokens=<text>'), err);
+});
+
+test('late rows: each Codex log file is named in a record command of its own', async (t) => {
+  const fix = codexWorld(t, ['T1-codex.md', 'T1-codex.log', 'T1-codex-r2.log', 'T1-codex-r2.md']);
+  const err = refused(fix.item, () => cli(fix.item, fix.home), 2, NO_CODEX_REASON);
+  for (const name of ['T1-codex.md', 'T1-codex.log', 'T1-codex-r2.log', 'T1-codex-r2.md']) assert.ok(err.includes(`audits/${name}`), err);
+  assert.deepEqual(commandsIn(err), ['T1-codex-r2.log', 'T1-codex.log'].map((name) => codexCommand(fix.item, logArg(fix.item, name))));
+
+  // With the rows of those commands recorded the count is measured.
+  for (const name of ['T1-codex.log', 'T1-codex-r2.log']) record(fix.item, 'codex', { task: 'T1', round: 1, log: path.join(fix.item, 'audits', name) });
+  await measure(fix.item, 'T1', { homes: [fix.home] });
+  assert.equal(measured(fix.item).codexTokens, 2400);
+});
+
+test('late rows: only a file whose name holds the id and codex as exact parts counts', (t) => {
+  for (const [id, counted, other] of [
+    ['T7', ['T7-codex.md', 'T7-codex.log', 'T7-codex-r2.md'], ['T7a-codex.md', 'T7-x-codex.md', 'T70-codex.md', 'T7-codexa.md', 'T7-codex', 'XT7-codex.md', 'T7-validator.md', 'T7-codex-dir/']],
+    ['T1.2', ['T1.2-codex.md'], ['T1x2-codex.md', 'T1-codex.md']],
+  ]) {
+    for (const name of counted) {
+      const fix = codexWorld(t, [name], { id });
+      const r = spawnSync(process.execPath, [metrics, 'measure', fix.item, '--task', id, '--claude-home', fix.home], { encoding: 'utf8' });
+      assert.equal(r.status, 2, `${name}: ${r.stderr}`);
+      assert.ok(r.stderr.includes(`audits/${name}`), r.stderr);
+    }
+    const fix = codexWorld(t, other, { id });
+    const r = spawnSync(process.execPath, [metrics, 'measure', fix.item, '--task', id, '--claude-home', fix.home], { encoding: 'utf8' });
+    assert.equal(r.status, 0, `${id}: ${r.stderr}`);
+    assert.deepEqual(measured(fix.item).reasons, { codexTokens: 'Codex did not audit' });
+  }
+});
+
+test('late rows: a given reason writes the null for a report another model wrote', (t) => {
+  const fix = codexWorld(t, ['T1-codex.md']);
+  const r = cli(fix.item, fix.home, '--reason', 'codexTokens=another model wrote the report');
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual([measured(fix.item).codexTokens, measured(fix.item).reasons], [null, { codexTokens: 'another model wrote the report' }]);
+});
+
+test('late rows: an empty or absent audits folder says nothing, one that cannot be read exits 1', (t) => {
+  for (const files of [null, []]) {
+    const fix = codexWorld(t, files);
+    const r = cli(fix.item, fix.home);
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(measured(fix.item).reasons, { codexTokens: 'Codex did not audit' });
+  }
+  const fix = codexWorld(t, null);
+  fs.writeFileSync(path.join(fix.item, 'audits'), 'not a folder');
+  refused(fix.item, () => cli(fix.item, fix.home), 1, /^measure: ENOTDIR/);
+});
+
+test('late rows: with an audit row or a finding by Codex the refusal prints the same record command', (t) => {
+  const finding = row('finding', '10:30', { task: 'T1', round: 1, id: 'U1', sources: 'codex:F2', verdict: 'CONFIRMED' });
+  for (const rows of [[audit('10:30', 'codex')], [finding]]) {
+    const bare = codexWorld(t, null, { rows });
+    const err = refused(bare.item, () => cli(bare.item, bare.home), 2, NO_CODEX_REASON);
+    assert.deepEqual(commandsIn(err), [codexCommand(bare.item, "'log=<file>'")]);
+    assert.ok(!err.includes('another model'), err);
+
+    const logged = codexWorld(t, ['T1-codex.log'], { rows });
+    const named = refused(logged.item, () => cli(logged.item, logged.home), 2, NO_CODEX_REASON);
+    assert.deepEqual(commandsIn(named), [codexCommand(logged.item, logArg(logged.item, 'T1-codex.log'))]);
+  }
+});
+
+test('late rows: a folder or file name a shell reads gets no codex command', (t) => {
+  const folder = codexWorld(t, ['T1-codex.log'], { name: "it's" });
+  const err = refused(folder.item, () => cli(folder.item, folder.home), 2, /^no command is printed, first fix the folder name in '.*it\\x27s/m);
+  assert.deepEqual(commandsIn(err), []);
+
+  const file = codexWorld(t, ['T1-codex-$(x).log']);
+  const named = refused(file.item, () => cli(file.item, file.home), 2, /^no command is printed, first fix the file name in 'audits\/T1-codex-\\x24\\x28x\\x29\.log', which holds a character a shell reads$/m);
+  assert.deepEqual(commandsIn(named), []);
+  assert.ok(!named.includes('$('), named);
+});
+
+test('late rows: a backfilled audit or correction row never moves the end of the work, and still counts', async (t) => {
+  const late = [
+    audit('15:00', 'recheck', { round: 2, reported: 3, confirmed: 1 }),
+    row('correction', '16:00', { task: 'T1', round: 2 }),
+  ].map((r) => ({ ...r, backfilled: 'yes' }));
+  const fix = plain(t, { rows: late });
+  await measure(fix.item, 'T1', { homes: [fix.home] });
+  const got = measured(fix.item);
+  assert.deepEqual([got.wallMs, got.rounds, got.reported, got.confirmed], [70 * MIN, 2, 5, 2]);
+});
