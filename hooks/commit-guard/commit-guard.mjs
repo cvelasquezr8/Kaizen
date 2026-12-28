@@ -1,7 +1,8 @@
 // commit-guard: PreToolUse hook for Bash and PowerShell. On `git commit` it checks the message (Conventional header, no
 // AI attribution, no internal ids, no workflow phrases, no private terms), the lines the commit adds (ids, token shapes),
 // the staged file names (no sensitive file), the branch (not main, master, developer, develop) and, for the main thread,
-// the approved-work list. It parses and classifies the command; it never runs it (the one process it starts is git).
+// the approved-work list. It compares the commit's author and committer addresses with the one the account map records for the
+// repository folder. It parses and classifies the command; it never runs it (the one process it starts is git).
 // A commit run through `wsl [-d <distro>] --exec git -C <linux dir> commit ...` is read like a native one, but every process the guard
 // starts for it (git, and `cat` for -F) runs inside WSL through `wsl --exec`, never Windows git on a Linux path; without an absolute
 // Linux -C, with GIT_DIR / GIT_INDEX_FILE / GIT_WORK_TREE / --git-dir / --work-tree, or with a GIT_ name in WSLENV, it is refused
@@ -12,7 +13,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { runGuard, guardHome } from '../lib/guard-core.mjs';
 import { parse } from '../lib/shell-parse.mjs';
-import { enablePathCache, normalizePath, sensitiveKind } from '../lib/path-policy.mjs';
+import { enablePathCache, normalizePath, isInside, sensitiveKind } from '../lib/path-policy.mjs';
 import { tokenClass } from '../lib/token-shapes.mjs';
 import { certainCommitDir } from '../lib/scratch.mjs';
 import { workerPane, workerCheck, workerFinding } from '../lib/worker-role.mjs';
@@ -67,8 +68,9 @@ let deadline = Infinity;
 
 // The options of `git commit` that decide the message and the files: -m -F -C -c --trailer --amend --no-edit -a and paths.
 // `lit[i]` (from the parser) is true when rest[i] holds nothing the shell would expand; each message keeps it.
+// --author and --reset-author decide whose address the commit carries.
 function commitOptions(rest, lit) {
-  const o = { messages: [], files: [], reuse: [], trailers: [], paths: [], all: false, amend: false, noEdit: false, generated: false };
+  const o = { messages: [], files: [], reuse: [], trailers: [], paths: [], all: false, amend: false, noEdit: false, generated: false, author: null, resetAuthor: false };
   for (let i = 0; i < rest.length; i++) {
     const a = rest[i];
     if (a === '--') { o.paths.push(...rest.slice(i + 1)); break; }
@@ -80,7 +82,9 @@ function commitOptions(rest, lit) {
       else if (name === 'reuse-message' || name === 'reedit-message') o.reuse.push(value());
       else if (name === 'trailer') o.trailers.push(value());
       else if (name === 'fixup' || name === 'squash') { value(); o.generated = true; } // git writes these messages itself
-      else if (['author', 'date', 'cleanup', 'template', 'pathspec-from-file'].includes(name)) value();
+      else if (name === 'author') o.author = value();
+      else if (['date', 'cleanup', 'template', 'pathspec-from-file'].includes(name)) value();
+      else if (name === 'reset-author') o.resetAuthor = true;
       else if (name === 'all') o.all = true;
       else if (name === 'amend') o.amend = true;
       else if (name === 'no-edit') o.noEdit = true;
@@ -109,14 +113,128 @@ const readTerms = () => {
   }
 };
 
+// ---- the commit account ----
+// What each commit of a call needs for the account check, kept while the call is analyzed.
+const commitsOf = new WeakMap();
+
+// The `-c` options of a commit that set an identity. git itself settles them against the configuration, so they are passed on to it.
+function identityConfig(argv, end) {
+  const out = [];
+  for (let i = 1; i < end; i++) {
+    if (argv[i] === '-c') {
+      const v = argv[++i] ?? '';
+      if (/^(?:user|author|committer)\.(?:name|email)(?:=|$)/i.test(v)) out.push('-c', v);
+    } else if (/^(?:-C|--git-dir|--work-tree|--namespace)$/.test(argv[i])) i++;
+  }
+  return out;
+}
+
+const slashed = (p) => p.replace(/\\/g, '/').replace(/\/+$/, '');
+
+// accounts.json as [{ unc, key, email }]: null when there is no map; any other problem throws. A folder written //... (a WSL
+// repository) is compared as text, so no lookup reaches into a distro; any other folder is resolved as the path policy does.
+function readAccounts() {
+  let raw;
+  try { raw = fs.readFileSync(path.join(guardHome(), 'accounts.json'), 'utf8'); } catch (e) {
+    if (e.code === 'ENOENT') return null;
+    throw e;
+  }
+  const map = JSON.parse(raw);
+  if (map?.schema !== 1 || !Array.isArray(map.accounts)) throw new Error('wrong form');
+  const seen = new Set();
+  return map.accounts.map((a) => {
+    const folder = a?.folder;
+    const email = a?.email;
+    if (typeof folder !== 'string' || !path.isAbsolute(folder) || typeof email !== 'string' || !email.trim()) throw new Error('wrong form');
+    const unc = slashed(folder).startsWith('//');
+    const key = unc ? slashed(folder) : normalizePath(folder);
+    const same = !unc && (process.platform === 'win32' || process.platform === 'darwin') ? key.toLowerCase() : key;
+    if (seen.has(same)) throw new Error('two entries for one folder');
+    seen.add(same);
+    return { unc, key, email: email.trim().toLowerCase() };
+  });
+}
+
+// The address recorded for a repository: the entry with the longest folder that holds its top folder, or null. As in the
+// approved-work list, a WSL repository is named //wsl.localhost/<distro>/<Linux path>, so the default distro has no name.
+function recordedEmail(accounts, { top, wsl }) {
+  const here = wsl ? (wsl.distro ? `//wsl.localhost/${wsl.distro}/${slashed(top).replace(/^\/+/, '')}` : null) : slashed(top);
+  if (here === null) return null;
+  const covers = (e) => {
+    if (wsl) return e.unc && (here === e.key || here.startsWith(`${e.key}/`));
+    return (!e.unc || here.startsWith('//')) && isInside(top, e.key);
+  };
+  return accounts.filter(covers).sort((a, b) => b.key.length - a.key.length)[0]?.email ?? null;
+}
+
+// The address a commit would carry for one role ('AUTHOR' or 'COMMITTER'), in git's order: --author, the environment prefix, else
+// what git itself says in that repository. It throws when the address cannot be told, also when the shell would still expand it.
+function roleEmail(role, { dir, wsl, env, prefix, config, author }, deadline) {
+  const angled = (text) => /<([^<>]*)>/.exec(text)?.[1];
+  const fromGit = () => {
+    // Only the identity variables of the prefix reach git: any other one could change which program the guard starts.
+    const names = Object.fromEntries(['GIT_AUTHOR_NAME', 'GIT_COMMITTER_NAME', 'EMAIL'].filter((k) => k in prefix).map((k) => [k, prefix[k]]));
+    return angled(git(dir, { ...names, ...env }, [...config, 'var', `GIT_${role}_IDENT`], [0], wsl, deadline).stdout);
+  };
+  const email = role === 'AUTHOR' && author !== null ? angled(author) : prefix[`GIT_${role}_EMAIL`] ?? fromGit();
+  if (email === undefined || /[$`]/.test(email)) throw new Error('the address cannot be told');
+  return email.trim().toLowerCase();
+}
+
+// The finding of the account rule. It never throws: a map, a git or a timeout that fails is an ask with a fixed reason, so it
+// cannot change what the other rules answer. No reason holds an address, a folder or anything read from the map.
+function accountFinding(ctx) {
+  const commits = commitsOf.get(ctx);
+  if (!commits?.length) return null;
+  const askOwner = ctx.isMain ? 'ask the owner, and quote the owner in the hatch reason.' : 'ask the orchestrator.';
+  try {
+    const accounts = readAccounts();
+    if (accounts === null) {
+      const marker = path.join(guardHome(), 'state', 'accounts-missing.flag');
+      try {
+        fs.mkdirSync(path.dirname(marker), { recursive: true });
+        fs.writeFileSync(marker, '', { flag: 'wx' });
+      } catch (e) {
+        if (e.code === 'EEXIST') return null;
+      }
+      return { verdict: 'info', reason: 'accounts.json does not exist: the commit account check is skipped.' };
+    }
+    let ask = null;
+    for (const commit of commits) {
+      const recorded = recordedEmail(accounts, commit);
+      if (recorded === null) {
+        ask ??= { verdict: 'ask', reason: 'No entry of the account map covers this repository, so the commit account cannot be checked.', recover: `record the folder and its address in accounts.json in the guard home, or ${askOwner}` };
+        continue;
+      }
+      // An amend or a reused commit keeps the author it had, unless the command sets a new one.
+      for (const role of commit.keepsAuthor ? ['COMMITTER'] : ['AUTHOR', 'COMMITTER']) {
+        try {
+          if (roleEmail(role, commit, ctx.deadline) !== recorded) {
+            return { verdict: 'deny', reason: "The commit's author or committer address is not the one recorded for this folder.", recover: `commit with the recorded address (user.email in the repository, no other --author or environment value), or ${askOwner}${hatchNote(ctx.isMain, 'account')}` };
+          }
+        } catch {
+          ask ??= { verdict: 'ask', reason: 'The commit address cannot be determined, so the commit account cannot be checked.', recover: `set user.name and user.email in the repository and write --author or the address literally, or ${askOwner}` };
+        }
+      }
+    }
+    return ask;
+  } catch {
+    return { verdict: 'ask', reason: 'The account map cannot be read or is not in the expected form, so the commit account cannot be checked.', recover: `fix accounts.json in the guard home (its form is in the commit-guard README), or ${askOwner}` };
+  }
+}
+
+const hatchNote = (isMain, rule) => (isMain ? ` With the owner's agreement the main thread may start the command with the line "# kaizen-allow ${rule}: <reason>".` : '');
+
 function analyze(ctx) {
   const { input, isMain } = ctx;
   deadline = ctx.deadline ?? Infinity;
   const command = typeof input.tool_input?.command === 'string' ? input.tool_input.command : '';
   const found = new Map();
+  const commits = [];
+  commitsOf.set(ctx, commits);
   let local = new Map(); // the findings of the commit being read
   const add = (rule, verdict, reason, recover, extra = {}) => {
-    const exception = isMain && verdict === 'deny' ? ` With the owner's agreement the main thread may start the command with the line "# kaizen-allow ${rule}: <reason>".` : '';
+    const exception = verdict === 'deny' ? hatchNote(isMain, rule) : '';
     if (!local.has(rule)) local.set(rule, { verdict, reason, recover: `${recover}${exception}`, ...extra });
   };
   // Merges the findings of one commit into `found`. A subject (the repository, only for SUBJECT_RULES) survives only while every
@@ -255,6 +373,11 @@ function analyze(ctx) {
     const cls = tokenClass(added);
     if (cls) add('diff-secret-token', 'deny', 'A line the commit adds holds a token-shaped secret.', 'remove the secret from the added lines and rotate it if it was real.', { tokenClass: cls });
 
+    commits.push({
+      top, dir, wsl, env, prefix: c.env, config: identityConfig(c.argv, c.argv.length - rest.length - 1),
+      author: o.author, keepsAuthor: (o.amend || o.reuse.length > 0) && !o.resetAuthor && o.author === null,
+    });
+
     // ---- branch and approval ----
     const branch = branchOf(run, abbrev); // null: detached HEAD
     if (PROTECTED_BRANCHES.has(branch)) fail('protected-branch', 'Commits on main, master, developer and develop are not allowed.', 'commit on a feature branch and let the owner merge.');
@@ -296,13 +419,19 @@ const unlessDenied = (ctx, run) => {
 };
 
 const memo = new WeakMap();
+const analysis = (ctx) => {
+  if (!memo.has(ctx)) memo.set(ctx, analyze(ctx));
+  return memo.get(ctx);
+};
 const rules = [workerRule, ...NAMES.map((name) => ({
   name,
   hatchValid: name === 'unapproved-work' ? ownerQuote : undefined,
-  check: (ctx) => unlessDenied(ctx, () => {
-    if (!memo.has(ctx)) memo.set(ctx, analyze(ctx));
-    return memo.get(ctx).get(name);
-  }),
-}))];
+  check: (ctx) => unlessDenied(ctx, () => analysis(ctx).get(name)),
+})), {
+  // Last, so the git calls of its own start after every other rule has been judged.
+  name: 'account',
+  hatchValid: ownerQuote,
+  check: (ctx) => unlessDenied(ctx, () => { analysis(ctx); return accountFinding(ctx); }),
+}];
 
 runGuard({ name: 'commit-guard', rules });

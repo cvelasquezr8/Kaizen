@@ -4,7 +4,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 // A test run inside a worker pane must not turn the worker rule on for the guards it spawns.
 for (const k of ['KAIZEN_ROLE', 'KAIZEN_PANE', 'CLAUDE_CONFIG_DIR']) delete process.env[k];
@@ -301,7 +301,7 @@ test('a missing private-terms file skips the check and is logged once per guard 
   assert.deepEqual([first.status, second.status, first.stdout, second.stdout], [0, 0, '', '']);
   assert.deepEqual(second.log.filter((l) => l.rule === 'private-terms-missing').map((l) => l.verdict), ['info']);
   const present = await send('git commit -m "feat: x"', { terms: 'acmecorp\n' });
-  assert.deepEqual(present.log, []);
+  assert.deepEqual(present.log.filter((l) => l.rule === 'private-terms-missing'), []);
 });
 
 test('log mode (the default) never blocks: exit 0, no output, would-deny lines without the message', async () => {
@@ -1197,4 +1197,270 @@ test('the body of `function name { ... }` is read: a commit in it is judged, and
     'bash -c "function g { git commit -m x; }; g"',
     'function g { cd <R>; }; git commit -m x',
   ]) assert.equal(problem(await send(command), 'deny', 'commit-format'), '', command);
+});
+
+// ---- rule account: the address a commit carries against the one recorded for its folder ----
+const ACC = fwd(path.join(root, 'acc'));
+const MINE = 'me@example.com';
+const OTHER_ADDRESS = 'other@example.com';
+const NO_CONFIG = fwd(path.join(root, 'gitconfig-empty'));
+fs.writeFileSync(NO_CONFIG, '');
+// No identity of the machine or of the test run may reach a verdict: an undefined value leaves the variable out of the guard's environment.
+const IDENTITY = {
+  GIT_CONFIG_GLOBAL: NO_CONFIG, GIT_CONFIG_NOSYSTEM: '1', EMAIL: undefined,
+  GIT_AUTHOR_NAME: undefined, GIT_AUTHOR_EMAIL: undefined, GIT_COMMITTER_NAME: undefined, GIT_COMMITTER_EMAIL: undefined,
+};
+const identify = (repo, email) => { git(repo, 'config', 'user.name', 'Me'); git(repo, 'config', 'user.email', email); };
+const listed = (repo, branch = 'feat/x') => APPROVED.push({ repo, branch, plan: 'plan.md', until: '2999-12-31' });
+// A repository at a chosen folder, on feat/x, approved, with `email` in its own configuration (null: none).
+const place = (folder, email = MINE) => {
+  fs.cpSync(mkRepo({ listed: false }), folder, { recursive: true });
+  if (email) identify(folder, email);
+  listed(folder);
+  return folder;
+};
+const mapOf = (...entries) => JSON.stringify({ schema: 1, accounts: entries.map(([folder, email]) => ({ folder, email })) });
+const accSend = (command, { map = mapOf([ACC, MINE]), env = {}, home, ...opts } = {}) => {
+  const h = home ?? fs.mkdtempSync(path.join(root, 'home-'));
+  if (map !== null) fs.writeFileSync(path.join(h, 'accounts.json'), map);
+  return send(command, { home: h, terms: '', env: { ...IDENTITY, ...env }, ...opts });
+};
+const DIFFERENT = "The commit's author or committer address is not the one recorded for this folder.";
+const UNCOVERED = 'No entry of the account map covers this repository, so the commit account cannot be checked.';
+const BAD_MAP = 'The account map cannot be read or is not in the expected form, so the commit account cannot be checked.';
+const UNKNOWN = 'The commit address cannot be determined, so the commit account cannot be checked.';
+const ABSENT = 'accounts.json does not exist: the commit account check is skipped.';
+const rows = (r) => r.log.filter((l) => l.rule === 'account').map((l) => [l.verdict, l.reason]);
+const answers = (r, verdict, reason, label) => {
+  assert.equal(problem(r, verdict, 'account'), '', label);
+  assert.ok(r.decision.permissionDecisionReason.startsWith(`${reason} Recover: `), `${label}: ${r.decision.permissionDecisionReason}`);
+  assert.deepEqual(rows(r), [[verdict, reason]], label);
+};
+const passes = (r, label) => { assert.equal(silent(r), '', label); assert.deepEqual(rows(r), [], label); };
+const COMMIT = 'git commit -m "fix: tidy the parser"';
+const expectAll = async (cases, repo, opts = {}) => {
+  const results = await pool(cases, ([command]) => accSend(command, { cwd: repo, ...opts }));
+  cases.forEach(([command, verdict, reason], i) => (verdict ? answers(results[i], verdict, reason, command) : passes(results[i], command)));
+};
+const traced = async (command, opts) => {
+  const trace = path.join(root, `trace-${++made}.txt`);
+  const r = await accSend(command, { ...opts, env: { ...opts.env, GIT_TRACE: trace } });
+  return { r, vars: fs.readFileSync(trace, 'utf8').split('\n').filter((l) => /trace: built-in: git var /.test(l)).length };
+};
+
+test('[account] the recorded address passes, letter case aside; another one is denied', async () => {
+  const mine = place(`${ACC}/same/mine`);
+  const other = place(`${ACC}/same/other`, OTHER_ADDRESS);
+  passes(await accSend(COMMIT, { cwd: mine }), 'same address');
+  passes(await accSend(COMMIT, { cwd: mine, map: mapOf([ACC, 'ME@Example.COM']) }), 'other letter case');
+  const r = await accSend(COMMIT, { cwd: other });
+  answers(r, 'deny', DIFFERENT, 'another address');
+  assert.match(r.decision.permissionDecisionReason, /# kaizen-allow account: <reason>/);
+});
+
+test('[account] the address is the one git would use: includeIf, -c, the environment prefixes and --author', async () => {
+  const included = fwd(path.join(root, 'gitconfig-included'));
+  const global = fwd(path.join(root, 'gitconfig-global'));
+  fs.writeFileSync(included, `[user]\n\temail = ${MINE}\n`);
+  fs.writeFileSync(global, `[user]\n\tname = Me\n\temail = ${OTHER_ADDRESS}\n[includeIf "gitdir/i:${ACC}/inc/"]\n\tpath = ${included}\n`);
+  const env = { GIT_CONFIG_GLOBAL: global };
+  passes(await accSend(COMMIT, { cwd: place(`${ACC}/inc/app`, null), env }), 'includeIf gives the recorded address');
+  answers(await accSend(COMMIT, { cwd: place(`${ACC}/plain/app`, null), env }), 'deny', DIFFERENT, 'outside the includeIf folder');
+
+  await expectAll([
+    [`git -c user.email=${OTHER_ADDRESS} commit -m "fix: x"`, 'deny', DIFFERENT],
+    [`git -c author.email=${OTHER_ADDRESS} commit -m "fix: x"`, 'deny', DIFFERENT],
+    [`git -c committer.email=${OTHER_ADDRESS} commit -m "fix: x"`, 'deny', DIFFERENT],
+    [`GIT_AUTHOR_EMAIL=${OTHER_ADDRESS} ${COMMIT}`, 'deny', DIFFERENT],
+    [`GIT_COMMITTER_EMAIL=${OTHER_ADDRESS} ${COMMIT}`, 'deny', DIFFERENT],
+    [`${COMMIT} --author="Other <${OTHER_ADDRESS}>"`, 'deny', DIFFERENT],
+    [`${COMMIT} --author "Other <${OTHER_ADDRESS}>"`, 'deny', DIFFERENT],
+    [`${COMMIT} --author="Me <${MINE}>"`],
+    [`${COMMIT} --author=Other`, 'ask', UNKNOWN],
+    [`${COMMIT} --author="$WHO"`, 'ask', UNKNOWN],
+    [`${COMMIT} --author="Me <$WHO@example.com>"`, 'ask', UNKNOWN],
+    [`GIT_AUTHOR_EMAIL=$WHO ${COMMIT}`, 'ask', UNKNOWN],
+  ], place(`${ACC}/sources/mine`));
+
+  await expectAll([
+    [`git -c user.email=${MINE} commit -m "fix: x"`],
+    [`GIT_AUTHOR_EMAIL=${MINE} GIT_COMMITTER_EMAIL=${MINE} ${COMMIT}`],
+    [`GIT_AUTHOR_EMAIL=${OTHER_ADDRESS} GIT_COMMITTER_EMAIL=${MINE} ${COMMIT} --author="Me <${MINE}>"`],
+    [`GIT_COMMITTER_EMAIL=${MINE} ${COMMIT}`, 'deny', DIFFERENT], // the author still comes from the configuration
+  ], place(`${ACC}/sources/other`, OTHER_ADDRESS));
+});
+
+test('[account] with --amend and -C / -c only the committer is compared, unless the author is set anew', async () => {
+  const author = `GIT_AUTHOR_EMAIL=${OTHER_ADDRESS}`;
+  const committer = `GIT_COMMITTER_EMAIL=${OTHER_ADDRESS}`;
+  await expectAll([
+    [`${author} git commit --amend -m "fix: x"`],
+    [`${author} git commit -C HEAD`],
+    [`${author} git commit -c HEAD`],
+    [`${author} git commit --reuse-message=HEAD`],
+    [`${committer} git commit --amend -m "fix: x"`, 'deny', DIFFERENT],
+    [`${committer} git commit -C HEAD`, 'deny', DIFFERENT],
+    [`${author} git commit --amend --reset-author -m "fix: x"`, 'deny', DIFFERENT],
+    [`${author} git commit -C HEAD --reset-author`, 'deny', DIFFERENT],
+    [`git commit --amend -m "fix: x" --author="Other <${OTHER_ADDRESS}>"`, 'deny', DIFFERENT],
+    [`git commit -C HEAD --author "Other <${OTHER_ADDRESS}>"`, 'deny', DIFFERENT],
+  ], place(`${ACC}/reuse/mine`));
+});
+
+test('[account] the longest entry wins, a name that only starts like an entry is outside it, and an uncovered repository is asked about', async () => {
+  const work = `${ACC}/nest/work`;
+  const map = mapOf([`${work}/side/`, OTHER_ADDRESS], [work, MINE]);
+  passes(await accSend(COMMIT, { cwd: place(`${work}/app`), map }), 'under the outer entry');
+  passes(await accSend(COMMIT, { cwd: place(`${work}/side/app`, OTHER_ADDRESS), map }), 'under the inner entry');
+  answers(await accSend(COMMIT, { cwd: place(`${work}/side/wrong`), map }), 'deny', DIFFERENT, 'the inner entry wins over the outer one');
+  passes(await accSend(COMMIT, { cwd: place(`${ACC}/nest/exact`), map: mapOf([`${ACC}/nest/exact`, MINE]) }), 'the entry folder itself');
+  answers(await accSend(COMMIT, { cwd: place(`${ACC}/nest/workshop/app`), map }), 'ask', UNCOVERED, 'only the name starts like the entry');
+  answers(await accSend(COMMIT, { cwd: REPO, map }), 'ask', UNCOVERED, 'no entry');
+  answers(await accSend(COMMIT, { cwd: REPO, map: mapOf() }), 'ask', UNCOVERED, 'an empty map');
+});
+
+test('[account] a linked worktree is judged by its own folder', async () => {
+  const main = place(`${ACC}/linked/app`);
+  const inside = `${ACC}/linked/tree`;
+  const outside = fwd(path.join(root, 'acc-outside-tree'));
+  git(main, 'worktree', 'add', '-q', '-b', 'feat/in', inside);
+  git(main, 'worktree', 'add', '-q', '-b', 'feat/out', outside);
+  listed(inside, 'feat/in');
+  listed(outside, 'feat/out');
+  const map = mapOf([`${ACC}/linked`, MINE]);
+  passes(await accSend(COMMIT, { cwd: inside, map }), 'a worktree inside the entry');
+  answers(await accSend(COMMIT, { cwd: inside, map: mapOf([ACC, OTHER_ADDRESS]) }), 'deny', DIFFERENT, 'the worktree reads the repository configuration');
+  answers(await accSend(COMMIT, { cwd: outside, map }), 'ask', UNCOVERED, 'a worktree outside every entry');
+});
+
+test('[account] with no map: one info row per guard home and no git process of the rule', async () => {
+  const cwd = place(`${ACC}/none/app`, OTHER_ADDRESS);
+  const first = await traced(`${COMMIT} && ${COMMIT}`, { cwd, map: null });
+  const second = await traced(COMMIT, { cwd, map: null, home: first.r.home });
+  assert.deepEqual([silent(first.r), silent(second.r), first.vars, second.vars], ['', '', 0, 0]);
+  assert.deepEqual(rows(second.r), [['info', ABSENT]], 'two commits and two calls, one row');
+});
+
+test('[account] a map that cannot be read or has the wrong form is an ask, and the other rules still answer', async () => {
+  const cwd = place(`${ACC}/broken/app`);
+  const entry = { folder: ACC, email: MINE };
+  const maps = [
+    'not json', 'null', '[]', JSON.stringify({ accounts: [entry] }), JSON.stringify({ schema: 2, accounts: [entry] }), JSON.stringify({ schema: 1 }),
+    JSON.stringify({ schema: 1, accounts: {} }), JSON.stringify({ schema: 1, accounts: [null] }), mapOf(['work/app', MINE]), mapOf([ACC, '']),
+    JSON.stringify({ schema: 1, accounts: [{ folder: ACC }] }), JSON.stringify({ schema: 1, accounts: [{ email: MINE }] }),
+    mapOf([ACC, MINE], [ACC, MINE]), mapOf([ACC, MINE], [`${ACC}/`, OTHER_ADDRESS]),
+    mapOf(['//wsl.localhost/Ubuntu/srv', MINE], ['\\\\wsl.localhost\\Ubuntu\\srv\\', MINE]),
+  ];
+  const results = await pool(maps, (map) => accSend(COMMIT, { cwd, map }));
+  results.forEach((r, i) => answers(r, 'ask', BAD_MAP, maps[i]));
+
+  const home = fs.mkdtempSync(path.join(root, 'home-'));
+  fs.mkdirSync(path.join(home, 'accounts.json')); // a map that exists and cannot be read
+  answers(await accSend(COMMIT, { cwd, home, map: null }), 'ask', BAD_MAP, 'a folder where the map should be');
+  assert.equal(problem(await accSend('git commit -m "bad"', { cwd, map: 'not json' }), 'deny', 'commit-format'), '');
+});
+
+test('[account] an identity git cannot give is an ask; a wrong address beside it is still denied', async () => {
+  const cwd = place(`${ACC}/anon/app`, null);
+  git(cwd, 'config', 'user.useConfigOnly', 'true'); // git then never guesses an address from the machine
+  answers(await accSend(COMMIT, { cwd }), 'ask', UNKNOWN, 'no identity at all');
+  answers(await accSend(`GIT_AUTHOR_EMAIL=${OTHER_ADDRESS} ${COMMIT}`, { cwd }), 'deny', DIFFERENT, 'the author is wrong, the committer unknown');
+});
+
+test('[account] at most two identity reads per commit, and none when the prefixes give both or no entry covers', async () => {
+  const cwd = place(`${ACC}/calls/app`);
+  assert.equal((await traced(COMMIT, { cwd })).vars, 2);
+  assert.equal((await traced('git commit --amend -m "fix: x"', { cwd })).vars, 1, 'the author is not compared');
+  assert.equal((await traced(`GIT_AUTHOR_EMAIL=${MINE} GIT_COMMITTER_EMAIL=${MINE} ${COMMIT}`, { cwd })).vars, 0);
+  assert.equal((await traced(COMMIT, { cwd, map: mapOf() })).vars, 0);
+});
+
+test('[account] two commits in one line: each is judged, and a different address outweighs an ask', async () => {
+  const mine = place(`${ACC}/two/mine`);
+  const other = place(`${ACC}/two/other`, OTHER_ADDRESS);
+  const both = (a, b) => `git -C ${a} commit -m "fix: x" && git -C ${b} commit -m "fix: y"`;
+  passes(await accSend(both(mine, mine), { cwd: R }), 'both recorded');
+  answers(await accSend(both(mine, other), { cwd: R }), 'deny', DIFFERENT, 'the second differs');
+  answers(await accSend(both(other, mine), { cwd: R }), 'deny', DIFFERENT, 'the first differs');
+  answers(await accSend(both(REPO, other), { cwd: R }), 'deny', DIFFERENT, 'uncovered, then different');
+});
+
+test('[account] a subagent is checked too, and has no hatch', async () => {
+  const cwd = place(`${ACC}/sub/app`, OTHER_ADDRESS);
+  const r = await accSend(`# kaizen-allow account: the owner said "use it"\n${COMMIT}`, { cwd, agent: 'worker' });
+  answers(r, 'deny', DIFFERENT, 'subagent');
+  assert.ok(!r.decision.permissionDecisionReason.includes('kaizen-allow'), 'no hatch is offered');
+});
+
+test('[account] the hatch needs the owner\'s quoted words, for a deny and for an ask', async () => {
+  const cwd = place(`${ACC}/hatch/app`, OTHER_ADDRESS);
+  for (const [map, verdict, reason] of [[mapOf([ACC, MINE]), 'deny', DIFFERENT], [mapOf(), 'ask', UNCOVERED]]) {
+    answers(await accSend(`# kaizen-allow account: the owner agreed\n${COMMIT}`, { cwd, map }), verdict, reason, 'no quote');
+    const r = await accSend(`# kaizen-allow account: the owner said "use that one"\n${COMMIT}`, { cwd, map });
+    assert.equal(silent(r), '', verdict);
+    assert.deepEqual(rows(r), [['allow', reason]], verdict);
+  }
+});
+
+test('[account] log mode answers nothing and logs would-deny or would-ask', async () => {
+  const cwd = place(`${ACC}/logged/app`, OTHER_ADDRESS);
+  for (const [map, verdict, reason] of [[mapOf([ACC, MINE]), 'would-deny', DIFFERENT], [mapOf(), 'would-ask', UNCOVERED], ['not json', 'would-ask', BAD_MAP]]) {
+    const r = await accSend(COMMIT, { cwd, map, mode: 'log' });
+    assert.equal(silent(r), '', verdict);
+    assert.deepEqual(rows(r), [[verdict, reason]], verdict);
+  }
+});
+
+test('[account] no address, folder or map content reaches an answer, a log or stderr', async () => {
+  const cwd = place(`${ACC}/private-folder/app`, OTHER_ADDRESS);
+  const anon = place(`${ACC}/private-folder/anon`, null);
+  git(anon, 'config', 'user.useConfigOnly', 'true');
+  const cases = [[cwd, mapOf([ACC, MINE])], [cwd, mapOf()], [cwd, `{ "${MINE}": "${ACC}"`], [anon, mapOf([ACC, MINE])], [cwd, null]];
+  for (const mode of ['enforce', 'log']) {
+    const results = await pool(cases, ([dir, map]) => accSend(COMMIT, { cwd: dir, map, mode }));
+    results.forEach((r, i) => {
+      const written = ['logs', 'state'].flatMap((d) => (fs.existsSync(path.join(r.home, d)) ? fs.readdirSync(path.join(r.home, d)).map((f) => path.join(r.home, d, f)) : []))
+        .filter((f) => path.basename(f) !== 'approved-work.json') // the test's own list of repositories
+        .map((f) => fs.readFileSync(f, 'utf8'));
+      const seen = [r.stdout, r.stderr, ...written].join('\n').toLowerCase();
+      assert.equal(r.status, 0, r.stderr);
+      assert.ok(rows(r).length === 1, `case ${i}: the rule said something`);
+      for (const secret of ['example.com', 'private-folder', path.basename(root).toLowerCase()]) assert.ok(!seen.includes(secret), `${mode} case ${i}: ${secret}`);
+    });
+  }
+});
+
+// ---- rule account through WSL ----
+const wslAcc = (command, { env = {}, ...opts } = {}) => {
+  fs.writeFileSync(wslLog, '');
+  return accSend(command, { approved: APPROVED.map((e) => ({ ...e, repo: unc(e.repo) })), ...opts, env: { KAIZEN_GUARD_TEST: '1', KAIZEN_GUARD_WSL: fakeWsl, ...env } });
+};
+
+test('[account] a commit in WSL reads the identity inside WSL and is matched by its distro path; without -d no entry can name it', async () => {
+  const repo = mkRepo();
+  identify(repo, MINE);
+  const map = mapOf([unc(repo), MINE]);
+  const command = `${WSL} -C ${lx(repo)} commit -m "fix: tidy the parser"`;
+  passes(await wslAcc(command, { map }), 'the recorded address');
+  assert.deepEqual(wslCalls().filter((c) => c.argv.includes('var')).map((c) => [c.distro, c.argv.at(-1)]), [['Ubuntu', 'GIT_AUTHOR_IDENT'], ['Ubuntu', 'GIT_COMMITTER_IDENT']]);
+  passes(await wslAcc(command, { map: mapOf(['//wsl.localhost/Ubuntu', MINE]) }), 'an entry above the repository');
+  answers(await wslAcc(command, { map: mapOf([unc(repo), OTHER_ADDRESS]) }), 'deny', DIFFERENT, 'another address');
+  answers(await wslAcc(`wsl -d Ubuntu --exec env GIT_AUTHOR_EMAIL=${OTHER_ADDRESS} git -C ${lx(repo)} commit -m "fix: x"`, { map }), 'deny', DIFFERENT, 'a prefix inside WSL');
+  answers(await wslAcc(`wsl -d Ubuntu --exec git -C ${lx(repo)} -c user.email=${OTHER_ADDRESS} commit -m "fix: x"`, { map }), 'deny', DIFFERENT, '-c inside WSL');
+  answers(await wslAcc(`wsl --exec git -C ${lx(repo)} commit -m "fix: x"`, { map, agent: 'worker' }), 'ask', UNCOVERED, 'no -d');
+  assert.ok(!wslCalls().some((c) => c.argv.includes('var')), 'no identity read for a repository no entry covers');
+  answers(await wslAcc(command, { map: mapOf([repo, MINE]) }), 'ask', UNCOVERED, 'a Windows path never covers a WSL commit');
+  answers(await accSend(COMMIT, { cwd: repo, map }), 'ask', UNCOVERED, 'a WSL path never covers a native commit');
+});
+
+test('[account] an identity read that does not answer in time is an ask of this rule, never a budget deny', { timeout: 60000 }, async () => {
+  const repo = mkRepo();
+  identify(repo, MINE);
+  const slow = path.join(root, 'slow-var-wsl.mjs');
+  fs.writeFileSync(slow, `if (process.argv.includes('var')) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30000);
+await import(${JSON.stringify(pathToFileURL(fakeWsl).href)});
+`);
+  const r = await wslAcc(`${WSL} -C ${lx(repo)} commit -m "fix: x"`, { map: mapOf([unc(repo), MINE]), env: { KAIZEN_GUARD_WSL: slow, KAIZEN_GUARD_BUDGET_MS: '6000' } });
+  answers(r, 'ask', UNKNOWN, 'slow identity read');
+  assert.deepEqual(r.log.map((l) => l.rule), ['account']);
 });
