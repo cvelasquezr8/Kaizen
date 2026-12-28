@@ -554,3 +554,169 @@ test('a delimiter row too short for a table is refused with its line, not report
   refused(`\`\`\`\n${short}\`\`\`\n`, none, 2);
   refused(`${table('K | V', 'x | y')}\n\nA rule:\n\n---\n`, none, 2);
 });
+
+test('ids alone after the ";" that ends a list are refused, other text there is not', () => {
+  const left = (detail, text) => unreadDetail(detail, `"${text}" after the ";" that ends the list is not read: join the ids with commas`);
+  left('after T1; T2', 'T2');
+  left('after T1;T2; est 30 min', 'T2');
+  left('(after T1; T2)', 'T2');
+  left('after T1; T1 and T2. Then the review', 'T1 and T2');
+  left('depends on `T1`; **T2**', 'T2');
+  for (const detail of ['S4 (after T1; est 30 min)', 'after T1;', 'after T1; T2 reviews it', 'after T1; S4', 'after T1; none']) {
+    assert.deepEqual(ids(chain(detail)), [['T1'], ['T2', 'T3']], detail);
+  }
+  for (const detail of ['after T1, T2; est 30 min', 'after T2; then the review', 'after T2. T1; review']) {
+    assert.deepEqual(ids(chain(detail)), [['T1'], ['T2'], ['T3']], detail);
+  }
+});
+
+test('two ids glued by a dot are refused, never read as one', () => {
+  unreadDetail('after T1.T2', '"T1.T2" is not an id of the table');
+  // No mark behind the dot: the list is not cut there, and the word itself is refused.
+  unreadDetail('after **T1**.T2', '".T2" is not an id of the table');
+  for (const detail of ['after `T1`.`T2`', 'after T1.**T2**', 'after _T1_._T2_', 'depends on (`T1`).`T2`', 'after T1**.**T2']) {
+    unreadDetail(detail, 'a dot glues "T2" to the list: separate the ids with commas');
+  }
+  unreadDetail('after `T1`.`T9`', 'a dot glues "T9" to the list: separate the ids with commas');
+  const plan = (cell) => table('Task | Files | Depends', 'T1 | a.js |', 'T2 | b.js |', `T3 | c.js | ${cell}`);
+  for (const cell of ['T1.T2', '`T1`.`T2`', 'T1.**T2**', '_T1_._T2_']) {
+    assert.throws(() => planWaves(plan(cell)), { message: /^T3: cannot read the dependencies in /, exitCode: 1 }, cell);
+  }
+  for (const detail of ['after **T2.** Then the review', 'after `T2`. T1 reviews it', 'after `T2`.**Then** the review', '_after T2_.']) {
+    assert.deepEqual(ids(chain(detail)), [['T1'], ['T2'], ['T3']], detail);
+  }
+});
+
+test('an id of the table that holds a dot is still read', () => {
+  const dotted = table('Task | Files | Depends | Detail',
+    'T1.1 | a.js | |', 'T1.2 | b.js | T1.1 |', 'T2 | c.js | `T1.2` |', 'T3 | d.js | | after `T2`, **T1.2**. Then the rest',
+    'T4 | e.js | | depends on T3 and T1.1.');
+  assert.deepEqual(ids(dotted), [['T1.1'], ['T1.2'], ['T2'], ['T3'], ['T4']]);
+  const glued = 'after `T1.1`.`T1.2`';
+  refused(table('Task | Files | Detail', 'T1.1 | a.js |', 'T1.2 | b.js |', `T2 | c.js | ${glued}`),
+    `T2: cannot read the dependencies in "${glued}": a dot glues "T1.2" to the list: separate the ids with commas`);
+});
+
+test('a one-column table in a file with no task table is no such table, not a stray line', () => {
+  const none = 'no table with Task and Files columns';
+  refused('# Risks\n\n| Risk |\n| --- |\n| R1 |\n', none, 2);
+  refused('Risk |\n:---: |\nR1 |\n', none, 2);
+  refused('| Risk |\n|--|\n| R1 |\n', 'line 2 is a table line outside any table: "|--|"');
+  refused('| Task | Files |\n| --- |\n| T1 |\n', 'line 2 is a table line outside any table: "| --- |"');
+});
+
+test('a task table with no Files column exits 2 with the line of its header', () => {
+  const lacks = (line) => `line ${line}: the first table with a Task column has no Files column: no table with Task and Files columns`;
+  refused(`# Plan\n\n${table('Task | State', 'T1 | pending')}\n`, lacks(3), 2);
+  refused(`${table('K | V', 'x | y')}\n\n${table('Task | State', 'T1 | pending')}\n\n${table('Task | Detail', 'A1 | x')}\n`, lacks(5), 2);
+  refused(`${table('K | V', 'x | y')}\n`, 'no table with Task and Files columns', 2);
+  assert.deepEqual(ids(table('Task | State | Files', 'T1 | pending | a.js')), [['T1']]);
+});
+
+const estimated = (detail) => table('Task | Files | Detail', `T1 | a.js | ${detail}`);
+
+test('an estimate in hours, after a colon or in "minutes" is read', () => {
+  const cases = [
+    ['est 2 h', 120], ['est: 30 min', 30], ['est 30 minutes', 30], ['est: 2h', 120], ['**est** 30 min', 30],
+    ['_est 30 min_', 30], ['est 2 h. 3 auditors', 120], ['no estimate', 60], ['estimated in 3 days', 60],
+    ['the longest 3', 60], ['est: RED, then 2 runs', 60],
+  ];
+  for (const [detail, minutes] of cases) assert.equal(planWaves(estimated(detail)).totalMinutes, minutes, detail);
+});
+
+test('any other number after the word "est" is refused, not counted as 60', () => {
+  const cases = [
+    'est 30', 'est 2 hours', 'est 30 mins', 'est 2 days', 'est. 30 min', 'est ~30 min', 'est = 30 min', 'est 1.5 h',
+    'est 1,500 min', 'est 1 h 30 min', 'est 30-45 min',
+  ];
+  for (const detail of cases) {
+    refused(estimated(detail), `T1: cannot read the estimate in "${detail}": write "est N min", "est N minutes" or "est N h"`);
+  }
+  refused(estimated('est 2 h, est: 30 min'), 'T1: the Detail cell has more than one estimate, keep one "est N min": "est 2 h, est: 30 min"');
+  assert.deepEqual(ids(table('Task | State | Files | Detail', 'T1 | done | a.js | est 2 days', 'T2 | pending | a.js |')), [['T2']]);
+});
+
+test('each of Task, State, Detail and Files appears once', () => {
+  for (const name of ['Task', 'State', 'Detail', 'Files']) {
+    refused(table(`Task | State | Files | Detail | ${name}`, 'T1 | pending | a.js | | x'),
+      `the table has two "${name.toLowerCase()}" columns`);
+  }
+  assert.deepEqual(ids(table('Task | State | Files | Detail', 'T1 | pending | a.js |')), [['T1']]);
+});
+
+test('a full stop before a ";" or a ")" also ends the text behind the ";" of a list', () => {
+  const left = (detail, text) => unreadDetail(detail, `"${text}" after the ";" that ends the list is not read: join the ids with commas`);
+  left('(after T1; T2.)', 'T2');
+  left('after T1; T2.; est 30 min', 'T2');
+  const dotted = '(after T1; T1.2.)';
+  refused(table('Task | Files | Detail', 'T1 | a.js |', 'T1.2 | b.js |', `T3 | c.js | ${dotted}`),
+    `T3: cannot read the dependencies in "${dotted}": "T1.2" after the ";" that ends the list is not read: join the ids with commas`);
+  assert.deepEqual(ids(chain('(after T2; est 5 min.)')), [['T1'], ['T2'], ['T3']]);
+});
+
+test('an id that ends in a mark is looked up as written behind a dot', () => {
+  const plan = (detail) => table('Task | Files | Detail', 'T1 | a.js |', 'C# | b.js |', `T3 | c.js | ${detail}`);
+  for (const detail of ['after `T1`.`C#`', 'after T1**.**C#.', 'after _T1_._C#_']) {
+    refused(plan(detail), `T3: cannot read the dependencies in "${detail}": a dot glues "C#" to the list: separate the ids with commas`);
+  }
+  assert.deepEqual(ids(plan('after T1, C#')), [['T1', 'C#'], ['T3']]);
+  assert.deepEqual(ids(plan('after `T1`.**Then** the review')), [['T1', 'C#'], ['T3']]);
+});
+
+const unreadEstimate = (detail) => refused(estimated(detail),
+  `T1: cannot read the estimate in "${detail}": write "est N min", "est N minutes" or "est N h"`);
+const minutesOf = (detail) => planWaves(estimated(detail)).totalMinutes;
+
+test('a compound estimate or a range is refused, not read by its first part', () => {
+  for (const detail of [
+    'est 1 h + 30 min', 'est 1 h, 30 min', 'est 1 h and 30 min', 'est 1 h-2 h', 'est 30 min - 45 min', 'est 1 h to 2 h',
+    'est 1 h or 90 min', 'est 1 h plus 30m', 'est 1 h (30 min)', 'est 1h30', 'est 1 h 30; risk normal', '(est 1 h 30)', 'est 1 h 1.5',
+    'est. 30-45 min',
+  ]) unreadEstimate(detail);
+  for (const [detail, minutes] of [['est 1 h; 30 min later', 60], ['est 2 h. 30 min later', 120], ['est 30 min, then 2 h', 30]]) {
+    assert.equal(minutesOf(detail), minutes, detail);
+  }
+});
+
+test('a number behind the estimate that is no duration does not refuse it', () => {
+  for (const detail of ['est 30 min 2 auditors', 'est 30 min 2026-12-28', 'est: 30 min, 2 auditors']) {
+    assert.equal(minutesOf(detail), 30, detail);
+  }
+  unreadEstimate('est 30 min, 2');
+});
+
+test('the word "est" with no duration behind other punctuation is no estimate', () => {
+  for (const detail of ['no est. 2 auditors', 'meeting 10:00 EST 2026-12-28', 'edit src/est/2.js', 'est; 3 passes']) {
+    assert.equal(minutesOf(detail), 60, detail);
+  }
+  for (const detail of ['est. 30 min', 'est ~30 min', 'est 3 sprints']) unreadEstimate(detail);
+  assert.equal(minutesOf('no est. 2 auditors; est 30 min'), 30);
+});
+
+test('the rows of a one-column table belong to it, a "-" among them', () => {
+  const none = 'no table with Task and Files columns';
+  for (const row of ['-', '--', ':-']) refused(`# Risks\n\n| Risk |\n| --- |\n| ${row} |\n`, none, 2);
+  refused('| Risk |\n| --- |\n| R1 |\n\n| - |\n', 'line 5 is a table line outside any table: "| - |"');
+  refused('| Risk |\n| --- |\ntext\n| - |\n', 'line 4 is a table line outside any table: "| - |"');
+});
+
+test('a one-column table headed Task is named by its header line', () => {
+  const lacks = (line) => `line ${line}: the first table with a Task column has no Files column: no table with Task and Files columns`;
+  refused('# Plan\n\n| Task |\n| --- |\n| T1 |\n', lacks(3), 2);
+  refused(`| **Task** |\n| --- |\n\n${table('Task | State', 'T1 | pending')}\n`, lacks(1), 2);
+  refused(`${table('Task | State', 'T1 | pending')}\n\n| Task |\n| --- |\n`, lacks(1), 2);
+  refused('| Tasks |\n| --- |\n| T1 |\n', 'no table with Task and Files columns', 2);
+});
+
+test('only a rule of one cell under a header of one cell makes a one-column table', () => {
+  refused('---|\n', 'line 1 is a table line outside any table: "---|"');
+  refused('Prose\n| --- |\n', 'line 2 is a table line outside any table: "| --- |"');
+  refused('| Task |\n| --- | --- |\n', 'line 2 is a table line outside any table: "| --- | --- |"');
+});
+
+test('a bare number before a comma or a "(" is the second part of an estimate, not a count', () => {
+  for (const detail of ['est 1 h 30, risk normal', 'est 1 h 30 (approx)', 'est 2 h 15, then the audit']) unreadEstimate(detail);
+  for (const detail of ['est 30 min, 2 auditors', 'est 30 min 2 auditors', 'est 30 min 2026-12-28', 'est 30 min 1,500 rows']) {
+    assert.equal(minutesOf(detail), 30, detail);
+  }
+});

@@ -400,7 +400,7 @@ function scoreReport(file, verdictsFile) {
     reading = verdictsFile;
     if (verdictsFile !== null) verdicts = fs.readFileSync(verdictsFile, 'utf8');
   } catch (e) {
-    console.log(`plan-score: COULD NOT CHECK (${reading}: ${e.code ?? e.message})`);
+    console.log(`plan-score: COULD NOT CHECK (${reading}: ${e.code ?? e.message}); hard gates NOT CHECKED`);
     return 3;
   }
   const r = verdicts === undefined ? scoreText(text) : scoreVerdicts(text, verdicts);

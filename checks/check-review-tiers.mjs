@@ -120,13 +120,13 @@ export const RULES = [
     { file, rule: 'tier-low', test: (s) => /\blow\b[^.]*\bvalidator\b[^.]*\balone\b/i.test(s) },
     { file, rule: 'tier-medium', test: (s) => /\bmedium\b[^.]*\b(?:Codex|second model)\b/i.test(s) },
   ]),
-  // The tool still words its verdict from a score; its README must say that word approves nothing.
-  { file: 'tools/plan-lint/README.md', rule: 'verdict-word-not-gate', re: /That word is not the approval rule: the score is advice/ },
+  // The tool prints a score beside the hard gates; its README must say that score approves nothing.
+  { file: 'tools/plan-lint/README.md', rule: 'score-advice', re: /the score is advice/ },
   { file: 'skills/executing-plans/SKILL.md', rule: 'codex-tier-limit', test: (s) => /at medium and high, Codex\b/.test(s) },
   ...[...TIER_FILES, ...MOVED_FILES].map((file) => ({ file, rule: 'unconditional', absent: true, test: isUnconditional })),
   ...[...TIER_FILES, ...MOVED_FILES].map((file) => ({ file, rule: 'low-skips', absent: true, test: lowSkips })),
   ...RULE_FILES.map((file) => ({ file, rule: 'old-panel', absent: true, test: isOldPanel })),
-  ...RULE_FILES.map((file) => ({ file, rule: 'old-plan-bar', absent: true, test: isOldBar })),
+  ...[...RULE_FILES, 'tools/plan-lint/README.md'].map((file) => ({ file, rule: 'old-plan-bar', absent: true, test: isOldBar })),
   ...POLICY.map(([rule, re]) => ({ file: 'method/judges.md', rule, re })),
   { file: 'method/risk.md', rule: 'panel-flag-form', re: /A plan that wants three separate lens agents writes its flag as `risk high, three-agent panel`/ },
   ...['method/plan-judge.md', 'skills/writing-plans/SKILL.md'].flatMap((file) => [

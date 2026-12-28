@@ -33,9 +33,21 @@ const STATES = ['done', 'dropped', 'in progress', 'pending', 'question', 'blocke
 const CODE_SPAN = /(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)/g;
 // Where the list after "after" ends.
 const CLAUSE_END = /;|\.(?=\s|$)/;
+// Where the text behind the ";" of a list ends.
+const AFTER_SEMICOLON = /[;)]|\.(?=[\s;)]|$)/;
+// The word behind a dot when only marks stand between them, as in "`T1`.`T2`".
+const BEHIND_DOT = /^[`*_(]*([\p{L}\p{N}][^\s,;/+&()`*]*)/u;
 // A list that ends in a joiner has lost an id. Closing parentheses after the joiner do not complete it.
 const DANGLING = /([,/+&]|(?<![^\s,/+&()])and)[\s)]*$/i;
-const ESTIMATE = /\best\s+(\d+)\s*min\b/gi;
+// The one form of an estimate that is read, as it stands behind the word "est".
+const ESTIMATE = /^(?::\s*|\s+)(\d+)\s*(min|minutes|h)(?![\p{L}\p{N}])/iu;
+// A number or a range, with a unit of time.
+const DURATION = String.raw`\d+(?:(?:[.,]|\s*[-–]\s*)\d+)*\s*(?:s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?|d|days?|weeks?|months?)(?![\p{L}\p{N}])`;
+// Behind a read estimate, what would make it only a part: a second duration, or a bare number that ends the clause.
+const MORE = new RegExp(String.raw`^(?:[^\p{L}\p{N};.]|\b(?:and|to|or|plus)\b)*(?:${DURATION}|\d+(?:[.,]\d+)*\s*(?=$|[;()]|,(?!\d)|\.(?!\d)))`, 'iu');
+// An estimate that is not read: any other number right behind "est" unless it starts a date, or a duration further on
+// with only punctuation between.
+const UNREAD = new RegExp(String.raw`^(?:(?::\s*|\s+)(?!\d{4}-\d{2}-\d{2})\d|[^\p{L}\p{N}]*${DURATION})`, 'iu');
 const HEADING = /^ {0,3}#{1,6}(?:\s|$)/;
 
 class PlanError extends Error {
@@ -123,13 +135,16 @@ function isUnclosed(text) {
   return depth > 0;
 }
 
+// The words of a list, without the joiners and the marks around each word.
+const wordsOf = (text) => text.split(/[\s,/+&]+/)
+  .map((word) => word.replace(/^[(_]+|[)_]+$/g, ''))
+  .filter((word) => word && word.toLowerCase() !== 'and');
+
 // The ids of a list such as "T1, (T2) and **T3**". A word that is not in the table is refused, unless it is shaped like an
 // id: the caller reports those together as unknown.
 function idList(text, known, unread) {
   if (/^(?:-|none)?$/i.test(text.trim())) return [];
-  const words = text.split(/[\s,/+&]+/)
-    .map((word) => word.replace(/^[(_]+|[)_]+$/g, ''))
-    .filter((word) => word && word.toLowerCase() !== 'and');
+  const words = wordsOf(text);
   if (!words.length) unread(`"${text}" names no id`);
   for (const word of words) if (!known.has(word) && !ID_SHAPE.test(word)) unread(`"${word}" is not an id of the table`);
   return words;
@@ -143,10 +158,29 @@ function idsInDepends(cell, known, refuse) {
   return idList(text, known, unread);
 }
 
+// An id written behind the ";" that ended a list, with nothing but ids around it, would be dropped without a word.
+function refuseLeftIds(tail, known, unread) {
+  const stop = tail.search(AFTER_SEMICOLON);
+  const left = (stop < 0 ? tail : tail.slice(0, stop)).trim();
+  const words = wordsOf(left);
+  if (words.length && words.every((word) => known.has(word))) {
+    unread(`"${left}" after the ";" that ends the list is not read: join the ids with commas`);
+  }
+}
+
+// A dot between two ids reads as the end of the list once the marks around it are spaces.
+function refuseGluedId(behind, known, unread) {
+  // Underscores and sentence marks at the end are no part of an id; any other mark may be, as in "C#".
+  const written = behind.match(BEHIND_DOT)?.[1].replace(/[_~:.]+$/, '') ?? '';
+  const word = known.has(written) ? written : written.replace(/[^\p{L}\p{N}]+$/u, '');
+  if (known.has(word) || ID_SHAPE.test(word)) unread(`a dot glues "${word}" to the list: separate the ids with commas`);
+}
+
 // The ids listed after each "after" or "depends on", up to the next full stop, semicolon or the end of the cell.
 function idsInDetail(detail, known, refuse) {
   const unread = (why) => refuse(`cannot read the dependencies in "${detail}": ${why}`);
-  const text = detail.replace(EMPHASIS, ' ');
+  // As many spaces as marks, so that a place in this text is the same place in the cell.
+  const text = detail.replace(EMPHASIS, (marks) => ' '.repeat(marks.length));
   return [...text.matchAll(/\b(?:after|depends\s+on)\b/gi)].flatMap((m) => {
     const rest = text.slice(m.index + m[0].length);
     const end = rest.search(CLAUSE_END);
@@ -156,7 +190,10 @@ function idsInDetail(detail, known, refuse) {
     if (isUnclosed(clause)) unread('a parenthesis has no partner');
     const joiner = clause.match(DANGLING)?.[1];
     if (joiner) unread(`the list ends with "${joiner}" and no id after it`);
-    return idList(clause, known, unread);
+    const ids = idList(clause, known, unread);
+    if (rest[end] === '.') refuseGluedId(detail.slice(m.index + m[0].length + end + 1), known, unread);
+    if (rest[end] === ';') refuseLeftIds(rest.slice(end + 1), known, unread);
+    return ids;
   });
 }
 
@@ -213,11 +250,38 @@ function refuseStrayLines(s, table, tables) {
   });
 }
 
+// A valid table of one column: the table reader leaves it out, and it cannot hold the tasks.
+function isOneColumnRule(s, i) {
+  if (!i || !s.lines[i - 1].includes('|')) return false;
+  const rule = cells(s.lines[i]);
+  return cells(s.lines[i - 1]).length === 1 && rule.length === 1 && /^:?-{3,}:?$/.test(rule[0]);
+}
+
 // With a delimiter row too short to read, the task table is not seen, and "no table" would hide that it is there.
+// Returns the header lines of the one-column tables passed on the way.
 function refuseUnreadDelimiter(s, tables) {
   const owned = linesOf(tables);
-  const at = s.lines.findIndex((l, i) => !s.fenced[i] && !owned.has(i) && DELIMITER.test(l.trim()));
-  if (at >= 0) throw strayLine(at, s.lines[at].trim());
+  const narrow = [];
+  for (let i = 0; i < s.lines.length; i++) {
+    if (s.fenced[i] || owned.has(i) || !DELIMITER.test(s.lines[i].trim())) continue;
+    if (!isOneColumnRule(s, i)) throw strayLine(i, s.lines[i].trim());
+    narrow.push(i - 1);
+    // Its rows, a "-" among them, belong to it as the rows of a wider table do.
+    while (s.lines[i + 1]?.trim() && s.lines[i + 1].includes('|')) i++;
+  }
+  return narrow;
+}
+
+// One entry for each "est" of a Detail cell that stands for an estimate: its minutes, or null when it cannot be read.
+function estimatesIn(detail) {
+  const text = detail.replace(EMPHASIS, ' ');
+  return [...text.matchAll(/\best\b/gi)].flatMap((m) => {
+    const behind = text.slice(m.index + m[0].length);
+    const read = behind.match(ESTIMATE);
+    if (!read) return UNREAD.test(behind) ? [null] : [];
+    if (MORE.test(behind.slice(read[0].length))) return [null];
+    return [Number(read[1]) * (read[2].toLowerCase() === 'h' ? 60 : 1)];
+  });
 }
 
 // The open tasks of the only table with Task and Files columns, in table order; `deps` holds indexes into the list.
@@ -229,8 +293,13 @@ function tasksOf(text) {
   const tables = tablesIn(s, 0, s.lines.length);
   const [table, second] = tables.filter((t) => t.names.includes('task') && t.names.includes('files'));
   if (!table) {
-    refuseUnreadDelimiter(s, tables);
-    throw new PlanError('no table with Task and Files columns', 2);
+    const narrow = refuseUnreadDelimiter(s, tables);
+    const headers = [
+      ...tables.filter((t) => t.names.includes('task')).map((t) => t.at),
+      ...narrow.filter((at) => plain(cells(s.lines[at])[0]).toLowerCase() === 'task'),
+    ];
+    const where = headers.length ? `line ${Math.min(...headers) + 1}: the first table with a Task column has no Files column: ` : '';
+    throw new PlanError(`${where}no table with Task and Files columns`, 2);
   }
   // Which one is the plan cannot be told: the other may be an example, an old copy or the rest of the tasks.
   if (second) {
@@ -286,9 +355,12 @@ function tasksOf(text) {
     unknown.push(...ids.filter((id) => !known.has(id)).map((id) => `${id} (named by ${t.id})`));
     // A dependency on a done or dropped task has no open row, so it is already met.
     t.deps = tasks.flatMap((other, i) => (ids.includes(other.id) ? [i] : []));
-    const estimates = [...t.detail.matchAll(ESTIMATE)];
+    const estimates = estimatesIn(t.detail);
     if (estimates.length > 1) refuse(`the Detail cell has more than one estimate, keep one "est N min": "${t.detail}"`);
-    t.minutes = Number(estimates[0]?.[1] ?? DEFAULT_MINUTES);
+    if (estimates[0] === null) {
+      refuse(`cannot read the estimate in "${t.detail}": write "est N min", "est N minutes" or "est N h"`);
+    }
+    t.minutes = estimates[0] ?? DEFAULT_MINUTES;
   }
   if (unknown.length) throw new PlanError(`unknown dependency id: ${unknown.join(', ')}`, 1);
   return tasks;

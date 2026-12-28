@@ -1,5 +1,6 @@
 // Plan judge report scorer: sums the nine rubric rows of a judge report, reads the seven hard gates (and an eighth when the report has one)
-// and the stated total, and decides approval from the rows, never from the judge's own sum. Pure text in, result out.
+// and the stated total. The score is summed from the rows, never taken from the judge's own sum, and is advice: the tool words no
+// approval, only whether the hard gates pass. Pure text in, result out.
 import { cells } from '../../hooks/lib/board-rows.mjs';
 
 // Same names and points as the Plan judge rubric table of method/plan-judge.md (a test compares them).
@@ -17,7 +18,7 @@ export const RUBRIC = [
 const GATES = ['a', 'b', 'c', 'd', 'e', 'f', 'g'];
 // Gate (h) is read when present but a report without it is complete, so old reports keep scoring.
 const ALL_GATES = [...GATES, 'h'];
-const FRACTION = /(-?\d+(?:\.\d+)?)\s*\/\s*(\d+)/;
+const FRACTION = /(-?\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)/;
 const WORD = { full: 1, half: 0.5, zero: 0 };
 const MARKER = /^\s*(?:[-*+]|\d+[.)])\s+/;
 const fmt = (n) => String(Number(n.toFixed(3)));
@@ -29,42 +30,42 @@ const strip = (l) => l.replace(/^[|*\-#_\s]+/, '');
 function readable(l) {
   if (/^\s*\|/.test(l)) return { cells: cells(l) };
   if (MARKER.test(l)) return { text: l.replace(MARKER, '') };
-  return /^\s*[*_]*\([a-h]\)/.test(l) ? { text: l.trim(), bare: true } : null;
+  return /^\s*[*_`]*\([a-h]\)/.test(l) ? { text: l.trim(), bare: true } : null;
 }
 
 // { score, den } read from `text`: the first x/y, else the first word full, half or zero, else the first number.
 function reading(text, points) {
   const frac = text.match(FRACTION);
   const word = text.match(/\b(full|half|zero)\b/i);
-  const num = text.match(/\d+(?:\.\d+)?/);
+  const num = text.match(/-?\d+(?:\.\d+)?/);
   if (frac) return { score: Number(frac[1]), den: Number(frac[2]) };
   if (word) return { score: WORD[word[1].toLowerCase()] * points, den: points };
   return num ? { score: Number(num[0]), den: points } : { score: null, den: points };
 }
 
-// 'PASS' or 'FAIL' for a gate line, 'letter' when it names a gate with another verdict, or null. A list item reads the first word after
-// the letter token; a table row reads its first cell after the label cell.
+// [letter, 'PASS'|'FAIL'|null] for a line labelled with a gate letter (null: no verdict can be read), else null. A list item reads the
+// first word after the letter token; a table row reads its first cell after the label cell. Underscores and code ticks around the label or
+// the verdict are markup; a verdict joined by an underscore to more text (PASS_WITH_NOTES) is another word, not PASS.
 function gateOf(r) {
-  const head = (r.cells ? r.cells[0] : r.text).replace(/^[*(\s]+/, '');
-  const m = head.match(/^([a-h])(?=[)\s*—:-]|$)/);
+  const head = (r.cells ? r.cells[0] : r.text).replace(/^[*_`(\s]+/, '');
+  const m = head.match(/^([a-h])(?=[)\s*_`—:-]|$)/);
   if (!m) return null;
   const rest = r.cells ? r.cells[1] ?? '' : head.slice(1);
-  const word = rest.replace(/^[*()—:\-\s]+/, '').match(/^\w+/)?.[0];
-  return word === 'PASS' || word === 'FAIL' ? [m[1], word] : null;
+  const word = rest.replace(/^[*_`()—:\-\s]+/, '').match(/^[A-Za-z0-9]+(?!_*[A-Za-z0-9])/)?.[0];
+  return [m[1], word === 'PASS' || word === 'FAIL' ? word : null];
 }
 
-// Status, exit code and plan-score line of rows and gates. Gates a to g must all PASS; h only counts when the report has it. A problem
-// that starts with missing: or unverified: means the report could not be fully checked (exit 3); a bad-score row or a bad-cut finding is
-// never approved.
+// Hard gates result, exit code and plan-score line of rows and gates. Gates a to g must all PASS; h only counts when the report has it.
+// A problem that starts with missing: or unverified: means the report could not be fully checked (NOT CHECKED, exit 3), even beside a
+// failed gate. Any other problem (mismatch, bad denominator, score or cut) exits 1. The score itself never changes the exit code.
 function conclude(rows, gates, problems, stated) {
   const sum = sumOf(rows);
   const pass = ALL_GATES.filter((g) => gates[g] === 'PASS').length;
   const fail = ALL_GATES.filter((g) => gates[g] === 'FAIL').length;
   const unchecked = problems.some((p) => /^(missing|unverified):/.test(p));
-  const invalid = rows.some((r) => r.problem.startsWith('bad-score')) || problems.some((p) => p.startsWith('bad-cut:'));
-  const status = sum >= 90 && !fail && !unchecked && !invalid ? 'APPROVED' : 'NOT APPROVED';
-  const exit = unchecked ? 3 : status !== 'APPROVED' || problems.length ? 1 : 0;
-  const summary = `plan-score: ${fmt(sum)}/100; stated ${stated === null ? 'none' : fmt(stated)}; gates ${pass} PASS ${fail} FAIL; ${status}`;
+  const status = unchecked ? 'NOT CHECKED' : fail ? 'FAIL' : 'PASS';
+  const exit = unchecked ? 3 : fail || problems.length ? 1 : 0;
+  const summary = `plan-score: ${fmt(sum)}/100 (advice; 90 expected); stated ${stated === null ? 'none' : fmt(stated)}; gates ${pass} PASS ${fail} FAIL; hard gates ${status}`;
   return { sum, status, exit, summary };
 }
 
@@ -75,6 +76,7 @@ export function scoreText(text) {
   const seen = new Set();
   const rubricLine = new Set();
   const gates = Object.fromEntries(ALL_GATES.map((g) => [g, undefined]));
+  const labelled = new Set();
   lines.forEach((l, i) => {
     const r = readable(l);
     if (!r) return;
@@ -92,13 +94,15 @@ export function scoreText(text) {
       else if (![0, pts / 2, pts].includes(score)) rows[k].problem = `bad-score: ${name} ${fmt(score)}/${pts}`;
     });
     const g = gateOf(r);
-    if (g && gates[g[0]] === undefined) gates[g[0]] = g[1];
+    if (!g) return;
+    labelled.add(g[0]);
+    if (g[1] && gates[g[0]] === undefined) gates[g[0]] = g[1];
   });
-  const total = /(\d+(?:\.\d+)?)\s*\/\s*100\b/;
+  const total = /(-?\d+(?:\.\d+)?)\s*\/\s*100\b/;
   const totalLine = lines.find((l) => /total/i.test(l) && total.test(l)) ?? lines.find((l, i) => !rubricLine.has(i) && total.test(l));
   const stated = totalLine ? Number(totalLine.match(total)[1]) : null;
   const sum = sumOf(rows);
-  const missing = [...rows.filter((r) => r.score === null).map((r) => `missing: ${r.name}`), ...GATES.filter((g) => !gates[g]).map((g) => `missing: gate (${g})`)];
+  const missing = [...rows.filter((r) => r.score === null).map((r) => `missing: ${r.name}`), ...ALL_GATES.filter((g) => !gates[g] && (GATES.includes(g) || labelled.has(g))).map((g) => `missing: gate (${g})`)];
   const problems = [...rows.map((r) => r.problem).filter(Boolean), ...missing];
   const mismatch = stated !== null && Math.abs(stated - sum) > 0.001;
   if (mismatch) problems.push(`mismatch: stated ${fmt(stated)}, rows sum ${fmt(sum)}`);
@@ -108,7 +112,7 @@ export function scoreText(text) {
 
 // A finding of the judge report: a list item or heading whose text starts with an id (B1, F3, M12; bold allowed) and whose first line
 // holds `cuts: <target>[, <target>...]` (the key in any case). The targets end at the first sentence end or semicolon. A finding with no `cuts:` is an advisory.
-const FINDING = /^\s*(?:(?:[-*+]|\d+[.)])\s+)?[#*_\s]*([A-Z]+\d+)\b.*?\b[Cc][Uu][Tt][Ss]:(.*)$/;
+const FINDING = /^\s*(?:(?:[-*+]|\d+[.)])\s+)?[#*_\s]*([A-Z]+\d+)(?![A-Za-z0-9]).*?\b[Cc][Uu][Tt][Ss]:(.*)$/;
 // A verifier entry: `U<n> <text> - CONFIRMED|REFUTED|UNPROVEN`, optionally followed by more text, then a `sources:` line.
 const ENTRY = /^\s*(?:[-*+]\s+)?[*_]*U\d+\b.*\s[-–—]\s+[*_]*(CONFIRMED|REFUTED|UNPROVEN)\b/;
 const SOURCES = /^\s*(?:[-*+]\s+)?[*_]*sources:[*_]*\s*([^;]*)/i;
@@ -120,8 +124,8 @@ function cuttingFindings(text) {
     const m = l.match(FINDING);
     if (!m) continue;
     const targets = m[2].trim().split(/\.(?=[\s*_]|$)|;/)[0].split(',').map((t) => t.replace(/[*_`]/g, '').trim()).filter(Boolean);
-    if (!targets.length) continue;
-    const f = { id: m[1], rows: new Set(), gates: new Set(), bad: [] };
+    // A cuts: key with nothing after it is a finding whose target cannot be read, not an advisory: dropping it would restore its cut.
+    const f = { id: m[1], rows: new Set(), gates: new Set(), bad: targets.length ? [] : ['(no target)'] };
     for (const t of targets) {
       const row = RUBRIC.findIndex(([name]) => name.toLowerCase() === t.toLowerCase());
       const gate = t.match(/^gate\s*\(([a-h])\)$/i);
@@ -160,13 +164,16 @@ export function scoreVerdicts(reportText, verdictsText) {
     ...cutting.flatMap((f) => f.bad.map((t) => `bad-cut: ${f.id} ${t}`)),
     ...cutting.filter((f) => !byId.has(f.id)).map((f) => `unverified: ${f.id}`),
   ];
+  const confirmed = (f) => byId.get(f.id) === 'CONFIRMED';
+  // A confirmed finding must be fixed whatever it does to the score, so it is named even when the report cannot be fully checked.
+  const ids = [...new Set(cutting.filter(confirmed).map((f) => f.id))];
+  const toFix = ids.length ? [`to fix before the recheck: ${ids.join(', ')}`] : [];
   const finish = (rows, gates, lines) => {
     const problems = [...base.problems, ...errors];
     const { sum, status, exit, summary } = conclude(rows, gates, problems, base.stated);
-    return { rows, sum, stated: base.stated, gates, problems, status, exit, lines: [...problems, ...lines, summary] };
+    return { rows, sum, stated: base.stated, gates, problems, status, exit, lines: [...problems, ...lines, ...toFix, summary] };
   };
   if (errors.length) return finish(base.rows, base.gates, []);
-  const confirmed = (f) => byId.get(f.id) === 'CONFIRMED';
   const restored = [];
   const unnamed = [];
   const rows = base.rows.map((r, k) => {
