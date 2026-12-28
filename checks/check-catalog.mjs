@@ -117,7 +117,7 @@ if (skillEntries !== undefined) expectOne("skills", "skills", [...new Set([...sk
 
 // 2. plugins
 const settings = orSkip(path.join(home, ".claude", "settings.json"), "plugins and hooks", (p) => JSON.parse(read(p)));
-if (settings !== undefined) expectOne("plugins", "plugins", Object.keys(settings.enabledPlugins || {}));
+if (settings !== undefined) expectOne("plugins", "plugins", Object.entries(settings.enabledPlugins || {}).filter(([, on]) => on !== false).map(([name]) => name));
 
 // 3. agents
 const agentFiles = orSkip(path.join(home, ".claude", "agents"), "agents", (p) => fs.readdirSync(p));

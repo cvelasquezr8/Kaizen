@@ -121,6 +121,21 @@ test("a .claude.json holding null still fails the run, and is not mistaken for a
   assert.ok(!x.lines.some((l) => l.startsWith("SKIP mcp")), x.r.stdout);
 });
 
+const pluginsLine = (t, enabledPlugins) => runOnProfile(t, { settings: JSON.stringify({ enabledPlugins }) }).lines.find((l) => l.includes(" plugins: ")) ?? "";
+
+test("a plugin switched off needs no catalog row", (t) => {
+  const line = pluginsLine(t, { "codex@openai-codex": true, "no-row@test": false });
+  assert.equal(line, "PASS plugins: 1 expected, 0 missing, 0 duplicated");
+});
+
+// Only an exact false is off: a value of any other shape is not silently skipped.
+for (const value of [true, "false", 0, null, {}]) {
+  test(`a plugin set to ${JSON.stringify(value)} with no catalog row is named`, (t) => {
+    const line = pluginsLine(t, { "codex@openai-codex": true, "no-row@test": value });
+    assert.equal(line, "FAIL plugins: 2 expected, 1 missing [no-row@test], 0 duplicated");
+  });
+}
+
 // Every folder under hooks/ and tools/ needs a row in its catalog file. The fixture root holds those folders, each
 // with one file; the catalog read is the repo's own unless a test gives another.
 // The root also gets a trigger map with an entry for every component folder, unless `entries` gives the keys.
