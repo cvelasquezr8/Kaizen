@@ -7,7 +7,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   GRACE_MS, TTL_WAITING_MS, TTL_BACKGROUND_MS, TTL_FOREGROUND_MS,
-  ownerPidOf, admission, expiryOf, enqueue, tryAdmit, release, remove, view, withLock, formatStatus, statusJson, waitingOf,
+  ownerPidOf, admission, expiryOf, enqueue, tryAdmit, release, remove, view, withLock, formatStatus, statusJson, waitingOf, keepLease,
 } from './ramqueue.mjs';
 
 const moduleUrl = pathToFileURL(fileURLToPath(new URL('./ramqueue.mjs', import.meta.url))).href;
@@ -1037,5 +1037,102 @@ test('writeAtomic gives up within its bound: the old file stays whole and no tem
   for (const { dir, file } of [busy, other]) {
     assert.equal(fs.readFileSync(file, 'utf8'), '"old"');
     assert.deepEqual(fs.readdirSync(dir), ['turns.json']);
+  }
+});
+
+// ---- a lease kept over several jobs ---------------------------------------------------------------------------------
+
+const MINUTE = 60000;
+const admittedLease = (dir, c, over) => {
+  const t = enqueue(fields(over), opts(dir, c));
+  assert.equal(tryAdmit(t.id, opts(dir, c, { graceMs: 0 })).admitted, true);
+  return t;
+};
+const admittedAtOf = (dir, c, id) => view({ dir, now: c.now, isAlive: alive }).held.find((t) => t.id === id)?.admittedAt;
+const keep = (dir, c, id, reading = ok()) => keepLease(id, reading, { dir, now: c.now, isAlive: alive, waiterLimitMs: MINUTE });
+// What a new caller of this session would be told, with 10 GB free; its ticket does not stay.
+const askAs = (dir, c, session) => {
+  const t = enqueue(fields({ session, toolUseId: 'toolu_ask' }), opts(dir, c));
+  const r = tryAdmit(t.id, opts(dir, c, { graceMs: 0, measure: () => ({ ok: true, freeGb: 10 }) }));
+  remove(t.id, dir);
+  return r.why;
+};
+// A waiter that stays alive for this long: it refreshes its heartbeat as its hook would.
+const waitFor = (dir, c, over, ms) => {
+  const t = enqueue(fields(over), opts(dir, c));
+  for (let left = ms; left > 0; left -= 20000) {
+    c.t += Math.min(left, 20000);
+    tryAdmit(t.id, opts(dir, c, { measure: low }));
+  }
+  return t;
+};
+
+test('keepLease renews a lease older than 60 s: it holds its memory and its session as a new one', () => {
+  for (const minutes of [6, 16]) {
+    const dir = freshDir();
+    const c = clock();
+    const lease = admittedLease(dir, c, { session: 'suite' });
+    c.t += minutes * MINUTE;
+    assert.equal(keep(dir, c, lease.id), null);
+    assert.equal(admittedAtOf(dir, c, lease.id), c.t, `${minutes} min`);
+    assert.equal(askAs(dir, c, 'other'), 'memory', `${minutes} min`);
+    assert.equal(askAs(dir, c, 'suite'), 'session', `${minutes} min`);
+    c.t += TTL_FOREGROUND_MS;
+    assert.ok(admittedAtOf(dir, c, lease.id), 'the ttl started again');
+  }
+});
+
+test('keepLease leaves a lease of 60 s or less as it is', () => {
+  const dir = freshDir();
+  const c = clock();
+  const lease = admittedLease(dir, c);
+  const at = c.t;
+  c.t += MINUTE;
+  assert.equal(keep(dir, c, lease.id), null);
+  assert.equal(admittedAtOf(dir, c, lease.id), at);
+  c.t += 1;
+  assert.equal(keep(dir, c, lease.id), null);
+  assert.equal(admittedAtOf(dir, c, lease.id), c.t);
+});
+
+test('keepLease says why a lease may not go on, and then does not renew it', () => {
+  const setup = (session = 'suite') => {
+    const dir = freshDir();
+    const c = clock();
+    const lease = admittedLease(dir, c, { session });
+    const at = c.t;
+    c.t += 2 * MINUTE;
+    return { dir, c, lease, at };
+  };
+  const untouched = ({ dir, c, lease, at }) => assert.equal(admittedAtOf(dir, c, lease.id), at);
+
+  const gone = setup();
+  assert.deepEqual(keep(gone.dir, gone.c, 'no-such-ticket'), { why: 'lost' });
+  assert.deepEqual(keep(gone.dir, gone.c, enqueue(fields(), opts(gone.dir, gone.c)).id), { why: 'lost' }, 'a waiting ticket is no lease');
+
+  const paused = setup();
+  const turns = path.join(path.dirname(paused.dir), 'state', 'session-turns.json');
+  fs.mkdirSync(path.dirname(turns), { recursive: true });
+  fs.writeFileSync(turns, JSON.stringify({ version: 1, coordinator: null, sessions: [{ session: 'suite', state: 'pause', setAt: paused.c.t, expiresAt: paused.c.t + MINUTE }] }));
+  assert.deepEqual(keep(paused.dir, paused.c, paused.lease.id), { why: 'paused' });
+  untouched(paused);
+
+  const short = setup();
+  admittedLease(short.dir, short.c, { session: 'other', toolUseId: 'toolu_2' });
+  const lost = keep(short.dir, short.c, short.lease.id, { ok: true, freeGb: 10 });
+  assert.deepEqual([lost.why, lost.reading.reservedGb], ['memory', 6]);
+  assert.equal(keep(short.dir, short.c, short.lease.id, low()).why, 'memory');
+  untouched(short);
+
+  for (const [name, session, waiter, ms, why] of [
+    ['another session, over the limit', 'suite', 'other', MINUTE + 1, 'waiter'],
+    ['another session, at the limit', 'suite', 'other', MINUTE, undefined],
+    ['the same session', 'suite', 'suite', 2 * MINUTE, undefined],
+    ['neither has a session id', '', '', MINUTE + 1, 'waiter'],
+  ]) {
+    const s = setup(session);
+    waitFor(s.dir, s.c, { session: waiter, toolUseId: 'toolu_w' }, ms);
+    assert.equal(keep(s.dir, s.c, s.lease.id)?.why, why, name);
+    if (why) untouched(s);
   }
 });

@@ -3,8 +3,8 @@
 // file it waits for its turn in the machine-wide RAM queue (tools/memcheck/ramqueue.mjs), like any other heavy work, and keeps the
 // lease for all the test files: a new turn for each one spaces them by the admission grace and puts each at the back of the queue.
 // Before each later file the lease is given back, and a new turn awaited, when it is gone, its session is paused, memory no longer
-// covers the need or another session has waited too long. A test file that fails is run once more at the end: passing then makes it
-// a flake, not a failure.
+// covers the need or another session has waited too long; an older lease that goes on is renewed, so it protects like a new one. A
+// test file that fails is run once more at the end: passing then makes it a flake, not a failure.
 // Usage: node suite.mjs [--root <dir>] [--only <glob>] [--list] [--timeout <seconds>]
 // Exit: 0 no check and no test file failed (a flake alone included), 1 one failed, 2 bad arguments, a --test option in NODE_OPTIONS
 // or nothing to run.
@@ -12,8 +12,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { enqueue, pollMs, ramMeasure, remove, reservedGb, sleep, tryAdmit, view, withReservation } from '../memcheck/ramqueue.mjs';
-import { pauseOf, readTurns } from '../memcheck/turns.mjs';
+import { enqueue, keepLease, pollMs, ramMeasure, remove, sleep, tryAdmit } from '../memcheck/ramqueue.mjs';
 
 const USAGE = 'usage: node tools/suite/suite.mjs [--root <dir>] [--only <glob>] [--list] [--timeout <seconds>]';
 const NEED_GB = 6; // one test run, as in memcheck
@@ -152,18 +151,11 @@ function waitTurn(file, root) {
 // Why the lease may no longer serve the next file, as reasonOf reads it, or null when it may. A check that cannot be made never
 // blocks work: the file runs under the lease already held.
 function lostTurn(id, file) {
-  let failed = 'RAM queue unavailable';
+  let failed = 'memory measurement failed';
   try {
-    const snap = view();
-    const mine = snap.held.find((t) => t.id === id);
-    if (!mine) return { why: 'lost' };
-    if (pauseOf(readTurns().sessions, mine.session)) return { why: 'paused' };
-    failed = 'memory measurement failed';
-    // judged as the queue judges an admission: what other jobs just admitted have not allocated yet is not free
-    const reading = withReservation(ramMeasure(NEED_GB), NEED_GB, reservedGb(snap.held.filter((t) => t !== mine), snap.time));
-    if (!reading.ok) return { why: 'memory', reading };
-    const theirs = (t) => !mine.session || t.session !== mine.session; // tickets without a session id are not one session
-    return snap.waiting.some((t) => theirs(t) && snap.time - t.enqueuedAt > WAITER_LIMIT_MS) ? { why: 'waiter' } : null;
+    const reading = ramMeasure(NEED_GB); // first: everything else is judged after it, in one step
+    failed = 'RAM queue unavailable';
+    return keepLease(id, reading, { waiterLimitMs: WAITER_LIMIT_MS });
   } catch (e) {
     console.log(`${failed}, running ${file} anyway: ${e.message}`);
     return null;

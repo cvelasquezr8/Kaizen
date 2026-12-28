@@ -1370,13 +1370,13 @@ test('a second lease whose release throws leaves its own row', (t) => {
   lease(home, 'a-lost', 'toolu_lost');
   lease(home, 'b-lost', 'toolu_lost_too');
   appendLog(home, guardRow('toolu_lost'), guardRow('toolu_lost_too'));
-  // A failed release ends that attempt, so the second lease is reached only once the first one is given back.
+  // A failed release does not end the attempt: the second lease is reached while the first one still fails.
   const r = runWithPreload(home, failingRemoval(home, { 'a-lost.json': 3, 'b-lost.json': -1 }), 8000);
   assert.match(reasonOf(r), /this session already runs heavy work/);
   assert.deepEqual(ticketsIn(home).map((x) => x.id), ['b-lost']);
   assert.ok(thrownFor(home, 'b-lost.json') > 1, 'the release is still retried');
   const rows = hookRows(home).filter((l) => l.queue !== 'waiting');
-  assert.deepEqual(rows.map((l) => [l.toolUseId, l.queue, l.released]), [['toolu_lost', 'release-failed', undefined], ['toolu_lost', 'released', undefined], ['toolu_lost_too', 'release-failed', undefined], ['toolu_s1', 'denied', 1]], fs.readFileSync(runLog(home), 'utf8'));
+  assert.deepEqual(rows.map((l) => [l.toolUseId, l.queue, l.released]), [['toolu_lost', 'release-failed', undefined], ['toolu_lost_too', 'release-failed', undefined], ['toolu_lost', 'released', undefined], ['toolu_s1', 'denied', 1]], fs.readFileSync(runLog(home), 'utf8'));
 });
 
 test('a run log that cannot be written does not stop a release: the lease is given back and the call is admitted', (t) => {
@@ -1587,7 +1587,7 @@ const needOf = (t, input, extra = {}) => {
   return ticketsIn(home)[0]?.needGb;
 };
 
-test('a command that starts several heavy processes at once needs memory for each, up to 8', (t) => {
+test('a command that starts several heavy processes at once needs memory for each, up to 4', (t) => {
   for (const [command, count] of [
     ['find . -name "*.test.mjs" | xargs -P 4 -n 1 node --test', 4],
     ['ls *.mjs | xargs -P4 node --test', 4],
@@ -1595,7 +1595,17 @@ test('a command that starts several heavy processes at once needs memory for eac
     ['ls | xargs --max-procs 3 node --test', 3],
     ['ls | xargs -0 -rP 2 npx jest', 2],
     ['ls | xargs -P 0 node --test', 4],
-    ['ls | xargs -P 32 node --test', 8],
+    ['ls | xargs -P 32 node --test', 4],
+    ['xargs -a jest-files.txt -P 4 npx jest', 4],
+    ['xargs -P "4" node --test', 4],
+    ['ls | xargs -P 4 -I "{}" ./node_modules/.bin/jest {}', 4],
+    ['ls | xargs -P 2 node --test && ls | xargs -P 3 node --test', 3],
+    ['{ npm test; } & { npm run build; } & wait', 2],
+    ['{ cd a && npm test; } & { cd b && npm test; } & wait', 2],
+    ['{ npm test; } > a.log 2>&1 & { npm run build; } &> b.log & wait', 2],
+    ['for p in a b; do { cd $p && npm test; } & done; wait', 4],
+    ['for f in a b; do npm test & pids+=($!); done; for p in $pids; do wait $p; done', 4],
+    ['npx tsc & t=$!; npx jest & j=$!; wait $t; a=$?; wait $j; b=$?; npm run build', 2],
     ["cat list | xargs -P 2 -I{} sh -c 'cd {} && npm test'", 2],
     ['npm test & npm run build', 2],
     ['node --test a.mjs & node --test b.mjs & wait', 2],
@@ -1605,7 +1615,7 @@ test('a command that starts several heavy processes at once needs memory for eac
     ['for f in a b; do node --test $f & done; wait', 4],
     ['for f in a b\ndo\n  node --test "$f" &\ndone', 4],
     ['while read f; do npm test & sleep 1; done < list', 4],
-    [`${'npm test & '.repeat(12)}wait`, 8],
+    [`${'npm test & '.repeat(12)}wait`, 4],
   ]) assert.equal(needOf(t, bash(command)), 2 * count, command);
 });
 
@@ -1615,6 +1625,10 @@ test('a command with one heavy process at a time keeps its need', (t) => {
     'npm test |& tee log; npm run build', 'npm test & wait; npm run build', 'npm test & sleep 5', 'ls | xargs -n 1 node --test',
     'npm test; ls | xargs -P 8 rm', 'echo "npm test & npm test"', '# npm test & npm test\nnpm test', "npm test -- -t 'a & b'; npm run build",
     'for f in a b; do node --test $f; done; npm test &',
+    'npm test & wait $!; npm run build', 'npm test & wait $a $b; npm run build', 'npm test & wait && npm run build', 'npm run build & sleep 1 && wait; npm test',
+    'for f in a b; do node --test $f & wait; done', 'for f in a b; do node --test $f & wait $!; done',
+    'xargs -P 8 gzip -k && npm run build', 'xargs -P 8 grep -l jest', 'ls | xargs -P 4 rm -f && npm test', 'ls | xargs -P 8 gzip -k; npm run build',
+    'find . -name "*.ts" | xargs -P 8 grep -l jest', 'ls | xargs -P $(nproc) node --test', 'git commit -m "use xargs -P 4 npm test"',
   ]) assert.equal(needOf(t, bash(command)), 2, command);
   for (const command of ['& npm test', 'npm run build; & npm test', 'npm run build\n& node --test', '$r = & node --test', 'if ($x) { & npm test }; & npm test', 'npm test -- -t "a`" & b"']) {
     assert.equal(needOf(t, powershell(command)), 2, command);
@@ -1626,4 +1640,19 @@ test('the multiplied need starts from the guards.json need and shows in the deny
   assert.equal(needOf(t, bash('ls | xargs -P 3 npx jest'), { config }), 9);
   const r = run(call('s1', 'npm test & npm test'), ['--need', '100000'], withEnv(freshHome(t)));
   assert.match(reasonOf(r), /this work needs 200000 GB/);
+  assert.match(reasonOf(r), /That is 2 heavy processes at once, 100000 GB each: start fewer at once\./);
+  assert.doesNotMatch(reasonOf(run(call('s1'), ['--need', '100000'], withEnv(freshHome(t)))), /heavy processes|start fewer/);
+});
+
+// ---- one release that fails ----------------------------------------------------------------------------------------------
+
+test('a release that fails does not stop the release of the other ended calls', (t) => {
+  const home = freshHome(t);
+  lease(home, 'a-lost', 'toolu_lost');
+  lease(home, 'b-lost', 'toolu_lost_too');
+  appendLog(home, guardRow('toolu_lost'), guardRow('toolu_lost_too'));
+  const r = runWithPreload(home, failingRemoval(home, { 'a-lost.json': -1 }), 4000);
+  assert.match(reasonOf(r), /this session already runs heavy work/);
+  assert.deepEqual(ticketsIn(home).map((x) => x.id), ['a-lost']);
+  assert.deepEqual(hookRows(home).filter((l) => l.queue !== 'waiting').map((l) => [l.toolUseId, l.queue]), [['toolu_lost', 'release-failed'], ['toolu_lost_too', 'released'], ['toolu_s1', 'denied']]);
 });

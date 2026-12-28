@@ -48,6 +48,7 @@ export const RECENT_LEASE_MS = 5 * 60 * 1000;
 // A foreground lease blocks its own session this long. A call rejected after it was admitted may never fire the release hook, and
 // its leftover lease must not hold the session for the whole ttl. It is above the default 10 minute limit of a foreground command.
 export const FOREGROUND_BLOCK_MS = 15 * 60 * 1000;
+const RENEW_AFTER_MS = 60000; // a younger kept lease stays as it is: quick jobs would restart the others' grace window at each one
 export const EARLY_STOP_MS = 120000; // with nobody coordinating, a shortage this long ends the wait so that coordination starts
 export const LOCK_WAIT_MS = 3000;
 const LOCK_STALE_MS = 10000;
@@ -448,6 +449,26 @@ export function release(toolUseId, { dir = queueDir(), now = Date.now, isAlive =
       }
     }
     return n;
+  });
+}
+
+// For a caller that keeps one lease over several jobs: may it serve the next one? Judged in one step under the lock, so no
+// admission comes in between; reading is a measurement taken just before. null: it may, and a lease older than a minute is renewed
+// (admitted now), so the memory held back for it, the hold on its session and its ttl start again. Otherwise { why, reading? }, with
+// why lost | paused | memory | waiter (another session has been waiting for longer than waiterLimitMs).
+export function keepLease(id, reading, { waiterLimitMs, dir = queueDir(), now = Date.now, isAlive = pidAlive }) {
+  return withLock(dir, () => {
+    const at = now();
+    const tickets = pruned(dir, at, isAlive);
+    const mine = tickets.find((t) => t.id === id && t.admittedAt != null);
+    if (!mine) return { why: 'lost' };
+    if (pauseOf(turnsOf(dir, at), mine.session)) return { why: 'paused' };
+    const judged = withReservation(reading, mine.needGb, reservedGb(tickets.filter((t) => t !== mine), at));
+    if (!judged.ok) return { why: 'memory', reading: judged };
+    const theirs = (t) => !mine.session || t.session !== mine.session; // tickets without a session id are not one session
+    if (waitingOf(tickets).some((t) => theirs(t) && at - t.enqueuedAt > waiterLimitMs)) return { why: 'waiter' };
+    if (at - mine.admittedAt > RENEW_AFTER_MS) writeAtomic(ticketFile(dir, id), { ...mine, admittedAt: at });
+    return null;
   });
 }
 

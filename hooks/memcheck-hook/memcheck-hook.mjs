@@ -11,7 +11,7 @@
 // gate; a foreground Bash or PowerShell command keeps a lease until the memcheck-release hook ends it. Not admitted within the wait budget:
 // the ticket is removed and the call is denied with the queue position, who holds leases, the last reading and the heaviest processes.
 // One shell command that starts several heavy processes at once (xargs -P, "a & b", a background job in a loop) needs the memory of
-// each one, so its need is multiplied by their number, up to 8.
+// each one, so its need is multiplied by their number, up to 4, where its text makes that clear; in doubt it counts one.
 // A deny for low memory also says what to do about it: start coordinating when no live coordinator exists (the wait then ends after
 // 120 s of low measurements, not 540 s, so coordination starts while the shortage is fresh), else tell the coordinator.
 // The wait is one 540 s budget (the hook timeout is 600 s). When less than one measurement's time is left (10 s plus 1 s), the hook stops
@@ -68,39 +68,61 @@ const bareOf = (command, tool) => command.replace(QUOTED[tool], (found) => {
 // A job ends at ";", at a newline or at a single "&", which also sends it to the background. An "&" that is part of "&&", of a
 // redirection or of "|&" is none of these, and one that opens a command is PowerShell's call operator.
 const JOB_END = /(;|\n|(?<!(?:^|[&|;({=<>\n])[ \t]*)&(?![&>]))/;
-const XARGS_PROCS = /(?:^|\s)(?:-[0rtx]*P\s*|--max-procs(?:=|\s+))(\d+)/;
-const UNCOUNTED_PROCS = 4; // assumed where the text sets no number: xargs -P 0 (no limit) and a background job in a loop
-const MOST_PROCS = 8;
+// Also assumed where the text sets no number (xargs -P 0, a background job in a loop). A larger need could never be admitted on an
+// ordinary machine, and would hold the line for everybody.
+const MOST_PROCS = 4;
+// A group in braces sent to the background: the command that ends it goes with it, whatever the group redirects.
+const BEFORE_GROUP_END = /[;\n]\s*(?=\}(?:&>|>&|[^;&|\n])*&(?![&>]))/g;
+const WAIT = /(?:^|&&|\|\||[{(]|\b(?:do|then|else))\s*wait(?![\w-])/;
+const WORD = /(?:"[^"]*"?|'[^']*'?|[^\s"'])+/g;
+// An xargs option whose value is the next word unless it is written against it.
+const XARGS_VALUE = /^(-[0rtpxo]*[adEILnPs]|--(?:arg-file|delimiter|max-args|max-chars|max-procs|process-slot-var))=?(.*)$/;
 
-// The processes an xargs of this job runs at once, when what it runs is heavy.
-function xargsProcs(job) {
-  for (const part of job.split('|')) {
-    const at = part.search(/\bxargs\b/);
-    if (at < 0) continue;
-    const args = part.slice(at);
-    const heavyAt = Math.min(...HEAVY.map((re) => re.exec(args)?.index ?? Infinity));
-    const procs = heavyAt === Infinity ? undefined : XARGS_PROCS.exec(args.slice(0, heavyAt))?.[1];
-    if (procs !== undefined) return Number(procs) || UNCOUNTED_PROCS;
+// Whether this command is itself the heavy one: behind npx or a folder path, or a shell running a script that holds one.
+function runsHeavy(command) {
+  const bare = command.replace(/^(?:(?:npx|pnpm exec) +(?:-\S+ +)*)?(?:[^\s"']*[\\/])?/, '');
+  const shell = /^(?:ba)?sh -c /.test(bare);
+  return HEAVY.some((re) => { const at = re.exec(bare)?.index; return shell ? at !== undefined : at === 0; });
+}
+
+// The processes an xargs runs at once: its -P only when the command it runs is the heavy one.
+function xargsProcs(part) {
+  const words = part.match(WORD) ?? [];
+  let i = words.findIndex((word) => /(?:^|[/({])xargs$/.test(word)) + 1;
+  if (!i) return 1;
+  let procs = 1;
+  for (; words[i]?.startsWith('-'); i++) {
+    const [, option, attached] = XARGS_VALUE.exec(words[i]) ?? [];
+    if (!option) continue;
+    const value = (attached || words[++i] || '').replace(/["']/g, '');
+    if (/P$|max-procs$/.test(option) && /^\d+$/.test(value)) procs = Number(value) || MOST_PROCS;
   }
-  return 1;
+  return runsHeavy(words.slice(i).join(' ')) ? procs : 1;
 }
 
 // The most heavy processes a shell command has running at once, as far as its text tells.
 function heavyProcs(command, tool) {
-  const parts = bareOf(command, tool).split(JOB_END); // job, end, job, end, ..., job
-  let loops = 0; // the "do ... done" blocks around the job
+  const parts = bareOf(command, tool).replace(BEFORE_GROUP_END, ' ').split(JOB_END); // job, end, job, end, ..., job
+  const loops = []; // the open "do ... done" blocks
   let running = 0; // heavy processes left in the background
   let most = 1;
   for (let i = 0; i < parts.length; i += 2) {
     const job = parts[i].trim();
-    if (/^done\b/.test(job)) loops--;
-    else if (/^do\b(?!\s*\{)/.test(job)) loops++; // "do {" is PowerShell's do-while, which has no "done"
-    if (job === 'wait') running = 0;
+    if (WAIT.test(job)) {
+      running = 0;
+      for (const loop of loops) loop.waits = true;
+    }
+    if (/^do\b/.test(job)) loops.push({ background: false, waits: false });
+    if (/^done\b/.test(job)) {
+      const loop = loops.pop();
+      if (loop?.background && !loop.waits) return MOST_PROCS; // every turn of the loop adds one
+    }
     if (!HEAVY.some((re) => re.test(job))) continue;
-    const background = parts[i + 1] === '&';
-    const procs = xargsProcs(job) * (background && loops > 0 ? UNCOUNTED_PROCS : 1);
+    const procs = Math.max(...job.split(/\|\|?|&&/).map(xargsProcs));
     most = Math.max(most, running + procs);
-    if (background) running += procs;
+    if (parts[i + 1] !== '&') continue;
+    running += procs;
+    if (loops.length) loops.at(-1).background = true;
   }
   return Math.min(most, MOST_PROCS);
 }
@@ -187,7 +209,8 @@ function needOverrides() {
 // The command text of a shell call, or the description of a subagent launch. Used here only to pick the need; never stored.
 const matchText = isShell ? command : String(input.tool_input?.description ?? '');
 const oneNeedGb = needOverrides().find((o) => o.re.test(matchText))?.gb ?? Number(defaultNeed);
-const needGb = oneNeedGb * (keyword ? heavyProcs(command, input.tool_name) : 1);
+const procs = keyword ? heavyProcs(command, input.tool_name) : 1;
+const needGb = oneNeedGb * procs;
 
 const seconds = (ms) => Math.round(ms / 1000);
 
@@ -241,6 +264,7 @@ function denyReason(position, last, why) {
       ? `Memory is enough now (${last.freeGb} GB free, ${last.measure}${reserved}, this work needs ${needGb} GB), but ${why === 'session' ? ownSuite : 'other work is ahead in the queue or a job just started'}.`
       : `Memory is low: ${last.freeGb} GB free (${last.measure})${reserved}, this work needs ${needGb} GB.${why === 'session' ? ` Also, ${ownSuite}.` : ''}`);
   } else parts.push(`This work needs ${needGb} GB.`);
+  if (procs > 1) parts.push(`That is ${procs} heavy processes at once, ${oneNeedGb} GB each: start fewer at once.`);
   if (snap?.held.length) parts.push(`Leases held by: ${snap.held.slice(0, 3).map((t) => describe(t, snap.time)).join('; ')}${snap.held.length > 3 ? `; and ${snap.held.length - 3} more` : ''}.`);
   if (last?.top?.length) parts.push(`Heaviest processes: ${last.top.slice(0, 5).map((p) => `${p.name} (pid ${p.pid}, ${p.mb} MB)`).join(', ')}.`);
   if (last?.orphans?.length) {
@@ -366,18 +390,16 @@ function releaseEndedLeases() {
 const failedReleases = new Set(); // ids whose failed release already has its row
 
 // Each release leaves its row at once, with the id of the released call: a hook killed before its exit writes no count. A release
-// that throws is tried again at every poll, so only its first failure is written.
+// that throws does not stop the others and is tried again at every poll, so only its first failure is written.
 function releaseLease(id) {
-  let removed;
   try {
-    removed = release(id, { neverRan: true });
+    const removed = release(id, { neverRan: true });
+    released += removed;
+    for (let i = 0; i < removed; i++) runLine({ queue: 'released', toolUseId: id });
   } catch (e) {
     if (!failedReleases.has(id)) runLine({ queue: 'release-failed', toolUseId: id, reason: e.message.slice(0, 200) });
     failedReleases.add(id);
-    throw e;
   }
-  released += removed;
-  for (let i = 0; i < removed; i++) runLine({ queue: 'released', toolUseId: id });
 }
 
 // Waits for the turn of this call, and answers with a deny when it does not come.
