@@ -3,9 +3,11 @@
 // list): the input tokens of the first model call of each main session of the last 7 days, as a median per surface. CORE.md
 // and the skill descriptions have their own limits; this one limits the total. Read-only: it reads transcripts and writes
 // nothing.
+// A session started from another one (its measured row has `entrypointInherited`) is left out: it carries the other's
+// surface but starts almost empty, so many of them pull the median down and hide an excess.
 //
 // Usage: node checks/start-context.mjs [--home <dir>]   (default: the home folder)
-// Exit:  0 inside the budget or nothing to judge, 1 over budget, 2 usage error.
+// Exit:  0 inside the budget or nothing to judge, 1 over budget, 2 usage error or a transcripts folder that cannot be listed.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -36,11 +38,12 @@ function* lines(fd) {
   yield Buffer.concat(pieces).toString('utf8');
 }
 
-// The first model call of the main conversation in a transcript, or null when it has none or cannot be opened.
+// The first model call of the main conversation in a transcript, or null when it has none, the session is left out or the
+// file cannot be opened or read.
 function firstCall(file) {
   let fd;
-  try { fd = fs.openSync(file, 'r'); } catch { return null; }
   try {
+    fd = fs.openSync(file, 'r');
     let surface = 'unknown';
     for (const line of lines(fd)) {
       let row;
@@ -48,12 +51,19 @@ function firstCall(file) {
       if (typeof row?.entrypoint === 'string') surface = row.entrypoint;
       if (row?.type !== 'assistant' || row.isSidechain === true) continue;
       const tokens = INPUT.reduce((sum, key) => sum + (Number(row.message?.usage?.[key]) || 0), 0);
-      if (tokens > 0) return { surface, tokens, time: Date.parse(row.timestamp) };
+      if (tokens > 0) return row.entrypointInherited === true ? null : { surface, tokens, time: Date.parse(row.timestamp) };
     }
     return null;
+  } catch {
+    return null;
   } finally {
-    fs.closeSync(fd);
+    if (fd !== undefined) fs.closeSync(fd);
   }
+}
+
+// When a file was last modified, NaN when it cannot be told (removed meanwhile, or stat fails).
+function modified(file) {
+  try { return fs.statSync(file).mtimeMs; } catch { return NaN; }
 }
 
 // The entries of a folder, none when it does not exist. Any other error (it cannot be listed) throws.
@@ -72,8 +82,8 @@ export function startContext({ home, now = Date.now() }) {
     for (const e of entries(path.join(root, folder.name))) {
       if (!e.isFile() || !e.name.endsWith('.jsonl')) continue;
       const file = path.join(root, folder.name, e.name);
-      // The age of the file first: it spares reading the old ones. A file removed meanwhile has none.
-      if (!(fs.statSync(file, { throwIfNoEntry: false })?.mtimeMs >= since)) continue;
+      // The age of the file first: it spares reading the old ones.
+      if (!(modified(file) >= since)) continue;
       const call = firstCall(file);
       if (!(call?.time >= since)) continue;
       if (!totals.has(call.surface)) totals.set(call.surface, []);
@@ -97,14 +107,22 @@ export function startContext({ home, now = Date.now() }) {
 }
 
 function main(argv) {
-  if (argv.length && !(argv.length === 2 && argv[0] === '--home' && !argv[1].startsWith('--'))) {
+  if (argv.length && !(argv.length === 2 && argv[0] === '--home' && argv[1] && !argv[1].startsWith('--'))) {
     console.error('usage: node checks/start-context.mjs [--home <dir>]');
     process.exitCode = 2;
     return;
   }
-  const { over, text } = startContext({ home: path.resolve(argv[1] ?? os.homedir()) });
-  console.log(`START-CONTEXT ${over ? 'OVER' : 'OK'}: ${text}`);
-  process.exitCode = over ? 1 : 0;
+  let result;
+  try {
+    result = startContext({ home: path.resolve(argv[1] ?? os.homedir()) });
+  } catch (e) {
+    // Not exit 1: that means over the budget.
+    console.error(`start-context: cannot check: ${e.message}`);
+    process.exitCode = 2;
+    return;
+  }
+  console.log(`START-CONTEXT ${result.over ? 'OVER' : 'OK'}: ${result.text}`);
+  process.exitCode = result.over ? 1 : 0;
 }
 
 if (path.resolve(fileURLToPath(import.meta.url)).toLowerCase() === path.resolve(process.argv[1] || '').toLowerCase()) main(process.argv.slice(2));

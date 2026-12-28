@@ -199,10 +199,88 @@ test('the command writes nothing', () => {
 });
 
 test('an unknown argument or a missing value is a usage error, exit 2', () => {
-  for (const args of [['--bogus'], ['--home'], ['--home', 'x', 'y'], ['--home', '--home']]) {
+  for (const args of [['--bogus'], ['--home'], ['--home', 'x', 'y'], ['--home', '--home'], ['--home', '']]) {
     const r = spawnSync(process.execPath, [SCRIPT, ...args], { encoding: 'utf8' });
     assert.equal(r.status, 2, args.join(' '));
     assert.equal(r.stdout, '');
     assert.match(r.stderr, /usage: node checks\/start-context\.mjs \[--home <dir>\]/);
   }
+});
+
+test('a session whose measured row says its surface is inherited is left out', () => {
+  const home = tmp();
+  const desktop = { surface: 'claude-desktop' };
+  sessions(home, 5, 60000, desktop);
+  // Started from another session: left out as a whole, a later call without the mark does not bring it back.
+  for (let i = 0; i < 6; i++) session(home, [call(1400, { ...desktop, entrypointInherited: true }), call(400000, desktop)]);
+  // Only the measured row counts: the mark on another row leaves the session in.
+  session(home, [{ type: 'user', entrypoint: 'claude-desktop', entrypointInherited: true }, call(60000, { ...desktop, entrypointInherited: false })]);
+  expectRun(home, 0, 'START-CONTEXT OK: claude-desktop median 60000 of 90000 tokens (6 sessions)');
+});
+
+test('a transcript that fails on stat or on read is left out', () => {
+  const home = tmp();
+  sessions(home, 5, 60000);
+  const noStat = session(home, [call(500000)]);
+  const noRead = session(home, [call(500000)]);
+  const { statSync, openSync, readSync } = fs;
+  const failed = [];
+  const fail = (what) => {
+    failed.push(what);
+    throw Object.assign(new Error(what), { code: 'EBUSY' });
+  };
+  let locked;
+  const spies = [
+    mock.method(fs, 'statSync', (file, ...rest) => (file === noStat ? fail('stat') : statSync(file, ...rest))),
+    mock.method(fs, 'openSync', (file, ...rest) => {
+      const fd = openSync(file, ...rest);
+      if (file === noRead) locked = fd;
+      else if (fd === locked) locked = undefined;
+      return fd;
+    }),
+    mock.method(fs, 'readSync', (fd, ...rest) => (fd === locked ? fail('read') : readSync(fd, ...rest))),
+  ];
+  try {
+    assert.equal(startContext({ home }).text, 'cli median 60000 of 75000 tokens (5 sessions)');
+    assert.deepEqual(failed.sort(), ['read', 'stat']);
+  } finally {
+    spies.forEach((spy) => spy.mock.restore());
+  }
+});
+
+test('a folder in the projects folder that cannot be listed is an error', () => {
+  const home = tmp();
+  const folder = path.dirname(session(home, [call(60000)]));
+  const list = fs.readdirSync;
+  const spy = mock.method(fs, 'readdirSync', (dir, ...rest) => {
+    if (dir === folder) throw Object.assign(new Error('denied'), { code: 'EACCES' });
+    return list(dir, ...rest);
+  });
+  try {
+    assert.throws(() => startContext({ home }), { code: 'EACCES' });
+  } finally {
+    spy.mock.restore();
+  }
+});
+
+test('the command on a projects folder that cannot be listed: one line on stderr, exit 2, never the over-budget 1', () => {
+  const home = tmp();
+  fs.mkdirSync(path.join(home, '.claude'));
+  fs.writeFileSync(path.join(home, '.claude', 'projects'), 'a file, not a folder');
+  const r = run(home);
+  assert.equal(r.status, 2, r.stderr);
+  assert.equal(r.stdout, '');
+  assert.match(r.stderr, /^start-context: cannot check: ENOTDIR[^\n]*\n$/);
+});
+
+test('the texts that say what exit 4 means name start-context', () => {
+  const root = path.join(path.dirname(SCRIPT), '..');
+  const doctor = (file, start) => fs.readFileSync(path.join(root, file), 'utf8').split(/\r?\n/).find((l) => l.startsWith(start));
+  const verify = doctor('README.md', '- Doctor: healthy');
+  const reference = doctor('README.md', 'One line per item:');
+  assert.match(verify, /Exit 4 means[^.]*start-context/);
+  assert.match(reference, /`4` when[^,]*start-context/);
+  // What a line over its budget asks for.
+  for (const text of [verify, reference]) assert.match(text, /not fixed by an install step[^.]*`\/context`[^.]*take out what is not needed/);
+  assert.match(doctor('catalog/tools.md', '| `doctor` |'), /\b4 only [^,]*start-context/);
 });

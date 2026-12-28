@@ -1948,7 +1948,7 @@ test('uninstall removes the tripwire entry and leaves a judge store folder exact
   for (const f of ['kaizen/hooks/judge-tripwire', 'kaizen/tools/judge', 'kaizen/hooks/install-gate']) assert.ok(!fs.existsSync(`${target}/${f}`), f);
 });
 
-// ---- doctor exit 4 (liveness is the only failing check) ----
+// ---- doctor exit 4 (only liveness or start-context failed) ----
 test('a doctor that exits 4 leaves the install at exit 0 with the doctor lines printed and nothing rolled back', () => {
   const root = fakeRoot();
   write(`${root}/checks/doctor.mjs`, "console.log('BROKEN liveness: stub'); process.exitCode = 4;\n");
