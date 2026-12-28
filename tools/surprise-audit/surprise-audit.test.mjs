@@ -1271,3 +1271,101 @@ test('spot: sample draw: done rows with no task id are counted in the report', (
   cli(spotArgs(dir));
   assert.match(spotReport(dir), /^- 2 done rows whose first cell holds no task id with a digit were not read\.$/m);
 });
+
+// --- spot check: values and shapes that must not pass for something else ---
+// Appends lines under the board of a fixture of 24 done rows and runs a dry sample: exit 1 when a row is refused.
+const underBoard = (lines) => { const spot = makeSpotRoot(24); fs.appendFileSync(path.join(spot.dir, 'STATUS.md'), ['', ...lines, ''].join('\n')); return cli([...spotArgs(spot.dir), '--dry-run']); };
+const assertRead = (cases) => { for (const [name, lines] of Object.entries(cases)) { const r = underBoard(lines); assert.match(r.out, /population=24 /, `${name}: ${r.err}`); } };
+const assertCut = (cases) => { for (const [name, lines] of Object.entries(cases)) { const r = underBoard(lines); assert.equal(r.code, 1, `${name}: ${r.out}`); assert.match(r.err, /a table row outside any table/, name); } };
+
+test('spot: promises: a Log lesson that is empty or opens with none does not lift a refused none', () => {
+  const at = (d, text) => `- 2026-01-0${d} ${text}`;
+  const { dir } = makeSpotRoot(20, [
+    at(1, 'G2 closed. Lesson: none'), at(2, 'G2 Lesson: '),
+    at(1, 'G4 closed. Lesson: none'), at(2, 'G4 Lesson:'), at(3, 'G4 Lesson: a real one.'),
+    at(1, 'G6 closed. Lesson: none'), at(2, 'G6 Lesson: none (nothing new)'),
+    // One line that names two tasks counts for each of them.
+    at(1, 'G8 closed. Lesson: none'), at(2, 'G9 closed, G8 next. Lesson: check CRLF'),
+    at(1, 'G10 closed. Lesson: .env files stay unread.'),
+    // No signal on these: an empty value is still no lesson, a none with a reason is still a none.
+    at(1, 'G12 closed. Lesson: '),
+    at(1, 'G14 closed. Lesson: none (nothing new)'),
+  ]);
+  fs.appendFileSync(path.join(dir, 'metrics', 'ledger.jsonl'), [2, 4, 6, 8, 10].map((i) => `${JSON.stringify({ kind: 'correction', time: '2026-01-07T10:00:00.000Z', task: `G${i}` })}\n`).join(''));
+  const tasks = [2, 4, 6, 8, 10, 12, 14].map((i) => `G${i}`);
+  const got = verdictsOf(dir, tasks);
+  const of = Object.fromEntries(tasks.map((id) => [id, `${got[id].lesson.verdict} ${got[id].lesson.where.split(' ')[0]}`]));
+  assert.deepEqual(of, { G2: 'MISSING TODO.md:4', G4: 'VERIFIED TODO.md:8', G6: 'MISSING TODO.md:9', G8: 'VERIFIED TODO.md:12', G10: 'VERIFIED TODO.md:13', G12: 'MISSING no', G14: 'VERIFIED TODO.md:15' });
+});
+
+test('spot: unreadable: a cut board row over a delimiter-like line is refused, and a later table is still read past', () => {
+  const row = (state) => `| G30 Task | ${state} | v | d | 2026-01-05 |`;
+  assertCut({
+    'short delimiter': [row('done'), '|-|-|'],
+    'dashes of its own width': [row('done'), '| - | - | - | - | - |'],
+    'long delimiter of its own width': [row('done'), '|---|---|---|---|---|'],
+    ...Object.fromEntries(['dropped', 'in progress', 'pending', 'question', 'blocked'].map((s) => [s, [row(s), '|-|-|-|-|-|']])),
+    'fewer delimiter cells than the header': ['| Key | Value |', '|---|'],
+    'more delimiter cells than the header': ['| Key | Value |', '|-|-|-|'],
+  });
+  assertRead({
+    'long delimiter': ['| Key | Value | Note |', '|---|---|---|', '| a | b | c |'],
+    'a state in a body row': ['| K | V |', '|-|-|', '| x | done |'],
+    'a header that only holds a state word': ['| What | Done when |', '|-|-|', '| a | b |'],
+    'one column': ['| Key |', '|-|', '| a |'],
+  });
+});
+
+test('spot: unreadable: spaces after the last pipe of a delimiter are ignored', () => {
+  assertRead({
+    'one dash': ['| K | V |', '|-|-|  ', '| a | b |'],
+    'two dashes': ['| K | V |', '|--|--|   ', '| a | b |'],
+    'centred': ['| K | V |', '|:-:|:-:| ', '| a | b |'],
+    'three dashes': ['| K | V |', '|---|---|\t', '| a | b |'],
+  });
+});
+
+test('spot: unreadable: a fence closes only on a marker with nothing but spaces after it', () => {
+  const row = '| G30 Task | done | v | d | 2026-01-05 |';
+  assertCut({
+    'a marker with text, then the real closing line': ['```', '```js', '```', row],
+    'the same inside a longer fence': ['~~~~~', '~~~~', '~~~~~text', '~~~~~', '', row],
+  });
+  assertRead({
+    'closed with trailing spaces': ['```js', '| an example row |', '```   ', '| K | V |', '|-|-|'],
+    'a marker with text stays inside': ['```', '```js', '| an example row |', '```'],
+  });
+});
+
+test('spot: promises: only tier files decide the tier, the highest round that holds a TIER line', () => {
+  const { dir } = makeSpotRoot(0);
+  fs.writeFileSync(path.join(dir, 'STATUS.md'), [...BOARD_HEAD, ...Array.from({ length: 10 }, (_, i) => `| H${i + 1} Task | done | v | d | 2026-01-05 |`), ''].join('\n'));
+  const audit = (name, text = 'PASS\n') => fs.writeFileSync(path.join(dir, 'audits', name), text);
+  const ids = ['H1', 'H2', 'H3', 'H4'];
+  for (const id of ids) { audit(`${id}-validator.md`); audit(`${id}-codex.md`); }
+  // A backup is no tier file, whatever it holds.
+  audit('H1-tier.txt', 'TIER medium\n'); audit('H1-tier-r2.txt', 'TIER high\n'); audit('H1-tier-r2.txt.bak', 'TIER low\n'); audit('H1-tier.txt.bak', 'TIER low\n');
+  // A round with no TIER line does not hide the round before it.
+  audit('H2-tier.txt', 'TIER high\n'); audit('H2-tier-r2.txt', 'high (raised by plan)\n');
+  audit('H3-tier-r1.txt', 'TIER high\n'); audit('H3-tier-r2.txt', '');
+  // A later round that does hold one still wins.
+  audit('H4-tier.txt', ''); audit('H4-tier-r2.txt', 'TIER medium\n');
+  const got = verdictsOf(dir, ids);
+  const high = 'high (tier file): no panel on record';
+  assert.deepEqual(ids.map((id) => got[id]['tier-audits'].where), [high, high, high, 'medium (tier file)']);
+});
+
+test('spot: sample draw: a skip counts the undated rows of every item read and says so when there are several', () => {
+  const a = makeSpotRoot(5);
+  const b = path.join(a.root, '201 - Delta');
+  fs.mkdirSync(b);
+  fs.writeFileSync(path.join(b, 'STATUS.md'), [...BOARD_HEAD, '| D1 Task | done | v | d | |', '| D2 Task | done | v | d | |', ''].join('\n'));
+  const skip = (args) => cli(['sample', '--seed', '5', '--date', '2026-01-10', '--no-history', '--dry-run', '--since', 'auto', ...args]).out;
+  assert.match(skip(['--items-root', a.root]), /sample skipped \(5 closed tasks to draw from, fewer than 10\) item=200 - Gamma; 2 done rows hold no date in their last cell and were left out of the new closes by `--since`\. Counted over all 2 items read\./);
+  assert.equal(JSON.parse(skip(['--items-root', a.root, '--json'])).undated, 2);
+  // Both items add to the sum, the named one included.
+  addBoardRows(a.dir, ['| U1 Task | done | v | d | |']);
+  assert.match(skip(['--items-root', a.root]), /; 3 done rows hold no date .* Counted over all 2 items read\./);
+  // One item read: nothing to say about others.
+  assert.match(skip(['--item', a.dir]), /; 1 done row holds no date in its last cell and was left out of the new closes by `--since`\.\s*$/);
+});

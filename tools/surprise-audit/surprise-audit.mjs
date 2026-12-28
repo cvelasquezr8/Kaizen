@@ -515,7 +515,10 @@ function sample(o) {
       fs.mkdirSync(path.dirname(indexPath(most.dir)), { recursive: true });
       fs.appendFileSync(indexPath(most.dir), `${JSON.stringify({ kind: 'skip', date, seed, drawable: most.n })}\n`);
     }
-    console.log(o.json ? JSON.stringify({ seed, item: path.basename(most.dir), skipped: true, drawable: most.n, undated: most.undated }) : `surprise-audit: sample skipped (${most.n} closed tasks to draw from, fewer than ${MIN_DRAWABLE}) item=${path.basename(most.dir)}${most.undated ? `; ${undatedNote(most.undated)}` : ''}`);
+    // The line names one item, but a row with no date is lost in whichever item holds it, so those are summed.
+    const undated = loaded.reduce((sum, x) => sum + x.undated, 0);
+    const note = undated ? `; ${undatedNote(undated)}${loaded.length > 1 ? ` Counted over all ${loaded.length} items read.` : ''}` : '';
+    console.log(o.json ? JSON.stringify({ seed, item: path.basename(most.dir), skipped: true, drawable: most.n, undated }) : `surprise-audit: sample skipped (${most.n} closed tasks to draw from, fewer than ${MIN_DRAWABLE}) item=${path.basename(most.dir)}${note}`);
     return 0;
   }
   const it = o.item ? ready[0] : draw(rng, ready);

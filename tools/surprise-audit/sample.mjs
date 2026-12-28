@@ -41,6 +41,8 @@ const readText = (file) => {
   }
 };
 
+const BOARD_STATES = ['done', 'dropped', 'in progress', 'pending', 'question', 'blocked'];
+
 // Refuses a board the sampler would read only in part: no board table, or a table row left outside any table, which
 // is what a blank line in the middle of the board does to the rows under it.
 export function assertBoard(text, file) {
@@ -49,7 +51,10 @@ export function assertBoard(text, file) {
   const isRow = (l) => /^\s*\|/.test(l ?? '');
   const isSeparator = (l) => /^\s*\|?\s*:?-{3,}/.test(l ?? '');
   // A later table may use any delimiter row Markdown takes (`|-|-|`, `|:-:|:-:|`), not only three dashes or more.
-  const isShortSeparator = (l) => /^\s*\|?(\s*:?-+:?\s*\|)+(\s*:?-+:?\s*)?$/.test(l ?? '');
+  const isDelimiter = (l) => /^\s*\|?(\s*:?-+:?\s*\|)+(\s*:?-+:?)?\s*$/.test(l ?? '');
+  // A header and a delimiter of one width. A "header" with a board state in its second cell is a board row cut off
+  // from its table, with a row of dashes under it: read as a table, its task would disappear.
+  const startsTable = (header, under) => isDelimiter(under) && cells(header).length === cells(under).length && !BOARD_STATES.includes(cells(header)[1]);
   const head = lines.findIndex((l, i) => isRow(l) && isSeparator(lines[i + 1]) && cells(l)[0] === 'Task' && cells(l)[1] === 'State');
   if (head < 0) throw new Unreadable(`${file}: no board table (a header row that starts with Task | State, then a separator row)`);
   let i = head + 2;
@@ -58,11 +63,11 @@ export function assertBoard(text, file) {
   // A fence closes only on its own character, at least as long as it opened, so a longer fence can quote a shorter one.
   let fence = '';
   for (; i < lines.length; i++) {
-    const mark = /^\s*(`{3,}|~{3,})/.exec(lines[i])?.[1];
-    if (mark) { if (!fence) fence = mark; else if (mark.startsWith(fence)) fence = ''; continue; }
+    const [, mark, after] = /^\s*(`{3,}|~{3,})(.*)$/.exec(lines[i]) ?? [];
+    if (mark) { if (!fence) fence = mark; else if (mark.startsWith(fence) && !after.trim()) fence = ''; continue; }
     if (fence || !isRow(lines[i])) continue;
     // A later table of its own (header and separator) is fine; its rows are skipped.
-    if (isSeparator(lines[i + 1]) || isShortSeparator(lines[i + 1])) { i += 2; while (isRow(lines[i])) i++; i--; continue; }
+    if (startsTable(lines[i], lines[i + 1])) { i += 2; while (isRow(lines[i])) i++; i--; continue; }
     throw new Unreadable(`${file}:${i + 1}: a table row outside any table; the board table ends at line ${boardEnd}, so the rows after it would not be read`);
   }
 }
@@ -207,9 +212,11 @@ export const PROMISES = [
       const note = typeof l?.note === 'string' ? l.note.trim() : '';
       if (note) return /^none$/i.test(note) && signals.length ? refused(`ledger:${l.n}`) : hit(VERIFIED, `ledger:${l.n} ${note.slice(0, 40)}`, [note, signals]);
       // The Log line must name the task and hold `Lesson:` itself; `Lesson for <other task>:` or a quoted `lessons:`
-      // subject is no lesson of this task. A "none" does not speak for the task when another of its lines holds a lesson.
-      const lessons = logOf(ctx, row.id).filter((x) => /\blesson:/i.test(x.l));
-      const isNone = (x) => /^none$/i.test((/\blesson:\s*([^.;,]*)/i.exec(x.l) ?? ['', ''])[1].trim());
+      // subject is no lesson of this task. A line with no word after `Lesson:` says nothing, one that opens with "none"
+      // is a none, and a none does not speak for the task when another of its lines holds a lesson.
+      const said = (x) => (/\blesson:(.*)$/i.exec(x.l)?.[1] ?? '').trim();
+      const lessons = logOf(ctx, row.id).filter((x) => /[\p{L}\p{N}]/u.test(said(x)));
+      const isNone = (x) => /^none\b/i.test(said(x));
       const line = lessons.find((x) => !isNone(x)) ?? lessons[0];
       if (line) return isNone(line) && signals.length ? refused(`TODO.md:${line.n}`) : hit(VERIFIED, `TODO.md:${line.n}`, [line.l, signals]);
       return hit(MISSING, signals.length ? `no lesson, and the task has a signal (${signals.join(', ')})` : l ? `ledger:${l.n} lesson row has no note, and no Lesson line in the Log` : 'no lesson row and no Lesson line in the Log', [signals]);
@@ -227,10 +234,11 @@ export const PROMISES = [
     check(row, ctx) {
       const files = filesOf(ctx, row.id);
       const auditors = rowsOf(ctx, row.id, KINDS.audit).map((r) => String(r.auditor ?? ''));
-      // The highest round decides. The plain file is round 1, and by name alone it would sort after `-r2`.
-      const round = (f) => Number((/^tier-r(\d+)/.exec(f) ?? [])[1] ?? 1);
-      const tierFile = files.filter((f) => f.startsWith('tier')).sort((a, b) => round(a) - round(b)).at(-1);
-      const fromFile = tierFile ? (/TIER (low|medium|high)/.exec(readText(path.join(ctx.itemDir, 'audits', `${row.id}-${tierFile}`)) ?? '') ?? [])[1] : undefined;
+      // The highest round that holds a TIER line decides. The plain file is round 1, and by name alone it would sort
+      // after `-r2`. Any other name that starts with `tier`, a backup for one, is not a tier file.
+      const round = (f) => Number(/\d+/.exec(f)?.[0] ?? 1);
+      const tierIn = (f) => (/TIER (low|medium|high)/.exec(readText(path.join(ctx.itemDir, 'audits', `${row.id}-${f}`)) ?? '') ?? [])[1];
+      const fromFile = files.filter((f) => /^tier(-r\d+)?\.txt$/.test(f)).sort((a, b) => round(a) - round(b)).map(tierIn).filter(Boolean).at(-1);
       const fromClose = latest(ctx, row.id, KINDS.close)?.tier;
       // No tier on record: medium, as the method says.
       const tier = fromFile ?? fromClose ?? 'medium';
