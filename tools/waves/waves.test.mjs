@@ -713,3 +713,10 @@ test('only a rule of one cell under a header of one cell makes a one-column tabl
   refused('Prose\n| --- |\n', 'line 2 is a table line outside any table: "| --- |"');
   refused('| Task |\n| --- | --- |\n', 'line 2 is a table line outside any table: "| --- | --- |"');
 });
+
+test('a bare number before a comma or a "(" is the second part of an estimate, not a count', () => {
+  for (const detail of ['est 1 h 30, risk normal', 'est 1 h 30 (approx)', 'est 2 h 15, then the audit']) unreadEstimate(detail);
+  for (const detail of ['est 30 min, 2 auditors', 'est 30 min 2 auditors', 'est 30 min 2026-12-28', 'est 30 min 1,500 rows']) {
+    assert.equal(minutesOf(detail), 30, detail);
+  }
+});

@@ -44,7 +44,7 @@ const ESTIMATE = /^(?::\s*|\s+)(\d+)\s*(min|minutes|h)(?![\p{L}\p{N}])/iu;
 // A number or a range, with a unit of time.
 const DURATION = String.raw`\d+(?:(?:[.,]|\s*[-–]\s*)\d+)*\s*(?:s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?|d|days?|weeks?|months?)(?![\p{L}\p{N}])`;
 // Behind a read estimate, what would make it only a part: a second duration, or a bare number that ends the clause.
-const MORE = new RegExp(String.raw`^(?:[^\p{L}\p{N};.]|\b(?:and|to|or|plus)\b)*(?:${DURATION}|\d+(?:[.,]\d+)*\s*(?=$|[;)]|\.(?!\d)))`, 'iu');
+const MORE = new RegExp(String.raw`^(?:[^\p{L}\p{N};.]|\b(?:and|to|or|plus)\b)*(?:${DURATION}|\d+(?:[.,]\d+)*\s*(?=$|[;()]|,(?!\d)|\.(?!\d)))`, 'iu');
 // An estimate that is not read: any other number right behind "est" unless it starts a date, or a duration further on
 // with only punctuation between.
 const UNREAD = new RegExp(String.raw`^(?:(?::\s*|\s+)(?!\d{4}-\d{2}-\d{2})\d|[^\p{L}\p{N}]*${DURATION})`, 'iu');
