@@ -3,6 +3,9 @@ Read when: Why the method changed
 
 Older entries: `changelog/2026-12-04.md` (2026-12-04), `changelog/2026-12-05.md` (2026-12-05 to 2026-12-09), `changelog/2026-12-10.md` (2026-12-10 to 2026-12-11), `changelog/2026-12-14.md` (2026-12-14), `changelog/2026-12-15.md` (2026-12-15, first part), `changelog/2026-12-16.md` (2026-12-15, second part), `changelog/2026-12-16b.md` (2026-12-16, first part), `changelog/2026-12-16c.md` (2026-12-16, second part), `changelog/2026-12-17.md` (2026-12-17, first part), `changelog/2026-12-17b.md` (2026-12-17, second part), `changelog/2026-12-18.md` (2026-12-18), `changelog/2026-12-21.md` (2026-12-21).
 
+## 2026-12-28
+- **suite lease, start budget, `go-testing` excluded:** `tools/suite/README.md`, `checks/README.md`, `catalog/skills.md`.
+
 ## 2026-12-27
 - **metrics on every task:** the Stop hook checks each done task for its estimate, audit, lesson and measure rows.
 - **four guard rules enforced:** What: the shipped `hooks/guards.default.json` now sets `force-push`, `git-clean` and `no-verify` (`danger-guard`) and `ai-attribution` (`commit-guard`) to `enforce`. Four more stay in log mode until their false blocks are fixed: `internal-id` (it flags commits to a private notes repository, where ids are normal content), `private-term` (it flags a project whose own subject is a listed term), `staged-sensitive` (it flags environment files a project versions on purpose) and `git-add-sensitive` (the same environment files, while `git add -A` passes it anyway). A reinstall keeps an edited `kaizen/guards.json` as it is, so the new default reaches such a profile only by editing that file. Why: a rule in log mode blocks nothing, and these four had no recorded false block.
