@@ -254,7 +254,7 @@ node --test checks/doctor.test.mjs
 node --test checks/check-skills.test.mjs
 node --test checks/check-hooks.test.mjs
 node --test checks/check-auditor-prompts.test.mjs
-node --test tools/install/install.test.mjs
+node --test tools/install/install*.test.mjs
 ```
 
 Without the file and without the variable, each check prints `FAIL private-terms.local.txt missing or empty (set KAIZEN_ALLOW_NO_PRIVATE_TERMS=1 to run with generic patterns only)`. `checks/check-catalog.mjs` compares the catalog with the author's own setup, so on another machine it can fail where the setups differ. Known defect (2026-12-16): it crashes on a profile without `~/.claude/skills`; it is not a step of the install check.
