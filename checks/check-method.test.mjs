@@ -6,20 +6,35 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { remember } from './lib/reused-copy.mjs';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..').replace(/\\/g, '/');
 const CHECK = `${REPO}/checks/check-method.mjs`;
 const READS = ['method', 'templates', 'skills', 'catalog', 'checks', 'evidence', 'lessons', 'changelog', 'hooks', 'tools', 'ROADMAP.md', 'CHANGELOG.md', 'CORE.md'];
 const scratch = [];
-after(() => scratch.forEach((d) => fs.rmSync(d, { recursive: true, force: true })));
+let copy; // the one scratch copy, and how to put it back
+after(() => {
+  try {
+    if (!copy) return;
+    copy.restore();
+    assert.deepEqual(copy.verify(), [], 'the reused copy was not put back as it was built');
+  } finally {
+    scratch.forEach((d) => fs.rmSync(d, { recursive: true, force: true }));
+  }
+});
 
-// A scratch root holding a copy of everything the checker reads; a test then breaks one thing.
+// A scratch root holding a copy of everything the checker reads; a test then breaks one thing. There is one such folder:
+// each call first puts it back as it was built, so what an earlier call returned is gone.
 function root(change = () => {}) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-method-')).replace(/\\/g, '/');
-  scratch.push(dir);
-  for (const n of READS) if (fs.existsSync(`${REPO}/${n}`)) fs.cpSync(`${REPO}/${n}`, `${dir}/${n}`, { recursive: true });
-  change(dir);
-  return dir;
+  if (copy) copy.restore();
+  else {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-method-')).replace(/\\/g, '/');
+    scratch.push(dir);
+    for (const n of READS) if (fs.existsSync(`${REPO}/${n}`)) fs.cpSync(`${REPO}/${n}`, `${dir}/${n}`, { recursive: true });
+    copy = { dir, ...remember(dir) };
+  }
+  change(copy.dir);
+  return copy.dir;
 }
 const run = (dir) => {
   const env = { ...process.env, KAIZEN_ALLOW_NO_PRIVATE_TERMS: '1' };
@@ -381,4 +396,37 @@ test('context limit: no limit line in method/runtime.md fails, and the pinned ph
   assert.match(r.out, /^FAIL method\/runtime\.md \| decision phrases present \| Context limit:$/m);
   assert.match(r.out, new RegExp(`^${esc(ONE_LINE)} \\| 0 lines$`, 'm'));
   assert.equal((r.out.match(/^FAIL /gm) || []).length, 2, r.out);
+});
+
+test('reused copy: restore undoes every kind of change, so verify then finds no difference', () => {
+  const [dir, outside] = [0, 1].map(() => fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-reused-')).replace(/\\/g, '/'));
+  scratch.push(dir, outside);
+  for (const f of ['changed', 'deleted', 'renamed', 'becomes-folder', 'same-size', 'read-only', 'folder/kept']) write(dir, f, 'pristine');
+  write(outside, 'kept', 'outside');
+  fs.chmodSync(`${dir}/read-only`, 0o444);
+  const copy = remember(dir);
+  // Twice: what one restore wrote back must be watched like what was there from the start.
+  for (let round = 0; round < 2; round++) {
+    // File times move in ticks, so let one pass before the edit that puts the mtime back.
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+    const { atime, mtime } = fs.statSync(`${dir}/same-size`);
+    write(dir, 'same-size', 'PRISTINE');
+    fs.utimesSync(`${dir}/same-size`, atime, mtime);
+    write(dir, 'changed', 'other');
+    write(dir, 'added/deep/file', 'new');
+    fs.rmSync(`${dir}/deleted`);
+    fs.renameSync(`${dir}/renamed`, `${dir}/new-name`);
+    fs.rmSync(`${dir}/becomes-folder`);
+    write(dir, 'becomes-folder/inside', 'new');
+    fs.rmSync(`${dir}/folder`, { recursive: true });
+    fs.writeFileSync(`${dir}/folder`, 'a file now');
+    fs.chmodSync(`${dir}/read-only`, 0o666);
+    write(dir, 'read-only', 'other');
+    fs.symlinkSync(outside, `${dir}/link`, 'junction');
+    assert.deepEqual(copy.verify(), ['added', 'added/deep', 'added/deep/file', 'becomes-folder', 'becomes-folder/inside', 'changed', 'deleted', 'folder', 'folder/kept', 'link', 'new-name', 'read-only', 'renamed', 'same-size']);
+    copy.restore();
+    assert.deepEqual(copy.verify(), []);
+    assert.equal(fs.statSync(`${dir}/read-only`).mode & 0o222, 0, 'read-only again');
+    assert.equal(fs.readFileSync(`${outside}/kept`, 'utf8'), 'outside\r\n', 'the link was removed, not followed');
+  }
 });
