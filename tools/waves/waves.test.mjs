@@ -643,3 +643,73 @@ test('each of Task, State, Detail and Files appears once', () => {
   }
   assert.deepEqual(ids(table('Task | State | Files | Detail', 'T1 | pending | a.js |')), [['T1']]);
 });
+
+test('a full stop before a ";" or a ")" also ends the text behind the ";" of a list', () => {
+  const left = (detail, text) => unreadDetail(detail, `"${text}" after the ";" that ends the list is not read: join the ids with commas`);
+  left('(after T1; T2.)', 'T2');
+  left('after T1; T2.; est 30 min', 'T2');
+  const dotted = '(after T1; T1.2.)';
+  refused(table('Task | Files | Detail', 'T1 | a.js |', 'T1.2 | b.js |', `T3 | c.js | ${dotted}`),
+    `T3: cannot read the dependencies in "${dotted}": "T1.2" after the ";" that ends the list is not read: join the ids with commas`);
+  assert.deepEqual(ids(chain('(after T2; est 5 min.)')), [['T1'], ['T2'], ['T3']]);
+});
+
+test('an id that ends in a mark is looked up as written behind a dot', () => {
+  const plan = (detail) => table('Task | Files | Detail', 'T1 | a.js |', 'C# | b.js |', `T3 | c.js | ${detail}`);
+  for (const detail of ['after `T1`.`C#`', 'after T1**.**C#.', 'after _T1_._C#_']) {
+    refused(plan(detail), `T3: cannot read the dependencies in "${detail}": a dot glues "C#" to the list: separate the ids with commas`);
+  }
+  assert.deepEqual(ids(plan('after T1, C#')), [['T1', 'C#'], ['T3']]);
+  assert.deepEqual(ids(plan('after `T1`.**Then** the review')), [['T1', 'C#'], ['T3']]);
+});
+
+const unreadEstimate = (detail) => refused(estimated(detail),
+  `T1: cannot read the estimate in "${detail}": write "est N min", "est N minutes" or "est N h"`);
+const minutesOf = (detail) => planWaves(estimated(detail)).totalMinutes;
+
+test('a compound estimate or a range is refused, not read by its first part', () => {
+  for (const detail of [
+    'est 1 h + 30 min', 'est 1 h, 30 min', 'est 1 h and 30 min', 'est 1 h-2 h', 'est 30 min - 45 min', 'est 1 h to 2 h',
+    'est 1 h or 90 min', 'est 1 h plus 30m', 'est 1 h (30 min)', 'est 1h30', 'est 1 h 30; risk normal', '(est 1 h 30)', 'est 1 h 1.5',
+    'est. 30-45 min',
+  ]) unreadEstimate(detail);
+  for (const [detail, minutes] of [['est 1 h; 30 min later', 60], ['est 2 h. 30 min later', 120], ['est 30 min, then 2 h', 30]]) {
+    assert.equal(minutesOf(detail), minutes, detail);
+  }
+});
+
+test('a number behind the estimate that is no duration does not refuse it', () => {
+  for (const detail of ['est 30 min 2 auditors', 'est 30 min 2026-12-28', 'est: 30 min, 2 auditors']) {
+    assert.equal(minutesOf(detail), 30, detail);
+  }
+  unreadEstimate('est 30 min, 2');
+});
+
+test('the word "est" with no duration behind other punctuation is no estimate', () => {
+  for (const detail of ['no est. 2 auditors', 'meeting 10:00 EST 2026-12-28', 'edit src/est/2.js', 'est; 3 passes']) {
+    assert.equal(minutesOf(detail), 60, detail);
+  }
+  for (const detail of ['est. 30 min', 'est ~30 min', 'est 3 sprints']) unreadEstimate(detail);
+  assert.equal(minutesOf('no est. 2 auditors; est 30 min'), 30);
+});
+
+test('the rows of a one-column table belong to it, a "-" among them', () => {
+  const none = 'no table with Task and Files columns';
+  for (const row of ['-', '--', ':-']) refused(`# Risks\n\n| Risk |\n| --- |\n| ${row} |\n`, none, 2);
+  refused('| Risk |\n| --- |\n| R1 |\n\n| - |\n', 'line 5 is a table line outside any table: "| - |"');
+  refused('| Risk |\n| --- |\ntext\n| - |\n', 'line 4 is a table line outside any table: "| - |"');
+});
+
+test('a one-column table headed Task is named by its header line', () => {
+  const lacks = (line) => `line ${line}: the first table with a Task column has no Files column: no table with Task and Files columns`;
+  refused('# Plan\n\n| Task |\n| --- |\n| T1 |\n', lacks(3), 2);
+  refused(`| **Task** |\n| --- |\n\n${table('Task | State', 'T1 | pending')}\n`, lacks(1), 2);
+  refused(`${table('Task | State', 'T1 | pending')}\n\n| Task |\n| --- |\n`, lacks(1), 2);
+  refused('| Tasks |\n| --- |\n| T1 |\n', 'no table with Task and Files columns', 2);
+});
+
+test('only a rule of one cell under a header of one cell makes a one-column table', () => {
+  refused('---|\n', 'line 1 is a table line outside any table: "---|"');
+  refused('Prose\n| --- |\n', 'line 2 is a table line outside any table: "| --- |"');
+  refused('| Task |\n| --- | --- |\n', 'line 2 is a table line outside any table: "| --- | --- |"');
+});

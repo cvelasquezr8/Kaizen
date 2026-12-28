@@ -19,7 +19,7 @@ A file it could read only by guessing is refused, with the line:
 | `Task` | the id is the first word of the cell, without marks or one trailing colon, dot or comma |
 | `State` | `done`, `dropped`, `in progress`, `pending`, `question` or `blocked`; `pending` when there is no column |
 | `Depends` | a list of ids. A column named `Depends on` or `Dependencies` is read the same way |
-| `Detail` | the list of ids after `after` or `depends on`, up to the next full stop, semicolon or end of the cell; `est N min` is the estimate (also `est N minutes`, `est N h` for hours, and `est: N` with any of the three units), 60 when absent |
+| `Detail` | the list of ids after `after` or `depends on`, up to the next full stop, semicolon or end of the cell; `est N min` is the estimate (rule below), 60 when absent |
 | `Files` | paths, in the strict format below |
 
 ## Strict format
@@ -44,8 +44,15 @@ Also refused, with exit 1:
 - in a `Detail` list after `after` or `depends on`, a `(` that is never closed (`after (T1; T2)`) or a joiner with no id after it (`after T1,`, `after T1 and`); `Build it (after T1)` is read;
 - in a `Detail` list, ids of the table alone behind the `;` that ends it, up to the next full stop, semicolon or closing parenthesis (`after T1; T2`); `S4 (after T1; est 30 min)` is read;
 - two ids glued by a dot (`T1.T2`, also with code ticks or emphasis marks around each); an id of the table that holds a dot (`T1.2`) is read;
-- more than one estimate in the `Detail` cell of a task that is not `done` or `dropped`, or a number after the word `est` in any other form (`est 2 days`, `est. 30 min`, `est 1 h 30 min`);
-- in a file where no task table is seen, a delimiter row that belongs to no table, such as `|--|--|`; the line names it. A valid table of one column is not such a row.
+- more than one estimate in the `Detail` cell of a task that is not `done` or `dropped`, or one that cannot be read (rule below);
+- in a file where no task table is seen, a delimiter row that belongs to no table, such as `|--|--|`; the line names it. A valid table of one column and its rows are not such rows.
+
+The estimate:
+
+- read: `est N min`, `est N minutes` or `est N h` (hours), with or without a colon after `est`;
+- refused: with a second duration behind it, joined by spaces, `and`, `to`, `or`, `plus` or punctuation other than `;` and `.` (`est 1 h, 30 min`), or a bare number that ends the clause (`est 1 h 30`);
+- refused: any other number right behind `est` unless it starts a date, and a duration behind other punctuation (`est. 30 min`, `est ~30 min`);
+- anything else is no estimate, so 60 (`no est. 2 auditors`, `EST 2026-12-28`, `src/est/2.js`).
 
 Two tasks conflict when they name the same path, or one path is a folder that holds the other. `./` is the whole repository and conflicts with every path.
 
