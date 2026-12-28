@@ -56,7 +56,7 @@ const searched = (rel, globs) => {
 };
 
 // Every file under root that a recursive search would read and that path-policy marks sensitive. No cache: it runs on
-// every search. { hits: [relative paths], tooMany }. Past walkEnd no further folder is read; inside a folder that and the guard
+// every search. { hits: [relative paths], tooMany, slow: stopped by time }. Past walkEnd no further folder is read; inside a folder that and the guard
 // deadline are looked at every 256 entries, so one big folder cannot pass them by much.
 function sensitiveInside(root, globs, skipDirs, walkEnd, deadline) {
   const hits = [];
@@ -64,12 +64,12 @@ function sensitiveInside(root, globs, skipDirs, walkEnd, deadline) {
   let seen = 0;
   for (const stack = ['']; stack.length;) {
     const rel = stack.pop();
-    if (Date.now() > walkEnd) return { hits, tooMany: true };
+    if (Date.now() > walkEnd) return { hits, tooMany: true, slow: true };
     let entries;
     try { entries = fs.readdirSync(rel ? `${root}/${rel}` : root, { withFileTypes: true }); } catch { continue; } // unreadable: nothing to search either
     for (const e of entries) {
       if (++seen > MAX_ENTRIES) return { hits, tooMany: true };
-      if (seen % 256 === 0 && Date.now() > Math.min(walkEnd, deadline)) return { hits, tooMany: true }; // out of time: the same answer as too many entries
+      if (seen % 256 === 0 && Date.now() > Math.min(walkEnd, deadline)) return { hits, tooMany: true, slow: true }; // out of time: the same answer as too many entries
       const r = rel ? `${rel}/${e.name}` : e.name;
       if (e.isDirectory()) { if (!SKIP_DIRS.has(e.name) && !skip.some((re) => re.test(e.name))) stack.push(r); } else if (sensitiveKind(`${root}/${r}`, { real: false }) && searched(r, globs)) hits.push(r);
     }
@@ -118,7 +118,7 @@ function analyze(ctx) {
     const walk = sensitiveInside(root, globs, skipDirs, walkEnd, ctx.deadline ?? Infinity);
     const hits = ignoreAware && walk.hits.length ? notIgnored(root, walk.hits, ctx.deadline ?? Infinity) : walk.hits;
     if (hits.length) add('sensitive-folder', 'deny', 'The search would read a sensitive file inside the folder.', `search a narrower path or add a glob that skips it (for example "!${hits[0]}").`, { subject: `${root}/${hits[0]}` });
-    else if (walk.tooMany) add('search-too-large', 'ask', `The folder holds more than ${MAX_ENTRIES} entries: the guard cannot check it.`, 'search a narrower path.');
+    else if (walk.tooMany) add('search-too-large', 'ask', walk.slow ? 'The search took too long: the guard cannot check the folder.' : `The folder holds more than ${MAX_ENTRIES} entries: the guard cannot check it.`, 'search a narrower path.');
   };
 
   if (FILE_TOOLS[input.tool_name]) {

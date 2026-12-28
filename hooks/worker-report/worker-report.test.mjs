@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { fakeShare } from './fixtures/fake-share.mjs';
 
 const hook = fileURLToPath(new URL('./worker-report.mjs', import.meta.url));
 const fixture = (name) => fs.readFileSync(fileURLToPath(new URL(`./fixtures/${name}`, import.meta.url)), 'utf8');
@@ -534,4 +535,110 @@ test('a claim through a junction matches the real file git reports', (t) => {
   }));
   assert.equal(r.stdout, '', r.stdout);
   assert.deepEqual([s.last().verdict, s.last().attest], ['pass', 'ok']);
+});
+
+// ---- repos on the WSL share, paths that hold " - ", letter case ----
+const onlyWindows = { skip: process.platform !== 'win32' && 'the WSL share is a Windows path' };
+
+test('a repo on the WSL share is attested by git inside the distribution', onlyWindows, (t) => {
+  const s = setup(t);
+  const log = path.join(s.dir, 'wsl.log');
+  const wsl = s.write('fake-wsl.mjs', `import fs from 'node:fs';
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + '\\n');
+process.stdout.write(args.includes('status') ? ' M a.txt\\0' : '/repo\\n');
+`);
+  const env = { KAIZEN_GUARD_TEST: '1', KAIZEN_GUARD_WSL: wsl };
+  const cwd = '\\\\wsl.localhost\\Kz-Fake\\repo';
+  s.run(s.input({ cwd, last_assistant_message: report({ files_changed: 'a.txt - changed' }) }), env);
+  assert.deepEqual([s.last().verdict, s.last().attest], ['pass', 'ok']);
+  s.run(s.input({ cwd, last_assistant_message: report({ files_changed: 'd.txt - changed' }) }), env);
+  assert.deepEqual([s.last().verdict, s.last().attest], ['block', 'failed']);
+  for (const l of fs.readFileSync(log, 'utf8').trim().split('\n')) assert.deepEqual(JSON.parse(l).slice(0, 6), ['-d', 'Kz-Fake', '--exec', 'git', '-C', '/repo']);
+});
+
+const DISTRO = 'Kz-Fake 22.04';
+const share = (p, host = 'wsl.localhost') => `\\\\${host}\\${DISTRO}\\${p.replaceAll('/', '\\')}`;
+const put = (file, text = 'x\n') => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text); return file; };
+
+// The share is the scratch folder (see the fixture). `attest` runs the hook for a new agent and session and gives back what it answered.
+function shareSetup(t) {
+  const s = setup(t);
+  const fake = fakeShare(s.dir, DISTRO);
+  let n = 0;
+  const attest = (claims, { cwd = s.repo, files = [], env = {} } = {}) => {
+    const id = `w${n++}`;
+    const agent_transcript_path = s.transcript({ files, name: `${id}.jsonl` });
+    const r = s.run(s.input({ agent_id: id, session_id: id, cwd, agent_transcript_path, last_assistant_message: report({ files_changed: claims }) }), { ...fake.env, ...env });
+    return { got: [s.last().verdict, s.last().attest], errors: r.out ? numbered(r.out) : [] };
+  };
+  return { ...s, attest };
+}
+const PASS = { got: ['pass', 'ok'], errors: [] };
+const NOT_CHANGED = (claim) => `files_changed lists ${claim} but git shows no change in it`;
+const NOT_LISTED = (file) => `wrote ${file} but files_changed does not list it`;
+const blocked = (...errors) => ({ got: ['block', 'failed'], errors: errors.map((e, i) => `${i + 1}. ${e}`) });
+
+test('a claim whose path holds " - " matches its file: relative, absolute and backticked, in a local repo', (t) => {
+  const s = setup(t);
+  const file = put(path.join(s.repo, '000 - Notes', 'a.md'));
+  const relative = '000 - Notes/a.md';
+  let n = 0;
+  for (const claim of [relative, fwd(file), `\`${relative}\``, `\`${fwd(file)}\``]) {
+    const id = `c${n++}`;
+    const r = s.run(s.input({ agent_id: id, session_id: id, agent_transcript_path: s.transcript({ files: [file] }), last_assistant_message: report({ files_changed: `${claim} - wrote it - and checked` }) }));
+    assert.equal(r.stdout, '', `${claim}: ${r.stdout}`);
+    assert.deepEqual([s.last().verdict, s.last().attest], ['pass', 'ok'], claim);
+  }
+});
+
+test('the longest leading part that names a changed file or folder is the claimed path', (t) => {
+  const s = setup(t);
+  const files = [put(path.join(s.repo, 'x')), put(path.join(s.repo, 'x - y.txt'))];
+  const both = s.run(s.input({ agent_transcript_path: s.transcript({ files }), last_assistant_message: report({ files_changed: ['x - y.txt - the second', 'x - the first'] }) }));
+  assert.equal(both.stdout, '', both.stdout);
+  put(path.join(s.repo, '001 - More', 'b.md'));
+  const folder = s.run(s.input({ agent_id: 'a2', session_id: 's2', last_assistant_message: report({ files_changed: '001 - More/ - added' }) }));
+  assert.equal(folder.stdout, '', folder.stdout);
+});
+
+test('a path with " - " does not hide a wrong claim: a claim naming no change, a changed file nobody claims', (t) => {
+  const s = setup(t);
+  const a = put(path.join(s.repo, '000 - Notes', 'a.md'));
+  const b = put(path.join(s.repo, '000 - Notes', 'b.md'));
+  const run = (id, files, claims) => numbered(s.run(s.input({ agent_id: id, session_id: id, agent_transcript_path: s.transcript({ files, name: `${id}.jsonl` }), last_assistant_message: report({ files_changed: claims }) })).out);
+  assert.deepEqual(run('a1', [a], '000 - Notes/other.md - x'), [`1. ${NOT_CHANGED('000')}`, `2. ${NOT_LISTED('000 - Notes/a.md')}`]);
+  assert.deepEqual(run('a2', [a, b], '000 - Notes/a.md - x'), [`1. ${NOT_LISTED('000 - Notes/b.md')}`]);
+  // A `..` in the description cannot turn a claim of nothing into a claim of a folder above.
+  assert.deepEqual(run('a3', [], 'ghost.txt - moved/../.. - later'), [`1. ${NOT_CHANGED('ghost.txt')}`]);
+});
+
+test('on the share too, a claim whose path holds " - " matches its file, from a share cwd and from a local one', onlyWindows, (t) => {
+  const s = shareSetup(t);
+  put(path.join(s.repo, '000 - Notes', 'a.md'));
+  const file = share('repo/000 - Notes/a.md');
+  const local = makeRepo(s.dir, 'local');
+  for (const [claim, cwd] of [['000 - Notes/a.md', share('repo')], [fwd(file), share('repo')], [`\`${file}\``, share('repo')], [fwd(file), local], [`\`${file}\``, local]]) {
+    assert.deepEqual(s.attest(`${claim} - wrote it`, { cwd, files: [file] }), PASS, `${claim} from ${cwd}`);
+  }
+  assert.deepEqual(s.attest('000 - Notes/other.md - x', { cwd: share('repo'), files: [file] }), blocked(NOT_CHANGED('000'), NOT_LISTED('000 - Notes/a.md')));
+});
+
+test('a claim naming the share by the other host matches the file written through the first', onlyWindows, (t) => {
+  const s = shareSetup(t);
+  fs.appendFileSync(path.join(s.repo, 'a.txt'), 'more\n');
+  for (const [edited, claimed] of [['wsl.localhost', 'wsl$'], ['wsl$', 'wsl.localhost']]) {
+    const answer = s.attest(`${fwd(share('repo/a.txt', claimed))} - x`, { cwd: share('repo', edited), files: [share('repo/a.txt', edited)] });
+    assert.deepEqual(answer, PASS, `edited through ${edited}`);
+  }
+});
+
+test('two repos on the share that differ only in letter case are both attested', onlyWindows, (t) => {
+  const s = shareSetup(t);
+  for (const name of ['upper', 'lower']) fs.appendFileSync(path.join(makeRepo(s.dir, name), 'a.txt'), 'more\n');
+  const files = [share('Proj/a.txt'), share('proj/a.txt')];
+  const env = { FAKE_SHARE_NAMES: JSON.stringify({ Proj: 'upper', proj: 'lower' }) };
+  const [upper, lower] = files.map((f) => `${fwd(f)} - x`);
+  assert.deepEqual(s.attest([upper, lower], { cwd: share('Proj'), files, env }), PASS);
+  assert.deepEqual(s.attest(upper, { cwd: share('Proj'), files, env }), blocked(NOT_LISTED('a.txt')));
 });

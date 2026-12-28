@@ -233,3 +233,27 @@ test('shellTargets: the `$` of the wsl$ share host is part of the name, not a va
   assert.deepEqual(shellTargets('echo hi > //wsl$/Ubuntu/$DIR/a.txt'), []);
   assert.deepEqual(shellTargets('echo hi > //wsl$HOST/a.txt'), []);
 });
+
+test('shellTargets: a double-quoted share path with escaped backslashes is read as Bash reads it; another path stays as written', () => {
+  const read = String.raw`\\wsl.localhost\Ubuntu\home\n.txt`;
+  const dollar = String.raw`\\wsl$\Ubuntu\home\n.txt`;
+  assert.deepEqual(shellTargets(String.raw`cat k > "\\\\wsl.localhost\\Ubuntu\\home\\n.txt"`), [read]);
+  assert.deepEqual(shellTargets(String.raw`cat k | tee -a "\\\\wsl.localhost\\Ubuntu\\home\\n.txt"`), [read]);
+  assert.deepEqual(shellTargets(String.raw`cat k >> "\\\\wsl$\\Ubuntu\\home\\n.txt"`), [dollar]);
+  assert.deepEqual(shellTargets(String.raw`cat k | tee "\\\\wsl\$\\Ubuntu\\home\\n.txt"`), [dollar]);
+  assert.deepEqual(shellTargets(String.raw`cat k > "\\\\wsl.localhost\\Ubuntu\\$DIR\\n.txt"`), []);
+  assert.deepEqual(shellTargets(String.raw`cat k > "C:\\x\\n.txt"`), [String.raw`C:\\x\\n.txt`]);
+  assert.deepEqual(shellTargets(String.raw`cat k > '\\wsl$\Ubuntu\home\n.txt'`), [dollar]);
+});
+
+test('on the share the Linux path keeps its letter case, the host and the distribution do not', onlyWindows, (t) => {
+  const key = pathKey('\\\\wsl.localhost\\Ubuntu\\home\\Proj');
+  assert.equal(pathKey('\\\\WSL.LOCALHOST\\UBUNTU\\home\\Proj'), key);
+  assert.notEqual(pathKey('\\\\wsl.localhost\\Ubuntu\\home\\proj'), key);
+  assert.equal(pathKey(key), key);
+  const transcript = path.join(scratch(t), 'agent.jsonl');
+  fs.writeFileSync(transcript, [tool('Edit', { file_path: `\\\\wsl.localhost\\${DISTRO}\\home\\A.txt` }), tool('Edit', { file_path: `\\\\wsl.localhost\\${DISTRO}\\home\\a.txt` })].join(''));
+  const wrote = writtenFiles(transcript, os.tmpdir());
+  assert.equal(wrote.files.size, 2);
+  assert.equal(wrote.edited.size, 2);
+});

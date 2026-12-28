@@ -19,7 +19,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { logRun, withState } from '../lib/guard-core.mjs';
-import { git, repoOf, sameDir, writtenFiles } from '../lib/written-repos.mjs';
+import { git, pathKey, repoOf, sameDir, writtenFiles } from '../lib/written-repos.mjs';
 import { parseReport, readSpan } from './parse-report.mjs';
 
 const BUDGET_MS = 45000; // under the 60 s timeout of the snippet entry
@@ -90,7 +90,7 @@ function knownFailures(transcript) {
   return commands;
 }
 
-// Paths `git status` shows changed in a repo, as { absolute path (case-folded on Windows) -> path relative to the repo top }.
+// Paths `git status` shows changed in a repo, as { absolute path (its pathKey) -> path relative to the repo top }.
 function changedIn(top, bin) {
   const r = git(top, ['status', '--porcelain=v1', '-z', '--untracked-files=all'], gitOptions(bin));
   if (r.error || r.status !== 0) throw new CouldNotCheck('git status failed');
@@ -99,7 +99,7 @@ function changedIn(top, bin) {
   for (let i = 0; i < entries.length; i++) {
     const entry = entries[i];
     if (entry.length < 4) continue;
-    changed.set(sameDir(path.resolve(top, entry.slice(3))), entry.slice(3));
+    changed.set(pathKey(path.resolve(top, entry.slice(3))), entry.slice(3));
     if ('RC'.includes(entry[0]) || 'RC'.includes(entry[1])) i++; // the next entry is where it came from
   }
   return changed;
@@ -125,10 +125,10 @@ function attestFiles(report, cwd, transcript) {
     let wrote;
     try { wrote = writtenFiles(transcript, cwd); } catch { throw new CouldNotCheck('the transcript cannot be read'); }
     const tops = new Map();
-    for (const dir of new Map([cwd, ...wrote.dirs].map((d) => [sameDir(d), d])).values()) {
+    for (const dir of new Map([cwd, ...wrote.dirs].map((d) => [pathKey(d), d])).values()) {
       const repo = repoOf(dir, gitOptions(bin));
       if (repo.failed) throw new CouldNotCheck('git repo discovery failed');
-      if (repo.top) tops.set(sameDir(repo.top), repo.top);
+      if (repo.top) tops.set(pathKey(repo.top), repo.top);
     }
     const changed = new Map();
     const topOf = new Map();
@@ -137,11 +137,27 @@ function attestFiles(report, cwd, transcript) {
     }
 
     const errors = [];
-    const listed = report.fields.files_changed.includes('none') ? [] : report.fields.files_changed.map((line) => line.slice(0, line.indexOf(' - ')).replaceAll('`', '').trim());
-    const claims = listed.map((claim) => {
+    const listed = report.fields.files_changed.includes('none') ? [] : report.fields.files_changed;
+    const pathsOf = (claim) => {
       const p = slash(claim);
-      return { claim, paths: (path.isAbsolute(p) ? [path.resolve(p)] : [path.resolve(cwd, p), ...[...tops.values()].map((top) => path.resolve(top, p))]).map(canonical).map(sameDir) };
-    });
+      return (path.isAbsolute(p) ? [path.resolve(p)] : [path.resolve(cwd, p), ...[...tops.values()].map((top) => path.resolve(top, p))]).map(canonical).map(pathKey);
+    };
+    // A line is `<path> - <what changed>` and the path may hold " - " itself: the path is the longest leading part that names something git or
+    // the transcript shows as changed, else the first part. A longer part with a `..` past the first one is not tried: it could climb to a folder.
+    const shown = [...changed.keys(), ...wrote.files];
+    const claimOf = (line) => {
+      const parts = line.split(' - ');
+      const lead = (n) => parts.slice(0, n).join(' - ').replaceAll('`', '').trim();
+      for (let n = parts.length - 1; n > 1; n--) {
+        if (slash(parts.slice(1, n).join(' - ')).split('/').includes('..')) continue;
+        const claim = lead(n);
+        const paths = pathsOf(claim);
+        if (paths.some((p) => shown.some((c) => under(c, p)))) return { claim, paths };
+      }
+      const claim = lead(1);
+      return { claim, paths: pathsOf(claim) };
+    };
+    const claims = listed.map(claimOf);
     const inRepo = (file) => [...tops.keys()].some((top) => under(file, top));
     for (const { claim, paths } of claims) {
       const inside = paths.filter(inRepo);

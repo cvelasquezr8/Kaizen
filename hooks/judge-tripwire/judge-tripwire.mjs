@@ -33,7 +33,8 @@ const warn = (text) => { try { fs.writeSync(2, `judge-tripwire: ${text}\n`); } c
 function diffRepo(dir, diff, untracked, wrote) {
   // A repo without commits has no HEAD to diff against: use the empty tree, so everything in the index counts as added.
   const head = git(dir, ['rev-parse', '--verify', '-q', 'HEAD'], { timeout: budget });
-  if (head.error) return 'git diff failed'; // git did not answer: not the same as "no commit yet"
+  // Only exit 1 says there is no commit yet: with any other answer, or none, the base is unknown.
+  if (head.error || (head.status !== 0 && head.status !== 1)) return 'git diff failed';
   let base = head.status === 0 ? 'HEAD' : null;
   if (!base) {
     const empty = git(dir, ['hash-object', '-t', 'tree', '--stdin'], { timeout: budget, input: '' });
@@ -69,7 +70,6 @@ function check(input, tmp) {
   const untracked = [];
   const seen = new Set();
   const wrote = writtenFiles(transcript, input.cwd);
-  const files = new Set([...wrote.files].map(pathKey));
   for (const dir of [input.cwd, ...wrote.dirs]) {
     const repo = repoOf(dir, { timeout: budget });
     if (repo.failed) return unsure('git repo discovery failed');
@@ -79,7 +79,7 @@ function check(input, tmp) {
     }
     if (seen.has(pathKey(repo.top))) continue;
     seen.add(pathKey(repo.top));
-    const failed = diffRepo(repo.top, diff, untracked, files);
+    const failed = diffRepo(repo.top, diff, untracked, wrote.files);
     if (failed) return unsure(failed);
   }
 

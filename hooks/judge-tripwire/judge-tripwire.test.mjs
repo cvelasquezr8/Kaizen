@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { fakeShare } from '../worker-report/fixtures/fake-share.mjs';
 
 const hook = fileURLToPath(new URL('./judge-tripwire.mjs', import.meta.url));
 const judgeTool = fileURLToPath(new URL('../../tools/judge/judge.mjs', import.meta.url));
@@ -503,8 +504,7 @@ test('TW.m Write, MultiEdit and NotebookEdit inputs and a relative file_path nam
 });
 
 // ---- folders on the WSL share: git runs inside the distribution, never as Windows git ----
-// No WSL is needed. A preload maps the share paths of the hook process onto the scratch folder, and a fake wsl (KAIZEN_GUARD_WSL) maps
-// the Linux paths of `-C` there too, runs git and prints the top level back as a Linux path. The distribution name has a dot, a dash and a space.
+// No WSL is needed (see the fixture): the share is the scratch folder. The distribution name has a dot, a dash and a space.
 const DISTRO = 'Kz-Fake 22.04';
 const onlyWindows = { skip: process.platform !== 'win32' && 'the WSL share is a Windows path' };
 const fwd = (p) => p.replaceAll('\\', '/');
@@ -512,46 +512,16 @@ const share = (p = '', host = 'wsl.localhost') => `\\\\${host}\\${DISTRO}\\${p.r
 
 function shareSetup(t) {
   const s = setup(t);
-  const root = fs.realpathSync.native(s.dir);
-  const preload = s.write('share.cjs', `const fs = require('fs');
-const root = ${JSON.stringify(root)};
-const SHARE = /^\\\\\\\\(?:\\?\\\\UNC\\\\)?(?:wsl\\.localhost|wsl\\$)\\\\${DISTRO.replaceAll('.', '\\.')}(?=\\\\|$)/i;
-const hit = (p) => (typeof p === 'string' ? SHARE.exec(p.replaceAll('/', '\\\\')) : null);
-const map = (p) => { const m = hit(p); return m ? root + p.replaceAll('/', '\\\\').slice(m[0].length) : p; };
-for (const name of ['existsSync', 'statSync', 'readFileSync']) { const real = fs[name]; fs[name] = (p, ...rest) => real(map(p), ...rest); }
-const realpath = fs.realpathSync;
-fs.realpathSync = Object.assign((p, ...rest) => { const m = hit(p); return m ? m[0] + realpath(map(p), ...rest).slice(root.length) : realpath(p, ...rest); }, { native: realpath.native });
-`);
-  const log = path.join(s.dir, 'fake-wsl.log');
-  const wsl = s.write('fake-wsl.mjs', `import { spawnSync } from 'node:child_process';
-import fs from 'node:fs';
-const args = process.argv.slice(2);
-fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + '\\n');
-const [flag, distro, exec, ...argv] = args;
-if (flag !== '-d' || distro !== ${JSON.stringify(DISTRO)} || exec !== '--exec') process.exit(-1); // as wsl answers an unknown distribution
-if (process.env.FAKE_WSL === 'no-git') process.exit(1);
-if (process.env.FAKE_WSL === 'broken') process.exit(-1);
-if (process.env.FAKE_WSL === 'hang') Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5000);
-if (process.env.FAKE_WSL === 'diff-fails' && argv.includes('diff')) process.exit(128);
-if (process.env.FAKE_WSL === 'head-fails' && argv.includes('HEAD') && argv.includes('--verify')) process.exit(-1);
-if (argv[1] === '-C') argv[2] = ${JSON.stringify(fwd(root))} + argv[2];
-const r = spawnSync(argv[0], argv.slice(1), { stdio: ['inherit', 'pipe', 'inherit'], maxBuffer: 1 << 26 });
-let out = r.stdout ?? Buffer.alloc(0);
-if (argv.includes('--show-toplevel')) out = out.toString('utf8').replace(new RegExp(${JSON.stringify(fwd(root).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))}, 'i'), '');
-fs.writeSync(1, out);
-process.exit(r.status ?? 1);
-`);
-  const env = { KAIZEN_GUARD_TEST: '1', KAIZEN_GUARD_WSL: wsl, NODE_OPTIONS: `--require "${fwd(preload)}"` };
+  const fake = fakeShare(s.dir, DISTRO);
   // Runs the hook for agent `id` with a fresh fake-wsl log; `files` are the files its transcript edited.
   const check = (id, { cwd = s.repo, files, transcript, env: more = {} } = {}) => {
-    fs.writeFileSync(log, '');
+    fake.reset();
     const agent = transcript ?? (files ? wrote(...files) : undefined);
-    const r = s.run(s.input({ agent_id: id, cwd, ...(agent ? { agent_transcript_path: s.write(`${id}.jsonl`, agent) } : {}) }), { ...env, ...more });
+    const r = s.run(s.input({ agent_id: id, cwd, ...(agent ? { agent_transcript_path: s.write(`${id}.jsonl`, agent) } : {}) }), { ...fake.env, ...more });
     assert.equal(r.status, 0, r.stderr);
     return s.verdict(id).verdict;
   };
-  const calls = () => fs.readFileSync(log, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
-  return { ...s, check, calls };
+  return { ...s, check, calls: fake.calls };
 }
 
 test('WSL.a a cwd on the share is diffed by git inside the distribution: clean, then contaminated by the diff', onlyWindows, (t) => {
@@ -629,4 +599,60 @@ test('WSL.g folders that are not on the share never start wsl', onlyWindows, (t)
   const s = shareSetup(t);
   assert.equal(s.check('local', { files: [path.join(s.repo, 'a.txt')] }), 'clean');
   assert.deepEqual(s.calls(), []);
+});
+
+test('WSL.h a repo on the share that git inside WSL cannot open is could-not-check, never "outside any repo"', onlyWindows, (t) => {
+  const s = shareSetup(t);
+  const broken = makeRepo(s.dir, 'broken');
+  fs.writeFileSync(path.join(broken, '.git', 'config'), '[core\n');
+  assert.equal(s.check('broken', { files: [share('broken/a.txt')] }), 'could-not-check');
+  assert.equal(s.logLines().at(-1).reason, 'git repo discovery failed');
+});
+
+test('WSL.i the wsl stand-in is ignored without KAIZEN_GUARD_TEST=1', onlyWindows, (t) => {
+  const s = shareSetup(t);
+  assert.equal(s.check('gated', { cwd: share('repo'), env: { KAIZEN_GUARD_TEST: '', PATH: s.dir, Path: s.dir } }), 'could-not-check');
+  assert.deepEqual(s.calls(), []);
+});
+
+test('WSL.j a double-quoted share redirect or tee target with escaped backslashes is read', onlyWindows, (t) => {
+  const s = shareSetup(t);
+  fs.writeFileSync(path.join(s.repo, 'n.txt'), `copied ${s.token}\n`);
+  let n = 0;
+  for (const host of ['wsl.localhost', 'wsl$']) {
+    const quoted = `"${share('repo/n.txt', host).replaceAll('\\', '\\\\')}"`;
+    for (const command of [`cat k > ${quoted}`, `cat k | tee -a ${quoted}`]) {
+      assert.equal(s.check(`esc-${n++}`, { cwd: share('repo'), transcript: usingTool('Bash', { command }) }), 'contaminated', command);
+    }
+  }
+});
+
+test('WSL.k two repos on the share that differ only in letter case are two repos', onlyWindows, (t) => {
+  const s = shareSetup(t);
+  makeRepo(s.dir, 'upper');
+  const lower = makeRepo(s.dir, 'lower');
+  fs.appendFileSync(path.join(lower, 'a.txt'), `leaked ${s.token}\n`);
+  const env = { FAKE_SHARE_NAMES: JSON.stringify({ Proj: 'upper', proj: 'lower' }) };
+  assert.equal(s.check('upper', { files: [share('Proj/a.txt')], env }), 'clean', JSON.stringify(s.logLines()));
+  assert.equal(s.check('both', { files: [share('Proj/a.txt'), share('proj/a.txt')], env }), 'contaminated');
+});
+
+test('WSL.l only exit 1 of the HEAD lookup means no commits: exit 128 is could-not-check, on the share and locally', onlyWindows, (t) => {
+  const s = shareSetup(t);
+  makeRepo(s.dir, 'empty', { commit: false });
+  assert.equal(s.check('empty', { cwd: share('empty') }), 'clean', JSON.stringify(s.logLines()));
+  assert.equal(s.check('share-128', { cwd: share('repo'), env: { FAKE_WSL: 'head-128' } }), 'could-not-check');
+  assert.equal(s.logLines().at(-1).reason, 'git diff failed');
+});
+
+test('a HEAD lookup that exits 128 in a local repo is could-not-check, never read as no commits', (t) => {
+  const s = setup(t);
+  const preload = s.write('head-128.cjs', `const cp = require('child_process');
+const real = cp.spawnSync;
+cp.spawnSync = (program, args, options) => (program === 'git' && args.includes('--verify') ? { status: 128, stdout: '', stderr: '' } : real(program, args, options));
+require('module').syncBuiltinESMExports();
+`);
+  s.run(s.input(), { NODE_OPTIONS: `--require "${preload.replaceAll('\\', '/')}"` });
+  assert.equal(s.verdict('a1').verdict, 'could-not-check');
+  assert.equal(s.logLines().at(-1).reason, 'git diff failed');
 });

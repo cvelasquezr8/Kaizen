@@ -27,10 +27,11 @@ export function wslPath(p, platform = process.platform) {
   return { distro, dir: `/${names.join('/')}`, share: `\\\\${m[1]}\\${distro}` };
 }
 
-// The key two names of one file compare equal under: the share has two host names, which are one place.
+// The key two names of one file compare equal under. On the share the two host names are one place and the distribution's name has no
+// case, but the Linux path does: `/x/Repo` and `/x/repo` are two folders.
 export function pathKey(p) {
   const wsl = wslPath(p);
-  return sameDir(wsl?.dir ? `\\\\wsl.localhost\\${wsl.distro}${wsl.dir.replaceAll('/', '\\')}` : p);
+  return wsl?.dir ? `\\\\wsl.localhost\\${wsl.distro.toLowerCase()}${wsl.dir.replaceAll('/', '\\')}` : sameDir(p);
 }
 
 // The one place that decides how git is started for a folder.
@@ -74,6 +75,9 @@ export function repoOf(dir, opts) {
 const TOKEN = String.raw`"[^"]+"|'[^']+'|[^\s;&|<>()"'` + '`' + ']+';
 const REDIRECT = new RegExp(String.raw`>>?\s*(${TOKEN})`, 'g');
 const TEE = new RegExp(String.raw`\btee((?:\s+(?!\d+>)(?:${TOKEN}))+)`, 'g');
+// Inside double quotes Bash takes out a `\` that stands before `\`, `$`, a backtick or `"`. Only a share path is read that way: written so,
+// it names nothing until it is unescaped, while a local one resolves the same with its backslashes doubled.
+const ESCAPED_SHARE = /^"\\{4}wsl(?:\.localhost|\\?\$)\\/i;
 // The `$` of the share host `//wsl$/` starts no variable.
 const SHARE_DOLLAR = /^([\\/]{2}wsl)\$(?=[\\/])/i;
 export function shellTargets(command) {
@@ -81,7 +85,8 @@ export function shellTargets(command) {
   const tokens = [...command.matchAll(REDIRECT)].map((m) => m[1]);
   for (const m of command.matchAll(TEE)) tokens.push(...m[1].match(new RegExp(TOKEN, 'g')).filter((o) => !o.startsWith('-')));
   for (const raw of tokens) {
-    const token = raw.replace(/^["']|["']$/g, '');
+    let token = raw.replace(/^["']|["']$/g, '');
+    if (ESCAPED_SHARE.test(raw)) token = token.replace(/\\([\\$`"])/g, '$1');
     if (token && !/[$`*?~&]/.test(token.replace(SHARE_DOLLAR, '$1')) && token !== '/dev/null') out.push(token);
   }
   return out;
@@ -108,9 +113,9 @@ export function writtenFiles(transcript, cwd) {
         // A link must lead to the repo of the real file, not the one that holds the link.
         let real = path.resolve(cwd, file);
         try { real = fs.realpathSync(real); } catch { /* a new file: only its folder exists */ }
-        files.add(sameDir(real));
+        files.add(pathKey(real));
         if (!editor) continue;
-        edited.add(sameDir(real));
+        edited.add(pathKey(real));
         let dir = path.dirname(real);
         // The file may be new, or its folder gone: use the nearest folder that exists.
         while (!fs.existsSync(dir) && path.dirname(dir) !== dir) dir = path.dirname(dir);

@@ -165,7 +165,9 @@ test('folders with more than 20000 entries are ask', { timeout: 120000 }, async 
   const big = `${W}/big`;
   fs.mkdirSync(big);
   for (let i = 0; i <= 20000; i++) fs.writeFileSync(`${big}/f${i}.txt`, '');
-  assert.equal(problem(await send('Grep', { pattern: 'x', path: big }), 'ask', 'search-too-large'), '');
+  const r = await send('Grep', { pattern: 'x', path: big });
+  assert.equal(problem(r, 'ask', 'search-too-large'), '');
+  assert.match(r.decision.permissionDecisionReason, /more than 20000 entries/);
   fs.rmSync(big, { recursive: true, force: true });
 });
 
@@ -366,4 +368,12 @@ test('the walk limit is one for the whole call: the folders of one grep share it
   const r = await sh(`grep -r x ${W}/walk-one ${W}/walk-two`, { env: walk.env });
   assert.equal(problem(r, 'ask', 'search-too-large'), '');
   assert.equal(walk.reads(), 2, 'the second folder is not read');
+});
+
+test('a walk stopped by time says the search took too long, not that the folder holds too many entries', async () => {
+  for (const sub of ['a', 'b', 'c']) put(`walk-reason/${sub}/x.txt`);
+  const slow = await grep('walk-reason', 3500);
+  assert.equal(problem(slow.r, 'ask', 'search-too-large'), '');
+  assert.match(slow.r.decision.permissionDecisionReason, /The search took too long: the guard cannot check the folder\./);
+  assert.doesNotMatch(slow.r.decision.permissionDecisionReason, /entries/);
 });
