@@ -64,8 +64,16 @@ function profile(kaizen = REPO) {
   w(`${home}/.claude.json`, JSON.stringify({ mcpServers: { engram: GOOD_MCP } }));
   exceptAll(p);
   logInstructions(p, [{ session: SESSION, file: `${claude}/CLAUDE.md`, memoryType: 'User', loadReason: 'session_start' }]);
+  writeSessions(p, 1, 1000);
   return p;
 }
+
+// Recent main transcripts, one per session, each with a first model call of the given input tokens.
+const writeSessions = (p, count, tokens) => {
+  for (let i = 0; i < count; i++) {
+    w(`${p.claude}/projects/work/session-${i}.jsonl`, `${JSON.stringify({ type: 'assistant', timestamp: new Date().toISOString(), entrypoint: 'cli', isSidechain: false, message: { role: 'assistant', content: [], usage: { input_tokens: tokens } } })}\n`);
+  }
+};
 
 // A scratch home has no run evidence, so every component would be dormant. The fixture profile excepts them all (a quoted
 // owner sentence and a far expiry); the liveness tests replace or drop this file.
@@ -1088,6 +1096,53 @@ test('liveness: failing lines name the owner task from the owners file, else own
   const r = run(p);
   assert.ok(r.lines.some((l) => l.includes(` liveness-${target}: `) && l.endsWith('(owner: T-owner)')), r.out);
   assert.ok(r.lines.some((l) => /liveness-.*\(owner: none\)$/.test(l)), r.out);
+});
+
+// ---- start context ----
+test('start-context: inside the budget the line is OK with the medians and the exit is 0', () => {
+  const p = profile();
+  writeSessions(p, 5, 75000);
+  const r = run(p);
+  assert.equal(line(r, 'start-context'), 'OK start-context: cli median 75000 of 75000 tokens (5 sessions)', r.out + r.err);
+  assert.equal(r.code, 0, r.out);
+});
+
+test('start-context: over the budget is the only failing check: BROKEN with what to do, exit 4', () => {
+  const p = profile();
+  writeSessions(p, 5, 75001);
+  const r = run(p);
+  assert.equal(line(r, 'start-context'), 'BROKEN start-context: cli median 75001 of 75000 tokens (5 sessions); see what loads with /context', r.out + r.err);
+  assert.equal(r.code, 4, r.out);
+  assert.deepEqual(r.lines.filter((l) => l.startsWith('BROKEN')), [line(r, 'start-context')]);
+});
+
+test('start-context: over the budget keeps exit 1 with a hard failure and 5 with a required tool absent, and beats UNKNOWN', () => {
+  const over = () => { const p = profile(); writeSessions(p, 5, 75001); return p; };
+  const hard = over();
+  fs.rmSync(`${hard.claude}/agents`, { recursive: true });
+  assert.equal(run(hard).code, 1);
+  const tool = over();
+  saveMcp(tool, { engram: undefined });
+  assert.equal(run(tool).code, 5);
+  const unknown = over();
+  w(`${unknown.claude}/settings.json`, '{ not json');
+  assert.equal(run(unknown).code, 4);
+});
+
+test('start-context: no session to measure is MISSING and moves no exit code', () => {
+  const p = profile();
+  fs.rmSync(`${p.claude}/projects`, { recursive: true });
+  const r = run(p);
+  assert.equal(line(r, 'start-context'), 'MISSING start-context: no session in the last 7 days to measure', r.out + r.err);
+  assert.equal(r.code, 0, r.out);
+});
+
+test('start-context: a projects folder that cannot be listed is UNKNOWN', () => {
+  const p = profile();
+  fs.rmSync(`${p.claude}/projects`, { recursive: true });
+  w(`${p.claude}/projects`, 'a file, not a folder');
+  const r = run(p);
+  assert.match(line(r, 'start-context') ?? '', /^UNKNOWN start-context: cannot check: ENOTDIR/, r.out + r.err);
 });
 
 // ---- external tools (tools/install/deps.json drives these lines) ----

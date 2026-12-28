@@ -765,9 +765,10 @@ export function execute(argv, now = new Date()) {
     }
     // The doctor checks an install in <home>/.claude, so any other target folder is skipped.
     if (path.basename(t) !== '.claude') return { code: toolFailed ? 5 : 0, out: [...out, 'doctor skipped: target is not a .claude folder'] };
-    // Exit 3 means some adapter is unknown, which is normal in a scratch target; exit 4 means only liveness failed (components
-    // not live yet), which the doctor lines report and a fresh install cannot fix. Exit 5 (a required external tool is absent) is
-    // kept only when the tool layer ran; a scratch or project install cannot fix it.
+    // Exit 3 means some adapter is unknown, which is normal in a scratch target; exit 4 means only liveness or the start context
+    // failed (components not live yet, or sessions that start over budget), which the doctor lines report and a fresh install
+    // cannot fix. Exit 5 (a required external tool is absent) is kept only when the tool layer ran; a scratch or project install
+    // cannot fix it.
     const d = spawnSync(process.execPath, [`${KAIZEN}/checks/doctor.mjs`, '--home', path.dirname(t), '--kaizen', KAIZEN, ...doctorScopes(path.dirname(t), tools)], { encoding: 'utf8' });
     out.push(d.stdout.trimEnd());
     const code = d.status === 3 || d.status === 4 || (d.status === 5 && !tools) ? 0 : d.status ?? 1;

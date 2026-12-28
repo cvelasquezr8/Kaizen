@@ -20,6 +20,7 @@
   "check:doctor": { "trigger": "none", "evidence": "scan:run", "maxAgeDays": 7 },
   "check:liveness": { "trigger": "none", "evidence": "self", "maxAgeDays": 7 },
   "check:liveness-scan": { "trigger": "none", "evidence": "self", "maxAgeDays": 7 },
+  "check:start-context": { "trigger": "none", "evidence": "self", "maxAgeDays": 7 },
   "hook:codex-guard": { "trigger": "tool_use:settings", "evidence": "runs", "maxAgeDays": 7, "evidenceSince": "2026-12-16T16:24:00Z" },
   "hook:commit-guard": { "trigger": "tool_use:settings", "evidence": "runs", "maxAgeDays": 7, "evidenceSince": "2026-12-16T16:24:00Z" },
   "hook:danger-guard": { "trigger": "tool_use:settings", "evidence": "runs", "maxAgeDays": 7, "evidenceSince": "2026-12-16T16:24:00Z" },

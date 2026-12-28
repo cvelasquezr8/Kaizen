@@ -27,10 +27,13 @@
 // `IDLE <n>: <ids>` line names them, OK or not),
 // BROKEN when one is not (each non-OK component line follows it), UNKNOWN when the check cannot run, BROKEN when the file is
 // missing or cannot be loaded (a broken install).
-// Exit:  1 any item BROKEN, else 5 when only required external tools are missing (besides liveness), else 4 when liveness is
-//        the only BROKEN item (components not live: the install still succeeds), else 3 any item UNKNOWN, else 0. 2 for a
-//        usage error. KAIZEN_NODE_VERSION replaces the node version (tests only). Nothing is written to the profile (the guard smoke input runs
-//        in a temporary folder that is removed).
+// `start-context` runs checks/start-context.mjs on the home (7-day window): OK inside the budget for what a session loads
+// before the first word, BROKEN over it, MISSING with no session to measure.
+// Exit:  1 any item BROKEN, else 5 when only required external tools are missing (besides liveness and start-context), else 4
+//        when liveness or start-context are the only BROKEN items (components not live, or sessions starting over budget: the
+//        install still succeeds), else 3 any item UNKNOWN, else 0. 2 for a usage error. KAIZEN_NODE_VERSION replaces the node
+//        version (tests only). Nothing is written to the profile (the guard smoke input runs in a temporary folder that is
+//        removed).
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -38,6 +41,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { resolveBin } from '../tools/codex-audit/codex-audit.mjs';
 import { loadManifest, meets, versionOf } from '../tools/install/deps.mjs';
+import { startContext } from './start-context.mjs';
 
 const START = '<!-- kaizen-core:start -->';
 const END = '<!-- kaizen-core:end -->';
@@ -68,7 +72,8 @@ const claude = path.join(home, '.claude');
 
 const results = [];
 // fn returns [status, detail, extra lines printed under the item, soft]; any error it throws (a file that cannot be read)
-// makes the item UNKNOWN. A soft BROKEN item alone exits 4 (true: liveness) or 5 ('required': a required tool is absent), not 1.
+// makes the item UNKNOWN. A soft BROKEN item alone exits 4 (true: liveness, start-context) or 5 ('required': a required tool
+// is absent), not 1.
 function check(item, fn) {
   let r;
   try { r = fn(); } catch (e) { r = ['UNKNOWN', `cannot check: ${e.message}`]; }
@@ -371,6 +376,13 @@ check('instructions-core', () => {
   return ['OK', `${who} loaded the Kaizen core block`];
 });
 
+// What every session loads before the first word, against its token budget: over it is not a broken install.
+check('start-context', () => {
+  const { sessions, over, text } = startContext({ home });
+  if (!sessions) return ['MISSING', text];
+  return over ? ['BROKEN', `${text}; see what loads with /context`, [], true] : ['OK', text];
+});
+
 check('tools', () => {
   const missing = TOOLS.filter((n) => !isFile(path.join(kaizen, 'tools', n, `${n}.mjs`))).map((n) => `tools/${n}`);
   return missing.length ? ['BROKEN', `missing from the Kaizen clone: ${missing.join(', ')}`] : ['OK', `${TOOLS.length} tools present`];
@@ -472,7 +484,7 @@ check('liveness', () => {
 
 const printable = (l) => l.replace(/\p{Cc}/gu, '?');
 for (const r of results) console.log([`${r.status} ${r.item}: ${r.detail}`, ...r.extra].map(printable).join('\n'));
-// 5: a required external tool is absent and nothing else is hard-broken. 4: only liveness failed; the components are not live
-// yet, which is not a broken install, so the installer accepts it.
+// 5: a required external tool is absent and nothing else is hard-broken. 4: only liveness or the start context failed; the
+// components are not live yet or sessions start over budget, which is not a broken install, so the installer accepts it.
 const broken = results.filter((r) => r.status === 'BROKEN');
 process.exitCode = broken.some((r) => !r.soft) ? 1 : broken.some((r) => r.soft === 'required') ? 5 : broken.length ? 4 : results.some((r) => r.status === 'UNKNOWN') ? 3 : 0;
