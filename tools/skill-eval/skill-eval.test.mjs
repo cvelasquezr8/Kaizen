@@ -623,6 +623,65 @@ test('verdict: an arm over 15 with a case under 5 stays incomplete', async () =>
   assert.deepEqual([v.runsWith, v.verdict], [14, 'incomplete']);
 });
 
+const at = (hour, minute = 0) => new Date(Date.UTC(2026, 0, 1, hour, minute)).toISOString();
+// 5 passes of 15 with the skill and none without: one more counted pass turns `unresolved` into `keep`.
+const fullBatch = () => {
+  const doc = casesResult({ a: 5, b: 5, c: 5 }, { pass: 2 });
+  Object.assign(doc.cases[2].arms.with[0], { passed: false, graders: [{ name: 'cause', passed: false, scored: true }] });
+  return doc;
+};
+const counts = (v) => ({ verdict: v.verdict, with: v.with, without: v.without, leftOut: v.leftOut, cases: v.cases });
+
+test('verdict: the cut counts the runs that started first, whatever the order of the files', async () => {
+  const { decide } = await load();
+  for (const [extraHour, passes, verdict] of [[11, 5, 'unresolved'], [9, 6, 'keep']]) {
+    const batch = { ...fullBatch(), startedAt: at(10) };
+    const extra = { ...casesResult({ a: 1 }, { pass: 1 }), startedAt: at(extraHour) };
+    const v = decide([batch, extra]);
+    assert.deepEqual([v.verdict, v.with, v.runsWith, v.without, v.runsWithout, v.leftOut], [verdict, passes, 15, 0, 15, 2]);
+    assert.deepEqual(counts(decide([extra, batch])), counts(v));
+  }
+});
+
+test('verdict: the start time of a run decides the cut, not its place in the file', async () => {
+  const { decide } = await load();
+  const doc = { ...fullBatch(), startedAt: at(10) };
+  const extra = casesResult({ a: 1 }, { pass: 1 }).cases[0];
+  for (const [arm, runs] of Object.entries(doc.cases[0].arms)) {
+    runs.push(...extra.arms[arm]);
+    // The added run is last in the file and started first.
+    runs.forEach((r, i) => { r.startedAt = at(10, i === runs.length - 1 ? 1 : 5); });
+  }
+  const v = decide([doc]);
+  assert.deepEqual([v.verdict, v.cases.a.with, v.with, v.leftOut], ['keep', 3, 6, 2]);
+});
+
+test('verdict: an arm that is cut with a start time missing keeps the given order and warns once', async () => {
+  const { decide, main } = await load();
+  const warning = 'warning: start times are missing, so the files were counted in the order given';
+  const warnings = (...docs) => printed(() => main(['verdict', ...docs.map(saved)])).split('\n').filter((line) => line.includes('start times'));
+  const extra = () => casesResult({ a: 1 }, { pass: 1 });
+
+  assert.deepEqual(warnings(casesResult({ a: 5, b: 5, c: 5 })), [], 'no cut, so the order cannot matter');
+  assert.deepEqual(warnings(fullBatch(), extra()), [warning], 'both arms are cut: one line');
+  assert.deepEqual(warnings({ ...fullBatch(), startedAt: at(10) }, { ...extra(), startedAt: at(11) }), []);
+
+  // A time that is not a date falls back to the one of its result.
+  const timed = { ...fullBatch(), startedAt: at(10) };
+  timed.cases[1].arms.with[0].startedAt = 'soon';
+  assert.deepEqual(warnings(timed, { ...extra(), startedAt: at(11) }), []);
+
+  // One run of the arm with the skill has no readable time, in another case than the extra run: that arm keeps the given order.
+  const batch = { ...fullBatch(), startedAt: at(10) };
+  batch.cases[1].arms.with[0].startedAt = 'soon';
+  delete batch.startedAt;
+  for (const c of batch.cases) for (const runs of Object.values(c.arms)) for (const r of runs) r.startedAt ??= at(10);
+  const later = { ...extra(), startedAt: at(11) };
+  assert.equal(decide([later, batch]).verdict, 'keep');
+  assert.equal(decide([batch, later]).verdict, 'unresolved');
+  assert.deepEqual(warnings(later, batch), [warning]);
+});
+
 test('verdict: a lost run and a batch the vendor stopped print their reason', async () => {
   const { main } = await load();
   const doc = result(12, 5, { errors: 1, partial: true });

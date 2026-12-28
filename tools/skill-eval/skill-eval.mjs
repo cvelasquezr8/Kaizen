@@ -192,6 +192,12 @@ const ARMS = { with: 'With', without: 'Without', named: 'Named' };
 const EMPTY = { fired: 0, firedNamed: 0 };
 for (const [arm, suffix] of Object.entries(ARMS)) Object.assign(EMPTY, { [arm]: 0, [`runs${suffix}`]: 0, [`graders${suffix}`]: 0, [`symptomGone${suffix}`]: 0 });
 
+// Start time of a run, else of its result; NaN when neither is a date.
+const startOf = (r, result) => {
+  const own = Date.parse(r.startedAt);
+  return Number.isNaN(own) ? Date.parse(result.startedAt) : own;
+};
+
 function namedVerdict(v) {
   if (v.runsNamed !== RUNS_PER_ARM) return 'rerun-named';
   if (v.named - v.without >= 6) return 'merge';
@@ -199,7 +205,7 @@ function namedVerdict(v) {
 }
 
 export function decide(results) {
-  const v = { verdict: '', ...EMPTY, costUsd: 0, usdPerRun: 0, secondsPerRun: 0, cases: {}, leftOut: 0, uneven: [], unloaded: [], lost: [], stopped: [] };
+  const v = { verdict: '', ...EMPTY, costUsd: 0, usdPerRun: 0, secondsPerRun: 0, cases: {}, leftOut: 0, uneven: [], untimed: false, unloaded: [], lost: [], stopped: [] };
   let runCost = 0;
   let seconds = 0;
   const found = {}; // case name -> the graded runs of each arm, over all the results
@@ -213,7 +219,7 @@ export function decide(results) {
         (c.arms?.[arm] ?? []).forEach((r, i) => {
           if (!graded(r)) { v.lost.push(`${c.name} ${arm} ${i + 1}: ${whyLost(r)}`); return; }
           if (r.hidden?.loadError) v.unloaded.push(`${c.name} ${arm} ${i + 1}: ${r.hidden.loadError}`);
-          runs[arm].push({ r, skillGraders });
+          runs[arm].push({ r, skillGraders, start: startOf(r, result) });
           // Every graded run was paid for, the ones left out too.
           runCost += (r.costUsd ?? 0) + (r.judgeCostUsd ?? 0);
           seconds += r.durationSeconds ?? 0;
@@ -225,10 +231,15 @@ export function decide(results) {
   for (const [arm, suffix] of Object.entries(ARMS)) {
     const all = Object.values(found).reduce((sum, runs) => sum + runs[arm].length, 0);
     total += all;
+    const cut = all > RUNS_PER_ARM;
+    // The cut takes the runs that started first, so the order of the files cannot change the verdict.
+    const timed = Object.values(found).every((runs) => runs[arm].every((run) => !Number.isNaN(run.start)));
+    if (cut && !timed) v.untimed = true;
     for (const [name, runs] of Object.entries(found)) {
       const row = v.cases[name] ??= { ...EMPTY };
       // A lost run is topped up with more runs; past the 15, each case counts its first ones.
-      for (const { r, skillGraders } of all > RUNS_PER_ARM ? runs[arm].slice(0, RUNS_PER_CASE) : runs[arm]) {
+      const ordered = timed ? [...runs[arm]].sort((a, b) => a.start - b.start) : runs[arm];
+      for (const { r, skillGraders } of cut ? ordered.slice(0, RUNS_PER_CASE) : ordered) {
         const gradersPass = r.graders.every((g) => g.passed || skillGraders.has(g.name));
         row[`runs${suffix}`]++;
         if (r.hidden ? r.hidden.passed : gradersPass) row[arm]++;
@@ -278,6 +289,7 @@ const format = (v) => [
     ...Object.entries(v.cases).map(([name, c]) => `  ${name}: named ${c.named}/${c.runsNamed}, fired ${c.firedNamed}/${c.runsNamed}`)] : []),
   `cost ${v.costUsd.toFixed(2)} USD, ${v.usdPerRun.toFixed(3)} USD and ${v.secondsPerRun.toFixed(0)} s a run`,
   ...(v.leftOut ? [`left out ${v.leftOut} graded runs: an arm over ${RUNS_PER_ARM} counts the first ${RUNS_PER_CASE} of each case`] : []),
+  ...(v.untimed ? ['warning: start times are missing, so the files were counted in the order given'] : []),
   ...v.uneven.map((counts) => `warning: the cases do not have the same number of runs (${counts})`),
   ...v.unloaded.map((run) => `failed, did not load: ${run}`),
   ...v.lost.map((run) => `not graded: ${run}`),
