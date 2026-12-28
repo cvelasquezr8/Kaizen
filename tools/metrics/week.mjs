@@ -279,20 +279,26 @@ const TITLE_ITEM = /^(?:(?:🧠|🤖) )?(\d{3}) [·-]/u;
 const wholeWords = (source, flags = 'iu') => new RegExp(`(?<![\\p{L}\\p{M}\\p{N}])(?:${source})(?![\\p{L}\\p{M}\\p{N}])`, flags);
 const literal = (s) => s.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&');
 
+// An item's name as titles are compared with it: one Unicode form, so that an accent stored as two code points matches
+// the single one.
+const nameOf = (item) => item.replace(ITEM_NUMBER, '').normalize('NFC');
+
 // The item a title without the `NNN ·` shape names, when it names exactly one and there is more to go on than the word
 // itself: the session also has a ledger row in that item (`tagged`), or the title holds its number directly before its
-// name. A number that several folders carry is a mention of its own, so it never names an item.
+// name. A number that several folders carry is a mention of its own, so it never names an item. A folder name found
+// inside a longer matched one is part of that name, not a mention of its own.
 function mentionedItem(title, tagged, { items, numbers, shared }) {
+  const text = title.normalize('NFC');
   const found = new Set();
-  for (const [number] of title.matchAll(wholeWords('\\d{3}', 'gu'))) if (numbers.has(number)) found.add(shared.has(number) ? number : numbers.get(number));
-  for (const item of items) {
-    const name = item.replace(ITEM_NUMBER, '');
-    if (name !== item && wholeWords(literal(name)).test(title)) found.add(item);
-  }
+  for (const [number] of text.matchAll(wholeWords('\\d{3}', 'gu'))) if (numbers.has(number)) found.add(shared.has(number) ? number : numbers.get(number));
+  const spans = items.filter((item) => ITEM_NUMBER.test(item)).flatMap((item) => [...text.matchAll(wholeWords(literal(nameOf(item)), 'giu'))]
+    .map((m) => ({ item, start: m.index, end: m.index + m[0].length })));
+  const within = (a, b) => b.start <= a.start && a.end <= b.end && b.end - b.start > a.end - a.start;
+  for (const span of spans) if (!spans.some((other) => within(span, other))) found.add(span.item);
   const [only] = found;
   const number = ITEM_NUMBER.exec(only ?? '')?.[1];
   if (found.size !== 1 || !number) return undefined;
-  return tagged.has(only) || wholeWords(`${number} (?:- )?${literal(only.replace(ITEM_NUMBER, ''))}`).test(title) ? only : undefined;
+  return tagged.has(only) || wholeWords(`${number} (?:- )?${literal(nameOf(only))}`).test(text) ? only : undefined;
 }
 
 // First rule that matches: the brief marker line, the ledger, the working folder, a single item number in the titles,
@@ -332,7 +338,7 @@ const AUDIT_SUMS = ['reported', 'unique', 'confirmed', 'refuted', 'unproven'];
 // counts neither way. A backfilled row was written after the work it describes, so its time says nothing about the week:
 // backfilled closes are only counted apart, other backfilled rows are left out.
 function quality(ledgers, from, to) {
-  const q = { closedTasks: 0, backfilledCloses: 0, ...Object.fromEntries(AUDIT_SUMS.map((k) => [k, 0])), corrections: 0, escaped: 0, tddRed: 0, firstPassYield: null, firstPassed: 0, firstPassAudited: 0, ledgerProblems: 0 };
+  const q = { closedTasks: 0, backfilledCloses: 0, ...Object.fromEntries(AUDIT_SUMS.map((k) => [k, 0])), corrections: 0, escaped: 0, tddRed: 0, firstPassYield: null, firstPassed: 0, firstPassAudited: 0, firstPassClosed: 0, ledgerProblems: 0 };
   for (const l of ledgers) {
     q.ledgerProblems += l.problems;
     const closed = new Set();
@@ -349,6 +355,7 @@ function quality(ledgers, from, to) {
     const { passed, audited } = firstPassCounts(l.rows.filter((r) => closed.has(r.task)));
     q.firstPassed += passed;
     q.firstPassAudited += audited;
+    q.firstPassClosed += closed.size;
   }
   q.firstPassYield = q.firstPassAudited ? q.firstPassed / q.firstPassAudited : null;
   return q;
@@ -734,11 +741,13 @@ function deltaVs(current, out, gaps) {
   const before = prev ? listOf(prev.json, prev.file) : [];
   const now = listOf(current, null);
   const found = { previous: ref(prev), usagePrevious: ref(complete), usageGaps: [...before, ...now] };
-  if (!prev) return found;
+  // With nothing earlier and no gap there is nothing to say per measure. A partial window still lists each one, so that
+  // its current value stands beside the empty comparison.
+  if (!prev && !now.length) return found;
   const baseOf = (k) => {
     if (USAGE_METRICS.includes(k)) return now.length ? null : complete?.json;
     if (MIXED_METRICS.includes(k)) return now.length || before.length ? null : prev.json;
-    return prev.json;
+    return prev?.json;
   };
   const change = (k, read) => {
     const base = baseOf(k);
@@ -750,11 +759,10 @@ function deltaVs(current, out, gaps) {
 }
 
 // What a gap takes out of the comparison, in plain lines. No line without a gap.
-function gapLines({ previous, usagePrevious, usageGaps }) {
+function gapLines({ usagePrevious, usageGaps }) {
   // A saved report from before usage gaps has no usageGaps key.
   if (!usageGaps?.length) return [];
   const lines = usageGaps.map((g) => `- partial report: ${g.file ?? 'this one'} lacks usage data from ${g.from} to ${g.to} (${oneLine(g.reason)})`);
-  if (!previous) return lines;
   const current = usageGaps.some((g) => g.file === null);
   const usage = current ? 'none, this report is partial' : usagePrevious ? `${usagePrevious.file} (to ${usagePrevious.to})` : 'none, there is no complete earlier report';
   const skipped = [
@@ -819,12 +827,10 @@ function practiceSection(p) {
 }
 
 // The yield with the counts behind it: a percent over a few audited tasks must not read as one over every closed task.
-// The closes listed under estimates are the same ones quality counts.
-function firstPassText({ quality: q, estimates }) {
-  // A saved report from before the counts, or without the estimates the closed tasks are read from, has the percent only.
-  if (q.firstPassAudited === undefined || estimates === undefined) return percent(q.firstPassYield);
-  const closed = new Set(estimates.tasks.map((t) => JSON.stringify([t.item, t.task]))).size;
-  return `${percent(q.firstPassYield)} (${q.firstPassed} of ${q.firstPassAudited} closed tasks with a round 1 audit; ${closed - q.firstPassAudited} without one are left out)`;
+function firstPassText(q) {
+  // A saved report from before the counts has the percent only.
+  if (q.firstPassClosed === undefined) return percent(q.firstPassYield);
+  return `${percent(q.firstPassYield)} (${q.firstPassed} of ${q.firstPassAudited} closed tasks with a round 1 audit; ${q.firstPassClosed - q.firstPassAudited} without one are left out)`;
 }
 
 // The cap is a percent; a share equal to it is within it.
@@ -863,7 +869,7 @@ export function renderWeek(j) {
     ].join('\n\n')],
     ['Codex', [bullets([['total tokens', j.codex.totals.total], ['cost', 'n/a (tokens only)']]), codexTable('Home', j.codex.byHome), codexTable('Item', j.codex.byItem), codexTable('Model', j.codex.byModel)].join('\n\n')],
     ['Quality', bullets([['closed tasks', q.closedTasks], ['backfilled closes (not counted)', q.backfilledCloses], ['audit reported', q.reported], ['audit unique', q.unique], ['audit confirmed', q.confirmed], ['audit refuted', q.refuted], ['audit unproven', q.unproven],
-      ['corrections', q.corrections], ['escaped', q.escaped], ['tdd red', q.tddRed], ['first pass yield', firstPassText(j)], ['ledger problems', q.ledgerProblems]])],
+      ['corrections', q.corrections], ['escaped', q.escaped], ['tdd red', q.tddRed], ['first pass yield', firstPassText(q)], ['ledger problems', q.ledgerProblems]])],
     // A saved report from before this section has no estimates key.
     ['Estimate vs actual', j.estimates === undefined ? 'not computed (report made before the Estimate section)' : j.estimates.tasks.length === 0 ? 'No closed tasks.' : [
       table(['Item', 'Task', 'Type', 'Estimate wall', 'Actual wall', 'Error'], j.estimates.tasks.map((t) => [t.item, t.task, t.type ?? 'n/a',

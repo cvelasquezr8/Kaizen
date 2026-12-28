@@ -482,3 +482,31 @@ test('title mention: without a ledger row an item name in the title changes noth
   expectItem(r, 's1', 'unassigned', 'unassigned');
   assert.deepEqual(r.titleConflicts, []);
 });
+
+// One session with the title and a ledger row in each item of `rows`; the first of them is the earliest.
+const sessionIn = async (t, title, folders, rows) => week(fixture(t, {
+  files: { 'p/s1.jsonl': [custom(title), asst('m1', MID)] },
+  items: Object.fromEntries(folders.map((f) => [f, rows.includes(f) ? [sessionRow('s1', `2026-12-09T10:00:0${rows.indexOf(f)}Z`)] : []])),
+}));
+const NESTED = ['000 - Factory', '014 - Factory Hub Viewer'];
+
+test('title mention: a folder name inside a longer matched one is not a mention of its own', async (t) => {
+  expectItem(await sessionIn(t, 'Sub Hub Factory Hub Viewer', NESTED, NESTED), 's1', '014 - Factory Hub Viewer', 'title');
+  expectItem(await sessionIn(t, 'Panel T3, 014 Factory Hub Viewer', NESTED, ['000 - Factory']), 's1', '014 - Factory Hub Viewer', 'title');
+  expectItem(await sessionIn(t, 'Factory and Factory Hub Viewer', NESTED, NESTED), 's1', '000 - Factory', 'ledger');
+  expectItem(await sessionIn(t, 'Factory Hub Viewer, then factory', NESTED, NESTED), 's1', '000 - Factory', 'ledger');
+  const own = await sessionIn(t, 'Sub Hub Factory Hub Viewer', NESTED, ['014 - Factory Hub Viewer', '000 - Factory']);
+  expectItem(own, 's1', '014 - Factory Hub Viewer', 'ledger');
+  assert.deepEqual(own.titleConflicts, []);
+});
+
+test('title mention: a title and a folder name match across Unicode forms, and the item keeps the folder spelling', async (t) => {
+  const composed = 'Caf\u00e9';
+  const decomposed = 'Cafe\u0301';
+  for (const [folder, written] of [[composed, decomposed], [decomposed, composed]]) {
+    const item = `005 - ${folder}`;
+    const items = ['000 - Factory', item];
+    expectItem(await sessionIn(t, `Sub Hub ${written}`, items, items), 's1', item, 'title');
+    expectItem(await sessionIn(t, `Panel, 005 ${written}`, items, ['000 - Factory']), 's1', item, 'title');
+  }
+});

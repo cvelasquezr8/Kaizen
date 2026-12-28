@@ -9,6 +9,7 @@ const FROM = '2026-12-07T20:00:00Z';
 const TO = '2026-12-14T20:00:00Z';
 const MID = '2026-12-10T12:00:00Z';
 const OLD = '2026-12-01T12:00:00Z';
+const AFTER = '2026-12-20T12:00:00Z';
 
 function scratch(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-week-'));
@@ -145,12 +146,13 @@ test('first-pass yield counts only closed tasks with a round 1 audit, whenever t
         audit('T5', MID),
         close('T6', OLD), audit('T6', MID),
         { ...close('T7'), backfilled: 'yes' }, audit('T7', MID),
+        close('T8'), audit('T8', AFTER),
       ],
     },
   });
-  assert.equal(r.quality.closedTasks, 4);
-  assert.deepEqual(firstPassOf(r.quality), [1, 2, 0.5]);
-  assert.deepEqual(firstPassOf(r.byItem['001 - Alpha'].quality), [1, 2, 0.5]);
+  assert.equal(r.quality.closedTasks, 5);
+  assert.deepEqual(firstPassOf(r.quality), [2, 3, 2 / 3]);
+  assert.deepEqual(firstPassOf(r.byItem['001 - Alpha'].quality), [2, 3, 2 / 3]);
 });
 
 test('first-pass yield follows the score rule: the verifier row wins, else the highest auditor count', async (t) => {
@@ -196,5 +198,19 @@ test('a saved report from before the first-pass counts renders the percent alone
   const r = await week(t, { items: { '001 - Alpha': [close('T1'), audit('T1', MID)] } });
   delete r.quality.firstPassed;
   delete r.quality.firstPassAudited;
+  delete r.quality.firstPassClosed;
+  assert.equal(firstPassLine(r), '- first pass yield: 100.0%');
+});
+
+test('two folders with the same name count their closed tasks apart in the first-pass line', async (t) => {
+  const rows = [close('T1'), audit('T1', MID)];
+  const r = await week(t, { items: { '001 - Alpha': rows, 'items-resolved/001 - Alpha': rows } });
+  assert.equal(r.quality.firstPassClosed, 2);
+  assert.equal(firstPassLine(r), '- first pass yield: 100.0% (2 of 2 closed tasks with a round 1 audit; 0 without one are left out)');
+});
+
+test('a saved report without the distinct closed count renders the percent alone', async (t) => {
+  const r = await week(t, { items: { '001 - Alpha': [close('T1'), audit('T1', MID)] } });
+  delete r.quality.firstPassClosed;
   assert.equal(firstPassLine(r), '- first pass yield: 100.0%');
 });

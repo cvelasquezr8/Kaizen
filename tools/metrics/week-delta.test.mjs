@@ -262,7 +262,38 @@ test('usage gaps: a partial window with no earlier report says so above the no p
   assert.equal(json.delta.previous, null);
   assert.equal(json.delta.usagePrevious, null);
   assert.deepEqual(json.delta.usageGaps, [{ file: null, ...inCurrent }]);
-  assert.equal(deltaSection(md), `## Delta vs previous week\n\n- partial report: this one lacks usage data from ${inCurrent.from} to ${inCurrent.to} (the logs were pruned)\n\nno previous week\n\n`);
+  assert.equal(deltaSection(md), [
+    '## Delta vs previous week',
+    '',
+    `- partial report: this one lacks usage data from ${inCurrent.from} to ${inCurrent.to} (the logs were pruned)`,
+    '- usage measures compared with: none, this report is partial',
+    `- not compared: tokens, cost, responses, owner messages, codex tokens, ${NOT_COMPARED_MIXED}`,
+    '',
+    'no previous week',
+    '',
+    '',
+  ].join('\n'));
+});
+
+test('usage gaps: a partial window with no earlier report keeps every current value in the delta', async (t) => {
+  const fx = fixture(t);
+  const ledger = path.join(fx.root, '001 - Alpha', 'metrics', 'ledger.jsonl');
+  fs.mkdirSync(path.dirname(ledger), { recursive: true });
+  fs.writeFileSync(ledger, [{ kind: 'session', time: MID, id: 's1' }, { kind: 'close', time: MID, task: 'T1' }].map((r) => JSON.stringify(r)).join('\n') + '\n');
+  const { json } = await run(fx, configOf(t, [inCurrent]));
+  const d = json.delta;
+  const all = [...USAGE, ...MIXED, ...Object.keys(OTHER)];
+  assert.deepEqual(Object.keys(d).sort(), ['previous', 'usagePrevious', 'usageGaps', ...all].sort());
+  assertNotCompared(d, all);
+  for (const k of all) assert.deepEqual(Object.keys(d[k]).sort(), ['abs', 'current', 'pct', 'previous'], k);
+  assert.deepEqual([d.tokens.current, d.cost.current, d.responses.current, d.closedTasks.current, d.costPerClosedTask.current], [3750000, 15, 1, 1, 15]);
+  assert.equal(d.toolsNotLive.current, json.practice.toolsNotLive);
+});
+
+test('usage gaps: with no earlier report and no gap the delta holds no measure', async (t) => {
+  const { json, md } = await run(fixture(t));
+  assert.deepEqual(json.delta, { previous: null, usagePrevious: null, usageGaps: [] });
+  assert.equal(deltaSection(md), '## Delta vs previous week\n\nno previous week\n\n');
 });
 
 test('usage gaps: a saved report without its start counts as the week before its end', async (t) => {
