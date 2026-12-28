@@ -30,9 +30,9 @@ function barred(rel) {
   return parts.includes('node_modules') || parts.includes('.git') || (parts[0] === 'archived-sessions' && parts.length > 1 && parts.join('/') !== 'archived-sessions/index.md');
 }
 
-// The item-relative paths a board row writes, those that stay inside the item: every backticked span that exists, spaces
-// and all, and in the rest of the row the words with a slash or an extension.
-function rowPaths(itemDir, row) {
+// The item-relative paths a board row or a Log line writes, those that stay inside the item: every backticked span that
+// exists, spaces and all, and in the rest of the line the words with a slash or an extension.
+function writtenPaths(itemDir, line) {
   const found = new Set();
   const trimmed = (piece) => piece.replace(/(\.[A-Za-z0-9]+)[:#].*$/, '$1').replace(/[.:!]+$/, '');
   const inside = (written) => {
@@ -40,7 +40,7 @@ function rowPaths(itemDir, row) {
     const rel = path.relative(itemDir, path.resolve(itemDir, written.replace(/\\/g, '/')));
     return rel && !path.isAbsolute(rel) && rel.split(path.sep)[0] !== '..' ? slashed(rel) : null;
   };
-  const rest = row.replace(/`([^`]+)`/g, (span, text) => {
+  const rest = line.replace(/`([^`]+)`/g, (span, text) => {
     const rel = inside(trimmed(text.trim()));
     if (!rel || !fs.existsSync(path.join(itemDir, rel))) return span;
     found.add(rel);
@@ -87,8 +87,8 @@ function lookAt(itemDir, root, rel) {
 }
 
 // Lists what the copy of one task's evidence holds, by item-relative paths, without copying anything:
-// files to copy, named (the plan and report files and the board row's paths), left out with the reason, and broken (what
-// is there and cannot be looked at, which stops the run).
+// files to copy, named (the plan and report files and the paths the board row and the Log write), left out with the
+// reason, and broken (what is there and cannot be looked at, which stops the run).
 export function planEvidence(itemDir, task, row) {
   const root = fs.realpathSync.native(itemDir);
   const files = new Set();
@@ -168,11 +168,19 @@ export function planEvidence(itemDir, task, row) {
   const search = { name: candidate, tell: (rel, dir) => dir || candidate(rel) };
   for (const e of list('')) if (e.name.toLowerCase() !== 'audits' && wanted(e.name, e, search)) walk(e.name, addIfItNamesTheTask, search);
 
-  for (const rel of rowPaths(itemDir, row)) {
-    // The row asks for it by name, so that it is not copied is said.
+  // A path asked for by name: that it is not copied is said.
+  const ask = (rel) => {
     if (barred(rel) && fs.existsSync(path.join(itemDir, rel))) left.set(rel, NEVER);
     walk(rel, addNamed, { asked: true });
-  }
+  };
+  for (const rel of writtenPaths(itemDir, row)) ask(rel);
+  // The Log lines of the task cite evidence too, such as a report that several tasks share and that bears the name of one.
+  // Files only: a line may name `audits/`, and that would copy all of it. A Log that cannot be read stops the copy, which
+  // holds it.
+  let log = '';
+  if (files.has('TODO.md')) try { log = fs.readFileSync(path.join(itemDir, 'TODO.md'), 'utf8'); } catch { /* the copy stops on it */ }
+  const isFolder = (rel) => { try { return fs.statSync(path.join(itemDir, rel)).isDirectory(); } catch { return false; } };
+  for (const rel of new Set(log.split(/\r?\n/).filter((l) => word.test(l)).flatMap((l) => writtenPaths(itemDir, l)))) if (!isFolder(rel)) ask(rel);
   // What one rule left out and another one copies is in the copy.
   for (const rel of files) left.delete(rel);
 

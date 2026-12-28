@@ -232,7 +232,7 @@ export function buildBrief(sel, kaizen = KAIZEN) {
     ...(copy ? [`- Board: ${file('STATUS.md')} (row above).`, history] : [`- Board: ${file('STATUS.md')} (row above) and its history (\`git log -p\` in the repo that holds the item, when versioned).`]),
     `- Item log: ${file('TODO.md')}, lines that name ${sel.task}.`,
     `- Task folder: ${taskDir}${hasTaskDir ? '' : copy ? ' (not present or empty)' : ' (not present)'}${copy ? '' : `, and plan or report files that name ${sel.task}`}.`,
-    ...(copy ? [`- Plan and report files (those that name ${sel.task}, and the audit files with "plan" in their name), and the paths the board row writes: ${copy.named.map((f) => path.join(d, f)).join(', ') || 'none'}.`] : []),
+    ...(copy ? [`- Plan and report files (those that name ${sel.task}, and the audit files with "plan" in their name), and the paths the board row and the Log lines of the task write: ${copy.named.map((f) => path.join(d, f)).join(', ') || 'none'}.`] : []),
     `- Audit reports: ${auditsDir}${path.sep}${sel.task}-*.md (present: ${unlisted ?? (found.length ? found.join(', ') : 'none')}).`,
     `- Metrics ledger: ${file('metrics/ledger.jsonl')}, rows with "task":"${sel.task}".`,
     `- Memory: \`engram search "${sel.task}"\` when the engram CLI is on PATH, else the memory fallback folder (KAIZEN_MEMORY_DIR).`,
@@ -384,6 +384,8 @@ function runCodex(brief, itemDir, rawFile, timeoutMs) {
       else try { process.kill(-child.pid, 'SIGKILL'); } catch { child.kill('SIGKILL'); }
     }, timeoutMs);
     child.on('close', (code) => { clearTimeout(timer); resolve({ code, err, timedOut }); });
+    // The wrapper can end before it has read a large brief. Its exit code says how the run went, not the broken pipe.
+    child.stdin.on('error', () => {});
     child.stdin.end(brief);
   });
 }
@@ -619,7 +621,8 @@ async function deepLook(sel, { seed, date, timeoutMin }, scratch) {
     copyEvidence(sel.itemDir, plan, copyDir);
     if (history !== null) fs.writeFileSync(path.join(copyDir, HISTORY_FILE), history);
   } catch (e) {
-    nameTheItem();
+    // The error that stopped the copy is the one to report: a brief that cannot be rewritten is only said.
+    try { nameTheItem(); } catch (again) { console.error(`surprise-audit: the brief could not be rewritten and still names the copy: ${briefFile} (${again.code ?? again.message})`); }
     throw e;
   }
   const raw = path.join(scratch, 'auditor.md');

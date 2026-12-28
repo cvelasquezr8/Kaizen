@@ -2124,3 +2124,81 @@ test('spot: asked: a run on an item with no baseline says not asked, exits 0 and
   fs.appendFileSync(path.join(dir, 'metrics', 'ledger.jsonl'), `${JSON.stringify({ kind: 'baseline', time: COVERING.since, ...COVERING })}\n`);
   assert.match(cli(spotArgs(dir, 6, '2026-02-04')).out, /sample skipped \(0 closed tasks to draw from/);
 });
+
+// --- the deeper look: failures on the way to the auditor ---
+test('copy: a brief that cannot be rewritten does not take the place of the error that stopped the copy', () => {
+  const root = makeRoot();
+  // A folder where a file is read stops the copy.
+  fs.mkdirSync(path.join(alphaDir(root), 'AUDIT.md'));
+  const r = seenRun(root, preload([
+    "import fs from 'node:fs';",
+    'const write = fs.writeFileSync;',
+    // The brief is created with a flag; the rewrite is the write without one.
+    "fs.writeFileSync = (p, d, o) => { if (String(p).endsWith('.brief.md') && !o?.flag) throw Object.assign(new Error('denied'), { code: 'EPERM' }); return write(p, d, o); };",
+  ].join('\n')));
+  assert.equal(r.code, 1, r.out + r.err);
+  assert.match(r.err, /^surprise-audit: cannot copy evidence .*AUDIT\.md: /m);
+  assert.match(r.err, /^surprise-audit: the brief could not be rewritten and still names the copy: .*\.brief\.md \(EPERM\)\r?$/m);
+  assert.doesNotMatch(r.err, /^\s+at /m);
+  assert.equal(r.seen, null, 'the auditor ran');
+  assert.deepEqual(r.stayed, []);
+});
+
+test('copy: a wrapper that ends before it reads a large brief decides the run by its exit code, and the copy goes', () => {
+  for (const [wrapper, code, said] of [[3, 3, /FALLBACK validator /], [7, 1, /codex-audit exited 7; no report written/]]) {
+    const root = makeRoot();
+    // Far more than a pipe holds, so the write is still going when the reader is gone.
+    setRowDetail(root, 'and so on; '.repeat(40000));
+    const r = seenRun(root, preload(`if (String(process.argv[1]).endsWith('codex-audit.mjs')) process.exit(${wrapper});`));
+    assert.equal(r.code, code, r.err.slice(0, 600));
+    assert.match(r.out + r.err, said);
+    assert.doesNotMatch(r.err, /Unhandled|write E/);
+    assert.deepEqual(r.stayed, []);
+  }
+});
+
+// --- the deeper look: the files the Log cites ---
+test('copy: the files that the Log lines of the task cite come along, and a cited folder or a missing file adds nothing', () => {
+  const log = [
+    '# TODO', '', '## Log',
+    '- 2026-01-02 T12 validated in audits/T14-validation.md and `audits/Joint notes.md:4`.',
+    '- 2026-01-03 T14 closed: audits/T14-other.md',
+    '- 2026-01-04 T120 and T12-2 notes: audits/T15-longer.md',
+    '- 2026-01-05 T12: all of audits/ and `notes`, plus audits/gone.md, https://example.invalid/a.md and PASS/FAIL.',
+  ].join('\n');
+  const dir = makeItem({
+    'TODO.md': log, 'audits/T14-validation.md': 'T12 passed\n', 'audits/Joint notes.md': 'joint\n', 'audits/T14-other.md': 'no\n',
+    'audits/T15-longer.md': 'no\n', 'notes/n.md': 'no\n',
+  });
+  const plan = planEvidence(dir, 'T12', '');
+  assert.deepEqual(plan.files, ['STATUS.md', 'TODO.md', 'audits/Joint notes.md', 'audits/T14-validation.md']);
+  assert.deepEqual(plan.named, ['audits/Joint notes.md', 'audits/T14-validation.md']);
+  assert.deepEqual([plan.left, plan.broken], [[], []]);
+});
+
+test('copy: a file that the Log cites and that is never copied is listed with its reason', () => {
+  const dir = makeItem({
+    'TODO.md': '- 2026-01-02 T12: cfg/.env, audits/T14-big.md, archived-sessions/s1/t.md and node_modules/x/a.js\n',
+    'cfg/.env': 'X=1\n', 'audits/T14-big.md': 'a'.repeat(MAX_BYTES + 1), 'archived-sessions/s1/t.md': 'T12\n', 'node_modules/x/a.js': '1\n',
+  });
+  const plan = planEvidence(dir, 'T12', '');
+  assert.deepEqual(plan.files, ['STATUS.md', 'TODO.md']);
+  assert.deepEqual(reasons(plan), [
+    'archived-sessions/s1/t.md: never copied: node_modules, .git or an archived session',
+    'audits/T14-big.md: over 5 MB',
+    'cfg/.env: sensitive path (env-file)',
+    'node_modules/x/a.js: never copied: node_modules, .git or an archived session',
+  ]);
+});
+
+test('copy: the auditor gets the report that a Log line of the task cites, and the brief names it', () => {
+  const root = makeRoot();
+  const dir = alphaDir(root);
+  put(dir, 'audits/T14-validation.md', 'T12 passed\n');
+  fs.appendFileSync(path.join(dir, 'TODO.md'), '- 2026-01-13 T12 validation: audits/T14-validation.md\n');
+  const r = seenRun(root);
+  assert.equal(r.code, 0, r.err);
+  assert.ok(copied(r.seen).includes('audits/T14-validation.md'), copied(r.seen).join(' '));
+  const line = briefOf(root).split('\n').find((l) => l.includes('the paths the board row and the Log lines of the task write: '));
+  assert.ok(line?.includes(path.join(r.seen.dir, 'audits', 'T14-validation.md')), line);
+});
