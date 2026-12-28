@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { NO_DAEMON, git, repoOf, sameDir, shellTargets, writtenFiles } from './written-repos.mjs';
+import { NO_DAEMON, git, pathKey, repoOf, sameDir, shellTargets, writtenFiles, wslPath } from './written-repos.mjs';
 
 const TIMEOUT = 20000;
 
@@ -143,4 +143,93 @@ test('writtenFiles: edited holds the editing tools\' files only, never a shell t
   const wrote = writtenFiles(transcript, one);
   assert.deepEqual([...wrote.edited].sort(), [path.join(one, 'a.txt'), path.join(one, 'n.ipynb')].map(sameDir).sort());
   assert.ok(wrote.files.has(sameDir(path.join(one, 'out.txt'))), 'files still holds the shell target');
+});
+
+// ---- folders on the WSL share ----
+const onlyWindows = { skip: process.platform !== 'win32' && 'the WSL share is a Windows path' };
+const DISTRO = 'Kz-Fake 22.04';
+
+test('wslPath: the distribution, the Linux folder (case kept) and the share prefix of every form of a share path', () => {
+  const at = (distro, dir, host = 'wsl.localhost') => ({ distro, dir, share: `\\\\${host}\\${distro}` });
+  const cases = [
+    ['\\\\wsl.localhost\\Ubuntu\\home\\Me', at('Ubuntu', '/home/Me')],
+    ['//wsl.localhost/Ubuntu/home/Me', at('Ubuntu', '/home/Me')],
+    ['\\\\wsl$\\Ubuntu\\home\\Me\\', at('Ubuntu', '/home/Me', 'wsl$')],
+    ['\\\\WSL.LocalHost\\Ubuntu\\home', at('Ubuntu', '/home', 'WSL.LocalHost')],
+    ['\\\\?\\UNC\\wsl.localhost\\Ubuntu\\home', at('Ubuntu', '/home')],
+    ['\\\\wsl.localhost\\Ubuntu-22.04\\srv/a b', at('Ubuntu-22.04', '/srv/a b')],
+    ['//wsl$/My Distro.v2/x', at('My Distro.v2', '/x', 'wsl$')],
+  ];
+  for (const [input, expected] of cases) assert.deepEqual(wslPath(input, 'win32'), expected, input);
+});
+
+test('wslPath: a share path that cannot be mapped says so; another path, or another system, is not on the share', () => {
+  const unmapped = ['\\\\wsl.localhost', '\\\\wsl.localhost\\', '\\\\wsl.localhost\\\\home', '\\\\wsl.localhost\\Ubuntu', '\\\\wsl.localhost\\Ubuntu\\', '\\\\wsl.localhost\\Ubuntu\\home\\..\\etc', '//wsl$/Ubuntu/..', '//wsl$/../x'];
+  for (const input of unmapped) assert.deepEqual(wslPath(input, 'win32'), { unmapped: true }, input);
+  const other = ['C:\\repo', '\\\\server\\share\\repo', '\\\\wsl.localhost.example\\Ubuntu\\x', '/home/me', 'repo'];
+  for (const input of other) assert.equal(wslPath(input, 'win32'), null, input);
+  assert.equal(wslPath('//wsl.localhost/Ubuntu/home', 'linux'), null);
+});
+
+test('pathKey: the two share hosts and both slashes name one file; other paths compare as sameDir does', onlyWindows, () => {
+  const key = pathKey('\\\\wsl.localhost\\Ubuntu\\home\\me\\a.txt');
+  for (const other of ['//wsl$/Ubuntu/home/me/a.txt', '\\\\?\\UNC\\WSL.localhost\\ubuntu\\home\\me\\a.txt']) assert.equal(pathKey(other), key, other);
+  assert.notEqual(pathKey('\\\\wsl.localhost\\Debian\\home\\me\\a.txt'), key);
+  const local = path.join(os.tmpdir(), 'Work');
+  assert.equal(pathKey(local), sameDir(local));
+});
+
+// A stand-in for wsl (KAIZEN_GUARD_WSL), set on this process: it prints its arguments as JSON, or `answer` when given, and exits with `status`.
+function fakeWsl(t, { answer, status = 0 } = {}) {
+  const file = path.join(scratch(t), 'fake-wsl.mjs');
+  fs.writeFileSync(file, `process.stdout.write(${answer === undefined ? 'JSON.stringify(process.argv.slice(2))' : JSON.stringify(answer)});\nprocess.exit(${status});\n`);
+  const before = { KAIZEN_GUARD_TEST: process.env.KAIZEN_GUARD_TEST, KAIZEN_GUARD_WSL: process.env.KAIZEN_GUARD_WSL };
+  Object.assign(process.env, { KAIZEN_GUARD_TEST: '1', KAIZEN_GUARD_WSL: file });
+  t.after(() => { for (const [k, v] of Object.entries(before)) if (v === undefined) delete process.env[k]; else process.env[k] = v; });
+}
+
+test('git for a share folder runs git inside that distribution, on the Linux folder', onlyWindows, (t) => {
+  fakeWsl(t);
+  const r = git(`//wsl.localhost/${DISTRO}/home/Me`, ['ls-files', '-z'], { timeout: TIMEOUT });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(JSON.parse(r.stdout), ['-d', DISTRO, '--exec', 'git', '-C', '/home/Me', ...NO_DAEMON, 'ls-files', '-z']);
+});
+
+test('git starts nothing for a share path it cannot map, and reports wsl\'s own failure as an error', onlyWindows, (t) => {
+  fakeWsl(t, { status: -1 });
+  const unmapped = git(`\\\\wsl.localhost\\${DISTRO}`, ['status'], { timeout: TIMEOUT });
+  assert.ok(unmapped.error);
+  assert.equal(unmapped.status, null);
+  assert.ok(git(`\\\\wsl.localhost\\${DISTRO}\\x`, ['status'], { timeout: TIMEOUT }).error);
+});
+
+test('git for a folder outside the share does not start wsl', (t) => {
+  fakeWsl(t, { answer: 'wsl was started' });
+  const repo = makeRepo(scratch(t), 'repo');
+  assert.equal(sameDir(path.resolve(git(repo, ['rev-parse', '--show-toplevel'], { timeout: TIMEOUT }).stdout.trim())), sameDir(repo));
+});
+
+test('repoOf on the share gives the top back as a share path, under the host the folder was named with', onlyWindows, (t) => {
+  fakeWsl(t, { answer: '/home/Me/Repo\n' });
+  for (const host of ['wsl.localhost', 'wsl$']) {
+    assert.deepEqual(repoOf(`\\\\${host}\\${DISTRO}\\home\\Me\\Repo\\sub`, { timeout: TIMEOUT }), { top: `\\\\${host}\\${DISTRO}\\home\\Me\\Repo` });
+  }
+});
+
+for (const [status, expected] of [[128, { none: true }], [1, { failed: true }], [-1, { failed: true }]]) {
+  test(`repoOf on the share with no .git above: git inside WSL exiting ${status} gives ${JSON.stringify(expected)}`, onlyWindows, (t) => {
+    fakeWsl(t, { answer: '', status });
+    assert.deepEqual(repoOf(`\\\\wsl.localhost\\${DISTRO}\\home\\loose`, { timeout: TIMEOUT }), expected);
+  });
+}
+
+test('repoOf on a share path that cannot be mapped is failed', onlyWindows, () => {
+  assert.deepEqual(repoOf(`\\\\wsl.localhost\\${DISTRO}`, { timeout: TIMEOUT }), { failed: true });
+});
+
+test('shellTargets: the `$` of the wsl$ share host is part of the name, not a variable', () => {
+  assert.deepEqual(shellTargets('echo hi > //wsl$/Ubuntu/home/a.txt'), ['//wsl$/Ubuntu/home/a.txt']);
+  assert.deepEqual(shellTargets("echo hi | tee '\\\\wsl$\\Ubuntu\\home\\a.txt'"), ['\\\\wsl$\\Ubuntu\\home\\a.txt']);
+  assert.deepEqual(shellTargets('echo hi > //wsl$/Ubuntu/$DIR/a.txt'), []);
+  assert.deepEqual(shellTargets('echo hi > //wsl$HOST/a.txt'), []);
 });

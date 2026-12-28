@@ -1531,8 +1531,10 @@ const GUARD_MATCHER = {
   'surface-guard': 'Write|Edit|MultiEdit|NotebookEdit',
 };
 const guardScript = (target, name) => `${target}/kaizen/hooks/${name}/${name}.mjs`;
+// A search walks folders, on a slow share too, so sensitive-path-guard has twice the hook timeout of the other guards.
+const guardTimeout = (name) => (name === 'sensitive-path-guard' ? 30 : 15);
 
-test('install wires each guard with onFailure block, a 15 s timeout and its matcher, and writes guards.json (log mode, codex-guard and publish-guard enforce)', async () => {
+test('install wires each guard with onFailure block, its hook timeout and its matcher, and writes guards.json (log mode, codex-guard and publish-guard enforce)', async () => {
   const root = fakeRoot();
   const { target } = profile();
   write(`${target}/settings.json`, settingsText(SETTINGS));
@@ -1542,7 +1544,7 @@ test('install wires each guard with onFailure block, a 15 s timeout and its matc
   for (const [name, matcher] of Object.entries(GUARD_MATCHER)) {
     const groups = s.hooks.PreToolUse.filter((g) => g.hooks.some((h) => h.command.includes(`/hooks/${name}/`)));
     assert.equal(groups.length, 1, name);
-    assert.deepEqual(groups[0], { matcher, hooks: [{ type: 'command', command: `node "${guardScript(target, name)}"`, timeout: 15, onFailure: 'block' }] }, name);
+    assert.deepEqual(groups[0], { matcher, hooks: [{ type: 'command', command: `node "${guardScript(target, name)}"`, timeout: guardTimeout(name), onFailure: 'block' }] }, name);
     assert.ok(manifestOf(target).hooks.some((h) => h.command === groups[0].hooks[0].command), name);
   }
   // guards.json is the shipped default as it is; a guard without an entry runs in log mode.
@@ -1667,7 +1669,7 @@ test('a reinstall moves guard entries to the snippet timeout and prints hook upd
   const plan = await step(root, ['--target', target, '--plan'], 1);
   assert.equal(plan.code, 0, plan.out + plan.err);
   const updates = plan.out.split('\n').filter((l) => l.startsWith('hook update '));
-  assert.deepEqual(updates.sort(), Object.keys(GUARD_MATCHER).map((name) => `hook update PreToolUse node "${guardScript(target, name)}" timeout 5 -> 15`).sort());
+  assert.deepEqual(updates.sort(), Object.keys(GUARD_MATCHER).map((name) => `hook update PreToolUse node "${guardScript(target, name)}" timeout 5 -> ${guardTimeout(name)}`).sort());
   assert.equal(read(settingsFile), before, '--plan writes nothing');
 
   const applied = await step(root, yes(target), 2);
@@ -1676,7 +1678,7 @@ test('a reinstall moves guard entries to the snippet timeout and prints hook upd
   const now = json(settingsFile);
   for (const name of Object.keys(GUARD_MATCHER)) {
     const groups = now.hooks.PreToolUse.filter((g) => g.hooks.some((h) => h.command.includes(`/hooks/${name}/`)));
-    assert.deepEqual(groups, [{ matcher: GUARD_MATCHER[name], hooks: [{ type: 'command', command: `node "${guardScript(target, name)}"`, timeout: 15, onFailure: 'block' }] }], name);
+    assert.deepEqual(groups, [{ matcher: GUARD_MATCHER[name], hooks: [{ type: 'command', command: `node "${guardScript(target, name)}"`, timeout: guardTimeout(name), onFailure: 'block' }] }], name);
   }
   assert.deepEqual(now.hooks.PreToolUse.at(-1), { matcher: 'Bash', hooks: [{ type: 'command', command: 'echo owner', timeout: 7 }] });
   assert.equal(now.hooks.InstructionsLoaded[0].hooks[0].timeout, 7);

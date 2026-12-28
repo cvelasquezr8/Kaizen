@@ -17,6 +17,9 @@ import { tokenClass } from '../lib/token-shapes.mjs';
 enablePathCache(); // a guard process lives for one tool call, so the cache cannot go stale across calls; it skips the repeated realpath of shared prefixes
 
 const MAX_ENTRIES = 20000;
+// The time the folder walks of one call may take, well inside the guard budget: a slow disk (a network or WSL share) must leave the
+// guard time to answer before the hook timeout.
+const WALK_MS = 6000;
 const SKIP_DIRS = new Set(['.git', 'node_modules']);
 const FILE_TOOLS = { Read: ['file_path'], Write: ['file_path'], Edit: ['file_path'], NotebookEdit: ['notebook_path', 'file_path'] };
 const LISTERS = new Set(['ls', 'dir', 'gci', 'get-childitem', 'tree', 'find', 'test', '[', '[[', 'stat', 'test-path']); // names, not contents
@@ -53,18 +56,20 @@ const searched = (rel, globs) => {
 };
 
 // Every file under root that a recursive search would read and that path-policy marks sensitive. No cache: it runs on
-// every search. { hits: [relative paths], tooMany }.
-function sensitiveInside(root, globs, skipDirs = [], deadline = Infinity) {
+// every search. { hits: [relative paths], tooMany }. Past walkEnd no further folder is read; inside a folder that and the guard
+// deadline are looked at every 256 entries, so one big folder cannot pass them by much.
+function sensitiveInside(root, globs, skipDirs, walkEnd, deadline) {
   const hits = [];
   const skip = skipDirs.map(globRe);
   let seen = 0;
   for (const stack = ['']; stack.length;) {
     const rel = stack.pop();
+    if (Date.now() > walkEnd) return { hits, tooMany: true };
     let entries;
     try { entries = fs.readdirSync(rel ? `${root}/${rel}` : root, { withFileTypes: true }); } catch { continue; } // unreadable: nothing to search either
     for (const e of entries) {
       if (++seen > MAX_ENTRIES) return { hits, tooMany: true };
-      if (seen % 256 === 0 && Date.now() > deadline) return { hits, tooMany: true }; // out of time budget: the same answer as too many entries
+      if (seen % 256 === 0 && Date.now() > Math.min(walkEnd, deadline)) return { hits, tooMany: true }; // out of time: the same answer as too many entries
       const r = rel ? `${rel}/${e.name}` : e.name;
       if (e.isDirectory()) { if (!SKIP_DIRS.has(e.name) && !skip.some((re) => re.test(e.name))) stack.push(r); } else if (sensitiveKind(`${root}/${r}`, { real: false }) && searched(r, globs)) hits.push(r);
     }
@@ -106,9 +111,11 @@ function analyze(ctx) {
   const sensitiveFile = (subject) => add('sensitive-file', 'deny', 'The call reads or writes a sensitive file (environment file, key, credential or SSH folder).', 'use the .env.example template, ask the owner for the value, or name a non-secret path.', { subject });
 
   // Directory search: `root` is where the search starts; globs and skipDirs are the call's own exclusions.
+  let walkEnd; // set by the first folder of the call: all of them share the walk time
   const folder = (root, globs, skipDirs, ignoreAware) => {
     if (!isDir(root)) return;
-    const walk = sensitiveInside(root, globs, skipDirs, ctx.deadline ?? Infinity);
+    walkEnd ??= Date.now() + WALK_MS;
+    const walk = sensitiveInside(root, globs, skipDirs, walkEnd, ctx.deadline ?? Infinity);
     const hits = ignoreAware && walk.hits.length ? notIgnored(root, walk.hits, ctx.deadline ?? Infinity) : walk.hits;
     if (hits.length) add('sensitive-folder', 'deny', 'The search would read a sensitive file inside the folder.', `search a narrower path or add a glob that skips it (for example "!${hits[0]}").`, { subject: `${root}/${hits[0]}` });
     else if (walk.tooMany) add('search-too-large', 'ask', `The folder holds more than ${MAX_ENTRIES} entries: the guard cannot check it.`, 'search a narrower path.');

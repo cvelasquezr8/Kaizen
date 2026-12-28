@@ -16,7 +16,7 @@
       {
         "matcher": "Read|Write|Edit|NotebookEdit|Grep|Glob|Bash|PowerShell",
         "hooks": [
-          { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/sensitive-path-guard/sensitive-path-guard.mjs\"", "timeout": 15, "onFailure": "block" }
+          { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/sensitive-path-guard/sensitive-path-guard.mjs\"", "timeout": 30, "onFailure": "block" }
         ]
       },
       {

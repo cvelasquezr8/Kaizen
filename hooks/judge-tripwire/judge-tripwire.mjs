@@ -15,7 +15,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { home, transcriptDigest } from '../../tools/judge/judge.mjs';
-import { NO_DAEMON, git, repoOf, sameDir, writtenFiles } from '../lib/written-repos.mjs';
+import { git, pathKey, repoOf, writtenFiles } from '../lib/written-repos.mjs';
 
 // The auditors read the answer keys on purpose, so their runs are never checked.
 const AUDITORS = new Set(['validator', 'finding-verifier', 'review-validator']);
@@ -32,7 +32,9 @@ const warn = (text) => { try { fs.writeSync(2, `judge-tripwire: ${text}\n`); } c
 // The other untracked files belong to someone else (another session, an earlier run): the agent could not have copied a key into them.
 function diffRepo(dir, diff, untracked, wrote) {
   // A repo without commits has no HEAD to diff against: use the empty tree, so everything in the index counts as added.
-  let base = git(dir, ['rev-parse', '--verify', '-q', 'HEAD'], { timeout: budget }).status === 0 ? 'HEAD' : null;
+  const head = git(dir, ['rev-parse', '--verify', '-q', 'HEAD'], { timeout: budget });
+  if (head.error) return 'git diff failed'; // git did not answer: not the same as "no commit yet"
+  let base = head.status === 0 ? 'HEAD' : null;
   if (!base) {
     const empty = git(dir, ['hash-object', '-t', 'tree', '--stdin'], { timeout: budget, input: '' });
     if (empty.status !== 0) return 'git diff failed';
@@ -41,12 +43,12 @@ function diffRepo(dir, diff, untracked, wrote) {
   const fd = fs.openSync(diff, 'a'); // to a file, not a pipe: a large diff must not hit a buffer limit
   let d;
   try {
-    d = spawnSync('git', [...NO_DAEMON, 'diff', '--text', base, '--no-ext-diff'], { cwd: dir, stdio: ['ignore', fd, 'ignore'], timeout: budget });
+    d = git(dir, ['diff', '--text', base, '--no-ext-diff'], { stdio: ['ignore', fd, 'ignore'], timeout: budget });
   } finally { fs.closeSync(fd); }
   if (d.error || d.status !== 0) return 'git diff failed';
   const others = git(dir, ['ls-files', '--others', '--exclude-standard', '-z'], { timeout: budget, maxBuffer: 64 * 1024 * 1024 });
   if (others.error || others.status !== 0) return 'git ls-files failed';
-  untracked.push(...others.stdout.split('\0').filter(Boolean).map((name) => path.join(dir, name)).filter((full) => wrote.has(sameDir(path.resolve(full)))));
+  untracked.push(...others.stdout.split('\0').filter(Boolean).map((name) => path.join(dir, name)).filter((full) => wrote.has(pathKey(path.resolve(full)))));
   return null;
 }
 
@@ -67,6 +69,7 @@ function check(input, tmp) {
   const untracked = [];
   const seen = new Set();
   const wrote = writtenFiles(transcript, input.cwd);
+  const files = new Set([...wrote.files].map(pathKey));
   for (const dir of [input.cwd, ...wrote.dirs]) {
     const repo = repoOf(dir, { timeout: budget });
     if (repo.failed) return unsure('git repo discovery failed');
@@ -74,9 +77,9 @@ function check(input, tmp) {
       if (dir === input.cwd) return unsure('the cwd is not in a git repo');
       continue; // a written file outside any repo: its content is already in the transcript
     }
-    if (seen.has(sameDir(repo.top))) continue;
-    seen.add(sameDir(repo.top));
-    const failed = diffRepo(repo.top, diff, untracked, wrote.files);
+    if (seen.has(pathKey(repo.top))) continue;
+    seen.add(pathKey(repo.top));
+    const failed = diffRepo(repo.top, diff, untracked, files);
     if (failed) return unsure(failed);
   }
 

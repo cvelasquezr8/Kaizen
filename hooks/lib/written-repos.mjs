@@ -1,6 +1,9 @@
 // Finds the git repos a subagent wrote in, from its transcript, for the SubagentStop hooks (judge-tripwire, worker-report).
 // Every function that runs git takes { timeout, bin } from the caller: the timeout is the caller's own time budget (there is no
 // default here), and bin is the command that replaces `git` (default ["git"]; a test passes a stand-in).
+// A folder on the WSL share is the exception: Windows git refuses the repos there (dubious ownership), so git runs inside that
+// distribution, `wsl -d <distro> --exec git -C <Linux folder> ...`, and no git configuration is changed. A given bin runs as given.
+// KAIZEN_GUARD_WSL=<node script> (tests only, read only with KAIZEN_GUARD_TEST=1) runs `node <script> <same wsl arguments>` instead of wsl.
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -9,14 +12,54 @@ const WRITERS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
 
 // A repo that is not the agent's own must not get a file-system monitor daemon started in it: it would outlive the check and lock the folder.
 export const NO_DAEMON = ['-c', 'core.fsmonitor=false'];
-export const git = (cwd, args, { timeout, bin = ['git'], ...extra } = {}) => spawnSync(bin[0], [...bin.slice(1), ...NO_DAEMON, ...args], { cwd, encoding: 'utf8', timeout, ...extra });
 export const sameDir = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+
+// What a folder on the WSL share (`\\wsl.localhost\<distro>\...` or `\\wsl$\<distro>\...`, either slash, also behind `\\?\UNC\`) is to Linux.
+// null: not on the share. { unmapped: true }: on the share, but with no distribution or no Linux folder to name, or with a `..` that
+// only Linux could resolve. { distro, dir, share }: dir is the Linux folder (letter case kept), share the `\\host\distro` it was named with.
+export function wslPath(p, platform = process.platform) {
+  if (platform !== 'win32') return null;
+  const m = /^\\\\(?:\?\\UNC\\)?(wsl\.localhost|wsl\$)(?:\\(.*))?$/is.exec(p.replaceAll('/', '\\'));
+  if (!m) return null;
+  const [distro, ...rest] = (m[2] ?? '').split('\\');
+  const names = rest.filter(Boolean);
+  if (!distro || !names.length || [distro, ...names].includes('..')) return { unmapped: true };
+  return { distro, dir: `/${names.join('/')}`, share: `\\\\${m[1]}\\${distro}` };
+}
+
+// The key two names of one file compare equal under: the share has two host names, which are one place.
+export function pathKey(p) {
+  const wsl = wslPath(p);
+  return sameDir(wsl?.dir ? `\\\\wsl.localhost\\${wsl.distro}${wsl.dir.replaceAll('/', '\\')}` : p);
+}
+
+// The one place that decides how git is started for a folder.
+export function git(cwd, args, { timeout, bin, ...extra } = {}) {
+  const wsl = bin ? null : wslPath(cwd);
+  const options = { encoding: 'utf8', timeout, ...extra };
+  if (!wsl) {
+    const [program, ...first] = bin ?? ['git'];
+    return spawnSync(program, [...first, ...NO_DAEMON, ...args], { cwd, ...options });
+  }
+  if (wsl.unmapped) return { error: new Error('no Linux folder for this share path'), status: null, stdout: '', stderr: '' };
+  const script = process.env.KAIZEN_GUARD_TEST === '1' ? process.env.KAIZEN_GUARD_WSL : undefined;
+  const r = spawnSync(script ? process.execPath : 'wsl', [...(script ? [script] : []), '-d', wsl.distro, '--exec', 'git', '-C', wsl.dir, ...NO_DAEMON, ...args], options);
+  // A Linux program exits with 0 to 255; wsl's own failure (-1, read as 4294967295) is no answer from git.
+  if (!r.error && r.status > 255) r.error = new Error('wsl failed');
+  return r;
+}
 
 // { top } for the repo that holds the folder, { none } when no repo does, { failed } when git could not tell.
 export function repoOf(dir, opts) {
   const r = git(dir, ['rev-parse', '--show-toplevel'], opts);
-  if (!r.error && r.status === 0 && r.stdout.trim()) return { top: path.resolve(r.stdout.trim()) };
-  if (r.error) return { failed: true };
+  const wsl = opts.bin ? null : wslPath(dir);
+  if (!r.error && r.status === 0 && r.stdout.trim()) {
+    if (!wsl) return { top: path.resolve(r.stdout.trim()) };
+    const top = r.stdout.replace(/\r?\n$/, ''); // a Linux path: back to the share the folder was named with
+    return top.startsWith('/') ? { top: path.resolve(wsl.share + top.replaceAll('/', '\\')) } : { failed: true };
+  }
+  // Inside WSL only git's own fatal exit says "no repository here": any other status may be wsl, or a git that is not installed.
+  if (r.error || (wsl && r.status !== 128)) return { failed: true };
   // Git's message depends on the language, so a `.git` entry in an ancestor folder is the sign that a repo is there and git failed on it.
   for (let d = dir; ; d = path.dirname(d)) {
     if (fs.existsSync(path.join(d, '.git'))) return { failed: true };
@@ -31,13 +74,15 @@ export function repoOf(dir, opts) {
 const TOKEN = String.raw`"[^"]+"|'[^']+'|[^\s;&|<>()"'` + '`' + ']+';
 const REDIRECT = new RegExp(String.raw`>>?\s*(${TOKEN})`, 'g');
 const TEE = new RegExp(String.raw`\btee((?:\s+(?!\d+>)(?:${TOKEN}))+)`, 'g');
+// The `$` of the share host `//wsl$/` starts no variable.
+const SHARE_DOLLAR = /^([\\/]{2}wsl)\$(?=[\\/])/i;
 export function shellTargets(command) {
   const out = [];
   const tokens = [...command.matchAll(REDIRECT)].map((m) => m[1]);
   for (const m of command.matchAll(TEE)) tokens.push(...m[1].match(new RegExp(TOKEN, 'g')).filter((o) => !o.startsWith('-')));
   for (const raw of tokens) {
     const token = raw.replace(/^["']|["']$/g, '');
-    if (token && !/[$`*?~&]/.test(token) && token !== '/dev/null') out.push(token);
+    if (token && !/[$`*?~&]/.test(token.replace(SHARE_DOLLAR, '$1')) && token !== '/dev/null') out.push(token);
   }
   return out;
 }

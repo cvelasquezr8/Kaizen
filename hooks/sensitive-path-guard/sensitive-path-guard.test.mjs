@@ -307,3 +307,63 @@ test('the dot-prefixed login file is denied to file tools, Grep and shells; its 
   assert.equal(silent(await send('Grep', { pattern: 'x', path: L, glob: `!${F}` })), '');
   assert.equal(silent(await send('Grep', { pattern: 'x', path: `${L}/projects` })), '');
 });
+
+// ---- the folder walk of a search has its own time limit ----
+// A clock stand-in (preload): every read of a folder named walk-* moves Date.now on by WALK_SKEW_MS, as a slow share would, with no real
+// wait. It logs one line per such read.
+function slowWalk(skew) {
+  const preload = `${W}/slow-walk.cjs`;
+  fs.writeFileSync(preload, `const fs = require('fs');
+const now = Date.now;
+let skew = 0;
+Date.now = () => now() + skew;
+const readdir = fs.readdirSync;
+fs.readdirSync = (dir, ...rest) => {
+  const entries = readdir(dir, ...rest);
+  if (String(dir).includes('walk-')) { skew += Number(process.env.WALK_SKEW_MS); fs.appendFileSync(process.env.WALK_LOG, dir + '\\n'); }
+  return entries;
+};
+`);
+  const log = path.join(fs.mkdtempSync(path.join(root, 'walk-log-')), 'reads.log');
+  fs.writeFileSync(log, '');
+  return { env: { NODE_OPTIONS: `--require "${preload}"`, WALK_SKEW_MS: String(skew), WALK_LOG: log }, reads: () => fs.readFileSync(log, 'utf8').split('\n').filter(Boolean).length };
+}
+const grep = async (folder, skew) => {
+  const walk = slowWalk(skew);
+  const r = await send('Grep', { pattern: 'x', path: `${W}/${folder}` }, { env: walk.env });
+  return { r, reads: walk.reads() };
+};
+
+test('a folder walk over 6 s stops and answers as a too large search: no further folder is read', async () => {
+  for (const sub of ['a', 'b', 'c', 'd']) put(`walk-deep/${sub}/x.txt`);
+  const slow = await grep('walk-deep', 2500);
+  assert.equal(problem(slow.r, 'ask', 'search-too-large'), '');
+  assert.deepEqual(slow.r.log.map((l) => l.rule), ['search-too-large']);
+  assert.equal(slow.reads, 3, 'the root and two folders: 7.5 s is over the limit');
+  const fast = await grep('walk-deep', 1000);
+  assert.equal(silent(fast.r), '', 'under 6 s the walk is complete');
+  assert.equal(fast.reads, 5);
+});
+
+test('one big folder cannot pass the walk limit by much: the walk stops within a few hundred of its entries', async () => {
+  for (let i = 0; i < 600; i++) put(`walk-big/f${i}.txt`);
+  put('walk-big/zzz.pem'); // listed last
+  const slow = await grep('walk-big', 7000);
+  assert.equal(problem(slow.r, 'ask', 'search-too-large'), '');
+  assert.equal(problem((await grep('walk-big', 0)).r, 'deny', 'sensitive-folder'), '', 'in time the same folder is read in full');
+});
+
+test('a walk over the limit still denies for a sensitive file it had already found', async () => {
+  put('walk-hit/a.pem'); put('walk-hit/sub/x.txt');
+  const slow = await grep('walk-hit', 7000);
+  assert.equal(problem(slow.r, 'deny', 'sensitive-folder'), '');
+  assert.equal(slow.reads, 1);
+});
+
+test('the walk limit is one for the whole call: the folders of one grep share it', async () => {
+  for (const f of ['walk-one/sub/x.txt', 'walk-two/x.txt']) put(f);
+  const walk = slowWalk(4000);
+  const r = await sh(`grep -r x ${W}/walk-one ${W}/walk-two`, { env: walk.env });
+  assert.equal(problem(r, 'ask', 'search-too-large'), '');
+  assert.equal(walk.reads(), 2, 'the second folder is not read');
+});
