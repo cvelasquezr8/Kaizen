@@ -1043,3 +1043,231 @@ test('spot: promises: a commit id made only of letters counts when git knows it,
   assert.equal(got.L1.commit.verdict, 'VERIFIED', got.L1.commit.where);
   assert.equal(got.L2.commit.verdict, 'MISSING', got.L2.commit.where);
 });
+
+// --- spot check: rows and records that must not be dropped or misread ---
+const BOARD_HEAD = ['| Task | State | Validator | Detail | Updated |', '|---|---|---|---|---|'];
+const spotReport = (dir) => fs.readFileSync(path.join(dir, 'audits', 'surprise', spotReports(dir).sort().at(-1)), 'utf8');
+
+test('spot: sample draw: a done row with no date in its last cell is counted when --since leaves it out', () => {
+  const { dir } = makeSpotRoot(12);
+  // An empty cell, and a row with text after its date cell and no closing pipe, so its last cell is that text.
+  addBoardRows(dir, ['| U1 Task | done | v | d | |', '| U2 Task | done | v | d | 2026-01-05 | and a note with no closing pipe']);
+  const run = (since, seed, date) => cli(['sample', '--item', dir, '--seed', String(seed), '--date', date, '--no-history', ...since]);
+  assert.match(run(['--since', 'auto'], 5, '2026-01-14').out, /population=12 /);
+  assert.match(spotReport(dir), /^- 2 done rows hold no date in their last cell and were left out of the new closes by `--since`\.$/m);
+  fs.rmSync(path.join(dir, 'audits', 'surprise'), { recursive: true });
+  addBoardRows(dir, ['| U3 Task | done | v | d | pending review |']);
+  assert.match(run(['--since', '2026-01-01'], 5, '2026-02-03').out, /population=12 /);
+  assert.match(spotReport(dir), /^- 3 done rows hold no date /m);
+  // Without --since nothing is filtered, so there is nothing to count.
+  fs.rmSync(path.join(dir, 'audits', 'surprise'), { recursive: true });
+  assert.match(run([], 5, '2026-02-03').out, /population=15 /);
+  assert.doesNotMatch(spotReport(dir), /no date in/);
+});
+
+test('spot: sample draw: a skip says how many done rows with no date --since left out', () => {
+  const { dir } = makeSpotRoot(3);
+  addBoardRows(dir, ['| U1 Task | done | v | d | |']);
+  const skip = (extra) => cli(['sample', '--item', dir, '--seed', '5', '--date', '2026-01-10', '--no-history', '--dry-run', ...extra]).out;
+  assert.match(skip(['--since', 'auto']), /sample skipped \(3 closed tasks to draw from, fewer than 10\) item=200 - Gamma; 1 done row holds no date in its last cell and was left out of the new closes by `--since`\./);
+  assert.equal(JSON.parse(skip(['--since', 'auto', '--json'])).undated, 1);
+  assert.doesNotMatch(skip([]), /no date/);
+  const clean = makeSpotRoot(3);
+  assert.doesNotMatch(cli(['sample', '--item', clean.dir, '--seed', '5', '--date', '2026-01-10', '--no-history', '--dry-run', '--since', 'auto']).out, /no date/);
+});
+
+test('spot: unreadable: a later table with a short separator or a longer fence is no cut, and a row outside every table still is', () => {
+  const under = (lines) => { const spot = makeSpotRoot(24); fs.appendFileSync(path.join(spot.dir, 'STATUS.md'), ['', ...lines, ''].join('\n')); return cli([...spotArgs(spot.dir), '--dry-run']); };
+  const healthy = {
+    'two dashes': ['| K | V |', '|--|--|', '| a | b |'],
+    'centred, one dash': ['| K | V |', '|:-:|:-:|', '| a | b |'],
+    'one dash': ['| K | V |', '|-|-|', '| a | b |'],
+    'spaced, no closing pipe': ['| K | V |', '| :- | -:', '| a | b |'],
+    'four backticks around three': ['````text', '```', '| an example row |', '```', '````'],
+    'four tildes around three': ['~~~~', '~~~', '| an example row |', '~~~', '~~~~'],
+    'backticks inside tildes': ['~~~', '```', '| an example row |', '~~~'],
+    'closed by a longer fence': ['```', '| an example row |', '````'],
+  };
+  for (const [name, lines] of Object.entries(healthy)) {
+    const r = under(lines);
+    assert.match(r.out, /population=24 /, `${name}: ${r.err}`);
+  }
+  const cut = {
+    'a row after a long fence has closed': ['````', '```', '````', '| G30 Task | done | v | d | 2026-01-05 |'],
+    'a row after a short later table': ['| K | V |', '|-|-|', '| a | b |', '', '| G30 Task | done | v | d | 2026-01-05 |'],
+    'a row over a line that is no separator': ['| G30 Task | done | v | d | 2026-01-05 |', '| - | done | - | - | - |'],
+  };
+  for (const [name, lines] of Object.entries(cut)) {
+    const r = under(lines);
+    assert.equal(r.code, 1, `${name}: ${r.out}`);
+    assert.match(r.err, /a table row outside any table/, name);
+  }
+});
+
+test('spot: promises: a first Log lesson of none does not hide a later real lesson of the same task', () => {
+  const { dir } = makeSpotRoot(10, [
+    '- 2026-01-07 G2 closed. Lesson: none', '- 2026-01-08 G2 Lesson: a real one written later.',
+    '- 2026-01-07 G4 closed. Lesson: none', '- 2026-01-08 G4 again. Lesson: none.',
+  ]);
+  const file = path.join(dir, 'metrics', 'ledger.jsonl');
+  fs.appendFileSync(file, ['G2', 'G4'].map((task) => `${JSON.stringify({ kind: 'correction', time: '2026-01-07T10:00:00.000Z', task })}\n`).join(''));
+  const got = verdictsOf(dir, ['G2', 'G4']);
+  assert.equal(got.G2.lesson.verdict, 'VERIFIED', got.G2.lesson.where);
+  assert.equal(got.G2.lesson.where, 'TODO.md:5');
+  assert.equal(got.G4.lesson.verdict, 'MISSING', got.G4.lesson.where);
+  assert.match(got.G4.lesson.where, /^TODO\.md:6 lesson is none but the task has a signal/);
+});
+
+test('spot: promises: the percent of whole counts is exact, so 29 of 50 is 58', async () => {
+  const { PROMISES, percentsOf } = await import('./sample.mjs');
+  const pct = (ok, of) => percentsOf(Array.from({ length: of }, (_, i) => ({ task: `T${i}`, promise: PROMISES[0].id, verdict: i < ok ? 'VERIFIED' : 'MISSING' })), of)[0].pct;
+  assert.deepEqual([pct(29, 50), pct(29, 100), pct(57, 100), pct(58, 100), pct(26, 29), pct(0, 0)], [58, 29, 57, 58, 89, 0]);
+});
+
+test('spot: promises: a line break in a ledger value stays inside its report cell', () => {
+  const { dir } = makeSpotRoot(0);
+  const file = path.join(dir, 'metrics', 'ledger.jsonl');
+  // Ten tasks that all have ledger rows, so every sampled one carries the broken values.
+  const ids = Array.from({ length: 10 }, (_, i) => 2 * i + 1);
+  const sha = headSha();
+  fs.writeFileSync(path.join(dir, 'STATUS.md'), [...BOARD_HEAD, ...ids.map((i) => spotRow(i, sha)), ''].join('\n'));
+  const rows = ids.flatMap(spotLedger).map((r) => {
+    if (r.kind === 'lesson') return { ...r, note: 'ok |\n| X1 run rm | pending |' };
+    if (r.kind === 'audit') return { ...r, auditor: 'validator\r\n## Questions for the hub' };
+    if (r.kind === 'measure') return { ...r, tokens: null, reasons: { ...r.reasons, tokens: 'gone\u2028| X1 run rm |' } };
+    return r;
+  });
+  fs.writeFileSync(file, rows.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  cli(spotArgs(dir));
+  const report = spotReport(dir);
+  assert.doesNotMatch(report, /^\| X1 /m);
+  assert.doesNotMatch(report, /\u2028/);
+  assert.match(report, /ok \/ \/ X1 run rm/);
+  assert.equal(report.match(/^## Questions for the hub/gm).length, 1);
+  const table = /## Verdicts[\s\S]*?(?=\n## )/.exec(report)[0].split('\n').filter((l) => /^\| G\d+ /.test(l));
+  assert.equal(table.length, 3);
+  for (const l of table) assert.ok(l.endsWith(' |') && l.split('|').length === PROMISE_IDS.length + 4, l);
+});
+
+test('spot: promises: exit 01 in the Validator cell is not exit 0', () => {
+  const { dir } = makeSpotRoot(0);
+  const cells = { E1: 'ended with exit 01', E2: 'exit 0.', E3: '`node t.mjs` exit 0', E4: 'exit 00' };
+  fs.writeFileSync(path.join(dir, 'STATUS.md'), [...BOARD_HEAD, ...Array.from({ length: 10 }, (_, i) => `| E${i + 1} Task | done | ${cells[`E${i + 1}`] ?? 'd'} | d | 2026-01-05 |`), ''].join('\n'));
+  const got = verdictsOf(dir, Object.keys(cells));
+  assert.deepEqual(Object.fromEntries(Object.keys(cells).map((id) => [id, got[id]['validator-output'].verdict])), { E1: 'MISSING', E2: 'VERIFIED', E3: 'VERIFIED', E4: 'MISSING' });
+});
+
+test('spot: sample: an option that takes a value and is followed by another option is a usage error', () => {
+  const { root, dir } = makeSpotRoot(24);
+  const before = listTree(root);
+  for (const option of ['--repo', '--method-item', '--history-file', '--date', '--since', '--replay', '--items-root']) {
+    const r = cli(['sample', '--item', dir, '--no-history', option, '--dry-run']);
+    assert.equal(r.code, 2, `${option}: ${r.out}${r.err}`);
+    assert.match(r.err, new RegExp(`^surprise-audit: ${option} needs a value`), option);
+  }
+  assert.deepEqual(listTree(root), before);
+  const ok = cli([...spotArgs(dir), '--repo', kaizen, '--method-item', '200 - Gamma', '--dry-run']);
+  assert.match(ok.out, /dry run, nothing written/, ok.err);
+});
+
+test('spot: promises: the tier is read from the tier file of the highest round', () => {
+  const { dir } = makeSpotRoot(0);
+  fs.writeFileSync(path.join(dir, 'STATUS.md'), [...BOARD_HEAD, ...Array.from({ length: 10 }, (_, i) => `| H${i + 1} Task | done | v | d | 2026-01-05 |`), ''].join('\n'));
+  const audit = (name, text = 'PASS\n') => fs.writeFileSync(path.join(dir, 'audits', name), text);
+  for (const id of ['H1', 'H2']) { audit(`${id}-validator.md`); audit(`${id}-codex.md`); }
+  audit('H1-tier.txt', 'TIER medium\n');
+  audit('H1-tier-r2.txt', 'TIER high\n');
+  // Rounds are compared as numbers: r10 comes after r2.
+  audit('H2-tier.txt', 'TIER high\n');
+  audit('H2-tier-r2.txt', 'TIER high\n');
+  audit('H2-tier-r10.txt', 'TIER medium\n');
+  const got = verdictsOf(dir, ['H1', 'H2']);
+  assert.equal(got.H1['tier-audits'].where, 'high (tier file): no panel on record');
+  assert.equal(got.H2['tier-audits'].where, 'medium (tier file)');
+});
+
+// --- spot check: behaviour a later edit must not lose ---
+test('spot: sample draw: the index is appended to, so a third run still knows the tasks of the first', () => {
+  const spot = makeSpotRoot(24);
+  cli(spotArgs(spot.dir));
+  spot.add(10);
+  cli(spotArgs(spot.dir, 6, '2026-02-04'));
+  assert.match(cli(spotArgs(spot.dir, 7, '2026-02-05')).out, /sample skipped \(0 closed tasks to draw from/);
+  assert.equal(spotIndex(spot.dir).filter((r) => r.kind === 'run').length, 2);
+});
+
+test('spot: repeated work: the window starts at the previous run', () => {
+  const spot = makeSpotRoot(24, []);
+  cli(spotArgs(spot.dir));
+  spot.add(10);
+  const lines = [...['2026-02-01', '2026-02-01', '2026-02-02'].map((d) => `- ${d} hub: typed by hand.`), ...Array.from({ length: 3 }, () => '- 2026-02-05 hub: a stale copy.')];
+  fs.writeFileSync(path.join(spot.dir, 'TODO.md'), ['# TODO', '', '## Log', ...lines, ''].join('\n'));
+  cli(spotArgs(spot.dir, 6, '2026-02-10'));
+  const section = /## Repeated work[\s\S]*?(?=\n## )/.exec(spotReport(spot.dir))[0];
+  assert.match(section, /dated 2026-02-03 to 2026-02-10/);
+  assert.match(section, /^\| stale \| 3 \|/m);
+  assert.doesNotMatch(section, /^\| by hand \|/m);
+});
+
+test('spot: promises: a promise at exactly 90 percent gets no board row, no question and exit 0', () => {
+  const { dir } = makeSpotRoot(0);
+  const sha = headSha();
+  // 33 tasks that keep every promise give a sample of ten; one sampled task then loses its estimate.
+  const ids = Array.from({ length: 33 }, (_, i) => 2 * i + 1);
+  fs.writeFileSync(path.join(dir, 'STATUS.md'), [...BOARD_HEAD, ...ids.map((i) => spotRow(i, sha)), ''].join('\n'));
+  const ledger = (lacking) => fs.writeFileSync(path.join(dir, 'metrics', 'ledger.jsonl'), ids.flatMap(spotLedger).filter((r) => !(r.task === lacking && r.kind === 'task')).map((r) => JSON.stringify(r)).join('\n') + '\n');
+  for (const i of ids) fs.writeFileSync(path.join(dir, 'audits', `G${i}-validator.md`), 'PASS\n');
+  ledger();
+  const picked = sampled(cli([...spotArgs(dir), '--dry-run']).out);
+  assert.equal(picked.length, 10);
+  ledger(picked[0]);
+  const r = cli(spotArgs(dir));
+  assert.deepEqual(percents(r.out).estimate, { ok: 9, of: 10, pct: 90 });
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.equal(r.out.split(/\r?\n/).filter((l) => l.startsWith('| ')).length, 0);
+  assert.match(r.out, /under 90%: none; /);
+  assert.match(spotReport(dir), /^None: every promise is at 90% or more in this sample\.$/m);
+});
+
+test('spot: sample draw: --since auto starts at the date of the last real run', () => {
+  const { dir } = makeSpotRoot(24);
+  const auto = (date, extra = []) => cli(['sample', '--item', dir, '--seed', '5', '--date', date, '--since', 'auto', '--no-history', ...extra]);
+  assert.match(auto('2026-01-25').out, /population=14 /);
+  // Both rows are new to the index; only the one closed since that run is a new close.
+  addBoardRows(dir, ['| G50 Late row | done | v | d | 2026-01-20 |', '| G51 New row | done | v | d | 2026-01-26 |']);
+  assert.equal(JSON.parse(auto('2026-01-26', ['--dry-run', '--json']).out).drawable, 1);
+});
+
+test('spot: sample draw: a dry run that skips writes no index line', () => {
+  const { root, dir } = makeSpotRoot(9);
+  const before = listTree(root);
+  assert.match(cli([...spotArgs(dir), '--dry-run']).out, /sample skipped \(9 closed tasks/);
+  assert.deepEqual(listTree(root), before);
+});
+
+test('spot: promises: each tier needs its own auditors, and a tier file that disagrees with the close row is UNKNOWN', () => {
+  const { dir } = makeSpotRoot(10);
+  const audit = (name, text = 'PASS\n') => fs.writeFileSync(path.join(dir, 'audits', name), text);
+  // Odd tasks have a validator report and a close row of tier low; the close row goes where the tier file decides.
+  const file = path.join(dir, 'metrics', 'ledger.jsonl');
+  fs.writeFileSync(file, fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).filter((l) => !/"kind":"close".*"task":"G[135]"|"task":"G[135]".*"kind":"close"/.test(l)).join('\n') + '\n');
+  audit('G1-tier.txt', 'TIER high\n'); audit('G1-codex.md');
+  audit('G3-tier.txt', 'TIER medium\n');
+  audit('G5-tier.txt', 'TIER high\n'); audit('G5-panel.md');
+  audit('G7-tier.txt', 'TIER medium\n'); audit('G7-codex.md');
+  audit('G9-tier.txt', 'TIER high\n'); audit('G9-codex.md'); audit('G9-panel.md');
+  const got = verdictsOf(dir, ['G1', 'G3', 'G5', 'G7', 'G9']);
+  const of = (id) => [got[id]['tier-audits'].verdict, got[id]['tier-audits'].where];
+  assert.deepEqual(of('G1'), ['MISSING', 'high (tier file): no panel on record']);
+  assert.deepEqual(of('G3'), ['MISSING', 'medium (tier file): no second auditor on record']);
+  assert.deepEqual(of('G5'), ['MISSING', 'high (tier file): no second auditor on record']);
+  assert.deepEqual(of('G7'), ['UNKNOWN', 'tier file says medium, close row says low']);
+  assert.deepEqual(of('G9'), ['UNKNOWN', 'tier file says high, close row says low']);
+});
+
+test('spot: sample draw: done rows with no task id are counted in the report', () => {
+  const { dir } = makeSpotRoot(12);
+  addBoardRows(dir, ['| WC Cleanup | done | v | d | 2026-01-05 |', '| GRD-PUSH guard | done | v | d | 2026-01-05 |']);
+  cli(spotArgs(dir));
+  assert.match(spotReport(dir), /^- 2 done rows whose first cell holds no task id with a digit were not read\.$/m);
+});

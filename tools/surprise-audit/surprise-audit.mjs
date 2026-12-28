@@ -9,7 +9,7 @@ import crypto from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { record } from '../metrics/ledger.mjs';
-import { MIN_DRAWABLE, ROW_THRESHOLD, Unreadable, assertBoard, autoSince, isMethodItem, logLine, boardRows, buildReport, drawSample, drawable, evaluate, indexPath, leadWindow, loadItem, percentsOf, readIndex, repeatedWork } from './sample.mjs';
+import { MIN_DRAWABLE, ROW_THRESHOLD, Unreadable, assertBoard, autoSince, isMethodItem, logLine, boardRows, buildReport, drawSample, drawable, evaluate, indexPath, leadWindow, loadItem, percentsOf, readIndex, repeatedWork, undatedNote } from './sample.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const KAIZEN = path.resolve(HERE, '..', '..');
@@ -356,11 +356,13 @@ function runCodex(brief, itemDir, rawFile, timeoutMs) {
 function parseArgs(argv) {
   const o = { _: [] };
   const valued = new Set(['--seed', '--items-root', '--item', '--task', '--sample', '--date', '--timeout-min', '--brief', '--verdict', '--vendor', '--now', '--since', '--method-item', '--history-file', '--replay']);
+  // An option is never the value of another: `--repo --dry-run` would write what was asked as a dry run.
+  const valueOf = (i) => { if (i + 1 >= argv.length || argv[i + 1].startsWith('--')) throw new Usage(`${argv[i]} needs a value`); return argv[i + 1]; };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--json' || a === '--dry-run' || a === '--no-history') o[a.slice(2)] = true;
-    else if (a === '--repo') { if (i + 1 >= argv.length) throw new Usage('--repo needs a value'); (o.repo ??= []).push(argv[++i]); }
-    else if (valued.has(a)) { if (i + 1 >= argv.length) throw new Usage(`${a} needs a value`); o[a.slice(2)] = argv[++i]; }
+    else if (a === '--repo') (o.repo ??= []).push(valueOf(i++));
+    else if (valued.has(a)) o[a.slice(2)] = valueOf(i++);
     else if (a.startsWith('--')) throw new Usage(`unknown option: ${a}`);
     else o._.push(a);
   }
@@ -499,7 +501,8 @@ function sample(o) {
     const since = o.since === 'auto' ? autoSince(index, date) : o.since;
     const all = drawable(done, index, ctx);
     const fresh = since ? all.fresh.filter((r) => (/\d{4}-\d\d-\d\d/.exec(r.updated) ?? [''])[0] >= since) : all.fresh;
-    return { dir, ctx, index, fresh, returned: all.returned, n: fresh.length + all.returned.length, repeatedIds, board, boardText };
+    const undated = since ? all.fresh.filter((r) => !/\d{4}-\d\d-\d\d/.test(r.updated)).length : 0;
+    return { dir, ctx, index, fresh, returned: all.returned, n: fresh.length + all.returned.length, repeatedIds, undated, board, boardText };
   };
   const loaded = dirs.map(load).filter(Boolean);
   if (!loaded.length) throw new Usage(`no item with a board (STATUS.md) in ${itemsRootOf(o)}`);
@@ -512,7 +515,7 @@ function sample(o) {
       fs.mkdirSync(path.dirname(indexPath(most.dir)), { recursive: true });
       fs.appendFileSync(indexPath(most.dir), `${JSON.stringify({ kind: 'skip', date, seed, drawable: most.n })}\n`);
     }
-    console.log(o.json ? JSON.stringify({ seed, item: path.basename(most.dir), skipped: true, drawable: most.n }) : `surprise-audit: sample skipped (${most.n} closed tasks to draw from, fewer than ${MIN_DRAWABLE}) item=${path.basename(most.dir)}`);
+    console.log(o.json ? JSON.stringify({ seed, item: path.basename(most.dir), skipped: true, drawable: most.n, undated: most.undated }) : `surprise-audit: sample skipped (${most.n} closed tasks to draw from, fewer than ${MIN_DRAWABLE}) item=${path.basename(most.dir)}${most.undated ? `; ${undatedNote(most.undated)}` : ''}`);
     return 0;
   }
   const it = o.item ? ready[0] : draw(rng, ready);
@@ -530,7 +533,7 @@ function sample(o) {
   let reportName = `SPOT-${date}.md`;
   let text;
   const methodItem = isMethodItem(item, o['method-item']);
-  const build = () => { const rows = boardRows(percents, date, reportName, leads, methodItem); text = buildReport({ date, seed, item, counts: { fresh: it.fresh.length, returned: it.returned.length }, sample: picked, verdicts, percents, leads, window, rows, reportName, skippedIds, repeatedIds: it.repeatedIds, methodItem }).text; return rows; };
+  const build = () => { const rows = boardRows(percents, date, reportName, leads, methodItem); text = buildReport({ date, seed, item, counts: { fresh: it.fresh.length, returned: it.returned.length }, sample: picked, verdicts, percents, leads, window, rows, reportName, skippedIds, repeatedIds: it.repeatedIds, undated: it.undated, methodItem }).text; return rows; };
   let rows = build();
   if (!o['dry-run']) {
     fs.mkdirSync(dir, { recursive: true });

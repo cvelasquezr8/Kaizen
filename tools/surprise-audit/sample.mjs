@@ -48,17 +48,21 @@ export function assertBoard(text, file) {
   const cells = (l) => l.trim().replace(/^\|/, '').replace(/\|$/, '').split(/(?<!\\)\|/).map((c) => c.trim());
   const isRow = (l) => /^\s*\|/.test(l ?? '');
   const isSeparator = (l) => /^\s*\|?\s*:?-{3,}/.test(l ?? '');
+  // A later table may use any delimiter row Markdown takes (`|-|-|`, `|:-:|:-:|`), not only three dashes or more.
+  const isShortSeparator = (l) => /^\s*\|?(\s*:?-+:?\s*\|)+(\s*:?-+:?\s*)?$/.test(l ?? '');
   const head = lines.findIndex((l, i) => isRow(l) && isSeparator(lines[i + 1]) && cells(l)[0] === 'Task' && cells(l)[1] === 'State');
   if (head < 0) throw new Unreadable(`${file}: no board table (a header row that starts with Task | State, then a separator row)`);
   let i = head + 2;
   while (isRow(lines[i])) i++;
   const boardEnd = i;
-  let fenced = false;
+  // A fence closes only on its own character, at least as long as it opened, so a longer fence can quote a shorter one.
+  let fence = '';
   for (; i < lines.length; i++) {
-    if (/^\s*(```|~~~)/.test(lines[i])) { fenced = !fenced; continue; }
-    if (fenced || !isRow(lines[i])) continue;
+    const mark = /^\s*(`{3,}|~{3,})/.exec(lines[i])?.[1];
+    if (mark) { if (!fence) fence = mark; else if (mark.startsWith(fence)) fence = ''; continue; }
+    if (fence || !isRow(lines[i])) continue;
     // A later table of its own (header and separator) is fine; its rows are skipped.
-    if (isSeparator(lines[i + 1])) { i += 2; while (isRow(lines[i])) i++; i--; continue; }
+    if (isSeparator(lines[i + 1]) || isShortSeparator(lines[i + 1])) { i += 2; while (isRow(lines[i])) i++; i--; continue; }
     throw new Unreadable(`${file}:${i + 1}: a table row outside any table; the board table ends at line ${boardEnd}, so the rows after it would not be read`);
   }
 }
@@ -203,12 +207,11 @@ export const PROMISES = [
       const note = typeof l?.note === 'string' ? l.note.trim() : '';
       if (note) return /^none$/i.test(note) && signals.length ? refused(`ledger:${l.n}`) : hit(VERIFIED, `ledger:${l.n} ${note.slice(0, 40)}`, [note, signals]);
       // The Log line must name the task and hold `Lesson:` itself; `Lesson for <other task>:` or a quoted `lessons:`
-      // subject is no lesson of this task.
-      const line = logOf(ctx, row.id).find((x) => /\blesson:/i.test(x.l));
-      if (line) {
-        const said = (/\blesson:\s*([^.;,]*)/i.exec(line.l) ?? ['', ''])[1].trim();
-        return /^none$/i.test(said) && signals.length ? refused(`TODO.md:${line.n}`) : hit(VERIFIED, `TODO.md:${line.n}`, [line.l, signals]);
-      }
+      // subject is no lesson of this task. A "none" does not speak for the task when another of its lines holds a lesson.
+      const lessons = logOf(ctx, row.id).filter((x) => /\blesson:/i.test(x.l));
+      const isNone = (x) => /^none$/i.test((/\blesson:\s*([^.;,]*)/i.exec(x.l) ?? ['', ''])[1].trim());
+      const line = lessons.find((x) => !isNone(x)) ?? lessons[0];
+      if (line) return isNone(line) && signals.length ? refused(`TODO.md:${line.n}`) : hit(VERIFIED, `TODO.md:${line.n}`, [line.l, signals]);
       return hit(MISSING, signals.length ? `no lesson, and the task has a signal (${signals.join(', ')})` : l ? `ledger:${l.n} lesson row has no note, and no Lesson line in the Log` : 'no lesson row and no Lesson line in the Log', [signals]);
     } },
   { id: 'validator-output', label: 'validator output recorded', question: 'Where is the output of the validator of this task?',
@@ -218,13 +221,15 @@ export const PROMISES = [
       const cell = row.text.trim().replace(/^\|/, '').split(/(?<!\\)\|/)[2]?.trim() ?? '';
       // A result in the cell, case-sensitive and by whole word: a lowercase ok, or a word that only holds the letters
       // (bypass, TOKEN, passing), is not one.
-      return cell && /\b(pass|PASS|OK)\b|exit 0|->/.test(cell) ? hit(VERIFIED, `board:${row.line} Validator cell`, [cell]) : hit(MISSING, 'no validator report file and no result in the Validator cell', [cell]);
+      return cell && /\b(pass|PASS|OK)\b|exit 0\b|->/.test(cell) ? hit(VERIFIED, `board:${row.line} Validator cell`, [cell]) : hit(MISSING, 'no validator report file and no result in the Validator cell', [cell]);
     } },
   { id: 'tier-audits', label: 'audits of the risk tier present', question: 'Which audits of its risk tier did this task get, and where are they?',
     check(row, ctx) {
       const files = filesOf(ctx, row.id);
       const auditors = rowsOf(ctx, row.id, KINDS.audit).map((r) => String(r.auditor ?? ''));
-      const tierFile = files.filter((f) => f.startsWith('tier')).at(-1);
+      // The highest round decides. The plain file is round 1, and by name alone it would sort after `-r2`.
+      const round = (f) => Number((/^tier-r(\d+)/.exec(f) ?? [])[1] ?? 1);
+      const tierFile = files.filter((f) => f.startsWith('tier')).sort((a, b) => round(a) - round(b)).at(-1);
       const fromFile = tierFile ? (/TIER (low|medium|high)/.exec(readText(path.join(ctx.itemDir, 'audits', `${row.id}-${tierFile}`)) ?? '') ?? [])[1] : undefined;
       const fromClose = latest(ctx, row.id, KINDS.close)?.tier;
       // No tier on record: medium, as the method says.
@@ -303,7 +308,8 @@ export function percentsOf(verdicts, sampleSize) {
   return PROMISES.map((p) => {
     const ok = verdicts.filter((v) => v.promise === p.id && v.verdict === VERIFIED).length;
     // Rounded down: 26 of 29 is 89 percent, under the threshold, and must not show as 90.
-    return { id: p.id, label: p.label, question: p.question, ok, of: sampleSize, pct: sampleSize ? Math.floor((ok / sampleSize) * 100) : 0 };
+    // Multiplied first: 29 / 50 * 100 is a hair under 58 in floating point and would floor to 57.
+    return { id: p.id, label: p.label, question: p.question, ok, of: sampleSize, pct: sampleSize ? Math.floor((ok * 100) / sampleSize) : 0 };
   });
 }
 
@@ -359,9 +365,14 @@ export function boardRows(percents, date, reportName, leads = [], methodItem = f
   return rows;
 }
 
-const cellOf = (v) => (v.verdict === MISSING ? `${MISSING} ${v.where}` : `${v.verdict} ${v.where}`).replace(/\|/g, '/');
+// `where` can carry free text from a ledger: a pipe or a line break in it would break the table of the report.
+const cellOf = (v) => (v.verdict === MISSING ? `${MISSING} ${v.where}` : `${v.verdict} ${v.where}`).replace(/\|/g, '/').replace(/\s+/g, ' ');
 
-export function buildReport({ date, seed, item, counts, sample, verdicts, percents, leads, window, rows, reportName, skippedIds, repeatedIds = 0, methodItem = false }) {
+// `--since` reads a row's date from its last cell, so a new done row with none there is never a new close. The run
+// says how many it left out.
+export const undatedNote = (n) => `${n === 1 ? '1 done row holds no date in its last cell and was' : `${n} done rows hold no date in their last cell and were`} left out of the new closes by \`--since\`.`;
+
+export function buildReport({ date, seed, item, counts, sample, verdicts, percents, leads, window, rows, reportName, skippedIds, repeatedIds = 0, undated = 0, methodItem = false }) {
   const lines = [
     `# Spot check ${date}: ${item}`,
     '',
@@ -413,6 +424,7 @@ export function buildReport({ date, seed, item, counts, sample, verdicts, percen
     '- Who wrote the work: the records name auditor roles, not the worker beside them.',
     ...(skippedIds ? [`- ${skippedIds} done rows whose first cell holds no task id with a digit were not read.`] : []),
     ...(repeatedIds ? [`- ${repeatedIds} done row${repeatedIds === 1 ? ' repeats' : 's repeat'} a task id of an earlier row; the last row of each id was read.`] : []),
+    ...(undated ? [`- ${undatedNote(undated)}`] : []),
     '',
   ];
   return { name: reportName, text: lines.join('\n') };
