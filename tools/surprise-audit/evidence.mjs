@@ -4,7 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { isInside, sensitiveKind } from '../../hooks/lib/path-policy.mjs';
+import { sensitiveKind } from '../../hooks/lib/path-policy.mjs';
 import { Unreadable } from './sample.mjs';
 
 export const MAX_BYTES = 5 * 1024 * 1024;
@@ -14,8 +14,13 @@ const PLAN_OR_REPORT = /(?:plan|report)[^/]*$/i;
 // sensitiveKind on a path taken as written (nothing on disk is asked) and on one that is already resolved.
 const AS_WRITTEN = { cwd: '/', real: false };
 const RESOLVED = { real: false };
+const UNRESOLVED = 'link that cannot be resolved';
+const NEVER = 'never copied: node_modules, .git or an archived session';
 
-const wholeWord = (word) => new RegExp(`(?<![A-Za-z0-9_])${word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![A-Za-z0-9_])`);
+// The task id and not a longer one: T12 is neither T12-2 nor T12.5, and still ends a sentence.
+const wholeWord = (word) => new RegExp(`(?<![A-Za-z0-9_])${word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![A-Za-z0-9_]|[.-]\\d)`);
+// Both paths are resolved, so they are compared as written: a case-sensitive volume holds folders that differ only in case.
+const within = (root, real) => real === root || real.startsWith(root.endsWith(path.sep) ? root : root + path.sep);
 const slashed = (p) => p.split(path.sep).join('/');
 const isText = (bytes) => !bytes.includes(0);
 
@@ -25,16 +30,60 @@ function barred(rel) {
   return parts.includes('node_modules') || parts.includes('.git') || (parts[0] === 'archived-sessions' && parts.length > 1 && parts.join('/') !== 'archived-sessions/index.md');
 }
 
-// The item-relative paths a board row writes: words with a slash or an extension that stay inside the item.
+// The item-relative paths a board row writes, those that stay inside the item: every backticked span that exists, spaces
+// and all, and in the rest of the row the words with a slash or an extension.
 function rowPaths(itemDir, row) {
   const found = new Set();
-  for (const word of row.match(/[^\s`"'|()[\]{}<>*?,;]+/g) ?? []) {
-    const written = word.replace(/(\.[A-Za-z0-9]+)[:#].*$/, '$1').replace(/[.:!]+$/, '');
-    if (!/[\\/]|\.[A-Za-z0-9]+$/.test(written) || /^(?:[\\/]|[A-Za-z]:)/.test(written)) continue;
+  const trimmed = (piece) => piece.replace(/(\.[A-Za-z0-9]+)[:#].*$/, '$1').replace(/[.:!]+$/, '');
+  const inside = (written) => {
+    if (/^(?:[\\/]|[A-Za-z]:)/.test(written)) return null;
     const rel = path.relative(itemDir, path.resolve(itemDir, written.replace(/\\/g, '/')));
-    if (rel && !path.isAbsolute(rel) && rel.split(path.sep)[0] !== '..') found.add(slashed(rel));
+    return rel && !path.isAbsolute(rel) && rel.split(path.sep)[0] !== '..' ? slashed(rel) : null;
+  };
+  const rest = row.replace(/`([^`]+)`/g, (span, text) => {
+    const rel = inside(trimmed(text.trim()));
+    if (!rel || !fs.existsSync(path.join(itemDir, rel))) return span;
+    found.add(rel);
+    return ' ';
+  });
+  for (const word of rest.match(/[^\s`"'|()[\]{}<>*?,;]+/g) ?? []) {
+    const written = trimmed(word);
+    const rel = /[\\/]|\.[A-Za-z0-9]+$/.test(written) && inside(written);
+    if (rel) found.add(rel);
   }
   return [...found];
+}
+
+// What is at an item-relative path, asked of the disk now: null when nothing is there, { dir, real } for what can be
+// copied, { dir, why } for what never is. Throws when it cannot be looked at.
+function lookAt(itemDir, root, rel) {
+  const abs = path.join(itemDir, rel);
+  let stat;
+  let real;
+  try {
+    stat = fs.lstatSync(abs);
+    const link = stat.isSymbolicLink();
+    try {
+      real = fs.realpathSync.native(abs);
+      if (link) stat = fs.statSync(abs);
+    } catch (e) {
+      // A target that is gone or loops. Any other failure leaves unknown what the link leads to.
+      if (!link || !['ENOENT', 'ENOTDIR', 'ELOOP'].includes(e.code)) throw e;
+      return { why: UNRESOLVED };
+    }
+  } catch (e) {
+    if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return null;
+    // Windows answers this for a symlink of a WSL share, which it cannot even describe.
+    if (e.code === 'EISDIR') return { why: UNRESOLVED };
+    throw e;
+  }
+  const dir = stat.isDirectory();
+  const kind = sensitiveKind(rel, AS_WRITTEN) ?? sensitiveKind(real, RESOLVED);
+  if (kind) return { dir, why: `sensitive path (${kind})` };
+  if (!within(root, real)) return { dir, why: 'link that leaves the item' };
+  if (barred(slashed(path.relative(root, real)))) return { dir, why: NEVER };
+  if (!dir && stat.size > MAX_BYTES) return { dir, why: 'over 5 MB' };
+  return { dir, real };
 }
 
 // Lists what the copy of one task's evidence holds, by item-relative paths, without copying anything:
@@ -47,36 +96,17 @@ export function planEvidence(itemDir, task, row) {
   const left = new Map();
   const broken = new Map();
 
-  // What is at an item-relative path: null when nothing there is evidence, else whether it is a folder and where it
-  // really lies. tell says whether leaving it out is worth a line in the brief.
-  const look = (rel, tell = () => true) => {
+  // lookAt for the listing: what is left out is noted, and null is returned for whatever is not evidence. tell says whether
+  // leaving it out is worth a line in the brief; a link nobody can follow always is. What is never copied is a line only
+  // under a path that was asked for by name.
+  const look = (rel, { tell = () => true, asked = false } = {}) => {
     if (barred(rel)) return null;
-    const abs = path.join(itemDir, rel);
-    let stat;
-    let real;
-    try {
-      stat = fs.lstatSync(abs);
-      const link = stat.isSymbolicLink();
-      try {
-        real = fs.realpathSync.native(abs);
-        if (link) stat = fs.statSync(abs);
-      } catch (e) {
-        if (!link) throw e;
-        left.set(rel, 'link that cannot be resolved');
-        return null;
-      }
-    } catch (e) {
-      if (e.code !== 'ENOENT' && e.code !== 'ENOTDIR') broken.set(rel, e.code ?? e.message);
-      return null;
-    }
-    const dir = stat.isDirectory();
-    const out = (why) => { if (tell(rel, dir)) left.set(dir ? `${rel}/` : rel, why); return null; };
-    const kind = sensitiveKind(rel, AS_WRITTEN) ?? sensitiveKind(real, RESOLVED);
-    if (kind) return out(`sensitive path (${kind})`);
-    if (!isInside(real, root, RESOLVED)) return out('link that leaves the item');
-    if (barred(slashed(path.relative(root, real)))) return null;
-    if (!dir && stat.size > MAX_BYTES) return out('over 5 MB');
-    return { dir, real };
+    let at;
+    try { at = lookAt(itemDir, root, rel); } catch (e) { broken.set(rel, e.code ?? e.message); return null; }
+    if (!at?.why) return at;
+    if (at.why === UNRESOLVED) left.set(rel, at.why);
+    else if ((at.why !== NEVER || asked) && tell(rel, at.dir)) left.set(at.dir ? `${rel}/` : rel, at.why);
+    return null;
   };
 
   const list = (rel) => {
@@ -89,12 +119,12 @@ export function planEvidence(itemDir, task, row) {
   // Every file at or under a path. Links are followed while they stay in the item; above holds the real folders of the
   // current branch, so a link that loops ends. A plain file the search does not want is not even looked at: on a network
   // share each look is slow.
-  const wanted = (entry, search) => !entry.isFile() || !search.name || search.name.test(entry.name);
+  const wanted = (rel, entry, search) => !entry.isFile() || !search.name || search.name(rel);
   const walk = (rel, keep, search = {}, above = new Set([root])) => {
-    const at = look(rel, search.tell);
+    const at = look(rel, search);
     if (!at) return;
     if (!at.dir) keep(rel);
-    else if (!above.has(at.real)) for (const e of list(rel)) if (wanted(e, search)) walk(`${rel}/${e.name}`, keep, search, new Set(above).add(at.real));
+    else if (!above.has(at.real)) for (const e of list(rel)) if (wanted(`${rel}/${e.name}`, e, search)) walk(`${rel}/${e.name}`, keep, search, new Set(above).add(at.real));
   };
   const add = (rel) => files.add(rel);
   const addNamed = (rel) => { files.add(rel); named.add(rel); };
@@ -110,23 +140,41 @@ export function planEvidence(itemDir, task, row) {
     if (isText(bytes)) add(rel);
     else left.set(rel, 'not a text file');
   };
-  if (look('audits')) for (const { name } of list('audits')) if (name.startsWith(`${task}-`)) walk(`audits/${name}`, addText);
+  // The task's audit reports, and every plan file beside them: the judge of a plan that several tasks share may not name
+  // this one.
+  const addPlan = (rel) => { addText(rel); if (files.has(rel)) named.add(rel); };
+  if (look('audits')) for (const { name } of list('audits')) {
+    if (name.startsWith(`${task}-`)) walk(`audits/${name}`, addText);
+    else if (/plan/i.test(name)) walk(`audits/${name}`, addPlan);
+  }
 
   walk(task.toLowerCase(), add);
 
   const word = wholeWord(task);
+  // Where a plan or a report of a task is written: a name that says so, the feature documents, the notes at the item root
+  // and what is named after the task.
+  const candidate = (rel) => PLAN_OR_REPORT.test(rel) || /^(?:odd\/.*|[^/]+)\.md$/i.test(rel) || path.posix.basename(rel).startsWith(`${task}-`);
   const addIfItNamesTheTask = (rel) => {
-    if (!PLAN_OR_REPORT.test(rel)) return;
+    // A file already held (the board, the log) is not one more plan of the task.
+    if (!candidate(rel) || (files.has(rel) && !PLAN_OR_REPORT.test(rel))) return;
     let bytes;
     try { bytes = fs.readFileSync(path.join(itemDir, rel)); } catch (e) { broken.set(rel, e.code ?? e.message); return; }
-    if (isText(bytes) && word.test(bytes.toString('utf8'))) addNamed(rel);
+    // No text, so whether it names the task cannot be told.
+    if (!isText(bytes)) left.set(rel, 'not a text file');
+    else if (word.test(bytes.toString('utf8'))) addNamed(rel);
   };
   // The whole item is searched by name, so only what could have matched is listed as left out. The audit reports have
   // their own rule above.
-  const search = { name: PLAN_OR_REPORT, tell: (rel, dir) => dir || PLAN_OR_REPORT.test(rel) };
-  for (const e of list('')) if (e.name.toLowerCase() !== 'audits' && wanted(e, search)) walk(e.name, addIfItNamesTheTask, search);
+  const search = { name: candidate, tell: (rel, dir) => dir || candidate(rel) };
+  for (const e of list('')) if (e.name.toLowerCase() !== 'audits' && wanted(e.name, e, search)) walk(e.name, addIfItNamesTheTask, search);
 
-  for (const rel of rowPaths(itemDir, row)) walk(rel, addNamed);
+  for (const rel of rowPaths(itemDir, row)) {
+    // The row asks for it by name, so that it is not copied is said.
+    if (barred(rel) && fs.existsSync(path.join(itemDir, rel))) left.set(rel, NEVER);
+    walk(rel, addNamed, { asked: true });
+  }
+  // What one rule left out and another one copies is in the copy.
+  for (const rel of files) left.delete(rel);
 
   return {
     files: [...files].sort(),
@@ -141,21 +189,27 @@ export function planEvidence(itemDir, task, row) {
 export function copyEvidence(itemDir, plan, dest) {
   const stop = (rel, why) => new Unreadable(`cannot copy evidence ${path.join(itemDir, rel)}: ${why}`);
   if (plan.broken.length) throw stop(plan.broken[0].rel, plan.broken[0].why);
+  const root = fs.realpathSync.native(itemDir);
   fs.mkdirSync(dest, { recursive: true });
   for (const rel of plan.files) {
     try {
+      // The listing is old by now: what the path leads to and how big it is are asked again right before the read.
+      const at = lookAt(itemDir, root, rel);
+      if (at?.why) throw stop(rel, at.why);
+      const bytes = fs.readFileSync(path.join(itemDir, rel));
+      if (bytes.length > MAX_BYTES) throw stop(rel, 'over 5 MB');
       const to = path.join(dest, rel);
       fs.mkdirSync(path.dirname(to), { recursive: true });
       // Read and written, not copied: the source's attributes must not make the copy hard to remove.
-      fs.writeFileSync(to, fs.readFileSync(path.join(itemDir, rel)));
-    } catch (e) { throw stop(rel, e.code ?? e.message); }
+      fs.writeFileSync(to, bytes);
+    } catch (e) { throw e instanceof Unreadable ? e : stop(rel, e.code ?? e.message); }
   }
 }
 
 // The commits that changed a line of STATUS.md naming the task, each with its hash, date, subject and those added and
-// removed lines; nothing else of the repository's history. Null when there is none to show: no git, no repository, a
-// failure or a time-out.
-export function taskHistory(itemDir, task, { run = spawnSync } = {}) {
+// removed lines; nothing else of the repository's history. Null when there is none to show: a failed call (said on
+// stderr), no commit that names the task, or more than the copy takes of one file (tooBig is called).
+export function taskHistory(itemDir, task, { run = spawnSync, tooBig = () => {} } = {}) {
   const log = ['log', '-p', '-U0', '--no-color', '--no-ext-diff', '--no-textconv', '--no-show-signature', '--date=short', '--format=commit %H %ad %s', '--', 'STATUS.md'];
   const options = { encoding: 'utf8', timeout: 60000, maxBuffer: 256 * 1024 * 1024, windowsHide: true };
   // A WSL share is read by the git of its distro, with an argument array so that no shell expands a path. -C rather than
@@ -164,7 +218,13 @@ export function taskHistory(itemDir, task, { run = spawnSync } = {}) {
   const r = wsl
     ? run('wsl', ['-d', wsl[1], '--exec', 'git', '-C', wsl[2].replace(/\\/g, '/') || '/', ...log], options)
     : run('git', ['-C', itemDir, ...log], options);
-  if (r.error || r.status !== 0) return null;
+  if (r.error || r.status !== 0) {
+    // wsl.exe writes its own messages in UTF-16.
+    const first = String(r.stderr ?? '').replace(/\0/g, '').split(/\r?\n/).find(Boolean);
+    const why = r.error ? r.error.code ?? r.error.message : `exit ${r.status}${first ? `: ${first}` : ''}`;
+    console.error(`surprise-audit: no board history: ${wsl ? 'wsl' : 'git'} failed: ${why}`);
+    return null;
+  }
   const word = wholeWord(task);
   const kept = [];
   let commit = null;
@@ -178,5 +238,9 @@ export function taskHistory(itemDir, task, { run = spawnSync } = {}) {
       kept.push(line);
     }
   }
-  return kept.length ? `${kept.join('\n')}\n` : null;
+  if (!kept.length) return null;
+  const history = `${kept.join('\n')}\n`;
+  if (Buffer.byteLength(history) <= MAX_BYTES) return history;
+  tooBig();
+  return null;
 }

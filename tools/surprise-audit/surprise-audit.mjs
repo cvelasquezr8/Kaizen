@@ -110,7 +110,14 @@ export function parseBoard(text) {
   return rows;
 }
 
-const readBoard = (dir) => { try { return parseBoard(fs.readFileSync(path.join(dir, 'STATUS.md'), 'utf8')); } catch { return []; } };
+// The rows of a folder's board: none when it has no board, an error when the board is there and cannot be read.
+function readBoard(dir) {
+  const file = path.join(dir, 'STATUS.md');
+  try { return parseBoard(fs.readFileSync(file, 'utf8')); } catch (e) {
+    if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return [];
+    throw new Unreadable(`cannot read ${file}: ${e.code ?? e.message}`);
+  }
+}
 // The newest closed tasks first: by the Updated date, then by later board position.
 function recentDone(dir) {
   const done = readBoard(dir).filter((r) => r.state === 'done');
@@ -187,16 +194,20 @@ export function buildBrief(sel, kaizen = KAIZEN) {
   const d = copy?.dir ?? sel.itemDir;
   const auditsDir = path.join(d, 'audits');
   const taskDir = path.join(d, sel.task.toLowerCase());
-  let found;
+  let found = [];
+  let unlisted;
   if (copy) found = copy.files.filter((f) => f.startsWith(`audits/${sel.task}-`)).map((f) => f.slice('audits/'.length));
-  else found = fs.existsSync(auditsDir) ? fs.readdirSync(auditsDir).filter((f) => f.startsWith(`${sel.task}-`)) : [];
+  else {
+    // This brief also replaces the one of a copy that failed, so a folder nobody can list must not stop it.
+    try { found = fs.readdirSync(auditsDir).filter((f) => f.startsWith(`${sel.task}-`)); } catch (e) { if (e.code !== 'ENOENT') unlisted = `cannot be listed: ${e.code}`; }
+  }
   const hasTaskDir = copy ? copy.files.some((f) => f.startsWith(`${sel.task.toLowerCase()}/`)) : fs.existsSync(taskDir);
   const file = (rel) => `${path.join(d, rel)}${!copy || copy.files.includes(rel) ? '' : ' (not in the copy)'}`;
   // The header only has to say which run this is: whoever reads it takes the folder from where the brief lies.
   const meta = { seed: sel.seed, process: sel.process, item: sel.item, itemDir: copy ? undefined : sel.itemDir, task: sel.task, date: sel.date, base: sel.base };
   const history = copy?.history
     ? `- Board history: ${path.join(d, HISTORY_FILE)}, the commits that changed STATUS.md in lines naming ${sel.task}: hash, date, subject and those added and removed lines.`
-    : '- Board history: the history is not available: a check that needs it is answered UNREADABLE.';
+    : `- Board history: the history is not available${copy?.historyWhy ? ` (${copy.historyWhy})` : ''}: a check that needs it is answered UNREADABLE.`;
   return [
     `<!-- surprise-audit ${JSON.stringify(meta)} -->`,
     `# Surprise audit brief: ${entry.name}`,
@@ -220,9 +231,9 @@ export function buildBrief(sel, kaizen = KAIZEN) {
     ...(copy ? ["The paths below are a copy of the item's evidence, taken when this run started: read the copy, not the original folder. The history of the item's repository is not in it: only what the board history line below says.", ''] : []),
     ...(copy ? [`- Board: ${file('STATUS.md')} (row above).`, history] : [`- Board: ${file('STATUS.md')} (row above) and its history (\`git log -p\` in the repo that holds the item, when versioned).`]),
     `- Item log: ${file('TODO.md')}, lines that name ${sel.task}.`,
-    `- Task folder: ${taskDir}${hasTaskDir ? '' : ' (not present)'}${copy ? '' : `, and plan or report files that name ${sel.task}`}.`,
-    ...(copy ? [`- Plan and report files that name ${sel.task}, and the paths the board row writes: ${copy.named.map((f) => path.join(d, f)).join(', ') || 'none'}.`] : []),
-    `- Audit reports: ${auditsDir}${path.sep}${sel.task}-*.md (present: ${found.length ? found.join(', ') : 'none'}).`,
+    `- Task folder: ${taskDir}${hasTaskDir ? '' : copy ? ' (not present or empty)' : ' (not present)'}${copy ? '' : `, and plan or report files that name ${sel.task}`}.`,
+    ...(copy ? [`- Plan and report files (those that name ${sel.task}, and the audit files with "plan" in their name), and the paths the board row writes: ${copy.named.map((f) => path.join(d, f)).join(', ') || 'none'}.`] : []),
+    `- Audit reports: ${auditsDir}${path.sep}${sel.task}-*.md (present: ${unlisted ?? (found.length ? found.join(', ') : 'none')}).`,
     `- Metrics ledger: ${file('metrics/ledger.jsonl')}, rows with "task":"${sel.task}".`,
     `- Memory: \`engram search "${sel.task}"\` when the engram CLI is on PATH, else the memory fallback folder (KAIZEN_MEMORY_DIR).`,
     `- Hook logs: ${path.join(os.homedir(), '.claude', 'kaizen', 'logs')} (*.jsonl).`,
@@ -297,6 +308,9 @@ function reserveBrief(itemDir, date, proc, content) {
   }
 }
 
+// Why the evidence of the UNREADABLE checks could not be opened; empty when none is UNREADABLE.
+const unreadableReasons = (checks) => checks.filter((c) => c.unreadable).map((c) => `check ${c.n} could not be read: ${c.evidence || 'no reason given'}`).join('; ');
+
 // Writes the report, its INDEX row, and on FAIL the escaped ledger row and the board row to print. Returns the exit code.
 function finish(meta, output, vendor, duration, invocation) {
   const entry = CATALOG.find((c) => c.id === meta.process);
@@ -343,8 +357,7 @@ function finish(meta, output, vendor, duration, invocation) {
   fs.appendFileSync(index, `| ${meta.date} | ${meta.seed} | ${meta.process} | ${meta.task} | ${vendor.split(' ')[0]} | ${verdict} | [${file}](${file}) |\n`);
   console.log(`surprise-audit: VERDICT ${verdict} -> ${path.join(dir, file)}`);
   if (verdict === 'ERROR') {
-    const unread = checks.filter((c) => c.unreadable).map((c) => `check ${c.n} could not be read: ${c.evidence}`);
-    console.error(`surprise-audit: ${unread.join('; ') || `the auditor answer is unusable (it needs CHECK 1..${entry.checks.length}, each with evidence, and a VERDICT)`}; no ledger row written`);
+    console.error(`surprise-audit: ${unreadableReasons(checks) || `the auditor answer is unusable (it needs CHECK 1..${entry.checks.length}, each with evidence, and a VERDICT)`}; no ledger row written`);
     return 1;
   }
   if (verdict === 'PASS') return 0;
@@ -429,14 +442,16 @@ function check(dir) {
     const entry = CATALOG.find((c) => (field('Process') ?? '').startsWith(`${c.id} `));
     const out = /^## Auditor output\r?\n\r?\n~~~text\r?\n([\s\S]*?)\r?\n~~~/m.exec(text);
     const verdict = field('Verdict');
+    let unread = '';
     if (!out || !entry) bad('no auditor output section');
     else {
       const parsed = parseVerdict(out[1], entry.checks.length);
+      unread = unreadableReasons(parsed.checks);
       const lines = text.split(/\r?\n/).filter((l) => /^- CHECK \d+: /.test(l)).map((l) => l.slice(2));
       if (parsed.verdict !== verdict) bad(`Verdict ${verdict} is not what the auditor output gives (${parsed.verdict})`);
       if (parsed.verdict !== 'ERROR' && lines.join('\n') !== parsed.checks.map((c) => c.line).join('\n')) bad('CHECK lines differ from the auditor output');
     }
-    if (verdict === 'ERROR') bad('ERROR report: the auditor answer was unusable; run again or remove it');
+    if (verdict === 'ERROR') bad(`ERROR report: ${unread || 'the auditor answer was unusable'}; run again or remove it`);
     const row = `| ${field('Date')} | ${field('Seed')} | ${(field('Process') ?? '').split(' ')[0]} | ${field('Task')} | ${vendor.split(' ')[0]} | ${verdict} | [${f}](${f}) |`;
     const rows = index.split(/\r?\n/).filter((l) => l.includes(`[${f}](${f})`));
     if (rows.length !== 1 || rows[0].trim() !== row) bad('no single INDEX row matching the report');
@@ -590,15 +605,23 @@ function sample(o) {
 async function deepLook(sel, { seed, date, timeoutMin }, scratch) {
   const copyDir = path.join(scratch, 'evidence');
   const plan = planEvidence(sel.itemDir, sel.task, sel.row.text);
-  const history = taskHistory(sel.itemDir, sel.task);
-  const copy = { ...plan, dir: copyDir, history: history !== null };
+  let historyWhy;
+  const history = taskHistory(sel.itemDir, sel.task, { tooBig: () => { historyWhy = 'it is over 5 MB'; } });
+  const copy = { ...plan, dir: copyDir, history: history !== null, historyWhy };
   let brief;
   const base = reserveBrief(sel.itemDir, date, sel.process, (b) => (brief = buildBrief({ ...sel, date, base: b, copy })));
   const meta = { ...sel, date, base };
   console.log(`surprise-audit: seed=${seed} process=${sel.process} item=${sel.item} task=${sel.task}`);
   const briefFile = path.join(surpriseDir(sel.itemDir), `${base}.brief.md`);
-  copyEvidence(sel.itemDir, plan, copyDir);
-  if (history !== null) fs.writeFileSync(path.join(copyDir, HISTORY_FILE), history);
+  // For a brief that outlives the copy: the same one with the item's own paths.
+  const nameTheItem = () => fs.writeFileSync(briefFile, buildBrief({ ...sel, date, base }));
+  try {
+    copyEvidence(sel.itemDir, plan, copyDir);
+    if (history !== null) fs.writeFileSync(path.join(copyDir, HISTORY_FILE), history);
+  } catch (e) {
+    nameTheItem();
+    throw e;
+  }
   const raw = path.join(scratch, 'auditor.md');
   const t0 = Date.now();
   const r = await runCodex(brief, copyDir, raw, timeoutMin * 60e3);
@@ -606,7 +629,7 @@ async function deepLook(sel, { seed, date, timeoutMin }, scratch) {
   if (r.timedOut) { console.error(`surprise-audit: timeout after ${timeoutMin} min; no report written`); return 1; }
   if (r.code === 3) {
     // The stand-in auditor runs in the session, which can open the item, and the copy is gone by then.
-    fs.writeFileSync(briefFile, buildBrief({ ...sel, date, base }));
+    nameTheItem();
     console.log(`surprise-audit: FALLBACK validator ${briefFile}`);
     console.log(`surprise-audit: give that brief to the validator agent, save its answer, then: node ${path.join(HERE, 'surprise-audit.mjs')} report --brief "${briefFile}" --verdict <answer file> --vendor validator`);
     return 3;
@@ -614,7 +637,8 @@ async function deepLook(sel, { seed, date, timeoutMin }, scratch) {
   if (r.code !== 0) { process.stderr.write(r.err); console.error(`surprise-audit: codex-audit exited ${r.code}; no report written`); return 1; }
   const account = (/codex-audit: account=(\S+)/.exec(r.err) ?? [])[1];
   let output = '';
-  try { output = fs.readFileSync(raw, 'utf8'); } catch { /* empty answer is an ERROR report */ }
+  // With no answer the report is an ERROR one; why there is none is said here.
+  try { output = fs.readFileSync(raw, 'utf8'); } catch (e) { console.error(`surprise-audit: the auditor output file could not be read: ${e.code ?? e.message}`); }
   return finish(meta, output, `codex${account ? ` (account=${account})` : ''}`, `${secs} s`, `node ${codexArgs(copyDir, raw).map((a) => (/\s/.test(a) ? `"${a}"` : a)).join(' ')} < ${base}.brief.md`);
 }
 
@@ -666,11 +690,17 @@ async function main(argv) {
     const timeoutMin = o['timeout-min'] === undefined ? 30 : Number(o['timeout-min']);
     if (!(timeoutMin > 0)) throw new Usage(`--timeout-min must be a positive number: ${o['timeout-min']}`);
     const sel = pick({ seed, itemsRoot: itemsRootOf(o), item: o.item, task: o.task, rng });
-    // Build once before reserving a name, so a missing rule heading leaves nothing behind.
-    try { buildBrief({ ...sel, date, base: 'probe' }); } catch (e) { throw new Usage(e.message); }
+    // The rules are read once before a name is reserved, so a missing heading leaves nothing behind. Only the rules: what
+    // cannot be read in the item is no error of the command.
+    try { for (const s of CATALOG.find((c) => c.id === sel.process).sources) readRule(KAIZEN, s); } catch (e) { throw new Usage(e.message); }
     const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'surprise-audit-'));
     // The copy goes with the scratch folder however the run ends.
-    try { return await deepLook(sel, { seed, date, timeoutMin }, scratch); } finally { fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); }
+    try { return await deepLook(sel, { seed, date, timeoutMin }, scratch); } finally {
+      // A leftover process can hold the folder. That is said, and never takes the place of the run's own outcome.
+      try { fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch (e) {
+        console.error(`surprise-audit: the scratch folder stayed, remove it by hand: ${scratch} (${e.code ?? e.message})`);
+      }
+    }
   }
   throw new Usage(cmd ? `unknown command: ${cmd}` : 'no command');
 }

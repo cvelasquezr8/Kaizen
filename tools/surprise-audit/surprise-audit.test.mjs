@@ -5,9 +5,10 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { CATALOG, readRule, mulberry32, nextTime, pick, parseBoard } from './surprise-audit.mjs';
-import { taskHistory } from './evidence.mjs';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { CATALOG, buildBrief, readRule, mulberry32, nextTime, pick, parseBoard } from './surprise-audit.mjs';
+import { MAX_BYTES, copyEvidence, planEvidence, taskHistory } from './evidence.mjs';
+import { Unreadable } from './sample.mjs';
 
 const script = fileURLToPath(new URL('./surprise-audit.mjs', import.meta.url));
 const kaizen = path.resolve(path.dirname(script), '..', '..');
@@ -24,6 +25,7 @@ const FAKE = [
   "const mode = process.env.FAKE_MODE;",
   "if (mode === 'quota') { console.error(\"ERROR: You've hit your usage limit.\"); process.exit(1); }",
   "if (mode === 'crash') { console.error('ERROR: network down'); process.exit(7); }",
+  "if (mode === 'silent') process.exit(0);",
   "if (mode === 'sleep') { fs.writeFileSync(process.env.FAKE_PIDFILE, String(process.pid)); setTimeout(() => process.exit(0), 20000); }",
   "else {",
   "  let brief = ''; try { brief = fs.readFileSync(0, 'utf8'); } catch {}",
@@ -1579,7 +1581,7 @@ test('history: without a repository no history file is made and the brief says w
 });
 
 const RAW_LOG = ['commit aaa 2026-01-02 close', 'diff --git a/STATUS.md b/STATUS.md', 'index 1..2 100644', '--- a/STATUS.md', '+++ b/STATUS.md', '@@ -5 +5 @@ under T12', '-| T12 old |', '+| T12 new |', '@@ -9 +9,2 @@', '-| T123 x |', '+-- a rule about T12', '+| T12.5 |', 'commit bbb 2026-01-03 other T12', 'diff --git a/STATUS.md b/STATUS.md', '@@ -1 +1 @@', '-| T1 |', '+| T1 b |', ''].join('\n');
-const FILTERED_LOG = 'commit aaa 2026-01-02 close\n-| T12 old |\n+| T12 new |\n+-- a rule about T12\n+| T12.5 |\n';
+const FILTERED_LOG = 'commit aaa 2026-01-02 close\n-| T12 old |\n+| T12 new |\n+-- a rule about T12\n';
 function fakeRunner(answer) {
   const calls = [];
   return { calls, run: (...c) => { calls.push(c); return answer; } };
@@ -1661,4 +1663,261 @@ test('unreadable answer: the brief offers UNREADABLE and keeps missing evidence 
   assert.match(brief, /`CHECK n: UNREADABLE - <what and why>`/);
   assert.match(brief, /Missing evidence is FAIL\./);
   assert.doesNotMatch(brief, /Missing or unreadable/);
+});
+
+// --- the deeper look: what is listed, copied and said, one rule at a time, without starting a process where one is not needed ---
+// An item folder of its own, with the given files (their names as text unless a text is given).
+function makeItem(files = {}) {
+  const dir = path.join(tmp, `item-${++n}`);
+  put(dir, 'STATUS.md', 'T12\n');
+  for (const [rel, text] of Object.entries(files)) put(dir, rel, text);
+  return dir;
+}
+// 'junction' needs no privilege on Windows and is an ordinary directory link elsewhere.
+const linkDir = (target, link) => fs.symlinkSync(target, link, 'junction');
+// Makes one fs call fail for the paths that match, as a denied or odd file would on disk.
+function failOn(t, owner, name, match, code) {
+  const real = owner[name];
+  t.mock.method(owner, name, (p, ...rest) => {
+    if (match.test(String(p))) throw Object.assign(new Error(code), { code });
+    return real(p, ...rest);
+  });
+}
+// The environment that loads a module into the tool before it runs, to make one call of it fail or answer.
+function preload(code) {
+  const file = path.join(tmp, `preload-${++n}.mjs`);
+  fs.writeFileSync(file, code);
+  return { NODE_OPTIONS: `--import=${pathToFileURL(file).href}` };
+}
+const reasons = (plan) => plan.left.map((l) => `${l.rel}: ${l.why}`).sort();
+
+test('copy: feature documents, root notes, files named after the task and every plan file of audits/ come along', () => {
+  const found = ['EXCEPTIONS.md', 'hubc/T12-brief.md', 'odd/tasks/panel.md'];
+  const plans = ['audits/PLAN-judge-r1.md', 'audits/shared-plan.txt'];
+  const dir = makeItem({
+    'odd/tasks/panel.md': 'T12\n', 'EXCEPTIONS.md': 'T12\n', 'hubc/T12-brief.md': 'T12\n', 'audits/PLAN-judge-r1.md': 'no id\n', 'audits/shared-plan.txt': 'no id\n',
+    'odd/tasks/other.md': 'T13\n', 'odd/notes.txt': 'T12\n', 'hubc/notes.md': 'T12\n', 'hubc/T12-empty.md': 'no id\n', 'audits/FINAL-REPORT.md': 'T12\n', 'audits/T1-x.md': 'T12\n',
+    'odd/secrets/s.md': 'T12\n', 'odd/big.md': `T12 ${'a'.repeat(MAX_BYTES)}`,
+  });
+  const plan = planEvidence(dir, 'T12', '');
+  assert.deepEqual(plan.files, [...found, ...plans, 'STATUS.md'].sort());
+  assert.deepEqual(plan.named, [...found, ...plans].sort());
+  assert.deepEqual(reasons(plan), ['odd/big.md: over 5 MB', 'odd/secrets/: sensitive path (secrets-folder)']);
+});
+
+test('copy: a path of the board row that is never copied is listed, and no other archived session is', () => {
+  const dir = makeItem({ 'archived-sessions/t12-w/r.md': 'r\n', 'archived-sessions/other/o.md': 'o\n', 'archived-sessions/INDEX.md': 'i\n', 'node_modules/x/a.js': 'a\n', 'docs/d.md': 'd\n' });
+  linkDir(path.join(dir, 'archived-sessions', 't12-w'), path.join(dir, 'kept'));
+  const plan = planEvidence(dir, 'T12', '| `archived-sessions/t12-w/r.md` node_modules/x/a.js kept/r.md archived-sessions/INDEX.md docs/d.md archived-sessions/gone.md |');
+  assert.deepEqual(plan.files, ['STATUS.md', 'archived-sessions/INDEX.md', 'docs/d.md']);
+  assert.deepEqual(plan.left.map((l) => l.rel).sort(), ['archived-sessions/t12-w/r.md', 'kept/r.md', 'node_modules/x/a.js']);
+  for (const l of plan.left) assert.match(l.why, /never copied/, l.rel);
+});
+
+test('copy: a link that lstat refuses with EISDIR is listed as one that cannot be resolved', (t) => {
+  const dir = makeItem({ 't12/a.md': 'a\n', 't12/awk': 'x\n' });
+  failOn(t, fs, 'lstatSync', /[\\/]awk$/, 'EISDIR');
+  const plan = planEvidence(dir, 'T12', '');
+  assert.deepEqual(plan.broken, []);
+  assert.deepEqual(reasons(plan), ['t12/awk: link that cannot be resolved']);
+  assert.deepEqual(plan.files, ['STATUS.md', 't12/a.md']);
+});
+
+test('copy: a backticked path of the board row is taken whole when it exists, else read word by word', () => {
+  const dir = makeItem({ 'docs/Release Notes.md': 'n\n', 'docs/Release/old.md': 'o\n', 'docs/other.md': 'x\n' });
+  const plan = planEvidence(dir, 'T12', '| see `docs/Release Notes.md:12` and `docs/gone.md docs/other.md` |');
+  assert.deepEqual(plan.files, ['STATUS.md', 'docs/Release Notes.md', 'docs/other.md']);
+});
+
+test('run: a scratch folder that cannot be removed is named and the exit code of the run stays', () => {
+  const root = makeRoot();
+  const r = seenRun(root, preload([
+    "import fs from 'node:fs';",
+    'const rm = fs.rmSync;',
+    "fs.rmSync = (p, o) => { if (/surprise-audit-[^\\\\/]*$/.test(String(p))) throw Object.assign(new Error('held'), { code: 'EPERM' }); return rm(p, o); };",
+  ].join('\n')));
+  assert.equal(r.code, 0, r.err);
+  assert.equal(r.stayed.length, 1);
+  assert.ok(r.err.includes(r.stayed[0]) && /EPERM/.test(r.err), r.err);
+});
+
+test('copy: a longer task id is not the task, and an id that ends a sentence is', () => {
+  const dir = makeItem({ 'plans/A-PLAN.md': 'T12-2 and T12.5 only\n', 'plans/B-PLAN.md': 'Closes T12.\n', 'plans/C-PLAN.md': 'the T12-validator file\n' });
+  assert.deepEqual(planEvidence(dir, 'T12', '').named, ['plans/B-PLAN.md', 'plans/C-PLAN.md']);
+});
+
+test('copy: a binary audit file that the board row names is copied and not listed as left out', () => {
+  const dir = makeItem({ 'audits/T12-shot.png': 'PNG\0\0' });
+  const plan = planEvidence(dir, 'T12', '| audits/T12-shot.png |');
+  assert.ok(plan.files.includes('audits/T12-shot.png'));
+  assert.deepEqual(plan.left, []);
+});
+
+test('unreadable answer: a check with no reason says so', () => {
+  const root = makeRoot();
+  const r = cli(runArgs(root), { FAKE_OUT: 'CHECK 1: UNREADABLE\nVERDICT: FAIL\n' });
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.err, /check 1 could not be read: no reason given; no ledger row written/);
+});
+
+test('unreadable answer: check prints why the evidence could not be opened', () => {
+  const root = makeRoot();
+  assert.equal(cli(runArgs(root), { FAKE_OUT: 'AUTO_UNREADABLE' }).code, 1);
+  const c = cli(['check', surpriseDir(root)]);
+  assert.equal(c.code, 1);
+  assert.match(c.out, /ERROR report: check 1 could not be read: TODO\.md: access denied/);
+});
+
+test('copy: a file that grew past 5 MB, or became a link out of the item or a sensitive path, after the listing stops the run', (t) => {
+  const listed = () => {
+    const dir = makeItem({ 'TODO.md': 't\n', 't12/sub/n.md': 'n\n' });
+    return { dir, plan: planEvidence(dir, 'T12', ''), dest: path.join(tmp, `dest-${n}`) };
+  };
+  const stops = (x, rel, why) => assert.throws(() => copyEvidence(x.dir, x.plan, x.dest), (e) => e instanceof Unreadable && e.message.includes(path.join(x.dir, rel)) && e.message.endsWith(why), why);
+  const grown = listed();
+  fs.appendFileSync(path.join(grown.dir, 'TODO.md'), 'a'.repeat(MAX_BYTES));
+  stops(grown, 'TODO.md', 'over 5 MB');
+  for (const [target, why] of [[path.join(tmp, `away-${n}`), 'link that leaves the item'], ['secrets', 'sensitive path (secrets-folder)']]) {
+    const x = listed();
+    const to = path.resolve(x.dir, target);
+    put(to, 'n.md');
+    fs.rmSync(path.join(x.dir, 't12', 'sub'), { recursive: true });
+    linkDir(to, path.join(x.dir, 't12', 'sub'));
+    stops(x, 't12/sub/n.md', why);
+  }
+  // Grown between the look and the read: only the bytes tell.
+  const late = listed();
+  const read = fs.readFileSync;
+  t.mock.method(fs, 'readFileSync', (p, ...rest) => (/TODO\.md$/.test(String(p)) ? Buffer.alloc(MAX_BYTES + 1, 97) : read(p, ...rest)));
+  stops(late, 'TODO.md', 'over 5 MB');
+});
+
+test('copy: a real path that differs from the item folder only in case is outside it', (t) => {
+  const dir = makeItem({ 't12/n.txt': 'n\n' });
+  const real = fs.realpathSync.native;
+  const root = real(dir);
+  const twin = path.join(path.dirname(root), path.basename(root).toUpperCase(), 't12', 'n.txt');
+  t.mock.method(fs.realpathSync, 'native', (p, ...rest) => (/n\.txt$/.test(String(p)) ? twin : real(p, ...rest)));
+  const plan = planEvidence(dir, 'T12', '');
+  assert.deepEqual(reasons(plan), ['t12/n.txt: link that leaves the item']);
+  assert.deepEqual(plan.files, ['STATUS.md']);
+});
+
+test('history: a history over 5 MB is not available', () => {
+  const log = (size) => `commit aaa 2026-01-02 close\ndiff --git a/STATUS.md b/STATUS.md\n@@ -1 +1 @@\n+| T12 ${'a'.repeat(size)} |\n`;
+  let over = 0;
+  const read = (size) => taskHistory(tmp, 'T12', { run: fakeRunner({ status: 0, stdout: log(size) }).run, tooBig: () => over++ });
+  assert.ok(read(100));
+  assert.equal(over, 0);
+  assert.equal(read(MAX_BYTES), null);
+  assert.equal(over, 1);
+});
+
+test('history: the brief says that the history was too large to copy', () => {
+  const root = makeRoot();
+  const r = seenRun(root, preload([
+    "import cp from 'node:child_process';",
+    "import { syncBuiltinESMExports } from 'node:module';",
+    'const run = cp.spawnSync;',
+    "const log = `commit aaa 2026-01-02 close\\n@@ -1 +1 @@\\n+| T12 ${'a'.repeat(6 * 1024 * 1024)} |\\n`;",
+    "cp.spawnSync = (c, ...rest) => (c === 'git' ? { status: 0, stdout: log, stderr: '' } : run(c, ...rest));",
+    'syncBuiltinESMExports();',
+  ].join('\n')));
+  assert.equal(r.code, 0, r.err);
+  assert.ok(!('STATUS-history.txt' in r.seen.files));
+  assert.match(briefOf(root), /history is not available \(it is over 5 MB\): a check that needs it is answered UNREADABLE/);
+});
+
+test('copy: a link whose target cannot be looked at for another reason than being gone or looping stops the run', (t) => {
+  const dir = makeItem({ 'notes/n.md': 'n\n' });
+  fs.mkdirSync(path.join(dir, 't12'));
+  linkDir(path.join(dir, 'notes'), path.join(dir, 't12', 'in'));
+  for (const [code, broken, left] of [['EACCES', ['t12/in'], []], ['ELOOP', [], ['t12/in: link that cannot be resolved']]]) {
+    failOn(t, fs.realpathSync, 'native', /[\\/]in$/, code);
+    const plan = planEvidence(dir, 'T12', '');
+    assert.deepEqual(plan.broken.map((b) => b.rel), broken, code);
+    assert.deepEqual(reasons(plan), left, code);
+    t.mock.restoreAll();
+  }
+});
+
+test('copy: a task folder with nothing to copy is said to be not present or empty', () => {
+  const dir = makeItem();
+  const sel = { seed: 7, process: 'ledger', item: 'i', itemDir: dir, task: 'T12', date: '2026-02-03', base: 'b', row: { line: 1, text: '| T12 |' } };
+  const brief = buildBrief({ ...sel, copy: { dir, files: ['STATUS.md'], named: [], left: [], history: false } });
+  assert.ok(brief.includes(`- Task folder: ${path.join(dir, 't12')} (not present or empty).`), brief);
+});
+
+test('run: a board that is there and cannot be read is an error that names it, not a usage error', () => {
+  const dir = makeItem();
+  fs.rmSync(path.join(dir, 'STATUS.md'));
+  fs.mkdirSync(path.join(dir, 'STATUS.md'));
+  for (const task of ['T12', undefined]) assert.throws(() => pick({ seed: 7, item: dir, task }), (e) => e instanceof Unreadable && e.message.includes(path.join(dir, 'STATUS.md')), String(task));
+});
+
+test('run: an audits folder that cannot be listed stops the run with exit 1 and its path', () => {
+  const root = makeRoot();
+  put(alphaDir(root), 'audits/T12-validator.md');
+  const r = seenRun(root, preload([
+    "import fs from 'node:fs';",
+    'const list = fs.readdirSync;',
+    "fs.readdirSync = (p, o) => { if (/[\\\\/]audits$/.test(String(p))) throw Object.assign(new Error('denied'), { code: 'EPERM' }); return list(p, o); };",
+  ].join('\n')));
+  assert.equal(r.code, 1, r.out + r.err);
+  assert.ok(r.err.includes(`cannot copy evidence ${path.join(alphaDir(root), 'audits')}: EPERM`), r.err);
+  assert.doesNotMatch(r.err, /usage:/);
+  assert.equal(r.seen, null);
+});
+
+test('history: a git or WSL call that fails says why in one line, and an empty history says nothing', (t) => {
+  const said = t.mock.method(console, 'error', () => {});
+  const missing = Object.assign(new Error('spawn git ENOENT'), { code: 'ENOENT' });
+  const share = '//wsl.localhost/Ubuntu/home/u/i';
+  for (const [dir, answer, line] of [
+    [tmp, { error: missing, status: null }, 'surprise-audit: no board history: git failed: ENOENT'],
+    [tmp, { status: 128, stdout: '', stderr: 'fatal: not a git repository\nmore\n' }, 'surprise-audit: no board history: git failed: exit 128: fatal: not a git repository'],
+    [share, { status: 1, stdout: '', stderr: '' }, 'surprise-audit: no board history: wsl failed: exit 1'],
+    [tmp, { status: 0, stdout: '' }, null],
+  ]) {
+    said.mock.resetCalls();
+    assert.equal(taskHistory(dir, 'T12', { run: fakeRunner(answer).run }), null);
+    assert.deepEqual(said.mock.calls.map((c) => c.arguments.join(' ')), line ? [line] : []);
+  }
+});
+
+test('run: an auditor output file that cannot be read says which error it was', () => {
+  const root = makeRoot();
+  const r = cli(runArgs(root), { FAKE_MODE: 'silent' });
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.err, /the auditor output file could not be read: ENOENT/);
+});
+
+test('copy: after a copy failure the brief left behind names the real paths', () => {
+  const root = makeRoot();
+  fs.mkdirSync(path.join(alphaDir(root), 'AUDIT.md'));
+  const r = seenRun(root);
+  assert.equal(r.code, 1, r.out + r.err);
+  const brief = briefOf(root);
+  assert.ok(brief.includes(path.join(alphaDir(root), 'STATUS.md')), brief);
+  assert.doesNotMatch(brief, /surprise-audit-[^\\/]*[\\/]evidence|copy/i);
+});
+
+test('copy: a plan file that is no text, such as UTF-16, is listed as left out', () => {
+  const dir = makeItem({ 'plans/T12-PLAN.md': Buffer.from('\ufeffT12\n', 'utf16le'), 'plans/BOM-PLAN.md': '\ufeffT12\n' });
+  const plan = planEvidence(dir, 'T12', '');
+  assert.deepEqual(plan.named, ['plans/BOM-PLAN.md']);
+  assert.deepEqual(reasons(plan), ['plans/T12-PLAN.md: not a text file']);
+});
+
+test('copy: evidence that could not be looked at stops the copy by name before anything is written', () => {
+  const dir = makeItem();
+  const dest = path.join(tmp, `dest-broken-${n}`);
+  assert.throws(() => copyEvidence(dir, { files: ['STATUS.md'], broken: [{ rel: 't12/x.md', why: 'EACCES' }] }, dest), (e) => e instanceof Unreadable && e.message === `cannot copy evidence ${path.join(dir, 't12/x.md')}: EACCES`);
+  assert.ok(!fs.existsSync(dest));
+});
+
+test('copy: a plan file that cannot be read is evidence that stops the run', (t) => {
+  const dir = makeItem({ 'plans/X-PLAN.md': 'T12\n' });
+  failOn(t, fs, 'readFileSync', /X-PLAN\.md$/, 'EACCES');
+  assert.deepEqual(planEvidence(dir, 'T12', '').broken, [{ rel: 'plans/X-PLAN.md', why: 'EACCES' }]);
 });
