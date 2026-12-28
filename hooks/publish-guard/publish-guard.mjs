@@ -2,8 +2,9 @@
 // `gh pr create` (alias `gh pr new`), `gh pr merge`, `gh release create` and `gh repo create --push` / `gh repo sync` are
 // denied unless the main thread starts the command with the hatch line `# kaizen-allow <rule>: "<the owner's words>"`
 // (the quote is required, and a force push needs the words to say force; a subagent never has a hatch). The rules are
-// not critical: the mode in guards.json applies. It parses the command and never runs it; for an allowlist candidate (a plain push of
-// one folder to origin) it also runs read-only git queries in that folder. See README.md in this folder.
+// not critical: the mode in guards.json applies. A local `git merge` or `git pull` that brings another branch into main, master,
+// develop or developer is held too (rule local-merge). It parses the command and never runs it; for an allowlist candidate (a plain
+// push of one folder to origin) and for a line with a merge or a pull it also runs read-only git queries. See README.md in this folder.
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -11,6 +12,8 @@ import path from 'node:path';
 import { runGuard, ownerQuote } from '../lib/guard-core.mjs';
 import { parse, gitArgs } from '../lib/shell-parse.mjs';
 import { workerPane, workerCheck, workerFinding } from '../lib/worker-role.mjs';
+import { normalizePath } from '../lib/path-policy.mjs';
+import { PROTECTED_BRANCHES, CHDIR, git, gitFolder, checkWslEnv, branchOf, approval } from '../commit-guard/commit-repo.mjs';
 
 const REASONS = {
   push: 'A git push publishes work to a remote, and only the owner decides what is published.',
@@ -261,8 +264,174 @@ function publishing(command, shell, cwd, deadline) {
   // only a push the first reading found can be named by an allowlist entry
   const plainPush = hits.size === 1 && hits.has('push');
   const second = neutralMessages(command, shell);
-  if (second !== command) findings(parse(second, shell), hits);
-  return { hits, ...(plainPush && hits.size === 1 ? pushSubject(parsed, command, shell, cwd, deadline) : {}) };
+  const readings = second === command ? [parsed] : [parsed, parse(second, shell)];
+  if (readings.length > 1) findings(readings[1], hits);
+  return { hits, readings, ...(plainPush && hits.size === 1 ? pushSubject(parsed, command, shell, cwd, deadline) : {}) };
+}
+
+// ---- local-merge: what `git merge` or `git pull` brings into the branch it lands on ----
+const MERGE_REASON = 'A merge or pull into main, master, develop or developer changes a shared branch on this machine, and only the owner decides that.';
+const MERGE_UNKNOWN = 'This merge or pull may land on a protected branch, and the guard cannot read its folder, its branch, its ref or the approved-work list.';
+const MERGE_CAP_MS = 8000; // every git query of the rule shares this time, and stops 3 s before the guard's own deadline
+const HIDDEN = Symbol('a branch or folder only the shell knows');
+const ABSOLUTE = /^(?:[A-Za-z]:[\\/]|[\\/]|~)/;
+// Options whose value is the next word (long names, and the letters that take one at the end of a short bundle).
+const MERGE_VALUES = { long: new Set(['--message', '--file', '--strategy', '--strategy-option', '--into-name', '--cleanup']), short: 'mFsX' };
+const PULL_VALUES = { long: new Set(['--strategy', '--strategy-option', '--depth', '--deepen', '--shallow-since', '--shallow-exclude', '--upload-pack', '--negotiation-tip', '--jobs', '--server-option', '--refmap', '--cleanup']), short: 'sXjo' };
+const NOT_A_BRANCH = /^\.|\/\.|\.\.|[*?[\\]|\/$/; // no branch can be named so: a path such as `.`, `./a` or a glob
+
+// Where in argv the subcommand at `at` has its operands: the words that are neither an option nor the value of one.
+function operands(c, at, values) {
+  const out = [];
+  let plain = false; // after `--`
+  for (let i = at + 1; i < c.argv.length; i++) {
+    const a = c.argv[i];
+    if (plain || a === '-' || !a.startsWith('-')) out.push(i);
+    else if (a === '--') plain = true;
+    else if (a.startsWith('--')) { if (values.long.has(a)) i++; } else {
+      const k = [...a.slice(1)].findIndex((ch) => values.short.includes(ch));
+      if (k >= 0 && k === a.length - 2) i++;
+    }
+  }
+  return out;
+}
+
+// Where in argv a merge or pull names what it brings in; none when it names nothing to judge.
+function brought(c, at) {
+  if (c.argv[at] === 'pull') return operands(c, at, PULL_VALUES).slice(1); // the first operand is the remote
+  if (c.argv.slice(at + 1).some((a) => /^--(abort|quit|continue)$/.test(a))) return [];
+  return operands(c, at, MERGE_VALUES).filter((i) => !/^@\{(u|upstream)\}$/i.test(c.argv[i]));
+}
+
+// readable(), and not the tail of a PowerShell group the parser also reads word by word (`(Get-Content b.txt)`).
+const plain = (c, i) => readable(c, i) && !(c.shell === 'powershell' && c.argv[i].endsWith(')'));
+
+// The branch a `checkout` or `switch` leaves its folder on: a name, null (detached), HIDDEN, or undefined when it switches nothing.
+function switchedTo(c, at) {
+  let created;
+  let detached = false;
+  let tracked = false;
+  const words = [];
+  for (let i = at + 1; i < c.argv.length; i++) {
+    const a = c.argv[i];
+    if (a === '--') { if (i + 1 < c.argv.length) return undefined; break; } // paths follow: the branch stays
+    if (/^(-[bBcC]|--create|--force-create|--orphan)$/.test(a)) created = ++i;
+    else if (a === '--detach' || a === '-d') detached = true;
+    else if (a === '-t' || a.startsWith('--track')) tracked = true;
+    else if (a === '-' || !a.startsWith('-')) words.push(i);
+  }
+  if (created !== undefined) return readable(c, created) ? c.argv[created] : HIDDEN;
+  if (detached) return null;
+  if (words.length !== 1) return undefined; // none, or a tree followed by paths
+  const word = c.argv[words[0]];
+  if (!readable(c, words[0]) || word === '-' || /^@\{-\d+\}$/.test(word)) return HIDDEN;
+  if (/[~^]/.test(word)) return null; // a commit, so the head is detached
+  if (NOT_A_BRANCH.test(word)) return undefined;
+  return tracked ? word.replace(/^(?:refs\/)?(?:remotes\/)?[^/]+\//, '') : word;
+}
+
+// The repository a git command works in: { wsl, dir, env, key }. It throws when the line does not say which one that is.
+function repository(c, at, cwd, lost) {
+  const { dirs, gitDir, workTree } = gitArgs(c.argv);
+  for (let i = 1; i < at; i++) {
+    const a = c.argv[i];
+    if (['-C', '--git-dir', '--work-tree'].includes(a) ? !readable(c, i + 1) : /^--(git-dir|work-tree)=/.test(a) && !readable(c, i)) throw HIDDEN;
+  }
+  const given = { GIT_DIR: gitDir ?? c.env.GIT_DIR, GIT_WORK_TREE: workTree ?? c.env.GIT_WORK_TREE };
+  const env = {};
+  if (c.wsl) {
+    checkWslEnv();
+    if (Object.values(given).some((v) => v !== undefined)) throw new Error('a repository variable or option inside wsl');
+  } else if (lost && !dirs.some((d) => ABSOLUTE.test(d))) throw HIDDEN;
+  const dir = gitFolder(c.wsl, dirs, cwd);
+  for (const [k, v] of Object.entries(given)) {
+    if (v === undefined) continue;
+    if (/[$%`]/.test(v)) throw HIDDEN;
+    env[k] = normalizePath(v, { cwd: dir });
+  }
+  return { wsl: c.wsl, dir, env, key: c.wsl ? `${c.wsl.distro}:${dir}` : dir };
+}
+
+// Whether `word` is the branch's own remote copy (a merge) or its own name (a pull).
+function ownCopy(sub, word, branch, remotes) {
+  if (sub === 'pull') return word.replace(/^\+/, '').split(':')[0].replace(/^(?:refs\/)?heads\//, '') === branch;
+  const upstream = /^(.+)@\{(?:u|upstream)\}$/i.exec(word);
+  if (upstream) return upstream[1] === branch;
+  const name = word.replace(/^(?:refs\/)?remotes\//, '');
+  return name.endsWith(`/${branch}`) && remotes().includes(name.slice(0, -branch.length - 1));
+}
+
+// One merge or pull: 'deny', 'ask' (only words the shell decides could be another branch) or null. `switched` is what an earlier
+// checkout or switch of the line left in that folder. It throws when the repository or the approved-work list cannot be read.
+function mergeInto(c, at, named, repo, switched, end) {
+  if (switched === HIDDEN) return 'ask';
+  if (switched !== undefined && !PROTECTED_BRANCHES.has(switched)) return null;
+  const apart = { program: repo.wsl ? null : findGit() }; // as for a push: a git.exe in the folder never runs
+  const run = (args, okStatus) => {
+    if (Date.now() >= end) throw new Error('out of time');
+    if (!repo.wsl && !apart.program) throw new Error('no git');
+    return git(repo.dir, repo.env, args, okStatus, repo.wsl, end, apart);
+  };
+  const [top, abbrev] = run(['rev-parse', '--show-toplevel', '--abbrev-ref', 'HEAD'], [0, 128]).stdout.split('\n').map((l) => l.trim());
+  if (!top) throw new Error('not a repository');
+  const branch = switched ?? branchOf(run, abbrev);
+  if (!PROTECTED_BRANCHES.has(branch)) return null;
+  const remotes = () => run(['remote']).stdout.split('\n').map((l) => l.trim());
+  const other = named.filter((i) => !plain(c, i) || !ownCopy(c.argv[at], c.argv[i], branch, remotes));
+  if (!other.length || approval(top, branch, repo.wsl) === '') return null;
+  return other.some((i) => plain(c, i)) ? 'deny' : 'ask';
+}
+
+// The verdict of one reading of the line: 'deny' over 'ask' over null. Nothing here throws, and no git process starts for a line
+// that merges and pulls nothing.
+function mergeLine(parsed, cwd, end) {
+  let folder = cwd;
+  let lost = false; // a cd to a folder only the shell knows
+  const switched = new Map(); // folder -> the branch an earlier checkout or switch of the line left there
+  let verdict = null;
+  for (const c of parsed.commands) {
+    if (CHDIR.has(c.name)) {
+      const to = c.wsl ? undefined : c.argv[1]; // a cd inside Linux does not move the Windows folder
+      if (!to) continue;
+      if (!readable(c, 1) || /[$%`]/.test(to)) lost = true;
+      else try {
+        folder = normalizePath(to, { cwd: folder });
+        if (ABSOLUTE.test(to)) lost = false;
+      } catch { lost = true; }
+      continue;
+    }
+    if (c.name !== 'git') continue;
+    const { sub, rest } = gitArgs(c.argv);
+    const merges = sub === 'merge' || sub === 'pull';
+    if (!merges && sub !== 'checkout' && sub !== 'switch') continue;
+    const at = c.argv.length - rest.length - 1;
+    try {
+      if (!merges) {
+        const to = switchedTo(c, at);
+        if (to !== undefined) switched.set(repository(c, at, folder, lost).key, to);
+        continue;
+      }
+      const named = brought(c, at);
+      if (!named.length) continue;
+      const repo = repository(c, at, folder, lost);
+      const found = mergeInto(c, at, named, repo, switched.get(repo.key), end);
+      if (found === 'deny') return found;
+      verdict ??= found;
+    } catch { if (merges) verdict = 'ask'; }
+  }
+  return verdict;
+}
+
+// Every reading of the line (a message can hide what follows it from the first one): 'deny', 'ask' or null.
+function localMerge(readings, cwd, deadline) {
+  const end = Math.min(Date.now() + MERGE_CAP_MS, deadline - 3000);
+  let verdict = null;
+  for (const parsed of readings) {
+    const found = mergeLine(parsed, cwd, end);
+    if (found === 'deny') return found;
+    verdict ??= found;
+  }
+  return verdict;
 }
 
 
@@ -289,12 +458,34 @@ const unlessDenied = (ctx, run) => {
 };
 
 const memo = new WeakMap();
+const read = (ctx) => {
+  if (!memo.has(ctx)) memo.set(ctx, publishing(typeof ctx.input.tool_input?.command === 'string' ? ctx.input.tool_input.command : '', ctx.input.tool_name === 'PowerShell' ? 'powershell' : 'sh', ctx.input.cwd, ctx.deadline));
+  return memo.get(ctx);
+};
+
+// A line the worker rule already denied starts no git query here either.
+const localMergeRule = {
+  name: 'local-merge',
+  hatchValid: ownerQuote,
+  check: (ctx) => {
+    if (workerDecision(ctx)?.check.decision === 'deny') return null;
+    const { cwd } = ctx.input;
+    const verdict = localMerge(read(ctx).readings, typeof cwd === 'string' && cwd ? cwd : process.cwd(), ctx.deadline);
+    return verdict && {
+      verdict,
+      reason: verdict === 'deny' ? MERGE_REASON : MERGE_UNKNOWN,
+      recover: ctx.isMain
+        ? `${verdict === 'ask' ? 'write the folder and the ref as plain text, or ' : ''}ask the owner; with their agreement the main thread may start the command with the line # kaizen-allow local-merge: "<the owner's words>", their own words in quotes.`
+        : 'a subagent never merges into a shared branch: ask the orchestrator, who asks the owner.',
+    };
+  },
+};
+
 const rules = [workerRule, ...Object.entries(REASONS).map(([name, reason]) => ({
   name,
   hatchValid: HATCH[name] ?? ownerQuote,
   check: (ctx) => unlessDenied(ctx, () => {
-    if (!memo.has(ctx)) memo.set(ctx, publishing(typeof ctx.input.tool_input?.command === 'string' ? ctx.input.tool_input.command : '', ctx.input.tool_name === 'PowerShell' ? 'powershell' : 'sh', ctx.input.cwd, ctx.deadline));
-    const { hits, subject, state } = memo.get(ctx);
+    const { hits, subject, state } = read(ctx);
     if (!hits.has(name)) return null;
     return {
       verdict: 'deny',
@@ -308,6 +499,6 @@ const rules = [workerRule, ...Object.entries(REASONS).map(([name, reason]) => ({
         : 'a subagent never publishes: ask the orchestrator, who asks the owner.',
     };
   }),
-}))];
+})), localMergeRule];
 
 runGuard({ name: 'publish-guard', rules });
