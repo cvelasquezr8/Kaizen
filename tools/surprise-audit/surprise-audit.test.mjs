@@ -1950,7 +1950,7 @@ async function judged(rows, { baseline = COVERING, recorded = baseline ? [baseli
   fs.writeFileSync(path.join(dir, 'METRICS-REPORT.md'), '# Metrics report\n');
   const board = parseBoard(text);
   const done = board.filter((r) => r.state === 'done');
-  const ctx = loadItem(dir, { ids: board.map((r) => r.id), commitExists: (h) => commits.includes(h) });
+  const ctx = loadItem(dir, { ids: board.map((r) => r.id), done: done.map((r) => r.id), commitExists: (h) => commits.includes(h) });
   const of = (id) => Object.fromEntries(evaluate(done.find((r) => r.id === id), ctx).map((v) => [v.promise, v]));
   return { dir, ctx, done, of };
 }
@@ -2201,4 +2201,121 @@ test('copy: the auditor gets the report that a Log line of the task cites, and t
   assert.ok(copied(r.seen).includes('audits/T14-validation.md'), copied(r.seen).join(' '));
   const line = briefOf(root).split('\n').find((l) => l.includes('the paths the board row and the Log lines of the task write: '));
   assert.ok(line?.includes(path.join(r.seen.dir, 'audits', 'T14-validation.md')), line);
+});
+
+// --- spot check: shapes of rows, records and cells that must not change what is asked ---
+test('spot: shapes: the rows under a parent are those the sampler reads by id', async () => {
+  const rows = [
+    // A row that only names a task under P1 or P2 is no row under them.
+    doneRow('P1'), doneRow('SA-2026-01-10-1 Review P1-1'),
+    doneRow('P2'), '| P2-1 Task | pending | | d | 2026-01-05 |', doneRow('SA-2026-01-15-memory Surprise audit failed on P2-1'),
+    // A row under its parent stays one with a dotted id, or with another task named in its cell.
+    doneRow('P3'), doneRow('P3-1.2'),
+    doneRow('N-1'), doneRow('N-1-1 Follow-up of the work in T7'),
+  ];
+  const { of } = await judged(rows);
+  for (const id of ['P1', 'P2']) assert.deepEqual(words(of(id), INHERITABLE), all('MISSING'), id);
+  assert.equal(of('P3').commit.where, 'parent of P3-1.2');
+  assert.equal(of('N-1').commit.where, 'parent of N-1-1');
+});
+
+test('spot: shapes: the command takes a done row under a parent however its state is marked, and no row that only names one', () => {
+  const { dir } = makeSpotRoot(9);
+  addBoardRows(dir, ['| G2-1 Child | **Done** | | d | 2026-01-21 |', '| SA-2026-01-10-1 Review G4-1 | done | | d | 2026-01-21 |']);
+  const got = verdictsOf(dir, ['G2', 'G4']);
+  assert.equal(got.G2.auditors.where, 'parent of G2-1');
+  assert.equal(got.G4.auditors.verdict, 'MISSING', got.G4.auditors.where);
+});
+
+test('spot: shapes: a row named like a report of this tool is no parent', async () => {
+  const names = ['SPOT-2026-02-03-2', 'SPOT-2026-02-03-2-1', 'SPOT-2026-02-03-2-R', 'SA-2026-01-15-memory', 'SA-2026-01-15-memory-2', 'P1', 'P1-1'];
+  const { of } = await judged(names.map((id) => doneRow(id)));
+  for (const id of ['SPOT-2026-02-03-2', 'SA-2026-01-15-memory']) assert.deepEqual(words(of(id), INHERITABLE), all('MISSING'), id);
+  assert.deepEqual(words(of('P1'), INHERITABLE), all('EXEMPT'));
+});
+
+test('spot: shapes: an audits folder that cannot be listed is an error with its path and code, and none at all is not', async (t) => {
+  const { loadItem } = await import('./sample.mjs');
+  const { dir } = await judged([doneRow('P1')]);
+  const audits = path.join(dir, 'audits');
+  fs.rmSync(audits, { recursive: true });
+  assert.deepEqual(loadItem(dir).auditFiles, []);
+  fs.writeFileSync(audits, 'a file in place of the folder\n');
+  assert.throws(() => loadItem(dir), (e) => e instanceof Unreadable && e.message === `cannot read ${audits}: ENOTDIR`);
+  failOn(t, fs, 'readdirSync', /[\\/]audits$/, 'EPERM');
+  assert.throws(() => loadItem(dir), (e) => e instanceof Unreadable && e.message === `cannot read ${audits}: EPERM`);
+});
+
+test('spot: shapes: with no good baseline row a damaged one is named by its ledger line', async () => {
+  const { loadItem } = await import('./sample.mjs');
+  const { dir } = await judged([doneRow('G1')], { recorded: [] });
+  const ledger = path.join(dir, 'metrics', 'ledger.jsonl');
+  const good = JSON.stringify({ kind: 'baseline', time: '2026-01-01T00:00:00Z', ...COVERING });
+  const cut = good.slice(0, 50);
+  fs.writeFileSync(ledger, `${cut}\n`);
+  assert.equal(loadItem(dir).rule.why, 'the baseline row at ledger line 1 is damaged');
+  // A good row is judged by, whatever was cut after it.
+  fs.writeFileSync(ledger, `${good}\n${cut}\n`);
+  assert.equal(loadItem(dir).rule.why, undefined);
+});
+
+test('spot: shapes: a commit id in capitals is read as one', async () => {
+  const cells = { C1: 'commit: n/a docs only, ABC1234', C2: 'commit: n/a docs only, ABC1235', C3: 'landed as abc1234', C4: 'commit: n/a docs only' };
+  const { of } = await judged(Object.entries(cells).map(([id, d]) => doneRow(id, d)), { commits: ['abc1234'] });
+  assert.deepEqual(Object.keys(cells).map((id) => of(id).commit.verdict), ['VERIFIED', 'UNKNOWN', 'VERIFIED', 'EXEMPT']);
+  assert.match(of('C1').commit.where, /^board:\d+ abc1234$/);
+});
+
+test('spot: shapes: every hash word of a row is tried, however many there are', async () => {
+  const absent = Array.from({ length: 12 }, (_, i) => `abcde${10 + i}`).join(' ');
+  const { of } = await judged([doneRow('C1', `${absent} fedcb99`), doneRow('C2', absent)], { commits: ['fedcb99'] });
+  assert.deepEqual([of('C1').commit.verdict, of('C2').commit.verdict], ['VERIFIED', 'UNKNOWN']);
+});
+
+test('spot: shapes: commit: n/a is read through markup, and a full stop right behind it is no reason', async () => {
+  const cells = {
+    C1: 'commit: n/a. Validator PASS', C2: '**commit:** n/a docs only', C3: '**commit: n/a** docs only', C4: '\`commit: n/a\` docs only',
+    C5: 'commit: n/a, docs only', C6: 'commit: n/a, audits: validator', C7: '**commit:** n/a. Docs only', C8: 'commit: **n/a** docs only',
+  };
+  const { of } = await judged(Object.entries(cells).map(([id, d]) => doneRow(id, d)));
+  assert.deepEqual(Object.fromEntries(Object.keys(cells).map((id) => [id, of(id).commit.verdict])), { C1: 'MISSING', C2: 'EXEMPT', C3: 'EXEMPT', C4: 'EXEMPT', C5: 'EXEMPT', C6: 'EXEMPT', C7: 'MISSING', C8: 'EXEMPT' });
+});
+
+test('spot: shapes: a row the metrics rule reads as another task is not asked for its numbers', async () => {
+  const { of } = await judged([doneRow('SA-2026-01-15-1 Review on T2'), doneRow('T2')]);
+  assert.deepEqual(words(of('SA-2026-01-15-1'), RULED), all('EXEMPT'));
+  for (const p of RULED) assert.equal(of('SA-2026-01-15-1')[p].where, 'the metrics rule reads this row as T2', p);
+  assert.equal(of('SA-2026-01-15-1').commit.verdict, 'MISSING');
+  assert.deepEqual(words(of('T2'), RULED), all('MISSING'));
+});
+
+test('spot: shapes: the report does not call a promise that was not asked a kept one', async () => {
+  const { PROMISES, percentsOf, buildReport } = await import('./sample.mjs');
+  const none = (skipped) => {
+    const verdicts = PROMISES.map((p) => ({ task: 'T1', promise: p.id, verdict: skipped.includes(p.id) ? 'EXEMPT' : 'VERIFIED', where: 'x' }));
+    const { text } = buildReport({ date: '2026-02-03', seed: 1, item: 'x', counts: { fresh: 1, returned: 0 }, sample: [{ id: 'T1', line: 3 }], verdicts, percents: percentsOf(verdicts), leads: [], window: { from: 'a', to: 'b' }, rows: [], reportName: 'r.md', skippedIds: 0 });
+    return /^None: .*sample\.$/m.exec(text)?.[0];
+  };
+  assert.equal(none([]), 'None: every promise is at 90% or more in this sample.');
+  assert.equal(none(['tokens']), 'None: every promise asked is at 90% or more in this sample.');
+  assert.equal(none(PROMISES.map((p) => p.id)), 'None: no promise was asked of this sample.');
+});
+
+test('spot: shapes: the JSON output gives no percent for a promise asked of no task', () => {
+  const { dir } = makeSpotRoot(10);
+  fs.rmSync(path.join(dir, 'metrics', 'gate-baseline.json'));
+  const got = Object.fromEntries(JSON.parse(cli([...spotArgs(dir), '--dry-run', '--json']).out).percents.map((p) => [p.id, p]));
+  for (const id of RULED) assert.deepEqual(got[id], { id, ok: 0, of: 0, pct: null });
+  for (const id of INHERITABLE) assert.ok(got[id].of === 3 && Number.isInteger(got[id].pct), id);
+});
+
+test('copy: an earlier audit that a Log line cites is neither copied nor listed, and the board row still brings one', () => {
+  const dir = makeItem({
+    'TODO.md': '- 2026-01-02 T12: audits/surprise/2026-01-01-memory.md, `Audits/Surprise/SPOT-2026-01-02.md`, audits/surprise/big.md, audits/surprise-notes.md and audits/T14-validation.md\n',
+    'audits/surprise/2026-01-01-memory.md': 'FAIL\n', 'audits/surprise/SPOT-2026-01-02.md': 'x\n', 'audits/surprise/big.md': 'a'.repeat(MAX_BYTES + 1),
+    'audits/surprise-notes.md': 'x\n', 'audits/T14-validation.md': 'x\n', 'audits/surprise/named.md': 'x\n',
+  });
+  const plan = planEvidence(dir, 'T12', '| see audits/surprise/named.md |');
+  assert.deepEqual(plan.files, ['STATUS.md', 'TODO.md', 'audits/T14-validation.md', 'audits/surprise-notes.md', 'audits/surprise/named.md']);
+  assert.deepEqual(plan.left, []);
 });

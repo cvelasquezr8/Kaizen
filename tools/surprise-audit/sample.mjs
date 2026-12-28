@@ -86,15 +86,19 @@ function gitCommitExists(repos, hash) {
 
 // What the metrics rule can go by in this item: its baseline, or why there is none to use. The file counts only when the
 // last baseline row of the ledger holds the same values, since whoever the rule checks can edit it. Nothing is written.
-function metricsRule(itemDir, records) {
+function metricsRule(itemDir, records, errors) {
   let stored;
   try { stored = readBaseline(itemDir); } catch (e) { return { why: e.message }; }
   if (!stored) return { why: 'no baseline file' };
   const row = records.findLast((r) => r.kind === KINDS.baseline);
-  if (!row) return { why: 'no ledger row records the baseline file' };
+  const damaged = errors.findLast((e) => e.kind === KINDS.baseline)?.line;
+  if (!row) return { why: damaged ? `the baseline row at ledger line ${damaged} is damaged` : 'no ledger row records the baseline file' };
   const { since, done, open, reopened } = row;
   return isDeepStrictEqual({ since, done, open, reopened }, stored) ? { baseline: stored } : { why: 'the baseline file differs from its ledger row' };
 }
+
+// A state cell as the metrics reader takes it: its letters alone, so that `**Done**` is done.
+export const stateWord = (cell) => plain(cell ?? '').replace(/[^A-Za-z]/g, '').toLowerCase();
 
 // How many rows of each id are open, neither done nor dropped, on the board as it is now. The close check judges by
 // these, not by the open rows of the last baseline write: a task finished since then is asked.
@@ -103,7 +107,7 @@ function openRows(boardText) {
   const open = new Map();
   for (const row of cols?.rows ?? []) {
     const id = boardId(row[cols.task] ?? '');
-    const state = plain(row[cols.state] ?? '').replace(/[^A-Za-z]/g, '').toLowerCase();
+    const state = stateWord(row[cols.state]);
     if (id && state !== 'done' && state !== 'dropped') open.set(id, (open.get(id) ?? 0) + 1);
   }
   return Object.fromEntries(open);
@@ -111,11 +115,13 @@ function openRows(boardText) {
 
 // Everything the checks read from one item, loaded once. `history` is the rows of `metrics history --json` for this
 // item, or null when it was not run.
-export function loadItem(itemDir, { repos = [], history = null, ids = [], boardText, commitExists = (h) => gitCommitExists(repos, h) } = {}) {
+export function loadItem(itemDir, { repos = [], history = null, ids = [], done = [], boardText, commitExists = (h) => gitCommitExists(repos, h) } = {}) {
   const ledger = (readText(path.join(itemDir, 'metrics', 'ledger.jsonl')) ?? '').split(/\r?\n/)
     .map((l, i) => { try { return { ...JSON.parse(l), n: i + 1 }; } catch { return null; } }).filter((r) => r && typeof r === 'object');
   let auditFiles = [];
-  try { auditFiles = fs.readdirSync(path.join(itemDir, 'audits')); } catch { /* no audits folder */ }
+  const audits = path.join(itemDir, 'audits');
+  // Only a folder that is not there reads as empty: one that cannot be listed would pass for a task with no reports.
+  try { auditFiles = fs.readdirSync(audits); } catch (e) { if (e.code !== 'ENOENT') throw new Unreadable(`cannot read ${audits}: ${e.code ?? e.message}`); }
   const log = (readText(path.join(itemDir, 'TODO.md')) ?? '').split(/\r?\n/).map((l, i) => ({ n: i + 1, l, date: (/^- (\d{4}-\d\d-\d\d)/.exec(l) ?? [])[1] })).filter((x) => x.date);
   // The metrics report, when the item has one: its two per-task tables.
   const reportFile = path.join(itemDir, 'METRICS-REPORT.md');
@@ -135,10 +141,10 @@ export function loadItem(itemDir, { repos = [], history = null, ids = [], boardT
     report.fresh = lastClose === undefined || fs.statSync(reportFile).mtimeMs >= lastClose;
   }
   // The rule is given what the close check gives it: the rows the ledger reader takes and the done rows of each id.
-  const records = readLedger(itemDir).rows;
+  const { rows: records, errors } = readLedger(itemDir);
   const text = boardText ?? readText(path.join(itemDir, 'STATUS.md')) ?? '';
   const finished = doneCounts(text);
-  return { itemDir, ledger, records, finished, open: openRows(text), rule: metricsRule(itemDir, records), auditFiles, log, report, ids, history: history ? new Map(history.map((h) => [h.task, h])) : null, commitExists };
+  return { itemDir, ledger, records, finished, open: openRows(text), rule: metricsRule(itemDir, records, errors), auditFiles, log, report, ids, done, history: history ? new Map(history.map((h) => [h.task, h])) : null, commitExists };
 }
 
 const rowsOf = (ctx, id, kind) => ctx.ledger.filter((r) => r.task === id && r.kind === kind);
@@ -188,13 +194,14 @@ export const PROMISES = [
     check(row, ctx) {
       // A word of 7 to 40 hex characters with a letter and a digit reads as a commit id. One made only of digits or only
       // of letters may be a commit id too, or a date or a word: it is tried, and counts only when git knows it.
-      const words = [...new Set(row.text.match(/\b[0-9a-f]{7,40}\b/g) ?? [])];
+      const words = [...new Set((row.text.match(/\b[0-9a-f]{7,40}\b/gi) ?? []).map((h) => h.toLowerCase()))];
       const mixed = words.filter((h) => /[a-f]/.test(h) && /\d/.test(h));
-      const real = [...mixed, ...words.filter((h) => !mixed.includes(h))].slice(0, 12).find((h) => ctx.commitExists(h));
+      const real = [...mixed, ...words.filter((h) => !mixed.includes(h))].find((h) => ctx.commitExists(h));
       if (real) return hit(VERIFIED, `board:${row.line} ${real.slice(0, 12)}`, [real]);
       if (mixed.length) return hit(UNKNOWN, `board:${row.line} ${mixed[0].slice(0, 12)} is not a commit of the repositories read`, [mixed]);
-      // `commit: n/a <reason>` is a task that changed no code. The reason needs a letter.
-      const reason = [...row.text.matchAll(/(?<![\w-])commit:\s*n\/a(?![A-Za-z0-9])([^;|]*)/gi)].map((m) => m[1].trim()).find((r) => /\p{L}/u.test(r));
+      // `commit: n/a <reason>` is a task that changed no code, with or without markup. The reason needs a letter, and a full
+      // stop right behind `n/a` ends the matter: what follows is the next sentence.
+      const reason = [...row.text.replace(/[*`]/g, '').matchAll(/(?<![\w-])commit:\s*n\/a(?![A-Za-z0-9.])([^;|]*)/gi)].map((m) => m[1].trim()).find((r) => /\p{L}/u.test(r));
       return reason ? hit(EXEMPT, `board:${row.line} commit: n/a ${reason}`, []) : hit(MISSING, 'no commit hash in the board row', []);
     } },
   { id: 'estimate', ruled: true, label: 'estimate recorded', question: 'Why is there no estimate for this finished task?',
@@ -310,14 +317,17 @@ function notRuled(row, ctx) {
   const { baseline, why } = ctx.rule;
   if (why) return `not judged: no usable metrics baseline (${why})`;
   const id = boardId(cellsOf(row.text)[0]);
+  // The rule reads a row by one id and the records are looked up by another: nothing to ask under this one.
+  if (id !== row.id) return `the metrics rule reads this row as ${id}`;
   const count = Object.hasOwn(ctx.finished, id) ? ctx.finished[id] : 0;
   return inScope(id, { count, baseline: { ...baseline, open: ctx.open }, ledger: ctx.records }) ? null : `outside the metrics rule, by the baseline of ${baseline.since}`;
 }
 
 export function evaluate(row, ctx) {
   const unruled = notRuled(row, ctx);
-  // The done rows under this one, by the id rule of `filesOf`.
-  const under = Object.keys(ctx.finished).filter((x) => x.startsWith(`${row.id}-`));
+  // The done rows under this one, by the id rule of `filesOf`. The rows this tool proposes are named after a report, so
+  // one such name opening another says nothing about parts of a task.
+  const under = /^(SPOT|SA)-\d{4}-/.test(row.id) ? [] : [...new Set(ctx.done)].filter((x) => x.startsWith(`${row.id}-`));
   return PROMISES.map((p) => {
     let r = p.ruled && unruled ? hit(EXEMPT, unruled, []) : p.check(row, ctx);
     if (p.inherited && under.length && r.verdict === MISSING && !p.ownRecord?.(row, ctx)) r = hit(EXEMPT, `parent of ${under.join(', ')}`, []);
@@ -477,7 +487,8 @@ export function buildReport({ date, seed, item, counts, sample, verdicts, percen
     '',
     ...(low.length
       ? low.map((p, i) => `${i + 1}. ${p.label}, ${p.pct}%: ${p.question} Tasks: ${sample.filter((row) => verdicts.some((v) => v.task === row.id && v.promise === p.id && v.verdict !== VERIFIED && v.verdict !== EXEMPT)).map((row) => row.id).join(', ')}.`)
-      : [`None: every promise is at ${ROW_THRESHOLD}% or more in this sample.`]),
+      : [percents.every((p) => p.of) ? `None: every promise is at ${ROW_THRESHOLD}% or more in this sample.`
+        : percents.some((p) => p.of) ? `None: every promise asked is at ${ROW_THRESHOLD}% or more in this sample.` : 'None: no promise was asked of this sample.']),
     '',
     '## Repeated work',
     '',

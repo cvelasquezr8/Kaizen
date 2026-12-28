@@ -16,6 +16,7 @@ const AS_WRITTEN = { cwd: '/', real: false };
 const RESOLVED = { real: false };
 const UNRESOLVED = 'link that cannot be resolved';
 const NEVER = 'never copied: node_modules, .git or an archived session';
+const EARLIER_AUDIT = /^audits\/surprise\//i;
 
 // The task id and not a longer one: T12 is neither T12-2 nor T12.5, and still ends a sentence.
 const wholeWord = (word) => new RegExp(`(?<![A-Za-z0-9_])${word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![A-Za-z0-9_]|[.-]\\d)`);
@@ -176,11 +177,11 @@ export function planEvidence(itemDir, task, row) {
   for (const rel of writtenPaths(itemDir, row)) ask(rel);
   // The Log lines of the task cite evidence too, such as a report that several tasks share and that bears the name of one.
   // Files only: a line may name `audits/`, and that would copy all of it. A Log that cannot be read stops the copy, which
-  // holds it.
+  // holds it. A report of an earlier audit is not evidence of the task, and the auditor must not start from its verdict.
   let log = '';
   if (files.has('TODO.md')) try { log = fs.readFileSync(path.join(itemDir, 'TODO.md'), 'utf8'); } catch { /* the copy stops on it */ }
   const isFolder = (rel) => { try { return fs.statSync(path.join(itemDir, rel)).isDirectory(); } catch { return false; } };
-  for (const rel of new Set(log.split(/\r?\n/).filter((l) => word.test(l)).flatMap((l) => writtenPaths(itemDir, l)))) if (!isFolder(rel)) ask(rel);
+  for (const rel of new Set(log.split(/\r?\n/).filter((l) => word.test(l)).flatMap((l) => writtenPaths(itemDir, l)))) if (!EARLIER_AUDIT.test(rel) && !isFolder(rel)) ask(rel);
   // What one rule left out and another one copies is in the copy.
   for (const rel of files) left.delete(rel);
 

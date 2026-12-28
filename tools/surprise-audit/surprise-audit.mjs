@@ -10,7 +10,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { record } from '../metrics/ledger.mjs';
 import { HISTORY_FILE, copyEvidence, planEvidence, taskHistory } from './evidence.mjs';
-import { MIN_DRAWABLE, Unreadable, assertBoard, autoSince, isLow, isMethodItem, logLine, boardRows, buildReport, drawSample, drawable, evaluate, indexPath, leadWindow, loadItem, percentsOf, readIndex, repeatedWork, undatedNote } from './sample.mjs';
+import { MIN_DRAWABLE, Unreadable, assertBoard, autoSince, isLow, isMethodItem, logLine, boardRows, buildReport, drawSample, drawable, evaluate, indexPath, leadWindow, loadItem, percentsOf, readIndex, repeatedWork, stateWord, undatedNote } from './sample.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const KAIZEN = path.resolve(HERE, '..', '..');
@@ -528,7 +528,7 @@ function sample(o) {
     }
     assertBoard(boardText, boardFile);
     const board = parseBoard(boardText);
-    const ctx = loadItem(dir, { repos, ids: board.map((r) => r.id), boardText });
+    const ctx = loadItem(dir, { repos, ids: board.map((r) => r.id), done: board.filter((r) => stateWord(r.state) === 'done').map((r) => r.id), boardText });
     if (!o['no-history']) { const rows = historyFor(dir); if (rows) ctx.history = new Map(rows.map((h) => [h.task, h])); }
     // One row per task id: an id written on two done rows is one task, read from its last row.
     const byId = new Map();
@@ -590,7 +590,7 @@ function sample(o) {
   }
   const exit = percents.some(isLow) ? 4 : 0;
   const forLog = o['dry-run'] ? null : logLine({ date, seed, item, sampleSize: picked.length, populationSize: population.length, percents, reportName, exit });
-  if (o.json) console.log(JSON.stringify({ seed, item, date, population: population.map((r) => r.id), fresh: it.fresh.length, returned: it.returned.length, sample: picked.map((r) => r.id), verdicts, percents: percents.map(({ id, ok, of, pct }) => ({ id, ok, of, pct })), leads, rows, report: o['dry-run'] ? null : reportName, logLine: forLog }));
+  if (o.json) console.log(JSON.stringify({ seed, item, date, population: population.map((r) => r.id), fresh: it.fresh.length, returned: it.returned.length, sample: picked.map((r) => r.id), verdicts, percents: percents.map(({ id, ok, of, pct }) => ({ id, ok, of, pct: of ? pct : null })), leads, rows, report: o['dry-run'] ? null : reportName, logLine: forLog }));
   else {
     console.log(`surprise-audit: sample seed=${seed} item=${item} population=${population.length} (fresh ${it.fresh.length}, returned ${it.returned.length}) sample=${picked.length}: ${picked.map((r) => r.id).join(' ')}`);
     for (const p of percents) console.log(`surprise-audit: promise ${p.id} ${p.of ? `${p.ok}/${p.of} = ${p.pct}%` : 'not asked'}`);
