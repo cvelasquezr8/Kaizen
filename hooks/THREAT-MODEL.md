@@ -62,13 +62,13 @@ Policy, not yet practiced. Runs are in `logs/runs.jsonl`, would-denies in `logs/
 ## Still to fix
 A plain mistake can produce these, so they are not accepted limits. They are the forms on record at the time of writing, and the list is open. A worker pane still denies the ones that name `git` or `gh`.
 
-These hide an enforced push or kill by name today: no guard denies it. For a commit on the same line, `commit-guard` rows and a subagent's `subagent-git` would-deny can still be logged.
-- sh `$'..'` quoting with an escaped apostrophe: `git commit -m $'Don\'t crash' && git push origin main`. `lib/shell-parse.mjs`
-- PowerShell curly quotes: `git commit -m “don't crash”; git push origin main`. A branch name or `.env` path in curly quotes is not recognized either. `lib/shell-parse.mjs`
+These hide an enforced push, protected-branch delete or kill by name today: what an entry names as hidden, no guard denies. For a commit on the same line, `commit-guard` rows and a subagent's `subagent-git` would-deny can still be logged.
+- sh `$'..'` quoting with an escaped apostrophe: `git commit -m $'Don\'t crash' && git branch -D main`, or `&& pkill node`. `publish-guard` denies a push or force push after such a commit message; the other guards read nothing after it. `lib/shell-parse.mjs`
+- PowerShell curly quotes: `git commit -m “don't crash”; git branch -D main`. `publish-guard` denies a push or force push after such a commit message; the other guards read nothing after it. A branch name or `.env` path in curly quotes is not recognized either. `lib/shell-parse.mjs`
 - A curly-quoted string with an apostrophe before a kill: `Write-Output “don't stop”; Stop-Process -Name node` gets no finding, in a worker pane too. `lib/shell-parse.mjs`
 - A non-breaking space pasted between `git` and `push`: PowerShell splits there, the guard does not, and the main thread and a subagent get no finding. `lib/shell-parse.mjs`
 - PowerShell text inside `( )` or `@( )` is read as words, not as a command: `(git push origin main)`, and also `(git branch -D main)`, `(Stop-Process -Name node)` and `(Get-Content .env)`. `lib/shell-parse.mjs`
-- A PowerShell here-string with an apostrophe hides what follows it from the push, force push, protected-branch and kill rules: `git commit -m @'`, `fix: don't crash`, `'@; git push origin main` (three lines). A worker pane denies it when the line names `git` or `gh`; with `Write-Output` in place of the commit and a kill after it, a worker pane gets no finding either. `lib/shell-parse.mjs`
+- A PowerShell here-string with an apostrophe hides what follows it from the protected-branch and kill rules: `git commit -m @'`, `fix: don't crash`, `'@; git branch -D main` (three lines). `publish-guard` denies a push or force push after it when it is a commit message, given to the option or through a variable; after a here-string given to another command, such as `Write-Output`, no guard sees the push. A worker pane denies it when the line names `git` or `gh`; with `Write-Output` in place of the commit and a kill after it, a worker pane gets no finding either. `lib/shell-parse.mjs`
 - `cmd //c "..."` and `cmd.exe //c "..."` from Git Bash are not unwrapped: a push, a protected-branch delete or a `taskkill` inside gets no finding, while the `/c` spelling is denied. A worker pane denies the quoted forms; unquoted `cmd //c taskkill //IM node.exe //F` gets no finding there either. `lib/shell-parse.mjs`
 - `tskill node` and `Get-Process node | ForEach-Object Kill`: the kill rules do not see them, and a worker pane gets no finding either. `danger-guard/danger-guard.mjs`
 
@@ -76,6 +76,7 @@ Publishing not seen:
 - `git subtree --prefix=<dir> push` and `git subtree -P <dir> push`. `publish-guard/publish-guard.mjs`
 - `gh pr -b <text> merge 1`: an option value before the action hides the merge. `publish-guard/publish-guard.mjs`
 - `winpty git push origin main` and `echo 'git push origin main' | bash`. `publish-guard/README.md`
+- A push after a commit message spelled in one of the ways `publish-guard` does not read a second time, such as a cast before a here-string or a typographic message that holds a word in plain straight quotes. `publish-guard/README.md`
 - `gh api` calls (`gh api -X PUT repos/o/r/pulls/1/merge`), `hub push`, `git send-email` and a saved git alias (`git p`). `publish-guard/README.md`
 - `$a = @('push','origin','main'); git @a`. `publish-guard/publish-guard.mjs`
 - `git submodule foreach git push` and `git lfs push`: the push rules do not see them; a worker pane denies them. `publish-guard/publish-guard.mjs`

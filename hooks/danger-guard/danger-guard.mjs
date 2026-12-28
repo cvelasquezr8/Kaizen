@@ -14,12 +14,15 @@ import { inTemp, plainAbsolute } from '../lib/scratch.mjs';
 
 const PROTECTED_BRANCHES = new Set(['main', 'master', 'developer', 'develop']);
 const SUBAGENT_GIT = new Set(['commit', 'push', 'merge', 'rebase', 'tag', 'reset']);
+// Searches and listings run no hook, so `--no-verify` there is only text. git ignores an alias named like one of its own commands.
+const READ_ONLY_GIT = new Set(['grep', 'log', 'show', 'diff', 'rev-list', 'shortlog', 'whatchanged']);
 const DELETERS = new Set(['rm', 'rmdir', 'rd', 'del', 'erase', 'remove-item', 'ri']);
 const SWITCH_STYLE = new Set(['rmdir', 'rd', 'del', 'erase']); // `/s /q` switches, in any shell
 const CHDIR = new Set(['cd', 'chdir', 'pushd', 'popd', 'set-location', 'sl', 'push-location']);
 const UNRESOLVED = /[$%`]/; // a variable left in a path: the target is unknown
 const GLOB = /[*?[]/;
 const EXPANDS = /[$%`*?[{]/; // a word the shell may expand or split: its final text is not the text written
+const GLOB_OR_BRACE = /[*?[{]/; // the part of EXPANDS that quotes turn into plain text
 const SQL = /\b(?:delete\s+from\s+[^\s;]+|update\s+[^\s;]+\s+set\b)[^;]*/gi;
 // An UPDATE may name its table by an alias (`users u`, `users AS u`). Two free words before `set` also read as prose, so that form counts
 // only when a name or a column list is assigned after SET and neither word ends in a dot. Without AS, the table is also not an article,
@@ -96,6 +99,29 @@ const optionWords = (rest, { short, long }) => {
   return options;
 };
 
+// The words of `git clean` without its exclude patterns (-e <p>, -e<p>, -e at the end of a cluster, --exclude <p>, --exclude=<p>), so
+// dryRun reads options only: the word taken as a pattern is never one. null when a command with a pattern cannot be trusted as a preview:
+// a pattern is missing; a word before `--` is a variable or a substitution, or in PowerShell a `( )`, a splat or a comma list, any of which
+// may become other words; or a pattern holds `$`, `%` or a backtick, or a glob or brace outside quotes (`quoted()` answers that).
+const withoutExcludes = (c, rest, quoted) => {
+  const words = [];
+  const patterns = [];
+  let i = 0;
+  for (; i < rest.length && rest[i] !== '--'; i++) {
+    const short = /^-([^-e]*)e(.*)$/s.exec(rest[i]);
+    const long = /^--exclude(?:=(.*))?$/s.exec(rest[i]);
+    if (!short && !long) { words.push(rest[i]); continue; }
+    if (short?.[1]) words.push(`-${short[1]}`);
+    patterns.push((short ? short[2] || undefined : long[1]) ?? rest[++i]);
+  }
+  if (!patterns.length) return rest;
+  const from = c.argv.length - rest.length; // where `rest` starts in the parser's lists
+  const expands = (w, k) => !c.literal[from + k] || (c.shell === 'powershell' && (w.startsWith('@') || w.includes('(') || c.cuts[from + k].length > 0));
+  if (patterns.includes(undefined) || rest.slice(0, i).some(expands)) return null;
+  if (patterns.some((p) => /[$%`]/.test(p) || (GLOB_OR_BRACE.test(p) && !quoted()))) return null;
+  return [...words, ...rest.slice(i)];
+};
+
 // Options of git before the subcommand whose value is the next word, as in gitArgs: that value is never read as an option.
 const GIT_VALUE_OPTIONS = new Set(['-C', '--git-dir', '--work-tree', '--namespace', '--attr-source']);
 
@@ -137,6 +163,7 @@ const commitSkipsHooks = (rest) => {
       for (let k = 1; k < a.length; k++) {
         if (a[k] === 'n') return true;
         if ('mFCct'.includes(a[k])) { if (k === a.length - 1) i++; break; } // the rest of the cluster, or the next word, is its value
+        if ('uS'.includes(a[k])) break; // -u and -S take an optional value, only attached: the rest of the cluster, never the next word
       }
     }
   }
@@ -195,7 +222,12 @@ function hasCrlf(abs) {
 function analyze(ctx) {
   const { input, isMain } = ctx;
   const command = typeof input.tool_input?.command === 'string' ? input.tool_input.command : '';
-  const parsed = parse(command, input.tool_name === 'PowerShell' ? 'powershell' : 'sh');
+  const shell = input.tool_name === 'PowerShell' ? 'powershell' : 'sh';
+  const parsed = parse(command, shell);
+  // The parser does not say whether a glob or brace was quoted. So the line is read again with each of them as a spaced letter: a quoted one
+  // stays in its word, an unquoted one splits or changes it, and command k then no longer has the same words.
+  const spaced = (text) => text.replace(/[*?[{]/g, ' x ');
+  const quotedGlobs = (c, k) => parse(spaced(command), shell).commands[k]?.argv.join('\0') === c.argv.map(spaced).join('\0');
   const found = new Map();
   const add = (rule, verdict, reason, recover, subject, trigger) => {
     const line = OWNER_RULES.has(rule) ? `# kaizen-allow ${rule}: "<owner words>", the owner's own words in quotes` : `"# kaizen-allow ${rule}: <reason>"`;
@@ -252,19 +284,20 @@ function analyze(ctx) {
     add('delete-unrecoverable', 'deny', 'Delete of a file git cannot restore: untracked, modified, a folder, a pattern or an unnamed target.', 'name one tracked file with no uncommitted changes, move it to a backup, or delete inside the scratchpad directory.', subject);
   };
 
-  const git = (c) => {
+  const git = (c, k) => {
     const { sub, rest, dirs, workTree } = gitArgs(c.argv);
     const letters = rest.filter((a) => /^-[A-Za-z]+$/.test(a)).join('');
     const long = (re) => rest.some((a) => re.test(a));
     const options = Object.hasOwn(VALUE_OPTIONS, sub) ? optionWords(rest, VALUE_OPTIONS[sub]) : [];
     if (!isMain && SUBAGENT_GIT.has(sub)) add('subagent-git', 'deny', `A subagent may not run git ${sub}.`, 'ask the orchestrator to run it; workers never commit, push or move history.');
-    if (sub === 'commit' ? commitSkipsHooks(rest) : long(/^--no-verify$/)) add('no-verify', 'deny', 'Git hooks must not be skipped.', 'run the command without --no-verify and fix what the hooks report.');
+    if (sub === 'commit' ? commitSkipsHooks(rest) : !READ_ONLY_GIT.has(sub) && long(/^--no-verify$/)) add('no-verify', 'deny', 'Git hooks must not be skipped.', 'run the command without --no-verify and fix what the hooks report.');
     if (sub === 'push' && isMain && !dryRun(rest, 'nfuvq', ['--dry-run', '--force', '--set-upstream', '--verbose', '--quiet'])) {
       if (letters.includes('f') || long(/^--force(?:-with-lease|-if-includes)?(?:=|$)/) || rest.some((a) => /^\+[^+]/.test(a))) add('force-push', 'deny', 'A force push rewrites the remote history.', 'do not force push; ask the owner and quote the owner words in the hatch reason.');
       else add('push', 'deny', 'A push needs the owner.', 'ask the owner; the hatch reason must quote the owner words.');
     }
     if (sub === 'reset' && options.includes('--hard')) add('reset-hard', 'deny', 'git reset --hard throws away uncommitted work.', isMain ? 'use git reset --soft or git stash, or move the work to a backup first.' : 'ask the orchestrator; a subagent has no hatch.');
-    if (sub === 'clean' && !dryRun(rest, 'nfdxXq', ['--dry-run', '--force', '--quiet'])) {
+    const preview = sub === 'clean' ? withoutExcludes(c, rest, () => quotedGlobs(c, k)) : null;
+    if (sub === 'clean' && !(preview && dryRun(preview, 'nfdxXq', ['--dry-run', '--force', '--quiet']))) {
       const off = cleanNeedsNoForce(c.argv.slice(1, c.argv.length - rest.length - 1));
       if (off || letters.includes('f') || long(/^--force$/)) { // any word with an f raises; the log names the force option only when git reads one
         const forced = options.some((a) => a === '--force' || /^-[A-Za-df-z]*f/.test(a)); // after -e, the rest of a cluster is its value
@@ -453,7 +486,7 @@ function analyze(ctx) {
       continue;
     }
     if (DELETERS.has(c.name)) deletion(c, tempOk);
-    else if (c.name === 'git') git(c);
+    else if (c.name === 'git') git(c, k);
     else if (c.name === 'sed') sed(c);
     else kill(c);
     if (stdinWait(c, k)) add('stdin-wait', 'deny', 'This command reads standard input and nothing feeds it, so it waits forever.', 'give it its input: a heredoc (<<\'EOF\' ... EOF), a pipe, a < file, or a file operand; to write a file, use the Write tool.');

@@ -1786,6 +1786,81 @@ test('PowerShell: a process kill inside a class method body is still denied', as
   }
 });
 
+// ---- forms that skip no hook and delete nothing: an attached value of a commit option, a read-only search, a preview with a pattern ----
+// Each form is sent by the main thread and by a subagent, in log mode: it logs every rule that would deny, where enforce logs one deny.
+const CALLERS = [['main', {}], ['subagent', { agent: 'worker' }]];
+const rulesOf = async (commands, opts) => pool(CALLERS.flatMap(([who, caller]) => commands.map((c) => [who, c, caller])), async ([who, c, caller]) => {
+  const r = await send(c, { cwd: REPO, mode: 'log', ...caller, ...opts });
+  return { label: `${who}: ${c} -> ${r.status} ${r.log.map((l) => `${l.verdict} ${l.rule}`)}`, status: r.status, hit: (rule) => r.log.some((l) => l.rule === rule && l.verdict === 'would-deny') };
+});
+const ruleStays = async (rule, commands, opts) => assert.deepEqual((await rulesOf(commands, opts)).filter((r) => r.status !== 0 || r.hit(rule)).map((r) => r.label), []);
+const ruleDenies = async (rule, commands, opts) => assert.deepEqual((await rulesOf(commands, opts)).filter((r) => r.status !== 0 || !r.hit(rule)).map((r) => r.label), []);
+
+test('[attached-value] git commit: what follows u or S in a bundle is its value, not -n', async () => {
+  await ruleStays('no-verify', [
+    'git commit -uno', 'git commit -unormal', 'git commit -auno', 'git commit -Snnn', 'git commit -uno -m x', 'git commit -aSnnn -m x',
+    'git -C <REPO> commit -uno', "bash -c 'git commit -uno'", 'powershell -Command "git commit -uno"',
+  ]);
+  await ruleStays('no-verify', ['git commit -uno', 'git commit -Snnn'], { tool: 'PowerShell' });
+});
+test('[attached-value] git commit: -n before u or S, or beside them, still skips the hooks', async () => {
+  await ruleDenies('no-verify', [
+    'git commit -nu', 'git commit -anuno', 'git commit -n -uno', 'git commit -uno -n', 'git commit -u -n', 'git commit -S -n', 'git commit -nSkey',
+    "bash -c 'git commit -uno -n'", 'powershell -Command "git commit -anuno"',
+  ]);
+  await ruleDenies('no-verify', ['git commit -uno -n'], { tool: 'PowerShell' });
+});
+
+test('[read-only-search] --no-verify in a search or a listing skips no hook', async () => {
+  await ruleStays('no-verify', [
+    'git grep --no-verify', 'git grep -n -e --no-verify', 'git grep -- --no-verify', 'git log -S --no-verify', 'git log --grep --no-verify',
+    'git show --no-verify', 'git diff -- --no-verify', 'git rev-list HEAD -- --no-verify', 'git shortlog -- --no-verify', 'git whatchanged -S --no-verify',
+    'git -C <REPO> grep --no-verify', 'git --no-pager log -S --no-verify', 'git -c core.pager=cat log --grep --no-verify',
+    'git --git-dir <REPO>/.git --work-tree <REPO> grep --no-verify', "bash -c 'git grep -- --no-verify'", 'powershell -Command "git log -S --no-verify"',
+  ]);
+  await ruleStays('no-verify', ['git grep -- --no-verify'], { tool: 'PowerShell' });
+});
+test('[read-only-search] --no-verify on every other subcommand is still denied', async () => {
+  await ruleDenies('no-verify', [
+    'git push --no-verify', 'git merge --no-verify x', 'git pull --no-verify', 'git rebase --no-verify main', 'git am --no-verify x.patch',
+    'git cherry-pick --no-verify abc', 'git frobnicate --no-verify', 'git ci --no-verify', 'git -C <REPO> push --no-verify', 'git -c alias.x=push x --no-verify',
+    'git commit --no-verify -m x', 'git log -S --no-verify && git push --no-verify', 'git $SUB --no-verify', "bash -c 'git push --no-verify'",
+  ]);
+  await ruleDenies('no-verify', ['git push --no-verify'], { tool: 'PowerShell' });
+});
+
+test('[clean-exclude] a preview with an exclude pattern deletes nothing', async () => {
+  await ruleStays('git-clean', [
+    'git clean -nfd -e x', 'git clean -nfde x', 'git clean -nfd -ex', 'git clean -nfd -ex.log', 'git clean -nfdex', 'git clean -nfd --exclude=x', 'git clean -nfd --exclude x',
+    'git clean -e x -nfd', 'git clean -nfd -e a -e b --exclude=c --exclude d', 'git clean -nfd -e -n', 'git clean -n -fd -e -f', 'git clean -nfd --exclude --no-dry-run',
+    'git clean -nfd -e x -- build', 'git -C <REPO> clean -nfd -e x', "git clean -nfd -e '*.log'", 'git clean -nfd -e "*.log"', "git clean -nfd -e'*.log'",
+    "git clean -nfd --exclude='*.log'", "git clean -nfd --exclude '[ab]?.log'", "bash -c 'git clean -nfd -e x'", `bash -c "git clean -nfd -e '*.log'"`, 'powershell -Command "git clean -nfd -e x"',
+  ]);
+  await ruleStays('git-clean', ['git clean -nfd -e x', "git clean -nfd -e '*.log'", 'git clean -nfd --exclude "*.log"'], { tool: 'PowerShell' });
+});
+test('[clean-exclude] a word taken as the pattern is never a dry run option', async () => {
+  await ruleDenies('git-clean', [
+    'git clean -fd -e -n', 'git clean -fde -n', 'git clean -fd --exclude -n', 'git clean -fd --exclude --dry-run', 'git clean -fd -e --dry-run', 'git clean -fd -en',
+    'git clean -fd --exclude=-n', 'git clean -fd -e x', 'git clean -fd --exclude=x', 'git clean -nfd -e x --no-dry-run', 'git clean -nfd -e', 'git clean -nfd --exclude',
+    'git clean -nfi -e x', 'git clean -nfd --exc x', 'git clean -nfd -e x -- && git clean -fd', "bash -c 'git clean -fde -n'",
+  ]);
+  await ruleDenies('git-clean', ['git clean -fd -e -n'], { tool: 'PowerShell' });
+});
+test('[clean-exclude] a pattern or path the shell may expand is not a dry run', async () => {
+  await ruleDenies('git-clean', [
+    'git clean -nfd -e $X', 'git clean -nfd -e "$X"', 'git clean -nfd -e $(printf x)', 'git clean -nfd -e `printf x`', 'git clean -nfd -e <(printf x)',
+    'git clean -nfd -e *.log', 'git clean -nfd -e*.log', 'git clean -nfd --exclude=*.log', 'git clean -nfd --exclude *.log', 'git clean -nfd -e {a,b}',
+    "git clean -nfd -e '*'.l*", "git clean -nfd -e '*.log' -e *.tmp", 'git clean -nfd -e x *.log', "git clean -nfd -e x '*.log'", 'git clean -nfd -e x $OPT',
+    'git clean -nfd -e x $(printf %s --no-dry-run)', 'git clean -nfd -e x <(printf x)', "bash -c 'git clean -nfd -e *'", `bash -c "git clean -nfd -e *.log"`,
+  ]);
+  await ruleDenies('git-clean', ['git clean -nfd -e *.log', 'git clean -nfd -e $x', 'git clean -nfd -e x (Get-Opt)', 'git clean -nfd -e (Get-Pattern)', 'git clean -nfd -e x @opts', 'git clean -nfd -e @opts', 'git clean -nfd -e x,--no-dry-run', 'git clean -nfd --exclude x,y', 'git clean -nfd -e x build,out'], { tool: 'PowerShell' });
+});
+test('[clean-exclude] the dry run of a push is read as before', async () => {
+  for (const command of ['git push -n -e x origin main', 'git push --dry-run --exclude=x origin main', 'git push -nfd -ex origin main']) {
+    assert.match((await send(command)).log.map((l) => l.rule).join(), /(^|,)(force-)?push(,|$)/, command);
+  }
+});
+
 test('the body of `function name { ... }` is read: a push or delete in it is found, and a cd in it does not move the folder of what follows', async () => {
   for (const [command, rule] of [
     ['function g { git push origin main; }; g', 'push'],

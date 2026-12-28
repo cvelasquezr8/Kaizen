@@ -1136,3 +1136,20 @@ test('[message-forms] a long unreadable command behind a message is judged witho
   assert.deepEqual(denied(`git commit -m ${ANSI} && sudo ${words}`), []);
   assert.ok(Date.now() - start < 8000, `${Date.now() - start} ms`);
 });
+
+// The second reading only adds: a push written as its own segment inside the message text stays denied.
+test('[message-forms] a push that only the first reading finds, inside the message text, is still denied', () => {
+  const [push] = DENY[0];
+  answers([[`git commit -m $'don\\'t; ${push}'`, ['push']]]);
+  answers([[`git commit -m ${LQ}don't; it's; ${push} ${RQ}`, ['push']], [`git commit -m ${here("'", "'", `don't\n${push}`)}`, ['push']]], PS);
+});
+
+test('[message-forms] 200,000 characters of unclosed here-string openers cost less than one second more than plain text', () => {
+  const fill = (unit) => unit.repeat(Math.ceil(200000 / unit.length)).slice(0, 200000);
+  // the best of three runs, against a line of the same shape with no opener, so a busy machine slows both
+  const best = (command) => Math.min(...[1, 2, 3].map(() => { const start = Date.now(); denied(command, PS); return Date.now() - start; }));
+  for (const quote of ["'", '"']) {
+    const extra = best(fill(`-m @${quote}\n`)) - best(fill(`-x @${quote}\n`));
+    assert.ok(extra < 1000, `${quote}: ${extra} ms more`);
+  }
+});
