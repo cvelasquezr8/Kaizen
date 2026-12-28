@@ -32,6 +32,14 @@ What counts as a plain push (everything else keeps the normal deny, with or with
 
 The `push` and `force-push` rules have the same names as the rules of `danger-guard`, so one hatch line covers both guards (for `force-push` the quoted words must say force for `publish-guard`). The retry count of the core is kept per guard, so a deny of one guard never uses up the allowance of the other.
 
+## Commit messages read a second time
+The parser takes the apostrophe inside three forms of a commit message for the start of a quoted string, so a push after the message would be read as part of it. The guard reads such a line a second time with each of these messages replaced by a plain word, and adds what it finds to the first reading; it never removes a finding, and a line without them is read once. A message option is `-m`, a bundle that ends in `m` (`-am`) or `--message`, followed by a space, `=` or nothing. The forms are:
+- sh: an ANSI-C string holding an escaped apostrophe, right after a message option (`-m $'don\'t'`);
+- PowerShell: a string in typographic double quotes holding a straight apostrophe, right after a message option (the straight double quote may be one of the two delimiters);
+- PowerShell: a here-string (`@'` or `@"`, straight or typographic) holding a straight apostrophe, right after a message option or assigned to a variable.
+
+A push that only the second reading found has no allowlist subject. The rest (rules, hatch, allowlist, worker rule) applies as to any other finding.
+
 ## Behavior notes
 - The retry cap of the core applies in `enforce` mode: the same caller hitting the same rule three times in a session is denied even with a hatch, and a session with 20 denies gets `ask` for every flagged call.
 - shortcut: `--help` is not treated as safe (an option value could be spelled `--help`), so `gh pr create --help` and `git push --help` are denied; use `gh help pr create` to read the flags. Upgrade if agents need the `--help` form.
@@ -39,6 +47,8 @@ The `push` and `force-push` rules have the same names as the rules of `danger-gu
 ## Known limits
 - Not seen: a persistent git alias (`git config alias.p push`, then `git p`; only a `-c alias.<x>=...` on the same command is seen), `gh api` (a raw `POST /repos/.../pulls`), the `hub` CLI, a `git remote` helper or hook that pushes, `git send-email`, any tool outside Bash and PowerShell (an MCP GitHub server), a wrapper the parser passes through (`nice`, `setsid`, `winpty`), and `echo 'git push' | bash`.
 - A command the parser cannot read is checked on its own words only (`ssh host "echo git push"` is denied, because the guard cannot tell text from a command there); one built at run time that never spells the command is not seen.
+- Only the three message forms above are read a second time. The same misreading elsewhere still hides what follows: another option or command, a PowerShell typographic string assigned to a variable, or a typographic message holding `#` and no apostrophe. The second reading does not look inside a `bash -c` or `powershell -Command` text. It finds the openers in the raw text, so text that quotes or comments an opener before a real message can keep it from seeing that message; the first reading still applies.
+- A very long line with such a message is read in full twice, so a line that is slow to parse is slow also when its slow part follows the message.
 
 ## Test
 `node --test hooks/publish-guard/publish-guard.test.mjs`. It spawns the guard with a temporary `KAIZEN_GUARD_HOME` and covers the deny and allow corpora (Bash and PowerShell), log mode versus `enforce`, the hatch (quoted, unquoted, another rule, from a subagent), the fixed reason and the forced-failure case.

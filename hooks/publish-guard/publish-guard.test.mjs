@@ -1012,3 +1012,127 @@ test('the body of `function name { ... }` is read: a publish in it is found', ()
   // an array element is data: nothing is defined and nothing is published
   assert.equal(verdictOf(send('words=(function git push)', { mode: 'enforce' })), 'allow');
 });
+
+// ---- a commit message holding an apostrophe, written in a form the parser takes for an open quoted string ----
+const [LQ, RQ, LOWQ, LS, RS] = ['\u201c', '\u201d', '\u201e', '\u2018', '\u2019']; // typographic double and single quotes
+const ANSI = "$'fix: don\\'t crash'";
+const CURLY = `${LQ}fix: don't crash${RQ}`;
+const here = (open = "'", close = open, body = "fix: don't crash") => `@${open}\n${body}\n${close}@`;
+const HERE = here();
+// The rules that denied a line, in enforce mode (an empty list: the line passed).
+function denied(command, extra = {}) {
+  const r = send(command, { mode: 'enforce', ...extra });
+  assert.equal(r.status, 0, `${JSON.stringify(command)}: ${r.stderr}`);
+  return r.log.filter((l) => l.guard === 'publish-guard' && l.verdict === 'deny').map((l) => l.rule);
+}
+// Cases are [command, rules] in one shell; every mismatch is listed.
+function answers(cases, extra = {}) {
+  const got = cases.map(([command]) => [command, denied(command, extra).sort()]);
+  assert.deepEqual(got, cases.map(([command, rules]) => [command, [...rules].sort()]));
+}
+
+test('[message-forms] an ANSI-C message with an escaped apostrophe after a message option hides no push', () => {
+  answers([
+    `git commit -m ${ANSI} && git push`, `git commit -am ${ANSI}; git push`, `git commit -m${ANSI}\ngit push`, `git commit --message ${ANSI} || git push`,
+    `git commit --message=${ANSI} && git push`, `git commit -m=${ANSI} && git push`, `git commit -m\t${ANSI} | git push`, `git commit -m ${ANSI}\r\ngit push\r\n`,
+    "git commit -m $'it\\'s \\'x\\'' ; git push", "git commit -m $'a \\\\\\'b' && git push",
+  ].map((c) => [c, ['push']]));
+});
+
+test('[message-forms] a PowerShell message in typographic double quotes with a straight apostrophe hides no push', () => {
+  answers([
+    `git commit -m ${CURLY}; git push`, `git commit -am${CURLY}\ngit push`, `git commit --message=${LOWQ}don't${LQ}; git push`, `git commit --message ${CURLY} && git push`,
+    `git commit -m ${LQ}don't"; git push`, `git commit -m "don't${RQ}; git push`, `git commit -m ${LQ}don't ${LQ}${RQ}crash""${RQ}; git push`,
+    `git commit -m ${LQ}don't \`${RQ} crash \`"${RQ}; git push`, `git commit -m ${CURLY}\r\ngit push\r\n`,
+  ].map((c) => [c, ['push']]), PS);
+});
+
+test('[message-forms] a PowerShell here-string with an apostrophe, given to the option or through a variable, hides no push', () => {
+  answers([
+    `git commit -m ${HERE}; git push`, `git commit -m ${HERE}\ngit push`, `git commit -am${HERE}; git push`, `git commit --message=${HERE}; git push`,
+    `git commit -m ${here('"', '"', 'fix: don\'t "crash"')}; git push`, `git commit -m ${here(LS, RS)}; git push`, `git commit -m ${here(LQ, RQ)}; git push`,
+    `$m = ${HERE}\ngit commit -m $m; git push`, `\${m}=${HERE}\ngit commit -m $\{m}; git push`, `$script:m += ${here('"')}\ngit commit -m $script:m\ngit push`,
+    `git commit -m ${HERE}\ngit push`.replace(/\n/g, '\r\n'), `$m = ${HERE}\ngit commit -m $m\ngit push\n`.replace(/\n/g, '\r\n'),
+    `git commit -m @' \t\nfix: don't\n'@; git push`,
+  ].map((c) => [c, ['push']]), PS);
+});
+
+test('[message-forms] every publishing action is found behind these forms', () => {
+  const actions = [['git push --force', 'force-push'], ['git push origin +main', 'force-push'], ['git subtree push --prefix=x origin main', 'push'], ['gh pr create', 'pr-create'],
+    ['gh pr merge 1', 'pr-merge'], ['gh release create v1', 'release-create'], ['gh repo sync', 'repo-push'], ['git $sub origin', 'unreadable']];
+  answers(actions.map(([c, rule]) => [`git commit -m ${ANSI} && ${c}`, [rule]]));
+  answers(actions.map(([c, rule]) => [`git commit -m ${CURLY}; ${c}`, [rule]]), PS);
+  answers(actions.map(([c, rule]) => [`git commit -m ${HERE}; ${c}`, [rule]]), PS);
+  // one deny is logged per call: a hatch for the plain push shows that the action behind the message is found too
+  answers([[`git commit -m ${ANSI} && sudo git push`, ['unreadable']], [`# kaizen-allow push: "the owner said push"\ngit push && git commit -m ${ANSI} && gh pr create`, ['pr-create']]]);
+});
+
+test('[message-forms] repeated forms, a quoted opener before a message and an unclosed string of another kind hide nothing', () => {
+  answers([
+    [`git commit -m ${ANSI} && git commit -m ${ANSI} && git push`, ['push']],
+    [`echo "-m $'"; git commit -m ${ANSI} && git push`, ['push']],
+  ]);
+  answers([
+    [`git commit -m ${CURLY}; git commit -m ${CURLY}; git push`, ['push']],
+    [`git commit -m ${HERE}; git commit -m ${CURLY}; git push`, ['push']],
+    [`git commit -m "fix -m"; git commit -m ${CURLY}; git push`, ['push']],
+    [`# pass the text as -m @"\ngit commit -m ${CURLY}; git push`, ['push']],
+  ], PS);
+});
+
+test('[message-forms] a commit alone, or a message that only talks about a push, is allowed; an unclosed form answers as before', () => {
+  answers([
+    `git commit -m ${ANSI}`, `git commit -am${ANSI} && git status`, "git commit -m $'don\\'t git push yet'", "git commit --message=$'don\\'t gh pr create yet'",
+    "git commit -m $'don\\'t",
+  ].map((c) => [c, []]));
+  answers([
+    `git commit -m ${CURLY}`, `git commit -m ${LQ}don't git push yet${RQ}`, `git commit -m ${HERE}`, `git commit -m ${HERE}; git status`,
+    `git commit -m ${here("'", "'", "don't git push yet")}`, `$m = ${here("'", "'", "don't push yet")}\ngit commit -m $m`, `git commit -m ${here('"', '"', "don't gh pr merge")}`,
+    `git commit -m ${LQ}don't; git push`,
+  ].map((c) => [c, []]), PS);
+  // the parser already reads a push in this unclosed here-string
+  answers([[`git commit -m @'\ndon't; git push`, ['push']]], PS);
+});
+
+test('[message-forms] the hatch and the subagent rule work as before, and a push seen only past a message gets no allowlist subject', () => {
+  const push = `git commit -m ${ANSI} && git push origin main:main`;
+  assert.deepEqual(denied(`# kaizen-allow push: "the owner said push"\n${push}`), []);
+  assert.deepEqual(denied(`# kaizen-allow push: "the owner said push"\ngit commit -m ${HERE}; git push`, PS), []);
+  assert.deepEqual(denied(`# kaizen-allow push: "the owner said push"\n${push}`, { agent: 'worker' }), ['push']);
+  assert.deepEqual(denied(`# kaizen-allow push: "si, sube"\ngit commit -m ${ANSI} && git push -f`), ['force-push']);
+  assert.ok(denied(push, { env: W }).includes('worker-role'));
+  assert.deepEqual(denied('git push origin main:main', pushOpts()), [], 'the entry lets a plain push of this repository pass');
+  for (const [command, extra] of [[push, {}], [`git commit -m ${HERE}; git push origin main:main`, PS], [`git commit -m ${CURLY}; git push origin main:main`, PS]]) {
+    assert.deepEqual(denied(command, pushOpts({ allow: [OPEN], ...extra })), ['push'], command);
+  }
+});
+
+test('[message-forms] 200,000 characters of unclosed or repeated openers are scanned in one pass', () => {
+  const fill = (unit) => unit.repeat(Math.ceil(200000 / unit.length)).slice(0, 200000);
+  const bad = [];
+  for (const [unit, extra, tail = ''] of [["-m $'", {}], ["-m $'a\\'", {}], [`-m ${LQ} `, PS], [`-m ${LQ}""`, PS], [`-m ${LQ}""`, PS, ' x"'], ["-m @'\n", PS], ['-m @"\n', PS],
+    ["-m @'\n", PS, "\n'@"], ["$m = @'\n", PS], ['${', PS], [`-m${LQ}a'${RQ} `, PS], ['-mmmmmmmm ', PS], ['-m          ', PS]]) {
+    const start = Date.now();
+    denied(fill(unit) + tail, extra);
+    if (Date.now() - start > 8000) bad.push(`${JSON.stringify(unit + tail)}: ${Date.now() - start} ms`);
+  }
+  assert.deepEqual(bad, []);
+});
+
+test('[message-forms] a message with no closing quote is read once, however long its text is', () => {
+  // the short text comes first: a scan that retries every split of it takes seconds there and would never end on the long one
+  for (const length of [31, 200000]) {
+    for (const [open, extra] of [["-m $'", {}], [`-m ${LQ}`, PS], ["-m @'\n", PS]]) {
+      const start = Date.now();
+      denied(`git commit ${open}${'a'.repeat(length)}`, extra);
+      assert.ok(Date.now() - start < 8000, `${JSON.stringify(open)} ${length}: ${Date.now() - start} ms`);
+    }
+  }
+});
+
+test('[message-forms] a long unreadable command behind a message is judged without rescanning its words', () => {
+  const words = 'git '.repeat(50000);
+  const start = Date.now();
+  assert.deepEqual(denied(`git commit -m ${ANSI} && sudo ${words}`), []);
+  assert.ok(Date.now() - start < 8000, `${Date.now() - start} ms`);
+});

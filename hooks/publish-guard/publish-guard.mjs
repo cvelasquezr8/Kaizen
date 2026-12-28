@@ -43,9 +43,13 @@ const inOrder = (words, seq) => { let k = 0; for (const w of words) if (w === se
 // A command the parser could not read (env --, sudo, ssh, xargs ...) fails closed when its own words run git or gh to publish.
 function mentions(argv) {
   const words = argv.flatMap((a) => a.split(/\s+/)).filter(Boolean);
+  // the words after the first git (gh, xargs) hold those after every later one, so only the first of each is judged: one pass each
+  const seen = new Set();
   return words.some((w, i) => {
-    const rest = words.slice(i + 1);
     const prog = base(w);
+    if ((prog !== 'git' && prog !== 'gh' && prog !== 'xargs') || seen.has(prog)) return false;
+    seen.add(prog);
+    const rest = words.slice(i + 1);
     return (prog === 'git' && rest.some((x) => x === 'push' || /^alias\.[^=]*=.*push/i.test(x)))
       || (prog === 'gh' && GH.some((seq) => inOrder(rest, seq)))
       || (prog === 'xargs' && rest.some((x) => ['git', 'gh'].includes(base(x))));
@@ -184,17 +188,81 @@ function ghHits(c, hits) {
   if (group === 'repo' && (action === 'sync' || (action === 'create' && c.argv.some((a) => a === '--push' || a.startsWith('--push='))))) hits.add('repo-push');
 }
 
-// shortcut: `--help` is not treated as safe (an option value could be spelled --help); upgrade if agents need `gh pr create --help`.
-// `gh help pr create` and `git help push` are not publishing commands and pass.
-function publishing(command, shell, cwd, deadline) {
-  const parsed = parse(command, shell);
-  const hits = new Set();
+// The parser takes the apostrophe inside three forms of a commit message for the start of a quoted string, so what follows the message
+// (a push) is read as part of it: an sh ANSI-C string with an escaped apostrophe, a PowerShell string in typographic double quotes, and
+// a PowerShell here-string, the latter also through a variable. The line is read a second time with each of them replaced by a plain
+// word, and what that reading finds is added to the first: it never takes a finding away. The openers are found in the raw text.
+const OPTION = String.raw`(?<![^\s;&|(){}])(?:--message|-[A-Za-z]*m)(?:=|[ \t]+)?`; // -m, a bundle such as -am, --message
+const DQ = String.raw`"\u201c\u201d\u201e`; // PowerShell takes each of these for a double quote
+const SQ = String.raw`'\u2018\u2019\u201a\u201b`;
+const CLOSES = { ansi: /'/, string: new RegExp(`[${DQ}]`) };
+const ANSI = new RegExp(String.raw`${OPTION}\$'`, 'g');
+// groups: 1 = the variable a text is assigned to, 2 = the quote of a single-quoted here-string, 3 = the quote of a plain string
+const PS_MESSAGE = new RegExp(String.raw`(?:${OPTION}|(\$(?:\{[^{}\n]*\}|[\w:]+)[ \t]*\+?=[ \t]*))(?:@(?:([${SQ}])|[${DQ}])[ \t]*(?=\n)|([${DQ}]))`, 'g');
+// For each kind of string: the pattern that reads its text from the end of the opener (sticky; the closing quote, if any, is the next
+// character) or that finds the closing line of a here-string. The reading patterns end where they stop, with nothing required after
+// them: a required closing quote would make a text without one be retried in every possible split, which never ends.
+const BODY = {
+  ansi: /(?:[^'\\]+|\\[\s\S])*/y,
+  string: new RegExp(String.raw`(?:[^\x60${DQ}]+|\x60[\s\S]|[${DQ}]{2})*`, 'y'),
+  single: new RegExp(String.raw`\n[${SQ}]@`, 'g'),
+  double: new RegExp(String.raw`\n[${DQ}]@`, 'g'),
+};
+
+// The line with those messages replaced; the line itself when it holds none. A here-string is stepped over whole, as its text holds no
+// opener; after a plain or ANSI-C string that needs no replacing the search goes on right after its opener, so a quoted mention of an
+// opener does not hide the real one. Once a kind of string has no end, none of its later openers is read, which keeps the search linear.
+function neutralMessages(command, shell) {
+  const text = command.replace(/\r\n?/g, '\n');
+  const opener = shell === 'sh' ? ANSI : PS_MESSAGE;
+  const endless = new Set();
+  let out = '';
+  let done = 0;
+  opener.lastIndex = 0;
+  for (let m; (m = opener.exec(text));) {
+    const from = opener.lastIndex;
+    const [all, variable, single, plain] = m;
+    const kind = shell === 'sh' ? 'ansi' : plain ? 'string' : single ? 'single' : 'double';
+    if (endless.has(kind) || (variable && plain)) continue;
+    const here = kind === 'single' || kind === 'double';
+    const close = BODY[kind];
+    close.lastIndex = from;
+    const found = close.exec(text);
+    if (!found || (!here && !CLOSES[kind].test(text[close.lastIndex] ?? ''))) { endless.add(kind); continue; }
+    const to = here ? found.index : close.lastIndex; // where the body ends
+    const end = to + (here ? found[0].length : 1);
+    const body = text.slice(from, to);
+    const hides = kind === 'ansi' ? body.includes("\\'") : body.includes("'") && !(plain === '"' && text[to] === '"');
+    if (hides) {
+      // the string starts at its `$'`, its `@` or its quote
+      const start = here ? m.index + all.lastIndexOf('@') : from - (kind === 'ansi' ? 2 : 1);
+      out += `${text.slice(done, start)}'x'`;
+      done = end;
+    }
+    if (hides || here) opener.lastIndex = end;
+  }
+  return done ? out + text.slice(done) : command;
+}
+
+function findings(parsed, hits) {
   for (const c of parsed.commands) {
     if (c.name === 'git') gitHits(c, hits);
     if (c.name === 'gh') ghHits(c, hits);
     if (c.unreadable && mentions(c.argv)) hits.add('unreadable');
   }
-  return { hits, ...(hits.size === 1 && hits.has('push') ? pushSubject(parsed, command, shell, cwd, deadline) : {}) };
+}
+
+// shortcut: `--help` is not treated as safe (an option value could be spelled --help); upgrade if agents need `gh pr create --help`.
+// `gh help pr create` and `git help push` are not publishing commands and pass.
+function publishing(command, shell, cwd, deadline) {
+  const parsed = parse(command, shell);
+  const hits = new Set();
+  findings(parsed, hits);
+  // only a push the first reading found can be named by an allowlist entry
+  const plainPush = hits.size === 1 && hits.has('push');
+  const second = neutralMessages(command, shell);
+  if (second !== command) findings(parse(second, shell), hits);
+  return { hits, ...(plainPush && hits.size === 1 ? pushSubject(parsed, command, shell, cwd, deadline) : {}) };
 }
 
 
