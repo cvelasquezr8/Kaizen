@@ -25,9 +25,9 @@
 // *.test.mjs), --help and SKILL.md reads are not runs. A replayed tool_use id or api-request-blob line is not a
 // second event. An unreadable folder or file throws; malformed lines are counted and skipped.
 // Profiles: without --projects the default profile is read, and the worker profile when its folder exists. An event
-// of a transcript copied into a later profile is counted once; events of a later profile carry profile: <index>. Every
-// event of a session found in more than one profile carries ambiguous: true, as either one may have produced it. Copies
-// of a call that disagree on its outcome keep the one that leaves the call a trigger.
+// of a transcript copied into another file, of the same profile or a later one, is counted once; events of a later profile
+// carry profile: <index>. Every event of a session found in more than one profile carries ambiguous: true, as either one
+// may have produced it. Copies of a call that disagree on its outcome keep the one that leaves the call a trigger.
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
@@ -269,16 +269,13 @@ export async function scan({ projectsDir, projectsDirs = projectsDir ? [projects
     for (const f of transcriptFiles(dir)) if (fs.statSync(f).mtimeMs >= sinceMs) await readTranscript(f);
     const found = events.splice(from);
     for (const { session } of found) if (!firstIn.has(session)) firstIn.set(session, profile); else if (firstIn.get(session) !== profile) shared.add(session);
-    const added = [];
     for (const e of found) {
-      const copy = earlier.get(keyOf(e));
-      if (!copy) added.push(e);
-      else if (STRICTNESS[e.outcome] > STRICTNESS[copy.outcome]) copy.outcome = e.outcome; // whichever profile holds it
-    }
-    for (const e of added) {
+      const key = keyOf(e);
+      const copy = earlier.get(key);
+      if (copy) { if (STRICTNESS[e.outcome] > STRICTNESS[copy.outcome]) copy.outcome = e.outcome; continue; } // whichever file holds it
       const own = profile ? { ...e, profile } : e;
       events.push(own);
-      earlier.set(keyOf(e), own);
+      earlier.set(key, own); // set at once: the next copy can be another file of this same profile
     }
   }
   for (const e of events) if (shared.has(e.session)) e.ambiguous = true;

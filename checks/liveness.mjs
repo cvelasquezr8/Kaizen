@@ -22,6 +22,10 @@
 //   R1d a ledger close row with a truthy backfilled is not a trigger event.
 //   R1e id-keyed run lines (not ledger or runs-session) are deduplicated by (session, id) before R1: a start line plus
 //      an exit line of one call cover it once. Lines without an id are not deduplicated.
+//   R1f a session that no run, guard, instruction or tripwire line names ran without the Kaizen hooks (another engine, a
+//      scratch profile): none of its transcript events is a trigger, and the summary counts it. Its failures still count.
+//      A session stays when this cannot be told: a hook log does not read in full, or the run log of its profile (both,
+//      for a session found in both) starts after its first event, or there is none, so its lines may have rotated away.
 //   D4  an uncovered trigger older than the oldest kept run line (both run files, whole log) cannot be judged for runs
 //      evidence: the log may have rotated its run away, so DORMANT would be a guess. A run within maxAgeDays drops it
 //      (live); without one the component is STALE-TRIGGER, counted apart, and does not fail the check. A missed trigger
@@ -163,7 +167,8 @@ function eachLine(file, fn) {
 // smaller than an object per line. An older line matters only as the first run of its component (evidenceSince, a run rotated
 // away) or as the run of a rejected call, so any other old line is skipped unparsed. Equal strings are stored once: one call
 // leaves a line per guard. Returns rows(component), the time of the first run of any component and the rejected calls logged.
-function readRuns(dir, cutoff, rejected) {
+// Every session a line names, however old, is taken out of `silent`.
+function readRuns(dir, cutoff, rejected, silent) {
   const runs = new Map(); // component -> { time, session, id }
   const oldest = new Map(); // component -> its earliest run before the cutoff
   const logged = new Set();
@@ -181,11 +186,13 @@ function readRuns(dir, cutoff, rejected) {
   for (const name of ['runs.jsonl', 'runs.1.jsonl']) eachLine(path.join(dir, name), (line, n) => {
     const m = quickRun(line);
     if (m) {
+      silent.delete(m[2]);
       const t = Date.parse(m[1]);
       if (t < cutoff && oldest.get(m[3])?._t <= t && !rejected.has(`${m[2]}\0${m[4] ?? null}`)) return;
     }
     const r = parseLine(line, name, n);
     if (!r) return;
+    silent.delete(r.session);
     const key = `${r.session}\0${r.toolUseId}`;
     if (rejected.has(key)) logged.add(key);
     const run = { _t: r._t, session: once(r.session), id: once(r.toolUseId) };
@@ -273,7 +280,10 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
   // Calls that no hook may have seen: rejected, or unanswered and young. readRuns notes which of them have a run line.
   const young = (e) => e.outcome === 'unknown' && now - Date.parse(e.time) < GRACE_MS;
   const unsure = new Set((scanned?.events ?? []).filter((e) => e.type === 'tool_use' && (e.outcome === 'rejected' || young(e))).map((e) => `${e.session}\0${e.id}`));
-  const runLogs = () => homes.map((dir, i) => sourceOf(i, `runs:${i}`, () => readRuns(logsOf(dir), sinceMs, unsure)));
+  const silent = new Set((scanned?.events ?? []).map((e) => e.session)); // every session, until a hook log names it
+  const runLogs = () => homes.map((dir, i) => sourceOf(i, `runs:${i}`, () => readRuns(logsOf(dir), sinceMs, unsure, silent)));
+  // A log read line by line: the rows it holds and the error of each line that cannot be read.
+  const lenient = (file, i = 0) => sourceOf(i, `readable:${file}`, () => { const bad = []; return { rows: readJsonl(file, bad), bad }; });
   const tripwireFile = path.join(home, '.kaizen', 'runs', 'tripwire.jsonl');
   const tripwire = () => win(source('tripwire', () => readJsonl(tripwireFile)));
   const ledger = () => win(source('ledger', () => {
@@ -293,6 +303,25 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
     const o = readJson(file);
     return { _t: typeof o?.updatedAt === 'number' ? o.updatedAt : fs.statSync(file).mtimeMs, session: o?.id, id: o?.id };
   }))));
+
+  // R1f: the sessions that ran without the Kaizen hooks. A source that cannot be read leaves no session out.
+  const hookless = new Set();
+  try {
+    const logs = runLogs(); // takes every session with a run line out of `silent`
+    const others = homes.flatMap((dir, i) => ['guards.jsonl', 'instructions.jsonl'].map((f) => [path.join(logsOf(dir), f), i]));
+    for (const [file, i] of [...others, [tripwireFile, 0]]) {
+      const { rows, bad } = lenient(file, i);
+      if (bad.length) throw bad[0];
+      for (const r of rows) silent.delete(r.session);
+    }
+    const seen = new Set();
+    for (const e of events()) {
+      if (seen.has(e.session)) continue;
+      seen.add(e.session); // events are in time order: this is the first one of the session in the window
+      const ran = e.ambiguous ? logs : [logs[e.profile ?? 0]];
+      if (silent.has(e.session) && ran.every((l) => l.first <= e._t)) hookless.add(e.session);
+    }
+  } catch { /* the component that needs that source reports it */ }
 
   // Run evidence for one component: rows { _t, session, id }.
   const evidenceRows = (id, spec) => {
@@ -354,11 +383,12 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
     throw mapError(`unsupported trigger kind "${spec.trigger}"`);
   };
 
-  // R1a and R1c on the trigger events of one component.
+  // R1a, R1c and R1f on the trigger events of one component.
   const noHook = new Set(); // rejected calls no hook saw, once each whatever the number of components
   const refine = (spec, trig, since) => {
     const kind = split(spec.trigger)[0];
-    let t = since === undefined ? trig : trig.filter((e) => e._t >= since);
+    let t = trig.filter((e) => !hookless.has(e.session)); // a ledger row has no session
+    if (since !== undefined) t = t.filter((e) => e._t >= since);
     // An unknown session start (no main transcript read) keeps the trigger: a gap must not hide a miss.
     if (since !== undefined && kind === 'session') t = t.filter((e) => !(Date.parse(scanned?.sessions?.[e.session]) < since));
     if (kind === 'tool_use') {
@@ -384,7 +414,7 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
     let unread = null;
     const part = (fn) => { try { fn(); } catch (e) { unread ??= e; } };
     const readable = (file, i = 0) => {
-      const { rows, bad } = sourceOf(i, `readable:${file}`, () => { const bad = []; return { rows: readJsonl(file, bad), bad }; });
+      const { rows, bad } = lenient(file, i);
       unread ??= bad[0] && inProfile(i, bad[0]);
       return win(rows);
     };
@@ -539,7 +569,7 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
     return `${r.state} liveness-${id}: ${r.text}${PASSING.has(r.state) ? '' : ` (owner: ${owners[id] || 'none'})`}${readNote(id, map[id])}`;
   });
   const passed = [BY_DESIGN, 'stale-trigger'].map((k) => (counts[k] ? `, ${counts[k]} ${k}` : '')).join('');
-  const summary = `liveness: ${counts.live}/${counts.total} live, ${counts.dormant} dormant, ${counts.broken} broken, ${counts.unknown} unknown${counts.excepted ? `, ${counts.excepted} excepted` : ''}${idle.length ? `, ${idle.length} idle (${idle.join(', ')})` : ''}${passed}${noHook.size ? `, ${noHook.size} calls reached no hook` : ''}${homes.length > 1 ? `, ${homes.length} profiles read` : ''} (${Date.now() - started} ms)${noTranscripts ? ' (no transcripts yet)' : ''}`;
+  const summary = `liveness: ${counts.live}/${counts.total} live, ${counts.dormant} dormant, ${counts.broken} broken, ${counts.unknown} unknown${counts.excepted ? `, ${counts.excepted} excepted` : ''}${idle.length ? `, ${idle.length} idle (${idle.join(', ')})` : ''}${passed}${noHook.size ? `, ${noHook.size} calls reached no hook` : ''}${hookless.size ? `, ${hookless.size} sessions ran no Kaizen hook` : ''}${homes.length > 1 ? `, ${homes.length} profiles read` : ''} (${Date.now() - started} ms)${noTranscripts ? ' (no transcripts yet)' : ''}`;
   return { lines, summary, counts, idle, ok: !counts.dormant && !counts.broken && !counts.unknown };
 }
 

@@ -393,3 +393,30 @@ test('profiles: every event of a session present in both is marked ambiguous, an
   const events = json(profileHome([...ONE, ...alone('d1', 5, 'sess-d')], [...ONE, ...TWO, ...alone('w1', 6, 'sess-w')]));
   assert.deepEqual(events.map((e) => [e.id, e.ambiguous]), [['t1', true], ['t2', true], ['d1', undefined], ['w1', undefined]]);
 });
+
+// A copy of a session inside one profile keeps the session and call ids: it is the same action, not a second one.
+function twoFiles(first, second) {
+  const projects = fixture(first, { name: 'a.jsonl' });
+  fs.writeFileSync(path.join(projects, 'proj', 'b.jsonl'), second.join('\n') + '\n');
+  return scan({ projectsDir: projects, since: SINCE });
+}
+
+test('two files of one profile with the same call count one trigger, one run and one failure', async () => {
+  const failed = 'PreToolUse:Bash hook error: [command hook 5]: failed; blocking because onFailure is "block"';
+  const lines = [
+    bash('t1', 'node tools/metrics/metrics.mjs report d', 1), result('t1', 'ok', 2),
+    bash('t2', 'ls', 3), result('t2', failed, 4, { error: true }),
+  ];
+  const r = await twoFiles(lines, lines);
+  assert.equal(r.files, 2);
+  assert.deepEqual(r.events.map((e) => [e.type, e.id]), [['tool_use', 't1'], ['run', 't1'], ['tool_use', 't2'], ['hook_failure', 't2']]);
+});
+
+test('two files of one profile that disagree on the outcome of a call keep the one that leaves it a trigger', async () => {
+  const open = [bash('t1', 'ls', 1)];
+  const rejected = [...open, result('t1', "The user doesn't want to proceed with this tool use. The tool use was rejected", 2, { error: true })];
+  for (const [what, a, b] of [['rejected first', rejected, open], ['unanswered first', open, rejected]]) {
+    const r = await twoFiles(a, b);
+    assert.deepEqual(r.events.map((e) => [e.id, e.outcome]), [['t1', 'unknown']], what);
+  }
+});

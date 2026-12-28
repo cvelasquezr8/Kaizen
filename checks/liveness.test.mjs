@@ -210,8 +210,9 @@ test('a run from another session or with another toolUseId does not cover the tr
 
 test('one run line cannot cover two triggers that carry the same tool_use id', async () => {
   const r = await run(world({
-    logs: { runs: [run1('g1', 'dup', hours(2), 'sa'), run1('g2', 'x', hours(2), 'sa')] },
-    transcripts: { sa: bash('dup', hours(2), 'sa'), 'sa-fork': bash('dup', hours(2), 'sa') }, // a forked transcript replays the id
+    // Two sessions that share a call id are two calls. A copy of one session's call counts once and is covered by its own tests.
+    logs: { runs: [run1('g1', 'dup', hours(2), 'sa'), run1('g2', 'x', hours(2), 'sa'), run1('g2', 'x', hours(2), 'sb')] },
+    transcripts: { sa: bash('dup', hours(2), 'sa'), sb: bash('dup', hours(2), 'sb') },
   }));
   assert.match(lineOf(r, 'hook:g1'), /^DORMANT liveness-hook:g1: trigger dup /);
 });
@@ -625,8 +626,9 @@ test('D4: no run log, a trigger after the oldest line, or an oldest line outside
 test('R1e: two run lines with one session and id still cover only one trigger event', async () => {
   const r = await run(g1World({
     triggers: G1_PLAIN,
-    logs: { runs: [run1('g1', 'dup', hours(2), 'sa'), run1('g1', 'dup', hours(2) - 500, 'sa')] },
-    transcripts: { sa: bash('dup', hours(2), 'sa'), 'sa-fork': bash('dup', hours(2), 'sa') }, // a forked transcript replays the id
+    // Two sessions that share a call id are two calls. A copy of one session's call counts once and is covered by its own tests.
+    logs: { runs: [run1('g1', 'dup', hours(2), 'sa'), run1('g1', 'dup', hours(2) - 500, 'sa'), run1('g2', 'x', hours(2), 'sb')] },
+    transcripts: { sa: bash('dup', hours(2), 'sa'), sb: bash('dup', hours(2), 'sb') },
   }));
   assert.match(lineOf(r, 'hook:g1'), /^DORMANT liveness-hook:g1: trigger dup /);
 });
@@ -638,43 +640,43 @@ test('R1e: the start line and the exit line of one launch cover that launch', as
 });
 
 // request: the owner asking for an on-request component is the trigger; the run must come in that session after the prompt.
-const GO = { 'skill:go-testing': { trigger: 'request:\\bgo test\\b', evidence: 'scan:skill', maxAgeDays: 7 } };
-const ask = (session, ago, uuid, text = 'please run go test') => ({ type: 'user', sessionId: session, timestamp: iso(ago), uuid, message: { role: 'user', content: text } });
-const skillCall = (id, ago, session = S) => [use(id, 'Skill', { skill: 'go-testing' }, ago, session), res(id, 'ok', ago - 1000, { session })];
-const goWorld = (o) => world({ comps: ['skill:go-testing'], triggers: GO, ...o });
+const DUAL = { 'skill:judgment-day': { trigger: 'request:\\bdual review\\b', evidence: 'scan:skill', maxAgeDays: 7 } };
+const ask = (session, ago, uuid, text = 'please run a dual review') => ({ type: 'user', sessionId: session, timestamp: iso(ago), uuid, message: { role: 'user', content: text } });
+const skillCall = (id, ago, session = S) => [use(id, 'Skill', { skill: 'judgment-day' }, ago, session), res(id, 'ok', ago - 1000, { session })];
+const dualWorld = (o) => world({ comps: ['skill:judgment-day'], triggers: DUAL, ...o });
 
 test('request: a run in another session, or before the request in the same session, does not cover it', async () => {
-  const other = await run(goWorld({ transcripts: { [S]: [ask(S, hours(3), 'q1')], s2: skillCall('k1', hours(2), 's2') } }));
-  assert.match(lineOf(other, 'skill:go-testing'), new RegExp(`^DORMANT liveness-skill:go-testing: request q1 at ${dateOf(hours(3))} has no run`));
+  const other = await run(dualWorld({ transcripts: { [S]: [ask(S, hours(3), 'q1')], s2: skillCall('k1', hours(2), 's2') } }));
+  assert.match(lineOf(other, 'skill:judgment-day'), new RegExp(`^DORMANT liveness-skill:judgment-day: request q1 at ${dateOf(hours(3))} has no run`));
   assert.equal(other.ok, false);
-  const early = await run(goWorld({ transcripts: { [S]: [...skillCall('k1', hours(4)), ask(S, hours(3), 'q1')] } }));
-  assert.match(lineOf(early, 'skill:go-testing'), /^DORMANT liveness-skill:go-testing: request q1 /);
+  const early = await run(dualWorld({ transcripts: { [S]: [...skillCall('k1', hours(4)), ask(S, hours(3), 'q1')] } }));
+  assert.match(lineOf(early, 'skill:judgment-day'), /^DORMANT liveness-skill:judgment-day: request q1 /);
 });
 
 test('request: a run after the request in the same session covers it', async () => {
-  const r = await run(goWorld({ transcripts: { [S]: [ask(S, hours(3), 'q1'), ...skillCall('k1', hours(2))] } }));
-  assert.match(lineOf(r, 'skill:go-testing'), /^OK liveness-skill:go-testing: live/);
+  const r = await run(dualWorld({ transcripts: { [S]: [ask(S, hours(3), 'q1'), ...skillCall('k1', hours(2))] } }));
+  assert.match(lineOf(r, 'skill:judgment-day'), /^OK liveness-skill:judgment-day: live/);
   assert.equal(r.ok, true);
 });
 
 test('request: two requests in one session with one run between them leave the second DORMANT', async () => {
-  const r = await run(goWorld({ transcripts: { [S]: [ask(S, hours(5), 'q1'), ...skillCall('k1', hours(4)), ask(S, hours(3), 'q2')] } }));
-  assert.match(lineOf(r, 'skill:go-testing'), new RegExp(`^DORMANT liveness-skill:go-testing: request q2 at ${dateOf(hours(3))} has no run`));
+  const r = await run(dualWorld({ transcripts: { [S]: [ask(S, hours(5), 'q1'), ...skillCall('k1', hours(4)), ask(S, hours(3), 'q2')] } }));
+  assert.match(lineOf(r, 'skill:judgment-day'), new RegExp(`^DORMANT liveness-skill:judgment-day: request q2 at ${dateOf(hours(3))} has no run`));
 });
 
 test('request: a run with no request is LIVE', async () => {
-  const r = await run(goWorld({ transcripts: { [S]: skillCall('k1', hours(2)) } }));
-  assert.match(lineOf(r, 'skill:go-testing'), /^OK liveness-skill:go-testing: live/);
+  const r = await run(dualWorld({ transcripts: { [S]: skillCall('k1', hours(2)) } }));
+  assert.match(lineOf(r, 'skill:judgment-day'), /^OK liveness-skill:judgment-day: live/);
 });
 
 test('request: a prompt that starts with < is not a request, and a non-matching prompt is not either', async () => {
-  const r = await run(goWorld({ transcripts: { [S]: [ask(S, hours(3), 'q1', '<cross-session-message>go test</cross-session-message>'), ask(S, hours(2), 'q2', 'hello')] } }));
-  assert.match(lineOf(r, 'skill:go-testing'), /^IDLE liveness-skill:go-testing: /);
+  const r = await run(dualWorld({ transcripts: { [S]: [ask(S, hours(3), 'q1', '<cross-session-message>dual review</cross-session-message>'), ask(S, hours(2), 'q2', 'hello')] } }));
+  assert.match(lineOf(r, 'skill:judgment-day'), /^IDLE liveness-skill:judgment-day: /);
 });
 
 test('request: a pattern that is not a valid regex makes the component UNKNOWN', async () => {
-  const r = await run(goWorld({ triggers: { 'skill:go-testing': { ...GO['skill:go-testing'], trigger: 'request:(unclosed' } } }));
-  assert.match(lineOf(r, 'skill:go-testing'), /^UNKNOWN liveness-skill:go-testing: .*request pattern/);
+  const r = await run(dualWorld({ triggers: { 'skill:judgment-day': { ...DUAL['skill:judgment-day'], trigger: 'request:(unclosed' } } }));
+  assert.match(lineOf(r, 'skill:judgment-day'), /^UNKNOWN liveness-skill:judgment-day: .*request pattern/);
 });
 
 test('request: each shipped pattern matches its own phrases, any case, and not the other components', () => {
@@ -683,7 +685,6 @@ test('request: each shipped pattern matches its own phrases, any case, and not t
     'skill:backend-check': ['Backend Review please', 'run a backend check', 'hazme la revisi\u00f3n del backend', 'revision de backend'],
     'skill:frontend-check': ['a Frontend Review', 'run a frontend check', 'revisi\u00f3n del frontend', 'review my UI'],
     'skill:chained-pr': ['use chained PRs', 'a stacked PR', 'PRs encadenados', 'pr encadenado'],
-    'skill:go-testing': ['go test ./...', 'a Golang service'],
     'skill:judgment-day': ['judgment day', 'a dual review'],
     'agent:qa-runner': ['QA en vivo', 'live QA'],
   };
@@ -698,41 +699,41 @@ test('request: each shipped pattern matches its own phrases, any case, and not t
 
 // IDLE: nobody asked and nothing ran. It is shown on its own, counted apart, and never passes for live.
 test('IDLE: no request and no run is IDLE, does not fail the check, and the summary names it', async () => {
-  const r = await run(goWorld({}));
-  assert.match(lineOf(r, 'skill:go-testing'), /^IDLE liveness-skill:go-testing: not requested in the last 7 days \(last run: none\)$/);
+  const r = await run(dualWorld({}));
+  assert.match(lineOf(r, 'skill:judgment-day'), /^IDLE liveness-skill:judgment-day: not requested in the last 7 days \(last run: none\)$/);
   assert.equal(r.ok, true);
   assert.equal(r.counts.idle, 1);
   assert.equal(r.counts.dormant, 0);
-  assert.match(r.summary, /^liveness: 0\/1 live, 0 dormant, 0 broken, 0 unknown, 1 idle \(skill:go-testing\) \(\d+ ms\)/);
+  assert.match(r.summary, /^liveness: 0\/1 live, 0 dormant, 0 broken, 0 unknown, 1 idle \(skill:judgment-day\) \(\d+ ms\)/);
 });
 
 test('IDLE: a run older than maxAgeDays with no request is IDLE and names its date', async () => {
-  const w = goWorld({ transcripts: { [S]: skillCall('k1', days(10)) } });
+  const w = dualWorld({ transcripts: { [S]: skillCall('k1', days(10)) } });
   const r = await run({ ...w, since: NOW - days(20) });
-  assert.match(lineOf(r, 'skill:go-testing'), new RegExp(`^IDLE liveness-skill:go-testing: not requested in the last 7 days \\(last run: ${dateOf(days(10))}\\)$`));
+  assert.match(lineOf(r, 'skill:judgment-day'), new RegExp(`^IDLE liveness-skill:judgment-day: not requested in the last 7 days \\(last run: ${dateOf(days(10))}\\)$`));
 });
 
 test('IDLE: idle components never count as live, are listed in order, and an exception does not hide them', async () => {
-  const both = { ...GO, 'skill:other': { ...GO['skill:go-testing'], trigger: 'request:\\bother thing\\b' } };
+  const both = { ...DUAL, 'skill:other': { ...DUAL['skill:judgment-day'], trigger: 'request:\\bother thing\\b' } };
   const exceptions = [{ component: 'skill:other', owner: 'The owner wrote "not now"', expires: dateOf(-days(2)) }];
-  const r = await run(world({ comps: ['skill:go-testing', 'skill:other'], triggers: both, exceptions }));
+  const r = await run(world({ comps: ['skill:judgment-day', 'skill:other'], triggers: both, exceptions }));
   assert.equal(r.counts.live, 0);
   assert.equal(r.counts.excepted, 0);
   assert.equal(r.counts.idle, 2);
-  assert.match(r.summary, /^liveness: 0\/2 live, 0 dormant, 0 broken, 0 unknown, 2 idle \(skill:go-testing, skill:other\) \(\d+ ms\)/);
+  assert.match(r.summary, /^liveness: 0\/2 live, 0 dormant, 0 broken, 0 unknown, 2 idle \(skill:judgment-day, skill:other\) \(\d+ ms\)/);
   assert.equal(state(r, 'skill:other'), 'IDLE');
 });
 
 test('request: a compaction summary that quotes a covered request leaves the component LIVE', async () => {
-  const summary = { ...ask(S, hours(1), 'q2', 'This session is being continued from a previous conversation. The user asked: please run go test'), isCompactSummary: true };
-  const r = await run(goWorld({ transcripts: { [S]: [ask(S, hours(3), 'q1'), ...skillCall('k1', hours(2)), summary] } }));
-  assert.match(lineOf(r, 'skill:go-testing'), /^OK liveness-skill:go-testing: live/);
+  const summary = { ...ask(S, hours(1), 'q2', 'This session is being continued from a previous conversation. The user asked: please run a dual review'), isCompactSummary: true };
+  const r = await run(dualWorld({ transcripts: { [S]: [ask(S, hours(3), 'q1'), ...skillCall('k1', hours(2)), summary] } }));
+  assert.match(lineOf(r, 'skill:judgment-day'), /^OK liveness-skill:judgment-day: live/);
 });
 
 test('request: a request in a later text block, after a <system-reminder> block, is DORMANT without a run', async () => {
-  const blocks = [{ type: 'text', text: '<system-reminder>context</system-reminder>' }, { type: 'text', text: 'please run go test' }];
-  const r = await run(goWorld({ transcripts: { [S]: [{ ...ask(S, hours(3), 'q1'), message: { role: 'user', content: blocks } }] } }));
-  assert.match(lineOf(r, 'skill:go-testing'), /^DORMANT liveness-skill:go-testing: request q1 /);
+  const blocks = [{ type: 'text', text: '<system-reminder>context</system-reminder>' }, { type: 'text', text: 'please run a dual review' }];
+  const r = await run(dualWorld({ transcripts: { [S]: [{ ...ask(S, hours(3), 'q1'), message: { role: 'user', content: blocks } }] } }));
+  assert.match(lineOf(r, 'skill:judgment-day'), /^DORMANT liveness-skill:judgment-day: request q1 /);
 });
 
 // The run logs can hold a week of guard lines, tens of megabytes: the check reads them in pieces and keeps little of each.
@@ -1142,9 +1143,9 @@ test('unchanged states: every state reads as before for inputs without the new e
     ['a torn run log', g1({ logs: { runs: ['{torn'] } }), G1, 'UNKNOWN liveness-hook:g1: runs.jsonl line 1 is malformed (not a JSON object with a valid time) (owner: none)'],
     ['an unreadable settings.json', g1({ settings: '{not json' }), G1, /^UNKNOWN liveness-hook:g1: settings\.json: /],
     ['an owner exception', g1({ exceptions }), G1, `EXCEPTION liveness-hook:g1: until ${dateOf(-days(2))}, "not now" (owner: none)`],
-    ['a request nobody made', goWorld(), 'skill:go-testing', 'IDLE liveness-skill:go-testing: not requested in the last 7 days (last run: none)'],
-    ['a request with its run', goWorld({ transcripts: { [S]: [ask(S, hours(3), 'p1'), ...skillCall('k1', hours(2))] } }), 'skill:go-testing', `OK liveness-skill:go-testing: live (last ${on})`],
-    ['a request without a run', goWorld({ transcripts: { [S]: [ask(S, hours(2), 'p1')] } }), 'skill:go-testing', `DORMANT liveness-skill:go-testing: request p1 at ${on} has no run (owner: none)`],
+    ['a request nobody made', dualWorld(), 'skill:judgment-day', 'IDLE liveness-skill:judgment-day: not requested in the last 7 days (last run: none)'],
+    ['a request with its run', dualWorld({ transcripts: { [S]: [ask(S, hours(3), 'p1'), ...skillCall('k1', hours(2))] } }), 'skill:judgment-day', `OK liveness-skill:judgment-day: live (last ${on})`],
+    ['a request without a run', dualWorld({ transcripts: { [S]: [ask(S, hours(2), 'p1')] } }), 'skill:judgment-day', `DORMANT liveness-skill:judgment-day: request p1 at ${on} has no run (owner: none)`],
     ['idle by design', g1World({ triggers: BY_DESIGN() }), G1, 'IDLE-BY-DESIGN liveness-hook:g1: runs only on demand'],
     ['a trigger older than the log', g1({ logs: { runs: LOG }, transcripts: { [S]: bash('t1', hours(30)) } }), G1, `STALE-TRIGGER liveness-hook:g1: trigger older than the log window (t1 at ${dateOf(hours(30))}, the log starts ${dateOf(hours(5))})`],
     ['a called skill', skill({ transcripts: { [S]: [use('k1', 'Skill', { skill: 'tdd' }, hours(2)), res('k1', 'ok', hours(2))] } }), 'skill:tdd', `OK liveness-skill:tdd: live (last ${on})`],
@@ -1200,15 +1201,15 @@ test('a called skill is dated by its call and notes a read apart', async () => {
 });
 
 test('a read does not cover a request', async () => {
-  const r = await run(goWorld({ transcripts: { [S]: [ask(S, hours(3), 'p1'), ...readSkill('r1', 'go-testing', hours(2))] } }));
-  assert.equal(lineOf(r, 'skill:go-testing'), `DORMANT liveness-skill:go-testing: request p1 at ${dateOf(hours(3))} has no run (owner: none) (read ${dateOf(hours(2))})`);
+  const r = await run(dualWorld({ transcripts: { [S]: [ask(S, hours(3), 'p1'), ...readSkill('r1', 'judgment-day', hours(2))] } }));
+  assert.equal(lineOf(r, 'skill:judgment-day'), `DORMANT liveness-skill:judgment-day: request p1 at ${dateOf(hours(3))} has no run (owner: none) (read ${dateOf(hours(2))})`);
 });
 
 test('a read changes no state: the line without it only gains the note, and the counts stay', async () => {
   const entry = { trigger: 'none', evidence: 'scan:skill', maxAgeDays: 7 };
   const tdd = (over, o = {}) => (lines) => world({ comps: ['skill:tdd'], triggers: { 'skill:tdd': { ...entry, ...over } }, transcripts: { [S]: lines }, ...o });
   const cases = {
-    'not requested': [(lines) => goWorld({ transcripts: { [S]: lines } }), 'go-testing', 'IDLE'],
+    'not requested': [(lines) => dualWorld({ transcripts: { [S]: lines } }), 'judgment-day', 'IDLE'],
     'idle by design': [tdd({ class: 'idle-by-design', reason: 'runs only on demand' }), 'tdd', 'IDLE-BY-DESIGN'],
     'a cut date later than the read': [tdd({ evidenceSince: iso(hours(1)) }), 'tdd', 'DORMANT'],
     'an owner exception': [tdd({}, { exceptions: [{ component: 'skill:tdd', owner: 'The owner wrote "not now"', expires: dateOf(-days(2)) }] }), 'tdd', 'EXCEPTION'],
@@ -1359,8 +1360,8 @@ test('profiles: a call id another session also has does not hide the call that n
 test('profiles: a copied prompt without an id is one request, so the used skill stays live', async () => {
   const { uuid, ...prompt } = ask(S, hours(3), 'p1');
   const lines = [prompt, ...skillCall('k1', hours(2))];
-  const r = await run(addWorker(goWorld({ transcripts: { [S]: lines } }), { transcripts: { [S]: lines } }));
-  assert.equal(lineOf(r, 'skill:go-testing'), `OK liveness-skill:go-testing: live (last ${dateOf(hours(2))})`);
+  const r = await run(addWorker(dualWorld({ transcripts: { [S]: lines } }), { transcripts: { [S]: lines } }));
+  assert.equal(lineOf(r, 'skill:judgment-day'), `OK liveness-skill:judgment-day: live (last ${dateOf(hours(2))})`);
 });
 
 // A transcript present in both profiles does not say which settings ran its hooks: both are applied, the stricter wins.
@@ -1467,4 +1468,99 @@ test('profiles: copies of a call that disagree on its outcome keep the one that 
   expected['skipped, then unanswered'] = `DORMANT liveness-hook:g1: trigger t1 at ${dateOf(hours(2))} has no run, profile ambiguous (owner: none)`;
   assert.deepEqual(lines, expected);
   assert.match(await judge(skip, skip), /^OK liveness-hook:g1: live \(last \S+\) \+ counted as reaching no hook$/, 'copies that agree stay as they are');
+});
+
+const shipped = () => JSON.parse(fs.readFileSync(path.join(HERE, 'liveness-triggers.json'), 'utf8'));
+
+// A copy of a session inside one profile is the same call: one trigger to cover and one failure to report.
+test('a call copied into a second transcript of one profile counts one trigger and one failure', async () => {
+  const lines = bash('dup', hours(2), 'sa');
+  const covered = await run(g1World({ triggers: G1_PLAIN, logs: { runs: [run1('g1', 'dup', hours(2), 'sa')] }, transcripts: { sa: lines, 'sa-copy': lines } }));
+  assert.equal(lineOf(covered, 'hook:g1'), `OK liveness-hook:g1: live (last ${dateOf(hours(2))})`);
+  const failed = FAILED('fa', OWN, hours(3));
+  const broken = await run(g1World({ triggers: G1_PLAIN, transcripts: { [S]: failed, 's1-copy': failed } }));
+  assert.equal(lineOf(broken, 'hook:g1'), `BROKEN liveness-hook:g1: "[command hook 2]: failed" on ${dateOf(hours(3))} (owner: none)`);
+});
+
+// A session with no line from any Kaizen hook ran without them (another engine, a scratch profile): it owes no run.
+const HOOKED = [run1('g2', 'start', hours(5))]; // the run log reaches back 5 hours, and session s1 has Kaizen lines
+const HOOKLESS_NOTE = /, 1 sessions ran no Kaizen hook \(\d+ ms\)$/;
+const probe = bash('p1', hours(2), 'probe');
+
+test('a session with no line from any Kaizen hook gives no triggers and is counted in the summary', async () => {
+  const logs = { runs: [...HOOKED, run1('g1', 't1', hours(3))] };
+  const r = await run(g1World({ triggers: G1_PLAIN, logs, transcripts: { [S]: bash('t1', hours(3)), probe } }));
+  assert.equal(lineOf(r, 'hook:g1'), `OK liveness-hook:g1: live (last ${dateOf(hours(3))})`);
+  assert.match(r.summary, HOOKLESS_NOTE);
+  assert.equal(r.ok, true);
+});
+
+test('a hookless session owes nothing to a request or a session trigger either', async () => {
+  const asked = await run(dualWorld({ logs: { runs: HOOKED }, transcripts: { probe: [ask('probe', hours(2), 'q1')] } }));
+  assert.equal(state(asked, 'skill:judgment-day'), 'IDLE');
+  assert.match(asked.summary, HOOKLESS_NOTE);
+  const triggers = { 'mod:item-tasks': { trigger: 'session', evidence: 'mod-heartbeat', maxAgeDays: 7 } };
+  const mod = await run(world({ comps: ['mod:item-tasks'], triggers, logs: { runs: HOOKED }, transcripts: { probe: [prompt('probe', hours(2), 'p1')] }, store: { 'item-tasks_x.json': beat(S, hours(2)) } }));
+  assert.equal(state(mod, 'mod:item-tasks'), 'OK');
+  assert.match(mod.summary, HOOKLESS_NOTE);
+});
+
+test('a session with a line from any Kaizen hook, in any of its logs, still owes every run', async () => {
+  const row = { time: iso(hours(2)), session: 'probe' };
+  const cases = {
+    'another hook run': { runs: [...HOOKED, run1('g2', 'p1', hours(2), 'probe')] },
+    'a run older than the window': { runs: [run1('g2', 'first', days(10), 'other'), run1('g2', 'old', days(9), 'probe'), ...HOOKED] },
+    'a guard line': { runs: HOOKED, guards: [{ ...row, guard: 'g2', rule: 'guard-slow', verdict: 'info' }] },
+    'an instructions line': { runs: HOOKED, instructions: [{ ...row, file: 'f' }] },
+    'a tripwire line': { runs: HOOKED, tripwire: [{ ...row, agent: 'a1', verdict: 'clean', reason: 'ok' }] },
+  };
+  for (const [what, logs] of Object.entries(cases)) {
+    const r = await run(g1World({ triggers: G1_PLAIN, logs, transcripts: { probe } }));
+    assert.equal(lineOf(r, 'hook:g1'), `DORMANT liveness-hook:g1: trigger p1 at ${dateOf(hours(2))} has no run (owner: none)`, what);
+    assert.doesNotMatch(r.summary, /ran no Kaizen hook/, what);
+  }
+});
+
+test('a session is not left out when its lines could have rotated away or a hook log cannot be read', async () => {
+  const older = await run(g1World({ triggers: G1_PLAIN, logs: { runs: HOOKED }, transcripts: { probe: bash('p1', hours(30), 'probe') } }));
+  assert.equal(state(older, 'hook:g1'), 'STALE-TRIGGER');
+  assert.doesNotMatch(older.summary, /ran no Kaizen hook/);
+  const torn = await run(g1World({ triggers: G1_PLAIN, logs: { runs: HOOKED, instructions: ['{torn'] }, transcripts: { probe } }));
+  assert.equal(state(torn, 'hook:g1'), 'DORMANT');
+  assert.doesNotMatch(torn.summary, /ran no Kaizen hook/);
+});
+
+test('profiles: a session is hookless by the logs of both profiles and the log start of its own', async () => {
+  const workerRuns = { runs: [run1('g2', 'w0', hours(5), W)] };
+  const gone = await run(addWorker(plainWorld({ logs: { runs: HOOKED } }), { logs: workerRuns, transcripts: { probe } }));
+  assert.equal(state(gone, 'hook:g1'), 'DORMANT', 'no trigger is left, so it is judged by its own last run');
+  assert.doesNotMatch(lineOf(gone, 'hook:g1'), /trigger p1/);
+  assert.match(gone.summary, /, 1 sessions ran no Kaizen hook, 2 profiles read \(\d+ ms\)$/);
+  const elsewhere = await run(addWorker(plainWorld({ logs: { runs: [...HOOKED, run1('g2', 'p1', hours(2), 'probe')] } }), { logs: workerRuns, transcripts: { probe } }));
+  assert.match(lineOf(elsewhere, 'hook:g1'), /^DORMANT liveness-hook:g1: trigger p1 /, 'a line in the other profile counts');
+});
+
+test('a failure in a session with no Kaizen line still counts', async () => {
+  const r = await run(g1World({ triggers: G1_PLAIN, logs: { runs: HOOKED }, transcripts: { probe: failedAs('f1', OWN, hours(2), 'probe') } }));
+  assert.equal(lineOf(r, 'hook:g1'), `BROKEN liveness-hook:g1: "[command hook 2]: failed" on ${dateOf(hours(2))} (owner: none)`);
+  assert.match(r.summary, HOOKLESS_NOTE);
+});
+
+// memcheck-release is a PostToolUse hook: no PreToolUse matcher says which calls it answers, so only its runs show it is live.
+test('the shipped memcheck-release entry is judged by its runs', async () => {
+  const id = 'hook:memcheck-release';
+  const settings = JSON.stringify({ hooks: { PostToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: KAIZEN_CMD('/h', 'memcheck-release') }] }] } });
+  const release = (logs) => run(world({ comps: [id], settings, triggers: { [id]: shipped()[id] }, logs, transcripts: { [S]: bash('t1', hours(2)) } }));
+  assert.equal(lineOf(await release({ runs: [run1('memcheck-release', 't1', hours(2))] }), id), `OK liveness-${id}: live (last ${dateOf(hours(2))})`);
+  assert.equal(state(await release({ runs: [run1('memcheck-release', 'old', days(9))] }), id), 'DORMANT');
+});
+
+const ON_DEMAND = ['agent:qa-runner', 'skill:backend-check', 'skill:chained-pr', 'skill:coordinador', 'skill:decision-challenge', 'skill:frontend-check', 'skill:judgment-day', 'tool:factory-report', 'tool:judge', 'tool:memory-fallback'];
+test('the shipped map marks exactly the on-demand components idle by design, each with a one-line reason', () => {
+  const classed = Object.entries(shipped()).filter(([, s]) => s.class !== undefined);
+  assert.deepEqual(classed.map(([id]) => id).sort(), ON_DEMAND);
+  for (const [id, s] of classed) {
+    assert.equal(s.class, 'idle-by-design', id);
+    assert.match(s.reason ?? '', /^needed only [^\r\n]+$/, id);
+  }
 });

@@ -13,8 +13,6 @@
   { "prompt": "Get two independent audits of the finished task before I mark it done", "skill": "executing-plans", "expect": "no-trigger" },
   { "prompt": "Do a frontend review of the checkout page, a full UI and UX analysis", "skill": "frontend-check", "expect": "trigger" },
   { "prompt": "Review the NestJS API controllers for backend problems", "skill": "frontend-check", "expect": "no-trigger" },
-  { "prompt": "Add Go tests with golden files for the Bubbletea teatest model and check the go test coverage", "skill": "go-testing", "expect": "trigger" },
-  { "prompt": "Write the failing test first for this Node bugfix, RED and then GREEN", "skill": "go-testing", "expect": "no-trigger" },
   { "prompt": "I want to be grilled on this idea: stress-test it with rounds of numbered questions", "skill": "grilling", "expect": "trigger" },
   { "prompt": "Research the system first and write the gap register", "skill": "grilling", "expect": "no-trigger" },
   { "prompt": "Trabajemos con worker: modo hub, y delegá a un worker cada tarea", "skill": "hub-worker", "expect": "trigger" },

@@ -33,7 +33,7 @@ const SKILLS = path.join(ROOT, "skills");
 const ALL = [
   "grilling", "writing-plans", "table-tasks", "table-audit", "requesting-code-review",
   "verification-before-completion", "systematic-debugging", "simplify", "chained-pr",
-  "writing-for-agents", "go-testing",
+  "writing-for-agents",
   "discovery", "tdd", "docs",
   "executing-plans", "backend-check", "frontend-check", "judgment-day",
   "item-tasks", "edit-collision", "hub-worker", "hub-paralelo", "hub-orquestador", "decision-challenge", "task-rollover", "coordinador",
