@@ -8,6 +8,7 @@ node tools/daily/daily.mjs run [--job <id>] [--home <dir>]
 ```
 - With no `--job`, the built jobs that are due run one after another, in the order of the table.
 - `--job <id>` runs that one job, due or not. An unknown id, one that waits and one that is a report are usage errors.
+- An entry whose key is not `F<digits>`, or whose `every` is not a string, is never run (`checks/schedule.mjs` names it `FAILED`); with `--job` it is a usage error.
 - `--home <dir>` replaces the user home: state and logs are under `<dir>/.claude/kaizen`.
 - Exit: `0` nothing failed (nothing due, `already running` and low memory included), `1` a job failed or the runner could not do its work, `2` usage error.
 - It does not start when free memory is under 2 GB (`measure` of `tools/memcheck`), and says so. When memory cannot be measured it starts nothing and exits 1.
@@ -17,33 +18,36 @@ A job is a script under `tools/daily/`, run as `node <script> <arguments of the 
 ```
 RESULT {"status":"ok","summary":"...","named":[],"artifact":null}
 ```
-and exits 0. `status` is `ok`, `found` (it worked and names what is wrong) or `failed`. Only these four fields are kept; nothing else the job prints is. A non-zero exit, no `RESULT` line or an invalid one is `failed` with a fixed summary. A script outside `tools/daily/`, also through a link, is not run.
+and exits 0. `status` is `ok`, `found` (it worked and names what is wrong: at least one name that is not blank) or `failed`. Only these four fields are kept; nothing else the job prints is. A non-zero exit, no `RESULT` line or an invalid one is `failed` with a fixed summary. A script outside `tools/daily/`, also through a link, is not run.
 
-The result is written after the job ended, so a job whose runner was killed leaves none and is due again. A failed job is due again after 6 hours, at most twice a day.
+The result is written after the job ended, so a job whose runner was killed leaves none and is due again. A failed job is due again after 6 hours, at most twice more in the same day. Both count inside one local day: on a later day a failed result is due at once, whatever the period, so a job that failed late is tried again after midnight.
 
 ## Time limit
-At `limitSeconds` the runner ends the whole tree of the job and waits until the process table has none of it; the result says `passed its limit of <n> s`. Only processes shown to descend from the job are ended, by parent and creation time: the job first, then each process the table shows under it, one pid at a time, again until none is left. On Windows `taskkill /T` is not used: it follows parent pids with no creation time check, and Windows reuses pids. Elsewhere the job leads a process group of its own, which is ended with it. With no process table only the job is ended.
+At `limitSeconds` the runner ends the whole tree of the job and waits until the process table has none of it; the result says `passed its limit of <n> s`. Only processes shown to descend from the job are ended, by parent and creation time: the job first, then each process the table shows under it, one pid at a time, again until none is left. What is found goes into the lock before anything is ended, and again when a later read finds more. On Windows `taskkill /T` is not used: it follows parent pids with no creation time check, and Windows reuses pids. Elsewhere the job leads a process group of its own, which is ended with it. With no process table only the job is ended.
 
 - A grandchild whose own parent had already ended may not be found.
-- A process whose creation time the system hides is never ended, unless it is the job this runner started itself.
+- A process whose creation time the system hides is never ended, unless it is the job this runner started itself. It counts as still there, so the lock stays.
 - A job that ends within its limit keeps what it left running: nothing looks for it.
 - The wait is at most 60 s. If something is still alive, the job is `failed`, no other job runs, the lock stays and names what is left, and the run exits 1.
 
 The limit of the daily backup, 60 s, is an assumption: it was not measured. A limit is read from the table only. Every run line holds the milliseconds of each job that ran, so the numbers can be corrected.
 
 ## Lock
-`<home>/.claude/kaizen/state/schedule/runner.lock`, one for the machine whatever the profile. It holds the runner (pid and start time) and, while a job runs, the job (id, pid, start time, limit). It is made with an exclusive create.
+`<home>/.claude/kaizen/state/schedule/runner.lock`, one for the machine whatever the profile. It holds the runner (pid and start time) and, while a job runs, the job (id, limit, the times right before and right after it was started, pid) and what was found under it. It is made with an exclusive create. The job is written before it is started, with no pid, and again with its pid.
 
-- A holder is alive when its pid exists and the start time in the process table is the recorded one (10 s of tolerance: a pid can be reused). A process table that cannot be read means alive.
+- The runner is alive when its pid exists and the start time in the process table is the recorded one (10 s of tolerance: a pid can be reused). A process table that cannot be read means alive.
 - Runner alive: `already running`.
-- Runner dead, job alive inside its limit: `already running`.
-- Runner dead, job alive past its limit: the next runner ends the tree of the job, waits for it, and then runs.
-- Both dead: the next runner takes the lock.
+- Runner dead with a job: the next runner looks in the process table for what is alive of the job: the processes the lock names (the job is the one made between its two start times, 1 s on each side) and any that descend from them, also under a parent that is dead. Under a dead parent only what was made before the limit of the job and the 60 s of the wait is taken. The death of the job is not enough.
+  - Alive inside the limit: `already running`.
+  - Alive past the limit: the next runner ends them, waits for them, and then runs.
+  - Nothing alive: the next runner takes the lock.
+  - No process table: `already running`.
+- Runner dead, job with no pid: held until the limit of the job has passed, then free. Off Windows such a job may still live after that.
 - A lock that cannot be understood counts as held until it is 1 minute old.
 
-A dead lock is replaced only under the guard file `runner.lock.takeover`, after reading it again. A guard older than 30 s is one a runner left when it died, and is cleared. To unlock by hand, remove `runner.lock` when no runner or job is running.
+A dead lock is replaced only under the guard file `runner.lock.takeover`, which holds who made it: the lock is read again, the guard has to be the maker's still, and the lock is read back after. A guard older than 30 s is one a runner left when it died, and is cleared. To unlock by hand, remove `runner.lock` when no runner or job is running.
 
-On Windows a job ends with its runner when that one is killed. What the job had started may live on, and the next run does not look for it.
+When a runner is killed, what its job had started may live on: the next run looks for it as above. A process whose own parent had already ended may not be found.
 
 ## Backup job
 `backup-job.mjs` is the daily backup (`F63`). It runs `tools/engram-backup` twice: `backup` into the folder of `KAIZEN_ENGRAM_BACKUP_DIR`, then `verify` of that file in the restore folder `kaizen-daily-restore` of the temp folder. The store is `ENGRAM_DATA_DIR` when set, else `.engram` of the home.
@@ -97,6 +101,11 @@ node tools/daily/health-jobs.mjs doctor|liveness [--home <dir>]
 Test: `node --test tools/daily/health-jobs.test.mjs` (fake checks in a scratch checkout, scratch homes).
 
 ## Run line
-Every run leaves one line in `<home>/.claude/kaizen/logs/runs.jsonl`, component `daily`: `ms`, `verdict` (`ok`, `failed`, `nothing-due`, `already-running`, `low-memory`, `memory-unknown`, `left-running`, `usage`, `error`) and `jobs` (`id`, `status`, `ms`). A log that cannot be written is noted on stderr and changes nothing else.
+Every run leaves one line in `<home>/.claude/kaizen/logs/runs.jsonl`, component `daily`: `ms`, `verdict` (`ok`, `failed`, `nothing-due`, `already-running`, `low-memory`, `memory-unknown`, `left-running`, `usage`, `error`) and `jobs` (`id`, `status`, `ms`).
+- `reason`, on the line of an `error`: the error code, or `an error with no code`.
+- `reason`, on each failed job: the fixed summary of the runner, with the exit code or the signal when the job ended with an error; `the result could not be written (<code>)`; or `reported by the job`. Never a word the job printed.
+- `ended`: the id of a job that a dead runner left and this run ended. It gets no result.
+
+A result of what a job left running is written once, however many later runs find it still there. A log that cannot be written is noted on stderr and changes nothing else.
 
 Test: `node --test tools/daily/daily.test.mjs` (starts real processes on a scratch checkout and scratch homes, and ends only those).
