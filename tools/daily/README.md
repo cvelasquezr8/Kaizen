@@ -67,6 +67,21 @@ node tools/daily/backup-job.mjs --check [--profiles] [--home <dir>]
 
 Test: `node --test tools/daily/backup-job.test.mjs` (made-up stores, a fake engram binary and scratch homes).
 
+## Restore drill
+`restore-drill.mjs` restores the newest proven backup of the backup job into a folder of its own and reads the newest memory back with Engram. Run it by hand.
+
+```
+node tools/daily/restore-drill.mjs --backup-dir <dir> [--target <dir>] [--home <dir>]
+```
+- `DRILL OK <backup>: <n> observations, <n> sessions, newest #<id>` and exit 0 only when every step passed. Any other ending, a usage error too, is one `drill failed: <why>` line on stderr and exit 1.
+- The restore and its proof are `engram-backup.mjs verify`: SHA-256, integrity check, counts equal to the manifest, and Engram opens the copy.
+- The newest memory is the highest `id` of `observations` with no `deleted_at`, read from the backup file. Then `engram timeline <id> --before 1 --after 1 --all` runs on the restored folder only (no other `ENGRAM_*` variable, no release check). The drill needs the line of that id with the title of the backup: white space is folded, and a title cut with `...` passes when at least 40 characters of it are there. No title or content is printed.
+- The live store (`ENGRAM_DATA_DIR` when set, else `.engram` of the home) is never opened. The drill refuses a target that is it, holds it or sits in it, also through a link, and a temp folder inside it.
+- The default target is a new `kaizen-restore-drill-*` folder in the temp folder. It holds a copy of private memory and is removed when the drill ends, passed or failed; a removal that fails is a failed drill that names it. A drill that is killed (Ctrl-C too) leaves it: delete it by hand.
+- `--target <dir>` uses your own folder, which must be inside the temp folder (the rule of `verify`) and empty or absent. It is left in place: delete it by hand.
+
+Test: `node --test tools/daily/restore-drill.test.mjs` (made-up stores, a fake engram binary and scratch homes).
+
 ## Run line
 Every run leaves one line in `<home>/.claude/kaizen/logs/runs.jsonl`, component `daily`: `ms`, `verdict` (`ok`, `failed`, `nothing-due`, `already-running`, `low-memory`, `memory-unknown`, `left-running`, `usage`, `error`) and `jobs` (`id`, `status`, `ms`). A log that cannot be written is noted on stderr and changes nothing else.
 
