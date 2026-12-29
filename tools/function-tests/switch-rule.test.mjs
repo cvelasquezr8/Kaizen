@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { readiness } from '../../hooks/lib/guard-report.mjs';
 import { switchRule } from './switch-rule.mjs';
 
@@ -14,7 +14,8 @@ const HOOKS = fileURLToPath(new URL('../../hooks/', import.meta.url));
 const DEFAULTS = fs.readFileSync(path.join(HOOKS, 'guards.default.json'), 'utf8').replace(/\r\n/g, '\n');
 const USAGE = /usage: node switch-rule\.mjs <guard>\/<rule> --home <guard home>/;
 
-const root = fs.mkdtempSync(path.join(os.tmpdir(), 'switch-rule-test-'));
+// the real path: the command prints the real folder of a home
+const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'switch-rule-test-')));
 after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
 const folder = (name) => fs.mkdtempSync(path.join(root, name));
 
@@ -62,21 +63,23 @@ function isolated() {
   return { env, temp, decoy };
 }
 
-function run(args, script = SCRIPT) {
+// `how` gets the temp folder of the run and gives other variables, a working folder, options of node or a time limit.
+function run(args, script = SCRIPT, how = () => ({})) {
   const { env, temp, decoy } = isolated();
   const before = snapshot(decoy);
-  const r = spawnSync(process.execPath, [script, ...args], { env, encoding: 'utf8', timeout: 60000 });
+  const { env: extra, cwd, node = [], timeout = 60000 } = how(temp);
+  const r = spawnSync(process.execPath, [...node, script, ...args], { env: { ...env, ...extra }, cwd, encoding: 'utf8', timeout });
   assert.deepEqual(fs.readdirSync(temp), [], 'something was left in the temp folder');
   assert.deepEqual(snapshot(decoy), before, 'the guard home of the environment was touched');
   return r;
 }
 
-const switchIt = (home, name = 'danger-guard/recursive-delete') => run([name, '--home', home]);
+const switchIt = (home, name = 'danger-guard/recursive-delete', how) => run([name, '--home', home], SCRIPT, how);
 
 // Exit 1, the reason on stderr, and the home byte for byte the same.
-function refused(home, name, reason) {
+function refused(home, name, reason, how) {
   const before = snapshot(home);
-  const r = switchIt(home, name);
+  const r = switchIt(home, name, how);
   assert.equal(r.status, 1, `${name}: ${r.stdout}${r.stderr}`);
   assert.match(r.stderr, reason, name);
   assert.deepEqual(snapshot(home), before, `${name} changed the home`);
@@ -275,13 +278,13 @@ test('a guards.json that is a link is refused, and the link and its target stay'
 
 // A home with its own copy of the hooks, as the installer leaves it, holding one stand-in guard with one rule. The
 // manifest makes that home the guard home of the copy, so a run that did not set a scratch one would write in it.
-function install(home, guard, rule) {
+function install(home, guard, rule, runs = guard) {
   const lib = path.join(home, 'hooks', 'lib');
   fs.mkdirSync(lib, { recursive: true });
   for (const name of ['guard-core.mjs', 'token-shapes.mjs']) fs.copyFileSync(path.join(HOOKS, 'lib', name), path.join(lib, name));
   fs.mkdirSync(path.join(home, 'hooks', guard));
   fs.writeFileSync(path.join(home, 'hooks', guard, `${guard}.mjs`),
-    `import { runGuard } from '../lib/guard-core.mjs';\nrunGuard({ name: '${guard}', rules: [{ name: '${rule}', check: () => null }] });\n`);
+    `import { runGuard } from '../lib/guard-core.mjs';\nrunGuard({ name: '${runs}', rules: [{ name: '${rule}', check: () => null }] });\n`);
   fs.writeFileSync(path.join(home, 'manifest.json'), '{}');
   return path.join(home, 'hooks');
 }
@@ -394,6 +397,130 @@ test('it runs through a junction or a link to its folder', () => {
   } finally {
     fs.unlinkSync(link);
   }
+});
+
+// A module loaded before the command, to change what node:fs does in its process only.
+function preload(code) {
+  const file = path.join(folder('preload-'), 'preload.mjs');
+  fs.writeFileSync(file, `import fs from 'node:fs';\n${code}`);
+  return pathToFileURL(file).href;
+}
+
+test('a relative temp folder does not let an unknown rule through', () => {
+  const home = makeHome(json(PLAIN), 'danger-guard/no-such-rule');
+  refused(home, 'danger-guard/no-such-rule', /unknown rule: danger-guard has no rule no-such-rule/, (temp) => {
+    const relative = path.basename(temp);
+    return { cwd: path.dirname(temp), env: { TEMP: relative, TMP: relative, TMPDIR: relative } };
+  });
+});
+
+test('a home given through a junction or a link is printed and changed as the real folder', () => {
+  const home = makeHome();
+  const link = path.join(folder('via-'), 'home');
+  fs.symlinkSync(home, link, 'junction');
+  try {
+    const r = switchIt(link);
+    assert.equal(r.status, 0, r.stderr);
+    assert.ok(r.stdout.split('\n').includes(`copy: ${path.join(home, copies(home)[0])}`), r.stdout);
+    assert.doesNotMatch(r.stdout, /via-/);
+    assert.equal(JSON.parse(config(home)).guards['danger-guard'].rules['recursive-delete'], 'enforce');
+  } finally {
+    fs.unlinkSync(link);
+  }
+});
+
+test('a guard that does not record its run under the asked name has not judged the file', () => {
+  const home = makeHome();
+  install(home, 'danger-guard', 'another-rule', 'other-guard');
+  refused(home, 'danger-guard/recursive-delete', /did not record a run of danger-guard/);
+});
+
+test('a guard that does not start is refused with the line that says why and how it ended', () => {
+  const stand = (body) => {
+    const home = makeHome();
+    install(home, 'danger-guard', 'another-rule');
+    const script = path.join(home, 'hooks', 'danger-guard', 'danger-guard.mjs');
+    fs.writeFileSync(script, `${body}\n${fs.readFileSync(script, 'utf8')}`);
+    return home;
+  };
+  refused(stand("import '../lib/gone.mjs';"), 'danger-guard/recursive-delete',
+    /does not accept .*: Error \[ERR_MODULE_NOT_FOUND\].*gone\.mjs.* \(exit 1\)/);
+  refused(stand("console.error('a warning first');\nconsole.error('and more');\nprocess.exit(7);"), 'danger-guard/recursive-delete',
+    /does not accept .*: a warning first \(exit 7\)/);
+});
+
+test('a warning printed before the unknown-rule line does not hide it', () => {
+  const home = makeHome();
+  install(home, 'danger-guard', 'another-rule');
+  const script = path.join(home, 'hooks', 'danger-guard', 'danger-guard.mjs');
+  fs.writeFileSync(script, `console.error('(node:1) Warning: made up');\n${fs.readFileSync(script, 'utf8')}`);
+  refused(home, 'danger-guard/recursive-delete', /unknown rule: danger-guard has no rule recursive-delete/);
+});
+
+test('the mode of the old file holds: POSIX gives it to the new file and the copy, Windows refuses a read-only file and leaves nothing', () => {
+  if (process.platform === 'win32') {
+    const home = makeHome();
+    const file = path.join(home, 'guards.json');
+    fs.chmodSync(file, 0o444);
+    try {
+      // the new file and the copy are read-only too, and still have to go
+      refused(home, 'danger-guard/recursive-delete', /EPERM/);
+    } finally {
+      fs.chmodSync(file, 0o666);
+    }
+    return;
+  }
+  const was = process.umask(0o022);
+  try {
+    // one narrower than a new file gets, one wider than the umask leaves
+    for (const mode of [0o600, 0o666]) {
+      const home = makeHome();
+      fs.chmodSync(path.join(home, 'guards.json'), mode);
+      const r = switchIt(home);
+      assert.equal(r.status, 0, r.stderr);
+      for (const name of ['guards.json', ...copies(home)]) assert.equal(fs.statSync(path.join(home, name)).mode & 0o777, mode, name);
+    }
+  } finally {
+    process.umask(was);
+  }
+});
+
+test('a first read that gets a file cut inside a string is refused, not scanned for ever', () => {
+  const cut = preload(`const read = fs.readFileSync;
+let first = true;
+fs.readFileSync = (file, ...rest) => {
+  const got = read(file, ...rest);
+  if (!first || !String(file).endsWith('guards.json')) return got;
+  first = false;
+  return got.subarray(0, got.indexOf('recursive') + 3);
+};
+`);
+  refused(makeHome(), 'danger-guard/recursive-delete', /Unterminated string/, () => ({ node: ['--import', cut], timeout: 20000 }));
+});
+
+test('a guards.json that was replaced and cannot be read back exits 3 and prints the way back', () => {
+  const damage = preload(`const rename = fs.renameSync;
+fs.renameSync = (from, to) => {
+  rename(from, to);
+  fs.writeFileSync(to, '{');
+};
+`);
+  const home = makeHome();
+  const r = switchIt(home, undefined, () => ({ node: ['--import', damage] }));
+  assert.equal(r.status, 3, `${r.stdout}${r.stderr}`);
+  assert.match(r.stderr, /guards\.json was replaced and cannot be read back/);
+  assert.match(r.stdout, /^way back: node -e "/m);
+  assert.equal(fs.readFileSync(path.join(home, copies(home)[0]), 'utf8'), json(PLAIN));
+});
+
+test('the old file is replaced by a rename, never written in place', () => {
+  const home = makeHome();
+  const held = path.join(folder('held-'), 'guards.json');
+  fs.linkSync(path.join(home, 'guards.json'), held);
+  const r = switchIt(home);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(fs.readFileSync(held, 'utf8'), json(PLAIN));
+  assert.notEqual(config(home), json(PLAIN));
 });
 
 // The count is the one input that can be made to change the world between the first read and the write.

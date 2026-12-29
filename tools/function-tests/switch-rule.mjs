@@ -3,8 +3,9 @@
 // stops valid work in every session of that home. It changes the one value in guards.json and nothing else, keeps a copy
 // of the old file beside it and prints the command that puts the copy back.
 // Usage: node switch-rule.mjs <guard>/<rule> --home <guard home>
-// Exit: 0 switched; 1 refused (the reason is printed, guards.json is as it was; a missing or unreadable one, or a link,
-//       is a refusal too); 2 wrong options, or a --home that is no folder.
+// Exit: 0 switched; 1 refused, and guards.json is as it was (the reason is printed; a missing or unreadable one, or a
+//       link, is a refusal too); 2 wrong options, or a --home that is no folder; 3 guards.json was replaced and could not
+//       be read back: the way back is printed.
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -20,10 +21,14 @@ const NAME = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 // Nothing printed may move the cursor, start a new line or turn the direction of the text.
 const clean = (line) => String(line).replace(/[\u0000-\u001f\u007f-\u009f\u061c\u2028\u2029\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, ' ');
 
+// The path without links and junctions.
+const real = (file) => fs.realpathSync.native(file);
+
 class Refused extends Error {
-  constructor(message, lines = []) {
+  constructor(message, lines = [], exit = 1) {
     super(message);
     this.lines = lines;
+    this.exit = exit;
   }
 }
 
@@ -46,17 +51,26 @@ function guardScript(hooks, guard) {
 
 // The guard itself says which rules it has: it fails closed on a rule name it does not know. It runs here on the new
 // file, in a scratch guard home and on an empty input, so the file is also proven to load before it replaces the old one.
+// Its run log is the proof that it judged: an exit 0 alone could come from a hook that read nothing of this guard.
 function tryOn(script, guard, rule, next) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-switch-'));
+  // absolute, also with a relative TEMP: the guard runs inside it, and a relative guard home would be looked for elsewhere
+  const dir = fs.mkdtempSync(path.resolve(os.tmpdir(), 'kaizen-switch-'));
   try {
     fs.writeFileSync(path.join(dir, 'guards.json'), next);
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^KAIZEN_/i.test(key)));
     for (const key of ['KAIZEN_GUARD_HOME', 'HOME', 'USERPROFILE', 'CLAUDE_CONFIG_DIR', 'TEMP', 'TMP', 'TMPDIR']) env[key] = dir;
     const r = spawnSync(process.execPath, [script], { cwd: dir, env, input: '{}', encoding: 'utf8', timeout: 30000 });
-    if (r.status === 0) return;
-    const said = (r.error?.message ?? r.stderr).trim().split('\n')[0];
+    if (r.status === 0) {
+      const log = path.join(dir, 'logs', 'runs.jsonl');
+      if (fs.existsSync(log) && fs.readFileSync(log, 'utf8').split('\n').some((line) => line && JSON.parse(line).component === guard)) return;
+      throw new Refused(`the guard did not record a run of ${guard}, so nothing shows that it judged the new guards.json`);
+    }
+    // Node prints a warning, or the place of an error, before the line that says what is wrong.
+    const lines = (r.stderr ?? '').split('\n').map((line) => line.trimEnd()).filter(Boolean);
+    const said = lines.find((line) => line.startsWith(`${guard}: `) || /^\w*Error\b/.test(line)) ?? lines[0] ?? r.error?.message ?? '';
     if (said.includes(`unknown rule ${rule})`)) throw new Refused(`unknown rule: ${guard} has no rule ${rule} (its rules are in ${script})`);
-    throw new Refused(`${guard} does not accept the new guards.json, tried on a scratch copy: ${said || `exit ${r.status}`}`);
+    const ended = r.signal ? `signal ${r.signal}` : `exit ${r.status}`;
+    throw new Refused(`${guard} does not accept the new guards.json, tried on a scratch copy: ${said} (${ended})`);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
   }
@@ -144,11 +158,13 @@ function withRule(bytes, guard, rule) {
   return Buffer.from(splice(s, node.start, node.end, '"enforce"'), 'latin1');
 }
 
-// Writes a file that must not exist yet, and records it so that a refusal can remove it.
-function create(file, bytes, made) {
-  const fd = fs.openSync(file, 'wx');
+// Writes a file that must not exist yet, with the mode of the file it stands for, and records it so that a refusal can
+// remove it.
+function create(file, bytes, mode, made) {
+  const fd = fs.openSync(file, 'wx', mode);
   made.push(file);
   try {
+    fs.fchmodSync(fd, mode); // the umask may have cut the mode of the open
     fs.writeFileSync(fd, bytes);
     fs.fsyncSync(fd);
   } finally {
@@ -156,14 +172,14 @@ function create(file, bytes, made) {
   }
 }
 
-function keepCopy(dir, bytes, made) {
+function keepCopy(dir, bytes, mode, made) {
   const now = new Date();
   const two = (n) => String(n).padStart(2, '0');
   const stamp = `${now.getFullYear()}${two(now.getMonth() + 1)}${two(now.getDate())}-${two(now.getHours())}${two(now.getMinutes())}${two(now.getSeconds())}`;
   for (let i = 1; ; i++) {
     const copy = path.join(dir, `guards.${stamp}${i > 1 ? `-${i}` : ''}.json`);
     try {
-      create(copy, bytes, made);
+      create(copy, bytes, mode, made);
       return copy;
     } catch (e) {
       if (e.code !== 'EEXIST') throw e;
@@ -195,6 +211,7 @@ function change(home, guard, rule, count, asked) {
   const name = `${guard}/${rule}`;
   const file = path.resolve(home, 'guards.json');
   const before = readConfig(file);
+  const mode = fs.statSync(file).mode & 0o777;
   const config = configOf(home);
   // A home with its own hooks runs those in its sessions, so only they can say which rules will load there.
   const installed = path.resolve(home, 'hooks');
@@ -203,10 +220,11 @@ function change(home, guard, rule, count, asked) {
   if (!script) throw new Refused(`unknown guard: ${guard} (a guard is a <name>/<name>.mjs with rules in ${hooks})`);
   if (!NAME.test(rule)) throw new Refused(`unknown rule: ${guard} has no rule ${rule}`);
 
-  const next = withRule(before, guard, rule);
-  // what the change must be, whatever the layout of the file: the one value, and the entry it needs
+  // Parsed first: the bytes may be a file caught half written, and the scanner of withRule only ends on a text that parses.
   const wanted = JSON.parse(before);
+  // what the change must be, whatever the layout of the file: the one value, and the entry it needs
   (((wanted.guards ??= {})[guard] ??= { mode: 'log' }).rules ??= {})[rule] = 'enforce';
+  const next = withRule(before, guard, rule);
   if (!isDeepStrictEqual(JSON.parse(next), wanted)) throw new Refused(`cannot change only ${name} in ${file}`);
   asked.push(`asked: ${script}`);
   tryOn(script, guard, rule, next);
@@ -224,9 +242,9 @@ function change(home, guard, rule, count, asked) {
   const made = [];
   let copy;
   try {
-    copy = keepCopy(path.dirname(file), before, made);
+    copy = keepCopy(path.dirname(file), before, mode, made);
     const fresh = `${file}.${process.pid}-${Date.now()}.new`;
-    create(fresh, next, made);
+    create(fresh, next, mode, made);
     // again, right before the file is replaced: a new case of the rule, or another writer of guards.json, may have come
     counted();
     if (!readConfig(file).equals(before)) throw new Refused('guards.json changed while switching: it was left as it is, run the command again');
@@ -240,7 +258,7 @@ function change(home, guard, rule, count, asked) {
   try {
     done.push(`mode of ${name}: ${configOf(home).guards[guard].rules[rule]}`);
   } catch (e) {
-    throw new Refused(`guards.json was replaced and cannot be read back, use the way back: ${e.message}`, done);
+    throw new Refused(`guards.json was replaced and cannot be read back, use the way back: ${e.message}`, done, 3);
   }
   return done;
 }
@@ -253,7 +271,7 @@ export function switchRule(home, guard, rule, { count = readiness } = {}) {
     const out = change(home, guard, rule, count, asked);
     return { code: 0, out: [...out, ...asked].map(clean), err: '' };
   } catch (e) {
-    return { code: 1, out: [...(e.lines ?? []), ...asked].map(clean), err: clean(`switch-rule: ${e.message}`) };
+    return { code: e instanceof Refused ? e.exit : 1, out: [...(e.lines ?? []), ...asked].map(clean), err: clean(`switch-rule: ${e.message}`) };
   }
 }
 
@@ -278,8 +296,13 @@ function options(args) {
   if (home === undefined) return 'missing option --home';
   const parts = /^([^/]+)\/([^/]+)$/.exec(name);
   if (!parts) return `the rule is not <guard>/<rule>: ${name}`;
-  if (!fs.statSync(home, { throwIfNoEntry: false })?.isDirectory()) return `--home is not a folder: ${home}`;
-  return { home: path.resolve(home), guard: parts[1], rule: parts[2] };
+  // the real folder, so what is printed and changed is named as it is, however it was reached
+  let folder;
+  try {
+    folder = real(home);
+  } catch { /* no such path: not a folder either */ }
+  if (!folder || !fs.statSync(folder).isDirectory()) return `--home is not a folder: ${home}`;
+  return { home: folder, guard: parts[1], rule: parts[2] };
 }
 
 function main(args) {
@@ -295,7 +318,6 @@ function main(args) {
 }
 
 // Node loads a script by its real path, so the path it was started by is resolved too: it may go through a junction or a link.
-const real = (file) => fs.realpathSync.native(file);
 if (process.argv[1] && fs.existsSync(process.argv[1]) && real(process.argv[1]) === real(fileURLToPath(import.meta.url))) {
   process.exitCode = main(process.argv.slice(2));
 }
