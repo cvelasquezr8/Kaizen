@@ -396,3 +396,13 @@ for (const [file, name, decision] of [
     assert.doesNotMatch(row.join(" "), /installed copy is|brew install|go install|npx |install\.sh/i);
   });
 }
+
+test("tools/daily has its own row in catalog/tools.md and its decision in the checker", () => {
+  const rows = read("catalog/tools.md").split(/\r?\n/).filter((l) => l.startsWith("|")).map((l) => trim(l).split(/\s\|\s/).map((c) => c.trim()));
+  const row = rows.find((r) => r[0] === "`daily`");
+  assert.ok(row, "catalog/tools.md has no row named daily");
+  assert.match(row[1], /tools\/daily(?![\w-])/);
+  assert.equal(row[5], "own");
+  const own = /tools: \{.*?mk\("own", "([^"]*)"\)/.exec(checker)?.[1] ?? "";
+  assert.ok(own.split(" ").includes("daily"), "the own list of tools lacks daily");
+});
