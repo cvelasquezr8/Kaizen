@@ -14,7 +14,7 @@ import { stripBlocks, markerIds } from '../../hooks/item-context/marker.mjs';
 import { checkItem } from '../compliance/compliance.mjs';
 import { liveness as realLiveness } from '../../checks/liveness.mjs';
 import { findingStats } from './findings.mjs';
-import { firstPassCounts } from './score.mjs';
+import { firstPassCounts, taskScores } from './score.mjs';
 
 const DAY_MS = 86400000;
 const DEFAULT_WEEKLY = { utcOffset: '-05:00', weekStartDay: 1, weekStartHour: 15, cwdItems: {}, accounts: {} };
@@ -376,6 +376,25 @@ function estimates(ledgers, from, to) {
   return { tasks, byType };
 }
 
+const SCORE_WEIGHTS = ['start', 'per_confirmed', 'per_extra_round', 'per_escaped', 'floor'];
+
+// One line per item and task closed in [from, to), backfilled closes aside, scored by score.mjs on every row of its own
+// ledger. A task nobody audited, or a config without weights, gives no score: it would read as the full one.
+function scores(ledgers, from, to, weights) {
+  const usable = SCORE_WEIGHTS.every((k) => Number.isFinite(weights?.[k]));
+  return ledgers.flatMap((l) => {
+    const closed = new Set(l.rows.filter((r) => r.kind === 'close' && r.backfilled !== 'yes' && Date.parse(r.time) >= from && Date.parse(r.time) < to).map((r) => r.task));
+    // The counts need no weights; the score computed without them is dropped below.
+    const scored = new Map(taskScores(l.rows, usable ? weights : {}).map((s) => [s.task, s]));
+    return [...closed].map((task) => {
+      const audited = l.rows.some((r) => r.kind === 'audit' && r.task === task && r.round === 1);
+      const reason = !audited ? 'no round 1 audit row' : usable ? null : 'no score weights in the config';
+      const s = scored.get(task);
+      return { item: l.item, task, score: reason ? null : s.score, confirmed: s?.confirmed ?? null, rounds: s?.rounds ?? null, escaped: s?.escaped ?? null, reason };
+    });
+  }).sort((a, b) => a.item.localeCompare(b.item, 'en', { numeric: true }) || a.task.localeCompare(b.task, 'en', { numeric: true }));
+}
+
 const TIERS = ['low', 'medium', 'high', 'unknown'];
 
 // Closes in [from, to) by the tier they closed under (a close without one is `unknown`): how many, the audit rows of those
@@ -481,6 +500,7 @@ function summarize(d, from, to) {
     codex,
     quality: q,
     estimates: estimates(d.ledgers, from, to),
+    scores: scores(d.ledgers, from, to, d.weights),
     byTier: byTier(d.ledgers, from, to),
     normalized: normalize(totals, owner, codex.totals, q),
     byRole: rollup(rs, (r) => r.role),
@@ -656,7 +676,7 @@ export async function buildWeek({ from, to, split, root, claudeHome = defaultCla
     from: fromMs, to: toMs, sources, itemOf: (cwd) => itemOfCwd(cwd, ctx.cwdItems, ctx.numbers) ?? 'unassigned',
   });
   const { responses, owner, meta } = await readClaude({ homes: claudeHomes, from: fromMs, to: toMs, prices: config.prices, sources });
-  const data = { responses, owner, meta, ledgers, codex: codexRecords, cutoffMs: config.idleCutoffMs ?? loadConfig().idleCutoffMs, attribute: (id, m) => attribute(id, m, ctx), account: (m) => accountOf(m, accounts) };
+  const data = { responses, owner, meta, ledgers, codex: codexRecords, weights: config.score, cutoffMs: config.idleCutoffMs ?? loadConfig().idleCutoffMs, attribute: (id, m) => attribute(id, m, ctx), account: (m) => accountOf(m, accounts) };
   const splitMs = split ? new Date(split).getTime() : null;
   if (splitMs !== null && !(splitMs > fromMs && splitMs < toMs)) throw new Error('split must be inside the window');
   // The two sides use the same counting as the week, so each count adds up to the whole; an event at the split is in after.
@@ -833,6 +853,14 @@ function firstPassText(q) {
   return `${percent(q.firstPassYield)} (${q.firstPassed} of ${q.firstPassAudited} closed tasks with a round 1 audit; ${q.firstPassClosed - q.firstPassAudited} without one are left out)`;
 }
 
+// A saved report from before the scores has no scores key.
+function scoreText(list) {
+  if (list === undefined) return 'not computed (report made before the score per task)';
+  if (!list.length) return 'No closed tasks.';
+  return table(['Item', 'Task', 'Score', 'Confirmed', 'Rounds', 'Escaped'],
+    list.map((s) => [s.item, s.task, s.score ?? `n/a (${s.reason})`, s.confirmed ?? 'n/a', s.rounds ?? 'n/a', s.escaped ?? 'n/a']));
+}
+
 // The cap is a percent; a share equal to it is within it.
 function factoryLine({ item, sharePct, cap }) {
   const text = `factory item ${item}: ${sharePct === null ? 'n/a' : `${sharePct.toFixed(1)}%`} of spend`;
@@ -868,8 +896,8 @@ export function renderWeek(j) {
       auditRows.length ? table(['Account', 'Role', 'Model', 'Responses', 'Cost'], auditRows) : '(none)',
     ].join('\n\n')],
     ['Codex', [bullets([['total tokens', j.codex.totals.total], ['cost', 'n/a (tokens only)']]), codexTable('Home', j.codex.byHome), codexTable('Item', j.codex.byItem), codexTable('Model', j.codex.byModel)].join('\n\n')],
-    ['Quality', bullets([['closed tasks', q.closedTasks], ['backfilled closes (not counted)', q.backfilledCloses], ['audit reported', q.reported], ['audit unique', q.unique], ['audit confirmed', q.confirmed], ['audit refuted', q.refuted], ['audit unproven', q.unproven],
-      ['corrections', q.corrections], ['escaped', q.escaped], ['tdd red', q.tddRed], ['first pass yield', firstPassText(q)], ['ledger problems', q.ledgerProblems]])],
+    ['Quality', [bullets([['closed tasks', q.closedTasks], ['backfilled closes (not counted)', q.backfilledCloses], ['audit reported', q.reported], ['audit unique', q.unique], ['audit confirmed', q.confirmed], ['audit refuted', q.refuted], ['audit unproven', q.unproven],
+      ['corrections', q.corrections], ['escaped', q.escaped], ['tdd red', q.tddRed], ['first pass yield', firstPassText(q)], ['ledger problems', q.ledgerProblems]]), '### Score per task', scoreText(j.scores)].join('\n\n')],
     // A saved report from before this section has no estimates key.
     ['Estimate vs actual', j.estimates === undefined ? 'not computed (report made before the Estimate section)' : j.estimates.tasks.length === 0 ? 'No closed tasks.' : [
       table(['Item', 'Task', 'Type', 'Estimate wall', 'Actual wall', 'Error'], j.estimates.tasks.map((t) => [t.item, t.task, t.type ?? 'n/a',
