@@ -8,8 +8,9 @@ import { taskScores } from './score.mjs';
 
 const ITEM_DIR = /^\d{3} - /;
 const natural = (a, b) => a.localeCompare(b, 'en', { numeric: true });
+// Only a missing folder is empty: one that cannot be listed would pass for a root without its items.
 const subfolders = (dir) => {
-  try { return fs.readdirSync(dir, { withFileTypes: true }).filter((e) => e.isDirectory() && ITEM_DIR.test(e.name)).map((e) => path.join(dir, e.name)); } catch { return []; }
+  try { return fs.readdirSync(dir, { withFileTypes: true }).filter((e) => e.isDirectory() && ITEM_DIR.test(e.name)).map((e) => path.join(dir, e.name)); } catch (e) { if (e.code === 'ENOENT') return []; throw e; }
 };
 
 async function itemRows(dir, { claudeHome, configPath, config }) {

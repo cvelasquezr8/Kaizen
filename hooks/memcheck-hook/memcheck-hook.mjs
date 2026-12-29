@@ -4,7 +4,10 @@
 // Claude session (tools/memcheck/ramqueue.mjs), so two sessions never start heavy work on the same free memory. The call is admitted
 // when it is the first eligible waiter, free memory covers its need and the previous admission had time to allocate; until then the hook
 // waits. A session coordinator can reorder the queue or pause a session (tools/memcheck/turns.mjs): a paused session is denied at once,
-// with no ticket and no measurement. A session runs one suite at a time. A command that only runs turns.mjs is never heavy work.
+// with no ticket and no measurement. A session runs one suite at a time. A command that only runs turns.mjs is never heavy work, and
+// neither is the text a Bash command only writes or shows (searchedText below).
+// While a full suite has or waits for the suite turn, a call that the queue keeps out for it (keptOutBy in ramqueue.mjs) is denied at
+// once, also with no ticket and no measurement; a call that was already waiting gets the same answer at its next look.
 // It never kills anything: leftover orphan processes are listed (name, PID, MB) in a deny reason and the list is saved for `memcheck.mjs --kill`.
 // Usage (hook command): node memcheck-hook.mjs [--need <GB>]   (default 6; a guards.json entry can set the need per command)
 // Admitted: exit 0 with no output (one stderr note, "waited Ns in the RAM queue", when it had to wait). A subagent launch only passes the
@@ -28,7 +31,8 @@
 // Every call leaves one run line (logs/runs.jsonl under the guard home, through logRun) when the process ends, whatever the verdict, so a
 // hook that stays silent still shows it ran; a call that reached the queue adds the outcome (queue: admitted, denied, denied-elsewhere
 // or open), the time waited and, for an open outcome, the reason (the error message), or, for a denied one, the cause (paused,
-// early-stop, memory, session or queue). A line that cannot be written is noted on stderr and changes nothing.
+// early-stop, memory, session, queue or suite). A line that cannot be written is noted on stderr and changes nothing.
+// A call that waited adds the last reason it waited for (waitedFor: memory, queue, session, grace or measure-error), whatever its end.
 // A call that gave back a lost lease adds how many (released), so the log shows that it happened. Each release also writes its own
 // line at once (queue: released, or, the first time only, release-failed with the reason), because a killed hook never writes that count.
 // A call that goes to the queue also leaves a first line (queue: waiting) before it can wait, because a killed or cancelled hook never
@@ -40,8 +44,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { guardHome, logRun, loadConfig } from '../lib/guard-core.mjs';
 import { recordListing, MEASURE_TIMEOUT_MS } from '../../tools/memcheck/memcheck.mjs';
-import { enqueue, tryAdmit, release, remove, view, findOwnerPid, ramMeasure, usesRealMeasure, pollMs, waitBudgetMs, earlyStopMs, lowSinceAfter, withReservation, sleep, describe, RECENT_LEASE_MS } from '../../tools/memcheck/ramqueue.mjs';
-import { currentCoordinator, pauseOf, readTurns } from '../../tools/memcheck/turns.mjs';
+import { enqueue, tryAdmit, release, remove, view, keptOutBy, suiteSince, findOwnerPid, ramMeasure, usesRealMeasure, pollMs, waitBudgetMs, earlyStopMs, lowSinceAfter, withReservation, sleep, describe, RECENT_LEASE_MS } from '../../tools/memcheck/ramqueue.mjs';
+import { clean, currentCoordinator, liveRecords, pauseOf, readTurns } from '../../tools/memcheck/turns.mjs';
 
 // Case-insensitive; .cmd or .exe may follow the program name (Windows).
 const HEAVY = [
@@ -127,6 +131,167 @@ function heavyProcs(command, tool) {
   return Math.min(most, MOST_PROCS);
 }
 
+// Text is no work: the heavy words are not searched in the body that cat or tee only writes to a file, nor in the quoted text that
+// echo or printf only shows or writes. This reader is strict on purpose (shell-parse.mjs reads on over an open quote and keeps no
+// place in the text): when the shape is not sure, the whole command is searched.
+const OPERATOR = /&&|\|\||\|&|&>>|&>|<<<|<<-|<<|<>|<&|>>|>&|>\||[;&|<>\n]/y;
+const HEREDOC_TAG = /[ \t]*(?:'([^'\n]*)'|"([^"\\$`\n]*)"|\\?([\w.-]+))(?=[\s;&|<>]|$)/y;
+// Unquoted: a group or a substitution, $'..' and $"..", a "${...}" that may hold quotes, a carriage return, a PowerShell here-string.
+const UNSURE = /[()`\r]|\$['"]|\$\{(?!\w+\})|@['"]\n/y;
+const COMPOUND_WORD = /^(?:if|then|elif|else|fi|for|while|until|do|done|case|esac|function|select|coproc|time|exec|!|\{|\})$/;
+const FILE_OUTPUT = /^(?:>|>>|>\||&>|&>>)$/;
+const SUBSTITUTION = /\$\(|`|<\(/;
+
+const without = (text, spans) => [...spans].sort((a, b) => a[0] - b[0]).reduceRight((rest, [from, to]) => rest.slice(0, from) + rest.slice(to), text);
+
+// The simple commands of a Bash text, or null when its shape is not sure.
+function bashCommands(text) {
+  const commands = [];
+  const pending = []; // heredocs whose body has not begun
+  const fresh = () => ({ words: [], redirects: [], heredocs: [], piped: false });
+  let cur = fresh();
+  let word = null; // { value, from, to, quoted: places of the quoted text inside }
+  let redirect = null; // the redirection that takes the next word
+  let i = 0;
+  const grow = (value) => {
+    word ??= { value: '', from: i, quoted: [] };
+    word.value += value;
+  };
+  const endWord = () => {
+    if (!word) return;
+    word.to = i;
+    if (redirect) redirect.target = word;
+    else cur.words.push(word);
+    redirect = null;
+    word = null;
+  };
+  while (i < text.length) {
+    const c = text[i];
+    OPERATOR.lastIndex = i;
+    const operator = OPERATOR.exec(text)?.[0];
+    UNSURE.lastIndex = i;
+    if (operator && /[<>]/.test(operator)) {
+      let fd = '';
+      if (word && /^\d+$/.test(text.slice(word.from, i))) { fd = word.value; word = null; }
+      endWord();
+      if (redirect) return null;
+      i += operator.length;
+      if (operator === '<<' || operator === '<<-') {
+        HEREDOC_TAG.lastIndex = i;
+        const tag = HEREDOC_TAG.exec(text);
+        if (!tag) return null;
+        const heredoc = { end: tag[1] ?? tag[2] ?? tag[3], fd, strip: operator === '<<-', expands: !/['"\\]/.test(tag[0]) };
+        cur.heredocs.push(heredoc);
+        pending.push(heredoc);
+        i = HEREDOC_TAG.lastIndex;
+      } else {
+        redirect = { op: operator, fd };
+        cur.redirects.push(redirect);
+      }
+    } else if (operator) {
+      endWord();
+      if (redirect) return null;
+      cur.piped = operator === '|' || operator === '|&';
+      commands.push(cur);
+      cur = fresh();
+      i += operator.length;
+      if (operator !== '\n') continue;
+      for (const heredoc of pending.splice(0)) {
+        heredoc.from = i;
+        for (let found = false; !found;) {
+          if (i >= text.length) return null; // no end
+          const eol = text.indexOf('\n', i);
+          const line = text.slice(i, eol < 0 ? text.length : eol);
+          found = (heredoc.strip ? line.replace(/^\t+/, '') : line) === heredoc.end;
+          if (found) heredoc.to = i;
+          i = eol < 0 ? text.length : eol + 1;
+        }
+        if (!heredoc.expands) continue;
+        const body = text.slice(heredoc.from, heredoc.to);
+        if (body.includes('\\\n')) return null; // a joined line can hide the end
+        heredoc.expands = SUBSTITUTION.test(body);
+      }
+    } else if (c === ' ' || c === '\t') {
+      endWord();
+      i++;
+    } else if (c === '#' && !word) {
+      const eol = text.indexOf('\n', i);
+      i = eol < 0 ? text.length : eol;
+    } else if (c === "'") {
+      const end = text.indexOf("'", i + 1);
+      if (end < 0) return null;
+      grow(text.slice(i + 1, end));
+      word.quoted.push([i + 1, end]);
+      i = end + 1;
+    } else if (c === '"') {
+      let end = i + 1;
+      while (end < text.length && text[end] !== '"') end += text[end] === '\\' ? 2 : 1;
+      if (end >= text.length) return null;
+      const inner = text.slice(i + 1, end);
+      if (/\$\(|`|\$\{(?!\w+\})/.test(inner)) return null; // it may hold quotes of its own
+      grow(inner);
+      if (!SUBSTITUTION.test(inner)) word.quoted.push([i + 1, end]);
+      i = end + 1;
+    } else if (c === '\\') {
+      if (i + 1 >= text.length) return null;
+      if (text[i + 1] !== '\n') grow(text[i + 1]);
+      i += 2;
+    } else if (UNSURE.test(text)) {
+      return null;
+    } else {
+      grow(c);
+      i++;
+    }
+  }
+  endWord();
+  if (redirect || pending.length) return null;
+  commands.push(cur);
+  return commands;
+}
+
+// The places of one command that are text only: none when in doubt.
+function textSpans(text, { words, redirects, heredocs, piped }) {
+  const at = words.findIndex((word) => !/^[A-Za-z_]\w*\+?=/.test(word.value));
+  const name = at < 0 ? '' : text.slice(words[at].from, words[at].to);
+  const shows = name === 'echo' || name === 'printf';
+  if (piped || !(shows || name === 'cat' || name === 'tee')) return [];
+  if (redirects.some(({ op, target }) => op === '<>' || (op === '>&' && !/^[12]$/.test(target.value)))) return [];
+  const args = words.slice(at + 1);
+  const outputs = redirects.filter(({ op }) => FILE_OUTPUT.test(op));
+  const targets = outputs.map(({ target }) => target);
+  let spans;
+  if (shows) {
+    if (name === 'printf' && args.some((word) => word.value.startsWith('-v'))) return []; // into a variable
+    spans = args.flatMap((word) => word.quoted);
+  } else {
+    const stdout = redirects.some(({ op, fd }) => op === '>&' && /^1?$/.test(fd)) ? undefined : outputs.findLast(({ fd }) => /^1?$/.test(fd))?.target;
+    const files = name === 'tee' ? args.filter((word) => !word.value.startsWith('-')) : [];
+    if (![stdout, ...files].some((word) => word && !word.value.startsWith('/dev/'))) return [];
+    targets.push(...files);
+    spans = heredocs.filter((heredoc) => /^0?$/.test(heredoc.fd) && !heredoc.expands).map((heredoc) => [heredoc.from, heredoc.to]);
+  }
+  if (!spans.length) return [];
+  // A written file that the rest of the call names again may be run there.
+  const rest = without(text, [...spans, ...targets.map(({ from, to }) => [from, to])]).replace(/["']/g, '');
+  for (const { value } of targets) {
+    if (value.startsWith('/dev/')) {
+      if (value === '/dev/null' || (shows && /^\/dev\/std(?:out|err)$/.test(value))) continue;
+      return [];
+    }
+    const base = value.split(/[\\/]/).pop();
+    if (!base || /[$*?[{~]/.test(base)) return []; // the name is not known
+    if (new RegExp(`(?<![\\w.-])${base.replace(/[.+^|()\]}\\]/g, '\\$&')}(?![\\w.-])`, 'i').test(rest)) return [];
+  }
+  return spans;
+}
+
+// The text of a Bash command in which the heavy words are searched.
+function searchedText(command) {
+  const commands = bashCommands(command);
+  if (!commands || commands.some(({ words }) => COMPOUND_WORD.test(words[0]?.value))) return command;
+  return without(command, commands.flatMap((one) => textSpans(command, one)));
+}
+
 const deadline = Date.now() + waitBudgetMs();
 const MIN_MEASURE_WINDOW_MS = MEASURE_TIMEOUT_MS + 1000; // a real measurement may take up to 10 s: less time than this is not enough for one
 
@@ -137,6 +302,7 @@ let outcome = null; // admitted | denied | denied-elsewhere | open
 let reason = null; // why a fail-open happened
 let cause = null; // why a call was denied: one fixed word, never free text
 let released = 0; // how many lost leases this call gave back
+let waitedFor = null; // the last reason this call waited for: one fixed word, never free text
 const startedAt = Date.now();
 const runLine = (fields) => logRun('memcheck-hook', {
   session: input?.session_id,
@@ -146,7 +312,7 @@ const runLine = (fields) => logRun('memcheck-hook', {
 });
 process.on('exit', () => {
   if (ticket && !admitted) remove(ticket.id); // an error, a deny or a fail-open leaves no waiter behind
-  runLine(outcome ? { queue: outcome, waitedMs: Date.now() - startedAt, ...(reason ? { reason: reason.slice(0, 200) } : {}), ...(cause ? { cause } : {}), ...(released ? { released } : {}) } : {});
+  runLine(outcome ? { queue: outcome, waitedMs: Date.now() - startedAt, ...(reason ? { reason: reason.slice(0, 200) } : {}), ...(cause ? { cause } : {}), ...(waitedFor ? { waitedFor } : {}), ...(released ? { released } : {}) } : {});
 });
 
 const failOpen = (message, why = message) => {
@@ -173,7 +339,8 @@ try {
 const isShell = input.tool_name === 'Bash' || input.tool_name === 'PowerShell';
 const command = String(input.tool_input?.command ?? '');
 // The keyword that made a shell command heavy ("npm test", "node --test", "playwright"): the only part of the command that is stored.
-const keyword = isShell && !TURNS_COMMAND.test(command.trim()) ? HEAVY.map((re) => re.exec(command)?.[0]).find(Boolean)?.toLowerCase().replace(/\s+/g, ' ') ?? null : null;
+const searched = input.tool_name === 'Bash' ? searchedText(command) : command;
+const keyword = isShell && !TURNS_COMMAND.test(command.trim()) ? HEAVY.map((re) => re.exec(searched)?.[0]).find(Boolean)?.toLowerCase().replace(/\s+/g, ' ') ?? null : null;
 const isHeavy = input.tool_name === 'Agent' || input.tool_name === 'Task' || keyword !== null;
 if (!isHeavy) process.exit(0);
 
@@ -209,7 +376,7 @@ function needOverrides() {
 // The command text of a shell call, or the description of a subagent launch. Used here only to pick the need; never stored.
 const matchText = isShell ? command : String(input.tool_input?.description ?? '');
 const oneNeedGb = needOverrides().find((o) => o.re.test(matchText))?.gb ?? Number(defaultNeed);
-const procs = keyword ? heavyProcs(command, input.tool_name) : 1;
+const procs = keyword ? heavyProcs(searched, input.tool_name) : 1;
 const needGb = oneNeedGb * procs;
 
 const seconds = (ms) => Math.round(ms / 1000);
@@ -284,6 +451,40 @@ function denyReason(position, last, why) {
 }
 
 const denyPaused = (pause) => deny('paused', pauseReason(pause));
+
+// The queue as it is now, or null when it cannot be read: then no suite keeps the call out here.
+function lookAtQueue() {
+  try {
+    return view();
+  } catch {
+    return null;
+  }
+}
+
+// Whose full suite it is, as the line of a waiting full run names it: the name of its session, quoted as the free text it is, else
+// the start of the session id; a run with no session is named by its process.
+function suiteOwner({ session, hookPid }) {
+  if (!session) return `the full suite of a terminal (pid ${hookPid})`;
+  if (session === input.session_id) return 'your own full suite';
+  let name;
+  try {
+    name = liveRecords().find((r) => r.sessionId === session && r.name)?.name;
+  } catch { /* the short id serves */ }
+  return `the full suite of ${name ? JSON.stringify(name) : clean(session).slice(0, 8)}`;
+}
+
+// The deny of a call that the full suite of the ticket `by` keeps out. turn is the queue's suite turn, for the count of the suites
+// behind that one, or undefined when the queue cannot be listed.
+function denySuite(by, turn) {
+  const since = new Date(suiteSince(by)).toTimeString().slice(0, 5);
+  const more = turn?.waiting.filter((t) => t.id !== by.id).length;
+  deny('suite', [
+    `Not now: ${suiteOwner(by)} ${by.admittedAt == null ? 'waits for' : 'has'} the suite turn, in ${clean(by.cwd) || '-'}, since ${since}.`,
+    ...(more === undefined ? [] : [`More suites waiting: ${more}.`]),
+    'Light work (reading, editing, small commands) may go on.',
+    `Run in the background, then repeat the command: node "${fileURLToPath(new URL('../../tools/memcheck/ramqueue.mjs', import.meta.url))}" --wait-suite`,
+  ].join(' '));
+}
 
 const TAIL_BYTES = 1024 * 1024; // bounds each look: what says that a live call is over is at the very end of a log or a transcript
 
@@ -406,6 +607,9 @@ function releaseLease(id) {
 function gate() {
   const pause = pauseNow();
   if (pause) return denyPaused(pause);
+  const found = lookAtQueue();
+  const keeps = found && keptOutBy(found.suite, { session: input.session_id, tool: input.tool_name }, readTurns().sessions, found.time);
+  if (keeps) return denySuite(keeps, found.suite);
   runLine({ queue: 'waiting' }); // a hook killed or cancelled from here on never runs its exit handler
   try {
     ticket = enqueue({
@@ -456,6 +660,7 @@ function gate() {
     }
     if (r.why === 'withdrawn') leaveDenied();
     if (r.why === 'paused') return denyPaused(r.pause);
+    if (r.why === 'suite') return denySuite(r.by, lookAtQueue()?.suite);
     if (r.why === 'session') releaseEndedLeases();
     // A measurement that failed with no reading yet is a failure of the check itself, not a reason to block. One that failed because
     // the time ran out is not: the call goes on to the deny below.
@@ -468,10 +673,12 @@ function gate() {
     why = r.why;
     lowSince = lowSinceAfter(lowSince, r, Date.now());
     if (r.why === 'memory' && lowSince !== null && Date.now() - lowSince >= earlyStopMs() && !currentCoordinator()) {
+      if (waited) waitedFor = why; // a deny at the first attempt waited for nothing
       early = true;
       break;
     }
     waited = true;
+    if (why !== 'gone') waitedFor = why; // a ticket that went missing is no reason to wait: the one before it stands
     sleep(Math.max(1, Math.min(pollMs(), deadline - Date.now())));
   }
 

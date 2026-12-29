@@ -557,3 +557,179 @@ test('the home switch is ignored unless KAIZEN_GUARD_TEST=1', () => {
     Object.assign(process.env, saved);
   }
 });
+
+// ---- the run line of a command ----------------------------------------------------------------------------------------
+
+const runLog = (h) => path.join(h.home, '.claude', 'kaizen', 'logs', 'runs.jsonl');
+const runText = (h) => (fs.existsSync(runLog(h)) ? fs.readFileSync(runLog(h), 'utf8') : '');
+// The lines without what changes from run to run.
+const traced = (h) => runText(h).split('\n').filter(Boolean).map((line) => {
+  const { time, ms, slow, ...rest } = JSON.parse(line);
+  assert.ok(Number.isFinite(Date.parse(time)) && Number.isInteger(ms), line);
+  return rest;
+});
+// `order` is the [session, state] of each entry in turn order.
+const traceRow = (session, command, result, order, cause) => ({
+  session, component: 'turns', toolUseId: null, command, result, ...(cause ? { cause } : {}), entries: order.map(([s, state], i) => ({ session: s, state, place: i + 1 })), sessions: order.length,
+});
+
+test('turns trace: claim, set and release each leave one line with the states, the places and the count, and no name or reason', () => {
+  const h = makeHome();
+  // The order in the file is not the turn order.
+  writeTurns(h, { sessions: [entry(WORKER, 'wait', { name: 'secret name', reason: 'secret reason' }), entry(THIRD, 'turn')] });
+  ok(h, COORD, 'claim');
+  ok(h, COORD, 'set', 'local_worker', '--state', 'pause', '--reason', 'secret words');
+  ok(h, COORD, 'release');
+  const after = [[THIRD, 'turn'], [WORKER, 'pause']];
+  assert.deepEqual(traced(h), [
+    traceRow(COORD, 'claim', 'done', [[THIRD, 'turn'], [WORKER, 'wait']]),
+    traceRow(COORD, 'set', 'done', after),
+    traceRow(COORD, 'release', 'done', after), // what it removed
+  ]);
+  assert.doesNotMatch(runText(h), /secret|Hub|Rater|Third|local_/);
+});
+
+// Runs the command with the replacement of the turns file failing.
+const runUnwritable = (h, caller, ...args) => {
+  const preload = path.join(h.home, 'unwritable.cjs');
+  fs.writeFileSync(preload, `const fs = require('node:fs');
+const real = fs.renameSync;
+fs.renameSync = function (from, to) {
+  if (String(to).endsWith('session-turns.json')) throw Object.assign(new Error('EIO: secret disk error'), { code: 'EIO' });
+  return real.call(this, from, to);
+};
+`);
+  return spawnSync(process.execPath, ['--require', preload, script, ...args], { encoding: 'utf8', env: envFor(h, caller) });
+};
+
+test('turns trace: a refused claim leaves its line as refused, and a command that failed leaves it as failed', () => {
+  const h = makeHome();
+  ok(h, COORD, 'claim');
+  ok(h, COORD, 'set', THIRD, '--state', 'wait', '--reason', 'secret reason');
+  fs.rmSync(runLog(h));
+  const found = [[THIRD, 'wait']]; // as the command found the entries: nothing changed
+  const lockHeld = (...args) => {
+    fs.writeFileSync(lockOf(h), 'someone.else'); // fresh: not stale for 10 s
+    const r = run(h, ...args);
+    fs.rmSync(lockOf(h));
+    return r;
+  };
+  const failed = (session, command, order, cause) => traceRow(session, command, 'failed', order, cause);
+  const cases = [
+    [2, () => run(h, WORKER, 'claim'), traceRow(WORKER, 'claim', 'refused', found)],
+    [2, () => run(h, WORKER, 'release'), traceRow(WORKER, 'release', 'refused', found)],
+    [1, () => run(h, COORD, 'set', 'secret-target', '--state', 'wait'), failed(COORD, 'set', found, 'target')],
+    [1, () => run(h, COORD, 'set', 'local_twin', '--state', 'wait'), failed(COORD, 'set', found, 'target')],
+    [1, () => run(h, COORD, 'set', COORD, '--state', 'pause'), failed(COORD, 'set', found, 'target')],
+    [1, () => run(h, 'no-file-session', 'claim'), failed('no-file-session', 'claim', found, 'caller')],
+    [1, () => run(h, 'my free text id', 'claim'), failed('not-an-id', 'claim', found, 'caller')],
+    [1, () => run(h, null, 'release'), failed('', 'release', [], 'caller')],
+    [1, () => runUnwritable(h, COORD, 'set', WORKER, '--state', 'pause'), failed(COORD, 'set', found, 'io')],
+    [1, () => runBusy(h, COORD, `${pids.third}.json`, 'release'), failed(COORD, 'release', found, 'io')],
+    [1, () => runBusy(h, COORD, 'session-turns.json', 'release'), failed(COORD, 'release', [], 'io')],
+    [1, () => lockHeld(COORD, 'release'), failed(COORD, 'release', [], 'io')],
+    // The role is held by a caller that no session file names.
+    [1, () => {
+      writeTurns(h, { coordinator: { session: 'no-file-session', pid: pids.coord, name: 'Gone' }, sessions: [entry(THIRD, 'wait')] });
+      return run(h, 'no-file-session', 'release');
+    }, failed('no-file-session', 'release', found, 'caller')],
+  ];
+  for (const [status, command, expected] of cases) {
+    const r = command();
+    assert.equal(r.status, status, r.stdout + r.stderr);
+    assert.deepEqual(traced(h).at(-1), expected, r.stderr);
+  }
+  assert.equal(traced(h).length, cases.length, 'one line per command');
+  assert.doesNotMatch(runText(h), /secret|free text|EBUSY|EIO|unknown|coordinator/);
+
+  // Entries of a file edited by hand: only the shape of an id is written, up to 80 characters.
+  const edited = makeHome();
+  const longest = 'y'.repeat(80);
+  writeTurns(edited, { sessions: [entry('some words by hand', 'turn'), entry(longest, 'wait'), entry(`${longest}y`, 'pause')] });
+  ok(edited, COORD, 'claim');
+  assert.deepEqual(traced(edited), [traceRow(COORD, 'claim', 'done', [['not-an-id', 'turn'], [longest, 'wait'], ['not-an-id', 'pause']])]);
+});
+
+test('turns trace: show, clear and bad usage leave no line', () => {
+  const h = makeHome();
+  writeTurns(h, { coordinator: { session: COORD, pid: pids.coord, name: 'Hub' }, sessions: [entry(WORKER, 'wait')] });
+  ok(h, COORD, 'show');
+  ok(h, null, 'show', '--json');
+  assert.equal(run(h, WORKER, 'clear').status, 2);
+  assert.equal(run(h, null, 'clear').status, 1);
+  ok(h, COORD, 'clear', WORKER);
+  ok(h, COORD, 'clear');
+  for (const args of [[], ['bogus'], ['claim', '--nope'], ['set', WORKER], ['release', 'x']]) {
+    assert.equal(run(h, COORD, ...args).status, 1, args.join(' '));
+  }
+  assert.equal(fs.existsSync(runLog(h)), false);
+  ok(h, COORD, 'release'); // the same home does take a line, so the absence above means something
+  assert.equal(traced(h).length, 1);
+});
+
+test('turns trace: a run log that cannot be written, or a guard core that fails, changes neither stdout nor the exit code', () => {
+  const answers = (h, tool = script) => [[COORD, 'claim'], [WORKER, 'claim'], [COORD, 'release']].map(([caller, command]) => {
+    const r = spawnSync(process.execPath, [tool, command], { encoding: 'utf8', env: envFor(h, caller) });
+    return [r.status, r.stdout];
+  });
+  const plain = answers(makeHome());
+  assert.deepEqual(plain.map(([status]) => status), [0, 2, 0], 'done and refused');
+
+  const h = makeHome();
+  fs.mkdirSync(runLog(h), { recursive: true }); // the log path is a folder
+  assert.deepEqual(answers(h), plain);
+  assert.match(ok(h, COORD, 'claim').stderr, /^turns: cannot write the run log: /);
+
+  // A copy of the tool, with the guard core given or none at all.
+  const copy = (core) => {
+    const dir = fs.mkdtempSync(path.join(root, 'copy-'));
+    fs.mkdirSync(path.join(dir, 'tools', 'memcheck'), { recursive: true });
+    for (const name of ['turns.mjs', 'ramqueue.mjs', 'memcheck.mjs']) {
+      fs.copyFileSync(fileURLToPath(new URL(name, import.meta.url)), path.join(dir, 'tools', 'memcheck', name));
+    }
+    if (core) {
+      fs.mkdirSync(path.join(dir, 'hooks', 'lib'), { recursive: true });
+      fs.writeFileSync(path.join(dir, 'hooks', 'lib', 'guard-core.mjs'), core);
+    }
+    return path.join(dir, 'tools', 'memcheck', 'turns.mjs');
+  };
+  const throwing = copy(`import fs from 'node:fs';
+export const guardHome = () => process.env.KAIZEN_GUARD_HOME;
+export function logRun() {
+  fs.writeFileSync(process.env.KAIZEN_GUARD_HOME + '/asked', '');
+  throw new Error('broken writer');
+}
+`);
+  const broken = makeHome();
+  assert.deepEqual(answers(broken, throwing), plain);
+  assert.equal(fs.existsSync(path.join(broken.home, '.claude', 'kaizen', 'asked')), true, 'the writer was called');
+
+  // With no calling session nothing else loads the guard core, so only the trace misses it.
+  const lone = spawnSync(process.execPath, [copy(null), 'release'], { encoding: 'utf8', env: envFor(makeHome(), null) });
+  const whole = run(makeHome(), null, 'release');
+  assert.deepEqual([lone.status, lone.stdout, lone.stderr], [whole.status, whole.stdout, whole.stderr]);
+});
+
+test('turns trace: the line of a done claim lists the entries as they are after it, without the pause it ended', () => {
+  const h = makeHome();
+  writeTurns(h, { sessions: [entry(COORD, 'pause'), entry(THIRD, 'wait')] });
+  ok(h, COORD, 'claim');
+  assert.deepEqual(traced(h), [traceRow(COORD, 'claim', 'done', [[THIRD, 'wait']])]);
+});
+
+test('turns trace: the line is written after the answer and with the lock given back', () => {
+  const dir = fs.mkdtempSync(path.join(root, 'copy-'));
+  fs.mkdirSync(path.join(dir, 'tools', 'memcheck'), { recursive: true });
+  fs.mkdirSync(path.join(dir, 'hooks', 'lib'), { recursive: true });
+  for (const name of ['turns.mjs', 'ramqueue.mjs', 'memcheck.mjs']) {
+    fs.copyFileSync(fileURLToPath(new URL(name, import.meta.url)), path.join(dir, 'tools', 'memcheck', name));
+  }
+  fs.writeFileSync(path.join(dir, 'hooks', 'lib', 'guard-core.mjs'), `import fs from 'node:fs';
+export const guardHome = () => process.env.KAIZEN_GUARD_HOME;
+export const logRun = () => fs.writeSync(2, 'traced, lock held: ' + fs.existsSync(process.env.KAIZEN_GUARD_HOME + '/ramqueue/queue.lock'));
+`);
+  const h = makeHome();
+  const traceOf = (caller) => spawnSync(process.execPath, [path.join(dir, 'tools', 'memcheck', 'turns.mjs'), 'claim'], { encoding: 'utf8', env: envFor(h, caller) }).stderr;
+  assert.equal(traceOf(COORD), 'traced, lock held: false');
+  assert.match(traceOf(WORKER), /^turns: refused: .*\ntraced, lock held: false$/);
+});
