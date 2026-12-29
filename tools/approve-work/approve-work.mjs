@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // Writes the approved-work list commit-guard reads, so a commit made under a plan the owner approved is not reported as
-// unapproved work. The list is <guard home>/state/approved-work.json: [{ repo, branch, plan, until, quote, added }]; the guard
-// reads repo, branch and until, the rest says who approved what. The repository top and the branch come from git in the folder
-// given, never from the caller, because the guard matches them exactly. See README.md.
+// unapproved work, and beside an approved plan file the record of what was approved. The list is
+// <guard home>/state/approved-work.json: [{ repo, branch, plan, until, quote, added }]; the guard reads repo, branch and until,
+// the rest says who approved what. The repository top and the branch come from git in the folder given, never from the
+// caller, because the guard matches them exactly. See README.md.
 // Run as a command, or imported: `add`, `checkWsl` and `liveEntries` let another tool record or read an approval with the
 // same rules, so the list has one writer and one reader.
 // Test-only environment, the same seam as commit-guard: KAIZEN_GUARD_WSL=<node script> with KAIZEN_GUARD_TEST=1 replaces wsl.
@@ -11,13 +12,18 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import { plain } from '../../hooks/lib/board-rows.mjs';
 import { guardHome } from '../../hooks/lib/guard-core.mjs';
 import { isInside } from '../../hooks/lib/path-policy.mjs';
 import { sleep, withLock } from '../memcheck/ramqueue.mjs';
+import { planDigest } from '../plan-lint/digest.mjs';
+import { estimateRows } from '../plan-lint/gate.mjs';
+import { checkText, planOf, scan } from '../plan-lint/plan-lint.mjs';
+import { planWaves } from '../waves/waves.mjs';
 
 const USAGE = `usage: approve-work add --repo <dir> [--wsl <distro>] --plan <path or title> --quote "<owner words>" [--days n]
        approve-work remove --repo <path> --branch <name>
-       approve-work list`;
+       approve-work list [--records [<plan>]]`;
 const OPTIONS = { add: ['repo', 'wsl', 'plan', 'quote', 'days'], remove: ['repo', 'branch'], list: [] };
 const PROTECTED_BRANCHES = new Set(['main', 'master', 'developer', 'develop']); // commit-guard's protected branches
 // The protected name behind a branch: a branch literally named heads/main is a text git also prints for main itself.
@@ -94,19 +100,24 @@ function replace(file, data, lock, token) {
   }
 }
 
+// Runs work(save) under the lock of this tool; save(file, data) puts the data in place of the file, see replace.
+function underLock(work) {
+  const dir = path.join(home(), 'state', 'approve-work');
+  let token; // what this writer puts in the lock file
+  const write = (fd, owner) => { token = owner; fs.writeSync(fd, owner); };
+  withLock(dir, () => work((file, data) => replace(file, data, path.join(dir, 'queue.lock'), token)), { write });
+}
+
 // Runs change(list) under the lock and writes what it returns, so two writers never lose each other's entry.
 function update(change) {
   const file = listFile();
-  const dir = path.join(path.dirname(file), 'approve-work');
-  let token; // what this writer puts in the lock file
-  const write = (fd, owner) => { token = owner; fs.writeSync(fd, owner); };
   try {
-    withLock(dir, () => {
+    underLock((save) => {
       const list = readList();
       const bad = (list ?? []).findIndex((e) => !readable(e));
       if (bad >= 0) throw new Refused(`element ${bad + 1} of the approved-work list cannot be read as an entry, left as it is: ${file}`);
-      replace(file, change(list), path.join(dir, 'queue.lock'), token);
-    }, { write });
+      save(file, change(list));
+    });
   } catch (e) {
     if (e instanceof Refused) throw e;
     const why = e.message.startsWith('cannot lock') ? 'another write holds its lock, try again' : e.message.replace(/\s+/g, ' '); // the lock is memcheck's, and so is its wording
@@ -148,6 +159,78 @@ function location(dir, wsl) {
   return { repo: wsl ? `//wsl.localhost/${wsl}/${slashed(top).replace(/^\/+/, '')}` : top, branch, short: single(short, 'branch name') };
 }
 
+// ---- the approval record ------------------------------------------------------------------------------------------
+
+const isFile = (file) => {
+  try { return fs.statSync(file).isFile(); } catch { return false; }
+};
+const recordFile = (plan) => `${plan.replace(/\.md$/i, '')}.approval.json`;
+
+// The record beside a plan, or null when there is none that can be read.
+function readRecord(plan) {
+  try {
+    const record = JSON.parse(fs.readFileSync(recordFile(plan), 'utf8'));
+    return typeof record?.digest === 'string' ? record : null;
+  } catch {
+    return null;
+  }
+}
+
+// What the command `plan-lint --gate` answers, over the repository approved and the Kaizen folder: its first ten lines.
+function gateOf(text, plan, repo) {
+  const { status, lines } = checkText(text, plan, { repos: [repo, process.env.KAIZEN_ROOT].filter(Boolean), gate: true });
+  return { status: status === 'PASS' ? 'PASS' : 'FAIL', findings: lines.slice(0, 10) };
+}
+
+// The Estimate: line above the first section and the minutes of the live rows, null when one of them has none.
+function estimateOf(text) {
+  const { lines, fenced } = scan(text);
+  const section = lines.findIndex((l, i) => !fenced[i] && /^##\s/.test(l));
+  const line = lines.slice(0, section < 0 ? lines.length : section).find((l, i) => !fenced[i] && l.startsWith('Estimate:'))?.trimEnd() ?? null;
+  const rows = estimateRows(text);
+  return { line, minutes: rows.some((r) => r.minutes === null) ? null : rows.reduce((sum, r) => sum + r.minutes, 0) };
+}
+
+// Which tasks can run together: asked only when two or more are still open.
+function wavesOf(text) {
+  const open = planOf(scan(text)).rows.filter((r) => !/^(done|dropped)/i.test(plain(r.state)));
+  return open.length < 2 ? null : planWaves(text);
+}
+
+// A part that fails keeps its failure in its place, so the other parts are still recorded.
+function part(take) {
+  try {
+    return take();
+  } catch (e) {
+    return { error: `could not run: ${String(e?.message ?? e).split(/\r?\n/)[0]}` };
+  }
+}
+
+// Writes the record of the plan beside it and returns where, or undefined when none was written: the approval itself never
+// depends on it. The same plan approved again keeps what another version of this tool added to the record.
+function recordPlan(plan, { repo, quote, approved }) {
+  try {
+    const text = fs.readFileSync(plan, 'utf8');
+    if (!planOf(scan(text)).table) {
+      console.error(`approve-work: ${plan} has no task table: no record written`);
+      return undefined;
+    }
+    const record = {
+      plan, digest: planDigest(text), approved, quote,
+      gate: part(() => gateOf(text, plan, repo)), estimate: part(() => estimateOf(text)), waves: part(() => wavesOf(text)),
+    };
+    const file = recordFile(plan);
+    underLock((save) => {
+      const old = readRecord(plan);
+      save(file, old?.digest === record.digest ? { ...old, ...record } : record);
+    });
+    return file;
+  } catch (e) {
+    console.error(`approve-work: the record of the plan cannot be written: ${e.message.replace(/\s+/g, ' ')}`);
+    return undefined;
+  }
+}
+
 // The usage rules of --wsl, apart from `add` so that a caller can refuse its own command line before it writes anything.
 export function checkWsl(dir, wsl) {
   if (!/^[A-Za-z0-9][\w.-]*$/.test(wsl)) throw new Usage('--wsl needs the name of a distro');
@@ -166,9 +249,15 @@ export function add({ repo: dir, wsl, plan, quote, days: given }) {
   if (PROTECTED_BRANCHES.has(bareName(branch))) throw new Refused(`no approval is recorded for ${branch}: commit on a feature branch`);
   if (short !== branch) throw new Refused(`the branch name ${branch} is ambiguous in ${repo}: git calls it ${short}; rename the branch or the ref that shares its name`);
   const added = new Date();
-  const entry = { repo, branch, plan, until: new Date(added.getTime() + days * DAY_MS).toISOString(), quote, added: added.toISOString() };
+  // A plan that names a file is that file: the entry keeps where it is, and the record of the approval goes beside it.
+  const file = isFile(plan) ? slashed(path.resolve(plan)) : undefined;
+  const record = file && recordPlan(file, { repo, quote, approved: added.toISOString() });
+  const entry = { repo, branch, plan: file ?? plan, until: new Date(added.getTime() + days * DAY_MS).toISOString(), quote, added: added.toISOString() };
   update((list) => [...(list ?? []).filter((e) => live(String(e?.until)) && !sameEntry(e, repo, branch)), entry]);
+  // Said after the write, so that a refusal stays one line.
+  if (!file && /\.md$/i.test(plan.trim())) console.error(`approve-work: ${plan} is no file: taken as a title, no record written`);
   console.log(`APPROVED ${branch} in ${repo} until ${entry.until}`);
+  return record;
 }
 
 // The entries that still approve. No list is no entry; a file that cannot be read as a list throws.
@@ -188,7 +277,32 @@ function remove({ repo: dir, branch }) {
   console.log(`REMOVED ${branch} in ${repo}`);
 }
 
-function list() {
+// For each plan file of the live entries, or the one given: whether its record is there and still says what the plan says.
+// A title is no plan file: an entry names a file by its absolute path.
+function listRecords(given) {
+  const wanted = given === undefined ? undefined : slashed(path.resolve(given));
+  const named = liveEntries().map((e) => e.plan).filter((plan) => typeof plan === 'string'
+    && (wanted === undefined ? path.isAbsolute(plan) && (/\.md$/i.test(plan) || isFile(plan)) : sameRepo(plan, wanted))); // paths match as repositories do
+  const plans = named.filter((plan, i) => named.findIndex((other) => sameRepo(other, plan)) === i);
+  let missing = 0;
+  for (const plan of plans) {
+    const record = readRecord(plan);
+    if (!record) {
+      missing++;
+      console.log(`MISSING record of ${plan}`);
+      continue;
+    }
+    let digest;
+    try { digest = planDigest(fs.readFileSync(plan, 'utf8')); } catch { /* a plan that is gone is not the one approved */ }
+    console.log(`record ${plan}: approved ${String(record.approved).slice(0, 10)}${digest === record.digest ? '' : ', changed since'}`);
+  }
+  if (!plans.length) console.log(`RECORDS FAIL no live entry names ${given ?? 'a plan file'}`);
+  else console.log(missing ? `RECORDS FAIL ${missing}/${plans.length}` : `RECORDS OK ${plans.length}`);
+  if (missing || !plans.length) process.exitCode = 1;
+}
+
+function list({ records, plan }) {
+  if (records) return listRecords(plan);
   const entries = readList() ?? [];
   if (!entries.length) console.log(`no entries: ${listFile()}`);
   const text = (v) => JSON.stringify(String(v ?? '')).slice(1, -1); // one line per entry, whatever the words hold
@@ -200,13 +314,21 @@ function list() {
 
 function main([command, ...args]) {
   if (!Object.hasOwn(OPTIONS, command ?? '')) throw new Usage('the command is add, remove or list');
+  const listing = command === 'list';
+  const options = Object.fromEntries(OPTIONS[command].map((n) => [n, { type: 'string' }]));
+  if (listing) options.records = { type: 'boolean' };
   let values;
+  let positionals;
   try {
-    ({ values } = parseArgs({ args, options: Object.fromEntries(OPTIONS[command].map((n) => [n, { type: 'string' }])) }));
+    ({ values, positionals } = parseArgs({ args, options, allowPositionals: listing }));
   } catch (e) {
     throw new Usage(e.message);
   }
-  ({ add, remove, list })[command](values);
+  if (positionals.length > (values.records ? 1 : 0)) throw new Usage('list takes one plan, after --records');
+  if (command === 'remove') return remove(values);
+  if (listing) return list({ ...values, plan: positionals[0] });
+  const record = add(values);
+  if (record) console.log(`record: ${record}`);
 }
 
 // Whether this file is the program that was started. The two paths are compared by where they lead: a link, a long-path

@@ -3,6 +3,7 @@ Lints a feature document or a STATUS.md board against the task-table rules, and 
 
 ```
 node tools/plan-lint/plan-lint.mjs <file>... [--repo <dir>]... [--gate] [--proofs]
+node tools/plan-lint/plan-lint.mjs --digest <plan>
 node tools/plan-lint/plan-lint.mjs --score <report> [--verdicts <verifier report>]
 node tools/plan-lint/plan-lint.mjs --prove <out> --mutant "<what is broken>" -- "<command>"
 ```
@@ -78,6 +79,11 @@ Judged per sentence, outside fences and inline code. A sentence ends after `.` o
 ## Output
 One line per finding `<file>:<line>: <rule>: <message>` and per stale claim `<file>:<line>: stale: <claim>: <why>` (lines are 1-based). Per file `<file>: PASS|FAIL|COULD NOT CHECK (<kind>; <n> findings; claims <h> holds, <s> stale, <u> unverifiable)`; a could-not-check file also gets a `<file>: could not check: <reason>` line. The last line is `plan-lint: PASS|FAIL|COULD NOT CHECK`.
 
+## Digest (--digest)
+`--digest <plan>` prints the sha256 (64 hex digits) of the plan and nothing else, so a judge report or an approval can name the plan it read. It stays the same while the approved plan is carried out, and changes with any other edit (a Validator, an Expected or Files cell, a spec, a risk, a new row). It takes one file and no other option; a file with no task table is a usage error (2), one that cannot be read is 3.
+
+What is hashed: the text without a byte order mark, with `\n` line ends and no spaces at the end of a line, cut at `## Log` (outside fences). Before the first `##`, a line that starts with `State:` or `Plan v<digits>` is left out. In every table outside fences, a row counts by its cells (padding does not count), the cells of the columns `State` and `Updated` count as empty, and in a `Detail` column whatever follows the first `est <n> min` is left out, the estimate itself stays. So a task is closed by writing its result after the estimate; a Detail with no estimate counts whole.
+
 Exit codes:
 - `0` pass.
 - `1` fail: any finding or stale claim in any file (wins over 3).
@@ -90,6 +96,6 @@ Exit codes:
 - A plan whose tasks are a list, not a table, is could not check.
 - A locator path holding spaces is read only as a whole backticked span `path:N` or `path:N-M`; outside backticks it is cut at the first space.
 
-Exports for other tools: `parsePlan(text)`, `lintText(text, kind)`, `checkClaims(text, kind, repos)`, `main(argv)`; `gateText(text, { file, repos })` and `proofsText(text, { file, repos })` from `gate.mjs`; `RUBRIC`, `scoreText(text)` and `scoreVerdicts(reportText, verdictsText)` from `score.mjs`.
+Exports for other tools: `parsePlan(text)`, `lintText(text, kind)`, `checkClaims(text, kind, repos)`, `checkText(text, file, { repos, gate, proofs })` (what the command answers for one file: status and finding lines), `main(argv)`; `planDigest(text)` from `digest.mjs`; `gateText(text, { file, repos })` and `proofsText(text, { file, repos })` from `gate.mjs`; `RUBRIC`, `scoreText(text)` and `scoreVerdicts(reportText, verdictsText)` from `score.mjs`.
 
 Test: `node --test tools/plan-lint/plan-lint.test.mjs tools/plan-lint/gate.test.mjs tools/plan-lint/score.test.mjs` (builds throw-away git repos and plans in the temp folder).

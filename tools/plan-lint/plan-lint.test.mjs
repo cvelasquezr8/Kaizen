@@ -512,3 +512,83 @@ test('last commit: the first sha after the phrase in the sentence is the claim, 
   assert.deepEqual(kv(`The last commit, ${old}, is here.`), [['last-commit', 'stale']]);
   assert.deepEqual(kv(`HEAD now at ${old}.`), [['last-commit', 'stale']]);
 });
+
+// A plan with everything a digest has to see through: a header, specs, a padded task table, a final review and a log.
+const approved = ({ first = 'Plan v1; not approved yet.', spec = '- S1 The first rule holds.', state = 'pending', updated = '2026-12-01',
+  validator = '`npm test`', detail = 'S1; risk normal; est 30 min', docs = 'S1; risk normal', check = 'pending', extra = [], log = '' } = {}) => [
+  '# Plan', '', first, 'State: draft', 'Goal: one thing.', '', '## Specs', spec, '', '## Tasks',
+  '| Task | State | Validator | Expected | Detail | Updated |', '| --- | --- | --- | --- | --- | --- |',
+  `| T1 Alpha | ${state} | ${validator} | exit 0 | ${detail} | ${updated} |`,
+  `| T2 Docs | pending | \`b\` | exit 0 | ${docs} | 2026-12-01 |`,
+  ...extra, '',
+  '```', '| T9 Example | pending | `d` | exit 0 | est 5 min. a fenced example | 2026-12-01 |', '```', '',
+  '## Final review', '| Task | State | Validator | Expected | Detail | Updated |', '| --- | --- | --- | --- | --- | --- |',
+  `| A1 Tests | ${check} | \`e\` | exit 0 | est 5 min | 2026-12-01 |`, '',
+  '## Log', '- L1 started', log,
+].join('\n');
+const digestOf = (text) => {
+  const r = cli(['--digest', file(text, tmp('digest'), 'plan.md')]);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(r.stderr, '');
+  assert.match(r.stdout, /^[0-9a-f]{64}\n$/);
+  return r.stdout.trim();
+};
+
+test('approval record: a row closed the way the method closes it, and the line that says approved, keep the digest', async () => {
+  const before = digestOf(approved());
+  const closed = approved({
+    first: 'Plan v2 (2026-12-02); its approval is in the log.', state: 'done', check: 'done', updated: '2026-12-05',
+    detail: 'S1; risk normal; est 30 min. delivered: 1a2b3c4; two findings, both fixed', log: '- L2 approved\n- L3 T1 done',
+  }).replace('State: draft\n', 'State: approved\n');
+  assert.equal(digestOf(closed), before);
+  const { planDigest } = await import('./digest.mjs');
+  assert.equal(planDigest(approved()), before, 'the exported function gives what the command prints');
+});
+
+test('approval record: line ends, a byte order mark, spaces at a line end and table padding keep the digest', () => {
+  const before = digestOf(approved());
+  assert.equal(digestOf(`\uFEFF${approved().replace(/\n/g, '\r\n')}`), before);
+  assert.equal(digestOf(approved().replace('Goal: one thing.', 'Goal: one thing.   ').replace('- S1 The first rule holds.', '- S1 The first rule holds. ')), before);
+  const padded = approved()
+    .replace('| T1 Alpha | pending |', '|   T1 Alpha   |   pending    |')
+    .replace('| Task | State | Validator |', '| Task     | State   | Validator      |')
+    .replace('| --- | --- | --- |', '|---------|:--------|----------------|')
+    .replace('|---------|:--------|----------------|', '|---------|---------|----------------|');
+  assert.equal(digestOf(padded), before);
+  assert.equal(digestOf(approved().replace('\n## Log\n- L1 started\n', '')), before, 'a plan with no log yet');
+});
+
+test('approval record: one word of a spec, a Validator cell, a new row or the estimate changes the digest', () => {
+  const before = digestOf(approved());
+  const changed = {
+    spec: { spec: '- S1 The first rule fails.' },
+    validator: { validator: '`npm run test`' },
+    row: { extra: ['| T3 New | pending | `c` | exit 0 | S1; risk normal | 2026-12-01 |'] },
+    estimate: { detail: 'S1; risk normal; est 31 min' },
+    risk: { detail: 'S1; risk high; est 30 min' },
+    'a Detail with no estimate counts whole': { docs: 'S1; risk normal. delivered: 1a2b3c4' },
+  };
+  for (const [what, change] of Object.entries(changed)) assert.notEqual(digestOf(approved(change)), before, what);
+  // A fenced example is text of the plan, not a table: what stands after its estimate counts.
+  assert.notEqual(digestOf(approved().replace('a fenced example', 'another example')), before);
+  // Only the lines above the first section are left out.
+  assert.notEqual(digestOf(approved({ spec: '- S1 The first rule holds.\nState: kept here' })), before);
+});
+
+test('approval record: a digest of no plan is a usage error, and of an unreadable file exit 3', () => {
+  const plan = file(approved(), tmp('digest'), 'plan.md');
+  const notes = file('# Notes\n\n## Specs\n- S1 A rule.\n', tmp('digest'), 'notes.md');
+  for (const args of [
+    ['--digest'], ['--digest', notes], ['--digest', plan, plan], ['--digest', plan, '--gate'], ['--gate', '--digest', plan],
+    ['--digest', plan, '--repo', scratch], ['--digest', plan, '--proofs'], ['--digest', plan, '--score', plan],
+  ]) {
+    const r = cli(args);
+    assert.equal(r.status, 2, `${args.join(' ')}: ${r.stdout}${r.stderr}`);
+    assert.equal(r.stdout, '', args.join(' '));
+    assert.match(r.stderr, /--digest <plan>|no task table/, args.join(' '));
+  }
+  const gone = cli(['--digest', path.join(scratch, 'nowhere.md')]);
+  assert.equal(gone.status, 3, gone.stderr);
+  assert.equal(gone.stdout, '');
+  assert.match(gone.stderr, /nowhere\.md/);
+});

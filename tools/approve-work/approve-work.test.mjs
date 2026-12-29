@@ -594,3 +594,222 @@ test('after the audit: the tool started through a link runs its command', () => 
     fs.unlinkSync(link);
   }
 });
+
+// ---- the approval record: what was approved, kept beside the plan ---------------------------------------------------
+const lint = fileURLToPath(new URL('../plan-lint/plan-lint.mjs', import.meta.url));
+const ESTIMATE_LINE = 'Estimate: active 10m-20m, wall 30m-40m, 0-100 tokens, $0.00-$1.00 (n=6)';
+// A task row of the plan below; `spec` and `risk` keep the plan clean for the gate.
+const task = (id, { state = 'pending', detail = 'S1; depends on none; est 30 min; risk high', files = `code/${id.split(' ')[0]}.mjs` } = {}) =>
+  `| ${id} | ${state} | \`node --test a.test.mjs\` | \`# fail 0\` | ${files} | ${detail} | 2026-12-15 |`;
+// A plan the gate passes: its evidence cites a file of the approved repository and one of the Kaizen folder.
+const planText = (rows = [task('T1 Alpha')]) => [
+  '# Plan', '', 'Depends on: none', 'Production code: no', 'Shell: Git Bash', ESTIMATE_LINE, '',
+  '## Evidence',
+  '- E1 VERIFIED (this machine, 2026-12-15): the helper holds the rule (`code/in-repo.mjs:1`, `kit/in-root.mjs:1`).', '',
+  '## Specs', '- S1 Rule one. Validator: T1. Boundary: edge case. Negative: bad input fails.', '',
+  '## Tasks', '',
+  '| Task | State | Validator | Expected | Files | Detail | Updated |',
+  '| --- | --- | --- | --- | --- | --- | --- |',
+  ...rows, '',
+  '## Final review',
+  '| Task | State | Validator | Expected | Detail | Updated |',
+  '| --- | --- | --- | --- | --- | --- |',
+  '| A1 Audit | pending | `node check.mjs` | `AUDIT OK` | est 20 min | 2026-12-15 |', '',
+  '## Risks',
+  '- R1 Misclassification: a good plan is flagged. Answer: one case per rule.',
+  '- R2 Incomplete enforcement: the gate can be skipped. Answer: the method makes it a step.',
+  '- R3 Rollback (T1, T2, T3): a bad change ships. Answer: revert it. Rollback: git revert. Installed state: none.', '',
+  '## Log', '- L1 2026-12-15 start.', '',
+].join('\n');
+
+// A repository on a feature branch and a Kaizen folder of this test, each with the file the evidence cites.
+function recordWorld() {
+  const repo = mkRepo('feat/x');
+  const kit = fresh('kit');
+  for (const file of [`${repo}/code/in-repo.mjs`, `${kit}/kit/in-root.mjs`]) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, 'export {};\n');
+  }
+  const home = fresh('home');
+  const env = cleanEnv({ KAIZEN_GUARD_HOME: home, KAIZEN_ROOT: kit });
+  const runIn = (script, args, cwd) => result(spawnSync(process.execPath, [script, ...args], { encoding: 'utf8', env, cwd }));
+  const planAt = (text, name = 'PLAN.md', dir = fresh('item')) => { fs.writeFileSync(`${dir}/${name}`, text); return `${dir}/${name}`; };
+  return {
+    repo, kit, home, planAt,
+    approve: (plan, { quote = 'go ahead', cwd = root, on = repo } = {}) => runIn(tool, ['add', '--repo', on, '--plan', plan, '--quote', quote], cwd),
+    records: (args = [], cwd = root) => runIn(tool, ['list', '--records', ...args], cwd),
+    lint: (args) => runIn(lint, args, root),
+  };
+}
+const recordOf = (plan) => `${plan.replace(/\.md$/, '')}.approval.json`;
+const readRecord = (plan) => JSON.parse(fs.readFileSync(recordOf(plan), 'utf8'));
+const written = (dir) => fs.readdirSync(dir).filter((n) => n.endsWith('.approval.json'));
+const digestSaid = (w, plan) => w.lint(['--digest', plan]).out.trim();
+
+test('approval record: add writes beside the plan its digest, the words, the gate answer, the estimate and the waves', () => {
+  const w = recordWorld();
+  const plan = w.planAt(planText());
+  // The plan is given relative to the folder the command runs in.
+  const r = w.approve('PLAN.md', { cwd: path.dirname(plan) });
+  ok(r);
+  assert.equal(r.err, '');
+  const [e] = entries(w.home);
+  assert.equal(e.plan, plan);
+  assert.deepEqual(r.out.split('\n'), [`APPROVED feat/x in ${e.repo} until ${e.until}`, `record: ${recordOf(plan)}`, '']);
+  assert.deepEqual(readRecord(plan), {
+    plan, digest: digestSaid(w, plan), approved: e.added, quote: 'go ahead',
+    gate: { status: 'PASS', findings: [] },
+    estimate: { line: ESTIMATE_LINE, minutes: 50 },
+    waves: null,
+  });
+  // Twelve rows with no estimate: the gate says what the command says, the record keeps its first ten lines.
+  const rows = Array.from({ length: 12 }, (_, i) => task(`T${i + 1} Row`, { state: 'done', detail: 'S1; depends on none; risk high' }));
+  const bad = w.planAt(planText(rows).replace(`${ESTIMATE_LINE}\n`, ''));
+  ok(w.approve(bad));
+  const command = w.lint(['--gate', '--repo', entries(w.home)[0].repo, '--repo', w.kit, bad]);
+  const lines = command.out.split('\n').filter((l) => l.startsWith(`${bad}:`) && /^:\d+: /.test(l.slice(bad.length)));
+  assert.ok(command.status === 1 && lines.length > 10, command.out);
+  assert.deepEqual(readRecord(bad).gate, { status: 'FAIL', findings: lines.slice(0, 10) });
+  assert.ok(!lines.some((l) => l.includes('bad-locator')), 'both repositories are searched');
+  assert.deepEqual(readRecord(bad).estimate, { line: null, minutes: null });
+});
+
+test('approval record: a title, and a plan file with no task table, get no record', () => {
+  const w = recordWorld();
+  const dir = fresh('item');
+  const r = w.approve('the board fix', { cwd: dir });
+  ok(r);
+  assert.equal(r.err, '');
+  assert.deepEqual(r.out.split('\n').length, 2, r.out);
+  assert.equal(entries(w.home)[0].plan, 'the board fix');
+  assert.deepEqual(written(dir), []);
+  const note = w.planAt('# Note\n\n## Tasks\n\n- fix it\n', 'NOTE.md', dir);
+  const none = w.approve(note);
+  oneLine(none, 0, /NOTE\.md has no task table/);
+  assert.equal(none.out.split('\n').length, 2, none.out);
+  assert.equal(entries(w.home)[0].plan, note);
+  assert.deepEqual(written(dir), []);
+});
+
+test('approval record: a value that ends in .md and is no file is said in one line and taken as a title', () => {
+  const w = recordWorld();
+  const dir = fresh('item');
+  const r = w.approve('gone/PLAN.md', { cwd: dir });
+  oneLine(r, 0, /gone\/PLAN\.md is no file/);
+  assert.match(r.out, /^APPROVED feat\/x in .+\n$/);
+  assert.equal(entries(w.home)[0].plan, 'gone/PLAN.md');
+  assert.deepEqual(written(dir), []);
+});
+
+test('approval record: a part that throws is recorded as could not run, and the other parts are written', () => {
+  const w = recordWorld();
+  const plan = w.planAt(planText([task('T1 Alpha'), task('T2 Beta', { detail: 'S1; depends on the audit; est 10 min; risk normal' })]));
+  const r = w.approve(plan);
+  ok(r);
+  assert.equal(r.err, '');
+  const record = readRecord(plan);
+  assert.deepEqual(Object.keys(record.waves), ['error']);
+  assert.match(record.waves.error, /^could not run: T2: cannot read the dependencies in [^\n]+$/);
+  assert.equal(record.gate.status, 'PASS');
+  assert.deepEqual(record.estimate, { line: ESTIMATE_LINE, minutes: 60 });
+});
+
+test('approval record: a record that cannot be written is said in one line and the entry is still written', () => {
+  const w = recordWorld();
+  const plan = w.planAt(planText());
+  fs.mkdirSync(recordOf(plan)); // a folder stands where the record goes
+  const r = w.approve(plan);
+  oneLine(r, 0, /the record of the plan cannot be written: /);
+  assert.match(r.out, /^APPROVED feat\/x in .+\n$/);
+  assert.equal(entries(w.home)[0].plan, plan);
+  assert.deepEqual(fs.readdirSync(path.dirname(plan)).sort(), ['PLAN.approval.json', 'PLAN.md']);
+});
+
+test('approval record: the waves are kept with two or more open tasks, not with one', () => {
+  const w = recordWorld();
+  const done = [task('T7 Done', { state: 'done' }), task('T8 Gone', { state: 'dropped' })];
+  const waves = (open) => {
+    const plan = w.planAt(planText([...Array.from({ length: open }, (_, i) => task(`T${i + 1} Open`)), ...done]));
+    ok(w.approve(plan));
+    return readRecord(plan).waves;
+  };
+  assert.equal(waves(1), null);
+  for (const open of [2, 3]) {
+    const got = waves(open);
+    assert.deepEqual(got.waves, [Array.from({ length: open }, (_, i) => ({ id: `T${i + 1}`, minutes: 30 }))], `${open} open`);
+    assert.equal(got.totalMinutes, 30 * open);
+  }
+});
+
+test('approval record: the same digest renews the words and the parts and keeps unknown keys; another digest replaces', () => {
+  const w = recordWorld();
+  const plan = w.planAt(planText());
+  ok(w.approve(plan));
+  const first = readRecord(plan);
+  fs.writeFileSync(recordOf(plan), JSON.stringify({ ...first, mode: 'kept' }));
+  // The row is closed and the cited file is gone: the digest is the same, the gate answer is not.
+  fs.writeFileSync(plan, planText([task('T1 Alpha', { state: 'done', detail: 'S1; depends on none; est 30 min; risk high. delivered: 1a2b3c4' })]));
+  fs.rmSync(`${w.repo}/code/in-repo.mjs`);
+  ok(w.approve(plan, { quote: 'and again' }));
+  const again = readRecord(plan);
+  assert.deepEqual([again.digest, again.quote, again.mode], [first.digest, 'and again', 'kept']);
+  assert.ok(again.approved > first.approved, `${again.approved} ${first.approved}`);
+  assert.equal(again.approved, entries(w.home)[0].added);
+  assert.equal(again.gate.status, 'FAIL');
+  fs.writeFileSync(plan, planText().replace('Rule one', 'Rule two'));
+  ok(w.approve(plan));
+  const other = readRecord(plan);
+  assert.notEqual(other.digest, first.digest);
+  assert.ok(!('mode' in other), JSON.stringify(other));
+});
+
+test('approval record: the entry follows the record and is the one of today but for the path', () => {
+  const w = recordWorld();
+  const plan = w.planAt(planText());
+  seed(w.home, '{');
+  oneLine(w.approve(plan), 1, /approved-work\.json/);
+  assert.equal(readRecord(plan).quote, 'go ahead', 'the record is written first');
+  fs.rmSync(listFile(w.home));
+  ok(w.approve('a title'));
+  const [titled] = entries(w.home);
+  ok(w.approve(plan));
+  const list = entries(w.home);
+  assert.equal(list.length, 1);
+  const { plan: kept, added, until, ...rest } = list[0];
+  assert.equal(kept, plan);
+  assert.equal(Date.parse(until) - Date.parse(added), 7 * DAY);
+  assert.deepEqual(rest, { repo: titled.repo, branch: titled.branch, quote: titled.quote });
+});
+
+test('approval record: list --records says approved, changed since, a missing record and why there is nothing to read', () => {
+  const w = recordWorld();
+  const none = (r, line) => { assert.equal(r.status, 1, r.out + r.err); assert.equal(r.out, `${line}\n`); };
+  none(w.records(), 'RECORDS FAIL no live entry names a plan file');
+  const one = w.planAt(planText(), 'ONE.md');
+  const two = w.planAt(planText(), 'TWO.md');
+  const repos = [w.repo, mkWorktree(w.repo, 'feat/two'), mkWorktree(w.repo, 'feat/again'), mkWorktree(w.repo, 'feat/title')];
+  // The same plan approved for two repositories is one line; a title is none.
+  for (const [i, plan] of [one, two, one, 'a title'].entries()) ok(w.approve(plan, { on: repos[i] }));
+  const day = (plan) => readRecord(plan).approved.slice(0, 10);
+  const listed = (args, status, ...lines) => {
+    const r = w.records(args);
+    assert.equal(r.status, status, r.out + r.err);
+    assert.deepEqual(r.out.split('\n').sort(), [...lines, ''].sort());
+    assert.equal(r.out.trimEnd().split('\n').at(-1), lines.at(-1));
+  };
+  listed([], 0, `record ${two}: approved ${day(two)}`, `record ${one}: approved ${day(one)}`, 'RECORDS OK 2');
+  fs.writeFileSync(two, planText().replace('Rule one', 'Rule two'));
+  listed([], 0, `record ${two}: approved ${day(two)}, changed since`, `record ${one}: approved ${day(one)}`, 'RECORDS OK 2');
+  listed([two], 0, `record ${two}: approved ${day(two)}, changed since`, 'RECORDS OK 1');
+  fs.rmSync(recordOf(one));
+  listed([], 1, `record ${two}: approved ${day(two)}, changed since`, `MISSING record of ${one}`, 'RECORDS FAIL 1/2');
+  listed([one], 1, `MISSING record of ${one}`, 'RECORDS FAIL 1/1');
+  none(w.records([`${path.dirname(one)}/OTHER.md`]), `RECORDS FAIL no live entry names ${path.dirname(one)}/OTHER.md`);
+  // A relative plan is read from the current folder.
+  assert.equal(w.records(['TWO.md'], path.dirname(two)).status, 0);
+  for (const args of [['list', two], ['list', '--records', one, two]]) {
+    const r = run(w.home, args);
+    assert.equal(r.status, 2, `${args.join(' ')}: ${r.out}${r.err}`);
+    assert.match(r.err, /usage:/);
+  }
+});

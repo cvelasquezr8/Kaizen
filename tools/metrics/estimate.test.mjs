@@ -594,3 +594,46 @@ console.log(last === '--show-toplevel' ? '/home/a/repo' : argv.includes('--abbre
   assert.ok(calls.length > 0 && calls.every((c) => c[0] === '-d' && c[1] === 'Ubuntu' && c.includes('/home/a/repo')), JSON.stringify(calls));
   assert.deepEqual(w.entries().map((e) => [e.repo, e.branch, e.quote]), [['//wsl.localhost/Ubuntu/home/a/repo', 'feat/x', 'go ahead with it']]);
 });
+
+test('approval record: metrics estimate <plan> --header --type prints the line of the plan, every live task as one of that type', (t) => {
+  const base = scratch(t);
+  const root = folder(base, 'root');
+  const item = folder(root, '100 - A');
+  const home = folder(base, 'claude');
+  const proj = folder(home, 'projects', 'proj');
+  const start = Date.parse('2026-01-01T00:00:00.000Z');
+  const line = (id, min, output = 0) => JSON.stringify({
+    type: 'assistant', timestamp: new Date(start + min * MIN).toISOString(),
+    message: { id, model: SONNET, usage: { input_tokens: 0, output_tokens: output, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, speed: 'standard' } },
+  });
+  fs.writeFileSync(path.join(proj, 'sess-1.jsonl'), JSON.stringify({ type: 'user' }) + '\n');
+  const subs = folder(proj, 'sess-1', 'subagents');
+  // The history of the test of one typed input task: five samples whose median is 30 min active and 60 min wall.
+  for (let k = 1; k <= 5; k++) {
+    const lines = Array.from({ length: 10 * k + 1 }, (_, m) => line(`t${k}-${m}`, m, m === 0 ? 50000 * k : 0));
+    lines.push(line(`t${k}-end`, 20 * k));
+    fs.writeFileSync(path.join(subs, `agent-w${k}.jsonl`), lines.join('\n') + '\n');
+    fs.writeFileSync(path.join(subs, `agent-w${k}.meta.json`), JSON.stringify({ agentType: 'worker', description: `[T${k}] work` }));
+    record(item, 'task', { task: `T${k}`, type: 'tool' });
+    record(item, 'close', { task: `T${k}` });
+  }
+  record(item, 'session', { id: 'sess-1' });
+  const plan = path.join(base, 'plan.md');
+  fs.writeFileSync(plan, minutesPlan().replace('| T1 Header | pending', '| T1 Header | done').replace('| T3 Old | dropped', '| T4 New | in progress | `g` | `0 failed` | depends on none; est 5 min | 2026-12-16 |\n| T3 Old | dropped'));
+  const run = (...args) => spawnSync(process.execPath, [metrics, 'estimate', plan, ...args, '--root', root, '--claude-home', home], { encoding: 'utf8' });
+  // Three live rows of the task table: the dropped row, the fenced example and the final review count for nothing.
+  const typed = run('--header', '--type', 'tool');
+  assert.equal(typed.status, 0, typed.stderr);
+  assert.equal(typed.stderr, '');
+  assert.equal(typed.stdout, 'Estimate: active 90m-120m, wall 180m-240m, 450000-600000 tokens, $4.50-$6.00 (n=5)\n');
+  for (const args of [['--header', '--type', 'nothing'], ['--header', '--type'], ['--type', 'tool'], ['--header', '--type', 'tool', '--json']]) {
+    const r = run(...args);
+    assert.equal(r.status, 1, `${args.join(' ')}: ${r.stdout}`);
+    assert.equal(r.stdout, '');
+    assert.match(r.stderr, /usage: node metrics\.mjs/, args.join(' '));
+  }
+  // Without --type the plan is read as before: it has no Type column.
+  const bare = run('--header');
+  assert.equal(bare.status, 1);
+  assert.match(bare.stderr, /no tasks with a known type/);
+});

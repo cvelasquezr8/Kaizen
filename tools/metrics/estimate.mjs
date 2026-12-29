@@ -2,9 +2,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { plain } from '../../hooks/lib/board-rows.mjs';
 import { readHistory } from './history.mjs';
 import { TYPES, errorPct, record } from './ledger.mjs';
 import { estimateRows } from '../plan-lint/gate.mjs';
+import { planOf, scan } from '../plan-lint/plan-lint.mjs';
 
 const MIN_SAMPLE = 5;
 const FIELDS = ['activeMs', 'wallMs', 'tokens', 'costUsd'];
@@ -72,6 +74,11 @@ export function loadTasks(file) {
   const known = (r) => r.task !== '' && TYPES.includes(r.type);
   const tasks = raw.filter(known);
   return { tasks, skipped: raw.filter((r) => !known(r)).map((r) => r.task) };
+}
+
+// Every live row of the task table of a plan as one task of the type given: a plan has no Type column.
+export function typedTasks(file, type) {
+  return planOf(scan(fs.readFileSync(file, 'utf8'))).rows.filter((r) => !r.dropped).map((r) => ({ task: plain(r.id), type }));
 }
 
 export const dur = (ms) => `${Math.round(ms / 60000)}m`;

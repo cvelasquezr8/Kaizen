@@ -3,12 +3,12 @@
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { readSession, formatText, isOvercount } from './session.mjs';
-import { main as record } from './ledger.mjs';
+import { TYPES, main as record } from './ledger.mjs';
 import { buildReport } from './report.mjs';
 import { run as runFindings } from './findings.mjs';
 import { run as runRuns } from './runs.mjs';
 import { readHistory, formatHistory } from './history.mjs';
-import { loadTasks, buildEstimate, formatEstimate, recordPlanEstimate, recordPlanApproval } from './estimate.mjs';
+import { loadTasks, typedTasks, buildEstimate, formatEstimate, recordPlanEstimate, recordPlanApproval } from './estimate.mjs';
 import { boardCheck } from './board-check.mjs';
 import { isStartTime, writeBaselines } from './baseline.mjs';
 
@@ -21,6 +21,7 @@ const USAGE = [
   '       node metrics.mjs report <item-dir> [--close] [--judge-item <name>] [--claude-home <dir>] [--out <file>] [--plan <plan.md>]',
   '       node metrics.mjs history [--json] [--root <items-root>] [--claude-home <dir>]',
   '       node metrics.mjs estimate <plan.md|tasks.json> [--json] [--header] [--root <items-root>] [--claude-home <dir>]',
+  '       node metrics.mjs estimate <plan.md> --header --type <type> [--root <items-root>] [--claude-home <dir>]',
   '       node metrics.mjs estimate <plan.md> --record <item-dir> --task <id> --type <type> [--row <Tn>] [--base <sha>] [--risk <normal|high>]',
   '                [--quote "<owner words>" [--repo <dir>] [--wsl <distro>]]',
   '       node metrics.mjs findings <item-dir> [--task <id>] [--round <n>] [--json] [--record]',
@@ -118,7 +119,9 @@ async function estimate(args) {
   const recording = 'record' in rec;
   // --repo and --wsl say where the approval of --quote goes, so they mean nothing without it.
   const badApproval = () => ('quote' in rec ? !rec.quote?.trim() : 'repo' in rec || 'wsl' in rec);
-  if (!file || (json && header) || (recording ? !(rec.record && rec.task && rec.type) || ['row', 'base', 'risk', 'repo', 'wsl'].some((k) => k in rec && !rec[k]) || badApproval() : Object.keys(rec).length || !opts.root)) { console.error(USAGE); return 1; }
+  // Without --record the one option of a record that means something is the type of the header line.
+  const typed = header && Object.keys(rec).join() === 'type' && TYPES.includes(rec.type);
+  if (!file || (json && header) || (recording ? !(rec.record && rec.task && rec.type) || ['row', 'base', 'risk', 'repo', 'wsl'].some((k) => k in rec && !rec[k]) || badApproval() : (Object.keys(rec).length && !typed) || !opts.root)) { console.error(USAGE); return 1; }
   if (recording) {
     // The approval is approve-work's own. It is loaded, and its usage rules asked, before anything is written.
     const approval = 'quote' in rec ? await import('../approve-work/approve-work.mjs') : undefined;
@@ -129,7 +132,7 @@ async function estimate(args) {
     return approval ? recordPlanApproval(approval, file, rec) : 0;
   }
   try {
-    const { tasks, skipped } = loadTasks(file);
+    const { tasks, skipped } = typed ? { tasks: typedTasks(file, rec.type), skipped: [] } : loadTasks(file);
     for (const id of skipped) console.error(`skip ${id}: no known type`);
     if (!tasks.length) { console.error('no tasks with a known type'); return 1; }
     const e = await buildEstimate(tasks, opts);
