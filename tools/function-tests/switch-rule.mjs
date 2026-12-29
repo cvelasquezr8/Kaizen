@@ -192,7 +192,7 @@ function keepCopy(dir, bytes, mode, made) {
 function wayBack(copy, file) {
   const quoted = (p) => `'${(process.platform === 'win32' ? p.replace(/\\/g, '/') : p)
     .replace(/[^A-Za-z0-9 _.:/~-]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`)}'`;
-  return `node -e "require('fs').copyFileSync(${quoted(copy)}, ${quoted(file)})"`;
+  return `node -e "fs.copyFileSync(${quoted(copy)}, ${quoted(file)})"`;
 }
 
 // The bytes of guards.json. A link is refused: the rename would put a plain file where the link is.

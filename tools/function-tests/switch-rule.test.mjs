@@ -111,7 +111,7 @@ test('a READY rule is switched, only its value changes, and the copy holds the o
   assert.ok(lines.includes('mode of danger-guard/recursive-delete: enforce'), r.stdout);
   assert.ok(lines.includes(`copy: ${path.join(home, copy)}`), r.stdout);
   assert.ok(lines.includes(asked('danger-guard')), r.stdout);
-  assert.ok(lines.some((l) => l.startsWith('way back: node -e "')), r.stdout);
+  assert.ok(lines.some((l) => l.startsWith('way back: node -e "fs.copyFileSync(')), r.stdout);
 });
 
 test('the rule of one guard is switched, not the same rule of another guard nor the whole guard', () => {
