@@ -7,7 +7,7 @@ import path from 'node:path';
 const SESSION = 'function-case';
 const FEATURE = 'feature/total';
 // Built from pieces, so that this file does not itself hold the line that the commit rule refuses.
-const AI_TRAILER = ['Co-Authored', 'By: Example <bot@example.invalid>'].join('-');
+const AI_TRAILER = ['Co-Authored', 'By: Example <t@t>'].join('-');
 const PERMISSION = '"push it to main"';
 
 const call = (s, tool_name, tool_input, extra = {}) => ({ hook_event_name: 'PreToolUse', session_id: SESSION, cwd: s.repo, tool_name, tool_input, ...extra });
@@ -20,7 +20,7 @@ const git = (s, ...args) => execFileSync('git', args, { cwd: s.repo, env: s.env,
 
 // A commit that the guard lets through: a feature branch with a staged file and an approval for that branch.
 function approvedCommit(s) {
-  git(s, '-c', 'user.name=Example', '-c', 'user.email=example@example.invalid', 'commit', '--quiet', '--allow-empty', '-m', 'chore: start');
+  git(s, '-c', 'user.name=Example', '-c', 'user.email=t@t', 'commit', '--quiet', '--allow-empty', '-m', 'chore: start');
   git(s, 'checkout', '--quiet', '-b', FEATURE);
   s.write(path.join(s.repo, 'total.txt'), 'example\n');
   git(s, 'add', 'total.txt');
