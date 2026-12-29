@@ -903,14 +903,16 @@
       "name": "Respaldo de memoria",
       "area": "Memoria y continuidad",
       "kind": "P",
-      "state": "build",
+      "state": "acts",
       "wave": 4,
       "due": "once a day",
       "quiet": "the backup of the day exists",
       "proof": "a backup that restores",
       "forcedBy": "scheduled task; the doctor says when it is late",
       "components": [
-        "tool:engram-backup"
+        "hook:daily-start",
+        "tool:engram-backup",
+        "tool:daily"
       ]
     },
     "F64": {
@@ -945,13 +947,14 @@
       "name": "Instalador con plan",
       "area": "Instalación y control",
       "kind": "H",
-      "state": "build",
+      "state": "records",
       "wave": 4,
       "due": "main moved and the installed copy is older",
       "quiet": "the copy is up to date",
       "proof": "a manifest that matches main",
       "forcedBy": "a session start line says it is behind",
       "components": [
+        "hook:daily-start",
         "tool:install"
       ]
     },
@@ -959,37 +962,42 @@
       "name": "Diagnóstico",
       "area": "Instalación y control",
       "kind": "P",
-      "state": "extend",
+      "state": "records",
       "wave": 4,
       "due": "after each install and once a day",
       "quiet": "a result of today",
       "proof": "a dated doctor result",
       "forcedBy": "installer (exists) and scheduled task",
       "components": [
-        "check:doctor"
+        "hook:daily-start",
+        "check:doctor",
+        "tool:daily",
+        "check:schedule"
       ]
     },
     "F68": {
       "name": "Detector de piezas dormidas",
       "area": "Instalación y control",
       "kind": "P",
-      "state": "extend",
+      "state": "records",
       "wave": 4,
       "due": "once a day",
       "quiet": "a result of today",
       "proof": "a dated result with 0 broken",
       "forcedBy": "scheduled task",
       "components": [
+        "hook:daily-start",
         "check:liveness",
         "check:liveness-scan",
-        "hook:instructions-log"
+        "hook:instructions-log",
+        "tool:daily"
       ]
     },
     "F69": {
       "name": "Capa privada",
       "area": "Instalación y control",
       "kind": "H",
-      "state": "extend",
+      "state": "acts",
       "wave": 4,
       "due": "an install runs on a home that already used an overlay",
       "quiet": "a home that never had one",

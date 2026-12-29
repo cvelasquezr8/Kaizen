@@ -1353,6 +1353,7 @@ test('[account] a map that cannot be read or has the wrong form is an ask, and t
   ];
   const results = await pool(maps, (map) => accSend(COMMIT, { cwd, map }));
   results.forEach((r, i) => answers(r, 'ask', BAD_MAP, maps[i]));
+  assert.equal(recoverOf(results[0]), 'fix accounts.json of the overlay and install each profile again, or without an overlay the one in the guard home (its form is in the commit-guard README), or ask the owner, and quote the owner in the hatch reason.');
 
   const home = fs.mkdtempSync(path.join(root, 'home-'));
   fs.mkdirSync(path.join(home, 'accounts.json')); // a map that exists and cannot be read
@@ -1514,7 +1515,7 @@ test('[account] for a folder with no entry the main thread asks the owner before
   const cwd = place(`${ACC}/recover/app`);
   const main = await accSend(COMMIT, { cwd, map: mapOf() });
   answers(main, 'ask', UNCOVERED, 'main');
-  assert.equal(recoverOf(main), 'ask the owner which account this folder uses, then record the folder and that address in accounts.json in the guard home.');
+  assert.equal(recoverOf(main), 'ask the owner which account this folder uses, then record the folder and that address in accounts.json of the overlay and install each profile again (without an overlay, in accounts.json in the guard home).');
   const sub = await accSend(COMMIT, { cwd, map: mapOf(), agent: 'worker' });
   answers(sub, 'ask', UNCOVERED, 'subagent');
   assert.equal(recoverOf(sub), 'ask the orchestrator.');

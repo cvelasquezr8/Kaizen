@@ -50,3 +50,5 @@ Return the chosen strategy, PR order, current PR boundary, dependency diagram, r
 ## References
 
 - [references/chaining-details.md](references/chaining-details.md) — strategy diagrams, PR body section, branch commands, and reviewer guidance.
+
+Modified for Kaizen from the version in https://github.com/Gentleman-Programming/gentle-ai (Apache-2.0). Notice: `THIRD-PARTY-NOTICES.md` in the Kaizen repo.

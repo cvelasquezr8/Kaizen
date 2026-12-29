@@ -97,3 +97,5 @@ gh pr create --base feat/my-feature-01-core --title "feat(scope): next focused s
 - Recommend Feature Branch Chain when work must integrate before `main`.
 - Recommend stacked PRs when each slice can merge independently.
 - Review child PRs against immediate parent branches; a polluted diff is a branching bug.
+
+Modified for Kaizen from the version in https://github.com/Gentleman-Programming/gentle-ai (Apache-2.0). Notice: `THIRD-PARTY-NOTICES.md` in the Kaizen repo.
