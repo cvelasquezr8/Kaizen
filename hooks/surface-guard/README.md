@@ -50,13 +50,15 @@ Two rules that record first (`recordsFirst`, see `hooks/lib/README.md`). They ju
 - The message that names a lane can reach the transcript after the hook of its own edit runs, so the recover text asks for the lane line in an earlier message, and both rules ask only once an earlier edit call of the main thread, made after the last lane line (anywhere when there is none), has succeeded outside the scratch folder; for `main-code` that earlier edit is of code too. Earlier edits are judged by the text of their path, none is opened. A session with one single edit is therefore not asked.
 - The transcript (`transcript_path`) is read whole, once per edit. The clock is looked at before the read and between its lines, with a limit of 2 s (less when the time budget of the guard is nearly gone). A read under way is not cut, so a transcript over 256 MB is not read. A call with no `transcript_path` is not judged.
 - Each edit that cannot be judged writes one `info` line of the rule `lane` that ends in its cause: `path`, `transcript`, `time` or `risk tier`. It is one line per edit, not per session, since the guard core logs every `info` finding.
-- No path of another host, no pipe and no device is opened: not the edited file, an earlier one or the transcript. The share of WSL counts as this machine. The items root is compared by text.
+- No path of another host, no pipe and no device is opened: not the edited file, an earlier one or the transcript. When the edited path, the `cwd` or the scratch folder of the call is one, the edit is not judged (cause `path`). The share of WSL counts as this machine. The items root is compared by text.
 - Mode: `log` whatever the mode of the guard. One `would-deny` line per rule and session, and nothing is counted toward the session deny ceiling. To block, set the rule itself: `"surface-guard": { "mode": "log", "rules": { "lane": "enforce" } }` (the same for `main-code`). The allowlist `subject` is the real path of the edited file.
 - Not judged: a file written through the shell (`>`, `tee`, `sed -i`, a script, `git apply`) or by a tool that is not one of the four, and the edits of a subagent.
 
 Accepted limits, while the rules record:
 - A link or a mapped drive on this machine that leads to another host is followed.
 - Entries that name another session are not read, so a forked session does not inherit the lane or the first message of the session it was forked from.
+- A session that becomes a worker by a later message is judged, since only its first message is read.
+- A relative path of an earlier edit is read from the folder of the hook.
 - A damaged line of the transcript is skipped in silence.
 - A lane is read only from the text blocks of the assistant (a message stored as one string names none), and a lane line quoted inside a sentence counts.
 - Any `.git` entry, and any file under the items root, counts; git is not asked.

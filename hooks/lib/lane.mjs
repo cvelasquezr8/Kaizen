@@ -22,7 +22,7 @@ export function outsidePath(p) {
 
 // Whether the first message of a session says that it works for another one, whose request has the lane. Quoted text and
 // code are no brief.
-const QUOTED = /```[\s\S]*?```|`[^`\n]*`|"[^"\n]*"|\u201c[^\u201d\n]*\u201d/g;
+const QUOTED = /```[\s\S]*?```|`[^`\n]*`|"[^"\n]*"|\u201c[^\u201c\u201d\n]*\u201d/g;
 export const isWorkerBrief = (first) => /\byou are (?:the|a)(?: [\w-]+){0,2} worker\b/i.test((first ?? '').replace(QUOTED, ''));
 
 const MAX_BYTES = 256 * 1024 * 1024; // a read under way cannot be stopped, and 300 MB take about 3 s

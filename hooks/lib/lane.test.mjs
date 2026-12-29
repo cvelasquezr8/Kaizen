@@ -125,3 +125,13 @@ test('main thread: a brief says worker in any letter case, with up to two words 
     assert.equal(lane.isWorkerBrief(text), false, String(text));
   }
 });
+
+// Quadratic matching takes over ten seconds on the first of these, linear matching a few milliseconds.
+test('main thread: a brief with a great many quote marks, closed or not, is read in time', () => {
+  for (const [label, mark] of [['curly quotes', '\u201c'], ['fences', '```a\n'], ['code ticks', '`'], ['plain quotes', '"']]) {
+    const start = performance.now();
+    assert.equal(lane.isWorkerBrief(`${mark.repeat(200000)}\nYou are the worker.`), true, label);
+    const ms = performance.now() - start;
+    assert.ok(ms < 5000, `${label}: ${Math.round(ms)} ms`);
+  }
+});

@@ -1122,6 +1122,15 @@ test('main thread: an edit on another host, a pipe or a device opens nothing and
     assert.deepEqual(lines(r), ['lane info'], file);
     assert.match(r.log[0].reason, /: path$/, file);
   }
+  const repo = repository();
+  const scratch = folder('scratch');
+  const away = '\\\\203.0.113.9\\share\\work';
+  for (const [label, extra] of [['cwd', { cwd: away, scratchpad_dir: scratch }], ['cwd that is a pipe', { cwd: PIPE, scratchpad_dir: scratch }], ['scratch folder', { scratchpad_dir: away }]]) {
+    const { r, opened } = watched({ file: path.join(repo, 'b.js'), lines: [edited(path.join(repo, 'a.js'))], extra });
+    assert.equal(opened, '', label);
+    assert.deepEqual(lines(r), ['lane info'], label);
+    assert.match(r.log[0].reason, /: path$/, label);
+  }
 });
 
 test('main thread: a transcript on another host or a pipe is not opened', { skip: process.platform !== 'win32' }, () => {

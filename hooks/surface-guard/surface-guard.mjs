@@ -199,7 +199,7 @@ async function decideMain({ input, isMain, deadline }) {
     const given = editedPath(input.tool_name, input.tool_input);
     if (typeof given !== 'string' || !given || !input.transcript_path) return {};
     const named = resolveFrom(input.cwd, given);
-    if (outsidePath(named)) throw new Error('not a path of this machine');
+    if ([named, input.cwd, input.scratchpad_dir].some((p) => typeof p === 'string' && p !== '' && outsidePath(p))) throw new Error('not a path of this machine');
     const file = realPath(named);
     const items = process.env.KAIZEN_ITEMS_ROOT;
     if (inScratch(input, undefined, sameDir(file)) || !(inside(named, items) || inside(file, items) || inRepository(file))) return {};
