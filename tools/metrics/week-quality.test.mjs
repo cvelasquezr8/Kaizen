@@ -102,6 +102,18 @@ test('S7.d backfilled close rows are not counted and are shown apart', async (t)
   assert.equal(r.normalized.tokensPerClosedTask, 1e6);
 });
 
+test('late rows: backfilled audit and correction rows stay out of the weekly sums, and first-pass yield still sees them', async (t) => {
+  const late = (r) => ({ ...r, backfilled: 'yes' });
+  const counts = { reported: 5, unique: 4, confirmed: 2, refuted: 1, unproven: 1 };
+  const r = await week(t, {
+    items: { '001 - Alpha': [close('T1'), late(audit('T1', MID, counts)), late(correction('T1', MID)), close('T2'), audit('T2', MID, { reported: 1 })] },
+  });
+  for (const q of [r.quality, r.byItem['001 - Alpha'].quality]) {
+    assert.deepEqual([q.reported, q.unique, q.confirmed, q.refuted, q.unproven, q.corrections], [1, 0, 0, 0, 0, 0]);
+    assert.deepEqual(firstPassOf(q), [1, 2, 0.5]);
+  }
+});
+
 test('S8.a normalized values on a known fixture', async (t) => {
   const r = await week(t, {
     items: { '001 - Alpha': [sessionRow('s1'), close('T1'), close('T2'), audit('T1', MID, { confirmed: 4 })] },
