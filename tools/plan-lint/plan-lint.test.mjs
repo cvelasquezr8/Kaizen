@@ -592,3 +592,32 @@ test('approval record: a digest of no plan is a usage error, and of an unreadabl
   assert.equal(gone.stdout, '');
   assert.match(gone.stderr, /nowhere\.md/);
 });
+
+test('digest rule: only a heading that is exactly Log starts the log', () => {
+  const after = (heading) => approved().replace('## Final review', `${heading}\n\n| Task | Validator |\n| --- | --- |\n| R1 | \`npm test\` |\n\n## Final review`);
+  for (const heading of ['## Log rotation', '## Log line', '<!--\n## Log\n-->', '### Log']) {
+    assert.notEqual(digestOf(after(heading).replace('| R1 | `npm test` |', '| R1 | `npm run x` |')), digestOf(after(heading)), heading);
+  }
+  const before = digestOf(approved());
+  for (const heading of ['   ## Log', '## Log ##', '## LOG  ']) assert.equal(digestOf(approved({ log: '- L9 later' }).replace('## Log', heading)), before, heading);
+});
+
+test('digest rule: cells are read by the columns of the header, and a row that cannot be read so counts as written', () => {
+  // A cell left out at the end of a row and filled in later.
+  const short = approved().replace('est 30 min | 2026-12-01 |', 'est 30 min |');
+  assert.equal(digestOf(short), digestOf(approved()));
+  // A pipe inside a code span divides nothing.
+  const piped = (command, more = {}) => approved({ validator: `\`npm test | ${command}\``, ...more });
+  assert.notEqual(digestOf(piped('head')), digestOf(piped('tail')));
+  assert.equal(digestOf(piped('tail', { state: 'done', updated: '2026-12-09', detail: 'S1; risk normal; est 30 min. delivered: 1a2b3c4' })), digestOf(piped('tail')));
+  // Too many cells, or too few beside such a pipe: the row is hashed as it is written, progress and all.
+  const extra = (state) => approved({ state, detail: 'S1; risk normal; est 30 min | one more' });
+  assert.notEqual(digestOf(extra('done')), digestOf(extra('pending')));
+  const cut = (state) => piped('tail', { state }).replace('| exit 0 | S1; risk normal; est 30 min | 2026-12-01 |', '| exit 0 |');
+  assert.notEqual(digestOf(cut('done')), digestOf(cut('pending')));
+});
+
+test('digest rule: a Status column counts as State', () => {
+  const status = (value) => approved({ state: value }).replace('| Task | State |', '| Task | Status |');
+  assert.equal(digestOf(status('done')), digestOf(status('pending')));
+});
