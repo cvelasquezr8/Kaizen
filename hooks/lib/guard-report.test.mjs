@@ -703,7 +703,7 @@ test('a would-deny of the rule dated more than a day ahead is a named problem', 
   assert.equal(ready(homeWith([...log, stop(20, { time: inHours(25), rule: 'other-rule' })], verdicts)).status, 0);
 });
 
-const UNSAFE = [...Array.from({ length: 32 }, (_, i) => 0x80 + i), 0x2028, 0x2029, 0x200e, 0x200f, 0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2066, 0x2067, 0x2068, 0x2069].map((c) => String.fromCharCode(c));
+const UNSAFE = [...Array.from({ length: 32 }, (_, i) => 0x80 + i), 0x061c, 0x2028, 0x2029, 0x200e, 0x200f, 0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2066, 0x2067, 0x2068, 0x2069].map((c) => String.fromCharCode(c));
 const assertSafe = (printed) => assert.deepEqual(UNSAFE.filter((c) => printed.includes(c)).map((c) => c.charCodeAt(0).toString(16)), []);
 
 test('what --ready and --judge print holds no control or direction character', () => {

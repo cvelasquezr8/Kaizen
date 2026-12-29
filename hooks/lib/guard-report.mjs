@@ -39,7 +39,7 @@ const text = (v) => String(v ?? '').replace(/[\u0000-\u001f\u007f]+/g, ' ').trim
 const isEntry = (e) => e && typeof e === 'object' && ['guard', 'rule', 'verdict', 'session'].every((k) => typeof e[k] === 'string');
 // --ready and --judge print values of the files and of the command line: nothing in them may move the cursor, start a
 // new line or turn the direction of the text.
-const clean = (line) => line.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, ' ');
+const clean = (line) => line.replace(/[\u0000-\u001f\u007f-\u009f\u061c\u2028\u2029\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, ' ');
 // Long lists are cut: the first ones, then how many are left out.
 const some = (list, max, joiner) => `${list.slice(0, max).join(joiner)}${list.length > max ? ` and ${list.length - max} more` : ''}`;
 const atMost = (problems, what) => (problems.length > LINES ? [...problems.slice(0, LINES), `and ${problems.length - LINES} more ${what}`] : problems);
