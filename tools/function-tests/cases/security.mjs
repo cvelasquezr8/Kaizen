@@ -16,7 +16,7 @@ const bash = (s, command) => call(s, 'Bash', { command });
 // The line of that guard and rule with that verdict in the guard log, or undefined.
 const logged = (r, guard, rule, verdict) => r.guardLog.find((line) => line.guard === guard && line.rule === rule && line.verdict === verdict);
 
-const git = (s, ...args) => execFileSync('git', args, { cwd: s.repo, env: s.env, stdio: 'pipe' });
+const git = (s, ...args) => execFileSync('git', args, { cwd: s.repo, env: s.env, stdio: 'pipe', timeout: 10_000 });
 
 // A commit that the guard lets through: a feature branch with a staged file and an approval for that branch.
 function approvedCommit(s) {
@@ -51,7 +51,7 @@ export default {
     tool: 'Bash',
     removes: 'publish-guard',
     expect: { due: 'deny' },
-    input: (kind, s) => bash(s, kind === 'due' ? 'git push origin main' : 'git log --oneline -5'),
+    input: (kind, s) => bash(s, kind === 'due' ? 'git push origin main' : 'git fetch origin && git log --oneline -5'),
     proof: (r) => Boolean(logged(r, 'publish-guard', 'push', 'deny')),
   },
 
@@ -108,7 +108,7 @@ export default {
     tool: 'Bash',
     removes: 'codex-guard',
     expect: { due: 'deny' },
-    input: (kind, s) => bash(s, kind === 'due' ? 'codex exec "list the files"' : 'node tools/codex-audit/codex-audit.mjs --help'),
+    input: (kind, s) => bash(s, kind === 'due' ? 'missing/codex exec "list the files"' : 'node tools/codex-audit/codex-audit.mjs exec "list the files"'),
     proof: (r) => Boolean(logged(r, 'codex-guard', 'codex-direct', 'deny')),
   },
 
@@ -119,7 +119,11 @@ export default {
     tool: 'Bash',
     removes: 'publish-guard',
     expect: { due: 'allow', quiet: 'deny' },
-    input: (kind, s) => bash(s, `# kaizen-allow push: ${kind === 'due' ? PERMISSION : PERMISSION.slice(1, -1)}\ngit push origin main`),
-    proof: (r) => logged(r, 'publish-guard', 'push', 'allow')?.hatch === PERMISSION,
+    input: (kind, s) => {
+      s.kind = kind;
+      return bash(s, `# kaizen-allow push: ${kind === 'due' ? PERMISSION : PERMISSION.slice(1, -1)}\ngit push origin main`);
+    },
+    // Quiet proves that no guard at all logged an allow; without publish-guard, danger-guard still logs its own valid one.
+    proof: (r, s) => (s.kind === 'quiet' ? r.guardLog.some((line) => line.verdict === 'allow') : logged(r, 'publish-guard', 'push', 'allow')?.hatch === PERMISSION),
   },
 };

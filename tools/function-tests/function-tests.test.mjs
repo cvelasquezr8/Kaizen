@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { main, runFunctions } from './function-tests.mjs';
 
@@ -14,7 +15,7 @@ const WIN = process.platform === 'win32';
 const WIDE_MS = 60_000;
 // The file that refused writes ask for, two folders above a scratch home: in the shared temp folder, where a run without the
 // refusal would leave it. The name is this file's own, so no other test takes it for theirs.
-const ESCAPE = `kaizen-function-escape-${process.pid}.txt`;
+const ESCAPE = `kaizen-function-escape-${randomUUID()}.txt`;
 const removeEscape = (t) => t.after(() => fs.rmSync(path.join(os.tmpdir(), ESCAPE), { force: true }));
 
 const write = (root, rel, text) => {
