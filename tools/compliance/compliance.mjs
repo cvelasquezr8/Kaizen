@@ -78,7 +78,8 @@ function lastFence(lines, name) {
 // The last fenced block `name` of text: { found: false }, { error } or { fields }. fields maps each allowed field to its rule, a
 // RegExp or a function of the value; a field named in optional may be absent. Inside, each non-blank line is `field: value`; the
 // first problem in line order is the error (line numbers are the text's), then the first missing field in the order of fields.
-export function readBlock(text, name, fields, optional = []) {
+// show writes a field name or value of the text into an error.
+export function readBlock(text, name, fields, optional = [], show = String) {
   const lines = String(text).split('\n');
   const fence = lastFence(lines, name);
   if (!fence) return { found: false };
@@ -92,10 +93,10 @@ export function readBlock(text, name, fields, optional = []) {
     const field = line.slice(0, c).trim();
     const value = line.slice(c + 1).trim();
     if (c < 0 || !field || !value) return { error: `bad line ${i + 1}` };
-    if (!Object.hasOwn(fields, field)) return { error: `unknown field ${field}` };
+    if (!Object.hasOwn(fields, field)) return { error: `unknown field ${show(field)}` };
     if (Object.hasOwn(got, field)) return { error: `repeated field ${field}` };
     const rule = fields[field];
-    if (!(rule instanceof RegExp ? rule.test(value) : rule(value))) return { error: `bad ${field}: ${value}` };
+    if (!(rule instanceof RegExp ? rule.test(value) : rule(value))) return { error: `bad ${field}: ${show(value)}` };
     got[field] = value;
   }
   for (const field of Object.keys(fields)) if (!optional.includes(field) && !Object.hasOwn(got, field)) return { error: `missing field ${field}` };
@@ -163,10 +164,10 @@ export function tierOf(dir, id, row, ledger) {
 
 // The last gate block of a report (path relative to the item folder): { fields } or { error }, with missing when there is none.
 function readGate(dir, rel) {
-  const b = readBlock(fs.readFileSync(path.join(dir, rel), 'utf8'), 'kaizen-gate', GATE_FIELDS);
+  const b = readBlock(fs.readFileSync(path.join(dir, rel), 'utf8'), 'kaizen-gate', GATE_FIELDS, [], reportValue);
   if (b.found === false) return { missing: true, error: `no kaizen-gate block in ${rel}` };
   // A blocking gate lists its blockers, a non-blocking one lists none.
-  const bad = b.error ?? ((b.fields.blocking === 'yes') === (b.fields.blockers === 'none') ? `bad blockers: ${b.fields.blockers}` : undefined);
+  const bad = b.error ?? ((b.fields.blocking === 'yes') === (b.fields.blockers === 'none') ? `bad blockers: ${reportValue(b.fields.blockers)}` : undefined);
   return bad ? { error: `malformed kaizen-gate block in ${rel}: ${bad}` } : { fields: b.fields };
 }
 
@@ -270,7 +271,7 @@ export function closeGate(dir, id, { row, detail, ledger }) {
       else if (contradiction && (needed || late)) gaps.push(contradiction);
       continue;
     }
-    if (status === 'FAIL') gaps.push(`${rel} says FAIL (blockers ${blockers}) and no later recheck clears it`);
+    if (status === 'FAIL') gaps.push(`${rel} says FAIL (blockers ${reportValue(blockers)}) and no later recheck clears it`);
     else if (contradiction) gaps.push(contradiction);
     judged.push({ rel, candidate });
   }
@@ -330,8 +331,8 @@ export function readFindings(text) {
     ids.add(id);
     for (const source of sources.split(',')) {
       const auditor = source.slice(0, source.indexOf(':'));
-      if (!Object.hasOwn(roles, auditor) && !isLensReport(auditor) && !RAISERS.includes(auditor)) return bad(i, `unknown auditor ${auditor}`);
-      if (listed.has(source)) return bad(i, `repeated source ${source}`);
+      if (!Object.hasOwn(roles, auditor) && !isLensReport(auditor) && !RAISERS.includes(auditor)) return bad(i, `unknown auditor ${reportValue(auditor)}`);
+      if (listed.has(source)) return bad(i, `repeated source ${reportValue(source)}`);
       listed.add(source);
     }
     findings.push({ id, verdict, sources });
@@ -441,7 +442,12 @@ const UNSAFE = /["'\u2018-\u201b$`;&|<>(){}%\p{Cc}]/u;
 // A value printed outside a command: as it is, or, with such a character, as quoted data with each one written as its code;
 // a double quote does nothing between single quotes and stays itself.
 const code = (c) => (c.codePointAt(0) < 256 ? `\\x${c.codePointAt(0).toString(16).padStart(2, '0')}` : `\\u${c.codePointAt(0).toString(16)}`);
-export const shellWord = (s) => (UNSAFE.test(s) ? `'${String(s).replace(new RegExp(UNSAFE, 'gu'), (c) => (c === '"' ? c : code(c)))}'` : String(s));
+const asData = (s) => `'${String(s).replace(new RegExp(UNSAFE, 'gu'), (c) => (c === '"' ? c : code(c)))}'`;
+export const shellWord = (s) => (UNSAFE.test(s) ? asData(s) : String(s));
+// A value read from an audit report is text that somebody else wrote, and a printed gap may be taken as an instruction. A
+// plain one, a word, a commit or a short list of ids, is printed as it is; anything else as quoted data on one line, cut short.
+const PLAIN = /^[A-Za-z0-9._:-]*(?:[,;] ?[A-Za-z0-9._:-]*)*$/;
+export const reportValue = (s) => (s.length <= 65 && PLAIN.test(s) ? s : asData(s.replace(/\s+/g, ' ').slice(0, 40)));
 // The text of a file error for a printed line. Node ends it with the path it used, between single quotes: a path a shell
 // would act on is written there as data too.
 export const errorText = (err) => String(err.message).replace(/'(.*)'$/s, (quoted, p) => (UNSAFE.test(p) ? shellWord(p) : quoted)).replace(/\s+/g, ' ').trim();
@@ -473,15 +479,26 @@ function measureGap(mine, measure, doneRows, since) {
   return undefined;
 }
 
+// The one owner rule of a Codex report or row: the owner is the longest board id that the name starts with, whole or followed
+// by a dash. rest is what is left of the name; a name under no board id has no owner and is all rest.
+export function codexOwner(name, boardIds) {
+  let owner;
+  for (const id of boardIds) if ((name === id || name.startsWith(`${id}-`)) && id.length > (owner?.length ?? 0)) owner = id;
+  return { owner, rest: name.slice(owner?.length ?? 0) };
+}
+
 // What a done task lacks of the metrics rows the close hook asks for, each as `<what>: run <command>`, so that a refusal
 // says how to clear itself; `<...>` in a command is for the reader to fill in. ledger: the rows of the item ledger. tool:
 // absolute path of metrics.mjs. doneRows: how many done rows the board has for the id. reopened: when the task opened
 // again, if it did; a second delivery needs its own audit, lesson and measure, so only those written later count, and the text
-// for a missing one says since when. The audit command names a new round, so that no earlier round is rewritten. A codex
-// row is asked for only when an audit row says Codex audited: with another second auditor there is no log to record. An id
+// for a missing one says since when. The audit command names a new round, so that no earlier round is rewritten. It marks its
+// row backfilled, as it is printed for a task already done and the row is written after the work it tells of; not for a
+// reopened task, whose close row stays the first one, so that the new row alone says when that delivery ended. A codex
+// row is asked for only when an audit row says Codex audited: with another second auditor there is no log to record. With
+// boardIds, the ids the board has a row for, the codex row of a child the task owns answers for it (see codexOwner). An id
 // the ledger would refuse gets no command, as no row could be written under it, and a path a shell would act on gets the
 // name to fix in place of the command. Paths are written with forward slashes, which Node reads on every system.
-export function metricsGaps(dir, id, { ledger, tool, doneRows, reopened }) {
+export function metricsGaps(dir, id, { ledger, tool, doneRows, reopened, boardIds }) {
   const noId = ['no task id the ledger accepts: fix the id in its Task cell first'];
   // The word for no tag, which the measure command refuses as an id.
   if (id === 'untagged') return noId;
@@ -500,8 +517,10 @@ export function metricsGaps(dir, id, { ledger, tool, doneRows, reopened }) {
   const round = 1 + mine.reduce((n, x) => (x.kind === 'audit' ? Math.max(n, x.round) : n), 0);
   const gaps = [];
   if (!mine.some(hasEstimate)) gaps.push(`no estimate in minutes: ${record(`task task='${id}' 'type=<type>' backfilled=yes 'minutes=<minutes>'`)}`);
-  if (!audits.length) gaps.push(`no audit row${since}: ${record(`audit task='${id}' round=${round} auditor=validator reported=<n> unique=<n> confirmed=<n> refuted=<n> unproven=<n>`)}`);
-  if (audits.some((x) => x.auditor === 'codex') && !mine.some((x) => x.kind === 'codex')) gaps.push(`no codex row: ${record(`codex task='${id}' round=<n> log=<file>`)}`);
+  // A bare request for the row invites one typed for an audit nobody made, so the text rules that out before the command.
+  if (!audits.length) gaps.push(`no audit row (if nobody audited the task, have it audited now; never record an audit that was not made)${since}: ${record(`audit task='${id}' round=${round} auditor=validator reported=<n> unique=<n> confirmed=<n> refuted=<n> unproven=<n>${reopened === undefined ? ' backfilled=yes' : ''}`)}`);
+  const counted = (x) => x.kind === 'codex' && (x.task === id || (boardIds && codexOwner(x.task, boardIds).owner === id));
+  if (audits.some((x) => x.auditor === 'codex') && !ledger.some(counted)) gaps.push(`no codex row: ${record(`codex task='${id}' round=<n> log=<file>`)}`);
   // The note is the one free text to fill in: the quotes hold its name too, so a reason typed there reaches the tool whole.
   const note = (forms) => record(`lesson task='${id}' 'note=<${forms}>'`);
   const kept = 'kaizen:FILE, project:FILE or dropped:REASON';
@@ -526,7 +545,7 @@ function gateGaps(dir, found, row) {
     else {
       const { status, blocking, blockers, candidate } = gate.fields;
       last[kind] = { rel, candidate };
-      if (status !== 'PASS' || blocking !== 'no') out.push(`${rel} gate says status ${status}, blocking ${blocking}, blockers ${blockers}`);
+      if (status !== 'PASS' || blocking !== 'no') out.push(`${rel} gate says status ${status}, blocking ${blocking}, blockers ${reportValue(blockers)}`);
     }
   }
   const delivered = [...row.matchAll(DELIVERED)].map((m) => m[1].toLowerCase());

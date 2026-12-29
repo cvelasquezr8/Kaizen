@@ -39,6 +39,7 @@ The record is written to `<record>.<pid>.tmp` and renamed over the record path, 
 - Expected qualifiers (`30 or more`) and negative wording (`no match lines`) are not compared; only literals are. The record lists what was compared.
 - No retry: the runner runs each row once. Re-dispatching a worker is the caller's step.
 - A validator command that writes files is outside the read-only rule; the tool itself writes only the records.
-- The module exports `commandOf(cell)` (`{ command }` or `{ error }`), `literalsOf(text)`, `compare(output, exit, literals)` (`{ verdict, found, missing }`) and `main(argv)` (returns the exit code).
+- The module exports `commandOf(cell)` (`{ command }` or `{ error }`), `literalsOf(text)`, `compare(output, exit, literals)` (`{ verdict, found, missing }`), `findPlans(dir, ids)` (a Map from each id to the plans of the item folder that item mode would take, found in one walk), `planOfItem(item, id, plansOf)` (the item mode lookup, `{ file }` or `{ message }`; `plansOf` hands it plans already found) and `main(argv)` (returns the exit code).
+- The close hook (`hooks/task-close-check`) uses the lookup to name the command above for a task closed with no passing record; it reads the records of `validator-runs/` next to the plan, so records written elsewhere with `--out` are not seen.
 
 Test: `node --test tools/run-validator/run-validator.test.mjs` (about 45 s; runs real bash commands in temp folders, kills only its own test processes).

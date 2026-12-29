@@ -402,3 +402,26 @@ test('a reopened time stays when a done row is dropped later, with no open row a
   writeBoard(dir, row('T1', 'dropped'), row('T1', 'done'));
   assert.deepEqual(reopenedIds(dir), ['T1']);
 });
+
+// An owner-correction row is what the record of a correction leaves: writing it down must not open an old task again.
+const ownerRow = (task, time = AFTER) => entry('owner-correction', task, time, { note: 'keep the old header' });
+
+test('an owner-correction row alone does not bring an exempt task into scope, and does not hide another row', () => {
+  const baseline = { since: START, done: { T1: 1 }, open: {}, reopened: {} };
+  const covered = (ledger, count = 1) => inScope('T1', { count, baseline, ledger });
+  assert.equal(covered([ownerRow('T1')]), false);
+  assert.equal(covered([ownerRow('T1'), auditRow('T1', AFTER)]), true);
+  assert.equal(covered([ownerRow('T1'), entry('correction', 'T1', AFTER, { round: 2 })]), true);
+  assert.equal(covered([ownerRow('T1')], 2), true);
+});
+
+test('an owner-correction row does not deny the exemption when the first baseline of an item is made', (t) => {
+  const atStop = item(t, [row('T1', 'done'), row('T2', 'done')], [closeRow('T1'), ownerRow('T1'), ownerRow('T2')]);
+  assert.equal(asked(atStop, 'T1'), false);
+  // With no close row the task has no proof that it was done before the start.
+  assert.equal(asked(atStop, 'T2'), true);
+  const root = itemsRoot(t);
+  const byCommand = item(t, [row('T1', 'done'), row('T2', 'done')], [ownerRow('T1'), auditRow('T2', AFTER)], path.join(root, '001 - Alpha'));
+  assert.equal(writeBaselines(root, START).written, 1);
+  assert.deepEqual(stop(byCommand).baseline.done, { T1: 1, T2: 0 });
+});
