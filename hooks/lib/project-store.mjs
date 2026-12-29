@@ -2,13 +2,22 @@
 // It only reads and starts no process: hooks call it on every tool call, and git refuses the repositories on the WSL share anyway.
 // A wrong match would run the hook of another project, so whatever cannot be told for sure gives no project and no `ok`.
 // How it reads: in the registry gitDirs are absolute, addedAt and quote are text, the digest is lowercase hex and timeoutS is any number
-// from 1 to 25. A relative path in a git file starts at the folder of that file. A session folder that is not on disk is compared as named.
-// An item file that cannot be read makes its item 'changed'.
+// from 1 to 25. A relative path in a git file starts at the folder of that file. An item file that cannot be read makes its item 'changed'.
+// An absolute path has no NUL, and on Windows it names its drive or share.
+// Folders are compared by real path. On Windows only A to Z is folded; on the WSL share the two host names are one, the distribution folds
+// A to Z and the Linux part keeps its case. A folder that is not there takes the real path of its nearest existing parent plus the rest. A
+// name that is there and does not resolve, or any error other than not found, gives no project (a root or gitDir like that holds nothing).
+// Whoever writes the registry records real paths. A root on another volume (drive, or share) than the session folder, as named and as real,
+// is never touched, so one written through a link or another drive name may miss. A gitDir on another volume is touched only when the
+// session's own `.git` file names, as written, a folder directly in its `worktrees`.
+// The back name read in a recorded repository is resolved wherever it points: a copied or forged `.git` file that names a recorded worktree
+// kept on an absent share reaches for that share.
+// A session in a bare repository that lies inside another repository belongs to the outer one.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { folderDigest } from '../../tools/skill-scan/skill-scan.mjs';
-import { pathKey, wslPath } from './written-repos.mjs';
+import { wslPath } from './written-repos.mjs';
 
 const NAME = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const DIGEST = /^[0-9a-f]{64}$/;
@@ -16,10 +25,22 @@ const TYPES = ['hook', 'script', 'skill'];
 const EVENTS = ['PreToolUse', 'PostToolUse', 'UserPromptSubmit', 'Stop', 'SessionStart', 'SubagentStart'];
 const MAX_GIT_FILE = 4096; // the files that link a worktree hold one path each
 
+// A git file holds one short line. A size of 0 is also what a pipe on the share shows, and opening one blocks every session on the share.
+const isGitFile = (stat) => stat.isFile() && stat.size >= 1 && stat.size <= MAX_GIT_FILE;
+
 // The file reads that find the project. A test passes a stand-in to run the share cases without a distribution.
 const DISK = {
+  // The real folder; for one that is not there, below the real folder of the nearest parent that is. null when it cannot be told.
   real(p) {
-    try { return fs.realpathSync.native(p); } catch { return p; } // not there: compared as named
+    const rest = [];
+    for (let at = path.resolve(p); ; at = path.dirname(at)) {
+      try { return path.join(fs.realpathSync.native(at), ...rest); } catch (e) {
+        if (e.code !== 'ENOENT' && e.code !== 'ENOTDIR') return null;
+        try { if (fs.lstatSync(at, { throwIfNoEntry: false })) return null; } catch { return null; } // there, and leads nowhere
+      }
+      if (path.dirname(at) === at) return null;
+      rest.unshift(path.basename(at));
+    }
   },
   kind(p) {
     try {
@@ -29,21 +50,38 @@ const DISK = {
     } catch { return 'unreadable'; } // the walk stops here: a folder further up may be another repository
   },
   read(p) {
+    let fd;
     try {
-      const stat = fs.statSync(p);
-      return stat.isFile() && stat.size <= MAX_GIT_FILE ? fs.readFileSync(p, 'utf8') : null;
-    } catch { return null; }
+      if (!isGitFile(fs.statSync(p))) return null; // decided before opening
+      fd = fs.openSync(p, 'r');
+      if (!isGitFile(fs.fstatSync(fd))) return null; // the file that was opened, which may not be the one that was asked about
+      const buffer = Buffer.alloc(MAX_GIT_FILE);
+      let length = 0;
+      for (let got = 1; got && length < MAX_GIT_FILE; length += got) got = fs.readSync(fd, buffer, length, MAX_GIT_FILE - length, length);
+      return buffer.toString('utf8', 0, length);
+    } catch { return null; } finally { if (fd !== undefined) fs.closeSync(fd); }
   },
 };
 
 // One place for every profile and project-scope install of a user, so it depends on nothing but the home folder.
 export const storeDir = (home = os.homedir()) => path.join(home, '.claude', 'kaizen', 'projects');
 
+const foldAZ = (s) => s.replace(/[A-Z]/g, (c) => c.toLowerCase());
+// The text under which two names of one folder compare equal. A wider fold than A to Z joins folders that the disk keeps apart (the Kelvin
+// sign and k), and the real path already gives every other letter its case.
+function folderKey(p) {
+  if (process.platform !== 'win32') return p;
+  const plain = p.replace(/^\\\\\?\\(UNC\\)?/i, (prefix, unc) => (unc ? '\\\\' : ''));
+  const share = /^\\\\(?:wsl\.localhost|wsl\$)\\([^\\]+)(.*)$/is.exec(plain);
+  return share ? `\\\\wsl.localhost\\${foldAZ(share[1])}${share[2]}` : foldAZ(plain);
+}
+
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const isName = (v) => typeof v === 'string' && NAME.test(v);
-const isAbsolute = (v) => typeof v === 'string' && path.isAbsolute(v);
+// On Windows `\x` and `/x` would be read on the drive of the process.
+const isAbsolute = (v) => typeof v === 'string' && !v.includes('\0') && (process.platform === 'win32' ? /^([a-z]:[\\/]|[\\/]{2})/i.test(v) : path.isAbsolute(v));
 // A recorded file stays inside the folder of its item.
-const isInner = (f) => typeof f === 'string' && f !== '' && !/^\/|^[a-z]:|\\/i.test(f) && !f.split('/').includes('..');
+const isInner = (f) => typeof f === 'string' && f !== '' && !/^\/|^[a-z]:|\\|\0/i.test(f) && !f.split('/').includes('..');
 
 const KEYS = ['version', 'projects'];
 const PROJECT_KEYS = ['id', 'roots', 'gitDirs', 'items'];
@@ -104,9 +142,9 @@ function formProblem(data) {
 // { projects }, { missing: true } with no registry, or { problem }. Never throws. One bad entry rejects the whole file:
 // there is no telling which other part of it to trust.
 export function readRegistry(store) {
-  const file = path.join(store, 'registry.json');
   let text;
   try {
+    const file = path.join(store, 'registry.json');
     if (fs.lstatSync(file).isSymbolicLink()) return { problem: 'registry.json is a link' };
     text = fs.readFileSync(file, 'utf8');
   } catch (e) {
@@ -124,35 +162,47 @@ function fromGitFile(base, named) {
   return share && /^\/(?!\/)/.test(named) ? path.resolve(share + named.replaceAll('/', '\\')) : path.resolve(base, named);
 }
 
-// The common git folder behind the `.git` file of the folder `at`, or null. A linked worktree has such a file, its git folder names it
+// { common, named } behind the `.git` file of the folder `at`, or null; `named` are the recorded gitDirs whose `worktrees` holds the folder
+// that the file names. The common git folder is what that folder leads to. A linked worktree has such a file, its git folder names it
 // back and lies in the `worktrees` folder of the common one. A folder can write the first two for itself and name any repository as the
 // common one; the place cannot be had without writing inside that repository.
-function linkedCommonDir(dotGit, at, io) {
-  const named = /^gitdir: (.+?)\r?\n?$/.exec(io.read(dotGit) ?? '')?.[1];
-  if (!named) return null;
-  const gitDir = fromGitFile(at, named);
+function linkedCommonDir(dotGit, at, io, gitDirs) {
+  const line = /^gitdir: (.+?)\r?\n?$/.exec(io.read(dotGit) ?? '')?.[1];
+  if (!line) return null;
+  const gitDir = fromGitFile(at, line);
+  // The line can name any server or pipe: with the recorded repositories known, nothing is touched unless it lies in one of them.
+  const named = gitDirs?.filter((d) => folderKey(path.dirname(gitDir)) === folderKey(path.resolve(d, 'worktrees'))) ?? [];
+  if (gitDirs && !named.length) return null;
   const back = io.read(path.join(gitDir, 'gitdir'))?.trimEnd();
   if (!back) return null;
   const backFile = fromGitFile(gitDir, back);
-  if (pathKey(path.join(io.real(path.dirname(backFile)), path.basename(backFile))) !== pathKey(dotGit)) return null;
+  if (folderKey(path.join(io.real(path.dirname(backFile)) ?? '', path.basename(backFile))) !== folderKey(dotGit)) return null;
   const common = io.read(path.join(gitDir, 'commondir'))?.trimEnd();
   if (!common) return null;
   const commonDir = fromGitFile(gitDir, common);
-  return pathKey(path.dirname(io.real(gitDir))) === pathKey(io.real(path.join(commonDir, 'worktrees'))) ? commonDir : null;
+  const [held, worktrees] = [io.real(gitDir), io.real(path.join(commonDir, 'worktrees'))];
+  return held && worktrees && folderKey(path.dirname(held)) === folderKey(worktrees) ? { common: commonDir, named } : null;
+}
+
+// The first `.git` at `dir` or above it, as { common, named }, or null.
+function findCommonDir(dir, io, gitDirs) {
+  if (!isAbsolute(dir)) return null;
+  const start = io.real(dir);
+  if (!start) return null;
+  for (let at = path.resolve(start); ; at = path.dirname(at)) {
+    const dotGit = path.join(at, '.git');
+    const kind = io.kind(dotGit);
+    if (kind === 'file') return linkedCommonDir(dotGit, at, io, gitDirs);
+    if (kind) return kind === 'dir' ? { common: dotGit, named: [] } : null;
+    if (path.dirname(at) === at) return null;
+  }
 }
 
 // The common git folder of the repository that holds `dir`, shared by all its worktrees, or null. A `.git` that is a link could lead to any
 // repository, so it gives null; the folders above are another repository and are not asked.
-export function commonDirOf(dir, io = DISK) {
-  if (!isAbsolute(dir)) return null;
-  for (let at = path.resolve(io.real(dir)); ; at = path.dirname(at)) {
-    const dotGit = path.join(at, '.git');
-    const kind = io.kind(dotGit);
-    if (kind === 'file') return linkedCommonDir(dotGit, at, io);
-    if (kind) return kind === 'dir' ? dotGit : null;
-    if (path.dirname(at) === at) return null;
-  }
-}
+// With `gitDirs`, the recorded ones, a `.git` file is followed only into the `worktrees` folder of one of them, as written. Without them it
+// is followed wherever it leads: for one command a person runs, never for a hook.
+export const commonDirOf = (dir, io = DISK, gitDirs = null) => findCommonDir(dir, io, gitDirs)?.common ?? null;
 
 const only = (hits, by) => {
   if (hits.length > 1) return { project: null, ambiguous: hits.map((p) => p.id) };
@@ -163,17 +213,32 @@ const only = (hits, by) => {
 // when two projects match equally well. The most specific root wins; the common git folder counts only when no root matches.
 export function projectOf(sessionDir, projects, io = DISK) {
   if (!isAbsolute(sessionDir)) return { project: null };
-  const key = (p) => pathKey(path.resolve(io.real(p)));
-  const here = key(sessionDir);
+  const real = io.real(sessionDir);
+  if (!real) return { project: null };
+  const volume = (p) => path.parse(folderKey(path.resolve(p))).root;
+  const volumes = [volume(sessionDir), volume(real)];
+  // A folder on another volume cannot hold the session, and reaching for it can stall: an absent server, a hung share.
+  const isNear = (p) => volumes.includes(volume(p));
+  const resolved = (p) => {
+    const found = io.real(p);
+    return found && folderKey(path.resolve(found));
+  };
+  const keyOf = (p) => (isNear(p) ? resolved(p) : null);
+  const here = folderKey(path.resolve(real));
   const holds = (root) => here === root || here.startsWith(root.endsWith(path.sep) ? root : root + path.sep);
-  // The length of the closest root of each project that holds the session folder, 0 for none.
-  const depths = projects.map((p) => Math.max(0, ...p.roots.map(key).filter(holds).map((root) => root.length)));
-  const deepest = Math.max(0, ...depths);
+  // The length of the closest root of each project that holds the session folder, 0 for none. No spread: the lists come from the file.
+  const depths = projects.map((p) => p.roots.reduce((depth, named) => {
+    const root = keyOf(named);
+    return root && holds(root) ? Math.max(depth, root.length) : depth;
+  }, 0));
+  const deepest = depths.reduce((a, b) => Math.max(a, b), 0);
   if (deepest) return only(projects.filter((p, i) => depths[i] === deepest), 'root');
-  const common = commonDirOf(sessionDir, io);
-  if (!common) return { project: null };
-  const wanted = key(common);
-  return only(projects.filter((p) => p.gitDirs.some((d) => key(d) === wanted)), 'git');
+  // The common git folder is in the session's own tree, or in a recorded repository that its .git file names: that one may be far.
+  const found = findCommonDir(sessionDir, io, projects.flatMap((p) => p.gitDirs));
+  const wanted = found && resolved(found.common);
+  if (!wanted) return { project: null };
+  const keyOfGitDir = (d) => (isNear(d) || found.named.includes(d) ? resolved(d) : null);
+  return only(projects.filter((p) => p.gitDirs.some((d) => keyOfGitDir(d) === wanted)), 'git');
 }
 
 export const itemDir = (store, projectId, item) => path.join(store, projectId, `${item.type}s`, item.name);
@@ -205,7 +270,8 @@ export function itemState(store, projectId, item) {
     if (entries.some((e) => e.link)) return 'link';
     const files = entries.filter((e) => !e.folder).map((e) => e.rel);
     // The list first: a file nobody recorded is not even read.
-    if (files.sort().join('\0') !== [...item.files].sort().join('\0')) return 'changed';
+    const recorded = item.files.slice().sort();
+    if (files.length !== recorded.length || files.sort().some((file, i) => file !== recorded[i])) return 'changed';
     return folderDigest(dir) === item.digest ? 'ok' : 'changed';
   } catch (e) {
     return e.code === 'ENOENT' ? 'missing' : 'changed'; // what cannot be read is not what was recorded

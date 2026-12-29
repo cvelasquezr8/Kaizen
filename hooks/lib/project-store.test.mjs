@@ -29,8 +29,9 @@ function folder(...parts) {
 // A junction needs no special right on Windows; elsewhere the type is ignored and this is a plain link.
 const link = (target, at) => fs.symlinkSync(target, at, 'junction');
 
+const runGit = (dir, ...args) => spawnSync('git', ['-c', 'core.fsmonitor=false', '-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', ...args], { cwd: dir, encoding: 'utf8', env: Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k))) });
 function gitIn(dir, ...args) {
-  const r = spawnSync('git', ['-c', 'core.fsmonitor=false', '-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', ...args], { cwd: dir, encoding: 'utf8' });
+  const r = runGit(dir, ...args);
   assert.equal(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`);
 }
 function makeRepo(dir) {
@@ -82,64 +83,81 @@ test('readRegistry: a registry of the right form gives its projects', (t) => {
   assert.deepEqual(read(t, registry([])), { projects: [] });
 });
 
-test('readRegistry: any other form is a problem of one line, and no project of the file is used', (t) => {
+test('readRegistry: any other form is a problem of one line that names the place, and no project of the file is used', (t) => {
   const good = project('good', [root]);
   const item = (more) => registry([good, project('b', [root], { items: [entry(more)] })]);
+  const one = (more, items = []) => registry([project('a', [root], { items, ...more })]);
+  const top = /at version or projects$/;
+  const at = (field) => new RegExp(`at projects\\[\\d\\]${field}$`);
+  const field = (name) => at(`\\.items\\[0\\]\\.${name}`);
   const bad = {
-    'not JSON': '{ "version": 1,',
-    'an array': [],
-    'null': 'null',
-    'no version': { projects: [] },
-    'another version': { version: 2, projects: [] },
-    'projects not a list': { version: 1, projects: {} },
-    'a project not an object': registry([good, 'x']),
-    'id missing': registry([{ roots: [root], gitDirs: [], items: [] }]),
-    'id with a capital': registry([project('Ab', [root])]),
-    'id starting with a dash': registry([project('-a', [root])]),
-    'id of 64 characters': registry([project('a'.repeat(64), [root])]),
-    'id leaving the store': registry([project('../a', [root])]),
-    'two projects with one id': registry([good, project('good', [`${root}-2`])]),
-    'no roots': registry([project('a', [])]),
-    'a relative root': registry([project('a', ['work/repo'])]),
-    'an empty root': registry([project('a', [''])]),
-    'gitDirs missing': registry([{ id: 'a', roots: [root], items: [] }]),
-    'a relative gitDir': registry([project('a', [root], { gitDirs: ['.git'] })]),
-    'items missing': registry([{ id: 'a', roots: [root], gitDirs: [] }]),
-    'an item not an object': registry([project('a', [root], { items: [null] })]),
-    'name with a slash': item({ name: 'a/b' }),
-    'name starting with a dash': item({ name: '-a' }),
-    'two items with one name': registry([project('a', [root], { items: [entry(), skill({ name: 'lint' })] })]),
-    'unknown type': item({ type: 'agent' }),
-    'digest too short': item({ digest: 'a'.repeat(63) }),
-    'digest not hex': item({ digest: 'g'.repeat(64) }),
-    'digest in capitals': item({ digest: 'A'.repeat(64) }),
-    'no files': item({ files: [] }),
-    'files not a list': item({ files: 'run.mjs' }),
-    'an empty file name': item({ files: [''] }),
-    'a file above the folder': item({ files: ['../run.mjs'] }),
-    'a file that climbs out': item({ files: ['a/../../run.mjs'] }),
-    'a file on a drive': item({ files: ['C:/run.mjs'] }),
-    'a drive-relative file': item({ files: ['c:run.mjs'] }),
-    'a file with a leading slash': item({ files: ['/run.mjs'] }),
-    'a file with a backslash': item({ files: ['a\\run.mjs'] }),
-    'a hook without an event': registry([project('a', [root], { items: [entry({ event: undefined })] })]),
-    'an unknown event': item({ event: 'SessionEnd' }),
-    'an event on a skill': registry([project('a', [root], { items: [skill({ event: 'Stop' })] })]),
-    'a matcher that is no string': item({ matcher: 3 }),
-    'a null matcher': item({ matcher: null }),
-    'a time limit of 0': item({ timeoutS: 0 }),
-    'a time limit of 26': item({ timeoutS: 26 }),
-    'a time limit as text': item({ timeoutS: '5' }),
-    'no time of addition': item({ addedAt: undefined }),
-    'no quote': item({ quote: undefined }),
-    'a time of addition that is no string': item({ addedAt: 1 }),
-    'a quote that is no string': item({ quote: null }),
+    'not JSON': ['{ "version": 1,', /is not JSON$/],
+    'an array': [[], top],
+    'null': ['null', top],
+    'no version': [{ projects: [] }, top],
+    'another version': [{ version: 2, projects: [] }, top],
+    'projects not a list': [{ version: 1, projects: {} }, top],
+    'a project not an object': [registry([good, 'x']), at('')],
+    'id missing': [registry([{ roots: [root], gitDirs: [], items: [] }]), at('\\.id')],
+    'id with a capital': [registry([project('Ab', [root])]), at('\\.id')],
+    'id starting with a dash': [registry([project('-a', [root])]), at('\\.id')],
+    'id of 64 characters': [registry([project('a'.repeat(64), [root])]), at('\\.id')],
+    'id leaving the store': [registry([project('../a', [root])]), at('\\.id')],
+    'two projects with one id': [registry([good, project('good', [`${root}-2`])]), at('\\.id')],
+    'no roots': [registry([project('a', [])]), at('\\.roots')],
+    'a relative root after a good one': [one({ roots: [root, 'work/repo'] }), at('\\.roots')],
+    'an empty root': [registry([project('a', [''])]), at('\\.roots')],
+    'gitDirs missing': [registry([{ id: 'a', roots: [root], items: [] }]), at('\\.gitDirs')],
+    'a relative gitDir after a good one': [one({ gitDirs: [path.join(root, '.git'), '.git'] }), at('\\.gitDirs')],
+    'items missing': [registry([{ id: 'a', roots: [root], gitDirs: [] }]), at('\\.items')],
+    'an item not an object': [one({}, [null]), field('item')],
+    'name with a slash': [item({ name: 'a/b' }), field('name')],
+    'name starting with a dash': [item({ name: '-a' }), field('name')],
+    'two items with one name': [one({}, [entry(), skill({ name: 'lint' })]), at('\\.items\\[1\\]\\.name')],
+    'unknown type': [item({ type: 'agent', event: undefined }), field('type')],
+    'digest too short': [item({ digest: 'a'.repeat(63) }), field('digest')],
+    'digest too long': [item({ digest: 'a'.repeat(65) }), field('digest')],
+    'digest not hex': [item({ digest: 'g'.repeat(64) }), field('digest')],
+    'digest in capitals': [item({ digest: 'A'.repeat(64) }), field('digest')],
+    'no files': [item({ files: [] }), field('files')],
+    'files not a list': [item({ files: 'run.mjs' }), field('files')],
+    'a file name that is no text': [item({ files: [3] }), field('files')],
+    'an empty file name': [item({ files: [''] }), field('files')],
+    'a file above the folder after a good one': [item({ files: ['run.mjs', '../run.mjs'] }), field('files')],
+    'a file that climbs out': [item({ files: ['a/../../run.mjs'] }), field('files')],
+    'a file on a drive': [item({ files: ['C:/run.mjs'] }), field('files')],
+    'a drive-relative file': [item({ files: ['c:run.mjs'] }), field('files')],
+    'a file with a leading slash': [item({ files: ['/run.mjs'] }), field('files')],
+    'a file with a backslash': [item({ files: ['a\\run.mjs'] }), field('files')],
+    'a hook without an event': [item({ event: undefined }), field('event')],
+    'an unknown event': [item({ event: 'SessionEnd' }), field('event')],
+    'an event on a skill': [one({}, [skill({ event: 'Stop' })]), field('event')],
+    'a matcher that is no string': [item({ matcher: 3 }), field('matcher')],
+    'a null matcher': [item({ matcher: null }), field('matcher')],
+    'a time limit of 0': [item({ timeoutS: 0 }), field('timeoutS')],
+    'a time limit of half a second': [item({ timeoutS: 0.5 }), field('timeoutS')],
+    'a time limit of 26': [item({ timeoutS: 26 }), field('timeoutS')],
+    'a time limit as text': [item({ timeoutS: '5' }), field('timeoutS')],
+    'no time of addition': [item({ addedAt: undefined }), field('addedAt')],
+    'a time of addition that is no string': [item({ addedAt: 1 }), field('addedAt')],
+    'no quote': [item({ quote: undefined }), field('quote')],
+    'a quote that is no string': [item({ quote: null }), field('quote')],
   };
-  for (const [label, content] of Object.entries(bad)) {
+  for (const [label, [content, expected]] of Object.entries(bad)) {
     const r = read(t, content);
     assert.deepEqual(Object.keys(r), ['problem'], label);
     assert.match(r.problem, /^[^\r\n]+$/, label);
+    assert.match(r.problem, expected, label);
   }
+});
+
+test('readRegistry: two projects may each have an item of the same name', (t) => {
+  const projects = [project('a', [root], { items: [entry()] }), project('b', [`${root}-2`], { items: [entry()] })];
+  assert.deepEqual(read(t, registry(projects)), { projects });
+});
+
+test('readRegistry: a store that is no text path is a problem and nothing is thrown', () => {
+  for (const store of [undefined, null, 3, {}, ['a']]) assert.deepEqual(Object.keys(readRegistry(store)), ['problem'], String(store));
 });
 
 test('readRegistry: a registry that is a link, or cannot be read, is a problem and nothing is thrown', (t) => {
@@ -175,13 +193,22 @@ test('commonDirOf: the root of a repository and a subfolder give its .git folder
   for (const dir of [repo, folder(repo, 'a', 'b')]) assert.equal(pathKey(commonDirOf(dir)), pathKey(path.join(repo, '.git')), dir);
 });
 
-test('commonDirOf: a worktree gives the .git folder of its repository, also with relative paths in both files', (t) => {
+test('commonDirOf: a worktree gives the .git folder of its repository', (t) => {
   const dir = scratch(t);
   const repo = makeRepo(path.join(dir, 'repo'));
-  const absolute = addWorktree(repo, path.join(dir, 'elsewhere', 'wt'));
-  const relative = addWorktree(repo, path.join(dir, 'elsewhere', 'rel'), '--relative-paths');
-  assert.match(fs.readFileSync(path.join(relative, '.git'), 'utf8'), /^gitdir: \.\./, 'the fixture has a relative gitdir');
-  for (const at of [absolute, folder(absolute, 'sub'), relative]) assert.equal(pathKey(commonDirOf(at)), pathKey(path.join(repo, '.git')), at);
+  const wt = addWorktree(repo, path.join(dir, 'elsewhere', 'wt'));
+  for (const at of [wt, folder(wt, 'sub')]) assert.equal(pathKey(commonDirOf(at)), pathKey(path.join(repo, '.git')), at);
+});
+
+test('commonDirOf: a worktree with relative paths in both files gives it too', (t) => {
+  const dir = scratch(t);
+  const repo = makeRepo(path.join(dir, 'repo'));
+  const wt = path.join(dir, 'elsewhere', 'rel');
+  const added = runGit(repo, 'worktree', 'add', '-q', '--detach', '--relative-paths', wt);
+  if (added.status !== 0 && /unknown option/.test(added.stderr)) return t.skip('the installed git has no `worktree add --relative-paths`');
+  assert.equal(added.status, 0, added.stderr);
+  assert.match(fs.readFileSync(path.join(wt, '.git'), 'utf8'), /^gitdir: \.\./, 'the fixture has a relative gitdir');
+  assert.equal(pathKey(commonDirOf(wt)), pathKey(path.join(repo, '.git')));
 });
 
 test('commonDirOf: a folder with no repository gives null, as does a path that is not absolute', (t) => {
@@ -266,13 +293,14 @@ test('commonDirOf: the git folder of a worktree lies directly in the worktrees f
     assert.equal(commonDirOf(forged), null, label);
     assert.deepEqual(projectOf(forged, [a]), NONE, label);
   }
-  // The place is compared by real folder: one of the two files may reach the repository through a link.
+  // A .git file that reaches the repository through a link.
   const alias = path.join(dir, 'alias');
   link(repo, alias);
   fs.rmSync(path.join(wt, '.git')); // git hides it, and a hidden file cannot be overwritten on Windows
   write(path.join(wt, '.git'), `gitdir: ${path.join(alias, '.git', 'worktrees', 'wt')}\n`);
   write(path.join(common, 'worktrees', 'wt', 'commondir'), `${common}\n`);
-  assert.deepEqual(projectOf(wt, [a]), { project: a, by: 'git' });
+  assert.deepEqual(projectOf(wt, [a]), NONE, 'a session takes the path as written');
+  assert.equal(pathKey(commonDirOf(wt)), pathKey(common), 'with no recorded gitDirs the file is followed');
 });
 
 test('commonDirOf: a .git that is a link gives null, and the folders above are not asked', (t) => {
@@ -292,12 +320,15 @@ test('commonDirOf: a .git that is a link gives null, and the folders above are n
 });
 
 // A stand-in for the file reads, so a case on the share needs no distribution. `files` maps a share path to its text, or to null for a folder.
-function shareFiles(files) {
+function shareFiles(files, real = (p) => p) {
   const at = new Map(Object.entries(files).map(([p, text]) => [pathKey(path.resolve(p)), text]));
+  const calls = [];
+  const asked = (p) => { calls.push(path.resolve(p)); return pathKey(p); };
   return {
-    real: (p) => p,
-    kind: (p) => (!at.has(pathKey(p)) ? null : at.get(pathKey(p)) === null ? 'dir' : 'file'),
-    read: (p) => at.get(pathKey(p)) ?? null,
+    calls,
+    real: (p) => { asked(p); return real(p); },
+    kind: (p) => { const key = asked(p); return !at.has(key) ? null : at.get(key) === null ? 'dir' : 'file'; },
+    read: (p) => at.get(asked(p)) ?? null,
   };
 }
 const SHARE = '//wsl.localhost/Kz-Fake';
@@ -347,11 +378,12 @@ test('projectOf: nested roots of two projects give the most specific one, in eit
 });
 
 test('projectOf: a folder outside every root has no project, also when its name only starts like a root', (t) => {
-  const a = project('a', ['/x/repo']);
-  for (const at of ['/x/repo2', '/x', '/y/repo', scratch(t)]) assert.deepEqual(projectOf(at, [a]), NONE, at);
-  assert.deepEqual(projectOf('/x/repo/sub', [a]), { project: a, by: 'root' });
-  assert.deepEqual(projectOf('/x/repo/', [a]), { project: a, by: 'root' });
-  assert.deepEqual(projectOf('/x/repo/sub', []), NONE);
+  const x = path.resolve('/x'); // with the drive on Windows
+  const a = project('a', [path.join(x, 'repo')]);
+  for (const at of [path.join(x, 'repo2'), x, path.join(x, 'y', 'repo'), scratch(t)]) assert.deepEqual(projectOf(at, [a]), NONE, at);
+  assert.deepEqual(projectOf(path.join(x, 'repo', 'sub'), [a]), { project: a, by: 'root' });
+  assert.deepEqual(projectOf(path.join(x, 'repo') + path.sep, [a]), { project: a, by: 'root' });
+  assert.deepEqual(projectOf(path.join(x, 'repo', 'sub'), []), NONE);
 });
 
 test('projectOf: an empty, relative or missing session folder gives no project', () => {
@@ -419,6 +451,271 @@ test('projectOf: Linux folders that differ only in letter case are two projects,
 test('projectOf: a Linux worktree outside every root is found by the common git folder', onlyWindows, () => {
   const a = project('a', [`${SHARE}/home/repo`], { gitDirs: ['\\\\wsl$\\kz-fake\\home\\repo\\.git'] });
   assert.deepEqual(projectOf(`${SHARE}/work/tree`, [a], linuxWorktree), { project: a, by: 'git' });
+});
+
+// ---- names, volumes and what a .git file may make the module touch ----
+
+test('projectOf: only A to Z is folded, so a folder that a wider fold would join with a root is another folder', onlyWindows, (t) => {
+  const dir = scratch(t);
+  const repo = makeRepo(path.join(dir, 'kaizen'));
+  const twin = makeRepo(path.join(dir, '\u212Aaizen')); // the Kelvin sign, which lower-cases to k
+  assert.notEqual(fs.statSync(repo, { bigint: true }).ino, fs.statSync(twin, { bigint: true }).ino, 'two folders on this disk');
+  const gitDirs = [path.join(repo, '.git')];
+  assert.deepEqual(projectOf(folder(twin, 'sub'), [project('a', [repo], { gitDirs })]), NONE, 'by root');
+  assert.deepEqual(projectOf(twin, [project('b', [path.join(dir, 'none')], { gitDirs })]), NONE, 'by common folder');
+  const own = project('c', [folder(dir, 'Caf\u00e9')]);
+  assert.deepEqual(projectOf(path.join(dir, 'CAF\u00c9'), [own]), { project: own, by: 'root' }, 'the real path gives the case of other letters');
+});
+
+test('projectOf: a whole distribution as a root holds everything in it, under either host', onlyWindows, () => {
+  const io = shareFiles({});
+  for (const written of ['\\\\wsl$\\Kz-Fake', '//wsl.localhost/kz-fake/']) {
+    const a = project('a', [written]);
+    for (const at of ['//wsl.localhost/Kz-Fake/home/me', '//wsl$/KZ-FAKE', '\\\\wsl.localhost\\kz-fake\\']) {
+      assert.deepEqual(projectOf(at, [a], io), { project: a, by: 'root' }, `${written} ${at}`);
+    }
+    assert.deepEqual(projectOf('//wsl.localhost/Other/home', [a], io), NONE);
+  }
+});
+
+test('a recorded file name with a NUL is refused, and the two lists of files are compared name by name', (t) => {
+  const r = read(t, registry([project('a', [root], { items: [entry({ files: ['a\0b'] })] })]));
+  assert.match(r.problem ?? 'accepted', /items\[0\]\.files$/);
+  const store = scratch(t);
+  const dir = path.join(store, 'proj', 'scripts', 'x');
+  write(path.join(dir, 'a'), '1');
+  write(path.join(dir, 'b'), '2');
+  const item = skill({ name: 'x', type: 'script', files: ['a\0b'], digest: folderDigest(dir) });
+  assert.equal(itemState(store, 'proj', item), 'changed');
+});
+
+test('a path is absolute only with a drive or a share on Windows, and never with a NUL', onlyWindows, (t) => {
+  const repo = makeRepo(path.join(scratch(t), 'repo'));
+  const a = project('a', [repo]);
+  const noDrive = repo.slice(2); // read on the drive of the process, which holds the scratch folder too
+  for (const at of [noDrive, noDrive.replaceAll('\\', '/'), `${repo.slice(0, 2)}repo`, `${repo}\0`]) {
+    assert.deepEqual(projectOf(at, [a]), NONE, JSON.stringify(at));
+    assert.equal(commonDirOf(at), null, JSON.stringify(at));
+  }
+  for (const bad of ['\\foo\\bar', '/home/me/work', 'C:work', 'C:\\a\0b']) {
+    for (const [key, more] of [['roots', { roots: [bad] }], ['gitDirs', { gitDirs: [bad] }]]) {
+      const r = read(t, registry([project('a', [root], more)]));
+      assert.match(r.problem ?? 'accepted', new RegExp(`${key}$`), JSON.stringify(bad));
+    }
+  }
+});
+
+test('projectOf: a session folder that is gone takes the real path of its nearest parent', (t) => {
+  const dir = scratch(t);
+  const a = project('a', [folder(dir, 'a')]);
+  const b = project('b', [folder(dir, 'b')]);
+  link(b.roots[0], path.join(a.roots[0], 'there'));
+  assert.deepEqual(projectOf(path.join(a.roots[0], 'there', 'gone', 'deeper'), [a, b]), { project: b, by: 'root' });
+  assert.deepEqual(projectOf(path.join(a.roots[0], 'gone'), [a, b]), { project: a, by: 'root' });
+});
+
+test('projectOf: a session path that is there and does not resolve, or fails for another reason, gives no project', (t) => {
+  const dir = scratch(t);
+  const repo = makeRepo(path.join(dir, 'repo'));
+  const a = project('a', [repo], { gitDirs: [path.join(repo, '.git')] });
+  link(path.join(dir, 'removed'), path.join(repo, 'dangling'));
+  for (const at of [path.join(repo, 'dangling'), path.join(repo, 'dangling', 'sub')]) {
+    assert.deepEqual(projectOf(at, [a]), NONE, at);
+    assert.equal(commonDirOf(at), null, at);
+  }
+  t.mock.method(fs.realpathSync, 'native', () => { throw Object.assign(new Error('denied'), { code: 'EACCES' }); });
+  assert.deepEqual(projectOf(repo, [a]), NONE, 'an error other than not found');
+});
+
+test('projectOf: a missing folder named with the long-path prefix is found by its root', onlyWindows, (t) => {
+  const a = project('a', [folder(scratch(t), 'a')]);
+  assert.deepEqual(projectOf(`\\\\?\\${path.join(a.roots[0], 'gone')}`, [a]), { project: a, by: 'root' });
+});
+
+test('projectOf: a root or a gitDir on another volume than the session folder is never touched', onlyWindows, () => {
+  const away = ['D:\\other', '\\\\files.example\\s\\x', '\\\\wsl.localhost\\Kz-Fake\\home\\other'];
+  const a = project('a', away, { gitDirs: away.map((r) => `${r}\\.git`) });
+  const b = project('b', ['C:\\w']);
+  const io = shareFiles({ 'C:\\w\\here\\.git': null });
+  assert.deepEqual(projectOf('C:\\w\\here', [a, b], io), { project: b, by: 'root' });
+  assert.deepEqual(projectOf('C:\\w\\here', [a], io), NONE, 'by common folder');
+  assert.deepEqual(io.calls.filter((p) => !/^c:/i.test(p)), []);
+  const share = shareFiles({});
+  assert.deepEqual(projectOf('//wsl$/Kz-Fake/home/me', [b, project('c', ['//wsl.localhost/Other/home'])], share), NONE);
+  assert.deepEqual(share.calls.filter((p) => !/^\\\\wsl(\$|\.localhost)\\kz-fake\\/i.test(p)), []);
+  // The volume of the session folder counts as named and as real.
+  const mapped = shareFiles({}, (p) => p.replace(/^C:\\link/i, 'D:\\target'));
+  const d = project('d', ['D:\\target']);
+  assert.deepEqual(projectOf('C:\\link\\sub', [d], mapped), { project: d, by: 'root' });
+});
+
+test('projectOf: a gitDir on another volume is touched only when the .git file of the session names its worktrees', onlyWindows, () => {
+  for (const repo of ['D:\\repo\\.git', '\\\\wsl.localhost\\Kz-Fake\\home\\repo\\.git']) {
+    const held = `${repo}\\worktrees\\wt`;
+    const files = {
+      'C:\\w\\wt\\.git': `gitdir: ${held}\n`,
+      [`${held}\\gitdir`]: 'C:\\w\\wt\\.git\n',
+      [`${held}\\commondir`]: '../..\n',
+      'C:\\w\\plain\\.git': null,
+      'C:\\w\\other\\.git': 'gitdir: C:\\elsewhere\\worktrees\\wt\n',
+    };
+    const a = project('a', ['E:\\none'], { gitDirs: ['F:\\second\\.git', repo] });
+    const away = (io, volume) => io.calls.filter((p) => p.toLowerCase().startsWith(volume.toLowerCase()));
+    const io = shareFiles(files);
+    assert.deepEqual(projectOf('C:\\w\\wt\\sub', [a], io), { project: a, by: 'git' }, repo);
+    assert.deepEqual([...away(io, 'E:'), ...away(io, 'F:')], [], 'the root and the gitDir the file does not name');
+    // A .git folder of its own tree, a .git file that names another place, and no .git at all.
+    for (const session of ['C:\\w\\plain', 'C:\\w\\other', 'C:\\w\\bare']) {
+      const quiet = shareFiles(files);
+      assert.deepEqual(projectOf(session, [a], quiet), NONE, session);
+      assert.deepEqual(away(quiet, path.parse(repo).root), [], `${session} ${repo}`);
+    }
+  }
+});
+
+// Paths that exist only in the stand-in.
+const VIRTUAL = path.join(os.tmpdir(), 'kaizen-virtual');
+const REPO_GIT = path.join(VIRTUAL, 'repo', '.git');
+const FOREIGN = path.join(VIRTUAL, 'foreign');
+const recorded = () => project('a', [path.join(VIRTUAL, 'repo')], { gitDirs: [REPO_GIT] });
+
+test('projectOf: a .git file is followed only into the worktrees folder of a recorded gitDir, before anything it names is touched', () => {
+  const a = recorded();
+  const named = ['x', path.join(VIRTUAL, 'other', '.git', 'worktrees', 'w'), REPO_GIT, path.join(REPO_GIT, 'worktrees', 'w', 'deeper')];
+  for (const gitdir of named) {
+    const io = shareFiles({ [path.join(FOREIGN, '.git')]: `gitdir: ${gitdir}\n` });
+    assert.deepEqual(projectOf(FOREIGN, [a], io), NONE, gitdir);
+    const target = pathKey(path.resolve(FOREIGN, gitdir));
+    assert.deepEqual(io.calls.filter((p) => pathKey(p).startsWith(target)), [], gitdir);
+  }
+  const worktree = path.join(REPO_GIT, 'worktrees', 'w');
+  const io = shareFiles({
+    [path.join(FOREIGN, '.git')]: `gitdir: ${worktree}\n`,
+    [path.join(worktree, 'gitdir')]: `${path.join(FOREIGN, '.git')}\n`,
+    [path.join(worktree, 'commondir')]: '../..\n',
+  });
+  assert.deepEqual(projectOf(FOREIGN, [a], io), { project: a, by: 'git' }, 'a worktree of the recorded repository');
+});
+
+test('projectOf: no server named by gitdir, by the back name or by commondir is contacted', () => {
+  const own = path.join(FOREIGN, 'x');
+  const cases = {
+    gitdir: { [path.join(FOREIGN, '.git')]: 'gitdir: //files.example/s/x\n' },
+    'back name': { [path.join(FOREIGN, '.git')]: 'gitdir: x\n', [path.join(own, 'gitdir')]: '//files.example/s/b/.git\n' },
+    commondir: { [path.join(FOREIGN, '.git')]: 'gitdir: x\n', [path.join(own, 'gitdir')]: `${path.join(FOREIGN, '.git')}\n`, [path.join(own, 'commondir')]: '//files.example/s/c\n' },
+  };
+  for (const [label, files] of Object.entries(cases)) {
+    const io = shareFiles(files);
+    assert.deepEqual(projectOf(FOREIGN, [recorded()], io), NONE, label);
+    assert.deepEqual(io.calls.filter((p) => /files\.example/i.test(p)), [], label);
+  }
+});
+
+test('commonDirOf: a git file is opened only when it holds 1 to 4096 bytes, and no more than that is read', (t) => {
+  const dir = scratch(t);
+  const repo = makeRepo(path.join(dir, 'repo'));
+  const wt = addWorktree(repo, path.join(dir, 'wt'));
+  const dotGit = path.join(wt, '.git');
+  const common = pathKey(path.join(repo, '.git'));
+  const line = `gitdir: ${path.join(repo, '.git', 'worktrees', 'wt')}`;
+  // A line of exactly that many bytes that still names the same folder.
+  const sized = (bytes) => {
+    const need = bytes - Buffer.byteLength(line) - 1;
+    return `${line}${'/.'.repeat(Math.floor(need / 2))}${need % 2 ? '\r' : ''}\n`;
+  };
+  const put = (content) => { fs.rmSync(dotGit); fs.writeFileSync(dotGit, content); };
+  const opened = [];
+  for (const name of ['openSync', 'readFileSync']) {
+    const real = fs[name];
+    t.mock.method(fs, name, (p, ...rest) => { if (typeof p === 'string') opened.push(pathKey(p)); return real(p, ...rest); });
+  }
+  for (const [label, content] of [['empty, as a pipe on the share shows', ''], ['one byte over the limit', sized(4097)]]) {
+    put(content);
+    opened.length = 0;
+    assert.equal(commonDirOf(wt), null, label);
+    assert.ok(!opened.includes(pathKey(dotGit)), `${label}: not opened`);
+  }
+  put(sized(4096));
+  assert.equal(pathKey(commonDirOf(wt)), common, 'at the limit');
+  // The size asked before the file is opened may be old: what counts is the open file.
+  const stat = fs.statSync;
+  t.mock.method(fs, 'statSync', (p, ...rest) => {
+    const found = stat(p, ...rest);
+    if (found && pathKey(String(p)) === pathKey(dotGit)) found.size = 100;
+    return found;
+  });
+  put(sized(100000));
+  assert.equal(commonDirOf(wt), null, 'grown past the limit');
+});
+
+test('projectOf: very long lists from the registry do not overflow the stack', () => {
+  const io = { real: (p) => p, kind: () => null, read: () => null };
+  const many = 200000;
+  const a = project('a', Array(many).fill(root));
+  assert.deepEqual(projectOf(root, [a], io), { project: a, by: 'root' });
+  const projects = Array.from({ length: many }, (_, i) => project(`p${i}`, [`${root}-x`]));
+  assert.deepEqual(projectOf(root, projects, io), NONE);
+});
+
+test('the git fixtures ignore the GIT_ variables of the caller', (t) => {
+  const dir = scratch(t);
+  const victim = path.join(dir, 'victim');
+  folder(victim);
+  gitIn(victim, 'init', '-q');
+  const before = process.env.GIT_DIR;
+  process.env.GIT_DIR = path.join(victim, '.git');
+  let repo;
+  try { repo = makeRepo(path.join(dir, 'repo')); } finally {
+    if (before === undefined) delete process.env.GIT_DIR; else process.env.GIT_DIR = before;
+  }
+  assert.ok(fs.existsSync(path.join(repo, '.git')), 'the repository was made in its own folder');
+  assert.equal(runGit(dir, '--git-dir', path.join(victim, '.git'), 'rev-list', '--all', '--count').stdout.trim(), '0', 'commits in the other repository');
+});
+
+// A worktree of a repository that is recorded only by its common git folder.
+function worktreeOnly(t) {
+  const dir = scratch(t);
+  const repo = makeRepo(path.join(dir, 'repo'));
+  const wt = addWorktree(repo, path.join(dir, 'wt'));
+  const a = project('a', [path.join(dir, 'none')], { gitDirs: [path.join(repo, '.git')] });
+  return { dir, repo, wt, a };
+}
+
+test('projectOf: a link in a worktree that leads outside every repository gives no project', (t) => {
+  const { dir, wt, a } = worktreeOnly(t);
+  link(folder(dir, 'outside'), path.join(wt, 'out'));
+  assert.deepEqual(projectOf(wt, [a]), { project: a, by: 'git' });
+  assert.deepEqual(projectOf(path.join(wt, 'out'), [a]), NONE);
+});
+
+test('projectOf: a project without gitDirs owns no worktree', (t) => {
+  const { dir, wt, a } = worktreeOnly(t);
+  const z = project('z', [path.join(dir, 'none')]);
+  assert.deepEqual(projectOf(wt, [z]), NONE);
+  assert.deepEqual(projectOf(wt, [a, z]), { project: a, by: 'git' }, 'nor beside the project that records the repository');
+});
+
+test('projectOf: every recorded gitDir counts, not only the first', (t) => {
+  const { dir, wt, a } = worktreeOnly(t);
+  const two = { ...a, gitDirs: [path.join(dir, 'other', '.git'), ...a.gitDirs] };
+  assert.deepEqual(projectOf(wt, [two]), { project: two, by: 'git' });
+});
+
+test('projectOf: a .git that cannot be looked at does not fall back to the repository above', (t) => {
+  const { repo, a } = worktreeOnly(t);
+  const at = folder(repo, 'in');
+  const stat = fs.lstatSync;
+  t.mock.method(fs, 'lstatSync', (p, ...rest) => {
+    if (pathKey(String(p)) === pathKey(path.join(at, '.git'))) throw Object.assign(new Error('denied'), { code: 'EACCES' });
+    return stat(p, ...rest);
+  });
+  assert.equal(commonDirOf(at), null);
+  assert.deepEqual(projectOf(at, [a]), NONE);
+});
+
+test('projectOf: a root that is a whole drive holds what is on it', onlyWindows, () => {
+  const a = project('a', ['C:/']);
+  assert.deepEqual(projectOf('C:\\w\\here', [a], shareFiles({})), { project: a, by: 'root' });
 });
 
 // ---- the items ----
@@ -508,4 +805,18 @@ test('itemState: a link as the folder, inside it or above it below the store is 
     change(fixture);
     assert.equal(itemState(fixture.store, 'proj', fixture.item), 'link', label);
   }
+});
+
+test('itemState: nested folders, a name beside a folder of the same start, and a wrong name in a list of the same length', (t) => {
+  const store = scratch(t);
+  const dir = path.join(store, 'proj', 'skills', 'notes');
+  const files = ['bin.sh', 'bin/r.mjs', 'x/y/z.mjs'];
+  for (const file of files) write(path.join(dir, file), file);
+  const item = skill({ files, digest: folderDigest(dir) });
+  assert.equal(itemState(store, 'proj', item), 'ok');
+  assert.equal(itemState(store, 'proj', { ...item, files: ['bin.sh', 'bin/r.mjs', 'x/y/other.mjs'] }), 'changed');
+});
+
+test('itemState: a store that cannot be looked at is changed and nothing is thrown', () => {
+  assert.equal(itemState(path.join(os.tmpdir(), 'kaizen\0bad'), 'proj', entry()), 'changed');
 });
