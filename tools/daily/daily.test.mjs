@@ -156,8 +156,10 @@ const cliReading = async (home, args) => {
   return r;
 };
 
-// A pid that no process has: of one that has already ended.
-const deadHolder = () => ({ pid: spawnSync(process.execPath, ['-e', '']).pid, start: Date.now() - 3600000 });
+// A pid that no process has or is given: above the largest Linux gives out and far above those of Windows. The pid of a
+// process that has just ended can be given to a new one at once.
+const GONE = 4999999;
+const deadHolder = () => ({ pid: GONE, start: Date.now() - 3600000 });
 
 // A process of the test that stands for the holder of a lock, with a child of its own when asked.
 async function sleeper(t, { kid = false, kidMs = 30000 } = {}) {
