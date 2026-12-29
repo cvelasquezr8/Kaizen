@@ -39,7 +39,7 @@ function corrections(messages) {
   return found;
 }
 
-// The corrections still open. results: [{ at, content }], the result of each shell call that did not fail, at being the
+// The corrections still open. results: [{ at, content }], the result of each shell call, failed or not, at being the
 // position of the call. Each line of the recorder answers the oldest open correction made before its call, one for one.
 export function openCorrections(messages, results) {
   const all = corrections(messages);

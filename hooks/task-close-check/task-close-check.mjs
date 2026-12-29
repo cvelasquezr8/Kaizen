@@ -81,11 +81,10 @@ const boardCalls = [];
 // The names stand alone: `mySTATUS.md.bak` or `other-metrics.mjs` is another file.
 const BOARD_FILES = /(?<![\w.-])(?:STATUS\.md|ledger\.jsonl|metrics\.mjs)(?![\w-]|\.\w)/;
 // What the close steps read: the shell commands and the folder of each, the skills called, the first time of the transcript
-// and the hook texts, in the two forms a transcript keeps them.
-const shellCommands = [];
-const shellCwds = [];
+// and the hook texts of a Stop, in the two forms a transcript keeps them.
+const shellRuns = [];
 // The shell commands and board edits written after the last Stop of the transcript, which keeps one summary entry per Stop.
-let newCommands = [];
+let newRuns = [];
 let newEdits = new Set();
 const skillsUsed = new Set();
 const hookTexts = [];
@@ -98,7 +97,8 @@ const editPieces = (name, toolInput) => (name === 'Write' ? [{ written: toolInpu
   .filter((p) => typeof p.written === 'string');
 
 // What the correction rule reads: the messages the person typed, in both places a transcript keeps them, and the result of
-// each shell call that did not fail; at is the line of the message, or of the call.
+// each shell call, also of one that failed, as the recorder prints its line only after writing the row; at is the line of the
+// message, or of the call. An entry that names another session is a copy from it and is not read.
 const typed = [];
 const shellCalls = new Map();
 const shellResults = [];
@@ -123,12 +123,13 @@ try {
     let entry;
     try { entry = JSON.parse(line); } catch { malformed.push(i + 1); return; }
     startedAt ??= Date.parse(entry?.timestamp) || undefined;
-    if (entry?.type === 'system' && entry.subtype === 'stop_hook_summary') { newCommands = []; newEdits = new Set(); }
-    if (entry?.attachment?.type === 'hook_additional_context') hookTexts.push(...[entry.attachment.content].flat().filter((t) => typeof t === 'string'));
+    if (entry?.type === 'system' && entry.subtype === 'stop_hook_summary') { newRuns = []; newEdits = new Set(); }
+    if (entry?.attachment?.type === 'hook_additional_context' && (entry.attachment.hookEvent ?? 'Stop') === 'Stop') hookTexts.push(...[entry.attachment.content].flat().filter((t) => typeof t === 'string'));
     const content = entry?.message?.content;
     if (typeof content === 'string' && entry.type === 'user' && content.startsWith('Stop hook feedback:')) hookTexts.push(content);
     const queued = entry?.type === 'attachment' && entry.attachment?.type === 'queued_command';
-    if ((queued ? entry.attachment.origin : entry?.type === 'user' ? entry.origin : undefined)?.kind === 'human') {
+    const foreign = typeof entry?.sessionId === 'string' && typeof input.session_id === 'string' && entry.sessionId !== input.session_id;
+    if (!foreign && (queued ? entry.attachment.origin : entry?.type === 'user' ? entry.origin : undefined)?.kind === 'human') {
       typed.push({ at: i, queued, content: queued ? entry.attachment.prompt : content, time: Date.parse(entry.timestamp) });
     }
     if (!Array.isArray(content)) return;
@@ -140,7 +141,7 @@ try {
         continue;
       }
       if (item?.type === 'tool_result') {
-        if (!item.is_error && shellCalls.has(item.tool_use_id)) shellResults.push({ at: shellCalls.get(item.tool_use_id), content: item.content });
+        if (!foreign && shellCalls.has(item.tool_use_id)) shellResults.push({ at: shellCalls.get(item.tool_use_id), content: item.content });
         const edit = editById.get(item.tool_use_id);
         const patch = entry.toolUseResult?.structuredPatch;
         // An edit that failed changed no row.
@@ -152,11 +153,10 @@ try {
       pos++;
       if (item.name === 'Skill') skillsUsed.add(String(item.input?.skill).split(':').pop());
       if (item.name === 'Bash' || item.name === 'PowerShell') {
-        const command = String(item.input?.command);
-        shellCommands.push(command);
-        shellCwds.push(typeof entry.cwd === 'string' ? entry.cwd : undefined);
-        newCommands.push(command);
-        if (item.id) shellCalls.set(item.id, i);
+        const run = { command: String(item.input?.command), cwd: typeof entry.cwd === 'string' ? entry.cwd : undefined };
+        shellRuns.push(run);
+        newRuns.push(run);
+        if (item.id && !foreign) shellCalls.set(item.id, i);
       }
       // An input nested too deep to walk only leaves this call out: the checks of the transcript go on.
       try {
@@ -210,6 +210,8 @@ const realOrNull = (p) => { try { return fs.realpathSync(p); } catch { return nu
 const closeWork = [];
 // Every item of this session, for the metrics rule, which reads the board on its own.
 const sessionItems = [];
+// The name of every item folder: a shell call that names one speaks of that item.
+const itemNames = [];
 
 // The estimate against the wall time, from the rows already read. Only a courtesy: a missing function, an exception or
 // nothing to compare leaves the plain line.
@@ -294,7 +296,7 @@ function closeGateSwitch(dir, name) {
 
 // The refusals already logged today, read from the log at the first one: the same refusal of the same task is one row a day.
 let loggedToday;
-function logRefusal(mode, item, task, check, detail) {
+function logRefusal(mode, item, task, check, detail, extra = {}) {
   if (!loggedToday) {
     loggedToday = new Set();
     let past = [];
@@ -302,15 +304,18 @@ function logRefusal(mode, item, task, check, detail) {
     for (const line of past) {
       try {
         const x = JSON.parse(line);
-        if (localDate(new Date(x.time)) === localDate()) loggedToday.add(`${x.check}\n${x.detail}`);
+        if (localDate(new Date(x.time)) === localDate()) loggedToday.add(logKey(x));
       } catch { /* a damaged line stands for no refusal */ }
     }
   }
-  const key = `${check}\n${detail}`;
+  const key = logKey({ check, detail, ...extra });
   if (loggedToday.has(key)) return;
   loggedToday.add(key);
-  logLine(mode, item, task, check, detail);
+  logLine(mode, item, task, check, detail, extra);
 }
+const logKey = ({ check, detail, session, refused }) => `${check}\n${detail}\n${session}\n${refused}`;
+// Who was judged and whether this Stop refuses for it: with stop_hook_active nothing is refused.
+const judgedAs = (refused) => ({ session: typeof input.session_id === 'string' ? input.session_id : '', refused: refused && input.stop_hook_active !== true });
 
 // Appends the finding and audit rows the verdicts files call for and the ledger lacks, finding rows first: an audit row seals
 // the findings of its round. Each write reads the ledger again under its lock, so a row written meanwhile is not repeated, and
@@ -426,6 +431,7 @@ async function recordCloses() {
       try { entries = fs.readdirSync(parent, { withFileTypes: true }); } catch { /* unreadable: nothing to do */ }
       for (const e of entries) {
         if (!e.isDirectory() || !/^\d{3} - /.test(e.name)) continue;
+        itemNames.push(e.name);
         const dir = path.join(parent, e.name);
         try {
           const real = realOrNull(dir);
@@ -552,10 +558,10 @@ function emitGap(text, item, task, check, detail, blocking = true) {
   logLine(enforce ? 'enforce' : 'log', item, task, check, detail);
 }
 
-function logLine(mode, item, task, check, detail) {
+function logLine(mode, item, task, check, detail, extra) {
   try {
     fs.mkdirSync(path.dirname(logFile), { recursive: true });
-    fs.appendFileSync(logFile, `${JSON.stringify({ time: new Date().toISOString(), mode, item, task, check, detail })}\n`);
+    fs.appendFileSync(logFile, `${JSON.stringify({ time: new Date().toISOString(), mode, item, task, check, detail, ...extra })}\n`);
   } catch (err) {
     if (!logFailed) console.error(`task-close-check: compliance log write failed: ${oneLine(err.message)}`);
     logFailed = true;
@@ -668,7 +674,8 @@ async function metricsStep() {
     const { boardId, boardIds, inScope, stopBaseline } = await import('../../tools/metrics/baseline.mjs');
     const tool = path.join(hookRoot, 'tools', 'metrics', 'metrics.mjs');
     const steps = gate.mode === 'closer' ? await import('../../tools/compliance/close-steps.mjs') : undefined;
-    for (const { dir, name, real } of sessionItems) {
+    for (const place of sessionItems) {
+      const { dir, name, real } = place;
       try {
         const readBoard = () => fs.readFileSync(path.join(dir, 'STATUS.md'), 'utf8');
         let found;
@@ -681,7 +688,7 @@ async function metricsStep() {
         for (const problem of [ignored && `baseline ignored: ${ignored}`, damaged && `baseline row damaged at ledger line ${damaged}`, damagedMeasure && `measure row damaged at ledger line ${damagedMeasure}`, unsaved && `baseline not saved: ${why}`].filter(Boolean)) {
           const line = `task-close-check: metrics of ${shellWord(name)}: ${problem}`;
           console.error(line);
-          logRefusal(gate.mode, name, '-', 'metrics', line);
+          logRefusal(gate.mode, name, '-', 'metrics', line, judgedAs(false));
         }
         const cols = findColumns(board);
         if (!cols) continue;
@@ -694,8 +701,9 @@ async function metricsStep() {
         const onBoard = boardIds(board);
         const edits = boardEdits.filter((e) => !e.failed && realOrNull(path.dirname(e.key)) === real);
         const turned = turnedDone(board, cols, idOf, edits);
-        const item = { dir, cols, ledger, turned, turnedNew: turnedDone(board, cols, idOf, edits.filter((e) => newEdits.has(e))), ids: [] };
+        const item = { place, cols, ledger, turned, turnedNew: turnedDone(board, cols, idOf, edits.filter((e) => newEdits.has(e))), ids: [] };
         judged.push(item);
+        const commands = steps?.commandsOfItem(shellRuns, place, sessionItems, itemNames);
         for (const [id, doneRows] of done) {
           if (!inScope(id, { count: doneRows, baseline, ledger })) continue;
           item.ids.push(id);
@@ -704,18 +712,19 @@ async function metricsStep() {
           if (!gaps.length) continue;
           // Without the transcript nothing says who worked on the row.
           const mine = !transcriptError && (steps
-            ? steps.closedBySession({ id, word: wordOf(id), ledger, start: startedAt, turned, commands: shellCommands })
+            ? steps.closedBySession({ id, word: wordOf(id), ledger, start: startedAt, turned, commands })
             : turned.has(id) || namedInCalls(id));
+          const refused = mine && gate.mode !== 'log';
           for (const gap of gaps) {
             const message = `task-close-check: metrics of ${shellWord(id)} in ${shellWord(name)} missing: ${gap}`;
-            logRefusal(gate.mode, name, id, 'metrics', message);
-            if (mine && gate.mode !== 'log') metricsRefusals.push(message);
+            logRefusal(gate.mode, name, id, 'metrics', message, judgedAs(refused));
+            if (refused) metricsRefusals.push(message);
           }
         }
       } catch (err) {
         const line = `task-close-check: metrics of ${shellWord(name)} not checked: ${errorText(err)}`;
         console.error(line);
-        if (err.baseline) logRefusal(gate.mode, name, '-', 'metrics', line);
+        if (err.baseline) logRefusal(gate.mode, name, '-', 'metrics', line, judgedAs(false));
       }
     }
   } catch (err) {
@@ -723,8 +732,8 @@ async function metricsStep() {
   }
 }
 
-// The corrections of the owner with no owner-correction row, one gap each. Every gap is one log line a day, told apart by the
-// time it was typed; unless the mode is log, a session with an item is refused. A failure is one line and no refusal.
+// The corrections of the owner with no owner-correction row, one gap each. Every gap is one log line a day, told apart by its
+// line in the transcript and never by its words; unless the mode is log, a session with an item is refused. A failure is one line and no refusal.
 async function correctionStep() {
   if (!gateRead || transcriptError) return;
   try {
@@ -735,26 +744,32 @@ async function correctionStep() {
     const tool = slashed(path.join(hookRoot, 'tools', 'metrics', 'metrics.mjs'));
     const [only, ...others] = sessionItems;
     const item = only && !others.length ? only : undefined;
+    const refused = Boolean(only) && gateRead.mode !== 'log';
     const gaps = open.map((correction) => {
       const gap = gapLine(correction, { tool, item: item ? slashed(item.dir) : null });
-      const when = Number.isNaN(correction.time) ? '' : ` (typed ${new Date(correction.time).toISOString()})`;
-      logRefusal(gateRead.mode, item?.name ?? '-', '-', 'correction', `${gap}${when}`);
+      const when = Number.isNaN(correction.time) ? '' : `typed ${new Date(correction.time).toISOString()}, `;
+      logRefusal(gateRead.mode, item?.name ?? '-', '-', 'correction', `${gap} (${when}line ${correction.at + 1})`, judgedAs(refused));
       return gap;
     });
-    if (only && gateRead.mode !== 'log') metricsRefusals.push(...gaps, GENERAL_LINE);
+    if (refused) metricsRefusals.push(...gaps, GENERAL_LINE);
   } catch (err) {
     // The code or the kind of the error alone: no text of a message may be printed.
     console.error(`task-close-check: the owner corrections were not checked: ${err.code ?? err.name}`);
   }
 }
 
-// The records run-validator left for a plan, none when its records folder is not there.
+// The plan a record names in its first line, `run-validator: <plan> <row>`, by its file name.
+const recordedPlan = (record) => /^run-validator: (.*) \S+$/.exec(record.split(/\r?\n/, 1)[0])?.[1].split(/[\\/]/).pop();
+
+// The records run-validator left for a plan, none when its records folder is not there. The file name of a record may also
+// start like the name of this plan (`T1.old` beside `T1`), so its first line decides.
 function runRecords(plan) {
   const runs = path.join(path.dirname(plan), 'validator-runs');
   const mine = `${path.basename(plan).replace(/\.md$/i, '')}.`;
   let names = [];
   try { names = fs.readdirSync(runs); } catch (err) { if (err.code !== 'ENOENT') throw err; }
-  return names.filter((n) => n.startsWith(mine) && n.endsWith('.txt')).map((n) => fs.readFileSync(path.join(runs, n), 'utf8'));
+  return names.filter((n) => n.startsWith(mine) && n.endsWith('.txt')).map((n) => fs.readFileSync(path.join(runs, n), 'utf8'))
+    .filter((record) => recordedPlan(record) === path.basename(plan));
 }
 
 // The close steps (tools/compliance/close-steps.mjs) of the tasks this session closed: a row the metrics rule has in scope,
@@ -768,11 +783,14 @@ async function closeStepLines() {
     const steps = await import('../../tools/compliance/close-steps.mjs');
     const tool = path.join(hookRoot, 'tools', 'run-validator', 'run-validator.mjs');
     const tasks = [];
-    for (const { dir, cols, ledger, turned, turnedNew, ids } of judged) {
-      const wrote = (id, edited, commands) => steps.wroteDone({ id, word: wordOf(id), turned: edited, commands });
-      const closed = ids.filter((id) => steps.closedBySession({ id, word: wordOf(id), ledger, start: startedAt, turned, commands: shellCommands }));
+    for (const { place, cols, ledger, turned, turnedNew, ids } of judged) {
+      const { dir } = place;
+      const ofItem = (runs) => steps.commandsOfItem(runs, place, sessionItems, itemNames);
+      const commands = ofItem(shellRuns);
+      const closed = ids.filter((id) => steps.closedBySession({ id, word: wordOf(id), ledger, start: startedAt, turned, commands }));
       if (!closed.length) continue;
-      const fresh = closed.filter((id) => wrote(id, turnedNew, newCommands));
+      const added = ofItem(newRuns);
+      const fresh = closed.filter((id) => steps.wroteDone({ id, word: wordOf(id), turned: turnedNew, commands: added }));
       const { findPlans, planOfItem } = await import('../../tools/run-validator/run-validator.mjs');
       const states = cols.rows.map((c) => plain(c[cols.state] ?? '').replace(/[^A-Za-z]/g, '').toLowerCase());
       let plans;
@@ -797,8 +815,8 @@ async function approvalStepLines() {
   try {
     why = (await import('../../tools/compliance/compliance.mjs')).errorText;
     const steps = await import('../../tools/compliance/close-steps.mjs');
-    if (steps.approvedByShell(shellCommands)) return [];
-    const plans = steps.unquotedPlans(shellCommands.map((command, i) => ({ command, cwd: shellCwds[i] ?? input.cwd ?? '.' })));
+    if (steps.approvedByShell(shellRuns.map((run) => run.command))) return [];
+    const plans = steps.unquotedPlans(shellRuns.map(({ command, cwd }) => ({ command, cwd: cwd ?? input.cwd ?? '.' })));
     if (!plans.length) return [];
     const { liveEntries } = await import('../../tools/approve-work/approve-work.mjs');
     const tool = path.join(hookRoot, 'tools', 'approve-work', 'approve-work.mjs');

@@ -573,3 +573,24 @@ test('approval: a usage error writes neither the row nor the list', (t) => {
   assert.deepEqual(w.rows(), []);
   assert.ok(!fs.existsSync(w.listFile));
 });
+
+test('after the audit: estimate --record with --wsl approves in that distro, at the Linux folder', (t) => {
+  const w = approvalWorld(t);
+  const dir = path.dirname(w.listFile);
+  fs.mkdirSync(dir, { recursive: true });
+  // Stands for wsl: it notes its arguments and answers the git calls as a repository on a feature branch would.
+  const fake = path.join(dir, 'fake-wsl.mjs');
+  const log = path.join(dir, 'fake-wsl.log');
+  fs.writeFileSync(fake, `import fs from 'node:fs';
+const argv = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(argv) + '\\n');
+const last = argv.at(-1);
+console.log(last === '--show-toplevel' ? '/home/a/repo' : argv.includes('--abbrev-ref') ? 'feat/x' : 'refs/heads/feat/x');
+`);
+  const r = spawnSync(process.execPath, [metrics, 'estimate', 'plan.md', ...w.record(), ...QUOTE, '--wsl', 'Ubuntu', '--repo', '/home/a/repo'],
+    { encoding: 'utf8', cwd: w.repo, env: { ...process.env, KAIZEN_GUARD_HOME: path.dirname(dir), KAIZEN_GUARD_TEST: '1', KAIZEN_GUARD_WSL: fake } });
+  assert.equal(r.status, 0, r.stderr);
+  const calls = fs.readFileSync(log, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  assert.ok(calls.length > 0 && calls.every((c) => c[0] === '-d' && c[1] === 'Ubuntu' && c.includes('/home/a/repo')), JSON.stringify(calls));
+  assert.deepEqual(w.entries().map((e) => [e.repo, e.branch, e.quote]), [['//wsl.localhost/Ubuntu/home/a/repo', 'feat/x', 'go ahead with it']]);
+});

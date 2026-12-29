@@ -156,6 +156,8 @@ export function checkWsl(dir, wsl) {
 
 export function add({ repo: dir, wsl, plan, quote, days: given }) {
   if (!dir || !plan?.trim() || !quote?.trim()) throw new Usage('add needs --repo, --plan and --quote with the owner words');
+  // The command printed for a missing approval holds `<the words of the owner>`: run as it is, it would record words nobody said.
+  if (/^<.*>$/s.test(quote.trim())) throw new Usage('--quote is still the placeholder: give the words of the owner');
   const days = Number(given ?? DEFAULT_DAYS);
   if (!Number.isInteger(days) || days < 1 || days > MAX_DAYS) throw new Usage(`--days is a whole number from 1 to ${MAX_DAYS}`);
   if (wsl !== undefined) checkWsl(dir, wsl);

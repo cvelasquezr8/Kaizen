@@ -2,6 +2,7 @@
 // prints. Pure: data in, answers out; the hook reads the transcript, the board, the ledger, the records and the list of
 // approvals.
 import path from 'node:path';
+import { isInside } from '../../hooks/lib/path-policy.mjs';
 import { shellWord } from './compliance.mjs';
 
 const MARK = 'close steps: ';
@@ -14,13 +15,43 @@ const BOARD = /(?<![\w.-])STATUS\.md(?![\w-]|\.\w)/;
 // them is taken to write, as a line too many costs less than a missed close.
 const MAY_WRITE = /[>`]|\$\(|(?<![\w.-])(?:tee|node|python3?|perl|powershell|pwsh|set-content|out-file|cp|mv|git)(?![\w-])/i;
 const IN_PLACE = /(?<![\w.-])sed\s+(?:[^|;&\r\n]*\s)?(?:--in-place|-[A-Za-z]*i)/;
-const READERS = new Set(['grep', 'rg', 'cat', 'head', 'tail', 'sed', 'awk', 'wc', 'sort', 'cut', 'ls']);
+// First words that write no file: the readers, and what a shell needs around them. PowerShell names have any letter case.
+const HARMLESS = new Set(['grep', 'rg', 'cat', 'head', 'tail', 'sed', 'awk', 'wc', 'sort', 'cut', 'ls',
+  'cd', 'pushd', 'popd', 'echo', 'printf', 'set', 'export', 'true', 'for', 'while', 'if', 'then', 'else', 'fi', 'do', 'done']);
+const HARMLESS_PWSH = new Set(['get-content', 'select-string', 'set-location', 'select-object']);
+// The words after which the next one names the command.
+const BEFORE_COMMAND = new Set(['do', 'then', 'else']);
+const ASSIGNMENT = /^[A-Za-z_]\w*=/;
+// A comment, an escaped character or a quoted string: none of them holds a separator or the name of a command.
+const SPAN = /(?<![^\s;|&(])#[^\r\n]*|\\[\s\S]|'[^']*'|"(?:\\[\s\S]|[^"\\])*"/g;
+// A redirection that writes no file: onto another stream, or into the null device.
+const NO_FILE = /(?:\d*>&\d+|(?:\d+|&)?>>?[ \t]*(?:\/dev\/null|\$null))(?![\w./-])/gi;
 
 export function readsOnly(command) {
-  if (MAY_WRITE.test(command) || IN_PLACE.test(command)) return false;
-  // Quoted text is an argument: a separator inside it starts no command.
-  const commands = command.replace(/'[^']*'|"(?:\\.|[^"\\])*"/g, 'q').split(/[|;&\r\n]+/).filter((c) => c.trim());
-  return commands.length > 0 && commands.every((c) => READERS.has(c.trim().split(/\s+/)[0]));
+  // Double-quoted text that holds a substitution stays: what it runs may write.
+  const text = command.replace(CONTINUED, ' ')
+    .replace(SPAN, (s) => (s[0] === '#' ? '' : s[0] === '"' && /\$\(|`/.test(s) ? s : 'q'))
+    .replace(NO_FILE, ' ');
+  // A quote left over closes nothing, so nobody can tell what it holds.
+  if (MAY_WRITE.test(text) || IN_PLACE.test(text) || /["']/.test(text)) return false;
+  const commands = text.split(/[|;&\r\n]+/).filter((c) => c.trim());
+  return commands.length > 0 && commands.every((c) => {
+    const words = c.trim().split(/\s+/);
+    while (words.length > 1 && BEFORE_COMMAND.has(words[0])) words.shift();
+    const [first] = words;
+    return HARMLESS.has(first) || HARMLESS_PWSH.has(first.toLowerCase()) || (words.length === 1 && ASSIGNMENT.test(first));
+  });
+}
+
+// The keyword that ends a loop: the first word of a command.
+const LOOP_END = /(?<=(?:^|[;&\r\n])[ \t]*)done(?=$|[\s;&|)<>])/g;
+const masked = (s) => 'q'.repeat(s.length);
+// Where that keyword stands. Quoted text, a comment, a continued line and the body of a heredoc or a here-string are data:
+// they are masked first, each keeping its length.
+function loopEnds(command) {
+  const code = command.replace(HERE_STRING, masked).replace(HEREDOC, (m) => m.slice(0, m.indexOf('\n')) + masked(m.slice(m.indexOf('\n'))))
+    .replace(CONTINUED, masked).replace(SPAN, masked);
+  return new Set([...code.matchAll(LOOP_END)].map((m) => m.index));
 }
 
 // Whether one of the commands may have set the row of the task to done. word: the task id as a whole word.
@@ -28,9 +59,25 @@ export function closedByShell(commands, word) {
   const ids = new RegExp(word.source, 'g');
   return commands.some((command) => {
     if (!BOARD.test(command) || readsOnly(command)) return false;
-    const dones = [...command.matchAll(DONE)];
+    const keywords = loopEnds(command);
+    const dones = [...command.matchAll(DONE)].filter((done) => !keywords.has(done.index));
     return [...command.matchAll(ids)].some((id) => dones.some((done) => Math.max(done.index - id.index - id[0].length, id.index - done.index - done[0].length) <= REACH));
   });
+}
+
+// The commands that may have closed a task of this item. A command that names item folders speaks of those; one that names
+// none is read from its working folder when that is inside the folder of an item of the session.
+// runs: [{ command, cwd }]. item and items: the judged item and those of the session, { name, dir, real }. names: the name of
+// every item folder.
+export function commandsOfItem(runs, item, items, names) {
+  // The paths are compared as written: a session holds thousands of calls, and the items may stand on a slow share.
+  const holds = (i, cwd) => [i.dir, i.real].some((folder) => isInside(cwd, folder, { real: false }));
+  return runs.filter(({ command, cwd }) => {
+    if (command.includes(item.name)) return true;
+    if (names.some((name) => command.includes(name))) return false;
+    const inside = cwd === undefined ? [] : items.filter((i) => holds(i, cwd));
+    return !inside.length || inside.some((i) => i.real === item.real);
+  }).map((run) => run.command);
 }
 
 // Whether the session set the row of the task to done: an edit turned it (turned: those ids) or a command may have.
@@ -44,8 +91,9 @@ export const closedBySession = ({ ledger, start, ...write }) => !olderClose(ledg
 const HERE_STRING = /@(['"])\r?\n[\s\S]*?^\1@/gm;
 const HEREDOC = /(?<!<)<<-?[ \t]*(['"]?)([A-Za-z_]\w*)\1([^\r\n]*)\r?\n[\s\S]*?^[ \t]*\2\r?$/gm;
 const CONTINUED = /[\\`]\r?\n/g;
-// A comment, a quoted string, an escaped quote, a separator of commands (an `&` of a redirection is none), a blank or a word.
-const PIECE = /(?<![^\s;|&])#[^\r\n]*|'[^']*'|"(?:\\"|[^"])*"|\\["']|[|;\r\n]|(?<!>)&(?!>)|[ \t]+|[^'"\\|;& \t\r\n]+|./g;
+// A comment, a quoted string, an escaped quote, the `&` of a redirection with its arrow (it is no separator), a separator of
+// commands, a blank or a word.
+const PIECE = /(?<![^\s;|&])#[^\r\n]*|'[^']*'|"(?:\\"|[^"])*"|\\["']|[<>]&|&>|[|;&\r\n]|[ \t]+|(?:(?![<>]&)[^'"\\|;& \t\r\n])+|./g;
 const NODE = /(?:^|[\\/(=])node(?:\.exe)?$/i;
 
 const unquoted = (piece) => {
@@ -73,30 +121,48 @@ function simpleCommands(text) {
   return commands;
 }
 
-// The arguments the script got in each command of the text that runs it with node. A session holds many commands and stops
-// many times: a text without the name of the script is not split at all.
-const argumentsOf = (command, script) => (command.includes(script) ? simpleCommands(command) : []).flatMap((words) => {
-  const at = words.findIndex((w) => w.split(/[\\/]/).pop() === script);
-  return at >= 0 && words.slice(0, at).some((w) => NODE.test(w)) ? [words.slice(at + 1)] : [];
-});
-
-// The absolute path, with forward slashes, of a path written in a folder. Git Bash writes a drive as `/c/`.
-const fileAt = (cwd, written) => {
-  const local = process.platform === 'win32' ? written.replace(/^\/([a-z])(?=\/)/i, (_, drive) => `${drive.toUpperCase()}:`) : written;
-  return path.resolve(cwd, local).replaceAll('\\', '/');
+// Commands that only print their arguments, and commands that change the folder.
+const PRINTS = new Set(['echo', 'printf', 'write-output', 'write-host']);
+const MOVES = new Set(['cd', 'chdir', 'pushd', 'popd', 'sl', 'set-location']);
+// The word that names a simple command: after `do`, `then`, `else` and the opening of a subshell or a block.
+const commandName = (words) => {
+  const word = words.map((w) => w.replace(/^[({]+/, '')).find((w) => w && !BEFORE_COMMAND.has(w));
+  return (word ?? '').toLowerCase();
 };
+
+// The arguments the script got in each command of the text that runs it with node, and whether the folder was changed before
+// that command. A session holds many commands and stops many times: a text without the name of the script is not split at all.
+function argumentsOf(command, script) {
+  if (!command.includes(script)) return [];
+  let moved = false;
+  return simpleCommands(command).flatMap((words) => {
+    const name = commandName(words);
+    moved ||= MOVES.has(name);
+    const at = words.findIndex((w) => w.split(/[\\/]/).pop() === script);
+    return !PRINTS.has(name) && at >= 0 && words.slice(0, at).some((w) => NODE.test(w)) ? [{ args: words.slice(at + 1), moved }] : [];
+  });
+}
+
+// Git Bash writes a drive as `/c/`.
+const localPath = (written) => (process.platform === 'win32' ? written.replace(/^\/([a-z])(?=\/)/i, (_, drive) => `${drive.toUpperCase()}:`) : written);
+// The absolute path, with forward slashes, of a path written in a folder.
+const fileAt = (cwd, written) => path.resolve(cwd, localPath(written)).replaceAll('\\', '/');
 // Windows drives are read without letter case.
 const caseless = (file) => (/^[a-z]:/i.test(file) ? file.toLowerCase() : file);
 // A variable or a glob: the shell, not the text, says which file is meant.
 const EXPANDED = /[$`*?[]|^~/;
 
 // The plans the runs recorded an estimate of without the words of the owner. runs: [{ command, cwd }]. A plan is
-// { written, cwd, file }, with no file when the written text does not say which file it is.
+// { written, cwd, file }, with no file when the text does not say which file it is: a variable, or a relative path after a
+// change of folder.
 export const unquotedPlans = (runs) => runs.flatMap(({ command, cwd }) => argumentsOf(command, 'metrics.mjs')
-  .filter(([verb, plan, ...rest]) => verb === 'estimate' && plan && !plan.startsWith('-') && rest.includes('--record') && !rest.includes('--quote'))
-  .map(([, written]) => ({ written, cwd, file: EXPANDED.test(written) ? undefined : fileAt(cwd, written) })));
+  .filter(({ args: [verb, plan, ...rest] }) => verb === 'estimate' && plan && !plan.startsWith('-') && rest.includes('--record') && !rest.includes('--quote'))
+  .map(({ args: [, written], moved }) => {
+    const unknown = EXPANDED.test(written) || (moved && !path.isAbsolute(localPath(written)));
+    return { written, cwd, file: unknown ? undefined : fileAt(cwd, written) };
+  }));
 
-export const approvedByShell = (commands) => commands.some((c) => argumentsOf(c, 'approve-work.mjs').some(([verb]) => verb === 'add'));
+export const approvedByShell = (commands) => commands.some((c) => argumentsOf(c, 'approve-work.mjs').some(({ args: [verb] }) => verb === 'add'));
 
 // The command that records an approval by hand, or undefined when the path of the tool cannot be part of one. A plan that
 // cannot be part of it, or none, leaves its place to be filled in.
@@ -114,14 +180,21 @@ function approvalLine({ written, file }, tool) {
   const command = approvalCommand(tool, file);
   const how = command ? `for a plan that commits to a repository run ${command}`
     : `no command is printed, first fix the name in ${shellWord(tool.split(path.sep).join('/'))}, which holds a character a shell reads`;
-  return `${MARK}${name}: approve-work: the approval of this plan is not recorded; ${how}; a plan that commits to no repository needs none.`;
+  const lacks = file === undefined ? 'could not be checked' : 'is not recorded';
+  return `${MARK}${name}: approve-work: the approval of this plan ${lacks}; ${how}; a plan that commits to no repository needs none.`;
 }
 
 // One line for each plan that no entry of the list names, by a relative or an absolute path, and that was not said before.
 export function approvalLines({ plans, entries, tool, said }) {
   const named = (p) => entries.some((e) => typeof e.plan === 'string' && caseless(fileAt(p.cwd, e.plan)) === caseless(p.file));
-  const open = plans.filter((p) => p.file === undefined || !named(p));
-  return [...new Set(open.map((p) => approvalLine(p, tool)))].filter((l) => !said.includes(l));
+  const lines = new Map();
+  for (const plan of plans.filter((p) => p.file === undefined || !named(p))) {
+    const line = approvalLine(plan, tool);
+    // Two spellings of a drive path are one plan, here and in what was said before.
+    const fold = /^[a-z]:/i.test(plan.file ?? '') ? (text) => text.toLowerCase() : (text) => text;
+    if (!lines.has(fold(line)) && !said.some((s) => fold(s) === fold(line))) lines.set(fold(line), line);
+  }
+  return [...lines.values()];
 }
 
 // A close row older than the session: the task was closed before it began.

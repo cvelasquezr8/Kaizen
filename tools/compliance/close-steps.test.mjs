@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
-import { approvalCommand, approvalLines, approvedByShell, closeLines, closedByShell, closedBySession, docsDue, hookLines, olderClose, passed, readsOnly, unquotedPlans } from './close-steps.mjs';
+import { approvalCommand, approvalLines, approvedByShell, closeLines, closedByShell, closedBySession, commandsOfItem, docsDue, hookLines, olderClose, passed, readsOnly, unquotedPlans } from './close-steps.mjs';
 
 const WORD = /(?<![A-Za-z0-9_-])T1(?![A-Za-z0-9_-])/;
 
@@ -12,6 +12,7 @@ test('a command that only reads is told from one that may write', () => {
     "grep -nE 'T1|done' STATUS.md | sed -n 1,3p | awk '{print $1}' | wc -l",
     'cat STATUS.md\ntail -3 STATUS.md',
     'grep "a;b" STATUS.md && ls items | sort | cut -c1-9',
+    'cd items && grep T1 STATUS.md',
   ];
   for (const command of reading) assert.equal(readsOnly(command), true, command);
   const writing = [
@@ -31,7 +32,6 @@ test('a command that only reads is told from one that may write', () => {
     'mv next.md STATUS.md',
     'git checkout STATUS.md',
     'grep -c x STATUS.md; rm STATUS.md',
-    'cd items && grep T1 STATUS.md',
     'cat "$(build STATUS.md)"',
     '',
   ];
@@ -133,6 +133,8 @@ test('the plan of an estimate recorded without --quote is the argument after est
     ['node metrics.mjs estimate plan.md `\n  --record items', 'plan.md'],
     ['out=$(node metrics.mjs estimate plan.md --record items)', 'plan.md'],
     ['node metrics.mjs estimate plan.md --record items # record it', 'plan.md'],
+    // The `&` of a redirection ends no command.
+    ['node metrics.mjs estimate plan.md 2>&1 --record items', 'plan.md'],
     ["echo it\\'s; node metrics.mjs estimate plan.md --record items", 'plan.md'],
     ['cat <<EOF > note.md\nit is done\nEOF\nnode metrics.mjs estimate plan.md --record items', 'plan.md'],
   ];
@@ -141,6 +143,7 @@ test('the plan of an estimate recorded without --quote is the argument after est
     'node metrics.mjs estimate plan.md',
     'node metrics.mjs estimate plan.md --header',
     'node metrics.mjs estimate plan.md --record items --quote "go"',
+    'node metrics.mjs estimate plan.md --record items 2>&1 --quote go',
     "node metrics.mjs estimate plan.md --quote 'go; now' --record items",
     'node metrics.mjs record items task task=T1',
     'node other-metrics.mjs estimate plan.md --record items',
@@ -166,6 +169,7 @@ test('only a call of approve-work add is an approval by shell', () => {
 
 const APPROVE = path.join(path.sep, 'k', 'approve-work.mjs');
 const APPROVAL = (name, plan = name) => `close steps: ${name}: approve-work: the approval of this plan is not recorded; for a plan that commits to a repository run node '/k/approve-work.mjs' add --repo '<folder that takes the commits>' --plan '${plan}' --quote '<the words of the owner>'; a plan that commits to no repository needs none.`;
+const UNCHECKED = (name) => `close steps: ${name}: approve-work: the approval of this plan could not be checked; for a plan that commits to a repository run node '/k/approve-work.mjs' add --repo '<folder that takes the commits>' --plan '<path of the plan>' --quote '<the words of the owner>'; a plan that commits to no repository needs none.`;
 const approvals = (commands, { entries = [], said = [] } = {}) => approvalLines({ plans: unquotedPlans(commands.map(at)), entries, tool: APPROVE, said });
 const estimate = (plan) => `node metrics.mjs estimate ${plan} --record items`;
 
@@ -188,7 +192,7 @@ test('a drive letter path is compared without letter case, in the form of either
 test('a plan path with a variable or a glob is named as written, gets no path in its command and matches no entry', () => {
   for (const plan of ['$PLAN', '"$DIR/plan.md"', 'plans/*.md', 'plan-?.md', '~/plan.md']) {
     const text = plan.replaceAll('"', '');
-    assert.deepEqual(approvals([estimate(plan)], { entries: [{ plan: text }] }), [APPROVAL(text, '<path of the plan>')], plan);
+    assert.deepEqual(approvals([estimate(plan)], { entries: [{ plan: text }] }), [UNCHECKED(text)], plan);
   }
 });
 
@@ -214,4 +218,105 @@ test('closer mode: the session closed the task when it wrote the row to done and
   assert.equal(of({ turned: new Set(['T1']), ledger: [close('2026-12-23T12:00:00Z')] }), true);
   // With no start time the write alone counts.
   assert.equal(of({ turned: new Set(['T1']), ledger: [close('2026-12-21T12:00:00Z')], start: undefined }), true);
+});
+
+test('closing call: a plain read is told from a write behind cd, a loop, a discarded stream or quoted text', () => {
+  const reading = [
+    'cd items && grep T1 STATUS.md',
+    'pushd items; rg T1 STATUS.md; popd',
+    'grep "T1 .*done" STATUS.md 2>/dev/null',
+    'grep T1 STATUS.md 2>&1 | head',
+    'grep T1 STATUS.md >/dev/null; grep x STATUS.md &>/dev/null; grep x STATUS.md 1>&2; grep x STATUS.md > /dev/null',
+    'for t in T1 T2; do grep "$t " STATUS.md; done',
+    'while true; do tail -1 STATUS.md; done',
+    'if grep -q T1 STATUS.md; then echo yes; else printf no; fi',
+    'set -e; export LANG=C; FILE=STATUS.md; X="a b"; true; cat $FILE',
+    "grep -E 'T1.*git.*done' STATUS.md",
+    'grep -c "a > b; node x" STATUS.md',
+    "grep -n 'sed -i' STATUS.md",
+    "grep x STATUS.md # don't node it",
+    'Set-Location items; Get-Content STATUS.md | Select-String "T1.*done" | Select-Object -First 5',
+    'get-content STATUS.md 2>$null | select-string T1 >$null',
+  ];
+  for (const command of reading) assert.equal(readsOnly(command), true, command);
+  const writing = [
+    'grep "$(build STATUS.md)" STATUS.md',
+    'grep "`date`" STATUS.md',
+    'grep x STATUS.md >/dev/nullx',
+    'grep x STATUS.md 2>errors.txt',
+    'grep x STATUS.md >&2log',
+    'for t in T1; do node board.mjs STATUS.md $t done; done',
+    'if true; then rm STATUS.md; fi',
+    'X=1 rm STATUS.md',
+    "grep x STATUS.md # don't\nrm STATUS.md # that's it",
+    "echo it\\'s; rm STATUS.md; echo \\'",
+    "grep 'x STATUS.md",
+  ];
+  for (const command of writing) assert.equal(readsOnly(command), false, command);
+});
+
+test('closing call: the keyword done that ends a loop is no state of a row', () => {
+  const closes = (command) => closedByShell([command], WORD);
+  for (const command of [
+    'for t in T1; do node metrics.mjs record . tdd task=$t; done; head STATUS.md',
+    'for t in T1\ndo\n  node x.mjs STATUS.md $t\ndone',
+    'for t in T1; do node x.mjs STATUS.md $t & done',
+  ]) assert.equal(closes(command), false, command);
+  for (const command of [
+    'for t in T1; do node board.mjs STATUS.md $t done; done',
+    "cat <<'EOF' >> STATUS.md\nT1\ndone\nEOF",
+    "@'\nT1\ndone\n'@ | Set-Content STATUS.md",
+    'node board.mjs STATUS.md T1 \\\ndone',
+    'node board.mjs STATUS.md T1 \\\r\ndone',
+    "printf 'x;done' >> STATUS.md # T1",
+  ]) assert.equal(closes(command), true, command);
+});
+
+test('closing call: a command closes tasks of the item it names, else of the item whose folder it runs in', () => {
+  const root = path.resolve(path.sep, 'items');
+  const item = (name) => ({ name, dir: path.join(root, name), real: path.join(root, name) });
+  const [alpha, beta] = [item('001 - Alpha'), item('002 - Beta')];
+  const names = [alpha.name, beta.name, '003 - Gamma'];
+  const kept = (command, cwd) => commandsOfItem([{ command, cwd }], alpha, [alpha, beta], names).length === 1;
+  const plain = 'node board.mjs STATUS.md T1 done';
+  for (const [command, cwd] of [
+    ['node board.mjs "001 - Alpha/STATUS.md" T1 done', beta.dir],
+    ['node board.mjs "001 - Alpha/STATUS.md" "002 - Beta/STATUS.md" T1 done', root],
+    [plain, alpha.dir],
+    [plain, path.join(alpha.dir, 'notes')],
+    [plain, root],
+    [plain, undefined],
+  ]) assert.equal(kept(command, cwd), true, `${command} in ${cwd}`);
+  for (const [command, cwd] of [
+    ['node board.mjs "002 - Beta/STATUS.md" T1 done', alpha.dir],
+    ['node board.mjs "003 - Gamma/STATUS.md" T1 done', root],
+    [plain, beta.dir],
+    [plain, path.join(beta.dir, 'notes')],
+  ]) assert.equal(kept(command, cwd), false, `${command} in ${cwd}`);
+  assert.deepEqual(commandsOfItem([{ command: plain, cwd: alpha.dir }, { command: 'x', cwd: beta.dir }], alpha, [alpha, beta], names), [plain]);
+});
+
+test('closing call: a command that only prints its arguments runs neither an approval nor an estimate', () => {
+  for (const printer of ['echo', 'printf', 'Write-Output', 'Write-Host', 'if true; then echo']) {
+    assert.equal(approvedByShell([`${printer} node approve-work.mjs add --repo . --plan p --quote go`]), false, printer);
+    assert.deepEqual(written(`${printer} node metrics.mjs estimate plan.md --record items`), [], printer);
+  }
+  assert.equal(approvedByShell(['echo start; node approve-work.mjs add --repo . --plan p --quote go']), true);
+  assert.deepEqual(written(`echo start | node metrics.mjs estimate plan.md --record items`), ['plan.md']);
+});
+
+test('closing call: a relative plan after a change of folder cannot be compared, and the line says so', () => {
+  const entries = [{ plan: `${HERE}/plan.md` }];
+  for (const move of ['cd child && ', 'pushd child; ', 'Set-Location child; ', '(cd child && ', 'if true; then cd child; fi; ']) {
+    assert.deepEqual(approvals([`${move}${estimate('plan.md')}`], { entries }), [UNCHECKED('plan.md')], move);
+  }
+  // An absolute plan is compared as before, and a change of folder after the run changes nothing.
+  assert.deepEqual(approvals([`cd child && ${estimate(`${HERE}/plan.md`)}`], { entries }), []);
+  assert.deepEqual(approvals([`${estimate('plan.md')} && cd child`], { entries }), []);
+});
+
+test('closing call: one plan in two spellings of a drive path is named once', { skip: process.platform !== 'win32' }, () => {
+  const first = approvals([estimate('C:/Work/Plan.md'), estimate('C:/work/plan.md')]);
+  assert.deepEqual(first, [APPROVAL('C:/Work/Plan.md')]);
+  assert.deepEqual(approvals([estimate('c:/work/PLAN.md')], { said: first }), []);
 });

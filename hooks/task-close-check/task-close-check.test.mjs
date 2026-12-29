@@ -2102,7 +2102,8 @@ function runMetrics(w, calls = [named('T1')], { gate = 'enforce', env = {}, hook
   return spawnSync(process.execPath, [...load, hook], { input: JSON.stringify(input ?? w.input(traced ? [...TRACED, ...calls] : calls, extra)), encoding: 'utf8', env: { ...base, ...env } });
 }
 const metricsLog = (w) => complianceLog(w).filter((x) => x.check === 'metrics').map(({ time, ...rest }) => rest);
-const metricsRow = (mode, detail, id = 'T1') => ({ mode, item: ALPHA, task: id, check: 'metrics', detail });
+// refused: whether that Stop refused the session for the row; a row of no task refuses nobody.
+const metricsRow = (mode, detail, id = 'T1', refused = mode !== 'log') => ({ mode, item: ALPHA, task: id, check: 'metrics', detail, session: 'sess-1', refused });
 const refusedWith = (r, lines) => {
   assert.equal(r.status, 2, r.stderr);
   assert.equal(r.stdout, '');
@@ -2178,7 +2179,7 @@ test('metrics gate: a session that never named the task exits 0 and logs one met
   for (const calls of sessions) {
     const w = metricsWorld(t, { ledger: [taskEntry()] });
     silent(runMetrics(w, calls));
-    assert.deepEqual(metricsLog(w), [metricsRow('enforce', noAudit(w))]);
+    assert.deepEqual(metricsLog(w), [metricsRow('enforce', noAudit(w), 'T1', false)]);
   }
 });
 
@@ -2351,7 +2352,7 @@ test('metrics gate: an edit that failed did not change the row to done', (t) => 
   ];
   const failed = metricsWorld(t);
   silent(runMetrics(failed, answered(failed, true)));
-  assert.deepEqual(metricsLog(failed), [metricsRow('enforce', noEstimate(failed)), metricsRow('enforce', noAudit(failed))]);
+  assert.deepEqual(metricsLog(failed), [metricsRow('enforce', noEstimate(failed), 'T1', false), metricsRow('enforce', noAudit(failed), 'T1', false)]);
   const made = metricsWorld(t);
   refusedWith(runMetrics(made, answered(made, false)), bothGaps(made));
 });
@@ -2677,7 +2678,7 @@ test('metrics gate: a file error that names an unsafe path prints the path as da
 // baseline file being as it was left.
 const baselineRows = (w) => ledgerOf(w.dir).filter((x) => x.kind === 'baseline');
 const ignoredLine = (why) => `task-close-check: metrics of ${ALPHA}: baseline ignored: ${why}`;
-const logRow = (detail, mode = 'enforce') => metricsRow(mode, detail, '-');
+const logRow = (detail, mode = 'enforce') => metricsRow(mode, detail, '-', false);
 
 test('gate baseline: a board row named like a property of every object breaks nothing at the second Stop', (t) => {
   const w = metricsWorld(t, { rows: [mrow('T1', 'done'), mrow('toString', 'pending'), mrow('constructor', 'pending'), mrow('valueOf', 'pending')] });
@@ -3770,7 +3771,7 @@ test('plan step: a worker pane, the off switches, stop_hook_active and an unread
 
 // The mode that stops only the session that closed the task, by the rule the close steps use.
 const closerRun = (w, calls, options = {}) => runMetrics(w, calls, { gate: `closer:${START}`, ...options });
-const closerRows = (w) => [metricsRow('closer', noEstimate(w)), metricsRow('closer', noAudit(w))];
+const closerRows = (w, refused = true) => [metricsRow('closer', noEstimate(w), 'T1', refused), metricsRow('closer', noAudit(w), 'T1', refused)];
 const shellClose = () => shellCall('node board.mjs STATUS.md T1 done');
 
 test('closer mode: a session that closed the task by a shell call is refused', (t) => {
@@ -3790,7 +3791,7 @@ test('closer mode: a session that only names the task in another call is not ref
   for (const call of calls) {
     const w = metricsWorld(t);
     silent(closerRun(w, [opened, call]));
-    assert.deepEqual(metricsLog(w), closerRows(w), call);
+    assert.deepEqual(metricsLog(w), closerRows(w, false), call);
   }
 });
 
@@ -3798,7 +3799,7 @@ test('closer mode: a session that opened after the task was closed is not refuse
   const old = () => metricsWorld(t, { ledger: [at(EARLIER, ledgerRow('close', 'T1'))] });
   const shell = old();
   silent(closerRun(shell, [opened, shellClose()]));
-  assert.deepEqual(metricsLog(shell), closerRows(shell));
+  assert.deepEqual(metricsLog(shell), closerRows(shell, false));
   const edit = old();
   silent(closerRun(edit, closer(edit)));
   // Without a start time in the transcript, the write alone counts.
@@ -3835,6 +3836,10 @@ test('closer mode: the shipped constant may hold closer', (t) => {
   const r = runMetrics(w, closer(w), { gate: null, hook });
   assert.equal(r.status, 2, r.stderr);
   assert.deepEqual(metricsLog(w).map((x) => x.mode), ['closer', 'closer']);
+  // As with the env value, a session that only names the task is not refused.
+  const other = metricsWorld(t);
+  silent(runMetrics(other, [opened, named('T1')], { gate: null, hook }));
+  assert.deepEqual(metricsLog(other).map((x) => x.mode), ['closer', 'closer']);
 });
 
 test('closer mode: a worker pane is exempt', (t) => {
@@ -3955,14 +3960,12 @@ test('owner correction: two corrections and one row leave the newer one open', (
   asksNothing(both, runMetrics(both, [userSays(correction(), 1), userSays(correction('.'), 2), ...shellRun('r1', 'recorded owner-correction\nrecorded owner-correction')]));
 });
 
-test('owner correction: a row recorded before it, or by a call that failed, does not answer it', (t) => {
+test('owner correction: a row recorded before it does not answer it', (t) => {
   const before = correctionWorld(t);
   asksFor(before, runMetrics(before, [...shellRun('r1'), userSays(correction(), 1)]), [1]);
   // The call was made before the message, its result arrived after it.
   const running = correctionWorld(t);
   asksFor(running, runMetrics(running, [callOf('r1'), queuedSays(correction(), 1), resultOf('r1', 'recorded owner-correction')]), [1]);
-  const failed = correctionWorld(t);
-  asksFor(failed, runMetrics(failed, [userSays(correction(), 1), ...shellRun('r1', 'recorded owner-correction', { error: true })]), [1]);
 });
 
 test('owner correction: a search that only names the words does not answer it', (t) => {
@@ -3988,16 +3991,19 @@ test('owner correction: with every correction recorded after it the hook is sile
 });
 
 test('owner correction: log mode writes one line for each correction and day, and off does nothing', (t) => {
-  const w = correctionWorld(t);
   const calls = [userSays(correction(), 1), userSays(correction('.'), 1, { second: 20 }), userSays(correction(), 7)];
-  const row = (iso, minute) => ({ mode: 'log', item: ALPHA, task: '-', check: 'correction', detail: `${correctionLine(w, minute)} (typed ${iso})` });
-  const want = [row(typedAt(1), 1), row(typedAt(1, 20), 1), row(typedAt(7), 7)];
-  for (let stop = 0; stop < 2; stop++) {
-    const r = runMetrics(w, calls, { gate: 'log' });
-    silent(r);
-    unspoken(w, r);
-    assert.deepEqual(correctionLog(w), want);
-  }
+  onOneDay(() => {
+    const w = correctionWorld(t);
+    // The line of the transcript: after the first one and the three skill calls.
+    const row = (iso, minute, line) => ({ mode: 'log', item: ALPHA, task: '-', check: 'correction', detail: `${correctionLine(w, minute)} (typed ${iso}, line ${line})`, session: 'sess-1', refused: false });
+    const want = [row(typedAt(1), 1, 5), row(typedAt(1, 20), 1, 6), row(typedAt(7), 7, 7)];
+    for (let stop = 0; stop < 2; stop++) {
+      const r = runMetrics(w, calls, { gate: 'log' });
+      silent(r);
+      unspoken(w, r);
+      assert.deepEqual(correctionLog(w), want);
+    }
+  });
   for (const options of [{ gate: 'off' }, { env: { KAIZEN_COMPLIANCE: 'off' } }]) {
     const off = correctionWorld(t);
     asksNothing(off, runMetrics(off, calls, options));
@@ -4021,7 +4027,7 @@ test('owner correction: several items leave the folder to fill in, and no item o
   const r = runMetrics(none, [userSays(correction(), 1)], { extra: { session_id: 'sess-9' } });
   silent(r);
   unspoken(none, r);
-  assert.deepEqual(correctionLog(none), [{ mode: 'enforce', item: '-', task: '-', check: 'correction', detail: `${correctionLine(none, 1, '<item folder>')} (typed ${typedAt(1)})` }]);
+  assert.deepEqual(correctionLog(none), [{ mode: 'enforce', item: '-', task: '-', check: 'correction', detail: `${correctionLine(none, 1, '<item folder>')} (typed ${typedAt(1)}, line 5)`, session: 'sess-9', refused: false }]);
 });
 
 test('owner correction: a worker pane is exempt, a second stop only prints and an unreadable transcript refuses nothing', (t) => {
@@ -4051,4 +4057,180 @@ test('owner correction: the row it records does not open an exempt task, with a 
   asksNothing(first, stopAt(first, calls));
   assert.deepEqual(baselineOf(first).done, { T1: 1 });
   assert.deepEqual([...metricsLog(kept), ...metricsLog(first)], []);
+});
+
+// A second item of the session, and a shell call with the folder it ran in.
+const BETA = '002 - Beta';
+const betaWith = (w, ...ids) => {
+  const dir = w.item(BETA, { rows: ids.map((id) => mrow(id, 'done')), sessions: ['sess-1'] });
+  for (const id of ids) fs.writeFileSync(path.join(dir, `${id}-plan.md`), planOf(id));
+  return dir;
+};
+const shellIn = (cwd, command) => JSON.stringify({ type: 'assistant', cwd, message: { role: 'assistant', content: [{ type: 'tool_use', name: 'Bash', input: { command } }] } });
+
+test('closing call: a shell close in one item closes no task of another, for the close steps and for closer mode', (t) => {
+  const byName = 'node board.mjs "001 - Alpha/STATUS.md" T1 T7 done';
+  const plain = 'node board.mjs STATUS.md T1 T7 done';
+  const world = () => {
+    const w = stepsWorld(t, { rows: [mrow('T1', 'done')] });
+    return { ...w, beta: betaWith(w, 'T7') };
+  };
+  for (const call of [(w) => shellCall(byName), (w) => shellIn(w.beta, byName), (w) => shellIn(w.dir, plain)]) {
+    const w = world();
+    assert.deepEqual(context(runSteps(w, [opened, call(w)])), [runLine(w), verifyLine(), tableLine(), docsLine()]);
+    const refused = closerRun(world(), [opened, shellCall(byName)]);
+    assert.equal(refused.status, 2, refused.stderr);
+    assert.doesNotMatch(refused.stderr, / in 002 - Beta missing/);
+    assert.match(refused.stderr, / metrics of T1 in 001 - Alpha missing/);
+  }
+  // Run in the folder of the other item, the call is of that item alone.
+  const w = world();
+  const refused = closerRun(w, [opened, shellIn(w.beta, plain)]);
+  assert.equal(refused.status, 2, refused.stderr);
+  assert.match(refused.stderr, / metrics of T7 in 002 - Beta missing/);
+  assert.doesNotMatch(refused.stderr, / in 001 - Alpha missing/);
+});
+
+test('closing call: two items closed in one session get a validator line each and share the skill lines', (t) => {
+  const w = stepsWorld(t, { rows: [mrow('T1', 'done')] });
+  const beta = betaWith(w, 'T7');
+  const lines = context(runSteps(w, [opened, shellCall('node board.mjs "001 - Alpha/STATUS.md" T1 done; node board.mjs "002 - Beta/STATUS.md" T7 done')]));
+  const betaLine = `close steps: T7: run-validator: its validator is not recorded as passed, so run node '${RUN_TOOL}' '${slashed(beta)}' 'T7'`;
+  assert.deepEqual(lines, [runLine(w), betaLine, verifyLine('T1, T7'), tableLine('T1, T7'), docsLine('T1, T7')]);
+});
+
+test('closing call: a read behind cd, a loop or a discarded stream refuses nobody in closer mode', (t) => {
+  for (const command of ['cd items && grep "T1.*done" STATUS.md', 'grep "T1 .*done" STATUS.md 2>/dev/null', 'for t in T1 T2; do grep "$t " STATUS.md; done', 'grep -E "T1.*git.*done" STATUS.md']) {
+    const w = metricsWorld(t);
+    silent(closerRun(w, [opened, shellCall(command)]));
+  }
+});
+
+test('closing call: the session began at the first time of its transcript, not at a later one', (t) => {
+  const between = '2026-12-22T12:30:00.000Z';
+  const w = stepsWorld(t, { ledger: [at(between, ledgerRow('close', 'T1'))] });
+  const later = JSON.stringify({ type: 'user', timestamp: LATER, message: { role: 'user', content: 'on' } });
+  assert.deepEqual(context(runSteps(w, [opened, later, closedBy(w), saved])), openSteps(w));
+});
+
+test('closing call: a skill called with the prefix of its plugin is its trace', (t) => {
+  const w = stepsWorld(t, { rows: [mrow('T1', 'done')] });
+  runRecord(w, 'T1', 'PASS');
+  const skills = ['superpowers:verification-before-completion', 'kaizen:table-tasks', 'kaizen:docs'].map((s) => skillCall(s));
+  assert.deepEqual(context(runSteps(w, [...closer(w), ...skills])), []);
+});
+
+test('closing call: a file of the records folder that is not .txt is no record', (t) => {
+  const passing = stepsWorld(t);
+  runRecord(passing, 'T1', 'PASS');
+  const folder = path.join(passing.dir, 'validator-runs');
+  fs.copyFileSync(path.join(folder, 'T1-plan.T1.txt'), path.join(folder, 'T1-plan.T1.txt.77.tmp'));
+  fs.writeFileSync(path.join(folder, 'T1-plan.T2.bak'), 'run-validator: T1-plan.md T2\nverdict: FAIL\n');
+  assert.deepEqual(context(runSteps(passing)), [verifyLine(), tableLine()]);
+  const none = stepsWorld(t);
+  runRecord(none, 'T1', 'PASS');
+  fs.renameSync(path.join(none.dir, 'validator-runs', 'T1-plan.T1.txt'), path.join(none.dir, 'validator-runs', 'T1-plan.T1.md'));
+  assert.deepEqual(context(runSteps(none)), openSteps(none));
+});
+
+test('closing call: a record of another plan whose name starts the same is no trace', (t) => {
+  const stale = stepsWorld(t);
+  runRecord(stale, 'T1', 'PASS', { plan: 'T1-plan.old' });
+  assert.deepEqual(context(runSteps(stale)), openSteps(stale));
+  // An old FAIL beside the PASS of the plan itself names nothing, and the line holds the path of the plan in a real record.
+  const own = stepsWorld(t);
+  runRecord(own, 'T1', 'FAIL', { plan: 'T1-plan.old' });
+  fs.writeFileSync(path.join(own.dir, 'validator-runs', 'T1-plan.T1.txt'), `run-validator: ${path.join(own.dir, 'T1-plan.md')} T1\r\nexit: 0\r\nverdict: PASS\r\n--- output\r\n`);
+  assert.deepEqual(context(runSteps(own)), [verifyLine(), tableLine()]);
+});
+
+test('closing call: only the text of a Stop hook counts as already said', (t) => {
+  const quoted = (hookEvent) => JSON.stringify({ type: 'attachment', timestamp: LATER, attachment: { type: 'hook_additional_context', hookEvent, content: [tableLine('T9')] } });
+  const w = stepsWorld(t);
+  for (const event of ['UserPromptSubmit', 'SessionStart', 'SubagentStop']) assert.deepEqual(context(runSteps(w, [opened, quoted(event), closedBy(w), saved])), openSteps(w), event);
+  for (const event of ['Stop', undefined]) assert.deepEqual(context(runSteps(w, [opened, quoted(event), closedBy(w), saved])), [runLine(w), verifyLine()], String(event));
+});
+
+test('after the audit: a recorder line answers a correction also when its call ended in an error', (t) => {
+  const w = correctionWorld(t);
+  asksNothing(w, runMetrics(w, [userSays(correction(), 1), ...shellRun('r1', 'Exit code 3\nrecorded owner-correction', { error: true })]));
+});
+
+test('after the audit: the output of the real recorder answers a correction', (t) => {
+  const w = correctionWorld(t);
+  const recorder = spawnSync(process.execPath, [METRICS_TOOL, 'record', w.dir, 'owner-correction', 'task=T1', 'note=wrong and right'], { encoding: 'utf8' });
+  assert.equal(recorder.status, 0, recorder.stderr);
+  asksNothing(w, runMetrics(w, [userSays(correction(), 1), ...shellRun('r1', recorder.stdout)]));
+});
+
+const ofSession = (sessionId, line) => JSON.stringify({ ...JSON.parse(line), sessionId });
+
+test('after the audit: a message, a call and a result of another session are not read for a correction', (t) => {
+  const message = correctionWorld(t);
+  asksNothing(message, runMetrics(message, [ofSession('other', userSays(correction(), 1)), ofSession('other', queuedSays(correction('.'), 2))]));
+  const own = correctionWorld(t);
+  asksFor(own, runMetrics(own, [ofSession('sess-1', userSays(correction(), 1))]), [1]);
+  const [call, result] = shellRun('r1');
+  for (const lines of [[ofSession('other', call), result], [call, ofSession('other', result)]]) {
+    const w = correctionWorld(t);
+    asksFor(w, runMetrics(w, [userSays(correction(), 1), ...lines]), [1]);
+  }
+});
+
+const loggedAs = (w, check) => complianceLog(w).filter((x) => x.check === check).map((x) => [x.session, x.refused]);
+
+test('after the audit: the log rows of the metrics rule tell the session and whether it was refused', (t) => {
+  const w = metricsWorld(t, { ledger: [{ kind: 'session', time: stamp, id: 'sess-2' }] });
+  const other = { extra: { session_id: 'sess-2' } };
+  silent(closerRun(w, [named('T1')]));
+  assert.deepEqual(loggedAs(w, 'metrics'), [['sess-1', false], ['sess-1', false]]);
+  // A second session, refused for the same gaps, gets rows of its own, once.
+  for (let stop = 0; stop < 2; stop++) assert.equal(closerRun(w, closer(w), other).status, 2);
+  assert.deepEqual(loggedAs(w, 'metrics').slice(2), [['sess-2', true], ['sess-2', true]]);
+  // With stop_hook_active nothing is refused, and log mode refuses nobody.
+  const again = metricsWorld(t);
+  closerRun(again, closer(again), { extra: { stop_hook_active: true } });
+  assert.deepEqual(loggedAs(again, 'metrics'), [['sess-1', false], ['sess-1', false]]);
+  const logged = metricsWorld(t);
+  runMetrics(logged, closer(logged), { gate: 'log' });
+  assert.deepEqual(loggedAs(logged, 'metrics'), [['sess-1', false], ['sess-1', false]]);
+});
+
+test('after the audit: the log row of a correction tells the session and whether it was refused', (t) => {
+  for (const [gate, extra, refused] of [['closer', {}, true], ['enforce', {}, true], ['log', {}, false], ['closer', { stop_hook_active: true }, false]]) {
+    const w = correctionWorld(t);
+    runMetrics(w, [userSays(correction(), 1)], { gate, extra });
+    assert.deepEqual(loggedAs(w, 'correction'), [['sess-1', refused]], gate);
+  }
+});
+
+test('after the audit: corrections typed at the same time or with no time are a log line each, told by their place', (t) => {
+  const timeless = userSays(correction(), 1).replace(/"timestamp":"[^"]*",/, '');
+  for (const calls of [[userSays(correction(), 1), userSays(correction('.'), 1)], [timeless, timeless]]) {
+    const w = correctionWorld(t);
+    runMetrics(w, calls, { gate: 'log', traced: false });
+    const places = complianceLog(w).filter((x) => x.check === 'correction').map((x) => /[( ]line (\d+)\)$/.exec(x.detail)?.[1]);
+    assert.deepEqual(places, ['2', '3']);
+    unspoken(w, runMetrics(w, calls, { gate: 'log', traced: false }));
+    assert.equal(complianceLog(w).length, 2);
+  }
+});
+
+test('after the audit: a failure of the correction step is one line with no words of the message', (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-correction-fail-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const repo = path.join(path.dirname(script), '..', '..');
+  for (const part of ['hooks', 'tools']) fs.cpSync(path.join(repo, part), path.join(tmp, part), { recursive: true, filter: (from) => !from.endsWith('.test.mjs') });
+  fs.writeFileSync(path.join(tmp, 'tools', 'compliance', 'corrections.mjs'), `export const openCorrections = (typed) => { throw Object.assign(new Error(String(typed[0].content)), { code: 'EBOOM' }); };\n`);
+  const w = correctionWorld(t);
+  const r = runMetrics(w, [userSays(correction(), 1)], { hook: path.join(tmp, 'hooks', 'task-close-check', 'task-close-check.mjs') });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(rawLines(r), ['task-close-check: the owner corrections were not checked: EBOOM']);
+  unspoken(w, r);
+});
+
+test('closing call: one plan file that names two closed tasks is the plan of both', (t) => {
+  const w = stepsWorld(t, { plan: false, rows: [mrow('T1', 'done'), mrow('T2', 'done'), mrow('T3', 'pending')] });
+  fs.writeFileSync(path.join(w.dir, 'T1-T2-plan.md'), planOf('T1'));
+  assert.deepEqual(context(runSteps(w, [...closer(w), closedBy(w, 'T2'), saved])), [runLine(w), runLine(w, 'T2'), verifyLine('T1, T2'), tableLine('T1, T2')]);
 });

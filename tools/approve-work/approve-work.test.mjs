@@ -566,3 +566,31 @@ try { liveEntries(); } catch (e) { console.log(e.message); }
   assert.equal(r.err, '');
   assert.equal(fs.readFileSync(listFile(home), 'utf8'), '{');
 });
+
+test('after the audit: add refuses a quote that is still the placeholder, as a usage error that writes nothing', () => {
+  const home = fresh('home');
+  const repo = mkRepo('feat/x');
+  for (const quote of ['<the words of the owner>', '  <owner words>  ', '<>']) {
+    const r = run(home, ['add', '--repo', repo, '--plan', 'plan.md', '--quote', quote]);
+    assert.equal(r.status, 2, `${quote}: ${r.out}${r.err}`);
+    assert.match(r.err, /^approve-work: --quote is still the placeholder: give the words of the owner\n/);
+    assert.match(r.err, /usage: approve-work add /);
+    assert.equal(r.out, '');
+  }
+  assert.ok(!fs.existsSync(listFile(home)));
+  for (const quote of ['<b> go ahead', 'go ahead <now>', 'a < b > c']) ok(run(home, ['add', '--repo', repo, '--plan', 'plan.md', '--quote', quote]));
+  assert.equal(entries(home)[0].quote, 'a < b > c');
+});
+
+test('after the audit: the tool started through a link runs its command', () => {
+  const home = fresh('home');
+  const link = path.join(root, `linked${++made}`);
+  fs.symlinkSync(path.dirname(tool), link, 'junction');
+  try {
+    const r = result(spawnSync(process.execPath, [path.join(link, 'approve-work.mjs'), 'list'], { encoding: 'utf8', env: cleanEnv({ KAIZEN_GUARD_HOME: home }) }));
+    ok(r);
+    assert.equal(r.out, `no entries: ${listFile(home)}\n`);
+  } finally {
+    fs.unlinkSync(link);
+  }
+});
