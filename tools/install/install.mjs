@@ -11,8 +11,9 @@
 // Owned paths (all relative to the target): the core block in CLAUDE.md, skills/<name>/**, agents/*, kaizen/hooks/**,
 // kaizen/tools/**, the Kaizen hook entries of settings.json, the permissions.deny rules it added there and
 // kaizen/manifest.json. Nothing else is ever touched.
-// With --overlay <dir> (a private folder with owner-rules.md, RTK.md and output-styles/*.md) CLAUDE.md is the owner
-// text plus the core block, and the other overlay files are owned files too. The overlay can also name an output style
+// With --overlay <dir> (a private folder with owner-rules.md, RTK.md, output-styles/*.md and accounts.json) CLAUDE.md is the
+// owner text plus the core block, and the other overlay files are owned files too (accounts.json as kaizen/accounts.json).
+// The overlay can also name an output style
 // (the outputStyle of a settings.json fragment, or the name: of its only output-styles/*.md): it is set in settings.json,
 // and add its own deny rules (the permissions.deny of that fragment) to the ones in deny-rules.json.
 // The manifest records the folder: an install with no --overlay uses it again, and --no-overlay forgets it and leaves what it
@@ -42,8 +43,10 @@ const BAD_FRAGMENT = 'overlay settings.json must be an object whose outputStyle 
 const BAD_PERMISSIONS = 'settings.json permissions must be an object whose deny is an array of strings, stopped';
 const BAD_OVERLAY_PERMISSIONS = `overlay ${BAD_PERMISSIONS}`;
 const BAD_DENY_RULES = 'tools/install/deny-rules.json must be an array of strings, stopped';
+// The account map of the overlay is its one file that installs under kaizen/.
+const ACCOUNTS = 'kaizen/accounts.json';
 // A recorded path outside the Kaizen folders was placed by an overlay, also under a name an older version copied.
-const fromAnOverlay = (rel) => !/^(skills|agents|kaizen)\//i.test(rel);
+const fromAnOverlay = (rel) => !/^(skills|agents|kaizen)\//i.test(rel) || rel.toLowerCase() === ACCOUNTS;
 const KAIZEN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..').replace(/\\/g, '/');
 
 // True when one folder is the other or holds it (links resolved, case-insensitive on Windows).
@@ -164,6 +167,7 @@ function readOverlay(dir) {
   scan('');
   if (!all.includes('owner-rules.md')) throw new Stop(NO_RULES);
   const files = new Map(all.filter((r) => r === 'RTK.md' || (r.startsWith('output-styles/') && r.endsWith('.md'))).map((r) => [r, `${dir}/${r}`]));
+  if (all.includes('accounts.json')) files.set(ACCOUNTS, `${dir}/accounts.json`);
 
   // The output style the overlay names: the outputStyle of its settings.json fragment, else the name: of its only
   // output-styles/*.md. The fragment's outputStyle and permissions.deny are the only keys honored, the others are reported.
@@ -486,7 +490,11 @@ function planInstall(t, kaizen, stamp, now, overlay) {
     mine.forEach((k) => src.delete(k));
     add(`skip skills/${name}: provided by plugin ${plugin}`);
   }
-  for (const [rel, from] of overlay?.files ?? []) src.set(rel, from);
+  for (const [rel, from] of overlay?.files ?? []) {
+    // An account map no install recorded was put there by hand: with other bytes it is the owner's, never moved away.
+    if (rel === ACCOUNTS && !wasByLower.has(rel) && shaOf(rel) !== null && shaOf(rel) !== sha(fs.readFileSync(from))) add(`keep existing ${rel}`);
+    else src.set(rel, from);
+  }
   // The guard config is the owner's once it exists: a file the manifest does not own is kept, never replaced. The clone's
   // private terms file (git-ignored, so absent on a fresh clone) is copied for commit-guard.
   if (shaOf(GUARDS_FILE) !== null && !wasByLower.has(GUARDS_FILE)) add(`keep existing ${GUARDS_FILE}`);
