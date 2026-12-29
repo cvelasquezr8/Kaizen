@@ -1864,13 +1864,16 @@ const note = (line) => fs.appendFileSync(process.env.SUITE_INTERVALS, line + '\\
 globalThis.setInterval = (fn, ms, ...rest) => { const timer = set(fn, ms, ...rest); live.add(timer); note('set ' + ms); return timer; };
 globalThis.clearInterval = (timer) => { if (live.delete(timer)) note('cleared'); clear(timer); };
 `;
-// Added to a preload that imports fs: leaves the file SUITE_SAID once a line holds SUITE_WHEN.
+// Added to a preload that imports fs: adds each line that holds SUITE_WHEN to the file SUITE_SAID.
 const SAID = `const print = console.log;
 console.log = (line, ...rest) => {
   print(line, ...rest);
-  if (String(line).includes(process.env.SUITE_WHEN)) fs.writeFileSync(process.env.SUITE_SAID, '');
+  if (String(line).includes(process.env.SUITE_WHEN)) fs.appendFileSync(process.env.SUITE_SAID, line + '\\n');
 };
 `;
+// Follows TICKETS: takes the ticket of the run away under the lock of the queue, for a renewal beside it would write it back.
+const TAKE = `const q = await import('${new URL('../memcheck/ramqueue.mjs', import.meta.url).href}');
+q.withLock(dir, () => { for (const name of names) fs.rmSync(path.join(dir, name)); });`;
 // Added to INTERVALS: the test switches are off once the memory has been read for the admission.
 const NO_SWITCHES = `const readFile = fs.readFileSync;
 fs.readFileSync = function (file, ...rest) {
@@ -1901,7 +1904,7 @@ fs.appendFileSync('tickets.log', JSON.stringify(q.view().held) + '\\n');`);
   // a renewal that finds no ticket changes nothing: the look before the next file does; no interval while the turn is given back
   // It says so once, and each file below runs on until that line is out, and half a second more for further renewals.
   const heard = `${UNTIL('fs.existsSync(process.env.SUITE_SAID)')}\nawait new Promise((r) => setTimeout(r, 500));`;
-  const lost = between(`for (const name of names) fs.rmSync(path.join(dir, name));\n${heard}`);
+  const lost = between(`${TAKE}\n${heard}`);
   const marks = path.join(tmp(), 'intervals');
   const said = { ...RENEWAL, SUITE_INTERVALS: marks, SUITE_SAID: path.join(tmp(), 'said'), SUITE_WHEN: 'another suite can start' };
   const gone = runWith(INTERVALS + SAID, ['--root', lost], env(said));
@@ -1913,23 +1916,28 @@ fs.appendFileSync('tickets.log', JSON.stringify(q.view().held) + '\\n');`);
   assert.equal(lines.filter((l) => l === lines[0]).length, 1, gone.stdout);
   assert.deepEqual(read(path.dirname(marks), 'intervals'), ['set 100', 'cleared', 'set 100', 'cleared']);
 
-  // a renewal that fails is said once and ends nothing
-  const broken = fixture({ 'a.test.mjs': body(`const d = path.join(process.env.KAIZEN_GUARD_HOME, 'ramqueue');
+  // a renewal that fails is said once and ends nothing, also after one that found no ticket: each of the two lines is said once
+  const broken = fixture({ 'a.test.mjs': body(`${TICKETS}
+${TAKE}
+${UNTIL('fs.existsSync(process.env.SUITE_SAID)')}
 for (let i = 0; ; i++) {
   try {
-    fs.rmSync(d, { recursive: true, force: true });
-    fs.writeFileSync(d, '');
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.writeFileSync(dir, '');
     break;
   } catch (error) {
     if (i === 250) throw error;
     await new Promise((r) => setTimeout(r, 20)); // a renewal was using the folder
   }
 }
-${heard}`) });
-  const heardBroken = { ...RENEWAL, SUITE_SAID: path.join(tmp(), 'said'), SUITE_WHEN: 'is not renewed' };
+${UNTIL("fs.readFileSync(process.env.SUITE_SAID, 'utf8').includes('is not renewed')")}
+await new Promise((r) => setTimeout(r, 500));`) });
+  const heardBroken = { ...RENEWAL, SUITE_SAID: path.join(tmp(), 'said'), SUITE_WHEN: 'the suite turn' };
   const failing = runWith(`import fs from 'node:fs';\n${SAID}`, ['--root', broken], env(heardBroken));
   assert.equal(failing.status, 0, failing.stdout + failing.stderr);
-  assert.equal(failing.stdout.split(/\r?\n/).filter((l) => l.startsWith('RAM queue unavailable, the suite turn is not renewed: ')).length, 1, failing.stdout);
+  const both = failing.stdout.split(/\r?\n/);
+  assert.equal(both.filter((l) => l === lines[0]).length, 1, failing.stdout);
+  assert.equal(both.filter((l) => l.startsWith('RAM queue unavailable, the suite turn is not renewed: ')).length, 1, failing.stdout);
 
   // five minutes without the switch, and the switch counts only with the test switches on
   for (const [preload, extra] of [[INTERVALS, {}], [INTERVALS + NO_SWITCHES, RENEWAL]]) {

@@ -231,17 +231,20 @@ function lostTurn({ lease, needGb, suite }, file) {
 const renewMs = () => (process.env.KAIZEN_GUARD_TEST === '1' && /^[1-9]\d*$/.test(process.env.KAIZEN_SUITE_RENEW_MS ?? '') ? Number(process.env.KAIZEN_SUITE_RENEW_MS) : RENEW_MS);
 
 // Tells the queue that this suite still runs. It is called by a timer, so it never throws; a renewal that fails, or finds no ticket,
-// is said once.
+// is said. Each of the two is said once, and neither hides the other.
 function renew(turn) {
   let lost;
+  let flag;
   try {
     if (renewSuite(turn.lease)) return;
+    flag = 'saidNoTicket';
     lost = 'the suite turn is no longer in the queue: another suite can start beside this one';
   } catch (e) {
+    flag = 'saidNoQueue';
     lost = `RAM queue unavailable, the suite turn is not renewed: ${e.message}`;
   }
-  if (!turn.unrenewed) console.log(lost);
-  turn.unrenewed = true;
+  if (!turn[flag]) console.log(lost);
+  turn[flag] = true;
 }
 
 // Gives the lease back, if one is held, and ends its renewal.
