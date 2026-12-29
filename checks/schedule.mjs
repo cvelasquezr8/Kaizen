@@ -85,7 +85,9 @@ export function writeResult(home, result) {
   const temp = `${file}.${process.pid}.tmp`;
   fs.mkdirSync(stateDir(home), { recursive: true });
   try {
-    fs.writeFileSync(temp, `${JSON.stringify(result)}\n`);
+    // Removed first and made anew, so a link left at the name is not written through.
+    fs.rmSync(temp, { force: true });
+    fs.writeFileSync(temp, `${JSON.stringify(result)}\n`, { flag: 'wx' });
     renameOver(temp, file);
   } catch (e) {
     fs.rmSync(temp, { force: true });

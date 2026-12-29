@@ -47,6 +47,7 @@ const BAD_DENY_RULES = 'tools/install/deny-rules.json must be an array of string
 const UNASKED = 'the manifest of this target records an overlay folder, and a recorded folder is used by itself only for a target directly in the user home, stopped; pass --overlay <dir> to name the folder, or --no-overlay to install without it';
 // The folders of Kaizen every install copies whole.
 const COPIED = ['tools', 'hooks', 'skills', 'agents'];
+const PACKAGED = 'must not sit inside tools/, hooks/, skills/ or agents/ of Kaizen, which every install copies; move the folder out of the checkout';
 // The result of the daily doctor, below <home>/.claude (stateDir of checks/schedule.mjs). Written out because it has to be
 // removed also when that module cannot be loaded.
 const DAILY_RESULT = 'kaizen/state/schedule/F67.json';
@@ -121,6 +122,8 @@ export function coreStrip(old, sep = '') {
 
 // ---- helpers ----
 const sha = (buf) => crypto.createHash('sha256').update(buf).digest('hex');
+// A source of the plan is the path of a file of the checkout, or the bytes already read from the overlay.
+const bytesOf = (from) => (Buffer.isBuffer(from) ? from : fs.readFileSync(from));
 const pad = (n) => String(n).padStart(2, '0');
 const stampOf = (d) => `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
 const walk = (dir, rel = '') => fs.readdirSync(path.join(dir, rel), { withFileTypes: true })
@@ -146,7 +149,7 @@ function ownedFiles(root) {
 function overlayProblem(dir, t) {
   if (!fs.lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return 'must be an existing folder, not a link';
   if (nested(dir, t)) return 'must not be the target, contain it or sit inside it';
-  return COPIED.some((d) => within(dir, `${KAIZEN}/${d}`)) ? 'must not sit inside tools/, hooks/, skills/ or agents/ of Kaizen, which every install copies' : null;
+  return COPIED.some((d) => within(dir, `${KAIZEN}/${d}`)) ? PACKAGED : null;
 }
 
 // A file that cannot be read says so with its code: "invalid" is for what it holds.
@@ -154,8 +157,9 @@ function readText(file, name) {
   try { return fs.readFileSync(file, 'utf8'); } catch (e) { throw new Stop(`cannot read ${name} (${e.code ?? 'error'}), stopped`); }
 }
 
-// The stop for a folder the last install recorded: nothing was typed, so it names the folder and both ways out.
-const unusableOverlay = (dir, why) => new Stop(`remembered overlay ${dir} cannot be used (${why.replace(/, stopped$/, '')}), stopped; pass --overlay <dir> to name the folder, or --no-overlay to install without it`);
+// The stop for a folder the last install recorded: nothing was typed, so it names the folder and both ways out. A folder every
+// install copies has one only: without an overlay the install would copy it just the same.
+const unusableOverlay = (dir, why) => new Stop(`remembered overlay ${dir} cannot be used (${why.replace(/, stopped$/, '')}), stopped; ${why === PACKAGED ? 'then pass --overlay <dir> with its new place' : 'pass --overlay <dir> to name the folder, or --no-overlay to install without it'}`);
 
 // The recorded folder, checked like a typed one and read. Every failure is a stop: it is never read as no overlay.
 function readRemembered(dir, t) {
@@ -163,15 +167,13 @@ function readRemembered(dir, t) {
     const problem = overlayProblem(dir, t);
     if (problem) throw new Stop(problem);
     const overlay = readOverlay(dir);
-    // Every file it would copy is read here, so that one that cannot be read gives this stop and not a bare error later.
-    for (const from of overlay.files.values()) fs.readFileSync(from);
     const [s, e] = markers(overlay.rules);
     if (s.length + e.length && !validMarkers(s, e)) throw new Stop(BAD_MARKERS);
     return overlay;
   } catch (e) { throw unusableOverlay(dir, e.message); }
 }
 
-// The overlay files to copy (target-relative path -> source) and the owner text. Stops at any link inside the overlay.
+// The overlay files to copy (target-relative path -> their bytes) and the owner text. Stops at any link inside the overlay.
 function readOverlay(dir) {
   const all = [];
   const scan = (rel) => {
@@ -198,12 +200,15 @@ function readOverlay(dir) {
     if (!isObject(fragment) || (fragment.outputStyle !== undefined && !(isString(fragment.outputStyle) && fragment.outputStyle.trim()))) throw new Stop(BAD_FRAGMENT);
     if (fragment.permissions !== undefined && !isPermissions(fragment.permissions)) throw new Stop(BAD_OVERLAY_PERMISSIONS);
   }
+  // Each file is read once, here, before anything is written: the same bytes are compared, hashed and written, so a folder that
+  // changes or goes away in the middle of a run cannot leave a copy its record does not match.
+  for (const [rel, from] of files) files.set(rel, fs.readFileSync(from));
   const styles = [...files.keys()].filter((r) => /^output-styles\/[^/]+\.md$/.test(r));
   // Like Claude Code: the name: line (same line, without a ` #comment` or quotes), else the file name without .md.
   const styleFile = fragment.outputStyle === undefined && styles.length === 1 ? styles[0] : undefined;
   let name;
   if (styleFile) {
-    const front = /^---\r?\n([\s\S]*?)\r?\n---/.exec(fs.readFileSync(files.get(styleFile), 'utf8'))?.[1] ?? '';
+    const front = /^---\r?\n([\s\S]*?)\r?\n---/.exec(files.get(styleFile).toString('utf8'))?.[1] ?? '';
     const raw = (/^name:[ \t]*(.*)$/m.exec(front)?.[1] ?? '').replace(/(^|\s+)#.*$/, '').trim().replace(/^(["'])(.*)\1$/, '$2').trim();
     name = raw || path.posix.basename(styleFile, '.md');
   }
@@ -299,7 +304,7 @@ function context(t, stamp) {
   const writes = [];
   const put = (from, to) => {
     writes.push(to);
-    return () => { fs.mkdirSync(path.dirname(to), { recursive: true }); fs.copyFileSync(from, to); };
+    return () => { fs.mkdirSync(path.dirname(to), { recursive: true }); if (Buffer.isBuffer(from)) fs.writeFileSync(to, from); else fs.copyFileSync(from, to); };
   };
   // Moves (or copies) an existing file to kaizen/backups/<stamp>/<rel>; a backup is never overwritten.
   const backup = (rel, move) => {
@@ -508,6 +513,7 @@ function planInstall(t, kaizen, stamp, now, overlay) {
             if (own.text !== '' || !prev.core.created) {
               const keep = `kaizen/backups/${stamp}/owner/CLAUDE.md`;
               if (fs.existsSync(abs(keep))) throw new Stop(`backup ${keep} already exists, stopped`);
+              writes.push(abs(keep));
               add(`backup CLAUDE.md (owner text) -> ${keep}`, () => { fs.mkdirSync(path.dirname(abs(keep)), { recursive: true }); fs.writeFileSync(abs(keep), Buffer.from(own.text, 'latin1')); });
               backups.push({ path: 'CLAUDE.md', backup: keep });
             } else created = true;
@@ -533,7 +539,7 @@ function planInstall(t, kaizen, stamp, now, overlay) {
   }
   for (const [rel, from] of overlay?.files ?? []) {
     // An account map no install recorded was put there by hand: with other bytes it is the owner's, never moved away.
-    if (rel === ACCOUNTS && !wasByLower.has(rel) && shaOf(rel) !== null && shaOf(rel) !== sha(fs.readFileSync(from))) add(`keep existing ${rel}`);
+    if (rel === ACCOUNTS && !wasByLower.has(rel) && shaOf(rel) !== null && shaOf(rel) !== sha(from)) add(`keep existing ${rel}`);
     else src.set(rel, from);
   }
   // The guard config is the owner's once it exists: a file the manifest does not own is kept, never replaced. The clone's
@@ -545,7 +551,7 @@ function planInstall(t, kaizen, stamp, now, overlay) {
   const retiring = RETIRED.map((n) => `agents/${n}`).filter((rel) => shaOf(rel) !== null);
   const keptEdited = new Set();
   const keptSource = new Set();
-  const hashes = new Map([...src].map(([rel, from]) => [rel, sha(fs.readFileSync(from))]));
+  const hashes = new Map([...src].map(([rel, from]) => [rel, sha(bytesOf(from))]));
   // The copies the recorded-hash rule would keep: installed, recorded, and equal to neither the new source nor the recorded hash.
   const differing = [];
   for (const rel of src.keys()) {
@@ -802,6 +808,16 @@ function planUninstall(t, stamp) {
 }
 
 // ---- the daily doctor's result ----
+// Another process may hold the earlier result open for a moment: its removal is tried again, as a rename is.
+function removeHeld(file) {
+  for (let i = 1; ; i++) {
+    try { fs.rmSync(file, { force: true }); return; } catch (e) {
+      if (i >= 25 || !['EPERM', 'EACCES', 'EBUSY'].includes(e.code)) throw e;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+    }
+  }
+}
+
 // The result (F67) of the doctor run an install on <home>/.claude ended with, so the daily job stays quiet that day. The two
 // modules run from the checkout only (an installed copy has no checks/), so they are loaded here and not at the top. Returns
 // the lines to add to the output: it never throws, and never changes the exit of the install.
@@ -817,8 +833,12 @@ export async function recordDoctor({ home, code, stdout, stderr }, now) {
     return [];
   } catch (e) {
     // No result of this run: an earlier one would keep the daily job quiet about it, so it goes and the job stays due.
-    try { fs.rmSync(resolveIn(profile, DAILY_RESULT), { force: true }); } catch { /* the line says this run left no result */ }
-    return [`daily doctor result not written: ${String(e.message).split('\n')[0].replace(/, stopped$/, '')}`];
+    let stays = '';
+    try {
+      const earlier = resolveIn(profile, DAILY_RESULT);
+      try { removeHeld(earlier); } catch { stays = '; the earlier result stays'; }
+    } catch { /* a link on the way: nothing is removed through it, and the line names it */ }
+    return [`daily doctor result not written: ${String(e.message).split('\n')[0].replace(/, stopped$/, '')}${stays}`];
   }
 }
 

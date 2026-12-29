@@ -116,6 +116,23 @@ test('writeResult that cannot write leaves the earlier result and no temporary f
   assert.deepEqual(fs.readdirSync(stateDir(home)), ['F63.json']);
 });
 
+test('writeResult makes its temporary file anew, never writing through a link left at that name', () => {
+  const home = tmp();
+  writeResult(home, result('F63', NOW));
+  const other = path.join(home, 'other');
+  fs.writeFileSync(other, 'theirs');
+  fs.linkSync(other, path.join(stateDir(home), `F63.json.${process.pid}.tmp`));
+  writeResult(home, result('F63', NOW, { summary: 'new' }));
+  assert.equal(fs.readFileSync(other, 'utf8'), 'theirs');
+  assert.equal(readResult(home, 'F63').summary, 'new');
+  assert.deepEqual(fs.readdirSync(stateDir(home)), ['F63.json']);
+
+  // A name that cannot be cleared is a failed write, never a write through it.
+  const remove = mock.method(fs, 'rmSync', () => { throw Object.assign(new Error('locked'), { code: 'EPERM' }); });
+  try { assert.throws(() => writeResult(home, result('F63', NOW, { summary: 'third' })), /locked/); } finally { remove.mock.restore(); }
+  assert.equal(readResult(home, 'F63').summary, 'new');
+});
+
 test('writeResult still fails when the temporary file cannot be removed either', () => {
   const home = tmp();
   const write = mock.method(fs, 'writeFileSync', () => { throw new Error('no space'); });

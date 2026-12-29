@@ -31,6 +31,17 @@ if (fault === 'no-start' || fault === 'killed') {
   };
   syncBuiltinESMExports();
 }
+if (faults.includes('held')) {
+  const real = fs.rmSync;
+  let left = 3;
+  fs.rmSync = (file, options) => {
+    if (left > 0 && String(file).replace(/\\\\/g, '/').endsWith('/state/schedule/F67.json')) {
+      left--;
+      throw Object.assign(new Error('EPERM: injected rm'), { code: 'EPERM' });
+    }
+    return real(file, options);
+  };
+}
 if (faults.includes('stuck')) {
   const real = fs.rmSync;
   fs.rmSync = (file, options) => {
@@ -278,4 +289,16 @@ test('[doctor-result] a doctor that ended with no output, or by a signal, gets o
     assert.equal(r.code, code, r.out + r.err);
     assert.deepEqual(how(r.out), said, r.out);
   }
+});
+
+test('[doctor-result] the removal of the earlier result is tried again for a moment, and the line says when it stays', () => {
+  const held = tmp();
+  earlier(held);
+  assertNotWritten(install(held, { fault: 'prune,held' }), 0, /^daily doctor result not written: EPERM: injected readdir$/);
+  assert.equal(resultOf(held), null);
+
+  const stuck = tmp();
+  earlier(stuck);
+  assertNotWritten(install(stuck, { fault: 'prune,stuck' }), 0, /^daily doctor result not written: EPERM: injected readdir; the earlier result stays$/);
+  assert.equal(resultOf(stuck).summary, 'this morning');
 });

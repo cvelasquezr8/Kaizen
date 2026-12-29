@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { S, tmp, sha, read, write, fakeRoot, sharedRoot, profile, cli, snap, without, yes, manifestOf, settingsOf, settingsText, fragment, OWNER, atHome, overlay, withOverlay, uninstallYes, makeStep, registerCleanup } from './install-fixture.mjs';
+import { S, tmp, sha, read, write, fakeRoot, sharedRoot, profile, cli, snap, without, yes, manifestOf, settingsOf, settingsText, fragment, stamp, OWNER, atHome, overlay, withOverlay, uninstallYes, makeStep, registerCleanup } from './install-fixture.mjs';
 
 // A run that lost its --target must land in a scratch folder too.
 const scratchHome = tmp();
@@ -413,7 +413,8 @@ test('[remember] a second profile folder directly in the home uses its recorded 
   assert.equal(lines(r.out)[0], remembered(dir));
 });
 
-test('[remember] a recorded folder on a network path stays valid for a target in the home', async () => {
+const WINDOWS_PATH = process.platform !== 'win32' && 'a //server/share path is a network path only on Windows: elsewhere it resolves to a local one';
+test('[remember] a recorded folder on a network path stays valid for a target in the home', { skip: WINDOWS_PATH }, async () => {
   const c = await installed();
   const unc = '//server.invalid/share/ov';
   write(`${c.target}/kaizen/manifest.json`, JSON.stringify({ ...manifestOf(c.target), overlay: unc }));
@@ -493,7 +494,7 @@ test('[remember] a file of the profile where the plan needs a folder stops befor
 });
 
 // ---- where the folder may be ----
-const PACKAGED = 'must not sit inside tools/, hooks/, skills/ or agents/ of Kaizen, which every install copies';
+const PACKAGED = 'must not sit inside tools/, hooks/, skills/ or agents/ of Kaizen, which every install copies; move the folder out of the checkout';
 
 test('[overlay] a folder inside tools/, hooks/, skills/ or agents/ of Kaizen is refused, typed or remembered', async () => {
   const root = fakeRoot();
@@ -510,11 +511,70 @@ test('[overlay] a folder inside tools/, hooks/, skills/ or agents/ of Kaizen is 
     assert.deepEqual(snap(home), {});
     write(`${c.target}/kaizen/manifest.json`, JSON.stringify({ ...manifestOf(c.target), overlay: dir }));
     atHome(c.home);
-    await stopsPlain(c, unusable(dir, PACKAGED));
+    // No --no-overlay here: an install from this checkout copies the folder, with an overlay or without one.
+    await stopsPlain(c, `remembered overlay ${fwd(dir)} cannot be used (${PACKAGED}), stopped; then pass --overlay <dir> with its new place`);
   }
   // Elsewhere in the checkout nothing is copied, so a folder there still serves.
   write(`${root}/private-ov/owner-rules.md`, OWNER);
   const { target } = profile();
   const r = await step(root, withOverlay(target, `${root}/private-ov`), 0);
   assert.equal(r.code, 0, r.out + r.err);
+});
+
+// ---- one read of each file ----
+// Runs fn while every file of `dir` changes right after it is read, as in a folder that is being synchronized.
+async function changingOnRead(dir, change, fn) {
+  const reads = new Map();
+  const [readFileSync, copyFileSync] = [fs.readFileSync, fs.copyFileSync];
+  const inside = (p) => slashes(p).startsWith(`${fwd(dir)}/`);
+  fs.readFileSync = (p, ...rest) => {
+    const bytes = readFileSync(p, ...rest);
+    if (inside(p)) {
+      reads.set(slashes(p).slice(fwd(dir).length + 1), (reads.get(slashes(p).slice(fwd(dir).length + 1)) ?? 0) + 1);
+      change(p);
+    }
+    return bytes;
+  };
+  fs.copyFileSync = (from, ...rest) => {
+    if (inside(from)) throw new Error(`copied from the folder: ${slashes(from)}`);
+    return copyFileSync(from, ...rest);
+  };
+  try { return { r: await fn(), reads }; } finally { Object.assign(fs, { readFileSync, copyFileSync }); }
+}
+
+test('[overlay] each file of the folder is read once, before the first write, so what is recorded is what is written', async () => {
+  const next = {
+    'owner-rules.md': 'rules two\r\n', 'RTK.md': 'rtk two\r\n', 'accounts.json': '{}',
+    'output-styles/terse.md': '---\nname: Second\n---\n', 'output-styles/deep/more.md': 'more two\r\n',
+  };
+  const copies = { 'RTK.md': 'RTK.md', 'accounts.json': 'kaizen/accounts.json', 'output-styles/terse.md': 'output-styles/terse.md', 'output-styles/deep/more.md': 'output-styles/deep/more.md' };
+  const changes = [(p) => fs.writeFileSync(p, 'changed since it was read\r\n'), (p) => fs.rmSync(p)];
+  for (const change of changes) {
+    for (const typed of [true, false]) {
+      const c = await installed({ extra: { 'accounts.json': '[]' } });
+      for (const [rel, text] of Object.entries(next)) write(`${c.dir}/${rel}`, text);
+      const { r, reads } = await changingOnRead(c.dir, change, () => step(c.root, typed ? withOverlay(c.target, c.dir) : plain(c.target), 3));
+      assert.equal(r.code, 0, r.out + r.err);
+      assert.deepEqual(Object.fromEntries(reads), Object.fromEntries(Object.keys(next).map((rel) => [rel, 1])));
+      for (const [source, rel] of Object.entries(copies)) {
+        assert.equal(read(`${c.target}/${rel}`), next[source], rel);
+        assert.equal(manifestOf(c.target).files[rel], sha(Buffer.from(next[source], 'latin1')), rel);
+      }
+      assert.ok(read(`${c.target}/CLAUDE.md`).startsWith('rules two\r\n'));
+      assert.equal(settingsOf(c.target).outputStyle, 'Second');
+    }
+  }
+});
+
+test('[overlay] the folder of the owner text backup is checked with the others, before any write', async () => {
+  const root = sharedRoot();
+  const { home, target } = profile();
+  write(`${target}/CLAUDE.md`, 'mine\r\n');
+  assert.equal((await step(root, plain(target), 0)).code, 0);
+  write(`${target}/kaizen/backups/${stamp(3)}/owner`, 'a file\r\n');
+  const before = snap(home, true);
+  const r = await step(root, withOverlay(target, overlay()), 3);
+  assert.equal(r.code, 1, r.out + r.err);
+  assert.equal(r.out, `kaizen/backups/${stamp(3)}/owner is a file, so kaizen/backups/${stamp(3)}/owner/CLAUDE.md cannot be written, stopped`);
+  assert.deepEqual(snap(home, true), before);
 });
