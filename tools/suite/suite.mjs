@@ -246,6 +246,8 @@ async function runTests(files, jobs, opts, turn) {
   const running = new Set();
   for (const file of files) {
     if (running.size === jobs) await Promise.race(running);
+    // A lease check is synchronous, so a running file gets a full turn first: the timers that came due fire, then what they left to judge.
+    if (running.size) await new Promise((next) => setTimeout(() => setImmediate(next), 1));
     await takeTurn(turn, file, opts.root, running);
     const run = runTest(file, opts).then((passed) => {
       running.delete(run);

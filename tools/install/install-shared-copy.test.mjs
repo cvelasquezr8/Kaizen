@@ -37,10 +37,11 @@ for (const [what, change, named] of [
   ['adds an empty folder', "fs.mkdirSync(root + '/hooks/added');", 'hooks/added/'],
   ['deletes a file', "fs.rmSync(root + '/CORE.md');", 'CORE.md'],
   ['changes only the mtime of a file', "fs.utimesSync(root + '/CORE.md', 1000, 1000);", 'CORE.md'],
+  ['makes a file read-only', "fs.chmodSync(root + '/CORE.md', 0o444);", 'CORE.md'],
 ]) {
   test(`a test file that ${what} in the shared copy fails and names the path`, () => {
     const r = runWith(change);
     assert.equal(r.code, 1, r.out);
-    assert.match(r.out, new RegExp(`a test of probe\\.test\\.mjs changed a shared copy of Kaizen: \\S+/${named.replace('.', '\\.')}`));
+    assert.match(r.out, new RegExp(`a test of probe\\.test\\.mjs changed a shared copy of Kaizen: .+/${named.replace('.', '\\.')}`));
   });
 }

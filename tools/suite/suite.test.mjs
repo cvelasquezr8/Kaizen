@@ -1357,3 +1357,55 @@ test('with --jobs a ticket that vanishes while files run starts nothing new unti
   assert.notDeepEqual(later[0], before);
   assert.deepEqual(ticketsIn(e.KAIZEN_GUARD_HOME), []);
 });
+
+test('with --jobs a file over its limit is ended after the lease check that ran over it, not after all the checks in a row', () => {
+  // each memory reading keeps the runner busy for longer than the time limit; readings and ended files are noted as they happen
+  const slow = `import cp from 'node:child_process';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import path from 'node:path';
+const mark = (line) => fs.appendFileSync(process.env.SUITE_MARKS, line + '\\n');
+const spawn = cp.spawn;
+cp.spawn = (command, args, options) => {
+  const child = spawn(command, args, options);
+  const kill = child.kill;
+  child.kill = (signal) => { mark('ended ' + path.basename(args[1])); return kill.call(child, signal); };
+  return child;
+};
+syncBuiltinESMExports();
+const real = fs.readFileSync;
+fs.readFileSync = function (file, ...rest) {
+  if (file === process.env.KAIZEN_MEMCHECK_FAKE_FREE_FILE) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1500);
+    mark('reading');
+  }
+  return real.call(this, file, ...rest);
+};
+`;
+  const root = fixture(named(['a', 'b', 'c', 'd'], () => body(HANG)));
+  const marks = path.join(tmp(), 'marks');
+  const r = runWith(slow, ['--root', root, '--jobs', '4', '--timeout', '1'], { ...memory('50').env, SUITE_MARKS: marks });
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  const seen = read(path.dirname(marks), 'marks');
+  const third = seen.map((line, i) => (line === 'reading' ? i : -1)).filter((i) => i >= 0)[2];
+  assert.ok(seen.includes('ended a.test.mjs') && seen.indexOf('ended a.test.mjs') < third, seen.join(', '));
+});
+
+test('with --jobs the flaky files and the failed one are named in path order, whichever failed first', () => {
+  // fails the first time only; a waits for b, so b.test.mjs fails first
+  const flaky = (name, first) => body(`if (!fs.existsSync('${name}.seen')) {
+${first}
+fs.writeFileSync('${name}.seen', '');
+throw new Error('first run');
+}`);
+  const root = fixture({
+    'a.test.mjs': flaky('a', `${UNTIL("fs.existsSync('b.seen')")}\nawait new Promise((r) => setTimeout(r, 500));`),
+    'b.test.mjs': flaky('b', ''),
+    'c.test.mjs': FAIL,
+  });
+  const r = run(['--root', root, '--jobs', '3']);
+  assert.equal(r.code, 1, r.out);
+  const failed = r.lines.filter((l) => l.startsWith('FAIL '));
+  assert.ok(failed.indexOf('FAIL b.test.mjs (exit 1, T)') < failed.indexOf('FAIL a.test.mjs (exit 1, T)'), r.out);
+  assert.ok(r.lines.includes('flaky 2: a.test.mjs, b.test.mjs') && r.lines.includes('fail 1: c.test.mjs'), r.out);
+});
