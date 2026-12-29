@@ -17,8 +17,8 @@
 // The overlay can also name an output style
 // (the outputStyle of a settings.json fragment, or the name: of its only output-styles/*.md): it is set in settings.json,
 // and add its own deny rules (the permissions.deny of that fragment) to the ones in deny-rules.json.
-// The manifest records the folder: an install with no --overlay uses it again, and --no-overlay forgets it and leaves what it
-// placed in the target as the owner's own.
+// The manifest records the folder: an install with no --overlay on a target directly in the user home uses it again (any other
+// target with a recorded folder stops and asks), and --no-overlay forgets it and leaves what it placed as the owner's own.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -44,23 +44,31 @@ const BAD_FRAGMENT = 'overlay settings.json must be an object whose outputStyle 
 const BAD_PERMISSIONS = 'settings.json permissions must be an object whose deny is an array of strings, stopped';
 const BAD_OVERLAY_PERMISSIONS = `overlay ${BAD_PERMISSIONS}`;
 const BAD_DENY_RULES = 'tools/install/deny-rules.json must be an array of strings, stopped';
+const UNASKED = 'the manifest of this target records an overlay folder, and a recorded folder is used by itself only for a target directly in the user home, stopped; pass --overlay <dir> to name the folder, or --no-overlay to install without it';
+// The folders of Kaizen every install copies whole.
+const COPIED = ['tools', 'hooks', 'skills', 'agents'];
+// The result of the daily doctor, below <home>/.claude (stateDir of checks/schedule.mjs). Written out because it has to be
+// removed also when that module cannot be loaded.
+const DAILY_RESULT = 'kaizen/state/schedule/F67.json';
 // The account map of the overlay is its one file that installs under kaizen/.
 const ACCOUNTS = 'kaizen/accounts.json';
 // A recorded path outside the Kaizen folders was placed by an overlay, also under a name an older version copied.
 const fromAnOverlay = (rel) => !/^(skills|agents|kaizen)\//i.test(rel) || rel.toLowerCase() === ACCOUNTS;
 const KAIZEN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..').replace(/\\/g, '/');
 
-// True when one folder is the other or holds it (links resolved, case-insensitive on Windows).
-const nested = (a, b) => {
+// True when a folder is the other one or lies inside it (links resolved, case-insensitive on Windows).
+const within = (child, parent) => {
   const norm = (p) => {
     let r = path.resolve(p);
     try { r = fs.realpathSync(r); } catch { /* not created yet: the resolved path is enough */ }
     r = r.replace(/\\/g, '/').replace(/\/$/, '');
     return process.platform === 'win32' ? r.toLowerCase() : r;
   };
-  const [x, y] = [norm(a), norm(b)];
-  return x === y || x.startsWith(`${y}/`) || y.startsWith(`${x}/`);
+  const [x, y] = [norm(child), norm(parent)];
+  return x === y || x.startsWith(`${y}/`);
 };
+// True when one folder is the other or holds it.
+const nested = (a, b) => within(a, b) || within(b, a);
 
 // True when both name one folder (links resolved, case-insensitive on Windows).
 const sameFolder = (a, b) => {
@@ -137,7 +145,13 @@ function ownedFiles(root) {
 // Why a folder cannot be the overlay of a target, or null when it can.
 function overlayProblem(dir, t) {
   if (!fs.lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return 'must be an existing folder, not a link';
-  return nested(dir, t) ? 'must not be the target, contain it or sit inside it' : null;
+  if (nested(dir, t)) return 'must not be the target, contain it or sit inside it';
+  return COPIED.some((d) => within(dir, `${KAIZEN}/${d}`)) ? 'must not sit inside tools/, hooks/, skills/ or agents/ of Kaizen, which every install copies' : null;
+}
+
+// A file that cannot be read says so with its code: "invalid" is for what it holds.
+function readText(file, name) {
+  try { return fs.readFileSync(file, 'utf8'); } catch (e) { throw new Stop(`cannot read ${name} (${e.code ?? 'error'}), stopped`); }
 }
 
 // The stop for a folder the last install recorded: nothing was typed, so it names the folder and both ways out.
@@ -149,6 +163,8 @@ function readRemembered(dir, t) {
     const problem = overlayProblem(dir, t);
     if (problem) throw new Stop(problem);
     const overlay = readOverlay(dir);
+    // Every file it would copy is read here, so that one that cannot be read gives this stop and not a bare error later.
+    for (const from of overlay.files.values()) fs.readFileSync(from);
     const [s, e] = markers(overlay.rules);
     if (s.length + e.length && !validMarkers(s, e)) throw new Stop(BAD_MARKERS);
     return overlay;
@@ -167,14 +183,18 @@ function readOverlay(dir) {
   };
   scan('');
   if (!all.includes('owner-rules.md')) throw new Stop(NO_RULES);
-  const files = new Map(all.filter((r) => r === 'RTK.md' || (r.startsWith('output-styles/') && r.endsWith('.md'))).map((r) => [r, `${dir}/${r}`]));
-  if (all.includes('accounts.json')) files.set(ACCOUNTS, `${dir}/accounts.json`);
+  // RTK.md and accounts.json are found without letter case, the exact name first: a rename of only the case keeps the file.
+  const found = (name) => (all.includes(name) ? name : all.find((r) => r.toLowerCase() === name.toLowerCase()));
+  const [rtk, accounts] = [found('RTK.md'), found('accounts.json')];
+  const files = new Map(all.filter((r) => r === rtk || (r.startsWith('output-styles/') && r.endsWith('.md'))).map((r) => [r === rtk ? 'RTK.md' : r, `${dir}/${r}`]));
+  if (accounts) files.set(ACCOUNTS, `${dir}/${accounts}`);
 
   // The output style the overlay names: the outputStyle of its settings.json fragment, else the name: of its only
   // output-styles/*.md. The fragment's outputStyle and permissions.deny are the only keys honored, the others are reported.
   let fragment = {};
   if (all.includes('settings.json')) {
-    try { fragment = JSON.parse(fs.readFileSync(`${dir}/settings.json`, 'utf8').replace(/^\uFEFF/, '')); } catch { fragment = null; }
+    const text = readText(`${dir}/settings.json`, 'overlay settings.json');
+    try { fragment = JSON.parse(text.replace(/^\uFEFF/, '')); } catch { fragment = null; }
     if (!isObject(fragment) || (fragment.outputStyle !== undefined && !(isString(fragment.outputStyle) && fragment.outputStyle.trim()))) throw new Stop(BAD_FRAGMENT);
     if (fragment.permissions !== undefined && !isPermissions(fragment.permissions)) throw new Stop(BAD_OVERLAY_PERMISSIONS);
   }
@@ -275,12 +295,18 @@ function context(t, stamp) {
     if (!fs.statSync(p).isFile()) throw new Stop(`${rel} is not a file, stopped`);
     return sha(fs.readFileSync(p));
   };
-  const put = (from, to) => () => { fs.mkdirSync(path.dirname(to), { recursive: true }); fs.copyFileSync(from, to); };
+  // Where the plan writes, for the check of the folders above.
+  const writes = [];
+  const put = (from, to) => {
+    writes.push(to);
+    return () => { fs.mkdirSync(path.dirname(to), { recursive: true }); fs.copyFileSync(from, to); };
+  };
   // Moves (or copies) an existing file to kaizen/backups/<stamp>/<rel>; a backup is never overwritten.
   const backup = (rel, move) => {
     const dest = `kaizen/backups/${stamp}/${rel}`;
     const [from, to] = [abs(rel), abs(dest)];
     if (fs.existsSync(to)) throw new Stop(`backup ${dest} already exists, stopped`);
+    writes.push(to);
     add(`backup ${rel} -> ${dest}`, () => {
       fs.mkdirSync(path.dirname(to), { recursive: true });
       (move ? fs.renameSync : fs.copyFileSync)(from, to);
@@ -303,7 +329,19 @@ function context(t, stamp) {
     const p = abs(rel);
     return () => prune(p);
   };
-  return { actions, add, abs, shaOf, put, backup, drop, dropMoved };
+  return { actions, add, abs, shaOf, put, backup, drop, dropMoved, writes };
+}
+
+// Stops when a file stands where a folder above dest is needed: the run would fail there, half done.
+function needsFolders(t, dest) {
+  const named = (p) => path.relative(t, p).replace(/\\/g, '/');
+  let cur = t;
+  for (const part of ['', ...path.relative(t, path.dirname(dest)).split(path.sep)]) {
+    cur = path.join(cur, part);
+    let st;
+    try { st = fs.statSync(cur); } catch (e) { if (e.code === 'ENOENT') return; throw e; }
+    if (!st.isDirectory()) throw new Stop(`${named(cur) || 'the target'} is a file, so ${named(dest)} cannot be written, stopped`);
+  }
 }
 
 const HEX = /^[0-9a-f]{64}$/;
@@ -312,8 +350,9 @@ const PLAIN_MATCHER = /^[A-Za-z0-9_]+(\|[A-Za-z0-9_]+)*$/;
 function readManifest(t) {
   const file = resolveIn(t, 'kaizen/manifest.json');
   if (!fs.existsSync(file)) return null;
+  const text = readText(file, 'kaizen/manifest.json');
   let m = null;
-  try { m = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { /* reported below */ }
+  try { m = JSON.parse(text); } catch { /* reported below */ }
   const ok = isObject(m)
     && isObject(m.files) && Object.values(m.files).every((h) => isString(h) && HEX.test(h))
     && Array.isArray(m.hooks) && m.hooks.every((h) => isObject(h) && isString(h.event) && isString(h.command))
@@ -334,8 +373,9 @@ function readManifest(t) {
 function readSettings(t) {
   const file = resolveIn(t, 'settings.json');
   if (!fs.existsSync(file)) return null;
+  const text = readText(file, 'settings.json');
   let s;
-  try { s = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '')); } catch { throw new Stop('cannot parse settings.json, stopped'); }
+  try { s = JSON.parse(text.replace(/^\uFEFF/, '')); } catch { throw new Stop('cannot parse settings.json, stopped'); }
   if (!isObject(s) || (s.hooks !== undefined && !(isObject(s.hooks) && Object.values(s.hooks).every(Array.isArray)))) throw new Stop(BAD_HOOKS);
   if (s.env !== undefined && !(isObject(s.env) && (s.env.KAIZEN_ROOT === undefined || isString(s.env.KAIZEN_ROOT)))) throw new Stop(BAD_ENV);
   if (s.permissions !== undefined && !isPermissions(s.permissions)) throw new Stop(BAD_PERMISSIONS);
@@ -427,7 +467,7 @@ function revertStyle(settings, rec) {
 
 // ---- install ----
 function planInstall(t, kaizen, stamp, now, overlay) {
-  const { actions, add, abs, shaOf, put, backup, drop, dropMoved } = context(t, stamp);
+  const { actions, add, abs, shaOf, put, backup, drop, dropMoved, writes } = context(t, stamp);
   const prev = readManifest(t);
   const was = prev?.files ?? {};
   // Names that differ only in case are the same file on Windows and macOS.
@@ -437,7 +477,7 @@ function planInstall(t, kaizen, stamp, now, overlay) {
   const settings = readSettings(t);
   let core = prev?.core ?? { created: false, sep: '' };
   // Only --no-overlay gets here with an overlay on record and none to read: what it placed stays, as the owner's own.
-  const forgets = !overlay && Boolean(prev?.overlay);
+  const forgets = !overlay && prev?.overlay !== undefined;
 
   const cfile = abs('CLAUDE.md');
   const hadCore = fs.existsSync(cfile);
@@ -679,6 +719,8 @@ function planInstall(t, kaizen, stamp, now, overlay) {
       fs.writeFileSync(file, `${JSON.stringify(manifest, null, 2)}\n`);
     });
   }
+  // Only here: an uninstall removes, and a file in the way of nothing it writes must not block it.
+  for (const dest of [abs('kaizen/manifest.json'), ...writes]) needsFolders(t, dest);
   return actions;
 }
 
@@ -764,14 +806,19 @@ function planUninstall(t, stamp) {
 // modules run from the checkout only (an installed copy has no checks/), so they are loaded here and not at the top. Returns
 // the lines to add to the output: it never throws, and never changes the exit of the install.
 export async function recordDoctor({ home, code, stdout, stderr }, now) {
+  const profile = path.join(home, '.claude');
   try {
+    // Checked like every path below a target: nothing is written or removed through a link or junction.
+    resolveIn(profile, DAILY_RESULT);
     const { doctorResult, saveReport } = await import('../daily/health-jobs.mjs');
     const { writeResult } = await import('../../checks/schedule.mjs');
     const artifact = saveReport(home, 'doctor', `${stdout}${stderr}`, now);
     writeResult(home, { schema: 1, id: 'F67', at: new Date(now).toISOString(), ...doctorResult({ code, stdout }), artifact });
     return [];
   } catch (e) {
-    return [`daily doctor result not written: ${String(e.message).split('\n')[0]}`];
+    // No result of this run: an earlier one would keep the daily job quiet about it, so it goes and the job stays due.
+    try { fs.rmSync(resolveIn(profile, DAILY_RESULT), { force: true }); } catch { /* the line says this run left no result */ }
+    return [`daily doctor result not written: ${String(e.message).split('\n')[0].replace(/, stopped$/, '')}`];
   }
 }
 
@@ -806,8 +853,11 @@ export function execute(argv, now = new Date()) {
   if (problem) return { code: 2, out, err: `${USAGE}\n--overlay ${typed} ${problem}` };
   try {
     // With no --overlay the run is the one with the folder the last install recorded. An uninstall does not read it.
-    const last = typed || o.uninstall || o['no-overlay'] ? undefined : readManifest(t)?.overlay;
-    const remembered = last && forward(last);
+    const recorded = typed || o.uninstall || o['no-overlay'] ? undefined : readManifest(t)?.overlay;
+    // The manifest of another target, of a cloned project for one, must not choose a folder that is read: it is not looked at.
+    if (recorded !== undefined && !sameFolder(path.dirname(t), os.homedir())) throw new Stop(UNASKED);
+    if (recorded === '') throw unusableOverlay('""', 'the manifest records an empty folder');
+    const remembered = recorded === undefined ? undefined : forward(recorded);
     const dir = typed || remembered;
     const fromRecord = remembered ? { ...readRemembered(remembered, t), dir } : undefined;
     // The external tools layer is checked first, with the Kaizen plan, so a bad fake or overlay file stops the run before any write.
@@ -847,9 +897,16 @@ export function execute(argv, now = new Date()) {
     const stdout = d.stdout ?? '';
     const stderr = d.stderr ?? '';
     out.push(stdout.trimEnd());
+    // A doctor that was killed or said nothing would otherwise leave this exit with no reason.
+    const silent = !stdout.trim() && !stderr.trim();
+    if (silent || d.signal) {
+      const how = d.signal ? `by signal ${d.signal}` : d.status === null ? `without starting (${d.error?.code ?? 'error'})` : `with exit ${d.status}`;
+      out.push(`doctor ended ${how}${silent ? ', no output' : ''}`);
+    }
     const code = d.status === 3 || d.status === 4 || (d.status === 5 && !tools) ? 0 : d.status ?? 1;
-    // Only the profile of the user home has a daily doctor: a project, a worker profile or a scratch target records nothing.
-    const daily = sameFolder(t, path.join(os.homedir(), '.claude'));
+    // Only the profile of the user home has a daily doctor, and only when it is the target as named: through a link from
+    // elsewhere the doctor checks that other place. A project, a worker profile or a scratch target records nothing.
+    const daily = path.relative(path.join(os.homedir(), '.claude'), t) === '';
     return {
       code: code === 1 ? 1 : toolFailed ? 5 : code, out, err: d.error ? `${stderr}${d.error.message}` : stderr,
       ...(daily && { doctor: { home: os.homedir(), code: d.status, stdout, stderr } }),

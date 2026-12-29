@@ -7,7 +7,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { isDue, loadTable, readResult, stateDir, writeResult } from '../../checks/schedule.mjs';
-import { REPO, tmp, read, write, fakeRoot, registerCleanup } from './install-fixture.mjs';
+import { REPO, tmp, read, write, snap, fakeRoot, registerCleanup } from './install-fixture.mjs';
 
 registerCleanup(after);
 
@@ -20,7 +20,8 @@ process.exitCode = say.code;
 const PRELOAD = `import childProcess from 'node:child_process';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
-const fault = process.env.FAULT;
+const faults = (process.env.FAULT ?? '').split(',');
+const fault = faults[0];
 if (fault === 'no-start' || fault === 'killed') {
   const real = childProcess.spawnSync;
   childProcess.spawnSync = (command, args, options) => {
@@ -30,7 +31,14 @@ if (fault === 'no-start' || fault === 'killed') {
   };
   syncBuiltinESMExports();
 }
-if (fault === 'prune') {
+if (faults.includes('stuck')) {
+  const real = fs.rmSync;
+  fs.rmSync = (file, options) => {
+    if (String(file).replace(/\\\\/g, '/').endsWith('/state/schedule/F67.json')) throw Object.assign(new Error('EPERM: injected rm'), { code: 'EPERM' });
+    return real(file, options);
+  };
+}
+if (faults.includes('prune')) {
   const real = fs.readdirSync;
   fs.readdirSync = (dir, options) => {
     if (String(dir).replace(/\\\\/g, '/').endsWith('/state/schedule')) throw Object.assign(new Error('EPERM: injected readdir'), { code: 'EPERM' });
@@ -109,20 +117,26 @@ test('[doctor-result] a broken install is found by name, and the exit of the ins
   assert.deepEqual({ status, named }, { status: 'found', named: ['core'] });
 });
 
-test('[doctor-result] the default target and a link to <home>/.claude write it too, over an earlier failed result', () => {
+test('[doctor-result] the default target writes it over an earlier failed result, a link to <home>/.claude does not', () => {
   const home = tmp();
   writeResult(home, { schema: 1, id: 'F67', at: new Date(0).toISOString(), status: 'failed', summary: 'earlier', named: [], artifact: null });
   const r = run(home, ['--no-tools', '--yes']);
   assert.equal(r.code, 0, r.out + r.err);
   assert.equal(resultOf(home).status, 'ok');
 
+  // Through a link from another place the doctor checks that place, so what it says is not about the profile of the home.
   const linked = tmp();
   fs.mkdirSync(`${linked}/.claude`);
   const other = `${tmp()}/.claude`;
   fs.symlinkSync(`${linked}/.claude`, other, 'junction');
-  const l = install(linked, {}, other);
-  assert.equal(l.code, 0, l.out + l.err);
-  assert.equal(resultOf(linked).status, 'ok');
+  const homeLink = `${tmp()}/home-link`;
+  fs.symlinkSync(linked, homeLink, 'junction');
+  for (const target of [other, `${homeLink}/.claude`]) {
+    const l = install(linked, {}, target);
+    assert.equal(l.code, 0, l.out + l.err);
+    assert.deepEqual(notWritten(l.out), [], target);
+    assert.deepEqual(stateFiles(linked), [], target);
+  }
 });
 
 test('[doctor-result] a project, a worker profile and any other target write nothing and say nothing', () => {
@@ -211,5 +225,57 @@ test('[doctor-result] a module of the checkout that cannot be loaded is one line
     const home = tmp();
     assertNotWritten(install(home, { root }), 0, missing);
     assert.deepEqual(stateFiles(home), []);
+  }
+});
+
+const earlier = (home) => writeResult(home, { schema: 1, id: 'F67', at: new Date().toISOString(), status: 'ok', summary: 'this morning', named: [], artifact: null });
+const due = (home) => isDue(loadTable(`${REPO}/checks/schedule.json`).F67, resultOf(home), Date.now());
+
+test('[doctor-result] with a junction on the way to the result nothing is written or removed there, and one line says so', () => {
+  for (const at of ['kaizen/state/schedule', 'kaizen/state']) {
+    const home = tmp();
+    const other = tmp();
+    const theirs = at === 'kaizen/state' ? `${other}/schedule` : other;
+    for (let day = 1; day <= 31; day++) write(`${theirs}/doctor-2026-10-${String(day).padStart(2, '0')}.txt`, 'their report\n');
+    write(`${theirs}/F67.json`, 'their result\n');
+    fs.mkdirSync(path.dirname(`${home}/.claude/${at}`), { recursive: true });
+    fs.symlinkSync(other, `${home}/.claude/${at}`, 'junction');
+    const before = snap(other, true);
+    assertNotWritten(install(home), 0, /: kaizen\/state\/schedule\/F67\.json is a link$/);
+    assert.deepEqual(snap(other, true), before, at);
+  }
+});
+
+test('[doctor-result] a result that cannot be recorded removes the earlier one, so the job stays due', () => {
+  for (const options of [{ fault: 'prune' }, { root: makeRoot({ schedule: false }) }]) {
+    const home = tmp();
+    earlier(home);
+    assert.equal(due(home), false);
+    assertNotWritten(install(home, options), 0, /EPERM: injected readdir|schedule\.mjs/);
+    assert.equal(resultOf(home), null);
+    assert.equal(due(home), true);
+  }
+  // The removal cannot fail the install: the line and the exit stay, whatever happens to the earlier result.
+  const home = tmp();
+  earlier(home);
+  assertNotWritten(install(home, { fault: 'prune,stuck' }), 0, /EPERM: injected readdir/);
+  assert.equal(resultOf(home).summary, 'this morning');
+});
+
+test('[doctor-result] a doctor that ended with no output, or by a signal, gets one line that says how', () => {
+  const how = (out) => out.match(/^doctor ended .+$/gm) ?? [];
+  const cases = [
+    [{ doctor: { out: '', code: 1 } }, 1, ['doctor ended with exit 1, no output']],
+    [{ doctor: { out: '', code: 0 } }, 0, ['doctor ended with exit 0, no output']],
+    [{ fault: 'killed' }, 1, ['doctor ended by signal SIGKILL']],
+    [{ fault: 'no-start' }, 1, ['doctor ended without starting (ENOENT), no output']],
+    [{ doctor: HEALTHY }, 0, []],
+    [{ doctor: { out: '', err: 'it said why\n', code: 1 } }, 1, []],
+  ];
+  for (const [options, code, said] of cases) {
+    const home = tmp();
+    const r = install(home, options, `${home}/project/.claude`);
+    assert.equal(r.code, code, r.out + r.err);
+    assert.deepEqual(how(r.out), said, r.out);
   }
 });

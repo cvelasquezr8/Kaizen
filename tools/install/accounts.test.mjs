@@ -3,12 +3,11 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { tmp, sha, read, write, sharedRoot, profile, snap, manifestOf, overlay, withOverlay, uninstallYes, yes, makeStep, registerCleanup } from './install-fixture.mjs';
+import { tmp, sha, read, write, sharedRoot, profile, snap, manifestOf, overlay, withOverlay, uninstallYes, yes, atHome, makeStep, registerCleanup } from './install-fixture.mjs';
 
 // A run that lost its --target must land in a scratch folder too.
 const scratchHome = tmp();
-process.env.USERPROFILE = scratchHome;
-process.env.HOME = scratchHome;
+atHome(scratchHome);
 
 registerCleanup(after);
 const load = makeStep((url) => import(url));
@@ -31,6 +30,7 @@ const withMap = (text = map('one')) => overlay({ 'accounts.json': text });
 async function installed(dir = withMap(), before) {
   const root = sharedRoot();
   const p = profile();
+  atHome(p.home);
   if (before !== undefined) write(COPY(p.target), before);
   const r = await step(root, withOverlay(p.target, dir), 0);
   assert.equal(r.code, 0, r.out + r.err);
@@ -201,4 +201,18 @@ test('[accounts] a link or a folder where the copy goes stops before any write',
     assert.equal(r.out, message);
     assert.deepEqual(snap(home), before);
   }
+});
+
+test('[accounts] a map renamed only in letter case stays the same map', async () => {
+  const c = await installed();
+  fs.renameSync(`${c.dir}/accounts.json`, `${c.dir}/Accounts.json`);
+  write(`${c.dir}/Accounts.json`, map('two'));
+  const r = await step(c.root, withOverlay(c.target, c.dir), 3);
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.deepEqual(naming(r.out).filter((l) => !l.startsWith('backup ')), [`replace ${REL}`]);
+  assert.equal(read(COPY(c.target)), map('two'));
+
+  const fresh = await installed(overlay({ 'ACCOUNTS.JSON': map('one') }));
+  assert.deepEqual(naming(fresh.first.out), [`write ${REL}`]);
+  assert.ok(REL in manifestOf(fresh.target).files);
 });

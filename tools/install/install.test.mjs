@@ -449,3 +449,47 @@ test('GIT_ variables of the caller do not point the install at another repositor
     assert.equal(version, mine.slice(0, 12), dirName);
   }
 });
+
+// ---- a file where a folder is needed ----
+test('a file where the plan needs a folder stops it before any write and names both, and uninstall is not blocked', async () => {
+  const root = sharedRoot();
+  const cases = [
+    [(t) => write(`${t}/skills`, 'mine\r\n'), /^skills is a file, so skills\/.+ cannot be written, stopped$/],
+    [(t) => { write(`${t}/CLAUDE.md`, 'mine\r\n'); write(`${t}/kaizen/backups`, 'mine\r\n'); }, /^kaizen\/backups is a file, so kaizen\/backups\/\S+ cannot be written, stopped$/],
+    [(t) => write(`${t}/kaizen`, 'mine\r\n'), /^kaizen is a file, so kaizen\/.+ cannot be written, stopped$/],
+    [(t) => write(t, 'mine\r\n'), /^the target is a file, so .+ cannot be written, stopped$/],
+  ];
+  for (const [make, message] of cases) {
+    const { home, target } = profile();
+    make(target);
+    const before = snap(home, true);
+    for (const mode of [['--yes'], ['--plan'], []]) {
+      const r = await step(root, ['--target', target, '--no-tools', ...mode], 0);
+      assert.equal(r.code, 1, `${mode}: ${r.out}${r.err}`);
+      assert.match(r.out, message);
+    }
+    assert.deepEqual(snap(home, true), before);
+  }
+
+  // A level that cannot be looked at stops the run too: it is not taken for an absent one.
+  const unseen = profile();
+  const statSync = fs.statSync;
+  fs.statSync = (p, ...rest) => {
+    if (String(p).replace(/\\/g, '/') === unseen.target) throw Object.assign(new Error('EACCES: injected stat'), { code: 'EACCES' });
+    return statSync(p, ...rest);
+  };
+  try {
+    const r = await step(root, ['--target', unseen.target, '--no-tools', '--yes'], 0);
+    assert.equal(r.code, 1, r.out + r.err);
+    assert.match(r.err, /EACCES: injected stat/);
+  } finally { fs.statSync = statSync; }
+  assert.deepEqual(snap(unseen.home), {});
+
+  const { target } = profile();
+  assert.equal((await step(root, ['--target', target, '--yes'], 0)).code, 0);
+  fs.rmSync(`${target}/agents`, { recursive: true });
+  write(`${target}/agents`, 'mine\r\n');
+  const u = await step(root, ['--target', target, '--uninstall', '--yes'], 5);
+  assert.equal(u.code, 0, u.out + u.err);
+  assert.equal(read(`${target}/agents`), 'mine\r\n');
+});

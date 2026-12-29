@@ -3,13 +3,13 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { S, tmp, sha, read, write, fakeRoot, sharedRoot, profile, cli, snap, without, yes, manifestOf, settingsOf, settingsText, fragment, OWNER, overlay, withOverlay, uninstallYes, makeStep, registerCleanup } from './install-fixture.mjs';
+import { S, tmp, sha, read, write, fakeRoot, sharedRoot, profile, cli, snap, without, yes, manifestOf, settingsOf, settingsText, fragment, OWNER, atHome, overlay, withOverlay, uninstallYes, makeStep, registerCleanup } from './install-fixture.mjs';
 
 // A run that lost its --target must land in a scratch folder too.
 const scratchHome = tmp();
-process.env.USERPROFILE = scratchHome;
-process.env.HOME = scratchHome;
+atHome(scratchHome);
 
 registerCleanup(after);
 const step = makeStep((url) => import(url));
@@ -32,6 +32,7 @@ const addCoreLine = (root) => write(coreFile(root), `${read(coreFile(root))}extr
 // A home with an overlay install done; `before` puts the owner's earlier files in the target.
 async function installed({ root = sharedRoot(), extra = {}, before = {} } = {}) {
   const p = profile();
+  atHome(p.home);
   for (const [rel, text] of Object.entries(before)) write(`${p.target}/${rel}`, text);
   const dir = overlay(extra);
   const r = await step(root, withOverlay(p.target, dir), 0);
@@ -175,7 +176,7 @@ test('[remember] a failed read of the remembered folder stops before any write a
 
 test('[remember] a manifest that cannot be read stops before any write and is never read as no overlay', async () => {
   const c = await installed();
-  await stopsPlain(c, 'manifest is invalid, stopped', (run) => failing('readFileSync', (p) => p.endsWith('/kaizen/manifest.json'), run));
+  await stopsPlain(c, 'cannot read kaizen/manifest.json (EACCES), stopped', (run) => failing('readFileSync', (p) => p.endsWith('/kaizen/manifest.json'), run));
 });
 
 test('[remember] the tools layer reads deps.local.json of the remembered folder, and a bad one names the folder', async () => {
@@ -183,6 +184,10 @@ test('[remember] the tools layer reads deps.local.json of the remembered folder,
   const fake = `${tmp()}/fake.json`;
   write(fake, JSON.stringify({ platform: 'win32', arch: 'x64', home: c.home, results: {} }));
   process.env.KAIZEN_DEPS_FAKE = fake;
+  // The installer uses the recorded folder only for a target in the home, and the fake layer refuses a fake home that is the
+  // home: the layer alone is told another one.
+  const homedir = os.homedir;
+  os.homedir = () => (new Error().stack.includes('deps.mjs') ? scratchHome : homedir());
   try {
     const typed = await step(c.root, planOnly(c.target, '--overlay', c.dir), 5);
     const r = await step(c.root, planOnly(c.target), 5);
@@ -193,7 +198,10 @@ test('[remember] the tools layer reads deps.local.json of the remembered folder,
 
     write(`${c.dir}/deps.local.json`, JSON.stringify({ skip: ['engram'] }));
     await stopsPlain(c, unusable(c.dir, 'deps.local.json: a required tool cannot be skipped (engram)'));
-  } finally { delete process.env.KAIZEN_DEPS_FAKE; }
+  } finally {
+    os.homedir = homedir;
+    delete process.env.KAIZEN_DEPS_FAKE;
+  }
 });
 
 test('[remember] an uninstall does not read the overlay', async () => {
@@ -350,4 +358,163 @@ test('[no-overlay] with --overlay or --uninstall it is a usage error with no wri
     }
   }
   assert.deepEqual(snap(home), {});
+});
+
+// ---- where a recorded folder is used by itself ----
+const UNASKED = 'the manifest of this target records an overlay folder, and a recorded folder is used by itself only for a target directly in the user home, stopped; pass --overlay <dir> to name the folder, or --no-overlay to install without it';
+const slashes = (p) => String(p).replace(/\\/g, '/');
+
+// Runs fn with every file system call under `prefix` handed to `instead`; no such call reaches the system unless it does.
+async function intercepting(prefix, instead, fn) {
+  const names = ['lstatSync', 'statSync', 'existsSync', 'readdirSync', 'readFileSync', 'realpathSync'];
+  const real = Object.fromEntries(names.map((n) => [n, fs[n]]));
+  for (const n of names) fs[n] = (p, ...rest) => (slashes(p).startsWith(prefix) ? instead(real[n], n, slashes(p), rest) : real[n](p, ...rest));
+  try { return await fn(); } finally { Object.assign(fs, real); }
+}
+
+test('[remember] a target that does not lie in the user home stops on a recorded folder and never looks at it', async () => {
+  const root = sharedRoot();
+  const { home } = profile();
+  atHome(home);
+  const project = `${home}/project/.claude`;
+  const dir = overlay();
+  assert.equal((await step(root, withOverlay(project, dir), 0)).code, 0);
+  for (const recorded of [fwd(dir), '//server.invalid/share/ov', 'victim-folder', '']) {
+    write(`${project}/kaizen/manifest.json`, JSON.stringify({ ...manifestOf(project), overlay: recorded }));
+    const before = snap(home, true);
+    const seen = [];
+    const look = (real, name, p) => { seen.push(`${name} ${p}`); if (name === 'existsSync') return false; throw Object.assign(new Error('not looked at'), { code: 'ENOENT' }); };
+    for (const mode of [['--yes'], ['--plan'], []]) {
+      const r = await intercepting(recorded ? slashes(path.resolve(recorded)) : '\0', look, () => step(root, ['--target', project, ...mode], 5));
+      assert.equal(r.code, 1, `${recorded} ${mode}: ${r.out}${r.err}`);
+      assert.equal(r.out, UNASKED);
+      assert.equal(r.err, '');
+    }
+    assert.deepEqual(seen, [], recorded);
+    assert.deepEqual(snap(home, true), before);
+  }
+  write(`${project}/kaizen/manifest.json`, JSON.stringify({ ...manifestOf(project), overlay: fwd(dir) }));
+  const typed = await step(root, ['--target', project, '--overlay', dir, '--plan'], 5);
+  assert.equal(typed.code, 0, typed.out + typed.err);
+  const gone = await step(root, ['--target', project, '--no-overlay', '--yes'], 6);
+  assert.equal(gone.code, 0, gone.out + gone.err);
+  assert.ok(!('overlay' in manifestOf(project)));
+});
+
+test('[remember] a second profile folder directly in the home uses its recorded folder', async () => {
+  const root = sharedRoot();
+  const { home } = profile();
+  atHome(home);
+  const worker = `${home}/.claude-worker`;
+  const dir = overlay();
+  assert.equal((await step(root, withOverlay(worker, dir), 0)).code, 0);
+  const r = await step(root, planOnly(worker), 3);
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.equal(lines(r.out)[0], remembered(dir));
+});
+
+test('[remember] a recorded folder on a network path stays valid for a target in the home', async () => {
+  const c = await installed();
+  const unc = '//server.invalid/share/ov';
+  write(`${c.target}/kaizen/manifest.json`, JSON.stringify({ ...manifestOf(c.target), overlay: unc }));
+  const r = await intercepting(unc, (real, name, p, rest) => real(`${fwd(c.dir)}${p.slice(unc.length)}`, ...rest), () => step(c.root, planOnly(c.target), 3));
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.equal(lines(r.out)[0], `overlay ${unc} (remembered from the last install; --no-overlay leaves it out)`);
+  assert.match(r.out, /^core up to date$/m);
+  assert.doesNotMatch(r.out, /^(write|replace|remove|backup) /m);
+});
+
+test('[remember] an empty recorded folder is unusable; --no-overlay and --uninstall still work on it', async () => {
+  const empty = async () => {
+    const c = await installed({ extra: { 'accounts.json': '[]' } });
+    write(`${c.target}/kaizen/manifest.json`, JSON.stringify({ ...manifestOf(c.target), overlay: '' }));
+    return c;
+  };
+  const c = await empty();
+  await stopsPlain(c, 'remembered overlay "" cannot be used (the manifest records an empty folder), stopped; pass --overlay <dir> to name the folder, or --no-overlay to install without it');
+  const r = await step(c.root, forget(c.target), 6);
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.doesNotMatch(r.out, /^remove /m);
+  for (const rel of ['RTK.md', 'output-styles/terse.md', 'kaizen/accounts.json']) assert.ok(lines(r.out).includes(kept(rel)), r.out);
+  assert.ok(!('overlay' in manifestOf(c.target)));
+
+  const u = await empty();
+  const done = await step(u.root, uninstallYes(u.target), 6);
+  assert.equal(done.code, 0, done.out + done.err);
+  assert.ok(!fs.existsSync(`${u.target}/RTK.md`));
+});
+
+// ---- the files of the folder ----
+test('[remember] an RTK.md renamed only in letter case stays the same file, and the exact name comes first', async () => {
+  const c = await installed();
+  fs.renameSync(`${c.dir}/RTK.md`, `${c.dir}/rtk.md`);
+  write(`${c.dir}/rtk.md`, 'lower case rtk\r\n');
+  const r = await step(c.root, plain(c.target), 3);
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.deepEqual(lines(r.out).filter((l) => /rtk\.md/i.test(l) && !l.startsWith('backup ')), ['replace RTK.md']);
+  assert.equal(read(`${c.target}/RTK.md`), 'lower case rtk\r\n');
+  assert.ok('RTK.md' in manifestOf(c.target).files);
+
+  // Both names at once, as a case-sensitive file system allows: the listing gives the other one first.
+  const both = await installed();
+  const other = { name: 'rtk.md', isSymbolicLink: () => false, isDirectory: () => false };
+  const [readdirSync, readFileSync] = [fs.readdirSync, fs.readFileSync];
+  fs.readdirSync = (p, o) => (slashes(p).replace(/\/$/, '') === fwd(both.dir) && o?.withFileTypes ? [other, ...readdirSync(p, o)] : readdirSync(p, o));
+  fs.readFileSync = (p, ...rest) => (slashes(p) === `${fwd(both.dir)}/rtk.md` ? Buffer.from('not this one\r\n') : readFileSync(p, ...rest));
+  try {
+    assert.equal((await step(both.root, plain(both.target), 3)).code, 0);
+  } finally { Object.assign(fs, { readdirSync, readFileSync }); }
+  assert.equal(manifestOf(both.target).files['RTK.md'], sha(fs.readFileSync(`${both.dir}/RTK.md`)));
+});
+
+test('[remember] a file of the remembered folder that cannot be read names the folder and both ways out', async () => {
+  for (const rel of ['RTK.md', 'accounts.json', 'output-styles/deep/more.md']) {
+    const c = await installed({ extra: { 'accounts.json': '[]' } });
+    await stopsPlain(c, unusable(c.dir, 'EACCES: injected readFileSync'), (run) => failing('readFileSync', (p) => p === `${fwd(c.dir)}/${rel}`, run));
+  }
+});
+
+test('[remember] a settings file that cannot be read says so with its code, not that it is invalid', async () => {
+  const c = await installed({ extra: fragment({ outputStyle: 'Terse' }) });
+  const theirs = (p) => p === `${fwd(c.dir)}/settings.json`;
+  await stopsPlain(c, unusable(c.dir, 'cannot read overlay settings.json (EACCES)'), (run) => failing('readFileSync', theirs, run));
+  const typed = await failing('readFileSync', theirs, () => step(c.root, withOverlay(c.target, c.dir), 5));
+  assert.equal(typed.code, 1, typed.out + typed.err);
+  assert.equal(typed.out, 'cannot read overlay settings.json (EACCES), stopped');
+  await stopsPlain(c, 'cannot read settings.json (EACCES), stopped', (run) => failing('readFileSync', (p) => p === `${fwd(c.target)}/settings.json`, run));
+});
+
+test('[remember] a file of the profile where the plan needs a folder stops before any write', async () => {
+  const c = await installed({ extra: { 'output-styles/terse.md': null, 'output-styles/deep/more.md': null, 'output-styles/a.md': 'style a\r\n' } });
+  write(`${c.dir}/owner-rules.md`, 'new rules\r\n');
+  fs.rmSync(`${c.dir}/output-styles/a.md`);
+  write(`${c.dir}/output-styles/a.md/b.md`, 'style b\r\n');
+  await stopsPlain(c, 'output-styles/a.md is a file, so output-styles/a.md/b.md cannot be written, stopped');
+});
+
+// ---- where the folder may be ----
+const PACKAGED = 'must not sit inside tools/, hooks/, skills/ or agents/ of Kaizen, which every install copies';
+
+test('[overlay] a folder inside tools/, hooks/, skills/ or agents/ of Kaizen is refused, typed or remembered', async () => {
+  const root = fakeRoot();
+  const c = await installed({ root });
+  for (const folder of ['tools', 'hooks', 'skills', 'agents']) {
+    const dir = `${root}/${folder}/private-ov`;
+    write(`${dir}/owner-rules.md`, OWNER);
+    const { home, target } = profile();
+    for (const typed of [dir, `${root}/${folder}`]) {
+      const r = cli(root, ['--target', target, '--overlay', typed, '--plan']);
+      assert.equal(r.code, 2, `${typed}: ${r.out}`);
+      assert.ok(r.err.includes(`--overlay ${fwd(typed)} ${PACKAGED}`), r.err);
+    }
+    assert.deepEqual(snap(home), {});
+    write(`${c.target}/kaizen/manifest.json`, JSON.stringify({ ...manifestOf(c.target), overlay: dir }));
+    atHome(c.home);
+    await stopsPlain(c, unusable(dir, PACKAGED));
+  }
+  // Elsewhere in the checkout nothing is copied, so a folder there still serves.
+  write(`${root}/private-ov/owner-rules.md`, OWNER);
+  const { target } = profile();
+  const r = await step(root, withOverlay(target, `${root}/private-ov`), 0);
+  assert.equal(r.code, 0, r.out + r.err);
 });

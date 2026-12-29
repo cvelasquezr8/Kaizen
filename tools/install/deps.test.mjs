@@ -188,6 +188,17 @@ test('overlay accepts add skip and values, and no file means the default selecti
   assert.deepEqual(deps.readLocal(overlayDir(local), manifest), local);
   assert.deepEqual(deps.readLocal(overlayDir(), manifest), { add: [], skip: [], values: {} });
 });
+test('overlay a deps.local.json that cannot be read says so with its code', () => {
+  const dir = overlayDir({ skip: [] });
+  const real = fs.readFileSync;
+  fs.readFileSync = (file, ...rest) => {
+    if (path.resolve(String(file)) === path.resolve(dir, 'deps.local.json')) throw Object.assign(new Error('injected'), { code: 'EACCES' });
+    return real(file, ...rest);
+  };
+  try {
+    assert.throws(() => deps.readLocal(dir, manifest), /^Error: deps\.local\.json: cannot be read \(EACCES\)$/);
+  } finally { fs.readFileSync = real; }
+});
 test('overlay an unknown tool name stops', () => {
   stops({ add: ['nope'] }, /unknown tool name nope/);
   stops({ values: { nope: { a: 'b' } } }, /unknown tool name nope/);

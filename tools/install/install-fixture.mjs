@@ -135,6 +135,12 @@ export const snippetHooks = (target) => {
   return Object.entries(sn.hooks).flatMap(([event, gs]) => gs.map((group) => ({ event, group, command: group.hooks[0].command })));
 };
 
+// Makes `home` the home of this process: the installer uses a recorded overlay by itself only for a target directly in it.
+export function atHome(home) {
+  process.env.USERPROFILE = home;
+  process.env.HOME = home;
+}
+
 export const OWNER = 'owner rules line\r\nsecond line\r\n';
 // A fake private overlay folder: never a real one.
 export function overlay(extra = {}) {
