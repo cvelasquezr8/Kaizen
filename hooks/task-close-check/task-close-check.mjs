@@ -74,7 +74,8 @@ try {
 const isFallbackSave = (item) => item.name === 'Bash' && /memory-fallback\.mjs[\s\S]*\ssave(\s|$)/.test(String(item.input?.command));
 
 // For the metrics rule: each edit call of a STATUS.md with what it replaced and, from its result entry, the changed lines;
-// and the input text of every call that names the board, the ledger or the metrics tool.
+// and every call that names the board, the ledger or the metrics tool: its input text (command), the folder it ran in, its
+// tool and, for a shell call, what it ran (shell).
 const boardEdits = [];
 const editById = new Map();
 const boardCalls = [];
@@ -155,8 +156,11 @@ try {
       if (item?.type !== 'tool_use') continue;
       pos++;
       if (item.name === 'Skill') skillsUsed.add(String(item.input?.skill).split(':').pop());
+      const cwd = typeof entry.cwd === 'string' ? entry.cwd : undefined;
+      let shell;
       if (item.name === 'Bash' || item.name === 'PowerShell') {
-        const run = { command: String(item.input?.command), cwd: typeof entry.cwd === 'string' ? entry.cwd : undefined };
+        shell = String(item.input?.command);
+        const run = { command: shell, cwd };
         shellRuns.push(run);
         newRuns.push(run);
         if (item.id && !foreign) shellCalls.set(item.id, i);
@@ -164,7 +168,7 @@ try {
       // An input nested too deep to walk only leaves this call out: the checks of the transcript go on.
       try {
         const said = stringsOf(item.input).join('\n');
-        if (BOARD_FILES.test(said)) boardCalls.push(said);
+        if (BOARD_FILES.test(said)) boardCalls.push({ command: said, cwd, tool: item.name, shell });
       } catch { /* not a call that names the board */ }
       if (item.name === 'Bash' && GIT_COMMIT.test(String(item.input?.command))) { committed = true; textsAfterCommit = []; }
       const file = item.input?.file_path;
@@ -213,8 +217,10 @@ const realOrNull = (p) => { try { return fs.realpathSync(p); } catch { return nu
 const closeWork = [];
 // Every item of this session, for the metrics rule, which reads the board on its own.
 const sessionItems = [];
-// The name of every item folder: a shell call that names one speaks of that item.
+// Every item folder under the items root, and its name: a call that names one, or ran inside one, speaks of that item,
+// whether or not the session works on it.
 const itemNames = [];
+const allItems = [];
 
 // The estimate against the wall time, from the rows already read. Only a courtesy: a missing function, an exception or
 // nothing to compare leaves the plain line.
@@ -387,7 +393,7 @@ function passesGate(checker, mode, { dir, name, id, rows, ledger, unreadLedger, 
       rounds = found.rounds;
       const { differing, sealed = [] } = checker.missingRows(rounds, id, ledger);
       gaps.push(...found.gaps, ...differing.map((n) => `the ledger already holds different rows for round ${n}`));
-      gaps.push(...sealed.map((s) => `the ledger already holds audit rows for round ${s.round} without finding ${s.id}`));
+      gaps.push(...sealed.map((s) => `the ledger already holds audit rows for round ${s.round} without finding ${checker.reportValue(s.id)}`));
     } catch (err) {
       unread = err;
     }
@@ -439,6 +445,7 @@ async function recordCloses() {
         try {
           const real = realOrNull(dir);
           if (!real) continue;
+          allItems.push({ name: e.name, dir, real });
           if (!inside(real)) {
             console.error(`task-close-check: skipped ${e.name}: outside the items root`);
             continue;
@@ -605,7 +612,7 @@ async function complianceStep(work) {
 // The shipped settings of the metrics rule. KAIZEN_METRICS_GATE=<off|log|enforce|closer>[:<ISO time with offset>] replaces the
 // mode and, after the colon, the start time of the rule (`since`). The start time, shipped or replaced, counts only for an item
 // that has no baseline yet: it goes into the baseline of that item, and an item that has one keeps the start written there.
-const METRICS_GATE = { mode: 'enforce', since: '2026-12-28T22:45:00-05:00' };
+const METRICS_GATE = { mode: 'enforce', since: '2026-12-29T00:00:00-05:00' };
 const GATE_VALUE = /^(off|log|enforce|closer)(?::(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})))?$/;
 // { mode, since }, or null when the rule is off. A value that cannot be used is one line and the shipped settings.
 function metricsGate() {
@@ -649,10 +656,12 @@ function turnedDone(board, cols, idOf, edits) {
 
 // The id as a whole word: `T1a` and `T1-b` do not name `T1`.
 const wordOf = (id) => new RegExp(`(?<![A-Za-z0-9_-]|[A-Za-z0-9]\\.)${id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![A-Za-z0-9_-]|\\.[A-Za-z0-9])`);
-// Whether a call that names the board, the ledger or the metrics tool also names the id as a whole word.
-function namedInCalls(id) {
+// The tools that only read. Such a call, like a shell command that only reads, is no work on a row.
+const READ_TOOLS = ['Read', 'Grep', 'Glob'];
+// Whether one of the calls names the id as a whole word.
+function namedIn(calls, id) {
   const word = wordOf(id);
-  return boardCalls.some((call) => word.test(call));
+  return calls.some((call) => word.test(call));
 }
 
 // The items the metrics rule judged, each with the ids it has in scope, for the close steps.
@@ -676,7 +685,9 @@ async function metricsStep() {
     const { errorText, metricsGaps, shellWord } = await import('../../tools/compliance/compliance.mjs');
     const { boardId, boardIds, inScope, stopBaseline } = await import('../../tools/metrics/baseline.mjs');
     const tool = path.join(hookRoot, 'tools', 'metrics', 'metrics.mjs');
-    const steps = gate.mode === 'closer' ? await import('../../tools/compliance/close-steps.mjs') : undefined;
+    const steps = await import('../../tools/compliance/close-steps.mjs');
+    const closer = gate.mode === 'closer';
+    const work = boardCalls.filter((call) => !READ_TOOLS.includes(call.tool) && !(call.shell !== undefined && steps.readsOnly(call.shell)));
     for (const place of sessionItems) {
       const { dir, name, real } = place;
       try {
@@ -706,21 +717,23 @@ async function metricsStep() {
         const turned = turnedDone(board, cols, idOf, edits);
         const item = { place, cols, ledger, turned, turnedNew: turnedDone(board, cols, idOf, edits.filter((e) => newEdits.has(e))), ids: [] };
         judged.push(item);
-        const commands = steps?.commandsOfItem(shellRuns, place, sessionItems, itemNames);
+        // The calls of this item alone: every one for the named rule, the shell commands for the closer mode.
+        const ofItem = (runs) => steps.commandsOfItem(runs, place, allItems, itemNames);
+        const [named, commands] = closer ? [[], ofItem(shellRuns)] : [ofItem(work), []];
         for (const [id, doneRows] of done) {
           if (!inScope(id, { count: doneRows, baseline, ledger })) continue;
           item.ids.push(id);
           const reopened = Object.hasOwn(baseline.reopened, id) ? baseline.reopened[id] : undefined;
           const gaps = metricsGaps(dir, id, { ledger, tool, doneRows, reopened, boardIds: onBoard });
           if (!gaps.length) continue;
-          // Without the transcript nothing says who worked on the row.
-          const mine = !transcriptError && (steps
-            ? steps.closedBySession({ id, word: wordOf(id), ledger, start: startedAt, turned, commands })
-            : turned.has(id) || namedInCalls(id));
-          const refused = mine && gate.mode !== 'log';
+          // How the session owns the row: without the transcript nothing says who worked on it.
+          let owned = 'unknown';
+          if (!transcriptError && closer) owned = steps.closedBySession({ id, word: wordOf(id), ledger, start: startedAt, turned, commands }) ? 'closed' : 'none';
+          else if (!transcriptError) owned = turned.has(id) ? 'edit' : namedIn(named, id) ? 'named' : 'none';
+          const refused = gate.mode !== 'log' && owned !== 'none' && owned !== 'unknown';
           for (const gap of gaps) {
             const message = `task-close-check: metrics of ${shellWord(id)} in ${shellWord(name)} missing: ${gap}`;
-            logRefusal(gate.mode, name, id, 'metrics', message, judgedAs(refused));
+            logRefusal(gate.mode, name, id, 'metrics', message, { ...judgedAs(refused), owned });
             if (refused) metricsRefusals.push(message);
           }
         }
@@ -788,7 +801,7 @@ async function closeStepLines() {
     const tasks = [];
     for (const { place, cols, ledger, turned, turnedNew, ids } of judged) {
       const { dir } = place;
-      const ofItem = (runs) => steps.commandsOfItem(runs, place, sessionItems, itemNames);
+      const ofItem = (runs) => steps.commandsOfItem(runs, place, allItems, itemNames);
       const commands = ofItem(shellRuns);
       const closed = ids.filter((id) => steps.closedBySession({ id, word: wordOf(id), ledger, start: startedAt, turned, commands }));
       if (!closed.length) continue;

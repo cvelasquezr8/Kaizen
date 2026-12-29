@@ -65,10 +65,10 @@ export function closedByShell(commands, word) {
   });
 }
 
-// The commands that may have closed a task of this item. A command that names item folders speaks of those; one that names
-// none is read from its working folder when that is inside the folder of an item of the session.
-// runs: [{ command, cwd }]. item and items: the judged item and those of the session, { name, dir, real }. names: the name of
-// every item folder.
+// The commands that speak of this item. A command that names item folders speaks of those; one that names none is read from
+// its working folder when that is inside the folder of an item.
+// runs: [{ command, cwd }], command being the text of the call. item and items: the judged item and every item folder under
+// the items root, { name, dir, real }. names: their names.
 export function commandsOfItem(runs, item, items, names) {
   // The paths are compared as written: a session holds thousands of calls, and the items may stand on a slow share.
   const holds = (i, cwd) => [i.dir, i.real].some((folder) => isInside(cwd, folder, { real: false }));

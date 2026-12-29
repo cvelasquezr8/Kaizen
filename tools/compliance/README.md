@@ -72,6 +72,8 @@ Binding: the task row names what the close delivers in exactly one `delivered: <
 
 The parser is `readBlock(text, name, fields)`, exported by this tool and also used by the close hook for the `kaizen-close` record (an optional fourth argument names fields that may be absent; the record's `tier` is one): a fence line is exactly three backticks (plus the name for the opener; trailing spaces and a CR are allowed), only the last opener counts, and an unclosed fence, a malformed line, an unknown, repeated or missing field and a value its rule rejects are errors.
 
+A gap that quotes what an audit report says (a field name or value of its gate block, its blockers, a source or finding id of its findings block) writes it through the exported `reportValue(text)`, as a gap may be read as an instruction: a plain value (at most 65 characters, only letters, digits and `.` `_` `-` `:`, in a list joined by `,` or `;` with at most one space after) is printed as it is; anything else is quoted on one line, cut to 40 characters, with each character a shell reads written as its code. The `kaizen-close` record is the session's own text and keeps its values.
+
 ## Findings block
 
 A verdicts file, `audits/<id>-verdicts-r<n>.md`, ends with the list of the round's merged findings, which the close gate turns into ledger rows:

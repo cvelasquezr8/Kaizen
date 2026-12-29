@@ -2081,8 +2081,8 @@ function metricsWorld(t, { rows = [mrow('T1', 'done')], ledger = [], name = ALPH
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   return { ...w, dir, home, status: path.join(dir, 'STATUS.md'), kaizenRoot: stubRoot(t), log: path.join(home, 'logs', 'compliance.jsonl') };
 }
-// A shell call that names the id and one of the three files the rule looks for.
-const named = (id, file = 'STATUS.md') => toolUse('Bash', { command: `grep -n "${id}" ${file}` });
+// A shell call that may write and names the id and one of the three files the rule looks for.
+const named = (id, file = 'STATUS.md') => toolUse('Bash', { command: `node board.mjs ${file} "${id}" pending` });
 const saved = toolUse('mcp__engram__mem_save', { title: 'x' });
 const editOf = (w, old, text) => toolUse('Edit', { file_path: w.status, old_string: old, new_string: text });
 // The same edit with its result entry, which holds the changed lines.
@@ -2103,7 +2103,7 @@ function runMetrics(w, calls = [named('T1')], { gate = 'enforce', env = {}, hook
 }
 const metricsLog = (w) => complianceLog(w).filter((x) => x.check === 'metrics').map(({ time, ...rest }) => rest);
 // refused: whether that Stop refused the session for the row; a row of no task refuses nobody.
-const metricsRow = (mode, detail, id = 'T1', refused = mode !== 'log') => ({ mode, item: ALPHA, task: id, check: 'metrics', detail, session: 'sess-1', refused });
+const metricsRow = (mode, detail, id = 'T1', refused = mode !== 'log', owned = refused || mode === 'log' ? 'named' : 'none') => ({ mode, item: ALPHA, task: id, check: 'metrics', detail, session: 'sess-1', refused, ...(id === '-' ? {} : { owned }) });
 const refusedWith = (r, lines) => {
   assert.equal(r.status, 2, r.stderr);
   assert.equal(r.stdout, '');
@@ -2113,7 +2113,7 @@ const refusedWith = (r, lines) => {
 test('metrics gate: a done row with only a session row exits 2 with the estimate and audit gaps, in order, and the last line', (t) => {
   const w = metricsWorld(t);
   refusedWith(runMetrics(w, [editOf(w, mrow('T1', 'pending'), mrow('T1', 'done')), saved]), bothGaps(w));
-  assert.deepEqual(metricsLog(w), [metricsRow('enforce', noEstimate(w)), metricsRow('enforce', noAudit(w))]);
+  assert.deepEqual(metricsLog(w), [metricsRow('enforce', noEstimate(w), 'T1', true, 'edit'), metricsRow('enforce', noAudit(w), 'T1', true, 'edit')]);
 });
 
 test('metrics gate: a close row recorded by hand does not hide the gaps', (t) => {
@@ -2125,7 +2125,7 @@ test('metrics gate: a board written with no edit tool, named in a Bash call, is 
   const commands = [
     "cat <<'EOF' >> STATUS.md\nT1 done\nEOF",
     'node tools/metrics/metrics.mjs record . tdd task=T1 red=yes green=yes tests_added=1',
-    'grep -c T1. metrics/ledger.jsonl',
+    'grep -c T1. metrics/ledger.jsonl > count.txt',
   ];
   for (const command of commands) {
     const w = metricsWorld(t);
@@ -2382,11 +2382,11 @@ test('metrics gate: a start time on a day that does not exist is a bad value', (
 });
 
 test('metrics gate: a look-alike file name is not the board, the ledger or the tool', (t) => {
-  for (const command of ['node other-metrics.mjs --task T1', 'grep T1 mySTATUS.md.bak', 'grep T1 old-ledger.jsonl', 'grep T1 STATUS.md.orig', 'grep T1 board.STATUS.md', 'node metrics.mjs2 T1']) {
+  for (const command of ['node other-metrics.mjs --task T1', 'grep T1 mySTATUS.md.bak > found.txt', 'grep T1 old-ledger.jsonl > found.txt', 'grep T1 STATUS.md.orig > found.txt', 'grep T1 board.STATUS.md > found.txt', 'node metrics.mjs2 T1']) {
     const w = metricsWorld(t);
     silent(runMetrics(w, [toolUse('Bash', { command })]));
   }
-  for (const command of ['grep T1 items/x/STATUS.md', 'findstr T1 items\\x\\metrics\\ledger.jsonl', 'node "tools/metrics/metrics.mjs" T1', 'grep T1 in STATUS.md.']) {
+  for (const command of ['grep T1 items/x/STATUS.md > found.txt', 'findstr T1 items\\x\\metrics\\ledger.jsonl', 'node "tools/metrics/metrics.mjs" T1', 'grep T1 in STATUS.md. > found.txt']) {
     const w = metricsWorld(t);
     refusedWith(runMetrics(w, [toolUse('Bash', { command })]), bothGaps(w));
   }
@@ -3087,7 +3087,7 @@ test('measure gate: a task with every row but the measure is refused with the co
   const w = measureWorld(t, [ledgerRow('close', 'T1')]);
   // A Codex report with no codex row would make the measure command ask for that row.
   fs.rmSync(path.join(w.dir, 'audits', 'T1-codex.md'));
-  refusedWith(runMetrics(w), [noMeasure(w), METRICS_LAST]);
+  refusedWith(runMetrics(w, [named('T1')], { gate: `enforce:${START}` }), [noMeasure(w), METRICS_LAST]);
   assert.deepEqual(metricsLog(w), [metricsRow('enforce', noMeasure(w))]);
   // The printed line clears the gap. Its home is a fixture with no transcript, so the row holds that as its reason.
   const ran = runWithNoTranscript(t, noMeasure(w).split(': run ')[1]);
@@ -3097,7 +3097,7 @@ test('measure gate: a task with every row but the measure is refused with the co
 
 test('late rows: with a Codex report and no codex row the printed measure command asks for that row, or for a reason', (t) => {
   const w = measureWorld(t, [ledgerRow('close', 'T1')]);
-  refusedWith(runMetrics(w), [noMeasure(w), METRICS_LAST]);
+  refusedWith(runMetrics(w, [named('T1')], { gate: `enforce:${START}` }), [noMeasure(w), METRICS_LAST]);
   const command = noMeasure(w).split(': run ')[1];
   const before = fs.readFileSync(ledgerFile(w.dir), 'utf8');
   const refused = runWithNoTranscript(t, command);
@@ -3771,7 +3771,7 @@ test('plan step: a worker pane, the off switches, stop_hook_active and an unread
 
 // The mode that stops only the session that closed the task, by the rule the close steps use.
 const closerRun = (w, calls, options = {}) => runMetrics(w, calls, { gate: `closer:${START}`, ...options });
-const closerRows = (w, refused = true) => [metricsRow('closer', noEstimate(w), 'T1', refused), metricsRow('closer', noAudit(w), 'T1', refused)];
+const closerRows = (w, refused = true) => [noEstimate(w), noAudit(w)].map((gap) => metricsRow('closer', gap, 'T1', refused, refused ? 'closed' : 'none'));
 const shellClose = () => shellCall('node board.mjs STATUS.md T1 done');
 
 test('closer mode: a session that closed the task by a shell call is refused', (t) => {
@@ -4236,28 +4236,28 @@ test('closing call: one plan file that names two closed tasks is the plan of bot
 
 // With no variable set, the constant in the hook file says how the metrics rule ships: its mode and its start time, which an
 // item with no baseline gets. The times of these cases are fixed, one minute on each side of that start.
-const SHIPPED_SINCE = '2026-12-28T22:45:00-05:00';
+const SHIPPED_SINCE = '2026-12-29T00:00:00-05:00';
 const closedAt = (time) => at(time, ledgerRow('close', 'T1'));
 // The session turned the row of T1 to done, so it worked on it.
 const shippedRun = (w, options = {}) => runMetrics(w, [editOf(w, mrow('T1', 'pending'), mrow('T1', 'done')), saved], { gate: null, ...options });
 
 test('shipped gate: with no variable set, an owned incomplete task done after the start exits 2', (t) => {
-  const w = metricsWorld(t, { ledger: [closedAt('2026-12-28T22:46:00-05:00')] });
+  const w = metricsWorld(t, { ledger: [closedAt('2026-12-29T00:01:00-05:00')] });
   refusedWith(shippedRun(w), bothGaps(w));
-  assert.deepEqual(metricsLog(w), [metricsRow('enforce', noEstimate(w)), metricsRow('enforce', noAudit(w))]);
+  assert.deepEqual(metricsLog(w), [metricsRow('enforce', noEstimate(w), 'T1', true, 'edit'), metricsRow('enforce', noAudit(w), 'T1', true, 'edit')]);
   assert.equal(baselineOf(w).since, SHIPPED_SINCE);
 });
 
 test('shipped gate: with no variable set, a task the baseline exempts exits 0', (t) => {
   // Closed before the start and no later row: nothing was recorded then, and nothing is asked for now.
-  const w = metricsWorld(t, { ledger: [closedAt('2026-12-28T22:44:00-05:00')], measures: false });
+  const w = metricsWorld(t, { ledger: [closedAt('2026-12-28T23:59:00-05:00')], measures: false });
   silent(shippedRun(w));
   assert.deepEqual(metricsLog(w), []);
   assert.deepEqual(baselineOf(w), { since: SHIPPED_SINCE, done: { T1: 1 }, open: {}, reopened: {} });
 });
 
 test('shipped gate: KAIZEN_METRICS_GATE=off exits 0', (t) => {
-  const w = metricsWorld(t, { ledger: [closedAt('2026-12-28T22:46:00-05:00')] });
+  const w = metricsWorld(t, { ledger: [closedAt('2026-12-29T00:01:00-05:00')] });
   silent(shippedRun(w, { gate: 'off' }));
   assert.deepEqual(metricsLog(w), []);
 });
@@ -4292,4 +4292,137 @@ test('after the audit: a relative plan approved in the folder of its call, with 
   approvedList(w, [entryOf(`${slashed(w.base)}/sub/plan.md`)]);
   const call = shellIn(path.join(w.base, 'sub'), ESTIMATE);
   assert.deepEqual(context(runSteps(w, [opened, call, copyOf(call)])), []);
+});
+
+// Two items may hold a task of the same id: a call is work on the items it names, or else on the item whose folder it ran in.
+const sameIdWorld = (t) => { const w = metricsWorld(t); return { ...w, beta: betaWith(w, 'T1') }; };
+const agentBrief = (prompt) => toolUse('Agent', { description: 'work', prompt });
+const calledIn = (cwd, name, input) => JSON.stringify({ type: 'assistant', cwd, message: { role: 'assistant', content: [{ type: 'tool_use', name, input }] } });
+// The items the Stop refused, and how the session owns the row of each item, as the log tells it.
+const refusedItems = (r) => [...new Set([...r.stderr.matchAll(/ metrics of \S+ in (.+?) missing:/g)].map((m) => m[1]))].sort();
+const ownedBy = (w, item = ALPHA) => [...new Set(metricsLog(w).filter((x) => x.item === item).map((x) => `${x.owned} ${x.refused}`))];
+
+test('own item: a shell call, an Agent brief and an edit for one item refuse nothing in the other with the same id', (t) => {
+  const calls = [
+    ['named', () => shellCall('node board.mjs "001 - Alpha/STATUS.md" T1 pending')],
+    ['named', (w) => agentBrief(`Set T1 in ${w.status}`)],
+    ['named', (w) => toolUse('Write', { file_path: path.join(w.dir, 'notes.md'), content: 'T1: see STATUS.md' })],
+    ['edit', (w) => editOf(w, mrow('T1', 'pending'), mrow('T1', 'done'))],
+  ];
+  for (const [owned, call] of calls) {
+    const w = sameIdWorld(t);
+    refusedWith(runMetrics(w, [call(w), saved]), bothGaps(w));
+    assert.deepEqual(ownedBy(w), [`${owned} true`]);
+    assert.deepEqual(ownedBy(w, BETA), ['none false']);
+  }
+});
+
+test('own item: a call that names no item counts for the item whose folder it ran in, and one that names an item for that one', (t) => {
+  const write = 'node board.mjs STATUS.md T1 pending';
+  const cases = [
+    [BETA, (w) => shellIn(w.beta, write)],
+    [BETA, (w) => calledIn(path.join(w.beta, 'audits'), 'Agent', { prompt: 'Set T1 pending in STATUS.md' })],
+    [ALPHA, (w) => shellIn(w.dir, write)],
+    [BETA, (w) => shellIn(w.dir, `node board.mjs "${BETA}/STATUS.md" T1 pending`)],
+  ];
+  for (const [item, call] of cases) {
+    const w = sameIdWorld(t);
+    const r = runMetrics(w, [call(w)]);
+    assert.equal(r.status, 2, r.stderr);
+    assert.deepEqual(refusedItems(r), [item]);
+  }
+  // A call that names both items, or names none and ran in no item, counts for each.
+  for (const call of [(w) => shellIn(w.beta, `grep -l T1 "${ALPHA}/STATUS.md" "${BETA}/STATUS.md" > found.txt`), (w) => shellIn(w.base, write), () => shellCall(write)]) {
+    const w = sameIdWorld(t);
+    assert.deepEqual(refusedItems(runMetrics(w, [call(w)])), [ALPHA, BETA]);
+  }
+});
+
+test('own item: a call run in the folder of an item outside the session counts for that item alone, in every mode', (t) => {
+  for (const parent of ['', 'items-resolved']) {
+    const w = stepsWorld(t, { rows: [mrow('T1', 'done')] });
+    const gamma = w.item('003 - Gamma', { rows: [mrow('T1', 'done')], parent: path.join(w.root, parent) });
+    const call = shellIn(gamma, 'node board.mjs STATUS.md T1 done');
+    for (const gate of ['enforce', `closer:${START}`]) {
+      silent(runMetrics(w, [opened, call], { gate }));
+    }
+    assert.deepEqual(ownedBy(w), ['none false'], parent);
+    assert.deepEqual(context(runSteps(w, [opened, call])), [], parent);
+  }
+});
+
+test('own item: a read of the board is no work, and an Agent brief that names the task and the board still is', (t) => {
+  const reads = [
+    shellCall('grep -n "T1" STATUS.md'),
+    shellCall('cat STATUS.md | grep T1 2>/dev/null'),
+    shellCall('Get-Content STATUS.md | Select-String T1', 'PowerShell'),
+    toolUse('Read', { file_path: '/items/T1/STATUS.md' }),
+    toolUse('Grep', { pattern: 'T1', path: 'STATUS.md' }),
+    toolUse('Glob', { pattern: 'T1/STATUS.md' }),
+  ];
+  for (const call of reads) {
+    const w = metricsWorld(t);
+    silent(runMetrics(w, [call]));
+    assert.deepEqual(ownedBy(w), ['none false'], call);
+  }
+  for (const call of [agentBrief('Read STATUS.md and report on T1'), shellCall('grep -n T1 STATUS.md; node board.mjs STATUS.md T1 pending')]) {
+    const w = metricsWorld(t);
+    refusedWith(runMetrics(w, [...reads, call]), bothGaps(w));
+    assert.deepEqual(ownedBy(w), ['named true'], call);
+  }
+});
+
+test('own item: the log row of a gap says how the session owns the task', (t) => {
+  const edit = (w) => editOf(w, mrow('T1', 'pending'), mrow('T1', 'done'));
+  const brief = () => agentBrief('Read STATUS.md and report on T1');
+  const cases = [
+    ['edit true', (w) => [edit(w), brief()], 'enforce'],
+    ['edit false', (w) => [edit(w)], 'log'],
+    ['named false', () => [brief()], 'log'],
+    ['closed true', (w) => [opened, edit(w)], `closer:${START}`],
+    ['none false', () => [opened, brief()], `closer:${START}`],
+  ];
+  for (const [owned, calls, gate] of cases) {
+    const w = metricsWorld(t);
+    runMetrics(w, calls(w), { gate });
+    assert.deepEqual(ownedBy(w), [owned], gate);
+  }
+  const lost = metricsWorld(t);
+  runMetrics(lost, [], { input: { ...lost.input(), transcript_path: path.join(lost.base, 'gone.jsonl') } });
+  assert.deepEqual(ownedBy(lost), ['unknown false']);
+});
+
+test('own item: how the session owns the task is no part of the once-a-day key of a log row', (t) => {
+  const w = metricsWorld(t);
+  runMetrics(w, [agentBrief('Read STATUS.md and report on T1')], { gate: 'log' });
+  runMetrics(w, [editOf(w, mrow('T1', 'pending'), mrow('T1', 'done'))], { gate: 'log' });
+  assert.deepEqual(metricsLog(w).map((x) => x.owned), ['named', 'named']);
+});
+
+// A copy of what was sent to the model holds an edit of the board or a memory save again, on a later line.
+const stopWithCopy = (t, calls, copied) => {
+  const s = scenario(t, { rows: [done], reports: ['T1-validator.md', 'T1-codex.md'], calls });
+  const lines = fs.readFileSync(s.input.transcript_path, 'utf8').split('\n').filter(Boolean);
+  // The first line is the message of the user, so the n-th call stands at line n.
+  fs.appendFileSync(s.input.transcript_path, `${copyOf(lines[copied])}\n`);
+  return { s, r: run(s.input) };
+};
+
+test('own item: a copy of the board edit after the memory save asks for no second save', (t) => {
+  silent(stopWithCopy(t, ['edit', 'save'], 1).r);
+});
+
+test('own item: a copy of a memory save older than the board edit is no save of that edit', (t) => {
+  const { s, r } = stopWithCopy(t, ['save', 'edit'], 1);
+  assert.equal(r.status, 2, r.stderr);
+  assert.ok(rawLines(r).includes(`${s.status}: no mcp__engram__mem_save call after the last STATUS.md edit`), r.stderr);
+});
+
+test('own item: the id of a sealed finding is shown by the rule for a report value', (t) => {
+  const id = `U${'1'.repeat(70)}`;
+  const w = gateWorld(t, { reports: { ...BOTH, 'T1-verdicts-r1.md': verdicts(`${id} CONFIRMED validator:F2`) } });
+  appendLedger(w, auditRow('validator', 1));
+  const r = runGate(w);
+  assert.equal(r.status, 2, r.stderr);
+  assert.ok(gateOnly(r).includes(refusedLine('T1', `the ledger already holds audit rows for round 1 without finding '${id.slice(0, 40)}'`)), r.stderr);
 });
