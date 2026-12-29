@@ -493,3 +493,117 @@ test('a file where the plan needs a folder stops it before any write and names b
   assert.equal(u.code, 0, u.out + u.err);
   assert.equal(read(`${target}/agents`), 'mine\r\n');
 });
+
+// ---- the store of the hooks, scripts and skills of one project ----
+// A store with a registry of two projects, the files of one item and the empty working folder.
+function storeIn(store, registry) {
+  const projects = ['alpha', 'beta'].map((id) => ({ id, roots: [path.resolve(tmp(), id)], gitDirs: [], items: [] }));
+  write(`${store}/registry.json`, registry ?? JSON.stringify({ version: 1, projects }));
+  write(`${store}/alpha/hooks/note/note.mjs`, 'process.exit(0);\r\n');
+  fs.mkdirSync(`${store}/.work`);
+  return store;
+}
+const aboutStore = (out) => out.split('\n').filter((l) => l.includes('kaizen/projects'));
+
+test('uninstall keeps the project store, names it with its number of projects and changes no byte; an install says nothing about it', async () => {
+  const root = sharedRoot();
+  const { target } = profile();
+  const run = (second, ...args) => step(root, ['--target', target, '--no-tools', ...args], second);
+  assert.equal((await run(0, '--yes')).code, 0);
+  const store = storeIn(`${target}/kaizen/projects`);
+  const before = snap(store, true);
+  for (const r of [await run(1, '--plan'), await run(2, '--yes')]) {
+    assert.equal(r.code, 0, r.out + r.err);
+    assert.deepEqual(aboutStore(r.out), []);
+  }
+  for (const [second, mode] of [[3, '--plan'], [4, '--yes']]) {
+    const r = await run(second, '--uninstall', mode);
+    assert.equal(r.code, 0, r.out + r.err);
+    assert.deepEqual(aboutStore(r.out), ['keep kaizen/projects (2 projects)'], mode);
+    assert.deepEqual(snap(store, true), before, mode);
+  }
+  assert.ok(!fs.existsSync(`${target}/kaizen/manifest.json`), 'the uninstall ran');
+
+  const other = profile().target;
+  assert.equal((await step(root, ['--target', other, '--no-tools', '--yes'], 0)).code, 0);
+  for (const mode of ['--plan', '--yes']) assert.deepEqual(aboutStore((await step(root, ['--target', other, '--no-tools', '--uninstall', mode], 1)).out), [], mode);
+});
+
+test('uninstall keeps a store whose registry cannot be read, and one that is a link, without a number it cannot tell', async () => {
+  const root = sharedRoot();
+  const outside = storeIn(`${tmp()}/elsewhere`);
+  const cases = [
+    ['not JSON', (at) => storeIn(at, 'not json'), /^keep kaizen\/projects$/],
+    ['no registry', (at) => { storeIn(at); fs.rmSync(`${at}/registry.json`); }, /^keep kaizen\/projects$/],
+    ['a link', (at) => fs.symlinkSync(outside, at, 'junction'), /^keep kaizen\/projects \(2 projects\)$/],
+  ];
+  for (const [name, make, line] of cases) {
+    const { target } = profile();
+    const run = (second, ...args) => step(root, ['--target', target, '--no-tools', ...args], second);
+    assert.equal((await run(0, '--yes')).code, 0);
+    make(`${target}/kaizen/projects`);
+    const before = [snap(`${target}/kaizen/projects`, true), snap(outside, true)];
+    const r = await run(1, '--uninstall', '--yes');
+    assert.equal(r.code, 0, `${name}: ${r.out}${r.err}`);
+    assert.equal(aboutStore(r.out).length, 1, `${name}: ${r.out}`);
+    assert.match(aboutStore(r.out)[0], line, name);
+    assert.deepEqual([snap(`${target}/kaizen/projects`, true), snap(outside, true)], before, name);
+    assert.equal(fs.lstatSync(`${target}/kaizen/projects`).isSymbolicLink(), name === 'a link', name);
+  }
+});
+
+// The manual uninstall of the README, run as it stands in the file.
+function manualUninstall(home) {
+  const readme = read(`${REPO}/README.md`).replace(/\r\n/g, '\n');
+  const open = readme.indexOf('```bash\n', readme.indexOf('\n## Uninstall\n')) + 8;
+  const block = readme.slice(open, readme.indexOf('\n```', open) + 1);
+  const r = spawnSync('bash', ['-c', `KAIZEN_ROOT="${REPO}"\nTARGET="${home}/.claude"\n${block}`], { encoding: 'utf8', cwd: home, env: { ...process.env, HOME: home, USERPROFILE: home } });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  return r.stdout.trimEnd().split('\n').at(-1);
+}
+const installedBits = (kaizen) => {
+  for (const rel of ['manifest.json', 'guards.json', 'hooks/a/a.mjs', 'logs/runs.jsonl', 'backups/1/settings.json']) write(`${kaizen}/${rel}`, '{}\r\n');
+};
+
+test('the manual uninstall of the README deletes the kaizen folder but the project store, and says that it stays', () => {
+  const home = tmp();
+  const kaizen = `${home}/.claude/kaizen`;
+  installedBits(kaizen);
+  const before = snap(storeIn(`${kaizen}/projects`), true);
+  assert.match(manualUninstall(home), /^Kaizen removed from .*kaizen[\\/]projects stays/);
+  assert.deepEqual(fs.readdirSync(kaizen), ['projects']);
+  assert.deepEqual(snap(`${kaizen}/projects`, true), before);
+});
+
+test('the manual uninstall of the README deletes the whole kaizen folder when there is no project store', () => {
+  const home = tmp();
+  installedBits(`${home}/.claude/kaizen`);
+  assert.equal(manualUninstall(home), `Kaizen removed from ${home}/.claude`);
+  assert.ok(!fs.existsSync(`${home}/.claude/kaizen`));
+});
+
+test('the manual uninstall of the README leaves a project store that is a link as it is and does not follow it', () => {
+  const home = tmp();
+  const kaizen = `${home}/.claude/kaizen`;
+  installedBits(kaizen);
+  const outside = storeIn(`${tmp()}/elsewhere`);
+  const before = snap(outside, true);
+  fs.symlinkSync(outside, `${kaizen}/projects`, 'junction');
+  assert.match(manualUninstall(home), /kaizen[\\/]projects stays/);
+  assert.deepEqual(fs.readdirSync(kaizen), ['projects']);
+  assert.ok(fs.lstatSync(`${kaizen}/projects`).isSymbolicLink());
+  assert.deepEqual(snap(outside, true), before);
+});
+
+test('the manual uninstall of the README removes only the link when the kaizen folder is one, and touches nothing behind it', () => {
+  const home = tmp();
+  const elsewhere = `${tmp()}/kaizen`;
+  installedBits(elsewhere);
+  storeIn(`${elsewhere}/projects`);
+  const before = snap(elsewhere, true);
+  fs.mkdirSync(`${home}/.claude`);
+  fs.symlinkSync(elsewhere, `${home}/.claude/kaizen`, 'junction');
+  assert.equal(manualUninstall(home), `Kaizen removed from ${home}/.claude`);
+  assert.equal(fs.lstatSync(`${home}/.claude/kaizen`, { throwIfNoEntry: false }), undefined);
+  assert.deepEqual(snap(elsewhere, true), before);
+});

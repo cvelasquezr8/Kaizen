@@ -141,7 +141,7 @@ The guards catch common mistakes of a cooperative agent. They are not a sandbox:
 | Lessons | Keeps what went wrong and the evidence that the fix helps, in [`lessons/`](lessons/README.md). | Guided |
 | Skill evaluation | Compares results with and without a skill. It makes paid model calls. | Guided |
 | Rule retirement | Reviews old rules on a schedule and retires the ones that no longer help. | Planned |
-| Project hooks and skills | Creates hooks and skills that stay local to one project. | Planned |
+| Project hooks and skills | Keeps hooks, scripts and skills local to one project: once you add one ([`tools/project`](tools/project/README.md)), its hooks run by themselves there and its scripts and skills are listed to the session. | Active |
 
 ### Installation and control
 | Function | What it does | Status |
@@ -269,7 +269,7 @@ node checks/liveness.mjs; echo "liveness exit $?"
 
 For a project-scope install add `--home "<project>"` to both commands; without it they check `~/.claude`.
 
-- Doctor: healthy is every item `OK`, with `MISSING` only for adapters you did not install (each line names its fallback; see Adapters). Exit 0 is healthy. Exit 5 means a required external tool is missing or broken (its `BROKEN` line names it; run step 5 again). Exit 4 means the only `BROKEN` items are `liveness` or `start-context`, and it also hides any `UNKNOWN` item, so read every line: the install is fine only when no item is `UNKNOWN` and, if `liveness` is `BROKEN`, every liveness component is `DORMANT` (a fresh machine has no session transcripts yet). A `start-context` line over its budget is not fixed by an install step: see what loads with `/context` and take out what is not needed. `instructions-core` is `UNKNOWN` until a session has started with the core, so run the doctor again in the new session below. Exit 3 means an item is `UNKNOWN` (a file or the Claude Code version could not be read). Exit 1 means an item is `BROKEN`: run step 5 again and read the line.
+- Doctor: healthy is every item `OK`, with `MISSING` only for adapters you did not install (each line names its fallback; see Adapters). Exit 0 is healthy. Exit 5 means a required external tool is missing or broken (its `BROKEN` line names it; run step 5 again). Exit 4 means the only `BROKEN` items are `liveness`, `start-context`, `schedule` or `project-store`, and it also hides any `UNKNOWN` item, so read every line: the install is fine only when no item is `UNKNOWN` and, if `liveness` is `BROKEN`, every liveness component is `DORMANT` (a fresh machine has no session transcripts yet). A `start-context` line over its budget is not fixed by an install step: see what loads with `/context` and take out what is not needed. `instructions-core` is `UNKNOWN` until a session has started with the core, so run the doctor again in the new session below. Exit 3 means an item is `UNKNOWN` (a file or the Claude Code version could not be read). Exit 1 means an item is `BROKEN`: run step 5 again and read the line.
 - Liveness: on a fresh machine most components are `DORMANT` (no run recorded yet) and it exits 1. They turn `OK` once sessions use them. `BROKEN` (a hook that failed, timed out or is not wired) needs a fix; `DORMANT` only needs use.
 - Start a new session in the folder where Kaizen should be active. `MSYS_NO_PATHCONV=1 claude -p "/context"` must list your `CLAUDE.md` (with the core block) and the Kaizen skills.
 
@@ -409,7 +409,7 @@ Run the doctor at the end of the install. It only reads, never writes: core bloc
 node "$KAIZEN_ROOT/checks/doctor.mjs"                     # user scope; for project scope add --home "<project>"
 ```
 
-One line per item: `OK`, `BROKEN` (fix it by running that install step again; a `start-context` line over its budget is not fixed by an install step: see what loads with `/context` and take out what is not needed), `UNKNOWN` (the file could not be read or parsed) or `MISSING` (an adapter that is absent, with its fallback; never an error). Exit `0` when nothing is BROKEN or UNKNOWN, `1` when any item is BROKEN, `4` when `liveness` or `start-context` are the only BROKEN items, `3` when none is BROKEN but any is UNKNOWN. `--home <dir>` is the folder that holds `.claude` and `.claude.json` (default: your home folder); `--kaizen <dir>` is the clone to compare with (default: this one); `--project <dir>` also reads `<dir>/.mcp.json` for the MCP servers (a project entry overrides the user entry of the same name). `node --test checks/doctor.test.mjs` runs it against scratch profiles.
+One line per item: `OK`, `BROKEN` (fix it by running that install step again; a `start-context` line over its budget is not fixed by an install step: see what loads with `/context` and take out what is not needed; under a `project-store` line each problem says what to do), `UNKNOWN` (the file could not be read or parsed) or `MISSING` (an adapter that is absent, with its fallback; never an error). Exit `0` when nothing is BROKEN or UNKNOWN, `1` when any item is BROKEN, `4` when `liveness` or `start-context` or `schedule` or `project-store` are the only BROKEN items, `3` when none is BROKEN but any is UNKNOWN. `--home <dir>` is the folder that holds `.claude` and `.claude.json` (default: your home folder); `--kaizen <dir>` is the clone to compare with (default: this one); `--project <dir>` also reads `<dir>/.mcp.json` for the MCP servers (a project entry overrides the user entry of the same name). `node --test checks/doctor.test.mjs` runs it against scratch profiles.
 
 ## macOS
 Not walked through on macOS yet. The steps should be the same with the macOS paths, but treat them as untested.
@@ -448,9 +448,9 @@ MSYS_NO_PATHCONV=1 claude -p "/context"
 To test a project-scope install in isolation, run `claude -p` with `--setting-sources project` from a folder outside your home folder. Claude Code also reads `CLAUDE.md` files in parent folders, so a test folder under your home folder picks up `~/.claude/CLAUDE.md`.
 
 ## Uninstall
-If you installed with the installer, use `node tools/install/install.mjs --uninstall --yes` instead (add the `--target` you installed with, if any). The script below is only for the manual install: it deletes the `kaizen` folder, where the installer keeps its backups.
+If you installed with the installer, use `node tools/install/install.mjs --uninstall --yes` instead (add the `--target` you installed with, if any). The script below is only for the manual install: it deletes what is in the `kaizen` folder, where the installer keeps its backups, but never `kaizen/projects`, the store of your project hooks, scripts and skills.
 
-Use the same `KAIZEN_ROOT` and `TARGET` as the install. For `CLAUDE.md` and `settings.json`, the newest install backup is restored when one exists. Without a backup (the file did not exist before the install), the core block and the Kaizen hook entries are removed and the rest is kept. Kaizen skill folders are removed (and `skills/` itself when it is left empty), your backed-up skills are put back, and `$TARGET/kaizen` is deleted.
+Use the same `KAIZEN_ROOT` and `TARGET` as the install. For `CLAUDE.md` and `settings.json`, the newest install backup is restored when one exists. Without a backup (the file did not exist before the install), the core block and the Kaizen hook entries are removed and the rest is kept. Kaizen skill folders are removed (and `skills/` itself when it is left empty), your backed-up skills are put back, and `$TARGET/kaizen` is deleted. When `$TARGET/kaizen/projects` is there, it stays (a link stays as it is and is not followed), everything else in `$TARGET/kaizen` is deleted, and the last line says so. When `$TARGET/kaizen` is itself a link, only the link goes and nothing in the folder it leads to is touched.
 
 ```bash
 node -e '
@@ -477,8 +477,11 @@ for (const n of fs.readdirSync(path.join(root, "skills"))) fs.rmSync(path.join(t
 const sb = newest("skills");
 if (sb) for (const n of fs.readdirSync(path.join(t, sb))) fs.cpSync(path.join(t, sb, n), path.join(t, "skills", n), { recursive: true });
 const sd = path.join(t, "skills"); if (fs.existsSync(sd) && !fs.readdirSync(sd).length) fs.rmdirSync(sd);
-fs.rmSync(path.join(t, "kaizen"), { recursive: true, force: true });
-console.log("Kaizen removed from " + t);' "$KAIZEN_ROOT" "$TARGET"
+const k = path.join(t, "kaizen"), store = path.join(k, "projects");
+const kept = !fs.lstatSync(k, { throwIfNoEntry: false })?.isSymbolicLink() && fs.lstatSync(store, { throwIfNoEntry: false });
+if (kept) for (const n of fs.readdirSync(k)) { if (n !== "projects") fs.rmSync(path.join(k, n), { recursive: true, force: true }); }
+else fs.rmSync(k, { recursive: true, force: true });
+console.log("Kaizen removed from " + t + (kept ? "; " + store + " stays: it holds your project hooks, scripts and skills" : ""));' "$KAIZEN_ROOT" "$TARGET"
 ```
 
 The backups stay in place; delete them yourself once you are happy.

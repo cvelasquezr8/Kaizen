@@ -819,6 +819,52 @@ describe('project', { concurrency: 8 }, () => {
     assert.deepEqual(s.registry(), { version: 1, projects: [] });
   });
 
+  test('remove takes the folders an item leaves empty, of its type and of its project, and leaves one that holds something', async () => {
+    const s = scratch();
+    const project = await s.linked();
+    const script = (name) => write(path.join(s.dir, `${name}.sh`), CLEAN);
+    for (const name of ['x', 'y']) ok(await s.add(project, 'script', name, script(name)));
+    ok(await s.add(project, 'skill', 'notes', s.from('k', { 'SKILL.md': SKILL })));
+    const there = (...parts) => fs.existsSync(path.join(s.store, 'a', ...parts));
+    const remove = async (name, opts) => {
+      const r = ok(await s.run(['remove', '--id', 'a', '--name', name], opts));
+      assert.match(r.out, /^REMOVED \w+ \w+ of project a\r?\n$/);
+      assert.equal(r.err, '');
+    };
+    await remove('x');
+    assert.ok(there('scripts', 'y'));
+    await remove('y');
+    assert.ok(!there('scripts') && there('skills', 'notes'));
+    await remove('notes');
+    assert.ok(!there());
+    // What holds something else stays, and so does a folder that cannot go: neither is told.
+    ok(await s.add(project, 'script', 'x', script('x')));
+    write(path.join(s.store, 'a', 'scripts', 'stray.txt'), 'x');
+    await remove('x');
+    assert.ok(there('scripts', 'stray.txt'));
+    fs.rmSync(path.join(s.store, 'a', 'scripts', 'stray.txt'));
+    ok(await s.add(project, 'script', 'x', script('x')));
+    await remove('x', { preload: `fs.rmdirSync = () => { throw Object.assign(new Error('in use'), { code: 'EBUSY' }); };` });
+    assert.ok(there('scripts') && !there('scripts', 'x'));
+  });
+
+  test('remove of a project takes its folder when it is empty, and leaves one that is not and a link', async () => {
+    const s = scratch();
+    for (const id of ['a', 'b', 'c']) await s.linked(id);
+    folder(s.store, 'a');
+    write(path.join(s.store, 'b', 'stray.txt'), 'x');
+    const outside = folder(s.dir, 'outside');
+    junction(outside, path.join(s.store, 'c'));
+    for (const id of ['a', 'b', 'c']) {
+      const r = ok(await s.run(['remove', '--id', id]));
+      assert.equal(r.out.trim(), `REMOVED project ${id}`);
+      assert.equal(r.err, '');
+    }
+    assert.ok(!fs.existsSync(path.join(s.store, 'a')));
+    assert.ok(fs.existsSync(path.join(s.store, 'b', 'stray.txt')));
+    assert.ok(fs.lstatSync(path.join(s.store, 'c')).isSymbolicLink() && fs.existsSync(outside));
+  });
+
   test('remove takes the record out before it deletes the folder', async () => {
     const s = scratch();
     const project = await s.linked();

@@ -10,7 +10,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { sensitiveKind } from '../../hooks/lib/path-policy.mjs';
-import { EVENTS, NAME, TYPES, commonDirOf, folderKey, formProblem, itemDir, itemState, projectOf, readRegistry, realPath, storeDir } from '../../hooks/lib/project-store.mjs';
+import { EVENTS, NAME, TYPES, commonDirOf, folderKey, formProblem, gitAbove, itemDir, itemState, projectOf, readRegistry, realPath, storeDir } from '../../hooks/lib/project-store.mjs';
 import { tokenClass } from '../../hooks/lib/token-shapes.mjs';
 import { workerPane } from '../../hooks/lib/worker-role.mjs';
 import { sleep, withLock, writeAtomic } from '../memcheck/ramqueue.mjs';
@@ -77,15 +77,9 @@ function gitFolderOf(folder) {
 function writableStore() {
   if (workerPane()) throw new Refused('a worker pane does not change the project store; ask for it in the main session');
   const store = storeDir();
-  const real = realPath(store);
-  if (!real) throw new Refused(`the store ${store} cannot be resolved; repair the link on the way to it`);
-  // As named and as it really lies: git takes a folder reached through a link for part of the tree around the link.
-  for (const start of [path.resolve(store), real]) {
-    for (let at = start; ; at = path.dirname(at)) {
-      if (present(path.join(at, '.git'))) throw new Refused(`the store ${store} cannot be used while its folder is inside a git tree (${at} holds a .git), where it could be uploaded`);
-      if (path.dirname(at) === at) break;
-    }
-  }
+  if (!realPath(store)) throw new Refused(`the store ${store} cannot be resolved; repair the link on the way to it`);
+  const at = gitAbove(store);
+  if (at) throw new Refused(`the store ${store} cannot be used while its folder is inside a git tree (${at} holds a .git), where it could be uploaded`);
   return store;
 }
 
@@ -398,6 +392,14 @@ function add({ project: dir, type, name, from, quote, event, matcher, timeout })
 
 // ---- remove, list, check ----
 
+// A folder that a removal leaves empty goes too, as nothing records it any more. A plain rmdir of a real folder: one that holds
+// something, is a link or cannot go stays, and nothing is said.
+function dropEmpty(...folders) {
+  for (const folder of folders) {
+    try { if (fs.lstatSync(folder).isDirectory()) fs.rmdirSync(folder); } catch { /* not empty, not there or in use */ }
+  }
+}
+
 function remove({ id, name }) {
   if (!id) throw new Usage('remove needs --id');
   const store = writableStore();
@@ -414,6 +416,7 @@ function remove({ id, name }) {
     if (name === undefined) {
       if (project.items.length) throw new Refused(`project ${id} still has items; remove each one with --name first (list shows them)`);
       save(projects.filter((p) => p !== project));
+      dropEmpty(path.join(store, id));
       return console.log(`REMOVED project ${id}`);
     }
     const item = project.items.find((i) => i.name === name);
@@ -427,6 +430,7 @@ function remove({ id, name }) {
     } catch (e) {
       throw new Refused(`the record is out, but the folder could not be deleted (${e.code ?? e.message}); delete ${dir} by hand`);
     }
+    dropEmpty(path.dirname(dir), path.join(store, id));
     console.log(`REMOVED ${item.type} ${name} of project ${id}`);
   });
 }

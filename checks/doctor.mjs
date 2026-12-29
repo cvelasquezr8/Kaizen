@@ -32,11 +32,16 @@
 // `schedule` runs checks/schedule.mjs from the Kaizen folder on the home: OK when every built scheduled function is in order,
 // BROKEN with one line per function that is not, UNKNOWN when its table cannot be read, BROKEN when the file is missing or
 // cannot be loaded (a broken install).
-// Exit:  1 any item BROKEN, else 5 when only required external tools are missing (besides liveness, start-context and schedule),
-//        else 4 when liveness, start-context or schedule are the only BROKEN items (components not live, sessions starting over
-//        budget, or scheduled functions not in order: the install still succeeds), else 3 any item UNKNOWN, else 0. 2 for a
-//        usage error. KAIZEN_NODE_VERSION replaces the node version (tests only). Nothing is written to the profile (the guard
-//        smoke input runs in a temporary folder that is removed).
+// `project-store` reads the store of the hooks, scripts and skills that belong to one project (<home>/.claude/kaizen/projects):
+// OK with the counts, or with none on this machine; BROKEN with one line per problem and what to do: a registry with a
+// problem or lost, a store inside a git tree, an item that is not as recorded, an entry nobody recorded, what a stopped write
+// left. It prints ids, types, names and states, never a path of a project, a quote or a file's content.
+// Exit:  1 any item BROKEN, else 5 when only required external tools are missing (besides liveness, start-context, schedule and
+//        project-store), else 4 when liveness, start-context, schedule or project-store are the only BROKEN items (components
+//        not live, sessions starting over budget, scheduled functions not in order, or a project store that is not in order: the
+//        install still succeeds), else 3 any item UNKNOWN, else 0. 2 for a usage error. KAIZEN_NODE_VERSION replaces the node
+//        version (tests only). Nothing is written to the profile (the guard smoke input runs in a temporary folder that is
+//        removed).
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -45,6 +50,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { resolveBin } from '../tools/codex-audit/codex-audit.mjs';
 import { loadManifest, meets, versionOf } from '../tools/install/deps.mjs';
 import { startContext } from './start-context.mjs';
+import { TYPES, gitAbove, itemState, readRegistry, storeDir } from '../hooks/lib/project-store.mjs';
 
 // Run from a git hook, the variables of that repository would send the git of the smoke runs there, and they commit. The
 // settings (GIT_CONFIG...) choose no repository and stay.
@@ -79,8 +85,8 @@ const claude = path.join(home, '.claude');
 
 const results = [];
 // fn returns [status, detail, extra lines printed under the item, soft]; any error it throws (a file that cannot be read)
-// makes the item UNKNOWN. A soft BROKEN item alone exits 4 (true: liveness, start-context, schedule) or 5 ('required': a
-// required tool is absent), not 1.
+// makes the item UNKNOWN. A soft BROKEN item alone exits 4 (true: liveness, start-context, schedule, project-store) or 5
+// ('required': a required tool is absent), not 1.
 function check(item, fn) {
   let r;
   try { r = fn(); } catch (e) { r = ['UNKNOWN', `cannot check: ${e.message}`]; }
@@ -465,6 +471,58 @@ check('pi', () => {
   return owned.length ? ['BROKEN', `the Kaizen manifest owns ${owned.length} path(s) under ~/.pi: ${listed(owned)}; the install must never touch it`] : ['OK', 'present and not touched by the Kaizen manifest'];
 });
 
+// The store of the hooks, scripts and skills of one project (tools/project writes it). Only the store is read: a recorded root or
+// git folder may lie on a share that does not answer. No link below the store is followed. BROKEN is no broken install.
+const WRITE_MAY_RUN_MS = 10 * 60 * 1000;
+check('project-store', () => {
+  const store = storeDir(home);
+  const none = ['OK', 'no project hooks, scripts or skills on this machine'];
+  if (!fs.statSync(store, { throwIfNoEntry: false })) return none;
+  const entries = (...parts) => fs.readdirSync(path.join(store, ...parts), { withFileTypes: true });
+  const top = entries();
+  if (top.every((e) => e.name === '.work' && e.isDirectory() && !entries(e.name).length)) return none;
+  const problems = [];
+  const { projects = [], missing, problem } = readRegistry(store);
+  // Without a registry the folders of items cannot be told from stray ones, and calling them unknown would advise deleting them.
+  const lost = missing && top.some((p) => p.isDirectory() && p.name !== '.work'
+    && entries(p.name).some((t) => t.isDirectory() && TYPES.some((type) => `${type}s` === t.name) && entries(p.name, t.name).length));
+  if (problem) problems.push(`registry: ${problem}; repair or move registry.json in the store by hand`);
+  if (lost) problems.push('registry: registry.json is missing while the store holds items; put it back, or move the store away and add each item again');
+  // The .git may be the owner's own repository, so nobody is told to take it away.
+  const tree = gitAbove(store);
+  if (tree) problems.push(`git: the store lies inside a git tree (${tree} holds a .git), where it could be uploaded; check that nothing of the store was committed there; tools/project writes nothing while it lies in it`);
+  for (const { id, items } of projects) {
+    for (const item of items) {
+      const state = itemState(store, id, item);
+      const advice = state === 'link' ? 'delete the link in the store by hand, then add it again'
+        : `add it again, or remove it: node tools/project/project.mjs remove --id ${id} --name ${item.name}`;
+      if (state !== 'ok') problems.push(`item ${id} ${item.type} ${item.name}: ${state}; ${advice}`);
+    }
+  }
+  const unknown = (rel, e) => problems.push(`unknown ${rel} (${e.isSymbolicLink() ? 'link' : e.isDirectory() ? 'folder' : 'file'}): not recorded; move it out of the store, or delete it`);
+  // A write that is running has such an entry too, so only an old one is told. It may be gone again by now.
+  const leftover = (...parts) => {
+    const stat = fs.lstatSync(path.join(store, ...parts), { throwIfNoEntry: false });
+    if (stat && Date.now() - stat.mtimeMs >= WRITE_MAY_RUN_MS) problems.push(`leftover ${parts.join('/')}: a write stopped here; keep any old version you need from it, then delete it`);
+  };
+  for (const e of top) {
+    if (e.name === 'registry.json') continue;
+    if (e.name === '.work' && e.isDirectory()) { for (const w of entries(e.name)) leftover(e.name, w.name); continue; }
+    if (/^registry\.json\.\d+\.tmp$/.test(e.name) && e.isFile()) { leftover(e.name); continue; }
+    if (problem || lost) continue;
+    const project = projects.find((p) => p.id === e.name);
+    if (!project || !e.isDirectory()) { unknown(e.name, e); continue; }
+    for (const t of entries(e.name)) {
+      const type = TYPES.find((x) => `${x}s` === t.name);
+      if (!type || !t.isDirectory()) { unknown(`${e.name}/${t.name}`, t); continue; }
+      // A recorded item is judged above, whatever stands in its place.
+      for (const i of entries(e.name, t.name)) if (!project.items.some((x) => x.type === type && x.name === i.name)) unknown(`${e.name}/${t.name}/${i.name}`, i);
+    }
+  }
+  if (problems.length) return ['BROKEN', `${problems.length} problem(s) in .claude/kaizen/projects, each line below says what to do`, problems, true];
+  return ['OK', `${projects.length} projects, ${projects.reduce((n, p) => n + p.items.length, 0)} items`];
+});
+
 // Loaded by path, so a clone without the check (or with one that cannot load) is a failing line and not a crash. It runs here,
 // before check() registers it, because check() is synchronous.
 let liveness = null;
@@ -498,7 +556,8 @@ check('schedule', () => {
 
 const printable = (l) => l.replace(/\p{Cc}/gu, '?');
 for (const r of results) console.log([`${r.status} ${r.item}: ${r.detail}`, ...r.extra].map(printable).join('\n'));
-// 5: a required external tool is absent and nothing else is hard-broken. 4: only liveness, the start context or the schedule
-// failed; components not live, sessions over budget or a function not run are no broken install, so the installer accepts it.
+// 5: a required external tool is absent and nothing else is hard-broken. 4: only liveness, the start context, the schedule or
+// the project store failed; components not live, sessions over budget, a function not run or a store that is not in order are
+// no broken install, so the installer accepts it.
 const broken = results.filter((r) => r.status === 'BROKEN');
 process.exitCode = broken.some((r) => !r.soft) ? 1 : broken.some((r) => r.soft === 'required') ? 5 : broken.length ? 4 : results.some((r) => r.status === 'UNKNOWN') ? 3 : 0;

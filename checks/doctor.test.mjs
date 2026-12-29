@@ -1474,3 +1474,208 @@ test('schedule: a table that cannot be read is UNKNOWN, exit 3, and none of its 
   assert.ok(!r.out.includes('secret-word'), r.out);
   assert.equal(r.code, 3, r.out);
 });
+
+// ---- project store ----
+const PROJECT_TOOL = `${REPO}/tools/project/project.mjs`;
+const QUOTE = 'the owner asked for it in this test';
+// The command refuses a worker pane, and the session that runs the tests may be one.
+const HOST_SESSION = /^(KAIZEN_ROLE|KAIZEN_PANE|CLAUDE_CONFIG_DIR|GIT_\w+)$/i;
+const storeOf = (home) => `${home}/.claude/kaizen/projects`;
+function projectCommand(home, ...args) {
+  const env = { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !HOST_SESSION.test(k))), HOME: home, USERPROFILE: home };
+  const r = spawnSync(process.execPath, [PROJECT_TOOL, ...args], { encoding: 'utf8', env });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+}
+
+// A store as the command leaves it: two projects, and in one of them a hook, a script and a skill. Made once, copied into each home.
+let built;
+function withStore(home = tmp()) {
+  if (!built) {
+    const first = tmp();
+    const [alpha, beta, source] = [`${tmp()}/alpha-root`, `${tmp()}/beta-root`, tmp()];
+    fs.mkdirSync(alpha);
+    fs.mkdirSync(beta);
+    w(`${source}/note.mjs`, 'process.exit(0);\n');
+    w(`${source}/tidy.mjs`, 'process.exit(0);\n');
+    w(`${source}/notes/SKILL.md`, skillText('notes'));
+    projectCommand(first, 'link', '--project', alpha, '--id', 'alpha');
+    projectCommand(first, 'link', '--project', beta, '--id', 'beta');
+    const add = (type, name, from, ...more) => projectCommand(first, 'add', '--project', alpha, '--type', type, '--name', name, '--from', `${source}/${from}`, '--quote', QUOTE, ...more);
+    add('hook', 'note', 'note.mjs', '--event', 'PreToolUse');
+    add('script', 'tidy', 'tidy.mjs');
+    add('skill', 'notes', 'notes');
+    built = { store: storeOf(first), roots: [alpha, beta] };
+  }
+  fs.cpSync(built.store, storeOf(home), { recursive: true });
+  return home;
+}
+
+// The doctor on a home, with the line of the store and the lines under it. A bare home is enough for that item, and much faster.
+function doctorOn(p) {
+  const r = run(p, [], { env: { HOME: p.home, USERPROFILE: p.home } });
+  const at = r.lines.indexOf(line(r, 'project-store'));
+  const rest = r.lines.slice(at + 1);
+  const end = rest.findIndex((l) => /^(OK|BROKEN|UNKNOWN|MISSING) /.test(l));
+  return { ...r, store: at < 0 ? [] : [r.lines[at], ...rest.slice(0, end)] };
+}
+const storeRun = (home) => doctorOn({ home, kaizen: REPO, bin: tmp() });
+const NONE = ['OK project-store: no project hooks, scripts or skills on this machine'];
+const broken = (...lines) => [`BROKEN project-store: ${lines.length} problem(s) in .claude/kaizen/projects, each line below says what to do`, ...lines];
+const UNKNOWN_ENTRY = (rel, kind) => `unknown ${rel} (${kind}): not recorded; move it out of the store, or delete it`;
+const LEFTOVER = (rel) => `leftover ${rel}: a write stopped here; keep any old version you need from it, then delete it`;
+const REDO = (id, name, state) => `item ${id} ${name.split(' ')[0]} ${name.split(' ')[1]}: ${state}; add it again, or remove it: node tools/project/project.mjs remove --id ${id} --name ${name.split(' ')[1]}`;
+const minutesAgo = (file, minutes) => fs.utimesSync(file, new Date(), new Date(Date.now() - minutes * 60_000));
+const junction = (target, at) => fs.symlinkSync(target, at, 'junction');
+
+test('project-store: no store, an empty store and an empty working folder are all nothing on this machine', () => {
+  const home = tmp();
+  assert.deepEqual(storeRun(home).store, NONE);
+  fs.mkdirSync(storeOf(home), { recursive: true });
+  assert.deepEqual(storeRun(home).store, NONE);
+  fs.mkdirSync(`${storeOf(home)}/.work`);
+  assert.deepEqual(storeRun(home).store, NONE);
+});
+
+test('project-store: a store with a hook, a script and a skill is OK, is only read, and no path or quote of a project is printed', () => {
+  const home = withStore();
+  const before = snapshot(storeOf(home));
+  const r = storeRun(home);
+  assert.deepEqual(r.store, ['OK project-store: 2 projects, 3 items'], r.out + r.err);
+  assert.equal(snapshot(storeOf(home)), before);
+  // With a problem too, where the lines under it name things of the store.
+  fs.appendFileSync(`${storeOf(home)}/alpha/hooks/note/note.mjs`, '// changed\n');
+  const after = storeRun(home);
+  assert.deepEqual(after.store, broken(REDO('alpha', 'hook note', 'changed')), after.out);
+  for (const secret of [...built.roots, ...built.roots.map((p) => p.replace(/\//g, '\\')), 'alpha-root', 'beta-root', QUOTE]) assert.ok(!r.out.includes(secret) && !after.out.includes(secret), secret);
+});
+
+test('project-store: what the command leaves after removed items and a removed project is in order', () => {
+  const home = withStore();
+  projectCommand(home, 'remove', '--id', 'alpha', '--name', 'note');
+  assert.deepEqual(storeRun(home).store, ['OK project-store: 2 projects, 2 items']);
+  for (const name of ['tidy', 'notes']) projectCommand(home, 'remove', '--id', 'alpha', '--name', name);
+  projectCommand(home, 'remove', '--id', 'alpha');
+  assert.deepEqual(storeRun(home).store, ['OK project-store: 1 projects, 0 items']);
+});
+
+test('project-store: a store inside a git tree is named, as the store is named and through a junction, and no .git is to be deleted', () => {
+  const inTree = (at) => `git: the store lies inside a git tree (${at} holds a .git), where it could be uploaded; check that nothing of the store was committed there; tools/project writes nothing while it lies in it`;
+  const named = withStore();
+  fs.mkdirSync(`${named}/.git`);
+  const r = storeRun(named);
+  assert.deepEqual(r.store, broken(inTree(path.resolve(named))), r.out + r.err);
+  assert.doesNotMatch(r.store[1], /take that|away|delete|remove/);
+
+  const tree = fs.realpathSync.native(tmp());
+  fs.mkdirSync(`${tree}/.git`);
+  const home = withStore();
+  fs.renameSync(storeOf(home), `${tree}/kept`);
+  junction(`${tree}/kept`, storeOf(home));
+  assert.deepEqual(storeRun(home).store, broken(inTree(tree)));
+});
+
+test('project-store: a registry with a problem is named with its text, and the rest is not judged by it', () => {
+  const home = withStore();
+  const advice = '; repair or move registry.json in the store by hand';
+  w(`${storeOf(home)}/registry.json`, 'not json');
+  assert.deepEqual(storeRun(home).store, broken(`registry: registry.json is not JSON${advice}`));
+  w(`${storeOf(home)}/registry.json`, JSON.stringify({ version: 1, projects: [{ id: 'Bad Id' }] }));
+  assert.deepEqual(storeRun(home).store, broken(`registry: registry.json has another form at projects[0].id${advice}`));
+});
+
+test('project-store: a registry missing while the store holds items is one problem, and no item is called unknown', () => {
+  const home = withStore();
+  fs.rmSync(`${storeOf(home)}/registry.json`);
+  assert.deepEqual(storeRun(home).store, broken('registry: registry.json is missing while the store holds items; put it back, or move the store away and add each item again'));
+});
+
+test('project-store: an item that is not ok is named with its project, type, name and state', () => {
+  const changed = withStore();
+  w(`${storeOf(changed)}/alpha/scripts/tidy/extra.txt`, 'x');
+  assert.deepEqual(storeRun(changed).store, broken(REDO('alpha', 'script tidy', 'changed')));
+
+  const missing = withStore();
+  fs.rmSync(`${storeOf(missing)}/alpha/skills/notes`, { recursive: true });
+  assert.deepEqual(storeRun(missing).store, broken(REDO('alpha', 'skill notes', 'missing')));
+
+  const linked = withStore();
+  const moved = `${tmp()}/moved`;
+  fs.renameSync(`${storeOf(linked)}/alpha/hooks/note`, moved);
+  junction(moved, `${storeOf(linked)}/alpha/hooks/note`);
+  assert.deepEqual(storeRun(linked).store, broken('item alpha hook note: link; delete the link in the store by hand, then add it again'));
+});
+
+test('project-store: an entry that is not the registry, the working folder or a recorded folder is unknown', () => {
+  const cases = [
+    [(s) => w(`${s}/stray.txt`, 'x'), 'stray.txt', 'file'],
+    [(s) => w(`${s}/gamma/hooks/x/x.mjs`, 'x'), 'gamma', 'folder'],
+    [(s) => w(`${s}/alpha/notes.txt`, 'x'), 'alpha/notes.txt', 'file'],
+    [(s) => w(`${s}/alpha/other/x`, 'x'), 'alpha/other', 'folder'],
+    [(s) => w(`${s}/alpha/skills/extra/SKILL.md`, 'x'), 'alpha/skills/extra', 'folder'],
+    [(s) => w(`${s}/beta/hooks/note/note.mjs`, 'x'), 'beta/hooks/note', 'folder'],
+    [(s) => { fs.rmSync(`${s}/.work`, { recursive: true, force: true }); w(`${s}/.work`, 'x'); }, '.work', 'file'],
+  ];
+  for (const [make, rel, kind] of cases) {
+    const home = withStore();
+    make(storeOf(home));
+    assert.deepEqual(storeRun(home).store, broken(UNKNOWN_ENTRY(rel, kind)), rel);
+  }
+});
+
+test('project-store: a link in the store is named and not followed', () => {
+  const outside = tmp();
+  w(`${outside}/inside-the-target.txt`, 'x');
+  const home = withStore();
+  junction(outside, `${storeOf(home)}/alpha/hooks/away`);
+  junction(outside, `${storeOf(home)}/elsewhere`);
+  const r = storeRun(home);
+  assert.deepEqual(r.store.slice().sort(), broken(UNKNOWN_ENTRY('alpha/hooks/away', 'link'), UNKNOWN_ENTRY('elsewhere', 'link')).sort(), r.out);
+  assert.ok(!r.out.includes('inside-the-target'), r.out);
+});
+
+test('project-store: what a stopped write leaves is named after 10 minutes, and not while a write can be running', () => {
+  const home = withStore();
+  const left = ['.work/add-abc', 'registry.json.4242.tmp'];
+  w(`${storeOf(home)}/.work/add-abc/note.mjs`, 'x');
+  w(`${storeOf(home)}/registry.json.4242.tmp`, '{}');
+  for (const rel of left) minutesAgo(`${storeOf(home)}/${rel}`, 9);
+  assert.deepEqual(storeRun(home).store, ['OK project-store: 2 projects, 3 items']);
+  for (const rel of left) minutesAgo(`${storeOf(home)}/${rel}`, 11);
+  const r = storeRun(home);
+  assert.deepEqual(r.store.slice().sort(), broken(...left.map(LEFTOVER)).sort(), r.out);
+});
+
+test('project-store: a store that cannot be read is UNKNOWN', () => {
+  const home = tmp();
+  w(storeOf(home), 'a file where the store folder is');
+  const r = storeRun(home);
+  assert.match(r.store[0] ?? '', /^UNKNOWN project-store: cannot check: ENOTDIR/, r.out + r.err);
+});
+
+test('project-store: BROKEN as the only problem of a healthy install is exit 4, and a hard failure keeps exit 1', () => {
+  const p = profile();
+  withStore(p.home);
+  let r = doctorOn(p);
+  assert.deepEqual(r.store, ['OK project-store: 2 projects, 3 items'], r.out + r.err);
+  assert.equal(r.code, 0, r.out);
+  w(`${storeOf(p.home)}/stray.txt`, 'x');
+  r = doctorOn(p);
+  assert.deepEqual(r.lines.filter((l) => l.startsWith('BROKEN')), [r.store[0]], r.out);
+  assert.equal(r.code, 4, r.out);
+  fs.rmSync(`${p.claude}/agents`, { recursive: true });
+  assert.equal(doctorOn(p).code, 1);
+});
+
+test('the texts that say what exit 4 means name the project store', () => {
+  const read = (file) => fs.readFileSync(`${REPO}/${file}`, 'utf8').replace(/\r\n/g, '\n');
+  const sentence = (file, start) => read(file).split('\n').find((l) => l.startsWith(start)) ?? '';
+  const comment = (file, from, to) => read(file).split('\n').filter((l) => /^\s*\/\//.test(l)).map((l) => l.replace(/^\s*\/\/\s*/, '')).join(' ').split(from)[1]?.split(to)[0] ?? '';
+  assert.match(comment('checks/doctor.mjs', 'Exit:', 'usage error'), /else 4 when [^.]*project-store/);
+  assert.match(comment('checks/doctor.mjs', '5: a required external tool is absent and nothing else', 'installer accepts it'), /4: only [^.]*project store/);
+  assert.match(comment('tools/install/install.mjs', 'exit 4 means', 'Exit 5'), /project store/);
+  assert.match(sentence('checks/README.md', '`doctor.mjs` runs `liveness.mjs`'), /exit 4 when only [^(]*project store/);
+  assert.match(sentence('README.md', '- Doctor: healthy'), /Exit 4 means[^.]*`project-store`/);
+  assert.match(sentence('README.md', 'One line per item:'), /`4` when[^,]*`project-store`/);
+  assert.match(sentence('tools/install/README.md', 'The installer runs `checks/doctor.mjs`'), /4: only [^)]*project store/);
+  assert.match(sentence('catalog/tools.md', '| `doctor` |'), /\b4 only start-context, liveness, schedule or project-store BROKEN, 5 only required external tools missing \(those four aside\)/);
+});

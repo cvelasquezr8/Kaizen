@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { folderDigest } from '../../tools/skill-scan/skill-scan.mjs';
-import { commonDirOf, itemDir, itemState, projectOf, readRegistry, storeDir } from './project-store.mjs';
+import { commonDirOf, gitAbove, itemDir, itemState, projectOf, readRegistry, storeDir } from './project-store.mjs';
 import { pathKey } from './written-repos.mjs';
 
 // The git of the fixtures reads no config of the user or of the machine: a global hook or setting there would run in them.
@@ -840,4 +840,24 @@ test('itemState: nested folders, a name beside a folder of the same start, and a
 
 test('itemState: a store that cannot be looked at is changed and nothing is thrown', () => {
   assert.equal(itemState(path.join(os.tmpdir(), 'kaizen\0bad'), 'proj', entry()), 'changed');
+});
+
+test('gitAbove: the folder at the store or above it that holds a .git, as named and as it really lies, or null', (t) => {
+  const dir = scratch(t);
+  const store = folder(dir, 'home', '.claude', 'kaizen', 'projects');
+  assert.equal(gitAbove(store), null);
+  assert.equal(gitAbove(path.join(dir, 'not', 'there')), null);
+  // At the store itself, and a .git file counts like a folder.
+  write(path.join(store, '.git'), 'gitdir: x\n');
+  assert.equal(gitAbove(store), store);
+  fs.rmSync(path.join(store, '.git'));
+  const tree = folder(dir, 'tree');
+  folder(tree, '.git');
+  // Around a link that leads out of the tree.
+  link(folder(dir, 'away'), path.join(tree, 'out'));
+  assert.equal(gitAbove(path.join(tree, 'out')), tree);
+  // Around the folder that a link from outside the tree leads to, also for what is not there yet below it.
+  link(folder(tree, 'inside'), path.join(dir, 'home', 'into'));
+  assert.equal(gitAbove(path.join(dir, 'home', 'into')), tree);
+  assert.equal(gitAbove(path.join(dir, 'home', 'into', 'not', 'there')), tree);
 });

@@ -31,7 +31,7 @@ A stored item is code that runs with the rights of the user. Run `add` only with
 - A hook needs `--event` (`PreToolUse`, `PostToolUse`, `UserPromptSubmit`, `Stop`, `SessionStart`, `SubagentStart`) and may take `--matcher` and `--timeout` (1 to 25 seconds). The three are refused for a script or a skill. A matcher is `*`, empty or a regular expression, and holds no token.
 - The copy, not the source, is scanned with `tools/skill-scan`. A CRITICAL finding stores nothing; a WARN is shown and the item is added. The scan's receipt is kept under `<store>/.work` for that one call and removed, so nothing is written in a repository.
 - The same name again replaces the record, with its new time and words. The same name with another type is refused: remove it first.
-- `remove --id <id> --name <name>` takes the record out first and then deletes that item's folder. `remove --id <id>` takes out a project that has no items.
+- `remove --id <id> --name <name>` takes the record out first and then deletes that item's folder. `remove --id <id>` takes out a project that has no items. The folders a removal leaves empty, of the item's type and of the project, go too; one that holds something stays.
 - `list` shows per project its folders, and per item its type, name, event, state (`ok`, `missing`, `changed`, `link`) and folder.
 
 ## What the writing commands refuse
@@ -49,5 +49,9 @@ It prints `PROJECT STORE CLEAN` and exits 0, or one `PROJECT STORE HIT` line per
 Limits: what only an older commit holds is not looked at; a copy that was edited before git took it is not caught, nor is an untracked one. Windows git refuses a repository on the WSL share, so `check` cannot compare one there.
 
 Exit codes: 0 done, 1 refused or failed, 2 usage.
+
+## Doctor and uninstall
+
+`node checks/doctor.mjs` reads the store on its `project-store` line and names each item that is not `ok`, each entry nobody recorded and what a stopped write left; a BROKEN line there alone is exit 4, not a broken install. An uninstall, with the installer or with the manual script of the main README, keeps the store and names it.
 
 Test: `node --test --test-reporter=tap tools/project/project.test.mjs`. Every case uses a scratch user home; the real store is never touched.

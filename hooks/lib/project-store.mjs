@@ -248,6 +248,19 @@ export function projectOf(sessionDir, projects, io = DISK) {
 
 export const itemDir = (store, projectId, item) => path.join(store, projectId, `${item.type}s`, item.name);
 
+// The first folder, at the store or above it, that holds a `.git`, or null: what is stored there could be uploaded. The path is walked as
+// named and as it really lies: git takes a folder reached through a link for part of the tree around the link. Throws when a folder
+// cannot be looked at.
+export function gitAbove(store) {
+  for (const start of [path.resolve(store), realPath(store)].filter(Boolean)) {
+    for (let at = start; ; at = path.dirname(at)) {
+      if (fs.lstatSync(path.join(at, '.git'), { throwIfNoEntry: false })) return at;
+      if (path.dirname(at) === at) break;
+    }
+  }
+  return null;
+}
+
 // Every entry under the folder, with its path relative to it with `/`. Links are listed, not followed.
 function entriesIn(dir, prefix = '') {
   return fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
