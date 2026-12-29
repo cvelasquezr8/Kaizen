@@ -29,6 +29,13 @@ Each step ends on its check. Do not start the next step before the check holds.
 - Add no requirement the owner did not ask for. Mark assumptions as assumptions.
 - Check: the Owner words section is the request, copied, not rephrased.
 
+### 1a. Someone else's ticket
+Only when the work starts from a ticket someone else wrote; skip it for the owner's own request. Rules: `method/discovery.md`, User story.
+- Copy the ticket to `ticket.md` in the item folder. Copy `templates/story.md` to `story.md` there, fill it, and tag each criterion with its source.
+- Ask what the ticket does not say in the first question round (step 6), each question with a recommended answer.
+- Wait for the owner to confirm the story before `writing-plans`.
+- Check: `story.md` has a source tag on every criterion and a Questions row for everything the ticket does not say.
+
 ### 2. Research first, in this order
 Stop at the first level that answers the question. Record every source next to its finding.
 1. Past work: the item folders (`docs/index.md`, past briefs and docs), and the brain when one exists (`graphify query "<question>"`, its index and FAQ). New findings go to the business brief and unknowns to the gap register (inside an approved Item only).
@@ -89,6 +96,7 @@ All must hold:
 - [ ] No blocking gap is open.
 - [ ] Every `VERIFIED` carries environment and date, and the challenge step ran wherever an uncertainty signal appeared.
 - [ ] The owner confirmed the teach-back.
+- [ ] For someone else's ticket, the owner confirmed the story (step 1a).
 - [ ] The brief and the teach-back are in the item folder (and the brain when one exists), and memory is saved.
 - [ ] The goal file (the filled copy of `templates/goal.md`) is complete.
 - [ ] Every claim carries a tag and no unverified `OWNER-SAID` is on the critical path.

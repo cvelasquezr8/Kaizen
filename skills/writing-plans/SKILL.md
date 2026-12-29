@@ -17,8 +17,8 @@ Method: `method/planning.md`; templates: `templates/tasks.md`, `templates/audit.
 
 Fixed order, stable content first, growing log last:
 
-1. Header, five lines: goal; branch; delivery strategy and test runner; the line `Worker setting: declared`, written exactly so; then one line `Production code: yes` or `Production code: no`. Yes means code that runs for the project's users or services; tests, docs, config and Kaizen's own method, hooks and tools are no.
-2. `## Specs`: numbered `S1`..`Sn`. Quote the user's exact strings, error messages and examples verbatim, never summarized. Add no requirement the user did not ask for; mark assumptions as assumptions.
+1. Header, five lines: goal; branch; delivery strategy and test runner; the line `Worker setting: declared`, written exactly so; then one line `Production code: yes` or `Production code: no`. Yes means code that runs for the project's users or services; tests, docs, config and Kaizen's own method, hooks and tools are no. A plan made from someone else's ticket adds the optional header line `Story: story.md` (`method/discovery.md`, User story).
+2. `## Specs`: numbered `S1`..`Sn`. Quote the user's exact strings, error messages and examples verbatim, never summarized. Add no requirement the user did not ask for; mark assumptions as assumptions. With a story, put each criterion line under its spec, same id and wording as the story, plus `Validator: T<n>`.
 3. `## Risks`: risks, pre-mortem answers (assume the plan failed; why?), rollback per high task.
 4. `## Tasks`: the task table (`templates/tasks.md`): columns Task, State, Validator, Expected, Files, Detail, Updated. Detail is `S#; worker sonnet/high (or inline); depends on Tn; risk <flag>; commit or RED/GREEN evidence`.
 5. `## Final review`: the audit table (`templates/audit.md`), created in the same change as the task table.
@@ -57,7 +57,7 @@ Every task closes with the review of its risk tier (`method/judges.md`): low the
 
 Check the finished plan against the specs. This is a checklist you run, not a subagent.
 
-1. Spec coverage: every `S#` maps to a task. Add a task for any gap.
+1. Spec coverage: every `S#` maps to a task. Add a task for any gap. Every criterion names a live task (`plan-lint --gate` checks it).
 2. Step scan: each task lets the worker write exactly one reasonable thing. A line that decides nothing ("TBD", "handle edge cases", "write tests for the above") is a gap. A body the signature and tests already determine is a transcript. Fix both.
 3. Type consistency: names and signatures in later tasks match earlier ones.
 4. Uncovered inputs: list the few inputs or failure modes the specs imply but no task tests, most likely to bite first, and add a test for each to the task that owns the code.
