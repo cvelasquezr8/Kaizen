@@ -14,7 +14,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { enqueue, keepLease, pollMs, ramMeasure, remove, renewSuite, tryAdmit, view } from '../memcheck/ramqueue.mjs';
+import { enqueue, keepLease, pollMs, ramMeasure, remove, renewSuite, suiteSince, tryAdmit, view } from '../memcheck/ramqueue.mjs';
 import { clean, liveRecords } from '../memcheck/turns.mjs';
 
 const USAGE = 'usage: node tools/suite/suite.mjs [--root <dir>] [--only <glob>] [--list] [--timeout <seconds>] [--jobs <n>]';
@@ -110,9 +110,9 @@ function runNode(args, { root, timeout }) {
     children.add(child);
     let verdict; // the pending judgement of a run whose time is up
     const end = (how) => {
+      if (!children.delete(child)) return; // a failed start ends with an error and then closes
       clearTimeout(timer);
       clearImmediate(verdict);
-      children.delete(child);
       if (!children.size) SIGNALS.forEach((signal) => process.off(signal, interrupt));
       resolve({ ...how, timedOut, output });
     };
@@ -166,12 +166,9 @@ function suiteName({ session, hookPid }) {
 }
 
 // The line of a full run that waits for another: whose suite has the turn, or waits first, and how many go before this one, the held
-// one included. When the queue cannot be read now, the count is the place the answer gave.
-function suiteLine({ by, position }, id) {
-  const suite = look()?.suite;
-  const at = suite ? suite.waiting.findIndex((t) => t.id === id) : -1;
-  const ahead = at < 0 ? position - (by.admittedAt == null ? 1 : 0) : at + (suite.held ? 1 : 0);
-  const since = new Date(by.admittedAt ?? by.enqueuedAt).toTimeString().slice(0, 5);
+// one included: both as the refusal gave them.
+function suiteLine({ by, ahead }) {
+  const since = new Date(suiteSince(by)).toTimeString().slice(0, 5);
   return `waiting for the full suite of ${suiteName(by)} in ${clean(by.cwd) || '-'}, since ${since}; ${ahead} ahead`;
 }
 
@@ -184,6 +181,8 @@ async function waitTurn(turn, file, root) {
   let said = null;
   const give = () => { if (ticket) remove(ticket.id); return null; };
   for (;;) {
+    // a lease that could not be removed would keep this run out: it is tried again at each look
+    if (turn.stuck && remove(turn.stuck)) turn.stuck = null;
     let r;
     try {
       // the runner owns the ticket: when it dies, the queue drops it
@@ -206,7 +205,7 @@ async function waitTurn(turn, file, root) {
       return give();
     }
     // said once for each reason; the line of a suite in the way again whenever it changes
-    const line = turn.suite && r.why === 'suite' ? suiteLine(r, ticket.id) : null;
+    const line = turn.suite && r.why === 'suite' ? suiteLine(r) : null;
     if (r.why === 'gone' || r.why === 'paused') ticket = null; // the queue removed it
     if ((line ?? r.why) !== said) console.log(line ?? `waiting ${file}: ${reasonOf(r, needGb)}`);
     said = line ?? r.why;
@@ -231,20 +230,24 @@ function lostTurn({ lease, needGb, suite }, file) {
 // The test switch of the queue: a shorter renewal interval.
 const renewMs = () => (process.env.KAIZEN_GUARD_TEST === '1' && /^[1-9]\d*$/.test(process.env.KAIZEN_SUITE_RENEW_MS ?? '') ? Number(process.env.KAIZEN_SUITE_RENEW_MS) : RENEW_MS);
 
-// Tells the queue that this suite still runs. It is called by a timer, so it never throws; a failure is said once.
+// Tells the queue that this suite still runs. It is called by a timer, so it never throws; a renewal that fails, or finds no ticket,
+// is said once.
 function renew(turn) {
+  let lost;
   try {
-    renewSuite(turn.lease);
+    if (renewSuite(turn.lease)) return;
+    lost = 'the suite turn is no longer in the queue: another suite can start beside this one';
   } catch (e) {
-    if (!turn.unrenewed) console.log(`RAM queue unavailable, the suite turn is not renewed: ${e.message}`);
-    turn.unrenewed = true;
+    lost = `RAM queue unavailable, the suite turn is not renewed: ${e.message}`;
   }
+  if (!turn.unrenewed) console.log(lost);
+  turn.unrenewed = true;
 }
 
 // Gives the lease back, if one is held, and ends its renewal.
 function giveBack(turn) {
   clearInterval(turn.renewal);
-  if (turn.lease) remove(turn.lease);
+  if (turn.lease && !remove(turn.lease)) turn.stuck = turn.lease;
   turn.lease = null;
 }
 
@@ -264,6 +267,7 @@ async function takeTurn(turn, file, root, running) {
   const lost = turn.lease ? lostTurn(turn, file) : null;
   if (!turn.lease || lost) {
     if (lost) console.log(`new turn for ${file}: ${reasonOf(lost, turn.needGb)}`);
+    if (lost && turn.suite) noteOthers(turn); // what takes the turn away may be gone at the next look
     await Promise.all(running);
     giveBack(turn);
     turn.lease = await waitTurn(turn, file, root);
@@ -329,6 +333,7 @@ async function runTests(files, jobs, opts, turn) {
       if (!passed) failed.push(file);
     });
     running.add(run);
+    run.catch(() => {}); // awaited later: a start that throws meanwhile must reach the cleanup, not end the process
     turn.fresh = false;
   }
   await Promise.all(running);
@@ -401,6 +406,7 @@ async function main(argv) {
       (again.length ? failed : flaky).push(file);
     }
   } finally {
+    children.forEach(killTree); // none runs after a normal end; after an error, no file may go on without the turn
     giveBack(turn);
   }
 

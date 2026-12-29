@@ -1834,6 +1834,11 @@ test('suite turn: the denial: its parts, no ticket, no measurement, the cause in
     const reason = reasonOf(run(call('s1'), ['--need', '0'], withEnv(other)));
     assert.ok(reason.startsWith(`Not now: the full suite of ${whose} waits for the suite turn, in /suite/folder, since ${clockOf(arrived)}. More suites waiting: 1. `), reason);
   }
+  // A renewed suite shows the time of its grant, not of its last renewal.
+  const renewed = freshHome(t);
+  const grantedAt = Date.now() - 600000;
+  seed(renewed, 'a-suite', heldSuite({ grantedAt }));
+  assert.match(reasonOf(run(call('s1'), ['--need', '0'], withEnv(renewed))), new RegExp(`, since ${clockOf(grantedAt)}\\. `));
 });
 
 test('suite turn: a call that already waited gets it at its next look', (t) => {

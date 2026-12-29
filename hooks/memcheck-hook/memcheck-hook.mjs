@@ -43,7 +43,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { guardHome, logRun, loadConfig } from '../lib/guard-core.mjs';
 import { recordListing, MEASURE_TIMEOUT_MS } from '../../tools/memcheck/memcheck.mjs';
-import { enqueue, tryAdmit, release, remove, view, keptOutBy, findOwnerPid, ramMeasure, usesRealMeasure, pollMs, waitBudgetMs, earlyStopMs, lowSinceAfter, withReservation, sleep, describe, RECENT_LEASE_MS } from '../../tools/memcheck/ramqueue.mjs';
+import { enqueue, tryAdmit, release, remove, view, keptOutBy, suiteSince, findOwnerPid, ramMeasure, usesRealMeasure, pollMs, waitBudgetMs, earlyStopMs, lowSinceAfter, withReservation, sleep, describe, RECENT_LEASE_MS } from '../../tools/memcheck/ramqueue.mjs';
 import { clean, currentCoordinator, liveRecords, pauseOf, readTurns } from '../../tools/memcheck/turns.mjs';
 
 // Case-insensitive; .cmd or .exe may follow the program name (Windows).
@@ -313,7 +313,7 @@ function suiteOwner({ session, hookPid }) {
 // The deny of a call that the full suite of the ticket `by` keeps out. turn is the queue's suite turn, for the count of the suites
 // behind that one, or undefined when the queue cannot be listed.
 function denySuite(by, turn) {
-  const since = new Date(by.admittedAt ?? by.enqueuedAt).toTimeString().slice(0, 5);
+  const since = new Date(suiteSince(by)).toTimeString().slice(0, 5);
   const more = turn?.waiting.filter((t) => t.id !== by.id).length;
   deny('suite', [
     `Not now: ${suiteOwner(by)} ${by.admittedAt == null ? 'waits for' : 'has'} the suite turn, in ${clean(by.cwd) || '-'}, since ${since}.`,

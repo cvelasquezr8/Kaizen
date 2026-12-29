@@ -170,9 +170,9 @@ export function waitingOf(tickets, turns = [], now = Date.now()) {
 }
 export const heldOf = (tickets) => tickets.filter((t) => t.admittedAt != null).sort((a, b) => a.admittedAt - b.admittedAt);
 
-// keptOutBy: the suite that keeps this waiting ticket out, or null. The held one decides, else the first that waits and counts. A suite waits
-// for a held one, and for the suites before it unless it stopped counting. A session with the turn does its other work as if there
-// were no suite, and the session of the deciding suite may launch agents.
+// keptOutBy: the suite that keeps this waiting ticket out, or null. The held one decides, else the first that waits and counts.
+// A suite waits for a held one, and for the suites before it unless it stopped counting. A session with the turn does its other work
+// as if there were no suite, and the session of the deciding suite may launch agents.
 export function keptOutBy({ held, waiting }, t, turns, now) {
   const first = held ?? waiting[0];
   if (!first || first === t) return null;
@@ -181,6 +181,10 @@ export function keptOutBy({ held, waiting }, t, turns, now) {
   if (SUBAGENT_TOOLS.has(t.tool) && t.session && t.session === first.session) return null;
   return first;
 }
+
+// Since when a suite has the turn, or waits for it. A renewal moves admittedAt, so the time of the grant has a field of its own; a
+// ticket that an older copy admitted has none.
+export const suiteSince = (t) => t.grantedAt ?? t.admittedAt ?? t.enqueuedAt;
 
 // Pure: why a ticket is expired, or null. A waiting ticket also dies with its own hook process (it was interrupted) and when its
 // heartbeat stops (a reused pid cannot keep it alive). A waiting suite has no ttl: it keeps its place as long as it lives. A held
@@ -253,6 +257,16 @@ export function admission(tickets, meta, id, { now, graceMs: grace = GRACE_MS, m
   if (now - last < grace) return { admit: false, why: 'grace', position, graceLeftMs: grace - (now - last) };
   if (memoryOk === null) return { admit: false, why: 'unmeasured', position };
   return memoryOk ? { admit: true, why: 'ok', position } : { admit: false, why: 'memory', position };
+}
+
+// admission, and, beside a suite that keeps the ticket out, the number of suites that go before it, from the same tickets: the held
+// one, and the waiting ones ahead of it, which are all that count when it is not one of them.
+function judge(tickets, meta, id, options) {
+  const a = admission(tickets, meta, id, options);
+  if (!a.by) return a;
+  const { held, waiting } = suiteTurn(tickets, options.turns, options.now);
+  const place = waiting.findIndex((t) => t.id === id);
+  return { ...a, ahead: (held ? 1 : 0) + (place < 0 ? waiting.length : place) };
 }
 
 // ---- storage --------------------------------------------------------------------------------------------------------
@@ -448,7 +462,8 @@ export function enqueue(fields, { dir = queueDir(), now = Date.now, isAlive = pi
 }
 
 // One admission attempt for a waiting ticket; every attempt also refreshes the ticket's heartbeat. Returns
-// { admitted, why, position?, reading?, error?, pause?, by? }. A ticket whose session is paused is removed (why 'paused'). A waiting
+// { admitted, why, position?, reading?, error?, pause?, by?, ahead? } (ahead comes with by: the suites that go before). A ticket
+// whose session is paused is removed (why 'paused'). A waiting
 // suite holds memorySince, the time since which it has been short of memory: a memory refusal starts or keeps it; a reading that is
 // enough on its own (even if the reservation refuses it), another suite in its way, a pause or its admission ends it; a look with
 // no verdict on memory (grace, a deadline, a failed measurement) leaves it as it was. A stepped over suite measures in the grace
@@ -463,14 +478,14 @@ export function tryAdmit(id, { dir = queueDir(), now = Date.now, isAlive = pidAl
     const at = now();
     const tickets = pruned(dir, at, isAlive);
     const me = tickets.find((t) => t.id === id);
-    const a = admission(tickets, readMeta(dir, at, true), id, { now: at, graceMs: grace, turns: turnsOf(dir, at) });
+    const a = judge(tickets, readMeta(dir, at, true), id, { now: at, graceMs: grace, turns: turnsOf(dir, at) });
     if (me && me.admittedAt == null) writeAtomic(ticketFile(dir, id), { ...me, heartbeatAt: at, ...(isSuite(me) && a.why === 'suite' ? { memorySince: undefined } : {}) });
     if (a.why === 'paused') fs.rmSync(ticketFile(dir, id), { force: true });
     return { a, me, at };
   });
   if (first.a.why === 'gone') throw new Error('the RAM queue ticket is gone');
   if (first.a.admit) return { admitted: true, why: first.a.why };
-  if (first.a.why !== 'unmeasured' && !(first.a.why === 'grace' && steppedOver(first.me, first.at))) return { admitted: false, why: first.a.why, position: first.a.position, graceLeftMs: first.a.graceLeftMs, pause: first.a.pause, ...(first.a.by ? { by: first.a.by } : {}) };
+  if (first.a.why !== 'unmeasured' && !(first.a.why === 'grace' && steppedOver(first.me, first.at))) return { admitted: false, why: first.a.why, position: first.a.position, graceLeftMs: first.a.graceLeftMs, pause: first.a.pause, ...(first.a.by ? { by: first.a.by, ahead: first.a.ahead } : {}) };
   if (first.at >= deadline) return { admitted: false, why: 'deadline', position: 1 };
   let reading;
   try {
@@ -484,7 +499,7 @@ export function tryAdmit(id, { dir = queueDir(), now = Date.now, isAlive = pidAl
     const me = tickets.find((t) => t.id === id);
     if (me) reading = withReservation(reading, me.needGb, reservedGb(tickets, at));
     const a = at >= deadline ? { admit: false, why: 'deadline', position: 1 }
-      : admission(tickets, readMeta(dir, at, true), id, { now: at, graceMs: grace, memoryOk: reading.ok === true, turns: turnsOf(dir, at) });
+      : judge(tickets, readMeta(dir, at, true), id, { now: at, graceMs: grace, memoryOk: reading.ok === true, turns: turnsOf(dir, at) });
     if (a.why === 'paused') fs.rmSync(ticketFile(dir, id), { force: true });
     else if (!a.admit && me && isSuite(me)) {
       const ended = reading.ok === true || reading.measuredOk === true || a.why === 'suite';
@@ -499,15 +514,24 @@ export function tryAdmit(id, { dir = queueDir(), now = Date.now, isAlive = pidAl
     // A subagent launch is only gated: it holds no lease, so work started inside it never waits on its parent. A suite keeps its
     // ticket whatever its tool: the ticket is its turn.
     if (SUBAGENT_TOOLS.has(me.tool) && !isSuite(me)) fs.rmSync(ticketFile(dir, id), { force: true });
-    else writeAtomic(ticketFile(dir, id), { ...me, admittedAt: at, memorySince: undefined, ttlMs: isSuite(me) ? TTL_SUITE_MS : me.background ? TTL_BACKGROUND_MS : TTL_FOREGROUND_MS });
+    else writeAtomic(ticketFile(dir, id), { ...me, admittedAt: at, ...(isSuite(me) ? { grantedAt: at } : {}), memorySince: undefined, ttlMs: isSuite(me) ? TTL_SUITE_MS : me.background ? TTL_BACKGROUND_MS : TTL_FOREGROUND_MS });
     return a;
   });
-  return { admitted: second.admit, why: second.why, position: second.position, reading, pause: second.pause, ...(second.by ? { by: second.by } : {}) };
+  return { admitted: second.admit, why: second.why, position: second.position, reading, pause: second.pause, ...(second.by ? { by: second.by, ahead: second.ahead } : {}) };
 }
 
-// Removes a ticket by id with no lock: one unlink of a file only its own process writes, and readers skip a missing file.
+// Removes a ticket by id with no lock: one unlink of a file only its own process writes, and readers skip a missing file. A busy
+// file is tried again, as a rename is. True when the file is gone.
 export function remove(id, dir = queueDir()) {
-  try { fs.rmSync(ticketFile(dir, id), { force: true }); } catch { /* nothing to do */ }
+  for (let attempt = 0; ; attempt++) {
+    try {
+      fs.rmSync(ticketFile(dir, id), { force: true });
+      return true;
+    } catch (e) {
+      if (!BUSY_CODES.has(e.code) || attempt === RENAME_RETRY_MS.length) return false;
+      sleepSync(RENAME_RETRY_MS[attempt]);
+    }
+  }
 }
 
 // Ends the foreground leases of one tool call. A background ticket stays until its owner dies or its ttl runs out, unless

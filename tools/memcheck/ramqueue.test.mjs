@@ -1271,6 +1271,48 @@ test('suite turn: a second suite waits while one is held and enters when it ends
   remove(second.id, dir);
   assert.equal(ask(job).admitted, true);
 
+  // With a refusal comes the number of suites that go before, from the tickets of that same look.
+  const line = freshDir();
+  const [head, next, last] = [queuedSuite(line, c, 'a', {}, true), queuedSuite(line, c, 'b'), queuedSuite(line, c, 'd')];
+  const plain = queued(line, c, { session: 'p' });
+  const ahead = (...tickets) => tickets.map((t) => tryAdmit(t.id, opts(line, c)).ahead);
+  assert.deepEqual(ahead(next, last, plain), [1, 2, 3]);
+  // one that memory had held back counts behind all that count
+  fs.writeFileSync(path.join(line, `${next.id}.json`), JSON.stringify({ ...stored(line, next.id), memorySince: c.t - rq.SUITE_STEP_OVER_MS }));
+  assert.deepEqual(ahead(next), [2]);
+  // with none held, the first one that waits is not counted behind itself
+  remove(head.id, line);
+  assert.deepEqual(ahead(last, plain), [1, 2]);
+  // a suite that arrives while the memory is measured refuses too, with its count
+  const late = freshDir();
+  const early = queued(late, c, { session: 'p' });
+  c.t += GRACE_MS;
+  const refused = tryAdmit(early.id, opts(late, c, { measure: () => { queuedSuite(late, c, 'z'); return ok(); } }));
+  assert.deepEqual([refused.why, refused.ahead], ['suite', 1]);
+
+  // A remove that another program holds up is tried again, as a rename is, and says whether the file is gone.
+  const stuckDir = freshDir();
+  const real = fs.rmSync;
+  const removeAgainst = (fails, code) => {
+    const t = queuedSuite(stuckDir, c, 'a');
+    let tries = 0;
+    fs.rmSync = (...args) => {
+      if (tries++ < fails) throw Object.assign(new Error(code), { code });
+      return real(...args);
+    };
+    try {
+      return [remove(t.id, stuckDir), tries, fs.existsSync(path.join(stuckDir, `${t.id}.json`))];
+    } finally {
+      fs.rmSync = real;
+    }
+  };
+  for (const code of ['EBUSY', 'EPERM', 'EACCES']) assert.deepEqual(removeAgainst(2, code), [true, 3, false], code);
+  const since = Date.now();
+  assert.deepEqual(removeAgainst(Infinity, 'EBUSY'), [false, 7, true]);
+  assert.ok(Date.now() - since < 2000, 'the waits add up to half a second');
+  assert.deepEqual(removeAgainst(Infinity, 'EISDIR'), [false, 1, true], 'another error is not tried again');
+  assert.equal(remove('no-such-ticket', stuckDir), true);
+
   // A look reads a ticket file again while another program holds it: a held suite left out would let a second one in. The waits add
   // up to 200 ms over all the files, because a look runs under the lock. A file that is gone is not tried again.
   const busy = freshDir();
@@ -1402,11 +1444,17 @@ test('suite turn: a held suite lives while renewed and ends 40 minutes after the
   assert.equal(rq.TTL_SUITE_MS, 40 * MIN);
   assert.equal(stored(dir, suite.id).ttlMs, rq.TTL_SUITE_MS);
   assert.equal(rq.reservedGb(view(look).held, c.t), 4, 'a held suite counts like any shell lease');
+  const granted = c.t;
+  assert.equal(stored(dir, suite.id).grantedAt, granted);
   for (let i = 0; i < 4; i++) {
     c.t += 30 * MIN;
     assert.equal(rq.renewSuite(suite.id, look), true);
     assert.equal(view(look).suite.held.admittedAt, c.t);
+    assert.equal(rq.suiteSince(view(look).suite.held), granted, 'a renewal leaves the time of the grant');
   }
+  // a waiting suite counts from its arrival, and one that an older copy admitted from its admission
+  assert.equal(rq.suiteSince({ enqueuedAt: 5, admittedAt: null }), 5);
+  assert.equal(rq.suiteSince({ enqueuedAt: 5, admittedAt: 9 }), 9);
   c.t += rq.TTL_SUITE_MS;
   assert.equal(view(look).suite.held.id, suite.id);
   c.t += 1;
@@ -1421,6 +1469,7 @@ test('suite turn: a held suite lives while renewed and ends 40 minutes after the
   c.t += 10000;
   for (const id of [lease.id, waiter.id, 'no-such-ticket']) assert.equal(rq.renewSuite(id, look), false, id);
   assert.equal(stored(dir, lease.id).admittedAt, at);
+  assert.equal('grantedAt' in stored(dir, lease.id), false, 'only a suite keeps the time of its grant');
   assert.equal(stored(dir, waiter.id).admittedAt, null);
 
   // A renewal that cannot be written is an error, never a yes.
