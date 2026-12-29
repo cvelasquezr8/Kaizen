@@ -112,7 +112,7 @@ test('[overlay] uninstall deletes a CLAUDE.md the install created, and keeps an 
   assert.ok(read(`${target}/kaizen/backups/${stamp(5)}/CLAUDE.md`).endsWith('added by the owner\r\n'));
 });
 
-test('[overlay] a rerun without --overlay refreshes only the core block and leaves the overlay files and their records', async () => {
+test('[overlay] a rerun without --overlay of an unchanged overlay writes only CLAUDE.md for a new core and keeps the overlay files and their records', async () => {
   const root = fakeRoot();
   const { home, target } = profile();
   const dir = overlay();
@@ -129,7 +129,7 @@ test('[overlay] a rerun without --overlay refreshes only the core block and leav
   write(`${root}/CORE.md`, `${read(`${root}/CORE.md`)}extra core line\r\n`);
   const r = await step(root, yes(target), 6);
   assert.equal(r.code, 0, r.out + r.err);
-  assert.match(r.out, /^core refreshed$/m);
+  assert.match(r.out, /^core from overlay$/m);
   assert.doesNotMatch(r.out, /^remove /m);
   const claude = read(`${target}/CLAUDE.md`);
   assert.ok(claude.startsWith(`${OWNER}\r\n${S}`) && claude.includes('extra core line'));

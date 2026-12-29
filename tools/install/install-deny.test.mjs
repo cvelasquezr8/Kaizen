@@ -262,7 +262,7 @@ test('[deny] an overlay rule the owner took out is not claimed again when the ow
   assert.equal((await step(root, withOverlay(target, overlay(fragment({ permissions: { deny: ['mine'] } }))), 0)).code, 0);
   const s = settingsOf(target);
   write(`${target}/settings.json`, settingsText({ ...s, permissions: undefined }));
-  const plain = await step(root, yes(target), 5);
+  const plain = await step(root, [...yes(target), '--no-overlay'], 5);
   assert.equal(plain.code, 0, plain.out + plain.err);
   assert.deepEqual(denyLines(plain.out), []);
   write(`${target}/settings.json`, settingsText({ ...settingsOf(target), permissions: { deny: ['mine'] } }));

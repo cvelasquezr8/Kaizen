@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // One-command installer for the Kaizen core, skills, agents, hooks and tools. No dependencies; Node 20+.
 //
-// Usage: node tools/install/install.mjs [--target <dir>] [--overlay <dir>] [--plan] [--yes] [--uninstall] [--no-tools]
+// Usage: node tools/install/install.mjs [--target <dir>] [--overlay <dir> | --no-overlay] [--plan] [--yes] [--uninstall] [--no-tools]
 // Default target: <home>/.claude. Without --yes and without --plan the plan is printed and nothing is written (exit 2).
 // Exit: 0 done, 1 stopped (message printed, nothing written: the whole plan is built and checked before the first write),
 // 2 usage error or --yes missing, 5 a required external tool could not be installed (the Kaizen install is kept).
@@ -15,6 +15,8 @@
 // text plus the core block, and the other overlay files are owned files too. The overlay can also name an output style
 // (the outputStyle of a settings.json fragment, or the name: of its only output-styles/*.md): it is set in settings.json,
 // and add its own deny rules (the permissions.deny of that fragment) to the ones in deny-rules.json.
+// The manifest records the folder: an install with no --overlay uses it again, and --no-overlay forgets it and leaves what it
+// placed in the target as the owner's own.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -34,13 +36,14 @@ const BAD_MANIFEST = 'manifest is invalid, stopped';
 const PLUGIN_OF = { ponytail: 'ponytail@ponytail' };
 const GUARDS_FILE = 'kaizen/guards.json';
 const RETIRED = ['gentle-ai-explore.md', 'qa-runner-haiku.md'];
-const USAGE = 'usage: node tools/install/install.mjs [--target <dir>] [--overlay <dir>] [--plan] [--yes] [--uninstall] [--no-tools]';
+const USAGE = 'usage: node tools/install/install.mjs [--target <dir>] [--overlay <dir> | --no-overlay] [--plan] [--yes] [--uninstall] [--no-tools]';
 const NO_RULES = 'overlay has no owner-rules.md, stopped';
 const BAD_FRAGMENT = 'overlay settings.json must be an object whose outputStyle is a non-empty string, stopped';
 const BAD_PERMISSIONS = 'settings.json permissions must be an object whose deny is an array of strings, stopped';
 const BAD_OVERLAY_PERMISSIONS = `overlay ${BAD_PERMISSIONS}`;
 const BAD_DENY_RULES = 'tools/install/deny-rules.json must be an array of strings, stopped';
-const isOverlayPath = (rel) => rel === 'RTK.md' || rel.startsWith('output-styles/');
+// A recorded path outside the Kaizen folders was placed by an overlay, also under a name an older version copied.
+const fromAnOverlay = (rel) => !/^(skills|agents|kaizen)\//i.test(rel);
 const KAIZEN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..').replace(/\\/g, '/');
 
 // True when one folder is the other or holds it (links resolved, case-insensitive on Windows).
@@ -125,6 +128,27 @@ function ownedFiles(root) {
     for (const f of walk(`${root}/${dir}`)) m.set(`${to}${f}`, `${root}/${dir}/${f}`);
   }
   return m;
+}
+
+// Why a folder cannot be the overlay of a target, or null when it can.
+function overlayProblem(dir, t) {
+  if (!fs.lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return 'must be an existing folder, not a link';
+  return nested(dir, t) ? 'must not be the target, contain it or sit inside it' : null;
+}
+
+// The stop for a folder the last install recorded: nothing was typed, so it names the folder and both ways out.
+const unusableOverlay = (dir, why) => new Stop(`remembered overlay ${dir} cannot be used (${why.replace(/, stopped$/, '')}), stopped; pass --overlay <dir> to name the folder, or --no-overlay to install without it`);
+
+// The recorded folder, checked like a typed one and read. Every failure is a stop: it is never read as no overlay.
+function readRemembered(dir, t) {
+  try {
+    const problem = overlayProblem(dir, t);
+    if (problem) throw new Stop(problem);
+    const overlay = readOverlay(dir);
+    const [s, e] = markers(overlay.rules);
+    if (s.length + e.length && !validMarkers(s, e)) throw new Stop(BAD_MARKERS);
+    return overlay;
+  } catch (e) { throw unusableOverlay(dir, e.message); }
 }
 
 // The overlay files to copy (target-relative path -> source) and the owner text. Stops at any link inside the overlay.
@@ -404,12 +428,18 @@ function planInstall(t, kaizen, stamp, now, overlay) {
   // Names that differ only in case are the same file on Windows and macOS.
   const wasByLower = new Map(Object.keys(was).map((k) => [k.toLowerCase(), k]));
   const files = {};
-  const backups = [...(prev?.backups ?? [])];
+  let backups = [...(prev?.backups ?? [])];
   const settings = readSettings(t);
   let core = prev?.core ?? { created: false, sep: '' };
+  // Only --no-overlay gets here with an overlay on record and none to read: what it placed stays, as the owner's own.
+  const forgets = !overlay && Boolean(prev?.overlay);
 
   const cfile = abs('CLAUDE.md');
   const hadCore = fs.existsSync(cfile);
+  if (forgets) {
+    if (core.overlay && hadCore) add('keep as yours: owner text of CLAUDE.md (overlay forgotten)');
+    core = { created: core.created, sep: core.sep };
+  }
   const old = hadCore ? fs.readFileSync(cfile, 'latin1') : '';
   const coreText = fs.readFileSync(`${kaizen}/CORE.md`, 'latin1');
   // With an overlay the wanted file is the owner text plus the block; without one it is the file as it is, block refreshed.
@@ -445,8 +475,7 @@ function planInstall(t, kaizen, stamp, now, overlay) {
   } else if (c.status === 'up to date') add('core up to date');
   else {
     if (hadCore) backup('CLAUDE.md', false);
-    // A plain rerun after an overlay install keeps its record; only the separator follows a re-appended block.
-    if (c.status === 'appended') core = prev?.core.overlay ? { ...prev.core, sep: c.sep } : { created: !hadCore, sep: c.sep };
+    if (c.status === 'appended') core = { created: !hadCore, sep: c.sep };
     add(`core ${c.status}`, writeCore);
   }
 
@@ -476,7 +505,7 @@ function planInstall(t, kaizen, stamp, now, overlay) {
     if (have !== null && have !== hashes.get(rel) && have !== was[key]) differing.push(rel);
   }
   for (const [rel, h] of Object.entries(was)) {
-    if (srcLower.has(rel.toLowerCase()) || retiring.includes(rel) || (!overlay && prev?.overlay && isOverlayPath(rel))) continue;
+    if (srcLower.has(rel.toLowerCase()) || retiring.includes(rel) || (forgets && fromAnOverlay(rel))) continue;
     const have = shaOf(rel);
     if (have !== null && have !== h) differing.push(rel);
   }
@@ -500,13 +529,18 @@ function planInstall(t, kaizen, stamp, now, overlay) {
   // Files Kaizen no longer ships leave the manifest; the file goes too unless the owner changed it or the retire step took it.
   for (const [rel, h] of Object.entries(was)) {
     if (srcLower.has(rel.toLowerCase()) || retiring.includes(rel)) continue;
-    // Without --overlay the overlay files of an earlier install stay, with their recorded hash.
-    if (!overlay && prev?.overlay && isOverlayPath(rel)) { files[rel] = h; continue; }
     const have = shaOf(rel);
+    if (forgets && fromAnOverlay(rel)) {
+      if (have !== null) add(`keep as yours: ${rel} (overlay forgotten)`);
+      continue;
+    }
     if (have === h) add(`remove ${rel}`, drop(rel));
     else if (older.has(rel)) { backup(rel, true); add(`remove ${rel}`, dropMoved(rel)); }
     else if (have !== null) { keptEdited.add(rel); add(`keep owner-edited ${rel}`); }
   }
+
+  // No earlier backup goes back over what stays: its record leaves with it. An original whose place is empty still returns.
+  if (forgets) backups = backups.filter((b) => !(b.path === 'CLAUDE.md' || (fromAnOverlay(b.path) && shaOf(b.path) !== null)));
 
   // Hooks: every snippet command stays in settings.json and in the manifest. A recorded command that left the snippet is
   // removed too, unless its script was kept because the owner edited it.
@@ -563,8 +597,8 @@ function planInstall(t, kaizen, stamp, now, overlay) {
     ...foreign.flatMap((f) => f.group.hooks.map((h) => `remove hook ${f.event} ${f.group.matcher || '*'} ${h.command}`)), ...added.map((h) => `hook add ${h.event} ${h.command}`), ...updated.map((h) => `hook update ${h.event} ${h.command} ${h.what ?? 'timeout'} ${h.from} -> ${h.to}`)];
 
   // Output style: set only when the overlay names one and the owner has not changed what we set; the manifest keeps the old
-  // value so uninstall can put it back. A run that names none (or a plain rerun) leaves the setting and its record alone.
-  let outputStyle = prev?.outputStyle;
+  // value so uninstall can put it back. A run that names none leaves the setting alone; --no-overlay drops its record too.
+  let outputStyle = forgets ? undefined : prev?.outputStyle;
   for (const k of overlay?.ignored ?? []) add(`ignore settings key ${k}`);
   if (overlay?.style !== undefined) {
     // Never name a style that no installed file defines: the file that would define it is the owner's edited copy.
@@ -596,17 +630,15 @@ function planInstall(t, kaizen, stamp, now, overlay) {
   } else if (root !== kaizen) add('keep existing env KAIZEN_ROOT');
 
   // Deny rules: the missing ones are appended, and only a rule this installer added is ever taken out again. The record
-  // keeps the overlay's apart, so a run without --overlay leaves them as they are. One the owner took out leaves the record,
-  // so that run does not claim it again if the owner adds it back.
+  // keeps the overlay's apart: a run without an overlay claims none of them, so --no-overlay leaves them to the owner.
   const general = readDenyRules(kaizen);
-  const recorded = [...(prev?.deny?.kaizen ?? []), ...(prev?.deny?.overlay ?? [])];
+  const recorded = [...(prev?.deny?.kaizen ?? []), ...(overlay ? prev?.deny?.overlay ?? [] : [])];
   const haveDeny = next.permissions?.deny ?? [];
-  const keptDeny = overlay ? [] : (prev?.deny?.overlay ?? []).filter((r) => haveDeny.includes(r));
   const wantedDeny = [...new Set([...general, ...(overlay?.deny ?? [])])];
-  const dropping = new Set(recorded.filter((r) => !wantedDeny.includes(r) && !keptDeny.includes(r)));
+  const dropping = new Set(recorded.filter((r) => !wantedDeny.includes(r)));
   const fresh = wantedDeny.filter((r) => !haveDeny.includes(r));
   const ours = new Set([...recorded, ...fresh]);
-  const fromOverlay = overlay ? [...new Set(overlay.deny)].filter((r) => ours.has(r)) : keptDeny;
+  const fromOverlay = overlay ? [...new Set(overlay.deny)].filter((r) => ours.has(r)) : [];
   const fromKaizen = [...new Set(general)].filter((r) => ours.has(r) && !fromOverlay.includes(r));
   const dropped = [...new Set(haveDeny.filter((r) => dropping.has(r)))];
   if (fresh.length || dropped.length) {
@@ -614,6 +646,13 @@ function planInstall(t, kaizen, stamp, now, overlay) {
     lines.push(...dropped.map((r) => `remove deny ${r}`), ...fresh.map((r) => `add deny ${r}`));
   }
   const deny = fromKaizen.length || fromOverlay.length ? { kaizen: fromKaizen, overlay: fromOverlay } : undefined;
+  if (forgets) {
+    const stays = [
+      ...(prev.outputStyle && next.outputStyle === prev.outputStyle.value ? [`outputStyle ${prev.outputStyle.value}`] : []),
+      ...(prev.deny?.overlay ?? []).filter((r) => haveDeny.includes(r)).map((r) => `deny ${r}`),
+    ];
+    if (stays.length) add(`keep as yours: settings.json ${stays.join(', ')} (overlay forgotten)`);
+  }
 
   if (lines.length) {
     if (settings) backup('settings.json', false);
@@ -621,7 +660,7 @@ function planInstall(t, kaizen, stamp, now, overlay) {
   }
   const created = settings === null ? lines.length > 0 || (prev?.settings.created ?? false) : prev?.settings.created ?? false;
 
-  const overlayPath = overlay ? overlay.dir : prev?.overlay;
+  const overlayPath = overlay?.dir;
   const manifest = { version: version(kaizen), installedAt: now.toISOString(), files: Object.fromEntries(Object.entries(files).sort()), hooks, backups, core, settings: { created }, ...(replaced.length ? { replaced } : {}), ...(overlayPath ? { overlay: overlayPath } : {}), ...(outputStyle ? { outputStyle } : {}), ...(env ? { env } : {}), ...(deny ? { deny } : {}) };
   const same = (m) => JSON.stringify([m.version, m.files, m.hooks, m.backups, m.core, m.settings, m.overlay, m.outputStyle, m.replaced ?? [], m.env, m.deny]);
   if (!prev || same(prev) !== same(manifest)) {
@@ -722,10 +761,11 @@ function parse(argv) {
     } else if (a === '--overlay') {
       o.overlay = argv[++i];
       if (!o.overlay || o.overlay.startsWith('--')) return null;
-    } else if (a === '--plan' || a === '--yes' || a === '--uninstall' || a === '--no-tools') o[a.slice(2)] = true;
+    } else if (a === '--plan' || a === '--yes' || a === '--uninstall' || a === '--no-tools' || a === '--no-overlay') o[a.slice(2)] = true;
     else return null;
   }
-  return (o.plan && o.yes) || (o.uninstall && o.overlay) ? null : o;
+  const noOverlay = o['no-overlay'];
+  return (o.plan && o.yes) || (o.uninstall && (o.overlay || noOverlay)) || (o.overlay && noOverlay) ? null : o;
 }
 
 // Returns { code, out: lines for stdout, err }; the clock is a parameter so tests can tell two runs apart.
@@ -734,10 +774,16 @@ export function execute(argv, now = new Date()) {
   const o = parse(argv);
   if (!o) return { code: 2, out, err: USAGE };
   const t = path.resolve(o.target ?? path.join(os.homedir(), '.claude'));
-  const dir = o.overlay && path.resolve(o.overlay).replace(/\\/g, '/');
-  if (dir && !fs.lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return { code: 2, out, err: `${USAGE}\n--overlay ${dir} must be an existing folder, not a link` };
-  if (dir && nested(dir, t)) return { code: 2, out, err: `${USAGE}\n--overlay ${dir} must not be the target, contain it or sit inside it` };
+  const forward = (p) => path.resolve(p).replace(/\\/g, '/');
+  const typed = o.overlay && forward(o.overlay);
+  const problem = typed && overlayProblem(typed, t);
+  if (problem) return { code: 2, out, err: `${USAGE}\n--overlay ${typed} ${problem}` };
   try {
+    // With no --overlay the run is the one with the folder the last install recorded. An uninstall does not read it.
+    const last = typed || o.uninstall || o['no-overlay'] ? undefined : readManifest(t)?.overlay;
+    const remembered = last && forward(last);
+    const dir = typed || remembered;
+    const fromRecord = remembered ? { ...readRemembered(remembered, t), dir } : undefined;
     // The external tools layer is checked first, with the Kaizen plan, so a bad fake or overlay file stops the run before any write.
     let layer = null;
     let tools = null;
@@ -745,9 +791,10 @@ export function execute(argv, now = new Date()) {
     try {
       layer = o.uninstall || o['no-tools'] ? null : layerFor(t);
       tools = layer?.plan(dir) ?? null;
-    } catch (e) { throw new Stop(e.message); }
-    const overlay = dir ? { ...readOverlay(dir), dir } : undefined;
+    } catch (e) { throw remembered && e.message.startsWith('deps.local.json') ? unusableOverlay(dir, e.message) : new Stop(e.message); }
+    const overlay = fromRecord ?? (typed ? { ...readOverlay(typed), dir } : undefined);
     const actions = o.uninstall ? planUninstall(t, stamp) : planInstall(t, KAIZEN, stamp, now, overlay);
+    if (remembered) actions.unshift({ line: `overlay ${dir} (remembered from the last install; --no-overlay leaves it out)` });
     const lines = [...actions.map((a) => a.line), ...(tools?.lines ?? [])];
     if (o.plan) return { code: 0, out: lines };
     if (!o.yes) return { code: 2, out: [...lines, 'rerun with --yes to apply'] };
