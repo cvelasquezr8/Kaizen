@@ -1,6 +1,7 @@
 // The line of the session start about an installed copy that is behind: files the installer ships changed between the commit
 // in the manifest of this profile and the local main of the Kaizen checkout. null when there is nothing to say; a comparison
-// that cannot be made is a line too. See README.md in this folder.
+// that cannot be made is a line too. Git runs with the environment of the caller, so the hook removes the repository variables
+// of the session first. See README.md in this folder.
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -11,8 +12,6 @@ const SHIPPED = ['CORE.md', 'skills', 'agents', 'hooks', 'tools']; // what tools
 const MAIN = 'refs/heads/main';
 const GIT_LIMIT_MS = 400; // for one call, and never more than what is left of the budget of the hook
 const GIT_LEAST_MS = 50; // with less than this a call is not started
-// A git hook sets these: with them git would read another repository than the checkout.
-const ELSEWHERE = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_NAMESPACE'];
 const NOT_COMPARABLE = 'git cannot compare the commit of its manifest with main';
 
 // Its message is one of the fixed reasons of the line: no program output reaches the session.
@@ -38,12 +37,10 @@ function installedCommit(kaizenHome) {
 function git(checkout, limit, args) {
   const timeout = limit();
   if (timeout < GIT_LEAST_MS) throw new CannotCompare('git took too long');
-  const env = { ...process.env };
-  for (const key of ELSEWHERE) delete env[key];
   let r;
   try {
     // Windows looks for `git` in the current folder of the child first: the checkout, never the folder of the session.
-    r = spawnSync('git', ['-c', 'core.fsmonitor=false', '-C', checkout, ...args], { cwd: checkout, encoding: 'utf8', env, timeout, windowsHide: true });
+    r = spawnSync('git', ['-c', 'core.fsmonitor=false', '-C', checkout, ...args], { cwd: checkout, encoding: 'utf8', timeout, windowsHide: true });
   } catch (error) { r = { error }; }
   if (!r.error) return r;
   throw new CannotCompare(r.error.code === 'ENOENT' ? 'git is not found' : r.error.code === 'ETIMEDOUT' ? 'git took too long' : 'git did not run');
@@ -73,8 +70,8 @@ function commitsBehind(checkout, commit, limit) {
   return diff.status ? count : 0;
 }
 
-// `left` answers the milliseconds left of the budget of the caller.
-export function behindLine(checkout, { kaizenHome = guardHome(), home = os.homedir(), limitMs = GIT_LIMIT_MS, left = () => Infinity } = {}) {
+// `left` answers the milliseconds left of the budget of the caller; `failed` is told why a comparison could not be made.
+export function behindLine(checkout, { kaizenHome = guardHome(), home = os.homedir(), limitMs = GIT_LIMIT_MS, left = () => Infinity, failed = () => {} } = {}) {
   const root = slashes(checkout);
   const limit = () => Math.floor(Math.min(limitMs, left()));
   try {
@@ -83,8 +80,11 @@ export function behindLine(checkout, { kaizenHome = guardHome(), home = os.homed
     if (!count) return null;
     const profile = path.dirname(path.resolve(kaizenHome));
     const target = path.relative(path.join(home, '.claude'), profile) === '' ? '' : ` --target "${slashes(profile)}"`;
-    return `Kaizen, installed copy is ${count} commits behind: node "${root}/tools/install/install.mjs" --yes${target}`;
+    // The installer copies the files of the checkout as they are, not those of main.
+    return `Kaizen, installed copy is ${count} commits behind main; with main checked out: node "${root}/tools/install/install.mjs" --yes${target}`;
   } catch (e) {
-    return `Kaizen, could not compare the installed copy with ${root}: ${e instanceof CannotCompare ? e.message : 'unexpected error'}`;
+    const why = e instanceof CannotCompare ? e.message : 'unexpected error';
+    failed(why);
+    return `Kaizen, could not compare the installed copy with ${root}: ${why}`;
   }
 }

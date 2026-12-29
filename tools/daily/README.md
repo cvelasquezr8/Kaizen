@@ -1,7 +1,7 @@
 # daily
 Runs the scheduled jobs that are due. `checks/schedule.json` says how often each one is due, its time limit and its command; `checks/schedule.mjs` reads and writes the results and holds the due rule. No dependencies; Node 20+.
 
-It runs from the Kaizen checkout: it needs `checks/`, which an installed copy does not have.
+It runs from the Kaizen checkout: it needs `checks/`, which an installed copy does not have. At its start it removes every variable of git from its environment (`GIT_...`, any case) but the settings (`GIT_CONFIG...`): a runner started from a git hook carries the ones of that repository, and no job may work there.
 
 ```
 node tools/daily/daily.mjs run [--job <id>] [--home <dir>]
@@ -50,7 +50,7 @@ A dead lock is replaced only under the guard file `runner.lock.takeover`, which 
 When a runner is killed, what its job had started may live on: the next run looks for it as above. A process whose own parent had already ended may not be found.
 
 What the table cannot show:
-- A process number that the system gives to another program within seconds can be taken for one of the job, and that program be ended.
+- A process number that the system gives to another program within seconds, or within the minute of the wait when the table cannot be read, can be taken for one of the job, and that program be ended.
 - A number that is given again inside the tree of the job is not followed.
 - A runner killed between the result of a leftover and the lock counts that failure twice.
 - What was started by a process that began and ended between two reads is not found. Nor is what a process no run saw alive started after the limit of the job and the wait.

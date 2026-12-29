@@ -9,37 +9,69 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { logRun } from '../lib/guard-core.mjs';
-import { behindLine } from './behind.mjs';
+
+// A session started from a git hook carries the variables of that repository: they would send the git of this process, and of
+// the runner it starts, there. The settings (GIT_CONFIG...) choose no repository and stay.
+for (const key of Object.keys(process.env)) if (/^GIT_(?!CONFIG)/i.test(key)) delete process.env[key];
 
 const BUDGET_MS = 1500; // from the start of the process; past it no more text is worked out
 const LINE_MAX = 300;
 const NAMES_MAX = 5;
+const LATE = 'Kaizen, late or failed: ';
 const NO_ROOT = 'Kaizen: KAIZEN_ROOT is not set or has no checks/schedule.mjs, so the scheduled functions are not checked.';
 const MARK = /^found-\d{4}-\d{2}-\d{2}-.+\.mark$/;
 
 const spent = () => performance.now() >= BUDGET_MS;
-const printable = (text) => text.replace(/\p{Cc}/gu, '?');
+// Control and format characters and the two separators could hide text, turn it round or start a new line.
+const printable = (text) => text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '?');
 const cut = (line) => (line.length > LINE_MAX ? `${line.slice(0, LINE_MAX - 3)}...` : line);
 const pad = (n) => String(n).padStart(2, '0');
 const dayOf = (now) => { const d = new Date(now); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
 
-// The schedule module of the checkout KAIZEN_ROOT names, or null. A relative path would depend on the folder of the session.
+// One place from whatever folder: on Windows a path with no drive or share is one on the drive of the session.
+const rooted = (p) => path.isAbsolute(p) && (process.platform !== 'win32' || /^([a-z]:|[\\/]{2})/i.test(p));
+
+// The schedule module of the checkout KAIZEN_ROOT names, or null. Any other path would depend on the folder of the session.
 function scheduleModule(root) {
-  if (!root || !path.isAbsolute(root)) return null;
+  if (!root || !rooted(root)) return null;
   const file = path.join(root, 'checks', 'schedule.mjs');
   try { return fs.statSync(file).isFile() ? file : null; } catch { return null; }
 }
 
+// Each reason gets an equal share of `room`; one that needs less leaves the rest to the longer ones.
+function shares(reasons, room) {
+  const out = [...reasons];
+  const shortestFirst = reasons.map((_, i) => i).sort((a, b) => reasons[a].length - reasons[b].length);
+  let left = room;
+  shortestFirst.forEach((i, n) => {
+    const share = Math.floor(left / (shortestFirst.length - n));
+    if (out[i].length > share) out[i] = `${out[i].slice(0, Math.max(share - 3, 0))}...`;
+    left -= out[i].length;
+  });
+  return out;
+}
+
+// Every function that is late or failed is named: the reasons are what gets shorter.
 function lateLine(items) {
   const late = items.filter((i) => ['NEVER', 'LATE', 'FAILED'].includes(i.status)).map((i) => {
     const head = [i.id, i.name].filter(Boolean).join(' ');
     // The reason is only in the printed line of the item, after its status, id and name.
     const detail = i.line.slice(`${i.status} ${head}: `.length);
     const why = i.status === 'NEVER' ? 'never ran' : i.status === 'LATE' ? `${detail} days old` : detail;
-    return `${head} (${why})`;
+    // `), ` ends an item, also for the proof of a start: a reason must not look like that.
+    return { head: printable(head), why: printable(why).replaceAll('), ', '); ') };
   });
-  return late.length ? cut(printable(`Kaizen, late or failed: ${late.join(', ')}`)) : null;
+  if (!late.length) return null;
+  // As many as fit with at least `...` for each reason, and the first one whatever its length.
+  for (let shown = late.length; ; shown--) {
+    const part = late.slice(0, shown);
+    const more = shown < late.length ? `, and ${late.length - shown} more` : '';
+    // What the names, their ` ()`, the commas and the end of the line leave for the reasons.
+    const room = LINE_MAX - LATE.length - more.length - part.reduce((n, i) => n + i.head.length + 5, -2);
+    if (shown > 1 && room < part.reduce((n, i) => n + Math.min(i.why.length, 3), 0)) continue;
+    const reasons = shares(part.map((i) => i.why), room);
+    return cut(`${LATE}${part.map((i, n) => `${i.head} (${reasons[n]})`).join(', ')}${more}`);
+  }
 }
 
 // True when this function with these names was not shown yet today. The mark is made with an exclusive create, so of two
@@ -79,24 +111,26 @@ function foundLine(items, dir, now) {
 }
 
 // Starts the runner when a built job is due, and does not wait for it: the lock of the runner keeps one of several.
-// Returns { started, broken }; broken when a job is due and no runner could be started.
-function startRunner({ checkout, home, table, now, isDue, readResult }) {
+// Returns { started, why }; `why` when a job is due and no runner could be started.
+async function startRunner({ checkout, home, table, now, isDue, readResult }) {
   const due = Object.entries(table).some(([id, e]) => e?.state === 'built' && e.kind === 'job' && isDue(e, readResult(home, id), now));
-  if (!due) return { started: false, broken: false };
+  if (!due) return { started: false };
   const runner = path.join(checkout, 'tools', 'daily', 'daily.mjs');
-  let child;
   try {
-    if (fs.existsSync(runner)) {
-      child = spawn(process.execPath, [runner, 'run'], { cwd: checkout, detached: true, stdio: 'ignore', windowsHide: true });
-      child.on('error', () => {}); // without a listener a failed start would end the hook with an error
-      child.unref();
-    }
-  } catch { /* said in the run line */ }
-  const started = child?.pid !== undefined;
-  return { started, broken: !started };
+    if (!fs.existsSync(runner)) return { started: false, why: 'no script' };
+    const child = spawn(process.execPath, [runner, 'run'], { cwd: checkout, detached: true, stdio: 'ignore', windowsHide: true });
+    // A start that fails says so in an event on the next turn; without a listener it would end the hook with an error.
+    const failure = new Promise((resolve) => { child.on('error', resolve); setImmediate(resolve); });
+    child.unref();
+    if (child.pid !== undefined) return { started: true };
+    return { started: false, why: (await failure)?.code ?? 'no code' };
+  } catch (e) {
+    return { started: false, why: e.code ?? 'no code' };
+  }
 }
 
 const record = { session: '', source: null, lines: 0, started: false, verdict: 'ok' };
+let step = 'input'; // what the hook is doing, for the run line of a failure
 
 function print(lines) {
   if (!lines.length) return;
@@ -113,20 +147,26 @@ async function main(now) {
   const silent = record.source === 'compact';
 
   const checkout = process.env.KAIZEN_ROOT;
+  step = 'module';
   const file = scheduleModule(checkout);
   if (!file) {
     record.verdict = 'no-root';
+    step = 'output';
     print(silent ? [] : [NO_ROOT]);
     return;
   }
   const { loadTable, stateDir, readResult, isDue, schedule } = await import(pathToFileURL(file).href);
+  step = 'table';
   const table = loadTable();
+  step = 'state';
   const home = os.homedir();
   const lines = [];
-  if (!silent && !spent()) {
-    const { items } = schedule({ home, table, now });
-    // An item with no id is the state folder itself: nothing it holds can be trusted or written.
-    if (items.some((i) => i.id === null)) throw new Error('the state folder cannot be listed');
+  const inTime = !silent && !spent();
+  // Read for every source and also past the budget: with a state folder that cannot be listed no runner may start.
+  const { items } = schedule({ home, table, now });
+  // An item with no id is the state folder itself: nothing it holds can be trusted or written.
+  if (items.some((i) => i.id === null)) throw new Error('the state folder cannot be listed');
+  if (inTime) {
     const late = lateLine(items);
     if (late) lines.push(late);
     if (!spent()) {
@@ -134,21 +174,33 @@ async function main(now) {
       if (found) lines.push(found);
     }
     if (!spent()) {
-      const behind = behindLine(checkout, { left: () => BUDGET_MS - performance.now() });
-      if (behind) lines.push(cut(printable(behind)));
+      // Loaded here, so that a copy with a file missing still says the other lines.
+      try {
+        const { behindLine } = await import('./behind.mjs');
+        const behind = behindLine(checkout, { left: () => BUDGET_MS - performance.now(), failed: (why) => { record.compare = why; } });
+        if (behind) lines.push(cut(printable(behind)));
+      } catch {
+        record.compare = 'behind.mjs cannot be loaded';
+      }
     }
   }
   if (!silent && spent()) record.verdict = 'over-budget';
 
-  const { started, broken } = startRunner({ checkout, home, table, now, isDue, readResult });
+  const { started, why } = await startRunner({ checkout, home, table, now, isDue, readResult });
   record.started = started;
-  if (broken) record.verdict = 'runner-not-started';
+  if (why) Object.assign(record, { verdict: 'runner-not-started', why });
+  step = 'output';
   print(lines);
 }
 
 try {
   await main(Date.now());
-} catch {
+} catch (e) {
   record.verdict = 'error'; // nothing is printed: a failure of this hook must not reach the session
+  // Never the message: it can quote a file or name a path.
+  record.why = typeof e?.code === 'string' ? `${step} ${e.code}` : step;
 }
-logRun('daily-start', { ...record, ms: Math.round(performance.now()) });
+try {
+  const { logRun } = await import('../lib/guard-core.mjs');
+  logRun('daily-start', { ...record, ms: Math.round(performance.now()) });
+} catch { /* without the library there is no run log to say it in */ }

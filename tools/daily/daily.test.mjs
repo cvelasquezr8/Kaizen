@@ -76,7 +76,7 @@ if (how.breakLock) {
   fs.rmSync(lock);
   fs.mkdirSync(lock);
 }
-note('ran.log', { id: argv[0], argv, cwd: process.cwd(), guardHome: process.env.KAIZEN_GUARD_HOME ?? null, pid: process.pid });
+note('ran.log', { id: argv[0], argv, cwd: process.cwd(), guardHome: process.env.KAIZEN_GUARD_HOME ?? null, pid: process.pid, git: Object.keys(process.env).filter((k) => /^GIT_/i.test(k)) });
 const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 if (how.sleep) await pause(how.sleep);
 if (how.hold) while (!fs.existsSync(path.join(home, 'release'))) await pause(25);
@@ -222,6 +222,17 @@ test('a due job runs with no shell from the checkout, with its arguments and the
   assert.ok(Number.isInteger(line.ms));
   assert.deepEqual(line.jobs.map(({ id, status }) => [id, status]), [['F902', 'ok']]);
   assert.ok(Number.isInteger(line.jobs[0].ms) && line.jobs[0].ms > 0);
+});
+
+test('a job is given none of the repository variables of the session, and keeps the git settings', () => {
+  const home = freshHome();
+  const settings = { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.fsmonitor', GIT_CONFIG_VALUE_0: 'false' };
+  const other = path.join(home, 'other', '.git');
+  const r = cli(home, ['run', '--job', 'F902'], { GIT_DIR: other, GIT_INDEX_FILE: path.join(other, 'index'), git_work_tree: home, Git_Common_Dir: other, ...settings });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  const [{ git }] = ran(home);
+  assert.deepEqual(git.filter((k) => !/^GIT_CONFIG/i.test(k)), []);
+  assert.deepEqual(Object.keys(settings).filter((k) => !git.includes(k)), []);
 });
 
 test('the due jobs run one after another in table order, and waiting jobs and reports are not run', async () => {

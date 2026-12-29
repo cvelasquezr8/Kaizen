@@ -916,6 +916,32 @@ test('the tripwire smoke writes only into a temporary judge home', () => {
   assert.deepEqual(fs.readdirSync(named), []);
 });
 
+// A session started from a git hook carries the variables of that repository. All of it here is made up.
+test('the repository variables of the session never reach the smoke run: the repository they name is left as it was', () => {
+  const p = profile();
+  const main = tmp();
+  const linked = `${tmp()}/linked`;
+  const clean = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k)));
+  const git = (cwd, ...a) => {
+    const r = spawnSync('git', ['-C', cwd, '-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', '-c', `core.hooksPath=${main}/no-hooks`, ...a], { encoding: 'utf8', env: clean });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout;
+  };
+  git(main, 'init', '-q');
+  git(main, 'commit', '-q', '--allow-empty', '-m', 'first');
+  git(main, 'worktree', 'add', '-q', linked);
+  w(`${linked}/staged.txt`, 'work\n');
+  git(linked, 'add', 'staged.txt');
+  const config = () => fs.readFileSync(`${main}/.git/config`, 'utf8');
+  const state = () => [git(linked, 'log', '--format=%an %s'), git(linked, 'status', '--porcelain')];
+  const before = [config(), ...state()];
+  const r = run(p, [], { env: { GIT_DIR: `${main}/.git/worktrees/linked`, GIT_INDEX_FILE: `${main}/.git/worktrees/linked/index` } });
+  // The config goes first: a repository made bare by the run would make the git calls below fail.
+  assert.equal(config(), before[0]);
+  assert.deepEqual(state(), before.slice(1));
+  assert.equal(line(r, 'hook-tripwire'), 'OK hook-tripwire: advisory', r.out);
+});
+
 test('instructions-core is OK when the latest session loaded the user CLAUDE.md and it holds the core markers', () => {
   const p = profile();
   const r = run(p);

@@ -29,10 +29,10 @@ const slashes = (p) => p.replace(/\\/g, '/');
 let edits = 0;
 
 // A made-up checkout with its own repository, and a made-up profile in a scratch home.
-function world({ profile = '.claude' } = {}) {
+function world({ profile = '.claude', name = 'checkout' } = {}) {
   const root = fs.mkdtempSync(path.join(SCRATCH, 'w-'));
   const home = path.join(root, 'home');
-  const checkout = path.join(root, 'checkout');
+  const checkout = path.join(root, name);
   const kaizenHome = path.join(home, profile, 'kaizen');
   for (const dir of [kaizenHome, checkout]) fs.mkdirSync(dir, { recursive: true });
   const w = { root, home, checkout, kaizenHome };
@@ -53,7 +53,7 @@ function world({ profile = '.claude' } = {}) {
   w.commit = (...files) => { for (const file of files) w.write(file); return w.save(); };
   w.manifest = (version) => fs.writeFileSync(path.join(kaizenHome, 'manifest.json'), JSON.stringify({ version, files: {} }));
   w.line = (options) => behindLine(checkout, { kaizenHome, home, limitMs: 2000, ...options });
-  w.behind = (n, target) => `Kaizen, installed copy is ${n} commits behind: node "${slashes(checkout)}/tools/install/install.mjs" --yes${target ? ` --target "${slashes(target)}"` : ''}`;
+  w.behind = (n, target) => `Kaizen, installed copy is ${n} commits behind main; with main checked out: node "${slashes(checkout)}/tools/install/install.mjs" --yes${target ? ` --target "${slashes(target)}"` : ''}`;
   w.cannot = (reason) => `Kaizen, could not compare the installed copy with ${slashes(checkout)}: ${reason}`;
   w.git(['init', '-q', '-b', 'main']);
   w.base = w.commit('CORE.md', 'skills/a/SKILL.md', 'agents/a.md', 'hooks/a.mjs', 'tools/a.mjs', 'docs/a.md');
@@ -238,6 +238,7 @@ test('each git call has no shell, a limit of 400 ms and no file system monitor',
     assert.deepEqual(args.slice(0, 4), ['-c', 'core.fsmonitor=false', '-C', w.checkout]);
     assert.equal(options.timeout, 400);
     assert.equal(options.cwd, w.checkout);
+    assert.equal(options.windowsHide, true);
     assert.ok(!options.shell);
   }
 });
@@ -300,12 +301,10 @@ for (const [kind, at, result, reason] of [
   });
 }
 
-test('the repository variables of the session do not choose another repository', (t) => {
+test('a tag named main is not the branch main', () => {
   const w = world();
+  w.git(['tag', 'main', w.base]);
   w.commit('hooks/a.mjs');
-  const other = world();
-  t.after(() => { delete process.env.GIT_DIR; });
-  process.env.GIT_DIR = path.join(other.checkout, '.git');
   assert.equal(w.line(), w.behind(1));
 });
 
@@ -325,12 +324,11 @@ function hookWorld(options) {
   fs.mkdirSync(state, { recursive: true });
   fs.writeFileSync(path.join(state, 'F42.json'), JSON.stringify({ schema: 1, id: 'F42', at: new Date().toISOString(), status: 'found', summary: 'one', named: ['a'], artifact: null }));
   w.hook = ({ source = 'startup', preload, cwd = w.root, env = {} } = {}) => {
-    const flags = [];
-    if (preload) {
-      const file = path.join(w.root, 'preload.mjs');
-      fs.writeFileSync(file, preload);
-      flags.push('--import', pathToFileURL(file).href);
-    }
+    const flags = [PATIENT_GIT, preload].filter(Boolean).flatMap((code, i) => {
+      const file = path.join(w.root, `preload-${i}.mjs`);
+      fs.writeFileSync(file, code);
+      return ['--import', pathToFileURL(file).href];
+    });
     const r = cp.spawnSync(process.execPath, [...flags, script], {
       input: JSON.stringify({ session_id: 's-1', source }), encoding: 'utf8', timeout: 20000, cwd,
       env: { ...process.env, HOME: w.home, USERPROFILE: w.home, KAIZEN_GUARD_HOME: w.kaizenHome, KAIZEN_ROOT: w.checkout, ...env },
@@ -340,6 +338,13 @@ function hookWorld(options) {
   w.lastRun = () => JSON.parse(fs.readFileSync(path.join(w.kaizenHome, 'logs', 'runs.jsonl'), 'utf8').trim().split('\n').at(-1));
   return w;
 }
+// A loaded machine can make git take longer than the 400 ms of a call, which would fail a test of something else.
+const PATIENT_GIT = `import cp from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
+const real = cp.spawnSync;
+cp.spawnSync = (command, args, options) => real(command, args, command === 'git' ? { ...options, timeout: 2000 } : options);
+syncBuiltinESMExports();
+`;
 const said = (r, ...expected) => assert.deepEqual(r, { status: 0, out: expected.map((l) => `${l}\n`).join(''), err: '' });
 
 test('the hook says it as the third line, inside its budget, on a repository with a history', (t) => {
@@ -369,6 +374,28 @@ test('the hook says that it could not compare and keeps its other lines', () => 
   w.manifest('unknown');
   said(w.hook(), LATE, FOUND, w.cannot('its manifest has no commit id'));
   assert.equal(w.lastRun().verdict, 'ok');
+  assert.equal(w.lastRun().compare, 'its manifest has no commit id');
+});
+
+test('none of the repository variables of the session reaches the git of the hook', () => {
+  const w = hookWorld();
+  w.commit('hooks/a.mjs');
+  const names = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'git_object_directory', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_NAMESPACE', 'GIT_REFERENCE_BACKEND', 'Git_Index_File'];
+  said(w.hook({ env: Object.fromEntries(names.map((name) => [name, path.join(w.root, 'elsewhere')])) }), LATE, FOUND, w.behind(1));
+  assert.equal(w.lastRun().compare, undefined);
+});
+
+test('the line about the copy has no format character, like the others', () => {
+  const w = hookWorld({ name: '\u202echeckout' });
+  w.commit('hooks/a.mjs');
+  said(w.hook(), LATE, FOUND, w.behind(1).replace('\u202e', '?'));
+});
+
+test('the line about the copy is at most 300 characters, like the others', () => {
+  const w = hookWorld({ profile: `.claude-${'x'.repeat(120)}` });
+  w.commit('hooks/a.mjs');
+  const line = w.hook().out.split('\n')[2];
+  assert.equal(line, `${w.behind(1, path.join(w.home, `.claude-${'x'.repeat(120)}`)).slice(0, 297)}...`);
 });
 
 test('the hook gives git only what is left of its budget', () => {

@@ -502,6 +502,9 @@ export async function runDaily({
 }
 
 async function main([command, ...args]) {
+  // A runner started from a git hook carries the variables of that repository, and every job would inherit them: their git
+  // commands would then work there. The settings (GIT_CONFIG...) choose no repository and stay.
+  for (const key of Object.keys(process.env)) if (/^GIT_(?!CONFIG)/i.test(key)) delete process.env[key];
   let home = os.homedir();
   let only = null;
   let bad = command !== 'run';

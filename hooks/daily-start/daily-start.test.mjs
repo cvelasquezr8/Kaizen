@@ -121,7 +121,7 @@ const inputOf = (options) => {
 };
 
 function hook(w, options = {}) {
-  const r = spawnSync(process.execPath, ['--import', preload(w, options.fault ?? ''), script], {
+  const r = spawnSync(process.execPath, ['--import', preload(w, options.fault ?? ''), options.script ?? script], {
     input: inputOf(options), encoding: 'utf8', env: environment(w, options), cwd: w.root, timeout: 20000,
   });
   return { status: r.status, out: r.stdout, err: r.stderr };
@@ -186,7 +186,7 @@ test('a line is at most 300 characters', (t) => {
   const w = world(t, { results: { ...allOk(), F63: result('F63', { status: 'failed', summary: 'x'.repeat(400) }), F67: found('F67', 'y'.repeat(400)) } });
   const out = hook(w).out.split('\n');
   assert.equal(out.length, 3);
-  assert.equal(out[0], `Kaizen, late or failed: F63 daily memory backup (${'x'.repeat(248)}...`);
+  assert.equal(out[0], `Kaizen, late or failed: F63 daily memory backup (${'x'.repeat(247)}...)`);
   assert.equal(out[0].length, 300);
   assert.equal(out[1].length, 300);
   assert.ok(out[1].startsWith('Kaizen, found: F67 daily doctor: yyy') && out[1].endsWith('...'), out[1]);
@@ -333,8 +333,8 @@ test('a schedule module that cannot be looked at is said like a missing one', (t
   said(hook(w, { fault: "fail('statSync', 'schedule\\\\.mjs$');" }), NO_ROOT);
 });
 
-const failed = (w, fields = {}) => {
-  assert.deepEqual(lastRun(w), run({ verdict: 'error', ...fields }));
+const failed = (w, why, fields = {}) => {
+  assert.deepEqual(lastRun(w), run({ verdict: 'error', why, ...fields }));
   assert.deepEqual(w.spawned(), []);
 };
 
@@ -342,21 +342,21 @@ test('a schedule module that cannot be loaded prints nothing and leaves a run li
   const w = world(t);
   fs.writeFileSync(path.join(w.checkout, 'checks', 'schedule.mjs'), 'export const = ;\n');
   quiet(hook(w));
-  failed(w);
+  failed(w, 'module');
 });
 
 for (const [kind, table] of [['is damaged', '{ "F63": '], ['is not an object', '[]']]) {
   test(`a table that ${kind} prints nothing and leaves a run line`, (t) => {
     const w = world(t, { table });
     quiet(hook(w));
-    failed(w);
+    failed(w, 'table');
   });
 }
 
 test('a table that cannot be read prints nothing and leaves a run line', (t) => {
   const w = world(t, { results: {} });
   quiet(hook(w, { fault: "fail('readFileSync', 'schedule\\\\.json$');" }));
-  failed(w);
+  failed(w, 'table');
 });
 
 test('a state folder that is a file prints nothing and leaves a run line', (t) => {
@@ -364,13 +364,13 @@ test('a state folder that is a file prints nothing and leaves a run line', (t) =
   fs.rmSync(w.state, { recursive: true });
   fs.writeFileSync(w.state, 'not a folder');
   quiet(hook(w));
-  failed(w);
+  failed(w, 'state');
 });
 
 test('a state folder that cannot be listed prints nothing and leaves a run line', (t) => {
   const w = world(t);
   quiet(hook(w, { fault: "fail('readdirSync', 'schedule$');" }));
-  failed(w);
+  failed(w, 'state');
 });
 
 test('a result that cannot be read is named, never counted as in order', (t) => {
@@ -385,18 +385,18 @@ test('a new home has no state folder and names every built function as never run
   assert.equal(lastRun(w).started, true);
 });
 
-for (const [kind, options] of [['not JSON', { raw: 'nope' }], ['not an object', { raw: '[1]' }], ['empty', { raw: '' }], ['unreadable', { fault: "fail('readFileSync', '^0$');" }]]) {
+for (const [kind, options, why] of [['not JSON', { raw: 'nope' }], ['not an object', { raw: '[1]' }], ['a bare number', { raw: '5' }], ['empty', { raw: '' }], ['unreadable', { fault: "fail('readFileSync', '^0$');" }, 'input EPERM']]) {
   test(`input that is ${kind} prints nothing and leaves a run line`, (t) => {
     const w = world(t, { results: {} });
     quiet(hook(w, options));
-    failed(w, { session: '', source: null });
+    failed(w, why ?? 'input', { session: '', source: null });
   });
 }
 
 test('an output that cannot be written still ends in exit 0 with a run line', (t) => {
   const w = world(t, { results: {} });
   quiet(hook(w, { fault: "fail('writeSync', '^1$');" }));
-  assert.deepEqual(lastRun(w), run({ started: true, verdict: 'error' }));
+  assert.deepEqual(lastRun(w), run({ started: true, verdict: 'error', why: 'output EPERM' }));
 });
 
 test('a run log that cannot be written changes nothing else', (t) => {
@@ -410,15 +410,15 @@ test('a run log that cannot be written changes nothing else', (t) => {
 
 const spawnThrows = "cp.spawn = () => { throw Object.assign(new Error('injected fault'), { code: 'EAGAIN' }); };";
 const spawnErrors = "cp.spawn = (command, args, options) => realSpawn(command + '-missing', args, options);";
-for (const [kind, breaks] of [
-  ['a runner script that is missing', (w) => { fs.rmSync(path.join(w.checkout, 'tools', 'daily', 'daily.mjs')); return ''; }],
-  ['a runner that cannot be started', () => spawnThrows],
-  ['a runner start that fails later', () => spawnErrors],
+for (const [kind, breaks, why] of [
+  ['a runner script that is missing', (w) => { fs.rmSync(path.join(w.checkout, 'tools', 'daily', 'daily.mjs')); return ''; }, 'no script'],
+  ['a runner that cannot be started', () => spawnThrows, 'EAGAIN'],
+  ['a runner start that fails later', () => spawnErrors, 'ENOENT'],
 ]) {
   test(`${kind} keeps the lines and is in the run line`, (t) => {
     const w = world(t, { results: { F67: result('F67'), F68: result('F68') } });
     said(hook(w, { fault: breaks(w) }), 'Kaizen, late or failed: F63 daily memory backup (never ran)');
-    assert.deepEqual(lastRun(w), run({ lines: 1, verdict: 'runner-not-started' }));
+    assert.deepEqual(lastRun(w), run({ lines: 1, verdict: 'runner-not-started', why }));
   });
 }
 
@@ -438,4 +438,162 @@ test('a budget that runs out while the schedule is read keeps the late line and 
   said(hook(w, { fault: slow }), 'Kaizen, late or failed: F63 daily memory backup (never ran)');
   assert.deepEqual(lastRun(w), run({ lines: 1, started: true, verdict: 'over-budget' }));
   assert.deepEqual(w.marks(), []);
+});
+
+// ---- every late function is named ----
+
+test('a long reason of one function never hides another late or failed one', (t) => {
+  const reason = `could not remove ${Array.from({ length: 9 }, (_, i) => `engram-2030050${i + 1}-090000.db`).join(', ')}`;
+  const w = world(t, { results: { F63: result('F63', { status: 'failed', summary: reason }), F67: result('F67', { at: ago(96) }), F68: result('F68', { at: ago(96) }) } });
+  const [line] = hook(w).out.split('\n');
+  assert.ok(line.startsWith('Kaizen, late or failed: ') && line.length <= 300, line);
+  for (const id of ['F63', 'F67', 'F68']) assert.match(line, new RegExp(`\\b${id}\\b`));
+});
+
+test('the reasons share what is left of the line, and a short one stays whole', (t) => {
+  const long = (letter) => result(letter === 'a' ? 'F63' : 'F68', { status: 'failed', summary: letter.repeat(300) });
+  const w = world(t, { results: { F63: long('a'), F67: result('F67', { at: ago(96) }), F68: long('b') } });
+  const expected = `Kaizen, late or failed: F63 daily memory backup (${'a'.repeat(92)}...), F67 daily doctor (4 days old), F68 daily liveness check (${'b'.repeat(92)}...)`;
+  assert.equal(expected.length, 300);
+  said(hook(w), expected);
+});
+
+test('when even the names do not fit, the line says how many more there are', (t) => {
+  const table = Object.fromEntries(Array.from({ length: 20 }, (_, i) => [`F1${String(i).padStart(2, '0')}`, { name: 'n'.repeat(30), every: 'week', graceHours: 24, kind: 'report', state: 'built' }]));
+  const w = world(t, { table, results: {} });
+  const [line] = hook(w).out.split('\n');
+  assert.ok(line.length <= 300, String(line.length));
+  assert.match(line, /^Kaizen, late or failed: (F1\d\d n{30} \([^)]*\.\.\.\), ){6}and 14 more$/);
+});
+
+test('a reason cannot look like the end of an item', (t) => {
+  const w = world(t, { results: { ...allOk(), F63: result('F63', { status: 'failed', summary: 'broke (a), F68 daily liveness check (b), again' }) } });
+  said(hook(w), 'Kaizen, late or failed: F63 daily memory backup (broke (a); F68 daily liveness check (b); again)');
+});
+
+test('format characters and line and paragraph separators become question marks', (t) => {
+  const w = world(t, { results: { ...allOk(), F63: result('F63', { status: 'failed', summary: 'a\u2028b\u2029c\u202ed\u200be\ufeff' }), F67: found('F67', 'x\u{e0041}y') } });
+  said(hook(w), 'Kaizen, late or failed: F63 daily memory backup (a?b?c?d?e?)', 'Kaizen, found: F67 daily doctor: x?y');
+});
+
+// ---- the checkout and the state folder ----
+
+test('on Windows a root with no drive or share is no root, and one with them is looked at', (t) => {
+  const w = world(t);
+  if (process.platform === 'win32') {
+    for (const root of [w.checkout.slice(2), w.checkout.slice(2).replace(/\\/g, '/')]) {
+      said(hook(w, { root }), NO_ROOT);
+      assert.deepEqual(lastRun(w), run({ lines: 1, verdict: 'no-root' }));
+    }
+  }
+  quiet(hook(w, { root: w.checkout.replace(/\\/g, '/') }));
+  assert.deepEqual(lastRun(w), run());
+  // A share that does not exist is never read for real: the stand-in only records that the hook looked at it.
+  const looked = path.join(w.root, 'looked');
+  const fault = `{ const real = fs.statSync; fs.statSync = (target, ...rest) => { if (!String(target).includes('kaizen-no-host')) return real(target, ...rest); append(${JSON.stringify(looked)}, 'x'); throw Object.assign(new Error('injected fault'), { code: 'ENOENT' }); }; }`;
+  for (const root of ['//kaizen-no-host/share/kaizen', process.platform === 'win32' ? '\\\\kaizen-no-host\\share\\kaizen' : '/kaizen-no-host']) said(hook(w, { root, fault }), NO_ROOT);
+  assert.equal(fs.readFileSync(looked, 'utf8'), 'xx');
+});
+
+for (const [kind, options, fields] of [
+  ['on a compaction', { source: 'compact' }, { source: 'compact' }],
+  ['past the budget', { fault: 'while (performance.now() < 1600);' }, {}],
+]) {
+  test(`a state folder that cannot be listed starts no runner ${kind} either`, (t) => {
+    const w = world(t, { results: {} });
+    fs.rmSync(w.state, { recursive: true });
+    fs.writeFileSync(w.state, 'not a folder');
+    quiet(hook(w, options));
+    failed(w, 'state', fields);
+  });
+}
+
+test('the run line tells a damaged table from a state folder that cannot be listed', (t) => {
+  const table = world(t, { table: '{ "F63": ' });
+  quiet(hook(table));
+  const folder = world(t, { results: {} });
+  fs.rmSync(folder.state, { recursive: true });
+  fs.writeFileSync(folder.state, 'not a folder');
+  quiet(hook(folder));
+  assert.notDeepEqual(lastRun(table), lastRun(folder));
+});
+
+// ---- a copy of the hook with a file missing ----
+
+// The hook as an installed copy has it, without the files named.
+function copyWithout(w, ...missing) {
+  const hooks = path.join(w.root, 'copy', 'hooks');
+  for (const file of ['daily-start/daily-start.mjs', 'daily-start/behind.mjs', 'lib/guard-core.mjs', 'lib/token-shapes.mjs']) {
+    if (missing.includes(file)) continue;
+    fs.mkdirSync(path.dirname(path.join(hooks, file)), { recursive: true });
+    fs.copyFileSync(fileURLToPath(new URL(`../${file}`, import.meta.url)), path.join(hooks, file));
+  }
+  return path.join(hooks, 'daily-start', 'daily-start.mjs');
+}
+const LATE_BACKUP = 'Kaizen, late or failed: F63 daily memory backup (never ran)';
+const ONE_LATE = { results: { F67: result('F67'), F68: result('F68') } };
+
+test('with behind.mjs missing the other lines are still said, and the run line says so', (t) => {
+  const w = world(t, ONE_LATE);
+  said(hook(w, { script: copyWithout(w, 'daily-start/behind.mjs') }), LATE_BACKUP);
+  assert.deepEqual(lastRun(w), run({ lines: 1, started: true, compare: 'behind.mjs cannot be loaded' }));
+});
+
+for (const file of ['lib/guard-core.mjs', 'lib/token-shapes.mjs']) {
+  test(`with ${file} missing it ends with 0, says its lines and leaves no run line`, (t) => {
+    const w = world(t, ONE_LATE);
+    said(hook(w, { script: copyWithout(w, file) }), LATE_BACKUP);
+    assert.deepEqual(w.runs(), []);
+  });
+}
+
+// ---- the variables of git ----
+
+test('the runner gets none of the repository variables of the session, a name in small letters too, and keeps the git settings', async (t) => {
+  const w = world(t, { results: {} });
+  fs.writeFileSync(path.join(w.checkout, 'tools', 'daily', 'daily.mjs'), `import fs from 'node:fs';
+fs.writeFileSync(new URL('../../vars.tmp', import.meta.url), JSON.stringify(Object.keys(process.env).filter((k) => /^GIT_/i.test(k))));
+fs.renameSync(new URL('../../vars.tmp', import.meta.url), new URL('../../vars.json', import.meta.url));
+`);
+  const other = path.join(w.root, 'other', '.git');
+  const settings = { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.fsmonitor', GIT_CONFIG_VALUE_0: 'false' };
+  const env = { GIT_DIR: other, GIT_INDEX_FILE: path.join(other, 'index'), GIT_WORK_TREE: w.root, GIT_COMMON_DIR: other, git_namespace: 'x', Git_Reference_Backend: 'x', ...settings };
+  assert.equal(hook(w, { env }).status, 0);
+  const file = path.join(w.checkout, 'vars.json');
+  for (let i = 0; !fs.existsSync(file) && i < 400; i++) await nap(25);
+  const given = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.deepEqual(given.filter((k) => !/^GIT_CONFIG/i.test(k)), []);
+  assert.deepEqual(Object.keys(settings).filter((k) => !given.includes(k)), []);
+});
+
+// ---- once a day ----
+
+test('the mark carries the local day, not the UTC day', (t) => {
+  // Whatever the zone of this machine, the UTC day is another one in at least one of these two.
+  for (const zone of ['Pacific/Kiritimati', 'Etc/GMT+12']) {
+    const w = world(t, { results: { ...allOk(), F67: found('F67', 'a') } });
+    hook(w, { env: { TZ: zone } });
+    const day = new Intl.DateTimeFormat('en-CA', { timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(NOW);
+    assert.equal(w.marks().length, 1);
+    assert.ok(w.marks()[0].startsWith(`found-${day}-F67-`), `${zone}: ${w.marks()}`);
+  }
+});
+
+test('the same finding is said again on the next day', (t) => {
+  const w = world(t, { results: { ...allOk(), F67: found('F67', 'a') } });
+  said(hook(w), 'Kaizen, found: F67 daily doctor: a');
+  const [mark] = w.marks();
+  fs.renameSync(path.join(w.state, mark), path.join(w.state, mark.replace(TODAY, '2030-05-14')));
+  said(hook(w, { session: 's-2' }), 'Kaizen, found: F67 daily doctor: a');
+});
+
+test('a table entry that is null is named, and a job beside it still starts the runner', (t) => {
+  const w = world(t, { table: { F13: null, F63: TABLE.F63 }, results: {} });
+  said(hook(w), 'Kaizen, late or failed: F13 (a bad table entry), F63 daily memory backup (never ran)');
+  assert.equal(lastRun(w).started, true);
+});
+
+test('a finding that does not fit does not hide a shorter one after it', (t) => {
+  const w = world(t, { results: { F63: found('F63', 'a'), F67: found('F67', 'y'.repeat(290)), F68: found('F68', 'z') } });
+  said(hook(w), 'Kaizen, found: F63 daily memory backup: a, F68 daily liveness check: z');
 });
