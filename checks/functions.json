@@ -109,7 +109,8 @@
       "proof": "set by its own plan, not built yet",
       "forcedBy": "set by its own plan, not built yet",
       "components": [
-        "tool:project"
+        "tool:project",
+        "hook:project-hooks"
       ]
     },
     "F09": {

@@ -54,6 +54,11 @@
         "hooks": [
           { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/quota-guard/quota-guard.mjs\"", "timeout": 15 }
         ]
+      },
+      {
+        "hooks": [
+          { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/project-hooks/project-hooks.mjs\"", "timeout": 30 }
+        ]
       }
     ],
     "PostToolUse": [
@@ -68,6 +73,11 @@
         "hooks": [
           { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/memcheck-release/memcheck-release.mjs\"", "timeout": 10 }
         ]
+      },
+      {
+        "hooks": [
+          { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/project-hooks/project-hooks.mjs\"", "timeout": 30 }
+        ]
       }
     ],
     "PostToolUseFailure": [
@@ -75,6 +85,13 @@
         "matcher": "Agent|Task|Bash|PowerShell",
         "hooks": [
           { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/memcheck-release/memcheck-release.mjs\"", "timeout": 10 }
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/project-hooks/project-hooks.mjs\"", "timeout": 30 }
         ]
       }
     ],
@@ -95,6 +112,11 @@
       {
         "hooks": [
           { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/task-close-check/task-close-check.mjs\"", "timeout": 30 }
+        ]
+      },
+      {
+        "hooks": [
+          { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/project-hooks/project-hooks.mjs\"", "timeout": 30 }
         ]
       }
     ],
@@ -117,12 +139,22 @@
         "hooks": [
           { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/item-context/item-context.mjs\"", "timeout": 10 }
         ]
+      },
+      {
+        "hooks": [
+          { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/project-hooks/project-hooks.mjs\"", "timeout": 30 }
+        ]
       }
     ],
     "SessionStart": [
       {
         "hooks": [
           { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/daily-start/daily-start.mjs\"", "timeout": 10 }
+        ]
+      },
+      {
+        "hooks": [
+          { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/project-hooks/project-hooks.mjs\"", "timeout": 30 }
         ]
       }
     ],

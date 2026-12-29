@@ -139,12 +139,12 @@ test('fresh install writes every owned file, the manifest, the core block and th
   const settings = json(`${target}/settings.json`);
   assert.equal(settings.theme, 'dark');
   assert.deepEqual(settings.hooks.Stop[0], SETTINGS.hooks.Stop[0]);
-  assert.deepEqual(m.hooks.map((h) => h.event).sort(), ['InstructionsLoaded', 'PostToolUse', 'PostToolUse', 'PostToolUseFailure', 'PreCompact', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'SessionEnd', 'SessionStart', 'Stop', 'SubagentStop', 'SubagentStop', 'UserPromptSubmit']);
+  assert.deepEqual(m.hooks.map((h) => h.event).sort(), ['InstructionsLoaded', 'PostToolUse', 'PostToolUse', 'PostToolUse', 'PostToolUseFailure', 'PreCompact', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'SessionEnd', 'SessionStart', 'SessionStart', 'Stop', 'Stop', 'SubagentStart', 'SubagentStop', 'SubagentStop', 'UserPromptSubmit', 'UserPromptSubmit']);
   for (const h of m.hooks) {
     assert.ok(h.command.includes(`${target}/kaizen/hooks/`) && !h.command.includes('<KAIZEN_HOME>'));
     assert.ok(settings.hooks[h.event].some((g) => g.hooks.some((x) => x.command === h.command)));
   }
-  assert.equal(settings.hooks.Stop.length, 2);
+  assert.equal(settings.hooks.Stop.length, 3);
 
   // The owner skill is untouched; the old CLAUDE.md and settings.json are backed up.
   assert.equal(read(`${target}/skills/mine/SKILL.md`), SKILL('mine'));
