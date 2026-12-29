@@ -170,7 +170,7 @@ export function hookRules(entry) {
   const known = JSON.parse(fs.readFileSync(new URL('./hook-rules.json', import.meta.url), 'utf8'))[entry] ?? [];
   const { mode = 'log', rules = {} } = loadConfig().guards[entry] ?? {};
   return {
-    modeOf: (rule) => (known.includes(rule) && rules[rule]) || mode,
+    modeOf: (rule) => (known.includes(rule) && Object.hasOwn(rules, rule) && rules[rule]) || mode,
     unknown: Object.keys(rules).filter((rule) => !known.includes(rule)),
   };
 }

@@ -93,6 +93,8 @@ const shellRuns = [];
 let newRuns = [];
 let newEdits = new Set();
 const skillsUsed = new Set();
+// Those this session called itself, for the close rules.
+const ownSkills = new Set();
 const hookTexts = [];
 let startedAt;
 // The same with no entry copied from another session, for the close rules.
@@ -171,12 +173,16 @@ try {
       }
       if (item?.type !== 'tool_use') continue;
       pos++;
-      if (item.name === 'Skill') skillsUsed.add(String(item.input?.skill).split(':').pop());
+      if (item.name === 'Skill') {
+        const skill = String(item.input?.skill).split(':').pop();
+        skillsUsed.add(skill);
+        if (!foreign) ownSkills.add(skill);
+      }
       const cwd = typeof entry.cwd === 'string' ? entry.cwd : undefined;
       let shell;
       if (item.name === 'Bash' || item.name === 'PowerShell') {
         shell = String(item.input?.command);
-        const run = { command: shell, cwd, tool: item.name, foreign };
+        const run = { command: shell, cwd, tool: item.name, foreign, at: Date.parse(entry.timestamp) };
         shellRuns.push(run);
         newRuns.push(run);
         if (item.id && !foreign) shellCalls.set(item.id, i);
@@ -198,7 +204,7 @@ try {
         const key = path.resolve(input.cwd ?? '.', file);
         statusEdits.set(key, [...(statusEdits.get(key) ?? []), ...pieces.map((p) => p.written)]);
         lastEditAt.set(key, pos);
-        const edit = { key, pieces, foreign };
+        const edit = { key, pieces, foreign, at: Date.parse(entry.timestamp) };
         boardEdits.push(edit);
         newEdits.add(edit);
         if (item.id) editById.set(item.id, edit);
@@ -736,8 +742,9 @@ async function metricsStep() {
         const edits = boardEdits.filter((e) => !e.failed && realOrNull(path.dirname(e.key)) === real);
         const turned = turnedDone(board, cols, idOf, edits);
         const item = { place, cols, ledger, turned, turnedNew: turnedDone(board, cols, idOf, edits.filter((e) => newEdits.has(e))), ids: [],
-          // For the close rules: when each reopened task was seen open again, and the rows this session itself turned done.
-          reopened: baseline.reopened, ownTurned: () => turnedDone(board, cols, idOf, edits.filter((e) => !e.foreign)) };
+          // For the close rules: when each reopened task was seen open again, and the rows this session itself turned done,
+          // of all its edits or of those after a time.
+          reopened: baseline.reopened, ownTurned: (after) => turnedDone(board, cols, idOf, edits.filter((e) => !e.foreign && (after === undefined || e.at > after))) };
         judged.push(item);
         // The calls of this item alone: every one for the named rule, the shell commands for the closer mode.
         const ofItem = (runs) => steps.commandsOfItem(runs, place, allItems, itemNames);
@@ -810,16 +817,26 @@ function runRecords(plan) {
     .filter((record) => recordedPlan(record) === path.basename(plan));
 }
 
-// The ids of a judged item that this session itself closed, for the close rules. As the close steps tell it, but with no call
-// copied from another session, with no close row of a delivery before the task was reopened, and with an escaped blank of a
-// command read as a blank, so that an item name written that way is its name. A failed shell call still counts: a compound
-// command can write the board and fail after it.
-function closedOf(steps, { place, ledger, ids, reopened, ownTurned }) {
-  const runs = shellRuns.filter((run) => !run.foreign).map((run) => ({ ...run, command: run.command.replaceAll('\\ ', ' ') }));
-  const commands = steps.commandsOfItem(runs, place, allItems, itemNames);
-  const delivery = ledger.filter((x) => !(x.kind === 'close' && Object.hasOwn(reopened, x.task) && Date.parse(x.time) < Date.parse(reopened[x.task])));
-  const turned = ownTurned();
-  return ids.filter((id) => steps.closedBySession({ id, word: wordOf(id), ledger: delivery, start: ownStartedAt, turned, commands }));
+// The ids of a judged item that this session itself closed, for the close rules. As the close steps tell it, from the writes
+// of this session alone (writes: its shell runs as the rules read them). A failed shell call still counts: a compound command
+// can write the board and fail after it. For a task seen open again only the writes made after that count.
+function closedOf(steps, { place, ledger, ids, reopened, ownTurned }, writes) {
+  const commandsOf = (runs) => steps.commandsOfItem(runs, place, allItems, itemNames);
+  const every = { commands: commandsOf(writes), turned: ownTurned() };
+  return ids.filter((id) => {
+    const after = Object.hasOwn(reopened, id) ? Date.parse(reopened[id]) : undefined;
+    const written = after === undefined ? every : { commands: commandsOf(writes.filter((run) => run.at > after)), turned: ownTurned(after) };
+    return steps.closedBySession({ id, word: wordOf(id), ledger: closesOf(ledger, id, after), start: ownStartedAt, ...written });
+  });
+}
+
+// The ledger as closedBySession reads it for a task seen open again at `after`: without the close rows before that, and with
+// the first baseline row since that no longer holds it open as the close row of the new delivery.
+function closesOf(ledger, id, after) {
+  if (after === undefined) return ledger;
+  const seen = ledger.find((x) => x.kind === 'baseline' && Date.parse(x.time) > after && !Object.hasOwn(x.open ?? {}, id));
+  const rows = ledger.filter((x) => !(x.kind === 'close' && Date.parse(x.time) < after));
+  return seen ? [...rows, { kind: 'close', task: id, time: seen.time }] : rows;
 }
 
 // The close rules (close-rules.mjs) on the items the metrics rule judged: none with the compliance step off, in a worker pane
@@ -828,14 +845,16 @@ const ruleRefusals = [];
 async function rulesStep() {
   if (transcriptError || !judged.length) return;
   try {
-    const { askRules, sessionFacts } = await import('./close-rules.mjs');
+    const { askRules, sessionFacts, writingText } = await import('./close-rules.mjs');
     const steps = await import('../../tools/compliance/close-steps.mjs');
+    // An escaped blank is read as a blank, so that an item name written that way is its name.
+    const writes = shellRuns.filter((run) => !run.foreign).map((run) => ({ ...run, command: writingText(run.command, run.tool).replaceAll('\\ ', ' ') }));
     const items = sessionItems.map((place) => {
       const item = judged.find((j) => j.place === place);
-      return item ? { ...place, cols: item.cols, ledger: item.ledger, closed: closedOf(steps, item) } : place;
+      return item ? { ...place, cols: item.cols, ledger: item.ledger, closed: closedOf(steps, item, writes) } : place;
     });
     const session = sessionFacts({
-      skillsUsed, startedAt: ownStartedAt, launches: [...launches.values()], memoryAnswers, cwd: input.cwd,
+      skillsUsed: ownSkills, startedAt: ownStartedAt, launches: [...launches.values()], memoryAnswers, cwd: input.cwd,
       shellRuns: shellRuns.filter((run) => !run.foreign).map(({ command, cwd, tool }) => ({ command, cwd, tool })),
     });
     const { refusals: found, lines } = askRules({ items, session, sessionId: judgedAs(false).session, refusing: input.stop_hook_active !== true });

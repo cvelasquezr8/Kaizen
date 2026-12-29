@@ -8,8 +8,8 @@
 //   missing  a falsy value when the proof is there, else the text of what is missing
 //   command  the command or skill that leaves the proof
 // What missing and command answer is printed, and that of missing logged too: fixed text plus ids, never a command the session
-// ran, a path a shell would read or a secret. A value from outside, a name or a path, goes through shellWord first. All that is done here for a
-// rule is to turn line ends and other control characters into a blank.
+// ran, a path a shell would read or a secret. A value from outside, a name or a path, goes through shellWord first. All that
+// is done here for a rule is to turn line ends and other control characters into a blank.
 // The task a rule gets: { id, dir, name, cells, cols, ledger, states, session, gaps }: the cells of its board row and the
 // columns of the board, the ledger rows of the item, the states of all rows, and for a task this session closed its compliance
 // gaps. session (see sessionFacts) holds only what this session did, with no call copied from another one: { skillsUsed,
@@ -30,11 +30,10 @@ import { parseTag } from '../../tools/metrics/session.mjs';
 export const RULES = [];
 const ENTRY = 'close-check';
 
-// The commands that move the folder, and those that go back to the one before.
+// The commands that move the folder. What brings it back (popd, `cd -`) names no folder the line does not already hold.
 const MOVES = new Set(['cd', 'chdir', 'pushd', 'push-location', 'set-location', 'sl']);
-const BACK = new Set(['popd', 'pop-location']);
 const GIT_PROGRAM = /(?:^|[\\/])git(?:\.exe)?$/i;
-// A bound for a line with many moves that may not hold, each of which can double the folders kept: the newest ones stay.
+// A bound for a line that names many folders, as each relative one is read from all those before it.
 const MOST_FOLDERS = 32;
 
 const shellOf = (tool) => (tool === 'PowerShell' ? 'powershell' : 'sh');
@@ -49,57 +48,51 @@ function folderFrom(from, word, literal) {
   return slashed(path.resolve(from, named));
 }
 
-// The word a move names: its first one that is no option. PowerShell may write it as `-Path:<folder>`.
-function targetOf({ argv, literal }) {
-  for (let i = 1; i < argv.length; i++) {
-    const word = argv[i].replace(/^-(?:literal)?path:/i, '');
-    if (word === '-' || !word.startsWith('-')) return { word, literal: literal?.[i] !== false };
-  }
-  return undefined;
+// The words of a move that may name a folder: each one that is no option, the home folder for a bare move. PowerShell may
+// write one as `-Path:<folder>`, and leaves the closing bracket of a `(cd x)` on it.
+function targetsOf({ argv, literal, shell }) {
+  if (argv.length === 1) return [{ word: os.homedir(), literal: true }];
+  return argv.slice(1).flatMap((raw, i) => {
+    let word = raw.replace(/^-(?:literal)?path:/i, '');
+    if (word.startsWith('-') || (shell === 'cmd' && word.toLowerCase() === '/d')) return [];
+    if (!/[({]/.test(word)) word = word.replace(/[)}]+$/, '');
+    return [{ word, literal: literal?.[i + 1] !== false }];
+  });
 }
 
-// Adds to found the folders where one shell line ran git: the folder of the call, moved by every cd before the git word and
-// then by each -C of it. No shell runs here, so where a move may or may not hold (a group, a wrapper, a condition) both
-// folders are kept: one too many is allowed, one too few is not. A folder built at run time is skipped, and what follows is
-// read from the one known before.
+// The words of a command from its git on, when it runs one: also behind a wrapper the parser cannot look into.
+function gitWords({ name, argv, unreadable }) {
+  if (name === 'git') return argv;
+  if (name !== 'rtk' && name !== 'winpty' && (!unreadable || name === 'wsl')) return undefined;
+  const at = argv.findIndex((word) => GIT_PROGRAM.test(word));
+  return at < 0 ? undefined : argv.slice(at);
+}
+
+// Adds to found the folders where one shell line may have run git. No shell runs here and the parser lists some commands out
+// of the order they run in, so no move is followed: every folder a move of the line names is one more place, beside the
+// folder of the call, and every git of the line takes all of them with its -C applied. One folder too many is allowed, one
+// too few is not. A folder built at run time is skipped. `cmd //c "..."`, as Git Bash writes `/c`, is not read.
 function addGitFolders(found, { command, tool }, start) {
-  const seen = new Set([start]);
-  const stack = [];
-  let here = [start];
-  let before = '';
-  // The folders of the shell while a group, a pipeline or a wrapper moves on its own.
-  let outer;
+  const places = new Set([start]);
+  const gits = [];
   for (const c of parse(command, shellOf(tool)).commands) {
-    if (outer && !c.sub) [here, outer] = [outer, undefined];
-    const certain = !c.sub && !c.keywords?.length && !['&&', '||'].includes(before) && !['||', '|', '&'].includes(c.op);
-    before = c.op;
     if (c.wsl) continue;
-    const move = (to) => {
-      for (const folder of to) seen.add(folder);
-      if (c.sub) outer ??= here;
-      here = (certain ? to : [...new Set([...here, ...to])]).slice(-MOST_FOLDERS);
-    };
-    if (BACK.has(c.name)) {
-      if (stack.length) move(stack.pop());
-    } else if (MOVES.has(c.name)) {
-      const pushes = c.name.startsWith('push');
-      if (pushes) stack.push(here);
-      const target = targetOf(c);
-      let to = [];
-      if (!target) to = pushes ? [] : [slashed(os.homedir())];
-      else if (target.word === '-') to = [...seen];
-      else to = here.map((from) => folderFrom(from, target.word, target.literal)).filter(Boolean);
-      if (to.length) move(to);
-    } else {
-      // A wrapper the parser cannot look into (sudo, timeout, rtk) still shows its words.
-      const at = c.name === 'git' ? 0 : c.name === 'rtk' || (c.unreadable && c.name !== 'wsl') ? c.argv.findIndex((word) => GIT_PROGRAM.test(word)) : -1;
-      if (at < 0) continue;
-      const { dirs } = gitArgs(c.argv.slice(at));
-      // A PowerShell group is listed after the line it stands in, so it may have run in any folder of the line.
-      for (let folder of c.grouped ? seen : here) {
-        for (const dir of dirs) folder = folderFrom(folder, dir, c.literal?.[c.argv.indexOf(dir)] !== false) ?? folder;
-        found.add(folder);
+    const words = gitWords(c);
+    if (words) gits.push({ words, c });
+    // PowerShell's `(cd x)` and `{cd x}` are read as plain words.
+    if (!MOVES.has(c.name.replace(/^[({@]+/, ''))) continue;
+    for (const { word, literal } of targetsOf(c)) {
+      for (const from of [...places]) {
+        const folder = folderFrom(from, word, literal);
+        if (folder && places.size < MOST_FOLDERS) places.add(folder);
       }
+    }
+  }
+  for (const { words, c } of gits) {
+    const { dirs } = gitArgs(words);
+    for (let folder of places) {
+      for (const dir of dirs) folder = folderFrom(folder, dir, c.literal?.[c.argv.indexOf(dir)] !== false) ?? folder;
+      found.add(folder);
     }
   }
 }
@@ -127,6 +120,27 @@ function searchesMemory({ command, tool }) {
   } catch {
     return false;
   }
+}
+
+// A heredoc: the line that opens it, split around `<<`, its body and the closing word.
+const HEREDOC = /^([^\r\n]*?)(?<!<)<<-?[ \t]*(['"]?)([A-Za-z_]\w*)(?!\w)\2([^\r\n]*)\r?\n[\s\S]*?^[ \t]*\3\r?$/gm;
+// The command of a heredoc that copies its body, a write of it into a markdown file, and the name of the board.
+const COPIES = /^[\s({]*(?:cat|tee)(?![\w-])/;
+const INTO_NOTE = /(?:>>?|(?<![\w.-])tee(?:[ \t]+-a)?)[ \t]*(?:"[^"]*\.md"|'[^']*\.md'|[^\s"'<>|;&]+\.md)(?![\w.])/i;
+const NAMES_BOARD = /(?<![\w.-])STATUS\.md(?![\w-]|\.\w)/i;
+// The word `git` of a command that only reads.
+const GIT_READER = /(?<![\w.-])git(?:\.exe)?(?=(?:[ \t]+(?:-[Cc][ \t]+(?:"[^"]*"|'[^']*'|[^\s"']+)|--[\w-]+(?:=[^\s"']*)?))*[ \t]+(?:diff|log|show|status|blame|grep)(?![\w-]))/g;
+
+// What of a shell run may have written, to tell who closed a task. Taken out, as both often quote the board: the body that a
+// heredoc copies into a markdown note, and the git of a command that only reads. A node script that names the board still
+// counts.
+export function writingText(command, tool) {
+  const text = tool === 'PowerShell' ? command : command.replace(HEREDOC, (whole, head, quote, word, rest) => {
+    // The command of the heredoc alone: what `&&`, `||` or `;` part from it is another one.
+    const own = `${head.split(/&&|\|\||;/).at(-1)}${rest.split(/&&|\|\||;/)[0]}`;
+    return COPIES.test(own) && INTO_NOTE.test(own) && !NAMES_BOARD.test(own) ? `${head}${rest}` : whole;
+  });
+  return text.replace(GIT_READER, 'cat');
 }
 
 // What the rules are told of the session, from what the hook kept of its own calls: shellRuns [{ command, cwd, tool }], the
@@ -202,6 +216,7 @@ export function askRules({ rules = RULES, items, session, sessionId = '', refusi
   const state = `${ENTRY}-${sessionId}`;
   let stateLost = false;
   let unwritten;
+  let stuck;
   // A tag names no item, so an id that two boards hold names no task.
   const held = items.map(idsOn);
   const launched = [...new Set(session.workerStarts.map((start) => start.id))];
@@ -237,11 +252,16 @@ export function askRules({ rules = RULES, items, session, sessionId = '', refusi
         }
         // A state that failed once would make every other line wait for its lock again.
         if (stateLost) continue;
-        const key = JSON.stringify([item.name, id, rule.name]);
+        const key = JSON.stringify([sessionId, item.name, id, rule.name]);
         const notWritten = (err) => { unwritten ??= `task-close-check: close rules: decision lines of this Stop were not written, first that of ${where}: ${whyOf(err)}`; };
         // Marked before the line is written: a state that cannot be saved then gives no line, not the same one at every Stop.
         try {
-          if (!withState(state, ({ hits }) => !Object.hasOwn(hits, key) && (hits[key] = 1) === 1)) continue;
+          const fresh = withState(state, ({ hits }) => {
+            if (Object.hasOwn(hits, key)) return false;
+            hits[key] = 1;
+            return true;
+          });
+          if (!fresh) continue;
         } catch (err) {
           stateLost = true;
           notWritten(err);
@@ -255,6 +275,7 @@ export function askRules({ rules = RULES, items, session, sessionId = '', refusi
             withState(state, ({ hits }) => { delete hits[key]; });
           } catch {
             stateLost = true;
+            stuck = where;
           }
         }
       }
@@ -263,7 +284,7 @@ export function askRules({ rules = RULES, items, session, sessionId = '', refusi
   const lines = [
     ...(modes.unknown.length ? [`task-close-check: guards.json names no rule of ${ENTRY}: ${modes.unknown.map(shellWord).join(', ')}; ignored`] : []),
     ...[...failures].map(([rule, { where, why, others }]) => `task-close-check: close rule ${rule.name} failed for ${where}${others ? ` and ${others} other task${others > 1 ? 's' : ''}` : ''}: ${why}`),
-    ...(unwritten ? [unwritten] : []),
+    ...(unwritten ? [`${unwritten}${stuck ? `; the mark of ${stuck} could not be taken back, so its decision will not be written later` : ''}`] : []),
   ];
   return { refusals, lines: lines.map(printable) };
 }

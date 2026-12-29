@@ -6,14 +6,16 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { readiness } from '../lib/guard-report.mjs';
+import { sensitiveKind } from '../lib/path-policy.mjs';
 import { RULES } from './close-rules.mjs';
 
-// The shipped table may be empty, so the hook under test is a copy of hooks/ and tools/ whose table also holds the rules below.
+// The shipped table may be empty, so the hook under test is a copy of hooks/ and tools/ whose table holds the rules below.
 // They read their proofs from marker files in the item folder.
 const repo = fileURLToPath(new URL('../..', import.meta.url));
 const copy = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-rules-copy-'));
 after(() => fs.rmSync(copy, { recursive: true, force: true }));
-for (const folder of ['hooks', 'tools']) fs.cpSync(path.join(repo, folder), path.join(copy, folder), { recursive: true });
+const kept = (from) => !from.endsWith('.test.mjs') && !sensitiveKind(from);
+for (const folder of ['hooks', 'tools']) fs.cpSync(path.join(repo, folder), path.join(copy, folder), { recursive: true, filter: kept });
 const module = path.join(copy, 'hooks', 'task-close-check', 'close-rules.mjs');
 fs.renameSync(module, module.replace(/\.mjs$/, '.shipped.mjs'));
 fs.writeFileSync(module, `import fs from 'node:fs';
@@ -22,7 +24,8 @@ import { RULES } from './close-rules.shipped.mjs';
 export * from './close-rules.shipped.mjs';
 const at = (task, name) => path.join(task.dir, name);
 const there = (task, name) => fs.existsSync(at(task, name));
-RULES.push(
+// The table of the copy holds these rules alone, whatever the shipped one holds.
+RULES.splice(0, RULES.length,
   { name: 'broken', serves: 'F02', due: (task) => { if (there(task, 'broken')) throw new Error('the rule broke'); return false; }, missing: () => '', command: () => '' },
   { name: 'proof', serves: 'F29', due: () => true, missing: (task) => !there(task, task.id + '.proof') && 'the proof file', command: (task) => 'prove ' + task.id },
   { name: 'start', serves: 'F26', scope: 'started', due: () => true, missing: (task) => !there(task, task.id + '.start') && 'the start', command: (task) => 'start ' + task.id },
@@ -46,7 +49,7 @@ if (process.env.TEST_FAULTY_RULES) {
 }
 `);
 const TEST_RULES = ['broken', 'proof', 'start', 'facts', 'second', 'idle'];
-fs.writeFileSync(path.join(copy, 'hooks', 'lib', 'hook-rules.json'), JSON.stringify({ 'close-check': TEST_RULES, 'worker-report': ['line'] }));
+fs.writeFileSync(path.join(copy, 'hooks', 'lib', 'hook-rules.json'), JSON.stringify({ 'close-check': TEST_RULES, 'worker-report': ['line', 'constructor'] }));
 const hook = path.join(copy, 'hooks', 'task-close-check', 'task-close-check.mjs');
 
 const ALPHA = '001 - Alpha';
@@ -87,9 +90,11 @@ function world(t, { rows = [row('T1')], ledger = [] } = {}) {
   };
   const dir = item(ALPHA, rows, ledger);
   const mark = (name, folder = dir) => fs.writeFileSync(path.join(folder, name), '');
+  // The row by which the item is one of a session that edited no board.
+  const joins = (session) => fs.appendFileSync(path.join(dir, 'metrics', 'ledger.jsonl'), `${JSON.stringify({ kind: 'session', time: new Date().toISOString(), id: session })}\n`);
   // The calls that set the rows of these ids to done, and the memory save every such close needs.
-  const closing = (ids, folder = dir) => [
-    ...ids.map((id) => toolUse('Edit', { file_path: path.join(folder, 'STATUS.md'), old_string: row(id, 'pending'), new_string: row(id) })),
+  const closing = (ids, folder = dir, extra = {}) => [
+    ...ids.map((id) => toolUse('Edit', { file_path: path.join(folder, 'STATUS.md'), old_string: row(id, 'pending'), new_string: row(id) }, extra)),
     toolUse('mcp__engram__mem_save', { title: 'x' }),
   ];
   // copied: lines that stand before the first one of this session.
@@ -108,7 +113,7 @@ function world(t, { rows = [row('T1')], ledger = [] } = {}) {
   const decisions = () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
   // What a case compares of each decision.
   const made = () => decisions().map((d) => `${d.verdict} ${d.rule} ${d.task}`);
-  return { base, root, home, dir, log, item, mark, closing, stop, guards, decisions, made };
+  return { base, root, home, dir, log, item, mark, joins, closing, stop, guards, decisions, made };
 }
 const ran = (r, status = 0) => assert.equal(r.status, status, r.stderr);
 const silent = (r) => {
@@ -203,6 +208,9 @@ test('close rules: the mode of the rule wins over the mode of the entry, and wit
   assert.deepEqual(['line', 'proof'].map(report.modeOf), ['log', 'enforce']);
   assert.deepEqual(report.unknown, ['proof']);
   assert.deepEqual(modes(), ['log', 'log']);
+  // A rule named like a property of every object takes the mode of its entry too.
+  w.guards({ mode: 'log' }, { 'worker-report': { mode: 'enforce' } });
+  assert.equal(hookRules('worker-report').modeOf('constructor'), 'enforce');
 });
 
 test('close rules: a proof that is there leaves no line in either mode', (t) => {
@@ -256,7 +264,12 @@ test('close rules: a task closed by another session, or finished before the base
   boardFile(reopened.dir, [row('T1', 'pending')]);
   ran(reopened.stop({ calls: [] }));
   boardFile(reopened.dir, [row('T1')]);
-  ran(reopened.stop({ session: 'sess-2', started: now() }), 2);
+  ran(reopened.stop({ session: 'sess-2', started: now(), calls: reopened.closing(['T1'], reopened.dir, { timestamp: now() }) }), 2);
+  assert.deepEqual(reopened.made(), ['deny proof T1']);
+  // A session that began after a Stop saw the task done again did not close it, whatever it writes on the row.
+  const note = "sed -i 's/T1 Export | done | note/T1 Export | done | later/' STATUS.md";
+  reopened.joins('sess-3');
+  silent(reopened.stop({ session: 'sess-3', started: now(), calls: [toolUse('Bash', { command: note }, { cwd: reopened.dir, timestamp: now() })] }));
   assert.deepEqual(reopened.made(), ['deny proof T1']);
 
   // An item name with escaped blanks names that item alone. A shell call that failed still counts: it may have written.
@@ -271,6 +284,38 @@ test('close rules: a task closed by another session, or finished before the base
   const cut = enforced([row('T1')]);
   ran(cut.stop({ calls: [...cut.closing(['T1']), toolUse('Bash', { command: { toString: null } })] }));
   assert.deepEqual(cut.decisions(), []);
+
+  // What only quotes the board in a note, or reads it with git, closes nothing; a real shell write beside it does.
+  const looked = enforced(['T1', 'T2', 'T3', 'T4', 'T5'].map((id) => row(id)));
+  const shellIn = (command) => toolUse('Bash', { command }, { cwd: looked.dir });
+  const fourth = looked.stop({ calls: [
+    shellIn("cat > HANDOFF.md <<'EOF'\n| T1 Export | done | STATUS.md\nEOF"),
+    shellIn('cat <<-EOF | tee -a notes/report.md && echo ok\r\n\tSTATUS.md: T2 is done\r\n\tEOF'),
+    shellIn("git diff -- STATUS.md | grep -E 'T3.*done'"),
+    shellIn("git -C . --no-pager log -p STATUS.md | grep 'T3.*done'"),
+    shellIn('cat > STATUS.md <<EOF\n| T4 Export | done |\nEOF'),
+    shellIn("cat > HANDOFF.md <<EOF\nthe board\nEOF\nsed -i 's/pending/done/; s/T5/T5/' STATUS.md"),
+  ] });
+  ran(fourth, 2);
+  assert.deepEqual(stderrLines(fourth), [refusalOf('T4'), refusalOf('T5')]);
+
+  // Seen open again, a task counts only writes made after that: not the old ones of the session that closed it first.
+  const past = new Date(Date.now() - 60000).toISOString();
+  const again = enforced([row('T1')]);
+  const sed = "sed -i 's/pending/done/; s/T1/T1/' STATUS.md";
+  const early = [...again.closing(['T1'], again.dir, { timestamp: past }), toolUse('Bash', { command: sed }, { cwd: again.dir, timestamp: past })];
+  ran(again.stop({ calls: early }), 2);
+  boardFile(again.dir, [row('T1', 'pending')]);
+  ran(again.stop({ calls: early }));
+  boardFile(again.dir, [row('T1')]);
+  silent(again.stop({ calls: early }));
+  // A write with no time does not count either.
+  again.joins('sess-4');
+  silent(again.stop({ session: 'sess-4', started: past, calls: [toolUse('Bash', { command: sed }, { cwd: again.dir })] }));
+  silent(again.stop({ session: 'sess-5', started: past }));
+  // The session that closed it again, begun before any Stop saw it done, is asked.
+  ran(again.stop({ session: 'sess-2', started: past, calls: again.closing(['T1'], again.dir, { timestamp: now() }) }), 2);
+  assert.deepEqual(again.decisions().map((d) => d.session), ['sess-1', 'sess-2']);
 });
 
 test('close rules: a rule of scope started asks the session that launched the tagged worker, also with no closed task and before the baseline, and asks no other session', (t) => {
@@ -335,6 +380,22 @@ test('close rules: a later Stop writes no second decision line in either mode, e
   silent(two.stop({ calls: both }));
   silent(two.stop({ calls: both }));
   assert.deepEqual(two.decisions().map((d) => `${d.rule} ${d.item}`), [`proof ${ALPHA}`, `second ${ALPHA}`, 'proof 002 - Beta']);
+
+  // Two sessions whose ids differ only where the name of the state file cannot tell them apart.
+  const alike = world(t);
+  silent(alike.stop({ session: 'work.1' }));
+  silent(alike.stop({ session: 'work_1' }));
+  assert.deepEqual(alike.decisions().map((d) => d.session), ['work.1', 'work_1']);
+
+  // A repaired proof ends the refusal; lost again it comes back, with no second decision line.
+  const repaired = world(t);
+  repaired.guards({ mode: 'enforce' });
+  ran(repaired.stop(), 2);
+  repaired.mark('T1.proof');
+  silent(repaired.stop());
+  fs.rmSync(path.join(repaired.dir, 'T1.proof'));
+  ran(repaired.stop(), 2);
+  assert.deepEqual(repaired.made(), ['deny proof T1']);
 });
 
 test('close rules: with the compliance step off, in a worker pane and with stop_hook_active nobody is refused', (t) => {
@@ -373,6 +434,10 @@ test('close rules: an unknown rule name is ignored and named, and the list of cl
   ran(r);
   assert.deepEqual(stderrLines(r), ['task-close-check: guards.json names no rule of close-check: no-such-rule; ignored']);
   assert.deepEqual(w.made(), ['would-deny proof T1']);
+
+  // The copy under test takes no secret file and no test file of the tree.
+  assert.deepEqual(['x/.env.fake', 'x/secrets/a.mjs', 'x/a.test.mjs', 'x/a.mjs'].map(kept), [false, false, false, true]);
+  assert.ok(!fs.existsSync(path.join(copy, 'hooks', 'task-close-check', 'task-close-check.test.mjs')));
 });
 
 test('close rules: a rule that throws is one line, changes no exit code and stops no other rule or task', (t) => {
@@ -439,6 +504,27 @@ test('close rules: an unreadable guards.json refuses nobody and is one line, and
   assert.match(said, unwritten);
   assert.deepEqual(refusals, ids.map(refusalOf));
   assert.deepEqual(locked.decisions(), []);
+
+  // The line cannot be written and then its mark cannot be taken back: the printed line says what that costs.
+  const stuck = world(t);
+  stuck.guards({ mode: 'enforce' });
+  const broken = path.join(stuck.base, 'stuck.mjs');
+  fs.writeFileSync(broken, [
+    "import fs from 'node:fs';",
+    'const { appendFileSync, renameSync } = fs;',
+    'let saves = 0;',
+    "const fail = (code) => { throw Object.assign(new Error(code + ': broken disk'), { code }); };",
+    "fs.appendFileSync = (file, ...rest) => (String(file).endsWith('guards.jsonl') ? fail('ENOSPC') : appendFileSync(file, ...rest));",
+    "fs.renameSync = (from, to) => (String(to).includes('guards-close-check') && ++saves > 1 ? fail('EPERM') : renameSync(from, to));",
+  ].join('\n'));
+  const lost = stuck.stop({ preload: broken });
+  ran(lost, 2);
+  const [told, refused] = stderrLines(lost);
+  assert.match(told, unwritten);
+  assert.match(told, /; the mark of T1 in 001 - Alpha could not be taken back, so its decision will not be written later$/);
+  assert.equal(refused, refusalOf('T1'));
+  ran(stuck.stop(), 2);
+  assert.deepEqual(stuck.decisions(), []);
 });
 
 test('close rules: a rule gets the worker launches, the memory calls that answered and the folders where git ran', (t) => {
@@ -464,6 +550,7 @@ test('close rules: a rule gets the worker launches, the memory calls that answer
     ...w.closing(['T1']),
     ...launches,
     launch('no tag'),
+    toolUse('Skill', { skill: 'copied-skill' }, COPIED),
     reads[0], toolResult('search'),
     reads[1], toolResult('context'),
     memory('failed'), toolResult('failed', true),
@@ -493,6 +580,19 @@ test('close rules: a rule gets the worker launches, the memory calls that answer
     bash(`bash -c "cd ${to('wrapped')} && git log"`, 'from-wrap'),
     bash(`rtk git -c core.pager=cat -C ${to('rtk')} status`),
     pwsh(`cd ${to('before')}; $h = (git rev-parse HEAD); cd ${to('after')}; git log`, 'from-ps'),
+    // A move that may not hold, or that the parser lists out of order: the folder of the call and each named one are kept.
+    bash(`if true; then cd ${to('if')}; fi; git log`, 'from-if'),
+    pwsh(`if ($x) { cd ${to('psif')} }; git log`, 'from-psif'),
+    pwsh(`try { cd ${to('try')} } catch { }; git log`, 'from-try'),
+    bash(`case $x in a) cd ${to('case')};; esac; git log`, 'from-case'),
+    pwsh(`if ($x) { cd ${to('yes')} } else { cd ${to('no')} }; git log`, 'from-else'),
+    pwsh(`Set-Location -ErrorAction Stop ${to('stop')}; git log`, 'from-stop'),
+    bash(`cmd /c "cd /d ${to('cmd')} && git log"`, 'from-cmd'),
+    pwsh(`(cd ${to('paren')}); git log`, 'from-paren'),
+    bash(`eval "cd ${to('eval')}"; git log`, 'from-eval'),
+    bash(`f() { git log; }; cd ${to('function')}; f`, 'from-function'),
+    bash(`cd ${to('gone')} || true; git log`, 'from-gone'),
+    bash(`winpty git -C ${to('winpty')} log`),
     // No git ran in any of these, each in a folder of its own.
     bash('ls .git', 'none-1'),
     bash('cat my-git notes', 'none-2'),
@@ -514,9 +614,15 @@ test('close rules: a rule gets the worker launches, the memory calls that answer
   const placeOf = (call) => SKILLS.length + 1 + uses.indexOf(call);
   assert.deepEqual(session.workerStarts, launches.map((call, i) => ({ id: `T${i + 1}`, at: placeOf(call) })));
   assert.deepEqual(session.memoryReads, ['mcp__engram__mem_search', 'mcp__engram__mem_context', 'Bash', 'PowerShell'].map((tool, i) => ({ tool, at: placeOf(reads[i]) })));
-  const before = ['plain', 'cd', 'from-group', 'group', 'semi', 'set', 'drive/sub', 'a/b'].map(to);
-  const past = ['kept', 'known/inner', 'pushed', 'popped', 'with space', 'chdir', 'from-wrap', 'wrapped', 'rtk', 'after', 'from-ps', 'before'].map(to);
-  assert.deepEqual(session.gitFolders, [...before, slashed(path.join(os.homedir(), 'r')), ...past]);
+  // Line by line: the folder of the call first, when a git of the line may have run there.
+  const folders = [
+    ['plain'], ['from-cd', 'cd'], ['from-group', 'group'], ['from-semi', 'semi'], ['from-set', 'set'], ['from-drive/sub', 'drive/sub'], ['a/b'],
+    ['from-home', slashed(path.join(os.homedir(), 'r'))], ['kept'], ['known/inner'], ['popped', 'pushed'], ['from-sl', 'with space'],
+    ['from-chdir', 'chdir'], ['from-wrap', 'wrapped'], ['rtk'], ['from-ps', 'before', 'after'], ['from-if', 'if'], ['from-psif', 'psif'],
+    ['from-try', 'try'], ['from-case', 'case'], ['from-else', 'yes', 'no'], ['from-stop', 'from-stop/Stop', 'stop'], ['from-cmd', 'cmd'],
+    ['from-paren', 'paren'], ['from-eval', 'eval'], ['from-function', 'function'], ['from-gone', 'gone'], ['winpty'],
+  ].flat();
+  assert.deepEqual(session.gitFolders, folders.map((name) => (path.isAbsolute(name) ? name : to(name))));
   assert.deepEqual(session.skillsUsed, SKILLS);
   const own = uses.map((c) => JSON.parse(c)).filter((e) => e.sessionId === undefined).map((e) => e.message.content[0].input.command).filter((c) => c !== undefined);
   assert.deepEqual(session.shellRuns.map((r) => r.command), own);
