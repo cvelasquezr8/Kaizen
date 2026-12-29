@@ -20,6 +20,7 @@ Older entries: `changelog/2026-12-04.md` (2026-12-04), `changelog/2026-12-05.md`
 - **`commit-guard`, rule `account`:** in log mode, compares the author and committer address with a private map of folders (`kaizen/accounts.json`); a folder with no entry is a question, and no address reaches a log.
 - **new hook `quota-guard`:** in log mode and fail-open: no new agents at 90% of the 5-hour window or 96% of the weekly one, by the readings of `tools/usage`; a missing or old reading lets the launch go on and says so.
 - **`check-hooks` and catalog:** a guard that says it is advisory needs no `onFailure`; the catalog lists as excluded the skill router and the prompt cache mod, and as replaced two third-party agents; none is installed.
+- **`judge-tripwire` outside a repo:** a session that starts outside every repository is still checked, in its transcript and in the repos it wrote in; a clean answer stays `could-not-check`, which liveness counts instead of calling the hook BROKEN.
 
 ## 2026-12-27
 - **metrics on every task:** the Stop hook checks each done task for its estimate, audit, lesson and measure rows.
