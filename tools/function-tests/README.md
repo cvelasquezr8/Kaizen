@@ -7,14 +7,21 @@ node tools/function-tests/function-tests.mjs --set <name> | --wave <n> | --funct
 - `--set`: the functions of `cases/<name>.mjs`. `--wave`: every function of that wave in the contract. `--function`: one. Exactly one of the three, else usage and exit 2.
 - Output: `ok <id> <case>` or `FAIL <id> <case>: <why>`, then `CASES <passed>/<total>`, in the order of the ids.
 - A function in state `waits` is printed as `waits <id>` and is not counted. A chosen function with no cases is `FAIL <id>: no cases` and counts as three cases that did not pass.
-- Exit `0`: every case passed. `1`: a case failed or a chosen function has no cases. `2`: usage, an unknown set, wave or function (named), an id in two case files, or a file that cannot be read or loaded.
+- Exit `0`: every case passed. `1`: a case failed or a chosen function has no cases. `2`: usage, an unknown set, wave or function (named), an id in two case files, a file that cannot be read or loaded, a contract with no `functions` object or a wiring with no `hooks` object (the file is named).
 
 ## The three cases
 - `due`: the hooks the wiring names are started on the due input. It passes when the proof is there, and the decision is `expect.due` when the case declares one.
 - `quiet`: the same on the quiet input. It passes when the proof is absent and the decision is `expect.quiet`, `allow` unless the case says `deny`.
 - `skipped`: the due input again, without the hook named in `removes`. It passes when that hook was wired for the call, was not started, and the proof is absent. A crash or a timeout fails it, as it fails any case.
 
-The decision is `deny` when a hook answers `permissionDecision: deny`, or a `PreToolUse` hook exits 2; else `would-deny` when the scratch guard log has a `would-deny` line; else `allow` (an `ask` answer counts as `allow`). Exit 2 of any other event is not a deny: the proof reads it from the exit code. A hook that ends with any code but 0 or 2 fails the case with its name and the first line of its stderr.
+The decision is the first of these that holds:
+1. `deny`: a hook answers `permissionDecision: deny`, or `{"decision":"block"}` and exits 0, or exits 2 on any event but `PostToolUse`, `PostToolUseFailure` and `SessionEnd`.
+2. `ask`: a hook answers `permissionDecision: ask`.
+3. `would-deny`: the scratch guard log has a `would-deny` line.
+4. `would-ask`: it has a `would-ask` line.
+5. `allow`: none of the above.
+
+A hook that ends with any code but 0 or 2 fails the case with its name and the first line of its stderr; when that line is a place (`file:3`), with the first line that starts with an error name. Anything a callback throws fails its case.
 
 ## What it proves and what it does not
 It proves that the code and the wiring Kaizen ships, on a made-up input, produce the proof when due, not when quiet, and not without the hook. The hook started is the one `hooks/settings.snippet.json` names, so a hook that is not wired fails its due case.
@@ -23,6 +30,8 @@ It does not prove that a real session fires the hook, that the installed copy eq
 
 ## Case file
 `cases/<set>.mjs`; its default export is an object keyed by function id. An id is in one file only.
+
+The hook or the mod of a function is the first `hook:` or `mod:` component of its entry in the contract. A case whose `removes` or `mod` (its folder name) is another one, or whose entry lists neither, is refused and both are named.
 
 A function served by hooks:
 ```js
@@ -39,16 +48,16 @@ export default {
   },
 };
 ```
-- `s`: `home`, `temp`, `guardHome` and `repo` (the scratch folders) and `write(rel, text)`. A relative path is inside `home`; an absolute one must be inside the case's scratch folder.
+- `s`: `home`, `temp`, `guardHome` and `repo` (the scratch folders), `env` and `write(rel, text)`. A relative path is inside `home`; an absolute one must be inside the case's scratch folder.
 - `r`: `hooks` (each started hook with `name`, `exit`, `stdout`, `stderr`), `guardLog` and `runLog` (the lines of the scratch `logs/guards.jsonl` and `logs/runs.jsonl`).
 - For `SubagentStop` the matcher name is `agent_type` of the input, not `tool`.
-- `files`, `env`, `input` and `proof` may be async. They run in the runner's own process, with its environment: a `git` command there needs its own settings.
+- `files`, `env`, `input` and `proof` may be async. They run in the runner's own process, with its environment: pass `s.env`, the scratch environment, to every program they start (`git`, a helper), as in `execFileSync('git', args, { cwd: s.repo, env: s.env })`. `s.env` is a copy; changing it changes nothing for the hooks.
 
 A function served by a mod:
 ```js
   F54: { mod: 'skills/edit-collision', due: '<test name>', quiet: '<test name>' },
 ```
-`mod` is the folder from the repository root. `due` and `quiet` are tests of the mod's own host (`claude plugin test`), run once for both; a name that did not run or did not pass fails. `skipped` runs the host on a scratch copy whose `hooks/hooks.json` names no module, and passes when it exits 1 with `names none in "modules"`.
+`mod` is the folder from the repository root. `due` and `quiet` are tests of the mod's own host (`claude plugin test`), run once for both; a name that did not run or did not pass fails, with up to 300 characters of what the host printed under it. A host that ends by a signal, or with a code other than 0 or 1, fails both. `skipped` runs the host on a scratch copy (links followed, so nothing is written to the source) whose `hooks/hooks.json` names no module, and passes when it exits 1 with `names none in "modules"`.
 
 ## Wiring
 The matcher rule is the whole name, `^(?:<matcher>)$`; no matcher or `*` takes every name. It is the rule `checks/liveness.mjs` applies to the same file (`compile`). `<KAIZEN_HOME>` becomes the parent of the hooks folder. A wired command must start `node`; it is started with an argument list through the Node that runs the runner, never through a shell. The hooks of one call start together, in the scratch repository.
@@ -56,23 +65,26 @@ The matcher rule is the whole name, `^(?:<matcher>)$`; no matcher or `*` takes e
 ## Isolation
 Each case has a new folder under the system temp folder, removed when the case ends, also after a failure.
 - `HOME`, `USERPROFILE` (on Windows also `HOMEDRIVE`, `HOMEPATH`), `APPDATA`, `LOCALAPPDATA`, `TEMP`, `TMP`, `TMPDIR`, `CLAUDE_CONFIG_DIR` and `KAIZEN_GUARD_HOME` point into that folder.
-- Every `KAIZEN_*`, `CLAUDE*`, `GIT_*` and `XDG_*` variable of the caller is removed. The other variables, `PATH` among them, are kept.
+- Every `KAIZEN_*`, `CLAUDE*`, `GIT_*`, `XDG_*`, `ENGRAM_*` and `CODEX_*` variable of the caller is removed. The other variables, `PATH` among them, are kept.
 - The runner sets `KAIZEN_GUARD_TEST=1` and `KAIZEN_MEMCHECK_FAKE_FREE_GB=32`, so no case waits for real memory.
 - The scratch repository has no remote. git gets an empty global and system config and does not look for a repository above the case folder.
 - `hooks/guards.default.json` is the `guards.json` of the scratch guard home. A case that changes it is refused.
 - A case may set only `KAIZEN_ITEMS_ROOT`, `KAIZEN_RAMQUEUE_USER_HOME`, `KAIZEN_RAMQUEUE_OWNER_PID`, `KAIZEN_WATCHDOG_STALL`, `KAIZEN_WATCHDOG_EVERY` and `KAIZEN_WATCHDOG_WAIT`. The first two are paths and must stay inside the case folder, also through `..` and links.
+- `cwd`, `transcript_path` and `agent_transcript_path` of a hook input, when present, must be absolute paths inside the case folder; so must the `logs` folder of the scratch guard home.
 - A refused case starts no hook. The command text of an input is never run. The runner calls no model.
 
-This is a guard against mistakes, not a sandbox: a case file is code of this repository and can do what the runner can, and the paths inside a hook input (`cwd`, `transcript_path`, `tool_input`) are not checked.
+This is a guard against mistakes, not a sandbox: a case file is code of this repository and can do what the runner can, and `tool_input` is not judged, so a path or a `git -C` in it can lead a hook outside.
 
 ## Limits
 - At most four functions run at a time; the cases of one function run in order.
-- Each hook, and each run of a mod's host, has 60 s. At the limit it is ended with its child processes, by process id, and the case fails with `timeout`.
-- A process whose parent had already ended (Windows), or that left the hook's process group (elsewhere), is not reached. While it lives in the case folder, Windows keeps the folder and the runner says so on stderr.
+- A case has one limit of 60 s, counted from before its `git init`; each run of a mod's host counts as its case. Each launch gets the time left. At the limit a hook or host is ended with its child processes, by process id, and the case fails with `timeout`.
+- `files`, `env`, `input` and `proof` that have not answered by the limit fail the case with `timeout`. They are given up on, not stopped: a callback that blocks without returning holds the run, and one that leaves a timer or a handle open keeps the command from ending after it prints.
+- Outside Windows the process group of a hook also ends when the hook does. A process that left the group, or on Windows one whose parent had already ended, is not reached.
+- The removal of a case folder is tried for about 10 s. A folder that stays fails the case with `a process still holds the scratch folder`. Windows keeps a folder a process runs in; elsewhere the folder goes and such a process lives on unnoticed.
 - Interrupting the runner does not end what it started or remove its folders.
 
 ## Tests
 ```
 node --test --test-reporter=tap tools/function-tests/function-tests.test.mjs
 ```
-They use stand-in hooks, wiring, contract, case files and a stand-in mod (which needs `claude`). Tests replace `casesDir`, `wiringFile`, `contractFile`, `hooksRoot` and `timeoutMs` through `runFunctions(ids, options)`.
+They use stand-in hooks, wiring, contract, case files and mods. One test of a mod needs `claude`; the others put a stand-in for it first on the `PATH`. Tests replace `casesDir`, `wiringFile`, `contractFile`, `hooksRoot` and `timeoutMs` through `runFunctions(ids, options)`.

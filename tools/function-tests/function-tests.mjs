@@ -8,7 +8,9 @@ import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { inspect } from 'node:util';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, '..', '..');
@@ -17,8 +19,11 @@ const USAGE = 'usage: node tools/function-tests/function-tests.mjs --set <name> 
 const KINDS = ['due', 'quiet', 'skipped'];
 const CASE_VARS = ['KAIZEN_ITEMS_ROOT', 'KAIZEN_RAMQUEUE_USER_HOME', 'KAIZEN_RAMQUEUE_OWNER_PID', 'KAIZEN_WATCHDOG_STALL', 'KAIZEN_WATCHDOG_EVERY', 'KAIZEN_WATCHDOG_WAIT'];
 const PATH_VARS = ['KAIZEN_ITEMS_ROOT', 'KAIZEN_RAMQUEUE_USER_HOME'];
+const INPUT_PATHS = ['cwd', 'transcript_path', 'agent_transcript_path'];
+const EXIT_2_IS_NO_DENY = ['PostToolUse', 'PostToolUseFailure', 'SessionEnd']; // events where exit 2 blocks nothing
 const AT_ONCE = 4; // functions running at a time
 const CASE_MS = 60_000;
+const HELD_MS = 10_000; // how long the removal of a case folder is tried again
 
 class Refused extends Error {} // what a case may not do
 class SetupError extends Error {} // nothing can run
@@ -51,6 +56,8 @@ function execute(program, args, { cwd, env, input, timeoutMs }) {
     }, timeoutMs);
     const end = (how) => {
       clearTimeout(timer);
+      // What the program left running in its group ends with it. Windows has no such group.
+      if (!WIN) try { process.kill(-child.pid, 'SIGKILL'); } catch { /* nothing left */ }
       resolve({ ...how, timedOut, stdout, stderr });
     };
     child.on('error', (e) => end({ exit: null, error: e.message }));
@@ -60,9 +67,24 @@ function execute(program, args, { cwd, env, input, timeoutMs }) {
   });
 }
 
-const firstLine = (text) => text.trim().split(/\r?\n/)[0];
+// The line of a stderr that says what went wrong: Node prints the place first, and the error further down.
+function reasonIn(stderr) {
+  const lines = stderr.trim().split(/\r?\n/);
+  const named = /:\d+(:\d+)?$/.test(lines[0]) ? lines.find((line) => /^\w*Error\b/.test(line)) : undefined;
+  return named ?? lines[0];
+}
+const overTime = (cfg) => `timeout after ${cfg.timeoutMs / 1000} s`;
 // Why a run that did not end as it should, ended.
-const ending = (r, cfg) => (r.timedOut ? `timeout after ${cfg.timeoutMs / 1000} s` : r.error ?? (firstLine(r.stderr) || `ended with ${r.exit ?? r.signal}`));
+const ending = (r, cfg) => (r.timedOut ? overTime(cfg) : r.error ?? (reasonIn(r.stderr) || `ended with ${r.exit ?? r.signal}`));
+// The text of anything thrown.
+const thrown = (e) => (e instanceof Error ? e.message || e.name : `thrown ${inspect(e)}`);
+
+// Waits for a callback of a case no longer than the time the case has left. One that blocks and does not return is not stopped.
+function inTime(cfg, left, name, call) {
+  let timer;
+  const late = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`${overTime(cfg)} in ${name}`)), left()); });
+  return Promise.race([(async () => call())(), late]).finally(() => clearTimeout(timer));
+}
 
 // True when value names a place in root (a real path). Its text must begin in root, so nothing elsewhere (another drive, a
 // server) is ever looked up; then neither `..` nor a link on the way may lead out.
@@ -83,8 +105,8 @@ function inside(root, value) {
   return true;
 }
 
-// The environment of what a case starts: the caller's without its Kaizen, Claude Code, git and XDG variables, and with every
-// folder a program may take for the user's own inside the scratch folder.
+// The environment of what a case starts: the caller's without its Kaizen, Claude Code, git, XDG, Engram and Codex variables,
+// and with every folder a program may take for the user's own inside the scratch folder.
 function scratchEnv(s, gitConfig) {
   const set = {
     HOME: s.home,
@@ -105,17 +127,36 @@ function scratchEnv(s, gitConfig) {
     GIT_CONFIG_NOSYSTEM: '1',
     GIT_CEILING_DIRECTORIES: s.root,
   };
-  const kept = Object.entries(process.env).filter(([name]) => !/^(KAIZEN_|CLAUDE|GIT_|XDG_)/i.test(name) && !Object.hasOwn(set, name.toUpperCase()));
+  const kept = Object.entries(process.env).filter(([name]) => !/^(KAIZEN_|CLAUDE|GIT_|XDG_|ENGRAM_|CODEX_)/i.test(name) && !Object.hasOwn(set, name.toUpperCase()));
   return { ...Object.fromEntries(kept), ...set };
 }
 
+// Removes a case folder, trying again for HELD_MS; returns the error that still stops it, if one does.
+async function removal(dir) {
+  for (const end = Date.now() + HELD_MS; ;) {
+    try {
+      await fs.promises.rm(dir, { recursive: true, force: true });
+      return undefined;
+    } catch (e) {
+      if (Date.now() >= end) return e;
+      await sleep(200);
+    }
+  }
+}
+
 // Gives fn a new folder with a home, a temp folder, a guard home holding the shipped guard config and an empty repository
-// with no remote, and the environment to use there. The folder is removed whatever happens; links in it are not followed.
+// with no remote, the environment to use there and the time left of the case. The folder is removed whatever happens; links
+// in it are not followed. A folder that stays fails the case.
 async function inScratch(cfg, fn) {
+  const deadline = Date.now() + cfg.timeoutMs;
+  const left = () => Math.max(0, deadline - Date.now());
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-function-')));
+  let over = false;
   try {
     const s = { root, home: path.join(root, 'home'), temp: path.join(root, 'temp'), guardHome: path.join(root, 'guardHome'), repo: path.join(root, 'repo') };
     s.write = (rel, text) => {
+      // A callback that lost against the limit may still run: it must not make the removed folder again.
+      if (over) throw new Refused(`write after the end of the case: ${rel}`);
       const file = path.isAbsolute(rel) ? rel : `${s.home}${path.sep}${rel}`;
       if (!inside(root, file)) throw new Refused(`write outside the scratch folder: ${rel}`);
       fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -126,15 +167,14 @@ async function inScratch(cfg, fn) {
     const env = scratchEnv(s, gitConfig);
     for (const dir of [s.home, s.temp, s.guardHome, env.APPDATA, env.LOCALAPPDATA, env.CLAUDE_CONFIG_DIR]) fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(s.guardHome, 'guards.json'), cfg.guards);
-    const git = await execute('git', ['init', '--quiet', s.repo], { cwd: root, env, timeoutMs: cfg.timeoutMs });
+    s.env = { ...env }; // a copy: what a case changes there never reaches its hooks
+    const git = await execute('git', ['init', '--quiet', s.repo], { cwd: root, env, timeoutMs: left() });
     if (git.exit !== 0) throw new Error(`git init: ${ending(git, cfg)}`);
-    return await fn(s, env);
+    return await fn(s, env, left);
   } finally {
-    try {
-      fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
-    } catch (e) {
-      console.error(`function-tests: cannot remove ${root}: ${e.message}`);
-    }
+    over = true;
+    const held = await removal(root);
+    if (held) throw new Error(`a process still holds the scratch folder (${held.code}): ${root}`);
   }
 }
 
@@ -152,22 +192,34 @@ function wired(cfg, event, name) {
 }
 
 function answerOf(stdout) {
-  try { return JSON.parse(stdout)?.hookSpecificOutput?.permissionDecision; } catch { return undefined; }
+  try { return JSON.parse(stdout); } catch { return undefined; }
 }
 
+// deny, ask, would-deny, would-ask or allow: the first of these that a hook answered or the guard log holds.
 function decision(event, hooks, guardLog) {
-  if (hooks.some((h) => (event === 'PreToolUse' && h.exit === 2) || answerOf(h.stdout) === 'deny')) return 'deny';
-  return guardLog.some((line) => line.verdict === 'would-deny') ? 'would-deny' : 'allow';
+  const said = hooks.map((h) => ({ exit: h.exit, answer: answerOf(h.stdout) }));
+  const asked = (verdict) => said.some((h) => h.answer?.hookSpecificOutput?.permissionDecision === verdict);
+  const blocked = said.some((h) => (h.exit === 0 && h.answer?.decision === 'block') || (h.exit === 2 && !EXIT_2_IS_NO_DENY.includes(event)));
+  const logged = (verdict) => guardLog.some((line) => line.verdict === verdict);
+  if (blocked || asked('deny')) return 'deny';
+  if (asked('ask')) return 'ask';
+  if (logged('would-deny')) return 'would-deny';
+  return logged('would-ask') ? 'would-ask' : 'allow';
 }
 
 const jsonLines = (file) => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line)) : []);
 
-// Why the case may not start its hooks, or undefined. A case may not choose the mode of a guard or a rule.
-function refusal(cfg, s, vars) {
+// Why the case may not start its hooks, or undefined. A case may not choose the mode of a guard or a rule, nor lead a hook
+// out of its scratch folder by a variable, a path of the input or the folder of the logs. tool_input is not judged.
+function refusal(cfg, s, vars, input) {
   for (const [name, value] of Object.entries(vars)) {
     if (!CASE_VARS.includes(name)) return `a case may not set ${name}`;
     if (PATH_VARS.includes(name) && !inside(s.root, String(value))) return `${name} points outside the scratch folder`;
   }
+  for (const key of INPUT_PATHS) {
+    if (input?.[key] != null && !inside(s.root, String(input[key]))) return `the input's ${key} points outside the scratch folder`;
+  }
+  if (!inside(s.root, path.join(s.guardHome, 'logs'))) return 'the logs folder of the scratch guard home leads outside the scratch folder';
   const guards = path.join(s.guardHome, 'guards.json');
   if (!fs.existsSync(guards) || fs.readFileSync(guards, 'utf8') !== cfg.guards) return 'sets a guard mode: guards.json of the scratch guard home is not the shipped one';
   return undefined;
@@ -175,19 +227,19 @@ function refusal(cfg, s, vars) {
 
 // One case of a hook function: null when it passes, else why it failed.
 function hookCase(cfg, entry, kind) {
-  return inScratch(cfg, async (s, env) => {
-    await entry.files?.(s);
-    const vars = (await entry.env?.(s)) ?? {};
-    const input = await entry.input(kind === 'skipped' ? 'due' : kind, s);
-    const why = refusal(cfg, s, vars);
+  return inScratch(cfg, async (s, env, left) => {
+    await inTime(cfg, left, 'files', () => entry.files?.(s));
+    const vars = (await inTime(cfg, left, 'env', () => entry.env?.(s))) ?? {};
+    const input = await inTime(cfg, left, 'input', () => entry.input(kind === 'skipped' ? 'due' : kind, s));
+    const why = refusal(cfg, s, vars, input);
     if (why) throw new Refused(why);
     let hooks = wired(cfg, entry.event, entry.event === 'SubagentStop' ? input.agent_type : entry.tool);
     if (kind === 'skipped') {
       if (!hooks.some((h) => h.name === entry.removes)) return `removes ${entry.removes}, which the wiring does not start for this call`;
       hooks = hooks.filter((h) => h.name !== entry.removes);
     }
-    const options = { cwd: s.repo, env: { ...env, ...vars }, input: JSON.stringify(input), timeoutMs: cfg.timeoutMs };
-    const results = await Promise.all(hooks.map(async ({ name, args }) => ({ name, ...(await execute(process.execPath, args, options)) })));
+    const options = { cwd: s.repo, env: { ...env, ...vars }, input: JSON.stringify(input) };
+    const results = await Promise.all(hooks.map(async ({ name, args }) => ({ name, ...(await execute(process.execPath, args, { ...options, timeoutMs: left() })) })));
     // Exit 2 is how a hook blocks or wakes; any other failure is a crash.
     const broken = results.find((r) => r.timedOut || r.error || (r.exit !== 0 && r.exit !== 2));
     if (broken) return `${broken.name}: ${ending(broken, cfg)}`;
@@ -196,7 +248,7 @@ function hookCase(cfg, entry, kind) {
       guardLog: jsonLines(path.join(s.guardHome, 'logs', 'guards.jsonl')),
       runLog: jsonLines(path.join(s.guardHome, 'logs', 'runs.jsonl')),
     };
-    const proven = Boolean(await entry.proof(seen, s));
+    const proven = Boolean(await inTime(cfg, left, 'proof', () => entry.proof(seen, s)));
     if (kind === 'skipped') return proven ? `the proof is there without ${entry.removes}` : null;
     const got = decision(entry.event, seen.hooks, seen.guardLog);
     if (proven !== (kind === 'due')) return `${proven ? 'the proof is there' : 'no proof'} (decision ${got})`;
@@ -205,43 +257,70 @@ function hookCase(cfg, entry, kind) {
   });
 }
 
+const RESULT = /^\((pass|fail)\) (.*?)(?: \[[\d.]+\s?\w*\])?$/; // a test line of the host of mod tests
+
+// What the host printed about a failed test, the indented lines after its own, on one line.
+function detailAfter(lines) {
+  const end = lines.findIndex((line) => !/^\s/.test(line));
+  return lines.slice(0, end < 0 ? lines.length : end).map((line) => line.trim()).filter(Boolean).join(' ').slice(0, 300);
+}
+
 // The cases of a mod function, as a function of the kind: two named tests of the mod's host, and for skipped a copy of the
 // mod that names no module, which its host must refuse.
 function modCases(cfg, entry) {
   const mod = path.resolve(cfg.home, entry.mod);
-  const host = (folder) => inScratch(cfg, (s, env) => execute('claude', ['plugin', 'test', folder(s)], { cwd: s.repo, env, timeoutMs: cfg.timeoutMs }));
+  const host = (folder) => inScratch(cfg, (s, env, left) => execute('claude', ['plugin', 'test', folder(s)], { cwd: s.repo, env, timeoutMs: left() }));
   let tests; // one run of the host answers for both named tests
   return async (kind) => {
     if (kind === 'skipped') {
       const r = await host((s) => {
         const copy = path.join(s.root, 'mod');
-        fs.cpSync(mod, copy, { recursive: true });
+        // Links are followed: a copied link would let the write below reach the source.
+        fs.cpSync(mod, copy, { recursive: true, dereference: true });
         fs.writeFileSync(path.join(copy, 'hooks', 'hooks.json'), '{ "modules": [] }\n');
         return copy;
       });
       return r.exit === 1 && r.stderr.includes('names none in "modules"') ? null : `the mod with no module: ${ending(r, cfg)}`;
     }
     const r = await (tests ??= host(() => mod));
-    if (r.timedOut || r.error) return ending(r, cfg);
+    // 1 is a run with a failed test; anything else than 0 or 1 is a host that did not finish its run.
+    if (r.timedOut || r.error || (r.exit !== 0 && r.exit !== 1)) return ending(r, cfg);
     const name = entry[kind];
-    const result = r.stdout.split(/\r?\n/).map((line) => /^\((pass|fail)\) (.*?)(?: \[[\d.]+\s?\w*\])?$/.exec(line)).find((m) => m?.[2] === name)?.[1];
-    if (result === 'pass') return null;
-    if (result === 'fail') return `test "${name}" failed`;
-    return `test "${name}" did not run${r.stderr.trim() ? `: ${firstLine(r.stderr)}` : ''}`;
+    const lines = r.stdout.split(/\r?\n/);
+    const at = lines.findIndex((line) => RESULT.exec(line)?.[2] === name);
+    if (at < 0) return `test "${name}" did not run${r.stderr.trim() ? `: ${reasonIn(r.stderr)}` : ''}`;
+    if (RESULT.exec(lines[at])[1] === 'pass') return null;
+    const detail = detailAfter(lines.slice(at + 1));
+    return `test "${name}" failed${detail ? `: ${detail}` : ''}`;
   };
+}
+
+// Why the case is about another hook or mod than the one that serves the function: the first its contract entry lists.
+function mismatch(cfg, id, entry) {
+  const about = entry.mod ? `mod:${path.basename(entry.mod)}` : `hook:${entry.removes}`;
+  const listed = [cfg.functions[id].components].flat().find((component) => /^(hook|mod):/.test(component));
+  return about === listed ? undefined : `the case is about ${about}, but the contract gives ${id} ${listed ?? 'no hook and no mod'}`;
 }
 
 async function runOne(cfg, id) {
   if (cfg.functions[id].state === 'waits') return { lines: [`waits ${id}`], passed: 0, total: 0 };
   const entry = cfg.entries.get(id);
   if (!entry) return { lines: [`FAIL ${id}: no cases`], passed: 0, total: KINDS.length };
-  const run = entry.mod ? modCases(cfg, entry) : (kind) => hookCase(cfg, entry, kind);
+  const wrong = mismatch(cfg, id, entry);
+  let run = entry.mod ? modCases(cfg, entry) : (kind) => hookCase(cfg, entry, kind);
+  if (wrong) run = () => { throw new Refused(wrong); };
   const out = { lines: [], passed: 0, total: KINDS.length };
   for (const kind of KINDS) {
+    let passed = false;
     let why;
-    try { why = await run(kind); } catch (e) { why = `${e instanceof Refused ? 'refused: ' : ''}${e.message}`; }
-    if (!why) out.passed += 1;
-    out.lines.push(why ? `FAIL ${id} ${kind}: ${why.replace(/[\r\n]+/g, ' ')}` : `ok ${id} ${kind}`);
+    try {
+      why = await run(kind);
+      passed = why === null;
+    } catch (e) {
+      why = `${e instanceof Refused ? 'refused: ' : ''}${thrown(e)}`;
+    }
+    if (passed) out.passed += 1;
+    out.lines.push(passed ? `ok ${id} ${kind}` : `FAIL ${id} ${kind}: ${why.replace(/[\r\n]+/g, ' ')}`);
   }
   return out;
 }
@@ -257,10 +336,15 @@ async function load(options) {
     const text = read(file);
     try { return JSON.parse(text.replace(/^\uFEFF/, '')); } catch { throw new SetupError(`${file} is not JSON`); }
   };
+  const part = (file, key) => {
+    const value = parse(file)?.[key];
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new SetupError(`${file} has no "${key}" object`);
+    return value;
+  };
   const cfg = {
     home: path.dirname(hooksRoot),
-    functions: parse(options.contractFile ?? path.join(REPO, 'checks', 'functions.json')).functions,
-    wiring: parse(options.wiringFile ?? path.join(hooksRoot, 'settings.snippet.json')).hooks,
+    functions: part(options.contractFile ?? path.join(REPO, 'checks', 'functions.json'), 'functions'),
+    wiring: part(options.wiringFile ?? path.join(hooksRoot, 'settings.snippet.json'), 'hooks'),
     guards: read(path.join(hooksRoot, 'guards.default.json')),
     timeoutMs: options.timeoutMs ?? CASE_MS,
     entries: new Map(),
@@ -273,7 +357,7 @@ async function load(options) {
     try {
       entries = Object.entries((await import(pathToFileURL(path.join(casesDir, file)).href)).default);
     } catch (e) {
-      throw new SetupError(`cannot load the case file ${file}: ${e.message}`);
+      throw new SetupError(`cannot load the case file ${file}: ${thrown(e)}`);
     }
     for (const [id, entry] of entries) {
       if (fileOf.has(id)) throw new SetupError(`${id} is in two case files: ${fileOf.get(id)} and ${file}`);
@@ -323,7 +407,9 @@ export async function main(argv, options = {}) {
   return ids?.length ? runFunctions(ids, options) : stopped(`unknown ${flag.slice(2)} ${value}`);
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+// Node loads a script by its real path, so the path it was started by is resolved too: it may go through a junction or a link.
+const real = (file) => fs.realpathSync.native(file);
+if (process.argv[1] && fs.existsSync(process.argv[1]) && real(process.argv[1]) === real(fileURLToPath(import.meta.url))) {
   const { code, lines } = await main(process.argv.slice(2));
   (code === 2 ? console.error : console.log)(lines.join('\n'));
   process.exitCode = code;
