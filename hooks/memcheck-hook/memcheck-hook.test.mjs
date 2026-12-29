@@ -1676,8 +1676,8 @@ const atSecondReading = (statements) => `if ((globalThis.readings = (globalThis.
 const behindThenHead = async (home, e) => {
   seed(home, 'a-ahead', { session: 'ahead-session' });
   const pending = runAsync(call('s1'), ['--need', '6'], e);
-  for (let i = 0; i < 100 && ticketsIn(home).length < 2; i++) await sleepMs(100);
-  await sleepMs(700); // a few polls behind the other waiter
+  // The waiter beats its ticket at each attempt, so a later heartbeat means it has tried behind the other one.
+  for (let i = 0; i < 100 && !ticketsIn(home).some((ticket) => ticket.heartbeatAt > ticket.enqueuedAt); i++) await sleepMs(100);
   fs.rmSync(path.join(queueOf(home), 'a-ahead.json'));
   return pending;
 };
@@ -1727,7 +1727,7 @@ test('turns trace: a denied call keeps the last reason beside its cause, as ever
   seed(home, 'a-lease', { session: 's1', admittedAt: Date.now() - 60000, ttlMs: 7200000 });
   run(call('s1'), ['--need', '0'], withEnv(home));
   assert.deepEqual(ended(home), ['denied', 'session', 'session']);
-  assert.deepEqual(after((h, file) => `fs.writeFileSync(${JSON.stringify(file)}, 'error');`), ['denied', 'memory', 'measure-error']);
+  assert.deepEqual(after((h, file) => `fs.writeFileSync(${JSON.stringify(file)}, 'error');`, { KAIZEN_MEMCHECK_DEADLINE_MS: '5000' }), ['denied', 'memory', 'measure-error']);
   assert.deepEqual(after((h) => pauseNow(h, 's1'), long), ['denied', 'paused', 'memory']);
   assert.deepEqual(after((h) => `fs.appendFileSync(${JSON.stringify(runLog(h))}, ${JSON.stringify(`${guardRow('toolu_s1')}\n`)});`, long), ['denied-elsewhere', undefined, 'memory']);
 
@@ -1748,4 +1748,32 @@ test('turns trace: a denied call keeps the last reason beside its cause, as ever
     const [line] = runLines(home);
     assert.deepEqual([line.queue, 'waitedFor' in line], [name === 'admitted' ? 'admitted' : 'denied', false], name);
   }
+});
+
+test('turns trace: an early stop after a wait keeps memory, not the reason before it', async (t) => {
+  const home = freshHome(t);
+  const { e } = fixedFile(home, '1', { KAIZEN_MEMCHECK_DEADLINE_MS: '20000', KAIZEN_MEMCHECK_EARLY_STOP_MS: '0' });
+  await behindThenHead(home, e); // first behind another waiter, then at the head with no memory
+  const [line] = runLines(home);
+  assert.deepEqual([line.queue, line.cause, line.waitedFor], ['denied', 'early-stop', 'memory']);
+});
+
+test('turns trace: a call held by the grace window keeps grace', (t) => {
+  const home = freshHome(t);
+  fs.mkdirSync(queueOf(home), { recursive: true });
+  fs.writeFileSync(path.join(queueOf(home), 'meta.json'), JSON.stringify({ lastAdmittedAt: Date.now() }));
+  run(call('s1'), ['--need', '0'], withEnv(home, { KAIZEN_RAMQUEUE_GRACE_MS: '60000', KAIZEN_MEMCHECK_DEADLINE_MS: '3000' }));
+  const [line] = runLines(home);
+  assert.deepEqual([line.queue, line.waitedFor], ['denied', 'grace']);
+});
+
+test('turns trace: a ticket gone during a reading does not replace the reason before it', (t) => {
+  const home = freshHome(t);
+  const { e } = fixedFile(home, '1', { KAIZEN_MEMCHECK_DEADLINE_MS: '20000' });
+  const queue = JSON.stringify(queueOf(home));
+  // The first reading is low; during the second one the ticket file is removed.
+  const remove = `for (const name of fs.readdirSync(${queue})) if (name.endsWith('.json') && name !== 'meta.json') fs.rmSync(${queue} + '/' + name);`;
+  runOnMeasure(home, atSecondReading(remove), call('s1'), ['--need', '6'], e);
+  const [line] = runLines(home);
+  assert.deepEqual([line.queue, line.waitedFor], ['open', 'memory']);
 });

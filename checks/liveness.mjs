@@ -24,8 +24,9 @@
 //   R1d a ledger close row with a truthy backfilled is not a trigger event.
 //   R1e id-keyed run lines (not ledger or runs-session) are deduplicated by (session, id) before R1: a start line plus
 //      an exit line of one call cover it once. Lines without an id are not deduplicated.
-//   R1f a session that no run, guard, instruction or tripwire line names ran without the Kaizen hooks (another engine, a
-//      scratch profile): none of its transcript events is a trigger, and the summary counts it. Its failures still count.
+//   R1f a session that no run (a line of the turns command is none), guard, instruction or tripwire line names ran without
+//      the Kaizen hooks (another engine, a scratch profile): none of its transcript events is a trigger, and the summary
+//      counts it. Its failures still count.
 //      A session stays when this cannot be told: a hook log does not read in full, or the run log of its profile (both,
 //      for a session found in both) starts after its first event, or there is none, so its lines may have rotated away.
 //   D4  an uncovered trigger older than the oldest kept run line (both run files, whole log) cannot be judged for runs
@@ -171,7 +172,7 @@ function eachLine(file, fn) {
 // smaller than an object per line. An older line matters only as the first run of its component (evidenceSince, a run rotated
 // away) or as the run of a rejected call, so any other old line is skipped unparsed. Equal strings are stored once: one call
 // leaves a line per guard. Returns rows(component), the time of the first run of any component and the rejected calls logged.
-// Every session a line names, however old, is taken out of `silent`.
+// Every session a line names, however old, is taken out of `silent`, but by a line of the turns command: any session can run it.
 function readRuns(dir, cutoff, rejected, silent) {
   const runs = new Map(); // component -> { time, session, id }
   const oldest = new Map(); // component -> its earliest run before the cutoff
@@ -190,13 +191,13 @@ function readRuns(dir, cutoff, rejected, silent) {
   for (const name of ['runs.jsonl', 'runs.1.jsonl']) eachLine(path.join(dir, name), (line, n) => {
     const m = quickRun(line);
     if (m) {
-      silent.delete(m[2]);
+      if (m[3] !== 'turns') silent.delete(m[2]);
       const t = Date.parse(m[1]);
       if (t < cutoff && oldest.get(m[3])?._t <= t && !rejected.has(`${m[2]}\0${m[4] ?? null}`)) return;
     }
     const r = parseLine(line, name, n);
     if (!r) return;
-    silent.delete(r.session);
+    if (r.component !== 'turns') silent.delete(r.session);
     const key = `${r.session}\0${r.toolUseId}`;
     if (rejected.has(key)) logged.add(key);
     const run = { _t: r._t, session: once(r.session), id: once(r.toolUseId) };

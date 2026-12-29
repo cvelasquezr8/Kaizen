@@ -569,8 +569,8 @@ const traced = (h) => runText(h).split('\n').filter(Boolean).map((line) => {
   return rest;
 });
 // `order` is the [session, state] of each entry in turn order.
-const traceRow = (session, command, result, order) => ({
-  session, component: 'turns', toolUseId: null, command, result, entries: order.map(([s, state], i) => ({ session: s, state, place: i + 1 })), sessions: order.length,
+const traceRow = (session, command, result, order, cause) => ({
+  session, component: 'turns', toolUseId: null, command, result, ...(cause ? { cause } : {}), entries: order.map(([s, state], i) => ({ session: s, state, place: i + 1 })), sessions: order.length,
 });
 
 test('turns trace: claim, set and release each leave one line with the states, the places and the count, and no name or reason', () => {
@@ -608,15 +608,31 @@ test('turns trace: a refused claim leaves its line as refused, and a command tha
   ok(h, COORD, 'set', THIRD, '--state', 'wait', '--reason', 'secret reason');
   fs.rmSync(runLog(h));
   const found = [[THIRD, 'wait']]; // as the command found the entries: nothing changed
+  const lockHeld = (...args) => {
+    fs.writeFileSync(lockOf(h), 'someone.else'); // fresh: not stale for 10 s
+    const r = run(h, ...args);
+    fs.rmSync(lockOf(h));
+    return r;
+  };
+  const failed = (session, command, order, cause) => traceRow(session, command, 'failed', order, cause);
   const cases = [
     [2, () => run(h, WORKER, 'claim'), traceRow(WORKER, 'claim', 'refused', found)],
     [2, () => run(h, WORKER, 'release'), traceRow(WORKER, 'release', 'refused', found)],
-    [1, () => run(h, COORD, 'set', 'secret-target', '--state', 'wait'), traceRow(COORD, 'set', 'failed', found)],
-    [1, () => run(h, 'no-file-session', 'claim'), traceRow('no-file-session', 'claim', 'failed', found)],
-    [1, () => run(h, null, 'release'), traceRow('', 'release', 'failed', [])],
-    [1, () => runUnwritable(h, COORD, 'set', WORKER, '--state', 'pause'), traceRow(COORD, 'set', 'failed', found)],
-    [1, () => runBusy(h, COORD, `${pids.third}.json`, 'release'), traceRow(COORD, 'release', 'failed', found)],
-    [1, () => runBusy(h, COORD, 'session-turns.json', 'release'), traceRow(COORD, 'release', 'failed', [])],
+    [1, () => run(h, COORD, 'set', 'secret-target', '--state', 'wait'), failed(COORD, 'set', found, 'target')],
+    [1, () => run(h, COORD, 'set', 'local_twin', '--state', 'wait'), failed(COORD, 'set', found, 'target')],
+    [1, () => run(h, COORD, 'set', COORD, '--state', 'pause'), failed(COORD, 'set', found, 'target')],
+    [1, () => run(h, 'no-file-session', 'claim'), failed('no-file-session', 'claim', found, 'caller')],
+    [1, () => run(h, 'my free text id', 'claim'), failed('not-an-id', 'claim', found, 'caller')],
+    [1, () => run(h, null, 'release'), failed('', 'release', [], 'caller')],
+    [1, () => runUnwritable(h, COORD, 'set', WORKER, '--state', 'pause'), failed(COORD, 'set', found, 'io')],
+    [1, () => runBusy(h, COORD, `${pids.third}.json`, 'release'), failed(COORD, 'release', found, 'io')],
+    [1, () => runBusy(h, COORD, 'session-turns.json', 'release'), failed(COORD, 'release', [], 'io')],
+    [1, () => lockHeld(COORD, 'release'), failed(COORD, 'release', [], 'io')],
+    // The role is held by a caller that no session file names.
+    [1, () => {
+      writeTurns(h, { coordinator: { session: 'no-file-session', pid: pids.coord, name: 'Gone' }, sessions: [entry(THIRD, 'wait')] });
+      return run(h, 'no-file-session', 'release');
+    }, failed('no-file-session', 'release', found, 'caller')],
   ];
   for (const [status, command, expected] of cases) {
     const r = command();
@@ -624,7 +640,14 @@ test('turns trace: a refused claim leaves its line as refused, and a command tha
     assert.deepEqual(traced(h).at(-1), expected, r.stderr);
   }
   assert.equal(traced(h).length, cases.length, 'one line per command');
-  assert.doesNotMatch(runText(h), /secret|EBUSY|EIO|unknown|coordinator/);
+  assert.doesNotMatch(runText(h), /secret|free text|EBUSY|EIO|unknown|coordinator/);
+
+  // Entries of a file edited by hand: only the shape of an id is written, up to 80 characters.
+  const edited = makeHome();
+  const longest = 'y'.repeat(80);
+  writeTurns(edited, { sessions: [entry('some words by hand', 'turn'), entry(longest, 'wait'), entry(`${longest}y`, 'pause')] });
+  ok(edited, COORD, 'claim');
+  assert.deepEqual(traced(edited), [traceRow(COORD, 'claim', 'done', [['not-an-id', 'turn'], [longest, 'wait'], ['not-an-id', 'pause']])]);
 });
 
 test('turns trace: show, clear and bad usage leave no line', () => {
@@ -685,4 +708,28 @@ export function logRun() {
   const lone = spawnSync(process.execPath, [copy(null), 'release'], { encoding: 'utf8', env: envFor(makeHome(), null) });
   const whole = run(makeHome(), null, 'release');
   assert.deepEqual([lone.status, lone.stdout, lone.stderr], [whole.status, whole.stdout, whole.stderr]);
+});
+
+test('turns trace: the line of a done claim lists the entries as they are after it, without the pause it ended', () => {
+  const h = makeHome();
+  writeTurns(h, { sessions: [entry(COORD, 'pause'), entry(THIRD, 'wait')] });
+  ok(h, COORD, 'claim');
+  assert.deepEqual(traced(h), [traceRow(COORD, 'claim', 'done', [[THIRD, 'wait']])]);
+});
+
+test('turns trace: the line is written after the answer and with the lock given back', () => {
+  const dir = fs.mkdtempSync(path.join(root, 'copy-'));
+  fs.mkdirSync(path.join(dir, 'tools', 'memcheck'), { recursive: true });
+  fs.mkdirSync(path.join(dir, 'hooks', 'lib'), { recursive: true });
+  for (const name of ['turns.mjs', 'ramqueue.mjs', 'memcheck.mjs']) {
+    fs.copyFileSync(fileURLToPath(new URL(name, import.meta.url)), path.join(dir, 'tools', 'memcheck', name));
+  }
+  fs.writeFileSync(path.join(dir, 'hooks', 'lib', 'guard-core.mjs'), `import fs from 'node:fs';
+export const guardHome = () => process.env.KAIZEN_GUARD_HOME;
+export const logRun = () => fs.writeSync(2, 'traced, lock held: ' + fs.existsSync(process.env.KAIZEN_GUARD_HOME + '/ramqueue/queue.lock'));
+`);
+  const h = makeHome();
+  const traceOf = (caller) => spawnSync(process.execPath, [path.join(dir, 'tools', 'memcheck', 'turns.mjs'), 'claim'], { encoding: 'utf8', env: envFor(h, caller) }).stderr;
+  assert.equal(traceOf(COORD), 'traced, lock held: false');
+  assert.match(traceOf(WORKER), /^turns: refused: .*\ntraced, lock held: false$/);
 });

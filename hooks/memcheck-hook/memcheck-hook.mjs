@@ -475,7 +475,7 @@ function gate() {
       break;
     }
     waited = true;
-    waitedFor = why;
+    if (why !== 'gone') waitedFor = why; // a ticket that went missing is no reason to wait: the one before it stands
     sleep(Math.max(1, Math.min(pollMs(), deadline - Date.now())));
   }
 
