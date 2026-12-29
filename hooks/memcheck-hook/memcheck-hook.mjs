@@ -5,6 +5,8 @@
 // when it is the first eligible waiter, free memory covers its need and the previous admission had time to allocate; until then the hook
 // waits. A session coordinator can reorder the queue or pause a session (tools/memcheck/turns.mjs): a paused session is denied at once,
 // with no ticket and no measurement. A session runs one suite at a time. A command that only runs turns.mjs is never heavy work.
+// While a full suite has or waits for the suite turn, a call that the queue keeps out for it (keptOutBy in ramqueue.mjs) is denied at
+// once, also with no ticket and no measurement; a call that was already waiting gets the same answer at its next look.
 // It never kills anything: leftover orphan processes are listed (name, PID, MB) in a deny reason and the list is saved for `memcheck.mjs --kill`.
 // Usage (hook command): node memcheck-hook.mjs [--need <GB>]   (default 6; a guards.json entry can set the need per command)
 // Admitted: exit 0 with no output (one stderr note, "waited Ns in the RAM queue", when it had to wait). A subagent launch only passes the
@@ -28,7 +30,7 @@
 // Every call leaves one run line (logs/runs.jsonl under the guard home, through logRun) when the process ends, whatever the verdict, so a
 // hook that stays silent still shows it ran; a call that reached the queue adds the outcome (queue: admitted, denied, denied-elsewhere
 // or open), the time waited and, for an open outcome, the reason (the error message), or, for a denied one, the cause (paused,
-// early-stop, memory, session or queue). A line that cannot be written is noted on stderr and changes nothing.
+// early-stop, memory, session, queue or suite). A line that cannot be written is noted on stderr and changes nothing.
 // A call that waited adds the last reason it waited for (waitedFor: memory, queue, session, grace or measure-error), whatever its end.
 // A call that gave back a lost lease adds how many (released), so the log shows that it happened. Each release also writes its own
 // line at once (queue: released, or, the first time only, release-failed with the reason), because a killed hook never writes that count.
@@ -41,8 +43,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { guardHome, logRun, loadConfig } from '../lib/guard-core.mjs';
 import { recordListing, MEASURE_TIMEOUT_MS } from '../../tools/memcheck/memcheck.mjs';
-import { enqueue, tryAdmit, release, remove, view, findOwnerPid, ramMeasure, usesRealMeasure, pollMs, waitBudgetMs, earlyStopMs, lowSinceAfter, withReservation, sleep, describe, RECENT_LEASE_MS } from '../../tools/memcheck/ramqueue.mjs';
-import { currentCoordinator, pauseOf, readTurns } from '../../tools/memcheck/turns.mjs';
+import { enqueue, tryAdmit, release, remove, view, keptOutBy, findOwnerPid, ramMeasure, usesRealMeasure, pollMs, waitBudgetMs, earlyStopMs, lowSinceAfter, withReservation, sleep, describe, RECENT_LEASE_MS } from '../../tools/memcheck/ramqueue.mjs';
+import { clean, currentCoordinator, liveRecords, pauseOf, readTurns } from '../../tools/memcheck/turns.mjs';
 
 // Case-insensitive; .cmd or .exe may follow the program name (Windows).
 const HEAVY = [
@@ -287,6 +289,40 @@ function denyReason(position, last, why) {
 
 const denyPaused = (pause) => deny('paused', pauseReason(pause));
 
+// The queue as it is now, or null when it cannot be read: then no suite keeps the call out here.
+function lookAtQueue() {
+  try {
+    return view();
+  } catch {
+    return null;
+  }
+}
+
+// Whose full suite it is, as the line of a waiting full run names it: the name of its session, quoted as the free text it is, else
+// the start of the session id; a run with no session is named by its process.
+function suiteOwner({ session, hookPid }) {
+  if (!session) return `the full suite of a terminal (pid ${hookPid})`;
+  if (session === input.session_id) return 'your own full suite';
+  let name;
+  try {
+    name = liveRecords().find((r) => r.sessionId === session && r.name)?.name;
+  } catch { /* the short id serves */ }
+  return `the full suite of ${name ? JSON.stringify(name) : clean(session).slice(0, 8)}`;
+}
+
+// The deny of a call that the full suite of the ticket `by` keeps out. turn is the queue's suite turn, for the count of the suites
+// behind that one, or undefined when the queue cannot be listed.
+function denySuite(by, turn) {
+  const since = new Date(by.admittedAt ?? by.enqueuedAt).toTimeString().slice(0, 5);
+  const more = turn?.waiting.filter((t) => t.id !== by.id).length;
+  deny('suite', [
+    `Not now: ${suiteOwner(by)} ${by.admittedAt == null ? 'waits for' : 'has'} the suite turn, in ${clean(by.cwd) || '-'}, since ${since}.`,
+    ...(more === undefined ? [] : [`More suites waiting: ${more}.`]),
+    'Light work (reading, editing, small commands) may go on.',
+    `Run in the background, then repeat the command: node "${fileURLToPath(new URL('../../tools/memcheck/ramqueue.mjs', import.meta.url))}" --wait-suite`,
+  ].join(' '));
+}
+
 const TAIL_BYTES = 1024 * 1024; // bounds each look: what says that a live call is over is at the very end of a log or a transcript
 
 // The lines of the end of a file, the first of them maybe cut in the middle. Never throws: a file that is missing or cannot be
@@ -408,6 +444,9 @@ function releaseLease(id) {
 function gate() {
   const pause = pauseNow();
   if (pause) return denyPaused(pause);
+  const found = lookAtQueue();
+  const keeps = found && keptOutBy(found.suite, { session: input.session_id, tool: input.tool_name }, readTurns().sessions, found.time);
+  if (keeps) return denySuite(keeps, found.suite);
   runLine({ queue: 'waiting' }); // a hook killed or cancelled from here on never runs its exit handler
   try {
     ticket = enqueue({
@@ -458,6 +497,7 @@ function gate() {
     }
     if (r.why === 'withdrawn') leaveDenied();
     if (r.why === 'paused') return denyPaused(r.pause);
+    if (r.why === 'suite') return denySuite(r.by, lookAtQueue()?.suite);
     if (r.why === 'session') releaseEndedLeases();
     // A measurement that failed with no reading yet is a failure of the check itself, not a reason to block. One that failed because
     // the time ran out is not: the call goes on to the deny below.

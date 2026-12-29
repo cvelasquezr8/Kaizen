@@ -170,10 +170,10 @@ export function waitingOf(tickets, turns = [], now = Date.now()) {
 }
 export const heldOf = (tickets) => tickets.filter((t) => t.admittedAt != null).sort((a, b) => a.admittedAt - b.admittedAt);
 
-// The suite that keeps this waiting ticket out, or null. The held one decides, else the first that waits and counts. A suite waits
+// keptOutBy: the suite that keeps this waiting ticket out, or null. The held one decides, else the first that waits and counts. A suite waits
 // for a held one, and for the suites before it unless it stopped counting. A session with the turn does its other work as if there
 // were no suite, and the session of the deciding suite may launch agents.
-function keptOutBy({ held, waiting }, t, turns, now) {
+export function keptOutBy({ held, waiting }, t, turns, now) {
   const first = held ?? waiting[0];
   if (!first || first === t) return null;
   if (isSuite(t)) return held ?? (steppedOver(t, now) ? null : first);
