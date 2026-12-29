@@ -54,9 +54,10 @@ const inexact = (e) => !/\d|"[^"]+"|`[^`]+`|\b[A-Z]{2,}\b/.test(e) || VAGUE.test
 
 const SPECS = /^##\s+Specs\b/i;
 const CRITERION = /^\s*(?:[-*+]|\d+[.)])\s+(?:\*\*|__)?(AC\d+)(?![A-Za-z0-9])(?:\*\*|__)?/;
-// A line that starts like a criterion, after list, checkbox, heading, table, quote or emphasis marks. The marks are one set of
-// characters, so that a long run of them cannot make the match backtrack.
-const LOOKALIKE = /^(?:[\s>*+#|_`~[\]-]|\d+[.)]|\[x\])*(AC[-_. ]?(\d+)[A-Za-z0-9]*)/i;
+// A line that starts like a criterion, after any marks that are neither letters nor digits, list numbers and ticked boxes;
+// in a table row the first cell may also be a number. That cell is read once, at the start, and the marks are one set of
+// characters, so that a long line cannot make the match backtrack.
+const LOOKALIKE = /^(?:[^\p{L}\p{N}]*\d+[^\p{L}\p{N}|]*\|)?(?:[^\p{L}\p{N}]|\d+[.)]|\[x\])*(AC[-_. \u2013\u2014]?(\d+)[A-Za-z0-9]*)/iu;
 // A line of the spec itself: it ends a criterion that already has its field.
 const SPEC_KEY = /^\s*(?:\*\*|__)?(?:Validator|Boundary|Negative):/;
 // `Confirmed: <who> <YYYY-MM-DD>`: everything between the two is the name, which may hold periods.
@@ -546,13 +547,13 @@ function dependencies(s, add, repos) {
 
 // ---- user stories -------------------------------------------------------------------------------------------------
 
-const STORY = /^ {0,3}Story:(.*)$/i;
+const STORY = /^ {0,3}(?:\*\*Story:\*\*|__Story:__|Story:)(.*)$/i;
 const SOURCE = /^\s*\[(?:ticket|assumed|owner)\]/;
 const tagged = ({ text }) => SOURCE.test(text);
 // A name that says nobody has confirmed yet.
 const UNSAID = /^(?:not|no|pending|tbd|waiting|sin|pendiente|falta)(?![\p{L}\p{N}])/iu;
 const QUESTIONS = /^(?:\*\*|__)?(?:Questions|Preguntas)(?!\p{L})/iu;
-const UNREADABLE = { ENOENT: 'is not found', ENOTDIR: 'is not found', EISDIR: 'is a folder' };
+const UNREADABLE = { ENOENT: 'is not found', ENOTDIR: 'is not found' };
 
 // The local day as YYYY-MM-DD.
 const today = () => {
@@ -610,6 +611,12 @@ function storyCriteria(header, add, file) {
       let text;
       try {
         const target = path.resolve(here, story);
+        // Only a regular file is opened: reading a pipe or a device can wait for ever.
+        const info = fs.statSync(target);
+        if (!info.isFile()) {
+          fail(line, `\`${story}\` ${info.isDirectory() ? 'is a folder' : 'is not a regular file'}`);
+          continue;
+        }
         if (self && fs.realpathSync.native(target) === self) {
           fail(line, `\`${story}\` is the plan itself, not a story`);
           continue;

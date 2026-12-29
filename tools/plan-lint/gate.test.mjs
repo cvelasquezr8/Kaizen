@@ -1462,6 +1462,8 @@ const NEAR = [
   ['- [ ] AC2 x', 'AC2'], ['- [x] AC2 x', 'AC2'], ['- AC2a x', 'AC2a'], ['- ac2 x', 'ac2'], ['- AC-2 x', 'AC-2'], ['- `AC2` x', 'AC2'],
   ['- *AC2* x', 'AC2'], ['- [AC2] x', 'AC2'], ['AC2 x', 'AC2'], ['**AC2** x', 'AC2'], ['### AC2', 'AC2'], ['| AC2 | x |', 'AC2'],
   ['AC 2 x', 'AC 2'], ['- AC_2 x', 'AC_2'], ['- [ ] AC.2 x', 'AC.2'], ['> AC2 x', 'AC2'], ['> - **AC 2** x', 'AC 2'],
+  ['- (AC2) x', 'AC2'], ['• AC2 x', 'AC2'], ['- ✅ AC2 x', 'AC2'], ['- AC–2 x', 'AC–2'], ['- AC—2 x', 'AC—2'],
+  ['| 1 | AC2 | x |', 'AC2'], ['| **2.** | AC2 | x |', 'AC2'],
 ];
 
 test('criterion line: a heading or a spec inside a comment does not end the spec', () => {
@@ -1517,6 +1519,24 @@ test('criterion line: a story that cannot be read says why', () => {
   only(judged(broken, {}), 'story-no-criteria', header(broken), 'cannot be read (ERR_INVALID_ARG_VALUE)');
 });
 
+test('criterion line: a story that is not a regular file is not opened', (t) => {
+  // Injected: a pipe or a device cannot be made the same way on every system.
+  const stat = fs.statSync;
+  t.mock.method(fs, 'statSync', (p, ...rest) => (String(p).endsWith('story.md') ? { isFile: () => false, isDirectory: () => false } : stat(p, ...rest)));
+  const read = t.mock.method(fs, 'readFileSync');
+  only(judged(COVERED), 'story-no-criteria', at(COVERED, 'Story:'), '`story.md` is not a regular file');
+  assert.deepEqual(read.mock.calls.filter((c) => String(c.arguments[0]).endsWith('story.md')), []);
+});
+
+test('criterion line: a Story: header in bold is read', () => {
+  for (const header of ['**Story:** story.md', '__Story:__ story.md', '**story:**  `story.md`']) {
+    const plan = mut('Story: story.md', header, COVERED);
+    assert.deepEqual(judged(plan), [], header);
+    only(judged(plan, {}), 'story-no-criteria', at(plan, header), '`story.md` is not found');
+  }
+  assert.deepEqual(judged(mut('Shell: Git Bash', 'Shell: Git Bash\n**Story:** none')), []);
+});
+
 test('criterion line: a task that cannot carry a criterion says why', () => {
   const plan = withCriteria([inPlan('AC1', 'T9')]);
   only(judged(plan), 'criterion-no-validator', at(plan, '- AC1'), 'T9 is not a row of ## Tasks');
@@ -1535,7 +1555,8 @@ test('criterion line: a line in Specs that only looks like a criterion is report
       only(judged(plan), 'criterion-unsourced', at(plan, near), `${id} looks like a criterion and cannot be read; write \`- AC2 [ticket]`);
     }
   }
-  assert.deepEqual(judged(withCriteria(['  See AC2 below.', inPlan('AC1')])), []);
+  // An id further in the line, also in a row whose first cell is no number, is not the start of a criterion.
+  assert.deepEqual(judged(withCriteria(['  See AC2 below.', '| T1 | AC2 |', '| 1 | covers AC2 |', inPlan('AC1')])), []);
 });
 
 test('criterion line: a line in the story that only looks like a criterion is reported', () => {
@@ -1550,7 +1571,7 @@ test('criterion line: a line in the story that only looks like a criterion is re
 
 test('criterion line: the Questions section of a story is not read', () => {
   for (const heading of ['## Questions', '### Preguntas abiertas', '## QUESTIONS']) {
-    const doc = storyDoc(crit('AC1'), heading, '- AC1: which header? Recommended: the first.', '#### More', '- [ ] AC7 and this?', crit('AC8'));
+    const doc = storyDoc(crit('AC1'), heading, '- AC1: which header? Recommended: the first.', '| 1 | AC6 | which? |', '#### More', '- [ ] AC7 and this?', crit('AC8'));
     assert.deepEqual(judged(COVERED, { 'story.md': doc }), [], heading);
   }
   const after = storyDoc('## Questions', '- AC9: which?', '## Criteria', crit('AC1'), crit('AC2'));
