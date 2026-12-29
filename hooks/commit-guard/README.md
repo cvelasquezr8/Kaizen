@@ -36,9 +36,9 @@ The `account` rule reads `accounts.json` in the guard home (`~/.claude/kaizen/ac
 {
   "schema": 1,
   "accounts": [
-    { "folder": "C:/Users/me/projects", "email": "me@personal.example.com" },
-    { "folder": "C:/Users/me/projects/shop", "email": "me@work.example.com" },
-    { "folder": "//wsl.localhost/Ubuntu/home/me/work", "email": "me@work.example.com" }
+    { "folder": "<drive>:/path/to/projects", "email": "<address of the personal account>" },
+    { "folder": "<drive>:/path/to/projects/shop", "email": "<address of the work account>" },
+    { "folder": "//wsl.localhost/<distro>/<Linux path>", "email": "<address of the work account>" }
   ]
 }
 ```
