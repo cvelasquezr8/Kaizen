@@ -38,7 +38,7 @@ Created with every new task table, in the same change (`templates/audit.md`). Ro
 
 ## Changing a plan
 - Append the change to the Log verbatim, with its date.
-- A changed ticket goes back to `method/discovery.md`, User story, first: the changed criteria lose `Confirmed:` in the story and in the plan, and no spec or task is rewritten before the owner answers.
+- A changed ticket goes back to `method/discovery.md`, User story, first: the changed criteria lose `Confirmed:` in the story and in the plan, and no spec or task is rewritten before the owner answers; a task linked to them waits as `question`.
 - Rewrite only the affected S#, and reopen only its linked task. Valid completed work stays done.
 - New work is a new row (`new` in Detail) with its validator.
 - A finding or verifier result alone never adds scope; the owner decides business scope.
