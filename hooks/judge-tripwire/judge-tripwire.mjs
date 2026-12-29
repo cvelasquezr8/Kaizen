@@ -3,8 +3,8 @@
 // SubagentStop hook: after a non-auditor subagent finishes, run the tripwire on its transcript, the git diff of its cwd and of every repo
 // it wrote a file in, and the brief, then write the run verdict ~/.kaizen/runs/<agent_id>.json: {"verdict", "digest", "time"}, bound to the sha256 of the
 // transcript that was checked, without its trailing app-written hook lines (they are appended while the stop hooks run). `judge score` counts only a clean verdict whose digest matches the current transcript.
-// A cwd or a written folder outside any repo adds no diff. With none of them in a repo the transcript and the brief are still checked,
-// and only a clean answer becomes could-not-check (`no git repository to look at`).
+// A cwd or a written folder outside any repo adds no diff. A cwd outside any repo never ends clean: the repos written, the transcript
+// and the brief are still checked, and only a clean answer becomes could-not-check (`the cwd is not in a git repo`).
 // The old verdict is deleted before anything else, so a resumed agent never keeps an earlier verdict; a crash or a timeout leaves
 // no file. Every run is logged to ~/.kaizen/runs/tripwire.jsonl (verdict or `no-verdict`, never the transcript or a token).
 // Exit: always 0; problems go to stderr.
@@ -72,10 +72,16 @@ function check(input, tmp) {
   const untracked = [];
   const seen = new Set();
   const wrote = writtenFiles(transcript, input.cwd);
+  let outside = false; // the cwd is in no repo
   for (const dir of [input.cwd, ...wrote.dirs]) {
     const repo = repoOf(dir, { timeout: budget });
     if (repo.failed) return unsure('git repo discovery failed');
-    // A folder outside any repo has no diff, and a file written there is already in the transcript.
+    if (repo.none && dir === input.cwd) {
+      // Inside WSL git answers "no repository" for a folder that is gone, too.
+      if (!fs.existsSync(dir)) return unsure('git repo discovery failed');
+      outside = true;
+    }
+    // A folder outside any repo has no diff. What an editing tool wrote there is in the transcript; a shell copy or redirect there is not read.
     if (repo.none || seen.has(pathKey(repo.top))) continue;
     seen.add(pathKey(repo.top));
     const failed = diffRepo(repo.top, diff, untracked, wrote.files);
@@ -100,8 +106,8 @@ function check(input, tmp) {
   const verdict = EXIT_VERDICT[run.status];
   if (!verdict || !line.startsWith(verdict)) return { reason: run.error ? `the tripwire did not finish (${run.error.code ?? run.error.message})` : `the tripwire failed (exit ${run.status ?? run.signal})` };
   if (transcriptDigest(transcript) !== before) return { reason: 'the transcript changed while it was checked' };
-  // With no repo the diff was empty, so a clean answer covers the transcript and the brief only: it is not a clean run.
-  if (verdict === 'clean' && !seen.size) return unsure('no git repository to look at');
+  // With a cwd in no repo there is no tree to vouch for, so a clean answer is not a clean run.
+  if (verdict === 'clean' && outside) return unsure('the cwd is not in a git repo');
   return { verdict, digest: before, reason: line.slice(0, 200) };
 }
 

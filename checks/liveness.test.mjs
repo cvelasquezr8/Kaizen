@@ -359,58 +359,77 @@ test('tripwire evidence: could-not-check is BROKEN, a clean verdict is LIVE', as
   assert.equal(state(good, 'hook:judge-tripwire'), 'OK');
 });
 
-const NO_REPO = 'no git repository to look at';
-const OLD_NO_REPO = 'the cwd is not in a git repo';
-const tripRow = (ago, verdict, reason = 'x') => ({ time: iso(ago), session: S, agent: 'a1', role: 'worker', verdict, reason });
-const tripRun = (rows) => run(world({ comps: ['hook:judge-tripwire'], triggers: { 'hook:judge-tripwire': { trigger: 'none', evidence: 'tripwire', maxAgeDays: 7 } }, logs: { tripwire: rows } }));
+const OUTSIDE = 'the cwd is not in a git repo';
+const tripRow = (ago, verdict, reason = 'x', agent = 'a1') => ({ time: iso(ago), session: S, agent, role: 'worker', verdict, reason });
+const tripRun = (rows, { comps = [], triggers = {}, ...over } = {}) => run(world({ comps: ['hook:judge-tripwire', ...comps], triggers: { 'hook:judge-tripwire': { trigger: 'none', evidence: 'tripwire', maxAgeDays: 7 }, ...triggers }, logs: { tripwire: rows }, ...over }));
+const tripLine = (ago, note = '') => `OK liveness-hook:judge-tripwire: live (last ${dateOf(ago)}${note})`;
 
-for (const [name, reason] of [['the present reason', NO_REPO], ['the reason of older log lines', OLD_NO_REPO]]) {
-  test(`tripwire evidence: could-not-check with ${name} for "no repository" is not a failure, and the line and summary count it`, async () => {
-    const r = await tripRun([tripRow(days(8), 'could-not-check', reason), ...[4, 3, 2].map((h) => tripRow(hours(h), 'could-not-check', reason))]);
-    assert.equal(lineOf(r, 'hook:judge-tripwire'), `OK liveness-hook:judge-tripwire: live (last ${dateOf(hours(2))}; 3 runs had no git repository to look at)`);
-    assert.match(r.summary, /, 3 runs had no git repository to look at \(\d+ ms\)$/);
-    assert.equal(r.counts.broken, 0);
-    assert.equal(r.ok, true);
-  });
-}
+test('tripwire evidence: could-not-check for a cwd outside a git repository is not a failure, and the line and summary count it', async () => {
+  const r = await tripRun([tripRow(days(8), 'could-not-check', OUTSIDE), ...[4, 3, 2].map((h) => tripRow(hours(h), 'could-not-check', OUTSIDE))]);
+  assert.equal(lineOf(r, 'hook:judge-tripwire'), tripLine(hours(2), '; 3 runs started outside a git repository'));
+  assert.match(r.summary, /, 3 runs started outside a git repository \(\d+ ms\)$/);
+  assert.equal(r.counts.broken, 0);
+  assert.equal(r.ok, true);
+});
 
-test('tripwire evidence: the hook line says "1 run had" and "2 runs had", the summary keeps the style of its other counts', async () => {
-  for (const [hoursAgo, words] of [[[2], '1 run had'], [[3, 2], '2 runs had']]) {
-    const r = await tripRun(hoursAgo.map((h) => tripRow(hours(h), 'could-not-check', NO_REPO)));
-    assert.equal(lineOf(r, 'hook:judge-tripwire'), `OK liveness-hook:judge-tripwire: live (last ${dateOf(hours(2))}; ${words} no git repository to look at)`);
-    assert.match(r.summary, new RegExp(`, ${hoursAgo.length} runs had no git repository to look at \\(\\d+ ms\\)$`));
+test('tripwire evidence: the hook line says "1 run started" and "2 runs started", the summary keeps the style of its other counts', async () => {
+  for (const [hoursAgo, words] of [[[2], '1 run started'], [[3, 2], '2 runs started']]) {
+    const r = await tripRun(hoursAgo.map((h) => tripRow(hours(h), 'could-not-check', OUTSIDE)));
+    assert.equal(lineOf(r, 'hook:judge-tripwire'), tripLine(hours(2), `; ${words} outside a git repository`));
+    assert.match(r.summary, new RegExp(`, ${hoursAgo.length} runs started outside a git repository \\(\\d+ ms\\)$`));
   }
 });
 
-test('tripwire evidence: a contaminated run with no repository is a run like any other', async () => {
+test('tripwire evidence: a contaminated run is a run like any other, with no note', async () => {
   const r = await tripRun([tripRow(hours(2), 'contaminated', 'contaminated: transcript: marker')]);
-  assert.equal(lineOf(r, 'hook:judge-tripwire'), `OK liveness-hook:judge-tripwire: live (last ${dateOf(hours(2))})`);
+  assert.equal(lineOf(r, 'hook:judge-tripwire'), tripLine(hours(2)));
   assert.doesNotMatch(r.summary, /git repository/);
 });
 
-test('tripwire evidence: real failures beside runs with no repository stay BROKEN and only they are counted as failures', async () => {
-  const r = await tripRun([
-    tripRow(hours(6), 'could-not-check', NO_REPO),
-    tripRow(hours(5), 'could-not-check', 'too many untracked files'),
-    tripRow(hours(4), 'no-verdict', 'the transcript changed while it was checked'),
-    tripRow(hours(3), 'could-not-check', OLD_NO_REPO),
-  ]);
-  assert.equal(lineOf(r, 'hook:judge-tripwire'), `BROKEN liveness-hook:judge-tripwire: "no-verdict: the transcript changed while it was checked" on ${dateOf(hours(4))} (+1 more) (owner: none)`);
-  assert.match(r.summary, /, 2 runs had no git repository to look at \(\d+ ms\)$/);
+test('tripwire evidence: a later run of the same agent from outside a git repository settles its no-verdict, a real failure after it still counts', async () => {
+  const noVerdict = (ago) => tripRow(ago, 'no-verdict', 'the transcript changed while it was checked');
+  const settled = await tripRun([noVerdict(hours(3)), tripRow(hours(2), 'could-not-check', OUTSIDE)]);
+  assert.equal(lineOf(settled, 'hook:judge-tripwire'), tripLine(hours(2), '; 1 run started outside a git repository'));
+  const broken = (ago) => `BROKEN liveness-hook:judge-tripwire: "no-verdict: the transcript changed while it was checked" on ${dateOf(ago)} (owner: none)`;
+  const after = await tripRun([tripRow(hours(3), 'could-not-check', OUTSIDE), noVerdict(hours(2))]);
+  assert.equal(lineOf(after, 'hook:judge-tripwire'), broken(hours(2)));
+  const otherAgent = await tripRun([noVerdict(hours(3)), tripRow(hours(2), 'could-not-check', OUTSIDE, 'a2')]);
+  assert.equal(lineOf(otherAgent, 'hook:judge-tripwire'), broken(hours(3)));
 });
 
-test('tripwire evidence: only a could-not-check with exactly a "no repository" reason is excused', async () => {
-  for (const [verdict, reason] of [['could-not-check', `${NO_REPO} here`], ['could-not-check', 'git repo discovery failed'], ['no-verdict', NO_REPO], ['no-verdict', OLD_NO_REPO]]) {
+test('tripwire evidence: real failures beside runs from outside a git repository stay BROKEN and only they are counted as failures', async () => {
+  const r = await tripRun([
+    tripRow(hours(6), 'could-not-check', OUTSIDE),
+    tripRow(hours(5), 'could-not-check', 'too many untracked files'),
+    tripRow(hours(4), 'no-verdict', 'the transcript changed while it was checked', 'a2'),
+    tripRow(hours(3), 'could-not-check', OUTSIDE),
+  ]);
+  assert.equal(lineOf(r, 'hook:judge-tripwire'), `BROKEN liveness-hook:judge-tripwire: "no-verdict: the transcript changed while it was checked" on ${dateOf(hours(4))} (+1 more) (owner: none)`);
+  assert.match(r.summary, /, 2 runs started outside a git repository \(\d+ ms\)$/);
+});
+
+test('tripwire evidence: only a could-not-check with exactly the outside-a-repository reason is excused', async () => {
+  for (const [verdict, reason] of [['could-not-check', `${OUTSIDE} here`], ['could-not-check', 'git repo discovery failed'], ['no-verdict', OUTSIDE]]) {
     const r = await tripRun([tripRow(hours(2), verdict, reason)]);
     assert.match(lineOf(r, 'hook:judge-tripwire'), /^BROKEN /, `${verdict}: ${reason}`);
     assert.doesNotMatch(r.summary, /git repository/, `${verdict}: ${reason}`);
   }
 });
 
-test('tripwire evidence: with no run without a repository the line and the summary do not mention one', async () => {
+test('tripwire evidence: with no run from outside a git repository the line and the summary do not mention one', async () => {
   const r = await tripRun([tripRow(hours(2), 'clean')]);
-  assert.equal(lineOf(r, 'hook:judge-tripwire'), `OK liveness-hook:judge-tripwire: live (last ${dateOf(hours(2))})`);
+  assert.equal(lineOf(r, 'hook:judge-tripwire'), tripLine(hours(2)));
   assert.match(r.summary, /^liveness: 1\/1 live, 0 dormant, 0 broken, 0 unknown \(\d+ ms\)$/);
+});
+
+test('tripwire evidence: the note stays on the tripwire line, another live component shows none', async () => {
+  const r = await tripRun([tripRow(hours(2), 'could-not-check', OUTSIDE)], {
+    comps: ['mod:edit-collision'],
+    triggers: { 'mod:edit-collision': { trigger: 'none', evidence: 'mod-data', maxAgeDays: 7 } },
+    modsData: { 'edit-collision/s1.json': { id: 's1', updatedAt: NOW - hours(5) } },
+  });
+  assert.equal(lineOf(r, 'hook:judge-tripwire'), tripLine(hours(2), '; 1 run started outside a git repository'));
+  assert.equal(lineOf(r, 'mod:edit-collision'), `OK liveness-mod:edit-collision: live (last ${dateOf(hours(5))})`);
 });
 
 test('scan evidence: a tool run, a skill and an agent from transcripts are LIVE; unused ones are DORMANT', async () => {
