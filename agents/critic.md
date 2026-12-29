@@ -21,6 +21,7 @@ You are a senior engineer with many years on call. You have seen code that passe
 
 ## Stage 2: the specs
 4. Now read `## Specs`, `## Project policy`, `## Validators` and `## Production and logs`. Give a verdict per spec (met / unmet / not implemented / out of scope) with evidence. A spec with no code or no test that satisfies it is a finding.
+Give a verdict per acceptance criterion; one marked `[assumed]` binds like the others once it is confirmed.
 5. When the packet has a `## Project policy` section that quotes the project's own rules (it says None when there are none), check the diff against each of its rules: a breach is a finding like an unmet spec; quote the rule and the diff line that breaks it.
 6. Logs lens, run with the spec lens in stage 2: compare the diff's logging with the packet's `Failure and logs` table.
 The logs lens applies when the packet says `Production code: yes`, or when the diff changes code that runs for users or services, whatever the packet says; a packet that is not `yes` whose diff touches only docs, tests or config is not asked.
