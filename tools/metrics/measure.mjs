@@ -8,13 +8,13 @@ import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { findColumns } from '../../hooks/lib/board-rows.mjs';
 import { errorText, shellWord } from '../compliance/compliance.mjs';
-import { doneCounts } from './baseline.mjs';
+import { boardIds, doneCounts } from './baseline.mjs';
 import { actualWallMs, MEASURE_FIELDS, normalize, readLedger, recordMeasure, REWORK } from './ledger.mjs';
 import { taskScores } from './score.mjs';
 import { loadConfig, readSession } from './session.mjs';
 
 const USAGE = 'usage: node metrics.mjs measure <item-dir> --task <id> [--claude-home <dir>]... [--reason <field>=<text>]...';
-// Untagged subagents named in a refusal; an item can have hundreds.
+// Untagged subagents, Codex files or log commands listed in a refusal; an item can have hundreds.
 const LISTED = 20;
 const tool = fileURLToPath(new URL('./metrics.mjs', import.meta.url));
 
@@ -129,11 +129,18 @@ function recordLine(itemDir, rest) {
   return unsafe ? noCommand('folder', unsafe) : `node '${script}' record '${item}' ${rest}`;
 }
 
-// The files of the item's audits folder that Codex wrote for the task: <id>-codex.* and <id>-codex-*, the id whole.
-function codexReports(itemDir, task) {
+// The files of the item's audits folder that Codex wrote for the task: <id>-codex.* and <id>-codex-*, the id whole, and
+// the same of a child id <id>-<child> that speaks for the task.
+function codexReports(itemDir, task, speaks) {
   const dir = path.join(itemDir, 'audits');
-  const own = [`${task}-codex.`, `${task}-codex-`];
-  return namesIn(dir).filter((n) => own.some((start) => n.startsWith(start)) && !statOf(path.join(dir, n))?.isDirectory()).sort();
+  const named = (n) => {
+    if (!n.startsWith(`${task}-`)) return false;
+    const rest = n.slice(task.length + 1);
+    if (/^codex[.-]/.test(rest)) return true;
+    const child = /^(.+?)-codex[.-]/.exec(rest)?.[1];
+    return child !== undefined && speaks(`${task}-${child}`);
+  };
+  return namesIn(dir).filter((n) => named(n) && !statOf(path.join(dir, n))?.isDirectory()).sort();
 }
 
 // What to run when Codex audited and the ledger has no row of it: one command for each log it left, else one to fill in.
@@ -143,10 +150,14 @@ function recordCodex(itemDir, task, files, audited) {
     ? command(`log='${slashed(path.resolve(itemDir, 'audits', name))}'`)
     : noCommand('file', `audits/${name}`));
   const logs = files.filter((n) => n.endsWith('.log'));
-  const found = files.length ? `in the item folder: ${files.map((n) => shellWord(`audits/${n}`)).join(', ')}` : 'an audit row or a finding shows that Codex audited';
+  const names = files.slice(0, LISTED).map((n) => shellWord(`audits/${n}`)).join(', ');
+  const rest = files.length > LISTED ? ` and ${files.length - LISTED} more` : '';
+  const found = files.length ? `in the item folder: ${names}${rest}` : 'an audit row or a finding shows that Codex audited';
   return [
     `no codex row for ${task}; ${found}`,
-    ...(logs.length ? logs.map(logCommand) : [command("'log=<file>'")]),
+    ...(logs.length ? logs.slice(0, LISTED).map(logCommand) : [command("'log=<file>'")]),
+    // Once one codex row is there the files are not asked for again, so the logs left out must be said.
+    ...(logs.length > LISTED ? [`and ${logs.length - LISTED} more log files: record each the same way`] : []),
     // A file can carry that name without Codex having written it; an audit row or a finding cannot.
     ...(audited ? [] : ['for a report another model wrote, give --reason codexTokens=<text>']),
   ];
@@ -172,10 +183,10 @@ function tagFirst(what, { itemDir, task, untagged, start }) {
 }
 
 // Writes the measure row of a done task. Throws with code REFUSED, writing nothing, when the board has no done row for it,
-// no agent or validator is tagged, a value is null with no reason, or the ledger got a row of the task, a tag row or a
-// session row while it was measured.
+// the ledger has no close row, no agent or validator is tagged, a value is null with no reason, or the ledger got a row
+// the numbers come from, a tag row or a session row while it was measured.
 // Returns the fields of reasons that were not needed.
-export async function measureTask(itemDir, task, { homes = defaultHomes(), configPath, now = new Date(), reasons = {} } = {}) {
+export async function measureTask(itemDir, task, { homes = defaultHomes(), configPath, reasons = {} } = {}) {
   // session.mjs files every agent without a tag under this word: measured as a task, it would take them all.
   if (task === 'untagged') throw refuse('untagged is the word for no tag, not a task id');
   // A home that is not there holds no transcript, which would read as transcripts gone.
@@ -190,6 +201,15 @@ export async function measureTask(itemDir, task, { homes = defaultHomes(), confi
   if (errors.length) console.error(`measure: ${errors.length} damaged ledger line(s), not counted`);
   const config = loadConfig(configPath);
   const mine = rows.filter((r) => r.task === task);
+  // The end of a finished task is its close row, never the moment somebody measures it.
+  const close = mine.find((r) => r.kind === 'close');
+  if (!close) {
+    throw refuse([
+      `no close row for ${task}, so nothing says when its work ended: run the first command if it ended now, the second if it ended earlier`,
+      recordLine(itemDir, `close task='${task}'`),
+      recordLine(itemDir, `close task='${task}' backfilled=yes`),
+    ].join('\n'));
+  }
   // A later tag row for the same agent wins, as in the report.
   const overrides = Object.fromEntries(rows.filter((r) => r.kind === 'tag').map((r) => [r.agent, { task: r.task, round: r.round }]));
   const recorded = [...new Set(rows.filter((r) => r.kind === 'session').map((r) => r.id))];
@@ -202,12 +222,16 @@ export async function measureTask(itemDir, task, { homes = defaultHomes(), confi
   const start = since ?? (Number.isFinite(got.firstMs) ? got.firstMs : null);
 
   const audits = mine.filter((r) => r.kind === 'audit');
-  const codexRows = mine.filter((r) => r.kind === 'codex');
+  // What Codex did under a child id <id>-<child> speaks for the task too, unless a row of the board owns that child: its own
+  // row, or the row of an id it is under, so that A-b-c goes to a row A-b.
+  const rowed = [...boardIds(board)].filter((b) => b.startsWith(`${task}-`));
+  const speaks = (id) => id === task || Boolean(id?.startsWith(`${task}-`) && !rowed.some((b) => id === b || id.startsWith(`${b}-`)));
+  const codexRows = rows.filter((r) => r.kind === 'codex' && speaks(r.task));
   // An audit row by Codex, or a finding it raised, shows that it audited.
-  const codexAudited = audits.some((r) => r.auditor === 'codex')
-    || mine.some((r) => r.kind === 'finding' && r.sources.split(',').some((s) => s.startsWith('codex:')));
+  const codexAudited = rows.some((r) => speaks(r.task) && ((r.kind === 'audit' && r.auditor === 'codex')
+    || (r.kind === 'finding' && r.sources.split(',').some((s) => s.startsWith('codex:')))));
   // A report or a log in the item shows it too: the ledger may only lack its row.
-  const codexFiles = codexRows.length ? [] : codexReports(itemDir, task);
+  const codexFiles = codexRows.length ? [] : codexReports(itemDir, task, speaks);
   // A refusal for a missing tag asks for that row as well, so that one run tells everything there is to record.
   const unrecorded = () => (codexFiles.length ? recordCodex(itemDir, task, codexFiles, codexAudited) : []);
 
@@ -224,12 +248,11 @@ export async function measureTask(itemDir, task, { homes = defaultHomes(), confi
   }
 
   const verified = audits.filter((r) => r.auditor === 'verifier');
-  const close = mine.find((r) => r.kind === 'close');
   const rounds = new Set([...got.rounds, ...audits.map((r) => r.round)]);
   // Work after the close, a correction for one, moves the end. A backfilled row was written later than what it tells of.
   let wallMs = null;
-  if (!close?.backfilled && start !== null) {
-    const end = close ? Math.max(Date.parse(close.time), ...mine.filter((r) => REWORK.includes(r.kind) && !r.backfilled).map((r) => Date.parse(r.time))) : now.getTime();
+  if (!close.backfilled && start !== null) {
+    const end = Math.max(Date.parse(close.time), ...mine.filter((r) => REWORK.includes(r.kind) && !r.backfilled).map((r) => Date.parse(r.time)));
     wallMs = actualWallMs([{ kind: 'task', task, time: new Date(start).toISOString() }], { task, time: new Date(end).toISOString() });
   }
   const tokensIn = (b) => (b.agents ? b.tokens : null);
@@ -253,7 +276,7 @@ export async function measureTask(itemDir, task, { homes = defaultHomes(), confi
   // The causes this tool can prove.
   const noPrice = (b) => (b.unpriced.size ? `no price for ${[...b.unpriced].join(', ')}` : gone);
   const noStart = () => {
-    if (close?.backfilled) return 'close row is backfilled';
+    if (close.backfilled) return 'close row is backfilled';
     if (start === null) return gone ?? 'no start recorded';
     return undefined;
   };
@@ -282,7 +305,7 @@ export async function measureTask(itemDir, task, { homes = defaultHomes(), confi
     throw refuse(lines.join('\n'));
   }
 
-  recordMeasure(itemDir, { task, ...values, reasons: why }, rows);
+  recordMeasure(itemDir, { task, ...values, reasons: why }, rows, speaks);
   return { ignored: Object.keys(reasons).filter((f) => values[f] !== null) };
 }
 

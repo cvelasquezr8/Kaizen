@@ -16,7 +16,7 @@
 // edited STATUS.md, because no reader counts them.
 // Exit 2 with one gap per stderr line makes the agent keep working; it nudges once (stop_hook_active ends the loop).
 // Any failure of the hook itself exits 0 with a message on stderr: it never blocks on its own error.
-// Before those checks, on every Stop event, it writes the missing `close` ledger row of each `done` row updated today in the
+// Before those checks, on every Stop event, it writes the missing `close` ledger row of each `done` row dated today in the
 // items of this session (see recordCloses); that step never changes the exit code or the messages above, except for an item
 // with `metrics/close-gate.json`: there a done row whose audit record is incomplete is reported (mode `log`) or gets no close
 // row and exits 2 (mode `enforce`), and a task that closes gets the finding and audit rows of the `kaizen-findings` block of
@@ -157,7 +157,7 @@ function wholeLines(text, piece) {
 
 const saysDone = (c, cols) => plain(c[cols.state] ?? '').replace(/[^A-Za-z]/g, '').toLowerCase() === 'done';
 
-// Close rows: a `done` row updated today in an item of this session gets its `close` ledger row, so a close is
+// Close rows: a `done` row dated today in an item of this session gets its `close` ledger row, so a close is
 // recorded even when the board was edited through a script. The items are the `NNN - Name` folders of the items root and of
 // its items-resolved folder whose ledger has this session's row, plus the folder of every STATUS.md this session edited.
 // It never changes the exit code; each failure is one stderr line.
@@ -180,6 +180,9 @@ function comparison(estimateVsActual, rows, close) {
 // there and cannot be read is `{ unreadable: true }`: the mode is unknown, so the item gets no close row at this Stop.
 const switches = new Map();
 const isDate = (s) => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s) && !Number.isNaN(Date.parse(s)) && new Date(s).toISOString().startsWith(s);
+// The date an Updated cell starts with, alone or followed by text (`2026-12-28 16:20: DONE`), else ''. With a letter, a
+// digit or a dash right after it, it is part of a longer word and no date.
+const cellDate = (cell) => (isDate(cell.slice(0, 10)) && !/^[\p{L}\p{N}-]/u.test(cell.slice(10)) ? cell.slice(0, 10) : '');
 // The switch text, never read through a link or from outside the item folder.
 function switchText(dir) {
   const file = path.join(dir, 'metrics', 'close-gate.json');
@@ -387,12 +390,12 @@ async function recordCloses() {
           const gated = new Map();
           for (const c of gate ? doneRows : []) {
             const id = taskId(c[cols.task] ?? '');
-            const updated = plain(c[cols.updated] ?? '');
-            if (id && isDate(updated) && updated >= gate.since) gated.set(id, [...(gated.get(id) ?? []), c]);
+            const updated = cellDate(plain(c[cols.updated] ?? ''));
+            if (id && updated && updated >= gate.since) gated.set(id, [...(gated.get(id) ?? []), c]);
           }
           const detailAt = cells(text.split(/\r?\n/)[cols.at]).map((c) => plain(c).toLowerCase()).indexOf('detail');
           const ids = new Set([...gated.keys(), ...doneRows
-            .filter((c) => plain(c[cols.updated] ?? '') === today)
+            .filter((c) => cellDate(plain(c[cols.updated] ?? '')) === today)
             .map((c) => taskId(c[cols.task] ?? ''))].filter((id) => id && !closed.has(id)));
           for (const id of ids) {
             const taken = gated.get(id)?.map((c) => ({ row: c.join(' '), detail: c[detailAt] ?? '' }));

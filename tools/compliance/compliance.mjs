@@ -502,7 +502,8 @@ export function metricsGaps(dir, id, { ledger, tool, doneRows, reopened }) {
   const round = 1 + mine.reduce((n, x) => (x.kind === 'audit' ? Math.max(n, x.round) : n), 0);
   const gaps = [];
   if (!mine.some(hasEstimate)) gaps.push(`no estimate in minutes: ${record(`task task='${id}' 'type=<type>' backfilled=yes 'minutes=<minutes>'`)}`);
-  if (!audits.length) gaps.push(`no audit row${since}: ${record(`audit task='${id}' round=${round} auditor=validator reported=<n> unique=<n> confirmed=<n> refuted=<n> unproven=<n>${reopened === undefined ? ' backfilled=yes' : ''}`)}`);
+  // A bare request for the row invites one typed for an audit nobody made, so the text rules that out before the command.
+  if (!audits.length) gaps.push(`no audit row (if nobody audited the task, have it audited now; never record an audit that was not made)${since}: ${record(`audit task='${id}' round=${round} auditor=validator reported=<n> unique=<n> confirmed=<n> refuted=<n> unproven=<n>${reopened === undefined ? ' backfilled=yes' : ''}`)}`);
   if (audits.some((x) => x.auditor === 'codex') && !mine.some((x) => x.kind === 'codex')) gaps.push(`no codex row: ${record(`codex task='${id}' round=<n> log=<file>`)}`);
   // The note is the one free text to fill in: the quotes hold its name too, so a reason typed there reaches the tool whole.
   const note = (forms) => record(`lesson task='${id}' 'note=<${forms}>'`);

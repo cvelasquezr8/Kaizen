@@ -1234,6 +1234,7 @@ test('signal gap: a latest lesson of none with a signal is named last, and an un
 
 // One finished task with every row it needs, all written after the reopening at T0 unless a case says otherwise.
 const T0 = '2026-12-20T12:00:00.000Z';
+const UNMADE = '(if nobody audited the task, have it audited now; never record an audit that was not made)';
 const minute = (n) => new Date(Date.parse(T0) + n * 60000).toISOString();
 const measured = (fields = {}) => ({
   kind: 'measure', task: 'T1', time: minute(3), wallMs: 1, activeMs: 1, tokens: 1, costUsd: 1, validatorTokens: 1, validatorCostUsd: 1,
@@ -1249,7 +1250,7 @@ const gapNames = (ledger, reopened = T0) => metricsGaps('/items/ab', 'T1', { led
 
 test('reopened gap: a row counts only when written after the reopened time, compared as times and not as text', () => {
   assert.deepEqual(gapNames(delivered()), []);
-  assert.deepEqual(gapNames(delivered({ audit: { time: T0 }, lesson: { time: T0 }, measure: { time: T0 } })), ['no audit row', 'no lesson row', 'no measure row'].map((gap) => `${gap} since the task was reopened at ${T0}`));
+  assert.deepEqual(gapNames(delivered({ audit: { time: T0 }, lesson: { time: T0 }, measure: { time: T0 } })), [`no audit row ${UNMADE}`, 'no lesson row', 'no measure row'].map((gap) => `${gap} since the task was reopened at ${T0}`));
   // 14:00+05:00 is 09:00Z: as text it reads later than every row, as a time it is before them.
   assert.deepEqual(gapNames(delivered(), '2026-12-20T14:00:00+05:00'), []);
 });
@@ -1292,7 +1293,7 @@ test('reopened gap: the audit command names the round after the highest one the 
 
 test('late rows: the printed audit command ends with backfilled=yes', () => {
   const [gap] = metricsGaps('/items/ab', 'T1', { ledger: [{ kind: 'task', task: 'T1', estimate: { wallMs: 0 } }], tool: '/k/metrics.mjs' });
-  assert.equal(gap, "no audit row: run node '/k/metrics.mjs' record '/items/ab' audit task='T1' round=1 auditor=validator reported=<n> unique=<n> confirmed=<n> refuted=<n> unproven=<n> backfilled=yes");
+  assert.equal(gap, `no audit row ${UNMADE}: run node '/k/metrics.mjs' record '/items/ab' audit task='T1' round=1 auditor=validator reported=<n> unique=<n> confirmed=<n> refuted=<n> unproven=<n> backfilled=yes`);
 });
 
 test('late rows: a backfilled audit or correction row counts like any other for the metrics rule', () => {
@@ -1306,5 +1307,14 @@ test('late rows: a backfilled audit or correction row counts like any other for 
 
 test('late rows: for a reopened task the printed audit command has no backfilled mark', () => {
   const [gap] = metricsGaps('/items/ab', 'T1', { ledger: delivered({ audit: { round: 1 } }), tool: '/k/metrics.mjs', doneRows: 1, reopened: minute(9) });
-  assert.equal(gap, `no audit row since the task was reopened at ${minute(9)}: run node '/k/metrics.mjs' record '/items/ab' audit task='T1' round=2 auditor=validator reported=<n> unique=<n> confirmed=<n> refuted=<n> unproven=<n>`);
+  assert.equal(gap, `no audit row ${UNMADE} since the task was reopened at ${minute(9)}: run node '/k/metrics.mjs' record '/items/ab' audit task='T1' round=2 auditor=validator reported=<n> unique=<n> confirmed=<n> refuted=<n> unproven=<n>`);
+});
+
+test('true end: the gap for a missing audit row says first that an audit that was not made is never recorded', () => {
+  const whatOf = (gap) => gap.slice(0, gap.indexOf(': run '));
+  const [gap] = metricsGaps('/items/ab', 'T1', { ledger: [{ kind: 'task', task: 'T1', estimate: { wallMs: 0 } }], tool: '/k/metrics.mjs' });
+  assert.equal(whatOf(gap), `no audit row ${UNMADE}`);
+  assert.equal(gap, `no audit row ${UNMADE}: run node '/k/metrics.mjs' record '/items/ab' audit task='T1' round=1 auditor=validator reported=<n> unique=<n> confirmed=<n> refuted=<n> unproven=<n> backfilled=yes`);
+  const [again] = metricsGaps('/items/ab', 'T1', { ledger: delivered({ audit: { round: 1 } }), tool: '/k/metrics.mjs', doneRows: 1, reopened: minute(9) });
+  assert.equal(whatOf(again), `no audit row ${UNMADE} since the task was reopened at ${minute(9)}`);
 });

@@ -376,10 +376,9 @@ test('work after an old close row extends real time to its last audit or correct
     await measure(made, 'T1', { homes: [fix.home] });
     assert.equal(measured(made).wallMs, minutes * MIN, name);
   }
-  // Without a close row the task is measured up to now.
+  // Without a close row nothing says when the work ended.
   const open = item(path.join(fix.dir, 'open'), [taskRow('10:00'), sessionRow('S1'), audit('10:30', 'validator'), codex('10:31', 1)]);
-  await measure(open, 'T1', { homes: [fix.home], now: new Date(at('14:00')) });
-  assert.equal(measured(open).wallMs, 240 * MIN);
+  refused(open, () => cli(open, fix.home), 2, /^measure: no close row for T1, /m);
 });
 
 test('a backfilled correction never moves the end, and a backfilled close gives no real time', async (t) => {
@@ -444,7 +443,7 @@ test('damaged ledger lines are counted in one line and leave the exit code', (t)
   assert.equal(ok.status, 0, ok.stderr);
   assert.equal(ok.stderr, warning);
   // A refusal says it too.
-  const made = item(path.join(fix.dir, 'no-audit'), [taskRow('09:50'), sessionRow('S1')]);
+  const made = item(path.join(fix.dir, 'no-audit'), [taskRow('09:50'), sessionRow('S1'), closeRow('11:00')]);
   fs.appendFileSync(path.join(made, 'metrics', 'ledger.jsonl'), 'not json\n{\n');
   refused(made, () => cli(made, fix.home), 2, /^measure: 2 damaged ledger line\(s\), not counted\nmeasure: no reason for null reported, confirmed:/);
 });
@@ -572,7 +571,7 @@ test('two transcripts of one session in one home exit 1', (t) => {
 
 test('an item folder name a shell reads prints no command', (t) => {
   const fix = plain(t, { agents: { u1: agent('worker', 'no tag', reply('10:00', { input: 1 })) } });
-  const made = item(path.join(fix.dir, "it's"), [taskRow('09:50'), sessionRow('S1')]);
+  const made = item(path.join(fix.dir, "it's"), [taskRow('09:50'), sessionRow('S1'), closeRow('11:00')]);
   const err = refused(made, () => cli(made, fix.home), 2, /: no command is printed, first fix the folder name in /);
   assert.ok(!err.includes('tag agent='), err);
 });
@@ -632,7 +631,7 @@ test('main thread time of no task is not counted for a task named orchestration'
     main: [reply('12:00', { input: 1 }), reply('12:01', { input: 1 })],
     agents: { v1: agent('validator', '[orchestration] audit', reply('10:00', { input: 1 }), reply('10:02', { input: 1 })) },
   });
-  const made = item(dir, [sessionRow('S1')], [['orchestration', 'done']]);
+  const made = item(dir, [sessionRow('S1'), { ...closeRow('11:00'), task: 'orchestration' }], [['orchestration', 'done']]);
   await measure(made, 'orchestration', { homes: [home], reasons: { reported: 'no audit', confirmed: 'no audit' } });
   assert.equal(measured(made).activeMs, 2 * MIN);
 });
@@ -658,7 +657,7 @@ test('a transcript that cannot be read is named', (t) => {
 });
 
 // An item with no codex row whose audits folder holds the given names; a name ending in a slash is a folder.
-function codexWorld(t, files, { id = 'T1', rows = [], name } = {}) {
+function codexWorld(t, files, { id = 'T1', rows = [], name, others = [] } = {}) {
   const dir = scratch(t);
   const home = path.join(dir, 'home');
   session(home, 'S1', {
@@ -668,7 +667,7 @@ function codexWorld(t, files, { id = 'T1', rows = [], name } = {}) {
     },
   });
   const ledger = [taskRow('09:50'), sessionRow('S1'), audit('10:30', 'validator'), closeRow('11:00'), ...rows];
-  const made = item(name ? path.join(dir, name) : dir, ledger.map((r) => (r.task === 'T1' ? { ...r, task: id } : r)), [[`${id} Build`, 'done']]);
+  const made = item(name ? path.join(dir, name) : dir, ledger.map((r) => (r.task === 'T1' ? { ...r, task: id } : r)), [[`${id} Build`, 'done'], ...others]);
   if (files) {
     fs.mkdirSync(path.join(made, 'audits'));
     for (const file of files) {
@@ -716,7 +715,8 @@ test('late rows: only a file whose name holds the id and codex as exact parts co
       assert.equal(r.status, 2, `${name}: ${r.stderr}`);
       assert.ok(r.stderr.includes(`audits/${name}`), r.stderr);
     }
-    const fix = codexWorld(t, other, { id });
+    // T7-x has a row of its own on the board, so its report is not a child report of T7.
+    const fix = codexWorld(t, other, { id, others: [['T7-x Next', 'pending']] });
     const r = spawnSync(process.execPath, [metrics, 'measure', fix.item, '--task', id, '--claude-home', fix.home], { encoding: 'utf8' });
     assert.equal(r.status, 0, `${id}: ${r.stderr}`);
     assert.deepEqual(measured(fix.item).reasons, { codexTokens: 'Codex did not audit' });
@@ -821,4 +821,129 @@ test('late rows: a refusal for a missing tag also asks for the codex row the fil
     fs.writeFileSync(path.join(unreadable, 'audits'), 'not a folder');
     refused(unreadable, () => cli(unreadable, without.home), 1, /^measure: ENOTDIR/);
   }
+});
+
+const NO_CLOSE = /^measure: no close row for T1, /m;
+const closeCommand = (made, extra = '') => `node '${slashed(metrics)}' record '${slashed(made)}' close task='T1'${extra}`;
+const unclosed = () => [taskRow('09:50'), sessionRow('S1'), audit('10:30', 'validator'), codex('10:31', 1)];
+
+test('true end: measure of a done task with no close row writes nothing and prints both close commands', (t) => {
+  const fix = plain(t);
+  const made = item(path.join(fix.dir, 'unclosed'), unclosed());
+  // A meta file that cannot be parsed is exit 1 once a transcript is read: the close row is looked for before that.
+  fs.writeFileSync(fix.agentFile('w1').replace(/\.jsonl$/, '.meta.json'), '{');
+  const err = refused(made, () => cli(made, fix.home), 2, NO_CLOSE);
+  assert.deepEqual(printedLines(err), [
+    'measure: no close row for T1, so nothing says when its work ended: run the first command if it ended now, the second if it ended earlier',
+    closeCommand(made),
+    closeCommand(made, ' backfilled=yes'),
+  ]);
+  // The board is judged first.
+  const open = item(path.join(fix.dir, 'open'), unclosed(), [['T1 Build', 'pending']]);
+  refused(open, () => cli(open, fix.home), 2, /^measure: no done row for T1 on the board$/m);
+});
+
+test('true end: each printed close command lets measure run, and only work that ended now gets a real time', async (t) => {
+  const fix = plain(t);
+  for (const which of [0, 1]) {
+    const made = item(path.join(fix.dir, `c${which}`), unclosed());
+    const command = commandsIn(refused(made, () => cli(made, fix.home), 2, NO_CLOSE))[which];
+    const [kind, ...pairs] = command.split(`'${slashed(made)}' `)[1].replace(/'/g, '').split(' ');
+    const close = record(made, kind, Object.fromEntries(pairs.map((p) => p.split('='))));
+    await measure(made, 'T1', { homes: [fix.home] });
+    const got = measured(made);
+    if (which) assert.deepEqual([got.wallMs, got.reasons], [null, { wallMs: 'close row is backfilled' }]);
+    else assert.deepEqual([got.wallMs, got.reasons], [Date.parse(close.time) - Date.parse(at('09:50')), {}]);
+  }
+});
+
+const childCodex = (task, tokens) => ({ ...codex('10:31', tokens), task });
+const measureCli = (fix, id) => spawnSync(process.execPath, [metrics, 'measure', fix.item, '--task', id, '--claude-home', fix.home], { encoding: 'utf8' });
+
+test('true end: a Codex report under a child id speaks for the task unless the board has a row for the child', (t) => {
+  for (const [id, file, others, speaks] of [
+    ['MET2', 'MET2-T18-codex.md', [], true],
+    ['MET2', 'MET2-T4r2-codex-r2.md', [['T4r2 Other', 'done']], true],
+    ['N49k', 'N49k-p2-codex.md', [['N49k-p2 Next', 'pending']], false],
+    ['N49k', 'N49k-p2-codex-r2.md', [['**N49k-p2** Next', 'done']], false],
+    ['N49k', 'N49k-p2-codex.md', [], true],
+    ['T1', 'T10-codex.md', [], false],
+  ]) {
+    const fix = codexWorld(t, [file], { id, others });
+    const before = ledgerText(fix.item);
+    const r = measureCli(fix, id);
+    if (speaks) {
+      assert.equal(r.status, 2, `${file}: ${r.stderr}`);
+      assert.ok(r.stderr.includes(`audits/${file}`), r.stderr);
+      assert.equal(ledgerText(fix.item), before);
+    } else {
+      assert.equal(r.status, 0, `${file}: ${r.stderr}`);
+      assert.deepEqual(measured(fix.item).reasons, { codexTokens: 'Codex did not audit' });
+    }
+  }
+});
+
+test('true end: codex rows under a child id count, those of a child with its own board row do not', (t) => {
+  const rows = [childCodex('T1-a1', 700), childCodex('T1-b2', 300), childCodex('T1-own', 40), childCodex('T10', 5)];
+  const fix = codexWorld(t, ['T1-a1-codex.md'], { rows, others: [['T1-own Next', 'done']] });
+  const r = cli(fix.item, fix.home);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual([measured(fix.item).codexTokens, measured(fix.item).reasons], [1000, {}]);
+});
+
+test('true end: a child belongs to the most specific id the board has', (t) => {
+  const others = [['A1-b2 Next', 'done']];
+  // A report or a codex row under A1-b2-r2 is of A1-b2, not of A1.
+  for (const [files, rows] of [[['A1-b2-r2-codex.md'], []], [null, [childCodex('A1-b2-r2', 300)]]]) {
+    const fix = codexWorld(t, files, { id: 'A1', rows, others });
+    const r = measureCli(fix, 'A1');
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual([measured(fix.item).codexTokens, measured(fix.item).reasons], [null, { codexTokens: 'Codex did not audit' }]);
+  }
+  // A1-b2x only starts with the same letters: it is another child of A1.
+  const sibling = codexWorld(t, ['A1-b2x-codex.md'], { id: 'A1', others });
+  const r = measureCli(sibling, 'A1');
+  assert.equal(r.status, 2, r.stderr);
+  assert.ok(r.stderr.includes('audits/A1-b2x-codex.md'), r.stderr);
+});
+
+test('true end: a Codex audit row or finding under a child id speaks for the task', (t) => {
+  const audited = { ...audit('10:30', 'codex'), task: 'T1-a1' };
+  const finding = row('finding', '10:30', { task: 'T1-a1', round: 1, id: 'U1', sources: 'codex:F2', verdict: 'CONFIRMED' });
+  for (const rows of [[audited], [finding]]) {
+    const fix = codexWorld(t, null, { rows });
+    const err = refused(fix.item, () => cli(fix.item, fix.home), 2, NO_CODEX_REASON);
+    assert.deepEqual(commandsIn(err), [codexCommand(fix.item, "'log=<file>'")]);
+    // With a board row of its own, the child's rows speak for it alone.
+    const own = codexWorld(t, null, { rows, others: [['T1-a1 Next', 'done']] });
+    const r = cli(own.item, own.home);
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(measured(own.item).reasons, { codexTokens: 'Codex did not audit' });
+  }
+});
+
+test('true end: a refusal names at most 20 Codex files and how many more', (t) => {
+  const many = (ext, n) => Array.from({ length: n }, (_, i) => `T1-c${String(i).padStart(2, '0')}-codex.${ext}`);
+  const fix = codexWorld(t, many('md', 23));
+  const err = refused(fix.item, () => cli(fix.item, fix.home), 2, NO_CODEX_REASON);
+  assert.ok(printedLines(err).includes(`no codex row for T1; in the item folder: ${many('md', 20).map((n) => `audits/${n}`).join(', ')} and 3 more`), err);
+  const logged = codexWorld(t, many('log', 22));
+  const named = refused(logged.item, () => cli(logged.item, logged.home), 2, NO_CODEX_REASON);
+  assert.deepEqual(commandsIn(named), many('log', 20).map((n) => codexCommand(logged.item, logArg(logged.item, n))));
+  assert.ok(printedLines(named).includes('and 2 more log files: record each the same way'), named);
+  assert.ok(!named.includes('T1-c20-codex'), named);
+});
+
+test('true end: a codex row of a child id written while measuring refuses the measure', async (t) => {
+  const fix = plain(t);
+  const log = path.join(fix.dir, 'codex.log');
+  fs.writeFileSync(log, 'tokens used\n5\n');
+  let after;
+  const { status, printed } = await measureWhile(t, fix, () => {
+    record(fix.item, 'codex', { task: 'T1-a1', round: 1, log });
+    after = ledgerText(fix.item);
+  });
+  assert.equal(status, 2);
+  assert.deepEqual(printed, ['measure: the ledger changed while measuring T1: run the command again']);
+  assert.equal(ledgerText(fix.item), after);
 });

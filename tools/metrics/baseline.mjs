@@ -51,6 +51,8 @@ function boardCounts(boardText) {
 const isSplit = (boardText) => boardRows(boardText.replace(/^(?![ \t]*(?:\||`{3}|~{3}))(?=.*\|)/gm, '| ')).stray > 0;
 
 export const doneCounts = (boardText) => boardCounts(boardText).done;
+// Every id the main table has a row for, whatever its state.
+export const boardIds = (boardText) => new Set(Object.values(boardCounts(boardText)).flatMap(Object.keys));
 
 const outside = (base, target) => {
   const to = path.relative(fs.realpathSync(base), fs.realpathSync(target));

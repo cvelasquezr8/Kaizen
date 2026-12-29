@@ -2035,7 +2035,8 @@ const METRICS_TOOL = slashed(fileURLToPath(new URL('../../tools/metrics/metrics.
 const METRICS_LAST = 'Record the rows named above with the commands given, then stop.';
 const gapOf = (w, id, what, rest) => `task-close-check: metrics of ${id} in ${ALPHA} missing: ${what}: run node '${METRICS_TOOL}' record '${slashed(w.dir)}' ${rest}`;
 const noEstimate = (w, id = 'T1') => gapOf(w, id, 'no estimate in minutes', `task task='${id}' 'type=<type>' backfilled=yes 'minutes=<minutes>'`);
-const noAudit = (w, id = 'T1') => gapOf(w, id, 'no audit row', `audit task='${id}' round=1 auditor=validator reported=<n> unique=<n> confirmed=<n> refuted=<n> unproven=<n> backfilled=yes`);
+const UNMADE = '(if nobody audited the task, have it audited now; never record an audit that was not made)';
+const noAudit = (w, id = 'T1') => gapOf(w, id, `no audit row ${UNMADE}`, `audit task='${id}' round=1 auditor=validator reported=<n> unique=<n> confirmed=<n> refuted=<n> unproven=<n> backfilled=yes`);
 const noCodex = (w, id = 'T1') => gapOf(w, id, 'no codex row', `codex task='${id}' round=<n> log=<file>`);
 const bothGaps = (w, id = 'T1') => [noEstimate(w, id), noAudit(w, id), METRICS_LAST];
 // A reopened task is a new delivery: the lesson and the measure of the first one no longer count.
@@ -2307,7 +2308,7 @@ test('metrics gate: a folder name a shell would act on gets no command, only its
   for (const name of names) {
     const w = metricsWorld(t, { name, ledger: [taskEntry()] });
     const r = runMetrics(w);
-    refusedWith(r, [`task-close-check: metrics of T1 in '${code(name)}' missing: no audit row: no command is printed, first fix the folder name in '${code(slashed(w.dir))}', which holds a character a shell reads`, METRICS_LAST]);
+    refusedWith(r, [`task-close-check: metrics of T1 in '${code(name)}' missing: no audit row ${UNMADE}: no command is printed, first fix the folder name in '${code(slashed(w.dir))}', which holds a character a shell reads`, METRICS_LAST]);
     const cwd = emptyDir(t);
     for (const line of rawLines(r)) runShell(line, cwd);
     assert.deepEqual(fs.readdirSync(cwd), [], name);
@@ -2316,7 +2317,7 @@ test('metrics gate: a folder name a shell would act on gets no command, only its
 
 test('metrics gate: an ordinary item path with spaces gets a single-quoted command that records the row', async (t) => {
   const w = metricsWorld(t, { name: '000 - Kaizen', ledger: [taskEntry()] });
-  const line = `task-close-check: metrics of T1 in 000 - Kaizen missing: no audit row: run node '${METRICS_TOOL}' record '${slashed(w.dir)}' audit task='T1' round=1 auditor=validator reported=<n> unique=<n> confirmed=<n> refuted=<n> unproven=<n> backfilled=yes`;
+  const line = `task-close-check: metrics of T1 in 000 - Kaizen missing: no audit row ${UNMADE}: run node '${METRICS_TOOL}' record '${slashed(w.dir)}' audit task='T1' round=1 auditor=validator reported=<n> unique=<n> confirmed=<n> refuted=<n> unproven=<n> backfilled=yes`;
   refusedWith(runMetrics(w), [line, METRICS_LAST]);
   const ran = runShell(line.slice(line.indexOf(': run ') + ': run '.length).replaceAll('<n>', '0'), emptyDir(t));
   assert.equal(ran.status, 0, ran.stderr);
@@ -3078,7 +3079,7 @@ function runWithNoTranscript(t, line) {
 }
 
 test('measure gate: a task with every row but the measure is refused with the command that measures it', (t) => {
-  const w = measureWorld(t);
+  const w = measureWorld(t, [ledgerRow('close', 'T1')]);
   // A Codex report with no codex row would make the measure command ask for that row.
   fs.rmSync(path.join(w.dir, 'audits', 'T1-codex.md'));
   refusedWith(runMetrics(w), [noMeasure(w), METRICS_LAST]);
@@ -3090,7 +3091,7 @@ test('measure gate: a task with every row but the measure is refused with the co
 });
 
 test('late rows: with a Codex report and no codex row the printed measure command asks for that row, or for a reason', (t) => {
-  const w = measureWorld(t);
+  const w = measureWorld(t, [ledgerRow('close', 'T1')]);
   refusedWith(runMetrics(w), [noMeasure(w), METRICS_LAST]);
   const command = noMeasure(w).split(': run ')[1];
   const before = fs.readFileSync(ledgerFile(w.dir), 'utf8');
@@ -3287,4 +3288,33 @@ test('measure gate: the printed audit command of a reopened task leaves the firs
     const [score] = taskScores(rows, weights);
     assert.deepEqual([score.confirmed, score.rounds], [1, 2], auditor);
   }
+});
+
+test('true end: the close row is written for a done row whose Updated cell starts with today, alone or followed by text', (t) => {
+  const w = closeWorld(t);
+  const updated = {
+    T1: `${today} 16:20: DONE, merged`, T2: today, T3: `**${today}**: DONE`, T4: `${today}. Done`,
+    T5: `2000-01-01 done, checked again ${today}`, T6: `DONE ${today}`, T7: `${today}-2000`, T8: `${today}0`, T9: `${today}a`,
+  };
+  const dir = w.item('001 - Alpha', { rows: Object.entries(updated).map(([id, cell]) => row(id, 'done', cell)), sessions: ['sess-1'] });
+  const r = runIn(w.input(), w.root);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(closes(dir).map((x) => x.task), ['T1', 'T2', 'T3', 'T4']);
+  // Never a second one.
+  silent(runIn(w.input(), w.root));
+  assert.equal(closes(dir).length, 4);
+});
+
+test('true end: the close gate reads an Updated cell with text after its date as the close row step does', (t) => {
+  const rows = (updated) => [gateRow('T1', updated)];
+  const reports = { 'T1-validator.md': failGate(), 'T1-codex.md': gateText() };
+  assertRefused(t, { rows: rows(`${daysFromToday(-1)} 16:20: DONE`), reports }, [saysFail('audits/T1-validator.md')]);
+  // A complete row of a day before today, on or after the start of the gate, gets its close row from the gate.
+  assertClosed(t, { rows: rows(`${daysFromToday(-1)}: DONE`) });
+  // The leading date is before the start of the gate: not gated, and not of today.
+  const old = gateWorld(t, { rows: rows(`2000-01-01 done, checked again ${today}`), reports });
+  const r = runGate(old);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(gateOnly(r), []);
+  assert.deepEqual(closedIds(old), []);
 });
