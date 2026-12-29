@@ -62,3 +62,5 @@ Return target identity, round, confirmed/suspect/contradiction/INFO counts, corr
 ## References
 
 - [references/prompts-and-formats.md](references/prompts-and-formats.md) - judge prompt, fix worker brief, verdict shape.
+
+Modified for Kaizen from the version in https://github.com/Gentleman-Programming/gentle-ai (Apache-2.0). Notice: `THIRD-PARTY-NOTICES.md` in the Kaizen repo.

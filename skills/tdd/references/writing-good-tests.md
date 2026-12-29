@@ -66,3 +66,5 @@ A mutation nothing catches means the behavior is unprotected or the test is taut
 - An assertion targets a `*-mock` id, or fails when the mock is removed
 - A method is called only from test files
 - Mock setup is more than half the test
+
+Adapted from https://github.com/obra/superpowers (MIT) and modified for Kaizen. Notice: `THIRD-PARTY-NOTICES.md` in the Kaizen repo.

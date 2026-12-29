@@ -1,15 +1,13 @@
 # Third-party notices
 
-Kaizen is released under the MIT license ([LICENSE](LICENSE)). The skills below were adapted from other projects and modified for Kaizen. They keep the license and copyright of their authors.
+Kaizen is released under the MIT license ([LICENSE](LICENSE)). The files below were adapted from other projects and modified for Kaizen. They keep the license and copyright of their authors.
 
-| Kaizen skill | Source | License | Copyright |
+| Kaizen files | Source | License | Copyright |
 | --- | --- | --- | --- |
-| `executing-plans`, `requesting-code-review`, `systematic-debugging`, `verification-before-completion`, `writing-plans` | https://github.com/obra/superpowers | MIT | Copyright (c) 2025 Jesse Vincent |
-| `grilling` | https://github.com/mattpocock/skills | MIT | Copyright (c) 2026 Matt Pocock |
-| `chained-pr`, `judgment-day` | https://github.com/Gentleman-Programming/gentle-ai | Apache-2.0, as each skill file declares; the source repository is MIT | Copyright (c) 2025 Gentleman Programming |
-| `simplify` | https://github.com/brianlovin/claude-config (no longer available) | not verified | its author |
-
-The Kaizen license does not cover `skills/simplify`: its source is no longer available, so its license could not be verified.
+| `executing-plans`, `requesting-code-review`, `systematic-debugging`, `verification-before-completion`, `writing-plans` (skills), `skills/tdd/references/writing-good-tests.md` | https://github.com/obra/superpowers | MIT | Copyright (c) 2025 Jesse Vincent |
+| `grilling`, `writing-for-agents` (skills) | https://github.com/mattpocock/skills | MIT | Copyright (c) 2026 Matt Pocock |
+| `chained-pr`, `judgment-day` (skills) | https://github.com/Gentleman-Programming/gentle-ai | Apache-2.0, as each skill file declares; the source repository is MIT | Copyright (c) 2025 Gentleman Programming |
+| A passage on remote work in `CORE.md` and `method/safety.md` | https://github.com/Gentleman-Programming/gentle-ai | MIT | Copyright (c) 2025 Gentleman Programming |
 
 The Apache License 2.0 is in [licenses/Apache-2.0.txt](licenses/Apache-2.0.txt).
 
