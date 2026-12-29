@@ -1136,3 +1136,417 @@ test('keepLease says why a lease may not go on, and then does not renew it', () 
     if (why) untouched(s);
   }
 });
+
+// ---- the suite turn: a full suite takes the machine ----------------------------------------------------------------
+
+// A pure waiting suite ticket, and a held one.
+const S = (id, enqueuedAt, over = {}) => T(id, enqueuedAt, { suite: true, session: id, ...over });
+const heldSuite = (id, session, at) => S(id, 1, { session, admittedAt: at });
+const idsOf = (tickets) => tickets.map((t) => t.id);
+// A queued suite of one session, admitted when `admit` is set.
+const queuedSuite = (dir, c, session, over = {}, admit = false) => queued(dir, c, { session, suite: true, ...over }, admit);
+const stored = (dir, id) => JSON.parse(fs.readFileSync(path.join(dir, `${id}.json`), 'utf8'));
+// Makes the next write of this ticket fail: its temporary file cannot be written over a directory.
+const blockWrite = (dir, id) => fs.mkdirSync(path.join(dir, `${id}.json.${process.pid}.tmp`));
+// A shell job or a launch of `over.session` asks while the suites of `others` are in the queue.
+const askWith = (others, over, { turns = [], meta = null, memoryOk = true, now = 10_000_000 } = {}) =>
+  rq.admission([T('m', 100, { session: 'x', ...over }), ...others], meta, 'm', { now, memoryOk, turns });
+
+test('suite turn: a suite goes before ordinary tickets, and two suites by session turns, then arrival', () => {
+  const now = 10_000_000;
+  const plain = T('plain', 100, { session: 'p' });
+  const early = S('early', 200);
+  const late = S('late', 300);
+  const tickets = [late, plain, early];
+  assert.deepEqual(idsOf(waitingOf(tickets, [], now)), ['early', 'late', 'plain']);
+  assert.deepEqual(rq.suiteTurn(tickets, [], now), { held: null, waiting: [early, late] });
+  const ask = (id, turns = []) => admission(tickets, null, id, { now, memoryOk: true, turns });
+  assert.deepEqual(ask('early'), { admit: true, why: 'ok', position: 1 });
+  assert.deepEqual(ask('late'), { admit: false, why: 'suite', position: 2, by: early });
+  assert.deepEqual(ask('plain'), { admit: false, why: 'suite', position: 3, by: early });
+  const turns = [entry('late', 'turn', now)];
+  assert.deepEqual(idsOf(rq.suiteTurn(tickets, turns, now).waiting), ['late', 'early']);
+  assert.deepEqual(idsOf(waitingOf(tickets, turns, now)), ['late', 'early', 'plain']);
+  assert.deepEqual(ask('late', turns), { admit: true, why: 'ok', position: 1 });
+  assert.deepEqual(ask('early', turns), { admit: false, why: 'suite', position: 2, by: late });
+  assert.deepEqual(rq.suiteTurn([plain], [], now), { held: null, waiting: [] });
+
+  // Through the queue: the mark is kept, and the suite that came later is the one admitted.
+  const dir = freshDir();
+  const c = clock();
+  const job = queued(dir, c, { session: 'p' });
+  const suite = queuedSuite(dir, c, 'a');
+  assert.equal(suite.suite, true);
+  assert.equal(stored(dir, suite.id).suite, true);
+  assert.equal('suite' in stored(dir, job.id), false, 'an ordinary ticket has no mark');
+  const refused = tryAdmit(job.id, opts(dir, c));
+  assert.deepEqual([refused.admitted, refused.why, refused.position, refused.by.id], [false, 'suite', 2, suite.id]);
+  assert.equal(tryAdmit(suite.id, opts(dir, c)).admitted, true);
+});
+
+test('suite turn: while one waits, the table of S1 (shell, own and other launch, a session with the turn)', () => {
+  const now = 10_000_000;
+  const suite = S('s', 500, { session: 'own' });
+  const older = T('older', 50, { session: 'y' });
+  const no = (position, by = suite) => ({ admit: false, why: 'suite', position, by });
+  const yes = (position) => ({ admit: true, why: 'ok', position });
+
+  for (const tool of ['Bash', 'PowerShell']) {
+    assert.deepEqual(askWith([suite], { tool }), no(2), `${tool} of another session`);
+    assert.deepEqual(askWith([suite], { tool, session: 'own' }), no(2), `${tool} of the session of the suite`);
+  }
+  for (const tool of ['Agent', 'Task']) {
+    assert.deepEqual(askWith([suite], { tool, session: 'own' }), yes(2), `${tool} of the session of the suite`);
+    assert.deepEqual(askWith([suite, older], { tool, session: 'own' }), yes(3), `${tool}: a job the suite keeps out holds nothing back`);
+    assert.deepEqual(askWith([suite], { tool }), no(2), `${tool} of another session`);
+  }
+  const turns = [entry('x', 'turn', now)];
+  for (const tool of ['Bash', 'PowerShell', 'Agent', 'Task']) assert.deepEqual(askWith([suite], { tool }, { turns }), yes(2), `${tool} with the turn`);
+  assert.deepEqual(askWith([suite], {}, { turns: [entry('x', 'wait', now)] }), no(2), 'a wait is no turn');
+  assert.deepEqual(askWith([suite], { tool: 'Agent', session: '' }), no(2), 'no session id is not the session of the suite');
+  assert.deepEqual(askWith([S('s', 500, { session: '' })], { tool: 'Agent', session: '' }).why, 'suite', 'two without an id are not one session');
+
+  // "As today" keeps every other rule.
+  const both = [entry('x', 'turn', now), entry('y', 'turn', now)];
+  assert.deepEqual(askWith([suite, older], {}, { turns: both }), { admit: false, why: 'queue', position: 3 });
+  const lease = T('lease', 1, { session: 'x', admittedAt: now - 60000 });
+  assert.equal(askWith([suite, lease], {}, { turns }).why, 'session');
+  assert.equal(askWith([suite], { tool: 'Agent', session: 'own' }, { meta: { lastAdmittedAt: now - 1 } }).why, 'grace');
+  assert.equal(askWith([suite], { tool: 'Agent', session: 'own' }, { memoryOk: false }).why, 'memory');
+  assert.equal(askWith([suite], {}, { turns: [entry('x', 'pause', now)] }).why, 'paused');
+  // Kept out by a suite is out of the head of the line, so the shortage seen until then is over.
+  assert.equal(rq.lowSinceAfter(5, { why: 'suite' }, 9), null);
+});
+
+test('suite turn: the same table while one is held, also with a second suite whose session has the turn', () => {
+  const now = 10_000_000;
+  const held = heldSuite('h', 'own', now - 60000);
+  const second = S('second', 500, { session: 'b' });
+  const no = (position) => ({ admit: false, why: 'suite', position, by: held });
+  const yes = (position) => ({ admit: true, why: 'ok', position });
+
+  for (const tool of ['Bash', 'PowerShell']) {
+    assert.deepEqual(askWith([held], { tool }), no(1), `${tool} of another session`);
+    assert.deepEqual(askWith([held], { tool, session: 'own' }), no(1), `${tool} of the session of the suite`);
+  }
+  for (const tool of ['Agent', 'Task']) {
+    assert.deepEqual(askWith([held], { tool, session: 'own' }), yes(1), `${tool} of the session of the suite`);
+    assert.deepEqual(askWith([held], { tool }), no(1), `${tool} of another session`);
+    // The held one decides whose launches pass, not the one that waits.
+    assert.deepEqual(askWith([held, second], { tool, session: 'own' }), yes(2));
+    assert.deepEqual(askWith([held, second], { tool, session: 'b' }), no(2));
+  }
+  const turns = [entry('x', 'turn', now)];
+  for (const tool of ['Bash', 'PowerShell', 'Agent', 'Task']) assert.deepEqual(askWith([held], { tool }, { turns }), yes(1), `${tool} with the turn`);
+
+  const secondTurn = [entry('b', 'turn', now)];
+  for (const given of [[], secondTurn]) {
+    assert.deepEqual(admission([held, second], null, 'second', { now, memoryOk: true, turns: given }), { admit: false, why: 'suite', position: 1, by: held });
+  }
+  assert.deepEqual(askWith([held, second], { session: 'b' }, { turns: secondTurn }), yes(2), 'its other work is work of a session with the turn');
+  assert.deepEqual(admission([held, second], null, 'h', { now, memoryOk: null }), { admit: true, why: 'held', position: 0 });
+  assert.deepEqual(rq.suiteTurn([second, held], secondTurn, now), { held, waiting: [second] });
+});
+
+test('suite turn: a second suite waits while one is held and enters when it ends, before the ordinary ones', () => {
+  const dir = freshDir();
+  const c = clock();
+  const job = queued(dir, c, { session: 'p' });
+  const first = queuedSuite(dir, c, 'a', {}, true);
+  const second = queuedSuite(dir, c, 'b');
+  const take = counter();
+  const ask = (t) => tryAdmit(t.id, opts(dir, c, { measure: take }));
+  c.t += GRACE_MS;
+  for (const t of [second, job]) {
+    const r = ask(t);
+    assert.deepEqual([r.admitted, r.why, r.by.id], [false, 'suite', first.id]);
+  }
+  assert.equal(take.calls, 0, 'nothing is measured while the suite is held');
+  remove(first.id, dir);
+  const before = ask(job);
+  assert.deepEqual([before.why, before.by.id], ['suite', second.id]);
+  assert.equal(ask(second).admitted, true);
+  c.t += GRACE_MS;
+  assert.equal(ask(job).by.id, second.id);
+  remove(second.id, dir);
+  assert.equal(ask(job).admitted, true);
+});
+
+test('suite turn: a suite that waited 20 minutes keeps its place, and a new ticket for its run keeps the first arrival, with a third suite between', () => {
+  const dir = freshDir();
+  const c = clock();
+  const held = queuedSuite(dir, c, 'h', {}, true);
+  c.t += 1000;
+  const first = queuedSuite(dir, c, 'a');
+  c.t += 10000;
+  const between = queuedSuite(dir, c, 'b');
+  for (let left = 20 * MIN; left > 0; left -= 20000) {
+    c.t += 20000;
+    for (const t of [first, between]) assert.equal(tryAdmit(t.id, opts(dir, c)).why, 'suite');
+  }
+  const waiting = () => idsOf(view({ dir, now: c.now, isAlive: alive }).waiting);
+  assert.deepEqual(waiting(), [first.id, between.id]);
+  assert.equal(keepLease(held.id, ok(), { dir, now: c.now, isAlive: alive }), null, 'a suite has no waiter limit');
+
+  remove(first.id, dir);
+  const again = (over) => queuedSuite(dir, c, 'a', over);
+  const back = again({ arrivedAt: first.enqueuedAt });
+  assert.equal(back.enqueuedAt, first.enqueuedAt);
+  assert.equal(back.heartbeatAt, c.t);
+  assert.notEqual(back.id, first.id);
+  assert.deepEqual(waiting(), [back.id, between.id]);
+  const twin = again({ arrivedAt: first.enqueuedAt });
+  assert.equal(twin.enqueuedAt, back.enqueuedAt);
+  assert.notEqual(twin.id, back.id);
+  assert.equal(waiting().length, 3);
+  remove(twin.id, dir);
+  for (const arrivedAt of [c.t + 1, NaN, Infinity, `${first.enqueuedAt}`, null, undefined]) {
+    const t = again({ arrivedAt });
+    assert.ok(t.enqueuedAt >= c.t, `arrivedAt ${String(arrivedAt)} is not used`);
+    assert.equal(waiting().at(-1), t.id);
+    remove(t.id, dir);
+  }
+  remove(held.id, dir);
+  c.t += GRACE_MS;
+  assert.equal(tryAdmit(between.id, opts(dir, c)).by.id, back.id);
+  assert.equal(tryAdmit(back.id, opts(dir, c)).admitted, true);
+});
+
+test('suite turn: a killed process ends a waiting and a held suite', () => {
+  const dir = freshDir();
+  const c = clock();
+  const dead = new Set();
+  const isAlive = (pid) => !dead.has(pid);
+  const held = queuedSuite(dir, c, 'h', { hookPid: 500, ownerPid: null }, true);
+  const waiter = queuedSuite(dir, c, 'w', { hookPid: 600, ownerPid: 600 });
+  const job = queued(dir, c, { session: 'p' });
+  const ask = () => tryAdmit(job.id, opts(dir, c, { isAlive }));
+  const seen = () => view({ dir, now: c.now, isAlive }).suite;
+  c.t += GRACE_MS;
+  assert.equal(ask().by.id, held.id);
+  dead.add(500);
+  assert.equal(seen().held, null);
+  assert.equal(ask().by.id, waiter.id, 'the held one is gone at the next look');
+  dead.add(600);
+  assert.deepEqual(seen(), { held: null, waiting: [] });
+  assert.equal(ask().admitted, true);
+  assert.deepEqual(ids(dir), [`${job.id}.json`]);
+
+  const lease = { ...heldSuite('h', 'h', c.t), hookPid: 7, ownerPid: null, ttlMs: rq.TTL_SUITE_MS };
+  assert.equal(expiryOf(lease, c.t, () => false), 'hook-gone');
+  const ordinary = { ...lease };
+  delete ordinary.suite;
+  assert.equal(expiryOf(ordinary, c.t, () => false), null, 'an ordinary lease outlives its hook');
+});
+
+test('suite turn: a held suite lives while renewed and ends 40 minutes after the last time', () => {
+  const dir = freshDir();
+  const c = clock();
+  const look = { dir, now: c.now, isAlive: alive };
+  const suite = queuedSuite(dir, c, 'a', { needGb: 4 }, true);
+  assert.equal(rq.TTL_SUITE_MS, 40 * MIN);
+  assert.equal(stored(dir, suite.id).ttlMs, rq.TTL_SUITE_MS);
+  assert.equal(rq.reservedGb(view(look).held, c.t), 4, 'a held suite counts like any shell lease');
+  for (let i = 0; i < 4; i++) {
+    c.t += 30 * MIN;
+    assert.equal(rq.renewSuite(suite.id, look), true);
+    assert.equal(view(look).suite.held.admittedAt, c.t);
+  }
+  c.t += rq.TTL_SUITE_MS;
+  assert.equal(view(look).suite.held.id, suite.id);
+  c.t += 1;
+  assert.equal(view(look).suite.held, null);
+  assert.equal(rq.renewSuite(suite.id, look), false);
+  assert.deepEqual(ids(dir), []);
+
+  // Only a held suite is renewed.
+  const lease = queued(dir, c, { session: 'p' }, true);
+  const waiter = queuedSuite(dir, c, 'w');
+  const at = c.t;
+  c.t += 10000;
+  for (const id of [lease.id, waiter.id, 'no-such-ticket']) assert.equal(rq.renewSuite(id, look), false, id);
+  assert.equal(stored(dir, lease.id).admittedAt, at);
+  assert.equal(stored(dir, waiter.id).admittedAt, null);
+
+  // A renewal that cannot be written is an error, never a yes.
+  remove(lease.id, dir);
+  c.t += GRACE_MS;
+  assert.equal(tryAdmit(waiter.id, opts(dir, c)).admitted, true);
+  const admittedAt = c.t;
+  c.t += 5000;
+  blockWrite(dir, waiter.id);
+  assert.throws(() => rq.renewSuite(waiter.id, look));
+  assert.equal(stored(dir, waiter.id).admittedAt, admittedAt);
+  // A ticket that cannot be read is no yes either.
+  const file = path.join(dir, `${waiter.id}.json`);
+  fs.rmSync(file);
+  fs.mkdirSync(file);
+  assert.equal(rq.renewSuite(waiter.id, look), false);
+});
+
+test('suite turn: memory: after 5 minutes a smaller job behind it is admitted, and the suite itself is as soon as memory is enough, but not while a second suite, admitted meanwhile, is held; admitted, it counts', () => {
+  const dir = freshDir();
+  const c = clock();
+  let free = 8;
+  const take = counter((needGb) => ({ ok: free >= needGb, freeGb: free }));
+  const ask = (t, extra = {}) => tryAdmit(t.id, opts(dir, c, { graceMs: 0, measure: take, ...extra }));
+  const suiteNow = () => view({ dir, now: c.now, isAlive: alive }).suite;
+  const big = queuedSuite(dir, c, 'a', { needGb: 9 });
+  const small = queued(dir, c, { session: 'b', needGb: 2 });
+  const since = c.t;
+  assert.equal(ask(big).why, 'memory');
+  assert.equal(stored(dir, big.id).memorySince, since);
+  while (c.t + 20000 < since + rq.SUITE_STEP_OVER_MS) {
+    c.t += 20000;
+    assert.equal(ask(big).why, 'memory');
+    assert.equal(ask(small).why, 'suite');
+  }
+  c.t = since + rq.SUITE_STEP_OVER_MS - 1;
+  assert.equal(ask(small).why, 'suite');
+  c.t += 1;
+  assert.equal(rq.SUITE_STEP_OVER_MS, 5 * MIN);
+  assert.deepEqual(suiteNow(), { held: null, waiting: [] }, 'it stops counting');
+  assert.equal(ask(small).admitted, true);
+  assert.equal(ask(big).why, 'memory', 'it still measures');
+  assert.equal(stored(dir, big.id).memorySince, since);
+  const tooBig = queued(dir, c, { session: 't', needGb: 100 });
+  assert.equal(ask(tooBig).position, 1, 'the head of the line is past the suite');
+  remove(tooBig.id, dir);
+
+  const second = queuedSuite(dir, c, 'c', { needGb: 2 });
+  assert.deepEqual(idsOf(suiteNow().waiting), [second.id]);
+  assert.equal(ask(second).admitted, true);
+  free = 20;
+  const measured = take.calls;
+  const kept = ask(big);
+  assert.deepEqual([kept.why, kept.by.id, take.calls], ['suite', second.id, measured]);
+  assert.equal('memorySince' in stored(dir, big.id), false, 'another answer ends the shortage');
+  remove(second.id, dir);
+  assert.equal(ask(big).admitted, true);
+  assert.equal(suiteNow().held.id, big.id);
+  assert.equal('memorySince' in stored(dir, big.id), false);
+  assert.equal(ask(queued(dir, c, { session: 'd', needGb: 2 })).by.id, big.id);
+
+  // A stepped over suite is held back by a held one only, not by a younger one that waits.
+  const other = freshDir();
+  const look = (t, take2 = ok) => tryAdmit(t.id, opts(other, c, { graceMs: 0, measure: take2 }));
+  const starved = queuedSuite(other, c, 'a');
+  assert.equal(look(starved, low).why, 'memory');
+  fs.writeFileSync(path.join(other, `${starved.id}.json`), JSON.stringify({ ...stored(other, starved.id), memorySince: c.t - rq.SUITE_STEP_OVER_MS }));
+  const younger = queuedSuite(other, c, 'b');
+  assert.equal(look(starved).admitted, true);
+  assert.equal(look(younger).by.id, starved.id);
+
+  // A measurement that fails ends the shortage, and a record that cannot be written is an error, never an answer.
+  const third = freshDir();
+  const s = queuedSuite(third, c, 'a');
+  const tried = (measure) => tryAdmit(s.id, opts(third, c, { graceMs: 0, measure }));
+  const broken = () => { throw new Error('no reading'); };
+  tried(low);
+  assert.equal(stored(third, s.id).memorySince, c.t);
+  assert.equal(tried(broken).why, 'measure-error');
+  assert.equal('memorySince' in stored(third, s.id), false);
+  assert.throws(() => tried(() => { blockWrite(third, s.id); return low(); }), 'the refusal cannot be recorded');
+  assert.equal('memorySince' in stored(third, s.id), false);
+  const fourth = freshDir();
+  const u = queuedSuite(fourth, c, 'a');
+  tryAdmit(u.id, opts(fourth, c, { measure: low }));
+  assert.throws(() => tryAdmit(u.id, opts(fourth, c, { measure: () => { blockWrite(fourth, u.id); return broken(); } })), 'the end of the shortage cannot be recorded');
+});
+
+test('suite turn: a lease of its own session does not hold it, a pause of its session removes it, a mark that is not true changes nothing', () => {
+  const dir = freshDir();
+  const c = clock();
+  queued(dir, c, { session: 'a', toolUseId: 'toolu_lease' }, true);
+  const suite = queuedSuite(dir, c, 'a');
+  c.t += GRACE_MS;
+  assert.equal(tryAdmit(suite.id, opts(dir, c)).admitted, true);
+
+  const other = freshDir();
+  const paused = queuedSuite(other, c, 'a');
+  const job = queued(other, c, { session: 'p' });
+  writeTurns(other, [entry('a', 'pause', c.t)]);
+  assert.deepEqual(view({ dir: other, now: c.now, isAlive: alive }).suite, { held: null, waiting: [] });
+  assert.equal(tryAdmit(job.id, opts(other, c)).admitted, true, 'a paused suite keeps nobody out');
+  assert.equal(tryAdmit(paused.id, opts(other, c)).why, 'paused');
+  assert.equal(fs.existsSync(path.join(other, `${paused.id}.json`)), false);
+
+  for (const mark of ['true', 1, false, {}]) {
+    const third = freshDir();
+    queued(third, c, { session: 'a', toolUseId: 'toolu_lease' }, true);
+    const t = queuedSuite(third, c, 'a', { suite: mark });
+    assert.equal('suite' in stored(third, t.id), false, `${JSON.stringify(mark)} is not kept`);
+    // The same mark written by another program.
+    fs.writeFileSync(path.join(third, `${t.id}.json`), JSON.stringify({ ...stored(third, t.id), suite: mark, memorySince: 1 }));
+    c.t += GRACE_MS;
+    assert.equal(tryAdmit(t.id, opts(third, c)).why, 'session', `${JSON.stringify(mark)} is held by its session`);
+    assert.deepEqual(view({ dir: third, now: c.now, isAlive: alive }).suite, { held: null, waiting: [] });
+    assert.equal(expiryOf({ ...stored(third, t.id), heartbeatAt: c.t + TTL_WAITING_MS }, c.t + TTL_WAITING_MS + 1, alive), 'ttl');
+  }
+});
+
+test('suite turn: --status and --wait-suite, the queue that cannot be read included', async () => {
+  const home = fs.mkdtempSync(path.join(root, 'suite-cli-'));
+  const env = { ...process.env, KAIZEN_GUARD_HOME: home };
+  const dir = path.join(home, 'ramqueue');
+  const real = { dir, isAlive: alive };
+  const run = (...args) => spawnSync(process.execPath, [script, ...args], { encoding: 'utf8', env, timeout: 10000 });
+  const status = () => ({ text: run('--status').stdout, key: JSON.parse(run('--status', '--json').stdout).suiteTurn });
+
+  assert.deepEqual([status().key, /^suite turn: none\r?$/m.test(status().text)], ['none', true]);
+  const free = run('--wait-suite');
+  assert.deepEqual([free.status, free.stdout.trim()], [0, 'suite turn free']);
+
+  const suite = enqueue(fields({ suite: true, cwd: '/proj/suite', ownerPid: null, hookPid: null, toolUseId: null }), real);
+  let seen = status();
+  assert.match(seen.text, /^suite turn: waiting 6 GB \d+s s=s1 \/proj\/suite Bash: npm test\r?$/m);
+  assert.match(seen.key, /^waiting 6 GB \d+s s=s1 \/proj\/suite Bash: npm test$/);
+  assert.equal(tryAdmit(suite.id, { ...real, measure: ok, graceMs: 0 }).admitted, true);
+  seen = status();
+  assert.match(seen.text, /^suite turn: 6 GB \d+s s=s1 \/proj\/suite Bash: npm test\r?$/m);
+  assert.match(seen.key, /^6 GB \d+s /);
+
+  // It takes no lock and removes nothing: a lock held by another process and an expired ticket stay.
+  fs.writeFileSync(path.join(dir, 'queue.lock'), 'someone else');
+  const expired = seedTicket(dir, 'expired-ticket', { hookPid: 1, enqueuedAt: 1 });
+  const child = spawn(process.execPath, [script, '--wait-suite', '--every', '0.05'], { env, timeout: 10000 });
+  let out = '';
+  child.stdout.on('data', (d) => { out += d; });
+  const closed = new Promise((resolve) => child.on('close', resolve));
+  await new Promise((resolve) => child.stdout.once('data', resolve));
+  await new Promise((resolve) => setTimeout(resolve, 300)); // several looks
+  assert.equal(child.exitCode, null, 'it waits while the suite is held');
+  remove(suite.id, dir);
+  assert.equal(await closed, 0);
+  assert.match(out, /^suite turn: 6 GB \d+s s=s1 \/proj\/suite Bash: npm test\r?\nsuite turn free\r?\n$/);
+  assert.equal(fs.readFileSync(path.join(dir, 'queue.lock'), 'utf8'), 'someone else');
+  assert.equal(fs.existsSync(path.join(dir, `${expired.id}.json`)), true);
+
+  // Three reads in a row that fail end the wait; a read that works starts the count again.
+  const held = { time: 0, suite: { held: heldSuite('h', 'own', 0), waiting: [] } };
+  const steps = [null, null, held, null, null, null];
+  let reads = 0;
+  const said = [];
+  const complained = [];
+  const pauses = [];
+  const code = rq.waitSuite({
+    read: () => { const step = steps[reads++]; if (!step) throw new Error('queue busy'); return step; },
+    pause: (ms) => pauses.push(ms), say: (s) => said.push(s), complain: (s) => complained.push(s),
+  });
+  assert.deepEqual([code, reads, said.length, complained.length], [1, 6, 1, 1]);
+  assert.match(complained[0], /queue busy/);
+  assert.deepEqual(pauses, [15000, 15000, 15000, 15000, 15000]);
+
+  const broken = fs.mkdtempSync(path.join(root, 'suite-broken-'));
+  fs.writeFileSync(path.join(broken, 'ramqueue'), 'not a folder');
+  const unreadable = spawnSync(process.execPath, [script, '--wait-suite', '--every', '0.05'], { encoding: 'utf8', env: { ...env, KAIZEN_GUARD_HOME: broken }, timeout: 10000 });
+  assert.equal(unreadable.status, 1);
+  assert.equal(unreadable.stdout, '');
+  assert.match(unreadable.stderr, /ramqueue failed/);
+
+  for (const args of [['--wait-suite', '--every'], ['--wait-suite', '--every', '0'], ['--wait-suite', '--every', 'soon'], ['--wait-suite', '--json'], ['--wait-suite', '--status']]) {
+    const bad = run(...args);
+    assert.equal(bad.status, 1, args.join(' '));
+    assert.match(bad.stderr, /usage/, args.join(' '));
+  }
+});
