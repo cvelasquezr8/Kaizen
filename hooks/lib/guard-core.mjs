@@ -152,7 +152,9 @@ let lastDecision = 0;
 // The decision line of a hook that is no guard (the close hook), with the fields of a guard line, so that guard-report counts
 // it like one: call it once for each decision. Extra fields follow those of the line and never replace them. It throws when the
 // line cannot be written, and the caller decides what that means. Two calls of one process never carry the same time: the
-// readiness count names a case by its time and session, so two decisions of one Stop would become one case.
+// readiness count names a case by its time and session, so two decisions of one Stop would become one case. The line is read
+// by people and agents: reason and the extra values are fixed text plus ids, never a command, a path a shell would read or a
+// secret, and a value from outside goes into reason through shellWord (tools/compliance).
 export function logDecision({ guard, rule, verdict, reason, session, caller = 'main', ...extra }) {
   lastDecision = Math.max(Date.now(), lastDecision + 1);
   const line = { time: new Date(lastDecision).toISOString(), session: String(session ?? ''), caller, guard, rule, verdict, hatch: null, allowlist: null, reason };
