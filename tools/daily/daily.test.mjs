@@ -128,9 +128,9 @@ const freshHome = (how) => {
   return home;
 };
 const envFor = (home, over = {}) => ({ ...process.env, ...scratchEnv(home), ...over });
-const cli = (home, args = ['run'], over = {}) => spawnSync(process.execPath, [RUNNER, ...args, '--home', home], { encoding: 'utf8', env: envFor(home, over), timeout: 60000 });
-const cliAsync = (home, args = ['run']) => {
-  const child = spawn(process.execPath, [RUNNER, ...args, '--home', home], { env: envFor(home), stdio: ['ignore', 'pipe', 'pipe'] });
+const cli = (home, args = ['run'], over = {}, flags = []) => spawnSync(process.execPath, [...flags, RUNNER, ...args, '--home', home], { encoding: 'utf8', env: envFor(home, over), timeout: 60000 });
+const cliAsync = (home, args = ['run'], flags = []) => {
+  const child = spawn(process.execPath, [...flags, RUNNER, ...args, '--home', home], { env: envFor(home), stdio: ['ignore', 'pipe', 'pipe'] });
   started.push(child);
   let out = '';
   child.stdout.on('data', (d) => { out += d; });
@@ -157,6 +157,31 @@ const alive = (pid) => {
 const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 const until = async (what, ok, ms = 15000) => {
   for (const end = Date.now() + ms; !ok(); await pause(20)) assert.ok(Date.now() < end, `timed out waiting for ${what}`);
+};
+// Blocks until the job has noted itself in ran.log and `n` processes it started in kids.log. A start of a job that returns
+// only then has its limit counted from there, so a slow machine cannot end the job before what it starts is there. Its text
+// is also written into a preload, so it uses only what it is given.
+function jobWritten(fs, home, n) {
+  const idle = new Int32Array(new SharedArrayBuffer(4));
+  const noted = (file) => { try { return fs.readFileSync(`${home}/${file}`, 'utf8').split('\n').length - 1; } catch { return 0; } };
+  for (const end = Date.now() + 15000; (noted('ran.log') < 1 || noted('kids.log') < n) && Date.now() < end;) Atomics.wait(idle, 0, 0, 20);
+}
+// The node flags of a runner of its own whose start of the job F901 waits in the same way.
+const heldStart = (home, n) => {
+  const file = path.join(home, 'held.mjs');
+  put(file, `import cp from 'node:child_process';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+const jobWritten = ${jobWritten};
+const spawn = cp.spawn;
+cp.spawn = (command, args, options) => {
+  const child = spawn(command, args, options);
+  if (args.includes('F901')) jobWritten(fs, ${JSON.stringify(home)}, ${n});
+  return child;
+};
+syncBuiltinESMExports();
+`);
+  return ['--import', pathToFileURL(file).href];
 };
 const age = (file, ms) => fs.utimesSync(file, new Date(Date.now() - ms), new Date(Date.now() - ms));
 // A made-up table of processes the test started: each is in it while it is alive.
@@ -432,7 +457,7 @@ test('memory that cannot be measured starts nothing and is not read as success',
 test('a job over its limit has its whole tree ended, is failed, and the next job runs', async () => {
   const home = freshHome({ F901: { child: true, hold: true } });
   await readable();
-  const r = cli(home);
+  const r = cli(home, ['run'], {}, heldStart(home, 1));
   assert.equal(r.status, 1, r.stdout + r.stderr);
   const [first, second] = ran(home);
   assert.deepEqual([first.id, second?.id], ['F901', 'F902']);
@@ -479,7 +504,9 @@ test('a row older than the job under its pid is never asked to end; what the job
   let made;
   const spawnJob = (...args) => {
     made = Date.now();
-    return (child = spawn(...args));
+    child = spawn(...args);
+    jobWritten(fs, home, 2);
+    return child;
   };
   t.after(() => child?.kill('SIGKILL'));
   const rows = tableOf(() => [
@@ -1294,9 +1321,9 @@ test('a job that says found and names nothing gave no valid RESULT line', async 
 
 test('a runner killed while its job is past the limit: the next run leaves nothing of that job alive when the lock is free', async () => {
   const home = freshHome({ F901: { child: true, hold: true } });
-  const { child, done } = cliAsync(home, ['run', '--job', 'F901']);
+  const { child, done } = cliAsync(home, ['run', '--job', 'F901'], heldStart(home, 1));
   await until('the child of the job', () => kids(home).length === 1);
-  await until('the limit of the job', () => locked(home) && lockOf(home).job && Date.now() - lockOf(home).job.start > 2100);
+  await until('the limit of the job', () => locked(home) && lockOf(home).job?.after && Date.now() - lockOf(home).job.after > 2100);
   child.kill('SIGKILL');
   await done;
   const after = await cliReading(home, ['run', '--job', 'F902']);
