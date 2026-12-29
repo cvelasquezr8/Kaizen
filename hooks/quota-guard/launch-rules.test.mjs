@@ -77,6 +77,21 @@ function launch(w, { type = 'worker', description = '[T1] build it', prompt, ses
 const quiet = (r, why = '') => assert.deepEqual([r.stdout, r.said], ['', []], why);
 const recorded = (r, rule, why = '') => assert.deepEqual([r.stdout, r.said], ['', [`${rule} would-deny`]], why);
 const info = (r, rule, why = '') => assert.deepEqual([r.stdout, r.said], ['', [`${rule} info`]], why);
+const denied = (r, why = '') => assert.equal(r.out?.permissionDecision, 'deny', why);
+
+// Code that runs in the hook before it loads, to stand in for a disk this machine may not have.
+const preload = (code) => `data:text/javascript,${encodeURIComponent(`import fs from 'node:fs'; ${code}`)}`;
+// The share //srv.test/share is the folder of the case.
+const SHARE = '//srv.test/share';
+const shareOf = (w) => preload(`
+  const real = (f) => (typeof f === 'string' ? f.replace(/^[\\\\/]{1,2}srv\\.test[\\\\/]share/, () => ${JSON.stringify(w.dir)}) : f);
+  for (const name of ['lstatSync', 'openSync', 'readFileSync', 'readdirSync']) { const own = fs[name]; fs[name] = (f, ...rest) => own(real(f), ...rest); }`);
+// A file whose path ends in `end` is there and is no regular file, as a pipe or a link is.
+const notRegular = (end) => preload(`const own = fs.lstatSync;
+  fs.lstatSync = (f, ...rest) => (String(f).endsWith(${JSON.stringify(end)}) ? { isFile: () => false, isDirectory: () => false } : own(f, ...rest));`);
+// A call on a file whose path ends in `end` fails as the system says it, with the path in the message.
+const failing = (name, end, code = 'EACCES') => preload(`const own = fs.${name};
+  fs.${name} = (f, ...rest) => { if (String(f).endsWith(${JSON.stringify(end)})) throw Object.assign(new Error('${code}: not permitted, ' + f), { code: '${code}' }); return own(f, ...rest); };`);
 
 test('task-row: a worker whose task has no row with minutes is recorded and goes on', () => {
   // also in a guard set to block: a new rule records until its own entry switches it
@@ -122,6 +137,8 @@ test('task-row: only a worker with a task tag is asked, and a rule set to enforc
   const r = launch(w);
   assert.equal(r.out?.permissionDecision, 'deny', r.stdout);
   assert.match(r.out.permissionDecisionReason, /T1.*Recover: .*ledger\.mjs/);
+  // the ledger refuses a second row of a task that has one with no minutes, unless it says it is a late one
+  assert.match(r.out.permissionDecisionReason, /backfilled=yes/);
   assert.deepEqual(r.said, ['task-row deny']);
 });
 
@@ -169,7 +186,7 @@ test('challenge: the record the Detail names stands for the default one', () => 
   }
 });
 
-test('challenge: the row is the one of a plan the brief names, else of the board, by a word after the tag, the tag or its last part', () => {
+test('challenge: the row is the one of a plan the brief names, else of the board, by the tag, its last part or a word after it', () => {
   const risk = 'risk high: irreversible';
   const w = risky(null);
   ledger(w, taskRow('AB1-T4'), taskRow('AB1-T7'), taskRow('AB1-T9'));
@@ -178,7 +195,7 @@ test('challenge: the row is the one of a plan the brief names, else of the board
   recorded(launch(w, { description: '[AB1-T4] build', prompt: named }), 'challenge', 'the last part of the tag, in a named plan');
   quiet(launch(w, { description: '[AB1-T4] build', prompt: `Work in ${w.item}.` }), 'a plan the brief does not name');
   recorded(launch(w, { description: '[AB1/r1] B2 T4: build', prompt: named }), 'challenge', 'a word after the tag');
-  quiet(launch(w, { description: '[AB1-T4] B2 T7 build', prompt: named }), 'the word is tried before the tag');
+  recorded(launch(w, { description: '[AB1-T4] B2 T7 build', prompt: named }), 'challenge', 'the tag is tried before the word');
 
   board(w, ['**T4** Another', 'risk normal'], ['`AB1-T9` whole id', risk], ['T8 Of the board', risk]);
   recorded(launch(w, { description: '[AB1-T4] build', prompt: named }), 'challenge', 'a named plan has the row: the board is not asked');
@@ -228,6 +245,9 @@ test('packet: a plan judge, a challenger, a worker and a researcher are never as
   for (const type of ['worker', 'web-researcher', 'general-purpose']) quiet(launch(w, { type }), type);
   quiet(audit(w, { description: 'check the diff' }), 'no tag');
   for (const description of ['[T1] planning checks', '[T1] challenged rows']) recorded(audit(w, { description }), 'packet', description);
+  // the verifier of what a plan judge found has a tag that ends in -judge
+  quiet(audit(w, { type: 'finding-verifier', description: "[AB1-judge/r2] Verify the recheck's new findings" }));
+  for (const description of ['[T1-judged] check', '[T1] check the T1-judge notes']) recorded(audit(w, { description }), 'packet', description);
 });
 
 test('packet: a packet outside the items counts, and a rule set to enforce denies with the way out', () => {
@@ -321,4 +341,245 @@ test('a launch rule that denies holds back the note of the quota rule', () => {
   assert.equal(stopped.out?.permissionDecision, 'deny', stopped.stdout);
   assert.match(stopped.out.permissionDecisionReason, /5-hour/);
   assert.deepEqual(stopped.said, ['task-row would-deny', 'quota-stop deny']);
+});
+
+test('the item, its plan and its packet are read on a network share', () => {
+  const w = risky(null);
+  write(inItem(w, 'use1/plan.md'), table(['T1 Move', 'risk high: migration']));
+  packet(w);
+  const env = { KAIZEN_ITEMS_ROOT: `${SHARE}/items` };
+  const imports = [shareOf(w)];
+  const item = `${SHARE}/items/${ITEM}`;
+  for (const named of [item, item.replaceAll('/', '\\')]) {
+    quiet(launch(w, { env, imports, prompt: `Work in ${named}.` }), named);
+    recorded(launch(w, { env, imports, prompt: `Work in ${named}.`, description: '[T5] build' }), 'task-row', named);
+    recorded(launch(w, { env, imports, prompt: `Read ${named}/use1/plan.md` }), 'challenge', named);
+    quiet(audit(w, { env, imports, prompt: `Packet: ${named}/audits/T1-packet.md` }), named);
+    recorded(audit(w, { env, imports, prompt: `Audit ${named}` }), 'packet', named);
+  }
+  write(path.join(w.dir, 'bare'), PACKET);
+  quiet(audit(w, { env, imports, prompt: `Read ${SHARE}/bare first, item ${item}` }), 'no extension, ended by a space');
+});
+
+test('packet: a path on another host, a pipe or a device is never touched, and the quota rule still answers', () => {
+  const w = world({ usage: 99, guards: enforced('quota-stop') });
+  const trace = path.join(w.dir, 'touched.txt');
+  // no share is reached by this test: a path that starts with two slashes is written down and answered as missing
+  const watch = preload(`const own = fs.lstatSync;
+    fs.lstatSync = (f, ...rest) => { if (!/^[\\\\/]{2}/.test(String(f))) return own(f, ...rest);
+      fs.appendFileSync(${JSON.stringify(trace)}, f + '\\n'); throw Object.assign(new Error('no'), { code: 'ENOENT' }); };`);
+  const named = [
+    '//./pipe/x.md', '\\\\.\\pipe\\x.md', '\\\\?\\pipe\\x.md', // by the name of a device
+    '//localhost/pipe/x.md', '\\\\127.0.0.1\\pipe\\x.md', '\\\\files.example\\share\\p.md', // by the name of a host
+  ];
+  for (const file of named) {
+    denied(audit(w, { prompt: `Item: ${w.item}\r\nLog: ${file}`, imports: [watch] }), file);
+    assert.ok(!fs.existsSync(trace), `${file} was touched`);
+  }
+  // a share whose name holds a space: the words up to the space name another share
+  const env = { KAIZEN_ITEMS_ROOT: '//srv.test/my share/items' };
+  audit(w, { env, prompt: 'Log: //srv.test/my share/p.md', imports: [watch] });
+  const touched = fs.readFileSync(trace, 'utf8').split('\n').filter(Boolean);
+  assert.deepEqual(touched.filter((f) => !f.startsWith('//srv.test/my share/')), []);
+});
+
+test('a ledger, plan, record or packet that is no regular file is not opened', () => {
+  const w = risky('risk high: migration');
+  record(w, 'T1-decision-challenge.md', 'Verdict: PROCEED');
+  const plan = write(inItem(w, 'use1/plan.md'), table(['T1 Move', 'risk normal']));
+  const file = packet(w);
+  quiet(launch(w));
+  const noLedger = launch(w, { imports: [notRegular('ledger.jsonl')] });
+  info(noLedger, 'task-row');
+  assert.match(noLedger.log[0].reason, /ENOTFILE/);
+  info(launch(w, { imports: [notRegular('T1-decision-challenge.md')] }), 'challenge', 'the record');
+  board(w, ['T2 Another', 'risk normal']);
+  info(launch(w, { imports: [notRegular('plan.md')], prompt: `Read ${plan}` }), 'challenge', 'the plan');
+  recorded(audit(w, { imports: [notRegular('T1-packet.md')], prompt: `Audit ${file}` }), 'packet');
+});
+
+test('a file that cannot be read never puts its path in the log, and a readable packet after it counts', () => {
+  const w = risky('risk high: migration');
+  const file = record(w, 'T1-decision-challenge.md', 'Verdict: PROCEED');
+  info(launch(w, { imports: [failing('readFileSync', path.basename(file))] }), 'challenge', 'the record');
+  const noRoot = launch(w, { imports: [failing('readdirSync', 'items/')] });
+  assert.deepEqual(noRoot.said, ['task-row info', 'challenge info']);
+  assert.match(noRoot.log[0].reason, /EACCES/);
+  const first = write(inItem(w, 'audits/first.md'), PACKET);
+  const imports = [failing('openSync', 'first.md')];
+  info(audit(w, { imports, prompt: `Audit ${first}` }), 'packet');
+  quiet(audit(w, { imports, prompt: `Audit ${first} and ${packet(w)}` }), 'the packet comes second');
+});
+
+test('an unreadable plan or board ends the rule before any other row, in a line with the rule, the tag and the code', () => {
+  const w = world({ guards: enforced('challenge') });
+  ledger(w, taskRow('AB1-T4'));
+  const plan = inItem(w, 'use1/plan.md');
+  fs.mkdirSync(plan, { recursive: true });
+  const other = write(inItem(w, 'use1/other.md'), table(['T4 Another', 'risk high: migration']));
+  board(w, ['T4 Another task', 'risk high: migration']);
+  for (const prompt of [`Read ${plan}`, `Read ${plan} and ${other}`]) {
+    const r = launch(w, { description: '[AB1-T4] build', prompt });
+    info(r, 'challenge', prompt);
+    assert.match(r.log[0].reason, /challenge.*AB1-T4.*ENOTFILE/);
+  }
+  fs.rmSync(inItem(w, 'STATUS.md'));
+  fs.mkdirSync(inItem(w, 'STATUS.md'));
+  const noBoard = launch(w, { description: '[AB1-T4] build' });
+  info(noBoard, 'challenge', 'the board');
+  assert.match(noBoard.log[0].reason, /AB1-T4.*ENOTFILE/);
+  ledger(w, '{"kind":"task","time":"2030-01-01T00:0');
+  assert.match(launch(w).log.map((l) => l.reason).join('\n'), /task-row.*T1.*DAMAGED_LINE/);
+});
+
+test('task-row: only a folder with the name of an item is the item', () => {
+  const w = world();
+  const good = path.join(w.items, '124 - Good');
+  write(path.join(good, 'metrics', 'ledger.jsonl'), `${taskRow('T1')}\n`);
+  fs.mkdirSync(path.join(w.items, '_tools', 'db'), { recursive: true });
+  const loose = write(path.join(w.items, '125 - Loose notes.txt'), 'x');
+  for (const before of [path.join(w.items, '_tools', 'db'), loose, `${w.item}s`, `${w.item}-old`]) {
+    quiet(launch(w, { prompt: `See ${before} and work in ${good}` }), before);
+  }
+  quiet(launch(w, { prompt: `Work in ${good}`, env: { KAIZEN_ITEMS_ROOT: `${w.items}${path.sep}` } }), 'a root that ends in a slash');
+  if (process.platform === 'win32') quiet(launch(w, { prompt: `Work in ${good.toUpperCase()}` }), 'any case on Windows');
+});
+
+test('task-row: a damaged line matters only when it may be the row', () => {
+  const w = world();
+  ledger(w, '{"kind":"close","time":"2030-01-01T00:0', taskRow('OTHER'));
+  recorded(launch(w), 'task-row', 'a line of another kind');
+  ledger(w, '<<<<<<< HEAD', taskRow('OTHER'));
+  info(launch(w), 'task-row', 'a line that names no kind');
+  ledger(w, '<<<<<<< HEAD', taskRow('T1'));
+  quiet(launch(w), 'the row is there');
+  ledger(w, JSON.stringify({ kind: 'task', time: '2030-01-01T00:00:00.000Z', task: 'T1', type: 'tool', estimate: { activeMs: 60_000, wallMs: null, tokens: null, costUsd: null } }));
+  recorded(launch(w), 'task-row', 'an estimate with no wall minutes');
+});
+
+test('challenge: the first verdict word of the last verdict line decides, as a whole word in capitals', () => {
+  const judged = (text) => {
+    const w = risky('Risk High: migration');
+    record(w, 'T1-decision-challenge.md', text);
+    return launch(w);
+  };
+  quiet(judged('Verdict: PROCEED, the HOLD of cycle 1 is closed'));
+  quiet(judged('Verdict: PROCEED\r\nThis verdict puts no work on hold'), 'a small-letter word is no verdict');
+  for (const text of ['Verdict: PROCEED\r\nVerdict: REDESIGN', 'Verdict: HOLD, PROCEED after the fix', 'Verdict: HOLD\r\nThe verdict lets nobody proceed', 'Verdict: PROCEEDING']) {
+    recorded(judged(text), 'challenge', text);
+  }
+});
+
+test('challenge: the marks round an id do not hide it, and a heading takes its verdict from the line below', () => {
+  for (const cell of ['T1: Move', 'T1. Move', '\u{1F195} T1 Move', '(T1) Move']) {
+    const w = risky(null);
+    board(w, [cell, 'risk high: migration']);
+    recorded(launch(w), 'challenge', cell);
+    record(w, 'T1-decision-challenge.md', '## Verdict\r\n\r\nPROCEED: every claim holds');
+    quiet(launch(w), cell);
+    record(w, 'T1-decision-challenge.md', 'Verdict: PROCEED\r\n## Verdict\r\nHOLD');
+    recorded(launch(w), 'challenge', cell);
+    record(w, 'T1-decision-challenge.md', 'The next part gives the verdict\r\nPROCEED is what the plan hopes for');
+    recorded(launch(w), 'challenge', 'a line that is no heading');
+  }
+  // the words of a description are the ones after its tag: the round in the tag is no id
+  const w = risky(null);
+  const plan = write(inItem(w, 'use1/plan.md'), table(['r1 Round one', 'risk high: migration']));
+  quiet(launch(w, { description: '[T1/r1] build', prompt: `Read ${plan}` }));
+});
+
+test('challenge: the whole tag comes before its last part, and the record carries the whole tag', () => {
+  const w = risky(null);
+  ledger(w, taskRow('AB1-T4'), taskRow('AB1-X-T4'));
+  board(w, ['T4 Short', 'risk normal'], ['AB1-T4 Whole', 'risk high: migration']);
+  recorded(launch(w, { description: '[AB1-T4] build' }), 'challenge');
+  board(w, ['X-T4 Middle', 'risk normal'], ['T4 Short', 'risk high: migration']);
+  recorded(launch(w, { description: '[AB1-X-T4] build' }), 'challenge', 'the part after the last hyphen');
+  record(w, 'T4-decision-challenge.md', 'Verdict: PROCEED');
+  recorded(launch(w, { description: '[AB1-T4] build' }), 'challenge', 'the record of another tag');
+  record(w, 'AB1-T4-decision-challenge.md', 'Verdict: PROCEED');
+  quiet(launch(w, { description: '[AB1-T4] build' }));
+});
+
+test('challenge: a named record may hold spaces, and one outside the item counts as missing', () => {
+  const spaced = risky('risk high: migration; challenge: `audits/other one.md`');
+  record(spaced, 'other one.md', 'Verdict: PROCEED');
+  quiet(launch(spaced));
+  for (const outside of ['../outside.md', `${SHARE}/outside.md`]) {
+    const w = risky(`risk high: migration; challenge: ${outside}`);
+    for (const dir of [w.items, w.dir]) write(path.join(dir, 'outside.md'), 'Verdict: PROCEED');
+    const r = launch(w, { imports: [shareOf(w)] });
+    recorded(r, 'challenge', outside);
+    assert.match(r.log[0].reason, /missing/);
+  }
+});
+
+test('challenge: a plan path runs to its first .md, and neither a longer name nor a way out of the item is a plan of it', () => {
+  const w = risky(null);
+  const rows = table(['T1 Move', 'risk high: migration']);
+  const plan = write(inItem(w, 'use1/plan.md'), rows);
+  recorded(launch(w, { prompt: `Read ${plan} and then STATUS.md` }), 'challenge');
+  for (const longer of [`${plan}x`, `${plan}.bak`]) quiet(launch(w, { prompt: `Read ${longer}` }), longer);
+  write(path.join(w.dir, 'outside.md'), rows);
+  quiet(launch(w, { prompt: `Read ${w.item}/../../outside.md` }), 'out of the item');
+  // the text after the item folder is searched only so far
+  const trace = path.join(w.dir, 'looked.txt');
+  const watch = preload(`const own = fs.lstatSync;
+    fs.lstatSync = (f, ...rest) => { fs.appendFileSync(${JSON.stringify(trace)}, String(f).length + '\\n'); return own(f, ...rest); };`);
+  quiet(launch(w, { prompt: `Read ${w.item}/${'a '.repeat(400)}.md`, imports: [watch] }));
+  const longest = Math.max(...fs.readFileSync(trace, 'utf8').split('\n').map(Number));
+  assert.ok(longest < w.item.length + 600, `looked at a path of ${longest} characters`);
+});
+
+test('each of the three rules records first in a guard set to block, and holds back the note once its own entry blocks', () => {
+  const board1 = (w) => { board(w, ['T1 Move', 'risk high: migration']); return w; };
+  const set = board1(world({ guards: { mode: 'enforce' } }));
+  assert.deepEqual(launch(set).said, ['task-row would-deny', 'challenge would-deny']);
+  recorded(audit(set), 'packet');
+
+  const worker = board1(world({ usage: null, guards: enforced('challenge') }));
+  ledger(worker, taskRow('T1'));
+  const auditor = world({ usage: null, guards: enforced('packet') });
+  for (const [r, recover] of [[launch(worker), /T1.*Recover: .*T1-decision-challenge\.md/], [audit(auditor), /Recover: .*audit-packet/]]) {
+    denied(r, r.stdout);
+    assert.match(r.out.permissionDecisionReason, recover);
+    assert.equal(r.out.additionalContext, undefined);
+  }
+});
+
+test('packet: a packet named by a .md or .txt file the prompt names counts, one step only', () => {
+  const w = world();
+  const file = packet(w);
+  const named = (brief) => audit(w, { prompt: `Item ${w.item}. Read and follow \`${brief}\` (it names the packet).` });
+  const own = inItem(w, 'audits/T1 audit brief.md');
+  for (const brief of [own, path.join(w.dir, 'scratch', 'brief.txt')]) {
+    write(brief, `Audit packet: \`${file}\`\r\n`);
+    quiet(named(brief), brief);
+  }
+  recorded(named(write(inItem(w, 'audits/far.md'), `See \`${own}\`\r\n`)), 'packet', 'two steps away');
+  recorded(named(write(inItem(w, 'audits/brief.json'), `\`${file}\``)), 'packet', 'no brief file');
+  recorded(named(write(inItem(w, 'audits/long.md'), `${'x\r\n'.repeat(30_000)}\`${file}\``)), 'packet', 'past the first 64 KB');
+});
+
+test('packet: a sensitive file is not opened, a longer name is another file, and what cannot be looked at refuses nobody', () => {
+  const w = world({ guards: enforced('packet') });
+  const file = packet(w);
+  const secret = write(path.join(w.dir, '.env'), PACKET);
+  denied(audit(w, { prompt: `Never read ${secret}, item ${w.item}`, imports: [failing('openSync', '.env')] }), 'a sensitive file');
+  denied(audit(w, { prompt: `Read ${file}.bak` }), 'a longer name');
+  info(audit(w, { prompt: `Item ${w.item}, packet ${file}`, imports: [failing('lstatSync', 'T1-packet.md')] }), 'packet', 'no access');
+});
+
+test('packet: each path is looked at once, and a prompt with over 200 of them is not judged', () => {
+  const w = world({ guards: enforced('packet') });
+  const prompt = (name) => [...Array.from({ length: 300 }, (_, i) => `C:/none/${name(i)}.md`), `Item ${w.item}`].join('\n');
+  denied(audit(w, { prompt: prompt(() => 'same') }), 'one path, 300 times');
+  const many = audit(w, { prompt: prompt((i) => i) });
+  info(many, 'packet', '300 paths');
+  assert.match(many.log[0].reason, /TOO_MANY_PATHS/);
+});
+
+test('a description that is no text leaves the quota rule to answer', () => {
+  const w = world({ usage: 99, guards: enforced('quota-stop') });
+  assert.deepEqual(audit(w, { description: { toString: null } }).said, ['quota-stop deny']);
 });
