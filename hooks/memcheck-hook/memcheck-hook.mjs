@@ -4,7 +4,8 @@
 // Claude session (tools/memcheck/ramqueue.mjs), so two sessions never start heavy work on the same free memory. The call is admitted
 // when it is the first eligible waiter, free memory covers its need and the previous admission had time to allocate; until then the hook
 // waits. A session coordinator can reorder the queue or pause a session (tools/memcheck/turns.mjs): a paused session is denied at once,
-// with no ticket and no measurement. A session runs one suite at a time. A command that only runs turns.mjs is never heavy work.
+// with no ticket and no measurement. A session runs one suite at a time. A command that only runs turns.mjs is never heavy work, and
+// neither is the text a Bash command only writes or shows (searchedText below).
 // While a full suite has or waits for the suite turn, a call that the queue keeps out for it (keptOutBy in ramqueue.mjs) is denied at
 // once, also with no ticket and no measurement; a call that was already waiting gets the same answer at its next look.
 // It never kills anything: leftover orphan processes are listed (name, PID, MB) in a deny reason and the list is saved for `memcheck.mjs --kill`.
@@ -130,6 +131,167 @@ function heavyProcs(command, tool) {
   return Math.min(most, MOST_PROCS);
 }
 
+// Text is no work: the heavy words are not searched in the body that cat or tee only writes to a file, nor in the quoted text that
+// echo or printf only shows or writes. This reader is strict on purpose (shell-parse.mjs reads on over an open quote and keeps no
+// place in the text): when the shape is not sure, the whole command is searched.
+const OPERATOR = /&&|\|\||\|&|&>>|&>|<<<|<<-|<<|<>|<&|>>|>&|>\||[;&|<>\n]/y;
+const HEREDOC_TAG = /[ \t]*(?:'([^'\n]*)'|"([^"\\$`\n]*)"|\\?([\w.-]+))(?=[\s;&|<>]|$)/y;
+// Unquoted: a group or a substitution, $'..' and $"..", a "${...}" that may hold quotes, a carriage return, a PowerShell here-string.
+const UNSURE = /[()`\r]|\$['"]|\$\{(?!\w+\})|@['"]\n/y;
+const COMPOUND_WORD = /^(?:if|then|elif|else|fi|for|while|until|do|done|case|esac|function|select|coproc|time|exec|!|\{|\})$/;
+const FILE_OUTPUT = /^(?:>|>>|>\||&>|&>>)$/;
+const SUBSTITUTION = /\$\(|`|<\(/;
+
+const without = (text, spans) => [...spans].sort((a, b) => a[0] - b[0]).reduceRight((rest, [from, to]) => rest.slice(0, from) + rest.slice(to), text);
+
+// The simple commands of a Bash text, or null when its shape is not sure.
+function bashCommands(text) {
+  const commands = [];
+  const pending = []; // heredocs whose body has not begun
+  const fresh = () => ({ words: [], redirects: [], heredocs: [], piped: false });
+  let cur = fresh();
+  let word = null; // { value, from, to, quoted: places of the quoted text inside }
+  let redirect = null; // the redirection that takes the next word
+  let i = 0;
+  const grow = (value) => {
+    word ??= { value: '', from: i, quoted: [] };
+    word.value += value;
+  };
+  const endWord = () => {
+    if (!word) return;
+    word.to = i;
+    if (redirect) redirect.target = word;
+    else cur.words.push(word);
+    redirect = null;
+    word = null;
+  };
+  while (i < text.length) {
+    const c = text[i];
+    OPERATOR.lastIndex = i;
+    const operator = OPERATOR.exec(text)?.[0];
+    UNSURE.lastIndex = i;
+    if (operator && /[<>]/.test(operator)) {
+      let fd = '';
+      if (word && /^\d+$/.test(text.slice(word.from, i))) { fd = word.value; word = null; }
+      endWord();
+      if (redirect) return null;
+      i += operator.length;
+      if (operator === '<<' || operator === '<<-') {
+        HEREDOC_TAG.lastIndex = i;
+        const tag = HEREDOC_TAG.exec(text);
+        if (!tag) return null;
+        const heredoc = { end: tag[1] ?? tag[2] ?? tag[3], fd, strip: operator === '<<-', expands: !/['"\\]/.test(tag[0]) };
+        cur.heredocs.push(heredoc);
+        pending.push(heredoc);
+        i = HEREDOC_TAG.lastIndex;
+      } else {
+        redirect = { op: operator, fd };
+        cur.redirects.push(redirect);
+      }
+    } else if (operator) {
+      endWord();
+      if (redirect) return null;
+      cur.piped = operator === '|' || operator === '|&';
+      commands.push(cur);
+      cur = fresh();
+      i += operator.length;
+      if (operator !== '\n') continue;
+      for (const heredoc of pending.splice(0)) {
+        heredoc.from = i;
+        for (let found = false; !found;) {
+          if (i >= text.length) return null; // no end
+          const eol = text.indexOf('\n', i);
+          const line = text.slice(i, eol < 0 ? text.length : eol);
+          found = (heredoc.strip ? line.replace(/^\t+/, '') : line) === heredoc.end;
+          if (found) heredoc.to = i;
+          i = eol < 0 ? text.length : eol + 1;
+        }
+        if (!heredoc.expands) continue;
+        const body = text.slice(heredoc.from, heredoc.to);
+        if (body.includes('\\\n')) return null; // a joined line can hide the end
+        heredoc.expands = SUBSTITUTION.test(body);
+      }
+    } else if (c === ' ' || c === '\t') {
+      endWord();
+      i++;
+    } else if (c === '#' && !word) {
+      const eol = text.indexOf('\n', i);
+      i = eol < 0 ? text.length : eol;
+    } else if (c === "'") {
+      const end = text.indexOf("'", i + 1);
+      if (end < 0) return null;
+      grow(text.slice(i + 1, end));
+      word.quoted.push([i + 1, end]);
+      i = end + 1;
+    } else if (c === '"') {
+      let end = i + 1;
+      while (end < text.length && text[end] !== '"') end += text[end] === '\\' ? 2 : 1;
+      if (end >= text.length) return null;
+      const inner = text.slice(i + 1, end);
+      if (/\$\(|`|\$\{(?!\w+\})/.test(inner)) return null; // it may hold quotes of its own
+      grow(inner);
+      if (!SUBSTITUTION.test(inner)) word.quoted.push([i + 1, end]);
+      i = end + 1;
+    } else if (c === '\\') {
+      if (i + 1 >= text.length) return null;
+      if (text[i + 1] !== '\n') grow(text[i + 1]);
+      i += 2;
+    } else if (UNSURE.test(text)) {
+      return null;
+    } else {
+      grow(c);
+      i++;
+    }
+  }
+  endWord();
+  if (redirect || pending.length) return null;
+  commands.push(cur);
+  return commands;
+}
+
+// The places of one command that are text only: none when in doubt.
+function textSpans(text, { words, redirects, heredocs, piped }) {
+  const at = words.findIndex((word) => !/^[A-Za-z_]\w*\+?=/.test(word.value));
+  const name = at < 0 ? '' : text.slice(words[at].from, words[at].to);
+  const shows = name === 'echo' || name === 'printf';
+  if (piped || !(shows || name === 'cat' || name === 'tee')) return [];
+  if (redirects.some(({ op, target }) => op === '<>' || (op === '>&' && !/^[12]$/.test(target.value)))) return [];
+  const args = words.slice(at + 1);
+  const outputs = redirects.filter(({ op }) => FILE_OUTPUT.test(op));
+  const targets = outputs.map(({ target }) => target);
+  let spans;
+  if (shows) {
+    if (name === 'printf' && args.some((word) => word.value.startsWith('-v'))) return []; // into a variable
+    spans = args.flatMap((word) => word.quoted);
+  } else {
+    const stdout = redirects.some(({ op, fd }) => op === '>&' && /^1?$/.test(fd)) ? undefined : outputs.findLast(({ fd }) => /^1?$/.test(fd))?.target;
+    const files = name === 'tee' ? args.filter((word) => !word.value.startsWith('-')) : [];
+    if (![stdout, ...files].some((word) => word && !word.value.startsWith('/dev/'))) return [];
+    targets.push(...files);
+    spans = heredocs.filter((heredoc) => /^0?$/.test(heredoc.fd) && !heredoc.expands).map((heredoc) => [heredoc.from, heredoc.to]);
+  }
+  if (!spans.length) return [];
+  // A written file that the rest of the call names again may be run there.
+  const rest = without(text, [...spans, ...targets.map(({ from, to }) => [from, to])]).replace(/["']/g, '');
+  for (const { value } of targets) {
+    if (value.startsWith('/dev/')) {
+      if (value === '/dev/null' || (shows && /^\/dev\/std(?:out|err)$/.test(value))) continue;
+      return [];
+    }
+    const base = value.split(/[\\/]/).pop();
+    if (!base || /[$*?[{~]/.test(base)) return []; // the name is not known
+    if (new RegExp(`(?<![\\w.-])${base.replace(/[.+^|()\]}\\]/g, '\\$&')}(?![\\w.-])`, 'i').test(rest)) return [];
+  }
+  return spans;
+}
+
+// The text of a Bash command in which the heavy words are searched.
+function searchedText(command) {
+  const commands = bashCommands(command);
+  if (!commands || commands.some(({ words }) => COMPOUND_WORD.test(words[0]?.value))) return command;
+  return without(command, commands.flatMap((one) => textSpans(command, one)));
+}
+
 const deadline = Date.now() + waitBudgetMs();
 const MIN_MEASURE_WINDOW_MS = MEASURE_TIMEOUT_MS + 1000; // a real measurement may take up to 10 s: less time than this is not enough for one
 
@@ -177,7 +339,8 @@ try {
 const isShell = input.tool_name === 'Bash' || input.tool_name === 'PowerShell';
 const command = String(input.tool_input?.command ?? '');
 // The keyword that made a shell command heavy ("npm test", "node --test", "playwright"): the only part of the command that is stored.
-const keyword = isShell && !TURNS_COMMAND.test(command.trim()) ? HEAVY.map((re) => re.exec(command)?.[0]).find(Boolean)?.toLowerCase().replace(/\s+/g, ' ') ?? null : null;
+const searched = input.tool_name === 'Bash' ? searchedText(command) : command;
+const keyword = isShell && !TURNS_COMMAND.test(command.trim()) ? HEAVY.map((re) => re.exec(searched)?.[0]).find(Boolean)?.toLowerCase().replace(/\s+/g, ' ') ?? null : null;
 const isHeavy = input.tool_name === 'Agent' || input.tool_name === 'Task' || keyword !== null;
 if (!isHeavy) process.exit(0);
 
@@ -213,7 +376,7 @@ function needOverrides() {
 // The command text of a shell call, or the description of a subagent launch. Used here only to pick the need; never stored.
 const matchText = isShell ? command : String(input.tool_input?.description ?? '');
 const oneNeedGb = needOverrides().find((o) => o.re.test(matchText))?.gb ?? Number(defaultNeed);
-const procs = keyword ? heavyProcs(command, input.tool_name) : 1;
+const procs = keyword ? heavyProcs(searched, input.tool_name) : 1;
 const needGb = oneNeedGb * procs;
 
 const seconds = (ms) => Math.round(ms / 1000);

@@ -1623,7 +1623,7 @@ test('a command with one heavy process at a time keeps its need', (t) => {
   for (const command of [
     'npm test', 'npm test &', 'npm test 2>&1', 'npm run build && npm test', 'npm test &> out.log; npm run build', 'npm test >&2; npm run build',
     'npm test |& tee log; npm run build', 'npm test & wait; npm run build', 'npm test & sleep 5', 'ls | xargs -n 1 node --test',
-    'npm test; ls | xargs -P 8 rm', 'echo "npm test & npm test"', '# npm test & npm test\nnpm test', "npm test -- -t 'a & b'; npm run build",
+    'npm test; ls | xargs -P 8 rm', 'git commit -m "npm test & npm test"', '# npm test & npm test\nnpm test', "npm test -- -t 'a & b'; npm run build",
     'for f in a b; do node --test $f; done; npm test &',
     'npm test & wait $!; npm run build', 'npm test & wait $a $b; npm run build', 'npm test & wait && npm run build', 'npm run build & sleep 1 && wait; npm test',
     'for f in a b; do node --test $f & wait; done', 'for f in a b; do node --test $f & wait $!; done',
@@ -1938,4 +1938,135 @@ test('suite turn: a queue that cannot be read lets the call go on', (t) => {
   r = runWith(home, `require('node:os').uptime = () => { throw new Error('no uptime'); };\nrequire('node:module').syncBuiltinESMExports();`, call('s1'), ['--need', '0'], withEnv(home, { KAIZEN_RAMQUEUE_USER_HOME: user }));
   assert.match(reasonOf(r), /^Not now: the full suite of suite-se has the suite turn, /);
   assert.equal(r.stderr, '');
+});
+
+// ---- Text is not work ----------------------------------------------------------------------------------------------
+
+// A call that is work is denied at once (no budget to wait, memory "low"), one that is only text passes with no word.
+const assertWork = (home, input, counted) => {
+  const r = run(input, ['--need', '100000'], withEnv(home, { KAIZEN_MEMCHECK_DEADLINE_MS: '0' }));
+  const name = `${input.tool_name}: ${JSON.stringify(input.tool_input.command)}`;
+  if (counted) assert.match(reasonOf(r), /this work needs 100000 GB/, name);
+  else assert.equal(r.stdout + r.stderr, '', name);
+};
+const assertCases = (t, counted, commands) => {
+  const home = freshHome(t);
+  for (const command of commands) assertWork(home, bash(command), counted);
+};
+const lines = (...all) => all.join('\n');
+
+test('text only: a heredoc of cat and of tee to a file', (t) => {
+  assertCases(t, false, [
+    lines("cat > note.md <<'EOF'", 'run npm test before the merge', 'EOF'),
+    lines('cat <<EOF >> note.md', 'npm test', 'EOF'),
+    lines('cat >notes/plan.md <<-"END"', '\tnode --test tools', '\tEND'),
+    lines("tee note.md <<'EOF'", 'jest', 'EOF'),
+    lines('tee -a "$OUT/note.md" <<\'EOF\' > /dev/null', 'playwright', 'EOF'),
+    lines("mkdir -p d && cat > d/note.md <<'EOF' && echo saved", "it's the npm run build", 'EOF', 'ls d'),
+    lines("cat > a.md <<'A'", 'npm test', 'A', "cat > b.md <<'B'", 'tsc', 'B'),
+  ]);
+  assertCases(t, true, [
+    // The output is not a file.
+    lines("cat <<'EOF'", 'npm test', 'EOF'),
+    lines("cat <<'EOF' >&2", 'npm test', 'EOF'),
+    lines("cat 2> err.log <<'EOF'", 'npm test', 'EOF'),
+    lines("cat <<'EOF' > /dev/stdout", 'npm test', 'EOF'),
+    lines("tee <<'EOF'", 'npm test', 'EOF'),
+    // Another program reads the body.
+    lines("python - > out.txt <<'EOF'", 'npm test', 'EOF'),
+    // The written file is named again.
+    lines("cat > t.sh <<'EOF'", 'npm test', 'EOF', 'bash t.sh'),
+    lines('cat > "t.sh" <<\'EOF\'', 'npm test', 'EOF', 'chmod +x t.sh && ./t.sh'),
+    lines("tee t.sh <<'EOF'", 'npm test', 'EOF', 'source ./t.sh'),
+    lines('f=run.sh', "cat > $f <<'EOF'", 'npm test', 'EOF', 'bash ${f}'),
+    // No end, and no sure shape.
+    lines("cat > note.md <<'EOF'", 'npm test'),
+    lines("if true; then cat > note.md <<'EOF'", 'npm test', 'EOF', 'fi'),
+    lines("cat > note.md <<E'O'F", 'npm test', 'EOF'),
+  ]);
+});
+
+test('text only: the quoted text of echo and printf', (t) => {
+  assertCases(t, false, [
+    'echo "run npm test first"',
+    "echo 'node --test' > note.txt",
+    'printf \'%s\\n\' "npm run build" >> notes.md',
+    'printf "jest done\\n" 2>&1',
+    'echo -e "a\\ntsc" >&2',
+    'X=1 echo "playwright"; ls',
+    'cd docs && echo "npm test" && git status',
+    'echo "cost $5 of ${name}: npm test" 2> /dev/null',
+    lines("# don't stop", 'echo "npm test"'),
+  ]);
+  assertCases(t, true, [
+    'echo npm test',
+    'echo "npm test" > t.sh && bash t.sh',
+    "printf -v cmd 'npm test'; $cmd",
+    'echo "npm test" >&3',
+    'git commit -m "npm test"',
+    // No sure shape: an open quote, the $'..' quoting, a here-string of PowerShell.
+    'echo "npm test',
+    "echo $'npm test'",
+    lines("echo @'", 'npm test', "'@"),
+  ]);
+  // A PowerShell call is read as before.
+  assertWork(freshHome(t), powershell('echo "npm test"'), true);
+});
+
+test('text only: the same sent to a shell, to node or into a pipe counts', (t) => {
+  assertCases(t, true, [
+    lines("bash <<'EOF'", 'npm test', 'EOF'),
+    'sh -c "echo; npm test"',
+    lines("node <<'EOF'", "require('child_process').execSync('node --test')", 'EOF'),
+    'node -e "require(\'child_process\').execSync(\'npm test\')"',
+    lines("cat <<'EOF' | bash", 'npm test', 'EOF'),
+    lines("cat > log.txt <<'EOF' | sh", 'npm test', 'EOF'),
+    lines("tee run.txt <<'EOF' |", 'npm test', 'EOF', 'bash'),
+    'echo "npm test" | bash',
+    'echo "npm test" |& sh',
+    "printf 'npm test\\n' > /dev/null | node",
+    'echo "npm test" \\\n| bash',
+    '{ echo "npm test"; } | bash',
+    '(echo "npm test") | bash',
+    'for i in 1; do echo "npm test"; done | sh',
+    'bash <(echo "npm test")',
+    'exec > >(bash); echo "npm test"',
+    'echo "npm test" > /dev/tcp/localhost/1',
+  ]);
+  // A pipe that the text does not go into.
+  assertCases(t, false, ['ls | wc -l; echo "npm test"', 'echo "npm test" || true']);
+});
+
+test('text only: a substitution inside counts', (t) => {
+  assertCases(t, true, [
+    'echo "$(npm test)"',
+    'echo "result: `npm test`"',
+    'echo "<(npm test)"',
+    'printf "%s" "$(date) npm test"',
+    'x=$(echo "npm test"); $x',
+    'echo "${x:-"npm test"}"',
+    lines('cat > note.md <<EOF', '$(npm test)', 'EOF'),
+    lines('cat > note.md <<EOF', 'run `npm test`', 'EOF'),
+    lines('cat > note.md <<EOF', '<(sort) then jest', 'EOF'),
+  ]);
+  // Single quotes and a quoted heredoc tag expand nothing.
+  assertCases(t, false, [
+    "echo '$(npm test) `jest` <(tsc)'",
+    lines("cat > note.md <<'EOF'", '$(npm test) and `jest`', 'EOF'),
+  ]);
+});
+
+test('text only: a test after the text counts', (t) => {
+  assertCases(t, true, [
+    'echo "notes" && npm test',
+    'npm test; echo "done"',
+    lines("cat > note.md <<'EOF'", 'text', 'EOF', 'npm test'),
+    lines("cat > note.md <<'EOF' && node --test x", 'text', 'EOF'),
+    'printf "a" > f; jest',
+    lines("# it's a note", 'npm test', "echo 'x'"),
+  ]);
+  // The processes are counted in the same text: the three of the body are not three.
+  const r = run(bash(lines("cat > note.md <<'EOF'", 'npm test & npm test & npm test', 'EOF', 'npm test')), ['--need', '100000'], withEnv(freshHome(t), { KAIZEN_MEMCHECK_DEADLINE_MS: '0' }));
+  assert.match(reasonOf(r), /this work needs 100000 GB/);
+  assert.doesNotMatch(reasonOf(r), /heavy processes at once/);
 });
