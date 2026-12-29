@@ -41,6 +41,7 @@ export default {
     tool: 'Bash',                   // the name the matchers are tried against when the input has no tool_name
     removes: 'danger-guard',        // the hook the skipped case leaves out: its script name without .mjs
     expect: { due: 'deny' },        // optional; quiet is 'allow' unless it says 'deny'
+    rule: '<entry>/<rule>',         // optional: the rule that has to make the proof
     files: (s) => {},               // optional, before the hooks
     env: (s) => ({}),               // optional, only the variables listed under Isolation
     input: (kind, s) => ({}),       // the hook input; kind is 'due' or 'quiet'
@@ -50,6 +51,7 @@ export default {
 ```
 - `s`: `home`, `temp`, `guardHome` and `repo` (the scratch folders), `env` and `write(rel, text)`. A relative path is inside `home`; an absolute one must be inside the case's scratch folder. A callback cannot write those folders, or `root` that holds them, again; it may add keys of its own.
 - `r`: `hooks` (each started hook with `name`, `exit`, `stdout`, `stderr`), `guardLog` and `runLog` (the lines of the scratch `logs/guards.jsonl` and `logs/runs.jsonl`). The decision is read before `proof` runs, so what `proof` takes out of `r` does not change it.
+- `rule` names a rule that `hooks/lib/hook-rules.json` of the checkout lists under that entry; any other, and a `rule` on a command or a mod case, is refused. After a due proof is found, `proof` is asked again on a copy of `r`, made before its first call, without the guard log lines whose `guard` and `rule` are those and without the stderr lines that hold the `reason` of one of them. The case fails when the proof is still there (`the proof stays without <entry>/<rule>`) and when the rule left no line (`<entry>/<rule> left no line`). Nothing is started again; quiet and skipped are judged as without `rule`.
 - The matchers are tried against `tool_name` of the input, else `tool`; for `SubagentStop` against `agent_type` of the input.
 - `files`, `env`, `input`, `args` and `proof` may be async. They run in the runner's own process, with its environment. As a command, the runner first removes the caller's `GIT_*` variables from its own process, so a plain `git` there works in the folder it is given; `runFunctions` called from code leaves them. Pass `s.env`, the scratch environment, to every program they start (`git`, a helper), as in `execFileSync('git', args, { cwd: s.repo, env: s.env })`. `s.env` is a copy; changing it changes nothing for the hooks.
 
@@ -88,7 +90,7 @@ Each case has a new folder under the system temp folder, removed when the case e
 - The runner sets `KAIZEN_GUARD_TEST=1` and `KAIZEN_MEMCHECK_FAKE_FREE_GB=32`, so no case waits for real memory. It sets `KAIZEN_TEST_SKIP_RULE` only in the skipped case of a command.
 - The scratch repository has no remote. git gets an empty global and system config and does not look for a repository above the case folder.
 - `hooks/guards.default.json` is the `guards.json` of the scratch guard home. A case that changes it is refused.
-- A case may set only `KAIZEN_ITEMS_ROOT`, `KAIZEN_RAMQUEUE_USER_HOME`, `KAIZEN_RAMQUEUE_OWNER_PID`, `KAIZEN_WATCHDOG_STALL`, `KAIZEN_WATCHDOG_EVERY` and `KAIZEN_WATCHDOG_WAIT`. The first two are paths and must stay inside the case folder, also through `..` and links.
+- A case may set only `KAIZEN_ITEMS_ROOT`, `KAIZEN_ROOT`, `KAIZEN_RAMQUEUE_USER_HOME`, `KAIZEN_RAMQUEUE_OWNER_PID`, `KAIZEN_WATCHDOG_STALL`, `KAIZEN_WATCHDOG_EVERY` and `KAIZEN_WATCHDOG_WAIT`. The first three are paths and must stay inside the case folder, also through `..` and links.
 - A hook input's `hook_event_name`, when present, must be the case's `event`, and its `session_id`, when present, may hold only letters, digits, `_` and `-`.
 - `cwd`, `transcript_path` and `agent_transcript_path` of a hook input, when present and not empty, must be absolute paths inside the case folder.
 - The `logs` folder of the scratch guard home, and `guards.jsonl` and `runs.jsonl` in it, must not lead outside the case folder, for a hook case and a command case. A hard link there is not seen.

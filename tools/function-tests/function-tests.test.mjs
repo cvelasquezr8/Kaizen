@@ -1389,3 +1389,183 @@ test('a case adds keys of its own to s, and cannot write its folders again', asy
     'CASES 3/21',
   ]);
 });
+
+// Script lines that add to the scratch guard log one line of a rule, with the fields that tell it from the others.
+const ruleLine = (guard, rule, reason, verdict = 'would-deny') => `{ const logs = path.join(process.env.KAIZEN_GUARD_HOME, 'logs'); fs.mkdirSync(logs, { recursive: true }); fs.appendFileSync(path.join(logs, 'guards.jsonl'), ${json(`${json({ guard, rule, verdict, reason })}\n`)}); }`;
+const BOOM = `input.tool_input.command === 'boom'`;
+// The line of the rule a stand-in case names, and that of another rule of the same entry.
+const own = (verdict) => ruleLine('close-check', 'stand-rule', 'stand-rule missing: a row', verdict);
+const another = (verdict) => ruleLine('close-check', 'other-rule', 'other-rule missing: a file', verdict);
+const REFUSAL = 'task-close-check: stand-rule missing: a row: run it';
+// The rule lists of a stand-in checkout, beside its wiring.
+const RULE_LISTS = 'hooks/lib/hook-rules.json';
+const ruleLists = (k) => write(k.root, RULE_LISTS, json({ 'close-check': ['stand-rule', 'other-rule'], 'worker-report': [] }));
+// The entry of a function that the stand-in hook of that name serves and that names the stand-in rule. What extra names again
+// takes the place of the line above it.
+const NAMES = (hook, proof, extra = '') => ENTRY(`tool: '${hook}', removes: '${hook}', expect: {}, rule: 'close-check/stand-rule', proof: ${proof}, ${extra}`);
+// Each stand-in hook on the tool of its own name.
+const oneEach = (...names) => ({ PreToolUse: names.map((name) => ({ matcher: name, run: [name] })) });
+const WOULD_DENY = `(r) => r.guardLog.some((l) => l.verdict === 'would-deny')`;
+
+test('one rule: a case whose proof is the line of its rule passes, in log mode and as a refusal, and is asked again without it', async (t) => {
+  // Each call of proof adds what it was given to the file of its function.
+  const asked = (file, found) => `(r) => { fs.appendFileSync(${json(file)}, JSON.stringify({ rules: r.guardLog.map((l) => l.rule), stderr: r.hooks.map((h) => h.stderr) }) + '\\n'); return ${found}; }`;
+  const k = kit(t, {
+    hooks: {
+      logs: `if (${BOOM}) { ${own()} ${another()} }\nprocess.stderr.write('a note\\n');`,
+      refuses: `if (${BOOM}) { ${own('deny')} process.stderr.write('${REFUSAL}\\na note\\n'); process.exit(2); }`,
+    },
+    events: oneEach('logs', 'refuses'),
+    cases: {
+      one: {
+        F01: (at) => NAMES('logs', asked(at('F01'), `r.guardLog.some((l) => l.rule === 'stand-rule')`), `expect: { due: 'would-deny' },`),
+        F02: (at) => NAMES('refuses', asked(at('F02'), `r.hooks.some((h) => h.stderr.includes('stand-rule missing'))`), `expect: { due: 'deny' },`),
+      },
+    },
+    contract: served({ F01: 'hook:logs', F02: 'hook:refuses' }),
+  });
+  ruleLists(k);
+  assert.deepEqual((await runFunctions(['F01', 'F02'], k.options)).lines, [...three('F01'), ...three('F02'), 'CASES 6/6']);
+  const given = (id) => lines(k.at(id)).map((line) => JSON.parse(line));
+  const saw = (rules, ...stderr) => ({ rules, stderr });
+  // The due input twice, then the quiet one and the skipped one, which starts no hook.
+  assert.deepEqual(given('F01'), [saw(['stand-rule', 'other-rule'], 'a note\n'), saw(['other-rule'], 'a note\n'), saw([], 'a note\n'), saw([])]);
+  assert.deepEqual(given('F02'), [saw(['stand-rule'], `${REFUSAL}\na note\n`), saw([], 'a note\n'), saw([], ''), saw([])]);
+});
+
+test('one rule: a case whose proof stays without its own rule fails, also when proof changes what it was given', async (t) => {
+  const other = 'task-close-check: other-rule missing: a file: run it';
+  const k = kit(t, {
+    hooks: {
+      both: `if (${BOOM}) { ${own()} ${another()} }`,
+      own: `if (${BOOM}) { ${own()} }`,
+      // Another hook with a rule of the same name.
+      other: `if (${BOOM}) { ${ruleLine('other-guard', 'stand-rule', 'said by another hook')} }`,
+      refusals: `if (${BOOM}) { ${own('deny')} ${another('deny')} process.stderr.write('${REFUSAL}\\n${other}\\n'); process.exit(2); }`,
+    },
+    events: { PreToolUse: [...oneEach('both', 'refusals').PreToolUse, { matcher: 'pair', run: ['own', 'other'] }] },
+    cases: {
+      one: {
+        F01: NAMES('both', WOULD_DENY),
+        F02: NAMES('own', WOULD_DENY, `tool: 'pair',`),
+        F03: NAMES('both', `(r) => { const found = r.guardLog.some((l) => l.verdict === 'would-deny'); r.guardLog.forEach((l) => { l.verdict = 'read'; }); r.guardLog.splice(0); return found; }`),
+        F04: NAMES('refusals', `(r) => { const found = r.hooks.some((h) => h.stderr.includes('task-close-check:')); r.hooks.forEach((h) => { h.stderr = ''; }); return found; }`),
+        // Its second look never answers.
+        F05: NAMES('both', `(r, s) => { if (s.asked) return new Promise(() => {}); s.asked = true; return r.guardLog.length > 0; }`),
+      },
+    },
+    contract: served({ F01: 'hook:both', F02: 'hook:own', F03: 'hook:both', F04: 'hook:refusals', F05: 'hook:both' }),
+  });
+  ruleLists(k);
+  const stays = (id) => `FAIL ${id} due: the proof stays without close-check/stand-rule`;
+  assert.deepEqual((await runFunctions(['F01', 'F02', 'F03', 'F04'], k.options)).lines, [
+    stays('F01'), 'ok F01 quiet', 'ok F01 skipped',
+    stays('F02'), 'ok F02 quiet', 'FAIL F02 skipped: the proof is there without own',
+    stays('F03'), 'ok F03 quiet', 'ok F03 skipped',
+    stays('F04'), 'ok F04 quiet', 'ok F04 skipped',
+    'CASES 7/12',
+  ]);
+  assert.deepEqual((await runFunctions(['F05'], { ...k.options, timeoutMs: 10_000 })).lines, [
+    'FAIL F05 due: timeout after 10 s in proof', 'ok F05 quiet', 'ok F05 skipped', 'CASES 2/3',
+  ]);
+});
+
+test('one rule: a rule in no list, or on a command or mod case, is refused before anything starts, and a rule that left no line fails', async (t) => {
+  const starts = (at) => `fs.appendFileSync(${json(at('started'))}, 'x\\n');`;
+  const unknown = { F01: 'close-check/absent', F02: 'absent/stand-rule', F03: 'constructor/name', F04: 'close-check/constructor', F05: 'stand-rule' };
+  const k = kit(t, {
+    hooks: {
+      guard: starts,
+      // Lines of another rule of the entry, and of a rule of that name of another entry.
+      silent: `if (${BOOM}) { ${another()} ${ruleLine('worker-report', 'stand-rule', 'of another entry')} }`,
+    },
+    scripts: { [SCRIPT]: starts },
+    events: { PreToolUse: [...BASH.PreToolUse, ...oneEach('silent').PreToolUse] },
+    cases: {
+      one: {
+        ...Object.fromEntries(Object.entries(unknown).map(([id, rule]) => [id, ENTRY(`rule: '${rule}',`)])),
+        F06: CALL(`rule: 'close-check/stand-rule',`),
+        F07: json({ mod: 'skills/fine', due: 'a', quiet: 'b', rule: 'close-check/stand-rule' }),
+        F08: NAMES('silent', WOULD_DENY),
+      },
+    },
+    contract: { ...called('F06'), ...served({ F07: 'mod:fine', F08: 'hook:silent' }) },
+  });
+  ruleLists(k);
+  standInMod(k.root, 'skills/fine', {});
+  standInHost(t, k);
+  const noList = (id) => failed(id, `refused: no list of ${k.at(RULE_LISTS)} holds the rule ${unknown[id]}`);
+  assert.deepEqual((await runFunctions([...Object.keys(unknown), 'F06', 'F07'], k.options)).lines, [
+    ...Object.keys(unknown).flatMap(noList),
+    ...failed('F06', 'refused: a command case takes no rule'),
+    ...failed('F07', 'refused: a mod case takes no rule'),
+    'CASES 0/21',
+  ]);
+  assert.equal(fs.existsSync(k.at('started')), false, 'something started');
+  assert.deepEqual((await runFunctions(['F08'], k.options)).lines, [
+    'FAIL F08 due: close-check/stand-rule left no line', 'ok F08 quiet', 'ok F08 skipped', 'CASES 2/3',
+  ]);
+  // With no file of lists, no list holds any rule.
+  fs.rmSync(k.at(RULE_LISTS));
+  assert.deepEqual((await runFunctions(['F01'], k.options)).lines, [...noList('F01'), 'CASES 0/3']);
+});
+
+test('one rule: a KAIZEN_ROOT inside the scratch folder reaches the hook, one that leads out is refused, and with none the hook sees none', async (t) => {
+  const root = (value) => `env: (s) => ({ KAIZEN_ROOT: ${value} }),`;
+  const refused = (at) => ({
+    F03: root(`s.home + '/../../elsewhere'`),
+    F04: root(`'../../elsewhere'`),
+    F05: `files: (s) => fs.symlinkSync(${json(at('outside'))}, path.join(s.home, 'link'), 'junction'), ${root(`path.join(s.home, 'link', 'sub')`)}`,
+    F06: root(json(at('outside'))),
+  });
+  const ids = Object.keys(refused(String));
+  const k = kit(t, {
+    // On the due input the hook says what it was given.
+    hooks: { guard: (at) => `fs.appendFileSync(${json(at('started'))}, 'x\\n');\nif (${BOOM}) process.stdout.write(process.env.KAIZEN_ROOT ?? 'none');` },
+    events: BASH,
+    cases: {
+      one: {
+        F01: ENTRY(`${root(`path.join(s.home, 'kaizen')`)} expect: {}, proof: (r, s) => r.hooks[0]?.stdout === path.join(s.home, 'kaizen'),`),
+        F02: ENTRY(`expect: {}, proof: (r) => r.hooks[0]?.stdout === 'none',`),
+        ...Object.fromEntries(ids.map((id) => [id, (at) => ENTRY(refused(at)[id])])),
+      },
+    },
+  });
+  fs.mkdirSync(k.at('outside'));
+  callerEnv(t, { KAIZEN_ROOT: k.at('caller') });
+  assert.deepEqual((await runFunctions(ids, k.options)).lines, [
+    ...ids.flatMap((id) => failed(id, 'refused: KAIZEN_ROOT points outside the scratch folder')),
+    'CASES 0/12',
+  ]);
+  assert.equal(fs.existsSync(k.at('started')), false, 'a hook started');
+  assert.deepEqual((await runFunctions(['F01', 'F02'], k.options)).lines, [...three('F01'), ...three('F02'), 'CASES 6/6']);
+});
+
+test('one rule: a case with no rule is asked once a case, and the folder that stands for the real home does not change with a case that sets KAIZEN_ROOT and names a rule', async (t) => {
+  const counted = (file, found) => `(r) => { fs.appendFileSync(${json(file)}, 'x\\n'); return ${found}; }`;
+  const k = kit(t, {
+    hooks: {
+      guard: GUARD,
+      logs: `${WRITES}
+const root = process.env.KAIZEN_ROOT;
+fs.mkdirSync(root, { recursive: true }); fs.writeFileSync(path.join(root, 'written-by-the-hook'), 'x');
+if (${BOOM}) { ${own()} }`,
+    },
+    events: { PreToolUse: [...BASH.PreToolUse, ...oneEach('logs').PreToolUse] },
+    cases: {
+      one: {
+        F01: (at) => ENTRY(`proof: ${counted(at('F01'), `r.hooks.some((h) => h.stdout.includes('deny'))`)},`),
+        F02: (at) => NAMES('logs', counted(at('F02'), `r.guardLog.some((l) => l.rule === 'stand-rule')`), `expect: { due: 'would-deny' }, env: (s) => ({ KAIZEN_ROOT: path.join(s.home, 'kaizen') }),`),
+      },
+    },
+    contract: served({ F02: 'hook:logs' }),
+  });
+  ruleLists(k);
+  const real = realHome(t, k);
+  callerEnv(t, { KAIZEN_ROOT: path.join(real, '.claude', 'kaizen') });
+  const before = snapshot(real);
+  assert.deepEqual((await runFunctions(['F01', 'F02'], k.options)).lines, [...three('F01'), ...three('F02'), 'CASES 6/6']);
+  assert.deepEqual(snapshot(real), before);
+  assert.equal(lines(k.at('F01')).length, 3);
+  assert.equal(lines(k.at('F02')).length, 4, 'the due case of a named rule is asked twice');
+});
