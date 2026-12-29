@@ -38,6 +38,7 @@ Pick one lane per request. Name it in one line before acting (`Kaizen: Answer`, 
 
 ## Planning gate (Item lane)
 - Clean goal: one sentence, what "done" means, what is out of scope, plus the owner's words verbatim.
+- Someone else's ticket: write its user story with acceptance criteria, mark what is assumed, and plan only after the owner confirms (`method/discovery.md`, User story). (not yet practiced)
 - Research before asking: the item folders (and the brain when one exists), code, read-only data, docs. Produce a business brief where every rule cites evidence (file:line, query and result, link).
 - Tag every claim in a plan, research or summary: `VERIFIED` (evidence, environment and date cited), `OWNER-SAID` (not yet verified), `ASSUMED`, `GAP`.
 - Gap register: question, why it matters, how to close it, which tasks it blocks. A plan with open blocking gaps is not approved.

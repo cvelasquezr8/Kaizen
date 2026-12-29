@@ -158,6 +158,29 @@ test('debugging: production failure points to the postmortem', () => {
   }
 });
 
+test('templates: story has its four sections', () => {
+  const ok = run(REPO);
+  assert.equal(ok.code, 0, ok.out);
+  assert.match(ok.out, /^PASS templates\/story\.md \| required headings present$/m);
+  assert.match(ok.out, /^PASS templates\/story\.md \| trigger equals CORE pointer row \|/m);
+  for (const h of ['Story', 'Acceptance criteria', 'Out of scope', 'Questions']) {
+    const r = run(root((d) => edit(d, 'templates/story.md', (t) => t.replace(`## ${h}\r\n`, ''))));
+    failsOnly(r, `FAIL templates/story.md | required headings present | ${h}`);
+  }
+});
+
+test('pins: a ticket story without its step or one of its rules fails', () => {
+  failsOnly(run(root((d) => edit(d, 'method/discovery.md', (t) => t.replace('## User story\r\n', '')))), 'FAIL method/discovery.md | required headings present | User story');
+  for (const [file, phrase] of [
+    ['method/discovery.md', 'The owner confirms the story before the plan is written; his own request gets no story'],
+    ['method/discovery.md', 'A criterion the ticket does not state is marked `[assumed]` and asked with a recommended answer'],
+    ['method/lanes.md', "A Change that starts from somebody else's ticket carries one story line and its criteria in the short plan"],
+  ]) {
+    const r = run(root((d) => edit(d, file, (t) => t.replaceAll(phrase, 'x'))));
+    failsOnly(r, `FAIL ${file} | decision phrases present | ${phrase}`);
+  }
+});
+
 test('pins: brain.md without the Gaps section fails the required headings check', () => {
   const r = run(root((d) => edit(d, 'method/brain.md', (t) => t.replace('## Gaps\r\n', ''))));
   failsOnly(r, 'FAIL method/brain.md | required headings present | Gaps');
