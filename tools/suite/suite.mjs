@@ -91,7 +91,7 @@ function interrupt() {
   process.exit(130);
 }
 
-// Runs node with args in the root. { code, timedOut, output }.
+// Runs node with args in the root. { code, signal, error, timedOut, output }; error is the code of a failed start.
 function runNode(args, { root, timeout }) {
   const env = { ...process.env, KAIZEN_ROOT: root };
   delete env.NODE_TEST_CONTEXT; // set inside a test run; a test runner that inherits it runs nothing or reports to that run, and exits 0
@@ -103,20 +103,29 @@ function runNode(args, { root, timeout }) {
     child.stderr?.setEncoding('utf8').on('data', (d) => { output += d; });
     if (!children.size) SIGNALS.forEach((signal) => process.once(signal, interrupt));
     children.add(child);
-    const end = (code) => {
+    let verdict; // the pending judgement of a run whose time is up
+    const end = (how) => {
       clearTimeout(timer);
+      clearImmediate(verdict);
       children.delete(child);
       if (!children.size) SIGNALS.forEach((signal) => process.off(signal, interrupt));
-      resolve({ code, timedOut, output });
+      resolve({ ...how, timedOut, output });
     };
+    // the process has exited and all it wrote has been read; a process it left behind may still hold a pipe open
+    const ended = () => (child.exitCode !== null || child.signalCode !== null) && child.stdout?.readableEnded && child.stderr?.readableEnded;
+    // A timer that comes due while this process is busy (a lease check is synchronous) runs before the events that happened
+    // meanwhile are read. One turn of the event loop reads them, so a run that ended inside its limit is not taken for a late one.
     const timer = setTimeout(() => {
-      timedOut = true;
-      killTree(child);
-      child.stdout?.destroy(); // a process the kill cannot reach may still hold a pipe open
-      child.stderr?.destroy();
+      verdict = setImmediate(() => {
+        if (ended()) return;
+        timedOut = true;
+        killTree(child);
+        child.stdout?.destroy(); // a process the kill cannot reach may still hold a pipe open
+        child.stderr?.destroy();
+      });
     }, timeout * 1000);
-    child.on('error', () => end(null));
-    child.on('close', end);
+    child.on('error', (e) => end({ code: null, error: e.code }));
+    child.on('close', (code, signal) => end({ code, signal }));
   });
 }
 
@@ -189,7 +198,12 @@ async function takeTurn(turn, file, root, running) {
 }
 
 const seconds = (since) => `${((Date.now() - since) / 1000).toFixed(1)}s`;
-const failure = (r, started, timeout) => (r.timedOut ? `timeout after ${timeout}s` : `exit ${r.code}, ${seconds(started)}`);
+// How a run that was not cut off ended: its exit code, or why it has none.
+const ending = (r) => {
+  if (r.error) return `could not start: ${r.error}`;
+  return r.signal ? `ended by ${r.signal}` : `exit ${r.code}`;
+};
+const failure = (r, started, timeout) => (r.timedOut ? `timeout after ${timeout}s` : `${ending(r)}, ${seconds(started)}`);
 
 // The end of what a failed run wrote, set apart from the lines of this runner.
 function printTail(output) {
@@ -282,7 +296,14 @@ async function main(argv) {
   const flaky = [];
   // Largest first when files share the time: size stands in for duration, needs no stored times, and on measured times ends within
   // 1% of the true longest-first order. The sort is stable, so files of one size stay in path order.
-  const size = (file) => fs.statSync(path.join(root, file), { throwIfNoEntry: false })?.size ?? 0; // one that is gone fails when run
+  // A file whose size cannot be read, whatever the reason, counts as empty and stays in the run: what is wrong with it shows when it runs.
+  const size = (file) => {
+    try {
+      return fs.statSync(path.join(root, file)).size;
+    } catch {
+      return 0;
+    }
+  };
   const order = args.jobs > 1 ? [...tests].sort((a, b) => size(b) - size(a)) : tests;
   const turn = { lease: null, needGb: NEED_GB + FILE_GB * (Math.min(args.jobs, tests.length) - 1) };
   try {
