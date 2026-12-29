@@ -136,14 +136,23 @@ function heavyProcs(command, tool) {
 // echo or printf only shows or writes. This reader is strict on purpose (shell-parse.mjs reads on over an open quote and keeps no
 // place in the text): when the shape is not sure, the whole command is searched.
 const OPERATOR = /&&|\|\||\|&|&>>|&>|<<<|<<-|<<|<>|<&|>>|>&|>\||[;&|<>\n]/y;
-const HEREDOC_TAG = /[ \t]*(?:'([^'\n]*)'|"([^"\\$`\n]*)"|\\?([\w.-]+))(?=[\s;&|<>]|$)/y;
+const HEREDOC_TAG = /[ \t]*(?:'([^'\n]*)'|"([^"\\$`\n]*)"|\\?([\w.-]+))(?=[ \t\n;&|<>]|$)/y;
 // Unquoted: a group or a substitution, $'..' and $"..", a "${...}" that may hold quotes, a carriage return, a PowerShell here-string.
 const UNSURE = /[()`\r]|\$['"]|\$\{(?!\w+\})|@['"]\n/y;
 const COMPOUND_WORD = /^(?:if|then|elif|else|fi|for|while|until|do|done|case|esac|function|select|coproc|time|exec|!|\{|\})$/;
 const FILE_OUTPUT = /^(?:>|>>|>\||&>|&>>)$/;
-const SUBSTITUTION = /\$\(|`|<\(/;
+const SUBSTITUTION = /\$\(|`|<\(|\$\{[\s|]/;
 
-const without = (text, spans) => [...spans].sort((a, b) => a[0] - b[0]).reduceRight((rest, [from, to]) => rest.slice(0, from) + rest.slice(to), text);
+// The text without these spans, which do not overlap, built in one forward pass.
+const without = (text, spans) => {
+  let at = 0;
+  let kept = '';
+  for (const [from, to] of [...spans].sort((a, b) => a[0] - b[0])) {
+    kept += text.slice(at, from);
+    at = to;
+  }
+  return kept + text.slice(at);
+};
 
 // The simple commands of a Bash text, or null when its shape is not sure.
 function bashCommands(text) {
@@ -273,14 +282,15 @@ function textSpans(text, { words, redirects, heredocs, piped }) {
   }
   if (!spans.length) return [];
   // A written file that the rest of the call names again may be run there.
-  const rest = without(text, [...spans, ...targets.map(({ from, to }) => [from, to])]).replace(/["']/g, '');
+  let rest; // built only for a written file: it costs the whole text
   for (const { value } of targets) {
     if (value.startsWith('/dev/')) {
       if (value === '/dev/null' || (shows && /^\/dev\/std(?:out|err)$/.test(value))) continue;
       return [];
     }
-    const base = value.split(/[\\/]/).pop();
+    const base = value.split(/[\\/]/).pop().replace(/["']/g, '');
     if (!base || /[$*?[{~]/.test(base)) return []; // the name is not known
+    rest ??= without(text, [...spans, ...targets.map(({ from, to }) => [from, to])]).replace(/["']|\\(?=\W)/g, '');
     if (new RegExp(`(?<![\\w.-])${base.replace(/[.+^|()\]}\\]/g, '\\$&')}(?![\\w.-])`, 'i').test(rest)) return [];
   }
   return spans;
@@ -288,9 +298,13 @@ function textSpans(text, { words, redirects, heredocs, piped }) {
 
 // The text of a Bash command in which the heavy words are searched.
 function searchedText(command) {
-  const commands = bashCommands(command);
-  if (!commands || commands.some(({ words }) => COMPOUND_WORD.test(words[0]?.value))) return command;
-  return without(command, commands.flatMap((one) => textSpans(command, one)));
+  try {
+    const commands = bashCommands(command);
+    if (!commands || commands.some(({ words }) => COMPOUND_WORD.test(words[0]?.value))) return command;
+    return without(command, commands.flatMap((one) => textSpans(command, one)));
+  } catch {
+    return command; // an error of the reader is a doubt too
+  }
 }
 
 const deadline = Date.now() + waitBudgetMs();

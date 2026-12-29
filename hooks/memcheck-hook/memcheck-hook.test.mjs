@@ -2104,3 +2104,59 @@ test('text only: a test after the text counts', (t) => {
   assert.match(reasonOf(r), /this work needs 100000 GB/);
   assert.doesNotMatch(reasonOf(r), /heavy processes at once/);
 });
+
+test('text only: a group, a second file and the edges of the reader', (t) => {
+  assertCases(t, true, [
+    // The pipe or the redirection belongs to the whole group.
+    '{ date; echo "npm test"; } | bash',
+    'for i in 1; do date; echo "npm test"; done | sh',
+    '(date; echo "npm test"; date) | bash',
+    'exec 3> t.log > run.fifo; echo "npm test"',
+    'coproc sh; echo "npm test" >&2',
+    // The end of a body: only the tag alone on its line, tabs only after <<-.
+    lines("cat > a.md <<'A'; cat > b.md <<'B'", 'x', 'A', 'y', 'B', 'npm test'),
+    lines("cat > n.md <<-'EOF'", 'npm test', '  EOF'),
+    lines('cat > n.md <<EOF', 'npm test', 'a \\', 'EOF', 'EOF'),
+    lines("cat > n.md <<'EOF'\r", 'text\r', 'EOF\r', 'npm test\r', 'EOF'),
+    lines("cat 3<<'EOF' > n.md", 'npm test', 'EOF'),
+    // The written file, named another way.
+    'echo "npm test" >| t.sh; bash t.sh',
+    'echo "npm test" &> t.sh; bash "t".sh',
+    'echo "npm test" > t.sh; bash T.SH',
+    'echo "npm test" <> t.txt',
+    // The written name, escaped or with a quote of its own.
+    lines("cat > my\\ t.sh <<'EOF'", 'npm test', 'EOF', 'bash my\\ t.sh'),
+    lines("cat > 'my t.sh' <<'EOF'", 'npm test', 'EOF', 'bash my\\ t.sh'),
+    'echo "npm test" > my\\ t.sh && bash my\\ t.sh',
+    lines("tee t\\(1\\).sh <<'EOF'", 'npm test', 'EOF', 'bash t\\(1\\).sh'),
+    'echo "npm test" > "it\'s.sh"; bash "it\'s.sh"',
+    // U+00A0 is part of a tag, so this is no sure shape.
+    lines('cat > a <<EOF\u00a0', 'x', 'EOF\u00a0', 'npm test', 'cat > b <<EOF', 'y', 'EOF'),
+    // A brace substitution runs a command in an unquoted body.
+    lines('cat > note.md <<EOF', '${ npm test; }', 'EOF'),
+    lines('cat > note.md <<EOF', '${| npm test; }', 'EOF'),
+    // A name too long to be searched for: the reader fails, so the whole command is searched.
+    `echo "a" > ${'a'.repeat(60000)}; npm test`,
+  ]);
+  assertCases(t, false, [
+    lines("cat > my\\ note.md <<'EOF'", 'npm test', 'EOF', 'ls'),
+    'echo "say \\"npm test\\" now"',
+    'echo a#b "npm test"',
+    'echo "npm test" > /dev/stderr',
+    'echo "npm test" > t.md; ls part.md t.md5',
+    lines("cat > a.md <<'A'; cat > b.md <<'B'", 'x', 'A', 'npm test', 'B'),
+    lines("cat > n.md <<'EOF'", '\tEOF', 'npm test', 'EOF'),
+    lines('cat > n.md <<\\EOF', '$(npm test)', 'EOF'),
+  ]);
+  // The time grows with the length, not with its square: thousands of shown lines answer like one.
+  const answeredIn = (count) => {
+    const command = lines(...Array(count).fill(`echo${' "a"'.repeat(30)}`), 'npm test');
+    const started = Date.now();
+    const r = run(bash(command), ['--need', '100000'], withEnv(freshHome(t), { KAIZEN_MEMCHECK_DEADLINE_MS: '0' }));
+    assert.match(reasonOf(r), /this work needs 100000 GB/, `${count} echo lines`);
+    return Date.now() - started;
+  };
+  const one = answeredIn(1);
+  const many = answeredIn(3300);
+  assert.ok(many < one + 5000, `${many} ms for 3,300 echo lines, ${one} ms for one`);
+});
