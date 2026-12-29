@@ -99,16 +99,22 @@ export const settingsText = (o) => `${JSON.stringify(o, null, 2)}\n`;
 // Copying Kaizen costs more than most tests do. A test that never writes, deletes or renames anything under its root, and runs
 // no git there, takes the one copy of its doctor kind; registerCleanup fails the file when a shared copy changed.
 const shared = new Map();
+// Content alone misses a file written again as it was, or made read-only, so each path also carries its mode and each file
+// its mtime. A folder's mtime moves whenever an entry comes or goes, which the entries themselves already show.
+const sharedSnap = (root) => Object.fromEntries(Object.entries(snap(root)).map(([k, content]) => {
+  const stat = fs.lstatSync(`${root}/${k}`);
+  return [k, `${content}:${stat.mode}${stat.isDirectory() ? '' : `:${stat.mtimeMs}`}`];
+}));
 export function sharedRoot({ doctor = 'stub' } = {}) {
   if (!shared.has(doctor)) {
     const root = fakeRoot({ doctor });
-    shared.set(doctor, { root, before: snap(root) });
+    shared.set(doctor, { root, before: sharedSnap(root) });
   }
   return shared.get(doctor).root;
 }
 // Every path of a shared copy that was added, removed or changed since the copy was made.
 const sharedChanges = () => [...shared.values()].flatMap(({ root, before }) => {
-  const now = snap(root);
+  const now = sharedSnap(root);
   return [...new Set([...Object.keys(before), ...Object.keys(now)])].filter((k) => before[k] !== now[k]).map((k) => `${root}/${k}`);
 });
 // Each test file passes its own `after`: the shared copies are checked and every scratch folder of the file is removed.

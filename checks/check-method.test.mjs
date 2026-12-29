@@ -407,8 +407,6 @@ test('reused copy: restore undoes every kind of change, so verify then finds no 
   const copy = remember(dir);
   // Twice: what one restore wrote back must be watched like what was there from the start.
   for (let round = 0; round < 2; round++) {
-    // File times move in ticks, so let one pass before the edit that puts the mtime back.
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
     const { atime, mtime } = fs.statSync(`${dir}/same-size`);
     write(dir, 'same-size', 'PRISTINE');
     fs.utimesSync(`${dir}/same-size`, atime, mtime);
@@ -428,5 +426,89 @@ test('reused copy: restore undoes every kind of change, so verify then finds no 
     assert.deepEqual(copy.verify(), []);
     assert.equal(fs.statSync(`${dir}/read-only`).mode & 0o222, 0, 'read-only again');
     assert.equal(fs.readFileSync(`${outside}/kept`, 'utf8'), 'outside\r\n', 'the link was removed, not followed');
+  }
+});
+
+const reusedDir = () => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-reused-')).replace(/\\/g, '/');
+  scratch.push(d);
+  return d;
+};
+
+test('reused copy: a link or a file put in place of the root is removed, and what a link points at is left as it was', () => {
+  const [dir, outside] = [reusedDir(), reusedDir()];
+  write(dir, 'folder/kept', 'pristine');
+  for (const f of ['precious', 'folder/kept']) write(outside, f, 'outside');
+  const held = () => fs.readdirSync(outside, { recursive: true }).map((n) => n.replace(/\\/g, '/')).sort()
+    .map((n) => [n, fs.statSync(`${outside}/${n}`).isDirectory() ? '' : fs.readFileSync(`${outside}/${n}`, 'utf8')]);
+  const before = held();
+  const copy = remember(dir);
+  for (const replace of [() => fs.symlinkSync(outside, dir, 'junction'), () => fs.writeFileSync(dir, 'a file now')]) {
+    fs.rmSync(dir, { recursive: true });
+    replace();
+    assert.deepEqual(copy.verify(), ['.']);
+    copy.restore();
+    assert.ok(fs.lstatSync(dir).isDirectory(), 'the root is a real folder again');
+    assert.deepEqual(copy.verify(), []);
+    assert.deepEqual(held(), before);
+  }
+});
+
+test('reused copy: an edit with the mtime put back, made right after the record or a restore, is undone', () => {
+  const dir = reusedDir();
+  const file = `${dir}/file`;
+  const edit = () => {
+    const { atime, mtime } = fs.statSync(file);
+    write(dir, 'file', 'PRISTINE');
+    fs.utimesSync(file, atime, mtime);
+  };
+  const missed = (copy) => {
+    edit();
+    copy.restore();
+    return fs.readFileSync(file, 'utf8') === 'pristine\r\n' ? 0 : 1;
+  };
+  let afterRecord = 0;
+  for (let i = 0; i < 30; i++) {
+    write(dir, 'file', 'pristine');
+    afterRecord += missed(remember(dir));
+  }
+  write(dir, 'file', 'pristine');
+  const copy = remember(dir);
+  let afterRestore = 0;
+  for (let i = 0; i < 30; i++) afterRestore += missed(copy);
+  assert.deepEqual({ afterRecord, afterRestore }, { afterRecord: 0, afterRestore: 0 });
+  // A restore with nothing to put back does not wait: a hundred waits would take two seconds.
+  copy.restore();
+  const started = Date.now();
+  for (let i = 0; i < 100; i++) copy.restore();
+  assert.ok(Date.now() - started < 1500, `100 restores with nothing to do took ${Date.now() - started} ms`);
+});
+
+test('reused copy: a changed mode of a folder or a file is reported and put back, and a folder that lost a permission is opened', () => {
+  const dir = reusedDir();
+  for (const f of ['read-only/kept', 'folder/kept', 'mode-only']) write(dir, f, 'pristine');
+  fs.chmodSync(`${dir}/read-only`, 0o555);
+  const modes = () => ['', 'read-only', 'read-only/kept', 'folder', 'folder/kept', 'mode-only'].map((n) => fs.statSync(`${dir}/${n}`).mode & 0o777);
+  const before = modes();
+  const copy = remember(dir);
+  try {
+    // A folder recorded as read-only is changed inside and is read-only again.
+    fs.chmodSync(`${dir}/read-only`, 0o755);
+    write(dir, 'read-only/kept', 'other');
+    write(dir, 'read-only/added', 'new');
+    fs.chmodSync(`${dir}/read-only`, 0o555);
+    write(dir, 'added/file', 'new');
+    fs.chmodSync(`${dir}/added`, 0o555);
+    write(dir, 'folder/kept', 'other');
+    fs.chmodSync(`${dir}/folder`, 0o000);
+    fs.chmodSync(`${dir}/mode-only`, 0o444);
+    fs.chmodSync(dir, 0o555);
+    assert.deepEqual(copy.verify(), ['.', 'added', 'added/file', 'folder', 'folder/kept', 'mode-only', 'read-only/added', 'read-only/kept']);
+    copy.restore();
+    assert.deepEqual(copy.verify(), []);
+    assert.deepEqual(modes(), before);
+  } finally {
+    // The scratch folder can only be removed when its folders may be written again.
+    for (const d of ['', 'read-only', 'folder', 'added']) if (fs.existsSync(`${dir}/${d}`)) fs.chmodSync(`${dir}/${d}`, 0o755);
   }
 });
