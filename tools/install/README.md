@@ -116,4 +116,4 @@ A second Claude profile for worker panes is installed with the same command and 
 - Removes exactly the deny rules the manifest records (`remove deny <rule>`).
 - Removes the manifest last. Backups stay in `kaizen/backups`.
 
-Test: `node --test tools/install/install.test.mjs` (a copy of Kaizen and a fresh target in temporary folders; never touches a real profile).
+Test: `node --test tools/install/install*.test.mjs` (a copy of Kaizen and a fresh target in temporary folders; never touches a real profile).
