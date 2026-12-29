@@ -34,7 +34,7 @@ export function fakeRoot({ doctor = 'stub' } = {}) {
   fs.mkdirSync(`${root}/checks`);
   if (doctor === 'real') {
     // The doctor loads the liveness check by path from the clone; a root without it would fail the doctor.
-    for (const f of ['doctor.mjs', 'liveness.mjs', 'liveness-scan.mjs', 'liveness-triggers.json', 'start-context.mjs']) fs.copyFileSync(`${REPO}/checks/${f}`, `${root}/checks/${f}`);
+    for (const f of ['doctor.mjs', 'liveness.mjs', 'liveness-scan.mjs', 'liveness-triggers.json', 'start-context.mjs', 'schedule.mjs', 'schedule.json']) fs.copyFileSync(`${REPO}/checks/${f}`, `${root}/checks/${f}`);
   } else write(`${root}/checks/doctor.mjs`, "console.log('doctor stub: nothing checked');\n");
   return root;
 }

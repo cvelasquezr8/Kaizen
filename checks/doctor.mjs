@@ -29,11 +29,14 @@
 // missing or cannot be loaded (a broken install).
 // `start-context` runs checks/start-context.mjs on the home (7-day window): OK inside the budget for what a session loads
 // before the first word, BROKEN over it, MISSING with no session to measure.
-// Exit:  1 any item BROKEN, else 5 when only required external tools are missing (besides liveness and start-context), else 4
-//        when liveness or start-context are the only BROKEN items (components not live, or sessions starting over budget: the
-//        install still succeeds), else 3 any item UNKNOWN, else 0. 2 for a usage error. KAIZEN_NODE_VERSION replaces the node
-//        version (tests only). Nothing is written to the profile (the guard smoke input runs in a temporary folder that is
-//        removed).
+// `schedule` runs checks/schedule.mjs from the Kaizen folder on the home: OK when every built scheduled function is in order,
+// BROKEN with one line per function that is not, UNKNOWN when its table cannot be read, BROKEN when the file is missing or
+// cannot be loaded (a broken install).
+// Exit:  1 any item BROKEN, else 5 when only required external tools are missing (besides liveness, start-context and schedule),
+//        else 4 when liveness, start-context or schedule are the only BROKEN items (components not live, sessions starting over
+//        budget, or scheduled functions not in order: the install still succeeds), else 3 any item UNKNOWN, else 0. 2 for a
+//        usage error. KAIZEN_NODE_VERSION replaces the node version (tests only). Nothing is written to the profile (the guard
+//        smoke input runs in a temporary folder that is removed).
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -72,8 +75,8 @@ const claude = path.join(home, '.claude');
 
 const results = [];
 // fn returns [status, detail, extra lines printed under the item, soft]; any error it throws (a file that cannot be read)
-// makes the item UNKNOWN. A soft BROKEN item alone exits 4 (true: liveness, start-context) or 5 ('required': a required tool
-// is absent), not 1.
+// makes the item UNKNOWN. A soft BROKEN item alone exits 4 (true: liveness, start-context, schedule) or 5 ('required': a
+// required tool is absent), not 1.
 function check(item, fn) {
   let r;
   try { r = fn(); } catch (e) { r = ['UNKNOWN', `cannot check: ${e.message}`]; }
@@ -477,9 +480,21 @@ check('liveness', () => {
   return [live.ok ? 'OK' : 'BROKEN', live.summary.replace(/^liveness: /, ''), extra, !live.ok];
 });
 
+// Loaded by path like the liveness check: the clone's script reads the clone's table.
+let schedule = null;
+let scheduleLoaded = 'missing';
+if (isFile(path.join(kaizen, 'checks', 'schedule.mjs'))) {
+  try { ({ schedule } = await import(pathToFileURL(path.join(kaizen, 'checks', 'schedule.mjs')).href)); } catch { scheduleLoaded = 'unloadable'; }
+}
+check('schedule', () => {
+  if (!schedule) return ['BROKEN', scheduleLoaded === 'missing' ? 'checks/schedule.mjs is missing from the Kaizen clone' : 'checks/schedule.mjs cannot be loaded'];
+  const { ok, summary, items } = schedule({ home });
+  return [ok ? 'OK' : 'BROKEN', summary, items.filter((i) => i.open).map((i) => i.line), !ok];
+});
+
 const printable = (l) => l.replace(/\p{Cc}/gu, '?');
 for (const r of results) console.log([`${r.status} ${r.item}: ${r.detail}`, ...r.extra].map(printable).join('\n'));
-// 5: a required external tool is absent and nothing else is hard-broken. 4: only liveness or the start context failed; the
-// components are not live yet or sessions start over budget, which is not a broken install, so the installer accepts it.
+// 5: a required external tool is absent and nothing else is hard-broken. 4: only liveness, the start context or the schedule
+// failed; components not live, sessions over budget or a function not run are no broken install, so the installer accepts it.
 const broken = results.filter((r) => r.status === 'BROKEN');
 process.exitCode = broken.some((r) => !r.soft) ? 1 : broken.some((r) => r.soft === 'required') ? 5 : broken.length ? 4 : results.some((r) => r.status === 'UNKNOWN') ? 3 : 0;

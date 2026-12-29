@@ -8,6 +8,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { enumerate } from './liveness.mjs';
+import { stateDir, writeResult } from './schedule.mjs';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..').replace(/\\/g, '/');
 const DOCTOR = `${REPO}/checks/doctor.mjs`;
@@ -37,7 +38,7 @@ function kaizenCopy() {
   if (!committed) {
     committed = tmp();
     for (const p of ['CORE.md', 'skills', 'agents', 'hooks', 'tools']) fs.cpSync(`${REPO}/${p}`, `${committed}/${p}`, { recursive: true });
-    for (const f of ['liveness.mjs', 'liveness-scan.mjs', 'liveness-triggers.json']) fs.cpSync(`${REPO}/checks/${f}`, `${committed}/checks/${f}`);
+    for (const f of ['liveness.mjs', 'liveness-scan.mjs', 'liveness-triggers.json', 'schedule.mjs', 'schedule.json']) fs.cpSync(`${REPO}/checks/${f}`, `${committed}/checks/${f}`);
     const git = (...a) => spawnSync('git', ['-C', committed, '-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', ...a], { stdio: 'ignore' });
     git('init', '-q'); git('add', '.'); git('commit', '-q', '-m', 'fixture');
   }
@@ -65,8 +66,16 @@ function profile(kaizen = REPO) {
   exceptAll(p);
   logInstructions(p, [{ session: SESSION, file: `${claude}/CLAUDE.md`, memoryType: 'User', loadReason: 'session_start' }]);
   writeSessions(p, 1, 1000);
+  writeSchedule(p);
   return p;
 }
+
+// A fresh result for every built function of the clone's table, so that a healthy profile has nothing late.
+const writeSchedule = (p) => {
+  for (const [id, e] of Object.entries(JSON.parse(fs.readFileSync(`${p.kaizen}/checks/schedule.json`, 'utf8')))) {
+    if (e.state === 'built') writeResult(p.home, { schema: 1, id, at: new Date().toISOString(), status: 'ok', summary: 'done', named: [], artifact: null });
+  }
+};
 
 // Recent main transcripts, one per session, each with a first model call of the given input tokens.
 const writeSessions = (p, count, tokens) => {
@@ -1375,4 +1384,67 @@ test('a name read from a config file is printed with each control character repl
   assert.equal(line(r, 'mcp-servers'), 'OK mcp-servers: del?csi?, engram, esc?[2Jbel?, line OK forged: yes (plugin servers are not listed)', r.out);
   assert.ok(liveLines(r).some((l) => l.includes(` liveness-${target}: `) && l.endsWith('(owner: T?[31mowner?OK forged: yes)')), r.out);
   assert.ok(!r.lines.some((l) => l.startsWith('OK forged')), r.out);
+});
+
+// ---- schedule ----
+// A clone whose table holds one built function and one that waits, so the line is tried whatever the shipped table holds.
+function scheduledCopy() {
+  const k = kaizenCopy();
+  w(`${k}/checks/schedule.json`, JSON.stringify({
+    F63: { name: 'daily memory backup', every: 'day', graceHours: 48, limitSeconds: 60, kind: 'job', state: 'built', command: ['tools/daily/backup-job.mjs'] },
+    F13: { name: 'weekly report', every: 'week', graceHours: 24, kind: 'report', state: 'waits' },
+  }));
+  return k;
+}
+const newHome = (p) => fs.rmSync(stateDir(p.home), { recursive: true });
+
+test('schedule: with every built function in order the line is OK with the summary and the exit is 0', () => {
+  const r = run(profile(scheduledCopy()));
+  assert.equal(line(r, 'schedule'), 'OK schedule: SCHEDULE OK 1', r.out + r.err);
+  assert.ok(!r.lines.some((l) => /^(NEVER|WAITS) /.test(l)), r.out);
+  assert.equal(r.code, 0, r.out);
+  assert.match(line(run(profile()), 'schedule') ?? '', /^OK schedule: SCHEDULE OK \d+$/);
+});
+
+test('schedule: a new home is the only failing check: BROKEN with the summary and the open lines, exit 4', () => {
+  const p = profile(scheduledCopy());
+  newHome(p);
+  const r = run(p);
+  assert.equal(line(r, 'schedule'), 'BROKEN schedule: SCHEDULE OPEN 1', r.out + r.err);
+  assert.equal(r.lines[r.lines.indexOf(line(r, 'schedule')) + 1], 'NEVER F63 daily memory backup', r.out);
+  assert.ok(!r.lines.some((l) => l.startsWith('WAITS ')), r.out);
+  assert.deepEqual(r.lines.filter((l) => l.startsWith('BROKEN')), [line(r, 'schedule')]);
+  assert.equal(r.code, 4, r.out);
+});
+
+test('schedule: an open function keeps exit 1 when another check fails hard', () => {
+  const p = profile(scheduledCopy());
+  newHome(p);
+  fs.rmSync(`${p.claude}/agents`, { recursive: true });
+  const r = run(p);
+  assert.match(line(r, 'schedule') ?? '', /^BROKEN schedule: /, r.out);
+  assert.equal(r.code, 1, r.out);
+});
+
+test('schedule: a missing checks/schedule.mjs, or one that cannot be loaded, is a failing doctor line and exits 1', () => {
+  const k = scheduledCopy();
+  const p = profile(k);
+  fs.rmSync(`${k}/checks/schedule.mjs`);
+  let r = run(p);
+  assert.equal(line(r, 'schedule'), 'BROKEN schedule: checks/schedule.mjs is missing from the Kaizen clone', r.out + r.err);
+  assert.equal(r.code, 1, r.out);
+  w(`${k}/checks/schedule.mjs`, 'not a module {');
+  r = run(p);
+  assert.equal(line(r, 'schedule'), 'BROKEN schedule: checks/schedule.mjs cannot be loaded', r.out + r.err);
+  assert.equal(r.code, 1, r.out);
+});
+
+test('schedule: a table that cannot be read is UNKNOWN, exit 3, and none of its text is printed', () => {
+  const k = scheduledCopy();
+  const p = profile(k);
+  w(`${k}/checks/schedule.json`, '{ "secret-word": ');
+  const r = run(p);
+  assert.match(line(r, 'schedule') ?? '', /^UNKNOWN schedule: cannot check: cannot read the schedule table /, r.out + r.err);
+  assert.ok(!r.out.includes('secret-word'), r.out);
+  assert.equal(r.code, 3, r.out);
 });

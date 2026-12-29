@@ -13,6 +13,7 @@ Read-only validators, no dependencies. Run each from the repo root with Node 20+
 | `start-context.mjs` | what every session loads before the first word stays inside its budget: the input tokens of the first model call of each main session of the last 7 days, median per surface (`claude-desktop` 90000, every other 75000; a surface with fewer than 5 sessions is shown, not judged; sessions started from another one, `entrypointInherited`, are left out); option `--home` (test: `node --test checks/start-context.test.mjs`) | `START-CONTEXT OK`; over budget prints `START-CONTEXT OVER` and exits 1; a usage error or a transcripts folder that cannot be listed exits 2 |
 | `liveness.mjs` | every Kaizen component is live: one line per component (OK, BROKEN, DORMANT, UNKNOWN, EXCEPTION), failing lines name their owner task from `~/.claude/kaizen/liveness-owners.json`; exceptions come only from `~/.claude/kaizen/liveness-exceptions.json` (component, a quoted owner sentence, an expiry date not before today; empty by default); options `--home --kaizen --items --since YYYY-MM-DD`, default window 7 days (test: `node --test checks/liveness.test.mjs`) | last line `liveness: N/M live, ...`, exit 1 on any BROKEN, DORMANT or UNKNOWN |
 | `liveness-scan.mjs` | the transcript scan behind `liveness.mjs`: one event per action from the profiles' `projects` folders (test: `node --test checks/liveness-scan.test.mjs`, `--self-test`) | `SELF-TEST OK` |
+| `schedule.mjs` | every built function of `schedule.json` ran in time: one line per function (OK, FOUND, FAILED, LATE, NEVER, WAITS), results read from `~/.claude/kaizen/state/schedule`; options `--home --ran` (test: `node --test checks/schedule.test.mjs`) | last line `SCHEDULE OK <n>` or `SCHEDULE RAN <n>`, exit 1 with `SCHEDULE OPEN <n>` |
 
 ```
 node checks/check-core.mjs --strict [root]
@@ -23,10 +24,11 @@ node checks/check-hooks.mjs [root]
 node checks/check-auditor-prompts.mjs [root]
 node checks/check-prompts.mjs [root] [--base <ref>] [--strict]
 node checks/start-context.mjs [--home <dir>]
+node checks/schedule.mjs [--home <dir>] [--ran]
 ```
 `check-core.mjs`, `check-method.mjs`, `check-hooks.mjs`, `check-auditor-prompts.mjs` and `check-prompts.mjs` take an optional positional repo root; it wins over `KAIZEN_ROOT`.
 Each other check exits 1 and prints a FAIL line on any failed check. `check-hooks.mjs` exits 3 when `hooks/settings.snippet.json` cannot be read.
-`doctor.mjs` runs `liveness.mjs` as its `liveness` line and `start-context.mjs` as its `start-context` line (`MISSING` with no session to measure): exit 4 when only liveness or the start context failed (any other BROKEN item keeps exit 1; 4 wins over 3), and `tools/install/install.mjs` treats 4 like 3 (install exit 0, lines printed). A missing `checks/liveness.mjs` is an ordinary BROKEN line (exit 1). No hook reads the liveness result.
+`doctor.mjs` runs `liveness.mjs` as its `liveness` line, `start-context.mjs` as its `start-context` line (`MISSING` with no session to measure) and `schedule.mjs` as its `schedule` line: exit 4 when only liveness, the start context or the schedule failed (any other BROKEN item keeps exit 1; 4 wins over 3), and `tools/install/install.mjs` treats 4 like 3 (install exit 0, lines printed). A missing `checks/liveness.mjs` or `checks/schedule.mjs` is an ordinary BROKEN line (exit 1). No hook reads the liveness result.
 
 `doctor.mjs` also prints `OK mcp-servers: <names>`: the names of the MCP servers in `<home>/.claude.json` (and `<dir>/.mcp.json` with `--project <dir>`), sorted, never a value; plugin servers are not listed. It is informational and changes no exit code; a file that cannot be read is named on the line.
 
