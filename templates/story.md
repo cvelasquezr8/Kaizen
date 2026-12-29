@@ -7,7 +7,7 @@ As <who>, I want <what>, so that <what for>.
 A part the ticket lacks says `not said` and is asked.
 
 ## Acceptance criteria
-A line gets no `Confirmed:` before the owner answers; ids are never reused.
+A line gets no `Confirmed:` before the owner answers; ids are never reused. A rejected criterion loses its line: say it under Out of scope in words that do not start with its id.
 
 - AC1 [ticket] <what is seen when it works>. Confirmed: <who> <YYYY-MM-DD>.
 - AC2 [assumed] <what is seen when it works>. Confirmed: <who> <YYYY-MM-DD>.

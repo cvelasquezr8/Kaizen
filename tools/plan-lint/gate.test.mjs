@@ -1648,3 +1648,14 @@ test('criterion line: AC2a is reported, not read as AC2', () => {
   const plan = withCriteria([inPlan('AC1'), inPlan('AC2').replace('AC2', 'AC2a')]);
   only(judged(plan), 'criterion-unsourced', at(plan, '- AC2a'), 'AC2a looks like a criterion');
 });
+
+test('criterion line: two stories that both start at AC1 use an id twice', () => {
+  const plan = withCriteria([inPlan('AC1')], mut('Story: story.md', 'Story: a/story.md, b/story.md', HEADED));
+  only(judged(plan, { 'a/story.md': DOC, 'b/story.md': DOC }), 'criterion-unsourced', at(plan, '- AC1'), 'AC1 is used twice');
+});
+
+test('criterion line: a rejected criterion stays out of the plan when Out of scope says it in words', () => {
+  const rejected = (line) => ({ 'story.md': storyDoc(crit('AC1'), '', '## Out of scope', line) });
+  only(judged(COVERED, rejected('- AC2 [assumed] x.')), 'story-no-criteria', at(COVERED, 'Story:'), 'AC2');
+  assert.deepEqual(judged(COVERED, rejected('- An empty header in the export (was AC2) is not wanted.')), []);
+});

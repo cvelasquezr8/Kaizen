@@ -17,7 +17,7 @@ Method: `method/planning.md`; templates: `templates/tasks.md`, `templates/audit.
 
 Fixed order, stable content first, growing log last:
 
-1. Header, five lines: goal; branch; delivery strategy and test runner; the line `Worker setting: declared`, written exactly so; then one line `Production code: yes` or `Production code: no`. Yes means code that runs for the project's users or services; tests, docs, config and Kaizen's own method, hooks and tools are no. A plan made from someone else's ticket adds the optional header line `Story: story.md` (`method/discovery.md`, User story).
+1. Header, five lines: goal; branch; delivery strategy and test runner; the line `Worker setting: declared`, written exactly so; then one line `Production code: yes` or `Production code: no`. Yes means code that runs for the project's users or services; tests, docs, config and Kaizen's own method, hooks and tools are no. A plan made from someone else's ticket adds the header line `Story: story.md` (`method/discovery.md`, User story).
 2. `## Specs`: numbered `S1`..`Sn`. Quote the user's exact strings, error messages and examples verbatim, never summarized. Add no requirement the user did not ask for; mark assumptions as assumptions. With a story, put each criterion line under its spec, same id and wording as the story, plus `Validator: T<n>`.
 3. `## Risks`: risks, pre-mortem answers (assume the plan failed; why?), rollback per high task.
 4. `## Tasks`: the task table (`templates/tasks.md`): columns Task, State, Validator, Expected, Files, Detail, Updated. Detail is `S#; worker sonnet/high (or inline); depends on Tn; risk <flag>; commit or RED/GREEN evidence`.
@@ -28,7 +28,7 @@ A production plan fills `## Failure and logs` after Specs: one row per failure p
 
 The document is the source of truth; `STATUS.md` and `AUDIT.md` (`table-tasks`, `table-audit`) are views copied from its tables. Update the document first.
 
-A requirement change appends its verbatim Log entry, rewrites only the affected `S#`, and reopens only the linked task.
+A requirement change appends its verbatim Log entry, rewrites only the affected `S#`, and reopens only the linked task. A changed ticket goes back to `method/discovery.md`, User story, first: the changed criteria lose `Confirmed:` in the story and in the plan, and no spec or task is rewritten before the owner answers.
 
 When a memory tool exists, mirror the document under topic `odd/<feature-name>/tasks` at each task transition.
 

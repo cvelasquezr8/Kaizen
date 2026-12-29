@@ -32,9 +32,10 @@ Each step ends on its check. Do not start the next step before the check holds.
 ### 1a. Someone else's ticket
 Only when the work starts from a ticket someone else wrote; skip it for the owner's own request. Rules: `method/discovery.md`, User story.
 - Copy the ticket to `ticket.md` in the item folder. Copy `templates/story.md` to `story.md` there, fill it, and tag each criterion with its source.
-- Ask what the ticket does not say in the first question round (step 6), each question with a recommended answer.
+- Several tickets: one folder each (`method/discovery.md`, User story).
+- Ask what the ticket does not say, each question with a recommended answer. A missing who or what for goes in the first question round (step 6) with its recommended answer, also when step 6 would leave that question open. Look up what a source can answer (step 2); a question that depends on an answer or on a fact waits for a later round.
 - Wait for the owner to confirm the story before `writing-plans`.
-- Check: `story.md` has a source tag on every criterion and a Questions row for everything the ticket does not say.
+- Check: `story.md` has a source tag on every criterion and a Questions row for every decision the ticket leaves open.
 
 ### 2. Research first, in this order
 Stop at the first level that answers the question. Record every source next to its finding.
