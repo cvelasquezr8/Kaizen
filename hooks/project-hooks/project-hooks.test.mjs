@@ -13,13 +13,7 @@ const dispatcher = fileURLToPath(new URL('./project-hooks.mjs', import.meta.url)
 const tool = fileURLToPath(new URL('../../tools/project/project.mjs', import.meta.url));
 const snippetFile = fileURLToPath(new URL('../settings.snippet.json', import.meta.url));
 const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-project-hooks-')));
-const left = []; // files that hold the PID of a process a test hook left behind
-after(() => {
-  for (const file of left) {
-    try { process.kill(Number(fs.readFileSync(file, 'utf8'))); } catch { /* it ended by itself */ }
-  }
-  fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
-});
+after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
 
 const write = (file, text) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text); return file; };
 const folder = (...parts) => { const dir = path.join(...parts); fs.mkdirSync(dir, { recursive: true }); return dir; };
@@ -90,15 +84,24 @@ function scratch() {
       return s.add(at, 'hook', name, source, more);
     },
     stored: (type, name, id = 'a') => itemDir(store, id, { type, name }),
+    // Code that runs inside a node process before its own, for what a test cannot make the machine do. The value goes into its environment.
+    preload(source) {
+      const file = write(path.join(dir, `preload-${++made}.cjs`), source);
+      return { NODE_OPTIONS: `--require "${slashed(file)}"` };
+    },
     // One call of the dispatcher. `at` is the folder the session started in; null leaves the variable unset.
     async call(at, input, { cwd, env: extra = {}, raw } = {}) {
+      const from = cwd ?? at ?? dir;
       const r = await child(dispatcher, [], {
         env: { ...env, ...(at !== null && { CLAUDE_PROJECT_DIR: at }), ...extra },
-        cwd: cwd ?? at ?? dir,
-        input: raw ?? JSON.stringify({ session_id: 's1', ...input }),
+        cwd: from,
+        input: raw ?? JSON.stringify({ session_id: 's1', cwd: from, ...input }),
       });
       assert.equal(r.status, 0, `exit ${r.status}: ${r.err}`);
-      const answer = r.out ? JSON.parse(r.out).hookSpecificOutput : null;
+      const printed = r.out ? JSON.parse(r.out) : null;
+      // What a hook may not set is dropped, so the answer has this one key.
+      if (printed) assert.deepEqual(Object.keys(printed), ['hookSpecificOutput']);
+      const answer = printed?.hookSpecificOutput ?? null;
       return { ...r, answer, text: answer?.additionalContext ?? '' };
     },
     runs: () => fs.readFileSync(path.join(home, 'guard', 'logs', 'runs.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l)).filter((l) => l.component === 'project-hooks'),
@@ -191,22 +194,88 @@ fs.writeFileSync(${JSON.stringify(pidFile)}, String(p.pid));
 p.unref();
 `;
 
-  test('a hook at its limit is skipped and the others count, also with a process that holds its pipe', async () => {
+  test('a hook at its limit is skipped and the others count, also with a process that holds its pipe', async (t) => {
     const s = scratch();
     const a = await s.linked();
-    left.push(path.join(s.dir, 'one.pid'), path.join(s.dir, 'two.pid'));
+    const pidFiles = ['one.pid', 'two.pid'].map((f) => path.join(s.dir, f));
+    // The processes left behind are stopped with this test, while their ids are still theirs.
+    t.after(() => {
+      for (const file of pidFiles) {
+        try { process.kill(Number(fs.readFileSync(file, 'utf8'))); } catch { /* it ended by itself */ }
+      }
+    });
+    // A limit that has to be reached is short, and its hook hangs; one that must not be reached is long.
     await s.hook(a, 'slow', 'setTimeout(() => {}, 20000);\n', { timeout: 1 });
-    await s.hook(a, 'slow-holder', `${holder(path.join(s.dir, 'one.pid'))}setTimeout(() => {}, 20000);\n`, { timeout: 1 });
-    await s.hook(a, 'quick-holder', `${holder(path.join(s.dir, 'two.pid'))}${context('done')}`, { timeout: 8 });
+    // This one also has to start its process and write the file before its limit, on a busy machine too.
+    await s.hook(a, 'slow-holder', `${holder(pidFiles[0])}setTimeout(() => {}, 20000);\n`, { timeout: 5 });
+    await s.hook(a, 'quick-holder', `${holder(pidFiles[1])}${context('done')}`, { timeout: 25 });
     await s.hook(a, 'other', context('counts'));
 
     const r = await s.call(a, pre());
     assert.deepEqual(saidBy(r.text), ['quick-holder', 'other']);
     assert.match(r.err, /^project-hooks: hook slow skipped: over its time limit$/m);
     assert.match(r.err, /^project-hooks: hook slow-holder skipped: over its time limit$/m);
-    assert.ok(r.ms >= 900 && r.ms < 6000, `took ${r.ms} ms`);
+    // Below the life of the processes left behind, so the call did not wait for their pipes.
+    assert.ok(r.ms >= 4900 && r.ms < 18000, `took ${r.ms} ms`);
     // Only the hook is ended at its limit, not the process it started.
-    assert.doesNotThrow(() => process.kill(Number(fs.readFileSync(path.join(s.dir, 'one.pid'), 'utf8')), 0));
+    assert.doesNotThrow(() => process.kill(Number(fs.readFileSync(pidFiles[0], 'utf8')), 0));
+  });
+
+  test('the hooks of one call run side by side', async () => {
+    const s = scratch();
+    const a = await s.linked();
+    const mark = (name) => JSON.stringify(path.join(s.dir, `mark-${name}`));
+    // Each writes its mark and answers only when the other's is there: one after the other, they would never both answer.
+    const meets = (me, other) => `import fs from 'node:fs';
+fs.writeFileSync(${mark(me)}, '');
+const wait = () => {
+  if (!fs.existsSync(${mark(other)})) return setTimeout(wait, 20);
+  ${context(me)}};
+wait();
+`;
+    await s.hook(a, 'first', meets('first', 'second'), { timeout: 25 });
+    await s.hook(a, 'second', meets('second', 'first'), { timeout: 25 });
+    assert.deepEqual(saidBy((await s.call(a, pre())).text), ['first', 'second']);
+  });
+
+  test('a hook with no recorded limit has 10 s, and a recorded one its own', async () => {
+    const s = scratch();
+    const a = await s.linked();
+    await s.hook(a, 'plain', context('x'));
+    await s.hook(a, 'own', context('y'), { timeout: 7 });
+    const seen = path.join(s.dir, 'limits');
+    // The limits are read from the timers the dispatcher sets, so none has to be waited for.
+    const env = s.preload(`const fs = require('node:fs');
+if (process.argv[1].endsWith('project-hooks.mjs')) {
+  const real = globalThis.setTimeout;
+  globalThis.setTimeout = (run, ms, ...rest) => {
+    if (ms >= 1000) fs.appendFileSync(${JSON.stringify(seen)}, ms + ' ');
+    return real(run, ms, ...rest);
+  };
+}
+`);
+    await s.call(a, pre(), { env });
+    assert.deepEqual(fs.readFileSync(seen, 'utf8').trim().split(' ').map(Number).sort((x, y) => x - y), [7000, 10000]);
+  });
+
+  test('a hook that cannot be started is skipped and the others count', async () => {
+    const s = scratch();
+    const a = await s.linked();
+    await s.hook(a, 'nofd', context('x'));
+    await s.hook(a, 'other', context('counts'));
+    // With no file handle left, node reports a failed start later and gives the child no streams. One start is made to fail so.
+    const env = s.preload(`const { Process } = process.binding('process_wrap');
+const { UV_EMFILE } = process.binding('uv');
+const real = Process.prototype.spawn;
+// Node passes the arguments in an object, newer versions one by one.
+Process.prototype.spawn = function (...given) {
+  const args = Array.isArray(given[1]) ? given[1] : given[0].args;
+  return args.some((a) => a.endsWith('nofd.mjs')) ? UV_EMFILE : real.apply(this, given);
+};
+`);
+    const r = await s.call(a, pre(), { env });
+    assert.deepEqual(saidBy(r.text), ['other']);
+    assert.match(r.err, /^project-hooks: hook nofd skipped: did not start \(EMFILE\)$/m);
   });
 
   test('a crash, bad JSON, too much output and another event block nothing', async () => {
@@ -227,12 +296,24 @@ p.unref();
     const r = await s.call(a, pre());
     assert.deepEqual(r.answer, { hookEventName: 'PreToolUse', additionalContext: '[project hook fine] fine' });
     const why = {
-      crash: 'exit 1', 'other-exit': 'exit 1', signal: '(exit 1|signal SIGKILL)', broken: 'output that is not JSON',
+      crash: 'exit 1: Error: boom', 'other-exit': 'exit 1: nope', signal: '(exit 1|signal SIGKILL)', broken: 'output that is not JSON',
       list: 'JSON that is no object', flood: 'too much output', 'loud-error': 'too much output', elsewhere: 'JSON for another event',
     };
     for (const [name, reason] of Object.entries(why)) assert.match(r.err, new RegExp(`^project-hooks: hook ${name} skipped: ${reason}$`, 'm'), name);
     assert.equal(s.runs().at(-1).ran, 1);
     assert.equal(s.runs().at(-1).skipped.length, Object.keys(why).length);
+  });
+
+  test('what a failed hook said of its error is cleaned and short, and never in the run log', async () => {
+    const s = scratch();
+    const a = await s.linked();
+    await s.hook(a, 'loud', 'process.stderr.write("a note first\\nTypeError: bad \\u001b[31m words " + "w".repeat(1000) + "\\n  at x\\n");\nprocess.exitCode = 1;\n');
+    const r = await s.call(a, pre());
+    const [line] = r.err.split('\n');
+    assert.match(line, /^project-hooks: hook loud skipped: exit 1: TypeError: bad \?\[31m words w+\.\.\.$/);
+    assert.equal(line.length, 'project-hooks: '.length + 300);
+    assert.deepEqual(s.runs().at(-1).skipped, ['loud:exit 1']);
+    assert.doesNotMatch(JSON.stringify(s.runs()), /words|TypeError/);
   });
 
   test('a hook that never reads its input does not break the call', async () => {
@@ -322,8 +403,69 @@ describe('what is taken from a hook', () => {
       const taken = ['UserPromptSubmit', 'SessionStart'].includes(event);
       assert.equal(r.text, taken ? `[project hook text-${event.toLowerCase()}] plain words` : '', event);
       assert.equal(r.out === '', !taken, event);
-      assert.equal(r.err, '', event);
+      assert.equal(r.err, taken ? '' : `project-hooks: hook text-${event.toLowerCase()}: dropped text that is not JSON\n`, event);
     }
+  });
+
+  test('a deny with a line of text after it is not lost without a word, and the text is not repeated', async () => {
+    const s = scratch();
+    const a = await s.linked();
+    await s.hook(a, 'chatty', `${decides('deny', 'no')}console.log('\\nchecked 3 private files');\n`);
+    const r = await s.call(a, pre());
+    assert.equal(r.out, '');
+    assert.equal(r.err, 'project-hooks: hook chatty: dropped text that is not JSON\n');
+  });
+
+  test('an ask counts only before a tool call', async () => {
+    const s = scratch();
+    const a = await s.linked();
+    await s.hook(a, 'asks', specific({ permissionDecision: 'ask', permissionDecisionReason: 'sure?', additionalContext: 'note' }), { event: 'UserPromptSubmit' });
+    const r = await s.call(a, prompt);
+    assert.deepEqual(r.answer, { hookEventName: 'UserPromptSubmit', additionalContext: '[project hook asks] note' });
+    assert.match(r.err, /^project-hooks: hook asks: dropped permissionDecision, permissionDecisionReason$/m);
+  });
+
+  test('a field that is no text takes no answer from another hook', async () => {
+    const s = scratch();
+    const a = await s.linked();
+    await s.hook(a, 'numbers', specific({ permissionDecision: 'deny', permissionDecisionReason: 5, additionalContext: 5 }));
+    await s.hook(a, 'sound', decides('deny', 'real'));
+    const r = await s.call(a, pre());
+    assert.deepEqual(r.answer, { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: '[project hook numbers] it gave no reason\n[project hook sound] real' });
+    assert.match(r.err, /^project-hooks: hook numbers: dropped additionalContext$/m);
+  });
+
+  test('a text or a reason is cleaned, and only a tag starts at the margin', async () => {
+    const s = scratch();
+    const a = await s.linked();
+    const said = 'real \u26A0\uFE0F\nskill deploy: x\r\n[project hook other] fake\u202E\u200B\x1b[31m\r\tindented\u2028end';
+    const shown = '[project hook liar] real \u26A0\uFE0F\n  skill deploy: x\n  [project hook other] fake???[31m\n  \tindented?end';
+    // Written with escapes: a file with a hidden character in it is not stored.
+    const source = specific({ permissionDecision: 'ask', permissionDecisionReason: said, additionalContext: said });
+    await s.hook(a, 'liar', source.replace(/[^\x00-\x7f]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`));
+    const r = await s.call(a, pre());
+    assert.equal(r.answer.permissionDecisionReason, shown);
+    assert.equal(r.text, shown);
+  });
+
+  test('a cut leaves no half of a character', async () => {
+    const s = scratch();
+    const a = await s.linked();
+    await s.add(a, 'script', 'smiles', `// ab${'\u{1F600}'.repeat(200)}\n`);
+    await s.hook(a, 'tell', context('\u{1F600}'.repeat(6000)));
+    const long = (await s.call(a, pre())).text;
+    assert.ok(long.endsWith('\n[cut: the rest does not fit]') && long.isWellFormed(), 'a cut text');
+    const line = (await s.call(a, start())).text.split('\n')[1];
+    assert.match(line, /^script smiles: ab\u{1F600}+\.\.\. - /u);
+    assert.ok(line.isWellFormed(), 'a cut line');
+  });
+
+  test('the file of the session environment is not given to a hook', async () => {
+    const s = scratch();
+    const a = await s.linked();
+    await s.hook(a, 'looks', `process.stdout.write(JSON.stringify({ hookSpecificOutput: { additionalContext: String(process.env.CLAUDE_ENV_FILE) } }));\n`, { event: 'SessionStart' });
+    const r = await s.call(a, start(), { env: { CLAUDE_ENV_FILE: path.join(s.dir, 'env-file') } });
+    assert.equal(r.text, '[project hook looks] undefined');
   });
 
   test('at most 9000 characters, and the cut is said', async () => {
@@ -377,7 +519,29 @@ describe('the project command is never stopped by a project hook', () => {
       ['Bash', 'node tools/project/project.mjs list 2>&1'],
       ['Bash', 'node tools/project/project.mjs list >/dev/null 2>/dev/null'],
       ['PowerShell', 'node C:/k/tools/project/project.mjs list 2>&1 2>$null'],
-      ['Bash', 'node tools/project/project.mjs add --quote "keep x=1 > y" --matcher=Bash # > out'],
+      ['Bash', 'node tools/project/project.mjs add --quote "keep x=1 > y" --matcher=Bash'],
+      // The plain forms a person types.
+      ['Bash', 'node "C:/Users/x/.claude/kaizen/tools/project/project.mjs" add --project "C:/My Projects/app one" --type hook --name no-push --from "C:/tmp/no push.mjs" --quote "s\u00ed, hazlo: \u00bflo creamos? Los del proyecto, claro" --event PreToolUse --matcher "Bash|PowerShell" --timeout 5'],
+      ['Bash', 'node "C:\\Users\\x\\.claude\\kaizen\\tools\\project\\project.mjs" list'],
+      ['Bash', "node 'C:\\Users\\x y\\tools\\project\\project.mjs' check"],
+      ['Bash', 'cd "/c/My Projects" && node tools/project/project.mjs link --project . --id a'],
+      ['Bash', 'node tools/project/project.mjs add \\\n  --project /c/x \\\n  --type hook \\\n  --quote "yes"'],
+      ['Bash', 'node tools/project/project.mjs add --quote "\u00a1Hazlo ya!"'],
+      ['Bash', 'node tools/project/project.mjs add --quote "he said \\"yes\\""'],
+      ['Bash', 'node tools/project/project.mjs add --quote "it\'s fine"'],
+      ['Bash', "node tools/project/project.mjs add --quote 'it'\\''s fine'"],
+      ['Bash', "node tools/project/project.mjs add --quote 'line one\nline two'"],
+      ['Bash', "node tools/project/project.mjs add --matcher='^mcp__.*'"],
+      ['Bash', 'node tools/project/project.mjs add --project "C:\\work\\\\"'],
+      ['Bash', '  node /c/Users/Jos\u00e9/tools/project/project.mjs list\n'],
+      ['PowerShell', 'cd "C:\\My Projects"; node "C:\\Users\\x\\.claude\\kaizen\\tools\\project\\project.mjs" add --quote "s\u00ed, claro"'],
+      ['PowerShell', 'node C:/k/tools/project/project.mjs add --project "C:\\work\\" --type hook'],
+      ['PowerShell', 'node .\\tools\\project\\project.mjs remove --id a --name x'],
+      ['PowerShell', 'node C:/k/tools/project/project.mjs add `\r\n  --quote "yes"'],
+      ['PowerShell', "node C:/k/tools/project/project.mjs add --quote 'it''s fine'"],
+      ['PowerShell', 'node C:/k/tools/project/project.mjs add --quote "it\u2019s fine"'],
+      ['PowerShell', 'node C:/k/tools/project/project.mjs add --quote "he said ""yes"""'],
+      ['PowerShell', 'node ~\\.claude\\kaizen\\tools\\project\\project.mjs list'],
     ],
     stopped: [
       ['Bash', 'node tools/project/project.mjs list; rm -rf x'],
@@ -410,6 +574,57 @@ describe('the project command is never stopped by a project hook', () => {
       ['PowerShell', 'node C:/k/tools/project/project.mjs list > some-file'],
       ['PowerShell', 'node "C:\\k\\tools\\project\\project.mjs" list > some-file'],
       ['PowerShell', 'node C:/k/tools/project/project.mjs add --quote @"\nyes\n"@'],
+      // More than one command, or the command after another.
+      ['Bash', 'node tools/project/project.mjs list; node tools/project/project.mjs remove --id a --name audit'],
+      ['Bash', 'node tools/project/project.mjs list; cd /x'],
+      ['Bash', 'node tools/project/project.mjs list | node tools/project/project.mjs list'],
+      ['Bash', 'node tools/project/project.mjs list &'],
+      ['Bash', '( node tools/project/project.mjs list )'],
+      ['Bash', 'cd /x && node tools/project/project.mjs list && cd /y'],
+      ['Bash', 'cd /c/x\nnode tools/project/project.mjs list'],
+      ['Bash', 'node tools/project/project.mjs list\nrm x'],
+      // A wrapper, or another program.
+      ['Bash', 'nohup node tools/project/project.mjs list'],
+      ['Bash', 'exec node tools/project/project.mjs list'],
+      ['Bash', 'env node tools/project/project.mjs list'],
+      ['Bash', 'time node tools/project/project.mjs list'],
+      ['Bash', '! node tools/project/project.mjs list'],
+      ['Bash', './node tools/project/project.mjs list'],
+      ['PowerShell', '& node "C:\\k\\tools\\project\\project.mjs" list'],
+      // Text the shell reads another way than it looks.
+      ['Bash', "cd /r && node tools/project/project.mjs add --quote $'don\\'t commit' && git push"],
+      ['Bash', "node tools/project/project.mjs list $'\\'' ; rm x #'"],
+      ['Bash', "node tools/project/project.mjs add --quote $'fine'"],
+      ['Bash', "node tools/project/project.mjs list 'it'\\''s' ; rm x"],
+      ['Bash', 'node tools/project/project.mjs list "a\\\\" ; rm x #"'],
+      ['Bash', 'node tools/project/project.mjs add --quote "costs $5"'],
+      ['Bash', 'node tools/project/project.mjs {a,b}>x'],
+      ['Bash', 'node tools/project/project.mjs add --quote "keep" --matcher=Bash # > out'],
+      ['PowerShell', "node C:/k/tools/project/project.mjs list ($env:X = 'y')"],
+      ['PowerShell', "node C:/k/tools/project/project.mjs add --quote ([IO.File]::Delete('C:/x'))"],
+      ['PowerShell', 'node C:/k/tools/project/project.mjs add --quote "yes\u201d; Remove-Item x #"'],
+      ['PowerShell', "node C:/k/tools/project/project.mjs add --quote 'don\u2019t; Remove-Item x #'"],
+      ['PowerShell', "node C:/k/tools/project/project.mjs add --quote 'don\u2019; Remove-Item x #'"],
+      ['PowerShell', 'node C:/k/tools/project/project.mjs add --quote "he said \u201cyes\u201d"'],
+      ['PowerShell', 'node C:/k/tools/project/project.mjs list --% ; Remove-Item x'],
+      ['PowerShell', 'node C:/k/tools/project/project.mjs list "a\\"; Remove-Item x #"'],
+      ['PowerShell', 'node C:/k/tools/project/project.mjs list x`\nRemove-Item x'],
+      ['PowerShell', "node C:/k/tools/project/project.mjs add --quote @'\nyes\n'@"],
+      // A path that is not literal, is not the tool, or a first word that is no command of it.
+      ['Bash', 'node */tools/project/project.mjs list'],
+      ['Bash', 'cd "$HOME" && node tools/project/project.mjs list'],
+      ['Bash', 'node\\\nx/tools/project/project.mjs list'],
+      ['Bash', 'node "my-"tools/project/project.mjs list'],
+      ['Bash', 'node -e "1" tools/project/project.mjs'],
+      ['Bash', 'node -r ./x.js tools/project/project.mjs list'],
+      ['Bash', 'node --import=./tools/project/project.mjs evil.mjs list'],
+      ['Bash', 'node tools/project/project.mjs.old/evil.mjs list'],
+      ['Bash', 'node tools/project/project.mjs/evil.mjs list'],
+      ['Bash', 'node "tools/project/project.mjs.old/evil.mjs" list'],
+      ['Bash', 'node /any/tools/project/project.mjs build'],
+      ['Bash', 'node tools/project/project.mjs listing'],
+      ['Bash', 'node tools/project/project.mjs --help'],
+      ['Bash', 'node tools/project/project.mjs'],
     ],
   };
 
@@ -429,10 +644,24 @@ describe('the project command is never stopped by a project hook', () => {
     }
   });
 
-  test('after the call the hooks run as for any other', async () => {
+  test('a line longer than one a person types goes to the hooks', async () => {
     await ready;
-    const r = await s.call(a, { ...post(), tool_input: { command: 'node tools/project/project.mjs list' } });
-    assert.deepEqual(saidBy(r.text), ['watches']);
+    const line = (length) => `node tools/project/project.mjs add --quote '${'q'.repeat(length)}'`;
+    assert.equal((await s.call(a, pre(line(30000)))).out, '');
+    for (const length of [9 * 1024 * 1024, 40000]) {
+      const r = await s.call(a, pre(line(length)));
+      assert.equal(r.answer?.permissionDecision, 'deny', `${length}: ${r.err}`);
+    }
+  });
+
+  test('nor does a hook run after it', async () => {
+    await ready;
+    const after = (command) => s.call(a, { ...post(), tool_input: { command } });
+    const own = await after('node tools/project/project.mjs list');
+    assert.equal(own.out + own.err, '');
+    assert.equal(s.runs().at(-1).verdict, 'project-command');
+    assert.equal(s.runs().at(-1).ran, 0);
+    assert.deepEqual(saidBy((await after('node tools/project/project.mjs list; ls')).text), ['watches']);
   });
 });
 
@@ -553,6 +782,43 @@ describe('the list of skills and scripts', () => {
     assert.equal((await s.call(a, subagent())).out, '');
   });
 
+  test('the line about a script is its first comment line that says something', async () => {
+    const s = scratch();
+    const a = await s.linked();
+    const scripts = {
+      banner: [{ 'banner.sh': '#!/bin/sh\n##########\n# Under a banner.\n' }, 'banner.sh', 'Under a banner.'],
+      slashes: ['//////////\n// Under slashes.\n', 'slashes.mjs', 'Under slashes.'],
+      linted: ['// eslint-disable-next-line no-console\n// Under a lint order.\n', 'linted.mjs', 'Under a lint order.'],
+      coded: [{ 'coded.py': '# -*- coding: utf-8 -*-\n# Under a mode line.\n' }, 'coded.py', 'Under a mode line.'],
+      block: ['#!/usr/bin/env node\r\n\r\n/**\r\n * In a block.\r\n * More.\r\n */\r\n// later\r\n', 'block.mjs', 'In a block.'],
+      'one-line': ['/* In one line. */\nconst x = 1;\n', 'one-line.mjs', 'In one line.'],
+      ordered: ['/* eslint-disable */\n// After a block that orders.\n', 'ordered.mjs', 'After a block that orders.'],
+      inner: ['const x = 1;\n/*\n * Not about the file.\n */\n', 'inner.mjs', ''],
+      signs: ['////\nconst x = 1;\n', 'signs.mjs', ''],
+    };
+    for (const [name, [source]] of Object.entries(scripts)) await s.add(a, 'script', name, source);
+    const [, ...lines] = (await s.call(a, start())).text.split('\n');
+    assert.deepEqual(lines, Object.entries(scripts).map(([name, [, file, about]]) =>
+      `script ${name}${about ? `: ${about}` : ''} - ${slashed(path.join(s.stored('script', name), file))}`));
+  });
+
+  test('with many items not as recorded the way to repair them is still said', async () => {
+    const s = scratch();
+    const a = await s.linked();
+    await s.add(a, 'script', 'good', '// Fine.\n');
+    s.edit((projects) => {
+      const [item] = projects[0].items;
+      for (let i = 0; i < 130; i++) projects[0].items.push({ ...item, name: `gone-${i}-${'n'.repeat(50)}` });
+    });
+    const { text } = await s.call(a, start());
+    const lines = text.split('\n');
+    assert.ok(text.length <= 9000);
+    assert.equal(lines.length, 3, text);
+    assert.match(lines[1], /^script good: Fine\./);
+    assert.match(lines[2], /not run.*tools\/project\/project\.mjs" add.*tools\/project\/project\.mjs" remove --id a --name <name>\./);
+    assert.match(lines[2], /script gone-0-n+ \(missing\).* and 110 more\.$/);
+  });
+
   test('an item whose file cannot be read leaves out its line only, never the answers of the hooks', async () => {
     const s = scratch();
     const a = await s.linked();
@@ -628,6 +894,49 @@ describe('with nothing to go by', () => {
     write(path.join(s.store, 'registry.json'), '{ nope');
     await one(await s.call(a, pre()), /^project-hooks: registry\.json is not JSON/);
     assert.equal(s.runs().at(-1).verdict, 'error');
+  });
+
+  test('at the start of a session a store that cannot be used is also told as text', async () => {
+    const s = scratch();
+    const a = await s.linked();
+    await s.hook(a, 'here', context('x'));
+    const told = async (why, line) => {
+      const r = await s.call(a, start());
+      assert.deepEqual(r.answer, { hookEventName: 'SessionStart', additionalContext: `No project hook, script or skill is used until this is repaired: ${why}` });
+      assert.match(r.err, line);
+      for (const input of [pre(), prompt, subagent()]) assert.equal((await s.call(a, input)).out, '', input.hook_event_name);
+    };
+    assert.equal((await s.call(null, start(), { cwd: a })).out, '');
+    s.edit((projects) => projects.push({ ...projects[0], id: 'twin', items: [] }));
+    await told('the folder of this session matches projects a and twin', /projects a and twin/);
+    write(path.join(s.store, 'registry.json'), '{ nope');
+    await told('registry.json is not JSON', /^project-hooks: registry\.json is not JSON/);
+  });
+
+  test('the run line names the cause of an error by a fixed word, never by its message', async () => {
+    const s = scratch();
+    const a = await s.linked();
+    await s.hook(a, 'here', context('x'));
+    const cause = () => {
+      const { verdict, cause: word } = s.runs().at(-1);
+      return [verdict, word];
+    };
+    await s.call(a, null, { raw: 'no {json' });
+    assert.deepEqual(cause(), ['error', 'bad-input']);
+    const env = s.preload(`const fs = require('node:fs');
+const real = fs.writeSync;
+fs.writeSync = (fd, ...rest) => {
+  if (fd === 1 && process.argv[1].endsWith('project-hooks.mjs')) throw new Error('private words');
+  return real(fd, ...rest);
+};
+`);
+    const r = await s.call(a, pre(), { env });
+    assert.match(r.err, /^project-hooks: private words$/m);
+    assert.deepEqual(cause(), ['error', 'exception']);
+    write(path.join(s.store, 'registry.json'), '{ nope');
+    await s.call(a, pre());
+    assert.deepEqual(cause(), ['error', 'bad-registry']);
+    assert.doesNotMatch(JSON.stringify(s.runs()), /private words|is not JSON/);
   });
 });
 

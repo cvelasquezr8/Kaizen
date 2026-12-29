@@ -14,36 +14,67 @@ const DRAIN_MS = 200; // after the exit of a hook, for what is still in its pipe
 const MAX_TEXT = 9000; // Claude Code cuts a text at 10,000 characters and does not say which part
 const LINE_MAX = 300;
 const CUT = '\n[cut: the rest does not fit]';
+const NAMED_MAX = 20; // of the items not as recorded, so that their line keeps its commands whole
+const MAX_COMMAND = 32767; // of a line that can pass as the project command; no person types a longer one, and none longer is matched
 // What a matcher is compared with. A prompt and a stop have nothing, so a matcher there is ignored.
 const MATCHED = { PreToolUse: 'tool_name', PostToolUse: 'tool_name', SessionStart: 'source', SubagentStart: 'agent_type' };
 const TEXT_EVENTS = ['UserPromptSubmit', 'SessionStart']; // where Claude Code reads plain text
 const LIST_EVENTS = ['SessionStart', 'SubagentStart'];
 const TAKEN = ['hookEventName', 'permissionDecision', 'permissionDecisionReason', 'additionalContext'];
-// The parser gives no trace of a redirect or an assignment on a part of a line that names no program ({ ...; } > f, X=1; ...), so
-// these are looked for in the text of the line, once what is quoted or a comment is out of it.
-const QUOTED = {
-  sh: /\\.|'[^']*'|"(?:\\.|[^"\\])*"|(?<![^\s;&|()])#[^\n]*/gs,
-  powershell: /`.|'[^']*'|"(?:`.|[^"`])*"|(?<![^\s;&|()])#[^\n]*/gs,
+
+// What the line of the project command may hold, one form per shell: one "cd <folder>" before it, joined by && or ;, then
+// node <path that ends in tools/project/project.mjs>, one of its commands (link, add, remove, list, check), words that are plain or
+// in quotes with nothing the shell would expand, and at the end 2>&1 or a redirect to the sink of the shell. It may go on to the
+// next line with the mark of the shell, after a blank. Anything else goes to the hooks, also where it would do no harm: a line
+// refused costs another try, and one wrongly passed runs what no hook has seen.
+const PLAIN = '\\p{L}\\p{N}_./:~=+\\-'; // characters that neither shell reads as more than part of a word
+const toolFile = (slash) => `tools${slash}+project${slash}+project\\.mjs`;
+function projectLine({ fold, single, double, doublePath, plain, slash, escaped, sink }) {
+  const gap = `[ \\t](?:[ \\t]|${fold})*`;
+  const word = `(?:'${single}*'|"${double}*"|[${plain}]${escaped})+`;
+  const quotedPath = (quote, inside) => `${quote}(?:${inside}*[\\\\/])?${toolFile('[\\\\/]')}${quote}`;
+  // A path that starts with - would be read as an option of node.
+  const file = `(?!['"]?-)(?:${quotedPath("'", single)}|${quotedPath('"', doublePath)}|(?:[${plain}]*${slash})?${toolFile(slash)})`;
+  const cd = `(?:cd${gap}${word}(?:${gap})?(?:&&|;)(?:${gap})?)?`;
+  const command = `node${gap}${file}${gap}(?:link|add|remove|list|check)(?:${gap}${word})*`;
+  return new RegExp(`^(?:${gap})?${cd}${command}(?:${gap}(?:2>&1|${sink}))*[ \\t\\r\\n]*$`, 'u');
+}
+const PROJECT_LINE = {
+  // In double quotes a backslash takes the next character with it, and \' outside quotes is a quote mark, as in 'it'\''s'.
+  sh: projectLine({
+    fold: '\\\\\\n', single: "[^']", double: '(?:[^"\\\\$`]|\\\\[^])', doublePath: '[^"$`]',
+    plain: `${PLAIN},`, slash: '/', escaped: "|\\\\'", sink: '[12]?>[ \\t]*/dev/null',
+  }),
+  // PowerShell takes the typographic quotes as quotes, and a backslash as a plain character.
+  powershell: projectLine({
+    fold: '`\\r?\\n', single: "[^'\\u2018-\\u201B]", double: '[^"$`\\u201C-\\u201E]', doublePath: '[^"$`\\u201C-\\u201E]',
+    plain: `${PLAIN}\\\\`, slash: '[\\\\/]', escaped: '', sink: '[12*]?>[ \\t]*\\$null',
+  }),
 };
-// A redirect that reaches no file: a copy of a descriptor, or the sink of the shell.
-const NO_FILE = {
-  sh: /(\d?>&\d|\d?>\s*\/dev\/null)(?![^\s;&|)])/g,
-  powershell: /([\d*]?>&\d|[\d*]?>\s*\$null)(?![^\s;&|)])/gi,
-};
-// A redirect, a heredoc, a here-string of either shell, or a word that assigns.
-const MORE_THAN_A_COMMAND = /[<>]|@["']|(?<![^\s;&|(){}])[a-z_]\w*(\[[^\]]*\])?\+?=/i;
 
 // Control and format characters and the two separators could hide text, turn it round or start a new line, and the other
 // characters that show nothing could hide it too.
 const printable = (text) => text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/gu, '?');
-const short = (text) => (text.length > LINE_MAX ? `${text.slice(0, LINE_MAX - 3)}...` : text);
+// The first `room` characters at most, never half of one that takes two code units.
+const upTo = (text, room) => text.slice(0, room).replace(/[\uD800-\uDBFF]$/, '');
+const short = (text) => (text.length > LINE_MAX ? `${upTo(text, LINE_MAX - 3)}...` : text);
 const slashed = (p) => p.replaceAll('\\', '/');
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
-const tagged = (name, text) => `[project hook ${name}] ${text}`;
+// What a hook says is cleaned like any line, and what follows its first line is indented, so only a real tag or a line of the list
+// starts at the margin. Line breaks and tabs stay, and the mark that makes a sign an emoji.
+const own = (text) => text.replace(/\r\n?/g, '\n').replace(/[^\n\t\uFE0F]+/g, printable).replaceAll('\n', '\n  ');
+const tagged = (name, text) => `[project hook ${name}] ${own(text)}`;
 const say = (line) => { try { fs.writeSync(2, `project-hooks: ${short(printable(line))}\n`); } catch { /* nobody to tell */ } };
 
 const record = { session: '', toolUseId: null, verdict: 'ok' };
 const failure = (verdict, line) => { record.verdict = verdict; say(line); };
+// The run log takes a fixed word for the cause of an error. The message, which may quote anything, goes to stderr only.
+const fault = (cause, line) => { record.cause = cause; failure('error', line); };
+const print = (answer) => { fs.writeSync(1, JSON.stringify({ hookSpecificOutput: answer })); };
+// A session that starts is told in its text too: nothing else would show it that it has no hook and no list.
+function tellStart(event, why) {
+  if (event === 'SessionStart') print({ hookEventName: event, additionalContext: short(printable(`No project hook, script or skill is used until this is repaired: ${why}`)) });
+}
 
 // Throws for a matcher that is no regular expression.
 function fits(matcher, subject) {
@@ -52,19 +83,11 @@ function fits(matcher, subject) {
   return new RegExp(matcher).test(subject);
 }
 
-// Whether the call is the project command and nothing else. No hook runs for it, so that one which denies everything can still be
-// removed. A line that cannot be read whole, or that does anything more, is for the hooks: naming the file does not switch them off.
-async function isProjectCommand({ tool_name: tool, tool_input: given }) {
-  if ((tool !== 'Bash' && tool !== 'PowerShell') || typeof given?.command !== 'string') return false;
-  const { parse } = await import('../lib/shell-parse.mjs');
-  const shell = tool === 'PowerShell' ? 'powershell' : 'sh';
-  // A here-string of PowerShell starts with a quote, so its mark is kept.
-  const bare = given.command.replace(QUOTED[shell], (quoted, at, line) => (line[at - 1] === '@' ? quoted : '_')).replace(NO_FILE[shell], ' ');
-  if (MORE_THAN_A_COMMAND.test(bare)) return false;
-  const { commands, unknown } = parse(given.command, shell);
-  const isTool = (c) => c.name === 'node' && c.literal[0] && c.literal[1] && /(^|\/)tools\/project\/project\.mjs$/.test(slashed(c.argv[1]));
-  const plain = (c) => !Object.keys(c.env).length && (isTool(c) || (c.name === 'cd' && c.argv.length === 2));
-  return !unknown && commands.some(isTool) && commands.every(plain);
+// Whether the call is the project command alone. No hook runs for it, so that one which denies everything can still be removed.
+function isProjectCommand({ tool_name: tool, tool_input: given }) {
+  const line = tool === 'Bash' ? PROJECT_LINE.sh : tool === 'PowerShell' ? PROJECT_LINE.powershell : null;
+  const command = given?.command;
+  return line !== null && typeof command === 'string' && command.length <= MAX_COMMAND && line.test(command);
 }
 
 // One hook as a process of its own: { code, signal, stdout, stderr }, or { why } when nothing of it is taken. It ends at the exit of
@@ -86,7 +109,7 @@ function run(file, input, env, seconds) {
       done = true;
       clearTimeout(limit);
       clearTimeout(drain);
-      for (const stream of child.stdio) stream?.destroy();
+      for (const stream of child.stdio ?? []) stream?.destroy(); // a start that failed late leaves none
       child.unref();
       resolve(result);
     };
@@ -115,12 +138,18 @@ function run(file, input, env, seconds) {
   });
 }
 
-// What is taken from a hook that ran: { decision, reason, text, dropped }, or { why } when nothing is.
+// What a hook that failed said about it: the line that names the error, or else its first one.
+function errorLine(stderr) {
+  const lines = stderr.split('\n').map((l) => l.trim()).filter(Boolean);
+  return lines.find((l) => /^\w*(Error|Exception)\b/.test(l)) ?? lines[0];
+}
+
+// What is taken from a hook that ran: { decision, reason, text, dropped }, or { why, error } when nothing is.
 function taken(event, { why, code, signal, stdout, stderr }) {
   if (why) return { why };
-  if (signal) return { why: `signal ${signal}` };
+  if (signal) return { why: `signal ${signal}`, error: errorLine(stderr) };
   if (code === 2) return event === 'PreToolUse' ? { decision: 'deny', reason: stderr.trim() } : { dropped: ['its exit 2, a deny, which counts only before a tool call'] };
-  if (code !== 0) return { why: `exit ${code}` };
+  if (code !== 0) return { why: `exit ${code}`, error: errorLine(stderr) };
   const out = stdout.trim();
   if (!out) return {};
   let json;
@@ -128,7 +157,8 @@ function taken(event, { why, code, signal, stdout, stderr }) {
     json = JSON.parse(out);
   } catch {
     if (out.startsWith('{') && out.endsWith('}')) return { why: 'output that is not JSON' };
-    return TEXT_EVENTS.includes(event) ? { text: out } : {};
+    // Said without the text: a deny may be in it, and the hook would look as if it had nothing to say.
+    return TEXT_EVENTS.includes(event) ? { text: out } : { dropped: ['text that is not JSON'] };
   }
   if (!isObject(json)) return { why: 'JSON that is no object' };
   const { hookSpecificOutput: own = {}, ...rest } = json;
@@ -149,8 +179,17 @@ function skillLine(text) {
   return value.replace(/^[>|][-+\d]*/, '').replace(/[ \t\r\n]+/g, ' ').trim().replace(/^(["'])(.*)\1$/, '$2');
 }
 
-// The line about a script: its first comment line, the shebang aside.
-const scriptLine = (text) => /^[ \t]*(?:\/\/+|#+)[ \t]*(\S.*)$/m.exec(text.replace(/^\uFEFF?(#!.*)?/, ''))?.[1].trim() ?? '';
+// A banner of signs, the mode line of an editor and an order to a linter say nothing about a script.
+const saysSomething = (line) => /[\p{L}\p{N}]/u.test(line) && !/-\*-|^eslint-/.test(line);
+
+// The line about a script: the first comment line that says something, the shebang aside. A block comment counts when it comes first.
+function scriptLine(text) {
+  const body = text.replace(/^\uFEFF?(#!.*)?/, '');
+  const block = /^\s*\/\*([\s\S]*?)\*\//.exec(body)?.[1] ?? '';
+  const inBlock = block.split('\n').map((l) => l.replace(/^\s*\*+/, ''));
+  const inLines = Array.from(body.matchAll(/^[ \t]*(?:\/\/+|#+)(.*)$/gm), (m) => m[1]);
+  return [...inBlock, ...inLines].map((l) => l.trim()).find(saysSomething) ?? '';
+}
 
 function listed(dir, item) {
   const file = item.type === 'skill' ? 'SKILL.md' : item.files.find((f) => !f.includes('/') && path.parse(f).name === item.name);
@@ -175,7 +214,9 @@ function listLines(project, dirOf, stateOf, notOk) {
   const bad = notOk ? project.items.filter((i) => stateOf(i) !== 'ok').map((i) => `${i.type} ${i.name} (${stateOf(i)})`) : [];
   if (!bad.length) return { lines, last: [] };
   const command = `node "${slashed(fileURLToPath(new URL('../../tools/project/project.mjs', import.meta.url)))}"`;
-  return { lines, last: [`Project ${project.id}, not run and not listed, because the store does not hold them as recorded: ${bad.join(', ')}. To add one again: ${command} add; to take it out: ${command} remove --id ${project.id} --name <name>.`] };
+  const named = `${bad.slice(0, NAMED_MAX).join(', ')}${bad.length > NAMED_MAX ? ` and ${bad.length - NAMED_MAX} more` : ''}`;
+  // The commands come before the names: they are what has to be there.
+  return { lines, last: [`Project ${project.id} has items that the store does not hold as recorded, so they are not run and not listed. To add one again: ${command} add; to take it out: ${command} remove --id ${project.id} --name <name>. The items: ${named}.`] };
 }
 
 // At most `room` characters of whole lines: the ones left out are counted, and `last` stays.
@@ -190,10 +231,10 @@ function fitList({ lines, last }, room) {
     used += line.length + 1;
     kept.push(line);
   }
-  return [...kept, note(lines.length - kept.length), ...last].join('\n').slice(0, room);
+  return upTo([...kept, note(lines.length - kept.length), ...last].join('\n'), room);
 }
 
-const cut = (text, room) => (text.length <= room ? text : `${text.slice(0, room - CUT.length)}${CUT}`);
+const cut = (text, room) => (text.length <= room ? text : `${upTo(text, room - CUT.length)}${CUT}`);
 
 // The one answer: a deny wins over an ask, and the list comes before the texts of the hooks and is what is kept when room is short.
 function answerOf(event, said, list) {
@@ -216,7 +257,7 @@ async function main() {
   const bytes = fs.readFileSync(0);
   let input;
   try { input = JSON.parse(bytes.toString()); } catch { /* said below, without quoting it */ }
-  if (!isObject(input)) return failure('error', 'the input is not a JSON object');
+  if (!isObject(input)) return fault('bad-input', 'the input is not a JSON object');
   record.session = input.session_id;
   if (typeof input.tool_use_id === 'string') record.toolUseId = input.tool_use_id;
 
@@ -229,12 +270,19 @@ async function main() {
     record.verdict = 'no-store';
     return;
   }
-  if (problem) return failure('error', problem);
+  if (problem) {
+    fault('bad-registry', problem);
+    return tellStart(event, problem);
+  }
   // Only where the session started: the current folder moves, and the session stays the one of its project.
   const folder = process.env.CLAUDE_PROJECT_DIR;
   if (!folder) return failure('no-project-dir', 'CLAUDE_PROJECT_DIR is not set, so no project can be told and no project hook runs');
   const { project, ambiguous } = projectOf(folder, projects);
-  if (ambiguous) return failure('ambiguous', `the folder of this session matches projects ${ambiguous.join(' and ')}, so no project hook runs`);
+  if (ambiguous) {
+    const why = `the folder of this session matches projects ${ambiguous.join(' and ')}`;
+    failure('ambiguous', `${why}, so no project hook runs`);
+    return tellStart(event, why);
+  }
   if (!project) return;
   record.project = project.id;
   record.ran = 0;
@@ -257,22 +305,24 @@ async function main() {
       return false;
     }
   });
-  if (event === 'PreToolUse' && hooks.length && await isProjectCommand(input)) {
+  // Before the call and after it: the two events of a tool.
+  if (MATCHED[event] === 'tool_name' && hooks.length && isProjectCommand(input)) {
     record.verdict = 'project-command';
     hooks = [];
   }
 
   // A session started from a git hook carries the variables of that repository, which would send the git of a hook there. The
-  // settings (GIT_CONFIG...) choose no repository and stay.
-  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_(?!CONFIG)/i.test(k)));
+  // settings (GIT_CONFIG...) choose no repository and stay. What is written to the file of CLAUDE_ENV_FILE changes the later
+  // commands of the session, which is more than a project hook may do.
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(GIT_(?!CONFIG)|CLAUDE_ENV_FILE$)/i.test(k)));
   const said = (await Promise.all(hooks.map(async (item) => {
     const state = stateOf(item);
     if (state !== 'ok') return { name: item.name, why: state };
     const ended = await run(path.join(dirOf(item), `${item.name}.mjs`), bytes, env, item.timeoutS ?? TIMEOUT_S);
     return { name: item.name, ...taken(event, ended) };
-  }))).filter(({ name, why, dropped }) => {
+  }))).filter(({ name, why, error, dropped }) => {
     if (why) {
-      skip(name, why);
+      skip(name, why, error ? `${why}: ${error}` : why);
       return false;
     }
     record.ran++;
@@ -286,13 +336,13 @@ async function main() {
   const answer = answerOf(event, forwarded, list);
   if (!answer) return;
   if (answer.permissionDecision) record.verdict = answer.permissionDecision;
-  fs.writeSync(1, JSON.stringify({ hookSpecificOutput: answer }));
+  print(answer);
 }
 
 try {
   await main();
 } catch (e) {
-  failure('error', e.message);
+  fault('exception', e.message);
 }
 try {
   const { logRun } = await import('../lib/guard-core.mjs');
