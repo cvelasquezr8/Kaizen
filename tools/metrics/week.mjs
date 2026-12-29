@@ -378,12 +378,15 @@ function estimates(ledgers, from, to) {
 
 const SCORE_WEIGHTS = ['start', 'per_confirmed', 'per_extra_round', 'per_escaped', 'floor'];
 
+// The tasks a ledger closed in [from, to), backfilled closes aside.
+const closedIn = (rows, from, to) => new Set(rows.filter((r) => r.kind === 'close' && r.backfilled !== 'yes' && Date.parse(r.time) >= from && Date.parse(r.time) < to).map((r) => r.task));
+
 // One line per item and task closed in [from, to), backfilled closes aside, scored by score.mjs on every row of its own
 // ledger. A task nobody audited, or a config without weights, gives no score: it would read as the full one.
 function scores(ledgers, from, to, weights) {
   const usable = SCORE_WEIGHTS.every((k) => Number.isFinite(weights?.[k]));
   return ledgers.flatMap((l) => {
-    const closed = new Set(l.rows.filter((r) => r.kind === 'close' && r.backfilled !== 'yes' && Date.parse(r.time) >= from && Date.parse(r.time) < to).map((r) => r.task));
+    const closed = closedIn(l.rows, from, to);
     // The counts need no weights; the score computed without them is dropped below.
     const scored = new Map(taskScores(l.rows, usable ? weights : {}).map((s) => [s.task, s]));
     return [...closed].map((task) => {
@@ -509,7 +512,8 @@ function summarize(d, from, to) {
     quality: q,
     estimates: estimates(d.ledgers, from, to),
     scores: scoreLines,
-    scoreProblems: scoreProblems(d.ledgers, scoreLines),
+    // Only a ledger with a close in the window has a line in the table: a folder of the same name must not mark it.
+    scoreProblems: scoreProblems(d.ledgers.filter((l) => closedIn(l.rows, from, to).size), scoreLines),
     byTier: byTier(d.ledgers, from, to),
     normalized: normalize(totals, owner, codex.totals, q),
     byRole: rollup(rs, (r) => r.role),
@@ -663,6 +667,7 @@ export async function buildWeek({ from, to, split, root, claudeHome = defaultCla
     // An unreadable ledger taken as empty would report a week without its tasks; the reader's message does not say which one.
     try { read = readLedger(dir, { strict: true }); } catch (e) { throw new Error(`${e.message} (${path.join(dir, 'metrics', 'ledger.jsonl')})`, { cause: e }); }
     const { rows, errors } = read;
+    if (errors.length) console.error(`week: ${item}: first unread row at line ${errors[0].line}: ${errors[0].message}`);
     ledgers.push({ item, dir, rows, problems: errors.length });
     // A session in several ledgers belongs to the item with the earliest row; every item that holds one is kept too.
     for (const r of rows.filter((x) => x.kind === 'session')) {

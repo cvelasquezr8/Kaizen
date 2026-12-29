@@ -191,3 +191,41 @@ test('a ledger that is there and cannot be read ends the command and is named; a
   assert.equal(r.out, '');
   assert.deepEqual(fs.readdirSync(out), []);
 });
+
+test('an items-resolved that cannot be listed ends the command and is named', async (t) => {
+  const root = scratch(t);
+  fs.mkdirSync(path.join(root, '001 - Alpha'));
+  const resolved = path.join(root, 'items-resolved');
+  fs.writeFileSync(resolved, '');
+  const out = scratch(t);
+  const r = await run(['--from', FROM, '--to', TO, '--root', root, '--claude-home', scratch(t), '--codex-home', scratch(t), '--out', out]);
+  assert.equal(r.code, 1);
+  assert.ok(r.err.includes(resolved), r.err);
+  assert.equal(r.out, '');
+  assert.deepEqual(fs.readdirSync(out), []);
+});
+
+test('the command names the first unread row of each ledger that has one, once', async (t) => {
+  const root = scratch(t);
+  const ledger = (name, lines) => {
+    fs.mkdirSync(path.join(root, name, 'metrics'), { recursive: true });
+    fs.writeFileSync(path.join(root, name, 'metrics', 'ledger.jsonl'), lines.join('\n') + '\n');
+  };
+  const good = JSON.stringify(close('T1'));
+  ledger('001 - Alpha', [good, JSON.stringify({ kind: 'nope', time: MID }), 'not json']);
+  ledger('002 - Beta', [good]);
+  const out = scratch(t);
+  const r = await run(['--from', FROM, '--to', TO, '--root', root, '--claude-home', scratch(t), '--codex-home', scratch(t), '--out', out]);
+  assert.equal(r.code, 0, r.err);
+  assert.equal(r.err, 'week: 001 - Alpha: first unread row at line 2: unknown kind: nope');
+  assert.equal(fs.readdirSync(out).length, 2);
+});
+
+test('of two folders of one name, only the rows of the one that closed a task in the window are counted', async (t) => {
+  const bad = { ...escaped('T1'), extra: 'x' };
+  const r = await week(t, {
+    '001 - Alpha': [close('T1'), audit('T1'), bad],
+    'items-resolved/001 - Alpha': [close('T2', OLD), { ...close('T3'), backfilled: 'yes' }, bad, bad],
+  });
+  assert.deepEqual(r.scoreProblems, [{ item: '001 - Alpha', rows: 1 }]);
+});
