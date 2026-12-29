@@ -7,13 +7,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import test, { after } from 'node:test';
+import test, { after, mock } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { loadTable, writeResult } from '../../checks/schedule.mjs';
-import { expired, inside, provenBackups } from './backup-job.mjs';
+import { expired, inside, provenBackups, toolCause } from './backup-job.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const JOB = path.join(HERE, 'backup-job.mjs');
+const TOOL = path.join(HERE, '..', 'engram-backup', 'engram-backup.mjs');
 const WINDOWS = process.platform === 'win32';
 const VARIABLE = 'KAIZEN_ENGRAM_BACKUP_DIR';
 const RESTORE = 'kaizen-daily-restore';
@@ -153,6 +154,108 @@ test('inside is by real path: the folder itself, what lies in it, a link into it
   assert.equal(inside(path.join(root, 'STORE', 'x'), store), WINDOWS);
 });
 
+test('inside also knows a folder by its file identity, under another name for it', () => {
+  const root = path.join(ROOT, 'identity');
+  const store = path.join(root, 'store');
+  const alias = path.join(root, 'alias');
+  for (const folder of [store, alias]) fs.mkdirSync(folder, { recursive: true });
+  const real = fs.statSync;
+  const stat = mock.method(fs, 'statSync', (p, ...rest) => real(p === alias ? store : p, ...rest));
+  try {
+    assert.equal(inside(alias, store), true);
+    assert.equal(inside(path.join(alias, 'not', 'yet'), store), true);
+    assert.equal(inside(root, store), false);
+  } finally {
+    stat.mock.restore();
+  }
+  // A share name of a local folder is such a name, on the machines that have it.
+  const share = WINDOWS && `\\\\localhost\\${store[0]}$${store.slice(2)}`;
+  if (share && fs.existsSync(share)) {
+    assert.equal(inside(path.join(share, 'b'), store), true);
+    const w = world();
+    const value = `\\\\localhost\\${w.store[0]}$${path.join(w.store, 'b').slice(2)}`;
+    assert.deepEqual(checked(w, [], { [VARIABLE]: value }), { code: 1, out: `${value} is inside the store`, err: '' });
+  }
+});
+
+test('a folder whose identity the system does not give cannot be approved', () => {
+  const w = world();
+  assert.deepEqual(checked(w, [], {}, breakFs('statSync', 'store')), { code: 1, out: `${w.dir} cannot be used: EPERM`, err: '' });
+});
+
+// ---- the cause of a failure ----
+
+const PRIVATE = 'PRIVATE memory title';
+const said = (message, status = 1) => toolCause({ status, signal: null, stderr: `(node:1) a warning\r\nengram-backup: ${message}\r\n` });
+const KEPT = ` (restore folder kept: ${PRIVATE})`;
+const READ_BACK = 'engram read-back failed: ';
+
+test('each message of the backup tool has a cause in words of the job, with nothing of the message but a code', () => {
+  for (const [message, cause] of [
+    [`store not found: ${PRIVATE}`, 'the store was not found'],
+    [`refused: the store file is empty: ${PRIVATE}`, 'the store file is empty'],
+    [`refused: the store has no tables: ${PRIVATE}`, 'the store has no tables'],
+    [`refused: ${PRIVATE} is inside the live store ${PRIVATE}`, 'the backup folder is inside the store'],
+    [`refused: ${PRIVATE} is, contains or sits in the live store ${PRIVATE}`, 'the restore folder is, holds or sits in the live store'],
+    [`refused: ${PRIVATE} is not a folder inside the temp folder ${PRIVATE}`, 'the restore folder is not inside the temp folder'],
+    [`refused: target ${PRIVATE} is not empty`, 'the restore folder is not empty'],
+    ['database is locked', 'the store is locked'],
+    ['file is not a database', 'the store file is not a database'],
+    ['database disk image is malformed', 'the store file is damaged'],
+    ['database or disk is full', 'the disk is full'],
+    ['ENOSPC: no space left on device, write', 'the disk is full'],
+    [`ENOSPC: no space left on device, copyfile '${PRIVATE}'${KEPT}`, 'the disk is full'],
+    [`ENOTDIR: not a directory, mkdir '${PRIVATE}'`, 'a file operation failed (ENOTDIR)'],
+    [`backup not found: ${PRIVATE}`, 'the backup was not found'],
+    [`manifest missing or unreadable: ${PRIVATE}`, 'the manifest is missing or unreadable'],
+    [`manifest is incomplete, it lacks sha256: ${PRIVATE}`, 'the manifest is incomplete'],
+    [`SHA-256 of ${PRIVATE} does not match its manifest`, 'the SHA-256 does not match the manifest'],
+    [`integrity check failed on ${PRIVATE}: ${PRIVATE}${KEPT}`, 'the integrity check of the restored copy failed'],
+    [`restored copy is not readable: ${PRIVATE}: ${PRIVATE}${KEPT}`, 'the restored copy is not readable'],
+    [`counts differ: ${PRIVATE}${KEPT}`, 'the counts differ from the manifest'],
+    [`${READ_BACK}engram not found: ${PRIVATE} (set KAIZEN_ENGRAM_BIN)${KEPT}`, 'Engram was not found'],
+    [`${READ_BACK}exit 3: ${PRIVATE}${KEPT}`, 'Engram could not read the restored copy (exit 3)'],
+    [`${READ_BACK}exit 3`, 'Engram could not read the restored copy (exit 3)'],
+    [`${READ_BACK}signal SIGSEGV: ${PRIVATE}`, 'Engram could not read the restored copy (signal SIGSEGV)'],
+    [`${READ_BACK}spawnSync C:\\Program Files\\engram.exe ENOBUFS: ${PRIVATE}${KEPT}`, 'Engram did not end in time or printed too much (ENOBUFS)'],
+    [`${READ_BACK}spawnSync /opt/engram ETIMEDOUT${KEPT}`, 'Engram did not end in time or printed too much (ETIMEDOUT)'],
+    [`${READ_BACK}spawnSync /opt/engram EACCES: EPRIVATE ${PRIVATE}`, 'Engram could not be run (EACCES)'],
+    ['this tool needs node:sqlite with backup(): Node 22.16.0 or later', 'this Node cannot run the backup tool'],
+    ['usage: engram-backup.mjs backup [--out <dir>]', 'the backup tool did not accept its arguments'],
+    ['no destination: pass --out <dir> or set KAIZEN_ENGRAM_BACKUP_DIR', 'the backup tool was given no folder'],
+  ]) assert.equal(said(message), cause, message);
+});
+
+test('a message the list does not know, or none, gives the way the tool ended and nothing else', () => {
+  assert.equal(said(PRIVATE, 7), 'the backup tool ended with exit 7');
+  assert.equal(toolCause({ status: 1, signal: null, stderr: PRIVATE }), 'the backup tool ended with exit 1');
+  assert.equal(toolCause({ status: 0, signal: null, stderr: '' }), 'the backup tool ended with exit 0');
+  assert.equal(toolCause({ status: null, signal: 'SIGKILL', stderr: '' }), 'the backup tool ended with signal SIGKILL');
+  assert.equal(toolCause({ status: null, signal: null, stderr: null, error: { code: 'EAGAIN' } }), 'the backup tool ended with EAGAIN');
+});
+
+// Each message is taken from the source of the tool, with its holes filled with private words, so a new one has no cause here.
+test('every message the backup tool can give, read from its source, has a cause', () => {
+  const source = fs.readFileSync(TOOL, 'utf8');
+  const messages = [...source.matchAll(/new Failure\(/g)].map((call) => {
+    let rest = source.slice(call.index + call[0].length);
+    const constant = /^[A-Z_]+/.exec(rest)?.[0];
+    if (constant) rest = source.slice(source.indexOf(`const ${constant} = `) + `const ${constant} = `.length);
+    const quote = rest[0];
+    assert.ok(quote === "'" || quote === '`', rest.slice(0, 60));
+    let text = '';
+    for (let i = 1, depth = 0; depth > 0 || rest[i] !== quote; i++) {
+      if (depth) depth += rest[i] === '{' ? 1 : rest[i] === '}' ? -1 : 0;
+      else if (quote === '`' && rest.startsWith('${', i)) { depth = 1; i++; text += PRIVATE; } else text += rest[i];
+    }
+    return text;
+  });
+  // One only adds where the restore folder is to another message.
+  const wrapper = `${PRIVATE} (restore folder kept: ${PRIVATE})`;
+  assert.ok(messages.includes(wrapper) && messages.length >= 18, messages.join('\n'));
+  for (const message of messages.filter((m) => m !== wrapper)) assert.doesNotMatch(said(message), /ended with|PRIVATE/, message);
+});
+
 // ---- the job ----
 
 test('a run that passes leaves the backup with its proof mark, says its size and removes the restore folder', () => {
@@ -177,7 +280,9 @@ test('with ENGRAM_DATA_DIR not set the store is .engram of the given home', () =
   const w = world();
   fs.cpSync(w.store, path.join(w.home, '.engram'), { recursive: true });
   fs.rmSync(w.store, { recursive: true });
-  const said = w.job({ ENGRAM_DATA_DIR: undefined });
+  const other = path.join(w.root, 'other');
+  fs.mkdirSync(other);
+  const said = w.job({ ENGRAM_DATA_DIR: undefined, HOME: other, USERPROFILE: other });
   assert.equal(said.status, 'ok', said.summary);
   assert.equal(w.list().length, 3);
 });
@@ -215,11 +320,11 @@ test('a failed proof marks the new backup failed, removes no proven one and says
   const said = w.job({ FAKE_ENGRAM_FAIL: '1' });
   const db = w.list().find((f) => f.endsWith('.failed.json')).replace('.failed.json', '');
   assert.equal(said.status, 'failed');
-  assert.equal(said.summary, `the restore proof of ${db} failed (exit 1)`);
+  assert.equal(said.summary, `the restore proof of ${db} failed: Engram could not read the restored copy (exit 3)`);
   assert.deepEqual(said.named, []);
   assert.equal(said.artifact, null);
   assert.doesNotMatch(JSON.stringify([said.summary, said.named]), /secret-engram-text/);
-  assert.match(said.stderr, /engram read-back failed/);
+  assert.equal(said.stderr, '');
   const mark = JSON.parse(fs.readFileSync(path.join(w.dir, `${db}.failed.json`), 'utf8'));
   assert.deepEqual([mark.by, mark.backup], ['kaizen-daily', db]);
   assert.equal(fs.existsSync(path.join(w.dir, `${db}.proof.json`)), false);
@@ -246,11 +351,33 @@ test('a backup that fails removes no proven one, and of the failed proofs only t
   fs.rmSync(path.join(w.store, 'engram.db'));
   const said = w.job();
   assert.equal(said.status, 'failed');
-  assert.equal(said.summary, 'the backup failed (exit 1)');
-  assert.match(said.stderr, /store not found/);
+  assert.equal(said.summary, 'the backup failed: the store was not found');
+  assert.equal(said.stderr, '');
   allThere(w, proven);
   allThere(w, [failed[2]], 'failed');
   assert.deepEqual([left(w, failed[0], 'failed'), left(w, failed[1], 'failed')], [[], []]);
+});
+
+test('the result of a failed backup or proof tells its causes apart', () => {
+  const missing = world();
+  fs.rmSync(path.join(missing.store, 'engram.db'));
+  const corrupt = world();
+  fs.writeFileSync(path.join(corrupt.store, 'engram.db'), 'garbage '.repeat(900));
+  assert.notEqual(missing.job().summary, corrupt.job().summary);
+  const cause = (env) => world().job(env).summary.replace(/engram-[\d-]+\.db/, '<db>');
+  const noEngram = cause({ KAIZEN_ENGRAM_BIN: path.join(ROOT, 'none', 'engram.exe') });
+  const engramFails = cause({ FAKE_ENGRAM_FAIL: '1' });
+  assert.notEqual(noEngram, engramFails);
+  assert.doesNotMatch(engramFails, /secret-engram-text/);
+});
+
+test('a folder with no drive is refused on Windows, and a drive is no full path elsewhere', () => {
+  const w = world();
+  for (const value of WINDOWS ? ['/c/Backups', '\\Backups'] : ['C:\\Backups']) {
+    const r = w.run(['--check'], { [VARIABLE]: value });
+    assert.equal(r.status, 1, value);
+    assert.equal(r.stdout, `${value} is not a full path\n`);
+  }
 });
 
 test('with no folder, a folder given by a short name, or one in the store, the job fails and writes nothing', () => {
@@ -319,6 +446,55 @@ test('a file this job did not make is never touched', () => {
   assert.equal(said.status, 'ok', said.summary);
   assert.match(said.summary, /; 15 kept, 1 removed$/);
   assert.deepEqual(untouched(), before);
+});
+
+test('a failed mark whose name differs from the proof only in case removes no proven backup', () => {
+  const w = world();
+  const proven = old(w.dir, monthsAgo(3, 1));
+  const upper = proven.toUpperCase();
+  const { sha256 } = JSON.parse(fs.readFileSync(path.join(w.dir, `${proven}.manifest.json`), 'utf8'));
+  put(path.join(w.dir, `${upper}.failed.json`), { by: 'kaizen-daily', backup: upper, sha256, at: 'x' });
+  // A newer failed one, so the older of the two is the one that goes.
+  old(w.dir, monthsAgo(1, 1), 'failed');
+  fs.rmSync(path.join(w.store, 'engram.db'));
+  w.job();
+  assert.deepEqual(left(w, proven), filesOf(proven));
+});
+
+test('a mark counts only with a SHA-256 of 64 hexadecimal digits, the one of the manifest', () => {
+  const w = world();
+  const proven = removable(w);
+  // Each is older than every rule keeps, and its mark and manifest agree.
+  const forged = ['', 'abc', 'g'.repeat(64), 'a'.repeat(63), 'a'.repeat(65)].map((sha256, i) => {
+    const name = old(w.dir, monthsAgo(20 + i, 1));
+    for (const suffix of ['.manifest.json', '.proof.json']) {
+      const file = path.join(w.dir, `${name}${suffix}`);
+      put(file, { ...JSON.parse(fs.readFileSync(file, 'utf8')), sha256 });
+    }
+    return name;
+  });
+  assert.deepEqual(provenBackups(w.dir).map((b) => path.basename(b.file)).sort(), [...proven].sort());
+  assert.equal(w.job().status, 'ok');
+  for (const name of forged) assert.deepEqual(left(w, name), filesOf(name), name);
+});
+
+test('the proven backups are not listed when the system does not let a mark or manifest be read', () => {
+  const w = world();
+  const [first, second] = [1, 2].map((day) => old(w.dir, monthsAgo(1, day)));
+  const real = fs.readFileSync;
+  for (const [suffix, code] of [['.proof.json', 'EPERM'], ['.manifest.json', 'EIO'], ['.proof.json', 'ENOENT'], ['.manifest.json', 'ENOTDIR']]) {
+    const read = mock.method(fs, 'readFileSync', (p, ...rest) => {
+      if (String(p).endsWith(`${second}${suffix}`)) throw Object.assign(new Error('refused'), { code });
+      return real(p, ...rest);
+    });
+    try {
+      // A file that is not there is no failure of the system: its backup is just not proven.
+      if (code === 'ENOENT' || code === 'ENOTDIR') assert.deepEqual(provenBackups(w.dir).map((b) => path.basename(b.file)), [first]);
+      else assert.throws(() => provenBackups(w.dir), (e) => e.code === code && e.mark === `${second}.proof.json`);
+    } finally {
+      read.mock.restore();
+    }
+  }
 });
 
 test('a restore folder left by a killed run is removed and the run passes', () => {
@@ -402,7 +578,7 @@ test('a removal that stops half way is finished by the next run', () => {
 test('a mark that cannot be written is a failure and nothing is removed', () => {
   for (const [env, ends, why] of [
     [{}, '.proof.json', /^the proof of engram-[\d-]+\.db could not be recorded \(EPERM\)$/],
-    [{ FAKE_ENGRAM_FAIL: '1' }, '.failed.json', /^the restore proof of engram-[\d-]+\.db failed \(exit 1\), and could not be recorded \(EPERM\)$/],
+    [{ FAKE_ENGRAM_FAIL: '1' }, '.failed.json', /^the restore proof of engram-[\d-]+\.db failed: Engram could not read the restored copy \(exit 3\), and could not be recorded \(EPERM\)$/],
   ]) {
     const w = world();
     const proven = removable(w);
@@ -473,10 +649,11 @@ test('a tool that names no new backup in the folder, or proves nothing, is never
     [{ backup: 'done' }, unnamed, 0],
     [{ outside }, unnamed, 0],
     [{ backup: `backup: ${path.join(ROOT, 'nowhere', 'engram.db')}` }, unnamed, 0],
-    [{ backupExit: 2 }, /^the backup failed \(exit 2\)$/, 0],
-    [{ verify: 'counts: match the manifest' }, /^the restore proof of engram-20260101-000000\.db failed \(exit 0\)$/, 0],
+    [{ backupExit: 2 }, /^the backup failed: the backup tool ended with exit 2$/, 0],
+    // A proof that ended by itself without its verdict is a failed one, whatever its exit.
+    [{ verify: 'counts: match the manifest' }, /^the restore proof of engram-20260101-000000\.db failed: the backup tool ended with exit 0$/, 1],
     // A proof that did not end by itself says nothing about the backup: no mark, so it is never removed.
-    [{ kill: true }, /^the restore proof of engram-20260101-000000\.db failed \((signal SIGKILL|exit 1)\)$/, WINDOWS ? 1 : 0],
+    [{ kill: true }, /^the restore proof of engram-20260101-000000\.db failed: the backup tool ended with (signal SIGKILL|exit 1)$/, WINDOWS ? 1 : 0],
   ];
   for (const [how, why, marks] of cases) {
     const w = world();
@@ -496,7 +673,7 @@ test('a tool that cannot be started is a failure', () => {
   const said = w.job({}, preload(`import cp from 'node:child_process'; import { syncBuiltinESMExports } from 'node:module';
 cp.spawnSync = () => ({ error: Object.assign(new Error('secret-engram-text'), { code: 'ENOENT' }), status: null }); syncBuiltinESMExports();`));
   assert.equal(said.status, 'failed');
-  assert.equal(said.summary, 'the backup failed (ENOENT)');
+  assert.equal(said.summary, 'the backup failed: the backup tool ended with ENOENT');
   allThere(w, proven);
 });
 

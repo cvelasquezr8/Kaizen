@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { inside, provenBackups } from './backup-job.mjs';
+import { inside, provenBackups, toolCause } from './backup-job.mjs';
 
 const USAGE = 'usage: node tools/daily/restore-drill.mjs --backup-dir <dir> [--target <dir>] [--home <dir>]';
 const TOOL = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'engram-backup', 'engram-backup.mjs');
@@ -25,7 +25,9 @@ const fold = (text) => text.replace(/\s+/g, ' ').trim();
 
 function newestBackup(dir) {
   let backups;
-  try { backups = provenBackups(dir); } catch (e) { throw new Refused(`${dir} cannot be listed (${e.code ?? 'error'})`); }
+  try { backups = provenBackups(dir); } catch (e) {
+    throw new Refused(e.mark ? `${e.mark} or its manifest cannot be read (${e.code})` : `${dir} cannot be listed (${e.code ?? 'error'})`);
+  }
   if (!backups.length) throw new Refused(`no proven backup in ${dir}`);
   return backups[0].file;
 }
@@ -35,12 +37,7 @@ function restore(file, target, store) {
   const r = spawnSync(process.execPath, [TOOL, 'verify', file, '--target', target],
     { encoding: 'utf8', env: { ...process.env, ENGRAM_DATA_DIR: store }, windowsHide: true });
   if (r.status === 0 && /^VERIFY OK\r?$/m.test(r.stdout)) return;
-  const said = /^engram-backup: (.+?)\r?$/m.exec(r.stderr ?? '')?.[1]
-    // What stays is for the drill to decide.
-    .replace(/ \(restore folder kept: .*\)$/, '')
-    // Engram's own words could quote a memory.
-    .replace(/^(engram read-back failed: (?:exit \d+|signal \w+)):.*$/, '$1');
-  throw new Refused(said ?? `the restore of ${path.basename(file)} failed (${ending(r)})`);
+  throw new Refused(`the restore of ${path.basename(file)} failed: ${toolCause(r)}`);
 }
 
 // The counts the restore proof has just found again in the restored copy.

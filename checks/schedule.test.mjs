@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { isDue, loadTable, readResult, schedule, stateDir, writeResult } from './schedule.mjs';
+import { isDue, loadTable, readResult, renameOver, schedule, stateDir, writeResult } from './schedule.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -153,6 +153,24 @@ test('a rename that stays refused fails, keeps the earlier result and removes th
     assert.equal(readResult(home, 'F63').summary, 'done');
     assert.deepEqual(fs.readdirSync(stateDir(home)), ['F63.json']);
   }
+});
+
+test('renameOver moves a file over another, tries a refused rename again and throws what stays refused', () => {
+  const home = tmp();
+  const [from, to] = ['from', 'to'].map((name) => path.join(home, name));
+  fs.writeFileSync(from, 'new');
+  fs.writeFileSync(to, 'old');
+  const real = fs.renameSync;
+  let calls = 0;
+  const busy = mock.method(fs, 'renameSync', (...a) => {
+    if (++calls < 3) throw Object.assign(new Error('busy'), { code: 'EACCES' });
+    return real(...a);
+  });
+  try { renameOver(from, to); } finally { busy.mock.restore(); }
+  assert.equal(calls, 3);
+  assert.deepEqual(fs.readdirSync(home), ['to']);
+  assert.equal(fs.readFileSync(to, 'utf8'), 'new');
+  assert.throws(() => renameOver(from, to), { code: 'ENOENT' });
 });
 
 test('readResult: no file is null, anything that cannot be trusted names its reason', () => {

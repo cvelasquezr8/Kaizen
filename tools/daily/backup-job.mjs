@@ -21,6 +21,8 @@ const PROVEN = '.proof.json';
 const FAILED = '.failed.json';
 const KEEP_NEWEST = 14;
 const KEEP_MONTHS = 12;
+const SHA256 = /^[0-9a-f]{64}$/;
+const WINDOWS = process.platform === 'win32';
 
 // A failure of the job, with the words its result carries.
 class Refused extends Error {}
@@ -49,11 +51,28 @@ function realPath(p) {
   return path.join(fs.existsSync(head) ? fs.realpathSync.native(head) : head, ...tail);
 }
 
-// Whether child is parent or lies inside it, by real paths.
+// Which file or folder the system says this is, or null when there is none or it has no number.
+function identity(p) {
+  let s;
+  try { s = fs.statSync(p, { bigint: true }); } catch (e) {
+    if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return null;
+    throw e;
+  }
+  return s.ino === 0n ? null : `${s.dev}:${s.ino}`;
+}
+
+// Whether child is parent or lies inside it: by real paths, and by the identity of each folder above child, which also knows
+// another name for the same folder (a share name of a local folder, a mount).
 export function inside(child, parent) {
-  const text = (p) => (process.platform === 'win32' ? realPath(p).toLowerCase() : realPath(p));
+  const text = (p) => (WINDOWS ? realPath(p).toLowerCase() : realPath(p));
   const rel = path.relative(text(parent), text(child));
-  return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+  if (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)) return true;
+  const wanted = identity(parent);
+  if (wanted === null) return false;
+  for (let head = realPath(child); ; head = path.dirname(head)) {
+    if (identity(head) === wanted) return true;
+    if (path.dirname(head) === head) return false;
+  }
 }
 
 const same = (a, b) => inside(a, b) && inside(b, a);
@@ -62,8 +81,9 @@ const same = (a, b) => inside(a, b) && inside(b, a);
 // existing parent that is a folder this user may write to.
 function folderProblem(value, store) {
   if (!value) return `${VARIABLE} is not set`;
-  // A short name would be read from whatever folder the process is in.
-  if (!path.isAbsolute(value)) return `${value} is not a full path`;
+  // A short name would be read from whatever folder the process is in, and on Windows a path with no drive or share from
+  // whatever drive it is on.
+  if (!path.isAbsolute(value) || (WINDOWS && path.parse(value).root.length < 2)) return `${value} is not a full path`;
   try {
     if (inside(value, store)) return `${value} is inside the store`;
     let head = path.resolve(value);
@@ -77,25 +97,29 @@ function folderProblem(value, store) {
 }
 
 // What the marks in `dir` say, newest first. A mark counts only when it parses, is ours, names the file beside it and has the
-// sha256 of that file's manifest, and when backup and mark are plain files. Everything else is not listed, so it is never
-// touched. `halfRemoved` holds our marks whose backup is gone: a run stopped while removing it.
+// SHA-256 of that file's manifest, and when backup and mark are plain files. Everything else is not listed, so it is never
+// touched. `halfRemoved` holds our marks whose backup is gone: a run stopped while removing it. `unread` is the first mark
+// whose files the system did not let this process read, with the error code.
 function marked(dir) {
   const lists = { [PROVEN]: [], [FAILED]: [], halfRemoved: [] };
   let names = [];
   try { names = fs.readdirSync(dir); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+  // Windows names one file whatever the case of the letters.
+  const fold = (name) => (WINDOWS ? name.toLowerCase() : name);
+  const all = new Set(names.map(fold));
   for (const name of names) {
     const kind = [PROVEN, FAILED].find((suffix) => name.endsWith(suffix));
     if (!kind) continue;
     const backup = name.slice(0, -kind.length);
     // A backup with a proof beside it is never removed as a failed one.
-    if (kind === FAILED && names.includes(`${backup}${PROVEN}`)) continue;
+    if (kind === FAILED && all.has(fold(`${backup}${PROVEN}`))) continue;
     const file = path.join(dir, backup);
     const mark = path.join(dir, name);
     const manifestFile = `${file}.manifest.json`;
     try {
       if (!plain(mark)) continue;
       const said = readJson(mark);
-      if (said.by !== BY || said.backup !== backup || typeof said.sha256 !== 'string') continue;
+      if (said.by !== BY || said.backup !== backup || typeof said.sha256 !== 'string' || !SHA256.test(said.sha256)) continue;
       const found = lstatOrNull(file);
       const manifest = plain(manifestFile) ? readJson(manifestFile) : null;
       if (manifest && manifest.sha256 !== said.sha256) continue;
@@ -105,14 +129,23 @@ function marked(dir) {
       }
       const createdAt = Date.parse(manifest?.createdAt);
       if (found.isFile() && Number.isFinite(createdAt)) lists[kind].push({ file, mark, createdAt, sha256: said.sha256 });
-    } catch { /* what cannot be read does not count */ }
+    } catch (e) {
+      // What cannot be read does not count. A file with damaged text has no code, and one that is gone is not there.
+      if (e.code && e.code !== 'ENOENT' && e.code !== 'ENOTDIR') lists.unread ??= { mark: name, code: e.code };
+    }
   }
   const newestFirst = (a, b) => b.createdAt - a.createdAt;
-  return { proven: lists[PROVEN].sort(newestFirst), failed: lists[FAILED].sort(newestFirst), halfRemoved: lists.halfRemoved };
+  const { halfRemoved, unread } = lists;
+  return { proven: lists[PROVEN].sort(newestFirst), failed: lists[FAILED].sort(newestFirst), halfRemoved, unread };
 }
 
-// The backups of `dir` that passed their proof, newest first: [{ file, mark, createdAt, sha256 }].
-export const provenBackups = (dir) => marked(dir).proven;
+// The backups of `dir` that passed their proof, newest first: [{ file, mark, createdAt, sha256 }]. Throws, with the name of
+// the mark and the error code, when the system hides one: the newest of the list could be another one then.
+export function provenBackups(dir) {
+  const { proven, unread } = marked(dir);
+  if (unread) throw Object.assign(new Error(`cannot read ${unread.mark}`), unread);
+  return proven;
+}
 
 // The proven backups that no rule keeps. Kept: the newest 14, and the oldest of each of this month and the 11 before, by the
 // local time of this machine. A month ahead of `now` (a clock that was wrong) is kept too.
@@ -165,19 +198,60 @@ function clearRestore(folder, guarded) {
   return null;
 }
 
-// One command of the backup tool. Its stderr is passed on for a run by hand; it never goes into the result.
-function tool(args, env) {
-  const r = spawnSync(process.execPath, [TOOL, ...args], { encoding: 'utf8', env, windowsHide: true });
-  if (r.stderr) process.stderr.write(r.stderr);
-  return r;
-}
+// One command of the backup tool.
+const tool = (args, env) => spawnSync(process.execPath, [TOOL, ...args], { encoding: 'utf8', env, windowsHide: true });
 
 const ending = (r) => r.error?.code ?? (r.signal ? `signal ${r.signal}` : `exit ${r.status}`);
+
+// The cause for each message of the backup tool, chosen by how it starts. A message holds paths of this machine and words of
+// Engram that can quote a memory, so only an exit number, a signal name or an error code is ever taken from it.
+const READ_BACK = '^engram read-back failed: ';
+const SPAWN = `${READ_BACK}spawnSync (?:(?!: ).)* `;
+const CAUSES = [
+  [/^store not found: /, 'the store was not found'],
+  [/^refused: the store file is empty: /, 'the store file is empty'],
+  [/^refused: the store has no tables: /, 'the store has no tables'],
+  [/^refused: .* is inside the live store /, 'the backup folder is inside the store'],
+  [/^refused: .* is, contains or sits in the live store /, 'the restore folder is, holds or sits in the live store'],
+  [/^refused: .* is not a folder inside the temp folder /, 'the restore folder is not inside the temp folder'],
+  [/^refused: target .* is not empty$/, 'the restore folder is not empty'],
+  [/^database is locked/, 'the store is locked'],
+  [/^file is not a database/, 'the store file is not a database'],
+  [/^database disk image is malformed/, 'the store file is damaged'],
+  [/^(?:database or disk is full|ENOSPC\b)/, 'the disk is full'],
+  [/^(E[A-Z]+): /, 'a file operation failed ($1)'],
+  [/^backup not found: /, 'the backup was not found'],
+  [/^manifest missing or unreadable: /, 'the manifest is missing or unreadable'],
+  [/^manifest is incomplete, /, 'the manifest is incomplete'],
+  [/^SHA-256 of .* does not match its manifest$/, 'the SHA-256 does not match the manifest'],
+  [/^integrity check failed on /, 'the integrity check of the restored copy failed'],
+  [/^restored copy is not readable: /, 'the restored copy is not readable'],
+  [/^counts differ: /, 'the counts differ from the manifest'],
+  [new RegExp(`${READ_BACK}engram not found: `), 'Engram was not found'],
+  [new RegExp(`${READ_BACK}(exit \\d+|signal [A-Z0-9]+)(?=: |$)`), 'Engram could not read the restored copy ($1)'],
+  [new RegExp(`${SPAWN}(ENOBUFS|ETIMEDOUT)(?=: |$)`), 'Engram did not end in time or printed too much ($1)'],
+  [new RegExp(`${SPAWN}(E[A-Z]+)(?=: |$)`), 'Engram could not be run ($1)'],
+  [new RegExp(READ_BACK), 'Engram could not read the restored copy'],
+  [/^this tool needs node:sqlite /, 'this Node cannot run the backup tool'],
+  [/^usage: /, 'the backup tool did not accept its arguments'],
+  [/^no destination: /, 'the backup tool was given no folder'],
+];
+
+// Why a run of the backup tool failed, in words of this job: from its spawnSync result, the cause of its message, or how it
+// ended when the message is not one of the list.
+export function toolCause(r) {
+  const said = /^engram-backup: (.+?)\r?$/m.exec(r.stderr ?? '')?.[1].replace(/ \(restore folder kept: .*\)$/, '') ?? '';
+  for (const [pattern, cause] of CAUSES) {
+    const found = pattern.exec(said);
+    if (found) return cause.replace('$1', found[1]);
+  }
+  return `the backup tool ended with ${ending(r)}`;
+}
 
 // A new backup in `dir`, proven and marked: { file, size }. Throws Refused otherwise.
 function backUp(dir, env, restore, now) {
   const made = tool(['backup', '--out', dir], env);
-  if (made.status !== 0) throw new Refused(`the backup failed (${ending(made)})`);
+  if (made.status !== 0) throw new Refused(`the backup failed: ${toolCause(made)}`);
   const file = /^backup: (.+?)\r?$/m.exec(made.stdout)?.[1];
   if (!file || !plain(file) || !same(path.dirname(file), dir)) throw new Refused('the backup tool named no new backup in the folder');
   const name = path.basename(file);
@@ -186,9 +260,9 @@ function backUp(dir, env, restore, now) {
   if (typeof manifest?.sha256 !== 'string') throw new Refused(`the manifest of ${name} cannot be read`);
   const proof = tool(['verify', file, '--target', restore], env);
   const passed = proof.status === 0 && /^VERIFY OK\r?$/m.test(proof.stdout);
-  const why = passed ? null : `the restore proof of ${name} failed (${ending(proof)})`;
+  const why = passed ? null : `the restore proof of ${name} failed: ${toolCause(proof)}`;
   // A proof that did not end by itself says nothing about the backup: it gets no mark, so it is never removed.
-  if (passed || proof.status > 0) {
+  if (passed || proof.status !== null) {
     const mark = { by: BY, backup: name, sha256: manifest.sha256, at: new Date(now).toISOString() };
     try {
       fs.writeFileSync(`${file}${passed ? PROVEN : FAILED}`, `${JSON.stringify(mark)}\n`, { flag: 'wx' });

@@ -57,13 +57,17 @@ node tools/daily/backup-job.mjs [--home <dir>]
 node tools/daily/backup-job.mjs --check [--profiles] [--home <dir>]
 ```
 - `ok` needs both steps and every removal. The summary has the size, how many proven backups stay and how many backups were removed.
-- The folder must be a full path outside the store. With no usable folder nothing is written and nothing is removed.
-- The restore folder holds a copy of the memory. It is removed before the run and after it, however the run ends. A link in its place is not followed: the job fails.
-- A backup that passed gets `<backup>.proof.json` beside it, one that failed its proof `<backup>.failed.json`: who made it (`kaizen-daily`), the file name, the SHA-256 and the time. A proof that did not start, or ended by a signal, leaves no mark. On Windows a proof ended by another process looks like a failed one and is marked so.
-- Only a file with a mark that agrees with its manifest is ever removed. Any other file of the folder is never touched.
+- A run that fails says why: `the backup failed: <cause>` or `the restore proof of <backup> failed: <cause>`. The cause is a phrase of this job, chosen by how the message of the backup tool starts; only an exit number, a signal name or an error code is taken from the message. A message the job does not know gives `the backup tool ended with exit <n>` (or the signal or the error code). The words of the tool are printed nowhere, also in a run by hand: run `engram-backup.mjs` itself to read them.
+- The folder must be a full path (on Windows with a drive or a share at its start) outside the store, also under another name for it (a link, a share name). With no usable folder nothing is written and nothing is removed.
+- The restore folder holds a copy of the memory. It is removed before the run and after it, whether the run passed or failed. A run that is killed leaves it until the next run removes it. A link in its place is not followed: the job fails.
+- The name `kaizen-daily-restore` in the temp folder belongs to this job, which removes whatever has it.
+- A backup that passed gets `<backup>.proof.json` beside it, one that failed its proof `<backup>.failed.json`: who made it (`kaizen-daily`), the file name, the SHA-256 and the time. A proof that ended by itself without `VERIFY OK` is a failed one, whatever its exit. A proof that did not start, or ended by a signal, leaves no mark. On Windows a proof ended by another process looks like a failed one and is marked so.
+- A proof that fails because of the machine (no Engram, a full disk) marks the backup failed too, and of the failed ones only the newest stays: the result says the cause.
+- Only a file with a mark that agrees with its manifest, on a SHA-256 of 64 hexadecimal digits, is ever removed. Any other file of the folder is never touched.
 - After an `ok` it keeps the newest 14 proven backups and the oldest proven one of this month and of each of the 11 before (local time of `createdAt` in the manifest), and the backup of the run. The other proven ones are removed.
 - Of the failed ones only the newest stays, after a failed run too.
 - A removal takes the `.db`, then its manifest, then the mark, so a run that stops half way is finished by the next one. A removal that fails makes the run `failed` and names the file.
+- Move a backup, its manifest and its mark together. A mark whose `.db` is gone is taken for a removal that stopped half way, and it is removed with the manifest.
 - The old backups are not read again: one damaged after its proof still counts as proven.
 - The limit of 60 s is an assumption, not a measure. A backup killed at the limit leaves a `.partial` file, a copy of the memory, which this job never touches because it cannot prove who made it: delete it by hand. A backup killed before its mark stays for good too.
 - A run by hand takes no lock. Use `daily.mjs run --job F63` when a session may be running the job: two runs at once share the restore folder.
@@ -78,7 +82,8 @@ Test: `node --test tools/daily/backup-job.test.mjs` (made-up stores, a fake engr
 node tools/daily/restore-drill.mjs --backup-dir <dir> [--target <dir>] [--home <dir>]
 ```
 - `DRILL OK <backup>: <n> observations, <n> sessions, newest #<id>` and exit 0 only when every step passed. Any other ending, a usage error too, is one `drill failed: <why>` line on stderr and exit 1.
-- The restore and its proof are `engram-backup.mjs verify`: SHA-256, integrity check, counts equal to the manifest, and Engram opens the copy.
+- The restore and its proof are `engram-backup.mjs verify`: SHA-256, integrity check, counts equal to the manifest, and Engram opens the copy. A restore that fails is `the restore of <backup> failed: <cause>`, with the causes of the backup job.
+- A mark or manifest that the system does not let be read fails the drill: an older backup is never drilled in its place.
 - The newest memory is the highest `id` of `observations` with no `deleted_at`, read from the backup file. Then `engram timeline <id> --before 1 --after 1 --all` runs on the restored folder only (no other `ENGRAM_*` variable, no release check). The drill needs the line of that id with the title of the backup: white space is folded, and a title cut with `...` passes when at least 40 characters of it are there. No title or content is printed.
 - The live store (`ENGRAM_DATA_DIR` when set, else `.engram` of the home) is never opened. The drill refuses a target that is it, holds it or sits in it, also through a link, and a temp folder inside it.
 - The default target is a new `kaizen-restore-drill-*` folder in the temp folder. It holds a copy of private memory and is removed when the drill ends, passed or failed; a removal that fails is a failed drill that names it. A drill that is killed (Ctrl-C too) leaves it: delete it by hand.
@@ -93,9 +98,9 @@ Test: `node --test tools/daily/restore-drill.test.mjs` (made-up stores, a fake e
 node tools/daily/health-jobs.mjs doctor|liveness [--home <dir>]
 ```
 - The report is `doctor-<YYYY-MM-DD>.txt` or `liveness-<YYYY-MM-DD>.txt` (local day) in the state folder; a second run of a day replaces it. The last 30 of each kind stay, by the date in the name, and no other file is touched. It can hold paths of this machine: it is never printed, and the result holds only counts, names and the path of the report.
-- Doctor: `found` names the `BROKEN` lines, without `liveness`, `start-context` and `schedule`; with exit 1 and no other broken line, it names all of them. `UNKNOWN` lines are counted, not broken.
+- Doctor: `found` names the `BROKEN` lines, without `liveness`, `start-context` and `schedule`; one of these that ends by saying its module is missing from the Kaizen clone or cannot be loaded is named too. With exit 1 and no other broken line, it names all of them. `UNKNOWN` lines are counted, not broken.
 - Liveness: `found` names the broken components; dormant and unknown ones are counted only.
-- `failed`, never `ok`: the check cannot start, ends by a signal or prints more than 8 MB; its output cannot be read (no item line for the doctor, no summary line for the liveness check, or an exit or a count that says otherwise); or the report cannot be saved or an old one cannot be removed. The job has no time limit of its own: the one of the runner applies.
+- `failed`, never `ok`: the check cannot start, ends by a signal or prints more than 8 MB; its output cannot be read (no item line for the doctor, no summary line for the liveness check, or an exit or a count that says otherwise); or the report cannot be saved or an old one cannot be removed. In the last case the report was saved: the result keeps its path and the names. The job has no time limit of its own: the one of the runner applies.
 - A run by hand saves the report but writes no schedule result: use `daily.mjs run --job F67` (or `F68`) for that.
 
 Test: `node --test tools/daily/health-jobs.test.mjs` (fake checks in a scratch checkout, scratch homes).

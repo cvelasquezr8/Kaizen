@@ -9,12 +9,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { stateDir } from '../../checks/schedule.mjs';
+import { renameOver, stateDir } from '../../checks/schedule.mjs';
 
 const USAGE = 'usage: node tools/daily/health-jobs.mjs doctor|liveness [--home <dir>]';
 const CHECKOUT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 // The doctor lines whose BROKEN is no broken install.
 const SOFT = ['liveness', 'start-context', 'schedule'];
+// How one of them ends when the module of its check is not there or does not load: that is a broken install.
+const NO_MODULE = /(?:is missing from the Kaizen clone|cannot be loaded)$/;
 const MAX_OUTPUT = 8 * 1024 * 1024;
 const KEEP = 30;
 
@@ -25,14 +27,14 @@ const unreadable = (what, code) => failed(`${what} gave no readable result (${co
 // The result of a run of checks/doctor.mjs: { status, summary, named }. Only the names of its item lines are kept.
 export function doctorResult({ code, stdout }) {
   // The colon ends the name, so a component line under an item (`liveness-hook:x:`) is not one.
-  const items = [...stdout.matchAll(/^(OK|BROKEN|MISSING|UNKNOWN) ([\w.-]+):(?!\S)/gm)];
-  const broken = items.filter((m) => m[1] === 'BROKEN').map((m) => m[2]);
+  const items = [...stdout.matchAll(/^(OK|BROKEN|MISSING|UNKNOWN) ([\w.-]+):(?!\S)(.*)$/gm)];
+  const broken = items.filter((m) => m[1] === 'BROKEN');
   // 1, 4 and 5 say that something is broken: with no line that does, the output is not the whole of it.
   if (![0, 1, 3, 4, 5].includes(code) || !items.length || ([1, 4, 5].includes(code) && !broken.length)) return unreadable('the doctor', code);
-  let named = broken.filter((name) => !SOFT.includes(name));
+  let named = broken.filter(([, , name, said]) => !SOFT.includes(name) || NO_MODULE.test(said));
   // Exit 1 is a broken install even when only lines that are soft in other cases say so.
   if (code === 1 && !named.length) named = broken;
-  return judged(`${named.length} broken, ${items.filter((m) => m[1] === 'UNKNOWN').length} unknown`, named);
+  return judged(`${named.length} broken, ${items.filter((m) => m[1] === 'UNKNOWN').length} unknown`, named.map((m) => m[2]));
 }
 
 // The result of a run of checks/liveness.mjs: { status, summary, named }. A dormant component is counted, not found.
@@ -53,7 +55,8 @@ const CHECKS = {
 };
 
 // Saves <kind>-<local day>.txt in the state folder, through a temporary file so a reader never sees half of it, then keeps
-// the newest KEEP reports of that kind by the day in the name. Returns the path; throws when it cannot do either.
+// the newest KEEP reports of that kind by the day in the name. Returns the path; throws when it cannot do either, with the path
+// in `saved` when the report is there and an older one could not be removed.
 export function saveReport(home, kind, text, now) {
   const dir = stateDir(home);
   const at = new Date(now);
@@ -63,14 +66,16 @@ export function saveReport(home, kind, text, now) {
   fs.mkdirSync(dir, { recursive: true });
   try {
     fs.writeFileSync(temp, text);
-    fs.renameSync(temp, file);
+    renameOver(temp, file);
   } catch (e) {
     fs.rmSync(temp, { force: true });
     throw e;
   }
   const report = new RegExp(`^${kind}-\\d{4}-\\d{2}-\\d{2}\\.txt$`);
   const old = fs.readdirSync(dir, { withFileTypes: true }).filter((e) => e.isFile() && report.test(e.name)).map((e) => e.name).sort().slice(0, -KEEP);
-  for (const name of old) fs.rmSync(path.join(dir, name), { force: true });
+  for (const name of old) {
+    try { fs.rmSync(path.join(dir, name), { force: true }); } catch (e) { throw Object.assign(e, { saved: file }); }
+  }
   return file;
 }
 
@@ -80,14 +85,17 @@ function runJob(kind, home, now = Date.now()) {
   const r = spawnSync(process.execPath, [path.join(CHECKOUT, 'checks', `${kind}.mjs`), '--home', home, '--kaizen', CHECKOUT],
     { encoding: 'utf8', maxBuffer: MAX_OUTPUT, windowsHide: true });
   let artifact;
+  let kept = null;
   try {
     artifact = saveReport(home, kind, `${r.stdout ?? ''}${r.stderr ?? ''}`, now);
   } catch (e) {
-    return { ...failed(`the report could not be saved (${e.code ?? 'error'})`), artifact: null };
+    if (!e.saved) return { ...failed(`the report could not be saved (${e.code ?? 'error'})`), artifact: null };
+    artifact = e.saved;
+    kept = { status: 'failed', summary: `an old report could not be removed (${e.code ?? 'error'})` };
   }
   // Not started, ended by a signal or over the buffer: what it printed, if anything, is not its whole answer.
   const cut = r.error?.code ?? (r.signal ? `signal ${r.signal}` : null);
-  return { ...(cut ? failed(`${what} did not end by itself (${cut})`) : read({ code: r.status, stdout: r.stdout })), artifact };
+  return { ...(cut ? failed(`${what} did not end by itself (${cut})`) : read({ code: r.status, stdout: r.stdout })), ...kept, artifact };
 }
 
 function main([kind, ...args]) {

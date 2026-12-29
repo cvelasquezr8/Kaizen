@@ -63,6 +63,17 @@ export function readResult(home, id) {
   return why ? { untrusted: why } : r;
 }
 
+// Renames a file over another. Windows refuses it for a moment while another process holds the target open, so it is tried
+// again a few times.
+export function renameOver(from, to) {
+  for (let i = 1; ; i++) {
+    try { fs.renameSync(from, to); return; } catch (e) {
+      if (i >= RENAME_TRIES || !['EPERM', 'EACCES', 'EBUSY'].includes(e.code)) throw e;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+    }
+  }
+}
+
 // Written beside the target and renamed over it, so a reader never sees half a result.
 export function writeResult(home, result) {
   const why = FUNCTION_ID.test(result?.id) ? problem(result, result.id) : 'no function id';
@@ -72,13 +83,7 @@ export function writeResult(home, result) {
   fs.mkdirSync(stateDir(home), { recursive: true });
   try {
     fs.writeFileSync(temp, `${JSON.stringify(result)}\n`);
-    for (let i = 1; ; i++) {
-      try { fs.renameSync(temp, file); return; } catch (e) {
-        // Windows refuses a rename for a moment while another process holds the target open.
-        if (i >= RENAME_TRIES || !['EPERM', 'EACCES', 'EBUSY'].includes(e.code)) throw e;
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
-      }
-    }
+    renameOver(temp, file);
   } catch (e) {
     fs.rmSync(temp, { force: true });
     throw e;

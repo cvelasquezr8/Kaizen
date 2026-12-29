@@ -287,29 +287,41 @@ test('a count that differs from the manifest fails the drill', () => {
   const manifest = JSON.parse(fs.readFileSync(`${file}.manifest.json`, 'utf8'));
   manifest.tables.observations = 5;
   fs.writeFileSync(`${file}.manifest.json`, JSON.stringify(manifest));
-  failed(w, w.drill(), 'counts differ: observations recorded 5, restored 4');
+  failed(w, w.drill(), `the restore of ${path.basename(file)} failed: the counts differ from the manifest`);
 });
 
 test('a backup that was changed after its proof fails the drill', () => {
   const w = world();
   const file = w.backUp();
   fs.appendFileSync(file, 'changed');
-  failed(w, w.drill(), `SHA-256 of ${file} does not match its manifest`);
+  failed(w, w.drill(), `the restore of ${path.basename(file)} failed: the SHA-256 does not match the manifest`);
 });
 
 test('a restore proof whose Engram read-back fails says so without the words of Engram', () => {
   const w = world();
-  w.backUp();
-  failed(w, w.drill({ FAKE_ENGRAM_FAIL: 'projects' }), 'engram read-back failed: exit 3');
+  const name = path.basename(w.backUp());
+  failed(w, w.drill({ FAKE_ENGRAM_FAIL: 'projects' }), `the restore of ${name} failed: Engram could not read the restored copy (exit 3)`);
 });
 
 test('a restore proof that does not run, or ends without its verdict, fails the drill', () => {
   const w = world();
   const file = w.backUp();
   const name = path.basename(file);
-  failed(w, w.drill({}, breakSpawn('verify', { status: null, stdout: null, stderr: null, error: { code: 'EAGAIN' } })), `the restore of ${name} failed (EAGAIN)`);
-  failed(w, w.drill({}, breakSpawn('verify', { status: 0, stdout: '', stderr: '' })), `the restore of ${name} failed (exit 0)`);
-  failed(w, w.drill({}, breakSpawn('verify', { status: 1, stdout: 'VERIFY OK\n', stderr: '' })), `the restore of ${name} failed (exit 1)`);
+  const ended = (how) => `the restore of ${name} failed: the backup tool ended with ${how}`;
+  failed(w, w.drill({}, breakSpawn('verify', { status: null, stdout: null, stderr: null, error: { code: 'EAGAIN' } })), ended('EAGAIN'));
+  failed(w, w.drill({}, breakSpawn('verify', { status: 0, stdout: '', stderr: '' })), ended('exit 0'));
+  failed(w, w.drill({}, breakSpawn('verify', { status: 1, stdout: 'VERIFY OK\n', stderr: '' })), ended('exit 1'));
+});
+
+// The real message of a read-back that could not be run holds what Engram wrote, which can quote a memory.
+test('the words of Engram are not printed when it prints too much, nor any path of a message that is not known', () => {
+  const w = world();
+  const name = path.basename(w.backUp());
+  const printed = (message, cause) => failed(w, w.drill({}, breakSpawn('verify', { status: 1, stdout: '', stderr: `engram-backup: ${message}\n` })),
+    `the restore of ${name} failed: ${cause}`);
+  printed('engram read-back failed: spawnSync C:\\engram.exe ENOBUFS: PRIVATE-title-1 (restore folder kept: x)',
+    'Engram did not end in time or printed too much (ENOBUFS)');
+  printed('PRIVATE-title-1', 'the backup tool ended with exit 1');
 });
 
 // ---- no backup ----
@@ -323,6 +335,20 @@ test('with no proven backup, an absent folder, an empty one or one with unproven
   w.backUpByHand();
   check();
   assert.deepEqual(w.asked(), []);
+});
+
+test('a mark or manifest of the newest backup that cannot be read fails the drill, never an older backup', () => {
+  const w = world();
+  const first = w.backUp();
+  w.sql("INSERT INTO observations VALUES (7, 's1', 'PRIVATE-title-7', 'x', 'alpha', NULL)");
+  const second = path.basename(w.backUp());
+  for (const suffix of ['.proof.json', '.manifest.json']) {
+    failed(w, w.drill({}, breakFs('readFileSync', `${second}${suffix}`)), `${second}.proof.json or its manifest cannot be read (EPERM)`);
+  }
+  // A mark that is gone is not a failure of the system: the backup it proved is just not proven.
+  const gone = patchFs(`const real = fs.readFileSync;
+fs.readFileSync = (p, ...rest) => { if (String(p).endsWith(${JSON.stringify(`${second}.proof.json`)})) throw Object.assign(new Error('gone'), { code: 'ENOENT' }); return real(p, ...rest); };`);
+  passed(w.drill({}, gone), first, 4, 2, 3);
 });
 
 test('a backup folder that cannot be listed fails the drill', () => {
@@ -383,7 +409,7 @@ test('a target that is not empty is refused and left as it is', () => {
   const target = path.join(w.tmp, 'mine');
   put(path.join(target, 'keep.txt'), 'mine');
   const before = snapshot(target);
-  failed(w, w.drill({}, [], ['--target', target]), `refused: target ${target} is not empty`);
+  failed(w, w.drill({}, [], ['--target', target]), /^drill failed: the restore of engram-[\d-]+\.db failed: the restore folder is not empty\n$/);
   assert.deepEqual(snapshot(target), before);
 });
 

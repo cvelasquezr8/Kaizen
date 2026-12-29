@@ -5,7 +5,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import test, { after } from 'node:test';
+import test, { after, mock } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { isDue, loadTable, readResult, stateDir, writeResult } from '../../checks/schedule.mjs';
 import { doctorResult, livenessResult, saveReport } from './health-jobs.mjs';
@@ -131,6 +131,22 @@ test('with exit 1 and only soft lines broken, those are named', () => {
   assert.deepEqual(doctorResult({ code: 1, stdout }), { status: 'found', summary: '2 broken, 0 unknown', named: ['liveness', 'schedule'] });
 });
 
+// The doctor names a check whose module it cannot run on a line that is soft otherwise. Its words are read from its source,
+// so a change of them there is seen here.
+test('a soft line that says its module is missing or cannot be loaded is broken, also beside other broken lines', () => {
+  const source = fs.readFileSync(path.join(HERE, '..', '..', 'checks', 'doctor.mjs'), 'utf8');
+  const lines = [...source.matchAll(/'(checks\/(liveness|schedule)\.mjs [^'\n]+)'/g)];
+  assert.equal(lines.length, 4, lines.map((m) => m[1]).join('\n'));
+  for (const [, detail, name] of lines) {
+    for (const eol of ['\n', '\r\n']) {
+      const stdout = ['OK core: x', 'BROKEN hooks: stale', `BROKEN ${name}: ${detail}`, 'BROKEN start-context: over', ''].join(eol);
+      assert.deepEqual(doctorResult({ code: 1, stdout }), { status: 'found', summary: '2 broken, 0 unknown', named: ['hooks', name] }, detail);
+    }
+    // Also with the exit of soft lines only.
+    assert.deepEqual(doctorResult({ code: 4, stdout: `OK core: x\nBROKEN ${name}: ${detail}\n` }).named, [name], detail);
+  }
+});
+
 test('a doctor output that cannot be read is failed, never ok', () => {
   const failed = (code, stdout) => {
     const r = doctorResult({ code, stdout });
@@ -192,6 +208,21 @@ test('a report is named by the local day, holds the text and leaves no temporary
   assert.equal(early, path.join(stateDir(home), 'doctor-2026-01-02.txt'));
   assert.equal(saveReport(home, 'doctor', 'second\n', new Date(2026, 0, 2, 23, 55).getTime()), early);
   assert.equal(fs.readFileSync(early, 'utf8'), 'second\n');
+  assert.deepEqual(fs.readdirSync(stateDir(home)), ['doctor-2026-01-02.txt']);
+});
+
+test('a rename of the report refused for a moment is tried again', () => {
+  const home = path.join(ROOT, 'report-busy');
+  const real = fs.renameSync;
+  let calls = 0;
+  const busy = mock.method(fs, 'renameSync', (...a) => {
+    if (++calls < 3) throw Object.assign(new Error('busy'), { code: 'EPERM' });
+    return real(...a);
+  });
+  let file;
+  try { file = saveReport(home, 'doctor', 'kept', new Date(2026, 0, 2, 12).getTime()); } finally { busy.mock.restore(); }
+  assert.equal(calls, 3);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'kept');
   assert.deepEqual(fs.readdirSync(stateDir(home)), ['doctor-2026-01-02.txt']);
 });
 
@@ -284,16 +315,26 @@ for (const kind of ['doctor', 'liveness']) {
   });
 }
 
-for (const [call, ends] of [['mkdirSync', 'schedule'], ['writeFileSync', '.tmp'], ['renameSync', '.tmp'], ['readdirSync', 'schedule'], ['rmSync', '-01.txt']]) {
+for (const [call, ends] of [['mkdirSync', 'schedule'], ['writeFileSync', '.tmp'], ['renameSync', '.tmp'], ['readdirSync', 'schedule']]) {
   test(`a report that cannot be saved (${call}) is failed, never ok`, () => {
     const w = world();
-    // 30 older reports, so the run has one to remove.
-    if (call === 'rmSync') for (let i = 1; i <= 30; i++) put(path.join(w.state, `doctor-2000-${String(i).padStart(2, '0')}-01.txt`), 'old');
     const said = w.job('doctor', { FAKE_STDOUT: HEALTHY.doctor }, breakFs(call, ends));
     assert.deepEqual(said, { status: 'failed', summary: 'the report could not be saved (EPERM)', named: [], artifact: null });
     if (call === 'renameSync') assert.deepEqual(fs.readdirSync(w.state).filter((n) => n.endsWith('.tmp')), []);
   });
 }
+
+test('an old report that cannot be removed is failed, and the saved report and its names are kept', () => {
+  const w = world();
+  // 30 older reports, so the run has one to remove.
+  for (let i = 1; i <= 30; i++) put(path.join(w.state, `doctor-2000-${String(i).padStart(2, '0')}-01.txt`), 'old');
+  const said = w.job('doctor', { FAKE_STDOUT: DOCTOR_OUT, FAKE_EXIT: '1' }, breakFs('rmSync', '-01.txt'));
+  const today = w.reports().find((name) => !name.startsWith('doctor-2000-'));
+  assert.deepEqual(said, {
+    status: 'failed', summary: 'an old report could not be removed (EPERM)', named: ['hooks'], artifact: path.join(w.state, today),
+  });
+  assert.equal(fs.readFileSync(said.artifact, 'utf8'), DOCTOR_OUT);
+});
 
 test('a result of today makes the job quiet, and the next day it is due', () => {
   const w = world();
