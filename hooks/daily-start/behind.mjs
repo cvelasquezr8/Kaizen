@@ -1,7 +1,7 @@
 // The line of the session start about an installed copy that is behind: files the installer ships changed between the commit
-// in the manifest of this profile and the local main of the Kaizen checkout. null when there is nothing to say; a comparison
-// that cannot be made is a line too. Git runs with the environment of the caller, so the hook removes the repository variables
-// of the session first. See README.md in this folder.
+// in the manifest of this profile and the local main of the Kaizen checkout. null when there is nothing to say, also when git was
+// too slow; any other comparison that cannot be made is a line too. Git runs with the environment of the caller, so the hook
+// removes the repository variables of the session first. See README.md in this folder.
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -10,9 +10,10 @@ import { fileURLToPath } from 'node:url';
 
 const SHIPPED = ['CORE.md', 'skills', 'agents', 'hooks', 'tools']; // what tools/install/install.mjs copies out of a checkout
 const MAIN = 'refs/heads/main';
-const GIT_LIMIT_MS = 400; // for one call, and never more than what is left of the budget of the hook
+const GIT_LIMIT_MS = 1000; // for one call, and never more than what is left of the budget of the hook
 const GIT_LEAST_MS = 50; // with less than this a call is not started
 const NOT_COMPARABLE = 'git cannot compare the commit of its manifest with main';
+const TOO_SLOW = 'git took too long'; // no line: a loaded machine says nothing about the copy
 
 // Its message is one of the fixed reasons of the line: no program output reaches the session.
 class CannotCompare extends Error {}
@@ -41,14 +42,14 @@ function installedCommit(kaizenHome) {
 // `limit` answers the milliseconds the next call may take.
 function git(checkout, limit, args) {
   const timeout = limit();
-  if (timeout < GIT_LEAST_MS) throw new CannotCompare('git took too long');
+  if (timeout < GIT_LEAST_MS) throw new CannotCompare(TOO_SLOW);
   let r;
   try {
     // Windows looks for `git` in the current folder of the child first: the checkout, never the folder of the session.
     r = spawnSync('git', ['-c', 'core.fsmonitor=false', '-C', checkout, ...args], { cwd: checkout, encoding: 'utf8', timeout, windowsHide: true });
   } catch (error) { r = { error }; }
   if (!r.error) return r;
-  throw new CannotCompare(r.error.code === 'ENOENT' ? 'git is not found' : r.error.code === 'ETIMEDOUT' ? 'git took too long' : 'git did not run');
+  throw new CannotCompare(r.error.code === 'ENOENT' ? 'git is not found' : r.error.code === 'ETIMEDOUT' ? TOO_SLOW : 'git did not run');
 }
 
 // Why the commits could not be counted: what is wrong with the checkout, else with the commit.
@@ -90,6 +91,6 @@ export function behindLine(checkout, { kaizenHome = ownHome(), home = os.homedir
   } catch (e) {
     const why = e instanceof CannotCompare ? e.message : 'unexpected error';
     failed(why);
-    return `Kaizen, could not compare the installed copy with ${root}: ${why}`;
+    return why === TOO_SLOW ? null : `Kaizen, could not compare the installed copy with ${root}: ${why}`;
   }
 }
