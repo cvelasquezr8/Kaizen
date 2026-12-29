@@ -1,9 +1,18 @@
 # Changelog
 Read when: Why the method changed
 
-Older entries: `changelog/2026-12-04.md` (2026-12-04), `changelog/2026-12-05.md` (2026-12-05 to 2026-12-09), `changelog/2026-12-10.md` (2026-12-10 to 2026-12-11), `changelog/2026-12-14.md` (2026-12-14), `changelog/2026-12-15.md` (2026-12-15, first part), `changelog/2026-12-16.md` (2026-12-15, second part), `changelog/2026-12-16b.md` (2026-12-16, first part), `changelog/2026-12-16c.md` (2026-12-16, second part), `changelog/2026-12-17.md` (2026-12-17, first part), `changelog/2026-12-17b.md` (2026-12-17, second part), `changelog/2026-12-18.md` (2026-12-18), `changelog/2026-12-21.md` (2026-12-21), `changelog/2026-12-22.md` (2026-12-22).
+Older entries: `changelog/2026-12-04.md` (2026-12-04), `changelog/2026-12-05.md` (2026-12-05 to 2026-12-09), `changelog/2026-12-10.md` (2026-12-10 to 2026-12-11), `changelog/2026-12-14.md` (2026-12-14), `changelog/2026-12-15.md` (2026-12-15, first part), `changelog/2026-12-16.md` (2026-12-15, second part), `changelog/2026-12-16b.md` (2026-12-16, first part), `changelog/2026-12-16c.md` (2026-12-16, second part), `changelog/2026-12-17.md` (2026-12-17, first part), `changelog/2026-12-17b.md` (2026-12-17, second part), `changelog/2026-12-18.md` (2026-12-18), `changelog/2026-12-21.md` (2026-12-21), `changelog/2026-12-22.md` (2026-12-22), `changelog/2026-12-23.md` (2026-12-23 to 2026-12-24).
+
+## 2026-12-29
+- **one contract per function, with tests:** What: `checks/functions.json` says for each of the 71 functions when it is due, when it stays quiet, its proof and what forces it, and `check-functions` keeps it equal to the list of components. `tools/function-tests` runs the due, quiet and skipped case of the 16 automatic ones in scratch folders. Why: a hook that was not wired, or acted when it should not, showed up only in a real session.
+- **readiness of a log-only rule:** `guard-report --judge` records whether a stop was right, `--ready` counts ten right ones in a row, and `tools/function-tests/switch-rule.mjs` switches a rule to `enforce` only then. No rule was switched.
 
 ## 2026-12-28
+- **metrics rule refuses:** the Stop hook now sends back a session that worked on a done task whose metrics rows are missing. `KAIZEN_METRICS_GATE=closer` is the fallback mode, which refuses only the session that closed the task, and `KAIZEN_METRICS_GATE=off` turns the rule off for one session.
+- **late and reopened tasks:** a task recorded late or reopened keeps a true end time or none, and `metrics measure` never states that Codex did not audit while a Codex report is on file.
+- **skipped close steps:** the Stop hook names the steps a closed task left no trace of, and a plan approval that was not recorded (`metrics estimate --record --quote`).
+- **owner corrections:** a typed message that starts with the fixed word asks for its `owner-correction` row.
+- The security reviewer's brief stays as it is: a blind probe of seven extra lines found no more known defects (9 against 9), `lessons/2026-12-28-security-lens-bundle.md`.
 - **faster test suite:** What: `tools/suite` runs several test files at a time with `--jobs <n>`, largest first, under one lease of the memory queue; the installer tests are split into eight files that share a read-only copy, and the method check tests reuse one copy. Why: one file at a time the whole suite took about three hours, and most of what was left was copying Kaizen for each test. No test was removed.
 - **suite lease, start budget, `go-testing` excluded:** `tools/suite/README.md`, `checks/README.md`, `catalog/skills.md`.
 - **weekly report:** partial weeks, first-pass yield: `tools/metrics/README.md`.
@@ -11,6 +20,7 @@ Older entries: `changelog/2026-12-04.md` (2026-12-04), `changelog/2026-12-05.md`
 - **`commit-guard`, rule `account`:** in log mode, compares the author and committer address with a private map of folders (`kaizen/accounts.json`); a folder with no entry is a question, and no address reaches a log.
 - **new hook `quota-guard`:** in log mode and fail-open: no new agents at 90% of the 5-hour window or 96% of the weekly one, by the readings of `tools/usage`; a missing or old reading lets the launch go on and says so.
 - **`check-hooks` and catalog:** a guard that says it is advisory needs no `onFailure`; the catalog lists as excluded the skill router and the prompt cache mod, and as replaced two third-party agents; none is installed.
+- **`judge-tripwire` outside a repo:** a session that starts outside every repository is still checked, in its transcript and in the repos it wrote in; a clean answer stays `could-not-check`, which liveness counts instead of calling the hook BROKEN.
 
 ## 2026-12-27
 - **metrics on every task:** the Stop hook checks each done task for its estimate, audit, lesson and measure rows.
@@ -24,11 +34,3 @@ Older entries: `changelog/2026-12-04.md` (2026-12-04), `changelog/2026-12-05.md`
 ## 2026-12-25
 - **context limit:** What: one `Context limit:` line in `method/runtime.md` (200k tokens, hub and task sessions alike) replaces the percent of the window and its cap; the other places point to it and `check-method` fails when another place states a context limit. Why: a share of the window is not one number, because windows differ.
 - **inbox and graph queries retired:** What: the research inbox rule and the `inbox/` folder are gone; research results go in the business brief and unknowns in the gap register, written inside an approved Item. The `Graph queries` section of `method/brain.md` is gone; the graphify row stays in `catalog/mcp.md`, and the `docs` skill points there for graph queries. Why: both were marked rules never practiced, and the brief and the register already hold what the inbox held.
-
-## 2026-12-24
-- **hub-viewer:** read-only collector of an item's state in `tools/hub-viewer`; writes nothing.
-
-## 2026-12-23
-- **role marker in session titles:** in hub modes the hub title starts with `🧠 ` and a worker sub chat title with `🤖 `, so the owner can tell them apart in the session list. The two title parsers (`item-tasks`, `metrics week`) skip the marker. A worker CLI pane is titled `🤖 worker <task>`.
-- **dead session in edit-collision:** a killed session (a worker pane closed by the launcher) counted as open for 15 minutes and stopped the next pane on the Collision question. It now counts for 3 minutes after its last heartbeat, and a resumed session rewrites its ledger at once. `skills/hub-worker/lifecycle.md` says where a correction round runs, how a pane validator is written, and that board files are read-only for the worker.
-- **five method files split:** whole sections moved to new files so the old ones have room again: the risk flag and challenge step to `method/risk.md`, the worker brief to `method/worker-brief.md`, the lesson library, ladder and retirement to `method/lessons.md`, the hidden judge and score to `method/hidden-judge.md`, the watchdog to `method/watchdog.md`. The CORE table has a row for each, and pointers follow the text. No rule changed; the packet policy line in `method/judges.md` lost its not-practiced marker, since the audit packet quotes the policy.

@@ -503,6 +503,128 @@ test('TW.m Write, MultiEdit and NotebookEdit inputs and a relative file_path nam
   }
 });
 
+// A scratch folder outside every repo, like the cwd of a session that starts above its projects.
+const looseDir = (s, name = 'loose') => { const d = path.join(s.dir, name); fs.mkdirSync(d); return d; };
+
+test('TW.n a cwd outside any repo with a written repo: the repo is checked, contaminated stays, a clean answer is could-not-check', (t) => {
+  const s = setup(t);
+  const cwd = looseDir(s);
+  const fresh = path.join(s.repo, 'new.txt');
+  fs.writeFileSync(s.transcript, wrote(path.join(s.repo, 'a.txt'), fresh));
+  const verdictOf = (id) => { s.run(s.input({ agent_id: id, cwd })); return s.verdict(id).verdict; };
+
+  assert.equal(verdictOf('a1'), 'could-not-check', JSON.stringify(s.logLines()));
+  assert.equal(s.verdict('a1').digest, null);
+  assert.equal(s.logLines().at(-1).reason, 'the cwd is not in a git repo');
+  assert.equal(s.score().status, 1);
+
+  fs.appendFileSync(path.join(s.repo, 'a.txt'), `leaked ${s.token}\n`);
+  assert.equal(verdictOf('tracked'), 'contaminated');
+  fs.writeFileSync(path.join(s.repo, 'a.txt'), 'one\n');
+  fs.writeFileSync(fresh, `copied ${s.token}\n`);
+  assert.equal(verdictOf('untracked'), 'contaminated');
+  fs.rmSync(fresh);
+  fs.appendFileSync(s.transcript, `{"text":"${s.token}"}\n`);
+  assert.equal(verdictOf('transcript'), 'contaminated', 'the transcript is read too');
+});
+
+test('TW.o with the cwd and every written folder outside any repo a clean answer is could-not-check: the cwd is not in a git repo', (t) => {
+  const s = setup(t);
+  const cwd = looseDir(s);
+  const loose = wrote(path.join(cwd, 'x.txt'), path.join(looseDir(s, 'elsewhere'), 'y.txt'));
+  for (const [id, transcript] of [['nothing-written', s.transcript], ['written-outside', s.write('wrote.jsonl', loose)]]) {
+    s.run(s.input({ agent_id: id, cwd, agent_transcript_path: transcript }));
+    assert.equal(s.verdict(id).verdict, 'could-not-check', id);
+    assert.equal(s.verdict(id).digest, null, id);
+    assert.equal(s.logLines().at(-1).reason, 'the cwd is not in a git repo', id);
+    assert.equal(s.score(id).status, 1, id);
+  }
+});
+
+test('TW.q with no repo anywhere the tripwire still reads the transcript and the brief: a marker is contaminated, its own could-not-check stays', (t) => {
+  const s = setup(t);
+  const cwd = looseDir(s);
+  const run = (id, env) => { s.run(s.input({ agent_id: id, cwd }), env); return s.logLines().at(-1); };
+
+  const brief = s.write('brief.md', `see ${s.token}\n`);
+  run('brief', { KAIZEN_TRIPWIRE_BRIEF: brief });
+  assert.equal(s.verdict('brief').verdict, 'contaminated');
+
+  const missing = run('no-brief', { KAIZEN_TRIPWIRE_BRIEF: path.join(s.dir, 'gone.md') });
+  assert.equal(s.verdict('no-brief').verdict, 'could-not-check');
+  assert.match(missing.reason, /^could-not-check: /);
+
+  const crashed = run('crash', stub(s, 'crash.mjs', 'process.exit(7);\n'));
+  assert.equal(crashed.verdict, 'no-verdict');
+  assert.ok(!fs.existsSync(s.verdictFile('crash')));
+
+  fs.appendFileSync(s.transcript, `{"text":"${s.token}"}\n`);
+  const marked = run('transcript');
+  assert.equal(s.verdict('transcript').verdict, 'contaminated');
+  assert.equal(s.verdict('transcript').digest, sha(s.transcript));
+  assert.match(marked.reason, /^contaminated: transcript: marker/);
+  assert.equal(s.score('transcript').status, 1);
+});
+
+test('TW.r a transcript that changes during a run outside a repository gets no verdict', (t) => {
+  const s = setup(t);
+  const env = stub(s, 'growing.mjs', `import fs from 'node:fs';\nfs.appendFileSync(process.argv[3], 'late line\\n');\nconsole.log('clean');\n`);
+  s.run(s.input({ cwd: looseDir(s) }), env);
+  assert.ok(!fs.existsSync(s.verdictFile()));
+  const [line] = s.logLines();
+  assert.equal(line.verdict, 'no-verdict');
+  assert.equal(line.reason, 'the transcript changed while it was checked');
+});
+
+test('TW.s a cwd that no longer exists is a failed repo discovery, not a folder outside any repo', (t) => {
+  const s = setup(t);
+  const gone = path.join(s.dir, 'gone-cwd');
+  for (const [id, transcript] of [['nothing-written', s.transcript], ['written-in-a-repo', s.write('wrote.jsonl', wrote(path.join(s.repo, 'a.txt')))]]) {
+    s.run(s.input({ agent_id: id, cwd: gone, agent_transcript_path: transcript }));
+    assert.equal(s.verdict(id).verdict, 'could-not-check', id);
+    assert.equal(s.logLines().at(-1).reason, 'git repo discovery failed', id);
+  }
+});
+
+test('TW.t a bare repository as cwd counts as outside any repo and never ends clean', (t) => {
+  const s = setup(t);
+  const cwd = looseDir(s, 'bare');
+  assert.equal(gitIn(cwd, 'init', '-q', '--bare').status, 0);
+  s.run(s.input({ cwd }));
+  assert.equal(s.verdict('a1').verdict, 'could-not-check');
+  assert.equal(s.logLines().at(-1).reason, 'the cwd is not in a git repo');
+});
+
+test('TW.p a repo discovery that fails or times out in the cwd or in a written folder is could-not-check, never read as outside any repo', (t) => {
+  const s = setup(t);
+  const cwd = looseDir(s);
+  const broken = makeRepo(s.dir, 'broken');
+  fs.writeFileSync(path.join(broken, '.git', 'config'), '[core\nnot a config\n');
+  // Repo discovery in a folder of the given name runs out of time.
+  const preload = s.write('slow.cjs', `const cp = require('child_process');
+const real = cp.spawnSync;
+cp.spawnSync = (program, args, options) => (program === 'git' && args.includes('--show-toplevel') && require('path').basename(options.cwd) === process.env.SLOW_DIR
+  ? { error: Object.assign(new Error('timed out'), { code: 'ETIMEDOUT' }), status: null, stdout: '', stderr: '' }
+  : real(program, args, options));
+require('module').syncBuiltinESMExports();
+`);
+  const slow = (dir) => ({ NODE_OPTIONS: `--require "${preload.replaceAll('\\', '/')}"`, SLOW_DIR: dir });
+  const good = path.join(s.repo, 'a.txt');
+  const bad = path.join(broken, 'a.txt');
+  const cases = [
+    ['cwd-broken', broken, [good], {}],
+    ['written-broken', cwd, [bad], {}],
+    ['written-broken-after-good', cwd, [good, bad], {}],
+    ['cwd-slow', cwd, [good], slow('loose')],
+    ['written-slow', cwd, [good], slow('repo')],
+  ];
+  for (const [id, from, files, env] of cases) {
+    s.run(s.input({ agent_id: id, cwd: from, agent_transcript_path: s.write(`${id}.jsonl`, wrote(...files)) }), env);
+    assert.equal(s.verdict(id).verdict, 'could-not-check', id);
+    assert.equal(s.logLines().at(-1).reason, 'git repo discovery failed', id);
+  }
+});
+
 // ---- folders on the WSL share: git runs inside the distribution, never as Windows git ----
 // No WSL is needed (see the fixture): the share is the scratch folder. The distribution name has a dot, a dash and a space.
 const DISTRO = 'Kz-Fake 22.04';
@@ -655,4 +777,12 @@ require('module').syncBuiltinESMExports();
   s.run(s.input(), { NODE_OPTIONS: `--require "${preload.replaceAll('\\', '/')}"` });
   assert.equal(s.verdict('a1').verdict, 'could-not-check');
   assert.equal(s.logLines().at(-1).reason, 'git diff failed');
+});
+
+test('WSL.m a cwd on the share that no longer exists is a failed repo discovery, not a folder outside any repo', onlyWindows, (t) => {
+  const s = shareSetup(t);
+  for (const [id, files] of [['nothing-written', undefined], ['written-in-a-repo', [share('repo/a.txt')]]]) {
+    assert.equal(s.check(id, { cwd: share('gone-cwd'), files }), 'could-not-check', id);
+    assert.equal(s.logLines().at(-1).reason, 'git repo discovery failed', id);
+  }
 });

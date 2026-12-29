@@ -1416,3 +1416,61 @@ test('wall time: a measure row starts no task', () => {
   assert.equal(actualWallMs([measure], close), null);
   assert.equal(actualWallMs([measure, { kind: 'audit', time: at(-9), task: 'C1' }], close), 10 * MIN);
 });
+
+test('late rows: audit and correction rows take backfilled=yes and no other value', (t) => {
+  const item = scratch(t);
+  assert.equal(main([item, 'audit', 'task=T3', 'round=1', 'auditor=validator', 'reported=4', 'unique=3', 'confirmed=2', 'refuted=1', 'unproven=0', 'backfilled=yes']), 0);
+  assert.equal(main([item, 'correction', 'task=T3', 'round=2', 'backfilled=yes']), 0);
+  const { rows, errors } = readLedger(item);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(rows.map(({ time, ...r }) => r), [
+    { kind: 'audit', ...AUDIT, backfilled: 'yes' },
+    { kind: 'correction', task: 'T3', round: 2, backfilled: 'yes' },
+  ]);
+  const before = fs.readFileSync(ledgerFile(item), 'utf8');
+  for (const backfilled of ['no', 'true', '', 1]) {
+    refused(() => record(item, 'audit', { ...AUDIT, backfilled }));
+    refused(() => record(item, 'correction', { task: 'T3', round: 2, backfilled }));
+  }
+  assert.equal(fs.readFileSync(ledgerFile(item), 'utf8'), before);
+});
+
+test('late rows: a backfilled audit or correction row starts no wall time', () => {
+  const close = { kind: 'close', time: at(1), task: 'C1' };
+  for (const kind of ['audit', 'correction']) {
+    const late = { kind, time: at(-30), task: 'C1', backfilled: 'yes' };
+    assert.equal(actualWallMs([late], close), null, kind);
+    assert.equal(actualWallMs([late, { kind: 'tag', time: at(-9), task: 'C1' }], close), 10 * MIN, kind);
+  }
+});
+
+test('true end: a caller of record gives a close row its time, through recordInItem too', async (t) => {
+  const { ENDED_AT } = await import('./ledger.mjs');
+  assert.equal(typeof ENDED_AT, 'symbol');
+  const item = scratch(t);
+  const time = new Date(Date.now() - 60000).toISOString();
+  assert.equal(record(item, 'close', { task: 'T1', [ENDED_AT]: time }).time, time);
+  assert.equal((await recordInItem(item, 'close', { task: 'T2', [ENDED_AT]: time }, 'task')).time, time);
+  assert.deepEqual(lines(item).map((r) => [r.task, r.time]), [['T1', time], ['T2', time]]);
+  assert.deepEqual(readLedger(item).errors, []);
+});
+
+test('true end: a given time that is no ISO time or later than now is refused, and only a close row takes one', async (t) => {
+  const { ENDED_AT } = await import('./ledger.mjs');
+  assert.equal(typeof ENDED_AT, 'symbol');
+  const item = scratch(t);
+  const past = new Date(Date.now() - 60000).toISOString();
+  for (const time of [new Date(Date.now() + 60000).toISOString(), 'yesterday', '2000-02-30T10:00:00Z', '2000-01-01']) {
+    refused(() => record(item, 'close', { task: 'T1', [ENDED_AT]: time }));
+  }
+  refused(() => record(item, 'correction', { task: 'T1', round: 2, [ENDED_AT]: past }));
+  assert.equal(fs.existsSync(ledgerFile(item)), false);
+});
+
+test('true end: the command line cannot give a close row its time', (t) => {
+  const item = scratch(t);
+  const r = run(item, 'close', 'task=T1', 'time=2000-01-01T00:00:00Z');
+  assert.equal(r.status, 2, r.stderr);
+  assert.equal(r.stderr, 'ledger: unknown field: time\n');
+  assert.equal(fs.existsSync(ledgerFile(item)), false);
+});

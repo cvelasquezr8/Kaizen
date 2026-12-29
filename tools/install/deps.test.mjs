@@ -1184,11 +1184,13 @@ test('installed scripts import only files the installer copies', () => {
 
 // The walk above reads literal specifiers at the start of a line; a load it cannot read would pass unseen.
 const UNREAD = /\bcreateRequire\b|\brequire\(|\bimport\s*\((?!\s*['"`])|;[ \t]*import\b[^;]*['"]\./;
+// The one computed load let through: the runner of the function cases reads the case files of a folder, from the checkout only.
+const CHECKOUT_LOADS = { 'kaizen/tools/function-tests/function-tests.mjs': 'await import(pathToFileURL(path.join(casesDir, file)).href)' };
 test('installed scripts load files only in a form the import walk reads', () => {
   const t = `${tmp()}/profile`;
   const r = install(['--yes', '--no-tools', '--target', t]);
   assert.equal(r.code, 0, r.text);
   const files = fs.readdirSync(t, { recursive: true }).map((f) => f.replace(/\\/g, '/')).filter((f) => f.endsWith('.mjs') && !f.endsWith('.test.mjs'));
   assert.ok(files.length > 50, 'the installed scripts were read');
-  assert.deepEqual(files.filter((f) => UNREAD.test(read(`${t}/${f}`))), []);
+  assert.deepEqual(files.filter((f) => UNREAD.test(read(`${t}/${f}`).replace(CHECKOUT_LOADS[f] ?? '', ''))), []);
 });
