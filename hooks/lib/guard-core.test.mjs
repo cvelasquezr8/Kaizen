@@ -1411,10 +1411,16 @@ const rows = (home) => logLines(home).map((l) => [l.rule, l.verdict]);
 const stateOf = (home, session) => JSON.parse(fs.readFileSync(statePath(home, session), 'utf8'));
 const counts = (home, session) => { const { denies, hits } = stateOf(home, session); return { denies, hits }; };
 const recorderEntry = (rule, guard = 'enforce') => ({ guards: { 'fixture-guard': { mode: guard, rules: { recorder: rule } } } });
+const holdLock = (home) => { // dated ahead, so a slow run never finds it stale
+  const lock = `${statePath(home)}.lock`;
+  const ahead = new Date(Date.now() + 3600000);
+  writeJson(lock, 'held by another hook');
+  fs.utimesSync(lock, ahead, ahead);
+};
 const tinyGuard = (name, rules) => {
   const script = path.join(fs.mkdtempSync(path.join(root, 'tiny-')), `${name}.mjs`);
   fs.writeFileSync(script, `import { runGuard } from ${JSON.stringify(core)};\nrunGuard({ name: '${name}', rules: [${rules}] });\n`);
-  return (home, input) => spawnSync(process.execPath, [script], { input: JSON.stringify(input), encoding: 'utf8', env: spawnEnv(home, {}) });
+  return (home, input, env = {}) => spawnSync(process.execPath, [script], { input: JSON.stringify(input), encoding: 'utf8', env: spawnEnv(home, env) });
 };
 
 test('records first: a rule with no entry of its own is log, also in a guard set to enforce', () => {
@@ -1483,14 +1489,11 @@ test('records first: a logged finding adds nothing to the session, and with once
   const noFolder = newHomeEnforced();
   fs.writeFileSync(path.join(noFolder, 'state'), 'a file where the state folder should be');
   const locked = newHomeEnforced();
-  writeJson(`${statePath(locked)}.lock`, 'held by another hook');
+  holdLock(locked);
   for (const blocked of [damaged, noFolder, locked]) {
     for (let i = 0; i < 2; i++) silent(run(blocked, call('RECORD once:alpha')));
     assert.deepEqual(rows(blocked), [RECORDED, RECORDED]);
   }
-  // a held lock is waited for a short moment only, far less than the 3 s a rule that blocks waits
-  const waited = Math.min(...runLines(locked).map((l) => l.ms));
-  assert.ok(waited >= 300 && waited < 1500, `took ${waited} ms`);
 });
 
 test('records first: an entry enforce of its own blocks, counts and meets the cap and the ceiling', () => {
@@ -1522,12 +1525,66 @@ test('records first: a rule without the property behaves as before in the same g
 
 test('records first: the property together with enforce, judge or critical fails the guard before it judges', () => {
   for (const flag of ['enforce', 'judge', 'critical']) {
-    const guard = tinyGuard('mixed-guard', `{ name: 'first', judge: true, check: () => ({ verdict: 'deny', reason: 'judged' }) }, { name: 'both', recordsFirst: true, ${flag}: true, check: () => {} }`);
+    const guard = tinyGuard('mixed-guard', `{ name: 'first', judge: true, check: () => { throw new Error('a rule ran'); } }, { name: 'both', recordsFirst: true, ${flag}: true, check: () => {} }`);
     const home = newHome();
     const r = guard(home, call('x'));
     assert.equal(r.status, 1, flag);
     assert.equal(r.stdout, '');
     assert.match(r.stderr, /mixed-guard: rule both is not valid: recordsFirst/);
     assert.deepEqual([logLines(home), runLines(home), fs.existsSync(statePath(home))], [[], [], false]);
+  }
+});
+
+test('records first: a finding that is only recorded does not stand in for the budget deny of a rule that came back late', () => {
+  const allow = [{ guard: 'fixture-guard', rule: 'recorder', match: 'record', reason: 'owner approved' }];
+  const cases = [['RECORD BUSY'], ['RECORD once:alpha BUSY'], ['RECORD as-question BUSY'], ['# kaizen-allow recorder: a test\nRECORD BUSY'], ['RECORD BUSY', allow]];
+  for (const [command, entries] of cases) {
+    for (const rules of [{}, { recorder: 'log' }]) {
+      const home = newHome();
+      config(home, { guards: { 'fixture-guard': { mode: 'enforce', rules } }, allow: entries });
+      budgetDenied(home, timed(home, call(command)));
+    }
+  }
+  // a finding that does answer still stands: of the same rule once it is switched, and of a rule without the property
+  for (const [command, reason] of [['RECORD BUSY', /^recorded finding /], ['BAD BUSY', /^bad thing found /]]) {
+    const home = newHome();
+    config(home, recorderEntry('enforce'));
+    assert.match(decision(timed(home, call(command)).r).permissionDecisionReason, reason);
+  }
+});
+
+test('records first: a repeat that writes no line leaves the later rules of the same call to answer', () => {
+  const home = newHomeEnforced();
+  silent(run(home, call('RECORD once:alpha')));
+  assert.equal(decision(run(home, call('RECORD once:alpha BAD'))).permissionDecision, 'deny');
+  assert.deepEqual(rows(home), [RECORDED, ['bad-thing', 'deny']]);
+  assert.deepEqual(counts(home), { denies: 1, hits: { 'fixture-guard|main|bad-thing': 1 } });
+});
+
+test('records first: a once that is not text is ignored', () => {
+  const guard = tinyGuard('number-guard', "{ name: 'recorder', recordsFirst: true, check: () => ({ verdict: 'deny', reason: 'recorded finding', once: 7 }) }");
+  const home = newHome();
+  for (let i = 0; i < 2; i++) silent(guard(home, call('x')));
+  assert.deepEqual(rows(home), [RECORDED, RECORDED]);
+  assert.equal(fs.existsSync(statePath(home)), false);
+});
+
+test('records first: a held lock is waited for a short moment, and not past the deadline', () => {
+  // The recorder times itself from its finding to the exit of the process, so the start of node does not count. The command
+  // 'late' keeps it busy past the deadline; the question of the second rule then keeps that call from being a budget deny.
+  const guard = tinyGuard('held-guard', `{ name: 'recorder', recordsFirst: true, check: (c) => {
+    while (c.input.tool_input.command === 'late' && Date.now() <= c.deadline);
+    const found = performance.now();
+    process.on('exit', () => process.stderr.write(String(performance.now() - found)));
+    return { verdict: 'deny', reason: 'recorded finding', once: 'alpha' };
+  } }, { name: 'asks', check: () => ({ verdict: 'ask', reason: 'a question' }) }`);
+  const short = { KAIZEN_GUARD_TEST: '1', KAIZEN_GUARD_BUDGET_MS: '500' };
+  for (const [command, least, most, env] of [['held', 300, 900, {}], ['late', 0, 250, short]]) {
+    const home = newHome();
+    holdLock(home);
+    const waits = [1, 2, 3].map(() => { const r = guard(home, call(command), env); silent(r); return Number(r.stderr); });
+    assert.deepEqual(rows(home), Array(3).fill([RECORDED, ['asks', 'would-ask']]).flat());
+    const waited = Math.min(...waits); // the fastest of three: a busy machine only adds time
+    assert.ok(waited >= least && waited < most, `${command}: waited ${waits} ms`);
   }
 });

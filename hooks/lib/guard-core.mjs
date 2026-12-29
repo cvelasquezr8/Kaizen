@@ -109,7 +109,7 @@ function readInput() {
 }
 
 // guards.json: { guards: { <name>: { mode: 'log'|'enforce', rules?: { <rule>: 'log'|'enforce' } } }, allow: [{ guard, rule, match, reason }] }.
-// A rule without an entry in rules takes the guard mode. A missing file means no entries (every guard in log mode); an
+// A rule without an entry in rules takes the guard mode (log for a rule with recordsFirst). A missing file means no entries (every guard in log mode); an
 // unreadable or invalid one, or a rules entry that is not log or enforce, is an infrastructure failure. Exported so a hook that is not a
 // guard (memcheck-hook) can read its own entry of guards; other keys of an entry are ignored here.
 export function loadConfig() {
@@ -316,7 +316,7 @@ function recordedBefore(session, key, deadline) {
 }
 
 // A rule that throws once the deadline has passed ran out of time (a subprocess it started was cut short): a budget overrun.
-async function evaluate(rules, ctx, deadline) {
+async function evaluate(rules, ctx, deadline, recordsOnly) {
   let timer;
   const over = new Promise((_, reject) => { timer = setTimeout(() => reject(new BudgetExceeded('rules went over the budget')), Math.max(0, deadline - Date.now())); });
   const found = [];
@@ -334,8 +334,9 @@ async function evaluate(rules, ctx, deadline) {
     clearTimeout(timer);
   }
   // A synchronous rule cannot be interrupted: one that came back late with nothing to say used up the time. One that found
-  // something (for example a search it cut short at the deadline) has answered, and its finding is the answer.
-  if (Date.now() >= deadline && !found.some((f) => f.verdict !== 'info')) throw new BudgetExceeded('rules went over the budget');
+  // something (for example a search it cut short at the deadline) has answered, and its finding is the answer. A finding that is
+  // only recorded answers nothing, so it does not stand in for the budget deny.
+  if (Date.now() >= deadline && !found.some((f) => f.verdict !== 'info' && !recordsOnly(f.rule))) throw new BudgetExceeded('rules went over the budget');
   return found;
 }
 
@@ -387,11 +388,12 @@ export async function runGuard({ name, rules, budgetMs = testBudgetMs() ?? DEFAU
     // that records first, else the guard mode
     const configured = (rule) => config.guards[name]?.rules?.[rule.name];
     const modeOf = (rule) => (rule.enforce ? 'enforce' : configured(rule) ?? (rule.recordsFirst ? 'log' : mode));
+    const recordsOnly = (rule) => rule.recordsFirst && modeOf(rule) === 'log';
     // fixed denies first, then rules set to enforce in code or in guards.json, so an ask from another rule cannot hide their deny
     const rank = (f) => (f.rule.judge || f.rule.critical ? 0 : f.rule.enforce || configured(f.rule) === 'enforce' ? 1 : 2);
     let refusal; // a refusal that carries findings: they are settled below, then it is thrown again to answer
     let found;
-    try { found = await evaluate(rules, ctx, deadline); } catch (e) {
+    try { found = await evaluate(rules, ctx, deadline, recordsOnly); } catch (e) {
       if (!(e instanceof GuardRefusal) || !e.findings) throw e;
       refusal = e;
       found = rules.flatMap((rule) => (e.findings.has(rule.name) ? [{ ...e.findings.get(rule.name), rule }] : []));
@@ -425,7 +427,7 @@ export async function runGuard({ name, rules, budgetMs = testBudgetMs() ?? DEFAU
 
     // Precedence: judge or critical deny > allowlist (never counted, never braked) > owner hatch > retry cap > ceiling > hatch > mode
     // (cap and ceiling only for a rule that acts in enforce mode: a rule with enforce: true, a rule set to enforce in guards.json, or any
-    // rule of an enforce guard). A rule that records first takes none of these while its mode is log. An owner hatch is a valid hatch for a rule with ownerOverCap and a hatchValid that demands the owner's
+    // rule of an enforce guard). A rule that records first meets neither the cap nor the ceiling while its mode is log. An owner hatch is a valid hatch for a rule with ownerOverCap and a hatchValid that demands the owner's
     // words: the cap and the ceiling stop an agent that keeps retrying on its own, and for such a rule the owner's words are a decision
     // they must not override. Any other hatch stays braked.
     // An enforced deny also beats an enforced ask and a ceiling ask, whatever the rule order: an ask can be approved, so it must
@@ -448,7 +450,7 @@ export async function runGuard({ name, rules, budgetMs = testBudgetMs() ?? DEFAU
       let outcome;
       if (f.verdict === 'ask') {
         outcome = bypass ? 'allow' : ruleMode === 'enforce' ? 'ask' : 'would-ask';
-      } else if (f.rule.recordsFirst && ruleMode === 'log') { // only recorded: no count, so no retry cap and no ceiling
+      } else if (recordsOnly(f.rule)) { // only recorded: no count, so no retry cap and no ceiling
         if (!bypass && typeof f.once === 'string' && recordedBefore(input.session_id, `${name}|${f.rule.name}|${f.once}`, deadline)) continue;
         outcome = bypass ? 'allow' : 'would-deny';
       } else {
