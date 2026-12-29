@@ -34,7 +34,7 @@ export function fakeRoot({ doctor = 'stub' } = {}) {
   fs.mkdirSync(`${root}/checks`);
   if (doctor === 'real') {
     // The doctor loads the liveness check by path from the clone; a root without it would fail the doctor.
-    for (const f of ['doctor.mjs', 'liveness.mjs', 'liveness-scan.mjs', 'liveness-triggers.json', 'start-context.mjs']) fs.copyFileSync(`${REPO}/checks/${f}`, `${root}/checks/${f}`);
+    for (const f of ['doctor.mjs', 'liveness.mjs', 'liveness-scan.mjs', 'liveness-triggers.json', 'start-context.mjs', 'schedule.mjs', 'schedule.json']) fs.copyFileSync(`${REPO}/checks/${f}`, `${root}/checks/${f}`);
   } else write(`${root}/checks/doctor.mjs`, "console.log('doctor stub: nothing checked');\n");
   return root;
 }
@@ -134,6 +134,12 @@ export const snippetHooks = (target) => {
   const sn = JSON.parse(read(`${REPO}/hooks/settings.snippet.json`).split('<KAIZEN_HOME>').join(home));
   return Object.entries(sn.hooks).flatMap(([event, gs]) => gs.map((group) => ({ event, group, command: group.hooks[0].command })));
 };
+
+// Makes `home` the home of this process: the installer uses a recorded overlay by itself only for a target directly in it.
+export function atHome(home) {
+  process.env.USERPROFILE = home;
+  process.env.HOME = home;
+}
 
 export const OWNER = 'owner rules line\r\nsecond line\r\n';
 // A fake private overlay folder: never a real one.

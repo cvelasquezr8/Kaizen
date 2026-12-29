@@ -216,7 +216,7 @@ function accountFinding(ctx) {
     for (const commit of commits) {
       const recorded = recordedEmail(accounts, commit);
       if (recorded === null) {
-        ask ??= { verdict: 'ask', reason: 'No entry of the account map covers this repository, so the commit account cannot be checked.', recover: ctx.isMain ? 'ask the owner which account this folder uses, then record the folder and that address in accounts.json in the guard home.' : askOwner };
+        ask ??= { verdict: 'ask', reason: 'No entry of the account map covers this repository, so the commit account cannot be checked.', recover: ctx.isMain ? 'ask the owner which account this folder uses, then record the folder and that address in accounts.json of the overlay and install each profile again (without an overlay, in accounts.json in the guard home).' : askOwner };
         continue;
       }
       // An amend or a reused commit keeps the author it had, unless the command sets a new one.
@@ -232,7 +232,7 @@ function accountFinding(ctx) {
     }
     return ask;
   } catch {
-    return { verdict: 'ask', reason: 'The account map cannot be read or is not in the expected form, so the commit account cannot be checked.', recover: `fix accounts.json in the guard home (its form is in the commit-guard README), or ${askOwner}` };
+    return { verdict: 'ask', reason: 'The account map cannot be read or is not in the expected form, so the commit account cannot be checked.', recover: `fix accounts.json of the overlay and install each profile again, or without an overlay the one in the guard home (its form is in the commit-guard README), or ${askOwner}` };
   }
 }
 

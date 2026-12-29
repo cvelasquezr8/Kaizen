@@ -3,7 +3,7 @@ import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { sensitiveKind } from '../../hooks/lib/path-policy.mjs';
-import { REPO, read, write, json, fakeRoot, sharedRoot, profile, snap, SETTINGS, settingsText, yes, manifestOf, overlay, withOverlay, uninstallYes, fragment, settingsOf, makeStep, registerCleanup } from './install-fixture.mjs';
+import { atHome, REPO, read, write, json, fakeRoot, sharedRoot, profile, snap, SETTINGS, settingsText, yes, manifestOf, overlay, withOverlay, uninstallYes, fragment, settingsOf, makeStep, registerCleanup } from './install-fixture.mjs';
 
 registerCleanup(after);
 const step = makeStep((url) => import(url));
@@ -91,7 +91,8 @@ test('[deny] a rule dropped from deny-rules.json is removed only when the manife
 
 test('[deny] the overlay rules are added with the general ones, kept by a plain rerun and removed when the overlay drops them', async () => {
   const root = fakeRoot();
-  const { target } = profile();
+  const { home, target } = profile();
+  atHome(home);
   write(rulesFile(root), JSON.stringify(['Read(//**/a)']));
   write(`${target}/settings.json`, settingsText({ permissions: { deny: ['mcp__mine'] } }));
   const own = (deny) => overlay(fragment({ permissions: { deny, allow: ['Bash(x)'] } }));
@@ -103,6 +104,7 @@ test('[deny] the overlay rules are added with the general ones, kept by a plain 
   assert.deepEqual(manifestOf(target).deny, { kaizen: [], overlay: ['mcp__browser', 'Read(//**/a)'] });
 
   const plain = await step(root, yes(target), 5);
+  assert.equal(plain.code, 0, plain.out + plain.err);
   assert.deepEqual(denyLines(plain.out), []);
   assert.deepEqual(denyOf(target), ['mcp__mine', 'Read(//**/a)', 'mcp__browser']);
 
@@ -224,21 +226,25 @@ test('[deny] a recorded rule the owner already took out prints no removal, on a 
 
 test('[deny] uninstall after plain, overlay and plain runs removes the rules of both lists and keeps the owner ones', async () => {
   const root = sharedRoot();
-  const { target } = profile();
+  const { home, target } = profile();
+  atHome(home);
   const original = { permissions: { deny: ['mcp__mine', RULES[1]], ask: ['Bash(rm *)'] } };
   write(`${target}/settings.json`, settingsText(original));
   assert.equal((await step(root, yes(target), 0)).code, 0);
   const dir = overlay(fragment({ permissions: { deny: ['mcp__mine', 'mcp__browser', RULES[0]] } }));
   const o = await step(root, withOverlay(target, dir), 5);
   assert.deepEqual(denyLines(o.out), ['add deny mcp__browser']);
-  assert.deepEqual(denyLines((await step(root, yes(target), 9)).out), []);
+  const again = await step(root, yes(target), 9);
+  assert.equal(again.code, 0, again.out + again.err);
+  assert.deepEqual(denyLines(again.out), []);
   assert.equal((await step(root, uninstallYes(target), 13)).code, 0);
   assert.deepEqual(settingsOf(target), original);
 });
 
 test('[deny] a rule keeps its owner while it moves between the overlay and the general list', async () => {
   const root = fakeRoot();
-  const { target } = profile();
+  const { home, target } = profile();
+  atHome(home);
   const own = (deny) => overlay(fragment({ permissions: { deny } }));
   write(rulesFile(root), '["Read(//**/a)"]');
   write(`${target}/settings.json`, settingsText({ permissions: { deny: ['mine'] } }));
@@ -262,7 +268,7 @@ test('[deny] an overlay rule the owner took out is not claimed again when the ow
   assert.equal((await step(root, withOverlay(target, overlay(fragment({ permissions: { deny: ['mine'] } }))), 0)).code, 0);
   const s = settingsOf(target);
   write(`${target}/settings.json`, settingsText({ ...s, permissions: undefined }));
-  const plain = await step(root, yes(target), 5);
+  const plain = await step(root, [...yes(target), '--no-overlay'], 5);
   assert.equal(plain.code, 0, plain.out + plain.err);
   assert.deepEqual(denyLines(plain.out), []);
   write(`${target}/settings.json`, settingsText({ ...settingsOf(target), permissions: { deny: ['mine'] } }));

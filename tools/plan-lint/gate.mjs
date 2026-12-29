@@ -50,22 +50,81 @@ const keywordOnly = (c) => {
 };
 const inexact = (e) => !/\d|"[^"]+"|`[^`]+`|\b[A-Z]{2,}\b/.test(e) || VAGUE.test(e);
 
+// ---- criteria -----------------------------------------------------------------------------------------------------
+
+const SPECS = /^##\s+Specs\b/i;
+const CRITERION = /^\s*(?:[-*+]|\d+[.)])\s+(?:\*\*|__)?(AC\d+)(?![A-Za-z0-9])(?:\*\*|__)?/;
+// A line that starts like a criterion, after any marks that are neither letters nor digits, list numbers and ticked boxes;
+// in a table row the first cell may also be a number. That cell is read once, at the start, and the marks are one set of
+// characters, so that a long line cannot make the match backtrack.
+const LOOKALIKE = /^(?:[^\p{L}\p{N}]*\d+[^\p{L}\p{N}|]*\|)?(?:[^\p{L}\p{N}]|\d+[.)]|\[x\])*(AC[-_. \u2013\u2014]?(\d+)[A-Za-z0-9]*)/iu;
+// A line of the spec itself: it ends a criterion that already has its field.
+const SPEC_KEY = /^\s*(?:\*\*|__)?(?:Validator|Boundary|Negative):/;
+// `Confirmed: <who> <YYYY-MM-DD>`: everything between the two is the name, which may hold periods.
+const CONFIRMED = /\bConfirmed:((?:(?!Confirmed:).)*?)\s(\d{4}-\d{2}-\d{2})\b/;
+
+// What follows the `Validator:` field of a criterion, or null. The field stands after the date of the confirmation, so
+// that words of the criterion are not read as it; with no confirmation it is looked for in the whole line.
+function validatorField({ text }) {
+  const said = CONFIRMED.exec(text);
+  const rest = said ? text.slice(said.index + said[0].length) : text;
+  const at = rest.lastIndexOf('Validator:');
+  return at < 0 ? null : rest.slice(at + 'Validator:'.length);
+}
+
+// The criterion lines in [from, to): each list item that starts with an id, with its continuation lines up to the next
+// list item, blank line or heading; `text` is what follows the id. `near` holds the lines that only start like one.
+// s: the scan with comments removed; raw: the lines as written.
+function criteriaIn(s, raw, from, to) {
+  const criteria = [];
+  const near = [];
+  let cur = null;
+  for (let i = from; i < to; i++) {
+    const l = s.lines[i];
+    // A line that is not read, or that holds only a comment, does not end the criterion.
+    if (s.fenced[i] || (!l.trim() && raw[i].trim())) continue;
+    const m = CRITERION.exec(l);
+    if (m) {
+      cur = { id: m[1], line: i + 1, at: [i], text: l.slice(m[0].length) };
+      criteria.push(cur);
+      continue;
+    }
+    const like = LOOKALIKE.exec(l);
+    if (like) near.push({ line: i + 1, said: like[1], id: `AC${like[2]}` });
+    if (!l.trim() || /^\s*(?:[-*+]|\d+[.)])\s|^ {0,3}#{1,6}\s/.test(l) || (cur && (like || SPEC_KEY.test(l)) && validatorField(cur) !== null)) cur = null;
+    else if (cur) {
+      cur.at.push(i);
+      cur.text += ` ${l.trim()}`;
+    }
+  }
+  return { criteria, near };
+}
+
 // ---- specs --------------------------------------------------------------------------------------------------------
 
-function specs(s, add) {
-  const sec = section(s, /^##\s+Specs\b/i);
-  if (!sec) return;
+// Reports the specs that lack their proof and returns the indices of the lines that stand under a spec. s: the text that
+// gives the bounds and the content of the specs; criteria: the criterion lines of the section.
+function specs(s, criteria, add) {
+  const sec = section(s, SPECS);
+  const under = new Set();
+  if (!sec) return under;
   const starts = [];
   for (let i = sec.from; i < sec.to; i++) if (!s.fenced[i] && SPEC.test(s.lines[i])) starts.push(i);
+  // A criterion names its own tasks: its Validator: is not the spec's.
+  const skip = new Set(criteria.flatMap((c) => c.at));
   for (const a of starts) {
     let b = a + 1;
     while (b < sec.to && (s.fenced[b] || !(SPEC.test(s.lines[b]) || /^#{1,6}\s/.test(s.lines[b])))) b++;
-    const body = s.lines.slice(a, b).filter((_, j) => !s.fenced[a + j]).join('\n');
+    for (let i = a; i < b; i++) under.add(i);
+    const read = (keep) => s.lines.slice(a, b).filter((_, j) => !s.fenced[a + j] && keep(a + j)).join('\n');
+    const body = read(() => true);
+    const outside = read((i) => !skip.has(i));
     const id = s.lines[a].match(SPEC)[1];
-    for (const [rule, key] of [['spec-no-validator', 'Validator:'], ['spec-no-boundary', 'Boundary:'], ['spec-no-negative', 'Negative:']]) {
-      if (!body.includes(key)) add(a + 1, rule, `${id} has no ${key}`);
+    for (const [rule, key, text] of [['spec-no-validator', 'Validator:', outside], ['spec-no-boundary', 'Boundary:', body], ['spec-no-negative', 'Negative:', body]]) {
+      if (!text.includes(key)) add(a + 1, rule, `${id} has no ${key}`);
     }
   }
+  return under;
 }
 
 // ---- validators ---------------------------------------------------------------------------------------------------
@@ -313,6 +372,16 @@ const headerEnd = (s) => {
   return end < 0 ? s.lines.length : end;
 };
 
+// Each header line that `re` matches, outside fences, with what `re` captures. s: the scan with comments removed.
+function headerValues(s, re) {
+  const out = [];
+  for (let i = 0; i < headerEnd(s); i++) {
+    const m = !s.fenced[i] && re.exec(s.lines[i]);
+    if (m) out.push({ line: i + 1, value: m[1] });
+  }
+  return out;
+}
+
 // The plan's Production code: yes or no, read before the first ## heading, outside fences, comments and indented code (s: the scan with comments removed); null (with a finding) when it is missing or contradicts itself.
 function production(s, add) {
   const { lines } = s;
@@ -456,11 +525,7 @@ const gitOk = (dir, args) => {
 // is as fresh as the last fetch. The ref is always origin/main: a branch name is not a dependency. s: the scan with comments removed.
 function dependencies(s, add, repos) {
   const rule = 'depends-not-on-main';
-  const found = [];
-  for (let i = 0; i < headerEnd(s); i++) {
-    const m = !s.fenced[i] && DEPENDS.exec(s.lines[i]);
-    if (m) found.push({ line: i + 1, words: m[1].split(/\s+/).filter(Boolean) });
-  }
+  const found = headerValues(s, DEPENDS).map(({ line, value }) => ({ line, words: value.split(/\s+/).filter(Boolean) }));
   if (!found.length) return add(1, rule, 'no Depends on line');
   for (const { line, words } of found) {
     if (words.length === 1 && words[0].toLowerCase() === 'none') continue;
@@ -480,23 +545,177 @@ function dependencies(s, add, repos) {
   }
 }
 
+// ---- user stories -------------------------------------------------------------------------------------------------
+
+const STORY = /^ {0,3}(?:\*\*Story:\*\*|__Story:__|Story:)(.*)$/i;
+const SOURCE = /^\s*\[(?:ticket|assumed|owner)\]/;
+const tagged = ({ text }) => SOURCE.test(text);
+// A name that says nobody has confirmed yet.
+const UNSAID = /^(?:not|no|pending|tbd|waiting|sin|pendiente|falta)(?![\p{L}\p{N}])/iu;
+const QUESTIONS = /^(?:\*\*|__)?(?:Questions|Preguntas)(?!\p{L})/iu;
+const UNREADABLE = { ENOENT: 'is not found', ENOTDIR: 'is not found' };
+
+// The local day as YYYY-MM-DD.
+const today = () => {
+  const d = new Date();
+  return [d.getFullYear(), d.getMonth() + 1, d.getDate()].map((n) => String(n).padStart(2, '0')).join('-');
+};
+
+// "<who> <day>" of a confirmation that counts, else null: a name that does not say it is pending, and a day that exists
+// and has come.
+function confirmation({ text }) {
+  const m = CONFIRMED.exec(text);
+  if (!m) return null;
+  const who = m[1].replace(/^[\s*_]+|[\s*_]+$/g, '').replace(/\s+/g, ' ');
+  if (!/\p{L}/u.test(who) || UNSAID.test(who) || who.includes('Validator:')) return null;
+  const time = Date.parse(`${m[2]}T00:00:00Z`);
+  if (Number.isNaN(time) || !new Date(time).toISOString().startsWith(m[2]) || m[2] > today()) return null;
+  return `${who} ${m[2]}`;
+}
+
+// The tasks the field names, up to the end of its sentence.
+const namedTasks = (c) => (validatorField(c) ?? '').split(/\.(?=\s|$)/)[0].split(',').map((t) => plain(t)).filter(Boolean);
+
+// The Story: lines of the header; `none` alone is the same as no line.
+const storyHeader = (s) => headerValues(s, STORY).filter(({ value }) => !/^\s*`*none`*\s*$/i.test(value));
+
+// The lines of a story that are not read: fenced ones, and each section under a Questions or Preguntas heading.
+function storySkips(lines, fenced) {
+  let level = 0;
+  return lines.map((l, i) => {
+    const h = !fenced[i] && /^ {0,3}(#{1,6})\s+(.*)/.exec(l);
+    if (h && h[1].length <= level) level = 0;
+    if (h && !level && QUESTIONS.test(h[2])) level = h[1].length;
+    return fenced[i] || level > 0;
+  });
+}
+
+// The criterion lines of every story the header names, each with its story path and header line. `complete` is false when
+// a story is not declared or not read whole: an id of the plan may then belong to the part that was not read.
+function storyCriteria(header, add, file) {
+  const here = path.dirname(path.resolve(file || 'plan.md'));
+  let self = null;
+  try {
+    if (file) self = fs.realpathSync.native(file);
+  } catch { /* a text that is no file on disk */ }
+  const criteria = [];
+  let complete = header.length > 0;
+  const fail = (line, message) => {
+    complete = false;
+    add(line, 'story-no-criteria', message);
+  };
+  for (const { line, value } of header) {
+    const names = value.split(',').map((x) => x.trim().replace(/^`+|`+$/g, '').trim()).filter(Boolean);
+    if (!names.length) fail(line, 'the Story: line names no story');
+    for (const story of names) {
+      let text;
+      try {
+        const target = path.resolve(here, story);
+        // Only a regular file is opened: reading a pipe or a device can wait for ever.
+        const info = fs.statSync(target);
+        if (!info.isFile()) {
+          fail(line, `\`${story}\` ${info.isDirectory() ? 'is a folder' : 'is not a regular file'}`);
+          continue;
+        }
+        if (self && fs.realpathSync.native(target) === self) {
+          fail(line, `\`${story}\` is the plan itself, not a story`);
+          continue;
+        }
+        text = fs.readFileSync(target, 'utf8');
+      } catch (err) {
+        fail(line, `\`${story}\` ${UNREADABLE[err.code] ?? `cannot be read (${err.code})`}`);
+        continue;
+      }
+      const s = scan(text);
+      const lines = uncommented(s.lines, s.fenced);
+      const { criteria: own, near } = criteriaIn({ ...s, lines, fenced: storySkips(lines, s.fenced) }, s.lines, 0, lines.length);
+      for (const k of near) fail(line, `\`${story}\` line ${k.line}: \`${k.said}\` looks like a criterion and cannot be read`);
+      if (!own.length && !near.length) fail(line, `\`${story}\` has no criterion`);
+      criteria.push(...own.map((c) => ({ ...c, line, story })));
+    }
+  }
+  return { criteria, complete };
+}
+
+// A plan made from a user story carries each of its confirmed criteria, linked to a live task with a validator. Only ids
+// and confirmations are compared, never wording. mine, near: the criterion lines of ## Specs and the lines that only look
+// like one; under: the lines that stand under a spec. s: the scan with comments removed.
+function stories(s, { header, mine, near, under }, add, file) {
+  if (!header.length && !mine.length && !near.length) return;
+  for (const k of near) add(k.line, 'criterion-unsourced', `${k.said} looks like a criterion and cannot be read; write \`- ${k.id} [ticket] ...\``);
+  const { criteria: theirs, complete } = storyCriteria(header, add, file);
+  if (!header.length && mine.length) add(mine[0].line, 'story-no-criteria', `${mine[0].id}: criterion lines need a Story: line before the first ## heading`);
+
+  // With a header, a criterion under no spec is told only where it stands: nothing else is said of its id.
+  const loose = header.length ? mine.filter((c) => !under.has(c.line - 1)) : [];
+  for (const c of loose) add(c.line, 'criterion-unsourced', `${c.id} is not under a spec`);
+  const silent = new Set(loose.map((c) => c.id));
+  const ours = mine.filter((c) => !silent.has(c.id));
+  const told = theirs.filter((c) => !silent.has(c.id));
+  // A line of the plan that cannot be read is not also reported as missing from it.
+  const halfRead = new Set(near.map((k) => k.id));
+
+  // Why each task of ## Tasks cannot carry a criterion, '' when it can; its id is read without the marks before it.
+  const tasks = new Map();
+  for (const r of planOf(s).rows) {
+    const id = plain(r.id).replace(/^[^\p{L}\p{N}]+/u, '').split(/\s+/)[0];
+    const why = r.dropped ? 'is dropped' : blank(r.validator) ? 'has no validator' : '';
+    if (!why || !tasks.has(id) || tasks.get(id) === 'is dropped') tasks.set(id, why);
+  }
+  for (const c of ours) {
+    const named = namedTasks(c);
+    const dead = named.filter((t) => tasks.get(t) !== '').map((t) => `${t} ${tasks.get(t) ?? 'is not a row of ## Tasks'}`);
+    if (!named.length) add(c.line, 'criterion-no-validator', `${c.id} has no Validator: naming a task`);
+    else if (dead.length) add(c.line, 'criterion-no-validator', `${c.id}: ${dead.join('; ')}`);
+    if (!tagged(c)) add(c.line, 'criterion-unsourced', `${c.id} has no [ticket], [assumed] or [owner] tag after the id`);
+    if (!confirmation(c)) add(c.line, 'criterion-unsourced', `${c.id} has no Confirmed: <who> <YYYY-MM-DD>`);
+  }
+
+  for (const id of new Set([...ours, ...told].map((c) => c.id))) {
+    const planned = ours.filter((c) => c.id === id);
+    const written = told.filter((c) => c.id === id);
+    if (planned.length > 1 || written.length > 1) add((planned[1] ?? planned[0] ?? written[0]).line, 'criterion-unsourced', `${id} is used twice`);
+    if (!planned.length) {
+      if (!halfRead.has(id)) add(written[0].line, 'story-no-criteria', `${id} of \`${written[0].story}\` is not in the plan`);
+    } else if (!written.length) {
+      if (complete) add(planned[0].line, 'criterion-unsourced', `${id} is in no story`);
+    } else {
+      // What the plan line already lacks is reported above; here only what the story line lacks or says otherwise.
+      const lacks = (has, what) => {
+        const bare = written.find((c) => !has(c));
+        if (bare && planned.every(has)) add(planned[0].line, 'criterion-unsourced', `${id} has no ${what} in \`${bare.story}\``);
+      };
+      lacks(tagged, '[ticket], [assumed] or [owner] tag');
+      lacks(confirmation, 'Confirmed: <who> <YYYY-MM-DD>');
+      const said = confirmation(planned[0]);
+      const other = written.find((c) => confirmation(c) && confirmation(c) !== said);
+      if (said && other) add(planned[0].line, 'criterion-unsourced', `${id} is confirmed as "${said}" in the plan and as "${confirmation(other)}" in \`${other.story}\``);
+    }
+  }
+}
+
 // Gate findings [{ line, rule, message }] sorted by line. `repos` are the folders searched for evidence locators and for the commits a plan depends on.
 export function gateText(text, { file = '', repos = [] } = {}) {
   const s = scan(text);
   const out = [];
   const add = (line, rule, message) => out.push({ line, rule, message });
   const live = planOf(s).rows.filter((r) => !r.dropped);
-  specs(s, add);
+  const clean = { ...s, lines: uncommented(s.lines, s.fenced) };
+  const sec = section(clean, SPECS);
+  const { criteria: mine, near } = sec ? criteriaIn(clean, s.lines, sec.from, sec.to) : { criteria: [], near: [] };
+  const header = storyHeader(clean);
+  // In a plan with a story, a comment does not end a spec; the spec rules read any other plan as written.
+  const under = specs(header.length || mine.length || near.length ? clean : s, mine, add);
   validators(s, live, add);
   for (const r of estimates(s, live)) if (r.minutes === null) add(r.line, 'task-no-estimate', `${r.name} has no est <n> min`);
   evidence(s, add, file, repos);
   risks(s, live, add);
   shape(s, live, add);
-  const clean = { ...s, lines: uncommented(s.lines, s.fenced) };
   const declared = production(clean, add);
   dependencies(clean, add, repos);
   workerSettings(clean, add);
   if (declared?.yes) failureLogs(clean, add, declared.line);
+  stories(clean, { header, mine, near, under }, add, file);
   return out.sort((a, b) => a.line - b.line);
 }
 

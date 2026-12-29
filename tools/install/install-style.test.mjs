@@ -2,7 +2,7 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { write, json, fakeRoot, sharedRoot, profile, cli, stamp, snap, without, SKILL, SETTINGS, settingsText, yes, manifestOf, snippetHooks, overlay, withOverlay, uninstallYes, fragment, settingsOf, OTHER, tailOf, commandsOf, makeStep, registerCleanup } from './install-fixture.mjs';
+import { atHome, write, json, fakeRoot, sharedRoot, profile, cli, stamp, snap, without, SKILL, SETTINGS, settingsText, yes, manifestOf, snippetHooks, overlay, withOverlay, uninstallYes, fragment, settingsOf, OTHER, tailOf, commandsOf, makeStep, registerCleanup } from './install-fixture.mjs';
 
 registerCleanup(after);
 const step = makeStep((url) => import(url));
@@ -74,6 +74,7 @@ test('[style] uninstall restores the previous value, or deletes the key and the 
 test('[style] a rerun with no change makes no write, and a plain rerun keeps the style and its record', async () => {
   const root = sharedRoot();
   const { home, target } = profile();
+  atHome(home);
   const dir = overlay(onlyStyle('Terse'));
   assert.equal((await step(root, withOverlay(target, dir), 0)).code, 0);
   const record = manifestOf(target).outputStyle;
