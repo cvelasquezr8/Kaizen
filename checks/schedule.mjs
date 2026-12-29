@@ -22,6 +22,7 @@ const FUTURE = 5 * 60000;
 const RETRY = 6 * HOUR;
 const DAILY_FAILURES = 3;
 const RENAME_TRIES = 25;
+export const FUNCTION_ID = /^F\d+$/;
 
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 
@@ -46,7 +47,8 @@ function problem(r, id) {
     && Array.isArray(r.named) && r.named.every((n) => typeof n === 'string')
     && (r.artifact === null || typeof r.artifact === 'string')
     && (r.failedToday === undefined || (Number.isInteger(r.failedToday) && r.failedToday > 0));
-  return whole ? null : 'a field is missing or wrong';
+  if (!whole) return 'a field is missing or wrong';
+  return r.status === 'found' && !r.named.some((n) => n.trim()) ? 'found with no name' : null;
 }
 
 const distrust = (r, now) => r.untrusted ?? (Date.parse(r.at) - now > FUTURE ? 'a time in the future' : null);
@@ -61,40 +63,50 @@ export function readResult(home, id) {
   return why ? { untrusted: why } : r;
 }
 
+// Renames a file over another. Windows refuses it for a moment while another process holds the target open, so it is tried
+// again a few times.
+export function renameOver(from, to) {
+  for (let i = 1; ; i++) {
+    try { fs.renameSync(from, to); return; } catch (e) {
+      if (i >= RENAME_TRIES || !['EPERM', 'EACCES', 'EBUSY'].includes(e.code)) throw e;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+    }
+  }
+}
+
 // Written beside the target and renamed over it, so a reader never sees half a result.
 export function writeResult(home, result) {
-  const why = /^F\d+$/.test(result?.id) ? problem(result, result.id) : 'no function id';
+  const why = FUNCTION_ID.test(result?.id) ? problem(result, result.id) : 'no function id';
   if (why) throw new Error(`invalid schedule result: ${why}`);
   const file = resultFile(home, result.id);
   const temp = `${file}.${process.pid}.tmp`;
   fs.mkdirSync(stateDir(home), { recursive: true });
   try {
     fs.writeFileSync(temp, `${JSON.stringify(result)}\n`);
-    for (let i = 1; ; i++) {
-      try { fs.renameSync(temp, file); return; } catch (e) {
-        // Windows refuses a rename for a moment while another process holds the target open.
-        if (i >= RENAME_TRIES || !['EPERM', 'EACCES', 'EBUSY'].includes(e.code)) throw e;
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
-      }
-    }
+    renameOver(temp, file);
   } catch (e) {
     fs.rmSync(temp, { force: true });
     throw e;
   }
 }
 
-// Whether a function has to run now. A day is a local day of this machine.
+// Whether a function has to run now. A day is a local day of this machine. A failure is tried again after a few hours, a few
+// times in its day, and on any later day, however long the period of the function is.
 export function isDue(entry, result, now) {
   if (!result || distrust(result, now)) return true;
   const at = Date.parse(result.at);
-  if (entry.every !== 'day') return now - at >= PERIOD[entry.every];
-  if (new Date(at).toDateString() !== new Date(now).toDateString()) return true;
-  return result.status === 'failed' && (result.failedToday ?? 1) < DAILY_FAILURES && now - at >= RETRY;
+  const today = new Date(at).toDateString() === new Date(now).toDateString();
+  if (result.status === 'failed') return !today || ((result.failedToday ?? 1) < DAILY_FAILURES && now - at >= RETRY);
+  return entry.every === 'day' ? !today : now - at >= PERIOD[entry.every];
 }
 
+// Whether the key and the period of a table entry can be used at all: what the check names as bad the runner does not run. A
+// list with one period in it would pass for that period where it is used as a key, so the period has to be a string.
+export const usableEntry = (id, e) => FUNCTION_ID.test(id) && typeof e?.every === 'string';
+
 // Why a table entry cannot be used, or null.
-function badEntry(e) {
-  const whole = isObject(e) && typeof e.name === 'string' && e.name !== '' && Object.hasOwn(PERIOD, e.every)
+function badEntry(id, e) {
+  const whole = isObject(e) && usableEntry(id, e) && typeof e.name === 'string' && e.name !== '' && Object.hasOwn(PERIOD, e.every)
     && Number.isFinite(e.graceHours) && e.graceHours >= 0 && ['job', 'report'].includes(e.kind) && ['built', 'waits'].includes(e.state)
     && (e.kind !== 'job' || (Number.isFinite(e.limitSeconds) && e.limitSeconds > 0));
   if (!whole) return 'a bad table entry';
@@ -126,7 +138,7 @@ export function schedule({ home, table = loadTable(), now = Date.now(), ran = fa
   };
   for (const [id, entry] of Object.entries(table)) {
     const name = typeof entry?.name === 'string' ? entry.name : '';
-    const bad = badEntry(entry);
+    const bad = badEntry(id, entry);
     if (bad) add(id, name, 'FAILED', bad);
     else if (entry.state === 'waits') add(id, name, 'WAITS');
     else {

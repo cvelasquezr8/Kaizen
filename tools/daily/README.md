@@ -8,6 +8,7 @@ node tools/daily/daily.mjs run [--job <id>] [--home <dir>]
 ```
 - With no `--job`, the built jobs that are due run one after another, in the order of the table.
 - `--job <id>` runs that one job, due or not. An unknown id, one that waits and one that is a report are usage errors.
+- An entry whose key is not `F<digits>`, or whose `every` is not a string, is never run (`checks/schedule.mjs` names it `FAILED`); with `--job` it is a usage error.
 - `--home <dir>` replaces the user home: state and logs are under `<dir>/.claude/kaizen`.
 - Exit: `0` nothing failed (nothing due, `already running` and low memory included), `1` a job failed or the runner could not do its work, `2` usage error.
 - It does not start when free memory is under 2 GB (`measure` of `tools/memcheck`), and says so. When memory cannot be measured it starts nothing and exits 1.
@@ -17,33 +18,36 @@ A job is a script under `tools/daily/`, run as `node <script> <arguments of the 
 ```
 RESULT {"status":"ok","summary":"...","named":[],"artifact":null}
 ```
-and exits 0. `status` is `ok`, `found` (it worked and names what is wrong) or `failed`. Only these four fields are kept; nothing else the job prints is. A non-zero exit, no `RESULT` line or an invalid one is `failed` with a fixed summary. A script outside `tools/daily/`, also through a link, is not run.
+and exits 0. `status` is `ok`, `found` (it worked and names what is wrong: at least one name that is not blank) or `failed`. Only these four fields are kept; nothing else the job prints is. A non-zero exit, no `RESULT` line or an invalid one is `failed` with a fixed summary. A script outside `tools/daily/`, also through a link, is not run.
 
-The result is written after the job ended, so a job whose runner was killed leaves none and is due again. A failed job is due again after 6 hours, at most twice a day.
+The result is written after the job ended, so a job whose runner was killed leaves none and is due again. A failed job is due again after 6 hours, at most twice more in the same day. Both count inside one local day: on a later day a failed result is due at once, whatever the period, so a job that failed late is tried again after midnight.
 
 ## Time limit
-At `limitSeconds` the runner ends the whole tree of the job and waits until the process table has none of it; the result says `passed its limit of <n> s`. Only processes shown to descend from the job are ended, by parent and creation time: the job first, then each process the table shows under it, one pid at a time, again until none is left. On Windows `taskkill /T` is not used: it follows parent pids with no creation time check, and Windows reuses pids. Elsewhere the job leads a process group of its own, which is ended with it. With no process table only the job is ended.
+At `limitSeconds` the runner ends the whole tree of the job and waits until the process table has none of it; the result says `passed its limit of <n> s`. Only processes shown to descend from the job are ended, by parent and creation time: the job first, then each process the table shows under it, one pid at a time, again until none is left. What is found goes into the lock before anything is ended, and again when a later read finds more. On Windows `taskkill /T` is not used: it follows parent pids with no creation time check, and Windows reuses pids. Elsewhere the job leads a process group of its own, which is ended with it. With no process table only the job is ended.
 
 - A grandchild whose own parent had already ended may not be found.
-- A process whose creation time the system hides is never ended, unless it is the job this runner started itself.
+- A process whose creation time the system hides is never ended, unless it is the job this runner started itself. It counts as still there, so the lock stays.
 - A job that ends within its limit keeps what it left running: nothing looks for it.
 - The wait is at most 60 s. If something is still alive, the job is `failed`, no other job runs, the lock stays and names what is left, and the run exits 1.
 
 The limit of the daily backup, 60 s, is an assumption: it was not measured. A limit is read from the table only. Every run line holds the milliseconds of each job that ran, so the numbers can be corrected.
 
 ## Lock
-`<home>/.claude/kaizen/state/schedule/runner.lock`, one for the machine whatever the profile. It holds the runner (pid and start time) and, while a job runs, the job (id, pid, start time, limit). It is made with an exclusive create.
+`<home>/.claude/kaizen/state/schedule/runner.lock`, one for the machine whatever the profile. It holds the runner (pid and start time) and, while a job runs, the job (id, limit, the times right before and right after it was started, pid) and what was found under it. It is made with an exclusive create. The job is written before it is started, with no pid, and again with its pid.
 
-- A holder is alive when its pid exists and the start time in the process table is the recorded one (10 s of tolerance: a pid can be reused). A process table that cannot be read means alive.
+- The runner is alive when its pid exists and the start time in the process table is the recorded one (10 s of tolerance: a pid can be reused). A process table that cannot be read means alive.
 - Runner alive: `already running`.
-- Runner dead, job alive inside its limit: `already running`.
-- Runner dead, job alive past its limit: the next runner ends the tree of the job, waits for it, and then runs.
-- Both dead: the next runner takes the lock.
+- Runner dead with a job: the next runner looks in the process table for what is alive of the job: the processes the lock names (the job is the one made between its two start times, 1 s on each side) and any that descend from them, also under a parent that is dead. Under a dead parent only what was made before the limit of the job and the 60 s of the wait is taken. The death of the job is not enough.
+  - Alive inside the limit: `already running`.
+  - Alive past the limit: the next runner ends them, waits for them, and then runs.
+  - Nothing alive: the next runner takes the lock.
+  - No process table: `already running`.
+- Runner dead, job with no pid: held until the limit of the job has passed, then free. Off Windows such a job may still live after that.
 - A lock that cannot be understood counts as held until it is 1 minute old.
 
-A dead lock is replaced only under the guard file `runner.lock.takeover`, after reading it again. A guard older than 30 s is one a runner left when it died, and is cleared. To unlock by hand, remove `runner.lock` when no runner or job is running.
+A dead lock is replaced only under the guard file `runner.lock.takeover`, which holds who made it: the lock is read again, the guard has to be the maker's still, and the lock is read back after. A guard older than 30 s is one a runner left when it died, and is cleared. To unlock by hand, remove `runner.lock` when no runner or job is running.
 
-On Windows a job ends with its runner when that one is killed. What the job had started may live on, and the next run does not look for it.
+When a runner is killed, what its job had started may live on: the next run looks for it as above. A process whose own parent had already ended may not be found.
 
 ## Backup job
 `backup-job.mjs` is the daily backup (`F63`). It runs `tools/engram-backup` twice: `backup` into the folder of `KAIZEN_ENGRAM_BACKUP_DIR`, then `verify` of that file in the restore folder `kaizen-daily-restore` of the temp folder. The store is `ENGRAM_DATA_DIR` when set, else `.engram` of the home.
@@ -53,17 +57,22 @@ node tools/daily/backup-job.mjs [--home <dir>]
 node tools/daily/backup-job.mjs --check [--profiles] [--home <dir>]
 ```
 - `ok` needs both steps and every removal. The summary has the size, how many proven backups stay and how many backups were removed.
-- The folder must be a full path outside the store. With no usable folder nothing is written and nothing is removed.
-- The restore folder holds a copy of the memory. It is removed before the run and after it, however the run ends. A link in its place is not followed: the job fails.
-- A backup that passed gets `<backup>.proof.json` beside it, one that failed its proof `<backup>.failed.json`: who made it (`kaizen-daily`), the file name, the SHA-256 and the time. A proof that did not start, or ended by a signal, leaves no mark. On Windows a proof ended by another process looks like a failed one and is marked so.
-- Only a file with a mark that agrees with its manifest is ever removed. Any other file of the folder is never touched.
+- A run that fails says why: `the backup failed: <cause>` or `the restore proof of <backup> failed: <cause>`. The cause is a phrase of this job, chosen by how the message of the backup tool starts; only an exit number, a signal name or an error code is taken from the message. A message the job does not know gives `the backup tool ended with exit <n>` (or the signal or the error code). The words of the tool are printed nowhere, also in a run by hand: run `engram-backup.mjs` itself to read them.
+- The folder must be a full path (on Windows with a drive or a share at its start) outside the store, also under another name for it (a link, a share name). With no usable folder nothing is written and nothing is removed.
+- The restore folder holds a copy of the memory. It is removed before the run and after it, whether the run passed or failed. A run that is killed leaves it until the next run removes it. While the proof runs, the restored copy has the permissions of the temp folder. A link in its place is not followed: the job fails.
+- The name `kaizen-daily-restore` in the temp folder belongs to this job, which removes whatever has it.
+- A backup that passed gets `<backup>.proof.json` beside it, one that failed its proof `<backup>.failed.json`: who made it (`kaizen-daily`), the file name, the SHA-256 and the time. A proof that ended by itself without `VERIFY OK` is a failed one, whatever its exit. A proof that did not start, or ended by a signal, leaves no mark. On Windows a proof ended by another process looks like a failed one and is marked so.
+- A proof that fails because of the machine (no Engram, a full disk) marks the backup failed too, and of the failed ones only the newest stays: the result says the cause.
+- Only a file with a mark that agrees with its manifest, on a SHA-256 of 64 hexadecimal digits, is ever removed. Any other file of the folder is never touched.
 - After an `ok` it keeps the newest 14 proven backups and the oldest proven one of this month and of each of the 11 before (local time of `createdAt` in the manifest), and the backup of the run. The other proven ones are removed.
 - Of the failed ones only the newest stays, after a failed run too.
 - A removal takes the `.db`, then its manifest, then the mark, so a run that stops half way is finished by the next one. A removal that fails makes the run `failed` and names the file.
+- Move a backup, its manifest and its mark together. A mark whose `.db` is gone is taken for a removal that stopped half way, and it is removed with the manifest.
+- After the proof, the backup of the run must still be among the proven ones, with its size. If it is not, the run is `failed` with `the new backup is not in the folder any more` and no proven backup is removed. When the reason is that the system does not let its mark or manifest be read, the run says `the new backup could not be read after its proof (<code>)` instead and keeps its path in the result.
 - The old backups are not read again: one damaged after its proof still counts as proven.
 - The limit of 60 s is an assumption, not a measure. A backup killed at the limit leaves a `.partial` file, a copy of the memory, which this job never touches because it cannot prove who made it: delete it by hand. A backup killed before its mark stays for good too.
 - A run by hand takes no lock. Use `daily.mjs run --job F63` when a session may be running the job: two runs at once share the restore folder.
-- `--check` prints `BACKUP DIR OK` when the folder of the environment is set, is outside the store, and exists or can be made. It creates nothing. With `--profiles` the value is read from the `env` block of `.claude/settings.json` and `.claude-worker/settings.json` of the home: both must name the same folder, and the line is `BACKUP DIR OK 2`. Otherwise one line per problem and exit 1. No other value of a settings file is printed.
+- `--check` prints `BACKUP DIR OK` when the folder of the environment is set, is outside the store and the restore folder, and exists or can be made. It creates nothing. With `--profiles` the value is read from the `env` block of `.claude/settings.json` and `.claude-worker/settings.json` of the home: both must name the same folder, and the line is `BACKUP DIR OK 2`. Otherwise one line per problem and exit 1. No other value of a settings file is printed.
 
 Test: `node --test tools/daily/backup-job.test.mjs` (made-up stores, a fake engram binary and scratch homes).
 
@@ -74,9 +83,11 @@ Test: `node --test tools/daily/backup-job.test.mjs` (made-up stores, a fake engr
 node tools/daily/restore-drill.mjs --backup-dir <dir> [--target <dir>] [--home <dir>]
 ```
 - `DRILL OK <backup>: <n> observations, <n> sessions, newest #<id>` and exit 0 only when every step passed. Any other ending, a usage error too, is one `drill failed: <why>` line on stderr and exit 1.
-- The restore and its proof are `engram-backup.mjs verify`: SHA-256, integrity check, counts equal to the manifest, and Engram opens the copy.
-- The newest memory is the highest `id` of `observations` with no `deleted_at`, read from the backup file. Then `engram timeline <id> --before 1 --after 1 --all` runs on the restored folder only (no other `ENGRAM_*` variable, no release check). The drill needs the line of that id with the title of the backup: white space is folded, and a title cut with `...` passes when at least 40 characters of it are there. No title or content is printed.
-- The live store (`ENGRAM_DATA_DIR` when set, else `.engram` of the home) is never opened. The drill refuses a target that is it, holds it or sits in it, also through a link, and a temp folder inside it.
+- The restore and its proof are `engram-backup.mjs verify`: SHA-256, integrity check, counts equal to the manifest, and Engram opens the copy. A restore that fails is `the restore of <backup> failed: <cause>`, with the causes of the backup job.
+- A mark or manifest that the system does not let be read fails the drill: an older backup is never drilled in its place.
+- The manifest is read before the restore and again after the read-back: a SHA-256 or a count that changed in between fails the drill.
+- The newest memory is the highest `id` of `observations` with no `deleted_at`, read from the backup file. Then `engram timeline <id> --before 1 --after 1 --all` runs on the restored folder only (no other `ENGRAM_*` variable, no release check). The drill needs what follows the marker of that id to start with the title of the backup and ` <<<`: white space is folded, and a title cut with `...` passes when at least 40 characters of it are there. No title or content is printed.
+- The live store (`ENGRAM_DATA_DIR` when set, else `.engram` of the home) is never opened. The drill refuses a target that is it, holds it or sits in it, also through a link, and a temp folder inside it. With `--target` it also refuses a live store that is a link to a folder that does not exist.
 - The default target is a new `kaizen-restore-drill-*` folder in the temp folder. It holds a copy of private memory and is removed when the drill ends, passed or failed; a removal that fails is a failed drill that names it. A drill that is killed (Ctrl-C too) leaves it: delete it by hand.
 - `--target <dir>` uses your own folder, which must be inside the temp folder (the rule of `verify`) and empty or absent. It is left in place: delete it by hand.
 
@@ -88,15 +99,20 @@ Test: `node --test tools/daily/restore-drill.test.mjs` (made-up stores, a fake e
 ```
 node tools/daily/health-jobs.mjs doctor|liveness [--home <dir>]
 ```
-- The report is `doctor-<YYYY-MM-DD>.txt` or `liveness-<YYYY-MM-DD>.txt` (local day) in the state folder; a second run of a day replaces it. The last 30 of each kind stay, by the date in the name, and no other file is touched. It can hold paths of this machine: it is never printed, and the result holds only counts, names and the path of the report.
-- Doctor: `found` names the `BROKEN` lines, without `liveness`, `start-context` and `schedule`; with exit 1 and no other broken line, it names all of them. `UNKNOWN` lines are counted, not broken.
+- The report is `doctor-<YYYY-MM-DD>.txt` or `liveness-<YYYY-MM-DD>.txt` (local day) in the state folder; a second run of a day replaces it. The last 30 of each kind stay, by the date in the name, and always the one just written; no other file is touched. It can hold paths of this machine: it is never printed, and the result holds only counts, names and the path of the report.
+- Doctor: `found` names the `BROKEN` lines, without `liveness`, `start-context` and `schedule`; one of these that ends by saying its module is missing from the Kaizen clone or cannot be loaded is named too. With exit 1 and no other broken line, it names all of them. `UNKNOWN` lines are counted, not broken.
 - Liveness: `found` names the broken components; dormant and unknown ones are counted only.
-- `failed`, never `ok`: the check cannot start, ends by a signal or prints more than 8 MB; its output cannot be read (no item line for the doctor, no summary line for the liveness check, or an exit or a count that says otherwise); or the report cannot be saved or an old one cannot be removed. The job has no time limit of its own: the one of the runner applies.
+- `failed`, never `ok`: the check cannot start, ends by a signal or prints more than 8 MB; its output cannot be read (no item line for the doctor, no summary line for the liveness check, or an exit or a count that says otherwise); or the report cannot be saved, or the old ones cannot be listed or removed. In the last case the report was saved: the result keeps its path and the names. The job has no time limit of its own: the one of the runner applies.
 - A run by hand saves the report but writes no schedule result: use `daily.mjs run --job F67` (or `F68`) for that.
 
 Test: `node --test tools/daily/health-jobs.test.mjs` (fake checks in a scratch checkout, scratch homes).
 
 ## Run line
-Every run leaves one line in `<home>/.claude/kaizen/logs/runs.jsonl`, component `daily`: `ms`, `verdict` (`ok`, `failed`, `nothing-due`, `already-running`, `low-memory`, `memory-unknown`, `left-running`, `usage`, `error`) and `jobs` (`id`, `status`, `ms`). A log that cannot be written is noted on stderr and changes nothing else.
+Every run leaves one line in `<home>/.claude/kaizen/logs/runs.jsonl`, component `daily`: `ms`, `verdict` (`ok`, `failed`, `nothing-due`, `already-running`, `low-memory`, `memory-unknown`, `left-running`, `usage`, `error`) and `jobs` (`id`, `status`, `ms`).
+- `reason`, on the line of an `error`: the error code, or `an error with no code`.
+- `reason`, on each failed job: the fixed summary of the runner, with the exit code or the signal when the job ended with an error; `the result could not be written (<code>)`; or `reported by the job`. Never a word the job printed.
+- `ended`: the id of a job that a dead runner left and this run ended. It gets no result.
+
+A result of what a job left running is written once, however many later runs find it still there. A log that cannot be written is noted on stderr and changes nothing else.
 
 Test: `node --test tools/daily/daily.test.mjs` (starts real processes on a scratch checkout and scratch homes, and ends only those).
