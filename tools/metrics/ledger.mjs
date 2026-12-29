@@ -32,6 +32,10 @@ const taskType = (k, v) => {
   if (!TYPES.includes(v)) throw refuse(`bad type: ${k} must be one of ${TYPES.join(', ')}`);
   return v;
 };
+// The recorded metrics baseline of an item: the last baseline row of its ledger (see baseline.mjs). Its done counts have an
+// entry for every id a Stop saw finished.
+export const lastBaseline = (rows) => rows.findLast((x) => x.kind === 'baseline');
+
 // The rows that say a finished task was worked on again.
 export const REWORK = ['audit', 'correction', 'owner-correction'];
 const backfilled = (k, v) => {
@@ -132,6 +136,9 @@ const launchRules = (o) => {
   if (o.event === 'quota-death' && o.owner !== 'yes') throw refuse('bad value: event quota-death needs owner=yes (after a quota death, one new attempt only on the owner\'s request)');
 };
 const CLOCK_SKEW_MS = 60000;
+// The field that gives a close row its time in place of the moment of writing, for a caller that knows when the work ended.
+// A symbol, so that nothing typed on a command line can name it.
+export const ENDED_AT = Symbol('ended at');
 
 // A map from task id to a value, every value passing test.
 const byId = (test, what) => (k, v) => {
@@ -170,10 +177,10 @@ const SCHEMA = {
   tag: [{ agent, task, round }, { backfilled }],
   task: [{ task, type: taskType }, { estimate, backfilled, base: baseSha, risk }],
   close: [{ task }, { backfilled, tier }],
-  audit: [{ task, round, auditor: text, reported: count, unique: count, confirmed: count, refuted: count, unproven: count }, { found_confirmed: count }],
+  audit: [{ task, round, auditor: text, reported: count, unique: count, confirmed: count, refuted: count, unproven: count }, { found_confirmed: count, backfilled }],
   codex: [{ task, round, log: text }, {}],
   tdd: [{ task, red: yesNo, green: yesNo, tests_added: count }, {}],
-  correction: [{ task, round: int(2) }, {}],
+  correction: [{ task, round: int(2) }, { backfilled }],
   escaped: [{ task, note: text }, {}],
   lesson: [{ task, note: lessonNote }, { backfilled }],
   // What the owner had to correct in a task, recorded by the orchestrator.
@@ -347,6 +354,11 @@ const completes = (row, earlier) => row.kind === 'task' && Boolean(row.backfille
 export function record(itemDir, kind, fields) {
   if (!Object.hasOwn(SCHEMA, kind)) throw refuse(`unknown kind: ${kind}`);
   const norm = normalizeInput(itemDir, kind, fields);
+  const endedAt = fields?.[ENDED_AT];
+  if (endedAt !== undefined) {
+    if (kind !== 'close') throw refuse(`bad time: only a close row takes a given time, not ${kind}`);
+    if (Date.parse(isoTime('time', endedAt)) > Date.now()) throw refuse('bad time: time is in the future');
+  }
   if (kind === 'codex') {
     let log;
     try { log = fs.readFileSync(norm.log, 'utf8'); } catch { throw refuse(`codex log unreadable: ${norm.log}`); }
@@ -362,7 +374,7 @@ export function record(itemDir, kind, fields) {
   }
   const key = UNIQUE[kind];
   return locked(itemDir, () => {
-    const row = { kind, time: new Date().toISOString(), ...norm };
+    const row = { kind, time: endedAt ?? new Date().toISOString(), ...norm };
     if (key) {
       const earlier = readStrict(itemDir).rows.filter((x) => x.kind === kind && x[key] === norm[key]);
       if (earlier.length && !completes(row, earlier)) throw refuse(`duplicate ${kind}: ${norm[key]}`);
@@ -390,9 +402,11 @@ export function recordMany(itemDir, kind, build, { by } = {}) {
 // can have several, and readers take the latest. counted: the ledger rows the numbers were computed from. When the task has
 // got another row since, nothing is written: the measure row would look newer than a row it did not count. The same for
 // a tag row of any task, which can move one of its agents away, and for a session row, which can hold more of its work.
-export function recordMeasure(itemDir, fields, counted) {
+// speaks: which task ids' rows the numbers were read from, when that is more than the task's own.
+export function recordMeasure(itemDir, fields, counted, speaks) {
   const norm = validate(fields, SCHEMA.measure, DERIVED.measure);
-  const ofTask = (rows) => JSON.stringify(rows.filter((r) => r.task === norm.task || r.kind === 'tag' || r.kind === 'session'));
+  const read = speaks ?? ((id) => id === norm.task);
+  const ofTask = (rows) => JSON.stringify(rows.filter((r) => read(r.task) || r.kind === 'tag' || r.kind === 'session'));
   return locked(itemDir, () => {
     if (ofTask(readLedger(itemDir, { strict: true }).rows) !== ofTask(counted)) throw refuse(`the ledger changed while measuring ${norm.task}: run the command again`);
     const row = { kind: 'measure', time: new Date().toISOString(), ...norm };
