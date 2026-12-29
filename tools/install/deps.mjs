@@ -155,8 +155,10 @@ const bad = (why) => { throw new Error(`deps.local.json: ${why}`); };
 export function readLocal(dir, manifest) {
   const file = path.join(dir, 'deps.local.json');
   if (!fs.existsSync(file)) return clone(EMPTY_LOCAL);
+  let text;
+  try { text = fs.readFileSync(file, 'utf8'); } catch (e) { bad(`cannot be read (${e.code ?? 'error'})`); }
   let l;
-  try { l = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '')); } catch { bad('is not valid JSON'); }
+  try { l = JSON.parse(text.replace(/^\uFEFF/, '')); } catch { bad('is not valid JSON'); }
   if (!isObject(l) || !Object.keys(l).every((k) => ['add', 'skip', 'values'].includes(k))) bad('must be an object with add, skip and values only');
   const out = { add: l.add ?? [], skip: l.skip ?? [], values: l.values ?? {} };
   const known = (n) => manifest.tools.find((t) => t.name === n) ?? bad(`unknown tool name ${String(n).slice(0, 40)}`);
