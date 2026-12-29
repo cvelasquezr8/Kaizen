@@ -57,13 +57,17 @@ function ruleLists(file) {
   try {
     lists = JSON.parse(fs.readFileSync(file, 'utf8'));
   } catch (e) {
-    if (e.code === 'ENOENT') return undefined;
+    // a link to a file that is gone reads as missing too, and it is a list that cannot be read
+    if (e.code === 'ENOENT' && !fs.lstatSync(file, { throwIfNoEntry: false })) return undefined;
     throw new Refused(`cannot read the list of rules (${e.message}): ${file}`);
   }
   const names = (list) => Array.isArray(list) && list.every((name) => typeof name === 'string');
   if (lists === null || typeof lists !== 'object' || Array.isArray(lists) || !Object.values(lists).every(names)) {
     throw new Refused(`the list of rules is not an object of lists of names: ${file}`);
   }
+  // entry or rule: with a name the command cannot take, nobody could switch it
+  const wrong = Object.entries(lists).flat(2).find((name) => !NAME.test(name));
+  if (wrong !== undefined) throw new Refused(`the list of rules has a name the command cannot take, ${JSON.stringify(wrong)}: ${file}`);
   return lists;
 }
 
@@ -257,14 +261,19 @@ function change(home, guard, rule, count, asked) {
   // Parsed first: the bytes may be a file caught half written, and the scanner of withRule only ends on a text that parses.
   const wanted = JSON.parse(before);
   // what the change must be, whatever the layout of the file: the one value, and the entry it needs
-  (((wanted.guards ??= {})[guard] ??= { mode: 'log' }).rules ??= {})[rule] = 'enforce';
+  wanted.guards ??= {};
+  // an own entry: every object has a constructor, and a write on that one would be a write on a shared object
+  if (!Object.hasOwn(wanted.guards, guard)) wanted.guards[guard] = { mode: 'log' };
+  (wanted.guards[guard].rules ??= {})[rule] = 'enforce';
   const next = withRule(before, guard, rule);
   if (!isDeepStrictEqual(JSON.parse(next), wanted)) throw new Refused(`cannot change only ${name} in ${file}`);
   asked.push(`asked: ${source}`);
   if (!listed) tryOn(source, guard, rule, next);
   else if (!lists[guard].includes(rule)) throw unknownRule(guard, rule, source);
-  // no hook to start: the new file is only proven to load
-  else onScratch(next, configOf);
+  // no hook to start: the new file is only proven to load. A file that is gone loads as an empty one, so the rule is looked for.
+  else if (onScratch(next, configOf).guards[guard]?.rules?.[rule] !== 'enforce') {
+    throw new Refused(`the new guards.json was not proven to load: ${name} is not in enforce in the scratch copy`);
+  }
   const entry = config.guards[guard];
   if ((entry?.rules && Object.hasOwn(entry.rules, rule) ? entry.rules[rule] : entry?.mode) === 'enforce') {
     throw new Refused(`${name} is already enforce: nothing to switch`);

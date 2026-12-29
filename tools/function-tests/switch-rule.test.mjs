@@ -627,6 +627,13 @@ test('hook rules: a READY rule of a listed entry is switched, only its value cha
   assert.equal(fs.existsSync(path.join(home, 'logs', 'runs.jsonl')), false);
   goBack(r.stdout);
   assert.equal(config(home), text);
+  // an entry named like a member every object has, with no line yet in guards.json: it is made as an entry of its own
+  const own = makeHome('{"guards":{}}', 'constructor/first-rule');
+  installLists(own, { constructor: ['first-rule'] });
+  const done = switchRule(own, 'constructor', 'first-rule');
+  assert.equal(done.code, 0, done.err);
+  assert.equal(Object.rules, undefined, 'something was written on the object every object shares');
+  assert.deepEqual(JSON.parse(config(own)).guards, { constructor: { mode: 'log', rules: { 'first-rule': 'enforce' } } });
 });
 
 test('hook rules: a listed rule is refused when its count is not READY and when it is already in enforce', () => {
@@ -671,9 +678,19 @@ fs.writeFileSync = (file, data, ...rest) => write(file, String(file).includes('k
   const home = makeHome(json(PLAIN), 'alpha-close/first-rule');
   installLists(home, LISTS);
   refused(home, 'alpha-close/first-rule', /guards\.json is not valid/, damaged);
+  // and one that is gone loads as an empty configuration, so the rule has to be seen in enforce there
+  const gone = () => ({
+    node: ['--import', preload(`const write = fs.writeFileSync;
+fs.writeFileSync = (file, ...rest) => {
+  write(file, ...rest);
+  if (String(file).includes('kaizen-switch-')) fs.rmSync(file);
+};
+`)],
+  });
+  refused(home, 'alpha-close/first-rule', /the new guards\.json was not proven to load/, gone);
 });
 
-test('hook rules: the installed copy decides alone, and one with no list file or a damaged one is refused by name', () => {
+test('hook rules: the installed copy decides alone, and one with no list file or a damaged one is refused by name', (t) => {
   const own = checkout({ 'alpha-close': ['checkout-only'] });
   const text = json({ guards: { 'alpha-close': { mode: 'log' } } });
   const home = makeHome(text, 'alpha-close/checkout-only');
@@ -717,6 +734,32 @@ test('hook rules: the installed copy decides alone, and one with no list file or
       assert.doesNotMatch(said.stderr, /\n\s+at /);
     }
   }
+
+  // a link to a file that is gone is there and cannot be read: it is no copy that never had a list
+  for (const name of ['danger-guard/recursive-delete', 'alpha-close/installed-only']) {
+    const broken = makeHome(json({ guards: { 'danger-guard': { mode: 'log' } } }), name);
+    install(broken, 'danger-guard', 'recursive-delete');
+    const file = path.join(broken, 'hooks', 'lib', 'hook-rules.json');
+    try {
+      fs.symlinkSync(`${file}.gone`, file, 'file');
+    } catch (e) {
+      if (e.code !== 'EPERM') throw e;
+      t.diagnostic('this system does not allow a link to a file');
+      break;
+    }
+    const said = refused(broken, name, /cannot read the list of rules \(ENOENT/);
+    assert.ok(said.stderr.includes(file), said.stderr);
+  }
+
+  // a name the command cannot take is a rule nobody could switch: the first switch finds it, whatever it asks for
+  for (const [bad, name] of [[{ 'alpha-close': ['first_rule'] }, 'first_rule'], [{ 'alpha-close': [''] }, ''],
+    [{ Alpha_close: ['first-rule'] }, 'Alpha_close']]) {
+    const broken = makeHome(json({ guards: { 'danger-guard': { mode: 'log' } } }));
+    install(broken, 'danger-guard', 'recursive-delete');
+    const file = installLists(broken, bad);
+    const said = refused(broken, 'danger-guard/recursive-delete', /the list of rules has a name the command cannot take/);
+    assert.ok(said.stderr.includes(`"${name}"`) && said.stderr.includes(file), said.stderr);
+  }
 });
 
 test('hook rules: a guard is asked as today, also in a home whose list holds other entries', () => {
@@ -735,4 +778,11 @@ test('hook rules: a guard is asked as today, also in a home whose list holds oth
   install(other, 'danger-guard', 'recursive-delete');
   installLists(other, LISTS);
   refused(other, 'danger-guard/first-rule', /unknown rule: danger-guard has no rule first-rule/);
+  // an entry the list holds wins over a guard folder of the same name: the list answers and no guard is started
+  const same = makeHome(text, 'danger-guard/first-rule');
+  install(same, 'danger-guard', 'recursive-delete');
+  const list = installLists(same, { 'danger-guard': ['first-rule'] });
+  const listed = switchIt(same, 'danger-guard/first-rule', noProcess);
+  assert.equal(listed.status, 0, `${listed.stdout}${listed.stderr}`);
+  assert.ok(listed.stdout.split('\n').includes(`asked: ${list}`), listed.stdout);
 });
