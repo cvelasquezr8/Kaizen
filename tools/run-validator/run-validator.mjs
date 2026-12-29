@@ -234,27 +234,29 @@ function select(rows, names) {
   });
 }
 
-function findPlans(dir, id) {
-  const at = new RegExp(`(?<![\\p{L}\\p{N}])${id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\p{L}\\p{N}])`, 'iu');
-  const found = [];
+// The plans of each id: the .md files under dir whose name holds it and that have a task table. One walk for all the ids.
+export function findPlans(dir, ids) {
+  const wanted = ids.map((id) => ({ id, at: new RegExp(`(?<![\\p{L}\\p{N}])${id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\p{L}\\p{N}])`, 'iu'), found: [] }));
   const walk = (d) => {
     for (const e of fs.readdirSync(d, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
       const p = path.join(d, e.name);
-      if (e.isDirectory()) { if (!SKIP_DIRS.has(e.name)) walk(p); } else if (/\.md$/i.test(e.name) && at.test(e.name) && parsePlan(fs.readFileSync(p, 'utf8')).table) found.push(p);
+      if (e.isDirectory()) { if (!SKIP_DIRS.has(e.name)) walk(p); continue; }
+      const named = /\.md$/i.test(e.name) ? wanted.filter((w) => w.at.test(e.name)) : [];
+      if (named.length && parsePlan(fs.readFileSync(p, 'utf8')).table) for (const w of named) w.found.push(p);
     }
   };
   walk(dir);
-  return found;
+  return new Map(wanted.map((w) => [w.id, w.found]));
 }
 
-// Plan file for item mode, or { message }.
-function planOfItem(item, id) {
+// Plan file for item mode, or { message }. plansOf: the plans of an id, for a caller that finds those of several tasks at once.
+export function planOfItem(item, id, plansOf = (one) => findPlans(item, [one]).get(one)) {
   let board;
   try { board = findColumns(fs.readFileSync(path.join(item, 'STATUS.md'), 'utf8')); } catch { board = null; }
   const row = board?.rows.find((r) => idOf(r[board.task] ?? '') === id);
   if (!row) return { message: `no task row ${id} in STATUS.md` };
   if (/^dropped/i.test(plain(row[board.state] ?? ''))) return { message: `task ${id} is dropped` };
-  const plans = findPlans(item, id);
+  const plans = plansOf(id);
   if (plans.length === 0) return { message: `no plan for ${id}` };
   if (plans.length > 1) return { message: `${plans.length} plans for ${id}: ${plans.join(', ')}` };
   return { file: plans[0] };

@@ -2091,13 +2091,15 @@ const patchedEdit = (w, old, text, changed) => [
   JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'edit-1', content: 'ok' }] }, toolUseResult: { filePath: w.status, structuredPatch: [{ oldStart: 5, oldLines: 1, newStart: 5, newLines: 1, lines: changed }] } }),
 ];
 // gate: the KAIZEN_METRICS_GATE value, null for unset.
-function runMetrics(w, calls = [named('T1')], { gate = 'enforce', env = {}, hook = script, preload, extra = {}, input } = {}) {
+// traced: the transcript also calls the three skills, so that the close steps add no line to a case about another rule.
+const TRACED = ['verification-before-completion', 'table-tasks', 'docs'].map((skill) => toolUse('Skill', { skill }));
+function runMetrics(w, calls = [named('T1')], { gate = 'enforce', env = {}, hook = script, preload, extra = {}, input, traced = true } = {}) {
   const base = { ...process.env, KAIZEN_ITEMS_ROOT: w.root, KAIZEN_GUARD_HOME: w.home, KAIZEN_ROOT: w.kaizenRoot, KAIZEN_METRICS_GATE: gate };
   delete base.KAIZEN_COMPLIANCE;
   delete base.KAIZEN_ROLE;
   if (gate === null) delete base.KAIZEN_METRICS_GATE;
   const load = preload ? ['--import', pathToFileURL(preload).href] : [];
-  return spawnSync(process.execPath, [...load, hook], { input: JSON.stringify(input ?? w.input(calls, extra)), encoding: 'utf8', env: { ...base, ...env } });
+  return spawnSync(process.execPath, [...load, hook], { input: JSON.stringify(input ?? w.input(traced ? [...TRACED, ...calls] : calls, extra)), encoding: 'utf8', env: { ...base, ...env } });
 }
 const metricsLog = (w) => complianceLog(w).filter((x) => x.check === 'metrics').map(({ time, ...rest }) => rest);
 const metricsRow = (mode, detail, id = 'T1') => ({ mode, item: ALPHA, task: id, check: 'metrics', detail });
@@ -3431,4 +3433,238 @@ test('true end: a codex row of a child without a board row answers the codex gap
   silent(runMetrics(metricsWorld(t, { ledger })));
   const boarded = metricsWorld(t, { ledger, rows: [mrow('T1', 'done'), mrow('T1-a1', 'pending')] });
   refusedWith(runMetrics(boarded), [noCodex(boarded), METRICS_LAST]);
+});
+
+// Close steps: what a task closed by this session still lacks, named after the metrics rule.
+const SESSION_AT = '2026-12-22T12:00:00.000Z';
+// After the start of the metrics rule in these cases, and before the session began.
+const EARLIER = '2026-12-21T12:00:00.000Z';
+const LATER = '2026-12-23T12:00:00.000Z';
+const RUN_TOOL = slashed(fileURLToPath(new URL('../../tools/run-validator/run-validator.mjs', import.meta.url)));
+const opened = JSON.stringify({ type: 'user', timestamp: SESSION_AT, message: { role: 'user', content: 'go' } });
+const planOf = (id) => `# Plan\n\n## Tasks\n| Task | State | Validator | Expected |\n| --- | --- | --- | --- |\n| ${id} Export | pending | \`npm test\` | \`ok\` |\n`;
+// A metrics world whose tasks have one plan each, with no record of a run yet.
+function stepsWorld(t, { plan = true, ...options } = {}) {
+  const w = metricsWorld(t, { rows: [mrow('T1', 'done'), mrow('T2', 'pending')], ...options });
+  if (plan) for (const id of ['T1', 'T2']) fs.writeFileSync(path.join(w.dir, `${id}-plan.md`), planOf(id));
+  return w;
+}
+const runRecord = (w, row, verdict, { plan = 'T1-plan', output = '' } = {}) => {
+  fs.mkdirSync(path.join(w.dir, 'validator-runs'), { recursive: true });
+  fs.writeFileSync(path.join(w.dir, 'validator-runs', `${plan}.${row}.txt`), `run-validator: ${plan}.md ${row}\nexit: 0\nverdict: ${verdict}\n--- output\n${output}`);
+};
+const closedBy = (w, id = 'T1') => editOf(w, mrow(id, 'pending'), mrow(id, 'done'));
+const closer = (w) => [opened, closedBy(w), saved];
+const shellCall = (command, name = 'Bash') => toolUse(name, { command });
+const skillCall = (skill) => toolUse('Skill', { skill });
+const runSteps = (w, calls = closer(w), options = {}) => runMetrics(w, calls, { gate: `log:${START}`, traced: false, ...options });
+// The lines the Stop gives as context, none when it prints nothing.
+const context = (r) => {
+  assert.equal(r.status, 0, r.stderr);
+  if (!r.stdout) return [];
+  const out = JSON.parse(r.stdout);
+  assert.deepEqual(Object.keys(out), ['hookSpecificOutput']);
+  assert.deepEqual(Object.keys(out.hookSpecificOutput), ['hookEventName', 'additionalContext']);
+  assert.equal(out.hookSpecificOutput.hookEventName, 'Stop');
+  return out.hookSpecificOutput.additionalContext.split('\n');
+};
+const runLine = (w, id = 'T1') => `close steps: ${id}: run-validator: its validator is not recorded as passed, so run node '${RUN_TOOL}' '${slashed(w.dir)}' '${id}'`;
+const verifyLine = (ids = 'T1') => `close steps: ${ids}: verification-before-completion: use the skill verification-before-completion before you call the work done.`;
+const tableLine = (ids = 'T1') => `close steps: ${ids}: table-tasks: use the skill table-tasks to show the task table of the item.`;
+const docsLine = (ids = 'T1') => `close steps: ${ids}: docs: use the skill docs to write the technical and the business document of the topic.`;
+const openSteps = (w) => [runLine(w), verifyLine(), tableLine()];
+// The two forms in which a transcript keeps the text of a Stop hook.
+const keptAsContext = (lines) => JSON.stringify({ type: 'attachment', timestamp: LATER, attachment: { type: 'hook_additional_context', content: [lines.join('\n')], hookName: 'Stop', hookEvent: 'Stop' } });
+const keptAsRefusal = (stderr) => JSON.stringify({ type: 'user', timestamp: LATER, isMeta: true, message: { role: 'user', content: `Stop hook feedback:\n[node ${slashed(script)}]: ${stderr}` } });
+// The folders the hook listed, and its result.
+function listed(t, w, calls) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-steps-walk-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const log = path.join(dir, 'listed.log');
+  const preload = path.join(dir, 'patch.mjs');
+  fs.writeFileSync(preload, `import fs from 'node:fs';\nimport { syncBuiltinESMExports } from 'node:module';\nconst real = fs.readdirSync;\nfs.readdirSync = (p, o) => { fs.appendFileSync(${JSON.stringify(log)}, String(p) + '\\n'); return real(p, o); };\nsyncBuiltinESMExports();\n`);
+  const r = runSteps(w, calls, { preload });
+  const all = fs.existsSync(log) ? fs.readFileSync(log, 'utf8').split('\n').map(slashed) : [];
+  return { r, all, walked: all.filter((p) => p.endsWith('/notes/deep') || p.endsWith('/validator-runs')) };
+}
+
+test('close steps: a task closed by an edit of the board is named with each step it lacks, as context with exit 0', (t) => {
+  const w = stepsWorld(t);
+  const r = runSteps(w);
+  assert.deepEqual(context(r), openSteps(w));
+  assert.equal(r.stderr, '');
+  // A close row that this Stop writes does not count as an earlier close.
+  const dated = stepsWorld(t, { rows: [row('T1', 'done', today), mrow('T2', 'pending')] });
+  assert.deepEqual(context(runSteps(dated)), openSteps(dated));
+});
+
+test('close steps: a shell call that writes the board and holds the id within reach of done closes the task', (t) => {
+  const writes = [
+    ['node board.mjs STATUS.md T1 done', 'Bash'],
+    ["sed -i 's/| T1 Export | pending/| T1 Export | done/' STATUS.md", 'Bash'],
+    ["(Get-Content STATUS.md) -replace 'T1 Export . pending', 'T1 Export | done' | Set-Content STATUS.md", 'PowerShell'],
+  ];
+  for (const [command, name] of writes) {
+    const w = stepsWorld(t);
+    assert.deepEqual(context(runSteps(w, [opened, shellCall(command, name)])), openSteps(w), command);
+  }
+  const others = ['node metrics.mjs record metrics/ledger.jsonl T1 done', 'node board.mjs STATUS.md T1a done', `node board.mjs STATUS.md T1 ${'x'.repeat(200)} done`, 'node board.mjs STATUS.md T1 pending'];
+  for (const command of others) assert.deepEqual(context(runSteps(stepsWorld(t), [opened, shellCall(command)])), [], command);
+  // No other tool counts.
+  assert.deepEqual(context(runSteps(stepsWorld(t), [opened, toolUse('mcp__shell__run', { command: 'node board.mjs STATUS.md T1 done' })])), []);
+});
+
+test('close steps: a launch prompt that holds the id and done names nothing and walks no folder', (t) => {
+  const world = (rows = [mrow('T1', 'done'), mrow('T2', 'pending')]) => {
+    const w = stepsWorld(t, { rows: [...rows, mrow('T3', 'pending')] });
+    fs.mkdirSync(path.join(w.dir, 'notes', 'deep'), { recursive: true });
+    return w;
+  };
+  const w = world();
+  const prompt = 'Read STATUS.md and set T1 done';
+  const { r, walked } = listed(t, w, [opened, toolUse('Agent', { prompt }), toolUse('mcp__ccd_session__start_session', { prompt }), toolUse('Read', { file_path: w.status })]);
+  assert.deepEqual(context(r), []);
+  assert.deepEqual(walked, []);
+  // The same probe sees the closed tasks: one walk of the item folder for both, which lists the records folder too, and one read of that folder for each.
+  const open = world([mrow('T1', 'done'), mrow('T2', 'done')]);
+  runRecord(open, 'T1', 'FAIL');
+  const seen = listed(t, open, [...closer(open), closedBy(open, 'T2'), saved]);
+  assert.deepEqual(context(seen.r), [runLine(open), runLine(open, 'T2'), verifyLine('T1, T2'), tableLine('T1, T2')]);
+  assert.equal(seen.walked.filter((p) => p.endsWith('/notes/deep')).length, 1, seen.all.join('\n'));
+  assert.equal(seen.walked.filter((p) => p.endsWith('/validator-runs')).length, 3, seen.all.join('\n'));
+});
+
+test('the plan lookup: a later Stop with no new closing walks nothing, and the other steps are still named', (t) => {
+  const stopped = JSON.stringify({ type: 'system', subtype: 'stop_hook_summary', timestamp: LATER, hookCount: 1 });
+  const world = () => {
+    const w = stepsWorld(t, { rows: [mrow('T1', 'done'), mrow('T2', 'done'), mrow('T3', 'pending')] });
+    fs.mkdirSync(path.join(w.dir, 'notes', 'deep'), { recursive: true });
+    return w;
+  };
+  // Neither an edit nor a shell command from before the last Stop starts the lookup.
+  for (const call of [closedBy, () => shellCall('node board.mjs STATUS.md T1 done')]) {
+    const w = world();
+    const { r, walked } = listed(t, w, [opened, call(w), saved, stopped]);
+    assert.deepEqual(context(r), [verifyLine(), tableLine()]);
+    assert.deepEqual(walked, []);
+  }
+  // A task closed after it is looked up, and only that one gets its validator line.
+  const w = world();
+  const { r, walked } = listed(t, w, [...closer(w), stopped, closedBy(w, 'T2'), saved]);
+  assert.deepEqual(context(r), [runLine(w, 'T2'), verifyLine('T1, T2'), tableLine('T1, T2')]);
+  assert.equal(walked.filter((p) => p.endsWith('/notes/deep')).length, 1);
+});
+
+test('close steps: a task closed before the session began, or only read with grep, names nothing', (t) => {
+  const earlier = stepsWorld(t, { ledger: [at(EARLIER, ledgerRow('close', 'T1'))] });
+  assert.deepEqual(context(runSteps(earlier)), []);
+  const during = stepsWorld(t, { ledger: [at(LATER, ledgerRow('close', 'T1'))] });
+  assert.deepEqual(context(runSteps(during)), openSteps(during));
+  const reads = ['grep -n "T1.*done" STATUS.md', "grep -E 'T1|done' STATUS.md | sed -n 1,5p", 'cat STATUS.md | grep T1 | grep done | head -3', "rg 'T1 .* done' STATUS.md | wc -l"];
+  for (const command of reads) assert.deepEqual(context(runSteps(stepsWorld(t), [opened, shellCall(command)])), [], command);
+});
+
+test('close steps: a row the metrics baseline exempts names nothing, and neither does any row with the metrics rule off', (t) => {
+  const exempt = { kind: 'baseline', time: EARLIER, since: START, done: { T1: 1 }, open: { T2: 1 }, reopened: {} };
+  const w = stepsWorld(t, { ledger: [exempt] });
+  fs.writeFileSync(baselineIn(w.dir), JSON.stringify({ since: START, done: { T1: 1 }, open: { T2: 1 }, reopened: {} }));
+  assert.deepEqual(context(runSteps(w)), []);
+  const kept = stepsWorld(t);
+  assert.deepEqual(context(runSteps(kept)), openSteps(kept));
+  const off = stepsWorld(t);
+  assert.deepEqual(context(runSteps(off, closer(off), { gate: 'off' })), []);
+});
+
+test('close steps: each of the four steps is named while its trace is missing and silent with it', (t) => {
+  const world = () => stepsWorld(t, { rows: [mrow('T1', 'done')] });
+  const none = world();
+  assert.deepEqual(context(runSteps(none)), [runLine(none), verifyLine(), tableLine(), docsLine()]);
+  // A records folder with no record is no trace.
+  fs.mkdirSync(path.join(none.dir, 'validator-runs'));
+  assert.equal(context(runSteps(none)).length, 4);
+  for (const [skill, line] of [['verification-before-completion', verifyLine()], ['table-tasks', tableLine()], ['docs', docsLine()]]) {
+    const w = world();
+    const lines = context(runSteps(w, [...closer(w), skillCall(skill)]));
+    assert.deepEqual(lines, [runLine(w), verifyLine(), tableLine(), docsLine()].filter((l) => l !== line), skill);
+  }
+  const passing = world();
+  runRecord(passing, 'T1', 'PASS');
+  assert.deepEqual(context(runSteps(passing)), [verifyLine(), tableLine(), docsLine()]);
+  const all = runSteps(passing, [...closer(passing), skillCall('verification-before-completion'), skillCall('table-tasks'), skillCall('docs')]);
+  assert.deepEqual(context(all), []);
+  assert.equal(all.stdout + all.stderr, '');
+  // Without exactly one plan for the id there is no validator to run.
+  const unplanned = stepsWorld(t, { plan: false });
+  assert.deepEqual(context(runSteps(unplanned)), [verifyLine(), tableLine()]);
+  const twice = stepsWorld(t);
+  fs.writeFileSync(path.join(twice.dir, 'T1-second.md'), planOf('T1'));
+  assert.deepEqual(context(runSteps(twice)), [verifyLine(), tableLine()]);
+});
+
+test('close steps: docs is named for a feature, a migration or a finished board, never for a bugfix with rows open', (t) => {
+  const typed = (type, rows) => stepsWorld(t, { plan: false, ledger: [ledgerRow('task', 'T1', { type })], ...(rows && { rows }) });
+  assert.deepEqual(context(runSteps(typed('bugfix'))), [verifyLine(), tableLine()]);
+  for (const type of ['product feature', 'migration']) assert.deepEqual(context(runSteps(typed(type))), [verifyLine(), tableLine(), docsLine()], type);
+  assert.deepEqual(context(runSteps(typed('bugfix', [mrow('T1', 'done'), mrow('T2', 'dropped')]))), [verifyLine(), tableLine(), docsLine()]);
+});
+
+test('close steps: a record with verdict FAIL is no trace of a passed validator', (t) => {
+  const bad = [
+    (w) => { runRecord(w, 'T1', 'PASS'); runRecord(w, 'T1a', 'FAIL'); },
+    (w) => runRecord(w, 'T1', 'COULD NOT RUN (bash not found)'),
+    (w) => runRecord(w, 'T1', 'FAIL', { output: 'verdict: PASS\n' }),
+    (w) => runRecord(w, 'T2', 'PASS', { plan: 'T2-plan' }),
+  ];
+  for (const records of bad) {
+    const w = stepsWorld(t);
+    records(w);
+    assert.deepEqual(context(runSteps(w)), openSteps(w));
+  }
+});
+
+test('close steps: after an exit 0 a later Stop names nothing again, and a second task gets only its own line', (t) => {
+  const rows = [mrow('T1', 'done'), mrow('T2', 'done'), mrow('T3', 'pending')];
+  const w = stepsWorld(t, { rows });
+  const first = context(runSteps(w));
+  assert.deepEqual(first, openSteps(w));
+  assert.deepEqual(context(runSteps(w, [...closer(w), keptAsContext(first)])), []);
+  assert.deepEqual(context(runSteps(w, closer(w), { extra: { stop_hook_active: true } })), []);
+  assert.deepEqual(context(runSteps(w, [...closer(w), keptAsContext(first), closedBy(w, 'T2'), saved])), [runLine(w, 'T2')]);
+  const both = context(runSteps(w, [...closer(w), closedBy(w, 'T2'), saved]));
+  assert.deepEqual(both, [runLine(w), runLine(w, 'T2'), verifyLine('T1, T2'), tableLine('T1, T2')]);
+});
+
+test('close steps: with a refusal the lines follow it on stderr with exit 2, and a later Stop names nothing again', (t) => {
+  const w = stepsWorld(t);
+  const enforce = { gate: `enforce:${START}` };
+  const refused = runSteps(w, closer(w), enforce);
+  refusedWith(refused, [...bothGaps(w), ...openSteps(w)]);
+  refusedWith(runSteps(w, [...closer(w), keptAsRefusal(refused.stderr)], enforce), bothGaps(w));
+  const active = runSteps(w, closer(w), { ...enforce, extra: { stop_hook_active: true } });
+  assert.equal(active.status, 0, active.stderr);
+  assert.equal(active.stdout, '');
+  assert.deepEqual(rawLines(active), bothGaps(w));
+});
+
+test('close steps: a worker pane, the off switch and an unreadable transcript name nothing', (t) => {
+  const w = stepsWorld(t);
+  for (const env of [{ KAIZEN_ROLE: 'worker' }, { KAIZEN_COMPLIANCE: 'off' }]) assert.deepEqual(context(runSteps(w, closer(w), { env })), [], JSON.stringify(env));
+  const input = { ...w.input(closer(w)), transcript_path: path.join(w.base, 'missing.jsonl') };
+  assert.deepEqual(context(runSteps(w, [], { input })), []);
+  assert.deepEqual(context(runSteps(w)), openSteps(w));
+});
+
+test('close steps: a broken validator-runs folder is one stderr line and leaves the exit code as it was', (t) => {
+  const w = stepsWorld(t);
+  fs.writeFileSync(path.join(w.dir, 'validator-runs'), 'not a folder');
+  const quiet = runSteps(w);
+  assert.equal(quiet.status, 0, quiet.stderr);
+  assert.equal(quiet.stdout, '');
+  assert.match(rawLines(quiet).join('\n'), /^task-close-check: the close steps were not checked: .+$/);
+  assert.equal(rawLines(quiet).length, 1);
+  const refused = runSteps(w, closer(w), { gate: `enforce:${START}` });
+  assert.equal(refused.status, 2, refused.stderr);
+  assert.equal(refused.stdout, '');
+  assert.deepEqual(rawLines(refused).filter((l) => !l.startsWith('task-close-check: the close steps were not checked: ')), bothGaps(w));
+  assert.equal(rawLines(refused).length, bothGaps(w).length + 1);
 });

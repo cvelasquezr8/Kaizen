@@ -31,6 +31,9 @@
 // and measure rows in the ledger, and a codex row when Codex audited, whatever tool wrote the board, unless the baseline of
 // its item says it was done before the rule started (see tools/metrics/baseline.mjs). It ships in log mode (one log line per
 // gap, nothing printed); enforced, a session that worked on the row exits 2 with the command that writes each missing row.
+// After every rule come the close steps (see closeStepLines): for each task this session closed, the validator run and the
+// skills that left no trace, one line each. Alone they are Stop context on stdout with exit 0; with a refusal they follow it on
+// stderr. A failure of that step is one stderr line and never changes the exit code.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -73,6 +76,15 @@ const editById = new Map();
 const boardCalls = [];
 // The names stand alone: `mySTATUS.md.bak` or `other-metrics.mjs` is another file.
 const BOARD_FILES = /(?<![\w.-])(?:STATUS\.md|ledger\.jsonl|metrics\.mjs)(?![\w-]|\.\w)/;
+// What the close steps read: the shell commands, the skills called, the first time of the transcript and the hook texts, in
+// the two forms a transcript keeps them.
+const shellCommands = [];
+// The shell commands and board edits written after the last Stop of the transcript, which keeps one summary entry per Stop.
+let newCommands = [];
+let newEdits = new Set();
+const skillsUsed = new Set();
+const hookTexts = [];
+let startedAt;
 const stringsOf = (v) => (typeof v === 'string' ? [v] : v && typeof v === 'object' ? Object.values(v).flatMap(stringsOf) : []);
 // The replaced and written text of an edit tool call: Edit, every MultiEdit edits[] entry, or Write content, which names
 // nothing it replaces.
@@ -99,7 +111,11 @@ try {
     if (!line.trim()) return;
     let entry;
     try { entry = JSON.parse(line); } catch { malformed.push(i + 1); return; }
+    startedAt ??= Date.parse(entry?.timestamp) || undefined;
+    if (entry?.type === 'system' && entry.subtype === 'stop_hook_summary') { newCommands = []; newEdits = new Set(); }
+    if (entry?.attachment?.type === 'hook_additional_context') hookTexts.push(...[entry.attachment.content].flat().filter((t) => typeof t === 'string'));
     const content = entry?.message?.content;
+    if (typeof content === 'string' && entry.type === 'user' && content.startsWith('Stop hook feedback:')) hookTexts.push(content);
     if (!Array.isArray(content)) return;
     for (const item of content) {
       if (item?.type === 'text' && entry.type === 'assistant' && typeof item.text === 'string') {
@@ -118,6 +134,12 @@ try {
       }
       if (item?.type !== 'tool_use') continue;
       pos++;
+      if (item.name === 'Skill') skillsUsed.add(String(item.input?.skill).split(':').pop());
+      if (item.name === 'Bash' || item.name === 'PowerShell') {
+        const command = String(item.input?.command);
+        shellCommands.push(command);
+        newCommands.push(command);
+      }
       // An input nested too deep to walk only leaves this call out: the checks of the transcript go on.
       try {
         const said = stringsOf(item.input).join('\n');
@@ -133,6 +155,7 @@ try {
         lastEditAt.set(key, pos);
         const edit = { key, pieces };
         boardEdits.push(edit);
+        newEdits.add(edit);
         if (item.id) editById.set(item.id, edit);
       } else if (item.name === MEM_SAVE || isFallbackSave(item)) lastSave = pos;
     }
@@ -597,11 +620,16 @@ function turnedDone(board, cols, idOf, edits) {
   return ids;
 }
 
+// The id as a whole word: `T1a` and `T1-b` do not name `T1`.
+const wordOf = (id) => new RegExp(`(?<![A-Za-z0-9_-]|[A-Za-z0-9]\\.)${id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![A-Za-z0-9_-]|\\.[A-Za-z0-9])`);
 // Whether a call that names the board, the ledger or the metrics tool also names the id as a whole word.
 function namedInCalls(id) {
-  const word = new RegExp(`(?<![A-Za-z0-9_-]|[A-Za-z0-9]\\.)${id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![A-Za-z0-9_-]|\\.[A-Za-z0-9])`);
+  const word = wordOf(id);
   return boardCalls.some((call) => word.test(call));
 }
+
+// The items the metrics rule judged, each with the ids it has in scope, for the close steps.
+const judged = [];
 
 const metricsRefusals = [];
 // The metrics rule. Every done row of an item of this session that its baseline does not exempt is judged by the state of
@@ -639,9 +667,13 @@ async function metricsStep() {
           if (id) done.set(id, (done.get(id) ?? 0) + 1);
         }
         const onBoard = boardIds(board);
-        const turned = turnedDone(board, cols, idOf, boardEdits.filter((e) => !e.failed && realOrNull(path.dirname(e.key)) === real));
+        const edits = boardEdits.filter((e) => !e.failed && realOrNull(path.dirname(e.key)) === real);
+        const turned = turnedDone(board, cols, idOf, edits);
+        const item = { dir, cols, ledger, turned, turnedNew: turnedDone(board, cols, idOf, edits.filter((e) => newEdits.has(e))), ids: [] };
+        judged.push(item);
         for (const [id, doneRows] of done) {
           if (!inScope(id, { count: doneRows, baseline, ledger })) continue;
+          item.ids.push(id);
           const reopened = Object.hasOwn(baseline.reopened, id) ? baseline.reopened[id] : undefined;
           const gaps = metricsGaps(dir, id, { ledger, tool, doneRows, reopened, boardIds: onBoard });
           if (!gaps.length) continue;
@@ -664,6 +696,47 @@ async function metricsStep() {
   }
 }
 
+// The records run-validator left for a plan, none when its records folder is not there.
+function runRecords(plan) {
+  const runs = path.join(path.dirname(plan), 'validator-runs');
+  const mine = `${path.basename(plan).replace(/\.md$/i, '')}.`;
+  let names = [];
+  try { names = fs.readdirSync(runs); } catch (err) { if (err.code !== 'ENOENT') throw err; }
+  return names.filter((n) => n.startsWith(mine) && n.endsWith('.txt')).map((n) => fs.readFileSync(path.join(runs, n), 'utf8'));
+}
+
+// The close steps (tools/compliance/close-steps.mjs) of the tasks this session closed: a row the metrics rule has in scope,
+// with no close row older than the session, that an edit or a shell call of the session set to done. The plan lookup is slow
+// on a large item, and a session stops many times: the item folder is walked, once, and a records folder read only for a task
+// whose closing write is newer than the last Stop. The other steps have no such limit. A failure is one line and no step.
+async function closeStepLines() {
+  let why = (err) => err.code ?? oneLine(err.message);
+  try {
+    why = (await import('../../tools/compliance/compliance.mjs')).errorText;
+    const steps = await import('../../tools/compliance/close-steps.mjs');
+    const tool = path.join(hookRoot, 'tools', 'run-validator', 'run-validator.mjs');
+    const tasks = [];
+    for (const { dir, cols, ledger, turned, turnedNew, ids } of judged) {
+      const wrote = (id, edited, commands) => edited.has(id) || steps.closedByShell(commands, wordOf(id));
+      const closed = ids.filter((id) => !steps.olderClose(ledger, id, startedAt) && wrote(id, turned, shellCommands));
+      if (!closed.length) continue;
+      const fresh = closed.filter((id) => wrote(id, turnedNew, newCommands));
+      const { findPlans, planOfItem } = await import('../../tools/run-validator/run-validator.mjs');
+      const states = cols.rows.map((c) => plain(c[cols.state] ?? '').replace(/[^A-Za-z]/g, '').toLowerCase());
+      let plans;
+      const plansOf = (id) => (plans ??= findPlans(dir, fresh)).get(id);
+      for (const id of closed) {
+        const file = fresh.includes(id) ? planOfItem(dir, id, plansOf).file : undefined;
+        tasks.push({ id, dir, validate: file !== undefined && !steps.passed(runRecords(file)), docs: steps.docsDue(states, ledger, id) });
+      }
+    }
+    return steps.closeLines({ tasks, tool, used: skillsUsed, said: steps.hookLines(hookTexts) });
+  } catch (err) {
+    console.error(`task-close-check: the close steps were not checked: ${why(err)}`);
+    return [];
+  }
+}
+
 await recordCloses();
 await complianceStep(closeWork);
 await metricsStep();
@@ -682,9 +755,17 @@ if (transcriptError) {
   if (refusal.length) console.error(refusal.join('\n'));
   process.exit(refusal.length ? 2 : 0);
 }
+// Named after every other rule: context for one more turn when nothing is refused, else lines after the refusal.
+const steps = await closeStepLines();
+const tell = () => {
+  if (steps.length) console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'Stop', additionalContext: steps.join('\n') } }));
+};
 // A damaged line is reported but never blocks.
 if (malformed.length) console.error(`task-close-check: skipped ${malformed.length} malformed transcript line(s), first at line ${malformed.slice(0, 5).join(', ')}`);
-if (!statusEdits.size && !enforceGaps.length && !blocked.length) process.exit(0);
+if (!statusEdits.size && !enforceGaps.length && !blocked.length) {
+  tell();
+  process.exit(0);
+}
 
 const gaps = [];
 const counted = [];
@@ -749,4 +830,8 @@ if (saveFile !== undefined && lastSave < lastEditAt.get(saveFile)) gaps.push(`${
 
 if (gaps.length) console.error([...gaps, 'Before stopping: write each missing audit report (the validator report always, the codex report unless the task\'s tier file proves the low tier), add the closing record of a Change, save the task close with mem_save, or with the memory fallback when Engram is missing, then stop.'].join('\n'));
 if (blocked.length) console.error(blocked.join('\n'));
-if (gaps.length || blocked.length) process.exit(2);
+if (gaps.length || blocked.length) {
+  if (steps.length) console.error(steps.join('\n'));
+  process.exit(2);
+}
+tell();
