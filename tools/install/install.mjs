@@ -10,7 +10,8 @@
 // --no-tools (a Kaizen-only run: no tool is checked, planned or installed, and a missing one does not fail the run).
 // Owned paths (all relative to the target): the core block in CLAUDE.md, skills/<name>/**, agents/*, kaizen/hooks/**,
 // kaizen/tools/**, the Kaizen hook entries of settings.json, the permissions.deny rules it added there and
-// kaizen/manifest.json. Nothing else is ever touched.
+// kaizen/manifest.json. Nothing else is ever touched, with one addition: an install on <home>/.claude writes the result of the
+// daily doctor (under kaizen/state/schedule) from the doctor run it ends with.
 // With --overlay <dir> (a private folder with owner-rules.md, RTK.md, output-styles/*.md and accounts.json) CLAUDE.md is the
 // owner text plus the core block, and the other overlay files are owned files too (accounts.json as kaizen/accounts.json).
 // The overlay can also name an output style
@@ -758,6 +759,22 @@ function planUninstall(t, stamp) {
   return actions;
 }
 
+// ---- the daily doctor's result ----
+// The result (F67) of the doctor run an install on <home>/.claude ended with, so the daily job stays quiet that day. The two
+// modules run from the checkout only (an installed copy has no checks/), so they are loaded here and not at the top. Returns
+// the lines to add to the output: it never throws, and never changes the exit of the install.
+export async function recordDoctor({ home, code, stdout, stderr }, now) {
+  try {
+    const { doctorResult, saveReport } = await import('../daily/health-jobs.mjs');
+    const { writeResult } = await import('../../checks/schedule.mjs');
+    const artifact = saveReport(home, 'doctor', `${stdout}${stderr}`, now);
+    writeResult(home, { schema: 1, id: 'F67', at: new Date(now).toISOString(), ...doctorResult({ code, stdout }), artifact });
+    return [];
+  } catch (e) {
+    return [`daily doctor result not written: ${String(e.message).split('\n')[0]}`];
+  }
+}
+
 // ---- command line ----
 function parse(argv) {
   const o = {};
@@ -776,7 +793,8 @@ function parse(argv) {
   return (o.plan && o.yes) || (o.uninstall && (o.overlay || noOverlay)) || (o.overlay && noOverlay) ? null : o;
 }
 
-// Returns { code, out: lines for stdout, err }; the clock is a parameter so tests can tell two runs apart.
+// Returns { code, out: lines for stdout, err }, and `doctor` when its doctor run is the daily one of the user (recordDoctor
+// takes it); the clock is a parameter so tests can tell two runs apart.
 export function execute(argv, now = new Date()) {
   const out = [];
   const o = parse(argv);
@@ -825,16 +843,28 @@ export function execute(argv, now = new Date()) {
     // cannot fix. Exit 5 (a required external tool is absent) is kept only when the tool layer ran; a scratch or project install
     // cannot fix it.
     const d = spawnSync(process.execPath, [`${KAIZEN}/checks/doctor.mjs`, '--home', path.dirname(t), '--kaizen', KAIZEN, ...doctorScopes(path.dirname(t), tools)], { encoding: 'utf8' });
-    out.push(d.stdout.trimEnd());
+    // A doctor that could not start has no output and no status.
+    const stdout = d.stdout ?? '';
+    const stderr = d.stderr ?? '';
+    out.push(stdout.trimEnd());
     const code = d.status === 3 || d.status === 4 || (d.status === 5 && !tools) ? 0 : d.status ?? 1;
-    return { code: code === 1 ? 1 : toolFailed ? 5 : code, out, err: d.stderr };
+    // Only the profile of the user home has a daily doctor: a project, a worker profile or a scratch target records nothing.
+    const daily = sameFolder(t, path.join(os.homedir(), '.claude'));
+    return {
+      code: code === 1 ? 1 : toolFailed ? 5 : code, out, err: d.error ? `${stderr}${d.error.message}` : stderr,
+      ...(daily && { doctor: { home: os.homedir(), code: d.status, stdout, stderr } }),
+    };
   } catch (e) {
     return e instanceof Stop ? { code: 1, out: [...out, e.message] } : { code: 1, out, err: e.message };
   }
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
+  // A session or shell started from a git hook has GIT_DIR and its kind set, and git would then answer for that repository and
+  // not for this clone: the manifest would record its commit. GIT_CONFIG* stays, it is how the user hands git its settings.
+  for (const name of Object.keys(process.env)) if (/^GIT_(?!CONFIG)/i.test(name)) delete process.env[name];
   const r = execute(process.argv.slice(2));
+  if (r.doctor) r.out.push(...await recordDoctor(r.doctor, new Date()));
   if (r.out.length) console.log(r.out.join('\n'));
   if (r.err) console.error(r.err);
   process.exitCode = r.code;

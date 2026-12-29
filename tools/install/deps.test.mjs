@@ -1155,11 +1155,16 @@ test('release destination hard link is refused and the other name keeps its cont
 // ---- what the installed scripts import ----
 // The installer copies skills, agents, hooks and tools, so a script that imports from another folder of the repository starts
 // there and not in an install.
-// Copied, but they need the repository. week.mjs: only the `import()` of metrics.mjs, which first checks it can run, may load
-// it. The two daily scripts come with the rest of tools/ but run from the checkout only, by design (the hook, the installer and
-// the README start them there), so what they load from checks/ is there; no installed script may import them.
+// Copied, but they need the repository. week.mjs comes with the rest of tools/; the two daily scripts too, and they run from the
+// checkout only, by design (the hook, the installer and the README start them there), so what they load from checks/ is there.
+// No installed script may import them, except the guarded loads below.
 const REPO_ONLY = new Set(['kaizen/tools/metrics/week.mjs', 'kaizen/tools/daily/daily.mjs', 'kaizen/tools/daily/health-jobs.mjs']);
-const GUARDED_CALLER = 'kaizen/tools/metrics/metrics.mjs';
+// The `import()` loads let through, by caller and by target. Each caller loads them only when it can run them, or says that it
+// cannot: metrics.mjs checks first, and the installer reports the daily result it could not write.
+const GUARDED = new Map([
+  ['kaizen/tools/metrics/metrics.mjs', ['kaizen/tools/metrics/week.mjs']],
+  ['kaizen/tools/install/install.mjs', ['kaizen/tools/daily/health-jobs.mjs', 'kaizen/checks/schedule.mjs']],
+]);
 // The relative specifiers of a module: group 1 and 2 are static imports and re-exports, group 3 is `import()`.
 const IMPORTS = /^[ \t]*(?:import|export)\b[^'"`;()=]*?\bfrom\s*['"](\.[^'"]+)['"]|^[ \t]*import\s*['"](\.[^'"]+)['"]|\bimport\s*\(\s*['"`](\.[^'"`]+)['"`]/gm;
 
@@ -1179,7 +1184,7 @@ function walkImports(t) {
   for (const from of queue) {
     for (const [, named, bare, dynamic] of read(`${t}/${from}`).matchAll(IMPORTS)) {
       const to = path.posix.join(path.posix.dirname(from), named ?? bare ?? dynamic);
-      if (dynamic && from === GUARDED_CALLER && REPO_ONLY.has(to)) continue;
+      if (dynamic && GUARDED.get(from)?.includes(to)) continue;
       if (REPO_ONLY.has(to)) missing.push(`${from} imports ${to}, which runs from the checkout only`);
       else if (!fs.existsSync(`${t}/${to}`)) missing.push(`${from} imports ${to}`);
       else if (!seen.has(to)) { seen.add(to); queue.push(to); }
@@ -1228,6 +1233,24 @@ test('installed scripts: the only computed load let through is the one of the st
     ['kaizen/hooks/lib/board-rows.mjs', 'await import(somewhere);'],
   ];
   for (const [file, line] of cases) planted(t, file, line, () => assert.deepEqual(unreadLoads(t), [file], `${file}: ${line}`));
+});
+
+test('installed scripts: a guarded load is let through only as an import() by its own caller', () => {
+  const t = installedProfile();
+  const installer = 'kaizen/tools/install/install.mjs';
+  const other = 'kaizen/tools/daily/backup-job.mjs';
+  const only = ', which runs from the checkout only';
+  const cases = [
+    [installer, "import '../daily/health-jobs.mjs';", 'kaizen/tools/daily/health-jobs.mjs' + only],
+    [installer, "await import('../daily/daily.mjs');", 'kaizen/tools/daily/daily.mjs' + only],
+    [installer, "await import('../metrics/week.mjs');", 'kaizen/tools/metrics/week.mjs' + only],
+    [installer, "import '../../checks/schedule.mjs';", 'kaizen/checks/schedule.mjs'],
+    [installer, "await import('../../checks/doctor.mjs');", 'kaizen/checks/doctor.mjs'],
+    [other, "await import('./health-jobs.mjs');", 'kaizen/tools/daily/health-jobs.mjs' + only],
+    [other, "await import('../../checks/schedule.mjs');", 'kaizen/checks/schedule.mjs'],
+    ['kaizen/tools/metrics/metrics.mjs', "await import('../daily/health-jobs.mjs');", 'kaizen/tools/daily/health-jobs.mjs' + only],
+  ];
+  for (const [from, line, named] of cases) planted(t, from, line, () => assert.deepEqual(walkImports(t).missing, [`${from} imports ${named}`], `${from}: ${line}`));
 });
 
 test('installed scripts: an import of a script that runs from the checkout only is named', () => {

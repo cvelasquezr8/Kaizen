@@ -423,3 +423,29 @@ test('uninstall removes only the hooks the manifest recorded and reports a backu
   assert.equal(read(`${target}/skills/tdd/SKILL.md`), 'edited after install\r\n');
   assert.deepEqual(json(`${target}/settings.json`), { hooks: { Stop: [{ hooks: [{ type: 'command', command: 'echo later' }] }] } });
 });
+
+// ---- git variables of the caller ----
+test('GIT_ variables of the caller do not point the install at another repository, and GIT_CONFIG ones stay', () => {
+  const clean = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k)));
+  const git = (dir, ...args) => {
+    const r = spawnSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', '-c', `core.hooksPath=${tmp()}`, ...args], { encoding: 'utf8', env: clean });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout.trim();
+  };
+  const repo = (dir, message) => { git(dir, 'init', '-q'); git(dir, 'commit', '-q', '--allow-empty', '-m', message); return git(dir, 'rev-parse', 'HEAD'); };
+  const root = fakeRoot();
+  const other = tmp();
+  const mine = repo(root, 'the clone the installer runs from');
+  const theirs = repo(other, 'a made-up other repository');
+  // What a session started from a git hook hands down, in the case git itself writes and in another one.
+  for (const [dirName, treeName] of [['GIT_DIR', 'GIT_WORK_TREE'], ...(process.platform === 'win32' ? [['Git_Dir', 'git_work_tree']] : [])]) {
+    const { target } = profile();
+    const env = { ...clean, [dirName]: `${other}/.git`, [treeName]: other, GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.abbrev', GIT_CONFIG_VALUE_0: '12' };
+    const r = spawnSync(process.execPath, [`${root}/tools/install/install.mjs`, '--target', target, '--no-tools', '--yes'], { encoding: 'utf8', cwd: root, env });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    const { version } = json(`${target}/kaizen/manifest.json`);
+    assert.ok(!theirs.startsWith(version), `${dirName}: the manifest holds the commit of the other repository`);
+    // Twelve characters: the configuration handed down through GIT_CONFIG_* still reached git.
+    assert.equal(version, mine.slice(0, 12), dirName);
+  }
+});
