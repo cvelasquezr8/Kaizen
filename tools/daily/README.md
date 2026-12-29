@@ -82,6 +82,20 @@ node tools/daily/restore-drill.mjs --backup-dir <dir> [--target <dir>] [--home <
 
 Test: `node --test tools/daily/restore-drill.test.mjs` (made-up stores, a fake engram binary and scratch homes).
 
+## Health jobs
+`health-jobs.mjs` holds the daily doctor (`F67`) and the daily liveness check (`F68`). Each runs `checks/doctor.mjs` or `checks/liveness.mjs` of this checkout with `--home <home> --kaizen <checkout>`, saves the whole output (stdout, then stderr) and prints its result.
+
+```
+node tools/daily/health-jobs.mjs doctor|liveness [--home <dir>]
+```
+- The report is `doctor-<YYYY-MM-DD>.txt` or `liveness-<YYYY-MM-DD>.txt` (local day) in the state folder; a second run of a day replaces it. The last 30 of each kind stay, by the date in the name, and no other file is touched. It can hold paths of this machine: it is never printed, and the result holds only counts, names and the path of the report.
+- Doctor: `found` names the `BROKEN` lines, without `liveness`, `start-context` and `schedule`; with exit 1 and no other broken line, it names all of them. `UNKNOWN` lines are counted, not broken.
+- Liveness: `found` names the broken components; dormant and unknown ones are counted only.
+- `failed`, never `ok`: the check cannot start, ends by a signal or prints more than 8 MB; its output cannot be read (no item line for the doctor, no summary line for the liveness check, or an exit or a count that says otherwise); or the report cannot be saved or an old one cannot be removed. The job has no time limit of its own: the one of the runner applies.
+- A run by hand saves the report but writes no schedule result: use `daily.mjs run --job F67` (or `F68`) for that.
+
+Test: `node --test tools/daily/health-jobs.test.mjs` (fake checks in a scratch checkout, scratch homes).
+
 ## Run line
 Every run leaves one line in `<home>/.claude/kaizen/logs/runs.jsonl`, component `daily`: `ms`, `verdict` (`ok`, `failed`, `nothing-due`, `already-running`, `low-memory`, `memory-unknown`, `left-running`, `usage`, `error`) and `jobs` (`id`, `status`, `ms`). A log that cannot be written is noted on stderr and changes nothing else.
 

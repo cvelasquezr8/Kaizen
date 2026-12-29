@@ -1,7 +1,7 @@
 {
   "F63": { "name": "daily memory backup", "every": "day", "graceHours": 48, "limitSeconds": 60, "kind": "job", "state": "built", "command": ["tools/daily/backup-job.mjs"] },
-  "F67": { "name": "daily doctor", "every": "day", "graceHours": 48, "limitSeconds": 300, "kind": "job", "state": "waits" },
-  "F68": { "name": "daily liveness check", "every": "day", "graceHours": 48, "limitSeconds": 300, "kind": "job", "state": "waits" },
+  "F67": { "name": "daily doctor", "every": "day", "graceHours": 48, "limitSeconds": 300, "kind": "job", "state": "built", "command": ["tools/daily/health-jobs.mjs", "doctor"] },
+  "F68": { "name": "daily liveness check", "every": "day", "graceHours": 48, "limitSeconds": 300, "kind": "job", "state": "built", "command": ["tools/daily/health-jobs.mjs", "liveness"] },
   "F57": { "name": "daily sweep", "every": "day", "graceHours": 48, "limitSeconds": 300, "kind": "job", "state": "waits" },
   "F13": { "name": "weekly report", "every": "week", "graceHours": 24, "kind": "report", "state": "waits" },
   "F14": { "name": "general report", "every": "week", "graceHours": 24, "kind": "report", "state": "waits" },
