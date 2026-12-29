@@ -7,6 +7,10 @@ Older entries: `changelog/2026-12-04.md` (2026-12-04), `changelog/2026-12-05.md`
 - **faster test suite:** What: `tools/suite` runs several test files at a time with `--jobs <n>`, largest first, under one lease of the memory queue; the installer tests are split into eight files that share a read-only copy, and the method check tests reuse one copy. Why: one file at a time the whole suite took about three hours, and most of what was left was copying Kaizen for each test. No test was removed.
 - **suite lease, start budget, `go-testing` excluded:** `tools/suite/README.md`, `checks/README.md`, `catalog/skills.md`.
 - **weekly report:** partial weeks, first-pass yield: `tools/metrics/README.md`.
+- **`publish-guard`, rule `local-merge`:** in log mode, notices a git merge or pull of another branch into main, master, develop or developer; the approved-work list or the owner's words open it.
+- **`commit-guard`, rule `account`:** in log mode, compares the author and committer address with a private map of folders (`kaizen/accounts.json`); a folder with no entry is a question, and no address reaches a log.
+- **new hook `quota-guard`:** in log mode and fail-open: no new agents at 90% of the 5-hour window or 96% of the weekly one, by the readings of `tools/usage`; a missing or old reading lets the launch go on and says so.
+- **`check-hooks` and catalog:** a guard that says it is advisory needs no `onFailure`; the skill router, the prompt cache mod and two third-party agents, not installed, leave the catalog.
 
 ## 2026-12-27
 - **metrics on every task:** the Stop hook checks each done task for its estimate, audit, lesson and measure rows.
