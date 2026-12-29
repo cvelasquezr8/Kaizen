@@ -1445,3 +1445,185 @@ test('story: a criterion does not hide a spec with no validator', () => {
   const plan = mut('Validator: T1. Boundary', 'Boundary', COVERED);
   only(judged(plan), 'spec-no-validator', at(plan, '- S1 Rule one'), 'S1');
 });
+
+// ---- criterion lines ----------------------------------------------------------------------------------------------
+
+const SAID = ' Confirmed: owner 2026-12-15.';
+// The covered plan and its story, both with `said` in place of the confirmation.
+const confirmedAs = (said) => [mut(SAID, said, COVERED), { 'story.md': mut(SAID, said, DOC) }];
+// A day `offset` days from the local today.
+const day = (offset) => {
+  const d = new Date();
+  d.setDate(d.getDate() + offset);
+  return [d.getFullYear(), d.getMonth() + 1, d.getDate()].map((n) => String(n).padStart(2, '0')).join('-');
+};
+// Lines that start like the criterion AC2 and cannot be read, with the text of their id.
+const NEAR = [
+  ['- [ ] AC2 x', 'AC2'], ['- [x] AC2 x', 'AC2'], ['- AC2a x', 'AC2a'], ['- ac2 x', 'ac2'], ['- AC-2 x', 'AC-2'], ['- `AC2` x', 'AC2'],
+  ['- *AC2* x', 'AC2'], ['- [AC2] x', 'AC2'], ['AC2 x', 'AC2'], ['**AC2** x', 'AC2'], ['### AC2', 'AC2'], ['| AC2 | x |', 'AC2'],
+  ['AC 2 x', 'AC 2'], ['- AC_2 x', 'AC_2'], ['- [ ] AC.2 x', 'AC.2'], ['> AC2 x', 'AC2'], ['> - **AC 2** x', 'AC 2'],
+];
+
+test('criterion line: a heading or a spec inside a comment does not end the spec', () => {
+  for (const hidden of ['### Draft', 'S9 Draft rule.', '## Draft']) {
+    const plan = withCriteria(['<!--', hidden, '-->', inPlan('AC1')]);
+    assert.deepEqual(judged(plan), [], hidden);
+    const headerless = withCriteria(['<!--', hidden, '-->', inPlan('AC1')], GOOD);
+    only(judged(headerless), 'story-no-criteria', at(headerless, '- AC1'), 'AC1');
+  }
+  // With no story and no criterion the spec rules read the plan as before.
+  const old = mut(NEGATIVE, `${NEGATIVE}\n<!--\n- S9 Draft.\n-->`);
+  const line = at(old, '- S9 Draft');
+  assert.deepEqual(found(old), [['spec-no-validator', line], ['spec-no-boundary', line], ['spec-no-negative', line]]);
+});
+
+test('criterion line: the plan and the story must name the same person and day', () => {
+  for (const said of [' Confirmed: Luis 2026-12-15.', ' Confirmed: owner 2026-12-22.']) {
+    const plan = mut(SAID, said, COVERED);
+    const findings = judged(plan);
+    only(findings, 'criterion-unsourced', at(plan, '- AC1'), 'AC1');
+    assert.ok(findings[0].message.includes('owner 2026-12-15') && findings[0].message.includes(said.slice(12, -1)), findings[0].message);
+  }
+  assert.deepEqual(judged(mut(SAID, ' **Confirmed:**  **owner**  2026-12-15.', COVERED)), []);
+  const [plan, stories] = confirmedAs(' Confirmed: Ana  Bo 2026-12-15.');
+  assert.deepEqual(judged(plan.replace('Ana  Bo', '_Ana Bo_'), stories), []);
+});
+
+test('criterion line: the Validator field stands after the confirmation', () => {
+  const words = 'The report prints Validator: T1.';
+  const stories = { 'story.md': storyDoc(crit('AC1', words)) };
+  const bare = withCriteria([`  ${crit('AC1', words)}`]);
+  only(judged(bare, stories), 'criterion-no-validator', at(bare, '- AC1'), 'AC1');
+  assert.deepEqual(judged(withCriteria([`  ${crit('AC1', words)} Validator: T1`]), stories), []);
+  const unconfirmed = mut(SAID, '', bare);
+  only(judged(unconfirmed, stories), 'criterion-unsourced', at(unconfirmed, '- AC1'), 'AC1');
+  const labels = 'The list shows Confirmed: and Validator: columns.';
+  assert.deepEqual(judged(withCriteria([`  ${crit('AC1', labels)} Validator: T1`]), { 'story.md': storyDoc(crit('AC1', labels)) }), []);
+});
+
+test('criterion line: a plan is not its own story', () => {
+  // Windows names one file in any case.
+  for (const name of ['plan.md', './plan.md', ...(process.platform === 'win32' ? ['PLAN.MD'] : [])]) {
+    const plan = mut('Story: story.md', `Story: ${name}`, COVERED);
+    only(judged(plan, {}), 'story-no-criteria', at(plan, 'Story:'), 'is the plan itself');
+  }
+});
+
+test('criterion line: a story that cannot be read says why', () => {
+  const header = (t) => at(t, 'Story:');
+  only(judged(COVERED, {}), 'story-no-criteria', header(COVERED), '`story.md` is not found');
+  only(judged(COVERED, { 'story.md/inner.md': DOC }), 'story-no-criteria', header(COVERED), '`story.md` is a folder');
+  const broken = mut('Story: story.md', 'Story: a\0b.md', COVERED);
+  only(judged(broken, {}), 'story-no-criteria', header(broken), 'cannot be read (ERR_INVALID_ARG_VALUE)');
+});
+
+test('criterion line: a task that cannot carry a criterion says why', () => {
+  const plan = withCriteria([inPlan('AC1', 'T9')]);
+  only(judged(plan), 'criterion-no-validator', at(plan, '- AC1'), 'T9 is not a row of ## Tasks');
+  for (const [row, why] of [[SECOND_TASK('dropped'), 'T2 is dropped'], [SECOND_TASK('pending', '-'), 'T2 has no validator']]) {
+    const t = withTask(row, withCriteria([inPlan('AC1', 'T2')]));
+    only(judged(t), 'criterion-no-validator', at(t, '- AC1'), why);
+  }
+  const two = withTask(SECOND_TASK('dropped'), withCriteria([inPlan('AC1', 'T2, T9')]));
+  only(judged(two), 'criterion-no-validator', at(two, '- AC1'), 'T2 is dropped; T9 is not a row of ## Tasks');
+});
+
+test('criterion line: a line in Specs that only looks like a criterion is reported', () => {
+  for (const [near, id] of NEAR) {
+    // Beside a criterion of a story, and alone in a plan with no story.
+    for (const plan of [withCriteria([inPlan('AC1'), near]), withCriteria([near], GOOD)]) {
+      only(judged(plan), 'criterion-unsourced', at(plan, near), `${id} looks like a criterion and cannot be read; write \`- AC2 [ticket]`);
+    }
+  }
+  assert.deepEqual(judged(withCriteria(['  See AC2 below.', inPlan('AC1')])), []);
+});
+
+test('criterion line: a line in the story that only looks like a criterion is reported', () => {
+  for (const [near, id] of NEAR) {
+    const stories = { 'story.md': storyDoc(crit('AC1'), near) };
+    for (const plan of [COVERED, withCriteria([inPlan('AC1'), inPlan('AC2')])]) {
+      only(judged(plan, stories), 'story-no-criteria', at(plan, 'Story:'), `\`story.md\` line 4: \`${id}\` looks like a criterion`);
+    }
+  }
+  only(judged(COVERED, { 'story.md': storyDoc('- ac1 x') }), 'story-no-criteria', at(COVERED, 'Story:'), 'line 3: `ac1`');
+});
+
+test('criterion line: the Questions section of a story is not read', () => {
+  for (const heading of ['## Questions', '### Preguntas abiertas', '## QUESTIONS']) {
+    const doc = storyDoc(crit('AC1'), heading, '- AC1: which header? Recommended: the first.', '#### More', '- [ ] AC7 and this?', crit('AC8'));
+    assert.deepEqual(judged(COVERED, { 'story.md': doc }), [], heading);
+  }
+  const after = storyDoc('## Questions', '- AC9: which?', '## Criteria', crit('AC1'), crit('AC2'));
+  only(judged(COVERED, { 'story.md': after }), 'story-no-criteria', at(COVERED, 'Story:'), 'AC2');
+});
+
+test('criterion line: a criterion in Specs under no spec is reported', () => {
+  const first = (base) => mut('- S1 Rule one.', `${inPlan('AC1', 'T9').trim()}\n- S1 Rule one.`, base);
+  const grouped = (base) => withCriteria(['### Acceptance criteria', inPlan('AC1', 'T9')], base);
+  for (const layout of [first, grouped]) {
+    const headed = layout(HEADED);
+    only(judged(headed), 'criterion-unsourced', at(headed, '- AC1'), 'AC1 is not under a spec');
+    // Nothing else is said of that id, not even that the story has it twice.
+    only(judged(headed, { 'story.md': storyDoc(crit('AC1'), crit('AC1')) }), 'criterion-unsourced', at(headed, '- AC1'), 'not under a spec');
+    const headerless = layout(GOOD);
+    const rules = judged(headerless).map((f) => f.rule).sort();
+    assert.deepEqual(rules, ['criterion-no-validator', 'story-no-criteria']);
+  }
+});
+
+test('criterion line: the spec lines right after a criterion stay with the spec', () => {
+  const spec = '- S1 Rule one. Validator: T1. Boundary: edge case. Negative: bad input fails.';
+  const followed = (...after) => mut(spec, ['- S1 Rule one.', inPlan('AC1'), ...after].join('\n'), HEADED);
+  for (const after of [
+    ['  Validator: T1.', '  Boundary: edge. Negative: bad.'],
+    ['  Boundary: edge. Negative: bad.', '  Validator: T1.'],
+    ['  **Negative:** bad. **Boundary:** edge. Validator: T1.'],
+  ]) assert.deepEqual(judged(followed(...after)), [], after[0]);
+});
+
+test('criterion line: Story: none is no header, and backticks around a path are taken off', () => {
+  for (const none of ['none', 'None', 'NONE', '`none`']) {
+    const bare = mut('Shell: Git Bash', `Shell: Git Bash\nStory: ${none}`);
+    assert.deepEqual(judged(bare), [], none);
+    const linked = mut('Story: story.md', `Story: ${none}`, COVERED);
+    only(judged(linked), 'story-no-criteria', at(linked, '- AC1'), 'need a Story: line');
+  }
+  assert.deepEqual(judged(mut('Story: story.md', 'Story: `story.md`', COVERED)), []);
+});
+
+test('criterion line: a later day or words that say it is pending are no confirmation', () => {
+  assert.deepEqual(judged(...confirmedAs(` Confirmed: owner ${day(0)}.`)), []);
+  assert.deepEqual(judged(...confirmedAs(' Confirmed: Noel Ponce 2026-12-15.')), []);
+  const words = ['not yet, ask', 'no', 'Pending', 'TBD, ask', 'waiting for Ana', 'sin respuesta', 'pendiente', 'falta', '**not** yet', '. Validator: T1. Seen'];
+  for (const said of [` Confirmed: owner ${day(1)}.`, ...words.map((w) => ` Confirmed: ${w} 2026-12-15.`)]) {
+    const [plan, stories] = confirmedAs(said);
+    only(judged(plan), 'criterion-unsourced', at(plan, '- AC1'), 'AC1');
+    only(judged(COVERED, stories), 'criterion-unsourced', at(COVERED, '- AC1'), 'AC1');
+  }
+});
+
+test('criterion line: a task row with the new-row mark is found', () => {
+  const marked = SECOND_TASK('pending').replace('| T2 Beta', '| 🆕 T2 Beta');
+  assert.deepEqual(judged(withTask(marked, withCriteria([inPlan('AC1', 'T2')]))), []);
+});
+
+test('criterion line: emphasis marks around the id, the keys and the task are read', () => {
+  const plan = withCriteria(['  - **AC1** [ticket] The export keeps its header. **Confirmed:** Ana B. 2026-12-28. **Validator:** `T1`']);
+  assert.deepEqual(judged(plan, { 'story.md': storyDoc('- **AC1** [ticket] The export keeps its header. **Confirmed:** Ana B. 2026-12-28.') }), []);
+});
+
+test('criterion line: a plan with no story and no criterion line reads no story file', () => {
+  assert.deepEqual(judged(GOOD, { 'story.md': storyDoc(crit('AC1'), crit('AC2')) }), []);
+});
+
+test('criterion line: a bullet after a criterion does not complete it', () => {
+  const plan = withCriteria(['  - AC1 [ticket] The export keeps its header.', `  -${SAID} Validator: T1`]);
+  assert.deepEqual(judged(plan).map((f) => [f.rule, f.line]), [['criterion-no-validator', at(plan, '- AC1')], ['criterion-unsourced', at(plan, '- AC1')]]);
+});
+
+test('criterion line: AC2a is reported, not read as AC2', () => {
+  const doc = storyDoc(crit('AC1'), crit('AC2').replace('AC2', 'AC2a'));
+  only(judged(COVERED, { 'story.md': doc }), 'story-no-criteria', at(COVERED, 'Story:'), 'AC2a');
+  const plan = withCriteria([inPlan('AC1'), inPlan('AC2').replace('AC2', 'AC2a')]);
+  only(judged(plan), 'criterion-unsourced', at(plan, '- AC2a'), 'AC2a looks like a criterion');
+});
