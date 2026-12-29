@@ -7,7 +7,7 @@ Kaizen is released under the MIT license ([LICENSE](LICENSE)). The files below w
 | `executing-plans`, `requesting-code-review`, `systematic-debugging`, `verification-before-completion`, `writing-plans` (skills), `skills/tdd/references/writing-good-tests.md` | https://github.com/obra/superpowers | MIT | Copyright (c) 2025 Jesse Vincent |
 | `grilling`, `writing-for-agents` (skills) | https://github.com/mattpocock/skills | MIT | Copyright (c) 2026 Matt Pocock |
 | `chained-pr`, `judgment-day` (skills) | https://github.com/Gentleman-Programming/gentle-ai | Apache-2.0, as each skill file declares; the source repository is MIT | Copyright (c) 2025 Gentleman Programming |
-| A passage on remote work in `CORE.md` and `method/safety.md` | https://github.com/Gentleman-Programming/gentle-ai | MIT | Copyright (c) 2025 Gentleman Programming |
+| Short passages in `CORE.md`, `method/docs.md`, `method/execution.md`, `method/safety.md` and `method/worker-brief.md` | https://github.com/Gentleman-Programming/gentle-ai | MIT; Apache-2.0 for the passages that come from its skill files | Copyright (c) 2025 Gentleman Programming |
 
 The Apache License 2.0 is in [licenses/Apache-2.0.txt](licenses/Apache-2.0.txt).
 

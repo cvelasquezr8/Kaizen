@@ -102,7 +102,7 @@ flowchart LR
 | Function | What it does | Status |
 | --- | --- | --- |
 | Publishing guard | Stops a push, a pull request, a merge of one or a release until your own words allow it. | Active |
-| Destructive command guard | Stops force pushes, hard resets, `git clean`, deletion of protected branches, skipped git hooks and killing processes by name. Other rules only log, recursive deletes included. | Active |
+| Destructive command guard | Stops force pushes, hard resets, `git clean`, deletion of protected branches, skipped git hooks and killing processes by name. Most other rules only log, recursive deletes included. | Active |
 | Commit guard | Stops commits with a secret token in the message or the added lines, or with AI attribution or internal workflow phrases in the message. Its other rules mostly log. | Active |
 | Install gate | Stops a plugin install until the plugin was scanned and reviewed. A skill copied or installed straight into the skills folder is only logged. | Active |
 | Codex guard | Stops a direct `codex exec`, so Codex runs only through the audit wrapper. | Active |
@@ -137,7 +137,7 @@ The guards catch common mistakes of a cooperative agent. They are not a sandbox:
 | --- | --- | --- |
 | Task metrics | Records time, tokens, cost, findings and estimate against actual per task. | Guided |
 | Reports | Builds the weekly, per-item and overall reports from recorded data. | Guided |
-| Estimate against actual | Prints how far a task was from its estimate when its close is recorded. | Active |
+| Estimate against actual | Prints how far a task was from its estimate when its close is recorded (needs `KAIZEN_ITEMS_ROOT`). | Active |
 | Lessons | Keeps what went wrong and the evidence that the fix helps, in [`lessons/`](lessons/README.md). | Guided |
 | Skill evaluation | Compares results with and without a skill. It makes paid model calls. | Guided |
 | Rule retirement | Reviews old rules on a schedule and retires the ones that no longer help. | Planned |
@@ -179,7 +179,7 @@ node tools/install/install.mjs --yes     # installs, then runs the doctor
 
 This installs into `~/.claude`, so it applies to all your projects, and it also sets up the external tools Kaizen uses (add `--no-tools` to skip them). Read the plan before you apply it. To try Kaizen in a single project, add `--target "<project>/.claude"` to both commands; that install skips the external tools.
 
-To remove it, run `node tools/install/install.mjs --uninstall --plan`, then the same command with `--yes` in place of `--plan`.
+To remove it, run `node tools/install/install.mjs --uninstall --plan`, then the same command with `--yes` in place of `--plan`. For a single-project install, add the same `--target`.
 
 Then start a new Claude Code session and ask for something. The first line of the reply should name the lane, for example `Kaizen: Change`. The [full install guide](#install-on-windows) covers Windows settings, private terms and verification.
 
@@ -274,7 +274,7 @@ For a project-scope install add `--home "<project>"` to both commands; without i
 - Start a new session in the folder where Kaizen should be active. `MSYS_NO_PATHCONV=1 claude -p "/context"` must list your `CLAUDE.md` (with the core block) and the Kaizen skills.
 
 ### Step 8. What the installer does not carry
-Kaizen installs what it owns (the core, its skills, agents, hooks, tools and guard settings, plus the optional overlay) and the external tools of `tools/install/deps.json` (step 5). Plugins, memory content, other skills and hooks, the status line layout, CLI logins (gh, Codex) and scheduled tasks come from your previous setup. Keep a private list of them and carry each one by hand; Adapters says what Kaizen does when one is missing. Bring third-party plugins, skills and agents in after step 5, through the quarantine flow of `catalog/plugins.md` and `catalog/skills.md` (scan, review by a validator that did not fetch it, inventory, install); the `install-gate` guard enforces it (`hooks/install-gate/README.md`). Copy plain files such as an old `settings.json` with every Claude session closed, and drop its `enabledPlugins` and `extraKnownMarketplaces` keys so no plugin returns unscanned; then run step 5 again: the installer keeps your keys and adds back any Kaizen hook entry the file lacks.
+Kaizen installs what it owns (the core, its skills, agents, hooks, tools and guard settings, plus the optional overlay) and the external tools of `tools/install/deps.json` (step 5). Plugins, memory content, other skills and hooks, the status line layout, CLI logins (gh, Codex) and scheduled tasks come from your previous setup. Keep a private list of them and carry each one by hand; Adapters says what Kaizen does when one is missing. Bring third-party plugins, skills and agents in after step 5, through the quarantine flow of `catalog/plugins.md` and `catalog/skills.md` (scan, review by a validator that did not fetch it, inventory, install); the `install-gate` guard enforces it for plugins and only logs a skill put straight into the skills folder (`hooks/install-gate/README.md`). Copy plain files such as an old `settings.json` with every Claude session closed, and drop its `enabledPlugins` and `extraKnownMarketplaces` keys so no plugin returns unscanned; then run step 5 again: the installer keeps your keys and adds back any Kaizen hook entry the file lacks.
 
 ## External tools
 `tools/install/deps.json` declares the tools Kaizen needs outside this repository, each with a tier, a check, a pinned version, install commands per platform (Windows first, Linux and WSL second), MCP registration and a verify step; `catalog/external-tools.md` says why each one is there. The installer handles them in step 5; the doctor reads the same file.
@@ -448,7 +448,7 @@ MSYS_NO_PATHCONV=1 claude -p "/context"
 To test a project-scope install in isolation, run `claude -p` with `--setting-sources project` from a folder outside your home folder. Claude Code also reads `CLAUDE.md` files in parent folders, so a test folder under your home folder picks up `~/.claude/CLAUDE.md`.
 
 ## Uninstall
-If you installed with the installer, use `node tools/install/install.mjs --uninstall --yes` instead. The script below is only for the manual install: it deletes the `kaizen` folder, where the installer keeps its backups.
+If you installed with the installer, use `node tools/install/install.mjs --uninstall --yes` instead (add the `--target` you installed with, if any). The script below is only for the manual install: it deletes the `kaizen` folder, where the installer keeps its backups.
 
 Use the same `KAIZEN_ROOT` and `TARGET` as the install. For `CLAUDE.md` and `settings.json`, the newest install backup is restored when one exists. Without a backup (the file did not exist before the install), the core block and the Kaizen hook entries are removed and the rest is kept. Kaizen skill folders are removed (and `skills/` itself when it is left empty), your backed-up skills are put back, and `$TARGET/kaizen` is deleted.
 
