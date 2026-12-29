@@ -1667,3 +1667,85 @@ test('a wait ends the background work before it wherever it stands in its job, o
   assert.deepEqual(commands.map((c) => [c, needOf(t, bash(c))]), commands.map((c) => [c, 2]));
   assert.equal(needOf(t, bash('npm test & echo "please wait"; npm run build')), 4, 'a quoted word waits for nothing');
 });
+
+// ---- the reason a call waited for ------------------------------------------------------------------------------------
+
+// Statements for a preload that runs them at the second memory reading of the hook.
+const atSecondReading = (statements) => `if ((globalThis.readings = (globalThis.readings ?? 0) + 1) === 2) { ${statements} }`;
+// Starts a waiter behind a seeded one, lets it poll, then takes the seeded one away so that it reaches the head.
+const behindThenHead = async (home, e) => {
+  seed(home, 'a-ahead', { session: 'ahead-session' });
+  const pending = runAsync(call('s1'), ['--need', '6'], e);
+  for (let i = 0; i < 100 && ticketsIn(home).length < 2; i++) await sleepMs(100);
+  await sleepMs(700); // a few polls behind the other waiter
+  fs.rmSync(path.join(queueOf(home), 'a-ahead.json'));
+  return pending;
+};
+
+test('turns trace: a call that waited and was admitted keeps the last reason it waited for', async (t) => {
+  const home = freshHome(t);
+  const { file, e } = fixedFile(home, '1', { KAIZEN_MEMCHECK_DEADLINE_MS: '20000' });
+  const preload = path.join(home, 'second-reading.cjs');
+  // First it waits for its place, then for memory, which frees up at the second reading.
+  fs.writeFileSync(preload, `const fs = require('node:fs');
+const real = fs.readFileSync;
+fs.readFileSync = function (file, ...rest) {
+  if (file === process.env.KAIZEN_MEMCHECK_FAKE_FREE_FILE && new Error().stack.includes('ramMeasure')) { ${atSecondReading(`fs.writeFileSync(${JSON.stringify(file)}, '12');`)} }
+  return real.call(this, file, ...rest);
+};
+`);
+  const r = await behindThenHead(home, { ...e, NODE_OPTIONS: `--require ${JSON.stringify(preload)}` });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout, '');
+  const [first, last] = allRunLines(home);
+  assert.deepEqual([first.queue, 'waitedFor' in first], ['waiting', false]);
+  assert.deepEqual([last.queue, last.waitedFor, 'cause' in last], ['admitted', 'memory', false]);
+});
+
+test('turns trace: a denied call keeps the last reason beside its cause, as every outcome does, and a call with no wait has none', async (t) => {
+  const ended = (home) => {
+    const [line] = runLines(home).filter((l) => l.component === 'memcheck-hook');
+    return [line.queue, line.cause, line.waitedFor];
+  };
+  // What the hook runs at its second memory reading; the first one is always low.
+  const after = (statements, extra) => {
+    const home = freshHome(t);
+    const { file, e } = fixedFile(home, '1', extra);
+    runOnMeasure(home, atSecondReading(statements(home, file)), call('s1'), ['--need', '6'], e);
+    return ended(home);
+  };
+  const long = { KAIZEN_MEMCHECK_DEADLINE_MS: '20000' };
+
+  let home = freshHome(t);
+  run(call('s1'), ['--need', '100000'], withEnv(home));
+  assert.deepEqual(ended(home), ['denied', 'memory', 'memory']);
+  home = freshHome(t);
+  seed(home, 'a-ahead', { session: 'ahead-session' });
+  run(call('s1'), ['--need', '0'], withEnv(home));
+  assert.deepEqual(ended(home), ['denied', 'queue', 'queue']);
+  home = freshHome(t);
+  seed(home, 'a-lease', { session: 's1', admittedAt: Date.now() - 60000, ttlMs: 7200000 });
+  run(call('s1'), ['--need', '0'], withEnv(home));
+  assert.deepEqual(ended(home), ['denied', 'session', 'session']);
+  assert.deepEqual(after((h, file) => `fs.writeFileSync(${JSON.stringify(file)}, 'error');`), ['denied', 'memory', 'measure-error']);
+  assert.deepEqual(after((h) => pauseNow(h, 's1'), long), ['denied', 'paused', 'memory']);
+  assert.deepEqual(after((h) => `fs.appendFileSync(${JSON.stringify(runLog(h))}, ${JSON.stringify(`${guardRow('toolu_s1')}\n`)});`, long), ['denied-elsewhere', undefined, 'memory']);
+
+  home = freshHome(t);
+  const { e } = fixedFile(home, 'error', long); // never read behind another waiter; at the head it fails with no reading yet
+  await behindThenHead(home, e);
+  assert.deepEqual(ended(home), ['open', undefined, 'queue']);
+
+  // No wait: admitted at once, paused at once, denied at the first attempt.
+  for (const [name, need, extra, prepare] of [
+    ['admitted', '0', {}, () => {}],
+    ['paused', '0', {}, (h) => writeTurns(h, { sessions: [paused('s1')] })],
+    ['denied', '100000', { KAIZEN_MEMCHECK_DEADLINE_MS: '30000', KAIZEN_MEMCHECK_EARLY_STOP_MS: '0' }, () => {}],
+  ]) {
+    home = freshHome(t);
+    prepare(home);
+    run(call('s1'), ['--need', need], withEnv(home, extra));
+    const [line] = runLines(home);
+    assert.deepEqual([line.queue, 'waitedFor' in line], [name === 'admitted' ? 'admitted' : 'denied', false], name);
+  }
+});

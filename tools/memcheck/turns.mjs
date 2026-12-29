@@ -11,6 +11,7 @@
 // The caller is CLAUDE_CODE_SESSION_ID. <session> is a Claude session id or the desktop app id (local_...) of a live session.
 // Exit: 0 done; 1 bad usage, unknown or ambiguous session, no calling session or any other error; 2 refused (not the coordinator,
 // or another live session holds the role). A refused or failed command changes nothing.
+// Each claim, set and release leaves one line in the run log (component turns): session, result, states and places, no free text.
 //
 // The turns are in <queue home>/state/session-turns.json: next to the queue folder, never inside it (a copy of the queue deletes
 // any file there that is not a ticket). Changes run under the queue lock. For the queue, the hooks and show, reading never throws:
@@ -191,6 +192,12 @@ export const liveCoordinator = (coordinator, home = userHome()) => coordinator &
 
 export const currentCoordinator = () => liveCoordinator(readTurns().coordinator);
 
+// The order the queue and `show` follow: turnOrder, then the older entry first.
+const inTurnOrder = (entries) => {
+  const order = turnOrder(entries);
+  return [...entries].sort((a, b) => order(a, b) || a.setAt - b.setAt);
+};
+
 // ---- command --------------------------------------------------------------------------------------------------------
 
 const USAGE = 'usage: node turns.mjs show [--json] | claim [--take-over] | set <session> --state turn|wait|pause [--priority N] [--reason "<text>"] [--hours N] | clear [<session>] | release';
@@ -301,8 +308,7 @@ const CHANGES = {
 function show(opts, records) {
   const turns = readTurns();
   const coordinator = turns.coordinator && { ...turns.coordinator, live: liveCoordinator(turns.coordinator) !== null };
-  const order = turnOrder(turns.sessions);
-  const sessions = [...turns.sessions].sort((a, b) => order(a, b) || a.setAt - b.setAt);
+  const sessions = inTurnOrder(turns.sessions);
   const seen = new Set(sessions.map((e) => e.session));
   const unlisted = records
     .filter((r) => !seen.has(r.sessionId) && seen.add(r.sessionId))
@@ -320,13 +326,24 @@ function show(opts, records) {
   for (const s of unlisted) console.log(`  ${JSON.stringify(s.name)} ${clean(s.session)} ${clean(s.hostSessionId)}`.trimEnd());
 }
 
-async function main(argv) {
-  const opts = parseArgs(argv);
-  if (!opts) stop(USAGE);
-  if (opts.command === 'show') {
-    show(opts, liveRecords());
-    return;
-  }
+// The message for stderr and the exit code of a command that did not go through.
+function answer(e) {
+  console.error(e.message === USAGE ? USAGE : `turns: ${e.message}`);
+  process.exitCode = typeof e.code === 'number' ? e.code : 1;
+}
+
+// The run line of a command: ids, states and places only. It comes after the answer and never changes it: a guard core that cannot
+// be loaded or a line that cannot be put together is dropped, and a log that cannot be written is only noted by logRun.
+async function trace(command, result, entries) {
+  try {
+    const { logRun } = await import('../../hooks/lib/guard-core.mjs'); // loaded here for the same reason as the queue
+    const placed = inTurnOrder(entries).map((e, i) => ({ session: e.session, state: e.state, place: i + 1 }));
+    logRun('turns', { session: process.env.CLAUDE_CODE_SESSION_ID, ms: Math.round(performance.now()), command, result, entries: placed, sessions: placed.length });
+  } catch { /* the command has already answered */ }
+}
+
+// A changing command. `seen` gets the entries as they were found and, once they are written, as they are after it.
+async function change(opts, seen) {
   const caller = process.env.CLAUDE_CODE_SESSION_ID || stop('CLAUDE_CODE_SESSION_ID is not set: only a Claude session can claim or change turns');
   // Loaded here, not at the top: the queue imports this module.
   const { withLock, writeAtomic, queueDir } = await import('./ramqueue.mjs');
@@ -336,17 +353,36 @@ async function main(argv) {
     const write = (coordinator, sessions) => {
       fs.mkdirSync(path.dirname(file), { recursive: true });
       writeAtomic(file, { version: 1, coordinator, updatedAt: now, sessions });
+      seen.written = liveEntries(sessions, now);
     };
     // Both are read here, under the lock and strictly: a session that closed while the command waited gets no entry, and a busy
     // file never reads as "no coordinator".
+    const turns = readTurns(file, now, { strict: true });
+    seen.found = turns.sessions;
     const records = liveRecords(userHome(), { strict: true });
-    CHANGES[opts.command]({ opts, caller, turns: readTurns(file, now, { strict: true }), records, now, write });
+    CHANGES[opts.command]({ opts, caller, turns, records, now, write });
   });
 }
 
+async function main(argv) {
+  const opts = parseArgs(argv);
+  if (!opts) stop(USAGE);
+  if (opts.command === 'show') {
+    show(opts, liveRecords());
+    return;
+  }
+  const seen = { found: [], written: [] };
+  let result = 'done';
+  try {
+    await change(opts, seen);
+  } catch (e) {
+    result = e.code === 2 ? 'refused' : 'failed';
+    answer(e);
+  }
+  // Nothing is left after a release, so its line lists what it removed.
+  if (opts.command !== 'clear') await trace(opts.command, result, result === 'done' && opts.command !== 'release' ? seen.written : seen.found);
+}
+
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
-  main(process.argv.slice(2)).catch((e) => {
-    console.error(e.message === USAGE ? USAGE : `turns: ${e.message}`);
-    process.exitCode = typeof e.code === 'number' ? e.code : 1;
-  });
+  main(process.argv.slice(2)).catch(answer);
 }
