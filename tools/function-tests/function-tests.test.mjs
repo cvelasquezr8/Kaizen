@@ -12,6 +12,10 @@ import { main, runFunctions } from './function-tests.mjs';
 const CLI = fileURLToPath(new URL('./function-tests.mjs', import.meta.url));
 const WIN = process.platform === 'win32';
 const WIDE_MS = 60_000;
+// The file that refused writes ask for, two folders above a scratch home: in the shared temp folder, where a run without the
+// refusal would leave it. The name is this file's own, so no other test takes it for theirs.
+const ESCAPE = `kaizen-function-escape-${process.pid}.txt`;
+const removeEscape = (t) => t.after(() => fs.rmSync(path.join(os.tmpdir(), ESCAPE), { force: true }));
 
 const write = (root, rel, text) => {
   const file = path.join(root, rel);
@@ -194,6 +198,7 @@ process.stdout.write(JSON.stringify({ folders, HOME, USERPROFILE, TEMP, TMP, con
 });
 
 test('a case that sets a variable outside the list, a path or a logs folder outside its scratch folder or a guard mode is refused before any hook starts', async (t) => {
+  removeEscape(t);
   const link = (at) => `files: (s) => fs.symlinkSync(${json(at('outside'))}, path.join(s.home, 'link'), 'junction'),`;
   const inHome = (name, value) => `env: (s) => ({ ${name}: ${value} }),`;
   const drive = WIN ? `${os.tmpdir().toUpperCase().startsWith('Q') ? 'R' : 'Q'}:\\items` : '/somewhere/else';
@@ -205,7 +210,7 @@ test('a case that sets a variable outside the list, a path or a logs folder outs
     F03: [() => inHome('KAIZEN_ITEMS_ROOT', json(drive)), /KAIZEN_ITEMS_ROOT/],
     F04: [() => inHome('KAIZEN_ITEMS_ROOT', json('\\\\server\\share\\items')), /KAIZEN_ITEMS_ROOT/],
     F05: [(at) => `${link(at)}\n    ${inHome('KAIZEN_RAMQUEUE_USER_HOME', `path.join(s.home, 'link', 'sub')`)}`, /KAIZEN_RAMQUEUE_USER_HOME/],
-    F06: [() => `files: (s) => s.write('../../escape.txt', 'x'),`, /write outside the scratch folder/],
+    F06: [() => `files: (s) => s.write('../../${ESCAPE}', 'x'),`, /write outside the scratch folder/],
     F07: [(at) => `files: (s) => { fs.symlinkSync(${json(at('outside'))}, path.join(s.home, 'link'), 'junction'); s.write('link/escape.txt', 'x'); },`, /write outside the scratch folder/],
     F08: [() => `files: (s) => s.write(path.join(s.guardHome, 'guards.json'), ${mode}),`, /guard mode/],
     F09: [() => `files: (s) => fs.writeFileSync(path.join(s.guardHome, 'guards.json'), ${mode}),`, /guard mode/],
@@ -919,6 +924,7 @@ test('run as a command, a plain git of a callback works in its own folder, not w
 });
 
 test('a folder that stays adds its reason after the one the case already had', async (t) => {
+  removeEscape(t);
   // A child left in the folder keeps it on Windows; elsewhere the folder goes and the first reason stands alone.
   const leave = (file) => `const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', detached: ${WIN} });
   child.unref();
@@ -931,7 +937,7 @@ test('a folder that stays adds its reason after the one the case already had', a
     cases: {
       one: {
         F01: ENTRY(`${input('F01')} proof: () => false,`),
-        F02: ENTRY(`${input('F02')} proof: (r, s) => s.write('../../escape.txt', 'x'),`),
+        F02: ENTRY(`${input('F02')} proof: (r, s) => s.write('../../${ESCAPE}', 'x'),`),
         F03: modEntry('leaves'),
       },
     },
@@ -945,7 +951,7 @@ test('a folder that stays adds its reason after the one the case already had', a
     const result = await runFunctions(ids, k.options);
     const got = result.lines.map((line) => line.replace(/; a process still holds the scratch folder \(\w+\): .*$/, '; HELD'));
     const held = WIN ? '; HELD' : '';
-    const outside = 'refused: write outside the scratch folder: ../../escape.txt';
+    const outside = `refused: write outside the scratch folder: ../../${ESCAPE}`;
     assert.deepEqual(got, [
       `FAIL F01 due: no proof (decision deny)${held}`, 'ok F01 quiet', 'ok F01 skipped',
       `FAIL F02 due: ${outside}${held}`, `FAIL F02 quiet: ${outside}`, `FAIL F02 skipped: ${outside}`,
