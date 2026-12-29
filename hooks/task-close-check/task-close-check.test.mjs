@@ -4234,3 +4234,35 @@ test('closing call: one plan file that names two closed tasks is the plan of bot
   fs.writeFileSync(path.join(w.dir, 'T1-T2-plan.md'), planOf('T1'));
   assert.deepEqual(context(runSteps(w, [...closer(w), closedBy(w, 'T2'), saved])), [runLine(w), runLine(w, 'T2'), verifyLine('T1, T2'), tableLine('T1, T2')]);
 });
+
+// A transcript also keeps what was sent to the model, as `api-request-blob` entries: earlier calls and results again, on a later
+// line and with no working folder. The hook reads none of them.
+const copyOf = (entry) => JSON.stringify({ type: 'api-request-blob', sessionId: 'sess-1', hash: 'h', message: JSON.parse(entry).message });
+
+test('after the audit: a call run in the folder of another item, with its copy, closes nothing here in closer mode', (t) => {
+  const w = stepsWorld(t, { rows: [mrow('T1', 'done')] });
+  const call = shellIn(betaWith(w, 'T7'), 'node board.mjs STATUS.md T1 T7 done');
+  const refused = closerRun(w, [opened, call, copyOf(call)]);
+  assert.equal(refused.status, 2, refused.stderr);
+  assert.match(refused.stderr, / metrics of T7 in 002 - Beta missing/);
+  assert.doesNotMatch(refused.stderr, / in 001 - Alpha missing/);
+});
+
+test('after the audit: two corrections and one recorder line with its copy: the second is still asked for', (t) => {
+  const w = correctionWorld(t);
+  const [call, result] = shellRun('c1');
+  asksFor(w, runMetrics(w, [userSays(correction(), 1), userSays(correction(), 2), call, result, copyOf(call), copyOf(result)]), [2]);
+});
+
+test('after the audit: a correction, its record and a second correction, then the copies: the second is asked for', (t) => {
+  const w = correctionWorld(t);
+  const [call, result] = shellRun('c1');
+  asksFor(w, runMetrics(w, [userSays(correction(), 1), call, result, userSays(correction(), 2), copyOf(call), copyOf(result)]), [2]);
+});
+
+test('after the audit: a relative plan approved in the folder of its call, with a copy of the call, is not named', (t) => {
+  const w = planWorld(t);
+  approvedList(w, [entryOf(`${slashed(w.base)}/sub/plan.md`)]);
+  const call = shellIn(path.join(w.base, 'sub'), ESTIMATE);
+  assert.deepEqual(context(runSteps(w, [opened, call, copyOf(call)])), []);
+});

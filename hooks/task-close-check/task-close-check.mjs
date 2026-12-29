@@ -122,6 +122,9 @@ try {
     if (!line.trim()) return;
     let entry;
     try { entry = JSON.parse(line); } catch { malformed.push(i + 1); return; }
+    // An `api-request-blob` entry keeps what was sent to the model: earlier calls and results again, on a later line and with
+    // no working folder. Read as entries of their own, they would be second calls and second results.
+    if (entry?.type === 'api-request-blob') return;
     startedAt ??= Date.parse(entry?.timestamp) || undefined;
     if (entry?.type === 'system' && entry.subtype === 'stop_hook_summary') { newRuns = []; newEdits = new Set(); }
     if (entry?.attachment?.type === 'hook_additional_context' && (entry.attachment.hookEvent ?? 'Stop') === 'Stop') hookTexts.push(...[entry.attachment.content].flat().filter((t) => typeof t === 'string'));
