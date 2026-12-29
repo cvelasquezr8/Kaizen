@@ -36,7 +36,13 @@
       "mode": "enforce"
     },
     "publish-guard": {
-      "mode": "enforce"
+      "mode": "enforce",
+      "rules": {
+        "local-merge": "log"
+      }
+    },
+    "quota-guard": {
+      "mode": "log"
     }
   },
   "allow": []

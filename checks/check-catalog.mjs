@@ -43,9 +43,8 @@ const DECISIONS = {
     ...mk("exclude", "ecc@ecc egm@egm claude-code-setup@claude-plugins-official"),
   },
   agents: {
-    ...mk("keep", "gentle-ai-worker gentle-ai-verify"),
     ...mk("own", "local-docs-explorer web-researcher worker validator critic finding-verifier review-validator qa-runner"),
-    ...mk("replace", "qa-runner-haiku"),
+    ...mk("replace", "gentle-ai-worker gentle-ai-verify qa-runner-haiku"),
     ...mk("exclude", "gentle-ai-explore jd-judge-a jd-judge-b jd-fix-agent review-risk review-readability review-reliability review-resilience review-refuter"),
   },
   mcp: {
@@ -54,9 +53,9 @@ const DECISIONS = {
   },
   hooks: {
     "rtk hook claude": "keep",
-    "skill-router": "keep",
+    "skill-router": "exclude",
     "item-context": "keep",
-    "prompt-cache-control": "keep",
+    "prompt-cache-control": "exclude",
     "gentle-ai review stop-hook": "replace",
     "ecc GateGuard": "exclude",
     "gentle-ai skill-registry refresh": "exclude",
@@ -73,6 +72,7 @@ const DECISIONS = {
     "codex-guard": "own-new",
     "publish-guard": "own-new",
     "surface-guard": "own-new",
+    "quota-guard": "own-new",
     "judge-tripwire": "own-new",
     "worker-report": "own-new",
     "instructions-log": "own-new",
@@ -135,7 +135,7 @@ for (const f of files) for (const n of Object.keys(DECISIONS[f])) if (count(f, n
 report(!extra.length && !mapMissing.length, `row set: ${extra.length} extra rows${extra.length ? " [" + extra.join(", ") + "]" : ""}, ${mapMissing.length} map names not exactly once${mapMissing.length ? " [" + mapMissing.join(", ") + "]" : ""}`);
 
 // 5 (a). each real hook command must be matched by a hooks.md table row (Name or How cell)
-const distinctive = ["rtk hook claude", "router.mjs", "review stop-hook", "telemetry runtime", "skill-registry refresh", "codegraph", "item-context", "memcheck-hook.mjs", "watchdog-auto-start.mjs", "task-close-check.mjs", "danger-guard.mjs", "sensitive-path-guard.mjs", "commit-guard.mjs", "install-gate.mjs", "codex-guard.mjs", "publish-guard.mjs", "surface-guard.mjs", "judge-tripwire.mjs", "instructions-log.mjs", "precompact-nudge.mjs", "worker-report.mjs", "memcheck-release.mjs"];
+const distinctive = ["rtk hook claude", "router.mjs", "review stop-hook", "telemetry runtime", "skill-registry refresh", "codegraph", "item-context", "memcheck-hook.mjs", "watchdog-auto-start.mjs", "task-close-check.mjs", "danger-guard.mjs", "sensitive-path-guard.mjs", "commit-guard.mjs", "install-gate.mjs", "codex-guard.mjs", "publish-guard.mjs", "surface-guard.mjs", "quota-guard.mjs", "judge-tripwire.mjs", "instructions-log.mjs", "precompact-nudge.mjs", "worker-report.mjs", "memcheck-release.mjs"];
 const cmds = [];
 for (const [ev, groups] of Object.entries(settings?.hooks || {}))
   for (const g of groups) for (const h of g.hooks || []) cmds.push({ ev, cmd: h.command || "" });

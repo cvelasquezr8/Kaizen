@@ -1,28 +1,26 @@
 // commit-guard: PreToolUse hook for Bash and PowerShell. On `git commit` it checks the message (Conventional header, no
 // AI attribution, no internal ids, no workflow phrases, no private terms), the lines the commit adds (ids, token shapes),
 // the staged file names (no sensitive file), the branch (not main, master, developer, develop) and, for the main thread,
-// the approved-work list. It parses and classifies the command; it never runs it (the one process it starts is git).
+// the approved-work list. It compares the commit's author and committer addresses with the one the account map records for the
+// repository folder. It parses and classifies the command; it never runs it (the one process it starts is git).
 // A commit run through `wsl [-d <distro>] --exec git -C <linux dir> commit ...` is read like a native one, but every process the guard
 // starts for it (git, and `cat` for -F) runs inside WSL through `wsl --exec`, never Windows git on a Linux path; without an absolute
 // Linux -C, with GIT_DIR / GIT_INDEX_FILE / GIT_WORK_TREE / --git-dir / --work-tree, or with a GIT_ name in WSLENV, it is refused
 // (a deny in every mode). The approved-work entry of a WSL repository is //wsl.localhost/<distro>/<Linux path> (see README.md).
-// Environment, tests only, read only when KAIZEN_GUARD_TEST=1 is also set: KAIZEN_GUARD_WSL=<path to a node script> runs
-// `node <script> <same wsl arguments>` instead of `wsl`.
+// The repository reads (git and wsl processes, folder, branch, approved-work list) live in commit-repo.mjs.
 // See README.md in this folder and hooks/lib/README.md for the modes and the hatch.
-import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { runGuard, guardHome, BudgetExceeded, GuardRefusal } from '../lib/guard-core.mjs';
+import { runGuard, guardHome } from '../lib/guard-core.mjs';
 import { parse } from '../lib/shell-parse.mjs';
 import { enablePathCache, normalizePath, isInside, sensitiveKind } from '../lib/path-policy.mjs';
 import { tokenClass } from '../lib/token-shapes.mjs';
 import { certainCommitDir } from '../lib/scratch.mjs';
 import { workerPane, workerCheck, workerFinding } from '../lib/worker-role.mjs';
+import { PROTECTED_BRANCHES, CHDIR, refusal, inWsl, git, gitFolder, checkWslEnv, gitArgs, branchOf, approval } from './commit-repo.mjs';
 
 enablePathCache(); // a guard process lives for one tool call, so the cache cannot go stale across calls; it skips the repeated realpath of shared prefixes
 
-const PROTECTED_BRANCHES = new Set(['main', 'master', 'developer', 'develop']);
-const CHDIR = new Set(['cd', 'chdir', 'pushd', 'set-location', 'sl', 'push-location']);
 const CONVENTIONAL = /^(?:feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(?:\([^()\s]+\))?!?: \S/;
 const UNRESOLVED = /\$\(|`|\$\{|\$[A-Za-z_]/; // a substitution or variable: the shell decides the text
 const HEREDOC_SUBST = /^\$\(\s*cat\s+<<-?\s*(['"]?)(\w+)\1[ \t]*\n([\s\S]*?)\n\t*\2[ \t]*\n?\s*\)$/;
@@ -56,10 +54,6 @@ const NAMES = [
   'staged-sensitive', 'protected-branch', 'unapproved-work', 'unreadable-message', 'private-terms-missing', 'missing-folder',
 ];
 
-// A commit the guard cannot inspect is refused: a deny the agent can act on, not a failed hook. `reason` is what gets
-// logged (fixed text); `message` may quote git and is only shown.
-const refusal = (reason, message, findings) => new GuardRefusal(reason, message, 'fix what the reason names and run the commit again, or ask the orchestrator.', findings);
-
 // Only ENOENT means "not created yet"; any other stat error is not a missing folder and stays an error.
 function missing(dir) {
   try { fs.statSync(dir); return false; } catch (e) {
@@ -72,74 +66,11 @@ function missing(dir) {
 // so the guard answers in time instead of being killed by the hook timeout.
 let deadline = Infinity;
 
-// `argv` run inside WSL: `wsl [-d <distro>] --exec <argv>`, with no Linux shell between. Windows git must never touch a Linux path,
-// so everything the guard reads for a commit that runs in WSL goes through here. WSL may start cold, hence the longer cap.
-// KAIZEN_GUARD_WSL=<node script> (tests only, read only with KAIZEN_GUARD_TEST=1) runs `node <script> <same wsl arguments>` instead of wsl.
-function inWsl(distro, argv) {
-  const script = process.env.KAIZEN_GUARD_TEST === '1' ? process.env.KAIZEN_GUARD_WSL : undefined;
-  return spawnSync(script ? process.execPath : 'wsl', [...(script ? [script] : []), ...(distro ? ['-d', distro] : []), '--exec', ...argv], {
-    encoding: 'utf8', timeout: Math.max(1, Math.min(10000, deadline - Date.now())), maxBuffer: 1 << 26,
-  });
-}
-
-// git in `dir` (a Linux folder inside WSL when `wsl` = { distro } is given). Any failure blocks: a commit that cannot be inspected is not let through.
-// An error git answers with is a refusal; a git that cannot run at all is an infrastructure failure.
-function git(dir, env, args, okStatus = [0], wsl = null) {
-  // The guard only reads: fsmonitor would start a daemon in every repo it inspects and change the git process count.
-  const r = wsl ? inWsl(wsl.distro, ['git', '--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'core.quotepath=off', '-C', dir, ...args])
-    : spawnSync('git', ['-c', 'core.fsmonitor=false', '-c', 'core.quotepath=off', ...args], {
-      cwd: dir, encoding: 'utf8', timeout: Math.max(1, Math.min(2500, deadline - Date.now())), maxBuffer: 1 << 26, env: { ...process.env, ...env, GIT_OPTIONAL_LOCKS: '0' },
-    });
-  if (r.error?.code === 'ETIMEDOUT') throw new BudgetExceeded(`git ${args[0]} timed out`); // killed by its own timeout, maybe before the deadline: an overrun
-  if (r.error || r.status === null) throw new Error(`git ${args[0]} could not run: ${r.error?.message ?? 'timed out'}`);
-  if (!okStatus.includes(r.status)) throw refusal('git answered with an error, so the commit cannot be inspected', `git ${args[0]} failed: ${r.stderr.replace(/\0/g, '').trim().slice(0, 200)}`); // wsl's own messages come out as UTF-16
-  return r;
-}
-
-// The folder of a git command that runs inside WSL: its `-C` chain as one raw string (an absolute word replaces it, a relative one is
-// appended). It is never normalized: git changes folder one `-C` at a time and Linux resolves `..` after a symlink physically, so only
-// the kernel, given the whole string, ends up where git does. The Linux shell's own folder is invisible from here, so with no absolute
-// `-C` the folder is unknown and the commit cannot be inspected: a refusal, which blocks the call. A word with `$`, a backtick or a
-// leading `~` may name anything.
-function linuxDir(dirs) {
-  let dir = null;
-  for (const d of dirs) {
-    if (/[$`]/.test(d) || d.startsWith('~')) dir = null;
-    else if (d.startsWith('/')) dir = d;
-    else if (dir !== null) dir = `${dir}/${d}`;
-  }
-  if (dir === null) {
-    const variable = dirs.some((d) => d.includes('$')) ? '; write the path literally: a variable does not count' : '';
-    throw refusal('a commit run through wsl --exec names no absolute Linux path in -C', `a git commit run through wsl --exec must name its repository with an absolute Linux path in -C; this guard cannot tell which Linux folder it starts in${variable}`);
-  }
-  return dir;
-}
-
-// WSLENV lists the Windows variables WSL passes into Linux processes: one that names a GIT_ variable would reach git there.
-function checkWslEnv() {
-  const names = (process.env.WSLENV ?? '').split(':').map((e) => e.split('/')[0]);
-  const hit = names.find((n) => /^git_/i.test(n));
-  if (hit) throw refusal('WSLENV names a GIT_ variable, so a commit run through wsl --exec cannot be inspected', `WSLENV passes ${hit} into WSL, where it would change the repository git reads; this guard cannot inspect a commit run that way`);
-}
-
-// `git [-C dir] [-c k=v] [--git-dir=d] [--work-tree=d] <sub> <rest>`; the two repository options come back as GIT_* values.
-function gitArgs(argv) {
-  const dirs = [];
-  const repo = {};
-  let i = 1;
-  for (; i < argv.length && argv[i].startsWith('-'); i++) {
-    const m = /^--(git-dir|work-tree)(?:=(.*))?$/s.exec(argv[i]);
-    if (argv[i] === '-C') dirs.push(argv[++i] ?? '.');
-    else if (m) repo[m[1] === 'git-dir' ? 'GIT_DIR' : 'GIT_WORK_TREE'] = m[2] ?? argv[++i] ?? '';
-    else if (/^(?:-c|--namespace)$/.test(argv[i])) i++;
-  }
-  return { sub: argv[i], rest: argv.slice(i + 1), dirs, repo };
-}
-
 // The options of `git commit` that decide the message and the files: -m -F -C -c --trailer --amend --no-edit -a and paths.
 // `lit[i]` (from the parser) is true when rest[i] holds nothing the shell would expand; each message keeps it.
+// --author and --reset-author decide whose address the commit carries.
 function commitOptions(rest, lit) {
-  const o = { messages: [], files: [], reuse: [], trailers: [], paths: [], all: false, amend: false, noEdit: false, generated: false };
+  const o = { messages: [], files: [], reuse: [], trailers: [], paths: [], all: false, amend: false, noEdit: false, generated: false, author: null, resetAuthor: false };
   for (let i = 0; i < rest.length; i++) {
     const a = rest[i];
     if (a === '--') { o.paths.push(...rest.slice(i + 1)); break; }
@@ -151,7 +82,9 @@ function commitOptions(rest, lit) {
       else if (name === 'reuse-message' || name === 'reedit-message') o.reuse.push(value());
       else if (name === 'trailer') o.trailers.push(value());
       else if (name === 'fixup' || name === 'squash') { value(); o.generated = true; } // git writes these messages itself
-      else if (['author', 'date', 'cleanup', 'template', 'pathspec-from-file'].includes(name)) value();
+      else if (name === 'author') o.author = value();
+      else if (['date', 'cleanup', 'template', 'pathspec-from-file'].includes(name)) value();
+      else if (name === 'reset-author') o.resetAuthor = true;
       else if (name === 'all') o.all = true;
       else if (name === 'amend') o.amend = true;
       else if (name === 'no-edit') o.noEdit = true;
@@ -180,36 +113,141 @@ const readTerms = () => {
   }
 };
 
-// Approved work: [{ repo, branch, plan, until }]. Returns '' when the repo and branch are listed and not expired, else why not.
-// A repository inside WSL (`wsl` = { distro }) has no Windows path: only an entry that names it as //wsl.localhost/<distro>/<Linux path>
-// matches, compared as written (backslashes read as slashes, no trailing slash), case-sensitive, with no parent-folder match. The
-// default distro (null) has no name to put in the entry, so nothing matches it.
-function approval(top, branch, wsl = null) {
+// ---- the commit account ----
+// The core logs ctx.hatch.reason after this check, and the owner's words may name an address or a folder, which no log line of
+// the account rule may hold: once they have been read, a fixed text takes their place.
+function accountHatch(reason, ctx) {
+  if (!ownerQuote(reason)) return false;
+  ctx.hatch.reason = "[the owner's words were given; not logged]";
+  return true;
+}
+// The one row about a missing map is written by the core, which stops at an enforced deny or ask of another rule before it gets
+// there. So the marker that holds the row back from later calls is written after the run, and only once the row is in the log.
+const noticeMarker = () => path.join(guardHome(), 'state', 'accounts-missing.flag');
+let noticePending = false;
+function keepNotice() {
+  try {
+    if (!fs.readFileSync(path.join(guardHome(), 'logs', 'guards.jsonl'), 'utf8').includes('"rule":"account","verdict":"info"')) return;
+    fs.mkdirSync(path.dirname(noticeMarker()), { recursive: true });
+    fs.writeFileSync(noticeMarker(), '');
+  } catch { /* no log or no marker: a later call logs the row again, and the answer already given stays */ }
+}
+// What each commit of a call needs for the account check, kept while the call is analyzed.
+const commitsOf = new WeakMap();
+
+// The `-c` options of a commit that set an identity. git itself settles them against the configuration, so they are passed on to it.
+function identityConfig(argv, end) {
+  const out = [];
+  for (let i = 1; i < end; i++) {
+    if (argv[i] === '-c') {
+      const v = argv[++i] ?? '';
+      if (/^(?:user|author|committer)\.(?:name|email)(?:=|$)/i.test(v)) out.push('-c', v);
+    } else if (/^(?:-C|--git-dir|--work-tree|--namespace)$/.test(argv[i])) i++;
+  }
+  return out;
+}
+
+const slashed = (p) => p.replace(/\\/g, '/').replace(/\/+$/, '');
+
+// accounts.json as [{ unc, key, email }]: null when there is no map; any other problem throws. A folder written //... (a WSL
+// repository) is compared as text, so no lookup reaches into a distro; any other folder is resolved as the path policy does.
+function readAccounts() {
   let raw;
-  try { raw = fs.readFileSync(path.join(guardHome(), 'state', 'approved-work.json'), 'utf8'); } catch (e) {
-    if (e.code === 'ENOENT') return 'the approved-work list does not exist';
+  try { raw = fs.readFileSync(path.join(guardHome(), 'accounts.json'), 'utf8'); } catch (e) {
+    if (e.code === 'ENOENT') return null;
     throw e;
   }
-  const list = JSON.parse(raw);
-  if (!Array.isArray(list)) throw new Error('approved-work.json is not a list');
-  const slashed = (p) => p.replace(/\\/g, '/').replace(/\/+$/, '');
-  const unc = wsl?.distro ? `//wsl.localhost/${wsl.distro}/${slashed(top).replace(/^\/+/, '')}` : null;
-  const here = list.filter((e) => e && typeof e.repo === 'string' && (wsl ? unc !== null && slashed(e.repo) === unc : isInside(top, e.repo) && isInside(e.repo, top)));
-  if (!here.length) return 'the repository is not in the approved-work list';
-  const onBranch = here.filter((e) => e.branch === branch);
-  if (!onBranch.length) return 'the branch is not in the approved-work list';
-  const live = (u) => Date.parse(/^\d{4}-\d{2}-\d{2}$/.test(u) ? `${u}T23:59:59.999` : u) > Date.now(); // a bare date lasts through that day
-  return onBranch.some((e) => live(String(e.until))) ? '' : 'the approval for this branch has expired';
+  const map = JSON.parse(raw);
+  if (map?.schema !== 1 || !Array.isArray(map.accounts)) throw new Error('wrong form');
+  const seen = new Set();
+  return map.accounts.map((a) => {
+    const folder = a?.folder;
+    const email = a?.email;
+    if (typeof folder !== 'string' || !path.isAbsolute(folder) || typeof email !== 'string' || !email.trim()) throw new Error('wrong form');
+    const unc = slashed(folder).startsWith('//');
+    const key = unc ? slashed(folder) : normalizePath(folder);
+    const same = !unc && (process.platform === 'win32' || process.platform === 'darwin') ? key.toLowerCase() : key;
+    if (seen.has(same)) throw new Error('two entries for one folder');
+    seen.add(same);
+    return { unc, key, email: email.trim().toLowerCase() };
+  });
 }
+
+// The address recorded for a repository: the entry with the longest folder that holds its top folder, or null. As in the
+// approved-work list, a WSL repository is named //wsl.localhost/<distro>/<Linux path>, so the default distro has no name.
+function recordedEmail(accounts, { top, wsl }) {
+  const here = wsl ? (wsl.distro ? `//wsl.localhost/${wsl.distro}/${slashed(top).replace(/^\/+/, '')}` : null) : slashed(top);
+  if (here === null) return null;
+  const covers = (e) => {
+    if (wsl) return e.unc && (here === e.key || here.startsWith(`${e.key}/`));
+    return (!e.unc || here.startsWith('//')) && isInside(top, e.key);
+  };
+  return accounts.filter(covers).sort((a, b) => b.key.length - a.key.length)[0]?.email ?? null;
+}
+
+// The address a commit would carry for one role ('AUTHOR' or 'COMMITTER'), in git's order: --author, the environment prefix, else
+// what git itself says in that repository. It throws when the address cannot be told, also when the shell would still expand it.
+function roleEmail(role, { dir, wsl, env, prefix, config, author }, deadline) {
+  const angled = (text) => /<([^<>]*)>/.exec(text)?.[1];
+  const fromGit = () => {
+    // Only the identity variables of the prefix reach git: any other one could change which program the guard starts.
+    const names = Object.fromEntries(['GIT_AUTHOR_NAME', 'GIT_COMMITTER_NAME', 'EMAIL'].filter((k) => k in prefix).map((k) => [k, prefix[k]]));
+    return angled(git(dir, { ...names, ...env }, [...config, 'var', `GIT_${role}_IDENT`], [0], wsl, deadline).stdout);
+  };
+  const email = role === 'AUTHOR' && author !== null ? angled(author) : prefix[`GIT_${role}_EMAIL`] ?? fromGit();
+  if (email === undefined || /[$`]/.test(email)) throw new Error('the address cannot be told');
+  return email.trim().toLowerCase();
+}
+
+// The finding of the account rule. It never throws: a map, a git or a timeout that fails is an ask with a fixed reason, so it
+// cannot change what the other rules answer. No reason holds an address, a folder or anything read from the map.
+function accountFinding(ctx) {
+  const commits = commitsOf.get(ctx);
+  if (!commits?.length) return null;
+  const askOwner = ctx.isMain ? 'ask the owner, and quote the owner in the hatch reason.' : 'ask the orchestrator.';
+  try {
+    const accounts = readAccounts();
+    if (accounts === null) {
+      if (fs.existsSync(noticeMarker())) return null;
+      noticePending = true;
+      return { verdict: 'info', reason: 'accounts.json does not exist: the commit account check is skipped.' };
+    }
+    let ask = null;
+    for (const commit of commits) {
+      const recorded = recordedEmail(accounts, commit);
+      if (recorded === null) {
+        ask ??= { verdict: 'ask', reason: 'No entry of the account map covers this repository, so the commit account cannot be checked.', recover: ctx.isMain ? 'ask the owner which account this folder uses, then record the folder and that address in accounts.json in the guard home.' : askOwner };
+        continue;
+      }
+      // An amend or a reused commit keeps the author it had, unless the command sets a new one.
+      for (const role of commit.keepsAuthor ? ['COMMITTER'] : ['AUTHOR', 'COMMITTER']) {
+        try {
+          if (roleEmail(role, commit, ctx.deadline) !== recorded) {
+            return { verdict: 'deny', reason: "The commit's author or committer address is not the one recorded for this folder.", recover: `commit with the recorded address (user.email in the repository, no other --author or environment value), or ${askOwner}${hatchNote(ctx.isMain, 'account')}` };
+          }
+        } catch {
+          ask ??= { verdict: 'ask', reason: 'The commit address cannot be determined, so the commit account cannot be checked.', recover: `set user.name and user.email in the repository and write --author or the address literally, or ${askOwner}` };
+        }
+      }
+    }
+    return ask;
+  } catch {
+    return { verdict: 'ask', reason: 'The account map cannot be read or is not in the expected form, so the commit account cannot be checked.', recover: `fix accounts.json in the guard home (its form is in the commit-guard README), or ${askOwner}` };
+  }
+}
+
+const hatchNote = (isMain, rule) => (isMain ? ` With the owner's agreement the main thread may start the command with the line "# kaizen-allow ${rule}: <reason>".` : '');
 
 function analyze(ctx) {
   const { input, isMain } = ctx;
   deadline = ctx.deadline ?? Infinity;
   const command = typeof input.tool_input?.command === 'string' ? input.tool_input.command : '';
   const found = new Map();
+  const commits = [];
+  commitsOf.set(ctx, commits);
   let local = new Map(); // the findings of the commit being read
   const add = (rule, verdict, reason, recover, extra = {}) => {
-    const exception = isMain && verdict === 'deny' ? ` With the owner's agreement the main thread may start the command with the line "# kaizen-allow ${rule}: <reason>".` : '';
+    const exception = verdict === 'deny' ? hatchNote(isMain, rule) : '';
     if (!local.has(rule)) local.set(rule, { verdict, reason, recover: `${recover}${exception}`, ...extra });
   };
   // Merges the findings of one commit into `found`. A subject (the repository, only for SUBJECT_RULES) survives only while every
@@ -246,7 +284,7 @@ function analyze(ctx) {
     if (sub === 'init') inited = true;
     if (sub !== 'commit') continue;
     const wsl = c.wsl; // { distro } when the commit runs inside WSL: its folder is a Linux path, and every git call of ours runs there too
-    const dir = wsl ? linuxDir(dirs) : dirs.reduce((base, d) => normalizePath(d, { cwd: base }), cwd);
+    const dir = gitFolder(wsl, dirs, cwd);
     // A folder the command itself names (cd or -C) may not exist yet (`cd new && git init && git commit`): there is no repository
     // to inspect, and spawning git there would crash. The hook's own folder is not checked: if it is gone, that stays an error.
     // A Linux folder is not a Windows path, so it is not tested here: a missing one fails in git inside WSL, an error as well.
@@ -270,7 +308,7 @@ function analyze(ctx) {
     } else for (const k of ['GIT_DIR', 'GIT_INDEX_FILE', 'GIT_WORK_TREE']) if (given[k] && !/[$%`]/.test(given[k])) env[k] = normalizePath(given[k], { cwd: dir });
     // In an existing folder, every read of a repository that git init has yet to create fails with "not a git repository".
     const run = (args, okStatus) => {
-      try { return git(dir, env, args, okStatus, wsl); } catch (e) {
+      try { return git(dir, env, args, okStatus, wsl, deadline); } catch (e) {
         throw inited && /^git \S+ failed: fatal: not a git repository/.test(e.message) ? initFail() : e;
       }
     };
@@ -286,7 +324,7 @@ function analyze(ctx) {
     for (const f of o.files) {
       if (f === '-' || f === '/dev/stdin') { if (c.heredocs.length) parts.push(c.heredocs.join('')); else unreadable = true; } else {
         if (wsl) {
-          const r = inWsl(wsl.distro, ['cat', '--', f.startsWith('/') ? f : `${dir}/${f}`]);
+          const r = inWsl(wsl.distro, ['cat', '--', f.startsWith('/') ? f : `${dir}/${f}`], deadline);
           if (r.error || r.status !== 0) unreadable = true; else parts.push(r.stdout);
         } else try { parts.push(fs.readFileSync(path.resolve(dir, f), 'utf8')); } catch { unreadable = true; }
       }
@@ -348,12 +386,13 @@ function analyze(ctx) {
     const cls = tokenClass(added);
     if (cls) add('diff-secret-token', 'deny', 'A line the commit adds holds a token-shaped secret.', 'remove the secret from the added lines and rotate it if it was real.', { tokenClass: cls });
 
+    commits.push({
+      top, dir, wsl, env, prefix: c.env, config: identityConfig(c.argv, c.argv.length - rest.length - 1),
+      author: o.author, keepsAuthor: (o.amend || o.reuse.length > 0) && !o.resetAuthor && o.author === null,
+    });
+
     // ---- branch and approval ----
-    let branch = abbrev; // null: detached HEAD
-    if (abbrev === 'HEAD') {
-      const head = run(['symbolic-ref', '--short', '-q', 'HEAD'], [0, 1]);
-      branch = head.status === 0 ? head.stdout.trim() : null;
-    }
+    const branch = branchOf(run, abbrev); // null: detached HEAD
     if (PROTECTED_BRANCHES.has(branch)) fail('protected-branch', 'Commits on main, master, developer and develop are not allowed.', 'commit on a feature branch and let the owner merge.');
     if (isMain) {
       const why = approval(top, branch, wsl);
@@ -393,13 +432,20 @@ const unlessDenied = (ctx, run) => {
 };
 
 const memo = new WeakMap();
+const analysis = (ctx) => {
+  if (!memo.has(ctx)) memo.set(ctx, analyze(ctx));
+  return memo.get(ctx);
+};
 const rules = [workerRule, ...NAMES.map((name) => ({
   name,
   hatchValid: name === 'unapproved-work' ? ownerQuote : undefined,
-  check: (ctx) => unlessDenied(ctx, () => {
-    if (!memo.has(ctx)) memo.set(ctx, analyze(ctx));
-    return memo.get(ctx).get(name);
-  }),
-}))];
+  check: (ctx) => unlessDenied(ctx, () => analysis(ctx).get(name)),
+})), {
+  // Last, so the git calls of its own start after every other rule has been judged.
+  name: 'account',
+  hatchValid: accountHatch,
+  check: (ctx) => unlessDenied(ctx, () => { analysis(ctx); return accountFinding(ctx); }),
+}];
 
-runGuard({ name: 'commit-guard', rules });
+await runGuard({ name: 'commit-guard', rules });
+if (noticePending) keepNotice();

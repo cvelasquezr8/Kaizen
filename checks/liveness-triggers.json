@@ -32,6 +32,7 @@
   "hook:memcheck-hook": { "trigger": "tool_use:settings", "evidence": "runs", "maxAgeDays": 7, "evidenceSince": "2026-12-16T16:24:00Z" },
   "hook:precompact-nudge": { "trigger": "none", "evidence": "runs", "maxAgeDays": 7 },
   "hook:publish-guard": { "trigger": "tool_use:settings", "evidence": "runs", "maxAgeDays": 7, "evidenceSince": "2026-12-16T16:24:00Z" },
+  "hook:quota-guard": { "trigger": "tool_use:settings", "evidence": "runs", "maxAgeDays": 7, "evidenceSince": "2026-12-29T03:30:00Z" },
   "hook:sensitive-path-guard": { "trigger": "tool_use:settings", "evidence": "runs", "maxAgeDays": 7, "evidenceSince": "2026-12-16T16:24:00Z" },
   "hook:surface-guard": { "trigger": "tool_use:settings", "evidence": "runs", "maxAgeDays": 7, "evidenceSince": "2026-12-16T23:29:10Z" },
   "hook:task-close-check": { "trigger": "none", "evidence": "ledger:close", "maxAgeDays": 7 },

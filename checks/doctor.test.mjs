@@ -148,7 +148,9 @@ test('a healthy profile with every adapter present reports no MISSING', () => {
   w(`${p.bin}/ccstatusline${EXE}`, 'x');
   const r = run(p);
   assert.equal(r.code, 0, r.out + r.err);
-  for (const item of ['engram', 'codex', 'rtk', 'gh', 'ccstatusline', 'skill-router', 'context7', 'chrome-qa', 'ponytail', 'pi']) assert.match(line(r, item) ?? '', /^OK /, `${item}: ${r.out}`);
+  for (const item of ['engram', 'codex', 'rtk', 'gh', 'ccstatusline', 'context7', 'chrome-qa', 'ponytail', 'pi']) assert.match(line(r, item) ?? '', /^OK /, `${item}: ${r.out}`);
+  // The skill router is retired: a file left from it gets no line.
+  assert.equal(line(r, 'skill-router'), undefined, r.out);
   assert.match(line(r, 'ponytail') ?? '', /^OK ponytail: plugin enabled$/);
   assert.ok(!r.lines.some((l) => l.startsWith('MISSING')), r.out);
 });
@@ -162,7 +164,7 @@ test('missing adapters print MISSING with the fallback that applies and still ex
   assert.match(line(r, 'rtk') ?? '', /^MISSING rtk: .*none needed/);
   assert.match(line(r, 'gh') ?? '', /^MISSING gh: .*none needed/);
   assert.match(line(r, 'ccstatusline') ?? '', /^MISSING ccstatusline: .*optional/);
-  assert.match(line(r, 'skill-router') ?? '', /^MISSING skill-router: optional adapter.*by their description/);
+  assert.equal(line(r, 'skill-router'), undefined, r.out);
   assert.match(line(r, 'context7') ?? '', /^MISSING context7: .*optional/);
   assert.match(line(r, 'chrome-qa') ?? '', /^MISSING chrome-qa: .*optional/);
   assert.match(line(r, 'ponytail') ?? '', /^MISSING ponytail: .*smallest-change/);
@@ -473,16 +475,14 @@ test('a malformed hooks block is BROKEN, never a crash', () => {
   }
 });
 
-test('tools and the router must be regular files, not folders', () => {
+test('tools must be regular files, not folders', () => {
   const k = kaizenCopy();
   const p = profile(k);
   fs.rmSync(`${k}/tools/memory-fallback/memory-fallback.mjs`);
   fs.mkdirSync(`${k}/tools/memory-fallback/memory-fallback.mjs`);
-  fs.mkdirSync(`${p.claude}/skill-router/router.mjs`, { recursive: true });
   const r = run(p);
   assert.equal(r.code, 1, r.out);
   assert.match(line(r, 'tools') ?? '', /^BROKEN tools: .*memory-fallback/);
-  assert.match(line(r, 'skill-router') ?? '', /^MISSING skill-router:/);
 });
 
 const BAD_MCP = {

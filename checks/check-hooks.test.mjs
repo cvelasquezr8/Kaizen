@@ -71,7 +71,7 @@ test('a guard whose snippet entry lacks onFailure block fails, also when it is n
 
 test('a guard imported as a namespace still needs onFailure block in the snippet', () => {
   const ns = "import * as core from '../lib/guard-core.mjs';\ncore.runGuard({ name: 'demo-note', rules: [] });\n";
-  const r = run(root((d) => write(`${d}/hooks/demo-note/demo-note.mjs`, `// class: advisory - x\n${ns}`))) ;
+  const r = run(root((d) => write(`${d}/hooks/demo-note/demo-note.mjs`, ns))) ;
   assert.equal(r.code, 1, r.out);
   assert.match(r.out, /^FAIL demo-note \| snippet entry has onFailure "block"/m);
 });
@@ -117,4 +117,27 @@ test('an unreadable snippet exits 3, and nothing else is judged', () => {
     assert.match(r.out + r.err, /snippet/);
     assert.doesNotMatch(r.out, /^HOOKS OK$/m);
   }
+});
+
+test('a guard-core script with the advisory line is fail-open: it needs its test, the forced failure and a snippet entry with no onFailure', () => {
+  const header = '// class: advisory - it only saves quota, so a crash must not stop work.\n';
+  const failOpen = (change = () => {}, extra = {}) => run(root((d) => {
+    write(`${d}/hooks/demo-guard/demo-guard.mjs`, `${header}${GUARD}`);
+    write(`${d}/hooks/settings.snippet.json`, snippet(entry('demo-guard', extra), entry('demo-note')));
+    change(d);
+  }));
+  const ok = failOpen();
+  assert.equal(ok.code, 0, ok.out);
+  for (const check of ['has a test file', 'snippet entry has no onFailure', 'test has a forced-failure case']) assert.match(ok.out, new RegExp(`^PASS demo-guard \\| ${check}`, 'm'), check);
+
+  const failing = (r, check, label) => {
+    assert.equal(r.code, 1, `${label}: ${r.out}`);
+    assert.match(r.out, new RegExp(`^FAIL demo-guard \\| ${check}`, 'm'), label);
+  };
+  for (const onFailure of ['block', 'continue']) failing(failOpen(undefined, { onFailure }), 'snippet entry has no onFailure', onFailure);
+  failing(failOpen((d) => write(`${d}/hooks/settings.snippet.json`, snippet(entry('demo-note')))), 'snippet entry has no onFailure', 'not in the snippet');
+  failing(failOpen((d) => fs.rmSync(`${d}/hooks/demo-guard/demo-guard.test.mjs`)), 'has a test file', 'no test file');
+  failing(failOpen((d) => write(`${d}/hooks/demo-guard/demo-guard.test.mjs`, "import { test } from 'node:test';\ntest('x', () => {});\n")), 'test has a forced-failure case', 'no forced failure');
+  // without the line in its first lines, a guard-core script is a guard and must block on failure
+  failing(failOpen((d) => write(`${d}/hooks/demo-guard/demo-guard.mjs`, `${'// filler\n'.repeat(60)}${header}${GUARD}`)), 'snippet entry has onFailure "block"', 'late line');
 });

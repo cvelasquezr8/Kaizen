@@ -79,7 +79,8 @@ Third-party skills and agents must not go straight into `~/.claude/skills` or `~
 
 Notes:
 - Plugin skills (codex, claude-code-setup and the excluded ones) are not rows here; their plugin row in plugins.md covers them.
-- `prompt-cache-control` (~/.claude/skills/prompt-cache-control) is a third-party mod with hooks (https://github.com/davila7/claude-code-templates), not a skill: see hooks.md.
+- `prompt-cache-control` is a third-party mod with hooks (https://github.com/davila7/claude-code-templates), not a skill: see hooks.md. It is retired and not installed (checked 2026-12-28).
+- The third-party `keep` skills are not installed now (checked 2026-12-28). When a project needs one, it is installed on its own through the flow at the top of this file.
 
 ## Dependencies to rewrite
 

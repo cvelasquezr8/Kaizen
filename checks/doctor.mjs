@@ -3,7 +3,7 @@
 // Items (core, skills, skill-dirs, agents, hooks, tools) are OK or BROKEN. External tools come from the `doctor` entries of
 // tools/install/deps.json: a required one (node, git, claude-code, engram) that is absent is BROKEN, a recommended or optional
 // one is MISSING with the fallback that applies; deps.json missing or invalid is one UNKNOWN external-tools line. Adapters
-// (skill-router, ponytail, pi) are OK or MISSING; an adapter is BROKEN only when it is configured but cannot work (an MCP
+// (ponytail, pi) are OK or MISSING; an adapter is BROKEN only when it is configured but cannot work (an MCP
 // entry with no runnable command or url, a Kaizen manifest that owns paths under ~/.pi). No tool command runs.
 // Guards (hooks of the snippet registered with onFailure "block"): one line each, `OK guard-<name>: <mode>`; BROKEN when the
 // installed script is missing, fails a harmless smoke input, or Claude Code is older than 2.1.295 (it ignores onFailure);
@@ -388,11 +388,6 @@ check('tools', () => {
   return missing.length ? ['BROKEN', `missing from the Kaizen clone: ${missing.join(', ')}`] : ['OK', `${TOOLS.length} tools present`];
 });
 
-// ---- adapters: OK when present, MISSING with the fallback when absent ----
-function adapter(item, present, fallback, detail = 'present') {
-  check(item, () => (present() ? ['OK', detail] : ['MISSING', fallback]));
-}
-
 // Lowest precedence first: the user home (only with --user-home), then the home, then the project, so a later entry of the
 // same name overrides an earlier one. With --user-home two files share a name, so every file is named by its path.
 // The user home is read for presence only: its entries are started by sessions this run cannot speak for.
@@ -442,7 +437,7 @@ check('mcp-servers', () => {
   const unread = mcpFiles.filter(([, j]) => j.error).map(([name]) => `; cannot read ${name}`).join('');
   return ['OK', `${found.join(', ') || 'none'}${unread} (plugin servers are not listed)`];
 });
-adapter('skill-router', () => isFile(path.join(claude, 'skill-router', 'router.mjs')), 'optional adapter; without it Claude Code matches skills by their description');
+// ---- adapters: OK when present, MISSING with the fallback when absent ----
 // The plugin is the only source: it must be enabled in settings.json.
 check('ponytail', () => {
   if (settings.error) return ['UNKNOWN', `cannot read settings.json: ${settings.error}`];

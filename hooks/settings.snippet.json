@@ -48,6 +48,12 @@
         "hooks": [
           { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/surface-guard/surface-guard.mjs\"", "timeout": 15, "onFailure": "block" }
         ]
+      },
+      {
+        "matcher": "Agent|Task",
+        "hooks": [
+          { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/quota-guard/quota-guard.mjs\"", "timeout": 15 }
+        ]
       }
     ],
     "PostToolUse": [

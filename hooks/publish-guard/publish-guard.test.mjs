@@ -1153,3 +1153,384 @@ test('[message-forms] 200,000 characters of unclosed here-string openers cost le
     assert.ok(extra < 1000, `${quote}: ${extra} ms more`);
   }
 });
+
+// ---- local-merge: a merge or a pull of another branch into main, master, develop or developer ----
+const PROTECTED = ['main', 'master', 'develop', 'developer'];
+let mergeN = 0;
+// A repository with one commit, an origin remote with a tracking ref, a sub folder and `current` checked out (`commit: false` = unborn HEAD).
+function mergeRepo(current = 'main', { commit = true } = {}) {
+  const name = `m${++mergeN}`;
+  const dir = path.join(root, 'merge', name);
+  fs.mkdirSync(path.join(dir, 'sub'), { recursive: true });
+  gitIn(dir, 'init', '-q', '-b', commit ? 'main' : current);
+  gitIn(dir, 'remote', 'add', 'origin', KZ_URL);
+  if (commit) {
+    gitIn(dir, '-c', 'user.name=x', '-c', 'user.email=x@example.com', '-c', 'commit.gpgsign=false', 'commit', '-q', '--allow-empty', '-m', 'chore: init');
+    gitIn(dir, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+    gitIn(dir, 'checkout', '-q', '-B', current);
+  }
+  return `${treeDir}/merge/${name}`;
+}
+const ON = Object.fromEntries(PROTECTED.map((b) => [b, mergeRepo(b)]));
+const MAIN = ON.main;
+const FEAT = mergeRepo('feat/x');
+const approvedFor = (repo, branch = 'main', until = '2999-12-31') => ({ repo, branch, plan: 'plan.md', until });
+const inFeat = { cwd: FEAT };
+
+// publish-guard in enforce mode (mode: null writes no config, so log mode) in a fresh home; `approved` = the approved-work list, `rules` = per-rule modes.
+function merge(command, { cwd = MAIN, approved, rules, mode = 'enforce', ...opts } = {}) {
+  const home = fs.mkdtempSync(path.join(root, 'home-'));
+  if (approved !== undefined) {
+    fs.mkdirSync(path.join(home, 'state'), { recursive: true });
+    fs.writeFileSync(path.join(home, 'state', 'approved-work.json'), typeof approved === 'string' ? approved : JSON.stringify(approved));
+  }
+  if (rules) fs.writeFileSync(path.join(home, 'guards.json'), JSON.stringify({ guards: { 'publish-guard': { mode, rules } }, allow: [] }));
+  return send(command, { home, cwd, mode: rules ? null : mode, ...opts });
+}
+const rowsOf = (r) => r.log.map((l) => `${l.rule}:${l.verdict}`).join(',');
+// '' when the call got exactly this verdict, from local-merge alone ('none': no output and no local-merge or budget row)
+function answered(r, verdict) {
+  if (r.status !== 0) return `exit ${r.status}: ${r.stderr.trim()}`;
+  const got = r.decision?.permissionDecision ?? 'none';
+  if (got !== verdict) return `expected ${verdict}, got ${got} (rows ${rowsOf(r)})`;
+  if (verdict === 'none') return r.stdout === '' && !r.log.some((l) => l.rule === 'local-merge' || l.rule === 'guard-budget') ? '' : `output ${r.stdout}, rows ${rowsOf(r)}`;
+  return rowsOf(r) === `local-merge:${verdict}` ? '' : `rows ${rowsOf(r)}`;
+}
+// Every case ([command, options] or a command) gets `verdict`; `common` applies to all of them.
+function every(verdict, cases, common = {}, run = merge) {
+  const bad = [];
+  for (const c of cases) {
+    const [command, opts = {}] = Array.isArray(c) ? c : [c];
+    const problem = answered(run(command, { ...common, ...opts }), verdict);
+    if (problem) bad.push(`${command} -> ${problem}`);
+  }
+  assert.deepEqual(bad, []);
+}
+
+test('[local-merge] a merge into main, master, develop or developer is denied, with a fixed reason and a Recover line', () => {
+  every('deny', PROTECTED.map((b) => ['git merge feat/x', { cwd: ON[b] }]));
+  const first = merge('git merge feat/x').decision.permissionDecisionReason;
+  const second = merge('git merge topic-zz', { cwd: ON.develop }).decision.permissionDecisionReason;
+  assert.equal(first, second, 'the reason never depends on the command, the folder or the branch');
+  assert.match(first, /Recover: .*kaizen-allow local-merge: "/);
+});
+
+test('[local-merge] a subagent is denied and told to ask the orchestrator, not to use the hatch', () => {
+  const r = merge('git merge feat/x', { agent: 'worker' });
+  assert.equal(answered(r, 'deny'), '');
+  assert.match(r.decision.permissionDecisionReason, /Recover: .*orchestrator/);
+  assert.ok(!r.decision.permissionDecisionReason.includes('kaizen-allow'));
+});
+
+test('[local-merge] a merge into any other branch, or into a detached HEAD, passes', () => {
+  const detached = mergeRepo('main');
+  gitIn(detached, 'checkout', '-q', '--detach');
+  every('none', [['git merge main', inFeat], ['git pull origin main', inFeat], ['git merge feat/x', { cwd: mergeRepo('main2') }], ['git merge feat/x', { cwd: mergeRepo('feature/main') }],
+    ['git merge feat/x', { cwd: mergeRepo('release') }], ['git merge feat/x', { cwd: detached }]]);
+});
+
+test('[local-merge] the first commit of a repository counts: a merge into an unborn main is denied', () => {
+  every('deny', ['git merge feat/x'], { cwd: mergeRepo('main', { commit: false }) });
+});
+
+test('[local-merge] an earlier checkout or switch of the same line says which branch the merge lands on', () => {
+  every('deny', ['git checkout main && git merge feat/x', 'git switch main; git merge feat/x', 'git checkout -q master && git merge feat/x', 'git checkout -b develop && git merge feat/x',
+    'git switch -c developer && git merge feat/x', `git -C ${FEAT} checkout main && git -C ${FEAT} merge feat/x`, 'git checkout main && git pull origin feat/x'], inFeat);
+  every('none', ['git switch -c x && git merge main', 'git checkout -b x && git merge main', 'git checkout feat/x && git merge main', 'git switch feat/x; git merge main', 'git checkout main && git switch feat/x && git merge main']);
+  // a switch in another folder moves nothing here, and a checkout of paths switches no branch
+  every('none', [`git -C ${mergeRepo('feat/x')} checkout main && git merge feat/x`, 'git checkout main -- a.txt && git merge feat/x'], inFeat);
+  every('deny', [`git -C ${FEAT} checkout x && git merge feat/x`]);
+});
+
+test('[local-merge] the folder is the one the command names: cd, pushd and the -C chain', () => {
+  const base = path.posix.basename(MAIN);
+  every('deny', [`cd ${MAIN} && git merge feat/x`, `pushd ${MAIN}; git merge feat/x`, `git -C ${MAIN} merge feat/x`, `cd ${treeDir}/merge && git -C ${base} merge feat/x`,
+    `git -C ${treeDir} -C merge/${base} merge feat/x`, `git -C ${MAIN}/sub merge feat/x`, ['git merge feat/x', { cwd: `${MAIN}/sub` }]], inFeat);
+  every('none', [`cd ${FEAT} && git merge main`, `git -C ${FEAT} merge main`]);
+});
+
+test('[local-merge] every form that names something to merge is a finding', () => {
+  every('deny', ['git merge --ff-only feat/x', 'git merge --no-ff feat/x', 'git merge --squash feat/x', 'git merge --no-ff -m "bring the work in" feat/x', 'git merge -s ours feat/x',
+    'git merge -X theirs feat/x', 'git merge --strategy=recursive feat/x', 'git merge origin/develop', 'git merge wip/main', 'git merge develop@{u}', 'git merge origin/main feat/x',
+    'git -c core.editor=true merge feat/x', 'git.exe merge feat/x', 'git status && git merge feat/x', 'echo $(git merge feat/x)', ['git merge origin/main', { cwd: ON.develop }]]);
+});
+
+test('[local-merge] abort, continue, quit, a merge with no ref, the own remote copy and other commands pass', () => {
+  every('none', ['git merge --abort', 'git merge --continue', 'git merge --quit', 'git merge', 'git merge --no-ff', 'git merge -m "sync"', 'git merge -s ours',
+    'git merge origin/main', 'git merge --ff-only origin/main', 'git merge @{u}', 'git merge @{upstream}', 'git merge main@{u}', ['git merge origin/develop', { cwd: ON.develop }],
+    'git merge-base main feat/x', 'git mergetool', 'git log --grep merge', 'git commit -m "git merge feat/x later"', 'echo git merge feat/x', 'git subtree merge --prefix=x feat/x']);
+});
+
+test('[local-merge] a pull of another branch into a protected branch is denied; a plain pull and a pull of the same branch pass', () => {
+  every('deny', ['git pull origin feature', 'git pull --ff-only origin feature', 'git pull --no-rebase origin feature', 'git pull --rebase origin feature', 'git -c pull.ff=only pull origin feat/x']);
+  every('none', ['git pull', 'git pull origin', 'git pull origin main', 'git pull --ff-only origin main', 'git pull --rebase', 'git pull --ff-only', 'git pull --strategy ours origin main', ['git pull origin feature', inFeat]]);
+});
+
+test('[local-merge] PowerShell, bash -c and powershell -Command are read', () => {
+  every('deny', ['git merge feat/x', '& git merge feat/x', 'git pull origin feature', 'powershell -Command "git merge feat/x"',
+    [`Set-Location ${MAIN}; git merge feat/x`, inFeat], ['git checkout main; git merge feat/x', inFeat]], PS);
+  every('deny', ['bash -c "git merge feat/x"', [`bash -c "cd ${MAIN} && git merge feat/x"`, inFeat]]);
+  every('none', ['git merge origin/main', "git merge '@{u}'", 'git merge --abort'], PS);
+});
+
+// ---- through wsl: a fake wsl (KAIZEN_GUARD_WSL) maps the Linux paths onto the temporary tree and logs each call ----
+const wslLog = path.join(root, 'fake-wsl.log');
+const fakeWsl = path.join(root, 'fake-wsl.mjs');
+fs.writeFileSync(fakeWsl, `import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+const args = process.argv.slice(2);
+let i = 0;
+let distro = null;
+if (args[i] === '-d') { distro = args[i + 1]; i += 2; }
+const argv = args.slice(i + 1);
+fs.appendFileSync(${JSON.stringify(wslLog)}, JSON.stringify({ distro, argv }) + '\\n');
+// a folder named /slow stands for a git that does not answer in time
+if (argv.includes('/slow')) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60000);
+const mapped = argv.map((a) => (/^\\/(?!\\/)/.test(a) ? ${JSON.stringify(treeDir)} + a : a));
+const r = spawnSync(mapped[0], mapped.slice(1), { stdio: ['inherit', 'pipe', 'inherit'] });
+process.stdout.write((r.stdout ?? Buffer.alloc(0)).toString('utf8').replace(new RegExp(${JSON.stringify(reEscape(treeDir))}, 'gi'), ''));
+process.exit(r.status ?? 1);
+`);
+const lx = (repo) => repo.slice(treeDir.length); // the repository as the fake Linux side names it
+const unc = (repo) => `//wsl.localhost/Ubuntu${lx(repo)}`;
+const wslCalls = () => (fs.existsSync(wslLog) ? fs.readFileSync(wslLog, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
+const wslMerge = (command, opts = {}) => {
+  fs.writeFileSync(wslLog, '');
+  return merge(command, { ...opts, env: { KAIZEN_GUARD_TEST: '1', KAIZEN_GUARD_WSL: fakeWsl, ...opts.env } });
+};
+const WSL = 'MSYS_NO_PATHCONV=1 wsl -d Ubuntu --exec git';
+
+test('[local-merge][wsl] a merge through wsl --exec is judged by the branch read inside wsl', () => {
+  const r = wslMerge(`${WSL} -C ${lx(MAIN)} merge feat/x`);
+  assert.equal(answered(r, 'deny'), '');
+  const calls = wslCalls();
+  assert.ok(calls.length && calls.every((c) => c.distro === 'Ubuntu' && c.argv[0] === 'git'), JSON.stringify(calls));
+  every('deny', [`wsl --exec git -C ${lx(MAIN)} merge feat/x`, [`wsl -d Ubuntu --exec git -C ${lx(MAIN)} pull origin feat/x`, PS],
+    `${WSL} -C ${lx(FEAT)} checkout main && ${WSL} -C ${lx(FEAT)} merge feat/x`], inFeat, wslMerge);
+  // a checkout on the Windows side moves nothing inside wsl
+  every('none', [`${WSL} -C ${lx(FEAT)} merge main`, [`${WSL} -C ${lx(MAIN)} merge origin/main`], `git checkout main && ${WSL} -C ${lx(FEAT)} merge main`], inFeat, wslMerge);
+});
+
+test('[local-merge][wsl] a wsl repository is opened only by an entry that names it as //wsl.localhost/<distro>/<path>', () => {
+  const cmd = `${WSL} -C ${lx(MAIN)} merge feat/x`;
+  every('none', [cmd], { approved: [approvedFor(unc(MAIN))] }, wslMerge);
+  every('deny', [[cmd, { approved: [approvedFor(MAIN)] }], [cmd, { approved: [approvedFor(unc(MAIN), 'develop')] }],
+    [`wsl --exec git -C ${lx(MAIN)} merge feat/x`, { approved: [approvedFor(unc(MAIN))] }]], {}, wslMerge);
+});
+
+test('[local-merge][wsl] a folder that cannot be read inside wsl is an ask, never a refusal', () => {
+  every('ask', [`${WSL} merge feat/x`, `${WSL} -C relative/dir merge feat/x`, `${WSL} -C '$HOME/x' merge feat/x`, `${WSL} -C /no-such-folder merge feat/x`,
+    [`${WSL} -C ${lx(MAIN)} merge feat/x`, { env: { WSLENV: 'GIT_DIR/u' } }]], {}, wslMerge);
+});
+
+test('[local-merge] an approved-work entry for the repository and the protected branch opens it', () => {
+  const approved = [approvedFor(MAIN), approvedFor(FEAT)];
+  every('none', ['git merge feat/x', 'git pull origin feature', ['git merge feat/x', { cwd: `${MAIN}/sub` }], ['git checkout main && git merge feat/x', inFeat],
+    ['git merge feat/x', { agent: 'worker' }]], { approved });
+});
+
+test('[local-merge] an expired entry, one for another branch or repository, or one that opens only one of two merges leaves the deny', () => {
+  every('deny', [['git merge feat/x', { approved: [approvedFor(MAIN, 'main', '2000-01-01')] }], ['git merge feat/x', { approved: [approvedFor(MAIN, 'develop')] }],
+    ['git merge feat/x', { approved: [approvedFor(FEAT)] }], ['git merge feat/x', { approved: [] }],
+    [`git -C ${MAIN} merge feat/x && git -C ${ON.develop} merge feat/x`, { approved: [approvedFor(MAIN)] }]]);
+});
+
+test('[local-merge] an approved-work list that cannot be read is an ask', () => {
+  every('ask', [['git merge feat/x', { approved: '{' }], ['git merge feat/x', { approved: '{}' }]]);
+});
+
+test('[local-merge] the hatch opens it only with the owner words in quotes, and only for the main thread', () => {
+  const r = merge('# kaizen-allow local-merge: "si, mergea la rama"\ngit merge feat/x');
+  assert.deepEqual([r.status, r.stdout], [0, '']);
+  assert.ok(r.log.some((l) => l.rule === 'local-merge' && l.verdict === 'allow' && l.hatch), rowsOf(r));
+  every('deny', ['# kaizen-allow local-merge: the owner said so\ngit merge feat/x', '# kaizen-allow local-merge: ""\ngit merge feat/x', '# kaizen-allow push: "merge it"\ngit merge feat/x',
+    ['# kaizen-allow local-merge: "merge it"\ngit merge feat/x', { agent: 'worker' }], ['# kaizen-allow local-merge: "merge it"\ngit merge feat/x', { agent: 'main' }]]);
+});
+
+test('[local-merge] a variable or substitution that hides the ref, the branch or the folder is an ask', () => {
+  every('ask', ['git merge $BRANCH', 'git merge "$BRANCH"', 'git merge $(cat branch.txt)', 'git merge `cat branch.txt`', 'git pull origin $BRANCH', 'git -C "$d" merge feat/x',
+    'cd "$d" && git merge feat/x', 'git checkout "$b" && git merge feat/x']);
+  every('ask', ['git merge $branch', 'git merge (Get-Content branch.txt)', 'git -C $d merge feat/x', 'Set-Location $d; git merge feat/x'], PS);
+  every('none', ['git -C "$d" merge --abort']);
+  const reason = (name) => merge(`git merge $${name}`).decision?.permissionDecisionReason;
+  assert.equal(reason('FIRST_REF'), reason('OTHER_REF'), 'a fixed reason');
+  assert.ok(!String(reason('OTHER_REF')).includes('OTHER_REF'));
+});
+
+test('[local-merge] on a branch that is not protected a hidden ref says nothing: the branch is read first', () => {
+  every('none', ['git merge $BRANCH', 'git merge "$(cat branch.txt)"', 'git pull origin $BRANCH', ['git merge $branch', PS], ['git merge (Get-Content branch.txt)', PS]], inFeat);
+});
+
+test('[local-merge] --git-dir and --work-tree name the repository, and a message the first reading misreads hides no merge', () => {
+  every('deny', [`git --git-dir=${MAIN}/.git --work-tree=${MAIN} merge feat/x`, `git --git-dir ${MAIN}/.git --work-tree ${MAIN} merge feat/x`], inFeat);
+  every('deny', ["git commit -m $'don\\'t stop'; git merge feat/x"]);
+  every('ask', ['git --git-dir="$d" merge feat/x'], inFeat);
+  every('ask', [`${WSL} -C ${lx(MAIN)} --git-dir=/x/.git merge feat/x`], {}, wslMerge);
+});
+
+test('[local-merge] a checkout of a path switches no branch, a switch to the previous branch is an ask, and option values are not refs', () => {
+  every('deny', ['git checkout . && git merge feat/x', 'git checkout ./a.txt && git merge feat/x', 'git merge -qm "sync" feat/x', 'git pull --depth 1 origin feature']);
+  every('ask', ['git switch - && git merge feat/x', 'git checkout - && git merge feat/x'], inFeat);
+  every('none', ['git pull --depth 1 origin main', 'git checkout --detach && git merge feat/x', 'git checkout -t origin/topic && git merge main', 'git merge -F msg.txt', 'git merge --into-name main']);
+});
+
+test('[local-merge] a git that fails or cannot run is an ask, never an error exit', () => {
+  const plain = path.join(root, 'merge', 'not-a-repo');
+  fs.mkdirSync(plain, { recursive: true });
+  every('ask', [['git merge feat/x', { cwd: `${treeDir}/merge/not-a-repo` }], `git -C ${treeDir}/merge/no-such-folder merge feat/x`, ['git merge feat/x', { env: { [pathKey]: noGitDir } }]]);
+});
+
+test('[local-merge] a git.exe planted in the repository folder never runs', { skip: process.platform !== 'win32' }, () => {
+  const repo = mergeRepo('main');
+  const marker = path.join(root, 'planted-merge.txt').replace(/\\/g, '/');
+  const trap = path.join(root, 'planted-merge.cjs').replace(/\\/g, '/');
+  try { fs.linkSync(process.execPath, `${repo}/git.exe`); } catch { fs.copyFileSync(process.execPath, `${repo}/git.exe`); }
+  // the planted program is node: this preload writes the marker only when it runs under the name git.exe
+  fs.writeFileSync(trap, `if (/[\\\\/]git\\.exe$/i.test(process.execPath)) require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'ran');\n`);
+  const r = merge('git merge feat/x', { cwd: repo, env: { NODE_OPTIONS: `--require "${trap}"`, NoDefaultCurrentDirectoryInExePath: undefined } });
+  assert.equal(fs.existsSync(marker), false, 'the planted program ran');
+  assert.equal(answered(r, 'deny'), '', 'the real git answered');
+});
+
+test('[local-merge] a git that times out is an ask within the budget, and the other rules still answer', () => {
+  every('ask', [`${WSL} -C /slow merge feat/x`, `${WSL} -C /slow merge a; ${WSL} -C /slow merge b; ${WSL} -C /slow merge c`], {}, wslMerge);
+  const r = wslMerge(`${WSL} -C /slow merge feat/x; git push`);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.decision?.permissionDecision, 'deny');
+  assert.ok(r.log.some((l) => l.rule === 'push' && l.verdict === 'deny') && !r.log.some((l) => l.rule === 'guard-budget'), rowsOf(r));
+});
+
+test('[local-merge] log mode answers nothing and logs would-deny or would-ask, without the branch or the folder', () => {
+  // without guards.json the whole guard logs; with the rule entry only this rule does
+  for (const opts of [{ mode: null }, { rules: { 'local-merge': 'log' } }]) {
+    for (const [command, verdict] of [['git merge feat/secret-zz', 'would-deny'], ['git merge $BRANCH', 'would-ask']]) {
+      const r = merge(command, opts);
+      assert.deepEqual([r.status, r.stdout, rowsOf(r)], [0, '', `local-merge:${verdict}`], `${command} ${r.stderr}`);
+      assert.ok(!JSON.stringify(r.log).includes('secret-zz') && !JSON.stringify(r.log).includes('/merge/'));
+    }
+  }
+  assert.equal(merge('git push', { rules: { 'local-merge': 'log' } }).decision?.permissionDecision, 'deny', 'the other rules keep the guard mode');
+});
+
+test('[local-merge] the other rules of the line keep their answers next to it', () => {
+  const r = merge('git merge feat/x && git push origin main:main', { mode: null });
+  assert.deepEqual([r.status, r.stdout], [0, '']);
+  assert.deepEqual(r.log.map((l) => `${l.rule}:${l.verdict}`).sort(), ['local-merge:would-deny', 'push:would-deny']);
+});
+
+test('[local-merge] in a worker pane the worker rule alone decides', () => {
+  for (const command of ['git merge feat/x', '# kaizen-allow local-merge: "merge it"\ngit merge feat/x']) {
+    const r = merge(command, { env: { KAIZEN_ROLE: 'worker' } });
+    assert.equal(r.decision?.permissionDecision, 'deny', command);
+    assert.deepEqual([...new Set(r.log.map((l) => l.rule))], ['worker-role'], command);
+  }
+});
+
+test('[local-merge] a line with no git merge or git pull starts no git process', () => {
+  const trace = path.join(root, 'merge-git-trace.log');
+  const env = { GIT_TRACE: trace.replace(/\\/g, '/') };
+  for (const command of ['git status', 'git log --grep merge', 'git commit -m "git merge later"', 'echo git merge x', 'git merge-base main feat/x', 'git checkout main', 'git switch -c x', `cd ${MAIN} && git fetch origin`]) {
+    assert.equal(answered(merge(command, { env }), 'none'), '', command);
+    assert.ok(!fs.existsSync(trace), command);
+  }
+  merge('git merge feat/x', { env });
+  assert.ok(fs.existsSync(trace), 'the trace does see the git calls of a merge');
+  for (const command of [`${WSL} -C ${lx(MAIN)} status`, `${WSL} -C ${lx(FEAT)} checkout main`]) {
+    wslMerge(command);
+    assert.deepEqual(wslCalls(), [], command);
+  }
+});
+
+test('[local-merge] a checkout counts for the same folder however the line or the hook input spells it', () => {
+  const win = (p) => (process.platform === 'win32' ? p.replace(/\//g, '\\') : p);
+  every('deny', [FEAT, win(FEAT)].flatMap((cwd) => [
+    [`git checkout main && git -C ${FEAT} merge feat/x`, { cwd }],
+    [`git checkout main && cd ${FEAT} && git merge feat/x`, { cwd }],
+    [`git -C ${FEAT} checkout main && git merge feat/x`, { cwd }]]));
+  every('none', [MAIN, win(MAIN)].flatMap((cwd) => [
+    [`git checkout feat/x && cd ${MAIN} && git merge main`, { cwd }],
+    [`git -C ${MAIN} switch feat/x && git merge main`, { cwd }]]));
+});
+
+test('[local-merge][wsl] a folder inside wsl with and without a trailing slash is one folder', () => {
+  every('deny', [`${WSL} -C ${lx(FEAT)} checkout main && ${WSL} -C ${lx(FEAT)}/ merge feat/x`, `${WSL} -C ${lx(FEAT)}/ checkout main && ${WSL} -C ${lx(FEAT)} merge feat/x`], inFeat, wslMerge);
+  every('none', [`${WSL} -C ${lx(MAIN)} switch -c new && ${WSL} -C ${lx(MAIN)}/ merge feat/x`], {}, wslMerge);
+});
+
+test('[local-merge] a bundled or glued option that creates a branch is read', () => {
+  every('none', ['git checkout -qb foo origin/main && git merge feat/x', 'git switch -qc foo origin/main && git merge feat/x', 'git switch --create=foo && git merge feat/x',
+    'git checkout -bfix && git merge feat/x', 'git checkout -qb fix main && git merge feat/x', 'git switch --force-create=fix && git merge feat/x', 'git checkout --orphan=fix && git merge feat/x']);
+  every('deny', ['git checkout -qB main origin/main && git merge feat/x', 'git checkout -bdevelop && git merge feat/x', 'git checkout -qb develop feat/x && git merge feat/x',
+    'git switch -cdevelop && git merge feat/x', 'git switch -qC main feat/x && git merge feat/x', 'git switch --create=develop && git merge feat/x', 'git switch --force-create=main && git merge feat/x',
+    'git checkout --orphan=master && git merge feat/x'], inFeat);
+  every('ask', ['git checkout -b$name && git merge feat/x', 'git switch --create="$name" && git merge feat/x'], inFeat);
+});
+
+test('[local-merge] an option value that reads --abort hides no merge', () => {
+  every('deny', ['git merge -m --abort feat/x', 'git merge -m "--quit" feat/x', 'git merge feat/x -m --continue', 'git merge --message --abort feat/x', 'git merge -qm --quit feat/x',
+    'git merge -- --abort']);
+  every('none', ['git merge -m "sync" --abort', 'git merge --no-edit --continue']);
+});
+
+test('[local-merge] a pull whose only operand the shell expands is an ask on a protected branch', () => {
+  const sh = ['git pull $args', 'git pull "$ref"', 'git pull $(cat x.txt)', 'git pull `cat x.txt`', 'git pull --rebase $args'];
+  const ps = ['git pull $args', 'git pull @args', 'git pull --ff-only @params', 'git pull (Get-Content x.txt)', 'git pull @(gc x.txt)'];
+  every('ask', sh);
+  every('ask', [...ps, 'git pull origin @args', 'git merge @args'], PS);
+  every('none', sh, inFeat);
+  every('none', ps, { ...inFeat, ...PS });
+  every('none', ['git pull --depth $n', 'git pull --depth $n origin']);
+});
+
+test('[local-merge] a cd in a subshell or an inner shell moves the folder only for the commands inside it', () => {
+  // from a feature branch, a cd to a repository on main stays inside
+  every('none', [`(cd ${MAIN} && git status); git merge feat/x`, `(cd ${MAIN}) && git merge feat/x`, `(cd ${MAIN}; git log) || git merge feat/x`, `out=$(cd ${MAIN} && git log -1); git merge feat/x`,
+    `echo "$(cd ${MAIN}; git log -1)" && git merge feat/x`, `bash -c "cd ${MAIN} && git status"; git merge feat/x`, `bash -c "cd ${MAIN}"; bash -c "git merge feat/x"`,
+    `echo $(cd ${MAIN}) $(git merge feat/x)`, `cd ${MAIN} | cat; git merge feat/x`, `echo x | cd ${MAIN}; git merge feat/x`, `cd ${MAIN} & git merge feat/x`], inFeat);
+  // and from main, a cd to a feature branch does not hide the merge after it
+  every('deny', [`(cd ${FEAT} && git status); git merge feat/x`, `x=$(cd ${FEAT}); git merge feat/x`, `bash -c "cd ${FEAT}"; git merge feat/x`]);
+  every('deny', [`(cd ${MAIN} && git merge feat/x)`, `(cd ${MAIN}; git log | head -1; git merge feat/x)`, `(cd ${MAIN} && echo $(git merge feat/x))`, `echo $(cd ${MAIN} && git merge feat/x)`,
+    `bash -c "cd ${MAIN}; git merge feat/x"`, `cd ${MAIN} && echo $(git merge feat/x)`, `cd ${MAIN} && bash -c "git merge feat/x"`, `eval "cd ${MAIN}" && git merge feat/x`], inFeat);
+  // PowerShell: $( ) runs in the shell itself, so its cd stays; a second powershell is its own shell
+  every('deny', [`$x = $(cd ${MAIN}); git merge feat/x`], { ...inFeat, ...PS });
+  every('none', [`powershell -Command "cd ${MAIN}"; git merge feat/x`], { ...inFeat, ...PS });
+});
+
+test('[local-merge] a switch to - goes back to what the folder was on before the last switch of the line', () => {
+  every('none', ['git checkout main && git pull && git checkout - && git merge main', 'git switch main && git switch - && git merge main', 'git switch -c x && git switch - && git switch - && git merge main'], inFeat);
+  every('deny', ['git checkout main && git checkout feat/x && git checkout - && git merge feat/x', 'git checkout main && git checkout - && git checkout - && git merge feat/x'], inFeat);
+  every('deny', ['git switch -c x && git switch - && git merge x']);
+  every('ask', ['git checkout $b && git checkout main && git checkout - && git merge feat/x', `git -C ${MAIN} checkout x && git checkout - && git merge feat/x`], inFeat);
+});
+
+test('[local-merge] a pull is judged by the source of its refspec, and full ref names are read', () => {
+  every('deny', ['git pull origin feature:main', 'git pull origin +feature:main']);
+  every('none', ['git pull origin main:main', 'git pull origin +main', 'git pull origin refs/heads/main', 'git merge refs/remotes/origin/main', 'git merge remotes/origin/main']);
+});
+
+test('[local-merge] a deny outweighs an ask of the same line', () => {
+  every('deny', ['git merge $BRANCH; git merge feat/x', 'git merge $BRANCH feat/x', 'git merge feat/x $BRANCH']);
+});
+
+test('[local-merge] a tracking checkout and a created branch with a start point say where the merge lands', () => {
+  every('deny', ['git checkout -t origin/main && git merge feat/x', 'git checkout --track origin/develop && git merge feat/x',
+    'git checkout -B main origin/main && git merge feat/x', 'git switch -C main HEAD && git merge feat/x',
+    'git checkout -b develop origin/main && git merge feat/x', 'git switch --create develop HEAD && git merge feat/x'], inFeat);
+});
+
+test('[local-merge] the GIT_DIR prefix, an absolute folder after an unknown cd, and --strategy as two words', () => {
+  every('deny', [`GIT_DIR=${MAIN}/.git GIT_WORK_TREE=${MAIN} git merge feat/x`, `cd "$d" && cd ${MAIN} && git merge feat/x`, `cd "$d" && git -C ${MAIN} merge feat/x`], inFeat);
+  every('ask', ['cd "$d" && git -C sub merge feat/x']);
+  every('none', ['git merge --strategy ours', 'git merge -X theirs --strategy-option ours']);
+});
+
+test('[local-merge] the git queries share 8 seconds and leave the last 3 of the budget', () => {
+  const slow = (command, env = {}) => {
+    const home = fs.mkdtempSync(path.join(root, 'home-'));
+    const r = send(command, { home, cwd: MAIN, mode: 'enforce', env: { KAIZEN_GUARD_TEST: '1', KAIZEN_GUARD_WSL: fakeWsl, ...env } });
+    assert.equal(answered(r, 'ask'), '');
+    return JSON.parse(fs.readFileSync(path.join(home, 'logs', 'runs.jsonl'), 'utf8').trim()).ms;
+  };
+  assert.ok(slow(`${WSL} -C /slow merge a; ${WSL} -C /slow merge b`) < 10000, 'shared cap');
+  assert.ok(slow(`${WSL} -C /slow merge a`, { KAIZEN_GUARD_BUDGET_MS: '6000' }) < 5500, 'reserve');
+});

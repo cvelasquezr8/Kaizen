@@ -363,3 +363,36 @@ test("the danger-guard row names every rule that is enforced as shipped", () => 
   // process-kill is enforced in danger-guard.mjs itself, so guards.default.json does not list it.
   assert.deepEqual((listed.match(/[a-z]+(-[a-z]+)+/g) ?? []).sort(), [...shipped, "process-kill"].sort());
 });
+
+// A crash of the quota stop must let the launch go on, so its entry has no onFailure.
+test("quota-guard is wired on agent launches, lets a launch go on when it fails, and ships in log mode", () => {
+  const groups = snippet.hooks.PreToolUse.filter((g) => g.hooks.some((h) => hookDir(h.command) === "quota-guard"));
+  assert.deepEqual(groups, [{ matcher: "Agent|Task", hooks: [{ type: "command", command: 'node "<KAIZEN_HOME>/hooks/quota-guard/quota-guard.mjs"', timeout: 15 }] }]);
+  assert.deepEqual(guardModes["quota-guard"], { mode: "log" });
+});
+
+// publish-guard ships in enforce, so a new rule of it only logs when it has its own entry.
+test("the local-merge rule ships in log mode by its own entry", () => {
+  assert.deepEqual(guardModes["publish-guard"], { mode: "enforce", rules: { "local-merge": "log" } });
+});
+
+test("the rows of the guards name the rules that only log", () => {
+  assert.match(rowFor(catalogRows, "publish-guard").join(" "), /local-merge/);
+  assert.match(rowFor(catalogRows, "commit-guard").join(" "), /`account`/);
+});
+
+const rowNamed = (file, name) => read(`catalog/${file}.md`).split(/\r?\n/).filter((l) => l.startsWith("|")).map((l) => trim(l).split(/\s\|\s/).map((c) => c.trim())).find((r) => r[0] === `\`${name}\``);
+
+for (const [file, name, decision] of [
+  ["hooks", "skill-router", "exclude"],
+  ["hooks", "prompt-cache-control", "exclude"],
+  ["agents", "gentle-ai-worker", "replace"],
+  ["agents", "gentle-ai-verify", "replace"],
+]) {
+  test(`${name} is retired: its row says ${decision} and holds no install step`, () => {
+    const row = rowNamed(file, name);
+    assert.ok(row, `catalog/${file}.md keeps the row`);
+    assert.equal(row[5], decision);
+    assert.doesNotMatch(row.join(" "), /installed copy is|brew install|go install|npx |install\.sh/i);
+  });
+}

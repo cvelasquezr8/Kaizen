@@ -557,7 +557,7 @@ test('R1a: the shipped map sets evidenceSince only on the census components', ()
   const WAVE = '2026-12-16T16:24:00Z';
   const expected = Object.fromEntries([
     ...['codex-guard', 'commit-guard', 'danger-guard', 'install-gate', 'memcheck-hook', 'publish-guard', 'sensitive-path-guard', 'watchdog-auto-start'].map((h) => [`hook:${h}`, WAVE]),
-    ['tool:watchdog', WAVE], ['mod:item-tasks', '2026-12-16T16:23:14Z'],['hook:surface-guard', '2026-12-16T23:29:10Z'],
+    ['tool:watchdog', WAVE], ['mod:item-tasks', '2026-12-16T16:23:14Z'],['hook:surface-guard', '2026-12-16T23:29:10Z'], ['hook:quota-guard', '2026-12-29T03:30:00Z'],
   ]);
   assert.deepEqual(Object.fromEntries(Object.entries(map).filter(([, s]) => s.evidenceSince !== undefined).map(([id, s]) => [id, s.evidenceSince])), expected);
 });
