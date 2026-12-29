@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // Runs the three cases of a Kaizen function: due (the proof is there), quiet (it is not, and the decision is the declared one)
-// and skipped (without the function's hook there is no proof). A hook case starts, on a made-up input, the hooks that the
-// wiring file names; a mod case runs the mod's own test host. Everything a case starts gets scratch folders for its home,
-// temp and guard home. No command of an input is run. See README.md in this folder.
+// and skipped (without the function's hook or rule there is no proof). A hook case starts, on a made-up input, the hooks that
+// the wiring file names; a mod case runs the mod's own test host; a command case runs a script of tools/ or checks/.
+// Everything a case starts gets scratch folders for its home, temp and guard home. No command of an input is run.
+// See README.md in this folder.
 // Exit: 0 every case passed, 1 a case failed or a chosen function has no cases, 2 usage, unknown name or unreadable setup.
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -245,11 +246,32 @@ function refusal(cfg, s, event, vars, input) {
   return undefined;
 }
 
+// Lets a case make its files, and returns the variables it sets.
+async function prepared(cfg, entry, s, left) {
+  await inTime(cfg, left, 'files', () => entry.files?.(s));
+  return (await inTime(cfg, left, 'env', () => entry.env?.(s))) ?? {};
+}
+
+const logs = (s) => ({
+  guardLog: jsonLines(path.join(s.guardHome, 'logs', 'guards.jsonl')),
+  runLog: jsonLines(path.join(s.guardHome, 'logs', 'runs.jsonl')),
+});
+
+// Why what a case saw does not pass, or null: the proof is there when due and only then, with the declared decision, and not
+// when `without` (a hook or a rule) is left out.
+async function judged(cfg, left, s, entry, kind, seen, without, decided) {
+  const proven = Boolean(await inTime(cfg, left, 'proof', () => entry.proof(seen, s)));
+  if (kind === 'skipped') return proven ? `the proof is there without ${without}` : null;
+  const got = decided();
+  if (proven !== (kind === 'due')) return `${proven ? 'the proof is there' : 'no proof'} (decision ${got})`;
+  const want = kind === 'quiet' ? entry.expect?.quiet ?? 'allow' : entry.expect?.due;
+  return want && got !== want ? `decision ${got}, expected ${want}` : null;
+}
+
 // One case of a hook function: null when it passes, else why it failed.
 async function hookCase(cfg, entry, kind) {
   const { result, held } = await inScratch(cfg, async (s, env, left) => {
-    await inTime(cfg, left, 'files', () => entry.files?.(s));
-    const vars = (await inTime(cfg, left, 'env', () => entry.env?.(s))) ?? {};
+    const vars = await prepared(cfg, entry, s, left);
     const input = await inTime(cfg, left, 'input', () => entry.input(kind === 'skipped' ? 'due' : kind, s));
     const why = refusal(cfg, s, entry.event, vars, input);
     if (why) throw new Refused(why);
@@ -263,17 +285,52 @@ async function hookCase(cfg, entry, kind) {
     // Exit 2 is how a hook blocks or wakes; any other failure is a crash.
     const broken = results.find((r) => r.timedOut || r.error || (r.exit !== 0 && r.exit !== 2));
     if (broken) return `${broken.name}: ${ending(broken, cfg)}`;
-    const seen = {
-      hooks: results.map(({ name, exit, stdout, stderr }) => ({ name, exit, stdout, stderr })),
-      guardLog: jsonLines(path.join(s.guardHome, 'logs', 'guards.jsonl')),
-      runLog: jsonLines(path.join(s.guardHome, 'logs', 'runs.jsonl')),
-    };
-    const proven = Boolean(await inTime(cfg, left, 'proof', () => entry.proof(seen, s)));
-    if (kind === 'skipped') return proven ? `the proof is there without ${entry.removes}` : null;
-    const got = decision(entry.event, seen.hooks, seen.guardLog);
-    if (proven !== (kind === 'due')) return `${proven ? 'the proof is there' : 'no proof'} (decision ${got})`;
-    const want = kind === 'quiet' ? entry.expect?.quiet ?? 'allow' : entry.expect?.due;
-    return want && got !== want ? `decision ${got}, expected ${want}` : null;
+    const seen = { hooks: results.map(({ name, exit, stdout, stderr }) => ({ name, exit, stdout, stderr })), ...logs(s) };
+    return judged(cfg, left, s, entry, kind, seen, entry.removes, () => decision(entry.event, seen.hooks, seen.guardLog));
+  });
+  return withHeld(result, held);
+}
+
+// Why the script of a command case may not be started, or undefined: only a .mjs file of tools/ or checks/ of this checkout,
+// named by a relative path, that no `..` or link leads out of its folder.
+function scriptRefusal(cfg, command) {
+  const parts = typeof command === 'string' && !command.includes('\\') ? command.split('/') : [];
+  if (['tools', 'checks'].includes(parts[0]) && !parts.includes('..') && command.endsWith('.mjs')) {
+    const home = fs.realpathSync.native(cfg.home);
+    const file = path.join(home, command);
+    if (inside(path.join(home, parts[0]), file) && fs.statSync(file, { throwIfNoEntry: false })?.isFile()) return undefined;
+  }
+  return `the script ${command} is not a .mjs file of tools/ or checks/`;
+}
+
+// Why the arguments of a command case may not be passed on, or undefined. Only paths are judged: an absolute one, also after
+// `=`, must stay inside the scratch folder, and none may step up with `..`.
+function argumentRefusal(s, args) {
+  if (!Array.isArray(args) || !args.every((arg) => typeof arg === 'string')) return 'args did not give a list of strings';
+  for (const arg of args) {
+    if (arg.split(/[\\/=]/).includes('..')) return `the argument ${arg} has a .. part`;
+    const values = [arg, ...[...arg.matchAll(/=/g)].map((found) => arg.slice(found.index + 1))];
+    const absolute = (value) => path.win32.isAbsolute(value) || path.posix.isAbsolute(value);
+    if (values.some((value) => absolute(value) && !inside(s.root, value))) return `the argument ${arg} points outside the scratch folder`;
+  }
+  return undefined;
+}
+
+// One case of a command function: null when it passes, else why it failed. The script runs in the scratch repository and has
+// to end with the declared code, so that a crash never passes as an absent proof. The skipped case is the due one with one
+// rule left out; the command then has nothing to say, and ends as when quiet.
+async function commandCase(cfg, entry, kind) {
+  const { result, held } = await inScratch(cfg, async (s, env, left) => {
+    const vars = await prepared(cfg, entry, s, left);
+    const args = await inTime(cfg, left, 'args', () => entry.args?.(kind === 'skipped' ? 'due' : kind, s));
+    const why = refusal(cfg, s, undefined, vars) ?? argumentRefusal(s, args);
+    if (why) throw new Refused(why);
+    const skip = kind === 'skipped' ? { KAIZEN_TEST_SKIP_RULE: entry.skips } : {};
+    const r = await execute(process.execPath, [path.join(cfg.home, entry.command), ...args], { cwd: s.repo, env: { ...env, ...vars, ...skip }, timeoutMs: left() });
+    const exit = entry.exit?.[kind === 'skipped' ? 'quiet' : kind] ?? 0;
+    if (r.timedOut || r.error || r.exit !== exit) return `${path.posix.basename(entry.command, '.mjs')}: ${ending(r, cfg)}`;
+    const seen = { command: { exit: r.exit, stdout: r.stdout, stderr: r.stderr }, ...logs(s) };
+    return judged(cfg, left, s, entry, kind, seen, entry.skips, () => decision(undefined, [], seen.guardLog));
   });
   return withHeld(result, held);
 }
@@ -329,11 +386,24 @@ function modCases(cfg, entry) {
 }
 
 // Why the case is about another hook or mod than the one that serves the function: the first its contract entry lists. A mod
-// is only that folder of this checkout: the tests of another one say nothing about the shipped mod.
+// is only that folder of this checkout: the tests of another one say nothing about the shipped mod. A command case is about
+// the tool or check of its script, in any place of the entry.
 function mismatch(cfg, id, entry) {
+  const components = [cfg.functions[id].components].flat();
+  if (entry.command !== undefined) {
+    const other = ['event', 'removes', 'mod'].find((key) => entry[key] !== undefined);
+    if (other) return `a command case takes no ${other}`;
+    const wrong = scriptRefusal(cfg, entry.command);
+    if (wrong) return wrong;
+    const [top, folder] = entry.command.split('/');
+    const about = top === 'checks' ? `check:${path.posix.basename(entry.command, '.mjs')}` : `tool:${folder}`;
+    if (components.includes(about)) return undefined;
+    const listed = components.filter((component) => /^(tool|check):/.test(component)).join(', ');
+    return `the case is about ${about}, but the contract gives ${id} ${listed || 'no tool and no check'}`;
+  }
   const mod = entry.mod && slashed(entry.mod);
   const about = mod ? `mod:${path.posix.basename(mod)}` : `hook:${entry.removes}`;
-  const listed = [cfg.functions[id].components].flat().find((component) => /^(hook|mod):/.test(component));
+  const listed = components.find((component) => /^(hook|mod):/.test(component));
   if (about !== listed) return `the case is about ${about}, but the contract gives ${id} ${listed ?? 'no hook and no mod'}`;
   const folder = `skills/${listed.slice(listed.indexOf(':') + 1)}`;
   return mod && mod !== folder ? `the mod of ${id} is ${folder}, not ${entry.mod}` : undefined;
@@ -344,7 +414,8 @@ async function runOne(cfg, id) {
   const entry = cfg.entries.get(id);
   if (!entry) return { lines: [`FAIL ${id}: no cases`], passed: 0, total: KINDS.length };
   const wrong = mismatch(cfg, id, entry);
-  let run = entry.mod ? modCases(cfg, entry) : (kind) => hookCase(cfg, entry, kind);
+  const one = entry.command === undefined ? hookCase : commandCase;
+  let run = entry.mod ? modCases(cfg, entry) : (kind) => one(cfg, entry, kind);
   if (wrong) run = () => { throw new Refused(wrong); };
   const out = { lines: [], passed: 0, total: KINDS.length };
   for (const kind of KINDS) {

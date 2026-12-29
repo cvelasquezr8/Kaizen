@@ -1,4 +1,4 @@
-// Runs the runner of the function cases on stand-in hooks, wiring, contract and case files, each set in a folder of its own.
+// Runs the runner of the function cases on stand-in hooks, commands, wiring, contract and case files, each set in a folder of its own.
 // No Kaizen hook runs here, and nothing outside those folders is written.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -28,16 +28,17 @@ const json = (value) => JSON.stringify(value);
 const lines = (file) => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean) : []);
 
 // A folder that stands for a Kaizen checkout. hooks: name -> script body, run after the hook input is read into `input`.
+// scripts: path of a command in the checkout -> script body, run after its arguments are read into `args`.
 // events: event -> [{ matcher?, run: [hook name] }]. cases: set name -> { id: entry source }. contract: id -> what differs from
 // { state: 'acts', wave: 1, components: ['hook:guard'] }.
-function kit(t, { hooks = {}, events = {}, cases = {}, contract = {} } = {}) {
+function kit(t, { hooks = {}, scripts = {}, events = {}, cases = {}, contract = {} } = {}) {
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'function-tests-test-')));
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
   const at = (rel) => path.join(root, rel);
   const source = (body) => (typeof body === 'function' ? body(at) : body);
-  for (const [name, body] of Object.entries(hooks)) {
-    write(root, `hooks/${name}/${name}.mjs`, `import fs from 'node:fs';\nimport os from 'node:os';\nimport path from 'node:path';\nimport { execFileSync, spawn } from 'node:child_process';\nconst input = JSON.parse(fs.readFileSync(0, 'utf8'));\n${source(body)}\n`);
-  }
+  const script = (rel, first, body) => write(root, rel, `import fs from 'node:fs';\nimport os from 'node:os';\nimport path from 'node:path';\nimport { execFileSync, spawn } from 'node:child_process';\n${first}\n${source(body)}\n`);
+  for (const [name, body] of Object.entries(hooks)) script(`hooks/${name}/${name}.mjs`, `const input = JSON.parse(fs.readFileSync(0, 'utf8'));`, body);
+  for (const [rel, body] of Object.entries(scripts)) script(rel, 'const args = process.argv.slice(2);', body);
   const command = (name) => ({ type: 'command', command: `node "<KAIZEN_HOME>/hooks/${name}/${name}.mjs"`, timeout: 15 });
   const wiring = Object.fromEntries(Object.entries(events).map(([event, groups]) => [event, groups.map(({ matcher, run }) => ({ matcher, hooks: run.map(command) }))]));
   const functions = {};
@@ -154,18 +155,12 @@ const snapshot = (dir) => fs.readdirSync(dir, { recursive: true }).sort().map((r
   return fs.statSync(file).isDirectory() ? `${rel}/` : `${rel} ${fs.readFileSync(file).toString('base64')}`;
 });
 
-test('a hook runs in scratch folders and a scratch repository, and the folder that stands for the real home does not change', async (t) => {
-  const k = kit(t, {
-    hooks: {
-      guard: `const git = (...args) => execFileSync('git', args, { encoding: 'utf8' });
-const folders = { home: os.homedir(), temp: os.tmpdir(), config: process.env.CLAUDE_CONFIG_DIR, guardHome: process.env.KAIZEN_GUARD_HOME, appData: process.env.APPDATA, localAppData: process.env.LOCALAPPDATA, repo: process.cwd() };
-for (const dir of Object.values(folders)) { fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(path.join(dir, 'written-by-the-hook'), 'x'); }
-const { HOME, USERPROFILE, TEMP, TMP } = process.env;
-process.stdout.write(JSON.stringify({ folders, HOME, USERPROFILE, TEMP, TMP, config: git('config', '--list', '--show-origin'), remote: git('remote'), top: git('rev-parse', '--show-toplevel').trim(), guards: fs.readFileSync(path.join(folders.guardHome, 'guards.json'), 'utf8') }));`,
-    },
-    events: BASH,
-    cases: { one: { F01: (at) => ENTRY(`proof: (r, s) => { if (r.hooks[0]) fs.writeFileSync(${json(at('report'))}, JSON.stringify({ hook: JSON.parse(r.hooks[0].stdout), s: { home: s.home, temp: s.temp, guardHome: s.guardHome, repo: s.repo } })); return false; },`) } },
-  });
+// Script lines that write a file in every folder a program may take for the user's own, and in the folder it runs in.
+const WRITES = `const folders = { home: os.homedir(), temp: os.tmpdir(), config: process.env.CLAUDE_CONFIG_DIR, guardHome: process.env.KAIZEN_GUARD_HOME, appData: process.env.APPDATA, localAppData: process.env.LOCALAPPDATA, repo: process.cwd() };
+for (const dir of Object.values(folders)) { fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(path.join(dir, 'written-by-the-hook'), 'x'); }`;
+
+// A folder that stands for the real home, which the variables of the caller name.
+function realHome(t, k) {
   const real = k.at('real-home');
   write(real, '.gitconfig', '[user]\n\tname = Stand In Owner\n');
   write(real, '.claude/settings.json', '{}');
@@ -176,6 +171,21 @@ process.stdout.write(JSON.stringify({ folders, HOME, USERPROFILE, TEMP, TMP, con
     HOME: real, USERPROFILE: real, CLAUDE_CONFIG_DIR: path.join(real, '.claude'), KAIZEN_GUARD_HOME: path.join(real, '.claude', 'kaizen'),
     APPDATA: path.join(real, 'AppData', 'Roaming'), LOCALAPPDATA: path.join(real, 'AppData', 'Local'),
   });
+  return real;
+}
+
+test('a hook runs in scratch folders and a scratch repository, and the folder that stands for the real home does not change', async (t) => {
+  const k = kit(t, {
+    hooks: {
+      guard: `const git = (...args) => execFileSync('git', args, { encoding: 'utf8' });
+${WRITES}
+const { HOME, USERPROFILE, TEMP, TMP } = process.env;
+process.stdout.write(JSON.stringify({ folders, HOME, USERPROFILE, TEMP, TMP, config: git('config', '--list', '--show-origin'), remote: git('remote'), top: git('rev-parse', '--show-toplevel').trim(), guards: fs.readFileSync(path.join(folders.guardHome, 'guards.json'), 'utf8') }));`,
+    },
+    events: BASH,
+    cases: { one: { F01: (at) => ENTRY(`proof: (r, s) => { if (r.hooks[0]) fs.writeFileSync(${json(at('report'))}, JSON.stringify({ hook: JSON.parse(r.hooks[0].stdout), s: { home: s.home, temp: s.temp, guardHome: s.guardHome, repo: s.repo } })); return false; },`) } },
+  });
+  const real = realHome(t, k);
   const before = snapshot(real);
   await runFunctions(['F01'], k.options);
   assert.deepEqual(snapshot(real), before);
@@ -1021,4 +1031,220 @@ test('the skipped case of a mod fails when the host did not end by the limit', a
   const result = await runFunctions(['F01'], { ...k.options, timeoutMs: 10_000 });
   // Only the skipped line is the point: the host of its copy never ends, so how fast it starts changes nothing.
   assert.equal(result.lines[2], 'FAIL F01 skipped: the mod with no module: timeout after 10 s');
+});
+
+// Script lines that add one line of a verdict to the scratch guard log, as a guard does.
+const logged = (verdict) => `const logs = path.join(process.env.KAIZEN_GUARD_HOME, 'logs'); fs.mkdirSync(logs, { recursive: true }); fs.appendFileSync(path.join(logs, 'guards.jsonl'), '{"verdict":"${verdict}"}\\n');`;
+const SCRIPT = 'tools/stand/run.mjs';
+// The stand-in command: on the argument `boom` it records its finding, unless its rule is left out.
+const RULE = `if (args.includes('boom') && process.env.KAIZEN_TEST_SKIP_RULE !== 'stand-rule') { ${logged('would-deny')} }`;
+// The entry of a function that a stand-in command serves. What extra names again takes the place of the line above it.
+const CALL = (extra = '', command = SCRIPT) => `{
+    command: ${json(command)}, args: (kind) => [kind === 'due' ? 'boom' : 'ls'], skips: 'stand-rule', expect: { due: 'would-deny' },
+    proof: (r) => r.guardLog.some((l) => l.verdict === 'would-deny'),
+    ${extra}
+  }`;
+const called = (...ids) => served(Object.fromEntries(ids.map((id) => [id, 'tool:stand'])));
+
+test('command cases: a command whose three cases pass prints one ok line per case, about any tool or check its function lists', async (t) => {
+  const k = kit(t, {
+    scripts: {
+      [SCRIPT]: `if (!fs.existsSync(path.join(process.env.KAIZEN_ITEMS_ROOT, 'note.md'))) process.exit(3);\n${RULE}`,
+      // Ends with 1 when it records a finding, and says so on both outputs and in the run log.
+      'checks/verify.mjs': `if (args[0] === 'boom' && process.env.KAIZEN_TEST_SKIP_RULE !== 'stand-rule') { ${logged('would-deny')} fs.appendFileSync(path.join(logs, 'runs.jsonl'), '{"component":"verify"}\\n'); process.stdout.write('found'); process.stderr.write('refused'); process.exitCode = 1; }`,
+    },
+    cases: {
+      one: {
+        F01: CALL(`files: (s) => s.write('items/note.md', 'x'), env: (s) => ({ KAIZEN_ITEMS_ROOT: path.join(s.home, 'items') }),`),
+        F02: CALL(`exit: { due: 1 }, proof: (r) => r.command.exit === 1 && r.command.stdout === 'found' && r.command.stderr === 'refused' && r.runLog.some((l) => l.component === 'verify'),`, 'checks/verify.mjs'),
+      },
+    },
+    contract: { F01: { components: ['hook:guard', 'tool:stand'] }, F02: { components: ['tool:other', 'check:verify'] } },
+  });
+  assert.deepEqual(await runFunctions(['F01', 'F02'], k.options), { code: 0, passed: 6, total: 6, lines: [...three('F01'), ...three('F02'), 'CASES 6/6'] });
+});
+
+test('command cases: a due with no proof fails and names the function, and the decision is that of the guard log alone', async (t) => {
+  const k = kit(t, {
+    scripts: {
+      [SCRIPT]: `process.stdout.write(JSON.stringify({ hookSpecificOutput: { permissionDecision: 'deny' } }));`,
+      'tools/stand/asks.mjs': logged('would-ask'),
+    },
+    cases: {
+      one: {
+        F01: CALL(),
+        F02: CALL(`expect: { due: 'would-ask' }, proof: (r) => r.command.stdout.includes('deny'),`),
+        F03: CALL(`proof: () => false,`, 'tools/stand/asks.mjs'),
+      },
+    },
+    contract: called('F01', 'F02', 'F03'),
+  });
+  assert.deepEqual(await runFunctions(['F01', 'F02', 'F03'], k.options), {
+    code: 1,
+    passed: 3,
+    total: 9,
+    lines: [
+      'FAIL F01 due: no proof (decision allow)', 'ok F01 quiet', 'ok F01 skipped',
+      'FAIL F02 due: decision allow, expected would-ask', 'FAIL F02 quiet: the proof is there (decision allow)', 'FAIL F02 skipped: the proof is there without stand-rule',
+      'FAIL F03 due: no proof (decision would-ask)', 'FAIL F03 quiet: decision would-ask, expected allow', 'ok F03 skipped',
+      'CASES 3/9',
+    ],
+  });
+});
+
+test('command cases: only the skipped case gets KAIZEN_TEST_SKIP_RULE, and a case may not set it', async (t) => {
+  const k = kit(t, {
+    scripts: { [SCRIPT]: (at) => `fs.appendFileSync(${json(at('seen'))}, (process.env.KAIZEN_TEST_SKIP_RULE ?? 'unset') + '\\n');\n${RULE}` },
+    cases: { one: { F01: CALL(), F02: CALL(`env: () => ({ KAIZEN_TEST_SKIP_RULE: 'stand-rule' }),`) } },
+    contract: called('F01', 'F02'),
+  });
+  callerEnv(t, { KAIZEN_TEST_SKIP_RULE: 'of-the-caller' });
+  assert.deepEqual((await runFunctions(['F01', 'F02'], k.options)).lines, [...three('F01'), ...failed('F02', 'refused: a case may not set KAIZEN_TEST_SKIP_RULE'), 'CASES 3/6']);
+  assert.deepEqual(lines(k.at('seen')), ['unset', 'unset', 'stand-rule']);
+});
+
+test('command cases: the skipped case fails when the proof stays', async (t) => {
+  const k = kit(t, { scripts: { [SCRIPT]: `if (args.includes('boom')) { ${logged('would-deny')} }` }, cases: { one: { F01: CALL() } }, contract: called('F01') });
+  assert.deepEqual((await runFunctions(['F01'], k.options)).lines, ['ok F01 due', 'ok F01 quiet', 'FAIL F01 skipped: the proof is there without stand-rule', 'CASES 2/3']);
+});
+
+test('command cases: a command that ends with another code than the case declares, or not by the limit, fails with its name', async (t) => {
+  const k = kit(t, {
+    scripts: {
+      // Crashes when its rule is left out: the proof is absent then, and that must not pass.
+      [SCRIPT]: `if (process.env.KAIZEN_TEST_SKIP_RULE) throw new Error('broke without the rule');\n${RULE}`,
+      'tools/stand/silent.mjs': RULE,
+      'tools/stand/stops.mjs': `${RULE}\nif (args.includes('boom')) process.exit(2);`,
+      'tools/stand/hangs.mjs': `${RULE}\nif (args.includes('boom') && !process.env.KAIZEN_TEST_SKIP_RULE) setInterval(() => {}, 1000);`,
+      // Ends with 1 whenever it has nothing to say.
+      'tools/stand/says.mjs': `${RULE}\nif (!args.includes('boom') || process.env.KAIZEN_TEST_SKIP_RULE) process.exitCode = 1;`,
+    },
+    cases: {
+      one: {
+        F01: CALL(),
+        F02: CALL('exit: { due: 1 },', 'tools/stand/silent.mjs'),
+        F03: CALL('', 'tools/stand/stops.mjs'),
+        F04: CALL('', 'tools/stand/hangs.mjs'),
+        F05: CALL('exit: { quiet: 1 },', 'tools/stand/says.mjs'),
+      },
+    },
+    contract: called('F01', 'F02', 'F03', 'F04', 'F05'),
+  });
+  assert.deepEqual((await runFunctions(['F01', 'F02', 'F03', 'F04', 'F05'], { ...k.options, timeoutMs: 20_000 })).lines, [
+    'ok F01 due', 'ok F01 quiet', 'FAIL F01 skipped: run: Error: broke without the rule',
+    'FAIL F02 due: silent: ended with 0', 'ok F02 quiet', 'ok F02 skipped',
+    'FAIL F03 due: stops: ended with 2', 'ok F03 quiet', 'FAIL F03 skipped: stops: ended with 2',
+    'FAIL F04 due: hangs: timeout after 20 s', 'ok F04 quiet', 'ok F04 skipped',
+    ...three('F05'),
+    'CASES 10/15',
+  ]);
+});
+
+test('command cases: a script that is not a .mjs file of tools/ or checks/, also by .. or through a link, is refused and not started', async (t) => {
+  const starts = (at) => `fs.writeFileSync(${json(at('started'))}, 'x');`;
+  const commands = (at) => ({
+    F01: 'outside/run.mjs', F02: 'tools/../outside/run.mjs', F03: 'tools/stand/../stand/run.mjs', F04: 'tools/link/run.mjs',
+    F05: at(SCRIPT), F06: 'tools\\stand\\run.mjs', F07: 'tools/stand/gone.mjs', F08: 'tools/stand/run.txt',
+  });
+  const ids = Object.keys(commands(String));
+  const k = kit(t, {
+    scripts: { [SCRIPT]: starts, 'outside/run.mjs': starts },
+    cases: { one: Object.fromEntries(ids.map((id) => [id, (at) => CALL('', commands(at)[id])])) },
+    contract: called(...ids),
+  });
+  write(k.root, 'tools/stand/run.txt', '');
+  fs.symlinkSync(k.at('outside'), k.at('tools/link'), 'junction');
+  assert.deepEqual((await runFunctions(ids, k.options)).lines, [
+    ...ids.flatMap((id) => failed(id, `refused: the script ${commands(k.at)[id]} is not a .mjs file of tools/ or checks/`)),
+    'CASES 0/24',
+  ]);
+  assert.equal(fs.existsSync(k.at('started')), false, 'a command started');
+});
+
+test('command cases: an argument that is an absolute path outside the scratch folder, or has a .. part, is refused and nothing is started', async (t) => {
+  const outside = /points outside the scratch folder$/;
+  const up = /has a \.\. part$/;
+  // id -> [source of the argument, the reason of its refusal]
+  const refused = (at) => ({
+    F01: [json(at('outside')), outside], F02: [json(`--out=${at('outside')}`), outside], F03: [json('\\\\server\\share\\x'), outside],
+    F04: [json('//server/share/x'), outside], F05: [json('/somewhere/else'), outside], F06: [json('C:\\somewhere'), outside],
+    F07: [json('--set=key=/somewhere'), outside], F08: [`s.home + '/../../x'`, up], F09: [json('a/../b'), up], F10: [json('..'), up],
+    F11: [json('--dir=..'), up], F12: ['5', /args did not give a list of strings$/],
+  });
+  const ids = Object.keys(refused(String));
+  const call = (value) => CALL(`args: (kind, s) => [kind === 'due' ? 'boom' : 'ls', ${value}],`);
+  const k = kit(t, {
+    scripts: { [SCRIPT]: (at) => `fs.appendFileSync(${json(at('started'))}, 'x\\n');\n${RULE}` },
+    cases: {
+      one: {
+        ...Object.fromEntries(ids.map((id) => [id, (at) => call(refused(at)[id][0])])),
+        // Paths inside the scratch folder, a range of git and plain text are passed on.
+        F20: call(`s.home, '--in=' + s.temp + '/x', path.join(s.repo, 'f'), 'origin/main..HEAD', 'wait... what', 'docs/x.md'`),
+      },
+    },
+    contract: called(...ids, 'F20'),
+  });
+  const result = await runFunctions([...ids, 'F20'], k.options);
+  assert.deepEqual(result.lines.slice(ids.length * 3), [...three('F20'), `CASES 3/${(ids.length + 1) * 3}`]);
+  for (const [i, id] of ids.entries()) {
+    for (const [j, kind] of ['due', 'quiet', 'skipped'].entries()) {
+      const line = result.lines[i * 3 + j];
+      assert.ok(line.startsWith(`FAIL ${id} ${kind}: refused: `), line);
+      assert.match(line, refused(k.at)[id][1]);
+    }
+  }
+  assert.equal(lines(k.at('started')).length, 3, 'only the three cases whose arguments are allowed started');
+});
+
+test('command cases: a component the function does not list is refused, and so is an entry that is also a hook or mod case', async (t) => {
+  const starts = (at) => `fs.writeFileSync(${json(at('started'))}, 'x');`;
+  const k = kit(t, {
+    scripts: { [SCRIPT]: starts, 'checks/verify.mjs': starts },
+    cases: {
+      one: {
+        F01: CALL(),
+        F02: CALL(),
+        F03: CALL('', 'checks/verify.mjs'),
+        F04: CALL(`event: 'PreToolUse',`),
+        F05: CALL(`removes: 'guard',`),
+        F06: CALL(`mod: 'skills/fine',`),
+      },
+    },
+    contract: { F02: { components: ['tool:other', 'check:run'] }, F03: { components: ['tool:verify'] }, ...called('F04', 'F05', 'F06') },
+  });
+  assert.deepEqual((await runFunctions(['F01', 'F02', 'F03', 'F04', 'F05', 'F06'], k.options)).lines, [
+    ...failed('F01', 'refused: the case is about tool:stand, but the contract gives F01 no tool and no check'),
+    ...failed('F02', 'refused: the case is about tool:stand, but the contract gives F02 tool:other, check:run'),
+    ...failed('F03', 'refused: the case is about check:verify, but the contract gives F03 tool:verify'),
+    ...failed('F04', 'refused: a command case takes no event'),
+    ...failed('F05', 'refused: a command case takes no removes'),
+    ...failed('F06', 'refused: a command case takes no mod'),
+    'CASES 0/18',
+  ]);
+  assert.equal(fs.existsSync(k.at('started')), false, 'a command started');
+});
+
+test('command cases: a set of both forms runs, and the folder that stands for the real home does not change', async (t) => {
+  const k = kit(t, {
+    hooks: { guard: `${WRITES}\n${GUARD}` },
+    events: BASH,
+    scripts: { [SCRIPT]: (at) => `${WRITES}\nfs.writeFileSync(${json(at('seen'))}, JSON.stringify({ folders, HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE }));\n${RULE}` },
+    cases: { both: { F01: ENTRY(), F02: (at) => CALL(`files: (s) => fs.writeFileSync(${json(at('scratch'))}, JSON.stringify({ home: s.home, temp: s.temp, guardHome: s.guardHome, repo: s.repo })),`) } },
+    contract: called('F02'),
+  });
+  const real = realHome(t, k);
+  const before = snapshot(real);
+  assert.deepEqual((await main(['--set', 'both'], k.options)).lines, [...three('F01'), ...three('F02'), 'CASES 6/6']);
+  assert.deepEqual(snapshot(real), before);
+
+  // Both files are those of the last case of the command.
+  const seen = JSON.parse(fs.readFileSync(k.at('seen'), 'utf8'));
+  const s = JSON.parse(fs.readFileSync(k.at('scratch'), 'utf8'));
+  assert.equal(seen.folders.home, s.home);
+  assert.equal(seen.HOME, s.home);
+  assert.equal(seen.USERPROFILE, s.home);
+  assert.equal(seen.folders.temp, s.temp);
+  assert.equal(seen.folders.guardHome, s.guardHome);
+  assert.equal(path.resolve(seen.folders.repo), s.repo);
+  for (const dir of [seen.folders.config, seen.folders.appData, seen.folders.localAppData]) assert.ok(dir.startsWith(s.home + path.sep), dir);
 });
