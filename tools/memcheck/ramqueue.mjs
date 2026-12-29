@@ -23,7 +23,8 @@
 // background lease 30 min, foreground lease 2 h); or a time it holds is in the future (a clock that moved back must not freeze
 // the queue). A waiting suite has no ttl; a held one also ends with its hook process (the suite runner) or 40 min after it was
 // admitted or last renewed. A file that is not a valid ticket (bad JSON, wrong shape, a ttl over the longest lease, a waiter
-// without an integer hookPid) is removed; a file that cannot be read for another reason (a busy file) is skipped and kept.
+// without an integer hookPid) is removed; a file that cannot be read for another reason is skipped and kept (a busy one is read
+// again first, for up to 200 ms per look).
 // Nothing here kills a process. Callers fail open: a queue error must never block work.
 // Test-only environment (read only when KAIZEN_GUARD_TEST=1, as in guard-core): KAIZEN_RAMQUEUE_GRACE_MS (grace),
 // KAIZEN_RAMQUEUE_POLL_MS (poll interval), KAIZEN_RAMQUEUE_OWNER_PID (a pid, or "none"), KAIZEN_MEMCHECK_DEADLINE_MS (a shorter
@@ -69,6 +70,9 @@ const FLOAT_ERROR_GB = 1e-9; // the reserved amount is a sum of decimals
 // below the age at which a lock counts as stale.
 const RENAME_RETRY_MS = [10, 20, 40, 80, 150, 200];
 const BUSY_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
+// A ticket file that another program holds for a moment is read again. These waits add up to 200 ms for one look over all the
+// files together, because a look runs under the lock.
+const BUSY_READ_MS = [10, 20, 40, 60, 70];
 
 const testSwitch = () => process.env.KAIZEN_GUARD_TEST === '1';
 const testNumber = (name, env = process.env) => (env.KAIZEN_GUARD_TEST === '1' && /^\d+$/.test(env[name] ?? '') ? Number(env[name]) : undefined);
@@ -343,8 +347,9 @@ export function writeAtomic(file, data) {
 }
 
 // Every ticket file that parses and has the right shape. With repair, a file that is not valid JSON or not a valid ticket is
-// removed; a file that cannot be read for any other reason (a busy file) is skipped and stays. readFile is a test seam.
-export function readTickets(dir, { repair = false, readFile = fs.readFileSync } = {}) {
+// removed; a file that cannot be read for any other reason is skipped and stays. A busy one is read again first: leaving out a
+// held suite would let a second one in. readFile and pause are test seams.
+export function readTickets(dir, { repair = false, readFile = fs.readFileSync, pause = sleepSync } = {}) {
   let names;
   try {
     names = fs.readdirSync(dir);
@@ -353,15 +358,21 @@ export function readTickets(dir, { repair = false, readFile = fs.readFileSync } 
     throw e;
   }
   const tickets = [];
+  let waits = 0; // the steps of BUSY_READ_MS used by the files of this look
   for (const name of names) {
     if (!name.endsWith('.json') || name === 'meta.json') continue;
     const file = path.join(dir, name);
     let text;
-    try {
-      text = readFile(file, 'utf8');
-    } catch {
-      continue; // removed meanwhile, or busy: never a reason to delete it
+    for (;;) {
+      try {
+        text = readFile(file, 'utf8');
+        break;
+      } catch (e) {
+        if (!BUSY_CODES.has(e.code) || waits === BUSY_READ_MS.length) break;
+        pause(BUSY_READ_MS[waits++]);
+      }
     }
+    if (text === undefined) continue; // removed meanwhile, or still busy: never a reason to delete it
     try {
       const t = JSON.parse(text);
       if (!validTicket(t, name.slice(0, -5))) throw new Error('not a ticket');
@@ -401,14 +412,15 @@ function pruned(dir, now, isAlive) {
 
 // Adds a waiting ticket, younger than every ticket already in the queue. fields: session, cwd, toolUseId, tool, command (the
 // matched keyword, never a command line), needGb, ownerPid, hookPid (this process when not given), background, suite (kept only
-// when it is true) and arrivedAt (the first arrival of the same run: the ticket keeps that place). Returns the ticket.
+// when it is true) and arrivedAt (of a suite only: the first arrival of the same run, and the ticket keeps that place). Returns the
+// ticket.
 export function enqueue(fields, { dir = queueDir(), now = Date.now, isAlive = pidAlive } = {}) {
   return withLock(dir, () => {
     const at = now();
     const tickets = pruned(dir, at, isAlive); // a ticket with a time in the future is gone, so no arrival order is inherited from it
-    const back = Number.isFinite(fields.arrivedAt) && fields.arrivedAt <= at;
-    const enqueuedAt = back ? fields.arrivedAt : Math.max(at, ...tickets.map((t) => t.enqueuedAt + 1));
     const suite = fields.suite === true;
+    const back = suite && Number.isFinite(fields.arrivedAt) && fields.arrivedAt <= at;
+    const enqueuedAt = back ? fields.arrivedAt : Math.max(at, ...tickets.map((t) => t.enqueuedAt + 1));
     const id = `${String(enqueuedAt).padStart(15, '0')}-${process.pid}-${crypto.randomBytes(3).toString('hex')}`;
     const ticket = {
       id,
@@ -437,7 +449,8 @@ export function enqueue(fields, { dir = queueDir(), now = Date.now, isAlive = pi
 // { admitted, why, position?, reading?, error?, pause?, by? }. A ticket whose session is paused is removed (why 'paused'). A waiting
 // suite holds memorySince, the time since which it has been short of memory: a memory refusal starts or keeps it; a reading that is
 // enough on its own (even if the reservation refuses it), another suite in its way, a pause or its admission ends it; a look with
-// no verdict on memory (grace, a deadline, a failed measurement) leaves it as it was.
+// no verdict on memory (grace, a deadline, a failed measurement) leaves it as it was. A stepped over suite measures in the grace
+// window too, or a job always entering could keep it from ever measuring: it is not admitted there, but its reading counts.
 // measure(needGb) returns { ok, ... } or throws; a throw comes back as why 'measure-error' with the error, so the caller
 // decides whether to keep waiting or to fail open. deadline (absolute ms) is the end of the caller's budget: an attempt at or
 // after it, or a measurement that ends after it, never admits (why 'deadline'). A queue failure (lock, filesystem) throws.
@@ -455,7 +468,7 @@ export function tryAdmit(id, { dir = queueDir(), now = Date.now, isAlive = pidAl
   });
   if (first.a.why === 'gone') throw new Error('the RAM queue ticket is gone');
   if (first.a.admit) return { admitted: true, why: first.a.why };
-  if (first.a.why !== 'unmeasured') return { admitted: false, why: first.a.why, position: first.a.position, graceLeftMs: first.a.graceLeftMs, pause: first.a.pause, ...(first.a.by ? { by: first.a.by } : {}) };
+  if (first.a.why !== 'unmeasured' && !(first.a.why === 'grace' && steppedOver(first.me, first.at))) return { admitted: false, why: first.a.why, position: first.a.position, graceLeftMs: first.a.graceLeftMs, pause: first.a.pause, ...(first.a.by ? { by: first.a.by } : {}) };
   if (first.at >= deadline) return { admitted: false, why: 'deadline', position: 1 };
   let reading;
   try {
@@ -481,8 +494,9 @@ export function tryAdmit(id, { dir = queueDir(), now = Date.now, isAlive = pidAl
       return { admit: false, why: 'withdrawn', position: a.position };
     }
     writeAtomic(path.join(dir, 'meta.json'), { lastAdmittedAt: at });
-    // A subagent launch is only gated: it holds no lease, so work started inside it never waits on its parent.
-    if (SUBAGENT_TOOLS.has(me.tool)) fs.rmSync(ticketFile(dir, id), { force: true });
+    // A subagent launch is only gated: it holds no lease, so work started inside it never waits on its parent. A suite keeps its
+    // ticket whatever its tool: the ticket is its turn.
+    if (SUBAGENT_TOOLS.has(me.tool) && !isSuite(me)) fs.rmSync(ticketFile(dir, id), { force: true });
     else writeAtomic(ticketFile(dir, id), { ...me, admittedAt: at, memorySince: undefined, ttlMs: isSuite(me) ? TTL_SUITE_MS : me.background ? TTL_BACKGROUND_MS : TTL_FOREGROUND_MS });
     return a;
   });
@@ -515,8 +529,8 @@ export function release(toolUseId, { dir = queueDir(), now = Date.now, isAlive =
 // admission comes in between; reading is a measurement taken just before. null: it may, and a lease older than a minute is renewed
 // (admitted now), so the memory held back for it, the hold on its session and its ttl start again. Otherwise { why, reading? }, with
 // why lost | paused | memory | waiter (another session has been waiting for longer than waiterLimitMs; with none given, as for a
-// suite, nobody's wait ends the lease).
-export function keepLease(id, reading, { waiterLimitMs, dir = queueDir(), now = Date.now, isAlive = pidAlive }) {
+// suite, nobody's wait ends the lease). A suite that stopped counting is no such waiter: the others step over it.
+export function keepLease(id, reading, { waiterLimitMs, dir = queueDir(), now = Date.now, isAlive = pidAlive } = {}) {
   return withLock(dir, () => {
     const at = now();
     const tickets = pruned(dir, at, isAlive);
@@ -526,7 +540,7 @@ export function keepLease(id, reading, { waiterLimitMs, dir = queueDir(), now = 
     const judged = withReservation(reading, mine.needGb, reservedGb(tickets.filter((t) => t !== mine), at));
     if (!judged.ok) return { why: 'memory', reading: judged };
     const theirs = (t) => !mine.session || t.session !== mine.session; // tickets without a session id are not one session
-    if (waitingOf(tickets).some((t) => theirs(t) && at - t.enqueuedAt > waiterLimitMs)) return { why: 'waiter' };
+    if (waitingOf(tickets).some((t) => theirs(t) && !steppedOver(t, at) && at - t.enqueuedAt > waiterLimitMs)) return { why: 'waiter' };
     if (at - mine.admittedAt > RENEW_AFTER_MS) writeAtomic(ticketFile(dir, id), { ...mine, admittedAt: at });
     return null;
   });
@@ -555,16 +569,23 @@ export function view({ dir = queueDir(), now = Date.now, isAlive = pidAlive } = 
 
 const ago = (ms) => (ms < 90000 ? `${Math.max(0, Math.round(ms / 1000))}s` : `${Math.round(ms / 60000)}m`);
 
-// One line per ticket: who (session, folder), what (tool and matched keyword), how much memory, how long.
-export function describe(t, now) {
+// The mark of a suite, with how long memory has held back one that waits.
+const suiteMark = (t, now) => {
+  if (!isSuite(t)) return '';
+  return t.admittedAt == null && Number.isFinite(t.memorySince) ? ` (suite, short of memory ${ago(now - t.memorySince)})` : ' (suite)';
+};
+
+// One line per ticket: who (session, folder), what (tool and matched keyword, and the mark of a suite), how much memory, how long.
+export function describe(t, now, { mark = true } = {}) {
   const age = ago(now - (t.admittedAt ?? t.enqueuedAt));
-  return `${t.needGb} GB ${age} s=${String(t.session).slice(0, 8) || '-'} ${t.cwd || '-'} ${t.tool}${t.background ? ' (background)' : ''}: ${clip(t.command, 60) || '-'}`;
+  return `${t.needGb} GB ${age} s=${String(t.session).slice(0, 8) || '-'} ${t.cwd || '-'} ${t.tool}${t.background ? ' (background)' : ''}${mark ? suiteMark(t, now) : ''}: ${clip(t.command, 60) || '-'}`;
 }
 
-// Who has the suite turn, as --status and --wait-suite say it.
+// Who has the suite turn, as --status and --wait-suite say it. The line names a suite, so it takes no mark.
 const suiteText = ({ suite, time }) => {
-  if (suite.held) return describe(suite.held, time);
-  return suite.waiting.length ? `waiting ${describe(suite.waiting[0], time)}` : 'none';
+  const line = (t) => describe(t, time, { mark: false });
+  if (suite.held) return line(suite.held);
+  return suite.waiting.length ? `waiting ${line(suite.waiting[0])}` : 'none';
 };
 
 export function formatStatus(v) {
