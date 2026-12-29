@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
-import { approvalCommand, approvalLines, approvedByShell, closeLines, closedByShell, docsDue, hookLines, olderClose, passed, readsOnly, unquotedPlans } from './close-steps.mjs';
+import { approvalCommand, approvalLines, approvedByShell, closeLines, closedByShell, closedBySession, docsDue, hookLines, olderClose, passed, readsOnly, unquotedPlans } from './close-steps.mjs';
 
 const WORD = /(?<![A-Za-z0-9_-])T1(?![A-Za-z0-9_-])/;
 
@@ -200,4 +200,18 @@ test('a value a shell acts on is never part of the approval command', () => {
   const [noTool] = approvalLines({ plans: unquotedPlans([at(estimate('plan.md'))]), entries: [], tool: path.join(path.sep, 'a & b', 'approve-work.mjs'), said: [] });
   assert.match(noTool, /: approve-work: the approval of this plan is not recorded; no command is printed, first fix the name in '\/a \\x26 b\/approve-work\.mjs', which holds a character a shell reads; a plan that commits to no repository needs none\.$/);
   assert.equal(approvalCommand(APPROVE, '/p.md', 'Ubuntu'), "node '/k/approve-work.mjs' add --repo '<folder that takes the commits>' --wsl 'Ubuntu' --plan '/p.md' --quote '<the words of the owner>'");
+});
+
+test('closer mode: the session closed the task when it wrote the row to done and no close row is older than it', () => {
+  const start = Date.parse('2026-12-22T12:00:00Z');
+  const close = (time) => ({ kind: 'close', task: 'T1', time });
+  const of = (over) => closedBySession({ id: 'T1', word: WORD, ledger: [], start, turned: new Set(), commands: [], ...over });
+  assert.equal(of({ turned: new Set(['T1']) }), true);
+  assert.equal(of({ commands: ['node board.mjs STATUS.md T1 done'] }), true);
+  assert.equal(of({ commands: ['grep -n T1 STATUS.md done'] }), false);
+  assert.equal(of({ turned: new Set(['T2']) }), false);
+  assert.equal(of({ turned: new Set(['T1']), ledger: [close('2026-12-21T12:00:00Z')] }), false);
+  assert.equal(of({ turned: new Set(['T1']), ledger: [close('2026-12-23T12:00:00Z')] }), true);
+  // With no start time the write alone counts.
+  assert.equal(of({ turned: new Set(['T1']), ledger: [close('2026-12-21T12:00:00Z')], start: undefined }), true);
 });

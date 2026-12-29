@@ -3765,3 +3765,78 @@ test('plan step: a worker pane, the off switches, stop_hook_active and an unread
   assert.deepEqual(context(runSteps(w, [], { input })), []);
   assert.deepEqual(context(planSteps(w, [ESTIMATE])), [approvalLine(w.plan)]);
 });
+
+// The mode that stops only the session that closed the task, by the rule the close steps use.
+const closerRun = (w, calls, options = {}) => runMetrics(w, calls, { gate: `closer:${START}`, ...options });
+const closerRows = (w) => [metricsRow('closer', noEstimate(w)), metricsRow('closer', noAudit(w))];
+const shellClose = () => shellCall('node board.mjs STATUS.md T1 done');
+
+test('closer mode: a session that closed the task by a shell call is refused', (t) => {
+  const w = metricsWorld(t);
+  refusedWith(closerRun(w, [opened, shellClose()]), bothGaps(w));
+  assert.deepEqual(metricsLog(w), closerRows(w));
+});
+
+test('closer mode: a session that closed the task by an edit of the board is refused', (t) => {
+  const w = metricsWorld(t);
+  refusedWith(closerRun(w, closer(w)), bothGaps(w));
+  assert.deepEqual(metricsLog(w), closerRows(w));
+});
+
+test('closer mode: a session that only names the task in another call is not refused, and the gap is one log line', (t) => {
+  const calls = [named('T1'), shellCall("grep -n 'T1.*done' STATUS.md"), shellCall('node metrics.mjs record . tdd task=T1 red=yes'), toolUse('Agent', { prompt: 'Read STATUS.md and set T1 done' })];
+  for (const call of calls) {
+    const w = metricsWorld(t);
+    silent(closerRun(w, [opened, call]));
+    assert.deepEqual(metricsLog(w), closerRows(w), call);
+  }
+});
+
+test('closer mode: a session that opened after the task was closed is not refused', (t) => {
+  const old = () => metricsWorld(t, { ledger: [at(EARLIER, ledgerRow('close', 'T1'))] });
+  const shell = old();
+  silent(closerRun(shell, [opened, shellClose()]));
+  assert.deepEqual(metricsLog(shell), closerRows(shell));
+  const edit = old();
+  silent(closerRun(edit, closer(edit)));
+  // Without a start time in the transcript, the write alone counts.
+  const timeless = old();
+  refusedWith(closerRun(timeless, [closedBy(timeless), saved]), bothGaps(timeless));
+  // A close row written after the session began stands for this session.
+  const during = metricsWorld(t, { ledger: [at(LATER, ledgerRow('close', 'T1'))] });
+  refusedWith(closerRun(during, closer(during)), bothGaps(during));
+});
+
+test('closer mode: closer:<start> sets the start of an item that has no baseline, and a bad value is one line', (t) => {
+  const w = metricsWorld(t);
+  silent(closerRun(w, [named('T1')]));
+  assert.equal(baselineOf(w).since, START);
+  const bare = metricsWorld(t);
+  refusedWith(runMetrics(bare, closer(bare), { gate: 'closer' }), bothGaps(bare));
+  const bad = metricsWorld(t);
+  const r = runMetrics(bad, [named('T1')], { gate: 'closer:yesterday' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(rawLines(r), ['task-close-check: unknown KAIZEN_METRICS_GATE value "closer:yesterday", using the shipped settings']);
+});
+
+test('closer mode: the shipped constant may hold closer', (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-closer-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const repo = path.join(path.dirname(script), '..', '..');
+  for (const part of ['hooks', 'tools']) fs.cpSync(path.join(repo, part), path.join(tmp, part), { recursive: true, filter: (from) => !from.endsWith('.test.mjs') });
+  const hook = path.join(tmp, 'hooks', 'task-close-check', 'task-close-check.mjs');
+  const text = fs.readFileSync(hook, 'utf8');
+  const swapped = text.replace("const METRICS_GATE = { mode: 'log',", "const METRICS_GATE = { mode: 'closer',");
+  assert.notEqual(swapped, text);
+  fs.writeFileSync(hook, swapped);
+  const w = metricsWorld(t);
+  const r = runMetrics(w, closer(w), { gate: null, hook });
+  assert.equal(r.status, 2, r.stderr);
+  assert.deepEqual(metricsLog(w).map((x) => x.mode), ['closer', 'closer']);
+});
+
+test('closer mode: a worker pane is exempt', (t) => {
+  const w = metricsWorld(t);
+  silent(closerRun(w, closer(w), { env: { KAIZEN_ROLE: 'worker' } }));
+  assert.deepEqual(metricsLog(w), []);
+});

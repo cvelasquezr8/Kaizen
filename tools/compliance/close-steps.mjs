@@ -33,6 +33,13 @@ export function closedByShell(commands, word) {
   });
 }
 
+// Whether the session set the row of the task to done: an edit turned it (turned: those ids) or a command may have.
+export const wroteDone = ({ id, word, turned, commands }) => turned.has(id) || closedByShell(commands, word);
+
+// The session that closed the task: it set the row to done, and no close row is older than it. The close steps name what
+// that session left out, and the closer mode of the metrics rule refuses only it.
+export const closedBySession = ({ ledger, start, ...write }) => !olderClose(ledger, write.id, start) && wroteDone(write);
+
 // Text that is data for a command and not a command of its own: a PowerShell here-string and the body of a heredoc.
 const HERE_STRING = /@(['"])\r?\n[\s\S]*?^\1@/gm;
 const HEREDOC = /(?<!<)<<-?[ \t]*(['"]?)([A-Za-z_]\w*)\1([^\r\n]*)\r?\n[\s\S]*?^[ \t]*\2\r?$/gm;

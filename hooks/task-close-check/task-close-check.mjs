@@ -30,7 +30,8 @@
 // Last, the metrics rule (see metricsStep): every done row of the items of this session needs its estimate, audit, lesson
 // and measure rows in the ledger, and a codex row when Codex audited, whatever tool wrote the board, unless the baseline of
 // its item says it was done before the rule started (see tools/metrics/baseline.mjs). It ships in log mode (one log line per
-// gap, nothing printed); enforced, a session that worked on the row exits 2 with the command that writes each missing row.
+// gap, nothing printed); enforced, a session that worked on the row exits 2 with the command that writes each missing row, and
+// in closer mode only the session that closed the task does.
 // After every rule come the close steps (see closeStepLines): for each task this session closed, the validator run and the
 // skills that left no trace, one line each. A plan whose estimate the session recorded with no trace of its approval gets one
 // more line (see approvalStepLines). Alone they are Stop context on stdout with exit 0; with a refusal they follow it on stderr.
@@ -578,11 +579,11 @@ async function complianceStep(work) {
   }
 }
 
-// The shipped settings of the metrics rule. KAIZEN_METRICS_GATE=<off|log|enforce>[:<ISO time with offset>] replaces the
+// The shipped settings of the metrics rule. KAIZEN_METRICS_GATE=<off|log|enforce|closer>[:<ISO time with offset>] replaces the
 // mode and, after the colon, the start time of the rule (`since`). That time goes into the baseline of an item that has none;
 // an item that has one keeps the start written there.
 const METRICS_GATE = { mode: 'log', since: '2026-12-26T00:00:00-05:00' };
-const GATE_VALUE = /^(off|log|enforce)(?::(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})))?$/;
+const GATE_VALUE = /^(off|log|enforce|closer)(?::(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})))?$/;
 // { mode, since }, or null when the rule is off. A value that cannot be used is one line and the shipped settings.
 function metricsGate() {
   if (compliance === 'off') return null;
@@ -639,7 +640,7 @@ let metricsOn = false;
 const metricsRefusals = [];
 // The metrics rule. Every done row of an item of this session that its baseline does not exempt is judged by the state of
 // the board, after the close rows, which may have added the audit rows of a task. A gap is one log line; in enforce mode it also refuses the Stop of a
-// session that worked on the row. A worker pane is exempt, and any failure of the step is one line and no refusal.
+// session that worked on the row, in closer mode only of the session that closed the task (see closedBySession). A worker pane is exempt, and any failure of the step is one line and no refusal.
 async function metricsStep() {
   if (process.env.KAIZEN_ROLE === 'worker') return;
   const gate = metricsGate();
@@ -649,6 +650,7 @@ async function metricsStep() {
     const { errorText, metricsGaps, shellWord } = await import('../../tools/compliance/compliance.mjs');
     const { boardId, boardIds, inScope, stopBaseline } = await import('../../tools/metrics/baseline.mjs');
     const tool = path.join(hookRoot, 'tools', 'metrics', 'metrics.mjs');
+    const steps = gate.mode === 'closer' ? await import('../../tools/compliance/close-steps.mjs') : undefined;
     for (const { dir, name, real } of sessionItems) {
       try {
         const readBoard = () => fs.readFileSync(path.join(dir, 'STATUS.md'), 'utf8');
@@ -684,11 +686,13 @@ async function metricsStep() {
           const gaps = metricsGaps(dir, id, { ledger, tool, doneRows, reopened, boardIds: onBoard });
           if (!gaps.length) continue;
           // Without the transcript nothing says who worked on the row.
-          const mine = !transcriptError && (turned.has(id) || namedInCalls(id));
+          const mine = !transcriptError && (steps
+            ? steps.closedBySession({ id, word: wordOf(id), ledger, start: startedAt, turned, commands: shellCommands })
+            : turned.has(id) || namedInCalls(id));
           for (const gap of gaps) {
             const message = `task-close-check: metrics of ${shellWord(id)} in ${shellWord(name)} missing: ${gap}`;
             logRefusal(gate.mode, name, id, 'metrics', message);
-            if (mine && gate.mode === 'enforce') metricsRefusals.push(message);
+            if (mine && gate.mode !== 'log') metricsRefusals.push(message);
           }
         }
       } catch (err) {
@@ -723,8 +727,8 @@ async function closeStepLines() {
     const tool = path.join(hookRoot, 'tools', 'run-validator', 'run-validator.mjs');
     const tasks = [];
     for (const { dir, cols, ledger, turned, turnedNew, ids } of judged) {
-      const wrote = (id, edited, commands) => edited.has(id) || steps.closedByShell(commands, wordOf(id));
-      const closed = ids.filter((id) => !steps.olderClose(ledger, id, startedAt) && wrote(id, turned, shellCommands));
+      const wrote = (id, edited, commands) => steps.wroteDone({ id, word: wordOf(id), turned: edited, commands });
+      const closed = ids.filter((id) => steps.closedBySession({ id, word: wordOf(id), ledger, start: startedAt, turned, commands: shellCommands }));
       if (!closed.length) continue;
       const fresh = closed.filter((id) => wrote(id, turnedNew, newCommands));
       const { findPlans, planOfItem } = await import('../../tools/run-validator/run-validator.mjs');
