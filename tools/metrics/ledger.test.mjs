@@ -1443,3 +1443,34 @@ test('late rows: a backfilled audit or correction row starts no wall time', () =
     assert.equal(actualWallMs([late, { kind: 'tag', time: at(-9), task: 'C1' }], close), 10 * MIN, kind);
   }
 });
+
+test('true end: a caller of record gives a close row its time, through recordInItem too', async (t) => {
+  const { ENDED_AT } = await import('./ledger.mjs');
+  assert.equal(typeof ENDED_AT, 'symbol');
+  const item = scratch(t);
+  const time = new Date(Date.now() - 60000).toISOString();
+  assert.equal(record(item, 'close', { task: 'T1', [ENDED_AT]: time }).time, time);
+  assert.equal((await recordInItem(item, 'close', { task: 'T2', [ENDED_AT]: time }, 'task')).time, time);
+  assert.deepEqual(lines(item).map((r) => [r.task, r.time]), [['T1', time], ['T2', time]]);
+  assert.deepEqual(readLedger(item).errors, []);
+});
+
+test('true end: a given time that is no ISO time or later than now is refused, and only a close row takes one', async (t) => {
+  const { ENDED_AT } = await import('./ledger.mjs');
+  assert.equal(typeof ENDED_AT, 'symbol');
+  const item = scratch(t);
+  const past = new Date(Date.now() - 60000).toISOString();
+  for (const time of [new Date(Date.now() + 60000).toISOString(), 'yesterday', '2000-02-30T10:00:00Z', '2000-01-01']) {
+    refused(() => record(item, 'close', { task: 'T1', [ENDED_AT]: time }));
+  }
+  refused(() => record(item, 'correction', { task: 'T1', round: 2, [ENDED_AT]: past }));
+  assert.equal(fs.existsSync(ledgerFile(item)), false);
+});
+
+test('true end: the command line cannot give a close row its time', (t) => {
+  const item = scratch(t);
+  const r = run(item, 'close', 'task=T1', 'time=2000-01-01T00:00:00Z');
+  assert.equal(r.status, 2, r.stderr);
+  assert.equal(r.stderr, 'ledger: unknown field: time\n');
+  assert.equal(fs.existsSync(ledgerFile(item)), false);
+});

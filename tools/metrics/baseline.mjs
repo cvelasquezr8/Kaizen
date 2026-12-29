@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { boardRows, findColumns, plain } from '../../hooks/lib/board-rows.mjs';
 import { rowId } from './board-check.mjs';
-import { readLedger, recordMany, REWORK } from './ledger.mjs';
+import { lastBaseline as lastRecord, readLedger, recordMany, REWORK } from './ledger.mjs';
 
 const NAME = 'gate-baseline.json';
 const baselinePath = (dir) => path.join(dir, 'metrics', NAME);
@@ -100,7 +100,6 @@ const stable = (value) => JSON.stringify(value, (key, v) => (isMap(v) ? Object.f
 // What a baseline file and a baseline ledger row both hold.
 const valuesOf = ({ since, done, open, reopened }) => ({ since, done, open, reopened });
 const same = (a, b) => stable(valuesOf(a)) === stable(valuesOf(b));
-const lastRecord = (rows) => rows.findLast((x) => x.kind === 'baseline');
 
 // Why the file is not used, or null: the last baseline row of the ledger holds what the file must hold.
 function whyIgnored(stored, record) {

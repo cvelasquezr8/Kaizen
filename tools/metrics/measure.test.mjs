@@ -947,3 +947,100 @@ test('true end: a codex row of a child id written while measuring refuses the me
   assert.deepEqual(printed, ['measure: the ledger changed while measuring T1: run the command again']);
   assert.equal(ledgerText(fix.item), after);
 });
+
+test('true end: a codex row of a child does not hide the unrecorded log of the task itself', (t) => {
+  const fix = codexWorld(t, ['T1-codex.log'], { rows: [childCodex('T1-a1', 300)] });
+  const err = refused(fix.item, () => cli(fix.item, fix.home), 2);
+  assert.ok(err.includes('audits/T1-codex.log'), err);
+});
+
+test('true end: only a report whose own id has no codex row is asked for, until its reason is given', (t) => {
+  const fix = codexWorld(t, ['T1-a1-codex.md', 'T1-a1-codex.log', 'T1-a2-codex.log'], { rows: [childCodex('T1-a1', 300)] });
+  const err = refused(fix.item, () => cli(fix.item, fix.home), 2);
+  assert.deepEqual(printedLines(err), [
+    'measure: no codex row for T1; in the item folder: audits/T1-a2-codex.log',
+    codexCommand(fix.item, logArg(fix.item, 'T1-a2-codex.log')),
+    'for a report another model wrote, give --reason codexTokens=<text>',
+  ]);
+  const r = cli(fix.item, fix.home, '--reason', 'codexTokens=another model wrote it');
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(measured(fix.item).codexTokens, 300);
+  // With a codex row of its own the task is asked for no file.
+  const own = codexWorld(t, ['T1-a2-codex.log'], { rows: [codex('10:31', 5), childCodex('T1-a1', 3)] });
+  const recorded = cli(own.item, own.home);
+  assert.equal(recorded.status, 0, recorded.stderr);
+  assert.equal(measured(own.item).codexTokens, 8);
+});
+
+test('true end: a report belongs to the longest board id its name starts with, an id that holds -codex included', (t) => {
+  for (const [owner, file] of [['T1-fix-codex-cli', 'T1-fix-codex-cli-codex.md'], ['T1-my-codex-tool2', 'T1-my-codex-tool2-codex-r2.log']]) {
+    const fix = codexWorld(t, [file], { others: [[`${owner} Next`, 'done']] });
+    const r = cli(fix.item, fix.home);
+    assert.equal(r.status, 0, `${file}: ${r.stderr}`);
+    assert.deepEqual(measured(fix.item).reasons, { codexTokens: 'Codex did not audit' });
+  }
+});
+
+test('true end: a child with a dropped board row does not speak for the task', (t) => {
+  const fix = codexWorld(t, ['T1-a1-codex.md'], { others: [['T1-a1 Next', 'dropped']] });
+  const r = cli(fix.item, fix.home);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(measured(fix.item).reasons, { codexTokens: 'Codex did not audit' });
+});
+
+test('true end: audit, finding and correction rows of a child id change no number of the task', async (t) => {
+  const own = (r) => ({ ...r, task: 'T1-a1' });
+  const fix = plain(t, { rows: [
+    own(audit('11:30', 'validator', { round: 7, reported: 9, confirmed: 4 })), own(audit('11:31', 'verifier', { round: 8, reported: 5, confirmed: 5 })),
+    own(row('finding', '11:32', { round: 7, id: 'U1', sources: 'validator:F2', verdict: 'CONFIRMED' })), own(row('correction', '11:40', { round: 9 })),
+  ] });
+  await measure(fix.item, 'T1', { homes: [fix.home] });
+  const { reported, confirmed, rounds, wallMs } = measured(fix.item);
+  assert.deepEqual({ reported, confirmed, rounds, wallMs }, { reported: 2, confirmed: 1, rounds: 1, wallMs: 70 * MIN });
+});
+
+test('true end: a missing close row is named before any Claude home is looked at', (t) => {
+  const fix = plain(t);
+  const made = item(path.join(fix.dir, 'unclosed'), unclosed());
+  const missing = path.join(fix.dir, 'nowhere');
+  const err = refused(made, () => cli(made, missing), 2, NO_CLOSE);
+  assert.deepEqual(commandsIn(err), [closeCommand(made), closeCommand(made, ' backfilled=yes')]);
+  // A closed task still needs its homes.
+  refused(fix.item, () => cli(fix.item, missing), 1, /^measure: no projects folder in the Claude home /m);
+});
+
+test('true end: on an item with a close gate no close command is printed, the hook writes the row', (t) => {
+  const fix = plain(t);
+  const made = item(path.join(fix.dir, 'gated'), unclosed());
+  fs.writeFileSync(path.join(made, 'metrics', 'close-gate.json'), JSON.stringify({ mode: 'enforce', since: '2026-01-01' }));
+  const err = refused(made, () => cli(made, fix.home), 2, NO_CLOSE);
+  assert.deepEqual(printedLines(err), [
+    'measure: no close row for T1, so nothing says when its work ended: this item has a close gate, so the hook writes the row when the gate refuses nothing; end the turn first, then measure again',
+  ]);
+});
+
+test('true end: a refusal names at most 20 Codex files in all, the logs first', (t) => {
+  const series = (ext, n) => Array.from({ length: n }, (_, i) => `T1-a${String(i).padStart(2, '0')}-codex.${ext}`);
+  const reports = series('md', 20);
+  const fix = codexWorld(t, [...reports, 'T1-z-codex.log']);
+  const err = refused(fix.item, () => cli(fix.item, fix.home), 2, NO_CODEX_REASON);
+  assert.deepEqual(printedLines(err).slice(1), [
+    `no codex row for T1; in the item folder: ${['T1-z-codex.log', ...reports.slice(0, 19)].map((n) => `audits/${n}`).join(', ')} and 1 more`,
+    codexCommand(fix.item, logArg(fix.item, 'T1-z-codex.log')),
+    'for a report another model wrote, give --reason codexTokens=<text>',
+  ]);
+  // Logs left out are counted with the other files left out, once.
+  const logs = series('log', 22);
+  const mixed = codexWorld(t, [...logs, 'T1-z-codex.md']);
+  const named = refused(mixed.item, () => cli(mixed.item, mixed.home), 2, NO_CODEX_REASON);
+  assert.deepEqual(commandsIn(named), logs.slice(0, 20).map((n) => codexCommand(mixed.item, logArg(mixed.item, n))));
+  assert.deepEqual(printedLines(named).filter((l) => /\band \d+ more\b/.test(l)), ['and 3 more files: record each log among them the same way']);
+  assert.ok(!named.includes('T1-z-codex'), named);
+});
+
+// A close row can hold an earlier time than the Stop that wrote it, and the finding and audit rows written with it.
+test('true end: an audit row the close hook wrote does not move the end of the work', async (t) => {
+  const fix = plain(t, { rows: [{ ...audit('15:00', 'recheck', { round: 2 }), by: 'close' }] });
+  await measure(fix.item, 'T1', { homes: [fix.home] });
+  assert.equal(measured(fix.item).wallMs, 70 * MIN);
+});

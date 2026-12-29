@@ -17,7 +17,8 @@
 // Exit 2 with one gap per stderr line makes the agent keep working; it nudges once (stop_hook_active ends the loop).
 // Any failure of the hook itself exits 0 with a message on stderr: it never blocks on its own error.
 // Before those checks, on every Stop event, it writes the missing `close` ledger row of each `done` row dated today in the
-// items of this session (see recordCloses); that step never changes the exit code or the messages above, except for an item
+// items of this session (see recordCloses), with the end its Updated cell gives or none (see endOf); that step never
+// changes the exit code or the messages above, except for an item
 // with `metrics/close-gate.json`: there a done row whose audit record is incomplete is reported (mode `log`) or gets no close
 // row and exits 2 (mode `enforce`), and a task that closes gets the finding and audit rows of the `kaizen-findings` block of
 // each of its `audits/<id>-verdicts-r<n>.md` files.
@@ -180,9 +181,33 @@ function comparison(estimateVsActual, rows, close) {
 // there and cannot be read is `{ unreadable: true }`: the mode is unknown, so the item gets no close row at this Stop.
 const switches = new Map();
 const isDate = (s) => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s) && !Number.isNaN(Date.parse(s)) && new Date(s).toISOString().startsWith(s);
-// The date an Updated cell starts with, alone or followed by text (`2026-12-28 16:20: DONE`), else ''. With a letter, a
-// digit or a dash right after it, it is part of a longer word and no date.
-const cellDate = (cell) => (isDate(cell.slice(0, 10)) && !/^[\p{L}\p{N}-]/u.test(cell.slice(10)) ? cell.slice(0, 10) : '');
+// The clock time after the date of an Updated cell: ISO `T16:20`, in the zone it names, or ` 16:20`. With am or pm, a zone
+// word, or a second number after it (a range, an offset), the words do not give one local time, and none is read.
+const ISO_CLOCK = /^T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?(?![\p{L}\p{N}]|\s*[-+–]\s*\d)/u;
+const CLOCK = /^ +(\d{1,2}):(\d{2})(?::(\d{2}))?(?![\p{L}\p{N}]|\s*[-+–]\s*\d|\s*(?:[ap]\.?m|UTC|GMT|Z)(?![\p{L}\p{N}]))/iu;
+// The moment that the date and the text after it give, local time without a zone; undefined when they give none.
+function clockTime(date, rest) {
+  const m = ISO_CLOCK.exec(rest) ?? CLOCK.exec(rest);
+  if (!m) return undefined;
+  const [, hour, minute, second = '00', zone = ''] = m;
+  if (hour > 23 || minute > 59 || second > 59) return undefined;
+  const ms = Date.parse(`${date}T${hour.padStart(2, '0')}:${minute}:${second}${zone.replace(/^([+-]\d\d)(\d\d)$/, '$1:$2')}`);
+  return Number.isNaN(ms) ? undefined : ms;
+}
+// The date an Updated cell starts with, alone or followed by text (`2026-12-28 16:20: DONE`) or by an ISO time, else ''. With
+// any other letter, a digit or a dash right after it, it is part of a longer word and no date.
+function cellDate(cell) {
+  const [date, rest] = [cell.slice(0, 10), cell.slice(10)];
+  const word = /^[\p{L}\p{N}-]/u.test(rest) && !(rest.startsWith('T') && clockTime(date, rest) !== undefined);
+  return isDate(date) && !word ? date : '';
+}
+// What a cell dated today says of the end of its task: undefined, it ended now (the bare date); an ISO time, the one its
+// clock gives; null, nothing that can be written as the end: other text, or a time still to come.
+function endOf(cell) {
+  if (cell.length === 10) return undefined;
+  const ms = clockTime(cell.slice(0, 10), cell.slice(10));
+  return ms !== undefined && ms <= Date.now() ? new Date(ms).toISOString() : null;
+}
 // The switch text, never read through a link or from outside the item folder.
 function switchText(dir) {
   const file = path.join(dir, 'metrics', 'close-gate.json');
@@ -337,7 +362,7 @@ async function recordCloses() {
   const root = process.env.KAIZEN_ITEMS_ROOT;
   if (!root) return;
   try {
-    const { readLedger, estimateVsActual, recordMany } = await import('../../tools/metrics/ledger.mjs');
+    const { readLedger, estimateVsActual, recordMany, lastBaseline, ENDED_AT } = await import('../../tools/metrics/ledger.mjs');
     const { recordInItem } = await import('../lib/item-ledger.mjs');
     // A failure to load the tier reader leaves the close row without a tier field, and is the close gate's own failure.
     const checker = await import('../../tools/compliance/compliance.mjs').catch((err) => ({ loadError: err }));
@@ -394,13 +419,29 @@ async function recordCloses() {
             if (id && updated && updated >= gate.since) gated.set(id, [...(gated.get(id) ?? []), c]);
           }
           const detailAt = cells(text.split(/\r?\n/)[cols.at]).map((c) => plain(c).toLowerCase()).indexOf('detail');
-          const ids = new Set([...gated.keys(), ...doneRows
-            .filter((c) => cellDate(plain(c[cols.updated] ?? '')) === today)
-            .map((c) => taskId(c[cols.task] ?? ''))].filter((id) => id && !closed.has(id)));
+          // The ends that the done rows dated today give, for each id.
+          const ends = new Map();
+          for (const c of doneRows) {
+            const id = taskId(c[cols.task] ?? '');
+            const updated = plain(c[cols.updated] ?? '');
+            if (id && cellDate(updated) === today) ends.set(id, (ends.get(id) ?? new Set()).add(endOf(updated)));
+          }
+          const ids = new Set([...gated.keys(), ...ends.keys()].filter((id) => !closed.has(id)));
+          // What an earlier Stop saw finished, by the baseline as it stood before this one, which the metrics rule writes
+          // later. With no row that reads back, nothing was seen.
+          const seen = new Set(Object.keys(lastBaseline(rows)?.done ?? {}));
           for (const id of ids) {
             const taken = gated.get(id)?.map((c) => ({ row: c.join(' '), detail: c[detailAt] ?? '' }));
             if (taken && !passesGate(checker, gate.mode, { dir, name: e.name, id, rows: taken, ledger: rows, unreadLedger, recordMany })) continue;
             const fields = { task: id };
+            // A gated id with no row dated today ends now. A task that an earlier Stop saw finished, or whose rows give
+            // different ends, ended at a time nobody can tell here: its row claims none.
+            const said = ends.get(id);
+            if (said) {
+              const end = !seen.has(id) && said.size === 1 ? [...said][0] : null;
+              if (end === null) fields.backfilled = 'yes';
+              else if (end) fields[ENDED_AT] = end;
+            }
             try {
               const review = tierOf?.(dir, id, cols.rows.find((c) => taskId(c[cols.task] ?? '') === id && plain(c[cols.state] ?? '') === 'done')?.join(' ') ?? '', rows);
               if (review?.hasFile) fields.tier = review.tier;
@@ -572,7 +613,7 @@ async function metricsStep() {
   if (!gate || !sessionItems.length) return;
   try {
     const { errorText, metricsGaps, shellWord } = await import('../../tools/compliance/compliance.mjs');
-    const { boardId, inScope, stopBaseline } = await import('../../tools/metrics/baseline.mjs');
+    const { boardId, boardIds, inScope, stopBaseline } = await import('../../tools/metrics/baseline.mjs');
     const tool = path.join(hookRoot, 'tools', 'metrics', 'metrics.mjs');
     for (const { dir, name, real } of sessionItems) {
       try {
@@ -597,11 +638,12 @@ async function metricsStep() {
           const id = saysDone(c, cols) ? idOf(c) : undefined;
           if (id) done.set(id, (done.get(id) ?? 0) + 1);
         }
+        const onBoard = boardIds(board);
         const turned = turnedDone(board, cols, idOf, boardEdits.filter((e) => !e.failed && realOrNull(path.dirname(e.key)) === real));
         for (const [id, doneRows] of done) {
           if (!inScope(id, { count: doneRows, baseline, ledger })) continue;
           const reopened = Object.hasOwn(baseline.reopened, id) ? baseline.reopened[id] : undefined;
-          const gaps = metricsGaps(dir, id, { ledger, tool, doneRows, reopened });
+          const gaps = metricsGaps(dir, id, { ledger, tool, doneRows, reopened, boardIds: onBoard });
           if (!gaps.length) continue;
           // Without the transcript nothing says who worked on the row.
           const mine = !transcriptError && (turned.has(id) || namedInCalls(id));

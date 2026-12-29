@@ -473,6 +473,14 @@ function measureGap(mine, measure, doneRows, since) {
   return undefined;
 }
 
+// The one owner rule of a Codex report or row: the owner is the longest board id that the name starts with, whole or followed
+// by a dash. rest is what is left of the name; a name under no board id has no owner and is all rest.
+export function codexOwner(name, boardIds) {
+  let owner;
+  for (const id of boardIds) if ((name === id || name.startsWith(`${id}-`)) && id.length > (owner?.length ?? 0)) owner = id;
+  return { owner, rest: name.slice(owner?.length ?? 0) };
+}
+
 // What a done task lacks of the metrics rows the close hook asks for, each as `<what>: run <command>`, so that a refusal
 // says how to clear itself; `<...>` in a command is for the reader to fill in. ledger: the rows of the item ledger. tool:
 // absolute path of metrics.mjs. doneRows: how many done rows the board has for the id. reopened: when the task opened
@@ -480,10 +488,11 @@ function measureGap(mine, measure, doneRows, since) {
 // for a missing one says since when. The audit command names a new round, so that no earlier round is rewritten. It marks its
 // row backfilled, as it is printed for a task already done and the row is written after the work it tells of; not for a
 // reopened task, whose close row stays the first one, so that the new row alone says when that delivery ended. A codex
-// row is asked for only when an audit row says Codex audited: with another second auditor there is no log to record. An id
+// row is asked for only when an audit row says Codex audited: with another second auditor there is no log to record. With
+// boardIds, the ids the board has a row for, the codex row of a child the task owns answers for it (see codexOwner). An id
 // the ledger would refuse gets no command, as no row could be written under it, and a path a shell would act on gets the
 // name to fix in place of the command. Paths are written with forward slashes, which Node reads on every system.
-export function metricsGaps(dir, id, { ledger, tool, doneRows, reopened }) {
+export function metricsGaps(dir, id, { ledger, tool, doneRows, reopened, boardIds }) {
   const noId = ['no task id the ledger accepts: fix the id in its Task cell first'];
   // The word for no tag, which the measure command refuses as an id.
   if (id === 'untagged') return noId;
@@ -504,7 +513,8 @@ export function metricsGaps(dir, id, { ledger, tool, doneRows, reopened }) {
   if (!mine.some(hasEstimate)) gaps.push(`no estimate in minutes: ${record(`task task='${id}' 'type=<type>' backfilled=yes 'minutes=<minutes>'`)}`);
   // A bare request for the row invites one typed for an audit nobody made, so the text rules that out before the command.
   if (!audits.length) gaps.push(`no audit row (if nobody audited the task, have it audited now; never record an audit that was not made)${since}: ${record(`audit task='${id}' round=${round} auditor=validator reported=<n> unique=<n> confirmed=<n> refuted=<n> unproven=<n>${reopened === undefined ? ' backfilled=yes' : ''}`)}`);
-  if (audits.some((x) => x.auditor === 'codex') && !mine.some((x) => x.kind === 'codex')) gaps.push(`no codex row: ${record(`codex task='${id}' round=<n> log=<file>`)}`);
+  const counted = (x) => x.kind === 'codex' && (x.task === id || (boardIds && codexOwner(x.task, boardIds).owner === id));
+  if (audits.some((x) => x.auditor === 'codex') && !ledger.some(counted)) gaps.push(`no codex row: ${record(`codex task='${id}' round=<n> log=<file>`)}`);
   // The note is the one free text to fill in: the quotes hold its name too, so a reason typed there reaches the tool whole.
   const note = (forms) => record(`lesson task='${id}' 'note=<${forms}>'`);
   const kept = 'kaizen:FILE, project:FILE or dropped:REASON';

@@ -1318,3 +1318,12 @@ test('true end: the gap for a missing audit row says first that an audit that wa
   const [again] = metricsGaps('/items/ab', 'T1', { ledger: delivered({ audit: { round: 1 } }), tool: '/k/metrics.mjs', doneRows: 1, reopened: minute(9) });
   assert.equal(whatOf(again), `no audit row ${UNMADE} since the task was reopened at ${minute(9)}`);
 });
+
+test('true end: a codex row of a child id answers the codex gap of its task, unless the board has a row for the child', () => {
+  const ledger = [{ kind: 'audit', task: 'T1', round: 1, auditor: 'codex', confirmed: 0 }, { kind: 'codex', task: 'T1-a1', round: 1, tokens: 700 }];
+  const asks = (boardIds) => metricsGaps('/items/ab', 'T1', { ledger, tool: '/k/metrics.mjs', doneRows: 1, boardIds }).some((g) => g.startsWith('no codex row'));
+  assert.equal(asks(new Set(['T1'])), false);
+  assert.equal(asks(new Set(['T1', 'T1-a1'])), true);
+  // Without the board ids only a row of the task itself answers.
+  assert.equal(asks(undefined), true);
+});

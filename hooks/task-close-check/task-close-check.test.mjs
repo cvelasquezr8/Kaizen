@@ -3318,3 +3318,117 @@ test('true end: the close gate reads an Updated cell with text after its date as
   assert.deepEqual(gateOnly(r), []);
   assert.deepEqual(closedIds(old), []);
 });
+
+// Times for the cells of the cases below. A cell names a minute a little before now, never before its day began.
+const MINUTE = 60000;
+const minutesBack = (n) => {
+  const now = new Date();
+  const start = new Date(now);
+  start.setHours(0, 0, 0, 0);
+  const minute = new Date(Math.max(now.getTime() - n * MINUTE, start.getTime()));
+  minute.setSeconds(0, 0);
+  return minute;
+};
+const two = (n) => String(n).padStart(2, '0');
+const clockOf = (d) => `${two(d.getHours())}:${two(d.getMinutes())}`;
+const zoneOf = (d) => {
+  const east = -d.getTimezoneOffset();
+  return `${east < 0 ? '-' : '+'}${two(Math.floor(Math.abs(east) / 60))}:${two(Math.abs(east) % 60)}`;
+};
+// Runs a case with the local day its cells name. A run that midnight passed through, or that began in the last minute of a
+// day, when 23:59:59 may no longer be a time to come, is made again: no case depends on the hour.
+function onOneDay(run) {
+  for (;;) {
+    const started = new Date();
+    const out = run(localDate(started));
+    if (localDate() === localDate(started) && !(started.getHours() === 23 && started.getMinutes() === 59)) return out;
+  }
+}
+// One item of the session with the given cells, after one Stop.
+const stopOn = (t, cells, prepare = () => {}) => {
+  const w = closeWorld(t);
+  const dir = w.item('001 - Alpha', { rows: Object.entries(cells).map(([id, cell]) => row(id, 'done', cell)), sessions: ['sess-1'] });
+  prepare(dir);
+  const before = Date.now();
+  const r = runIn(w.input(), w.root);
+  assert.equal(r.status, 0, r.stderr);
+  return { dir, r, before, after: Date.now(), byId: Object.fromEntries(closes(dir).map((x) => [x.task, x])) };
+};
+
+test('true end: a clock time in the Updated cell is the time of the close row, which keeps its tier and comparison', (t) => {
+  const { out, spaced, iso, zoned } = onOneDay((day) => {
+    const spaced = minutesBack(3);
+    const iso = minutesBack(2);
+    const zoned = minutesBack(1);
+    const out = stopOn(t, {
+      T1: `${day} ${clockOf(spaced)}: DONE`, T2: `${day}T${clockOf(iso)}`, T3: `**${day}T${clockOf(zoned)}:00${zoneOf(zoned)}** DONE`,
+    }, (dir) => {
+      fs.appendFileSync(ledgerFile(dir), JSON.stringify({ kind: 'task', time: new Date(spaced.getTime() - 60 * MINUTE).toISOString(), task: 'T1', type: 'tool', estimate: { activeMs: null, wallMs: MINUTE, tokens: null, costUsd: null } }) + '\n');
+      fs.mkdirSync(path.join(dir, 'audits'));
+      fs.writeFileSync(path.join(dir, 'audits', 'T1-tier.txt'), 'TIER low candidate abc');
+    });
+    return { out, spaced, iso, zoned };
+  });
+  assert.deepEqual(['T1', 'T2', 'T3'].map((id) => out.byId[id]?.time), [spaced, iso, zoned].map((d) => d.toISOString()));
+  assert.deepEqual(['T1', 'T2', 'T3'].map((id) => out.byId[id].backfilled), [undefined, undefined, undefined]);
+  assert.equal(out.byId.T1.tier, 'medium');
+  assert.ok(rawLines(out.r).includes(`${recorded('T1', '001 - Alpha')}; estimate vs actual T1: estimate 1 min wall, actual 60 min wall, error 5900%`), out.r.stderr);
+});
+
+test('true end: a bare date ends the task now; other text or a time still to come claims no end', (t) => {
+  const claimsNone = ['T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'T8', 'T9'];
+  const out = onOneDay((day) => stopOn(t, {
+    T1: `**${day}**`, T2: `${day} 23:59:59: DONE`, T3: `${day}T23:59:59`, T4: `${day}: DONE`, T5: `${day} 25:00`,
+    T6: `${day} 0:00 pm`, T7: `${day} 00:00 UTC`, T8: `${day} 00:00-00:01`, T9: `${day}, checked at 00:00`,
+  }));
+  const now = Date.parse(out.byId.T1.time);
+  assert.ok(now >= out.before && now <= out.after, out.byId.T1.time);
+  assert.equal(out.byId.T1.backfilled, undefined);
+  assert.deepEqual(claimsNone.map((id) => out.byId[id]?.backfilled), claimsNone.map(() => 'yes'));
+  // A row that claims no end has no comparison on its line.
+  assert.ok(rawLines(out.r).includes(recorded('T2', '001 - Alpha')), out.r.stderr);
+});
+
+test('true end: the done rows of one id that give different ends claim none', (t) => {
+  const w = onOneDay((day) => {
+    const world = closeWorld(t);
+    const at = minutesBack(2);
+    const rows = [row('T1', 'done', `${day} ${clockOf(at)}`), row('T1', 'done', `${day}: DONE`), row('T2', 'done', `${day} ${clockOf(at)}`), row('T2', 'done', `${day}T${clockOf(at)}`)];
+    const dir = world.item('001 - Alpha', { rows, sessions: ['sess-1'] });
+    runIn(world.input(), world.root);
+    return { dir, at };
+  });
+  assert.deepEqual(closes(w.dir).map((x) => [x.task, x.backfilled, x.backfilled ? undefined : x.time]), [['T1', 'yes', undefined], ['T2', undefined, w.at.toISOString()]]);
+});
+
+// A row finished before, and annotated today, would otherwise end at the time of the note.
+test('true end: an id an earlier Stop saw finished gets no real end, whatever its cell says now', (t) => {
+  for (const cell of ['00:00: rows written; before: 2000-01-01 19:50: DONE', '00:00', '']) {
+    const w = onOneDay((day) => {
+      const world = metricsWorld(t, { ledger: [taskEntry()] });
+      runMetrics(world, [named('T1')], { gate: `log:${START}` });
+      assert.deepEqual(closes(world.dir), []);
+      writeBoard(world, row('T1', 'done', `${day} ${cell}`.trim()));
+      runMetrics(world, [named('T1')], { gate: `log:${START}` });
+      return world;
+    });
+    assert.deepEqual(closes(w.dir).map((x) => [x.task, x.backfilled]), [['T1', 'yes']], cell);
+  }
+});
+
+test('true end: a gated row of an earlier day still ends at the Stop that lets it close', (t) => {
+  const w = gateWorld(t, { rows: [gateRow('T1', `${daysFromToday(-1)} 16:20: DONE`)] });
+  const before = Date.now();
+  const r = runGate(w);
+  assert.equal(r.status, 0, r.stderr);
+  const [close] = closes(w.dir);
+  assert.equal(close.backfilled, undefined);
+  assert.ok(Date.parse(close.time) >= before, close.time);
+});
+
+test('true end: a codex row of a child without a board row answers the codex gap of the metrics rule', (t) => {
+  const ledger = [taskEntry(), auditEntry('T1', 'codex'), codexEntry('T1-a1')];
+  silent(runMetrics(metricsWorld(t, { ledger })));
+  const boarded = metricsWorld(t, { ledger, rows: [mrow('T1', 'done'), mrow('T1-a1', 'pending')] });
+  refusedWith(runMetrics(boarded), [noCodex(boarded), METRICS_LAST]);
+});

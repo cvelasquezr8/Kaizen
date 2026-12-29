@@ -32,6 +32,10 @@ const taskType = (k, v) => {
   if (!TYPES.includes(v)) throw refuse(`bad type: ${k} must be one of ${TYPES.join(', ')}`);
   return v;
 };
+// The recorded metrics baseline of an item: the last baseline row of its ledger (see baseline.mjs). Its done counts have an
+// entry for every id a Stop saw finished.
+export const lastBaseline = (rows) => rows.findLast((x) => x.kind === 'baseline');
+
 // The rows that say a finished task was worked on again.
 export const REWORK = ['audit', 'correction', 'owner-correction'];
 const backfilled = (k, v) => {
@@ -132,6 +136,9 @@ const launchRules = (o) => {
   if (o.event === 'quota-death' && o.owner !== 'yes') throw refuse('bad value: event quota-death needs owner=yes (after a quota death, one new attempt only on the owner\'s request)');
 };
 const CLOCK_SKEW_MS = 60000;
+// The field that gives a close row its time in place of the moment of writing, for a caller that knows when the work ended.
+// A symbol, so that nothing typed on a command line can name it.
+export const ENDED_AT = Symbol('ended at');
 
 // A map from task id to a value, every value passing test.
 const byId = (test, what) => (k, v) => {
@@ -347,6 +354,11 @@ const completes = (row, earlier) => row.kind === 'task' && Boolean(row.backfille
 export function record(itemDir, kind, fields) {
   if (!Object.hasOwn(SCHEMA, kind)) throw refuse(`unknown kind: ${kind}`);
   const norm = normalizeInput(itemDir, kind, fields);
+  const endedAt = fields?.[ENDED_AT];
+  if (endedAt !== undefined) {
+    if (kind !== 'close') throw refuse(`bad time: only a close row takes a given time, not ${kind}`);
+    if (Date.parse(isoTime('time', endedAt)) > Date.now()) throw refuse('bad time: time is in the future');
+  }
   if (kind === 'codex') {
     let log;
     try { log = fs.readFileSync(norm.log, 'utf8'); } catch { throw refuse(`codex log unreadable: ${norm.log}`); }
@@ -362,7 +374,7 @@ export function record(itemDir, kind, fields) {
   }
   const key = UNIQUE[kind];
   return locked(itemDir, () => {
-    const row = { kind, time: new Date().toISOString(), ...norm };
+    const row = { kind, time: endedAt ?? new Date().toISOString(), ...norm };
     if (key) {
       const earlier = readStrict(itemDir).rows.filter((x) => x.kind === kind && x[key] === norm[key]);
       if (earlier.length && !completes(row, earlier)) throw refuse(`duplicate ${kind}: ${norm[key]}`);
