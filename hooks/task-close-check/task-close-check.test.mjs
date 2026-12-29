@@ -2497,7 +2497,7 @@ test('gate baseline: a reopened task lowers the count, gets its reopened time on
   refusedWith(stopAt(w, calls), [...reopenedGaps(w), ...bothGaps(w, 'T2')]);
 });
 
-test('gate baseline: an audit, correction or owner-correction row after the start puts an old task in scope', async (t) => {
+test('gate baseline: an audit or correction row after the start puts an old task in scope, an owner-correction row does not', async (t) => {
   const cases = [[auditEntry(), (w) => [noEstimate(w), measureGap(w, 'the measure row is older than the last audit row'), METRICS_LAST]], [ledgerRow('correction', 'T1', { round: 2 }), (w) => [...bothGaps(w).slice(0, 2), emptyLesson(w, 'correction'), measureGap(w, 'the measure row is older than the last correction row'), METRICS_LAST]]];
   for (const [entry, gaps] of cases) {
     const w = metricsWorld(t, { ledger: [closedBefore()] });
@@ -2509,7 +2509,9 @@ test('gate baseline: an audit, correction or owner-correction row after the star
   const { inScope } = await import('../../tools/metrics/baseline.mjs');
   const baseline = { since: START, done: { T1: 1 }, open: {}, reopened: {} };
   const asked = (ledger, state = baseline) => inScope('T1', { count: 1, baseline: state, ledger });
-  for (const kind of ['audit', 'correction', 'owner-correction']) {
+  // Recording what the owner corrected is no rework of its own: that row alone opens no old task.
+  assert.equal(asked([{ kind: 'owner-correction', task: 'T1', time: AFTER }]), false);
+  for (const kind of ['audit', 'correction']) {
     assert.equal(asked([{ kind, task: 'T1', time: AFTER }]), true, kind);
     assert.equal(asked([{ kind, task: 'T1', time: BEFORE }, { kind, task: 'T2', time: AFTER }]), false, kind);
     assert.equal(asked([{ kind, task: 'T1', time: AFTER }], { ...baseline, open: { T1: 1 } }), false, kind);
@@ -3839,4 +3841,214 @@ test('closer mode: a worker pane is exempt', (t) => {
   const w = metricsWorld(t);
   silent(closerRun(w, closer(w), { env: { KAIZEN_ROLE: 'worker' } }));
   assert.deepEqual(metricsLog(w), []);
+});
+
+// The fixed word of a correction of the owner: a session on an item does not end its turn without the row that records it.
+// Every text a person typed carries SECRET, so that each case also shows that the words are never printed or logged.
+const SECRET = 'zebra-wording';
+const typedAt = (minute, second = 0) => new Date(Date.UTC(2000, 0, 1, 12, minute, second)).toISOString();
+const typedClock = (iso) => {
+  const d = new Date(iso);
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+};
+const correction = (mark = ':') => `corrección${mark} ${SECRET}`;
+const userSays = (content, minute = 0, { origin = 'human', second = 0 } = {}) => JSON.stringify({
+  type: 'user', timestamp: typedAt(minute, second), ...(origin ? { origin: { kind: origin } } : {}), message: { role: 'user', content },
+});
+// A message typed while the agent works.
+const queuedSays = (prompt, minute = 0, { origin = 'human', second = 0 } = {}) => JSON.stringify({
+  type: 'attachment', timestamp: typedAt(minute, second), attachment: { type: 'queued_command', ...(origin ? { origin: { kind: origin } } : {}), prompt },
+});
+const callOf = (id, name = 'Bash', command = 'node metrics.mjs record . owner-correction') => JSON.stringify({
+  type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', id, name, input: name === 'Read' ? { file_path: command } : { command } }] },
+});
+const resultOf = (id, content, error) => JSON.stringify({
+  type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content, ...(error === undefined ? {} : { is_error: error }) }] },
+});
+const shellRun = (id, content = 'recorded owner-correction', { name, error, command } = {}) => [callOf(id, name, command), resultOf(id, content, error)];
+
+// An item of the session with no task, so that only this rule speaks.
+const correctionWorld = (t) => metricsWorld(t, { rows: [] });
+const correctionLine = (w, minute, item = slashed(w.dir)) => `task-close-check: owner correction of ${typedClock(typedAt(minute))} not recorded: run node '${METRICS_TOOL}' record '${item}' owner-correction task='<id>' 'note=<what was wrong and what is right>'`;
+const GENERAL = "Use task='general' when it belongs to no task.";
+const correctionLog = (w) => complianceLog(w).filter((x) => x.check === 'correction').map(({ time, ...rest }) => rest);
+const unspoken = (w, r) => assert.doesNotMatch(`${r.stdout}${r.stderr}${fs.existsSync(w.log) ? fs.readFileSync(w.log, 'utf8') : ''}`, /zebra/);
+// The Stop is refused with one line for each correction of those minutes, in that order.
+const asksFor = (w, r, minutes, item) => {
+  refusedWith(r, [...minutes.map((m) => correctionLine(w, m, item)), GENERAL, METRICS_LAST]);
+  unspoken(w, r);
+};
+const asksNothing = (w, r) => {
+  silent(r);
+  unspoken(w, r);
+  assert.deepEqual(correctionLog(w), []);
+};
+
+test('owner correction: the word followed by each mark, or ending its line, asks for its row', (t) => {
+  const w = correctionWorld(t);
+  const texts = [...[':', ',', '.', ';', '!', '-', '–', '—'].map((mark) => correction(mark)), `corrección\n${SECRET}`, `Corrección  - la tabla ${SECRET}`, 'corrección'];
+  asksFor(w, runMetrics(w, texts.map((text, i) => userSays(text, i))), texts.map((_, i) => i));
+});
+
+test('owner correction: without the accent and in any letter case', (t) => {
+  const w = correctionWorld(t);
+  const texts = [`correccion: ${SECRET}`, `CORRECCIÓN: ${SECRET}`, `Correccion, ${SECRET}`, `cOrReCcIóN. ${SECRET}`];
+  asksFor(w, runMetrics(w, texts.map((text, i) => userSays(text, i))), [0, 1, 2, 3]);
+});
+
+test('owner correction: a word right after, or a word before, asks for nothing', (t) => {
+  const w = correctionWorld(t);
+  const texts = [`Corrección de la tabla ${SECRET}`, `correcciones: ${SECRET}`, `la corrección: ${SECRET}`, `una corrección. ${SECRET}`, `correction: ${SECRET}`];
+  asksNothing(w, runMetrics(w, texts.map((text, i) => userSays(text, i))));
+});
+
+test('owner correction: a message typed while the agent works asks for its row', (t) => {
+  const w = correctionWorld(t);
+  const calls = [queuedSays(correction(), 1), queuedSays([{ type: 'text', text: correction() + ' again' }, { type: 'image' }], 2)];
+  asksFor(w, runMetrics(w, calls), [1, 2]);
+});
+
+test('owner correction: the same message in both places counts once when they are less than two minutes apart', (t) => {
+  const near = correctionWorld(t);
+  asksFor(near, runMetrics(near, [queuedSays(correction(), 1), userSays(`<system-reminder>\nnote\n</system-reminder>\n${correction()}`, 2, { second: 59 })]), [1]);
+  const far = correctionWorld(t);
+  asksFor(far, runMetrics(far, [queuedSays(correction(), 1), userSays(correction(), 3)]), [1, 3]);
+  // Twice in one place is twice typed.
+  const twice = correctionWorld(t);
+  asksFor(twice, runMetrics(twice, [userSays(correction(), 1), userSays(correction(), 1, { second: 30 })]), [1, 1]);
+});
+
+test('owner correction: leading reminder and pasted blocks are skipped whole', (t) => {
+  const reminder = `<system-reminder>\ncorrección: ${SECRET}\n</system-reminder>`;
+  const pasted = `<pasted_content id="a0c6">\ncorrección: ${SECRET}\n</pasted_content id="a0c6">`;
+  const w = correctionWorld(t);
+  const blocks = [reminder, pasted, correction()].map((text) => ({ type: 'text', text }));
+  asksFor(w, runMetrics(w, [userSays(`${reminder}\n\n${pasted}\n${correction()}`, 1), userSays(blocks, 5)]), [1, 5]);
+  const none = correctionWorld(t);
+  asksNothing(none, runMetrics(none, [
+    userSays(`${pasted}\nread this ${SECRET}`, 1),
+    userSays(`<pasted_content id="a0c6">\n${correction()}`, 2),
+    userSays(`<pasted_content id="a0c6">\nx\n</pasted_content id="b1">\n${correction()}`, 3),
+    userSays(reminder, 4),
+  ]));
+});
+
+test('owner correction: a message of another session, a task notice or a skill text asks for nothing', (t) => {
+  const w = correctionWorld(t);
+  asksNothing(w, runMetrics(w, [
+    userSays(correction(), 1, { origin: 'peer' }),
+    userSays(correction(), 2, { origin: 'task-notification' }),
+    userSays(correction(), 3, { origin: null }),
+    queuedSays(correction(), 4, { origin: 'peer' }),
+    queuedSays(correction(), 5, { origin: null }),
+    JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: correction() }] } }),
+    ...shellRun('c1', correction()),
+  ]));
+});
+
+test('owner correction: two corrections and one row leave the newer one open', (t) => {
+  const w = correctionWorld(t);
+  asksFor(w, runMetrics(w, [userSays(correction(), 1), userSays(correction('.'), 2), ...shellRun('r1')]), [2]);
+  const later = correctionWorld(t);
+  asksFor(later, runMetrics(later, [userSays(correction(), 1), ...shellRun('r1'), userSays(correction('.'), 2)]), [2]);
+  const both = correctionWorld(t);
+  asksNothing(both, runMetrics(both, [userSays(correction(), 1), userSays(correction('.'), 2), ...shellRun('r1', 'recorded owner-correction\nrecorded owner-correction')]));
+});
+
+test('owner correction: a row recorded before it, or by a call that failed, does not answer it', (t) => {
+  const before = correctionWorld(t);
+  asksFor(before, runMetrics(before, [...shellRun('r1'), userSays(correction(), 1)]), [1]);
+  // The call was made before the message, its result arrived after it.
+  const running = correctionWorld(t);
+  asksFor(running, runMetrics(running, [callOf('r1'), queuedSays(correction(), 1), resultOf('r1', 'recorded owner-correction')]), [1]);
+  const failed = correctionWorld(t);
+  asksFor(failed, runMetrics(failed, [userSays(correction(), 1), ...shellRun('r1', 'recorded owner-correction', { error: true })]), [1]);
+});
+
+test('owner correction: a search that only names the words does not answer it', (t) => {
+  const w = correctionWorld(t);
+  const found = 'tools/metrics/ledger.mjs:458:    console.log(`recorded owner-correction`);\n12:recorded owner-correction\nrecorded owner-correction rows: 0';
+  asksFor(w, runMetrics(w, [userSays(correction(), 1), ...shellRun('s1', found, { command: 'grep -rn "recorded owner-correction" .' }), ...shellRun('s2', 'recorded owner-correction', { name: 'Read', command: '/items/notes.txt' })]), [1]);
+});
+
+test('owner correction: a row that another session wrote answers nothing here', (t) => {
+  const w = correctionWorld(t);
+  fs.appendFileSync(ledgerFile(w.dir), `${JSON.stringify(ledgerRow('owner-correction', 'T1', { note: SECRET }))}\n`);
+  asksFor(w, runMetrics(w, [userSays(correction(), 1)]), [1]);
+});
+
+test('owner correction: with every correction recorded after it the hook is silent', (t) => {
+  const w = correctionWorld(t);
+  asksNothing(w, runMetrics(w, [
+    userSays(correction(), 1),
+    ...shellRun('r1', 'recorded owner-correction\r\n', { error: false }),
+    queuedSays(correction('.'), 2),
+    ...shellRun('r2', [{ type: 'text', text: 'ok\nrecorded owner-correction' }], { name: 'PowerShell' }),
+  ]));
+});
+
+test('owner correction: log mode writes one line for each correction and day, and off does nothing', (t) => {
+  const w = correctionWorld(t);
+  const calls = [userSays(correction(), 1), userSays(correction('.'), 1, { second: 20 }), userSays(correction(), 7)];
+  const row = (iso, minute) => ({ mode: 'log', item: ALPHA, task: '-', check: 'correction', detail: `${correctionLine(w, minute)} (typed ${iso})` });
+  const want = [row(typedAt(1), 1), row(typedAt(1, 20), 1), row(typedAt(7), 7)];
+  for (let stop = 0; stop < 2; stop++) {
+    const r = runMetrics(w, calls, { gate: 'log' });
+    silent(r);
+    unspoken(w, r);
+    assert.deepEqual(correctionLog(w), want);
+  }
+  for (const options of [{ gate: 'off' }, { env: { KAIZEN_COMPLIANCE: 'off' } }]) {
+    const off = correctionWorld(t);
+    asksNothing(off, runMetrics(off, calls, options));
+  }
+});
+
+test('owner correction: closer mode refuses the session, with the metrics rows and one closing line', (t) => {
+  const w = metricsWorld(t);
+  const r = runMetrics(w, [editOf(w, mrow('T1', 'pending'), mrow('T1', 'done')), saved, userSays(correction(), 1)], { gate: 'closer' });
+  refusedWith(r, [noEstimate(w), noAudit(w), correctionLine(w, 1), GENERAL, METRICS_LAST]);
+  unspoken(w, r);
+  const alone = correctionWorld(t);
+  asksFor(alone, runMetrics(alone, [userSays(correction(), 1)], { gate: 'closer' }), [1]);
+});
+
+test('owner correction: several items leave the folder to fill in, and no item only logs', (t) => {
+  const two = correctionWorld(t);
+  two.item('002 - Beta', { sessions: ['sess-1'] });
+  asksFor(two, runMetrics(two, [userSays(correction(), 1)]), [1], '<item folder>');
+  const none = correctionWorld(t);
+  const r = runMetrics(none, [userSays(correction(), 1)], { extra: { session_id: 'sess-9' } });
+  silent(r);
+  unspoken(none, r);
+  assert.deepEqual(correctionLog(none), [{ mode: 'enforce', item: '-', task: '-', check: 'correction', detail: `${correctionLine(none, 1, '<item folder>')} (typed ${typedAt(1)})` }]);
+});
+
+test('owner correction: a worker pane is exempt, a second stop only prints and an unreadable transcript refuses nothing', (t) => {
+  const worker = correctionWorld(t);
+  asksNothing(worker, runMetrics(worker, [userSays(correction(), 1)], { env: { KAIZEN_ROLE: 'worker' } }));
+  const again = correctionWorld(t);
+  const second = runMetrics(again, [userSays(correction(), 1)], { extra: { stop_hook_active: true } });
+  assert.equal(second.status, 0, second.stderr);
+  assert.deepEqual(rawLines(second), [correctionLine(again, 1), GENERAL, METRICS_LAST]);
+  unspoken(again, second);
+  const gone = correctionWorld(t);
+  const r = runMetrics(gone, [], { extra: { transcript_path: path.join(gone.base, 'missing.jsonl') } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stderr, /cannot read the transcript/);
+  assert.doesNotMatch(r.stderr, /owner correction/);
+});
+
+test('owner correction: the row it records does not open an exempt task, with a baseline and without', (t) => {
+  const rowAfter = at(AFTER, ledgerRow('owner-correction', 'T1', { note: SECRET }));
+  const calls = [named('T1'), userSays(correction(), 1), ...shellRun('r1')];
+  const kept = metricsWorld(t, { ledger: [closedBefore()] });
+  silent(stopAt(kept));
+  fs.appendFileSync(ledgerFile(kept.dir), `${JSON.stringify(rowAfter)}\n`);
+  asksNothing(kept, stopAt(kept, calls));
+  // No measure row: the world would date one after the start, and any such row is work on the task.
+  const first = metricsWorld(t, { ledger: [closedBefore(), rowAfter], measures: false });
+  asksNothing(first, stopAt(first, calls));
+  assert.deepEqual(baselineOf(first).done, { T1: 1 });
+  assert.deepEqual([...metricsLog(kept), ...metricsLog(first)], []);
 });

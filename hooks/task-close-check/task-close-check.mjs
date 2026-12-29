@@ -14,6 +14,8 @@
 // STATUS.md that cannot be read (for example deleted) is skipped with one stderr line and never causes exit 2 by itself.
 // Task rows outside the main table (above the title, after a blank line inside it, in a second task table) are one more gap per
 // edited STATUS.md, because no reader counts them.
+// A correction of the owner (a typed message that starts with the fixed word, see tools/compliance/corrections.mjs) asks for
+// its owner-correction row the same way, under the mode of the metrics rule (see correctionStep); its words are never printed.
 // Exit 2 with one gap per stderr line makes the agent keep working; it nudges once (stop_hook_active ends the loop).
 // Any failure of the hook itself exits 0 with a message on stderr: it never blocks on its own error.
 // Before those checks, on every Stop event, it writes the missing `close` ledger row of each `done` row dated today in the
@@ -95,6 +97,12 @@ const editPieces = (name, toolInput) => (name === 'Write' ? [{ written: toolInpu
   : (name === 'MultiEdit' ? (Array.isArray(toolInput.edits) ? toolInput.edits : []) : [toolInput]).map((e) => ({ old: e?.old_string, written: e?.new_string })))
   .filter((p) => typeof p.written === 'string');
 
+// What the correction rule reads: the messages the person typed, in both places a transcript keeps them, and the result of
+// each shell call that did not fail; at is the line of the message, or of the call.
+const typed = [];
+const shellCalls = new Map();
+const shellResults = [];
+
 // Tool calls in transcript order: the text written to each STATUS.md, the position of the last edit of each file and of the last mem_save.
 const statusEdits = new Map();
 const lastEditAt = new Map();
@@ -119,6 +127,10 @@ try {
     if (entry?.attachment?.type === 'hook_additional_context') hookTexts.push(...[entry.attachment.content].flat().filter((t) => typeof t === 'string'));
     const content = entry?.message?.content;
     if (typeof content === 'string' && entry.type === 'user' && content.startsWith('Stop hook feedback:')) hookTexts.push(content);
+    const queued = entry?.type === 'attachment' && entry.attachment?.type === 'queued_command';
+    if ((queued ? entry.attachment.origin : entry?.type === 'user' ? entry.origin : undefined)?.kind === 'human') {
+      typed.push({ at: i, queued, content: queued ? entry.attachment.prompt : content, time: Date.parse(entry.timestamp) });
+    }
     if (!Array.isArray(content)) return;
     for (const item of content) {
       if (item?.type === 'text' && entry.type === 'assistant' && typeof item.text === 'string') {
@@ -128,6 +140,7 @@ try {
         continue;
       }
       if (item?.type === 'tool_result') {
+        if (!item.is_error && shellCalls.has(item.tool_use_id)) shellResults.push({ at: shellCalls.get(item.tool_use_id), content: item.content });
         const edit = editById.get(item.tool_use_id);
         const patch = entry.toolUseResult?.structuredPatch;
         // An edit that failed changed no row.
@@ -143,6 +156,7 @@ try {
         shellCommands.push(command);
         shellCwds.push(typeof entry.cwd === 'string' ? entry.cwd : undefined);
         newCommands.push(command);
+        if (item.id) shellCalls.set(item.id, i);
       }
       // An input nested too deep to walk only leaves this call out: the checks of the transcript go on.
       try {
@@ -638,12 +652,15 @@ const judged = [];
 let metricsOn = false;
 
 const metricsRefusals = [];
+// The mode the metrics rule read, which the correction rule follows; null when it is off or the pane is a worker.
+let gateRead = null;
 // The metrics rule. Every done row of an item of this session that its baseline does not exempt is judged by the state of
 // the board, after the close rows, which may have added the audit rows of a task. A gap is one log line; in enforce mode it also refuses the Stop of a
 // session that worked on the row, in closer mode only of the session that closed the task (see closedBySession). A worker pane is exempt, and any failure of the step is one line and no refusal.
 async function metricsStep() {
   if (process.env.KAIZEN_ROLE === 'worker') return;
   const gate = metricsGate();
+  gateRead = gate;
   metricsOn = gate !== null;
   if (!gate || !sessionItems.length) return;
   try {
@@ -703,6 +720,31 @@ async function metricsStep() {
     }
   } catch (err) {
     console.error(`task-close-check: metrics rule failed: ${oneLine(err.message)}`);
+  }
+}
+
+// The corrections of the owner with no owner-correction row, one gap each. Every gap is one log line a day, told apart by the
+// time it was typed; unless the mode is log, a session with an item is refused. A failure is one line and no refusal.
+async function correctionStep() {
+  if (!gateRead || transcriptError) return;
+  try {
+    const { GENERAL_LINE, gapLine, openCorrections } = await import('../../tools/compliance/corrections.mjs');
+    const open = openCorrections(typed, shellResults);
+    if (!open.length) return;
+    const slashed = (p) => p.split(path.sep).join('/');
+    const tool = slashed(path.join(hookRoot, 'tools', 'metrics', 'metrics.mjs'));
+    const [only, ...others] = sessionItems;
+    const item = only && !others.length ? only : undefined;
+    const gaps = open.map((correction) => {
+      const gap = gapLine(correction, { tool, item: item ? slashed(item.dir) : null });
+      const when = Number.isNaN(correction.time) ? '' : ` (typed ${new Date(correction.time).toISOString()})`;
+      logRefusal(gateRead.mode, item?.name ?? '-', '-', 'correction', `${gap}${when}`);
+      return gap;
+    });
+    if (only && gateRead.mode !== 'log') metricsRefusals.push(...gaps, GENERAL_LINE);
+  } catch (err) {
+    // The code or the kind of the error alone: no text of a message may be printed.
+    console.error(`task-close-check: the owner corrections were not checked: ${err.code ?? err.name}`);
   }
 }
 
@@ -770,6 +812,7 @@ async function approvalStepLines() {
 await recordCloses();
 await complianceStep(closeWork);
 await metricsStep();
+await correctionStep();
 
 const refusal = refusals.length ? [...refusals, 'Fix what is named; the close row is written only when nothing is refused.'] : [];
 const unrecorded = metricsRefusals.length ? [...metricsRefusals, 'Record the rows named above with the commands given, then stop.'] : [];

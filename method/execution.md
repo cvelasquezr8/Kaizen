@@ -45,7 +45,7 @@ Command: `node tools/metrics/metrics.mjs record <item-dir> <kind> key=value ...`
 - Record a `correction` row when a correction batch starts, and a `tdd` row after the worker reports RED and GREEN.
 - At approval record a `task` row per task: `metrics estimate <plan> --record <item> --task <id> --type <type> --row <Tn> --base <baseline sha> --risk <flag> --quote "<owner words>"`. `--quote` records the plan approval with `approve-work` (`--repo <dir>` when the commits are not made in the current folder); leave it out for a plan that commits to no repository. Types: guard/hook, tool, doc/method, migration, product feature, bugfix, other.
 - Before a task closes it needs five rows: `task` with the estimate in minutes, `audit`, `lesson`, `measure`, and `codex` when Codex audited.
-- The orchestrator records an `owner-correction` row (`task`, `note`) when the owner corrects something in the task.
+- The orchestrator records an `owner-correction` row (`task`, `note`) when the owner corrects something in the task, with or without the fixed word `corrección` that the Stop hook asks for, and for every new rule of the owner, also one saved in memory, with the task it came from.
 - Run `metrics measure` after the task's audit rows are in the ledger and its board row says `done`. Measure again after any later audit, correction or owner-correction row.
 - Without `metrics/close-gate.json`, the hook writes the `close` row only for a board row dated today.
 - At a close, record the audit rows and the lesson row, mark the row `done`, then measure.
