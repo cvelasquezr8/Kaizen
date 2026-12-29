@@ -192,6 +192,27 @@ test('route kaizen: the file needs - Cue:, - Evidence: and - Probe result: lines
   }
 });
 
+test('records: the lesson check refuses an adopted lesson without its probe result or its control run', () => {
+  const adopted = GOOD.replace('- Probe result: unprobed.', '- Probe result: no difference found.\n- Control: the same task without it.\n- Decision: adopted.');
+  const of = (text) => {
+    const s = setup({
+      log: todo('- 2026-12-15: Lesson: a kaizen lesson file.'),
+      routing: table(row('2026-12-15', 'a kaizen lesson file', 'kaizen', 'lessons/x.md', 'x')),
+      kaizenFiles: { 'lessons/x.md': text },
+    });
+    const r = check(s);
+    return [r.code, r.out.split('\n')[0]];
+  };
+  const refused = (problem) => [1, `FAIL 2026-12-15 a kaizen lesson file. | lessons/x.md ${problem}`];
+  const unprobed = adopted.replace('no difference found.', 'unprobed.');
+  assert.deepEqual(of(adopted), [0, 'PASS 2026-12-15 a kaizen lesson file. -> kaizen']);
+  assert.deepEqual(of(unprobed), refused('is adopted without a probe result'));
+  assert.deepEqual(of(adopted.replace('the same task without it.', 'not run.')), refused('is adopted without a control run'));
+  assert.deepEqual(of(`\uFEFF${unprobed.replace('- Control: the same task without it.\n', '').replace(/\n/g, '\r\n')}`), refused('is adopted without a probe result and a control run'));
+  // The lines the file lacks are told first.
+  assert.deepEqual(of(unprobed.replace('- Cue:', 'Cue:')), refused('lacks - Cue:'));
+});
+
 test('route project: Where must be a non-empty path to an existing file, relative to the item folder', () => {
   const miss = check(one('- 2026-12-15: Lesson: a project rule file.', row('2026-12-15', 'a project rule file', 'project', 'notes/none.md', 'x')));
   assert.equal(miss.code, 1, miss.out);

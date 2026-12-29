@@ -5,6 +5,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { lessonProblems } from '../tools/compliance/lesson-file.mjs';
 
 const usage = () => { console.error('usage: node checks/check-lessons.mjs <item-dir> [--kaizen-root <dir>]'); process.exit(2); };
 
@@ -101,9 +102,9 @@ function routeProblem(r) {
     if (!isFile(file)) return `Where ${r.where} file missing`;
     // A link or junction inside lessons/ must not lead out of it.
     if (outside(path.relative(fs.realpathSync(dir), fs.realpathSync(file)))) return `Where ${r.where} is outside lessons/`;
-    const text = read(file);
-    const missing = ['- Cue:', '- Evidence:', '- Probe result:'].filter((k) => !new RegExp(`^${k}`, 'm').test(text));
-    return missing.length ? `${r.where} lacks ${missing.join(', ')}` : null;
+    const { lacks, adoption } = lessonProblems(read(file));
+    const problem = lacks ?? adoption;
+    return problem ? `${r.where} ${problem}` : null;
   }
   if (r.route === 'project') {
     if (!r.where) return 'Where is empty';

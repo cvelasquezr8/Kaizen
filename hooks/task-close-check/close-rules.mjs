@@ -20,14 +20,87 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { findColumns, plain } from '../lib/board-rows.mjs';
 import { hookRules, logDecision, withState } from '../lib/guard-core.mjs';
 import { gitArgs, parse } from '../lib/shell-parse.mjs';
 import { errorText, shellWord, taskGaps } from '../../tools/compliance/compliance.mjs';
+import { lessonProblems } from '../../tools/compliance/lesson-file.mjs';
 import { boardId } from '../../tools/metrics/baseline.mjs';
+import { normalize } from '../../tools/metrics/ledger.mjs';
 import { parseTag } from '../../tools/metrics/session.mjs';
 
-export const RULES = [];
+// The lesson file the latest lesson row of the task names, when it names one of Kaizen; undefined when it does not.
+// { noFolder } with no lessons/ to look in, else { shown, found }: the name as printed, and what the file lacks. found is
+// not there when lessons/ holds no such file.
+function lessonOf({ id, ledger }) {
+  const note = ledger.findLast((x) => x.kind === 'lesson' && x.task === id)?.note;
+  if (!note?.startsWith('kaizen:')) return undefined;
+  // The Kaizen root as the compliance step finds it.
+  const folder = path.resolve(process.env.KAIZEN_ROOT ?? fileURLToPath(new URL('../..', import.meta.url)), 'lessons');
+  if (!fs.statSync(folder, { throwIfNoEntry: false })?.isDirectory()) return { noFolder: true };
+  const file = path.resolve(folder, note.slice('kaizen:'.length).trim().replace(/^lessons[\\/]/, ''));
+  const shown = shellWord(`lessons/${slashed(path.relative(folder, file))}`);
+  const outside = (from, to) => {
+    const way = path.relative(from, to);
+    return !way || way.startsWith('..') || path.isAbsolute(way);
+  };
+  try {
+    // Nothing outside lessons/ is opened: the name is judged first, then where its links lead.
+    if (outside(folder, file) || outside(fs.realpathSync(folder), fs.realpathSync(file)) || !fs.statSync(file).isFile()) return { shown };
+    return { shown, found: lessonProblems(fs.readFileSync(file, 'utf8')) };
+  } catch {
+    return { shown };
+  }
+}
+
+// The command that records the tdd row, built and quoted as the metrics rule builds its commands.
+function tddCommand({ id, dir }) {
+  try {
+    normalize('close', { task: id });
+  } catch {
+    return 'no task id the ledger accepts: fix the id in its Task cell first';
+  }
+  const [item, script] = [dir, fileURLToPath(new URL('../../tools/metrics/metrics.mjs', import.meta.url))].map((p) => p.split(path.sep).join('/'));
+  const unsafe = [item, script].find((p) => shellWord(p) !== p);
+  if (unsafe) return `no command is printed, first fix the folder name in ${shellWord(unsafe)}, which holds a character a shell reads`;
+  return `run node '${script}' record '${item}' tdd task='${id}' red=<yes|no> green=<yes|no> tests_added=<n>`;
+}
+
+export const RULES = [
+  {
+    name: 'lesson-file',
+    serves: 'F02',
+    due: (task) => lessonOf(task) !== undefined,
+    missing: (task) => {
+      const { noFolder, shown, found } = lessonOf(task);
+      if (noFolder) throw new Error('no lessons/ folder under the Kaizen root: set KAIZEN_ROOT to the Kaizen checkout');
+      if (!found) return `the lesson file ${shown}`;
+      return found.lacks && `${shown} ${found.lacks}`;
+    },
+    command: (task) => `complete ${lessonOf(task).shown} as lessons/README.md says`,
+  },
+  {
+    name: 'lesson-probe',
+    serves: 'F03',
+    // Only for a file the rule above finds nothing wrong with, so that one file is never named twice.
+    due: (task) => lessonOf(task)?.found?.lacks === null,
+    missing: (task) => {
+      const { shown, found } = lessonOf(task);
+      return found.adoption && `${shown} ${found.adoption}`;
+    },
+    command: (task) => `run its probe and control, then complete ${lessonOf(task).shown} as lessons/README.md says`,
+  },
+  {
+    name: 'tdd-row',
+    serves: 'F29',
+    // The compliance step already leaves out the tasks that need no such row.
+    due: (task) => task.gaps.some((gap) => gap.check === 'ledger' && gap.detail === 'no tdd row'),
+    missing: () => 'the tdd row',
+    command: tddCommand,
+  },
+];
+
 const ENTRY = 'close-check';
 
 // The commands that move the folder. What brings it back (popd, `cd -`) names no folder the line does not already hold.

@@ -1,4 +1,4 @@
 {
-  "close-check": [],
+  "close-check": ["lesson-file", "lesson-probe", "tdd-row"],
   "worker-report": []
 }
