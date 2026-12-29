@@ -1155,40 +1155,87 @@ test('release destination hard link is refused and the other name keeps its cont
 // ---- what the installed scripts import ----
 // The installer copies skills, agents, hooks and tools, so a script that imports from another folder of the repository starts
 // there and not in an install.
-// Copied, but it needs the repository: only the `import()` of metrics.mjs, which first checks it can run, may load it.
-const REPO_ONLY = new Set(['kaizen/tools/metrics/week.mjs']);
+// Copied, but they need the repository. week.mjs: only the `import()` of metrics.mjs, which first checks it can run, may load
+// it. The two daily scripts come with the rest of tools/ but run from the checkout only, by design (the hook, the installer and
+// the README start them there), so what they load from checks/ is there; no installed script may import them.
+const REPO_ONLY = new Set(['kaizen/tools/metrics/week.mjs', 'kaizen/tools/daily/daily.mjs', 'kaizen/tools/daily/health-jobs.mjs']);
 const GUARDED_CALLER = 'kaizen/tools/metrics/metrics.mjs';
 // The relative specifiers of a module: group 1 and 2 are static imports and re-exports, group 3 is `import()`.
 const IMPORTS = /^[ \t]*(?:import|export)\b[^'"`;()=]*?\bfrom\s*['"](\.[^'"]+)['"]|^[ \t]*import\s*['"](\.[^'"]+)['"]|\bimport\s*\(\s*['"`](\.[^'"`]+)['"`]/gm;
 
-test('installed scripts import only files the installer copies', () => {
+function installedProfile() {
   const t = `${tmp()}/profile`;
   const r = install(['--yes', '--no-tools', '--target', t]);
   assert.equal(r.code, 0, r.text);
-  // Every installed script a hook, a skill or a printed command can start, then everything those load.
-  const queue = fs.readdirSync(t, { recursive: true }).map((f) => f.replace(/\\/g, '/'))
-    .filter((f) => f.endsWith('.mjs') && !f.endsWith('.test.mjs') && !REPO_ONLY.has(f));
+  return t;
+}
+const installedScripts = (t) => fs.readdirSync(t, { recursive: true }).map((f) => f.replace(/\\/g, '/')).filter((f) => f.endsWith('.mjs') && !f.endsWith('.test.mjs'));
+
+// Every installed script a hook, a skill or a printed command can start, then everything those load.
+function walkImports(t) {
+  const queue = installedScripts(t).filter((f) => !REPO_ONLY.has(f));
   const seen = new Set(queue);
   const missing = [];
   for (const from of queue) {
     for (const [, named, bare, dynamic] of read(`${t}/${from}`).matchAll(IMPORTS)) {
       const to = path.posix.join(path.posix.dirname(from), named ?? bare ?? dynamic);
       if (dynamic && from === GUARDED_CALLER && REPO_ONLY.has(to)) continue;
-      if (!fs.existsSync(`${t}/${to}`)) missing.push(`${from} imports ${to}`);
+      if (REPO_ONLY.has(to)) missing.push(`${from} imports ${to}, which runs from the checkout only`);
+      else if (!fs.existsSync(`${t}/${to}`)) missing.push(`${from} imports ${to}`);
       else if (!seen.has(to)) { seen.add(to); queue.push(to); }
     }
   }
+  return { seen, missing };
+}
+
+test('installed scripts import only files the installer copies', () => {
+  const { seen, missing } = walkImports(installedProfile());
   assert.ok(seen.has('kaizen/tools/metrics/metrics.mjs') && seen.has('kaizen/hooks/lib/board-rows.mjs'), 'the walk saw the installed scripts');
   assert.deepEqual(missing, []);
 });
 
 // The walk above reads literal specifiers at the start of a line; a load it cannot read would pass unseen.
 const UNREAD = /\bcreateRequire\b|\brequire\(|\bimport\s*\((?!\s*['"`])|;[ \t]*import\b[^;]*['"]\./;
+// The one computed load let through: the start hook reads checks/schedule.mjs of the checkout KAIZEN_ROOT names, so the path
+// cannot be a literal. One occurrence in that one file; any other computed load, there too, is named.
+const CHECKOUT_LOAD = { file: 'kaizen/hooks/daily-start/daily-start.mjs', load: 'await import(pathToFileURL(file).href)' };
+const unreadLoads = (t) => installedScripts(t).filter((f) => {
+  const text = read(`${t}/${f}`);
+  return UNREAD.test(f === CHECKOUT_LOAD.file ? text.replace(CHECKOUT_LOAD.load, '') : text);
+}).sort();
+
 test('installed scripts load files only in a form the import walk reads', () => {
-  const t = `${tmp()}/profile`;
-  const r = install(['--yes', '--no-tools', '--target', t]);
-  assert.equal(r.code, 0, r.text);
-  const files = fs.readdirSync(t, { recursive: true }).map((f) => f.replace(/\\/g, '/')).filter((f) => f.endsWith('.mjs') && !f.endsWith('.test.mjs'));
-  assert.ok(files.length > 50, 'the installed scripts were read');
-  assert.deepEqual(files.filter((f) => UNREAD.test(read(`${t}/${f}`))), []);
+  const t = installedProfile();
+  assert.ok(installedScripts(t).length > 50, 'the installed scripts were read');
+  assert.deepEqual(unreadLoads(t), []);
+});
+
+// Runs check with the line added to one installed script, then puts the script back.
+function planted(t, file, line, check) {
+  const before = read(`${t}/${file}`);
+  write(`${t}/${file}`, `${before}\n${line}\n`);
+  try { check(); } finally { write(`${t}/${file}`, before); }
+}
+const START_HOOK = 'kaizen/hooks/daily-start/daily-start.mjs';
+
+test('installed scripts: the only computed load let through is the one of the start hook', () => {
+  const t = installedProfile();
+  const cases = [
+    [START_HOOK, 'await import(somewhere);'],
+    [START_HOOK, 'await import(pathToFileURL(file).href);'],
+    [START_HOOK, 'createRequire(import.meta.url);'],
+    ['kaizen/tools/daily/backup-job.mjs', 'await import(pathToFileURL(file).href);'],
+    ['kaizen/hooks/lib/board-rows.mjs', 'await import(somewhere);'],
+  ];
+  for (const [file, line] of cases) planted(t, file, line, () => assert.deepEqual(unreadLoads(t), [file], `${file}: ${line}`));
+});
+
+test('installed scripts: an import of a script that runs from the checkout only is named', () => {
+  const t = installedProfile();
+  const from = 'kaizen/tools/daily/backup-job.mjs';
+  for (const to of ['daily.mjs', 'health-jobs.mjs']) {
+    for (const line of [`import './${to}';`, `await import('./${to}');`]) {
+      planted(t, from, line, () => assert.deepEqual(walkImports(t).missing, [`${from} imports kaizen/tools/daily/${to}, which runs from the checkout only`], line));
+    }
+  }
 });
