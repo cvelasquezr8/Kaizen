@@ -7,6 +7,7 @@ The mistakes of a cooperative agent, written in plain command forms: a push nobo
 - A hostile command author, or a deliberately obfuscated form.
 - A script or program that runs git or opens a file itself: one the agent writes and then runs, one that builds a path at run time, a git hook or remote helper that pushes (`lib/README.md`, `publish-guard/README.md`, `sensitive-path-guard/README.md`).
 - Tools outside the hook matchers, such as MCP servers.
+- What a hook of one project does (`project-hooks/README.md`). It is code that runs with the rights of the user, and no guard sees what it does. The control is at the moment it is added (the owner's words, the scan, the hash), not while it runs; before a run only the hash is compared again.
 
 ## Zero-exception rules
 These are the rules that must not be passed silently. Modes are the ones `guards.default.json` ships and the guard code sets; an edited `guards.json` can differ, is kept by a reinstall and gets a new default only by editing it, and with no `guards.json` every rule not enforced in code is in log mode. A row that names no caller applies to the main thread and to subagents.
@@ -23,6 +24,7 @@ These are the rules that must not be passed silently. Modes are the ones `guards
 | Deleting a protected branch | `danger-guard` `protected-branch-delete`. The rule reads `git branch` only. | enforced in config |
 | Killing a process by name (main thread) | `danger-guard` `process-kill` | enforced in code |
 | Killing a process by name (subagent) | `danger-guard` `subagent-process-kill` | enforced in code, no hatch |
+| Writing the store of project hooks, scripts and skills (subagent or worker pane) | `install-gate` `project-write` | enforced in code, no hatch |
 
 A rule in log mode blocks nothing today: it records a would-deny or a would-ask and the call runs. Log only among the rules above: `danger-guard` `push` and `subagent-git`, and `sensitive-path-guard` `sensitive-file` and `sensitive-folder`. The delete rules `recursive-delete` and `delete-unrecoverable` are log only too (`git-clean` is enforced in config), except a non-recursive delete of a path whose state cannot be read, which is denied in every mode, so today the guards stop neither a recursive delete nor a secret read. Four more rules are held in log mode until their false blocks are fixed: `git-add-sensitive` and `staged-sensitive` (they flag environment files a project versions on purpose), `internal-id` (it flags commits to a private notes repository, where ids are normal content) and `private-term` (it flags a project whose own subject is a listed term).
 
@@ -45,6 +47,7 @@ Each needs a deliberate author. The file at the end of each line is where the be
 - Worker pane: `NewScriptBlock`, `shopt -s expand_aliases`, a copy or link of git under another name. `lib/README.md`
 - A PowerShell backtick escape can hide a command: a backtick-0 after a word (``git push`0``, which PowerShell 5.1 still runs as `git push`), or a backtick in or before the program word of `wsl --exec`. No plain mistake writes one. `lib/shell-parse.mjs`
 - `git @('push','origin')`, with the array written inline, is not read as a push. `publish-guard/publish-guard.mjs`
+- A script that imports the module of the project command, or that writes the files of the store itself, is out of reach of `project-write` and of the command. `install-gate/README.md`
 
 ## The real boundary
 Against a hostile author the guards are not a boundary. What sits outside them is listed here, and the project's own docs call neither a full security boundary: the deny rules are "not a boundary" (`../tools/install/README.md`) and the sandbox "is not a security boundary" (`../catalog/tools.md`).

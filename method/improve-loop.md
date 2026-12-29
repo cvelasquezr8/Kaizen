@@ -14,7 +14,8 @@ Recording, placing and retiring a lesson, and the control outcomes: `method/less
 (not yet practiced) Run the loop only on one of these:
 - an owner correction;
 - a CONFIRMED finding (see `method/judges.md`);
-- a task that needed more than one fix.
+- a task that needed more than one fix;
+- something that repeats inside one project, for that project only: Kaizen proposes a skill, a script or a hook of that project, and adds it only with the owner's OK.
 
 No signal, no loop. Do not run it for taste or for fun.
 
@@ -33,7 +34,7 @@ Had the worker done these right the first time, the result would have been bette
 - Domain editor: business logic and its docs in the item folder or the brain (a missing rule, a wrong doc, a gap that should have been registered).
 - Both are blind to the hidden score and to the judge's tests (`method/hidden-judge.md`). They are never given the orchestrator-only score file.
 - Editors never receive the final diff or any file that contains the judge's tests; give them the trace and the brief only.
-- They propose harness edits only: a skill text, a script, a hook, a doc in the item folder or a brain page. They never edit product code and never decide.
+- They propose harness edits only: a skill text, a script, a hook, a doc in the item folder or a brain page. A proposal may be a skill, script or hook of one project (`tools/project`). They never edit product code and never decide.
 - Each proposal states the failure it fixes and the evidence from the trace.
 
 ## Probe
