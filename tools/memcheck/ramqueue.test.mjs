@@ -1420,7 +1420,7 @@ test('suite turn: memory: after 5 minutes a smaller job behind it is admitted, a
   const measured = take.calls;
   const kept = ask(big);
   assert.deepEqual([kept.why, kept.by.id, take.calls], ['suite', second.id, measured]);
-  assert.equal('memorySince' in stored(dir, big.id), false, 'another answer ends the shortage');
+  assert.equal('memorySince' in stored(dir, big.id), false, 'a held suite ends the shortage');
   remove(second.id, dir);
   assert.equal(ask(big).admitted, true);
   assert.equal(suiteNow().held.id, big.id);
@@ -1437,21 +1437,68 @@ test('suite turn: memory: after 5 minutes a smaller job behind it is admitted, a
   assert.equal(look(starved).admitted, true);
   assert.equal(look(younger).by.id, starved.id);
 
-  // A measurement that fails ends the shortage, and a record that cannot be written is an error, never an answer.
+  // A look with no verdict on memory keeps the shortage: a stepped over suite stays so through the grace window of each job it let by.
+  const fifth = freshDir();
+  const eight = (needGb) => ({ ok: 8 >= needGb, freeGb: 8 });
+  const waiter = queuedSuite(fifth, c, 'a', { needGb: 9 });
+  const next = (t) => tryAdmit(t.id, opts(fifth, c, { measure: eight }));
+  const short = c.t;
+  assert.equal(next(waiter).why, 'memory');
+  while (c.t - short < rq.SUITE_STEP_OVER_MS) {
+    c.t += 20000;
+    assert.equal(next(waiter).why, 'memory');
+  }
+  for (const session of ['b', 'c']) {
+    assert.equal(next(queued(fifth, c, { session, needGb: 2 })).admitted, true, `the job of ${session}`);
+    c.t += 5000;
+    assert.equal(next(waiter).why, 'grace');
+    c.t += GRACE_MS;
+    assert.equal(next(waiter).why, 'memory');
+  }
+  assert.equal(stored(fifth, waiter.id).memorySince, short);
+
+  // A reading that is enough on its own, refused only by the reservation, is enough: the suite counts again until it can start.
+  const ten = (needGb) => ({ ok: 10 >= needGb, freeGb: 10 });
+  const reserved = () => tryAdmit(waiter.id, opts(fifth, c, { measure: ten }));
+  const over = Math.max(...view({ dir: fifth, now: c.now, isAlive: alive }).held.map((t) => t.admittedAt)) + rq.RECENT_LEASE_MS;
+  const refused = reserved();
+  assert.deepEqual([refused.why, refused.reading.measuredOk], ['memory', true]);
+  assert.equal(next(queued(fifth, c, { session: 'd', needGb: 2 })).why, 'suite', 'the suite counts again');
+  assert.equal('memorySince' in stored(fifth, waiter.id), false, 'it ends the shortage');
+  while (c.t + 20000 < over) {
+    c.t += 20000;
+    assert.equal(reserved().why, 'memory');
+    assert.equal('memorySince' in stored(fifth, waiter.id), false, 'and never starts one');
+  }
+  c.t = over;
+  assert.equal(reserved().admitted, true);
+
+  // A deadline and a failed measurement are no verdict either. A reading that is enough ends the shortage, admitted or not.
   const third = freshDir();
   const s = queuedSuite(third, c, 'a');
-  const tried = (measure) => tryAdmit(s.id, opts(third, c, { graceMs: 0, measure }));
+  const tried = (measure, extra = {}) => tryAdmit(s.id, opts(third, c, { graceMs: 0, measure, ...extra }));
   const broken = () => { throw new Error('no reading'); };
+  const slow = (reading) => () => { c.t += 2000; return reading(); };
+  const began = c.t;
   tried(low);
-  assert.equal(stored(third, s.id).memorySince, c.t);
-  assert.equal(tried(broken).why, 'measure-error');
-  assert.equal('memorySince' in stored(third, s.id), false);
+  assert.equal(stored(third, s.id).memorySince, began);
+  for (const [why, measure, deadlineIn] of [['deadline', low, 0], ['deadline', slow(low), 1000], ['measure-error', broken, 60000]]) {
+    c.t += 1000;
+    assert.equal(tried(measure, { deadline: c.t + deadlineIn }).why, why);
+    assert.equal(stored(third, s.id).memorySince, began, `${why} keeps it`);
+  }
+  assert.equal(tried(slow(ok), { deadline: c.t + 1000 }).why, 'deadline');
+  assert.equal('memorySince' in stored(third, s.id), false, 'a reading that is enough ends it');
+
+  // A record that cannot be written is an error, never an answer; a failed measurement writes none.
+  const again = c.t;
+  tried(low);
   assert.throws(() => tried(() => { blockWrite(third, s.id); return low(); }), 'the refusal cannot be recorded');
-  assert.equal('memorySince' in stored(third, s.id), false);
+  assert.equal(stored(third, s.id).memorySince, again);
   const fourth = freshDir();
   const u = queuedSuite(fourth, c, 'a');
   tryAdmit(u.id, opts(fourth, c, { measure: low }));
-  assert.throws(() => tryAdmit(u.id, opts(fourth, c, { measure: () => { blockWrite(fourth, u.id); return broken(); } })), 'the end of the shortage cannot be recorded');
+  assert.equal(tryAdmit(u.id, opts(fourth, c, { measure: () => { blockWrite(fourth, u.id); return broken(); } })).why, 'measure-error');
 });
 
 test('suite turn: a lease of its own session does not hold it, a pause of its session removes it, a mark that is not true changes nothing', () => {
@@ -1536,6 +1583,22 @@ test('suite turn: --status and --wait-suite, the queue that cannot be read inclu
   assert.deepEqual([code, reads, said.length, complained.length], [1, 6, 1, 1]);
   assert.match(complained[0], /queue busy/);
   assert.deepEqual(pauses, [15000, 15000, 15000, 15000, 15000]);
+
+  // Free takes two looks in a row: one that finds no suite, as when a ticket file is busy for a moment, is not enough.
+  const none = { time: 0, suite: { held: null, waiting: [] } };
+  const looks = [held, none, held, none, null, none, none];
+  let look = 0;
+  const waits = [];
+  const heard = [];
+  const ended = rq.waitSuite({
+    read: () => { const step = looks[look++]; if (!step) throw new Error('queue busy'); return step; },
+    pause: (ms) => waits.push(ms), say: (s) => heard.push(s), complain: () => {},
+  });
+  assert.deepEqual([ended, look, heard.length, heard.at(-1)], [0, 7, 2, 'suite turn free']);
+  assert.deepEqual(waits, [15000, 1000, 15000, 1000, 15000, 1000]);
+  const quick = [];
+  rq.waitSuite({ everyMs: 200, read: () => none, pause: (ms) => quick.push(ms), say: () => {} });
+  assert.deepEqual(quick, [200], 'a shorter --every is the second look too');
 
   const broken = fs.mkdtempSync(path.join(root, 'suite-broken-'));
   fs.writeFileSync(path.join(broken, 'ramqueue'), 'not a folder');

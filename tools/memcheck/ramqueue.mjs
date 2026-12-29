@@ -6,10 +6,10 @@
 // The order is by arrival unless the session turns (turns.mjs) say otherwise. A session runs one suite at a time, and the memory
 // of jobs just admitted is held back from the next reading, because a job that just started has not allocated it yet.
 // A full suite wants the machine: its ticket is marked suite, and while it waits or runs, other shell work and other sessions'
-// launches are not admitted (admission). A suite that memory alone has held back for 5 minutes stops counting until it can start.
+// launches are not admitted (admission). A suite that memory alone has held back for 5 minutes stops counting until its memory is enough.
 //
 // Usage: node ramqueue.mjs --status [--json]             (held leases, waiters and who has the suite turn)
-//        node ramqueue.mjs --wait-suite [--every <s>]    (ends when no suite has the turn; it looks every 15 s)
+//        node ramqueue.mjs --wait-suite [--every <s>]    (looks every 15 s; ends when two looks in a row find no suite)
 //
 // Queue = one JSON file per ticket (<id>.json) plus meta.json (the time of the last admission) in <queue home>/ramqueue. The
 // queue home is shared by every profile: ~/.claude/kaizen, or KAIZEN_GUARD_HOME when it is set.
@@ -52,6 +52,7 @@ export const RECENT_LEASE_MS = 5 * 60 * 1000;
 export const TTL_SUITE_MS = 40 * 60 * 1000; // a held suite ends this long after its admission or last renewal
 export const SUITE_STEP_OVER_MS = 5 * 60 * 1000; // a waiting suite that memory alone held back this long stops counting
 export const WAIT_SUITE_EVERY_MS = 15000;
+const WAIT_SUITE_CONFIRM_MS = 1000; // the second look that says free comes this long after the first, or --every when shorter
 // A foreground lease blocks its own session this long. A call rejected after it was admitted may never fire the release hook, and
 // its leftover lease must not hold the session for the whole ttl. It is above the default 10 minute limit of a foreground command.
 export const FOREGROUND_BLOCK_MS = 15 * 60 * 1000;
@@ -434,8 +435,9 @@ export function enqueue(fields, { dir = queueDir(), now = Date.now, isAlive = pi
 
 // One admission attempt for a waiting ticket; every attempt also refreshes the ticket's heartbeat. Returns
 // { admitted, why, position?, reading?, error?, pause?, by? }. A ticket whose session is paused is removed (why 'paused'). A waiting
-// suite holds memorySince, the time since which memory alone has kept it out: a memory refusal starts or keeps it, any other
-// answer ends it.
+// suite holds memorySince, the time since which it has been short of memory: a memory refusal starts or keeps it; a reading that is
+// enough on its own (even if the reservation refuses it), another suite in its way, a pause or its admission ends it; a look with
+// no verdict on memory (grace, a deadline, a failed measurement) leaves it as it was.
 // measure(needGb) returns { ok, ... } or throws; a throw comes back as why 'measure-error' with the error, so the caller
 // decides whether to keep waiting or to fail open. deadline (absolute ms) is the end of the caller's budget: an attempt at or
 // after it, or a measurement that ends after it, never admits (why 'deadline'). A queue failure (lock, filesystem) throws.
@@ -447,8 +449,7 @@ export function tryAdmit(id, { dir = queueDir(), now = Date.now, isAlive = pidAl
     const tickets = pruned(dir, at, isAlive);
     const me = tickets.find((t) => t.id === id);
     const a = admission(tickets, readMeta(dir, at, true), id, { now: at, graceMs: grace, turns: turnsOf(dir, at) });
-    const answered = a.why !== 'unmeasured' || at >= deadline;
-    if (me && me.admittedAt == null) writeAtomic(ticketFile(dir, id), { ...me, heartbeatAt: at, ...(isSuite(me) && answered ? { memorySince: undefined } : {}) });
+    if (me && me.admittedAt == null) writeAtomic(ticketFile(dir, id), { ...me, heartbeatAt: at, ...(isSuite(me) && a.why === 'suite' ? { memorySince: undefined } : {}) });
     if (a.why === 'paused') fs.rmSync(ticketFile(dir, id), { force: true });
     return { a, me, at };
   });
@@ -460,12 +461,6 @@ export function tryAdmit(id, { dir = queueDir(), now = Date.now, isAlive = pidAl
   try {
     reading = take(first.me.needGb);
   } catch (error) {
-    if (isSuite(first.me) && first.me.memorySince != null) {
-      withLock(dir, () => {
-        const me = pruned(dir, now(), isAlive).find((t) => t.id === id);
-        if (me) writeAtomic(ticketFile(dir, id), { ...me, memorySince: undefined });
-      });
-    }
     return { admitted: false, why: 'measure-error', position: 1, error };
   }
   const second = withLock(dir, () => {
@@ -476,7 +471,10 @@ export function tryAdmit(id, { dir = queueDir(), now = Date.now, isAlive = pidAl
     const a = at >= deadline ? { admit: false, why: 'deadline', position: 1 }
       : admission(tickets, readMeta(dir, at, true), id, { now: at, graceMs: grace, memoryOk: reading.ok === true, turns: turnsOf(dir, at) });
     if (a.why === 'paused') fs.rmSync(ticketFile(dir, id), { force: true });
-    else if (!a.admit && me && isSuite(me)) writeAtomic(ticketFile(dir, id), { ...me, memorySince: a.why === 'memory' ? me.memorySince ?? at : undefined });
+    else if (!a.admit && me && isSuite(me)) {
+      const ended = reading.ok === true || reading.measuredOk === true || a.why === 'suite';
+      writeAtomic(ticketFile(dir, id), { ...me, memorySince: ended ? undefined : a.why === 'memory' ? me.memorySince ?? at : me.memorySince });
+    }
     if (!a.admit) return a;
     if (withdrawn()) {
       fs.rmSync(ticketFile(dir, id), { force: true });
@@ -583,28 +581,35 @@ export function statusJson(v) {
   return { time: new Date(v.time).toISOString(), held: v.held.map((t) => row(t)), waiting: v.waiting.map((t, i) => row(t, i + 1)), ...(v.reservedGb ? { reservedGb: v.reservedGb } : {}), ...(v.suite ? { suiteTurn: suiteText(v) } : {}) };
 }
 
-// Waits until no suite counts, saying once who has the turn. It only reads: no lock, nothing removed. 0 when the turn is free, 1
-// when the queue cannot be read three times in a row.
+// Waits until no suite counts, saying once who has the turn. Free takes two looks in a row, because a look misses a ticket file that
+// is busy for a moment. It only reads: no lock, nothing removed. 0 when the turn is free, 1 when the queue cannot be read three
+// times in a row.
 export function waitSuite({ everyMs = WAIT_SUITE_EVERY_MS, read = view, pause = sleep, say = console.log, complain = console.error } = {}) {
   let told = false;
   let failed = 0;
+  let empty = 0; // looks in a row that found no suite
   for (;;) {
     try {
       const v = read();
       failed = 0;
       if (!v.suite.held && !v.suite.waiting.length) {
-        say('suite turn free');
-        return 0;
+        if (++empty === 2) {
+          say('suite turn free');
+          return 0;
+        }
+      } else {
+        empty = 0;
+        if (!told) say(`suite turn: ${suiteText(v)}`);
+        told = true;
       }
-      if (!told) say(`suite turn: ${suiteText(v)}`);
-      told = true;
     } catch (e) {
+      empty = 0;
       if (++failed === 3) {
         complain(`ramqueue failed: ${e.message}`);
         return 1;
       }
     }
-    pause(everyMs);
+    pause(empty ? Math.min(everyMs, WAIT_SUITE_CONFIRM_MS) : everyMs);
   }
 }
 
