@@ -359,6 +359,60 @@ test('tripwire evidence: could-not-check is BROKEN, a clean verdict is LIVE', as
   assert.equal(state(good, 'hook:judge-tripwire'), 'OK');
 });
 
+const NO_REPO = 'no git repository to look at';
+const OLD_NO_REPO = 'the cwd is not in a git repo';
+const tripRow = (ago, verdict, reason = 'x') => ({ time: iso(ago), session: S, agent: 'a1', role: 'worker', verdict, reason });
+const tripRun = (rows) => run(world({ comps: ['hook:judge-tripwire'], triggers: { 'hook:judge-tripwire': { trigger: 'none', evidence: 'tripwire', maxAgeDays: 7 } }, logs: { tripwire: rows } }));
+
+for (const [name, reason] of [['the present reason', NO_REPO], ['the reason of older log lines', OLD_NO_REPO]]) {
+  test(`tripwire evidence: could-not-check with ${name} for "no repository" is not a failure, and the line and summary count it`, async () => {
+    const r = await tripRun([tripRow(days(8), 'could-not-check', reason), ...[4, 3, 2].map((h) => tripRow(hours(h), 'could-not-check', reason))]);
+    assert.equal(lineOf(r, 'hook:judge-tripwire'), `OK liveness-hook:judge-tripwire: live (last ${dateOf(hours(2))}; 3 runs had no git repository to look at)`);
+    assert.match(r.summary, /, 3 runs had no git repository to look at \(\d+ ms\)$/);
+    assert.equal(r.counts.broken, 0);
+    assert.equal(r.ok, true);
+  });
+}
+
+test('tripwire evidence: the hook line says "1 run had" and "2 runs had", the summary keeps the style of its other counts', async () => {
+  for (const [hoursAgo, words] of [[[2], '1 run had'], [[3, 2], '2 runs had']]) {
+    const r = await tripRun(hoursAgo.map((h) => tripRow(hours(h), 'could-not-check', NO_REPO)));
+    assert.equal(lineOf(r, 'hook:judge-tripwire'), `OK liveness-hook:judge-tripwire: live (last ${dateOf(hours(2))}; ${words} no git repository to look at)`);
+    assert.match(r.summary, new RegExp(`, ${hoursAgo.length} runs had no git repository to look at \\(\\d+ ms\\)$`));
+  }
+});
+
+test('tripwire evidence: a contaminated run with no repository is a run like any other', async () => {
+  const r = await tripRun([tripRow(hours(2), 'contaminated', 'contaminated: transcript: marker')]);
+  assert.equal(lineOf(r, 'hook:judge-tripwire'), `OK liveness-hook:judge-tripwire: live (last ${dateOf(hours(2))})`);
+  assert.doesNotMatch(r.summary, /git repository/);
+});
+
+test('tripwire evidence: real failures beside runs with no repository stay BROKEN and only they are counted as failures', async () => {
+  const r = await tripRun([
+    tripRow(hours(6), 'could-not-check', NO_REPO),
+    tripRow(hours(5), 'could-not-check', 'too many untracked files'),
+    tripRow(hours(4), 'no-verdict', 'the transcript changed while it was checked'),
+    tripRow(hours(3), 'could-not-check', OLD_NO_REPO),
+  ]);
+  assert.equal(lineOf(r, 'hook:judge-tripwire'), `BROKEN liveness-hook:judge-tripwire: "no-verdict: the transcript changed while it was checked" on ${dateOf(hours(4))} (+1 more) (owner: none)`);
+  assert.match(r.summary, /, 2 runs had no git repository to look at \(\d+ ms\)$/);
+});
+
+test('tripwire evidence: only a could-not-check with exactly a "no repository" reason is excused', async () => {
+  for (const [verdict, reason] of [['could-not-check', `${NO_REPO} here`], ['could-not-check', 'git repo discovery failed'], ['no-verdict', NO_REPO], ['no-verdict', OLD_NO_REPO]]) {
+    const r = await tripRun([tripRow(hours(2), verdict, reason)]);
+    assert.match(lineOf(r, 'hook:judge-tripwire'), /^BROKEN /, `${verdict}: ${reason}`);
+    assert.doesNotMatch(r.summary, /git repository/, `${verdict}: ${reason}`);
+  }
+});
+
+test('tripwire evidence: with no run without a repository the line and the summary do not mention one', async () => {
+  const r = await tripRun([tripRow(hours(2), 'clean')]);
+  assert.equal(lineOf(r, 'hook:judge-tripwire'), `OK liveness-hook:judge-tripwire: live (last ${dateOf(hours(2))})`);
+  assert.match(r.summary, /^liveness: 1\/1 live, 0 dormant, 0 broken, 0 unknown \(\d+ ms\)$/);
+});
+
 test('scan evidence: a tool run, a skill and an agent from transcripts are LIVE; unused ones are DORMANT', async () => {
   const comps = ['tool:foo', 'check:bar', 'skill:docs', 'agent:worker', 'skill:unused'];
   const triggers = Object.fromEntries(comps.map((c) => [c, { trigger: 'none', evidence: `scan:${c.startsWith('agent') ? 'agent' : c.startsWith('skill') ? 'skill' : 'run'}`, maxAgeDays: 7 }]));

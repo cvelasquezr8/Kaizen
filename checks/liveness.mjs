@@ -9,7 +9,9 @@
 //   R1 every trigger event in the window needs its own run (same session and tool_use id, or, for runs-session
 //      evidence, a run in the same session after the event and before the next one); each run covers one trigger.
 //   R2 no trigger event: LIVE only when the last run is at most maxAgeDays old (day granularity), else DORMANT.
-//   R3 any recorded failure in the window (guard-budget deny, hook failed or timed out, could-not-check) is BROKEN.
+//   R3 any recorded failure in the window (guard-budget deny, hook failed or timed out, could-not-check) is BROKEN. A
+//      tripwire could-not-check that only says there was no git repository to look at is not one: the live line of the
+//      component and the summary count those runs.
 //   R4 UNKNOWN when evidence cannot be read or parsed, the map entry is missing or the hook number cannot be mapped;
 //      a missing projects folder is not that: it means no transcripts yet (the summary says so).
 //   R5 precedence UNKNOWN, BROKEN, DORMANT, LIVE.   R6 an owner exception hides DORMANT, BROKEN or UNKNOWN until it expires.
@@ -72,6 +74,8 @@ const HOOK_CMD = /kaizen[\\/]hooks[\\/]([\w-]+)[\\/]/;
 const BY_DESIGN = 'idle-by-design';
 const PASSING = new Set(['OK', 'IDLE', 'IDLE-BY-DESIGN', 'STALE-TRIGGER']); // no failure: never excepted, no owner task
 const AMBIGUOUS = ', profile ambiguous'; // ends a line that rests on a transcript both profiles hold
+// The tripwire's reasons for a run that had nothing to diff: the present one, and the one older log lines carry.
+const NO_REPOSITORY = new Set(['no git repository to look at', 'the cwd is not in a git repo']);
 // A run line as logRun writes it: a match is a well-formed record, so time, session, component and toolUseId are read
 // without parsing it. Any other shape, a damaged line included, is left to the full parse. So is a later key that repeats
 // one of the four or is written with escapes (it could repeat one): the full parse keeps the last value of a key.
@@ -406,6 +410,8 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
   // A no-verdict is only a missed look: it is settled when the same named agent has a clean or contaminated line appended
   // after it (file order, not timestamp: the log is append-only and clocks can tie).
   const superseded = (rows, i) => typeof rows[i].agent === 'string' && rows[i].agent !== '' && rows.slice(i + 1).some((x) => x.agent === rows[i].agent && (x.verdict === 'clean' || x.verdict === 'contaminated'));
+  const noRepo = new Set(); // tripwire rows of runs with no git repository to look at, once each
+  const noRepoNote = (noun) => `${noRepo.size} ${noun} had no git repository to look at`;
   // R3 sources: guard-budget rows, hook failed or timed out results mapped by hook number, could-not-check verdicts.
   // Every failure that can be read is pushed into out: a source that cannot be opened, a torn line or a hook number that
   // maps to no hook never hides another one. The first such problem is thrown after all sources were read.
@@ -442,7 +448,10 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
       }
     });
     part(() => {
-      if (spec.evidence === 'tripwire') readable(tripwireFile).forEach((r, i, rows) => { if (r.verdict === 'could-not-check' || (r.verdict === 'no-verdict' && !superseded(rows, i))) out.push({ _t: r._t, text: `"${r.verdict}: ${r.reason}"` }); });
+      if (spec.evidence === 'tripwire') readable(tripwireFile).forEach((r, i, rows) => {
+        if (r.verdict === 'could-not-check' && NO_REPOSITORY.has(r.reason)) noRepo.add(r);
+        else if (r.verdict === 'could-not-check' || (r.verdict === 'no-verdict' && !superseded(rows, i))) out.push({ _t: r._t, text: `"${r.verdict}: ${r.reason}"` });
+      });
     });
     if (unread) throw unread;
   };
@@ -529,7 +538,7 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
       const b = broken.reduce((x, y) => (y._t > x._t ? y : x));
       return { state: 'BROKEN', text: `${b.text} on ${ymd(b._t)}${b.note ?? ''}${broken.length > 1 ? ` (+${broken.length - 1} more)` : ''}` };
     }
-    const live = () => ({ state: 'OK', text: `live (last ${ymd(last)})` });
+    const live = () => ({ state: 'OK', text: `live (last ${ymd(last)}${spec.evidence === 'tripwire' && noRepo.size ? `; ${noRepoNote(noRepo.size === 1 ? 'run' : 'runs')}` : ''})` });
     if (designed) return rows.length ? live() : { state: 'IDLE-BY-DESIGN', text: spec.reason.trim().replace(/\s+/g, ' ') };
     const request = split(spec.trigger)[0] === 'request';
     const newest = judged.at(-1);
@@ -569,7 +578,7 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
     return `${r.state} liveness-${id}: ${r.text}${PASSING.has(r.state) ? '' : ` (owner: ${owners[id] || 'none'})`}${readNote(id, map[id])}`;
   });
   const passed = [BY_DESIGN, 'stale-trigger'].map((k) => (counts[k] ? `, ${counts[k]} ${k}` : '')).join('');
-  const summary = `liveness: ${counts.live}/${counts.total} live, ${counts.dormant} dormant, ${counts.broken} broken, ${counts.unknown} unknown${counts.excepted ? `, ${counts.excepted} excepted` : ''}${idle.length ? `, ${idle.length} idle (${idle.join(', ')})` : ''}${passed}${noHook.size ? `, ${noHook.size} calls reached no hook` : ''}${hookless.size ? `, ${hookless.size} sessions ran no Kaizen hook` : ''}${homes.length > 1 ? `, ${homes.length} profiles read` : ''} (${Date.now() - started} ms)${noTranscripts ? ' (no transcripts yet)' : ''}`;
+  const summary = `liveness: ${counts.live}/${counts.total} live, ${counts.dormant} dormant, ${counts.broken} broken, ${counts.unknown} unknown${counts.excepted ? `, ${counts.excepted} excepted` : ''}${idle.length ? `, ${idle.length} idle (${idle.join(', ')})` : ''}${passed}${noHook.size ? `, ${noHook.size} calls reached no hook` : ''}${hookless.size ? `, ${hookless.size} sessions ran no Kaizen hook` : ''}${noRepo.size ? `, ${noRepoNote('runs')}` : ''}${homes.length > 1 ? `, ${homes.length} profiles read` : ''} (${Date.now() - started} ms)${noTranscripts ? ' (no transcripts yet)' : ''}`;
   return { lines, summary, counts, idle, ok: !counts.dormant && !counts.broken && !counts.unknown };
 }
 
