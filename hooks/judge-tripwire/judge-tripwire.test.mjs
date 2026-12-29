@@ -586,6 +586,15 @@ test('TW.s a cwd that no longer exists is a failed repo discovery, not a folder 
   }
 });
 
+test('TW.t a bare repository as cwd counts as outside any repo and never ends clean', (t) => {
+  const s = setup(t);
+  const cwd = looseDir(s, 'bare');
+  assert.equal(gitIn(cwd, 'init', '-q', '--bare').status, 0);
+  s.run(s.input({ cwd }));
+  assert.equal(s.verdict('a1').verdict, 'could-not-check');
+  assert.equal(s.logLines().at(-1).reason, 'the cwd is not in a git repo');
+});
+
 test('TW.p a repo discovery that fails or times out in the cwd or in a written folder is could-not-check, never read as outside any repo', (t) => {
   const s = setup(t);
   const cwd = looseDir(s);

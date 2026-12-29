@@ -74,7 +74,7 @@ const HOOK_CMD = /kaizen[\\/]hooks[\\/]([\w-]+)[\\/]/;
 const BY_DESIGN = 'idle-by-design';
 const PASSING = new Set(['OK', 'IDLE', 'IDLE-BY-DESIGN', 'STALE-TRIGGER']); // no failure: never excepted, no owner task
 const AMBIGUOUS = ', profile ambiguous'; // ends a line that rests on a transcript both profiles hold
-// A tripwire row for a run started outside every git repository: the look was complete, so it is no failure of the hook.
+// A tripwire row for a run started outside every git repository: the check ran to its end, so it is no failure of the hook.
 const startedOutside = (r) => r.verdict === 'could-not-check' && r.reason === 'the cwd is not in a git repo';
 // A run line as logRun writes it: a match is a well-formed record, so time, session, component and toolUseId are read
 // without parsing it. Any other shape, a damaged line included, is left to the full parse. So is a later key that repeats
@@ -407,7 +407,7 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
     return t;
   };
 
-  // A no-verdict is only a missed look: it is settled when the same named agent has a complete one appended after it, clean,
+  // A no-verdict is only a missed look: it is settled when the same named agent has one that ran to its end appended after it, clean,
   // contaminated or started outside a repository (file order, not timestamp: the log is append-only and clocks can tie).
   const superseded = (rows, i) => typeof rows[i].agent === 'string' && rows[i].agent !== '' && rows.slice(i + 1).some((x) => x.agent === rows[i].agent && (x.verdict === 'clean' || x.verdict === 'contaminated' || startedOutside(x)));
   const outside = new Set(); // tripwire rows of runs started outside a git repository, once each
