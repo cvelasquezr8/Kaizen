@@ -55,11 +55,11 @@ The goal is easier reading, not fewer lines. Change nothing just to have a resul
 
 ## Proof
 
-1. Before editing, copy the listed files to a `mktemp -d` folder.
+1. Before editing, copy the listed files to a `mktemp -d` folder. Save there the output of `git diff` and `git status --short` too: it shows the work that was already uncommitted.
 2. Run the same focused tests after. A new failure: undo that edit by hand. Never change a test to pass.
 3. Code no test covers: only edits whose equivalence is visible by reading. Say so in the report.
 4. Lint is clean on the changed lines.
-5. Compare the files with the copies, and run `git diff --stat` to catch a changed file that is not on the list. Undo anything outside the list by editing the file. Never use a git command that discards work (`checkout`, `restore`, `reset`, `stash`, `clean`).
+5. Compare the listed files with the copies, and run `git diff` and `git status --short` again to compare them with the saved output. Undo, by editing the file, only what you changed in this pass outside the list. Leave every other difference as it is and report it: it is someone else's work or was there before. Never use a git command that discards work (`checkout`, `restore`, `reset`, `stash`, `clean`).
 
 ## Report
 
