@@ -51,6 +51,15 @@ function load(file, name, fits) {
   return null;
 }
 
+// A name or value taken from a file may hold line breaks; each gap and difference stays one line.
+const print = (found) => { for (const line of found) console.log(line.replace(/[\r\n]+/g, ' ')); };
+
+// JSON.parse keeps only the last block of a repeated id, so the ids are counted in the text of the contract.
+function checkRepeats(text) {
+  const ids = [...text.matchAll(/"(F\d\d)"\s*:/g)].map((match) => match[1]);
+  for (const id of new Set(ids)) if (ids.indexOf(id) !== ids.lastIndexOf(id)) gap(id, 'functions', 'written twice');
+}
+
 // Without a usable map (null) the checks that need it are skipped; its own line already fails the run.
 function checkContract({ functions, support }, map) {
   for (const id of Object.keys(functions)) if (!IDS.includes(id)) gap(id, 'functions', 'id outside F01 to F71');
@@ -115,14 +124,17 @@ function differences(here, there) {
 const contract = load(path.join(ROOT, CONTRACT), CONTRACT, isContract);
 const map = load(path.join(ROOT, MAP), MAP, isObject);
 const other = sameArg === undefined ? null : load(path.resolve(sameArg), sameArg, isContract);
-if (contract) checkContract(contract, map);
+if (contract) {
+  checkRepeats(fs.readFileSync(path.join(ROOT, CONTRACT), 'utf8'));
+  checkContract(contract, map);
+}
 
-for (const line of gaps) console.log(line);
+print(gaps);
 console.log(gaps.length ? `FUNCTIONS FAIL ${gaps.length}` : `FUNCTIONS OK ${Object.keys(contract.functions).length}`);
 let different = [];
 if (contract && other) {
   different = differences(contract, other);
-  for (const line of different) console.log(line);
+  print(different);
   console.log(different.length ? `SAME FAIL ${different.length}` : `SAME ${Object.keys(contract.functions).length}`);
 }
 process.exitCode = gaps.length || different.length ? 1 : 0;

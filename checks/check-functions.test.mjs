@@ -223,6 +223,42 @@ test('a liveness map that is missing, not JSON or of another shape is one named 
   for (const [text, problem] of [...UNUSABLE, ['"map"', 'wrong shape']]) fails(check({ map: text }), `FAIL checks/liveness-triggers.json: ${problem}`);
 });
 
+test('a line break in a value, an id or a component name is a space, so a gap stays one line', () => {
+  fails(check({ functions: withChange((c) => { c.functions.F03.state = 'extend\n'; }) }), `FAIL F03 state: unknown "extend " ${EDIT}`);
+  fails(check({ functions: withChange((c) => { c.functions['F72\nx'] = { ...c.functions.F03 }; }) }), `FAIL F72 x functions: id outside F01 to F71 ${EDIT}`);
+  fails(check({ functions: withChange((c) => { c.functions.F03.components = ['tool:gho\nst']; }) }), `FAIL F03 components: tool:gho st is not in checks/liveness-triggers.json ${EDIT}`);
+});
+
+test('a run of line breaks in a DIFF line is one space', () => {
+  const same = decided(contract());
+  same.functions['F72\r\n\r\nx'] = { state: 'build', components: [] };
+  assert.deepEqual(check({ same }), { code: 1, out: lines('FUNCTIONS OK 71', `DIFF F72 x functions: only in the --same file ${EDIT}`, 'SAME FAIL 1'), err: '' });
+});
+
+// The contract as text, with empty blocks of an id written before its own: JSON.parse keeps only the last.
+const repeated = (id, times) => JSON.stringify(contract()).replace('"functions":{', `"functions":{${`"${id}" : {},`.repeat(times)}`);
+
+test('an id written more than once fails and is named once, although its last block is sound', () => {
+  for (const times of [1, 2]) fails(check({ functions: repeated('F20', times) }), `FAIL F20 functions: written twice ${EDIT}`);
+});
+
+test('a text that quotes an id is not a repeat', () => {
+  passes(check({ functions: withChange((c) => { c.functions.F44.due = 'the "F03": case'; }) }));
+});
+
+test('--same fails on a component repeated in one list and names the function', () => {
+  const same = decided(contract());
+  same.functions.F01.components = ['tool:a', 'tool:a'];
+  assert.deepEqual(check({ same }), { code: 1, out: lines('FUNCTIONS OK 71', `DIFF F01 components: ["tool:a"] here, ["tool:a","tool:a"] in the --same file ${EDIT}`, 'SAME FAIL 1'), err: '' });
+});
+
+test('a folder given as --same is one line that says it cannot be read', () => {
+  const root = temp();
+  put(path.join(root, 'checks', 'functions.json'), contract());
+  put(path.join(root, 'checks', 'liveness-triggers.json'), liveness());
+  fails(run(['--root', root, '--same', root]), `FAIL ${root}: cannot be read (EISDIR)`);
+});
+
 test('a wrong argument prints the usage and exits 2', () => {
   for (const args of [['--nope'], ['--nope', 'x'], ['extra'], ['--root'], ['--same'], ['--root', '--same'], ['--root', '']]) {
     assert.deepEqual(run(args), { code: 2, out: '', err: 'usage: node checks/check-functions.mjs [--root <dir>] [--same <file>]\n' }, args.join(' '));
