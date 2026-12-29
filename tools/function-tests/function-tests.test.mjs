@@ -219,6 +219,7 @@ test('a case that sets a variable outside the list, a path or a logs folder outs
   const inHome = (name, value) => `env: (s) => ({ ${name}: ${value} }),`;
   const drive = WIN ? `${os.tmpdir().toUpperCase().startsWith('Q') ? 'R' : 'Q'}:\\items` : '/somewhere/else';
   const mode = json(json({ guards: { guard: { mode: 'log' } }, allow: [] }));
+  const logLink = (at, name) => `files: (s) => { fs.mkdirSync(path.join(s.guardHome, 'logs')); fs.symlinkSync(${json(at('outside'))}, path.join(s.guardHome, 'logs', '${name}'), 'junction'); },`;
   const outsideInput = (at, key) => `input: () => ({ ${key}: ${json(at('outside'))}, tool_input: { command: 'ls' } }),`;
   const refused = {
     F01: [() => `env: () => ({ KAIZEN_ROLE: 'worker' }),`, /a case may not set KAIZEN_ROLE/],
@@ -234,6 +235,8 @@ test('a case that sets a variable outside the list, a path or a logs folder outs
     F11: [(at) => outsideInput(at, 'cwd'), /input's cwd/],
     F12: [(at) => outsideInput(at, 'transcript_path'), /input's transcript_path/],
     F13: [(at) => outsideInput(at, 'agent_transcript_path'), /input's agent_transcript_path/],
+    F14: [(at) => logLink(at, 'guards.jsonl'), /logs folder/],
+    F15: [(at) => logLink(at, 'runs.jsonl'), /logs folder/],
   };
   const k = kit(t, {
     hooks: { guard: (at) => `fs.writeFileSync(${json(at('started'))}, 'x');` },
@@ -590,6 +593,9 @@ test('a case about another hook or mod than the contract gives its function is r
         F02: ENTRY(),
         F03: json({ mod: 'skills/other-mod', due: 'a', quiet: 'b' }),
         F04: ENTRY(),
+        F05: ENTRY('mod: true,'),
+        F06: json({ mod: 5, due: 'a', quiet: 'b' }),
+        F07: json({ mod: {}, due: 'a', quiet: 'b' }),
       },
     },
     contract: {
@@ -599,14 +605,17 @@ test('a case about another hook or mod than the contract gives its function is r
       F04: { components: ['mod:guard'] },
     },
   });
-  const result = await runFunctions(['F01', 'F02', 'F03', 'F04'], k.options);
+  const result = await runFunctions(['F01', 'F02', 'F03', 'F04', 'F05', 'F06', 'F07'], k.options);
   const refused = (id, why) => ['due', 'quiet', 'skipped'].map((kind) => `FAIL ${id} ${kind}: refused: ${why}`);
   assert.deepEqual(result.lines, [
     ...refused('F01', 'the case is about hook:guard, but the contract gives F01 hook:publisher'),
     ...refused('F02', 'the case is about hook:guard, but the contract gives F02 no hook and no mod'),
     ...refused('F03', 'the case is about mod:other-mod, but the contract gives F03 mod:stand-mod'),
     ...refused('F04', 'the case is about hook:guard, but the contract gives F04 mod:guard'),
-    'CASES 0/12',
+    ...refused('F05', 'mod is not a text: true'),
+    ...refused('F06', 'mod is not a text: 5'),
+    ...refused('F07', 'mod is not a text: {}'),
+    'CASES 0/21',
   ]);
   assert.equal(fs.existsSync(k.at('started')), false, 'a hook started');
 });
@@ -667,13 +676,19 @@ test('the decision is deny, ask, would-deny, would-ask or allow, in that order',
   assert.deepEqual(result.lines.filter((line) => line.includes(' due') || line.includes(' quiet')), Object.keys(table).flatMap((id) => [`ok ${id} due`, quiet(id)]));
 });
 
-test('a quiet case fails when the hook asks', async (t) => {
+test('a quiet case fails when the hook asks, or records a finding that its proof then takes out of the log', async (t) => {
   const k = kit(t, {
-    hooks: { guard: `process.stdout.write(JSON.stringify({ hookSpecificOutput: { permissionDecision: input.tool_input.command === 'boom' ? 'deny' : 'ask' } }));` },
-    events: BASH,
-    cases: { one: { F01: ENTRY() } },
+    hooks: {
+      guard: `process.stdout.write(JSON.stringify({ hookSpecificOutput: { permissionDecision: input.tool_input.command === 'boom' ? 'deny' : 'ask' } }));`,
+      records: logged('would-deny'),
+    },
+    events: { PreToolUse: [{ matcher: 'Bash', run: ['guard'] }, { matcher: 'Read', run: ['records'] }] },
+    cases: { one: { F01: ENTRY(), F02: ENTRY(`tool: 'Read', removes: 'records', expect: {}, proof: (r) => { r.guardLog.splice(0); return false; },`) } },
+    contract: served({ F02: 'hook:records' }),
   });
-  assert.equal((await runFunctions(['F01'], k.options)).lines[1], 'FAIL F01 quiet: decision ask, expected allow');
+  const result = await runFunctions(['F01', 'F02'], k.options);
+  assert.equal(result.lines[1], 'FAIL F01 quiet: decision ask, expected allow');
+  assert.deepEqual(result.lines.slice(3, 5), ['FAIL F02 due: no proof (decision would-deny)', 'FAIL F02 quiet: decision would-deny, expected allow']);
 });
 
 test('anything a callback throws fails its case, whatever it says', async (t) => {
@@ -1050,8 +1065,10 @@ test('the skipped case of a mod fails when the host did not end by the limit', a
 // Script lines that add one line of a verdict to the scratch guard log, as a guard does.
 const logged = (verdict) => `const logs = path.join(process.env.KAIZEN_GUARD_HOME, 'logs'); fs.mkdirSync(logs, { recursive: true }); fs.appendFileSync(path.join(logs, 'guards.jsonl'), '{"verdict":"${verdict}"}\\n');`;
 const SCRIPT = 'tools/stand/run.mjs';
+// The rule a stand-in command is told to leave out: read only under the test switch, as a command has to.
+const SKIPPED = `(process.env.KAIZEN_GUARD_TEST === '1' ? process.env.KAIZEN_TEST_SKIP_RULE : undefined)`;
 // The stand-in command: on the argument `boom` it records its finding, unless its rule is left out.
-const RULE = `if (args.includes('boom') && process.env.KAIZEN_TEST_SKIP_RULE !== 'stand-rule') { ${logged('would-deny')} }`;
+const RULE = `if (args.includes('boom') && ${SKIPPED} !== 'stand-rule') { ${logged('would-deny')} }`;
 // The entry of a function that a stand-in command serves. What extra names again takes the place of the line above it.
 const CALL = (extra = '', command = SCRIPT) => `{
     command: ${json(command)}, args: (kind) => [kind === 'due' ? 'boom' : 'ls'], skips: 'stand-rule', expect: { due: 'would-deny' },
@@ -1065,7 +1082,7 @@ test('command cases: a command whose three cases pass prints one ok line per cas
     scripts: {
       [SCRIPT]: `if (!fs.existsSync(path.join(process.env.KAIZEN_ITEMS_ROOT, 'note.md'))) process.exit(3);\n${RULE}`,
       // Ends with 1 when it records a finding, and says so on both outputs and in the run log.
-      'checks/verify.mjs': `if (args[0] === 'boom' && process.env.KAIZEN_TEST_SKIP_RULE !== 'stand-rule') { ${logged('would-deny')} fs.appendFileSync(path.join(logs, 'runs.jsonl'), '{"component":"verify"}\\n'); process.stdout.write('found'); process.stderr.write('refused'); process.exitCode = 1; }`,
+      'checks/verify.mjs': `if (args[0] === 'boom' && ${SKIPPED} !== 'stand-rule') { ${logged('would-deny')} fs.appendFileSync(path.join(logs, 'runs.jsonl'), '{"component":"verify"}\\n'); process.stdout.write('found'); process.stderr.write('refused'); process.exitCode = 1; }`,
     },
     cases: {
       one: {
@@ -1093,21 +1110,24 @@ test('command cases: a due with no proof fails and names the function, and the d
         F03: CALL(`proof: () => false,`, 'tools/stand/asks.mjs'),
         F04: CALL(`proof: () => false,`, 'tools/stand/denies.mjs'),
         F05: CALL(`proof: () => false,`, 'tools/stand/stops.mjs'),
+        // The decision is read before the proof, which takes its lines out of the log.
+        F06: CALL(`proof: (r) => { r.guardLog.splice(0); return false; },`, 'tools/stand/asks.mjs'),
       },
     },
-    contract: called('F01', 'F02', 'F03', 'F04', 'F05'),
+    contract: called('F01', 'F02', 'F03', 'F04', 'F05', 'F06'),
   });
-  assert.deepEqual(await runFunctions(['F01', 'F02', 'F03', 'F04', 'F05'], k.options), {
+  assert.deepEqual(await runFunctions(['F01', 'F02', 'F03', 'F04', 'F05', 'F06'], k.options), {
     code: 1,
-    passed: 5,
-    total: 15,
+    passed: 6,
+    total: 18,
     lines: [
       'FAIL F01 due: no proof (decision allow)', 'ok F01 quiet', 'ok F01 skipped',
       'FAIL F02 due: decision allow, expected would-ask', 'FAIL F02 quiet: the proof is there (decision allow)', 'FAIL F02 skipped: the proof is there without stand-rule',
       'FAIL F03 due: no proof (decision would-ask)', 'FAIL F03 quiet: decision would-ask, expected allow', 'ok F03 skipped',
       'FAIL F04 due: no proof (decision deny)', 'FAIL F04 quiet: decision deny, expected allow', 'ok F04 skipped',
       'FAIL F05 due: no proof (decision ask)', 'FAIL F05 quiet: decision ask, expected allow', 'ok F05 skipped',
-      'CASES 5/15',
+      'FAIL F06 due: no proof (decision would-ask)', 'FAIL F06 quiet: decision would-ask, expected allow', 'ok F06 skipped',
+      'CASES 6/18',
     ],
   });
 });
@@ -1120,16 +1140,19 @@ test('command cases: only the skipped case gets KAIZEN_TEST_SKIP_RULE, and a cas
         F01: CALL(),
         F02: CALL(`env: () => ({ KAIZEN_TEST_SKIP_RULE: 'stand-rule' }),`),
         F03: CALL(`files: (s) => s.write(path.join(s.guardHome, 'guards.json'), '{}'),`),
+        F04: (at) => CALL(`files: (s) => { fs.mkdirSync(path.join(s.guardHome, 'logs')); fs.symlinkSync(${json(at('outside'))}, path.join(s.guardHome, 'logs', 'guards.jsonl'), 'junction'); },`),
       },
     },
-    contract: called('F01', 'F02', 'F03'),
+    contract: called('F01', 'F02', 'F03', 'F04'),
   });
+  fs.mkdirSync(k.at('outside'));
   callerEnv(t, { KAIZEN_TEST_SKIP_RULE: 'of-the-caller' });
-  assert.deepEqual((await runFunctions(['F01', 'F02', 'F03'], k.options)).lines, [
+  assert.deepEqual((await runFunctions(['F01', 'F02', 'F03', 'F04'], k.options)).lines, [
     ...three('F01'),
     ...failed('F02', 'refused: a case may not set KAIZEN_TEST_SKIP_RULE'),
     ...failed('F03', 'refused: sets a guard mode: guards.json of the scratch guard home is not the shipped one'),
-    'CASES 3/9',
+    ...failed('F04', 'refused: the logs folder of the scratch guard home leads outside the scratch folder'),
+    'CASES 3/12',
   ]);
   assert.deepEqual(lines(k.at('seen')), ['unset', 'unset', 'stand-rule']);
 });
@@ -1166,16 +1189,16 @@ test('command cases: a command that ends with another code than the case declare
   const k = kit(t, {
     scripts: {
       // Crashes when its rule is left out: the proof is absent then, and that must not pass.
-      [SCRIPT]: `if (process.env.KAIZEN_TEST_SKIP_RULE) throw new Error('broke without the rule');\n${RULE}`,
+      [SCRIPT]: `if (${SKIPPED}) throw new Error('broke without the rule');\n${RULE}`,
       'tools/stand/silent.mjs': RULE,
       'tools/stand/stops.mjs': `${RULE}\nif (args.includes('boom')) process.exit(2);`,
-      'tools/stand/hangs.mjs': `${RULE}\nif (args.includes('boom') && !process.env.KAIZEN_TEST_SKIP_RULE) setInterval(() => {}, 1000);`,
+      'tools/stand/hangs.mjs': `${RULE}\nif (args.includes('boom') && !${SKIPPED}) setInterval(() => {}, 1000);`,
       // Ends with 1 whenever it has nothing to say.
-      'tools/stand/says.mjs': `${RULE}\nif (!args.includes('boom') || process.env.KAIZEN_TEST_SKIP_RULE) process.exitCode = 1;`,
+      'tools/stand/says.mjs': `${RULE}\nif (!args.includes('boom') || ${SKIPPED}) process.exitCode = 1;`,
       // Node ends an uncaught error with 1, the code these two cases declare for some of theirs.
-      'tools/stand/crashes.mjs': `${RULE}\nif (!args.includes('boom') || process.env.KAIZEN_TEST_SKIP_RULE) throw new TypeError('broke when quiet');`,
-      'tools/stand/breaks.mjs': `${RULE}\nif (args.includes('boom') && !process.env.KAIZEN_TEST_SKIP_RULE) throw new Error('broke after the proof');`,
-      'tools/stand/notes.mjs': `${RULE}\nif (args.includes('boom') && !process.env.KAIZEN_TEST_SKIP_RULE) { process.stderr.write('note: 3 files read\\n'); process.exitCode = 1; }`,
+      'tools/stand/crashes.mjs': `${RULE}\nif (!args.includes('boom') || ${SKIPPED}) throw new TypeError('broke when quiet');`,
+      'tools/stand/breaks.mjs': `${RULE}\nif (args.includes('boom') && !${SKIPPED}) throw new Error('broke after the proof');`,
+      'tools/stand/notes.mjs': `${RULE}\nif (args.includes('boom') && !${SKIPPED}) { process.stderr.write('note: 3 files read\\n'); process.exitCode = 1; }`,
       // What a crashed child printed, before the script's own last line.
       'tools/stand/relays.mjs': `process.stderr.write('Error: the child broke\\n\\nNode.js v1.2.3\\nthe child failed, going on\\n');\n${RULE}`,
     },
@@ -1267,7 +1290,7 @@ test('command cases: an argument that is an absolute path outside the scratch fo
   assert.equal(lines(k.at('started')).length, 3, 'only the three cases whose arguments are allowed started');
 });
 
-test('command cases: a component the function does not list is refused, also behind a link, and so is an entry that is also a hook or mod case', async (t) => {
+test('command cases: a component the function does not list is refused, also behind a link, and so is an entry that is also a hook or mod case or names no rule', async (t) => {
   const starts = (at) => `fs.writeFileSync(${json(at('started'))}, 'x');`;
   const k = kit(t, {
     // The one that is allowed to run writes the path it was started by.
@@ -1284,16 +1307,23 @@ test('command cases: a component the function does not list is refused, also beh
         F07: CALL('', 'tools/stand/bin/run.mjs'),
         F08: CALL('', 'tools/alias/run.mjs'),
         F09: CALL('', 'tools/alias/run.mjs'),
+        // No text to name the rule that the skipped case leaves out, and a mod that is no text.
+        F10: CALL('skips: undefined,'),
+        F11: CALL(`skips: '',`),
+        F12: CALL(`skips: '  ',`),
+        F13: CALL('skips: 5,'),
+        F14: CALL('mod: true,'),
       },
     },
     contract: {
       F02: { components: ['tool:other', 'check:run'] }, F03: { components: ['tool:verify'] }, ...called('F04', 'F05', 'F06', 'F07'),
-      F08: { components: ['tool:alias'] }, F09: { components: ['tool:other'] },
+      F08: { components: ['tool:alias'] }, F09: { components: ['tool:other'] }, ...called('F10', 'F11', 'F12', 'F13', 'F14'),
     },
   });
   fs.symlinkSync(k.at('tools/other'), k.at('tools/stand/bin'), 'junction');
   fs.symlinkSync(k.at('tools/other'), k.at('tools/alias'), 'junction');
-  assert.deepEqual((await runFunctions(['F01', 'F02', 'F03', 'F04', 'F05', 'F06', 'F07', 'F08', 'F09'], k.options)).lines, [
+  const unnamed = 'refused: a command case needs skips, the name of the rule its skipped case leaves out';
+  assert.deepEqual((await runFunctions(['F01', 'F02', 'F03', 'F04', 'F05', 'F06', 'F07', 'F08', 'F09', 'F10', 'F11', 'F12', 'F13', 'F14'], k.options)).lines, [
     ...failed('F01', 'refused: the case is about tool:stand, but the contract gives F01 no tool and no check'),
     ...failed('F02', 'refused: the case is about tool:stand, but the contract gives F02 tool:other, check:run'),
     ...failed('F03', 'refused: the case is about check:verify, but the contract gives F03 tool:verify'),
@@ -1303,7 +1333,9 @@ test('command cases: a component the function does not list is refused, also beh
     ...failed('F07', 'refused: the case is about tool:other, but the contract gives F07 tool:stand'),
     ...failed('F08', 'refused: the case is about tool:other, but the contract gives F08 tool:alias'),
     ...three('F09'),
-    'CASES 3/27',
+    ...['F10', 'F11', 'F12', 'F13'].flatMap((id) => failed(id, unnamed)),
+    ...failed('F14', 'refused: a command case takes no mod'),
+    'CASES 3/42',
   ]);
   assert.equal(fs.existsSync(k.at('started')), false, 'a command started');
   const real = k.at('tools/other/run.mjs');
@@ -1333,4 +1365,27 @@ test('command cases: a set of both forms runs, and the folder that stands for th
   assert.equal(seen.folders.guardHome, s.guardHome);
   assert.equal(path.resolve(seen.folders.repo), s.repo);
   for (const dir of [seen.folders.config, seen.folders.appData, seen.folders.localAppData]) assert.ok(dir.startsWith(s.home + path.sep), dir);
+});
+
+test('a case adds keys of its own to s, and cannot write its folders again', async (t) => {
+  const folders = ['root', 'home', 'temp', 'guardHome', 'repo'];
+  const moved = Object.fromEntries(folders.map((key, i) => [`F0${i + 2}`, ENTRY(`files: (s) => { s.${key} = 'elsewhere'; },`)]));
+  const k = kit(t, {
+    hooks: { guard: GUARD },
+    events: BASH,
+    cases: {
+      one: {
+        F01: ENTRY(`files: (s) => { s.note = 'own'; }, proof: (r, s) => s.note === 'own' && r.hooks.some((h) => h.stdout.includes('deny')),`),
+        ...moved,
+        F07: ENTRY(`files: (s) => { delete s.repo; s.repo = 'elsewhere'; },`),
+      },
+    },
+  });
+  const ids = ['F01', ...Object.keys(moved), 'F07'];
+  assert.deepEqual((await runFunctions(ids, k.options)).lines, [
+    ...three('F01'),
+    ...folders.flatMap((key, i) => failed(`F0${i + 2}`, `Cannot assign to read only property '${key}' of object '#<Object>'`)),
+    ...failed('F07', "Cannot delete property 'repo' of #<Object>"),
+    'CASES 3/21',
+  ]);
 });

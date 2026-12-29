@@ -172,6 +172,8 @@ async function inScratch(cfg, fn) {
   };
   try {
     const s = { root, home: path.join(root, 'home'), temp: path.join(root, 'temp'), guardHome: path.join(root, 'guardHome'), repo: path.join(root, 'repo') };
+    // A callback may add keys of its own, but not move a folder that the checks and the start folder are read from.
+    for (const key of Object.keys(s)) Object.defineProperty(s, key, { writable: false, configurable: false });
     s.write = (rel, text) => {
       // A callback that lost against the limit may still run: it must not make the removed folder again.
       if (over) throw new Refused(`write after the end of the case: ${rel}`);
@@ -232,7 +234,8 @@ function decision(event, hooks, guardLog) {
 const jsonLines = (file) => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line)) : []);
 
 // Why the case may not start its hooks, or undefined. A case may not choose the mode of a guard or a rule, nor lead a hook
-// out of its scratch folder by a variable, a path of the input or the folder of the logs. tool_input is not judged.
+// out of its scratch folder by a variable, a path of the input, the folder of the logs or a link at one of them. tool_input is
+// not judged.
 function refusal(cfg, s, event, vars, input) {
   for (const [name, value] of Object.entries(vars)) {
     if (!CASE_VARS.includes(name)) return `a case may not set ${name}`;
@@ -244,7 +247,7 @@ function refusal(cfg, s, event, vars, input) {
   for (const key of INPUT_PATHS) {
     if (input?.[key] != null && input[key] !== '' && !inside(s.root, String(input[key]))) return `the input's ${key} points outside the scratch folder`;
   }
-  if (!inside(s.root, path.join(s.guardHome, 'logs'))) return 'the logs folder of the scratch guard home leads outside the scratch folder';
+  if (['', 'guards.jsonl', 'runs.jsonl'].some((file) => !inside(s.root, path.join(s.guardHome, 'logs', file)))) return 'the logs folder of the scratch guard home leads outside the scratch folder';
   const guards = path.join(s.guardHome, 'guards.json');
   if (!fs.existsSync(guards) || fs.readFileSync(guards, 'utf8') !== cfg.guards) return 'sets a guard mode: guards.json of the scratch guard home is not the shipped one';
   return undefined;
@@ -264,9 +267,9 @@ const logs = (s) => ({
 // Why what a case saw does not pass, or null: the proof is there when due and only then, with the declared decision, and not
 // when `without` (a hook or a rule) is left out.
 async function judged(cfg, left, s, entry, kind, seen, without, decided) {
+  const got = decided(); // before proof, which is handed the same lines and may take one out
   const proven = Boolean(await inTime(cfg, left, 'proof', () => entry.proof(seen, s)));
   if (kind === 'skipped') return proven ? `the proof is there without ${without}` : null;
-  const got = decided();
   if (proven !== (kind === 'due')) return `${proven ? 'the proof is there' : 'no proof'} (decision ${got})`;
   const want = kind === 'quiet' ? entry.expect?.quiet ?? 'allow' : entry.expect?.due;
   return want && got !== want ? `decision ${got}, expected ${want}` : null;
@@ -324,9 +327,10 @@ function argumentRefusal(s, args) {
 }
 
 // One case of a command function: null when it passes, else why it failed. The script runs in the scratch repository and has
-// to end with the declared code. An uncaught error fails it whatever that code is, so that a crash never passes as an absent
-// proof: it is known by a stderr that ends with the line Node prints after one, so a script that relays the stderr of a
-// crashed child as its last output is failed too, and one that catches its own error and ends with the declared code is not.
+// to end with the declared code. An uncaught error fails it whatever that code is: it is seen by the last line Node prints on
+// stderr. So a script that relays the stderr of a crashed child as its last output is failed too, and one that catches its own
+// error and ends with the declared code is not. A crash goes unseen when the case declares code 1 and another process that
+// still holds the stderr prints after that line.
 // The skipped case is the due one with one rule left out; the command then has nothing to say, and ends as when quiet.
 async function commandCase(cfg, entry, kind) {
   const { result, held } = await inScratch(cfg, async (s, env, left) => {
@@ -407,6 +411,7 @@ function mismatch(cfg, id, entry) {
   if (entry.command !== undefined) {
     const other = ['event', 'removes', 'mod'].find((key) => entry[key] !== undefined);
     if (other) return `a command case takes no ${other}`;
+    if (typeof entry.skips !== 'string' || !entry.skips.trim()) return 'a command case needs skips, the name of the rule its skipped case leaves out';
     const wrong = scriptRefusal(cfg, entry.command);
     if (wrong) return wrong;
     // By the real path: a link must not let a case about one tool start the script of another.
@@ -416,6 +421,7 @@ function mismatch(cfg, id, entry) {
     const listed = components.filter((component) => /^(tool|check):/.test(component)).join(', ');
     return `the case is about ${about}, but the contract gives ${id} ${listed || 'no tool and no check'}`;
   }
+  if (entry.mod !== undefined && typeof entry.mod !== 'string') return `mod is not a text: ${inspect(entry.mod)}`;
   const mod = entry.mod && slashed(entry.mod);
   const about = mod ? `mod:${path.posix.basename(mod)}` : `hook:${entry.removes}`;
   const listed = components.find((component) => /^(hook|mod):/.test(component));
@@ -430,8 +436,9 @@ async function runOne(cfg, id) {
   if (!entry) return { lines: [`FAIL ${id}: no cases`], passed: 0, total: KINDS.length };
   const wrong = mismatch(cfg, id, entry);
   const one = entry.command === undefined ? hookCase : commandCase;
-  let run = entry.mod ? modCases(cfg, entry) : (kind) => one(cfg, entry, kind);
-  if (wrong) run = () => { throw new Refused(wrong); };
+  const refused = () => { throw new Refused(wrong); };
+  // A refused entry is not read further.
+  const run = wrong ? refused : entry.mod ? modCases(cfg, entry) : (kind) => one(cfg, entry, kind);
   const out = { lines: [], passed: 0, total: KINDS.length };
   for (const kind of KINDS) {
     let passed = false;

@@ -48,8 +48,8 @@ export default {
   },
 };
 ```
-- `s`: `home`, `temp`, `guardHome` and `repo` (the scratch folders), `env` and `write(rel, text)`. A relative path is inside `home`; an absolute one must be inside the case's scratch folder.
-- `r`: `hooks` (each started hook with `name`, `exit`, `stdout`, `stderr`), `guardLog` and `runLog` (the lines of the scratch `logs/guards.jsonl` and `logs/runs.jsonl`).
+- `s`: `home`, `temp`, `guardHome` and `repo` (the scratch folders), `env` and `write(rel, text)`. A relative path is inside `home`; an absolute one must be inside the case's scratch folder. A callback cannot write those folders, or `root` that holds them, again; it may add keys of its own.
+- `r`: `hooks` (each started hook with `name`, `exit`, `stdout`, `stderr`), `guardLog` and `runLog` (the lines of the scratch `logs/guards.jsonl` and `logs/runs.jsonl`). The decision is read before `proof` runs, so what `proof` takes out of `r` does not change it.
 - The matchers are tried against `tool_name` of the input, else `tool`; for `SubagentStop` against `agent_type` of the input.
 - `files`, `env`, `input`, `args` and `proof` may be async. They run in the runner's own process, with its environment. As a command, the runner first removes the caller's `GIT_*` variables from its own process, so a plain `git` there works in the folder it is given; `runFunctions` called from code leaves them. Pass `s.env`, the scratch environment, to every program they start (`git`, a helper), as in `execFileSync('git', args, { cwd: s.repo, env: s.env })`. `s.env` is a copy; changing it changes nothing for the hooks.
 
@@ -57,7 +57,7 @@ A function served by a mod:
 ```js
   F54: { mod: 'skills/edit-collision', due: '<test name>', quiet: '<test name>' },
 ```
-`mod` is exactly `skills/<name of the contract's mod>` from the repository root, with either slash; anything else, as an absolute path or one with `..`, is refused. `due` and `quiet` are tests of the mod's own host (`claude plugin test`), run once for both; a name that did not run, or has a failed line, fails, with up to 300 characters of what the host printed under that line. A host that ends by a signal, or with a code other than 0 or 1, fails both; so does one that ends with 1 and printed neither a `(fail)` line nor the closing line of a whole run, as `Ran 2 tests across 1 file.` `skipped` runs the host on a scratch copy (links followed, so nothing is written to the source) whose `hooks/hooks.json` names no module, and passes when it exits 1 within the limit with `names none in "modules"`.
+`mod` is exactly `skills/<name of the contract's mod>` from the repository root, with either slash; anything else, as an absolute path, one with `..` or a value that is not a text, is refused. `due` and `quiet` are tests of the mod's own host (`claude plugin test`), run once for both; a name that did not run, or has a failed line, fails, with up to 300 characters of what the host printed under that line. A host that ends by a signal, or with a code other than 0 or 1, fails both; so does one that ends with 1 and printed neither a `(fail)` line nor the closing line of a whole run, as `Ran 2 tests across 1 file.` `skipped` runs the host on a scratch copy (links followed, so nothing is written to the source) whose `hooks/hooks.json` names no module, and passes when it exits 1 within the limit with `names none in "modules"`.
 
 A function served by a command, a script that acts when it is run:
 ```js
@@ -70,11 +70,11 @@ A function served by a command, a script that acts when it is run:
     proof: (r, s) => false,                  // r: command (exit, stdout, stderr), guardLog and runLog
   },
 ```
-- The case is about `tool:<folder>` for a script of `tools/`, or `check:<script name>` for one of `checks/`, which the function lists in any place. Folder and name are those of the script's real path, so a link does not make a script count as another tool's. An entry that also has `event`, `removes` or `mod` is refused.
+- The case is about `tool:<folder>` for a script of `tools/`, or `check:<script name>` for one of `checks/`, which the function lists in any place. Folder and name are those of the script's real path, so a link does not make a script count as another tool's. An entry that also has `event`, `removes` or `mod` is refused, and so is one whose `skips` is not a text with something in it.
 - The script is a `.mjs` file of `tools/` or `checks/` of this checkout, named by a relative path with `/`. One with `..`, one a link leads out of its folder and one that is not there are refused, and nothing is started.
 - It is started by its real path, with the Node that runs the runner and an argument list, in the scratch repository.
 - Ending with another code than the case declares fails it: `ended with <code>, expected <code>`, then the first reason of its stderr.
-- An uncaught error fails it whatever code the case declares, so a crash never passes as an absent proof. It is known by a stderr that ends with the line Node prints after one, `Node.js v<version>`. So a script that relays the stderr of a crashed child as its last output is failed too, and one that catches its own error and ends with the declared code is not.
+- An uncaught error fails it whatever code the case declares. It is seen by the last line Node prints on stderr, `Node.js v<version>`. So a script that relays the stderr of a crashed child as its last output is failed too, and one that catches its own error and ends with the declared code is not. A crash goes unseen when the case declares code 1 and another process that still holds the stderr prints after that line.
 - The decision is `deny` or `ask` when the scratch guard log has such a line, else 3 to 5 of the list above, from that log alone: what the command prints and how it ends decide nothing.
 - `skipped` runs the due input with `KAIZEN_TEST_SKIP_RULE=<rule>`, and passes when the command ends with the code of quiet and leaves no proof. The command leaves out that one rule, and reads the variable only with `KAIZEN_GUARD_TEST=1`.
 
@@ -90,7 +90,8 @@ Each case has a new folder under the system temp folder, removed when the case e
 - `hooks/guards.default.json` is the `guards.json` of the scratch guard home. A case that changes it is refused.
 - A case may set only `KAIZEN_ITEMS_ROOT`, `KAIZEN_RAMQUEUE_USER_HOME`, `KAIZEN_RAMQUEUE_OWNER_PID`, `KAIZEN_WATCHDOG_STALL`, `KAIZEN_WATCHDOG_EVERY` and `KAIZEN_WATCHDOG_WAIT`. The first two are paths and must stay inside the case folder, also through `..` and links.
 - A hook input's `hook_event_name`, when present, must be the case's `event`, and its `session_id`, when present, may hold only letters, digits, `_` and `-`.
-- `cwd`, `transcript_path` and `agent_transcript_path` of a hook input, when present and not empty, must be absolute paths inside the case folder; so must the `logs` folder of the scratch guard home.
+- `cwd`, `transcript_path` and `agent_transcript_path` of a hook input, when present and not empty, must be absolute paths inside the case folder.
+- The `logs` folder of the scratch guard home, and `guards.jsonl` and `runs.jsonl` in it, must not lead outside the case folder, for a hook case and a command case. A hard link there is not seen.
 - An argument of a command that is an absolute path (Windows, UNC or POSIX form, or one that starts with one letter and a colon), alone or after `=`, must be inside the case folder; one with a `..` part is refused. No other argument is judged: a path inside a longer text or joined to a flag (`-C/x`), or a relative one through a link, can lead the command outside.
 - A refused case starts no hook and no command. The command text of an input is never run. The runner calls no model.
 
