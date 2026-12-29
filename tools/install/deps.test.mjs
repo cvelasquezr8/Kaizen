@@ -879,6 +879,7 @@ test('installer skips under node test without fake', () => {
   const real = path.join(os.homedir(), '.claude');
   assert.equal(deps.layerFor(real, { NODE_TEST_CONTEXT: 'child-v8' }), null);
   assert.equal(deps.layerFor(real, process.env), null, 'this process runs under node --test');
+  assert.equal(deps.layerFor(real, { KAIZEN_GUARD_TEST: '1' }), null, 'what a function case starts takes its scratch home for the real one');
   assert.notEqual(deps.layerFor(real, {}), null, 'without the test context the real profile opens the layer');
 });
 
