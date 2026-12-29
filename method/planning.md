@@ -10,7 +10,7 @@ The notes repo holding the item folders keeps only item information: never depen
 Evidence: every document, capture, email or file the owner gives goes to the item's evidence folder and into an evidence table (file, what it is, date, task) the same turn. Files already in the item keep their path.
 Order, stable parts first:
 1. Header, 3 lines plus `Estimate:` (from `metrics estimate --header`): goal; base branch of each repo (and item README); delivery strategy and test runner. Delivery default: one squash commit per repo on a separate delivery branch plus a history bundle of the work commits; chained PRs only when the owner picks them.
-2. `## Specs`: S1..Sn. Quote the owner's strings, errors, commands and examples verbatim in the owner's language; never summarize, add nothing unasked.
+2. `## Specs`: S1..Sn. Quote the owner's strings, errors, commands and examples verbatim in the owner's language; never summarize, add nothing unasked. With a story, the header has `Story: story.md`, the spec quotes the ticket and the owner's answers, and each criterion stands under it with the id it has in the story, `- AC1 [ticket] <text>. Confirmed: <who> <YYYY-MM-DD>. Validator: T1`; `plan-lint --gate` checks the link.
 3. `## Risks`: risks, pre-mortem answers (assume the plan failed; why?), rollback per high task.
 4. `## Tasks`: the task table.
 5. `## Final review`: the audit table.
@@ -38,6 +38,7 @@ Created with every new task table, in the same change (`templates/audit.md`). Ro
 
 ## Changing a plan
 - Append the change to the Log verbatim, with its date.
+- A changed ticket goes back to `method/discovery.md`, User story, first: the changed criteria lose `Confirmed:` in the story and in the plan, and no spec or task is rewritten before the owner answers; a task linked to them waits as `question`.
 - Rewrite only the affected S#, and reopen only its linked task. Valid completed work stays done.
 - New work is a new row (`new` in Detail) with its validator.
 - A finding or verifier result alone never adds scope; the owner decides business scope.

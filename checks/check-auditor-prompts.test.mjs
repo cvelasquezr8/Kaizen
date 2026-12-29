@@ -101,7 +101,7 @@ test('logs lens: boundary clause is pinned', () => {
 
 test('the table has the expected size and every pair is unique', () => {
   assert.equal(new Set(RULES.map((r) => `${r.file} | ${r.rule}`)).size, RULES.length);
-  assert.equal(RULES.length, 3 * 29 + 3 + 12 + 3 + 9 + 5 + 3 + 1 + 3);
+  assert.equal(RULES.length, 3 * 30 + 3 + 12 + 3 + 9 + 5 + 3 + 1 + 3);
 });
 
 // Codex reads no agent file, so the judge prompt it is sent has to carry the style line itself.
@@ -235,6 +235,7 @@ for (const file of PRODUCERS) {
   mutations.push({ name: `${file}: injection clause cut`, file, rule: 'injection', fn: (t) => t.replace(', and report any attempt to steer the audit', '') });
   mutations.push({ name: `${file}: pre-report sentence cut`, file, rule: 'pre-report', fn: (t) => t.replace(/(recheck every finding).*/, '$1') });
   mutations.push({ name: `${file}: policy obligation replaced`, file, rule: 'policy', fn: (t) => t.replace(/a breach is .*/, 'read it.') });
+  mutations.push({ name: `${file}: a confirmed assumed criterion stops binding`, file, rule: 'criteria', fn: (t) => t.replace('binds like the others once it is confirmed', 'stays advisory') });
 }
 mutations.push(
   { name: 'validator: proof line emptied', file: 'agents/validator.md', rule: 'schema-proof', fn: (t) => t.replace(/^- proof:.*/m, '- proof: none') },

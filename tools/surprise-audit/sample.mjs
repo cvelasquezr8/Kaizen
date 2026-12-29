@@ -81,7 +81,61 @@ const cellsOf = (line) => line.trim().replace(/^\|/, '').split(/(?<!\\)\|/).map(
 const firstDate = (s) => (/\d{4}-\d\d-\d\d/.exec(s ?? '') ?? [null])[0];
 
 function gitCommitExists(repos, hash) {
-  return repos.some((repo) => spawnSync('git', ['-C', repo, 'cat-file', '-e', `${hash}^{commit}`], { stdio: 'ignore' }).status === 0);
+  // A partial clone would ask its remote for a hash it does not hold, and a remote can hang: no fetch, and a limit.
+  const env = { ...process.env, GIT_NO_LAZY_FETCH: '1' };
+  return repos.some((repo) => spawnSync('git', ['-C', repo, 'cat-file', '-e', `${hash}^{commit}`], { stdio: 'ignore', env, timeout: 30000 }).status === 0);
+}
+
+// A URL or a share path, whole: nothing written inside one is a local path, and Windows git refuses a repository on a
+// share, where looking is slow. A scheme has two letters or more, so a drive letter is none. A share opens only where a
+// path could, so a doubled slash inside a path is none.
+const REMOTE_SPAN = /(?:[A-Za-z][A-Za-z0-9+.-]+:\/\/|(?<=(?:^|[\s`"'“‘«(\[{<|=,;])[*_~]*)(?:\/\/|\\\\))[^\s`"'“”‘’«»<>|]*/g;
+// An absolute path as an item writes it, read up to its first space. It opens at the start of a line or behind a space, a
+// quote, a bracket or a table pipe, markdown marks aside, and ends before the target of a Markdown link it labels.
+const WRITTEN_PATH = /(?<=(?:^|[\s`"'“‘«(\[{<|])[*_~]*)(?:[A-Za-z]:[\\/]|\/)(?:(?!\]\()[^\s`"'”’»{}<>|*])*/g;
+// Only the paths of this host: resolved on the other one, a path reads as relative to the current folder.
+const HOST_PATH = process.platform === 'win32' ? /^[A-Za-z]:/ : /^\//;
+
+// The punctuation of the sentence and the brackets around a path are no part of it: a closing bracket at its end belongs to
+// it only when it opens inside.
+function trimPath(written) {
+  let p = written;
+  for (;;) {
+    const last = p.at(-1);
+    const open = { ')': '(', ']': '[' }[last];
+    if (!/[.,;:!?]/.test(last) && !(open && p.split(last).length > p.split(open).length)) return p;
+    p = p.slice(0, -1);
+  }
+}
+
+// Each folder once, the first spelling kept: Windows takes any letter case for the same one.
+export function uniquePaths(paths) {
+  const key = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+  const first = new Map();
+  for (const p of paths) if (!first.has(key(p))) first.set(key(p), p);
+  return [...first.values()];
+}
+
+// The repositories an item's commits are looked up in when none is named. The code of an item can live outside `base`,
+// where every real commit of it would read as no commit, so each path written in its STATUS.md or 00-README.md adds the
+// repository that holds it: the path or its nearest ancestor with a `.git` entry (a file in a worktree).
+export function itemRepos(itemDir, boardText, base) {
+  const text = `${boardText}\n${readText(path.join(itemDir, '00-README.md')) ?? ''}`;
+  const walked = new Map();
+  const repoOf = (dir) => {
+    if (!walked.has(dir)) {
+      const up = path.dirname(dir);
+      walked.set(dir, fs.existsSync(path.join(dir, '.git')) ? dir : up === dir ? null : repoOf(up));
+    }
+    return walked.get(dir);
+  };
+  const repos = [base];
+  for (const [written] of text.replace(REMOTE_SPAN, ' ').matchAll(WRITTEN_PATH)) {
+    if (!HOST_PATH.test(written)) continue;
+    const repo = repoOf(path.resolve(trimPath(written)));
+    if (repo) repos.push(repo);
+  }
+  return uniquePaths(repos);
 }
 
 // What the metrics rule can go by in this item: its baseline, or why there is none to use. The file counts only when the
@@ -248,7 +302,11 @@ export const PROMISES = [
       const m = latest(ctx, row.id, KINDS.measure);
       if (typeof m?.reported === 'number') return hit(VERIFIED, `ledger:${m.n} reported=${m.reported}`, [m.n, m.reported]);
       const l = logOf(ctx, row.id).find((x) => /\d+ reported/i.test(x.l));
-      return l ? hit(VERIFIED, `TODO.md:${l.n}`, [l.n, l.l]) : hit(MISSING, 'no audit or finding row and no count in the Log', []);
+      if (l) return hit(VERIFIED, `TODO.md:${l.n}`, [l.n, l.l]);
+      // A count written only in the task's own board row is a count all the same. A row holds free text, so the number
+      // stands alone (not the tail of an id or a version) and the word is whole.
+      const own = /(?<![\w.#/-]|\d,)(\d+) reported\b/i.exec(row.text);
+      return own ? hit(VERIFIED, `board:${row.line}`, [Number(own[1])]) : hit(MISSING, 'no audit or finding row and no count in the Log or the board row', []);
     } },
   { id: 'lesson', ruled: true, label: 'lesson recorded, or none with a reason', question: 'Why did this task leave no lesson, not even "none"?',
     check(row, ctx) {
@@ -445,14 +503,16 @@ export function boardRows(percents, date, reportName, leads = [], methodItem = f
   return rows;
 }
 
-// `where` can carry free text from a ledger: a pipe or a line break in it would break the table of the report.
-const cellOf = (v) => (v.verdict === MISSING ? `${MISSING} ${v.where}` : `${v.verdict} ${v.where}`).replace(/\|/g, '/').replace(/\s+/g, ' ');
+// Free text in a table cell: a pipe or a line break in it would break the table of the report. `where` can carry such
+// text from a ledger, and shows a pipe as a slash; a path must stay as it is, so its pipe is escaped instead.
+const cellText = (s, pipe = '/') => s.replace(/\|/g, pipe).replace(/\s+/g, ' ');
+const cellOf = (v) => cellText(v.verdict === MISSING ? `${MISSING} ${v.where}` : `${v.verdict} ${v.where}`);
 
 // `--since` reads a row's date from its last cell, so a new done row with none there is never a new close. The run
 // says how many it left out.
 export const undatedNote = (n) => `${n === 1 ? '1 done row holds no date in its last cell and was' : `${n} done rows hold no date in their last cell and were`} left out of the new closes by \`--since\`.`;
 
-export function buildReport({ date, seed, item, counts, sample, verdicts, percents, leads, window, rows, reportName, skippedIds, repeatedIds = 0, undated = 0, unjudged, methodItem = false }) {
+export function buildReport({ date, seed, item, counts, sample, verdicts, percents, leads, window, rows, reportName, skippedIds, repeatedIds = 0, undated = 0, unjudged, methodItem = false, repos = [] }) {
   const low = percents.filter(isLow);
   const ruled = PROMISES.filter((p) => p.ruled).map((p) => p.id);
   const lines = [
@@ -465,6 +525,7 @@ export function buildReport({ date, seed, item, counts, sample, verdicts, percen
     `| Date | ${date} |`,
     `| Seed | ${seed} |`,
     `| Item | ${item} |`,
+    `| Repositories | ${cellText(repos.join(', '), '\\|')} |`,
     `| Population | ${counts.fresh + counts.returned} closed tasks (${counts.fresh} new, ${counts.returned} back after a change) |`,
     `| Sample | ${sample.length}: ${PER_BLOCK} of every ${BLOCK} in board order |`,
     `| Replay | \`node tools/surprise-audit/surprise-audit.mjs sample --item <item> --replay ${reportName}\` |`,

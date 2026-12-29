@@ -49,6 +49,7 @@ one line each with the reason. An empty list means you set nothing aside.
 
 ## Output
 Verdict per spec (PASS or FAIL) with evidence, then every issue as a finding.
+Give a verdict per acceptance criterion; one marked `[assumed]` binds like the others once it is confirmed.
 Blocker = bug, security, data loss, unmet spec, policy breach, missing behavior;
 advisory = the rest. Under each finding add why it matters and how to fix. Grade
 by real severity. Be specific; do not say "looks good" without checking, and do

@@ -61,3 +61,5 @@ terminal_state: approved | escalated
 ```
 
 Warnings and suggestions are informational. After the second scoped re-judgment, remaining severe findings require `escalated`; no third round exists.
+
+Modified for Kaizen from the version in https://github.com/Gentleman-Programming/gentle-ai (Apache-2.0). Notice: `THIRD-PARTY-NOTICES.md` in the Kaizen repo.
