@@ -8,7 +8,7 @@ import path from 'node:path';
 import { after, test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { enqueue, remove, tryAdmit } from '../memcheck/ramqueue.mjs';
+import { enqueue, remove, tryAdmit, withLock } from '../memcheck/ramqueue.mjs';
 
 const SUITE = fileURLToPath(new URL('./suite.mjs', import.meta.url));
 const SESSION = 'suite-test-session';
@@ -39,7 +39,7 @@ const env = (extra = {}) => {
   delete e.KAIZEN_MEMCHECK_FAKE_FREE_FILE;
   return {
     ...e, KAIZEN_GUARD_HOME: tmp(), KAIZEN_GUARD_TEST: '1', KAIZEN_MEMCHECK_FAKE_FREE_GB: '50', KAIZEN_RAMQUEUE_GRACE_MS: '0',
-    KAIZEN_RAMQUEUE_POLL_MS: '50', CLAUDE_CODE_SESSION_ID: SESSION, ...extra,
+    KAIZEN_RAMQUEUE_POLL_MS: '50', KAIZEN_RAMQUEUE_USER_HOME: tmp(), CLAUDE_CODE_SESSION_ID: SESSION, ...extra,
   };
 };
 const run = (args, e = env()) => {
@@ -87,6 +87,7 @@ test('checks run first, then every test file under the root, sorted', () => {
     'files 2',
     'fail 0',
     'flaky 0',
+    'shared 0',
     'time T',
   ]);
 });
@@ -215,6 +216,7 @@ test('a failing file is run again alone at the end, and fails only when it fails
     'files 3',
     'fail 1: a.test.mjs',
     'flaky 1: b.test.mjs',
+    'shared 0',
     'time T',
   ]);
 });
@@ -248,6 +250,7 @@ test('a check is ok, warn or fail by its exit code and WARN lines, runs once, an
     'files 0',
     'fail 0',
     'flaky 0',
+    'shared 0',
     'time T',
   ]);
   assert.equal(read(root, 'order.log').length, 6);
@@ -300,7 +303,7 @@ test('one lease covers every test file, held while each runs and gone at the end
     'checks/check-a.mjs': `import fs from 'node:fs';\nimport path from 'node:path';\n${TICKETS}\n`,
   });
   const e = env();
-  const r = run(['--root', root], e);
+  const r = run(['--root', root, '--only', '**'], e);
   assert.equal(r.code, 0, r.out);
   const [check, first, second] = read(root, 'tickets.log').map((l) => JSON.parse(l));
   assert.deepEqual(check, []);
@@ -340,18 +343,19 @@ const memory = (gb) => {
   return { file, set: (v) => fs.writeFileSync(file, v), env: env({ KAIZEN_MEMCHECK_FAKE_FREE_FILE: file }) };
 };
 const LOW = 'waiting a.test.mjs: memory is low (1 GB free, needs 6 GB)';
+const LOW_FULL = LOW.replace('a.test.mjs', 'the full suite');
 
 test('it waits for memory with no limit, says why once, and the time limit starts after the wait', { timeout: 60000 }, async (t) => {
   const root = fixture({ 'a.test.mjs': LOG('a') });
   const mem = memory('1');
   const s = start(t, ['--root', root, '--timeout', '3'], mem.env);
-  await s.until(LOW);
+  await s.until(LOW_FULL);
   await delay(4000);
   assert.equal(fs.existsSync(path.join(root, 'order.log')), false);
   mem.set('50');
   const r = await s.done;
   assert.equal(r.code, 0, r.out);
-  assert.equal(times(r.out, 'waiting a.test.mjs'), 1, r.out);
+  assert.equal(times(r.out, 'waiting the full suite'), 1, r.out);
 });
 
 test('it says each new reason: a lease of its own session, then memory', { timeout: 60000 }, async (t) => {
@@ -360,7 +364,7 @@ test('it says each new reason: a lease of its own session, then memory', { timeo
   const dir = path.join(mem.env.KAIZEN_GUARD_HOME, 'ramqueue');
   const lease = enqueue({ session: SESSION, tool: 'Bash', command: 'npm test', needGb: 0, ownerPid: process.pid }, { dir });
   assert.equal(tryAdmit(lease.id, { dir, graceMs: 0, measure: () => ({ ok: true, freeGb: 50 }) }).admitted, true);
-  const s = start(t, ['--root', root], mem.env);
+  const s = start(t, ['--root', root, '--only', '**'], mem.env);
   await s.until('waiting a.test.mjs: this session already holds a heavy-work lease');
   remove(lease.id, dir);
   await s.until(LOW);
@@ -374,12 +378,12 @@ test('it queues again when its waiting ticket is pruned', { timeout: 60000 }, as
   const mem = memory('1');
   const home = mem.env.KAIZEN_GUARD_HOME;
   const s = start(t, ['--root', root], mem.env);
-  await s.until(LOW);
+  await s.until(LOW_FULL);
   const before = ticketsIn(home);
   assert.equal(before.length, 1);
   fs.rmSync(path.join(home, 'ramqueue', before[0]));
-  await s.until('waiting a.test.mjs: the waiting ticket was pruned, queuing again');
-  await s.until(`pruned, queuing again\n${LOW}`);
+  await s.until('waiting the full suite: the waiting ticket was pruned, queuing again');
+  await s.until(`pruned, queuing again\n${LOW_FULL}`);
   assert.equal(ticketsIn(home).length, 1);
   assert.notDeepEqual(ticketsIn(home), before);
   mem.set('50');
@@ -393,7 +397,7 @@ test('a paused session waits, and goes on when the pause is lifted', { timeout: 
   const turns = path.join(e.KAIZEN_GUARD_HOME, 'state', 'session-turns.json');
   write(e.KAIZEN_GUARD_HOME, 'state/session-turns.json', JSON.stringify({ version: 1, coordinator: null, sessions: [{ session: SESSION, state: 'pause', setAt: Date.now(), expiresAt: Date.now() + 600000 }] }));
   const s = start(t, ['--root', root], e);
-  await s.until('waiting a.test.mjs: the session coordinator paused this session');
+  await s.until('waiting the full suite: the session coordinator paused this session');
   await delay(500);
   assert.equal(fs.existsSync(path.join(root, 'order.log')), false);
   fs.rmSync(turns);
@@ -408,7 +412,7 @@ test('a queue error runs the file anyway', () => {
   fs.writeFileSync(home, '');
   const r = run(['--root', root], env({ KAIZEN_GUARD_HOME: home }));
   assert.equal(r.code, 0, r.out);
-  assert.match(r.lines[0], /^RAM queue unavailable, running a\.test\.mjs anyway: /);
+  assert.match(r.lines[0], /^RAM queue unavailable, running the full suite anyway: /);
   assert.deepEqual(read(root, 'order.log'), ['a']);
 });
 
@@ -417,7 +421,7 @@ test('a measurement error runs the file anyway and leaves no ticket', () => {
   const e = env({ KAIZEN_MEMCHECK_FAKE_FREE_GB: 'error' });
   const r = run(['--root', root], e);
   assert.equal(r.code, 0, r.out);
-  assert.equal(r.lines[0], 'memory measurement failed, running a.test.mjs anyway: measurement error: fixed test reading failed');
+  assert.equal(r.lines[0], 'memory measurement failed, running the full suite anyway: measurement error: fixed test reading failed');
   assert.deepEqual(read(root, 'order.log'), ['a']);
   assert.deepEqual(ticketsIn(e.KAIZEN_GUARD_HOME), []);
 });
@@ -509,7 +513,7 @@ test('a lease pruned before a later file is replaced by a new turn', () => {
 test('a waiter of another session that waited more than 60 s goes first: the lease is given back', { timeout: 60000 }, async (t) => {
   const root = between(WAITER('waiter', 'other', 61));
   const e = env();
-  const s = start(t, ['--root', root], e);
+  const s = start(t, ['--root', root, '--only', '**'], e);
   await s.until('new turn for b.test.mjs: another session has waited more than 60 s');
   await s.until('waiting b.test.mjs: other work is ahead in the RAM queue');
   assert.equal(seenIds(root).length, 1, 'b has not run');
@@ -558,7 +562,7 @@ fs.appendFileSync('asked.log', ask('other') + ' ' + ask('${SESSION}') + '\\n');`
 test('a lease kept over a long run holds back memory and its session like a new one', () => {
   for (const minutes of [6, 16]) {
     const root = fixture({ 'a.test.mjs': body(`${TICKETS}\n${AGE(minutes)}`), 'b.test.mjs': body(ASK) });
-    const r = run(['--root', root], env());
+    const r = run(['--root', root, '--only', '**'], env());
     assert.equal(r.code, 0, r.out);
     assert.deepEqual(read(root, 'asked.log'), ['memory session'], `${minutes} min\n${r.out}`);
   }
@@ -612,7 +616,7 @@ test('a file that times out keeps the lease for the next one', () => {
 test('a runner with no session id gives its lease back to a waiter that has none either', { timeout: 60000 }, async (t) => {
   const root = between(WAITER('waiter', '', 61));
   const e = env({ CLAUDE_CODE_SESSION_ID: undefined });
-  const s = start(t, ['--root', root], e);
+  const s = start(t, ['--root', root, '--only', '**'], e);
   await s.until('new turn for b.test.mjs: another session has waited more than 60 s');
   remove('waiter', path.join(e.KAIZEN_GUARD_HOME, 'ramqueue'));
   const r = await s.done;
@@ -1106,7 +1110,7 @@ test('with --jobs the run waits until memory covers its whole need', { timeout: 
   const root = fixture(named(['a', 'b', 'c', 'd'], LOG));
   const mem = memory('8');
   const s = start(t, ['--root', root, '--jobs', '4'], mem.env);
-  await s.until('waiting a.test.mjs: memory is low (8 GB free, needs 9 GB)');
+  await s.until('waiting the full suite: memory is low (8 GB free, needs 9 GB)');
   assert.equal(fs.existsSync(path.join(root, 'order.log')), false);
   mem.set('9');
   const r = await s.done;
@@ -1142,6 +1146,7 @@ throw new Error('always');`);
     'files 3',
     'fail 2: a.test.mjs, b.test.mjs',
     'flaky 0',
+    'shared 0',
     'time T',
   ]);
 });
@@ -1174,7 +1179,7 @@ test('with --jobs and no lease, the next turn is asked for only when no file run
   const r = run(['--root', root, '--jobs', '2'], env({ KAIZEN_MEMCHECK_FAKE_FREE_GB: 'error' }));
   assert.equal(r.code, 0, r.out);
   const failed = (file) => `memory measurement failed, running ${file} anyway: measurement error: fixed test reading failed`;
-  assert.deepEqual(r.lines.slice(0, 4), [failed('a.test.mjs'), 'ok a.test.mjs (T)', failed('b.test.mjs'), 'ok b.test.mjs (T)']);
+  assert.deepEqual(r.lines.slice(0, 4), [failed('the full suite'), 'ok a.test.mjs (T)', failed('b.test.mjs'), 'ok b.test.mjs (T)']);
 });
 
 test('with --jobs the output of two failing files is not mixed', () => {
@@ -1408,4 +1413,397 @@ throw new Error('first run');
   const failed = r.lines.filter((l) => l.startsWith('FAIL '));
   assert.ok(failed.indexOf('FAIL b.test.mjs (exit 1, T)') < failed.indexOf('FAIL a.test.mjs (exit 1, T)'), r.out);
   assert.ok(r.lines.includes('flaky 2: a.test.mjs, b.test.mjs') && r.lines.includes('fail 1: c.test.mjs'), r.out);
+});
+
+// ---- the turn of a full suite ---------------------------------------------------------------------------------------
+
+const OTHER = 'suite-turn-holder';
+const queueOf = (e) => path.join(e.KAIZEN_GUARD_HOME, 'ramqueue');
+const queued = (e) => ticketsIn(e.KAIZEN_GUARD_HOME).map((name) => JSON.parse(fs.readFileSync(path.join(queueOf(e), name), 'utf8')));
+// The tickets each test file or check saw, one list for each run of one.
+const noted = (root) => read(root, 'tickets.log').map((l) => JSON.parse(l));
+const CHECK = (code) => `import fs from 'node:fs';\nimport path from 'node:path';\n${code}\n`;
+// A ticket of another caller that this process puts in the queue of e: a full suite unless fields say otherwise, admitted unless
+// admit is false.
+function put(e, fields = {}, { admit = true } = {}) {
+  const dir = queueOf(e);
+  const t = enqueue({ session: OTHER, cwd: '/w/other', tool: 'Bash', command: 'node --test', needGb: 0, ownerPid: process.pid, suite: true, ...fields }, { dir });
+  if (admit) assert.equal(tryAdmit(t.id, { dir, graceMs: 0, measure: () => ({ ok: true, freeGb: 50 }) }).admitted, true);
+  return { ...queued(e).find((q) => q.id === t.id), end: () => remove(t.id, dir) };
+}
+// Loaded into the runner: raises the signal as soon as the runner prints a line that starts with SUITE_ON.
+const ON_LINE = `const say = console.log;
+console.log = (line, ...rest) => {
+  say(line, ...rest);
+  if (String(line).startsWith(process.env.SUITE_ON)) process.emit(process.env.SUITE_SIGNAL);
+};
+`;
+// Loaded into the runner: starting the file named SUITE_NO_START throws inside the runner.
+const NO_START = `import cp from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
+const real = cp.spawn;
+cp.spawn = (command, args, options) => {
+  if (args.at(-1).endsWith(process.env.SUITE_NO_START)) throw new Error('the runner broke');
+  return real(command, args, options);
+};
+syncBuiltinESMExports();
+`;
+
+test('suite turn: held before the first check, one ticket for checks, runs and reruns, free after a green and a red run', () => {
+  for (const [last, code, runs] of [['', 0, 2], ["throw new Error('always');", 1, 3]]) {
+    const root = fixture({ 'checks/check-a.mjs': CHECK(TICKETS), 'a.test.mjs': body(`${TICKETS}\n${last}`) });
+    const e = env();
+    const r = spawnSync(process.execPath, [SUITE, '--root', root], { env: e, encoding: 'utf8', timeout: 90000 });
+    assert.equal(r.status, code, r.stdout + r.stderr);
+    const seen = noted(root);
+    assert.equal(seen.length, runs, r.stdout);
+    assert.equal(seen[0].length, 1, 'the check saw no ticket');
+    const [[first]] = seen;
+    assert.deepEqual([first.suite, first.session, first.needGb, first.ownerPid, first.hookPid], [true, SESSION, 6, r.pid, r.pid]);
+    assert.ok(first.admittedAt != null, JSON.stringify(first));
+    for (const held of seen) assert.deepEqual(held.map((t) => t.id), [first.id], r.stdout);
+    assert.deepEqual(ticketsIn(e.KAIZEN_GUARD_HOME), []);
+  }
+  // a run with checks only takes the turn too
+  const root = fixture({ 'checks/check-a.mjs': CHECK(TICKETS) });
+  const e = env();
+  assert.equal(run(['--root', root], e).code, 0);
+  assert.equal(noted(root)[0][0]?.suite, true);
+  // with no test file to count, it still asks for the memory of one test run
+  assert.equal(noted(root)[0][0].needGb, 6);
+  assert.deepEqual(ticketsIn(e.KAIZEN_GUARD_HOME), []);
+});
+
+test('suite turn: given back on an interrupt, with a file running or none, and on an error of the runner', { timeout: 60000 }, async (t) => {
+  const files = () => fixture({ 'checks/check-a.mjs': '', 'a.test.mjs': body(HANG) });
+  // while a file runs
+  const running = files();
+  const e1 = env({ SUITE_UP: path.join(running, 'pids.log'), SUITE_SIGNAL: 'SIGINT' });
+  const r1 = runWith(RAISE, ['--root', running, '--timeout', '8'], e1);
+  assert.equal(r1.status, 130, r1.stdout + r1.stderr);
+  assert.deepEqual(ticketsIn(e1.KAIZEN_GUARD_HOME), []);
+  // while the result of a check is judged: the check has ended and no file has started
+  const judged = files();
+  const e2 = env({ SUITE_ON: 'check ok', SUITE_SIGNAL: 'SIGTERM' });
+  const r2 = runWith(ON_LINE, ['--root', judged, '--timeout', '8'], e2);
+  assert.equal(r2.status, 130, r2.stdout + r2.stderr);
+  assert.deepEqual(read(judged, 'pids.log'), []);
+  assert.deepEqual(ticketsIn(e2.KAIZEN_GUARD_HOME), []);
+  // while it waits for its turn: the signal arrives through the event loop, which the wait must leave free
+  const up = path.join(tmp(), 'up');
+  const e3 = env({ SUITE_UP: up, SUITE_SIGNAL: 'SIGHUP' });
+  const held = put(e3);
+  const preload = path.join(tmp(), 'preload.mjs');
+  fs.writeFileSync(preload, RAISE);
+  const s = start(t, ['--root', files()], e3, ['--import', pathToFileURL(preload).href]);
+  await s.until('waiting for the full suite of');
+  fs.writeFileSync(up, '');
+  const r3 = await s.done;
+  assert.equal(r3.code, 130, r3.out);
+  assert.deepEqual(ticketsIn(e3.KAIZEN_GUARD_HOME), [`${held.id}.json`]);
+  held.end();
+  // an error of the runner, at a check and at a test file
+  for (const broken of ['check-a.mjs', 'a.test.mjs']) {
+    const e = env({ SUITE_NO_START: broken });
+    const r = runWith(NO_START, ['--root', files(), '--timeout', '8'], e);
+    assert.notEqual(r.status, 0, r.stdout);
+    assert.match(r.stderr, /the runner broke/);
+    assert.deepEqual(ticketsIn(e.KAIZEN_GUARD_HOME), [], broken);
+  }
+});
+
+test('suite turn: the next suite waits while one runs, and starts when the first is killed in the middle of a file', { timeout: 60000 }, async (t) => {
+  const dead = fixture({ 'a.test.mjs': body(HANG) });
+  const next = fixture({ 'b.test.mjs': LOG('b') });
+  const e = env();
+  const pids = () => read(dead, 'pids.log').map(Number);
+  t.after(() => pids().forEach((pid) => { try { process.kill(pid); } catch { /* already gone */ } }));
+  const first = spawn(process.execPath, [SUITE, '--root', dead], { env: e, stdio: 'ignore' });
+  t.after(() => first.kill());
+  for (let i = 0; !pids().length; i++) {
+    assert.ok(i < 600, 'the first suite never started its file');
+    await delay(50);
+  }
+  const second = start(t, ['--root', next], e);
+  await second.until('waiting for the full suite of ');
+  assert.deepEqual(read(next, 'order.log'), []);
+  first.kill('SIGKILL');
+  const r = await second.done;
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(read(next, 'order.log'), ['b']);
+  assert.deepEqual(ticketsIn(e.KAIZEN_GUARD_HOME), []);
+});
+
+const clockOf = (ms) => new Date(ms).toTimeString().slice(0, 5);
+const waitLine = (name, ms, ahead, folder = '/w/other') => `waiting for the full suite of ${name} in ${folder}, since ${clockOf(ms)}; ${ahead} ahead`;
+const waits = (out) => out.split(/\r?\n/).filter((l) => l.startsWith('waiting'));
+const recordOf = (e, text) => write(e.KAIZEN_RAMQUEUE_USER_HOME, `.claude/sessions/${process.pid}.json`, text);
+// Loaded into the runner: the time since boot cannot be read, so reading the session records fails.
+const NO_UPTIME = `import os from 'node:os';
+import { syncBuiltinESMExports } from 'node:module';
+os.uptime = () => { throw new Error('no uptime'); };
+syncBuiltinESMExports();
+`;
+
+test('suite turn: the waiting line names the suite ahead, with and without a session id, and again only when it changes', { timeout: 60000 }, async (t) => {
+  const root = fixture({ 'a.test.mjs': LOG('a') });
+  const e = env();
+  recordOf(e, JSON.stringify({ pid: process.pid, sessionId: OTHER, name: 'Hub\u0007 one' }));
+  const held = put(e);
+  const s = start(t, ['--root', root], e);
+  const first = waitLine('Hub one', held.admittedAt, 1);
+  await s.until(first);
+  await delay(300);
+  // a suite that arrived before this one joins: the count changes
+  const earlier = put(e, { session: 'abcdefghij-earlier', cwd: '/w/earlier', arrivedAt: Date.now() - 3600000 }, { admit: false });
+  const second = waitLine('Hub one', held.admittedAt, 2);
+  await s.until(second);
+  // the held one ends: the one that waits is named, by the time of its arrival
+  held.end();
+  const third = waitLine('abcdefgh', earlier.enqueuedAt, 1, '/w/earlier');
+  await s.until(third);
+  await delay(300);
+  earlier.end();
+  const r = await s.done;
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(waits(r.out), [first, second, third], r.out);
+
+  // no session id; a record that cannot be parsed; records that cannot be read at all
+  for (const { fields, record, name, preload } of [
+    { fields: { session: undefined }, name: `a terminal (pid ${process.pid})` },
+    { record: '{ half', name: OTHER.slice(0, 8) },
+    { record: JSON.stringify({ pid: process.pid, sessionId: OTHER, name: 'Hub one', procStart: '199999999999999999' }), name: OTHER.slice(0, 8), preload: NO_UPTIME },
+  ]) {
+    const other = env();
+    if (record) recordOf(other, record);
+    const holder = put(other, fields);
+    const file = path.join(tmp(), 'preload.mjs');
+    fs.writeFileSync(file, preload ?? '');
+    const waiter = start(t, ['--root', root], other, ['--import', pathToFileURL(file).href]);
+    const line = waitLine(name, holder.admittedAt, 1);
+    await waiter.until(line);
+    holder.end();
+    const done = await waiter.done;
+    assert.equal(done.code, 0, done.out);
+    assert.deepEqual(waits(done.out), [line], done.out);
+  }
+
+  // every other reason keeps its words, with the full suite in the place of the file
+  const mem = memory('1');
+  const low = start(t, ['--root', root], mem.env);
+  await low.until('waiting the full suite: memory is low (1 GB free, needs 6 GB)');
+  mem.set('50');
+  assert.equal((await low.done).code, 0);
+});
+
+// The first ticket each of the two test files saw.
+const turnsSeen = (root) => noted(root).map((tickets) => tickets.find((t) => t.suite));
+// The lease was given back and asked again, with the arrival of the first ticket.
+const askedAgain = (root, out) => {
+  const [a, b] = turnsSeen(root);
+  assert.notEqual(b.id, a.id, out);
+  assert.equal(b.enqueuedAt, a.enqueuedAt, out);
+};
+
+test('suite turn: low memory, a pause and a lost ticket give the turn back between files and it keeps its arrival; a waiter of an hour does not', { timeout: 60000 }, async (t) => {
+  // low memory, and the waiting ticket pruned meanwhile
+  const mem = memory('50');
+  const low = between("fs.writeFileSync(process.env.KAIZEN_MEMCHECK_FAKE_FREE_FILE, '1');");
+  const s = start(t, ['--root', low], mem.env);
+  await s.until('waiting b.test.mjs: memory is low (1 GB free, needs 6 GB)');
+  const [before] = noted(low)[0];
+  const [waiting] = queued(mem.env);
+  assert.notEqual(waiting.id, before.id);
+  assert.equal(waiting.enqueuedAt, before.enqueuedAt);
+  withLock(queueOf(mem.env), () => fs.rmSync(path.join(queueOf(mem.env), `${waiting.id}.json`)));
+  await s.until('waiting b.test.mjs: the waiting ticket was pruned, queuing again');
+  mem.set('50');
+  const r = await s.done;
+  assert.equal(r.code, 0, r.out);
+  askedAgain(low, r.out);
+  // its own leases, the one given back too, are not leases of others
+  assert.ok(r.out.split(/\r?\n/).includes('shared 0'), r.out);
+
+  // a pause
+  const e = env();
+  const turns = path.join(e.KAIZEN_GUARD_HOME, 'state', 'session-turns.json');
+  const paused = between(`fs.mkdirSync(path.join(process.env.KAIZEN_GUARD_HOME, 'state'), { recursive: true });
+fs.writeFileSync(path.join(process.env.KAIZEN_GUARD_HOME, 'state', 'session-turns.json'), JSON.stringify({ version: 1, coordinator: null, sessions: [{ session: '${SESSION}', state: 'pause', setAt: Date.now(), expiresAt: Date.now() + 600000 }] }));`);
+  const p = start(t, ['--root', paused], e);
+  await p.until('waiting b.test.mjs: the session coordinator paused this session');
+  await delay(300);
+  fs.rmSync(turns);
+  const resumed = await p.done;
+  assert.equal(resumed.code, 0, resumed.out);
+  askedAgain(paused, resumed.out);
+
+  // a lost ticket
+  const lost = between('for (const name of names) fs.rmSync(path.join(dir, name));');
+  const pruned = run(['--root', lost]);
+  assert.ok(pruned.lines.includes('new turn for b.test.mjs: the lease is no longer in the queue'), pruned.out);
+  askedAgain(lost, pruned.out);
+
+  // a waiter of another session that has waited an hour
+  const old = between(TICKET_OF('waiter', "session: 'other', enqueuedAt: Date.now() - 3600000, heartbeatAt: Date.now(), admittedAt: null, ttlMs: 7200000"));
+  const kept = env();
+  const same = run(['--root', old], kept);
+  assert.equal(same.code, 0, same.out);
+  assert.doesNotMatch(same.out, /new turn/);
+  const [a, b] = turnsSeen(old);
+  assert.equal(b.id, a.id, same.out);
+  assert.deepEqual(ticketsIn(kept.KAIZEN_GUARD_HOME), ['waiter.json']);
+});
+
+test('suite turn: --only, --list and a run that exits 2 ask for no turn, and a run with --only keeps its lines', { timeout: 60000 }, async (t) => {
+  const root = fixture({ 'checks/check-a.mjs': CHECK(TICKETS), 'a.test.mjs': body(TICKETS) });
+  // the same files make a full run, which takes the turn, and a run with --only, which takes a place before its test file
+  assert.equal(run(['--root', root]).code, 0);
+  assert.equal(noted(root)[0][0]?.suite, true);
+  fs.rmSync(path.join(root, 'tickets.log'));
+  const r = run(['--root', root, '--only', '**']);
+  assert.equal(r.code, 0, r.out);
+  const [check, [lease]] = noted(root);
+  assert.deepEqual(check, []);
+  assert.equal(lease.suite, undefined);
+  assert.doesNotMatch(r.out, /shared/);
+  for (const args of [['--list'], ['--only', 'nope*'], ['--nope']]) {
+    const e = env();
+    run(['--root', root, ...args], e);
+    assert.equal(fs.existsSync(queueOf(e)), false, args.join(' '));
+  }
+  // under the turn of another suite it says what it says for any other reason
+  const e = env();
+  const held = put(e);
+  const s = start(t, ['--root', root, '--only', 'a*'], e);
+  await s.until('waiting a.test.mjs: suite');
+  assert.equal(queued(e).filter((q) => q.suite).length, 1);
+  held.end();
+  assert.equal((await s.done).code, 0);
+});
+
+test('suite turn: a queue that cannot be used does not stop the run, which asks again before the next file', () => {
+  const broken = env();
+  write(broken.KAIZEN_GUARD_HOME, 'ramqueue', '');
+  const root = fixture({ 'checks/check-a.mjs': '', 'a.test.mjs': PASS, 'b.test.mjs': PASS });
+  const r = run(['--root', root], broken);
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(r.lines.map((l) => l.replace(/ anyway: .*/, ' anyway')), [
+    'RAM queue unavailable, running the full suite anyway',
+    'check ok checks/check-a.mjs (T)',
+    'RAM queue unavailable, running a.test.mjs anyway',
+    'ok a.test.mjs (T)',
+    'RAM queue unavailable, running b.test.mjs anyway',
+    'ok b.test.mjs (T)',
+    'checks ok 1, warn 0, fail 0',
+    'files 2',
+    'fail 0',
+    'flaky 0',
+    'shared ?',
+    'time T',
+  ]);
+  // the queue comes back during the run: the next file takes the turn, and a look that could be made counts
+  const e = env();
+  write(e.KAIZEN_GUARD_HOME, 'ramqueue', '');
+  const mended = fixture({ 'a.test.mjs': body("fs.rmSync(path.join(process.env.KAIZEN_GUARD_HOME, 'ramqueue'));"), 'b.test.mjs': body(TICKETS) });
+  const back = run(['--root', mended], e);
+  assert.equal(back.code, 0, back.out);
+  assert.equal(noted(mended)[0][0]?.suite, true, back.out);
+  assert.ok(back.lines.includes('shared 0'), back.out);
+  assert.deepEqual(ticketsIn(e.KAIZEN_GUARD_HOME), []);
+});
+
+// Run by a test file: a lease of another session appears in the queue.
+const LEASE = (id) => TICKET_OF(id, "session: 'other', enqueuedAt: Date.now(), admittedAt: Date.now()");
+
+test('suite turn: the line before the time says how many leases of others it saw, at its start and between files', () => {
+  const alone = run(['--root', fixture({ 'a.test.mjs': PASS })]);
+  assert.deepEqual(alone.lines.slice(-3), ['flaky 0', 'shared 0', 'time T']);
+  // one lease is there at the start only, another from the first file on and at every later look: two
+  const e = env();
+  const early = put(e, { session: 'other', suite: false });
+  const two = fixture({
+    'a.test.mjs': body(`fs.rmSync(path.join(process.env.KAIZEN_GUARD_HOME, 'ramqueue', '${early.id}.json'));\n${LEASE('later')}`),
+    'b.test.mjs': PASS,
+    'c.test.mjs': PASS,
+  });
+  const r = run(['--root', two], e);
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(r.lines.slice(-2), ['shared 2', 'time T'], r.out);
+  // reruns too: a lease that comes during the first one is seen before the second
+  const again = fixture({
+    'a.test.mjs': body(`if (fs.existsSync('seen')) {\n${LEASE('rerun')}\n}\nfs.writeFileSync('seen', '');\nthrow new Error('always');`),
+    'b.test.mjs': FAIL,
+  });
+  const rerun = run(['--root', again]);
+  assert.equal(rerun.code, 1, rerun.out);
+  assert.ok(rerun.lines.includes('shared 1'), rerun.out);
+});
+
+// Loaded into the runner: notes each interval it sets, and each of them it clears.
+const INTERVALS = `import fs from 'node:fs';
+const set = globalThis.setInterval;
+const clear = globalThis.clearInterval;
+const live = new Set();
+const note = (line) => fs.appendFileSync(process.env.SUITE_INTERVALS, line + '\\n');
+globalThis.setInterval = (fn, ms, ...rest) => { const timer = set(fn, ms, ...rest); live.add(timer); note('set ' + ms); return timer; };
+globalThis.clearInterval = (timer) => { if (live.delete(timer)) note('cleared'); clear(timer); };
+`;
+// Added to INTERVALS: the test switches are off once the memory has been read for the admission.
+const NO_SWITCHES = `const readFile = fs.readFileSync;
+fs.readFileSync = function (file, ...rest) {
+  const text = readFile.call(this, file, ...rest);
+  if (file === process.env.KAIZEN_MEMCHECK_FAKE_FREE_FILE) delete process.env.KAIZEN_GUARD_TEST;
+  return text;
+};
+`;
+
+test('suite turn: a file that runs longer than the renewal keeps the turn alive', () => {
+  const RENEWAL = { KAIZEN_SUITE_RENEW_MS: '100' };
+  // a.test.mjs leaves its turn one second short of the end of a held suite, and runs on for longer
+  const aged = body(`const q = await import('${new URL('../memcheck/ramqueue.mjs', import.meta.url).href}');
+const dir = q.queueDir();
+const [mine] = q.readTickets(dir);
+q.withLock(dir, () => q.writeAtomic(path.join(dir, mine.id + '.json'), { ...mine, admittedAt: Date.now() - q.TTL_SUITE_MS + 1000 }));
+await new Promise((r) => setTimeout(r, 1500));
+fs.appendFileSync('tickets.log', JSON.stringify(q.view().held) + '\\n');`);
+  const root = fixture({ 'a.test.mjs': aged, 'b.test.mjs': body(TICKETS) });
+  const r = run(['--root', root], env(RENEWAL));
+  assert.equal(r.code, 0, r.out);
+  const [[held], [later]] = noted(root);
+  assert.ok(held?.suite && Date.now() - held.admittedAt < 60000, `${JSON.stringify(held)}\n${r.out}`);
+  assert.equal(later.id, held.id);
+  assert.doesNotMatch(r.out, /new turn|renewed/);
+
+  // a renewal that finds no ticket changes nothing: the look before the next file does; no interval while the turn is given back
+  const lost = between('for (const name of names) fs.rmSync(path.join(dir, name));\nawait new Promise((r) => setTimeout(r, 500));');
+  const marks = path.join(tmp(), 'intervals');
+  const gone = runWith(INTERVALS, ['--root', lost], env({ ...RENEWAL, SUITE_INTERVALS: marks }));
+  assert.equal(gone.status, 0, gone.stdout + gone.stderr);
+  const lines = gone.stdout.split(/\r?\n/);
+  assert.ok(lines[0].startsWith('ok a.test.mjs '), gone.stdout);
+  assert.equal(lines[1], 'new turn for b.test.mjs: the lease is no longer in the queue');
+  assert.deepEqual(read(path.dirname(marks), 'intervals'), ['set 100', 'cleared', 'set 100', 'cleared']);
+
+  // a renewal that fails is said once and ends nothing
+  const broken = fixture({ 'a.test.mjs': body(`const d = path.join(process.env.KAIZEN_GUARD_HOME, 'ramqueue');
+for (let done = false; !done;) {
+  try {
+    fs.rmSync(d, { recursive: true, force: true });
+    fs.writeFileSync(d, '');
+    done = true;
+  } catch { /* a renewal was using the folder */ }
+}
+await new Promise((r) => setTimeout(r, 500));`) });
+  const failing = run(['--root', broken], env(RENEWAL));
+  assert.equal(failing.code, 0, failing.out);
+  assert.equal(failing.lines.filter((l) => l.startsWith('RAM queue unavailable, the suite turn is not renewed: ')).length, 1, failing.out);
+
+  // five minutes without the switch, and the switch counts only with the test switches on
+  for (const [preload, extra] of [[INTERVALS, {}], [INTERVALS + NO_SWITCHES, RENEWAL]]) {
+    const file = path.join(tmp(), 'intervals');
+    const mem = memory('50');
+    const plain = runWith(preload, ['--root', fixture({ 'a.test.mjs': PASS })], { ...mem.env, ...extra, SUITE_INTERVALS: file });
+    assert.equal(plain.status, 0, plain.stdout + plain.stderr);
+    assert.deepEqual(read(path.dirname(file), 'intervals'), ['set 300000', 'cleared']);
+  }
 });
