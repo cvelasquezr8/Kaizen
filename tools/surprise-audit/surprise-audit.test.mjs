@@ -2319,3 +2319,251 @@ test('copy: an earlier audit that a Log line cites is neither copied nor listed,
   assert.deepEqual(plan.files, ['STATUS.md', 'TODO.md', 'audits/T14-validation.md', 'audits/surprise-notes.md', 'audits/surprise/named.md']);
   assert.deepEqual(plan.left, []);
 });
+
+// --- spot check: the repositories of an item, and the findings count of a board row ---
+// A scratch repository with one commit. The object is written directly, so no commit command, identity or hook is
+// involved.
+function scratchRepo(init = []) {
+  const dir = path.join(tmp, `repo-${++n}`);
+  assert.equal(spawnSync('git', ['init', '-q', ...init, dir]).status, 0);
+  const git = (args, input) => spawnSync('git', ['-C', dir, ...args], { encoding: 'utf8', input }).stdout.trim();
+  const body = `tree ${git(['mktree'], '')}\nauthor T <t@example.invalid> 1700000000 +0000\ncommitter T <t@example.invalid> 1700000000 +0000\n\n${dir}\n`;
+  const sha = git(['hash-object', '-t', 'commit', '-w', '--stdin'], body);
+  assert.match(sha, /^[0-9a-f]{40}$/);
+  return { dir, sha };
+}
+const slashed = (p) => p.replace(/\\/g, '/');
+// Ten done rows that all hold `detail`, with the lines of `under` below the board.
+function repoItem(detail = 'd', under = []) {
+  const spot = makeSpotRoot(0);
+  fs.writeFileSync(path.join(spot.dir, 'STATUS.md'), [...BOARD_HEAD, ...Array.from({ length: 10 }, (_, i) => `| R${i + 1} Task | done | v | ${detail} | 2026-01-05 |`), '', ...under, ''].join('\n'));
+  return spot;
+}
+// The commit verdicts of one dry run; the ten rows are alike, so any sample answers for all of them.
+function commitWords(dir, extra = []) {
+  const r = cli([...spotArgs(dir), '--dry-run', '--json', ...extra]);
+  assert.ok(r.code === 0 || r.code === 4, r.out + r.err);
+  return [...new Set(JSON.parse(r.out).verdicts.filter((v) => v.promise === 'commit').map((v) => v.verdict))];
+}
+// The repositories the report of one run says it read.
+function reposRead(dir, extra = []) {
+  const r = cli([...spotArgs(dir), ...extra]);
+  assert.ok(r.code === 0 || r.code === 4, r.out + r.err);
+  return /^\| Repositories \| (.*) \|$/m.exec(spotReport(dir))?.[1].split(', ');
+}
+
+test('spot: repositories: a commit of a repository named in STATUS.md or only in 00-README.md is read', () => {
+  const inBoard = scratchRepo();
+  const a = repoItem(`commit ${inBoard.sha}`, [`Code: ${slashed(inBoard.dir)}`]);
+  assert.deepEqual(commitWords(a.dir), ['VERIFIED']);
+  const inReadme = scratchRepo();
+  const b = repoItem(`commit ${inReadme.sha}`);
+  assert.deepEqual(commitWords(b.dir), ['UNKNOWN'], 'no file names the repository yet');
+  fs.writeFileSync(path.join(b.dir, '00-README.md'), `# Item\n\nThe code lives in ${slashed(inReadme.dir)}\n`);
+  assert.deepEqual(commitWords(b.dir), ['VERIFIED']);
+});
+
+test('spot: repositories: a path written with backslashes is read', { skip: process.platform !== 'win32' }, () => {
+  const repo = scratchRepo();
+  const { dir } = repoItem(`commit ${repo.sha}`, [`Code: ${repo.dir.replace(/\//g, '\\')}`]);
+  assert.deepEqual(commitWords(dir), ['VERIFIED']);
+});
+
+test('spot: repositories: a path inside backticks, quotes, parentheses or a cell, or before punctuation, is read', () => {
+  const repos = Array.from({ length: 7 }, () => scratchRepo());
+  const [a, b, c, d, e, f, g] = repos.map((r) => slashed(r.dir));
+  const { dir } = repoItem('d', [`In \`${a}\`, and "${b}".`, `(${c}); then '${d}': ok`, `**${e}**!`, '', '| Repo | Path |', '|---|---|', `| one |${f}|`, '', `See ${g}.`]);
+  assert.deepEqual(reposRead(dir), [kaizen, ...repos.map((r) => r.dir)]);
+});
+
+test('spot: repositories: a path to a file or folder that is gone counts for the repository above it, and a .git file marks a worktree', () => {
+  const gone = scratchRepo();
+  const tree = scratchRepo([`--separate-git-dir=${path.join(tmp, `gitdir-${++n}`)}`]);
+  assert.ok(fs.statSync(path.join(tree.dir, '.git')).isFile());
+  const { dir } = repoItem(`commit ${tree.sha}`, [`Was in ${slashed(gone.dir)}/src/old/gone.mjs:12 and ${slashed(tree.dir)}/src`]);
+  assert.deepEqual(reposRead(dir), [kaizen, gone.dir, tree.dir]);
+  assert.match(spotReport(dir), new RegExp(`VERIFIED board:\\d+ ${tree.sha.slice(0, 12)}`));
+});
+
+test('spot: repositories: a missing path, a UNC or share path and a URL add nothing, not even by their tail', () => {
+  const repo = scratchRepo();
+  const tail = `${slashed(repo.dir).startsWith('/') ? '' : '/'}${slashed(repo.dir)}`;
+  const { dir } = repoItem('d', [
+    `Gone: ${slashed(path.join(tmp, 'no-such-folder', 'x'))}`,
+    `Share: //server${tail} and \`\\\\server\\share\\${repo.dir}\``,
+    `Page: https://host.example${tail} and https://host.example/a_(b)${tail}`,
+    'Relative: src/repo, ./repo and C:repo',
+  ]);
+  assert.deepEqual(reposRead(dir), [kaizen]);
+});
+
+test('spot: repositories: a share path is never looked up, and a folder is looked up once per item', async (t) => {
+  const { itemRepos } = await import('./sample.mjs');
+  const repo = scratchRepo();
+  const item = fs.mkdtempSync(path.join(tmp, 'walk-'));
+  const text = [`\\\\wsl.localhost\\Ubuntu\\home\\x //wsl$/Ubuntu/home/x`, `${slashed(repo.dir)}/a/b ${slashed(repo.dir)}/a/c ${slashed(repo.dir)}/a/b`].join('\n');
+  const seen = [];
+  const real = fs.existsSync;
+  t.mock.method(fs, 'existsSync', (p) => { seen.push(String(p)); return real(p); });
+  assert.deepEqual(itemRepos(item, text, kaizen), [kaizen, repo.dir]);
+  assert.ok(seen.length > 0);
+  assert.deepEqual(seen.filter((p) => /^[\\/]{2}|wsl/i.test(p)), []);
+  assert.equal(new Set(seen).size, seen.length, seen.join('\n'));
+});
+
+test('spot: repositories: each is listed once, Kaizen first, then in the order STATUS.md and 00-README.md write them', () => {
+  const [one, two] = [scratchRepo(), scratchRepo()];
+  const again = process.platform === 'win32' ? slashed(one.dir).toUpperCase() : slashed(one.dir);
+  const { dir } = repoItem('d', [`${slashed(two.dir)} then ${slashed(kaizen)}/tools`]);
+  fs.writeFileSync(path.join(dir, '00-README.md'), `${slashed(one.dir)}\n${again}/src\n${slashed(two.dir)}\n`);
+  assert.deepEqual(reposRead(dir), [kaizen, two.dir, one.dir]);
+});
+
+test('spot: repositories: --repo replaces the list, and a pipe in it stays inside the report cell', () => {
+  const [named, asked] = [scratchRepo(), scratchRepo()];
+  const { dir } = repoItem(`commit ${named.sha}`, [slashed(named.dir)]);
+  assert.deepEqual(commitWords(dir, ['--repo', asked.dir]), ['UNKNOWN']);
+  assert.deepEqual(reposRead(dir, ['--repo', asked.dir, '--repo', `${named.dir}|x`]), [asked.dir, `${named.dir}\\|x`]);
+});
+
+test('spot: repositories: the items of one root do not share their repositories', () => {
+  const [mine, other] = [scratchRepo(), scratchRepo()];
+  const a = repoItem(`commit ${mine.sha}`, [slashed(mine.dir)]);
+  const b = path.join(a.root, '201 - Delta');
+  fs.cpSync(a.dir, b, { recursive: true });
+  // Delta cites the commit of Gamma's repository and names only its own.
+  fs.writeFileSync(path.join(b, 'STATUS.md'), fs.readFileSync(path.join(a.dir, 'STATUS.md'), 'utf8').replace(slashed(mine.dir), slashed(other.dir)));
+  const drawn = {};
+  for (let seed = 1; seed <= 20 && Object.keys(drawn).length < 2; seed++) {
+    const json = JSON.parse(cli(['sample', '--items-root', a.root, '--seed', String(seed), '--date', '2026-02-03', '--no-history', '--dry-run', '--json']).out);
+    drawn[json.item] = [...new Set(json.verdicts.filter((v) => v.promise === 'commit').map((v) => v.verdict))];
+  }
+  assert.deepEqual(drawn, { '200 - Gamma': ['VERIFIED'], '201 - Delta': ['UNKNOWN'] });
+});
+
+test('spot: repositories: a 00-README.md that cannot be read stops the run, unless --repo gives the list', () => {
+  const { root, dir } = repoItem('d');
+  makeUnreadable(path.join(dir, '00-README.md'));
+  assertStopped(cli(spotArgs(dir)), root, listTree(root), /00-README\.md/);
+  assert.deepEqual(reposRead(dir, ['--repo', kaizen]), [kaizen]);
+});
+
+test('spot: board count: a findings count in the board row of the task counts, after the ledger and the Log', async () => {
+  const counted = '15 reported, 6 unique, 1 confirmed';
+  const { dir, of } = await judged([
+    doneRow('F1', counted), doneRow('F2'), doneRow('F3', counted),
+    doneRow('P1', counted), doneRow('P1-1'), doneRow('P2'), doneRow('P2-1'),
+  ], { ledger: [auditRow('F3')] });
+  assert.deepEqual([of('F1').findings.verdict, of('F1').findings.where], ['VERIFIED', 'board:3']);
+  assert.deepEqual([of('F2').findings.verdict, of('F2').findings.where], ['MISSING', 'no audit or finding row and no count in the Log or the board row']);
+  assert.match(of('F3').findings.where, /^ledger:1 /);
+  assert.deepEqual([of('P1').findings.verdict, of('P1').findings.where], ['VERIFIED', 'board:6'], 'a parent with its own count');
+  assert.deepEqual([of('P2').findings.verdict, of('P2').findings.where], ['EXEMPT', 'parent of P2-1']);
+  fs.writeFileSync(path.join(dir, 'TODO.md'), '- 2026-01-05 F1 closed, 15 reported.\n');
+  const { loadItem, evaluate } = await import('./sample.mjs');
+  const logged = evaluate(parseBoard(fs.readFileSync(path.join(dir, 'STATUS.md'), 'utf8'))[0], loadItem(dir));
+  assert.equal(logged.find((v) => v.promise === 'findings').where, 'TODO.md:1');
+});
+
+test('spot: board count: the fingerprint follows the count, not the line that holds it', async () => {
+  const print = async (...rows) => (await judged(rows)).of('F1').findings.fingerprint;
+  const first = await print(doneRow('F1', '3 reported'));
+  assert.equal(await print(doneRow('F0'), doneRow('F1', 'audits: 3 reported, 2 unique')), first);
+  assert.notEqual(await print(doneRow('F1', '4 reported')), first);
+});
+
+test('spot: board count: only a standalone number before the whole word is a count', async () => {
+  const no = ['R12 reported issue', '2.10 reported slow', '2,10 reported', '3 reportedly', 'T5-2 reported', 'see #12 reported'];
+  const yes = ['15 reported, 6 unique', '(0 reported', '**4 reported**', 'R12 reported it: 3 Reported.'];
+  const { of } = await judged([...no, ...yes].map((text, i) => doneRow(`F${i + 1}`, text)));
+  const words = [...no, ...yes].map((text, i) => [text, of(`F${i + 1}`).findings.verdict]);
+  assert.deepEqual(words, [...no.map((t) => [t, 'MISSING']), ...yes.map((t) => [t, 'VERIFIED'])]);
+});
+
+// A scratch repository moved to a folder of the given name.
+function repoNamed(name) {
+  const dir = path.join(tmp, `named-${++n}`, name);
+  fs.mkdirSync(path.dirname(dir));
+  fs.renameSync(scratchRepo().dir, dir);
+  return dir;
+}
+
+test('spot: repositories: a folder name with brackets is kept whole, and a bracket around a path is no part of it', () => {
+  const dirs = ['app(v2)', 'app(v2)', 'app[1]', 'app', 'app', 'app', 'app(v2)', 'app'].map(repoNamed);
+  const [a, b, c, d, e, f, g, h] = dirs.map(slashed);
+  const { dir } = repoItem('d', [`In \`${a}\`, then`, `bare ${b}`, `and ${c}.`, `(${d})`, `(see ${e}).`, `[t](${f})`, `((${g})).`, `[${h}](https://host.example/x)`]);
+  assert.deepEqual(reposRead(dir), [kaizen, ...dirs]);
+});
+
+test('spot: repositories: a path inside a URL or a share path is not read, and a doubled slash inside a path is no share', () => {
+  const [hidden, ...shown] = Array.from({ length: 4 }, () => scratchRepo());
+  const s = slashed(hidden.dir);
+  const drive = process.platform === 'win32';
+  const written = [
+    `${slashed(path.dirname(shown[0].dir))}//${path.basename(shown[0].dir)}`,
+    // A drive letter is no URL scheme, and a doubled backslash behind it is no share.
+    drive ? shown[1].dir.replace(':\\', '://') : shown[1].dir,
+    drive ? shown[2].dir.replace(/\\/g, '\\\\') : shown[2].dir,
+  ];
+  const { dir } = repoItem('d', [
+    `https://host.example/view(${s}) and <s3://bucket/[${s}]> and see=ftp://host.example/a(${s})`,
+    `//server/share/a(${s}) and "\\\\server\\share\\a(${hidden.dir})" and share=//server/share/(${s})`,
+    ...written,
+  ]);
+  assert.deepEqual(reposRead(dir), [kaizen, ...shown.map((r) => r.dir)]);
+});
+
+test('spot: repositories: on Windows a / path adds nothing, though it resolves to a repository of the current drive', { skip: process.platform !== 'win32' }, () => {
+  const repo = scratchRepo();
+  const rooted = slashed(repo.dir).slice(2);
+  assert.equal(path.resolve(rooted), repo.dir, 'the scratch folder is on the current drive');
+  const { dir } = repoItem('d', [`Code: ${rooted}`]);
+  assert.deepEqual(reposRead(dir), [kaizen]);
+});
+
+test('spot: repositories: a --repo named twice is listed once, as first written', () => {
+  const [one, two] = [scratchRepo(), scratchRepo()];
+  const again = process.platform === 'win32' ? one.dir.toUpperCase() : one.dir;
+  const { dir } = repoItem('d');
+  assert.deepEqual(reposRead(dir, ['--repo', one.dir, '--repo', two.dir, '--repo', `${again}${path.sep}`]), [one.dir, two.dir]);
+});
+
+test('spot: lookup: a commit missing from a partial clone is not fetched from its remote', () => {
+  const repo = scratchRepo();
+  const marker = path.join(tmp, `fetched-${++n}`);
+  const config = (key, value) => assert.equal(spawnSync('git', ['-C', repo.dir, 'config', key, value]).status, 0);
+  config('remote.origin.url', slashed(repo.dir));
+  config('remote.origin.promisor', 'true');
+  config('remote.origin.partialclonefilter', 'blob:none');
+  // Run by git when it asks the remote for an object.
+  config('remote.origin.uploadpack', `touch '${slashed(marker)}'; false`);
+  const missing = '0123abc'.padEnd(40, '4');
+  spawnSync('git', ['-C', repo.dir, 'cat-file', '-e', `${missing}^{commit}`], { env: { ...process.env, GIT_NO_LAZY_FETCH: '0' } });
+  assert.ok(fs.existsSync(marker), 'left to itself, git asks the remote');
+  fs.rmSync(marker);
+  const { dir } = repoItem(`commit ${missing}`);
+  const r = cli([...spotArgs(dir), '--dry-run', '--json', '--repo', repo.dir], { GIT_NO_LAZY_FETCH: '0' });
+  assert.ok(r.code === 0 || r.code === 4, r.out + r.err);
+  assert.equal(JSON.parse(r.out).verdicts.find((v) => v.promise === 'commit').verdict, 'UNKNOWN');
+  assert.ok(!fs.existsSync(marker), 'the remote was asked');
+});
+
+test('spot: lookup: git gets 30 seconds, and a lookup that times out finds nothing', async (t) => {
+  const { loadItem } = await import('./sample.mjs');
+  const childProcess = (await import('node:child_process')).default;
+  const { syncBuiltinESMExports } = await import('node:module');
+  const item = fs.mkdtempSync(path.join(tmp, 'slow-'));
+  const calls = [];
+  t.mock.method(childProcess, 'spawnSync', (...args) => { calls.push(args); return { status: null, error: Object.assign(new Error('ETIMEDOUT'), { code: 'ETIMEDOUT' }) }; });
+  syncBuiltinESMExports();
+  try {
+    assert.equal(loadItem(item, { repos: ['one', 'two'] }).commitExists('0123abc'), false);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+  assert.equal(calls.length, 2, 'the next repository is still tried');
+  const { timeout, env } = calls[0][2];
+  assert.deepEqual([timeout, env.GIT_NO_LAZY_FETCH], [30000, '1']);
+  for (const key of Object.keys(process.env)) if (key !== 'GIT_NO_LAZY_FETCH') assert.equal(env[key], process.env[key], key);
+});

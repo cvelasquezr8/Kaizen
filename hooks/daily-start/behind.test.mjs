@@ -219,16 +219,23 @@ test('a missing git cannot be compared', (t) => {
   assert.equal(w.line(), w.cannot('git is not found'));
 });
 
-test('a git that passes its limit of 400 ms is stopped and said', (t) => {
+// A comparison that had no time: what the session gets and what the caller is told.
+const unsaid = (w, options) => {
+  const told = [];
+  return [w.line({ ...options, failed: (why) => told.push(why) }), told];
+};
+const SLOW = [null, ['git took too long']];
+
+test('a git that passes its limit of 1000 ms is stopped, told to the caller and gives no line', (t) => {
   const w = world();
   // A real program that never ends in place of git, run with the options the call was made with.
   gitCalls(t, (real, command, args, options) => real(process.execPath, ['-e', 'setTimeout(() => {}, 2000)'], options));
   const from = performance.now();
-  assert.equal(behindLine(w.checkout, { kaizenHome: w.kaizenHome, home: w.home }), w.cannot('git took too long'));
-  assert.ok(performance.now() - from < 1500);
+  assert.deepEqual(unsaid(w, { limitMs: undefined }), SLOW);
+  assert.ok(performance.now() - from < 2000);
 });
 
-test('each git call has no shell, a limit of 400 ms and no file system monitor', (t) => {
+test('each git call has no shell, a limit of 1000 ms and no file system monitor', (t) => {
   const w = world();
   w.commit('hooks/a.mjs');
   const calls = gitCalls(t, (real, command, args, options) => real(command, args, { ...options, timeout: 2000 }));
@@ -236,7 +243,7 @@ test('each git call has no shell, a limit of 400 ms and no file system monitor',
   assert.equal(calls.length, 2);
   for (const { args, options } of calls) {
     assert.deepEqual(args.slice(0, 4), ['-c', 'core.fsmonitor=false', '-C', w.checkout]);
-    assert.equal(options.timeout, 400);
+    assert.equal(options.timeout, 1000);
     assert.equal(options.cwd, w.checkout);
     assert.equal(options.windowsHide, true);
     assert.ok(!options.shell);
@@ -247,31 +254,31 @@ test('each git call has no shell, a limit of 400 ms and no file system monitor',
 const leftOf = (...ms) => () => (ms.length > 1 ? ms.shift() : ms[0]);
 const patient = (real, command, args, options) => real(command, args, { ...options, timeout: 2000 });
 
-test('each git call gets the smaller of 400 ms and the time left, asked again before each one', (t) => {
+test('each git call gets the smaller of 1000 ms and the time left, asked again before each one', (t) => {
   const w = world();
   w.commit('hooks/a.mjs');
   const calls = gitCalls(t, patient);
-  assert.equal(w.line({ limitMs: undefined, left: leftOf(900, 120.7) }), w.behind(1));
-  assert.deepEqual(calls.map((c) => c.options.timeout), [400, 120]);
+  assert.equal(w.line({ limitMs: undefined, left: leftOf(1400, 120.7) }), w.behind(1));
+  assert.deepEqual(calls.map((c) => c.options.timeout), [1000, 120]);
 });
 
 test('a call with less than 50 ms left is not started, and 50 ms is enough to start one', (t) => {
   const w = world();
   w.commit('hooks/a.mjs');
   const calls = gitCalls(t, patient);
-  for (const ms of [49.9, 0, -200]) assert.equal(w.line({ left: leftOf(ms) }), w.cannot('git took too long'), String(ms));
+  for (const ms of [49.9, 0, -200]) assert.deepEqual(unsaid(w, { left: leftOf(ms) }), SLOW, String(ms));
   assert.deepEqual(calls, []);
   assert.equal(w.line({ left: leftOf(50) }), w.behind(1));
   assert.deepEqual(calls.map((c) => c.options.timeout), [50, 50]);
 });
 
-test('time that runs out after the count, or after a count that failed, is said', (t) => {
+test('time that runs out after the count, or after a count that failed, gives no line', (t) => {
   const w = world();
   w.commit('hooks/a.mjs');
   const calls = gitCalls(t, patient);
-  assert.equal(w.line({ left: leftOf(900, 10) }), w.cannot('git took too long'));
+  assert.deepEqual(unsaid(w, { left: leftOf(900, 10) }), SLOW);
   w.manifest('deadbee');
-  assert.equal(w.line({ left: leftOf(900, 10) }), w.cannot('git took too long'));
+  assert.deepEqual(unsaid(w, { left: leftOf(900, 10) }), SLOW);
   assert.equal(calls.length, 2);
 });
 
@@ -338,7 +345,7 @@ function hookWorld(options) {
   w.lastRun = () => JSON.parse(fs.readFileSync(path.join(w.kaizenHome, 'logs', 'runs.jsonl'), 'utf8').trim().split('\n').at(-1));
   return w;
 }
-// A loaded machine can make git take longer than the 400 ms of a call, which would fail a test of something else.
+// A loaded machine can make git take longer than the 1,000 ms of a call, which would fail a test of something else.
 const PATIENT_GIT = `import cp from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 const real = cp.spawnSync;
@@ -423,13 +430,29 @@ test('a copy compares with the manifest beside it', () => {
   said(w.hook({ start: installedCopy(w, '.claude-worker'), env: OWN_HOME }), LATE, FOUND, w.behind(1, path.join(w.home, '.claude-worker')));
 });
 
-test('a whole start with the real limit of git says the line or that git took too long, under two seconds', (t) => {
+test('a whole start with the real limit of git says the line or nothing about the copy, under two seconds', (t) => {
   const w = hookWorld();
   w.commit('hooks/a.mjs');
   const r = w.hook({ patient: false });
   assert.deepEqual([r.status, r.err], [0, '']);
   const third = r.out.split('\n')[2];
-  assert.ok([w.behind(1), w.cannot('git took too long')].includes(third), third);
+  assert.ok([w.behind(1), ''].includes(third), third);
+  if (!third) assert.equal(w.lastRun().compare, 'git took too long');
+  t.diagnostic(`hook ran ${w.lastRun().ms} ms`);
+  assert.ok(w.lastRun().ms < 2000, `${w.lastRun().ms} ms`);
+});
+
+test('a git that never answers is stopped: no line about the copy, its reason in the run line, under two seconds', (t) => {
+  const w = hookWorld();
+  w.commit('hooks/a.mjs');
+  const preload = `import cp from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
+const real = cp.spawnSync;
+cp.spawnSync = (command, args, options) => (command === 'git' ? real(process.execPath, ['-e', 'setTimeout(() => {}, 2000)'], options) : real(command, args, options));
+syncBuiltinESMExports();
+`;
+  said(w.hook({ preload, patient: false }), LATE, FOUND);
+  assert.equal(w.lastRun().compare, 'git took too long');
   t.diagnostic(`hook ran ${w.lastRun().ms} ms`);
   assert.ok(w.lastRun().ms < 2000, `${w.lastRun().ms} ms`);
 });
@@ -444,7 +467,8 @@ const real = fs.writeFileSync;
 fs.writeFileSync = (...args) => { if (String(args[0]).endsWith('.mark')) performance.now = () => 1460; return real(...args); };
 syncBuiltinESMExports();
 `;
-  said(w.hook({ preload }), LATE, FOUND, w.cannot('git took too long'));
+  said(w.hook({ preload }), LATE, FOUND);
+  assert.equal(w.lastRun().compare, 'git took too long');
   assert.equal(w.lastRun().ms, 1460);
 });
 
