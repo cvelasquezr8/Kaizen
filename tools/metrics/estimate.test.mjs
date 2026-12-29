@@ -452,3 +452,124 @@ test('negative: unknown row refused', (t) => {
   }
   assert.deepEqual(c.rows(), []);
 });
+
+// The approval recorded with the estimate: scratch repositories and a scratch guard home; the real list is never read.
+const slashed = (p) => p.replaceAll('\\', '/');
+const git = (cwd, ...args) => {
+  const r = spawnSync('git', ['-c', 'core.fsmonitor=false', '-c', 'user.name=x', '-c', 'user.email=x', '-c', 'commit.gpgsign=false', ...args], { cwd, encoding: 'utf8' });
+  assert.equal(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`);
+  return r.stdout.trim();
+};
+function approvalWorld(t, branch = 'feat/x') {
+  const dir = slashed(fs.realpathSync.native(scratch(t)));
+  const item = folder(dir, '100 - A');
+  const home = path.join(dir, 'home');
+  const repoAt = (name, on) => {
+    const repo = slashed(folder(dir, name));
+    git(repo, 'init', '-q', '-b', on);
+    git(repo, 'commit', '-q', '--allow-empty', '-m', 'chore: init');
+    return repo;
+  };
+  const repo = repoAt('repo', branch);
+  fs.writeFileSync(path.join(repo, 'plan.md'), minutesPlan());
+  const { KAIZEN_ITEMS_ROOT, KAIZEN_ROLE, CLAUDE_CONFIG_DIR, KAIZEN_GUARD_TEST, KAIZEN_GUARD_WSL, ...env } = process.env;
+  const read = (file) => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '');
+  const listFile = path.join(home, 'state', 'approved-work.json');
+  return {
+    item, repo, repoAt, listFile,
+    rows: () => read(path.join(item, 'metrics', 'ledger.jsonl')).split('\n').filter(Boolean).map((l) => JSON.parse(l)),
+    entries: () => JSON.parse(read(listFile) || '[]'),
+    // The plan is given relative to the folder the command runs in.
+    run: (args) => spawnSync(process.execPath, [metrics, 'estimate', 'plan.md', ...args], { encoding: 'utf8', cwd: repo, env: { ...env, KAIZEN_GUARD_HOME: home } }),
+    record: (task = 'P1') => ['--record', item, '--task', task, '--type', 'tool'],
+  };
+}
+const recordedLine = (task = 'P1', minutes = 90, rows = '3 rows') => `recorded task ${task}: tool, estimate ${minutes} min wall (${rows})`;
+const QUOTE = ['--quote', 'go ahead with it'];
+
+test('approval: estimate --record with --quote records the row and approves the repository of the current folder', (t) => {
+  const w = approvalWorld(t);
+  const plain = w.run(w.record());
+  assert.equal(plain.status, 0, plain.stderr);
+  assert.ok(!fs.existsSync(w.listFile), 'without --quote no list is written');
+  const r = w.run([...w.record('P2'), ...QUOTE]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stderr, '');
+  const [e] = w.entries();
+  assert.equal(w.entries().length, 1);
+  assert.deepEqual([e.repo, e.branch, e.plan, e.quote], [git(w.repo, 'rev-parse', '--show-toplevel'), 'feat/x', `${w.repo}/plan.md`, 'go ahead with it']);
+  assert.deepEqual(r.stdout.split('\n'), [recordedLine('P2'), `APPROVED feat/x in ${e.repo} until ${e.until}`, '']);
+  assert.equal(w.rows().length, 2);
+  // --repo names the folder that takes the commits, wherever the command runs.
+  const other = w.repoAt('other', 'feat/y');
+  const named = w.run([...w.record('P3'), ...QUOTE, '--repo', other]);
+  assert.equal(named.status, 0, named.stderr);
+  assert.deepEqual(w.entries().map((x) => [x.branch, x.plan]), [['feat/x', `${w.repo}/plan.md`], ['feat/y', `${w.repo}/plan.md`]]);
+});
+
+test('approval: a second row of the same plan renews the same entry', (t) => {
+  const w = approvalWorld(t);
+  const one = w.run([...w.record('T1'), '--row', 'T1', ...QUOTE]);
+  assert.equal(one.status, 0, one.stderr);
+  const [first] = w.entries();
+  const r = w.run([...w.record('T2'), '--row', 'T2', '--quote', 'and the second']);
+  assert.equal(r.status, 0, r.stderr);
+  const after = w.entries();
+  assert.equal(after.length, 1);
+  assert.deepEqual([after[0].repo, after[0].branch, after[0].plan, after[0].quote], [first.repo, first.branch, first.plan, 'and the second']);
+  assert.ok(Date.parse(after[0].added) >= Date.parse(first.added));
+  assert.deepEqual(w.rows().map((x) => x.task), ['T1', 'T2']);
+});
+
+test('approval: a refused approval keeps the row and says how to record it by hand', (t) => {
+  const tool = slashed(fileURLToPath(new URL('../approve-work/approve-work.mjs', import.meta.url)));
+  const cases = [
+    ['main', [], /^approve-work: no approval is recorded for main: commit on a feature branch$/],
+    ['detached', [], /^approve-work: HEAD is detached in .+: check out the branch of the task first$/],
+    ['feat/x', ['--repo', '//wsl.localhost/Ubuntu/home/a/repo'], /^approve-work: for a repository inside WSL, give --wsl <distro> and the Linux path$/],
+  ];
+  for (const [branch, extra, why] of cases) {
+    const w = approvalWorld(t, branch === 'detached' ? 'feat/x' : branch);
+    if (branch === 'detached') git(w.repo, 'checkout', '-q', '--detach');
+    const r = w.run([...w.record(), ...QUOTE, ...extra]);
+    assert.equal(r.status, 1, r.stderr);
+    assert.equal(r.stdout, `${recordedLine()}\n`);
+    const said = r.stderr.split('\n');
+    assert.match(said[0], why);
+    assert.deepEqual(said.slice(1), [`the task row is recorded and the approval is not: record it with node '${tool}' add --repo '<folder that takes the commits>' --plan '${w.repo}/plan.md' --quote '<the words of the owner>'`, '']);
+    assert.equal(w.rows().length, 1);
+    assert.ok(!fs.existsSync(w.listFile), branch);
+  }
+});
+
+test('approval: a usage error writes neither the row nor the list', (t) => {
+  const w = approvalWorld(t);
+  const linux = ['--wsl', 'Ubuntu'];
+  const cases = [
+    [...w.record(), '--quote', ''],
+    [...w.record(), '--quote', '   '],
+    [...w.record(), '--quote'],
+    [...w.record(), '--repo', w.repo],
+    [...w.record(), ...linux],
+    [...w.record(), ...QUOTE, '--repo', ''],
+    [...w.record(), ...QUOTE, '--repo'],
+    [...w.record(), ...QUOTE, '--wsl', ''],
+    // With --wsl the folder is an absolute Linux path and the distro a name.
+    [...w.record(), ...QUOTE, ...linux, '--repo', 'C:/work/repo'],
+    [...w.record(), ...QUOTE, ...linux, '--repo', 'work/repo'],
+    [...w.record(), ...QUOTE, '--wsl', 'two words', '--repo', '/home/a/repo'],
+    QUOTE,
+    ['--repo', w.repo],
+    linux,
+  ];
+  for (const args of cases) {
+    const r = w.run(args);
+    assert.equal(r.status, 1, `${JSON.stringify(args)} ${r.stderr}`);
+    assert.match(r.stderr, /usage: node metrics\.mjs/, JSON.stringify(args));
+    assert.equal(r.stdout, '');
+  }
+  const twice = w.run([...w.record(), ...QUOTE, ...QUOTE]);
+  assert.deepEqual([twice.status, twice.stderr], [2, 'repeated option: --quote\n']);
+  assert.deepEqual(w.rows(), []);
+  assert.ok(!fs.existsSync(w.listFile));
+});

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
-import { closeLines, closedByShell, docsDue, hookLines, olderClose, passed, readsOnly } from './close-steps.mjs';
+import { approvalCommand, approvalLines, approvedByShell, closeLines, closedByShell, docsDue, hookLines, olderClose, passed, readsOnly, unquotedPlans } from './close-steps.mjs';
 
 const WORD = /(?<![A-Za-z0-9_-])T1(?![A-Za-z0-9_-])/;
 
@@ -116,4 +116,88 @@ test('a folder or a tool path a shell acts on gets no command, only the name to 
   const [line] = lines([task('T1', { dir: path.join(path.sep, 'items', '002 - A & B') })]);
   assert.match(line, /^close steps: T1: run-validator: no command is printed, first fix the name in '.*002 - A \\x26 B', which holds a character a shell reads$/);
   assert.doesNotMatch(line, /run node/);
+});
+
+const HERE = path.resolve(path.sep, 'work').replaceAll('\\', '/');
+const at = (command) => ({ command, cwd: HERE });
+const written = (command) => unquotedPlans([at(command)]).map((p) => p.written);
+
+test('the plan of an estimate recorded without --quote is the argument after estimate, as the shell passed it', () => {
+  const named = [
+    ['node tools/metrics/metrics.mjs estimate plan.md --record items --task T1 --type tool', 'plan.md'],
+    ["node '/k/tools/metrics/metrics.mjs' estimate 'a b/plan.md' --record items", 'a b/plan.md'],
+    ['cd x && node "C:\\Kaizen\\tools\\metrics\\metrics.mjs" estimate "D:\\a b\\plan.md" --record items 2>&1 | tail -1', 'D:\\a b\\plan.md'],
+    ['& "C:\\Program Files\\nodejs\\node.exe" metrics.mjs estimate plan.md --record items', 'plan.md'],
+    ['KAIZEN_ROOT=/k node $KAIZEN_ROOT/tools/metrics/metrics.mjs estimate plan.md --record items', 'plan.md'],
+    ['node metrics.mjs estimate plan.md \\\n  --record items --task T1', 'plan.md'],
+    ['node metrics.mjs estimate plan.md `\n  --record items', 'plan.md'],
+    ['out=$(node metrics.mjs estimate plan.md --record items)', 'plan.md'],
+    ['node metrics.mjs estimate plan.md --record items # record it', 'plan.md'],
+    ["echo it\\'s; node metrics.mjs estimate plan.md --record items", 'plan.md'],
+    ['cat <<EOF > note.md\nit is done\nEOF\nnode metrics.mjs estimate plan.md --record items', 'plan.md'],
+  ];
+  for (const [command, plan] of named) assert.deepEqual(written(command), [plan], command);
+  const silent = [
+    'node metrics.mjs estimate plan.md',
+    'node metrics.mjs estimate plan.md --header',
+    'node metrics.mjs estimate plan.md --record items --quote "go"',
+    "node metrics.mjs estimate plan.md --quote 'go; now' --record items",
+    'node metrics.mjs record items task task=T1',
+    'node other-metrics.mjs estimate plan.md --record items',
+    'grep -n "node metrics.mjs estimate plan.md --record items" notes.md',
+    "echo 'node metrics.mjs estimate plan.md --record items'",
+    '# node metrics.mjs estimate plan.md --record items',
+    "cat > brief.md <<'EOF'\nnode metrics.mjs estimate plan.md --record items\nEOF",
+    "$brief = @'\nit's: node metrics.mjs estimate plan.md --record items\n'@",
+    'vim metrics.mjs estimate plan.md --record items',
+    'node metrics.mjs estimate --record items plan.md',
+  ];
+  for (const command of silent) assert.deepEqual(written(command), [], command);
+});
+
+test('only a call of approve-work add is an approval by shell', () => {
+  assert.equal(approvedByShell(["node '/k/tools/approve-work/approve-work.mjs' add --repo . --plan p --quote go"]), true);
+  assert.equal(approvedByShell(['cd x && node approve-work.mjs add --repo . --plan p --quote go']), true);
+  for (const command of ['node approve-work.mjs list', 'node approve-work.mjs remove --repo . --branch b', 'grep add approve-work.mjs', 'cat approve-work.mjs add']) {
+    assert.equal(approvedByShell([command]), false, command);
+  }
+  assert.equal(approvedByShell([]), false);
+});
+
+const APPROVE = path.join(path.sep, 'k', 'approve-work.mjs');
+const APPROVAL = (name, plan = name) => `close steps: ${name}: approve-work: the approval of this plan is not recorded; for a plan that commits to a repository run node '/k/approve-work.mjs' add --repo '<folder that takes the commits>' --plan '${plan}' --quote '<the words of the owner>'; a plan that commits to no repository needs none.`;
+const approvals = (commands, { entries = [], said = [] } = {}) => approvalLines({ plans: unquotedPlans(commands.map(at)), entries, tool: APPROVE, said });
+const estimate = (plan) => `node metrics.mjs estimate ${plan} --record items`;
+
+test('a plan with no entry gets one line, named by its absolute path, once', () => {
+  const plan = `${HERE}/plan.md`;
+  assert.deepEqual(approvals([estimate('plan.md'), estimate(plan), estimate('sub/../plan.md')]), [APPROVAL(plan)]);
+  assert.deepEqual(approvals([estimate('plan.md')], { said: [APPROVAL(plan)] }), []);
+  assert.deepEqual(approvals([estimate('plan.md'), estimate('b.md')], { said: [APPROVAL(plan)] }), [APPROVAL(`${HERE}/b.md`)]);
+  // An entry holds the plan as a relative or an absolute path, with either separator.
+  for (const entry of [plan, 'plan.md', './plan.md', plan.replaceAll('/', path.sep)]) assert.deepEqual(approvals([estimate('plan.md')], { entries: [{ plan: entry }] }), [], entry);
+  for (const entry of ['other.md', 'The plan', undefined, 7]) assert.equal(approvals([estimate('plan.md')], { entries: [{ plan: entry }] }).length, 1, String(entry));
+});
+
+test('a drive letter path is compared without letter case, in the form of either shell', { skip: process.platform !== 'win32' }, () => {
+  assert.deepEqual(approvals([estimate('C:/Work/Plan.md')], { entries: [{ plan: 'c:\\work\\plan.md' }] }), []);
+  assert.deepEqual(approvals([estimate('/c/Work/plan.md')], { entries: [{ plan: 'C:/work/plan.md' }] }), []);
+  assert.deepEqual(approvals([estimate('/c/Work/plan.md')]), [APPROVAL('C:/Work/plan.md')]);
+});
+
+test('a plan path with a variable or a glob is named as written, gets no path in its command and matches no entry', () => {
+  for (const plan of ['$PLAN', '"$DIR/plan.md"', 'plans/*.md', 'plan-?.md', '~/plan.md']) {
+    const text = plan.replaceAll('"', '');
+    assert.deepEqual(approvals([estimate(plan)], { entries: [{ plan: text }] }), [APPROVAL(text, '<path of the plan>')], plan);
+  }
+});
+
+test('a value a shell acts on is never part of the approval command', () => {
+  const unsafe = `${HERE}/a & b/plan.md`;
+  const [line] = approvals([estimate("'a & b/plan.md'")]);
+  assert.equal(line, APPROVAL(`'${HERE}/a \\x26 b/plan.md'`, '<path of the plan>'), unsafe);
+  assert.equal(approvalCommand(path.join(path.sep, 'a & b', 'approve-work.mjs'), 'plan.md'), undefined);
+  const [noTool] = approvalLines({ plans: unquotedPlans([at(estimate('plan.md'))]), entries: [], tool: path.join(path.sep, 'a & b', 'approve-work.mjs'), said: [] });
+  assert.match(noTool, /: approve-work: the approval of this plan is not recorded; no command is printed, first fix the name in '\/a \\x26 b\/approve-work\.mjs', which holds a character a shell reads; a plan that commits to no repository needs none\.$/);
+  assert.equal(approvalCommand(APPROVE, '/p.md', 'Ubuntu'), "node '/k/approve-work.mjs' add --repo '<folder that takes the commits>' --wsl 'Ubuntu' --plan '/p.md' --quote '<the words of the owner>'");
 });

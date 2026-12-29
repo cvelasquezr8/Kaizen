@@ -32,8 +32,9 @@
 // its item says it was done before the rule started (see tools/metrics/baseline.mjs). It ships in log mode (one log line per
 // gap, nothing printed); enforced, a session that worked on the row exits 2 with the command that writes each missing row.
 // After every rule come the close steps (see closeStepLines): for each task this session closed, the validator run and the
-// skills that left no trace, one line each. Alone they are Stop context on stdout with exit 0; with a refusal they follow it on
-// stderr. A failure of that step is one stderr line and never changes the exit code.
+// skills that left no trace, one line each. A plan whose estimate the session recorded with no trace of its approval gets one
+// more line (see approvalStepLines). Alone they are Stop context on stdout with exit 0; with a refusal they follow it on stderr.
+// A failure of either step is one stderr line and never changes the exit code.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -76,9 +77,10 @@ const editById = new Map();
 const boardCalls = [];
 // The names stand alone: `mySTATUS.md.bak` or `other-metrics.mjs` is another file.
 const BOARD_FILES = /(?<![\w.-])(?:STATUS\.md|ledger\.jsonl|metrics\.mjs)(?![\w-]|\.\w)/;
-// What the close steps read: the shell commands, the skills called, the first time of the transcript and the hook texts, in
-// the two forms a transcript keeps them.
+// What the close steps read: the shell commands and the folder of each, the skills called, the first time of the transcript
+// and the hook texts, in the two forms a transcript keeps them.
 const shellCommands = [];
+const shellCwds = [];
 // The shell commands and board edits written after the last Stop of the transcript, which keeps one summary entry per Stop.
 let newCommands = [];
 let newEdits = new Set();
@@ -138,6 +140,7 @@ try {
       if (item.name === 'Bash' || item.name === 'PowerShell') {
         const command = String(item.input?.command);
         shellCommands.push(command);
+        shellCwds.push(typeof entry.cwd === 'string' ? entry.cwd : undefined);
         newCommands.push(command);
       }
       // An input nested too deep to walk only leaves this call out: the checks of the transcript go on.
@@ -630,6 +633,8 @@ function namedInCalls(id) {
 
 // The items the metrics rule judged, each with the ids it has in scope, for the close steps.
 const judged = [];
+// Whether the metrics rule is on: with it off no step is named.
+let metricsOn = false;
 
 const metricsRefusals = [];
 // The metrics rule. Every done row of an item of this session that its baseline does not exempt is judged by the state of
@@ -638,6 +643,7 @@ const metricsRefusals = [];
 async function metricsStep() {
   if (process.env.KAIZEN_ROLE === 'worker') return;
   const gate = metricsGate();
+  metricsOn = gate !== null;
   if (!gate || !sessionItems.length) return;
   try {
     const { errorText, metricsGaps, shellWord } = await import('../../tools/compliance/compliance.mjs');
@@ -737,6 +743,26 @@ async function closeStepLines() {
   }
 }
 
+// The approval each plan of the session lacks: its estimate recorded without the words of the owner, no approve-work add in
+// the session and no live entry of the list for it. The list is read only when there is such a plan. A failure is one line.
+async function approvalStepLines() {
+  if (!metricsOn) return [];
+  let why = (err) => err.code ?? oneLine(err.message);
+  try {
+    why = (await import('../../tools/compliance/compliance.mjs')).errorText;
+    const steps = await import('../../tools/compliance/close-steps.mjs');
+    if (steps.approvedByShell(shellCommands)) return [];
+    const plans = steps.unquotedPlans(shellCommands.map((command, i) => ({ command, cwd: shellCwds[i] ?? input.cwd ?? '.' })));
+    if (!plans.length) return [];
+    const { liveEntries } = await import('../../tools/approve-work/approve-work.mjs');
+    const tool = path.join(hookRoot, 'tools', 'approve-work', 'approve-work.mjs');
+    return steps.approvalLines({ plans, entries: liveEntries(), tool, said: steps.hookLines(hookTexts) });
+  } catch (err) {
+    console.error(`task-close-check: the approval of a plan was not checked: ${why(err)}`);
+    return [];
+  }
+}
+
 await recordCloses();
 await complianceStep(closeWork);
 await metricsStep();
@@ -756,7 +782,7 @@ if (transcriptError) {
   process.exit(refusal.length ? 2 : 0);
 }
 // Named after every other rule: context for one more turn when nothing is refused, else lines after the refusal.
-const steps = await closeStepLines();
+const steps = [...await closeStepLines(), ...await approvalStepLines()];
 const tell = () => {
   if (steps.length) console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'Stop', additionalContext: steps.join('\n') } }));
 };

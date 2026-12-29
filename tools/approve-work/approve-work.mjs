@@ -3,10 +3,13 @@
 // unapproved work. The list is <guard home>/state/approved-work.json: [{ repo, branch, plan, until, quote, added }]; the guard
 // reads repo, branch and until, the rest says who approved what. The repository top and the branch come from git in the folder
 // given, never from the caller, because the guard matches them exactly. See README.md.
+// Run as a command, or imported: `add`, `checkWsl` and `liveEntries` let another tool record or read an approval with the
+// same rules, so the list has one writer and one reader.
 // Test-only environment, the same seam as commit-guard: KAIZEN_GUARD_WSL=<node script> with KAIZEN_GUARD_TEST=1 replaces wsl.
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { guardHome } from '../../hooks/lib/guard-core.mjs';
 import { isInside } from '../../hooks/lib/path-policy.mjs';
@@ -145,14 +148,18 @@ function location(dir, wsl) {
   return { repo: wsl ? `//wsl.localhost/${wsl}/${slashed(top).replace(/^\/+/, '')}` : top, branch, short: single(short, 'branch name') };
 }
 
-function add({ repo: dir, wsl, plan, quote, days: given }) {
+// The usage rules of --wsl, apart from `add` so that a caller can refuse its own command line before it writes anything.
+export function checkWsl(dir, wsl) {
+  if (!/^[A-Za-z0-9][\w.-]*$/.test(wsl)) throw new Usage('--wsl needs the name of a distro');
+  if (!/^\/(?!\/)/.test(dir)) throw new Usage('with --wsl, --repo is an absolute Linux path (in Git Bash, set MSYS_NO_PATHCONV=1)');
+}
+
+export function add({ repo: dir, wsl, plan, quote, days: given }) {
   if (!dir || !plan?.trim() || !quote?.trim()) throw new Usage('add needs --repo, --plan and --quote with the owner words');
   const days = Number(given ?? DEFAULT_DAYS);
   if (!Number.isInteger(days) || days < 1 || days > MAX_DAYS) throw new Usage(`--days is a whole number from 1 to ${MAX_DAYS}`);
-  if (wsl !== undefined) {
-    if (!/^[A-Za-z0-9][\w.-]*$/.test(wsl)) throw new Usage('--wsl needs the name of a distro');
-    if (!/^\/(?!\/)/.test(dir)) throw new Usage('with --wsl, --repo is an absolute Linux path (in Git Bash, set MSYS_NO_PATHCONV=1)');
-  } else if (WSL_SHARE.test(slashed(dir))) throw new Usage('for a repository inside WSL, give --wsl <distro> and the Linux path');
+  if (wsl !== undefined) checkWsl(dir, wsl);
+  else if (WSL_SHARE.test(slashed(dir))) throw new Usage('for a repository inside WSL, give --wsl <distro> and the Linux path');
   const { repo, branch, short } = location(dir, wsl);
   if (PROTECTED_BRANCHES.has(bareName(branch))) throw new Refused(`no approval is recorded for ${branch}: commit on a feature branch`);
   if (short !== branch) throw new Refused(`the branch name ${branch} is ambiguous in ${repo}: git calls it ${short}; rename the branch or the ref that shares its name`);
@@ -161,6 +168,9 @@ function add({ repo: dir, wsl, plan, quote, days: given }) {
   update((list) => [...(list ?? []).filter((e) => live(String(e?.until)) && !sameEntry(e, repo, branch)), entry]);
   console.log(`APPROVED ${branch} in ${repo} until ${entry.until}`);
 }
+
+// The entries that still approve. No list is no entry; a file that cannot be read as a list throws.
+export const liveEntries = () => (readList() ?? []).filter((e) => readable(e) && live(String(e.until)));
 
 // No git here: a landed worktree may be gone already, so the path is compared with the one the entry holds.
 function remove({ repo: dir, branch }) {
@@ -197,10 +207,24 @@ function main([command, ...args]) {
   ({ add, remove, list })[command](values);
 }
 
-try {
-  main(process.argv.slice(2));
-} catch (e) {
-  if (e instanceof Usage) console.error(`approve-work: ${e.message}\n${USAGE}`);
-  else console.error(`approve-work: ${e.message}`);
-  process.exitCode = e instanceof Usage ? 2 : 1;
+// Whether this file is the program that was started. The two paths are compared by where they lead: a link, a long-path
+// prefix or a host name typed in another case spells the same file differently, and the command would then do nothing.
+function isProgram(started) {
+  if (!started) return false;
+  const self = fileURLToPath(import.meta.url);
+  try {
+    return fs.realpathSync.native(started) === fs.realpathSync.native(self);
+  } catch {
+    return started === self;
+  }
+}
+
+if (isProgram(process.argv[1])) {
+  try {
+    main(process.argv.slice(2));
+  } catch (e) {
+    if (e instanceof Usage) console.error(`approve-work: ${e.message}\n${USAGE}`);
+    else console.error(`approve-work: ${e.message}`);
+    process.exitCode = e instanceof Usage ? 2 : 1;
+  }
 }

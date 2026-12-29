@@ -544,3 +544,25 @@ fs.writeFileSync = (file, ...rest) => {
   assert.deepEqual(entries(home).map((e) => e.branch), ['feat/quick']);
   noTmp(home);
 });
+
+test('imported, it runs no command; add and the live entries are what other tools use', () => {
+  const home = fresh('home');
+  const repo = mkRepo('feat/x');
+  seed(home, [
+    { repo: '/a', branch: 'old', plan: 'old.md', until: '2000-01-01T00:00:00.000Z' },
+    { repo: '/a', branch: 'never', plan: 'never.md' },
+    { plan: 'damaged.md' },
+    { repo: '/a', branch: 'kept', plan: 'kept.md', until: '2999-01-01' },
+  ]);
+  const script = fresh('use') + '/use.mjs';
+  fs.writeFileSync(script, `import { add, liveEntries } from ${JSON.stringify(pathToFileURL(tool).href)};
+console.log(JSON.stringify(liveEntries().map((e) => e.plan)));
+fs.writeFileSync(process.env.LIST, '{');
+try { liveEntries(); } catch (e) { console.log(e.message); }
+`.replace('import {', "import fs from 'node:fs';\nimport {"));
+  const r = result(spawnSync(process.execPath, [script, 'list'], { encoding: 'utf8', env: cleanEnv({ KAIZEN_GUARD_HOME: home, LIST: listFile(home) }) }));
+  ok(r);
+  assert.deepEqual(r.out.split('\n'), ['["kept.md"]', `the approved-work list cannot be read as a list, left as it is: ${path.normalize(listFile(home))}`, '']);
+  assert.equal(r.err, '');
+  assert.equal(fs.readFileSync(listFile(home), 'utf8'), '{');
+});

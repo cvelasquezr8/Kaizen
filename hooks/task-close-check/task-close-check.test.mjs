@@ -3668,3 +3668,100 @@ test('close steps: a broken validator-runs folder is one stderr line and leaves 
   assert.deepEqual(rawLines(refused).filter((l) => !l.startsWith('task-close-check: the close steps were not checked: ')), bothGaps(w));
   assert.equal(rawLines(refused).length, bothGaps(w).length + 1);
 });
+
+// The approval of a plan: a session that recorded its estimate without the words of the owner is told how to record them.
+const APPROVE_TOOL = slashed(fileURLToPath(new URL('../../tools/approve-work/approve-work.mjs', import.meta.url)));
+const approvalLine = (plan) => `close steps: ${plan}: approve-work: the approval of this plan is not recorded; for a plan that commits to a repository run node '${APPROVE_TOOL}' add --repo '<folder that takes the commits>' --plan '${plan}' --quote '<the words of the owner>'; a plan that commits to no repository needs none.`;
+const ESTIMATE = 'node tools/metrics/metrics.mjs estimate plan.md --record items --task T1 --type tool';
+const planWorld = (t) => {
+  const w = stepsWorld(t, { rows: [mrow('T1', 'pending')] });
+  return { ...w, plan: `${slashed(w.base)}/plan.md` };
+};
+const listOf = (w) => path.join(w.home, 'state', 'approved-work.json');
+const approvedList = (w, content) => {
+  fs.mkdirSync(path.dirname(listOf(w)), { recursive: true });
+  fs.writeFileSync(listOf(w), typeof content === 'string' ? content : JSON.stringify(content));
+};
+const entryOf = (plan, until = '2999-01-01T00:00:00.000Z') => ({ repo: '/repo', branch: 'feat/x', plan, until, quote: 'go', added: EARLIER });
+const planSteps = (w, commands, options) => runSteps(w, [opened, ...commands.map((c) => shellCall(c))], options);
+
+test('approval: a session that recorded an estimate without --quote is told to record the approval', (t) => {
+  const w = planWorld(t);
+  for (const [command, name] of [[ESTIMATE, 'Bash'], [`& node "${slashed(w.base)}/metrics.mjs" estimate .\\plan.md --record items`, 'PowerShell']]) {
+    const r = runSteps(w, [opened, shellCall(command, name)]);
+    assert.deepEqual(context(r), [approvalLine(w.plan)], command);
+    assert.equal(r.stderr, '');
+  }
+  // A relative plan is read from the folder the transcript keeps for the call, and no items root is needed.
+  const elsewhere = JSON.stringify({ type: 'assistant', cwd: path.join(w.base, 'sub'), message: { role: 'assistant', content: [{ type: 'tool_use', name: 'Bash', input: { command: ESTIMATE } }] } });
+  assert.deepEqual(context(runSteps(w, [opened, elsewhere], { env: { KAIZEN_ITEMS_ROOT: '' } })), [approvalLine(`${slashed(w.base)}/sub/plan.md`)]);
+  // Two rows of one plan are one line, and a later Stop says nothing again.
+  const first = context(planSteps(w, [ESTIMATE, ESTIMATE.replace('T1', 'T2')]));
+  assert.deepEqual(first, [approvalLine(w.plan)]);
+  assert.deepEqual(context(planSteps(w, [ESTIMATE], {})), first);
+  assert.deepEqual(context(runSteps(w, [opened, shellCall(ESTIMATE), keptAsContext(first)])), []);
+  assert.deepEqual(context(runSteps(w, [opened, shellCall(ESTIMATE), keptAsRefusal(first.join('\n'))])), []);
+  // A path with a variable is named as written.
+  const [named] = context(planSteps(w, ['node metrics.mjs estimate "$ITEM/plan.md" --record items']));
+  assert.ok(named.startsWith('close steps: $ITEM/plan.md: approve-work: '), named);
+  // It follows the steps of a closed task, after a refusal too.
+  const closed = stepsWorld(t);
+  const calls = [...closer(closed), shellCall(ESTIMATE)];
+  const line = approvalLine(`${slashed(closed.base)}/plan.md`);
+  assert.deepEqual(context(runSteps(closed, calls)), [...openSteps(closed), line]);
+  refusedWith(runSteps(closed, calls, { gate: `enforce:${START}` }), [...bothGaps(closed), ...openSteps(closed), line]);
+});
+
+test('approval: a run with --quote, or an approve-work add of the session, names nothing', (t) => {
+  const w = planWorld(t);
+  const silentRuns = [
+    [`${ESTIMATE} --quote "go ahead"`],
+    [ESTIMATE, "node '/k/tools/approve-work/approve-work.mjs' add --repo . --plan plan.md --quote 'go ahead'"],
+    ['node metrics.mjs estimate plan.md', 'grep -n "node metrics.mjs estimate plan.md --record items" notes.md'],
+  ];
+  for (const commands of silentRuns) assert.deepEqual(context(planSteps(w, commands)), [], commands.join('; '));
+  // Listing the approvals records none.
+  assert.deepEqual(context(planSteps(w, [ESTIMATE, 'node approve-work.mjs list'])), [approvalLine(w.plan)]);
+});
+
+test('approval: a live entry of the plan, written by an earlier session, names nothing', (t) => {
+  const w = planWorld(t);
+  const plans = [w.plan, 'plan.md', w.plan.replaceAll('/', path.sep)];
+  if (process.platform === 'win32') plans.push(w.plan.toUpperCase());
+  for (const plan of plans) {
+    approvedList(w, [entryOf('other.md'), entryOf(plan)]);
+    const r = planSteps(w, [ESTIMATE]);
+    assert.deepEqual(context(r), [], plan);
+    assert.equal(r.stderr, '');
+  }
+  for (const list of [[], [entryOf('other.md')], [entryOf(w.plan, '2000-01-01T00:00:00.000Z')]]) {
+    approvedList(w, list);
+    assert.deepEqual(context(planSteps(w, [ESTIMATE])), [approvalLine(w.plan)], JSON.stringify(list));
+  }
+});
+
+test('plan step: a list that cannot be read names no plan, is one stderr line and leaves the rest as it was', (t) => {
+  const w = stepsWorld(t);
+  approvedList(w, '{');
+  const calls = [...closer(w), shellCall(ESTIMATE)];
+  const quiet = runSteps(w, calls);
+  assert.deepEqual(context(quiet), openSteps(w));
+  assert.equal(rawLines(quiet).length, 1, quiet.stderr);
+  assert.ok(rawLines(quiet)[0].startsWith('task-close-check: the approval of a plan was not checked: the approved-work list cannot be read as a list'), quiet.stderr);
+  assert.equal(fs.readFileSync(listOf(w), 'utf8'), '{');
+  const refused = runSteps(w, calls, { gate: `enforce:${START}` });
+  assert.equal(refused.status, 2, refused.stderr);
+  // The list is read only for a run that has something to name.
+  const unused = runSteps(w, closer(w));
+  assert.equal(unused.stderr, '');
+});
+
+test('plan step: a worker pane, the off switches, stop_hook_active and an unreadable transcript name no plan', (t) => {
+  const w = planWorld(t);
+  for (const env of [{ KAIZEN_ROLE: 'worker' }, { KAIZEN_COMPLIANCE: 'off' }]) assert.deepEqual(context(planSteps(w, [ESTIMATE], { env })), [], JSON.stringify(env));
+  assert.deepEqual(context(planSteps(w, [ESTIMATE], { gate: 'off' })), []);
+  assert.deepEqual(context(planSteps(w, [ESTIMATE], { extra: { stop_hook_active: true } })), []);
+  const input = { ...w.input([shellCall(ESTIMATE)]), transcript_path: path.join(w.base, 'missing.jsonl') };
+  assert.deepEqual(context(runSteps(w, [], { input })), []);
+  assert.deepEqual(context(planSteps(w, [ESTIMATE])), [approvalLine(w.plan)]);
+});

@@ -1,5 +1,6 @@
-// The steps a task closed by a session still lacks, as the lines the close hook prints. Pure: data in, answers out; the hook
-// reads the transcript, the board, the ledger and the records.
+// The steps a task closed by a session still lacks, and the approval a plan of the session lacks, as the lines the close hook
+// prints. Pure: data in, answers out; the hook reads the transcript, the board, the ledger, the records and the list of
+// approvals.
 import path from 'node:path';
 import { shellWord } from './compliance.mjs';
 
@@ -30,6 +31,90 @@ export function closedByShell(commands, word) {
     const dones = [...command.matchAll(DONE)];
     return [...command.matchAll(ids)].some((id) => dones.some((done) => Math.max(done.index - id.index - id[0].length, id.index - done.index - done[0].length) <= REACH));
   });
+}
+
+// Text that is data for a command and not a command of its own: a PowerShell here-string and the body of a heredoc.
+const HERE_STRING = /@(['"])\r?\n[\s\S]*?^\1@/gm;
+const HEREDOC = /(?<!<)<<-?[ \t]*(['"]?)([A-Za-z_]\w*)\1([^\r\n]*)\r?\n[\s\S]*?^[ \t]*\2\r?$/gm;
+const CONTINUED = /[\\`]\r?\n/g;
+// A comment, a quoted string, an escaped quote, a separator of commands (an `&` of a redirection is none), a blank or a word.
+const PIECE = /(?<![^\s;|&])#[^\r\n]*|'[^']*'|"(?:\\"|[^"])*"|\\["']|[|;\r\n]|(?<!>)&(?!>)|[ \t]+|[^'"\\|;& \t\r\n]+|./g;
+const NODE = /(?:^|[\\/(=])node(?:\.exe)?$/i;
+
+const unquoted = (piece) => {
+  if (/^'.*'$/s.test(piece)) return piece.slice(1, -1);
+  if (/^".*"$/s.test(piece)) return piece.slice(1, -1).replaceAll('\\"', '"');
+  return /^\\["']$/.test(piece) ? piece[1] : piece;
+};
+
+// The words of each simple command of a shell text. No shell is parsed: enough to tell what a script was run with.
+function simpleCommands(text) {
+  const commands = [[]];
+  let word;
+  const end = () => {
+    if (word !== undefined) commands.at(-1).push(word);
+    word = undefined;
+  };
+  for (const [piece] of text.replace(HERE_STRING, "''").replace(HEREDOC, '$3').replace(CONTINUED, ' ').matchAll(PIECE)) {
+    if (/^[|;&\r\n]$/.test(piece)) {
+      end();
+      commands.push([]);
+    } else if (/^[ \t]/.test(piece)) end();
+    else if (word !== undefined || !piece.startsWith('#')) word = (word ?? '') + unquoted(piece);
+  }
+  end();
+  return commands;
+}
+
+// The arguments the script got in each command of the text that runs it with node. A session holds many commands and stops
+// many times: a text without the name of the script is not split at all.
+const argumentsOf = (command, script) => (command.includes(script) ? simpleCommands(command) : []).flatMap((words) => {
+  const at = words.findIndex((w) => w.split(/[\\/]/).pop() === script);
+  return at >= 0 && words.slice(0, at).some((w) => NODE.test(w)) ? [words.slice(at + 1)] : [];
+});
+
+// The absolute path, with forward slashes, of a path written in a folder. Git Bash writes a drive as `/c/`.
+const fileAt = (cwd, written) => {
+  const local = process.platform === 'win32' ? written.replace(/^\/([a-z])(?=\/)/i, (_, drive) => `${drive.toUpperCase()}:`) : written;
+  return path.resolve(cwd, local).replaceAll('\\', '/');
+};
+// Windows drives are read without letter case.
+const caseless = (file) => (/^[a-z]:/i.test(file) ? file.toLowerCase() : file);
+// A variable or a glob: the shell, not the text, says which file is meant.
+const EXPANDED = /[$`*?[]|^~/;
+
+// The plans the runs recorded an estimate of without the words of the owner. runs: [{ command, cwd }]. A plan is
+// { written, cwd, file }, with no file when the written text does not say which file it is.
+export const unquotedPlans = (runs) => runs.flatMap(({ command, cwd }) => argumentsOf(command, 'metrics.mjs')
+  .filter(([verb, plan, ...rest]) => verb === 'estimate' && plan && !plan.startsWith('-') && rest.includes('--record') && !rest.includes('--quote'))
+  .map(([, written]) => ({ written, cwd, file: EXPANDED.test(written) ? undefined : fileAt(cwd, written) })));
+
+export const approvedByShell = (commands) => commands.some((c) => argumentsOf(c, 'approve-work.mjs').some(([verb]) => verb === 'add'));
+
+// The command that records an approval by hand, or undefined when the path of the tool cannot be part of one. A plan that
+// cannot be part of it, or none, leaves its place to be filled in.
+export function approvalCommand(tool, plan, wsl) {
+  const script = tool.split(path.sep).join('/');
+  if (shellWord(script) !== script) return undefined;
+  const distro = wsl === undefined ? '' : ` --wsl '${wsl}'`;
+  const named = plan !== undefined && shellWord(plan) === plan ? plan : '<path of the plan>';
+  return `node '${script}' add --repo '<folder that takes the commits>'${distro} --plan '${named}' --quote '<the words of the owner>'`;
+}
+
+function approvalLine({ written, file }, tool) {
+  // A text that names no file is shown as written, on one line.
+  const name = file === undefined && !/\p{Cc}/u.test(written) ? written : shellWord(file ?? written);
+  const command = approvalCommand(tool, file);
+  const how = command ? `for a plan that commits to a repository run ${command}`
+    : `no command is printed, first fix the name in ${shellWord(tool.split(path.sep).join('/'))}, which holds a character a shell reads`;
+  return `${MARK}${name}: approve-work: the approval of this plan is not recorded; ${how}; a plan that commits to no repository needs none.`;
+}
+
+// One line for each plan that no entry of the list names, by a relative or an absolute path, and that was not said before.
+export function approvalLines({ plans, entries, tool, said }) {
+  const named = (p) => entries.some((e) => typeof e.plan === 'string' && caseless(fileAt(p.cwd, e.plan)) === caseless(p.file));
+  const open = plans.filter((p) => p.file === undefined || !named(p));
+  return [...new Set(open.map((p) => approvalLine(p, tool)))].filter((l) => !said.includes(l));
 }
 
 // A close row older than the session: the task was closed before it began.
