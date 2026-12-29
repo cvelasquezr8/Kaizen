@@ -166,7 +166,7 @@ test('bad arguments exit 2 with the usage line and run nothing', () => {
   for (const extra of [['--nope'], ['--only'], ['--timeout'], ['--timeout', '0'], ['--timeout', 'abc'], ['--timeout', '2147484'], ['--root']]) {
     const r = run(['--root', root, ...extra]);
     assert.equal(r.code, 2, `${extra.join(' ')}\n${r.out}`);
-    assert.equal(r.out, 'usage: node tools/suite/suite.mjs [--root <dir>] [--only <glob>] [--list] [--timeout <seconds>]');
+    assert.equal(r.out, 'usage: node tools/suite/suite.mjs [--root <dir>] [--only <glob>] [--list] [--timeout <seconds>] [--jobs <n>]');
   }
   assert.equal(fs.existsSync(path.join(root, 'order.log')), false);
   const r = run(['--root', path.join(root, 'missing')]);
@@ -1004,3 +1004,408 @@ for (const signal of ['SIGHUP', 'SIGINT', 'SIGTERM']) {
     assert.ok(await gone(pid), `process ${pid} is still alive`);
   });
 }
+
+// ---- several files at a time ----------------------------------------------------------------------------------------
+
+// Run by a test file: waits for what another one does, and fails when it never happens.
+const UNTIL = (condition) => `for (let i = 0; !(${condition}); i++) {
+  if (i === 600) throw new Error('nothing came');
+  await new Promise((r) => setTimeout(r, 50));
+}`;
+// A file that passes only when the other one runs at the same time.
+const MEET = (mine, theirs) => body(`fs.writeFileSync('${mine}', '');\n${UNTIL(`fs.existsSync('${theirs}')`)}`);
+// The start order with several jobs goes by size, so a comment of this length decides which file starts first.
+const sized = (text, bytes) => `${text}// ${'x'.repeat(bytes)}\n`;
+const named = (names, text) => Object.fromEntries(names.map((name) => [`${name}.test.mjs`, text(name)]));
+
+test('--jobs takes an integer from 1 to 16; anything else is a bad argument', () => {
+  const root = fixture({ 'a.test.mjs': LOG('a') });
+  for (const extra of [['--jobs', '0'], ['--jobs', '17'], ['--jobs', '1.5'], ['--jobs', 'x'], ['--jobs', ''], ['--jobs']]) {
+    const r = run(['--root', root, ...extra]);
+    assert.equal(r.code, 2, `${extra.join(' ')}\n${r.out}`);
+    assert.equal(r.out, 'usage: node tools/suite/suite.mjs [--root <dir>] [--only <glob>] [--list] [--timeout <seconds>] [--jobs <n>]');
+  }
+  assert.equal(fs.existsSync(path.join(root, 'order.log')), false);
+  for (const jobs of ['1', '16']) {
+    const r = run(['--root', root, '--jobs', jobs]);
+    assert.equal(r.code, 0, `${jobs}\n${r.out}`);
+  }
+});
+
+test('with --jobs two files run at the same time', () => {
+  const root = fixture({ 'a.test.mjs': MEET('a.up', 'b.up'), 'b.test.mjs': MEET('b.up', 'a.up') });
+  const r = run(['--root', root, '--jobs', '2']);
+  assert.equal(r.code, 0, r.out);
+  assert.ok(r.lines.includes('files 2') && r.lines.includes('fail 0') && r.lines.includes('flaky 0'), r.out);
+});
+
+test('with --jobs never more than that many files run at once', () => {
+  // Each file counts the files that are up. The first two wait for each other, and each stays up for a second, long enough for a
+  // third one started too early to be counted.
+  const counting = (name) => body(`fs.mkdirSync('up', { recursive: true });
+fs.mkdirSync('seen', { recursive: true });
+fs.writeFileSync('up/${name}', '');
+fs.writeFileSync('seen/${name}', '');
+${UNTIL("fs.readdirSync('seen').length >= 2")}
+fs.appendFileSync('counts.log', fs.readdirSync('up').length + '\\n');
+await new Promise((r) => setTimeout(r, 1000));
+fs.appendFileSync('counts.log', fs.readdirSync('up').length + '\\n');
+fs.rmSync('up/${name}');`);
+  const root = fixture(named(['a', 'b', 'c', 'd', 'e'], counting));
+  const r = run(['--root', root, '--jobs', '2']);
+  assert.equal(r.code, 0, r.out);
+  assert.ok(r.lines.includes('flaky 0'), r.out);
+  const counts = read(root, 'counts.log').map(Number);
+  assert.equal(counts.length, 10, r.out);
+  assert.equal(Math.max(...counts), 2, counts.join(' '));
+});
+
+// Loaded into the runner: notes each test file in the order the runner starts them.
+const STARTS = `import cp from 'node:child_process';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import path from 'node:path';
+const real = cp.spawn;
+cp.spawn = (command, args, options) => {
+  if (args[0].endsWith('run-file.mjs')) fs.appendFileSync(process.env.SUITE_STARTS, path.relative(options.cwd, args[1]).split(path.sep).join('/') + '\\n');
+  return real(command, args, options);
+};
+syncBuiltinESMExports();
+`;
+
+test('with --jobs the largest file starts first, ties by path; one job and --list keep the path order', () => {
+  const root = fixture({
+    'a.test.mjs': sized(PASS, 10), 'b.test.mjs': sized(PASS, 3000), 'sub/c.test.mjs': sized(PASS, 1000), 'd.test.mjs': sized(PASS, 1000), 'e.test.mjs': sized(PASS, 2000),
+  });
+  const byPath = ['a.test.mjs', 'b.test.mjs', 'd.test.mjs', 'e.test.mjs', 'sub/c.test.mjs'];
+  const starts = (jobs) => {
+    const file = path.join(tmp(), 'starts');
+    const r = runWith(STARTS, ['--root', root, '--jobs', jobs], env({ SUITE_STARTS: file }));
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    return read(path.dirname(file), 'starts');
+  };
+  assert.deepEqual(starts('3'), ['b.test.mjs', 'e.test.mjs', 'd.test.mjs', 'sub/c.test.mjs', 'a.test.mjs']);
+  assert.deepEqual(starts('1'), byPath);
+  assert.deepEqual(run(['--root', root, '--list', '--jobs', '3']).lines, byPath);
+});
+
+test('with --jobs one ticket covers the run: 1 GB over 6 for each further file that can run at once', () => {
+  for (const [count, needGb] of [[5, 9], [2, 7]]) {
+    const root = fixture(named(['a', 'b', 'c', 'd', 'e'].slice(0, count), () => body(TICKETS)));
+    const e = env();
+    const r = run(['--root', root, '--jobs', '4'], e);
+    assert.equal(r.code, 0, r.out);
+    const seen = read(root, 'tickets.log').map((l) => JSON.parse(l));
+    assert.equal(seen.length, count, r.out);
+    for (const held of seen) assert.deepEqual(held.map((t) => [t.id, t.needGb]), [[seen[0][0].id, needGb]], r.out);
+    assert.deepEqual(ticketsIn(e.KAIZEN_GUARD_HOME), []);
+  }
+});
+
+test('with --jobs the run waits until memory covers its whole need', { timeout: 60000 }, async (t) => {
+  const root = fixture(named(['a', 'b', 'c', 'd'], LOG));
+  const mem = memory('8');
+  const s = start(t, ['--root', root, '--jobs', '4'], mem.env);
+  await s.until('waiting a.test.mjs: memory is low (8 GB free, needs 9 GB)');
+  assert.equal(fs.existsSync(path.join(root, 'order.log')), false);
+  mem.set('9');
+  const r = await s.done;
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(read(root, 'order.log').sort(), ['a', 'b', 'c', 'd']);
+});
+
+test('with --jobs a failed file is run again after every first run has ended, alone, in path order', () => {
+  const step = (word, name) => `fs.appendFileSync('order.log', '${word} ${name}\\n');`;
+  const pause = (ms) => `await new Promise((r) => setTimeout(r, ${ms}));`;
+  const fails = (name, first) => body(`${first}
+${step('start', name)}
+${pause(500)}
+${step('end', name)}
+fs.writeFileSync('${name}.failed', '');
+throw new Error('always');`);
+  // b is the larger of the two failing files, so it starts and fails first; c still runs when both have failed
+  const root = fixture({
+    'a.test.mjs': fails('a', UNTIL("fs.existsSync('b.failed')")),
+    'b.test.mjs': sized(fails('b', ''), 2000),
+    'c.test.mjs': body(`${UNTIL("fs.existsSync('a.failed') && fs.existsSync('b.failed')")}\n${pause(1000)}\n${step('end', 'c')}`),
+  });
+  const r = run(['--root', root, '--jobs', '3']);
+  assert.equal(r.code, 1, r.out);
+  const events = read(root, 'order.log');
+  assert.deepEqual(events.slice(events.indexOf('end c') + 1), ['start a', 'end a', 'start b', 'end b'], events.join(', '));
+  assert.deepEqual(r.lines.filter((l) => !l.startsWith('  | ')).slice(3), [
+    'rerun a.test.mjs',
+    'FAIL a.test.mjs (exit 1, T)',
+    'rerun b.test.mjs',
+    'FAIL b.test.mjs (exit 1, T)',
+    'checks ok 0, warn 0, fail 0',
+    'files 3',
+    'fail 2: a.test.mjs, b.test.mjs',
+    'flaky 0',
+    'time T',
+  ]);
+});
+
+test('with --jobs a lease lost while a file runs is given back only after that file ended', { timeout: 60000 }, async (t) => {
+  // a and b start first, being the larger ones; a ends when this test says so. b lowers the free memory, and then c is due.
+  const a = body(`${TICKETS}\nfs.writeFileSync('a.up', '');\n${UNTIL("fs.existsSync('release')")}`);
+  const b = body(`${UNTIL("fs.existsSync('a.up')")}\nfs.writeFileSync(process.env.KAIZEN_MEMCHECK_FAKE_FREE_FILE, '1');`);
+  const root = fixture({ 'a.test.mjs': sized(a, 2000), 'b.test.mjs': sized(b, 1000), 'c.test.mjs': body(TICKETS) });
+  const mem = memory('50');
+  const home = mem.env.KAIZEN_GUARD_HOME;
+  const s = start(t, ['--root', root, '--jobs', '2'], mem.env);
+  await s.until('new turn for c.test.mjs: memory is low (1 GB free, needs 7 GB)');
+  await delay(500);
+  const [[id]] = seenIds(root);
+  assert.ok(ticketsIn(home).includes(`${id}.json`), 'the lease is kept while a.test.mjs runs');
+  assert.equal(seenIds(root).length, 1, 'c has not run');
+  fs.writeFileSync(path.join(root, 'release'), '');
+  await s.until('waiting c.test.mjs: memory is low (1 GB free, needs 7 GB)');
+  assert.ok(!ticketsIn(home).includes(`${id}.json`), 'the old lease is gone');
+  mem.set('50');
+  const r = await s.done;
+  assert.equal(r.code, 0, r.out);
+  assert.ok(r.out.indexOf('ok a.test.mjs') < r.out.indexOf('waiting c.test.mjs'), r.out);
+  newLease(root, home);
+});
+
+test('with --jobs and no lease, the next turn is asked for only when no file runs', () => {
+  const root = fixture({ 'a.test.mjs': PASS, 'b.test.mjs': PASS });
+  const r = run(['--root', root, '--jobs', '2'], env({ KAIZEN_MEMCHECK_FAKE_FREE_GB: 'error' }));
+  assert.equal(r.code, 0, r.out);
+  const failed = (file) => `memory measurement failed, running ${file} anyway: measurement error: fixed test reading failed`;
+  assert.deepEqual(r.lines.slice(0, 4), [failed('a.test.mjs'), 'ok a.test.mjs (T)', failed('b.test.mjs'), 'ok b.test.mjs (T)']);
+});
+
+test('with --jobs the output of two failing files is not mixed', () => {
+  // each one writes, waits until the other has written, writes again and fails
+  const noisy = (mine, theirs) => body(`console.log('from ${mine}, first');
+fs.writeFileSync('${mine}.up', '');
+${UNTIL(`fs.existsSync('${theirs}.up')`)}
+console.log('from ${mine}, second');
+throw new Error('cause of ${mine}');`);
+  const r = run(['--root', fixture({ 'a.test.mjs': noisy('a', 'b'), 'b.test.mjs': noisy('b', 'a') }), '--jobs', '2']);
+  assert.equal(r.code, 1, r.out);
+  assert.doesNotMatch(r.out, /nothing came/);
+  const failed = blocks(r.lines).filter((b) => b.line.startsWith('FAIL '));
+  assert.equal(failed.length, 4, r.out);
+  for (const { line, output } of failed) {
+    const [mine, theirs] = line.split(' ')[1] === 'a.test.mjs' ? ['a', 'b'] : ['b', 'a'];
+    const text = output.join('\n');
+    assert.ok(text.includes(`cause of ${mine}`), r.out);
+    assert.ok(!text.includes(`cause of ${theirs}`) && !text.includes(`from ${theirs},`), r.out);
+  }
+});
+
+for (const signal of ['SIGHUP', 'SIGINT', 'SIGTERM']) {
+  test(`with --jobs ${signal} on the runner ends every running file and exits 130`, async (t) => {
+    // Each file starts a process that dies only if the tree of its file is killed: detached on Windows, so it does not die with the
+    // runner; elsewhere it stays in the file's process group. The last file to be up says so, and the signal is raised then.
+    const hang = body(`const { spawn } = await import('node:child_process');
+const c = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore', detached: process.platform === 'win32' });
+fs.appendFileSync('pids.log', process.pid + '\\n' + c.pid + '\\n');
+if (fs.readFileSync('pids.log', 'utf8').trim().split('\\n').length === 6) fs.writeFileSync('all.up', '');
+await new Promise((r) => setTimeout(r, 120000));`);
+    const root = fixture(named(['a', 'b', 'c'], () => hang));
+    const pids = () => read(root, 'pids.log').map(Number);
+    t.after(() => pids().forEach((pid) => { try { process.kill(pid); } catch { /* already gone */ } }));
+    const r = runWith(RAISE, ['--root', root, '--jobs', '3', '--timeout', '20'], env({ SUITE_UP: path.join(root, 'all.up'), SUITE_SIGNAL: signal }));
+    assert.equal(r.status, 130, r.stdout + r.stderr);
+    assert.equal(pids().length, 6);
+    for (const pid of pids()) assert.ok(await gone(pid), `process ${pid} is still alive`);
+  });
+}
+
+test('with --jobs the time limit of one file ends that file only', () => {
+  // long.test.mjs starts when quick.test.mjs has ended, so its own limit runs out seconds after the one of hang.test.mjs
+  const long = body(`const [pid] = fs.readFileSync('pids.log', 'utf8').trim().split('\\n').map(Number);
+const alive = () => { try { return process.kill(pid, 0); } catch { return false; } };
+if (!alive()) throw new Error('hang.test.mjs is not running');
+${UNTIL('!alive()')}`);
+  const root = fixture({
+    'hang.test.mjs': sized(body(HANG), 2000),
+    'quick.test.mjs': sized(body('await new Promise((r) => setTimeout(r, 3000));'), 1000),
+    'long.test.mjs': long,
+  });
+  const r = run(['--root', root, '--jobs', '2', '--timeout', '10']);
+  assert.equal(r.code, 1, r.out);
+  assert.equal(times(r.out, 'FAIL hang.test.mjs (timeout after 10s)'), 2, r.out);
+  assert.ok(r.lines.includes('ok quick.test.mjs (T)') && r.lines.includes('ok long.test.mjs (T)'), r.out);
+  assert.ok(r.lines.includes('fail 1: hang.test.mjs') && r.lines.includes('flaky 0'), r.out);
+});
+
+// ---- what can go wrong around a run ---------------------------------------------------------------------------------
+
+test('with --jobs a file whose size cannot be read counts as size 0: it is started last, and run again when it fails', () => {
+  const unreadable = `${STARTS}const stat = fs.statSync;
+fs.statSync = (file, ...rest) => {
+  if (String(file).endsWith(process.env.SUITE_UNREADABLE)) throw Object.assign(new Error('EACCES: permission denied, stat'), { code: 'EACCES' });
+  return stat(file, ...rest);
+};
+`;
+  const root = fixture({ 'a.test.mjs': sized(PASS, 10), 'b.test.mjs': sized(FAIL, 3000), 'c.test.mjs': sized(PASS, 1000) });
+  const starts = path.join(tmp(), 'starts');
+  const r = runWith(unreadable, ['--root', root, '--jobs', '2'], env({ SUITE_STARTS: starts, SUITE_UNREADABLE: 'b.test.mjs' }));
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.deepEqual(read(path.dirname(starts), 'starts'), ['c.test.mjs', 'a.test.mjs', 'b.test.mjs', 'b.test.mjs'], r.stdout + r.stderr);
+  assert.match(r.stdout, /^fail 1: b\.test\.mjs\r?$/m);
+});
+
+test('a file that ended inside its limit is not a timeout because the runner was busy when the limit ran out', () => {
+  // once a test file has asked for it, the next memory reading keeps the runner busy for longer than the time limit
+  const busy = `import fs from 'node:fs';
+const real = fs.readFileSync;
+fs.readFileSync = function (file, ...rest) {
+  if (file === process.env.KAIZEN_MEMCHECK_FAKE_FREE_FILE && fs.existsSync(process.env.SUITE_BUSY)) {
+    fs.rmSync(process.env.SUITE_BUSY);
+    fs.writeFileSync(process.env.SUITE_BUSY + '.begun', '');
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 7000);
+  }
+  return real.call(this, file, ...rest);
+};
+`;
+  // a ends as soon as the runner is busy; b asks for that and ends, so the reading before c is the one that is held
+  const root = fixture({
+    'a.test.mjs': sized(body(UNTIL("fs.existsSync('busy.begun')")), 2000),
+    'b.test.mjs': sized(body("fs.writeFileSync('busy', '');"), 1000),
+    'c.test.mjs': PASS,
+  });
+  const r = runWith(busy, ['--root', root, '--jobs', '2', '--timeout', '6'], { ...memory('50').env, SUITE_BUSY: path.join(root, 'busy') });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.ok(fs.existsSync(path.join(root, 'busy.begun')), 'the runner was never busy');
+  assert.match(r.stdout, /^ok a\.test\.mjs /m);
+  assert.match(r.stdout, /^flaky 0\r?$/m);
+});
+
+// The lines about each run, with a preload that changes how the runner starts them.
+const runsWith = (change, root) => {
+  const preload = `import cp from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
+const real = cp.spawn;
+cp.spawn = ${change};
+syncBuiltinESMExports();
+`;
+  const r = runWith(preload, ['--root', root]);
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  return r.stdout.split(/\r?\n/).filter((l) => /^(check |ok |FAIL |rerun )/.test(l)).map((l) => l.replace(/\d+\.\d+s\)/, 'T)'));
+};
+const eachRunFails = (why) => [`check FAIL checks/check-a.mjs (${why}, T)`, `FAIL a.test.mjs (${why}, T)`, 'rerun a.test.mjs', `FAIL a.test.mjs (${why}, T)`];
+
+test('a run that could not start says so, with the code of the error', () => {
+  const root = fixture({ 'a.test.mjs': PASS, 'checks/check-a.mjs': '' });
+  assert.deepEqual(runsWith("(command, args, options) => real('no-such-program', args, options)", root), eachRunFails('could not start: ENOENT'));
+});
+
+test('a run that was ended by a signal names the signal', () => {
+  const root = fixture({ 'a.test.mjs': PASS, 'checks/check-a.mjs': '' });
+  const killed = "(...args) => { const child = real(...args); child.once('spawn', () => child.kill('SIGKILL')); return child; }";
+  assert.deepEqual(runsWith(killed, root), eachRunFails('ended by SIGKILL'));
+});
+
+test('with --jobs a signal after a file has ended still ends every running file and exits 130', async (t) => {
+  // late.test.mjs starts only when quick.test.mjs has ended, so the signal is raised after that: once late.test.mjs and the file
+  // that started beside quick.test.mjs are both up.
+  const hang = body(`const { spawn } = await import('node:child_process');
+const c = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore', detached: process.platform === 'win32' });
+fs.appendFileSync('pids.log', process.pid + '\\n' + c.pid + '\\n');
+if (fs.readFileSync('pids.log', 'utf8').trim().split('\\n').length === 4) fs.writeFileSync('all.up', '');
+await new Promise((r) => setTimeout(r, 120000));`);
+  const root = fixture({ 'hang.test.mjs': sized(hang, 2000), 'quick.test.mjs': sized(PASS, 1000), 'late.test.mjs': hang });
+  const pids = () => read(root, 'pids.log').map(Number);
+  t.after(() => pids().forEach((pid) => { try { process.kill(pid); } catch { /* already gone */ } }));
+  const r = runWith(RAISE, ['--root', root, '--jobs', '2', '--timeout', '8'], env({ SUITE_UP: path.join(root, 'all.up'), SUITE_SIGNAL: 'SIGINT' }));
+  assert.equal(r.status, 130, r.stdout + r.stderr);
+  assert.match(r.stdout, /^ok quick\.test\.mjs /m);
+  assert.equal(pids().length, 4);
+  for (const pid of pids()) assert.ok(await gone(pid), `process ${pid} is still alive`);
+});
+
+test('with --jobs a later file is judged against the whole need, not that of one file', { timeout: 60000 }, async (t) => {
+  // a and b start first, being the larger ones; neither ends before b has lowered the reading, so c is judged with it
+  const lowered = UNTIL("fs.readFileSync(process.env.KAIZEN_MEMCHECK_FAKE_FREE_FILE, 'utf8') === '6.5'");
+  const root = fixture({
+    'a.test.mjs': sized(body(lowered), 2000),
+    'b.test.mjs': sized(body("fs.writeFileSync(process.env.KAIZEN_MEMCHECK_FAKE_FREE_FILE, '6.5');"), 1000),
+    'c.test.mjs': LOG('c'),
+  });
+  const mem = memory('50');
+  const s = start(t, ['--root', root, '--jobs', '2'], mem.env);
+  await s.until('new turn for c.test.mjs: memory is low (6.5 GB free, needs 7 GB)');
+  await s.until('waiting c.test.mjs: memory is low (6.5 GB free, needs 7 GB)');
+  assert.equal(fs.existsSync(path.join(root, 'order.log')), false);
+  mem.set('50');
+  const r = await s.done;
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(read(root, 'order.log'), ['c']);
+});
+
+test('with --jobs a ticket that vanishes while files run starts nothing new until they end, then one new lease covers the rest', () => {
+  const drop = "for (const n of fs.readdirSync(dir)) if (n.endsWith('.json') && n !== 'meta.json') fs.rmSync(path.join(dir, n));";
+  const root = fixture({
+    'a.test.mjs': sized(body("await new Promise((r) => setTimeout(r, 2000));\nfs.writeFileSync('a.done', '');"), 3000),
+    'b.test.mjs': sized(body(`${TICKETS}\n${drop}`), 2000),
+    'c.test.mjs': sized(body(`if (!fs.existsSync('a.done')) throw new Error('started beside a.test.mjs');\n${TICKETS}`), 1000),
+    'd.test.mjs': body(TICKETS),
+  });
+  const e = env();
+  const r = run(['--root', root, '--jobs', '2'], e);
+  assert.equal(r.code, 0, r.out);
+  assert.ok(r.lines.includes('flaky 0') && r.lines.includes('new turn for c.test.mjs: the lease is no longer in the queue'), r.out);
+  const [before, ...later] = read(root, 'tickets.log').map((l) => JSON.parse(l).map((t) => t.id));
+  assert.equal(later.length, 2, r.out);
+  assert.deepEqual(later[0], later[1]);
+  assert.notDeepEqual(later[0], before);
+  assert.deepEqual(ticketsIn(e.KAIZEN_GUARD_HOME), []);
+});
+
+test('with --jobs a file over its limit is ended after the lease check that ran over it, not after all the checks in a row', () => {
+  // each memory reading keeps the runner busy for longer than the time limit; readings and ended files are noted as they happen
+  const slow = `import cp from 'node:child_process';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import path from 'node:path';
+const mark = (line) => fs.appendFileSync(process.env.SUITE_MARKS, line + '\\n');
+const spawn = cp.spawn;
+cp.spawn = (command, args, options) => {
+  const child = spawn(command, args, options);
+  const kill = child.kill;
+  child.kill = (signal) => { mark('ended ' + path.basename(args[1])); return kill.call(child, signal); };
+  return child;
+};
+syncBuiltinESMExports();
+const real = fs.readFileSync;
+fs.readFileSync = function (file, ...rest) {
+  if (file === process.env.KAIZEN_MEMCHECK_FAKE_FREE_FILE) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1500);
+    mark('reading');
+  }
+  return real.call(this, file, ...rest);
+};
+`;
+  const root = fixture(named(['a', 'b', 'c', 'd'], () => body(HANG)));
+  const marks = path.join(tmp(), 'marks');
+  const r = runWith(slow, ['--root', root, '--jobs', '4', '--timeout', '1'], { ...memory('50').env, SUITE_MARKS: marks });
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  const seen = read(path.dirname(marks), 'marks');
+  const third = seen.map((line, i) => (line === 'reading' ? i : -1)).filter((i) => i >= 0)[2];
+  assert.ok(seen.includes('ended a.test.mjs') && seen.indexOf('ended a.test.mjs') < third, seen.join(', '));
+});
+
+test('with --jobs the flaky files and the failed one are named in path order, whichever failed first', () => {
+  // fails the first time only; a waits for b, so b.test.mjs fails first
+  const flaky = (name, first) => body(`if (!fs.existsSync('${name}.seen')) {
+${first}
+fs.writeFileSync('${name}.seen', '');
+throw new Error('first run');
+}`);
+  const root = fixture({
+    'a.test.mjs': flaky('a', `${UNTIL("fs.existsSync('b.seen')")}\nawait new Promise((r) => setTimeout(r, 500));`),
+    'b.test.mjs': flaky('b', ''),
+    'c.test.mjs': FAIL,
+  });
+  const r = run(['--root', root, '--jobs', '3']);
+  assert.equal(r.code, 1, r.out);
+  const failed = r.lines.filter((l) => l.startsWith('FAIL '));
+  assert.ok(failed.indexOf('FAIL b.test.mjs (exit 1, T)') < failed.indexOf('FAIL a.test.mjs (exit 1, T)'), r.out);
+  assert.ok(r.lines.includes('flaky 2: a.test.mjs, b.test.mjs') && r.lines.includes('fail 1: c.test.mjs'), r.out);
+});
