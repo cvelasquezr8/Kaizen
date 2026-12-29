@@ -862,11 +862,11 @@ const measureCli = (fix, id) => spawnSync(process.execPath, [metrics, 'measure',
 
 test('true end: a Codex report under a child id speaks for the task unless the board has a row for the child', (t) => {
   for (const [id, file, others, speaks] of [
-    ['MET2', 'MET2-T18-codex.md', [], true],
-    ['MET2', 'MET2-T4r2-codex-r2.md', [['T4r2 Other', 'done']], true],
-    ['N49k', 'N49k-p2-codex.md', [['N49k-p2 Next', 'pending']], false],
-    ['N49k', 'N49k-p2-codex-r2.md', [['**N49k-p2** Next', 'done']], false],
-    ['N49k', 'N49k-p2-codex.md', [], true],
+    ['ABC2', 'ABC2-T18-codex.md', [], true],
+    ['ABC2', 'ABC2-T4r2-codex-r2.md', [['T4r2 Other', 'done']], true],
+    ['X49k', 'X49k-p2-codex.md', [['X49k-p2 Next', 'pending']], false],
+    ['X49k', 'X49k-p2-codex-r2.md', [['**X49k-p2** Next', 'done']], false],
+    ['X49k', 'X49k-p2-codex.md', [], true],
     ['T1', 'T10-codex.md', [], false],
   ]) {
     const fix = codexWorld(t, [file], { id, others });

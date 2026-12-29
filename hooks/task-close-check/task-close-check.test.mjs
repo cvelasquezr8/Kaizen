@@ -4230,7 +4230,7 @@ test('after the audit: a failure of the correction step is one line with no word
 
 test('closing call: one plan file that names two closed tasks is the plan of both', (t) => {
   const w = stepsWorld(t, { plan: false, rows: [mrow('T1', 'done'), mrow('T2', 'done'), mrow('T3', 'pending')] });
-  fs.writeFileSync(path.join(w.dir, 'T1-T2-plan.md'), planOf('T1'));
+  fs.writeFileSync(path.join(w.dir, 'T1 and T2 plan.md'), planOf('T1'));
   assert.deepEqual(context(runSteps(w, [...closer(w), closedBy(w, 'T2'), saved])), [runLine(w), runLine(w, 'T2'), verifyLine('T1, T2'), tableLine('T1, T2')]);
 });
 
