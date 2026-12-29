@@ -51,7 +51,7 @@ node "<KAIZEN_HOME>/tools/project/project.mjs" remove --id <id> --name <name>
 
 The line may hold, in Bash and in PowerShell:
 - one `cd <folder>` before the command, joined by `&&` or `;`;
-- `node`, then the path of `tools/project/project.mjs`, typed with no variable or pattern;
+- `node`, then the path of `tools/project/project.mjs`, typed with no variable or pattern, and in quotes with no double quote and no line break in it;
 - one of `link`, `add`, `remove`, `list` or `check`;
 - words that are plain, or in quotes with nothing the shell would expand (no `$` or backtick in double quotes; in PowerShell also no typographic quote of the same kind inside them);
 - at the end, `2>&1` or a redirect to `/dev/null` (`$null` in PowerShell);

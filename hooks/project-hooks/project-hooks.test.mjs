@@ -542,6 +542,7 @@ describe('the project command is never stopped by a project hook', () => {
       ['PowerShell', 'node C:/k/tools/project/project.mjs add --quote "it\u2019s fine"'],
       ['PowerShell', 'node C:/k/tools/project/project.mjs add --quote "he said ""yes"""'],
       ['PowerShell', 'node ~\\.claude\\kaizen\\tools\\project\\project.mjs list'],
+      ['PowerShell', 'node C:/k/tools/project/project.mjs add --quote \'say "yes" to it\''],
     ],
     stopped: [
       ['Bash', 'node tools/project/project.mjs list; rm -rf x'],
@@ -618,6 +619,7 @@ describe('the project command is never stopped by a project hook', () => {
       ['Bash', 'node -e "1" tools/project/project.mjs'],
       ['Bash', 'node -r ./x.js tools/project/project.mjs list'],
       ['Bash', 'node --import=./tools/project/project.mjs evil.mjs list'],
+      ['Bash', 'node --import=./tools/project/project.mjs list'],
       ['Bash', 'node tools/project/project.mjs.old/evil.mjs list'],
       ['Bash', 'node tools/project/project.mjs/evil.mjs list'],
       ['Bash', 'node "tools/project/project.mjs.old/evil.mjs" list'],
@@ -625,6 +627,17 @@ describe('the project command is never stopped by a project hook', () => {
       ['Bash', 'node tools/project/project.mjs listing'],
       ['Bash', 'node tools/project/project.mjs --help'],
       ['Bash', 'node tools/project/project.mjs'],
+      // A quoted path that node gets as something else: a shell takes the line break out, or hands the quote on as it is.
+      ['Bash', 'node "\\\n--eval=console.log(\'INJECTED\')//tools/project/project.mjs" list'],
+      ['Bash', 'node "\\\r\n--eval=console.log(\'INJECTED\')//tools/project/project.mjs" list'],
+      ['Bash', "node '\\\n--eval=1//tools/project/project.mjs' list"],
+      ['Bash', "node 'x\ny/tools/project/project.mjs' list"],
+      ['Bash', "node 'x\ry/tools/project/project.mjs' list"],
+      ['Bash', 'node \'evil.mjs" "x y/tools/project/project.mjs\' list'],
+      ['PowerShell', 'node \'evil.mjs" "x y/tools/project/project.mjs\' list'],
+      ['PowerShell', 'node \'evil.mjs" x/tools/project/project.mjs\' list'],
+      ['PowerShell', 'node "x\ny/tools/project/project.mjs" list'],
+      ['PowerShell', "node 'x\r\ny/tools/project/project.mjs' list"],
     ],
   };
 

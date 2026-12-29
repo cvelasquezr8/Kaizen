@@ -27,12 +27,15 @@ const TAKEN = ['hookEventName', 'permissionDecision', 'permissionDecisionReason'
 // in quotes with nothing the shell would expand, and at the end 2>&1 or a redirect to the sink of the shell. It may go on to the
 // next line with the mark of the shell, after a blank. Anything else goes to the hooks, also where it would do no harm: a line
 // refused costs another try, and one wrongly passed runs what no hook has seen.
+// A quoted path holds no line break and no double quote: Bash takes a backslash and a line break out of double quotes, and
+// PowerShell 5.1 hands a quote inside single quotes to a program as it is, so node could get an option or another file. In a word
+// after the command such a quote only changes what the project command is given.
 const PLAIN = '\\p{L}\\p{N}_./:~=+\\-'; // characters that neither shell reads as more than part of a word
 const toolFile = (slash) => `tools${slash}+project${slash}+project\\.mjs`;
 function projectLine({ fold, single, double, doublePath, plain, slash, escaped, sink }) {
   const gap = `[ \\t](?:[ \\t]|${fold})*`;
   const word = `(?:'${single}*'|"${double}*"|[${plain}]${escaped})+`;
-  const quotedPath = (quote, inside) => `${quote}(?:${inside}*[\\\\/])?${toolFile('[\\\\/]')}${quote}`;
+  const quotedPath = (quote, inside) => `${quote}(?:(?:(?!["\\r\\n])${inside})*[\\\\/])?${toolFile('[\\\\/]')}${quote}`;
   // A path that starts with - would be read as an option of node.
   const file = `(?!['"]?-)(?:${quotedPath("'", single)}|${quotedPath('"', doublePath)}|(?:[${plain}]*${slash})?${toolFile(slash)})`;
   const cd = `(?:cd${gap}${word}(?:${gap})?(?:&&|;)(?:${gap})?)?`;
