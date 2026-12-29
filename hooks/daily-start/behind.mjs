@@ -6,7 +6,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { guardHome } from '../lib/guard-core.mjs';
+import { fileURLToPath } from 'node:url';
 
 const SHIPPED = ['CORE.md', 'skills', 'agents', 'hooks', 'tools']; // what tools/install/install.mjs copies out of a checkout
 const MAIN = 'refs/heads/main';
@@ -19,6 +19,10 @@ class CannotCompare extends Error {}
 
 const slashes = (p) => p.replace(/\\/g, '/').replace(/\/+$/, '');
 
+// The guard home of the running copy, never the fallback of guardHome() to the other profile: a copy with no manifest of its
+// own, or a clone, says nothing.
+const ownHome = () => process.env.KAIZEN_GUARD_HOME || fileURLToPath(new URL('../..', import.meta.url));
+
 // The commit the copy was installed from, or null when this profile has no installed copy.
 function installedCommit(kaizenHome) {
   let version;
@@ -30,7 +34,8 @@ function installedCommit(kaizenHome) {
   }
   // Only a commit id goes to git: any other text could be read as an option or a branch.
   if (typeof version !== 'string' || !/^[0-9a-f]{4,64}$/.test(version)) throw new CannotCompare('its manifest has no commit id');
-  return version;
+  // As `git describe` writes a commit: a tag or a branch that has the name of the id is not taken for it.
+  return `v-0-g${version}`;
 }
 
 // `limit` answers the milliseconds the next call may take.
@@ -71,7 +76,7 @@ function commitsBehind(checkout, commit, limit) {
 }
 
 // `left` answers the milliseconds left of the budget of the caller; `failed` is told why a comparison could not be made.
-export function behindLine(checkout, { kaizenHome = guardHome(), home = os.homedir(), limitMs = GIT_LIMIT_MS, left = () => Infinity, failed = () => {} } = {}) {
+export function behindLine(checkout, { kaizenHome = ownHome(), home = os.homedir(), limitMs = GIT_LIMIT_MS, left = () => Infinity, failed = () => {} } = {}) {
   const root = slashes(checkout);
   const limit = () => Math.floor(Math.min(limitMs, left()));
   try {

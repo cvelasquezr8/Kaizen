@@ -353,3 +353,20 @@ test('a reason of the real hook that looks like the end of an item proves no oth
   proven(proof(home, 'F13'), 'F13');
   notProven(proof(home, 'F68'), NOT_NAMED, 'F68');
 });
+
+test('an entry later than 60 s after the run line does not count', (t) => {
+  for (const [seconds, ok] of [[60, true], [61, false]]) {
+    const home = scratch(t);
+    ran(home);
+    transcript(home, [entry(LATE, { top: { timestamp: at(seconds) } })]);
+    if (ok) proven(proof(home)); else notProven(proof(home), NO_ENTRY);
+  }
+});
+
+test('an entry far later does not hide the one of this start', (t) => {
+  const home = scratch(t);
+  ran(home);
+  transcript(home, [entry(), entry(OTHER, { top: { timestamp: at(3600) } })]);
+  proven(proof(home));
+  notProven(proof(home, 'F68'), NOT_NAMED, 'F68');
+});

@@ -597,3 +597,74 @@ test('a finding that does not fit does not hide a shorter one after it', (t) => 
   const w = world(t, { results: { F63: found('F63', 'a'), F67: found('F67', 'y'.repeat(290)), F68: found('F68', 'z') } });
   said(hook(w), 'Kaizen, found: F63 daily memory backup: a, F68 daily liveness check: z');
 });
+
+// ---- entries, names and first items that are out of the ordinary ----
+
+test('an entry the check calls bad is never asked for its due time', (t) => {
+  const table = { F63: { ...TABLE.F63, every: { toString: null } }, F67: TABLE.F67 };
+  const w = world(t, { table, results: { F63: result('F63') } });
+  said(hook(w), 'Kaizen, late or failed: F63 daily memory backup (a bad table entry), F67 daily doctor (never ran)');
+  assert.deepEqual(lastRun(w), run({ lines: 1, started: true }));
+});
+
+test('a checkout whose schedule module has no check of an entry still starts the runner', (t) => {
+  const w = world(t, { results: {} });
+  const module = path.join(w.checkout, 'checks', 'schedule.mjs');
+  const text = fs.readFileSync(module, 'utf8');
+  assert.ok(text.includes('export const usableEntry'));
+  fs.writeFileSync(module, text.replace('export const usableEntry', 'const usableEntry'));
+  assert.equal(hook(w).status, 0);
+  assert.equal(lastRun(w).started, true);
+});
+
+test('on Windows two slashes with no share name after them are no root, and a long path still is one', (t) => {
+  const w = world(t);
+  if (process.platform !== 'win32') return;
+  const rest = w.checkout.slice(2);
+  for (const root of [`//${rest.replace(/\\/g, '/')}`, `\\\\${rest}`]) {
+    said(hook(w, { root }), NO_ROOT);
+    assert.deepEqual(lastRun(w), run({ lines: 1, verdict: 'no-root' }), root);
+  }
+  quiet(hook(w, { root: `//?/${w.checkout.replace(/\\/g, '/')}` }));
+  assert.deepEqual(lastRun(w), run());
+});
+
+test('a key or a name cannot look like the end of an item either', (t) => {
+  const report = (name) => ({ name, every: 'week', graceHours: 24, kind: 'report', state: 'built' });
+  const w = world(t, { table: { F13: report('backup (never ran), F68 liveness'), 'x), F68': report('odd') }, results: {} });
+  said(hook(w), 'Kaizen, late or failed: F13 backup (never ran); F68 liveness (never ran), x); F68 odd (a bad table entry)');
+});
+
+test('the characters that show nothing become question marks too', (t) => {
+  const w = world(t, { results: { ...allOk(), F63: result('F63', { status: 'failed', summary: 'a\ufe0fb\ufe01c\u{e0101}d\u3164e\u115ff\u034fg' }), F67: found('F67', 'x\u3164y') } });
+  said(hook(w), 'Kaizen, late or failed: F63 daily memory backup (a?b?c?d?e?f?g)', 'Kaizen, found: F67 daily doctor: x?y');
+});
+
+test('the mark of a later day stays: only those of an earlier day are removed', (t) => {
+  const w = world(t);
+  const later = 'found-2030-05-16-F67-0123456789abcdef.mark';
+  fs.writeFileSync(path.join(w.state, later), '');
+  hook(w);
+  assert.deepEqual(w.marks(), [later]);
+});
+
+const report = (name) => ({ name, every: 'week', graceHours: 24, kind: 'report', state: 'built' });
+const lateOf = (t, table) => hook(world(t, { table, results: {} })).out.split('\n')[0];
+
+test('seven names of 30 characters: six are named and the seventh is counted', (t) => {
+  const line = lateOf(t, Object.fromEntries(Array.from({ length: 7 }, (_, i) => [`F1${i}`, report('n'.repeat(30))])));
+  assert.ok(line.length <= 300, String(line.length));
+  assert.match(line, /^Kaizen, late or failed: (F1\d n{30} \([^)]*\), ){6}and 1 more$/);
+});
+
+test('a first name too long for the line is cut: its reason and the count of the rest stay', (t) => {
+  const expected = `Kaizen, late or failed: F13 ${'n'.repeat(245)}... (never ran), and 1 more`;
+  assert.equal(expected.length, 300);
+  assert.equal(lateOf(t, { F13: report('n'.repeat(262)), F42: report('short') }), expected);
+});
+
+test('the only late function keeps its reason when its name alone is too long', (t) => {
+  const expected = `Kaizen, late or failed: F13 ${'n'.repeat(257)}... (never ran)`;
+  assert.equal(expected.length, 300);
+  assert.equal(lateOf(t, { F13: report('n'.repeat(268)) }), expected);
+});

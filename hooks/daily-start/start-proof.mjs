@@ -14,6 +14,7 @@ const PROFILES = ['.claude', '.claude-worker'];
 const HOOK = 'hooks/daily-start/daily-start.mjs';
 const NODE_SCRIPT = /^\s*node(?:\.exe)?\s+(?:"([^"]+)"|(\S+))/; // the first argument of node
 const CLOCK_SLACK_MS = 5000;
+const RECORDED_WITHIN_MS = 60000; // after the run line: a later entry is of a start that left no run line
 
 // The non-empty lines of a file that hold `marker`, parsed. A missing file holds none; any other read error is thrown.
 function records(file, marker) {
@@ -56,13 +57,15 @@ const runsHook = (command) => {
 };
 
 // What the model got from this hook at that start: the text of its newest entry, or null. An entry older than the run of the
-// hook, or than the run line before it in the session, belongs to an earlier start.
+// hook, or than the run line before it in the session, belongs to an earlier start, and one long after its run line to a
+// later one.
 function textOf(entries, run) {
   const since = Math.max(Date.parse(run.time) - (Number(run.ms) || 0) - CLOCK_SLACK_MS, run.before);
+  const until = Date.parse(run.time) + RECORDED_WITHIN_MS;
   let newest = null;
   for (const e of entries) {
     const a = e?.attachment;
-    const own = e?.type === 'attachment' && e.isSidechain !== true && e.sessionId === run.session && Date.parse(e.timestamp) >= since
+    const own = e?.type === 'attachment' && e.isSidechain !== true && e.sessionId === run.session && Date.parse(e.timestamp) >= since && Date.parse(e.timestamp) <= until
       && a?.type === 'hook_success' && a.hookEvent === 'SessionStart' && a.hookName === `SessionStart:${run.source}` && runsHook(a.command);
     if (own && (!newest || Date.parse(e.timestamp) >= Date.parse(newest.timestamp))) newest = e;
   }

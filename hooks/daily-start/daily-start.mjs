@@ -22,14 +22,15 @@ const NO_ROOT = 'Kaizen: KAIZEN_ROOT is not set or has no checks/schedule.mjs, s
 const MARK = /^found-\d{4}-\d{2}-\d{2}-.+\.mark$/;
 
 const spent = () => performance.now() >= BUDGET_MS;
-// Control and format characters and the two separators could hide text, turn it round or start a new line.
-const printable = (text) => text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '?');
+// Control and format characters and the two separators could hide text, turn it round or start a new line, and the other
+// characters that show nothing could hide it too.
+const printable = (text) => text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/gu, '?');
 const cut = (line) => (line.length > LINE_MAX ? `${line.slice(0, LINE_MAX - 3)}...` : line);
 const pad = (n) => String(n).padStart(2, '0');
 const dayOf = (now) => { const d = new Date(now); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
 
 // One place from whatever folder: on Windows a path with no drive or share is one on the drive of the session.
-const rooted = (p) => path.isAbsolute(p) && (process.platform !== 'win32' || /^([a-z]:|[\\/]{2})/i.test(p));
+const rooted = (p) => path.isAbsolute(p) && (process.platform !== 'win32' || /^([a-z]:|[\\/]{2}[^\\/])/i.test(p));
 
 // The schedule module of the checkout KAIZEN_ROOT names, or null. Any other path would depend on the folder of the session.
 function scheduleModule(root) {
@@ -45,11 +46,14 @@ function shares(reasons, room) {
   let left = room;
   shortestFirst.forEach((i, n) => {
     const share = Math.floor(left / (shortestFirst.length - n));
-    if (out[i].length > share) out[i] = `${out[i].slice(0, Math.max(share - 3, 0))}...`;
+    if (out[i].length > share) out[i] = `${out[i].slice(0, share - 3)}...`;
     left -= out[i].length;
   });
   return out;
 }
+
+// `), ` ends an item, also for the proof of a start: nothing inside an item may look like that.
+const inItem = (text) => printable(text).replaceAll('), ', '); ');
 
 // Every function that is late or failed is named: the reasons are what gets shorter.
 function lateLine(items) {
@@ -58,8 +62,7 @@ function lateLine(items) {
     // The reason is only in the printed line of the item, after its status, id and name.
     const detail = i.line.slice(`${i.status} ${head}: `.length);
     const why = i.status === 'NEVER' ? 'never ran' : i.status === 'LATE' ? `${detail} days old` : detail;
-    // `), ` ends an item, also for the proof of a start: a reason must not look like that.
-    return { head: printable(head), why: printable(why).replaceAll('), ', '); ') };
+    return { head: inItem(head), why: inItem(why) };
   });
   if (!late.length) return null;
   // As many as fit with at least `...` for each reason, and the first one whatever its length.
@@ -69,8 +72,14 @@ function lateLine(items) {
     // What the names, their ` ()`, the commas and the end of the line leave for the reasons.
     const room = LINE_MAX - LATE.length - more.length - part.reduce((n, i) => n + i.head.length + 5, -2);
     if (shown > 1 && room < part.reduce((n, i) => n + Math.min(i.why.length, 3), 0)) continue;
+    if (shown === 1) {
+      // Alone, the first one shares the line between its name and its reason: a name too long for it still leaves the reason
+      // and the count their place.
+      const [head, why] = shares([part[0].head, part[0].why], room + part[0].head.length);
+      return `${LATE}${head} (${why})${more}`;
+    }
     const reasons = shares(part.map((i) => i.why), room);
-    return cut(`${LATE}${part.map((i, n) => `${i.head} (${reasons[n]})`).join(', ')}${more}`);
+    return `${LATE}${part.map((i, n) => `${i.head} (${reasons[n]})`).join(', ')}${more}`;
   }
 }
 
@@ -82,12 +91,13 @@ function unseen(dir, day, { id, named }) {
   return true;
 }
 
-// A mark that cannot be removed now is tried again at a later start.
+// Only marks of an earlier day: a start that began before midnight must not remove those of the new one. A mark that cannot
+// be removed now is tried again at a later start.
 function dropOldMarks(dir, day) {
   let files = [];
   try { files = fs.readdirSync(dir); } catch { /* no folder, or it cannot be listed */ }
   for (const file of files) {
-    if (!MARK.test(file) || file.startsWith(`found-${day}-`)) continue;
+    if (!MARK.test(file) || file.slice('found-'.length, 'found-'.length + day.length) >= day) continue;
     try { fs.rmSync(path.join(dir, file), { force: true }); } catch { /* stays */ }
   }
 }
@@ -112,8 +122,9 @@ function foundLine(items, dir, now) {
 
 // Starts the runner when a built job is due, and does not wait for it: the lock of the runner keeps one of several.
 // Returns { started, why }; `why` when a job is due and no runner could be started.
-async function startRunner({ checkout, home, table, now, isDue, readResult }) {
-  const due = Object.entries(table).some(([id, e]) => e?.state === 'built' && e.kind === 'job' && isDue(e, readResult(home, id), now));
+async function startRunner({ checkout, home, table, now, isDue, readResult, usableEntry }) {
+  // An entry the check calls bad is not asked for its due time: the due rule cannot take every value.
+  const due = Object.entries(table).some(([id, e]) => usableEntry(id, e) && e?.state === 'built' && e.kind === 'job' && isDue(e, readResult(home, id), now));
   if (!due) return { started: false };
   const runner = path.join(checkout, 'tools', 'daily', 'daily.mjs');
   try {
@@ -155,7 +166,8 @@ async function main(now) {
     print(silent ? [] : [NO_ROOT]);
     return;
   }
-  const { loadTable, stateDir, readResult, isDue, schedule } = await import(pathToFileURL(file).href);
+  // A checkout whose module has no check of an entry is taken as it was: every entry is asked.
+  const { loadTable, stateDir, readResult, isDue, schedule, usableEntry = () => true } = await import(pathToFileURL(file).href);
   step = 'table';
   const table = loadTable();
   step = 'state';
@@ -178,7 +190,8 @@ async function main(now) {
       try {
         const { behindLine } = await import('./behind.mjs');
         const behind = behindLine(checkout, { left: () => BUDGET_MS - performance.now(), failed: (why) => { record.compare = why; } });
-        if (behind) lines.push(cut(printable(behind)));
+        // Never cut: a command that is cut is of no use.
+        if (behind) lines.push(printable(behind));
       } catch {
         record.compare = 'behind.mjs cannot be loaded';
       }
@@ -186,7 +199,7 @@ async function main(now) {
   }
   if (!silent && spent()) record.verdict = 'over-budget';
 
-  const { started, why } = await startRunner({ checkout, home, table, now, isDue, readResult });
+  const { started, why } = await startRunner({ checkout, home, table, now, isDue, readResult, usableEntry });
   record.started = started;
   if (why) Object.assign(record, { verdict: 'runner-not-started', why });
   step = 'output';

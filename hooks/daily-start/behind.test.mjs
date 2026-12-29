@@ -323,13 +323,13 @@ function hookWorld(options) {
   const state = path.join(w.home, '.claude', 'kaizen', 'state', 'schedule');
   fs.mkdirSync(state, { recursive: true });
   fs.writeFileSync(path.join(state, 'F42.json'), JSON.stringify({ schema: 1, id: 'F42', at: new Date().toISOString(), status: 'found', summary: 'one', named: ['a'], artifact: null }));
-  w.hook = ({ source = 'startup', preload, cwd = w.root, env = {} } = {}) => {
-    const flags = [PATIENT_GIT, preload].filter(Boolean).flatMap((code, i) => {
+  w.hook = ({ source = 'startup', preload, cwd = w.root, env = {}, start = script, patient = true } = {}) => {
+    const flags = [patient && PATIENT_GIT, preload].filter(Boolean).flatMap((code, i) => {
       const file = path.join(w.root, `preload-${i}.mjs`);
       fs.writeFileSync(file, code);
       return ['--import', pathToFileURL(file).href];
     });
-    const r = cp.spawnSync(process.execPath, [...flags, script], {
+    const r = cp.spawnSync(process.execPath, [...flags, start], {
       input: JSON.stringify({ session_id: 's-1', source }), encoding: 'utf8', timeout: 20000, cwd,
       env: { ...process.env, HOME: w.home, USERPROFILE: w.home, KAIZEN_GUARD_HOME: w.kaizenHome, KAIZEN_ROOT: w.checkout, ...env },
     });
@@ -391,11 +391,47 @@ test('the line about the copy has no format character, like the others', () => {
   said(w.hook(), LATE, FOUND, w.behind(1).replace('\u202e', '?'));
 });
 
-test('the line about the copy is at most 300 characters, like the others', () => {
-  const w = hookWorld({ profile: `.claude-${'x'.repeat(120)}` });
+test('the line about the copy is never cut: a command that is cut is of no use', () => {
+  const profile = `.claude-${'x'.repeat(120)}`;
+  const w = hookWorld({ profile });
   w.commit('hooks/a.mjs');
-  const line = w.hook().out.split('\n')[2];
-  assert.equal(line, `${w.behind(1, path.join(w.home, `.claude-${'x'.repeat(120)}`)).slice(0, 297)}...`);
+  const expected = w.behind(1, path.join(w.home, profile));
+  assert.ok(expected.length > 300);
+  said(w.hook(), LATE, FOUND, expected);
+});
+
+// The hook as the installed copy of `profile` has it.
+function installedCopy(w, profile) {
+  const hooks = path.join(w.home, profile, 'kaizen', 'hooks');
+  for (const file of ['daily-start/daily-start.mjs', 'daily-start/behind.mjs', 'lib/guard-core.mjs', 'lib/token-shapes.mjs']) {
+    fs.mkdirSync(path.dirname(path.join(hooks, file)), { recursive: true });
+    fs.copyFileSync(fileURLToPath(new URL(`../${file}`, import.meta.url)), path.join(hooks, file));
+  }
+  return path.join(hooks, 'daily-start', 'daily-start.mjs');
+}
+const OWN_HOME = { KAIZEN_GUARD_HOME: undefined };
+
+test('a copy with no manifest of its own says nothing, whatever the other profile holds', () => {
+  const w = hookWorld();
+  w.commit('hooks/a.mjs');
+  said(w.hook({ start: installedCopy(w, '.claude-worker'), env: OWN_HOME }), LATE, FOUND);
+});
+
+test('a copy compares with the manifest beside it', () => {
+  const w = hookWorld({ profile: '.claude-worker' });
+  w.commit('hooks/a.mjs');
+  said(w.hook({ start: installedCopy(w, '.claude-worker'), env: OWN_HOME }), LATE, FOUND, w.behind(1, path.join(w.home, '.claude-worker')));
+});
+
+test('a whole start with the real limit of git says the line or that git took too long, under two seconds', (t) => {
+  const w = hookWorld();
+  w.commit('hooks/a.mjs');
+  const r = w.hook({ patient: false });
+  assert.deepEqual([r.status, r.err], [0, '']);
+  const third = r.out.split('\n')[2];
+  assert.ok([w.behind(1), w.cannot('git took too long')].includes(third), third);
+  t.diagnostic(`hook ran ${w.lastRun().ms} ms`);
+  assert.ok(w.lastRun().ms < 2000, `${w.lastRun().ms} ms`);
 });
 
 test('the hook gives git only what is left of its budget', () => {
@@ -449,4 +485,21 @@ syncBuiltinESMExports();
 `;
   said(w.hook({ preload }), LATE, FOUND);
   assert.equal(w.lastRun().verdict, 'over-budget');
+});
+
+test('a tag or a branch with the name of the commit is not taken for it', () => {
+  for (const kind of ['tag', 'branch']) {
+    const w = world();
+    w.commit('hooks/a.mjs');
+    w.git([kind, 'deadbee', 'main']);
+    w.manifest('deadbee');
+    assert.equal(w.line(), w.cannot('git cannot compare the commit of its manifest with main'), kind);
+  }
+  // A commit that is there stays that commit when a tag takes its short name, and its full name works too.
+  const w = world();
+  w.commit('hooks/a.mjs');
+  w.git(['tag', w.base, 'main']);
+  assert.equal(w.line(), w.behind(1));
+  w.manifest(w.git(['rev-parse', `v-0-g${w.base}`]));
+  assert.equal(w.line(), w.behind(1));
 });
