@@ -3,9 +3,13 @@
 // writes the log and answers Claude Code. See README.md in this folder.
 //
 //   runGuard({ name, rules, budgetMs })
-//   rule    = { name, judge?, critical?, enforce?, hatchValid?(reason, ctx), ownerOverCap?, check(ctx) }
+//   rule    = { name, judge?, critical?, enforce?, recordsFirst?, hatchValid?(reason, ctx), ownerOverCap?, check(ctx) }
 //   ctx     = { input, role, caller, isMain, mode, hatch, deadline }
-//   finding = check() returns a falsy value (nothing found) or { verdict: 'deny'|'ask'|'info', reason, recover?, subject?, state?, tokenClass?, pane?, trigger?, class?, head? }
+//   finding = check() returns a falsy value (nothing found) or { verdict: 'deny'|'ask'|'info', reason, recover?, subject?, state?, tokenClass?, pane?, trigger?, class?, head?, once? }
+//
+// recordsFirst is for a new rule of a guard that blocks: with no entry of its own in guards.json its mode is log, whatever
+// the mode of its guard, and while it is log its findings add nothing to the counts of the session, so it cannot weaken the
+// rules that block. Such a deny finding may carry once (a plain tag): one would-deny line per session, guard, rule and tag.
 //
 // reason is logged and shown to the agent, so a rule writes fixed text plus at most a token class, never the command
 // or a matched secret. subject is only matched against allowlist entries; it is never logged, and neither is an entry's match
@@ -44,6 +48,7 @@ const DEFAULT_BUDGET_MS = 14000; // the hook timeout in settings.json is 15 s; n
 const testBudgetMs = () => { const n = Math.floor(Number(process.env.KAIZEN_GUARD_BUDGET_MS)); return process.env.KAIZEN_GUARD_TEST === '1' && Number.isFinite(n) && n >= 1 ? n : undefined; };
 const LOCK_WAIT_MS = 3000;
 const LOCK_STALE_MS = 10000;
+const ONCE_LOCK_WAIT_MS = 300; // a rule that only records must not slow a call
 const HATCH_LOG_MAX = 200;
 // Past this size runs.jsonl moves to runs.1.jsonl (one generation kept). The liveness check judges a 7-day window, so one
 // generation must hold 7 days: a busy day wrote 62,208 run lines (10.9 MB), and 96 MB holds 7 such days with room to spare.
@@ -297,6 +302,19 @@ export function withState(session, change, deadline = Infinity) {
   }
 }
 
+// Whether this session already logged the finding named by key, marking it if not. A state that cannot be read, or that
+// stays locked for ONCE_LOCK_WAIT_MS, answers no, so the line is written again: a rule that only records never stops a call.
+function recordedBefore(session, key, deadline) {
+  try {
+    return withState(session, (state) => {
+      state.once ??= {};
+      if (state.once[key]) return true;
+      state.once[key] = true;
+      return false;
+    }, Math.min(Date.now() + ONCE_LOCK_WAIT_MS, deadline));
+  } catch { return false; }
+}
+
 // A rule that throws once the deadline has passed ran out of time (a subprocess it started was cut short): a budget overrun.
 async function evaluate(rules, ctx, deadline) {
   let timer;
@@ -353,6 +371,9 @@ export async function runGuard({ name, rules, budgetMs = testBudgetMs() ?? DEFAU
     for (const key of Object.keys(config.guards[name]?.rules ?? {})) {
       if (!rules.some((r) => r.name === key)) throw new InfraFailure(`guards.json is not valid (guard ${name}: unknown rule ${key})`);
     }
+    // a rule that records until its entry switches it cannot also be one that blocks with no entry
+    const mixed = rules.find((r) => r.recordsFirst && (r.enforce || r.judge || r.critical));
+    if (mixed) throw new InfraFailure(`rule ${mixed.name} is not valid: recordsFirst goes with no enforce, judge or critical`);
     const agentId = typeof input.agent_id === 'string' && input.agent_id ? input.agent_id : '';
     const role = agentId ? (input.agent_type || 'unknown') : 'main';
     caller = agentId ? `${role}:${agentId}` : 'main';
@@ -362,9 +383,10 @@ export async function runGuard({ name, rules, budgetMs = testBudgetMs() ?? DEFAU
     const hatch = isMain ? parseHatch(command) : null; // only the main thread may use a hatch
     const ctx = { input, role, caller, isMain, mode, hatch, deadline };
 
-    // enforce: true in code is never weakened by the config; otherwise the rule's entry in guards.json, else the guard mode
+    // enforce: true in code is never weakened by the config; otherwise the rule's entry in guards.json, else log for a rule
+    // that records first, else the guard mode
     const configured = (rule) => config.guards[name]?.rules?.[rule.name];
-    const modeOf = (rule) => (rule.enforce ? 'enforce' : configured(rule) ?? mode);
+    const modeOf = (rule) => (rule.enforce ? 'enforce' : configured(rule) ?? (rule.recordsFirst ? 'log' : mode));
     // fixed denies first, then rules set to enforce in code or in guards.json, so an ask from another rule cannot hide their deny
     const rank = (f) => (f.rule.judge || f.rule.critical ? 0 : f.rule.enforce || configured(f.rule) === 'enforce' ? 1 : 2);
     let refusal; // a refusal that carries findings: they are settled below, then it is thrown again to answer
@@ -403,7 +425,7 @@ export async function runGuard({ name, rules, budgetMs = testBudgetMs() ?? DEFAU
 
     // Precedence: judge or critical deny > allowlist (never counted, never braked) > owner hatch > retry cap > ceiling > hatch > mode
     // (cap and ceiling only for a rule that acts in enforce mode: a rule with enforce: true, a rule set to enforce in guards.json, or any
-    // rule of an enforce guard). An owner hatch is a valid hatch for a rule with ownerOverCap and a hatchValid that demands the owner's
+    // rule of an enforce guard). A rule that records first takes none of these while its mode is log. An owner hatch is a valid hatch for a rule with ownerOverCap and a hatchValid that demands the owner's
     // words: the cap and the ceiling stop an agent that keeps retrying on its own, and for such a rule the owner's words are a decision
     // they must not override. Any other hatch stays braked.
     // An enforced deny also beats an enforced ask and a ceiling ask, whatever the rule order: an ask can be approved, so it must
@@ -426,6 +448,9 @@ export async function runGuard({ name, rules, budgetMs = testBudgetMs() ?? DEFAU
       let outcome;
       if (f.verdict === 'ask') {
         outcome = bypass ? 'allow' : ruleMode === 'enforce' ? 'ask' : 'would-ask';
+      } else if (f.rule.recordsFirst && ruleMode === 'log') { // only recorded: no count, so no retry cap and no ceiling
+        if (!bypass && typeof f.once === 'string' && recordedBefore(input.session_id, `${name}|${f.rule.name}|${f.once}`, deadline)) continue;
+        outcome = bypass ? 'allow' : 'would-deny';
       } else {
         const settle = (state) => {
           if (entry) return 'allow'; // an owner-written allowlist entry counts toward neither the cap nor the ceiling

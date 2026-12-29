@@ -24,6 +24,9 @@ runGuard({
   name: 'fixture-guard',
   budgetMs: process.env.FIXTURE_BUDGET_MS ? Number(process.env.FIXTURE_BUDGET_MS) : undefined,
   rules: [
+    { name: 'recorder', recordsFirst: true, check: (c) => has(c, 'RECORD') && { verdict: has(c, 'as-question') ? 'ask' : 'deny', reason: 'recorded finding', subject: 'docs/record.txt', once: /once:(\\S+)/.exec(c.input.tool_input.command)?.[1] } },
+    { name: 'second-recorder', recordsFirst: true, check: (c) => has(c, 'SECOND') && { verdict: 'deny', reason: 'second recorded finding', once: 'alpha' } },
+    { name: 'counted', check: (c) => has(c, 'COUNTED') && { verdict: 'deny', reason: 'counted finding', once: 'alpha' } },
     { name: 'bad-thing', check: (c) => has(c, 'BAD') && { verdict: 'deny', reason: 'bad thing found', recover: 'use the safe form' } },
     { name: 'no-recover', check: (c) => has(c, 'NORECOVER') && { verdict: 'deny', reason: 'denied without advice' } },
     { name: 'unknown-wrapper', check: (c) => has(c, 'ASK') && { verdict: 'ask', reason: 'cannot tell what this runs', recover: 'run the plain command' } },
@@ -1400,4 +1403,131 @@ test('shipped config at the session ceiling: a rule at its retry cap denies, oth
   const reset = 'git reset --hard; cat';
   assert.equal(realDecision('danger-guard', reset, shipped(), full()), 'ask');
   assert.equal(realDecision('danger-guard', reset, shipped(), full('danger-guard|main|stdin-wait')), 'deny');
+});
+
+// A new rule of a guard that blocks records what it would stop until an entry of its own switches it.
+const RECORDED = ['recorder', 'would-deny'];
+const rows = (home) => logLines(home).map((l) => [l.rule, l.verdict]);
+const stateOf = (home, session) => JSON.parse(fs.readFileSync(statePath(home, session), 'utf8'));
+const counts = (home, session) => { const { denies, hits } = stateOf(home, session); return { denies, hits }; };
+const recorderEntry = (rule, guard = 'enforce') => ({ guards: { 'fixture-guard': { mode: guard, rules: { recorder: rule } } } });
+const tinyGuard = (name, rules) => {
+  const script = path.join(fs.mkdtempSync(path.join(root, 'tiny-')), `${name}.mjs`);
+  fs.writeFileSync(script, `import { runGuard } from ${JSON.stringify(core)};\nrunGuard({ name: '${name}', rules: [${rules}] });\n`);
+  return (home, input) => spawnSync(process.execPath, [script], { input: JSON.stringify(input), encoding: 'utf8', env: spawnEnv(home, {}) });
+};
+
+test('records first: a rule with no entry of its own is log, also in a guard set to enforce', () => {
+  for (const settings of [{ guards: { 'fixture-guard': { mode: 'enforce' } } }, recorderEntry('log'), { guards: {} }]) {
+    const home = newHome();
+    config(home, settings);
+    silent(run(home, call('RECORD')));
+    assert.deepEqual(rows(home), [RECORDED]);
+    assert.deepEqual(runLines(home).map((l) => l.verdict), ['allow']);
+    silent(run(home, call('RECORD as-question')));
+    assert.deepEqual(rows(home), [RECORDED, ['recorder', 'would-ask']]);
+    assert.equal(fs.existsSync(statePath(home)), false);
+  }
+});
+
+test('records first: a logged finding adds nothing to the session, and with once it is one line per session, rule and text', () => {
+  const home = newHomeEnforced();
+  for (let i = 0; i < 25; i++) silent(run(home, call('RECORD')));
+  assert.deepEqual(rows(home), Array(25).fill(RECORDED));
+  assert.equal(fs.existsSync(statePath(home)), false, 'with no once the state is not touched');
+  const denied = decision(run(home, call('BAD')));
+  assert.deepEqual([denied.permissionDecision, denied.permissionDecisionReason], ['deny', 'bad thing found Recover: use the safe form']);
+  assert.deepEqual(counts(home), { denies: 1, hits: { 'fixture-guard|main|bad-thing': 1 } });
+
+  const full = newHomeEnforced();
+  const before = { denies: 20, hits: { 'fixture-guard|main|recorder': 2 } };
+  writeJson(statePath(full), before);
+  silent(run(full, call('RECORD')));
+  assert.deepEqual(rows(full), [RECORDED]);
+  assert.deepEqual(stateOf(full), before);
+
+  const excused = newHome();
+  enforce(excused, { allow: [{ guard: 'fixture-guard', rule: 'recorder', match: 'record', reason: 'owner approved' }] });
+  silent(run(excused, call('RECORD')));
+  const hatched = newHomeEnforced();
+  silent(run(hatched, call('# kaizen-allow recorder: a test\nRECORD')));
+  assert.deepEqual([excused, hatched].flatMap((h) => logLines(h).map((l) => [l.rule, l.verdict, l.allowlist, l.hatch])), [['recorder', 'allow', 'owner approved', null], ['recorder', 'allow', null, 'a test']]);
+  assert.deepEqual([excused, hatched].map((h) => fs.existsSync(statePath(h))), [false, false]);
+
+  // what a hatch or an allowlist entry lets through is logged every time, and neither reads nor sets the mark
+  const spared = newHomeEnforced();
+  const hatch = '# kaizen-allow recorder: a test\nRECORD once:alpha';
+  for (const command of [hatch, hatch, 'RECORD once:alpha', hatch, 'RECORD once:alpha']) silent(run(spared, call(command)));
+  assert.deepEqual(rows(spared), [['recorder', 'allow'], ['recorder', 'allow'], RECORDED, ['recorder', 'allow']]);
+  const listed = newHome();
+  enforce(listed, { allow: [{ guard: 'fixture-guard', rule: 'recorder', match: 'record', reason: 'owner approved' }] });
+  for (let i = 0; i < 2; i++) silent(run(listed, call('RECORD once:alpha')));
+  assert.equal(fs.existsSync(statePath(listed)), false);
+  enforce(listed);
+  silent(run(listed, call('RECORD once:alpha')));
+  assert.deepEqual(rows(listed), [['recorder', 'allow'], ['recorder', 'allow'], RECORDED]);
+
+  const once = newHomeEnforced();
+  const seeded = { denies: 3, hits: { 'fixture-guard|main|bad-thing': 1 } };
+  writeJson(statePath(once), seeded);
+  for (const input of [call('RECORD once:alpha'), call('RECORD once:alpha'), call('RECORD once:alpha', worker('a1')), call('RECORD once:beta'), call('SECOND'), call('SECOND'), call('RECORD once:alpha', { session_id: 's2' })]) silent(run(once, input));
+  assert.deepEqual(logLines(once).map((l) => [l.session, l.rule, l.verdict, 'once' in l]), [['s1', 'recorder', 'would-deny', false], ['s1', 'recorder', 'would-deny', false], ['s1', 'second-recorder', 'would-deny', false], ['s2', 'recorder', 'would-deny', false]]);
+  assert.deepEqual(counts(once), seeded);
+  assert.deepEqual(counts(once, 's2'), { denies: 0, hits: {} });
+  const other = tinyGuard('other-guard', "{ name: 'recorder', recordsFirst: true, check: () => ({ verdict: 'deny', reason: 'recorded finding', once: 'alpha' }) }");
+  silent(other(once, call('x')));
+  assert.equal(logLines(once).filter((l) => l.guard === 'other-guard').length, 1, 'the same rule and text of another guard is its own line');
+
+  const damaged = newHomeEnforced();
+  writeJson(statePath(damaged), 'not json');
+  const noFolder = newHomeEnforced();
+  fs.writeFileSync(path.join(noFolder, 'state'), 'a file where the state folder should be');
+  const locked = newHomeEnforced();
+  writeJson(`${statePath(locked)}.lock`, 'held by another hook');
+  for (const blocked of [damaged, noFolder, locked]) {
+    for (let i = 0; i < 2; i++) silent(run(blocked, call('RECORD once:alpha')));
+    assert.deepEqual(rows(blocked), [RECORDED, RECORDED]);
+  }
+  // a held lock is waited for a short moment only, far less than the 3 s a rule that blocks waits
+  const waited = Math.min(...runLines(locked).map((l) => l.ms));
+  assert.ok(waited >= 300 && waited < 1500, `took ${waited} ms`);
+});
+
+test('records first: an entry enforce of its own blocks, counts and meets the cap and the ceiling', () => {
+  for (const guard of ['enforce', 'log']) {
+    const home = newHome();
+    config(home, recorderEntry('enforce', guard));
+    const answers = [1, 2, 3].map(() => decision(run(home, call('RECORD once:alpha'))));
+    assert.deepEqual(answers.map((d) => d.permissionDecision), ['deny', 'deny', 'deny']);
+    assert.match(answers[0].permissionDecisionReason, /^recorded finding /);
+    assert.match(answers[2].permissionDecisionReason, /3 or more times/);
+    assert.deepEqual(rows(home), Array(3).fill(['recorder', 'deny']));
+    assert.deepEqual(stateOf(home), { denies: 3, hits: { 'fixture-guard|main|recorder': 3 } });
+    writeJson(statePath(home), { denies: 20, hits: {} });
+    assert.equal(decision(run(home, call('RECORD'))).permissionDecision, 'ask');
+  }
+});
+
+test('records first: a rule without the property behaves as before in the same guard', () => {
+  const home = newHomeEnforced();
+  const d = decision(run(home, call('BAD RECORD')));
+  assert.deepEqual([d.permissionDecision, d.permissionDecisionReason], ['deny', 'bad thing found Recover: use the safe form']);
+  assert.deepEqual(rows(home), [RECORDED, ['bad-thing', 'deny']]);
+  assert.deepEqual(counts(home), { denies: 1, hits: { 'fixture-guard|main|bad-thing': 1 } });
+  const logged = newHome();
+  for (let i = 0; i < 2; i++) silent(run(logged, call('COUNTED')));
+  assert.deepEqual(rows(logged), Array(2).fill(['counted', 'would-deny']), 'once means nothing without the property');
+  assert.deepEqual(stateOf(logged), { denies: 2, hits: { 'fixture-guard|main|counted': 2 } });
+});
+
+test('records first: the property together with enforce, judge or critical fails the guard before it judges', () => {
+  for (const flag of ['enforce', 'judge', 'critical']) {
+    const guard = tinyGuard('mixed-guard', `{ name: 'first', judge: true, check: () => ({ verdict: 'deny', reason: 'judged' }) }, { name: 'both', recordsFirst: true, ${flag}: true, check: () => {} }`);
+    const home = newHome();
+    const r = guard(home, call('x'));
+    assert.equal(r.status, 1, flag);
+    assert.equal(r.stdout, '');
+    assert.match(r.stderr, /mixed-guard: rule both is not valid: recordsFirst/);
+    assert.deepEqual([logLines(home), runLines(home), fs.existsSync(statePath(home))], [[], [], false]);
+  }
 });
