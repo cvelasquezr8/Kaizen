@@ -10,7 +10,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { record } from '../metrics/ledger.mjs';
 import { HISTORY_FILE, copyEvidence, planEvidence, taskHistory } from './evidence.mjs';
-import { MIN_DRAWABLE, Unreadable, assertBoard, autoSince, isLow, isMethodItem, logLine, boardRows, buildReport, drawSample, drawable, evaluate, indexPath, itemRepos, leadWindow, loadItem, percentsOf, readIndex, repeatedWork, stateWord, undatedNote } from './sample.mjs';
+import { MIN_DRAWABLE, Unreadable, assertBoard, autoSince, isLow, isMethodItem, logLine, boardRows, buildReport, drawSample, drawable, evaluate, indexPath, itemRepos, leadWindow, loadItem, percentsOf, readIndex, repeatedWork, stateWord, undatedNote, uniquePaths } from './sample.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const KAIZEN = path.resolve(HERE, '..', '..');
@@ -494,7 +494,7 @@ function sample(o) {
   if (!/^\d{4}-\d\d-\d\d$/.test(date)) throw new Usage(`--date must be YYYY-MM-DD: ${date}`);
   if (o.since !== undefined && o.since !== 'auto' && !/^\d{4}-\d\d-\d\d$/.test(o.since)) throw new Usage(`--since must be YYYY-MM-DD or auto: ${o.since}`);
   // With no --repo, each item says where its code is: see itemRepos.
-  const asked = o.repo?.length ? o.repo.map((r) => path.resolve(r)) : null;
+  const asked = o.repo?.length ? uniquePaths(o.repo.map((r) => path.resolve(r))) : null;
   let dirs;
   if (o.item) dirs = [path.resolve(o.item)];
   else {
