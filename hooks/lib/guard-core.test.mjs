@@ -940,7 +940,7 @@ test('the shipped default config is log mode per guard plus the rules with no re
       'commit-guard': { mode: 'log', rules: enforced('workflow-phrase', 'secret-token', 'diff-secret-token', 'ai-attribution') },
       'install-gate': { mode: 'log', rules: enforced('install-unscanned', 'install-no-inventory', 'install-no-review', 'install-warn') },
       'codex-guard': { mode: 'enforce' },
-      'publish-guard': { mode: 'enforce', rules: { 'local-merge': 'log' } },
+      'publish-guard': { mode: 'enforce', rules: { 'local-merge': 'log', suite: 'log' } },
       'quota-guard': { mode: 'log' },
     },
     allow: [],
