@@ -113,6 +113,18 @@ node tools/daily/health-jobs.mjs doctor|liveness [--home <dir>]
 
 Test: `node --test tools/daily/health-jobs.test.mjs` (fake checks in a scratch checkout, scratch homes).
 
+## Report results
+`report-results.mjs` writes the schedule results of the weekly report (`F13`), the general report (`F14`) and the surprise audit (`F42`) when they end. `metrics.mjs week` and `surprise-audit.mjs sample` load it, from the Kaizen checkout only; the results go to the state folder of the user home. The runner starts none of the three.
+
+Only the scheduled run writes: `week` with none of `--from`, `--to`, `--split`; `sample` with none of `--item`, `--dry-run`, `--replay`, `--date`. Every other run and command writes nothing.
+- A run that ends with an error, or throws, is `failed` and the summary holds only its exit number (for the audit, an exit other than 0 and 4). The output and the exit of the command do not change. An option the audit does not know is found before its command, so it writes nothing; `week` with one is a weekly run that ended with exit 1.
+- Weekly report: `ok` names the `.md` file.
+- General report: a weekly run that ended with 0 also runs `factory-report` over each folder of the items root that is named `NNN - Name` and has a `STATUS.md`, with `--as-of` the end of the weekly window, `--split` its start and `--config` when given, into `GENERAL-REPORT-<date>.md` beside the weekly file. It reads the session history of the default Claude home, whatever `--claude-home` said. With no such folder, or a report that fails, `F14` is `failed`, the error goes to stderr and the exit of `week` stays 0. When the weekly run failed, `F14` is `failed` too.
+- Surprise audit: `ok` for exit 0, also with nothing to sample (the summary has the number of closed tasks); `found` for exit 4, with the ids of the promises under their threshold and the path of the report.
+- A result that cannot be written is one line on stderr, `schedule result <id> not written: <code>`, and changes no exit.
+
+Test: `node --test tools/daily/report-results.test.mjs` (real commands, scratch homes and made-up items).
+
 ## Run line
 Every run leaves one line in `<home>/.claude/kaizen/logs/runs.jsonl`, component `daily`: `ms`, `verdict` (`ok`, `failed`, `nothing-due`, `already-running`, `low-memory`, `memory-unknown`, `left-running`, `usage`, `error`) and `jobs` (`id`, `status`, `ms`).
 - `reason`, on the line of an `error`: the error code, or `an error with no code`.

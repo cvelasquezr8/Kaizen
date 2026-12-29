@@ -3,8 +3,8 @@
   "F67": { "name": "daily doctor", "every": "day", "graceHours": 48, "limitSeconds": 300, "kind": "job", "state": "built", "command": ["tools/daily/health-jobs.mjs", "doctor"] },
   "F68": { "name": "daily liveness check", "every": "day", "graceHours": 48, "limitSeconds": 300, "kind": "job", "state": "built", "command": ["tools/daily/health-jobs.mjs", "liveness"] },
   "F57": { "name": "daily sweep", "every": "day", "graceHours": 48, "limitSeconds": 300, "kind": "job", "state": "waits" },
-  "F13": { "name": "weekly report", "every": "week", "graceHours": 24, "kind": "report", "state": "waits" },
-  "F14": { "name": "general report", "every": "week", "graceHours": 24, "kind": "report", "state": "waits" },
-  "F42": { "name": "surprise audit", "every": "week", "graceHours": 24, "kind": "report", "state": "waits" },
+  "F13": { "name": "weekly report", "every": "week", "graceHours": 24, "kind": "report", "state": "built" },
+  "F14": { "name": "general report", "every": "week", "graceHours": 24, "kind": "report", "state": "built" },
+  "F42": { "name": "surprise audit", "every": "week", "graceHours": 24, "kind": "report", "state": "built" },
   "F06": { "name": "monthly review of rules", "every": "month", "graceHours": 24, "kind": "report", "state": "waits" }
 }

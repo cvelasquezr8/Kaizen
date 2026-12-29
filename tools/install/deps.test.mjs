@@ -1166,14 +1166,15 @@ test('release destination hard link is refused and the other name keeps its cont
 // ---- what the installed scripts import ----
 // The installer copies skills, agents, hooks and tools, so a script that imports from another folder of the repository starts
 // there and not in an install.
-// Copied, but they need the repository. week.mjs comes with the rest of tools/; the two daily scripts too, and they run from the
-// checkout only, by design (the hook, the installer and the README start them there), so what they load from checks/ is there.
-// No installed script may import them, except the guarded loads below.
-const REPO_ONLY = new Set(['kaizen/tools/metrics/week.mjs', 'kaizen/tools/daily/daily.mjs', 'kaizen/tools/daily/health-jobs.mjs']);
+// Copied, but they need the repository. week.mjs comes with the rest of tools/; the three daily scripts too, and they run from the
+// checkout only, by design (the hook, the installer, the README and the guarded loads start them there), so what they load from
+// checks/ is there. No installed script may import them, except the guarded loads below.
+const REPO_ONLY = new Set(['kaizen/tools/metrics/week.mjs', 'kaizen/tools/daily/daily.mjs', 'kaizen/tools/daily/health-jobs.mjs', 'kaizen/tools/daily/report-results.mjs']);
 // The `import()` loads let through, by caller and by target. Each caller loads them only when it can run them, or says that it
-// cannot: metrics.mjs checks first, and the installer reports the daily result it could not write.
+// cannot: metrics.mjs and surprise-audit.mjs check for checks/ first, and the installer reports the daily result it could not write.
 const GUARDED = new Map([
-  ['kaizen/tools/metrics/metrics.mjs', ['kaizen/tools/metrics/week.mjs']],
+  ['kaizen/tools/metrics/metrics.mjs', ['kaizen/tools/daily/report-results.mjs']],
+  ['kaizen/tools/surprise-audit/surprise-audit.mjs', ['kaizen/tools/daily/report-results.mjs']],
   ['kaizen/tools/install/install.mjs', ['kaizen/tools/daily/health-jobs.mjs', 'kaizen/checks/schedule.mjs']],
 ]);
 // The relative specifiers of a module: group 1 and 2 are static imports and re-exports, group 3 is `import()`.

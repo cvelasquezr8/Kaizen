@@ -80,7 +80,9 @@ function makeRoot() {
 }
 
 function cli(args, env = {}) {
-  const e = { ...process.env, KAIZEN_CODEX_BIN: fake, CODEX_HOME: path.join(tmp, 'home'), FAKE_LOG: path.join(tmp, 'calls.jsonl'), FAKE_MODE: 'ok', FAKE_OUT: PASS_OUT, ...env };
+  // A scratch home: a sample writes its schedule result there.
+  const user = path.join(tmp, 'user');
+  const e = { ...process.env, HOME: user, USERPROFILE: user, KAIZEN_CODEX_BIN: fake, CODEX_HOME: path.join(tmp, 'home'), FAKE_LOG: path.join(tmp, 'calls.jsonl'), FAKE_MODE: 'ok', FAKE_OUT: PASS_OUT, ...env };
   delete e.KAIZEN_CODEX_SECOND_HOME;
   delete e.KAIZEN_ITEMS_ROOT;
   // An inherited KAIZEN_SECOND_AUDITOR=critic would make the wrapper skip the fake codex (exit 3). Windows env names are
