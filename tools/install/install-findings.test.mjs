@@ -81,7 +81,7 @@ test('[F7] an upgrade removes a recorded hook that left the snippet, and its scr
   assert.match(r.out, /^remove kaizen\/hooks\/task-close-check\/task-close-check\.mjs$/m);
   assert.deepEqual(json(`${target}/settings.json`).hooks.Stop, SETTINGS.hooks.Stop);
   assert.ok(!fs.existsSync(`${target}/kaizen/hooks/task-close-check`));
-  assert.deepEqual(manifestOf(target).hooks.map((h) => h.event).sort(), ['InstructionsLoaded', 'PostToolUse', 'PostToolUse', 'PostToolUseFailure', 'PreCompact', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'SessionEnd', 'SubagentStop', 'SubagentStop', 'UserPromptSubmit']);
+  assert.deepEqual(manifestOf(target).hooks.map((h) => h.event).sort(), ['InstructionsLoaded', 'PostToolUse', 'PostToolUse', 'PostToolUseFailure', 'PreCompact', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'SessionEnd', 'SubagentStop', 'SubagentStop', 'UserPromptSubmit']);
   assert.ok(fs.existsSync(`${target}/kaizen/backups/${stamp(5)}/settings.json`));
 });
 
