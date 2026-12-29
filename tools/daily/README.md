@@ -45,6 +45,28 @@ A dead lock is replaced only under the guard file `runner.lock.takeover`, after 
 
 On Windows a job ends with its runner when that one is killed. What the job had started may live on, and the next run does not look for it.
 
+## Backup job
+`backup-job.mjs` is the daily backup (`F63`). It runs `tools/engram-backup` twice: `backup` into the folder of `KAIZEN_ENGRAM_BACKUP_DIR`, then `verify` of that file in the restore folder `kaizen-daily-restore` of the temp folder. The store is `ENGRAM_DATA_DIR` when set, else `.engram` of the home.
+
+```
+node tools/daily/backup-job.mjs [--home <dir>]
+node tools/daily/backup-job.mjs --check [--profiles] [--home <dir>]
+```
+- `ok` needs both steps and every removal. The summary has the size, how many proven backups stay and how many backups were removed.
+- The folder must be a full path outside the store. With no usable folder nothing is written and nothing is removed.
+- The restore folder holds a copy of the memory. It is removed before the run and after it, however the run ends. A link in its place is not followed: the job fails.
+- A backup that passed gets `<backup>.proof.json` beside it, one that failed its proof `<backup>.failed.json`: who made it (`kaizen-daily`), the file name, the SHA-256 and the time. A proof that did not start, or ended by a signal, leaves no mark. On Windows a proof ended by another process looks like a failed one and is marked so.
+- Only a file with a mark that agrees with its manifest is ever removed. Any other file of the folder is never touched.
+- After an `ok` it keeps the newest 14 proven backups and the oldest proven one of this month and of each of the 11 before (local time of `createdAt` in the manifest), and the backup of the run. The other proven ones are removed.
+- Of the failed ones only the newest stays, after a failed run too.
+- A removal takes the `.db`, then its manifest, then the mark, so a run that stops half way is finished by the next one. A removal that fails makes the run `failed` and names the file.
+- The old backups are not read again: one damaged after its proof still counts as proven.
+- The limit of 60 s is an assumption, not a measure. A backup killed at the limit leaves a `.partial` file, a copy of the memory, which this job never touches because it cannot prove who made it: delete it by hand. A backup killed before its mark stays for good too.
+- A run by hand takes no lock. Use `daily.mjs run --job F63` when a session may be running the job: two runs at once share the restore folder.
+- `--check` prints `BACKUP DIR OK` when the folder of the environment is set, is outside the store, and exists or can be made. It creates nothing. With `--profiles` the value is read from the `env` block of `.claude/settings.json` and `.claude-worker/settings.json` of the home: both must name the same folder, and the line is `BACKUP DIR OK 2`. Otherwise one line per problem and exit 1. No other value of a settings file is printed.
+
+Test: `node --test tools/daily/backup-job.test.mjs` (made-up stores, a fake engram binary and scratch homes).
+
 ## Run line
 Every run leaves one line in `<home>/.claude/kaizen/logs/runs.jsonl`, component `daily`: `ms`, `verdict` (`ok`, `failed`, `nothing-due`, `already-running`, `low-memory`, `memory-unknown`, `left-running`, `usage`, `error`) and `jobs` (`id`, `status`, `ms`). A log that cannot be written is noted on stderr and changes nothing else.
 
