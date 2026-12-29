@@ -1,4 +1,4 @@
-import { test } from 'node:test';
+import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -7,6 +7,12 @@ import path from 'node:path';
 import { folderDigest } from '../../tools/skill-scan/skill-scan.mjs';
 import { commonDirOf, itemDir, itemState, projectOf, readRegistry, storeDir } from './project-store.mjs';
 import { pathKey } from './written-repos.mjs';
+
+// The git of the fixtures reads no config of the user or of the machine: a global hook or setting there would run in them.
+const configHome = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-git-config-'));
+after(() => fs.rmSync(configHome, { recursive: true, force: true }));
+const GIT_CONFIG = { GIT_CONFIG_GLOBAL: path.join(configHome, 'gitconfig'), GIT_CONFIG_NOSYSTEM: '1' };
+fs.writeFileSync(GIT_CONFIG.GIT_CONFIG_GLOBAL, '');
 
 const onlyWindows = { skip: process.platform !== 'win32' && 'the WSL share and letter-case folding are Windows rules' };
 const NONE = { project: null };
@@ -29,7 +35,7 @@ function folder(...parts) {
 // A junction needs no special right on Windows; elsewhere the type is ignored and this is a plain link.
 const link = (target, at) => fs.symlinkSync(target, at, 'junction');
 
-const runGit = (dir, ...args) => spawnSync('git', ['-c', 'core.fsmonitor=false', '-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', ...args], { cwd: dir, encoding: 'utf8', env: Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k))) });
+const runGit = (dir, ...args) => spawnSync('git', ['-c', 'core.fsmonitor=false', '-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', ...args], { cwd: dir, encoding: 'utf8', env: { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k))), ...GIT_CONFIG } });
 function gitIn(dir, ...args) {
   const r = runGit(dir, ...args);
   assert.equal(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`);

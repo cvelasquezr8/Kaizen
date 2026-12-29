@@ -115,6 +115,9 @@ const rawCorpus = [
   ['sh', 'cmd /c "del /q x"', ['cmd /c <del /q x>', 'del /q x']],
   ['sh', 'cmd.exe /d /c rmdir /s /q x', ['cmd.exe /d /c rmdir /s /q x', 'rmdir /s /q x']],
   ['sh', 'cmd /k "dir"', ['cmd /k dir', 'dir']],
+  ['sh', 'cmd //c "del /q x"', ['cmd //c <del /q x>', 'del /q x']], // Git Bash rewrites a single /c as a path
+  ['sh', 'cmd.exe //K "dir"', ['cmd.exe //K dir', 'dir']],
+  ['sh', 'cmd ///c "del x"', ['cmd ///c <del x>']],
   ['powershell', 'cmd /c "del x"', ['cmd /c <del x>', 'del x']],
   // cmd dialect
   ['cmd', 'rd /s /q "<C>\\a b" & echo done', ['rd /s /q <<C>\\a b>', 'echo done']],

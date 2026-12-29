@@ -29,8 +29,12 @@ const junction = (target, at) => fs.symlinkSync(target, at, 'junction');
 const HOST = /^(KAIZEN_ROLE|KAIZEN_PANE|KAIZEN_GUARD_\w+|CLAUDE_CONFIG_DIR|GIT_\w+)$/i;
 const cleanEnv = (extra) => ({ ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !HOST.test(k))), ...extra });
 
+// The git of the fixtures reads no config of the user or of the machine: a global hook or setting there would run in them.
+const GIT_CONFIG = { GIT_CONFIG_GLOBAL: path.join(root, 'gitconfig'), GIT_CONFIG_NOSYSTEM: '1' };
+fs.writeFileSync(GIT_CONFIG.GIT_CONFIG_GLOBAL, '');
+
 const git = (cwd, ...args) => {
-  const r = spawnSync('git', ['-c', 'core.fsmonitor=false', '-c', 'user.name=x', '-c', 'user.email=x', '-c', 'commit.gpgsign=false', '-c', 'core.autocrlf=false', ...args], { cwd, encoding: 'utf8', env: cleanEnv({}) });
+  const r = spawnSync('git', ['-c', 'core.fsmonitor=false', '-c', 'user.name=x', '-c', 'user.email=x', '-c', 'commit.gpgsign=false', '-c', 'core.autocrlf=false', ...args], { cwd, encoding: 'utf8', env: cleanEnv(GIT_CONFIG) });
   assert.equal(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`);
   return r.stdout;
 };
@@ -188,6 +192,53 @@ describe('project', { concurrency: 8 }, () => {
     const { projects } = readRegistry(s.store);
     assert.deepEqual(projects[0].roots, [real]);
     for (const at of [real, alias, folder(real, 'in'), path.join(alias, 'in')]) assert.equal(projectOf(at, projects).project?.id, 'a', at);
+  });
+
+  test('link refuses another id for a recorded folder reached by another path, and knows it as the same one', async () => {
+    const s = scratch();
+    const old = await s.linked('a', 'old');
+    const moved = path.join(s.dir, 'new');
+    fs.renameSync(old, moved);
+    junction(moved, old);
+    for (const at of [old, moved]) await unchanged(s, () => s.run(['link', '--project', at, '--id', 'b']), /recorded for project a/, at);
+    assert.equal(ok(await s.run(['link', '--project', moved, '--id', 'a'])).out.trim(), `ALREADY LINKED a: ${moved}`);
+    ok(await s.add(moved, 'script', 'x', write(path.join(s.dir, 'x.sh'), CLEAN)));
+  });
+
+  test('link refuses another id for a folder whose name changed only in the case of a letter', onlyWindows, async () => {
+    const s = scratch();
+    const upper = await s.linked('a', '\u00d1and\u00fa');
+    const lower = path.join(s.dir, '\u00f1and\u00fa');
+    fs.renameSync(upper, lower);
+    await unchanged(s, () => s.run(['link', '--project', lower, '--id', 'b']), /recorded for project a/, 'letter case');
+  });
+
+  test('a recorded folder on another drive or share is never resolved', onlyWindows, async () => {
+    const s = scratch();
+    await s.linked();
+    const { projects } = s.registry();
+    write(path.join(s.store, 'registry.json'), JSON.stringify({ version: 1, projects: [...projects, { id: 'far', roots: ['Q:\\work'], gitDirs: ['Q:\\work\\.git'], items: [] }] }));
+    // Stands in for a server that is not there: a look at it is noted, so no server is ever tried. It is noted and not thrown, since a
+    // failed look is taken for a folder that cannot be told.
+    const log = path.join(s.dir, 'far.log');
+    const preload = `for (const [holder, name] of [[fs.realpathSync, 'native'], [fs, 'lstatSync'], [fs, 'statSync']]) {
+      const real = holder[name];
+      holder[name] = function (p, ...rest) { if (/^q:/i.test(String(p))) fs.appendFileSync(${JSON.stringify(log)}, name + ' ' + p + '\\n'); return real.call(this, p, ...rest); };
+    }`;
+    const at = folder(s.dir, 'near');
+    ok(await s.run(['link', '--project', at, '--id', 'b'], { preload }));
+    ok(await s.add(at, 'script', 'x', write(path.join(s.dir, 'x.sh'), CLEAN), [], { preload }));
+    assert.ok(!fs.existsSync(log), fs.existsSync(log) ? fs.readFileSync(log, 'utf8') : '');
+  });
+
+  test('link says when a .git is there and gives no git folder, and still links', async () => {
+    const s = scratch();
+    const at = folder(s.dir, 'p');
+    write(path.join(at, '.git'), 'gitdir: nowhere\n');
+    const note = ', no git folder recorded (a submodule or a damaged .git), so its worktrees are not part of the project';
+    assert.equal(ok(await s.run(['link', '--project', at, '--id', 'a'])).out.trim(), `LINKED a: ${at}${note}`);
+    assert.equal(ok(await s.run(['link', '--project', at, '--id', 'a'])).out.trim(), `ALREADY LINKED a: ${at}${note}`);
+    assert.deepEqual(s.registry().projects[0].gitDirs, []);
   });
 
   test('link refuses a folder that is not there, one of another project, and one that holds the user home or the store', async () => {
@@ -422,6 +473,105 @@ describe('project', { concurrency: 8 }, () => {
     }
   });
 
+  test('a source file that may hold secrets is refused before anything opens it', async () => {
+    const s = scratch();
+    const project = await s.linked();
+    let n = 0;
+    const skillWith = (file) => s.from(`with-${++n}`, { 'SKILL.md': SKILL, [file]: 'not-a-real-secret\n' });
+    for (const file of ['.env', 'keys/server.key', '.ssh/config']) {
+      await unchanged(s, () => s.add(project, 'skill', 'notes', skillWith(file), [], { preload: untouchable(path.basename(file)) }), /may hold secrets.*take it out of the source/, file);
+    }
+    const alone = write(path.join(s.dir, 'alone', '.env'), 'not-a-real-secret\n');
+    await unchanged(s, () => s.add(project, 'script', 'conf', alone, [], { preload: untouchable('.env') }), /may hold secrets/, 'the single file');
+    const inside = write(path.join(s.dir, 'from', '.ssh', 'tool.sh'), CLEAN);
+    const alias = path.join(s.dir, 'plain-name');
+    junction(path.dirname(inside), alias);
+    await unchanged(s, () => s.add(project, 'script', 'tool', path.join(alias, 'tool.sh')), /may hold secrets/, 'through a link');
+    ok(await s.add(project, 'script', 'x', s.from('example', { 'x.sh': CLEAN, '.env.example': CLEAN })));
+  });
+
+  test('a file with a NUL byte is refused, and size is judged again on the bytes read', async () => {
+    const s = scratch();
+    const project = await s.linked();
+    const utf16 = s.from('u', { 'x.ps1': '' });
+    fs.writeFileSync(path.join(utf16, 'x.ps1'), Buffer.from('\uFEFFWrite-Output 1\n', 'utf16le'));
+    await unchanged(s, () => s.add(project, 'script', 'x', utf16), /x\.ps1 holds a NUL byte.*UTF-8/, 'UTF-16');
+    // The file grows after its size was looked at.
+    const grown = `const read = fs.readFileSync;
+      fs.readFileSync = function (p, ...rest) { return String(p).endsWith('growing.sh') ? Buffer.alloc(1024 * 1024 + 1, 'a') : read.call(this, p, ...rest); };`;
+    const growing = write(path.join(s.dir, 'growing.sh'), CLEAN);
+    await unchanged(s, () => s.add(project, 'script', 'growing', growing, [], { preload: grown }), /more than 1 MB/, 'grown');
+  });
+
+  test('--from that names an alternate stream is refused', onlyWindows, async () => {
+    const s = scratch();
+    const project = await s.linked();
+    const from = write(path.join(s.dir, 'x.sh'), CLEAN);
+    fs.writeFileSync(`${from}:s`, CRITICAL);
+    await unchanged(s, () => s.add(project, 'script', 'x', `${from}:s`), /alternate stream/, 'a stream');
+  });
+
+  test('--matcher holds no token and is *, empty or a regular expression', async () => {
+    const s = scratch();
+    const project = await s.linked();
+    const from = write(path.join(s.dir, 'x.mjs'), CLEAN);
+    const token = ['sk', 'abcdefghijklmnopqrstuvwxyz'].join('-'); // a key-shaped value that is not a real key
+    const r = await unchanged(s, () => s.add(project, 'hook', 'x', from, ['--matcher', token]), /--matcher holds what looks like a token/, 'token');
+    assert.ok(!`${r.out}${r.err}`.includes(token));
+    const before = snapshot(s.store);
+    for (const matcher of ['[', '(a', 'a)', '**']) usage(await s.add(project, 'hook', 'x', from, ['--matcher', matcher]), /--matcher is \*, empty or a regular expression/);
+    assert.deepEqual(snapshot(s.store), before);
+    for (const matcher of ['*', '', 'Write|Edit', '^mcp__.*']) {
+      ok(await s.add(project, 'hook', 'x', from, ['--matcher', matcher]));
+      assert.equal(s.item('x').matcher, matcher);
+    }
+  });
+
+  test('add is refused when a session in that folder would get another project', async () => {
+    const s = scratch();
+    const repo = repository(path.join(s.dir, 'repo'));
+    ok(await s.run(['link', '--project', repo, '--id', 'a']));
+    const outer = await s.linked('z', 'outer');
+    const wt = path.join(outer, 'wt');
+    git(repo, 'worktree', 'add', '-q', '--detach', wt);
+    const from = write(path.join(s.dir, 'x.sh'), CLEAN);
+    await unchanged(s, () => s.add(wt, 'script', 'x', from), /a session in .*wt gets project z, not a.*link --project .* --id a/, 'inside z');
+    ok(await s.run(['link', '--project', wt, '--id', 'a']));
+    ok(await s.add(wt, 'script', 'x', from));
+  });
+
+  test('the scan leaves no receipt in the repository of a project the tool is installed in', async () => {
+    const s = scratch();
+    const project = repository(path.join(s.dir, 'p'));
+    const home = path.join(project, '.claude', 'kaizen');
+    for (const part of ['hooks', 'tools']) fs.cpSync(path.join(source, part), path.join(home, part), { recursive: true });
+    write(path.join(home, 'manifest.json'), '{}'); // what tells an installed copy that its own folder is the guard home
+    git(project, 'add', '-A');
+    git(project, 'commit', '-q', '-m', 'installed');
+    const script = path.join(home, 'tools', 'project', 'project.mjs');
+    const env = { KAIZEN_GUARD_HOME: undefined };
+    ok(await s.run(['link', '--project', project, '--id', 'a'], { script, env }));
+    ok(await s.add(project, 'skill', 'notes', s.from('k', { 'SKILL.md': SKILL }), [], { script, env }));
+    assert.equal(git(project, 'status', '--porcelain', '--untracked-files=all'), '');
+    assert.deepEqual(fs.readdirSync(path.join(s.store, '.work')), []);
+  });
+
+  test('the scan gets its own guard home for one call, and the environment is put back, also after an error', async (t) => {
+    const s = scratch();
+    const { scanUnder } = await import('./project.mjs');
+    const before = process.env.KAIZEN_GUARD_HOME;
+    t.after(() => { if (before === undefined) delete process.env.KAIZEN_GUARD_HOME; else process.env.KAIZEN_GUARD_HOME = before; });
+    const home = path.join(s.dir, 'scan-home');
+    for (const value of [undefined, path.join(s.dir, 'mine')]) {
+      if (value === undefined) delete process.env.KAIZEN_GUARD_HOME; else process.env.KAIZEN_GUARD_HOME = value;
+      assert.equal(scanUnder(home, s.from('k', { 'SKILL.md': SKILL })), 0);
+      assert.equal(process.env.KAIZEN_GUARD_HOME, value);
+      assert.ok(!fs.existsSync(home));
+      assert.throws(() => scanUnder(home, path.join(s.dir, 'none')), /cannot scan/);
+      assert.equal(process.env.KAIZEN_GUARD_HOME, value);
+    }
+  });
+
   test('at most 100 files and 1 MB are stored for one item', async () => {
     const s = scratch();
     const project = await s.linked();
@@ -514,6 +664,75 @@ describe('project', { concurrency: 8 }, () => {
     assert.equal(s.state('x'), 'ok');
   });
 
+  test('a swap that fails after the old folder was set aside puts it back and records nothing', async () => {
+    const s = scratch();
+    const project = await s.linked();
+    ok(await s.add(project, 'script', 'x', s.from('old', { 'x.sh': CLEAN })));
+    const preload = `const rename = fs.renameSync;
+      fs.renameSync = (from, to) => { if (/[\\\\/]add-[^\\\\/.]+$/.test(String(from))) throw Object.assign(new Error('no swap'), { code: 'EXDEV' }); return rename(from, to); };`;
+    await unchanged(s, () => s.add(project, 'script', 'x', s.from('new', { 'x.sh': 'Other prose.\n' }), [], { preload }), /no swap/, 'a replaced item');
+    await unchanged(s, () => s.add(project, 'skill', 'notes', s.from('k', { 'SKILL.md': SKILL }), [], { preload }), /no swap/, 'a first add');
+    assert.equal(s.state('x'), 'ok');
+  });
+
+  test('links and removes at the same time lose no change', async () => {
+    const s = scratch();
+    const preload = `const read = fs.readFileSync;
+      fs.readFileSync = function (p, ...rest) {
+        const out = read.call(this, p, ...rest);
+        if (String(p).endsWith('registry.json')) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
+        return out;
+      };`;
+    const project = await s.linked();
+    const ids = ['b', 'c', 'd'];
+    (await Promise.all(ids.map((id) => s.run(['link', '--project', folder(s.dir, id), '--id', id], { preload })))).forEach(ok);
+    assert.deepEqual(s.registry().projects.map((p) => p.id).sort(), ['a', ...ids]);
+    const names = ['one', 'two', 'three'];
+    for (const n of names) ok(await s.add(project, 'script', n, write(path.join(s.dir, `${n}.sh`), CLEAN)));
+    (await Promise.all(names.map((n) => s.run(['remove', '--id', 'a', '--name', n], { preload })))).forEach(ok);
+    assert.deepEqual(s.registry().projects.find((p) => p.id === 'a').items, []);
+  });
+
+  test('a store whose named path is in a git tree is refused, also when .claude leads out of that tree', async () => {
+    const s = scratch();
+    repository(s.home);
+    junction(folder(s.dir, 'away'), path.join(s.home, '.claude'));
+    const at = folder(s.dir, 'p');
+    const before = snapshot(s.dir);
+    refused(await s.run(['link', '--project', at, '--id', 'a']), /git tree/);
+    assert.deepEqual(snapshot(s.dir), before);
+  });
+
+  test('a store that cannot be resolved is refused', async () => {
+    const s = scratch();
+    const away = folder(s.dir, 'away');
+    junction(away, path.join(s.home, '.claude'));
+    fs.rmdirSync(away);
+    refused(await s.run(['link', '--project', folder(s.dir, 'p'), '--id', 'a']), /cannot be resolved/);
+  });
+
+  test('a lock held by another writer refuses in one line and changes nothing', async () => {
+    const s = scratch();
+    await s.linked();
+    write(path.join(s.store, '.work', 'queue.lock'), `${process.pid}.00000000`);
+    await unchanged(s, () => s.run(['link', '--project', folder(s.dir, 'more'), '--id', 'a']), /another write holds the lock.*again/, 'link');
+  });
+
+  test('the command started through a link runs', async () => {
+    const s = scratch();
+    const alias = path.join(s.dir, 'tool');
+    junction(path.dirname(tool), alias);
+    assert.match(ok(await s.run(['list'], { script: path.join(alias, 'project.mjs') })).out, /no project store yet/);
+  });
+
+  test('add refuses a folder that a registry gives to two projects', async () => {
+    const s = scratch();
+    const at = await s.linked();
+    const { projects } = s.registry();
+    fs.writeFileSync(path.join(s.store, 'registry.json'), JSON.stringify({ version: 1, projects: [...projects, { ...projects[0], id: 'b' }] }));
+    await unchanged(s, () => s.add(at, 'script', 'x', write(path.join(s.dir, 'x.sh'), CLEAN)), /recorded for projects a and b/, 'two');
+  });
+
   test('no registry the reader refuses is ever written', async () => {
     const s = scratch();
     const { writeRegistry } = await import('./project.mjs');
@@ -521,6 +740,47 @@ describe('project', { concurrency: 8 }, () => {
     const project = { id: 'a', roots: ['relative'], gitDirs: [], items: [] };
     assert.throws(() => writeRegistry(s.store, [project]), /projects\[0\]\.roots/);
     assert.deepEqual(fs.readdirSync(s.store), []);
+  });
+
+  test('no folder of the store that a write uses is a link or holds a .git', async () => {
+    const s = scratch();
+    const project = await s.linked();
+    const from = write(path.join(s.dir, 'x.sh'), CLEAN);
+    ok(await s.add(project, 'script', 'x', from));
+    const away = repository(path.join(s.dir, 'away'));
+    const before = snapshot(away);
+    const add = () => s.add(project, 'script', 'y', from);
+    const remove = () => s.run(['remove', '--id', 'a', '--name', 'x']);
+    const link = () => s.run(['link', '--project', folder(s.dir, 'more'), '--id', 'a']);
+    for (const [part, writers] of [['.work', [add, remove, link]], ['a', [add, remove]], [path.join('a', 'scripts'), [add, remove]]]) {
+      const at = path.join(s.store, part);
+      folder(at, '.git');
+      for (const writer of writers) await unchanged(s, writer, /holds a \.git/, `${part} with a .git`);
+      fs.rmdirSync(path.join(at, '.git'));
+      const kept = path.join(s.dir, 'kept');
+      fs.renameSync(at, kept);
+      junction(away, at);
+      for (const writer of writers) await unchanged(s, writer, /is a link/, `${part} as a link`);
+      assert.deepEqual(snapshot(away), before, `${part}: something was written through the link`);
+      fs.rmdirSync(at);
+      fs.renameSync(kept, at);
+    }
+    ok(await add());
+  });
+
+  test('when a write and its undo both fail, both errors and the folder of the old version are named', async () => {
+    const s = scratch();
+    const project = await s.linked();
+    ok(await s.add(project, 'script', 'x', s.from('old', { 'x.sh': CLEAN })));
+    const preload = `const rename = fs.renameSync;
+      fs.renameSync = (from, to) => {
+        if (String(to).endsWith('registry.json')) throw new Error('disk full');
+        if (String(from).endsWith('.old')) throw Object.assign(new Error('rename back refused'), { code: 'EPERM' });
+        return rename(from, to);
+      };`;
+    const r = refused(await s.add(project, 'script', 'x', s.from('new', { 'x.sh': 'Other prose.\n' }), [], { preload }), /disk full.*undoing it failed too.*rename back refused.*the old version is in /);
+    const old = /the old version is in (\S+\.old)/.exec(r.err)?.[1];
+    assert.equal(fs.readFileSync(path.join(old, 'x.sh'), 'utf8'), CLEAN, r.err);
   });
 
   // ---- remove and list ----
@@ -700,6 +960,132 @@ describe('project', { concurrency: 8 }, () => {
     assert.deepEqual([snapshot(s.store), snapshot(repo)], before, 'check writes nothing');
   });
 
+  test('check names a copy git holds in its index when the file in the working tree was edited or emptied since', async () => {
+    for (const now of ['edited since\n', '']) {
+      const { repo, lf, check } = await withSkill();
+      write(path.join(repo, 'copy.md'), lf);
+      git(repo, 'add', 'copy.md');
+      write(path.join(repo, 'copy.md'), now);
+      const r = await check();
+      assert.equal(r.status, 1, r.out);
+      assert.match(r.out, hit('SKILL.md', 'copy.md'));
+      assert.equal(r.out.trim().split('\n').length, 1, r.out);
+    }
+  });
+
+  test('check also compares the file on disk when it differs from the index', async () => {
+    const { repo, lf, check } = await withSkill();
+    write(path.join(repo, 'copy.md'), 'something else\n');
+    git(repo, 'add', 'copy.md');
+    write(path.join(repo, 'copy.md'), lf);
+    assert.match((await check()).out, hit('SKILL.md', 'copy.md'));
+  });
+
+  // Notes what the child starts, and what it sends to each git.
+  const noteGit = (log) => `import cp from 'node:child_process';
+    import { syncBuiltinESMExports } from 'node:module';
+    const real = cp.spawnSync;
+    cp.spawnSync = (program, args, options) => { fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ args: args.join(' '), input: String(options?.input ?? '') }) + '\\n'); return real(program, args, options); };
+    syncBuiltinESMExports();`;
+  const noted = (log) => fs.readFileSync(log, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+
+  test('check starts the same few git calls however many files are missing, and one when nothing is stored', async () => {
+    const { s, repo, check } = await withSkill();
+    for (let i = 0; i < 4; i++) write(path.join(repo, `f${i}.txt`), `file ${i}\n`);
+    git(repo, 'add', '.');
+    for (let i = 0; i < 4; i++) fs.rmSync(path.join(repo, `f${i}.txt`));
+    const log = path.join(s.dir, 'git.log');
+    assert.equal(ok(await check(repo, { preload: noteGit(log) })).out.trim(), 'PROJECT STORE CLEAN');
+    assert.equal(noted(log).filter((c) => /cat-file --batch$/.test(c.args)).length, 1);
+    assert.equal(noted(log).filter((c) => /cat-file (?!--batch)/.test(c.args)).length, 0);
+    assert.ok(noted(log).length <= 4, fs.readFileSync(log, 'utf8'));
+    const none = scratch();
+    const empty = path.join(none.dir, 'git.log');
+    assert.equal(ok(await none.run(['check', '--repo', repo], { preload: noteGit(empty) })).out.trim(), 'PROJECT STORE CLEAN');
+    assert.deepEqual(noted(empty).map((c) => /rev-parse/.test(c.args)), [true]);
+  });
+
+  test('check leaves a tracked file that may hold secrets unread, on disk and in the index, and says how many', async () => {
+    const { s, repo, lf, check } = await withSkill();
+    // The same bytes as a stored file: read, they would be a hit.
+    write(path.join(repo, '.env'), lf);
+    write(path.join(repo, 'deploy', 'server.key'), lf);
+    git(repo, 'add', '-f', '.');
+    const blob = git(repo, 'rev-parse', ':.env').trim();
+    const log = path.join(s.dir, 'git.log');
+    const preload = `${noteGit(log)}\n${untouchable('.env')}`;
+    const r = ok(await check(repo, { preload }));
+    assert.deepEqual(r.out.trim().split('\n'), ['not compared: 2 tracked files that may hold secrets', 'PROJECT STORE CLEAN']);
+    assert.ok(!noted(log).some((c) => c.input.includes(blob)), 'the blob of a secret file was asked for');
+    write(path.join(repo, 'copy.md'), lf);
+    git(repo, 'add', 'copy.md');
+    const found = await check();
+    assert.equal(found.status, 1, found.err);
+    assert.match(found.out, /^not compared: 2 tracked files/);
+    assert.match(found.out, hit('SKILL.md', 'copy.md'));
+  });
+
+  test('check is not clean when git has lost the object of a tracked file', async () => {
+    const { repo, check } = await withSkill();
+    write(path.join(repo, 'lost.md'), 'some words\n');
+    git(repo, 'add', 'lost.md');
+    const blob = git(repo, 'rev-parse', ':lost.md').trim();
+    fs.rmSync(path.join(repo, '.git', 'objects', blob.slice(0, 2), blob.slice(2)), { force: true });
+    const r = await check();
+    refused(r, new RegExp(`git has no object ${blob} .*nothing was compared`));
+    assert.ok(!r.out.includes('CLEAN'));
+  });
+
+  test('check is not clean while a stored item is not as it was recorded', async () => {
+    const changes = {
+      'edited by hand': ['changed', (at) => fs.appendFileSync(path.join(at, 'SKILL.md'), 'by hand\n')],
+      'emptied': ['changed', (at) => fs.writeFileSync(path.join(at, 'SKILL.md'), '')],
+      'a folder turned into a link': ['link', (at, s) => { fs.renameSync(path.join(at, 'ref'), path.join(s.dir, 'ref')); junction(path.join(s.dir, 'ref'), path.join(at, 'ref')); }],
+      'gone': ['missing', (at) => fs.rmSync(at, { recursive: true })],
+    };
+    for (const [label, [state, change]] of Object.entries(changes)) {
+      const { s, repo, lf, check } = await withSkill();
+      write(path.join(repo, 'copy.md'), lf);
+      git(repo, 'add', 'copy.md');
+      change(path.join(s.store, 'a', 'skills', 'notes'), s);
+      const r = await check();
+      refused(r, new RegExp(`project a: skill notes is ${state}, so nothing was compared; add it again or remove it`));
+      assert.ok(!r.out.includes('CLEAN'), label);
+    }
+  });
+
+  test('check compares every item of every project, and names each stored file that has the content', async () => {
+    const s = scratch();
+    const a = await s.linked('a');
+    const b = await s.linked('b');
+    ok(await s.add(a, 'skill', 'notes', s.from('k', { 'SKILL.md': SKILL })));
+    ok(await s.add(a, 'hook', 'lint', write(path.join(s.dir, 'x.mjs'), 'export const x = 1;\n')));
+    ok(await s.add(a, 'script', 'build', write(path.join(s.dir, 'x.sh'), 'echo same\n')));
+    ok(await s.add(b, 'script', 'ship', write(path.join(s.dir, 'y.sh'), 'echo same\n')));
+    const repo = repository(path.join(s.dir, 'repo'));
+    write(path.join(repo, 'h.mjs'), 'export const x = 1;\r\n');
+    write(path.join(repo, 's.sh'), 'echo same\r\n');
+    git(repo, 'add', '.');
+    const r = await s.run(['check', '--repo', repo]);
+    assert.equal(r.status, 1, r.err);
+    assert.deepEqual(r.out.trim().split('\n').map((l) => /^PROJECT STORE HIT (.*); take/.exec(l)?.[1]), [
+      'a: hook lint, file lint.mjs, is tracked as h.mjs',
+      'a: script build, file build.sh, is tracked as s.sh',
+      'b: script ship, file ship.sh, is tracked as s.sh',
+    ]);
+  });
+
+  test('check asks the repository it was given, whatever git variables the caller has', async () => {
+    const { repo, lf, check } = await withSkill();
+    write(path.join(repo, 'copy.md'), lf);
+    git(repo, 'add', 'copy.md');
+    for (const name of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE']) {
+      const r = await check(repo, { env: { [name]: path.join(repo, 'nowhere') } });
+      assert.equal(r.status, 1, `${name}: ${r.out}${r.err}`);
+      assert.match(r.out, hit('SKILL.md', 'copy.md'), name);
+    }
+  });
+
   test('check does not open a tracked file of size 0', async () => {
     const { repo, check } = await withSkill();
     write(path.join(repo, 'void.txt'), '');
@@ -736,7 +1122,7 @@ describe('project', { concurrency: 8 }, () => {
     refused(await check(path.join(s.dir, 'none')), /git could not read/);
     fs.rmSync(path.join(s.store, 'a', 'skills', 'notes', 'ref', 'a.md'));
     const broken = await check(repo);
-    refused(broken, /cannot read .*a\.md.*remove/);
+    refused(broken, /project a: skill notes is changed, so nothing was compared; add it again or remove it/);
     assert.ok(!broken.out.includes('CLEAN'));
   });
 });

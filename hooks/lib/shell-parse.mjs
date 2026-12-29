@@ -605,7 +605,7 @@ function unwrap({ argv, name, heredocs }, out) {
     return [];
   }
   if (name === 'cmd') {
-    const i = args.findIndex((a) => /^\/[ck]$/i.test(a));
+    const i = args.findIndex((a) => /^\/{1,2}[ck]$/i.test(a)); // Git Bash writes //c, since it rewrites a single /c as a path
     return i < 0 ? [] : [{ text: args.slice(i + 1).join(' '), shell: 'cmd' }];
   }
   if (name === 'find') {

@@ -9,6 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import { sensitiveKind } from '../../hooks/lib/path-policy.mjs';
 import { EVENTS, NAME, TYPES, commonDirOf, folderKey, formProblem, itemDir, itemState, projectOf, readRegistry, realPath, storeDir } from '../../hooks/lib/project-store.mjs';
 import { tokenClass } from '../../hooks/lib/token-shapes.mjs';
 import { workerPane } from '../../hooks/lib/worker-role.mjs';
@@ -37,6 +38,10 @@ const key = (p) => folderKey(path.resolve(p));
 const trimmed = (p) => p.replace(/[\\/]+$/, '');
 const same = (a, b) => key(a) === key(b);
 const within = (p, folder) => same(p, folder) || key(p).startsWith(`${trimmed(key(folder))}${path.sep}`);
+const volume = (p) => path.parse(key(p)).root;
+// Whether a recorded folder is this one, a real path: as written, or where the recorded one leads (it was moved and left a link, or
+// renamed). One on another drive or share is not resolved: a server that is not there would stall the call.
+const isFolder = (known, folder) => same(known, folder) || (volume(known) === volume(folder) && same(realPath(known) ?? known, folder));
 
 // ---- what every command reads ----
 
@@ -99,12 +104,13 @@ export function writeRegistry(store, projects) {
   writeAtomic(path.join(store, 'registry.json'), data);
 }
 
-// Nothing is written or deleted through a link below the store: it could lead anywhere.
-function noLinkAbove(store, dir) {
-  let at = store;
-  for (const part of path.relative(store, path.dirname(dir)).split(path.sep)) {
-    at = path.join(at, part);
+// One look at the folders of the store that a write uses, before anything is written there: a link could lead anywhere, and a `.git`
+// would make what is stored there one commit away from an upload.
+function checkFolders(store, id, type) {
+  for (const part of ['.work', id, type && path.join(id, `${type}s`)].filter(Boolean)) {
+    const at = path.join(store, part);
     if (present(at)?.isSymbolicLink()) throw new Refused(`${at} is a link, and nothing is written or deleted through one; remove the link by hand`);
+    if (present(path.join(at, '.git'))) throw new Refused(`${at} holds a .git, so what is stored there could be uploaded; take that .git away first`);
   }
 }
 
@@ -139,40 +145,57 @@ function link({ project: dir, id }) {
   const why = rootRefusal(folder, folderAt(os.homedir()), realPath(store));
   if (why) throw new Refused(`${folder} ${why}; link the folder of the project itself`);
   const gitDir = gitFolderOf(folder);
+  const note = !gitDir && present(path.join(folder, '.git')) ? ', no git folder recorded (a submodule or a damaged .git), so its worktrees are not part of the project' : '';
+  checkFolders(store);
   locked(store, () => {
     const projects = projectsIn(store);
     // Two projects that record one folder both match it, and then neither is used.
-    const other = projects.find((p) => p.id !== id && [...p.roots, ...p.gitDirs].some((known) => same(known, folder) || (gitDir && same(known, gitDir))));
+    const other = projects.find((p) => p.id !== id && [...p.roots, ...p.gitDirs].some((known) => isFolder(known, folder) || (gitDir && isFolder(known, gitDir))));
     if (other) throw new Refused(`${folder} or its git folder is recorded for project ${other.id}; use --id ${other.id}, or remove that project first`);
     let project = projects.find((p) => p.id === id);
-    const newRoot = !project?.roots.some((root) => same(root, folder));
-    const newGitDir = gitDir && !project?.gitDirs.some((known) => same(known, gitDir)); // also a repository made since the first link
-    if (!newRoot && !newGitDir) return console.log(`ALREADY LINKED ${id}: ${folder}`);
+    const newRoot = !project?.roots.some((root) => isFolder(root, folder));
+    const newGitDir = gitDir && !project?.gitDirs.some((known) => isFolder(known, gitDir)); // also a repository made since the first link
+    if (!newRoot && !newGitDir) return console.log(`ALREADY LINKED ${id}: ${folder}${note}`);
     if (!project) projects.push(project = { id, roots: [], gitDirs: [], items: [] });
     if (newRoot) project.roots.push(folder);
     if (newGitDir) project.gitDirs.push(gitDir);
     writeRegistry(store, projects);
-    console.log(`LINKED ${id}: ${folder}${gitDir ? `, git folder ${gitDir}` : ''}`);
+    console.log(`LINKED ${id}: ${folder}${gitDir ? `, git folder ${gitDir}` : note}`);
   });
 }
 
 // ---- add ----
 
-// The project `add` may write to: this folder is one of its roots, or has its common git folder. Being inside a root is not enough.
+// The line that registers a folder, for a refusal to print.
+const linkLine = (folder, id) => `node "${self.replace(/\\/g, '/')}" link --project "${folder}" --id ${id}`;
+
+// The project `add` may write to: this folder is one of its roots, or has its common git folder. Being inside a root is not enough, and
+// a session in the folder must get that same project.
 function projectAt(projects, folder) {
   const gitDir = gitFolderOf(folder);
-  let hits = projects.filter((p) => p.roots.some((root) => same(root, folder)));
-  if (!hits.length && gitDir) hits = projects.filter((p) => p.gitDirs.some((known) => same(known, gitDir)));
-  if (hits.length === 1) return hits[0];
-  if (hits.length) throw new Refused(`${folder} is recorded for projects ${hits.map((p) => p.id).join(' and ')}; remove all but one`);
-  const outer = projectOf(folder, projects).project;
-  const inside = outer ? ` (it lies inside project ${outer.id}, which takes nothing from here by itself)` : '';
-  throw new Refused(`${folder} is not a folder of a project${inside}; link it first: node "${self.replace(/\\/g, '/')}" link --project "${folder}" --id ${outer?.id ?? '<id>'}`);
+  let hits = projects.filter((p) => p.roots.some((root) => isFolder(root, folder)));
+  if (!hits.length && gitDir) hits = projects.filter((p) => p.gitDirs.some((known) => isFolder(known, gitDir)));
+  if (hits.length > 1) throw new Refused(`${folder} is recorded for projects ${hits.map((p) => p.id).join(' and ')}; remove all but one`);
+  const reader = projectOf(folder, projects).project;
+  if (!hits.length) {
+    const inside = reader ? ` (it lies inside project ${reader.id}, which takes nothing from here by itself)` : '';
+    throw new Refused(`${folder} is not a folder of a project${inside}; link it first: ${linkLine(folder, reader?.id ?? '<id>')}`);
+  }
+  const [project] = hits;
+  if (reader && reader.id !== project.id) {
+    throw new Refused(`a session in ${folder} gets project ${reader.id}, not ${project.id}, so what is added would not apply there; link the folder itself: ${linkLine(folder, project.id)}`);
+  }
+  return project;
 }
 
-// The files of a source, [{ full, rel }]; the source itself has the rel ''. Links, anything named .git and empty files are refused, and
-// count and size are judged before a byte is read, so a huge tree is never read. A named pipe on the WSL share shows as a plain file of
-// size 0, and opening one stops the share for every session: so no file of size 0 is ever opened.
+// Why a source file may hold secrets, or null: by its name, and by where it lies once the links above it are followed. The file
+// itself is not touched.
+const secretKind = (file) => sensitiveKind(file, { real: false })
+  ?? sensitiveKind(path.join(fs.realpathSync.native(path.dirname(file)), path.basename(file)), { real: false });
+
+// The files of a source, [{ full, rel }]; the source itself has the rel ''. Links, anything named .git, files that may hold secrets and
+// empty files are refused, and count and size are judged before a byte is read, so a huge tree is never read. A named pipe on the WSL
+// share shows as a plain file of size 0, and opening one stops the share for every session: so no file of size 0 is ever opened.
 function sourceFiles(from, store) {
   if (!present(from)) throw new Refused(`there is no ${from}; give the file or folder to store`);
   const files = [];
@@ -183,6 +206,8 @@ function sourceFiles(from, store) {
     if (stat.isSymbolicLink()) throw new Refused(`${full} is a link; put the file or folder itself there`);
     if (stat.isDirectory()) return fs.readdirSync(full).forEach((name) => visit(path.join(full, name), rel ? `${rel}/${name}` : name));
     if (!stat.isFile()) throw new Refused(`${full} is not a plain file; take it out of the source`);
+    const kind = secretKind(full);
+    if (kind) throw new Refused(`${full} may hold secrets (${kind}); it is not read or stored, take it out of the source`);
     if (!stat.size) throw new Refused(`${full} is empty; an empty file is never opened, take it out of the source`);
     files.push({ full, rel });
     bytes += stat.size;
@@ -218,19 +243,38 @@ const described = (text) => {
   return ['name', 'description'].every((field) => new RegExp(`^${field}:[ \\t]*(?:\\r?\\n[ \\t]+)?\\S`, 'm').test(head));
 };
 
+// The scanner keeps a receipt under the guard home, which with a project-scope install is inside the repository of that project. For
+// this one call it gets a guard home of its own, `home`, removed with the receipt.
+export function scanUnder(home, folder) {
+  const before = process.env.KAIZEN_GUARD_HOME;
+  process.env.KAIZEN_GUARD_HOME = home;
+  try {
+    return skillScan(['scan', folder]);
+  } finally {
+    if (before === undefined) delete process.env.KAIZEN_GUARD_HOME;
+    else process.env.KAIZEN_GUARD_HOME = before;
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+}
+
 // Copies the source into `stage` as bytes, one file at a time (a file copy would carry alternate streams), and judges the copy: that is
 // what would run. Returns the digest of the copy.
 function copyIn(stage, type, from, files) {
+  let total = 0;
   for (const { full, rel } of files) {
+    const bytes = fs.readFileSync(full);
+    total += bytes.length; // judged again on what was read: a file can grow after its size was looked at
+    if (total > MAX_BYTES) throw new Refused(`${from} holds more than 1 MB; store less`);
+    if (bytes.includes(0)) throw new Refused(`${full} holds a NUL byte (UTF-16 or binary), which the scanner cannot read; save it as UTF-8 or take it out`);
     fs.mkdirSync(path.dirname(path.join(stage, rel)), { recursive: true });
-    fs.writeFileSync(path.join(stage, rel), fs.readFileSync(full));
+    fs.writeFileSync(path.join(stage, rel), bytes);
   }
   const digest = folderDigest(stage);
   // Also catches a file that changed meanwhile, and two names that Windows joins.
   const matches = fs.statSync(from).isDirectory() ? folderDigest(from) === digest : fs.readFileSync(from).equals(fs.readFileSync(path.join(stage, files[0].rel)));
   if (!matches) throw new Refused(`the copy does not match the source ${from}; run it again, and look for two names that differ only in letter case`);
   if (type === 'skill' && !described(fs.readFileSync(path.join(stage, 'SKILL.md'), 'utf8'))) throw new Refused(`${from}/SKILL.md needs a name and a description between its --- lines; add them`);
-  if (skillScan(['scan', stage]) === 1) throw new Refused('the scan has a critical finding (listed above), so nothing was stored; take it out of the source');
+  if (scanUnder(`${stage}.scan`, stage) === 1) throw new Refused('the scan has a critical finding (listed above), so nothing was stored; take it out of the source');
   return digest;
 }
 
@@ -239,7 +283,7 @@ function install(store, projects, project, record, stage) {
   const known = project.items.findIndex((item) => item.name === record.name);
   if (known >= 0 && project.items[known].type !== record.type) throw new Refused(`project ${project.id} has a ${project.items[known].type} named ${record.name}; remove it first`);
   const target = itemDir(store, project.id, record);
-  noLinkAbove(store, target);
+  checkFolders(store, project.id, record.type);
   const missing = [];
   for (let at = path.dirname(target); !present(at); at = path.dirname(at)) missing.push(at);
   fs.mkdirSync(path.dirname(target), { recursive: true });
@@ -252,13 +296,23 @@ function install(store, projects, project, record, stage) {
     else project.items.push(record);
     writeRegistry(store, projects);
   } catch (e) {
-    if (!present(stage)) move(target, stage);
-    if (replaced) move(old, target);
-    missing.forEach((at) => fs.rmdirSync(at));
+    try {
+      if (!present(stage)) move(target, stage);
+      if (replaced) move(old, target);
+      missing.forEach((at) => fs.rmdirSync(at));
+    } catch (undo) {
+      const kept = replaced && present(old) ? `; the old version is in ${old}, move it back to ${target} by hand` : '';
+      throw new Refused(`${e.message}; undoing it failed too (${undo.message})${kept}`);
+    }
     throw e;
   }
   console.log(`${known >= 0 ? `REPLACED ${record.type} ${record.name} of` : `ADDED ${record.type} ${record.name} to`} project ${project.id}: ${target}`);
   fs.rmSync(old, { recursive: true, force: true }); // after the line above: the item is recorded even when this fails
+}
+
+function isMatcher(text) {
+  if (text === '*') return true;
+  try { return Boolean(new RegExp(text)); } catch { return false; }
 }
 
 function add({ project: dir, type, name, from, quote, event, matcher, timeout }) {
@@ -271,14 +325,20 @@ function add({ project: dir, type, name, from, quote, event, matcher, timeout })
   if (tokenClass(quote)) throw new Refused('--quote holds what looks like a token; give the words without it');
   if (type === 'hook' && !EVENTS.includes(event)) throw new Usage(`a hook needs --event, one of ${EVENTS.join(', ')}`);
   if (type !== 'hook' && [event, matcher, timeout].some((v) => v !== undefined)) throw new Usage('--event, --matcher and --timeout are only for a hook');
+  if (matcher !== undefined && tokenClass(matcher)) throw new Refused('--matcher holds what looks like a token; give it without one');
+  if (matcher !== undefined && !isMatcher(matcher)) throw new Usage('--matcher is *, empty or a regular expression');
   const timeoutS = timeout === undefined ? undefined : Number(timeout);
   if (timeoutS !== undefined && !(timeoutS >= 1 && timeoutS <= 25)) throw new Usage('--timeout is a number of seconds from 1 to 25');
 
   const store = writableStore();
   const projects = projectsIn(store);
   const folder = folderAt(dir);
-  projectAt(projects, folder); // before anything is created
+  checkFolders(store, projectAt(projects, folder).id, type); // before anything is created
   const source = path.resolve(from);
+  // On Windows a ':' after the drive names an alternate stream of a file, which the scan would not read.
+  if (process.platform === 'win32' && source.slice(path.parse(source).root.length).includes(':')) {
+    throw new Refused(`${from} names an alternate stream (a ":" after the drive); give the file or folder itself`);
+  }
   const files = arrange(type, name, source, sourceFiles(source, store));
 
   const work = path.join(store, '.work');
@@ -311,6 +371,7 @@ function remove({ id, name }) {
     return { projects, project };
   };
   find(); // before the lock, which would create the store
+  checkFolders(store);
   locked(store, () => {
     const { projects, project } = find();
     if (name === undefined) {
@@ -320,8 +381,8 @@ function remove({ id, name }) {
     }
     const item = project.items.find((i) => i.name === name);
     if (!item) throw new Refused(`project ${id} has no item ${name}; list shows them`);
+    checkFolders(store, id, item.type);
     const dir = itemDir(store, id, item);
-    noLinkAbove(store, dir);
     project.items = project.items.filter((i) => i !== item);
     writeRegistry(store, projects); // the record first: what is not recorded never runs
     try {
@@ -358,15 +419,11 @@ function storedContents(store) {
   const stored = new Map();
   for (const project of projectsIn(store)) {
     for (const item of project.items) {
+      // An item that is not as recorded no longer is what was taken out of it, so no comparison with it proves anything.
+      const state = itemState(store, project.id, item);
+      if (state !== 'ok') throw new Refused(`project ${project.id}: ${item.type} ${item.name} is ${state}, so nothing was compared; add it again or remove it`);
       for (const file of item.files) {
-        const at = path.join(itemDir(store, project.id, item), file);
-        let text;
-        try {
-          if (!fs.lstatSync(at).isFile()) throw new Error('not a plain file');
-          text = content(fs.readFileSync(at));
-        } catch (e) {
-          throw new Refused(`cannot read ${at} (${e.code ?? e.message}), so nothing was compared; remove the item or add it again`);
-        }
+        const text = content(fs.readFileSync(path.join(itemDir(store, project.id, item), file)));
         if (!/^\s*$/.test(text)) stored.set(text, [...(stored.get(text) ?? []), `${project.id}: ${item.type} ${item.name}, file ${file}`]);
       }
     }
@@ -374,9 +431,9 @@ function storedContents(store) {
   return stored;
 }
 
-function git(dir, args) {
+function git(dir, args, input) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !GIT_POINTERS.test(k)));
-  const r = spawnSync('git', ['--no-optional-locks', '-c', 'core.fsmonitor=false', '-C', dir, ...args], { env, maxBuffer: 256 * 1024 * 1024, timeout: 60000 });
+  const r = spawnSync('git', ['--no-optional-locks', '-c', 'core.fsmonitor=false', '-C', dir, ...args], { env, input, maxBuffer: 256 * 1024 * 1024, timeout: 60000 });
   if (r.status === 0) return r.stdout;
   const why = (r.error?.message ?? r.stderr?.toString() ?? '').replace(/\s+/g, ' ').trim().slice(0, 200);
   throw new Refused(`git could not read ${dir}, so nothing was compared (${why}); give a folder of a repository this git can read`);
@@ -391,20 +448,58 @@ function diskBytes(file, limit) {
   return !stat.size || stat.size > limit ? Buffer.alloc(0) : fs.readFileSync(file);
 }
 
+// id -> bytes, for the blobs no longer than `limit`, all from one `git cat-file --batch`. Their sizes are asked first, so a large file of
+// the repository is never brought in.
+function blobsOf(dir, ids, limit) {
+  const found = new Map();
+  if (!ids.length) return found;
+  const missing = (id) => new Refused(`git has no object ${id} in ${dir}, so nothing was compared; repair or fetch the repository`);
+  const wanted = git(dir, ['cat-file', '--batch-check'], `${ids.join('\n')}\n`).toString().split('\n').filter(Boolean).flatMap((line) => {
+    const [id, , size] = line.split(' ');
+    if (size === undefined) throw missing(id);
+    return Number(size) <= limit ? [id] : [];
+  });
+  if (!wanted.length) return found;
+  const out = git(dir, ['cat-file', '--batch'], `${wanted.join('\n')}\n`);
+  for (let at = 0; at < out.length;) {
+    const end = out.indexOf('\n', at);
+    const [id, , size] = out.toString('latin1', at, end).split(' ');
+    if (size === undefined) throw missing(id);
+    found.set(id, out.subarray(end + 1, end + 1 + Number(size)));
+    at = end + Number(size) + 2;
+  }
+  return found;
+}
+
 function check({ repo }) {
   if (!repo) throw new Usage('check needs --repo');
   const stored = storedContents(storeDir());
   const top = git(repo, ['rev-parse', '--show-toplevel']).toString().replace(/\n$/, '');
-  const limit = 2 * [...stored.keys()].reduce((longest, text) => Math.max(longest, text.length), 0); // CRLF at most doubles a file
   const hits = new Set();
-  for (const entry of git(top, ['ls-files', '-s', '-z']).toString().split('\0').filter(Boolean)) {
+  const secret = new Set();
+  const entries = [];
+  const listed = stored.size ? git(top, ['ls-files', '-s', '-z']).toString().split('\0').filter(Boolean) : [];
+  for (const entry of listed) {
     const tab = entry.indexOf('\t');
     const [mode, blob] = entry.slice(0, tab).split(' ');
-    if (mode === '160000') continue; // another repository, with no bytes of its own here
     const tracked = entry.slice(tab + 1);
-    const bytes = diskBytes(path.join(top, tracked), limit) ?? git(top, ['cat-file', 'blob', blob]);
-    for (const item of stored.get(content(bytes)) ?? []) hits.add(`PROJECT STORE HIT ${item}, is tracked as ${tracked}; take it out of the repository`);
+    if (mode === '160000') continue; // another repository, with no bytes of its own here
+    // Judged by its path inside the repository, not by where the repository itself lies.
+    if (sensitiveKind(tracked, { cwd: '/', real: false })) secret.add(tracked);
+    else entries.push({ blob, tracked });
   }
+  const limit = 2 * [...stored.keys()].reduce((longest, text) => Math.max(longest, text.length), 0); // CRLF at most doubles a file
+  const inGit = blobsOf(top, [...new Set(entries.map((e) => e.blob))], limit);
+  const compare = (bytes, tracked) => {
+    for (const item of stored.get(content(bytes)) ?? []) hits.add(`PROJECT STORE HIT ${item}, is tracked as ${tracked}; take it out of the repository`);
+  };
+  for (const { blob, tracked } of entries) {
+    // What git holds is what a commit uploads; the file on disk is what the next `git add` would take.
+    if (inGit.has(blob)) compare(inGit.get(blob), tracked);
+    const disk = diskBytes(path.join(top, tracked), limit);
+    if (disk) compare(disk, tracked);
+  }
+  if (secret.size) console.log(`not compared: ${secret.size} tracked file${secret.size === 1 ? '' : 's'} that may hold secrets`);
   console.log(hits.size ? [...hits].join('\n') : 'PROJECT STORE CLEAN');
   if (hits.size) process.exitCode = 1;
 }

@@ -38,8 +38,41 @@ const CLONE_VALUE_OPTS = new Set(['-b', '--branch', '--depth', '-o', '--origin',
 const INSTALL_VALUE_OPTS = new Set(['--accept-command', '--config', '--marketplace', '-s', '--scope']);
 const PROJECT_TOOL = /(?:^|\/)tools\/project\/project\.mjs$/i;
 const PROJECT_WRITES = new Set(['link', 'add', 'remove']);
-const BUILT_AT_RUN_TIME = /[$`%*?[\]{}]/; // a subcommand like this can turn into a write
+const UNFIXED = /[$`%*?[\]{}()]/; // a word with one of these can turn into another at run time
 const JS_RUNTIME = /(?:^|[\\/])(?:node|nodejs|bun|deno)(?:\.exe)?$/i;
+const RUNTIME_VALUE_OPTS = new Set(['-r', '--require', '--import', '--loader', '--experimental-loader', '-C', '--conditions', '--env-file', '--env-file-if-exists', '--title', '--cwd', '--config']);
+const NOT_A_SCRIPT = new Set(['--check', '--test', '-e', '--eval', '-p', '--print']); // behind these no word is run as a script
+const SCRIPT_FILE = /\.[cm]?[jt]sx?$/i;
+
+// Whether a word names the project command by itself: its file name alone, or in a folder called project, or in one that cannot be
+// told. So no `cd` has to be followed to know it.
+function namesTool(word) {
+  const parts = word.replace(/\\/g, '/').split('/').filter((p) => p && p !== '.');
+  if (parts.pop()?.toLowerCase() !== 'project.mjs') return false;
+  const folder = parts.at(-1)?.toLowerCase();
+  return folder === undefined || folder === 'project' || folder === '..' || UNFIXED.test(folder);
+}
+
+// The index of the word a command runs as its script, or -1 when it runs none of its words. With no runtime named the program is the
+// script itself; a program held in a variable may be a runtime.
+function scriptIndex(c) {
+  let at = c.argv.findIndex((w) => JS_RUNTIME.test(w));
+  if (at < 0) {
+    if (c.literal[0]) return 0;
+    at = 0;
+  }
+  const runtime = c.argv[at];
+  for (let i = at + 1; i < c.argv.length; i++) {
+    const a = c.argv[i];
+    if (NOT_A_SCRIPT.has(a) || (a === '-c' && /node/i.test(runtime))) return -1; // for bun and deno `-c` takes a config file
+    if (RUNTIME_VALUE_OPTS.has(a) || a === '-c') i++;
+    else if (!a.startsWith('-') && !(a === 'run' && /bun|deno/i.test(runtime))) {
+      // Behind an option that may take a value, a plain word that is no script file is taken for that value.
+      if (!(/^-[^=]*$/.test(c.argv[i - 1]) && c.literal[i] && !SCRIPT_FILE.test(a))) return i;
+    }
+  }
+  return -1;
+}
 
 // The scanner and the receipt reader, loaded on demand: only a `claude plugin install` needs them, and every other command would pay for
 // reading and compiling them. Set by the rule check before the synchronous analysis runs.
@@ -113,9 +146,9 @@ function locatePlugin(spec) {
 function analyze(ctx, command, parsed) {
   const { input, isMain } = ctx;
   const found = new Map();
-  const add = (rule, reason, recover, verdict = 'deny') => {
+  const add = (rule, reason, recover, verdict = 'deny', fields = {}) => {
     const hatch = isMain && HATCHABLE.has(rule) ? ` With the owner's agreement the main thread may start the command with the line "# kaizen-allow ${rule}: <reason quoting the owner>".` : '';
-    if (!found.has(rule)) found.set(rule, { verdict, reason, recover: `${recover}${hatch}` });
+    if (!found.has(rule)) found.set(rule, { verdict, reason, recover: `${recover}${hatch}`, ...fields });
   };
 
   const scanSteps = (folder, digest = '<digest>') => `scan the folder with ${SCAN} scan "${folder}", have a validator review it (${SCAN} review --digest ${digest} --reviewer validator --report <file>), record the decision after checking what is already installed (${SCAN} inventory --digest ${digest} --decision install --reason <text>), then run the install again.`;
@@ -234,22 +267,32 @@ function analyze(ctx, command, parsed) {
   };
 
   // The store of project hooks, scripts and skills. The command reads its subcommand from the first word after the file, so only
-  // that word is judged; with another word, or none, the line reads or tests the file. A word built at run time counts only where
-  // the file is run, so a glob after it in `cat` or `diff` is no subcommand. A path that cannot be resolved counts by the file
-  // name alone. A script that imports the module is out of reach: this is a cooperative control.
-  const restricted = !isMain || workerPane() !== null;
+  // that word is judged, and only where the file is what runs. A script that imports the module is out of reach: this is a
+  // cooperative control. The log gets the kind of denial and, in a pane, what made it one; never the command.
+  const pane = workerPane();
+  const restricted = !isMain || pane !== null;
   const namesProjectTool = /project\.mjs/i.test(bare(command));
-  const writesProject = (c) => c.argv.some((word, i) => {
-    const next = c.argv[i + 1];
-    if (next === undefined) return false;
+  const isTool = (word) => namesTool(word) || PROJECT_TOOL.test(toPath(word) ?? '');
+  // null when the command does not write the store, 'literal' when it says so, 'hidden' when the line does not show what it runs.
+  const storeWrite = (c) => {
+    const ps = c.shell === 'powershell';
+    const splat = (w) => ps && w.startsWith('@');
+    const unfixed = (i) => !c.literal[i] || UNFIXED.test(c.argv[i]) || splat(c.argv[i]);
+    // A program held in a variable may be the command itself.
+    if (namesProjectTool && !c.literal[0] && PROJECT_WRITES.has(c.argv[1])) return 'hidden';
+    const at = scriptIndex(c);
+    if (at < 0) return null;
+    const script = c.argv[at];
+    const next = c.argv[at + 1];
     const writes = PROJECT_WRITES.has(next);
-    const runs = i === 0 || !c.literal[0] || c.argv.slice(0, i).some((w) => JS_RUNTIME.test(w));
-    if (!writes && !(runs && (!c.literal[i + 1] || BUILT_AT_RUN_TIME.test(next)))) return false;
-    if (writes && !c.literal[i] && namesProjectTool) return true; // the path is in a variable
-    const file = toPath(word);
-    return file === null ? /(?:^|[\\/])project\.mjs$/i.test(word) : PROJECT_TOOL.test(file);
-  });
-  const projectWrite = () => add('project-write', 'Only the main thread changes the project store: a subagent or a worker pane may not run link, add or remove of tools/project/project.mjs.', 'stop and report what has to be added or removed; the main thread runs the command, with the words of the owner.');
+    if (isTool(script)) return writes ? 'literal' : next !== undefined && unfixed(at + 1) ? 'hidden' : null;
+    // A script word that is not literal may turn into the command, unless its file name or the word after it says otherwise.
+    if (!namesProjectTool || !unfixed(at)) return null;
+    const file = script.split(/[\\/]/).pop();
+    if (!UNFIXED.test(file) && !splat(file) && file.toLowerCase() !== 'project.mjs') return null;
+    return next !== undefined && !writes && !unfixed(at + 1) ? null : 'hidden';
+  };
+  const projectWrite = (kind) => add('project-write', 'Only the main thread changes the project store: a subagent or a worker pane may not run link, add or remove of tools/project/project.mjs.', 'stop and report what has to be added or removed; the main thread runs the command, with the words of the owner.', 'deny', { class: kind, ...pane });
 
   // Commands come depth first: a wrapper, then what it runs, then what follows it. A wrapper starts from the working folder
   // of its caller and leaves it unchanged for what follows.
@@ -264,14 +307,15 @@ function analyze(ctx, command, parsed) {
       if (to) cwd = to; else known = false;
       continue;
     }
-    if (restricted && writesProject(c)) projectWrite();
+    const kind = restricted ? storeWrite(c) : null;
+    if (kind) projectWrite(kind);
     if (isInstall(c)) install(c);
     else if (c.name === 'claude' && /^plugins?$/.test(c.argv[1] ?? '') && c.argv[2] === 'update') update(c);
     else if (c.name === 'git') clone(c);
     else if (skillsCli(c)) direct('npx skills');
     else if (COPIERS.has(c.name) && loadedDest(destination(c))) direct(c.name);
   }
-  if (restricted && parsed.unknown && namesProjectTool) projectWrite();
+  if (restricted && parsed.unknown && namesProjectTool) projectWrite('unreadable');
   if (parsed.unknown && (EXPANSION.test(command) ? /claude|plugin|skills|agents/i.test(command) : installShape(command, parsed))) add('skill-install-direct', 'The command runs another command line this gate cannot read, and its words look like a plugin, skills or agents install.', `run the plain command without the wrapper, or ask the owner; skills and agents come in through the quarantine flow: git clone the source into ${fwd(guardHome())}/quarantine/<name>, scan it (${SCAN} scan <folder>), record a validator review and the inventory decision, then run ${PROMOTE} <folder> <target folder>.`, 'ask');
   return found;
 }

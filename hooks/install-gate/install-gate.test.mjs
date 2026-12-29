@@ -669,6 +669,69 @@ test('a subagent may not run a line it hides: unreadable, or with a subcommand t
   ]) storeDenied(await worker(command, { tool }), command);
 });
 
+test('the command is known by its name, however the line got to its folder', async () => {
+  for (const [command, tool] of [
+    ['(cd tools/project && node project.mjs add)'],
+    ['(cd tools/project; node ./project.mjs link --project . --id a) 2>&1 | tail -5'],
+    ['cd tools && (cd project && node project.mjs remove --id a)'],
+    ['cd -P tools/project && node project.mjs add'],
+    ['Set-Location -Path tools/project; node project.mjs add', 'PowerShell'],
+    ['Set-Location -LiteralPath tools/project; node project.mjs add', 'PowerShell'],
+    ['Set-Location -Path:tools/project; node project.mjs add', 'PowerShell'],
+    ['Push-Location -Path tools/project; node project.mjs add', 'PowerShell'],
+    ['(Set-Location tools/project); node project.mjs add', 'PowerShell'],
+    ['(cd tools/project; node project.mjs add)', 'PowerShell'],
+    ['cmd //c "node tools\\project\\project.mjs add"'],
+    // accepted: the name alone, or a folder called project, is taken for the command
+    ['cd scripts && node project.mjs add'],
+    ['(cd scripts && node project.mjs add)'],
+    ['node cli/project/project.mjs add'],
+    [`echo run node ${TOOL} add on the main thread`],
+    // a folder that cannot be told, and a letter case that differs on a path that is not on the disk
+    ['node x/../project.mjs add'],
+    ['node "$DIR/project.mjs" add'],
+    ['node /nowhere/Tools/PROJECT/Project.MJS add'],
+    // an option whose value is the next word does not make that word the script
+    [`node --unhandled-rejections strict ${TOOL} add`],
+    [`bun -c bunfig.toml ${TOOL} add`],
+  ]) storeDenied(await worker(command, { tool }), command);
+});
+
+test('a subagent may not hide the script or the subcommand on a line that names the command', async () => {
+  for (const [command, tool] of [
+    [`p=${TOOL}; a=add; node "$p" "$a"`],
+    [`ARGS="${TOOL} add --project ."; node $ARGS`],
+    [`a="${TOOL} link --project P --id b"; node $a`],
+    ['find . -name project.mjs -exec node {} add \\;'],
+    [`p=${TOOL}; "$p" add`],
+    [`function kz { node ${TOOL} @args }; kz link --project . --id a`, 'PowerShell'],
+    [`[string[]]$a = 'link', '--project', '.', '--id', 'a'\nnode ${TOOL} @a`, 'PowerShell'],
+    [`node ${TOOL} ('a' + 'dd')`, 'PowerShell'],
+    [`node ${TOOL} (Get-Content x)`, 'PowerShell'],
+    [`node ${TOOL} <(echo add)`],
+  ]) storeDenied(await worker(command, { tool }), command);
+});
+
+test('cmd //c is read by the other rules of this gate too', async () => {
+  denied(await send('cmd //c "claude plugin install x@m"'), 'install-unscanned');
+});
+
+test('a denial logs its kind, and in a pane the trigger and the pane tag, never the command', async () => {
+  const row = (r) => r.log.find((l) => l.rule === 'project-write');
+  for (const [command, kind] of [
+    [`node ${TOOL} add --quote s3cret`, 'literal'],
+    [`node ${TOOL} $s3cret`, 'hidden'],
+    [`p=${TOOL}; node $s3cret`, 'hidden'],
+    [`timeout 5 node ${TOOL} list # s3cret`, 'unreadable'],
+  ]) {
+    const sub = row(await worker(command));
+    assert.deepEqual([sub.class, sub.trigger, sub.pane], [kind, undefined, undefined], command);
+    const pane = row(await send(command, { env: { ...PANES.role, KAIZEN_PANE: 'p7' }, cwd: REPO }));
+    assert.deepEqual([pane.class, pane.trigger, pane.pane], [kind, 'role', 'p7'], command);
+    assert.ok(!JSON.stringify([sub, pane]).includes('s3cret'), 'no command text');
+  }
+});
+
 test('a worker pane is refused on its own main thread, by role and by profile folder, with no hatch and no allowlist', async () => {
   const command = `# kaizen-allow project-write: the owner said "yes, add it"\nnode ${TOOL} add`;
   const allow = [{ guard: 'install-gate', rule: 'project-write', match: '.*', reason: 'x' }];
@@ -701,12 +764,27 @@ test('a subagent and a pane may list, check, read and test the command, and run 
     'node --test tools/project/project.test.mjs',
     'timeout 90 node --test tools/project/project.test.mjs',
     'node scripts/project.mjs add',
-    'cd scripts && node project.mjs add',
     'sudo ls tools/project',
     'node $SCRIPT add',
     `cat ${TOOL} hooks/lib/*.mjs`,
     `wc -l ${TOOL} "$OTHER"`,
     `diff ${TOOL} $OLD`,
+    `node ${TOOL} list --id "$ID"`,
+    `node ${TOOL} check --repo "$PWD"`,
+    `node ${TOOL} check --repo "$(git rev-parse --show-toplevel)"`,
+    `for f in ${TOOL} hooks/lib/project-store.mjs; do node --check "$f"; done`,
+    `node --check ${TOOL} "$F"`,
+    `node -c ${TOOL} $F`,
+    `node "$SCRATCH/probe.mjs" ${TOOL}`,
+    `node checks/check-x.mjs ${TOOL} hooks/*.mjs`,
+    `node --import ./register.mjs checks/check-x.mjs ${TOOL} "$F"`,
+    `cp ${TOOL} "$TMP/" && node "$TMP/probe.mjs"`,
+    `cat ${TOOL}; node --test "$T"`,
+    `node "$S/run.mjs" && git log --oneline -- ${TOOL}`,
+    `node "$S/${TOOL}" list`,
+    `(cd tools/project && node project.mjs list)`,
+    'cd "$TMP/copy" && node scripts/project.mjs add',
+    `cat ${TOOL} | grep "$WORD" && git diff ${TOOL} $BASE`,
   ];
   for (const command of lines) {
     allowed(await worker(command), command);
