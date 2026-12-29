@@ -1,44 +1,70 @@
 ---
 name: simplify
-description: Refine the code changed in the current task for clarity and consistency without changing behavior. Use after a task's code is written and its tests pass, when the orchestrator asks for a simplification pass.
-license: see source, unverified (upstream unavailable 2026-12-05)
-source: https://github.com/brianlovin/claude-config
+description: "Make this task's tested code easier to read while it does exactly what it did. Use when the orchestrator, task or owner asks to simplify or tidy what was just changed. Not for choosing the smallest solution to a problem, hunting bugs, redesigning or tuning speed."
 ---
 
-# Simplify
+# simplify
 
-Make the code changed in the current task simpler to read. Behavior stays exactly the same: same outputs, same errors, same side effects, same public interfaces.
+One pass so the next reader has less to remember, search for or misread.
 
-## Who does what
+## Start only if
 
-- The orchestrator runs this skill only when the task or the owner asks for it. It never starts on its own after a write.
-- The orchestrator reads the changed code and writes a short plan: file, lines, the simplification, why. It does not edit code.
-- The Sonnet worker applies the plan and nothing beyond it. If you are that worker, apply only the listed items.
-- Nobody commits. The orchestrator owns git.
+- The orchestrator, the task or the owner asked for it.
+- The task's tests pass. Run the focused ones and keep the result. If one fails, stop and report.
 
-## Scope
+## Roles
 
-- Only lines changed in the current task: take them from `git diff`. Widen the scope only when the owner says so.
-- Follow the project's own CLAUDE.md or AGENTS.md (local files) and the conventions of the surrounding code: naming, imports, error handling, function style. Do not bring in another project's style.
-- Never reformat untouched code: no quote-style changes, no re-wrapping, no reindenting, no blank-line changes, no whole-file formatter or `eslint --fix`.
+- The orchestrator picks what to simplify and lists each item with file, line and reason. It owns git.
+- The worker does that list and nothing more, and never commits. No list: ask for it. Another idea: report it, do not edit.
 
-## What to simplify
+## Reach
 
-- Remove nesting that early returns or guard clauses flatten.
-- Remove redundant code, dead branches and abstractions used once.
-- Rename unclear variables and functions when the new name is clearly better and every use is in the changed code.
-- Merge related logic that is split without reason.
-- Delete comments that restate the code. Keep comments that explain why.
-- Replace nested ternaries with `switch` or `if`/`else`.
+- Only this task's code: what the diff against the task's baseline shows, plus its new files (`git status --short` lists untracked ones).
+- Untouched lines keep their formatting. No whole-file formatter.
+- Project and surrounding-file conventions beat your taste.
 
-Prefer explicit code over compact code. Stop when the next change would hide intent, join unrelated concerns, make debugging harder, or remove an abstraction that organizes the code.
+## What to look for
 
-## Verify
+| Sign | Move | Leave it when |
+| --- | --- | --- |
+| Logic a project helper already does | Call the helper | It differs in any case: empty input, errors, order |
+| A name that hides or misstates its job | Rename it | The name is public or looked up as text |
+| The main path is buried in nesting | Exit early on edge cases | A check would run before or after different work |
+| The same rule written twice | Keep one copy | The copies only look alike and can change separately |
+| A value set far from its use, or reused for a new meaning | Move it close; one name per meaning | Moving it changes what it reads or triggers |
+| A condition that must be decoded | Name it | Naming it evaluates a part that was skipped before |
+| A layer or parameter that never varies | Inline or remove it | It is public, a test seam or a required interface |
+| Unreachable or unused code, debug leftovers | Delete it | Something may call it by name or read the output |
+| A comment that repeats the code or is false | Delete or correct it | It explains why |
+| A compact trick that needs a second read | Write plain steps | It is the file's usual idiom |
 
-1. Run the task's focused tests before and after. They must pass both times. No test covers the code: say so in the report and make only changes that are obviously behavior-preserving.
-2. Run the linter with zero warnings on the changed lines. Report pre-existing warnings; do not fix them.
-3. Run `git diff --stat` and revert any change outside the plan.
+## Must survive
+
+- Results, including types and edge cases.
+- Errors: when they happen, type, text, exit code.
+- Side effects and their order.
+- Public names and signatures.
+- Logs and output that others read.
+- Validation, error handling and security checks.
+
+Code that looks redundant but guards a case stays. Unsure: ask the orchestrator.
+
+## When to stop
+
+The goal is easier reading, not fewer lines. Change nothing just to have a result. If nothing is worth it, report `nothing to change`.
+
+## Proof
+
+1. Before editing, copy the listed files to a `mktemp -d` folder.
+2. Run the same focused tests after. A new failure: undo that edit by hand. Never change a test to pass.
+3. Code no test covers: only edits whose equivalence is visible by reading. Say so in the report.
+4. Lint is clean on the changed lines.
+5. Compare the files with the copies. Undo anything outside the list by editing the file. Never use a git command that discards work (`checkout`, `restore`, `reset`, `stash`, `clean`).
 
 ## Report
 
-List what changed and why, anything skipped, and any risk. Mention only changes that affect how a reader understands the code.
+```
+simplify: <what changed, or nothing to change>
+left alone: <what and why, or none>
+not proven: <what, or none>
+```
