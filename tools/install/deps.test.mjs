@@ -1212,13 +1212,14 @@ test('installed scripts import only files the installer copies', () => {
 
 // The walk above reads literal specifiers at the start of a line; a load it cannot read would pass unseen.
 const UNREAD = /\bcreateRequire\b|\brequire\(|\bimport\s*\((?!\s*['"`])|;[ \t]*import\b[^;]*['"]\./;
-// The one computed load let through: the start hook reads checks/schedule.mjs of the checkout KAIZEN_ROOT names, so the path
-// cannot be a literal. One occurrence in that one file; any other computed load, there too, is named.
-const CHECKOUT_LOAD = { file: 'kaizen/hooks/daily-start/daily-start.mjs', load: 'await import(pathToFileURL(file).href)' };
-const unreadLoads = (t) => installedScripts(t).filter((f) => {
-  const text = read(`${t}/${f}`);
-  return UNREAD.test(f === CHECKOUT_LOAD.file ? text.replace(CHECKOUT_LOAD.load, '') : text);
-}).sort();
+// The computed loads let through, one occurrence in the file that has it; any other, there too, is named. The start hook reads
+// checks/schedule.mjs of the checkout KAIZEN_ROOT names, and the runner of the function cases reads the case files of a folder,
+// from the checkout only: neither path can be a literal.
+const CHECKOUT_LOADS = {
+  'kaizen/hooks/daily-start/daily-start.mjs': 'await import(pathToFileURL(file).href)',
+  'kaizen/tools/function-tests/function-tests.mjs': 'await import(pathToFileURL(path.join(casesDir, file)).href)',
+};
+const unreadLoads = (t) => installedScripts(t).filter((f) => UNREAD.test(read(`${t}/${f}`).replace(CHECKOUT_LOADS[f] ?? '', ''))).sort();
 
 test('installed scripts load files only in a form the import walk reads', () => {
   const t = installedProfile();
@@ -1232,14 +1233,17 @@ function planted(t, file, line, check) {
   write(`${t}/${file}`, `${before}\n${line}\n`);
   try { check(); } finally { write(`${t}/${file}`, before); }
 }
-const START_HOOK = 'kaizen/hooks/daily-start/daily-start.mjs';
+const [START_HOOK, CASE_RUNNER] = Object.keys(CHECKOUT_LOADS);
 
-test('installed scripts: the only computed load let through is the one of the start hook', () => {
+test('installed scripts: the only computed loads let through are the one of the start hook and the one of the case runner', () => {
   const t = installedProfile();
   const cases = [
     [START_HOOK, 'await import(somewhere);'],
     [START_HOOK, 'await import(pathToFileURL(file).href);'],
     [START_HOOK, 'createRequire(import.meta.url);'],
+    [CASE_RUNNER, 'await import(somewhere);'],
+    [CASE_RUNNER, CHECKOUT_LOADS[CASE_RUNNER]],
+    [CASE_RUNNER, CHECKOUT_LOADS[START_HOOK]],
     ['kaizen/tools/daily/backup-job.mjs', 'await import(pathToFileURL(file).href);'],
     ['kaizen/hooks/lib/board-rows.mjs', 'await import(somewhere);'],
   ];

@@ -130,6 +130,10 @@ for (const [kind, other] of [
   ['another kind of attachment', entry(LATE, { type: 'hook_non_blocking_error' })],
   ['an entry with no text', entry(LATE, { content: undefined })],
   ['an entry with no time', entry(LATE, { top: { timestamp: undefined } })],
+  ['a script in a folder that only ends like hooks', entry(LATE, { command: 'node "C:/other/myhooks/daily-start/daily-start.mjs"' })],
+  ['a wrapper that is given the hook as an argument', entry(LATE, { command: 'node "C:/x/wrap.mjs" "C:/u/.claude/kaizen/hooks/daily-start/daily-start.mjs"' })],
+  ['a file whose name only starts like the hook', entry(LATE, { command: 'node "C:/u/.claude/kaizen/hooks/daily-start/daily-start.mjs.bak.mjs"' })],
+  ['a command that only names the hook', entry(LATE, { command: 'echo node C:/u/.claude/kaizen/hooks/daily-start/daily-start.mjs' })],
 ]) {
   test(`the line in ${kind} never counts`, (t) => {
     const home = scratch(t);
@@ -233,4 +237,136 @@ test('the run line and the output of the real hook prove its own start', (t) => 
   assert.equal(r.status, 0, r.stderr);
   transcript(home, [entry(r.stdout.trim(), { top: { timestamp: new Date().toISOString() } })]);
   proven(proof(home, 'F13'), 'F13');
+});
+
+test('a command with no quotes, or with node.exe, is still this hook', (t) => {
+  for (const command of ['node C:/u/.claude/kaizen/hooks/daily-start/daily-start.mjs', 'node.exe "C:/u/kaizen/hooks/daily-start/daily-start.mjs"']) {
+    const home = scratch(t);
+    ran(home);
+    transcript(home, [entry(LATE, { command })]);
+    proven(proof(home));
+  }
+});
+
+// ---- the entry of this start, and of no other ----
+
+const OTHER = 'Kaizen, late or failed: F68 daily liveness check (never ran)';
+const resumed = (content, seconds) => entry(content, { hookName: 'SessionStart:resume', top: { timestamp: at(seconds) } });
+
+test('only the newest entry of the hook counts, whatever its place in the file', (t) => {
+  const home = scratch(t);
+  ran(home, { time: at(-3), source: 'resume' });
+  ran(home, { source: 'resume' });
+  transcript(home, [resumed(OTHER, 0.5), resumed(LATE, -2.5)]);
+  notProven(proof(home), NOT_NAMED);
+  proven(proof(home, 'F68'), 'F68');
+});
+
+test('a newest entry with no text is not replaced by an older one', (t) => {
+  const home = scratch(t);
+  ran(home);
+  transcript(home, [entry(LATE, { top: { timestamp: at(0.5) } }), entry(undefined, { content: undefined })]);
+  notProven(proof(home), NO_ENTRY);
+});
+
+test('an entry older than the run line before it in the session belongs to an earlier start', (t) => {
+  for (const [seconds, ok] of [[-2.9, true], [-3.1, false]]) {
+    for (const before of ['resume', 'compact']) {
+      const home = scratch(t);
+      ran(home, { time: at(-3), source: before });
+      ran(home, { time: at(-2), session: 's-9' });
+      ran(home, { source: 'resume' });
+      transcript(home, [resumed(LATE, seconds)]);
+      if (ok) proven(proof(home)); else notProven(proof(home), NO_ENTRY);
+    }
+  }
+});
+
+test('an entry up to 5 s older than the start of the hook counts, an older one does not', (t) => {
+  for (const [seconds, ok] of [[-6.9, true], [-7.1, false]]) {
+    const home = scratch(t);
+    ran(home, { ms: 2000 });
+    transcript(home, [entry(LATE, { top: { timestamp: at(seconds) } })]);
+    if (ok) proven(proof(home)); else notProven(proof(home), NO_ENTRY);
+  }
+});
+
+// ---- what never counts, with a text that holds what the files are searched for ----
+
+for (const [kind, line] of [
+  ['a half-written line that names the hook', '{"time":"2030-05-15T12:00:00.000Z","component":"daily-start","ses'],
+  ['a newer line of another component that names this one', JSON.stringify({ time: at(60), session: 's-2', component: 'worker-report', source: 'startup', lines: 1, about: 'daily-start' })],
+  ['a line of this hook with no time', JSON.stringify({ session: 's-2', component: 'daily-start', source: 'startup', lines: 1 })],
+]) {
+  test(`${kind} in the run log does not hide the newest start`, (t) => {
+    const home = scratch(t);
+    const log = path.join(logDir(home, '.claude'), 'runs.jsonl');
+    fs.mkdirSync(logDir(home, '.claude'), { recursive: true });
+    fs.writeFileSync(log, `${line}\n`);
+    ran(home);
+    transcript(home, [entry()]);
+    proven(proof(home));
+    fs.writeFileSync(log, '');
+    ran(home);
+    fs.appendFileSync(log, `${line}\n`);
+    proven(proof(home));
+  });
+}
+
+test('an attachment that failed never counts, even when it names hook_success', (t) => {
+  const home = scratch(t);
+  ran(home);
+  transcript(home, [entry(LATE, { type: 'hook_non_blocking_error', stderr: 'hook_success' })]);
+  notProven(proof(home), NO_ENTRY);
+});
+
+test('a session that is a path never reads a file outside the project folders', (t) => {
+  const home = scratch(t);
+  ran(home, { session: '../s-1' });
+  const projects = path.join(home, '.claude', 'projects');
+  fs.mkdirSync(path.join(projects, 'C--work'), { recursive: true });
+  // Where the path would lead from the one project folder.
+  fs.writeFileSync(path.join(projects, 's-1.jsonl'), `${JSON.stringify(entry(LATE, { top: { sessionId: '../s-1' } }))}\n`);
+  notProven(proof(home), NO_TRANSCRIPT);
+});
+
+test('a reason of the real hook that looks like the end of an item proves no other function', (t) => {
+  const home = scratch(t);
+  const checkout = path.join(home, 'checkout');
+  fs.mkdirSync(path.join(checkout, 'checks'), { recursive: true });
+  fs.copyFileSync(scheduleModule, path.join(checkout, 'checks', 'schedule.mjs'));
+  const report = { every: 'week', graceHours: 24, kind: 'report', state: 'built' };
+  fs.writeFileSync(path.join(checkout, 'checks', 'schedule.json'), JSON.stringify({ F13: { name: 'weekly report', ...report }, F68: { name: 'daily liveness check', ...report } }));
+  const state = path.join(home, '.claude', 'kaizen', 'state', 'schedule');
+  fs.mkdirSync(state, { recursive: true });
+  const at0 = new Date().toISOString();
+  const put = (id, status, summary) => fs.writeFileSync(path.join(state, `${id}.json`), JSON.stringify({ schema: 1, id, at: at0, status, summary, named: [], artifact: null }));
+  put('F13', 'failed', 'broke (a), F68 (b)');
+  put('F68', 'ok', 'fine');
+  const r = spawnSync(process.execPath, [hookScript], {
+    input: JSON.stringify({ session_id: 's-1', source: 'startup', hook_event_name: 'SessionStart' }),
+    encoding: 'utf8', timeout: 20000,
+    env: { ...process.env, HOME: home, USERPROFILE: home, KAIZEN_ROOT: checkout, KAIZEN_GUARD_HOME: path.join(home, '.claude', 'kaizen') },
+  });
+  assert.equal(r.status, 0, r.stderr);
+  transcript(home, [entry(r.stdout.trim(), { top: { timestamp: new Date().toISOString() } })]);
+  proven(proof(home, 'F13'), 'F13');
+  notProven(proof(home, 'F68'), NOT_NAMED, 'F68');
+});
+
+test('an entry later than 60 s after the run line does not count', (t) => {
+  for (const [seconds, ok] of [[60, true], [61, false]]) {
+    const home = scratch(t);
+    ran(home);
+    transcript(home, [entry(LATE, { top: { timestamp: at(seconds) } })]);
+    if (ok) proven(proof(home)); else notProven(proof(home), NO_ENTRY);
+  }
+});
+
+test('an entry far later does not hide the one of this start', (t) => {
+  const home = scratch(t);
+  ran(home);
+  transcript(home, [entry(), entry(OTHER, { top: { timestamp: at(3600) } })]);
+  proven(proof(home));
+  notProven(proof(home, 'F68'), NOT_NAMED, 'F68');
 });

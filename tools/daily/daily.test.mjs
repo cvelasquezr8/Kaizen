@@ -1,6 +1,7 @@
 // The daily runner, on one scratch checkout with a fixture table and fixture jobs, and a scratch home per test.
-// The only processes ever ended are the ones a test started and what those started; every fixture process also ends by itself.
-import { test, after, mock } from 'node:test';
+// The only processes ever ended are the ones a test started and what those started. A fixture process stays until the test that
+// made it takes its marker file away, far longer than any wait here or of the runner, so none passes for one that was ended.
+import { test, after, afterEach, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -20,6 +21,10 @@ const put = (file, text) => {
   fs.writeFileSync(file, typeof text === 'string' ? text : JSON.stringify(text));
 };
 const read = (file) => fs.readFileSync(file, 'utf8');
+
+// What keeps a fixture process: `node -e` with the marker file as its first argument.
+const STAY_MS = 900000;
+const STAY = `setInterval(() => { if (!require('node:fs').existsSync(process.argv[1])) process.exit(); }, 200); setTimeout(() => process.exit(), ${STAY_MS});`;
 
 // ---- the scratch checkout ----
 
@@ -53,13 +58,15 @@ const home = argv[argv.indexOf('--home') + 1];
 let how = {};
 try { how = JSON.parse(fs.readFileSync(path.join(home, 'how.json'), 'utf8'))[argv[0]] ?? {}; } catch { /* the plain job */ }
 const note = (file, data) => fs.appendFileSync(path.join(home, file), JSON.stringify(data) + '\\n');
-setTimeout(() => process.exit(9), 30000).unref();
+const marker = path.join(home, 'stay');
+setInterval(() => { if (!fs.existsSync(marker)) process.exit(9); }, 200).unref();
+setTimeout(() => process.exit(9), ${STAY_MS}).unref();
 if (how.child) {
-  const stay = 'setTimeout(() => {}, 30000)';
+  const stay = ${JSON.stringify(STAY)};
   const options = "{ detached: true, stdio: 'ignore', windowsHide: true }";
-  const deeper = "const c = require('node:child_process').spawn(process.execPath, ['-e', '" + stay + "'], " + options + "); c.unref();"
-    + "require('node:fs').appendFileSync(process.argv[1], c.pid + String.fromCharCode(10)); " + stay;
-  const child = spawn(process.execPath, how.deep ? ['-e', deeper, path.join(home, 'kids.log')] : ['-e', stay], { detached: true, stdio: 'ignore', windowsHide: true, cwd: path.parse(process.execPath).root });
+  const deeper = "const c = require('node:child_process').spawn(process.execPath, ['-e', " + JSON.stringify(stay) + ", process.argv[1]], " + options + "); c.unref();"
+    + "require('node:fs').appendFileSync(process.argv[2], c.pid + String.fromCharCode(10)); " + stay;
+  const child = spawn(process.execPath, how.deep ? ['-e', deeper, marker, path.join(home, 'kids.log')] : ['-e', stay, marker], { detached: true, stdio: 'ignore', windowsHide: true, cwd: path.parse(process.execPath).root });
   child.unref();
   note('kids.log', child.pid);
 }
@@ -69,7 +76,7 @@ if (how.breakLock) {
   fs.rmSync(lock);
   fs.mkdirSync(lock);
 }
-note('ran.log', { id: argv[0], argv, cwd: process.cwd(), guardHome: process.env.KAIZEN_GUARD_HOME ?? null, pid: process.pid });
+note('ran.log', { id: argv[0], argv, cwd: process.cwd(), guardHome: process.env.KAIZEN_GUARD_HOME ?? null, pid: process.pid, git: Object.keys(process.env).filter((k) => /^GIT_/i.test(k)) });
 const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 if (how.sleep) await pause(how.sleep);
 if (how.hold) while (!fs.existsSync(path.join(home, 'release'))) await pause(25);
@@ -100,10 +107,23 @@ after(async () => {
 
 // ---- helpers ----
 
+// The marker files of the fixtures of the test that runs.
+let markers = [];
+const staying = (file) => {
+  put(file, '');
+  markers.push(file);
+  return file;
+};
+afterEach(() => {
+  for (const file of markers) fs.rmSync(file, { force: true });
+  markers = [];
+});
+
 let homes = 0;
 const freshHome = (how) => {
   const home = path.join(ROOT, `home${++homes}`);
   fs.mkdirSync(path.join(home, 'tmp'), { recursive: true });
+  staying(path.join(home, 'stay'));
   if (how) put(path.join(home, 'how.json'), how);
   return home;
 };
@@ -156,18 +176,21 @@ const cliReading = async (home, args) => {
   return r;
 };
 
-// A pid that no process has: of one that has already ended.
-const deadHolder = () => ({ pid: spawnSync(process.execPath, ['-e', '']).pid, start: Date.now() - 3600000 });
+// A pid that no process has or is given: above the largest Linux gives out and far above those of Windows. The pid of a
+// process that has just ended can be given to a new one at once.
+const GONE = 4999999;
+const deadHolder = () => ({ pid: GONE, start: Date.now() - 3600000 });
 
 // A process of the test that stands for the holder of a lock, with a child of its own when asked.
-async function sleeper(t, { kid = false, kidMs = 30000 } = {}) {
+async function sleeper(t, { kid = false } = {}) {
   const code = `const { spawn } = require('node:child_process');
-    const k = process.argv[1] === 'kid' ? spawn(process.execPath, ['-e', 'setTimeout(() => {}, ${kidMs})'], { detached: true, stdio: 'ignore', windowsHide: true, cwd: require('node:path').parse(process.execPath).root }) : null;
+    const k = process.argv[2] === 'kid' ? spawn(process.execPath, ['-e', ${JSON.stringify(STAY)}, process.argv[1]], { detached: true, stdio: 'ignore', windowsHide: true, cwd: require('node:path').parse(process.execPath).root }) : null;
     k?.unref();
     console.log(k ? k.pid : 0);
-    setTimeout(() => {}, 30000);`;
+    ${STAY}`;
+  const marker = staying(path.join(ROOT, `sleeper${++homes}`));
   const start = Date.now();
-  const child = spawn(process.execPath, ['-e', code, kid ? 'kid' : 'none'], { stdio: ['ignore', 'pipe', 'ignore'] });
+  const child = spawn(process.execPath, ['-e', code, marker, kid ? 'kid' : 'none'], { stdio: ['ignore', 'pipe', 'ignore'] });
   started.push(child);
   t.after(() => child.kill('SIGKILL'));
   const kidPid = await new Promise((resolve) => child.stdout.once('data', (d) => resolve(Number(String(d).trim()))));
@@ -199,6 +222,17 @@ test('a due job runs with no shell from the checkout, with its arguments and the
   assert.ok(Number.isInteger(line.ms));
   assert.deepEqual(line.jobs.map(({ id, status }) => [id, status]), [['F902', 'ok']]);
   assert.ok(Number.isInteger(line.jobs[0].ms) && line.jobs[0].ms > 0);
+});
+
+test('a job is given none of the repository variables of the session, and keeps the git settings', () => {
+  const home = freshHome();
+  const settings = { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.fsmonitor', GIT_CONFIG_VALUE_0: 'false' };
+  const other = path.join(home, 'other', '.git');
+  const r = cli(home, ['run', '--job', 'F902'], { GIT_DIR: other, GIT_INDEX_FILE: path.join(other, 'index'), git_work_tree: home, Git_Common_Dir: other, ...settings });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  const [{ git }] = ran(home);
+  assert.deepEqual(git.filter((k) => !/^GIT_CONFIG/i.test(k)), []);
+  assert.deepEqual(Object.keys(settings).filter((k) => !git.includes(k)), []);
 });
 
 test('the due jobs run one after another in table order, and waiting jobs and reports are not run', async () => {
@@ -472,7 +506,7 @@ test('a row older than the job under its pid is never asked to end; what the job
 });
 
 test('the kill of the runner ends the one process it is given, not what that one started', async (t) => {
-  const parent = await sleeper(t, { kid: true, kidMs: 5000 });
+  const parent = await sleeper(t, { kid: true });
   killOne(parent.pid);
   await until('the process to end', () => !parent.running());
   await pause(500);
@@ -1269,4 +1303,183 @@ test('a runner killed while its job is past the limit: the next run leaves nothi
   assert.equal(after.status, 0, after.stdout + after.stderr);
   assert.equal(locked(home), false);
   assert.equal(alive(kids(home)[0]), false);
+});
+
+// ---- what was seen alive ----
+
+test('what a leftover starts between the read and its end is ended too', async () => {
+  const held = jobAt(3600000);
+  const home = freshHome();
+  lock(home, deadHolder(), held);
+  const world = madeUp([[FAKE + 1, FAKE, held.start + 500]]);
+  const kill = (pid) => {
+    if (pid === FAKE + 1) world.table.set(FAKE + 2, { ppid: FAKE + 1, name: 'node.exe', created: Date.now() });
+    world.kill(pid);
+  };
+  const r = await next(home, world, { kill, killWaitMs: 1000 });
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(world.asked, [FAKE + 1, FAKE + 2]);
+  assert.equal(locked(home), false);
+});
+
+test('a parent that the takeover saw and that is gone at the next read keeps what it started, and the sighting is in no lock', async () => {
+  const held = jobAt(3600000);
+  const home = freshHome();
+  lock(home, deadHolder(), held);
+  const before = madeUp([[FAKE + 1, FAKE, held.start + 500]]);
+  const world = madeUp([[FAKE + 2, FAKE + 1, Date.now()]]);
+  let reads = 0;
+  const written = [];
+  const kill = (pid) => {
+    written.push(read(lockFile(home)));
+    world.kill(pid);
+  };
+  const r = await inProcess(home, { only: 'F902', readTable: () => (reads++ ? world : before).readTable(), kill, killWaitMs: 100 });
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(world.asked, [FAKE + 2]);
+  assert.equal(written.length, 1);
+  assert.doesNotMatch(written[0], /seen|sighted/);
+});
+
+test('what the job starts after the machine slept past its limit is still ended, whether or not the first read worked', async (t) => {
+  for (const firstReadFails of [false, true]) {
+    const home = freshHome({ F901: { hold: true } });
+    const real = Date.now;
+    let slept = 0;
+    const clock = mock.method(Date, 'now', () => real() + slept);
+    t.after(() => clock.mock.restore());
+    let child;
+    let made;
+    const spawnJob = (...args) => {
+      made = Date.now();
+      setTimeout(() => { slept = HOUR; }, 1000);
+      return (child = spawn(...args));
+    };
+    t.after(() => child?.kill('SIGKILL'));
+    const world = madeUp([]);
+    let reads = 0;
+    const readTable = () => {
+      if (!reads++ && firstReadFails) return null;
+      if (!world.asked.includes(child.pid)) world.table.set(child.pid, { ppid: process.pid, name: 'node.exe', created: made });
+      return world.readTable();
+    };
+    const kill = (pid) => {
+      if (pid === child.pid) {
+        world.table.set(FAKE + 1, { ppid: child.pid, name: 'node.exe', created: Date.now() });
+        child.kill('SIGKILL');
+      }
+      world.kill(pid);
+    };
+    const r = await inProcess(home, { only: 'F901', spawnJob, readTable, kill, killWaitMs: 1000 });
+    clock.mock.restore();
+    assert.equal(r.code, 1, r.out);
+    assert.deepEqual(world.asked, [child.pid, FAKE + 1], `first read fails: ${firstReadFails}`);
+    assert.equal(locked(home), false);
+  }
+});
+
+test('a hidden creation time is no sighting: under it the limit of the job still cuts', async () => {
+  const held = jobAt(3600000);
+  held.left = [{ pid: FAKE, start: held.start + 50, hidden: true }];
+  const home = freshHome();
+  lock(home, deadHolder(), held);
+  const before = madeUp([[FAKE, 1, NaN]]);
+  const world = madeUp([[FAKE + 1, FAKE, Date.now()]]);
+  let reads = 0;
+  const r = await inProcess(home, { only: 'F902', readTable: () => (reads++ ? world : before).readTable(), kill: world.kill, killWaitMs: 100 });
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(world.asked, []);
+});
+
+test('a leftover that goes on starting processes is ended with all of them before the lock is free', async (t) => {
+  const home = freshHome();
+  const go = path.join(home, 'go');
+  const file = path.join(home, 'started.log');
+  const marker = staying(path.join(home, 'stay-leftover'));
+  // Starts one process every tenth of a second once `go` is there, 30 at most; each notes its own pid, stays, and writes to a
+  // file of its own every tenth of a second.
+  const one = `const log = require('node:fs'); log.appendFileSync(process.argv[2], process.pid + String.fromCharCode(10));
+    setInterval(() => log.appendFileSync(process.argv[2] + '.' + process.pid, '.'), 100); ${STAY}`;
+  const code = `${STAY}
+    let n = 0;
+    setInterval(() => {
+      if (n >= 30 || !require('node:fs').existsSync(process.argv[2])) return;
+      n++;
+      require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(one)}, process.argv[1], process.argv[3]],
+        { detached: true, stdio: 'ignore', windowsHide: true, cwd: require('node:path').parse(process.execPath).root }).unref();
+    }, 100);`;
+  const before = Date.now();
+  const leftover = spawn(process.execPath, ['-e', code, marker, go, file], { stdio: 'ignore' });
+  const after = Date.now();
+  started.push(leftover);
+  t.after(() => leftover.kill('SIGKILL'));
+  const held = jobAt(3600000, { pid: GONE });
+  held.left = [{ pid: leftover.pid, start: before, after }];
+  lock(home, deadHolder(), held);
+  const readTable = () => {
+    put(go, '');
+    return readProcessTable();
+  };
+  let r;
+  for (const end = Date.now() + 180000; ;) {
+    await readable();
+    r = await inProcess(home, { only: 'F902', readTable });
+    if (!/already running/.test(r.out)) break;
+    assert.ok(Date.now() < end, 'no run could read the process table');
+  }
+  assert.equal(r.code, 0, r.out);
+  assert.equal(locked(home), false);
+  // A pid answers for whatever has it now, and a busy machine gives one again at once: what lives is what still writes.
+  const written = () => Object.fromEntries(lines(file).map((pid) => [pid, fs.existsSync(`${file}.${pid}`) ? fs.statSync(`${file}.${pid}`).size : 0]));
+  await pause(1500);
+  const then = written();
+  await pause(1500);
+  assert.ok(Object.keys(then).length > 0, 'the leftover started nothing');
+  assert.deepEqual(written(), then, 'a process the leftover started still writes');
+  await until('the leftover to end', () => leftover.exitCode !== null || leftover.signalCode !== null);
+});
+
+// ---- a start ahead of the clock, a bad entry that is not run, pid 1 ----
+
+test('a job with no pid whose start is further ahead than a corrected clock explains is not waited for', async () => {
+  const home = freshHome();
+  lock(home, deadHolder(), jobAt(-240000, { pid: null, after: undefined }));
+  assert.match((await inProcess(home, { only: 'F902', readTable: () => null })).out, /already running/);
+  lock(home, deadHolder(), jobAt(-86400000, { pid: null, after: undefined }));
+  const r = await inProcess(home, { only: 'F902', readTable: () => null });
+  assert.equal(r.code, 0, r.out);
+  assert.equal(ran(home).length, 1);
+});
+
+test('no entry with a period or a limit that the check refuses is run', async () => {
+  const home = freshHome();
+  const file = tableFile('refused', { F914: job('F914', { limitSeconds: '60' }), F915: job('F915', { every: 'year' }) });
+  const r = await inProcess(home, { tableFile: file });
+  assert.equal(r.code, 1, r.out);
+  assert.equal(ran(home).length, 0);
+  assert.equal(readResult(home, 'F914').summary, 'a bad table entry');
+  assert.equal(readResult(home, 'F915'), null);
+  assert.equal((await inProcess(home, { tableFile: file, only: 'F915' })).code, 2);
+});
+
+test('a live runner that has pid 1 keeps its lock', async (t) => {
+  const home = freshHome();
+  const start = Date.now() - 1000;
+  lock(home, { pid: 1, start });
+  age(lockFile(home), 70000);
+  const before = read(lockFile(home));
+  const real = process.kill.bind(process);
+  const kill = mock.method(process, 'kill', (pid, signal) => (pid === 1 ? true : real(pid, signal)));
+  t.after(() => kill.mock.restore());
+  const world = madeUp([[1, 0, start]]);
+  assert.match((await next(home, world)).out, /already running/);
+  assert.equal(read(lockFile(home)), before);
+});
+
+test('pid 1 is never taken for part of a job, so it is never ended', async () => {
+  const held = jobAt(3600000);
+  const t = await takeover(held, [[1, FAKE, held.start + 500], [FAKE + 1, FAKE, held.start + 500]]);
+  assert.equal(t.r.code, 0, t.r.out);
+  assert.deepEqual(t.asked, [FAKE + 1]);
+  assert.equal(locked(t.home), false);
 });

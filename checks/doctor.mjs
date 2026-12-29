@@ -46,6 +46,10 @@ import { resolveBin } from '../tools/codex-audit/codex-audit.mjs';
 import { loadManifest, meets, versionOf } from '../tools/install/deps.mjs';
 import { startContext } from './start-context.mjs';
 
+// Run from a git hook, the variables of that repository would send the git of the smoke runs there, and they commit. The
+// settings (GIT_CONFIG...) choose no repository and stay.
+for (const key of Object.keys(process.env)) if (/^GIT_(?!CONFIG)/i.test(key)) delete process.env[key];
+
 const START = '<!-- kaizen-core:start -->';
 const END = '<!-- kaizen-core:end -->';
 const TOOLS = ['memcheck', 'watchdog', 'codex-audit', 'memory-fallback'];

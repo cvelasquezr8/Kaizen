@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { boardRows, findColumns, plain } from '../../hooks/lib/board-rows.mjs';
 import { rowId } from './board-check.mjs';
-import { readLedger, recordMany, REWORK } from './ledger.mjs';
+import { lastBaseline as lastRecord, readLedger, recordMany, REWORK } from './ledger.mjs';
 
 const NAME = 'gate-baseline.json';
 const baselinePath = (dir) => path.join(dir, 'metrics', NAME);
@@ -51,6 +51,8 @@ function boardCounts(boardText) {
 const isSplit = (boardText) => boardRows(boardText.replace(/^(?![ \t]*(?:\||`{3}|~{3}))(?=.*\|)/gm, '| ')).stray > 0;
 
 export const doneCounts = (boardText) => boardCounts(boardText).done;
+// Every id the main table has a row for, whatever its state.
+export const boardIds = (boardText) => new Set(Object.values(boardCounts(boardText)).flatMap(Object.keys));
 
 const outside = (base, target) => {
   const to = path.relative(fs.realpathSync(base), fs.realpathSync(target));
@@ -98,7 +100,6 @@ const stable = (value) => JSON.stringify(value, (key, v) => (isMap(v) ? Object.f
 // What a baseline file and a baseline ledger row both hold.
 const valuesOf = ({ since, done, open, reopened }) => ({ since, done, open, reopened });
 const same = (a, b) => stable(valuesOf(a)) === stable(valuesOf(b));
-const lastRecord = (rows) => rows.findLast((x) => x.kind === 'baseline');
 
 // Why the file is not used, or null: the last baseline row of the ledger holds what the file must hold.
 function whyIgnored(stored, record) {
@@ -138,13 +139,17 @@ export function writeBaseline(dir, baseline) {
   underLock(dir, () => ({ next: baseline }));
 }
 
-// Whether the rule covers the id: it has more done rows than its baseline, or an audit, correction or owner-correction row
-// written after the start, and no row of it is still open.
+// The row that records what the owner corrected. Writing it down is no rework, so such a row alone never denies an exemption:
+// for a task in scope it counts like the other rework rows.
+const RECORD_ONLY = 'owner-correction';
+
+// Whether the rule covers the id: it has more done rows than its baseline, or an audit or correction row written after the
+// start, and no row of it is still open.
 export function inScope(id, { count, baseline, ledger }) {
   if (at(baseline.open, id)) return false;
   if (count > at(baseline.done, id)) return true;
   const start = Date.parse(baseline.since);
-  return ledger.some((x) => x.task === id && REWORK.includes(x.kind) && Date.parse(x.time) > start);
+  return ledger.some((x) => x.task === id && REWORK.includes(x.kind) && x.kind !== RECORD_ONLY && Date.parse(x.time) > start);
 }
 
 const closed = (ledger, id) => ledger.some((x) => x.kind === 'close' && x.task === id);
@@ -173,9 +178,9 @@ function advance({ since, done, open, reopened }, counts, ledger) {
 }
 
 // Proof that an id was done before the start, for an item with no usable baseline: a close row written before it, and no row
-// of the id since. Any other row only shows that the task was planned or worked on.
+// of the id since, an owner-correction row apart. Any other row only shows that the task was planned or worked on.
 const doneBefore = (ledger, start) => (id) => {
-  const mine = ledger.filter((x) => x.task === id);
+  const mine = ledger.filter((x) => x.task === id && x.kind !== RECORD_ONLY);
   return mine.some((x) => x.kind === 'close') && mine.every((x) => Date.parse(x.time) < start);
 };
 
@@ -222,7 +227,8 @@ export function stopBaseline(dir, { readBoard, since }) {
 }
 
 // Writes the baseline of every item with a board under the items root and its items-resolved folder, every done row counted
-// as done before the start unless the ledger has a row of its id after it. A recorded baseline is never written again.
+// as done before the start unless the ledger has a row of its id after it, an owner-correction row apart. A recorded baseline
+// is never written again.
 // Returns how many boards there are, how many have a usable baseline now and, for each that has none, why.
 export function writeBaselines(root, since) {
   const rootReal = fs.realpathSync(root);
@@ -259,7 +265,7 @@ export function writeBaselines(root, since) {
           const now = readBoard();
           // A table split by a stray row would count too few done rows, and the rest would look new after its repair.
           if (isSplit(now)) throw new Error('task rows outside the main table, fix the board first');
-          const exempt = (id) => !rows.some((x) => x.task === id && Date.parse(x.time) > start);
+          const exempt = (id) => !rows.some((x) => x.task === id && x.kind !== RECORD_ONLY && Date.parse(x.time) > start);
           return { next: firstBaseline(boardCounts(now), { since, ledger: rows, exempt }) };
         });
         out.written++;

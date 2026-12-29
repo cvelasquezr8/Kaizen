@@ -18,7 +18,7 @@ const HOUR = 3600000;
 const DAY = 24 * HOUR;
 const PERIOD = { day: DAY, week: 7 * DAY, month: 31 * DAY };
 // A result dated further ahead than this was not written by a clock that can be compared with this one.
-const FUTURE = 5 * 60000;
+export const FUTURE = 5 * 60000;
 const RETRY = 6 * HOUR;
 const DAILY_FAILURES = 3;
 const RENAME_TRIES = 25;
@@ -60,7 +60,10 @@ export function readResult(home, id) {
   let r;
   try { r = JSON.parse(text); } catch { return { untrusted: 'damaged file' }; }
   const why = problem(r, id);
-  return why ? { untrusted: why } : r;
+  if (why) return { untrusted: why };
+  // Only this reader says that a result cannot be used: a field of that name in the file says nothing.
+  delete r.untrusted;
+  return r;
 }
 
 // Renames a file over another. Windows refuses it for a moment while another process holds the target open, so it is tried
@@ -102,11 +105,11 @@ export function isDue(entry, result, now) {
 
 // Whether the key and the period of a table entry can be used at all: what the check names as bad the runner does not run. A
 // list with one period in it would pass for that period where it is used as a key, so the period has to be a string.
-export const usableEntry = (id, e) => FUNCTION_ID.test(id) && typeof e?.every === 'string';
+export const usableEntry = (id, e) => FUNCTION_ID.test(id) && typeof e?.every === 'string' && Object.hasOwn(PERIOD, e.every);
 
 // Why a table entry cannot be used, or null.
 function badEntry(id, e) {
-  const whole = isObject(e) && usableEntry(id, e) && typeof e.name === 'string' && e.name !== '' && Object.hasOwn(PERIOD, e.every)
+  const whole = isObject(e) && usableEntry(id, e) && typeof e.name === 'string' && e.name !== ''
     && Number.isFinite(e.graceHours) && e.graceHours >= 0 && ['job', 'report'].includes(e.kind) && ['built', 'waits'].includes(e.state)
     && (e.kind !== 'job' || (Number.isFinite(e.limitSeconds) && e.limitSeconds > 0));
   if (!whole) return 'a bad table entry';

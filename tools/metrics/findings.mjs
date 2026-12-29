@@ -100,8 +100,8 @@ export function derivedRows(s, config = loadConfig()) {
   return [...perAuditor, verifier].map((r) => normalize('audit', r));
 }
 
-// What two audit rows are compared by: not when they were written, nor by whom.
-const strip = ({ kind, time, by, ...r }) => JSON.stringify(r);
+// What two audit rows are compared by: not when they were written, nor by whom, nor whether that was after the work.
+const strip = ({ kind, time, by, backfilled, ...r }) => JSON.stringify(r);
 
 // One lock: re-read, check, append what is missing. Rows written by a cut-off run are completed, never repeated.
 function recordDerived(itemDir, task, round) {

@@ -6,7 +6,7 @@ Owner rule: a Kaizen lesson goes into Kaizen; a project lesson (a page down beca
 - Method lesson (how the agent, the tools or the method worked): a file here.
 - Project lesson (business rules, environments, services, data of one project): the project's own rules, `.kaizen/overrides.md` in the project root; when the project has none, the item folder.
 - Dropped: not a lesson, or already written where it is followed (name that file in Reason).
-- Each task also has a ledger row of kind `lesson` (`task`, `note`): `none`, `kaizen:<file>`, `project:<file>` or `dropped:<reason>`. `none` after a signal is reported by the close check, and refused once the rule blocks. For this row a signal is a confirmed finding, any `correction` row or any `owner-correction` row, which is wider than what starts the improvement loop. In log mode the gap is written to the compliance log and not shown; `metrics report` shows the coverage.
+- Each task also has a ledger row of kind `lesson` (`task`, `note`): `none`, `kaizen:<file>`, `project:<file>` or `dropped:<reason>`. `none` after a signal is refused by the close check. For this row a signal is a confirmed finding, any `correction` row or any `owner-correction` row, which is wider than what starts the improvement loop. The gap is shown; in log mode it is only written to the compliance log; `metrics report` shows the coverage.
 
 Every item whose `TODO.md` has `Lesson:` (or `Lesson for <x>:`) lines, on any line of the file, keeps `LESSONS.md` in the item folder with one routing row per lesson:
 

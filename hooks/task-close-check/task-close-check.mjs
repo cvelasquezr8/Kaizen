@@ -14,10 +14,13 @@
 // STATUS.md that cannot be read (for example deleted) is skipped with one stderr line and never causes exit 2 by itself.
 // Task rows outside the main table (above the title, after a blank line inside it, in a second task table) are one more gap per
 // edited STATUS.md, because no reader counts them.
+// A correction of the owner (a typed message that starts with the fixed word, see tools/compliance/corrections.mjs) asks for
+// its owner-correction row the same way, under the mode of the metrics rule (see correctionStep); its words are never printed.
 // Exit 2 with one gap per stderr line makes the agent keep working; it nudges once (stop_hook_active ends the loop).
 // Any failure of the hook itself exits 0 with a message on stderr: it never blocks on its own error.
-// Before those checks, on every Stop event, it writes the missing `close` ledger row of each `done` row updated today in the
-// items of this session (see recordCloses); that step never changes the exit code or the messages above, except for an item
+// Before those checks, on every Stop event, it writes the missing `close` ledger row of each `done` row dated today in the
+// items of this session (see recordCloses), with the end its Updated cell gives or none (see endOf); that step never
+// changes the exit code or the messages above, except for an item
 // with `metrics/close-gate.json`: there a done row whose audit record is incomplete is reported (mode `log`) or gets no close
 // row and exits 2 (mode `enforce`), and a task that closes gets the finding and audit rows of the `kaizen-findings` block of
 // each of its `audits/<id>-verdicts-r<n>.md` files.
@@ -28,8 +31,13 @@
 // written after the last commit must be valid (see changeRecordGap).
 // Last, the metrics rule (see metricsStep): every done row of the items of this session needs its estimate, audit, lesson
 // and measure rows in the ledger, and a codex row when Codex audited, whatever tool wrote the board, unless the baseline of
-// its item says it was done before the rule started (see tools/metrics/baseline.mjs). It ships in log mode (one log line per
-// gap, nothing printed); enforced, a session that worked on the row exits 2 with the command that writes each missing row.
+// its item says it was done before the rule started (see tools/metrics/baseline.mjs). It ships in enforce mode: a session that
+// worked on the row exits 2 with the command that writes each missing row, and in closer mode only the session that closed the
+// task does; in log mode each gap is one log line and nothing is printed.
+// After every rule come the close steps (see closeStepLines): for each task this session closed, the validator run and the
+// skills that left no trace, one line each. A plan whose estimate the session recorded with no trace of its approval gets one
+// more line (see approvalStepLines). Alone they are Stop context on stdout with exit 0; with a refusal they follow it on stderr.
+// A failure of either step is one stderr line and never changes the exit code.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -66,18 +74,35 @@ try {
 const isFallbackSave = (item) => item.name === 'Bash' && /memory-fallback\.mjs[\s\S]*\ssave(\s|$)/.test(String(item.input?.command));
 
 // For the metrics rule: each edit call of a STATUS.md with what it replaced and, from its result entry, the changed lines;
-// and the input text of every call that names the board, the ledger or the metrics tool.
+// and every call that names the board, the ledger or the metrics tool: its input text (command), the folder it ran in, its
+// tool and, for a shell call, what it ran (shell).
 const boardEdits = [];
 const editById = new Map();
 const boardCalls = [];
 // The names stand alone: `mySTATUS.md.bak` or `other-metrics.mjs` is another file.
 const BOARD_FILES = /(?<![\w.-])(?:STATUS\.md|ledger\.jsonl|metrics\.mjs)(?![\w-]|\.\w)/;
+// What the close steps read: the shell commands and the folder of each, the skills called, the first time of the transcript
+// and the hook texts of a Stop, in the two forms a transcript keeps them.
+const shellRuns = [];
+// The shell commands and board edits written after the last Stop of the transcript, which keeps one summary entry per Stop.
+let newRuns = [];
+let newEdits = new Set();
+const skillsUsed = new Set();
+const hookTexts = [];
+let startedAt;
 const stringsOf = (v) => (typeof v === 'string' ? [v] : v && typeof v === 'object' ? Object.values(v).flatMap(stringsOf) : []);
 // The replaced and written text of an edit tool call: Edit, every MultiEdit edits[] entry, or Write content, which names
 // nothing it replaces.
 const editPieces = (name, toolInput) => (name === 'Write' ? [{ written: toolInput.content }]
   : (name === 'MultiEdit' ? (Array.isArray(toolInput.edits) ? toolInput.edits : []) : [toolInput]).map((e) => ({ old: e?.old_string, written: e?.new_string })))
   .filter((p) => typeof p.written === 'string');
+
+// What the correction rule reads: the messages the person typed, in both places a transcript keeps them, and the result of
+// each shell call, also of one that failed, as the recorder prints its line only after writing the row; at is the line of the
+// message, or of the call. An entry that names another session is a copy from it and is not read.
+const typed = [];
+const shellCalls = new Map();
+const shellResults = [];
 
 // Tool calls in transcript order: the text written to each STATUS.md, the position of the last edit of each file and of the last mem_save.
 const statusEdits = new Map();
@@ -98,7 +123,19 @@ try {
     if (!line.trim()) return;
     let entry;
     try { entry = JSON.parse(line); } catch { malformed.push(i + 1); return; }
+    // An `api-request-blob` entry keeps what was sent to the model: earlier calls and results again, on a later line and with
+    // no working folder. Read as entries of their own, they would be second calls and second results.
+    if (entry?.type === 'api-request-blob') return;
+    startedAt ??= Date.parse(entry?.timestamp) || undefined;
+    if (entry?.type === 'system' && entry.subtype === 'stop_hook_summary') { newRuns = []; newEdits = new Set(); }
+    if (entry?.attachment?.type === 'hook_additional_context' && (entry.attachment.hookEvent ?? 'Stop') === 'Stop') hookTexts.push(...[entry.attachment.content].flat().filter((t) => typeof t === 'string'));
     const content = entry?.message?.content;
+    if (typeof content === 'string' && entry.type === 'user' && content.startsWith('Stop hook feedback:')) hookTexts.push(content);
+    const queued = entry?.type === 'attachment' && entry.attachment?.type === 'queued_command';
+    const foreign = typeof entry?.sessionId === 'string' && typeof input.session_id === 'string' && entry.sessionId !== input.session_id;
+    if (!foreign && (queued ? entry.attachment.origin : entry?.type === 'user' ? entry.origin : undefined)?.kind === 'human') {
+      typed.push({ at: i, queued, content: queued ? entry.attachment.prompt : content, time: Date.parse(entry.timestamp) });
+    }
     if (!Array.isArray(content)) return;
     for (const item of content) {
       if (item?.type === 'text' && entry.type === 'assistant' && typeof item.text === 'string') {
@@ -108,6 +145,7 @@ try {
         continue;
       }
       if (item?.type === 'tool_result') {
+        if (!foreign && shellCalls.has(item.tool_use_id)) shellResults.push({ at: shellCalls.get(item.tool_use_id), content: item.content });
         const edit = editById.get(item.tool_use_id);
         const patch = entry.toolUseResult?.structuredPatch;
         // An edit that failed changed no row.
@@ -117,10 +155,20 @@ try {
       }
       if (item?.type !== 'tool_use') continue;
       pos++;
+      if (item.name === 'Skill') skillsUsed.add(String(item.input?.skill).split(':').pop());
+      const cwd = typeof entry.cwd === 'string' ? entry.cwd : undefined;
+      let shell;
+      if (item.name === 'Bash' || item.name === 'PowerShell') {
+        shell = String(item.input?.command);
+        const run = { command: shell, cwd };
+        shellRuns.push(run);
+        newRuns.push(run);
+        if (item.id && !foreign) shellCalls.set(item.id, i);
+      }
       // An input nested too deep to walk only leaves this call out: the checks of the transcript go on.
       try {
         const said = stringsOf(item.input).join('\n');
-        if (BOARD_FILES.test(said)) boardCalls.push(said);
+        if (BOARD_FILES.test(said)) boardCalls.push({ command: said, cwd, tool: item.name, shell });
       } catch { /* not a call that names the board */ }
       if (item.name === 'Bash' && GIT_COMMIT.test(String(item.input?.command))) { committed = true; textsAfterCommit = []; }
       const file = item.input?.file_path;
@@ -132,6 +180,7 @@ try {
         lastEditAt.set(key, pos);
         const edit = { key, pieces };
         boardEdits.push(edit);
+        newEdits.add(edit);
         if (item.id) editById.set(item.id, edit);
       } else if (item.name === MEM_SAVE || isFallbackSave(item)) lastSave = pos;
     }
@@ -157,7 +206,7 @@ function wholeLines(text, piece) {
 
 const saysDone = (c, cols) => plain(c[cols.state] ?? '').replace(/[^A-Za-z]/g, '').toLowerCase() === 'done';
 
-// Close rows: a `done` row updated today in an item of this session gets its `close` ledger row, so a close is
+// Close rows: a `done` row dated today in an item of this session gets its `close` ledger row, so a close is
 // recorded even when the board was edited through a script. The items are the `NNN - Name` folders of the items root and of
 // its items-resolved folder whose ledger has this session's row, plus the folder of every STATUS.md this session edited.
 // It never changes the exit code; each failure is one stderr line.
@@ -168,6 +217,10 @@ const realOrNull = (p) => { try { return fs.realpathSync(p); } catch { return nu
 const closeWork = [];
 // Every item of this session, for the metrics rule, which reads the board on its own.
 const sessionItems = [];
+// Every item folder under the items root, and its name: a call that names one, or ran inside one, speaks of that item,
+// whether or not the session works on it.
+const itemNames = [];
+const allItems = [];
 
 // The estimate against the wall time, from the rows already read. Only a courtesy: a missing function, an exception or
 // nothing to compare leaves the plain line.
@@ -180,6 +233,33 @@ function comparison(estimateVsActual, rows, close) {
 // there and cannot be read is `{ unreadable: true }`: the mode is unknown, so the item gets no close row at this Stop.
 const switches = new Map();
 const isDate = (s) => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s) && !Number.isNaN(Date.parse(s)) && new Date(s).toISOString().startsWith(s);
+// The clock time after the date of an Updated cell: ISO `T16:20`, in the zone it names, or ` 16:20`. With am or pm, a zone
+// word, or a second number after it (a range, an offset), the words do not give one local time, and none is read.
+const ISO_CLOCK = /^T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?(?![\p{L}\p{N}]|\s*[-+–]\s*\d)/u;
+const CLOCK = /^ +(\d{1,2}):(\d{2})(?::(\d{2}))?(?![\p{L}\p{N}]|\s*[-+–]\s*\d|\s*(?:[ap]\.?m|UTC|GMT|Z)(?![\p{L}\p{N}]))/iu;
+// The moment that the date and the text after it give, local time without a zone; undefined when they give none.
+function clockTime(date, rest) {
+  const m = ISO_CLOCK.exec(rest) ?? CLOCK.exec(rest);
+  if (!m) return undefined;
+  const [, hour, minute, second = '00', zone = ''] = m;
+  if (hour > 23 || minute > 59 || second > 59) return undefined;
+  const ms = Date.parse(`${date}T${hour.padStart(2, '0')}:${minute}:${second}${zone.replace(/^([+-]\d\d)(\d\d)$/, '$1:$2')}`);
+  return Number.isNaN(ms) ? undefined : ms;
+}
+// The date an Updated cell starts with, alone or followed by text (`2026-12-28 16:20: DONE`) or by an ISO time, else ''. With
+// any other letter, a digit or a dash right after it, it is part of a longer word and no date.
+function cellDate(cell) {
+  const [date, rest] = [cell.slice(0, 10), cell.slice(10)];
+  const word = /^[\p{L}\p{N}-]/u.test(rest) && !(rest.startsWith('T') && clockTime(date, rest) !== undefined);
+  return isDate(date) && !word ? date : '';
+}
+// What a cell dated today says of the end of its task: undefined, it ended now (the bare date); an ISO time, the one its
+// clock gives; null, nothing that can be written as the end: other text, or a time still to come.
+function endOf(cell) {
+  if (cell.length === 10) return undefined;
+  const ms = clockTime(cell.slice(0, 10), cell.slice(10));
+  return ms !== undefined && ms <= Date.now() ? new Date(ms).toISOString() : null;
+}
 // The switch text, never read through a link or from outside the item folder.
 function switchText(dir) {
   const file = path.join(dir, 'metrics', 'close-gate.json');
@@ -225,7 +305,7 @@ function closeGateSwitch(dir, name) {
 
 // The refusals already logged today, read from the log at the first one: the same refusal of the same task is one row a day.
 let loggedToday;
-function logRefusal(mode, item, task, check, detail) {
+function logRefusal(mode, item, task, check, detail, extra = {}) {
   if (!loggedToday) {
     loggedToday = new Set();
     let past = [];
@@ -233,15 +313,18 @@ function logRefusal(mode, item, task, check, detail) {
     for (const line of past) {
       try {
         const x = JSON.parse(line);
-        if (localDate(new Date(x.time)) === localDate()) loggedToday.add(`${x.check}\n${x.detail}`);
+        if (localDate(new Date(x.time)) === localDate()) loggedToday.add(logKey(x));
       } catch { /* a damaged line stands for no refusal */ }
     }
   }
-  const key = `${check}\n${detail}`;
+  const key = logKey({ check, detail, ...extra });
   if (loggedToday.has(key)) return;
   loggedToday.add(key);
-  logLine(mode, item, task, check, detail);
+  logLine(mode, item, task, check, detail, extra);
 }
+const logKey = ({ check, detail, session, refused }) => `${check}\n${detail}\n${session}\n${refused}`;
+// Who was judged and whether this Stop refuses for it: with stop_hook_active nothing is refused.
+const judgedAs = (refused) => ({ session: typeof input.session_id === 'string' ? input.session_id : '', refused: refused && input.stop_hook_active !== true });
 
 // Appends the finding and audit rows the verdicts files call for and the ledger lacks, finding rows first: an audit row seals
 // the findings of its round. Each write reads the ledger again under its lock, so a row written meanwhile is not repeated, and
@@ -310,7 +393,7 @@ function passesGate(checker, mode, { dir, name, id, rows, ledger, unreadLedger, 
       rounds = found.rounds;
       const { differing, sealed = [] } = checker.missingRows(rounds, id, ledger);
       gaps.push(...found.gaps, ...differing.map((n) => `the ledger already holds different rows for round ${n}`));
-      gaps.push(...sealed.map((s) => `the ledger already holds audit rows for round ${s.round} without finding ${s.id}`));
+      gaps.push(...sealed.map((s) => `the ledger already holds audit rows for round ${s.round} without finding ${checker.reportValue(s.id)}`));
     } catch (err) {
       unread = err;
     }
@@ -334,7 +417,7 @@ async function recordCloses() {
   const root = process.env.KAIZEN_ITEMS_ROOT;
   if (!root) return;
   try {
-    const { readLedger, estimateVsActual, recordMany } = await import('../../tools/metrics/ledger.mjs');
+    const { readLedger, estimateVsActual, recordMany, lastBaseline, ENDED_AT } = await import('../../tools/metrics/ledger.mjs');
     const { recordInItem } = await import('../lib/item-ledger.mjs');
     // A failure to load the tier reader leaves the close row without a tier field, and is the close gate's own failure.
     const checker = await import('../../tools/compliance/compliance.mjs').catch((err) => ({ loadError: err }));
@@ -357,10 +440,12 @@ async function recordCloses() {
       try { entries = fs.readdirSync(parent, { withFileTypes: true }); } catch { /* unreadable: nothing to do */ }
       for (const e of entries) {
         if (!e.isDirectory() || !/^\d{3} - /.test(e.name)) continue;
+        itemNames.push(e.name);
         const dir = path.join(parent, e.name);
         try {
           const real = realOrNull(dir);
           if (!real) continue;
+          allItems.push({ name: e.name, dir, real });
           if (!inside(real)) {
             console.error(`task-close-check: skipped ${e.name}: outside the items root`);
             continue;
@@ -387,17 +472,33 @@ async function recordCloses() {
           const gated = new Map();
           for (const c of gate ? doneRows : []) {
             const id = taskId(c[cols.task] ?? '');
-            const updated = plain(c[cols.updated] ?? '');
-            if (id && isDate(updated) && updated >= gate.since) gated.set(id, [...(gated.get(id) ?? []), c]);
+            const updated = cellDate(plain(c[cols.updated] ?? ''));
+            if (id && updated && updated >= gate.since) gated.set(id, [...(gated.get(id) ?? []), c]);
           }
           const detailAt = cells(text.split(/\r?\n/)[cols.at]).map((c) => plain(c).toLowerCase()).indexOf('detail');
-          const ids = new Set([...gated.keys(), ...doneRows
-            .filter((c) => plain(c[cols.updated] ?? '') === today)
-            .map((c) => taskId(c[cols.task] ?? ''))].filter((id) => id && !closed.has(id)));
+          // The ends that the done rows dated today give, for each id.
+          const ends = new Map();
+          for (const c of doneRows) {
+            const id = taskId(c[cols.task] ?? '');
+            const updated = plain(c[cols.updated] ?? '');
+            if (id && cellDate(updated) === today) ends.set(id, (ends.get(id) ?? new Set()).add(endOf(updated)));
+          }
+          const ids = new Set([...gated.keys(), ...ends.keys()].filter((id) => !closed.has(id)));
+          // What an earlier Stop saw finished, by the baseline as it stood before this one, which the metrics rule writes
+          // later. With no row that reads back, nothing was seen.
+          const seen = new Set(Object.keys(lastBaseline(rows)?.done ?? {}));
           for (const id of ids) {
             const taken = gated.get(id)?.map((c) => ({ row: c.join(' '), detail: c[detailAt] ?? '' }));
             if (taken && !passesGate(checker, gate.mode, { dir, name: e.name, id, rows: taken, ledger: rows, unreadLedger, recordMany })) continue;
             const fields = { task: id };
+            // A gated id with no row dated today ends now. A task that an earlier Stop saw finished, or whose rows give
+            // different ends, ended at a time nobody can tell here: its row claims none.
+            const said = ends.get(id);
+            if (said) {
+              const end = !seen.has(id) && said.size === 1 ? [...said][0] : null;
+              if (end === null) fields.backfilled = 'yes';
+              else if (end) fields[ENDED_AT] = end;
+            }
             try {
               const review = tierOf?.(dir, id, cols.rows.find((c) => taskId(c[cols.task] ?? '') === id && plain(c[cols.state] ?? '') === 'done')?.join(' ') ?? '', rows);
               if (review?.hasFile) fields.tier = review.tier;
@@ -467,10 +568,10 @@ function emitGap(text, item, task, check, detail, blocking = true) {
   logLine(enforce ? 'enforce' : 'log', item, task, check, detail);
 }
 
-function logLine(mode, item, task, check, detail) {
+function logLine(mode, item, task, check, detail, extra) {
   try {
     fs.mkdirSync(path.dirname(logFile), { recursive: true });
-    fs.appendFileSync(logFile, `${JSON.stringify({ time: new Date().toISOString(), mode, item, task, check, detail })}\n`);
+    fs.appendFileSync(logFile, `${JSON.stringify({ time: new Date().toISOString(), mode, item, task, check, detail, ...extra })}\n`);
   } catch (err) {
     if (!logFailed) console.error(`task-close-check: compliance log write failed: ${oneLine(err.message)}`);
     logFailed = true;
@@ -508,11 +609,11 @@ async function complianceStep(work) {
   }
 }
 
-// The shipped settings of the metrics rule. KAIZEN_METRICS_GATE=<off|log|enforce>[:<ISO time with offset>] replaces the
-// mode and, after the colon, the start time of the rule (`since`). That time goes into the baseline of an item that has none;
-// an item that has one keeps the start written there.
-const METRICS_GATE = { mode: 'log', since: '2026-12-26T00:00:00-05:00' };
-const GATE_VALUE = /^(off|log|enforce)(?::(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})))?$/;
+// The shipped settings of the metrics rule. KAIZEN_METRICS_GATE=<off|log|enforce|closer>[:<ISO time with offset>] replaces the
+// mode and, after the colon, the start time of the rule (`since`). The start time, shipped or replaced, counts only for an item
+// that has no baseline yet: it goes into the baseline of that item, and an item that has one keeps the start written there.
+const METRICS_GATE = { mode: 'enforce', since: '2026-12-29T00:00:00-05:00' };
+const GATE_VALUE = /^(off|log|enforce|closer)(?::(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})))?$/;
 // { mode, since }, or null when the rule is off. A value that cannot be used is one line and the shipped settings.
 function metricsGate() {
   if (compliance === 'off') return null;
@@ -553,25 +654,42 @@ function turnedDone(board, cols, idOf, edits) {
   return ids;
 }
 
-// Whether a call that names the board, the ledger or the metrics tool also names the id as a whole word.
-function namedInCalls(id) {
-  const word = new RegExp(`(?<![A-Za-z0-9_-]|[A-Za-z0-9]\\.)${id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![A-Za-z0-9_-]|\\.[A-Za-z0-9])`);
-  return boardCalls.some((call) => word.test(call));
+// The id as a whole word: `T1a` and `T1-b` do not name `T1`.
+const wordOf = (id) => new RegExp(`(?<![A-Za-z0-9_-]|[A-Za-z0-9]\\.)${id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![A-Za-z0-9_-]|\\.[A-Za-z0-9])`);
+// The tools that only read. Such a call, like a shell command that only reads, is no work on a row.
+const READ_TOOLS = ['Read', 'Grep', 'Glob'];
+// Whether one of the calls names the id as a whole word.
+function namedIn(calls, id) {
+  const word = wordOf(id);
+  return calls.some((call) => word.test(call));
 }
 
+// The items the metrics rule judged, each with the ids it has in scope, for the close steps.
+const judged = [];
+// Whether the metrics rule is on: with it off no step is named.
+let metricsOn = false;
+
 const metricsRefusals = [];
+// The mode the metrics rule read, which the correction rule follows; null when it is off or the pane is a worker.
+let gateRead = null;
 // The metrics rule. Every done row of an item of this session that its baseline does not exempt is judged by the state of
 // the board, after the close rows, which may have added the audit rows of a task. A gap is one log line; in enforce mode it also refuses the Stop of a
-// session that worked on the row. A worker pane is exempt, and any failure of the step is one line and no refusal.
+// session that worked on the row, in closer mode only of the session that closed the task (see closedBySession). A worker pane is exempt, and any failure of the step is one line and no refusal.
 async function metricsStep() {
   if (process.env.KAIZEN_ROLE === 'worker') return;
   const gate = metricsGate();
+  gateRead = gate;
+  metricsOn = gate !== null;
   if (!gate || !sessionItems.length) return;
   try {
     const { errorText, metricsGaps, shellWord } = await import('../../tools/compliance/compliance.mjs');
-    const { boardId, inScope, stopBaseline } = await import('../../tools/metrics/baseline.mjs');
+    const { boardId, boardIds, inScope, stopBaseline } = await import('../../tools/metrics/baseline.mjs');
     const tool = path.join(hookRoot, 'tools', 'metrics', 'metrics.mjs');
-    for (const { dir, name, real } of sessionItems) {
+    const steps = await import('../../tools/compliance/close-steps.mjs');
+    const closer = gate.mode === 'closer';
+    const work = boardCalls.filter((call) => !READ_TOOLS.includes(call.tool) && !(call.shell !== undefined && steps.readsOnly(call.shell)));
+    for (const place of sessionItems) {
+      const { dir, name, real } = place;
       try {
         const readBoard = () => fs.readFileSync(path.join(dir, 'STATUS.md'), 'utf8');
         let found;
@@ -584,7 +702,7 @@ async function metricsStep() {
         for (const problem of [ignored && `baseline ignored: ${ignored}`, damaged && `baseline row damaged at ledger line ${damaged}`, damagedMeasure && `measure row damaged at ledger line ${damagedMeasure}`, unsaved && `baseline not saved: ${why}`].filter(Boolean)) {
           const line = `task-close-check: metrics of ${shellWord(name)}: ${problem}`;
           console.error(line);
-          logRefusal(gate.mode, name, '-', 'metrics', line);
+          logRefusal(gate.mode, name, '-', 'metrics', line, judgedAs(false));
         }
         const cols = findColumns(board);
         if (!cols) continue;
@@ -594,24 +712,35 @@ async function metricsStep() {
           const id = saysDone(c, cols) ? idOf(c) : undefined;
           if (id) done.set(id, (done.get(id) ?? 0) + 1);
         }
-        const turned = turnedDone(board, cols, idOf, boardEdits.filter((e) => !e.failed && realOrNull(path.dirname(e.key)) === real));
+        const onBoard = boardIds(board);
+        const edits = boardEdits.filter((e) => !e.failed && realOrNull(path.dirname(e.key)) === real);
+        const turned = turnedDone(board, cols, idOf, edits);
+        const item = { place, cols, ledger, turned, turnedNew: turnedDone(board, cols, idOf, edits.filter((e) => newEdits.has(e))), ids: [] };
+        judged.push(item);
+        // The calls of this item alone: every one for the named rule, the shell commands for the closer mode.
+        const ofItem = (runs) => steps.commandsOfItem(runs, place, allItems, itemNames);
+        const [named, commands] = closer ? [[], ofItem(shellRuns)] : [ofItem(work), []];
         for (const [id, doneRows] of done) {
           if (!inScope(id, { count: doneRows, baseline, ledger })) continue;
+          item.ids.push(id);
           const reopened = Object.hasOwn(baseline.reopened, id) ? baseline.reopened[id] : undefined;
-          const gaps = metricsGaps(dir, id, { ledger, tool, doneRows, reopened });
+          const gaps = metricsGaps(dir, id, { ledger, tool, doneRows, reopened, boardIds: onBoard });
           if (!gaps.length) continue;
-          // Without the transcript nothing says who worked on the row.
-          const mine = !transcriptError && (turned.has(id) || namedInCalls(id));
+          // How the session owns the row: without the transcript nothing says who worked on it.
+          let owned = 'unknown';
+          if (!transcriptError && closer) owned = steps.closedBySession({ id, word: wordOf(id), ledger, start: startedAt, turned, commands }) ? 'closed' : 'none';
+          else if (!transcriptError) owned = turned.has(id) ? 'edit' : namedIn(named, id) ? 'named' : 'none';
+          const refused = gate.mode !== 'log' && owned !== 'none' && owned !== 'unknown';
           for (const gap of gaps) {
             const message = `task-close-check: metrics of ${shellWord(id)} in ${shellWord(name)} missing: ${gap}`;
-            logRefusal(gate.mode, name, id, 'metrics', message);
-            if (mine && gate.mode === 'enforce') metricsRefusals.push(message);
+            logRefusal(gate.mode, name, id, 'metrics', message, { ...judgedAs(refused), owned });
+            if (refused) metricsRefusals.push(message);
           }
         }
       } catch (err) {
         const line = `task-close-check: metrics of ${shellWord(name)} not checked: ${errorText(err)}`;
         console.error(line);
-        if (err.baseline) logRefusal(gate.mode, name, '-', 'metrics', line);
+        if (err.baseline) logRefusal(gate.mode, name, '-', 'metrics', line, judgedAs(false));
       }
     }
   } catch (err) {
@@ -619,9 +748,105 @@ async function metricsStep() {
   }
 }
 
+// The corrections of the owner with no owner-correction row, one gap each. Every gap is one log line a day, told apart by its
+// line in the transcript and never by its words; unless the mode is log, a session with an item is refused. A failure is one line and no refusal.
+async function correctionStep() {
+  if (!gateRead || transcriptError) return;
+  try {
+    const { GENERAL_LINE, gapLine, openCorrections } = await import('../../tools/compliance/corrections.mjs');
+    const open = openCorrections(typed, shellResults);
+    if (!open.length) return;
+    const slashed = (p) => p.split(path.sep).join('/');
+    const tool = slashed(path.join(hookRoot, 'tools', 'metrics', 'metrics.mjs'));
+    const [only, ...others] = sessionItems;
+    const item = only && !others.length ? only : undefined;
+    const refused = Boolean(only) && gateRead.mode !== 'log';
+    const gaps = open.map((correction) => {
+      const gap = gapLine(correction, { tool, item: item ? slashed(item.dir) : null });
+      const when = Number.isNaN(correction.time) ? '' : `typed ${new Date(correction.time).toISOString()}, `;
+      logRefusal(gateRead.mode, item?.name ?? '-', '-', 'correction', `${gap} (${when}line ${correction.at + 1})`, judgedAs(refused));
+      return gap;
+    });
+    if (refused) metricsRefusals.push(...gaps, GENERAL_LINE);
+  } catch (err) {
+    // The code or the kind of the error alone: no text of a message may be printed.
+    console.error(`task-close-check: the owner corrections were not checked: ${err.code ?? err.name}`);
+  }
+}
+
+// The plan a record names in its first line, `run-validator: <plan> <row>`, by its file name.
+const recordedPlan = (record) => /^run-validator: (.*) \S+$/.exec(record.split(/\r?\n/, 1)[0])?.[1].split(/[\\/]/).pop();
+
+// The records run-validator left for a plan, none when its records folder is not there. The file name of a record may also
+// start like the name of this plan (`T1.old` beside `T1`), so its first line decides.
+function runRecords(plan) {
+  const runs = path.join(path.dirname(plan), 'validator-runs');
+  const mine = `${path.basename(plan).replace(/\.md$/i, '')}.`;
+  let names = [];
+  try { names = fs.readdirSync(runs); } catch (err) { if (err.code !== 'ENOENT') throw err; }
+  return names.filter((n) => n.startsWith(mine) && n.endsWith('.txt')).map((n) => fs.readFileSync(path.join(runs, n), 'utf8'))
+    .filter((record) => recordedPlan(record) === path.basename(plan));
+}
+
+// The close steps (tools/compliance/close-steps.mjs) of the tasks this session closed: a row the metrics rule has in scope,
+// with no close row older than the session, that an edit or a shell call of the session set to done. The plan lookup is slow
+// on a large item, and a session stops many times: the item folder is walked, once, and a records folder read only for a task
+// whose closing write is newer than the last Stop. The other steps have no such limit. A failure is one line and no step.
+async function closeStepLines() {
+  let why = (err) => err.code ?? oneLine(err.message);
+  try {
+    why = (await import('../../tools/compliance/compliance.mjs')).errorText;
+    const steps = await import('../../tools/compliance/close-steps.mjs');
+    const tool = path.join(hookRoot, 'tools', 'run-validator', 'run-validator.mjs');
+    const tasks = [];
+    for (const { place, cols, ledger, turned, turnedNew, ids } of judged) {
+      const { dir } = place;
+      const ofItem = (runs) => steps.commandsOfItem(runs, place, allItems, itemNames);
+      const commands = ofItem(shellRuns);
+      const closed = ids.filter((id) => steps.closedBySession({ id, word: wordOf(id), ledger, start: startedAt, turned, commands }));
+      if (!closed.length) continue;
+      const added = ofItem(newRuns);
+      const fresh = closed.filter((id) => steps.wroteDone({ id, word: wordOf(id), turned: turnedNew, commands: added }));
+      const { findPlans, planOfItem } = await import('../../tools/run-validator/run-validator.mjs');
+      const states = cols.rows.map((c) => plain(c[cols.state] ?? '').replace(/[^A-Za-z]/g, '').toLowerCase());
+      let plans;
+      const plansOf = (id) => (plans ??= findPlans(dir, fresh)).get(id);
+      for (const id of closed) {
+        const file = fresh.includes(id) ? planOfItem(dir, id, plansOf).file : undefined;
+        tasks.push({ id, dir, validate: file !== undefined && !steps.passed(runRecords(file)), docs: steps.docsDue(states, ledger, id) });
+      }
+    }
+    return steps.closeLines({ tasks, tool, used: skillsUsed, said: steps.hookLines(hookTexts) });
+  } catch (err) {
+    console.error(`task-close-check: the close steps were not checked: ${why(err)}`);
+    return [];
+  }
+}
+
+// The approval each plan of the session lacks: its estimate recorded without the words of the owner, no approve-work add in
+// the session and no live entry of the list for it. The list is read only when there is such a plan. A failure is one line.
+async function approvalStepLines() {
+  if (!metricsOn) return [];
+  let why = (err) => err.code ?? oneLine(err.message);
+  try {
+    why = (await import('../../tools/compliance/compliance.mjs')).errorText;
+    const steps = await import('../../tools/compliance/close-steps.mjs');
+    if (steps.approvedByShell(shellRuns.map((run) => run.command))) return [];
+    const plans = steps.unquotedPlans(shellRuns.map(({ command, cwd }) => ({ command, cwd: cwd ?? input.cwd ?? '.' })));
+    if (!plans.length) return [];
+    const { liveEntries } = await import('../../tools/approve-work/approve-work.mjs');
+    const tool = path.join(hookRoot, 'tools', 'approve-work', 'approve-work.mjs');
+    return steps.approvalLines({ plans, entries: liveEntries(), tool, said: steps.hookLines(hookTexts) });
+  } catch (err) {
+    console.error(`task-close-check: the approval of a plan was not checked: ${why(err)}`);
+    return [];
+  }
+}
+
 await recordCloses();
 await complianceStep(closeWork);
 await metricsStep();
+await correctionStep();
 
 const refusal = refusals.length ? [...refusals, 'Fix what is named; the close row is written only when nothing is refused.'] : [];
 const unrecorded = metricsRefusals.length ? [...metricsRefusals, 'Record the rows named above with the commands given, then stop.'] : [];
@@ -637,9 +862,17 @@ if (transcriptError) {
   if (refusal.length) console.error(refusal.join('\n'));
   process.exit(refusal.length ? 2 : 0);
 }
+// Named after every other rule: context for one more turn when nothing is refused, else lines after the refusal.
+const steps = [...await closeStepLines(), ...await approvalStepLines()];
+const tell = () => {
+  if (steps.length) console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'Stop', additionalContext: steps.join('\n') } }));
+};
 // A damaged line is reported but never blocks.
 if (malformed.length) console.error(`task-close-check: skipped ${malformed.length} malformed transcript line(s), first at line ${malformed.slice(0, 5).join(', ')}`);
-if (!statusEdits.size && !enforceGaps.length && !blocked.length) process.exit(0);
+if (!statusEdits.size && !enforceGaps.length && !blocked.length) {
+  tell();
+  process.exit(0);
+}
 
 const gaps = [];
 const counted = [];
@@ -704,4 +937,8 @@ if (saveFile !== undefined && lastSave < lastEditAt.get(saveFile)) gaps.push(`${
 
 if (gaps.length) console.error([...gaps, 'Before stopping: write each missing audit report (the validator report always, the codex report unless the task\'s tier file proves the low tier), add the closing record of a Change, save the task close with mem_save, or with the memory fallback when Engram is missing, then stop.'].join('\n'));
 if (blocked.length) console.error(blocked.join('\n'));
-if (gaps.length || blocked.length) process.exit(2);
+if (gaps.length || blocked.length) {
+  if (steps.length) console.error(steps.join('\n'));
+  process.exit(2);
+}
+tell();

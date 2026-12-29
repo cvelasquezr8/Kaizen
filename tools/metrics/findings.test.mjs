@@ -519,3 +519,14 @@ test('findingStats counts 20,000 rows of one task and round', async () => {
   assert.deepEqual(got.warnings, [`T1 r1: ${ids.replaceAll(', ', ' and ')} share where "a.mjs:1"`]);
   assert.deepEqual(got.repeats, []);
 });
+
+test('late rows: findings --record resumes after an audit row written later with the same counts', (t) => {
+  const item = one(t, 'T1', CASE_A);
+  record(item, 'audit', { ...DERIVED_A[0], backfilled: 'yes' });
+  const r = cli(item, '--task', 'T1', '--round', '1', '--record');
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout, 'recorded 2 audit rows (resumed after 1)\n');
+  // The row written by hand stays as it was.
+  assert.deepEqual(rowsOf(item).filter((x) => x.kind === 'audit').map(pick), [{ ...DERIVED_A[0], backfilled: 'yes' }, ...DERIVED_A.slice(1)]);
+  assert.equal(cli(item, '--task', 'T1', '--round', '1', '--record').stdout, 'recorded 0 audit rows (already recorded)\n');
+});

@@ -1,14 +1,14 @@
 # daily
 Runs the scheduled jobs that are due. `checks/schedule.json` says how often each one is due, its time limit and its command; `checks/schedule.mjs` reads and writes the results and holds the due rule. No dependencies; Node 20+.
 
-It runs from the Kaizen checkout: it needs `checks/`, which an installed copy does not have.
+It runs from the Kaizen checkout: it needs `checks/`, which an installed copy does not have. At its start it removes every variable of git from its environment (`GIT_...`, any case) but the settings (`GIT_CONFIG...`): a runner started from a git hook carries the ones of that repository, and no job may work there.
 
 ```
 node tools/daily/daily.mjs run [--job <id>] [--home <dir>]
 ```
 - With no `--job`, the built jobs that are due run one after another, in the order of the table.
 - `--job <id>` runs that one job, due or not. An unknown id, one that waits and one that is a report are usage errors.
-- An entry whose key is not `F<digits>`, or whose `every` is not a string, is never run (`checks/schedule.mjs` names it `FAILED`); with `--job` it is a usage error.
+- An entry whose key is not `F<digits>`, or whose `every` is not `day`, `week` or `month`, is never run (`checks/schedule.mjs` names it `FAILED`); with `--job` it is a usage error.
 - `--home <dir>` replaces the user home: state and logs are under `<dir>/.claude/kaizen`.
 - Exit: `0` nothing failed (nothing due, `already running` and low memory included), `1` a job failed or the runner could not do its work, `2` usage error.
 - It does not start when free memory is under 2 GB (`measure` of `tools/memcheck`), and says so. When memory cannot be measured it starts nothing and exits 1.
@@ -37,17 +37,23 @@ The limit of the daily backup, 60 s, is an assumption: it was not measured. A li
 
 - The runner is alive when its pid exists and the start time in the process table is the recorded one (10 s of tolerance: a pid can be reused). A process table that cannot be read means alive.
 - Runner alive: `already running`.
-- Runner dead with a job: the next runner looks in the process table for what is alive of the job: the processes the lock names (the job is the one made between its two start times, 1 s on each side) and any that descend from them, also under a parent that is dead. Under a dead parent only what was made before the limit of the job and the 60 s of the wait is taken. The death of the job is not enough.
+- Runner dead with a job: the next runner looks in the process table for what is alive of the job: the processes the lock names (the job is the one made between its two start times, 1 s on each side) and any that descend from them, also under a parent that is dead. Under a parent this run never saw alive only what was made before the limit of the job and the 60 s of the wait is taken; under one it saw, what was made before it was seen gone. A hidden creation time is no sighting. The death of the job is not enough.
   - Alive inside the limit: `already running`.
   - Alive past the limit: the next runner ends them, waits for them, and then runs.
   - Nothing alive: the next runner takes the lock.
   - No process table: `already running`.
-- Runner dead, job with no pid: held until the limit of the job has passed, then free. Off Windows such a job may still live after that.
+- Runner dead, job with no pid: held until the limit of the job has passed, then free; a start more than 5 minutes ahead of the clock counts as passed. Off Windows such a job may still live after that.
 - A lock that cannot be understood counts as held until it is 1 minute old.
 
 A dead lock is replaced only under the guard file `runner.lock.takeover`, which holds who made it: the lock is read again, the guard has to be the maker's still, and the lock is read back after. A guard older than 30 s is one a runner left when it died, and is cleared. To unlock by hand, remove `runner.lock` when no runner or job is running.
 
 When a runner is killed, what its job had started may live on: the next run looks for it as above. A process whose own parent had already ended may not be found.
+
+What the table cannot show:
+- A process number that the system gives to another program within seconds, or within the minute of the wait when the table cannot be read, can be taken for one of the job, and that program be ended.
+- A number that is given again inside the tree of the job is not followed.
+- A runner killed between the result of a leftover and the lock counts that failure twice.
+- What was started by a process that began and ended between two reads is not found. Nor is what a process no run saw alive started after the limit of the job and the wait.
 
 ## Backup job
 `backup-job.mjs` is the daily backup (`F63`). It runs `tools/engram-backup` twice: `backup` into the folder of `KAIZEN_ENGRAM_BACKUP_DIR`, then `verify` of that file in the restore folder `kaizen-daily-restore` of the temp folder. The store is `ENGRAM_DATA_DIR` when set, else `.engram` of the home.

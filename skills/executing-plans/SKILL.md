@@ -29,7 +29,7 @@ Workers never decide. A question, a spec conflict or a plan defect goes back to 
 2. Work on a feature branch, never on the default branch (`method/safety.md`, Branches and commits). Delivery follows the strategy in the document header; default is one squash commit per repo on a delivery branch plus a history bundle.
 3. Resume from the document: `done` rows stay done. After compaction trust the table and `git log` over memory; never redo committed work.
 4. Order tasks that consume what another produces (interface, helper, shared state); log the ruling when a spec and a task disagree. Only tasks with disjoint edit surfaces and no shared interface run in parallel; tasks that need the same file run one after the other or in isolated worktrees. Worktree rule: `method/safety.md`, Worktrees.
-5. At plan approval, before any task, record one `task` row per task (recorded rows stay on resume): `metrics estimate <plan> --record <item> --task <id> --type <type> --row <Tn> --base <baseline sha> --risk <flag>`. Parallel tasks on one branch judge the whole range from their own recorded baseline; that can only raise their tier.
+5. At plan approval, before any task, record one `task` row per task (kept on resume): `metrics estimate <plan> --record <item> --task <id> --type <type> --row <Tn> --base <baseline sha> --risk <flag> --quote "<owner words>"`. Parallel tasks on a branch judge the whole range from their own baseline; that can only raise their tier.
 
 ## The task loop
 
