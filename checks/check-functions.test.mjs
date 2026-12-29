@@ -150,10 +150,14 @@ test('a support entry with no reason fails', () => {
   }
 });
 
-test('--same passes on equal lists, whatever the order of the components', () => {
+test('--same passes on equal lists', () => {
+  assert.deepEqual(check({ same: decided(contract()) }), { code: 0, out: 'FUNCTIONS OK 71\nSAME 71\n', err: '' });
+});
+
+test('--same fails on the same components in another order, which changes the function they are about', () => {
   const same = decided(contract());
   same.functions.F02.components.reverse();
-  assert.deepEqual(check({ same }), { code: 0, out: 'FUNCTIONS OK 71\nSAME 71\n', err: '' });
+  assert.deepEqual(check({ same }), { code: 1, out: lines('FUNCTIONS OK 71', `DIFF F02 components: ["tool:b","tool:c"] here, ["tool:c","tool:b"] in the --same file ${EDIT}`, 'SAME FAIL 1'), err: '' });
 });
 
 test('--same fails on a component moved to another function and names both', () => {
@@ -163,7 +167,7 @@ test('--same fails on a component moved to another function and names both', () 
     out: lines(
       'FUNCTIONS OK 71',
       `DIFF F01 components: [] here, ["tool:a"] in the --same file ${EDIT}`,
-      `DIFF F02 components: ["tool:a","tool:b","tool:c"] here, ["tool:b","tool:c"] in the --same file ${EDIT}`,
+      `DIFF F02 components: ["tool:b","tool:c","tool:a"] here, ["tool:b","tool:c"] in the --same file ${EDIT}`,
       'SAME FAIL 2',
     ),
     err: '',
@@ -240,6 +244,10 @@ const repeated = (id, times) => JSON.stringify(contract()).replace('"functions":
 
 test('an id written more than once fails and is named once, although its last block is sound', () => {
   for (const times of [1, 2]) fails(check({ functions: repeated('F20', times) }), `FAIL F20 functions: written twice ${EDIT}`);
+});
+
+test('an id written with a JSON escape counts as the id it decodes to', () => {
+  for (const text of [repeated('F\\u00320', 1), repeated('\\u004620', 1)]) fails(check({ functions: text }), `FAIL F20 functions: written twice ${EDIT}`);
 });
 
 test('a text that quotes an id is not a repeat', () => {

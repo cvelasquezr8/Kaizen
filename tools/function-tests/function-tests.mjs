@@ -20,7 +20,7 @@ const KINDS = ['due', 'quiet', 'skipped'];
 const CASE_VARS = ['KAIZEN_ITEMS_ROOT', 'KAIZEN_RAMQUEUE_USER_HOME', 'KAIZEN_RAMQUEUE_OWNER_PID', 'KAIZEN_WATCHDOG_STALL', 'KAIZEN_WATCHDOG_EVERY', 'KAIZEN_WATCHDOG_WAIT'];
 const PATH_VARS = ['KAIZEN_ITEMS_ROOT', 'KAIZEN_RAMQUEUE_USER_HOME'];
 const INPUT_PATHS = ['cwd', 'transcript_path', 'agent_transcript_path'];
-const EXIT_2_IS_NO_DENY = ['PostToolUse', 'PostToolUseFailure', 'SessionEnd']; // events where exit 2 blocks nothing
+const EXIT_2_IS_NO_DENY = ['PostToolUse', 'PostToolUseFailure', 'SessionEnd', 'InstructionsLoaded']; // events where exit 2 blocks nothing
 const AT_ONCE = 4; // functions running at a time
 const CASE_MS = 60_000;
 const HELD_MS = 10_000; // how long the removal of a case folder is tried again
@@ -79,11 +79,18 @@ const ending = (r, cfg) => (r.timedOut ? overTime(cfg) : r.error ?? (reasonIn(r.
 // The text of anything thrown.
 const thrown = (e) => (e instanceof Error ? e.message || e.name : `thrown ${inspect(e)}`);
 
-// Waits for a callback of a case no longer than the time the case has left. One that blocks and does not return is not stopped.
+// Waits for a callback of a case no longer than the time the case has left. One that blocks is not stopped, and fails when it
+// returns after that time: its timer had no turn to fire.
 function inTime(cfg, left, name, call) {
   let timer;
-  const late = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`${overTime(cfg)} in ${name}`)), left()); });
-  return Promise.race([(async () => call())(), late]).finally(() => clearTimeout(timer));
+  const timeout = () => new Error(`${overTime(cfg)} in ${name}`);
+  const late = new Promise((_, reject) => { timer = setTimeout(() => reject(timeout()), left()); });
+  const answer = (async () => {
+    const value = await call();
+    if (!left()) throw timeout();
+    return value;
+  })();
+  return Promise.race([answer, late]).finally(() => clearTimeout(timer));
 }
 
 // True when value names a place in root (a real path). Its text must begin in root, so nothing elsewhere (another drive, a
@@ -146,12 +153,18 @@ async function removal(dir) {
 
 // Gives fn a new folder with a home, a temp folder, a guard home holding the shipped guard config and an empty repository
 // with no remote, the environment to use there and the time left of the case. The folder is removed whatever happens; links
-// in it are not followed. A folder that stays fails the case.
+// in it are not followed. Returns { result, held }: what fn answered and, when the folder stays, why, which fails the case.
+// What fn throws is thrown on, with that reason added after its own.
 async function inScratch(cfg, fn) {
   const deadline = Date.now() + cfg.timeoutMs;
   const left = () => Math.max(0, deadline - Date.now());
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-function-')));
   let over = false;
+  const release = async () => {
+    over = true;
+    const stays = await removal(root);
+    return stays && `a process still holds the scratch folder (${stays.code}): ${root}`;
+  };
   try {
     const s = { root, home: path.join(root, 'home'), temp: path.join(root, 'temp'), guardHome: path.join(root, 'guardHome'), repo: path.join(root, 'repo') };
     s.write = (rel, text) => {
@@ -170,13 +183,17 @@ async function inScratch(cfg, fn) {
     s.env = { ...env }; // a copy: what a case changes there never reaches its hooks
     const git = await execute('git', ['init', '--quiet', s.repo], { cwd: root, env, timeoutMs: left() });
     if (git.exit !== 0) throw new Error(`git init: ${ending(git, cfg)}`);
-    return await fn(s, env, left);
-  } finally {
-    over = true;
-    const held = await removal(root);
-    if (held) throw new Error(`a process still holds the scratch folder (${held.code}): ${root}`);
+    const result = await fn(s, env, left);
+    return { result, held: await release() };
+  } catch (e) {
+    const held = await release();
+    if (!held) throw e;
+    throw new (e instanceof Refused ? Refused : Error)(`${thrown(e)}; ${held}`);
   }
 }
+
+// The reason of a case followed by that of a scratch folder that stayed, or null when there is neither.
+const withHeld = (why, held) => [why, held].filter(Boolean).join('; ') || null;
 
 // The hooks the wiring starts for a call: every group whose matcher takes the whole name; no matcher, or `*`, takes all.
 function wired(cfg, event, name) {
@@ -211,13 +228,16 @@ const jsonLines = (file) => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8')
 
 // Why the case may not start its hooks, or undefined. A case may not choose the mode of a guard or a rule, nor lead a hook
 // out of its scratch folder by a variable, a path of the input or the folder of the logs. tool_input is not judged.
-function refusal(cfg, s, vars, input) {
+function refusal(cfg, s, event, vars, input) {
   for (const [name, value] of Object.entries(vars)) {
     if (!CASE_VARS.includes(name)) return `a case may not set ${name}`;
     if (PATH_VARS.includes(name) && !inside(s.root, String(value))) return `${name} points outside the scratch folder`;
   }
+  if (input?.hook_event_name !== undefined && input.hook_event_name !== event) return `the input's hook_event_name is ${input.hook_event_name}, but the case's event is ${event}`;
+  // A hook may join the session id to a path.
+  if (input?.session_id !== undefined && !/^[\w-]+$/.test(input.session_id)) return "the input's session_id is not a plain id";
   for (const key of INPUT_PATHS) {
-    if (input?.[key] != null && !inside(s.root, String(input[key]))) return `the input's ${key} points outside the scratch folder`;
+    if (input?.[key] != null && input[key] !== '' && !inside(s.root, String(input[key]))) return `the input's ${key} points outside the scratch folder`;
   }
   if (!inside(s.root, path.join(s.guardHome, 'logs'))) return 'the logs folder of the scratch guard home leads outside the scratch folder';
   const guards = path.join(s.guardHome, 'guards.json');
@@ -226,14 +246,14 @@ function refusal(cfg, s, vars, input) {
 }
 
 // One case of a hook function: null when it passes, else why it failed.
-function hookCase(cfg, entry, kind) {
-  return inScratch(cfg, async (s, env, left) => {
+async function hookCase(cfg, entry, kind) {
+  const { result, held } = await inScratch(cfg, async (s, env, left) => {
     await inTime(cfg, left, 'files', () => entry.files?.(s));
     const vars = (await inTime(cfg, left, 'env', () => entry.env?.(s))) ?? {};
     const input = await inTime(cfg, left, 'input', () => entry.input(kind === 'skipped' ? 'due' : kind, s));
-    const why = refusal(cfg, s, vars, input);
+    const why = refusal(cfg, s, entry.event, vars, input);
     if (why) throw new Refused(why);
-    let hooks = wired(cfg, entry.event, entry.event === 'SubagentStop' ? input.agent_type : entry.tool);
+    let hooks = wired(cfg, entry.event, entry.event === 'SubagentStop' ? input.agent_type : input?.tool_name ?? entry.tool);
     if (kind === 'skipped') {
       if (!hooks.some((h) => h.name === entry.removes)) return `removes ${entry.removes}, which the wiring does not start for this call`;
       hooks = hooks.filter((h) => h.name !== entry.removes);
@@ -255,9 +275,11 @@ function hookCase(cfg, entry, kind) {
     const want = kind === 'quiet' ? entry.expect?.quiet ?? 'allow' : entry.expect?.due;
     return want && got !== want ? `decision ${got}, expected ${want}` : null;
   });
+  return withHeld(result, held);
 }
 
 const RESULT = /^\((pass|fail)\) (.*?)(?: \[[\d.]+\s?\w*\])?$/; // a test line of the host of mod tests
+const CLOSING = /^Ran \d+ tests? across \d+ files?\./; // the line that ends a whole run of that host
 
 // What the host printed about a failed test, the indented lines after its own, on one line.
 function detailAfter(lines) {
@@ -265,41 +287,56 @@ function detailAfter(lines) {
   return lines.slice(0, end < 0 ? lines.length : end).map((line) => line.trim()).filter(Boolean).join(' ').slice(0, 300);
 }
 
+// Why the named test of a run of the host does not pass, or null.
+function testReason(cfg, r, name) {
+  const lines = r.stdout.split(/\r?\n/);
+  const said = lines.map((line) => RESULT.exec(line));
+  // 1 is a run with a failed test, but also a host that broke off: a failed test line or the closing line tells them apart.
+  const ran = r.exit === 0 || (r.exit === 1 && lines.some((line, i) => said[i]?.[1] === 'fail' || CLOSING.test(line)));
+  if (r.timedOut || r.error || !ran) return ending(r, cfg);
+  const failed = said.findIndex((test) => test?.[1] === 'fail' && test[2] === name);
+  if (failed >= 0) {
+    const detail = detailAfter(lines.slice(failed + 1));
+    return `test "${name}" failed${detail ? `: ${detail}` : ''}`;
+  }
+  if (said.some((test) => test?.[2] === name)) return null;
+  return `test "${name}" did not run${r.stderr.trim() ? `: ${reasonIn(r.stderr)}` : ''}`;
+}
+
+const slashed = (file) => file.replaceAll('\\', '/');
+
 // The cases of a mod function, as a function of the kind: two named tests of the mod's host, and for skipped a copy of the
 // mod that names no module, which its host must refuse.
 function modCases(cfg, entry) {
-  const mod = path.resolve(cfg.home, entry.mod);
+  const mod = path.resolve(cfg.home, slashed(entry.mod));
   const host = (folder) => inScratch(cfg, (s, env, left) => execute('claude', ['plugin', 'test', folder(s)], { cwd: s.repo, env, timeoutMs: left() }));
   let tests; // one run of the host answers for both named tests
   return async (kind) => {
     if (kind === 'skipped') {
-      const r = await host((s) => {
+      const { result: r, held } = await host((s) => {
         const copy = path.join(s.root, 'mod');
         // Links are followed: a copied link would let the write below reach the source.
         fs.cpSync(mod, copy, { recursive: true, dereference: true });
         fs.writeFileSync(path.join(copy, 'hooks', 'hooks.json'), '{ "modules": [] }\n');
         return copy;
       });
-      return r.exit === 1 && r.stderr.includes('names none in "modules"') ? null : `the mod with no module: ${ending(r, cfg)}`;
+      const refused = !r.timedOut && r.exit === 1 && r.stderr.includes('names none in "modules"');
+      return withHeld(refused ? null : `the mod with no module: ${ending(r, cfg)}`, held);
     }
-    const r = await (tests ??= host(() => mod));
-    // 1 is a run with a failed test; anything else than 0 or 1 is a host that did not finish its run.
-    if (r.timedOut || r.error || (r.exit !== 0 && r.exit !== 1)) return ending(r, cfg);
-    const name = entry[kind];
-    const lines = r.stdout.split(/\r?\n/);
-    const at = lines.findIndex((line) => RESULT.exec(line)?.[2] === name);
-    if (at < 0) return `test "${name}" did not run${r.stderr.trim() ? `: ${reasonIn(r.stderr)}` : ''}`;
-    if (RESULT.exec(lines[at])[1] === 'pass') return null;
-    const detail = detailAfter(lines.slice(at + 1));
-    return `test "${name}" failed${detail ? `: ${detail}` : ''}`;
+    const { result: r, held } = await (tests ??= host(() => mod));
+    return withHeld(testReason(cfg, r, entry[kind]), held);
   };
 }
 
-// Why the case is about another hook or mod than the one that serves the function: the first its contract entry lists.
+// Why the case is about another hook or mod than the one that serves the function: the first its contract entry lists. A mod
+// is only that folder of this checkout: the tests of another one say nothing about the shipped mod.
 function mismatch(cfg, id, entry) {
-  const about = entry.mod ? `mod:${path.basename(entry.mod)}` : `hook:${entry.removes}`;
+  const mod = entry.mod && slashed(entry.mod);
+  const about = mod ? `mod:${path.posix.basename(mod)}` : `hook:${entry.removes}`;
   const listed = [cfg.functions[id].components].flat().find((component) => /^(hook|mod):/.test(component));
-  return about === listed ? undefined : `the case is about ${about}, but the contract gives ${id} ${listed ?? 'no hook and no mod'}`;
+  if (about !== listed) return `the case is about ${about}, but the contract gives ${id} ${listed ?? 'no hook and no mod'}`;
+  const folder = `skills/${listed.slice(listed.indexOf(':') + 1)}`;
+  return mod && mod !== folder ? `the mod of ${id} is ${folder}, not ${entry.mod}` : undefined;
 }
 
 async function runOne(cfg, id) {
@@ -410,6 +447,9 @@ export async function main(argv, options = {}) {
 // Node loads a script by its real path, so the path it was started by is resolved too: it may go through a junction or a link.
 const real = (file) => fs.realpathSync.native(file);
 if (process.argv[1] && fs.existsSync(process.argv[1]) && real(process.argv[1]) === real(fileURLToPath(import.meta.url))) {
+  // Callbacks of the cases run in this process: with the caller's git variables, a plain git there would work on the repository
+  // they name, not on the folder it is given.
+  for (const name of Object.keys(process.env)) if (/^GIT_/i.test(name)) delete process.env[name];
   const { code, lines } = await main(process.argv.slice(2));
   (code === 2 ? console.error : console.log)(lines.join('\n'));
   process.exitCode = code;

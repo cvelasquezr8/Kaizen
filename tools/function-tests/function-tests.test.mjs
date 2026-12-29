@@ -705,6 +705,15 @@ if (path.parse(process.execPath).name === 'claude') {
   const answer = JSON.parse(fs.readFileSync(path.join(folder, 'answer.json'), 'utf8'))[copy ? 'copy' : 'mod'];
   fs.writeSync(1, answer.stdout ?? '');
   fs.writeSync(2, answer.stderr ?? '');
+  // Leaves a child in the folder the host runs in, and writes its id where the test can end it.
+  if (answer.leave) {
+    const { NODE_OPTIONS, ...env } = process.env;
+    const child = require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { env, stdio: 'ignore', detached: process.platform === 'win32' });
+    child.unref();
+    fs.writeFileSync(answer.leave, JSON.stringify({ pid: child.pid, root: path.dirname(process.cwd()) }));
+  }
+  // Waits to be ended; the second limit only keeps a failed kill from leaving it for good.
+  if (answer.hang) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 120000);
   process.exit(answer.exit);
 }
 `);
@@ -816,4 +825,193 @@ test('is long', async () => { expect('a'.repeat(1000)).toBe('b') })
   assert.equal(long.length, start.length + 300);
   assert.equal(result.code, 1);
   assert.equal(fs.readFileSync(modules, 'utf8'), json({ modules: ['./register.ts'] }));
+});
+
+// The lines of a function whose three cases fail for one reason.
+const failed = (id, why) => ['due', 'quiet', 'skipped'].map((kind) => `FAIL ${id} ${kind}: ${why}`);
+
+test('the hooks are those of the tool the input names, not of the tool of the case', async (t) => {
+  const k = kit(t, {
+    hooks: { guard: GUARD, other: '' },
+    events: { PreToolUse: [{ matcher: 'Bash', run: ['guard'] }, { matcher: 'Agent', run: ['other'] }] },
+    cases: {
+      one: {
+        F01: ENTRY(`tool: 'Agent',
+    input: (kind) => ({ tool_name: 'Bash', hook_event_name: 'PreToolUse', session_id: 'abc-1_2', tool_input: { command: kind === 'due' ? 'boom' : 'ls' } }),`),
+      },
+    },
+  });
+  assert.deepEqual((await runFunctions(['F01'], k.options)).lines, [...three('F01'), 'CASES 3/3']);
+});
+
+test('an input about another event than the case, or whose session id is not a plain id, is refused before any hook starts', async (t) => {
+  const input = (extra) => `input: () => ({ ...${json(extra)}, tool_input: { command: 'ls' } }),`;
+  const sessions = { F02: '..\\..\\x', F03: '../x', F04: '', F05: 'a b' };
+  const cases = { F01: ENTRY(input({ hook_event_name: 'PostToolUse' })), ...Object.fromEntries(Object.entries(sessions).map(([id, session]) => [id, ENTRY(input({ session_id: session }))])) };
+  const k = kit(t, { hooks: { guard: (at) => `fs.writeFileSync(${json(at('started'))}, 'x');` }, events: BASH, cases: { one: cases } });
+  assert.deepEqual((await runFunctions(Object.keys(cases), k.options)).lines, [
+    ...failed('F01', "refused: the input's hook_event_name is PostToolUse, but the case's event is PreToolUse"),
+    ...Object.keys(sessions).flatMap((id) => failed(id, "refused: the input's session_id is not a plain id")),
+    'CASES 0/15',
+  ]);
+  assert.equal(fs.existsSync(k.at('started')), false, 'a hook started');
+});
+
+test('an empty cwd, transcript_path or agent_transcript_path counts as absent', async (t) => {
+  const k = kit(t, {
+    hooks: { guard: GUARD },
+    events: BASH,
+    cases: { one: { F01: ENTRY(`input: (kind) => ({ cwd: '', transcript_path: '', agent_transcript_path: '', tool_input: { command: kind === 'due' ? 'boom' : 'ls' } }),`) } },
+  });
+  assert.deepEqual((await runFunctions(['F01'], k.options)).lines, [...three('F01'), 'CASES 3/3']);
+});
+
+test('exit 2 on InstructionsLoaded is no deny', async (t) => {
+  const k = kit(t, {
+    hooks: { guard: `if (input.tool_input.command === 'boom') process.exit(2);` },
+    events: { InstructionsLoaded: [{ run: ['guard'] }] },
+    cases: { one: { F01: ENTRY(`event: 'InstructionsLoaded', expect: { due: 'allow' }, proof: (r) => r.hooks.some((h) => h.exit === 2),`) } },
+  });
+  assert.deepEqual((await runFunctions(['F01'], k.options)).lines, [...three('F01'), 'CASES 3/3']);
+});
+
+test('a callback that returns after the limit fails its case with the timeout text', async (t) => {
+  // The callback moves the clock past the limit before it returns, so no speed of the machine decides.
+  const now = Date.now;
+  let ahead = 0;
+  t.mock.method(Date, 'now', () => now() + ahead);
+  globalThis.pastTheLimit = () => { ahead += 2 * WIDE_MS; };
+  t.after(() => delete globalThis.pastTheLimit);
+  const callbacks = {
+    F01: ['files', 'files: () => globalThis.pastTheLimit(),'],
+    F02: ['env', 'env: () => { globalThis.pastTheLimit(); return {}; },'],
+    F03: ['input', "input: () => { globalThis.pastTheLimit(); return { tool_input: { command: 'ls' } }; },"],
+    F04: ['proof', 'proof: () => { globalThis.pastTheLimit(); return true; },'],
+  };
+  const k = kit(t, { hooks: { guard: GUARD }, events: BASH, cases: { one: Object.fromEntries(Object.entries(callbacks).map(([id, [, source]]) => [id, ENTRY(source)])) } });
+  // One function at a time: they share the clock.
+  for (const [id, [name]] of Object.entries(callbacks)) {
+    assert.deepEqual((await runFunctions([id], k.options)).lines, [...failed(id, `timeout after 60 s in ${name}`), 'CASES 0/3']);
+  }
+});
+
+test('run as a command, a plain git of a callback works in its own folder, not where the git variables of the caller point', (t) => {
+  // A copy of the command inside the stand-in checkout reads the cases, contract and wiring of that checkout.
+  const k = kit(t, { hooks: { guard: GUARD }, events: BASH, contract: { F01: {} } });
+  fs.mkdirSync(k.at('tools/function-tests'), { recursive: true });
+  fs.copyFileSync(CLI, k.at('tools/function-tests/function-tests.mjs'));
+  const files = `files: (s) => {
+      execFileSync('git', ['config', 'case.written', 'yes'], { cwd: s.repo });
+      fs.writeFileSync(${json(k.at('seen'))}, execFileSync('git', ['config', '--local', '--get', 'case.written'], { cwd: s.repo, env: s.env, encoding: 'utf8' }));
+    },`;
+  write(k.root, 'tools/function-tests/cases/one.mjs', `import fs from 'node:fs';\nimport { execFileSync } from 'node:child_process';\nexport default { F01: ${ENTRY(files)} };\n`);
+  const home = k.at('caller-home');
+  fs.mkdirSync(home);
+  const clean = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^GIT_/i.test(name)));
+  const env = { ...clean, HOME: home, USERPROFILE: home };
+  assert.equal(spawnSync('git', ['init', '--quiet', k.at('caller-repo')], { env }).status, 0);
+  const config = k.at('caller-repo/.git/config');
+  const before = fs.readFileSync(config, 'utf8');
+  const r = spawnSync(process.execPath, [k.at('tools/function-tests/function-tests.mjs'), '--function', 'F01'], { encoding: 'utf8', env: { ...env, GIT_DIR: k.at('caller-repo/.git') } });
+  assert.equal(fs.readFileSync(config, 'utf8'), before, "the caller's repository changed");
+  assert.equal(r.stdout, [...three('F01'), 'CASES 3/3', ''].join('\n'));
+  assert.equal(fs.readFileSync(k.at('seen'), 'utf8'), 'yes\n');
+});
+
+test('a folder that stays adds its reason after the one the case already had', async (t) => {
+  // A child left in the folder keeps it on Windows; elsewhere the folder goes and the first reason stands alone.
+  const leave = (file) => `const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', detached: ${WIN} });
+  child.unref();
+  fs.writeFileSync(${file}, JSON.stringify({ pid: child.pid, root: path.dirname(process.cwd()) }));`;
+  const input = (id) => `input: (kind) => ({ id: '${id}', tool_input: { command: kind === 'due' ? 'boom' : 'ls' } }),`;
+  const ids = ['F01', 'F02', 'F03'];
+  const k = kit(t, {
+    hooks: { guard: (at) => `const left = path.join(${json(at('left'))}, input.id);\nif (!fs.existsSync(left)) {\n  ${leave('left')}\n}\n${GUARD}` },
+    events: BASH,
+    cases: {
+      one: {
+        F01: ENTRY(`${input('F01')} proof: () => false,`),
+        F02: ENTRY(`${input('F02')} proof: (r, s) => s.write('../../escape.txt', 'x'),`),
+        F03: modEntry('leaves'),
+      },
+    },
+    contract: served({ F03: 'mod:leaves' }),
+  });
+  fs.mkdirSync(k.at('left'));
+  standInMod(k.root, 'skills/leaves', { mod: { ...PASSES, exit: 3, leave: k.at('left/F03') } });
+  standInHost(t, k);
+  const left = () => ids.map((id) => k.at(`left/${id}`)).filter((file) => fs.existsSync(file)).map((file) => JSON.parse(fs.readFileSync(file, 'utf8')));
+  try {
+    const result = await runFunctions(ids, k.options);
+    const got = result.lines.map((line) => line.replace(/; a process still holds the scratch folder \(\w+\): .*$/, '; HELD'));
+    const held = WIN ? '; HELD' : '';
+    const outside = 'refused: write outside the scratch folder: ../../escape.txt';
+    assert.deepEqual(got, [
+      `FAIL F01 due: no proof (decision deny)${held}`, 'ok F01 quiet', 'ok F01 skipped',
+      `FAIL F02 due: ${outside}${held}`, `FAIL F02 quiet: ${outside}`, `FAIL F02 skipped: ${outside}`,
+      `FAIL F03 due: ended with 3${held}`, `FAIL F03 quiet: ended with 3${held}`, 'ok F03 skipped',
+      'CASES 3/9',
+    ]);
+  } finally {
+    for (const { pid, root } of left()) {
+      if (alive(pid)) process.kill(pid);
+      await eventually(() => !alive(pid));
+      fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
+  }
+});
+
+test('the mod of a case is skills/<name> of this checkout, written with either slash', async (t) => {
+  const mods = { F01: (at) => at('elsewhere/skills/fine'), F02: () => 'skills/../elsewhere/skills/fine', F03: () => 'elsewhere/skills/fine', F04: () => 'skills\\fine' };
+  const k = kit(t, {
+    cases: { one: Object.fromEntries(Object.entries(mods).map(([id, mod]) => [id, (at) => json({ mod: mod(at), due: 'a', quiet: 'b' })])) },
+    contract: served(Object.fromEntries(Object.keys(mods).map((id) => [id, 'mod:fine']))),
+  });
+  standInMod(k.root, 'skills/fine', {});
+  standInMod(k.root, 'elsewhere/skills/fine', {});
+  standInHost(t, k);
+  const refused = (id) => failed(id, `refused: the mod of ${id} is skills/fine, not ${mods[id](k.at)}`);
+  assert.deepEqual((await runFunctions(Object.keys(mods), k.options)).lines, [...refused('F01'), ...refused('F02'), ...refused('F03'), ...three('F04'), 'CASES 3/12']);
+});
+
+const CLOSED = 'Ran 2 tests across 1 file. [0.10s]\n';
+
+test('a test name with any failed line fails, with the detail of that line', async (t) => {
+  const k = kit(t, { cases: { one: { F01: modEntry('twice') } }, contract: served({ F01: 'mod:twice' }) });
+  standInMod(k.root, 'skills/twice', { mod: { stdout: `(pass) a [1ms]\n(fail) a [2ms]\n  the second broke\n(pass) b [1ms]\n${CLOSED}`, exit: 1 } });
+  standInHost(t, k);
+  assert.deepEqual((await runFunctions(['F01'], k.options)).lines, ['FAIL F01 due: test "a" failed: the second broke', 'ok F01 quiet', 'ok F01 skipped', 'CASES 2/3']);
+});
+
+test('exit 1 of a mod host counts only with a failed test line or the closing line of a whole run', async (t) => {
+  const answers = {
+    F01: ['killed', { ...PASSES, exit: 1 }],
+    F02: ['threw', { ...PASSES, stderr: 'Error: the host broke\n', exit: 1 }],
+    F03: ['closed', { stdout: PASSES.stdout + CLOSED, exit: 1 }],
+    F04: ['closed-one', { stdout: '(pass) a [1ms]\nRan 1 test across 1 file. [0.10s]\n', exit: 1 }],
+    F05: ['failed-other', { stdout: `${PASSES.stdout}(fail) c [1ms]\n`, exit: 1 }],
+  };
+  const k = kit(t, {
+    cases: { one: Object.fromEntries(Object.entries(answers).map(([id, [name]]) => [id, modEntry(name)])) },
+    contract: served(Object.fromEntries(Object.entries(answers).map(([id, [name]]) => [id, `mod:${name}`]))),
+  });
+  for (const [name, mod] of Object.values(answers)) standInMod(k.root, `skills/${name}`, { mod });
+  standInHost(t, k);
+  assert.deepEqual((await runFunctions(Object.keys(answers), k.options)).lines, [
+    'FAIL F01 due: ended with 1', 'FAIL F01 quiet: ended with 1', 'ok F01 skipped',
+    'FAIL F02 due: Error: the host broke', 'FAIL F02 quiet: Error: the host broke', 'ok F02 skipped',
+    ...three('F03'),
+    'ok F04 due', 'FAIL F04 quiet: test "b" did not run', 'ok F04 skipped',
+    ...three('F05'),
+    'CASES 10/15',
+  ]);
+});
+
+test('the skipped case of a mod fails when the host did not end by the limit', async (t) => {
+  const k = kit(t, { cases: { one: { F01: modEntry('hangs') } }, contract: served({ F01: 'mod:hangs' }) });
+  standInMod(k.root, 'skills/hangs', { copy: { ...REFUSES, hang: true } });
+  standInHost(t, k);
+  const result = await runFunctions(['F01'], { ...k.options, timeoutMs: 10_000 });
+  // Only the skipped line is the point: the host of its copy never ends, so how fast it starts changes nothing.
+  assert.equal(result.lines[2], 'FAIL F01 skipped: the mod with no module: timeout after 10 s');
 });

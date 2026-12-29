@@ -15,7 +15,7 @@ node tools/function-tests/function-tests.mjs --set <name> | --wave <n> | --funct
 - `skipped`: the due input again, without the hook named in `removes`. It passes when that hook was wired for the call, was not started, and the proof is absent. A crash or a timeout fails it, as it fails any case.
 
 The decision is the first of these that holds:
-1. `deny`: a hook answers `permissionDecision: deny`, or `{"decision":"block"}` and exits 0, or exits 2 on any event but `PostToolUse`, `PostToolUseFailure` and `SessionEnd`.
+1. `deny`: a hook answers `permissionDecision: deny`, or `{"decision":"block"}` and exits 0, or exits 2 on any event but `PostToolUse`, `PostToolUseFailure`, `SessionEnd` and `InstructionsLoaded`.
 2. `ask`: a hook answers `permissionDecision: ask`.
 3. `would-deny`: the scratch guard log has a `would-deny` line.
 4. `would-ask`: it has a `would-ask` line.
@@ -38,7 +38,7 @@ A function served by hooks:
 export default {
   F44: {
     event: 'PreToolUse',            // the wiring event
-    tool: 'Bash',                   // the name the matchers are tried against
+    tool: 'Bash',                   // the name the matchers are tried against when the input has no tool_name
     removes: 'danger-guard',        // the hook the skipped case leaves out: its script name without .mjs
     expect: { due: 'deny' },        // optional; quiet is 'allow' unless it says 'deny'
     files: (s) => {},               // optional, before the hooks
@@ -50,14 +50,14 @@ export default {
 ```
 - `s`: `home`, `temp`, `guardHome` and `repo` (the scratch folders), `env` and `write(rel, text)`. A relative path is inside `home`; an absolute one must be inside the case's scratch folder.
 - `r`: `hooks` (each started hook with `name`, `exit`, `stdout`, `stderr`), `guardLog` and `runLog` (the lines of the scratch `logs/guards.jsonl` and `logs/runs.jsonl`).
-- For `SubagentStop` the matcher name is `agent_type` of the input, not `tool`.
-- `files`, `env`, `input` and `proof` may be async. They run in the runner's own process, with its environment: pass `s.env`, the scratch environment, to every program they start (`git`, a helper), as in `execFileSync('git', args, { cwd: s.repo, env: s.env })`. `s.env` is a copy; changing it changes nothing for the hooks.
+- The matchers are tried against `tool_name` of the input, else `tool`; for `SubagentStop` against `agent_type` of the input.
+- `files`, `env`, `input` and `proof` may be async. They run in the runner's own process, with its environment. As a command, the runner first removes the caller's `GIT_*` variables from its own process, so a plain `git` there works in the folder it is given; `runFunctions` called from code leaves them. Pass `s.env`, the scratch environment, to every program they start (`git`, a helper), as in `execFileSync('git', args, { cwd: s.repo, env: s.env })`. `s.env` is a copy; changing it changes nothing for the hooks.
 
 A function served by a mod:
 ```js
   F54: { mod: 'skills/edit-collision', due: '<test name>', quiet: '<test name>' },
 ```
-`mod` is the folder from the repository root. `due` and `quiet` are tests of the mod's own host (`claude plugin test`), run once for both; a name that did not run or did not pass fails, with up to 300 characters of what the host printed under it. A host that ends by a signal, or with a code other than 0 or 1, fails both. `skipped` runs the host on a scratch copy (links followed, so nothing is written to the source) whose `hooks/hooks.json` names no module, and passes when it exits 1 with `names none in "modules"`.
+`mod` is exactly `skills/<name of the contract's mod>` from the repository root, with either slash; anything else, as an absolute path or one with `..`, is refused. `due` and `quiet` are tests of the mod's own host (`claude plugin test`), run once for both; a name that did not run, or has a failed line, fails, with up to 300 characters of what the host printed under that line. A host that ends by a signal, or with a code other than 0 or 1, fails both; so does one that ends with 1 and printed neither a `(fail)` line nor the closing line of a whole run, as `Ran 2 tests across 1 file.` `skipped` runs the host on a scratch copy (links followed, so nothing is written to the source) whose `hooks/hooks.json` names no module, and passes when it exits 1 within the limit with `names none in "modules"`.
 
 ## Wiring
 The matcher rule is the whole name, `^(?:<matcher>)$`; no matcher or `*` takes every name. It is the rule `checks/liveness.mjs` applies to the same file (`compile`). `<KAIZEN_HOME>` becomes the parent of the hooks folder. A wired command must start `node`; it is started with an argument list through the Node that runs the runner, never through a shell. The hooks of one call start together, in the scratch repository.
@@ -70,7 +70,8 @@ Each case has a new folder under the system temp folder, removed when the case e
 - The scratch repository has no remote. git gets an empty global and system config and does not look for a repository above the case folder.
 - `hooks/guards.default.json` is the `guards.json` of the scratch guard home. A case that changes it is refused.
 - A case may set only `KAIZEN_ITEMS_ROOT`, `KAIZEN_RAMQUEUE_USER_HOME`, `KAIZEN_RAMQUEUE_OWNER_PID`, `KAIZEN_WATCHDOG_STALL`, `KAIZEN_WATCHDOG_EVERY` and `KAIZEN_WATCHDOG_WAIT`. The first two are paths and must stay inside the case folder, also through `..` and links.
-- `cwd`, `transcript_path` and `agent_transcript_path` of a hook input, when present, must be absolute paths inside the case folder; so must the `logs` folder of the scratch guard home.
+- A hook input's `hook_event_name`, when present, must be the case's `event`, and its `session_id`, when present, may hold only letters, digits, `_` and `-`.
+- `cwd`, `transcript_path` and `agent_transcript_path` of a hook input, when present and not empty, must be absolute paths inside the case folder; so must the `logs` folder of the scratch guard home.
 - A refused case starts no hook. The command text of an input is never run. The runner calls no model.
 
 This is a guard against mistakes, not a sandbox: a case file is code of this repository and can do what the runner can, and `tool_input` is not judged, so a path or a `git -C` in it can lead a hook outside.
@@ -78,9 +79,9 @@ This is a guard against mistakes, not a sandbox: a case file is code of this rep
 ## Limits
 - At most four functions run at a time; the cases of one function run in order.
 - A case has one limit of 60 s, counted from before its `git init`; each run of a mod's host counts as its case. Each launch gets the time left. At the limit a hook or host is ended with its child processes, by process id, and the case fails with `timeout`.
-- `files`, `env`, `input` and `proof` that have not answered by the limit fail the case with `timeout`. They are given up on, not stopped: a callback that blocks without returning holds the run, and one that leaves a timer or a handle open keeps the command from ending after it prints.
-- Outside Windows the process group of a hook also ends when the hook does. A process that left the group, or on Windows one whose parent had already ended, is not reached.
-- The removal of a case folder is tried for about 10 s. A folder that stays fails the case with `a process still holds the scratch folder`. Windows keeps a folder a process runs in; elsewhere the folder goes and such a process lives on unnoticed.
+- `files`, `env`, `input` and `proof` that have not answered by the limit, or answer after it, fail the case with `timeout`. One still waiting is given up on, not stopped: a callback that blocks without returning holds the run, and one that leaves a timer or a handle open keeps the command from ending after it prints.
+- Outside Windows the process group of a hook also ends when the hook does. A process that left the group is not reached. Nor, on Windows, is a child whose parent had already ended: when it does not hold the case folder, it passes unnoticed and stays alive.
+- The removal of a case folder is tried for about 10 s. A folder that stays fails the case with `a process still holds the scratch folder`, after the reason the case already had, if any. Windows keeps a folder a process runs in; elsewhere the folder goes and such a process lives on unnoticed.
 - Interrupting the runner does not end what it started or remove its folders.
 
 ## Tests

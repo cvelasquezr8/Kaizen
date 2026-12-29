@@ -56,7 +56,9 @@ const print = (found) => { for (const line of found) console.log(line.replace(/[
 
 // JSON.parse keeps only the last block of a repeated id, so the ids are counted in the text of the contract.
 function checkRepeats(text) {
-  const ids = [...text.matchAll(/"(F\d\d)"\s*:/g)].map((match) => match[1]);
+  // Every string is matched, so a quoted id inside a text is never read as a key; a key is decoded, as "F\u00320" is F20.
+  const strings = [...text.matchAll(/("(?:[^"\\]|\\.)*")(\s*:)?/g)];
+  const ids = strings.filter(([, , colon]) => colon).map(([, key]) => JSON.parse(key)).filter((key) => /^F\d\d$/.test(key));
   for (const id of new Set(ids)) if (ids.indexOf(id) !== ids.lastIndexOf(id)) gap(id, 'functions', 'written twice');
 }
 
@@ -104,8 +106,8 @@ function differences(here, there) {
     differ(subject, field, `only in the ${Object.hasOwn(a, subject) ? 'contract' : '--same file'}`);
     return true;
   };
-  // Lists compare without their order, but with their repeats.
-  const shown = (v) => JSON.stringify(Array.isArray(v) ? [...v].sort() : v);
+  // The order of components counts: the first hook: or mod: one is what a function is about.
+  const shown = (v) => JSON.stringify(v);
 
   for (const id of keys(here.functions, there.functions)) {
     if (onOneSide(id, 'functions', here.functions, there.functions)) continue;
