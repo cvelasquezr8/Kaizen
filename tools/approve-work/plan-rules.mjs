@@ -18,7 +18,7 @@ const ITEM_FOLDER = /^\d{3} - ./;
 const NO_FILE = /^(none|item folder only)$/i;
 const DATE = /\b\d{4}-\d{2}-\d{2}\b/;
 const LIST_ITEM = /^\s{0,3}(?:[-*+]|\d+[.)])\s/;
-const SKIPPED = /plan judge skipped:\s*[\p{L}\p{N}]/iu;
+const SKIPPED = /plan judge skipped:(.*)/i;
 const COMMAND = /`[^`]+`/;
 const PLANNED = /\bhidden test:\s*planned\b/i;
 const WHY_NONE = /\bno hidden test:\s*[\p{L}\p{N}]/iu;
@@ -141,38 +141,49 @@ function answered(plan) {
     || evidence(s).some((item) => /\bOWNER-SAID\b/.test(item) && DATE.test(item) && ownerQuote(item));
 }
 
-// Whether a report of audits/ passes this digest. They are read newest first, as the recheck is the last one written, and the
-// search stops at the first that does, or after SEARCH_MS.
-function search(dir, digest) {
+// Whether a report of audits/ passes this digest. Those whose name starts with that of the plan are read first, as they are
+// likely its own, then the others only when none of those passes, each group newest first, as the recheck is the last one
+// written. A name only orders. The search stops at the first that passes, or after SEARCH_MS.
+function search(dir, planFile, digest) {
   const deadline = Date.now() + SEARCH_MS;
   let entries;
   try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (e) {
     if (e.code === 'ENOENT') return 'none';
     throw e;
   }
-  const reports = [];
-  for (const entry of entries) {
-    if (!entry.isFile() || !/\.md$/i.test(entry.name)) continue;
-    if (Date.now() > deadline) return 'late';
-    const file = path.join(dir, entry.name);
-    reports.push({ file, time: fs.statSync(file).mtimeMs });
-  }
+  const stem = path.basename(planFile).replace(/\.md$/i, '').replace(/-PLAN$/i, '').toLowerCase();
+  const names = entries.filter((e) => e.isFile() && /\.md$/i.test(e.name)).map((e) => e.name);
+  const named = (name) => name.toLowerCase().startsWith(stem);
   let failure;
-  for (const { file } of reports.sort((a, b) => b.time - a.time)) {
-    if (Date.now() > deadline) return 'late';
-    try {
-      const { fields } = readBlock(fs.readFileSync(file, 'utf8'), 'kaizen-gate', GATE_BLOCK, ['blocking', 'blockers', 'suggested_next']);
-      if (fields?.status === 'PASS' && fields.candidate === digest) return 'passed';
-    } catch (e) { failure = e; }
+  for (const group of [names.filter(named), names.filter((name) => !named(name))]) {
+    const reports = [];
+    for (const name of group) {
+      if (Date.now() > deadline) return 'late';
+      const file = path.join(dir, name);
+      reports.push({ file, time: fs.statSync(file).mtimeMs });
+    }
+    for (const { file } of reports.sort((a, b) => b.time - a.time)) {
+      if (Date.now() > deadline) return 'late';
+      try {
+        const { fields } = readBlock(fs.readFileSync(file, 'utf8'), 'kaizen-gate', GATE_BLOCK, ['blocking', 'blockers', 'suggested_next']);
+        if (fields?.status === 'PASS' && fields.candidate === digest) return 'passed';
+      } catch (e) { failure = e; }
+    }
   }
   if (failure) throw failure; // the report that could not be read may be the one
   return 'none';
 }
 
+// A skip of the judge counts only with one of the two reasons of method/plan-judge.md, read by their words.
+const skips = (line) => {
+  const why = SKIPPED.exec(line)?.[1] ?? '';
+  return /\bconfirmed\b/i.test(why) || (/\btier\b/i.test(why) && /\blow\b/i.test(why));
+};
+
 function judgeMissing(plan) {
   const s = scan(plan.text);
-  if (s.lines.slice(s.log).some((l) => SKIPPED.test(l))) return null;
-  const found = search(path.join(plan.item, 'audits'), plan.digest);
+  if (s.lines.slice(s.log).some(skips)) return null;
+  const found = search(path.join(plan.item, 'audits'), plan.path, plan.digest);
   if (found === 'passed') return null;
   return found === 'late' ? 'not found in 5 s' : 'no judge report passes the digest of the plan';
 }
@@ -232,7 +243,7 @@ export const RULES = [
     fn: 'F23',
     due: (plan) => ofItem(plan) && plan.tier !== 'low',
     missing: judgeMissing,
-    proof: (plan) => `Save the report of the plan judge in audits/ of the item, its kaizen-gate block with status: PASS and candidate: ${plan.digest}, or write plan judge skipped: <reason> in the Log of ${word(plan.path)}.`,
+    proof: (plan) => `Save the report of the plan judge in audits/ of the item, its kaizen-gate block with status: PASS and candidate: ${plan.digest}, or write in the Log of ${word(plan.path)} plan judge skipped: <reason>, where the reason is that every task corrects a confirmed finding or the risk tier of the plan is low.`,
   },
   {
     name: 'hidden-test',

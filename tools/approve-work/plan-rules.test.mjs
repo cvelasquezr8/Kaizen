@@ -146,6 +146,23 @@ function complete(options, file) {
 // The same plan outside every item folder: a Change.
 const change = (w, options) => w.planAt(plan(options), `${fresh('loose')}/PLAN.md`);
 
+// Makes each of these looks of the command at a report of audits/ take ms of its clock.
+const slow = (calls, ms) => {
+  const script = put(`${fresh('slow')}/slow.mjs`, `import fs from 'node:fs';
+const now = Date.now;
+let late = 0;
+Date.now = () => now() + late;
+for (const call of ${JSON.stringify(calls)}) {
+  const real = fs[call];
+  fs[call] = (file, ...rest) => {
+    if (/audits[\\\\/][^\\\\/]+\\.md$/.test(String(file))) late += ${ms};
+    return real(file, ...rest);
+  };
+}
+`);
+  return { NODE_OPTIONS: `--import ${pathToFileURL(script).href}` };
+};
+
 // ---- gate ---------------------------------------------------------------------------------------------------------
 
 test('gate: a plan the gate does not pass is one would-deny line, and the approval goes on', () => {
@@ -324,6 +341,10 @@ test('judge: a medium or high plan with no report that passes its digest is one 
     [{}, { 'T0-recheck.md': report(planDigest(plan()), 'FAIL') }],
     [{}, { 'T0-recheck.txt': report(planDigest(plan())), 'old/T0-recheck.md': report(planDigest(plan())) }],
     [{ log: ['- L2 2026-12-15 plan judge skipped:'] }, {}],
+    [{ log: ['- L2 2026-12-15 plan judge skipped: the owner asked for it.'] }, {}],
+    // The words of a reason count only after the colon, and only as whole words.
+    [{ log: ['- L2 2026-12-15 confirmed, tier low; plan judge skipped: a small plan.'] }, {}],
+    [{ log: ['- L2 2026-12-15 plan judge skipped: unconfirmed findings, a lower tier.'] }, {}],
   ]) {
     const w = world();
     const at = w.planAt(plan(options));
@@ -336,17 +357,7 @@ test('judge: a medium or high plan with no report that passes its digest is one 
   const at = w.planAt(plan());
   put(`${w.item}/audits/A.md`, 'nothing\n');
   put(`${w.item}/audits/B.md`, 'nothing\n');
-  const slow = put(`${root}/slow-reports.mjs`, `import fs from 'node:fs';
-const read = fs.readFileSync;
-const now = Date.now;
-let late = 0;
-Date.now = () => now() + late;
-fs.readFileSync = (file, ...rest) => {
-  if (/audits[\\\\/][AB]\\.md$/.test(String(file))) late += 6000;
-  return read(file, ...rest);
-};
-`);
-  w.quiet(at, { extra: { NODE_OPTIONS: `--import ${pathToFileURL(slow).href}` } });
+  w.quiet(at, { extra: slow(['readFileSync'], 6000) });
   assert.deepEqual(w.said('judge'), ['F23 not found in 5 s (PLAN.md)']);
 });
 
@@ -358,9 +369,26 @@ test('judge: a report that passes the digest, or a skip with its reason in the L
   w.quiet(at);
   assert.equal(w.record(at).digest, planDigest(text));
   assert.deepEqual(w.said('judge'), []);
-  const skipped = world();
-  skipped.quiet(skipped.planAt(plan({ log: ['- L2 2026-12-15 Plan judge skipped: every task corrects a confirmed finding.'] })));
-  assert.deepEqual(skipped.said('judge'), []);
+  // The reports named after the plan go first: an old one is found when the clock only allows a few looks at the folder.
+  const named = world();
+  const file = named.planAt(plan(), `${named.item}/Export-Plan.md`);
+  const old = named.passed(plan(), 'EXPORT-recheck.md');
+  fs.utimesSync(old, new Date(), new Date(Date.now() - 60000));
+  for (let i = 0; i < 6; i++) put(`${named.item}/audits/T${i}-audit.md`, report('b'.repeat(64)));
+  named.quiet(file, { extra: slow(['statSync', 'readFileSync'], 2000) });
+  assert.deepEqual(named.said('judge'), []);
+  // A name only goes first: the one that passes may have any other.
+  const other = world();
+  const at2 = other.planAt(plan(), `${other.item}/Export-Plan.md`);
+  put(`${other.item}/audits/export-judge.md`, report('b'.repeat(64)));
+  other.passed(plan(), 'T7-recheck.md');
+  other.quiet(at2);
+  assert.deepEqual(other.said('judge'), []);
+  for (const reason of ['every task corrects a Confirmed finding.', 'the risk TIER of the plan is Low.', 'low-tier plan']) {
+    const skipped = world();
+    skipped.quiet(skipped.planAt(plan({ log: [`- L2 2026-12-15 Plan judge skipped: ${reason}`] })));
+    assert.deepEqual(skipped.said('judge'), [], reason);
+  }
 });
 
 test('judge: an item plan of tier low is not asked for one', () => {
@@ -467,6 +495,7 @@ test('enforce mode: each missing rule is named with its proof, nothing is writte
   assert.match(printed[0], /^approve-work: answers \(F22\): no answer of the owner with a date and words in quotes \(PLAN\.md\)\. .*Owner words/);
   assert.match(printed[1], /^approve-work: judge \(F23\): no judge report passes the digest of the plan \(PLAN\.md\)\. .*audits\//);
   assert.ok(printed[1].includes(planDigest(text)), printed[1]);
+  assert.match(printed[1], /every task corrects a confirmed finding or the risk tier of the plan is low/);
   assert.deepEqual(w.entries(), []);
   assert.equal(w.record(at), null);
   assert.deepEqual(w.lines().map((l) => [l.rule, l.verdict]).sort(), [['answers', 'deny'], ['brief', 'would-deny'], ['hidden-test', 'would-deny'], ['judge', 'deny']]);
