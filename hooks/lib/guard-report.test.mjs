@@ -193,7 +193,9 @@ const cli = (home, ...args) => spawnSync(process.execPath, [report, ...args], { 
 const ready = (home, rule = RULE) => {
   const r = cli(home, '--ready', rule);
   assert.equal(r.stderr, '', 'nothing on stderr');
-  return { status: r.status, lines: r.stdout.replace(/\n$/, '').split('\n') };
+  const lines = r.stdout.replace(/\n$/, '').split('\n');
+  assert.equal(lines[1], `rule: ${rule}, log: ${logFile(home)}`, r.stdout);
+  return { status: r.status, lines: [lines[0], ...lines.slice(2)] };
 };
 const assertNotReady = (home, count, ...reasons) => {
   const r = ready(home);
@@ -410,7 +412,7 @@ test('the list skips judged cases, and ends at a wrong stop or where 10 right ar
 
 test('control characters of the log are printed as the plain report prints them', () => {
   const home = homeWith([stop(1, { session: 'a\u001bb', reason: 'line one\nline two\tend\u0007' })]);
-  assert.deepEqual(listed(assertNotReady(home, 0)), [`  ${at(1)}|a b reason: line one line two end`]);
+  assert.deepEqual(listed(assertNotReady(home, 0)), [`  ${at(1)}|a b (log line 1) reason: line one line two end`]);
 });
 
 const judge = (home, key, verdict = 'right', why = 'checked in the transcript', rule = RULE) => cli(home, '--judge', rule, '--case', key, '--verdict', verdict, '--why', why);
@@ -458,7 +460,7 @@ test('--judge refuses a case it may not judge and a reason it may not keep, with
     [keyOf(other), 'right', 'ok', 'the log has no would-deny of surface-guard/outside-surface with that case'],
     [keyOf(allowed), 'right', 'ok', 'the log has no would-deny of surface-guard/outside-surface with that case'],
     [keyOf(badTime), 'right', 'ok', 'the time of that case does not parse'],
-    [keyOf(stop(1)), 'wrong', 'ok', 'that case already has a verdict'],
+    [keyOf(stop(1)), 'wrong', 'ok', 'that case already has a verdict, on line 1 of the verdict file'],
     [keyOf(stop(2)), 'right', '', 'the reason is empty'],
     [keyOf(stop(2)), 'right', ' \t\n\u0007 ', 'the reason is empty'],
     [keyOf(stop(2)), 'right', `saw ${token} there`, 'the reason holds a token (github-token)'],
@@ -489,12 +491,30 @@ test('--judge refuses when a file cannot be read', () => {
 test('wrong or missing options print the usage and exit 2, with nothing written', () => {
   const key = keyOf(stop(1));
   const full = ['--judge', RULE, '--case', key, '--verdict', 'right', '--why', 'ok'];
+  const notARule = 'the rule is not <guard>/<rule>';
   const wrong = [
-    ['--help'], ['ready'], ['--ready'], ['--ready', 'surface-guard'], ['--ready', 'a/b/c'], ['--ready', '/b'], ['--ready', 'a/'],
-    ['--ready', RULE, 'extra'], ['--ready', RULE, '--ready', RULE], ['--ready', RULE, '--why', 'ok'], ['--ready', RULE, '--constructor', 'x'],
-    ['--judge', RULE], full.slice(0, 6), full.slice(0, 7), [...full.slice(0, 4), ...full.slice(6)], [...full, '--verdict', 'wrong'], [...full, '--ready', RULE],
-    ['--case', key, '--verdict', 'right', '--why', 'ok'],
-    full.map((a) => (a === 'right' ? 'maybe' : a)), full.map((a) => (a === 'right' ? 'constructor' : a)),
+    [['--help'], 'unknown option (argument 1)'],
+    [['ready'], 'unknown option (argument 1)'],
+    [['--ready'], 'missing value of --ready'],
+    [['--ready', 'surface-guard'], notARule],
+    [['--ready', 'a/b/c'], notARule],
+    [['--ready', '/b'], notARule],
+    [['--ready', 'a/'], notARule],
+    [['--ready', RULE, 'extra'], 'unknown option (argument 3)'],
+    [['--ready', RULE, '--ready', RULE], 'repeated option --ready'],
+    [['--ready', RULE, '--why', 'ok'], 'unknown option --why with --ready'],
+    [['--ready', RULE, '--constructor', 'x'], 'unknown option (argument 3)'],
+    [['--judge', RULE], 'missing option --case'],
+    [full.slice(0, 6), 'missing option --why'],
+    [full.slice(0, 7), 'missing value of --why'],
+    [[...full.slice(0, 4), ...full.slice(6)], 'missing option --verdict'],
+    [[...full, '--verdict', 'wrong'], 'repeated option --verdict'],
+    [[...full, '--ready', RULE], 'unknown option --ready with --judge'],
+    [['--case', key, '--verdict', 'right', '--why', 'ok'], 'missing option --ready or --judge'],
+    [full.map((a) => (a === 'right' ? 'maybe' : a)), 'unknown verdict'],
+    [full.map((a) => (a === 'right' ? 'constructor' : a)), 'unknown verdict'],
+    // a reason that was not quoted: its pieces become arguments, and none of them is printed back
+    [[...full.slice(0, 7), 'saw', 'secretword'], 'unknown option (argument 9)'],
   ];
   const usage = [
     'usage: node guard-report.mjs',
@@ -503,9 +523,9 @@ test('wrong or missing options print the usage and exit 2, with nothing written'
     '',
   ].join('\n');
   const home = homeWith(stops(1));
-  for (const args of wrong) {
+  for (const [args, what] of wrong) {
     const r = cli(home, ...args);
-    assert.deepEqual([r.status, r.stdout, r.stderr], [2, '', usage], args.join(' '));
+    assert.deepEqual([r.status, r.stdout, r.stderr], [2, '', `guard-report: ${what}\n${usage}`], args.join(' '));
   }
   assert.equal(written(home), null);
 });
@@ -520,9 +540,10 @@ console.log(JSON.stringify([a, b]));`;
   const r = spawnSync(process.execPath, ['--input-type=module', '-e', code, given], { encoding: 'utf8', env: { ...process.env, KAIZEN_GUARD_HOME: newHome() } });
   assert.equal(r.stderr, '');
   assert.equal(r.status, 0);
+  const named = (rule) => `rule: surface-guard/${rule}, log: ${logFile(given)}`;
   assert.equal(r.stdout, `${JSON.stringify([
-    { ready: true, count: 10, lines: ['READY 10/10'] },
-    { ready: false, count: 0, lines: ['NOT READY 0/10', 'reason: the log has no would-deny of surface-guard/constructor'] },
+    { ready: true, count: 10, lines: ['READY 10/10', named('outside-surface')] },
+    { ready: false, count: 0, lines: ['NOT READY 0/10', named('constructor'), 'reason: the log has no would-deny of surface-guard/constructor'] },
   ])}\n`);
 });
 
@@ -535,6 +556,243 @@ test('the command also runs when it is started through a junction or a link', ()
   fs.symlinkSync(real, link, 'junction');
   try {
     const r = spawnSync(process.execPath, [path.join(link, 'guard-report.mjs'), '--ready', RULE], { encoding: 'utf8', env: { ...process.env, KAIZEN_GUARD_HOME: newHome() } });
+    assert.equal(r.status, 1, r.stderr);
+    assert.match(r.stdout, /^NOT READY 0\/10\n/);
+  } finally {
+    fs.unlinkSync(link);
+  }
+});
+
+const moduleUrl = JSON.stringify(pathToFileURL(report).href);
+const child = (code, home) => spawnSync(process.execPath, ['--input-type=module', '-e', code, home], { encoding: 'utf8', env: { ...process.env, KAIZEN_GUARD_HOME: home } });
+
+test('a case logged and judged while the two files are read cannot give a READY that was never true', () => {
+  const log = stops(10);
+  const home = homeWith(log, log.slice(0, 9).map((l) => said(l)));
+  // right after the first of the two reads, a guard logs a newer case and someone judges the tenth
+  const code = `import fs from 'node:fs';
+const read = fs.readFileSync;
+let reads = 0;
+fs.readFileSync = (file, ...rest) => {
+  const got = read(file, ...rest);
+  if (String(file).endsWith('.jsonl') && ++reads === 1) {
+    fs.appendFileSync(${JSON.stringify(logFile(home))}, ${JSON.stringify(`${JSON.stringify(stop(11))}\n`)});
+    fs.appendFileSync(${JSON.stringify(verdictFile(home))}, ${JSON.stringify(`${JSON.stringify(said(log[9]))}\n`)});
+  }
+  return got;
+};
+const m = await import(${moduleUrl});
+const { ready, lines } = m.readiness(process.argv[1], 'surface-guard', 'outside-surface');
+console.log(JSON.stringify({ ready, reads, first: lines[0] }));`;
+  const r = child(code, home);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(JSON.parse(r.stdout), { ready: false, reads: 2, first: 'NOT READY 0/10' });
+});
+
+const NO_TIME = 'the time of a would-deny of this rule does not parse';
+
+test('a time has at most three decimals: a finer one cannot be ordered', () => {
+  const log = stops(10);
+  for (const time of ['2026-12-01T10:00:20.5Z', '2026-12-01T10:00:20.50Z', '2026-12-01T10:00:20.500Z']) {
+    const newer = stop(20, { time });
+    assert.equal(ready(homeWith([...log, newer], [...log, newer].map((l) => said(l, 'right', { time })))).status, 0, time);
+  }
+  const fine = stop(20, { time: '2026-12-01T10:00:20.0009Z' });
+  assertNotReady(homeWith([...log, fine], log.map((l) => said(l))), 10, `log line 11: ${NO_TIME}`);
+  assertNotReady(homeWith(log, [...log.slice(1).map((l) => said(l)), said(log[0], 'right', { time: fine.time })]), 9, 'verdict line 10 is damaged: its time does not parse');
+  assertNotReady(homeWith(log, [...log.map((l) => said(l)), said(fine)]), 10, 'verdict line 11 is damaged: its case does not parse');
+});
+
+test('the day of a time must be a real one, in the log, in a case and in a judgment', () => {
+  const log = stops(10);
+  const leap = stop(20, { time: '2024-02-29T10:00:00Z' });
+  assert.equal(ready(homeWith([leap, ...log.slice(1)], [leap, ...log.slice(1)].map((l) => said(l, 'right', { time: leap.time })))).status, 0);
+  for (const time of ['2026-02-30T10:00:00Z', '2025-02-29T10:00:00Z', '2026-04-31T10:00:00Z', '2026-13-01T10:00:00Z', '2026-00-10T10:00:00Z', '2026-12-00T10:00:00Z']) {
+    const unreal = stop(20, { time });
+    assertNotReady(homeWith([...log, unreal], log.map((l) => said(l))), 10, `log line 11: ${NO_TIME}`);
+    assertNotReady(homeWith(log, [...log.map((l) => said(l)), said(log[0], 'right', { time })]), 10, 'verdict line 11 is damaged: its time does not parse');
+    assertNotReady(homeWith(log, [...log.map((l) => said(l)), said(unreal)]), 10, 'verdict line 11 is damaged: its case does not parse');
+  }
+});
+
+const BAD_BYTE = 'holds U+FFFD, a byte that is not UTF-8';
+
+test('a verdict line with a byte that is not UTF-8 is damaged', () => {
+  const log = stops(10);
+  const home = homeWith(log, log.slice(1).map((l) => said(l)));
+  const [head, tail] = JSON.stringify(said(log[0], 'right', { why: 'checked XX here' })).split('XX');
+  fs.appendFileSync(verdictFile(home), Buffer.concat([Buffer.from(head), Buffer.from([0xff]), Buffer.from(`${tail}\n`)]));
+  assertNotReady(home, 9, `verdict line 10 is damaged: it ${BAD_BYTE}`);
+});
+
+test('--judge refuses a reason or a case that holds U+FFFD, with nothing written', () => {
+  const marked = stop(2, { session: 's\ufffd' });
+  const home = homeWith([stop(1), marked]);
+  for (const [key, why, message] of [[keyOf(stop(1)), 'seen \ufffd', `the reason ${BAD_BYTE}`], [keyOf(marked), 'ok', `that case ${BAD_BYTE}`]]) {
+    const r = judge(home, key, 'right', why);
+    assert.deepEqual([r.status, r.stderr], [2, `guard-report: ${message}\n`]);
+    assert.equal(written(home), null);
+  }
+});
+
+test('a listed case that is not printed as it is logged is marked with its log line', () => {
+  const at1 = at(1);
+  const sessions = ['a b', 'a\u001bb', ' lead', 'trail ', 'x'.repeat(200), 'b\u202ec'];
+  const home = homeWith(sessions.map((session) => stop(1, { session, reason: 'r' })));
+  // newest first is the later line first, and only five are listed
+  assert.deepEqual(listed(assertNotReady(home, 0)), [
+    `  ${at1}|b c (log line 6) reason: r`,
+    `  ${at1}|${'x'.repeat(160)} (log line 5) reason: r`,
+    `  ${at1}|trail (log line 4) reason: r`,
+    `  ${at1}|lead (log line 3) reason: r`,
+    `  ${at1}|a b (log line 2) reason: r`,
+  ]);
+  assert.deepEqual(listed(assertNotReady(homeWith([stop(1, { session: 'a b', reason: 'r' })]), 0)), [`  ${at1}|a b reason: r`]);
+  // the marked text copied as it stands names no case, so it cannot judge the wrong one
+  assert.equal(judge(home, `${at1}|a b (log line 2)`).status, 2);
+});
+
+test('a case named by any verdict line takes no second one, damaged or not', () => {
+  const key = keyOf(stop(1));
+  const good = said(stop(1), 'wrong');
+  const lines = [
+    { ...good, why: '' }, { ...good, verdict: 'wrnog' }, { ...good, rule: undefined }, { ...good, guard: undefined, time: 'never' },
+    JSON.stringify(good).slice(0, -12),
+  ];
+  for (const line of lines) {
+    const home = homeWith(stops(2), [said(stop(2)), line]);
+    const before = written(home);
+    const r = judge(home, key);
+    assert.deepEqual([r.status, r.stdout, r.stderr], [2, '', 'guard-report: that case already has a verdict, on line 2 of the verdict file\n'], JSON.stringify(line));
+    assert.equal(written(home), before);
+  }
+});
+
+test('a verdict of another rule about a case with the same time and session does not stop a judgment', () => {
+  const twin = stop(1, { rule: 'other-rule' });
+  const home = homeWith([stop(1), twin], [said(twin)]);
+  assert.equal(judge(home, keyOf(stop(1))).status, 0);
+});
+
+test('a time or a reason that is no text never crashes: it is a named problem for its rule and nothing for another', () => {
+  const log = stops(10);
+  const odd = { toString: null };
+  const noTime = stop(20, { time: odd });
+  const verdicts = log.map((l) => said(l));
+  assertNotReady(homeWith([...log, noTime], verdicts), 10, `log line 11: ${NO_TIME}`);
+  const others = [stop(21, { rule: 'other-rule', time: odd, reason: odd }), stop(22, { guard: 'other-guard', time: odd })];
+  assert.deepEqual(ready(homeWith([...others, ...log], verdicts)), { status: 0, lines: ['READY 10/10'] });
+  for (const reason of [odd, 7, undefined]) {
+    const newest = stop(30, { reason });
+    const home = homeWith([...others, noTime, newest]);
+    assert.deepEqual(listed(assertNotReady(home, 0)), [`  ${keyOf(newest)} reason: (no text)`]);
+    assert.equal(judge(home, keyOf(newest)).status, 0);
+    assert.equal(judge(home, keyOf(stop(20))).status, 2);
+  }
+});
+
+const inHours = (hours) => new Date(Date.now() + hours * 3600000).toISOString();
+
+test('a would-deny of the rule dated more than a day ahead is a named problem', () => {
+  const log = stops(10);
+  const verdicts = log.map((l) => said(l));
+  const soon = stop(20, { time: inHours(23) });
+  assert.equal(ready(homeWith([...log, soon], [...verdicts, said(soon)])).status, 0);
+  const far = stop(20, { time: inHours(25) });
+  assertNotReady(homeWith([...log, far], [...verdicts, said(far)]), 10, 'log line 11: a would-deny of this rule is dated more than a day ahead');
+  assert.equal(ready(homeWith([...log, stop(20, { time: inHours(25), rule: 'other-rule' })], verdicts)).status, 0);
+});
+
+const UNSAFE = [...Array.from({ length: 32 }, (_, i) => 0x80 + i), 0x2028, 0x2029, 0x200e, 0x200f, 0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2066, 0x2067, 0x2068, 0x2069].map((c) => String.fromCharCode(c));
+const assertSafe = (printed) => assert.deepEqual(UNSAFE.filter((c) => printed.includes(c)).map((c) => c.charCodeAt(0).toString(16)), []);
+
+test('what --ready and --judge print holds no control or direction character', () => {
+  const all = UNSAFE.join('x');
+  const home = homeWith([stop(1, { session: `s${all}`, reason: `r${all}` }), stop(2, { session: 'p\u009bq' })]);
+  const answered = cli(home, '--ready', RULE);
+  assert.equal(answered.status, 1);
+  assert.match(answered.stdout, /reason: r x/);
+  assertSafe(answered.stdout);
+  const none = cli(home, '--ready', 'a\u202eb/c\u0085d');
+  assert.match(none.stdout, /^rule: a b\/c d, log: /m);
+  assert.match(none.stdout, /no would-deny of a b\/c d$/m);
+  assertSafe(none.stdout);
+  const recorded = judge(home, keyOf(stop(2, { session: 'p\u009bq' })));
+  assert.equal(recorded.stdout, `recorded: right ${at(2)}|p q\n`);
+  const refused = judge(home, keyOf(stop(1)), 'right', 'ok', 'a\u2028x/b\u2066y');
+  assert.match(refused.stderr, /no would-deny of a x\/b y with/);
+  assertSafe(refused.stderr);
+});
+
+test('long lists are cut: three reasons of a case, twenty line numbers, twenty lines of a kind', () => {
+  const five = homeWith([1, 2, 3, 4, 5].map((n) => stop(1, { reason: `r${n}` })));
+  assert.deepEqual(listed(assertNotReady(five, 0)), [`  ${keyOf(stop(1))} reason: r1 / r2 / r3 and 2 more`]);
+  const log = stops(10);
+  const verdicts = log.map((l) => said(l));
+  const torn = ready(homeWith([...Array(25).fill('torn {'), ...log], verdicts));
+  assert.deepEqual(torn.lines, ['READY 10/10', `damaged log lines: 25 (lines ${Array.from({ length: 20 }, (_, i) => i + 1).join(', ')} and 5 more)`]);
+  const bad = assertNotReady(homeWith(log, [...verdicts, ...Array(25).fill('torn {')]), 10, 'and 5 more damaged verdict lines');
+  assert.equal(bad.filter((l) => l.includes('is damaged')).length, 20);
+  assert.ok(bad.includes('reason: verdict line 30 is damaged: not a JSON object') && !bad.some((l) => l.includes('verdict line 31 ')));
+  const unordered = assertNotReady(homeWith([...log, ...Array(25).fill(stop(20, { time: 'never' }))], verdicts), 10, 'and 5 more log lines with a time that does not parse');
+  assert.equal(unordered.filter((l) => l.endsWith(NO_TIME)).length, 20);
+  const ahead = assertNotReady(homeWith([...log, ...Array(25).fill(stop(20, { time: inHours(25) }))], verdicts), 0, 'and 5 more log lines dated more than a day ahead');
+  assert.equal(ahead.filter((l) => l.endsWith('dated more than a day ahead') && l.startsWith('reason: log line ')).length, 20);
+});
+
+test('the cut line is the last one, also when an earlier line of the log is damaged', () => {
+  const log = stops(10);
+  const home = homeWith(['torn {', ...log], log.map((l) => said(l)));
+  fs.appendFileSync(logFile(home), '{"time":"2026-12-01T10:5');
+  assertNotReady(home, 10, 'the last line of the log is cut (line 12)');
+});
+
+test('a whole damaged last line that has its line end is only counted', () => {
+  const log = stops(10);
+  const home = homeWith([...log, 'torn {'], log.map((l) => said(l)));
+  assert.deepEqual(ready(home), { status: 0, lines: ['READY 10/10', 'damaged log lines: 1 (line 11)'] });
+});
+
+test('--judge refuses the time of a real case with another session', () => {
+  const home = homeWith(stops(2));
+  const r = judge(home, `${at(1)}|s2`);
+  assert.deepEqual([r.status, r.stderr], [2, 'guard-report: the log has no would-deny of surface-guard/outside-surface with that case\n']);
+  assert.equal(written(home), null);
+});
+
+test('--judge refuses a token that sits after the part of the reason that is printed', () => {
+  const home = homeWith(stops(1));
+  const r = judge(home, keyOf(stop(1)), 'right', `${'word '.repeat(40)}${['gh', 'p_', 'a'.repeat(36)].join('')}`);
+  assert.deepEqual([r.status, r.stderr], [2, 'guard-report: the reason holds a token (github-token)\n']);
+  assert.equal(written(home), null);
+});
+
+// root writes a read-only file all the same
+test('a verdict that cannot be written exits 2 and says so', { skip: process.getuid?.() === 0 }, () => {
+  const home = homeWith(stops(2), [said(stop(1))]);
+  const before = written(home);
+  fs.chmodSync(verdictFile(home), 0o444);
+  try {
+    const r = judge(home, keyOf(stop(2)));
+    assert.equal(r.status, 2);
+    assert.equal(r.stdout, '');
+    assert.ok(r.stderr.startsWith(`guard-report: cannot write ${verdictFile(home)}: `), r.stderr);
+    assert.equal(written(home), before);
+  } finally {
+    fs.chmodSync(verdictFile(home), 0o644);
+  }
+});
+
+test('the command runs when node keeps the path of a junction or a link for the module', () => {
+  const dir = fs.mkdtempSync(path.join(root, 'kept-'));
+  const real = path.join(dir, 'real');
+  const link = path.join(dir, 'link');
+  fs.mkdirSync(real);
+  for (const name of ['guard-report.mjs', 'guard-core.mjs', 'token-shapes.mjs']) fs.copyFileSync(path.join(path.dirname(report), name), path.join(real, name));
+  fs.symlinkSync(real, link, 'junction');
+  try {
+    const args = ['--preserve-symlinks', '--preserve-symlinks-main', path.join(link, 'guard-report.mjs'), '--ready', RULE];
+    const r = spawnSync(process.execPath, args, { encoding: 'utf8', env: { ...process.env, KAIZEN_GUARD_HOME: newHome() } });
     assert.equal(r.status, 1, r.stderr);
     assert.match(r.stdout, /^NOT READY 0\/10\n/);
   } finally {
