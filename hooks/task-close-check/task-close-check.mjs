@@ -38,6 +38,8 @@
 // skills that left no trace, one line each. A plan whose estimate the session recorded with no trace of its approval gets one
 // more line (see approvalStepLines). Alone they are Stop context on stdout with exit 0; with a refusal they follow it on stderr.
 // A failure of either step is one stderr line and never changes the exit code.
+// Before the close steps come the close rules (close-rules.mjs): each proof a task lacks is one decision line, and in enforce
+// mode also one line of the refusal.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -45,6 +47,9 @@ import { fileURLToPath } from 'node:url';
 
 const MEM_SAVE = 'mcp__engram__mem_save';
 const EDIT_TOOLS = ['Edit', 'MultiEdit', 'Write'];
+// For the close rules: the calls that start a session, as a launch of a worker does, and those that read the memory.
+const START_SESSION = /(^|__)start_session$/;
+const MEM_READS = ['mcp__engram__mem_search', 'mcp__engram__mem_context'];
 const TASK_ID = /^[A-Za-z]+\d+[A-Za-z0-9-]*$/;
 
 // An exit 2 is discarded, as a hook that failed to start, when stderr says a file or a script could not be opened: no line
@@ -88,8 +93,12 @@ const shellRuns = [];
 let newRuns = [];
 let newEdits = new Set();
 const skillsUsed = new Set();
+// Those this session called itself, for the close rules.
+const ownSkills = new Set();
 const hookTexts = [];
 let startedAt;
+// The same with no entry copied from another session, for the close rules.
+let ownStartedAt;
 const stringsOf = (v) => (typeof v === 'string' ? [v] : v && typeof v === 'object' ? Object.values(v).flatMap(stringsOf) : []);
 // The replaced and written text of an edit tool call: Edit, every MultiEdit edits[] entry, or Write content, which names
 // nothing it replaces.
@@ -108,6 +117,10 @@ const shellResults = [];
 const statusEdits = new Map();
 const lastEditAt = new Map();
 let lastSave = -1;
+// For the close rules: the launches of workers, by call, and the memory calls with those that answered.
+const launches = new Map();
+const memoryCalls = new Map();
+const memoryAnswers = [];
 const malformed = [];
 let transcriptError;
 // Lane, commit and text events of the transcript, for the closing record of a Change: the latest lane named, whether a commit
@@ -136,6 +149,7 @@ try {
     if (!foreign && (queued ? entry.attachment.origin : entry?.type === 'user' ? entry.origin : undefined)?.kind === 'human') {
       typed.push({ at: i, queued, content: queued ? entry.attachment.prompt : content, time: Date.parse(entry.timestamp) });
     }
+    if (!foreign) ownStartedAt ??= Date.parse(entry?.timestamp) || undefined;
     if (!Array.isArray(content)) return;
     for (const item of content) {
       if (item?.type === 'text' && entry.type === 'assistant' && typeof item.text === 'string') {
@@ -146,6 +160,10 @@ try {
       }
       if (item?.type === 'tool_result') {
         if (!foreign && shellCalls.has(item.tool_use_id)) shellResults.push({ at: shellCalls.get(item.tool_use_id), content: item.content });
+        // A launch that failed launched no worker.
+        if (item.is_error) launches.delete(item.tool_use_id);
+        else if (memoryCalls.has(item.tool_use_id)) memoryAnswers.push(memoryCalls.get(item.tool_use_id));
+        memoryCalls.delete(item.tool_use_id);
         const edit = editById.get(item.tool_use_id);
         const patch = entry.toolUseResult?.structuredPatch;
         // An edit that failed changed no row.
@@ -155,15 +173,23 @@ try {
       }
       if (item?.type !== 'tool_use') continue;
       pos++;
-      if (item.name === 'Skill') skillsUsed.add(String(item.input?.skill).split(':').pop());
+      if (item.name === 'Skill') {
+        const skill = String(item.input?.skill).split(':').pop();
+        skillsUsed.add(skill);
+        if (!foreign) ownSkills.add(skill);
+      }
       const cwd = typeof entry.cwd === 'string' ? entry.cwd : undefined;
       let shell;
       if (item.name === 'Bash' || item.name === 'PowerShell') {
         shell = String(item.input?.command);
-        const run = { command: shell, cwd };
+        const run = { command: shell, cwd, tool: item.name, foreign, at: Date.parse(entry.timestamp) };
         shellRuns.push(run);
         newRuns.push(run);
         if (item.id && !foreign) shellCalls.set(item.id, i);
+      }
+      if (!foreign) {
+        if (item.name === 'Agent' || item.name === 'Task' || START_SESSION.test(item.name)) launches.set(item.id || pos, { texts: [item.input?.description, item.input?.title], at: pos });
+        if (item.id && (MEM_READS.includes(item.name) || shell?.includes('memory-fallback'))) memoryCalls.set(item.id, { tool: item.name, at: pos, command: shell });
       }
       // An input nested too deep to walk only leaves this call out: the checks of the transcript go on.
       try {
@@ -178,7 +204,7 @@ try {
         const key = path.resolve(input.cwd ?? '.', file);
         statusEdits.set(key, [...(statusEdits.get(key) ?? []), ...pieces.map((p) => p.written)]);
         lastEditAt.set(key, pos);
-        const edit = { key, pieces };
+        const edit = { key, pieces, foreign, at: Date.parse(entry.timestamp) };
         boardEdits.push(edit);
         newEdits.add(edit);
         if (item.id) editById.set(item.id, edit);
@@ -715,7 +741,10 @@ async function metricsStep() {
         const onBoard = boardIds(board);
         const edits = boardEdits.filter((e) => !e.failed && realOrNull(path.dirname(e.key)) === real);
         const turned = turnedDone(board, cols, idOf, edits);
-        const item = { place, cols, ledger, turned, turnedNew: turnedDone(board, cols, idOf, edits.filter((e) => newEdits.has(e))), ids: [] };
+        const item = { place, cols, ledger, turned, turnedNew: turnedDone(board, cols, idOf, edits.filter((e) => newEdits.has(e))), ids: [],
+          // For the close rules: when each reopened task was seen open again, and the rows this session itself turned done,
+          // of all its edits or of those after a time.
+          reopened: baseline.reopened, ownTurned: (after) => turnedDone(board, cols, idOf, edits.filter((e) => !e.foreign && (after === undefined || e.at > after))) };
         judged.push(item);
         // The calls of this item alone: every one for the named rule, the shell commands for the closer mode.
         const ofItem = (runs) => steps.commandsOfItem(runs, place, allItems, itemNames);
@@ -788,6 +817,54 @@ function runRecords(plan) {
     .filter((record) => recordedPlan(record) === path.basename(plan));
 }
 
+// The ids of a judged item that this session itself closed, for the close rules. As the close steps tell it, from the writes
+// of this session alone (writes: its shell runs as the rules read them). A failed shell call still counts: a compound command
+// can write the board and fail after it. For a task seen open again only the writes made after that count.
+function closedOf(steps, { place, ledger, ids, reopened, ownTurned }, writes) {
+  const commandsOf = (runs) => steps.commandsOfItem(runs, place, allItems, itemNames);
+  const every = { commands: commandsOf(writes), turned: ownTurned() };
+  return ids.filter((id) => {
+    const after = Object.hasOwn(reopened, id) ? Date.parse(reopened[id]) : undefined;
+    const written = after === undefined ? every : { commands: commandsOf(writes.filter((run) => run.at > after)), turned: ownTurned(after) };
+    return steps.closedBySession({ id, word: wordOf(id), ledger: closesOf(ledger, id, after), start: ownStartedAt, ...written });
+  });
+}
+
+// The ledger as closedBySession reads it for a task seen open again at `after`: without the close rows before that, and with
+// the first baseline row since that no longer holds it open as the close row of the new delivery.
+function closesOf(ledger, id, after) {
+  if (after === undefined) return ledger;
+  const seen = ledger.find((x) => x.kind === 'baseline' && Date.parse(x.time) > after && !Object.hasOwn(x.open ?? {}, id));
+  const rows = ledger.filter((x) => !(x.kind === 'close' && Date.parse(x.time) < after));
+  return seen ? [...rows, { kind: 'close', task: id, time: seen.time }] : rows;
+}
+
+// The close rules (close-rules.mjs) on the items the metrics rule judged: none with the compliance step off, in a worker pane
+// or with the metrics rule off. A failure of the step is one line and no refusal.
+const ruleRefusals = [];
+async function rulesStep() {
+  if (transcriptError || !judged.length) return;
+  try {
+    const { askRules, sessionFacts, writingText } = await import('./close-rules.mjs');
+    const steps = await import('../../tools/compliance/close-steps.mjs');
+    // An escaped blank is read as a blank, so that an item name written that way is its name.
+    const writes = shellRuns.filter((run) => !run.foreign).map((run) => ({ ...run, command: writingText(run.command, run.tool).replaceAll('\\ ', ' ') }));
+    const items = sessionItems.map((place) => {
+      const item = judged.find((j) => j.place === place);
+      return item ? { ...place, cols: item.cols, ledger: item.ledger, closed: closedOf(steps, item, writes) } : place;
+    });
+    const session = sessionFacts({
+      skillsUsed: ownSkills, startedAt: ownStartedAt, launches: [...launches.values()], memoryAnswers, cwd: input.cwd,
+      shellRuns: shellRuns.filter((run) => !run.foreign).map(({ command, cwd, tool }) => ({ command, cwd, tool })),
+    });
+    const { refusals: found, lines } = askRules({ items, session, sessionId: judgedAs(false).session, refusing: input.stop_hook_active !== true });
+    for (const line of lines) console.error(line);
+    ruleRefusals.push(...found);
+  } catch (err) {
+    console.error(`task-close-check: close rules not run: ${oneLine(err.message)}`);
+  }
+}
+
 // The close steps (tools/compliance/close-steps.mjs) of the tasks this session closed: a row the metrics rule has in scope,
 // with no close row older than the session, that an edit or a shell call of the session set to done. The plan lookup is slow
 // on a large item, and a session stops many times: the item folder is walked, once, and a records folder read only for a task
@@ -847,10 +924,11 @@ await recordCloses();
 await complianceStep(closeWork);
 await metricsStep();
 await correctionStep();
+await rulesStep();
 
 const refusal = refusals.length ? [...refusals, 'Fix what is named; the close row is written only when nothing is refused.'] : [];
 const unrecorded = metricsRefusals.length ? [...metricsRefusals, 'Record the rows named above with the commands given, then stop.'] : [];
-const blocked = [...refusal, ...unrecorded];
+const blocked = [...refusal, ...unrecorded, ...ruleRefusals];
 if (input.stop_hook_active === true) {
   // Enforce cannot block this Stop, but its gaps are still shown: this is the only Stop that sees these closes.
   if (enforceGaps.length || blocked.length) console.error([...enforceGaps, ...blocked].join('\n'));
