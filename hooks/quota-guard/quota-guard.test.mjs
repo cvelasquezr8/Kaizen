@@ -17,6 +17,11 @@ const NOW = Date.parse('2030-06-15T12:00:00.000Z');
 const CLOCK = `data:text/javascript,${encodeURIComponent(
   `const Real = Date; globalThis.Date = class extends Real { constructor(...a) { super(...(a.length ? a : [${NOW}])); } static now() { return ${NOW}; } };`,
 )}`;
+// On top of the fixed clock: the time jumps forward by `ms` once the hook reads the usage file, as in a run that slow.
+const slowRead = (ms) => `data:text/javascript,${encodeURIComponent(
+  `import fs from 'node:fs'; const read = fs.readFileSync; const now = Date.now; let gone = 0; Date.now = () => now() + gone;
+   fs.readFileSync = (file, ...rest) => { if (String(file).endsWith('usage-claude.json')) gone = ${ms}; return read(file, ...rest); };`,
+)}`;
 const SECOND = 1000;
 const MINUTE = 60 * SECOND;
 const iso = (ms) => new Date(ms).toISOString();
@@ -34,14 +39,15 @@ const write = (file, value) => {
 
 let cases = 0;
 // One agent launch in its own guard home, user home and config folder. usage and homeUsage are the usage files of the folder
-// CLAUDE_CONFIG_DIR names and of the ~/.claude of the user; setDir false leaves the variable unset.
-function launch({ usage, homeUsage, setDir = true, mode = 'enforce', guards, tool = 'Agent', agent, raw, env = {}, prepare } = {}) {
+// CLAUDE_CONFIG_DIR names and of the ~/.claude of the user; setDir false leaves the variable unset. home and session let
+// several launches share one guard home and one session; late makes the run take that many milliseconds.
+function launch({ usage, homeUsage, setDir = true, mode = 'enforce', guards, tool = 'Agent', agent, raw, env = {}, prepare, home, session, late } = {}) {
   const dir = path.join(root, `case-${++cases}`);
-  const guardHome = path.join(dir, 'guard');
+  const guardHome = home ?? path.join(dir, 'guard');
   const userHome = path.join(dir, 'user');
   const config = path.join(dir, 'config');
   const homeConfig = path.join(userHome, '.claude');
-  for (const d of [guardHome, config, homeConfig]) fs.mkdirSync(d, { recursive: true });
+  for (const d of [dir, guardHome, config, homeConfig]) fs.mkdirSync(d, { recursive: true });
   const shipped = guards ?? (mode ? { guards: { 'quota-guard': { mode } } } : undefined);
   if (shipped !== undefined) write(path.join(guardHome, 'guards.json'), shipped);
   if (usage !== undefined) write(usageFile(config), usage);
@@ -53,11 +59,11 @@ function launch({ usage, homeUsage, setDir = true, mode = 'enforce', guards, too
   delete childEnv.KAIZEN_GUARD_FORCE_FAIL;
   if (setDir) childEnv.CLAUDE_CONFIG_DIR = config;
   const input = raw ?? {
-    hook_event_name: 'PreToolUse', session_id: `s${cases}`, cwd: dir, tool_name: tool,
+    hook_event_name: 'PreToolUse', session_id: session ?? `s${cases}`, cwd: dir, tool_name: tool,
     tool_input: { description: 'a task', prompt: 'do it', subagent_type: 'worker' },
     ...(agent ? { agent_id: 'a1', agent_type: agent } : {}),
   };
-  const r = spawnSync(process.execPath, ['--import', CLOCK, hook], {
+  const r = spawnSync(process.execPath, ['--import', CLOCK, ...(late ? ['--import', slowRead(late)] : []), hook], {
     encoding: 'utf8', input: typeof input === 'string' ? input : JSON.stringify(input), env: { ...childEnv, ...env },
   });
   const logFile = path.join(guardHome, 'logs', 'guards.jsonl');
@@ -287,4 +293,45 @@ test('a usage file that cannot be read does not stop the launch', () => {
   assert.notEqual(r.status, 2, r.stderr);
   assert.doesNotMatch(r.stderr, /Cannot find module/);
   assert.equal(r.out?.hookSpecificOutput.permissionDecision, undefined);
+});
+
+test('every stopped launch of a session names the window, the percent, the reset time and the handoff, also at the retry cap', () => {
+  const home = path.join(root, 'capped-guard');
+  const usage = usageOf(reading(95), LOW);
+  for (let i = 1; i <= 4; i++) {
+    const r = launch({ usage, home, session: 'capped' });
+    assert.equal(r.out?.hookSpecificOutput.permissionDecision, 'deny', `launch ${i}: ${r.stderr}`);
+    const text = r.out.hookSpecificOutput.permissionDecisionReason;
+    for (const part of ['5-hour', '95%', RESET, 'launch no more workers; write the handoff']) assert.ok(text.includes(part), `launch ${i} lacks ${part}: ${text}`);
+    assert.equal(/3 or more times/.test(text), i >= 3, `launch ${i}: ${text}`);
+    noPaths(r);
+  }
+});
+
+// The core answers a budget overrun with a deny, so this guard's budget must outlast the hook timeout: a run that slow is
+// ended by the timeout, which has no onFailure.
+test('a run as long as the hook timeout is not stopped by the budget of the guard', () => {
+  const snippet = JSON.parse(fs.readFileSync(path.join(repo, 'hooks', 'settings.snippet.json'), 'utf8'));
+  const wired = Object.values(snippet.hooks).flat().flatMap((g) => g.hooks).find((h) => h.command.includes('/quota-guard.mjs'));
+  const late = wired.timeout * SECOND;
+  silent(launch({ usage: usageOf(LOW, LOW), late }), 'under the limits');
+  noted(launch({ late }), 'no reading');
+});
+
+test('a 5-hour key that is absent, not null, is a missing reading', () => {
+  assert.match(noted(launch({ usage: { schema: 1, windows: { seven_day: LOW } } })), /5-hour/);
+});
+
+test('a reading taken now counts, and a window that resets now does not', () => {
+  denied(launch({ usage: usageOf(reading(95, { age: 0 }), LOW) }));
+  noted(launch({ usage: usageOf(reading(95, { resetsAt: iso(NOW) }), LOW) }));
+});
+
+test('an age just over the limit is rounded up', () => {
+  assert.match(noted(launch({ usage: usageOf(reading(10, { age: 15 * MINUTE + SECOND }), LOW) })), /\b16 minutes/);
+});
+
+test('an unreadable usage file is a failed hook, not a missing reading', () => {
+  const r = launch({ prepare: ({ config }) => fs.mkdirSync(usageFile(config), { recursive: true }) });
+  assert.equal(r.status, 1);
 });

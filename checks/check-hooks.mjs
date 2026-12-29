@@ -5,7 +5,8 @@
 //   hooks/settings.snippet.json (without it a crashing guard lets the call through), and a forced-failure case in its test
 //   (KAIZEN_GUARD_FORCE_FAIL);
 // - any other hook is advisory by design (it fails open) and must say so in one of the first lines of its script:
-//   `// class: advisory - <reason>`.
+//   `// class: advisory - <reason>`. A script that runs on the guard core and says so is fail-open too: it needs the test
+//   file and the forced-failure case of a guard, and its snippet entry must have no onFailure.
 // Exit: 0 all checks pass, 1 any FAIL, 3 the snippet could not be read (nothing else is judged).
 import fs from 'node:fs';
 import path from 'node:path';
@@ -41,16 +42,17 @@ for (const name of names) {
   const script = path.join(HOOKS, name, `${name}.mjs`);
   if (!isFile(script)) { report(name, false, 'has a script', `${name}/${name}.mjs is missing`); continue; }
   const text = read(script);
+  const advisory = text.split(/\r?\n/).slice(0, HEADER_LINES).some((l) => ADVISORY.test(l));
 
   if (GUARD_IMPORT.test(text)) {
     const testFile = path.join(HOOKS, name, `${name}.test.mjs`);
     report(name, isFile(testFile), 'has a test file', `${name}.test.mjs`);
     const wired = entries.filter((h) => String(h?.command).replace(/\\/g, '/').includes(`/hooks/${name}/${name}.mjs`));
-    report(name, wired.length > 0 && wired.every((h) => h.onFailure === 'block'), 'snippet entry has onFailure "block"', wired.length ? '' : 'not in the snippet');
+    const [wanted, said] = advisory ? [undefined, 'snippet entry has no onFailure'] : ['block', 'snippet entry has onFailure "block"'];
+    report(name, wired.length > 0 && wired.every((h) => h.onFailure === wanted), said, wired.length ? '' : 'not in the snippet');
     report(name, isFile(testFile) && read(testFile).includes('KAIZEN_GUARD_FORCE_FAIL'), 'test has a forced-failure case', 'KAIZEN_GUARD_FORCE_FAIL');
   } else {
-    const header = text.split(/\r?\n/).slice(0, HEADER_LINES).some((l) => ADVISORY.test(l));
-    report(name, header, 'advisory header', `a line "// class: advisory - <reason>" in the first ${HEADER_LINES} lines`);
+    report(name, advisory, 'advisory header', `a line "// class: advisory - <reason>" in the first ${HEADER_LINES} lines`);
   }
 }
 

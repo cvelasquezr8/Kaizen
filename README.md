@@ -110,7 +110,6 @@ These are not external tools; each is optional and the doctor reports a missing 
 | Adapter | Fallback when absent |
 | --- | --- |
 | ponytail plugin | the core's smallest-change rule |
-| skill-router | none needed; Claude Code matches skills by their description |
 
 ## Manual install (fallback)
 The numbered blocks below are the manual fallback, for when you cannot run the installer.
@@ -225,7 +224,7 @@ Each Kaizen agent in `agents/` is copied into `$TARGET/agents`. An agent file of
 Start a new Claude Code session. After changing hooks, restart the session.
 
 ### 6. Doctor
-Run the doctor at the end of the install. It only reads, never writes: core block current, skills and agents equal to Kaizen, the Kaizen hooks in `settings.json`, one line per guard (`OK guard-<name>: <mode>`, and whether it passes a harmless input and the Claude Code version honors `onFailure`), `OK guard-judge: enforce` for the judge rules, `OK hook-tripwire: advisory` for the SubagentStop tripwire, `instructions-core` (the core block is in the latest session's recorded instruction loads; UNKNOWN until a session has been recorded), the tools present, and the adapters (Engram, Codex, rtk, skill-router, the context7 and chrome-qa MCP servers, ponytail) with the fallback for any that is missing. For ponytail it says whether the plugin is enabled.
+Run the doctor at the end of the install. It only reads, never writes: core block current, skills and agents equal to Kaizen, the Kaizen hooks in `settings.json`, one line per guard (`OK guard-<name>: <mode>`, and whether it passes a harmless input and the Claude Code version honors `onFailure`), `OK guard-judge: enforce` for the judge rules, `OK hook-tripwire: advisory` for the SubagentStop tripwire, `instructions-core` (the core block is in the latest session's recorded instruction loads; UNKNOWN until a session has been recorded), the tools present, and the adapters (Engram, Codex, rtk, the context7 and chrome-qa MCP servers, ponytail) with the fallback for any that is missing. For ponytail it says whether the plugin is enabled.
 
 ```bash
 node "$KAIZEN_ROOT/checks/doctor.mjs"                     # user scope; for project scope add --home "<project>"

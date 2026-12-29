@@ -114,6 +114,24 @@ const readTerms = () => {
 };
 
 // ---- the commit account ----
+// The core logs ctx.hatch.reason after this check, and the owner's words may name an address or a folder, which no log line of
+// the account rule may hold: once they have been read, a fixed text takes their place.
+function accountHatch(reason, ctx) {
+  if (!ownerQuote(reason)) return false;
+  ctx.hatch.reason = "[the owner's words were given; not logged]";
+  return true;
+}
+// The one row about a missing map is written by the core, which stops at an enforced deny or ask of another rule before it gets
+// there. So the marker that holds the row back from later calls is written after the run, and only once the row is in the log.
+const noticeMarker = () => path.join(guardHome(), 'state', 'accounts-missing.flag');
+let noticePending = false;
+function keepNotice() {
+  try {
+    if (!fs.readFileSync(path.join(guardHome(), 'logs', 'guards.jsonl'), 'utf8').includes('"rule":"account","verdict":"info"')) return;
+    fs.mkdirSync(path.dirname(noticeMarker()), { recursive: true });
+    fs.writeFileSync(noticeMarker(), '');
+  } catch { /* no log or no marker: a later call logs the row again, and the answer already given stays */ }
+}
 // What each commit of a call needs for the account check, kept while the call is analyzed.
 const commitsOf = new WeakMap();
 
@@ -190,20 +208,15 @@ function accountFinding(ctx) {
   try {
     const accounts = readAccounts();
     if (accounts === null) {
-      const marker = path.join(guardHome(), 'state', 'accounts-missing.flag');
-      try {
-        fs.mkdirSync(path.dirname(marker), { recursive: true });
-        fs.writeFileSync(marker, '', { flag: 'wx' });
-      } catch (e) {
-        if (e.code === 'EEXIST') return null;
-      }
+      if (fs.existsSync(noticeMarker())) return null;
+      noticePending = true;
       return { verdict: 'info', reason: 'accounts.json does not exist: the commit account check is skipped.' };
     }
     let ask = null;
     for (const commit of commits) {
       const recorded = recordedEmail(accounts, commit);
       if (recorded === null) {
-        ask ??= { verdict: 'ask', reason: 'No entry of the account map covers this repository, so the commit account cannot be checked.', recover: `record the folder and its address in accounts.json in the guard home, or ${askOwner}` };
+        ask ??= { verdict: 'ask', reason: 'No entry of the account map covers this repository, so the commit account cannot be checked.', recover: ctx.isMain ? 'ask the owner which account this folder uses, then record the folder and that address in accounts.json in the guard home.' : askOwner };
         continue;
       }
       // An amend or a reused commit keeps the author it had, unless the command sets a new one.
@@ -430,8 +443,9 @@ const rules = [workerRule, ...NAMES.map((name) => ({
 })), {
   // Last, so the git calls of its own start after every other rule has been judged.
   name: 'account',
-  hatchValid: ownerQuote,
+  hatchValid: accountHatch,
   check: (ctx) => unlessDenied(ctx, () => { analysis(ctx); return accountFinding(ctx); }),
 }];
 
-runGuard({ name: 'commit-guard', rules });
+await runGuard({ name: 'commit-guard', rules });
+if (noticePending) keepNotice();

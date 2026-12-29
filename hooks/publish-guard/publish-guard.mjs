@@ -274,23 +274,31 @@ const MERGE_REASON = 'A merge or pull into main, master, develop or developer ch
 const MERGE_UNKNOWN = 'This merge or pull may land on a protected branch, and the guard cannot read its folder, its branch, its ref or the approved-work list.';
 const MERGE_CAP_MS = 8000; // every git query of the rule shares this time, and stops 3 s before the guard's own deadline
 const HIDDEN = Symbol('a branch or folder only the shell knows');
+const PREVIOUS = Symbol('the branch before the last switch');
+// The options of checkout and switch that name a new branch: long, with or without `=<name>`, or a letter ending a bundle of
+// flags, with or without the name glued to it (-bfix, -qb, -qB).
+const CREATES = /^(?:--(?:create|force-create|orphan)(?:=(.*))?|-[qfmtlpd23]*[bBcC](.*))$/s;
 const ABSOLUTE = /^(?:[A-Za-z]:[\\/]|[\\/]|~)/;
 // Options whose value is the next word (long names, and the letters that take one at the end of a short bundle).
 const MERGE_VALUES = { long: new Set(['--message', '--file', '--strategy', '--strategy-option', '--into-name', '--cleanup']), short: 'mFsX' };
 const PULL_VALUES = { long: new Set(['--strategy', '--strategy-option', '--depth', '--deepen', '--shallow-since', '--shallow-exclude', '--upload-pack', '--negotiation-tip', '--jobs', '--server-option', '--refmap', '--cleanup']), short: 'sXjo' };
 const NOT_A_BRANCH = /^\.|\/\.|\.\.|[*?[\\]|\/$/; // no branch can be named so: a path such as `.`, `./a` or a glob
 
-// Where in argv the subcommand at `at` has its operands: the words that are neither an option nor the value of one.
-function operands(c, at, values) {
+// Where in argv the subcommand at `at` has its operands: the words that are neither an option nor the value of one. `options`
+// collects the option words themselves.
+function operands(c, at, values, options = []) {
   const out = [];
-  let plain = false; // after `--`
+  let ended = false; // after `--`
   for (let i = at + 1; i < c.argv.length; i++) {
     const a = c.argv[i];
-    if (plain || a === '-' || !a.startsWith('-')) out.push(i);
-    else if (a === '--') plain = true;
-    else if (a.startsWith('--')) { if (values.long.has(a)) i++; } else {
-      const k = [...a.slice(1)].findIndex((ch) => values.short.includes(ch));
-      if (k >= 0 && k === a.length - 2) i++;
+    if (ended || a === '-' || !a.startsWith('-')) out.push(i);
+    else if (a === '--') ended = true;
+    else {
+      options.push(a);
+      if (a.startsWith('--')) { if (values.long.has(a)) i++; } else {
+        const k = [...a.slice(1)].findIndex((ch) => values.short.includes(ch));
+        if (k >= 0 && k === a.length - 2) i++;
+      }
     }
   }
   return out;
@@ -298,15 +306,24 @@ function operands(c, at, values) {
 
 // Where in argv a merge or pull names what it brings in; none when it names nothing to judge.
 function brought(c, at) {
-  if (c.argv[at] === 'pull') return operands(c, at, PULL_VALUES).slice(1); // the first operand is the remote
-  if (c.argv.slice(at + 1).some((a) => /^--(abort|quit|continue)$/.test(a))) return [];
-  return operands(c, at, MERGE_VALUES).filter((i) => !/^@\{(u|upstream)\}$/i.test(c.argv[i]));
+  if (c.argv[at] === 'pull') {
+    const words = operands(c, at, PULL_VALUES);
+    // the first operand is the remote; a single one the shell expands may hold the branch too
+    return words.length === 1 && !plain(c, words[0]) ? words : words.slice(1);
+  }
+  // only an option of the merge stops it: not the value of another option (-m --abort), nor a word after `--`
+  const options = [];
+  const words = operands(c, at, MERGE_VALUES, options);
+  if (options.some((a) => /^--(abort|quit|continue)$/.test(a))) return [];
+  return words.filter((i) => !/^@\{(u|upstream)\}$/i.test(c.argv[i]));
 }
 
-// readable(), and not the tail of a PowerShell group the parser also reads word by word (`(Get-Content b.txt)`).
-const plain = (c, i) => readable(c, i) && !(c.shell === 'powershell' && c.argv[i].endsWith(')'));
+// readable(), and in PowerShell neither a splat (`@args`) nor the tail of a group the parser also reads word by word
+// (`(Get-Content b.txt)`).
+const plain = (c, i) => readable(c, i) && !(c.shell === 'powershell' && (/^@\w/.test(c.argv[i]) || c.argv[i].endsWith(')')));
 
-// The branch a `checkout` or `switch` leaves its folder on: a name, null (detached), HIDDEN, or undefined when it switches nothing.
+// The branch a `checkout` or `switch` leaves its folder on: a name, null (detached), HIDDEN, PREVIOUS (`-`), or undefined when it
+// switches nothing.
 function switchedTo(c, at) {
   let created;
   let detached = false;
@@ -315,16 +332,20 @@ function switchedTo(c, at) {
   for (let i = at + 1; i < c.argv.length; i++) {
     const a = c.argv[i];
     if (a === '--') { if (i + 1 < c.argv.length) return undefined; break; } // paths follow: the branch stays
-    if (/^(-[bBcC]|--create|--force-create|--orphan)$/.test(a)) created = ++i;
-    else if (a === '--detach' || a === '-d') detached = true;
+    const creates = CREATES.exec(a);
+    if (creates) {
+      const glued = creates[1] ?? (creates[2] || undefined);
+      created = glued === undefined ? { at: ++i, name: c.argv[i] } : { at: i, name: glued };
+    } else if (a === '--detach' || a === '-d') detached = true;
     else if (a === '-t' || a.startsWith('--track')) tracked = true;
     else if (a === '-' || !a.startsWith('-')) words.push(i);
   }
-  if (created !== undefined) return readable(c, created) ? c.argv[created] : HIDDEN;
+  if (created !== undefined) return readable(c, created.at) ? created.name : HIDDEN;
   if (detached) return null;
   if (words.length !== 1) return undefined; // none, or a tree followed by paths
   const word = c.argv[words[0]];
-  if (!readable(c, words[0]) || word === '-' || /^@\{-\d+\}$/.test(word)) return HIDDEN;
+  if (!readable(c, words[0]) || /^@\{-\d+\}$/.test(word)) return HIDDEN;
+  if (word === '-') return PREVIOUS;
   if (/[~^]/.test(word)) return null; // a commit, so the head is detached
   if (NOT_A_BRANCH.test(word)) return undefined;
   return tracked ? word.replace(/^(?:refs\/)?(?:remotes\/)?[^/]+\//, '') : word;
@@ -349,7 +370,8 @@ function repository(c, at, cwd, lost) {
     if (/[$%`]/.test(v)) throw HIDDEN;
     env[k] = normalizePath(v, { cwd: dir });
   }
-  return { wsl: c.wsl, dir, env, key: c.wsl ? `${c.wsl.distro}:${dir}` : dir };
+  // the Linux folder reaches git as written; only the key drops a trailing slash
+  return { wsl: c.wsl, dir, env, key: c.wsl ? `${c.wsl.distro}:${dir.replace(/(?<=.)\/+$/, '')}` : dir };
 }
 
 // Whether `word` is the branch's own remote copy (a merge) or its own name (a pull).
@@ -382,22 +404,54 @@ function mergeInto(c, at, named, repo, switched, end) {
   return other.some((i) => plain(c, i)) ? 'deny' : 'ask';
 }
 
+// Where the shell that runs each command of the line is, called with the commands in their order. A deeper command runs in its own
+// shell (bash -c, powershell -Command, a sh `$( )`) that starts where the outer one is, so a `cd` there stays there; `eval` and a
+// PowerShell `$( )` run in the shell itself. In sh, a `( )` group of the line gives the folder back when it ends.
+function shellStates(start) {
+  const levels = []; // by depth: { state: { folder, lost }, op, ended }
+  let group = null; // the state before the sh `( )` group or pipeline the line is in, and whether a `)` closed it
+  return (c) => {
+    const d = c.depth;
+    levels.length = Math.min(levels.length, levels[d]?.ended ? d : d + 1);
+    if (!levels[d]) {
+      const outer = levels.slice(0, d).findLast(Boolean)?.state ?? start;
+      const same = d === 0 || c.via === 'eval' || (c.via === 'subst' && c.shell === 'powershell');
+      levels[d] = { state: same ? outer : { ...outer } };
+    }
+    const level = levels[d];
+    const before = level.op;
+    level.op = c.op;
+    level.ended = d > 0 && c.op === ''; // the last command of an inner text: the next one at this depth is another shell
+    if (d === 0) {
+      if (group && (group.closed || !c.sub)) { Object.assign(level.state, group.state); group = null; }
+      if (c.sub && c.shell === 'sh') {
+        group ??= { state: { ...level.state } };
+        group.closed = c.op === ')';
+      }
+    }
+    // a part of a pipeline or a background command is a subshell of its own, so its `cd` moves nothing
+    const moves = !(c.shell === 'sh' && (c.op === '|' || c.op === '&' || before === '|'));
+    return { state: level.state, moves };
+  };
+}
+
 // The verdict of one reading of the line: 'deny' over 'ask' over null. Nothing here throws, and no git process starts for a line
 // that merges and pulls nothing.
 function mergeLine(parsed, cwd, end) {
-  let folder = cwd;
-  let lost = false; // a cd to a folder only the shell knows
-  const switched = new Map(); // folder -> the branch an earlier checkout or switch of the line left there
+  // spelled like every folder the line names, so that one folder has one key; `lost` = a cd to a folder only the shell knows
+  const shellOf = shellStates({ folder: normalizePath(cwd), lost: false });
+  const switched = new Map(); // folder -> { now, before }: what the checkouts and switches of the line left there; undefined = as found
   let verdict = null;
   for (const c of parsed.commands) {
+    const { state, moves } = shellOf(c);
     if (CHDIR.has(c.name)) {
-      const to = c.wsl ? undefined : c.argv[1]; // a cd inside Linux does not move the Windows folder
+      const to = c.wsl || !moves ? undefined : c.argv[1]; // a cd inside Linux does not move the Windows folder
       if (!to) continue;
-      if (!readable(c, 1) || /[$%`]/.test(to)) lost = true;
+      if (!readable(c, 1) || /[$%`]/.test(to)) state.lost = true;
       else try {
-        folder = normalizePath(to, { cwd: folder });
-        if (ABSOLUTE.test(to)) lost = false;
-      } catch { lost = true; }
+        state.folder = normalizePath(to, { cwd: state.folder });
+        if (ABSOLUTE.test(to)) state.lost = false;
+      } catch { state.lost = true; }
       continue;
     }
     if (c.name !== 'git') continue;
@@ -408,13 +462,18 @@ function mergeLine(parsed, cwd, end) {
     try {
       if (!merges) {
         const to = switchedTo(c, at);
-        if (to !== undefined) switched.set(repository(c, at, folder, lost).key, to);
+        if (to === undefined) continue;
+        const { key } = repository(c, at, state.folder, state.lost);
+        const last = switched.get(key);
+        // `-` goes back to what was there before the last switch of the line; with none, only the shell knows
+        if (to !== PREVIOUS) switched.set(key, { now: to, before: last?.now });
+        else switched.set(key, last ? { now: last.before, before: last.now } : { now: HIDDEN });
         continue;
       }
       const named = brought(c, at);
       if (!named.length) continue;
-      const repo = repository(c, at, folder, lost);
-      const found = mergeInto(c, at, named, repo, switched.get(repo.key), end);
+      const repo = repository(c, at, state.folder, state.lost);
+      const found = mergeInto(c, at, named, repo, switched.get(repo.key)?.now, end);
       if (found === 'deny') return found;
       verdict ??= found;
     } catch { if (merges) verdict = 'ask'; }

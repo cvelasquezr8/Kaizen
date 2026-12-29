@@ -1463,4 +1463,98 @@ await import(${JSON.stringify(pathToFileURL(fakeWsl).href)});
   const r = await wslAcc(`${WSL} -C ${lx(repo)} commit -m "fix: x"`, { map: mapOf([unc(repo), MINE]), env: { KAIZEN_GUARD_WSL: slow, KAIZEN_GUARD_BUDGET_MS: '6000' } });
   answers(r, 'ask', UNKNOWN, 'slow identity read');
   assert.deepEqual(r.log.map((l) => l.rule), ['account']);
+  const { ms } = JSON.parse(fs.readFileSync(path.join(r.home, 'logs', 'runs.jsonl'), 'utf8').trim());
+  assert.ok(ms < 9000, `${ms} ms for a budget of 6000`);
+});
+
+const WORDS_NOT_LOGGED = "[the owner's words were given; not logged]";
+const recoverOf = (r) => r.decision.permissionDecisionReason.split(' Recover: ')[1];
+
+test('[account] the words of its hatch are never logged: the row says only that the owner gave them', async () => {
+  const cwd = place(`${ACC}/hatch-words/app`, OTHER_ADDRESS);
+  const hatch = `# kaizen-allow account: the owner said "use ${OTHER_ADDRESS} in ${cwd}, not ${MINE}"`;
+  for (const mode of ['shipped', 'enforce']) {
+    for (const [map, reason] of [[mapOf([ACC, MINE]), DIFFERENT], [mapOf(), UNCOVERED]]) {
+      const r = await accSend(`${hatch}\n${COMMIT}`, { cwd, map, mode });
+      assert.equal(silent(r), '', `${mode} ${reason}`);
+      assert.deepEqual(r.log.filter((l) => l.rule === 'account').map((l) => [l.verdict, l.reason, l.hatch]), [['allow', reason, WORDS_NOT_LOGGED]], mode);
+      const seen = [r.stdout, r.stderr, JSON.stringify(r.log)].join('\n').toLowerCase();
+      for (const secret of ['example.com', 'hatch-words', path.basename(root).toLowerCase()]) assert.ok(!seen.includes(secret), `${mode}: ${secret}`);
+    }
+  }
+});
+
+test('[account] the row about a missing map waits for a commit that no other rule stops, and is then logged once', async () => {
+  const cwd = place(`${ACC}/notice/app`);
+  const stopped = [
+    ['deny', 'git commit -m "fix: x" -m "Co-Authored-By: Someone"'],
+    ['ask', 'git commit -m "$(build-message)"'],
+  ];
+  for (const [verdict, command] of stopped) {
+    const first = await accSend(command, { cwd, map: null });
+    assert.equal(first.decision?.permissionDecision, verdict, `${command}: ${first.stderr}`);
+    assert.deepEqual(rows(first), [], command);
+    for (const label of ['the next commit', 'a later commit']) {
+      const r = await accSend(COMMIT, { cwd, map: null, home: first.home });
+      assert.equal(silent(r), '', label);
+      assert.deepEqual(rows(r), [['info', ABSENT]], `${verdict}, ${label}`);
+    }
+  }
+});
+
+test('[account] in log mode the row about a missing map is logged once, also beside a finding of another rule', async () => {
+  const cwd = place(`${ACC}/notice-log/app`);
+  const first = await accSend('git commit -m "bad"', { cwd, map: null, mode: 'log' });
+  const second = await accSend(COMMIT, { cwd, map: null, mode: 'log', home: first.home });
+  assert.equal(silent(second), '');
+  assert.deepEqual(rows(second), [['info', ABSENT]]);
+});
+
+test('[account] for a folder with no entry the main thread asks the owner before recording it; a subagent only asks the orchestrator', async () => {
+  const cwd = place(`${ACC}/recover/app`);
+  const main = await accSend(COMMIT, { cwd, map: mapOf() });
+  answers(main, 'ask', UNCOVERED, 'main');
+  assert.equal(recoverOf(main), 'ask the owner which account this folder uses, then record the folder and that address in accounts.json in the guard home.');
+  const sub = await accSend(COMMIT, { cwd, map: mapOf(), agent: 'worker' });
+  answers(sub, 'ask', UNCOVERED, 'subagent');
+  assert.equal(recoverOf(sub), 'ask the orchestrator.');
+});
+
+test('[account] the longest entry wins whatever the order of the map', async () => {
+  const work = `${ACC}/order/work`;
+  const cwd = place(`${work}/side/app`);
+  const entries = [[work, MINE], [`${work}/side`, OTHER_ADDRESS]];
+  for (const map of [mapOf(...entries), mapOf(...entries.toReversed())]) answers(await accSend(COMMIT, { cwd, map }), 'deny', DIFFERENT, map);
+});
+
+test('[account] letter case of the commit address and of the -c option does not matter', async () => {
+  passes(await accSend(COMMIT, { cwd: place(`${ACC}/caps/app`, 'ME@Example.COM') }), 'configured');
+  const cwd = place(`${ACC}/caps/two`);
+  passes(await accSend(`${COMMIT} --author="Me <ME@Example.COM>"`, { cwd }), '--author');
+  answers(await accSend(`git -c User.Email=${OTHER_ADDRESS} commit -m "fix: x"`, { cwd }), 'deny', DIFFERENT, '-c');
+});
+
+test('[account] a WSL entry does not cover a sibling whose name starts like it', async () => {
+  const repo = mkRepo();
+  identify(repo, MINE);
+  answers(await wslAcc(`${WSL} -C ${lx(repo)} commit -m "fix: x"`, { map: mapOf([unc(repo).slice(0, -1), MINE]) }), 'ask', UNCOVERED, 'prefix');
+});
+
+test('[account] from a subfolder the top folder of the repository is matched', async () => {
+  const cwd = place(`${ACC}/subdir/app`);
+  fs.mkdirSync(`${cwd}/inner`, { recursive: true });
+  passes(await accSend(COMMIT, { cwd: `${cwd}/inner`, map: mapOf([ACC, MINE], [`${cwd}/inner`, OTHER_ADDRESS]) }), 'top');
+});
+
+test('[account] two entries that differ only in letter case are one folder on Windows', { skip: process.platform !== 'win32' }, async () => {
+  const cwd = place(`${ACC}/twice/app`);
+  answers(await accSend(COMMIT, { cwd, map: mapOf([ACC, MINE], [`${ACC}/not-made`, MINE], [`${ACC}/NOT-MADE`, OTHER_ADDRESS]) }), 'ask', BAD_MAP, 'twice');
+});
+
+test('[account] the EMAIL prefix is read, and a backtick in --author is an ask', async () => {
+  const cwd = place(`${ACC}/emailvar/app`, null);
+  git(cwd, 'config', 'user.name', 'Me');
+  passes(await accSend(`EMAIL=${MINE} ${COMMIT}`, { cwd }), 'EMAIL');
+  answers(await accSend(`EMAIL=${OTHER_ADDRESS} ${COMMIT}`, { cwd }), 'deny', DIFFERENT, 'EMAIL differs');
+  answers(await accSend(`${COMMIT} --author="Me <\`whoami\`@example.com>"`, { cwd: place(`${ACC}/tick/app`) }), 'ask', UNKNOWN, 'backtick');
 });
