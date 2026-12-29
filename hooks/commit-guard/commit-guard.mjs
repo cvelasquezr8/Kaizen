@@ -16,9 +16,9 @@ import { runGuard, guardHome } from '../lib/guard-core.mjs';
 import { parse } from '../lib/shell-parse.mjs';
 import { enablePathCache, normalizePath, isInside, sensitiveKind } from '../lib/path-policy.mjs';
 import { tokenClass } from '../lib/token-shapes.mjs';
-import { certainCommitDir } from '../lib/scratch.mjs';
+import { certainCommitDir, inTemp } from '../lib/scratch.mjs';
 import { workerPane, workerCheck, workerFinding } from '../lib/worker-role.mjs';
-import { readSession } from '../lib/lane.mjs';
+import { isWorkerBrief, readSession } from '../lib/lane.mjs';
 import { PROTECTED_BRANCHES, CHDIR, refusal, inWsl, git, gitFolder, checkWslEnv, gitArgs, branchOf, approval } from './commit-repo.mjs';
 
 enablePathCache(); // a guard process lives for one tool call, so the cache cannot go stale across calls; it skips the repeated realpath of shared prefixes
@@ -241,22 +241,23 @@ function accountFinding(ctx) {
 const hatchNote = (isMain, rule) => (isMain ? ` With the owner's agreement the main thread may start the command with the line "# kaizen-allow ${rule}: <reason>".` : '');
 
 // The rule of the main thread that a commit follows a lane line: the one surface-guard has for an edit, for a session
-// whose work reaches a commit. The message that names the lane can reach the transcript after this hook runs, so it asks
-// only once an earlier tool call made after the last lane line has its result. No error leaves it.
+// whose work reaches a commit, unless its first message says that it is a worker. The message that names the lane can reach
+// the transcript after this hook runs, so it asks only once an earlier tool call made after the last lane line has
+// succeeded. No error leaves it.
 function laneFinding({ input, isMain, deadline }) {
   if (!isMain || !input.transcript_path || workerPane()) return null;
   try {
     // the read ends a second before the budget at the latest: a rule that only records must not turn into a budget deny
-    const { lane, calls } = readSession(input.transcript_path, { session: input.session_id, deadline: Math.min(Date.now() + 2000, deadline - 1000) });
-    if ((lane !== null && lane !== 'Answer') || !calls.length) return null;
+    const { lane, first, calls } = readSession(input.transcript_path, { session: input.session_id, deadline: Math.min(Date.now() + 2000, deadline - 1000) });
+    if ((lane !== null && lane !== 'Answer') || !calls.length || isWorkerBrief(first)) return null;
     return {
       verdict: 'deny',
       reason: lane === null ? 'This session named no lane line.' : 'The last lane line of this session says Answer.',
-      recover: `say \`Kaizen: Change\` or \`Kaizen: Item\` before the commit.${hatchNote(isMain, 'lane')}`,
+      recover: `say \`Kaizen: Change\` or \`Kaizen: Item\` before the commit. Say it in a message before the one that commits, since the text of the same message can arrive late.${hatchNote(isMain, 'lane')}`,
       once: 'lane',
     };
-  } catch {
-    return { verdict: 'info', reason: 'the lane of this session could not be read, so this commit is not judged for it' };
+  } catch (e) {
+    return { verdict: 'info', reason: `the lane rule does not judge this commit: ${e.code === 'ETIME' ? 'time' : 'transcript'}` };
   }
 }
 
@@ -468,10 +469,11 @@ const rules = [workerRule, ...NAMES.map((name) => ({
   hatchValid: accountHatch,
   check: (ctx) => unlessDenied(ctx, () => { analysis(ctx); return accountFinding(ctx); }),
 }, {
-  // Last: it reads the transcript, which takes time the git calls above may need.
+  // Last: it reads the transcript, which takes time the git calls above may need. A repository of the temp folder is a
+  // throwaway one.
   name: 'lane',
   recordsFirst: true,
-  check: (ctx) => unlessDenied(ctx, () => { analysis(ctx); return commitsOf.get(ctx).length ? laneFinding(ctx) : null; }),
+  check: (ctx) => unlessDenied(ctx, () => { analysis(ctx); return commitsOf.get(ctx).some((c) => !inTemp(c.top)) ? laneFinding(ctx) : null; }),
 }];
 
 await runGuard({ name: 'commit-guard', rules });

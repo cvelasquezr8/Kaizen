@@ -11,9 +11,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { runGuard } from '../lib/guard-core.mjs';
-import { sameDir } from '../lib/written-repos.mjs';
+import { pathKey, sameDir } from '../lib/written-repos.mjs';
 import { workerPane } from '../lib/worker-role.mjs';
-import { readSession } from '../lib/lane.mjs';
+import { isWorkerBrief, outsidePath, readSession } from '../lib/lane.mjs';
 
 const EDITORS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
 const ID = /^[A-Za-z0-9_-]+$/;
@@ -173,7 +173,6 @@ const isTestFile = (p, below = []) => TEST_NAME.test(p.split(/[\\/]/).pop()) || 
 // ---- the main thread ----
 
 const READ_LIMIT_MS = 2000;
-const WORKER_BRIEF = /^You are the worker/m; // a session started to work for another one
 const editedPath = (name, toolInput) => (name === 'NotebookEdit' ? toolInput?.notebook_path : toolInput?.file_path);
 
 // A `.git` folder or file in a folder above the file: it lies in a repository or in a linked worktree.
@@ -184,42 +183,40 @@ function inRepository(file) {
   }
 }
 
-function inItems(file) {
-  const root = process.env.KAIZEN_ITEMS_ROOT;
-  if (!root) return false;
-  try { return sameDir(file).startsWith(sameDir(realPath(resolveFrom(null, gitBash(root)))) + path.sep); } catch { return false; }
+// By the text of both paths: nothing is opened, so a folder on a share that does not answer stops no edit.
+function inside(file, folder) {
+  return typeof folder === 'string' && folder !== '' && pathKey(path.resolve(file)).startsWith(pathKey(path.resolve(gitBash(folder))) + path.sep);
 }
 
 // What the two rules of the main thread find for one edit: { info }, or { file, lane, mainCode } with the lane reason and
 // whether this is code of an Item. The message that names a lane can reach the transcript after this hook runs, so both ask
-// only once an earlier edit of the session, made after the last lane line, has its result.
+// only once an earlier edit of the session, made after the last lane line, has succeeded outside the scratch folder. The
+// earlier edits are judged by the text of their path: there can be many, on a slow share or on another host.
 async function decideMain({ input, isMain, deadline }) {
+  let step = 'path'; // what the info line names when something fails
   try {
     if (!isMain || !EDITORS.has(input.tool_name) || workerPane()) return {};
     const given = editedPath(input.tool_name, input.tool_input);
     if (typeof given !== 'string' || !given || !input.transcript_path) return {};
-    const resolved = (p) => realPath(resolveFrom(input.cwd, p));
-    const inScratchFolder = (real) => inScratch(input, undefined, sameDir(real));
-    const file = resolved(given);
-    if (inScratchFolder(file)) return {};
-    const { isDocsOrConfig } = await import('../../tools/risk-tier/risk-tier.mjs');
-    const isCode = (real) => !isDocsOrConfig(real.replaceAll('\\', '/'));
-    const tracked = inRepository(file) || inItems(file);
-    if (!tracked && !isCode(file)) return {};
+    const named = resolveFrom(input.cwd, given);
+    if (outsidePath(named)) throw new Error('not a path of this machine');
+    const file = realPath(named);
+    const items = process.env.KAIZEN_ITEMS_ROOT;
+    if (inScratch(input, undefined, sameDir(file)) || !(inside(named, items) || inside(file, items) || inRepository(file))) return {};
+    step = 'transcript';
     // the read ends a second before the budget at the latest: a rule that only records must not turn into a budget deny
     const { lane, first, calls } = readSession(input.transcript_path, { session: input.session_id, deadline: Math.min(Date.now() + READ_LIMIT_MS, deadline - 1000) });
-    const edits = calls.filter((c) => EDITORS.has(c.name)).map((c) => editedPath(c.name, c.input)).filter((p) => typeof p === 'string' && p);
-    const earlierCode = (p) => {
-      try { const real = resolved(p); return isCode(real) && !inScratchFolder(real); } catch { return false; }
-    };
-    const missing = lane === null ? 'This session named no lane line.' : lane === 'Answer' ? 'The last lane line of this session says Answer.' : null;
-    return {
-      file,
-      lane: tracked && edits.length ? missing : null,
-      mainCode: lane === 'Item' && isCode(file) && !WORKER_BRIEF.test(first ?? '') && edits.some(earlierCode),
-    };
-  } catch {
-    return { info: 'the lane of this session could not be read, so the rules of an edit of the main thread do not judge it' };
+    const edits = calls.filter((c) => EDITORS.has(c.name)).map((c) => editedPath(c.name, c.input)).filter((p) => typeof p === 'string' && p && !inside(p, input.scratchpad_dir));
+    if (!edits.length || isWorkerBrief(first)) return {};
+    if (lane !== 'Item') {
+      return { file, lane: lane === null ? 'This session named no lane line.' : lane === 'Answer' ? 'The last lane line of this session says Answer.' : null };
+    }
+    step = 'risk tier';
+    const { isDocsOrConfig } = await import('../../tools/risk-tier/risk-tier.mjs');
+    const isCode = (p) => !isDocsOrConfig(p.replaceAll('\\', '/'));
+    return { file, mainCode: isCode(file) && edits.some(isCode) };
+  } catch (e) {
+    return { info: `the rules of an edit of the main thread do not judge this one: ${e.code === 'ETIME' ? 'time' : step}` };
   }
 }
 
@@ -259,7 +256,7 @@ runGuard({
     check: async (ctx) => {
       const j = await judgeMain(ctx);
       if (j.info) return { verdict: 'info', reason: j.info };
-      return j.lane ? { verdict: 'deny', reason: j.lane, recover: 'say `Kaizen: Change` or `Kaizen: Item` before the edit.', subject: j.file, once: 'lane' } : null;
+      return j.lane ? { verdict: 'deny', reason: j.lane, recover: 'say `Kaizen: Change` or `Kaizen: Item` before the edit. Say it in a message before the one that edits, since the text of the same message can arrive late.', subject: j.file, once: 'lane' } : null;
     },
   }, {
     name: 'main-code',

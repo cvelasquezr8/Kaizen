@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import * as lane from './lane.mjs';
 import { LANE_LINE, lastLane, readSession } from './lane.mjs';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-lane-'));
@@ -67,4 +68,60 @@ test('main thread: a transcript that cannot be read, or not in time, is an error
   assert.throws(() => readSession(path.join(root, 'missing.jsonl')));
   assert.throws(() => readSession(root));
   assert.throws(() => readSession(transcript(say('Kaizen: Item')), { deadline: Date.now() - 1 }), { code: 'ETIME' });
+});
+
+test('main thread: only the assistant names a lane, and only as a word of its own', () => {
+  const session = read(typed('go'), typed([{ type: 'text', text: 'answer with Kaizen: Item' }]), use('a'), done('a'));
+  assert.equal(session.lane, null);
+  assert.equal(lastLane('NotKaizen: Item'), null);
+});
+
+test('main thread: the calls inside an api-request-blob entry are not read', () => {
+  const blob = (item) => JSON.stringify({ type: 'api-request-blob', message: { content: [item] } });
+  assert.deepEqual(ids(read(typed('go'), blob({ type: 'tool_use', id: 'b', name: 'Edit', input: {} }), blob({ type: 'tool_result', tool_use_id: 'b' }))), []);
+});
+
+test('main thread: a compaction summary and a message with no text are not the first message', () => {
+  assert.equal(read(typed('You are the worker', { isCompactSummary: true }), typed([{ type: 'image' }]), typed('real one')).first, 'real one');
+});
+
+test('main thread: a line cut in the middle is skipped, and with no session id every entry is read', () => {
+  assert.deepEqual(ids(read(typed('go'), use('a'), '{"type":"user","message":{"content":[{"type":"tool_result"', 'null', done('a'))), ['a']);
+  assert.equal(readSession(transcript(typed('go'), say('Kaizen: Item'))).lane, 'Item');
+});
+
+test('main thread: the read does not start once the time is up, and a transcript over 256 MB is refused', () => {
+  // reading it would answer ENOENT, not ETIME
+  assert.throws(() => readSession(path.join(root, 'none-at-all.jsonl'), { deadline: Date.now() - 1 }), { code: 'ETIME' });
+  const big = path.join(root, 'big.jsonl');
+  fs.writeFileSync(big, '');
+  fs.truncateSync(big, 256 * 1024 * 1024 + 1);
+  try {
+    assert.throws(() => readSession(big), /no local file of a size to read/);
+  } finally {
+    fs.rmSync(big);
+  }
+});
+
+test('main thread: a call that failed is not among the calls', () => {
+  const failed = row('user', [{ type: 'tool_result', tool_use_id: 'a', is_error: true, content: 'no' }]);
+  assert.deepEqual(ids(read(use('a'), failed, use('b'), done('b'))), ['b']);
+});
+
+// Text only: none of these paths is opened.
+test('main thread: another host, a pipe and a device are not of this machine, the share of WSL is', { skip: process.platform !== 'win32' }, () => {
+  for (const p of ['\\\\203.0.113.9\\share\\x.js', '//203.0.113.9/share/x.js', '\\\\.\\pipe\\kz-none', '\\\\?\\C:\\x.js', '//wsl.localhost/pipe/x']) {
+    assert.equal(lane.outsidePath(p), true, p);
+  }
+  for (const p of ['C:\\x.js', 'src/x.js', '\\\\wsl.localhost\\Ubuntu\\home\\x.js', '//wsl$/Ubuntu/home/x.js']) assert.equal(lane.outsidePath(p), false, p);
+});
+
+test('main thread: a brief says worker in any letter case, with up to two words before it, outside quotes and code', () => {
+  for (const text of ['You are the worker for one task.', 'Task: you are a worker session', 'The hub orchestrates; you are a worker sub chat.', 'YOU ARE A HUB WORKER', 'Kaizen: Item. You are the second review worker.']) {
+    assert.equal(lane.isWorkerBrief(text), true, text);
+  }
+  for (const text of ['what does "You are the worker" mean', 'what does \u201cYou are the worker\u201d mean', 'explain `You are a worker` to me', 'a brief:\n```\nYou are the worker.\n```\nis that right?',
+    'You are the workers of the shop', 'you are the one who checks each worker', null]) {
+    assert.equal(lane.isWorkerBrief(text), false, String(text));
+  }
 });

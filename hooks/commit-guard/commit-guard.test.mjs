@@ -1613,3 +1613,64 @@ test('main thread: an unreadable transcript at a commit is one info line, and an
   assert.equal(problem(r, 'deny', 'lane'), '');
   assert.match(r.decision.permissionDecisionReason, /say `Kaizen: Change` or `Kaizen: Item` before the commit\./);
 });
+
+test('main thread: a commit reads only the entries of its own session, and none with no transcript', async () => {
+  const other = READ.map((l) => JSON.stringify({ ...JSON.parse(l), sessionId: 'another' }));
+  assert.deepEqual(laneLines(await laneSend([other])), []);
+  assert.deepEqual(laneLines(await laneSend([READ], { extra: { transcript_path: undefined } })), []);
+});
+
+// Preloaded in a guard process: the clock stands still and jumps CLOCK_JUMP ms once session.held.jsonl has been read.
+const clock = path.join(root, 'clock.cjs');
+fs.writeFileSync(clock, `const fs = require('node:fs');
+const base = Date.now();
+let jump = 0;
+Date.now = () => base + jump;
+performance.now = () => 0;
+const read = fs.readFileSync;
+fs.readFileSync = function (file, ...rest) {
+  const out = read.call(this, file, ...rest);
+  if (typeof file === 'string' && file.endsWith('session.held.jsonl')) jump = Number(process.env.CLOCK_JUMP);
+  return out;
+};
+`);
+
+test('main thread: the info line of a commit ends in its cause, transcript or time', async () => {
+  const cause = (r) => r.log.find((l) => l.rule === 'lane').reason.split(': ').pop();
+  assert.equal(cause(await laneSend([], { transcript: path.join(root, 'none.jsonl') })), 'transcript');
+  const transcript = path.join(root, 'session.held.jsonl');
+  fs.writeFileSync(transcript, `${READ.join('\n')}\n`);
+  const env = (jump, more = {}) => ({ NODE_OPTIONS: `--require "${fwd(clock)}"`, CLOCK_JUMP: String(jump), ...more });
+  assert.deepEqual(laneLines(await laneSend([], { transcript, env: env(1000) })), ['lane would-deny'], 'in time');
+  for (const [label, held] of [['over 2 s', env(2500)], ['near the budget', env(1950, { KAIZEN_GUARD_TEST: '1', KAIZEN_GUARD_BUDGET_MS: '2900' })]]) {
+    const r = await laneSend([], { transcript, env: held });
+    assert.deepEqual(laneLines(r), ['lane info'], label);
+    assert.equal(cause(r), 'time', label);
+  }
+});
+
+test('main thread: the deny of an enforced lane rule asks for an earlier message and names the owner line, which lets the commit go', async () => {
+  const home = fs.mkdtempSync(path.join(root, 'home-'));
+  fs.writeFileSync(path.join(home, 'guards.json'), JSON.stringify({ guards: { 'commit-guard': { mode: 'log', rules: { lane: 'enforce' } } } }));
+  const r = await laneSend([READ], { home, mode: 'log' });
+  assert.match(r.decision.permissionDecisionReason, /in a message before the one that commits/);
+  assert.match(r.decision.permissionDecisionReason, /# kaizen-allow lane: <reason>/);
+  const letGo = await laneSend([READ], { home, mode: 'log', extra: { tool_input: { command: '# kaizen-allow lane: the owner said so\ngit commit -m "feat: x"' } } });
+  assert.equal(silent(letGo), '');
+  assert.ok(letGo.log.some((l) => l.rule === 'lane' && l.verdict === 'allow'));
+});
+
+test('main thread: a commit of a session whose brief names it a worker is not judged', async () => {
+  assert.deepEqual(laneLines(await laneSend([laneRow('user', 'Task: you are a worker session'), READ])), []);
+});
+
+test('main thread: a commit in a repository of the temp folder is not judged, one beside it in the same command is', async () => {
+  const copy = `${SYS}/copy`;
+  git(root, 'init', '-q', '-b', 'feat/x', copy);
+  git(copy, 'config', 'user.name', 'Me');
+  git(copy, 'config', 'user.email', 'me@example.com');
+  const only = await laneSend([READ], { mode: 'log', approved: null, extra: { cwd: copy } });
+  assert.deepEqual(laneLines(only), []);
+  const both = await laneSend([READ], { mode: 'log', approved: null, extra: { tool_input: { command: `git -C ${q(copy)} commit -m "feat: x" && git -C ${q(REPO)} commit -m "feat: y"` } } });
+  assert.deepEqual(laneLines(both), ['lane would-deny']);
+});
