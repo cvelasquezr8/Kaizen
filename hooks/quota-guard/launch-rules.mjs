@@ -14,6 +14,7 @@ const PACKET_HEAD = '# Audit packet';
 const HEAD_BYTES = 200;
 const BRIEF_BYTES = 65_536; // how much of a brief file is searched for the path of a packet
 const MAX_PATHS = 200; // a text with more paths than this is not judged: each one costs a look at the disk
+const MAX_PARTS = 5_000; // nor one with more parts that may be a path, repeats included: each one costs time
 const MAX_PATH_TEXT = 500; // how far past its start a path in a brief is looked for
 // Where an absolute path may start: a drive, a share (never a pipe or a device) or, outside Windows, the root.
 const PATH_START = new RegExp([
@@ -141,20 +142,26 @@ async function challenge({ tag, description, brief }) {
   };
 }
 
+const tooManyPaths = () => Object.assign(new Error('too many paths'), { code: 'TOO_MANY_PATHS' });
 const trimmed = (text) => text.replace(/[\s.,;:)\]']+$/, '');
 
 // Every part of the brief that may be an absolute path of a file: from each start of a path to each extension on its line,
 // so a folder name may hold spaces. For a file with no extension: to the first space, and to the closing tick or quote or
 // the end of the line. A network path counts only on the share of KAIZEN_ITEMS_ROOT: a look at any other one asks its host,
-// and a pipe has such a name too. Each part is held against the share, since one cut at a space may name another.
-function* absolutePaths(brief) {
+// and a pipe has such a name too. Each part is held against the share, since one cut at a space may name another. On Windows
+// a colon after the drive names a stream of a file, under a name no list of sensitive files holds: such a part is no path.
+// Every part is counted in `tally`, also one that is left out.
+function* absolutePaths(brief, tally) {
   const share = /^\/\/[^/]+\/[^/]+\//.exec(sameCase(`${slashed(process.env.KAIZEN_ITEMS_ROOT ?? '')}/`))?.[0];
-  const reachable = (file) => !/^[\\/]{2}/.test(file) || Boolean(share && sameCase(slashed(file)).startsWith(share));
+  const stream = (file) => process.platform === 'win32' && file.includes(':', 2);
+  const reachable = (file) => !stream(file) && (!/^[\\/]{2}/.test(file) || Boolean(share && sameCase(slashed(file)).startsWith(share)));
   for (const line of brief.split(/\r?\n/)) {
     for (const { index } of line.matchAll(PATH_START)) {
       const rest = line.slice(index, index + MAX_PATH_TEXT).split(/[`"<>|*?]/)[0];
       const ends = [...rest.matchAll(/\.[A-Za-z0-9]{1,8}(?![\w\\/-]|\.\w)/g)].map((end) => rest.slice(0, end.index + end[0].length));
-      yield* [...ends, trimmed(rest.split(/\s/)[0]), trimmed(rest)].filter(reachable);
+      const parts = [...ends, trimmed(rest.split(/\s/)[0]), trimmed(rest)];
+      if ((tally.parts += parts.length) > MAX_PARTS) throw tooManyPaths();
+      yield* parts.filter(reachable);
     }
   }
 }
@@ -180,11 +187,12 @@ async function packet({ type, tag, description, brief }) {
   const { sensitiveKind } = await import('../lib/path-policy.mjs');
   const seen = new Set();
   const briefs = [];
+  const tally = { parts: 0 }; // over the prompt and its brief files together
   let failure;
   const namesPacket = (text, bytes) => {
-    for (const file of absolutePaths(text)) {
+    for (const file of absolutePaths(text, tally)) {
       if (seen.has(file)) continue;
-      if (seen.size >= MAX_PATHS) throw Object.assign(new Error('too many paths'), { code: 'TOO_MANY_PATHS' });
+      if (seen.size >= MAX_PATHS) throw tooManyPaths();
       seen.add(file);
       if (sensitiveKind(file, { real: false })) continue;
       try {

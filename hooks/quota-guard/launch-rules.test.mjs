@@ -566,6 +566,8 @@ test('packet: a sensitive file is not opened, a longer name is another file, and
   const file = packet(w);
   const secret = write(path.join(w.dir, '.env'), PACKET);
   denied(audit(w, { prompt: `Never read ${secret}, item ${w.item}`, imports: [failing('openSync', '.env')] }), 'a sensitive file');
+  // on Windows the same file has other names with a colon, which no list of sensitive names holds
+  denied(audit(w, { prompt: `Never read ${secret}::$DATA, item ${w.item}`, imports: [failing('openSync', '.env::$DATA')] }), 'a stream of it');
   denied(audit(w, { prompt: `Read ${file}.bak` }), 'a longer name');
   info(audit(w, { prompt: `Item ${w.item}, packet ${file}`, imports: [failing('lstatSync', 'T1-packet.md')] }), 'packet', 'no access');
 });
@@ -577,6 +579,35 @@ test('packet: each path is looked at once, and a prompt with over 200 of them is
   const many = audit(w, { prompt: prompt((i) => i) });
   info(many, 'packet', '300 paths');
   assert.match(many.log[0].reason, /TOO_MANY_PATHS/);
+});
+
+test('packet: repeats count too, so a dense brief file under many names leaves the quota rule to answer', () => {
+  const w = world({ usage: 99, guards: { mode: 'enforce' } });
+  const trace = path.join(w.dir, 'looked.txt');
+  // a path that starts with two slashes is written down and answered as missing: no share is reached
+  const watch = preload(`const own = fs.lstatSync;
+    fs.lstatSync = (f, ...rest) => { fs.appendFileSync(${JSON.stringify(trace)}, f + '\\n');
+      if (/^[\\\\/]{2}/.test(String(f))) throw Object.assign(new Error('no'), { code: 'ENOENT' }); return own(f, ...rest); };`);
+  const dense = (start) => start.repeat(Math.ceil(65_536 / start.length));
+  const briefs = [
+    ['64 KB of one start', dense('C:/.a ')],
+    ['of another host, whose parts are searched and never looked at', dense('//srv.test/other/.a ')],
+    ['under 5,000 parts a read, over it together', 'C:/a\r\n'.repeat(1000)],
+  ];
+  for (const [why, text] of briefs) {
+    const brief = write(inItem(w, 'audits/dense.md'), text);
+    // each name is another part, so under each one the file is read and searched again
+    const names = Array.from({ length: 20 }, (_, i) => `\`${path.dirname(brief)}/${'./'.repeat(i)}dense.md\``);
+    fs.rmSync(trace, { force: true });
+    const r = audit(w, { prompt: `Item ${w.item}\r\n${names.join('\r\n')}`, imports: [watch] });
+    denied(r, why);
+    assert.match(r.out.permissionDecisionReason, /5-hour/);
+    assert.deepEqual(r.said, ['packet info', 'quota-stop deny'], why);
+    assert.match(r.log[0].reason, /TOO_MANY_PATHS/);
+    // under 200 looks: it is the count of parts that ended the search, not the one of distinct paths
+    const looked = fs.readFileSync(trace, 'utf8').split('\n').filter(Boolean).length;
+    assert.ok(looked < 200, `${looked} looks`);
+  }
 });
 
 test('a description that is no text leaves the quota rule to answer', () => {
