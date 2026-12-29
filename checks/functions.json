@@ -101,13 +101,13 @@
     "F08": {
       "name": "Hooks y skills por proyecto",
       "area": "Autoaprendizaje",
-      "kind": "X",
-      "state": "waits",
+      "kind": "H",
+      "state": "acts",
       "wave": 6,
-      "due": "set by its own plan, not built yet",
+      "due": "a session or a subagent starts, or a tool is called, in a registered project with items of its own",
       "quiet": "another project",
-      "proof": "set by its own plan, not built yet",
-      "forcedBy": "set by its own plan, not built yet",
+      "proof": "the text of the project hook and the listed skill",
+      "forcedBy": "project-hooks",
       "components": [
         "tool:project",
         "hook:project-hooks"
