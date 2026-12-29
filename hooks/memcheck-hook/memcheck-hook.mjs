@@ -31,7 +31,8 @@
 // Every call leaves one run line (logs/runs.jsonl under the guard home, through logRun) when the process ends, whatever the verdict, so a
 // hook that stays silent still shows it ran; a call that reached the queue adds the outcome (queue: admitted, denied, denied-elsewhere
 // or open), the time waited and, for an open outcome, the reason (the error message), or, for a denied one, the cause (paused,
-// early-stop, memory, session, queue or suite). A line that cannot be written is noted on stderr and changes nothing.
+// early-stop, memory, session, queue or suite). A deny for a full suite adds the id of that suite's ticket (suite). A line that cannot
+// be written is noted on stderr and changes nothing.
 // A call that waited adds the last reason it waited for (waitedFor: memory, queue, session, grace or measure-error), whatever its end.
 // A call that gave back a lost lease adds how many (released), so the log shows that it happened. Each release also writes its own
 // line at once (queue: released, or, the first time only, release-failed with the reason), because a killed hook never writes that count.
@@ -301,6 +302,7 @@ let admitted = false;
 let outcome = null; // admitted | denied | denied-elsewhere | open
 let reason = null; // why a fail-open happened
 let cause = null; // why a call was denied: one fixed word, never free text
+let deniedFor = null; // the id of the ticket of the full suite this call was denied for: arrival time and process number
 let released = 0; // how many lost leases this call gave back
 let waitedFor = null; // the last reason this call waited for: one fixed word, never free text
 const startedAt = Date.now();
@@ -312,7 +314,7 @@ const runLine = (fields) => logRun('memcheck-hook', {
 });
 process.on('exit', () => {
   if (ticket && !admitted) remove(ticket.id); // an error, a deny or a fail-open leaves no waiter behind
-  runLine(outcome ? { queue: outcome, waitedMs: Date.now() - startedAt, ...(reason ? { reason: reason.slice(0, 200) } : {}), ...(cause ? { cause } : {}), ...(waitedFor ? { waitedFor } : {}), ...(released ? { released } : {}) } : {});
+  runLine(outcome ? { queue: outcome, waitedMs: Date.now() - startedAt, ...(reason ? { reason: reason.slice(0, 200) } : {}), ...(cause ? { cause } : {}), ...(deniedFor ? { suite: deniedFor } : {}), ...(waitedFor ? { waitedFor } : {}), ...(released ? { released } : {}) } : {});
 });
 
 const failOpen = (message, why = message) => {
@@ -473,14 +475,15 @@ function suiteOwner({ session, hookPid }) {
   return `the full suite of ${name ? JSON.stringify(name) : clean(session).slice(0, 8)}`;
 }
 
-// The deny of a call that the full suite of the ticket `by` keeps out. turn is the queue's suite turn, for the count of the suites
-// behind that one, or undefined when the queue cannot be listed.
-function denySuite(by, turn) {
+// The deny of a call that the full suite of the ticket `by` keeps out. more is the number of suites waiting behind that one.
+function denySuite(by, more) {
   const since = new Date(suiteSince(by)).toTimeString().slice(0, 5);
-  const more = turn?.waiting.filter((t) => t.id !== by.id).length;
+  // The folder is free text too, in the middle of an order: quoted, so that no word of it reads as one.
+  const folder = clean(by.cwd, 300).replaceAll('"', "'") || '-';
+  deniedFor = by.id;
   deny('suite', [
-    `Not now: ${suiteOwner(by)} ${by.admittedAt == null ? 'waits for' : 'has'} the suite turn, in ${clean(by.cwd) || '-'}, since ${since}.`,
-    ...(more === undefined ? [] : [`More suites waiting: ${more}.`]),
+    `Not now: ${suiteOwner(by)} ${by.admittedAt == null ? 'waits for' : 'has'} the suite turn, in "${folder}", since ${since}.`,
+    `More suites waiting: ${more}.`,
     'Light work (reading, editing, small commands) may go on.',
     `Run in the background, then repeat the command: node "${fileURLToPath(new URL('../../tools/memcheck/ramqueue.mjs', import.meta.url))}" --wait-suite`,
   ].join(' '));
@@ -608,8 +611,11 @@ function gate() {
   const pause = pauseNow();
   if (pause) return denyPaused(pause);
   const found = lookAtQueue();
-  const keeps = found && keptOutBy(found.suite, { session: input.session_id, tool: input.tool_name }, readTurns().sessions, found.time);
-  if (keeps) return denySuite(keeps, found.suite);
+  const keeps = found && keptOutBy(found.suite, { session: input.session_id, tool: input.tool_name }, found.turns, found.time);
+  if (keeps) {
+    if (ownCallDenied()) leaveDenied(); // a call another guard denied gets no second answer
+    return denySuite(keeps, found.suite.waiting.filter((t) => t !== keeps).length);
+  }
   runLine({ queue: 'waiting' }); // a hook killed or cancelled from here on never runs its exit handler
   try {
     ticket = enqueue({
@@ -660,7 +666,7 @@ function gate() {
     }
     if (r.why === 'withdrawn') leaveDenied();
     if (r.why === 'paused') return denyPaused(r.pause);
-    if (r.why === 'suite') return denySuite(r.by, lookAtQueue()?.suite);
+    if (r.why === 'suite') return denySuite(r.by, r.ahead - 1); // ahead counts the one that keeps the call out
     if (r.why === 'session') releaseEndedLeases();
     // A measurement that failed with no reading yet is a failure of the check itself, not a reason to block. One that failed because
     // the time ran out is not: the call goes on to the deny below.

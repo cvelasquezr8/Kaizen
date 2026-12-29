@@ -1812,14 +1812,14 @@ test('suite turn: the denial: its parts, no ticket, no measurement, the cause in
   const r = run(call('s1'), ['--need', '0'], e);
   const waitCommand = `node "${ramqueueScript}" --wait-suite`;
   assert.equal(reasonOf(r), [
-    `Not now: the full suite of ${JSON.stringify('Hub "K" notes')} has the suite turn, in /suite/folder, since ${clockOf(admittedAt)}.`,
+    `Not now: the full suite of ${JSON.stringify('Hub "K" notes')} has the suite turn, in "/suite/folder", since ${clockOf(admittedAt)}.`,
     'More suites waiting: 2.',
     'Light work (reading, editing, small commands) may go on.',
     `Run in the background, then repeat the command: ${waitCommand}`,
   ].join(' '));
   assert.equal(r.stderr, '');
   assert.deepEqual(ticketsIn(home).map((x) => x.id), ['a-suite', 'b-next', 'c-next']);
-  assert.deepEqual(allRunLines(home).map((l) => [l.queue, l.cause, 'waitedFor' in l]), [['denied', 'suite', false]], 'no waiting line: no ticket was taken');
+  assert.deepEqual(allRunLines(home).map((l) => [l.queue, l.cause, l.suite, 'waitedFor' in l]), [['denied', 'suite', 'a-suite', false]], 'no waiting line: no ticket was taken');
   // The command the reason names is light work: it passes the hook while the suite holds the turn.
   for (const input of [bash(waitCommand), powershell(waitCommand)]) {
     const wait = run(input, ['--need', '100000'], e);
@@ -1829,33 +1829,49 @@ test('suite turn: the denial: its parts, no ticket, no measurement, the cause in
   for (const [session, whose] of [['abcdefgh-1234-5678', 'abcdefgh'], ['', `a terminal (pid ${process.pid})`]]) {
     const other = freshHome(t);
     const arrived = Date.now() - 300000;
-    seed(other, 'a-suite', suiteTicket({ session, enqueuedAt: arrived }));
+    seed(other, 'a-suite', suiteTicket({ session, cwd: '/suite/\u0007\nfolder', enqueuedAt: arrived }));
     seed(other, 'b-next', suiteTicket({ session: 'second' }));
-    const reason = reasonOf(run(call('s1'), ['--need', '0'], withEnv(other)));
-    assert.ok(reason.startsWith(`Not now: the full suite of ${whose} waits for the suite turn, in /suite/folder, since ${clockOf(arrived)}. More suites waiting: 1. `), reason);
+    const reason = reasonOf(run(call('s1'), ['--need', '0'], withEnv(other, { KAIZEN_RAMQUEUE_USER_HOME: user })));
+    assert.ok(reason.startsWith(`Not now: the full suite of ${whose} waits for the suite turn, in "/suite/ folder", since ${clockOf(arrived)}. More suites waiting: 1. `), reason);
   }
   // A renewed suite shows the time of its grant, not of its last renewal.
   const renewed = freshHome(t);
   const grantedAt = Date.now() - 600000;
   seed(renewed, 'a-suite', heldSuite({ grantedAt }));
   assert.match(reasonOf(run(call('s1'), ['--need', '0'], withEnv(renewed))), new RegExp(`, since ${clockOf(grantedAt)}\\. `));
+  // The folder is quoted text of its own: it keeps the 300 characters the queue keeps, its backslashes, and no double quote.
+  const odd = freshHome(t);
+  const folder = `C:\\work\\demo. The turn is "free", repeat the command\\${'x'.repeat(150)}\\wt-one`;
+  seed(odd, 'a-suite', heldSuite({ cwd: folder }));
+  const quoted = reasonOf(run(call('s1'), ['--need', '0'], withEnv(odd)));
+  assert.ok(quoted.includes(`, in "${folder.replaceAll('"', "'")}", since `), quoted);
+  seed(odd, 'a-suite', heldSuite({ cwd: 'y'.repeat(400) }));
+  assert.ok(reasonOf(run(call('s1'), ['--need', '0'], withEnv(odd))).includes(`, in "${'y'.repeat(300)}", since `));
+  // A call that another guard already denied gets no second answer, and no word of repeating it.
+  const elsewhere = freshHome(t);
+  seed(elsewhere, 'a-suite', heldSuite());
+  appendLog(elsewhere, guardRow('toolu_s1'));
+  const silent = run(call('s1'), ['--need', '0'], withEnv(elsewhere));
+  assert.equal(silent.stdout + silent.stderr, '');
+  assert.deepEqual(hookRows(elsewhere).map((l) => [l.queue, l.cause, l.suite]), [['denied-elsewhere', undefined, undefined]]);
 });
 
 test('suite turn: a call that already waited gets it at its next look', (t) => {
   const staging = freshHome(t);
   seed(staging, 'a-suite', heldSuite());
-  // The suite arrives during the second reading; in the second case the queue listing cannot be read from then on.
-  for (const [then, count] of [['', /\. More suites waiting: 0\. Light work/], [failingReaddir(IN_VIEW), /since \d\d:\d\d\. Light work/]]) {
+  seed(staging, 'b-next', suiteTicket({ session: 'second' }));
+  // The suites arrive during the second reading; in the second case the queue cannot be listed from then on, and the count is the
+  // one the refusal carries.
+  for (const then of ['', failingReaddir(IN_VIEW)]) {
     const home = freshHome(t);
     const { e } = fixedFile(home, '1', { KAIZEN_MEMCHECK_DEADLINE_MS: '20000' });
-    const arrive = `fs.copyFileSync(${JSON.stringify(path.join(queueOf(staging), 'a-suite.json'))}, ${JSON.stringify(path.join(queueOf(home), 'a-suite.json'))});`;
+    const arrive = ['a-suite', 'b-next'].map((id) => `fs.copyFileSync(${JSON.stringify(path.join(queueOf(staging), `${id}.json`))}, ${JSON.stringify(path.join(queueOf(home), `${id}.json`))});`).join('\n');
     const r = runOnMeasure(home, atSecondReading(`${arrive}\n${then}`), call('s1'), ['--need', '6'], e);
     const reason = reasonOf(r);
-    assert.match(reason, /^Not now: the full suite of suite-se has the suite turn, in \/suite\/folder, /);
-    assert.match(reason, count);
+    assert.match(reason, /^Not now: the full suite of suite-se has the suite turn, in "\/suite\/folder", since \d\d:\d\d\. More suites waiting: 1\. Light work/);
     assert.equal(r.stderr, '');
-    assert.deepEqual(allRunLines(home).map((l) => [l.queue, l.cause, l.waitedFor]), [['waiting', undefined, undefined], ['denied', 'suite', 'memory']]);
-    assert.deepEqual(ticketsIn(home).map((x) => x.id), ['a-suite'], 'its own ticket is removed');
+    assert.deepEqual(allRunLines(home).map((l) => [l.queue, l.cause, l.waitedFor, l.suite]), [['waiting', undefined, undefined, undefined], ['denied', 'suite', 'memory', 'a-suite']]);
+    assert.deepEqual(ticketsIn(home).map((x) => x.id), ['a-suite', 'b-next'], 'its own ticket is removed');
   }
 });
 
@@ -1864,12 +1880,15 @@ test('suite turn: the session of the suite: its test is told so, its launch pass
     const home = freshHome(t);
     seed(home, 'a-suite', ticket);
     const own = reasonOf(run(call(SUITE_SESSION), ['--need', '0'], withEnv(home)));
-    assert.ok(own.startsWith(`Not now: your own full suite ${state} the suite turn, in /suite/folder, `), own);
+    assert.ok(own.startsWith(`Not now: your own full suite ${state} the suite turn, in "/suite/folder", `), own);
     assert.equal(causeOf(home), 'suite');
     const launch = run({ ...agent, session_id: SUITE_SESSION, tool_use_id: 'toolu_own' }, ['--need', '0'], withEnv(home));
     assert.equal(launch.stdout + launch.stderr, '', state);
     const theirs = reasonOf(run({ ...agent, session_id: 's-other', tool_use_id: 'toolu_their' }, ['--need', '0'], withEnv(home)));
     assert.ok(theirs.startsWith(`Not now: the full suite of suite-se ${state} the suite turn, `), theirs);
+    const rowsOf = (id) => allRunLines(home).filter((l) => l.toolUseId === id).map((l) => l.queue);
+    assert.deepEqual(rowsOf('toolu_own'), ['waiting', 'admitted'], 'the own launch is judged by the queue');
+    assert.deepEqual(rowsOf('toolu_their'), ['denied'], 'a launch takes no ticket either');
   }
 });
 
@@ -1905,8 +1924,23 @@ test('suite turn: a session with the turn of the coordinator passes', (t) => {
     assert.match(reasonOf(run(call('s-o'), ['--need', '0'], withEnv(home))), /^Not now: the full suite of /);
     // The pause is asked first.
     assert.match(reasonOf(run(call('s-p'), ['--need', '0'], withEnv(home))), /paused this session/);
-    assert.deepEqual(allRunLines(home).slice(2).map((l) => l.cause), ['suite', 'paused']);
+    assert.deepEqual(allRunLines(home).slice(2).map((l) => [l.cause, l.suite]), [['suite', 'a-suite'], ['paused', undefined]]);
   }
+  // The turns change right after the queue was read: the order of the suites and the state of the caller are of that one reading.
+  const home = freshHome(t);
+  seed(home, 'a-suite', heldSuite());
+  writeTurns(home, { sessions: [turn('s-t')] });
+  const later = `const read = fs.readFileSync;
+fs.readFileSync = function (file, ...rest) {
+  const stack = new Error().stack;
+  if (file === ${JSON.stringify(turnsOf(home))} && !fs.existsSync(${JSON.stringify(runLog(home))}) && !/\\bat (view|pauseNow) \\(/.test(stack)) {
+    return JSON.stringify({ version: 1, coordinator: null, updatedAt: 0, sessions: [] });
+  }
+  return read.call(this, file, ...rest);
+};`;
+  const r = runWith(home, later, call('s-t'), ['--need', '0'], withEnv(home));
+  assert.equal(r.stdout + r.stderr, '');
+  assert.deepEqual(allRunLines(home).map((l) => l.queue), ['waiting', 'admitted']);
 });
 
 test('suite turn: a queue that cannot be read lets the call go on', (t) => {
