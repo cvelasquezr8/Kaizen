@@ -68,7 +68,7 @@ node tools/daily/backup-job.mjs --check [--profiles] [--home <dir>]
 - Of the failed ones only the newest stays, after a failed run too.
 - A removal takes the `.db`, then its manifest, then the mark, so a run that stops half way is finished by the next one. A removal that fails makes the run `failed` and names the file.
 - Move a backup, its manifest and its mark together. A mark whose `.db` is gone is taken for a removal that stopped half way, and it is removed with the manifest.
-- After the proof, the backup of the run must still be among the proven ones, with its size. If it is not, the run is `failed` with `the new backup is not in the folder any more` and no proven backup is removed.
+- After the proof, the backup of the run must still be among the proven ones, with its size. If it is not, the run is `failed` with `the new backup is not in the folder any more` and no proven backup is removed. When the reason is that the system does not let its mark or manifest be read, the run says `the new backup could not be read after its proof (<code>)` instead and keeps its path in the result.
 - The old backups are not read again: one damaged after its proof still counts as proven.
 - The limit of 60 s is an assumption, not a measure. A backup killed at the limit leaves a `.partial` file, a copy of the memory, which this job never touches because it cannot prove who made it: delete it by hand. A backup killed before its mark stays for good too.
 - A run by hand takes no lock. Use `daily.mjs run --job F63` when a session may be running the job: two runs at once share the restore folder.

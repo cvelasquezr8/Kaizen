@@ -177,8 +177,9 @@ function remove({ file, mark }, half) {
 
 // After an ok run every rule applies; after a failed one no proven backup is removed. `made` is the backup of this run, which
 // stays whatever its date says. It is `lost` when this listing does not have it as proven, with its size: the run has failed.
+// When that is because the system would not let its mark or manifest be read, `hidden` has the error code.
 function prune(dir, ok, made, now) {
-  const { proven, failed, halfRemoved } = marked(dir);
+  const { proven, failed, halfRemoved, unread } = marked(dir);
   const isMade = (b) => path.basename(b.file) === path.basename(made.file);
   const lost = made !== undefined && !proven.some((b) => isMade(b) && b.size === made.size);
   const old = ok && !lost ? expired(proven, now).filter((b) => !isMade(b)) : [];
@@ -193,7 +194,8 @@ function prune(dir, ok, made, now) {
       if (old.includes(backup)) stays--;
     }
   }
-  return { stays, removed, stuck, lost };
+  const hidden = lost && unread?.mark === `${path.basename(made.file)}${PROVEN}` ? unread.code : undefined;
+  return { stays, removed, stuck, lost: lost && !hidden, hidden };
 }
 
 // Removes the restore folder, which holds a copy of private memory. A link in its place is not followed, and nothing is
@@ -322,6 +324,7 @@ function runJob(home, now = Date.now()) {
     why.push(`the old backups could not be listed (${e.code ?? 'error'})`);
   }
   if (pruned?.lost) why.push('the new backup is not in the folder any more');
+  if (pruned?.hidden) why.push(`the new backup could not be read after its proof (${pruned.hidden})`);
   const stuck = pruned?.stuck ?? [];
   if (stuck.length) why.push(`could not remove ${stuck.map((f) => path.basename(f)).join(', ')}`);
   if (why.length) return result('failed', why.join('; '), stuck, pruned?.lost ? null : made?.file ?? null);

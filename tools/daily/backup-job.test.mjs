@@ -620,6 +620,28 @@ syncBuiltinESMExports();`));
   assert.deepEqual(left(w, name), [name]);
 });
 
+for (const [suffix, code] of [['.proof.json', 'EBUSY'], ['.manifest.json', 'EPERM']]) {
+  test(`a new backup whose ${suffix} cannot be read after its proof (${code}) is failed, says so and keeps its path`, () => {
+    const w = world();
+    const proven = removable(w);
+    // Refused only from the moment the proof is recorded, so the listing after it is the first to meet it.
+    const said = w.job({}, preload(`import fs from 'node:fs'; import { syncBuiltinESMExports } from 'node:module';
+const write = fs.writeFileSync; const read = fs.readFileSync; let held;
+fs.writeFileSync = (p, ...rest) => {
+  write(p, ...rest);
+  if (String(p).endsWith('.proof.json')) held = String(p).slice(0, -'.proof.json'.length) + '${suffix}';
+};
+fs.readFileSync = (p, ...rest) => { if (String(p) === held) throw Object.assign(new Error('refused'), { code: '${code}' }); return read(p, ...rest); };
+syncBuiltinESMExports();`));
+    assert.equal(said.status, 'failed', suffix);
+    assert.equal(said.summary, `the new backup could not be read after its proof (${code})`, suffix);
+    const made = w.list().filter((f) => f.endsWith('.db') && !proven.includes(f));
+    assert.equal(made.length, 1, suffix);
+    assert.equal(said.artifact, path.join(w.dir, made[0]), suffix);
+    allThere(w, [...proven, made[0]]);
+  });
+}
+
 test('a new backup that is gone or cut short after its proof is failed, and no proven backup is removed', () => {
   for (const change of ['fs.rmSync(file)', 'fs.truncateSync(file, 1)']) {
     const w = world();
