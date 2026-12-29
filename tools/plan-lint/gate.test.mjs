@@ -1303,3 +1303,145 @@ test('negative: a chain that ends at low is judged as low', () => {
 test('boundary: every docs and config extension is eligible for low', () => {
   for (const ext of ['md', 'txt', 'json', 'jsonc', 'yml', 'yaml', 'toml', 'ini', 'csv']) assert.deepEqual(found(lowRow(`docs/a.${ext}`)), [], ext);
 });
+
+// ---- user stories -------------------------------------------------------------------------------------------------
+
+const crit = (id, text = 'The export keeps its header.') => `- ${id} [ticket] ${text} Confirmed: owner 2026-12-15.`;
+const inPlan = (id, tasks = 'T1') => `  ${crit(id)} Validator: ${tasks}`;
+const storyDoc = (...lines) => ['# Story', '', ...lines, ''].join('\n');
+const HEADED = mut('Shell: Git Bash', 'Shell: Git Bash\nStory: story.md');
+const NEGATIVE = 'Negative: bad input fails.';
+const withCriteria = (lines, base = HEADED) => mut(NEGATIVE, [NEGATIVE, ...lines].join('\n'), base);
+const COVERED = withCriteria([inPlan('AC1')]);
+const DOC = storyDoc(crit('AC1'));
+const SECOND_TASK = (state, validator = '`node --test b.test.mjs`') => `| T2 Beta | ${state} | ${validator} | \`# fail 0\` | S1; worker; depends on none; est 10 min | 2026-12-15 |`;
+const withTask = (row, base) => mut('| 2026-12-15 |\n\n## Final', `| 2026-12-15 |\n${row}\n\n## Final`, base);
+
+// The gate on a plan with its story files beside it.
+function judged(text, stories = { 'story.md': DOC }) {
+  const file = place(text);
+  for (const [name, body] of Object.entries(stories)) {
+    const to = path.join(path.dirname(file), name);
+    fs.mkdirSync(path.dirname(to), { recursive: true });
+    fs.writeFileSync(to, body);
+  }
+  return gateText(text, { file, repos: [] });
+}
+// Exactly one finding: its rule, its line, and the id or story path its message names.
+function only(findings, rule, line, named) {
+  assert.deepEqual(findings.map((f) => [f.rule, f.line]), [[rule, line]], JSON.stringify(findings));
+  assert.ok(findings[0].message.includes(named), findings[0].message);
+}
+
+test('story: covered criteria pass', () => {
+  const wrapped = withCriteria(['  - AC1 [ticket] The export keeps', '    its header. Confirmed: owner 2026-12-15.', '<!-- not read -->', '    Validator: T1.']);
+  const doc = storyDoc('## Criteria', crit('AC1'), '', '<!--', crit('AC8'), '-->', '```', crit('AC9'), '```');
+  for (const eol of ['\n', '\r\n']) {
+    const crlf = (t) => t.replace(/\n/g, eol);
+    assert.deepEqual(judged(crlf(COVERED), { 'story.md': crlf(DOC) }), []);
+    assert.deepEqual(judged(crlf(wrapped), { 'story.md': crlf(doc) }), []);
+  }
+  const initial = (t) => mut('owner 2026-12-15', 'Ana B. 2026-12-28', t);
+  assert.deepEqual(judged(initial(COVERED), { 'story.md': initial(DOC) }), []);
+});
+
+test('story: two tasks cover one criterion', () => {
+  const plan = withCriteria([inPlan('AC1', 'T1, T2')]);
+  assert.deepEqual(judged(withTask(SECOND_TASK('pending'), plan)), []);
+  only(judged(plan), 'criterion-no-validator', at(plan, '- AC1'), 'T2');
+});
+
+test('story: two stories in the header are both read', () => {
+  const header = mut('Story: story.md', 'story: a/story.md, b/story.md', HEADED);
+  const stories = { 'a/story.md': storyDoc(crit('AC1')), 'b/story.md': storyDoc(crit('AC2')) };
+  assert.deepEqual(judged(withCriteria([inPlan('AC1'), inPlan('AC2')], header), stories), []);
+  const short = withCriteria([inPlan('AC1')], header);
+  only(judged(short, stories), 'story-no-criteria', at(short, 'story: a/'), 'AC2');
+});
+
+test('story: the plan template is unchanged', () => {
+  const file = fileURLToPath(new URL('../../templates/plan.md', import.meta.url));
+  const repo = fileURLToPath(new URL('../..', import.meta.url));
+  assert.deepEqual(gateText(fs.readFileSync(file, 'utf8'), { file, repos: [repo] }), []);
+});
+
+test('story: a dropped or missing task fails', () => {
+  const dropped = withTask(SECOND_TASK('dropped'), withCriteria([inPlan('AC1', 'T2')]));
+  only(judged(dropped), 'criterion-no-validator', at(dropped, '- AC1'), 'AC1');
+  const missing = withCriteria([inPlan('AC1', 'T9')]);
+  only(judged(missing), 'criterion-no-validator', at(missing, '- AC1'), 'AC1');
+  const empty = withTask(SECOND_TASK('pending', '-'), withCriteria([inPlan('AC1', 'T1, T2')]));
+  only(judged(empty), 'criterion-no-validator', at(empty, '- AC1'), 'AC1');
+});
+
+test('story: a criterion with no validator fails', () => {
+  const plan = withCriteria([`  ${crit('AC1')}`]);
+  only(judged(plan), 'criterion-no-validator', at(plan, '- AC1'), 'AC1');
+});
+
+test('story: no source tag fails', () => {
+  for (const tag of ['', ' [guess]']) {
+    const plan = mut(' [ticket]', tag, COVERED);
+    only(judged(plan), 'criterion-unsourced', at(plan, '- AC1'), 'AC1');
+    // Missing on both lines it is still one finding.
+    only(judged(plan, { 'story.md': mut(' [ticket]', tag, DOC) }), 'criterion-unsourced', at(plan, '- AC1'), 'AC1');
+    only(judged(COVERED, { 'story.md': mut(' [ticket]', tag, DOC) }), 'criterion-unsourced', at(COVERED, '- AC1'), 'AC1');
+  }
+  assert.deepEqual(judged(COVERED, { 'story.md': mut('[ticket]', '[owner]', DOC) }), []);
+});
+
+test('story: a confirmation date missing in the plan fails, and so does one missing only in the story', () => {
+  const bad = ['', ' Confirmed: owner.', ' Confirmed: 2026-12-15.', ' Confirmed: owner 2026-02-30.'];
+  for (const said of bad) {
+    const plan = mut(' Confirmed: owner 2026-12-15.', said, COVERED);
+    only(judged(plan), 'criterion-unsourced', at(plan, '- AC1'), 'AC1');
+    only(judged(plan, { 'story.md': mut(' Confirmed: owner 2026-12-15.', said, DOC) }), 'criterion-unsourced', at(plan, '- AC1'), 'AC1');
+    only(judged(COVERED, { 'story.md': mut(' Confirmed: owner 2026-12-15.', said, DOC) }), 'criterion-unsourced', at(COVERED, '- AC1'), 'AC1');
+  }
+});
+
+test('story: a criterion the story does not have fails', () => {
+  const plan = withCriteria([inPlan('AC1'), inPlan('AC2')]);
+  only(judged(plan), 'criterion-unsourced', at(plan, '- AC2'), 'AC2');
+});
+
+test('story: an id used twice fails', () => {
+  const twice = withCriteria([inPlan('AC1'), inPlan('AC1')]);
+  only(judged(twice), 'criterion-unsourced', at(twice, '- AC1') + 1, 'AC1');
+  only(judged(COVERED, { 'story.md': storyDoc(crit('AC1'), crit('AC1', 'Another text.')) }), 'criterion-unsourced', at(COVERED, '- AC1'), 'AC1');
+  const both = mut('Story: story.md', 'Story: story.md, other.md', COVERED);
+  only(judged(both, { 'story.md': DOC, 'other.md': DOC }), 'criterion-unsourced', at(both, '- AC1'), 'AC1');
+});
+
+test('story: a story with no criterion fails', () => {
+  for (const plan of [HEADED, COVERED]) only(judged(plan, { 'story.md': storyDoc('Nothing yet.') }), 'story-no-criteria', at(plan, 'Story: story.md'), 'story.md');
+  const blank = mut('Story: story.md', 'Story:', HEADED);
+  only(judged(blank), 'story-no-criteria', at(blank, 'Story:'), 'names no story');
+});
+
+test('story: a criterion of the story left out of the plan fails', () => {
+  const doc = storyDoc(crit('AC1'), crit('AC2'));
+  only(judged(COVERED, { 'story.md': doc }), 'story-no-criteria', at(COVERED, 'Story: story.md'), 'AC2');
+  const outside = mut('## Log', `## Log\n${inPlan('AC2')}`, COVERED);
+  only(judged(outside, { 'story.md': doc }), 'story-no-criteria', at(outside, 'Story: story.md'), 'AC2');
+});
+
+test('story: a story file not found fails', () => {
+  const plan = withCriteria([inPlan('AC1'), inPlan('AC2')]);
+  only(judged(plan, {}), 'story-no-criteria', at(plan, 'Story: story.md'), 'story.md');
+  only(judged(plan, { 'story.md/inner.md': DOC }), 'story-no-criteria', at(plan, 'Story: story.md'), 'story.md');
+});
+
+test('story: criterion lines with no header fail', () => {
+  const plan = withCriteria([inPlan('AC1'), inPlan('AC2')], GOOD);
+  only(judged(plan), 'story-no-criteria', at(plan, '- AC1'), 'AC1');
+  for (const hidden of ['<!-- Story: story.md -->', '    Story: story.md', '```\nStory: story.md\n```']) {
+    const t = mut('Shell: Git Bash', `Shell: Git Bash\n${hidden}`, withCriteria([inPlan('AC1')], GOOD));
+    only(judged(t), 'story-no-criteria', at(t, '- AC1'), 'AC1');
+  }
+});
+
+test('story: a criterion does not hide a spec with no validator', () => {
+  const plan = mut('Validator: T1. Boundary', 'Boundary', COVERED);
+  only(judged(plan), 'spec-no-validator', at(plan, '- S1 Rule one'), 'S1');
+});

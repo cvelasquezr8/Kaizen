@@ -50,22 +50,57 @@ const keywordOnly = (c) => {
 };
 const inexact = (e) => !/\d|"[^"]+"|`[^`]+`|\b[A-Z]{2,}\b/.test(e) || VAGUE.test(e);
 
+// ---- criteria -----------------------------------------------------------------------------------------------------
+
+const CRITERION = /^\s*(?:[-*+]|\d+[.)])\s+(?:\*\*|__)?(AC\d+)(?![A-Za-z0-9])(?:\*\*|__)?/;
+
+// The criterion lines in [from, to): each list item that starts with an id, with its continuation lines up to the next
+// list item, blank line or heading; `text` is what follows the id. s: the scan with comments removed; raw: the lines as written.
+function criteriaIn(s, raw, from, to) {
+  const out = [];
+  let cur = null;
+  for (let i = from; i < to; i++) {
+    const l = s.lines[i];
+    // A fenced line, or one that holds only a comment, is not read and does not end the criterion.
+    if (s.fenced[i] || (!l.trim() && raw[i].trim())) continue;
+    const m = CRITERION.exec(l);
+    if (m) {
+      cur = { id: m[1], line: i + 1, at: [i], text: l.slice(m[0].length) };
+      out.push(cur);
+    } else if (!l.trim() || /^\s*(?:[-*+]|\d+[.)])\s|^ {0,3}#{1,6}\s/.test(l)) cur = null;
+    else if (cur) {
+      cur.at.push(i);
+      cur.text += ` ${l.trim()}`;
+    }
+  }
+  return out;
+}
+
 // ---- specs --------------------------------------------------------------------------------------------------------
 
-function specs(s, add) {
+// Reports the specs that lack their proof and returns the criterion lines found under them.
+function specs(s, clean, add) {
   const sec = section(s, /^##\s+Specs\b/i);
-  if (!sec) return;
+  const criteria = [];
+  if (!sec) return criteria;
   const starts = [];
   for (let i = sec.from; i < sec.to; i++) if (!s.fenced[i] && SPEC.test(s.lines[i])) starts.push(i);
   for (const a of starts) {
     let b = a + 1;
     while (b < sec.to && (s.fenced[b] || !(SPEC.test(s.lines[b]) || /^#{1,6}\s/.test(s.lines[b])))) b++;
-    const body = s.lines.slice(a, b).filter((_, j) => !s.fenced[a + j]).join('\n');
+    const own = criteriaIn(clean, s.lines, a, b);
+    criteria.push(...own);
+    // A criterion names its own tasks: its Validator: is not the spec's.
+    const skip = new Set(own.flatMap((c) => c.at));
+    const read = (keep) => s.lines.slice(a, b).filter((_, j) => !s.fenced[a + j] && keep(a + j)).join('\n');
+    const body = read(() => true);
+    const outside = read((i) => !skip.has(i));
     const id = s.lines[a].match(SPEC)[1];
-    for (const [rule, key] of [['spec-no-validator', 'Validator:'], ['spec-no-boundary', 'Boundary:'], ['spec-no-negative', 'Negative:']]) {
-      if (!body.includes(key)) add(a + 1, rule, `${id} has no ${key}`);
+    for (const [rule, key, text] of [['spec-no-validator', 'Validator:', outside], ['spec-no-boundary', 'Boundary:', body], ['spec-no-negative', 'Negative:', body]]) {
+      if (!text.includes(key)) add(a + 1, rule, `${id} has no ${key}`);
     }
   }
+  return criteria;
 }
 
 // ---- validators ---------------------------------------------------------------------------------------------------
@@ -313,6 +348,16 @@ const headerEnd = (s) => {
   return end < 0 ? s.lines.length : end;
 };
 
+// Each header line that `re` matches, outside fences, with what `re` captures. s: the scan with comments removed.
+function headerValues(s, re) {
+  const out = [];
+  for (let i = 0; i < headerEnd(s); i++) {
+    const m = !s.fenced[i] && re.exec(s.lines[i]);
+    if (m) out.push({ line: i + 1, value: m[1] });
+  }
+  return out;
+}
+
 // The plan's Production code: yes or no, read before the first ## heading, outside fences, comments and indented code (s: the scan with comments removed); null (with a finding) when it is missing or contradicts itself.
 function production(s, add) {
   const { lines } = s;
@@ -456,11 +501,7 @@ const gitOk = (dir, args) => {
 // is as fresh as the last fetch. The ref is always origin/main: a branch name is not a dependency. s: the scan with comments removed.
 function dependencies(s, add, repos) {
   const rule = 'depends-not-on-main';
-  const found = [];
-  for (let i = 0; i < headerEnd(s); i++) {
-    const m = !s.fenced[i] && DEPENDS.exec(s.lines[i]);
-    if (m) found.push({ line: i + 1, words: m[1].split(/\s+/).filter(Boolean) });
-  }
+  const found = headerValues(s, DEPENDS).map(({ line, value }) => ({ line, words: value.split(/\s+/).filter(Boolean) }));
   if (!found.length) return add(1, rule, 'no Depends on line');
   for (const { line, words } of found) {
     if (words.length === 1 && words[0].toLowerCase() === 'none') continue;
@@ -480,23 +521,110 @@ function dependencies(s, add, repos) {
   }
 }
 
+// ---- user stories -------------------------------------------------------------------------------------------------
+
+const STORY = /^ {0,3}Story:(.*)$/i;
+const SOURCE = /^\s*\[(?:ticket|assumed|owner)\]/;
+// `Confirmed: <who> <YYYY-MM-DD>`: everything before the date is the name, which may hold periods.
+const CONFIRMED = /\bConfirmed:(.*?)\s(\d{4}-\d{2}-\d{2})\b/;
+const tagged = ({ text }) => SOURCE.test(text);
+
+// True with a name and a day that exists.
+function confirmed({ text }) {
+  const m = CONFIRMED.exec(text);
+  if (!m || !/\p{L}/u.test(m[1])) return false;
+  const day = Date.parse(`${m[2]}T00:00:00Z`);
+  return !Number.isNaN(day) && new Date(day).toISOString().startsWith(m[2]);
+}
+
+// The tasks after the last `Validator:` of a criterion, up to the end of that sentence.
+function namedTasks({ text }) {
+  const at = text.lastIndexOf('Validator:');
+  if (at < 0) return [];
+  return text.slice(at + 'Validator:'.length).split(/\.(?=\s|$)/)[0].split(',').map((t) => plain(t)).filter(Boolean);
+}
+
+// The criterion lines of every story the header names, each with its story path and header line. `complete` is false when
+// a story is not declared, not readable or empty: an id of the plan may then belong to the part that was not read.
+function storyCriteria(header, add, file) {
+  const here = path.dirname(path.resolve(file || 'plan.md'));
+  const criteria = [];
+  let complete = header.length > 0;
+  const fail = (line, message) => {
+    complete = false;
+    add(line, 'story-no-criteria', message);
+  };
+  for (const { line, value } of header) {
+    const names = value.split(',').map((x) => x.trim()).filter(Boolean);
+    if (!names.length) fail(line, 'the Story: line names no story');
+    for (const story of names) {
+      let own = null;
+      try {
+        const s = scan(fs.readFileSync(path.resolve(here, story), 'utf8'));
+        own = criteriaIn({ ...s, lines: uncommented(s.lines, s.fenced) }, s.lines, 0, s.lines.length);
+      } catch { /* reported below */ }
+      if (!own?.length) fail(line, `\`${story}\` ${own ? 'has no criterion' : 'is not found or unreadable'}`);
+      else criteria.push(...own.map((c) => ({ ...c, line, story })));
+    }
+  }
+  return { criteria, complete };
+}
+
+// A plan made from a user story carries each of its confirmed criteria, linked to a live task with a validator. Only ids
+// and confirmations are compared, never wording. mine: the criterion lines of the specs; s: the scan with comments removed.
+function stories(s, mine, add, file) {
+  const header = headerValues(s, STORY);
+  if (!header.length && !mine.length) return;
+  const { criteria: theirs, complete } = storyCriteria(header, add, file);
+  if (!header.length) add(mine[0].line, 'story-no-criteria', `${mine[0].id}: criterion lines need a Story: line before the first ## heading`);
+
+  const tasks = new Set(planOf(s).rows.filter((r) => !r.dropped && !blank(r.validator)).map((r) => plain(r.id).split(/\s+/)[0]));
+  for (const c of mine) {
+    const named = namedTasks(c);
+    const dead = named.filter((t) => !tasks.has(t));
+    if (!named.length) add(c.line, 'criterion-no-validator', `${c.id} has no Validator: naming a task`);
+    else if (dead.length) add(c.line, 'criterion-no-validator', `${c.id} names ${dead.join(', ')}, not a live task with a validator`);
+    if (!tagged(c)) add(c.line, 'criterion-unsourced', `${c.id} has no [ticket], [assumed] or [owner] tag after the id`);
+    if (!confirmed(c)) add(c.line, 'criterion-unsourced', `${c.id} has no Confirmed: <who> <YYYY-MM-DD>`);
+  }
+
+  for (const id of new Set([...mine, ...theirs].map((c) => c.id))) {
+    const planned = mine.filter((c) => c.id === id);
+    const told = theirs.filter((c) => c.id === id);
+    if (planned.length > 1 || told.length > 1) add((planned[1] ?? planned[0] ?? told[0]).line, 'criterion-unsourced', `${id} is used twice`);
+    if (!planned.length) add(told[0].line, 'story-no-criteria', `${id} of \`${told[0].story}\` is not in the plan`);
+    else if (!told.length) {
+      if (complete) add(planned[0].line, 'criterion-unsourced', `${id} is in no story`);
+    } else {
+      // What the plan line already lacks is reported above; here only what the story line lacks.
+      const lacks = (has, what) => {
+        const bare = told.find((c) => !has(c));
+        if (bare && planned.every(has)) add(planned[0].line, 'criterion-unsourced', `${id} has no ${what} in \`${bare.story}\``);
+      };
+      lacks(tagged, '[ticket], [assumed] or [owner] tag');
+      lacks(confirmed, 'Confirmed: <who> <YYYY-MM-DD>');
+    }
+  }
+}
+
 // Gate findings [{ line, rule, message }] sorted by line. `repos` are the folders searched for evidence locators and for the commits a plan depends on.
 export function gateText(text, { file = '', repos = [] } = {}) {
   const s = scan(text);
   const out = [];
   const add = (line, rule, message) => out.push({ line, rule, message });
   const live = planOf(s).rows.filter((r) => !r.dropped);
-  specs(s, add);
+  const clean = { ...s, lines: uncommented(s.lines, s.fenced) };
+  const criteria = specs(s, clean, add);
   validators(s, live, add);
   for (const r of estimates(s, live)) if (r.minutes === null) add(r.line, 'task-no-estimate', `${r.name} has no est <n> min`);
   evidence(s, add, file, repos);
   risks(s, live, add);
   shape(s, live, add);
-  const clean = { ...s, lines: uncommented(s.lines, s.fenced) };
   const declared = production(clean, add);
   dependencies(clean, add, repos);
   workerSettings(clean, add);
   if (declared?.yes) failureLogs(clean, add, declared.line);
+  stories(clean, criteria, add, file);
   return out.sort((a, b) => a.line - b.line);
 }
 
