@@ -29,6 +29,7 @@
 // hook that stays silent still shows it ran; a call that reached the queue adds the outcome (queue: admitted, denied, denied-elsewhere
 // or open), the time waited and, for an open outcome, the reason (the error message), or, for a denied one, the cause (paused,
 // early-stop, memory, session or queue). A line that cannot be written is noted on stderr and changes nothing.
+// A call that waited adds the last reason it waited for (waitedFor: memory, queue, session, grace or measure-error), whatever its end.
 // A call that gave back a lost lease adds how many (released), so the log shows that it happened. Each release also writes its own
 // line at once (queue: released, or, the first time only, release-failed with the reason), because a killed hook never writes that count.
 // A call that goes to the queue also leaves a first line (queue: waiting) before it can wait, because a killed or cancelled hook never
@@ -137,6 +138,7 @@ let outcome = null; // admitted | denied | denied-elsewhere | open
 let reason = null; // why a fail-open happened
 let cause = null; // why a call was denied: one fixed word, never free text
 let released = 0; // how many lost leases this call gave back
+let waitedFor = null; // the last reason this call waited for: one fixed word, never free text
 const startedAt = Date.now();
 const runLine = (fields) => logRun('memcheck-hook', {
   session: input?.session_id,
@@ -146,7 +148,7 @@ const runLine = (fields) => logRun('memcheck-hook', {
 });
 process.on('exit', () => {
   if (ticket && !admitted) remove(ticket.id); // an error, a deny or a fail-open leaves no waiter behind
-  runLine(outcome ? { queue: outcome, waitedMs: Date.now() - startedAt, ...(reason ? { reason: reason.slice(0, 200) } : {}), ...(cause ? { cause } : {}), ...(released ? { released } : {}) } : {});
+  runLine(outcome ? { queue: outcome, waitedMs: Date.now() - startedAt, ...(reason ? { reason: reason.slice(0, 200) } : {}), ...(cause ? { cause } : {}), ...(waitedFor ? { waitedFor } : {}), ...(released ? { released } : {}) } : {});
 });
 
 const failOpen = (message, why = message) => {
@@ -468,10 +470,12 @@ function gate() {
     why = r.why;
     lowSince = lowSinceAfter(lowSince, r, Date.now());
     if (r.why === 'memory' && lowSince !== null && Date.now() - lowSince >= earlyStopMs() && !currentCoordinator()) {
+      if (waited) waitedFor = why; // a deny at the first attempt waited for nothing
       early = true;
       break;
     }
     waited = true;
+    if (why !== 'gone') waitedFor = why; // a ticket that went missing is no reason to wait: the one before it stands
     sleep(Math.max(1, Math.min(pollMs(), deadline - Date.now())));
   }
 
