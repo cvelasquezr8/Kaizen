@@ -1,14 +1,19 @@
-// surface-guard: PreToolUse hook for the editor tools (Write, Edit, MultiEdit, NotebookEdit). It judges only the calls of a
-// `worker` subagent: the edited file must lie inside the `Surface:` lines its brief declares (the first user message of the
+// surface-guard: PreToolUse hook for the editor tools (Write, Edit, MultiEdit, NotebookEdit). It judges the calls of a
+// `worker` subagent and, with two rules that record first, those of the main thread.
+// A worker: the edited file must lie inside the `Surface:` lines its brief declares (the first user message of the
 // worker's transcript) or inside the session scratch folder.
 // An edit anywhere else is a deny finding (log mode by default, so it is only logged until the guard is
-// switched to enforce); a brief it cannot read or judge is an info line, never a deny. It only reads the transcript and
-// resolves paths; it never runs git or a command, and it does not judge shell writes, other agents or the main thread.
+// switched to enforce); a brief it cannot read or judge is an info line, never a deny.
+// The main thread: an edit in a repository or an item with no lane line, and an edit of code in the Item lane.
+// It only reads the transcript and resolves paths; it never runs git or a command, and it does not judge shell writes or
+// other agents.
 // See README.md in this folder.
 import fs from 'node:fs';
 import path from 'node:path';
 import { runGuard } from '../lib/guard-core.mjs';
 import { sameDir } from '../lib/written-repos.mjs';
+import { workerPane } from '../lib/worker-role.mjs';
+import { readSession } from '../lib/lane.mjs';
 
 const EDITORS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
 const ID = /^[A-Za-z0-9_-]+$/;
@@ -165,7 +170,64 @@ const TEST_NAME = /\.(?:test|spec)\.[^.]+$|_test\.[^.]+$|^test_.*\.py$/i;
 const TEST_DIR = /^(?:tests?|__tests__)$/i;
 const isTestFile = (p, below = []) => TEST_NAME.test(p.split(/[\\/]/).pop()) || below.some((d) => TEST_DIR.test(d));
 
-// Only a worker's editor call is judged, and no file is read before this holds.
+// ---- the main thread ----
+
+const READ_LIMIT_MS = 2000;
+const WORKER_BRIEF = /^You are the worker/m; // a session started to work for another one
+const editedPath = (name, toolInput) => (name === 'NotebookEdit' ? toolInput?.notebook_path : toolInput?.file_path);
+
+// A `.git` folder or file in a folder above the file: it lies in a repository or in a linked worktree.
+function inRepository(file) {
+  for (let dir = path.dirname(file); ; dir = path.dirname(dir)) {
+    if (fs.existsSync(path.join(dir, '.git'))) return true;
+    if (path.dirname(dir) === dir) return false;
+  }
+}
+
+function inItems(file) {
+  const root = process.env.KAIZEN_ITEMS_ROOT;
+  if (!root) return false;
+  try { return sameDir(file).startsWith(sameDir(realPath(resolveFrom(null, gitBash(root)))) + path.sep); } catch { return false; }
+}
+
+// What the two rules of the main thread find for one edit: { info }, or { file, lane, mainCode } with the lane reason and
+// whether this is code of an Item. The message that names a lane can reach the transcript after this hook runs, so both ask
+// only once an earlier edit of the session, made after the last lane line, has its result.
+async function decideMain({ input, isMain, deadline }) {
+  try {
+    if (!isMain || !EDITORS.has(input.tool_name) || workerPane()) return {};
+    const given = editedPath(input.tool_name, input.tool_input);
+    if (typeof given !== 'string' || !given || !input.transcript_path) return {};
+    const resolved = (p) => realPath(resolveFrom(input.cwd, p));
+    const inScratchFolder = (real) => inScratch(input, undefined, sameDir(real));
+    const file = resolved(given);
+    if (inScratchFolder(file)) return {};
+    const { isDocsOrConfig } = await import('../../tools/risk-tier/risk-tier.mjs');
+    const isCode = (real) => !isDocsOrConfig(real.replaceAll('\\', '/'));
+    const tracked = inRepository(file) || inItems(file);
+    if (!tracked && !isCode(file)) return {};
+    // the read ends a second before the budget at the latest: a rule that only records must not turn into a budget deny
+    const { lane, first, calls } = readSession(input.transcript_path, { session: input.session_id, deadline: Math.min(Date.now() + READ_LIMIT_MS, deadline - 1000) });
+    const edits = calls.filter((c) => EDITORS.has(c.name)).map((c) => editedPath(c.name, c.input)).filter((p) => typeof p === 'string' && p);
+    const earlierCode = (p) => {
+      try { const real = resolved(p); return isCode(real) && !inScratchFolder(real); } catch { return false; }
+    };
+    const missing = lane === null ? 'This session named no lane line.' : lane === 'Answer' ? 'The last lane line of this session says Answer.' : null;
+    return {
+      file,
+      lane: tracked && edits.length ? missing : null,
+      mainCode: lane === 'Item' && isCode(file) && !WORKER_BRIEF.test(first ?? '') && edits.some(earlierCode),
+    };
+  } catch {
+    return { info: 'the lane of this session could not be read, so the rules of an edit of the main thread do not judge it' };
+  }
+}
+
+// One judgement per process, shared by both rules, so the transcript is read once.
+let judgedMain;
+const judgeMain = (ctx) => (judgedMain ??= decideMain(ctx));
+
+// Only a worker's editor call is judged by the surface rules, and no file is read before this holds.
 const inScope = (input) => input.agent_type === 'worker' && typeof input.agent_id === 'string' && input.agent_id !== '' && EDITORS.has(input.tool_name);
 
 runGuard({
@@ -190,6 +252,21 @@ runGuard({
       if (!inScope(input)) return null;
       const j = judge(input);
       return j.info === undefined ? null : { verdict: 'info', reason: j.info };
+    },
+  }, {
+    name: 'lane',
+    recordsFirst: true,
+    check: async (ctx) => {
+      const j = await judgeMain(ctx);
+      if (j.info) return { verdict: 'info', reason: j.info };
+      return j.lane ? { verdict: 'deny', reason: j.lane, recover: 'say `Kaizen: Change` or `Kaizen: Item` before the edit.', subject: j.file, once: 'lane' } : null;
+    },
+  }, {
+    name: 'main-code',
+    recordsFirst: true,
+    check: async (ctx) => {
+      const j = await judgeMain(ctx);
+      return j.mainCode ? { verdict: 'deny', reason: 'The main thread edits code in the Item lane, where a worker writes the code.', recover: 'brief a worker for this edit (agents/worker.md).', subject: j.file, once: 'main-code' } : null;
     },
   }],
 });

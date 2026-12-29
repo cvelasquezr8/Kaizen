@@ -1559,3 +1559,57 @@ test('[account] the EMAIL prefix is read, and a backtick in --author is an ask',
   answers(await accSend(`EMAIL=${OTHER_ADDRESS} ${COMMIT}`, { cwd }), 'deny', DIFFERENT, 'EMAIL differs');
   answers(await accSend(`${COMMIT} --author="Me <\`whoami\`@example.com>"`, { cwd: place(`${ACC}/tick/app`) }), 'ask', UNKNOWN, 'backtick');
 });
+
+// ---- the lane rule of a commit of the main thread ----
+
+const laneRow = (type, content) => JSON.stringify({ type, message: { role: type, content } });
+const said = (text) => laneRow('assistant', [{ type: 'text', text }]);
+const READ = [laneRow('assistant', [{ type: 'tool_use', id: 'r1', name: 'Read', input: { file_path: 'a.txt' } }]), laneRow('user', [{ type: 'tool_result', tool_use_id: 'r1', content: 'one' }])];
+let held = 0;
+const sessionFile = (lines) => {
+  const file = path.join(root, `session${++held}.jsonl`);
+  fs.writeFileSync(file, `${lines.flat(Infinity).join('\n')}\n`);
+  return file;
+};
+// A commit whose hook input names the transcript of its session.
+const laneSend = (lines, { session = `lane${++held}`, transcript = sessionFile(lines), extra, ...opts } = {}) => send('', {
+  ...opts,
+  raw: { hook_event_name: 'PreToolUse', session_id: session, transcript_path: transcript, cwd: REPO, tool_name: 'Bash', tool_input: { command: 'git commit -m "feat: x"' }, ...extra },
+});
+const laneLines = (r) => {
+  assert.equal(silent(r), '');
+  return r.log.filter((l) => l.rule === 'lane').map((l) => `${l.rule} ${l.verdict}`);
+};
+
+test('main thread: a commit with no lane line, or after Answer, is recorded as lane once per session', async () => {
+  const first = await laneSend([READ], { session: 'commits' });
+  assert.deepEqual(laneLines(first), ['lane would-deny']);
+  assert.match(first.log.find((l) => l.rule === 'lane').reason, /no lane line/);
+  assert.deepEqual(laneLines(await laneSend([READ], { session: 'commits', home: first.home })), ['lane would-deny'], 'no second line');
+  const answer = await laneSend([said('Kaizen: Answer'), READ]);
+  assert.deepEqual(laneLines(answer), ['lane would-deny']);
+  assert.match(answer.log.find((l) => l.rule === 'lane').reason, /says Answer/);
+});
+
+test('main thread: a commit with a lane, as the first call, of a subagent or of a worker pane is not asked for a lane', async () => {
+  for (const [label, lines, opts] of [
+    ['Change', [said('Kaizen: Change'), READ]],
+    ['Item', [said('Kaizen: Item'), READ]],
+    ['the first call', []],
+    ['only calls older than the Answer line', [READ, said('Kaizen: Answer')]],
+    ['a subagent', [READ], { extra: { agent_id: 'a1', agent_type: 'general-purpose' } }],
+  ]) assert.deepEqual(laneLines(await laneSend(lines, opts)), [], label);
+  const pane = await laneSend([READ], { env: { KAIZEN_ROLE: 'worker' } });
+  assert.ok(!pane.log.some((l) => l.rule === 'lane'), 'a worker pane');
+  const status = await send('', { raw: { session_id: 'status', transcript_path: sessionFile([READ]), cwd: REPO, tool_name: 'Bash', tool_input: { command: 'git status' } } });
+  assert.deepEqual(laneLines(status), [], 'no commit');
+});
+
+test('main thread: an unreadable transcript at a commit is one info line, and an enforced lane rule blocks', async () => {
+  assert.deepEqual(laneLines(await laneSend([], { transcript: root })), ['lane info']);
+  const home = fs.mkdtempSync(path.join(root, 'home-'));
+  fs.writeFileSync(path.join(home, 'guards.json'), JSON.stringify({ guards: { 'commit-guard': { mode: 'log', rules: { lane: 'enforce' } } } }));
+  const r = await laneSend([READ], { home, mode: 'log' });
+  assert.equal(problem(r, 'deny', 'lane'), '');
+  assert.match(r.decision.permissionDecisionReason, /say `Kaizen: Change` or `Kaizen: Item` before the commit\./);
+});

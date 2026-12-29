@@ -1,7 +1,8 @@
 // commit-guard: PreToolUse hook for Bash and PowerShell. On `git commit` it checks the message (Conventional header, no
 // AI attribution, no internal ids, no workflow phrases, no private terms), the lines the commit adds (ids, token shapes),
 // the staged file names (no sensitive file), the branch (not main, master, developer, develop) and, for the main thread,
-// the approved-work list. It compares the commit's author and committer addresses with the one the account map records for the
+// the approved-work list. A commit of the main thread with no lane line is recorded. It compares the commit's author and
+// committer addresses with the one the account map records for the
 // repository folder. It parses and classifies the command; it never runs it (the one process it starts is git).
 // A commit run through `wsl [-d <distro>] --exec git -C <linux dir> commit ...` is read like a native one, but every process the guard
 // starts for it (git, and `cat` for -F) runs inside WSL through `wsl --exec`, never Windows git on a Linux path; without an absolute
@@ -17,6 +18,7 @@ import { enablePathCache, normalizePath, isInside, sensitiveKind } from '../lib/
 import { tokenClass } from '../lib/token-shapes.mjs';
 import { certainCommitDir } from '../lib/scratch.mjs';
 import { workerPane, workerCheck, workerFinding } from '../lib/worker-role.mjs';
+import { readSession } from '../lib/lane.mjs';
 import { PROTECTED_BRANCHES, CHDIR, refusal, inWsl, git, gitFolder, checkWslEnv, gitArgs, branchOf, approval } from './commit-repo.mjs';
 
 enablePathCache(); // a guard process lives for one tool call, so the cache cannot go stale across calls; it skips the repeated realpath of shared prefixes
@@ -238,6 +240,26 @@ function accountFinding(ctx) {
 
 const hatchNote = (isMain, rule) => (isMain ? ` With the owner's agreement the main thread may start the command with the line "# kaizen-allow ${rule}: <reason>".` : '');
 
+// The rule of the main thread that a commit follows a lane line: the one surface-guard has for an edit, for a session
+// whose work reaches a commit. The message that names the lane can reach the transcript after this hook runs, so it asks
+// only once an earlier tool call made after the last lane line has its result. No error leaves it.
+function laneFinding({ input, isMain, deadline }) {
+  if (!isMain || !input.transcript_path || workerPane()) return null;
+  try {
+    // the read ends a second before the budget at the latest: a rule that only records must not turn into a budget deny
+    const { lane, calls } = readSession(input.transcript_path, { session: input.session_id, deadline: Math.min(Date.now() + 2000, deadline - 1000) });
+    if ((lane !== null && lane !== 'Answer') || !calls.length) return null;
+    return {
+      verdict: 'deny',
+      reason: lane === null ? 'This session named no lane line.' : 'The last lane line of this session says Answer.',
+      recover: `say \`Kaizen: Change\` or \`Kaizen: Item\` before the commit.${hatchNote(isMain, 'lane')}`,
+      once: 'lane',
+    };
+  } catch {
+    return { verdict: 'info', reason: 'the lane of this session could not be read, so this commit is not judged for it' };
+  }
+}
+
 function analyze(ctx) {
   const { input, isMain } = ctx;
   deadline = ctx.deadline ?? Infinity;
@@ -441,10 +463,15 @@ const rules = [workerRule, ...NAMES.map((name) => ({
   hatchValid: name === 'unapproved-work' ? ownerQuote : undefined,
   check: (ctx) => unlessDenied(ctx, () => analysis(ctx).get(name)),
 })), {
-  // Last, so the git calls of its own start after every other rule has been judged.
+  // Its git calls start after every rule that reads the commit has been judged.
   name: 'account',
   hatchValid: accountHatch,
   check: (ctx) => unlessDenied(ctx, () => { analysis(ctx); return accountFinding(ctx); }),
+}, {
+  // Last: it reads the transcript, which takes time the git calls above may need.
+  name: 'lane',
+  recordsFirst: true,
+  check: (ctx) => unlessDenied(ctx, () => { analysis(ctx); return commitsOf.get(ctx).length ? laneFinding(ctx) : null; }),
 }];
 
 await runGuard({ name: 'commit-guard', rules });
