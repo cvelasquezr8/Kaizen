@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { buildWeek, renderWeek } from './week.mjs';
+import { buildWeek, renderWeek, main } from './week.mjs';
 import { loadConfig } from './session.mjs';
 
 const FROM = '2026-12-07T20:00:00Z';
@@ -118,6 +118,18 @@ test('a task without a round 1 audit row shows n/a and why, never a number for t
   ].join('\n'));
 });
 
+test('a closed task with a round 1 audit has its number beside the ones without it', async (t) => {
+  const r = await week(t, {
+    '001 - Alpha': [close('T1'), close('T2'), audit('T2', 1, { round: 2 }), close('T3'), audit('T3', 1)],
+  });
+  const why = 'no round 1 audit row';
+  assert.deepEqual(r.scores, [
+    line('001 - Alpha', 'T1', null, null, null, null, why),
+    line('001 - Alpha', 'T2', null, 1, 2, 0, why),
+    line('001 - Alpha', 'T3', 85, 1, 1, 0),
+  ]);
+});
+
 test('a config without usable score weights gives n/a and why, never 100 or 0', async (t) => {
   const { floor, ...partial } = WEIGHTS;
   const why = 'no score weights in the config';
@@ -133,4 +145,49 @@ test('a saved report without the scores says they were not computed', async (t) 
   const saved = JSON.parse(JSON.stringify(r));
   delete saved.scores;
   assert.equal(scoreText(saved), 'not computed (report made before the score per task)');
+});
+
+test('an item of the table with rows its reader could not read says so under it', async (t) => {
+  // An escaped row with a field the reader does not know is dropped: the score reads 100 where it could be lower.
+  const bad = { ...escaped('T1'), extra: 'x' };
+  const good = [close('T1'), audit('T1')];
+  const r = await week(t, {
+    '001 - Alpha': [...good, bad, bad],
+    '002 - Beta': good,
+    '003 - Gamma': [audit('T1'), bad],
+  });
+  assert.deepEqual(r.scoreProblems, [{ item: '001 - Alpha', rows: 2 }]);
+  const table = `${HEAD}\n| 001 - Alpha | T1 | 100 | 0 | 1 | 0 |\n| 002 - Beta | T1 | 100 | 0 | 1 | 0 |`;
+  assert.equal(scoreText(r), `${table}\n\n2 ledger row(s) of 001 - Alpha could not be read: its scores may be wrong.`);
+  assert.deepEqual((await week(t, { '002 - Beta': good })).scoreProblems, []);
+  const saved = JSON.parse(JSON.stringify(r));
+  delete saved.scoreProblems;
+  assert.equal(scoreText(saved), table);
+});
+
+async function run(argv) {
+  const out = [];
+  const err = [];
+  const { log, error } = console;
+  console.log = (...a) => out.push(a.join(' '));
+  console.error = (...a) => err.push(a.join(' '));
+  try { return { code: await main(argv), out: out.join('\n'), err: err.join('\n') }; } finally { console.log = log; console.error = error; }
+}
+
+test('a ledger that is there and cannot be read ends the command and is named; a missing one counts as empty', async (t) => {
+  const root = scratch(t);
+  fs.mkdirSync(path.join(root, '001 - Alpha'));
+  const argv = (out) => ['--from', FROM, '--to', TO, '--root', root, '--claude-home', scratch(t), '--codex-home', scratch(t), '--out', out];
+  const missing = await run(argv(scratch(t)));
+  assert.equal(missing.code, 0, missing.err);
+  // A folder in the place of the file cannot be read on any system.
+  const ledger = path.join(root, '002 - Beta', 'metrics', 'ledger.jsonl');
+  fs.mkdirSync(ledger, { recursive: true });
+  const out = scratch(t);
+  const r = await run(argv(out));
+  assert.equal(r.code, 1);
+  assert.ok(r.err.includes(ledger), r.err);
+  assert.match(r.err, /ledger unreadable: /);
+  assert.equal(r.out, '');
+  assert.deepEqual(fs.readdirSync(out), []);
 });
