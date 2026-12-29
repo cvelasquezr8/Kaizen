@@ -1406,6 +1406,10 @@ const NAMES = (hook, proof, extra = '') => ENTRY(`tool: '${hook}', removes: '${h
 // Each stand-in hook on the tool of its own name.
 const oneEach = (...names) => ({ PreToolUse: names.map((name) => ({ matcher: name, run: [name] })) });
 const WOULD_DENY = `(r) => r.guardLog.some((l) => l.verdict === 'would-deny')`;
+// A stand-in that refuses on the due input: it logs each [rule, reason] and prints the lines given.
+const refusing = (logged, printed) => `if (${BOOM}) { ${logged.map(([rule, reason]) => ruleLine('close-check', rule, reason, 'deny')).join(' ')} process.stderr.write(${json(printed.map((line) => `${line}\n`).join(''))}); process.exit(2); }`;
+// What a refusing stand-in prints for a reason and a command.
+const refusal = (reason, command) => `task-close-check: ${reason}: ${command}`;
 
 test('one rule: a case whose proof is the line of its rule passes, in log mode and as a refusal, and is asked again without it', async (t) => {
   // Each call of proof adds what it was given to the file of its function.
@@ -1414,18 +1418,24 @@ test('one rule: a case whose proof is the line of its rule passes, in log mode a
     hooks: {
       logs: `if (${BOOM}) { ${own()} ${another()} }\nprocess.stderr.write('a note\\n');`,
       refuses: `if (${BOOM}) { ${own('deny')} process.stderr.write('${REFUSAL}\\na note\\n'); process.exit(2); }`,
+      // Two tasks refused by the named rule.
+      twice: refusing([['stand-rule', 'a row missing'], ['stand-rule', 'a note missing']], [refusal('a row missing', 'run it'), refusal('a note missing', 'run it')]),
+      // The reason of the named rule begins with that of another one.
+      longer: refusing([['stand-rule', 'a row missing: more'], ['other-rule', 'a row missing']], [refusal('a row missing: more', 'run a'), refusal('a row missing', 'run b')]),
     },
-    events: oneEach('logs', 'refuses'),
+    events: oneEach('logs', 'refuses', 'twice', 'longer'),
     cases: {
       one: {
         F01: (at) => NAMES('logs', asked(at('F01'), `r.guardLog.some((l) => l.rule === 'stand-rule')`), `expect: { due: 'would-deny' },`),
         F02: (at) => NAMES('refuses', asked(at('F02'), `r.hooks.some((h) => h.stderr.includes('stand-rule missing'))`), `expect: { due: 'deny' },`),
+        F03: NAMES('twice', `(r) => r.hooks.some((h) => h.stderr.includes('missing'))`),
+        F04: NAMES('longer', `(r) => r.hooks.some((h) => h.stderr.includes('run a'))`),
       },
     },
-    contract: served({ F01: 'hook:logs', F02: 'hook:refuses' }),
+    contract: served({ F01: 'hook:logs', F02: 'hook:refuses', F03: 'hook:twice', F04: 'hook:longer' }),
   });
   ruleLists(k);
-  assert.deepEqual((await runFunctions(['F01', 'F02'], k.options)).lines, [...three('F01'), ...three('F02'), 'CASES 6/6']);
+  assert.deepEqual((await runFunctions(['F01', 'F02', 'F03', 'F04'], k.options)).lines, [...three('F01'), ...three('F02'), ...three('F03'), ...three('F04'), 'CASES 12/12']);
   const given = (id) => lines(k.at(id)).map((line) => JSON.parse(line));
   const saw = (rules, ...stderr) => ({ rules, stderr });
   // The due input twice, then the quiet one and the skipped one, which starts no hook.
@@ -1435,15 +1445,29 @@ test('one rule: a case whose proof is the line of its rule passes, in log mode a
 
 test('one rule: a case whose proof stays without its own rule fails, also when proof changes what it was given', async (t) => {
   const other = 'task-close-check: other-rule missing: a file: run it';
+  // id -> [reason of the named rule, that of another one, what is printed]: the line with `run b` may be of the other rule.
+  const named = 'a report missing';
+  const unsure = {
+    F08: ['', named, [refusal(named, 'run b')]],
+    F09: [named, `${named} attachment`, [refusal(named, 'run a'), refusal(`${named} attachment`, 'run b')]],
+    F10: [named, `${named}: more`, [refusal(named, 'run a'), refusal(`${named}: more`, 'run b')]],
+    F11: [named, named, [refusal(named, 'run a'), refusal(named, 'run b')]],
+    F12: [named, 'a log missing', [refusal('a log missing', `run b "${named}: again"`)]],
+    // A line that does not say which hook printed it.
+    F13: [named, 'a log missing', [`${named}: run b`]],
+    // A refusal that left no line in the log.
+    F14: [named, 'a log missing', [refusal(named, 'run a'), refusal(`${named} attachment`, 'run b')]],
+  };
   const k = kit(t, {
     hooks: {
+      ...Object.fromEntries(Object.entries(unsure).map(([id, [mine, theirs, printed]]) => [`unsure${id}`, refusing([['stand-rule', mine], ['other-rule', theirs]], printed)])),
       both: `if (${BOOM}) { ${own()} ${another()} }`,
       own: `if (${BOOM}) { ${own()} }`,
       // Another hook with a rule of the same name.
       other: `if (${BOOM}) { ${ruleLine('other-guard', 'stand-rule', 'said by another hook')} }`,
       refusals: `if (${BOOM}) { ${own('deny')} ${another('deny')} process.stderr.write('${REFUSAL}\\n${other}\\n'); process.exit(2); }`,
     },
-    events: { PreToolUse: [...oneEach('both', 'refusals').PreToolUse, { matcher: 'pair', run: ['own', 'other'] }] },
+    events: { PreToolUse: [...oneEach('both', 'refusals', 'own', ...Object.keys(unsure).map((id) => `unsure${id}`)).PreToolUse, { matcher: 'pair', run: ['own', 'other'] }] },
     cases: {
       one: {
         F01: NAMES('both', WOULD_DENY),
@@ -1452,18 +1476,26 @@ test('one rule: a case whose proof stays without its own rule fails, also when p
         F04: NAMES('refusals', `(r) => { const found = r.hooks.some((h) => h.stderr.includes('task-close-check:')); r.hooks.forEach((h) => { h.stderr = ''; }); return found; }`),
         // Its second look never answers.
         F05: NAMES('both', `(r, s) => { if (s.asked) return new Promise(() => {}); s.asked = true; return r.guardLog.length > 0; }`),
+        // Both declare another decision than the one they get.
+        F06: NAMES('both', WOULD_DENY, `expect: { due: 'deny' },`),
+        F07: NAMES('own', WOULD_DENY, `expect: { due: 'deny' },`),
+        ...Object.fromEntries(Object.keys(unsure).map((id) => [id, NAMES(`unsure${id}`, `(r) => r.hooks.some((h) => h.stderr.includes('run b'))`)])),
       },
     },
-    contract: served({ F01: 'hook:both', F02: 'hook:own', F03: 'hook:both', F04: 'hook:refusals', F05: 'hook:both' }),
+    contract: served({ F01: 'hook:both', F02: 'hook:own', F03: 'hook:both', F04: 'hook:refusals', F05: 'hook:both', F06: 'hook:both', F07: 'hook:own', ...Object.fromEntries(Object.keys(unsure).map((id) => [id, `hook:unsure${id}`])) }),
   });
   ruleLists(k);
   const stays = (id) => `FAIL ${id} due: the proof stays without close-check/stand-rule`;
-  assert.deepEqual((await runFunctions(['F01', 'F02', 'F03', 'F04'], k.options)).lines, [
+  const wrong = 'decision would-deny, expected deny';
+  assert.deepEqual((await runFunctions(['F01', 'F02', 'F03', 'F04', 'F06', 'F07', ...Object.keys(unsure)], k.options)).lines, [
     stays('F01'), 'ok F01 quiet', 'ok F01 skipped',
     stays('F02'), 'ok F02 quiet', 'FAIL F02 skipped: the proof is there without own',
     stays('F03'), 'ok F03 quiet', 'ok F03 skipped',
     stays('F04'), 'ok F04 quiet', 'ok F04 skipped',
-    'CASES 7/12',
+    `FAIL F06 due: ${wrong}; the proof stays without close-check/stand-rule`, 'ok F06 quiet', 'ok F06 skipped',
+    `FAIL F07 due: ${wrong}`, 'ok F07 quiet', 'ok F07 skipped',
+    ...Object.keys(unsure).flatMap((id) => [stays(id), `ok ${id} quiet`, `ok ${id} skipped`]),
+    'CASES 25/39',
   ]);
   assert.deepEqual((await runFunctions(['F05'], { ...k.options, timeoutMs: 10_000 })).lines, [
     'FAIL F05 due: timeout after 10 s in proof', 'ok F05 quiet', 'ok F05 skipped', 'CASES 2/3',
@@ -1505,9 +1537,12 @@ test('one rule: a rule in no list, or on a command or mod case, is refused befor
   assert.deepEqual((await runFunctions(['F08'], k.options)).lines, [
     'FAIL F08 due: close-check/stand-rule left no line', 'ok F08 quiet', 'ok F08 skipped', 'CASES 2/3',
   ]);
-  // With no file of lists, no list holds any rule.
+  // A file of lists that is missing or is not JSON holds no rule, and its cause is said.
+  const unread = (cause) => [...failed('F01', `refused: no list holds the rule close-check/absent: cannot read ${k.at(RULE_LISTS)}: ${cause}`), 'CASES 0/3'];
   fs.rmSync(k.at(RULE_LISTS));
-  assert.deepEqual((await runFunctions(['F01'], k.options)).lines, [...noList('F01'), 'CASES 0/3']);
+  assert.deepEqual((await runFunctions(['F01'], k.options)).lines, unread('ENOENT'));
+  write(k.root, RULE_LISTS, '{');
+  assert.deepEqual((await runFunctions(['F01'], k.options)).lines, unread('not JSON'));
 });
 
 test('one rule: a KAIZEN_ROOT inside the scratch folder reaches the hook, one that leads out is refused, and with none the hook sees none', async (t) => {
@@ -1517,6 +1552,8 @@ test('one rule: a KAIZEN_ROOT inside the scratch folder reaches the hook, one th
     F04: root(`'../../elsewhere'`),
     F05: `files: (s) => fs.symlinkSync(${json(at('outside'))}, path.join(s.home, 'link'), 'junction'), ${root(`path.join(s.home, 'link', 'sub')`)}`,
     F06: root(json(at('outside'))),
+    // With its `..` taken out of the text first, the path goes through the second link; link by link it stays inside.
+    F07: `files: (s) => { fs.symlinkSync(s.repo, path.join(s.home, 'alias'), 'junction'); fs.symlinkSync(${json(at('outside'))}, path.join(s.home, 'outside'), 'junction'); }, ${root(`s.home + '/alias/../outside'`)}`,
   });
   const ids = Object.keys(refused(String));
   const k = kit(t, {
@@ -1528,6 +1565,8 @@ test('one rule: a KAIZEN_ROOT inside the scratch folder reaches the hook, one th
         F01: ENTRY(`${root(`path.join(s.home, 'kaizen')`)} expect: {}, proof: (r, s) => r.hooks[0]?.stdout === path.join(s.home, 'kaizen'),`),
         F02: ENTRY(`expect: {}, proof: (r) => r.hooks[0]?.stdout === 'none',`),
         ...Object.fromEntries(ids.map((id) => [id, (at) => ENTRY(refused(at)[id])])),
+        // Its value is another, outside, from the second time it is read.
+        F08: (at) => ENTRY(`env: (s) => { let reads = 0; return { get KAIZEN_ROOT() { return reads++ ? ${json(at('outside'))} : path.join(s.home, 'kaizen'); } }; }, expect: {}, proof: (r, s) => r.hooks[0]?.stdout === path.join(s.home, 'kaizen'),`),
       },
     },
   });
@@ -1535,10 +1574,10 @@ test('one rule: a KAIZEN_ROOT inside the scratch folder reaches the hook, one th
   callerEnv(t, { KAIZEN_ROOT: k.at('caller') });
   assert.deepEqual((await runFunctions(ids, k.options)).lines, [
     ...ids.flatMap((id) => failed(id, 'refused: KAIZEN_ROOT points outside the scratch folder')),
-    'CASES 0/12',
+    'CASES 0/15',
   ]);
   assert.equal(fs.existsSync(k.at('started')), false, 'a hook started');
-  assert.deepEqual((await runFunctions(['F01', 'F02'], k.options)).lines, [...three('F01'), ...three('F02'), 'CASES 6/6']);
+  assert.deepEqual((await runFunctions(['F01', 'F02', 'F08'], k.options)).lines, [...three('F01'), ...three('F02'), ...three('F08'), 'CASES 9/9']);
 });
 
 test('one rule: a case with no rule is asked once a case, and the folder that stands for the real home does not change with a case that sets KAIZEN_ROOT and names a rule', async (t) => {
