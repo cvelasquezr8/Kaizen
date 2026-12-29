@@ -38,6 +38,8 @@
 // skills that left no trace, one line each. A plan whose estimate the session recorded with no trace of its approval gets one
 // more line (see approvalStepLines). Alone they are Stop context on stdout with exit 0; with a refusal they follow it on stderr.
 // A failure of either step is one stderr line and never changes the exit code.
+// Before the close steps come the close rules (close-rules.mjs): each proof a task lacks is one decision line, and in enforce
+// mode also one line of the refusal.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -45,6 +47,14 @@ import { fileURLToPath } from 'node:url';
 
 const MEM_SAVE = 'mcp__engram__mem_save';
 const EDIT_TOOLS = ['Edit', 'MultiEdit', 'Write'];
+// For the close rules: the tag of a launched worker, the calls that read the memory and the folder a command ran git in: its
+// `-C` folder, else its working folder.
+const WORKER_TAG = /^\[([A-Za-z0-9][A-Za-z0-9._-]*)\/r\d+\]/;
+const START_SESSION = /(^|__)start_session$/;
+const MEM_READS = ['mcp__engram__mem_search', 'mcp__engram__mem_context'];
+// A word of a command: quoted parts and other characters, so that each character can be read in one way only.
+const GIT_WORD = `(?:"[^"]*"|'[^']*'|[^\\s;&|()"'])+`;
+const GIT_RUN = new RegExp(`(?<=^|[\\s;&|(])git(?:\\.exe)?(?:\\s+(?:-c\\s+${GIT_WORD}|--[\\w-]+(?:=[^\\s;&|]*)?))*(?:\\s+-C\\s+(${GIT_WORD}))?(?=[\\s;&|)]|$)`, 'g');
 const TASK_ID = /^[A-Za-z]+\d+[A-Za-z0-9-]*$/;
 
 // An exit 2 is discarded, as a hook that failed to start, when stderr says a file or a script could not be opened: no line
@@ -72,6 +82,9 @@ try {
 
 // A Bash call that runs the memory fallback with the `save` subcommand (search and get are not saves).
 const isFallbackSave = (item) => item.name === 'Bash' && /memory-fallback\.mjs[\s\S]*\ssave(\s|$)/.test(String(item.input?.command));
+const isMemoryRead = (item, shell) => MEM_READS.includes(item.name) || /memory-fallback\.mjs["']?\s+search(\s|$)/.test(shell ?? '');
+// Git Bash writes a drive as `/c/`.
+const localPath = (written) => (process.platform === 'win32' ? written.replace(/^\/([a-z])(?=\/)/i, '$1:') : written);
 
 // For the metrics rule: each edit call of a STATUS.md with what it replaced and, from its result entry, the changed lines;
 // and every call that names the board, the ledger or the metrics tool: its input text (command), the folder it ran in, its
@@ -108,6 +121,11 @@ const shellResults = [];
 const statusEdits = new Map();
 const lastEditAt = new Map();
 let lastSave = -1;
+// For the close rules: the tagged workers launched, the memory reads that answered and the folders where git ran.
+const workerStarts = [];
+const memoryCalls = new Map();
+const memoryReads = [];
+const gitFolders = new Set();
 const malformed = [];
 let transcriptError;
 // Lane, commit and text events of the transcript, for the closing record of a Change: the latest lane named, whether a commit
@@ -146,6 +164,8 @@ try {
       }
       if (item?.type === 'tool_result') {
         if (!foreign && shellCalls.has(item.tool_use_id)) shellResults.push({ at: shellCalls.get(item.tool_use_id), content: item.content });
+        if (!item.is_error && memoryCalls.has(item.tool_use_id)) memoryReads.push(memoryCalls.get(item.tool_use_id));
+        memoryCalls.delete(item.tool_use_id);
         const edit = editById.get(item.tool_use_id);
         const patch = entry.toolUseResult?.structuredPatch;
         // An edit that failed changed no row.
@@ -164,6 +184,16 @@ try {
         shellRuns.push(run);
         newRuns.push(run);
         if (item.id && !foreign) shellCalls.set(item.id, i);
+        for (const [, written] of foreign ? [] : shell.matchAll(GIT_RUN)) {
+          gitFolders.add(path.resolve(cwd ?? input.cwd ?? '.', localPath(written?.replace(/"([^"]*)"|'([^']*)'/g, '$1$2') ?? '.')).replaceAll('\\', '/'));
+        }
+      }
+      if (!foreign) {
+        if (item.name === 'Agent' || item.name === 'Task' || START_SESSION.test(item.name)) {
+          const tag = [item.input?.description, item.input?.title].map((text) => WORKER_TAG.exec(String(text ?? ''))).find(Boolean);
+          if (tag) workerStarts.push({ id: tag[1], at: pos });
+        }
+        if (item.id && isMemoryRead(item, shell)) memoryCalls.set(item.id, { tool: item.name, at: pos });
       }
       // An input nested too deep to walk only leaves this call out: the checks of the transcript go on.
       try {
@@ -788,8 +818,38 @@ function runRecords(plan) {
     .filter((record) => recordedPlan(record) === path.basename(plan));
 }
 
-// The close steps (tools/compliance/close-steps.mjs) of the tasks this session closed: a row the metrics rule has in scope,
-// with no close row older than the session, that an edit or a shell call of the session set to done. The plan lookup is slow
+// The ids of a judged item that this session closed: a row the metrics rule has in scope, with no close row older than the
+// session, that an edit or a shell call of the session set to done. Kept on the item, as the rules and the steps both ask.
+function closedOf(steps, item) {
+  if (item.closed) return item.closed;
+  const { place, ledger, turned, ids } = item;
+  const commands = steps.commandsOfItem(shellRuns, place, allItems, itemNames);
+  item.closed = ids.filter((id) => steps.closedBySession({ id, word: wordOf(id), ledger, start: startedAt, turned, commands }));
+  return item.closed;
+}
+
+// The close rules (close-rules.mjs) on the items the metrics rule judged: none with the compliance step off, in a worker pane
+// or with the metrics rule off. A failure of the step is one line and no refusal.
+const ruleRefusals = [];
+async function rulesStep() {
+  if (transcriptError || !judged.length) return;
+  try {
+    const { askRules } = await import('./close-rules.mjs');
+    const steps = await import('../../tools/compliance/close-steps.mjs');
+    const items = sessionItems.map((place) => {
+      const item = judged.find((j) => j.place === place);
+      return item ? { ...place, cols: item.cols, ledger: item.ledger, closed: closedOf(steps, item) } : place;
+    });
+    const session = { skillsUsed, shellRuns, startedAt, workerStarts, memoryReads, gitFolders: [...gitFolders] };
+    const { refusals: found, lines } = askRules({ items, session, sessionId: judgedAs(false).session, refusing: input.stop_hook_active !== true });
+    for (const line of lines) console.error(line);
+    ruleRefusals.push(...found);
+  } catch (err) {
+    console.error(`task-close-check: close rules not run: ${oneLine(err.message)}`);
+  }
+}
+
+// The close steps (tools/compliance/close-steps.mjs) of the tasks this session closed (see closedOf). The plan lookup is slow
 // on a large item, and a session stops many times: the item folder is walked, once, and a records folder read only for a task
 // whose closing write is newer than the last Stop. The other steps have no such limit. A failure is one line and no step.
 async function closeStepLines() {
@@ -799,13 +859,12 @@ async function closeStepLines() {
     const steps = await import('../../tools/compliance/close-steps.mjs');
     const tool = path.join(hookRoot, 'tools', 'run-validator', 'run-validator.mjs');
     const tasks = [];
-    for (const { place, cols, ledger, turned, turnedNew, ids } of judged) {
+    for (const item of judged) {
+      const { place, cols, ledger, turnedNew } = item;
       const { dir } = place;
-      const ofItem = (runs) => steps.commandsOfItem(runs, place, allItems, itemNames);
-      const commands = ofItem(shellRuns);
-      const closed = ids.filter((id) => steps.closedBySession({ id, word: wordOf(id), ledger, start: startedAt, turned, commands }));
+      const closed = closedOf(steps, item);
       if (!closed.length) continue;
-      const added = ofItem(newRuns);
+      const added = steps.commandsOfItem(newRuns, place, allItems, itemNames);
       const fresh = closed.filter((id) => steps.wroteDone({ id, word: wordOf(id), turned: turnedNew, commands: added }));
       const { findPlans, planOfItem } = await import('../../tools/run-validator/run-validator.mjs');
       const states = cols.rows.map((c) => plain(c[cols.state] ?? '').replace(/[^A-Za-z]/g, '').toLowerCase());
@@ -847,10 +906,11 @@ await recordCloses();
 await complianceStep(closeWork);
 await metricsStep();
 await correctionStep();
+await rulesStep();
 
 const refusal = refusals.length ? [...refusals, 'Fix what is named; the close row is written only when nothing is refused.'] : [];
 const unrecorded = metricsRefusals.length ? [...metricsRefusals, 'Record the rows named above with the commands given, then stop.'] : [];
-const blocked = [...refusal, ...unrecorded];
+const blocked = [...refusal, ...unrecorded, ...ruleRefusals];
 if (input.stop_hook_active === true) {
   // Enforce cannot block this Stop, but its gaps are still shown: this is the only Stop that sees these closes.
   if (enforceGaps.length || blocked.length) console.error([...enforceGaps, ...blocked].join('\n'));

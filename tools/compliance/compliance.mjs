@@ -1,6 +1,6 @@
 // Proves the Done-means artifacts of the closed tasks of an item. Read-only except with --sync-readme.
-// Also exports readBlock, the parser of the fenced name/value blocks (audit gate, closing record), tierOf and closeGate, which
-// the close hook reuses.
+// Also exports readBlock, the parser of the fenced name/value blocks (audit gate, closing record), tierOf, closeGate and
+// taskGaps, which the close hook reuses.
 // Usage: node compliance.mjs <item-dir> [--last N | --task <id> ...] [--memory-project <p> | --no-memory]
 //                            [--kaizen-root <dir>] [--sync-readme]
 // Prints `PASS <id>` or one `GAP <id> <check>: <detail>` per gap for each task, `GAP item <check>: <detail>` for the item
@@ -557,7 +557,7 @@ function gateGaps(dir, found, row) {
 }
 
 // Gaps of one done row: [{ check, detail }]. row: all the cells of the board row, joined.
-function taskGaps(dir, id, validator, row, ledger, memory, root) {
+export function taskGaps(dir, id, validator, row, ledger, memory, root) {
   const gaps = [];
   const gap = (check, detail) => gaps.push({ check, detail });
   // A marker starts a word: `xtdd: n/a` is not `tdd: n/a`. Only the tdd row has one; no marker exempts the audits.

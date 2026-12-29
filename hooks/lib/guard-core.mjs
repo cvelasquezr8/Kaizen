@@ -148,6 +148,31 @@ function writeLog(entry) {
   }
 }
 
+let lastDecision = 0;
+// The decision line of a hook that is no guard (the close hook), with the fields of a guard line, so that guard-report counts
+// it like one: call it once for each decision. Extra fields follow those of the line and never replace them. It throws when the
+// line cannot be written, and the caller decides what that means. Two calls of one process never carry the same time: the
+// readiness count names a case by its time and session, so two decisions of one Stop would become one case.
+export function logDecision({ guard, rule, verdict, reason, session, caller = 'main', ...extra }) {
+  lastDecision = Math.max(Date.now(), lastDecision + 1);
+  const line = { time: new Date(lastDecision).toISOString(), session: String(session ?? ''), caller, guard, rule, verdict, hatch: null, allowlist: null, reason };
+  // Spread twice: the fields of the line come first, and theirs are the values that stay.
+  writeLog({ ...line, ...extra, ...line });
+}
+
+// The modes of a hook that is no guard, from its own entry of guards.json: call it with the entry name, then ask modeOf(rule)
+// for the mode of each rule, which is its own, else that of the entry, else log. The rule names of each entry are listed in
+// hook-rules.json beside this file. unknown holds the names guards.json gives that the list lacks: they have no effect, and
+// the hook says so (a guard fails closed on one, see runGuard). It throws what loadConfig throws.
+export function hookRules(entry) {
+  const known = JSON.parse(fs.readFileSync(new URL('./hook-rules.json', import.meta.url), 'utf8'))[entry] ?? [];
+  const { mode = 'log', rules = {} } = loadConfig().guards[entry] ?? {};
+  return {
+    modeOf: (rule) => (known.includes(rule) && rules[rule]) || mode,
+    unknown: Object.keys(rules).filter((rule) => !known.includes(rule)),
+  };
+}
+
 // Takes a lock file that must not exist yet and writes the owner's token into it.
 const claim = (lock, owner = '') => {
   try {
