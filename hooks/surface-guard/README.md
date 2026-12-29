@@ -59,6 +59,7 @@ Accepted limits, while the rules record:
 - Entries that name another session are not read, so a forked session does not inherit the lane or the first message of the session it was forked from.
 - A session that becomes a worker by a later message is judged, since only its first message is read.
 - A relative path of an earlier edit is read from the folder of the hook.
+- A session whose `cwd` is the root of a WSL distribution (`//wsl.localhost/<distro>/`, with no folder after it) is not judged (cause `path`).
 - A damaged line of the transcript is skipped in silence.
 - A lane is read only from the text blocks of the assistant (a message stored as one string names none), and a lane line quoted inside a sentence counts.
 - Any `.git` entry, and any file under the items root, counts; git is not asked.
