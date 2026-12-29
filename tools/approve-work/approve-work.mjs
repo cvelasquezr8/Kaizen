@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 // Writes the approved-work list commit-guard reads, so a commit made under a plan the owner approved is not reported as
-// unapproved work, and then, beside an approved plan file, the record of what was approved. The list is
+// unapproved work, and then, beside an approved plan file, the record of what was approved. A plan file is also asked for the
+// proof of the step before its approval (plan-rules.mjs): a missing one is recorded, or refuses once its rule is in enforce.
+// The list is
 // <guard home>/state/approved-work.json: [{ repo, branch, plan, until, quote, added }]; the guard reads repo, branch and until,
 // the rest says who approved what. The repository top and the branch come from git in the folder given, never from the
 // caller, because the guard matches them exactly. See README.md.
@@ -12,14 +14,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { plain } from '../../hooks/lib/board-rows.mjs';
-import { guardHome } from '../../hooks/lib/guard-core.mjs';
+import { guardHome, hookRules, logDecision } from '../../hooks/lib/guard-core.mjs';
 import { isInside } from '../../hooks/lib/path-policy.mjs';
+import { shellWord } from '../compliance/compliance.mjs';
 import { sleep, withLock } from '../memcheck/ramqueue.mjs';
 import { planDigest } from '../plan-lint/digest.mjs';
 import { estimateRows, uncommented } from '../plan-lint/gate.mjs';
 import { checkText, planOf, scan } from '../plan-lint/plan-lint.mjs';
 import { planWaves } from '../waves/waves.mjs';
+import { activeRules, dueRules, missingRules, openRows, planFacts } from './plan-rules.mjs';
 
 const USAGE = `usage: approve-work add --repo <dir> [--wsl <distro>] --plan <path or title> --quote "<owner words>" [--days n]
        approve-work remove --repo <path> --branch <name>
@@ -46,6 +49,19 @@ class Usage extends Error {}
 const home = () => process.env.KAIZEN_GUARD_HOME || (process.env.CLAUDE_CONFIG_DIR ? path.join(process.env.CLAUDE_CONFIG_DIR, 'kaizen') : guardHome());
 const listFile = () => path.join(home(), 'state', 'approved-work.json');
 const slashed = (p) => p.replace(/\\/g, '/').replace(/\/+$/, '');
+const oneLineOf = (e) => String(e?.message ?? e).replace(/\s+/g, ' ');
+
+// The core reads guards.json and writes the decision log in the home of the profile too; an importer gets its value back.
+function inHome(work) {
+  const before = process.env.KAIZEN_GUARD_HOME;
+  process.env.KAIZEN_GUARD_HOME = home();
+  try {
+    return work();
+  } finally {
+    if (before === undefined) delete process.env.KAIZEN_GUARD_HOME;
+    else process.env.KAIZEN_GUARD_HOME = before;
+  }
+}
 
 // The guard's own matching: a WSL entry is compared as written, a Windows one as two paths that hold each other.
 function sameRepo(a, b) {
@@ -215,8 +231,7 @@ function estimateOf(text) {
 
 // Which tasks can run together: asked only when two or more are still open.
 function wavesOf(text) {
-  const open = planOf(scan(text)).rows.filter((r) => !/^(done|dropped)/i.test(plain(r.state)));
-  return open.length < 2 ? null : planWaves(text);
+  return openRows(planOf(scan(text)).rows).length < 2 ? null : planWaves(text);
 }
 
 // A part that fails keeps its failure in its place, so the other parts are still recorded.
@@ -228,34 +243,125 @@ function part(take) {
   }
 }
 
+// What the record holds of the plan itself, taken once for the rules and for the record.
+const partsOf = (text, plan, repo) => ({
+  gate: part(() => gateOf(text, plan, repo)), estimate: part(() => estimateOf(text)), waves: part(() => wavesOf(text)),
+});
+
+// The rules a record of this digest already names: their lines are written, so the same plan approved again is one case.
+function recordedMissing(plan, digest) {
+  try {
+    const old = readRecord(plan);
+    return old && old.digest === digest && Array.isArray(old.missing) ? old.missing : [];
+  } catch {
+    return [];
+  }
+}
+
 // Writes the record of the plan beside it and returns where, or undefined when none was written: the approval itself never
 // depends on it. The same plan approved again keeps what another version of this tool added to the record.
-function recordPlan(plan, { repo, quote, approved }) {
+function recordPlan({ path: plan, digest, parts, failure }, { quote, approved }, missing) {
   try {
-    const text = fs.readFileSync(plan, 'utf8');
-    if (!planOf(scan(text)).table) {
-      console.error(`approve-work: ${plan} has no task table: no record written`);
-      return undefined;
-    }
-    const record = {
-      plan, digest: planDigest(text), approved, quote,
-      gate: part(() => gateOf(text, plan, repo)), estimate: part(() => estimateOf(text)), waves: part(() => wavesOf(text)),
-    };
+    if (failure) throw failure;
+    const names = missing.map((m) => m.rule.name);
+    const record = { plan, digest, approved, quote, ...parts, ...(names.length ? { missing: names } : {}) };
     const file = recordFile(plan);
     let foreign = false;
     underLock(RECORD_LOCK, (save) => {
       const old = readRecord(plan);
       if (old === false) foreign = true;
       // A later approval that wrote its record first keeps it.
-      else if (!old || Date.parse(old.approved) <= Date.parse(approved)) save(file, old?.digest === record.digest ? { ...old, ...record } : record);
+      else if (!old || Date.parse(old.approved) <= Date.parse(approved)) {
+        const next = old?.digest === digest ? { ...old, ...record } : record;
+        if (!names.length) delete next.missing;
+        save(file, next);
+      }
     });
     if (!foreign) return file;
     console.error(`approve-work: ${file} is no record of this plan, left as it is`);
     return undefined;
   } catch (e) {
-    console.error(`approve-work: the record of the plan cannot be written: ${e.message.replace(/\s+/g, ' ')}`);
+    console.error(`approve-work: the record of the plan cannot be written: ${oneLineOf(e)}`);
     return undefined;
   }
+}
+
+// ---- the rules of a plan ----------------------------------------------------------------------------------------------
+
+// The mode of each rule, from the entry approve-work of guards.json. When that cannot be used every rule only records, and
+// problem is the line that says why.
+function ruleModes() {
+  let problem;
+  try {
+    const { modeOf, unknown } = hookRules('approve-work');
+    if (!unknown.length) return { modeOf };
+    problem = `guards.json names no rule of approve-work: ${shellWord(unknown.join(', '))}`;
+  } catch (e) {
+    problem = oneLineOf(e);
+  }
+  return { modeOf: () => 'log', problem: `approve-work: ${problem}; every rule of a plan only records` };
+}
+
+// One decision line per missing rule, false when one cannot be written: that is said once, and then nothing is refused.
+function decide(plan, missing, verdict) {
+  try {
+    for (const { rule, words } of missing) {
+      logDecision({
+        guard: 'approve-work', rule: rule.name, verdict, session: process.env.CLAUDE_CODE_SESSION_ID,
+        reason: `${rule.fn} ${words} (${shellWord(path.basename(plan))})`,
+      });
+    }
+    return true;
+  } catch (e) {
+    console.error(`approve-work: a decision line cannot be written, so every rule of a plan only records: ${oneLineOf(e)}`);
+    return false;
+  }
+}
+
+// The approval of a plan file. Nothing of the plan delays the entry unless a rule it asks is in enforce: then the parts and
+// the rules come first, and a missing proof writes nothing.
+function approvePlan(file, approval, writeEntry) {
+  const rules = activeRules();
+  const { modeOf, problem } = ruleModes();
+  const enforced = (rule) => modeOf(rule.name) === 'enforce';
+  let facts; // not read yet; null is a note with no task table, which is asked nothing
+  let missing;
+  let unwritable = false; // a deny line could not be written: the approval goes on and writes no other line
+  const look = () => {
+    if (problem) console.error(problem);
+    if (facts.text !== null) facts.parts = partsOf(facts.text, file, approval.repo);
+    missing = missingRules(facts, rules);
+  };
+  const logged = () => {
+    const known = recordedMissing(file, facts.digest);
+    return missing.filter((m) => !enforced(m.rule) && !known.includes(m.rule.name));
+  };
+
+  if (rules.some(enforced)) {
+    facts = planFacts(file);
+    if (facts && dueRules(facts, rules).some(enforced)) {
+      look();
+      const stops = missing.filter((m) => enforced(m.rule));
+      if (stops.length) {
+        if (decide(file, stops, 'deny') && decide(file, logged(), 'would-deny')) {
+          const name = shellWord(path.basename(file));
+          throw new Refused(stops.map(({ rule, words }) => `${rule.name} (${rule.fn}): ${words} (${name}). ${rule.proof(facts)}`).join('\napprove-work: '));
+        }
+        unwritable = true;
+      }
+    }
+  }
+  writeEntry();
+  if (facts === undefined) facts = planFacts(file);
+  if (!facts) {
+    console.error(`approve-work: ${file} has no task table: no record written`);
+    return undefined;
+  }
+  if (!missing) look();
+  const lines = unwritable ? [] : logged(); // asked before the record is replaced
+  const record = recordPlan(facts, approval, missing);
+  decide(file, lines, 'would-deny');
+  return record;
 }
 
 // The usage rules of --wsl, apart from `add` so that a caller can refuse its own command line before it writes anything.
@@ -279,17 +385,20 @@ export function add({ repo: dir, wsl, plan, quote, days: given }) {
   // A plan that names a file is that file: the entry keeps where it is, and the record of the approval goes beside it.
   const file = isFile(plan) ? slashed(path.resolve(plan)) : undefined;
   const entry = { repo, branch, plan: file ?? plan, until: new Date(added.getTime() + days * DAY_MS).toISOString(), quote, added: added.toISOString() };
-  // The newest approval wins: one that another run wrote while this one was on its way stays.
-  update((list) => {
-    const kept = (list ?? []).filter((e) => live(String(e?.until)));
-    const newer = kept.some((e) => sameEntry(e, repo, branch) && Date.parse(e.added) > added.getTime());
-    return newer ? kept : [...kept.filter((e) => !sameEntry(e, repo, branch)), entry];
-  });
-  // Said after the write, so that a refusal stays one line.
-  if (!file && /\.md$/i.test(plan.trim())) console.error(`approve-work: ${plan} is no file: taken as a title, no record written`);
-  console.log(`APPROVED ${branch} in ${repo} until ${entry.until}`);
-  // The record comes after the entry: nothing about it can lose, delay or refuse an approval.
-  return file && recordPlan(file, { repo, quote, approved: entry.added });
+  const writeEntry = () => {
+    // The newest approval wins: one that another run wrote while this one was on its way stays.
+    update((list) => {
+      const kept = (list ?? []).filter((e) => live(String(e?.until)));
+      const newer = kept.some((e) => sameEntry(e, repo, branch) && Date.parse(e.added) > added.getTime());
+      return newer ? kept : [...kept.filter((e) => !sameEntry(e, repo, branch)), entry];
+    });
+    // Said after the write, so that a refusal stays one line.
+    if (!file && /\.md$/i.test(plan.trim())) console.error(`approve-work: ${plan} is no file: taken as a title, no record written`);
+    console.log(`APPROVED ${branch} in ${repo} until ${entry.until}`);
+  };
+  // A title is asked nothing and gets no record.
+  if (!file) return writeEntry();
+  return inHome(() => approvePlan(file, { repo, quote, approved: entry.added }, writeEntry));
 }
 
 // The entries that still approve. No list is no entry; a file that cannot be read as a list throws.
@@ -310,7 +419,8 @@ function remove({ repo: dir, branch }) {
 }
 
 // For each plan file of the live entries, or the one given: whether its record is there and still says what the plan says.
-// A title is no plan file: an entry names a file by its absolute path.
+// A plan with no task table gets no record; one that has a record and no table any more has changed. A title is no plan
+// file: an entry names a file by its absolute path.
 function listRecords(given) {
   const wanted = given === undefined ? undefined : slashed(path.resolve(given));
   const named = liveEntries().map((e) => e.plan).filter((plan) => typeof plan === 'string'
@@ -321,19 +431,20 @@ function listRecords(given) {
   for (const plan of plans) {
     let text;
     try { text = fs.readFileSync(plan, 'utf8'); } catch { /* a plan that is gone is not the one approved */ }
-    if (text !== undefined && !planOf(scan(text)).table) {
-      untabled++;
-      console.log(`no task table: ${plan}`);
-      continue;
-    }
     let record;
     try { record = readRecord(plan); } catch { record = false; }
+    const table = text !== undefined && planOf(scan(text)).table;
     if (!record) {
+      if (text !== undefined && !table) {
+        untabled++;
+        console.log(`no task table: ${plan}`);
+        continue;
+      }
       missing++;
       console.log(`${record === null ? 'MISSING' : 'no'} record of ${plan}`);
       continue;
     }
-    const same = text !== undefined && planDigest(text) === record.digest;
+    const same = table && planDigest(text) === record.digest;
     console.log(`record ${plan}: approved ${record.approved.slice(0, 10)}${same ? '' : ', changed since'}`);
   }
   const counted = plans.length - untabled;

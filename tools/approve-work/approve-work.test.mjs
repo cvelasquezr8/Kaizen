@@ -950,4 +950,10 @@ test('record list: a plan with no task table has its own line and is not counted
   r = w.records();
   assert.equal(r.status, 0, r.out);
   assert.deepEqual(r.out.split('\n').sort(), ['', 'RECORDS OK 1', `no task table: ${note}`, `record ${plan}: approved ${readRecord(plan).approved.slice(0, 10)}`].sort());
+  // A plan that has its record and lost its table, or is empty now, is not the one approved.
+  for (const now of ['# Plan\n\n## Tasks\n\n- fix it\n', '']) {
+    fs.writeFileSync(plan, now);
+    r = w.records([plan]);
+    assert.deepEqual([r.status, r.out], [0, `record ${plan}: approved ${readRecord(plan).approved.slice(0, 10)}, changed since\nRECORDS OK 1\n`], JSON.stringify(now));
+  }
 });

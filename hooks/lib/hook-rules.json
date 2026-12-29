@@ -1,4 +1,5 @@
 {
   "close-check": [],
-  "worker-report": []
+  "worker-report": [],
+  "approve-work": ["gate", "estimate", "waves", "brief", "answers", "judge", "hidden-test"]
 }

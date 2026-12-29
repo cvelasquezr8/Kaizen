@@ -426,7 +426,7 @@ test('close rules: with the compliance step off, in a worker pane and with stop_
 test('close rules: an unknown rule name is ignored and named, and the list of close-check equals the names of the table', (t) => {
   const listed = JSON.parse(fs.readFileSync(path.join(repo, 'hooks', 'lib', 'hook-rules.json'), 'utf8'));
   assert.deepEqual(listed['close-check'], RULES.map((rule) => rule.name));
-  assert.deepEqual(Object.keys(listed), ['close-check', 'worker-report']);
+  assert.deepEqual(Object.keys(listed), ['close-check', 'worker-report', 'approve-work']);
 
   const w = world(t);
   w.guards({ mode: 'log', rules: { 'no-such-rule': 'enforce' } });
