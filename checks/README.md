@@ -27,6 +27,7 @@ node checks/start-context.mjs [--home <dir>]
 node checks/schedule.mjs [--home <dir>] [--ran]
 ```
 `check-core.mjs`, `check-method.mjs`, `check-hooks.mjs`, `check-auditor-prompts.mjs` and `check-prompts.mjs` take an optional positional repo root; it wins over `KAIZEN_ROOT`.
+`schedule.mjs` counts a result dated up to 5 minutes ahead of the clock, because a clock can be corrected; one further ahead is `FAILED`.
 Each other check exits 1 and prints a FAIL line on any failed check. `check-hooks.mjs` exits 3 when `hooks/settings.snippet.json` cannot be read.
 `doctor.mjs` runs `liveness.mjs` as its `liveness` line, `start-context.mjs` as its `start-context` line (`MISSING` with no session to measure) and `schedule.mjs` as its `schedule` line: exit 4 when only liveness, the start context or the schedule failed (any other BROKEN item keeps exit 1; 4 wins over 3), and `tools/install/install.mjs` treats 4 like 3 (install exit 0, lines printed). A missing `checks/liveness.mjs` or `checks/schedule.mjs` is an ordinary BROKEN line (exit 1). No hook reads the liveness result.
 
