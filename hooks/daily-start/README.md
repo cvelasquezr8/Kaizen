@@ -1,5 +1,5 @@
 # daily-start
-SessionStart hook. It names the scheduled functions that are late, failed or found something, and starts the daily runner (`tools/daily`) in the background when a job is due. `start-proof.mjs` proves that a real start of a session said so.
+SessionStart hook. It names the scheduled functions that are late, failed or found something, says when the installed copy is behind, and starts the daily runner (`tools/daily`) in the background when a job is due. `start-proof.mjs` proves that a real start of a session said so.
 
 Why: a function nobody runs, or one that fails quietly, goes unnoticed. The first place somebody looks is the start of the next session.
 
@@ -11,10 +11,14 @@ Why: a function nobody runs, or one that fails quietly, goes unnoticed. The firs
 Nothing when all is well. Else, in this order, each at most 300 characters:
 - `Kaizen, late or failed: <id> <name> (<why>), ...`: `why` is `never ran`, `<n> days old` or why it failed. Said at every start.
 - `Kaizen, found: <id> <name>: <names>, ...`: at most 5 names per function, then `and <n> more`. The same function with the same names is said once a day on the machine: an empty file `found-<day>-<id>-<hash>.mark` in the state folder, made with an exclusive create, so of two sessions at once one says it. Marks of other days are removed. A mark that cannot be made shows the line. A function that does not fit in the line gets no mark, so a later session shows it.
+- `Kaizen, installed copy is <n> commits behind: node "<checkout>/tools/install/install.mjs" --yes`: what the installer ships (`CORE.md`, `skills/`, `agents/`, `hooks/`, `tools/`) differs between the commit in `manifest.json` of the guard home and the local `main` of the checkout. `<n>` counts the commits of `main` that the copy lacks and that touch those paths. `--target "<profile>"` follows when the profile is not `.claude` of the user home. Said at every start. Nothing is said with no manifest (the hook runs from a clone), for a change of other files, for commits that cancel out, or for a copy ahead of or beside `main` that lacks no such commit.
+- `Kaizen, could not compare the installed copy with <checkout>: <why>`, in place of the line above: `its manifest cannot be read`, `its manifest has no commit id`, `the checkout is missing`, `the checkout has no main branch`, `git cannot read the checkout`, `git cannot compare the commit of its manifest with main`, `git cannot count the commits`, `git is not found`, `git took too long`, `git did not run` or `unexpected error`.
+
+The comparison (`behind.mjs`) makes at most two git calls, each with no shell, `core.fsmonitor=false` and none of the `GIT_DIR` kind of variables of the session. Only a commit id of the manifest reaches git. The limit of a call is 400 ms, or what is left of the budget of the hook when that is less; with under 50 ms left the call is not started and the line says `git took too long`. Git starts in the checkout: Windows looks for a program in the current folder of the child first, and a `git.exe` in the folder of the session must not run.
 
 Control characters of names read from files are printed as `?`.
 
-With `KAIZEN_ROOT` not set, not a full path or without `checks/schedule.mjs`, the one line says so. Any other failure of the hook (a table or a state folder that cannot be read, input that is not JSON) prints nothing and leaves only the run line.
+With `KAIZEN_ROOT` not set, not a full path or without `checks/schedule.mjs`, the one line says so, and the copy is not compared. Any other failure of the hook (a table or a state folder that cannot be read, input that is not JSON) prints nothing and leaves only the run line.
 
 A `source` of `compact` gets no text. Every other one, an unknown one too, gets the lines.
 
@@ -36,4 +40,4 @@ Run it right after the start it should prove: a later start takes its place.
 
 The shape of the transcript entry was measured on one headless session of Claude Code 2.1.358 on Windows. A later version may change it: the script then says not proven.
 
-Test: `node --test hooks/daily-start/daily-start.test.mjs hooks/daily-start/start-proof.test.mjs` (scratch homes and checkouts with a fake runner).
+Test: `node --test hooks/daily-start/daily-start.test.mjs hooks/daily-start/start-proof.test.mjs hooks/daily-start/behind.test.mjs` (scratch homes and checkouts with a fake runner; `behind.test.mjs` makes a git repository of its own).

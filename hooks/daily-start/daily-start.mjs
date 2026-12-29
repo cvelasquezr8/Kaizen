@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // class: advisory - it only reports and starts a background runner; a failure here must never block or disturb the start of a session.
-// SessionStart hook: tells the model which scheduled functions are late, failed or found something, then starts the daily
-// runner in the background when a job is due. Plain text on stdout, exit 0 always. See README.md in this folder.
+// SessionStart hook: tells the model which scheduled functions are late, failed or found something and whether the installed
+// copy is behind, then starts the daily runner in the background when a job is due. Plain text on stdout, exit 0 always.
+// See README.md in this folder.
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -9,6 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { logRun } from '../lib/guard-core.mjs';
+import { behindLine } from './behind.mjs';
 
 const BUDGET_MS = 1500; // from the start of the process; past it no more text is worked out
 const LINE_MAX = 300;
@@ -131,7 +133,10 @@ async function main(now) {
       const found = foundLine(items, stateDir(home), now);
       if (found) lines.push(found);
     }
-    // The line about the installed copy goes here, behind its own spent() test.
+    if (!spent()) {
+      const behind = behindLine(checkout, { left: () => BUDGET_MS - performance.now() });
+      if (behind) lines.push(cut(printable(behind)));
+    }
   }
   if (!silent && spent()) record.verdict = 'over-budget';
 
