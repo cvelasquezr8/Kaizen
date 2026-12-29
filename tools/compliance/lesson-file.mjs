@@ -8,11 +8,19 @@ export function lessonProblems(text) {
   const body = text.replace(/^\uFEFF/, '');
   const absent = NEEDED.filter((key) => !new RegExp(`^${key}`, 'm').test(body));
   const lines = body.split(/\r?\n/).map((line) => line.toLowerCase());
-  // A later line replaces an earlier one, as a lesson that is probed again keeps what it said before.
-  const last = (key) => lines.findLast((line) => line.startsWith(`- ${key}:`))?.slice(key.length + 3).trim() ?? '';
+  // The value of the last line of a key, undefined with no such line. A later line replaces an earlier one, as a lesson that
+  // is probed again keeps what it said before, and the indented lines right below it are part of it, without their list mark.
+  const last = (key) => {
+    const at = lines.findLastIndex((line) => line.startsWith(`- ${key}:`));
+    if (at < 0) return undefined;
+    const end = lines.findIndex((line, i) => i > at && !/^\s+\S/.test(line));
+    const below = lines.slice(at + 1, end < 0 ? undefined : end).map((line) => line.replace(/^\s*(?:[-*+](?:\s+|$))?/, ''));
+    return [lines[at].slice(key.length + 3), ...below].join(' ').trim();
+  };
   const [probe, control] = [last('probe result'), last('control')];
-  const unmet = last('decision').startsWith('adopted')
-    ? [(!probe || probe.startsWith('unprobed')) && 'a probe result', (!control || control.startsWith('not run')) && 'a control run'].filter(Boolean)
+  // A probe line that is not there is told as a line the file lacks, and is no empty result.
+  const unmet = last('decision')?.startsWith('adopted')
+    ? [(probe === '' || probe?.startsWith('unprobed')) && 'a probe result', (!control || control.startsWith('not run')) && 'a control run'].filter(Boolean)
     : [];
   return {
     lacks: absent.length ? `lacks ${absent.join(', ')}` : null,

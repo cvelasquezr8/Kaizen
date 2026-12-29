@@ -714,6 +714,46 @@ test('records: lesson-file names a lesson file of the latest lesson row that is 
   fs.symlinkSync(path.join(linked.kaizen, 'outside'), path.join(linked.kaizen, 'lessons', 'linked'), 'junction');
   assert.deepEqual(said(linked), file('the lesson file lessons/linked/x.md'));
 
+  // The refusal of such a path asks for another row, never for work on that file, and the name is judged before any file is
+  // touched.
+  const another = (name) => `task-close-check: ${reasonOf('F02', 'T1', `the lesson file ${name}`)}: record its lesson row again with a file that is inside lessons/`;
+  refuses(linked, another('lessons/linked/x.md'));
+  const leaving = records(t, { note: 'kaizen:../outside.md', files: { 'outside.md': LESSON } });
+  const touched = path.join(leaving.base, 'touched.txt');
+  const spy = path.join(leaving.base, 'spy.mjs');
+  fs.writeFileSync(spy, `import fs from 'node:fs';
+for (const name of ['realpathSync', 'statSync', 'readFileSync']) {
+  const own = fs[name];
+  fs[name] = Object.assign((file, ...rest) => {
+    if (String(file).endsWith('outside.md')) fs.appendFileSync(${JSON.stringify(touched)}, name + ' ');
+    return own(file, ...rest);
+  }, own);
+}
+`);
+  refuses(leaving, another('lessons/../outside.md'), { preload: spy });
+  assert.equal(fs.existsSync(touched), false);
+
+  // A file that is there and cannot be read is one line with the cause: no decision, no refusal and no word of its probe.
+  const locked = records(t, { note: 'kaizen:good.md', files: { 'lessons/good.md': unprobed(LESSON) } });
+  locked.guards({ mode: 'enforce' });
+  const busy = path.join(locked.base, 'busy.mjs');
+  fs.writeFileSync(busy, `import fs from 'node:fs';
+const own = fs.readFileSync;
+fs.readFileSync = (file, ...rest) => {
+  if (String(file).endsWith('good.md')) throw Object.assign(new Error('EBUSY: resource busy or locked, read'), { code: 'EBUSY' });
+  return own(file, ...rest);
+};
+`);
+  const unread = locked.stop({ preload: busy });
+  ran(unread);
+  assert.deepEqual(stderrLines(unread), [`task-close-check: close rule lesson-file failed for T1 in ${ALPHA}: EBUSY: resource busy or locked, read`]);
+  assert.deepEqual(locked.decisions(), []);
+
+  // With no KAIZEN_ROOT the lessons of the checkout the hook runs from are looked in.
+  assert.deepEqual(said(records(t, { note: 'kaizen:none-such.md' }), { env: { KAIZEN_ROOT: undefined } }), file('the lesson file lessons/none-such.md'));
+  // A long name is cut.
+  assert.deepEqual(said(records(t, { note: `kaizen:${'a'.repeat(300)}` })), file(`the lesson file lessons/${'a'.repeat(112)}...`));
+
   // A name with what a shell reads is printed as quoted data.
   assert.deepEqual(said(records(t, { note: 'kaizen:a$b.md' })), file("the lesson file 'lessons/a\\x24b.md'"));
 
@@ -730,9 +770,14 @@ test('records: lesson-file names a lesson file of the latest lesson row that is 
 
 test('records: lesson-file asks nothing of a lesson file that is there', (t) => {
   const windows = `\uFEFF${LESSON.replace(/\n/g, '\r\n')}`;
-  for (const [note, text] of [['kaizen:good.md', LESSON], ['kaizen:lessons/good.md', LESSON], ['kaizen: good.md', windows]]) {
+  // A byte order mark right before a needed line, and a value written below its key.
+  const marked = '\uFEFF- Cue: a.\r\n- Evidence: b.\r\n- Probe result: c.\r\n';
+  const listed = LESSON.replace(' no difference found.', '\n  - before: three.');
+  for (const [note, text] of [['kaizen:good.md', LESSON], ['kaizen:lessons/good.md', LESSON], ['kaizen: good.md', windows], ['kaizen:good.md', marked], ['kaizen:good.md', listed]]) {
     asksNothing(records(t, { note, files: { 'lessons/good.md': text } }));
   }
+  // A file name may begin with two dots.
+  asksNothing(records(t, { note: 'kaizen:..good.md', files: { 'lessons/..good.md': LESSON } }));
   // A later row replaces the one that named no file.
   asksNothing(records(t, { note: 'kaizen:gone.md', files: { 'lessons/good.md': LESSON }, ledger: [tddRow(), lessonRow('kaizen:good.md')] }));
   // The same file under another name than the row gives is not there.
@@ -762,11 +807,25 @@ test('records: lesson-probe names an adopted lesson with no probe result or no c
   assert.deepEqual(probed(last.replace('unprobed.', 'Unprobed.')), unmet('a probe result'));
   assert.deepEqual(probed(`\uFEFF${`${LESSON}- Probe result: unprobed.\n`.replace(/\n/g, '\r\n')}`), unmet('a probe result'));
 
+  // The file is read once for each task, so that a save during the Stop cannot have both rules name it.
+  const saved = records(t, { note: 'kaizen:x.md', files: { 'lessons/x.md': LESSON.replace('- Cue:', 'Cue:') } });
+  const save = path.join(saved.base, 'save.mjs');
+  fs.writeFileSync(save, `import fs from 'node:fs';
+const own = fs.readFileSync;
+let reads = 0;
+fs.readFileSync = (file, ...rest) => {
+  const text = own(file, ...rest);
+  if (String(file).endsWith('x.md') && ++reads === 1) fs.writeFileSync(file, ${JSON.stringify(unprobed(LESSON))});
+  return text;
+};
+`);
+  assert.deepEqual(said(saved, { preload: save }), named('lesson-file', 'F02', 'lessons/x.md lacks - Cue:'));
+
   const open = records(t, { note: 'kaizen:x.md', files: { 'lessons/x.md': control('') } });
   refuses(open, `task-close-check: ${reasonOf('F03', 'T1', 'lessons/x.md is adopted without a control run')}: run its probe and control, then complete lessons/x.md as lessons/README.md says`);
 });
 
-test('records: lesson-probe asks nothing of an adopted lesson with its probe result and control run, and is quiet for a deferred lesson with no probe and a file lesson-file names', (t) => {
+test('records: lesson-probe asks nothing of a probed or a deferred lesson or of one with no probe line, and alone names an unprobed one that also lacks a line', (t) => {
   const answered = `${unprobed(LESSON)}- Probe result: found two more.\n`;
   for (const text of [LESSON, answered]) asksNothing(records(t, { note: 'kaizen:x.md', files: { 'lessons/x.md': text } }));
   assert.equal(said(records(t, { note: 'kaizen:x.md', files: { 'lessons/x.md': `${answered}- Control: not run.\n` } })).length, 1);
@@ -774,7 +833,9 @@ test('records: lesson-probe asks nothing of an adopted lesson with its probe res
   const replaced = `${unprobed(LESSON)}- Decision: deferred (unprobed).\n`;
   for (const text of [deferred, replaced]) asksNothing(records(t, { note: 'kaizen:x.md', files: { 'lessons/x.md': text } }));
   const lacking = records(t, { note: 'kaizen:x.md', files: { 'lessons/x.md': unprobed(LESSON).replace('- Cue:', 'Cue:') } });
-  assert.deepEqual(said(lacking), named('lesson-file', 'F02', 'lessons/x.md lacks - Cue:'));
+  assert.deepEqual(said(lacking), named('lesson-probe', 'F03', 'lessons/x.md is adopted without a probe result'));
+  const unlisted = records(t, { note: 'kaizen:x.md', files: { 'lessons/x.md': LESSON.replace('- Probe result:', 'Probe result:') } });
+  assert.deepEqual(said(unlisted), named('lesson-file', 'F02', 'lessons/x.md lacks - Probe result:'));
   assert.equal(said(records(t, { note: 'kaizen:x.md', files: { 'lessons/x.md': `${deferred}- Decision: adopted.\n` } })).length, 1);
 });
 
@@ -798,6 +859,15 @@ test('records: tdd-row names a closed task with no tdd row and gives the command
   const [line, ...others] = stderrLines(r);
   assert.deepEqual(others, []);
   assert.match(line, /^task-close-check: F29 of T1 in '002 - Be\\x24ta' missing: the tdd row: no command is printed, first fix the folder name in '.*002 - Be\\x24ta', which holds a character a shell reads$/);
+
+  // So does a checkout in such a folder.
+  const moved = records(t, { ledger: [] });
+  const checkout = path.join(moved.base, 'Kaizen (2)');
+  for (const folder of ['hooks', 'tools']) fs.cpSync(path.join(repo, folder), path.join(checkout, folder), { recursive: true, filter: kept });
+  moved.guards({ mode: 'enforce' });
+  const there = moved.stop({ script: path.join(checkout, 'hooks', 'task-close-check', 'task-close-check.mjs') });
+  ran(there, 2);
+  assert.match(there.stderr, /missing: the tdd row: no command is printed, first fix the folder name in '.*Kaizen \\x282\\x29\/tools\/metrics\/metrics\.mjs', which holds a character a shell reads/);
 
   // So does an id that no row can be written under.
   const odd = records(t, { rows: [row("a'b")], ledger: [] });

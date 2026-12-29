@@ -209,8 +209,37 @@ test('records: the lesson check refuses an adopted lesson without its probe resu
   assert.deepEqual(of(unprobed), refused('is adopted without a probe result'));
   assert.deepEqual(of(adopted.replace('the same task without it.', 'not run.')), refused('is adopted without a control run'));
   assert.deepEqual(of(`\uFEFF${unprobed.replace('- Control: the same task without it.\n', '').replace(/\n/g, '\r\n')}`), refused('is adopted without a probe result and a control run'));
-  // The lines the file lacks are told first.
-  assert.deepEqual(of(unprobed.replace('- Cue:', 'Cue:')), refused('lacks - Cue:'));
+  // What an adopted lesson has not shown is told before the lines the file lacks.
+  assert.deepEqual(of(unprobed.replace('- Cue:', 'Cue:')), refused('is adopted without a probe result'));
+  assert.deepEqual(of(adopted.replace('- Cue:', 'Cue:')), refused('lacks - Cue:'));
+  // A probe line that is not there is a line the file lacks, unless the control is missing too.
+  const unlisted = adopted.replace('- Probe result: no difference found.\n', '');
+  assert.deepEqual(of(unlisted), refused('lacks - Probe result:'));
+  assert.deepEqual(of(unlisted.replace('- Control: the same task without it.\n', '')), refused('is adopted without a control run'));
+  // The indented lines right below a key are part of its value.
+  const below = (lines) => adopted.replace(' no difference found.', lines);
+  assert.equal(of(below('\n  - before: three.\n  - after: none.'))[0], 0);
+  assert.deepEqual(of(below('\n  - unprobed.')), refused('is adopted without a probe result'));
+  assert.deepEqual(of(adopted.replace(' the same task without it.', '\n  not run.')), refused('is adopted without a control run'));
+  assert.deepEqual(of(below('\n\n  - in another paragraph.')), refused('is adopted without a probe result'));
+  // Only the start of a value decides.
+  assert.deepEqual(of(adopted.replace('no difference found.', 'unprobed, next week.')), refused('is adopted without a probe result'));
+  assert.deepEqual(of(adopted.replace('the same task without it.', 'not run yet.')), refused('is adopted without a control run'));
+  assert.equal(of(adopted.replace('no difference found.', 'better than the unprobed arm.').replace('the same task without it.', 'the task where it was not run.'))[0], 0);
+  assert.equal(of(unprobed.replace('adopted.', 'deferred, to be adopted once probed.'))[0], 0);
+  assert.equal(of(unprobed.replace('adopted.', 'adopted by the owner.'))[0], 1);
+  // A problem is printed before the lessons that pass, and a file name may begin with two dots.
+  const s = setup({
+    log: todo('- 2026-12-15: Lesson: a good lesson file.', '- 2026-12-15: Lesson: a kaizen lesson file.'),
+    routing: table(row('2026-12-15', 'a good lesson file', 'kaizen', 'lessons/..good.md', 'x'), row('2026-12-15', 'a kaizen lesson file', 'kaizen', 'lessons/x.md', 'x')),
+    kaizenFiles: { 'lessons/..good.md': adopted, 'lessons/x.md': unprobed },
+  });
+  assert.deepEqual(check(s).out.split('\n'), [
+    'FAIL 2026-12-15 a kaizen lesson file. | lessons/x.md is adopted without a probe result',
+    'PASS 2026-12-15 a good lesson file. -> kaizen',
+    'LESSONS FAIL 1/2 routed',
+    '',
+  ]);
 });
 
 test('route project: Where must be a non-empty path to an existing file, relative to the item folder', () => {
