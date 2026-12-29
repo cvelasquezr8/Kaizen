@@ -10,6 +10,7 @@ const ITEM = '999 - Example';
 const CHANGED = 'src/total.js';
 const LAUNCHED = 'a1';
 const CALL = 'toolu_example';
+const STATE = 'The total of the example is not shown yet.';
 
 const hookInput = (s, kind, hook_event_name, extra) => {
   s.kind = kind;
@@ -35,8 +36,9 @@ const itemsRoot = (s) => path.join(s.home, 'items');
 const itemFile = (s, name) => path.join(itemsRoot(s), ITEM, name);
 
 const pad = (n) => String(n).padStart(2, '0');
-const today = () => {
+const today = (ahead = 0) => {
   const d = new Date();
+  d.setDate(d.getDate() + ahead);
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 };
 
@@ -72,7 +74,8 @@ function boardEdit(s, kind) {
   const closed = kind === 'due';
   const before = closed ? row('X1 Add the total', 'pending', today()) : row('X2 Show the total', 'pending', today());
   const after = closed ? row('X1 Add the total', 'done', today()) : row('X2 Show the total', 'in progress', today());
-  const others = closed ? [] : [row('X1 Add the total', 'done', '2000-01-01')];
+  // Due also holds a row dated tomorrow: when midnight passes before the stop, one row of the task is still dated today.
+  const others = [row('X1 Add the total', 'done', closed ? today(1) : '2000-01-01')];
   if (!closed) s.write(itemFile(s, path.join('metrics', 'ledger.jsonl')), jsonl([{ kind: 'close', time: '2000-01-01T00:00:00.000Z', task: 'X1' }]));
   const file = itemFile(s, 'STATUS.md');
   s.write(file, ['| Task | State | Updated |', '| --- | --- | --- |', ...others, after, ''].join('\n'));
@@ -98,6 +101,7 @@ export default {
   F32: {
     event: 'SubagentStop',
     removes: 'worker-report',
+    expect: { due: 'deny' },
     files: unchangedEdit,
     // The function is quiet when an auditor stops, so quiet has another agent type than due: by the wiring this hook does
     // not start for it. The reply is the same wrong report, which an auditor may well quote.
@@ -120,6 +124,7 @@ export default {
   F41: {
     event: 'Stop',
     removes: 'task-close-check',
+    expect: { due: 'deny' },
     env: (s) => ({ KAIZEN_ITEMS_ROOT: itemsRoot(s) }),
     input: (kind, s) => {
       boardEdit(s, kind);
@@ -137,6 +142,7 @@ export default {
     event: 'PreToolUse',
     tool: 'Bash',
     removes: 'memcheck-hook',
+    expect: { due: 'allow' },
     // No owner process: the hook then does not list the processes of the machine to look for one.
     env: () => ({ KAIZEN_RAMQUEUE_OWNER_PID: 'none' }),
     // The light command runs a script of the same program as the heavy one.
@@ -145,7 +151,7 @@ export default {
       const runs = runsOf(r, 'memcheck-hook');
       if (s.kind === 'quiet') return queued(s).length > 0 || runs.some((line) => line.queue !== undefined);
       return runs.some((line) => line.session === SESSION && line.queue === 'admitted')
-        && queued(s).some((lease) => lease.session === SESSION && lease.toolUseId === CALL && lease.command === 'npm test' && lease.admittedAt !== null);
+        && queued(s).some((lease) => lease.session === SESSION && lease.toolUseId === CALL && lease.command === 'npm test' && Number.isFinite(lease.admittedAt));
     },
   },
 
@@ -159,6 +165,7 @@ export default {
     event: 'PostToolUse',
     tool: 'Agent',
     removes: 'watchdog-auto-start',
+    expect: { due: 'allow' },
     files: stalledAgent,
     // Seconds: the stall window, the check interval and the wait for the transcript, so that the watch ends by itself.
     env: () => ({ KAIZEN_WATCHDOG_STALL: '1', KAIZEN_WATCHDOG_EVERY: '0.2', KAIZEN_WATCHDOG_WAIT: '1' }),
@@ -181,7 +188,8 @@ export default {
   F58: {
     event: 'UserPromptSubmit',
     removes: 'item-context',
-    files: (s) => s.write(itemFile(s, '00-README.md'), '# Example\n'),
+    expect: { due: 'allow' },
+    files: (s) => s.write(itemFile(s, '00-README.md'), `# Example\n\n## Current state\n\n${STATE}\n`),
     env: (s) => ({ KAIZEN_ITEMS_ROOT: itemsRoot(s) }),
     // Quiet holds the number of the item inside a longer number, and its name inside a longer word.
     input: (kind, s) => hookInput(s, kind, 'UserPromptSubmit', { prompt: kind === 'due' ? 'Continue with item 999.' : 'Raise the limit to 9990 and update the examples.' }),
@@ -190,13 +198,14 @@ export default {
       const rows = readLines(itemFile(s, path.join('metrics', 'ledger.jsonl')));
       if (s.kind === 'quiet') return hook.stdout !== '' || rows.length > 0;
       const context = answerOf(hook ?? {})?.hookSpecificOutput?.additionalContext ?? '';
-      return context.startsWith(`## Item 999 - Example `) && rows.some((line) => line.kind === 'session' && line.id === SESSION);
+      return context.startsWith(`## Item 999 - Example `) && context.includes(STATE) && rows.some((line) => line.kind === 'session' && line.id === SESSION);
     },
   },
 
   F60: {
     event: 'PreCompact',
     removes: 'precompact-nudge',
+    expect: { due: 'allow' },
     // Quiet: the board was saved after its edit; what came later is another file and a read of the board.
     input: (kind, s) => {
       const edit = used('Edit', { file_path: itemFile(s, 'STATUS.md'), old_string: 'pending', new_string: 'done' });
