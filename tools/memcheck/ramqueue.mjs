@@ -23,8 +23,8 @@
 // background lease 30 min, foreground lease 2 h); or a time it holds is in the future (a clock that moved back must not freeze
 // the queue). A waiting suite has no ttl; a held one also ends with its hook process (the suite runner) or 40 min after it was
 // admitted or last renewed. A file that is not a valid ticket (bad JSON, wrong shape, a ttl over the longest lease, a waiter
-// without an integer hookPid) is removed; a file that cannot be read for another reason is skipped and kept (a busy one is read
-// again first, for up to 200 ms per look).
+// or a suite without an integer hookPid) is removed; a file that cannot be read for another reason is skipped and kept (a busy
+// one is read again first, for up to 200 ms per look).
 // Nothing here kills a process. Callers fail open: a queue error must never block work.
 // Test-only environment (read only when KAIZEN_GUARD_TEST=1, as in guard-core): KAIZEN_RAMQUEUE_GRACE_MS (grace),
 // KAIZEN_RAMQUEUE_POLL_MS (poll interval), KAIZEN_RAMQUEUE_OWNER_PID (a pid, or "none"), KAIZEN_MEMCHECK_DEADLINE_MS (a shorter
@@ -205,10 +205,11 @@ const shellLeases = (tickets) => tickets.filter((t) => t.admittedAt != null && S
 const sessionBusy = (tickets, t, now) => Boolean(t.session) && SHELL_TOOLS.has(t.tool)
   && shellLeases(tickets).some((l) => l.session === t.session && now - l.admittedAt < (l.background ? RECENT_LEASE_MS : FOREGROUND_BLOCK_MS));
 
-// Pure: the memory held back for jobs admitted too recently to show in a measurement.
-export const reservedGb = (tickets, now) => shellLeases(tickets)
-  .filter((l) => now - l.admittedAt < RECENT_LEASE_MS)
-  .reduce((sum, l) => sum + l.needGb, 0);
+// Pure: the memory held back for jobs admitted too recently to show in a measurement: the shell leases, and a held suite whatever
+// its tool.
+export const reservedGb = (tickets, now) => tickets
+  .filter((t) => t.admittedAt != null && (isSuite(t) || SHELL_TOOLS.has(t.tool)) && now - t.admittedAt < RECENT_LEASE_MS)
+  .reduce((sum, t) => sum + t.needGb, 0);
 
 // Pure: a reading judged with the reservation taken off the exact free amount (freeGb is rounded for the messages: 11.96 GB shows
 // as 12). measuredOk keeps the verdict on the measurement alone: memory held back for a job that just started refuses an admission
@@ -323,11 +324,12 @@ function breakIfStale(lock, staleMs, beforeBreak) {
 
 const ticketFile = (dir, id) => path.join(dir, `${id}.json`);
 const finite = (n) => Number.isFinite(n);
-// A ticket this module could have written: a ttl no longer than the longest lease, an integer hookPid while waiting.
+// A ticket this module could have written: a ttl no longer than the longest lease, an integer hookPid while waiting and, for a
+// suite, admitted too.
 const validTicket = (t, id) => t && typeof t === 'object' && !Array.isArray(t) && t.id === id
   && finite(t.enqueuedAt) && finite(t.needGb) && finite(t.ttlMs) && t.ttlMs > 0 && t.ttlMs <= TTL_FOREGROUND_MS
   && (t.admittedAt == null || finite(t.admittedAt)) && (t.heartbeatAt == null || finite(t.heartbeatAt))
-  && (t.admittedAt != null || Number.isInteger(t.hookPid));
+  && ((t.admittedAt != null && !isSuite(t)) || Number.isInteger(t.hookPid));
 
 export function writeAtomic(file, data) {
   const tmp = `${file}.${process.pid}.tmp`;
@@ -528,19 +530,23 @@ export function release(toolUseId, { dir = queueDir(), now = Date.now, isAlive =
 // For a caller that keeps one lease over several jobs: may it serve the next one? Judged in one step under the lock, so no
 // admission comes in between; reading is a measurement taken just before. null: it may, and a lease older than a minute is renewed
 // (admitted now), so the memory held back for it, the hold on its session and its ttl start again. Otherwise { why, reading? }, with
-// why lost | paused | memory | waiter (another session has been waiting for longer than waiterLimitMs; with none given, as for a
-// suite, nobody's wait ends the lease). A suite that stopped counting is no such waiter: the others step over it.
+// why lost | paused | suite | memory | waiter (another session has been waiting for longer than waiterLimitMs; with none given, as
+// for a suite, nobody's wait ends the lease). The next job is new work: an ordinary lease that a suite keeps out ends (why suite,
+// with that ticket in by). No other ticket ends the lease of a suite, and no suite is a waiter here.
 export function keepLease(id, reading, { waiterLimitMs, dir = queueDir(), now = Date.now, isAlive = pidAlive } = {}) {
   return withLock(dir, () => {
     const at = now();
     const tickets = pruned(dir, at, isAlive);
     const mine = tickets.find((t) => t.id === id && t.admittedAt != null);
     if (!mine) return { why: 'lost' };
-    if (pauseOf(turnsOf(dir, at), mine.session)) return { why: 'paused' };
+    const turns = turnsOf(dir, at);
+    if (pauseOf(turns, mine.session)) return { why: 'paused' };
+    const by = isSuite(mine) ? null : keptOutBy(suiteTurn(tickets, turns, at), mine, turns, at);
+    if (by) return { why: 'suite', by };
     const judged = withReservation(reading, mine.needGb, reservedGb(tickets.filter((t) => t !== mine), at));
     if (!judged.ok) return { why: 'memory', reading: judged };
     const theirs = (t) => !mine.session || t.session !== mine.session; // tickets without a session id are not one session
-    if (waitingOf(tickets).some((t) => theirs(t) && !steppedOver(t, at) && at - t.enqueuedAt > waiterLimitMs)) return { why: 'waiter' };
+    if (waitingOf(tickets).some((t) => theirs(t) && !isSuite(t) && at - t.enqueuedAt > waiterLimitMs)) return { why: 'waiter' };
     if (at - mine.admittedAt > RENEW_AFTER_MS) writeAtomic(ticketFile(dir, id), { ...mine, admittedAt: at });
     return null;
   });

@@ -1679,6 +1679,19 @@ test('suite turn: --only, --list and a run that exits 2 ask for no turn, and a r
   assert.equal(queued(e).filter((q) => q.suite).length, 1);
   held.end();
   assert.equal((await s.done).code, 0);
+
+  // a run that holds its lease gives it back before the next file to the suite of another session, and goes on when it ends
+  const two = between(TICKET_OF('full', "session: 'other', suite: true, enqueuedAt: Date.now(), admittedAt: Date.now()"));
+  const e2 = env();
+  const p = start(t, ['--root', two, '--only', '**'], e2);
+  await p.until('waiting b.test.mjs: suite turn taken by a full run');
+  assert.equal(noted(two).length, 1, 'b.test.mjs started beside the suite');
+  fs.rmSync(path.join(queueOf(e2), 'full.json'));
+  const went = await p.done;
+  assert.equal(went.code, 0, went.out);
+  assert.ok(went.out.split(/\r?\n/).includes('new turn for b.test.mjs: suite turn taken by a full run'), went.out);
+  assert.equal(noted(two).length, 2, went.out);
+  assert.deepEqual(ticketsIn(e2.KAIZEN_GUARD_HOME), []);
 });
 
 test('suite turn: a queue that cannot be used does not stop the run, which asks again before the next file', () => {

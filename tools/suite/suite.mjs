@@ -4,8 +4,8 @@
 // keeps the lease for all the test files: a new turn for each one spaces them by the admission grace and puts each at the back of the
 // queue. A full run (no --only) takes the suite turn of that queue before its first check and holds it to its end; a run with --only
 // takes an ordinary place before its first test file. Before each later file the lease is given back, and a new turn awaited, when it
-// is gone, its session is paused or memory no longer covers the need, and, with --only, when another session has waited too long; an
-// older lease that goes on is renewed, so it protects like a new one. A test file that fails is run once more, alone, after all first
+// is gone, its session is paused or memory no longer covers the need, and, with --only, when a full suite wants the machine or another
+// session has waited too long; an older lease that goes on is renewed, so it protects like a new one. A test file that fails is run once more, alone, after all first
 // runs: passing then makes it a flake, not a failure.
 // Usage: node suite.mjs [--root <dir>] [--only <glob>] [--list] [--timeout <seconds>] [--jobs <n>]
 // Exit: 0 no check and no test file failed (a flake alone included), 1 one failed, 2 bad arguments, a --test option in NODE_OPTIONS
@@ -141,6 +141,7 @@ const reasonOf = (r, needGb) => ({
   memory: `memory is low (${r.reading?.freeGb} GB free, needs ${needGb} GB${r.reading?.reservedGb ? `, ${r.reading.reservedGb} GB reserved for new jobs` : ''})`,
   paused: 'the session coordinator paused this session',
   lost: 'the lease is no longer in the queue',
+  suite: 'suite turn taken by a full run', // a run with --only: a full run has its own line
   waiter: `another session has waited more than ${WAITER_LIMIT_MS / 1000} s`,
   gone: 'the waiting ticket was pruned, queuing again',
 }[r.why] ?? r.why);
