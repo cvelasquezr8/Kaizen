@@ -84,6 +84,36 @@ function gitCommitExists(repos, hash) {
   return repos.some((repo) => spawnSync('git', ['-C', repo, 'cat-file', '-e', `${hash}^{commit}`], { stdio: 'ignore' }).status === 0);
 }
 
+// An absolute path as an item writes it, read up to its first space. It opens at the start of a line or behind a space, a
+// quote, a bracket or a table pipe, markdown marks aside, so the tail of a URL or of a share path is no path of its own.
+// A share path itself does not match: Windows git refuses a repository there, and looking it up is slow.
+const WRITTEN_PATH = /(?<=(?:^|[\s`"'“‘«(\[{<|])[*_~]*)(?:[A-Za-z]:[\\/]|\/(?![\\/]))[^\s`"'”’»()\[\]{}<>|*]*/g;
+// Only the paths of this host: resolved on the other one, a path reads as relative to the current folder.
+const HOST_PATH = process.platform === 'win32' ? /^[A-Za-z]:/ : /^\//;
+
+// The repositories an item's commits are looked up in when none is named. The code of an item can live outside `base`,
+// where every real commit of it would read as no commit, so each path written in its STATUS.md or 00-README.md adds the
+// repository that holds it: the path or its nearest ancestor with a `.git` entry (a file in a worktree).
+export function itemRepos(itemDir, boardText, base) {
+  const text = `${boardText}\n${readText(path.join(itemDir, '00-README.md')) ?? ''}`;
+  const walked = new Map();
+  const repoOf = (dir) => {
+    if (!walked.has(dir)) {
+      const up = path.dirname(dir);
+      walked.set(dir, fs.existsSync(path.join(dir, '.git')) ? dir : up === dir ? null : repoOf(up));
+    }
+    return walked.get(dir);
+  };
+  const key = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+  const repos = new Map([[key(base), base]]);
+  for (const [written] of text.matchAll(WRITTEN_PATH)) {
+    if (!HOST_PATH.test(written)) continue;
+    const repo = repoOf(path.resolve(written.replace(/[.,;:!?]+$/, '')));
+    if (repo && !repos.has(key(repo))) repos.set(key(repo), repo);
+  }
+  return [...repos.values()];
+}
+
 // What the metrics rule can go by in this item: its baseline, or why there is none to use. The file counts only when the
 // last baseline row of the ledger holds the same values, since whoever the rule checks can edit it. Nothing is written.
 function metricsRule(itemDir, records, errors) {
@@ -248,7 +278,10 @@ export const PROMISES = [
       const m = latest(ctx, row.id, KINDS.measure);
       if (typeof m?.reported === 'number') return hit(VERIFIED, `ledger:${m.n} reported=${m.reported}`, [m.n, m.reported]);
       const l = logOf(ctx, row.id).find((x) => /\d+ reported/i.test(x.l));
-      return l ? hit(VERIFIED, `TODO.md:${l.n}`, [l.n, l.l]) : hit(MISSING, 'no audit or finding row and no count in the Log', []);
+      if (l) return hit(VERIFIED, `TODO.md:${l.n}`, [l.n, l.l]);
+      // A count written only in the task's own board row is a count all the same.
+      const own = /(\d+) reported/i.exec(row.text);
+      return own ? hit(VERIFIED, `board:${row.line}`, [Number(own[1])]) : hit(MISSING, 'no audit or finding row and no count in the Log or the board row', []);
     } },
   { id: 'lesson', ruled: true, label: 'lesson recorded, or none with a reason', question: 'Why did this task leave no lesson, not even "none"?',
     check(row, ctx) {
@@ -445,14 +478,16 @@ export function boardRows(percents, date, reportName, leads = [], methodItem = f
   return rows;
 }
 
-// `where` can carry free text from a ledger: a pipe or a line break in it would break the table of the report.
-const cellOf = (v) => (v.verdict === MISSING ? `${MISSING} ${v.where}` : `${v.verdict} ${v.where}`).replace(/\|/g, '/').replace(/\s+/g, ' ');
+// Free text in a table cell: a pipe or a line break in it would break the table of the report. `where` can carry such
+// text from a ledger.
+const cellText = (s) => s.replace(/\|/g, '/').replace(/\s+/g, ' ');
+const cellOf = (v) => cellText(v.verdict === MISSING ? `${MISSING} ${v.where}` : `${v.verdict} ${v.where}`);
 
 // `--since` reads a row's date from its last cell, so a new done row with none there is never a new close. The run
 // says how many it left out.
 export const undatedNote = (n) => `${n === 1 ? '1 done row holds no date in its last cell and was' : `${n} done rows hold no date in their last cell and were`} left out of the new closes by \`--since\`.`;
 
-export function buildReport({ date, seed, item, counts, sample, verdicts, percents, leads, window, rows, reportName, skippedIds, repeatedIds = 0, undated = 0, unjudged, methodItem = false }) {
+export function buildReport({ date, seed, item, counts, sample, verdicts, percents, leads, window, rows, reportName, skippedIds, repeatedIds = 0, undated = 0, unjudged, methodItem = false, repos = [] }) {
   const low = percents.filter(isLow);
   const ruled = PROMISES.filter((p) => p.ruled).map((p) => p.id);
   const lines = [
@@ -465,6 +500,7 @@ export function buildReport({ date, seed, item, counts, sample, verdicts, percen
     `| Date | ${date} |`,
     `| Seed | ${seed} |`,
     `| Item | ${item} |`,
+    `| Repositories | ${cellText(repos.join(', '))} |`,
     `| Population | ${counts.fresh + counts.returned} closed tasks (${counts.fresh} new, ${counts.returned} back after a change) |`,
     `| Sample | ${sample.length}: ${PER_BLOCK} of every ${BLOCK} in board order |`,
     `| Replay | \`node tools/surprise-audit/surprise-audit.mjs sample --item <item> --replay ${reportName}\` |`,
