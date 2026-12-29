@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { coreUpdate } from './install.mjs';
-import { S, E, BAD, tmp, sha, read, write, fakeRoot, sharedRoot, profile, cli, stamp, snap, without, yes, manifestOf, OWNER, overlay, withOverlay, uninstallYes, makeStep, registerCleanup } from './install-fixture.mjs';
+import { atHome, S, E, BAD, tmp, sha, read, write, fakeRoot, sharedRoot, profile, cli, stamp, snap, without, yes, manifestOf, OWNER, overlay, withOverlay, uninstallYes, makeStep, registerCleanup } from './install-fixture.mjs';
 
 registerCleanup(after);
 const step = makeStep((url) => import(url));
@@ -112,9 +112,10 @@ test('[overlay] uninstall deletes a CLAUDE.md the install created, and keeps an 
   assert.ok(read(`${target}/kaizen/backups/${stamp(5)}/CLAUDE.md`).endsWith('added by the owner\r\n'));
 });
 
-test('[overlay] a rerun without --overlay refreshes only the core block and leaves the overlay files and their records', async () => {
+test('[overlay] a rerun without --overlay of an unchanged overlay writes only CLAUDE.md for a new core and keeps the overlay files and their records', async () => {
   const root = fakeRoot();
   const { home, target } = profile();
+  atHome(home);
   const dir = overlay();
   assert.equal((await step(root, withOverlay(target, dir), 0)).code, 0);
   const abs = manifestOf(target).overlay;
@@ -129,7 +130,7 @@ test('[overlay] a rerun without --overlay refreshes only the core block and leav
   write(`${root}/CORE.md`, `${read(`${root}/CORE.md`)}extra core line\r\n`);
   const r = await step(root, yes(target), 6);
   assert.equal(r.code, 0, r.out + r.err);
-  assert.match(r.out, /^core refreshed$/m);
+  assert.match(r.out, /^core from overlay$/m);
   assert.doesNotMatch(r.out, /^remove /m);
   const claude = read(`${target}/CLAUDE.md`);
   assert.ok(claude.startsWith(`${OWNER}\r\n${S}`) && claude.includes('extra core line'));
@@ -204,7 +205,8 @@ test('[overlay] an about-me.md recorded by an earlier install is handled like an
 test('[overlay] an about-me.md recorded by an earlier overlay install is handled on a rerun without --overlay', async () => {
   for (const edited of [false, true]) {
     const root = sharedRoot();
-    const { target } = profile();
+    const { home, target } = profile();
+    atHome(home);
     assert.equal((await step(root, withOverlay(target, overlay()), 0)).code, 0);
     const text = 'about me from an earlier install\r\n';
     write(`${target}/about-me.md`, text);
@@ -320,7 +322,8 @@ test('[overlay F2] a CLAUDE.md that plain created and nobody touched is deleted 
 
 test('[overlay F3] a plain rerun keeps the overlay record when the owner deleted the core block', async () => {
   const root = sharedRoot();
-  const { target } = profile();
+  const { home, target } = profile();
+  atHome(home);
   write(`${target}/CLAUDE.md`, 'ORIGINAL\r\n');
   assert.equal((await step(root, withOverlay(target, overlay()), 0)).code, 0);
   const text = read(`${target}/CLAUDE.md`);
@@ -334,7 +337,8 @@ test('[overlay F3] a plain rerun keeps the overlay record when the owner deleted
 
 test('[overlay F3] a plain rerun keeps the overlay record when the owner deleted CLAUDE.md', async () => {
   const root = sharedRoot();
-  const { target } = profile();
+  const { home, target } = profile();
+  atHome(home);
   write(`${target}/CLAUDE.md`, 'ORIGINAL\r\n');
   assert.equal((await step(root, withOverlay(target, overlay()), 0)).code, 0);
   fs.rmSync(`${target}/CLAUDE.md`);

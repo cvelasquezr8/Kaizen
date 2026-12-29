@@ -139,7 +139,7 @@ test('fresh install writes every owned file, the manifest, the core block and th
   const settings = json(`${target}/settings.json`);
   assert.equal(settings.theme, 'dark');
   assert.deepEqual(settings.hooks.Stop[0], SETTINGS.hooks.Stop[0]);
-  assert.deepEqual(m.hooks.map((h) => h.event).sort(), ['InstructionsLoaded', 'PostToolUse', 'PostToolUse', 'PostToolUseFailure', 'PreCompact', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'SessionEnd', 'Stop', 'SubagentStop', 'SubagentStop', 'UserPromptSubmit']);
+  assert.deepEqual(m.hooks.map((h) => h.event).sort(), ['InstructionsLoaded', 'PostToolUse', 'PostToolUse', 'PostToolUseFailure', 'PreCompact', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'SessionEnd', 'SessionStart', 'Stop', 'SubagentStop', 'SubagentStop', 'UserPromptSubmit']);
   for (const h of m.hooks) {
     assert.ok(h.command.includes(`${target}/kaizen/hooks/`) && !h.command.includes('<KAIZEN_HOME>'));
     assert.ok(settings.hooks[h.event].some((g) => g.hooks.some((x) => x.command === h.command)));
@@ -422,4 +422,74 @@ test('uninstall removes only the hooks the manifest recorded and reports a backu
   assert.match(r.out, /^restore skipped, skills\/tdd\/SKILL\.md in use$/m);
   assert.equal(read(`${target}/skills/tdd/SKILL.md`), 'edited after install\r\n');
   assert.deepEqual(json(`${target}/settings.json`), { hooks: { Stop: [{ hooks: [{ type: 'command', command: 'echo later' }] }] } });
+});
+
+// ---- git variables of the caller ----
+test('GIT_ variables of the caller do not point the install at another repository, and GIT_CONFIG ones stay', () => {
+  const clean = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k)));
+  const git = (dir, ...args) => {
+    const r = spawnSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', '-c', `core.hooksPath=${tmp()}`, ...args], { encoding: 'utf8', env: clean });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout.trim();
+  };
+  const repo = (dir, message) => { git(dir, 'init', '-q'); git(dir, 'commit', '-q', '--allow-empty', '-m', message); return git(dir, 'rev-parse', 'HEAD'); };
+  const root = fakeRoot();
+  const other = tmp();
+  const mine = repo(root, 'the clone the installer runs from');
+  const theirs = repo(other, 'a made-up other repository');
+  // What a session started from a git hook hands down, in the case git itself writes and in another one.
+  for (const [dirName, treeName] of [['GIT_DIR', 'GIT_WORK_TREE'], ...(process.platform === 'win32' ? [['Git_Dir', 'git_work_tree']] : [])]) {
+    const { target } = profile();
+    const env = { ...clean, [dirName]: `${other}/.git`, [treeName]: other, GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.abbrev', GIT_CONFIG_VALUE_0: '12' };
+    const r = spawnSync(process.execPath, [`${root}/tools/install/install.mjs`, '--target', target, '--no-tools', '--yes'], { encoding: 'utf8', cwd: root, env });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    const { version } = json(`${target}/kaizen/manifest.json`);
+    assert.ok(!theirs.startsWith(version), `${dirName}: the manifest holds the commit of the other repository`);
+    // Twelve characters: the configuration handed down through GIT_CONFIG_* still reached git.
+    assert.equal(version, mine.slice(0, 12), dirName);
+  }
+});
+
+// ---- a file where a folder is needed ----
+test('a file where the plan needs a folder stops it before any write and names both, and uninstall is not blocked', async () => {
+  const root = sharedRoot();
+  const cases = [
+    [(t) => write(`${t}/skills`, 'mine\r\n'), /^skills is a file, so skills\/.+ cannot be written, stopped$/],
+    [(t) => { write(`${t}/CLAUDE.md`, 'mine\r\n'); write(`${t}/kaizen/backups`, 'mine\r\n'); }, /^kaizen\/backups is a file, so kaizen\/backups\/\S+ cannot be written, stopped$/],
+    [(t) => write(`${t}/kaizen`, 'mine\r\n'), /^kaizen is a file, so kaizen\/.+ cannot be written, stopped$/],
+    [(t) => write(t, 'mine\r\n'), /^the target is a file, so .+ cannot be written, stopped$/],
+  ];
+  for (const [make, message] of cases) {
+    const { home, target } = profile();
+    make(target);
+    const before = snap(home, true);
+    for (const mode of [['--yes'], ['--plan'], []]) {
+      const r = await step(root, ['--target', target, '--no-tools', ...mode], 0);
+      assert.equal(r.code, 1, `${mode}: ${r.out}${r.err}`);
+      assert.match(r.out, message);
+    }
+    assert.deepEqual(snap(home, true), before);
+  }
+
+  // A level that cannot be looked at stops the run too: it is not taken for an absent one.
+  const unseen = profile();
+  const statSync = fs.statSync;
+  fs.statSync = (p, ...rest) => {
+    if (String(p).replace(/\\/g, '/') === unseen.target) throw Object.assign(new Error('EACCES: injected stat'), { code: 'EACCES' });
+    return statSync(p, ...rest);
+  };
+  try {
+    const r = await step(root, ['--target', unseen.target, '--no-tools', '--yes'], 0);
+    assert.equal(r.code, 1, r.out + r.err);
+    assert.match(r.err, /EACCES: injected stat/);
+  } finally { fs.statSync = statSync; }
+  assert.deepEqual(snap(unseen.home), {});
+
+  const { target } = profile();
+  assert.equal((await step(root, ['--target', target, '--yes'], 0)).code, 0);
+  fs.rmSync(`${target}/agents`, { recursive: true });
+  write(`${target}/agents`, 'mine\r\n');
+  const u = await step(root, ['--target', target, '--uninstall', '--yes'], 5);
+  assert.equal(u.code, 0, u.out + u.err);
+  assert.equal(read(`${target}/agents`), 'mine\r\n');
 });

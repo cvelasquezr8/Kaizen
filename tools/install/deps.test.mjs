@@ -188,6 +188,17 @@ test('overlay accepts add skip and values, and no file means the default selecti
   assert.deepEqual(deps.readLocal(overlayDir(local), manifest), local);
   assert.deepEqual(deps.readLocal(overlayDir(), manifest), { add: [], skip: [], values: {} });
 });
+test('overlay a deps.local.json that cannot be read says so with its code', () => {
+  const dir = overlayDir({ skip: [] });
+  const real = fs.readFileSync;
+  fs.readFileSync = (file, ...rest) => {
+    if (path.resolve(String(file)) === path.resolve(dir, 'deps.local.json')) throw Object.assign(new Error('injected'), { code: 'EACCES' });
+    return real(file, ...rest);
+  };
+  try {
+    assert.throws(() => deps.readLocal(dir, manifest), /^Error: deps\.local\.json: cannot be read \(EACCES\)$/);
+  } finally { fs.readFileSync = real; }
+});
 test('overlay an unknown tool name stops', () => {
   stops({ add: ['nope'] }, /unknown tool name nope/);
   stops({ values: { nope: { a: 'b' } } }, /unknown tool name nope/);
@@ -1155,40 +1166,114 @@ test('release destination hard link is refused and the other name keeps its cont
 // ---- what the installed scripts import ----
 // The installer copies skills, agents, hooks and tools, so a script that imports from another folder of the repository starts
 // there and not in an install.
-// Copied, but it needs the repository: only the `import()` of metrics.mjs, which first checks it can run, may load it.
-const REPO_ONLY = new Set(['kaizen/tools/metrics/week.mjs']);
-const GUARDED_CALLER = 'kaizen/tools/metrics/metrics.mjs';
+// Copied, but they need the repository. week.mjs comes with the rest of tools/; the two daily scripts too, and they run from the
+// checkout only, by design (the hook, the installer and the README start them there), so what they load from checks/ is there.
+// No installed script may import them, except the guarded loads below.
+const REPO_ONLY = new Set(['kaizen/tools/metrics/week.mjs', 'kaizen/tools/daily/daily.mjs', 'kaizen/tools/daily/health-jobs.mjs']);
+// The `import()` loads let through, by caller and by target. Each caller loads them only when it can run them, or says that it
+// cannot: metrics.mjs checks first, and the installer reports the daily result it could not write.
+const GUARDED = new Map([
+  ['kaizen/tools/metrics/metrics.mjs', ['kaizen/tools/metrics/week.mjs']],
+  ['kaizen/tools/install/install.mjs', ['kaizen/tools/daily/health-jobs.mjs', 'kaizen/checks/schedule.mjs']],
+]);
 // The relative specifiers of a module: group 1 and 2 are static imports and re-exports, group 3 is `import()`.
 const IMPORTS = /^[ \t]*(?:import|export)\b[^'"`;()=]*?\bfrom\s*['"](\.[^'"]+)['"]|^[ \t]*import\s*['"](\.[^'"]+)['"]|\bimport\s*\(\s*['"`](\.[^'"`]+)['"`]/gm;
 
-test('installed scripts import only files the installer copies', () => {
+function installedProfile() {
   const t = `${tmp()}/profile`;
   const r = install(['--yes', '--no-tools', '--target', t]);
   assert.equal(r.code, 0, r.text);
-  // Every installed script a hook, a skill or a printed command can start, then everything those load.
-  const queue = fs.readdirSync(t, { recursive: true }).map((f) => f.replace(/\\/g, '/'))
-    .filter((f) => f.endsWith('.mjs') && !f.endsWith('.test.mjs') && !REPO_ONLY.has(f));
+  return t;
+}
+const installedScripts = (t) => fs.readdirSync(t, { recursive: true }).map((f) => f.replace(/\\/g, '/')).filter((f) => f.endsWith('.mjs') && !f.endsWith('.test.mjs'));
+
+// Every installed script a hook, a skill or a printed command can start, then everything those load.
+function walkImports(t) {
+  const queue = installedScripts(t).filter((f) => !REPO_ONLY.has(f));
   const seen = new Set(queue);
   const missing = [];
   for (const from of queue) {
     for (const [, named, bare, dynamic] of read(`${t}/${from}`).matchAll(IMPORTS)) {
       const to = path.posix.join(path.posix.dirname(from), named ?? bare ?? dynamic);
-      if (dynamic && from === GUARDED_CALLER && REPO_ONLY.has(to)) continue;
-      if (!fs.existsSync(`${t}/${to}`)) missing.push(`${from} imports ${to}`);
+      if (dynamic && GUARDED.get(from)?.includes(to)) continue;
+      if (REPO_ONLY.has(to)) missing.push(`${from} imports ${to}, which runs from the checkout only`);
+      else if (!fs.existsSync(`${t}/${to}`)) missing.push(`${from} imports ${to}`);
       else if (!seen.has(to)) { seen.add(to); queue.push(to); }
     }
   }
+  return { seen, missing };
+}
+
+test('installed scripts import only files the installer copies', () => {
+  const { seen, missing } = walkImports(installedProfile());
   assert.ok(seen.has('kaizen/tools/metrics/metrics.mjs') && seen.has('kaizen/hooks/lib/board-rows.mjs'), 'the walk saw the installed scripts');
   assert.deepEqual(missing, []);
 });
 
 // The walk above reads literal specifiers at the start of a line; a load it cannot read would pass unseen.
 const UNREAD = /\bcreateRequire\b|\brequire\(|\bimport\s*\((?!\s*['"`])|;[ \t]*import\b[^;]*['"]\./;
+// The computed loads let through, one occurrence in the file that has it; any other, there too, is named. The start hook reads
+// checks/schedule.mjs of the checkout KAIZEN_ROOT names, and the runner of the function cases reads the case files of a folder,
+// from the checkout only: neither path can be a literal.
+const CHECKOUT_LOADS = {
+  'kaizen/hooks/daily-start/daily-start.mjs': 'await import(pathToFileURL(file).href)',
+  'kaizen/tools/function-tests/function-tests.mjs': 'await import(pathToFileURL(path.join(casesDir, file)).href)',
+};
+const unreadLoads = (t) => installedScripts(t).filter((f) => UNREAD.test(read(`${t}/${f}`).replace(CHECKOUT_LOADS[f] ?? '', ''))).sort();
+
 test('installed scripts load files only in a form the import walk reads', () => {
-  const t = `${tmp()}/profile`;
-  const r = install(['--yes', '--no-tools', '--target', t]);
-  assert.equal(r.code, 0, r.text);
-  const files = fs.readdirSync(t, { recursive: true }).map((f) => f.replace(/\\/g, '/')).filter((f) => f.endsWith('.mjs') && !f.endsWith('.test.mjs'));
-  assert.ok(files.length > 50, 'the installed scripts were read');
-  assert.deepEqual(files.filter((f) => UNREAD.test(read(`${t}/${f}`))), []);
+  const t = installedProfile();
+  assert.ok(installedScripts(t).length > 50, 'the installed scripts were read');
+  assert.deepEqual(unreadLoads(t), []);
+});
+
+// Runs check with the line added to one installed script, then puts the script back.
+function planted(t, file, line, check) {
+  const before = read(`${t}/${file}`);
+  write(`${t}/${file}`, `${before}\n${line}\n`);
+  try { check(); } finally { write(`${t}/${file}`, before); }
+}
+const [START_HOOK, CASE_RUNNER] = Object.keys(CHECKOUT_LOADS);
+
+test('installed scripts: the only computed loads let through are the one of the start hook and the one of the case runner', () => {
+  const t = installedProfile();
+  const cases = [
+    [START_HOOK, 'await import(somewhere);'],
+    [START_HOOK, 'await import(pathToFileURL(file).href);'],
+    [START_HOOK, 'createRequire(import.meta.url);'],
+    [CASE_RUNNER, 'await import(somewhere);'],
+    [CASE_RUNNER, CHECKOUT_LOADS[CASE_RUNNER]],
+    [CASE_RUNNER, CHECKOUT_LOADS[START_HOOK]],
+    ['kaizen/tools/daily/backup-job.mjs', 'await import(pathToFileURL(file).href);'],
+    ['kaizen/hooks/lib/board-rows.mjs', 'await import(somewhere);'],
+  ];
+  for (const [file, line] of cases) planted(t, file, line, () => assert.deepEqual(unreadLoads(t), [file], `${file}: ${line}`));
+});
+
+test('installed scripts: a guarded load is let through only as an import() by its own caller', () => {
+  const t = installedProfile();
+  const installer = 'kaizen/tools/install/install.mjs';
+  const other = 'kaizen/tools/daily/backup-job.mjs';
+  const only = ', which runs from the checkout only';
+  const cases = [
+    [installer, "import '../daily/health-jobs.mjs';", 'kaizen/tools/daily/health-jobs.mjs' + only],
+    [installer, "await import('../daily/daily.mjs');", 'kaizen/tools/daily/daily.mjs' + only],
+    [installer, "await import('../metrics/week.mjs');", 'kaizen/tools/metrics/week.mjs' + only],
+    [installer, "import '../../checks/schedule.mjs';", 'kaizen/checks/schedule.mjs'],
+    [installer, "await import('../../checks/doctor.mjs');", 'kaizen/checks/doctor.mjs'],
+    [other, "await import('./health-jobs.mjs');", 'kaizen/tools/daily/health-jobs.mjs' + only],
+    [other, "await import('../../checks/schedule.mjs');", 'kaizen/checks/schedule.mjs'],
+    ['kaizen/tools/metrics/metrics.mjs', "await import('../daily/health-jobs.mjs');", 'kaizen/tools/daily/health-jobs.mjs' + only],
+  ];
+  for (const [from, line, named] of cases) planted(t, from, line, () => assert.deepEqual(walkImports(t).missing, [`${from} imports ${named}`], `${from}: ${line}`));
+});
+
+test('installed scripts: an import of a script that runs from the checkout only is named', () => {
+  const t = installedProfile();
+  const from = 'kaizen/tools/daily/backup-job.mjs';
+  for (const to of ['daily.mjs', 'health-jobs.mjs']) {
+    for (const line of [`import './${to}';`, `await import('./${to}');`]) {
+      planted(t, from, line, () => assert.deepEqual(walkImports(t).missing, [`${from} imports kaizen/tools/daily/${to}, which runs from the checkout only`], line));
+    }
+  }
 });

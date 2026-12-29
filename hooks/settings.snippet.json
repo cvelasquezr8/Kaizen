@@ -119,6 +119,13 @@
         ]
       }
     ],
+    "SessionStart": [
+      {
+        "hooks": [
+          { "type": "command", "command": "node \"<KAIZEN_HOME>/hooks/daily-start/daily-start.mjs\"", "timeout": 10 }
+        ]
+      }
+    ],
     "InstructionsLoaded": [
       {
         "hooks": [
