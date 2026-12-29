@@ -27,6 +27,7 @@ const WINDOWS = process.platform === 'win32';
 // A failure of the job, with the words its result carries.
 class Refused extends Error {}
 
+const restoreDir = () => path.join(os.tmpdir(), RESTORE);
 const storeDir = (home) => path.resolve(process.env.ENGRAM_DATA_DIR?.trim() || path.join(home, '.engram'));
 const readJson = (file) => JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
 
@@ -51,6 +52,12 @@ function realPath(p) {
   return path.join(fs.existsSync(head) ? fs.realpathSync.native(head) : head, ...tail);
 }
 
+// Whether child is parent or lies inside it, by the text of the two paths.
+function under(child, parent) {
+  const rel = path.relative(parent, child);
+  return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
 // Which file or folder the system says this is, or null when there is none or it has no number.
 function identity(p) {
   let s;
@@ -65,8 +72,7 @@ function identity(p) {
 // another name for the same folder (a share name of a local folder, a mount).
 export function inside(child, parent) {
   const text = (p) => (WINDOWS ? realPath(p).toLowerCase() : realPath(p));
-  const rel = path.relative(text(parent), text(child));
-  if (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)) return true;
+  if (under(text(child), text(parent))) return true;
   const wanted = identity(parent);
   if (wanted === null) return false;
   for (let head = realPath(child); ; head = path.dirname(head)) {
@@ -86,6 +92,8 @@ function folderProblem(value, store) {
   if (!path.isAbsolute(value) || (WINDOWS && path.parse(value).root.length < 2)) return `${value} is not a full path`;
   try {
     if (inside(value, store)) return `${value} is inside the store`;
+    // The words of the run, which removes that folder.
+    if (inside(value, restoreDir())) return `${restoreDir()} holds the store or the backup folder`;
     let head = path.resolve(value);
     while (!lstatOrNull(head) && path.dirname(head) !== head) head = path.dirname(head);
     if (!fs.statSync(head).isDirectory()) return `${head} is not a folder`;
@@ -128,7 +136,7 @@ function marked(dir) {
         continue;
       }
       const createdAt = Date.parse(manifest?.createdAt);
-      if (found.isFile() && Number.isFinite(createdAt)) lists[kind].push({ file, mark, createdAt, sha256: said.sha256 });
+      if (found.isFile() && Number.isFinite(createdAt)) lists[kind].push({ file, mark, createdAt, sha256: said.sha256, size: found.size });
     } catch (e) {
       // What cannot be read does not count. A file with damaged text has no code, and one that is gone is not there.
       if (e.code && e.code !== 'ENOENT' && e.code !== 'ENOTDIR') lists.unread ??= { mark: name, code: e.code };
@@ -157,40 +165,47 @@ export function expired(backups, now) {
   return newestFirst.slice(KEEP_NEWEST).filter((b) => month(b.createdAt) < oldestMonth || first.get(month(b.createdAt)) !== b);
 }
 
-// The backup first and its mark last: a run that stops in the middle leaves the mark, and a later run finishes. Returns the
-// path that could not be removed, or null.
-function remove({ file, mark }) {
-  for (const target of [file, `${file}.manifest.json`, mark]) {
+// The backup first and its mark last: a run that stops in the middle leaves the mark, and a later run finishes. That one is
+// `half`: the backup was already gone, so whatever is at its name now is left alone. Returns the path that could not be
+// removed, or null.
+function remove({ file, mark }, half) {
+  for (const target of [...(half ? [] : [file]), `${file}.manifest.json`, mark]) {
     try { fs.rmSync(target, { force: true }); } catch { return target; }
   }
   return null;
 }
 
 // After an ok run every rule applies; after a failed one no proven backup is removed. `made` is the backup of this run, which
-// stays whatever its date says.
+// stays whatever its date says. It is `lost` when this listing does not have it as proven, with its size: the run has failed.
 function prune(dir, ok, made, now) {
   const { proven, failed, halfRemoved } = marked(dir);
-  const old = ok ? expired(proven, now).filter((b) => path.basename(b.file) !== path.basename(made)) : [];
+  const isMade = (b) => path.basename(b.file) === path.basename(made.file);
+  const lost = made !== undefined && !proven.some((b) => isMade(b) && b.size === made.size);
+  const old = ok && !lost ? expired(proven, now).filter((b) => !isMade(b)) : [];
   const stuck = [];
   let stays = proven.length;
   let removed = 0;
   for (const backup of [...old, ...failed.slice(1), ...halfRemoved]) {
-    const target = remove(backup);
+    const target = remove(backup, halfRemoved.includes(backup));
     if (target) stuck.push(target);
     else if (!halfRemoved.includes(backup)) {
       removed++;
       if (old.includes(backup)) stays--;
     }
   }
-  return { stays, removed, stuck };
+  return { stays, removed, stuck, lost };
 }
 
 // Removes the restore folder, which holds a copy of private memory. A link in its place is not followed, and nothing is
-// removed when one of `guarded` (the store, the backup folder) is in it. Returns why it is still there, or null.
+// removed when one of `guarded` (the store, the backup folder) is in it. One that cannot be examined (a share that is down)
+// is compared by the text of its path, so it does not keep the copy there. Returns why it is still there, or null.
 function clearRestore(folder, guarded) {
+  const holds = (dir) => {
+    try { return inside(dir, folder); } catch { return under(path.resolve(dir), path.resolve(folder)); }
+  };
   try {
     if (lstatOrNull(folder)?.isSymbolicLink()) return `${folder} is a link`;
-    if (guarded.some((dir) => dir && inside(dir, folder))) return `${folder} holds the store or the backup folder`;
+    if (guarded.some((dir) => dir && holds(dir))) return `${folder} holds the store or the backup folder`;
     fs.rmSync(folder, { recursive: true, force: true, maxRetries: 3 });
   } catch (e) {
     return `${folder} could not be removed (${e.code ?? 'error'})`;
@@ -216,6 +231,8 @@ const CAUSES = [
   [/^refused: .* is not a folder inside the temp folder /, 'the restore folder is not inside the temp folder'],
   [/^refused: target .* is not empty$/, 'the restore folder is not empty'],
   [/^database is locked/, 'the store is locked'],
+  [/^unable to open database file/, 'the store or the backup folder cannot be opened'],
+  [/^disk I\/O error/, 'the store could not be read, another program may hold it'],
   [/^file is not a database/, 'the store file is not a database'],
   [/^database disk image is malformed/, 'the store file is damaged'],
   [/^(?:database or disk is full|ENOSPC\b)/, 'the disk is full'],
@@ -280,14 +297,15 @@ function runJob(home, now = Date.now()) {
   const result = (status, summary, named = [], artifact = null) => ({ status, summary, named, artifact });
   const dir = process.env[VARIABLE]?.trim();
   const store = storeDir(home);
-  const restore = path.join(os.tmpdir(), RESTORE);
+  const restore = restoreDir();
   const why = [];
   let made;
   // Before anything else: a run that was killed can have left a copy of the memory there.
   const blocked = clearRestore(restore, [store, dir]);
   if (blocked) why.push(blocked);
   const problem = folderProblem(dir, store);
-  if (problem) return result('failed', [problem, ...why].join('; '));
+  // The folder can be refused for the restore folder by both, in the same words: they are said once.
+  if (problem) return result('failed', [...new Set([problem, ...why])].join('; '));
   if (!blocked) {
     try {
       made = backUp(dir, { ...process.env, ENGRAM_DATA_DIR: store }, restore, now);
@@ -299,13 +317,14 @@ function runJob(home, now = Date.now()) {
   }
   let pruned;
   try {
-    pruned = prune(dir, why.length === 0, made?.file, now);
+    pruned = prune(dir, why.length === 0, made, now);
   } catch (e) {
     why.push(`the old backups could not be listed (${e.code ?? 'error'})`);
   }
+  if (pruned?.lost) why.push('the new backup is not in the folder any more');
   const stuck = pruned?.stuck ?? [];
   if (stuck.length) why.push(`could not remove ${stuck.map((f) => path.basename(f)).join(', ')}`);
-  if (why.length) return result('failed', why.join('; '), stuck, made?.file ?? null);
+  if (why.length) return result('failed', why.join('; '), stuck, pruned?.lost ? null : made?.file ?? null);
   return result('ok', `backup of ${made.size} bytes proven; ${pruned.stays} kept, ${pruned.removed} removed`, [], made.file);
 }
 

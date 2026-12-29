@@ -200,6 +200,8 @@ test('each message of the backup tool has a cause in words of the job, with noth
     [`refused: ${PRIVATE} is not a folder inside the temp folder ${PRIVATE}`, 'the restore folder is not inside the temp folder'],
     [`refused: target ${PRIVATE} is not empty`, 'the restore folder is not empty'],
     ['database is locked', 'the store is locked'],
+    ['unable to open database file', 'the store or the backup folder cannot be opened'],
+    ['disk I/O error', 'the store could not be read, another program may hold it'],
     ['file is not a database', 'the store file is not a database'],
     ['database disk image is malformed', 'the store file is damaged'],
     ['database or disk is full', 'the disk is full'],
@@ -538,6 +540,31 @@ test('a link in the place of the restore folder is not followed: failed, and no 
   assert.deepEqual(w.list(), []);
 });
 
+test('a store or a backup folder that cannot be examined does not stop the removal of the restore folder, and is still refused', () => {
+  for (const name of ['backups', 'store']) {
+    const w = world();
+    put(path.join(w.restore, 'engram.db'), 'a copy of private memory');
+    const why = `${w.dir} cannot be used: EPERM`;
+    assert.equal(w.job({}, breakFs('statSync', name)).summary, why, name);
+    assert.equal(fs.existsSync(w.restore), false, name);
+    assert.deepEqual(checked(w, [], {}, breakFs('statSync', name)), { code: 1, out: why, err: '' }, name);
+  }
+});
+
+test('what cannot be examined and lies in the restore folder by its path is still not removed', () => {
+  const w = world();
+  const held = path.join(w.restore, 'held');
+  put(path.join(held, 'engram.db'), 'the only copy');
+  const before = snapshot(w.restore);
+  // Not even its real path can be told.
+  const said = w.job({ [VARIABLE]: held }, preload(`import fs from 'node:fs';
+const real = fs.realpathSync.native;
+fs.realpathSync.native = (p) => { if (String(p).endsWith('held')) throw Object.assign(new Error('refused'), { code: 'EPERM' }); return real(p); };`));
+  assert.equal(said.status, 'failed');
+  assert.ok(said.summary.includes(`${w.restore} holds the store or the backup folder`), said.summary);
+  assert.deepEqual(snapshot(w.restore), before);
+});
+
 test('a restore folder that cannot be removed is a failure that names it, at the start and at the end', () => {
   for (const [allowed, backups] of [[0, 0], [1, 1]]) {
     const w = world();
@@ -573,6 +600,42 @@ test('a removal that stops half way is finished by the next run', () => {
   fs.rmSync(path.join(w.dir, `${only}.manifest.json`));
   assert.equal(w.job().status, 'ok');
   assert.deepEqual([left(w, proven[1]), left(w, only)], [[], []]);
+});
+
+test('what finishes a half-done removal takes the manifest and the mark, never a file that is now at the name of the backup', () => {
+  const w = world();
+  const name = old(w.dir, monthsAgo(4, 1));
+  const file = path.join(w.dir, name);
+  fs.rmSync(file);
+  // The file comes back right after the listing saw that it was not there.
+  const said = w.job({}, preload(`import fs from 'node:fs'; import { syncBuiltinESMExports } from 'node:module';
+const real = fs.lstatSync; let done = false;
+fs.lstatSync = (p, ...rest) => {
+  if (!done && String(p).endsWith(${JSON.stringify(`${name}.manifest.json`)})) { done = true; fs.writeFileSync(${JSON.stringify(file)}, 'moved back'); }
+  return real(p, ...rest);
+};
+syncBuiltinESMExports();`));
+  assert.equal(said.status, 'ok', said.summary);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'moved back');
+  assert.deepEqual(left(w, name), [name]);
+});
+
+test('a new backup that is gone or cut short after its proof is failed, and no proven backup is removed', () => {
+  for (const change of ['fs.rmSync(file)', 'fs.truncateSync(file, 1)']) {
+    const w = world();
+    const proven = removable(w);
+    const said = w.job({}, preload(`import fs from 'node:fs'; import { syncBuiltinESMExports } from 'node:module';
+const real = fs.writeFileSync;
+fs.writeFileSync = (p, ...rest) => {
+  real(p, ...rest);
+  if (String(p).endsWith('.proof.json')) { const file = String(p).slice(0, -'.proof.json'.length); ${change}; }
+};
+syncBuiltinESMExports();`));
+    assert.equal(said.status, 'failed', change);
+    assert.equal(said.summary, 'the new backup is not in the folder any more', change);
+    assert.equal(said.artifact, null, change);
+    allThere(w, proven);
+  }
 });
 
 test('a mark that cannot be written is a failure and nothing is removed', () => {
@@ -633,7 +696,7 @@ if (command === 'backup') {
   const file = path.join(how.outside ?? b, 'engram-20260101-000000.db');
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, 'x');
-  fs.writeFileSync(file + '.manifest.json', JSON.stringify({ createdAt: new Date().toISOString(), size: 1, sha256: 'abc' }));
+  fs.writeFileSync(file + '.manifest.json', JSON.stringify({ createdAt: new Date().toISOString(), size: 1, sha256: 'a'.repeat(64) }));
   console.log(how.backup ?? 'backup: ' + file);
   process.exitCode = how.backupExit ?? 0;
 } else {
@@ -708,6 +771,8 @@ test('--check names what is wrong with the folder, one line, exit 1', () => {
     [path.join(file, 'new'), `${file} is not a folder`],
     [file, `${file} is not a folder`],
     [path.join(w.root, 'dangling'), `${path.join(w.root, 'dangling')} cannot be used: ENOENT`],
+    [w.restore, `${w.restore} holds the store or the backup folder`],
+    [path.join(w.restore, 'b'), `${w.restore} holds the store or the backup folder`],
   ]) {
     assert.deepEqual(checked(w, [], { [VARIABLE]: value }), { code: 1, out: line, err: '' }, String(value));
   }

@@ -40,19 +40,21 @@ function restore(file, target, store) {
   throw new Refused(`the restore of ${path.basename(file)} failed: ${toolCause(r)}`);
 }
 
-// The counts the restore proof has just found again in the restored copy.
+// The SHA-256 and the counts of the manifest. The drill reads them before the restore and again after the read-back: the
+// counts it prints are the ones the restore proof compared only when nothing changed them in between.
 function counted(file) {
   const name = path.basename(file);
+  let sha256;
   let tables;
   try {
-    tables = JSON.parse(fs.readFileSync(`${file}.manifest.json`, 'utf8')).tables;
+    ({ sha256, tables } = JSON.parse(fs.readFileSync(`${file}.manifest.json`, 'utf8')));
   } catch (e) {
     throw new Refused(`the manifest of ${name} cannot be read (${e.code ?? 'invalid JSON'})`);
   }
   if (!Number.isInteger(tables?.observations) || !Number.isInteger(tables?.sessions)) {
     throw new Refused(`the manifest of ${name} does not count observations and sessions`);
   }
-  return tables;
+  return { sha256, tables };
 }
 
 // The newest live memory of the backup file itself, so that the restored folder is asked for something it did not tell.
@@ -84,16 +86,18 @@ function engramBinary() {
   const here = process.cwd();
   for (const entry of (process.env.PATH ?? '').split(path.delimiter)) {
     const dir = entry.replaceAll('"', '');
-    if (!path.isAbsolute(dir) || (inside(dir, here) && inside(here, dir))) continue;
-    const found = names.map((n) => path.join(dir, n)).find((file) => fs.existsSync(file) && fs.statSync(file).isFile());
-    if (found) return found;
+    if (!path.isAbsolute(dir)) continue;
+    try {
+      if (inside(dir, here) && inside(here, dir)) continue;
+      const found = names.map((n) => path.join(dir, n)).find((file) => fs.existsSync(file) && fs.statSync(file).isFile());
+      if (found) return found;
+    } catch { /* an entry that cannot be examined, a share that is down, has no binary that could be run */ }
   }
   return null;
 }
 
 // Engram may cut a long title, and marks the cut.
-function sameTitle(shown, title) {
-  if (shown === title) return true;
+function cutTitle(shown, title) {
   const cut = /^(.*?) ?(?:\.\.\.|\u2026)$/.exec(shown)?.[1];
   return cut !== undefined && cut.length >= 40 && title.startsWith(cut);
 }
@@ -113,15 +117,24 @@ function readBack(target, { id, title }) {
       { encoding: 'utf8', env, timeout: 120000, maxBuffer: 16 << 20, windowsHide: true })
     : { error: { code: 'ENOENT' } };
   if (r.error || r.status !== 0) throw new Refused(`engram could not read memory #${id} from the restored folder (${ending(r)})`);
-  // The line of the memory asked for starts with >>>; a title can span lines.
-  const shown = new RegExp(`^>>> #${id} \\[[^\\]\\r\\n]*\\] ([\\s\\S]*?) <<<\\r?$`, 'm').exec(r.stdout)?.[1];
-  if (shown === undefined || !sameTitle(fold(shown), fold(title))) throw new Refused(`engram did not show memory #${id} with its title`);
+  // The line of the memory asked for starts with >>>. A title can span lines and hold <<< itself, so what follows the marker is
+  // compared with the title we know; only a cut one has to be read up to the first <<< that ends a line.
+  const marker = new RegExp(`^>>> #${id} \\[[^\\]\\r\\n]*\\] `, 'm').exec(r.stdout);
+  const rest = marker ? r.stdout.slice(marker.index + marker[0].length) : '';
+  const shown = /^([\s\S]*?) <<<\r?$/m.exec(rest)?.[1];
+  if (!fold(rest).startsWith(fold(`${title} <<<`)) && (shown === undefined || !cutTitle(fold(shown), fold(title)))) {
+    throw new Refused(`engram did not show memory #${id} with its title`);
+  }
 }
 
 // The line of a drill that passed. Throws otherwise.
 async function drill({ backupDir, target: named, home }) {
   const store = path.resolve(process.env.ENGRAM_DATA_DIR?.trim() || path.join(home, '.engram'));
   const temp = os.tmpdir();
+  // A link that leads nowhere names no folder a target could be compared with.
+  if (named && fs.lstatSync(store, { throwIfNoEntry: false })?.isSymbolicLink() && !fs.existsSync(store)) {
+    throw new Refused(`the live store ${store} is a link to a folder that does not exist`);
+  }
   // The drill's own folder is new, so it can only be in the store through the temp folder.
   if (named ? inside(named, store) || inside(store, named) : inside(temp, store)) {
     throw new Refused(`${named ?? temp} is, holds or sits in the live store ${store}`);
@@ -134,10 +147,12 @@ async function drill({ backupDir, target: named, home }) {
   const why = [];
   let line;
   try {
+    const before = counted(file);
     restore(file, target, store);
-    const tables = counted(file);
     const memory = await newestMemory(file);
     readBack(target, memory);
+    if (JSON.stringify(counted(file)) !== JSON.stringify(before)) throw new Refused(`the manifest of ${path.basename(file)} changed while it was drilled`);
+    const { tables } = before;
     line = `DRILL OK ${path.basename(file)}: ${tables.observations} observations, ${tables.sessions} sessions, newest #${memory.id}`;
   } catch (e) {
     why.push(reason(e));

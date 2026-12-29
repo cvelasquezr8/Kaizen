@@ -256,6 +256,23 @@ syncBuiltinESMExports();`));
   failed(w, r, 'engram could not read memory #3 from the restored folder (ENOENT)');
 });
 
+test('an entry of PATH that cannot be examined is skipped, and Engram is found after it', () => {
+  const w = world();
+  const file = w.backUp();
+  const entries = [path.join(w.root, 'unreachable'), path.dirname(ENGRAM)].join(path.delimiter);
+  passed(w.drill({ KAIZEN_ENGRAM_BIN: path.basename(ENGRAM), PATH: entries }, breakFs('statSync', 'unreachable')), file, 4, 2, 3);
+});
+
+test('a title whose inner line ends like the marker is compared whole, and a part of it does not pass', () => {
+  for (const eol of ['\n', '\r\n']) {
+    const w = world();
+    w.sql('UPDATE observations SET title = ? WHERE id = 3', `PRIVATE first <<<${eol}PRIVATE second`);
+    const file = w.backUp();
+    passed(w.drill(), file, 4, 2, 3);
+    failed(w, w.drill({ FAKE_SHOW: '>>> #3 [decision] PRIVATE first <<<\n    PRIVATE content\n' }), 'engram did not show memory #3 with its title');
+  }
+});
+
 test('a backup with no live memory has nothing to read back', () => {
   const w = world();
   w.sql("UPDATE observations SET deleted_at = '2026-01-01'");
@@ -272,8 +289,10 @@ test('a backup whose memories cannot be read fails the drill', () => {
 test('a manifest that cannot be read, or that does not count both tables, fails the drill', () => {
   const w = world();
   const file = w.backUp();
-  // The first read picks the proven backup.
-  failed(w, w.drill({}, breakFs('readFileSync', '.manifest.json', 1)), `the manifest of ${path.basename(file)} cannot be read (EPERM)`);
+  // The first read picks the proven backup, the second is before the restore and the third after the read-back.
+  for (const allowed of [1, 2]) {
+    failed(w, w.drill({}, breakFs('readFileSync', '.manifest.json', allowed)), `the manifest of ${path.basename(file)} cannot be read (EPERM)`);
+  }
   const bare = world('CREATE TABLE observations (id INTEGER PRIMARY KEY, title TEXT, project TEXT, deleted_at TEXT)');
   const other = bare.backUp();
   failed(bare, bare.drill(), `the manifest of ${path.basename(other)} does not count observations and sessions`);
@@ -288,6 +307,26 @@ test('a count that differs from the manifest fails the drill', () => {
   manifest.tables.observations = 5;
   fs.writeFileSync(`${file}.manifest.json`, JSON.stringify(manifest));
   failed(w, w.drill(), `the restore of ${path.basename(file)} failed: the counts differ from the manifest`);
+});
+
+test('a manifest that changes while the backup is drilled fails the drill', () => {
+  for (const [step, change] of [
+    ['verify', 'manifest.tables.observations = 999'], ['timeline', 'manifest.tables.sessions = 999'],
+    ['verify', "manifest.sha256 = 'b'.repeat(64)"],
+  ]) {
+    const w = world();
+    const file = w.backUp();
+    const at = JSON.stringify(`${file}.manifest.json`);
+    const r = w.drill({}, preload(`import cp from 'node:child_process'; import fs from 'node:fs'; import { syncBuiltinESMExports } from 'node:module';
+const real = cp.spawnSync;
+cp.spawnSync = (bin, args, options) => {
+  const r = real(bin, args, options);
+  if (args.includes('${step}')) { const manifest = JSON.parse(fs.readFileSync(${at}, 'utf8')); ${change}; fs.writeFileSync(${at}, JSON.stringify(manifest)); }
+  return r;
+};
+syncBuiltinESMExports();`));
+    failed(w, r, `the manifest of ${path.basename(file)} changed while it was drilled`);
+  }
 });
 
 test('a backup that was changed after its proof fails the drill', () => {
@@ -345,6 +384,8 @@ test('a mark or manifest of the newest backup that cannot be read fails the dril
   for (const suffix of ['.proof.json', '.manifest.json']) {
     failed(w, w.drill({}, breakFs('readFileSync', `${second}${suffix}`)), `${second}.proof.json or its manifest cannot be read (EPERM)`);
   }
+  // A mark the system does not even let be looked at.
+  failed(w, w.drill({}, breakFs('lstatSync', `${second}.proof.json`)), `${second}.proof.json or its manifest cannot be read (EPERM)`);
   // A mark that is gone is not a failure of the system: the backup it proved is just not proven.
   const gone = patchFs(`const real = fs.readFileSync;
 fs.readFileSync = (p, ...rest) => { if (String(p).endsWith(${JSON.stringify(`${second}.proof.json`)})) throw Object.assign(new Error('gone'), { code: 'ENOENT' }); return real(p, ...rest); };`);
@@ -372,6 +413,21 @@ test('a target that is, holds or sits in the live store is refused, also through
   }
   assert.deepEqual(snapshot(w.root), before);
   assert.deepEqual(w.asked(), []);
+});
+
+test('with --target, a live store that is a link to a folder that is not there is refused; without it the drill runs', () => {
+  const w = world();
+  const file = w.backUp();
+  const absent = path.join(w.tmp, 'absent');
+  fs.rmSync(w.store, { recursive: true });
+  link(absent, w.store);
+  failed(w, w.drill({}, [], ['--target', absent]), `the live store ${w.store} is a link to a folder that does not exist`);
+  assert.equal(fs.existsSync(absent), false);
+  failed(w, w.drill({}, breakFs('lstatSync', 'store'), ['--target', absent]), 'the drill could not do its work (EPERM)');
+  passed(w.drill(), file, 4, 2, 3);
+  // A store that is simply not there is no link: a named target is still used.
+  fs.rmSync(w.store, { recursive: true, force: true });
+  passed(w.drill({}, [], ['--target', path.join(w.tmp, 'mine')]), file, 4, 2, 3);
 });
 
 test('with ENGRAM_DATA_DIR not set the live store is .engram of the given home', () => {

@@ -24,10 +24,14 @@ const failed = (summary) => ({ status: 'failed', summary, named: [] });
 const judged = (summary, named) => ({ status: named.length ? 'found' : 'ok', summary, named });
 const unreadable = (what, code) => failed(`${what} gave no readable result (${code === null ? 'no exit code' : `exit ${code}`})`);
 
+// The matches of an expression over the lines, each one alone. Only a line feed ends a line: with the m flag an expression
+// would also end one at U+2028 or U+2029, and read what follows as a line of its own.
+const matched = (text, pattern) => text.split(/\r?\n/).map((line) => pattern.exec(line)).filter(Boolean);
+
 // The result of a run of checks/doctor.mjs: { status, summary, named }. Only the names of its item lines are kept.
 export function doctorResult({ code, stdout }) {
   // The colon ends the name, so a component line under an item (`liveness-hook:x:`) is not one.
-  const items = [...stdout.matchAll(/^(OK|BROKEN|MISSING|UNKNOWN) ([\w.-]+):(?!\S)(.*)$/gm)];
+  const items = matched(stdout, /^(OK|BROKEN|MISSING|UNKNOWN) ([\w.-]+):(?!\S)(.*)$/s);
   const broken = items.filter((m) => m[1] === 'BROKEN');
   // 1, 4 and 5 say that something is broken: with no line that does, the output is not the whole of it.
   if (![0, 1, 3, 4, 5].includes(code) || !items.length || ([1, 4, 5].includes(code) && !broken.length)) return unreadable('the doctor', code);
@@ -39,8 +43,8 @@ export function doctorResult({ code, stdout }) {
 
 // The result of a run of checks/liveness.mjs: { status, summary, named }. A dormant component is counted, not found.
 export function livenessResult({ code, stdout }) {
-  const counts = /^liveness: \d+\/\d+ live, (\d+) dormant, (\d+) broken, (\d+) unknown\b/m.exec(stdout);
-  const named = [...stdout.matchAll(/^BROKEN liveness-(\S+?): /gm)].map((m) => m[1]);
+  const [counts] = matched(stdout, /^liveness: \d+\/\d+ live, (\d+) dormant, (\d+) broken, (\d+) unknown\b/);
+  const named = matched(stdout, /^BROKEN liveness-(\S+?): /).map((m) => m[1]);
   const [dormant, broken, unknown] = counts ? counts.slice(1).map(Number) : [];
   // Exit 1 says that something is dormant, broken or unknown. A summary and lines that disagree are a cut output.
   if (![0, 1].includes(code) || !counts || named.length !== broken || (code === 1 && !(dormant + broken + unknown))) {
@@ -55,8 +59,8 @@ const CHECKS = {
 };
 
 // Saves <kind>-<local day>.txt in the state folder, through a temporary file so a reader never sees half of it, then keeps
-// the newest KEEP reports of that kind by the day in the name. Returns the path; throws when it cannot do either, with the path
-// in `saved` when the report is there and an older one could not be removed.
+// the newest KEEP reports of that kind by the day in the name, and always the one just written. Returns the path; throws when
+// it cannot do either, with the path in `saved` when the report is there and the old ones could not be listed or removed.
 export function saveReport(home, kind, text, now) {
   const dir = stateDir(home);
   const at = new Date(now);
@@ -65,16 +69,21 @@ export function saveReport(home, kind, text, now) {
   const temp = `${file}.${process.pid}.tmp`;
   fs.mkdirSync(dir, { recursive: true });
   try {
-    fs.writeFileSync(temp, text);
+    // Removed first and made anew, so a link left at the name is not written through.
+    fs.rmSync(temp, { force: true });
+    fs.writeFileSync(temp, text, { flag: 'wx' });
     renameOver(temp, file);
   } catch (e) {
     fs.rmSync(temp, { force: true });
     throw e;
   }
   const report = new RegExp(`^${kind}-\\d{4}-\\d{2}-\\d{2}\\.txt$`);
-  const old = fs.readdirSync(dir, { withFileTypes: true }).filter((e) => e.isFile() && report.test(e.name)).map((e) => e.name).sort().slice(0, -KEEP);
-  for (const name of old) {
-    try { fs.rmSync(path.join(dir, name), { force: true }); } catch (e) { throw Object.assign(e, { saved: file }); }
+  try {
+    const old = fs.readdirSync(dir, { withFileTypes: true }).filter((e) => e.isFile() && report.test(e.name)).map((e) => e.name).sort().slice(0, -KEEP);
+    // Reports dated ahead of this one must not push it out.
+    for (const name of old.filter((n) => n !== path.basename(file))) fs.rmSync(path.join(dir, name), { force: true });
+  } catch (e) {
+    throw Object.assign(e, { saved: file });
   }
   return file;
 }
@@ -91,7 +100,7 @@ function runJob(kind, home, now = Date.now()) {
   } catch (e) {
     if (!e.saved) return { ...failed(`the report could not be saved (${e.code ?? 'error'})`), artifact: null };
     artifact = e.saved;
-    kept = { status: 'failed', summary: `an old report could not be removed (${e.code ?? 'error'})` };
+    kept = { status: 'failed', summary: `an old report could not be listed or removed (${e.code ?? 'error'})` };
   }
   // Not started, ended by a signal or over the buffer: what it printed, if anything, is not its whole answer.
   const cut = r.error?.code ?? (r.signal ? `signal ${r.signal}` : null);

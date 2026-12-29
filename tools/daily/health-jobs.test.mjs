@@ -147,6 +147,18 @@ test('a soft line that says its module is missing or cannot be loaded is broken,
   }
 });
 
+test('only a line feed ends a line: what follows a line or paragraph separator is not read as a line, nor the line dropped', () => {
+  for (const separator of ['\u2028', '\u2029']) {
+    const doctor = `OK core: a${separator}BROKEN My-private-text: b\nBROKEN hooks: c${separator}d\r\nBROKEN liveness: e${separator}checks/liveness.mjs cannot be loaded\n`;
+    assert.deepEqual(doctorResult({ code: 1, stdout: doctor }), { status: 'found', summary: '2 broken, 0 unknown', named: ['hooks', 'liveness'] });
+    const liveness = `DORMANT liveness-skill:x: a${separator}BROKEN liveness-private:y: b\nBROKEN liveness-hook:z: c${separator}d\n`
+      + 'liveness: 1/3 live, 1 dormant, 1 broken, 0 unknown (1 ms)\n';
+    assert.deepEqual(livenessResult({ code: 1, stdout: liveness }), { status: 'found', summary: '1 broken, 1 dormant, 0 unknown', named: ['hook:z'] });
+    const none = `OK liveness-tool:x: a${separator}liveness: 1/1 live, 0 dormant, 0 broken, 0 unknown\n`;
+    assert.equal(livenessResult({ code: 0, stdout: none }).status, 'failed');
+  }
+});
+
 test('a doctor output that cannot be read is failed, never ok', () => {
   const failed = (code, stdout) => {
     const r = doctorResult({ code, stdout });
@@ -224,6 +236,38 @@ test('a rename of the report refused for a moment is tried again', () => {
   assert.equal(calls, 3);
   assert.equal(fs.readFileSync(file, 'utf8'), 'kept');
   assert.deepEqual(fs.readdirSync(stateDir(home)), ['doctor-2026-01-02.txt']);
+});
+
+test('a link at the temporary name of a report is not written through', () => {
+  const home = path.join(ROOT, 'report-link');
+  const dir = stateDir(home);
+  const mine = put(path.join(ROOT, 'report-link-mine.txt'), 'mine');
+  const temp = path.join(dir, `doctor-2026-01-02.txt.${process.pid}.tmp`);
+  const now = new Date(2026, 0, 2, 12).getTime();
+  fs.mkdirSync(dir, { recursive: true });
+  fs.linkSync(mine, temp);
+  const file = saveReport(home, 'doctor', 'report', now);
+  assert.equal(fs.readFileSync(mine, 'utf8'), 'mine');
+  assert.equal(fs.readFileSync(file, 'utf8'), 'report');
+  assert.deepEqual(fs.readdirSync(dir), ['doctor-2026-01-02.txt']);
+  // One that appears after the removal stops the create.
+  fs.linkSync(mine, temp);
+  const real = fs.rmSync;
+  let skipped = false;
+  const remove = mock.method(fs, 'rmSync', (...a) => {
+    if (skipped) return real(...a);
+    skipped = true;
+  });
+  try { assert.throws(() => saveReport(home, 'doctor', 'again', now), { code: 'EEXIST' }); } finally { remove.mock.restore(); }
+  assert.equal(fs.readFileSync(mine, 'utf8'), 'mine');
+});
+
+test('the report just written stays, also with 30 reports dated ahead of it', () => {
+  const home = path.join(ROOT, 'report-ahead');
+  for (let i = 1; i <= 30; i++) put(path.join(stateDir(home), `doctor-2030-01-${String(i).padStart(2, '0')}.txt`), 'ahead');
+  const file = saveReport(home, 'doctor', 'today', new Date(2026, 0, 2, 12).getTime());
+  assert.equal(fs.readFileSync(file, 'utf8'), 'today');
+  assert.equal(fs.readdirSync(stateDir(home)).length, 31);
 });
 
 test('the last 30 reports of a kind stay, by the date in the name, and no other file is touched', () => {
@@ -315,7 +359,7 @@ for (const kind of ['doctor', 'liveness']) {
   });
 }
 
-for (const [call, ends] of [['mkdirSync', 'schedule'], ['writeFileSync', '.tmp'], ['renameSync', '.tmp'], ['readdirSync', 'schedule']]) {
+for (const [call, ends] of [['mkdirSync', 'schedule'], ['writeFileSync', '.tmp'], ['renameSync', '.tmp']]) {
   test(`a report that cannot be saved (${call}) is failed, never ok`, () => {
     const w = world();
     const said = w.job('doctor', { FAKE_STDOUT: HEALTHY.doctor }, breakFs(call, ends));
@@ -324,17 +368,19 @@ for (const [call, ends] of [['mkdirSync', 'schedule'], ['writeFileSync', '.tmp']
   });
 }
 
-test('an old report that cannot be removed is failed, and the saved report and its names are kept', () => {
-  const w = world();
-  // 30 older reports, so the run has one to remove.
-  for (let i = 1; i <= 30; i++) put(path.join(w.state, `doctor-2000-${String(i).padStart(2, '0')}-01.txt`), 'old');
-  const said = w.job('doctor', { FAKE_STDOUT: DOCTOR_OUT, FAKE_EXIT: '1' }, breakFs('rmSync', '-01.txt'));
-  const today = w.reports().find((name) => !name.startsWith('doctor-2000-'));
-  assert.deepEqual(said, {
-    status: 'failed', summary: 'an old report could not be removed (EPERM)', named: ['hooks'], artifact: path.join(w.state, today),
+for (const [call, ends] of [['readdirSync', 'schedule'], ['rmSync', '-01.txt']]) {
+  test(`old reports that cannot be listed or removed (${call}) are failed, and the saved report and its names are kept`, () => {
+    const w = world();
+    // 30 older reports, so the run has one to remove.
+    for (let i = 1; i <= 30; i++) put(path.join(w.state, `doctor-2000-${String(i).padStart(2, '0')}-01.txt`), 'old');
+    const said = w.job('doctor', { FAKE_STDOUT: DOCTOR_OUT, FAKE_EXIT: '1' }, breakFs(call, ends));
+    const today = w.reports().find((name) => !name.startsWith('doctor-2000-'));
+    assert.deepEqual(said, {
+      status: 'failed', summary: 'an old report could not be listed or removed (EPERM)', named: ['hooks'], artifact: path.join(w.state, today),
+    });
+    assert.equal(fs.readFileSync(said.artifact, 'utf8'), DOCTOR_OUT);
   });
-  assert.equal(fs.readFileSync(said.artifact, 'utf8'), DOCTOR_OUT);
-});
+}
 
 test('a result of today makes the job quiet, and the next day it is due', () => {
   const w = world();
