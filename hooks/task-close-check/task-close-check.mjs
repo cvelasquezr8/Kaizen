@@ -31,9 +31,9 @@
 // written after the last commit must be valid (see changeRecordGap).
 // Last, the metrics rule (see metricsStep): every done row of the items of this session needs its estimate, audit, lesson
 // and measure rows in the ledger, and a codex row when Codex audited, whatever tool wrote the board, unless the baseline of
-// its item says it was done before the rule started (see tools/metrics/baseline.mjs). It ships in log mode (one log line per
-// gap, nothing printed); enforced, a session that worked on the row exits 2 with the command that writes each missing row, and
-// in closer mode only the session that closed the task does.
+// its item says it was done before the rule started (see tools/metrics/baseline.mjs). It ships in enforce mode: a session that
+// worked on the row exits 2 with the command that writes each missing row, and in closer mode only the session that closed the
+// task does; in log mode each gap is one log line and nothing is printed.
 // After every rule come the close steps (see closeStepLines): for each task this session closed, the validator run and the
 // skills that left no trace, one line each. A plan whose estimate the session recorded with no trace of its approval gets one
 // more line (see approvalStepLines). Alone they are Stop context on stdout with exit 0; with a refusal they follow it on stderr.
@@ -603,9 +603,9 @@ async function complianceStep(work) {
 }
 
 // The shipped settings of the metrics rule. KAIZEN_METRICS_GATE=<off|log|enforce|closer>[:<ISO time with offset>] replaces the
-// mode and, after the colon, the start time of the rule (`since`). That time goes into the baseline of an item that has none;
-// an item that has one keeps the start written there.
-const METRICS_GATE = { mode: 'log', since: '2026-12-26T00:00:00-05:00' };
+// mode and, after the colon, the start time of the rule (`since`). The start time, shipped or replaced, counts only for an item
+// that has no baseline yet: it goes into the baseline of that item, and an item that has one keeps the start written there.
+const METRICS_GATE = { mode: 'enforce', since: '2026-12-28T22:45:00-05:00' };
 const GATE_VALUE = /^(off|log|enforce|closer)(?::(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})))?$/;
 // { mode, since }, or null when the rule is off. A value that cannot be used is one line and the shipped settings.
 function metricsGate() {

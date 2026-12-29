@@ -3817,9 +3817,8 @@ test('closer mode: closer:<start> sets the start of an item that has no baseline
   const bare = metricsWorld(t);
   refusedWith(runMetrics(bare, closer(bare), { gate: 'closer' }), bothGaps(bare));
   const bad = metricsWorld(t);
-  const r = runMetrics(bad, [named('T1')], { gate: 'closer:yesterday' });
-  assert.equal(r.status, 0, r.stderr);
-  assert.deepEqual(rawLines(r), ['task-close-check: unknown KAIZEN_METRICS_GATE value "closer:yesterday", using the shipped settings']);
+  // The shipped settings enforce, so a session that only names the task is refused as well.
+  refusedWith(runMetrics(bad, [named('T1')], { gate: 'closer:yesterday' }), ['task-close-check: unknown KAIZEN_METRICS_GATE value "closer:yesterday", using the shipped settings', ...bothGaps(bad)]);
 });
 
 test('closer mode: the shipped constant may hold closer', (t) => {
@@ -3829,7 +3828,7 @@ test('closer mode: the shipped constant may hold closer', (t) => {
   for (const part of ['hooks', 'tools']) fs.cpSync(path.join(repo, part), path.join(tmp, part), { recursive: true, filter: (from) => !from.endsWith('.test.mjs') });
   const hook = path.join(tmp, 'hooks', 'task-close-check', 'task-close-check.mjs');
   const text = fs.readFileSync(hook, 'utf8');
-  const swapped = text.replace("const METRICS_GATE = { mode: 'log',", "const METRICS_GATE = { mode: 'closer',");
+  const swapped = text.replace("const METRICS_GATE = { mode: 'enforce',", "const METRICS_GATE = { mode: 'closer',");
   assert.notEqual(swapped, text);
   fs.writeFileSync(hook, swapped);
   const w = metricsWorld(t);
@@ -4233,6 +4232,34 @@ test('closing call: one plan file that names two closed tasks is the plan of bot
   const w = stepsWorld(t, { plan: false, rows: [mrow('T1', 'done'), mrow('T2', 'done'), mrow('T3', 'pending')] });
   fs.writeFileSync(path.join(w.dir, 'T1-T2-plan.md'), planOf('T1'));
   assert.deepEqual(context(runSteps(w, [...closer(w), closedBy(w, 'T2'), saved])), [runLine(w), runLine(w, 'T2'), verifyLine('T1, T2'), tableLine('T1, T2')]);
+});
+
+// With no variable set, the constant in the hook file says how the metrics rule ships: its mode and its start time, which an
+// item with no baseline gets. The times of these cases are fixed, one minute on each side of that start.
+const SHIPPED_SINCE = '2026-12-28T22:45:00-05:00';
+const closedAt = (time) => at(time, ledgerRow('close', 'T1'));
+// The session turned the row of T1 to done, so it worked on it.
+const shippedRun = (w, options = {}) => runMetrics(w, [editOf(w, mrow('T1', 'pending'), mrow('T1', 'done')), saved], { gate: null, ...options });
+
+test('shipped gate: with no variable set, an owned incomplete task done after the start exits 2', (t) => {
+  const w = metricsWorld(t, { ledger: [closedAt('2026-12-28T22:46:00-05:00')] });
+  refusedWith(shippedRun(w), bothGaps(w));
+  assert.deepEqual(metricsLog(w), [metricsRow('enforce', noEstimate(w)), metricsRow('enforce', noAudit(w))]);
+  assert.equal(baselineOf(w).since, SHIPPED_SINCE);
+});
+
+test('shipped gate: with no variable set, a task the baseline exempts exits 0', (t) => {
+  // Closed before the start and no later row: nothing was recorded then, and nothing is asked for now.
+  const w = metricsWorld(t, { ledger: [closedAt('2026-12-28T22:44:00-05:00')], measures: false });
+  silent(shippedRun(w));
+  assert.deepEqual(metricsLog(w), []);
+  assert.deepEqual(baselineOf(w), { since: SHIPPED_SINCE, done: { T1: 1 }, open: {}, reopened: {} });
+});
+
+test('shipped gate: KAIZEN_METRICS_GATE=off exits 0', (t) => {
+  const w = metricsWorld(t, { ledger: [closedAt('2026-12-28T22:46:00-05:00')] });
+  silent(shippedRun(w, { gate: 'off' }));
+  assert.deepEqual(metricsLog(w), []);
 });
 
 // A transcript also keeps what was sent to the model, as `api-request-blob` entries: earlier calls and results again, on a later

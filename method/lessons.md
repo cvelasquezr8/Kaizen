@@ -17,7 +17,7 @@ Core rule: CORE.md, Learning. The loop: `method/improve-loop.md`; its three sign
 - Decision: adopted, dropped or deferred.
 - Why: so nobody retries the same idea in two months without the evidence.
 
-Each task records what it taught in its item ledger, as a `lesson` row (`task`, `note`): `none`, `kaizen:<file>`, `project:<file>` or `dropped:<reason>`. `none` after a signal is reported by the close check, and refused once the rule blocks. For this row a signal is a confirmed finding, any `correction` row or any `owner-correction` row, which is wider than what starts the improvement loop. In log mode the gap is written to the compliance log and not shown; `metrics report` shows the coverage.
+Each task records what it taught in its item ledger, as a `lesson` row (`task`, `note`): `none`, `kaizen:<file>`, `project:<file>` or `dropped:<reason>`. `none` after a signal is refused by the close check, which shows the gap with the command that records the row. For this row a signal is a confirmed finding, any `correction` row or any `owner-correction` row, which is wider than what starts the improvement loop. `metrics report` shows the coverage.
 
 A new rule of the owner, also one saved in memory, gets an `owner-correction` row with the task it came from. The Stop hook asks for the row when a message starts with the fixed word `corrección`; the orchestrator still records a correction without the word.
 
