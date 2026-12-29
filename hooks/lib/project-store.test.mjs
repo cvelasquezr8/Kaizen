@@ -186,6 +186,21 @@ test('readRegistry: a key outside the form, at any level, is a problem that name
   }
 });
 
+test('readRegistry and projectOf: a share path names a server and a share; without both it is no absolute path', onlyWindows, (t) => {
+  const bare = ['//foo', '///foo/bar', '\\\\foo', '//foo/', '\\\\'];
+  for (const at of bare) {
+    for (const content of [registry([project('a', [at])]), registry([project('a', [root], { gitDirs: [at] })])]) {
+      assert.match(read(t, content).problem ?? 'read', /at projects\[0\]\.(roots|gitDirs)$/, at);
+    }
+    const io = shareFiles({});
+    assert.deepEqual(projectOf(at, [project('a', ['C:/'])], io), NONE, at);
+    assert.deepEqual(io.calls, [], `nothing is looked at for ${at}`);
+  }
+  const full = ['\\\\wsl.localhost\\Ubuntu\\home', '//wsl$/Ubuntu/x', '\\\\?\\C:\\x'];
+  const projects = [project('a', full, { gitDirs: full })];
+  assert.deepEqual(read(t, registry(projects)), { projects });
+});
+
 // ---- the common git folder ----
 
 test('commonDirOf: the root of a repository and a subfolder give its .git folder', (t) => {

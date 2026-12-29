@@ -6,6 +6,8 @@
 //   installs; WARN also needs the main thread's `install-warn` hatch quoting the owner; CRITICAL is never installed.
 // - `npx skills add`, `git clone` into a skills or agents folder and cp/Copy-Item/mv into one are denied: skills and
 //   agents go through quarantine, scan, review and tools/skill-scan/promote.mjs.
+// - The store of project hooks, scripts and skills is written on the main thread only: link, add and remove of
+//   tools/project/project.mjs are denied to a subagent and a worker pane, in every mode and with no hatch.
 // It only parses and classifies the command and reads receipts; it never runs the command. See README.md in this folder.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -13,10 +15,12 @@ import { fileURLToPath } from 'node:url';
 import { runGuard, guardHome, ownerQuote } from '../lib/guard-core.mjs';
 import { parse, isParam } from '../lib/shell-parse.mjs';
 import { normalizePath, isInside, enablePathCache } from '../lib/path-policy.mjs';
+import { workerPane } from '../lib/worker-role.mjs';
 
 enablePathCache(); // a guard process lives for one tool call, so the cache cannot go stale across calls; it skips the repeated realpath of shared prefixes
 
-const NAMES = ['install-critical', 'install-unscanned', 'install-no-inventory', 'install-no-review', 'install-warn', 'skill-install-direct'];
+const NAMES = ['install-critical', 'install-unscanned', 'install-no-inventory', 'install-no-review', 'install-warn', 'skill-install-direct', 'project-write'];
+const CRITICAL = new Set(['install-critical', 'project-write']);
 const HATCHABLE = new Set(['install-warn', 'skill-install-direct']); // a missing scan, review or inventory step has no hatch
 const fwd = (p) => p.replace(/\\/g, '/');
 const TOOLS = fwd(fileURLToPath(new URL('../../tools/skill-scan/', import.meta.url)));
@@ -32,6 +36,10 @@ const PS_COPIERS = new Set(['cp', 'copy', 'mv', 'move', 'copy-item', 'cpi', 'ci'
 const PS_VALUE_PARAMS = ['path', 'literalpath', 'filter', 'include', 'exclude', 'credential', 'tosession', 'fromsession'];
 const CLONE_VALUE_OPTS = new Set(['-b', '--branch', '--depth', '-o', '--origin', '-c', '--config', '--reference', '--reference-if-able', '--template', '-j', '--jobs', '--filter', '-u', '--upload-pack', '--separate-git-dir', '--server-option', '--shallow-since', '--shallow-exclude', '--revision', '--bundle-uri', '--ref-format']);
 const INSTALL_VALUE_OPTS = new Set(['--accept-command', '--config', '--marketplace', '-s', '--scope']);
+const PROJECT_TOOL = /(?:^|\/)tools\/project\/project\.mjs$/i;
+const PROJECT_WRITES = new Set(['link', 'add', 'remove']);
+const BUILT_AT_RUN_TIME = /[$`%*?[\]{}]/; // a subcommand like this can turn into a write
+const JS_RUNTIME = /(?:^|[\\/])(?:node|nodejs|bun|deno)(?:\.exe)?$/i;
 
 // The scanner and the receipt reader, loaded on demand: only a `claude plugin install` needs them, and every other command would pay for
 // reading and compiling them. Set by the rule check before the synchronous analysis runs.
@@ -225,6 +233,24 @@ function analyze(ctx, command, parsed) {
     return via && args.some((a, i) => SKILLS_PKG.test(a) && SKILLS_ADD.has(args[i + 1]));
   };
 
+  // The store of project hooks, scripts and skills. The command reads its subcommand from the first word after the file, so only
+  // that word is judged; with another word, or none, the line reads or tests the file. A word built at run time counts only where
+  // the file is run, so a glob after it in `cat` or `diff` is no subcommand. A path that cannot be resolved counts by the file
+  // name alone. A script that imports the module is out of reach: this is a cooperative control.
+  const restricted = !isMain || workerPane() !== null;
+  const namesProjectTool = /project\.mjs/i.test(bare(command));
+  const writesProject = (c) => c.argv.some((word, i) => {
+    const next = c.argv[i + 1];
+    if (next === undefined) return false;
+    const writes = PROJECT_WRITES.has(next);
+    const runs = i === 0 || !c.literal[0] || c.argv.slice(0, i).some((w) => JS_RUNTIME.test(w));
+    if (!writes && !(runs && (!c.literal[i + 1] || BUILT_AT_RUN_TIME.test(next)))) return false;
+    if (writes && !c.literal[i] && namesProjectTool) return true; // the path is in a variable
+    const file = toPath(word);
+    return file === null ? /(?:^|[\\/])project\.mjs$/i.test(word) : PROJECT_TOOL.test(file);
+  });
+  const projectWrite = () => add('project-write', 'Only the main thread changes the project store: a subagent or a worker pane may not run link, add or remove of tools/project/project.mjs.', 'stop and report what has to be added or removed; the main thread runs the command, with the words of the owner.');
+
   // Commands come depth first: a wrapper, then what it runs, then what follows it. A wrapper starts from the working folder
   // of its caller and leaves it unchanged for what follows.
   const saved = [];
@@ -238,12 +264,14 @@ function analyze(ctx, command, parsed) {
       if (to) cwd = to; else known = false;
       continue;
     }
+    if (restricted && writesProject(c)) projectWrite();
     if (isInstall(c)) install(c);
     else if (c.name === 'claude' && /^plugins?$/.test(c.argv[1] ?? '') && c.argv[2] === 'update') update(c);
     else if (c.name === 'git') clone(c);
     else if (skillsCli(c)) direct('npx skills');
     else if (COPIERS.has(c.name) && loadedDest(destination(c))) direct(c.name);
   }
+  if (restricted && parsed.unknown && namesProjectTool) projectWrite();
   if (parsed.unknown && (EXPANSION.test(command) ? /claude|plugin|skills|agents/i.test(command) : installShape(command, parsed))) add('skill-install-direct', 'The command runs another command line this gate cannot read, and its words look like a plugin, skills or agents install.', `run the plain command without the wrapper, or ask the owner; skills and agents come in through the quarantine flow: git clone the source into ${fwd(guardHome())}/quarantine/<name>, scan it (${SCAN} scan <folder>), record a validator review and the inventory decision, then run ${PROMOTE} <folder> <target folder>.`, 'ask');
   return found;
 }
@@ -251,7 +279,7 @@ function analyze(ctx, command, parsed) {
 const memo = new WeakMap();
 const rules = NAMES.map((name) => ({
   name,
-  critical: name === 'install-critical',
+  critical: CRITICAL.has(name),
   hatchValid: HATCHABLE.has(name) ? ownerQuote : () => false,
   check: async (ctx) => {
     if (!memo.has(ctx)) {

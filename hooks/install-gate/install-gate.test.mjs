@@ -611,3 +611,105 @@ test('PowerShell: the word class that declares nothing does not hide an install 
     "$h = @{\n  class = 'btn'\n}\nif ($x) { & claude @('plugin', 'install', 'x@m') }",
   ]) denied(await ps(c), 'install-unscanned');
 });
+
+// ---- the project store is written on the main thread only ----
+
+const TOOL = 'tools/project/project.mjs';
+const REPO = fwd(fileURLToPath(new URL('../../', import.meta.url))).replace(/\/$/, '');
+// The role and the profile of the session that runs the tests must not decide who these callers are.
+const MAIN = { KAIZEN_ROLE: undefined, KAIZEN_PANE: undefined, CLAUDE_CONFIG_DIR: undefined };
+const PANES = { role: { ...MAIN, KAIZEN_ROLE: 'worker' }, profile: { ...MAIN, CLAUDE_CONFIG_DIR: `${PROFILE}/.claude-worker` } };
+const worker = (command, opts = {}) => send(command, { agent: 'worker', env: MAIN, cwd: REPO, ...opts });
+const storeDenied = (r, command) => {
+  assert.equal(r.decision?.permissionDecision, 'deny', `${command}: ${r.stdout || 'nothing'} ${r.stderr}`);
+  denied(r, 'project-write', /Recover: .*main thread/);
+  assert.match(r.decision.permissionDecisionReason, /^Only the main thread changes the project store/, command);
+  assert.ok(!r.decision.permissionDecisionReason.includes('s3cret'), 'the text is fixed, never the command');
+};
+
+test('a subagent may not link, add or remove, through any path to the command', async () => {
+  const link = fwd(path.join(root, 'linked-tool'));
+  fs.symlinkSync(path.join(REPO, 'tools', 'project'), link, 'junction');
+  for (const [command, tool] of [
+    [`node ${TOOL} add --project s3cret --type skill --name x --from y --quote "s3cret"`],
+    [`node ${TOOL} link --project . --id a`],
+    [`node ${TOOL} remove --id a --name x`],
+    [`node ./hooks/../${TOOL} "add"`],
+    [`node ${REPO}/${TOOL} add`],
+    [`${REPO}/${TOOL} add`],
+    [`bun ${TOOL} add`],
+    [`cd tools/project && node project.mjs add`],
+    [`cd tools && node ./project/project.mjs remove --id a`],
+    [`node ${link}/project.mjs add`],
+    ['node ~/.claude/kaizen/tools/project/project.mjs add'],
+    ['node "$KAIZEN_ROOT/tools/project/project.mjs" add'],
+    ['cd "$KAIZEN_ROOT/tools/project" && node project.mjs add'],
+    [`p=${TOOL}; node "$p" add`],
+    [`bash -c "node ${TOOL} add"`],
+    [`ls && node ${TOOL} link --project . --id a`],
+    ['wsl -d Ubuntu --exec node /mnt/c/kaizen/tools/project/project.mjs add'],
+    ['node .\\tools\\project\\project.mjs add', 'PowerShell'],
+    [`& node "${REPO}/${TOOL}" remove --id a`, 'PowerShell'],
+  ]) storeDenied(await worker(command, { tool }), command);
+});
+
+test('a subagent may not run a line it hides: unreadable, or with a subcommand that is not literal', async () => {
+  for (const [command, tool] of [
+    [`node ${TOOL} $CMD`],
+    [`node ${TOOL} "$(echo add)"`],
+    [`node ${TOOL} {add,list}`],
+    [`"$NODE" ${TOOL} $CMD`],
+    [`${TOOL} $CMD`],
+    [`env X=1 bun ${TOOL} $CMD`],
+    [`sudo node ${TOOL} add`],
+    [`timeout 5 node ${TOOL} list`],
+    ['xargs node project.mjs'],
+    [`node ${TOOL} $cmd`, 'PowerShell'],
+    [`Start-Process node -ArgumentList "${TOOL}", "add"`, 'PowerShell'],
+  ]) storeDenied(await worker(command, { tool }), command);
+});
+
+test('a worker pane is refused on its own main thread, by role and by profile folder, with no hatch and no allowlist', async () => {
+  const command = `# kaizen-allow project-write: the owner said "yes, add it"\nnode ${TOOL} add`;
+  const allow = [{ guard: 'install-gate', rule: 'project-write', match: '.*', reason: 'x' }];
+  for (const [label, env] of Object.entries(PANES)) {
+    const r = await send(command, { env, cwd: REPO, allow });
+    storeDenied(r, label);
+    assert.equal(r.log.find((l) => l.rule === 'project-write').hatch, null, label);
+  }
+});
+
+test('project-write denies with the guard in log mode and as installed', async () => {
+  for (const mode of ['log', 'shipped']) storeDenied(await worker(`node ${TOOL} add`, { mode }), mode);
+});
+
+test('the main thread is never touched by project-write', async () => {
+  for (const command of [`node ${TOOL} add`, `node ${TOOL} link --project . --id a`, `node ${TOOL} remove --id a`, `node ${TOOL} $CMD`, `sudo node ${TOOL} add`]) {
+    allowed(await send(command, { env: MAIN, cwd: REPO }), command);
+  }
+});
+
+test('a subagent and a pane may list, check, read and test the command, and run another file of that name', async () => {
+  const lines = [
+    `node ${TOOL} list`,
+    `node ${TOOL} list --id add`,
+    `node ${TOOL} check --repo .`,
+    `node ${TOOL}`,
+    `cat ${TOOL}`,
+    `head -50 ${TOOL} && grep -n add ${TOOL}`,
+    `git add ${TOOL}`,
+    'node --test tools/project/project.test.mjs',
+    'timeout 90 node --test tools/project/project.test.mjs',
+    'node scripts/project.mjs add',
+    'cd scripts && node project.mjs add',
+    'sudo ls tools/project',
+    'node $SCRIPT add',
+    `cat ${TOOL} hooks/lib/*.mjs`,
+    `wc -l ${TOOL} "$OTHER"`,
+    `diff ${TOOL} $OLD`,
+  ];
+  for (const command of lines) {
+    allowed(await worker(command), command);
+    allowed(await send(command, { env: PANES.role, cwd: REPO }), command);
+  }
+});

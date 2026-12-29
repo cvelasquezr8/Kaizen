@@ -1,5 +1,5 @@
 # install-gate
-PreToolUse guard for `Bash` and `PowerShell` (`tool_input.command`). Nothing third-party is installed before it was scanned, reviewed by someone who did not fetch it, and checked against what is already installed. It parses the command with `hooks/lib/shell-parse.mjs` (so `bash -c`, `powershell -Command` and `cmd /c` are read too), reads scan receipts, and never runs anything. It runs in log mode until the owner sets it to `enforce` in `guards.json` (see `hooks/lib/README.md`). CRITICAL is the exception: it is denied in every mode.
+PreToolUse guard for `Bash` and `PowerShell` (`tool_input.command`). Nothing third-party is installed before it was scanned, reviewed by someone who did not fetch it, and checked against what is already installed. It parses the command with `hooks/lib/shell-parse.mjs` (so `bash -c`, `powershell -Command` and `cmd /c` are read too), reads scan receipts, and never runs anything. It runs in log mode until the owner sets it to `enforce` in `guards.json` (see `hooks/lib/README.md`). Two rules are the exception and are denied in every mode: a CRITICAL receipt, and a write of the project store by a subagent or a worker pane.
 
 ## What it does
 - `claude plugin marketplace add` is allowed: it only clones the marketplace into `<profile>/plugins/marketplaces/<name>`; nothing is enabled.
@@ -8,12 +8,15 @@ PreToolUse guard for `Bash` and `PowerShell` (`tool_input.command`). Nothing thi
 - `npx skills add`, `git clone` into a skills or agents folder, and `cp`, `Copy-Item`, `mv`, `rsync`, `xcopy`, `robocopy` into one are denied. A skills or agents folder is `<profile>/skills`, `<profile>/agents`, or any `.claude/skills|agents` or `.agents/skills|agents`. The way in is the quarantine flow: `git clone` into `~/.claude/kaizen/quarantine/<name>`, scan, review, inventory, then `node tools/skill-scan/promote.mjs <folder> <target>` (atomic copy, refuses when the content changed after the review).
 - `tools/skill-scan` (`skill-scan.mjs`, `promote.mjs`) is loaded only for a command with `claude plugin install`, so every other command starts without reading it. If it cannot be loaded, an install command ends as an infrastructure failure (exit 1, blocked by `onFailure`), never as an allow.
 
+- The store of the project hooks, scripts and skills (`tools/project`, `~/.claude/kaizen/projects`) is written on the main thread only. A subagent and a worker pane are denied `link`, `add` and `remove` of `tools/project/project.mjs`, through any path to it (relative, after a `cd`, a junction, an installed copy, `bash -c`, `wsl --exec`, a variable that holds the path on a line that names the file). They are also denied a subcommand that is not literal where the file is run (by `node`, `bun`, `deno`, a program held in a variable, or the file itself), and a line the gate cannot read that names `project.mjs`. `list`, `check`, reading the file and testing it pass. The main thread is never touched by this rule. A script that imports the module is not seen: this is a cooperative control, and the command refuses a worker pane by itself.
+
 ## Rules
 Each rule name is also the name a hatch uses: `# kaizen-allow <rule>: <reason>` on the first line (main thread only). Every deny carries a `Recover:` line with the next step.
 
 | Rule | Denies | Hatch |
 | --- | --- | --- |
 | `install-critical` | the receipt status is CRITICAL | none, no allowlist, denied in every mode |
+| `project-write` | a subagent or a worker pane that runs `link`, `add` or `remove` of `tools/project/project.mjs`, or a line that hides which of them it runs | none, no allowlist, no retry cap, denied in every mode; the main thread runs the command with the words of the owner |
 | `install-unscanned` | no receipt for the plugin's current content (never scanned, or it changed), an unreadable receipt, `--marketplace` (clone and install in one step), a plugin not named `<plugin>@<marketplace>`, a marketplace that is not added, a plugin not listed, a source outside the clone (`github`, `url`, a path that leaves it), any `claude plugin update` | none |
 | `install-no-inventory` | the receipt has no inventory entry, or its decision is `reuse` | none |
 | `install-no-review` | no review by `validator` on the receipt | none |

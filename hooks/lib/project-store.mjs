@@ -3,13 +3,14 @@
 // A wrong match would run the hook of another project, so whatever cannot be told for sure gives no project and no `ok`.
 // How it reads: in the registry gitDirs are absolute, addedAt and quote are text, the digest is lowercase hex and timeoutS is any number
 // from 1 to 25. A relative path in a git file starts at the folder of that file. An item file that cannot be read makes its item 'changed'.
-// An absolute path has no NUL, and on Windows it names its drive or share.
+// An absolute path has no NUL, and on Windows it names its drive, or a server and a share.
 // Folders are compared by real path. On Windows only A to Z is folded; on the WSL share the two host names are one, the distribution folds
 // A to Z and the Linux part keeps its case. A folder that is not there takes the real path of its nearest existing parent plus the rest. A
 // name that is there and does not resolve, or any error other than not found, gives no project (a root or gitDir like that holds nothing).
 // Whoever writes the registry records real paths. A root on another volume (drive, or share) than the session folder, as named and as real,
-// is never touched, so one written through a link or another drive name may miss. A gitDir on another volume is touched only when the
-// session's own `.git` file names, as written, a folder directly in its `worktrees`.
+// is never touched, so one written through a link or another drive name may miss, and may also leave the session to the project of an outer
+// folder. A gitDir on another volume is touched only when the session's own `.git` file names, as written, a folder directly in its
+// `worktrees`.
 // The back name read in a recorded repository is resolved wherever it points: a copied or forged `.git` file that names a recorded worktree
 // kept on an absent share reaches for that share.
 // A session in a bare repository that lies inside another repository belongs to the outer one.
@@ -19,10 +20,10 @@ import path from 'node:path';
 import { folderDigest } from '../../tools/skill-scan/skill-scan.mjs';
 import { wslPath } from './written-repos.mjs';
 
-const NAME = /^[a-z0-9][a-z0-9-]{0,62}$/;
+export const NAME = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const DIGEST = /^[0-9a-f]{64}$/;
-const TYPES = ['hook', 'script', 'skill'];
-const EVENTS = ['PreToolUse', 'PostToolUse', 'UserPromptSubmit', 'Stop', 'SessionStart', 'SubagentStart'];
+export const TYPES = ['hook', 'script', 'skill'];
+export const EVENTS = ['PreToolUse', 'PostToolUse', 'UserPromptSubmit', 'Stop', 'SessionStart', 'SubagentStart'];
 const MAX_GIT_FILE = 4096; // the files that link a worktree hold one path each
 
 // A git file holds one short line. A size of 0 is also what a pipe on the share shows, and opening one blocks every session on the share.
@@ -63,13 +64,16 @@ const DISK = {
   },
 };
 
+// The real folder, also for one that is not there yet; whoever writes the registry records these.
+export const realPath = DISK.real;
+
 // One place for every profile and project-scope install of a user, so it depends on nothing but the home folder.
 export const storeDir = (home = os.homedir()) => path.join(home, '.claude', 'kaizen', 'projects');
 
 const foldAZ = (s) => s.replace(/[A-Z]/g, (c) => c.toLowerCase());
 // The text under which two names of one folder compare equal. A wider fold than A to Z joins folders that the disk keeps apart (the Kelvin
 // sign and k), and the real path already gives every other letter its case.
-function folderKey(p) {
+export function folderKey(p) {
   if (process.platform !== 'win32') return p;
   const plain = p.replace(/^\\\\\?\\(UNC\\)?/i, (prefix, unc) => (unc ? '\\\\' : ''));
   const share = /^\\\\(?:wsl\.localhost|wsl\$)\\([^\\]+)(.*)$/is.exec(plain);
@@ -78,8 +82,8 @@ function folderKey(p) {
 
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const isName = (v) => typeof v === 'string' && NAME.test(v);
-// On Windows `\x` and `/x` would be read on the drive of the process.
-const isAbsolute = (v) => typeof v === 'string' && !v.includes('\0') && (process.platform === 'win32' ? /^([a-z]:[\\/]|[\\/]{2})/i.test(v) : path.isAbsolute(v));
+// On Windows `\x` and `/x` would be read on the drive of the process, and `\\x` names no share.
+const isAbsolute = (v) => typeof v === 'string' && !v.includes('\0') && (process.platform === 'win32' ? /^([a-z]:[\\/]|[\\/]{2}[^\\/]+[\\/]+[^\\/])/i.test(v) : path.isAbsolute(v));
 // A recorded file stays inside the folder of its item.
 const isInner = (f) => typeof f === 'string' && f !== '' && !/^\/|^[a-z]:|\\|\0/i.test(f) && !f.split('/').includes('..');
 
@@ -108,7 +112,8 @@ function itemProblem(item) {
 }
 
 // What is wrong with the form of the registry, or null. It names fields and positions; of the content only an unknown key is shown.
-function formProblem(data) {
+// Whoever writes the registry asks it first, so nothing is written that would then be refused.
+export function formProblem(data) {
   const other = (at) => `another form at ${at}`;
   const outside = (at, key) => `a key outside the form at ${at}: ${shown(key)}`;
   if (!isObject(data)) return other('version or projects');
