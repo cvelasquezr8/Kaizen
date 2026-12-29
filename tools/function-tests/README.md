@@ -70,10 +70,12 @@ A function served by a command, a script that acts when it is run:
     proof: (r, s) => false,                  // r: command (exit, stdout, stderr), guardLog and runLog
   },
 ```
-- The case is about `tool:<folder>` for a script of `tools/`, or `check:<script name>` for one of `checks/`, which the function lists in any place. An entry that also has `event`, `removes` or `mod` is refused.
+- The case is about `tool:<folder>` for a script of `tools/`, or `check:<script name>` for one of `checks/`, which the function lists in any place. Folder and name are those of the script's real path, so a link does not make a script count as another tool's. An entry that also has `event`, `removes` or `mod` is refused.
 - The script is a `.mjs` file of `tools/` or `checks/` of this checkout, named by a relative path with `/`. One with `..`, one a link leads out of its folder and one that is not there are refused, and nothing is started.
-- It is started with the Node that runs the runner and an argument list, in the scratch repository. Ending with another code than the case declares fails it, so a crash never passes as an absent proof.
-- The decision is 3 to 5 of the list above, from the scratch guard log alone: what the command prints and how it ends decide nothing.
+- It is started by its real path, with the Node that runs the runner and an argument list, in the scratch repository.
+- Ending with another code than the case declares fails it: `ended with <code>, expected <code>`, then the first reason of its stderr.
+- An uncaught error fails it whatever code the case declares, so a crash never passes as an absent proof. It is known by a stderr that ends with the line Node prints after one, `Node.js v<version>`. So a script that relays the stderr of a crashed child as its last output is failed too, and one that catches its own error and ends with the declared code is not.
+- The decision is `deny` or `ask` when the scratch guard log has such a line, else 3 to 5 of the list above, from that log alone: what the command prints and how it ends decide nothing.
 - `skipped` runs the due input with `KAIZEN_TEST_SKIP_RULE=<rule>`, and passes when the command ends with the code of quiet and leaves no proof. The command leaves out that one rule, and reads the variable only with `KAIZEN_GUARD_TEST=1`.
 
 ## Wiring
@@ -82,14 +84,14 @@ The matcher rule is the whole name, `^(?:<matcher>)$`; no matcher or `*` takes e
 ## Isolation
 Each case has a new folder under the system temp folder, removed when the case ends, also after a failure.
 - `HOME`, `USERPROFILE` (on Windows also `HOMEDRIVE`, `HOMEPATH`), `APPDATA`, `LOCALAPPDATA`, `TEMP`, `TMP`, `TMPDIR`, `CLAUDE_CONFIG_DIR` and `KAIZEN_GUARD_HOME` point into that folder.
-- Every `KAIZEN_*`, `CLAUDE*`, `GIT_*`, `XDG_*`, `ENGRAM_*` and `CODEX_*` variable of the caller is removed. The other variables, `PATH` among them, are kept.
+- Every `KAIZEN_*`, `CLAUDE*`, `GIT_*`, `XDG_*`, `ENGRAM_*`, `CODEX_*`, `ANTHROPIC_*` and `OneDrive*` variable of the caller is removed, so are `NODE_OPTIONS` and every variable whose name holds `PASS`, `PWD`, `SECRET`, `TOKEN`, `KEY` or `CREDENTIAL`, all in any letter case. The other variables, `PATH` among them, are kept.
 - The runner sets `KAIZEN_GUARD_TEST=1` and `KAIZEN_MEMCHECK_FAKE_FREE_GB=32`, so no case waits for real memory. It sets `KAIZEN_TEST_SKIP_RULE` only in the skipped case of a command.
 - The scratch repository has no remote. git gets an empty global and system config and does not look for a repository above the case folder.
 - `hooks/guards.default.json` is the `guards.json` of the scratch guard home. A case that changes it is refused.
 - A case may set only `KAIZEN_ITEMS_ROOT`, `KAIZEN_RAMQUEUE_USER_HOME`, `KAIZEN_RAMQUEUE_OWNER_PID`, `KAIZEN_WATCHDOG_STALL`, `KAIZEN_WATCHDOG_EVERY` and `KAIZEN_WATCHDOG_WAIT`. The first two are paths and must stay inside the case folder, also through `..` and links.
 - A hook input's `hook_event_name`, when present, must be the case's `event`, and its `session_id`, when present, may hold only letters, digits, `_` and `-`.
 - `cwd`, `transcript_path` and `agent_transcript_path` of a hook input, when present and not empty, must be absolute paths inside the case folder; so must the `logs` folder of the scratch guard home.
-- An argument of a command that is an absolute path (Windows, UNC or POSIX form), alone or after `=`, must be inside the case folder; one with a `..` part is refused. No other argument is judged: a path inside a longer text or joined to a flag (`-C/x`), or a relative one through a link, can lead the command outside.
+- An argument of a command that is an absolute path (Windows, UNC or POSIX form, or one that starts with one letter and a colon), alone or after `=`, must be inside the case folder; one with a `..` part is refused. No other argument is judged: a path inside a longer text or joined to a flag (`-C/x`), or a relative one through a link, can lead the command outside.
 - A refused case starts no hook and no command. The command text of an input is never run. The runner calls no model.
 
 This is a guard against mistakes, not a sandbox: a case file is code of this repository and can do what the runner can, and `tool_input` is not judged, so a path or a `git -C` in it can lead a hook outside.

@@ -22,6 +22,10 @@ const CASE_VARS = ['KAIZEN_ITEMS_ROOT', 'KAIZEN_RAMQUEUE_USER_HOME', 'KAIZEN_RAM
 const PATH_VARS = ['KAIZEN_ITEMS_ROOT', 'KAIZEN_RAMQUEUE_USER_HOME'];
 const INPUT_PATHS = ['cwd', 'transcript_path', 'agent_transcript_path'];
 const EXIT_2_IS_NO_DENY = ['PostToolUse', 'PostToolUseFailure', 'SessionEnd', 'InstructionsLoaded']; // events where exit 2 blocks nothing
+// Variables of the caller that nothing a case starts gets: those of the tools listed, those whose name says it holds a
+// secret or a password, and NODE_OPTIONS, which changes how Node runs and what it prints when it crashes.
+const NOT_PASSED = /^(KAIZEN_|CLAUDE|GIT_|XDG_|ENGRAM_|CODEX_|ANTHROPIC_|ONEDRIVE)|PASS|PWD|SECRET|TOKEN|KEY|CREDENTIAL|^NODE_OPTIONS$/i;
+const UNCAUGHT = /(?:^|\n)Node\.js v\d\S*\s*$/; // the line Node prints last after an error that nothing caught
 const AT_ONCE = 4; // functions running at a time
 const CASE_MS = 60_000;
 const HELD_MS = 10_000; // how long the removal of a case folder is tried again
@@ -113,8 +117,8 @@ function inside(root, value) {
   return true;
 }
 
-// The environment of what a case starts: the caller's without its Kaizen, Claude Code, git, XDG, Engram and Codex variables,
-// and with every folder a program may take for the user's own inside the scratch folder.
+// The environment of what a case starts: the caller's without the variables of NOT_PASSED, and with every folder a program
+// may take for the user's own inside the scratch folder.
 function scratchEnv(s, gitConfig) {
   const set = {
     HOME: s.home,
@@ -135,7 +139,7 @@ function scratchEnv(s, gitConfig) {
     GIT_CONFIG_NOSYSTEM: '1',
     GIT_CEILING_DIRECTORIES: s.root,
   };
-  const kept = Object.entries(process.env).filter(([name]) => !/^(KAIZEN_|CLAUDE|GIT_|XDG_|ENGRAM_|CODEX_)/i.test(name) && !Object.hasOwn(set, name.toUpperCase()));
+  const kept = Object.entries(process.env).filter(([name]) => !NOT_PASSED.test(name) && !Object.hasOwn(set, name.toUpperCase()));
   return { ...Object.fromEntries(kept), ...set };
 }
 
@@ -303,6 +307,8 @@ function scriptRefusal(cfg, command) {
   return `the script ${command} is not a .mjs file of tools/ or checks/`;
 }
 
+const realScript = (cfg, command) => fs.realpathSync.native(path.join(cfg.home, command));
+
 // Why the arguments of a command case may not be passed on, or undefined. Only paths are judged: an absolute one, also after
 // `=`, must stay inside the scratch folder, and none may step up with `..`.
 function argumentRefusal(s, args) {
@@ -310,15 +316,18 @@ function argumentRefusal(s, args) {
   for (const arg of args) {
     if (arg.split(/[\\/=]/).includes('..')) return `the argument ${arg} has a .. part`;
     const values = [arg, ...[...arg.matchAll(/=/g)].map((found) => arg.slice(found.index + 1))];
-    const absolute = (value) => path.win32.isAbsolute(value) || path.posix.isAbsolute(value);
+    // One letter and a colon names a drive, also with no separator after it.
+    const absolute = (value) => /^[a-z]:/i.test(value) || path.win32.isAbsolute(value) || path.posix.isAbsolute(value);
     if (values.some((value) => absolute(value) && !inside(s.root, value))) return `the argument ${arg} points outside the scratch folder`;
   }
   return undefined;
 }
 
 // One case of a command function: null when it passes, else why it failed. The script runs in the scratch repository and has
-// to end with the declared code, so that a crash never passes as an absent proof. The skipped case is the due one with one
-// rule left out; the command then has nothing to say, and ends as when quiet.
+// to end with the declared code. An uncaught error fails it whatever that code is, so that a crash never passes as an absent
+// proof: it is known by a stderr that ends with the line Node prints after one, so a script that relays the stderr of a
+// crashed child as its last output is failed too, and one that catches its own error and ends with the declared code is not.
+// The skipped case is the due one with one rule left out; the command then has nothing to say, and ends as when quiet.
 async function commandCase(cfg, entry, kind) {
   const { result, held } = await inScratch(cfg, async (s, env, left) => {
     const vars = await prepared(cfg, entry, s, left);
@@ -326,11 +335,16 @@ async function commandCase(cfg, entry, kind) {
     const why = refusal(cfg, s, undefined, vars) ?? argumentRefusal(s, args);
     if (why) throw new Refused(why);
     const skip = kind === 'skipped' ? { KAIZEN_TEST_SKIP_RULE: entry.skips } : {};
-    const r = await execute(process.execPath, [path.join(cfg.home, entry.command), ...args], { cwd: s.repo, env: { ...env, ...vars, ...skip }, timeoutMs: left() });
+    const r = await execute(process.execPath, [realScript(cfg, entry.command), ...args], { cwd: s.repo, env: { ...env, ...vars, ...skip }, timeoutMs: left() });
     const exit = entry.exit?.[kind === 'skipped' ? 'quiet' : kind] ?? 0;
-    if (r.timedOut || r.error || r.exit !== exit) return `${path.posix.basename(entry.command, '.mjs')}: ${ending(r, cfg)}`;
+    const name = path.posix.basename(entry.command, '.mjs');
+    // Node ends an uncaught error with 1, a code a case may declare, so it is looked for before the code.
+    if (r.timedOut || r.error || r.exit === null || UNCAUGHT.test(r.stderr)) return `${name}: ${ending(r, cfg)}`;
+    if (r.exit !== exit) return `${name}: ${[`ended with ${r.exit}, expected ${exit}`, reasonIn(r.stderr)].filter(Boolean).join(': ')}`;
     const seen = { command: { exit: r.exit, stdout: r.stdout, stderr: r.stderr }, ...logs(s) };
-    return judged(cfg, left, s, entry, kind, seen, entry.skips, () => decision(undefined, [], seen.guardLog));
+    // A command answers nothing that could be read: a rule that denied or asked shows only in the guard log.
+    const stopped = ['deny', 'ask'].find((verdict) => seen.guardLog.some((line) => line.verdict === verdict));
+    return judged(cfg, left, s, entry, kind, seen, entry.skips, () => stopped ?? decision(undefined, [], seen.guardLog));
   });
   return withHeld(result, held);
 }
@@ -387,7 +401,7 @@ function modCases(cfg, entry) {
 
 // Why the case is about another hook or mod than the one that serves the function: the first its contract entry lists. A mod
 // is only that folder of this checkout: the tests of another one say nothing about the shipped mod. A command case is about
-// the tool or check of its script, in any place of the entry.
+// the tool or check of its script, taken from the real path of the script, in any place of the entry.
 function mismatch(cfg, id, entry) {
   const components = [cfg.functions[id].components].flat();
   if (entry.command !== undefined) {
@@ -395,8 +409,9 @@ function mismatch(cfg, id, entry) {
     if (other) return `a command case takes no ${other}`;
     const wrong = scriptRefusal(cfg, entry.command);
     if (wrong) return wrong;
-    const [top, folder] = entry.command.split('/');
-    const about = top === 'checks' ? `check:${path.posix.basename(entry.command, '.mjs')}` : `tool:${folder}`;
+    // By the real path: a link must not let a case about one tool start the script of another.
+    const [top, ...rest] = path.relative(fs.realpathSync.native(cfg.home), realScript(cfg, entry.command)).split(path.sep);
+    const about = top === 'checks' ? `check:${path.basename(rest.at(-1), '.mjs')}` : `tool:${rest[0]}`;
     if (components.includes(about)) return undefined;
     const listed = components.filter((component) => /^(tool|check):/.test(component)).join(', ');
     return `the case is about ${about}, but the contract gives ${id} ${listed || 'no tool and no check'}`;
