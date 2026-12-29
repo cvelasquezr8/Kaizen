@@ -75,7 +75,7 @@ flowchart LR
 | Decision challenge | Attacks a choice that is hard to reverse, such as a data migration, before it is made. | Guided |
 | Estimates and waves | Estimates a task from past ones and shows which tasks can run at the same time. | Guided |
 | Task board | Shows every task of a large work item with its state and proof, plus a board for the final review. | Guided |
-| User stories from tickets | Turns a ticket into a story with acceptance criteria. | Planned |
+| User stories from tickets | Turns a ticket someone else wrote into a story with acceptance criteria, which you confirm before the plan. | Guided |
 
 ### Building
 | Function | What it does | Status |
