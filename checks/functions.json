@@ -1,0 +1,1039 @@
+{
+  "functions": {
+    "F01": {
+      "name": "Señales para aprender",
+      "area": "Autoaprendizaje",
+      "kind": "C",
+      "state": "records",
+      "wave": 2,
+      "due": "a CONFIRMED finding, an owner correction or a second fix is recorded",
+      "quiet": "a task with no signal",
+      "proof": "a lesson row that is not `none`",
+      "forcedBy": "metrics rule of the close hook",
+      "components": [
+        "hook:task-close-check",
+        "tool:metrics"
+      ]
+    },
+    "F02": {
+      "name": "Biblioteca de lecciones",
+      "area": "Autoaprendizaje",
+      "kind": "C",
+      "state": "extend",
+      "wave": 2,
+      "due": "a lesson row names `kaizen:<file>`",
+      "quiet": "a row that says `none` or `project:`",
+      "proof": "the file exists and passes check-lessons",
+      "forcedBy": "close hook runs check-lessons",
+      "components": [
+        "check:check-lessons"
+      ]
+    },
+    "F03": {
+      "name": "Prueba antes de adoptar",
+      "area": "Autoaprendizaje",
+      "kind": "C",
+      "state": "extend",
+      "wave": 2,
+      "due": "a lesson is marked adopted",
+      "quiet": "a lesson marked deferred or dropped",
+      "proof": "probe result and control filled in the lesson",
+      "forcedBy": "check-lessons refuses adopted without a probe",
+      "components": [
+        "check:check-lessons"
+      ]
+    },
+    "F04": {
+      "name": "Escalera de lecciones",
+      "area": "Autoaprendizaje",
+      "kind": "C",
+      "state": "build",
+      "wave": 5,
+      "due": "the same cue shows up in a second lesson",
+      "quiet": "a cue seen for the first time",
+      "proof": "the new lesson names the next step (script or hook)",
+      "forcedBy": "check-lessons compares cues",
+      "components": [
+        "check:check-lessons"
+      ]
+    },
+    "F05": {
+      "name": "Lección por tarea",
+      "area": "Autoaprendizaje",
+      "kind": "C",
+      "state": "records",
+      "wave": 2,
+      "due": "a task turns done",
+      "quiet": "a task done before the start of the rule",
+      "proof": "one lesson row",
+      "forcedBy": "metrics rule of the close hook",
+      "components": [
+        "hook:task-close-check",
+        "tool:metrics"
+      ]
+    },
+    "F06": {
+      "name": "Retiro de reglas viejas",
+      "area": "Autoaprendizaje",
+      "kind": "P",
+      "state": "build",
+      "wave": 4,
+      "due": "once a month",
+      "quiet": "a review younger than a month",
+      "proof": "a dated review with keep or retire per rule",
+      "forcedBy": "scheduled task; the doctor says when it is late",
+      "components": []
+    },
+    "F07": {
+      "name": "Evaluación de skills",
+      "area": "Autoaprendizaje",
+      "kind": "B",
+      "state": "extend",
+      "wave": 5,
+      "due": "the text of a skill changes in a commit",
+      "quiet": "a change that touches no skill",
+      "proof": "a scored result, or his no on record",
+      "forcedBy": "the close hook asks the owner with the cost; it runs on his yes",
+      "components": [
+        "tool:skill-eval"
+      ]
+    },
+    "F08": {
+      "name": "Hooks y skills por proyecto",
+      "area": "Autoaprendizaje",
+      "kind": "X",
+      "state": "waits",
+      "wave": 6,
+      "due": "set by its own plan, not built yet",
+      "quiet": "another project",
+      "proof": "set by its own plan, not built yet",
+      "forcedBy": "set by its own plan, not built yet",
+      "components": []
+    },
+    "F09": {
+      "name": "Tokens y costo",
+      "area": "Métricas",
+      "kind": "C",
+      "state": "records",
+      "wave": 2,
+      "due": "a task turns done",
+      "quiet": "a dropped task",
+      "proof": "measure row with tokens and cost, or a reason",
+      "forcedBy": "metrics rule of the close hook",
+      "components": [
+        "tool:metrics"
+      ]
+    },
+    "F10": {
+      "name": "Calidad por tarea",
+      "area": "Métricas",
+      "kind": "P",
+      "state": "extend",
+      "wave": 4,
+      "due": "the weekly report runs",
+      "quiet": "a week with no closed task",
+      "proof": "score and first-pass yield in the report",
+      "forcedBy": "weekly report section",
+      "components": [
+        "tool:metrics"
+      ]
+    },
+    "F11": {
+      "name": "Medición al cerrar",
+      "area": "Métricas",
+      "kind": "H",
+      "state": "extend",
+      "wave": 2,
+      "due": "a task turns done",
+      "quiet": "a task still in progress",
+      "proof": "measure row newer than the last audit",
+      "forcedBy": "the close hook runs `measure` itself instead of asking",
+      "components": [
+        "hook:task-close-check",
+        "tool:metrics"
+      ]
+    },
+    "F12": {
+      "name": "Datos completos por tarea",
+      "area": "Métricas",
+      "kind": "C",
+      "state": "records",
+      "wave": 2,
+      "due": "a task turns done",
+      "quiet": "a session that never named the task",
+      "proof": "estimate, audit, lesson and measure rows",
+      "forcedBy": "metrics rule set to enforce",
+      "components": [
+        "hook:task-close-check",
+        "tool:metrics"
+      ]
+    },
+    "F13": {
+      "name": "Informe semanal",
+      "area": "Métricas",
+      "kind": "P",
+      "state": "extend",
+      "wave": 4,
+      "due": "the weekly boundary passes",
+      "quiet": "the report of the week exists",
+      "proof": "this week report file",
+      "forcedBy": "scheduled task; the doctor says when it is late",
+      "components": [
+        "tool:metrics"
+      ]
+    },
+    "F14": {
+      "name": "Vista general",
+      "area": "Métricas",
+      "kind": "P",
+      "state": "extend",
+      "wave": 4,
+      "due": "the weekly report runs",
+      "quiet": "the report of the week exists",
+      "proof": "the general report beside the weekly one",
+      "forcedBy": "the same scheduled task",
+      "components": [
+        "tool:factory-report"
+      ]
+    },
+    "F15": {
+      "name": "Límites de tu cuenta",
+      "area": "Métricas",
+      "kind": "B",
+      "state": "records",
+      "wave": 3,
+      "due": "a worker is about to start",
+      "quiet": "usage under the line",
+      "proof": "a usage reading younger than 15 minutes, under the stop line",
+      "forcedBy": "new hook on Agent",
+      "components": [
+        "hook:quota-guard",
+        "tool:usage",
+        "tool:codex-account"
+      ]
+    },
+    "F16": {
+      "name": "Estimación por historial",
+      "area": "Estimación",
+      "kind": "B",
+      "state": "extend",
+      "wave": 3,
+      "due": "a plan is approved",
+      "quiet": "a Change (short plan)",
+      "proof": "the Estimate line of the plan",
+      "forcedBy": "approve-work refuses a plan without it",
+      "components": [
+        "tool:metrics",
+        "tool:approve-work"
+      ]
+    },
+    "F17": {
+      "name": "Estimación del plan",
+      "area": "Estimación",
+      "kind": "B",
+      "state": "build",
+      "wave": 3,
+      "due": "the first worker of a task starts",
+      "quiet": "an agent with no task tag",
+      "proof": "a task row with minutes in the ledger",
+      "forcedBy": "the Agent hook reads the [Tn] tag and denies",
+      "components": []
+    },
+    "F18": {
+      "name": "Estimado contra real",
+      "area": "Estimación",
+      "kind": "C",
+      "state": "acts",
+      "wave": 2,
+      "due": "a close row is written",
+      "quiet": "a task with no estimate (it says so)",
+      "proof": "the estimate vs actual line",
+      "forcedBy": "printed by the close row itself",
+      "components": [
+        "tool:metrics"
+      ]
+    },
+    "F19": {
+      "name": "Orden de las tareas",
+      "area": "Estimación",
+      "kind": "B",
+      "state": "build",
+      "wave": 3,
+      "due": "a plan with three or more open tasks is approved",
+      "quiet": "a plan with one or two tasks",
+      "proof": "the waves output saved beside the plan",
+      "forcedBy": "approve-work runs it and saves it",
+      "components": [
+        "tool:waves"
+      ]
+    },
+    "F20": {
+      "name": "Tres carriles",
+      "area": "Planificación",
+      "kind": "B",
+      "state": "build",
+      "wave": 3,
+      "due": "the first file edit or commit of a session",
+      "quiet": "a session that only reads",
+      "proof": "a `Kaizen: <lane>` line before it",
+      "forcedBy": "edit hook names the missing line",
+      "components": []
+    },
+    "F21": {
+      "name": "Investigación previa",
+      "area": "Planificación",
+      "kind": "B",
+      "state": "extend",
+      "wave": 3,
+      "due": "an Item plan is approved",
+      "quiet": "a Change",
+      "proof": "brief and gap register, with no open blocking gap",
+      "forcedBy": "plan-lint gate inside approve-work",
+      "components": [
+        "skill:discovery",
+        "tool:plan-lint",
+        "agent:web-researcher",
+        "agent:local-docs-explorer"
+      ]
+    },
+    "F22": {
+      "name": "Entrevista de planificación",
+      "area": "Planificación",
+      "kind": "B",
+      "state": "extend",
+      "wave": 3,
+      "due": "an Item plan is approved",
+      "quiet": "a Change",
+      "proof": "the owner answers quoted in the plan",
+      "forcedBy": "plan-lint gate inside approve-work",
+      "components": [
+        "skill:grilling"
+      ]
+    },
+    "F23": {
+      "name": "Juez del plan",
+      "area": "Planificación",
+      "kind": "B",
+      "state": "extend",
+      "wave": 3,
+      "due": "a medium or high plan is approved",
+      "quiet": "a low plan",
+      "proof": "the judge record and its recheck",
+      "forcedBy": "plan-lint gate inside approve-work",
+      "components": [
+        "tool:plan-lint"
+      ]
+    },
+    "F24": {
+      "name": "Revisión del plan",
+      "area": "Planificación",
+      "kind": "B",
+      "state": "extend",
+      "wave": 3,
+      "due": "any plan is approved",
+      "quiet": "a note that is not a plan",
+      "proof": "gate PASS with the digest of the plan",
+      "forcedBy": "approve-work runs it",
+      "components": [
+        "tool:plan-lint",
+        "tool:approve-work",
+        "skill:writing-plans"
+      ]
+    },
+    "F25": {
+      "name": "Desafío de decisiones",
+      "area": "Planificación",
+      "kind": "B",
+      "state": "extend",
+      "wave": 3,
+      "due": "a task is flagged irreversible or an enforce switch",
+      "quiet": "a reversible task",
+      "proof": "challenge record that ends in PROCEED",
+      "forcedBy": "the Agent hook denies the worker of that task",
+      "components": [
+        "skill:decision-challenge"
+      ]
+    },
+    "F26": {
+      "name": "Tablero de tareas",
+      "area": "Planificación",
+      "kind": "C",
+      "state": "extend",
+      "wave": 2,
+      "due": "a task starts or ends",
+      "quiet": "a Change (it has no board)",
+      "proof": "its row changed today",
+      "forcedBy": "the close hook names the skill",
+      "components": [
+        "skill:table-tasks",
+        "skill:table-audit"
+      ]
+    },
+    "F27": {
+      "name": "Historias de usuario",
+      "area": "Planificación",
+      "kind": "X",
+      "state": "waits",
+      "wave": 6,
+      "due": "set by its own plan, not built yet",
+      "quiet": "an own request with no ticket",
+      "proof": "set by its own plan, not built yet",
+      "forcedBy": "set by its own plan, not built yet",
+      "components": []
+    },
+    "F28": {
+      "name": "Agente que programa aparte",
+      "area": "Construcción",
+      "kind": "H",
+      "state": "extend",
+      "wave": 3,
+      "due": "the main thread edits code in an Item",
+      "quiet": "docs, boards and notes",
+      "proof": "the edit comes from a worker",
+      "forcedBy": "surface-guard also judges the main thread",
+      "components": [
+        "agent:worker",
+        "hook:surface-guard",
+        "skill:executing-plans"
+      ]
+    },
+    "F29": {
+      "name": "Prueba primero",
+      "area": "Construcción",
+      "kind": "C",
+      "state": "extend",
+      "wave": 2,
+      "due": "a task with a runnable test turns done",
+      "quiet": "a docs task",
+      "proof": "a tdd row with the RED and the GREEN run",
+      "forcedBy": "the close hook asks for the row",
+      "components": [
+        "skill:tdd"
+      ]
+    },
+    "F30": {
+      "name": "Búsqueda de la causa",
+      "area": "Construcción",
+      "kind": "C",
+      "state": "build",
+      "wave": 2,
+      "due": "a task of type bugfix turns done",
+      "quiet": "any other type",
+      "proof": "a cause line with file:line in the worker report",
+      "forcedBy": "worker-report hook",
+      "components": [
+        "skill:systematic-debugging"
+      ]
+    },
+    "F31": {
+      "name": "Simplificación",
+      "area": "Construcción",
+      "kind": "C",
+      "state": "build",
+      "wave": 2,
+      "due": "a medium or high code task turns done",
+      "quiet": "a low task",
+      "proof": "a simplify line: changed, or nothing to change",
+      "forcedBy": "worker-report hook",
+      "components": [
+        "skill:simplify"
+      ]
+    },
+    "F32": {
+      "name": "Informe comprobado",
+      "area": "Construcción",
+      "kind": "H",
+      "state": "acts",
+      "wave": 1,
+      "due": "a worker stops",
+      "quiet": "an auditor stops",
+      "proof": "its report matches the git delta",
+      "forcedBy": "worker-report hook",
+      "components": [
+        "hook:worker-report"
+      ]
+    },
+    "F33": {
+      "name": "Riesgo calculado",
+      "area": "Auditoría",
+      "kind": "H",
+      "state": "extend",
+      "wave": 2,
+      "due": "the commit of a task exists",
+      "quiet": "uncommitted work (counts as medium)",
+      "proof": "the tier file",
+      "forcedBy": "the close hook computes it when it is missing",
+      "components": [
+        "tool:risk-tier",
+        "check:check-review-tiers"
+      ]
+    },
+    "F34": {
+      "name": "Validador independiente",
+      "area": "Auditoría",
+      "kind": "C",
+      "state": "acts",
+      "wave": 2,
+      "due": "a task turns done",
+      "quiet": "a task still open",
+      "proof": "validator report with its gate block",
+      "forcedBy": "close hook",
+      "components": [
+        "agent:validator",
+        "tool:run-validator",
+        "skill:requesting-code-review",
+        "skill:verification-before-completion",
+        "check:check-auditor-prompts"
+      ]
+    },
+    "F35": {
+      "name": "Segundo modelo",
+      "area": "Auditoría",
+      "kind": "C",
+      "state": "acts",
+      "wave": 2,
+      "due": "a medium or high task turns done",
+      "quiet": "a proven low task",
+      "proof": "second report with its gate block",
+      "forcedBy": "close hook",
+      "components": [
+        "tool:codex-audit",
+        "agent:critic",
+        "skill:judgment-day"
+      ]
+    },
+    "F36": {
+      "name": "Panel de riesgo",
+      "area": "Auditoría",
+      "kind": "C",
+      "state": "extend",
+      "wave": 2,
+      "due": "a high task turns done",
+      "quiet": "a medium task",
+      "proof": "panel report with its three lenses",
+      "forcedBy": "close hook asks for it at high tier",
+      "components": [
+        "agent:critic"
+      ]
+    },
+    "F37": {
+      "name": "Verificador de hallazgos",
+      "area": "Auditoría",
+      "kind": "C",
+      "state": "extend",
+      "wave": 2,
+      "due": "an auditor reports a serious finding",
+      "quiet": "zero serious findings",
+      "proof": "verdicts file with its findings block",
+      "forcedBy": "close gate",
+      "components": [
+        "agent:finding-verifier"
+      ]
+    },
+    "F38": {
+      "name": "Revisión de la corrección",
+      "area": "Auditoría",
+      "kind": "C",
+      "state": "records",
+      "wave": 2,
+      "due": "a correction commit exists",
+      "quiet": "a task that passed the first time",
+      "proof": "a recheck that names that commit",
+      "forcedBy": "close gate set to enforce",
+      "components": [
+        "agent:review-validator"
+      ]
+    },
+    "F39": {
+      "name": "Paquete de evidencia",
+      "area": "Auditoría",
+      "kind": "B",
+      "state": "build",
+      "wave": 3,
+      "due": "an auditor is about to start",
+      "quiet": "a worker or a researcher",
+      "proof": "its brief names a packet that exists",
+      "forcedBy": "the Agent hook denies the auditor",
+      "components": [
+        "tool:audit-packet"
+      ]
+    },
+    "F40": {
+      "name": "Pruebas ocultas",
+      "area": "Auditoría",
+      "kind": "B",
+      "state": "extend",
+      "wave": 3,
+      "due": "a high task with a runnable test is approved",
+      "quiet": "a task that is not high",
+      "proof": "a hidden test stored, or a written reason",
+      "forcedBy": "plan-lint gate inside approve-work",
+      "components": [
+        "tool:judge",
+        "hook:judge-tripwire"
+      ]
+    },
+    "F41": {
+      "name": "Control de cierre",
+      "area": "Auditoría",
+      "kind": "H",
+      "state": "acts",
+      "wave": 1,
+      "due": "a session stops after closing a task",
+      "quiet": "a session that closed nothing",
+      "proof": "its line in the compliance log",
+      "forcedBy": "Stop hook",
+      "components": [
+        "hook:task-close-check",
+        "tool:compliance"
+      ]
+    },
+    "F42": {
+      "name": "Auditoría sorpresa",
+      "area": "Auditoría",
+      "kind": "P",
+      "state": "extend",
+      "wave": 4,
+      "due": "its random time of the week comes",
+      "quiet": "a week already sampled",
+      "proof": "this week report",
+      "forcedBy": "scheduled task; the doctor says when it is late",
+      "components": [
+        "tool:surprise-audit"
+      ]
+    },
+    "F43": {
+      "name": "Suite completa",
+      "area": "Auditoría",
+      "kind": "B",
+      "state": "build",
+      "wave": 3,
+      "due": "a push to main is about to run",
+      "quiet": "a push of docs only",
+      "proof": "a clean suite result for that exact commit",
+      "forcedBy": "publish-guard reads the result",
+      "components": [
+        "tool:suite",
+        "check:check-brain-agnostic",
+        "check:check-catalog",
+        "check:check-core",
+        "check:check-hooks",
+        "check:check-method",
+        "check:check-prompts",
+        "check:check-skills"
+      ]
+    },
+    "F44": {
+      "name": "Comandos destructivos",
+      "area": "Seguridad",
+      "kind": "H",
+      "state": "acts",
+      "wave": 1,
+      "due": "a destructive command is about to run",
+      "quiet": "a read-only command that quotes one",
+      "proof": "a deny line in the guard log",
+      "forcedBy": "danger-guard",
+      "components": [
+        "hook:danger-guard"
+      ]
+    },
+    "F45": {
+      "name": "Publicación",
+      "area": "Seguridad",
+      "kind": "H",
+      "state": "acts",
+      "wave": 1,
+      "due": "a push or a merge is about to run",
+      "quiet": "git fetch, git log",
+      "proof": "a deny line in the guard log",
+      "forcedBy": "publish-guard",
+      "components": [
+        "hook:publish-guard"
+      ]
+    },
+    "F46": {
+      "name": "Commits",
+      "area": "Seguridad",
+      "kind": "H",
+      "state": "acts",
+      "wave": 1,
+      "due": "a commit is about to run",
+      "quiet": "a clean commit",
+      "proof": "a run line, and a deny for a bad one",
+      "forcedBy": "commit-guard",
+      "components": [
+        "hook:commit-guard"
+      ]
+    },
+    "F47": {
+      "name": "Archivos secretos",
+      "area": "Seguridad",
+      "kind": "H",
+      "state": "records",
+      "wave": 1,
+      "due": "a secret file is about to be read",
+      "quiet": "an example env file",
+      "proof": "a would-deny line in the guard log until the switch, then a deny line",
+      "forcedBy": "sensitive-path-guard set to enforce",
+      "components": [
+        "hook:sensitive-path-guard"
+      ]
+    },
+    "F48": {
+      "name": "Instalaciones de terceros",
+      "area": "Seguridad",
+      "kind": "H",
+      "state": "acts",
+      "wave": 1,
+      "due": "a plugin or skill is about to be installed",
+      "quiet": "npm test",
+      "proof": "a scan receipt, or a deny",
+      "forcedBy": "install-gate",
+      "components": [
+        "hook:install-gate",
+        "tool:skill-scan"
+      ]
+    },
+    "F49": {
+      "name": "Límite de archivos",
+      "area": "Seguridad",
+      "kind": "H",
+      "state": "records",
+      "wave": 1,
+      "due": "a worker edits a file",
+      "quiet": "an edit inside the brief",
+      "proof": "a would-deny line in the guard log until the switch, then a deny line",
+      "forcedBy": "surface-guard set to enforce",
+      "components": [
+        "hook:surface-guard"
+      ]
+    },
+    "F50": {
+      "name": "Uso de Codex",
+      "area": "Seguridad",
+      "kind": "H",
+      "state": "acts",
+      "wave": 1,
+      "due": "codex is called directly",
+      "quiet": "the wrapper",
+      "proof": "a deny line in the guard log",
+      "forcedBy": "codex-guard",
+      "components": [
+        "hook:codex-guard"
+      ]
+    },
+    "F51": {
+      "name": "Permiso con tus palabras",
+      "area": "Seguridad",
+      "kind": "H",
+      "state": "acts",
+      "wave": 1,
+      "due": "a guard stops a call the owner allowed",
+      "quiet": "a hatch with no quote (still denied)",
+      "proof": "the quoted words in the log",
+      "forcedBy": "the guards",
+      "components": [
+        "hook:publish-guard",
+        "hook:danger-guard",
+        "hook:commit-guard",
+        "hook:install-gate"
+      ]
+    },
+    "F52": {
+      "name": "Varios agentes a la vez",
+      "area": "Trabajo en paralelo",
+      "kind": "B",
+      "state": "extend",
+      "wave": 3,
+      "due": "the waves output shows two or more tasks that can run together",
+      "quiet": "a plan with one task at a time",
+      "proof": "the chosen mode on record",
+      "forcedBy": "approve-work proposes the mode to the owner",
+      "components": [
+        "skill:hub-worker",
+        "skill:hub-paralelo",
+        "skill:hub-orquestador",
+        "tool:hub",
+        "tool:hub-viewer"
+      ]
+    },
+    "F53": {
+      "name": "Cola de memoria",
+      "area": "Trabajo en paralelo",
+      "kind": "H",
+      "state": "acts",
+      "wave": 1,
+      "due": "heavy work is about to start",
+      "quiet": "a light command",
+      "proof": "an admission line",
+      "forcedBy": "memcheck-hook",
+      "components": [
+        "hook:memcheck-hook",
+        "hook:memcheck-release",
+        "tool:memcheck"
+      ]
+    },
+    "F54": {
+      "name": "Aviso de choque",
+      "area": "Trabajo en paralelo",
+      "kind": "H",
+      "state": "acts",
+      "wave": 1,
+      "due": "a file another session changed in 30 minutes is edited",
+      "quiet": "a file nobody else touched",
+      "proof": "the question to the owner",
+      "forcedBy": "edit-collision",
+      "components": [
+        "mod:edit-collision"
+      ]
+    },
+    "F55": {
+      "name": "Vigilante",
+      "area": "Trabajo en paralelo",
+      "kind": "H",
+      "state": "acts",
+      "wave": 1,
+      "due": "a background agent starts",
+      "quiet": "a foreground agent",
+      "proof": "its watch line, and a wake on a stall",
+      "forcedBy": "watchdog-auto-start",
+      "components": [
+        "hook:watchdog-auto-start",
+        "tool:watchdog"
+      ]
+    },
+    "F56": {
+      "name": "Orden de sesiones",
+      "area": "Trabajo en paralelo",
+      "kind": "H",
+      "state": "extend",
+      "wave": 5,
+      "due": "memory is low and two or more sessions wait",
+      "quiet": "one session alone",
+      "proof": "a turns file with an order",
+      "forcedBy": "the queue message names the skill",
+      "components": [
+        "skill:coordinador",
+        "tool:memcheck"
+      ]
+    },
+    "F57": {
+      "name": "Limpieza de sobrantes",
+      "area": "Trabajo en paralelo",
+      "kind": "P",
+      "state": "build",
+      "wave": 4,
+      "due": "once a day",
+      "quiet": "folders of a live session",
+      "proof": "a sweep line",
+      "forcedBy": "scheduled task",
+      "components": [
+        "tool:scratch-ledger"
+      ]
+    },
+    "F58": {
+      "name": "Contexto automático",
+      "area": "Memoria y continuidad",
+      "kind": "H",
+      "state": "acts",
+      "wave": 1,
+      "due": "a prompt names a work item",
+      "quiet": "a prompt with no item",
+      "proof": "the context block and a session row",
+      "forcedBy": "item-context",
+      "components": [
+        "hook:item-context"
+      ]
+    },
+    "F59": {
+      "name": "Memoria entre sesiones",
+      "area": "Memoria y continuidad",
+      "kind": "C",
+      "state": "extend",
+      "wave": 2,
+      "due": "a session works on an item",
+      "quiet": "a session with no item",
+      "proof": "a memory search at the start and a save at the close",
+      "forcedBy": "close hook (the save exists, the search is new)",
+      "components": []
+    },
+    "F60": {
+      "name": "Recordatorio de guardado",
+      "area": "Memoria y continuidad",
+      "kind": "H",
+      "state": "acts",
+      "wave": 1,
+      "due": "the conversation is about to be summarized with unsaved board edits",
+      "quiet": "nothing left to save",
+      "proof": "the reminder",
+      "forcedBy": "precompact-nudge",
+      "components": [
+        "hook:precompact-nudge"
+      ]
+    },
+    "F61": {
+      "name": "Relevo de sesión",
+      "area": "Memoria y continuidad",
+      "kind": "H",
+      "state": "extend",
+      "wave": 5,
+      "due": "the context or the quota passes its limit",
+      "quiet": "a session under the limit",
+      "proof": "a handoff file newer than the crossing",
+      "forcedBy": "Stop hook names the skill",
+      "components": [
+        "skill:task-rollover"
+      ]
+    },
+    "F62": {
+      "name": "Archivo de sesiones",
+      "area": "Memoria y continuidad",
+      "kind": "C",
+      "state": "extend",
+      "wave": 5,
+      "due": "an item session hands off",
+      "quiet": "a session with no item",
+      "proof": "a row in the archive index",
+      "forcedBy": "the handoff step asks for it",
+      "components": [
+        "tool:session-archive"
+      ]
+    },
+    "F63": {
+      "name": "Respaldo de memoria",
+      "area": "Memoria y continuidad",
+      "kind": "P",
+      "state": "build",
+      "wave": 4,
+      "due": "once a day",
+      "quiet": "the backup of the day exists",
+      "proof": "a backup that restores",
+      "forcedBy": "scheduled task; the doctor says when it is late",
+      "components": [
+        "tool:engram-backup"
+      ]
+    },
+    "F64": {
+      "name": "Memoria de emergencia",
+      "area": "Memoria y continuidad",
+      "kind": "H",
+      "state": "extend",
+      "wave": 5,
+      "due": "Engram fails or is missing",
+      "quiet": "Engram answers",
+      "proof": "a note in the fallback file",
+      "forcedBy": "the close hook names it when the save fails",
+      "components": [
+        "tool:memory-fallback"
+      ]
+    },
+    "F65": {
+      "name": "Documentación",
+      "area": "Memoria y continuidad",
+      "kind": "C",
+      "state": "extend",
+      "wave": 2,
+      "due": "an item with business rules closes",
+      "quiet": "a Kaizen tool task",
+      "proof": "the technical and the business doc",
+      "forcedBy": "close hook",
+      "components": [
+        "skill:docs"
+      ]
+    },
+    "F66": {
+      "name": "Instalador con plan",
+      "area": "Instalación y control",
+      "kind": "H",
+      "state": "build",
+      "wave": 4,
+      "due": "main moved and the installed copy is older",
+      "quiet": "the copy is up to date",
+      "proof": "a manifest that matches main",
+      "forcedBy": "a session start line says it is behind",
+      "components": [
+        "tool:install"
+      ]
+    },
+    "F67": {
+      "name": "Diagnóstico",
+      "area": "Instalación y control",
+      "kind": "P",
+      "state": "extend",
+      "wave": 4,
+      "due": "after each install and once a day",
+      "quiet": "a result of today",
+      "proof": "a dated doctor result",
+      "forcedBy": "installer (exists) and scheduled task",
+      "components": [
+        "check:doctor"
+      ]
+    },
+    "F68": {
+      "name": "Detector de piezas dormidas",
+      "area": "Instalación y control",
+      "kind": "P",
+      "state": "extend",
+      "wave": 4,
+      "due": "once a day",
+      "quiet": "a result of today",
+      "proof": "a dated result with 0 broken",
+      "forcedBy": "scheduled task",
+      "components": [
+        "check:liveness",
+        "check:liveness-scan",
+        "hook:instructions-log"
+      ]
+    },
+    "F69": {
+      "name": "Capa privada",
+      "area": "Instalación y control",
+      "kind": "H",
+      "state": "extend",
+      "wave": 4,
+      "due": "an install runs on a home that already used an overlay",
+      "quiet": "a home that never had one",
+      "proof": "the overlay line of the manifest",
+      "forcedBy": "the installer takes the overlay of the last manifest",
+      "components": [
+        "tool:install"
+      ]
+    },
+    "F70": {
+      "name": "Barra de avance",
+      "area": "Instalación y control",
+      "kind": "H",
+      "state": "acts",
+      "wave": 1,
+      "due": "a session works on an item",
+      "quiet": "no item",
+      "proof": "the count equals the board",
+      "forcedBy": "item-tasks",
+      "components": [
+        "mod:item-tasks"
+      ]
+    },
+    "F71": {
+      "name": "Codex y OpenCode",
+      "area": "Instalación y control",
+      "kind": "X",
+      "state": "waits",
+      "wave": 6,
+      "due": "set by its own plan, not built yet",
+      "quiet": "Claude Code",
+      "proof": "set by its own plan, not built yet",
+      "forcedBy": "set by its own plan, not built yet",
+      "components": []
+    }
+  },
+  "support": {
+    "agent:qa-runner": "runs a prepared live QA command; only when a live QA run is prepared",
+    "check:check-functions": "checks this contract against the liveness map; runs in the suite and when a component is added",
+    "check:start-context": "size budget of what a session loads; run by hand when the core text changes",
+    "skill:backend-check": "review of a backend project; only when the owner asks for it",
+    "skill:frontend-check": "review of an interface; only when the owner asks for it",
+    "skill:chained-pr": "only when the owner splits a large change into several pull requests",
+    "skill:writing-for-agents": "writing rules for skills and agent instructions; only when one is edited",
+    "tool:function-tests": "runs the three cases of each function; by hand, at the review of a wave and when a hook of the wave changes"
+  }
+}
