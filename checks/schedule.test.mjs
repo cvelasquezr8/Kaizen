@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { isDue, loadTable, readResult, schedule, stateDir, writeResult } from './schedule.mjs';
+import { isDue, loadTable, readResult, renameOver, schedule, stateDir, writeResult } from './schedule.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -155,6 +155,24 @@ test('a rename that stays refused fails, keeps the earlier result and removes th
   }
 });
 
+test('renameOver moves a file over another, tries a refused rename again and throws what stays refused', () => {
+  const home = tmp();
+  const [from, to] = ['from', 'to'].map((name) => path.join(home, name));
+  fs.writeFileSync(from, 'new');
+  fs.writeFileSync(to, 'old');
+  const real = fs.renameSync;
+  let calls = 0;
+  const busy = mock.method(fs, 'renameSync', (...a) => {
+    if (++calls < 3) throw Object.assign(new Error('busy'), { code: 'EACCES' });
+    return real(...a);
+  });
+  try { renameOver(from, to); } finally { busy.mock.restore(); }
+  assert.equal(calls, 3);
+  assert.deepEqual(fs.readdirSync(home), ['to']);
+  assert.equal(fs.readFileSync(to, 'utf8'), 'new');
+  assert.throws(() => renameOver(from, to), { code: 'ENOENT' });
+});
+
 test('readResult: no file is null, anything that cannot be trusted names its reason', () => {
   const home = tmp();
   assert.equal(readResult(home, 'F63'), null);
@@ -206,6 +224,16 @@ test('isDue: a week or a month is due when its period has passed', () => {
   }
 });
 
+test('isDue: a failed result of an earlier day is due whatever the period; one of today keeps the 6 hours and the three failures', () => {
+  for (const [every, entry] of [['day', job()], ['week', report()], ['month', report({ every: 'month' })]]) {
+    const failed = (at, failedToday) => result('F13', at, { status: 'failed', failedToday });
+    assert.equal(isDue(entry, failed(new Date(2026, 5, 14, 23, 0).getTime(), 3), new Date(2026, 5, 15, 0, 1).getTime()), true, every);
+    assert.equal(isDue(entry, failed(NOW - 6 * HOUR + MIN, 1), NOW), false, every);
+    assert.equal(isDue(entry, failed(NOW - 6 * HOUR, 2), NOW), true, every);
+    assert.equal(isDue(entry, failed(NOW - 10 * HOUR, 3), NOW), false, every);
+  }
+});
+
 // ---- the check ----
 
 test('a waiting function is printed and not counted', () => {
@@ -243,7 +271,7 @@ test('FOUND names what is wrong, is open, and counts as having run', () => {
   const ran = run({ F63: job() }, stored, { ran: true });
   assert.deepEqual(ran.lines, ['FOUND F63 daily memory backup: a, b', 'SCHEDULE RAN 1']);
   assert.equal(ran.ok, true);
-  assert.equal(run({ F63: job() }, { F63: result('F63', NOW, { status: 'found' }) }).lines[0], 'FOUND F63 daily memory backup');
+  assert.equal(run({ F63: job() }, { F63: result('F63', NOW, { status: 'found' }) }).lines[0], 'FAILED F63 daily memory backup: found with no name');
 });
 
 test('the number of the last line is the built functions when all is in order, else the open ones', () => {
@@ -327,6 +355,27 @@ test('a state folder that cannot be listed is not OK', () => {
 test('no printed line holds a control character', () => {
   const r = run({ F63: job() }, { F63: result('F63', NOW, { status: 'found', named: ['a\nOK forged', 'b\u001b[2J'] }) });
   assert.equal(r.lines[0], 'FOUND F63 daily memory backup: a?OK forged, b?[2J');
+});
+
+test('a found result needs at least one name that is not blank, for the reader and for the writer', () => {
+  const home = tmp();
+  for (const named of [[], [''], [' ', '\t']]) {
+    const r = result('F63', NOW, { status: 'found', named });
+    put(home, 'F63.json', r);
+    assert.equal(readResult(home, 'F63').untrusted, 'found with no name', JSON.stringify(named));
+    assert.throws(() => writeResult(home, r), /invalid schedule result: found with no name/, JSON.stringify(named));
+  }
+  writeResult(home, result('F63', NOW, { status: 'found', named: ['', 'a'] }));
+  assert.equal(readResult(home, 'F63').status, 'found');
+});
+
+test('a key that is not a function id, or a period that is not a string, is a bad entry', () => {
+  for (const id of ['backup', 'F63x', 'f63', 'F']) {
+    assert.deepEqual(run({ [id]: job() }).lines, [`FAILED ${id} daily memory backup: a bad table entry`, 'SCHEDULE OPEN 1'], id);
+  }
+  for (const every of [['day'], { day: 1 }, 1]) {
+    assert.deepEqual(run({ F63: job({ every }) }).lines, ['FAILED F63 daily memory backup: a bad table entry', 'SCHEDULE OPEN 1'], JSON.stringify(every));
+  }
 });
 
 // ---- the command line ----

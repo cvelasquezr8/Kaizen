@@ -6,14 +6,15 @@
 // Exit: 0 nothing failed (nothing due, already running and low memory included), 1 a job failed or the runner could not do its
 // work, 2 usage error.
 //
-// The lock, runner.lock in the state folder, holds the runner and, while a job runs, that job: a process is known by its pid and
-// its start time, so a reused pid is not taken for it. Only a process shown to descend from a job is ever ended.
+// The lock, runner.lock in the state folder, holds the runner and, while a job runs, that job and what was found under it: a
+// process is known by its pid and its start time, so a reused pid is not taken for it. Only a process shown to descend from a
+// job is ever ended.
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isDue, loadTable, readResult, stateDir, writeResult } from '../../checks/schedule.mjs';
+import { FUNCTION_ID, isDue, loadTable, readResult, stateDir, usableEntry, writeResult } from '../../checks/schedule.mjs';
 import { logRun } from '../../hooks/lib/guard-core.mjs';
 import { readProcessTable } from '../../hooks/lib/process-tree.mjs';
 import { pidAlive, ramMeasure, writeAtomic } from '../memcheck/ramqueue.mjs';
@@ -22,7 +23,8 @@ const CHECKOUT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'
 const USAGE = 'usage: node tools/daily/daily.mjs run [--job <id>] [--home <dir>]';
 const NEED_GB = 2;
 const KILL_WAIT_MS = 60000; // how long a tree that was told to end is waited for
-const START_TOLERANCE_MS = 10000; // between the start time a lock holds and the one of the process table
+const START_TOLERANCE_MS = 10000; // between the start time a lock holds for its runner and the one of the process table
+const SPAWN_TOLERANCE_MS = 1000; // around the two times between which a job was started
 const TORN_MS = 60000; // a lock that cannot be understood counts as held until it is this old
 const GUARD_STALE_MS = 30000; // a takeover is one read and one write
 const LOCK_TRIES = 20;
@@ -32,10 +34,16 @@ const OUTPUT_KEPT = 1024 * 1024; // only the last line is read
 const BUSY = ['EEXIST', 'EPERM', 'EACCES'];
 
 const nap = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-const isProcess = (p) => Number.isInteger(p?.pid) && p.pid > 1 && Number.isFinite(p.start);
-const isHeldJob = (j) => isProcess(j) && /^F\d+$/.test(j.id) && j.limit > 0 && (j.left === undefined || (Array.isArray(j.left) && j.left.every(isProcess)));
-const isJob = (entry) => entry?.state === 'built' && entry.kind === 'job';
-const failure = (summary) => ({ status: 'failed', summary, named: [], artifact: null });
+const isProcess = (p) => Number.isInteger(p?.pid) && p.pid > 1 && Number.isFinite(p.start) && (p.after === undefined || Number.isFinite(p.after));
+// pid null: the job was put in the lock and no pid for it was, yet or ever.
+const isHeldJob = (j) => FUNCTION_ID.test(j?.id) && j.limit > 0 && (j.pid === null ? Number.isFinite(j.start) : isProcess(j))
+  && (j.left === undefined || (Array.isArray(j.left) && j.left.every(isProcess)));
+const isJob = (id, entry) => usableEntry(id, entry) && entry.state === 'built' && entry.kind === 'job';
+const isMine = (lock, me) => lock?.runner.pid === me.pid && lock.runner.start === me.start;
+// `reason` is what the run line says. It goes to no result.
+const failure = (summary) => ({ status: 'failed', summary, named: [], artifact: null, reason: summary });
+// Never the message of an error: it can hold a path.
+const codeOf = (e) => (typeof e.code === 'string' ? e.code : 'an error with no code');
 
 // Ends one process. On Windows that pid and no other: the tree of the system (taskkill /T) follows parent pids whatever the
 // age of the child, and pids are reused, so it can reach a program that is not ours. Elsewhere first the process group with
@@ -48,45 +56,86 @@ export function killOne(pid) {
   }
 }
 
-// Ends `procs` and everything shown to descend from them, by parent and creation time, and waits until the process table has
-// none of it. `child` is the job when this runner started it: until its exit is seen its pid cannot belong to anything else,
-// and after that whatever has the pid is not the job. A process whose creation time the table hides counts as still there,
-// and is never ended: nothing shows it is the one. With no table only `child` is ended.
-// Returns what is left, as [{ pid, start }]: everything it was given when the table cannot say.
-async function endTree(procs, child, { readTable, kill, waitMs }) {
-  const tree = new Map(procs.map(({ pid, start }) => [pid, { pid, start, exact: false, until: Infinity }]));
-  const running = () => !!child && child.exitCode === null && child.signalCode === null;
-  const same = (p, row) => !!row && !(p.pid === child?.pid && !running())
-    && (p.exact ? row.created === p.start : !(Math.abs(row.created - p.start) > START_TOLERANCE_MS));
+// The tree of a job is a Map of pid -> process, and one walk serves both the end of a job and the takeover of a lock. A process
+// is { pid, start } and how well its start is known:
+//   exact   start is the creation time the process table gave
+//   hidden  the table hid its creation time; start is the earliest its parent can have been made
+//   else    it was made between start and `after` (start when there is none), with 1 s on each side
+const treeOf = (procs) => new Map(procs.map((p) => [p.pid, { ...p, until: Infinity }]));
+const asHeld = ({ pid, start, after, exact, hidden }) => ({ pid, start, after, exact, hidden });
+// Whole milliseconds: one source of the process table gives fractions of one and another does not.
+const born = (row) => Math.floor(row.created);
+const earliest = (p) => (p.exact || p.hidden ? p.start : p.start - SPAWN_TOLERANCE_MS);
+// Whether the row with the pid of `p` can be `p`. A hidden creation time shows nothing, so it can.
+function canBe(p, row) {
+  const at = born(row);
+  if (Number.isNaN(at)) return true;
+  return !p.hidden && at >= earliest(p) && at <= (p.exact ? p.start : (p.after ?? p.start) + SPAWN_TOLERANCE_MS);
+}
+// The latest a process of a job can have been made: the job had its limit, and then the wait for its end.
+const endOf = (job) => job.start + job.limit * 1000 + KILL_WAIT_MS;
+const runs = (child) => !!child && child.exitCode === null && child.signalCode === null;
+
+// One read of the process table against a tree: grows it by what the rows show under it, by parent and creation time, also
+// under a parent that is gone, and returns what of it is still there, `sure` when its creation time shows that it is the one.
+// `child` is the job when this runner started it: until its exit is seen its pid cannot belong to anything else, and after
+// that whatever has the pid is not the job.
+function walk(tree, rows, { child, bound }) {
+  const readAt = Date.now();
+  const there = (p, row) => !!row && (p.pid === child?.pid ? runs(child) : canBe(p, row));
+  for (const p of tree.values()) {
+    const row = rows.get(p.pid);
+    if (!there(p, row)) p.until = Math.min(p.until, readAt, bound);
+    else if (Number.isFinite(row.created)) Object.assign(p, { start: born(row), exact: true, after: undefined, hidden: undefined });
+  }
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (const [pid, row] of rows) {
+      const parent = tree.get(row.ppid);
+      const known = tree.get(pid);
+      // A hidden one whose creation time shows now is judged again, as one not yet known.
+      if (!parent || (known && !(known.hidden && Number.isFinite(row.created)))) continue;
+      const at = born(row);
+      const hidden = Number.isNaN(at);
+      // A child is not older than its parent. Of a parent that is gone, it was made before the parent was seen gone.
+      if (!hidden && !(at >= earliest(parent) && at <= parent.until)) continue;
+      // The pid of the parent can be another process's by now: what that one started is not of the job.
+      const holder = rows.get(row.ppid);
+      if (holder && !(there(parent, holder) && Number.isFinite(holder.created)) && !(at < born(holder))) continue;
+      tree.set(pid, { pid, start: hidden ? earliest(parent) : at, [hidden ? 'hidden' : 'exact']: true, until: Infinity });
+      grew = true;
+    }
+  }
+  return [...tree.values()].filter((p) => there(p, rows.get(p.pid))).map((p) => Object.assign(p, { sure: Number.isFinite(rows.get(p.pid).created) }));
+}
+
+// Ends a job past its limit: `procs` and everything the walk shows under them, until the process table has none of it. What is
+// found is given to `note` before anything is ended, so that a runner that dies here leaves the next one the names. A process
+// whose creation time the table hides counts as still there, and is never ended: nothing shows it is the one. With no table
+// only `child` is ended. Returns what is left: everything it was given when the table cannot say.
+async function endTree(job, procs, child, { readTable, kill, waitMs, note }) {
+  const tree = treeOf(procs);
+  let noted = tree.size;
   const look = () => {
     const rows = readTable();
     if (!rows) return null;
-    const readAt = Date.now();
-    for (const p of tree.values()) {
-      const row = rows.get(p.pid);
-      if (!same(p, row)) p.until = Math.min(p.until, readAt);
-      else if (Number.isFinite(row.created)) Object.assign(p, { start: row.created, exact: true });
-    }
-    for (let grew = true; grew; ) {
-      grew = false;
-      for (const [pid, row] of rows) {
-        const parent = !tree.has(pid) && tree.get(row.ppid);
-        // A child is not older than its parent. Of a parent that is gone, it was made before the parent was seen gone, and
-        // before the process that has that pid now.
-        if (!parent || !(row.created >= parent.start - (parent.exact ? 0 : 1000) && row.created <= parent.until)) continue;
-        const holder = rows.get(row.ppid);
-        if (holder && !same(parent, holder) && !(row.created < holder.created)) continue;
-        tree.set(pid, { pid, start: row.created, exact: true, until: Infinity });
-        grew = true;
+    const seen = walk(tree, rows, { child, bound: endOf(job) });
+    if (tree.size > noted) {
+      try {
+        note([...tree.values()].map(asHeld));
+        noted = tree.size;
+      } catch (e) {
+        // What runs past its limit is ended even so, and the next read tries to write again.
+        console.error(`daily: what was found under ${job.id} could not be written in the lock (${codeOf(e)})`);
       }
     }
-    return [...tree.values()].filter((p) => same(p, rows.get(p.pid)));
+    return seen;
   };
-  const end = ({ pid, exact }) => { if (pid !== process.pid && (exact || (pid === child?.pid && running()))) kill(pid); };
+  const end = ({ pid, sure }) => { if (pid !== process.pid && (sure || (pid === child?.pid && runs(child)))) kill(pid); };
   const giveUp = Date.now() + waitMs;
   let left = look();
   // The job first, so that it starts nothing more, then everything the look showed under it.
-  if (running()) end(child);
+  if (runs(child)) end(child);
   left?.forEach((p) => { if (p.pid !== child?.pid) end(p); });
   for (;;) {
     await nap(200);
@@ -95,7 +144,7 @@ async function endTree(procs, child, { readTable, kill, waitMs }) {
       left = seen;
       if (!seen.length) return [];
     }
-    if (Date.now() >= giveUp) return (left?.length ? left : procs).map(({ pid, start }) => ({ pid, start }));
+    if (Date.now() >= giveUp) return (left?.length ? left : [...tree.values()]).map(asHeld);
     seen?.forEach(end);
   }
 }
@@ -110,53 +159,73 @@ function parseLock(text) {
 }
 
 // Whether the lock with this text can be taken: null when it is held, else { job, left }, where job is the job past its limit
-// that a dead runner left and left its processes still running (job is null when nothing is left to end).
+// that a dead runner left with processes still there, and left is all that is known of its tree (job is null when nothing is
+// left to end).
 function judge(text, writtenAt, { now, readTable }) {
   const free = { job: null };
   const lock = parseLock(text);
   if (!lock) return now() - writtenAt > TORN_MS ? free : null;
-  let rows; // read after the lock, and only when a pid of it exists
+  let rows; // read after the lock, once, and only when it is needed
+  const table = () => (rows === undefined ? (rows = readTable()) : rows);
   // What cannot be shown to have ended is running.
   const running = ({ pid, start }) => {
     if (!pidAlive(pid)) return false;
-    if (rows === undefined) rows = readTable();
-    if (!rows) return true;
-    const row = rows.get(pid);
+    if (!table()) return true;
+    const row = table().get(pid);
     return row ? !(Math.abs(row.created - start) > START_TOLERANCE_MS) : pidAlive(pid);
   };
   if (running(lock.runner)) return null;
-  const left = lock.job ? (lock.job.left ?? [lock.job]).filter(running) : [];
-  if (!left.length) return free;
-  if (now() - lock.job.start <= lock.job.limit * 1000 || !rows) return null;
-  return { job: lock.job, left: left.map(({ pid, start }) => ({ pid, start })) };
+  const { job } = lock;
+  if (!job) return free;
+  const past = now() - job.start > job.limit * 1000;
+  // With no pid there is nothing to look for: it is waited for as long as it was allowed to run.
+  if (job.pid === null) return past ? free : null;
+  // The death of the job is no proof that what it started ended: only the table can say.
+  if (!table()) return null;
+  const tree = treeOf([job, ...(job.left ?? [])]);
+  if (!walk(tree, table(), { bound: endOf(job) }).length) return free;
+  return past ? { job, left: [...tree.values()].map(asHeld) } : null;
 }
 
-// Replaces a dead lock, under a guard file that one runner at a time can make: inside it the lock is read again and replaced
-// only when it still is the dead one. The lock is never absent meanwhile, so no third runner can make its own.
-// shortcut: a guard abandoned by a runner that died inside it is cleared by age, so two runners clearing it at once could both
-// enter; that takes a crash within a few microseconds of code and then two runners in the same instant.
+// Replaces a dead lock, under a guard file that one runner at a time can make and that holds who made it. Inside it the lock is
+// read again and replaced only when it still is the dead one and the guard still is this runner's, and the takeover stands only
+// when the lock read back is this runner's. The lock is never absent meanwhile, so no third runner can make its own.
+// shortcut: a guard abandoned by a runner that died is cleared by age. A runner that stalls between reading that age and
+// renaming the guard can move a fresh one away; two runners then go on only when the maker of that one also stalls between its
+// last check and its write for as long as another takes to enter, replace the lock and read it back.
 function takeOver(file, deadText, content) {
   const guard = `${file}.takeover`;
+  const maker = JSON.stringify(content.runner);
+  const ours = () => fs.readFileSync(guard, 'utf8') === maker;
   try {
-    fs.closeSync(fs.openSync(guard, 'wx'));
+    fs.writeFileSync(guard, maker, { flag: 'wx' });
   } catch (e) {
     if (!BUSY.includes(e.code)) throw e;
     try {
-      if (Date.now() - fs.statSync(guard).mtimeMs > GUARD_STALE_MS) fs.rmSync(guard, { force: true });
+      if (Date.now() - fs.statSync(guard).mtimeMs > GUARD_STALE_MS) {
+        // Renamed first, so that what is removed is what was moved, not a guard made meanwhile under the same name.
+        const old = `${guard}.${content.runner.pid}`;
+        fs.renameSync(guard, old);
+        fs.rmSync(old, { force: true });
+      }
     } catch (again) {
       if (again.code !== 'ENOENT') throw again;
     }
     return false;
   }
   try {
-    if (fs.readFileSync(file, 'utf8') !== deadText) return false;
+    if (fs.readFileSync(file, 'utf8') !== deadText || !ours()) return false;
     writeAtomic(file, content);
-    return true;
+    return isMine(parseLock(fs.readFileSync(file, 'utf8')), content.runner);
   } catch (e) {
-    if (e.code === 'ENOENT') return false; // released meanwhile
+    if (e.code === 'ENOENT') return false; // released or cleared meanwhile
     throw e;
   } finally {
-    fs.rmSync(guard, { force: true });
+    try {
+      if (ours()) fs.rmSync(guard, { force: true });
+    } catch (e) {
+      if (e.code !== 'ENOENT') throw e;
+    }
   }
 }
 
@@ -196,8 +265,7 @@ async function acquire(file, me, { now, readTable, beforeTakeover }) {
 }
 
 function release(file, me) {
-  const lock = parseLock(fs.readFileSync(file, 'utf8'));
-  if (lock?.runner.pid === me.pid && lock.runner.start === me.start) fs.unlinkSync(file);
+  if (isMine(parseLock(fs.readFileSync(file, 'utf8')), me)) fs.unlinkSync(file);
 }
 
 // The script of a command, or why it cannot be run. A link that leads out of tools/daily is outside it.
@@ -225,7 +293,14 @@ async function runJob(id, { command, limitSeconds: limit }, { home, spawnJob, re
   if (!(Array.isArray(command) && command.length && command.every((a) => typeof a === 'string') && limit > 0)) return failure('a bad table entry');
   const { script, why } = scriptOf(command);
   if (why) return failure(why);
+  const unrecorded = 'the job could not be recorded in the lock';
   const start = Date.now();
+  // In the lock before it exists: a runner that dies before it can name it leaves the next one a job to wait for.
+  try {
+    record({ id, pid: null, start, limit });
+  } catch {
+    return failure(unrecorded);
+  }
   let child;
   try {
     child = spawnJob(process.execPath, [script, ...command.slice(1), '--home', home], {
@@ -234,9 +309,10 @@ async function runJob(id, { command, limitSeconds: limit }, { home, spawnJob, re
   } catch {
     return failure('the job could not be started');
   }
+  const after = Date.now();
   const exited = new Promise((resolve) => {
     child.on('error', () => resolve({ code: null }));
-    child.on('exit', (code) => resolve({ code }));
+    child.on('exit', (code, signal) => resolve({ code, signal }));
   });
   if (!child.pid) {
     await exited;
@@ -247,9 +323,9 @@ async function runJob(id, { command, limitSeconds: limit }, { home, spawnJob, re
   child.stdout.on('data', (text) => { output = (output + text).slice(-OUTPUT_KEPT); });
   child.stdout.on('error', () => { output = ''; });
   const closed = new Promise((resolve) => child.once('close', resolve));
-  const held = { id, pid: child.pid, start, limit };
+  const held = { id, pid: child.pid, start, after, limit };
   const stop = async (summary) => {
-    const left = await end([held], child);
+    const left = await end(held, [held], child);
     child.stdout.destroy();
     child.unref();
     return { ...failure(summary), left, held };
@@ -257,22 +333,26 @@ async function runJob(id, { command, limitSeconds: limit }, { home, spawnJob, re
   try {
     record(held);
   } catch {
-    return stop('the job could not be recorded in the lock');
+    return stop(unrecorded);
   }
   let timer;
-  const after = (ms) => new Promise((resolve) => { timer = setTimeout(resolve, Math.min(ms, 2 ** 31 - 1), null); });
-  const ended = await Promise.race([exited, after(limit * 1000)]);
+  const wait = (ms) => new Promise((resolve) => { timer = setTimeout(resolve, Math.min(ms, 2 ** 31 - 1), null); });
+  const ended = await Promise.race([exited, wait(limit * 1000)]);
   clearTimeout(timer);
   if (!ended) return stop(`passed its limit of ${limit} s`);
-  await Promise.race([closed, after(DRAIN_MS)]);
+  await Promise.race([closed, wait(DRAIN_MS)]);
   clearTimeout(timer);
   child.stdout.destroy();
-  return ended.code === 0 ? saidBy(output) : failure('the job ended with an error');
+  if (ended.code === 0) return saidBy(output);
+  const failed = failure('the job ended with an error');
+  const how = ended.signal ? `signal ${ended.signal}` : ended.code !== null && `exit ${ended.code}`;
+  return how ? { ...failed, reason: `${failed.summary} (${how})` } : failed;
 }
 
-// Writes the result of a job and returns its status. A failed one carries how many times it failed that day.
+// Writes the result of a job and returns its status and, for a failed one, the reason the run line gives: words of the runner,
+// never of the job. A failed result carries how many times it failed that day.
 function save(home, id, said, at) {
-  const write = (fields) => {
+  const write = ({ reason = 'reported by the job', ...fields }) => {
     const result = { schema: 1, id, at: new Date(at).toISOString(), ...fields };
     if (result.status === 'failed') {
       const prior = readResult(home, id);
@@ -280,7 +360,7 @@ function save(home, id, said, at) {
       result.failedToday = again ? (prior.failedToday ?? 1) + 1 : 1;
     }
     writeResult(home, result);
-    return result.status;
+    return { status: result.status, reason: result.status === 'failed' ? reason : undefined };
   };
   try {
     return write(said);
@@ -309,21 +389,24 @@ export async function runDaily({
 } = {}) {
   const began = performance.now();
   const jobs = [];
+  let ended; // the job that a dead runner left and this run ended
   const root = path.resolve(home);
-  const end = (procs, child) => endTree(procs, child, { readTable, kill, waitMs: killWaitMs });
   const answer = (verdict, code = 0) => ({ verdict, code });
   const report = (row, said) => {
     try {
-      row.status = save(root, row.id, said, now());
+      Object.assign(row, save(root, row.id, said, now()));
       say(`${row.status} ${row.id}`);
+      return true;
     } catch (e) {
+      row.reason = `the result could not be written (${codeOf(e)})`;
       say(`failed ${row.id}: the result could not be written (${e.code ?? e.message})`);
+      return false;
     }
   };
 
   const work = async () => {
     const table = loadTable(tableFile);
-    if (only !== null && !(Object.hasOwn(table, only) && isJob(table[only]))) {
+    if (only !== null && !(Object.hasOwn(table, only) && isJob(only, table[only]))) {
       console.error(`daily: ${only} is not a built job`);
       return answer('usage', 2);
     }
@@ -336,18 +419,23 @@ export async function runDaily({
       return answer('already-running');
     }
     const record = (job) => writeAtomic(file, { runner: me, job });
+    const end = (job, procs, child) => endTree(job, procs, child, { readTable, kill, waitMs: killWaitMs, note: (left) => record({ ...job, left }) });
     let keep = false; // the lock stays while a process of a job is left
     try {
       if (taken.job) {
-        const left = await end(taken.left);
+        const left = await end(taken.job, taken.left);
         if (left.length) {
           keep = true;
-          record({ ...taken.job, left });
-          const row = { id: taken.job.id, status: 'failed' };
+          const summary = `passed its limit of ${taken.job.limit} s`;
+          const row = { id: taken.job.id, status: 'failed', reason: summary };
           jobs.push(row);
-          report(row, failure(`passed its limit of ${taken.job.limit} s`));
+          // One attempt is one failure: what is left gets one result, from the first run that can write it.
+          if (taken.job.reported) say(`failed ${row.id}`);
+          const reported = taken.job.reported || report(row, failure(summary));
+          record({ ...taken.job, left, reported });
           return answer('left-running', 1);
         }
+        ended = taken.job.id;
         record(null);
       }
       let reading;
@@ -362,16 +450,16 @@ export async function runDaily({
         return answer('low-memory');
       }
       for (const [id, entry] of Object.entries(table)) {
-        if ((only !== null && id !== only) || !isJob(entry)) continue;
+        if ((only !== null && id !== only) || !isJob(id, entry)) continue;
         if (only === null && !isDue(entry, readResult(root, id), now())) continue;
         const from = performance.now();
         const { left = [], held, ...said } = await runJob(id, entry, { home: root, spawnJob, record, end });
         const row = { id, status: 'failed', ms: Math.round(performance.now() - from) };
         jobs.push(row);
         keep = left.length > 0;
-        report(row, said);
+        const reported = report(row, said);
         if (keep) {
-          record({ ...held, left });
+          record({ ...held, left, reported });
           return answer('left-running', 1);
         }
         record(null);
@@ -391,9 +479,9 @@ export async function runDaily({
     done = await work();
   } catch (e) {
     console.error(`daily: ${e.message}`);
-    done = answer('error', 1);
+    done = { ...answer('error', 1), reason: codeOf(e) };
   }
-  logLine(root, { ms: Math.round(performance.now() - began), verdict: done.verdict, jobs });
+  logLine(root, { ms: Math.round(performance.now() - began), verdict: done.verdict, reason: done.reason, ended, jobs });
   return { ...done, jobs };
 }
 
