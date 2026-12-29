@@ -378,6 +378,17 @@ test('a key that is not a function id, or a period that is not a string, is a ba
   }
 });
 
+test('a field of the stored file never says whether its time is in the future or whether it can be used', () => {
+  for (const untrusted of [false, 0, '', 'x', null]) {
+    const ahead = result('F63', NOW + 400 * DAY, { untrusted });
+    assert.deepEqual(run({ F63: job() }, { F63: ahead }).lines, ['FAILED F63 daily memory backup: a time in the future', 'SCHEDULE OPEN 1'], JSON.stringify(untrusted));
+    const home = tmp();
+    put(home, 'F63.json', ahead);
+    assert.equal(isDue(job(), readResult(home, 'F63'), NOW), true, JSON.stringify(untrusted));
+    assert.equal(run({ F63: job() }, { F63: result('F63', NOW, { untrusted }) }).summary, 'SCHEDULE OK 1', JSON.stringify(untrusted));
+  }
+});
+
 // ---- the command line ----
 
 // A copy of the script beside a table of the test, so the command line is tried on built entries whatever the shipped one holds.
