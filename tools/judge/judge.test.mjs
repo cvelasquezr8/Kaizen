@@ -300,6 +300,41 @@ test('storeInfo gives the tripwire the root and every marker token put, and null
   assert.ok(info.markers.every((m) => /^KZMK-[0-9a-f]{32}$/.test(m)));
 });
 
+// hasTest runs in this process, on the store of the case.
+async function asked(t, j) {
+  const { hasTest } = await import('./judge.mjs');
+  const old = process.env.KAIZEN_JUDGE_HOME;
+  t.after(() => { if (old === undefined) delete process.env.KAIZEN_JUDGE_HOME; else process.env.KAIZEN_JUDGE_HOME = old; });
+  process.env.KAIZEN_JUDGE_HOME = j.home;
+  return hasTest;
+}
+
+test('hasTest says whether a task has a hidden test, and nothing else', async (t) => {
+  const j = judge(t);
+  const hasTest = await asked(t, j);
+  assert.equal(hasTest('123 - Test', 'T1'), false, 'no store');
+  j.run('init');
+  assert.equal(hasTest('123 - Test', 'T1'), false, 'an empty store');
+  j.run('put', '123 - Test', 'T1', j.write('key.md', 'k'));
+  assert.equal(hasTest('123 - Test', 'T1'), false, 'an answer key is no test');
+  j.run('put', '123 - Test', 'T1', j.write('a.mjs', hidden('a')));
+  assert.equal(hasTest('123 - Test', 'T1'), true);
+  assert.equal(hasTest('123 - Test', 'T2'), false, 'another task');
+  assert.equal(hasTest('124 - Other', 'T1'), false, 'another item');
+  for (const name of ['..', '../123 - Test', 'T1/', '', undefined]) assert.equal(hasTest('123 - Test', name), false, `a name that cannot be put: ${name}`);
+});
+
+test('hasTest refuses a store it cannot read, with no path in its words', async (t) => {
+  const j = judge(t);
+  const hasTest = await asked(t, j);
+  j.run('init');
+  const root = j.storeRoot();
+  for (const record of ['{', JSON.stringify({ root: j.dir })]) {
+    fs.writeFileSync(path.join(j.home, 'judge.json'), record);
+    assert.throws(() => hasTest('123 - Test', 'T1'), (e) => /the judge store cannot be read/.test(e.message) && !e.message.includes(j.dir) && !e.message.includes(path.basename(root)));
+  }
+});
+
 // A hidden test file body; "name" is the test name the reporter prints, "check" the assertion inside it.
 const hidden = (name, check = 'assert.equal(1, 1)') =>
   `import { test } from 'node:test';\nimport assert from 'node:assert/strict';\ntest(${JSON.stringify(name)}, () => { ${check}; });\n`;
