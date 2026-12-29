@@ -14,7 +14,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { FUNCTION_ID, isDue, loadTable, readResult, stateDir, usableEntry, writeResult } from '../../checks/schedule.mjs';
+import { FUNCTION_ID, FUTURE, isDue, loadTable, readResult, stateDir, usableEntry, writeResult } from '../../checks/schedule.mjs';
 import { logRun } from '../../hooks/lib/guard-core.mjs';
 import { readProcessTable } from '../../hooks/lib/process-tree.mjs';
 import { pidAlive, ramMeasure, writeAtomic } from '../memcheck/ramqueue.mjs';
@@ -34,7 +34,9 @@ const OUTPUT_KEPT = 1024 * 1024; // only the last line is read
 const BUSY = ['EEXIST', 'EPERM', 'EACCES'];
 
 const nap = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-const isProcess = (p) => Number.isInteger(p?.pid) && p.pid > 1 && Number.isFinite(p.start) && (p.after === undefined || Number.isFinite(p.after));
+const isRunner = (p) => Number.isInteger(p?.pid) && p.pid > 0 && Number.isFinite(p.start);
+// A process of a job is one that may be ended, and pid 1 never is: off Windows a signal to its group reaches every process.
+const isProcess = (p) => isRunner(p) && p.pid > 1 && (p.after === undefined || Number.isFinite(p.after));
 // pid null: the job was put in the lock and no pid for it was, yet or ever.
 const isHeldJob = (j) => FUNCTION_ID.test(j?.id) && j.limit > 0 && (j.pid === null ? Number.isFinite(j.start) : isProcess(j))
   && (j.left === undefined || (Array.isArray(j.left) && j.left.every(isProcess)));
@@ -61,7 +63,11 @@ export function killOne(pid) {
 //   exact   start is the creation time the process table gave
 //   hidden  the table hid its creation time; start is the earliest its parent can have been made
 //   else    it was made between start and `after` (start when there is none), with 1 s on each side
-const treeOf = (procs) => new Map(procs.map((p) => [p.pid, { ...p, until: Infinity }]));
+// and whether this run has seen it alive: `sighted` holds the pids seen so before this tree was made. That is never written.
+const treeOf = (procs, sighted = []) => {
+  const seen = new Set(sighted);
+  return new Map(procs.map((p) => [p.pid, { ...p, seen: seen.has(p.pid), until: Infinity }]));
+};
 const asHeld = ({ pid, start, after, exact, hidden }) => ({ pid, start, after, exact, hidden });
 // Whole milliseconds: one source of the process table gives fractions of one and another does not.
 const born = (row) => Math.floor(row.created);
@@ -79,14 +85,20 @@ const runs = (child) => !!child && child.exitCode === null && child.signalCode =
 // One read of the process table against a tree: grows it by what the rows show under it, by parent and creation time, also
 // under a parent that is gone, and returns what of it is still there, `sure` when its creation time shows that it is the one.
 // `child` is the job when this runner started it: until its exit is seen its pid cannot belong to anything else, and after
-// that whatever has the pid is not the job.
+// that whatever has the pid is not the job. A process is seen alive when the table shows its creation time, or when it is that
+// job and runs: a hidden creation time is no sighting.
 function walk(tree, rows, { child, bound }) {
   const readAt = Date.now();
   const there = (p, row) => !!row && (p.pid === child?.pid ? runs(child) : canBe(p, row));
   for (const p of tree.values()) {
     const row = rows.get(p.pid);
-    if (!there(p, row)) p.until = Math.min(p.until, readAt, bound);
-    else if (Number.isFinite(row.created)) Object.assign(p, { start: born(row), exact: true, after: undefined, hidden: undefined });
+    // What a process that was seen alive started was made before it was seen gone. Of one never seen, what has its pid may be
+    // another's from any time after the job could have made it: `bound` cuts that off.
+    if (!there(p, row)) p.until = Math.min(p.until, readAt, p.seen ? Infinity : bound);
+    else {
+      p.seen ||= p.pid === child?.pid || Number.isFinite(row.created);
+      if (Number.isFinite(row.created)) Object.assign(p, { start: born(row), exact: true, after: undefined, hidden: undefined });
+    }
   }
   for (let grew = true; grew; ) {
     grew = false;
@@ -94,7 +106,7 @@ function walk(tree, rows, { child, bound }) {
       const parent = tree.get(row.ppid);
       const known = tree.get(pid);
       // A hidden one whose creation time shows now is judged again, as one not yet known.
-      if (!parent || (known && !(known.hidden && Number.isFinite(row.created)))) continue;
+      if (pid <= 1 || !parent || (known && !(known.hidden && Number.isFinite(row.created)))) continue;
       const at = born(row);
       const hidden = Number.isNaN(at);
       // A child is not older than its parent. Of a parent that is gone, it was made before the parent was seen gone.
@@ -102,7 +114,7 @@ function walk(tree, rows, { child, bound }) {
       // The pid of the parent can be another process's by now: what that one started is not of the job.
       const holder = rows.get(row.ppid);
       if (holder && !(there(parent, holder) && Number.isFinite(holder.created)) && !(at < born(holder))) continue;
-      tree.set(pid, { pid, start: hidden ? earliest(parent) : at, [hidden ? 'hidden' : 'exact']: true, until: Infinity });
+      tree.set(pid, { pid, start: hidden ? earliest(parent) : at, [hidden ? 'hidden' : 'exact']: true, seen: !hidden, until: Infinity });
       grew = true;
     }
   }
@@ -113,8 +125,9 @@ function walk(tree, rows, { child, bound }) {
 // found is given to `note` before anything is ended, so that a runner that dies here leaves the next one the names. A process
 // whose creation time the table hides counts as still there, and is never ended: nothing shows it is the one. With no table
 // only `child` is ended. Returns what is left: everything it was given when the table cannot say.
-async function endTree(job, procs, child, { readTable, kill, waitMs, note }) {
-  const tree = treeOf(procs);
+async function endTree(job, procs, child, { readTable, kill, waitMs, note, sighted }) {
+  // The job this runner holds is seen alive while it runs, whether or not a read of the table works.
+  const tree = treeOf(procs, runs(child) ? [child.pid] : sighted);
   let noted = tree.size;
   const look = () => {
     const rows = readTable();
@@ -152,15 +165,15 @@ async function endTree(job, procs, child, { readTable, kill, waitMs, note }) {
 function parseLock(text) {
   try {
     const lock = JSON.parse(text);
-    return isProcess(lock?.runner) && (lock.job === null || isHeldJob(lock.job)) ? lock : null;
+    return isRunner(lock?.runner) && (lock.job === null || isHeldJob(lock.job)) ? lock : null;
   } catch {
     return null;
   }
 }
 
 // Whether the lock with this text can be taken: null when it is held, else { job, left }, where job is the job past its limit
-// that a dead runner left with processes still there, and left is all that is known of its tree (job is null when nothing is
-// left to end).
+// that a dead runner left with processes still there, left is all that is known of its tree and sighted the pids of those seen
+// alive (job is null when nothing is left to end).
 function judge(text, writtenAt, { now, readTable }) {
   const free = { job: null };
   const lock = parseLock(text);
@@ -178,21 +191,24 @@ function judge(text, writtenAt, { now, readTable }) {
   const { job } = lock;
   if (!job) return free;
   const past = now() - job.start > job.limit * 1000;
-  // With no pid there is nothing to look for: it is waited for as long as it was allowed to run.
-  if (job.pid === null) return past ? free : null;
+  // With no pid there is nothing to look for: it is waited for as long as it was allowed to run. A start further ahead than a
+  // corrected clock explains is not one to wait for.
+  if (job.pid === null) return past || job.start - now() > FUTURE ? free : null;
   // The death of the job is no proof that what it started ended: only the table can say.
   if (!table()) return null;
   const tree = treeOf([job, ...(job.left ?? [])]);
   if (!walk(tree, table(), { bound: endOf(job) }).length) return free;
-  return past ? { job, left: [...tree.values()].map(asHeld) } : null;
+  const known = [...tree.values()];
+  return past ? { job, left: known.map(asHeld), sighted: known.filter((p) => p.seen).map((p) => p.pid) } : null;
 }
 
 // Replaces a dead lock, under a guard file that one runner at a time can make and that holds who made it. Inside it the lock is
 // read again and replaced only when it still is the dead one and the guard still is this runner's, and the takeover stands only
 // when the lock read back is this runner's. The lock is never absent meanwhile, so no third runner can make its own.
-// shortcut: a guard abandoned by a runner that died is cleared by age. A runner that stalls between reading that age and
-// renaming the guard can move a fresh one away; two runners then go on only when the maker of that one also stalls between its
-// last check and its write for as long as another takes to enter, replace the lock and read it back.
+// shortcut: a guard is cleared by its age, whether its maker died or only stalls. So one runner that stalls that long between
+// its last check of the guard and its write lets a second one take the lock, and both go on. A runner that stalls between
+// reading the age of an old guard and renaming it can also move a fresh one away; two then go on only when the maker of that
+// one stalls between its check and its write for as long as another takes to enter, replace the lock and read it back.
 function takeOver(file, deadText, content) {
   const guard = `${file}.takeover`;
   const maker = JSON.stringify(content.runner);
@@ -290,7 +306,7 @@ function saidBy(output) {
 
 // Runs one job to its end or its limit: the fields of its result, plus { left, held } when processes of it are still running.
 async function runJob(id, { command, limitSeconds: limit }, { home, spawnJob, record, end }) {
-  if (!(Array.isArray(command) && command.length && command.every((a) => typeof a === 'string') && limit > 0)) return failure('a bad table entry');
+  if (!(Array.isArray(command) && command.length && command.every((a) => typeof a === 'string') && Number.isFinite(limit) && limit > 0)) return failure('a bad table entry');
   const { script, why } = scriptOf(command);
   if (why) return failure(why);
   const unrecorded = 'the job could not be recorded in the lock';
@@ -419,11 +435,11 @@ export async function runDaily({
       return answer('already-running');
     }
     const record = (job) => writeAtomic(file, { runner: me, job });
-    const end = (job, procs, child) => endTree(job, procs, child, { readTable, kill, waitMs: killWaitMs, note: (left) => record({ ...job, left }) });
+    const end = (job, procs, child, sighted) => endTree(job, procs, child, { readTable, kill, waitMs: killWaitMs, note: (left) => record({ ...job, left }), sighted });
     let keep = false; // the lock stays while a process of a job is left
     try {
       if (taken.job) {
-        const left = await end(taken.job, taken.left);
+        const left = await end(taken.job, taken.left, undefined, taken.sighted);
         if (left.length) {
           keep = true;
           const summary = `passed its limit of ${taken.job.limit} s`;
