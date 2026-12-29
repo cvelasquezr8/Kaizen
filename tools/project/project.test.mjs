@@ -1125,4 +1125,210 @@ describe('project', { concurrency: 8 }, () => {
     refused(broken, /project a: skill notes is changed, so nothing was compared; add it again or remove it/);
     assert.ok(!broken.out.includes('CLEAN'));
   });
+
+  // ---- reads that stay bounded, late files, lost locks and what is printed ----
+
+  test('check reads the blobs in groups of a bounded size, a larger one alone, and leaves out those over the limit', async () => {
+    const { blobsOf } = await import('./project.mjs');
+    const s = scratch();
+    const repo = repository(path.join(s.dir, 'repo'));
+    const texts = ['aaaa', 'bbbb', 'cc', 'dddddddddddd', 'e'];
+    const ids = texts.map((text, i) => { write(path.join(repo, `f${i}`), text); return git(repo, 'hash-object', '-w', `f${i}`).trim(); });
+    const groups = (limit, most) => [...blobsOf(repo, ids, limit, most)].map((blobs) => [...blobs].map(([id, bytes]) => [ids.indexOf(id), bytes.toString()]));
+    const read = (...which) => which.map((i) => [i, texts[i]]);
+    assert.deepEqual(groups(100, 10), [read(0, 1, 2), read(3), read(4)]);
+    assert.deepEqual(groups(4, 10), [read(0, 1, 2), read(4)]);
+    assert.deepEqual(groups(100, 100), [read(0, 1, 2, 3, 4)]);
+    assert.deepEqual([...blobsOf(repo, [], 100)], []);
+  });
+
+  test('every file whose name starts with .env is refused unopened, but for the three example names', async () => {
+    const s = scratch();
+    const project = await s.linked();
+    let n = 0;
+    for (const file of ['.envrc', '.env-local', '.env_x', '.ENVRC']) {
+      const from = s.from(`env${++n}`, { 'SKILL.md': SKILL, [file]: 'not-a-real-secret\n' });
+      await unchanged(s, () => s.add(project, 'skill', 'notes', from, [], { preload: untouchable(file) }), /may hold secrets \(env-file\).*take it out of the source/, file);
+      const alone = write(path.join(s.dir, `alone${n}`, file), 'not-a-real-secret\n');
+      await unchanged(s, () => s.add(project, 'script', 'conf', alone, [], { preload: untouchable(file) }), /may hold secrets \(env-file\)/, `${file} alone`);
+    }
+    ok(await s.add(project, 'script', 'x', s.from('examples', { 'x.sh': CLEAN, '.env.example': CLEAN, '.env.sample': CLEAN, '.env.template': CLEAN, 'env.sh': CLEAN })));
+  });
+
+  test('check leaves every tracked file whose name starts with .env unread, but for the three example names', async () => {
+    const { s, repo, lf, crlf, check } = await withSkill();
+    for (const file of ['.envrc', 'deploy/.env-local', '.env_x']) write(path.join(repo, file), lf);
+    write(path.join(repo, '.env.sample'), crlf);
+    git(repo, 'add', '-f', '.');
+    const blob = git(repo, 'rev-parse', ':.envrc').trim();
+    const log = path.join(s.dir, 'git.log');
+    const r = await check(repo, { preload: `${noteGit(log)}\n${untouchable('.envrc')}` });
+    assert.equal(r.status, 1, r.err);
+    const [left, found, ...more] = r.out.trim().split('\n');
+    assert.equal(left, 'not compared: 3 tracked files that may hold secrets');
+    assert.match(found, hit('ref/a.md', '.env.sample'));
+    assert.deepEqual(more, []);
+    assert.ok(!noted(log).some((c) => c.input.includes(blob)), 'the blob of a secret file was asked for');
+  });
+
+  test('a file that appears in the source while it is copied is judged before anything of the source is read again', async () => {
+    for (const [file, text, pattern] of [
+      ['late.txt', CLEAN, /the files of .* changed while it was copied.*again/],
+      ['void.txt', '', /void\.txt is empty/],
+      ['late.pem', 'not-a-real-secret\n', /late\.pem may hold secrets/],
+    ]) {
+      const s = scratch();
+      const project = await s.linked();
+      const from = s.from('m', { 'x.sh': CLEAN });
+      const ready = write(path.join(s.dir, 'ready'), text);
+      // The file is moved in when the copy reads the source, and any read or open of it after that fails the child.
+      const late = `const read = fs.readFileSync;
+        fs.readFileSync = function (p, ...rest) {
+          if (String(p).endsWith('x.sh') && !String(p).includes('.work') && fs.existsSync(${JSON.stringify(ready)})) fs.renameSync(${JSON.stringify(ready)}, ${JSON.stringify(path.join(from, file))});
+          return read.call(this, p, ...rest);
+        };`;
+      await unchanged(s, () => s.add(project, 'script', 'x', from, [], { preload: `${late}\n${untouchable(file)}` }), pattern, file);
+    }
+  });
+
+  // Does `then` to the lock of the store each time the registry is read while the lock is held.
+  const atLock = (then) => `const read = fs.readFileSync;
+    fs.readFileSync = function (p, ...rest) {
+      const out = read.call(this, p, ...rest);
+      const lock = String(p).replace(/registry\\.json$/, '.work/queue.lock');
+      if (lock !== String(p) && fs.existsSync(lock)) ${then};
+      return out;
+    };`;
+
+  test('a writer whose lock passed to another one writes nothing and puts the folders back', async () => {
+    const s = scratch();
+    const project = await s.linked();
+    ok(await s.add(project, 'script', 'x', s.from('old', { 'x.sh': CLEAN })));
+    await s.linked('b');
+    const preload = atLock("fs.writeFileSync(lock, 'another.writer')");
+    const cases = {
+      link: () => s.run(['link', '--project', folder(s.dir, 'more'), '--id', 'a'], { preload }),
+      'a replaced item': () => s.add(project, 'script', 'x', s.from('new', { 'x.sh': 'Other prose.\n' }), [], { preload }),
+      'a first add of its type': () => s.add(project, 'skill', 'notes', s.from('k', { 'SKILL.md': SKILL }), [], { preload }),
+      'remove of an item': () => s.run(['remove', '--id', 'a', '--name', 'x'], { preload }),
+      'remove of a project': () => s.run(['remove', '--id', 'b'], { preload }),
+    };
+    for (const [label, run] of Object.entries(cases)) {
+      const before = snapshot(s.store);
+      const r = await run();
+      assert.equal(r.status, 1, `${label}: ${r.out}${r.err}`);
+      refused(r, /the lock passed to another writer.*not written.*again/);
+      fs.rmSync(path.join(s.store, '.work', 'queue.lock')); // the lock of the other writer, which stays
+      assert.deepEqual(snapshot(s.store), before, `${label}: the store changed`);
+    }
+  });
+
+  test('the lock is renewed right before the registry is written', async () => {
+    const s = scratch();
+    const preload = `${atLock('fs.utimesSync(lock, new Date(0), new Date(0))')}
+      const rename = fs.renameSync;
+      fs.renameSync = (from, to) => {
+        const lock = String(to).replace(/registry\\.json$/, '.work/queue.lock');
+        if (lock !== String(to) && Date.now() - fs.statSync(lock).mtimeMs > 5000) throw new Error('the lock was not renewed');
+        return rename(from, to);
+      };`;
+    const project = folder(s.dir, 'p');
+    ok(await s.run(['link', '--project', project, '--id', 'a'], { preload }));
+    ok(await s.add(project, 'script', 'x', write(path.join(s.dir, 'x.sh'), CLEAN), [], { preload }));
+    ok(await s.run(['remove', '--id', 'a', '--name', 'x'], { preload }));
+  });
+
+  test('check is not clean when an item is replaced while its files are read', async () => {
+    const { s, repo, lf, check } = await withSkill();
+    write(path.join(repo, 'copy.md'), lf);
+    git(repo, 'add', 'copy.md');
+    const stored = path.join(s.store, 'a', 'skills', 'notes', 'SKILL.md');
+    // Another writer replaces the file between the look at the item and the read of it for the comparison.
+    const preload = `const read = fs.readFileSync; let seen = 0;
+      fs.readFileSync = function (p, ...rest) {
+        if (String(p) === ${JSON.stringify(stored)} && ++seen === 2) fs.writeFileSync(p, 'the next version\\n');
+        return read.call(this, p, ...rest);
+      };`;
+    const r = await check(repo, { preload });
+    refused(r, /project a: skill notes changed while it was read, so nothing was compared; run it again/);
+    assert.ok(!r.out.includes('CLEAN'), r.out);
+  });
+
+  test('an argument that holds a token is refused and never printed, whatever the command', async () => {
+    const s = scratch();
+    await s.linked();
+    const token = ['sk', 'abcdefghijklmnopqrstuvwxyz'].join('-'); // a key-shaped value that is not a real key
+    const from = write(path.join(s.dir, 'x.sh'), CLEAN);
+    for (const [args, named] of [
+      [['remove', '--id', token], '--id'],
+      [['remove', '--id', token, '--name', 'x'], '--id'],
+      [['remove', '--id', 'a', '--name', token], '--name'],
+      [['list', `--id=${token}`], '--id'],
+      [['check', token], 'an argument'],
+      [['check', '--repo', token], '--repo'],
+      [['add', '--project', token, '--type', 'script', '--name', 'x', '--from', from, '--quote', 'yes'], '--project'],
+      [['list', `--${token}`], 'an argument'],
+    ]) {
+      const r = await unchanged(s, () => s.run(args), new RegExp(`${named} holds what looks like a token`), `${args[0]} ${named}`);
+      assert.ok(!`${r.out}${r.err}`.includes(token), `${args[0]} ${named} printed it`);
+    }
+  });
+
+  test('a lock that cannot be made names both causes, another writer or no right to write, and the folder', async () => {
+    const s = scratch();
+    await s.linked();
+    // Stands in for a folder with no right to write: the lock cannot be created.
+    const preload = `const open = fs.openSync;
+      fs.openSync = (p, ...rest) => { if (String(p).endsWith('queue.lock')) throw Object.assign(new Error('operation not permitted'), { code: 'EPERM' }); return open(p, ...rest); };`;
+    const r = await unchanged(s, () => s.run(['link', '--project', folder(s.dir, 'more'), '--id', 'a'], { preload }), /another write holds the lock of the store, or there is no right to write in .*; run it again/, 'no right');
+    assert.ok(r.err.includes(path.join(s.store, '.work')), r.err);
+  });
+
+  test('a working folder that cannot be removed is told on its own line and never takes the place of the first error', async () => {
+    const s = scratch();
+    const project = await s.linked();
+    ok(await s.add(project, 'script', 'x', s.from('old', { 'x.sh': CLEAN })));
+    const stuck = (pattern) => `const rm = fs.rmSync;
+      fs.rmSync = (p, ...rest) => { if (${pattern}.test(String(p))) throw Object.assign(new Error('in use'), { code: 'EBUSY' }); return rm(p, ...rest); };`;
+    const staged = /[\\/]add-[^\\/.]+$/;
+    const scanHome = /\.scan$/;
+    const diskFull = `const rename = fs.renameSync;
+      fs.renameSync = (from, to) => { if (String(to).endsWith('registry.json')) throw new Error('disk full'); return rename(from, to); };`;
+    const lines = (r) => r.err.trim().split(/\r?\n/);
+    const failed = await s.add(project, 'script', 'x', s.from('new', { 'x.sh': 'Other prose.\n' }), [], { preload: `${stuck(staged)}\n${diskFull}` });
+    assert.equal(failed.status, 1, failed.err);
+    assert.match(lines(failed)[0], /^project: .*add-\w+ could not be removed \(EBUSY\); delete it by hand$/);
+    assert.match(lines(failed)[1], /^project: disk full/);
+    const critical = await s.add(project, 'script', 'y', s.from('c', { 'y.sh': CRITICAL }), [], { preload: stuck(scanHome) });
+    assert.equal(critical.status, 1, critical.err);
+    assert.match(lines(critical)[0], /\.scan could not be removed \(EBUSY\)/);
+    assert.match(lines(critical)[1], /critical finding/);
+    const added = ok(await s.add(project, 'script', 'z', write(path.join(s.dir, 'z.sh'), CLEAN), [], { preload: stuck(scanHome) }));
+    assert.match(added.err, /\.scan could not be removed/);
+    assert.equal(s.state('z'), 'ok');
+  });
+
+  test('a name or a description that is empty quotes or only a comment is none', async () => {
+    const s = scratch();
+    const project = await s.linked();
+    let n = 0;
+    const skill = (head) => s.from(`head${++n}`, { 'SKILL.md': `---\n${head}\n---\n\nBody.\n` });
+    for (const head of [
+      'name: ""\ndescription: # pending',
+      "name: x\ndescription: ''",
+      'name: ""\ndescription: d',
+      'name: # later\ndescription: d',
+      'name: x\ndescription:\n  ""',
+      'name: x\ndescription:\n  # to write',
+    ]) await unchanged(s, () => s.add(project, 'skill', 'x', skill(head)), /name and a description/, head);
+    ok(await s.add(project, 'skill', 'quoted', skill('name: "quoted"\ndescription: \'formats release notes\'')));
+    ok(await s.add(project, 'skill', 'folded', skill('name: folded\ndescription: >\n  on the next line')));
+  });
+
+  test('a store inside a git tree is refused without telling anyone to take a .git away', async () => {
+    const s = scratch();
+    repository(s.home);
+    const r = refused(await s.run(['link', '--project', folder(s.dir, 'p'), '--id', 'a']), /cannot be used while its folder is inside a git tree/);
+    assert.doesNotMatch(r.err, /take that|away|delete|remove/);
+  });
 });

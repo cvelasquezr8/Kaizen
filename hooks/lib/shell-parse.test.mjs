@@ -81,6 +81,11 @@ const rawCorpus = [
   ['sh', 'cat <<EOF\n$(rm x)\nEOF', ['cat', 'rm x']],
   ['sh', "cat <<'EOF'\n$(rm x)\nEOF", ['cat']],
   ['sh', 'bash <<EOF\nrm x\nEOF', ['bash', 'rm x']],
+  // a here-string is the script of a shell that names no script file, and data for everything else
+  ['sh', "bash <<< 'rm x'", ['bash', 'rm x']],
+  ['sh', 'sh -s <<<"rm x; ls"', ['sh -s', 'rm x', 'ls']],
+  ['sh', "bash run.sh <<< 'rm x'", ['bash run.sh']],
+  ['sh', "cat <<< 'rm x'", ['cat']],
   ['sh', 'cat <<-EOF\n\tx\n\tEOF\nrm y', ['cat', 'rm y']],
   ['sh', 'cat <<EOF | grep a\nx\nEOF', ['cat', 'grep a'], (r) => assert.deepEqual(r.commands[0].heredocs, ['x\n'])],
   ['sh', 'git commit -m "$(cat <<\'EOF\'\nfix: it\'s (done)\nEOF\n)" && ls', null, (r) => {

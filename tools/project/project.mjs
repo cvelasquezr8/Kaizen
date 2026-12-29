@@ -26,6 +26,8 @@ const OPTIONS = { link: ['project', 'id'], add: ['project', 'type', 'name', 'fro
 const NAME_FORM = 'is 1 to 63 of a to z, 0 to 9 and "-", and does not start with "-"';
 const MAX_FILES = 100;
 const MAX_BYTES = 1024 * 1024; // the hash is taken again on every tool call, and the scanner reads no file over this
+const GROUP_BYTES = 64 * 1024 * 1024; // what one `cat-file --batch` brings in: a large repository does not fit the buffer of one call
+const ENV_FILE = /^\.env(?!\.(?:example|sample|template)$)/i; // also .envrc or .env-local, which the shared list leaves out
 const BUSY_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
 const GIT_POINTERS = /^GIT_(DIR|WORK_TREE|COMMON_DIR|INDEX_FILE)$/i; // they would point git at another repository
 
@@ -80,20 +82,41 @@ function writableStore() {
   // As named and as it really lies: git takes a folder reached through a link for part of the tree around the link.
   for (const start of [path.resolve(store), real]) {
     for (let at = start; ; at = path.dirname(at)) {
-      if (present(path.join(at, '.git'))) throw new Refused(`the store ${store} is inside a git tree (${at} holds a .git), where it could be uploaded; take that .git away first`);
+      if (present(path.join(at, '.git'))) throw new Refused(`the store ${store} cannot be used while its folder is inside a git tree (${at} holds a .git), where it could be uploaded`);
       if (path.dirname(at) === at) break;
     }
   }
   return store;
 }
 
-// Runs `change` alone among the writers. The lock counts as stale after 10 s, so copies and scans happen before it is taken.
-function locked(store, change) {
+// Whether the lock still holds this writer's token. It is renewed first, so nobody breaks it as stale during the write.
+function holds(lock, token) {
   try {
-    return withLock(path.join(store, '.work'), change);
+    const now = new Date();
+    fs.utimesSync(lock, now, now);
+    return fs.readFileSync(lock, 'utf8') === token;
+  } catch {
+    return false; // taken or removed by another writer
+  }
+}
+
+// Runs `change` alone among the writers and hands it `save`, the one way it writes the registry. The lock counts as stale after 10 s,
+// so copies and scans happen before it is taken. A writer paused for longer may have lost it to another one, whose change the registry
+// then holds: so the lock is looked at again right before the write.
+function locked(store, change) {
+  const dir = path.join(store, '.work');
+  let token; // what this writer puts in the lock file
+  const write = (fd, owner) => { token = owner; fs.writeSync(fd, owner); };
+  const save = (projects) => {
+    if (!holds(path.join(dir, 'queue.lock'), token)) throw new Refused('the lock passed to another writer while this one waited, so the registry was not written; run it again');
+    writeRegistry(store, projects);
+  };
+  try {
+    return withLock(dir, () => change(save), { write });
   } catch (e) {
-    if (e.message.startsWith('cannot lock')) throw new Refused('another write holds the lock of the store; run it again');
-    throw e;
+    if (!e.message.startsWith('cannot lock')) throw e;
+    // The lock reads a refused right to create it as a lock that is taken.
+    throw new Refused(`another write holds the lock of the store, or there is no right to write in ${dir}; run it again, and if it stays, look at the rights of that folder`);
   }
 }
 
@@ -147,7 +170,7 @@ function link({ project: dir, id }) {
   const gitDir = gitFolderOf(folder);
   const note = !gitDir && present(path.join(folder, '.git')) ? ', no git folder recorded (a submodule or a damaged .git), so its worktrees are not part of the project' : '';
   checkFolders(store);
-  locked(store, () => {
+  locked(store, (save) => {
     const projects = projectsIn(store);
     // Two projects that record one folder both match it, and then neither is used.
     const other = projects.find((p) => p.id !== id && [...p.roots, ...p.gitDirs].some((known) => isFolder(known, folder) || (gitDir && isFolder(known, gitDir))));
@@ -159,7 +182,7 @@ function link({ project: dir, id }) {
     if (!project) projects.push(project = { id, roots: [], gitDirs: [], items: [] });
     if (newRoot) project.roots.push(folder);
     if (newGitDir) project.gitDirs.push(gitDir);
-    writeRegistry(store, projects);
+    save(projects);
     console.log(`LINKED ${id}: ${folder}${gitDir ? `, git folder ${gitDir}` : note}`);
   });
 }
@@ -188,10 +211,14 @@ function projectAt(projects, folder) {
   return project;
 }
 
+// The kind of a .env file by its base name, or null: asked beside the shared list, in `add` and in `check`.
+const envKind = (file) => (ENV_FILE.test(path.basename(file)) ? 'env-file' : null);
+
 // Why a source file may hold secrets, or null: by its name, and by where it lies once the links above it are followed. The file
 // itself is not touched.
 const secretKind = (file) => sensitiveKind(file, { real: false })
-  ?? sensitiveKind(path.join(fs.realpathSync.native(path.dirname(file)), path.basename(file)), { real: false });
+  ?? sensitiveKind(path.join(fs.realpathSync.native(path.dirname(file)), path.basename(file)), { real: false })
+  ?? envKind(file);
 
 // The files of a source, [{ full, rel }]; the source itself has the rel ''. Links, anything named .git, files that may hold secrets and
 // empty files are refused, and count and size are judged before a byte is read, so a huge tree is never read. A named pipe on the WSL
@@ -240,8 +267,17 @@ function arrange(type, name, from, files) {
 
 const described = (text) => {
   const head = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n---/.exec(text)?.[1] ?? '';
-  return ['name', 'description'].every((field) => new RegExp(`^${field}:[ \\t]*(?:\\r?\\n[ \\t]+)?\\S`, 'm').test(head));
+  return ['name', 'description'].every((field) => new RegExp(`^${field}:[ \\t]*(?:\\r?\\n[ \\t]+)?(?!#|""|'')\\S`, 'm').test(head));
 };
+
+// Removes a working folder. A failure gets a line of its own and never takes the place of the error that led here.
+function cleanUp(dir) {
+  try {
+    fs.rmSync(dir, { recursive: true, force: true });
+  } catch (e) {
+    console.error(`project: ${dir} could not be removed (${e.code ?? e.message}); delete it by hand`);
+  }
+}
 
 // The scanner keeps a receipt under the guard home, which with a project-scope install is inside the repository of that project. For
 // this one call it gets a guard home of its own, `home`, removed with the receipt.
@@ -253,13 +289,13 @@ export function scanUnder(home, folder) {
   } finally {
     if (before === undefined) delete process.env.KAIZEN_GUARD_HOME;
     else process.env.KAIZEN_GUARD_HOME = before;
-    fs.rmSync(home, { recursive: true, force: true });
+    cleanUp(home);
   }
 }
 
 // Copies the source into `stage` as bytes, one file at a time (a file copy would carry alternate streams), and judges the copy: that is
 // what would run. Returns the digest of the copy.
-function copyIn(stage, type, from, files) {
+function copyIn(store, stage, type, from, files) {
   let total = 0;
   for (const { full, rel } of files) {
     const bytes = fs.readFileSync(full);
@@ -270,6 +306,9 @@ function copyIn(stage, type, from, files) {
     fs.writeFileSync(path.join(stage, rel), bytes);
   }
   const digest = folderDigest(stage);
+  // The comparison reads the whole source again, so its files are judged again first: one that appeared meanwhile is never opened.
+  const listed = (found) => found.map((f) => f.full).join('\n');
+  if (listed(sourceFiles(from, store)) !== listed(files)) throw new Refused(`the files of ${from} changed while it was copied; run it again`);
   // Also catches a file that changed meanwhile, and two names that Windows joins.
   const matches = fs.statSync(from).isDirectory() ? folderDigest(from) === digest : fs.readFileSync(from).equals(fs.readFileSync(path.join(stage, files[0].rel)));
   if (!matches) throw new Refused(`the copy does not match the source ${from}; run it again, and look for two names that differ only in letter case`);
@@ -279,7 +318,7 @@ function copyIn(stage, type, from, files) {
 }
 
 // Swaps the staged folder in and records it. A write that fails puts back what was there.
-function install(store, projects, project, record, stage) {
+function install(store, save, projects, project, record, stage) {
   const known = project.items.findIndex((item) => item.name === record.name);
   if (known >= 0 && project.items[known].type !== record.type) throw new Refused(`project ${project.id} has a ${project.items[known].type} named ${record.name}; remove it first`);
   const target = itemDir(store, project.id, record);
@@ -294,7 +333,7 @@ function install(store, projects, project, record, stage) {
     move(stage, target);
     if (known >= 0) project.items[known] = record;
     else project.items.push(record);
-    writeRegistry(store, projects);
+    save(projects);
   } catch (e) {
     try {
       if (!present(stage)) move(target, stage);
@@ -322,10 +361,8 @@ function add({ project: dir, type, name, from, quote, event, matcher, timeout })
   if (!quote?.trim()) throw new Usage('add needs --quote with the words of the owner');
   // A printed command holds `<the words of the owner>`: run as it is, it would record words nobody said.
   if (/^<.*>$/s.test(quote.trim())) throw new Usage('--quote is still the placeholder: give the words of the owner');
-  if (tokenClass(quote)) throw new Refused('--quote holds what looks like a token; give the words without it');
   if (type === 'hook' && !EVENTS.includes(event)) throw new Usage(`a hook needs --event, one of ${EVENTS.join(', ')}`);
   if (type !== 'hook' && [event, matcher, timeout].some((v) => v !== undefined)) throw new Usage('--event, --matcher and --timeout are only for a hook');
-  if (matcher !== undefined && tokenClass(matcher)) throw new Refused('--matcher holds what looks like a token; give it without one');
   if (matcher !== undefined && !isMatcher(matcher)) throw new Usage('--matcher is *, empty or a regular expression');
   const timeoutS = timeout === undefined ? undefined : Number(timeout);
   if (timeoutS !== undefined && !(timeoutS >= 1 && timeoutS <= 25)) throw new Usage('--timeout is a number of seconds from 1 to 25');
@@ -345,17 +382,17 @@ function add({ project: dir, type, name, from, quote, event, matcher, timeout })
   fs.mkdirSync(work, { recursive: true });
   const stage = fs.mkdtempSync(path.join(work, 'add-'));
   try {
-    const digest = copyIn(stage, type, source, files);
+    const digest = copyIn(store, stage, type, source, files);
     const record = {
       name, type, digest, files: files.map((f) => f.rel), ...(event && { event }), ...(matcher !== undefined && { matcher }),
       ...(timeoutS !== undefined && { timeoutS }), addedAt: new Date().toISOString(), quote,
     };
-    locked(store, () => {
+    locked(store, (save) => {
       const now = projectsIn(store); // read again: another writer may have been here
-      install(store, now, projectAt(now, folder), record, stage);
+      install(store, save, now, projectAt(now, folder), record, stage);
     });
   } finally {
-    fs.rmSync(stage, { recursive: true, force: true });
+    cleanUp(stage);
   }
 }
 
@@ -372,11 +409,11 @@ function remove({ id, name }) {
   };
   find(); // before the lock, which would create the store
   checkFolders(store);
-  locked(store, () => {
+  locked(store, (save) => {
     const { projects, project } = find();
     if (name === undefined) {
       if (project.items.length) throw new Refused(`project ${id} still has items; remove each one with --name first (list shows them)`);
-      writeRegistry(store, projects.filter((p) => p !== project));
+      save(projects.filter((p) => p !== project));
       return console.log(`REMOVED project ${id}`);
     }
     const item = project.items.find((i) => i.name === name);
@@ -384,7 +421,7 @@ function remove({ id, name }) {
     checkFolders(store, id, item.type);
     const dir = itemDir(store, id, item);
     project.items = project.items.filter((i) => i !== item);
-    writeRegistry(store, projects); // the record first: what is not recorded never runs
+    save(projects); // the record first: what is not recorded never runs
     try {
       fs.rmSync(dir, { recursive: true, force: true }); // a link inside it is removed, never followed
     } catch (e) {
@@ -426,6 +463,8 @@ function storedContents(store) {
         const text = content(fs.readFileSync(path.join(itemDir(store, project.id, item), file)));
         if (!/^\s*$/.test(text)) stored.set(text, [...(stored.get(text) ?? []), `${project.id}: ${item.type} ${item.name}, file ${file}`]);
       }
+      // Asked again: a writer may have replaced the item while its files were read, and then what was read is no version of it.
+      if (itemState(store, project.id, item) !== 'ok') throw new Refused(`project ${project.id}: ${item.type} ${item.name} changed while it was read, so nothing was compared; run it again`);
     }
   }
   return stored;
@@ -448,27 +487,36 @@ function diskBytes(file, limit) {
   return !stat.size || stat.size > limit ? Buffer.alloc(0) : fs.readFileSync(file);
 }
 
-// id -> bytes, for the blobs no longer than `limit`, all from one `git cat-file --batch`. Their sizes are asked first, so a large file of
-// the repository is never brought in.
-function blobsOf(dir, ids, limit) {
-  const found = new Map();
-  if (!ids.length) return found;
+// Yields id -> bytes for the blobs no longer than `limit`, one map per `git cat-file --batch` of at most `most` bytes; a larger blob
+// goes alone. Their sizes are asked first, so a large file of the repository is never brought in.
+export function* blobsOf(dir, ids, limit, most = GROUP_BYTES) {
+  if (!ids.length) return;
   const missing = (id) => new Refused(`git has no object ${id} in ${dir}, so nothing was compared; repair or fetch the repository`);
-  const wanted = git(dir, ['cat-file', '--batch-check'], `${ids.join('\n')}\n`).toString().split('\n').filter(Boolean).flatMap((line) => {
+  const groups = [];
+  let total = 0;
+  for (const line of git(dir, ['cat-file', '--batch-check'], `${ids.join('\n')}\n`).toString().split('\n').filter(Boolean)) {
     const [id, , size] = line.split(' ');
     if (size === undefined) throw missing(id);
-    return Number(size) <= limit ? [id] : [];
-  });
-  if (!wanted.length) return found;
-  const out = git(dir, ['cat-file', '--batch'], `${wanted.join('\n')}\n`);
-  for (let at = 0; at < out.length;) {
-    const end = out.indexOf('\n', at);
-    const [id, , size] = out.toString('latin1', at, end).split(' ');
-    if (size === undefined) throw missing(id);
-    found.set(id, out.subarray(end + 1, end + 1 + Number(size)));
-    at = end + Number(size) + 2;
+    if (Number(size) > limit) continue;
+    if (!groups.length || total + Number(size) > most) {
+      groups.push([]);
+      total = 0;
+    }
+    groups.at(-1).push(id);
+    total += Number(size);
   }
-  return found;
+  for (const wanted of groups) {
+    const out = git(dir, ['cat-file', '--batch'], `${wanted.join('\n')}\n`);
+    const found = new Map();
+    for (let at = 0; at < out.length;) {
+      const end = out.indexOf('\n', at);
+      const [id, , size] = out.toString('latin1', at, end).split(' ');
+      if (size === undefined) throw missing(id);
+      found.set(id, out.subarray(end + 1, end + 1 + Number(size)));
+      at = end + Number(size) + 2;
+    }
+    yield found;
+  }
 }
 
 function check({ repo }) {
@@ -485,19 +533,24 @@ function check({ repo }) {
     const tracked = entry.slice(tab + 1);
     if (mode === '160000') continue; // another repository, with no bytes of its own here
     // Judged by its path inside the repository, not by where the repository itself lies.
-    if (sensitiveKind(tracked, { cwd: '/', real: false })) secret.add(tracked);
+    if (sensitiveKind(tracked, { cwd: '/', real: false }) || envKind(tracked)) secret.add(tracked);
     else entries.push({ blob, tracked });
   }
   const limit = 2 * [...stored.keys()].reduce((longest, text) => Math.max(longest, text.length), 0); // CRLF at most doubles a file
-  const inGit = blobsOf(top, [...new Set(entries.map((e) => e.blob))], limit);
-  const compare = (bytes, tracked) => {
-    for (const item of stored.get(content(bytes)) ?? []) hits.add(`PROJECT STORE HIT ${item}, is tracked as ${tracked}; take it out of the repository`);
+  const storedAs = (bytes) => stored.get(content(bytes)) ?? [];
+  // blob -> the stored files with its content. Only that is kept of a group, so a large repository is never held at once.
+  const inGit = new Map();
+  for (const blobs of blobsOf(top, [...new Set(entries.map((e) => e.blob))], limit)) {
+    for (const [id, bytes] of blobs) inGit.set(id, storedAs(bytes));
+  }
+  const note = (items, tracked) => {
+    for (const item of items) hits.add(`PROJECT STORE HIT ${item}, is tracked as ${tracked}; take it out of the repository`);
   };
   for (const { blob, tracked } of entries) {
     // What git holds is what a commit uploads; the file on disk is what the next `git add` would take.
-    if (inGit.has(blob)) compare(inGit.get(blob), tracked);
+    note(inGit.get(blob) ?? [], tracked);
     const disk = diskBytes(path.join(top, tracked), limit);
-    if (disk) compare(disk, tracked);
+    if (disk) note(storedAs(disk), tracked);
   }
   if (secret.size) console.log(`not compared: ${secret.size} tracked file${secret.size === 1 ? '' : 's'} that may hold secrets`);
   console.log(hits.size ? [...hits].join('\n') : 'PROJECT STORE CLEAN');
@@ -506,6 +559,12 @@ function check({ repo }) {
 
 function main([command, ...args]) {
   if (!Object.hasOwn(OPTIONS, command ?? '')) throw new Usage('the command is link, add, remove, list or check');
+  // Before anything reads or prints an argument: what looks like a token is never repeated, only the option it came with is named.
+  const token = args.findIndex((arg) => tokenClass(arg));
+  if (token >= 0) {
+    const option = OPTIONS[command].find((n) => args[token - 1] === `--${n}` || args[token].startsWith(`--${n}=`));
+    throw new Refused(`${option ? `--${option}` : 'an argument'} holds what looks like a token; run it again without it`);
+  }
   let values;
   try {
     ({ values } = parseArgs({ args, options: Object.fromEntries(OPTIONS[command].map((n) => [n, { type: 'string' }])) }));

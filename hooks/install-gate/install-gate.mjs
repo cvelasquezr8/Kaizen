@@ -39,7 +39,7 @@ const INSTALL_VALUE_OPTS = new Set(['--accept-command', '--config', '--marketpla
 const PROJECT_TOOL = /(?:^|\/)tools\/project\/project\.mjs$/i;
 const PROJECT_WRITES = new Set(['link', 'add', 'remove']);
 const UNFIXED = /[$`%*?[\]{}()]/; // a word with one of these can turn into another at run time
-const JS_RUNTIME = /(?:^|[\\/])(?:node|nodejs|bun|deno)(?:\.exe)?$/i;
+const JS_RUNTIME = /(?:^|[\\/])(?:node|nodejs|bun|deno|tsx)(?:@?\d[\d.]*|@[a-z]+)?(?:\.(?:exe|cmd))?$/i;
 const RUNTIME_VALUE_OPTS = new Set(['-r', '--require', '--import', '--loader', '--experimental-loader', '-C', '--conditions', '--env-file', '--env-file-if-exists', '--title', '--cwd', '--config']);
 const NOT_A_SCRIPT = new Set(['--check', '--test', '-e', '--eval', '-p', '--print']); // behind these no word is run as a script
 const SCRIPT_FILE = /\.[cm]?[jt]sx?$/i;
@@ -267,17 +267,20 @@ function analyze(ctx, command, parsed) {
   };
 
   // The store of project hooks, scripts and skills. The command reads its subcommand from the first word after the file, so only
-  // that word is judged, and only where the file is what runs. A script that imports the module is out of reach: this is a
-  // cooperative control. The log gets the kind of denial and, in a pane, what made it one; never the command.
+  // that word is judged: a literal write there wherever the file stands, and anything that is not literal only where the file may be
+  // what runs. A script that imports the module is out of reach: this is a cooperative control. The log gets the kind of denial
+  // and, in a pane, what made it one; never the command.
   const pane = workerPane();
   const restricted = !isMain || pane !== null;
-  const namesProjectTool = /project\.mjs/i.test(bare(command));
+  const namesProjectTool = /(?<![\w-])project\.mjs/i.test(command); // a longer file name, such as my-project.mjs, is another file
   const isTool = (word) => namesTool(word) || PROJECT_TOOL.test(toPath(word) ?? '');
   // null when the command does not write the store, 'literal' when it says so, 'hidden' when the line does not show what it runs.
   const storeWrite = (c) => {
     const ps = c.shell === 'powershell';
     const splat = (w) => ps && w.startsWith('@');
     const unfixed = (i) => !c.literal[i] || UNFIXED.test(c.argv[i]) || splat(c.argv[i]);
+    // The command with a write right after it is one wherever it stands: before it may be any runtime, runner, option or variable.
+    if (c.argv.some((w, i) => PROJECT_WRITES.has(c.argv[i + 1]) && isTool(w))) return 'literal';
     // A program held in a variable may be the command itself.
     if (namesProjectTool && !c.literal[0] && PROJECT_WRITES.has(c.argv[1])) return 'hidden';
     const at = scriptIndex(c);
@@ -287,7 +290,8 @@ function analyze(ctx, command, parsed) {
     const writes = PROJECT_WRITES.has(next);
     if (isTool(script)) return writes ? 'literal' : next !== undefined && unfixed(at + 1) ? 'hidden' : null;
     // A script word that is not literal may turn into the command, unless its file name or the word after it says otherwise.
-    if (!namesProjectTool || !unfixed(at)) return null;
+    // Index 0 is a program that is no runtime (`[`, `%`, a PowerShell group), so it hides no script.
+    if (at === 0 || !namesProjectTool || !unfixed(at)) return null;
     const file = script.split(/[\\/]/).pop();
     if (!UNFIXED.test(file) && !splat(file) && file.toLowerCase() !== 'project.mjs') return null;
     return next !== undefined && !writes && !unfixed(at + 1) ? null : 'hidden';

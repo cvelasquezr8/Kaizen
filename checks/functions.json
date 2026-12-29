@@ -108,7 +108,9 @@
       "quiet": "another project",
       "proof": "set by its own plan, not built yet",
       "forcedBy": "set by its own plan, not built yet",
-      "components": []
+      "components": [
+        "tool:project"
+      ]
     },
     "F09": {
       "name": "Tokens y costo",
