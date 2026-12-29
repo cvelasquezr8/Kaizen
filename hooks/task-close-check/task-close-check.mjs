@@ -49,6 +49,8 @@ const MEM_SAVE = 'mcp__engram__mem_save';
 const EDIT_TOOLS = ['Edit', 'MultiEdit', 'Write'];
 // For the close rules: the calls that start a session, as a launch of a worker does, and those that read the memory.
 const START_SESSION = /(^|__)start_session$/;
+// The agent types that only read: a launch of one starts no task.
+const READING_AGENTS = new Set(['Explore', 'Plan', 'local-docs-explorer', 'web-researcher', 'web-fetch']);
 const MEM_READS = ['mcp__engram__mem_search', 'mcp__engram__mem_context'];
 const TASK_ID = /^[A-Za-z]+\d+[A-Za-z0-9-]*$/;
 
@@ -188,7 +190,8 @@ try {
         if (item.id && !foreign) shellCalls.set(item.id, i);
       }
       if (!foreign) {
-        if (item.name === 'Agent' || item.name === 'Task' || START_SESSION.test(item.name)) launches.set(item.id || pos, { texts: [item.input?.description, item.input?.title], at: pos });
+        const worker = item.name === 'Agent' || item.name === 'Task' ? !READING_AGENTS.has(item.input?.subagent_type) : START_SESSION.test(item.name);
+        if (worker) launches.set(item.id || pos, { texts: [item.input?.description, item.input?.title], at: pos });
         if (item.id && (MEM_READS.includes(item.name) || shell?.includes('memory-fallback'))) memoryCalls.set(item.id, { tool: item.name, at: pos, command: shell });
       }
       // An input nested too deep to walk only leaves this call out: the checks of the transcript go on.
@@ -842,6 +845,8 @@ function closesOf(ledger, id, after) {
 // The close rules (close-rules.mjs) on the items the metrics rule judged: none with the compliance step off, in a worker pane
 // or with the metrics rule off. A failure of the step is one line and no refusal.
 const ruleRefusals = [];
+// Which task each of them refused, and by which rule.
+const refusedByRule = [];
 async function rulesStep() {
   if (transcriptError || !judged.length) return;
   try {
@@ -857,9 +862,10 @@ async function rulesStep() {
       skillsUsed: ownSkills, startedAt: ownStartedAt, launches: [...launches.values()], memoryAnswers, cwd: input.cwd,
       shellRuns: shellRuns.filter((run) => !run.foreign).map(({ command, cwd, tool }) => ({ command, cwd, tool })),
     });
-    const { refusals: found, lines } = askRules({ items, session, sessionId: judgedAs(false).session, refusing: input.stop_hook_active !== true });
+    const { refusals: found, refused, lines } = askRules({ items, session, sessionId: judgedAs(false).session, refusing: input.stop_hook_active !== true });
     for (const line of lines) console.error(line);
     ruleRefusals.push(...found);
+    refusedByRule.push(...refused);
   } catch (err) {
     console.error(`task-close-check: close rules not run: ${oneLine(err.message)}`);
   }
@@ -890,7 +896,9 @@ async function closeStepLines() {
       const plansOf = (id) => (plans ??= findPlans(dir, fresh)).get(id);
       for (const id of closed) {
         const file = fresh.includes(id) ? planOfItem(dir, id, plansOf).file : undefined;
-        tasks.push({ id, dir, validate: file !== undefined && !steps.passed(runRecords(file)), docs: steps.docsDue(states, ledger, id) });
+        // The rule of the documents refuses with the same command, so the step would say it twice.
+        const refusedDocs = refusedByRule.some((r) => r.rule === 'docs-pair' && r.dir === dir && r.id === id);
+        tasks.push({ id, dir, validate: file !== undefined && !steps.passed(runRecords(file)), docs: !refusedDocs && steps.docsDue(states, ledger, id) });
       }
     }
     return steps.closeLines({ tasks, tool, used: skillsUsed, said: steps.hookLines(hookTexts) });

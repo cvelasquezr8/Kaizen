@@ -5,9 +5,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { findColumns } from '../lib/board-rows.mjs';
 import { readiness } from '../lib/guard-report.mjs';
 import { sensitiveKind } from '../lib/path-policy.mjs';
-import { RULES } from './close-rules.mjs';
+import { askRules, RULES } from './close-rules.mjs';
 
 // The shipped table may be empty, so the hook under test is a copy of hooks/ and tools/ whose table holds the rules below.
 // They read their proofs from marker files in the item folder.
@@ -98,10 +99,10 @@ function world(t, { rows = [row('T1')], ledger = [] } = {}) {
     toolUse('mcp__engram__mem_save', { title: 'x' }),
   ];
   // copied: lines that stand before the first one of this session.
-  const stop = ({ calls = closing(['T1']), session = 'sess-1', env = {}, extra = {}, preload, started, copied = [], script = hook } = {}) => {
+  const stop = ({ calls = closing(['T1']), session = 'sess-1', env = {}, extra = {}, preload, started, copied = [], script = hook, skills = SKILLS } = {}) => {
     const transcript = path.join(base, `${session}.jsonl`);
     const first = line('user', 'go', started ? { timestamp: started } : {});
-    fs.writeFileSync(transcript, `${[...copied, first, ...SKILLS.map((skill) => toolUse('Skill', { skill })), ...calls].join('\n')}\n`);
+    fs.writeFileSync(transcript, `${[...copied, first, ...skills.map((skill) => toolUse('Skill', { skill })), ...calls].join('\n')}\n`);
     const environment = { ...process.env, KAIZEN_ITEMS_ROOT: root, KAIZEN_GUARD_HOME: home, KAIZEN_ROOT: kaizen, KAIZEN_METRICS_GATE: `log:${START}` };
     delete environment.KAIZEN_COMPLIANCE;
     delete environment.KAIZEN_ROLE;
@@ -679,20 +680,25 @@ function records(t, { note, files = {}, rows, ledger = [tddRow()] } = {}) {
   for (const [name, text] of Object.entries(files)) put(path.join(w.kaizen, name), text);
   return { ...w, stop: (options) => w.stop({ script: shipped, ...options }) };
 }
+// The other rules of the shipped table may speak in the same Stop: a case reads the decision lines of its own rules, and
+// enforces those alone.
+const saidBy = (w, rules) => w.decisions().filter((d) => rules.includes(d.rule)).map((d) => `${d.rule} ${d.reason}`);
+const enforce = (w, rules) => w.guards({ mode: 'log', rules: Object.fromEntries(rules.map((rule) => [rule, 'enforce'])) });
+const RECORDS = ['lesson-file', 'lesson-probe', 'tdd-row'];
 // What one Stop in log mode records, each as the rule and its reason.
 function said(w, options) {
   silent(w.stop(options));
-  return w.decisions().map((d) => `${d.rule} ${d.reason}`);
+  return saidBy(w, RECORDS);
 }
 const named = (rule, serves, what) => [`${rule} ${reasonOf(serves, 'T1', what)}`];
 // In enforce mode, so that a rule that should ask nothing cannot pass by only recording.
 function asksNothing(w, options) {
-  w.guards({ mode: 'enforce' });
+  enforce(w, RECORDS);
   silent(w.stop(options));
-  assert.deepEqual(w.decisions(), []);
+  assert.deepEqual(saidBy(w, RECORDS), []);
 }
 function refuses(w, line, options) {
-  w.guards({ mode: 'enforce' });
+  enforce(w, RECORDS);
   const r = w.stop(options);
   ran(r, 2);
   assert.deepEqual(stderrLines(r), [line]);
@@ -735,7 +741,7 @@ for (const name of ['realpathSync', 'statSync', 'readFileSync']) {
 
   // A file that is there and cannot be read is one line with the cause: no decision, no refusal and no word of its probe.
   const locked = records(t, { note: 'kaizen:good.md', files: { 'lessons/good.md': unprobed(LESSON) } });
-  locked.guards({ mode: 'enforce' });
+  enforce(locked, RECORDS);
   const busy = path.join(locked.base, 'busy.mjs');
   fs.writeFileSync(busy, `import fs from 'node:fs';
 const own = fs.readFileSync;
@@ -747,7 +753,7 @@ fs.readFileSync = (file, ...rest) => {
   const unread = locked.stop({ preload: busy });
   ran(unread);
   assert.deepEqual(stderrLines(unread), [`task-close-check: close rule lesson-file failed for T1 in ${ALPHA}: EBUSY: resource busy or locked, read`]);
-  assert.deepEqual(locked.decisions(), []);
+  assert.deepEqual(saidBy(locked, RECORDS), []);
 
   // With no KAIZEN_ROOT the lessons of the checkout the hook runs from are looked in.
   assert.deepEqual(said(records(t, { note: 'kaizen:none-such.md' }), { env: { KAIZEN_ROOT: undefined } }), file('the lesson file lessons/none-such.md'));
@@ -765,7 +771,7 @@ fs.readFileSync = (file, ...rest) => {
   const r = bareRoot.stop();
   ran(r);
   assert.deepEqual(stderrLines(r), [`task-close-check: close rule lesson-file failed for T1 in ${ALPHA}: no lessons/ folder under the Kaizen root: set KAIZEN_ROOT to the Kaizen checkout`]);
-  assert.deepEqual(bareRoot.decisions(), []);
+  assert.deepEqual(saidBy(bareRoot, RECORDS), []);
 });
 
 test('records: lesson-file asks nothing of a lesson file that is there', (t) => {
@@ -853,7 +859,7 @@ test('records: tdd-row names a closed task with no tdd row and gives the command
   // A folder name a shell acts on gets the name to fix, and no command.
   const unsafe = records(t, { ledger: [] });
   const beta = unsafe.item('002 - Be$ta', [row('T1')]);
-  unsafe.guards({ mode: 'enforce' });
+  enforce(unsafe, RECORDS);
   const r = unsafe.stop({ calls: unsafe.closing(['T1'], beta) });
   ran(r, 2);
   const [line, ...others] = stderrLines(r);
@@ -886,4 +892,189 @@ test('records: tdd-row is quiet for a task of type doc/method and for tdd: n/a i
   const excused = records(t, { rows: [marked('done')], ledger: [] });
   asksNothing(excused, { calls: [toolUse('Edit', { file_path: path.join(excused.dir, 'STATUS.md'), old_string: marked('pending'), new_string: marked('done') }), toolUse('mcp__engram__mem_save', { title: 'x' })] });
   assert.equal(said(records(t, { ledger: [typed('tool')] })).length, 1);
+});
+
+// The rules of board, memory and docs are those of the shipped table too: each case is about one of them.
+const upkeep = (t, options) => {
+  const w = world(t, options);
+  return { ...w, stop: (stopOptions) => w.stop({ script: shipped, ...stopOptions }) };
+};
+// What one Stop in log mode records for the rule.
+function heard(w, rule, options) {
+  silent(w.stop(options));
+  return saidBy(w, [rule]);
+}
+// In enforce mode, so that the rule cannot pass by only recording.
+function mute(w, rule, options) {
+  enforce(w, [rule]);
+  silent(w.stop(options));
+  assert.deepEqual(saidBy(w, [rule]), []);
+}
+function refusesWith(w, rule, lines, options) {
+  enforce(w, [rule]);
+  const r = w.stop(options);
+  ran(r, 2);
+  assert.deepEqual(stderrLines(r), lines);
+}
+// A call that the transcript shows as answered, or as ended in an error.
+const answered = (name, input, { id = 'call', failed } = {}) => [toolUse(name, input, { id }), toolResult(id, failed)];
+
+const PENDING = [row('T1', 'pending')];
+const tagged = (subagent, name = 'Agent', extra) => toolUse(name, { description: '[T1] build the export', prompt: 'work', ...(subagent ? { subagent_type: subagent } : {}) }, extra);
+const startLine = `task-close-check: ${reasonOf('F26', 'T1', 'the row in progress')}: set its row to in progress, with the skill table-tasks`;
+
+test('upkeep: board-start names a task whose row still says pending after the session launched a worker for it', (t) => {
+  const missing = named('board-start', 'F26', 'the row in progress');
+  // An agent of a type that writes, or of none, and a new session, whatever its type: the tag stands in its title.
+  const session = (input) => toolUse('mcp__ccd_session_mgmt__start_session', input);
+  const launches = [tagged(), tagged('worker'), tagged('general-purpose', 'Task'), session({ title: '[T1] export' }), session({ title: '[T1] export', subagent_type: 'Explore' })];
+  for (const call of launches) assert.deepEqual(heard(upkeep(t, { rows: PENDING }), 'board-start', { calls: [call] }), missing, call);
+  // The state is read without its marks, signs and letter case.
+  assert.deepEqual(heard(upkeep(t, { rows: [row('T1', '**Pending** ⏳')] }), 'board-start', { calls: [tagged()] }), missing);
+
+  refusesWith(upkeep(t, { rows: PENDING }), 'board-start', [startLine], { calls: [tagged()] });
+});
+
+test('upkeep: board-start asks nothing once the row has left pending', (t) => {
+  for (const state of ['in progress', '🔄 In progress', 'pending validation', 'done', 'blocked', 'partial']) {
+    mute(upkeep(t, { rows: [row('T1', state)] }), 'board-start', { calls: [tagged('worker')] });
+  }
+});
+
+test('upkeep: board-start is quiet for a launch that only reads, one of another session, and a tag in the prompt alone', (t) => {
+  for (const type of ['Explore', 'Plan', 'local-docs-explorer', 'web-researcher', 'web-fetch']) {
+    for (const name of ['Agent', 'Task']) mute(upkeep(t, { rows: PENDING }), 'board-start', { calls: [tagged(type, name)] });
+  }
+  mute(upkeep(t, { rows: PENDING }), 'board-start', { calls: [tagged('worker', 'Agent', COPIED)] });
+  mute(upkeep(t, { rows: PENDING }), 'board-start', { calls: [toolUse('Agent', { description: 'build the export', prompt: '[T1] work' })] });
+  mute(upkeep(t, { rows: [row('T1', 'in progress')] }), 'board-start', { calls: [tagged()] });
+});
+
+const SEARCH_COMMAND = 'call mem_search or mem_context for the item, or run the search command of tools/memory-fallback when the memory server is missing';
+const fallbackRun = (sub, tool = 'Bash') => answered(tool, { command: `node tools/memory-fallback/memory-fallback.mjs ${sub} --query export` });
+
+test('upkeep: memory-search names a task closed by a session with no memory search that answered', (t) => {
+  const missing = named('memory-search', 'F59', 'a memory search');
+  // A save is no search, and neither is a search that ended in an error or one of another session.
+  const others = [
+    [],
+    answered('mcp__engram__mem_search', { query: 'export' }, { failed: true }),
+    answered('mcp__engram__mem_context', {}, { failed: true }),
+    fallbackRun('save'),
+    [toolUse('mcp__engram__mem_search', { query: 'export' }, { id: 'copy', ...COPIED }), toolResult('copy')],
+  ];
+  for (const calls of others) {
+    const w = upkeep(t);
+    assert.deepEqual(heard(w, 'memory-search', { calls: [...calls, ...w.closing(['T1'])] }), missing, calls.join());
+  }
+  refusesWith(upkeep(t), 'memory-search', [`task-close-check: ${reasonOf('F59', 'T1', 'a memory search')}: ${SEARCH_COMMAND}`]);
+});
+
+test('upkeep: memory-search asks nothing after a search, a context call or a search of the memory fallback that answered', (t) => {
+  const calls = [
+    answered('mcp__engram__mem_search', { query: 'export' }),
+    answered('mcp__engram__mem_context', {}),
+    fallbackRun('search'),
+    fallbackRun('search', 'PowerShell'),
+  ];
+  for (const search of calls) {
+    const w = upkeep(t);
+    mute(w, 'memory-search', { calls: [...search, ...w.closing(['T1'])] });
+  }
+});
+
+test('upkeep: memory-search is quiet for a session that closed nothing', (t) => {
+  mute(upkeep(t), 'memory-search', { calls: [] });
+  mute(upkeep(t, { rows: [row('T1', 'in progress')] }), 'memory-search', { calls: [toolUse('mcp__engram__mem_save', { title: 'x' })] });
+});
+
+const delivery = (task = 'T1', time = '2020-06-01T00:00:00.000Z', type = 'product feature') => ({ kind: 'task', time, task, type });
+const BEFORE = new Date('2019-06-01T00:00:00.000Z');
+const BETWEEN = new Date('2020-01-01T00:00:00.000Z');
+const AFTER = new Date('2021-01-01T00:00:00.000Z');
+const NO_PAIR = 'a technical.md with its business.md under docs/, changed since the task started';
+const noPair = named('docs-pair', 'F65', NO_PAIR);
+const docsRefusal = `task-close-check: ${reasonOf('F65', 'T1', NO_PAIR)}: use the skill docs`;
+const docsStep = (ids) => `close steps: ${ids}: docs: use the skill docs to write the technical and the business document of the topic.`;
+const WITHOUT_DOCS = SKILLS.filter((skill) => skill !== 'docs');
+// The documents of one folder of an item, each last changed at the time given.
+function papers(dir, folder, changed = AFTER, names = ['technical.md', 'business.md']) {
+  for (const name of names) {
+    const file = path.join(dir, folder, name);
+    put(file, 'text');
+    fs.utimesSync(file, changed, changed);
+  }
+}
+
+test('upkeep: docs-pair names a delivery with no pair of documents, and the step docs is then not printed for that task', async (t) => {
+  // In log mode the step is printed.
+  const logged = upkeep(t, { rows: [row('T1'), row('T2')], ledger: [delivery(), delivery('T2', '2019-01-01T00:00:00.000Z', 'migration')] });
+  papers(logged.dir, 'docs/auto/acme', BETWEEN);
+  const both = logged.closing(['T1', 'T2']);
+  const r = logged.stop({ calls: both, skills: WITHOUT_DOCS });
+  ran(r);
+  assert.equal(r.stderr, '');
+  assert.deepEqual(JSON.parse(r.stdout).hookSpecificOutput.additionalContext.split('\n'), [docsStep('T1, T2')]);
+  assert.deepEqual(saidBy(logged, ['docs-pair']), noPair);
+
+  // In enforce mode the refusal stands for the step of its task, and T2, whose pair is there, keeps its step.
+  refusesWith(logged, 'docs-pair', [docsRefusal, docsStep('T2')], { calls: both, skills: WITHOUT_DOCS });
+
+  // The same id on the board of another item is another task, with its own step.
+  const two = upkeep(t, { ledger: [delivery()] });
+  const beta = two.item('002 - Beta', [row('T1')], [delivery()]);
+  papers(beta, 'docs');
+  refusesWith(two, 'docs-pair', [docsRefusal, docsStep('T1')], { calls: [...two.closing(['T1']), ...two.closing(['T1'], beta)], skills: WITHOUT_DOCS });
+
+  // A migration is a delivery too, and so is the last open row of a board that has delivered one.
+  assert.deepEqual(heard(upkeep(t, { ledger: [delivery('T1', undefined, 'migration')] }), 'docs-pair'), noPair);
+  const last = upkeep(t, { rows: [row('T1'), row('T2', 'dropped')], ledger: [delivery('T1', undefined, 'tool'), delivery('T2')] });
+  assert.deepEqual(heard(last, 'docs-pair'), noPair);
+
+  // The refusals are told apart from their lines, also on a Stop that cannot refuse.
+  const w = upkeep(t, { ledger: [delivery()] });
+  const item = { dir: w.dir, name: ALPHA, cols: findColumns(board([row('T1')])), ledger: [delivery()], closed: ['T1'] };
+  const { refused } = askRules({ rules: RULES.filter((rule) => rule.name === 'docs-pair'), items: [item], session: { workerStarts: [] }, refusing: false, modes: { modeOf: () => 'enforce', unknown: [] } });
+  assert.deepEqual(refused, [{ dir: w.dir, id: 'T1', rule: 'docs-pair' }]);
+});
+
+test('upkeep: docs-pair asks nothing of a delivery whose two documents were changed in one folder since it started', (t) => {
+  const made = (write, options) => {
+    const w = upkeep(t, { ledger: [delivery()], ...options });
+    write(w.dir, w);
+    return w;
+  };
+  // Right under docs/, two folders down, and changed at the very start.
+  for (const folder of ['docs', 'docs/auto/acme']) mute(made((dir) => papers(dir, folder)), 'docs-pair');
+  mute(made((dir) => papers(dir, 'docs/auto', new Date(delivery().time))), 'docs-pair');
+
+  const missing = (write) => assert.deepEqual(heard(made(write), 'docs-pair'), noPair, String(write));
+  missing((dir) => papers(dir, 'docs/auto', BEFORE));
+  missing((dir) => { papers(dir, 'docs/auto', AFTER, ['technical.md']); papers(dir, 'docs/auto', BEFORE, ['business.md']); });
+  missing((dir) => { papers(dir, 'docs/auto', AFTER, ['technical.md']); papers(dir, 'docs/home', AFTER, ['business.md']); });
+  missing((dir) => papers(dir, 'docs', AFTER, ['technical.md']));
+  // The names are those the skill docs writes, and both are files in docs/ of the item.
+  missing((dir) => papers(dir, 'docs', AFTER, ['Technical.md', 'Business.md']));
+  missing((dir) => { papers(dir, 'docs', AFTER, ['technical.md']); fs.mkdirSync(path.join(dir, 'docs', 'business.md')); });
+  missing((dir) => papers(dir, 'notes/auto'));
+  // No link is followed, neither one under docs/ nor docs/ itself.
+  missing((dir) => { papers(dir, 'elsewhere'); fs.mkdirSync(path.join(dir, 'docs')); fs.symlinkSync(path.join(dir, 'elsewhere'), path.join(dir, 'docs', 'linked'), 'junction'); });
+  missing((dir) => { papers(dir, 'elsewhere'); fs.symlinkSync(path.join(dir, 'elsewhere'), path.join(dir, 'docs'), 'junction'); });
+
+  // The start of a task is that of its first delivery row.
+  const again = { ledger: [delivery('T1', '2019-01-01T00:00:00.000Z'), delivery('T1', '2020-06-01T00:00:00.000Z')] };
+  mute(made((dir) => papers(dir, 'docs', BETWEEN), again), 'docs-pair');
+
+  // The last open row has no delivery of its own: it takes the latest start of those that have one.
+  const lastRow = () => ({ rows: [row('T1'), row('T2'), row('T3')], ledger: [delivery('T2', '2019-01-01T00:00:00.000Z'), delivery('T3')] });
+  mute(made((dir) => papers(dir, 'docs'), lastRow()), 'docs-pair');
+  assert.deepEqual(heard(made((dir) => papers(dir, 'docs', BETWEEN), lastRow()), 'docs-pair'), noPair);
+});
+
+test('upkeep: docs-pair is quiet for a task that is no delivery while rows are open, and for a board that delivered none', (t) => {
+  const tool = delivery('T1', undefined, 'tool');
+  mute(upkeep(t, { rows: [row('T1'), row('T2', 'pending')], ledger: [tool, delivery('T2')] }), 'docs-pair');
+  mute(upkeep(t, { rows: [row('T1'), row('T2', 'pending validation')], ledger: [tool, delivery('T2')] }), 'docs-pair');
+  mute(upkeep(t, { rows: [row('T1'), row('T2', 'dropped')], ledger: [tool] }), 'docs-pair');
+  mute(upkeep(t, { ledger: [delivery()] }), 'docs-pair', { calls: [] });
 });

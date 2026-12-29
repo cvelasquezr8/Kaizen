@@ -82,6 +82,27 @@ function tddCommand({ id, dir }) {
   return `run node '${script}' record '${item}' tdd task='${id}' red=<yes|no> green=<yes|no> tests_added=<n>`;
 }
 
+// The task types whose delivery needs documents, and the documents, as the skill docs names them.
+const DELIVERY_TYPES = ['product feature', 'migration'];
+const DOCUMENTS = ['technical.md', 'business.md'];
+
+// When each delivery task of the ledger began: the time of its first task row.
+function deliveryStarts(ledger) {
+  const starts = new Map();
+  for (const x of ledger) {
+    if (x.kind === 'task' && DELIVERY_TYPES.includes(x.type) && !starts.has(x.task)) starts.set(x.task, Date.parse(x.time));
+  }
+  return starts;
+}
+
+// Whether the folder, or one at any depth in it, holds both documents, each changed since then. A link is listed as neither
+// a folder nor a file, so none is followed.
+function holdsDocuments(folder, since) {
+  const entries = fs.readdirSync(folder, { withFileTypes: true });
+  return DOCUMENTS.every((name) => entries.some((e) => e.name === name && e.isFile() && fs.statSync(path.join(folder, name)).mtimeMs >= since))
+    || entries.some((e) => e.isDirectory() && holdsDocuments(path.join(folder, e.name), since));
+}
+
 export const RULES = [
   {
     name: 'lesson-file',
@@ -117,6 +138,38 @@ export const RULES = [
     due: (task) => task.gaps.some((gap) => gap.check === 'ledger' && gap.detail === 'no tdd row'),
     missing: () => 'the tdd row',
     command: tddCommand,
+  },
+  {
+    name: 'board-start',
+    serves: 'F26',
+    scope: 'started',
+    due: () => true,
+    missing: ({ cols, cells }) => stateOf(cols, cells) === 'pending' && 'the row in progress',
+    command: () => 'set its row to in progress, with the skill table-tasks',
+  },
+  {
+    name: 'memory-search',
+    serves: 'F59',
+    due: () => true,
+    missing: ({ session }) => !session.memoryReads.length && 'a memory search',
+    command: () => 'call mem_search or mem_context for the item, or run the search command of tools/memory-fallback when the memory server is missing',
+  },
+  {
+    name: 'docs-pair',
+    serves: 'F65',
+    // A delivery task, or the task that ended the last open row of a board that has delivered one.
+    due: ({ id, ledger, states }) => {
+      const starts = deliveryStarts(ledger);
+      return starts.has(id) || (starts.size > 0 && states.every((state) => state === 'done' || state === 'dropped'));
+    },
+    missing: ({ id, dir, ledger }) => {
+      const starts = deliveryStarts(ledger);
+      // The task that ended the board without a delivery of its own answers for the latest one.
+      const since = starts.get(id) ?? Math.max(...starts.values());
+      const docs = fs.readdirSync(dir, { withFileTypes: true }).some((e) => e.name === 'docs' && e.isDirectory());
+      return !(docs && holdsDocuments(path.join(dir, 'docs'), since)) && 'a technical.md with its business.md under docs/, changed since the task started';
+    },
+    command: () => 'use the skill docs',
   },
 ];
 
@@ -300,10 +353,11 @@ function whyOf(err) {
 
 // items: the items of the session, { dir, name }, those that were judged also with cols, ledger and closed (the ids this
 // session closed). refusing: false on a Stop that cannot refuse, where an enforce rule prints its line and records nothing.
-// Returns { refusals, lines }: the lines of the refusal, one line for each rule that failed, and one when decision lines
-// could not be written. It throws when the modes cannot be read.
+// Returns { refusals, refused, lines }: the lines of the refusal, the { dir, id, rule } of each of them, one line for each
+// rule that failed, and one when decision lines could not be written. It throws when the modes cannot be read.
 export function askRules({ rules = RULES, items, session, sessionId = '', refusing = true, modes = hookRules(ENTRY) }) {
   const refusals = [];
+  const refused = [];
   const failures = new Map();
   const state = `${ENTRY}-${sessionId}`;
   let stateLost = false;
@@ -340,6 +394,7 @@ export function askRules({ rules = RULES, items, session, sessionId = '', refusi
         }
         if (found.refusal) {
           refusals.push(found.refusal);
+          refused.push({ dir: item.dir, id, rule: rule.name });
           if (!refusing) continue;
         }
         // A state that failed once would make every other line wait for its lock again.
@@ -378,5 +433,5 @@ export function askRules({ rules = RULES, items, session, sessionId = '', refusi
     ...[...failures].map(([rule, { where, why, others }]) => `task-close-check: close rule ${rule.name} failed for ${where}${others ? ` and ${others} other task${others > 1 ? 's' : ''}` : ''}: ${why}`),
     ...(unwritten ? [`${unwritten}${stuck ? `; the mark of ${stuck} could not be taken back, so its decision will not be written later` : ''}`] : []),
   ];
-  return { refusals, lines: lines.map(printable) };
+  return { refusals, refused, lines: lines.map(printable) };
 }
