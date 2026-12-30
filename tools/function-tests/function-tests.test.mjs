@@ -1661,6 +1661,15 @@ test('rare: a value of the free memory or the early stop time that is no plain n
   assert.equal(fs.existsSync(k.at('started')), false, 'a hook started');
 });
 
+test('rare: a hook gets the text of a variable that was checked, also of an object whose text changes', async (t) => {
+  const k = kit(t, {
+    hooks: { guard: `if (${BOOM}) process.stdout.write(process.env.KAIZEN_MEMCHECK_FAKE_FREE_GB);` },
+    events: BASH,
+    cases: { one: { F01: ENTRY(`env: () => { let asked = 0; return { KAIZEN_MEMCHECK_FAKE_FREE_GB: { toString: () => (asked++ ? 'error' : '1') } }; }, expect: {}, proof: (r) => r.hooks[0]?.stdout === '1',`) } },
+  });
+  assert.deepEqual((await runFunctions(['F01'], k.options)).lines, [...three('F01'), 'CASES 3/3']);
+});
+
 test('rare: a case may declare a list of decisions, and a decision outside the list fails with all of them named', async (t) => {
   const listed = (hook, decisions) => ENTRY(`tool: '${hook}', removes: '${hook}', expect: { due: ${json(decisions)} }, proof: (r) => r.guardLog.length > 0 || r.hooks.some((h) => h.stdout.includes('deny')),`);
   const k = kit(t, {
@@ -1718,6 +1727,16 @@ test('rare: F56 with no wait order asked fails', async (t) => {
   const order = 'run the \\`coordinador\\` skill now, without asking the owner';
   assert.ok(source.includes(order), 'the hook no longer words the order so');
   fs.writeFileSync(hook, source.replace(order, 'tell the owner'));
+  assert.deepEqual((await runFunctions(['F56'], { hooksRoot: k.at('hooks') })).lines, ['FAIL F56 due: no proof (decision deny)', 'ok F56 quiet', 'ok F56 skipped', 'CASES 2/3']);
+});
+
+test('rare: F56 with the wait order outside the reason of the refusal fails', async (t) => {
+  const k = checkoutCopy(t);
+  const hook = k.at('hooks/memcheck-hook/memcheck-hook.mjs');
+  const source = fs.readFileSync(hook, 'utf8');
+  const reason = "permissionDecision: 'deny', permissionDecisionReason } }";
+  assert.ok(source.includes(reason), 'the hook no longer writes its refusal so');
+  fs.writeFileSync(hook, source.replace(reason, "permissionDecision: 'deny' }, message: permissionDecisionReason }"));
   assert.deepEqual((await runFunctions(['F56'], { hooksRoot: k.at('hooks') })).lines, ['FAIL F56 due: no proof (decision deny)', 'ok F56 quiet', 'ok F56 skipped', 'CASES 2/3']);
 });
 

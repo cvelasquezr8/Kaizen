@@ -142,7 +142,8 @@ export default {
     },
     proof: (r, s) => {
       if (s.kind === 'quiet') return noisy(r, s);
-      const said = r.hooks.find((hook) => hook.name === 'memcheck-hook')?.stdout ?? '';
+      // Only the reason of the refusal reaches the session.
+      const said = JSON.parse(r.hooks.find((hook) => hook.name === 'memcheck-hook')?.stdout || '{}').hookSpecificOutput?.permissionDecisionReason ?? '';
       return r.runLog.some((line) => line.component === 'memcheck-hook' && line.cause === 'early-stop')
         && said.includes('position 2 of 2 waiting') && said.includes(ORDER);
     },

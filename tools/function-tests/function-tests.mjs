@@ -260,11 +260,12 @@ function refusal(cfg, s, event, vars, input) {
   return undefined;
 }
 
-// Lets a case make its files, and returns the variables it sets, in a copy: each is read once, so what is checked is what is
-// passed on.
+// Lets a case make its files, and returns the variables it sets, in a copy: each is read and made a text once, so what is
+// checked is what is passed on.
 async function prepared(cfg, entry, s, kind, left) {
   await inTime(cfg, left, 'files', () => entry.files?.(s));
-  return { ...(await inTime(cfg, left, 'env', () => entry.env?.(s, kind))) };
+  const vars = Object.entries((await inTime(cfg, left, 'env', () => entry.env?.(s, kind))) ?? {});
+  return Object.fromEntries(vars.map(([name, value]) => [name, value === undefined ? value : String(value)]));
 }
 
 const logs = (s) => ({

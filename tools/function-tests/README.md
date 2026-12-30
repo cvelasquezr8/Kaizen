@@ -88,7 +88,7 @@ The matcher rule is the whole name, `^(?:<matcher>)$`; no matcher or `*` takes e
 Each case has a new folder under the system temp folder, removed when the case ends, also after a failure.
 - `HOME`, `USERPROFILE` (on Windows also `HOMEDRIVE`, `HOMEPATH`), `APPDATA`, `LOCALAPPDATA`, `TEMP`, `TMP`, `TMPDIR`, `CLAUDE_CONFIG_DIR` and `KAIZEN_GUARD_HOME` point into that folder.
 - Every `KAIZEN_*`, `CLAUDE*`, `GIT_*`, `XDG_*`, `ENGRAM_*`, `CODEX_*`, `ANTHROPIC_*` and `OneDrive*` variable of the caller is removed, so are `NODE_OPTIONS` and every variable whose name holds `PASS`, `PWD`, `SECRET`, `TOKEN`, `KEY` or `CREDENTIAL`, all in any letter case. The other variables, `PATH` among them, are kept.
-- The runner sets `KAIZEN_GUARD_TEST=1` and `KAIZEN_MEMCHECK_FAKE_FREE_GB=32`, so no case waits for real memory. A case may set another free memory, and the early stop time of the memory queue. It sets `KAIZEN_TEST_SKIP_RULE` only in the skipped case of a command.
+- The runner sets `KAIZEN_GUARD_TEST=1` and `KAIZEN_MEMCHECK_FAKE_FREE_GB=32`, so no case waits for real memory. It sets `KAIZEN_TEST_SKIP_RULE` only in the skipped case of a command. A case may set another free memory, and the early stop time of the memory queue.
 - `CLAUDE_PROJECT_DIR` is the scratch repository, as for a session started there. A case may not change it.
 - The scratch repository has no remote. git gets an empty global and system config and does not look for a repository above the case folder.
 - `hooks/guards.default.json` is the `guards.json` of the scratch guard home. A case that changes it is refused.
@@ -114,7 +114,7 @@ This is a guard against mistakes, not a sandbox: a case file is code of this rep
 ```
 node --test --test-reporter=tap tools/function-tests/function-tests.test.mjs
 ```
-They use stand-in hooks, wiring, contract, case files and mods; two run the cases of `cases/rare.mjs`, on the shipped hooks and on a copy of them. One test of a mod needs `claude`; the others put a stand-in for it first on the `PATH`. Tests replace `casesDir`, `wiringFile`, `contractFile`, `hooksRoot` and `timeoutMs` through `runFunctions(ids, options)`.
+They use stand-in hooks, wiring, contract, case files and mods; a few run the cases of `cases/rare.mjs`, on the shipped hooks or on a copy of them. One test of a mod needs `claude`; the others put a stand-in for it first on the `PATH`. Tests replace `casesDir`, `wiringFile`, `contractFile`, `hooksRoot` and `timeoutMs` through `runFunctions(ids, options)`.
 
 ## Switching a rule to enforce
 `switch-rule.mjs` turns one rule of one guard home from `log` to `enforce`, only when its count says READY. A rule that blocks by mistake stops valid work in every session of that home.
