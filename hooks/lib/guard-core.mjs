@@ -389,8 +389,9 @@ export async function runGuard({ name, rules, budgetMs = testBudgetMs() ?? DEFAU
     const configured = (rule) => config.guards[name]?.rules?.[rule.name];
     const modeOf = (rule) => (rule.enforce ? 'enforce' : configured(rule) ?? (rule.recordsFirst ? 'log' : mode));
     const recordsOnly = (rule) => rule.recordsFirst && modeOf(rule) === 'log';
-    // fixed denies first, then rules set to enforce in code or in guards.json, so an ask from another rule cannot hide their deny
-    const rank = (f) => (f.rule.judge || f.rule.critical ? 0 : f.rule.enforce || configured(f.rule) === 'enforce' ? 1 : 2);
+    // fixed denies first, then rules set to enforce in code or in guards.json, so an ask from another rule cannot hide their deny.
+    // A rule that only records goes with these, in the order of the guard: after the first deny nothing is settled, so nothing is recorded.
+    const rank = (f) => (f.rule.judge || f.rule.critical ? 0 : f.rule.enforce || configured(f.rule) === 'enforce' || recordsOnly(f.rule) ? 1 : 2);
     let refusal; // a refusal that carries findings: they are settled below, then it is thrown again to answer
     let found;
     try { found = await evaluate(rules, ctx, deadline, recordsOnly); } catch (e) {

@@ -510,10 +510,10 @@ const SUITE_REASON = 'This push takes code to main, and the commit it takes has 
 const SUITE_COMMAND = '`node tools/suite/suite.mjs --jobs 6`';
 const SUITE_FILE = 'tools/suite/suite.mjs'; // only a commit that holds it has a suite to run
 const SUITE_CAP_MS = 3000; // every git read of the rule shares this time
-// A test of the verdicts raises it, so that a loaded machine does not turn one into an info line.
+// A test of the verdicts raises it, so that a loaded machine rarely turns one into an info line (one read still ends at the limit of git()).
 const suiteCapMs = () => (process.env.KAIZEN_GUARD_TEST === '1' && Number(process.env.KAIZEN_PUBLISH_SUITE_MS) >= 1 ? Number(process.env.KAIZEN_PUBLISH_SUITE_MS) : SUITE_CAP_MS);
 const MAIN_REFS = new Set(['main', 'heads/main', 'refs/heads/main']);
-const PUSH_VALUES = { long: new Set(['--push-option', '--repo', '--receive-pack', '--exec']), short: 'o' };
+const PUSH_VALUES = { long: new Set(['--push-option', '--repo', '--receive-pack', '--exec', '--recurse-submodules']), short: 'o' };
 const MOVES = new Set(['commit', 'merge', 'pull', 'rebase', 'reset', 'cherry-pick', 'revert', 'am', 'update-ref']); // they can change what a later push takes
 // Why the rule cannot ask: fixed text, one info line.
 const UNREAD = {
@@ -525,6 +525,7 @@ const UNREAD = {
   moved: 'this line moves the commit before it pushes it, so its suite result is not asked',
   base: 'no copy of main of that remote is here, so the files of this push cannot be read',
   git: 'git did not answer in time or answered with an error, so the suite result of this push is not asked',
+  error: 'the rule itself failed, so the suite result of this push is not asked',
 };
 class Unread extends Error {
   constructor(why) {
@@ -533,14 +534,15 @@ class Unread extends Error {
   }
 }
 
-// What the push whose subcommand is at `at` takes to main, or null when nothing of it goes there (or it only deletes):
+// What the push whose subcommand is at `at` takes to main, or null when nothing of it goes there (a delete, a dry run, a call for help):
 // { remote (undefined for the default one), sources (the words that go to main), current (it also pushes the current branch) }.
 function toMain(c, at) {
   const options = [];
   const words = operands(c, at, PUSH_VALUES, options);
   if (words.some((i) => !plain(c, i))) throw new Unread('push');
-  if (options.some((o) => o === '--delete' || /^-[^-o]*d/.test(o))) return null;
-  if (options.some((o) => ['--all', '--branches', '--mirror'].includes(o))) throw new Unread('all');
+  // git also takes the start of a long option for the whole of it
+  if (options.some((o) => /^(?:--(?:d|he)|-[^-o]*[dnh])/.test(o))) return null; // --delete, --dry-run, --help
+  if (options.some((o) => /^--(?:al|b|m)/.test(o))) throw new Unread('all'); // --all, --branches, --mirror
   if (options.some((o) => /^--repo(=|$)/.test(o))) throw new Unread('push'); // the remote is then not the first word
   const [remote, ...refs] = words.map((i) => c.argv[i]);
   if (!refs.length) return options.includes('--tags') ? null : { remote, sources: [], current: true };
@@ -559,7 +561,8 @@ function toMain(c, at) {
 }
 
 // The result of the suite for `commit`, from the guard home, else from the home of a checkout, where a run of the suite writes it:
-// a result is a fact about a commit and not about a profile. True when the first one there has no failed file and no failed check.
+// a result is a fact about a commit and not about a profile. True when the first one there ran a test file and has no failed file and
+// no failed check.
 function proven(commit) {
   for (const home of [guardHome(), path.join(os.homedir(), '.claude', 'kaizen')]) {
     let text;
@@ -569,7 +572,7 @@ function proven(commit) {
     }
     try {
       const result = JSON.parse(text);
-      return result.commit === commit && Array.isArray(result.fail) && !result.fail.length && result.checks.fail === 0;
+      return result.commit === commit && result.files > 0 && Array.isArray(result.fail) && !result.fail.length && result.checks.fail === 0;
     } catch { return false; }
   }
   return false;
@@ -584,15 +587,22 @@ function unproven(c, at, state, target, line, end, isDocsOrConfig) {
     if (!line.cwd && !target.sources.length) return null;
     throw new Unread('folder');
   }
-  // a folder on another host, or a pipe: opening it could hang the hook or reach out to the network
-  if ([repo.dir, ...Object.values(repo.env)].some((p) => /^[\\/]{2}/.test(p))) throw new Unread('folder');
+  // Only a folder on a drive: one on another host, a pipe or a device path (`//host/x`, `/??/UNC/host/x`) could hang the hook or reach
+  // out to the network.
+  const local = process.platform === 'win32' ? /^[a-z]:\//i : /^\/(?!\/)/;
+  if (![repo.dir, ...Object.values(repo.env)].every((p) => local.test(p))) throw new Unread('folder');
+  // In a partial clone git would fetch an object it lacks, by the ssh command the repository names; a replaced commit is not the one pushed.
+  const env = { ...repo.env, GIT_NO_LAZY_FETCH: '1', GIT_NO_REPLACE_OBJECTS: '1' };
   const program = findGit();
-  const run = (...args) => {
+  const ask = (answers, args) => {
     if (!program || Date.now() >= end) throw new Unread('git');
-    return git(repo.dir, repo.env, args, [0, 1], null, end, { program }).stdout;
+    return git(repo.dir, env, args, answers, null, end, { program }).stdout;
   };
+  const run = (...args) => ask([0, 1], args); // exit 1 is how a `-q` question says no
   const resolve = (ref) => run('rev-parse', '-q', '--verify', ref).trim();
-  const holdsSuite = (commit) => resolve(`${commit}:${SUITE_FILE}`) !== '';
+  // ls-tree and not rev-parse, which gives the same answer for a file that is not there and a tree a partial clone lacks. Exit 1 is such
+  // a tree here, so only exit 0 is an answer.
+  const holdsSuite = (commit) => / blob /.test(ask([0], ['ls-tree', '--full-tree', commit, '--', SUITE_FILE]));
 
   // what a repository with no suite pushes is never asked, so it is silent here too
   const movedFirst = () => {
@@ -680,7 +690,7 @@ async function suiteFinding(ctx) {
       why ??= found?.why;
     }
     return why ? unread(why) : null;
-  } catch { return unread('git'); }
+  } catch { return unread('error'); }
 }
 
 // Worker panes (see hooks/lib/worker-role.mjs) may run only one read-only git or gh command per line. The rule is critical: it denies

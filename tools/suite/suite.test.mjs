@@ -2063,3 +2063,97 @@ test('suite result: a result that cannot be written is one line on stderr, the e
     assert.deepEqual(ticketsIn(e.KAIZEN_GUARD_HOME), []);
   }
 });
+
+test('suite result: a commit made while the run waits for its turn gets no result that leaves its files out', async () => {
+  const e = resultEnv();
+  const ahead = spawn(process.execPath, [SUITE, '--root', repoFixture({ 'a.test.mjs': body('await new Promise((r) => setTimeout(r, 5000));') })], { env: e });
+  const root = repoFixture({ 'a.test.mjs': PASS });
+  while (!ticketsIn(e.KAIZEN_GUARD_HOME).length) await delay(50);
+  await delay(500);
+  const waiter = spawn(process.execPath, [SUITE, '--root', root], { env: { ...e, CLAUDE_CODE_SESSION_ID: 'another-session' } });
+  let out = '';
+  waiter.stdout.setEncoding('utf8').on('data', (d) => { out += d; });
+  const ended = new Promise((resolve) => waiter.on('close', resolve));
+  while (!out.includes('waiting for the full suite')) await delay(50);
+  write(root, 'new.test.mjs', FAIL);
+  git(root, 'add', '-A');
+  git(root, 'commit', '-qm', 'a test that fails');
+  await ended;
+  await new Promise((resolve) => (ahead.exitCode === null ? ahead.on('close', resolve) : resolve()));
+  const commit = git(root, 'rev-parse', 'HEAD');
+  const file = path.join(e.KAIZEN_GUARD_HOME, 'state', 'suite', `${commit}.json`);
+  assert.ok(!fs.existsSync(file) || resultOf(e.KAIZEN_GUARD_HOME, commit).fail.includes('new.test.mjs'), out);
+});
+
+test('suite result: with no KAIZEN_GUARD_HOME it goes to .claude/kaizen of the user, whatever the profile', () => {
+  const root = repoFixture({ 'a.test.mjs': PASS });
+  const home = tmp();
+  const e = { ...resultEnv(), HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: tmp() };
+  delete e.KAIZEN_GUARD_HOME;
+  assert.equal(run(['--root', root], e).code, 0);
+  assert.deepEqual(resultsIn(path.join(home, '.claude', 'kaizen')), [`${git(root, 'rev-parse', 'HEAD')}.json`]);
+});
+
+test('suite result: a linked worktree writes the result of its commit', () => {
+  const root = repoFixture({ 'a.test.mjs': PASS });
+  const tree = path.join(tmp(), 'tree');
+  git(root, 'worktree', 'add', '-q', '-b', 'side', tree);
+  const e = resultEnv();
+  assert.equal(run(['--root', tree], e).code, 0);
+  assert.deepEqual(resultsIn(e.KAIZEN_GUARD_HOME), [`${git(tree, 'rev-parse', 'HEAD')}.json`]);
+});
+
+test('suite result: the GIT_ variables of the caller do not name another commit', () => {
+  const root = repoFixture({ 'a.test.mjs': PASS });
+  const other = repoFixture({ 'b.test.mjs': PASS });
+  const e = { ...resultEnv(), GIT_DIR: path.join(other, '.git'), GIT_WORK_TREE: other };
+  assert.equal(run(['--root', root], e).code, 0);
+  assert.deepEqual(resultsIn(e.KAIZEN_GUARD_HOME), [`${git(root, 'rev-parse', 'HEAD')}.json`]);
+});
+
+test('suite result: an interrupted run writes none', () => {
+  const root = repoFixture({ 'a.test.mjs': body("fs.writeFileSync(path.join(process.env.KAIZEN_GUARD_HOME, 'all.up'), '1\\n');\nawait new Promise((r) => setTimeout(r, 60000));") });
+  const base = resultEnv();
+  const e = { ...base, SUITE_UP: path.join(base.KAIZEN_GUARD_HOME, 'all.up'), SUITE_SIGNAL: 'SIGINT' };
+  const r = runWith(RAISE, ['--root', root], e);
+  assert.equal(r.status, 130, r.stdout + r.stderr);
+  assert.deepEqual(resultsIn(e.KAIZEN_GUARD_HOME), []);
+});
+
+test('suite result: a check that commits is a HEAD that changed during the run', () => {
+  const root = repoFixture({ 'a.test.mjs': PASS, 'checks/check-a.mjs': "import { spawnSync } from 'node:child_process';\nprocess.exit(spawnSync('git', ['commit', '-q', '--allow-empty', '-m', 'x']).status);\n" });
+  assert.deepEqual(notWritten(run(['--root', root], resultEnv())), ['suite result: not written (HEAD changed during the run)']);
+});
+
+test('suite result: a red run with --jobs 6 and a warning', () => {
+  const root = repoFixture({ 'a.test.mjs': FAIL, 'b.test.mjs': PASS, 'checks/check-a.mjs': "console.log('WARN x');\n" });
+  const e = resultEnv();
+  assert.equal(run(['--root', root, '--jobs', '6'], e).code, 1);
+  const got = resultOf(e.KAIZEN_GUARD_HOME, git(root, 'rev-parse', 'HEAD'));
+  assert.deepEqual([got.checks, got.fail], [{ ok: 0, warn: 1, fail: 0 }, ['a.test.mjs']]);
+});
+
+test('suite result: a second run that leaves something behind', () => {
+  const root = repoFixture({ '.gitignore': '*.seen\n', 'a.test.mjs': body("if (!fs.existsSync('a.seen')) { fs.writeFileSync('a.seen', ''); throw new Error('first'); }\nfs.writeFileSync('left.txt', '');") });
+  assert.deepEqual(notWritten(run(['--root', root], resultEnv())), ['suite result: not written (the tree was not clean after the last file)']);
+});
+
+test('suite result: a file git was told not to look at, or that a sparse checkout leaves out, gives no result', () => {
+  const hidden = repoFixture({ 'a.test.mjs': FAIL });
+  git(hidden, 'update-index', '--assume-unchanged', 'a.test.mjs');
+  write(hidden, 'a.test.mjs', PASS);
+  const sparse = repoFixture({ 'a.test.mjs': PASS, 'sub/b.test.mjs': FAIL });
+  git(sparse, 'sparse-checkout', 'set', '--no-cone', '/*', '!/sub/');
+  for (const root of [hidden, sparse]) assert.deepEqual(notWritten(run(['--root', root], resultEnv())), ['suite result: not written (the tree was not clean before the first file)']);
+});
+
+test('suite result: a change inside a submodule told to ignore it is a tree that is not clean', () => {
+  const sub = repoFixture({ 'x.txt': 'one\n' });
+  const root = repoFixture({ 'a.test.mjs': PASS });
+  git(root, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', sub, 'mod');
+  git(root, 'config', '-f', '.gitmodules', 'submodule.mod.ignore', 'all');
+  git(root, 'add', '-A');
+  git(root, 'commit', '-qm', 'a submodule');
+  write(root, 'mod/x.txt', 'two\n');
+  assert.deepEqual(notWritten(run(['--root', root], resultEnv())), ['suite result: not written (the tree was not clean before the first file)']);
+});

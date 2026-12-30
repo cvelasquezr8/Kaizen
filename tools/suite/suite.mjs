@@ -367,8 +367,10 @@ function treeState(root) {
   if (at === null) return { why: 'git cannot read HEAD of the repository' };
   const [prefix, head] = at.split('\n');
   if (prefix) return { why: 'the root is not the top of its git repository' };
-  const status = askGit(root, ['status', '--porcelain', '--untracked-files=normal']);
-  return status === null ? { why: 'git cannot read the tree' } : { head, clean: status === '' };
+  const status = askGit(root, ['status', '--porcelain', '--untracked-files=normal', '--ignore-submodules=none']);
+  // what status does not tell: a file marked assume-unchanged (a lower-case letter) or left out by a sparse checkout (S)
+  const listed = askGit(root, ['ls-files', '-v']);
+  return status === null || listed === null ? { why: 'git cannot read the tree' } : { head, clean: status === '' && !/^[a-zS] /m.test(listed) };
 }
 
 // Why a run has no result that can stand for a commit, or null. before is the state read ahead of the first file, after the last.
@@ -412,9 +414,11 @@ async function main(argv) {
     return 2;
   }
   const only = args.only.map(globRe);
-  const files = walk(root).filter((f) => !only.length || only.some((re) => re.test(f))).sort();
-  const tests = files.filter((f) => f.endsWith('.test.mjs'));
-  const checks = files.filter((f) => /^checks\/check-[^/]*\.mjs$/.test(f) && !f.endsWith('.test.mjs'));
+  const select = () => {
+    const files = walk(root).filter((f) => !only.length || only.some((re) => re.test(f))).sort();
+    return { tests: files.filter((f) => f.endsWith('.test.mjs')), checks: files.filter((f) => /^checks\/check-[^/]*\.mjs$/.test(f) && !f.endsWith('.test.mjs')) };
+  };
+  let { tests, checks } = select();
   if (!checks.length && !tests.length) {
     console.error(`suite: nothing matches ${args.only.map((glob) => `${glob} `).join('')}under ${root}`);
     return 2;
@@ -439,7 +443,6 @@ async function main(argv) {
       return 0;
     }
   };
-  const order = args.jobs > 1 ? [...tests].sort((a, b) => size(b) - size(a)) : tests;
   const turn = { suite: !only.length, lease: null, needGb: NEED_GB + FILE_GB * (Math.max(1, Math.min(args.jobs, tests.length)) - 1), others: new Set() };
   const versioned = inRepository(root);
   let before = null; // the tree ahead of the first file of a full run
@@ -450,11 +453,13 @@ async function main(argv) {
       await takeTurn(turn, 'the full suite', root, []);
       turn.fresh = true;
       if (versioned) before = treeState(root);
+      ({ tests, checks } = select()); // again, after HEAD was read: a commit made during the wait brings files of its own
     }
     for (const file of checks) {
       verdicts.push(await runCheck(file, opts));
       turn.fresh = false;
     }
+    const order = args.jobs > 1 ? [...tests].sort((a, b) => size(b) - size(a)) : tests;
     const failedOnce = await runTests(order, args.jobs, opts, turn);
     for (const file of failedOnce.sort()) {
       console.log(`rerun ${file}`);

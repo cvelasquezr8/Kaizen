@@ -1588,3 +1588,19 @@ test('records first: a held lock is waited for a short moment, and not past the 
     assert.ok(waited >= least && waited < most, `${command}: waited ${waits} ms`);
   }
 });
+
+test('records first: its row is written before the deny of a rule that enforces by name, which is still the one answer and the one count', () => {
+  for (const [command, rule, reason, settings] of [
+    ['BAD RECORD', 'bad-thing', 'bad thing found Recover: use the safe form', { mode: 'log', rules: { 'bad-thing': 'enforce' } }],
+    ['ENFORCED RECORD', 'enforced-rule', /^enforced finding /, { mode: 'log' }],
+  ]) {
+    const home = newHome();
+    config(home, { guards: { 'fixture-guard': settings } });
+    const d = decision(run(home, call(command)));
+    assert.equal(d.permissionDecision, 'deny');
+    if (typeof reason === 'string') assert.equal(d.permissionDecisionReason, reason);
+    else assert.match(d.permissionDecisionReason, reason);
+    assert.deepEqual(rows(home), [RECORDED, [rule, 'deny']]);
+    assert.deepEqual(counts(home), { denies: 1, hits: { [`fixture-guard|main|${rule}`]: 1 } });
+  }
+});
