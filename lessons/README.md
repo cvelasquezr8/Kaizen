@@ -16,7 +16,7 @@ Every item whose `TODO.md` has `Lesson:` (or `Lesson for <x>:`) lines, on any li
 
 - One row routes one lesson. Date: the date of the Log line. Lesson: at least 10 characters, a prefix of the lesson text in the Log (spaces collapsed).
 - Route `kaizen`: Where is a file under `lessons/` that has `- Cue:`, `- Evidence:` and `- Probe result:` lines.
-- Route `project`: Where is an existing file other than `LESSONS.md`, relative to the item folder or absolute, that contains the row's Lesson text (the project's `.kaizen/overrides.md`, or a `PROJECT-LESSONS.md` in the item folder). Where may also be a file in the store of `tools/project`, such as the `SKILL.md` of a project skill, as an absolute path.
+- Route `project`: Where is an existing file other than `LESSONS.md`, relative to the item folder or absolute, that contains the row's Lesson text (the project's `.kaizen/overrides.md`, or a `PROJECT-LESSONS.md` in the item folder). Where may also be a file in the store of `tools/project`, such as the `SKILL.md` of a project skill, as an absolute path. The words must be in the source before `add`: an edit in the store turns the item off. Before the item is removed or loses the words, copy them to `PROJECT-LESSONS.md` and point the row there.
 - Route `dropped`: Reason is required.
 - Check: `node checks/check-lessons.mjs <item-dir> [--kaizen-root <dir>]` prints `LESSONS OK n/n routed`, else names each unrouted lesson, orphan or bad row and exits 1.
 

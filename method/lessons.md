@@ -5,7 +5,7 @@ Core rule: CORE.md, Learning. The loop: `method/improve-loop.md`; its signals ar
 ## Library
 `lessons/` in Kaizen keeps method lessons only, one file per lesson, mirrored to memory (`method/brain.md`). Routing: a method lesson goes here and climbs the ladder below (skill, script, hook), never into CORE.md; a project lesson goes to that project's own rules (`.kaizen/overrides.md` in its root, else the item folder) or, when it must be a skill, script or hook, with the owner's OK into the store of this machine (Ladder), not here. Every `Lesson:` line of an item Log gets a routing row; `node checks/check-lessons.mjs <item>` proves it (`lessons/README.md`). At most one lesson per loop round is adopted; dropped and deferred ideas get entries too. Core fields: cue, lesson (Change), evidence (Probe result), confidence. Entry format:
 - Date.
-- Cue: the transcript moment that shows the failure (session, turn or quoted line). A lesson with no cited transcript moment is speculation: log it, do not adopt it. A retirement cites its review data instead (see Retire).
+- Cue: the transcript moment that shows the failure, or the moments that show the repetition (session, turn or quoted line). A lesson with no cited transcript moment is speculation: log it, do not adopt it. A retirement cites its review data instead (see Retire).
 - Signal (which one, with a pointer to the task).
 - Evidence: what the cue shows (log lines, outputs), before any probe.
 - Change (what was edited, and where).

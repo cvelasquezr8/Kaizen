@@ -537,3 +537,13 @@ test('reused copy: a changed mode of a folder or a file is reported and put back
     for (const d of ['', 'read-only', 'folder', 'added']) if (fs.existsSync(`${dir}/${d}`)) fs.chmodSync(`${dir}/${d}`, 0o755);
   }
 });
+
+test('improve-loop.md without repetition inside one project as a signal fails the decision phrases check', () => {
+  const r = run(root((d) => edit(d, 'method/improve-loop.md', (t) => t.replace(/- something that repeats inside one project[^\r]*\r\n/, ''))));
+  failsOnly(r, "FAIL method/improve-loop.md | decision phrases present | something that repeats inside one project, for that project only: Kaizen proposes a skill, a script or a hook of that project, and adds it only with the owner's OK.");
+});
+
+test('lessons.md without the ladder of one project fails the decision phrases check', () => {
+  const r = run(root((d) => edit(d, 'method/lessons.md', (t) => t.replace(/The same three steps hold[^\r]*\r\n/, ''))));
+  failsOnly(r, 'FAIL method/lessons.md | decision phrases present | The same three steps hold inside one project, for that project only');
+});
