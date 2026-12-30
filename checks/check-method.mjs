@@ -71,10 +71,10 @@ const PHRASES = {
   'method/hidden-judge.md': ['node tools/judge/judge.mjs test <item> <task>', '~/.kaizen/scores/<project>.md', 'not by file permissions', 'passed hidden assertions / total hidden assertions x 100', 'test-writer'],
   'method/execution.md': ['a panel round gets one `panel` row', 'Test-writer', '`tdd` (published in skills/tdd)'],
   'method/worker-brief.md': ['Change-lane variant'],
-  'method/runtime.md': ['usage card', 'assume it is high and hand off', 'Context limit:', 'A full suite takes its turn by itself: start it and it waits.'],
+  'method/runtime.md': ['usage card', 'assume it is high and hand off', 'Context limit:', 'A full suite takes its turn by itself: start it and it waits.', 'past the context limit or at a usage stop, for a handoff written since then, and after any handoff for the archive of the session, with the command that needs no export'],
   'skills/hub-worker/lifecycle.md': ['A full suite takes its turn by itself: start it and it waits.'],
   'method/watchdog.md': ['`C--work-app`'],
-  'method/brain.md': ['`index.md`', '`faq.md`', '`gaps.md`', '`teach-back.md`', 'links the item folder', 'the owner asks for', 'without a brain'],
+  'method/brain.md': ['`index.md`', '`faq.md`', '`gaps.md`', '`teach-back.md`', 'links the item folder', 'the owner asks for', 'without a brain', 'lists them, save each one with `mem_save`, then mark it with `carried'],
   'method/safety.md': ['local work-unit commits', 'Push only on the owner\'s order', 'history bundle'],
   'method/discovery.md': ['is a spec, not a claim', 'published in skills/discovery', 'report research in chat only', 'VERIFIED (Development, 2026-12-15)', 'The owner confirms the story before the plan is written; his own request gets no story', 'A criterion the ticket does not state is marked `[assumed]` and asked with a recommended answer'],
   'method/risk.md': ['The flag only goes up', 'Normal removes nothing from Done means', 'Environment questions:', 'Never raise a timeout without first finding the correct behavior', 'A counterexample is a contradiction'],
@@ -85,7 +85,7 @@ const PHRASES = {
   'templates/plan-judge.md': ['cuts:', 'Proof is sized to the deliverable', '--verdicts'],
   'skills/systematic-debugging/SKILL.md': ['production failure', 'templates/postmortem.md'],
   'method/improve-loop.md': ['KEEP_BASE', 'something that repeats inside one project, for that project only: Kaizen proposes a skill, a script or a hook of that project, and adds it only with the owner\'s OK.'],
-  'method/lessons.md': ['method lessons only', 'Principle now, mechanism later', 'Retiring needs evidence and the owner\'s OK', 'never retired for finding nothing', 'it never retires on its own', 'A lesson with no cited transcript moment is speculation', 'helped, hurt, no-effect or confounded', 'Default confounded', 'At most one lesson per loop round', 'cue, lesson (Change), evidence (Probe result), confidence', 'never into CORE.md', 'a frozen case where the rule must not fire', 'accept, narrow, refine, keep_old or postpone', 'UNKNOWN, never zero', 'The same three steps hold inside one project, for that project only'],
+  'method/lessons.md': ['method lessons only', 'Principle now, mechanism later', 'Retiring needs evidence and the owner\'s OK', 'never retired for finding nothing', 'it never retires on its own', 'A lesson with no cited transcript moment is speculation', 'helped, hurt, no-effect or confounded', 'Default confounded', 'At most one lesson per loop round', 'cue, lesson (Change), evidence (Probe result), confidence', 'never into CORE.md', 'a frozen case where the rule must not fire', 'accept, narrow, refine, keep_old or postpone', 'UNKNOWN, never zero', 'The same three steps hold inside one project, for that project only', '- Cue key: one slug that names the failure, the same in every lesson about it.', '- Next step: needed from the second lesson of a key: `script:`, `hook:` or `none:` with a path, "to build" or a reason.', 'The cue key counts how often a cue came back, and a second lesson of one key names the next step up.', 'ask the owner whether to run its evaluation, with its cost, and record his answer with `decide`'],
 };
 const NO_LINE2 = (f) => f.startsWith('evidence/');
 // The plan method is split in two files; the lower cap keeps room in both for the next rule.
@@ -380,7 +380,7 @@ for (const abs of ['method', 'skills', 'catalog', 'checks'].flatMap((d) => walk(
 rec(stray.length === 0, 'context limit', 'no context threshold outside the limit line', stray.slice(0, 3).join(' || '));
 rec(limitLines === 1, LIMIT_FILE, 'exactly one "Context limit:" line', limitLines === 1 ? '' : `${limitLines} lines`);
 
-// ---- the rules that ask a plan, a launch, an edit, a push, the close of a task or the worker report for its proof ----
+// ---- the rules that ask a plan, a launch, an edit, a push, the close of a task, the worker report or a session for its proof ----
 // Each one has its own table row in the README of its guard. While it does not ship in enforce, that README says in one of
 // the fixed forms below that it records, and its row never says that it blocks; once it does, neither its row nor a
 // paragraph that starts with Today says that it records. A row is read with the header of its table.
@@ -389,6 +389,7 @@ const PROOF_RULES = [
   ['approve-work', 'tools/approve-work/README.md', null],
   ['close-check', 'hooks/task-close-check/README.md', null],
   ['worker-report', 'hooks/worker-report/README.md', null],
+  ['session-check', 'hooks/task-close-check/README.md', null],
   ['quota-guard', 'hooks/quota-guard/README.md', ['task-row', 'challenge', 'packet']],
   ['surface-guard', 'hooks/surface-guard/README.md', ['lane', 'main-code']],
   ['commit-guard', 'hooks/commit-guard/README.md', ['lane']],

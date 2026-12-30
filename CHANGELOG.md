@@ -5,6 +5,11 @@ Older entries: `changelog/2026-12-04.md` (2026-12-04), `changelog/2026-12-05.md`
 
 ## 2026-12-30
 - **proofs of a close:** What: the close of a task looks for ten more proofs and only records what is missing. The hook computes the tier file and takes the measure by itself, and the worker report has two optional lines, `cause` and `simplify`. Why: a session could close a task with a step skipped, and nothing said so.
+- **lesson ladder:** What: each lesson has a cue key, and the close hook holds a session with an item that wrote a lesson without it, or a repeated key with no next step. Why: a cue that came back stayed text.
+- **handoff:** What: past the context limit or at a usage stop, the close hook records that a session with an item wrote no handoff since; it stops nothing yet. Why: the handoff depended on the session remembering it.
+- **archive:** What: after a handoff the close hook only records a session not archived in the item, and `session-archive --session <id>` archives it with no export. Why: the archive needed the export of the desktop app.
+- **memory fallback:** What: when the memory server does not answer the close hook asks a session with an item for a note of the fallback, and once the server answers, for its pending notes to be saved and marked `carried`. Why: the fallback did not run when the server failed, and nothing carried its notes back.
+- **skill evaluation:** What: after a commit that changed a skill with cases, the close hook asks for the owner's answer about its evaluation, with the cost, recorded by `skill-eval decide`. Why: a changed skill was measured only when someone remembered.
 
 ## 2026-12-29
 - **proof of the step before:** What: a plan approval, an agent launch, an edit of the main thread and a push to main look for the proof of the step before, and only record what they would stop. A plan judge names the plan digest (`plan-lint --digest`). Why: a skipped step left no trace.

@@ -640,3 +640,54 @@ test('close rules text: a rule that only records and is said to block fails', ()
   assert.equal(r.code, 1, r.out);
   for (const rule of ['cause', 'simplify']) assert.match(r.out, new RegExp(`^${esc(claim(rule))}$`, 'm'));
 });
+
+// The texts of the session rules: each sentence is there as shipped, and a copy without it fails and names its file.
+function shippedPasses(file) {
+  const r = run(REPO);
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, new RegExp(`^PASS ${esc(file)} \\| `, 'm'));
+}
+const without = (file, sentence) => run(root((d) => edit(d, file, (t) => {
+  assert.ok(t.includes(sentence), `${file} does not hold: ${sentence}`);
+  return t.replace(sentence, '');
+})));
+// Each case is the sentence taken out and the phrase the check then names, the sentence itself when they are one.
+function eachSentenceIsHeld(file, ...cases) {
+  shippedPasses(file);
+  for (const [sentence, phrase = sentence] of cases) failsOnly(without(file, sentence), `FAIL ${file} | decision phrases present | ${phrase}`);
+}
+// The whole line that starts with these words.
+const lineOf = (file, start) => fs.readFileSync(`${REPO}/${file}`, 'utf8').split('\r\n').find((l) => l.startsWith(start)) ?? start;
+
+test('wave texts: the list of the session rules loses no rule, and no row says more than its mode', () => {
+  shippedPasses(CLOSE_README);
+  const fails = (rule, miss) => `FAIL ${CLOSE_README} | rule \`${rule}\` | ${miss}`;
+  for (const rule of ['lesson-ladder', 'handoff', 'archive', 'memory-fallback', 'skill-eval']) {
+    failsOnly(without(CLOSE_README, `${lineOf(CLOSE_README, `| \`${rule}\` |`)}\r\n`), fails(rule, 'has no row'));
+  }
+  const says = (rule, words) => run(root((d) => edit(d, CLOSE_README, (t) => t.replace(new RegExp(`^(\\| \`${rule}\` \\|.*) \\|`, 'm'), `$1${words} |`))));
+  failsOnly(says('handoff', '; else the close is refused'), fails('handoff', 'only records, and its README says that it blocks'));
+  failsOnly(says('skill-eval', ', log mode'), fails('skill-eval', 'ships in enforce, and its README says that it only records'));
+});
+
+test('wave texts: the lesson method without the cue key fails', () => {
+  eachSentenceIsHeld('method/lessons.md',
+    ['- Cue key: one slug that names the failure, the same in every lesson about it.'],
+    ['- Next step: needed from the second lesson of a key: `script:`, `hook:` or `none:` with a path, "to build" or a reason.'],
+    ['The cue key counts how often a cue came back, and a second lesson of one key names the next step up.']);
+});
+
+test('wave texts: the runtime method without the handoff and its archive fails', () => {
+  const file = 'method/runtime.md';
+  eachSentenceIsHeld(file, [lineOf(file, '- In a session with an item the close hook asks'),
+    'past the context limit or at a usage stop, for a handoff written since then, and after any handoff for the archive of the session, with the command that needs no export']);
+});
+
+test('wave texts: the brain method without the carry of the notes fails', () => {
+  const file = 'method/brain.md';
+  eachSentenceIsHeld(file, [lineOf(file, '- When the memory server is back'), 'lists them, save each one with `mem_save`, then mark it with `carried']);
+});
+
+test('wave texts: the lesson method without the question of the evaluation fails', () => {
+  eachSentenceIsHeld('method/lessons.md', ['ask the owner whether to run its evaluation, with its cost, and record his answer with `decide`']);
+});
