@@ -1,7 +1,8 @@
 // Rules of a plan: what approve-work looks for when a plan is approved, each the proof of a step that comes before it. A rule is
 // one entry of RULES: its name (the one of guards.json and hook-rules.json), the id of its function, `due(plan)`, whether this
-// plan asks it, `missing(plan)`, what is missing in fixed words or null, and `proof(plan)`, how to give it. plan is what
-// planFacts returns, plus parts, what the record holds of it. See README.md in this folder.
+// plan asks it, `missing(plan)`, what is missing in fixed words or null, and `proof(plan)`, how to give it; with `asks`, the
+// proof is a question, printed also while the rule only records. plan is what planFacts returns, plus parts, what the record
+// holds of it, and mode(), how its tasks are to be split. See README.md in this folder.
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -28,6 +29,13 @@ const PLANNED = /\bhidden test:\s*planned\b/i;
 const WHY_NONE = /\bno hidden test:\s*[\p{L}\p{N}]/iu;
 const GATE_BLOCK = { status: /./, blocking: /./, blockers: /./, candidate: /./, suggested_next: /./ };
 const SEARCH_MS = 5000;
+const NOTE = '\0'; // stands for a note in brackets of a Files cell, which may hold the commas that split the cell
+// How the tasks of a plan can be split among sessions, the recommended way first; skills/hub-worker/lifecycle.md has the modes.
+const SPLIT = {
+  'hub-worker': 'one sub chat per task', 'hub-paralelo': 'sub chats and CLI panes at once',
+  'hub-orquestador': 'CLI panes only', single: 'this session alone, one task after another',
+};
+export const MODES = Object.keys(SPLIT);
 
 export const openRows = (rows) => rows.filter((r) => !/^(done|dropped)/i.test(plain(r.state)));
 const liveRows = (rows) => rows.filter((r) => !r.dropped);
@@ -52,10 +60,11 @@ function itemOf(file) {
   return null;
 }
 
-// The entries of a Files cell as tools/waves reads them: commas or semicolons, each with an optional line number and note.
+// The entries of a Files cell as tools/waves reads them: commas or semicolons, each with an optional line number and note. An
+// entry that is nothing but a note is left empty, which counts as code.
 const docsOnly = (cell) => {
-  const entries = cell.replace(/\([^()]*\)/g, '').split(/[,;]/)
-    .map((e) => e.replace(/`|\*\*/g, '').trim().replace(/:\d+(?:[-–]\d+)?$/, '')).filter(Boolean);
+  const entries = cell.replace(/\([^()]*\)/g, NOTE).split(/[,;]/).map((e) => e.replace(/`|\*\*/g, '').trim()).filter(Boolean)
+    .map((e) => e.replaceAll(NOTE, '').trim().replace(/:\d+(?:[-–]\d+)?$/, ''));
   return entries.length > 0 && entries.every((e) => NO_FILE.test(e) || isDocsOrConfig(e.replaceAll('\\', '/')));
 };
 
@@ -214,6 +223,8 @@ const word = (value) => (shellWord(value) === value ? `'${value}'` : shellWord(v
 const toolAt = (relative) => word(fileURLToPath(new URL(relative, import.meta.url)));
 
 const ofItem = (plan) => plan.item !== null;
+// The first wave with two or more tasks, or undefined. It throws while the parts are not worked out: the rule cannot tell.
+const together = (plan) => plan.parts.waves?.waves?.find((wave) => wave.length > 1);
 
 export const RULES = [
   {
@@ -267,6 +278,14 @@ export const RULES = [
     due: (plan) => ofItem(plan) && testable(plan).length > 0,
     missing: (plan) => (untested(plan) ? 'a high task with a command has no hidden test' : null),
     proof: (plan) => `Put it with node ${toolAt('../judge/judge.mjs')} put ${word(path.basename(plan.item))} <key> <file>, the key of each high task being ${shellWord(stemOf(plan.path))}-<its id>, or say hidden test: planned, or no hidden test: <reason>, in the Detail of each high task of ${word(plan.path)}.`,
+  },
+  {
+    name: 'mode',
+    fn: 'F52',
+    asks: true,
+    due: (plan) => plan.text !== null && Boolean(together(plan)), // the waves of a plan that cannot be read are asked by waves
+    missing: ({ mode }) => (MODES.includes(mode()) ? null : 'no mode for the tasks that can run together'),
+    proof: (plan) => `How should the work be split? ${together(plan).map((t) => shellWord(t.id)).join(', ')} can run together. ${MODES.map((m, i) => `${m}${i ? '' : ' (recommended)'}: ${SPLIT[m]}`).join('; ')}. Ask the owner, then add --mode <mode> to the approve-work add command.`,
   },
 ];
 

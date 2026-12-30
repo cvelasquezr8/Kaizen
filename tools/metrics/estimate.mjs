@@ -131,16 +131,17 @@ export function recordPlanEstimate(file, itemDir, task, type, { row, base, risk 
 // The approval of a plan, recorded after its row with the words of the owner: exit code 0, or 1 with the refusal and how to
 // record it alone, as the row stays. approval: the approve-work module, which keeps its own refusals. The list names the plan
 // by its absolute path, so it is found from any folder.
-export async function recordPlanApproval(approval, file, { repo = process.cwd(), wsl, quote }) {
+export async function recordPlanApproval(approval, file, { repo = process.cwd(), wsl, quote, mode }) {
   const plan = path.resolve(file).replaceAll('\\', '/');
   try {
-    approval.add({ repo, wsl, plan, quote });
+    approval.add({ repo, wsl, plan, quote, mode });
     return 0;
   } catch (e) {
     const { approvalCommand } = await import('../compliance/close-steps.mjs');
     const command = approvalCommand(fileURLToPath(new URL('../approve-work/approve-work.mjs', import.meta.url)), plan, wsl);
     console.error(`approve-work: ${e.message}`);
-    console.error(`the task row is recorded and the approval is not: record it with ${command ?? 'the add command of approve-work'}`);
+    const again = command && mode ? `${command} --mode ${mode}` : command; // a mode is one of the known words
+    console.error(`the task row is recorded and the approval is not: record it with ${again ?? 'the add command of approve-work'}`);
     return 1;
   }
 }

@@ -480,7 +480,7 @@ function approvalWorld(t, branch = 'feat/x') {
     rows: () => read(path.join(item, 'metrics', 'ledger.jsonl')).split('\n').filter(Boolean).map((l) => JSON.parse(l)),
     entries: () => JSON.parse(read(listFile) || '[]'),
     // The plan is given relative to the folder the command runs in.
-    run: (args) => spawnSync(process.execPath, [metrics, 'estimate', 'plan.md', ...args], { encoding: 'utf8', cwd: repo, env: { ...env, KAIZEN_GUARD_HOME: home } }),
+    run: (args, more = {}) => spawnSync(process.execPath, [metrics, 'estimate', 'plan.md', ...args], { encoding: 'utf8', cwd: repo, env: { ...env, KAIZEN_GUARD_HOME: home, ...more } }),
     record: (task = 'P1') => ['--record', item, '--task', task, '--type', 'tool'],
   };
 }
@@ -636,4 +636,38 @@ test('approval record: metrics estimate <plan> --header --type prints the line o
   const bare = run('--header');
   assert.equal(bare.status, 1);
   assert.match(bare.stderr, /no tasks with a known type/);
+});
+
+test('mode: estimate --record --quote hands the mode to the approval, and refuses an unknown one with no task row', (t) => {
+  const w = approvalWorld(t);
+  const plan = path.join(w.repo, 'plan.md');
+  // Two tasks with no dependency and no shared file, so they can run together.
+  const parallel = (id) => `| ${id} | pending | \`a\` | \`0 failed\` | code/${id}.mjs | depends on none; est 45 min | 2026-12-16 |`;
+  fs.writeFileSync(plan, ['# Plan', '', '## Tasks', '| Task | State | Validator | Expected | Files | Detail | Updated |', '| --- | --- | --- | --- | --- | --- | --- |', parallel('T1'), parallel('T2'), ''].join('\n'));
+  const scratchHomes = { KAIZEN_ITEMS_ROOT: folder(scratch(t), 'items'), KAIZEN_JUDGE_HOME: folder(scratch(t), 'judge-home') };
+  const run = (...args) => w.run(args, scratchHomes);
+  for (const args of [
+    [...w.record(), ...QUOTE, '--mode', 'swarm'], [...w.record(), ...QUOTE, '--mode', ''], [...w.record(), ...QUOTE, '--mode'],
+    [...w.record(), '--mode', 'single'], ['--mode', 'single'], ['--header', '--type', 'tool', '--mode', 'single'],
+  ]) {
+    const r = run(...args);
+    assert.equal(r.status, 1, `${JSON.stringify(args)} ${r.stderr}`);
+    assert.match(r.stderr, /usage: node metrics\.mjs/, JSON.stringify(args));
+    assert.equal(r.stdout, '');
+  }
+  assert.deepEqual(w.rows(), []);
+  assert.ok(!fs.existsSync(w.listFile));
+  const record = () => JSON.parse(fs.readFileSync(plan.replace(/\.md$/, '.approval.json'), 'utf8'));
+  const asked = run(...w.record('P1'), ...QUOTE);
+  assert.equal(asked.status, 0, asked.stderr);
+  assert.match(asked.stdout, /\nHow should the work be split\? T1, T2 can run together\. /);
+  const given = run(...w.record('P2'), ...QUOTE, '--mode', 'hub-orquestador');
+  assert.equal(given.status, 0, given.stderr);
+  assert.ok(!given.stdout.includes('How should'), given.stdout);
+  assert.equal(record().mode, 'hub-orquestador');
+  // The command to repeat a refused approval carries the mode.
+  git(w.repo, 'checkout', '-q', '-b', 'main');
+  const refused = run(...w.record('P3'), ...QUOTE, '--mode', 'single');
+  assert.equal(refused.status, 1, refused.stderr);
+  assert.match(refused.stderr, /--quote '<the words of the owner>' --mode single\n$/);
 });

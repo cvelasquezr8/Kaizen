@@ -957,3 +957,167 @@ test('record list: a plan with no task table has its own line and is not counted
     assert.deepEqual([r.status, r.out], [0, `record ${plan}: approved ${readRecord(plan).approved.slice(0, 10)}, changed since\nRECORDS OK 1\n`], JSON.stringify(now));
   }
 });
+
+// ---- how the work is split: a plan with tasks that can run together asks for its mode ----------------------------------
+const QUESTION = 'How should the work be split? T1, T2 can run together. hub-worker (recommended): one sub chat per task; hub-paralelo: sub chats and CLI panes at once; hub-orquestador: CLI panes only; single: this session alone, one task after another. Ask the owner, then add --mode <mode> to the approve-work add command.';
+const NO_MODE = 'F52 no mode for the tasks that can run together';
+// Two tasks that can run together and one that waits for the first.
+const together = (more = 'S1') => planText([task('T1 Alpha'), task('T2 Beta'), task('T3 Gamma', { detail: `${more}; depends on T1; est 30 min; risk high` })]);
+
+// The record world with a scratch items root and judge home, so the plan is a Change.
+function modeWorld() {
+  const w = recordWorld();
+  const env = { KAIZEN_ROOT: w.kit, KAIZEN_ITEMS_ROOT: fresh('items'), KAIZEN_JUDGE_HOME: fresh('judge-home') };
+  return {
+    ...w,
+    approve: (plan, more = [], extra = {}) => run(w.home, ['add', '--repo', w.repo, '--plan', plan, '--quote', 'go ahead', ...more], { ...env, ...extra }),
+    env: { ...env, KAIZEN_GUARD_HOME: w.home },
+    lines: () => {
+      const file = `${w.home}/logs/guards.jsonl`;
+      return fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : [];
+    },
+    guards: (entry) => fs.writeFileSync(`${w.home}/guards.json`, JSON.stringify({ guards: { 'approve-work': entry } })),
+  };
+}
+const printed = (r) => r.out.split('\n').map((l) => l.replace(/^APPROVED .+/, 'APPROVED').replace(/^record: .+/, 'record'));
+
+test('mode: two tasks that can run together and no mode print the question after the other lines and are one line of F52', () => {
+  const w = modeWorld();
+  const plan = w.planAt(together());
+  const r = w.approve(plan);
+  ok(r);
+  assert.equal(r.err, '');
+  assert.deepEqual(printed(r), ['APPROVED', 'record', QUESTION, '']);
+  assert.equal(entries(w.home).length, 1);
+  assert.deepEqual(readRecord(plan).missing, ['mode']);
+  assert.ok(!('mode' in readRecord(plan)));
+  assert.deepEqual(w.lines().map((l) => [l.rule, l.verdict, l.reason]), [['mode', 'would-deny', `${NO_MODE} (PLAN.md ${readRecord(plan).digest.slice(0, 12)})`]]);
+  // Each run asks again; the line of a digest is written once.
+  assert.deepEqual(printed(w.approve(plan)), ['APPROVED', 'record', QUESTION, '']);
+  assert.equal(w.lines().length, 1);
+});
+
+test('mode: a mode given is kept in the record, also when approved again without it, until the plan changes', () => {
+  const w = modeWorld();
+  const plan = w.planAt(together());
+  for (const more of [['--mode', 'hub-paralelo'], []]) {
+    const r = w.approve(plan, more);
+    ok(r);
+    assert.deepEqual(printed(r), ['APPROVED', 'record', ''], JSON.stringify(more));
+    assert.equal(readRecord(plan).mode, 'hub-paralelo', JSON.stringify(more));
+    assert.ok(!('missing' in readRecord(plan)));
+  }
+  assert.deepEqual(w.lines(), []);
+  // A mode given again replaces the one kept.
+  ok(w.approve(plan, ['--mode', 'single']));
+  assert.equal(readRecord(plan).mode, 'single');
+  fs.writeFileSync(plan, together('S2'));
+  const r = w.approve(plan);
+  ok(r);
+  assert.deepEqual(printed(r), ['APPROVED', 'record', QUESTION, '']);
+  assert.ok(!('mode' in readRecord(plan)), 'another digest does not inherit it');
+  assert.equal(w.lines().length, 1);
+  // A record that cannot be read is no mode.
+  fs.writeFileSync(recordOf(plan), 'notes');
+  assert.ok(w.approve(plan).out.includes(QUESTION));
+});
+
+test('mode: a plan with one task at a time prints nothing and leaves no line', () => {
+  const w = modeWorld();
+  const plan = w.planAt(planText([task('T1 Alpha'), task('T2 Beta', { detail: 'S1; depends on T1; est 30 min; risk high' })]));
+  w.guards({ mode: 'log', rules: { mode: 'enforce' } });
+  const r = w.approve(plan);
+  ok(r);
+  assert.equal(r.err, '');
+  assert.deepEqual(printed(r), ['APPROVED', 'record', '']);
+  assert.deepEqual(w.lines(), []);
+  assert.ok(!('missing' in readRecord(plan)));
+});
+
+test('mode: an unknown mode, an empty one and a mode with a title are usage errors and nothing is written', () => {
+  const w = modeWorld();
+  const dir = fresh('item');
+  const plan = w.planAt(together(), 'PLAN.md', dir);
+  for (const [given, more] of [[plan, ['--mode', 'swarm']], [plan, ['--mode=']], [plan, ['--mode', '']], [plan, ['--mode']],
+    ['the board fix', ['--mode', 'single']], [`${dir}/GONE.md`, ['--mode', 'single']], ['the board fix', ['--mode', 'swarm']]]) {
+    const r = w.approve(given, more);
+    assert.equal(r.status, 2, `${given} ${more}: ${r.out}${r.err}`);
+    assert.equal(r.out, '');
+    assert.match(r.err, /--mode[\s\S]*usage:/, `${given} ${more}`);
+  }
+  // The module function has the same rule.
+  const script = `${fresh('use')}/use.mjs`;
+  fs.writeFileSync(script, `import { add } from ${JSON.stringify(pathToFileURL(tool).href)};
+for (const mode of ['swarm', '']) {
+  try { add({ repo: ${JSON.stringify(w.repo)}, plan: ${JSON.stringify(plan)}, quote: 'go', mode }); console.log('added'); } catch (e) { console.log(e.message); }
+}
+`);
+  const used = result(spawnSync(process.execPath, [script], { encoding: 'utf8', env: cleanEnv(w.env) }));
+  assert.equal(used.out, '--mode is one of hub-worker, hub-paralelo, hub-orquestador, single\n'.repeat(2), used.err);
+  assert.ok(!fs.existsSync(listFile(w.home)));
+  assert.deepEqual(written(dir), []);
+  assert.deepEqual(w.lines(), []);
+});
+
+test('mode: in enforce a missing mode refuses with the question, and the skip variable leaves the rule out', () => {
+  const w = modeWorld();
+  const plan = w.planAt(together());
+  w.guards({ mode: 'log', rules: { mode: 'enforce' } });
+  const refused = w.approve(plan);
+  oneLine(refused, 1, /^approve-work: mode \(F52\): no mode for the tasks that can run together \(PLAN\.md [0-9a-f]{12}\)\. /);
+  assert.ok(refused.err.trim().endsWith(QUESTION), refused.err);
+  assert.equal(refused.out, '');
+  assert.ok(!fs.existsSync(listFile(w.home)));
+  assert.ok(!fs.existsSync(recordOf(plan)));
+  assert.deepEqual(w.lines().map((l) => [l.rule, l.verdict]), [['mode', 'deny']]);
+  const skipped = w.approve(plan, [], { KAIZEN_GUARD_TEST: '1', KAIZEN_TEST_SKIP_RULE: 'mode' });
+  ok(skipped);
+  assert.deepEqual(printed(skipped), ['APPROVED', 'record', '']);
+  assert.equal(w.lines().length, 1);
+  // Another rule refuses while this one only records: the question is still asked, once.
+  w.guards({ mode: 'log', rules: { gate: 'enforce' } });
+  const bad = w.planAt(together().replace('`kit/in-root.mjs:1`', '`kit/nowhere.mjs:1`'));
+  const stopped = w.approve(bad);
+  oneLine(stopped, 1, /gate \(F24\)/);
+  assert.equal(stopped.out, `${QUESTION}\n`);
+  // With the mode given the enforced rule is satisfied.
+  w.guards({ mode: 'log', rules: { mode: 'enforce' } });
+  const passed = w.approve(plan, ['--mode', 'hub-worker']);
+  ok(passed);
+  assert.deepEqual(printed(passed), ['APPROVED', 'record', '']);
+});
+
+// ---- the folders of --also -----------------------------------------------------------------------------------------
+
+test('also: what is no folder is one line that names it as given, and with --wsl a Linux path is read by its share path', () => {
+  const w = modeWorld();
+  const plan = w.planAt(planText());
+  for (const dir of ['gone/repo', plan]) {
+    const r = w.approve(plan, ['--also', dir]);
+    oneLine(r, 0, /is no folder/);
+    assert.equal(r.err.trim(), `approve-work: --also ${dir} is no folder: the plan gate does not look in it`);
+    assert.match(r.out, /^APPROVED /);
+  }
+  // The share of the distro is the temp root here: what is asked about //wsl.localhost/Fake/x is asked about <root>/x.
+  const share = `${fresh('share')}/share.mjs`;
+  fs.writeFileSync(share, `import fs from 'node:fs';
+for (const call of ['statSync', 'readFileSync']) {
+  const real = fs[call];
+  fs[call] = (file, ...rest) => real(typeof file !== 'string' ? file : file.replace(/^[\\\\/]{2}wsl\\.localhost[\\\\/]Fake(?=[\\\\/])/, ${JSON.stringify(fwd(root))}), ...rest);
+}
+`);
+  const extra = { ...WSL_ENV, NODE_OPTIONS: `--import ${pathToFileURL(share).href}` };
+  const linux = fresh('also-there');
+  fs.mkdirSync(`${linux}/more`);
+  fs.writeFileSync(`${linux}/more/there.mjs`, 'export {};\n');
+  const cited = w.planAt(planText().replace('`kit/in-root.mjs:1`', '`kit/in-root.mjs:1`, `more/there.mjs:1`'));
+  const approve = (also) => run(w.home, ['add', '--repo', `/${path.basename(w.repo)}`, '--wsl', 'Fake', '--also', also, '--plan', cited, '--quote', 'go'], { ...w.env, ...extra });
+  const there = () => readRecord(cited).gate.findings.filter((f) => f.includes('more/there.mjs'));
+  const gone = approve('/also-gone');
+  oneLine(gone, 0, /^approve-work: --also \/also-gone is no folder/);
+  assert.equal(there().length, 1, 'not found without its folder');
+  const read = approve(`/${path.basename(linux)}`);
+  ok(read);
+  assert.equal(read.err, '');
+  assert.deepEqual(there(), []);
+});

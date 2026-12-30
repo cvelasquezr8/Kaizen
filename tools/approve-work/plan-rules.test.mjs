@@ -45,7 +45,9 @@ put(`${kit}/kit/in-root.mjs`, 'export {};\n');
 
 const ALPHA = '001 - Alpha';
 const ESTIMATE_LINE = 'Estimate: active 10m-20m, wall 30m-40m, 0-100 tokens, $0.00-$1.00 (n=6)';
-const row = (id, { state = 'pending', detail = 'S1; depends on none; est 30 min; risk high', files = `code/${id.split(' ')[0]}.mjs`, validator = '`node --test a.test.mjs`' } = {}) =>
+// Every task edits the one file unless a test says otherwise: tasks that share a file do not run together, so no plan here
+// is asked how to split them.
+const row = (id, { state = 'pending', detail = 'S1; depends on none; est 30 min; risk high', files = 'code/shared.mjs', validator = '`node --test a.test.mjs`' } = {}) =>
   `| ${id} | ${state} | ${validator} | \`# fail 0\` | ${files} | ${detail} | 2026-12-15 |`;
 const THREE = [row('T1 Alpha'), row('T2 Beta'), row('T3 Gamma')];
 const EVIDENCE = [
@@ -921,4 +923,16 @@ test('a rule that cannot tell whether it is asked is asked, and gives the code o
   const rules = RULES.filter((r) => r.name === 'waves');
   assert.deepEqual(dueRules(facts, rules), rules);
   assert.deepEqual(missingRules(facts, rules).map((m) => m.words), ['could not be read (EACCES)']);
+});
+
+test('docs only: an entry that is nothing but a note in brackets counts as code', () => {
+  for (const [files, missing] of [
+    ['(tools/x.mjs), docs/a.md', 1],
+    ['docs/a.md; (the helper)', 1],
+    ['docs/a.md (was a.mjs, moved), docs/b.md (new)', 0],
+  ]) {
+    const w = world();
+    w.quiet(w.planAt(plan({ rows: [row('T1 Alpha', { files, detail: 'S1; depends on none; est 30 min; risk normal' })] })));
+    assert.equal(w.said('judge').length, missing, files);
+  }
 });

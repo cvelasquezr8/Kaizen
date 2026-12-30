@@ -6,8 +6,8 @@
 // <guard home>/state/approved-work.json: [{ repo, branch, plan, until, quote, added }]; the guard reads repo, branch and until,
 // the rest says who approved what. The repository top and the branch come from git in the folder given, never from the
 // caller, because the guard matches them exactly. See README.md.
-// Run as a command, or imported: `add`, `checkWsl` and `liveEntries` let another tool record or read an approval with the
-// same rules, so the list has one writer and one reader.
+// Run as a command, or imported: `add`, `checkWsl`, `checkMode` and `liveEntries` let another tool record or read an approval
+// with the same rules, so the list has one writer and one reader.
 // Test-only environment, the same seam as commit-guard: KAIZEN_GUARD_WSL=<node script> with KAIZEN_GUARD_TEST=1 replaces wsl.
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -22,12 +22,12 @@ import { planDigest } from '../plan-lint/digest.mjs';
 import { estimateRows, uncommented } from '../plan-lint/gate.mjs';
 import { checkText, planOf, scan } from '../plan-lint/plan-lint.mjs';
 import { planWaves } from '../waves/waves.mjs';
-import { activeRules, dueRules, missingRules, openRows, planFacts } from './plan-rules.mjs';
+import { MODES, activeRules, dueRules, missingRules, openRows, planFacts } from './plan-rules.mjs';
 
-const USAGE = `usage: approve-work add --repo <dir> [--wsl <distro>] [--also <dir>]... --plan <path or title> --quote "<owner words>" [--days n]
+const USAGE = `usage: approve-work add --repo <dir> [--wsl <distro>] [--also <dir>]... --plan <path or title> --quote "<owner words>" [--days n] [--mode single|hub-worker|hub-paralelo|hub-orquestador]
        approve-work remove --repo <path> --branch <name>
        approve-work list [--records [<plan>]]`;
-const OPTIONS = { add: ['repo', 'wsl', 'also', 'plan', 'quote', 'days'], remove: ['repo', 'branch'], list: [] };
+const OPTIONS = { add: ['repo', 'wsl', 'also', 'plan', 'quote', 'days', 'mode'], remove: ['repo', 'branch'], list: [] };
 const PROTECTED_BRANCHES = new Set(['main', 'master', 'developer', 'develop']); // commit-guard's protected branches
 // The protected name behind a branch: a branch literally named heads/main is a text git also prints for main itself.
 const bareName = (branch) => branch.toLowerCase().replace(/^((refs\/)?heads\/)+/, '');
@@ -185,9 +185,10 @@ function location(dir, wsl) {
 
 // ---- the approval record ------------------------------------------------------------------------------------------
 
-const isFile = (file) => {
-  try { return fs.statSync(file).isFile(); } catch { return false; }
+const statOf = (file) => {
+  try { return fs.statSync(file); } catch { return undefined; }
 };
+const isFile = (file) => Boolean(statOf(file)?.isFile());
 const recordFile = (plan) => `${plan.replace(/\.md$/i, '')}.approval.json`;
 
 const fileName = (file) => path.posix.basename(slashed(file)).toLowerCase();
@@ -207,6 +208,11 @@ function readRecord(plan) {
   let record;
   try { record = JSON.parse(text); } catch { /* not JSON: no record */ }
   return isRecordOf(record, plan) ? record : false;
+}
+
+// The mode the record of the plan keeps for this same text; a record that cannot be read keeps none.
+function keptMode(plan, digest) {
+  try { const record = readRecord(plan); return record?.digest === digest ? record.mode : undefined; } catch { return undefined; }
 }
 
 // What the command `plan-lint --gate` answers, its first ten lines, over the folders that hold what a plan cites: the
@@ -250,11 +256,11 @@ const partsOf = (text, plan, repos) => ({
 
 // Writes the record of the plan beside it and returns where, or undefined when none was written: the approval itself never
 // depends on it. The same plan approved again keeps what another version of this tool added to the record.
-function recordPlan({ path: plan, digest, parts, failure }, { quote, approved }, missing) {
+function recordPlan({ path: plan, digest, parts, failure }, { quote, approved, mode }, missing) {
   try {
     if (failure) throw failure;
     const names = missing.map((m) => m.rule.name);
-    const record = { plan, digest, approved, quote, ...parts, ...(names.length ? { missing: names } : {}) };
+    const record = { plan, digest, approved, quote, ...(mode && { mode }), ...parts, ...(names.length ? { missing: names } : {}) };
     const file = recordFile(plan);
     let foreign = false;
     underLock(RECORD_LOCK, (save) => {
@@ -334,8 +340,11 @@ function approvePlan(file, approval, writeEntry) {
   const look = () => {
     if (problem) console.error(problem);
     if (facts.text !== null) facts.parts = partsOf(facts.text, file, approval.repos);
+    facts.mode = () => approval.mode ?? keptMode(file, facts.digest); // the record is read only for a plan that is asked
     missing = missingRules(facts, rules);
   };
+  // A rule that asks puts its question on stdout once, also while it only records; in enforce its refusal carries it.
+  const ask = () => { for (const { rule } of missing) if (rule.asks && !enforced(rule)) console.log(rule.proof(facts)); };
 
   if (rules.some(enforced)) {
     readList(); // a damaged list is said as such, before a rule reads it
@@ -345,6 +354,7 @@ function approvePlan(file, approval, writeEntry) {
       const stops = missing.filter((m) => enforced(m.rule));
       if (stops.length) {
         decide(facts, missing, verdictOf);
+        ask();
         throw new Refused(stops.map(({ rule, words }) => `${rule.name} (${rule.fn}): ${words} (${nameOf(facts)}). ${rule.proof(facts)}`).join('\napprove-work: '));
       }
     }
@@ -358,8 +368,21 @@ function approvePlan(file, approval, writeEntry) {
   if (!missing) look();
   const record = recordPlan(facts, approval, missing);
   decide(facts, missing, verdictOf);
+  if (record) approval.written(record);
+  ask();
   return record;
 }
+
+export function checkMode(mode) {
+  if (mode !== undefined && !MODES.includes(mode)) throw new Usage(`--mode is one of ${MODES.join(', ')}`);
+}
+// A folder of --also that is not there is said, as given, and left out; with --wsl a Linux path is read by its share path.
+const alsoFolders = (also, wsl) => also.flatMap((dir) => {
+  const folder = wsl && /^\/(?!\/)/.test(dir) ? `//wsl.localhost/${wsl}${dir}` : dir;
+  if (statOf(folder)?.isDirectory()) return [folder];
+  console.error(`approve-work: --also ${dir.replace(/\p{Cc}/gu, ' ')} is no folder: the plan gate does not look in it`);
+  return [];
+});
 
 // The usage rules of --wsl, apart from `add` so that a caller can refuse its own command line before it writes anything.
 export function checkWsl(dir, wsl) {
@@ -367,12 +390,13 @@ export function checkWsl(dir, wsl) {
   if (!/^\/(?!\/)/.test(dir)) throw new Usage('with --wsl, --repo is an absolute Linux path (in Git Bash, set MSYS_NO_PATHCONV=1)');
 }
 
-export function add({ repo: dir, wsl, also = [], plan, quote, days: given }) {
+export function add({ repo: dir, wsl, also = [], plan, quote, days: given, mode }, written = () => {}) {
   if (!dir || !plan?.trim() || !quote?.trim()) throw new Usage('add needs --repo, --plan and --quote with the owner words');
   // The command printed for a missing approval holds `<the words of the owner>`: run as it is, it would record words nobody said.
   if (/^<.*>$/s.test(quote.trim())) throw new Usage('--quote is still the placeholder: give the words of the owner');
   const days = Number(given ?? DEFAULT_DAYS);
   if (!Number.isInteger(days) || days < 1 || days > MAX_DAYS) throw new Usage(`--days is a whole number from 1 to ${MAX_DAYS}`);
+  checkMode(mode);
   if (wsl !== undefined) checkWsl(dir, wsl);
   else if (WSL_SHARE.test(slashed(dir))) throw new Usage('for a repository inside WSL, give --wsl <distro> and the Linux path');
   const { repo, branch, short } = location(dir, wsl);
@@ -381,6 +405,7 @@ export function add({ repo: dir, wsl, also = [], plan, quote, days: given }) {
   const added = new Date();
   // A plan that names a file is that file: the entry keeps where it is, and the record of the approval goes beside it.
   const file = isFile(plan) ? slashed(path.resolve(plan)) : undefined;
+  if (!file && mode !== undefined) throw new Usage('--mode needs a --plan that is a file: its record keeps the mode');
   const entry = { repo, branch, plan: file ?? plan, until: new Date(added.getTime() + days * DAY_MS).toISOString(), quote, added: added.toISOString() };
   const writeEntry = () => {
     // The newest approval wins: one that another run wrote while this one was on its way stays.
@@ -395,7 +420,8 @@ export function add({ repo: dir, wsl, also = [], plan, quote, days: given }) {
   };
   // A title is asked nothing and gets no record.
   if (!file) return writeEntry();
-  return inHome(() => approvePlan(file, { repos: [repo, ...also], quote, approved: entry.added }, writeEntry));
+  const approval = { repos: [repo, ...alsoFolders(also, wsl)], quote, approved: entry.added, mode, written };
+  return inHome(() => approvePlan(file, approval, writeEntry));
 }
 
 // The entries that still approve. No list is no entry; a file that cannot be read as a list throws.
@@ -476,8 +502,7 @@ function main([command, ...args]) {
   if (positionals.length > (values.records ? 1 : 0)) throw new Usage('list takes one plan, after --records');
   if (command === 'remove') return remove(values);
   if (listing) return list({ ...values, plan: positionals[0] });
-  const record = add(values);
-  if (record) console.log(`record: ${record}`);
+  add(values, (record) => console.log(`record: ${record}`));
 }
 
 // Whether this file is the program that was started. The two paths are compared by where they lead: a link, a long-path

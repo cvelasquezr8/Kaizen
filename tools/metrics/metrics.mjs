@@ -23,7 +23,7 @@ const USAGE = [
   '       node metrics.mjs estimate <plan.md|tasks.json> [--json] [--header] [--root <items-root>] [--claude-home <dir>]',
   '       node metrics.mjs estimate <plan.md> --header --type <type> [--root <items-root>] [--claude-home <dir>]',
   '       node metrics.mjs estimate <plan.md> --record <item-dir> --task <id> --type <type> [--row <Tn>] [--base <sha>] [--risk <normal|high>]',
-  '                [--quote "<owner words>" [--repo <dir>] [--wsl <distro>]]',
+  '                [--quote "<owner words>" [--repo <dir>] [--wsl <distro>] [--mode single|hub-worker|hub-paralelo|hub-orquestador]]',
   '       node metrics.mjs findings <item-dir> [--task <id>] [--round <n>] [--json] [--record]',
   '       node metrics.mjs runs <item-dir> [--task <id>] [--json]',
   '       node metrics.mjs board-check <item-dir>',
@@ -108,7 +108,7 @@ async function estimate(args) {
     seen.add(args[i]);
     if (args[i] === '--json') json = true;
     else if (args[i] === '--header') header = true;
-    else if (['--record', '--task', '--type', '--row', '--base', '--risk', '--quote', '--repo', '--wsl'].includes(args[i])) rec[args[i].slice(2)] = optValue(args[++i]);
+    else if (['--record', '--task', '--type', '--row', '--base', '--risk', '--quote', '--repo', '--wsl', '--mode'].includes(args[i])) rec[args[i].slice(2)] = optValue(args[++i]);
     else if (args[i] === '--root' || args[i] === '--claude-home') {
       const key = args[i] === '--root' ? 'root' : 'claudeHome';
       opts[key] = optValue(args[++i]);
@@ -117,16 +117,19 @@ async function estimate(args) {
     else file = args[i];
   }
   const recording = 'record' in rec;
-  // --repo and --wsl say where the approval of --quote goes, so they mean nothing without it.
-  const badApproval = () => ('quote' in rec ? !rec.quote?.trim() : 'repo' in rec || 'wsl' in rec);
+  // --repo and --wsl say where the approval of --quote goes, and --mode what it keeps, so they mean nothing without it.
+  const badApproval = () => ('quote' in rec ? !rec.quote?.trim() : 'repo' in rec || 'wsl' in rec || 'mode' in rec);
   // Without --record the one option of a record that means something is the type of the header line.
   const typed = header && Object.keys(rec).join() === 'type' && TYPES.includes(rec.type);
-  if (!file || (json && header) || (recording ? !(rec.record && rec.task && rec.type) || ['row', 'base', 'risk', 'repo', 'wsl'].some((k) => k in rec && !rec[k]) || badApproval() : (Object.keys(rec).length && !typed) || !opts.root)) { console.error(USAGE); return 1; }
+  if (!file || (json && header) || (recording ? !(rec.record && rec.task && rec.type) || ['row', 'base', 'risk', 'repo', 'wsl', 'mode'].some((k) => k in rec && !rec[k]) || badApproval() : (Object.keys(rec).length && !typed) || !opts.root)) { console.error(USAGE); return 1; }
   if (recording) {
     // The approval is approve-work's own. It is loaded, and its usage rules asked, before anything is written.
     const approval = 'quote' in rec ? await import('../approve-work/approve-work.mjs') : undefined;
-    if (approval && 'wsl' in rec) {
-      try { approval.checkWsl(rec.repo ?? process.cwd(), rec.wsl); } catch (e) { console.error(`${e.message}\n${USAGE}`); return 1; }
+    if (approval) {
+      try {
+        if ('wsl' in rec) approval.checkWsl(rec.repo ?? process.cwd(), rec.wsl);
+        approval.checkMode(rec.mode);
+      } catch (e) { console.error(`${e.message}\n${USAGE}`); return 1; }
     }
     try { console.log(recordPlanEstimate(file, rec.record, rec.task, rec.type, { row: rec.row, base: rec.base, risk: rec.risk })); } catch (e) { console.error(e.message); return e.code === 'REFUSED' ? 2 : 1; }
     return approval ? recordPlanApproval(approval, file, rec) : 0;
