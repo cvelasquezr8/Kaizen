@@ -6,7 +6,7 @@ node tools/function-tests/function-tests.mjs --set <name> | --wave <n> | --funct
 ```
 - `--set`: the functions of `cases/<name>.mjs`. `--wave`: every function of that wave in the contract. `--function`: one. Exactly one of the three, else usage and exit 2.
 - Output: `ok <id> <case>` or `FAIL <id> <case>: <why>`, then `CASES <passed>/<total>`, in the order of the ids.
-- A function in state `waits` is printed as `waits <id>` and is not counted. A chosen function with no cases is `FAIL <id>: no cases` and counts as three cases that did not pass.
+- A function in state `waits` is printed as `waits <id>` and is not counted. One in state `covered` (something outside Kaizen does it) is printed as `covered <id>` in the same way, and cases written for it are not run. A chosen function with no cases is `FAIL <id>: no cases` and counts as three cases that did not pass.
 - Exit `0`: every case passed. `1`: a case failed or a chosen function has no cases. `2`: usage, an unknown set, wave or function (named), an id in two case files, a file that cannot be read or loaded, a contract with no `functions` object or a wiring with no `hooks` object (the file is named). The list of rules, `hooks/lib/hook-rules.json`, is the exception: one that is missing, cannot be read or is not JSON refuses each case that names a rule, with the file and the cause, and exits `1`.
 
 ## The three cases

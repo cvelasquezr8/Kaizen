@@ -855,12 +855,12 @@
       "name": "Limpieza de sobrantes",
       "area": "Trabajo en paralelo",
       "kind": "P",
-      "state": "build",
+      "state": "covered",
       "wave": 4,
       "due": "once a day",
-      "quiet": "folders of a live session",
-      "proof": "a sweep line",
-      "forcedBy": "scheduled task",
+      "quiet": "a file created or changed in the last 3 days",
+      "proof": "the line of the day in the log of that task",
+      "forcedBy": "a daily cleanup task of Windows, outside Kaizen",
       "components": [
         "tool:scratch-ledger"
       ]

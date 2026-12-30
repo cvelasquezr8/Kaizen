@@ -49,11 +49,10 @@ test('the shipped table holds the scheduled functions with their periods and lim
     F63: row('daily memory backup', 'day', 'job', 48, 60),
     F67: row('daily doctor', 'day', 'job', 48, 300),
     F68: row('daily liveness check', 'day', 'job', 48, 300),
-    F57: row('daily sweep', 'day', 'job', 48, 300),
     F13: row('weekly report', 'week', 'report', 24),
     F14: row('general report', 'week', 'report', 24),
     F42: row('surprise audit', 'week', 'report', 24),
-    F06: row('monthly review of rules', 'month', 'report', 24),
+    F06: row('monthly review of rules, ask the owner keep or retire (tools/daily/rule-review.mjs)', 'month', 'job', 24, 300),
   });
   for (const e of Object.values(table)) assert.match(e.state, /^(waits|built)$/);
 });
@@ -61,7 +60,7 @@ test('the shipped table holds the scheduled functions with their periods and lim
 test('no entry of the shipped table is a bad one, whatever its state', () => {
   const r = schedule({ home: tmp(), table: loadTable(), now: NOW });
   assert.deepEqual(r.items.filter((i) => i.status === 'FAILED'), []);
-  assert.equal(r.items.length, 8);
+  assert.equal(r.items.length, 7);
 });
 
 test('loadTable refuses a file that is missing, is not JSON or is not an object, and quotes none of its text', () => {

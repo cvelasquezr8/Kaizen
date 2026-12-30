@@ -125,7 +125,7 @@ function recentDone(dir) {
   return done.map((r, i) => ({ r, i })).sort((a, b) => date(b.r).localeCompare(date(a.r)) || b.i - a.i).slice(0, RECENT).map((x) => x.r);
 }
 
-class Usage extends Error {}
+class Usage extends Error { exit = 2; }
 
 export function pick({ seed, itemsRoot, item, task, rng = mulberry32(seed) }) {
   const process_ = draw(rng, CATALOG);
@@ -486,7 +486,8 @@ function replay(o) {
   return same ? 0 : 1;
 }
 
-function sample(o) {
+// `facts` is filled for the caller that leaves the schedule result: nothing printed is read back.
+function sample(o, facts = {}) {
   if (o.replay !== undefined) return replay(o);
   const seed = seedOf(o);
   const rng = mulberry32(seed);
@@ -552,6 +553,7 @@ function sample(o) {
     // Too few closed tasks to draw from. The skip leaves one index line, so a sampler that never runs can be told
     // from one that had nothing to do.
     const most = [...loaded].sort((a, b) => b.n - a.n)[0];
+    facts.drawable = most.n;
     if (!o['dry-run']) {
       fs.mkdirSync(path.dirname(indexPath(most.dir)), { recursive: true });
       fs.appendFileSync(indexPath(most.dir), `${JSON.stringify({ kind: 'skip', date, seed, drawable: most.n })}\n`);
@@ -591,6 +593,7 @@ function sample(o) {
     fs.appendFileSync(indexPath(it.dir), index.map((r) => `${JSON.stringify(r)}\n`).join(''));
   }
   const exit = percents.some(isLow) ? 4 : 0;
+  Object.assign(facts, { low: percents.filter(isLow).map((p) => p.id), report: path.join(dir, reportName) });
   const forLog = o['dry-run'] ? null : logLine({ date, seed, item, sampleSize: picked.length, populationSize: population.length, percents, reportName, exit });
   if (o.json) console.log(JSON.stringify({ seed, item, date, population: population.map((r) => r.id), fresh: it.fresh.length, returned: it.returned.length, sample: picked.map((r) => r.id), verdicts, percents: percents.map(({ id, ok, of, pct }) => ({ id, ok, of, pct: of ? pct : null })), leads, rows, report: o['dry-run'] ? null : reportName, logLine: forLog }));
   else {
@@ -650,7 +653,11 @@ async function deepLook(sel, { seed, date, timeoutMin }, scratch) {
 async function main(argv) {
   const o = parseArgs(argv);
   const cmd = o._[0];
-  if (cmd === 'sample') return sample(o);
+  if (cmd === 'sample') {
+    // The installed copy has no checks/: there the sample leaves no schedule result.
+    if (!fs.existsSync(path.join(KAIZEN, 'checks'))) return sample(o);
+    return (await import('../daily/report-results.mjs')).audit(o, (facts) => sample(o, facts));
+  }
   if (cmd === 'window') {
     const now = o.now === undefined ? new Date() : new Date(o.now);
     if (Number.isNaN(now.getTime())) throw new Usage(`--now is not a date: ${o.now}`);

@@ -476,7 +476,8 @@ function mismatch(cfg, id, entry) {
 }
 
 async function runOne(cfg, id) {
-  if (cfg.functions[id].state === 'waits') return { lines: [`waits ${id}`], passed: 0, total: 0 };
+  const { state } = cfg.functions[id];
+  if (state === 'waits' || state === 'covered') return { lines: [`${state} ${id}`], passed: 0, total: 0 };
   const entry = cfg.entries.get(id);
   if (!entry) return { lines: [`FAIL ${id}: no cases`], passed: 0, total: KINDS.length };
   const wrong = mismatch(cfg, id, entry);

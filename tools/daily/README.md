@@ -1,6 +1,8 @@
 # daily
 Runs the scheduled jobs that are due. `checks/schedule.json` says how often each one is due, its time limit and its command; `checks/schedule.mjs` reads and writes the results and holds the due rule. No dependencies; Node 20+.
 
+Kaizen has no daily sweep. Where the machine has a daily task of Windows, outside Kaizen, that cleans the temp folder, that task does it; elsewhere the sweep by hand (`scratch-ledger sweep --apply`) does it. Processes a session recorded and left running are ended by that sweep on every machine (without `--apply` it only lists; `tools/scratch-ledger`).
+
 It runs from the Kaizen checkout: it needs `checks/`, which an installed copy does not have. At its start it removes every variable of git from its environment (`GIT_...`, any case) but the settings (`GIT_CONFIG...`): a runner started from a git hook carries the ones of that repository, and no job may work there.
 
 ```
@@ -112,6 +114,43 @@ node tools/daily/health-jobs.mjs doctor|liveness [--home <dir>]
 - A run by hand saves the report but writes no schedule result: use `daily.mjs run --job F67` (or `F68`) for that.
 
 Test: `node --test tools/daily/health-jobs.test.mjs` (fake checks in a scratch checkout, scratch homes).
+
+## Rule review
+`rule-review.mjs` is the monthly review of rules (`F06`): a rule of a guard that has not fired in 60 days is put to the owner, who says keep or retire. The runner runs `list`; its `found` result makes the start line print the rules after the name of the function, which asks the question.
+
+```
+node tools/daily/rule-review.mjs list [--home <dir>]
+node tools/daily/rule-review.mjs answer <guard>/<rule> keep|retire --quote "<words of the owner>" [--home <dir>]
+```
+- Retiring a rule is never done here: it is its own task. `answer ... retire` only records the answer.
+- Guards: every folder of `hooks/` whose `<name>/<name>.mjs` has a line that starts with a call to `runGuard` (`await` and spaces allowed, so a comment is none). Rules: the names in backticks in the first column of the first table of its README whose first header cell is `Rule`, written `<guard>/<rule>`. The table needs its leading pipe, and fenced lines are not read. A guard with no such table is printed as `no rule table: <guard>`, counted in the summary and asks nothing.
+- History: the whole days since the first good line of `logs/guards.jsonl` of `.claude` and of `.claude-worker` of the home; the shorter of the two counts, since a rule may live in one profile only. A profile with no `kaizen` folder is not one; one with no log or an empty one has 0 days. Under 60 the list starts with `not enough history: <n> of 60 days`, asks nothing and is `ok`.
+- A good line is an object with a text `guard` and `rule` and a `time` in ISO form (`2026-01-31T12:00:00.000Z`, so an impossible date is none) at most 5 minutes ahead; any verdict means the rule fired. Other lines are counted as damaged in the summary.
+- Age of a rule: the committer date of the oldest version of the run of README versions that hold it, from HEAD back along the first parent, so what a merge brought in is dated at the merge. A rule that HEAD does not hold has age 0. A rule removed and put back is as old as its return.
+- One line per rule, the first that fits: `retire, waits for its own task`, `not enough history` (under 60 days in its table), `fired` (a line in the last 60 days), `keep` (answered keep less than 60 days ago), else `ask`, or `not asked` while the log is too short.
+- `keep` holds for 60 days; `retire` holds until the rule leaves its table. The last answer of a rule counts.
+- Result: `found` with the rules to ask in `named`, else `ok`; the summary has the counts only.
+- `failed`, never `ok`: a decision log, the answers file, `hooks/`, a guard script or a README cannot be read (a log or an answers file that is a link to nothing too), the answers file has a damaged line, no guard is found, git cannot answer (also after 60 s) or has lost a version, or the clone is shallow. A failure of git says what was asked (the shallow check, or the history or the versions of the README of which guard) and the exit, signal or code, never a word of git.
+- `answer` writes the result of `F06` itself, worked out again, so a partial answer leaves `found` with what is left. It is worked out and written again while the answers file grew since, so answers given at once end in the result of all of them. A result left by an answer given while the monthly job runs is put right by `daily.mjs run --job F06`. Exit `0` recorded; `1` refused (a rule that is not being asked now, a review that cannot be made), or the answer or the result could not be written, or the new result is `failed`; `2` a wrong command line, a word other than `keep` or `retire`, no quote, or one with no words: without the spaces and quotation marks around it a quote needs a letter or a digit and must not be `<...>`. A refusal and a `2` write nothing.
+- The answers are in `state/schedule/rule-review.jsonl` under `<home>/.claude/kaizen`, one `{ time, rule, answer, quote }` per line, appended, the quote as it was given. A line with another time form, a rule that is not `<guard>/<rule>` or a quote with no words is damaged, and is fixed by hand. The quote is printed nowhere and is in no result.
+
+Limits that are accepted:
+- The review needs the main profile (`.claude`) and its log: the state folder is under it, so in a home with the worker profile only it counts as a profile with no history and nothing is asked.
+- A `retire` is judged by the dates of the commits. A rule removed and put back before the answer but received after it, or a branch older than the rule that edits the README, can keep the answer or end it.
+
+Test: `node --test tools/daily/rule-review.test.mjs` (scratch checkouts with a git history of their own and scratch homes; the last tests run the shipped table, runner and start hook on a scratch home).
+
+## Report results
+`report-results.mjs` writes the schedule results of the weekly report (`F13`), the general report (`F14`) and the surprise audit (`F42`) when they end. `metrics.mjs week` and `surprise-audit.mjs sample` load it, from the Kaizen checkout only; the results go to the state folder of the user home. The runner starts none of the three.
+
+Only the scheduled run writes: `week` with none of `--from`, `--to`, `--split`; `sample` with none of `--item`, `--dry-run`, `--replay`, `--date`. Every other run and command writes nothing.
+- A run that ends with an error, or throws, is `failed` and the summary holds only its exit number (for the audit, an exit other than 0 and 4). The output and the exit of the command do not change. A command line of the audit that is wrong before the command is known (an unknown option, or one with its value missing) writes nothing; `week` with an unknown option is a weekly run that ended with exit 1.
+- Weekly report: `ok` names the `.md` file.
+- General report: a weekly run that ended with 0 also runs `factory-report` over each folder of the items root that is named `NNN - Name` and has a `STATUS.md`, with `--as-of` the end of the weekly window, `--split` its start and `--config` when given, into `GENERAL-REPORT-<date>.md` beside the weekly file. It reads the session history of the default Claude home, whatever `--claude-home` said. With no such folder, or a report that fails, `F14` is `failed`, the error goes to stderr and the exit of `week` stays 0. When the weekly run failed, `F14` is `failed` too.
+- Surprise audit: `ok` for exit 0, also with nothing to sample (the summary has the number of closed tasks); `found` for exit 4, with the ids of the promises under their threshold and the path of the report. A later audit with nothing to sample is `ok` and clears an earlier `found`; the report of that one stays.
+- A result that cannot be written is one line on stderr, `schedule result <id> not written: <code>`, and changes no exit. The same holds when `checks/schedule.mjs` is missing or cannot be loaded: the report is made as usual.
+
+Test: `node --test tools/daily/report-results.test.mjs` (real commands, scratch homes and made-up items).
 
 ## Run line
 Every run leaves one line in `<home>/.claude/kaizen/logs/runs.jsonl`, component `daily`: `ms`, `verdict` (`ok`, `failed`, `nothing-due`, `already-running`, `low-memory`, `memory-unknown`, `left-running`, `usage`, `error`) and `jobs` (`id`, `status`, `ms`).

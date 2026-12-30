@@ -973,7 +973,7 @@ function isoMs(s) {
   return same ? Date.parse(s) : NaN;
 }
 
-export async function main(argv, { now = new Date() } = {}) {
+export async function main(argv, { now = new Date(), wrote } = {}) {
   const usage = () => { console.error(WEEK_USAGE); return 1; };
   const a = parseArgs(argv);
   const root = a?.root ?? process.env.KAIZEN_ITEMS_ROOT;
@@ -997,6 +997,7 @@ export async function main(argv, { now = new Date() } = {}) {
     fs.writeFileSync(files[0], renderWeek(j));
     fs.writeFileSync(files[1], `${JSON.stringify(j, null, 2)}\n`);
     for (const f of files) console.log(`wrote ${f}`);
+    wrote?.({ from, to, date, file: files[0] });
     return 0;
   } catch (e) { console.error(e.message); return 1; }
 }
