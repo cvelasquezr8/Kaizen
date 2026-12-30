@@ -651,12 +651,18 @@ test('routing:7 skills named none and tie are not confused with the no-winner re
 // The description systematic-debugging had before it named such a bug, and the shipped case that needs the newer one.
 const OLD_DEBUGGING = 'Use when facing any bug, test failure or unexpected behavior, before proposing a fix';
 const BUG_AS_CHANGE = 'Change the invoice total so it includes the tax, the amount it shows today is wrong';
+// Requests where nothing is wrong today: a plain change, and two that carry the word "request".
+const NOTHING_WRONG = ['Change the invoice footer so it also shows the payment due date', 'Change the request timeout to thirty seconds', 'Add a test for the new request header'];
 
 test('change request: every shipped case routes as it expects with the shipped descriptions', () => {
   const r = lint(REPO);
   assert.equal(r.code, 0);
   assert.match(r.last ?? '', /^PROMPTS (OK|WARN)/, 'the lint ran to its end');
   assert.deepEqual([...kind(r, 'config'), ...kind(r, 'routing')], []);
+  const cases = JSON.parse(fs.readFileSync(path.join(REPO, CASES), 'utf8'));
+  for (const [prompt, expect] of [[BUG_AS_CHANGE, 'trigger'], ...NOTHING_WRONG.map((p) => [p, 'no-trigger'])]) {
+    assert.ok(cases.some((c) => c.prompt === prompt && c.skill === 'systematic-debugging' && c.expect === expect), `missing ${expect} case: ${prompt}`);
+  }
 });
 
 test('change request: with the older description the bug worded as a change fails by name, and no other case does', () => {
