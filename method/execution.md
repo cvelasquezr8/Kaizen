@@ -65,3 +65,4 @@ Only on the owner's order: `/hub-worker`, `/hub-paralelo` or `/hub-orquestador` 
 - (guidance) Relay a worker's or tool's blocking choice to the owner as a whole: why input is needed, every group header and question in order, every option label and description, the selection mode and the allowed answer syntax. Never summarize, reorder, merge or pick one.
 - Then stop: do no work that depends on the choice until a valid answer arrives.
 - Accept only an answer inside the choice's allowed set. On an invalid answer, present the whole choice again and wait.
+- Decision queue kinds: skill `decision-challenge`.
