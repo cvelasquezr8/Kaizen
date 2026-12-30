@@ -10,6 +10,9 @@
 // says `Task type: bugfix`, `simplify` when a changed file is not docs or config. A missing one leaves one decision line for each agent and
 // rule in a session; in log mode that is all, in enforce mode it is also an error of the report, with the same single retry. When the
 // modes or the rules cannot be read, neither is asked and a stderr line says so.
+// The changed files are what git shows at or under a claim, plus the written files that files_changed leaves out; a claim with nothing under
+// it, or every claim when git is not asked, is read as written (asWritten). The mark of a decision line is saved before the line is written,
+// so a line is never written twice, and one that cannot be written is not tried again.
 // Attest: W = files the worker wrote with an editing tool (written-repos.mjs), R = the repos of the cwd and of W's folders, D = the paths `git status`
 // shows changed in R. A claim in files_changed that git shows unchanged (a folder claim needs a change under it) is an error, and so is a file in W and D
 // that no claim names exactly and no scratch entry names. Only W and D together are attributed to the worker: D also holds other sessions' changes.
@@ -17,7 +20,8 @@
 // files_changed passes. When git or the transcript cannot be read, or the time budget is spent, the attest is skipped (could-not-check) and the parse
 // verdict is still answered.
 // Counters and the marks of the decision lines live in the guard state of the session (withState), keys `worker-report:*` only. One run
-// line (logs/runs.jsonl) per call, on exit: verdict, attest, errors (a count). It never holds report text or paths.
+// line (logs/runs.jsonl) per call, on exit: verdict, attest, errors (a count) and, when a line lacked, lacks (the rules). It never holds report
+// text or paths.
 // Environment: KAIZEN_WORKER_REPORT_BUDGET_MS replaces the 45 s budget (tests); KAIZEN_WORKER_REPORT_GIT, a JSON argv that replaces `git`, is read
 // only when KAIZEN_GUARD_TEST=1 (tests).
 import fs from 'node:fs';
@@ -33,6 +37,7 @@ const MAX_BLOCKS = 5; // blocks per session
 const MAX_LISTED = 10;
 const MAX_ERROR_CHARS = 300;
 const SYSTEM_ERRORS = 3;
+const MARK_WAIT_MS = 300; // a line that only records must not hold the stop for a locked state
 const BLOCKS = 'worker-report:blocks';
 const BUGFIX = /^Task type: bugfix\.?[ \t]*\r?$/im;
 const agentKey = (id) => `worker-report:agent:${id}`;
@@ -42,7 +47,8 @@ let input;
 let verdict = 'error';
 let attest = 'not-run';
 let errorCount = 0;
-process.on('exit', () => logRun('worker-report', { session: input?.session_id, toolUseId: null, ms: Math.round(performance.now()), verdict, attest, errors: errorCount }));
+let lacks = [];
+process.on('exit', () => logRun('worker-report', { session: input?.session_id, toolUseId: null, ms: Math.round(performance.now()), verdict, attest, errors: errorCount, ...(lacks.length ? { lacks } : {}) }));
 
 class CouldNotCheck extends Error {}
 const slash = (p) => p.replaceAll('\\', '/');
@@ -170,33 +176,61 @@ function attestFiles(report, cwd, transcript) {
     }
     const norm = (s) => sameDir(slash(s));
     const scratch = norm(String(report.fields.scratch ?? ''));
+    const leftOut = [];
     for (const [file, rel] of changed) {
       if (!wrote.edited.has(file) || claims.some(({ paths }) => paths.includes(file))) continue;
-      if (![rel, path.resolve(topOf.get(file), rel)].some((form) => mentions(scratch, norm(form)))) errors.push(`wrote ${slash(rel)} but files_changed does not list it`);
+      if (![rel, path.resolve(topOf.get(file), rel)].some((form) => mentions(scratch, norm(form)))) {
+        errors.push(`wrote ${slash(rel)} but files_changed does not list it`);
+        leftOut.push(rel);
+      }
     }
-    // What each claim changed, as git shows it; a claim with no change at or under it stands as written.
-    const files = claims.flatMap(({ claim, paths }) => {
-      const found = [...changed].filter(([file]) => paths.some((p) => under(file, p))).map(([, rel]) => rel);
-      return found.length ? found : [claim];
-    });
-    return { errors, state: errors.length ? 'failed' : 'ok', files };
+    return { errors, state: errors.length ? 'failed' : 'ok', files: [...filesOf(changed, claims, listed), ...leftOut] };
   } catch (e) {
     if (e instanceof CouldNotCheck) return { errors: [], state: 'could-not-check' };
     throw e;
   }
 }
 
-// The claims of files_changed as written, for a report git was not asked about. A folder names no file, so it is left out.
-const claimsAsWritten = (report) => (report.fields.files_changed ?? [])
-  .filter((line) => line !== 'none')
-  .map((line) => slash(line.split(' - ')[0].replaceAll('`', '').trim()))
-  .filter((claim) => claim && !claim.endsWith('/'));
+// A line of files_changed read as written: the shortest leading part, cut at " - ", that ends in an extension, or no file. A part that ends
+// in a slash is a folder, and neither a folder nor a name with no extension counts.
+function asWritten(line) {
+  const parts = line.split(' - ');
+  for (let n = 1; n <= Math.max(1, parts.length - 1); n++) {
+    const part = slash(parts.slice(0, n).join(' - ').replaceAll('`', '').trim());
+    if (part.endsWith('/')) break;
+    if (/[^/]\.[^./\s]+$/.test(part)) return [part];
+  }
+  return [];
+}
 
-// A cause starts with one place, `<path>:<line>`, backticks allowed around it, and a reason follows. The path holds a dot or a slash.
+// The changed files of the claims: what git shows at or under one, and each claim with nothing there as written. One walk over the changed
+// files, each up its folders, so many claims over many files cost no more.
+function filesOf(changed, claims, lines) {
+  const claimed = new Set(claims.flatMap(({ paths }) => paths));
+  const used = new Set();
+  const files = [];
+  for (const [file, rel] of changed) {
+    let counts = false;
+    for (let p = file; ; p = path.dirname(p)) {
+      if (claimed.has(p)) { used.add(p); counts = true; }
+      if (path.dirname(p) === p) break;
+    }
+    if (counts) files.push(rel);
+  }
+  claims.forEach(({ paths }, i) => { if (!paths.some((p) => used.has(p))) files.push(...asWritten(lines[i])); });
+  return files;
+}
+
+// A cause holds a place, `<path>:<line>` or `<path>:<line>-<line>` with a dot or a slash in the path, and after it a word with letters that is
+// no place. Backticks count for nothing.
+function isPlace(word) {
+  const found = /^(.*):\d+(?:-\d+)?[^\p{L}\p{N}]*$/u.exec(word);
+  return !!found && /[./\\]/.test(found[1]);
+}
 function hasCause(value) {
-  const span = value.startsWith('`') ? readSpan(value) : null;
-  const place = span ? /^(.+):\d+$/.exec(span.command) : /^(\S+):\d+(?!\w)/.exec(value);
-  return !!place && /[./\\]/.test(place[1]) && /\p{L}/u.test(span ? span.rest : value.slice(place[0].length));
+  const words = value.replaceAll('`', '').split(/\s+/);
+  const first = words.findIndex(isPlace);
+  return first >= 0 && words.slice(first + 1).some((word) => /\p{L}/u.test(word) && !isPlace(word));
 }
 
 // The lines a done report owes and lacks, as { rule, enforced, error, reason }. `changed` is undefined when git was not asked.
@@ -211,11 +245,11 @@ async function missingLines(report, brief, changed, agent) {
     const miss = (rule, fn, what, error) => missing.push({ rule, enforced: modeOf(rule) === 'enforce', error, reason: `${fn}: worker ${shellWord(agent)} ${what}` });
     if (BUGFIX.test(brief ?? '') && !hasCause(report.fields.cause ?? '')) {
       miss('cause', 'F30', 'reported a bugfix with no cause that names a path, a line and a reason',
-        'the brief says Task type: bugfix: add "cause: <path>:<line> <reason>" after tdd_evidence');
+        'the brief says Task type: bugfix: add "cause: <path>:<line> <why the bug happens there, in words>" after tdd_evidence');
     }
     if (!report.fields.simplify) {
       const { isDocsOrConfig } = await import('../../tools/risk-tier/risk-tier.mjs');
-      if ((changed?.map(slash) ?? claimsAsWritten(report)).some((file) => !isDocsOrConfig(file))) {
+      if ((changed ?? (report.fields.files_changed ?? []).flatMap(asWritten)).some((file) => !isDocsOrConfig(file))) {
         miss('simplify', 'F31', 'changed code and reported no simplify line',
           'code changed: add "simplify: <what was simplified, or nothing to change>" before skill_resolution');
       }
@@ -229,17 +263,21 @@ async function missingLines(report, brief, changed, agent) {
 
 // One decision line for each agent and rule in a session, marked beside the counters. `sent` says whether a block went out.
 function recordMissing(session, agent, missing, sent) {
-  for (const { rule, enforced, reason } of missing) {
-    try {
-      withState(session, (state) => {
-        const key = `worker-report:line:${rule}:${agent}`;
-        if (state.hits[key]) return;
-        logDecision({ guard: 'worker-report', rule, verdict: enforced && sent ? 'deny' : 'would-deny', reason, session, caller: `worker:${agent}` });
-        state.hits[key] = 1;
-      }, deadline);
-    } catch (e) {
-      note(`a decision line cannot be written: ${e.message}`);
+  if (!missing.length) return;
+  let failure = 'the decision lines cannot be marked';
+  try {
+    const fresh = withState(session, (state) => missing.filter(({ rule }) => {
+      const key = `worker-report:line:${rule}:${agent}`;
+      if (state.hits[key]) return false;
+      state.hits[key] = 1;
+      return true;
+    }), Math.min(Date.now() + MARK_WAIT_MS, deadline));
+    failure = 'a decision line cannot be written';
+    for (const { rule, enforced, reason } of fresh) {
+      logDecision({ guard: 'worker-report', rule, verdict: enforced && sent ? 'deny' : 'would-deny', reason, session, caller: `worker:${agent}` });
     }
+  } catch (e) {
+    note(`${failure}: ${e.message}`);
   }
 }
 
@@ -283,6 +321,7 @@ try {
       }
       const agent = typeof input.agent_id === 'string' && input.agent_id ? input.agent_id : 'unknown';
       const missing = await missingLines(report, brief, changed, agent);
+      lacks = missing.map((m) => m.rule);
       errors.push(...missing.filter((m) => m.enforced).map((m) => m.error));
       errorCount = errors.length;
       verdict = 'pass';

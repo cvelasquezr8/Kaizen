@@ -15,4 +15,4 @@ Reference, never paraphrase. An Item brief holds:
 - Skill paths to load, only those that match the task. Planning advice: about 400 changed lines per task, never a hard cap.
 - "One test suite at a time, never in the background or in parallel."
 - Return format: the `agents/worker.md` report block, as written there (`worker-report` fence, statuses DONE, DONE_WITH_CONCERNS, PARTIAL, BLOCKED, NEEDS_CONTEXT; a human choice is NEEDS_CONTEXT with a closed list of options). Unmet specs go in `summary`. The orchestrator, never the worker, removes scratch.
-Change-lane variant: no feature document, no spec ids. The brief holds the owner's request verbatim, the short plan, `Surface:` lines, acceptance criteria, and the validator command with its `Expected:` line, plus the return format.
+Change-lane variant: no feature document, no spec ids. The brief holds the owner's request verbatim, the short plan, `Surface:` lines, acceptance criteria, and the validator command with its `Expected:` line, the line `Task type: bugfix` when it fixes a bug, plus the return format.
