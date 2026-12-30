@@ -942,6 +942,7 @@ test('the shipped default config is log mode per guard plus the rules with no re
       'codex-guard': { mode: 'enforce' },
       'publish-guard': { mode: 'enforce', rules: { 'local-merge': 'log', suite: 'log' } },
       'quota-guard': { mode: 'log' },
+      'session-check': { mode: 'log', rules: { ...enforced('lesson-ladder', 'memory-fallback', 'skill-eval'), handoff: 'log', archive: 'log' } },
     },
     allow: [],
   });

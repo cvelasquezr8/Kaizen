@@ -119,6 +119,12 @@ const shellResults = [];
 const statusEdits = new Map();
 const lastEditAt = new Map();
 let lastSave = -1;
+// The session rules, asked below of a session with an item; not loaded where they ask nothing.
+let sessionRules, sessionRead, sessionLost;
+if (process.env.KAIZEN_COMPLIANCE !== 'off' && process.env.KAIZEN_ROLE !== 'worker' && input.stop_hook_active !== true) {
+  try { sessionRules = await import('./session-rules.mjs'); sessionRead = sessionRules.sessionFacts(input); }
+  catch (e) { sessionLost = `task-close-check: session rules not loaded: ${String(e?.message ?? 'no reason given').replace(/\s+/g, ' ')}`; }
+}
 // For the close rules: the launches of workers, by call, and the memory calls with those that answered.
 const launches = new Map();
 const memoryCalls = new Map();
@@ -141,6 +147,7 @@ try {
     // An `api-request-blob` entry keeps what was sent to the model: earlier calls and results again, on a later line and with
     // no working folder. Read as entries of their own, they would be second calls and second results.
     if (entry?.type === 'api-request-blob') return;
+    sessionRead?.entry(entry, i + 1);
     startedAt ??= Date.parse(entry?.timestamp) || undefined;
     if (entry?.type === 'system' && entry.subtype === 'stop_hook_summary') { newRuns = []; newEdits = new Set(); }
     if (entry?.attachment?.type === 'hook_additional_context' && (entry.attachment.hookEvent ?? 'Stop') === 'Stop') hookTexts.push(...[entry.attachment.content].flat().filter((t) => typeof t === 'string'));
@@ -951,6 +958,13 @@ if (transcriptError) {
 }
 // Named after every other rule: context for one more turn when nothing is refused, else lines after the refusal.
 const steps = [...await closeStepLines(), ...await approvalStepLines()];
+// The session rules: their refusal blocks with the others.
+if (sessionItems.length && sessionLost) console.error(sessionLost);
+if (sessionItems.length && sessionRead) {
+  const asked = sessionRules.askSession({ facts: sessionRead.facts({ items: sessionItems }), session: judgedAs(false).session });
+  for (const line of asked.lines) console.error(line);
+  blocked.push(...asked.refusals);
+}
 const tell = () => {
   if (steps.length) console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'Stop', additionalContext: steps.join('\n') } }));
 };
