@@ -29,11 +29,12 @@
 // of its ctime and creation time) at the crossing (handoff) or the call (archive) or later, with 2 seconds to its side.
 // Still wrong: a file that another session changes afterwards counts, and on Windows Copy-Item over a file that is there
 // keeps both times, so such a write does not.
-// The rule memory-fallback is due when the memory server did not answer the last save of this session, or is in its last list of
-// failed servers with no answer after it, or when the session listed its deferred tools, made no call of it and the profile has
-// no such server; its proof is a save of tools/memory-fallback that worked after that. With none of this, a last save that
-// answered asks for the notes of that project the fallback holds and the server does not. A fact that is missing or has another
-// shape asks nothing: with no list of the tools, it is not known that none of the server was added.
+// The rule memory-fallback is due when a save of this session was lost as the memory server did not answer, with no save without
+// an error after it, or the server is in its last list of failed servers with no answer after it, or when the session listed its
+// deferred tools, sent no call to it, no server of that name is still connecting and the profile has none; its proof is a save
+// of tools/memory-fallback after that which printed that it saved. With none of this, a last save that answered asks for the
+// notes of that project the fallback holds and the server does not. A fact that is missing or has another shape asks nothing:
+// with no list of the tools, it is not known that none of the server was added.
 //
 // node session-rules.mjs --modes <guard home>...   the mode of each rule in each home
 import fs from 'node:fs';
@@ -54,13 +55,20 @@ const SHELL_TOOLS = ['Bash', 'PowerShell'];
 const HANDOFFS = /handoffs[\\/]/i;
 const MEMORY_SERVER = 'engram';
 const MEMORY_TOOL = `mcp__${MEMORY_SERVER}__`;
-// The texts of a result of the memory server that say it did not answer. A probe has shown this one alone; another text is added
-// when it is seen. An error of the caller is none of them.
-const OUTAGES = ['Connection closed'];
-// The project a save answered with.
-const PROJECT_OF = /"project"\s*:\s*"([^"\\]*)"/;
+// The calls that save what the session did.
+const MEMORY_SAVES = [`${MEMORY_TOOL}mem_save`, `${MEMORY_TOOL}mem_session_summary`];
+// How the error of a call starts when the server did not answer. Each was seen with a made-up server that died in the middle of a
+// session: the first as the result of the call that was out (a server that cannot start is listed with it too), the second as
+// the result of the next call. Another is added when it is seen. The start alone counts, as an error of the server may quote any
+// text and the harness may add a hint after it; the code the client may write first is left out.
+const OUTAGES = ['Connection closed', `MCP server "${MEMORY_SERVER}" is not connected`];
+const ERROR_CODE = /^MCP error -32000: /;
+// How the error of a call starts that the harness did not send to any server.
+const NOT_SENT = '<tool_use_error>';
 // A save of the file fallback: its command right after the name of the tool, on one line or continued on the next.
 const FALLBACK_SAVE = /memory-fallback\.mjs["']?[\s\\`]+save(?![\w-])/;
+// The line it prints once the note is written. A command that only names the tool prints none.
+const FALLBACK_SAVED = /^(?:created|updated) .+\.md\r?$/m;
 // Names are compared with one kind of slash and without regard to letter case.
 const slashed = (text) => text.replace(/[\\/]+/g, '/').toLowerCase();
 // Whether a command holds that name whole: not as the start of a longer file name, nor after a folder whose name only ends
@@ -214,7 +222,7 @@ export const RULES = [{
     const inEach = (cause) => items.map(({ dir }) => ({ item: dir, ...cause }));
     if (memory.down || memory.lost) {
       if (!memory.covered) yield* inEach({ key: 'outage', what: 'the memory server did not answer and nothing was saved after it' });
-    } else if (!memory.known && memory.listed) {
+    } else if (!memory.known && memory.listed && !memory.connecting) {
       if (!memory.covered && !hasMemoryServer()) yield* inEach({ key: 'outage', what: 'this profile has no memory server and nothing was saved' });
     } else if (memory.project) {
       const { project } = memory;
@@ -226,7 +234,7 @@ export const RULES = [{
   command: ({ project }) => {
     const tool = `node ${kaizenTool('tools/memory-fallback/memory-fallback.mjs')}`;
     return project
-      ? `${tool} pending --project ${project}, save each one with mem_save, then ${tool} carried <id> --project ${project} --as <memory id>`
+      ? `${tool} pending --project ${project}, save each one with mem_save, then ${tool} carried <id> --project ${project} --version <version> --as <memory id>`
       : `${tool} save --project <project> --title "<title>" --type <type> --content "<what was decided and done>"`;
   },
 }];
@@ -274,33 +282,44 @@ function readWrites(seen, entry) {
   }
 }
 
-// The text of a result of a tool, given as the content itself or as blocks.
-const resultText = (content) => (Array.isArray(content) ? content.map((block) => block?.text ?? '').join('\n') : String(content ?? ''));
+// The text of a result of a tool, given as the content itself or as blocks. A part of another shape has none.
+const textOfPart = (part) => [part, part?.text].find((text) => typeof text === 'string') ?? '';
+const resultText = (content) => [content].flat().map(textOfPart).join('\n');
 // A project name as the folders of the fallback have it.
-const canonical = (name) => name?.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || undefined;
+const canonical = (name) => name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || undefined;
+// The project a save answered with: the field of the answer itself, never one of a record inside it.
+function projectOf(text) {
+  try {
+    const { project } = JSON.parse(text);
+    if (typeof project === 'string') return canonical(project);
+  } catch { /* an answer of another shape names none */ }
+}
+const namesServer = (name) => typeof name === 'string' && name.includes(MEMORY_SERVER);
 
 // What one entry tells of the memory server, kept in seen.memory:
-//   listed   a list of the deferred tools was read
-//   known    a call of the server was made, an added tool name holds its name or a list named it as failed
-//   down     the last list of failed servers names it, and no call was answered after it
-//   lost     the last save failed as the server did not answer
-//   project  the project the last save answered with
-//   covered  a save of the fallback worked after that save failed or that list
-//   calls    the calls of the server and of the fallback that wait for their result, by id
+//   listed      a list of the deferred tools was read
+//   known       a call was sent to the server, an added tool name holds its name or a list named it as failed
+//   connecting  the last list of servers still connecting holds its name
+//   down        the last list of failed servers names it, and no call was answered after it
+//   lost        a save failed as the server did not answer, and no save without an error came after it
+//   project     the project the last save answered with
+//   covered     a save of the fallback worked after that save failed or that list
+//   calls       the calls of the server and of the fallback that wait for their result, by id
 function readMemory(seen, entry) {
   const memory = (seen.memory ??= { calls: new Map() });
   const change = entry?.type === 'attachment' && entry.attachment?.type === 'deferred_tools_delta' ? entry.attachment : {};
   if (Array.isArray(change.addedNames)) memory.listed = true;
   // A plugin install names the tools of the server otherwise: any added name that holds its name makes it known. Only the cause
   // of a profile with no server reads that; a call counts by the exact prefix.
-  if (Array.isArray(change.addedNames) && change.addedNames.some((name) => String(name).includes(MEMORY_SERVER))) memory.known = true;
+  if (Array.isArray(change.addedNames) && change.addedNames.some(namesServer)) memory.known = true;
+  if (Array.isArray(change.pendingMcpServers)) memory.connecting = change.pendingMcpServers.some(namesServer);
   // An entry with no list says nothing of the servers.
   if (Array.isArray(change.failedMcpServers)) {
     const down = change.failedMcpServers.some((server) => server?.name === MEMORY_SERVER);
     if (down) {
       memory.known = true;
-      // A later list repeats a server that is still down: it is the same outage.
-      if (!memory.down) memory.covered = false;
+      // A later list repeats a server that is still down, or names the one that lost a save: it is the same outage.
+      if (!memory.down && !memory.lost) memory.covered = false;
     }
     memory.down = down;
   }
@@ -308,26 +327,33 @@ function readMemory(seen, entry) {
   if (!Array.isArray(content)) return;
   for (const item of content) {
     if (item?.type === 'tool_use') {
-      if (String(item.name).startsWith(MEMORY_TOOL)) {
-        memory.known = true;
-        memory.calls.set(item.id, item.name === `${MEMORY_TOOL}mem_save` ? 'save' : 'call');
-      } else if (SHELL_TOOLS.includes(item.name) && FALLBACK_SAVE.test(item.input?.command)) memory.calls.set(item.id, 'fallback');
+      const command = item.input?.command;
+      if (MEMORY_SAVES.includes(item.name)) memory.calls.set(item.id, 'save');
+      else if (typeof item.name === 'string' && item.name.startsWith(MEMORY_TOOL)) memory.calls.set(item.id, 'call');
+      else if (SHELL_TOOLS.includes(item.name) && typeof command === 'string' && FALLBACK_SAVE.test(command)) memory.calls.set(item.id, 'fallback');
     }
     const kind = item?.type === 'tool_result' ? memory.calls.get(item.tool_use_id) : undefined;
     if (!kind) continue;
     memory.calls.delete(item.tool_use_id);
+    const text = resultText(item.content);
     if (kind === 'fallback') {
-      if (!item.is_error) memory.covered = true;
+      if (!item.is_error && FALLBACK_SAVED.test(text)) memory.covered = true;
       continue;
     }
-    const text = resultText(item.content);
-    const lost = Boolean(item.is_error) && OUTAGES.some((outage) => text.includes(outage));
-    // A refusal of the server is an answer of it; the error of the harness for a tool it does not have is not.
-    if (!lost && !(item.is_error && text.startsWith('<tool_use_error>'))) memory.down = false;
+    if (kind === 'save') memory.project = item.is_error ? undefined : projectOf(text);
+    // No server was asked: what is known of it stays, a lost save too.
+    if (item.is_error && text.startsWith(NOT_SENT)) continue;
+    memory.known = true;
+    const said = text.replace(ERROR_CODE, '');
+    const lost = Boolean(item.is_error) && OUTAGES.some((outage) => said.startsWith(outage));
+    // A refusal of the server is an answer of it.
+    if (!lost) memory.down = false;
     if (kind !== 'save') continue;
-    memory.lost = lost;
-    if (lost) memory.covered = false;
-    memory.project = item.is_error ? undefined : canonical(PROJECT_OF.exec(text)?.[1]);
+    // Any other save with an error saved nothing: only one without clears a lost save.
+    if (lost) {
+      memory.lost = true;
+      memory.covered = false;
+    } else if (!item.is_error) memory.lost = false;
   }
 }
 

@@ -424,6 +424,9 @@ const saved = (m, project, title, ...more) => {
   return /^(?:created|updated) (.*)\.md$/m.exec(r.out)[1];
 };
 const linesOf = (out) => out.split(/\r?\n/).filter(Boolean);
+// The lines of pending without their version, and the version of one note.
+const listed = (out) => linesOf(out).map((line) => line.replace(/\t[0-9a-f]{12}\t/, '\t'));
+const versionOf = (m, project, id) => linesOf(m.run('pending', '--project', project).out).map((line) => line.split('\t')).find((parts) => parts[1] === id || parts[1] === JSON.stringify(id))[2];
 
 test('outage: pending lists the notes that are not carried, of one project and of all, with their count', (t) => {
   const m = mem(t);
@@ -441,12 +444,28 @@ test('outage: pending lists the notes that are not carried, of one project and o
   fs.writeFileSync(path.join(m.root, 'stray.md'), 'x');
   const one = m.run('pending', '--project', 'p1');
   assert.equal(one.code, 0, one.err);
-  assert.deepEqual(linesOf(one.out), [`p1\t${alpha}\tAlpha: one`, 'PENDING 1']);
+  assert.match(one.out, /^p1\t\S+\t[0-9a-f]{12}\tAlpha: one\n/);
+  assert.deepEqual(listed(one.out), [`p1\t${alpha}\tAlpha: one`, 'PENDING 1']);
   const all = m.run('pending');
   assert.equal(all.code, 0, all.err);
-  assert.deepEqual(linesOf(all.out), [`p1\t${alpha}\tAlpha: one`, `p2\t${beta}\tBeta`, 'PENDING 2']);
+  assert.deepEqual(listed(all.out), [`p1\t${alpha}\tAlpha: one`, `p2\t${beta}\tBeta`, 'PENDING 2']);
   none('--project', 'p3');
   assert.equal(m.run('pending', '--project', '../p1').code, 2);
+
+  // A file with no frontmatter is no note: it is named and not counted. A title loses its control characters, and a name that
+  // is no plain id is printed as a JSON string, there and among the notes.
+  const p4 = path.join(m.root, 'p4');
+  fs.mkdirSync(p4);
+  fs.writeFileSync(path.join(p4, 'README.md'), 'what this folder is\n');
+  fs.writeFileSync(path.join(p4, 'broken.md'), ' ---\ntitle: a header that broke\n---\n');
+  const noNotes = 'no note: "README"\nno note: broken\n';
+  assert.equal(m.run('pending', '--project', 'p4').out, `${noNotes}no pending notes\n`);
+  fs.writeFileSync(path.join(p4, 'My Plan.md'), '---\ntitle: a\x1b[31mb\tc\n---\n');
+  assert.deepEqual(listed(m.run('pending', '--project', 'p4').out), ['p4\t"My Plan"\ta [31mb c', ...linesOf(noNotes), 'PENDING 1']);
+  // A name given by hand is taken as the folder holds it.
+  const r = m.run('carried', 'My Plan', '--project', 'p4', '--version', versionOf(m, 'p4', 'My Plan'), '--as', '7');
+  assert.equal(r.code, 0, r.err);
+  assert.equal(m.run('pending', '--project', 'p4').out, `${noNotes}no pending notes\n`);
 });
 
 test('outage: carried takes a note off the pending list, keeps the rest of its file byte for byte, and a later save of its key puts it back', (t) => {
@@ -455,10 +474,11 @@ test('outage: carried takes a note off the pending list, keeps the rest of its f
   const id = saved(m, 'p1', 'Plan', '--topic-key', 'odd/x/tasks');
   const file = path.join(dir, `${id}.md`);
   const before = fs.readFileSync(file, 'latin1');
-  const carried = (name, as) => {
-    const r = m.run('carried', name, '--project', 'p1', '--as', as);
+  const carried = (name, as, version = versionOf(m, 'p1', name)) => {
+    const r = m.run('carried', name, '--project', 'p1', '--version', version, '--as', as);
     assert.equal(r.code, 0, r.err);
   };
+  const version = versionOf(m, 'p1', id);
   carried(id, 'obs_42-a');
   const after = fs.readFileSync(file, 'latin1');
   const [added, at] = /\r\ncarried: obs_42-a (\S+)/.exec(after);
@@ -466,8 +486,8 @@ test('outage: carried takes a note off the pending list, keeps the rest of its f
   assert.ok(after.indexOf(added) < after.indexOf('\r\n---\r\n'), 'the line is one of the frontmatter');
   assert.equal(after.replace(added, ''), before);
   assert.equal(m.run('pending').out, 'no pending notes\n');
-  // A second time replaces the line.
-  carried(id, '77');
+  // A second time replaces the line, which is no part of the version.
+  carried(id, '77', version);
   const again = fs.readFileSync(file, 'latin1');
   assert.equal(again.split('\ncarried: ').length, 2);
   assert.match(again, /\ncarried: 77 /);
@@ -475,7 +495,7 @@ test('outage: carried takes a note off the pending list, keeps the rest of its f
 
   // A note edited by hand keeps its line ends, its mark of the encoding and bytes that are no UTF-8. A line of the body that
   // reads like the one of the frontmatter is not it.
-  const text = '---\ntitle: By hand\n---\n\ncarried: no, the body says so \u00e9\n';
+  const text = '---\ntitle: By hand\n---\n\ncarried: no, the body says so \u00e9\n---\n\nafter a rule\n';
   const forms = {
     lf: Buffer.from(text, 'latin1'),
     bom: Buffer.concat([Buffer.from([0xEF, 0xBB, 0xBF]), Buffer.from(text.replaceAll('\n', '\r\n'), 'latin1')]),
@@ -484,6 +504,11 @@ test('outage: carried takes a note off the pending list, keeps the rest of its f
   };
   for (const [name, bytes] of Object.entries(forms)) fs.writeFileSync(path.join(dir, `${name}.md`), bytes);
   assert.equal(linesOf(m.run('pending').out).at(-1), 'PENDING 4');
+  // The line that ends the frontmatter may have more after its dashes.
+  for (const [name, end] of [['blank', '--- '], ['dashes', '----']]) {
+    forms[name] = Buffer.from(text.replace('hand\n---', `hand\n${end}`), 'latin1');
+    fs.writeFileSync(path.join(dir, `${name}.md`), forms[name]);
+  }
   for (const [name, bytes] of Object.entries(forms)) {
     carried(name, '5');
     const wide = name.startsWith('utf16');
@@ -491,12 +516,44 @@ test('outage: carried takes a note off the pending list, keeps the rest of its f
     const now = decode(fs.readFileSync(path.join(dir, `${name}.md`)));
     const [line] = /\r?\ncarried: 5 \S+/.exec(now);
     assert.equal(line.startsWith('\r\n'), name === 'bom', name);
+    assert.ok(now.indexOf(line) < now.indexOf('\n---'), `${name}: the line is one of the frontmatter`);
     assert.equal(now.replace(line, ''), decode(bytes), name);
   }
   assert.equal(m.run('pending').out, 'no pending notes\n');
 
   assert.equal(saved(m, 'p1', 'Plan', '--topic-key', 'odd/x/tasks'), id);
-  assert.deepEqual(linesOf(m.run('pending').out), [`p1\t${id}\tPlan`, 'PENDING 1']);
+  assert.deepEqual(listed(m.run('pending').out), [`p1\t${id}\tPlan`, 'PENDING 1']);
+
+  // A note saved or edited after pending listed it, or while carried runs, holds a text nobody carried: refused, and it stays.
+  const other = saved(m, 'p3', 'Race', '--topic-key', 'a/b');
+  const raced = path.join(m.root, 'p3', `${other}.md`);
+  const save = (content) => ['save', '--project', 'p3', '--title', 'Race', '--type', 'note', '--topic-key', 'a/b', '--content', content];
+  const args = () => ['carried', other, '--project', 'p3', '--version', versionOf(m, 'p3', other), '--as', '7'];
+  const refused = (r, holds) => {
+    assert.equal(r.code, 1, r.err);
+    assert.equal(r.err, `not carried: ${other} is not at that version; list it again with pending\n`);
+    assert.equal(r.out, '');
+    assert.match(fs.readFileSync(raced, 'utf8'), holds);
+    assert.equal(linesOf(m.run('pending', '--project', 'p3').out).at(-1), 'PENDING 1');
+    assert.deepEqual(files(path.dirname(raced)), [`${other}.md`]);
+  };
+  let stale = args();
+  assert.equal(m.run(...save('saved since')).code, 0);
+  refused(m.run(...stale), /\nsaved since\r\n/);
+  // A hand edit keeps the date, and a line of the frontmatter the tool does not read is part of the note too.
+  stale = args();
+  fs.writeFileSync(raced, fs.readFileSync(raced, 'utf8').replace('---\r\n', '---\r\nTags: by hand\r\n'));
+  refused(m.run(...stale), /\nTags: by hand\r\n/);
+  // Another save comes right after carried has read the note, or between two tries of a rename that was refused.
+  for (const [content, code] of [
+    ['after the read', "const read = fs.readFileSync;\nfs.readFileSync = (file, ...rest) => { const bytes = read(file, ...rest); if (!done && String(file).endsWith('.md')) save(); return bytes; };"],
+    ['between two tries', "const rename = fs.renameSync;\nfs.renameSync = (from, to) => { if (done || !String(to).endsWith('.md')) return rename(from, to); save(); throw Object.assign(new Error('held'), { code: 'EBUSY' }); };"],
+  ]) {
+    const preload = path.join(m.dir, 'preload.mjs');
+    fs.writeFileSync(preload, `import fs from 'node:fs';\nimport { spawnSync } from 'node:child_process';\nlet done = false;\nconst save = () => { done = true; spawnSync(process.execPath, ${JSON.stringify([script, ...save(content)])}); };\n${code}\n`);
+    const r = spawnSync(process.execPath, ['--import', pathToFileURL(preload).href, script, ...args()], { encoding: 'utf8', env: m.env });
+    refused({ out: r.stdout, err: r.stderr, code: r.status }, new RegExp(`\\n${content}\\r\\n`));
+  }
 });
 
 test('outage: carried with an unknown note, no memory id, a memory id with a blank or a bad note id changes nothing', (t) => {
@@ -507,15 +564,19 @@ test('outage: carried with an unknown note, no memory id, a memory id with a bla
   fs.writeFileSync(path.join(dir, 'bare.md'), 'only a body\r\n');
   const held = () => files(dir).map((f) => [f, fs.readFileSync(path.join(dir, f), 'latin1')]);
   const before = held();
-  const to = ['--project', 'p1', '--as', '7'];
+  const version = ['--version', versionOf(m, 'p1', id)];
+  const to = ['--project', 'p1', ...version, '--as', '7'];
   for (const [code, said, args] of [
     [1, /^not found: nothing-here$/m, ['nothing-here', ...to]],
-    [1, /^not found: /m, [id, '--project', 'p2', '--as', '7']],
+    [1, /^not found: /m, [id, '--project', 'p2', ...version, '--as', '7']],
+    [1, /^not carried: /m, [id, '--project', 'p1', '--version', '000000000000', '--as', '7']],
+    [2, /missing --version/, [id, '--project', 'p1', '--as', '7']],
     [1, /no frontmatter/, ['bare', ...to]],
-    [2, /missing --as/, [id, '--project', 'p1']],
-    [2, /invalid memory id/, [id, '--project', 'p1', '--as', 'a b']],
-    [2, /invalid memory id/, [id, '--project', 'p1', '--as', '']],
-    [2, /--as needs a value/, [id, '--project', 'p1', '--as']],
+    [2, /missing --as/, [id, '--project', 'p1', ...version]],
+    [2, /invalid memory id/, [id, '--project', 'p1', ...version, '--as', 'a b']],
+    [2, /invalid memory id/, [id, '--project', 'p1', ...version, '--as', 'a;b']],
+    [2, /invalid memory id/, [id, '--project', 'p1', ...version, '--as', '']],
+    [2, /--as needs a value/, [id, '--project', 'p1', ...version, '--as']],
     [2, /invalid id/, [`../p1/${id}`, ...to]],
     [2, /one note id/, to],
     [2, /one note id/, [id, 'bare', ...to]],
@@ -536,6 +597,7 @@ test('outage: a note that cannot be read and a write that fails are exit 1, and 
   const id = saved(m, 'p1', 'Plan');
   const file = path.join(dir, `${id}.md`);
   const before = fs.readFileSync(file);
+  const version = versionOf(m, 'p1', id);
   const failing = (code, ...args) => {
     const preload = path.join(m.dir, 'preload.mjs');
     fs.writeFileSync(preload, `import fs from 'node:fs';\n${code}\n`);
@@ -547,12 +609,13 @@ test('outage: a note that cannot be read and a write that fails are exit 1, and 
     assert.equal(r.out, '');
     assert.match(r.err, said);
   };
-  // The write that stops half way, and the rename that is refused.
+  // The write that stops half way, the second look at the note before the rename, and the rename that is refused.
   for (const code of [
     "const write = fs.writeFileSync;\nfs.writeFileSync = (to, data, options) => { if (!String(to).endsWith('.tmp')) return write(to, data, options); write(to, data.slice(0, 5), options); throw new Error('disk full'); };",
+    "const read = fs.readFileSync;\nlet seen = 0;\nfs.readFileSync = (of, ...rest) => { if (String(of).endsWith('.md') && ++seen === 2) throw new Error('disk full'); return read(of, ...rest); };",
     "fs.renameSync = () => { throw Object.assign(new Error('disk full'), { code: 'ENOSPC' }); };",
   ]) {
-    failed(failing(code, 'carried', id, '--project', 'p1', '--as', '7'), /disk full/);
+    failed(failing(code, 'carried', id, '--project', 'p1', '--version', version, '--as', '7'), /disk full/);
     assert.deepEqual(files(dir), [`${id}.md`]);
     assert.deepEqual(fs.readFileSync(file), before);
   }
@@ -560,10 +623,11 @@ test('outage: a note that cannot be read and a write that fails are exit 1, and 
 
   // A folder where a note should be cannot be read as one.
   fs.mkdirSync(path.join(dir, 'held.md'));
-  for (const args of [['pending'], ['pending', '--project', 'p1'], ['carried', 'held', '--project', 'p1', '--as', '7']]) failed(m.run(...args), /cannot read p1\/held\.md: /);
+  for (const args of [['pending'], ['pending', '--project', 'p1'], ['carried', 'held', '--project', 'p1', '--version', version, '--as', '7']]) failed(m.run(...args), /cannot read p1\/held\.md: /);
   // Nor is a project folder or a root that cannot be listed one with no notes.
   fs.writeFileSync(path.join(m.root, 'p2'), 'a file');
   failed(m.run('pending', '--project', 'p2'), /^error: /);
+  failed(m.run('carried', 'held', '--project', 'p2', '--version', version, '--as', '7'), /^error: /);
   m.env.KAIZEN_MEMORY_DIR = path.join(m.root, 'p2');
   failed(m.run('pending'), /^error: /);
 });

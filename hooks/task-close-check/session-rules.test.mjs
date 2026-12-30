@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { sensitiveKind } from '../lib/path-policy.mjs';
-import { askSession, sessionModes } from './session-rules.mjs';
+import { askSession, sessionFacts, sessionModes } from './session-rules.mjs';
 
 const repo = fileURLToPath(new URL('../..', import.meta.url));
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-session-rules-'));
@@ -1148,12 +1148,16 @@ const blocks = (text) => [{ type: 'text', text }];
 const memSave = (project = 'workspace') => answered('mcp__engram__mem_save', { title: 'x' }, blocks(JSON.stringify({ id: 7, project, result: 'Memory saved: "x"' })));
 const memFail = (why, name = 'mcp__engram__mem_save') => answered(name, { title: 'x' }, why, true);
 const lost = () => memFail('MCP error -32000: Connection closed');
+const SUMMARY = 'mcp__engram__mem_session_summary';
+const NOT_CONNECTED = 'MCP server "engram" is not connected';
 const NO_TOOL = '<tool_use_error>Error: No such tool available: mcp__engram__mem_save</tool_use_error>';
-const fallbackSave = (command = `node "${FALLBACK}" save --project workspace --title t --type note --content c`, { failed, tool = 'Bash' } = {}) => answered(tool, { command }, failed ? 'Exit code 2' : 'created t.md', failed);
-// A change of the deferred tools: the names it adds, and the list of the servers that failed when it has one.
-const toolList = ({ failed, added = ['mcp__other__read'] } = {}) => JSON.stringify({
+const REFUSED = "The user doesn't want to proceed with this tool use. The tool use was rejected.";
+const fallbackSave = (command = `node "${FALLBACK}" save --project workspace --title t --type note --content c`, { failed, tool = 'Bash', shown = 'created t.md' } = {}) => answered(tool, { command }, failed ? 'Exit code 2' : shown, failed);
+// A change of the deferred tools: the names it adds, the servers still connecting and the list of those that failed when it
+// has one.
+const toolList = ({ failed, added = ['mcp__other__read'], connecting } = {}) => JSON.stringify({
   type: 'attachment',
-  attachment: { type: 'deferred_tools_delta', addedNames: added, ...(failed && { failedMcpServers: failed.map((name) => ({ name, errorCode: 'ENOENT', error: 'spawn failed' })) }) },
+  attachment: { type: 'deferred_tools_delta', addedNames: added, ...(connecting && { pendingMcpServers: connecting }), ...(failed && { failedMcpServers: failed.map((name) => ({ name, errorCode: 'ENOENT', error: 'spawn failed' })) }) },
 });
 const DOWN = () => toolList({ failed: ['engram'] });
 
@@ -1200,6 +1204,12 @@ test('outage: a save that failed with an outage text asks for a fallback note wi
   assert.deepEqual(w.made(), [`deny memory-fallback ${ALPHA} outage`]);
   assert.equal(w.decisions()[0].serves, 'F64');
   silent(w.stop(lines));
+  // One line for each item of the session.
+  const two = make();
+  two.item('002 - Beta');
+  const both = two.stop(lines);
+  ran(both, 2);
+  assert.deepEqual(stderrLines(both), [outageLine(), outageLine().replace(ALPHA, '002 - Beta')]);
   // With no KAIZEN_ROOT the line says where the tool is in Kaizen. The text of a result may be the content itself.
   const unset = make().stop(memFail('Connection closed'), { env: { KAIZEN_ROOT: '' } });
   ran(unset, 2);
@@ -1210,8 +1220,24 @@ test('outage: a failed save followed by one that answered or by a fallback save 
   const { quiet, asks } = memoryWorlds(t);
   quiet('a save that answered', [...lost(), ...memSave()]);
   quiet('a fallback save', [...lost(), ...fallbackSave()]);
-  quiet('by PowerShell', [...lost(), ...fallbackSave(`node '${FALLBACK}' save --project workspace`, { tool: 'PowerShell' })]);
-  quiet('over two lines', [...lost(), ...fallbackSave(`node ${FALLBACK} \\\n  save --project workspace`)]);
+  quiet('by PowerShell', [...lost(), ...fallbackSave(`node '${FALLBACK}' save --project workspace --title t --type note --content c`, { tool: 'PowerShell' })]);
+  quiet('over two lines', [...lost(), ...fallbackSave(`node ${FALLBACK} \\\n  save --project workspace --title t --type note --content c`)]);
+  quiet('one that wrote over a note, among other output', [...lost(), ...fallbackSave(undefined, { shown: 'x\r\nupdated my-plan.md\r\ndone' })]);
+  // The proof is the line the tool prints, not the command that names it.
+  asks('the command printed', [...lost(), ...fallbackSave(`echo "node ${FALLBACK} save --project workspace"`, { shown: `node ${FALLBACK} save --project workspace` })]);
+  asks('the command searched', [...lost(), ...fallbackSave('grep -rn "memory-fallback.mjs save" docs', { shown: 'docs/a.md:3: node memory-fallback.mjs save' })]);
+  asks('a refusal hidden by a pipe', [...lost(), ...fallbackSave(undefined, { shown: 'missing --type' })]);
+  // A summary saves too, on both sides.
+  quiet('a summary that answered', [...lost(), ...answered(SUMMARY, { content: 'x' }, blocks('{"project":"workspace"}'))]);
+  asks('a summary that failed', memFail('Connection closed', SUMMARY));
+  // Only a save with no error clears a lost one: a retry that no server answered, or that was refused, saved nothing, and nor
+  // did a search. A fallback save after it is still the proof.
+  for (const why of [NOT_CONNECTED, NO_TOOL, REFUSED]) {
+    asks(`a retry: ${why}`, [...lost(), ...memFail(why)]);
+    quiet(`a retry, then a fallback save: ${why}`, [...lost(), ...memFail(why), ...fallbackSave()]);
+  }
+  quiet('a tool that is gone after the fallback save', [...lost(), ...fallbackSave(), ...memFail(NO_TOOL)]);
+  asks('a search that answered', [...lost(), ...answered('mcp__engram__mem_search', { query: 'x' }, blocks('[]'))]);
   asks('one that failed', [...lost(), ...fallbackSave(undefined, { failed: true })]);
   asks('one with no result', [...lost(), fallbackSave()[0]]);
   asks('one before the failed save', [...fallbackSave(), ...lost()]);
@@ -1225,6 +1251,9 @@ test('outage: the server in the last failed list asks, and not one gone from it,
   asks('an entry with no list says nothing', [toolList({ failed: ['other', 'engram'] }), toolList()]);
   asks('a save that answered before the list', [...memSave(), DOWN()]);
   asks('a call that no server answered', [DOWN(), ...memFail(NO_TOOL)]);
+  for (const why of ['Connection closed', NOT_CONNECTED]) asks(`a later call: ${why}`, [DOWN(), ...memFail(why, 'mcp__engram__mem_search')]);
+  asks('down again after it came back', [DOWN(), ...fallbackSave(), toolList({ failed: [] }), DOWN()]);
+  quiet('a server whose name only starts the same', [toolList({ failed: ['engram-cloud'] })]);
   asks('a fallback save before the list', [...fallbackSave(), DOWN()]);
   quiet('gone from the last list', [DOWN(), toolList({ failed: [] })]);
   quiet('gone, and another one there', [DOWN(), toolList({ failed: ['other'] })]);
@@ -1234,6 +1263,7 @@ test('outage: the server in the last failed list asks, and not one gone from it,
   quiet('a fallback save after the list', [DOWN(), ...fallbackSave()]);
   // A later list repeats a server that is still down: it is the same outage, already saved.
   quiet('the list again after a fallback save', [DOWN(), ...fallbackSave(), DOWN()]);
+  quiet('the list after a failed save and its fallback save', [...lost(), ...fallbackSave(), DOWN()]);
 });
 
 test('outage: no Engram call and a profile with no server asks, not with the server, its tools or a fallback save, and a profile that cannot be read is one line', (t) => {
@@ -1246,6 +1276,19 @@ test('outage: no Engram call and a profile with no server asks, not with the ser
   ran(r, 2);
   assert.deepEqual(stderrLines(r), [outageLine(NO_SERVER)]);
   silent(other.stop([toolList()]));
+  // The server that fails later is the same cause.
+  silent(other.stop([toolList(), DOWN()]));
+  const empty = make({ server: false });
+  fs.writeFileSync(empty.profile, '{}');
+  const bare = empty.stop([toolList()]);
+  ran(bare, 2);
+  assert.deepEqual(stderrLines(bare), [outageLine(NO_SERVER)]);
+  // A call of a tool that is not there was sent to no server.
+  asks('a call of a tool that is not there', [toolList(), ...memFail(NO_TOOL)], none);
+  // A server of the project or of a plugin may still be connecting; the last list says so.
+  for (const name of ['engram', 'plugin:engram:engram']) quiet(`${name} is connecting`, [toolList({ connecting: [name] })], none);
+  asks('no longer connecting', [toolList({ connecting: ['engram'] }), toolList({ connecting: [] })], none);
+  asks('another one is connecting', [toolList({ connecting: ['other'] })], none);
   quiet('the profile has the server', [toolList()]);
   // With no list of the tools it is not known that none of the server was added.
   quiet('no list of the tools', [under(0)], none);
@@ -1284,15 +1327,17 @@ test('outage: an error of the caller is no outage: unknown project, missing text
     quiet(why, memFail(why));
     quiet(`${why}, with no server in the profile`, memFail(why), { server: false });
   }
-  // The last save decides.
-  quiet('an error of the caller after an outage', [...lost(), ...memFail('content is required')]);
+  // The text of an outage counts only at the start: an error of the server may quote any text.
+  for (const why of ['Connection closed', NOT_CONNECTED]) quiet('an error that quotes the text of an outage', memFail(`unknown project: ${why}`));
+  // It saved nothing, so the outage before it stays.
+  asks('an error of the caller after an outage', [...lost(), ...memFail('content is required')]);
   quiet('the text in a result that is no error', answered('mcp__engram__mem_save', { title: 'x' }, blocks('saved: Connection closed')));
   quiet('another call of the server', memFail('Connection closed', 'mcp__engram__mem_search'));
 });
 
 test('outage: pending notes of the project of the last answered save ask with the count and both commands, not carried ones, those of another project or a result with no project', (t) => {
   const { make } = memoryWorlds(t);
-  const carry = (project) => `node ${FALLBACK} pending --project ${project}, save each one with mem_save, then node ${FALLBACK} carried <id> --project ${project} --as <memory id>`;
+  const carry = (project) => `node ${FALLBACK} pending --project ${project}, save each one with mem_save, then node ${FALLBACK} carried <id> --project ${project} --version <version> --as <memory id>`;
   const asked = (w, lines, what, project) => {
     const r = w.stop(lines);
     ran(r, 2);
@@ -1307,7 +1352,11 @@ test('outage: pending notes of the project of the last answered save ask with th
   const two = make();
   two.note('my-work-space', 'a');
   two.note('my-work-space', 'b');
-  asked(two, memSave('My_Work.Space'), '2 notes of the fallback are', 'my-work-space');
+  asked(two, memSave('_My_Work.Space_'), '2 notes of the fallback are', 'my-work-space');
+  // The project is the field of the answer itself, not one of a record inside it.
+  const inner = make();
+  inner.note('workspace', 'a');
+  asked(inner, answered('mcp__engram__mem_save', { title: 'x' }, blocks('{"previous":{"project":"other"},"project":"workspace"}')), '1 note of the fallback is', 'workspace');
 
   const quietWith = (label, build, lines) => {
     const w = make();
@@ -1319,7 +1368,16 @@ test('outage: pending notes of the project of the last answered save ask with th
   quietWith('carried', (w) => {
     const id = w.note('workspace', 'a');
     const tool = path.join(repo, 'tools', 'memory-fallback', 'memory-fallback.mjs');
-    ran(spawnSync(process.execPath, [tool, 'carried', id, '--project', 'workspace', '--as', '7'], { encoding: 'utf8', env: { ...process.env, KAIZEN_MEMORY_DIR: w.memory } }));
+    const run = (...args) => {
+      const r = spawnSync(process.execPath, [tool, ...args, '--project', 'workspace'], { encoding: 'utf8', env: { ...process.env, KAIZEN_MEMORY_DIR: w.memory } });
+      ran(r);
+      return r.stdout;
+    };
+    run('carried', id, '--version', run('pending').split('\t')[2], '--as', '7');
+  }, memSave());
+  quietWith('a file that is no note', (w) => {
+    fs.mkdirSync(path.join(w.memory, 'workspace'), { recursive: true });
+    fs.writeFileSync(path.join(w.memory, 'workspace', 'README.md'), 'what this folder is\n');
   }, memSave());
   quietWith('another project', (w) => w.note('other', 'a'), memSave());
   quietWith('the project of an earlier save', (w) => w.note('other', 'a'), [...memSave('other'), ...memSave()]);
@@ -1338,6 +1396,19 @@ test('outage: a call of a subagent and one copied from another session count for
     asks('no proof by a save', [...lost(), ...marked(memSave(), mark)]);
     asks('no call and no tool of its own', [toolList(), ...marked([...memSave(), toolList({ added: ['mcp__engram__mem_save'] })], mark)], { server: false, what: NO_SERVER });
   }
+
+  // Nor does a value of another shape, and what the other rules read stays.
+  const { make } = memoryWorlds(t);
+  const odd = { toString: 1, valueOf: 1 };
+  for (const lines of [memFail(odd), memFail([{ type: 'text', text: odd }, null]), [toolList({ added: [odd], connecting: [odd], failed: [odd] })]]) {
+    const w = make();
+    silent(w.stop([over(1), ...lines]));
+    assert.deepEqual(w.made(), [`would-deny handoff ${ALPHA} context ${when(1)}`]);
+  }
+  // A call of an odd shape, on the collector alone, as the hook itself takes a command as text.
+  const collector = sessionFacts({});
+  collector.entry({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'a', name: odd }, { type: 'tool_use', id: 'b', name: 'Bash', input: { command: odd } }] } }, 1);
+  assert.ok(collector.facts({}), 'the facts of the session are told');
 });
 
 test('outage: with an outage due the pending notes are not asked, and a fallback folder that cannot be read is one line and no refusal', (t) => {
