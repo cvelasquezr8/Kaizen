@@ -9,9 +9,12 @@
 //   R1 every trigger event in the window needs its own run (same session and tool_use id, or, for runs-session
 //      evidence, a run in the same session after the event and before the next one); each run covers one trigger.
 //   R2 no trigger event: LIVE only when the last run is at most maxAgeDays old (day granularity), else DORMANT.
-//   R3 any recorded failure in the window (guard-budget deny, hook failed or timed out, could-not-check) is BROKEN. A
-//      tripwire could-not-check that only says the cwd is not in a git repo is not one: the live line of the component
-//      and the summary count those runs, and such a row settles an earlier no-verdict of its agent.
+//   R3 any recorded failure in the window (guard-budget deny, hook failed or timed out, could-not-check) is BROKEN. A hook
+//      time-out is none when a run log holds a line of that hook for the same session and call, written from the call up to
+//      15 s after it: the hook had answered and the harness counted it late. The line of the component, whatever its state,
+//      and the summary count those calls. A tripwire could-not-check that only says the cwd is not in a git repo is not a
+//      failure either: the live line of the component and the summary count those runs, and such a row settles an earlier
+//      no-verdict of its agent.
 //   R4 UNKNOWN when evidence cannot be read or parsed, the map entry is missing or the hook number cannot be mapped;
 //      a missing projects folder is not that: it means no transcripts yet (the summary says so).
 //   R5 precedence UNKNOWN, BROKEN, DORMANT, LIVE.   R6 an owner exception hides DORMANT, BROKEN or UNKNOWN until it expires.
@@ -73,6 +76,9 @@ import { profileHomes, projectsOf, scan } from './liveness-scan.mjs';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const DAY = 864e5;
 const GRACE_MS = 600e3; // the longest PreToolUse hook timeout: a call this young may still be waiting for its hooks
+// The shortest time limit a guard has had: a run line written this soon after its call was in time under any limit set in the
+// window, so a time-out reported for that call is the harness counting late.
+const ANSWER_MS = 15e3;
 const HOOK_CMD = /kaizen[\\/]hooks[\\/]([\w-]+)[\\/]/;
 const BY_DESIGN = 'idle-by-design';
 const PASSING = new Set(['OK', 'IDLE', 'IDLE-BY-DESIGN', 'STALE-TRIGGER']); // no failure: never excepted, no owner task
@@ -417,13 +423,25 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
   const superseded = (rows, i) => typeof rows[i].agent === 'string' && rows[i].agent !== '' && rows.slice(i + 1).some((x) => x.agent === rows[i].agent && (x.verdict === 'clean' || x.verdict === 'contaminated' || startedOutside(x)));
   const outside = new Set(); // tripwire rows of runs started outside a git repository, once each
   const outsideNote = (noun) => `${outside.size} ${noun} started outside a git repository`;
+  const late = new Map(); // component id -> its calls whose time-out the hook had answered in time
+  const lateNote = (n) => `${n} ${n === 1 ? 'time-out' : 'time-outs'} answered in time, counted late by the harness`;
+  const calledAt = () => source('calls', () => new Map(events().filter((e) => e.type === 'tool_use').map((e) => [`${e.session}\0${e.id}`, e._t])));
   // R3 sources: guard-budget rows, hook failed or timed out results mapped by hook number, could-not-check verdicts.
   // Every failure that can be read is pushed into out: a source that cannot be opened, a torn line or a hook number that
   // maps to no hook never hides another one. The first such problem is thrown after all sources were read.
-  const failures = (id, spec, out) => {
+  const failures = (id, spec, out, answered) => {
     const [type, name] = split(id);
     let unread = null;
     const part = (fn) => { try { fn(); } catch (e) { unread ??= e; } };
+    // A result is timed when the harness takes it, but the limit runs from the call, so only the hook's own run line says
+    // when it answered. A call that is not in the transcript, or a run log that cannot be read, proves no answer.
+    const answeredInTime = (e) => {
+      const called = calledAt().get(`${e.session}\0${e.id}`);
+      if (e.outcome !== 'timed out' || called === undefined) return false;
+      let found = false;
+      part(() => { found = runLogs().some((l) => l.rows(name).some((r) => r.session === e.session && r.id === e.id && r._t >= called && r._t <= called + ANSWER_MS)); });
+      return found;
+    };
     const readable = (file, i = 0) => {
       const { rows, bad } = lenient(file, i);
       unread ??= bad[0] && inProfile(i, bad[0]);
@@ -448,7 +466,8 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
           if (e.name === String(p.n)) named = true;
           else if (+e.name > hooks.length) beyond ??= new Error(`hook failure "[command hook ${e.name}]" is beyond the ${hooks.length} PreToolUse hooks of settings.json${note}`);
         });
-        if (named) out.push({ _t: e._t, text: `"[command hook ${e.name}]: ${e.outcome}"`, note });
+        if (named && answeredInTime(e)) answered.add(`${e.session}\0${e.id}`);
+        else if (named) out.push({ _t: e._t, text: `"[command hook ${e.name}]: ${e.outcome}"`, note });
         else if (beyond) unread ??= beyond;
       }
     });
@@ -519,7 +538,9 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
     if (first < since) unknown.add(`evidenceSince ${new Date(since).toISOString()} is later than its first evidence row ${new Date(first).toISOString()}`);
     const broken = [];
     let unread = false; // a failure source could not be fully read
-    attempt(() => { try { failures(id, spec, broken); } catch (e) { unread = true; throw e; } });
+    const answered = new Set();
+    late.set(id, answered);
+    attempt(() => { try { failures(id, spec, broken, answered); } catch (e) { unread = true; throw e; } });
     const trig = attempt(() => refine(spec, triggerEvents(id, spec), since));
     const latest = (list) => list.reduce((m, r) => Math.max(m, r._t), -Infinity);
     const isRecent = (t) => t !== -Infinity && Math.floor((now - t) / DAY) <= spec.maxAgeDays;
@@ -584,10 +605,12 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
     const x = exceptions.get(id);
     if (r.state === 'IDLE') idle.push(id);
     if (x && !PASSING.has(r.state)) { counts.excepted++; r = { state: 'EXCEPTION', text: `until ${x.until}, "${x.words}"` }; } else counts[r.state === 'OK' ? 'live' : r.state.toLowerCase()]++;
-    return `${r.state} liveness-${id}: ${r.text}${PASSING.has(r.state) ? '' : ` (owner: ${owners[id] || 'none'})`}${readNote(id, map[id])}`;
+    const counted = late.get(id)?.size;
+    return `${r.state} liveness-${id}: ${r.text}${counted ? `; ${lateNote(counted)}` : ''}${PASSING.has(r.state) ? '' : ` (owner: ${owners[id] || 'none'})`}${readNote(id, map[id])}`;
   });
+  const lateCalls = [...late.values()].reduce((n, calls) => n + calls.size, 0);
   const passed = [BY_DESIGN, 'stale-trigger'].map((k) => (counts[k] ? `, ${counts[k]} ${k}` : '')).join('');
-  const summary = `liveness: ${counts.live}/${counts.total} live, ${counts.dormant} dormant, ${counts.broken} broken, ${counts.unknown} unknown${counts.excepted ? `, ${counts.excepted} excepted` : ''}${idle.length ? `, ${idle.length} idle (${idle.join(', ')})` : ''}${passed}${noHook.size ? `, ${noHook.size} calls reached no hook` : ''}${hookless.size ? `, ${hookless.size} sessions ran no Kaizen hook` : ''}${outside.size ? `, ${outsideNote('runs')}` : ''}${homes.length > 1 ? `, ${homes.length} profiles read` : ''} (${Date.now() - started} ms)${noTranscripts ? ' (no transcripts yet)' : ''}`;
+  const summary = `liveness: ${counts.live}/${counts.total} live, ${counts.dormant} dormant, ${counts.broken} broken, ${counts.unknown} unknown${counts.excepted ? `, ${counts.excepted} excepted` : ''}${idle.length ? `, ${idle.length} idle (${idle.join(', ')})` : ''}${passed}${noHook.size ? `, ${noHook.size} calls reached no hook` : ''}${hookless.size ? `, ${hookless.size} sessions ran no Kaizen hook` : ''}${outside.size ? `, ${outsideNote('runs')}` : ''}${lateCalls ? `, ${lateNote(lateCalls)}` : ''}${homes.length > 1 ? `, ${homes.length} profiles read` : ''} (${Date.now() - started} ms)${noTranscripts ? ' (no transcripts yet)' : ''}`;
   return { lines, summary, counts, idle, ok: !counts.dormant && !counts.broken && !counts.unknown };
 }
 

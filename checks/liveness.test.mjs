@@ -155,6 +155,102 @@ test('a hook failure number the settings order cannot map is UNKNOWN for the Kai
   assert.equal(state(r, 'hook:g2'), 'UNKNOWN');
 });
 
+// A call made `ago` ms before now and the harness result of its failed hook, taken 30 s after the call. g1 is command hook 2.
+const failedHook = (id, { ago = hours(2), outcome = 'timed out', session = S, callSession = session } = {}) => [
+  use(id, 'Bash', { command: 'ls' }, ago, callSession),
+  res(id, `PreToolUse:Bash hook error: [command hook 2]: ${outcome}; blocking because onFailure is "block"`, ago - 30000, { error: true, session }),
+];
+// The run line a hook wrote `after` ms after that call.
+const answer = (after, { component = 'g1', id = 't1', session = S, ago = hours(2) } = {}) => run1(component, id, ago - after, session);
+// g2 has a run of its own, so only g1 is in question.
+const timedOut = (lines, { transcript = failedHook('t1'), guards, ...extra } = {}) => run(world({ logs: { runs: [run1('g2', 'zz', hours(2)), ...lines], guards }, transcripts: { [S]: transcript }, ...extra }));
+const ONE_LATE = '1 time-out answered in time, counted late by the harness';
+const onThe = (ago) => dateOf(ago - 30000); // a failure is dated by its result
+const stillTimedOut = (ago = hours(2)) => `BROKEN liveness-hook:g1: "[command hook 2]: timed out" on ${onThe(ago)} (owner: none)`;
+// The time-out is no failure of g1: it is live, and the call is counted in its line and in the summary.
+const assertLate = (r, after) => {
+  assert.equal(lineOf(r, 'hook:g1'), `OK liveness-hook:g1: live (last ${dateOf(hours(2) - after)}); ${ONE_LATE}`);
+  assert.match(r.summary, /, 1 time-out answered in time, counted late by the harness \(\d+ ms\)$/);
+  assert.equal(r.counts.broken, 0);
+  assert.equal(r.ok, true);
+};
+const assertBroken = (r, line = stillTimedOut()) => {
+  assert.equal(lineOf(r, 'hook:g1'), line);
+  assert.doesNotMatch(r.summary, /counted late/);
+  assert.equal(r.ok, false);
+};
+
+test('late result: a time-out the hook had answered is no failure and is counted in the line and the summary', async () => {
+  assertLate(await timedOut([answer(3000)]), 3000);
+  // One result number names another hook under each profile's settings: the call counts once for each of the two.
+  const w = world({ logs: { runs: [run1('g2', 'zz', hours(2)), answer(3000)] }, transcripts: { [S]: failedHook('t1') } });
+  const worker = path.join(w.home, '.claude-worker');
+  const command = (name) => ({ type: 'command', command: KAIZEN_CMD(w.home, name) });
+  put(path.join(worker, 'settings.json'), JSON.stringify({ hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'rtk hook claude' }] }, { matcher: 'Read', hooks: [command('g2')] }, { matcher: 'Bash|PowerShell', hooks: [command('g1')] }] } }));
+  put(path.join(worker, 'projects', 'p', `${S}.jsonl`), jsonl(failedHook('t1')));
+  put(path.join(worker, 'kaizen', 'logs', 'runs.jsonl'), jsonl([answer(4000, { component: 'g2' })]));
+  const both = await run(w);
+  for (const id of ['hook:g1', 'hook:g2']) assert.match(lineOf(both, id), new RegExp(`^OK liveness-${id}: live \\(last [\\d-]+\\); ${ONE_LATE}$`));
+  assert.match(both.summary, /, 2 time-outs answered in time, counted late by the harness, 2 profiles read \(\d+ ms\)$/);
+});
+
+test('late result: a run line at the call or exactly 15.0 s after it counts', async () => {
+  assertLate(await timedOut([answer(0)]), 0);
+  assertLate(await timedOut([answer(15000)]), 15000);
+});
+
+test('late result: a run line 15.1 s after the call, or before it, does not count', async () => {
+  assertLate(await timedOut([answer(15000)]), 15000);
+  for (const after of [15100, 15001, -1]) assertBroken(await timedOut([answer(after)]));
+});
+
+test('late result: a run line of another guard does not count', async () => {
+  assertLate(await timedOut([answer(3000)]), 3000);
+  assertBroken(await timedOut([answer(3000, { component: 'g2' })]));
+});
+
+test('late result: a run line of another call or of another session does not count', async () => {
+  assertLate(await timedOut([answer(3000)]), 3000);
+  assertBroken(await timedOut([answer(3000, { id: 't0' })]));
+  assertBroken(await timedOut([answer(3000, { session: 's2' })]));
+});
+
+test('late result: with no run line, no call in the transcript or no readable run log the time-out stays a failure', async () => {
+  assertLate(await timedOut([answer(3000)]), 3000);
+  assertBroken(await timedOut([]));
+  // The result belongs to this session and its call to another, so when this session's call was made is not known.
+  assertBroken(await timedOut([answer(3000)], { transcript: failedHook('t1', { callSession: 's0' }) }));
+  // A torn run log proves no answer. The class keeps the failure in sight: without it the line is UNKNOWN.
+  const torn = [answer(3000), '{not json'];
+  assertBroken(await timedOut(torn, { triggers: MAP({ 'hook:g1': { trigger: 'tool_use:settings', evidence: 'runs', maxAgeDays: 7, class: 'idle-by-design', reason: 'needed only here' } }) }));
+  const plain = await timedOut(torn);
+  assert.match(lineOf(plain, 'hook:g1'), /^UNKNOWN liveness-hook:g1: .*runs\.jsonl line 3 is malformed/);
+  assert.doesNotMatch([...plain.lines, plain.summary].join('\n'), /counted late/);
+});
+
+test('late result: a guard-budget deny of the answered call keeps the guard BROKEN', async () => {
+  assertLate(await timedOut([answer(12000)]), 12000);
+  const deny = { time: iso(hours(2) - 12000), session: S, caller: 'main', guard: 'g1', rule: 'guard-budget', verdict: 'deny', reason: 'g1 could not finish in 12000 ms' };
+  const r = await timedOut([answer(12000)], { guards: [deny] });
+  assert.equal(lineOf(r, 'hook:g1'), `BROKEN liveness-hook:g1: guard-budget deny: "${deny.reason}" on ${dateOf(hours(2) - 12000)}; ${ONE_LATE} (owner: none)`);
+});
+
+test('late result: a hook that failed instead of timing out stays a failure', async () => {
+  assertLate(await timedOut([answer(3000)]), 3000);
+  assertBroken(await timedOut([answer(3000)], { transcript: failedHook('t1', { outcome: 'failed' }) }), `BROKEN liveness-hook:g1: "[command hook 2]: failed" on ${onThe(hours(2))} (owner: none)`);
+});
+
+test('late result: beside a real time-out the line names the real one and the late one is only counted apart', async () => {
+  // The late call is the newer of the two, so a line that counted it would name its day and add "+1 more".
+  const transcript = [...failedHook('t2', { ago: days(2) }), ...failedHook('t1')];
+  const r = await timedOut([answer(3000)], { transcript });
+  assert.equal(lineOf(r, 'hook:g1'), `BROKEN liveness-hook:g1: "[command hook 2]: timed out" on ${onThe(days(2))}; ${ONE_LATE} (owner: none)`);
+  assert.match(r.summary, /, 1 broken, .*, 1 time-out answered in time, counted late by the harness \(\d+ ms\)$/);
+  // An exception hides the failure, never the count.
+  const excepted = await timedOut([answer(3000)], { transcript, exceptions: [{ component: 'hook:g1', owner: 'The owner wrote "fine for now"', expires: dateOf(-days(2)) }] });
+  assert.equal(lineOf(excepted, 'hook:g1'), `EXCEPTION liveness-hook:g1: until ${dateOf(-days(2))}, "fine for now"; ${ONE_LATE} (owner: none)`);
+});
+
 test('unreadable settings.json makes the settings-matched guards UNKNOWN', async () => {
   const r = await run(world({ settings: '{not json', logs: { runs: [run1('g1', 'a', hours(2))] } }));
   assert.equal(state(r, 'hook:g1'), 'UNKNOWN');
