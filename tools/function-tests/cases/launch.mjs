@@ -16,16 +16,17 @@ const hookInput = (s, kind, tool_name, tool_input, extra = {}) => {
   return { hook_event_name: 'PreToolUse', session_id: SESSION, cwd: s.repo, tool_name, tool_input, ...extra };
 };
 
-// Due: the one line of the guard is the would-deny of that rule. Quiet: any line of the guard counts, so that a rule which
-// could not judge (an info line) does not pass for one that found its proof. The line that says the owner allowed the push
-// is left out: the push of the case carries it on purpose.
+// Due: the one line of all the guards is the would-deny of that rule. Quiet: any line of a guard counts, so that a rule which
+// could not judge (an info line) does not pass for one that found its proof. The lines that say the owner allowed the push
+// are left out: the push of the case carries it on purpose.
 const onlyLine = (guard, rule) => (r, s) => {
-  const lines = r.guardLog.filter((line) => line.guard === guard && !(line.rule === 'push' && line.verdict === 'allow'));
+  const lines = r.guardLog.filter((line) => !(line.rule === 'push' && line.verdict === 'allow'));
   if (s.kind === 'quiet') return lines.length > 0;
-  return lines.length === 1 && lines[0].rule === rule && lines[0].verdict === 'would-deny';
+  return lines.length === 1 && lines[0].guard === guard && lines[0].rule === rule && lines[0].verdict === 'would-deny';
 };
 
-const itemsRoot = (s) => path.join(s.home, 'items');
+// In the repository, so that the board and the code of an edit differ only in what they are.
+const itemsRoot = (s) => path.join(s.repo, 'items');
 const itemFile = (s, ...parts) => path.join(itemsRoot(s), ITEM, ...parts);
 const packetFile = (s) => itemFile(s, 'audits', `${RISKY}-packet.md`);
 
@@ -38,8 +39,8 @@ function wholeItem(s, { used = 10, estimated = true, challenged = true, packet =
     '## Tasks', '| Task | State | Validator | Detail | Updated |', '| --- | --- | --- | --- | --- |',
     row(RISKY, 'an enforce switch of a guard'), row(PLAIN, 'a hook of every agent launch'), '',
   ].join('\n'));
-  const estimate = (task) => JSON.stringify({ kind: 'task', time: '2030-01-01T00:00:00.000Z', task, type: 'tool', estimate: { activeMs: null, wallMs: 1_800_000, tokens: null, costUsd: null } });
-  s.write(itemFile(s, 'metrics', 'ledger.jsonl'), [...(estimated ? [RISKY] : []), PLAIN].map((task) => `${estimate(task)}\n`).join(''));
+  const estimate = (task, wallMs) => JSON.stringify({ kind: 'task', time: '2030-01-01T00:00:00.000Z', task, type: 'tool', estimate: { activeMs: null, wallMs, tokens: null, costUsd: null } });
+  s.write(itemFile(s, 'metrics', 'ledger.jsonl'), [estimated ? estimate(RISKY, 1_800_000) : estimate(`${RISKY}-1`, null), estimate(PLAIN, 1_800_000)].map((row) => `${row}\n`).join(''));
   if (challenged) s.write(itemFile(s, 'audits', `${RISKY}-decision-challenge.md`), '# Decision challenge\n\nVerdict: PROCEED\n');
   if (packet) s.write(packetFile(s), '# Audit packet\n- Repo: example\n');
 }
@@ -73,6 +74,7 @@ const change = (file) => ({ file_path: file, old_string: '1', new_string: '2' })
 
 // A call of the main thread, after a session that said and did the given rows.
 function inSession(s, kind, rows, tool_name, tool_input) {
+  for (const name of ['total.js', 'other.js']) s.write(source(s, name), 'export const total = 1;\n');
   s.write(mainTranscript(s), jsonl([asked('Correct the total.'), ...rows]));
   return hookInput(s, kind, tool_name, tool_input, { transcript_path: mainTranscript(s) });
 }
@@ -89,7 +91,7 @@ const git = (s, ...args) => execFileSync('git', args, { cwd: s.repo, env: s.env,
 
 // A repository with a suite, on main, one commit ahead of its copy of the remote's main; it has no remote to push to. The
 // commit changes code when due, and only docs when quiet. When due there is also a green result of the suite, of the commit
-// before the one pushed.
+// before the one pushed, and the folder stands on that one.
 function aheadOfMain(s, kind) {
   const commit = (file, text) => {
     s.write(path.join(s.repo, file), text);
@@ -104,19 +106,20 @@ function aheadOfMain(s, kind) {
   commit('src/total.js', 'export const total = 1;\n');
   const green = { commit: before, ended: '2030-01-01T00:00:00.000Z', seconds: 1, files: 1, checks: { ok: 1, warn: 0, fail: 0 }, fail: [], flaky: [] };
   s.write(path.join(s.guardHome, 'state', 'suite', `${before}.json`), JSON.stringify(green));
+  git(s, 'checkout', '--quiet', '--detach', before);
 }
 
 export default {
-  // Quiet is the same launch with the usage under the stop line.
+  // Quiet: the usage is under the stop line, and the agent is an auditor that has its packet, which no rule may ask.
   F15: {
     ...atLaunch('quota-stop'),
     input: (kind, s) => {
       wholeItem(s, { used: kind === 'due' ? 95 : 10 });
-      return launch(s, kind, 'worker', `[${RISKY}] build the total`);
+      return launch(s, kind, kind === 'due' ? 'worker' : 'validator', `[${RISKY}] build the total`);
     },
   },
 
-  // Quiet: the task has no estimate either, but the agent has no task tag.
+  // The only row is of a part of the task, with no minutes. Quiet: the same task, but the agent has no task tag.
   F17: {
     ...atLaunch('task-row'),
     files: (s) => wholeItem(s, { estimated: false }),
