@@ -5,6 +5,8 @@
 // Usage: node memory-fallback.mjs save   --project <p> --title <t> --type <type> [--topic-key <k>] (--content-file <path> | --content <text>)
 //        node memory-fallback.mjs search --project <p> <query>
 //        node memory-fallback.mjs get    --project <p> (--topic-key <k> | --id <file id>)
+//        node memory-fallback.mjs pending [--project <p>]
+//        node memory-fallback.mjs carried <id> --project <p> --as <memory id>
 // Env:   KAIZEN_MEMORY_DIR  root folder (default: <home>/.kaizen/memory)
 // Exit:  0 ok, 1 not found or a read/write error, 2 usage error, invalid name or secret-shaped content (nothing written).
 import crypto from 'node:crypto';
@@ -19,6 +21,7 @@ const RESERVED = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/;
 const KEY = /^[a-z0-9._-]+(\/[a-z0-9._-]+)*$/;
 const ID = /^[a-z0-9][a-z0-9._-]*$/;
 const TYPE = /^[A-Za-z0-9_-]+$/;
+const MEMORY_ID = /^[A-Za-z0-9_-]+$/;
 
 // The literals are split with character classes so this file itself never holds a secret-shaped string.
 const KV_WORDS = '(?:password|passwd|secret|token|api[_-]?key|apikey|private[_-]?key|secret[_-]?key|access[_-]?token)';
@@ -68,11 +71,16 @@ function need(opts, name) {
   return opts[name];
 }
 
+const rootDir = () => process.env.KAIZEN_MEMORY_DIR || path.join(os.homedir(), '.kaizen', 'memory');
+
 function projectDir(opts) {
   const p = need(opts, 'project');
   if (!PROJECT.test(p) || RESERVED.test(p)) throw new Usage(`invalid project ${JSON.stringify(p)}: use lowercase letters, digits and "-", starting with a letter or digit; not a Windows reserved name (con, prn, aux, nul, com1-9, lpt1-9)`);
-  const root = process.env.KAIZEN_MEMORY_DIR || path.join(os.homedir(), '.kaizen', 'memory');
-  return path.join(root, p);
+  return path.join(rootDir(), p);
+}
+
+function checkId(id) {
+  if (!ID.test(id) || id.includes('..')) throw new Usage(`invalid id ${JSON.stringify(id)}`);
 }
 
 // The one validator for topic keys: save, get and search all go through it.
@@ -111,7 +119,7 @@ function createFile(dir, name, text) {
 // moment, so retry for about a second; the temp file never outlives a failure.
 function replaceFile(file, text) {
   const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-  fs.writeFileSync(tmp, text, { flag: 'wx' });
+  try { fs.writeFileSync(tmp, text, { flag: 'wx' }); } catch (e) { fs.rmSync(tmp, { force: true }); throw e; }
   for (let i = 0; ; i++) {
     try { return fs.renameSync(tmp, file); } catch (e) {
       if (i >= 50 || !['EPERM', 'EBUSY', 'EACCES'].includes(e.code)) { fs.rmSync(tmp, { force: true }); throw e; }
@@ -167,10 +175,69 @@ function get(opts) {
     const name = findByKey(dir, checkKey(opts['topic-key']));
     if (!name) { console.error(`not found: ${opts['topic-key']}`); process.exitCode = 1; return; }
     id = name.replace(/.md$/, '');
-  } else if (!ID.test(id) || id.includes('..')) throw new Usage(`invalid id ${JSON.stringify(id)}`);
+  } else checkId(id);
   const file = path.join(dir, `${id}.md`);
   if (!fs.existsSync(file)) { console.error(`not found: ${id}`); process.exitCode = 1; return; }
   process.stdout.write(nl(readText(file)));
+}
+
+// What a folder holds: nothing when it is not there; any other failure to list it is thrown, never read as no note.
+function listing(dir) {
+  try { return fs.readdirSync(dir).sort(); } catch (e) { if (e.code === 'ENOENT') return []; throw e; }
+}
+
+// The notes of a project folder that were not carried to Engram.
+function pendingIn(dir) {
+  const project = path.basename(dir);
+  return listing(dir).filter((f) => f.endsWith('.md')).flatMap((file) => {
+    let meta;
+    try { ({ meta } = parse(readText(path.join(dir, file)))); } catch (e) { throw new Error(`cannot read ${project}/${file}: ${e.message}`); }
+    return meta.carried?.trim() ? [] : [{ project, id: file.slice(0, -3), title: meta.title ?? '' }];
+  });
+}
+
+export const pendingNotes = (project) => pendingIn(projectDir({ project }));
+
+function pending(opts) {
+  const root = rootDir();
+  const notes = opts.project !== undefined ? pendingNotes(opts.project)
+    : listing(root).map((name) => path.join(root, name)).filter((dir) => fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory()).flatMap(pendingIn);
+  if (notes.length === 0) return console.log('no pending notes');
+  for (const { project, id, title } of notes) console.log(`${project}\t${id}\t${title}`);
+  console.log(`PENDING ${notes.length}`);
+}
+
+// Adds or replaces the line "carried" in the frontmatter of one note. The other bytes stay: UTF-16 is read and written as
+// such, and anything else byte for byte.
+function carried(opts, rest) {
+  const dir = projectDir(opts);
+  if (rest.length !== 1) throw new Usage('give exactly one note id');
+  const [id] = rest;
+  checkId(id);
+  const as = need(opts, 'as');
+  if (!MEMORY_ID.test(as)) throw new Usage(`invalid memory id ${JSON.stringify(as)}: use letters, digits, "_" and "-"`);
+  const file = path.join(dir, `${id}.md`);
+  const fail = (why) => { console.error(why); process.exitCode = 1; };
+  let bytes;
+  try { bytes = fs.readFileSync(file); } catch (e) {
+    if (e.code === 'ENOENT') return fail(`not found: ${id}`);
+    throw new Error(`cannot read ${path.basename(dir)}/${id}.md: ${e.message}`);
+  }
+  const start = bytes.subarray(0, 3).toString('hex');
+  const big = start.startsWith('feff');
+  const wide = big || start.startsWith('fffe');
+  const mark = bytes.subarray(0, wide ? 2 : start === 'efbbbf' ? 3 : 0);
+  const rem = bytes.subarray(mark.length);
+  const encoding = wide ? 'utf16le' : 'latin1';
+  const text = (big ? Buffer.from(rem).swap16() : rem).toString(encoding);
+  const head = /^---(\r?\n)[\s\S]*?\r?\n---(?=\r?\n|$)/.exec(text);
+  if (!head) return fail(`no frontmatter: ${id}`);
+  const [block, eol] = head;
+  const line = `carried: ${as} ${new Date().toISOString()}`;
+  const old = /^carried:[^\r\n]*/m;
+  const next = Buffer.from((old.test(block) ? block.replace(old, line) : `${block.slice(0, -3)}${line}${eol}---`) + text.slice(block.length), encoding);
+  replaceFile(file, Buffer.concat([mark, big ? next.swap16() : next]));
+  console.log(`carried ${id}`);
 }
 
 export function main(argv) {
@@ -180,7 +247,9 @@ export function main(argv) {
     if (cmd === 'save') save(opts);
     else if (cmd === 'search') search(opts, rest);
     else if (cmd === 'get') get(opts);
-    else throw new Usage('usage: memory-fallback.mjs save|search|get --project <p> ... (see tools/memory-fallback/README.md)');
+    else if (cmd === 'pending') pending(opts);
+    else if (cmd === 'carried') carried(opts, rest);
+    else throw new Usage('usage: memory-fallback.mjs save|search|get|pending|carried ... (see tools/memory-fallback/README.md)');
   } catch (e) {
     console.error(e instanceof Usage ? e.message : `error: ${e.message}`);
     process.exitCode = e instanceof Usage ? 2 : 1;

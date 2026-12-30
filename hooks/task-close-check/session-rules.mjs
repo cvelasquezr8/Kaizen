@@ -24,13 +24,20 @@
 // it was read in has reset or, where no reset time was read, has lasted its whole length.
 // The rule archive is due when this session wrote a file of <item>/handoffs/ that is still there, at any time; its proof is a
 // folder of <item>/archived-sessions/ that holds <session id>.jsonl.
+// The rule memory-fallback is due when the memory server did not answer the last save of this session, or is in its last list of
+// failed servers with no answer after it, or when the session listed its deferred tools, made no call of it and the profile has
+// no such server; its proof is a save of tools/memory-fallback that worked after that. With none of this, a last save that
+// answered asks for the notes of that project the fallback holds and the server does not. A fact that is missing or has another
+// shape asks nothing: with no list of the tools, it is not known that none of the server was added.
 //
 // node session-rules.mjs --modes <guard home>...   the mode of each rule in each home
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { guardHome, hookRules, loadConfig, logDecision, withState } from '../lib/guard-core.mjs';
 import { errorText, shellWord } from '../../tools/compliance/compliance.mjs';
+import { pendingNotes } from '../../tools/memory-fallback/memory-fallback.mjs';
 import { CONTEXT_LIMIT, WINDOWS, readWindows, staleness } from '../lib/usage-limits.mjs';
 
 // Loaded apart: close-rules needs modules of the metrics that the close gate runs without. Where it cannot be loaded, only a
@@ -40,6 +47,15 @@ const { writingText } = await import('./close-rules.mjs').catch((err) => ({ writ
 const EDIT_TOOLS = ['Write', 'Edit', 'MultiEdit', 'NotebookEdit'];
 const SHELL_TOOLS = ['Bash', 'PowerShell'];
 const HANDOFFS = /handoffs[\\/]/i;
+const MEMORY_SERVER = 'engram';
+const MEMORY_TOOL = `mcp__${MEMORY_SERVER}__`;
+// The texts of a result of the memory server that say it did not answer. A probe has shown this one alone; another text is added
+// when it is seen. An error of the caller is none of them.
+const OUTAGES = ['Connection closed'];
+// The project a save answered with.
+const PROJECT_OF = /"project"\s*:\s*"([^"\\]*)"/;
+// A save of the file fallback: its command right after the name of the tool, on one line or continued on the next.
+const FALLBACK_SAVE = /memory-fallback\.mjs["']?[\s\\`]+save(?![\w-])/;
 // Names are compared with one kind of slash and without regard to letter case.
 const slashed = (text) => text.replace(/[\\/]+/g, '/').toLowerCase();
 // Whether a command holds that name whole: not as the start of a longer file name, nor after a folder whose name only ends
@@ -125,13 +141,31 @@ function archivedIn(item, session) {
     && fs.statSync(path.join(archived, entry.name, `${session}.jsonl`), { throwIfNoEntry: false })?.isFile());
 }
 
+// A tool of Kaizen as a command names it.
+const kaizenTool = (tool) => (process.env.KAIZEN_ROOT ? word(`${process.env.KAIZEN_ROOT}/${tool}`) : `<KAIZEN_ROOT>/${tool}`);
+
+// Whether the profile of the run has the memory server. A profile file that is not there has no server; one that cannot be read
+// is thrown, with none of its content, as it may hold secrets.
+function hasMemoryServer() {
+  const file = path.join(process.env.CLAUDE_CONFIG_DIR || os.homedir(), '.claude.json');
+  let text;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch (err) {
+    if (err.code === 'ENOENT') return false;
+    throw err;
+  }
+  let profile;
+  try { profile = JSON.parse(text); } catch { /* told below */ }
+  if (!isObject(profile)) throw new Error('the profile is not valid JSON');
+  return Object.hasOwn(profile.mcpServers ?? {}, MEMORY_SERVER);
+}
+
 // The command that archives the session into the item.
 function archiveCommand(item, session) {
   const name = path.basename(item);
   const slug = `${name.replace(/\d{4}-\d{2}-\d{2}/g, '')}-${session.slice(0, 8)}`.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
-  const tool = 'tools/session-archive/session-archive.mjs';
-  const script = process.env.KAIZEN_ROOT ? word(`${process.env.KAIZEN_ROOT}/${tool}`) : `<KAIZEN_ROOT>/${tool}`;
-  return `node ${script} --session ${word(session)} ${word(item)} --slug ${slug} --title ${word(name)} --what "<what was done>" --outputs "<files or commits>"`;
+  return `node ${kaizenTool('tools/session-archive/session-archive.mjs')} --session ${word(session)} ${word(item)} --slug ${slug} --title ${word(name)} --what "<what was done>" --outputs "<files or commits>"`;
 }
 
 export const RULES = [{
@@ -156,6 +190,29 @@ export const RULES = [{
   },
   missing: ({ item }, { session }) => (archivedIn(item, session) ? null : 'a handoff was written and this session is not archived in the item'),
   command: ({ item }, { session }) => archiveCommand(item, session),
+}, {
+  name: 'memory-fallback',
+  serves: 'F64',
+  // One cause for an outage. The notes are asked only of a session whose last save answered, and never with an outage.
+  *due({ items, memory = {} }) {
+    const inEach = (cause) => items.map(({ dir }) => ({ item: dir, ...cause }));
+    if (memory.down || memory.lost) {
+      if (!memory.covered) yield* inEach({ key: 'outage', what: 'the memory server did not answer and nothing was saved after it' });
+    } else if (!memory.known && memory.listed) {
+      if (!memory.covered && !hasMemoryServer()) yield* inEach({ key: 'outage', what: 'this profile has no memory server and nothing was saved' });
+    } else if (memory.project) {
+      const { project } = memory;
+      const count = pendingNotes(project).length;
+      if (count) yield* inEach({ key: `pending ${project}`, project, what: `${count} ${count === 1 ? 'note of the fallback is' : 'notes of the fallback are'} not in the memory server (project ${project})` });
+    }
+  },
+  missing: ({ what }) => what,
+  command: ({ project }) => {
+    const tool = `node ${kaizenTool('tools/memory-fallback/memory-fallback.mjs')}`;
+    return project
+      ? `${tool} pending --project ${project}, save each one with mem_save, then ${tool} carried <id> --project ${project} --as <memory id>`
+      : `${tool} save --project <project> --title "<title>" --type <type> --content "<what was decided and done>"`;
+  },
 }];
 
 const ENTRY = 'session-check';
@@ -201,12 +258,70 @@ function readWrites(seen, entry) {
   }
 }
 
+// The text of a result of a tool, given as the content itself or as blocks.
+const resultText = (content) => (Array.isArray(content) ? content.map((block) => block?.text ?? '').join('\n') : String(content ?? ''));
+// A project name as the folders of the fallback have it.
+const canonical = (name) => name?.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || undefined;
+
+// What one entry tells of the memory server, kept in seen.memory:
+//   listed   a list of the deferred tools was read
+//   known    a call of the server was made, an added tool name holds its name or a list named it as failed
+//   down     the last list of failed servers names it, and no call was answered after it
+//   lost     the last save failed as the server did not answer
+//   project  the project the last save answered with
+//   covered  a save of the fallback worked after that save failed or that list
+//   calls    the calls of the server and of the fallback that wait for their result, by id
+function readMemory(seen, entry) {
+  const memory = (seen.memory ??= { calls: new Map() });
+  const change = entry?.type === 'attachment' && entry.attachment?.type === 'deferred_tools_delta' ? entry.attachment : {};
+  if (Array.isArray(change.addedNames)) memory.listed = true;
+  // A plugin install names the tools of the server otherwise: any added name that holds its name makes it known. Only the cause
+  // of a profile with no server reads that; a call counts by the exact prefix.
+  if (Array.isArray(change.addedNames) && change.addedNames.some((name) => String(name).includes(MEMORY_SERVER))) memory.known = true;
+  // An entry with no list says nothing of the servers.
+  if (Array.isArray(change.failedMcpServers)) {
+    const down = change.failedMcpServers.some((server) => server?.name === MEMORY_SERVER);
+    if (down) {
+      memory.known = true;
+      // A later list repeats a server that is still down: it is the same outage.
+      if (!memory.down) memory.covered = false;
+    }
+    memory.down = down;
+  }
+  const content = entry?.message?.content;
+  if (!Array.isArray(content)) return;
+  for (const item of content) {
+    if (item?.type === 'tool_use') {
+      if (String(item.name).startsWith(MEMORY_TOOL)) {
+        memory.known = true;
+        memory.calls.set(item.id, item.name === `${MEMORY_TOOL}mem_save` ? 'save' : 'call');
+      } else if (SHELL_TOOLS.includes(item.name) && FALLBACK_SAVE.test(item.input?.command)) memory.calls.set(item.id, 'fallback');
+    }
+    const kind = item?.type === 'tool_result' ? memory.calls.get(item.tool_use_id) : undefined;
+    if (!kind) continue;
+    memory.calls.delete(item.tool_use_id);
+    if (kind === 'fallback') {
+      if (!item.is_error) memory.covered = true;
+      continue;
+    }
+    const text = resultText(item.content);
+    const lost = Boolean(item.is_error) && OUTAGES.some((outage) => text.includes(outage));
+    // A refusal of the server is an answer of it; the error of the harness for a tool it does not have is not.
+    if (!lost && !(item.is_error && text.startsWith('<tool_use_error>'))) memory.down = false;
+    if (kind !== 'save') continue;
+    memory.lost = lost;
+    if (lost) memory.covered = false;
+    memory.project = item.is_error ? undefined : canonical(PROJECT_OF.exec(text)?.[1]);
+  }
+}
+
 // What one entry of this session tells the rules, kept in seen: a rule that needs something of the transcript reads it here.
 // An entry of a subagent tells nothing: it is not what the session itself did.
 function readEntry(seen, entry) {
   if (entry?.isSidechain) return;
   readContext(seen, entry);
   readWrites(seen, entry);
+  readMemory(seen, entry);
 }
 
 // The collector of one Stop: entry(entry, line) for each entry of the transcript, with its line number, then facts(found) with
