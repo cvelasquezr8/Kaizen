@@ -93,6 +93,8 @@ test('the shipped entries F06, F13, F14, F42, F63, F67 and F68: not due after an
     assert.equal(own(), `OK ${id} ${entry.name}`, `${id}: at its period plus the grace`);
     store(id, days * DAY + MIN);
     assert.deepEqual(open(), [`LATE ${id} ${entry.name}: ${days}`], `${id}: one minute past its period plus the grace`);
+    const { ok, summary } = schedule({ home, now: NOW });
+    assert.deepEqual([ok, summary], [false, 'SCHEDULE OPEN 1'], id);
     store(id, 0);
   }
 });

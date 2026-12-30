@@ -12,6 +12,8 @@ import { REPO, S, E, BAD, tmp, sha, read, write, json, fakeRoot, sharedRoot, pro
 
 registerCleanup(after);
 const step = makeStep((url) => import(url));
+// A GIT_ variable of the caller would point the git this process runs at another repository.
+for (const k of Object.keys(process.env)) if (/^GIT_/i.test(k)) delete process.env[k];
 
 // ---- coreUpdate / coreStrip (pure) ----
 const CORE = 'KAIZEN_ROOT=placeholder\r\nline two\r\n';
@@ -472,6 +474,9 @@ test('main moved with a shipped file since the install: --yes runs again, the ma
   const main = save();
   assert.match(behind(), /^Kaizen, installed copy is 1 commits behind main; /);
   assert.equal(install(), main);
+  const hash = sha(fs.readFileSync(`${root}/agents/worker.md`));
+  assert.equal(sha(fs.readFileSync(`${target}/agents/worker.md`)), hash);
+  assert.equal(json(`${target}/kaizen/manifest.json`).files['agents/worker.md'], hash);
   assert.equal(behind(), null);
 });
 
