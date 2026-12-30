@@ -49,11 +49,16 @@
 // With a name or a path that a shell would read, it says so in place of the command. A skill whose checkout has no cases for it
 // is only told.
 // The rule lesson-ladder is due when this session wrote a lesson of the library of a Kaizen checkout, a folder that holds
-// CORE.md, lessons/ and checks/check-lessons.mjs: an edit tool with that path, or a shell command that names it, whose file
-// changed at the time of the call or later, with 2 seconds to its side, as a command that only reads one must not hold a
-// session. A relative path is read from the folder of its transcript entry, after the moves of the command; one that starts
-// with a variable is not resolved. Its proof is that the ladder of that library, as it is on disk, has no problem for that
-// file; the problems of other files are not told.
+// CORE.md, lessons/ and checks/check-lessons.mjs: an edit tool with that path, or a shell command that can write and names it,
+// whose file changed at the time of the call or later. What a command only reads does not count, whenever the file changed, as
+// a checkout or a merge of the session changes the lessons of others. A command that failed counts when the file changed before
+// its result, as it may write a lesson and then fail on the check of it. A relative path is read from the folder of its
+// transcript entry, after the moves of the command; one that starts with a variable is not resolved, and one on a share is never
+// touched. Its proof is that the ladder of that library, as it is on disk, has no problem for that file; the problems of other
+// files are not told. The line names the check of KAIZEN_ROOT, not that of the checkout.
+// Still held, when the file is changed after the call, as by an own checkout or another session: what awk or a script only
+// reads, the source of cp and what a loop reads. Still missed: what git merge-file, xargs sed -i, git restore, git apply or git
+// stash pop writes, a path with a blank inside a script, and a lesson whose key problem falls on one of the same day.
 //
 // node session-rules.mjs --modes <guard home>...   the mode of each rule in each home
 import fs from 'node:fs';
@@ -112,6 +117,11 @@ const SKILL_TEXTS = ':(top,glob)skills/*/SKILL.md';
 // path inside a script is read too. The name is bounded and the word cut, so that a long one costs no more than its length.
 const DATED = /\d{4}-\d{2}-\d{2}-[^\\/\r\n]{0,250}\.md/i;
 const CUTS = /[\s'"`=<>|;&(),[\]]+/;
+// The commands that only read what they are given, so that they write a file by a redirect alone. Without the list, a lesson that
+// a command only showed held the session once its own checkout or merge changed the file. It loses what one of them writes by an
+// option of its own, as git does with all but a move.
+const READERS = new Set(['cat', 'head', 'tail', 'less', 'more', 'grep', 'rg', 'diff', 'wc', 'ls', 'stat', 'test', '[', 'echo', 'printf', 'read',
+  'get-content', 'gc', 'type', 'select-string', 'sls', 'get-childitem', 'gci', 'get-item', 'test-path']);
 // Names are compared with one kind of slash and without regard to letter case.
 const slashed = (text) => text.replace(/[\\/]+/g, '/').toLowerCase();
 // Whether a command holds that name whole: not as the start of a longer file name, nor after a folder whose name only ends
@@ -210,6 +220,13 @@ function archivedIn(item, session) {
 
 // A tool of Kaizen as a command names it.
 const kaizenTool = (tool) => (process.env.KAIZEN_ROOT ? word(`${process.env.KAIZEN_ROOT}/${tool}`) : `<KAIZEN_ROOT>/${tool}`);
+
+// What is said in place of a command that would name a value a shell reads, as the metrics commands of the close hook say it;
+// undefined when none of the values is such a one.
+function noCommandFor(values) {
+  const unsafe = values.find((value) => shellWord(value) !== value);
+  return unsafe === undefined ? undefined : `no command is printed, first fix the folder name in ${shellWord(unsafe)}, which holds a character a shell reads`;
+}
 
 // Whether the profile of the run has the memory server. A profile file that is not there has no server; one that cannot be read
 // is thrown, with none of its content, as it may hold secrets.
@@ -351,13 +368,13 @@ function evalTool(top) {
   return fs.existsSync(own) ? own.split(path.sep).join('/') : `${process.env.KAIZEN_ROOT || '<KAIZEN_ROOT>'}/${tool}`;
 }
 
-// The command that records the answer, or why none is printed, as the metrics commands of the close hook say it.
+// The command that records the answer, or why none is printed.
 function decideCommand(name, top) {
   const tool = evalTool(top);
-  const unsafe = [tool.replace('<KAIZEN_ROOT>', ''), name].find((value) => shellWord(value) !== value);
-  return unsafe === undefined
+  const none = noCommandFor([tool.replace('<KAIZEN_ROOT>', ''), name]);
+  return none === undefined
     ? `node ${tool.startsWith('<') ? tool : word(tool)} decide ${word(name)} --answer no --quote "<owner words>", or --answer run --result <scored-result.json> after the run`
-    : `record the answer with tools/skill-eval; no command is printed, first fix the folder name in ${shellWord(unsafe)}, which holds a character a shell reads`;
+    : `record the answer with tools/skill-eval; ${none}`;
 }
 
 // The skills that the commits of those calls changed, each with the text the last one gave it, unless it deleted the skill. A
@@ -398,30 +415,69 @@ function* changedSkills(calls) {
   if (failure) throw failure;
 }
 
-// What of a command may name a markdown file: each word of it, a redirect, a value it sets and a heredoc, and each part of
-// one of them.
-function namedPaths({ argv, redirects, env, heredocs }) {
-  const words = [...argv, ...redirects.map(({ target }) => target), ...Object.values(env), ...heredocs];
-  return words.flatMap((word) => [word.replace(/^-[\w-]*[:=]/, ''), ...word.split(CUTS)]).filter((named) => /\.md$/i.test(named));
+// Whether a command only reads the files its words name: a reader, sed that does not edit in place, or git, which writes the text
+// of a commit but for a move. Behind rtk, and where a variable of PowerShell takes what it prints, it is the same command.
+function onlyReads(c) {
+  let at = 0;
+  if (c.name === 'rtk') do at += 1; while (/^(?:-|(?:proxy|bypass)$)/.test(c.argv[at] ?? ''));
+  else if (c.argv[1] === '=' && c.argv[0].startsWith('$')) at = 2;
+  const argv = c.argv.slice(at);
+  const name = (at ? argv[0] ?? '' : c.name).toLowerCase().replace(/^[({@]+/, '');
+  const words = gitWords({ ...c, name, argv });
+  if (words) return gitArgs(words).sub !== 'mv';
+  if (name === 'sed') return !argv.some((word) => /^(?:-[a-z]*i|--in-place)/i.test(word));
+  return READERS.has(name);
 }
 
-// The paths one call may have written: that of an edit tool, or those a shell command names. A word that starts with a
-// variable is not resolved.
+// What of a command may name a file it writes: its words, the values it sets, where it redirects its output, and its texts, a
+// heredoc or a here-string, each whole and in parts. Of one that only reads, where it redirects, and then its texts too, as
+// with a pipe: a script that is run next. What is only redirected into a command is read.
+function namedWords(c) {
+  const targets = (wanted) => c.redirects.filter(({ op }) => wanted(op)).map(({ target }) => target);
+  const written = targets((op) => op.includes('>'));
+  const texts = [...c.heredocs, ...targets((op) => op === '<<<')];
+  const words = onlyReads(c)
+    ? [...written, ...(written.length || c.op === '|' ? texts : [])]
+    : [...c.argv, ...written, ...Object.values(c.env), ...texts];
+  return words.flatMap((word) => [word.replace(/^-[\w-]*[:=]/, ''), ...word.split(CUTS)]);
+}
+
+// The checkout of Kaizen whose library that folder is; undefined for any other. One on a share is never looked up.
+function checkoutOf(folder) {
+  if (ON_SHARE.test(folder) || path.basename(folder).toLowerCase() !== 'lessons') return undefined;
+  const top = path.dirname(folder);
+  return ['CORE.md', 'checks/check-lessons.mjs'].every((name) => fs.existsSync(path.join(top, name))) ? top : undefined;
+}
+
+// The same for the path of a lesson, whose name may be written in another letter case than the file has.
+const libraryOf = (file) => (LESSON_FILE.test(path.basename(file).toLowerCase()) ? checkoutOf(path.dirname(file)) : undefined);
+
+// The paths one call may have written: that of an edit tool, or those a shell command names. A copy, a move or a rename may name
+// the folder and the file apart, so each file is looked for in each folder lessons/ of a checkout that its command names too. A
+// word that starts with a variable is not resolved.
 function writtenPaths({ edit, written, tool, cwd }) {
   if (edit) return [folderFrom(cwd, written, true)];
   const paths = new Set();
   for (const { c, folder } of placed(writingText(written, tool), tool, cwd)) {
-    for (const named of namedPaths(c)) if (!/^[$%`]/.test(named)) paths.add(folderFrom(folder, named, true));
+    const words = namedWords(c).filter((word) => !/^[$%`]/.test(word));
+    const resolved = (shape) => [...new Set(words.filter((word) => shape.test(word)))].map((word) => folderFrom(folder, word, true)).filter(Boolean);
+    const files = resolved(/\.md$/i);
+    // `.` names the folder lessons/ where the shell is in it.
+    const folders = [...new Set([...resolved(/(?:^|[\\/])(?:lessons|\.)[\\/]*$/i), ...files.map((file) => path.dirname(file))])].filter(checkoutOf);
+    const names = new Set(files.map((file) => path.basename(file)));
+    for (const file of files) paths.add(file);
+    for (const dir of folders) for (const name of names) paths.add(path.join(dir, name));
   }
   return [...paths];
 }
 
-// The checkout of Kaizen whose library that path is a lesson of; undefined for any other path.
-function libraryOf(file) {
-  const folder = path.dirname(file);
-  if (path.basename(folder).toLowerCase() !== 'lessons' || !LESSON_FILE.test(path.basename(file))) return undefined;
-  const top = path.dirname(folder);
-  return ['CORE.md', 'checks/check-lessons.mjs'].every((name) => fs.existsSync(path.join(top, name))) ? top : undefined;
+// The bytes of a file. The error of a read, unlike that of an open, does not name it.
+function readNamed(file) {
+  try {
+    return fs.readFileSync(file);
+  } catch (err) {
+    throw err.path ? err : new Error(`${shellWord(file)}: ${errorText(err)}`);
+  }
 }
 
 // The lessons that the calls wrote, each with what the ladder of its library, as it is on disk, finds on it. A checkout that
@@ -439,8 +495,10 @@ function* writtenLessons(calls) {
   for (const call of calls) {
     for (const file of tried(() => writtenPaths(call)) ?? []) {
       const top = file && libraryOf(file);
-      // A file that is gone has no time. A shell command may only read the one it names, so it counts when the file changed.
-      if (!top || !tried(() => changedAt(file) > (call.edit ? 0 : call.at - CLOCKS))) continue;
+      // A file that is gone has no time. A shell command may leave the one it names as it was, so it counts when the file changed:
+      // a write lands after the time of its call.
+      const at = top && tried(() => changedAt(file));
+      if (!(at >= (call.edit ? 1 : call.at) && at <= (call.end ?? Infinity))) continue;
       checkouts.set(top, (checkouts.get(top) ?? new Set()).add(path.basename(file)));
     }
   }
@@ -448,7 +506,7 @@ function* writtenLessons(calls) {
     yield* tried(() => {
       const folder = path.join(top, 'lessons');
       const files = fs.readdirSync(folder).filter((name) => LESSON_FILE.test(name)).map((name) => {
-        const bytes = fs.readFileSync(path.join(folder, name));
+        const bytes = readNamed(path.join(folder, name));
         return { name, bytes, text: bytes.toString('utf8') };
       });
       const { problems } = ladder(files);
@@ -474,7 +532,10 @@ export const RULES = [{
   missing: ({ name, problem }) => (problem ? `${shellWord(`lessons/${name}`)} ${problem}` : null),
   command: ({ root }) => {
     const checkout = root.split(path.sep).join('/');
-    const check = `node ${word(`${checkout}/checks/check-lessons.mjs`)}`;
+    const none = noCommandFor([checkout, process.env.KAIZEN_ROOT ?? '']);
+    if (none !== undefined) return none;
+    // The check of Kaizen: the checkout may be older than it, or the clone of a stranger.
+    const check = `node ${kaizenTool('checks/check-lessons.mjs')}`;
     const at = `--kaizen-root ${word(checkout)}`;
     return `see the keys in use with ${check} --keys ${at}, correct the lesson, then run ${check} --library ${at}`;
   },
@@ -582,12 +643,14 @@ function readWrites(seen, entry) {
 }
 
 // The calls of one entry that may have written a lesson of a library, by their id: those whose path or command names lessons
-// and a dated file. One that failed is dropped.
+// and a dated file. An edit that failed is dropped; a command may write and then fail, so the time of its result is kept.
 function readLessons(seen, entry) {
   const content = entry?.message?.content;
   if (!Array.isArray(content)) return;
   for (const item of content) {
-    if (item?.type === 'tool_result' && item.is_error) seen.lessons?.delete(item.tool_use_id);
+    const failed = item?.type === 'tool_result' && item.is_error ? seen.lessons?.get(item.tool_use_id) : undefined;
+    if (failed && !failed.edit && isTime(entry.timestamp)) failed.end = Date.parse(entry.timestamp);
+    else if (failed) seen.lessons.delete(item.tool_use_id);
     if (item?.type !== 'tool_use') continue;
     const edit = EDIT_TOOLS.includes(item.name);
     const written = edit ? item.input?.file_path ?? item.input?.notebook_path : SHELL_TOOLS.includes(item.name) ? item.input?.command : undefined;

@@ -23,7 +23,8 @@ export function ladder(files) {
     const value = (label) => lines.findLast((line) => line.startsWith(`- ${label}:`))?.slice(label.length + 3).trim();
     const key = value('Cue key');
     if (key === undefined) problems.set(name, 'lacks - Cue key:');
-    else if (!SLUG.test(key)) problems.set(name, `has a cue key that is no slug: ${shown(key)}`);
+    // The value is not told: it may be anything, a secret too, and the line is logged.
+    else if (!SLUG.test(key)) problems.set(name, 'has a cue key that is no slug');
     if (problems.has(name)) continue;
     const names = keys.get(key) ?? [];
     keys.set(key, [...names, name]);

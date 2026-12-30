@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { ladder } from '../tools/compliance/lesson-file.mjs';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..').replace(/\\/g, '/');
 const CHECK = `${REPO}/checks/check-lessons.mjs`;
@@ -436,28 +437,41 @@ test('ladder: no key, a key that is no slug, an empty next step, another word an
     '2026-01-04-empty': lesson(''),
     // The last line of a file counts, in both directions.
     '2026-01-05-last-bad': `${lesson('k')}- Cue key: two words\n`,
-    // A value is cut at 80 characters, and one a shell would act on is printed as data.
+    // The value is never printed: it may be a secret.
     '2026-01-06-long': lesson(`a$${'b'.repeat(100)}`),
     '2026-01-07-last-good': `\uFEFF${lesson('K')}- Cue key: k\n`.replace(/\n/g, '\r\n'),
     '2026-01-08-empty-step': lesson('k', ''),
     '2026-01-09-word': lesson('k', 'todo: write it'),
     '2026-01-10-bare': lesson('k', 'script:'),
     '2026-01-11-no-colon': lesson('k', 'hook to build'),
+    '2026-01-12-lead': lesson('-k'),
+    '2026-01-13-low': lesson('a_b'),
+    '2026-01-14-digit': lesson('9k'),
+    '2026-01-15-later': lesson('k', 'later, script: x'),
+    '2026-01-16-case': lesson('k', 'Script: x'),
+    '2026-01-17-plural': lesson('k', 'scripts: x'),
+    '2026-01-18-blank': lesson('k', 'script : x'),
+    '2026-01-19-indented': '  - Cue key: k\n',
+    '2026-01-20-bom': '\uFEFF- Cue key: with-bom\r\n',
     // A file that is no lesson of the library is not judged.
     notes: 'x\n',
   });
   printed(library(s), 1, [
     'FAIL lessons/2026-01-01-none.md | lacks - Cue key:',
-    'FAIL lessons/2026-01-02-capital.md | has a cue key that is no slug: Not-a-slug',
-    'FAIL lessons/2026-01-03-dash.md | has a cue key that is no slug: k-',
-    'FAIL lessons/2026-01-04-empty.md | has a cue key that is no slug: ',
-    'FAIL lessons/2026-01-05-last-bad.md | has a cue key that is no slug: two words',
-    `FAIL lessons/2026-01-06-long.md | has a cue key that is no slug: 'a\\x24${'b'.repeat(78)}'`,
+    'FAIL lessons/2026-01-02-capital.md | has a cue key that is no slug',
+    'FAIL lessons/2026-01-03-dash.md | has a cue key that is no slug',
+    'FAIL lessons/2026-01-04-empty.md | has a cue key that is no slug',
+    'FAIL lessons/2026-01-05-last-bad.md | has a cue key that is no slug',
+    'FAIL lessons/2026-01-06-long.md | has a cue key that is no slug',
     `FAIL lessons/2026-01-08-empty-step.md | ${needsStep(2, 'k')}`,
     `FAIL lessons/2026-01-09-word.md | ${BAD_STEP}`,
     `FAIL lessons/2026-01-10-bare.md | ${BAD_STEP}`,
     `FAIL lessons/2026-01-11-no-colon.md | ${BAD_STEP}`,
-    'LIBRARY FAIL 10/11',
+    'FAIL lessons/2026-01-12-lead.md | has a cue key that is no slug',
+    'FAIL lessons/2026-01-13-low.md | has a cue key that is no slug',
+    ...['15-later', '16-case', '17-plural', '18-blank'].map((name) => `FAIL lessons/2026-01-${name}.md | ${BAD_STEP}`),
+    'FAIL lessons/2026-01-19-indented.md | lacks - Cue key:',
+    'LIBRARY FAIL 17/20',
   ]);
 });
 
@@ -465,6 +479,14 @@ test('ladder: --keys prints each key with its count and names in order, with and
   const s = libraryOf({ '2026-01-03-c': lesson('b'), '2026-01-01-a': lesson('b'), '2026-01-02-b': lesson('a-z'), '2026-01-04-d': lesson('a'), '2026-01-05-e': lesson('Bad') });
   const lines = ['a 1: 2026-01-04-d.md', 'a-z 1: 2026-01-02-b.md', 'b 2: 2026-01-01-a.md, 2026-01-03-c.md'];
   printed(keysOf(s), 0, lines);
+  // A name a shell would act on is printed as data, and a long key is cut.
+  const long = 'x'.repeat(90);
+  const odd = libraryOf({ '2026-01-01-$i j': lesson(long), '2026-01-02-b': lesson(long), '2026-01-03-$c': lesson() });
+  printed(keysOf(odd), 0, [`${'x'.repeat(80)} 2: '2026-01-01-\\x24i j.md', 2026-01-02-b.md`]);
+  printed(library(odd), 1, ["FAIL 'lessons/2026-01-03-\\x24c.md' | lacks - Cue key:", `FAIL lessons/2026-01-02-b.md | ${needsStep(2, 'x'.repeat(80))}`, 'LIBRARY FAIL 2/3']);
+  // The files may be given in any order.
+  const given = ['c', 'a', 'b'].map((name) => ({ name, text: lesson('k') }));
+  assert.deepEqual([[...ladder(given).keys], [...ladder(given).problems.keys()]], [[['k', ['a', 'b', 'c']]], ['b', 'c']]);
   // The item folder is accepted and not read, and nothing is judged.
   printed(run([`${s.dir}/no-such-item`, '--keys', '--kaizen-root', s.kz]), 0, lines);
   printed(run(['--keys', s.item], { KAIZEN_ROOT: s.kz }), 0, lines);
