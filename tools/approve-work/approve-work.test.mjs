@@ -1103,6 +1103,19 @@ test('mode: of two approvals of one plan at once, the mode that one of them was 
     const record = readRecord(plan);
     assert.deepEqual([record.mode, record.missing, record.approved], ['single', undefined, entries(w.home)[0].added], `crossed ${crossed}`);
   }
+  // Both were given one: the newer, ended first, keeps its own.
+  const w = modeWorld();
+  const plan = w.planAt(together());
+  const older = await stalled(w, stallAt('stall-plan.mjs', 'readFileSync', '/PLAN\\.md$/'), plan, ['--mode', 'single']);
+  ok(w.approve(plan, ['--mode', 'hub-worker']));
+  ok(await older.resume());
+  assert.equal(readRecord(plan).mode, 'hub-worker');
+  // The older one read a text that changed since: its mode is not for the newer text.
+  const stale = await stalled(w, stallAt('stall-lock.mjs', 'openSync', '/approve-work-records[\\\\/]queue\\.lock$/'), plan, ['--mode', 'single']);
+  fs.writeFileSync(plan, together('S2'));
+  ok(w.approve(plan));
+  ok(await stale.resume());
+  assert.deepEqual([readRecord(plan).mode, readRecord(plan).missing], [undefined, ['mode']]);
 });
 
 test('mode: in enforce a missing mode refuses with the question, and the skip variable leaves the rule out', () => {
