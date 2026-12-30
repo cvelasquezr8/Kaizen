@@ -72,6 +72,7 @@ flowchart LR
 | Discovery | Researches the code, data and business rules before a plan, and lists what is still unknown. | Guided |
 | Planning interview | Asks you numbered questions, each with a recommended answer, until the goal is clear. | Guided |
 | Plan check and plan judge | A linter finds specs without tasks and tasks without validators; a model that did not write the plan tries to refute it. | Guided |
+| Plan approval check | When a plan approval is recorded (`tools/approve-work`), looks for its gate, estimate, order of tasks, research, your answers, judge report and hidden tests, and asks how to split tasks that can run together. | Log only |
 | Decision challenge | Attacks a choice that is hard to reverse, such as a data migration, before it is made. | Guided |
 | Estimates and waves | Estimates a task from past ones and shows which tasks can run at the same time. | Guided |
 | Task board | Shows every task of a large work item with its state and proof, plus a board for the final review. | Guided |
@@ -101,14 +102,14 @@ flowchart LR
 ### Safety
 | Function | What it does | Status |
 | --- | --- | --- |
-| Publishing guard | Stops a push, a pull request, a merge of one or a release until your own words allow it. | Active |
+| Publishing guard | Stops a push, a pull request, a merge of one or a release until your own words allow it. It only logs a push of code to main with no green run of the full suite. | Active |
 | Destructive command guard | Stops force pushes, hard resets, `git clean`, deletion of protected branches, skipped git hooks and killing processes by name. Most other rules only log, recursive deletes included. | Active |
 | Commit guard | Stops commits with a secret token in the message or the added lines, or with AI attribution or internal workflow phrases in the message. Its other rules mostly log. | Active |
 | Install gate | Stops a plugin install until the plugin was scanned and reviewed. A skill copied or installed straight into the skills folder is only logged. | Active |
 | Codex guard | Stops a direct `codex exec`, so Codex runs only through the audit wrapper. | Active |
 | Secret file guard | Notices reads of `.env` files, keys and credentials. | Log only |
-| Edit surface guard | Notices a worker that uses the edit tools on files outside its brief. It does not see shell writes. | Log only |
-| Quota guard | Notices a worker launched when the account is close to its usage limit (needs the readings of [`tools/usage`](tools/usage/README.md)). | Log only |
+| Edit surface guard | Notices a worker that uses the edit tools on files outside its brief, and a main session that edits before it names its lane, or edits code itself in an Item. It does not see shell writes. | Log only |
+| Quota guard | Notices a worker launched when the account is close to its usage limit (needs the readings of [`tools/usage`](tools/usage/README.md)), or a tagged agent launched without the step before it: a task row, a challenge record or an audit packet. | Log only |
 
 The guards catch common mistakes of a cooperative agent. They are not a sandbox: they do not stop a hostile agent, they miss some ordinary ways to write a command, and they trust the agent when it quotes your approval. [The threat model](hooks/THREAT-MODEL.md) lists the known gaps; read it before you rely on them.
 
