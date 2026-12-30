@@ -18,8 +18,8 @@ const REPO = path.resolve(HERE, '..', '..');
 const WIN = process.platform === 'win32';
 const USAGE = 'usage: node tools/function-tests/function-tests.mjs --set <name> | --wave <n> | --function <id>';
 const KINDS = ['due', 'quiet', 'skipped'];
-const CASE_VARS = ['KAIZEN_ITEMS_ROOT', 'KAIZEN_RAMQUEUE_USER_HOME', 'KAIZEN_RAMQUEUE_OWNER_PID', 'KAIZEN_WATCHDOG_STALL', 'KAIZEN_WATCHDOG_EVERY', 'KAIZEN_WATCHDOG_WAIT'];
-const PATH_VARS = ['KAIZEN_ITEMS_ROOT', 'KAIZEN_RAMQUEUE_USER_HOME'];
+const CASE_VARS = ['KAIZEN_ITEMS_ROOT', 'KAIZEN_ROOT', 'KAIZEN_RAMQUEUE_USER_HOME', 'KAIZEN_RAMQUEUE_OWNER_PID', 'KAIZEN_WATCHDOG_STALL', 'KAIZEN_WATCHDOG_EVERY', 'KAIZEN_WATCHDOG_WAIT'];
+const PATH_VARS = ['KAIZEN_ITEMS_ROOT', 'KAIZEN_ROOT', 'KAIZEN_RAMQUEUE_USER_HOME'];
 const INPUT_PATHS = ['cwd', 'transcript_path', 'agent_transcript_path'];
 const EXIT_2_IS_NO_DENY = ['PostToolUse', 'PostToolUseFailure', 'SessionEnd', 'InstructionsLoaded']; // events where exit 2 blocks nothing
 // Variables of the caller that nothing a case starts gets: those of the tools listed, those whose name says it holds a
@@ -99,17 +99,20 @@ function inTime(cfg, left, name, call) {
 }
 
 // True when value names a place in root (a real path). Its text must begin in root, so nothing elsewhere (another drive, a
-// server) is ever looked up; then neither `..` nor a link on the way may lead out.
+// server) is ever looked up; then neither `..` nor a link on the way may lead out. A program may follow the links of the path
+// as written or take its `..` out of the text first, so both are walked.
 function inside(root, value) {
   const fold = (p) => (WIN ? p.replaceAll('/', '\\').toLowerCase() : p);
   const within = (p) => fold(p) === fold(root) || fold(p).startsWith(fold(root) + path.sep);
   if (!within(value) || !within(path.resolve(value))) return false;
-  let at = root;
   try {
-    for (const part of value.slice(root.length).split(WIN ? /[\\/]/ : '/')) {
-      at = path.join(at, part);
-      if (fs.lstatSync(at, { throwIfNoEntry: false })?.isSymbolicLink()) at = fs.realpathSync.native(at);
-      if (!within(at)) return false;
+    for (const text of [value, path.resolve(value)]) {
+      let at = root;
+      for (const part of text.slice(root.length).split(WIN ? /[\\/]/ : '/')) {
+        at = path.join(at, part);
+        if (fs.lstatSync(at, { throwIfNoEntry: false })?.isSymbolicLink()) at = fs.realpathSync.native(at);
+        if (!within(at)) return false;
+      }
     }
   } catch {
     return false; // a link that leads nowhere, or a path that cannot be read
@@ -199,7 +202,7 @@ async function inScratch(cfg, fn) {
   }
 }
 
-// The reason of a case followed by that of a scratch folder that stayed, or null when there is neither.
+// Two reasons a case may fail for, joined; the one there is when there is one, and null when there is neither.
 const withHeld = (why, held) => [why, held].filter(Boolean).join('; ') || null;
 
 // The hooks the wiring starts for a call: every group whose matcher takes the whole name; no matcher, or `*`, takes all.
@@ -253,10 +256,11 @@ function refusal(cfg, s, event, vars, input) {
   return undefined;
 }
 
-// Lets a case make its files, and returns the variables it sets.
+// Lets a case make its files, and returns the variables it sets, in a copy: each is read once, so what is checked is what is
+// passed on.
 async function prepared(cfg, entry, s, left) {
   await inTime(cfg, left, 'files', () => entry.files?.(s));
-  return (await inTime(cfg, left, 'env', () => entry.env?.(s))) ?? {};
+  return { ...(await inTime(cfg, left, 'env', () => entry.env?.(s))) };
 }
 
 const logs = (s) => ({
@@ -264,15 +268,40 @@ const logs = (s) => ({
   runLog: jsonLines(path.join(s.guardHome, 'logs', 'runs.jsonl')),
 });
 
+// A copy of what a hook case saw without what a rule, `<entry>/<rule>`, left: its lines of the guard log and its refusals on
+// stderr, lines of the form `<hook>: <reason>: <command>` with the reason of a line of the log. Such a line goes only when the
+// longest logged reason it begins with is one of that rule alone: a line two rules could have written stays, so the case fails
+// and never passes by mistake. undefined when the rule left no line, so that nothing could be taken out.
+function withoutRule(seen, named) {
+  const own = (line) => `${line.guard}/${line.rule}` === named;
+  const mine = seen.guardLog.filter(own);
+  if (!mine.length) return undefined;
+  const copy = structuredClone(seen);
+  copy.guardLog = copy.guardLog.filter((line) => !own(line));
+  // The text of a stderr line after the name of the hook that says it; nothing for a line that names none.
+  const said = (line) => /^[\w-]+: (.*)/.exec(line)?.[1] ?? '';
+  const longest = (lines, text) => Math.max(0, ...lines.map((line) => line.reason).filter((reason) => reason && text.startsWith(`${reason}: `)).map((reason) => reason.length));
+  const its = (line) => longest(mine, said(line)) > longest(copy.guardLog, said(line));
+  for (const hook of copy.hooks) hook.stderr = hook.stderr.split('\n').filter((line) => !its(line)).join('\n');
+  return copy;
+}
+
 // Why what a case saw does not pass, or null: the proof is there when due and only then, with the declared decision, and not
-// when `without` (a hook or a rule) is left out.
+// when `without` (a hook or a rule) is left out. A due case that names a rule is also looked at without what that rule left,
+// also when its decision is wrong, and then both are said.
 async function judged(cfg, left, s, entry, kind, seen, without, decided) {
   const got = decided(); // before proof, which is handed the same lines and may take one out
-  const proven = Boolean(await inTime(cfg, left, 'proof', () => entry.proof(seen, s)));
+  const named = kind === 'due' ? entry.rule : undefined;
+  const rest = named && withoutRule(seen, named); // before proof too, which may change what it is given
+  const found = async (given) => Boolean(await inTime(cfg, left, 'proof', () => entry.proof(given, s)));
+  const proven = await found(seen);
   if (kind === 'skipped') return proven ? `the proof is there without ${without}` : null;
   if (proven !== (kind === 'due')) return `${proven ? 'the proof is there' : 'no proof'} (decision ${got})`;
   const want = kind === 'quiet' ? entry.expect?.quiet ?? 'allow' : entry.expect?.due;
-  return want && got !== want ? `decision ${got}, expected ${want}` : null;
+  const off = want && got !== want ? `decision ${got}, expected ${want}` : null;
+  if (!named) return off;
+  if (!rest) return withHeld(off, `${named} left no line`);
+  return withHeld(off, (await found(rest)) ? `the proof stays without ${named}` : null);
 }
 
 // One case of a hook function: null when it passes, else why it failed.
@@ -403,13 +432,26 @@ function modCases(cfg, entry) {
   };
 }
 
+// Why the rule a case names is refused: no list of the checkout under test holds it under its entry. A file of lists that
+// cannot be read, or is not JSON, holds none, and its cause is said.
+function unlisted(cfg, named) {
+  let lists;
+  try { lists = JSON.parse(fs.readFileSync(cfg.ruleLists, 'utf8')); } catch (e) {
+    return `no list holds the rule ${String(named)}: cannot read ${cfg.ruleLists}: ${e.code ?? 'not JSON'}`;
+  }
+  const [entry, ...rule] = typeof named === 'string' ? named.split('/') : [];
+  const list = lists && Object.hasOwn(lists, entry) ? lists[entry] : undefined;
+  return Array.isArray(list) && list.includes(rule.join('/')) ? undefined : `no list of ${cfg.ruleLists} holds the rule ${String(named)}`;
+}
+
 // Why the case is about another hook or mod than the one that serves the function: the first its contract entry lists. A mod
 // is only that folder of this checkout: the tests of another one say nothing about the shipped mod. A command case is about
-// the tool or check of its script, taken from the real path of the script, in any place of the entry.
+// the tool or check of its script, taken from the real path of the script, in any place of the entry. Also why the rule a
+// case names is refused: only a hook case takes one.
 function mismatch(cfg, id, entry) {
   const components = [cfg.functions[id].components].flat();
   if (entry.command !== undefined) {
-    const other = ['event', 'removes', 'mod'].find((key) => entry[key] !== undefined);
+    const other = ['event', 'removes', 'mod', 'rule'].find((key) => entry[key] !== undefined);
     if (other) return `a command case takes no ${other}`;
     if (typeof entry.skips !== 'string' || !entry.skips.trim()) return 'a command case needs skips, the name of the rule its skipped case leaves out';
     const wrong = scriptRefusal(cfg, entry.command);
@@ -422,12 +464,14 @@ function mismatch(cfg, id, entry) {
     return `the case is about ${about}, but the contract gives ${id} ${listed || 'no tool and no check'}`;
   }
   if (entry.mod !== undefined && typeof entry.mod !== 'string') return `mod is not a text: ${inspect(entry.mod)}`;
+  if (entry.mod !== undefined && entry.rule !== undefined) return 'a mod case takes no rule';
   const mod = entry.mod && slashed(entry.mod);
   const about = mod ? `mod:${path.posix.basename(mod)}` : `hook:${entry.removes}`;
   const listed = components.find((component) => /^(hook|mod):/.test(component));
   if (about !== listed) return `the case is about ${about}, but the contract gives ${id} ${listed ?? 'no hook and no mod'}`;
   const folder = `skills/${listed.slice(listed.indexOf(':') + 1)}`;
-  return mod && mod !== folder ? `the mod of ${id} is ${folder}, not ${entry.mod}` : undefined;
+  if (mod && mod !== folder) return `the mod of ${id} is ${folder}, not ${entry.mod}`;
+  return entry.rule === undefined ? undefined : unlisted(cfg, entry.rule);
 }
 
 async function runOne(cfg, id) {
@@ -476,6 +520,7 @@ async function load(options) {
     functions: part(options.contractFile ?? path.join(REPO, 'checks', 'functions.json'), 'functions'),
     wiring: part(options.wiringFile ?? path.join(hooksRoot, 'settings.snippet.json'), 'hooks'),
     guards: read(path.join(hooksRoot, 'guards.default.json')),
+    ruleLists: path.join(hooksRoot, 'lib', 'hook-rules.json'), // read only for a case that names a rule
     timeoutMs: options.timeoutMs ?? CASE_MS,
     entries: new Map(),
     sets: new Map(),

@@ -59,7 +59,7 @@ const START = '2001-01-01T00:00:00.000Z';
 const OLD_CLOSE = { kind: 'close', time: '2000-06-01T00:00:00.000Z', task: 'T1' };
 const slashed = (p) => p.replaceAll('\\', '/');
 // A date of long ago, so that no close row is written for it.
-const row = (id, state = 'done', updated = '2000-01-01') => `| ${id} Export | ${state} | \`npm test\` | note | ${updated} |`;
+const row = (id, state = 'done', updated = '2000-01-01', validator = '`npm test`') => `| ${id} Export | ${state} | ${validator} | note | ${updated} |`;
 const board = (rows) => ['# Board', '', '| Task | State | Validator | Detail | Updated |', '| --- | --- | --- | --- | --- |', ...rows, ''].join('\n');
 const line = (type, content, extra = {}) => JSON.stringify({ type, message: { role: type, content }, ...extra });
 const toolUse = (name, input, { id, ...extra } = {}) => line('assistant', [{ type: 'tool_use', ...(id ? { id } : {}), name, input }], extra);
@@ -99,7 +99,7 @@ function world(t, { rows = [row('T1')], ledger = [] } = {}) {
     toolUse('mcp__engram__mem_save', { title: 'x' }),
   ];
   // copied: lines that stand before the first one of this session.
-  const stop = ({ calls = closing(['T1']), session = 'sess-1', env = {}, extra = {}, preload, started, copied = [] } = {}) => {
+  const stop = ({ calls = closing(['T1']), session = 'sess-1', env = {}, extra = {}, preload, started, copied = [], script = hook } = {}) => {
     const transcript = path.join(base, `${session}.jsonl`);
     const first = line('user', 'go', started ? { timestamp: started } : {});
     fs.writeFileSync(transcript, `${[...copied, first, ...SKILLS.map((skill) => toolUse('Skill', { skill })), ...calls].join('\n')}\n`);
@@ -108,13 +108,13 @@ function world(t, { rows = [row('T1')], ledger = [] } = {}) {
     delete environment.KAIZEN_ROLE;
     const input = { hook_event_name: 'Stop', session_id: session, transcript_path: transcript, cwd: base, stop_hook_active: false, ...extra };
     const load = preload ? ['--import', pathToFileURL(preload).href] : [];
-    return spawnSync(process.execPath, [...load, hook], { input: JSON.stringify(input), encoding: 'utf8', env: { ...environment, ...env } });
+    return spawnSync(process.execPath, [...load, script], { input: JSON.stringify(input), encoding: 'utf8', env: { ...environment, ...env } });
   };
   const guards = (entry, others = {}) => fs.writeFileSync(path.join(home, 'guards.json'), JSON.stringify({ guards: { 'close-check': entry, ...others } }));
   const decisions = () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
   // What a case compares of each decision.
   const made = () => decisions().map((d) => `${d.verdict} ${d.rule} ${d.task}`);
-  return { base, root, home, dir, log, item, mark, joins, closing, stop, guards, decisions, made };
+  return { base, root, home, kaizen, dir, log, item, mark, joins, closing, stop, guards, decisions, made };
 }
 const ran = (r, status = 0) => assert.equal(r.status, status, r.stderr);
 const silent = (r) => {
@@ -659,4 +659,233 @@ test('close rules: a rule gets the compliance gaps of the task also at a Stop af
   ]);
   assert.deepEqual(gapsOfStop(), first);
   assert.equal(closes(), 1);
+});
+
+// The rules of the records are those of the shipped table, so their cases run the hook of the repository itself.
+const shipped = path.join(repo, 'hooks', 'task-close-check', 'task-close-check.mjs');
+const STAMP = '2000-01-02T00:00:00.000Z';
+const lessonRow = (note, task = 'T1') => ({ kind: 'lesson', time: STAMP, task, note });
+const tddRow = (task = 'T1') => ({ kind: 'tdd', time: STAMP, task, red: 'yes', green: 'yes', tests_added: 1 });
+const LESSON = ['# Lesson: demo', '', '- Cue: a cue.', '- Evidence: some evidence.', '- Probe result: no difference found.', '- Control: the same task without it.', '- Decision: adopted.', ''].join('\n');
+const unprobed = (text) => text.replace('no difference found.', 'unprobed.');
+const deferred = unprobed(LESSON).replace('adopted.', 'deferred (unprobed).');
+const put = (file, text) => {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, text);
+};
+
+// A world whose Kaizen root holds these files and a lessons/ folder. note: the lesson row of T1, before the rows of ledger.
+function records(t, { note, files = {}, rows, ledger = [tddRow()] } = {}) {
+  const w = world(t, { rows, ledger: [...(note === undefined ? [] : [lessonRow(note)]), ...ledger] });
+  fs.mkdirSync(path.join(w.kaizen, 'lessons'));
+  for (const [name, text] of Object.entries(files)) put(path.join(w.kaizen, name), text);
+  return { ...w, stop: (options) => w.stop({ script: shipped, ...options }) };
+}
+// What one Stop in log mode records, each as the rule and its reason.
+function said(w, options) {
+  silent(w.stop(options));
+  return w.decisions().map((d) => `${d.rule} ${d.reason}`);
+}
+const named = (rule, serves, what) => [`${rule} ${reasonOf(serves, 'T1', what)}`];
+// In enforce mode, so that a rule that should ask nothing cannot pass by only recording.
+function asksNothing(w, options) {
+  w.guards({ mode: 'enforce' });
+  silent(w.stop(options));
+  assert.deepEqual(w.decisions(), []);
+}
+function refuses(w, line, options) {
+  w.guards({ mode: 'enforce' });
+  const r = w.stop(options);
+  ran(r, 2);
+  assert.deepEqual(stderrLines(r), [line]);
+}
+
+test('records: lesson-file names a lesson file of the latest lesson row that is missing or lacks a line', (t) => {
+  const file = (what) => named('lesson-file', 'F02', what);
+  assert.deepEqual(said(records(t, { note: 'kaizen:gone.md' })), file('the lesson file lessons/gone.md'));
+  const bare = records(t, { note: 'kaizen:bare.md', files: { 'lessons/bare.md': '- Probe result: none.\n' } });
+  assert.deepEqual(said(bare), file('lessons/bare.md lacks - Cue:, - Evidence:'));
+
+  // A later row replaces the one that named a good file.
+  const later = records(t, { note: 'kaizen:good.md', files: { 'lessons/good.md': LESSON }, ledger: [tddRow(), lessonRow('kaizen:gone.md')] });
+  assert.deepEqual(said(later), file('the lesson file lessons/gone.md'));
+
+  // A path that leaves lessons/, written out or through a link, is no lesson file, whatever it holds.
+  assert.deepEqual(said(records(t, { note: 'kaizen:../CORE.md', files: { 'CORE.md': LESSON } })), file('the lesson file lessons/../CORE.md'));
+  const linked = records(t, { note: 'kaizen:linked/x.md', files: { 'outside/x.md': LESSON } });
+  fs.symlinkSync(path.join(linked.kaizen, 'outside'), path.join(linked.kaizen, 'lessons', 'linked'), 'junction');
+  assert.deepEqual(said(linked), file('the lesson file lessons/linked/x.md'));
+
+  // The refusal of such a path asks for another row, never for work on that file, and the name is judged before any file is
+  // touched.
+  const another = (name) => `task-close-check: ${reasonOf('F02', 'T1', `the lesson file ${name}`)}: record its lesson row again with a file that is inside lessons/`;
+  refuses(linked, another('lessons/linked/x.md'));
+  const leaving = records(t, { note: 'kaizen:../outside.md', files: { 'outside.md': LESSON } });
+  const touched = path.join(leaving.base, 'touched.txt');
+  const spy = path.join(leaving.base, 'spy.mjs');
+  fs.writeFileSync(spy, `import fs from 'node:fs';
+for (const name of ['realpathSync', 'statSync', 'readFileSync']) {
+  const own = fs[name];
+  fs[name] = Object.assign((file, ...rest) => {
+    if (String(file).endsWith('outside.md')) fs.appendFileSync(${JSON.stringify(touched)}, name + ' ');
+    return own(file, ...rest);
+  }, own);
+}
+`);
+  refuses(leaving, another('lessons/../outside.md'), { preload: spy });
+  assert.equal(fs.existsSync(touched), false);
+
+  // A file that is there and cannot be read is one line with the cause: no decision, no refusal and no word of its probe.
+  const locked = records(t, { note: 'kaizen:good.md', files: { 'lessons/good.md': unprobed(LESSON) } });
+  locked.guards({ mode: 'enforce' });
+  const busy = path.join(locked.base, 'busy.mjs');
+  fs.writeFileSync(busy, `import fs from 'node:fs';
+const own = fs.readFileSync;
+fs.readFileSync = (file, ...rest) => {
+  if (String(file).endsWith('good.md')) throw Object.assign(new Error('EBUSY: resource busy or locked, read'), { code: 'EBUSY' });
+  return own(file, ...rest);
+};
+`);
+  const unread = locked.stop({ preload: busy });
+  ran(unread);
+  assert.deepEqual(stderrLines(unread), [`task-close-check: close rule lesson-file failed for T1 in ${ALPHA}: EBUSY: resource busy or locked, read`]);
+  assert.deepEqual(locked.decisions(), []);
+
+  // With no KAIZEN_ROOT the lessons of the checkout the hook runs from are looked in.
+  assert.deepEqual(said(records(t, { note: 'kaizen:none-such.md' }), { env: { KAIZEN_ROOT: undefined } }), file('the lesson file lessons/none-such.md'));
+  // A long name is cut.
+  assert.deepEqual(said(records(t, { note: `kaizen:${'a'.repeat(300)}` })), file(`the lesson file lessons/${'a'.repeat(112)}...`));
+
+  // A name with what a shell reads is printed as quoted data.
+  assert.deepEqual(said(records(t, { note: 'kaizen:a$b.md' })), file("the lesson file 'lessons/a\\x24b.md'"));
+
+  refuses(records(t, { note: 'kaizen:gone.md' }), `task-close-check: ${reasonOf('F02', 'T1', 'the lesson file lessons/gone.md')}: complete lessons/gone.md as lessons/README.md says`);
+
+  // With no lessons/ folder there is one line, no decision and no second line from the rule of the probe.
+  const bareRoot = records(t, { note: 'kaizen:gone.md' });
+  fs.rmdirSync(path.join(bareRoot.kaizen, 'lessons'));
+  const r = bareRoot.stop();
+  ran(r);
+  assert.deepEqual(stderrLines(r), [`task-close-check: close rule lesson-file failed for T1 in ${ALPHA}: no lessons/ folder under the Kaizen root: set KAIZEN_ROOT to the Kaizen checkout`]);
+  assert.deepEqual(bareRoot.decisions(), []);
+});
+
+test('records: lesson-file asks nothing of a lesson file that is there', (t) => {
+  const windows = `\uFEFF${LESSON.replace(/\n/g, '\r\n')}`;
+  // A byte order mark right before a needed line, and a value written below its key.
+  const marked = '\uFEFF- Cue: a.\r\n- Evidence: b.\r\n- Probe result: c.\r\n';
+  const listed = LESSON.replace(' no difference found.', '\n  - before: three.');
+  for (const [note, text] of [['kaizen:good.md', LESSON], ['kaizen:lessons/good.md', LESSON], ['kaizen: good.md', windows], ['kaizen:good.md', marked], ['kaizen:good.md', listed]]) {
+    asksNothing(records(t, { note, files: { 'lessons/good.md': text } }));
+  }
+  // A file name may begin with two dots.
+  asksNothing(records(t, { note: 'kaizen:..good.md', files: { 'lessons/..good.md': LESSON } }));
+  // A later row replaces the one that named no file.
+  asksNothing(records(t, { note: 'kaizen:gone.md', files: { 'lessons/good.md': LESSON }, ledger: [tddRow(), lessonRow('kaizen:good.md')] }));
+  // The same file under another name than the row gives is not there.
+  assert.equal(said(records(t, { note: 'kaizen:other.md', files: { 'lessons/good.md': LESSON } })).length, 1);
+});
+
+test('records: lesson-file is quiet for a lesson of none, project or dropped', (t) => {
+  for (const note of ['none', 'project:notes/rules.md', 'dropped:already written', undefined]) asksNothing(records(t, { note }));
+  // Only the row of this task counts.
+  asksNothing(records(t, { note: 'none', ledger: [tddRow(), lessonRow('kaizen:gone.md', 'T2')] }));
+  assert.equal(said(records(t, { note: 'kaizen:notes/rules.md' })).length, 1);
+});
+
+test('records: lesson-probe names an adopted lesson with no probe result or no control run', (t) => {
+  const probed = (text) => said(records(t, { note: 'kaizen:x.md', files: { 'lessons/x.md': text } }));
+  const unmet = (what) => named('lesson-probe', 'F03', `lessons/x.md is adopted without ${what}`);
+  const result = (value) => LESSON.replace(' no difference found.', value);
+  const control = (line) => LESSON.replace('- Control: the same task without it.', line);
+  assert.deepEqual(probed(unprobed(LESSON)), unmet('a probe result'));
+  assert.deepEqual(probed(result('')), unmet('a probe result'));
+  assert.deepEqual(probed(control('')), unmet('a control run'));
+  assert.deepEqual(probed(control('- Control:')), unmet('a control run'));
+  assert.deepEqual(probed(control('- Control: Not run.')), unmet('a control run'));
+  assert.deepEqual(probed(unprobed(control(''))), unmet('a probe result and a control run'));
+  // No letter case counts, and the last line of each key decides.
+  const last = `${deferred}- decision: ADOPTED.\n`;
+  assert.deepEqual(probed(last.replace('unprobed.', 'Unprobed.')), unmet('a probe result'));
+  assert.deepEqual(probed(`\uFEFF${`${LESSON}- Probe result: unprobed.\n`.replace(/\n/g, '\r\n')}`), unmet('a probe result'));
+
+  // The file is read once for each task, so that a save during the Stop cannot have both rules name it.
+  const saved = records(t, { note: 'kaizen:x.md', files: { 'lessons/x.md': LESSON.replace('- Cue:', 'Cue:') } });
+  const save = path.join(saved.base, 'save.mjs');
+  fs.writeFileSync(save, `import fs from 'node:fs';
+const own = fs.readFileSync;
+let reads = 0;
+fs.readFileSync = (file, ...rest) => {
+  const text = own(file, ...rest);
+  if (String(file).endsWith('x.md') && ++reads === 1) fs.writeFileSync(file, ${JSON.stringify(unprobed(LESSON))});
+  return text;
+};
+`);
+  assert.deepEqual(said(saved, { preload: save }), named('lesson-file', 'F02', 'lessons/x.md lacks - Cue:'));
+
+  const open = records(t, { note: 'kaizen:x.md', files: { 'lessons/x.md': control('') } });
+  refuses(open, `task-close-check: ${reasonOf('F03', 'T1', 'lessons/x.md is adopted without a control run')}: run its probe and control, then complete lessons/x.md as lessons/README.md says`);
+});
+
+test('records: lesson-probe asks nothing of a probed or a deferred lesson or of one with no probe line, and alone names an unprobed one that also lacks a line', (t) => {
+  const answered = `${unprobed(LESSON)}- Probe result: found two more.\n`;
+  for (const text of [LESSON, answered]) asksNothing(records(t, { note: 'kaizen:x.md', files: { 'lessons/x.md': text } }));
+  assert.equal(said(records(t, { note: 'kaizen:x.md', files: { 'lessons/x.md': `${answered}- Control: not run.\n` } })).length, 1);
+
+  const replaced = `${unprobed(LESSON)}- Decision: deferred (unprobed).\n`;
+  for (const text of [deferred, replaced]) asksNothing(records(t, { note: 'kaizen:x.md', files: { 'lessons/x.md': text } }));
+  const lacking = records(t, { note: 'kaizen:x.md', files: { 'lessons/x.md': unprobed(LESSON).replace('- Cue:', 'Cue:') } });
+  assert.deepEqual(said(lacking), named('lesson-probe', 'F03', 'lessons/x.md is adopted without a probe result'));
+  const unlisted = records(t, { note: 'kaizen:x.md', files: { 'lessons/x.md': LESSON.replace('- Probe result:', 'Probe result:') } });
+  assert.deepEqual(said(unlisted), named('lesson-file', 'F02', 'lessons/x.md lacks - Probe result:'));
+  assert.equal(said(records(t, { note: 'kaizen:x.md', files: { 'lessons/x.md': `${deferred}- Decision: adopted.\n` } })).length, 1);
+});
+
+test('records: tdd-row names a closed task with no tdd row and gives the command that records it', (t) => {
+  const w = records(t, { ledger: [] });
+  assert.deepEqual(said(w), named('tdd-row', 'F29', 'the tdd row'));
+  const metrics = slashed(path.join(repo, 'tools', 'metrics', 'metrics.mjs'));
+  const missing = reasonOf('F29', 'T1', 'the tdd row');
+  refuses(w, `task-close-check: ${missing}: run node '${metrics}' record '${slashed(w.dir)}' tdd task='T1' red=<yes|no> green=<yes|no> tests_added=<n>`);
+  // The command, filled in, records the row the rule looks for.
+  const recorded = spawnSync(process.execPath, [metrics, 'record', w.dir, 'tdd', 'task=T1', 'red=yes', 'green=yes', 'tests_added=1'], { encoding: 'utf8' });
+  ran(recorded);
+  silent(w.stop());
+
+  // A folder name a shell acts on gets the name to fix, and no command.
+  const unsafe = records(t, { ledger: [] });
+  const beta = unsafe.item('002 - Be$ta', [row('T1')]);
+  unsafe.guards({ mode: 'enforce' });
+  const r = unsafe.stop({ calls: unsafe.closing(['T1'], beta) });
+  ran(r, 2);
+  const [line, ...others] = stderrLines(r);
+  assert.deepEqual(others, []);
+  assert.match(line, /^task-close-check: F29 of T1 in '002 - Be\\x24ta' missing: the tdd row: no command is printed, first fix the folder name in '.*002 - Be\\x24ta', which holds a character a shell reads$/);
+
+  // So does a checkout in such a folder.
+  const moved = records(t, { ledger: [] });
+  const checkout = path.join(moved.base, 'Kaizen (2)');
+  for (const folder of ['hooks', 'tools']) fs.cpSync(path.join(repo, folder), path.join(checkout, folder), { recursive: true, filter: kept });
+  moved.guards({ mode: 'enforce' });
+  const there = moved.stop({ script: path.join(checkout, 'hooks', 'task-close-check', 'task-close-check.mjs') });
+  ran(there, 2);
+  assert.match(there.stderr, /missing: the tdd row: no command is printed, first fix the folder name in '.*Kaizen \\x282\\x29\/tools\/metrics\/metrics\.mjs', which holds a character a shell reads/);
+
+  // So does an id that no row can be written under.
+  const odd = records(t, { rows: [row("a'b")], ledger: [] });
+  refuses(odd, `task-close-check: F29 of 'a\\x27b' in ${ALPHA} missing: the tdd row: no task id the ledger accepts: fix the id in its Task cell first`, { calls: odd.closing(["a'b"]) });
+});
+
+test('records: tdd-row asks nothing of a task with its tdd row', (t) => {
+  asksNothing(records(t));
+  assert.equal(said(records(t, { ledger: [tddRow('T2')] })).length, 1);
+});
+
+test('records: tdd-row is quiet for a task of type doc/method and for tdd: n/a in the Validator cell', (t) => {
+  const typed = (type) => ({ kind: 'task', time: STAMP, task: 'T1', type });
+  asksNothing(records(t, { ledger: [typed('doc/method')] }));
+  const marked = (state) => row('T1', state, '2000-01-01', `\`npm test\`; tdd: n/a`);
+  const excused = records(t, { rows: [marked('done')], ledger: [] });
+  asksNothing(excused, { calls: [toolUse('Edit', { file_path: path.join(excused.dir, 'STATUS.md'), old_string: marked('pending'), new_string: marked('done') }), toolUse('mcp__engram__mem_save', { title: 'x' })] });
+  assert.equal(said(records(t, { ledger: [typed('tool')] })).length, 1);
 });
