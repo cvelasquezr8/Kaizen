@@ -1,6 +1,6 @@
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -88,16 +88,17 @@ function world(t) {
   const due = (rule, keys, folder = dir) => fs.writeFileSync(path.join(folder, `${rule}.due`), keys);
   const mark = (name, folder = dir) => fs.writeFileSync(path.join(folder, name), '');
   // real: the hook of this checkout with its own table, on the profile of this run, not the copy with the made-up rules.
-  const stop = ({ session = 'sess-1', env = {}, extra = {}, lines = [], preload, first = {}, real = false, script = real ? realHook : hook } = {}) => {
+  const stop = ({ session = 'sess-1', env = {}, extra = {}, lines = [], preload, first = {}, real = false, script = real ? realHook : hook, run = spawnSync } = {}) => {
     const transcript = path.join(base, `${session}.jsonl`);
-    fs.writeFileSync(transcript, `${[line('user', 'go', first), ...lines].join('\n')}\n`);
+    const written = `${[line('user', 'go', first), ...lines].join('\n')}\n`;
+    if (!fs.existsSync(transcript) || fs.readFileSync(transcript, 'utf8') !== written) fs.writeFileSync(transcript, written);
     const environment = { ...process.env, HOME: base, USERPROFILE: base, KAIZEN_ITEMS_ROOT: root, KAIZEN_GUARD_HOME: home, KAIZEN_ROOT: base, KAIZEN_METRICS_GATE: 'off' };
     delete environment.KAIZEN_COMPLIANCE;
     delete environment.KAIZEN_ROLE;
     delete environment.CLAUDE_CONFIG_DIR;
     const input = { hook_event_name: 'Stop', session_id: session, transcript_path: transcript, cwd: base, stop_hook_active: false, ...extra };
     const load = preload ? ['--import', pathToFileURL(preload).href] : [];
-    return spawnSync(process.execPath, [...load, script], { input: JSON.stringify(input), encoding: 'utf8', env: { ...environment, ...env } });
+    return run(process.execPath, [...load, script], { input: JSON.stringify(input), encoding: 'utf8', env: { ...environment, ...env } });
   };
   // A preload that changes what the hook reads or writes.
   const preload = (code) => {
@@ -560,6 +561,7 @@ test('handoff: only a handoff this session wrote after the crossing is proof, by
     const w = world(t);
     const file = handoff(w.dir);
     silent(w.stop({ real: true, lines: build(file) }));
+    assert.ok(w.made().length <= 1, w.made().join('\n'));
     return w.made().length === 1;
   };
   const edited = (file, minute = 2, how) => call(minute, 'Write', { file_path: file, content: 'x' }, how);
@@ -575,6 +577,20 @@ test('handoff: only a handoff this session wrote after the crossing is proof, by
   assert.ok(!isAsked(() => shell("cat > '/home/x/items/001 - Alpha/handoffs/T1-to-T2.md' <<'EOF'\ngoal\nEOF")), 'a heredoc into the handoff');
   assert.ok(!isAsked(() => shell('Set-Content "D:\\items\\Handoffs\\t1-TO-t2.md" x', 'PowerShell')), 'PowerShell');
   assert.ok(!isAsked(() => shell('echo x > "C:\\\\items\\\\handoffs\\\\T1-to-T2.md"')), 'doubled backslashes');
+
+  // A command holds the name whole: not a longer file name, nor a folder whose name only ends the same.
+  for (const other of ['handoffs/T1-to-T2.md.bak', 'handoffs/T1-to-T2.mdx', 'oldhandoffs/T1-to-T2.md', 'my-handoffs/T1-to-T2.md']) {
+    assert.ok(isAsked(() => shell(`echo x > ${other}`)), other);
+  }
+  for (const end of ['; ls', ')', '"', "'", '&', '|cat', '\nls']) assert.ok(!isAsked(() => shell(`echo x > handoffs/T1-to-T2.md${end}`)), end);
+  assert.ok(isAsked(() => shell('cat handoffs/old.txt > T1-to-T2.md')), 'the folder and the name apart');
+  // An edit is compared from the name of the item on: its folder may have moved since.
+  const elsewhere = (file) => file.replace(`${path.sep}items${path.sep}`, `${path.sep}items-resolved${path.sep}`);
+  assert.ok(!isAsked((file) => [over(1), ...edited(elsewhere(file))]), 'the item moved since');
+  assert.ok(isAsked((file) => [over(1), ...edited(file.replace(ALPHA, `x${ALPHA}`))]), 'an item whose name only ends the same');
+  assert.ok(isAsked((file) => [over(1), ...edited(`${file}.bak`)]), 'an edit of a longer name');
+  assert.ok(isAsked((file) => [over(1), ...edited(file).map((l) => JSON.stringify({ ...JSON.parse(l), isSidechain: true }))]), 'written by a subagent entry');
+  assert.ok(!isAsked((file) => [over(1), ...edited(file), ...edited(file, 3, { failed: true })]), 'a later call that failed');
 
   assert.ok(isAsked((file) => [over(1), ...edited(file, 2, { failed: true })]), 'an edit that failed');
   assert.ok(isAsked(() => shell('echo x > handoffs/T1-to-T2.md', 'Bash', { failed: true })), 'a shell command that failed');
@@ -705,7 +721,7 @@ test('handoff: usage at the limit in a reading that counts is due from the first
   }
 
   // The first Stop cannot look for the handoff and asks nothing yet: the crossing it read is the one the next Stop judges by.
-  for (const [offset, asked] of [[-1000, 1], [1000, 0]]) {
+  for (const [offset, asked] of [[-1000, 1], [0, 0]]) {
     const later = world(t);
     usage(later, { five_hour: reading(91) });
     const folder = path.join(later.dir, 'handoffs');
@@ -722,7 +738,49 @@ test('handoff: usage at the limit in a reading that counts is due from the first
   const broken = world(t);
   fs.mkdirSync(usageOf(broken), { recursive: true });
   onlyLine(broken.stop({ real: true, lines: [over(1)] }), `${RULE_FAILED}: `);
-  assert.deepEqual(broken.decisions(), []);
+  assert.deepEqual(broken.made(), [`would-deny handoff ${ALPHA} context ${when(1)}`]);
+
+  // Two windows at once after a context refusal: one cause each, and what was said stays said.
+  const two = world(t);
+  two.guards({ mode: 'enforce' });
+  ran(two.stop({ real: true, lines: [over(1)] }), 2);
+  usage(two, { five_hour: reading(90), seven_day: reading(96) });
+  const added = two.stop({ real: true, lines: [over(1)] });
+  ran(added, 2);
+  assert.equal(stderrLines(added).length, 2, added.stderr);
+
+  // A world whose state file already holds this crossing of the 5-hour window.
+  const holding = (value) => {
+    const held = world(t);
+    fs.mkdirSync(held.stateDir, { recursive: true });
+    fs.writeFileSync(held.state(), JSON.stringify({ usage: { five_hour: value } }));
+    return held;
+  };
+  // With no reset time a crossing ends with the length of its window, or at once when a reading names a reset beyond that.
+  // One whose reset time has passed is kept for a reading taken before that time.
+  const ago = (minutes) => fromNow(-minutes);
+  for (const [name, value, counted, renewed] of [
+    ['its length has passed', { at: ago(301), reset: null }, reading(95, { resets: null }), true],
+    ['a reset beyond its length', { at: ago(120), reset: null }, reading(95, { resets: 240 }), true],
+    ['a reset within its length', { at: ago(120), reset: null }, reading(95, { resets: 100 }), false],
+    ['a reading from before the reset', { at: ago(30), reset: ago(1) }, reading(95, { ago: 5, resets: 3 }), false],
+  ]) {
+    const held = holding(value);
+    usage(held, { five_hour: counted });
+    silent(held.stop({ real: true }));
+    assert.equal(keptUsage(held).five_hour.at !== value.at, renewed, name);
+  }
+  // The key holds the reset time in one form, never its text.
+  const written = '2099-01-01 (any text)';
+  const free = holding({ at: ago(1), reset: written });
+  usage(free, { five_hour: reading(95) });
+  silent(free.stop({ real: true }));
+  assert.deepEqual(free.made(), [`would-deny handoff ${ALPHA} five_hour ${new Date(written).toISOString()}`]);
+  // A reset time that is no date is none.
+  const undated = world(t);
+  usage(undated, { five_hour: { ...reading(95), resetsAt: 'soon' } });
+  silent(undated.stop({ real: true }));
+  assert.equal(keptUsage(undated).five_hour.reset, null);
 });
 
 test('handoff: in enforce mode the line names both commands for an item whose name holds a blank and a $, and the Stop after it is silent', (t) => {
@@ -741,6 +799,13 @@ test('handoff: in enforce mode the line names both commands for an item whose na
   const plain = w.stop({ real: true, lines, env: { KAIZEN_ROOT: '' } });
   ran(plain, 2);
   assert.deepEqual(stderrLines(plain), [line(ALPHA, 'sess-1', `'${w.dir}'`, '001-alpha-sess-1', '<KAIZEN_ROOT>')]);
+  // Each item of the session has its line; a date is left out of the slug, and a root with a blank is one quoted word.
+  const dated = w.item('003 - Gamma 2026-01-15', 'sess-3');
+  w.item('004 - Delta', 'sess-3');
+  const several = w.stop({ real: true, session: 'sess-3', lines, env: { KAIZEN_ROOT: 'C:/My Kaizen' } });
+  ran(several, 2);
+  assert.equal(stderrLines(several).length, 2, several.stderr);
+  assert.ok(several.stderr.includes(`node 'C:/My Kaizen/tools/session-archive/session-archive.mjs' --session sess-3 '${dated}' --slug 003-gamma-sess-3 `), several.stderr);
 });
 
 test('handoff: a subagent entry, a synthetic one and a usage with no number are not read', (t) => {
@@ -753,6 +818,7 @@ test('handoff: a subagent entry, a synthetic one and a usage with no number are 
     reply(minute, tokens, { usage: { input_tokens: null, cache_creation_input_tokens: tokens[1], cache_read_input_tokens: tokens[2] } }),
     JSON.stringify({ type: 'assistant', timestamp: when(minute), message: { role: 'assistant', content: [] } }),
     reply(minute, tokens, { type: 'user' }),
+    reply('no time', tokens),
     'null',
   ];
   silent(w.stop({ real: true, lines: unread(1, BIG) }));
@@ -762,7 +828,7 @@ test('handoff: a subagent entry, a synthetic one and a usage with no number are 
   assert.deepEqual(w.made(), [`would-deny handoff ${ALPHA} context ${when(1)}`]);
 });
 
-test('handoff: a state that cannot be kept asks nothing, of the quota and of the context', (t) => {
+test('handoff: a state that cannot be kept asks nothing, of the quota and of the context', async (t) => {
   const w = world(t);
   w.guards({ mode: 'enforce' });
   usage(w, { five_hour: reading(95) });
@@ -781,4 +847,72 @@ test('handoff: a state that cannot be kept asks nothing, of the quota and of the
   const kept = w.stop({ real: true, lines: [over(1)] });
   ran(kept, 2);
   assert.equal(stderrLines(kept).length, 2);
+
+  // A rename refused because another Stop reads the file is tried again, and one that stays refused asks nothing.
+  const renames = (when) => `const rename = fs.renameSync;\nlet calls = 0;\nfs.renameSync = (from, to) => { if (String(to).includes('session-check') && ${when}) throw Object.assign(new Error('EPERM: held'), { code: 'EPERM' }); return rename(from, to); };`;
+  const once = world(t);
+  once.guards({ mode: 'enforce' });
+  const retried = once.stop({ real: true, lines: [over(1)], preload: once.preload(renames('!calls++')) });
+  ran(retried, 2);
+  assert.equal(stderrLines(retried).length, 1, retried.stderr);
+  assert.deepEqual(once.made(), [`deny handoff ${ALPHA} context ${when(1)}`]);
+  const never = world(t);
+  onlyLine(never.stop({ real: true, lines: [over(1)], preload: never.preload(renames('true')) }), NOT_KEPT);
+  assert.deepEqual(never.decisions(), []);
+  assert.deepEqual(fs.readdirSync(never.stateDir), []);
+
+  // While another holds the lock of the session nothing is written: a Stop with something to write says so and asks nothing,
+  // one with nothing to write does not wait for it. The next free Stop asks. So for the context and for a usage crossing.
+  for (const [windows, lines] of [[undefined, [over(1)]], [{ five_hour: reading(95) }, []]]) {
+    const held = world(t);
+    held.guards({ mode: 'enforce' });
+    if (windows) usage(held, windows);
+    const lock = path.join(held.home, 'state', 'guards-session-check-sess-1.json.lock');
+    fs.mkdirSync(path.dirname(lock), { recursive: true });
+    const hold = () => {
+      fs.writeFileSync(lock, 'held');
+      const ahead = new Date(Date.now() + 600_000);
+      fs.utimesSync(lock, ahead, ahead);
+    };
+    hold();
+    const from = Date.now();
+    onlyLine(held.stop({ real: true, lines }), NOT_KEPT);
+    assert.ok(Date.now() - from < 10_000, `took ${Date.now() - from} ms`);
+    assert.deepEqual(held.decisions(), []);
+    assert.ok(!fs.existsSync(held.state()));
+    fs.rmSync(lock);
+    ran(held.stop({ real: true, lines }), 2);
+    hold();
+    silent(held.stop({ real: true, lines }));
+  }
+
+  // Two Stops of one session at once ask a cause once. Each waits, after its first read of the state, until both have read it.
+  const beside = (file, args, { input, ...options }) => new Promise((resolve) => {
+    const child = execFile(file, args, options, (err, stdout, stderr) => resolve({ status: err ? err.code : 0, stdout, stderr }));
+    child.stdin.end(input);
+  });
+  // With no reset time the two readers of a usage crossing would each name it after their own clock.
+  for (const [windows, lines] of [[undefined, [over(1)]], [{ five_hour: reading(95, { resets: null }) }, []]]) {
+    const pair = world(t);
+    pair.guards({ mode: 'enforce' });
+    if (windows) usage(pair, windows);
+    const arrived = path.join(pair.base, 'arrived');
+    fs.mkdirSync(arrived);
+    const barrier = pair.preload(`const read = fs.readFileSync;
+let waited = false;
+fs.readFileSync = (file, ...rest) => {
+  if (waited || String(file) !== ${JSON.stringify(pair.state())}) return read(file, ...rest);
+  waited = true;
+  try {
+    return read(file, ...rest);
+  } finally {
+    fs.writeFileSync(${JSON.stringify(arrived)} + '/' + process.pid, '');
+    for (let left = 1000; left && fs.readdirSync(${JSON.stringify(arrived)}).length < 2; left -= 1) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+  }
+};`);
+    const both = await Promise.all([1, 2].map(() => pair.stop({ real: true, lines, preload: barrier, run: beside })));
+    assert.equal(fs.readdirSync(arrived).length, 2);
+    assert.deepEqual(both.map((r) => r.status).sort(), [0, 2], both.map((r) => r.stderr).join(''));
+    assert.equal(pair.made().length, 1, pair.made().join('\n'));
+  }
 });

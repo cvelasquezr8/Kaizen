@@ -11,9 +11,10 @@ const WEEKLY_LIMIT = 96;
 const MAX_AGE_MINUTES = 15; // an older reading says too little about what is used now
 const MINUTE_MS = 60_000;
 
+// minutes: how long a window lasts.
 export const WINDOWS = [
-  { key: 'five_hour', label: '5-hour', limit: FIVE_HOUR_LIMIT },
-  { key: 'seven_day', label: 'weekly', limit: WEEKLY_LIMIT },
+  { key: 'five_hour', label: '5-hour', limit: FIVE_HOUR_LIMIT, minutes: 5 * 60 },
+  { key: 'seven_day', label: 'weekly', limit: WEEKLY_LIMIT, minutes: 7 * 24 * 60 },
 ];
 
 // The windows of the usage file of this profile. No file, or one that is not JSON or has another form, holds no reading.

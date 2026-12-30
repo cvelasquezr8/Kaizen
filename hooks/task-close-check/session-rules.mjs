@@ -3,30 +3,31 @@
 // RULES is the table, one entry for each rule: { name, serves, due(facts), missing(cause, facts), command(cause, facts) }.
 //   name     the rule, also listed under session-check in ../lib/hook-rules.json and in DEFAULTS below
 //   serves   the id of the function the rule serves, as F61
-//   due      the list of causes, each { item, key, ... }: the folder of the item it is about, and a short stable text that names
-//            the cause, never free text of the transcript
+//   due      the causes, as a list or from a generator, which keeps those it gave before a failure. Each is { item, key, ... }:
+//            the folder of the item it is about, and a short stable text that names the cause, never free text of the transcript
 //   missing  null when the proof is there, else the text of what is missing
 //   command  the command or skill that leaves the proof: asked in both modes, and one that is no text or an empty one is a
 //            failure of the cause
 // What missing and command answer is printed, and that of missing logged too: fixed text plus ids, never a command the session
 // ran, a path a shell would read or a secret. A value from outside, a name or a path, goes through shellWord first.
-// The facts hold what the collector tells, the items, the session id and state: { get(key), set(key, value) }, the keys a rule
-// keeps in the state file of the session.
+// The facts hold what the collector tells, the items, the session id and state: { get(key), change(key, next) }, the keys a
+// rule keeps in the state file of the session. change hands next the value that is kept and keeps what it answers.
 // A missing proof is said once for each session, rule, item and cause key, in both modes: one decision line (guard
 // session-check), and in enforce mode also one line of the refusal of that Stop. What was said is kept in
-// <guard home>/state/session-check/<session id>.json, before anything is said. A state that cannot be read or written: that
-// Stop asks nothing.
+// <guard home>/state/session-check/<session id>.json, before anything is said. Each write of that file reads, judges and writes
+// under a lock of the session, so that two Stops at once keep one answer; a Stop with nothing to write takes none. A state that
+// cannot be read, locked or written: that Stop asks nothing.
 //
 // The rule handoff is due when the context of the last reply of the session is over its limit, or a usage window of the
 // running profile is at its stop line; its proof is a file of <item>/handoffs/ that this session wrote at that moment or
 // later. The moment of a window is the first Stop that read it at its line, kept until a reading is under it or the window
-// it was read in has reset.
+// it was read in has reset or, where no reset time was read, has lasted its whole length.
 //
 // node session-rules.mjs --modes <guard home>...   the mode of each rule in each home
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { guardHome, hookRules, loadConfig, logDecision } from '../lib/guard-core.mjs';
+import { guardHome, hookRules, loadConfig, logDecision, withState } from '../lib/guard-core.mjs';
 import { errorText, shellWord } from '../../tools/compliance/compliance.mjs';
 import { CONTEXT_LIMIT, WINDOWS, readWindows, staleness } from '../lib/usage-limits.mjs';
 
@@ -39,6 +40,9 @@ const SHELL_TOOLS = ['Bash', 'PowerShell'];
 const HANDOFFS = /handoffs[\\/]/i;
 // Names are compared with one kind of slash and without regard to letter case.
 const slashed = (text) => text.replace(/[\\/]+/g, '/').toLowerCase();
+// Whether a command holds that name whole: not as the start of a longer file name, nor after a folder whose name only ends
+// the same.
+const namesWhole = (text, name) => new RegExp(`(?<![\\w.-])${name.replace(/[^\w/ ]/g, '\\$&')}(?![\\w-]|\\.\\w)`).test(text);
 const iso = (time) => new Date(time).toISOString();
 const clock = (time) => [new Date(time).getHours(), new Date(time).getMinutes()].map((n) => String(n).padStart(2, '0')).join(':');
 
@@ -48,30 +52,40 @@ const isTime = (value) => typeof value === 'string' && !Number.isNaN(Date.parse(
 const isCrossing = (held) => isObject(held) && isTime(held.at) && (held.reset === null || isTime(held.reset));
 
 // The windows at their limit in a reading that counts, each with its crossing. A reading that counts and is under the limit
-// forgets it; one that is missing or old changes nothing. A crossing is kept whole until its reset time comes: a later reading
-// may name that time a few minutes apart, and that is no new one.
+// forgets it; one that is missing or old changes nothing. A crossing is kept whole while its window lasts: a later reading may
+// name the reset time a few minutes apart, and that is no new one.
 function usageCrossings(state) {
   const windows = readWindows();
   const now = Date.now();
   const counting = WINDOWS.map((w) => ({ ...w, reading: windows[w.key] })).filter(({ reading }) => !staleness(reading, now));
   if (!counting.length) return [];
-  const before = state.get('usage') ?? {};
-  const kept = { ...before };
-  const crossings = [];
-  for (const { key, label, limit, reading } of counting) {
-    if (reading.usedPercent < limit) {
-      delete kept[key];
-      continue;
-    }
-    let held = kept[key];
-    if (!isCrossing(held) || (held.reset !== null && Date.parse(held.reset) <= now)) {
+  // From what is kept: what to keep now, and the crossings.
+  const judge = (before) => {
+    const kept = { ...before };
+    const crossings = [];
+    for (const { key, label, limit, minutes, reading } of counting) {
+      if (reading.usedPercent < limit) {
+        delete kept[key];
+        continue;
+      }
+      let held = kept[key];
       const reset = Date.parse(reading.resetsAt);
-      held = kept[key] = { at: iso(now), reset: Number.isNaN(reset) ? null : iso(reset) };
+      // The window of a kept crossing ends at its reset time, or with none its whole length after the crossing at the latest; a
+      // reading taken from then on is of another one. So is one that names a reset time after that end.
+      const end = isCrossing(held) && (held.reset === null ? Date.parse(held.at) + minutes * 60_000 : Date.parse(held.reset));
+      if (!end || end <= Date.parse(reading.readAt) || (held.reset === null && reset > end)) {
+        held = kept[key] = { at: iso(now), reset: Number.isNaN(reset) ? null : iso(reset) };
+      }
+      // Written again from its time: a kept text may hold more than a date.
+      crossings.push({ key: `${key} ${iso(held.reset ?? held.at)}`, since: Date.parse(held.at), passed: `the ${label} quota is at ${reading.usedPercent}% (stop at ${limit}%)` });
     }
-    crossings.push({ key: `${key} ${held.reset ?? held.at}`, since: Date.parse(held.at), passed: `the ${label} quota is at ${reading.usedPercent}% (stop at ${limit}%)` });
-  }
-  if (JSON.stringify(kept) !== JSON.stringify(before)) state.set('usage', kept);
-  return crossings;
+    return { kept, crossings };
+  };
+  const before = state.get('usage') ?? {};
+  let judged = judge(before);
+  // Judged again on what is kept by then, as another Stop of the session may have read the same crossing first.
+  if (JSON.stringify(judged.kept) !== JSON.stringify(before)) state.change('usage', (held) => (judged = judge(held)).kept);
+  return judged.crossings;
 }
 
 // Whether a file directly in <item>/handoffs/ was written by a call of this session at that time or later: the reply that
@@ -88,9 +102,10 @@ function handedOff(item, since, writes = new Map()) {
   const later = [...writes.values()].filter(({ at }) => at >= since);
   return entries.some((entry) => {
     if (!entry.isFile()) return false;
-    const file = slashed(path.join(folder, entry.name));
     const named = slashed(`handoffs/${entry.name}`);
-    return later.some((write) => (write.file ? write.file === file : write.text.includes(named)));
+    // The path of an edit is compared from the name of the item on, as its folder may have moved since.
+    const file = slashed(`/${path.basename(item)}/${named}`);
+    return later.some((write) => (write.file ? write.file.endsWith(file) : namesWhole(write.text, named)));
   });
 }
 
@@ -110,10 +125,11 @@ function handoffCommand(item, session) {
 export const RULES = [{
   name: 'handoff',
   serves: 'F61',
-  due({ items, crossed, state }) {
-    const context = crossed === undefined ? [] : [{ key: `context ${iso(crossed)}`, since: crossed, passed: `the context passed ${CONTEXT_LIMIT.toLocaleString('en-US')} tokens at ${clock(crossed)}` }];
-    const crossings = [...context, ...usageCrossings(state)];
-    return items.flatMap(({ dir }) => crossings.map((crossing) => ({ item: dir, ...crossing })));
+  // The context first: a usage file that cannot be read takes nothing from it.
+  *due({ items, crossed, state }) {
+    const inEach = (crossing) => items.map(({ dir }) => ({ item: dir, ...crossing }));
+    if (crossed !== undefined) yield* inEach({ key: `context ${iso(crossed)}`, since: crossed, passed: `the context passed ${CONTEXT_LIMIT.toLocaleString('en-US')} tokens at ${clock(crossed)}` });
+    for (const crossing of usageCrossings(state)) yield* inEach(crossing);
   },
   missing: ({ item, since, passed }, { writes }) => (handedOff(item, since, writes) ? null : `${passed} and no handoff was written after it`),
   command: ({ item }, { session }) => handoffCommand(item, session),
@@ -134,10 +150,10 @@ function whyOf(err) {
 }
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 
-// The time of the first reply over the context limit since the last one under it. A reply of a subagent or of no model, and
-// one whose usage lacks a number, says nothing of the context of the session.
+// The time of the first reply over the context limit since the last one under it. A reply of no model, and one whose usage
+// lacks a number, says nothing of the context of the session.
 function readContext(seen, entry) {
-  if (entry?.type !== 'assistant' || entry.isSidechain || entry.message?.model === '<synthetic>') return;
+  if (entry?.type !== 'assistant' || entry.message?.model === '<synthetic>') return;
   const usage = entry.message?.usage;
   const parts = [usage?.input_tokens, usage?.cache_creation_input_tokens, usage?.cache_read_input_tokens];
   const at = Date.parse(entry.timestamp);
@@ -163,7 +179,9 @@ function readWrites(seen, entry) {
 }
 
 // What one entry of this session tells the rules, kept in seen: a rule that needs something of the transcript reads it here.
+// An entry of a subagent tells nothing: it is not what the session itself did.
 function readEntry(seen, entry) {
+  if (entry?.isSidechain) return;
   readContext(seen, entry);
   readWrites(seen, entry);
 }
@@ -216,7 +234,16 @@ function writeState(file, state) {
   const temporary = `${file}.${process.pid}.tmp`;
   try {
     fs.writeFileSync(temporary, JSON.stringify(state));
-    fs.renameSync(temporary, file);
+    // A Stop that reads the file at this very moment makes the rename fail on Windows, so it is tried again.
+    for (let left = 5; ; left -= 1) {
+      try {
+        fs.renameSync(temporary, file);
+        break;
+      } catch (err) {
+        if (!left || !['EPERM', 'EACCES', 'EBUSY'].includes(err.code)) throw err;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+      }
+    }
   } catch (err) {
     fs.rmSync(temporary, { force: true });
     throw err;
@@ -254,13 +281,20 @@ export function askSession({ rules = RULES, facts, modes, home = guardHome(), se
   let lost;
   const kept = (use) => {
     try {
-      return use(readState(file));
+      return use();
     } catch (err) {
       lost ??= err;
       throw err;
     }
   };
-  const state = { get: (key) => kept((held) => held[key]), set: (key, value) => kept((held) => writeState(file, { ...held, [key]: value })) };
+  // One Stop of the session at a time writes that file, and one that cannot get its turn gives up after 3 seconds. Of the state
+  // of the guards only the lock is used here, under a name of its own: nothing is kept in it.
+  const locked = (use) => withState(`${ENTRY}-${session}`, use);
+  const change = (key, next) => locked(() => {
+    const held = readState(file);
+    writeState(file, { ...held, [key]: next(held[key]) });
+  });
+  const state = { get: (key) => kept(() => readState(file)[key]), change: (key, next) => kept(() => change(key, next)) };
   const told = { ...facts, session, state };
   const notKept = (err) => {
     say(`session rules: nothing asked, the state of the session cannot be kept: ${whyOf(err)}`);
@@ -294,7 +328,9 @@ export function askSession({ rules = RULES, facts, modes, home = guardHome(), se
   if (!found.length) return { refusals, lines };
   let fresh;
   try {
-    fresh = markSaid(file, found);
+    // Only a cause that was not said is a reason to lock; what was said is read again inside.
+    const { said = {} } = readState(file);
+    fresh = found.every(({ key }) => Object.hasOwn(said, key)) ? [] : locked(() => markSaid(file, found));
   } catch (err) {
     return notKept(err);
   }

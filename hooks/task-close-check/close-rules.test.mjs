@@ -70,6 +70,12 @@ const launch = (description, name = 'Agent', extra) => toolUse(name, { descripti
 const COPIED = { sessionId: 'sess-9' };
 const boardFile = (dir, rows) => fs.writeFileSync(path.join(dir, 'STATUS.md'), board(rows));
 const SKILLS = ['verification-before-completion', 'table-tasks', 'docs'];
+// The environment of a spawned run: its home is the scratch folder, so that no usage file of whoever runs the tests is read.
+const isolated = (base) => {
+  const env = { ...process.env, HOME: base, USERPROFILE: base };
+  delete env.CLAUDE_CONFIG_DIR;
+  return env;
+};
 
 // One items root and one guard home of its own, and nothing else: every run of the hook reads and writes here.
 function world(t, { rows = [row('T1')], ledger = [] } = {}) {
@@ -104,7 +110,7 @@ function world(t, { rows = [row('T1')], ledger = [] } = {}) {
     const transcript = path.join(base, `${session}.jsonl`);
     const first = line('user', 'go', started ? { timestamp: started } : {});
     fs.writeFileSync(transcript, `${[...copied, first, ...skills.map((skill) => toolUse('Skill', { skill })), ...calls].join('\n')}\n`);
-    const environment = { ...process.env, KAIZEN_ITEMS_ROOT: root, KAIZEN_GUARD_HOME: home, KAIZEN_ROOT: kaizen, KAIZEN_METRICS_GATE: `log:${START}` };
+    const environment = { ...isolated(base), KAIZEN_ITEMS_ROOT: root, KAIZEN_GUARD_HOME: home, KAIZEN_ROOT: kaizen, KAIZEN_METRICS_GATE: `log:${START}` };
     delete environment.KAIZEN_COMPLIANCE;
     delete environment.KAIZEN_ROLE;
     const input = { hook_event_name: 'Stop', session_id: session, transcript_path: transcript, cwd: base, stop_hook_active: false, ...extra };
@@ -465,14 +471,15 @@ test('close rules: a rule that throws is one line, changes no exit code and stop
   assert.deepEqual(w.decisions().map((d) => d.reason), [loud, reasonOf('F29', 'T1', 'the proof file')]);
 });
 
-test('close rules: an unreadable guards.json refuses nobody and is one line, and a state that cannot be saved or locked writes no decision line and keeps the refusals', (t) => {
+test('close rules: an unreadable guards.json refuses nobody and is one line of the close rules then one of the session rules, and a state that cannot be saved or locked writes no decision line and keeps the refusals', (t) => {
   const w = world(t);
   fs.writeFileSync(path.join(w.home, 'guards.json'), '{ not json');
   const r = w.stop();
   ran(r);
   const printed = stderrLines(r);
-  assert.equal(printed.length, 1, r.stderr);
+  assert.equal(printed.length, 2, r.stderr);
   assert.match(printed[0], /^task-close-check: close rules not run: guards\.json is not valid /);
+  assert.match(printed[1], /^task-close-check: session rules not run: guards\.json is not valid /);
   assert.deepEqual(w.decisions(), []);
 
   const unwritten = /^task-close-check: close rules: decision lines of this Stop were not written, first that of T1 in 001 - Alpha: /;
@@ -620,7 +627,7 @@ test('close rules: a rule gets the worker launches, the memory calls that answer
   // Line by line: the folder of the call first, when a git of the line may have run there.
   const folders = [
     ['plain'], ['from-cd', 'cd'], ['from-group', 'group'], ['from-semi', 'semi'], ['from-set', 'set'], ['from-drive/sub', 'drive/sub'], ['a/b'],
-    ['from-home', slashed(path.join(os.homedir(), 'r'))], ['kept'], ['known/inner'], ['popped', 'pushed'], ['from-sl', 'with space'],
+    ['from-home', slashed(path.join(w.base, 'r'))], ['kept'], ['known/inner'], ['popped', 'pushed'], ['from-sl', 'with space'],
     ['from-chdir', 'chdir'], ['from-wrap', 'wrapped'], ['rtk'], ['from-ps', 'before', 'after'], ['from-if', 'if'], ['from-psif', 'psif'],
     ['from-try', 'try'], ['from-case', 'case'], ['from-else', 'yes', 'no'], ['from-stop', 'from-stop/Stop', 'stop'], ['from-cmd', 'cmd'],
     ['from-paren', 'paren'], ['from-eval', 'eval'], ['from-function', 'function'], ['from-gone', 'gone'], ['winpty'],
@@ -854,7 +861,7 @@ test('records: tdd-row names a closed task with no tdd row and gives the command
   const missing = reasonOf('F29', 'T1', 'the tdd row');
   refuses(w, `task-close-check: ${missing}: run node '${metrics}' record '${slashed(w.dir)}' tdd task='T1' red=<yes|no> green=<yes|no> tests_added=<n>`);
   // The command, filled in, records the row the rule looks for.
-  const recorded = spawnSync(process.execPath, [metrics, 'record', w.dir, 'tdd', 'task=T1', 'red=yes', 'green=yes', 'tests_added=1'], { encoding: 'utf8' });
+  const recorded = spawnSync(process.execPath, [metrics, 'record', w.dir, 'tdd', 'task=T1', 'red=yes', 'green=yes', 'tests_added=1'], { encoding: 'utf8', env: { ...isolated(w.base), KAIZEN_GUARD_HOME: w.home } });
   ran(recorded);
   silent(w.stop());
 
