@@ -90,10 +90,10 @@ flowchart LR
 ### Review
 | Function | What it does | Status |
 | --- | --- | --- |
-| Risk tier | Computes how much review a change needs. The close check runs it for a closed task that names its commit and has no tier on file. | Active |
+| Risk tier | Computes how much review a change needs. For a closed task that names its commit and has no tier on file, the close check computes it, when the task has its start commit on record and the repository is on a local drive (needs `KAIZEN_ITEMS_ROOT`). | Active |
 | Evidence packet | Gives every auditor the same file with the specs, the command output and the diff. | Guided |
 | Independent audits | Runs the validator, the second model (Codex, or a Claude critic when Codex is unavailable) and the risk panel. | Guided |
-| Close check | When a session stops, reports a closed task that lacks its audit reports or its memory save, and sends the session back when a done task it worked on lacks its estimate, audit, lesson or measure. It only logs what else is missing: a test-first record, a memory search, documents, a risk panel, finding verdicts, a recheck, or the proof of an adopted lesson. | Active |
+| Close check | When a session stops, reports a closed task that lacks its audit reports or its memory save, and sends the session back when a done task it worked on lacks its estimate, audit or lesson, or a measure the hook could not take itself (needs `KAIZEN_ITEMS_ROOT`). Some gaps it only logs, such as a missing test-first record, memory search, risk panel, finding verdicts, recheck or proof of an adopted lesson; for missing documents it also reminds the session. | Active |
 | Finding verification | Confirms or refutes serious findings, then allows a limited round of corrections and a recheck. | Guided |
 | Hidden tests | Scores a worker against tests it is not meant to see. | Guided |
 | Full suite | Runs every check and test of the repository and tells a flaky test from a broken one. Two full runs normally go one after the other. | Guided |
@@ -260,7 +260,7 @@ s.env = { ...s.env, KAIZEN_ROOT: root };
 fs.writeFileSync(p, JSON.stringify(s, null, 2) + "\n"); console.log("KAIZEN_ROOT " + (old ?? "(unset)") + " -> " + root);' "$(pwd -W)"
 ```
 
-Optional keys in the same block: `KAIZEN_ITEMS_ROOT` (optional: the folder that holds your work items, for the `item-context` hook; set it by hand) and `KAIZEN_CODEX_SECOND_HOME` (a second Codex login, see `tools/codex-audit/README.md`). Restart Claude Code after changing settings.
+Optional keys in the same block: `KAIZEN_ITEMS_ROOT` (optional: the folder that holds your work items, for the `item-context` hook and the item checks of `task-close-check`; set it by hand) and `KAIZEN_CODEX_SECOND_HOME` (a second Codex login, see `tools/codex-audit/README.md`). Restart Claude Code after changing settings.
 
 ### Step 7. Verify
 ```bash
