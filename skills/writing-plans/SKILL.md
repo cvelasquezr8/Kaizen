@@ -15,12 +15,12 @@ Method: `method/planning.md`; templates: `templates/tasks.md`, `templates/audit.
 
 ## Document layout
 
-Fixed order, stable content first, growing log last:
+Fixed order, stable content first, growing log last. The header also holds `Shell:`, `Depends on:` and `Estimate:`, and `## Evidence` stands before Specs (`templates/plan.md`):
 
 1. Header, five lines: goal; branch; delivery strategy and test runner; the line `Worker setting: declared`, written exactly so; then one line `Production code: yes` or `Production code: no`. Yes means code that runs for the project's users or services; tests, docs, config and Kaizen's own method, hooks and tools are no. A plan made from someone else's ticket adds the header line `Story: story.md` (`method/discovery.md`, User story).
 2. `## Specs`: numbered `S1`..`Sn`. Quote the user's exact strings, error messages and examples verbatim, never summarized. Add no requirement the user did not ask for; mark assumptions as assumptions. With a story, put each criterion line under its spec, same id and wording as the story, plus `Validator: T<n>`.
 3. `## Risks`: risks, pre-mortem answers (assume the plan failed; why?), rollback per high task.
-4. `## Tasks`: the task table (`templates/tasks.md`): columns Task, State, Validator, Expected, Files, Detail, Updated. Detail is `S#; worker sonnet/high (or inline); depends on Tn; risk <flag>; commit or RED/GREEN evidence`.
+4. `## Tasks`: the task table (`templates/tasks.md`): columns Task, State, Validator, Expected, Files, Detail, Updated. Detail is `S#; worker sonnet/high (or inline); depends on Tn; risk <flag>; est <n> min`, then the commit or RED/GREEN evidence: the estimate closes the planned part, so what comes after it does not change the plan.
 5. `## Final review`: the audit table (`templates/audit.md`), created in the same change as the task table.
 6. `## Log`: `L1` is the user's original request, verbatim. Later user corrections go in verbatim with the date. Append decisions with the why, evidence and the next step as work moves.
 
@@ -73,5 +73,17 @@ Run `plan-lint --gate` before every judge round and, for every plan, judged or n
 Optional before the judge (probe: no score gain): run each validator once against its mutant with `--prove`, cite the file as `Fail proof:` in its row, and run `node "$KAIZEN_ROOT/tools/plan-lint/plan-lint.mjs" --gate --proofs <plan> --repo <repo>`. Save the judge report (codex-audit `-o`). After each judge round, once the finding verifier has ruled on every finding with `cuts:`, take the total from `node "$KAIZEN_ROOT/tools/plan-lint/plan-lint.mjs" --score <report> --verdicts <verifier report>`, never from the report.
 
 In the Item lane, a model that did not write the plan scores it first (`method/plan-judge.md`, Plan judge rubric); the rounds follow the plan tier (`method/plan-judge.md`, Plan judge rubric). Plan tier: high when any task's risk flag is high; low when every task's declared edit surface is docs or config by the `tools/risk-tier` extension rule (package.json, lock files, tsconfig*.json and other extensions are not low) and no flag is high; medium otherwise. Medium and high: approve when every hard gate of the plan lint passes, every cutting finding the finding verifier CONFIRMED is fixed and one recheck by a blind model that did not write the plan finds those fixes in place. The score is advice, recorded each round: 90/100 is what a plan is expected to reach, never the gate. A new finding in that recheck goes to the verifier like any other and does not start another full round by itself. At most 2 rescore rounds for either, after fixes; then the owner decides. Every medium or high plan gets the judge, except for the reasons in the last section. No plan judge when every task of the plan corrects a finding that a finding verifier already CONFIRMED, or when the plan's risk tier is low (`method/plan-judge.md`, When the plan judge is skipped). Then show the owner the plan and ask whether it captures what they want. Wait for their review. Execution then goes through `executing-plans`: the orchestrator hands each task to a worker by reference (`Spec: <feature document>, T2, S3-S4`), checks the result against its validator, and checks the task off only after observing the outcome.
+
+The approval runs `approve-work add` (`metrics estimate --record ... --quote`), which looks for the proof of each step and today only records what is missing (`method/planning.md`, Before approval). Have the parts of the plan in place before the judge reads it, since a later edit changes its digest:
+
+- the `Estimate:` line in the header (`metrics estimate <plan> --header --type <type>` prints it) and `est <n> min` in every live row;
+- an order `tools/waves` can work out, when three or more tasks are open;
+- in the plan itself, before `## Log`: an `## Evidence` item that cites a file of the item, and the gap register table or `Gap register: none`;
+- also before `## Log`: the owner's answers, dated and quoted (a line that starts with `Owner`, or an `OWNER-SAID` item);
+- the newest report of the judge or its recheck in `audits/` of the item, named after the plan, which says PASS for the digest of the plan as it is now, or `plan judge skipped: <reason>` in the Log;
+- for each high task with a command, its hidden test (key `Export-T1` for T1 of `Export-PLAN.md`), or `hidden test: planned` or `no hidden test: <reason>` in its Detail;
+- `--mode`, when tasks can run together.
+
+A plan with no item folder is asked for the gate and the mode only.
 
 Optional before approval, when the feature has UI and the desktop `design` plugin is installed: run `design:design-system`, then `design:design-handoff`; skip silently otherwise. If they change scope, update the affected Specs and tasks and rerun the plan judge; after approval, also reopen the affected tasks (`method/planning.md`, Changing a plan).

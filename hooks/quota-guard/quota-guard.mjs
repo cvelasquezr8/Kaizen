@@ -1,10 +1,12 @@
 // quota-guard: PreToolUse hook for the agent launch tools (Agent, Task). A new worker is stopped when the account of the
 // running profile has used 90% of its 5-hour quota or 96% of its weekly one, so what is left goes to closing the work
-// and writing the handoff. It reads the usage file of tools/usage and nothing else. See README.md in this folder.
+// and writing the handoff. That rule reads the usage file of tools/usage and nothing else. The rules of launch-rules.mjs run
+// before it and record a launch that lacks the proof of the step before it. See README.md in this folder.
 // class: advisory - it only saves quota, so a crash or a timeout of this hook must not stop a launch.
 import fs from 'node:fs';
-import { runGuard } from '../lib/guard-core.mjs';
+import { loadConfig, runGuard } from '../lib/guard-core.mjs';
 import { configDir, usageFile } from '../../tools/usage/usage-file.mjs';
+import { launchRules } from './launch-rules.mjs';
 
 const FIVE_HOUR_LIMIT = 90;
 const WEEKLY_LIMIT = 96;
@@ -51,11 +53,21 @@ function resetText(resetsAt) {
 }
 
 let note; // the line for the model about a window that could not be checked
+let blocked = false; // a rule of a launch that blocks has answered, so the note is held back
+
+const launch = launchRules.map((rule) => ({
+  ...rule,
+  check: async (ctx) => {
+    const found = await rule.check(ctx);
+    if (found?.verdict === 'deny' && loadConfig().guards['quota-guard']?.rules?.[rule.name] === 'enforce') blocked = true;
+    return found;
+  },
+}));
 
 await runGuard({
   name: 'quota-guard',
   budgetMs: BUDGET_MS,
-  rules: [{
+  rules: [...launch, {
     name: 'quota-stop',
     // the retry cap keeps the recover text of such a rule, so the third stopped launch still names what is full
     ownerOverCap: true,
@@ -81,6 +93,7 @@ await runGuard({
   }],
 });
 
-// The core has answered nothing here: it exits on a failure, and the only rule that sets a note found no more than that.
-// A rule added to the list that can deny or ask must hold the note back, since two JSON objects are no answer.
-if (note) fs.writeSync(1, JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: note } }));
+// The note is printed only when the core has answered nothing: it exits on a failure, the rule that sets a note found no more
+// than that, and a rule of a launch answers only when it blocks. Two JSON objects are no answer, so a rule added to the list
+// that can deny or ask must hold the note back.
+if (note && !blocked) fs.writeSync(1, JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: note } }));

@@ -480,7 +480,7 @@ function approvalWorld(t, branch = 'feat/x') {
     rows: () => read(path.join(item, 'metrics', 'ledger.jsonl')).split('\n').filter(Boolean).map((l) => JSON.parse(l)),
     entries: () => JSON.parse(read(listFile) || '[]'),
     // The plan is given relative to the folder the command runs in.
-    run: (args) => spawnSync(process.execPath, [metrics, 'estimate', 'plan.md', ...args], { encoding: 'utf8', cwd: repo, env: { ...env, KAIZEN_GUARD_HOME: home } }),
+    run: (args, more = {}) => spawnSync(process.execPath, [metrics, 'estimate', 'plan.md', ...args], { encoding: 'utf8', cwd: repo, env: { ...env, KAIZEN_GUARD_HOME: home, ...more } }),
     record: (task = 'P1') => ['--record', item, '--task', task, '--type', 'tool'],
   };
 }
@@ -593,4 +593,81 @@ console.log(last === '--show-toplevel' ? '/home/a/repo' : argv.includes('--abbre
   const calls = fs.readFileSync(log, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
   assert.ok(calls.length > 0 && calls.every((c) => c[0] === '-d' && c[1] === 'Ubuntu' && c.includes('/home/a/repo')), JSON.stringify(calls));
   assert.deepEqual(w.entries().map((e) => [e.repo, e.branch, e.quote]), [['//wsl.localhost/Ubuntu/home/a/repo', 'feat/x', 'go ahead with it']]);
+});
+
+test('approval record: metrics estimate <plan> --header --type prints the line of the plan, every live task as one of that type', (t) => {
+  const base = scratch(t);
+  const root = folder(base, 'root');
+  const item = folder(root, '100 - A');
+  const home = folder(base, 'claude');
+  const proj = folder(home, 'projects', 'proj');
+  const start = Date.parse('2026-01-01T00:00:00.000Z');
+  const line = (id, min, output = 0) => JSON.stringify({
+    type: 'assistant', timestamp: new Date(start + min * MIN).toISOString(),
+    message: { id, model: SONNET, usage: { input_tokens: 0, output_tokens: output, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, speed: 'standard' } },
+  });
+  fs.writeFileSync(path.join(proj, 'sess-1.jsonl'), JSON.stringify({ type: 'user' }) + '\n');
+  const subs = folder(proj, 'sess-1', 'subagents');
+  // The history of the test of one typed input task: five samples whose median is 30 min active and 60 min wall.
+  for (let k = 1; k <= 5; k++) {
+    const lines = Array.from({ length: 10 * k + 1 }, (_, m) => line(`t${k}-${m}`, m, m === 0 ? 50000 * k : 0));
+    lines.push(line(`t${k}-end`, 20 * k));
+    fs.writeFileSync(path.join(subs, `agent-w${k}.jsonl`), lines.join('\n') + '\n');
+    fs.writeFileSync(path.join(subs, `agent-w${k}.meta.json`), JSON.stringify({ agentType: 'worker', description: `[T${k}] work` }));
+    record(item, 'task', { task: `T${k}`, type: 'tool' });
+    record(item, 'close', { task: `T${k}` });
+  }
+  record(item, 'session', { id: 'sess-1' });
+  const plan = path.join(base, 'plan.md');
+  fs.writeFileSync(plan, minutesPlan().replace('| T1 Header | pending', '| T1 Header | done').replace('| T3 Old | dropped', '| T4 New | in progress | `g` | `0 failed` | depends on none; est 5 min | 2026-12-16 |\n| T3 Old | dropped'));
+  const run = (...args) => spawnSync(process.execPath, [metrics, 'estimate', plan, ...args, '--root', root, '--claude-home', home], { encoding: 'utf8' });
+  // Three live rows of the task table: the dropped row, the fenced example and the final review count for nothing.
+  const typed = run('--header', '--type', 'tool');
+  assert.equal(typed.status, 0, typed.stderr);
+  assert.equal(typed.stderr, '');
+  assert.equal(typed.stdout, 'Estimate: active 90m-120m, wall 180m-240m, 450000-600000 tokens, $4.50-$6.00 (n=5)\n');
+  for (const args of [['--header', '--type', 'nothing'], ['--header', '--type'], ['--type', 'tool'], ['--header', '--type', 'tool', '--json']]) {
+    const r = run(...args);
+    assert.equal(r.status, 1, `${args.join(' ')}: ${r.stdout}`);
+    assert.equal(r.stdout, '');
+    assert.match(r.stderr, /usage: node metrics\.mjs/, args.join(' '));
+  }
+  // Without --type the plan is read as before: it has no Type column.
+  const bare = run('--header');
+  assert.equal(bare.status, 1);
+  assert.match(bare.stderr, /no tasks with a known type/);
+});
+
+test('mode: estimate --record --quote hands the mode to the approval, and refuses an unknown one with no task row', (t) => {
+  const w = approvalWorld(t);
+  const plan = path.join(w.repo, 'plan.md');
+  // Two tasks with no dependency and no shared file, so they can run together.
+  const parallel = (id) => `| ${id} | pending | \`a\` | \`0 failed\` | code/${id}.mjs | depends on none; est 45 min | 2026-12-16 |`;
+  fs.writeFileSync(plan, ['# Plan', '', '## Tasks', '| Task | State | Validator | Expected | Files | Detail | Updated |', '| --- | --- | --- | --- | --- | --- | --- |', parallel('T1'), parallel('T2'), ''].join('\n'));
+  const scratchHomes = { KAIZEN_ITEMS_ROOT: folder(scratch(t), 'items'), KAIZEN_JUDGE_HOME: folder(scratch(t), 'judge-home') };
+  const run = (...args) => w.run(args, scratchHomes);
+  for (const args of [
+    [...w.record(), ...QUOTE, '--mode', 'swarm'], [...w.record(), ...QUOTE, '--mode', ''], [...w.record(), ...QUOTE, '--mode'],
+    [...w.record(), '--mode', 'single'], ['--mode', 'single'], ['--header', '--type', 'tool', '--mode', 'single'],
+  ]) {
+    const r = run(...args);
+    assert.equal(r.status, 1, `${JSON.stringify(args)} ${r.stderr}`);
+    assert.match(r.stderr, /usage: node metrics\.mjs/, JSON.stringify(args));
+    assert.equal(r.stdout, '');
+  }
+  assert.deepEqual(w.rows(), []);
+  assert.ok(!fs.existsSync(w.listFile));
+  const record = () => JSON.parse(fs.readFileSync(plan.replace(/\.md$/, '.approval.json'), 'utf8'));
+  const asked = run(...w.record('P1'), ...QUOTE);
+  assert.equal(asked.status, 0, asked.stderr);
+  assert.match(asked.stdout, /^[^\n]+\nAPPROVED [^\n]+\nHow should the work be split\? T1, T2 can run together\. [^\n]+\n$/);
+  const given = run(...w.record('P2'), ...QUOTE, '--mode', 'hub-orquestador');
+  assert.equal(given.status, 0, given.stderr);
+  assert.ok(!given.stdout.includes('How should'), given.stdout);
+  assert.equal(record().mode, 'hub-orquestador');
+  // The command to repeat a refused approval carries the mode.
+  git(w.repo, 'checkout', '-q', '-b', 'main');
+  const refused = run(...w.record('P3'), ...QUOTE, '--mode', 'single');
+  assert.equal(refused.status, 1, refused.stderr);
+  assert.match(refused.stderr, /--quote '<the words of the owner>' --mode single\n$/);
 });

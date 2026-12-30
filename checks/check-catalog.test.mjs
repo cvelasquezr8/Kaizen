@@ -373,12 +373,13 @@ test("quota-guard is wired on agent launches, lets a launch go on when it fails,
 
 // publish-guard ships in enforce, so a new rule of it only logs when it has its own entry.
 test("the local-merge rule ships in log mode by its own entry", () => {
-  assert.deepEqual(guardModes["publish-guard"], { mode: "enforce", rules: { "local-merge": "log" } });
+  assert.deepEqual(guardModes["publish-guard"], { mode: "enforce", rules: { "local-merge": "log", "suite": "log" } });
 });
 
 test("the rows of the guards name the rules that only log", () => {
   assert.match(rowFor(catalogRows, "publish-guard").join(" "), /local-merge/);
   assert.match(rowFor(catalogRows, "commit-guard").join(" "), /`account`/);
+  assert.match(rowFor(catalogRows, "publish-guard").join(" "), /`suite`/);
 });
 
 const rowNamed = (file, name) => read(`catalog/${file}.md`).split(/\r?\n/).filter((l) => l.startsWith("|")).map((l) => trim(l).split(/\s\|\s/).map((c) => c.trim())).find((r) => r[0] === `\`${name}\``);

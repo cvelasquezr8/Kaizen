@@ -7,6 +7,7 @@
 // is gone, its session is paused or memory no longer covers the need, and, with --only, when a full suite wants the machine or another
 // session has waited too long; an older lease that goes on is renewed, so it protects like a new one. A test file that fails is run once more, alone, after all first
 // runs: passing then makes it a flake, not a failure.
+// A whole run on a clean tree leaves its result under the commit it ran on, in the guard home, where the publish guard reads it.
 // Usage: node suite.mjs [--root <dir>] [--only <glob>] [--list] [--timeout <seconds>] [--jobs <n>]
 // Exit: 0 no check and no test file failed (a flake alone included), 1 one failed, 2 bad arguments, a --test option in NODE_OPTIONS
 // or nothing to run.
@@ -14,6 +15,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { guardHome } from '../../hooks/lib/guard-core.mjs';
 import { enqueue, keepLease, pollMs, ramMeasure, remove, renewSuite, suiteSince, tryAdmit, view } from '../memcheck/ramqueue.mjs';
 import { clean, liveRecords } from '../memcheck/turns.mjs';
 
@@ -30,6 +32,7 @@ const RUN_FILE = fileURLToPath(new URL('./run-file.mjs', import.meta.url));
 const NEEDS_ARGUMENT = { 'checks/check-lessons.mjs': '<item-dir>' };
 const WARN_LINE = /^(?:[A-Z][A-Z0-9-]* )?WARN\b/m;
 const TAIL_LINES = 40; // of the output of a failed check or test file
+const GIT_MS = 30000; // for one question to git about the tree
 
 function parseArgs(argv) {
   const opts = { only: [], list: false, timeout: DEFAULT_TIMEOUT_S, jobs: 1 };
@@ -343,6 +346,55 @@ async function runTests(files, jobs, opts, turn) {
   return failed;
 }
 
+// Whether a repository holds root: without one there is no commit a result could be of.
+function inRepository(root) {
+  for (let dir = root; ; dir = path.dirname(dir)) {
+    if (fs.existsSync(path.join(dir, '.git'))) return true;
+    if (path.dirname(dir) === dir) return false;
+  }
+}
+
+// What git answers about root, or null when it cannot. The GIT_ variables of the caller would point it at another repository.
+function askGit(root, args) {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^GIT_/i.test(name)));
+  const r = spawnSync('git', ['-C', root, '--no-optional-locks', '-c', 'core.fsmonitor=false', ...args], { env, encoding: 'utf8', timeout: GIT_MS, maxBuffer: 1 << 26, windowsHide: true });
+  return r.status === 0 ? r.stdout : null;
+}
+
+// The commit of root and whether its tree is clean, untracked files included and ignored ones not: { head, clean }, or { why }.
+function treeState(root) {
+  const at = askGit(root, ['rev-parse', '--show-prefix', 'HEAD']);
+  if (at === null) return { why: 'git cannot read HEAD of the repository' };
+  const [prefix, head] = at.split('\n');
+  if (prefix) return { why: 'the root is not the top of its git repository' };
+  const status = askGit(root, ['status', '--porcelain', '--untracked-files=normal', '--ignore-submodules=none']);
+  // what status does not tell: a file marked assume-unchanged (a lower-case letter) or left out by a sparse checkout (S)
+  const listed = askGit(root, ['ls-files', '-v']);
+  return status === null || listed === null ? { why: 'git cannot read the tree' } : { head, clean: status === '' && !/^[a-zS] /m.test(listed) };
+}
+
+// Why a run has no result that can stand for a commit, or null. before is the state read ahead of the first file, after the last.
+function unproven(before, after) {
+  if (before.why || after.why) return before.why ?? after.why;
+  if (!before.clean) return 'the tree was not clean before the first file';
+  if (!after.clean) return 'the tree was not clean after the last file';
+  return before.head === after.head ? null : 'HEAD changed during the run';
+}
+
+// The result of a commit, replaced whole by a later run of it, so that a reader never sees half a file.
+function writeResult(result) {
+  const file = path.join(guardHome(), 'state', 'suite', `${result.commit}.json`);
+  const temporary = `${file}.${process.pid}.tmp`;
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(temporary, JSON.stringify(result));
+    fs.renameSync(temporary, file);
+  } catch (e) {
+    try { fs.rmSync(temporary, { force: true }); } catch { /* the folder itself cannot be used */ }
+    console.error(`suite result: not written (the file cannot be written: ${e.code ?? e.message})`);
+  }
+}
+
 const counted = (label, files) => `${label} ${files.length}${files.length ? `: ${files.join(', ')}` : ''}`;
 
 async function main(argv) {
@@ -362,9 +414,11 @@ async function main(argv) {
     return 2;
   }
   const only = args.only.map(globRe);
-  const files = walk(root).filter((f) => !only.length || only.some((re) => re.test(f))).sort();
-  const tests = files.filter((f) => f.endsWith('.test.mjs'));
-  const checks = files.filter((f) => /^checks\/check-[^/]*\.mjs$/.test(f) && !f.endsWith('.test.mjs'));
+  const select = () => {
+    const files = walk(root).filter((f) => !only.length || only.some((re) => re.test(f))).sort();
+    return { tests: files.filter((f) => f.endsWith('.test.mjs')), checks: files.filter((f) => /^checks\/check-[^/]*\.mjs$/.test(f) && !f.endsWith('.test.mjs')) };
+  };
+  let { tests, checks } = select();
   if (!checks.length && !tests.length) {
     console.error(`suite: nothing matches ${args.only.map((glob) => `${glob} `).join('')}under ${root}`);
     return 2;
@@ -389,19 +443,23 @@ async function main(argv) {
       return 0;
     }
   };
-  const order = args.jobs > 1 ? [...tests].sort((a, b) => size(b) - size(a)) : tests;
   const turn = { suite: !only.length, lease: null, needGb: NEED_GB + FILE_GB * (Math.max(1, Math.min(args.jobs, tests.length)) - 1), others: new Set() };
+  const versioned = inRepository(root);
+  let before = null; // the tree ahead of the first file of a full run
   try {
     if (turn.suite) {
       // for the whole run, not only while a file runs: the turn is also held, or awaited, between files
       SIGNALS.forEach((signal) => process.on(signal, interrupt));
       await takeTurn(turn, 'the full suite', root, []);
       turn.fresh = true;
+      if (versioned) before = treeState(root);
+      ({ tests, checks } = select()); // again, after HEAD was read: a commit made during the wait brings files of its own
     }
     for (const file of checks) {
       verdicts.push(await runCheck(file, opts));
       turn.fresh = false;
     }
+    const order = args.jobs > 1 ? [...tests].sort((a, b) => size(b) - size(a)) : tests;
     const failedOnce = await runTests(order, args.jobs, opts, turn);
     for (const file of failedOnce.sort()) {
       console.log(`rerun ${file}`);
@@ -420,6 +478,24 @@ async function main(argv) {
   console.log(counted('flaky', flaky));
   if (turn.suite) console.log(`shared ${turn.looked ? turn.others.size : '?'}`);
   console.log(`time ${seconds(started)}`);
+
+  // after the turn is given back, so that nothing here can keep it
+  if (versioned) {
+    const after = before && treeState(root);
+    const why = before ? unproven(before, after) : 'only a part of the suite ran';
+    if (why) console.log(`suite result: not written (${why})`);
+    else {
+      writeResult({
+        commit: before.head,
+        ended: new Date().toISOString(),
+        seconds: Math.round((Date.now() - started) / 100) / 10,
+        files: tests.length,
+        checks: { ok: count('ok'), warn: count('warn'), fail: count('fail') },
+        fail: failed,
+        flaky,
+      });
+    }
+  }
   return count('fail') || failed.length ? 1 : 0;
 }
 

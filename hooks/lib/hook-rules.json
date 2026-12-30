@@ -1,0 +1,5 @@
+{
+  "close-check": ["lesson-file", "lesson-probe", "tdd-row"],
+  "worker-report": [],
+  "approve-work": ["gate", "estimate", "waves", "brief", "answers", "judge", "hidden-test", "mode"]
+}

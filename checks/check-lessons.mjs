@@ -1,10 +1,12 @@
 // Read-only check that every `Lesson:` line of an item's TODO.md has a routing row in the item's LESSONS.md. No dependencies.
 // Usage: node checks/check-lessons.mjs <item-dir> [--kaizen-root <dir>]   (root default: KAIZEN_ROOT, else the parent of this folder)
-// Prints one PASS or FAIL line per lesson and per bad or orphan row, then `LESSONS OK n/n routed` or `LESSONS FAIL k/n routed`.
+// Prints one PASS or FAIL line per lesson and per bad or orphan row, the FAIL lines first, then `LESSONS OK n/n routed` or
+// `LESSONS FAIL k/n routed`.
 // Exit: 0 all routed, 1 any FAIL, 2 usage error. Rules: lessons/README.md.
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { lessonProblems } from '../tools/compliance/lesson-file.mjs';
 
 const usage = () => { console.error('usage: node checks/check-lessons.mjs <item-dir> [--kaizen-root <dir>]'); process.exit(2); };
 
@@ -35,7 +37,8 @@ const lines = [];
 let failed = false;
 const out = (ok, text) => { lines.push(`${ok ? 'PASS' : 'FAIL'} ${text}`); if (!ok) failed = true; };
 const finish = (routed, total) => {
-  if (lines.length) console.log(lines.join('\n'));
+  // The problems first, as the compliance step keeps only the start of what is printed.
+  if (lines.length) console.log([...lines].sort((a, b) => a.startsWith('PASS') - b.startsWith('PASS')).join('\n'));
   console.log(`LESSONS ${failed ? 'FAIL' : 'OK'} ${routed}/${total} routed`);
   process.exit(failed ? 1 : 0);
 };
@@ -96,14 +99,14 @@ function routeProblem(r) {
     const dir = path.join(ROOT, 'lessons');
     const file = path.resolve(ROOT, r.where);
     const rel = path.relative(dir, file);
-    const outside = (p) => !p || p.startsWith('..') || path.isAbsolute(p);
+    const outside = (p) => !p || p === '..' || p.startsWith(`..${path.sep}`) || path.isAbsolute(p);
     if (outside(rel)) return `Where ${r.where} is outside lessons/`;
     if (!isFile(file)) return `Where ${r.where} file missing`;
     // A link or junction inside lessons/ must not lead out of it.
     if (outside(path.relative(fs.realpathSync(dir), fs.realpathSync(file)))) return `Where ${r.where} is outside lessons/`;
-    const text = read(file);
-    const missing = ['- Cue:', '- Evidence:', '- Probe result:'].filter((k) => !new RegExp(`^${k}`, 'm').test(text));
-    return missing.length ? `${r.where} lacks ${missing.join(', ')}` : null;
+    const { lacks, adoption } = lessonProblems(read(file));
+    const problem = adoption ?? lacks;
+    return problem ? `${r.where} ${problem}` : null;
   }
   if (r.route === 'project') {
     if (!r.where) return 'Where is empty';

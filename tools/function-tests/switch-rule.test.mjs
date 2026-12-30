@@ -77,9 +77,9 @@ function run(args, script = SCRIPT, how = () => ({})) {
 const switchIt = (home, name = 'danger-guard/recursive-delete', how) => run([name, '--home', home], SCRIPT, how);
 
 // Exit 1, the reason on stderr, and the home byte for byte the same.
-function refused(home, name, reason, how) {
+function refused(home, name, reason, how, script = SCRIPT) {
   const before = snapshot(home);
-  const r = switchIt(home, name, how);
+  const r = run([name, '--home', home], script, how);
   assert.equal(r.status, 1, `${name}: ${r.stdout}${r.stderr}`);
   assert.match(r.stderr, reason, name);
   assert.deepEqual(snapshot(home), before, `${name} changed the home`);
@@ -563,4 +563,226 @@ test('a count that throws is a refusal, at the first count and at the second', (
     assert.match(r.err, /boom/);
     assert.deepEqual(snapshot(home), before);
   }
+});
+
+// Hooks that are no guards have their rules in lib/hook-rules.json. The shipped lists are empty, so each test brings its own.
+const LISTS = { 'alpha-close': ['first-rule', 'second-rule'], 'beta-report': ['line-rule'] };
+
+// The list of the hooks folder of a home, or of a checkout: an object, or the text of a damaged file.
+function installLists(dir, lists) {
+  const lib = path.join(dir, 'hooks', 'lib');
+  fs.mkdirSync(lib, { recursive: true });
+  const file = path.join(lib, 'hook-rules.json');
+  fs.writeFileSync(file, typeof lists === 'string' ? lists : json(lists));
+  return file;
+}
+
+// The command of a checkout of its own, whose list of rules is the one given.
+function checkout(lists) {
+  const copy = folder('checkout-');
+  fs.cpSync(HOOKS, path.join(copy, 'hooks'), { recursive: true });
+  fs.mkdirSync(path.join(copy, 'tools', 'function-tests'), { recursive: true });
+  const script = path.join(copy, 'tools', 'function-tests', 'switch-rule.mjs');
+  fs.copyFileSync(SCRIPT, script);
+  return { script, list: installLists(copy, lists) };
+}
+
+// Any process the command starts throws, so a switch that succeeds with this started no hook.
+const noProcess = () => ({
+  node: ['--import', preload(`import childProcess from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
+childProcess.spawnSync = () => { throw new Error('a process was started'); };
+syncBuiltinESMExports();
+`)],
+});
+
+// Runs the printed way back in one shell; the test above covers every shell and odd folder names.
+function goBack(stdout) {
+  const command = /^way back: (.+)$/m.exec(stdout)[1];
+  const { env } = isolated();
+  const key = Object.keys(env).find((k) => k.toUpperCase() === 'PATH');
+  env[key] = `${path.dirname(process.execPath)}${path.delimiter}${env[key]}`;
+  const [shell, flags] = shells()[0];
+  const r = spawnSync(shell, [...flags, command], { cwd: root, env, encoding: 'utf8', timeout: 60000 });
+  assert.equal(r.status, 0, `${shell}: ${command}\n${r.stderr}${r.error ?? ''}`);
+}
+
+test('hook rules: a READY rule of a listed entry is switched, only its value changes, the way back works and no hook runs', () => {
+  const text = json({ guards: { 'alpha-close': { mode: 'log', rules: { 'first-rule': 'log', 'second-rule': 'log' } } }, allow: [] }, 4, '\r\n');
+  const home = makeHome(text, 'alpha-close/first-rule');
+  const list = installLists(home, LISTS);
+  const r = switchIt(home, 'alpha-close/first-rule', noProcess);
+  assert.equal(r.status, 0, `${r.stdout}${r.stderr}`);
+  assert.equal(r.stderr, '');
+  assert.equal(config(home), text.replace('"first-rule": "log"', '"first-rule": "enforce"'));
+  const [copy, ...more] = copies(home);
+  assert.deepEqual(more, []);
+  assert.equal(fs.readFileSync(path.join(home, copy), 'utf8'), text);
+  assert.deepEqual(fs.readdirSync(home).sort(), [copy, 'guards.json', 'hooks', 'logs'].sort());
+  const lines = r.stdout.split('\n');
+  assert.equal(lines[0], 'READY 10/10');
+  assert.ok(lines.includes(`asked: ${list}`), r.stdout);
+  assert.ok(lines.includes('mode of alpha-close/first-rule: enforce'), r.stdout);
+  assert.ok(lines.includes(`copy: ${path.join(home, copy)}`), r.stdout);
+  assert.equal(fs.existsSync(path.join(home, 'logs', 'runs.jsonl')), false);
+  goBack(r.stdout);
+  assert.equal(config(home), text);
+  // an entry named like a member every object has, with no line yet in guards.json: it is made as an entry of its own
+  const own = makeHome('{"guards":{}}', 'constructor/first-rule');
+  installLists(own, { constructor: ['first-rule'] });
+  const done = switchRule(own, 'constructor', 'first-rule');
+  assert.equal(done.code, 0, done.err);
+  assert.equal(Object.rules, undefined, 'something was written on the object every object shares');
+  assert.deepEqual(JSON.parse(config(own)).guards, { constructor: { mode: 'log', rules: { 'first-rule': 'enforce' } } });
+});
+
+test('hook rules: a listed rule is refused when its count is not READY and when it is already in enforce', () => {
+  const home = makeHome(json(PLAIN), null);
+  const list = installLists(home, LISTS);
+  cases(home, 'alpha-close', 'first-rule', Array(9).fill('right'));
+  const r = refused(home, 'alpha-close/first-rule', /alpha-close\/first-rule is not ready/);
+  assert.equal(r.stdout, `${[...readiness(home, 'alpha-close', 'first-rule').lines, `asked: ${list}`].join('\n')}\n`);
+  assert.equal(r.stdout.split('\n')[0], 'NOT READY 9/10');
+  // by a line of its own, and by the mode of its entry
+  for (const entry of [{ mode: 'log', rules: { 'first-rule': 'enforce' } }, { mode: 'enforce' }]) {
+    const on = makeHome(json({ guards: { 'alpha-close': entry } }), 'alpha-close/first-rule');
+    installLists(on, LISTS);
+    refused(on, 'alpha-close/first-rule', /alpha-close\/first-rule is already enforce: nothing to switch/);
+  }
+});
+
+test('hook rules: a rule outside the list, and an entry that is in neither place, are refused and the home is unchanged', () => {
+  // second-rule is listed, but for the other entry; constructor is a name every object has
+  for (const name of ['alpha-close/no-such-rule', 'beta-report/second-rule', 'alpha-close/constructor']) {
+    const [entry, rule] = name.split('/');
+    const home = makeHome(json(PLAIN), name);
+    const list = installLists(home, LISTS);
+    const r = refused(home, name, new RegExp(`unknown rule: ${entry} has no rule ${rule}`));
+    assert.ok(r.stderr.includes(list), r.stderr);
+  }
+  // in enforce mode: an unknown rule is not taken for a rule that is already enforce
+  const on = makeHome(json({ guards: { 'alpha-close': { mode: 'enforce' } } }), null);
+  installLists(on, LISTS);
+  refused(on, 'alpha-close/no-such-rule', /unknown rule: alpha-close has no rule no-such-rule/);
+  for (const entry of ['no-such-entry', 'constructor']) {
+    const home = makeHome(json(PLAIN), `${entry}/first-rule`);
+    installLists(home, LISTS);
+    refused(home, `${entry}/first-rule`, new RegExp(`unknown guard: ${entry} \\(`));
+  }
+  // the new file is proven to load before it replaces the old one: here it is damaged on its way to the scratch home
+  const damaged = () => ({
+    node: ['--import', preload(`const write = fs.writeFileSync;
+fs.writeFileSync = (file, data, ...rest) => write(file, String(file).includes('kaizen-switch-') ? '{' : data, ...rest);
+`)],
+  });
+  const home = makeHome(json(PLAIN), 'alpha-close/first-rule');
+  installLists(home, LISTS);
+  refused(home, 'alpha-close/first-rule', /guards\.json is not valid/, damaged);
+  // and one that is gone loads as an empty configuration, so the rule has to be seen in enforce there
+  const gone = () => ({
+    node: ['--import', preload(`const write = fs.writeFileSync;
+fs.writeFileSync = (file, ...rest) => {
+  write(file, ...rest);
+  if (String(file).includes('kaizen-switch-')) fs.rmSync(file);
+};
+`)],
+  });
+  refused(home, 'alpha-close/first-rule', /the new guards\.json was not proven to load/, gone);
+});
+
+test('hook rules: the installed copy decides alone, and one with no list file or a damaged one is refused by name', (t) => {
+  const own = checkout({ 'alpha-close': ['checkout-only'] });
+  const text = json({ guards: { 'alpha-close': { mode: 'log' } } });
+  const home = makeHome(text, 'alpha-close/checkout-only');
+  const list = installLists(home, { 'alpha-close': ['installed-only'] });
+  const r = refused(home, 'alpha-close/checkout-only', /unknown rule: alpha-close has no rule checkout-only/, undefined, own.script);
+  assert.ok(r.stderr.includes(list), r.stderr);
+  cases(home, 'alpha-close', 'installed-only');
+  const done = run(['alpha-close/installed-only', '--home', home], own.script);
+  assert.equal(done.status, 0, `${done.stdout}${done.stderr}`);
+  assert.ok(done.stdout.split('\n').includes(`asked: ${list}`), done.stdout);
+  assert.equal(JSON.parse(config(home)).guards['alpha-close'].rules['installed-only'], 'enforce');
+  // a home with no hooks folder runs the hooks of the checkout, so that list is the one
+  const bare = makeHome(text, 'alpha-close/checkout-only');
+  const plain = run(['alpha-close/checkout-only', '--home', bare], own.script);
+  assert.equal(plain.status, 0, `${plain.stdout}${plain.stderr}`);
+  assert.ok(plain.stdout.split('\n').includes(`asked: ${own.list}`), plain.stdout);
+
+  // a copy installed before the list file existed: its guards are asked as before, no other entry can be switched
+  const old = makeHome(json({ guards: { 'danger-guard': { mode: 'log' } } }), 'alpha-close/checkout-only');
+  const hooks = install(old, 'danger-guard', 'recursive-delete');
+  const none = refused(old, 'alpha-close/checkout-only', /the installed copy has no .*hook-rules\.json and must be installed first/, undefined, own.script);
+  assert.ok(none.stderr.includes(path.join(hooks, 'lib', 'hook-rules.json')), none.stderr);
+  cases(old, 'danger-guard', 'recursive-delete');
+  const guard = run(['danger-guard/recursive-delete', '--home', old], own.script);
+  assert.equal(guard.status, 0, `${guard.stdout}${guard.stderr}`);
+  assert.ok(guard.stdout.split('\n').includes(asked('danger-guard', hooks)), guard.stdout);
+
+  const unreadable = /cannot read the list of rules/;
+  const shape = /the list of rules is not an object of lists of names/;
+  for (const [bad, reason] of [['{', unreadable], [null, unreadable], ['null', shape], ['[]', shape],
+    ['{"alpha-close":"installed-only"}', shape], ['{"alpha-close":["installed-only",1]}', shape]]) {
+    // also for a guard: a damaged list cannot say which names are entries
+    for (const name of ['alpha-close/installed-only', 'danger-guard/recursive-delete']) {
+      const broken = makeHome(json(PLAIN), name);
+      install(broken, 'danger-guard', 'recursive-delete');
+      const file = path.join(broken, 'hooks', 'lib', 'hook-rules.json');
+      if (bad === null) fs.mkdirSync(file); // a folder where the file should be
+      else installLists(broken, bad);
+      const said = refused(broken, name, reason);
+      assert.ok(said.stderr.includes(file), said.stderr);
+      assert.doesNotMatch(said.stderr, /\n\s+at /);
+    }
+  }
+
+  // a link to a file that is gone is there and cannot be read: it is no copy that never had a list
+  for (const name of ['danger-guard/recursive-delete', 'alpha-close/installed-only']) {
+    const broken = makeHome(json({ guards: { 'danger-guard': { mode: 'log' } } }), name);
+    install(broken, 'danger-guard', 'recursive-delete');
+    const file = path.join(broken, 'hooks', 'lib', 'hook-rules.json');
+    try {
+      fs.symlinkSync(`${file}.gone`, file, 'file');
+    } catch (e) {
+      if (e.code !== 'EPERM') throw e;
+      t.diagnostic('this system does not allow a link to a file');
+      break;
+    }
+    const said = refused(broken, name, /cannot read the list of rules \(ENOENT/);
+    assert.ok(said.stderr.includes(file), said.stderr);
+  }
+
+  // a name the command cannot take is a rule nobody could switch: the first switch finds it, whatever it asks for
+  for (const [bad, name] of [[{ 'alpha-close': ['first_rule'] }, 'first_rule'], [{ 'alpha-close': [''] }, ''],
+    [{ Alpha_close: ['first-rule'] }, 'Alpha_close']]) {
+    const broken = makeHome(json({ guards: { 'danger-guard': { mode: 'log' } } }));
+    install(broken, 'danger-guard', 'recursive-delete');
+    const file = installLists(broken, bad);
+    const said = refused(broken, 'danger-guard/recursive-delete', /the list of rules has a name the command cannot take/);
+    assert.ok(said.stderr.includes(`"${name}"`) && said.stderr.includes(file), said.stderr);
+  }
+});
+
+test('hook rules: a guard is asked as today, also in a home whose list holds other entries', () => {
+  const text = json({ guards: { 'danger-guard': { mode: 'log' } } });
+  const home = makeHome(text);
+  const hooks = install(home, 'danger-guard', 'recursive-delete');
+  installLists(home, LISTS);
+  // it is still started to be asked
+  refused(home, 'danger-guard/recursive-delete', /a process was started/, noProcess);
+  const r = switchIt(home);
+  assert.equal(r.status, 0, `${r.stdout}${r.stderr}`);
+  assert.ok(r.stdout.split('\n').includes(asked('danger-guard', hooks)), r.stdout);
+  assert.equal(JSON.parse(config(home)).guards['danger-guard'].rules['recursive-delete'], 'enforce');
+  // and the guard, not the list, still says which rules it has
+  const other = makeHome(text, 'danger-guard/first-rule');
+  install(other, 'danger-guard', 'recursive-delete');
+  installLists(other, LISTS);
+  refused(other, 'danger-guard/first-rule', /unknown rule: danger-guard has no rule first-rule/);
+  // an entry the list holds wins over a guard folder of the same name: the list answers and no guard is started
+  const same = makeHome(text, 'danger-guard/first-rule');
+  install(same, 'danger-guard', 'recursive-delete');
+  const list = installLists(same, { 'danger-guard': ['first-rule'] });
+  const listed = switchIt(same, 'danger-guard/first-rule', noProcess);
+  assert.equal(listed.status, 0, `${listed.stdout}${listed.stderr}`);
+  assert.ok(listed.stdout.split('\n').includes(`asked: ${list}`), listed.stdout);
 });
