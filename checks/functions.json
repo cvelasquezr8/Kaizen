@@ -385,13 +385,17 @@
       "name": "Historias de usuario",
       "area": "Planificación",
       "kind": "X",
-      "state": "waits",
+      "state": "records",
       "wave": 6,
-      "due": "set by its own plan, not built yet",
-      "quiet": "an own request with no ticket",
-      "proof": "set by its own plan, not built yet",
-      "forcedBy": "set by its own plan, not built yet",
-      "components": []
+      "due": "a plan that names a story is approved",
+      "quiet": "a plan of an own request, with no story",
+      "proof": "every criterion of the story is in the plan, sourced, confirmed and covered by a live task",
+      "forcedBy": "approve-work runs the plan gate, which reads the story",
+      "components": [
+        "tool:plan-lint",
+        "tool:approve-work",
+        "skill:discovery"
+      ]
     },
     "F28": {
       "name": "Agente que programa aparte",
