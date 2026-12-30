@@ -63,6 +63,40 @@ test('no entry of the shipped table is a bad one, whatever its state', () => {
   assert.equal(r.items.length, 7);
 });
 
+// For each built function, in days: the period after which an ok result is due again ('midnight' is the end of its local day)
+// and the oldest the result may be, the period and the grace. Written here and not worked out from the entry, so that a
+// change of either, or a function no longer built, is seen.
+const LIMITS = {
+  F06: [31, 32], F13: [7, 8], F14: [7, 8], F42: [7, 8], F63: ['midnight', 3], F67: ['midnight', 3], F68: ['midnight', 3],
+};
+
+test('the shipped entries F06, F13, F14, F42, F63, F67 and F68: not due after an ok result until the period passes, OK at the period plus the grace, LATE one minute later', () => {
+  const built = Object.entries(loadTable()).filter(([, e]) => e.state === 'built');
+  assert.deepEqual(built.map(([id]) => id).sort(), Object.keys(LIMITS));
+  const home = tmp();
+  const store = (id, age) => writeResult(home, result(id, NOW - age));
+  for (const [id] of built) store(id, 0);
+  // No table of its own: the check reads the shipped one.
+  const items = () => schedule({ home, now: NOW }).items;
+  const open = () => items().filter((i) => i.open).map((i) => i.line);
+  const midnight = new Date(2026, 5, 16).getTime();
+  for (const [id, entry] of built) {
+    const [period, days] = LIMITS[id];
+    const own = () => items().find((i) => i.id === id).line;
+    const due = (now) => isDue(entry, readResult(home, id), now);
+    const after = period === 'midnight' ? midnight : NOW + period * DAY;
+    assert.equal(due(NOW), false, `${id}: due right after an ok result`);
+    assert.equal(due(after - MIN), false, `${id}: due before its period passed`);
+    assert.equal(due(after), true, `${id}: not due after its period passed`);
+    assert.equal(own(), `OK ${id} ${entry.name}`, id);
+    store(id, days * DAY);
+    assert.equal(own(), `OK ${id} ${entry.name}`, `${id}: at its period plus the grace`);
+    store(id, days * DAY + MIN);
+    assert.deepEqual(open(), [`LATE ${id} ${entry.name}: ${days}`], `${id}: one minute past its period plus the grace`);
+    store(id, 0);
+  }
+});
+
 test('loadTable refuses a file that is missing, is not JSON or is not an object, and quotes none of its text', () => {
   const dir = tmp();
   const file = path.join(dir, 't.json');
