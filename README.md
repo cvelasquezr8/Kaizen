@@ -95,7 +95,7 @@ flowchart LR
 | Close check | When a session stops, reports a closed task that lacks its audit reports or its memory save. | Active |
 | Finding verification | Confirms or refutes serious findings, then allows a limited round of corrections and a recheck. | Guided |
 | Hidden tests | Scores a worker against tests it is not meant to see. | Guided |
-| Full suite | Runs every check and test of the repository and tells a flaky test from a broken one. | Guided |
+| Full suite | Runs every check and test of the repository and tells a flaky test from a broken one. Two full runs go one after the other. | Guided |
 | Spot checks | Samples closed tasks and compares them with what the method promised. | Guided |
 
 ### Safety
@@ -116,7 +116,7 @@ The guards catch common mistakes of a cooperative agent. They are not a sandbox:
 | Function | What it does | Status |
 | --- | --- | --- |
 | Hub modes | One session coordinates several workers, in sub chats, terminal panes or both. | Guided |
-| Memory queue | Makes heavy work, such as test suites and subagents, wait its turn when RAM is short. | Active |
+| Memory queue | Makes heavy work, such as test suites and subagents, wait its turn when RAM is short. While a full suite waits or runs, it keeps new heavy work of other sessions out. | Active |
 | Edit collision warning | Asks before the edit tools change a file that another open session changed in the last 30 minutes. It does not see shell writes and cannot ask in headless runs. | Active |
 | Session order | Decides which waiting session goes first when memory is low. | Guided |
 | Scratch cleanup | Records temporary folders and processes, and removes what a dead session left. | Guided |
