@@ -1,6 +1,7 @@
 # Lesson: Codex no-prompt flags move from memory to script and hook
 
 - Date: 2026-12-10
+- Cue key: codex-called-without-wrapper
 - Signal: owner correction, repeated. In two sessions (2026-12-08 and 2026-12-10) an orchestrator launched Codex through the wrapper without the Windows no-prompt flags, and the owner got the Codex sandbox UAC dialog (yes/no). A memory note with the exact command already existed; the agent skipped it both times.
 - Ladder step: the rule was skipped, so it became a script; a script can be forgotten, so a hook runs it (`CORE.md`, Learning).
 

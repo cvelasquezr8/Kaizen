@@ -1,6 +1,7 @@
 # Lesson: the context limit is the owner's choice, not a proven cost or quality rule
 
 - Date: 2026-12-26
+- Cue key: limit-without-probe
 - Cue: a context limit of 200k tokens was adopted and pinned by a check with no probe behind it, although the board line for that change said to "probe it on the same task before adopting it".
 - Signal: an owner correction: the limit had to be probed before it counted as adopted.
 - Lesson: state the context limit as the owner's choice. Do not claim that it saves cost or protects quality until a probe shows it.

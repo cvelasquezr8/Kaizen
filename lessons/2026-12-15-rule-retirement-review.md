@@ -1,6 +1,7 @@
 # Retirement review: first review of rules and components that are not practiced
 
 - Date: 2026-12-15
+- Cue key: unpracticed-rules-review
 - Cue: review data, not a transcript moment (a retirement cites its review data): the practice census and the liveness census of the method found rules with no practice record, components that never ran after their trigger, guard hooks that crash or time out, and guard rules that only log.
 - Signal: periodic retirement review, the first one; window 2026-12-01 to 2026-12-15 for the census and liveness evidence, guard log from its first row to the snapshot. Next window: see Why.
 - Evidence: 93 candidates: 34 rules from the practice census (Practiced no, or a fix that proposes retiring), 37 components from the liveness census (30 dormant, 7 broken), 22 guard rules whose installed mode is log and that flagged calls in the window. Biggest costs: the broken guard hooks blocked calls on crash or timeout (51 blocked calls for one guard in one week); guard rules in log mode flagged up to 683 calls each, so turning them on as they are would flood the owner with asks.

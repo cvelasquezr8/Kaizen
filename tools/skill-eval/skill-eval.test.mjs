@@ -1,11 +1,13 @@
 // Tests for the skill eval runner. No model call: the vendor command is a fake passed in by the test.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { sensitiveKind } from '../../hooks/lib/path-policy.mjs';
 
 const REPO = fileURLToPath(new URL('../../', import.meta.url));
 // Loaded inside each test so a missing module fails that test, not the whole file.
@@ -720,4 +722,263 @@ test('command line: exit 0 done, 1 a failed case check, 3 a usage error or a ref
   assert.equal(exit('check', 'no-such-skill'), 1);
   assert.equal(exit('check'), 3);
   assert.equal(exit('verdict', file, file), 3);
+});
+
+// ---------- the decision about an evaluation ----------
+const sha256 = (text) => createHash('sha256').update(text).digest('hex');
+const DEMO = sha256('---\nname: demo\n---\n');
+// The user home of the case, where the state file lives: the real one is never read or written.
+function scratchHome(t) {
+  const home = fs.mkdtempSync(path.join(tmp, 'home-'));
+  const before = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+  t.after(() => {
+    for (const [key, value] of Object.entries(before)) if (value === undefined) delete process.env[key]; else process.env[key] = value;
+  });
+  Object.assign(process.env, { HOME: home, USERPROFILE: home });
+  assert.equal(os.homedir(), home, 'the real home is never written');
+  return home;
+}
+const stateOf = (home) => path.join(home, '.claude', 'kaizen', 'state', 'skill-eval.jsonl');
+const entries = (home) => fs.readFileSync(stateOf(home), 'utf8').split('\n').filter((l) => l.trim()).map((l) => JSON.parse(l));
+const put = (home, text) => {
+  fs.mkdirSync(path.dirname(stateOf(home)), { recursive: true });
+  fs.writeFileSync(stateOf(home), text);
+};
+// A result of a run of this tool, as scored-result.json holds it.
+const ran = (over = {}) => saved({ ...result(12, 5), kaizen: { skill: 'demo', sha256: DEMO }, ...over });
+// A checkout that holds the tool itself, so that the command line runs on scratch skills.
+function toolRepo(over) {
+  const root = repo(over);
+  for (const folder of ['hooks', 'tools']) fs.cpSync(path.join(REPO, folder), path.join(root, folder), { recursive: true, filter: (from) => !from.endsWith('.test.mjs') && !sensitiveKind(from) });
+  return root;
+}
+const cliOf = (root) => path.join(root, 'tools', 'skill-eval', 'skill-eval.mjs');
+
+test('decide: a no and a run each add one line with their fields after what was there, and the folder is made', async (t) => {
+  const { main } = await load();
+  const home = scratchHome(t);
+  const root = toolRepo();
+  assert.ok(!fs.existsSync(path.join(home, '.claude')));
+  const quote = 'not now, "later" $5';
+  printed(() => assert.equal(main(['decide', 'demo', '--answer', 'no', '--quote', quote], { repo: root }), 0));
+  const first = fs.readFileSync(stateOf(home), 'utf8');
+  printed(() => main(['decide', 'demo', '--answer', 'run', '--result', ran()], { repo: root }));
+  assert.ok(fs.readFileSync(stateOf(home), 'utf8').startsWith(first), 'what was there stays');
+  const [no, run, ...others] = entries(home);
+  assert.deepEqual(others, []);
+  assert.deepEqual(Object.keys(no), ['schema', 'at', 'skill', 'sha256', 'answer', 'quote']);
+  assert.equal(new Date(no.at).toISOString(), no.at);
+  assert.deepEqual({ ...no, at: 0 }, { schema: 1, at: 0, skill: 'demo', sha256: DEMO, answer: 'no', quote });
+  assert.deepEqual(Object.keys(run), ['schema', 'at', 'skill', 'sha256', 'answer', 'verdict', 'costUsd', 'usdPerRun', 'runs']);
+  assert.equal(new Date(run.at).toISOString(), run.at);
+  assert.ok(Math.abs(run.usdPerRun - 0.1) < 1e-9, `${run.usdPerRun}`);
+  assert.deepEqual({ ...run, at: 0, usdPerRun: 0 }, { schema: 1, at: 0, skill: 'demo', sha256: DEMO, answer: 'run', verdict: 'keep', costUsd: 3, usdPerRun: 0, runs: 30 });
+
+  // The verdict and the runs are those of the result, the named ones too.
+  const named = result(12, 5);
+  for (const c of named.cases) c.arms = { named: c.arms.with };
+  // Runs left out of the count, as an arm over 15 is cut, were paid for and are runs too.
+  for (const [given, verdict, runs] of [[result(5, 5), 'retire', 30], [named, 'incomplete', 15], [result(12, 5, { total: 20 }), 'incomplete', 40]]) {
+    printed(() => main(['decide', 'demo', '--answer', 'run', '--result', ran(given)], { repo: root }));
+    assert.deepEqual([entries(home).at(-1).verdict, entries(home).at(-1).runs], [verdict, runs]);
+  }
+
+  // A file with no newline at its end keeps its last line whole.
+  put(home, '{"schema":1,"skill":"old"}');
+  printed(() => main(['decide', 'demo', '--answer', 'no', '--quote', 'x'], { repo: root }));
+  assert.deepEqual(entries(home).map((e) => e.skill), ['old', 'demo']);
+
+  // Lines added by several processes at once stay whole.
+  const quotes = Array.from({ length: 6 }, (_, i) => `${i}`.repeat(2000));
+  const codes = await Promise.all(quotes.map((q) => new Promise((resolve) => {
+    execFile(process.execPath, [cliOf(root), 'decide', 'demo', '--answer', 'no', '--quote', q], { env: process.env }, (err) => resolve(err ? err.code : 0));
+  })));
+  assert.deepEqual(codes, quotes.map(() => 0));
+  assert.deepEqual(entries(home).slice(2).map((e) => e.quote).sort(), quotes);
+});
+
+test('decide: each refusal leaves the state file as it was, and the command line exits 3', async (t) => {
+  const { main } = await load();
+  const home = scratchHome(t);
+  const root = toolRepo({ 'skills/bare/SKILL.md': 'x', 'evals/skills/bare/one/notes.md': 'no prompt' });
+  const good = ran();
+  const refusals = [
+    [['nope', '--answer', 'no', '--quote', 'x'], /no skill nope/],
+    [['bare', '--answer', 'no', '--quote', 'x'], /no cases for bare/],
+    [['demo', '--answer', 'maybe', '--quote', 'x'], /--answer is no or run/],
+    [['demo', '--quote', 'x'], /--answer is no or run/],
+    [['demo', '--answer', 'no'], /needs --quote/],
+    [['demo', '--answer', 'no', '--quote', ''], /needs --quote/],
+    [['demo', '--answer', 'no', '--quote', '  '], /needs --quote/],
+    [['demo', '--answer', 'no', '--result', good], /needs --quote/],
+    [['demo', '--answer', 'run'], /needs --result/],
+    [['demo', '--answer', 'run', '--quote', 'x'], /needs --result/],
+    [['demo', '--answer', 'no', '--quote', 'x', '--result', good], /never both/],
+    [['demo', '--answer', 'run', '--result', good, '--quote', 'x'], /never both/],
+    [['demo', '--answer', 'run', '--result', good, good], /usage/],
+    [['demo', 'bare', '--answer', 'no', '--quote', 'x'], /usage/],
+    [['demo', '--answer', 'run', '--result', path.join(tmp, 'absent.json')], /ENOENT/],
+    [['demo', '--answer', 'run', '--result', ran({ cases: [] })], /no graded run/],
+    [['demo/', '--answer', 'no', '--quote', 'x'], /no skill demo\//],
+    [['Demo', '--answer', 'no', '--quote', 'x'], /no skill Demo/],
+  ];
+  for (const [args, why] of refusals) assert.throws(() => main(['decide', ...args], { repo: root }), why, args.join(' '));
+  assert.ok(!fs.existsSync(path.join(home, '.claude')), 'nothing is written, not even the folder');
+  const before = '{"schema":1,"skill":"old"}\n';
+  put(home, before);
+  for (const [args, why] of refusals) assert.throws(() => main(['decide', ...args], { repo: root }), why, args.join(' '));
+  assert.equal(fs.readFileSync(stateOf(home), 'utf8'), before);
+  // A list of the skills that cannot be read: nothing is recorded.
+  const { readdirSync } = fs;
+  t.after(() => { fs.readdirSync = readdirSync; });
+  fs.readdirSync = (folder, ...rest) => {
+    if (folder === path.join(root, 'skills')) throw Object.assign(new Error('EACCES: the list is held'), { code: 'EACCES' });
+    return readdirSync(folder, ...rest);
+  };
+  assert.throws(() => main(['decide', 'demo', '--answer', 'no', '--quote', 'x'], { repo: root }), /EACCES: the list is held/);
+  fs.readdirSync = readdirSync;
+  assert.equal(fs.readFileSync(stateOf(home), 'utf8'), before);
+  // A skill text that cannot be read: nothing is recorded, and no run is paid for.
+  const unread = repo();
+  fs.rmSync(path.join(unread, 'skills', 'demo', 'SKILL.md'));
+  fs.mkdirSync(path.join(unread, 'skills', 'demo', 'SKILL.md'));
+  assert.throws(() => main(['decide', 'demo', '--answer', 'no', '--quote', 'x'], { repo: unread }), /EISDIR/);
+  for (const command of ['run', 'calibrate']) {
+    const spawn = () => assert.fail('the vendor command must not run');
+    assert.throws(() => main([command, 'demo', '--out', path.join(tmp, `out-${n++}`), '--cap', '1'], { repo: unread, spawn, tmpRoot: tmp }), /EISDIR/, command);
+  }
+  assert.equal(fs.readFileSync(stateOf(home), 'utf8'), before);
+  const cli = spawnSync(process.execPath, [cliOf(root), 'decide', 'demo', '--answer', 'no'], { encoding: 'utf8', env: process.env });
+  assert.equal(cli.status, 3, cli.stderr);
+  assert.match(cli.stderr, /^skill-eval: .*needs --quote/);
+  assert.equal(fs.readFileSync(stateOf(home), 'utf8'), before);
+});
+
+test('decide: a run writes the name and the hash of the text it ran, and a result of another skill or text, or with neither, is refused', async (t) => {
+  const { main } = await load();
+  const home = scratchHome(t);
+  const crlf = '---\r\nname: demo\r\n---\r\n';
+  const root = repo({ 'skills/demo/SKILL.md': crlf });
+  const source = path.join(root, 'skills', 'demo', 'SKILL.md');
+  const vendor = (before) => (cmd, args) => {
+    before?.();
+    write(args[args.indexOf('--output-dir') + 1], { 'aggregate-result.json': JSON.stringify(result(12, 5)) });
+    return { status: 0 };
+  };
+  const scored = (command, spawn = vendor()) => {
+    const out = path.join(tmp, `out-${n++}`);
+    printed(() => main([command, 'demo', '--out', out, '--cap', '1'], { repo: root, spawn, tmpRoot: tmp }));
+    return path.join(out, 'scored-result.json');
+  };
+  const file = scored('run');
+  const { kaizen, ...rest } = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.deepEqual(kaizen, { skill: 'demo', sha256: DEMO }, 'CRLF is read as LF');
+  assert.deepEqual(rest, JSON.parse(JSON.stringify(result(12, 5))), 'everything else stays');
+  // The hash is that of what ran, also when the text changes during the run.
+  for (const command of ['calibrate', 'named']) {
+    fs.writeFileSync(source, crlf);
+    const other = scored(command, vendor(() => fs.writeFileSync(source, 'changed during the run')));
+    assert.deepEqual(JSON.parse(fs.readFileSync(other, 'utf8')).kaizen, { skill: 'demo', sha256: DEMO }, command);
+  }
+  // Also when it changes between the copy of the skill and the start of the run.
+  const { cpSync } = fs;
+  t.after(() => { fs.cpSync = cpSync; });
+  for (const command of ['run', 'named']) {
+    fs.writeFileSync(source, crlf);
+    fs.cpSync = (...args) => { cpSync(...args); if (args[0] === path.dirname(source)) fs.writeFileSync(source, 'changed after the copy'); };
+    const early = scored(command);
+    fs.cpSync = cpSync;
+    assert.equal(fs.readFileSync(source, 'utf8'), 'changed after the copy');
+    assert.deepEqual(JSON.parse(fs.readFileSync(early, 'utf8')).kaizen, { skill: 'demo', sha256: DEMO }, command);
+  }
+  fs.writeFileSync(source, crlf);
+  printed(() => main(['decide', 'demo', '--answer', 'run', '--result', file], { repo: root }));
+  assert.equal(entries(home).at(-1).sha256, DEMO);
+
+  const before = fs.readFileSync(stateOf(home), 'utf8');
+  const refused = (given, why) => assert.throws(() => main(['decide', 'demo', '--answer', 'run', '--result', given], { repo: root }), why);
+  refused(saved(result(12, 5)), /names no skill/);
+  refused(saved({ ...result(12, 5), kaizen: 'demo' }), /names no skill|another skill/);
+  refused(ran({ kaizen: { skill: 'other', sha256: DEMO } }), /another skill/);
+  fs.writeFileSync(source, '---\nname: demo\n---\nmore\n');
+  refused(file, /another text/);
+  assert.equal(fs.readFileSync(stateOf(home), 'utf8'), before);
+});
+
+test('decide: the cost comes from the given results or the last run line, and is unknown with neither or with no paid run', async (t) => {
+  const { main, costText } = await load();
+  const home = scratchHome(t);
+  const root = toolRepo();
+  const cost = (...args) => printed(() => assert.equal(main(['cost', 'demo', ...args], { repo: root }), 0)).trimEnd();
+  assert.equal(cost(), 'cost demo: unknown');
+  const lineOf = (over) => JSON.stringify({ schema: 1, at: '2026-01-10T12:00:00.000Z', skill: 'demo', sha256: DEMO, answer: 'run', usdPerRun: 0.1, ...over });
+  put(home, `${lineOf({ answer: 'no', quote: 'x', usdPerRun: undefined })}\n`);
+  assert.equal(cost(), 'cost demo: unknown');
+  put(home, [lineOf({}), lineOf({ at: '2026-01-15T23:59:00.000Z', usdPerRun: 3.55 / 30 }), lineOf({ answer: 'no' }), lineOf({ skill: 'other', usdPerRun: 9 }), ''].join('\n'));
+  const last = 'cost demo: about 3.55 USD (30 runs, 0.118 USD a run, from 2026-01-15)';
+  assert.equal(cost(), last);
+  assert.equal(costText('demo'), last);
+  for (const usdPerRun of [0, undefined, '0.1']) {
+    put(home, `${lineOf({})}\n${lineOf({ usdPerRun })}\n`);
+    assert.equal(cost(), 'cost demo: unknown', `${usdPerRun}`);
+  }
+
+  // Given results: the cost of their runs, and the latest start as their date. The state file is not asked.
+  put(home, `${lineOf({})}\n`);
+  const at = (startedAt, costUsd) => {
+    const doc = result(12, 5, { total: 5 });
+    for (const arm of Object.values(doc.cases[0].arms)) for (const run of arm) run.costUsd = costUsd;
+    return saved({ ...doc, startedAt });
+  };
+  const cheap = at('2026-01-12T10:00:00.000Z', 0.1);
+  const dear = at('2026-01-13T10:00:00.000Z', 0.3);
+  const both = 'cost demo: about 6.00 USD (30 runs, 0.200 USD a run, from 2026-01-13)';
+  assert.equal(cost('--result', dear, cheap), both);
+  assert.equal(cost('--result', cheap, '--result', dear), both);
+  assert.equal(cost('--result', at(undefined, 0.1)), 'cost demo: about 3.00 USD (30 runs, 0.100 USD a run, from an unknown date)');
+  assert.equal(cost('--result', at('2026-01-12T10:00:00.000Z', 0)), 'cost demo: unknown');
+  assert.throws(() => main(['cost', 'demo', '--result', cheap, cheap], { repo: root }), /given twice/);
+  assert.throws(() => main(['cost', 'demo', '--result', path.join(tmp, 'absent.json')], { repo: root }), /ENOENT/);
+  assert.throws(() => main(['cost', 'demo', cheap], { repo: root }), /usage/);
+  assert.throws(() => main(['cost'], { repo: root }), /usage/);
+  // An option of another command is refused and not left out.
+  for (const args of [['verdict', cheap, '--result', dear], ['check', 'demo', '--answer', 'no'], ['cost', 'demo', '--quote', 'x'], ['cost', 'demo', '--answer', 'no'],
+    ['run', 'demo', '--out', 'x', '--quote', 'x'], ['constructor', '--result', cheap]]) assert.throws(() => main(args, { repo: root }), /usage/, args.join(' '));
+  // A name a shell would act on is written as data.
+  assert.equal(printed(() => main(['cost', 'a$b'], { repo: root })).trimEnd(), "cost 'a\\x24b': unknown");
+});
+
+test('decide: a state file with a broken line, and one that cannot be read or written, fail and say so', async (t) => {
+  const { main, decision } = await load();
+  const home = scratchHome(t);
+  const root = toolRepo();
+  const answer = () => main(['decide', 'demo', '--answer', 'no', '--quote', 'x'], { repo: root });
+  const cost = () => main(['cost', 'demo'], { repo: root });
+  assert.equal(decision('demo', DEMO), undefined, 'a file that is not there holds nothing');
+  const good = JSON.stringify({ schema: 1, skill: 'demo', sha256: DEMO, answer: 'no', quote: 'x' });
+  put(home, `${good}\r\n\n`);
+  assert.equal(decision('demo', DEMO).quote, 'x');
+  assert.equal(decision('demo', sha256('other')), undefined);
+  assert.equal(decision('other', DEMO), undefined);
+  for (const broken of ['x{', '[1]', 'null', '"text"']) {
+    const text = `${good}\n\n${broken}\n${good}\n`;
+    put(home, text);
+    for (const use of [answer, cost, () => decision('demo', DEMO)]) assert.throws(use, /skill-eval\.jsonl line 3 cannot be read$/, broken);
+    assert.equal(fs.readFileSync(stateOf(home), 'utf8'), text);
+  }
+  put(home, `${good}\n`);
+  fs.chmodSync(stateOf(home), 0o444);
+  t.after(() => fs.existsSync(stateOf(home)) && fs.chmodSync(stateOf(home), 0o666));
+  assert.throws(answer, /cannot write .*skill-eval\.jsonl: /);
+  const cli = spawnSync(process.execPath, [cliOf(root), 'decide', 'demo', '--answer', 'no', '--quote', 'x'], { encoding: 'utf8', env: process.env });
+  assert.equal(cli.status, 3, cli.stderr);
+  assert.match(cli.stderr, /^skill-eval: cannot write /);
+  fs.chmodSync(stateOf(home), 0o666);
+  fs.rmSync(stateOf(home));
+  fs.mkdirSync(stateOf(home));
+  for (const use of [answer, cost, () => decision('demo', DEMO)]) assert.throws(use, /cannot read .*skill-eval\.jsonl: EISDIR$/);
+  fs.rmSync(path.dirname(stateOf(home)), { recursive: true });
+  fs.writeFileSync(path.dirname(stateOf(home)), 'a file');
+  assert.throws(answer, /cannot (read|write) /);
+  assert.equal(fs.readFileSync(path.dirname(stateOf(home)), 'utf8'), 'a file');
 });

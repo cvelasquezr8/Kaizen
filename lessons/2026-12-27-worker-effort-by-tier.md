@@ -1,6 +1,7 @@
 # Lesson: on very small docs tasks low effort saved less than the bar, so the worker setting stays
 
 - Date: 2026-12-27
+- Cue key: worker-effort-choice
 - Cue: every worker ran at high effort, and the owner asked for the worker's setting to follow the difficulty of the task.
 - Signal: none of the three loop signals. The owner asked for the change, and a method change needs a probe first.
 - Lesson: keep every worker at high effort. On tasks this small the counted saving of low effort is under the bar. This does not say that low effort saves nothing: a larger task could save more, which was not measured.

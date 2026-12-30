@@ -89,7 +89,7 @@
   "tool:run-validator": { "trigger": "none", "evidence": "scan:run", "maxAgeDays": 7 },
   "tool:scratch-ledger": { "trigger": "none", "evidence": "scan:run", "maxAgeDays": 7 },
   "tool:session-archive": { "trigger": "none", "evidence": "scan:run", "maxAgeDays": 7 },
-  "tool:skill-eval": { "trigger": "none", "evidence": "scan:run", "maxAgeDays": 7 },
+  "tool:skill-eval": { "trigger": "none", "evidence": "scan:run", "maxAgeDays": 7, "class": "idle-by-design", "reason": "needed only when a skill with cases changes and its evaluation is decided or run" },
   "tool:skill-scan": { "trigger": "none", "evidence": "scan:run", "maxAgeDays": 7 },
   "tool:suite": { "trigger": "none", "evidence": "scan:run", "maxAgeDays": 7 },
   "tool:surprise-audit": { "trigger": "none", "evidence": "scan:run", "maxAgeDays": 7 },

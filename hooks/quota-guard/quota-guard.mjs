@@ -5,46 +5,14 @@
 // class: advisory - it only saves quota, so a crash or a timeout of this hook must not stop a launch.
 import fs from 'node:fs';
 import { loadConfig, runGuard } from '../lib/guard-core.mjs';
-import { configDir, usageFile } from '../../tools/usage/usage-file.mjs';
+import { WINDOWS, readWindows, staleness } from '../lib/usage-limits.mjs';
 import { launchRules } from './launch-rules.mjs';
 
-const FIVE_HOUR_LIMIT = 90;
-const WEEKLY_LIMIT = 96;
-const MAX_AGE_MINUTES = 15; // an older reading says too little about what is used now
-const MINUTE_MS = 60_000;
 // The guard core answers a run over its budget with a deny. This budget is longer than the 15 s hook timeout of the snippet,
 // so a run that slow is ended by the timeout instead, which has no onFailure: the launch goes on.
 const BUDGET_MS = 20_000;
 
-const WINDOWS = [
-  { key: 'five_hour', label: '5-hour', limit: FIVE_HOUR_LIMIT },
-  { key: 'seven_day', label: 'weekly', limit: WEEKLY_LIMIT },
-];
 const RECORD = 'node <KAIZEN_ROOT>/tools/usage/record.mjs set --home <config folder> --five-hour <percent> <reset time> --seven-day <percent> <reset time>';
-
-// The windows of the usage file of this profile. No file, or one that is not JSON or has another form, holds no reading.
-// Any other read error is thrown: the hook then fails, and the launch goes on.
-function readWindows() {
-  try {
-    return JSON.parse(fs.readFileSync(usageFile(configDir()), 'utf8'))?.windows ?? {};
-  } catch (e) {
-    if (e.code === 'ENOENT' || e instanceof SyntaxError) return {};
-    throw e;
-  }
-}
-
-// Why the reading of one window does not count at `now`, or nothing when it does. A reset time that is null or cannot be
-// read is not a past one.
-function staleness(reading, now) {
-  if (typeof reading?.usedPercent !== 'number') return 'is missing';
-  if (Date.parse(reading.resetsAt) <= now) return 'is from a window that has reset';
-  const age = now - Date.parse(reading.readAt);
-  if (Number.isNaN(age)) return 'has no readable time';
-  if (age < 0) return 'has a time in the future';
-  // rounded up, so a reading just over the limit is never said to be as old as the limit
-  if (age > MAX_AGE_MINUTES * MINUTE_MS) return `is ${Math.ceil(age / MINUTE_MS)} minutes old`;
-  return null;
-}
 
 // The reset time is rewritten from the parsed value, so no other text of the file reaches the answer.
 function resetText(resetsAt) {

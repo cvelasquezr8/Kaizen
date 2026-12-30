@@ -4,6 +4,7 @@
 // A folder on the WSL share is the exception: Windows git refuses the repos there (dubious ownership), so git runs inside that
 // distribution, `wsl -d <distro> --exec git -C <Linux folder> ...`, and no git configuration is changed. A given bin runs as given.
 // KAIZEN_GUARD_WSL=<node script> (tests only, read only with KAIZEN_GUARD_TEST=1) runs `node <script> <same wsl arguments>` instead of wsl.
+// Git is told to fetch nothing that a partial clone lacks, as a fetch runs what the repo configures; inside WSL too.
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -37,33 +38,40 @@ export function pathKey(p) {
 // The one place that decides how git is started for a folder.
 export function git(cwd, args, { timeout, bin, ...extra } = {}) {
   const wsl = bin ? null : wslPath(cwd);
-  const options = { encoding: 'utf8', timeout, ...extra };
+  const env = extra.env ?? process.env;
+  const options = { encoding: 'utf8', timeout, ...extra, env: { ...env, GIT_NO_LAZY_FETCH: '1' } };
   if (!wsl) {
     const [program, ...first] = bin ?? ['git'];
     return spawnSync(program, [...first, ...NO_DAEMON, ...args], { cwd, ...options });
   }
   if (wsl.unmapped) return { error: new Error('no Linux folder for this share path'), status: null, stdout: '', stderr: '' };
   const script = process.env.KAIZEN_GUARD_TEST === '1' ? process.env.KAIZEN_GUARD_WSL : undefined;
+  // A variable of a Windows process reaches Linux only when WSLENV names it, which leaves the words given to wsl as they are. The
+  // names it held stay; this one is named once and with no flag, as a flag may keep it on this side.
+  const names = (env.WSLENV ?? '').split(':').filter((name) => name && name.split('/')[0] !== 'GIT_NO_LAZY_FETCH');
+  options.env.WSLENV = [...names, 'GIT_NO_LAZY_FETCH'].join(':');
   const r = spawnSync(script ? process.execPath : 'wsl', [...(script ? [script] : []), '-d', wsl.distro, '--exec', 'git', '-C', wsl.dir, ...NO_DAEMON, ...args], options);
   // A Linux program exits with 0 to 255; wsl's own failure (-1, read as 4294967295) is no answer from git.
   if (!r.error && r.status > 255) r.error = new Error('wsl failed');
   return r;
 }
 
-// { top } for the repo that holds the folder, { none } when no repo does, { failed } when git could not tell.
+// { top } for the repo that holds the folder, { none } when no repo does, { failed, why } when git could not tell: why is the code of
+// the error or the exit of git, never its text, which may name an address of the repo.
 export function repoOf(dir, opts) {
   const r = git(dir, ['rev-parse', '--show-toplevel'], opts);
   const wsl = opts.bin ? null : wslPath(dir);
+  const failed = { failed: true, why: r.error ? r.error.code ?? r.error.message : `exit ${r.status}` };
   if (!r.error && r.status === 0 && r.stdout.trim()) {
     if (!wsl) return { top: path.resolve(r.stdout.trim()) };
     const top = r.stdout.replace(/\r?\n$/, ''); // a Linux path: back to the share the folder was named with
-    return top.startsWith('/') ? { top: path.resolve(wsl.share + top.replaceAll('/', '\\')) } : { failed: true };
+    return top.startsWith('/') ? { top: path.resolve(wsl.share + top.replaceAll('/', '\\')) } : failed;
   }
   // Inside WSL only git's own fatal exit says "no repository here": any other status may be wsl, or a git that is not installed.
-  if (r.error || (wsl && r.status !== 128)) return { failed: true };
+  if (r.error || (wsl && r.status !== 128)) return failed;
   // Git's message depends on the language, so a `.git` entry in an ancestor folder is the sign that a repo is there and git failed on it.
   for (let d = dir; ; d = path.dirname(d)) {
-    if (fs.existsSync(path.join(d, '.git'))) return { failed: true };
+    if (fs.existsSync(path.join(d, '.git'))) return failed;
     if (path.dirname(d) === d) return { none: true };
   }
 }

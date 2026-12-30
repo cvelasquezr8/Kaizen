@@ -1642,7 +1642,18 @@ test('the shipped memcheck-release entry is judged by its runs', async () => {
   assert.equal(state(await release({ runs: [run1('memcheck-release', 'old', days(9))] }), id), 'DORMANT');
 });
 
-const ON_DEMAND = ['agent:qa-runner', 'skill:backend-check', 'skill:chained-pr', 'skill:coordinador', 'skill:decision-challenge', 'skill:frontend-check', 'skill:judgment-day', 'tool:factory-report', 'tool:judge', 'tool:memory-fallback'];
+// Weeks pass between two evaluations of a skill, so the tool that runs one is needed only then.
+test('the shipped skill-eval entry is idle by design until the tool runs', async () => {
+  const id = 'tool:skill-eval';
+  const evaluation = (transcripts) => run(world({ comps: [id], triggers: { [id]: shipped()[id] }, transcripts }));
+  const unused = await evaluation({ [S]: bash('t1', days(20)) });
+  assert.equal(lineOf(unused, id), `IDLE-BY-DESIGN liveness-${id}: ${shipped()[id].reason}`);
+  assert.equal(unused.ok, true);
+  const used = [use('t2', 'Bash', { command: 'node tools/skill-eval/skill-eval.mjs cost demo' }, hours(2)), res('t2', 'ok', hours(2) - 1000)];
+  assert.equal(state(await evaluation({ [S]: used }), id), 'OK');
+});
+
+const ON_DEMAND = ['agent:qa-runner', 'skill:backend-check', 'skill:chained-pr', 'skill:coordinador', 'skill:decision-challenge', 'skill:frontend-check', 'skill:judgment-day', 'tool:factory-report', 'tool:judge', 'tool:memory-fallback', 'tool:skill-eval'];
 test('the shipped map marks exactly the on-demand components idle by design, each with a one-line reason', () => {
   const classed = Object.entries(shipped()).filter(([, s]) => s.class !== undefined);
   assert.deepEqual(classed.map(([id]) => id).sort(), ON_DEMAND);

@@ -1,6 +1,7 @@
 # Lesson: before a text change is committed, run the tests that read that text
 
 - Date: 2026-12-27
+- Cue key: tests-not-run-for-changed-text
 - Cue: hub log, 18:20: "a text change was audited three times and no auditor ran the test that reads the text; grep the test files for a changed file before its commit".
 - Signal: a task that needed more than one fix (the whole suite failed after the change had passed its audits).
 - Lesson: when a change touches a method, skill or template text, search the test files for the name of that file and run each test that reads it, before the commit and in every audit.

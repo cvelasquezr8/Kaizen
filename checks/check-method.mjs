@@ -62,7 +62,8 @@ const TABLES = {
   'templates/tasks.md': ['Task', 'State', 'Validator', 'Expected', 'Files', 'Detail', 'Updated'],
   'templates/audit.md': ['Task', 'State', 'Validator', 'Expected', 'Updated'],
 };
-// Decisions that must stay written down (substring, case-sensitive).
+// Decisions that must stay written down (substring, case-sensitive), where a reader sees them: not in an HTML comment.
+const visible = (text) => text.replace(/<!--[\s\S]*?-->/g, '');
 const PHRASES = {
   'templates/plain-report.md': ['| Regla | Ejemplo con números reales | Fuente |', 'does a reader with no context understand it?'],
   'method/planning.md': ['## Risks', '## Final review', 'Detail: `S#; worker; depends on Tn; risk <flag>; est <n> min; commit or RED/GREEN evidence`', 'STATUS.md', 'squash commit per repo', 'Files already in the item keep their path', 'PLAIN-REPORT.md', '`templates/plain-report.md`', 'separate delivery branch', '`method/plan-judge.md`'],
@@ -71,10 +72,10 @@ const PHRASES = {
   'method/hidden-judge.md': ['node tools/judge/judge.mjs test <item> <task>', '~/.kaizen/scores/<project>.md', 'not by file permissions', 'passed hidden assertions / total hidden assertions x 100', 'test-writer'],
   'method/execution.md': ['a panel round gets one `panel` row', 'Test-writer', '`tdd` (published in skills/tdd)'],
   'method/worker-brief.md': ['Change-lane variant'],
-  'method/runtime.md': ['usage card', 'assume it is high and hand off', 'Context limit:', 'A full suite takes its turn by itself: start it and it waits.'],
+  'method/runtime.md': ['usage card', 'assume it is high and hand off', 'Context limit:', 'A full suite takes its turn by itself: start it and it waits.', 'past the context limit or at a usage stop, for a handoff written since then, and after any handoff for the archive of the session, with the command that needs no export'],
   'skills/hub-worker/lifecycle.md': ['A full suite takes its turn by itself: start it and it waits.'],
   'method/watchdog.md': ['`C--work-app`'],
-  'method/brain.md': ['`index.md`', '`faq.md`', '`gaps.md`', '`teach-back.md`', 'links the item folder', 'the owner asks for', 'without a brain'],
+  'method/brain.md': ['`index.md`', '`faq.md`', '`gaps.md`', '`teach-back.md`', 'links the item folder', 'the owner asks for', 'without a brain', '`node tools/memory-fallback/memory-fallback.mjs pending --project <p>` lists them by title and `get --project <p> --id <id>` prints one; save each one with `mem_save`, then mark it with `carried <id> --project <p> --version <version> --as <memory id>`'],
   'method/safety.md': ['local work-unit commits', 'Push only on the owner\'s order', 'history bundle'],
   'method/discovery.md': ['is a spec, not a claim', 'published in skills/discovery', 'report research in chat only', 'VERIFIED (Development, 2026-12-15)', 'The owner confirms the story before the plan is written; his own request gets no story', 'A criterion the ticket does not state is marked `[assumed]` and asked with a recommended answer'],
   'method/risk.md': ['The flag only goes up', 'Normal removes nothing from Done means', 'Environment questions:', 'Never raise a timeout without first finding the correct behavior', 'A counterexample is a contradiction'],
@@ -83,9 +84,10 @@ const PHRASES = {
   'templates/overrides.md': ['Logger:', 'Levels:', 'Id fields:', 'Redaction:', 'Where logs go:'],
   'templates/plan.md': ['--verdicts'],
   'templates/plan-judge.md': ['cuts:', 'Proof is sized to the deliverable', '--verdicts'],
+  'skills/task-rollover/SKILL.md': ['session-archive.mjs" --session <session id> <item-dir>', 'steps 4-5 with the `--session` form of step 4'],
   'skills/systematic-debugging/SKILL.md': ['production failure', 'templates/postmortem.md'],
   'method/improve-loop.md': ['KEEP_BASE', 'something that repeats inside one project, for that project only: Kaizen proposes a skill, a script or a hook of that project, and adds it only with the owner\'s OK.'],
-  'method/lessons.md': ['method lessons only', 'Principle now, mechanism later', 'Retiring needs evidence and the owner\'s OK', 'never retired for finding nothing', 'it never retires on its own', 'A lesson with no cited transcript moment is speculation', 'helped, hurt, no-effect or confounded', 'Default confounded', 'At most one lesson per loop round', 'cue, lesson (Change), evidence (Probe result), confidence', 'never into CORE.md', 'a frozen case where the rule must not fire', 'accept, narrow, refine, keep_old or postpone', 'UNKNOWN, never zero', 'The same three steps hold inside one project, for that project only'],
+  'method/lessons.md': ['method lessons only', 'Principle now, mechanism later', 'Retiring needs evidence and the owner\'s OK', 'never retired for finding nothing', 'it never retires on its own', 'A lesson with no cited transcript moment is speculation', 'helped, hurt, no-effect or confounded', 'Default confounded', 'At most one lesson per loop round', 'cue, lesson (Change), evidence (Probe result), confidence', 'never into CORE.md', 'a frozen case where the rule must not fire', 'accept, narrow, refine, keep_old or postpone', 'UNKNOWN, never zero', 'The same three steps hold inside one project, for that project only', '- Cue key: one slug that names the failure, the same in every lesson about it.', '- Next step: needed from the second lesson of a key: `script:`, `hook:` or `none:` with a path, "to build" or a reason.', 'The cue key counts how often a cue came back, and a second lesson of one key names the next step up.', 'with cases in `evals/skills`, ask the owner whether to run its evaluation, with its cost, and record his answer with `decide`'],
 };
 const NO_LINE2 = (f) => f.startsWith('evidence/');
 // The plan method is split in two files; the lower cap keeps room in both for the next rule.
@@ -296,7 +298,7 @@ for (const [file, heads] of Object.entries(FILES)) {
   rec(qBad.length === 0, file, 'quota: 90% goes with 5-hour, 96% with weekly', qBad.slice(0, 3).join(' || '));
 
   if (PHRASES[file]) {
-    const miss = PHRASES[file].filter((p) => !text.includes(p));
+    const miss = PHRASES[file].filter((p) => !visible(text).includes(p));
     rec(miss.length === 0, file, 'decision phrases present', miss.join(' || '));
   }
   if (/^(method|templates)\//.test(file) || file === 'ROADMAP.md') {
@@ -334,7 +336,7 @@ for (const file of Object.keys(PHRASES).filter((f) => f === 'CORE.md' || f.start
   const p = path.join(ROOT, file);
   if (!fs.existsSync(p)) { rec(false, file, 'exists'); continue; }
   const text = fs.readFileSync(p, 'utf8');
-  const miss = PHRASES[file].filter((x) => !text.includes(x));
+  const miss = PHRASES[file].filter((x) => !visible(text).includes(x));
   rec(miss.length === 0, file, 'decision phrases present', miss.join(' || '));
 }
 
@@ -380,15 +382,17 @@ for (const abs of ['method', 'skills', 'catalog', 'checks'].flatMap((d) => walk(
 rec(stray.length === 0, 'context limit', 'no context threshold outside the limit line', stray.slice(0, 3).join(' || '));
 rec(limitLines === 1, LIMIT_FILE, 'exactly one "Context limit:" line', limitLines === 1 ? '' : `${limitLines} lines`);
 
-// ---- the rules that ask a plan, a launch, an edit, a push, the close of a task or the worker report for its proof ----
+// ---- the rules that ask a plan, a launch, an edit, a push, the close of a task, the worker report or a session for its proof ----
 // Each one has its own table row in the README of its guard. While it does not ship in enforce, that README says in one of
 // the fixed forms below that it records, and its row never says that it blocks; once it does, neither its row nor a
-// paragraph that starts with Today says that it records. A row is read with the header of its table.
+// paragraph that starts with Today says that it records. A row is read with the header of its table. A session rule also has
+// its mode in the last cell of its row, and no cell of that row is empty.
 const PROOF_RULES = [
   // entry of guards.json, its README, its rules (null: hooks/lib/hook-rules.json names them)
   ['approve-work', 'tools/approve-work/README.md', null],
   ['close-check', 'hooks/task-close-check/README.md', null],
   ['worker-report', 'hooks/worker-report/README.md', null],
+  ['session-check', 'hooks/task-close-check/README.md', null],
   ['quota-guard', 'hooks/quota-guard/README.md', ['task-row', 'challenge', 'packet']],
   ['surface-guard', 'hooks/surface-guard/README.md', ['lane', 'main-code']],
   ['commit-guard', 'hooks/commit-guard/README.md', ['lane']],
@@ -403,7 +407,7 @@ const claims = (body) => body.replace(/`[^`]*`(?: block\b)?/g, '');
 function units(text) {
   const found = [];
   let head = null, open = null;
-  for (const l of text.replace(/<!--[\s\S]*?-->/g, '').split(/\r?\n/)) {
+  for (const l of visible(text).split(/\r?\n/)) {
     if (l.startsWith('|')) {
       open = null;
       if (head === null) head = l;
@@ -439,8 +443,10 @@ for (const [entry, file, rules] of PROOF_RULES) {
     const records = (u) => RECORDS.test(claims(`${u.head} ${u.body}`));
     // Only a sentence with the word today claims what a rule does now: a wider rule trips true sentences about enforce mode.
     const blocksToday = (u) => u.body.split(/(?<=\.)\s+/).some((s) => s.includes(tick) && /\btoday\b/i.test(s) && BLOCKS.test(claims(s)));
+    const cells = (u) => u.body.split('|').slice(1, -1).map((c) => c.trim());
     let miss = '';
     if (!rows.length) miss = 'has no row';
+    else if (entry === 'session-check' && rows.some((u) => cells(u).includes('') || !cells(u).at(-1).startsWith(mode))) miss = `has an empty cell, or its last cell does not start with its mode, ${mode}`;
     else if (mode === 'enforce') {
       if (naming.some((u) => (rows.includes(u) || u.body.startsWith('Today')) && records(u))) miss = 'ships in enforce, and its README says that it only records';
     } else if (rows.some((u) => BLOCKS.test(claims(u.body))) || naming.some(blocksToday)) miss = 'only records, and its README says that it blocks';
@@ -448,6 +454,10 @@ for (const [entry, file, rules] of PROOF_RULES) {
     rec(!miss, file, `rule ${tick}`, miss);
   }
 }
+
+// The runtime method says of handoff and archive together that they only record: true while both ship in log mode.
+const bothRecord = ['handoff', 'archive'].every((rule) => shipped['session-check']?.rules?.[rule] === 'log');
+rec(visible(readText(LIMIT_FILE)).includes('Today both only record: nothing is printed') === bothRecord, LIMIT_FILE, 'says that handoff and archive only record while both ship in log mode, and only then');
 
 console.log(out.join('\n'));
 console.log(`catalog excluded/replaced names parsed: ${EXCL.size}; CORE triggers parsed: ${Object.keys(coreTrig).length}`);

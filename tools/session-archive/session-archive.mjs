@@ -1,11 +1,13 @@
 #!/usr/bin/env node
 // Archives one exported session zip into an Item: extracts it into a staging folder under os.tmpdir() (never inside the
-// item), redacts secrets in every text file, rescans, copies the clean tree to <item-dir>/archived-sessions/<date>-<slug>/
+// item), redacts secrets in every text file and every name, rescans, copies the clean tree to <item-dir>/archived-sessions/<date>-<slug>/
 // and appends one row to archived-sessions/INDEX.md. A file that is momentarily locked (EBUSY, EPERM, EACCES) is retried.
 // An export holds the session transcript twice; only <session id>.jsonl, the name transcript readers go by, is kept.
+// With --session there is no zip: the transcript and the folder beside it are copied from the running profile.
 // `dedupe` removes the second copy from folders archived before that.
 //
 // Usage: node session-archive.mjs <zip> <item-dir> --slug <slug> --title <title> --id <session-id> --what <text> --outputs <text> [--date YYYY-MM-DD]
+//        node session-archive.mjs --session <session id> <item-dir> --slug <slug> --title <title> --what <text> --outputs <text> [--date YYYY-MM-DD]
 //        node session-archive.mjs dedupe <archived-sessions folder> [--apply]
 // Exit: 0 archived or listed, 1 extraction, link, redaction or index failure (the dated folder is removed, except when the
 // rescan still finds a secret: then the staging folder is kept for inspection; a folder that cannot be removed is named as
@@ -16,9 +18,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { configDir } from '../usage/usage-file.mjs';
 import { redactCount } from './redact.mjs';
 
 const USAGE = 'usage: node session-archive.mjs <zip> <item-dir> --slug <slug> --title <title> --id <session-id> --what <text> --outputs <text> [--date YYYY-MM-DD]';
+const SESSION_USAGE = 'usage: node session-archive.mjs --session <session id> <item-dir> --slug <slug> --title <title> --what <text> --outputs <text> [--date YYYY-MM-DD]';
 const DEDUPE_USAGE = 'usage: node session-archive.mjs dedupe <archived-sessions folder> [--apply]';
 const REQUIRED = ['slug', 'title', 'id', 'what', 'outputs'];
 const TRANSCRIPT_COPY = 'transcript.jsonl';
@@ -70,24 +74,62 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     if (!argv[i].startsWith('--')) { positional.push(argv[i]); continue; }
     const name = argv[i].slice(2);
-    if (![...REQUIRED, 'date'].includes(name)) throw new UsageError(`unknown flag ${argv[i]}`);
+    if (![...REQUIRED, 'date', 'session'].includes(name)) throw new UsageError(`unknown flag ${argv[i]}`);
     if (name in o) throw new UsageError(`${argv[i]} is repeated`);
     const value = argv[++i];
     if (value === undefined || value.startsWith('--')) throw new UsageError(`${argv[i - 1]} needs a value`);
     if (!value.trim()) throw new UsageError(`${argv[i - 1]} is empty`);
     o[name] = value;
   }
-  if (positional.length !== 2) throw new UsageError('expected <zip> and <item-dir>');
-  [o.zip, o.item] = positional;
+  const fromSession = o.session !== undefined;
+  if (fromSession) {
+    if (o.id !== undefined) throw new UsageError('--id is not taken with --session');
+    if (positional.length !== 1) throw new UsageError('expected <item-dir>');
+    [o.item] = positional;
+    o.id = o.session;
+  } else {
+    if (positional.length !== 2) throw new UsageError('expected <zip> and <item-dir>');
+    [o.zip, o.item] = positional;
+  }
   for (const f of REQUIRED) if (o[f] === undefined) throw new UsageError(`--${f} is required`);
   o.date ??= today();
   if (!/^[a-z0-9][a-z0-9-]*$/.test(o.slug)) throw new UsageError('--slug must match ^[a-z0-9][a-z0-9-]*$');
-  if (!/^[A-Za-z0-9_-]+$/.test(o.id)) throw new UsageError('--id must match ^[A-Za-z0-9_-]+$');
+  if (!/^[A-Za-z0-9_-]+$/.test(o.id)) throw new UsageError(`${fromSession ? '--session' : '--id'} must match ^[A-Za-z0-9_-]+$`);
   if (!isRealDate(o.date)) throw new UsageError('--date must be a real YYYY-MM-DD date');
   if (redactFixed(`${o.date}-${o.slug}`).count) throw new UsageError('--slug would be changed by redaction: choose a slug that matches no secret pattern');
-  if (!isFile(o.zip)) throw new UsageError(`${o.zip} is not a file`);
+  if (!fromSession && !isFile(o.zip)) throw new UsageError(`${o.zip} is not a file`);
   if (!isDir(o.item)) throw new UsageError(`${o.item} is not a folder`);
+  if (fromSession) o.transcript = findTranscript(o.id);
   return o;
+}
+
+// The one <session id>.jsonl in the folders directly under projects of the running profile. A linked folder is not followed;
+// a transcript that is itself a link is found, and refused later as every link.
+function findTranscript(id) {
+  const projects = path.join(configDir(), 'projects');
+  let folders = [];
+  try {
+    folders = fs.readdirSync(projects, { withFileTypes: true }).filter((e) => e.isDirectory());
+  } catch (e) {
+    if (e.code !== 'ENOENT') throw e;
+  }
+  const found = folders.map((e) => path.join(projects, e.name, `${id}.jsonl`)).filter((p) => {
+    const entry = fs.lstatSync(p, { throwIfNoEntry: false });
+    return entry?.isFile() || entry?.isSymbolicLink();
+  });
+  if (found.length !== 1) throw new UsageError(`found ${found.length} transcripts ${id}.jsonl in the folders of ${projects}, expected 1`);
+  return found[0];
+}
+
+// Fills the staging folder as an export would: the transcript and, when there is one, the folder of the session beside it.
+// The source is only read. A link is copied as a link, for escapes to refuse: that needs the filter, as without one cpSync
+// may copy in its place what a link inside the folder points to.
+function copySession(transcript, dir) {
+  const beside = transcript.slice(0, -'.jsonl'.length);
+  const entry = fs.lstatSync(beside, { throwIfNoEntry: false });
+  for (const from of entry?.isDirectory() || entry?.isSymbolicLink() ? [transcript, beside] : [transcript]) {
+    retry(() => fs.cpSync(from, path.join(dir, path.basename(from)), { recursive: true, filter: () => true }));
+  }
 }
 
 // Regular files and links under dir; a link is listed, never followed.
@@ -114,8 +156,9 @@ export function escapes(dir) {
   });
 }
 
-/** Text files under dir that still match a redaction rule. */
+/** Files under dir whose name or text still matches a redaction rule. */
 export const verifyClean = (dir) => walk(dir).filter((p) => {
+  if (path.relative(dir, p).split(path.sep).some((name) => redactCount(name).count)) return true;
   const text = readText(p);
   return text !== null && redactCount(text).count > 0;
 });
@@ -130,6 +173,24 @@ function redactFixed(text) {
     count += r.count;
   }
   return { text, count };
+}
+
+// A secret in the name of a file or folder is redacted as it is in the text that names it, so that both stay the same.
+// What a folder holds is renamed before the folder.
+function redactNames(dir) {
+  let count = 0;
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    const from = path.join(dir, e.name);
+    if (e.isDirectory()) count += redactNames(from);
+    const r = redactFixed(e.name);
+    if (!r.count) continue;
+    const to = path.join(dir, r.text);
+    if (fs.existsSync(to)) throw new ArchiveError(`two files or folders have the same name after redaction: ${r.text}`);
+    // A rename that took effect and still reported a lock is not run again.
+    retry(() => { if (!fs.existsSync(to)) fs.renameSync(from, to); });
+    count += r.count;
+  }
+  return count;
 }
 
 // Reads the zip central directory and refuses a symlink entry or a name that is absolute or climbs out (`..`).
@@ -259,6 +320,10 @@ async function archive(o) {
   const tmpReal = fs.realpathSync.native(os.tmpdir());
   const rel = path.relative(itemReal, tmpReal);
   if (rel === '' || !isOutside(rel)) throw new UsageError(`the temp folder ${tmpReal} is the item folder or inside it`);
+  // The source is only read, so the item may not lie in it.
+  if (o.session && !isOutside(path.relative(fs.realpathSync.native(path.join(configDir(), 'projects')), itemReal))) {
+    throw new UsageError(`the item folder ${itemReal} is inside the projects folder of the profile`);
+  }
   const createdArchived = !fs.existsSync(archived);
   retry(() => fs.mkdirSync(archived, { recursive: true }));
   const folder = path.join(archived, `${o.date}-${o.slug}`);
@@ -274,23 +339,32 @@ async function archive(o) {
   let staging;
   let keepStaging = false;
   try {
-    checkZipEntries(o.zip);
+    if (!o.session) checkZipEntries(o.zip);
     staging = fs.mkdtempSync(path.join(os.tmpdir(), 'session-archive-'));
-    extract(o.zip, staging);
+    if (o.session) copySession(o.transcript, staging);
+    else extract(o.zip, staging);
     const bad = escapes(staging);
     if (bad.length) throw new ArchiveError(`extracted link or path outside the folder: ${path.relative(staging, bad[0])}`);
+    redactions += redactNames(staging);
     files = walk(staging);
     if (!files.length) throw new ArchiveError(`${o.zip} held no files`);
     for (const f of files) {
       const text = readText(f);
       if (text === null) { skipped.push(path.relative(staging, f)); continue; }
       const r = redactFixed(text);
-      if (r.count) { retry(() => fs.writeFileSync(f, r.text)); redactions += r.count; }
+      if (!r.count) continue;
+      // The copy of a read-only file is read-only too.
+      retry(() => {
+        fs.chmodSync(f, fs.statSync(f).mode | 0o200);
+        fs.writeFileSync(f, r.text);
+      });
+      redactions += r.count;
     }
     const left = verifyClean(staging);
     if (left.length) {
       keepStaging = true;
-      throw new ArchiveError(`secret-shaped text remains after redaction, staging folder kept: ${left.join(', ')}`);
+      // A name that is left holds the secret, so the printed path is redacted too.
+      throw new ArchiveError(`secret-shaped text remains after redaction, staging folder kept: ${left.map((p) => redactFixed(p).text).join(', ')}`);
     }
     stored = files.length;
     const main = mainTranscript(fs.readdirSync(staging, { withFileTypes: true }).filter((e) => e.isFile() && e.name.endsWith('.jsonl')).map((e) => e.name));
@@ -299,7 +373,14 @@ async function archive(o) {
       retry(() => fs.rmSync(copy, { force: true }));
       stored--;
     }
-    retry(() => fs.cpSync(staging, folder, { recursive: true, force: true }));
+    // The transcript is what counts as archived, so it gets its name last: a run killed while it copies leaves none.
+    const proof = `${o.id}.jsonl`;
+    retry(() => fs.cpSync(staging, folder, { recursive: true, force: true, filter: (from) => path.relative(staging, from) !== proof }));
+    if (fs.existsSync(path.join(staging, proof))) {
+      const part = path.join(folder, `${proof}.part`);
+      retry(() => fs.cpSync(path.join(staging, proof), part));
+      retry(() => { if (fs.existsSync(part)) fs.renameSync(part, path.join(folder, proof)); });
+    }
     publishIndexRow(archived, redact(`# Archived sessions - ${path.basename(path.resolve(o.item))}`),
       redact(`| ${o.date} | ${title} | ${id} | ${what} | ${outputs}; \`${o.date}-${o.slug}/\` |`));
   } catch (e) {
@@ -475,12 +556,13 @@ async function dedupe({ root, apply }) {
 async function main() {
   const [first, ...rest] = process.argv.slice(2);
   const deduping = first === 'dedupe';
+  const usageLine = () => (deduping ? DEDUPE_USAGE : process.argv.includes('--session') ? SESSION_USAGE : USAGE);
   try {
     if (!deduping) console.log(await archive(parseArgs(process.argv.slice(2))));
     else if (await dedupe(parseDedupeArgs(rest))) process.exitCode = 1;
   } catch (e) {
     const usage = e instanceof UsageError;
-    console.error(`session-archive: ${e.message.split(/\r?\n/)[0]}${usage ? ` (${deduping ? DEDUPE_USAGE : USAGE})` : ''}`);
+    console.error(`session-archive: ${e.message.split(/\r?\n/)[0]}${usage ? ` (${usageLine()})` : ''}`);
     process.exitCode = usage ? 2 : 1;
   }
 }

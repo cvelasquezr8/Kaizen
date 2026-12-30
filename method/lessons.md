@@ -3,8 +3,10 @@ Read when: Recording, placing or retiring a lesson
 Core rule: CORE.md, Learning. The loop: `method/improve-loop.md`; its signals are in the Signals section.
 
 ## Library
-`lessons/` in Kaizen keeps method lessons only, one file per lesson, mirrored to memory (`method/brain.md`). Routing: a method lesson goes here and climbs the ladder below (skill, script, hook), never into CORE.md; a project lesson goes to that project's own rules (`.kaizen/overrides.md` in its root, else the item folder) or, when it must be a skill, script or hook, with the owner's OK into the store of this machine (Ladder), not here. Every `Lesson:` line of an item Log gets a routing row; `node checks/check-lessons.mjs <item>` proves it (`lessons/README.md`). At most one lesson per loop round is adopted; dropped and deferred ideas get entries too. Core fields: cue, lesson (Change), evidence (Probe result), confidence. Entry format:
+`lessons/` in Kaizen keeps method lessons only, one file per lesson (`YYYY-MM-DD-<name>.md`), mirrored to memory (`method/brain.md`). Routing: a method lesson goes here and climbs the ladder below (skill, script, hook), never into CORE.md; a project lesson goes to that project's own rules (`.kaizen/overrides.md` in its root, else the item folder) or, when it must be a skill, script or hook, with the owner's OK into the store of this machine (Ladder), not here. Every `Lesson:` line of an item Log gets a routing row; `node checks/check-lessons.mjs <item>` proves it (`lessons/README.md`). At most one lesson per loop round is adopted; dropped and deferred ideas get entries too. Core fields: cue, lesson (Change), evidence (Probe result), confidence. Entry format:
 - Date.
+- Cue key: one slug that names the failure, the same in every lesson about it.
+- Next step: needed from the second lesson of a key: `script:`, `hook:` or `none:` with a path, "to build" or a reason.
 - Cue: the transcript moment that shows the failure, or the moments that show the repetition (session, turn or quoted line). A lesson with no cited transcript moment is speculation: log it, do not adopt it. A retirement cites its review data instead (see Retire).
 - Signal (which one, with a pointer to the task).
 - Evidence: what the cue shows (log lines, outputs), before any probe.
@@ -24,8 +26,8 @@ A new rule of the owner, also one saved in memory, gets an `owner-correction` ro
 Read the library before proposing a change; a dropped idea needs new evidence to return.
 
 ## Ladder
-(not yet practiced) Put a lesson where it will be followed. Move up only when the lower step was skipped.
-1. Skill: a loadable procedure. Example: a worker keeps forgetting to pin existing behavior with a test, so the test-first skill gets an explicit step.
+(not yet practiced) Put a lesson where it will be followed. Move up only when the lower step was skipped. The cue key counts how often a cue came back, and a second lesson of one key names the next step up.
+1. Skill: a loadable procedure. Example: a worker keeps forgetting to pin existing behavior with a test, so the test-first skill gets an explicit step. After a commit that changes the `SKILL.md` of a skill with cases in `evals/skills`, ask the owner whether to run its evaluation, with its cost, and record his answer with `decide` (`tools/skill-eval/README.md`).
 2. Script: code that does the step. Example: the skill was read and skipped, so a script runs the differential check and prints the diff of outputs.
 3. Hook: the harness runs the script. Example: the script was forgotten, so a hook on task close runs it.
 

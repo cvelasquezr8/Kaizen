@@ -20,6 +20,13 @@ Every item whose `TODO.md` has `Lesson:` (or `Lesson for <x>:`) lines, on any li
 - Route `dropped`: Reason is required.
 - Check: `node checks/check-lessons.mjs <item-dir> [--kaizen-root <dir>]` prints `LESSONS OK n/n routed`, else names each unrouted lesson, orphan or bad row and exits 1.
 
+## Cue keys
+A lesson file is named `YYYY-MM-DD-<name>.md`: `--library`, `--keys` and the session rule `lesson-ladder` read no other file. It also has these lines:
+- Cue key: one slug that names the failure (lowercase letters, digits and `-`), the same in every lesson about it.
+- Next step: needed from the second lesson of a key, in the order of the file names: `script:`, `hook:` or `none:` followed by a path, `to build` or a reason.
+- `node checks/check-lessons.mjs --library [--kaizen-root <dir>]` prints `LIBRARY OK <n> lessons, <k> keys`, else one `FAIL` line for each wrong file and `LIBRARY FAIL <bad>/<n>`, exit 1.
+- `node checks/check-lessons.mjs --keys [--kaizen-root <dir>]` prints each key in use with its lessons: read it before writing a key.
+
 ## Unprobed entries
 A lesson routed here before any probe ran is still written with the full entry format, with `- Probe result: unprobed.`, `- Label: confounded.` and `- Decision: deferred (unprobed).` It is a candidate, not an adopted rule; a probe decides it later. An adopted lesson needs its probe result and its control run, and the check refuses it without them. Lessons here never carry item numbers, task ids, private paths or project names.
 
