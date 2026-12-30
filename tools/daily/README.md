@@ -1,7 +1,7 @@
 # daily
 Runs the scheduled jobs that are due. `checks/schedule.json` says how often each one is due, its time limit and its command; `checks/schedule.mjs` reads and writes the results and holds the due rule. No dependencies; Node 20+.
 
-The temp folder is cleaned by a daily task of Windows, outside Kaizen, so Kaizen has no daily sweep; processes a session recorded and left running are ended by hand with `scratch-ledger sweep --apply` (without `--apply` it only lists; `tools/scratch-ledger`).
+Kaizen has no daily sweep. Where the machine has a daily task of Windows, outside Kaizen, that cleans the temp folder, that task does it; elsewhere the sweep by hand (`scratch-ledger sweep --apply`) does it. Processes a session recorded and left running are ended by that sweep on every machine (without `--apply` it only lists; `tools/scratch-ledger`).
 
 It runs from the Kaizen checkout: it needs `checks/`, which an installed copy does not have. At its start it removes every variable of git from its environment (`GIT_...`, any case) but the settings (`GIT_CONFIG...`): a runner started from a git hook carries the ones of that repository, and no job may work there.
 

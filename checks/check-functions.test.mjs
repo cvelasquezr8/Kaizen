@@ -129,6 +129,11 @@ test('the shipped daily sweep is covered by a task outside Kaizen, and keeps its
   });
 });
 
+test('the shipped contract calls only the daily sweep covered', () => {
+  const { functions } = JSON.parse(fs.readFileSync(path.join(REPO, 'checks', 'functions.json'), 'utf8'));
+  assert.deepEqual(Object.keys(functions).filter((id) => functions[id].state === 'covered'), ['F57']);
+});
+
 test('a component listed in two functions passes', () => {
   passes(check({ functions: withChange((c) => { c.functions.F03.components = ['tool:a']; }) }));
 });
