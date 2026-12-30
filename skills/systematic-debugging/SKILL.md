@@ -1,6 +1,6 @@
 ---
 name: systematic-debugging
-description: Use when facing any bug, test failure or unexpected behavior, before proposing a fix
+description: Use when facing any bug, test failure, unexpected behavior or request to change what is wrong, before proposing a fix
 license: MIT
 source: https://github.com/obra/superpowers
 ---
