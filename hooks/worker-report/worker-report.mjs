@@ -221,10 +221,10 @@ function filesOf(changed, claims, lines) {
   return files;
 }
 
-// A cause holds a place, `<path>:<line>` or `<path>:<line>-<line>` with a dot or a slash in the path, and after it a word with letters that is
-// no place. Backticks count for nothing.
+// A cause holds a place, `<path>:<line>` with a dot or a slash in the path, and after it a word with letters that is no place. More lines may
+// follow the first, each after a hyphen, an en dash, a comma or a slash. Backticks count for nothing.
 function isPlace(word) {
-  const found = /^(.*):\d+(?:-\d+)?[^\p{L}\p{N}]*$/u.exec(word);
+  const found = /^(.*):\d+(?:[-\u2013,/]\d+)*[^\p{L}\p{N}]*$/u.exec(word);
   return !!found && /[./\\]/.test(found[1]);
 }
 function hasCause(value) {

@@ -726,11 +726,11 @@ test('build lines: in enforce mode a missing cause is an error of the one block,
 
 test('build lines: a cause with no path and line does not count, one with a place and a reason does', (t) => {
   const s = buildSetup(t);
-  const bad = ['at 10:30 it broke', '10:30 it broke', 'src/a.js the total skipped a row', 'src/a.js:12', '`src/a.js:12`', 'src/a.js:12 - ', 'line:12 the total', 'src/a.js:12abc broke', 'src/a.js:12 src/b.js:34', '`src/a.js:12` `src/b.js:34`', '`src/a.js`:12', 'src/a.js:12-14'];
+  const bad = ['at 10:30 it broke', '10:30 it broke', 'src/a.js the total skipped a row', 'src/a.js:12', '`src/a.js:12`', 'src/a.js:12 - ', 'line:12 the total', 'src/a.js:12abc broke', 'src/a.js:12 src/b.js:34', '`src/a.js:12` `src/b.js:34`', '`src/a.js`:12', 'src/a.js:12-14', 'src/a.js:12,34 src/b.js:5'];
   bad.forEach((cause, i) => silentRun(s.ask({ brief: BUGFIX, agent: `bad${i}`, extra: { cause } }), cause));
   assert.deepEqual(s.named(), bad.map((_, i) => `worker:bad${i} cause would-deny`));
 
-  const good = ['src/a.js:12 the total skipped a row', 'total.js:3: the sum starts at one', '`src/a.js:12` the total skipped a row', '`C:\\work\\my app\\a.js:3`: the sum starts at one', 'C:/work/a.js:3 - the sum starts at one', 'C:\\work\\a.js:3 the sum starts at one', 'the total in src/a.js:12 skipped a row', '`src/a.js`:12 the sum starts at one', '`src/a.js:12-14` the sum starts at one', 'src/a.js:12-14 the sum starts at one', 'src/my app/a.js:12 the sum starts at one', 'a.js:1 and b.js:2'];
+  const good = ['src/a.js:12 the total skipped a row', 'total.js:3: the sum starts at one', '`src/a.js:12` the total skipped a row', '`C:\\work\\my app\\a.js:3`: the sum starts at one', 'C:/work/a.js:3 - the sum starts at one', 'C:\\work\\a.js:3 the sum starts at one', 'the total in src/a.js:12 skipped a row', '`src/a.js`:12 the sum starts at one', '`src/a.js:12-14` the sum starts at one', 'src/a.js:12-14 the sum starts at one', 'src/my app/a.js:12 the sum starts at one', 'a.js:1 and b.js:2', 'src/a.mjs:12,34 the sum starts at one', 'src/a.mjs:12\u201314 the sum starts at one', '`src/a.mjs:12/34` the sum starts at one', 'src/a.mjs:12-14,20 the sum starts at one'];
   good.forEach((cause, i) => silentRun(s.ask({ brief: BUGFIX, agent: `good${i}`, extra: { cause } }), cause));
   assert.equal(s.decisions().length, bad.length);
 });
