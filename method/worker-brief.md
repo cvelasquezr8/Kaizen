@@ -5,6 +5,7 @@ Core rule: CORE.md, Who decides. Roles: `method/execution.md`.
 ## Worker brief
 Reference, never paraphrase. An Item brief holds:
 - Feature document path, task id and linked specs (`Spec: <feature doc>, T2, S3-S4`). The worker reads down to the Log heading, not past it.
+- The brief and the prompt that launches the worker each hold the line `Task type: <type>`, at line start, with the type of the task row, as the report hook reads it only from the worker's first message. For a `bugfix` the worker answers with `cause` (`agents/worker.md`, Report).
 - Agent descriptions start with `[Tn/rk]` (`[T3/r2]`; `[T3]` = round 1). Tokens and cost roll up per task and round (`tools/metrics/README.md`). The id in the tag is the one of the board row, because `metrics measure` counts only what is tagged with it.
 - Allowed edit surfaces: `Surface root: <absolute repo root>`, then one `Surface: <path>` per file or folder (`/` ends a folder), the scratch folder too, each at line start (`hooks/surface-guard/README.md`); nothing wider, more needs a new brief. Never the hidden judge path.
 - Existing helpers to reuse for shared state (a record, list entry, file or setting other commands also touch) and the invariants they keep (ordering, uniqueness, validation, normalization). Never re-implement that step inline.

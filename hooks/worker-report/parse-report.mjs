@@ -3,6 +3,8 @@
 //   readSpan(text)                       -> { command, rest } | null          (a leading Markdown code span and the text after it)
 // knownFailures is the list of commands the brief allows as KNOWN_FAIL; leave it undefined to skip that check.
 export const FIELDS = ['status', 'summary', 'files_changed', 'validation', 'tdd_evidence', 'skill_resolution', 'risks', 'questions', 'scratch', 'handoff'];
+// Lines a report may hold once, in this order, right after tdd_evidence.
+export const OPTIONAL = ['cause', 'simplify'];
 export const STATUSES = ['DONE', 'DONE_WITH_CONCERNS', 'PARTIAL', 'BLOCKED', 'NEEDS_CONTEXT'];
 const MARKERS = ['PASS', 'FAIL', 'KNOWN_FAIL'];
 const MULTI = ['files_changed', 'validation'];
@@ -60,20 +62,23 @@ export function parseReport(text, { knownFailures } = {}) {
   }
   const names = entries.map(([n]) => n);
   const mark = errors.length;
-  for (const n of new Set(names)) if (!FIELDS.includes(n)) fail(`unknown field ${n}`);
-  const runs = names.filter((n) => FIELDS.includes(n)).filter((n, i, a) => n !== a[i - 1]);
+  const known = [...FIELDS, ...OPTIONAL];
+  for (const n of new Set(names)) if (!known.includes(n)) fail(`unknown field ${n}`);
+  const runs = names.filter((n) => known.includes(n)).filter((n, i, a) => n !== a[i - 1]);
   for (const n of FIELDS) {
     const count = names.filter((x) => x === n).length;
     if (!count) fail(`missing field ${n}`);
     else if (!MULTI.includes(n) && count > 1) fail(`repeated field ${n}`);
     else if (MULTI.includes(n) && runs.filter((x) => x === n).length > 1) fail(`split field ${n}`);
   }
-  if (errors.length === mark && runs.join() !== FIELDS.join()) fail('fields out of order');
+  for (const n of OPTIONAL) if (names.filter((x) => x === n).length > 1) fail(`repeated field ${n}`);
+  const order = FIELDS.flatMap((n) => (n === 'tdd_evidence' ? [n, ...OPTIONAL.filter((o) => names.includes(o))] : [n]));
+  if (errors.length === mark && runs.join() !== order.join()) fail('fields out of order');
 
   const vals = (n) => entries.filter(([k]) => k === n).map(([, v]) => v);
   const one = (n) => vals(n)[0];
   const fields = {};
-  for (const n of FIELDS) if (vals(n).length) fields[n] = MULTI.includes(n) ? vals(n) : one(n);
+  for (const n of known) if (vals(n).length) fields[n] = MULTI.includes(n) ? vals(n) : one(n);
   const status = one('status');
   if (status !== undefined && !STATUSES.includes(status)) fail(`bad status: ${status}`);
 

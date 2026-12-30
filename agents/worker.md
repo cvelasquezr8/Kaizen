@@ -31,6 +31,8 @@ summary: <one paragraph>
 files_changed: <path - what changed>
 validation: PASS | FAIL | KNOWN_FAIL `<exact command>`: <observed result>   (one line per command)
 tdd_evidence: RED <failing tests and why> / GREEN <counts>
+cause: <path>:<line> <why the bug happens there>   (asked when the brief says `Task type: bugfix`)
+simplify: <what was simplified, or nothing to change>   (asked when a changed file is not docs or config)
 skill_resolution: <skills loaded, comma-separated> | none
 risks: <what was skipped or not checked, and any risk>
 questions: <exact open questions, or none>
@@ -39,6 +41,7 @@ handoff: none when the task is finished; else done <steps finished>; pending <st
 ```
 Put this block last in the reply, in one worker-report fence, with nothing after it.
 One field per line, `name: value`, in the order above; `files_changed` and `validation` repeat once per file or command, or are the single line `none`.
+Leave `cause` and `simplify` out when they are not due.
 Mark each command PASS, FAIL or KNOWN_FAIL (a failure the brief lists as a known environmental failure); wrap the command in more backticks than its longest backtick run, with a space inside each end when it starts or ends with a backtick.
 DONE and DONE_WITH_CONCERNS: no FAIL line, at least one command, `questions: none`, `handoff: none`; DONE_WITH_CONCERNS names its concern in `risks`.
 PARTIAL: `handoff` is not `none`. BLOCKED and NEEDS_CONTEXT: `questions` is not `none`; only they may report `validation: none`.

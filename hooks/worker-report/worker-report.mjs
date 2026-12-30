@@ -6,19 +6,23 @@
 // - First failure of an agent: stdout {"decision":"block","reason":...}, exit 0, so the worker gets the exact errors and fixes only its report.
 // - Second failure of the same agent, stop_hook_active, or a session that already blocked 5 reports: no block, a systemMessage for the user.
 // - Any internal error: a stderr note, nothing on stdout, exit 0 (it fails open).
+// A done report is also asked for two lines, the rules cause and simplify of the entry worker-report of guards.json: `cause` when the brief
+// says `Task type: bugfix`, `simplify` when a changed file is not docs or config. A missing one leaves one decision line for each agent and
+// rule in a session; in log mode that is all, in enforce mode it is also an error of the report, with the same single retry. When the
+// modes or the rules cannot be read, neither is asked and a stderr line says so.
 // Attest: W = files the worker wrote with an editing tool (written-repos.mjs), R = the repos of the cwd and of W's folders, D = the paths `git status`
 // shows changed in R. A claim in files_changed that git shows unchanged (a folder claim needs a change under it) is an error, and so is a file in W and D
 // that no claim names exactly and no scratch entry names. Only W and D together are attributed to the worker: D also holds other sessions' changes.
 // Shell writes (`>`, `>>`, `tee`) are only guessed from the command text, so they are never charged: a file changed that way and left out of
 // files_changed passes. When git or the transcript cannot be read, or the time budget is spent, the attest is skipped (could-not-check) and the parse
 // verdict is still answered.
-// Counters live in the guard state of the session (withState), keys `worker-report:*` only. One run line (logs/runs.jsonl) per call, on exit:
-// verdict, attest, errors (a count). It never holds report text or paths.
+// Counters and the marks of the decision lines live in the guard state of the session (withState), keys `worker-report:*` only. One run
+// line (logs/runs.jsonl) per call, on exit: verdict, attest, errors (a count). It never holds report text or paths.
 // Environment: KAIZEN_WORKER_REPORT_BUDGET_MS replaces the 45 s budget (tests); KAIZEN_WORKER_REPORT_GIT, a JSON argv that replaces `git`, is read
 // only when KAIZEN_GUARD_TEST=1 (tests).
 import fs from 'node:fs';
 import path from 'node:path';
-import { logRun, withState } from '../lib/guard-core.mjs';
+import { hookRules, logDecision, logRun, withState } from '../lib/guard-core.mjs';
 import { git, pathKey, repoOf, sameDir, writtenFiles } from '../lib/written-repos.mjs';
 import { parseReport, readSpan } from './parse-report.mjs';
 
@@ -30,6 +34,7 @@ const MAX_LISTED = 10;
 const MAX_ERROR_CHARS = 300;
 const SYSTEM_ERRORS = 3;
 const BLOCKS = 'worker-report:blocks';
+const BUGFIX = /^Task type: bugfix\.?[ \t]*\r?$/im;
 const agentKey = (id) => `worker-report:agent:${id}`;
 
 const deadline = Math.floor(Date.now() - performance.now()) + (Number(process.env.KAIZEN_WORKER_REPORT_BUDGET_MS) || BUDGET_MS);
@@ -42,6 +47,7 @@ process.on('exit', () => logRun('worker-report', { session: input?.session_id, t
 class CouldNotCheck extends Error {}
 const slash = (p) => p.replaceAll('\\', '/');
 const under = (p, dir) => p === dir || p.startsWith(dir + path.sep);
+const note = (text) => process.stderr.write(`worker-report: ${text.replace(/\s+/g, ' ')}\n`);
 
 function gitBin() {
   if (process.env.KAIZEN_GUARD_TEST !== '1' || !process.env.KAIZEN_WORKER_REPORT_GIT) return undefined;
@@ -74,8 +80,7 @@ function firstUserMessage(file) {
 }
 
 // The commands under `## Known environmental failures` in the brief ([] for none), or undefined when the brief has no such section.
-function knownFailures(transcript) {
-  const text = typeof transcript === 'string' ? firstUserMessage(transcript) : undefined;
+function knownFailures(text) {
   if (text === undefined) return undefined;
   const lines = text.split(/\r?\n/);
   const start = lines.findIndex((l) => /^##\s+Known environmental failures\s*$/i.test(l));
@@ -169,10 +174,72 @@ function attestFiles(report, cwd, transcript) {
       if (!wrote.edited.has(file) || claims.some(({ paths }) => paths.includes(file))) continue;
       if (![rel, path.resolve(topOf.get(file), rel)].some((form) => mentions(scratch, norm(form)))) errors.push(`wrote ${slash(rel)} but files_changed does not list it`);
     }
-    return { errors, state: errors.length ? 'failed' : 'ok' };
+    // What each claim changed, as git shows it; a claim with no change at or under it stands as written.
+    const files = claims.flatMap(({ claim, paths }) => {
+      const found = [...changed].filter(([file]) => paths.some((p) => under(file, p))).map(([, rel]) => rel);
+      return found.length ? found : [claim];
+    });
+    return { errors, state: errors.length ? 'failed' : 'ok', files };
   } catch (e) {
     if (e instanceof CouldNotCheck) return { errors: [], state: 'could-not-check' };
     throw e;
+  }
+}
+
+// The claims of files_changed as written, for a report git was not asked about. A folder names no file, so it is left out.
+const claimsAsWritten = (report) => (report.fields.files_changed ?? [])
+  .filter((line) => line !== 'none')
+  .map((line) => slash(line.split(' - ')[0].replaceAll('`', '').trim()))
+  .filter((claim) => claim && !claim.endsWith('/'));
+
+// A cause starts with one place, `<path>:<line>`, backticks allowed around it, and a reason follows. The path holds a dot or a slash.
+function hasCause(value) {
+  const span = value.startsWith('`') ? readSpan(value) : null;
+  const place = span ? /^(.+):\d+$/.exec(span.command) : /^(\S+):\d+(?!\w)/.exec(value);
+  return !!place && /[./\\]/.test(place[1]) && /\p{L}/u.test(span ? span.rest : value.slice(place[0].length));
+}
+
+// The lines a done report owes and lacks, as { rule, enforced, error, reason }. `changed` is undefined when git was not asked.
+// Anything that fails here asks nothing: the report is judged without these rules.
+async function missingLines(report, brief, changed, agent) {
+  if (report.status !== 'DONE' && report.status !== 'DONE_WITH_CONCERNS') return [];
+  try {
+    const { modeOf, unknown } = hookRules('worker-report');
+    const { shellWord } = await import('../../tools/compliance/compliance.mjs');
+    if (unknown.length) note(`guards.json names no rule of worker-report: ${unknown.map(shellWord).join(', ')}; ignored`);
+    const missing = [];
+    const miss = (rule, fn, what, error) => missing.push({ rule, enforced: modeOf(rule) === 'enforce', error, reason: `${fn}: worker ${shellWord(agent)} ${what}` });
+    if (BUGFIX.test(brief ?? '') && !hasCause(report.fields.cause ?? '')) {
+      miss('cause', 'F30', 'reported a bugfix with no cause that names a path, a line and a reason',
+        'the brief says Task type: bugfix: add "cause: <path>:<line> <reason>" after tdd_evidence');
+    }
+    if (!report.fields.simplify) {
+      const { isDocsOrConfig } = await import('../../tools/risk-tier/risk-tier.mjs');
+      if ((changed?.map(slash) ?? claimsAsWritten(report)).some((file) => !isDocsOrConfig(file))) {
+        miss('simplify', 'F31', 'changed code and reported no simplify line',
+          'code changed: add "simplify: <what was simplified, or nothing to change>" before skill_resolution');
+      }
+    }
+    return missing;
+  } catch (e) {
+    note(`the cause and simplify lines are not asked: ${e.message}`);
+    return [];
+  }
+}
+
+// One decision line for each agent and rule in a session, marked beside the counters. `sent` says whether a block went out.
+function recordMissing(session, agent, missing, sent) {
+  for (const { rule, enforced, reason } of missing) {
+    try {
+      withState(session, (state) => {
+        const key = `worker-report:line:${rule}:${agent}`;
+        if (state.hits[key]) return;
+        logDecision({ guard: 'worker-report', rule, verdict: enforced && sent ? 'deny' : 'would-deny', reason, session, caller: `worker:${agent}` });
+        state.hits[key] = 1;
+      }, deadline);
+    } catch (e) {
+      note(`a decision line cannot be written: ${e.message}`);
+    }
   }
 }
 
@@ -204,17 +271,22 @@ try {
     if (input.agent_type !== 'worker') verdict = 'skipped';
     else if (typeof input.last_assistant_message !== 'string') verdict = 'no-text';
     else {
-      const report = parseReport(input.last_assistant_message, { knownFailures: knownFailures(input.agent_transcript_path) });
+      const brief = typeof input.agent_transcript_path === 'string' ? firstUserMessage(input.agent_transcript_path) : undefined;
+      const report = parseReport(input.last_assistant_message, { knownFailures: knownFailures(brief) });
       const errors = [...report.errors];
+      let changed;
       if (report.ok) {
         const checked = attestFiles(report, input.cwd, input.agent_transcript_path);
         attest = checked.state;
         errors.push(...checked.errors);
+        changed = checked.files;
       }
+      const agent = typeof input.agent_id === 'string' && input.agent_id ? input.agent_id : 'unknown';
+      const missing = await missingLines(report, brief, changed, agent);
+      errors.push(...missing.filter((m) => m.enforced).map((m) => m.error));
       errorCount = errors.length;
       verdict = 'pass';
       if (errors.length) {
-        const agent = typeof input.agent_id === 'string' && input.agent_id ? input.agent_id : 'unknown';
         verdict = settle(input.session_id, agent, input.stop_hook_active);
         if (verdict === 'block') {
           const listed = errors.slice(0, MAX_LISTED).map((e, i) => `${i + 1}. ${e.slice(0, MAX_ERROR_CHARS)}`);
@@ -223,6 +295,7 @@ try {
           answer({ systemMessage: `worker-report: worker ${agent} report still fails: ${errors.slice(0, SYSTEM_ERRORS).join('; ')}` });
         }
       }
+      recordMissing(input.session_id, agent, missing, verdict === 'block');
     }
   }
 } catch (e) {
