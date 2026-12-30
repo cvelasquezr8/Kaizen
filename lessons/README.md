@@ -6,7 +6,7 @@ Owner rule: a Kaizen lesson goes into Kaizen; a project lesson (a page down beca
 - Method lesson (how the agent, the tools or the method worked): a file here.
 - Project lesson (business rules, environments, services, data of one project): the project's own rules, `.kaizen/overrides.md` in the project root; when the project has none, the item folder.
 - Dropped: not a lesson, or already written where it is followed (name that file in Reason).
-- Each task also has a ledger row of kind `lesson` (`task`, `note`): `none`, `kaizen:<file>`, `project:<file>` or `dropped:<reason>`. `none` after a signal is refused by the close check. For this row a signal is a confirmed finding, any `correction` row or any `owner-correction` row, which is wider than what starts the improvement loop. The gap is shown; in log mode it is only written to the compliance log; `metrics report` shows the coverage.
+- Each task also has a ledger row of kind `lesson` (`task`, `note`): `none`, `kaizen:<file>`, `project:<file>` or `dropped:<reason>`. `none` after a signal is refused by the close check. For this row a signal is a confirmed finding, any `correction` row or any `owner-correction` row, which is wider than what starts the improvement loop. The gap is shown; in log mode it is only written to the compliance log; `metrics report` shows the coverage. In `kaizen:<file>` the file is relative to `lessons/`, and two rules of the close hook, `lesson-file` and `lesson-probe`, look at it; for now they only record.
 
 Every item whose `TODO.md` has `Lesson:` (or `Lesson for <x>:`) lines, on any line of the file, keeps `LESSONS.md` in the item folder with one routing row per lesson:
 
@@ -21,7 +21,7 @@ Every item whose `TODO.md` has `Lesson:` (or `Lesson for <x>:`) lines, on any li
 - Check: `node checks/check-lessons.mjs <item-dir> [--kaizen-root <dir>]` prints `LESSONS OK n/n routed`, else names each unrouted lesson, orphan or bad row and exits 1.
 
 ## Unprobed entries
-A lesson routed here before any probe ran is still written with the full entry format, with `- Probe result: unprobed.`, `- Label: confounded.` and `- Decision: deferred (unprobed).` It is a candidate, not an adopted rule; a probe decides it later. Lessons here never carry item numbers, task ids, private paths or project names.
+A lesson routed here before any probe ran is still written with the full entry format, with `- Probe result: unprobed.`, `- Label: confounded.` and `- Decision: deferred (unprobed).` It is a candidate, not an adopted rule; a probe decides it later. An adopted lesson needs its probe result and its control run, and the check refuses it without them. Lessons here never carry item numbers, task ids, private paths or project names.
 
 ## Retirement data
 What a retirement review reads: the guard log (`logs/guards.jsonl` in the Kaizen home; `node hooks/lib/guard-report.mjs` prints per guard the would-deny count, sessions, the verdicts per rule (an enforce-mode guard logs `deny`, not `would-deny`) and the last would-deny lines), the item ledger (`<item>/metrics/ledger.jsonl`) and `METRICS-REPORT.md` (findings and cost per confirmed finding per auditor), the weekly report (`node tools/metrics/metrics.mjs week`: `WEEKLY-REPORT-<date>.md` and `.json`), the audit reports (which check caught what) and `lessons/` (why a rule was added). Not counted today: how often a skill or method file is read.

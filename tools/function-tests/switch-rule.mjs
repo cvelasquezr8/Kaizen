@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Switches one rule of one guard home from log to enforce, and only when its count says READY: a wrong rule that blocks
 // stops valid work in every session of that home. It changes the one value in guards.json and nothing else, keeps a copy
-// of the old file beside it and prints the command that puts the copy back.
+// of the old file beside it and prints the command that puts the copy back. A hook that is no guard is named by its entry
+// of guards.json, and lib/hook-rules.json lists the rules of each such entry.
 // Usage: node switch-rule.mjs <guard>/<rule> --home <guard home>
 // Exit: 0 switched; 1 refused, and guards.json is as it was (the reason is printed; a missing or unreadable one, or a
 //       link, is a refusal too); 2 wrong options, or a --home that is no folder; 3 guards.json was replaced and could not
@@ -49,14 +50,46 @@ function guardScript(hooks, guard) {
   return NAME.test(guard) && fs.existsSync(script) && /^(await )?runGuard\(/m.test(fs.readFileSync(script, 'utf8')) ? script : undefined;
 }
 
+// The rule names of each hook that is no guard, or undefined with no list file: a copy installed before there was one.
+// Anything else that is no list is refused, also for a guard: it cannot say which names are such entries.
+function ruleLists(file) {
+  let lists;
+  try {
+    lists = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch (e) {
+    // a link to a file that is gone reads as missing too, and it is a list that cannot be read
+    if (e.code === 'ENOENT' && !fs.lstatSync(file, { throwIfNoEntry: false })) return undefined;
+    throw new Refused(`cannot read the list of rules (${e.message}): ${file}`);
+  }
+  const names = (list) => Array.isArray(list) && list.every((name) => typeof name === 'string');
+  if (lists === null || typeof lists !== 'object' || Array.isArray(lists) || !Object.values(lists).every(names)) {
+    throw new Refused(`the list of rules is not an object of lists of names: ${file}`);
+  }
+  // entry or rule: with a name the command cannot take, nobody could switch it
+  const wrong = Object.entries(lists).flat(2).find((name) => !NAME.test(name));
+  if (wrong !== undefined) throw new Refused(`the list of rules has a name the command cannot take, ${JSON.stringify(wrong)}: ${file}`);
+  return lists;
+}
+
+const unknownRule = (guard, rule, where) => new Refused(`unknown rule: ${guard} has no rule ${rule} (its rules are in ${where})`);
+
+// Runs `use` on a scratch guard home that holds the new guards.json, and removes it.
+function onScratch(next, use) {
+  // absolute, also with a relative TEMP: a guard runs inside it, and a relative guard home would be looked for elsewhere
+  const dir = fs.mkdtempSync(path.resolve(os.tmpdir(), 'kaizen-switch-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'guards.json'), next);
+    return use(dir);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+  }
+}
+
 // The guard itself says which rules it has: it fails closed on a rule name it does not know. It runs here on the new
 // file, in a scratch guard home and on an empty input, so the file is also proven to load before it replaces the old one.
 // Its run log is the proof that it judged: an exit 0 alone could come from a hook that read nothing of this guard.
 function tryOn(script, guard, rule, next) {
-  // absolute, also with a relative TEMP: the guard runs inside it, and a relative guard home would be looked for elsewhere
-  const dir = fs.mkdtempSync(path.resolve(os.tmpdir(), 'kaizen-switch-'));
-  try {
-    fs.writeFileSync(path.join(dir, 'guards.json'), next);
+  onScratch(next, (dir) => {
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^KAIZEN_/i.test(key)));
     for (const key of ['KAIZEN_GUARD_HOME', 'HOME', 'USERPROFILE', 'CLAUDE_CONFIG_DIR', 'TEMP', 'TMP', 'TMPDIR']) env[key] = dir;
     const r = spawnSync(process.execPath, [script], { cwd: dir, env, input: '{}', encoding: 'utf8', timeout: 30000 });
@@ -68,12 +101,10 @@ function tryOn(script, guard, rule, next) {
     // Node prints a warning, or the place of an error, before the line that says what is wrong.
     const lines = (r.stderr ?? '').split('\n').map((line) => line.trimEnd()).filter(Boolean);
     const said = lines.find((line) => line.startsWith(`${guard}: `) || /^\w*Error\b/.test(line)) ?? lines[0] ?? r.error?.message ?? '';
-    if (said.includes(`unknown rule ${rule})`)) throw new Refused(`unknown rule: ${guard} has no rule ${rule} (its rules are in ${script})`);
+    if (said.includes(`unknown rule ${rule})`)) throw unknownRule(guard, rule, script);
     const ended = r.signal ? `signal ${r.signal}` : `exit ${r.status}`;
     throw new Refused(`${guard} does not accept the new guards.json, tried on a scratch copy: ${said} (${ended})`);
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
-  }
+  });
 }
 
 // Where each value of a JSON text that already parsed starts and ends. An object also has its members, where the last
@@ -216,18 +247,33 @@ function change(home, guard, rule, count, asked) {
   // A home with its own hooks runs those in its sessions, so only they can say which rules will load there.
   const installed = path.resolve(home, 'hooks');
   const hooks = fs.lstatSync(installed, { throwIfNoEntry: false }) ? installed : HOOKS;
-  const script = guardScript(hooks, guard);
-  if (!script) throw new Refused(`unknown guard: ${guard} (a guard is a <name>/<name>.mjs with rules in ${hooks})`);
+  const list = path.join(hooks, 'lib', 'hook-rules.json');
+  const lists = ruleLists(list);
+  // an own key only: every object has a constructor
+  const listed = lists !== undefined && Object.hasOwn(lists, guard);
+  const source = listed ? list : guardScript(hooks, guard);
+  if (!source) {
+    const why = !lists && hooks === installed ? `the installed copy has no ${list} and must be installed first` : `${list} lists no such entry`;
+    throw new Refused(`unknown guard: ${guard} (a guard is a <name>/<name>.mjs with rules in ${hooks}; ${why})`);
+  }
   if (!NAME.test(rule)) throw new Refused(`unknown rule: ${guard} has no rule ${rule}`);
 
   // Parsed first: the bytes may be a file caught half written, and the scanner of withRule only ends on a text that parses.
   const wanted = JSON.parse(before);
   // what the change must be, whatever the layout of the file: the one value, and the entry it needs
-  (((wanted.guards ??= {})[guard] ??= { mode: 'log' }).rules ??= {})[rule] = 'enforce';
+  wanted.guards ??= {};
+  // an own entry: every object has a constructor, and a write on that one would be a write on a shared object
+  if (!Object.hasOwn(wanted.guards, guard)) wanted.guards[guard] = { mode: 'log' };
+  (wanted.guards[guard].rules ??= {})[rule] = 'enforce';
   const next = withRule(before, guard, rule);
   if (!isDeepStrictEqual(JSON.parse(next), wanted)) throw new Refused(`cannot change only ${name} in ${file}`);
-  asked.push(`asked: ${script}`);
-  tryOn(script, guard, rule, next);
+  asked.push(`asked: ${source}`);
+  if (!listed) tryOn(source, guard, rule, next);
+  else if (!lists[guard].includes(rule)) throw unknownRule(guard, rule, source);
+  // no hook to start: the new file is only proven to load. A file that is gone loads as an empty one, so the rule is looked for.
+  else if (onScratch(next, configOf).guards[guard]?.rules?.[rule] !== 'enforce') {
+    throw new Refused(`the new guards.json was not proven to load: ${name} is not in enforce in the scratch copy`);
+  }
   const entry = config.guards[guard];
   if ((entry?.rules && Object.hasOwn(entry.rules, rule) ? entry.rules[rule] : entry?.mode) === 'enforce') {
     throw new Refused(`${name} is already enforce: nothing to switch`);
@@ -263,8 +309,8 @@ function change(home, guard, rule, count, asked) {
   return done;
 }
 
-// Returns the exit code, the lines for stdout and the reason for stderr; anything thrown is a refusal. Once a guard was
-// asked, the last line names it. `count` is the readiness count of the guard report, replaced only by tests.
+// Returns the exit code, the lines for stdout and the reason for stderr; anything thrown is a refusal. Once a guard or
+// the list of rules was asked, the last line names it. `count` is the readiness count of the guard report, replaced only by tests.
 export function switchRule(home, guard, rule, { count = readiness } = {}) {
   const asked = [];
   try {

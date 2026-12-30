@@ -1,0 +1,4 @@
+{
+  "close-check": ["lesson-file", "lesson-probe", "tdd-row", "board-start", "memory-search", "docs-pair"],
+  "worker-report": []
+}

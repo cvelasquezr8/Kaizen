@@ -702,7 +702,8 @@ export function loadFake(file) {
 }
 
 // The layer for an install target, or null when the target gets no external tools: the layer acts only with a fake file (whose
-// home must be the target's parent folder, and the target must not be a link), or on <home>/.claude outside `node --test`.
+// home must be the target's parent folder, and the target must not be a link), or on <home>/.claude outside a test: not under
+// `node --test`, and not with KAIZEN_GUARD_TEST=1, under which a scratch folder may stand for the home.
 export function layerFor(target, env = process.env) {
   const t = path.resolve(target);
   const open = (home, platform, arch, run, runEnv) => ({
@@ -718,7 +719,7 @@ export function layerFor(target, env = process.env) {
     if (fs.lstatSync(t, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error('the target is a link; refused');
     return open(fake.home, fake.platform, fake.arch, fakeRunner(fake), {});
   }
-  if (env.NODE_TEST_CONTEXT || !sameReal(t, path.join(os.homedir(), '.claude'))) return null;
+  if (env.NODE_TEST_CONTEXT || env.KAIZEN_GUARD_TEST === '1' || !sameReal(t, path.join(os.homedir(), '.claude'))) return null;
   return open(os.homedir(), process.platform, process.arch === 'x64' ? 'x64' : process.arch, realRunner(os.homedir(), env), env);
 }
 
