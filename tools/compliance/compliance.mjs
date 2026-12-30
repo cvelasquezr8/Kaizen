@@ -118,7 +118,22 @@ export const deliveredIn = (text) => [...text.matchAll(DELIVERED)].map((m) => m[
 // commit holds the reviewed diff (the item folder does not name its repository); add that lookup when it does.
 export const sameWork = (a, b) => a.startsWith(b) || b.startsWith(a);
 
+// Each range of a repository is computed once in a process, a failure included: a low claim is proven again and again in one.
+const computations = new Map();
+function computedTier(repo, base, head) {
+  const key = JSON.stringify([path.resolve(repo), base, head]);
+  if (!computations.has(key)) {
+    try {
+      computations.set(key, { tier: computeTier({ repo, base, head }).tier });
+    } catch (failed) {
+      computations.set(key, { failed });
+    }
+  }
+  return computations.get(key);
+}
+
 // The review tier of a task, read from audits/<id>-tier.txt (line 1: the risk-tier output, line 2: `repo <path> base <sha>`).
+// proposed: the text to judge in place of that file, as before it is written.
 // Returns { tier, hasFile, gap }. The tier is low only when the file's low claim is proven against the delivered commit, the
 // baseline and flag recorded at approval, and a fresh computation in the repository; any other case is at least medium (high when
 // the task was flagged high or the fresh computation came out higher), and a rejected low names why in gap. A task with no tier file is medium or high by its flag.
@@ -128,14 +143,16 @@ const higherTier = (a, b) => (TIERS.indexOf(a) >= TIERS.indexOf(b) ? a : b);
 const BOARD_RAISE = /(?<![A-Za-z0-9_-])risk\s*[:=]?\s*high(?![A-Za-z0-9_-])/i;
 const TIER_LINE = /^TIER (low|medium|high) candidate ([0-9a-f]{40}|[0-9a-f]{64})$/;
 const TIER_REPO = /^repo (.+) base ([0-9a-f]{40})$/;
-export function tierOf(dir, id, row, ledger) {
+export function tierOf(dir, id, row, ledger, proposed) {
   const rows = ledger.filter((x) => x.task === id && x.kind === 'task');
   const mine = rows[0];
   // Any task row of the id that says high counts, not only the first.
   const recordedHigh = rows.some((x) => x.risk === 'high') || BOARD_RAISE.test(row);
   const flag = recordedHigh ? 'high' : 'medium';
-  let text;
-  try { text = fs.readFileSync(path.join(dir, 'audits', `${id}-tier.txt`), 'utf8'); } catch (e) { return e.code === 'ENOENT' ? { tier: flag, hasFile: false } : { tier: flag, hasFile: true, gap: 'tier file unreadable' }; }
+  let text = proposed;
+  if (text === undefined) {
+    try { text = fs.readFileSync(path.join(dir, 'audits', `${id}-tier.txt`), 'utf8'); } catch (e) { return e.code === 'ENOENT' ? { tier: flag, hasFile: false } : { tier: flag, hasFile: true, gap: 'tier file unreadable' }; }
+  }
   // Line 1 is the claim; the lines after it are `reason:` lines of the tool output and at most one `repo <path> base <sha>` line.
   const [first, ...rest] = text.split(/\r?\n/);
   const said = TIER_LINE.exec(first ?? '');
@@ -157,8 +174,8 @@ export function tierOf(dir, id, row, ledger) {
   if (base !== mine.base) return reject(`tier base ${base} is not the recorded base ${mine.base}`);
   if (!fs.existsSync(repo)) return reject('tier repo not found');
   if (candidate.length !== 40) return reject('tier file unreadable');
-  let computed;
-  try { computed = computeTier({ repo, base, head: candidate }).tier; } catch (e) { return reject(/not a git repository|repository not found/.test(e.message) ? 'tier repo not found' : 'tier file unreadable'); }
+  const { tier: computed, failed } = computedTier(repo, base, candidate);
+  if (failed) return reject(/not a git repository|repository not found/.test(failed.message) ? 'tier repo not found' : 'tier file unreadable');
   if (computed !== 'low') return reject(`recorded tier low, computed ${computed}`, computed);
   return { tier: 'low', hasFile: true };
 }
@@ -240,6 +257,9 @@ export const verdictRound = (rest) => /^verdicts-r([1-9]\d*)\.md$/.exec(rest)?.[
 
 const writtenAt = (dir, rel) => fs.statSync(path.join(dir, rel), { bigint: true }).mtimeNs;
 
+// A block that passes and blocks at once is malformed, whatever its fields say one by one.
+export const contradicts = ({ status, blocking }) => status === 'PASS' && blocking === 'yes';
+
 // The close gate of one done row, for the close hook of an item that switched it on: what keeps the close from being recorded.
 // Every report of the task is read, under every name it is known by; a link is not followed. The reports the review tier asks
 // for must be there with a well-formed block. The first-round gates count, a critic or panel report when it holds one, until a
@@ -284,7 +304,7 @@ export function closeGate(dir, id, { row, detail, ledger }) {
       continue;
     }
     const { status, blocking, blockers, candidate } = gate.fields;
-    const contradiction = status === 'PASS' && blocking === 'yes' ? `malformed kaizen-gate block in ${rel}: status PASS with blocking yes` : undefined;
+    const contradiction = contradicts(gate.fields) ? `malformed kaizen-gate block in ${rel}: status PASS with blocking yes` : undefined;
     if (superseded) {
       if (late && status === 'FAIL') gaps.push(`${rel} says FAIL after the latest recheck`);
       else if (contradiction && (needed || late)) gaps.push(contradiction);

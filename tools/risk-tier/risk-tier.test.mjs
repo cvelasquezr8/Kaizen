@@ -515,3 +515,23 @@ test('negative: a replace ref cannot hide a js commit', () => {
   const r = cli('--repo', dir, '--base', base, '--head', js);
   assert.equal(firstLine(r), `TIER medium candidate ${js}`);
 });
+
+// A harmless stand-in: a copy of node that leaves a mark when it is started under that name.
+test('boundary: on Windows a git.exe in the repository folder never runs in place of the one of PATH', { skip: process.platform !== 'win32' }, () => {
+  const { dir, base } = makeRepo();
+  const head = commit(dir, { 'docs/a.md': 'a\n' });
+  const started = path.join(scratch, 'planted-ran');
+  const mark = path.join(scratch, 'mark.cjs');
+  fs.writeFileSync(mark, `if (/^git(\\.exe)?$/i.test(require('path').basename(process.execPath))) {
+  require('fs').writeFileSync(${JSON.stringify(started)}, '');
+  process.exit(1);
+}
+`);
+  fs.copyFileSync(process.execPath, path.join(dir, 'git.exe'));
+  // The variable that keeps the working folder out of the search is unset outside the tool.
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toUpperCase() !== 'NODEFAULTCURRENTDIRECTORYINEXEPATH'));
+  env.NODE_OPTIONS = `--require "${mark.replaceAll('\\', '/')}"`;
+  const r = spawnSync(process.execPath, [script, '--repo', dir, '--base', base, '--head', head], { encoding: 'utf8', env });
+  assert.equal(fs.existsSync(started), false, 'the planted git.exe ran');
+  assert.equal(firstLine(r), `TIER low candidate ${head}`, r.stderr);
+});
