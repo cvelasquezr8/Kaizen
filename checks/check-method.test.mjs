@@ -633,4 +633,10 @@ test('close rules text: a rule that only records and is said to block fails', ()
     const blocks = (t) => t.replace(new RegExp(`^(\\| \`${rule}\` \\|.*) \\|`, 'm'), '$1; without it the close is refused |');
     failsOnly(run(root((d) => edit(d, readme, blocks))), `FAIL ${readme} | rule \`${rule}\` | only records, and its README says that it blocks`);
   }
+  // a sentence with the word today claims it too, outside every row: one of one rule, and one that two rules share
+  const claim = (rule) => `FAIL ${rule === 'panel' ? CLOSE_README : REPORT_README} | rule \`${rule}\` | only records, and its README says that it blocks`;
+  failsOnly(run(root((d) => edit(d, CLOSE_README, (t) => `${t}\r\nThe rule \`panel\` refuses the close today.\r\n`))), claim('panel'));
+  const r = run(root((d) => edit(d, REPORT_README, (t) => t.replace('Today every rule of this table only records: `cause` and `simplify`.', 'Today `cause` blocks and `simplify` only records.'))));
+  assert.equal(r.code, 1, r.out);
+  for (const rule of ['cause', 'simplify']) assert.match(r.out, new RegExp(`^${esc(claim(rule))}$`, 'm'));
 });

@@ -437,11 +437,13 @@ for (const [entry, file, rules] of PROOF_RULES) {
     const naming = found.filter((u) => u.body.includes(tick));
     const rows = naming.filter((u) => u.body.split('|')[1]?.trim() === tick);
     const records = (u) => RECORDS.test(claims(`${u.head} ${u.body}`));
+    // Only a sentence with the word today claims what a rule does now: a wider rule trips true sentences about enforce mode.
+    const blocksToday = (u) => u.body.split(/(?<=\.)\s+/).some((s) => s.includes(tick) && /\btoday\b/i.test(s) && BLOCKS.test(claims(s)));
     let miss = '';
     if (!rows.length) miss = 'has no row';
     else if (mode === 'enforce') {
       if (naming.some((u) => (rows.includes(u) || u.body.startsWith('Today')) && records(u))) miss = 'ships in enforce, and its README says that it only records';
-    } else if (rows.some((u) => BLOCKS.test(claims(u.body)))) miss = 'only records, and its README says that it blocks';
+    } else if (rows.some((u) => BLOCKS.test(claims(u.body))) || naming.some(blocksToday)) miss = 'only records, and its README says that it blocks';
     else if (!naming.some(records)) miss = 'only records, and its README does not say so';
     rec(!miss, file, `rule ${tick}`, miss);
   }
