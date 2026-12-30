@@ -774,6 +774,15 @@ test('decide: a no and a run each add one line with their fields after what was 
   assert.ok(Math.abs(run.usdPerRun - 0.1) < 1e-9, `${run.usdPerRun}`);
   assert.deepEqual({ ...run, at: 0, usdPerRun: 0 }, { schema: 1, at: 0, skill: 'demo', sha256: DEMO, answer: 'run', verdict: 'keep', costUsd: 3, usdPerRun: 0, runs: 30 });
 
+  // The verdict and the runs are those of the result, the named ones too.
+  const named = result(12, 5);
+  for (const c of named.cases) c.arms = { named: c.arms.with };
+  // Runs left out of the count, as an arm over 15 is cut, were paid for and are runs too.
+  for (const [given, verdict, runs] of [[result(5, 5), 'retire', 30], [named, 'incomplete', 15], [result(12, 5, { total: 20 }), 'incomplete', 40]]) {
+    printed(() => main(['decide', 'demo', '--answer', 'run', '--result', ran(given)], { repo: root }));
+    assert.deepEqual([entries(home).at(-1).verdict, entries(home).at(-1).runs], [verdict, runs]);
+  }
+
   // A file with no newline at its end keeps its last line whole.
   put(home, '{"schema":1,"skill":"old"}');
   printed(() => main(['decide', 'demo', '--answer', 'no', '--quote', 'x'], { repo: root }));
@@ -809,12 +818,25 @@ test('decide: each refusal leaves the state file as it was, and the command line
     [['demo', '--answer', 'run', '--result', good, good], /usage/],
     [['demo', 'bare', '--answer', 'no', '--quote', 'x'], /usage/],
     [['demo', '--answer', 'run', '--result', path.join(tmp, 'absent.json')], /ENOENT/],
+    [['demo', '--answer', 'run', '--result', ran({ cases: [] })], /no graded run/],
+    [['demo/', '--answer', 'no', '--quote', 'x'], /no skill demo\//],
+    [['Demo', '--answer', 'no', '--quote', 'x'], /no skill Demo/],
   ];
   for (const [args, why] of refusals) assert.throws(() => main(['decide', ...args], { repo: root }), why, args.join(' '));
   assert.ok(!fs.existsSync(path.join(home, '.claude')), 'nothing is written, not even the folder');
   const before = '{"schema":1,"skill":"old"}\n';
   put(home, before);
   for (const [args, why] of refusals) assert.throws(() => main(['decide', ...args], { repo: root }), why, args.join(' '));
+  assert.equal(fs.readFileSync(stateOf(home), 'utf8'), before);
+  // A list of the skills that cannot be read: nothing is recorded.
+  const { readdirSync } = fs;
+  t.after(() => { fs.readdirSync = readdirSync; });
+  fs.readdirSync = (folder, ...rest) => {
+    if (folder === path.join(root, 'skills')) throw Object.assign(new Error('EACCES: the list is held'), { code: 'EACCES' });
+    return readdirSync(folder, ...rest);
+  };
+  assert.throws(() => main(['decide', 'demo', '--answer', 'no', '--quote', 'x'], { repo: root }), /EACCES: the list is held/);
+  fs.readdirSync = readdirSync;
   assert.equal(fs.readFileSync(stateOf(home), 'utf8'), before);
   // A skill text that cannot be read: nothing is recorded, and no run is paid for.
   const unread = repo();
@@ -857,6 +879,17 @@ test('decide: a run writes the name and the hash of the text it ran, and a resul
     fs.writeFileSync(source, crlf);
     const other = scored(command, vendor(() => fs.writeFileSync(source, 'changed during the run')));
     assert.deepEqual(JSON.parse(fs.readFileSync(other, 'utf8')).kaizen, { skill: 'demo', sha256: DEMO }, command);
+  }
+  // Also when it changes between the copy of the skill and the start of the run.
+  const { cpSync } = fs;
+  t.after(() => { fs.cpSync = cpSync; });
+  for (const command of ['run', 'named']) {
+    fs.writeFileSync(source, crlf);
+    fs.cpSync = (...args) => { cpSync(...args); if (args[0] === path.dirname(source)) fs.writeFileSync(source, 'changed after the copy'); };
+    const early = scored(command);
+    fs.cpSync = cpSync;
+    assert.equal(fs.readFileSync(source, 'utf8'), 'changed after the copy');
+    assert.deepEqual(JSON.parse(fs.readFileSync(early, 'utf8')).kaizen, { skill: 'demo', sha256: DEMO }, command);
   }
   fs.writeFileSync(source, crlf);
   printed(() => main(['decide', 'demo', '--answer', 'run', '--result', file], { repo: root }));
@@ -908,6 +941,9 @@ test('decide: the cost comes from the given results or the last run line, and is
   assert.throws(() => main(['cost', 'demo', '--result', path.join(tmp, 'absent.json')], { repo: root }), /ENOENT/);
   assert.throws(() => main(['cost', 'demo', cheap], { repo: root }), /usage/);
   assert.throws(() => main(['cost'], { repo: root }), /usage/);
+  // An option of another command is refused and not left out.
+  for (const args of [['verdict', cheap, '--result', dear], ['check', 'demo', '--answer', 'no'], ['cost', 'demo', '--quote', 'x'], ['cost', 'demo', '--answer', 'no'],
+    ['run', 'demo', '--out', 'x', '--quote', 'x'], ['constructor', '--result', cheap]]) assert.throws(() => main(args, { repo: root }), /usage/, args.join(' '));
   // A name a shell would act on is written as data.
   assert.equal(printed(() => main(['cost', 'a$b'], { repo: root })).trimEnd(), "cost 'a\\x24b': unknown");
 });

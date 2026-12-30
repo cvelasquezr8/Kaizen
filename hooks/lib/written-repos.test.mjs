@@ -60,6 +60,17 @@ test('git stops at the timeout the caller gives', (t) => {
   assert.ok(Date.now() - started < 4000, 'killed at the timeout, not at the end of the sleep');
 });
 
+test('git never fetches what a partial clone lacks: the variable is set for every git, over that of the caller', (t) => {
+  const dir = scratch(t);
+  const printer = path.join(dir, 'print-env.mjs');
+  fs.writeFileSync(printer, 'console.log(JSON.stringify([process.env.GIT_NO_LAZY_FETCH ?? null, process.env.KEPT ?? null]));\n');
+  const seen = (env) => JSON.parse(git(dir, ['status'], { timeout: TIMEOUT, bin: [process.execPath, printer], ...(env && { env }) }).stdout);
+  process.env.KEPT = 'of the process';
+  t.after(() => delete process.env.KEPT);
+  assert.deepEqual(seen(), ['1', 'of the process']);
+  assert.deepEqual(seen({ ...process.env, GIT_NO_LAZY_FETCH: '0', KEPT: 'of the caller' }), ['1', 'of the caller']);
+});
+
 test('repoOf: the top of the repo for the repo folder and for a subfolder', (t) => {
   const repo = makeRepo(scratch(t), 'repo');
   fs.mkdirSync(path.join(repo, 'sub'));
@@ -79,8 +90,8 @@ test('repoOf: failed when a repo is there and git cannot read it, and when git c
   const dir = scratch(t);
   const broken = makeRepo(dir, 'broken');
   fs.writeFileSync(path.join(broken, '.git', 'config'), '[core\nnot a config\n');
-  assert.deepEqual(repoOf(broken, { timeout: TIMEOUT }), { failed: true });
-  assert.deepEqual(repoOf(dir, { timeout: TIMEOUT, bin: [path.join(dir, 'no-such-git')] }), { failed: true });
+  assert.deepEqual(repoOf(broken, { timeout: TIMEOUT }), { failed: true, why: 'exit 128' });
+  assert.deepEqual(repoOf(dir, { timeout: TIMEOUT, bin: [path.join(dir, 'no-such-git')] }), { failed: true, why: 'ENOENT' });
 });
 
 test('shellTargets: the plain path of a > or >> redirect and of every tee operand', () => {
@@ -203,6 +214,21 @@ test('git starts nothing for a share path it cannot map, and reports wsl\'s own 
   assert.ok(git(`\\\\wsl.localhost\\${DISTRO}\\x`, ['status'], { timeout: TIMEOUT }).error);
 });
 
+test('git inside WSL is told to fetch nothing through WSLENV, which keeps what the caller held; the words given to wsl stay', onlyWindows, (t) => {
+  fakeWsl(t);
+  fs.writeFileSync(process.env.KAIZEN_GUARD_WSL, 'console.log(JSON.stringify([process.env.GIT_NO_LAZY_FETCH ?? null, process.env.WSLENV ?? null, process.argv.slice(2)]));\n');
+  const held = process.env.WSLENV;
+  t.after(() => { if (held === undefined) delete process.env.WSLENV; else process.env.WSLENV = held; });
+  const seen = (env) => JSON.parse(git(`//wsl.localhost/${DISTRO}/home/Me`, ['status'], { timeout: TIMEOUT, ...(env && { env }) }).stdout);
+  const words = ['-d', DISTRO, '--exec', 'git', '-C', '/home/Me', ...NO_DAEMON, 'status'];
+  delete process.env.WSLENV;
+  assert.deepEqual(seen(), ['1', 'GIT_NO_LAZY_FETCH', words]);
+  process.env.WSLENV = 'KEPT/p:OTHER';
+  assert.deepEqual(seen(), ['1', 'KEPT/p:OTHER:GIT_NO_LAZY_FETCH', words]);
+  // The env of the caller, which names it already, with a flag that would keep it from going into Linux: named once, with none.
+  assert.deepEqual(seen({ ...process.env, GIT_NO_LAZY_FETCH: '0', WSLENV: 'GIT_NO_LAZY_FETCH/w:KEPT' }), ['1', 'KEPT:GIT_NO_LAZY_FETCH', words]);
+});
+
 test('git for a folder outside the share does not start wsl', (t) => {
   fakeWsl(t, { answer: 'wsl was started' });
   const repo = makeRepo(scratch(t), 'repo');
@@ -216,7 +242,7 @@ test('repoOf on the share gives the top back as a share path, under the host the
   }
 });
 
-for (const [status, expected] of [[128, { none: true }], [1, { failed: true }], [-1, { failed: true }]]) {
+for (const [status, expected] of [[128, { none: true }], [1, { failed: true, why: 'exit 1' }], [-1, { failed: true, why: 'wsl failed' }]]) {
   test(`repoOf on the share with no .git above: git inside WSL exiting ${status} gives ${JSON.stringify(expected)}`, onlyWindows, (t) => {
     fakeWsl(t, { answer: '', status });
     assert.deepEqual(repoOf(`\\\\wsl.localhost\\${DISTRO}\\home\\loose`, { timeout: TIMEOUT }), expected);
@@ -224,7 +250,7 @@ for (const [status, expected] of [[128, { none: true }], [1, { failed: true }], 
 }
 
 test('repoOf on a share path that cannot be mapped is failed', onlyWindows, () => {
-  assert.deepEqual(repoOf(`\\\\wsl.localhost\\${DISTRO}`, { timeout: TIMEOUT }), { failed: true });
+  assert.deepEqual(repoOf(`\\\\wsl.localhost\\${DISTRO}`, { timeout: TIMEOUT }), { failed: true, why: 'no Linux folder for this share path' });
 });
 
 test('shellTargets: the `$` of the wsl$ share host is part of the name, not a variable', () => {

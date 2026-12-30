@@ -11,7 +11,8 @@
 //   node skill-eval.mjs decide <skill> --answer no --quote "<owner words>" | --answer run --result <scored-result.json>
 //   node skill-eval.mjs cost <skill> [--result <scored-result.json>...]
 // decide records the answer for the text the skill has now in <user home>/.claude/kaizen/state/skill-eval.jsonl, one line each;
-// the close hook asks for one after a commit that changed that text. cost estimates one comparison from results already paid for.
+// the close hook asks for one after a commit that changed that text. A line with no words of the owner and no verdict is no
+// decision. cost estimates one comparison from results already paid for.
 // Exit: 0 done (whatever the verdict), 1 a case fails its check, 3 refused or failed.
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -42,8 +43,10 @@ export const textHash = (bytes) => createHash('sha256').update(bytes.toString('l
 
 // The folder of a skill that can be evaluated: it has a text and cases.
 function skillFolder(repo, skill) {
-  const source = path.join(repo, 'skills', skill);
-  if (!fs.existsSync(path.join(source, 'SKILL.md'))) throw new Fail(`no skill ${skill}`);
+  const skills = path.join(repo, 'skills');
+  const source = path.join(skills, skill);
+  // Named as its folder is: Windows also finds one by another letter case or a slash at the end, and the record is by name.
+  if (!fs.existsSync(path.join(source, 'SKILL.md')) || !fs.readdirSync(skills).includes(skill)) throw new Fail(`no skill ${skill}`);
   if (!hasCases(repo, skill)) throw new Fail(`no cases for ${skill} in evals/skills`);
   return source;
 }
@@ -181,10 +184,11 @@ export function runSkill({ repo = REPO, skill, out, mode = 'compare', runs = MOD
   const file = path.join(out, 'aggregate-result.json');
   if (fs.existsSync(file)) throw new Fail(`${out} already holds a result`);
   const { arm } = MODES[mode];
-  const plugin = buildPlugin({ repo, skill, parent: tmpRoot, withSkill: mode !== 'calibrate', nameSkill: mode === 'named' });
+  const withSkill = mode !== 'calibrate';
+  const plugin = buildPlugin({ repo, skill, parent: tmpRoot, withSkill, nameSkill: mode === 'named' });
   try {
-    // Of the text as the run starts: it may change while the run lasts.
-    const kaizen = { skill, sha256: textHash(fs.readFileSync(path.join(repo, 'skills', skill, 'SKILL.md'))) };
+    // Of the copy that runs, as the text of the checkout may change at any time; calibrate runs none.
+    const kaizen = { skill, sha256: textHash(fs.readFileSync(path.join(withSkill ? plugin : repo, 'skills', skill, 'SKILL.md'))) };
     const args = evalArgs({ plugin, out: path.resolve(out), runs, model, cap, jobs, only, ablation: arm ? 'none' : 'with-without' });
     fs.mkdirSync(out, { recursive: true });
     const r = spawn('claude', args, { stdio: 'inherit' });
@@ -412,21 +416,29 @@ function readState(file = stateFile()) {
   try {
     text = fs.readFileSync(file, 'utf8');
   } catch (e) {
-    if (e.code === 'ENOENT') return { text: '', entries: [] };
+    if (e.code === 'ENOENT') return { text: '', lines: [], entries: [] };
     throw new Fail(`cannot read ${shellWord(file)}: ${e.code}`);
   }
-  const entries = text.split('\n').flatMap((line, i) => {
+  const lines = text.split('\n').flatMap((line, i) => {
     if (!line.trim()) return [];
     let entry;
     try { entry = JSON.parse(line); } catch { /* told below */ }
     if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) throw new Fail(`${shellWord(file)} line ${i + 1} cannot be read`);
-    return [entry];
+    return [{ entry, number: i + 1 }];
   });
-  return { text, entries };
+  return { text, lines, entries: lines.map(({ entry }) => entry) };
 }
 
-// The last decision recorded for that text of the skill, or undefined.
-export const decision = (skill, sha256) => readState().entries.findLast((e) => e.skill === skill && e.sha256 === sha256);
+// Whether a line holds an answer with what proves it: the words of the owner, or the verdict of a run.
+const isDecision = ({ answer, quote, verdict }) => [answer === 'no' && quote, answer === 'run' && verdict].some((proof) => typeof proof === 'string' && proof.trim());
+
+// The last decision recorded for that text of the skill, or undefined. With only lines that hold none, the last one is an error.
+export function decision(skill, sha256) {
+  const mine = readState().lines.filter(({ entry }) => entry.skill === skill && entry.sha256 === sha256);
+  const last = mine.findLast(({ entry }) => isDecision(entry));
+  if (!last && mine.length) throw new Fail(`${shellWord(stateFile())} line ${mine.at(-1).number} holds no decision`);
+  return last?.entry;
+}
 
 // What one comparison of the skill would cost: from those results, else from its last recorded run.
 export function costText(skill, results) {
@@ -466,7 +478,9 @@ function record({ repo = REPO, skill, answer, quote, result }) {
     if (run.skill !== skill) throw new Fail(`${shellWord(result)} is of another skill: ${shellWord(run.skill)}`);
     if (run.sha256 !== sha256) throw new Fail(`${shellWord(result)} is of another text of ${shellWord(skill)}: run it again`);
     const v = decide([read]);
-    Object.assign(entry, { verdict: v.verdict, costUsd: v.costUsd, usdPerRun: v.usdPerRun, runs: v.runsWith + v.runsWithout + v.runsNamed + v.leftOut });
+    const runs = v.runsWith + v.runsWithout + v.runsNamed + v.leftOut;
+    if (!runs) throw new Fail(`${shellWord(result)} has no graded run: nothing was evaluated`);
+    Object.assign(entry, { verdict: v.verdict, costUsd: v.costUsd, usdPerRun: v.usdPerRun, runs });
   }
   const file = stateFile();
   // Read first, so that a broken line is told and not buried under new ones.
@@ -502,10 +516,13 @@ export function main(argv, { repo, spawn, tmpRoot } = {}) {
   const [command, ...rest] = argv;
   const pos = [];
   const opt = {};
+  // The options of an answer are taken by decide and cost alone: another command would leave them out.
+  const own = command === 'decide' ? ['answer', 'quote', 'result'] : command === 'cost' ? ['result'] : [];
+  const options = ['out', 'cap', 'runs', 'model', 'jobs', 'case', ...own];
   for (let i = 0; i < rest.length; i++) {
     if (!rest[i].startsWith('--')) { pos.push(rest[i]); continue; }
     const key = rest[i].slice(2);
-    if (!['out', 'cap', 'runs', 'model', 'jobs', 'case', 'answer', 'quote', 'result'].includes(key) || rest[i + 1] === undefined) throw new Fail(USAGE);
+    if (!options.includes(key) || rest[i + 1] === undefined) throw new Fail(USAGE);
     if (key !== 'result') { opt[key] = rest[++i]; continue; }
     // --result takes every file up to the next option.
     (opt.result ??= []).push(rest[++i]);

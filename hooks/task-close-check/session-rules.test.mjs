@@ -1462,8 +1462,8 @@ function skillWorld(t) {
   const repository = (name) => {
     const dir = path.join(w.base, name);
     fs.mkdirSync(dir);
-    const git = (args, date) => {
-      const r = spawnSync('git', args, { cwd: dir, encoding: 'utf8', env: { ...env, ...(date && { GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date }) } });
+    const git = (args, date, written = date) => {
+      const r = spawnSync('git', args, { cwd: dir, encoding: 'utf8', env: { ...env, ...(date && { GIT_AUTHOR_DATE: written, GIT_COMMITTER_DATE: date }) } });
       ran(r);
       return r.stdout;
     };
@@ -1489,17 +1489,17 @@ function skillWorld(t) {
   const decided = (entry) => {
     const file = path.join(w.base, '.claude', 'kaizen', 'state', 'skill-eval.jsonl');
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.appendFileSync(file, `${typeof entry === 'string' ? entry : JSON.stringify({ schema: 1, at: '2026-01-10T12:00:00.000Z', skill: 'demo', answer: 'no', quote: 'x', ...entry })}\n`);
+    fs.appendFileSync(file, `${typeof entry === 'string' ? entry : JSON.stringify({ schema: 1, at: '2026-01-10T12:00:00.000Z', skill: 'demo', answer: 'no', quote: 'x', verdict: 'keep', ...entry })}\n`);
     return file;
   };
   return { ...w, ...repo, repository, decided, stop };
 }
 // A shell call of git commit and its result: made at minute `at`, answered at `end`.
-const committed = (cwd, { at = 1, end = 3, command = 'git commit -qm c', tool = 'Bash', failed, background, answered = true, extra = {} } = {}) => {
+const committed = (cwd, { at = 1, end = 3, command = 'git commit -qm c', tool = 'Bash', failed, background, moved, content = 'done', answered = true, extra = {} } = {}) => {
   const id = `toolu_${calls += 1}`;
   return [
     line('assistant', [{ type: 'tool_use', id, name: tool, input: { command, ...(background && { run_in_background: true }) } }], { timestamp: when(at), cwd, ...extra }),
-    ...(answered ? [line('user', [{ type: 'tool_result', tool_use_id: id, content: 'done', ...(failed && { is_error: true }) }], { timestamp: when(end), cwd, ...extra })] : []),
+    ...(answered ? [line('user', [{ type: 'tool_result', tool_use_id: id, content, ...(failed && { is_error: true }) }], { timestamp: when(end), cwd, ...(moved && { toolUseResult: { backgroundTaskId: 'b1' } }), ...extra })] : []),
   ];
 };
 // One Stop that asks nothing at all.
@@ -1526,7 +1526,7 @@ test('decide: a commit of a skill with cases asks with the exact line and the co
   assert.equal(w.decisions()[0].reason, `F07 in ${ALPHA}: the skill demo changed and nobody decided about its evaluation`);
   silent(w.stop(lines));
 
-  // One line for each skill and item; a name with a blank is one quoted word of the command, one a shell reads is data.
+  // One line for each skill and item; a name with a blank is one quoted word of the command, one a shell reads gets no command.
   const several = skillWorld(t);
   several.item('002 - Beta');
   several.commit(2, { 'skills/my demo/SKILL.md': SKILL, ...casesOf('my demo'), 'skills/de$mo/SKILL.md': SKILL, ...casesOf('de$mo') });
@@ -1536,8 +1536,18 @@ test('decide: a commit of a skill with cases asks with the exact line and the co
   assert.equal(printed.length, 4, both.stderr);
   for (const item of [ALPHA, '002 - Beta']) {
     assert.ok(printed.includes(changed('my demo', item).replace('decide my demo ', "decide 'my demo' ")), both.stderr);
-    assert.ok(printed.includes(changed("'de\\x24mo'", item)), both.stderr);
+    assert.ok(printed.includes(changed("'de\\x24mo'", item).replace(/node C:.*$/, () => "record the answer with tools/skill-eval; no command is printed, first fix the folder name in 'de\\x24mo', which holds a character a shell reads")), both.stderr);
   }
+  // So does a checkout whose own tool lies behind such a name.
+  const odd = skillWorld(t);
+  const paid = odd.repository('a$b');
+  paid.commit(2, { ...DEMO_SKILL, 'tools/skill-eval/skill-eval.mjs': '' });
+  const noCommand = odd.stop(committed(paid.dir));
+  assert.equal(noCommand.status, 2, noCommand.stderr);
+  assert.match(noCommand.stderr, /, then record the answer with tools\/skill-eval; no command is printed, first fix the folder name in '[^']*a\\x24b\/tools\/skill-eval\/skill-eval\.mjs', which holds a character a shell reads\r?\n$/);
+  const rooted = skillWorld(t);
+  rooted.commit(2, DEMO_SKILL);
+  refused(rooted.stop(committed(rooted.dir), { env: { KAIZEN_ROOT: 'C:/a(b)' } }), [changed('demo').replace(/node C:.*$/, "record the answer with tools/skill-eval; no command is printed, first fix the folder name in 'C:/a\\x28b\\x29/tools/skill-eval/skill-eval.mjs', which holds a character a shell reads")], 'a root a shell reads');
 
   // With no KAIZEN_ROOT its name stays.
   const unset = skillWorld(t);
@@ -1684,6 +1694,35 @@ test('decide: a decision for that text is the proof, and a second commit asks on
   refused(w.stop(lines), [changed('demo')], 'a new text');
   assert.deepEqual(w.made(), [SKILL, 'new\n'].map((text) => `deny skill-eval ${ALPHA} ${unit('demo', text)}`));
 
+  // The bytes of the text make the hash, whatever they spell, in a skill of any name, renamed or not.
+  const accents = '# diseño, mañana, 1 €\n';
+  const named = skillWorld(t);
+  named.commit(-60, { 'skills/antes/SKILL.md': accents, ...casesOf('diseño') });
+  named.commit(2, { 'skills/antes/SKILL.md': null, 'skills/diseño/SKILL.md': accents });
+  refused(named.stop(committed(named.dir)), [changed('diseño').replace('decide diseño ', "decide 'diseño' ")], 'renamed, with accents');
+  named.decided({ sha256: shaOf(accents), skill: 'diseño' });
+  fs.rmSync(named.state());
+  silent(named.stop(committed(named.dir)));
+
+  // A line for that text that holds no answer, or one with no proof, is no decision and is told; a decision after it counts.
+  for (const entry of [{ answer: undefined }, { answer: 'maybe' }, { quote: ' ' }, { answer: 'run', verdict: undefined }]) {
+    const unproved = skillWorld(t);
+    unproved.commit(2, DEMO_SKILL);
+    unproved.decided({ sha256: shaOf(SKILL), ...entry });
+    const told = unproved.stop(committed(unproved.dir));
+    ran(told);
+    assert.match(told.stderr, /^task-close-check: session rule skill-eval failed in 001 - Alpha: [^\n]*skill-eval\.jsonl line 1 holds no decision\r?\n$/, JSON.stringify(entry));
+    unproved.decided({ sha256: shaOf(SKILL) });
+    silent(unproved.stop(committed(unproved.dir)));
+  }
+
+  // The text of the commit of this session, not the one HEAD has by then.
+  const later = skillWorld(t);
+  later.commit(2, DEMO_SKILL);
+  later.commit(30, { 'skills/demo/SKILL.md': 'of another session\n' });
+  refused(later.stop(committed(later.dir)), [changed('demo')], 'a later commit of another session');
+  assert.deepEqual(later.made(), [`deny skill-eval ${ALPHA} ${unit('demo', SKILL)}`]);
+
   // Of two checkouts the text of the latest commit is the one asked.
   const two = skillWorld(t);
   const other = two.repository('other');
@@ -1691,6 +1730,14 @@ test('decide: a decision for that text is the proof, and a second commit asks on
   other.commit(2, { 'skills/demo/SKILL.md': 'other\n', ...casesOf('demo') });
   refused(two.stop([...committed(other.dir), ...committed(two.dir, { at: 11, end: 13 })]), [changed('demo')], 'two checkouts');
   assert.deepEqual(two.made(), [`deny skill-eval ${ALPHA} ${unit('demo', SKILL)}`]);
+  // A later one of a checkout that has no cases does not hide it.
+  const bare = two.repository('bare');
+  bare.commit(22, { 'skills/demo/SKILL.md': 'bare\n' });
+  fs.rmSync(two.state());
+  refused(two.stop([...committed(two.dir, { at: 11, end: 13 }), ...committed(bare.dir, { at: 21, end: 23 })]), [changed('demo')], 'a later one with no cases');
+  bare.commit(32, { 'skills/demo/SKILL.md': null });
+  fs.rmSync(two.state());
+  silent(two.stop([...committed(two.dir, { at: 11, end: 13 }), ...committed(bare.dir, { at: 31, end: 33 })]));
 });
 
 test('decide: git -C, a moved folder and a commit whose result failed are read, within 2 seconds of the call and its result', (t) => {
@@ -1714,7 +1761,41 @@ test('decide: git -C, a moved folder and a commit whose result failed are read, 
   asked('a subshell does not move the shell', () => ({ command: '(cd .. && ls); git commit -qm c' }));
   asked('PowerShell', away((dir) => `cd '${dir}'; git commit -qm c`, 'PowerShell'));
   asked('the folder left', (w) => ({ command: 'cd .. && git commit -qm c' }), { quiet: true });
-  asked('a result that failed', () => ({ command: 'git commit -qm c && git push', failed: true }));
+  // A call that failed: only a commit its result shows is of this session.
+  const push = { command: 'git commit -m c && git push', failed: true };
+  const head = (w, ...args) => w.git(['rev-parse', ...args, 'HEAD']).trim();
+  asked('a result that failed', (w) => ({ ...push, content: `Exit code 1\n[main ${head(w, '--short=7')}] c\n 1 file changed` }));
+  asked('a result that failed, in blocks', (w) => ({ ...push, content: [{ type: 'text', text: `ok ${head(w)}` }] }));
+  asked('a failed call and the commit of another session', () => ({ ...push, content: 'nothing to commit, working tree clean' }), { quiet: true });
+  asked('a failed call that shows another commit', () => ({ ...push, content: '[main 1234567] c' }), { quiet: true });
+  const unshown = skillWorld(t);
+  unshown.commit(2, DEMO_SKILL);
+  const noChild = unshown.preload("import cp from 'node:child_process';\nimport { syncBuiltinESMExports } from 'node:module';\ncp.spawnSync = () => { throw new Error('a child was started'); };\nsyncBuiltinESMExports();");
+  nothing(unshown, unshown.stop(committed(unshown.dir, { ...push, content: 'nothing to commit' }), { preload: noChild }), 'no hash, no git');
+  // A move inside ( ), $( ) or a wrapper ends with it.
+  const elsewhere = (command) => (w) => { fs.mkdirSync(path.join(w.dir, 'x')); return { command }; };
+  for (const command of ['(cd .. && ls) && git commit -qm c 2>&1 | tail -3', '(cd "$X" && ls) && git commit -qm c | tail -1', 'H=$(cd .. && pwd); git commit -qm c | tail -1',
+    '(cd .. && ls); (git commit -qm c)', '(cd x && H=$(cd ../.. && pwd) && git commit -qm c)', '(cd x && bash -c "git commit -qm c")']) asked(command, elsewhere(command));
+  asked('the group of a commit elsewhere', () => ({ command: '(cd .. && git commit -qm c) | tail -1' }), { quiet: true });
+  // The forms a folder is written in.
+  const slashes = (dir) => dir.split(path.sep).join('/');
+  asked('two -C', away(() => 'git -C items -C ../checkout commit -qm c'));
+  asked('the home folder', away(() => 'cd ~/checkout && git commit -qm c'));
+  asked('a bare cd', (w) => ({ cwd: w.root, command: 'cd && git -C checkout commit -qm c' }));
+  asked('timeout', () => ({ command: 'timeout 60 git commit -qm c' }));
+  asked('winpty', () => ({ command: 'winpty git commit -qm c' }));
+  for (const command of [(dir) => `Set-Location -Path:${dir} -ErrorAction Stop; git commit -qm c`, (dir) => `(cd ${dir}); git commit -qm c`, (dir) => `sl ${dir} -EA 0; git commit -qm c`,
+    (dir) => `Push-Location -StackName s ${dir} -WarningAction Ignore; git commit -qm c`]) asked(`PowerShell ${command('x')}`, away(command, 'PowerShell'));
+  if (process.platform === 'win32') {
+    asked('a drive of Git Bash', away((dir) => `cd ${slashes(dir).replace(/^([A-Za-z]):/, '/$1')} && git commit -qm c`));
+    asked('cmd', away((dir) => `cmd /c "cd /d ${dir} && git commit -qm c"`));
+  }
+  asked('after a popd', away(() => 'pushd checkout && popd && git commit -qm c'), { quiet: true });
+  for (const command of ['GIT_DIR=../other/.git git commit -qm c', 'git --work-tree=.. commit -qm c']) asked(command, () => ({ command }), { quiet: true });
+  // The rule of the lessons reads folders the same way: a lesson written after a finished ( ).
+  const lesson = ladderWorld(t);
+  lesson.put(SECOND, cueLesson('k'));
+  refused(lesson.stop(committed(lesson.co, { command: `(cd checks && ls) && echo x >> ${SECOND} | cat` })), [ladderLine(lesson.co)], 'a lesson after a ( )');
   // The variables of git of the caller point somewhere else.
   asked('variables of git', () => ({}), { env: { GIT_DIR: 'nowhere', GIT_WORK_TREE: 'nowhere', GIT_INDEX_FILE: 'nowhere' } });
 
@@ -1728,9 +1809,19 @@ test('decide: git -C, a moved folder and a commit whose result failed are read, 
     ['a call in the background', 8, { background: true }, false],
     ['10 minutes and 2 seconds after it', at(11, 2), { background: true }, false],
     ['later than that', at(11, 3), { background: true }, true],
+    ['a call moved to the background', 8, { moved: true }, false],
+    ['later than 10 minutes, moved', at(11, 3), { moved: true }, true],
     ['a call with no result', 8, { answered: false }, false],
     ['later with no result', 12, { answered: false }, true],
   ]) asked(label, () => options, { minute, quiet });
+  // A commit of nobody between two calls, and an old one that this session amended: its author date is the old one.
+  const between = skillWorld(t);
+  between.commit(20, DEMO_SKILL);
+  nothing(between, between.stop([...committed(between.dir), ...committed(between.dir, { at: 40, end: 42 })]), 'between two calls');
+  const amended = skillWorld(t);
+  amended.commit(-60, DEMO_SKILL);
+  amended.git(['commit', '-q', '--amend', '--allow-empty', '-m', 'c'], new Date(when(2)).toISOString(), new Date(when(-60)).toISOString());
+  refused(amended.stop(committed(amended.dir)), [changed('demo')], 'an amend');
 });
 
 test('decide: a git that fails and a broken state file are one line and no refusal', (t) => {
@@ -1741,7 +1832,7 @@ const spawn = cp.spawnSync;
 cp.spawnSync = (program, args, options) => {
   if (program !== 'git') return spawn(program, args, options);
   fs.appendFileSync(${JSON.stringify(path.join(w.base, 'git-calls'))}, JSON.stringify({ args, timeout: options.timeout, variables: Object.keys(options.env ?? process.env).filter((key) => /^GIT_/i.test(key)) }) + '\\n');
-  const failed = (${fail})(args);
+  const failed = (${fail})(args, options);
   return failed ?? spawn(program, args, options);
 };
 syncBuiltinESMExports();`);
@@ -1762,7 +1853,8 @@ syncBuiltinESMExports();`);
     ['log', '{ status: 128, stdout: "", stderr: "fatal: bad" }', '(exit 128)'],
     ['cat-file', '{ status: 1, stdout: "", stderr: "" }', '(exit 1)'],
     ['log', '{ status: null, error: Object.assign(new Error("late"), { code: "ETIMEDOUT" }) }', '(ETIMEDOUT)'],
-    ['rev-parse', '{ status: 128, stdout: "", stderr: "" }', ''],
+    ['rev-parse', '{ status: 128, stdout: "", stderr: "fatal: bad" }', '(exit 128)'],
+    ['rev-parse', '{ status: null, error: Object.assign(new Error("none"), { code: "ENOENT" }) }', '(ENOENT)'],
   ]) {
     const w = world2();
     const preload = fakeGit(w, `(args) => (args.includes(${JSON.stringify(sub)}) ? ${result} : undefined)`);
@@ -1782,6 +1874,72 @@ syncBuiltinESMExports();`);
   // rev-parse runs no hook and no pager; the two that read the history are told so.
   for (const c of started.slice(1)) assert.ok(c.args.includes('core.hooksPath=/dev/null') && c.args.includes('--no-pager'), c.args.join(' '));
   for (const flag of ['--no-ext-diff', '--no-textconv', '--no-show-signature', '--no-merges']) assert.ok(started[1].args.includes(flag), flag);
+
+  // All the children of one Stop share 10 seconds: the clock of the hook is moved on by each of them.
+  const slow = skillWorld(t);
+  const checkouts = ['a', 'b', 'c', 'd', 'e'].map((name) => { const each = slow.repository(name); each.commit(2, { [`skills/${name}/SKILL.md`]: SKILL, ...casesOf(name) }); return each; });
+  const late = slow.stop(checkouts.flatMap(({ dir }) => committed(dir)), { preload: fakeGit(slow, `() => { const now = Date.now; Date.now = () => now() + 1700; }`) });
+  ran(late);
+  assert.match(late.stderr, /^task-close-check: session rule skill-eval failed: git took all of its 10 seconds, and not every commit was read\r?\n$/);
+  const limits = fs.readFileSync(path.join(slow.base, 'git-calls'), 'utf8').trim().split('\n').map((l) => JSON.parse(l).timeout);
+  assert.equal(limits.length, 6);
+  assert.equal(limits[0], 5000);
+  assert.ok(limits.at(-1) > 0 && limits.at(-1) < 1700, `${limits}`);
+
+  // A folder on a share is not looked at, nor is git started for it, and one whose top is on a share is not read. Every fs
+  // call and every child is recorded; one that names the share is not run, so that no share is ever asked.
+  if (process.platform === 'win32') {
+    const shared = world2();
+    const linked = shared.repository('linked');
+    const touched = path.join(shared.base, 'touched');
+    const watched = shared.preload(`import cp from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
+const append = fs.appendFileSync;
+const note = (text) => append(${JSON.stringify(touched)}, text + '\\n');
+const onShare = (value) => /Kaizen-Test/i.test(String(value));
+for (const name of Object.keys(fs).filter((key) => key.endsWith('Sync') && typeof fs[key] === 'function')) {
+  const real = fs[name];
+  fs[name] = Object.assign((first, ...rest) => {
+    if ((typeof first === 'string' || Buffer.isBuffer(first)) && onShare(first) && !/appendFile|writeFile/.test(name)) { note('fs.' + name); throw new Error('a share was read'); }
+    return real(first, ...rest);
+  }, real);
+}
+for (const name of ['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'execFileSync', 'fork']) {
+  const real = cp[name];
+  cp[name] = (...args) => {
+    const text = JSON.stringify([args[0], args[1], (args[2] ?? args[1])?.cwd]);
+    note('child ' + text);
+    if (onShare(text)) return { status: 1, stdout: '', stderr: '' };
+    if (args[2]?.cwd?.endsWith('linked') && args[1].includes('rev-parse')) return { status: 0, stdout: '//wsl.localhost/Kaizen-Test/y\\n', stderr: '' };
+    return real(...args);
+  };
+}
+syncBuiltinESMExports();`);
+    const share = '//wsl.localhost/Kaizen-Test/x';
+    const lines = [...committed(share), ...committed(shared.base, { command: `git -C ${share} commit -qm c` }), ...committed(linked.dir), ...committed(shared.dir)];
+    refused(shared.stop(lines, { preload: watched }), [changed('demo')], 'shares');
+    const records = fs.readFileSync(touched, 'utf8').split('\n').filter(Boolean);
+    assert.ok(records.some((record) => record.startsWith('child ') && record.includes('rev-parse')), 'the children are recorded');
+    assert.deepEqual(records.filter((record) => record.startsWith('fs.') || /Kaizen-Test/i.test(record)), []);
+  }
+
+  // A git that hangs: all the children of one Stop share 10 seconds, so each gets the time that is left. The clock of the hook
+  // is moved 8 seconds on by the first child, so that 2 seconds are left to wait for.
+  const hung = skillWorld(t);
+  const stuck = ['a', 'b', 'c'].map((name) => { const each = hung.repository(name); each.commit(2, { [`skills/${name}/SKILL.md`]: SKILL, ...casesOf(name) }); return each; });
+  const hangs = fakeGit(hung, `(args, options) => {
+    if (args.includes('rev-parse') && !globalThis.moved) { globalThis.moved = true; const now = Date.now; Date.now = () => now() + 8000; }
+    return args.includes('log') ? spawn(process.execPath, ['-e', 'Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60000)'], options) : undefined;
+  }`);
+  const started10 = Date.now();
+  const stopped = hung.stop(stuck.flatMap(({ dir }) => committed(dir)), { preload: hangs });
+  const took = Date.now() - started10;
+  ran(stopped);
+  assert.match(stopped.stderr, /^task-close-check: session rule skill-eval failed: git log failed in [^\n]*a \(ETIMEDOUT\)\r?\n$/);
+  // With no deadline for all of them, the three hung children take 5 seconds each, so the Stop takes 15 at least.
+  assert.ok(took < 15_000, `${took} ms`);
+  const waits = fs.readFileSync(path.join(hung.base, 'git-calls'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.ok(waits.filter((c) => c.args.includes('log')).every((c) => c.timeout > 0 && c.timeout <= 2000), JSON.stringify(waits.map((c) => c.timeout)));
 
   // A folder that is gone or is no repository holds no commit; one that fails leaves the others asked.
   const gone = world2();
