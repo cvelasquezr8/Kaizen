@@ -4,7 +4,7 @@
       "name": "Señales para aprender",
       "area": "Autoaprendizaje",
       "kind": "C",
-      "state": "records",
+      "state": "acts",
       "wave": 2,
       "due": "a CONFIRMED finding, an owner correction or a second fix is recorded",
       "quiet": "a task with no signal",
@@ -19,13 +19,14 @@
       "name": "Biblioteca de lecciones",
       "area": "Autoaprendizaje",
       "kind": "C",
-      "state": "extend",
+      "state": "records",
       "wave": 2,
       "due": "a lesson row names `kaizen:<file>`",
       "quiet": "a row that says `none` or `project:`",
       "proof": "the file exists and passes check-lessons",
       "forcedBy": "close hook runs check-lessons",
       "components": [
+        "hook:task-close-check",
         "check:check-lessons"
       ]
     },
@@ -33,13 +34,14 @@
       "name": "Prueba antes de adoptar",
       "area": "Autoaprendizaje",
       "kind": "C",
-      "state": "extend",
+      "state": "records",
       "wave": 2,
       "due": "a lesson is marked adopted",
       "quiet": "a lesson marked deferred or dropped",
       "proof": "probe result and control filled in the lesson",
       "forcedBy": "check-lessons refuses adopted without a probe",
       "components": [
+        "hook:task-close-check",
         "check:check-lessons"
       ]
     },
@@ -61,7 +63,7 @@
       "name": "Lección por tarea",
       "area": "Autoaprendizaje",
       "kind": "C",
-      "state": "records",
+      "state": "acts",
       "wave": 2,
       "due": "a task turns done",
       "quiet": "a task done before the start of the rule",
@@ -117,13 +119,14 @@
       "name": "Tokens y costo",
       "area": "Métricas",
       "kind": "C",
-      "state": "records",
+      "state": "acts",
       "wave": 2,
       "due": "a task turns done",
       "quiet": "a dropped task",
       "proof": "measure row with tokens and cost, or a reason",
       "forcedBy": "metrics rule of the close hook",
       "components": [
+        "hook:task-close-check",
         "tool:metrics"
       ]
     },
@@ -145,7 +148,7 @@
       "name": "Medición al cerrar",
       "area": "Métricas",
       "kind": "H",
-      "state": "extend",
+      "state": "acts",
       "wave": 2,
       "due": "a task turns done",
       "quiet": "a task still in progress",
@@ -160,7 +163,7 @@
       "name": "Datos completos por tarea",
       "area": "Métricas",
       "kind": "C",
-      "state": "records",
+      "state": "acts",
       "wave": 2,
       "due": "a task turns done",
       "quiet": "a session that never named the task",
@@ -255,6 +258,7 @@
       "proof": "the estimate vs actual line",
       "forcedBy": "printed by the close row itself",
       "components": [
+        "hook:task-close-check",
         "tool:metrics"
       ]
     },
