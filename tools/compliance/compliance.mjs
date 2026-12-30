@@ -620,6 +620,16 @@ function gateGaps(dir, found, row) {
   return out;
 }
 
+// Whether a model other than Codex made the second audit, which leaves no Codex log to record: no audit row names Codex,
+// and either an auditor holds the word critic, or two validator rows share a round, which is how a fallback that ran as a
+// validator agent is recorded. A panel row is no second auditor.
+function secondWithoutCodex(audits) {
+  if (audits.some((a) => /\bcodex\b/.test(a.auditor))) return false;
+  const validatorRounds = audits.filter((a) => a.auditor === 'validator').map((a) => a.round);
+  const twoInOneRound = new Set(validatorRounds).size < validatorRounds.length;
+  return twoInOneRound || audits.some((a) => /\bcritic\b/.test(a.auditor));
+}
+
 // Gaps of one done row: [{ check, detail }]. row: all the cells of the board row, joined.
 export function taskGaps(dir, id, validator, row, ledger, memory, root) {
   const gaps = [];
@@ -629,7 +639,8 @@ export function taskGaps(dir, id, validator, row, ledger, memory, root) {
   if (!/`[^`]+`/.test(validator)) gap('validator', 'the Validator cell holds no backtick-quoted command');
   const review = tierOf(dir, id, row, ledger);
   if (review.gap) gap('tier', review.gap);
-  // Only a verified low tier takes the validator alone; every other task also needs the codex report and row.
+  // Only a verified low tier takes the validator alone; every other task also needs the codex report and, unless another
+  // model made the second audit, the codex row.
   const needsCodex = review.tier !== 'low';
 
   const legacy = legacyReports(dir);
@@ -648,7 +659,7 @@ export function taskGaps(dir, id, validator, row, ledger, memory, root) {
   else if (!mine.some(hasEstimate)) gap('ledger', 'task row has no estimate');
   if (!has('tdd') && task?.type !== 'doc/method' && !marker('tdd')) gap('ledger', 'no tdd row');
   if (!has('audit')) gap('ledger', 'no audit row');
-  if (needsCodex && !has('codex')) gap('ledger', 'no codex row');
+  if (needsCodex && !has('codex') && !secondWithoutCodex(mine.filter((x) => x.kind === 'audit'))) gap('ledger', 'no codex row');
   if (!has('close')) gap('ledger', 'no close row');
 
   if (memory) {

@@ -91,6 +91,46 @@ test('no exemption: `codex: n/a` in the Validator cell does not exempt the codex
   assert.deepEqual(outLines(r), ['GAP T1 ledger: no codex row', `COMPLIANCE FAIL ${ITEM}: 1 tasks, 1 gaps`]);
 });
 
+// A second audit that another model made leaves no Codex run to record, so there is no codex row to ask for.
+const audited = (...audits) => [...everyRow('T1').filter((x) => x.kind !== 'audit' && x.kind !== 'codex'), ...audits.map(([auditor, round = 1]) => ({ ...ledgerRow.audit('T1'), auditor, round }))];
+const assertNoGap = (t, audits) => {
+  const r = check(world(t, { ledger: audited(...audits) }));
+  assert.equal(r.status, 0, `${JSON.stringify(audits)}: ${r.stdout}`);
+  assert.deepEqual(outLines(r), ['PASS T1', `COMPLIANCE OK ${ITEM}: 1 tasks`]);
+};
+const assertCodexGap = (t, audits) => {
+  const r = check(world(t, { ledger: audited(...audits) }));
+  assert.equal(r.status, 1, `${JSON.stringify(audits)}: ${r.stdout}`);
+  assert.deepEqual(outLines(r), ['GAP T1 ledger: no codex row', `COMPLIANCE FAIL ${ITEM}: 1 tasks, 1 gaps`]);
+};
+
+test('a critic audit row is a second auditor: no codex row is asked for', (t) => {
+  assertNoGap(t, [['validator'], ['critic']]);
+  assertNoGap(t, [['validator+opus-critic']]);
+});
+
+test('two validator rows of one round are a second auditor: no codex row is asked for', (t) => {
+  assertNoGap(t, [['validator'], ['validator']]);
+  assertNoGap(t, [['validator', 2], ['verifier'], ['validator', 2]]);
+});
+
+test('validator rows of different rounds are no second auditor: the codex row gap stays', (t) => {
+  assertCodexGap(t, [['validator', 1], ['validator', 2]]);
+});
+
+test('a validator alone, or beside rows that are no second auditor, keeps the codex row gap', (t) => {
+  assertCodexGap(t, [['validator']]);
+  assertCodexGap(t, [['validator'], ['panel']]);
+  assertCodexGap(t, [['validator'], ['verifier'], ['recheck', 2]]);
+});
+
+test('an audit row that names Codex keeps the codex row gap, whoever else audited', (t) => {
+  assertCodexGap(t, [['validator'], ['codex']]);
+  assertCodexGap(t, [['codex'], ['critic']]);
+  assertCodexGap(t, [['validator'], ['validator'], ['codex', 2]]);
+  assertCodexGap(t, [['validator+codex'], ['critic']]);
+});
+
 test('each ledger kind that is missing is its own gap line', (t) => {
   for (const kind of ['task', 'tdd', 'audit', 'close']) {
     const r = check(world(t, { ledger: everyRow('T1').filter((x) => x.kind !== kind) }));
