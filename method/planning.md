@@ -24,6 +24,7 @@ Workers read down to `## Log` and report which S# they covered. Auditors read th
 - Detail: `S#; worker; depends on Tn; risk <flag>; commit or RED/GREEN evidence`.
 - A task that no longer applies becomes `dropped`, reason in Detail. A side condition becomes a subtask row (`T3a`) with its own validator.
 - A `done` row without a validator is not done. Show the table to the owner at every transition.
+- `est <n> min` closes the planned part of a Detail: the commit and the result go after it, and do not change the plan (`plan-lint --digest`).
 
 ## Validators
 - Every task and subtask has one runnable command and one `Expected:` line, written before work starts.
@@ -35,6 +36,13 @@ Workers read down to `## Log` and report which S# they covered. Auditors read th
 
 ## Audit table
 Created with every new task table, in the same change (`templates/audit.md`). Rows are the last checks before delivery, each with a runnable validator and `Expected:`, per the header's delivery strategy (order, default rows, pointer row: the template). Publish only on the owner's order; with chained PRs one row per slice replaces the squash row.
+
+## Before approval
+`approve-work add` (`metrics estimate --record ... --quote` runs it) looks for these, and today only records what is missing (`tools/approve-work/README.md`):
+- Every plan: it passes `plan-lint --gate`; `--mode` says how tasks that can run together are split.
+- A plan of an item, also: the `Estimate:` line, `est <n> min` in every live row, and with three or more open tasks an order `tools/waves` can work out; Evidence that cites a file of the item, and the gap register; the owner's answers, dated and quoted.
+- Medium or high: the judge report, or its written skip (`method/plan-judge.md`).
+- Each high task with a command: a hidden test in the judge store, or `hidden test: planned` or `no hidden test: <reason>` in its Detail.
 
 ## Changing a plan
 - Append the change to the Log verbatim, with its date.

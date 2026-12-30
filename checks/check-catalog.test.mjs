@@ -379,6 +379,7 @@ test("the local-merge rule ships in log mode by its own entry", () => {
 test("the rows of the guards name the rules that only log", () => {
   assert.match(rowFor(catalogRows, "publish-guard").join(" "), /local-merge/);
   assert.match(rowFor(catalogRows, "commit-guard").join(" "), /`account`/);
+  assert.match(rowFor(catalogRows, "publish-guard").join(" "), /`suite`/);
 });
 
 const rowNamed = (file, name) => read(`catalog/${file}.md`).split(/\r?\n/).filter((l) => l.startsWith("|")).map((l) => trim(l).split(/\s\|\s/).map((c) => c.trim())).find((r) => r[0] === `\`${name}\``);

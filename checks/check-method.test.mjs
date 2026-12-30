@@ -561,3 +561,29 @@ test('lessons.md without the ladder of one project fails the decision phrases ch
   const r = run(root((d) => edit(d, 'method/lessons.md', (t) => t.replace(/The same three steps hold[^\r]*\r\n/, ''))));
   failsOnly(r, 'FAIL method/lessons.md | decision phrases present | The same three steps hold inside one project, for that project only');
 });
+
+// The rules that ask a plan, a launch, an edit or a push for its proof are told in the README of their guard, as rules
+// that record while they do not ship in enforce.
+test('plan and launch text: a README without one of the rules fails', () => {
+  const readme = 'hooks/quota-guard/README.md';
+  failsOnly(run(root((d) => edit(d, readme, (t) => t.replaceAll('`packet`', 'packet')))), `FAIL ${readme} | rule \`packet\` | not named`);
+  // the rules of approve-work come from the list of the hooks, so a new one is asked for with no change of the check
+  const added = run(root((d) => edit(d, 'hooks/lib/hook-rules.json', (t) => t.replace('"mode"]', '"mode", "teach-back"]'))));
+  failsOnly(added, 'FAIL tools/approve-work/README.md | rule `teach-back` | not named');
+});
+
+test('plan and launch text: a rule that only records and is said to block fails', () => {
+  const readme = 'hooks/publish-guard/README.md';
+  const blocks = (t) => t.replace(/^\| `suite` \|.*$/m, '| `suite` | a push of code to main with no green result of the suite is denied | a push of docs |');
+  failsOnly(run(root((d) => edit(d, readme, blocks))), `FAIL ${readme} | rule \`suite\` | only records, and its README says that it blocks`);
+  // the same words are true once the rule ships in enforce
+  const enforced = run(root((d) => {
+    edit(d, readme, blocks);
+    edit(d, 'hooks/guards.default.json', (t) => t.replace('"suite": "log"', '"suite": "enforce"'));
+  }));
+  assert.equal(enforced.code, 0, enforced.out);
+  // a rule that no line tells as one that records fails too
+  const silent = 'hooks/commit-guard/README.md';
+  const r = run(root((d) => edit(d, silent, (t) => t.replace(/^\| `lane` \|.*$/m, '| `lane` | a commit of the main thread with no lane line |'))));
+  failsOnly(r, `FAIL ${silent} | rule \`lane\` | only records, and its README does not say so`);
+});

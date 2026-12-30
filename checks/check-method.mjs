@@ -380,6 +380,66 @@ for (const abs of ['method', 'skills', 'catalog', 'checks'].flatMap((d) => walk(
 rec(stray.length === 0, 'context limit', 'no context threshold outside the limit line', stray.slice(0, 3).join(' || '));
 rec(limitLines === 1, LIMIT_FILE, 'exactly one "Context limit:" line', limitLines === 1 ? '' : `${limitLines} lines`);
 
+// ---- the rules that ask a plan, a launch, an edit or a push for its proof ----
+// Each one is in the README of its guard. While it does not ship in enforce, that README says it records, and the row
+// of the rule never says only that it blocks. A table row is read with the header of its table.
+const PROOF_RULES = [
+  // entry of guards.default.json, its README, its rules (null: hooks/lib/hook-rules.json names them)
+  ['approve-work', 'tools/approve-work/README.md', null],
+  ['quota-guard', 'hooks/quota-guard/README.md', ['task-row', 'challenge', 'packet']],
+  ['surface-guard', 'hooks/surface-guard/README.md', ['lane', 'main-code']],
+  ['commit-guard', 'hooks/commit-guard/README.md', ['lane']],
+  ['publish-guard', 'hooks/publish-guard/README.md', ['suite']],
+];
+const RECORDS = /\b(?:records?|recorded|logs?|logged)\b/i;
+const BLOCKS = /\b(?:den(?:y|ies|ied)|block(?:s|ed)?|stop(?:s|ped)?)\b/i;
+
+// The table rows, list items and paragraphs of a README.
+function units(text) {
+  const found = [];
+  let head = null, open = null;
+  for (const l of text.split(/\r?\n/)) {
+    if (l.startsWith('|')) {
+      open = null;
+      if (head === null) head = l;
+      else if (!/^\|[\s:|-]+$/.test(l)) found.push({ head, body: l });
+      continue;
+    }
+    head = null;
+    if (!l.trim()) open = null;
+    else if (open && !/^(?:#|\s*(?:[-*]|\d+\.)\s)/.test(l)) open.body += ` ${l}`;
+    else found.push(open = { head: '', body: l });
+  }
+  return found;
+}
+
+const readText = (file) => {
+  try { return fs.readFileSync(path.join(ROOT, file), 'utf8'); } catch { rec(false, file, 'readable'); return ''; }
+};
+const readJson = (file) => {
+  try { return JSON.parse(readText(file)); } catch { rec(false, file, 'readable JSON'); return {}; }
+};
+const shipped = readJson('hooks/guards.default.json').guards ?? {};
+const listed = readJson('hooks/lib/hook-rules.json');
+for (const [entry, file, rules] of PROOF_RULES) {
+  const found = units(readText(file));
+  for (const rule of rules ?? listed[entry] ?? []) {
+    const tick = `\`${rule}\``;
+    // A rule of a guard records first, so only its own entry counts; a listed rule with none takes the mode of the entry.
+    const mode = shipped[entry]?.rules?.[rule] ?? (rules ? undefined : shipped[entry]?.mode) ?? 'log';
+    const naming = found.filter((u) => u.body.includes(tick));
+    const rows = naming.filter((u) => u.body.startsWith(`| ${tick} |`));
+    let miss = '';
+    if (!naming.length) miss = 'not named';
+    else if (mode !== 'enforce') {
+      // A word in code ticks is a name, such as the column of a table, and claims nothing.
+      if ((rows.length ? rows : naming).some((u) => BLOCKS.test(u.body.replace(/`[^`]*`/g, '')) && !RECORDS.test(u.body))) miss = 'only records, and its README says that it blocks';
+      else if (!naming.some((u) => RECORDS.test(`${u.head} ${u.body}`))) miss = 'only records, and its README does not say so';
+    }
+    rec(!miss, file, `rule ${tick}`, miss);
+  }
+}
+
 console.log(out.join('\n'));
 console.log(`catalog excluded/replaced names parsed: ${EXCL.size}; CORE triggers parsed: ${Object.keys(coreTrig).length}`);
 console.log(fails === 0 ? 'METHOD OK' : `METHOD FAIL (${fails} failing checks)`);
