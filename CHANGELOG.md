@@ -14,6 +14,7 @@ Older entries: `changelog/2026-12-04.md` (2026-12-04), `changelog/2026-12-05.md`
 - **light form in a Change:** What: a Change from such a ticket carries one story line and its criteria in the short plan in chat, with no file and no gate run; the owner's OK to the plan confirms them. Why: a small fix should not need the full step.
 - **three gate rules for a story:** What: `plan-lint --gate` adds `criterion-no-validator`, `criterion-unsourced` and `story-no-criteria`, and `spec-no-validator` now reads a spec without its criterion lines. Plans with no story and no line that is, or looks like, a criterion are not affected. Why: nothing checked that each criterion has a source, a confirmation and a live task.
 - **verdict per criterion:** What: the auditors, the critic too, give a verdict per acceptance criterion; an `[assumed]` one binds like the others once confirmed. Why: a verdict per spec does not show which criterion is unmet.
+- **suite turn:** What: a full run of `tools/suite` takes its turn by itself, and a heavy call it keeps out is denied with the command that waits; `method/runtime.md` and the hub rules say it. Why: two suites could run at once, beside other heavy work.
 
 ## 2026-12-28
 - **metrics rule refuses:** the Stop hook now sends back a session that worked on a done task whose metrics rows are missing. `KAIZEN_METRICS_GATE=closer` is the fallback mode, which refuses only the session that closed the task, and `KAIZEN_METRICS_GATE=off` turns the rule off for one session.

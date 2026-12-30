@@ -10,6 +10,7 @@ Heavy work: test suites, builds, type checks, browser QA runners, and every suba
 3. Low: if it lists orphan candidates (node, test, build processes whose parent died), the orchestrator may run `node tools/memcheck/memcheck.mjs --kill <pid>,<pid>` for those listed orphans only; the tool revalidates each against the last listing (dead parent, same name, same start time) and refuses the rest. CORE already authorizes killing orphans, so no owner question is needed for them. Then measure again.
 4. Still low: do not start; follow the coordination line of the deny or LOW verdict. Never kill anything that is not a listed orphan (browser, containers, owner apps, a live worker) unless the owner says so.
 5. One test suite at a time. Worker checks and auditor checks run one after the other, never in parallel or in the background.
+   - A full suite takes its turn by itself: start it and it waits. Full means `node tools/suite/suite.mjs` with no `--only`. When a heavy call is denied for a suite, run the `--wait-suite` command of the denial in the background and repeat the call when it ends. Merge main before a full suite, because an older checkout does not know the turn. Light work goes on.
 
 ## Quota
 - Two usage windows exist: the 5-hour quota and the weekly quota.
