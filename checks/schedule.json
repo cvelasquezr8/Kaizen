@@ -6,5 +6,5 @@
   "F13": { "name": "weekly report", "every": "week", "graceHours": 24, "kind": "report", "state": "built" },
   "F14": { "name": "general report", "every": "week", "graceHours": 24, "kind": "report", "state": "built" },
   "F42": { "name": "surprise audit", "every": "week", "graceHours": 24, "kind": "report", "state": "built" },
-  "F06": { "name": "monthly review of rules", "every": "month", "graceHours": 24, "kind": "report", "state": "waits" }
+  "F06": { "name": "monthly review of rules, ask the owner keep or retire (tools/daily/rule-review.mjs)", "every": "month", "graceHours": 24, "limitSeconds": 300, "kind": "job", "state": "built", "command": ["tools/daily/rule-review.mjs", "list"] }
 }

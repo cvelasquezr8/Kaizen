@@ -113,6 +113,27 @@ node tools/daily/health-jobs.mjs doctor|liveness [--home <dir>]
 
 Test: `node --test tools/daily/health-jobs.test.mjs` (fake checks in a scratch checkout, scratch homes).
 
+## Rule review
+`rule-review.mjs` is the monthly review of rules (`F06`): a rule of a guard that has not fired in 60 days is put to the owner, who says keep or retire. The runner runs `list`; its `found` result makes the start line print the rules after the name of the function, which asks the question.
+
+```
+node tools/daily/rule-review.mjs list [--home <dir>]
+node tools/daily/rule-review.mjs answer <guard>/<rule> keep|retire --quote "<words of the owner>" [--home <dir>]
+```
+- Retiring a rule is never done here: it is its own task. `answer ... retire` only records the answer.
+- Guards: every folder of `hooks/` whose `<name>/<name>.mjs` calls `runGuard(`. Rules: the names in backticks in the first column of the first table of its README whose first header cell is `Rule`, written `<guard>/<rule>`. A guard with no such table is printed as `no rule table: <guard>`, counted in the summary and asks nothing.
+- History: the whole days since the first good line of `logs/guards.jsonl` of `.claude` and of `.claude-worker` of the home; the shorter of the two counts, since a rule may live in one profile only. A profile with no `kaizen` folder is not one; one with no log or an empty one has 0 days. Under 60 the list starts with `not enough history: <n> of 60 days`, asks nothing and is `ok`.
+- A good line is an object with a text `guard` and `rule` and a valid `time` at most 5 minutes ahead; any verdict means the rule fired. Other lines are counted as damaged in the summary.
+- Age of a rule: the committer date of the oldest version of the run of README versions that hold it, from HEAD back along the first parent, so what a merge brought in is dated at the merge. A rule that HEAD does not hold has age 0. A rule removed and put back is as old as its return.
+- One line per rule, the first that fits: `retire, waits for its own task`, `not enough history` (under 60 days in its table), `fired` (a line in the last 60 days), `keep` (answered keep less than 60 days ago), else `ask`, or `not asked` while the log is too short.
+- `keep` holds for 60 days; `retire` holds until the rule leaves its table. The last answer of a rule counts.
+- Result: `found` with the rules to ask in `named`, else `ok`; the summary has the counts only.
+- `failed`, never `ok`: a decision log, the answers file, `hooks/`, a guard script or a README cannot be read, the answers file has a damaged line, no guard is found, git cannot answer (also after 60 s) or has lost a version, or the clone is shallow.
+- `answer` writes the result of `F06` itself, worked out again, so a partial answer leaves `found` with what is left. Exit `0` recorded; `1` refused (a rule that is not being asked now, a review that cannot be made), or the answer or the result could not be written, or the new result is `failed`; `2` a wrong command line, no quote, a blank one, a placeholder `<...>` or a word other than `keep` or `retire`. A refusal and a `2` write nothing.
+- The answers are in `state/schedule/rule-review.jsonl` under `<home>/.claude/kaizen`, one `{ time, rule, answer, quote }` per line, appended. A damaged line is fixed by hand. The quote is printed nowhere and is in no result.
+
+Test: `node --test tools/daily/rule-review.test.mjs` (scratch checkouts with a git history of their own and scratch homes; the last tests run the shipped table, runner and start hook on a scratch home).
+
 ## Report results
 `report-results.mjs` writes the schedule results of the weekly report (`F13`), the general report (`F14`) and the surprise audit (`F42`) when they end. `metrics.mjs week` and `surprise-audit.mjs sample` load it, from the Kaizen checkout only; the results go to the state folder of the user home. The runner starts none of the three.
 

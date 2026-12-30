@@ -53,7 +53,7 @@ test('the shipped table holds the scheduled functions with their periods and lim
     F13: row('weekly report', 'week', 'report', 24),
     F14: row('general report', 'week', 'report', 24),
     F42: row('surprise audit', 'week', 'report', 24),
-    F06: row('monthly review of rules', 'month', 'report', 24),
+    F06: row('monthly review of rules, ask the owner keep or retire (tools/daily/rule-review.mjs)', 'month', 'job', 24, 300),
   });
   for (const e of Object.values(table)) assert.match(e.state, /^(waits|built)$/);
 });
