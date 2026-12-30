@@ -129,8 +129,8 @@ The guards catch common mistakes of a cooperative agent. They are not a sandbox:
 | Automatic context | Loads the latest handoff, status and log when a prompt names a work item (needs `KAIZEN_ITEMS_ROOT`). | Active |
 | Save reminder | Warns before context is lost while board changes are not saved to memory. | Active |
 | Persistent memory | Keeps decisions and findings between sessions, through [Engram](catalog/mcp.md). | Guided |
-| Session handoff and archive | Passes a task to a new session with its exact resume point. | Guided |
-| Memory backup and fallback | Backs up the memory store and checks that it restores, once a day from the first session, when you set a backup folder (`KAIZEN_ENGRAM_BACKUP_DIR`). A file-based fallback exists but is not proven in real use. | Active |
+| Session handoff and archive | Passes a task to a new session with its exact resume point. For a session with a work item, the close check only logs a handoff that is missing past the context or usage limit, and a session that wrote a handoff and is not archived (needs `KAIZEN_ITEMS_ROOT`). | Guided |
+| Memory backup and fallback | Backs up the memory store and checks that it restores, once a day from the first session, when you set a backup folder (`KAIZEN_ENGRAM_BACKUP_DIR`). A file-based fallback exists but is not proven in real use. The close check sends a session with a work item back to save there when a save got no answer from the memory server, or that server is listed as failed or is known not to be set up, and nothing was saved since. Once a save works, it sends the session back to carry the notes of the fallback over (needs `KAIZEN_ITEMS_ROOT`). | Active |
 | Topic docs | Writes one technical and one business document per topic. | Guided |
 
 ### Measurement and learning
@@ -139,8 +139,8 @@ The guards catch common mistakes of a cooperative agent. They are not a sandbox:
 | Task metrics | Records time, tokens, cost, findings and estimate against actual per task. The close check takes the last measure by itself when a closed task lacks only that. | Guided |
 | Reports | Builds the weekly, per-item and overall reports from recorded data. | Guided |
 | Estimate against actual | Prints how far a task was from its estimate when its close is recorded (needs `KAIZEN_ITEMS_ROOT`). | Active |
-| Lessons | Keeps what went wrong and the evidence that the fix helps, in [`lessons/`](lessons/README.md). | Guided |
-| Skill evaluation | Compares results with and without a skill. It makes paid model calls. | Guided |
+| Lessons | Keeps what went wrong and the evidence that the fix helps, in [`lessons/`](lessons/README.md). The close check sends a session with a work item back when a lesson it wrote there has no cue key, or repeats a key and names no next step (needs `KAIZEN_ITEMS_ROOT`). | Guided |
+| Skill evaluation | Compares results with and without a skill. It makes paid model calls. When a session with a work item commits a change to the `SKILL.md` of a skill that has cases, the close check sends it back to ask you whether to run it (needs `KAIZEN_ITEMS_ROOT`). | Guided |
 | Rule retirement | Once a month, from the first session of the day, looks for the guard rules that have not fired in 60 days and asks you to keep or retire each one. It retires nothing by itself. | Active |
 | Project hooks and skills | Keeps hooks, scripts and skills local to one project: once you add one ([`tools/project`](tools/project/README.md)), its hooks run by themselves there and its scripts and skills are listed to the session. | Active |
 
