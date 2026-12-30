@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 // One command for every check and every test file of a repository, each file in its own process: one at a time, or up to --jobs test
-// files at once. Before the first test file it waits for its turn in the machine-wide RAM queue (tools/memcheck/ramqueue.mjs), like
-// any other heavy work, and keeps the lease for all the test files: a new turn for each one spaces them by the admission grace and
-// puts each at the back of the queue. Before each later file the lease is given back, and a new turn awaited, when it is gone, its
-// session is paused, memory no longer covers the need or another session has waited too long; an older lease that goes on is renewed,
-// so it protects like a new one. A test file that fails is run once more, alone, after all first runs: passing then makes it a flake,
-// not a failure.
+// files at once. It waits for its turn in the machine-wide RAM queue (tools/memcheck/ramqueue.mjs), like any other heavy work, and
+// keeps the lease for all the test files: a new turn for each one spaces them by the admission grace and puts each at the back of the
+// queue. A full run (no --only) takes the suite turn of that queue before its first check and holds it to its end; a run with --only
+// takes an ordinary place before its first test file. Before each later file the lease is given back, and a new turn awaited, when it
+// is gone, its session is paused or memory no longer covers the need, and, with --only, when a full suite wants the machine or another
+// session has waited too long; an older lease that goes on is renewed, so it protects like a new one. A test file that fails is run once more, alone, after all first
+// runs: passing then makes it a flake, not a failure.
 // Usage: node suite.mjs [--root <dir>] [--only <glob>] [--list] [--timeout <seconds>] [--jobs <n>]
 // Exit: 0 no check and no test file failed (a flake alone included), 1 one failed, 2 bad arguments, a --test option in NODE_OPTIONS
 // or nothing to run.
@@ -13,12 +14,14 @@ import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { enqueue, keepLease, pollMs, ramMeasure, remove, sleep, tryAdmit } from '../memcheck/ramqueue.mjs';
+import { enqueue, keepLease, pollMs, ramMeasure, remove, renewSuite, suiteSince, tryAdmit, view } from '../memcheck/ramqueue.mjs';
+import { clean, liveRecords } from '../memcheck/turns.mjs';
 
 const USAGE = 'usage: node tools/suite/suite.mjs [--root <dir>] [--only <glob>] [--list] [--timeout <seconds>] [--jobs <n>]';
 const NEED_GB = 6; // one test run, as in memcheck
 const FILE_GB = 1; // for each further file that runs at the same time: several files with their children stay well under this
-const WAITER_LIMIT_MS = 60000; // another session waiting longer than this for its turn takes it before the next file
+const WAITER_LIMIT_MS = 60000; // another session waiting longer than this for its turn takes it before the next file, not in a full run
+const RENEW_MS = 5 * 60 * 1000; // a held suite turn is renewed this often; the queue ends one 40 min after its last renewal
 const DEFAULT_TIMEOUT_S = 1200;
 const MAX_TIMEOUT_S = 2147483; // the longest delay setTimeout can hold
 const WIN = process.platform === 'win32';
@@ -86,8 +89,10 @@ function killTree(child) {
 // itself. One handler ends them all: a handler of each would exit at once and leave the others alive.
 const children = new Set();
 const SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'];
+let suiteTicket = null; // the ticket of a full run, waiting or held: an interrupt gives it back
 function interrupt() {
   children.forEach(killTree);
+  if (suiteTicket) remove(suiteTicket);
   process.exit(130);
 }
 
@@ -105,9 +110,9 @@ function runNode(args, { root, timeout }) {
     children.add(child);
     let verdict; // the pending judgement of a run whose time is up
     const end = (how) => {
+      if (!children.delete(child)) return; // a failed start ends with an error and then closes
       clearTimeout(timer);
       clearImmediate(verdict);
-      children.delete(child);
       if (!children.size) SIGNALS.forEach((signal) => process.off(signal, interrupt));
       resolve({ ...how, timedOut, output });
     };
@@ -136,21 +141,56 @@ const reasonOf = (r, needGb) => ({
   memory: `memory is low (${r.reading?.freeGb} GB free, needs ${needGb} GB${r.reading?.reservedGb ? `, ${r.reading.reservedGb} GB reserved for new jobs` : ''})`,
   paused: 'the session coordinator paused this session',
   lost: 'the lease is no longer in the queue',
+  suite: 'suite turn taken by a full run', // a run with --only: a full run has its own line
   waiter: `another session has waited more than ${WAITER_LIMIT_MS / 1000} s`,
   gone: 'the waiting ticket was pruned, queuing again',
 }[r.why] ?? r.why);
 
+// The queue as it is now, or null when it cannot be read: a look only informs, and never stops the run.
+function look() {
+  try {
+    return view();
+  } catch {
+    return null;
+  }
+}
+
+// Who runs a full suite: the name of its session, else the start of the session id; a run with no session is named by its process.
+function suiteName({ session, hookPid }) {
+  if (!session) return `a terminal (pid ${hookPid})`;
+  let records = [];
+  try {
+    records = liveRecords();
+  } catch { /* the short id serves, and the wait goes on */ }
+  return records.find((r) => r.sessionId === session && r.name)?.name ?? clean(session).slice(0, 8);
+}
+
+// The line of a full run that waits for another: whose suite has the turn, or waits first, and how many go before this one, the held
+// one included: both as the refusal gave them.
+function suiteLine({ by, ahead }) {
+  const since = new Date(suiteSince(by)).toTimeString().slice(0, 5);
+  return `waiting for the full suite of ${suiteName(by)} in ${clean(by.cwd) || '-'}, since ${since}; ${ahead} ahead`;
+}
+
 // Waits, with no limit, until the RAM queue admits this file. Returns the ticket to remove when the file ends, or null when the queue
-// or the memory measurement fails: a broken queue never blocks work.
-function waitTurn(file, root, needGb) {
+// or the memory measurement fails: a broken queue never blocks work. A full run asks for the suite turn, and every later ticket of it
+// keeps the arrival of the first. The wait leaves the event loop free, so that an interrupt can give the turn back.
+async function waitTurn(turn, file, root) {
+  const { needGb } = turn;
   let ticket = null;
   let said = null;
   const give = () => { if (ticket) remove(ticket.id); return null; };
   for (;;) {
+    // a lease that could not be removed would keep this run out: it is tried again at each look
+    if (turn.stuck && remove(turn.stuck)) turn.stuck = null;
     let r;
     try {
       // the runner owns the ticket: when it dies, the queue drops it
-      ticket ??= enqueue({ session: process.env.CLAUDE_CODE_SESSION_ID, cwd: root, tool: 'Bash', command: 'node --test', needGb, ownerPid: process.pid });
+      ticket ??= enqueue({ session: process.env.CLAUDE_CODE_SESSION_ID, cwd: root, tool: 'Bash', command: 'node --test', needGb, ownerPid: process.pid, suite: turn.suite, arrivedAt: turn.arrivedAt });
+      if (turn.suite) {
+        turn.arrivedAt ??= ticket.enqueuedAt;
+        suiteTicket = ticket.id;
+      }
       r = tryAdmit(ticket.id);
     } catch (e) {
       if (!ticket || !/ticket is gone/.test(e.message)) {
@@ -164,37 +204,79 @@ function waitTurn(file, root, needGb) {
       console.log(`memory measurement failed, running ${file} anyway: ${r.error.message}`);
       return give();
     }
+    // said once for each reason; the line of a suite in the way again whenever it changes
+    const line = turn.suite && r.why === 'suite' ? suiteLine(r) : null;
     if (r.why === 'gone' || r.why === 'paused') ticket = null; // the queue removed it
-    if (r.why !== said) console.log(`waiting ${file}: ${reasonOf(r, needGb)}`);
-    said = r.why;
-    sleep(pollMs());
+    if ((line ?? r.why) !== said) console.log(line ?? `waiting ${file}: ${reasonOf(r, needGb)}`);
+    said = line ?? r.why;
+    await new Promise((next) => setTimeout(next, pollMs()));
   }
 }
 
 // Why the lease may no longer serve the next file, as reasonOf reads it, or null when it may. A check that cannot be made never
-// blocks work: the file runs under the lease already held.
-function lostTurn(id, file, needGb) {
+// blocks work: the file runs under the lease already held. A full run gives its turn to no waiter.
+function lostTurn({ lease, needGb, suite }, file) {
   let failed = 'memory measurement failed';
   try {
     const reading = ramMeasure(needGb); // first: everything else is judged after it, in one step
     failed = 'RAM queue unavailable';
-    return keepLease(id, reading, { waiterLimitMs: WAITER_LIMIT_MS });
+    return keepLease(lease, reading, suite ? {} : { waiterLimitMs: WAITER_LIMIT_MS });
   } catch (e) {
     console.log(`${failed}, running ${file} anyway: ${e.message}`);
     return null;
   }
 }
 
+// The test switch of the queue: a shorter renewal interval.
+const renewMs = () => (process.env.KAIZEN_GUARD_TEST === '1' && /^[1-9]\d*$/.test(process.env.KAIZEN_SUITE_RENEW_MS ?? '') ? Number(process.env.KAIZEN_SUITE_RENEW_MS) : RENEW_MS);
+
+// Tells the queue that this suite still runs. It is called by a timer, so it never throws; a renewal that fails, or finds no ticket,
+// is said. Each of the two is said once, and neither hides the other.
+function renew(turn) {
+  let lost;
+  let flag;
+  try {
+    if (renewSuite(turn.lease)) return;
+    flag = 'saidNoTicket';
+    lost = 'the suite turn is no longer in the queue: another suite can start beside this one';
+  } catch (e) {
+    flag = 'saidNoQueue';
+    lost = `RAM queue unavailable, the suite turn is not renewed: ${e.message}`;
+  }
+  if (!turn[flag]) console.log(lost);
+  turn[flag] = true;
+}
+
+// Gives the lease back, if one is held, and ends its renewal.
+function giveBack(turn) {
+  clearInterval(turn.renewal);
+  if (turn.lease && !remove(turn.lease)) turn.stuck = turn.lease;
+  turn.lease = null;
+}
+
+// Notes the leases of others that a full run sees, so that its last lines can say whether it had the machine to itself.
+function noteOthers(turn) {
+  const seen = look();
+  if (!seen) return;
+  turn.looked = true;
+  for (const t of seen.held) if (t.id !== turn.lease) turn.others.add(t.id);
+}
+
 // Sets turn.lease to the lease the next file runs under: the one held while it may still serve, else a new turn. Null as from waitTurn.
-// A new turn is asked for only once the running files have ended: waitTurn sleeps without giving up the thread, which would hold back
-// their output and their time limits, and the lease covers them until then.
+// A turn asked for with nothing run since (turn.fresh) is not looked at again. A new turn is asked for only once the running files
+// have ended: the lease covers them until then.
 async function takeTurn(turn, file, root, running) {
-  const lost = turn.lease ? lostTurn(turn.lease, file, turn.needGb) : null;
-  if (turn.lease && !lost) return;
-  if (lost) console.log(`new turn for ${file}: ${reasonOf(lost, turn.needGb)}`);
-  await Promise.all(running);
-  if (turn.lease) remove(turn.lease);
-  turn.lease = waitTurn(file, root, turn.needGb);
+  if (turn.fresh) return;
+  const lost = turn.lease ? lostTurn(turn, file) : null;
+  if (!turn.lease || lost) {
+    if (lost) console.log(`new turn for ${file}: ${reasonOf(lost, turn.needGb)}`);
+    if (lost && turn.suite) noteOthers(turn); // what takes the turn away may be gone at the next look
+    await Promise.all(running);
+    giveBack(turn);
+    turn.lease = await waitTurn(turn, file, root);
+    if (turn.lease && turn.suite) turn.renewal = setInterval(() => renew(turn), renewMs()).unref();
+  }
+  if (turn.suite) noteOthers(turn);
 }
 
 const seconds = (since) => `${((Date.now() - since) / 1000).toFixed(1)}s`;
@@ -254,6 +336,8 @@ async function runTests(files, jobs, opts, turn) {
       if (!passed) failed.push(file);
     });
     running.add(run);
+    run.catch(() => {}); // awaited later: a start that throws meanwhile must reach the cleanup, not end the process
+    turn.fresh = false;
   }
   await Promise.all(running);
   return failed;
@@ -293,7 +377,6 @@ async function main(argv) {
   const started = Date.now();
   const opts = { root, timeout: args.timeout };
   const verdicts = [];
-  for (const file of checks) verdicts.push(await runCheck(file, opts));
   const failed = [];
   const flaky = [];
   // Largest first when files share the time: size stands in for duration, needs no stored times, and on measured times ends within
@@ -307,8 +390,18 @@ async function main(argv) {
     }
   };
   const order = args.jobs > 1 ? [...tests].sort((a, b) => size(b) - size(a)) : tests;
-  const turn = { lease: null, needGb: NEED_GB + FILE_GB * (Math.min(args.jobs, tests.length) - 1) };
+  const turn = { suite: !only.length, lease: null, needGb: NEED_GB + FILE_GB * (Math.max(1, Math.min(args.jobs, tests.length)) - 1), others: new Set() };
   try {
+    if (turn.suite) {
+      // for the whole run, not only while a file runs: the turn is also held, or awaited, between files
+      SIGNALS.forEach((signal) => process.on(signal, interrupt));
+      await takeTurn(turn, 'the full suite', root, []);
+      turn.fresh = true;
+    }
+    for (const file of checks) {
+      verdicts.push(await runCheck(file, opts));
+      turn.fresh = false;
+    }
     const failedOnce = await runTests(order, args.jobs, opts, turn);
     for (const file of failedOnce.sort()) {
       console.log(`rerun ${file}`);
@@ -316,7 +409,8 @@ async function main(argv) {
       (again.length ? failed : flaky).push(file);
     }
   } finally {
-    if (turn.lease) remove(turn.lease);
+    children.forEach(killTree); // none runs after a normal end; after an error, no file may go on without the turn
+    giveBack(turn);
   }
 
   const count = (verdict) => verdicts.filter((v) => v === verdict).length;
@@ -324,6 +418,7 @@ async function main(argv) {
   console.log(`files ${tests.length}`);
   console.log(counted('fail', failed));
   console.log(counted('flaky', flaky));
+  if (turn.suite) console.log(`shared ${turn.looked ? turn.others.size : '?'}`);
   console.log(`time ${seconds(started)}`);
   return count('fail') || failed.length ? 1 : 0;
 }
