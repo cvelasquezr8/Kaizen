@@ -92,7 +92,7 @@ flowchart LR
 | Risk tier | Computes how much review a change needs. | Guided |
 | Evidence packet | Gives every auditor the same file with the specs, the command output and the diff. | Guided |
 | Independent audits | Runs the validator, the second model (Codex, or a Claude critic when Codex is unavailable) and the risk panel. | Guided |
-| Close check | When a session stops, reports a closed task that lacks its audit reports or its memory save. | Active |
+| Close check | When a session stops, reports a closed task that lacks its audit reports or its memory save, and sends the session back when a done task it worked on lacks its estimate, audit, lesson or measure. | Active |
 | Finding verification | Confirms or refutes serious findings, then allows a limited round of corrections and a recheck. | Guided |
 | Hidden tests | Scores a worker against tests it is not meant to see. | Guided |
 | Full suite | Runs every check and test of the repository and tells a flaky test from a broken one. Two full runs normally go one after the other. | Guided |
@@ -129,7 +129,7 @@ The guards catch common mistakes of a cooperative agent. They are not a sandbox:
 | Save reminder | Warns before context is lost while board changes are not saved to memory. | Active |
 | Persistent memory | Keeps decisions and findings between sessions, through [Engram](catalog/mcp.md). | Guided |
 | Session handoff and archive | Passes a task to a new session with its exact resume point. | Guided |
-| Memory backup and fallback | Backs up the memory store and checks that it restores. A file-based fallback exists but is not proven in real use. | Guided |
+| Memory backup and fallback | Backs up the memory store and checks that it restores, once a day from the first session, when you set a backup folder (`KAIZEN_ENGRAM_BACKUP_DIR`). A file-based fallback exists but is not proven in real use. | Active |
 | Topic docs | Writes one technical and one business document per topic. | Guided |
 
 ### Measurement and learning
@@ -148,8 +148,8 @@ The guards catch common mistakes of a cooperative agent. They are not a sandbox:
 | --- | --- | --- |
 | Installer | Shows its plan first, backs up your files, and can uninstall. | Guided |
 | Private overlay | Adds your own private rules to an install without putting them in this repository. | Guided |
-| Doctor | Checks each installed part and names what is broken or missing. Runs at the end of an install, then when you ask. | Guided |
-| Liveness check | Finds installed parts that failed or left no trace of use in the last days. | Guided |
+| Doctor | Checks each installed part and names what is broken or missing. Runs at the end of an install, once a day from the first session, and when you ask. | Active |
+| Liveness check | Finds installed parts that failed or left no trace of use in the last days. Runs once a day from the first session, and when you ask. | Active |
 | Progress row | Shows the progress of the current work item above the prompt (needs the folder of your work items). | Active |
 | Codex and OpenCode support | Brings the method to other coding agents. | Planned |
 
