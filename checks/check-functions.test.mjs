@@ -116,6 +116,19 @@ test('an empty components list passes in a function that extends, builds or wait
   for (const state of ['extend', 'build', 'waits']) passes(check({ functions: withChange((c) => { c.functions.F03.state = state; }) }));
 });
 
+test('a covered function is a known state and needs no components', () => {
+  passes(check({ functions: withChange((c) => { c.functions.F03.state = 'covered'; }) }));
+});
+
+test('the shipped daily sweep is covered by a task outside Kaizen, and keeps its tool for the sweep by hand', () => {
+  const { F57 } = JSON.parse(fs.readFileSync(path.join(REPO, 'checks', 'functions.json'), 'utf8')).functions;
+  assert.deepEqual(F57, {
+    name: 'Limpieza de sobrantes', area: 'Trabajo en paralelo', kind: 'P', state: 'covered', wave: 4,
+    due: 'once a day', quiet: 'a file created or changed in the last 3 days', proof: 'the line of the day in the log of that task',
+    forcedBy: 'a daily cleanup task of Windows, outside Kaizen', components: ['tool:scratch-ledger'],
+  });
+});
+
 test('a component listed in two functions passes', () => {
   passes(check({ functions: withChange((c) => { c.functions.F03.components = ['tool:a']; }) }));
 });

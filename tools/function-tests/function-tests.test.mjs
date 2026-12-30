@@ -86,6 +86,22 @@ test('a function that waits is printed as waits and is not counted', async (t) =
   assert.deepEqual(await runFunctions(['F01', 'F02'], k.options), { code: 0, passed: 3, total: 3, lines: [...three('F01'), 'waits F02', 'CASES 3/3'] });
 });
 
+test('a function that is covered is printed as covered, is not counted and its cases are not run', async (t) => {
+  const k = kit(t, {
+    hooks: { guard: GUARD },
+    events: BASH,
+    cases: { one: { F01: ENTRY(), F02: (at) => ENTRY(`files: () => fs.writeFileSync(${json(at('ran'))}, 'x'),`) } },
+    contract: { F02: { state: 'covered' }, F03: { state: 'covered' } },
+  });
+  assert.deepEqual(await runFunctions(['F01', 'F02', 'F03'], k.options), { code: 0, passed: 3, total: 3, lines: [...three('F01'), 'covered F02', 'covered F03', 'CASES 3/3'] });
+  assert.equal(fs.existsSync(k.at('ran')), false, 'a case of a covered function ran');
+});
+
+test('a wave whose only functions are covered or waiting passes with no case', async (t) => {
+  const k = kit(t, { contract: { F01: { state: 'covered', wave: 4 }, F02: { state: 'waits', wave: 4 } } });
+  assert.deepEqual(await main(['--wave', '4'], k.options), { code: 0, passed: 0, total: 0, lines: ['covered F01', 'waits F02', 'CASES 0/0'] });
+});
+
 test('a due case whose proof is missing names the function and exits 1, and no scratch folder stays', async (t) => {
   const k = kit(t, {
     hooks: { guard: '' },

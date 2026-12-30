@@ -25,7 +25,7 @@ const CONTRACT = 'checks/functions.json';
 const MAP = 'checks/liveness-triggers.json';
 const IDS = Array.from({ length: 71 }, (_, i) => `F${String(i + 1).padStart(2, '0')}`);
 const KINDS = ['H', 'B', 'C', 'P', 'X'];
-const STATES = ['acts', 'records', 'extend', 'build', 'waits'];
+const STATES = ['acts', 'records', 'extend', 'build', 'waits', 'covered'];
 const NEED_COMPONENTS = ['acts', 'records'];
 const TEXTS = ['name', 'area', 'kind', 'state', 'due', 'quiet', 'proof', 'forcedBy'];
 
