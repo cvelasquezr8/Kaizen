@@ -38,14 +38,38 @@ const recent = (now, then) => then !== undefined && days(now, then) < NEED_DAYS;
 const parse = (line) => { try { return JSON.parse(line); } catch { return null; } };
 const answersFile = (home) => path.join(stateDir(home), 'rule-review.jsonl');
 
+// Words of the owner: without the spaces and quotation marks around them they hold a letter or a digit, and are not the
+// `<...>` of a command that was run as it is printed.
+function hasWords(quote) {
+  const text = quote.replace(/^[\s\p{Quotation_Mark}]+|[\s\p{Quotation_Mark}]+$/gu, '');
+  return /[\p{L}\p{N}]/u.test(text) && !/^<.*>$/s.test(text);
+}
+
+// The moment a line of the log or of the answers gives, or NaN when its time is not the ISO form of that moment: Date.parse
+// takes 30 February for 2 March.
+function momentOf(time) {
+  const at = Date.parse(time);
+  return Number.isFinite(at) && new Date(at).toISOString() === time ? at : NaN;
+}
+
+// Returns when nothing is at the path of a file that could not be opened. A link that leads nowhere is something.
+function absent(file, what, e) {
+  if (e.code !== 'ENOENT') throw unreadable(what, e);
+  try { fs.lstatSync(file); } catch (again) {
+    if (again.code === 'ENOENT') return;
+    throw unreadable(what, again);
+  }
+  throw unreadable(what, e);
+}
+
 // Calls `use` with each line of a file, read in pieces: the log grows without a limit. A missing file has no line.
 function eachLine(file, what, use) {
   let fd;
   try {
     fd = fs.openSync(file, 'r');
   } catch (e) {
-    if (e.code === 'ENOENT') return;
-    throw unreadable(what, e);
+    absent(file, what, e);
+    return;
   }
   try {
     const buffer = Buffer.alloc(65536);
@@ -80,7 +104,7 @@ function readLogs(home, now) {
     eachLine(path.join(folder, 'logs', 'guards.jsonl'), what, (line) => {
       if (!line.trim()) return;
       const entry = parse(line);
-      const at = typeof entry?.time === 'string' ? Date.parse(entry.time) : NaN;
+      const at = momentOf(entry?.time);
       if (typeof entry?.guard !== 'string' || typeof entry.rule !== 'string' || !(at - now <= FUTURE)) {
         damaged++;
         return;
@@ -99,15 +123,16 @@ function readLogs(home, now) {
 // review: an answer of the owner is never dropped in silence.
 function readAnswers(home, now) {
   let text = '';
-  try { text = fs.readFileSync(answersFile(home), 'utf8'); } catch (e) {
-    if (e.code !== 'ENOENT') throw unreadable('the answers file', e);
-  }
+  const file = answersFile(home);
+  try { text = fs.readFileSync(file, 'utf8'); } catch (e) { absent(file, 'the answers file', e); }
   const last = new Map();
   for (const line of text.split('\n')) {
     if (!line.trim()) continue;
     const a = parse(line);
-    const at = typeof a?.time === 'string' ? Date.parse(a.time) : NaN;
-    if (typeof a?.rule !== 'string' || !WORDS.includes(a.answer) || typeof a.quote !== 'string' || !a.quote.trim() || !(at - now <= FUTURE)) {
+    const at = momentOf(a?.time);
+    // A rule is `<guard>/<rule>`: an answer for anything else would be ignored in silence.
+    if (typeof a?.rule !== 'string' || !/^[^/]+\/./.test(a.rule) || !WORDS.includes(a.answer) || typeof a.quote !== 'string' || !hasWords(a.quote)
+      || !(at - now <= FUTURE)) {
       throw new Failed('the answers file has a damaged line');
     }
     last.set(a.rule, { word: a.answer, at });
@@ -115,13 +140,14 @@ function readAnswers(home, now) {
   return { last, cut: text !== '' && !text.endsWith('\n') };
 }
 
-// The guards: every folder of hooks/ whose own script calls runGuard.
+// The guards: every folder of hooks/ whose own script calls runGuard. A call starts its line, so a comment is none.
+const CALL = /^\s*(?:await\s+)?runGuard\s*\(/m;
 function guards(checkout) {
   const hooks = path.join(checkout, 'hooks');
   let names;
   try { names = fs.readdirSync(hooks).sort(); } catch (e) { throw new Failed(`the hooks folder cannot be listed (${codeOf(e)})`); }
   const found = names.filter((name) => {
-    try { return fs.readFileSync(path.join(hooks, name, `${name}.mjs`), 'utf8').includes('runGuard('); } catch (e) {
+    try { return CALL.test(fs.readFileSync(path.join(hooks, name, `${name}.mjs`), 'utf8')); } catch (e) {
       if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return false;
       throw unreadable(`the script of the guard ${name}`, e);
     }
@@ -137,10 +163,24 @@ function readme(checkout, guard) {
   }
 }
 
+// The lines with every fenced block left empty: what is in one is an example.
+function unfenced(lines) {
+  let fence;
+  return lines.map((line) => {
+    // Backticks with more backticks further on are words in backticks, not a fence.
+    const [, mark, rest] = /^\s*(`{3,}(?!.*`)|~{3,})(.*)$/.exec(line) ?? [];
+    if (fence === undefined) {
+      if (!mark) return line;
+      fence = mark;
+    } else if (mark?.startsWith(fence) && !rest.trim()) fence = undefined;
+    return '';
+  });
+}
+
 // The rules of the first table whose first header cell is `Rule`: every name in backticks of its first column. null when
 // there is no such table.
 function ruleTable(text) {
-  const lines = text.split(/\r?\n/);
+  const lines = unfenced(text.split(/\r?\n/));
   // A pipe with a backslash is a part of the cell.
   const cell = (line) => /^\|((?:\\.|[^\\|])*)/.exec(line)?.[1].trim();
   const header = lines.findIndex((line, i) => cell(line) === 'Rule' && !lines[i - 1]?.startsWith('|'));
@@ -152,19 +192,23 @@ function ruleTable(text) {
   return [...rules];
 }
 
-function git(checkout, args, input) {
+// `asked` says which question of this script git did not answer: never a word of git.
+const noAnswer = (asked, how) => new Failed(`git cannot answer: ${asked} (${how})`);
+function git(checkout, asked, args, input) {
   // The variables of git that name a repository would send it elsewhere; the settings stay.
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_(?!CONFIG)/i.test(key)));
   const r = spawnSync('git', ['-C', checkout, ...args], { cwd: checkout, env, input, maxBuffer: GIT_OUTPUT, timeout: GIT_LIMIT_MS, windowsHide: true });
-  if (r.error || r.status !== 0) throw new Failed(`git cannot answer (${r.error?.code ?? (r.signal ? `signal ${r.signal}` : `exit ${r.status}`)})`);
+  if (r.error || r.status !== 0) throw noAnswer(asked, r.error?.code ?? (r.signal ? `signal ${r.signal}` : `exit ${r.status}`));
   return r.stdout;
 }
 
-// The versions of a file on the line of HEAD, newest first: { at, rules }. A merge is one version, dated when it was made, so
+// The versions of the README of a guard on the line of HEAD, newest first: { at, rules }. A merge is one version, dated when it was made, so
 // the history of the branch it brought in does not break the run of a rule. Two calls of git, however many versions.
-function versions(checkout, file) {
+function versions(checkout, guard) {
+  const file = `hooks/${guard}/README.md`;
+  const of = `of the README of the guard ${guard}`;
   // Every setting that changes what log prints is set here.
-  const log = git(checkout, ['-c', 'log.follow=false', 'log', '--first-parent', '--diff-merges=first-parent', '--root', '--no-renames',
+  const log = git(checkout, `the history ${of}`, ['-c', 'log.follow=false', 'log', '--first-parent', '--diff-merges=first-parent', '--root', '--no-renames',
     '--no-show-signature', '--raw', '--no-abbrev', '--format=commit %ct', 'HEAD', '--', file]).toString('utf8');
   const found = [];
   let at;
@@ -176,12 +220,13 @@ function versions(checkout, file) {
   const blobs = [...new Set(found.map((v) => v.blob).filter((b) => !/^0+$/.test(b)))];
   const rules = new Map();
   if (blobs.length) {
-    const out = git(checkout, ['cat-file', '--batch'], blobs.map((b) => `${b}\n`).join(''));
+    const asked = `the versions ${of}`;
+    const out = git(checkout, asked, ['cat-file', '--batch'], blobs.map((b) => `${b}\n`).join(''));
     let from = 0;
     for (const blob of blobs) {
       const end = out.indexOf('\n', from);
       const size = Number(/^\w+ blob (\d+)$/.exec(out.toString('utf8', from, end))?.[1] ?? NaN);
-      if (end < 0 || !(end + 1 + size <= out.length)) throw new Failed('git cannot answer (a version of a README is missing)');
+      if (end < 0 || !(end + 1 + size <= out.length)) throw noAnswer(asked, 'a version is missing');
       rules.set(blob, ruleTable(out.toString('utf8', end + 1, end + 1 + size)));
       from = end + 1 + size + 1;
     }
@@ -206,7 +251,8 @@ function review({ home, checkout, now }) {
   const answers = readAnswers(home, now);
   const names = guards(checkout);
   // A shallow clone has no history past its cut, so every rule would look as old as that.
-  if (git(checkout, ['rev-parse', '--is-shallow-repository']).toString().trim() !== 'false') throw new Failed('the checkout is a shallow clone');
+  const shallow = git(checkout, 'the shallow check', ['rev-parse', '--is-shallow-repository']).toString().trim();
+  if (shallow !== 'false') throw new Failed('the checkout is a shallow clone');
   const short = history < NEED_DAYS ? `not enough history: ${history} of ${NEED_DAYS} days` : null;
   const lines = short ? [short] : [];
   const asked = [];
@@ -219,7 +265,7 @@ function review({ home, checkout, now }) {
       lines.push(`no rule table: ${guard}`);
       continue;
     }
-    const past = versions(checkout, `hooks/${guard}/README.md`);
+    const past = versions(checkout, guard);
     for (const name of table) {
       rules++;
       const rule = `${guard}/${name}`;
@@ -248,6 +294,23 @@ function attempt(where) {
   }
 }
 
+function answersSize(home) {
+  try { return fs.statSync(answersFile(home)).size; } catch (e) { throw unreadable('the size of the answers file', e); }
+}
+
+// Writes the result of the review as it is now. Another answer may be given meanwhile, and whoever writes last has to have
+// read it: the review is made and written again while the answers file has another size than before it.
+function settle(where, at) {
+  let result;
+  let size;
+  do {
+    size = answersSize(where.home);
+    ({ result } = attempt(where));
+    writeResult(where.home, { schema: 1, id: 'F06', at, ...result });
+  } while (answersSize(where.home) !== size);
+  return result;
+}
+
 // Records one answer of a rule that is being asked, then writes the result of the review as it is now.
 function record(where, rule, word, quote, { say, warn }) {
   const before = attempt(where);
@@ -269,11 +332,11 @@ function record(where, rule, word, quote, { say, warn }) {
     return 1;
   }
   say(word === 'retire' ? `recorded: retire ${rule}. Retiring the rule is its own task: nothing was removed.` : `recorded: keep ${rule}, for ${NEED_DAYS} days`);
-  const { result } = attempt(where);
+  let result;
   try {
-    writeResult(home, { schema: 1, id: 'F06', at, ...result });
+    result = settle(where, at);
   } catch (e) {
-    warn(`the answer is recorded, but the result of F06 was not written (${codeOf(e)})`);
+    warn(`the answer is recorded, but the result of F06 ${e instanceof Failed ? `could not be checked: ${e.message}` : `was not written (${codeOf(e)})`}`);
     return 1;
   }
   say(`F06 ${result.status}: ${result.summary}`);
@@ -307,9 +370,8 @@ export function main(argv, { now = Date.now(), checkout = CHECKOUT, say = consol
   }
   const [rule, word] = words;
   const quote = options['--quote'];
-  if (command !== 'answer' || words.length !== 2 || !WORDS.includes(word) || !quote?.trim()) return usage();
-  // Run as it is printed somewhere, the placeholder would record words nobody said.
-  if (/^<.*>$/s.test(quote.trim())) return usage('--quote is still the placeholder: give the words of the owner');
+  if (command !== 'answer' || words.length !== 2 || !WORDS.includes(word) || quote === undefined) return usage();
+  if (!hasWords(quote)) return usage('--quote holds no words of the owner: give what he said, not a placeholder');
   return record(where, rule, word, quote, { say, warn });
 }
 

@@ -1,7 +1,7 @@
 // The monthly review of rules. Each test has a scratch checkout with a git history of its own and a scratch home; only the
 // two tests at the end run the shipped table, runner and start hook of this checkout, on a scratch home too.
 import assert from 'node:assert/strict';
-import cp, { spawnSync } from 'node:child_process';
+import cp, { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
@@ -113,6 +113,12 @@ function breaking(t, object, method, when, error = { code: 'EPERM' }) {
   });
 }
 const ends = (tail) => (file) => String(file).replace(/\\/g, '/').endsWith(tail);
+const ASKED = {
+  'rev-parse': 'the shallow check',
+  log: 'the history of the README of the guard alpha-guard',
+  'cat-file': 'the versions of the README of the guard alpha-guard',
+};
+const gitFailed = (command, how) => `git cannot answer: ${ASKED[command]} (${how})`;
 const failedWith = (w, summary, options) => {
   const r = w.list(options);
   assert.deepEqual([r.status, r.summary, r.named, r.artifact], ['failed', summary, [], null]);
@@ -541,9 +547,9 @@ test('a folder that is no repository and a repository with no commit are failed'
   w.history();
   const bare = path.join(w.root, 'bare');
   fs.cpSync(path.join(w.checkout, 'hooks'), path.join(bare, 'hooks'), { recursive: true });
-  failedWith(w, 'git cannot answer (exit 128)', { checkout: bare });
+  failedWith(w, gitFailed('rev-parse', 'exit 128'), { checkout: bare });
   assert.equal(spawnSync('git', ['-C', bare, 'init', '-q']).status, 0);
-  failedWith(w, 'git cannot answer (exit 128)', { checkout: bare });
+  failedWith(w, gitFailed('log', 'exit 128'), { checkout: bare });
 });
 
 test('a git that cannot start, ends by a signal or fails in its log is failed', (t) => {
@@ -560,14 +566,14 @@ test('a git that cannot start, ends by a signal or fails in its log is failed', 
   });
   for (const command of ['rev-parse', 'log', 'cat-file']) {
     answerWith(command, { error: { code: 'ENOENT' }, status: null, stdout: null });
-    failedWith(w, 'git cannot answer (ENOENT)');
+    failedWith(w, gitFailed(command, 'ENOENT'));
     answerWith(command, { status: null, signal: 'SIGTERM', stdout: Buffer.alloc(0) });
-    failedWith(w, 'git cannot answer (signal SIGTERM)');
+    failedWith(w, gitFailed(command, 'signal SIGTERM'));
     answerWith(command, { status: 1, stdout: Buffer.from('words of git') });
-    failedWith(w, 'git cannot answer (exit 1)');
+    failedWith(w, gitFailed(command, 'exit 1'));
   }
   answerWith('cat-file', { status: 0, stdout: Buffer.from('cut') });
-  failedWith(w, 'git cannot answer (a version of a README is missing)');
+  failedWith(w, gitFailed('cat-file', 'a version is missing'));
 });
 
 test('a version that git no longer holds is failed, never a young rule', () => {
@@ -576,7 +582,7 @@ test('a version that git no longer holds is failed, never a young rule', () => {
   w.commit({ 'hooks/alpha-guard/README.md': table('`one`', '`two`') }, 100);
   w.history();
   fs.rmSync(path.join(w.checkout, '.git', 'objects', old.slice(0, 2), old.slice(2)), { force: true });
-  failedWith(w, 'git cannot answer (a version of a README is missing)');
+  failedWith(w, gitFailed('cat-file', 'a version is missing'));
 });
 
 test('a shallow clone is failed', () => {
@@ -623,6 +629,166 @@ test('a review that fails after the answer was recorded writes a failed result',
   assert.equal(r.code, 1);
   assert.equal(w.answers().length, 1);
   assert.deepEqual([w.result().status, w.result().summary], ['failed', 'the hooks folder cannot be listed (EPERM)']);
+});
+
+// ---- answers at once, quotes, tables, times, links and guards ----
+
+test('an answer given while another is being written ends in the result of both', (t) => {
+  const w = world({ cells: ['`one`', '`two`'] });
+  w.history();
+  const real = fs.mkdirSync;
+  let made = 0;
+  let second;
+  fs.mkdirSync = (dir, ...rest) => {
+    // The state folder is made for the appended line and then for the result: the second answer is given whole right before
+    // the result of the first one is written, and after that one worked it out.
+    if (ends('state/schedule')(dir) && ++made === 2) second = w.answer('alpha-guard/two');
+    return real(dir, ...rest);
+  };
+  t.after(() => { fs.mkdirSync = real; });
+  const first = w.answer(ONE);
+  assert.deepEqual([first.code, second.code, w.answers().length], [0, 0, 2]);
+  assert.deepEqual([w.result().status, w.result().named], ['ok', []]);
+  assert.equal(first.out.at(-1), `F06 ok: ${w.result().summary}`);
+});
+
+test('a size of the answers file that cannot be read is said, and the answer stays', (t) => {
+  for (const nth of [1, 2]) {
+    const w = world();
+    w.history();
+    const real = fs.statSync;
+    let seen = 0;
+    fs.statSync = (file, ...rest) => {
+      if (ends('rule-review.jsonl')(file) && ++seen === nth) throw Object.assign(new Error('words of the system'), { code: 'EIO' });
+      return real(file, ...rest);
+    };
+    t.after(() => { fs.statSync = real; });
+    const r = w.answer(ONE);
+    fs.statSync = real;
+    assert.equal(r.code, 1, `read ${nth}`);
+    assert.deepEqual(r.err, ['the answer is recorded, but the result of F06 could not be checked: the size of the answers file cannot be read (EIO)']);
+    assert.equal(w.answers().length, 1);
+  }
+});
+
+test('a quote that says nothing is refused, however it is wrapped', () => {
+  const w = world();
+  w.history();
+  for (const quote of ['...', '-', '""', "''", '\u200b', '\u{1F600}', '"<his words>"', "'<words of the owner>'", ' \u201c <his words> \u201d ', '\u00ab<his words>\u00bb']) {
+    const r = w.answer(ONE, 'keep', quote);
+    assert.equal(r.code, 2, JSON.stringify(quote));
+    assert.deepEqual([r.out, r.err], [[], ['--quote holds no words of the owner: give what he said, not a placeholder']]);
+  }
+  w.nothingWritten();
+});
+
+test('a short quote is one, and is stored as it was given', () => {
+  for (const quote of ['si', 'ret\u00edrala', '2', '  "si, d\u00e9jala"  ', 'keep the <push> one']) {
+    const w = world();
+    w.history();
+    assert.equal(w.answer(ONE, 'keep', quote).code, 0, quote);
+    assert.equal(w.answers()[0].quote, quote);
+    assert.deepEqual(w.list().lines, ['keep: alpha-guard/one']);
+  }
+});
+
+test('a line of the answers file with a quote that says nothing, or no rule, is damaged', () => {
+  const good = { time: new Date(NOW - DAY).toISOString(), rule: ONE, answer: 'retire', quote: QUOTE };
+  for (const change of [{ quote: '<his words>' }, { quote: '...' }, { quote: '"<his words>"' }, { rule: '' }, { rule: 'one' }, { rule: '/one' }, { rule: 'alpha-guard/' }]) {
+    const w = world();
+    w.history();
+    fs.mkdirSync(stateDir(w.home), { recursive: true });
+    fs.writeFileSync(w.answersFile, `${JSON.stringify({ ...good, ...change })}\n`);
+    failedWith(w, 'the answers file has a damaged line');
+  }
+});
+
+test('a fenced example is not the rule table of a guard', () => {
+  const fence = (mark, close = mark) => [mark, '| Rule | Denies |', '| --- | --- |', '| `example` | x |', close];
+  for (const example of [fence('```'), fence('~~~'), fence('```md', '```'), ['````', '```', ...fence('```'), '````'], ['  ```', '  | Rule |', '  ```']]) {
+    const w = world({ files: guard('alpha-guard', ['# guard', '', ...example, '', table('`one`')].join('\r\n')) });
+    w.history();
+    assert.deepEqual(w.list().lines, ['ask: alpha-guard/one'], example.join(' / '));
+  }
+  // Three backticks around words on one line open no fence.
+  const inline = world({ files: guard('alpha-guard', ['``` `x` ```', '', table('`one`')].join('\n')) });
+  inline.history();
+  assert.deepEqual(inline.list().lines, ['ask: alpha-guard/one']);
+  const only = world({ files: guard('alpha-guard', ['```', table('`one`')].join('\n')) });
+  only.history();
+  assert.deepEqual(only.list().lines, ['no rule table: alpha-guard']);
+});
+
+test('a time that is not the ISO form of its moment is damaged, in the log and in the answers', () => {
+  const times = ['2030-02-30T12:00:00.000Z', '2030-04-31T12:00:00.000Z', '2030-02-01', '2030-02-01T12:00:00Z', 1893456000000];
+  const w = world();
+  w.log(times.map((time) => ({ ...w.line(100, 'other', 'other-guard'), time })));
+  const r = w.list();
+  assert.equal(r.lines[0], 'not enough history: 0 of 60 days');
+  assert.match(r.summary, /, 5 damaged log lines$/);
+  for (const time of times) {
+    const answered = world();
+    answered.history();
+    fs.mkdirSync(stateDir(answered.home), { recursive: true });
+    fs.writeFileSync(answered.answersFile, `${JSON.stringify({ time, rule: ONE, answer: 'keep', quote: QUOTE })}\n`);
+    failedWith(answered, 'the answers file has a damaged line');
+  }
+});
+
+// A link whose target is not there. A junction needs no right of its own on Windows; elsewhere it is a plain link.
+const dangling = (file) => {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.symlinkSync(path.join(ROOT, 'nowhere', 'target'), file, 'junction');
+};
+
+test('a log or an answers file that is a link to nothing is failed, never absent', () => {
+  const log = world();
+  log.history();
+  dangling(log.logFile('.claude-worker'));
+  failedWith(log, 'the decision log of .claude-worker cannot be read (ENOENT)');
+  assert.equal(log.answer(ONE).code, 1);
+  log.nothingWritten();
+  const answers = world();
+  answers.history();
+  dangling(answers.answersFile);
+  failedWith(answers, 'the answers file cannot be read (ENOENT)');
+  const r = answers.answer(ONE);
+  assert.deepEqual([r.code, r.err], [1, ['refused, nothing written: the answers file cannot be read (ENOENT)']]);
+  assert.equal(fs.existsSync(path.join(ROOT, 'nowhere')), false);
+});
+
+test('a missing file that cannot be looked at is failed', (t) => {
+  const w = world();
+  w.history();
+  breaking(t, fs, 'lstatSync', ends('rule-review.jsonl'));
+  failedWith(w, 'the answers file cannot be read (EPERM)');
+});
+
+test('a guard is a script with a line that calls runGuard, and a comment or a text is no call', () => {
+  const w = world({
+    files: {
+      'hooks/spaced-guard/spaced-guard.mjs': 'await runGuard ({ name: 1 });\n',
+      'hooks/spaced-guard/README.md': table('`a`'),
+      'hooks/indented-guard/indented-guard.mjs': 'if (main) {\r\n  await  runGuard({ name: 2 });\r\n}\r\n',
+      'hooks/indented-guard/README.md': table('`b`'),
+      'hooks/talk-hook/talk-hook.mjs': "// runGuard(\n/**\n * runGuard(x)\n */\nconst s = 'runGuard(';\n",
+      'hooks/talk-hook/README.md': table('`ghost`'),
+    },
+  });
+  w.history();
+  assert.deepEqual(asked(w), ['indented-guard/b', 'spaced-guard/a']);
+});
+
+test('a rule that only a merge brought in is as old as the merge', () => {
+  for (const [merged, line] of [[59, 'not enough history'], [60, 'ask']]) {
+    const w = world({ age: 200 });
+    w.git(['checkout', '-q', '-b', 'side']);
+    w.commit({ 'hooks/alpha-guard/README.md': table('`one`', '`two`') }, 150);
+    w.git(['checkout', '-q', 'main']);
+    w.git(['merge', '-q', '--no-ff', '-m', 'merge', 'side'], w.dated(merged));
+    w.history();
+    assert.deepEqual(w.list().lines, ['ask: alpha-guard/one', `${line}: alpha-guard/two`], `merged ${merged} days ago`);
+  }
 });
 
 // ---- the real command, runner and start hook ----
@@ -679,4 +845,35 @@ test('the start hook asks the owner and names a rule that is left', () => {
   assert.ok(line, r.stdout);
   assert.match(line, /ask the owner/);
   assert.match(line, /: alpha-guard\/two$/);
+});
+
+test('answers given at once by several processes end in the result of all of them', async () => {
+  const names = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
+  const w = world({ now: Date.now(), cells: names.map((n) => `\`${n}\``) });
+  w.history();
+  w.write(Object.fromEntries(['tools/daily/rule-review.mjs', 'checks/schedule.mjs'].map((f) => [f, fs.readFileSync(path.join(REPO, f), 'utf8')])));
+  const script = path.join(w.checkout, 'tools', 'daily', 'rule-review.mjs');
+  const env = scratchEnv(w);
+  const codes = await Promise.all(names.map((name) => new Promise((resolve) => {
+    const child = spawn(process.execPath, [script, 'answer', `alpha-guard/${name}`, 'keep', '--quote', QUOTE, '--home', w.home], { cwd: w.root, env, stdio: 'ignore' });
+    child.on('exit', resolve);
+  })));
+  assert.deepEqual(codes, names.map(() => 0));
+  assert.equal(w.answers().length, names.length);
+  assert.deepEqual([w.result().status, w.result().named], ['ok', []]);
+});
+
+test('every rule of every rule table of the shipped hooks is a string of the code that names it', () => {
+  const w = world();
+  const hooks = path.join(REPO, 'hooks');
+  const code = (folder) => fs.readdirSync(path.join(hooks, folder)).filter((f) => f.endsWith('.mjs') && !f.endsWith('.test.mjs'))
+    .map((f) => fs.readFileSync(path.join(hooks, folder, f), 'utf8')).join('\n');
+  const rules = w.list({ checkout: REPO }).lines.map((l) => /: ([^\s/]+)\/(\S+)$/.exec(l)).filter(Boolean);
+  assert.ok(rules.length > 40, 'the tables were read');
+  const lib = code('lib');
+  const unnamed = rules.filter(([, name, rule]) => {
+    const text = `${code(name)}\n${lib}`;
+    return ![`'${rule}'`, `"${rule}"`, `\`${rule}\``].some((quoted) => text.includes(quoted));
+  });
+  assert.deepEqual(unnamed.map(([, name, rule]) => `${name}/${rule}`), []);
 });
