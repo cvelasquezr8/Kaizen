@@ -1,6 +1,6 @@
 // Proves the Done-means artifacts of the closed tasks of an item. Read-only except with --sync-readme.
-// Also exports readBlock, the parser of the fenced name/value blocks (audit gate, closing record), tierOf, closeGate and
-// taskGaps, which the close hook reuses.
+// Also exports readBlock, the parser of the fenced name/value blocks (audit gate, closing record), tierOf, closeGate,
+// taskGaps and how the reports of a task are named and read, which the close hook reuses.
 // Usage: node compliance.mjs <item-dir> [--last N | --task <id> ...] [--memory-project <p> | --no-memory]
 //                            [--kaizen-root <dir>] [--sync-readme]
 // Prints `PASS <id>` or one `GAP <id> <check>: <detail>` per gap for each task, `GAP item <check>: <detail>` for the item
@@ -112,10 +112,11 @@ const GATE_FIELDS = {
 };
 // What the close delivers, named once in the task row: `delivered: <sha or digest>`.
 const DELIVERED = /(?<![A-Za-z0-9_])delivered:[ \t]*([0-9a-f]{7,64})(?![A-Za-z0-9])/gi;
+export const deliveredIn = (text) => [...text.matchAll(DELIVERED)].map((m) => m[1].toLowerCase());
 // One is a prefix of the other: a short sha names the same commit as the full one.
 // shortcut: a candidate is compared with the row's delivered token only, never resolved in a repository to prove that the delivered
 // commit holds the reviewed diff (the item folder does not name its repository); add that lookup when it does.
-const sameWork = (a, b) => a.startsWith(b) || b.startsWith(a);
+export const sameWork = (a, b) => a.startsWith(b) || b.startsWith(a);
 
 // The review tier of a task, read from audits/<id>-tier.txt (line 1: the risk-tier output, line 2: `repo <path> base <sha>`).
 // Returns { tier, hasFile, gap }. The tier is low only when the file's low claim is proven against the delivered commit, the
@@ -148,7 +149,7 @@ export function tierOf(dir, id, row, ledger) {
   if (!repoLines.length) return { tier, hasFile: true, gap: 'tier file unreadable' };
   const [, repo, base] = TIER_REPO.exec(repoLines[0]);
   const reject = (gap, computed = 'low') => ({ tier: higherTier(tier, computed), hasFile: true, gap });
-  const delivered = [...row.matchAll(DELIVERED)].map((m) => m[1].toLowerCase());
+  const delivered = deliveredIn(row);
   const validatorReport = (() => { try { return readBlock(fs.readFileSync(path.join(dir, 'audits', `${id}-validator.md`), 'utf8'), 'kaizen-gate', GATE_FIELDS).fields?.candidate; } catch { return undefined; } })();
   for (const token of [delivered.length === 1 ? delivered[0] : 'none', validatorReport ?? 'none']) if (token === 'none' || !sameWork(candidate, token)) return reject(`tier candidate ${candidate} is not the delivered ${token}`);
   if (!mine?.base || !mine.risk) return reject(`no recorded base for ${id}`);
@@ -172,7 +173,7 @@ function readGate(dir, rel) {
 }
 
 // The legacy reports of an item folder, named `audits-<ids>-<kind>.md` at its root.
-const legacyReports = (dir) => fs.readdirSync(dir).map((f) => /^audits-(.+)-(validator|codex)\.md$/.exec(f)).filter(Boolean);
+export const legacyReports = (dir) => fs.readdirSync(dir).map((f) => /^audits-(.+)-(validator|codex)\.md$/.exec(f)).filter(Boolean);
 
 // The report of one kind for a task (path relative to the item folder), a legacy root file included, or undefined.
 function reportOf(dir, id, kind, legacy) {
@@ -181,10 +182,10 @@ function reportOf(dir, id, kind, legacy) {
   return legacy.find((m) => m[2] === kind && legacyMatch(m[1], id))?.[0];
 }
 
-const there = (file) => Boolean(fs.lstatSync(file, { throwIfNoEntry: false }));
+export const there = (file) => Boolean(fs.lstatSync(file, { throwIfNoEntry: false }));
 
 // True for a link or junction, and for a path whose real place is outside the item folder.
-function isLinked(dir, rel) {
+export function isLinked(dir, rel) {
   const file = path.join(dir, rel);
   if (fs.lstatSync(file).isSymbolicLink()) return true;
   const to = path.relative(fs.realpathSync(dir), fs.realpathSync(file));
@@ -192,7 +193,7 @@ function isLinked(dir, rel) {
 }
 
 // What read makes of a file the close gate must read: anything but a readable file fails the gate, with the file named.
-function mustRead(dir, rel, read) {
+export function mustRead(dir, rel, read) {
   try {
     if (!fs.statSync(path.join(dir, rel)).isFile()) throw new Error('not a regular file');
     return read();
@@ -202,21 +203,40 @@ function mustRead(dir, rel, read) {
 }
 
 // The gate block of a report.
-const readReport = (dir, rel) => mustRead(dir, rel, () => readGate(dir, rel));
+export const readReport = (dir, rel) => mustRead(dir, rel, () => readGate(dir, rel));
 
-// The audits folder of an item: whether it is a link, the files in it, and what follows the id in the name of each report of
-// this task.
-function auditsOf(dir, id) {
+// The audits folder of an item: whether it is a link, and the files in it, none through a link.
+export function auditFiles(dir) {
   const audits = path.join(dir, 'audits');
   const linkedFolder = there(audits) && isLinked(dir, 'audits');
-  const files = there(audits) && !linkedFolder ? fs.readdirSync(audits) : [];
-  const names = files.filter((f) => f.startsWith(`${id}-`) && f.endsWith('.md')).map((f) => f.slice(id.length + 1, -3));
-  return { linkedFolder, files, names };
+  return { linkedFolder, files: there(audits) && !linkedFolder ? fs.readdirSync(audits) : [] };
+}
+
+// What follows the id in the name of each report of a task among those files.
+export const reportNames = (files, id) => files.filter((f) => f.startsWith(`${id}-`) && f.endsWith('.md')).map((f) => f.slice(id.length + 1, -3));
+
+function auditsOf(dir, id) {
+  const { linkedFolder, files } = auditFiles(dir);
+  return { linkedFolder, files, names: reportNames(files, id) };
 }
 
 // What follows the id in the name of a critic or panel report: a lens may be named anything, and a name that ends in `-r<n>`
 // is a later round of it.
-const isLensReport = (name) => name === 'critic' || (/^panel(?:-.+)?$/.test(name) && !/-r\d+$/.test(name));
+export const isLensReport = (name) => name === 'critic' || (/^panel(?:-.+)?$/.test(name) && !/-r\d+$/.test(name));
+
+// The first reports of one kind, validator or codex, under each name they are known by.
+export function kindReports(dir, id, kind, linkedFolder, legacy) {
+  const report = `audits/${id}-${kind}.md`;
+  return [...(!linkedFolder && there(path.join(dir, report)) ? [report] : []), ...legacy.filter((m) => m[2] === kind && legacyMatch(m[1], id)).map((m) => m[0])];
+}
+
+// The critic and panel reports among the names of a task.
+export const lensReports = (id, names) => names.filter(isLensReport).sort().map((name) => `audits/${id}-${name}.md`);
+
+// `recheck` is the oldest, then `recheck-r<n>` by number.
+export const RECHECK = /^recheck(?:-r(\d+))?$/;
+// The round of a verdicts file, from what follows the id in its name.
+export const verdictRound = (rest) => /^verdicts-r([1-9]\d*)\.md$/.exec(rest)?.[1];
 
 const writtenAt = (dir, rel) => fs.statSync(path.join(dir, rel), { bigint: true }).mtimeNs;
 
@@ -234,15 +254,14 @@ export function closeGate(dir, id, { row, detail, ledger }) {
   const first = [];
   for (const kind of ['validator', 'codex']) {
     const report = `audits/${id}-${kind}.md`;
-    const found = [...(!linkedFolder && there(path.join(dir, report)) ? [report] : []), ...legacy.filter((m) => m[2] === kind && legacyMatch(m[1], id)).map((m) => m[0])];
+    const found = kindReports(dir, id, kind, linkedFolder, legacy);
     const needed = required.includes(kind);
     if (needed && linkedFolder) gaps.push(`missing ${report}: is a link`);
     else if (needed && !found.length) gaps.push(`missing ${report}`);
     first.push(...found.map((rel) => ({ rel, needed })));
   }
-  for (const name of names.filter(isLensReport).sort()) first.push({ rel: `audits/${id}-${name}.md`, needed: false });
-  // `recheck` is the oldest, then `recheck-r<n>` by number.
-  const latest = names.map((n) => /^recheck(?:-r(\d+))?$/.exec(n)).filter(Boolean).sort((a, b) => Number(a[1] ?? 0) - Number(b[1] ?? 0)).at(-1);
+  for (const rel of lensReports(id, names)) first.push({ rel, needed: false });
+  const latest = names.map((n) => RECHECK.exec(n)).filter(Boolean).sort((a, b) => Number(a[1] ?? 0) - Number(b[1] ?? 0)).at(-1);
   let recheck = latest && `audits/${id}-${latest[0]}.md`;
   if (recheck && isLinked(dir, recheck)) {
     gaps.push(`missing ${recheck}: is a link`);
@@ -275,7 +294,7 @@ export function closeGate(dir, id, { row, detail, ledger }) {
     else if (contradiction) gaps.push(contradiction);
     judged.push({ rel, candidate });
   }
-  const delivered = [...detail.matchAll(DELIVERED)].map((m) => m[1].toLowerCase());
+  const delivered = deliveredIn(detail);
   const wrong = delivered.length === 1 ? judged.filter((j) => !sameWork(j.candidate, delivered[0])) : [];
   if (!delivered.length) gaps.push('the row names no delivered: <sha or digest>');
   else if (delivered.length > 1) gaps.push(`the row names ${delivered.length} delivered: values`);
@@ -288,7 +307,7 @@ export function closeGate(dir, id, { row, detail, ledger }) {
 
 // Whether the rows of one task name delivered work that differs between them.
 export function deliveredDiffer(details) {
-  const named = details.flatMap((d) => [...d.matchAll(DELIVERED)].map((m) => m[1].toLowerCase()));
+  const named = details.flatMap(deliveredIn);
   return named.some((a) => named.some((b) => !sameWork(a, b)));
 }
 
@@ -368,7 +387,7 @@ export function findingRounds(dir, id) {
   const { files, names } = auditsOf(dir, id);
   const numbers = [];
   for (const file of files.filter((f) => f.startsWith(`${id}-verdicts`)).sort()) {
-    const n = /^-r([1-9]\d*)\.md$/.exec(file.slice(`${id}-verdicts`.length))?.[1];
+    const n = verdictRound(file.slice(id.length + 1));
     if (n) numbers.push(Number(n));
     else gaps.push(`audits/${file} is not a verdicts file name, name it ${id}-verdicts-r<n>.md`);
   }
@@ -548,7 +567,7 @@ function gateGaps(dir, found, row) {
       if (status !== 'PASS' || blocking !== 'no') out.push(`${rel} gate says status ${status}, blocking ${blocking}, blockers ${reportValue(blockers)}`);
     }
   }
-  const delivered = [...row.matchAll(DELIVERED)].map((m) => m[1].toLowerCase());
+  const delivered = deliveredIn(row);
   if (!delivered.length) out.push('task row names no delivered: <sha or digest>');
   else if (delivered.length > 1) out.push(`task row names ${delivered.length} delivered values`);
   else for (const { rel, candidate } of Object.values(last)) if (!sameWork(candidate, delivered[0])) out.push(`${rel} gate candidate ${candidate} is not the delivered ${delivered[0]}`);

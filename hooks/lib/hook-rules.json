@@ -1,4 +1,4 @@
 {
-  "close-check": ["lesson-file", "lesson-probe", "tdd-row", "board-start", "memory-search", "docs-pair"],
+  "close-check": ["lesson-file", "lesson-probe", "tdd-row", "board-start", "memory-search", "docs-pair", "tier-file", "panel", "verdicts", "recheck"],
   "worker-report": []
 }

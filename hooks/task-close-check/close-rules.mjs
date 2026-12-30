@@ -17,6 +17,7 @@
 // WSL (`wsl ... --exec git`) is not in gitFolders.
 // A missing proof is one line in the decision log (guard close-check), once per session, item, task and rule; in enforce mode
 // it is also a refusal, which comes back at every Stop while the proof is missing.
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -24,7 +25,10 @@ import { fileURLToPath } from 'node:url';
 import { findColumns, plain } from '../lib/board-rows.mjs';
 import { hookRules, logDecision, withState } from '../lib/guard-core.mjs';
 import { gitArgs, parse } from '../lib/shell-parse.mjs';
-import { errorText, shellWord, taskGaps } from '../../tools/compliance/compliance.mjs';
+import {
+  auditFiles, deliveredIn, errorText, isLensReport, isLinked, kindReports, legacyReports, lensReports, mustRead, readFindings,
+  readReport, RECHECK, reportNames, sameWork, shellWord, taskGaps, there, tierOf, verdictRound,
+} from '../../tools/compliance/compliance.mjs';
 import { lessonProblems } from '../../tools/compliance/lesson-file.mjs';
 import { boardId } from '../../tools/metrics/baseline.mjs';
 import { normalize } from '../../tools/metrics/ledger.mjs';
@@ -69,16 +73,25 @@ function lessonOf(task) {
   return readings.get(task);
 }
 
-// The command that records the tdd row, built and quoted as the metrics rule builds its commands.
-function tddCommand({ id, dir }) {
+// The item folder and a script of this checkout as a command writes them, or why none is printed: built and quoted as the
+// metrics rule builds its commands.
+function commandPaths({ id, dir }, tool) {
   try {
     normalize('close', { task: id });
   } catch {
-    return 'no task id the ledger accepts: fix the id in its Task cell first';
+    return { refused: 'no task id the ledger accepts: fix the id in its Task cell first' };
   }
-  const [item, script] = [dir, fileURLToPath(new URL('../../tools/metrics/metrics.mjs', import.meta.url))].map((p) => p.split(path.sep).join('/'));
+  const [item, script] = [dir, fileURLToPath(new URL(tool, import.meta.url))].map((p) => p.split(path.sep).join('/'));
   const unsafe = [item, script].find((p) => shellWord(p) !== p);
-  if (unsafe) return `no command is printed, first fix the folder name in ${shellWord(unsafe)}, which holds a character a shell reads`;
+  if (unsafe) return { refused: `no command is printed, first fix the folder name in ${shellWord(unsafe)}, which holds a character a shell reads` };
+  return { item, script };
+}
+
+// The command that records the tdd row.
+function tddCommand(task) {
+  const { refused, item, script } = commandPaths(task, '../../tools/metrics/metrics.mjs');
+  if (refused) return refused;
+  const { id } = task;
   return `run node '${script}' record '${item}' tdd task='${id}' red=<yes|no> green=<yes|no> tests_added=<n>`;
 }
 
@@ -121,6 +134,114 @@ function latestPairOf({ dir, cols }) {
     pairs.set(cols, docs ? latestPair(path.join(dir, 'docs')) : -Infinity);
   }
   return pairs.get(cols);
+}
+
+// What more than one rule of the audits reads of a task, each computed once in a Stop.
+const audited = new WeakMap();
+function factsOf(task) {
+  if (!audited.has(task)) audited.set(task, { gates: new Map() });
+  return audited.get(task);
+}
+
+const rowText = ({ cells }) => cells.join(' ');
+const deliveredOf = (task) => (factsOf(task).delivered ??= deliveredIn(rowText(task)));
+const reviewOf = (task) => (factsOf(task).review ??= tierOf(task.dir, task.id, rowText(task), task.ledger));
+
+// What read gives, or none when what it reads cannot be read: such a report counts as not there.
+function readOr(none, read) {
+  try {
+    return read();
+  } catch {
+    return none;
+  }
+}
+
+// The reports of an item, listed once for each item of a Stop and kept by the columns of its board: the files of audits/ and
+// the old reports at its root.
+const listings = new WeakMap();
+function listingOf({ dir, cols }) {
+  if (!listings.has(cols)) listings.set(cols, { ...readOr({ files: [] }, () => auditFiles(dir)), legacy: readOr([], () => legacyReports(dir)) });
+  return listings.get(cols);
+}
+const namesOf = (task) => reportNames(listingOf(task).files, task.id);
+const reportOfName = (task, name) => `audits/${task.id}-${name}.md`;
+
+// The gate block of a report, undefined for a link, a file that cannot be read and a block that is not well formed.
+function gateOf(task, rel) {
+  const { gates } = factsOf(task);
+  if (!gates.has(rel)) gates.set(rel, readOr(undefined, () => (isLinked(task.dir, rel) ? undefined : readReport(task.dir, rel).fields)));
+  return gates.get(rel);
+}
+
+// The reports of the first round, those the close gate collects.
+function firstReportsOf(task) {
+  const { linkedFolder, legacy } = listingOf(task);
+  const kinds = ['validator', 'codex'].flatMap((kind) => readOr([], () => kindReports(task.dir, task.id, kind, linkedFolder, legacy)));
+  return [...kinds, ...lensReports(task.id, namesOf(task))];
+}
+
+const hasFindings = (task, rel) => readOr(false, () => !isLinked(task.dir, rel)
+  && mustRead(task.dir, rel, () => Boolean(readFindings(fs.readFileSync(path.join(task.dir, rel), 'utf8')).findings)));
+
+// The time all runs of the risk tier of one Stop share: the process is one Stop.
+const TIER_LIMIT = 5000;
+let deadline;
+
+const tierFileOf = ({ dir, id }) => path.join(dir, 'audits', `${id}-tier.txt`);
+const baseOf = ({ ledger, id }) => ledger.find((x) => x.kind === 'task' && x.task === id && x.base)?.base;
+
+// The one delivered commit of the row; undefined with no value, more than one or a digest.
+function commitOf(task) {
+  const named = deliveredOf(task);
+  return named.length === 1 && named[0].length <= 40 ? named[0] : undefined;
+}
+
+// A share is left out by its name, before any process or file call: Windows git never runs on one.
+const isLocalFolder = (folder) => !/^(?:\/\/|\\\\)|\p{Cc}/u.test(folder) && readOr(false, () => fs.statSync(folder).isDirectory());
+
+// Writes the tier file from the first folder of the session where the risk tier of the commit can be computed. Answers
+// what kept it from being written, nothing when it is there.
+function writeTier(task) {
+  const base = baseOf(task);
+  if (!base) return 'no recorded base';
+  const audits = path.join(task.dir, 'audits');
+  if (there(audits) && isLinked(task.dir, 'audits')) return 'audits/ is a link';
+  const script = fileURLToPath(new URL('../../tools/risk-tier/risk-tier.mjs', import.meta.url));
+  const raise = reviewOf(task).tier === 'high' ? ['--raise', 'high'] : [];
+  for (const folder of task.session.gitFolders) {
+    if (!isLocalFolder(folder)) continue;
+    deadline ??= performance.now() + TIER_LIMIT;
+    const left = Math.ceil(deadline - performance.now());
+    if (left <= 0) return 'the time was over';
+    const run = spawnSync(process.execPath, [script, '--repo', folder, '--base', base, '--head', commitOf(task), ...raise], { encoding: 'utf8', timeout: left, maxBuffer: 1 << 24 });
+    if (run.error?.code === 'ETIMEDOUT') return 'the time was over';
+    if (run.status !== 0) continue;
+    fs.mkdirSync(audits, { recursive: true });
+    try {
+      // The flag fails on a file that is there, so one written meanwhile by another session stands.
+      fs.writeFileSync(tierFileOf(task), `${run.stdout}repo ${folder} base ${base}\n`, { flag: 'wx' });
+    } catch (err) {
+      if (err.code !== 'EEXIST') throw err;
+    }
+    // The other rules judge the tier with the file.
+    delete factsOf(task).review;
+    return '';
+  }
+  return 'no folder of the session with both commits';
+}
+
+function tierCommand(task) {
+  const { refused, item, script } = commandPaths(task, '../../tools/risk-tier/risk-tier.mjs');
+  if (refused) return refused;
+  const base = baseOf(task) ?? '<base>';
+  const raise = reviewOf(task).tier === 'high' ? ' --raise high' : '';
+  return `run node '${script}' --repo <repo> --base ${base} --head ${commitOf(task)}${raise} and save its output in '${item}/audits/${task.id}-tier.txt' with one more line: repo <repo> base ${base}`;
+}
+
+function hasPanel(task) {
+  const names = namesOf(task);
+  const gated = (name) => gateOf(task, reportOfName(task, name));
+  return (names.includes('panel') && gated('panel')) || names.filter((name) => name.startsWith('panel-') && isLensReport(name)).filter(gated).length >= 3;
 }
 
 export const RULES = [
@@ -190,6 +311,53 @@ export const RULES = [
       return since !== undefined && latest < since && `${what} at ${new Date(since).toISOString()}: the latest pair is of ${new Date(latest).toISOString()}`;
     },
     command: () => 'use the skill docs',
+  },
+  // Before the other rules of the audits: they read the file it writes.
+  {
+    name: 'tier-file',
+    serves: 'F33',
+    due: (task) => Boolean(commitOf(task)) && !readOr(false, () => there(tierFileOf(task))),
+    missing: (task) => {
+      const why = writeTier(task);
+      return why && `the tier file audits/${shellWord(task.id)}-tier.txt, not written: ${why}`;
+    },
+    command: tierCommand,
+  },
+  {
+    name: 'panel',
+    serves: 'F36',
+    due: (task) => reviewOf(task).tier === 'high',
+    missing: (task) => {
+      const id = shellWord(task.id);
+      return !hasPanel(task) && `a panel report with a gate block: audits/${id}-panel.md, or three audits/${id}-panel-<lens>.md`;
+    },
+    command: (task) => `run the risk panel with the critic agent, as the skill requesting-code-review says, and save its report as audits/${shellWord(task.id)}-panel.md`,
+  },
+  {
+    name: 'verdicts',
+    serves: 'F37',
+    due: (task) => firstReportsOf(task).some((rel) => {
+      const gate = gateOf(task, rel);
+      return gate?.status === 'FAIL' || gate?.blocking === 'yes';
+    }),
+    missing: (task) => !namesOf(task).some((name) => verdictRound(`${name}.md`) && hasFindings(task, reportOfName(task, name)))
+      && `a verdicts file with a findings block: audits/${shellWord(task.id)}-verdicts-r<n>.md`,
+    command: (task) => `send the findings to the finding-verifier agent, as the skill requesting-code-review says, and write audits/${shellWord(task.id)}-verdicts-r<n>.md with its findings block`,
+  },
+  {
+    name: 'recheck',
+    serves: 'F38',
+    due: ({ id, ledger }) => ledger.some((x) => x.kind === 'correction' && x.task === id),
+    missing: (task) => {
+      const delivered = deliveredOf(task);
+      const rechecked = namesOf(task).filter((name) => RECHECK.test(name)).some((name) => {
+        const gate = gateOf(task, reportOfName(task, name));
+        return gate && (!delivered.length || delivered.some((value) => sameWork(gate.candidate, value)));
+      });
+      const what = delivered.length ? `of the delivered ${delivered.join(' or ')}` : 'with a gate block';
+      return !rechecked && `a recheck report ${what}: audits/${shellWord(task.id)}-recheck.md`;
+    },
+    command: (task) => `have the correction checked by the review-validator agent, as the skill requesting-code-review says, and save its report as audits/${shellWord(task.id)}-recheck.md`,
   },
 ];
 

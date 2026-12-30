@@ -8,6 +8,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { findColumns } from '../lib/board-rows.mjs';
 import { readiness } from '../lib/guard-report.mjs';
 import { sensitiveKind } from '../lib/path-policy.mjs';
+import { tierOf } from '../../tools/compliance/compliance.mjs';
+import { readLedger } from '../../tools/metrics/ledger.mjs';
 import { askRules, RULES } from './close-rules.mjs';
 
 // The shipped table may be empty, so the hook under test is a copy of hooks/ and tools/ whose table holds the rules below.
@@ -1169,4 +1171,399 @@ test('upkeep: docs-pair is quiet for a task that is no delivery and did not end 
   const r = beside.stop({ calls: [...beside.closing(['T1']), launch('[T2] build the import')] });
   ran(r, 2);
   assert.deepEqual(stderrLines(r), [searchLine, docsRefusal(), `task-close-check: ${reasonOf('F26', 'T2', 'the row in progress')}: set its row to in progress, with the skill table-tasks`]);
+});
+
+// The rules of the audits are those of the shipped table too: each case is about one of them.
+const SHA = '0123456789abcdef0123456789abcdef01234567';
+const OTHER = 'fedcba9876543210fedcba9876543210fedcba98';
+const RISK_TIER = slashed(path.join(repo, 'tools', 'risk-tier', 'risk-tier.mjs'));
+// A done row that names what was delivered, and more words of its Detail cell.
+const shippedRow = (sha = SHA, id = 'T1', more = '') => `| ${id} Export | done | \`npm test\` | delivered: ${sha}${more} | 2000-01-01 |`;
+const taskRow = (extra, task = 'T1') => ({ kind: 'task', time: STAMP, task, type: 'tool', ...extra });
+const correction = (task = 'T1') => ({ kind: 'correction', time: STAMP, task, round: 2 });
+const gate = (status = 'PASS', candidate = SHA, blocking = status === 'FAIL' ? 'yes' : 'no') => ['# Report', '', '```kaizen-gate', `status: ${status}`, `blocking: ${blocking}`, `blockers: ${blocking === 'yes' ? 'F1' : 'none'}`, `candidate: ${candidate}`, 'suggested_next: none', '```', ''].join('\n');
+const report = (w, name, text = gate()) => put(path.join(w.dir, 'audits', name), text);
+const tierPath = (w, id = 'T1') => path.join(w.dir, 'audits', `${id}-tier.txt`);
+const tierLine = (what, id = 'T1') => `tier-file ${reasonOf('F33', id, `the tier file audits/${id}-tier.txt, not written: ${what}`)}`;
+const NO_BASE = 'no recorded base';
+const NO_FOLDER = 'no folder of the session with both commits';
+const NO_TIME = 'the time was over';
+const inGit = (folder) => toolUse('Bash', { command: 'git status' }, { cwd: folder });
+// What a Stop of a session records that closed T1 and ran git in these folders.
+const gitIn = (w, folders, ids = ['T1']) => ({ calls: [...w.closing(ids), ...folders.map(inGit)] });
+const tierRefusal = (w, what, { base = '<base>', head = SHA, id = 'T1', high = '' } = {}) => `task-close-check: ${reasonOf('F33', id, `the tier file audits/${id}-tier.txt, not written: ${what}`)}: run node '${RISK_TIER}' --repo <repo> --base ${base} --head ${head}${high} and save its output in '${slashed(tierPath(w, id))}' with one more line: repo <repo> base ${base}`;
+
+// A throwaway repository: a base commit, then one docs change, then one code change.
+function repository(w, name = 'repo') {
+  const folder = path.join(w.base, name);
+  const config = path.join(w.base, 'gitconfig');
+  fs.writeFileSync(config, '');
+  const env = { GIT_CONFIG_GLOBAL: config, GIT_CONFIG_NOSYSTEM: '1' };
+  const git = (...args) => {
+    const r = spawnSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false', ...args], { cwd: folder, encoding: 'utf8', env: { ...process.env, ...env } });
+    ran(r);
+    return r.stdout.trim();
+  };
+  const commit = (file) => {
+    put(path.join(folder, file), `${name} ${file}\n`);
+    git('add', file);
+    git('commit', '--quiet', '-m', file);
+    return git('rev-parse', 'HEAD');
+  };
+  fs.mkdirSync(folder);
+  git('init', '--quiet');
+  return { folder, env, base: commit('README.md'), docs: commit('notes.md'), code: commit('export.mjs') };
+}
+
+// Records each run of the risk tier the hook starts, and each file call on a path that holds the mark. after runs when such a
+// child has ended.
+function spy(w, after = '') {
+  const calls = path.join(w.base, 'calls.txt');
+  const preload = path.join(w.base, 'spy.mjs');
+  fs.writeFileSync(preload, `import childProcess from 'node:child_process';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+const append = fs.appendFileSync;
+const spawn = childProcess.spawnSync;
+childProcess.spawnSync = (command, args, options) => {
+  const tier = String(args?.[0]).endsWith('risk-tier.mjs');
+  if (tier) append(${JSON.stringify(calls)}, 'spawn ' + args[args.indexOf('--repo') + 1] + '\\n');
+  const result = spawn(command, args, options);
+  if (tier) { ${after} }
+  return result;
+};
+for (const name of ['statSync', 'lstatSync', 'existsSync', 'readdirSync', 'realpathSync']) {
+  const own = fs[name];
+  fs[name] = Object.assign((file, ...rest) => {
+    if (String(file).includes('no-such-distro') && new Error().stack.includes('close-rules.mjs')) append(${JSON.stringify(calls)}, name + '\\n');
+    return own(file, ...rest);
+  }, own);
+}
+syncBuiltinESMExports();
+`);
+  return { preload, seen: () => (fs.existsSync(calls) ? fs.readFileSync(calls, 'utf8').split('\n').filter(Boolean) : []) };
+}
+
+// A git that never answers, first on PATH. It ends when the case tells it to, and by itself after 30 s.
+function hangingGit(w) {
+  const bin = path.join(w.base, 'bin');
+  fs.mkdirSync(bin);
+  const end = path.join(w.base, 'end-git');
+  const env = Object.fromEntries(Object.keys(process.env).filter((key) => key.toUpperCase() === 'PATH').map((key) => [key, undefined]));
+  env.PATH = `${bin}${path.delimiter}${process.env.PATH}`;
+  if (process.platform === 'win32') {
+    // Only an .exe is started by its bare name: a copy of node, which the preload holds.
+    fs.copyFileSync(process.execPath, path.join(bin, 'git.exe'));
+    const preload = path.join(w.base, 'hang.cjs');
+    fs.writeFileSync(preload, `const fs = require('fs');
+if (/^git(\\.exe)?$/i.test(require('path').basename(process.execPath))) {
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  for (let i = 0; i < 300 && !fs.existsSync(${JSON.stringify(end)}); i++) Atomics.wait(pause, 0, 0, 100);
+  process.exit(1);
+}
+`);
+    env.NODE_OPTIONS = `--require "${slashed(preload)}"`;
+  } else {
+    fs.writeFileSync(path.join(bin, 'git'), `#!/bin/sh\ni=0\nwhile [ $i -lt 300 ] && [ ! -e '${end}' ]; do sleep 0.1; i=$((i+1)); done\nexit 1\n`, { mode: 0o755 });
+  }
+  return { env, stop: () => { fs.writeFileSync(end, ''); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500); } };
+}
+
+test('audits: tier-file names a delivered task whose tier file it cannot write, says why and gives the command', (t) => {
+  // No recorded base: no process is started. A task row with no base is no base either.
+  const bare = upkeep(t, { rows: [shippedRow()], ledger: [taskRow()] });
+  const first = spy(bare);
+  assert.deepEqual(heard(bare, 'tier-file', { ...gitIn(bare, [bare.base]), preload: first.preload }), [tierLine(NO_BASE)]);
+  assert.deepEqual(first.seen(), []);
+  assert.equal(fs.existsSync(tierPath(bare)), false);
+  refusesWith(bare, 'tier-file', [tierRefusal(bare, NO_BASE)], gitIn(bare, [bare.base]));
+  const risky = upkeep(t, { rows: [shippedRow()], ledger: [taskRow({ risk: 'high' })] });
+  enforce(risky, ['tier-file']);
+  assert.ok(stderrLines(risky.stop(gitIn(risky, []))).includes(tierRefusal(risky, NO_BASE, { high: ' --raise high' })));
+
+  // The session ran git in no folder that holds both commits.
+  const away = upkeep(t, { rows: [shippedRow()], ledger: [taskRow({ base: OTHER })] });
+  assert.deepEqual(heard(away, 'tier-file', gitIn(away, [away.base])), [tierLine(NO_FOLDER)]);
+  assert.equal(fs.existsSync(tierPath(away)), false);
+  refusesWith(away, 'tier-file', [tierRefusal(away, NO_FOLDER, { base: OTHER })], gitIn(away, []));
+
+  // A WSL folder is left out before any process or file call.
+  for (const share of ['//wsl.localhost/kaizen-no-such-distro/repo', '//wsl$/kaizen-no-such-distro/repo', '\\\\wsl.localhost\\kaizen-no-such-distro\\repo']) {
+    const wsl = upkeep(t, { rows: [shippedRow()], ledger: [taskRow({ base: OTHER })] });
+    const watched = spy(wsl);
+    assert.deepEqual(heard(wsl, 'tier-file', { ...gitIn(wsl, [share]), preload: watched.preload }), [tierLine(NO_FOLDER)]);
+    assert.deepEqual(watched.seen(), [], share);
+  }
+
+  // Nothing is written through an audits/ folder that is a link.
+  const linked = upkeep(t, { rows: [shippedRow()] });
+  const git = repository(linked);
+  boardFile(linked.dir, [shippedRow(git.docs)]);
+  fs.appendFileSync(path.join(linked.dir, 'metrics', 'ledger.jsonl'), `${JSON.stringify(taskRow({ base: git.base }))}\n`);
+  const elsewhere = path.join(linked.base, 'elsewhere');
+  fs.mkdirSync(elsewhere);
+  fs.rmSync(path.join(linked.dir, 'audits'), { recursive: true });
+  fs.symlinkSync(elsewhere, path.join(linked.dir, 'audits'), 'junction');
+  linked.stop({ ...gitIn(linked, [git.folder]), env: git.env });
+  assert.deepEqual(saidBy(linked, ['tier-file']), [tierLine('audits/ is a link')]);
+  assert.deepEqual(fs.readdirSync(elsewhere), []);
+
+  // Every folder of every task shares one limit: a git that hangs ends the first run, and no other one starts.
+  const slow = upkeep(t, { rows: [shippedRow(SHA, 'T1'), shippedRow(SHA, 'T2')], ledger: [taskRow({ base: OTHER }), taskRow({ base: OTHER }, 'T2')] });
+  const other = path.join(slow.base, 'two');
+  const third = path.join(slow.base, 'three');
+  for (const folder of [other, third]) fs.mkdirSync(folder);
+  const counted = spy(slow);
+  const hung = hangingGit(slow);
+  enforce(slow, ['tier-file']);
+  try {
+    const from = Date.now();
+    const r = slow.stop({ ...gitIn(slow, [other, third], ['T1', 'T2']), preload: counted.preload, env: hung.env });
+    const took = Date.now() - from;
+    ran(r, 2);
+    assert.deepEqual(stderrLines(r), [tierRefusal(slow, NO_TIME, { base: OTHER }), tierRefusal(slow, NO_TIME, { base: OTHER, id: 'T2' })]);
+    assert.deepEqual(counted.seen(), [`spawn ${slashed(other)}`]);
+    assert.ok(took >= 4500 && took < 10000, `took ${took} ms`);
+  } finally {
+    hung.stop();
+  }
+});
+
+test('audits: tier-file is written by the hook from the folder of the session that holds both commits, and tierOf reads it as the tier of the change', (t) => {
+  const written = (change, { risk = 'normal', mode = 'log', noAudits = false, head } = {}) => {
+    const w = upkeep(t, { rows: [shippedRow('0000000')] });
+    const git = repository(w);
+    const stranger = repository(w, 'stranger');
+    const sha = head ?? git[change];
+    boardFile(w.dir, [shippedRow(sha)]);
+    fs.appendFileSync(path.join(w.dir, 'metrics', 'ledger.jsonl'), `${JSON.stringify(taskRow({ base: git.base, risk }))}\n`);
+    if (noAudits) fs.rmSync(path.join(w.dir, 'audits'), { recursive: true });
+    else report(w, 'T1-validator.md', gate('PASS', git[change]));
+    if (mode === 'enforce') enforce(w, ['tier-file']);
+    // A folder that is not there, a file, one with no commits and a repository of another history stand before the right one.
+    const folders = [path.join(w.base, 'gone'), path.join(w.base, 'gitconfig'), w.base, stranger.folder, git.folder, stranger.folder];
+    // With no audits/ folder the hook also refuses for the reports, which is not this rule.
+    ran(w.stop({ ...gitIn(w, folders), env: git.env }), noAudits ? 2 : 0);
+    assert.deepEqual(saidBy(w, ['tier-file']), []);
+    const text = fs.readFileSync(tierPath(w), 'utf8');
+    const lines = text.split('\n');
+    assert.equal(lines.at(-1), '');
+    assert.equal(lines.at(-2), `repo ${slashed(git.folder)} base ${git.base}`);
+    return { lines, read: tierOf(w.dir, 'T1', shippedRow(sha), readLedger(w.dir).rows), git };
+  };
+  const docs = written('docs');
+  assert.equal(docs.lines[0], `TIER low candidate ${docs.git.docs}`);
+  assert.deepEqual(docs.read, { tier: 'low', hasFile: true });
+  const code = written('code', { mode: 'enforce' });
+  assert.equal(code.lines[0], `TIER medium candidate ${code.git.code}`);
+  assert.deepEqual(code.read, { tier: 'medium', hasFile: true });
+  const high = written('docs', { risk: 'high', mode: 'enforce' });
+  assert.equal(high.lines[0], `TIER high candidate ${high.git.docs}`);
+  assert.ok(high.lines.includes('reason: raised by plan'));
+  assert.deepEqual(high.read, { tier: 'high', hasFile: true });
+  // The audits folder is made when it is missing.
+  assert.equal(written('code', { noAudits: true }).read.tier, 'medium');
+});
+
+test('audits: tier-file is quiet for a task whose row names no single delivered commit', (t) => {
+  for (const cell of ['note', `delivered: ${SHA}${SHA.slice(0, 24)}`, `delivered: ${SHA}, delivered: ${OTHER}`, 'delivered: 0123456 and delivered: 0123456', 'delivered: abc123']) {
+    const w = upkeep(t, { rows: [`| T1 Export | done | \`npm test\` | ${cell} | 2000-01-01 |`], ledger: [taskRow({ base: OTHER })] });
+    const watched = spy(w);
+    mute(w, 'tier-file', { ...gitIn(w, [w.base]), preload: watched.preload });
+    assert.deepEqual(watched.seen(), [], cell);
+    assert.equal(fs.existsSync(tierPath(w)), false);
+  }
+});
+
+test('audits: an existing tier file is never rewritten, whatever it says', (t) => {
+  const run = (make, after) => {
+    const w = upkeep(t, { rows: [shippedRow('0000000')] });
+    const git = repository(w);
+    boardFile(w.dir, [shippedRow(git.code)]);
+    fs.appendFileSync(path.join(w.dir, 'metrics', 'ledger.jsonl'), `${JSON.stringify(taskRow({ base: git.base }))}\n`);
+    make(w);
+    const watched = spy(w, after?.(w));
+    mute(w, 'tier-file', { ...gitIn(w, [git.folder]), preload: watched.preload, env: git.env });
+    return { w, seen: watched.seen(), git };
+  };
+  const texts = ['', 'nonsense', `TIER low candidate ${SHA}\nrepo /nowhere base ${SHA}\n`, `TIER high candidate ${OTHER}\n`];
+  for (const text of texts) {
+    const { w, seen } = run((one) => fs.writeFileSync(tierPath(one), text));
+    assert.equal(fs.readFileSync(tierPath(w), 'utf8'), text);
+    assert.deepEqual(seen, []);
+  }
+  const linked = run((w) => {
+    const target = path.join(w.base, 'target');
+    fs.mkdirSync(target);
+    fs.symlinkSync(target, tierPath(w), 'junction');
+  });
+  assert.equal(fs.lstatSync(tierPath(linked.w)).isSymbolicLink(), true);
+  assert.deepEqual(linked.seen, []);
+  assert.deepEqual(fs.readdirSync(path.join(linked.w.base, 'target')), []);
+  const folder = run((w) => fs.mkdirSync(tierPath(w)));
+  assert.deepEqual(folder.seen, []);
+  // One written meanwhile, by another session, counts as there.
+  const raced = run(() => {}, (w) => `fs.writeFileSync(${JSON.stringify(tierPath(w))}, 'theirs');`);
+  assert.equal(raced.seen.length, 1);
+  assert.equal(fs.readFileSync(tierPath(raced.w), 'utf8'), 'theirs');
+});
+
+test('audits: a tier that cannot be computed is never low, and nothing is written for it', (t) => {
+  const stopped = ({ risk, head, base }) => {
+    const w = upkeep(t, { rows: [shippedRow('0000000')] });
+    const git = repository(w);
+    const sha = head(git);
+    boardFile(w.dir, [shippedRow(sha)]);
+    fs.appendFileSync(path.join(w.dir, 'metrics', 'ledger.jsonl'), `${JSON.stringify(taskRow({ base: base?.(git), risk }))}\n`);
+    silent(w.stop({ ...gitIn(w, [git.folder]), env: git.env }));
+    assert.equal(fs.existsSync(tierPath(w)), false);
+    return { tier: tierOf(w.dir, 'T1', shippedRow(sha), readLedger(w.dir).rows), said: saidBy(w, ['tier-file', 'panel']) };
+  };
+  const panel = `panel ${reasonOf('F36', 'T1', 'a panel report with a gate block: audits/T1-panel.md, or three audits/T1-panel-<lens>.md')}`;
+  // A commit that is not there, a base that is not before the head and a change with nothing to judge.
+  for (const options of [{ head: () => SHA, base: (git) => git.base }, { head: (git) => git.docs, base: (git) => git.code }, { head: (git) => git.base, base: (git) => git.base }]) {
+    const medium = stopped({ risk: 'normal', ...options });
+    assert.deepEqual(medium.tier, { tier: 'medium', hasFile: false });
+    assert.deepEqual(medium.said, [tierLine(NO_FOLDER)]);
+    const high = stopped({ risk: 'high', ...options });
+    assert.deepEqual(high.tier, { tier: 'high', hasFile: false });
+    assert.deepEqual(high.said, [tierLine(NO_FOLDER), panel]);
+  }
+  const unbased = stopped({ risk: 'high', head: (git) => git.docs });
+  assert.deepEqual(unbased.tier, { tier: 'high', hasFile: false });
+  assert.deepEqual(unbased.said, [tierLine(NO_BASE), panel]);
+});
+
+const PANEL = 'a panel report with a gate block: audits/T1-panel.md, or three audits/T1-panel-<lens>.md';
+const panelLine = [`panel ${reasonOf('F36', 'T1', PANEL)}`];
+const panelRefusal = `task-close-check: ${reasonOf('F36', 'T1', PANEL)}: run the risk panel with the critic agent, as the skill requesting-code-review says, and save its report as audits/T1-panel.md`;
+const highTask = (t, options) => upkeep(t, { ledger: [taskRow({ risk: 'high' })], ...options });
+const lenses = (w, names = ['correctness', 'security', 'tests']) => names.forEach((lens) => report(w, `T1-panel-${lens}.md`));
+
+test('audits: panel names a task at tier high with no panel report that has a gate block', (t) => {
+  const said = (make, options) => {
+    const w = highTask(t, options);
+    make(w);
+    return heard(w, 'panel');
+  };
+  assert.deepEqual(said(() => {}), panelLine);
+  assert.deepEqual(said(() => {}, { rows: [row('T1', 'done', '2000-01-01', '`npm test`; risk high')], ledger: [] }), panelLine);
+  // The tier file the hook or the hub wrote says high.
+  assert.deepEqual(said((w) => fs.writeFileSync(tierPath(w), `TIER high candidate ${SHA}\n`), { ledger: [] }), panelLine);
+  assert.deepEqual(said((w) => report(w, 'T1-panel.md', 'no block')), panelLine);
+  assert.deepEqual(said((w) => report(w, 'T1-panel.md', gate('PASS', 'short'))), panelLine);
+  assert.deepEqual(said((w) => fs.mkdirSync(path.join(w.dir, 'audits', 'T1-panel.md'))), panelLine);
+  // Two lenses, a third one with no block and a later round of a lens are not three.
+  assert.deepEqual(said((w) => {
+    lenses(w, ['correctness', 'security']);
+    report(w, 'T1-panel-tests.md', 'no block');
+    report(w, 'T1-panel-security-r2.md');
+  }), panelLine);
+  // A linked report does not count, also through a linked audits folder, where the hook refuses for the other reports too.
+  const linked = highTask(t);
+  const elsewhere = path.join(linked.base, 'elsewhere');
+  put(path.join(elsewhere, 'T1-panel.md'), gate());
+  fs.rmSync(path.join(linked.dir, 'audits'), { recursive: true });
+  fs.symlinkSync(elsewhere, path.join(linked.dir, 'audits'), 'junction');
+  linked.stop();
+  assert.deepEqual(saidBy(linked, ['panel']), panelLine);
+  refusesWith(highTask(t), 'panel', [panelRefusal]);
+});
+
+test('audits: panel asks nothing when the panel report or three lens reports have a gate block', (t) => {
+  const one = highTask(t);
+  report(one, 'T1-panel.md', gate('FAIL'));
+  mute(one, 'panel');
+  const three = highTask(t);
+  lenses(three);
+  mute(three, 'panel');
+});
+
+test('audits: panel is quiet for a medium task and for a proven low one', (t) => {
+  mute(upkeep(t, { ledger: [taskRow({ risk: 'normal' })] }), 'panel');
+  const w = upkeep(t, { rows: [shippedRow('0000000')] });
+  const git = repository(w);
+  boardFile(w.dir, [shippedRow(git.docs)]);
+  fs.appendFileSync(path.join(w.dir, 'metrics', 'ledger.jsonl'), `${JSON.stringify(taskRow({ base: git.base, risk: 'normal' }))}\n`);
+  report(w, 'T1-validator.md', gate('PASS', git.docs));
+  mute(w, 'panel', { ...gitIn(w, [git.folder]), env: git.env });
+  assert.match(fs.readFileSync(tierPath(w), 'utf8'), /^TIER low /);
+});
+
+const VERDICTS = 'a verdicts file with a findings block: audits/T1-verdicts-r<n>.md';
+const verdictsLine = [`verdicts ${reasonOf('F37', 'T1', VERDICTS)}`];
+const findings = (lines) => ['# Verdicts', '', '```kaizen-findings', ...lines, '```', ''].join('\n');
+
+test('audits: verdicts names a task with a failing or blocking first report and no verdicts file with a findings block', (t) => {
+  const failing = (name, text = gate('FAIL'), make) => {
+    const w = upkeep(t);
+    if (name.startsWith('audits-')) fs.writeFileSync(path.join(w.dir, name), text);
+    else report(w, name, text);
+    make?.(w);
+    return heard(w, 'verdicts');
+  };
+  for (const name of ['T1-validator.md', 'T1-codex.md', 'T1-critic.md', 'T1-panel.md', 'T1-panel-tests.md', 'audits-T1-validator.md', 'audits-T1-T2-codex.md']) assert.deepEqual(failing(name), verdictsLine, name);
+  assert.deepEqual(failing('T1-codex.md', gate('PASS', SHA, 'yes')), verdictsLine);
+  // A file with no block, with a bad one, under another name or through a link is no verdicts file.
+  for (const [name, text] of [['T1-verdicts-r1.md', 'none'], ['T1-verdicts-r1.md', findings(['U1 MAYBE validator:F1'])], ['T1-verdicts.md', findings(['none'])], ['T2-verdicts-r1.md', findings(['none'])]]) {
+    assert.deepEqual(failing('T1-validator.md', gate('FAIL'), (w) => report(w, name, text)), verdictsLine, `${name} ${text}`);
+  }
+  const w = upkeep(t);
+  report(w, 'T1-validator.md', gate('FAIL'));
+  refusesWith(w, 'verdicts', [`task-close-check: ${reasonOf('F37', 'T1', VERDICTS)}: send the findings to the finding-verifier agent, as the skill requesting-code-review says, and write audits/T1-verdicts-r<n>.md with its findings block`]);
+});
+
+test('audits: verdicts asks nothing once a verdicts file has its findings block', (t) => {
+  for (const [name, lines] of [['T1-verdicts-r1.md', ['none']], ['T1-verdicts-r2.md', ['U1 CONFIRMED validator:F1,codex:F2']]]) {
+    const w = upkeep(t);
+    report(w, 'T1-validator.md', gate('FAIL'));
+    report(w, name, findings(lines));
+    mute(w, 'verdicts');
+  }
+});
+
+test('audits: verdicts is quiet for a round in which every report passes', (t) => {
+  const w = upkeep(t);
+  for (const name of ['T1-validator.md', 'T1-codex.md', 'T1-panel.md']) report(w, name);
+  // A block that is not well formed, a later round and a recheck are no first report.
+  report(w, 'T1-critic.md', gate('FAIL', 'short'));
+  for (const name of ['T1-validator-r2.md', 'T1-panel-tests-r2.md', 'T1-recheck.md', 'T2-validator.md']) report(w, name, gate('FAIL'));
+  mute(w, 'verdicts');
+});
+
+const recheckOf = (what) => `a recheck report ${what}: audits/T1-recheck.md`;
+const recheckLine = (what = `of the delivered ${SHA}`) => [`recheck ${reasonOf('F38', 'T1', recheckOf(what))}`];
+const corrected = (t, rows = [shippedRow()], ledger = [correction()]) => upkeep(t, { rows, ledger });
+
+test('audits: recheck names a corrected task with no recheck report of what was delivered', (t) => {
+  const said = (make) => {
+    const w = corrected(t);
+    make?.(w);
+    return heard(w, 'recheck');
+  };
+  assert.deepEqual(said(), recheckLine());
+  assert.deepEqual(said((w) => report(w, 'T1-recheck.md', gate('PASS', OTHER))), recheckLine());
+  assert.deepEqual(said((w) => report(w, 'T1-recheck-r2.md', gate('PASS', OTHER))), recheckLine());
+  assert.deepEqual(said((w) => report(w, 'T1-recheck.md', 'no block')), recheckLine());
+  assert.deepEqual(said((w) => report(w, 'T1-rechecked.md')), recheckLine());
+  assert.deepEqual(said((w) => report(w, 'T2-recheck.md')), recheckLine());
+  refusesWith(corrected(t), 'recheck', [`task-close-check: ${reasonOf('F38', 'T1', recheckOf(`of the delivered ${SHA}`))}: have the correction checked by the review-validator agent, as the skill requesting-code-review says, and save its report as audits/T1-recheck.md`]);
+  assert.deepEqual(heard(corrected(t, [row('T1')]), 'recheck'), recheckLine('with a gate block'));
+});
+
+test('audits: recheck asks nothing once a recheck report names the delivered work, whatever its status', (t) => {
+  const quiet = (name, text, rows) => {
+    const w = corrected(t, rows);
+    report(w, name, text);
+    mute(w, 'recheck');
+  };
+  quiet('T1-recheck.md', gate('FAIL', SHA.slice(0, 7)));
+  quiet('T1-recheck-r2.md', gate('PASS'), [shippedRow(SHA.slice(0, 12))]);
+  quiet('T1-recheck.md', gate('PASS', OTHER), [shippedRow(SHA, 'T1', ` and delivered: ${OTHER}`)]);
+  quiet('T1-recheck-r3.md', gate('PASS', OTHER), [row('T1')]);
+});
+
+test('audits: recheck is quiet for a task with no correction row', (t) => {
+  mute(corrected(t, [shippedRow()], [correction('T2')]), 'recheck');
+  mute(corrected(t, [row('T1')], []), 'recheck');
 });
