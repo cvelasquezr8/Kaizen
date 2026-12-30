@@ -141,7 +141,7 @@ The guards catch common mistakes of a cooperative agent. They are not a sandbox:
 | Estimate against actual | Prints how far a task was from its estimate when its close is recorded (needs `KAIZEN_ITEMS_ROOT`). | Active |
 | Lessons | Keeps what went wrong and the evidence that the fix helps, in [`lessons/`](lessons/README.md). | Guided |
 | Skill evaluation | Compares results with and without a skill. It makes paid model calls. | Guided |
-| Rule retirement | Reviews old rules on a schedule and retires the ones that no longer help. | Planned |
+| Rule retirement | Once a month, from the first session of the day, looks for the guard rules that have not fired in 60 days and asks you to keep or retire each one. It retires nothing by itself. | Active |
 | Project hooks and skills | Keeps hooks, scripts and skills local to one project: once you add one ([`tools/project`](tools/project/README.md)), its hooks run by themselves there and its scripts and skills are listed to the session. | Active |
 
 ### Installation and control
