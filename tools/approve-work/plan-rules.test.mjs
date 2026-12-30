@@ -737,9 +737,9 @@ test('log mode: the entry is written before any rule looks at the plan', () => {
   assert.equal(w.entries().length, 1);
 });
 
-test('hidden-test: in enforce, a plan with no high task with a command has its entry before any rule looks', () => {
+test('hidden-test and mode: in enforce, a plan that neither of them asks has its entry before any rule looks', () => {
   const w = world();
-  w.guards({ mode: 'log', rules: { 'hidden-test': 'enforce' } });
+  w.guards({ mode: 'log', rules: { 'hidden-test': 'enforce', mode: 'enforce' } });
   const at = w.planAt(plan({ rows: [row('T1 Alpha', { detail: 'S1; depends on none; est 30 min; risk normal' })] }));
   assert.equal(w.approve(at, { extra: dieAtReports() }).status, 9);
   assert.equal(w.entries().length, 1);

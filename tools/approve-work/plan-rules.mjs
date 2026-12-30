@@ -223,7 +223,7 @@ const word = (value) => (shellWord(value) === value ? `'${value}'` : shellWord(v
 const toolAt = (relative) => word(fileURLToPath(new URL(relative, import.meta.url)));
 
 const ofItem = (plan) => plan.item !== null;
-// The first wave with two or more tasks, or undefined. It throws while the parts are not worked out: the rule cannot tell.
+// The first wave with two or more tasks, or undefined.
 const together = (plan) => plan.parts.waves?.waves?.find((wave) => wave.length > 1);
 
 export const RULES = [

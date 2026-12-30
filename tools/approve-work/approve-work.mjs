@@ -260,18 +260,20 @@ function recordPlan({ path: plan, digest, parts, failure }, { quote, approved, m
   try {
     if (failure) throw failure;
     const names = missing.map((m) => m.rule.name);
-    const record = { plan, digest, approved, quote, ...(mode && { mode }), ...parts, ...(names.length ? { missing: names } : {}) };
+    const record = { plan, digest, approved, quote, ...(mode && { mode }), ...parts };
     const file = recordFile(plan);
     let foreign = false;
     underLock(RECORD_LOCK, (save) => {
       const old = readRecord(plan);
-      if (old === false) foreign = true;
-      // A later approval that wrote its record first keeps it.
-      else if (!old || Date.parse(old.approved) <= Date.parse(approved)) {
-        const next = old?.digest === digest ? { ...old, ...record } : record;
-        if (!names.length) delete next.missing;
-        save(file, next);
-      }
+      foreign = old === false;
+      const same = old?.digest === digest;
+      // A later approval that wrote its record first keeps it, and takes only the mode it lacks.
+      const later = old && Date.parse(old.approved) > Date.parse(approved);
+      if (foreign || (later && !(same && mode))) return;
+      const next = later ? { mode, ...old } : { ...(same && old), ...record, missing: names };
+      const kept = MODES.includes(next.mode) ? next.mode : undefined; // JSON leaves out what is undefined
+      const left = next.missing?.filter((name) => !kept || name !== 'mode');
+      save(file, { ...next, mode: kept, missing: left?.length ? left : undefined });
     });
     if (!foreign) return file;
     console.error(`approve-work: ${file} is no record of this plan, left as it is`);
@@ -339,7 +341,7 @@ function approvePlan(file, approval, writeEntry) {
   const verdictOf = (rule) => (enforced(rule) ? 'deny' : 'would-deny');
   const look = () => {
     if (problem) console.error(problem);
-    if (facts.text !== null) facts.parts = partsOf(facts.text, file, approval.repos);
+    if (facts.text !== null) facts.parts = partsOf(facts.text, file, approval.repos());
     facts.mode = () => approval.mode ?? keptMode(file, facts.digest); // the record is read only for a plan that is asked
     missing = missingRules(facts, rules);
   };
@@ -349,6 +351,7 @@ function approvePlan(file, approval, writeEntry) {
   if (rules.some(enforced)) {
     readList(); // a damaged list is said as such, before a rule reads it
     facts = planFacts(file);
+    if (facts?.text) facts.parts = { waves: part(() => wavesOf(facts.text)) }; // what tells whether `mode` is asked
     if (facts && dueRules(facts, rules).some(enforced)) {
       look();
       const stops = missing.filter((m) => enforced(m.rule));
@@ -367,6 +370,7 @@ function approvePlan(file, approval, writeEntry) {
   }
   if (!missing) look();
   const record = recordPlan(facts, approval, missing);
+  missing = missing.filter(({ rule }) => !rule.asks || rule.missing(facts)); // another run may have kept the mode meanwhile
   decide(facts, missing, verdictOf);
   if (record) approval.written(record);
   ask();
@@ -399,13 +403,13 @@ export function add({ repo: dir, wsl, also = [], plan, quote, days: given, mode 
   checkMode(mode);
   if (wsl !== undefined) checkWsl(dir, wsl);
   else if (WSL_SHARE.test(slashed(dir))) throw new Usage('for a repository inside WSL, give --wsl <distro> and the Linux path');
+  // A plan that names a file is that file: the entry keeps where it is, and the record of the approval goes beside it.
+  const file = isFile(plan) ? slashed(path.resolve(plan)) : undefined;
+  if (!file && mode !== undefined) throw new Usage('--mode needs a --plan that is a file: its record keeps the mode');
   const { repo, branch, short } = location(dir, wsl);
   if (PROTECTED_BRANCHES.has(bareName(branch))) throw new Refused(`no approval is recorded for ${branch}: commit on a feature branch`);
   if (short !== branch) throw new Refused(`the branch name ${branch} is ambiguous in ${repo}: git calls it ${short}; rename the branch or the ref that shares its name`);
   const added = new Date();
-  // A plan that names a file is that file: the entry keeps where it is, and the record of the approval goes beside it.
-  const file = isFile(plan) ? slashed(path.resolve(plan)) : undefined;
-  if (!file && mode !== undefined) throw new Usage('--mode needs a --plan that is a file: its record keeps the mode');
   const entry = { repo, branch, plan: file ?? plan, until: new Date(added.getTime() + days * DAY_MS).toISOString(), quote, added: added.toISOString() };
   const writeEntry = () => {
     // The newest approval wins: one that another run wrote while this one was on its way stays.
@@ -420,7 +424,7 @@ export function add({ repo: dir, wsl, also = [], plan, quote, days: given, mode 
   };
   // A title is asked nothing and gets no record.
   if (!file) return writeEntry();
-  const approval = { repos: [repo, ...alsoFolders(also, wsl)], quote, approved: entry.added, mode, written };
+  const approval = { repos: () => [repo, ...alsoFolders(also, wsl)], quote, approved: entry.added, mode, written };
   return inHome(() => approvePlan(file, approval, writeEntry));
 }
 

@@ -660,7 +660,7 @@ test('mode: estimate --record --quote hands the mode to the approval, and refuse
   const record = () => JSON.parse(fs.readFileSync(plan.replace(/\.md$/, '.approval.json'), 'utf8'));
   const asked = run(...w.record('P1'), ...QUOTE);
   assert.equal(asked.status, 0, asked.stderr);
-  assert.match(asked.stdout, /\nHow should the work be split\? T1, T2 can run together\. /);
+  assert.match(asked.stdout, /^[^\n]+\nAPPROVED [^\n]+\nHow should the work be split\? T1, T2 can run together\. [^\n]+\n$/);
   const given = run(...w.record('P2'), ...QUOTE, '--mode', 'hub-orquestador');
   assert.equal(given.status, 0, given.stderr);
   assert.ok(!given.stdout.includes('How should'), given.stdout);
