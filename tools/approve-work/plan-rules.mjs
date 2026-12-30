@@ -6,7 +6,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { plain } from '../../hooks/lib/board-rows.mjs';
-import { ownerQuote } from '../../hooks/lib/guard-core.mjs';
 import { readBlock, shellWord } from '../compliance/compliance.mjs';
 import * as judgeStore from '../judge/judge.mjs';
 import { planDigest } from '../plan-lint/digest.mjs';
@@ -20,6 +19,11 @@ const DATE = /\b\d{4}-\d{2}-\d{2}\b/;
 const LIST_ITEM = /^\s{0,3}(?:[-*+]|\d+[.)])\s/;
 const SKIPPED = /plan judge skipped:(.*)/i;
 const COMMAND = /`[^`]+`/;
+// A quote of the owner, between double quotes on a line or as a quote line: it holds a letter or a digit, so a short yes counts.
+const QUOTED = /["“«][^"“”«»]*[\p{L}\p{N}][^"“”«»]*["”»]/u;
+const QUOTE_LINE = /^\s*>.*[\p{L}\p{N}]/u;
+const OWNER_LINE = /^(?:\s*(?:[-*+]|\d+[.)]|#{1,6})\s+)?(?:\*\*)?Owner\b/; // behind a list, heading or bold mark too
+const NO_GAPS = /^(?:(?:Gap register|Gaps): none\b(?!\s+of\b)|No gaps:)/;
 const PLANNED = /\bhidden test:\s*planned\b/i;
 const WHY_NONE = /\bno hidden test:\s*[\p{L}\p{N}]/iu;
 const GATE_BLOCK = { status: /./, blocking: /./, blockers: /./, candidate: /./, suggested_next: /./ };
@@ -48,8 +52,10 @@ function itemOf(file) {
   return null;
 }
 
+// The entries of a Files cell as tools/waves reads them: commas or semicolons, each with an optional line number and note.
 const docsOnly = (cell) => {
-  const entries = cell.split(',').map((e) => e.replace(/`|\*\*/g, '').trim()).filter(Boolean);
+  const entries = cell.replace(/\([^()]*\)/g, '').split(/[,;]/)
+    .map((e) => e.replace(/`|\*\*/g, '').trim().replace(/:\d+(?:[-–]\d+)?$/, '')).filter(Boolean);
   return entries.length > 0 && entries.every((e) => NO_FILE.test(e) || isDocsOrConfig(e.replaceAll('\\', '/')));
 };
 
@@ -98,10 +104,12 @@ function evidence(s) {
   return items;
 }
 
-// What may be a path in an evidence item: each code span and each word, without a line number after it.
-const pathsIn = (item) => [...[...item.matchAll(/(`+)(.+?)\1/g)].map((m) => m[2]), ...item.split(/[\s`,;()[\]<>"']+/)]
-  .map((w) => w.trim().replace(/[.:]+$/, '').replace(/(?::\d+(?:[-–]\d+)?)+$/, ''))
-  .filter((w) => /[./\\]/.test(w));
+// What may be a path in an evidence item: each code span, and each word with a dot or a slash, without a line number after it.
+const bare = (w) => w.trim().replace(/[.:]+$/, '').replace(/(?::\d+(?:[-–]\d+)?)+$/, '');
+const pathsIn = (item) => [
+  ...[...item.matchAll(/(`+)(.+?)\1/g)].map((m) => bare(m[2])),
+  ...item.split(/[\s`,;()[\]<>"']+/).map(bare).filter((w) => /[./\\]/.test(w)),
+];
 
 const isFile = (file) => {
   try { return fs.statSync(file).isFile(); } catch { return false; }
@@ -125,7 +133,7 @@ function citesItemFile(plan, s) {
 function briefMissing(plan) {
   const s = visible(plan.text);
   const registered = tablesIn(s, 0, s.log).some((t) => ['id', 'blocks', 'state'].every((n) => t.names.includes(n)))
-    || s.lines.slice(0, s.log).some((l) => /^(Gap register: none|No gaps:)/.test(l));
+    || s.lines.slice(0, s.log).some((l) => NO_GAPS.test(l));
   const words = [
     ...(citesItemFile(plan, s) ? [] : ['no evidence cites a file of the item']),
     ...(registered ? [] : ['no gap register and no line that says there is no gap']),
@@ -133,17 +141,20 @@ function briefMissing(plan) {
   return words.length ? words.join(', and ') : null;
 }
 
-// A dated `Owner words` line with a quote under it, or an OWNER-SAID item of the evidence with a date and quoted words.
+// A dated line that starts with Owner, with its quote on it or under it, or an OWNER-SAID item of the evidence with both.
 function answered(plan) {
   const s = visible(plan.text);
   const before = s.lines.slice(0, s.log);
-  return before.some((l, i) => l.startsWith('Owner words') && DATE.test(l) && before.slice(i + 1, i + 4).some((q) => /^\s*>/.test(q)))
-    || evidence(s).some((item) => /\bOWNER-SAID\b/.test(item) && DATE.test(item) && ownerQuote(item));
+  return before.some((l, i) => OWNER_LINE.test(l) && DATE.test(l) && (QUOTED.test(l) || before.slice(i + 1, i + 4).some((q) => QUOTE_LINE.test(q))))
+    || evidence(s).some((item) => /\bOWNER-SAID\b/.test(item) && DATE.test(item) && QUOTED.test(item));
 }
 
-// Whether a report of audits/ passes this digest. Those whose name starts with that of the plan are read first, as they are
-// likely its own, then the others only when none of those passes, each group newest first, as the recheck is the last one
-// written. A name only orders. The search stops at the first that passes, or after SEARCH_MS.
+// The name of a plan without .md and a last -PLAN, as its audit files and hidden tests are named.
+const stemOf = (file) => path.basename(file).replace(/\.md$/i, '').replace(/-PLAN$/i, '');
+
+// Whether a report of audits/ passes this digest: the newest one that names it decides, as the recheck is the last one
+// written. Those whose name starts with that of the plan are read first, as they are likely its own, then the others only
+// when none of those names it. No file is opened after SEARCH_MS; a report read by then counts, however late.
 function search(dir, planFile, digest) {
   const deadline = Date.now() + SEARCH_MS;
   let entries;
@@ -151,7 +162,7 @@ function search(dir, planFile, digest) {
     if (e.code === 'ENOENT') return 'none';
     throw e;
   }
-  const stem = path.basename(planFile).replace(/\.md$/i, '').replace(/-PLAN$/i, '').toLowerCase();
+  const stem = stemOf(planFile).toLowerCase();
   const names = entries.filter((e) => e.isFile() && /\.md$/i.test(e.name)).map((e) => e.name);
   const named = (name) => name.toLowerCase().startsWith(stem);
   let failure;
@@ -160,13 +171,13 @@ function search(dir, planFile, digest) {
     for (const name of group) {
       if (Date.now() > deadline) return 'late';
       const file = path.join(dir, name);
-      reports.push({ file, time: fs.statSync(file).mtimeMs });
+      try { reports.push({ file, time: fs.statSync(file).mtimeMs }); } catch (e) { failure = e; }
     }
     for (const { file } of reports.sort((a, b) => b.time - a.time)) {
       if (Date.now() > deadline) return 'late';
       try {
         const { fields } = readBlock(fs.readFileSync(file, 'utf8'), 'kaizen-gate', GATE_BLOCK, ['blocking', 'blockers', 'suggested_next']);
-        if (fields?.status === 'PASS' && fields.candidate === digest) return 'passed';
+        if (fields?.candidate === digest) return fields.status === 'PASS' && fields.blocking !== 'yes' ? 'passed' : 'none';
       } catch (e) { failure = e; }
     }
   }
@@ -181,17 +192,22 @@ const skips = (line) => {
 };
 
 function judgeMissing(plan) {
-  const s = scan(plan.text);
-  if (s.lines.slice(s.log).some(skips)) return null;
+  const s = visible(plan.text);
+  const log = section(s, /^##\s+Log\b/i);
+  if (log && s.lines.slice(log.from, log.to).some(skips)) return null;
   const found = search(path.join(plan.item, 'audits'), plan.path, plan.digest);
   if (found === 'passed') return null;
   return found === 'late' ? 'not found in 5 s' : 'no judge report passes the digest of the plan';
 }
 
-// The store is asked only yes or no; it says nothing about where the tests are.
-const untested = (plan) => liveRows(plan.rows).some((r) => r.risk === 'high' && COMMAND.test(r.validator)
-  && !PLANNED.test(r.detail) && !WHY_NONE.test(r.detail)
-  && !judgeStore.hasTest(path.basename(plan.item), plain(r.id).split(/\s+/)[0]));
+// The tasks a hidden test is asked for.
+const testable = (plan) => liveRows(plan.rows).filter((r) => r.risk === 'high' && COMMAND.test(r.validator));
+
+// Plans of one item share their task ids, so a test is kept under the name of the plan and the id. The store is asked only
+// yes or no; it says nothing about where the tests are.
+const keyOf = (plan, row) => `${stemOf(plan.path)}-${plain(row.id).split(/\s+/)[0].replace(/[^\p{L}\p{N}]+$/u, '')}`;
+const untested = (plan) => testable(plan).some((r) => !PLANNED.test(r.detail) && !WHY_NONE.test(r.detail)
+  && !judgeStore.hasTest(path.basename(plan.item), keyOf(plan, r)));
 
 // A value from outside in a line that may be pasted: quoted, or as data when it could act in a shell.
 const word = (value) => (shellWord(value) === value ? `'${value}'` : shellWord(value));
@@ -208,7 +224,7 @@ export const RULES = [
       if (parts.gate.status === 'PASS') return null;
       return parts.gate.error ? 'the plan gate could not run' : 'the plan gate does not pass';
     },
-    proof: (plan) => `Run node ${toolAt('../plan-lint/plan-lint.mjs')} --gate --repo <repository> ${word(plan.path)} and fix what it names.`,
+    proof: (plan) => `Run node ${toolAt('../plan-lint/plan-lint.mjs')} --gate --repo <repository> ${word(plan.path)} and fix what it names. When it cites another repository, approve it with --also <folder> for each one.`,
   },
   {
     name: 'estimate',
@@ -236,7 +252,7 @@ export const RULES = [
     fn: 'F22',
     due: ofItem,
     missing: (plan) => (answered(plan) ? null : 'no answer of the owner with a date and words in quotes'),
-    proof: (plan) => `In ${word(plan.path)}, write a line Owner words, <date>: with the quote under it (> ...), or an OWNER-SAID evidence item with the date and the words in quotes.`,
+    proof: (plan) => `In ${word(plan.path)}, write a line Owner words, <date>: with the quote on it or under it (> ...), or an OWNER-SAID evidence item with the date and the words in quotes.`,
   },
   {
     name: 'judge',
@@ -248,9 +264,9 @@ export const RULES = [
   {
     name: 'hidden-test',
     fn: 'F40',
-    due: ofItem,
+    due: (plan) => ofItem(plan) && testable(plan).length > 0,
     missing: (plan) => (untested(plan) ? 'a high task with a command has no hidden test' : null),
-    proof: (plan) => `Put it with node ${toolAt('../judge/judge.mjs')} put ${word(path.basename(plan.item))} <task> <file>, or say hidden test: planned, or no hidden test: <reason>, in the Detail of each high task of ${word(plan.path)}.`,
+    proof: (plan) => `Put it with node ${toolAt('../judge/judge.mjs')} put ${word(path.basename(plan.item))} <key> <file>, the key of each high task being ${shellWord(stemOf(plan.path))}-<its id>, or say hidden test: planned, or no hidden test: <reason>, in the Detail of each high task of ${word(plan.path)}.`,
   },
 ];
 
@@ -262,9 +278,12 @@ export const dueRules = (plan, rules) => rules.filter((rule) => {
   try { return rule.due(plan); } catch { return true; }
 });
 
-// The rules the plan asks that have something missing, with their words.
+// The rules the plan asks that have something missing, with their words. An error gives its code only: its text may hold a path.
 export const missingRules = (plan, rules) => dueRules(plan, rules).flatMap((rule) => {
   let words;
-  try { words = rule.missing(plan); } catch { words = 'could not be read'; }
+  try { words = rule.missing(plan); } catch (e) {
+    const { code } = plan.failure ?? e;
+    words = code ? `could not be read (${code})` : 'could not be read';
+  }
   return words ? [{ rule, words }] : [];
 });

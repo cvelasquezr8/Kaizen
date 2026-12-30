@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { planDigest } from '../plan-lint/digest.mjs';
+import { RULES, dueRules, missingRules } from './plan-rules.mjs';
 
 const tool = fileURLToPath(new URL('./approve-work.mjs', import.meta.url));
 const judgeTool = fileURLToPath(new URL('../judge/judge.mjs', import.meta.url));
@@ -77,6 +78,24 @@ const plan = ({ rows = THREE, estimate = ESTIMATE_LINE, evidence = EVIDENCE, reg
 ].join('\n');
 const CHANGE_ONLY = { owner: [], register: [], evidence: [EVIDENCE[0]], estimate: '' };
 
+// How the line of an item plan names it: the item number, the file and the start of its digest.
+const named = (text, file = 'PLAN.md') => `(001 ${file} ${planDigest(text).slice(0, 12)})`;
+
+// Loads the given source ahead of the command, with fs at hand.
+const preload = (source) => {
+  const script = put(`${fresh('preload')}/preload.mjs`, `import fs from 'node:fs';\n${source}\n`);
+  return { NODE_OPTIONS: `--import ${pathToFileURL(script).href}` };
+};
+// Makes this call of fs throw an error with the code for a path the pattern matches.
+const failing = (call, pattern, code) => preload(`const real = fs.${call};
+fs.${call} = (f, ...r) => {
+  if (/${pattern}/.test(String(f))) throw Object.assign(new Error('${code}: ' + f), { code: '${code}' });
+  return real(f, ...r);
+};`);
+// Ends the command, with exit 9, at its first look into audits/.
+const dieAtReports = () => preload(`const real = fs.readdirSync;
+fs.readdirSync = (d, ...r) => { if (/audits$/.test(String(d))) process.exit(9); return real(d, ...r); };`);
+
 const report = (digest, status = 'PASS') => [
   '# Recheck', '', '```kaizen-gate', `status: ${status}`, 'blocking: no', 'blockers: none', `candidate: ${digest}`, 'suggested_next: approve', '```', '',
 ].join('\n');
@@ -99,8 +118,8 @@ function world() {
   };
   const planAt = (text, file = `${item}/PLAN.md`) => put(file, text);
   const passed = (text, name = 'T0-recheck.md') => put(`${item}/audits/${name}`, report(planDigest(text)));
-  const approve = (file, { on = repo, extra = {}, quote = 'go ahead' } = {}) => {
-    const r = spawnSync(process.execPath, [tool, 'add', '--repo', on, '--plan', file, '--quote', quote], { encoding: 'utf8', env: { ...env, ...extra }, cwd: root });
+  const approve = (file, { on = repo, also = [], extra = {}, quote = 'go ahead' } = {}) => {
+    const r = spawnSync(process.execPath, [tool, 'add', '--repo', on, ...also.flatMap((dir) => ['--also', dir]), '--plan', file, '--quote', quote], { encoding: 'utf8', env: { ...env, ...extra }, cwd: root });
     return { status: r.status, out: r.stdout, err: r.stderr };
   };
   // Approved and nothing said: what log mode looks like from outside.
@@ -140,7 +159,7 @@ function complete(options, file) {
   const text = plan(options);
   const at = w.planAt(text, file && `${w.item}/${file}`);
   w.passed(text);
-  w.hidden('T1', 'T2', 'T3');
+  w.hidden('PLAN-T1', 'PLAN-T2', 'PLAN-T3');
   return { w, at, text };
 }
 // The same plan outside every item folder: a Change.
@@ -175,7 +194,7 @@ test('gate: a plan the gate does not pass is one would-deny line, and the approv
   const lines = w.lines();
   assert.deepEqual(lines.map(({ time, ...rest }) => rest), [{
     session: 'sess-1', caller: 'main', guard: 'approve-work', rule: 'gate', verdict: 'would-deny', hatch: null, allowlist: null,
-    reason: 'F24 the plan gate does not pass (PLAN.md)',
+    reason: `F24 the plan gate does not pass ${named(text)}`,
   }]);
   assert.deepEqual(w.record(at).missing, ['gate']);
   assert.equal(w.entries().length, 1);
@@ -201,9 +220,9 @@ test('gate: a title is no plan file and is asked nothing', () => {
 
 test('estimate: an item plan with no Estimate line, or a live task with no minutes, is one line', () => {
   for (const options of [{ estimate: '' }, { rows: [row('T1 Alpha', { detail: 'S1; depends on none; risk high' }), ...THREE.slice(1)] }]) {
-    const { w, at } = complete(options);
+    const { w, at, text } = complete(options);
     w.quiet(at);
-    assert.deepEqual(w.said('estimate'), ['F16 no Estimate line or a live task without minutes (PLAN.md)']);
+    assert.deepEqual(w.said('estimate'), [`F16 no Estimate line or a live task without minutes ${named(text)}`]);
     assert.ok(w.record(at).missing.includes('estimate'));
   }
 });
@@ -229,9 +248,9 @@ test('estimate: a Change is not asked for it', () => {
 const UNREADABLE = row('T2 Beta', { detail: 'S1; depends on the audit; est 30 min; risk high' });
 
 test('waves: three open tasks whose waves cannot be worked out are one line', () => {
-  const { w, at } = complete({ rows: [THREE[0], UNREADABLE, THREE[2]] });
+  const { w, at, text } = complete({ rows: [THREE[0], UNREADABLE, THREE[2]] });
   w.quiet(at);
-  assert.deepEqual(w.said('waves'), ['F19 the waves of the open tasks could not be worked out (PLAN.md)']);
+  assert.deepEqual(w.said('waves'), [`F19 the waves of the open tasks could not be worked out ${named(text)}`]);
 });
 
 test('waves: three open tasks whose waves are kept leave no line', () => {
@@ -267,9 +286,9 @@ test('brief: an item plan that cites no file of its item, or keeps no gap regist
     [{ register: [], evidence: [EVIDENCE[0]] }, `${NO_FILE}, and ${NO_REGISTER}`],
   ];
   for (const [options, words] of cases) {
-    const { w, at } = complete(options);
+    const { w, at, text } = complete(options);
     w.quiet(at);
-    assert.deepEqual(w.said('brief'), [`F21 ${words} (PLAN.md)`], JSON.stringify(options));
+    assert.deepEqual(w.said('brief'), [`F21 ${words} ${named(text)}`], JSON.stringify(options));
   }
 });
 
@@ -306,9 +325,9 @@ test('answers: an item plan with no dated words of the owner is one line', () =>
     { owner: [], evidence: [...EVIDENCE, '- E3 OWNER-SAID: he said "record first".'] },
     { owner: [], log: ['Owner words, 2026-12-15:', '> do it'] },
   ]) {
-    const { w, at } = complete(options);
+    const { w, at, text } = complete(options);
     w.quiet(at);
-    assert.deepEqual(w.said('answers'), ['F22 no answer of the owner with a date and words in quotes (PLAN.md)'], JSON.stringify(options));
+    assert.deepEqual(w.said('answers'), [`F22 no answer of the owner with a date and words in quotes ${named(text)}`], JSON.stringify(options));
   }
 });
 
@@ -333,7 +352,7 @@ test('answers: a Change is not asked for them', () => {
 // ---- judge --------------------------------------------------------------------------------------------------------
 
 test('judge: a medium or high plan with no report that passes its digest is one line, and the search stops after 5 s', () => {
-  const NONE = 'F23 no judge report passes the digest of the plan (PLAN.md)';
+  const NONE = 'F23 no judge report passes the digest of the plan';
   const medium = [row('T1 Alpha', { detail: 'S1; depends on none; est 30 min; risk normal' })];
   for (const [options, files] of [
     [{ rows: medium }, {}],
@@ -350,7 +369,7 @@ test('judge: a medium or high plan with no report that passes its digest is one 
     const at = w.planAt(plan(options));
     for (const [name, text] of Object.entries(files)) put(`${w.item}/audits/${name}`, text);
     w.quiet(at);
-    assert.deepEqual(w.said('judge'), [NONE], JSON.stringify([options, files]));
+    assert.deepEqual(w.said('judge'), [`${NONE} ${named(plan(options))}`], JSON.stringify([options, files]));
   }
   // Each report read takes six seconds of the clock of the command.
   const w = world();
@@ -358,7 +377,7 @@ test('judge: a medium or high plan with no report that passes its digest is one 
   put(`${w.item}/audits/A.md`, 'nothing\n');
   put(`${w.item}/audits/B.md`, 'nothing\n');
   w.quiet(at, { extra: slow(['readFileSync'], 6000) });
-  assert.deepEqual(w.said('judge'), ['F23 not found in 5 s (PLAN.md)']);
+  assert.deepEqual(w.said('judge'), [`F23 not found in 5 s ${named(plan())}`]);
 });
 
 test('judge: a report that passes the digest, or a skip with its reason in the Log, leaves no line', () => {
@@ -411,7 +430,7 @@ test('judge: an item plan of tier low is not asked for one', () => {
 
 // ---- hidden test --------------------------------------------------------------------------------------------------
 
-const NO_HIDDEN = 'F40 a high task with a command has no hidden test (PLAN.md)';
+const NO_HIDDEN = 'F40 a high task with a command has no hidden test';
 
 test('hidden-test: a high task with a command and no hidden test is one line', () => {
   const w = world();
@@ -419,10 +438,11 @@ test('hidden-test: a high task with a command and no hidden test is one line', (
   const at = w.planAt(text);
   w.passed(text);
   w.quiet(at);
-  assert.deepEqual(w.said('hidden-test'), [NO_HIDDEN], 'no store');
-  w.hidden('T1', 'T2');
-  w.quiet(w.planAt(text, `${w.item}/SECOND.md`));
-  assert.deepEqual(w.said('hidden-test').slice(1), ['F40 a high task with a command has no hidden test (SECOND.md)'], 'one task with none');
+  assert.deepEqual(w.said('hidden-test'), [`${NO_HIDDEN} ${named(text)}`], 'no store');
+  w.hidden('SECOND-T1', 'SECOND-T2');
+  const changed = text.replace('Rule one', 'Rule two');
+  w.quiet(w.planAt(changed, `${w.item}/SECOND.md`));
+  assert.deepEqual(w.said('hidden-test').slice(1), [`${NO_HIDDEN} ${named(changed, 'SECOND.md')}`], 'one task with none');
 });
 
 test('hidden-test: a hidden test for every high task with a command leaves no line', () => {
@@ -492,8 +512,9 @@ test('enforce mode: each missing rule is named with its proof, nothing is writte
   assert.equal(r.out, '');
   const printed = r.err.trimEnd().split('\n');
   assert.equal(printed.length, 2, r.err);
-  assert.match(printed[0], /^approve-work: answers \(F22\): no answer of the owner with a date and words in quotes \(PLAN\.md\)\. .*Owner words/);
-  assert.match(printed[1], /^approve-work: judge \(F23\): no judge report passes the digest of the plan \(PLAN\.md\)\. .*audits\//);
+  assert.match(printed[0], /^approve-work: answers \(F22\): no answer of the owner with a date and words in quotes \(001 PLAN\.md [0-9a-f]{12}\)\. .*Owner words/);
+  assert.match(printed[1], /^approve-work: judge \(F23\): no judge report passes the digest of the plan \(001 PLAN\.md [0-9a-f]{12}\)\. .*audits\//);
+  assert.ok(printed.every((l) => l.includes(named(text))), r.err);
   assert.ok(printed[1].includes(planDigest(text)), printed[1]);
   assert.match(printed[1], /every task corrects a confirmed finding or the risk tier of the plan is low/);
   assert.deepEqual(w.entries(), []);
@@ -505,19 +526,23 @@ test('enforce mode: each missing rule is named with its proof, nothing is writte
   const full = plan();
   w.planAt(full);
   w.passed(full);
-  w.hidden('T1', 'T2', 'T3');
+  w.hidden('PLAN-T1', 'PLAN-T2', 'PLAN-T3');
   const done = w.quiet(at);
   assert.match(done.out, /^APPROVED feat\/x in .+\nrecord: .+PLAN\.approval\.json\n$/);
   assert.equal(w.entries().length, 1);
 
-  // A line that cannot be written stops nothing.
+  // The refusal stands when its line cannot be written, which is said in one line.
   const other = world();
-  other.guards({ mode: 'enforce' });
+  other.guards({ mode: 'log', rules: { judge: 'enforce' } });
   put(`${other.home}/logs`, 'a file where the folder of the log goes\n');
-  const ran = other.approve(other.planAt(plan()));
-  assert.equal(ran.status, 0, ran.err);
-  assert.equal(ran.err.trim().split('\n').length, 1, ran.err);
-  assert.equal(other.entries().length, 1);
+  const refused = other.planAt(plan());
+  const ran = other.approve(refused);
+  assert.equal(ran.status, 1, ran.err);
+  assert.equal(ran.err.trim().split('\n').length, 2, ran.err);
+  assert.match(ran.err, /^approve-work: a decision line cannot be written/);
+  assert.match(ran.err, /judge \(F23\)/);
+  assert.deepEqual(other.entries(), []);
+  assert.equal(other.record(refused), null);
 });
 
 test('a note with no task table is asked nothing, also under enforce', () => {
@@ -542,7 +567,7 @@ test('hidden-test: a task whose test is planned, or that says why it has none, l
   assert.deepEqual(w.said('hidden-test'), []);
   const bare = world();
   bare.quiet(bare.planAt(plan({ rows: [row('T1 Alpha', { detail: detail('no hidden test:') })] })));
-  assert.deepEqual(bare.said('hidden-test'), [NO_HIDDEN]);
+  assert.deepEqual(bare.said('hidden-test'), [`${NO_HIDDEN} ${named(plan({ rows: [row('T1 Alpha', { detail: detail('no hidden test:') })] }))}`]);
 });
 
 test('the modes and the lines are those of the profile that runs the command, and an importer keeps its own home', () => {
@@ -587,7 +612,7 @@ test('no output, line or record holds a path of the judge store', () => {
   fs.mkdirSync(`${w.judgeHome}/judge.json`);
   r = w.approve(at);
   assert.equal(r.status, 1, r.out + r.err);
-  assert.match(r.err, /hidden-test \(F40\): could not be read \(PLAN\.md\)/);
+  assert.match(r.err, /hidden-test \(F40\): could not be read \(001 PLAN\.md [0-9a-f]{12}\)/);
   clean(r.out, r.err, all());
   w.guards({ mode: 'log' });
   r = w.quiet(at);
@@ -604,4 +629,296 @@ test('the skip variable takes one rule out of the list, only in a test run', () 
   const r = skipped.approve(at, { extra: { KAIZEN_TEST_SKIP_RULE: 'judge' } });
   assert.equal(r.status, 1, r.out + r.err);
   assert.match(r.err, /judge \(F23\)/);
+});
+
+// ---- the gate over several repositories -----------------------------------------------------------------------------
+
+const ownRepo = (file) => {
+  const dir = fresh('other-repo');
+  git(dir, 'init', '-q', '-b', 'feat/x');
+  put(`${dir}/${file}`, 'export {};\n');
+  git(dir, 'add', '.');
+  git(dir, 'commit', '-q', '-m', 'chore: init');
+  return dir;
+};
+
+test('gate: with --also, a plan that cites other repositories is approved for each of its own, under enforce', () => {
+  const other = ownRepo('code/in-other.mjs');
+  const third = ownRepo('code/in-third.mjs');
+  const { w } = complete();
+  const text = plan({ evidence: [...EVIDENCE, '- E3 VERIFIED (this machine, 2026-12-15): the other halves (`code/in-other.mjs:1`, `code/in-third.mjs:1`).'] });
+  const at = w.planAt(text);
+  w.passed(text);
+  w.guards({ mode: 'enforce' });
+  const without = w.approve(at);
+  assert.equal(without.status, 1, without.out + without.err);
+  assert.match(without.err, /gate \(F24\).*--also <folder>/);
+  w.quiet(at, { also: [other, third] });
+  w.quiet(at, { on: other, also: [third] });
+  assert.equal(w.entries().length, 2);
+  assert.equal(w.said('gate').length, 1);
+});
+
+// ---- one line per rule and digest, and what a line says --------------------------------------------------------------
+
+test('enforce mode: the same digest refused again writes no second line, of the rule that refuses or of another', () => {
+  const w = world();
+  const text = plan();
+  const at = w.planAt(text);
+  w.guards({ mode: 'log', rules: { judge: 'enforce' } });
+  assert.equal(w.approve(at).status, 1);
+  assert.equal(w.approve(at).status, 1);
+  const two = [['judge', 'deny'], ['hidden-test', 'would-deny']];
+  assert.deepEqual(w.lines().map((l) => [l.rule, l.verdict]), two);
+  w.passed(text);
+  w.quiet(at);
+  assert.deepEqual(w.lines().map((l) => [l.rule, l.verdict]), two);
+});
+
+test('one line per profile, rule and digest: a line that failed is written later, A, B, A is two cases', () => {
+  const w = world();
+  const at = w.planAt(plan());
+  put(`${w.home}/logs`, 'x');
+  assert.equal(w.approve(at).status, 0);
+  fs.rmSync(`${w.home}/logs`);
+  w.quiet(at);
+  assert.equal(w.said('judge').length, 1, 'written once it can be');
+  w.planAt(plan({ evidence: [...EVIDENCE, 'More.'] }));
+  w.quiet(at);
+  w.planAt(plan());
+  w.quiet(at);
+  assert.equal(w.said('judge').length, 2, 'A, B, A');
+  const other = fresh('home');
+  w.quiet(at, { extra: { KAIZEN_GUARD_HOME: other } });
+  assert.equal(w.lines(other).filter((l) => l.rule === 'judge').length, 1, 'another profile');
+});
+
+test('enforce mode: the record beside the plan is not read before a refusal', () => {
+  const w = world();
+  const at = w.planAt(plan());
+  w.quiet(at);
+  w.guards({ mode: 'log', rules: { judge: 'enforce' } });
+  const seen = `${w.home}/record-read`;
+  const extra = preload(`const real = fs.readFileSync;
+fs.readFileSync = (f, ...r) => { if (/approval\\.json$/.test(String(f))) fs.writeFileSync(${JSON.stringify(seen)}, 'x'); return real(f, ...r); };`);
+  assert.equal(w.approve(at, { extra }).status, 1);
+  assert.ok(!fs.existsSync(seen));
+});
+
+test('enforce mode: a damaged list is said as such and is no case of a rule', () => {
+  const { w, at } = complete();
+  w.guards({ mode: 'enforce' });
+  put(`${w.home}/state/approved-work.json`, '{');
+  const r = w.approve(at);
+  assert.equal(r.status, 1);
+  assert.match(r.err, /approved-work list cannot be read as a list/);
+  assert.deepEqual(w.lines(), []);
+});
+
+test('a line names the item, the file and the digest, and what could not be read only by the code of its error', () => {
+  const w = world();
+  put(`${w.item}/audits/A.md`, 'x');
+  w.quiet(w.planAt(plan()), { extra: failing('readdirSync', 'audits$', 'EACCES') });
+  assert.deepEqual(w.said('judge'), [`F23 could not be read (EACCES) ${named(plan())}`]);
+  // A Change has no item number.
+  const loose = world();
+  const text = plan({ ...CHANGE_ONLY, evidence: ['- E1 VERIFIED (this machine, 2026-12-15): nothing is there (`code/nowhere.mjs:1`).'] });
+  loose.quiet(loose.planAt(text, `${fresh('loose')}/PLAN.md`));
+  assert.deepEqual(loose.said('gate'), [`F24 the plan gate does not pass (PLAN.md ${planDigest(text).slice(0, 12)})`]);
+});
+
+// ---- the order of the entry and the rules ----------------------------------------------------------------------------
+
+test('log mode: the entry is written before any rule looks at the plan', () => {
+  const { w, at } = complete();
+  assert.equal(w.approve(at, { extra: dieAtReports() }).status, 9);
+  assert.equal(w.entries().length, 1);
+});
+
+test('hidden-test: in enforce, a plan with no high task with a command has its entry before any rule looks', () => {
+  const w = world();
+  w.guards({ mode: 'log', rules: { 'hidden-test': 'enforce' } });
+  const at = w.planAt(plan({ rows: [row('T1 Alpha', { detail: 'S1; depends on none; est 30 min; risk normal' })] }));
+  assert.equal(w.approve(at, { extra: dieAtReports() }).status, 9);
+  assert.equal(w.entries().length, 1);
+});
+
+test('log mode: a proof given later takes its rule out of the record', () => {
+  const w = world();
+  const text = plan();
+  const at = w.planAt(text);
+  w.quiet(at);
+  assert.deepEqual(w.record(at).missing, ['judge', 'hidden-test']);
+  w.passed(text);
+  w.hidden('PLAN-T1', 'PLAN-T2', 'PLAN-T3');
+  w.quiet(at);
+  assert.ok(!('missing' in w.record(at)));
+});
+
+// ---- what each rule reads ---------------------------------------------------------------------------------------------
+
+test('an item in items-resolved is an item, and what stands in a comment, a fence or outside its section is no proof', () => {
+  const w = world();
+  const resolved = w.item.replace(/\/([^/]+)$/, '/items-resolved/$1');
+  w.quiet(w.planAt(plan(), `${resolved}/PLAN.md`));
+  assert.equal(w.said('judge').length, 1);
+  const hiddenProofs = world();
+  hiddenProofs.quiet(hiddenProofs.planAt(plan({
+    owner: ['<!--', 'Owner words, 2026-12-15:', '> do it', '-->', ''],
+    register: ['```', 'Gap register: none', '```', 'plan judge skipped: the risk tier is low', ''],
+    log: ['', ...REGISTER.slice(1)],
+  })));
+  for (const rule of ['answers', 'brief', 'judge']) assert.equal(hiddenProofs.said(rule).length, 1, rule);
+});
+
+test('answers: a quote on the dated owner line, or a short one, counts; an empty one does not', () => {
+  for (const [options, missing] of [
+    [{ owner: ['Owner words (verbatim, 2026-12-15): "Sí, probá la opción 2".', ''] }, 0],
+    [{ owner: ["Owner's request, verbatim (2026-12-15): \u201cplan corto\u201d", ''] }, 0],
+    [{ owner: ['Owner decision, 2026-12-15: "sí"', ''] }, 0],
+    [{ owner: ['Owner words, 2026-12-15:', '> sí', ''] }, 0],
+    [{ owner: [], evidence: [...EVIDENCE, '- E3 OWNER-SAID (2026-12-15): asked whether to record first: "si".'] }, 0],
+    [{ owner: ['Owner words, 2026-12-15:', '>', ''] }, 1],
+    [{ owner: ['Owner words, 2026-12-15: "   "', ''] }, 1],
+    [{ owner: ['Owner words, 2026-12-15: he agreed.', ''] }, 1],
+    [{ owner: ['The Owner said on 2026-12-15 "yes"', ''] }, 1],
+  ]) {
+    const w = world();
+    w.quiet(w.planAt(plan(options)));
+    assert.equal(w.said('answers').length, missing, JSON.stringify(options));
+  }
+});
+
+test('answers: a heading, list or bold mark may stand before Owner, a word in the middle of a sentence does not count', () => {
+  for (const [owner, missing] of [
+    [['## Owner words, 2026-12-15', '', '> do it this way', ''], 0],
+    [['- Owner words, 2026-12-15: "sí"', ''], 0],
+    [['1. Owner decision, 2026-12-15: "yes"', ''], 0],
+    [['- **Owner words** (2026-12-15): "yes"', ''], 0],
+    [['We asked the Owner on 2026-12-15 and got "yes".', ''], 1],
+    [['- We asked the Owner on 2026-12-15 and got "yes".', ''], 1],
+  ]) {
+    const w = world();
+    w.quiet(w.planAt(plan({ owner })));
+    assert.equal(w.said('answers').length, missing, owner[0]);
+  }
+});
+
+test('judge: a skip counts only in the visible lines of the Log section', () => {
+  const skip = 'plan judge skipped: the risk tier is low';
+  for (const [log, missing] of [
+    [[`- L2 ${skip}`], 0],
+    [['<!--', skip, '-->'], 1],
+    [['```', skip, '```'], 1],
+    [['', '## Later', skip], 1],
+  ]) {
+    const w = world();
+    w.quiet(w.planAt(plan({ log })));
+    assert.equal(w.said('judge').length, missing, log.join('|'));
+  }
+});
+
+test('judge: the newest report that names the digest decides, and its block must not say it blocks', () => {
+  const digest = planDigest(plan());
+  const blocking = report(digest).replace('blocking: no', 'blocking: yes').replace('blockers: none', 'blockers: F1');
+  for (const [older, newer, missing] of [
+    [report(digest), report(digest, 'FAIL'), 1],
+    [report(digest, 'FAIL'), report(digest), 0],
+    [report(digest), blocking, 1],
+  ]) {
+    const w = world();
+    const at = w.planAt(plan());
+    for (const [name, text, age] of [['T1-r1.md', older, 60], ['T1-r2.md', newer, 10]]) {
+      const file = put(`${w.item}/audits/${name}`, text);
+      fs.utimesSync(file, new Date(), new Date(Date.now() - age * 1000));
+    }
+    w.quiet(at);
+    assert.equal(w.said('judge').length, missing, `${older}\n${newer}`);
+  }
+});
+
+test('judge: a report that goes away while the search runs does not end it', () => {
+  const w = world();
+  const at = w.planAt(plan());
+  w.passed(plan());
+  put(`${w.item}/audits/A-gone.md`, 'x');
+  w.quiet(at, { extra: failing('statSync', 'A-gone', 'ENOENT') });
+  assert.deepEqual(w.said('judge'), []);
+});
+
+test('judge: a report that cannot be read is said with its code, unless another passes', () => {
+  const locked = failing('readFileSync', 'A-locked', 'EACCES');
+  for (const passes of [false, true]) {
+    const w = world();
+    const at = w.planAt(plan());
+    put(`${w.item}/audits/A-locked.md`, 'x');
+    if (passes) w.passed(plan());
+    w.quiet(at, { extra: locked });
+    assert.deepEqual(w.said('judge'), passes ? [] : [`F23 could not be read (EACCES) ${named(plan())}`]);
+  }
+});
+
+test('brief: a ticked file with no extension counts, Gaps: none is a line of no gaps and none of is not', () => {
+  const cited = [EVIDENCE[0], '- E2 VERIFIED (this machine, 2026-12-15): the research (`LICENSE`).'];
+  for (const [options, missing] of [
+    [{ evidence: cited }, 0],
+    [{ register: ['Gaps: none open.', ''] }, 0],
+    [{ register: ['Gap register: none of the 3 gaps is closed', ''] }, 1],
+    [{ register: ['Gaps: none of them is closed', ''] }, 1],
+  ]) {
+    const w = world();
+    put(`${w.item}/LICENSE`, 'x\n');
+    w.quiet(w.planAt(plan(options)));
+    assert.equal(w.said('brief').length, missing, JSON.stringify(options));
+  }
+});
+
+test('judge: the Files cell is read with commas or semicolons, notes in parentheses and line numbers', () => {
+  for (const [files, missing] of [
+    ['tools/x.mjs; docs/a.md', 1],
+    ['docs/a.md (new)', 0],
+    ['`docs/a.md:12-20`; docs/b.md:3', 0],
+    ['docs/a.md (was a.mjs, moved)', 0],
+  ]) {
+    const w = world();
+    w.quiet(w.planAt(plan({ rows: [row('T1 Alpha', { files, detail: 'S1; depends on none; est 30 min; risk normal' })] })));
+    assert.equal(w.said('judge').length, missing, files);
+  }
+});
+
+test('judge: a dropped row does not raise the tier of a plan', () => {
+  const w = world();
+  w.guards({ mode: 'log', rules: { judge: 'enforce' } });
+  w.quiet(w.planAt(plan({ rows: [
+    row('T1 Alpha', { files: 'docs/a.md', detail: 'S1; depends on none; est 30 min; risk normal' }),
+    row('T2 Beta', { state: 'dropped' }),
+  ] })));
+  assert.deepEqual(w.said('judge'), []);
+});
+
+test('hidden-test: the key is the name of the plan without its -PLAN and the id of the task without a mark after it', () => {
+  for (const [file, key, missing] of [
+    ['use/Export-Plan.md', 'Export-T1', 0],
+    ['use/NOTES.md', 'NOTES-T1', 0],
+    ['use/Export-Plan.md', 'T1', 1],
+    ['use/Export-Plan.md', 'Other-T1', 1],
+  ]) {
+    const w = world();
+    w.hidden(key);
+    w.quiet(w.planAt(plan({ rows: [row('T1: Alpha')] }), `${w.item}/${file}`));
+    assert.equal(w.said('hidden-test').length, missing, `${file} ${key}`);
+  }
+  const w = world();
+  w.guards({ mode: 'log', rules: { 'hidden-test': 'enforce' } });
+  const r = w.approve(w.planAt(plan(), `${w.item}/use/Export-Plan.md`));
+  assert.equal(r.status, 1, r.out + r.err);
+  assert.match(r.err, /the key of each high task being Export-<its id>/);
+});
+
+test('a rule that cannot tell whether it is asked is asked, and gives the code of what could not be read', () => {
+  const failure = Object.assign(new Error('denied'), { code: 'EACCES' });
+  const facts = { path: 'PLAN.md', text: null, rows: null, item: 'x', tier: null, digest: null, failure };
+  const rules = RULES.filter((r) => r.name === 'waves');
+  assert.deepEqual(dueRules(facts, rules), rules);
+  assert.deepEqual(missingRules(facts, rules).map((m) => m.words), ['could not be read (EACCES)']);
 });

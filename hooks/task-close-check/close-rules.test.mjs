@@ -7,6 +7,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { readiness } from '../lib/guard-report.mjs';
 import { sensitiveKind } from '../lib/path-policy.mjs';
+import { RULES as PLAN_RULES } from '../../tools/approve-work/plan-rules.mjs';
 import { RULES } from './close-rules.mjs';
 
 // The shipped table may be empty, so the hook under test is a copy of hooks/ and tools/ whose table holds the rules below.
@@ -427,6 +428,7 @@ test('close rules: an unknown rule name is ignored and named, and the list of cl
   const listed = JSON.parse(fs.readFileSync(path.join(repo, 'hooks', 'lib', 'hook-rules.json'), 'utf8'));
   assert.deepEqual(listed['close-check'], RULES.map((rule) => rule.name));
   assert.deepEqual(Object.keys(listed), ['close-check', 'worker-report', 'approve-work']);
+  assert.deepEqual(listed['approve-work'], PLAN_RULES.map((rule) => rule.name));
 
   const w = world(t);
   w.guards({ mode: 'log', rules: { 'no-such-rule': 'enforce' } });

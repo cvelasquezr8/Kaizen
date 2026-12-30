@@ -22,7 +22,7 @@ const fresh = (name) => { const d = fwd(path.join(root, `${name}${++made}`)); fs
 // The host session must not leak its own profile or role into the processes under test.
 const cleanEnv = (extra = {}) => {
   const env = { ...process.env };
-  for (const k of ['KAIZEN_ROLE', 'KAIZEN_PANE', 'CLAUDE_CONFIG_DIR', 'KAIZEN_GUARD_HOME', 'KAIZEN_GUARD_TEST', 'KAIZEN_GUARD_WSL']) delete env[k];
+  for (const k of ['KAIZEN_ROLE', 'KAIZEN_PANE', 'CLAUDE_CONFIG_DIR', 'KAIZEN_GUARD_HOME', 'KAIZEN_GUARD_TEST', 'KAIZEN_GUARD_WSL', 'KAIZEN_ITEMS_ROOT', 'KAIZEN_JUDGE_HOME']) delete env[k];
   return { ...env, ...extra };
 };
 

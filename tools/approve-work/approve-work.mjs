@@ -24,10 +24,10 @@ import { checkText, planOf, scan } from '../plan-lint/plan-lint.mjs';
 import { planWaves } from '../waves/waves.mjs';
 import { activeRules, dueRules, missingRules, openRows, planFacts } from './plan-rules.mjs';
 
-const USAGE = `usage: approve-work add --repo <dir> [--wsl <distro>] --plan <path or title> --quote "<owner words>" [--days n]
+const USAGE = `usage: approve-work add --repo <dir> [--wsl <distro>] [--also <dir>]... --plan <path or title> --quote "<owner words>" [--days n]
        approve-work remove --repo <path> --branch <name>
        approve-work list [--records [<plan>]]`;
-const OPTIONS = { add: ['repo', 'wsl', 'plan', 'quote', 'days'], remove: ['repo', 'branch'], list: [] };
+const OPTIONS = { add: ['repo', 'wsl', 'also', 'plan', 'quote', 'days'], remove: ['repo', 'branch'], list: [] };
 const PROTECTED_BRANCHES = new Set(['main', 'master', 'developer', 'develop']); // commit-guard's protected branches
 // The protected name behind a branch: a branch literally named heads/main is a text git also prints for main itself.
 const bareName = (branch) => branch.toLowerCase().replace(/^((refs\/)?heads\/)+/, '');
@@ -210,10 +210,10 @@ function readRecord(plan) {
 }
 
 // What the command `plan-lint --gate` answers, its first ten lines, over the folders that hold what a plan cites: the
-// repository approved, those of the live approvals of the same plan, and the Kaizen folder.
-function gateOf(text, plan, repo) {
+// repository approved and the others given with it, those of the live approvals of the same plan, and the Kaizen folder.
+function gateOf(text, plan, given) {
   const others = liveEntries().filter((e) => typeof e.plan === 'string' && path.isAbsolute(e.plan) && sameRepo(e.plan, plan)).map((e) => e.repo);
-  const repos = [...new Set([repo, ...others, process.env.KAIZEN_ROOT])].filter(Boolean);
+  const repos = [...new Set([...given, ...others, process.env.KAIZEN_ROOT])].filter(Boolean);
   const { status, lines } = checkText(text, plan, { repos, gate: true });
   return { status: status === 'PASS' ? 'PASS' : 'FAIL', findings: lines.slice(0, 10) };
 }
@@ -244,19 +244,9 @@ function part(take) {
 }
 
 // What the record holds of the plan itself, taken once for the rules and for the record.
-const partsOf = (text, plan, repo) => ({
-  gate: part(() => gateOf(text, plan, repo)), estimate: part(() => estimateOf(text)), waves: part(() => wavesOf(text)),
+const partsOf = (text, plan, repos) => ({
+  gate: part(() => gateOf(text, plan, repos)), estimate: part(() => estimateOf(text)), waves: part(() => wavesOf(text)),
 });
-
-// The rules a record of this digest already names: their lines are written, so the same plan approved again is one case.
-function recordedMissing(plan, digest) {
-  try {
-    const old = readRecord(plan);
-    return old && old.digest === digest && Array.isArray(old.missing) ? old.missing : [];
-  } catch {
-    return [];
-  }
-}
 
 // Writes the record of the plan beside it and returns where, or undefined when none was written: the approval itself never
 // depends on it. The same plan approved again keeps what another version of this tool added to the record.
@@ -302,19 +292,33 @@ function ruleModes() {
   return { modeOf: () => 'log', problem: `approve-work: ${problem}; every rule of a plan only records` };
 }
 
-// One decision line per missing rule, false when one cannot be written: that is said once, and then nothing is refused.
-function decide(plan, missing, verdict) {
+// How a line names the plan, never by a path: the number of its item, its file and the start of its digest.
+const nameOf = ({ path: plan, item, digest }) => [item && path.basename(item).slice(0, 3), shellWord(path.basename(plan)), digest?.slice(0, 12)].filter(Boolean).join(' ');
+
+// The lines of this tool in the decision log of the profile, none when there is no log to read.
+function ownLines() {
   try {
+    return fs.readFileSync(path.join(home(), 'logs', 'guards.jsonl'), 'utf8').split('\n').filter((l) => l.includes('"guard":"approve-work"'));
+  } catch {
+    return [];
+  }
+}
+
+// One decision line for each missing rule of a digest: the log is the memory of the lines already written. A line that cannot
+// be written is said once and changes nothing else.
+function decide(plan, missing, verdictOf) {
+  try {
+    const written = ownLines();
+    const end = plan.digest && `${plan.digest.slice(0, 12)})"`; // how the line of this digest ends
     for (const { rule, words } of missing) {
+      if (end && written.some((l) => l.includes(`"rule":"${rule.name}"`) && l.includes(end))) continue;
       logDecision({
-        guard: 'approve-work', rule: rule.name, verdict, session: process.env.CLAUDE_CODE_SESSION_ID,
-        reason: `${rule.fn} ${words} (${shellWord(path.basename(plan))})`,
+        guard: 'approve-work', rule: rule.name, verdict: verdictOf(rule), session: process.env.CLAUDE_CODE_SESSION_ID,
+        reason: `${rule.fn} ${words} (${nameOf(plan)})`,
       });
     }
-    return true;
   } catch (e) {
-    console.error(`approve-work: a decision line cannot be written, so every rule of a plan only records: ${oneLineOf(e)}`);
-    return false;
+    console.error(`approve-work: a decision line cannot be written: ${oneLineOf(e)}`);
   }
 }
 
@@ -326,28 +330,22 @@ function approvePlan(file, approval, writeEntry) {
   const enforced = (rule) => modeOf(rule.name) === 'enforce';
   let facts; // not read yet; null is a note with no task table, which is asked nothing
   let missing;
-  let unwritable = false; // a deny line could not be written: the approval goes on and writes no other line
+  const verdictOf = (rule) => (enforced(rule) ? 'deny' : 'would-deny');
   const look = () => {
     if (problem) console.error(problem);
-    if (facts.text !== null) facts.parts = partsOf(facts.text, file, approval.repo);
+    if (facts.text !== null) facts.parts = partsOf(facts.text, file, approval.repos);
     missing = missingRules(facts, rules);
-  };
-  const logged = () => {
-    const known = recordedMissing(file, facts.digest);
-    return missing.filter((m) => !enforced(m.rule) && !known.includes(m.rule.name));
   };
 
   if (rules.some(enforced)) {
+    readList(); // a damaged list is said as such, before a rule reads it
     facts = planFacts(file);
     if (facts && dueRules(facts, rules).some(enforced)) {
       look();
       const stops = missing.filter((m) => enforced(m.rule));
       if (stops.length) {
-        if (decide(file, stops, 'deny') && decide(file, logged(), 'would-deny')) {
-          const name = shellWord(path.basename(file));
-          throw new Refused(stops.map(({ rule, words }) => `${rule.name} (${rule.fn}): ${words} (${name}). ${rule.proof(facts)}`).join('\napprove-work: '));
-        }
-        unwritable = true;
+        decide(facts, missing, verdictOf);
+        throw new Refused(stops.map(({ rule, words }) => `${rule.name} (${rule.fn}): ${words} (${nameOf(facts)}). ${rule.proof(facts)}`).join('\napprove-work: '));
       }
     }
   }
@@ -358,9 +356,8 @@ function approvePlan(file, approval, writeEntry) {
     return undefined;
   }
   if (!missing) look();
-  const lines = unwritable ? [] : logged(); // asked before the record is replaced
   const record = recordPlan(facts, approval, missing);
-  decide(file, lines, 'would-deny');
+  decide(facts, missing, verdictOf);
   return record;
 }
 
@@ -370,7 +367,7 @@ export function checkWsl(dir, wsl) {
   if (!/^\/(?!\/)/.test(dir)) throw new Usage('with --wsl, --repo is an absolute Linux path (in Git Bash, set MSYS_NO_PATHCONV=1)');
 }
 
-export function add({ repo: dir, wsl, plan, quote, days: given }) {
+export function add({ repo: dir, wsl, also = [], plan, quote, days: given }) {
   if (!dir || !plan?.trim() || !quote?.trim()) throw new Usage('add needs --repo, --plan and --quote with the owner words');
   // The command printed for a missing approval holds `<the words of the owner>`: run as it is, it would record words nobody said.
   if (/^<.*>$/s.test(quote.trim())) throw new Usage('--quote is still the placeholder: give the words of the owner');
@@ -398,7 +395,7 @@ export function add({ repo: dir, wsl, plan, quote, days: given }) {
   };
   // A title is asked nothing and gets no record.
   if (!file) return writeEntry();
-  return inHome(() => approvePlan(file, { repo, quote, approved: entry.added }, writeEntry));
+  return inHome(() => approvePlan(file, { repos: [repo, ...also], quote, approved: entry.added }, writeEntry));
 }
 
 // The entries that still approve. No list is no entry; a file that cannot be read as a list throws.
@@ -467,7 +464,7 @@ function list({ records, plan }) {
 function main([command, ...args]) {
   if (!Object.hasOwn(OPTIONS, command ?? '')) throw new Usage('the command is add, remove or list');
   const listing = command === 'list';
-  const options = Object.fromEntries(OPTIONS[command].map((n) => [n, { type: 'string' }]));
+  const options = Object.fromEntries(OPTIONS[command].map((n) => [n, { type: 'string', multiple: n === 'also' }]));
   if (listing) options.records = { type: 'boolean' };
   let values;
   let positionals;
