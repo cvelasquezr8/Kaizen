@@ -136,22 +136,26 @@ test('a hook sees no KAIZEN, CLAUDE, GIT, ENGRAM, CODEX, secret, cloud or Node o
   // Names, and the values of the runner's own only: no value of this machine is written anywhere.
   const k = kit(t, {
     hooks: { guard: `const names = Object.keys(process.env).filter((name) => /^(KAIZEN_|CLAUDE|GIT_|ENGRAM_|CODEX_|ONEDRIVE|ANTHROPIC_|NODE_OPTIONS|STAND_)|PASS|PWD|SECRET|TOKEN|KEY|CREDENTIAL/i.test(name));
-process.stdout.write(JSON.stringify(Object.fromEntries(names.map((name) => [name, name.startsWith('KAIZEN_') ? process.env[name] : '']))));` },
+process.stdout.write(JSON.stringify(Object.fromEntries(names.map((name) => [name, /^KAIZEN_|^CLAUDE_PROJECT_DIR$/.test(name) ? process.env[name] : '']))));` },
     events: BASH,
-    cases: { one: { F01: (at) => ENTRY(`proof: (r) => { if (r.hooks[0]) fs.writeFileSync(${json(at('env'))}, r.hooks[0].stdout); return false; },`) } },
+    cases: { one: { F01: (at) => ENTRY(`proof: (r, s) => { if (r.hooks[0]) fs.appendFileSync(${json(at('env'))}, JSON.stringify({ seen: JSON.parse(r.hooks[0].stdout), repo: s.repo }) + '\\n'); return false; },`) } },
   });
   callerEnv(t, {
     KAIZEN_ITEMS_ROOT: k.at('items'), KAIZEN_ROLE: 'worker', kaizen_pane: 'p', KAIZEN_GUARD_FORCE_FAIL: 'guard',
     CLAUDECODE: '1', CLAUDE_CODE_SESSION_ID: 'caller', CLAUDE_PLUGIN_DATA: k.at('data'), GIT_DIR: k.at('no-repo'),
-    ENGRAM_DATA_DIR: k.at('memory'), CODEX_HOME: k.at('codex'),
+    CLAUDE_PROJECT_DIR: k.at('foreign'), ENGRAM_DATA_DIR: k.at('memory'), CODEX_HOME: k.at('codex'),
     STAND_PASSWORD: 'x', stand_pwd: 'x', STAND_SECRET_FILE: 'x', Stand_Token: 'x', STAND_API_KEY: 'x', STAND_CREDENTIALS: 'x',
     OneDriveStand: 'x', anthropic_stand: 'x', NODE_OPTIONS: '--no-warnings', STAND_KEPT: 'x',
   });
   await runFunctions(['F01'], k.options);
-  const seen = JSON.parse(fs.readFileSync(k.at('env'), 'utf8'));
-  assert.deepEqual(Object.keys(seen).sort(), ['CLAUDE_CONFIG_DIR', 'GIT_CEILING_DIRECTORIES', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_SYSTEM', 'KAIZEN_GUARD_HOME', 'KAIZEN_GUARD_TEST', 'KAIZEN_MEMCHECK_FAKE_FREE_GB', 'STAND_KEPT']);
-  assert.equal(seen.KAIZEN_GUARD_TEST, '1');
-  assert.equal(seen.KAIZEN_MEMCHECK_FAKE_FREE_GB, '32');
+  const started = lines(k.at('env')).map((line) => JSON.parse(line));
+  assert.equal(started.length, 2, 'the due and the quiet case');
+  for (const { seen, repo } of started) {
+    assert.deepEqual(Object.keys(seen).sort(), ['CLAUDE_CONFIG_DIR', 'CLAUDE_PROJECT_DIR', 'GIT_CEILING_DIRECTORIES', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_SYSTEM', 'KAIZEN_GUARD_HOME', 'KAIZEN_GUARD_TEST', 'KAIZEN_MEMCHECK_FAKE_FREE_GB', 'STAND_KEPT']);
+    assert.equal(seen.CLAUDE_PROJECT_DIR, repo);
+    assert.equal(seen.KAIZEN_GUARD_TEST, '1');
+    assert.equal(seen.KAIZEN_MEMCHECK_FAKE_FREE_GB, '32');
+  }
 });
 
 // Every folder and file under dir, with the bytes of each file.

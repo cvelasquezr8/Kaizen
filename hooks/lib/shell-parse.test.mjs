@@ -81,6 +81,11 @@ const rawCorpus = [
   ['sh', 'cat <<EOF\n$(rm x)\nEOF', ['cat', 'rm x']],
   ['sh', "cat <<'EOF'\n$(rm x)\nEOF", ['cat']],
   ['sh', 'bash <<EOF\nrm x\nEOF', ['bash', 'rm x']],
+  // a here-string is the script of a shell that names no script file, and data for everything else
+  ['sh', "bash <<< 'rm x'", ['bash', 'rm x']],
+  ['sh', 'sh -s <<<"rm x; ls"', ['sh -s', 'rm x', 'ls']],
+  ['sh', "bash run.sh <<< 'rm x'", ['bash run.sh']],
+  ['sh', "cat <<< 'rm x'", ['cat']],
   ['sh', 'cat <<-EOF\n\tx\n\tEOF\nrm y', ['cat', 'rm y']],
   ['sh', 'cat <<EOF | grep a\nx\nEOF', ['cat', 'grep a'], (r) => assert.deepEqual(r.commands[0].heredocs, ['x\n'])],
   ['sh', 'git commit -m "$(cat <<\'EOF\'\nfix: it\'s (done)\nEOF\n)" && ls', null, (r) => {
@@ -115,6 +120,9 @@ const rawCorpus = [
   ['sh', 'cmd /c "del /q x"', ['cmd /c <del /q x>', 'del /q x']],
   ['sh', 'cmd.exe /d /c rmdir /s /q x', ['cmd.exe /d /c rmdir /s /q x', 'rmdir /s /q x']],
   ['sh', 'cmd /k "dir"', ['cmd /k dir', 'dir']],
+  ['sh', 'cmd //c "del /q x"', ['cmd //c <del /q x>', 'del /q x']], // Git Bash rewrites a single /c as a path
+  ['sh', 'cmd.exe //K "dir"', ['cmd.exe //K dir', 'dir']],
+  ['sh', 'cmd ///c "del x"', ['cmd ///c <del x>']],
   ['powershell', 'cmd /c "del x"', ['cmd /c <del x>', 'del x']],
   // cmd dialect
   ['cmd', 'rd /s /q "<C>\\a b" & echo done', ['rd /s /q <<C>\\a b>', 'echo done']],

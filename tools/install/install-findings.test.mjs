@@ -81,7 +81,7 @@ test('[F7] an upgrade removes a recorded hook that left the snippet, and its scr
   assert.match(r.out, /^remove kaizen\/hooks\/task-close-check\/task-close-check\.mjs$/m);
   assert.deepEqual(json(`${target}/settings.json`).hooks.Stop, SETTINGS.hooks.Stop);
   assert.ok(!fs.existsSync(`${target}/kaizen/hooks/task-close-check`));
-  assert.deepEqual(manifestOf(target).hooks.map((h) => h.event).sort(), ['InstructionsLoaded', 'PostToolUse', 'PostToolUse', 'PostToolUseFailure', 'PreCompact', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'SessionEnd', 'SessionStart', 'SubagentStop', 'SubagentStop', 'UserPromptSubmit']);
+  assert.deepEqual(manifestOf(target).hooks.map((h) => h.event).sort(), ['InstructionsLoaded', 'PostToolUse', 'PostToolUse', 'PostToolUse', 'PostToolUseFailure', 'PreCompact', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'PreToolUse', 'SessionEnd', 'SessionStart', 'SessionStart', 'SubagentStart', 'SubagentStop', 'SubagentStop', 'UserPromptSubmit', 'UserPromptSubmit']);
   assert.ok(fs.existsSync(`${target}/kaizen/backups/${stamp(5)}/settings.json`));
 });
 
@@ -96,7 +96,7 @@ test('[F7] a hook that left the snippet stays when its script was edited by the 
   fs.rmSync(`${root}/hooks/task-close-check`, { recursive: true });
   const r = await step(root, yes(target), 5);
   assert.match(r.out, /^keep owner-edited kaizen\/hooks\/task-close-check\/task-close-check\.mjs$/m);
-  assert.doesNotMatch(r.out, /^remove hook /m);
+  assert.doesNotMatch(r.out, /^remove hook .*task-close-check/m);
   assert.equal(json(`${target}/settings.json`).hooks.Stop.length, 1);
   assert.ok(manifestOf(target).hooks.some((h) => h.event === 'Stop'));
 });

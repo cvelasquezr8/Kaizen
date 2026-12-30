@@ -829,15 +829,15 @@ test('[worker-role] a main session is unchanged: other roles and folders do not 
 });
 
 // ---- correction batch 3: the indirect forms fail closed ----
-const R3_DENIED = ['echo push | xargs git', '"$(which git)" push', "echo 'git push' | bash", "bash <<< 'git push'", 'chronic git push', '$GIT push', '$X push',
+const R3_DENIED = ['echo push | xargs git', '"$(which git)" push', "echo 'git push' | bash", 'chronic git push', '$GIT push', '$X push',
   'git --config-env=core.fsmonitor=X status', 'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=x GIT_CONFIG_VALUE_0=y git status', 'GIT_EXTERNAL_DIFF=x git diff', 'git grep --open=x foo', 'git grep -iO foo', 'git stash list --output=f', 'git log --outp=f',
   "awk 'BEGIN{system(\"git push\")}'", "perl -e 'system(\"git push\")'", 'echo "git push" | bash', 'which git', 'timeout 5 git log', 'sudo -i chronic git status',
   'wsl -d Ubuntu --exec /usr/lib/git-core/git-push origin main', 'G=git; echo push | xargs $G', 'G=git; sudo $G push', 'G=git; timeout 5 $G push', 'G=git; ssh h $G push', 'rg --pre=git foo push', 'git status # git push', 'echo "git push"', 'grep -r "git push" . | head -3'];
-const R3_PUBLISH_DENIED = ["GH_PAGER='git push' gh pr view 1", 'sudo -E chronic git push', 'find . -exec git push \\;', "printf 'pr\\nmerge\\n1' | xargs gh", 'gh pr -b view merge 1', 'gh -R o/r pr merge 1', 'doas git push', 'sudo git push', "wsl -d Ubuntu git status ';' git push origin main", "ssh host git status ';' git push"];
+const R3_PUBLISH_DENIED = ["bash <<< 'git push'", "GH_PAGER='git push' gh pr view 1", 'sudo -E chronic git push', 'find . -exec git push \\;', "printf 'pr\\nmerge\\n1' | xargs gh", 'gh pr -b view merge 1', 'gh -R o/r pr merge 1', 'doas git push', 'sudo git push', "wsl -d Ubuntu git status ';' git push origin main", "ssh host git status ';' git push"];
 const R3_ALLOWED = ['git status', 'git -C "C:/a b" log --oneline -3', 'gh pr view 12', 'git log --oneline | head -5'];
 const R3_NO_DECISION = ['ls .git', 'cd .github', 'npm test'];
-// what a main session gets, unchanged by this correction: most of these are not publish commands at all
-const R3_MAIN = { "wsl -d Ubuntu git status ';' git push origin main": ['deny', 'unreadable'], "ssh host git status ';' git push": ['deny', 'unreadable'], 'sudo -E chronic git push': ['deny', 'unreadable'], 'sudo git push': ['deny', 'unreadable'], 'doas git push': ['deny', 'unreadable'], 'gh -R o/r pr merge 1': ['deny', 'pr-merge'], 'echo push | xargs git': ['deny', 'unreadable'], "printf 'pr\\nmerge\\n1' | xargs gh": ['deny', 'unreadable'], 'find . -exec git push \\;': ['deny', 'push'] };
+// what a main session gets: most of these are not publish commands at all
+const R3_MAIN = { "bash <<< 'git push'": ['deny', 'push'], "wsl -d Ubuntu git status ';' git push origin main": ['deny', 'unreadable'], "ssh host git status ';' git push": ['deny', 'unreadable'], 'sudo -E chronic git push': ['deny', 'unreadable'], 'sudo git push': ['deny', 'unreadable'], 'doas git push': ['deny', 'unreadable'], 'gh -R o/r pr merge 1': ['deny', 'pr-merge'], 'echo push | xargs git': ['deny', 'unreadable'], "printf 'pr\\nmerge\\n1' | xargs gh": ['deny', 'unreadable'], 'find . -exec git push \\;': ['deny', 'push'] };
 test('[worker-role] r3: every indirect or option form of a commit or publish call is a worker-role deny', () => {
   for (const cmd of R3_DENIED) workerDenied(send(cmd, { env: W, mode: 'enforce' }), cmd, REASON_OTHER);
   for (const cmd of R3_PUBLISH_DENIED) workerDenied(send(cmd, { env: W, mode: 'enforce' }), cmd, REASON_PUBLISH);

@@ -26,6 +26,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { layerFor } from './deps.mjs';
+import { readRegistry } from '../../hooks/lib/project-store.mjs';
 
 const START = '<!-- kaizen-core:start -->';
 const END = '<!-- kaizen-core:end -->';
@@ -803,6 +804,13 @@ function planUninstall(t, stamp) {
       add(`restore ${b.backup} -> ${b.path}`, () => (fs.existsSync(to) ? skipped : put(from, to)()));
     }
   }
+  // The store of the hooks, scripts and skills of one project is the owner's and has no copy elsewhere: it stays, and is named so
+  // that nobody deletes the kaizen folder without knowing what is in it.
+  const store = path.join(t, 'kaizen', 'projects');
+  if (fs.lstatSync(store, { throwIfNoEntry: false })) {
+    const { projects } = readRegistry(store);
+    add(`keep kaizen/projects${projects ? ` (${projects.length} projects)` : ''}`);
+  }
   add('remove kaizen/manifest.json', drop('kaizen/manifest.json'));
   return actions;
 }
@@ -908,10 +916,10 @@ export function execute(argv, now = new Date()) {
     }
     // The doctor checks an install in <home>/.claude, so any other target folder is skipped.
     if (path.basename(t) !== '.claude') return { code: toolFailed ? 5 : 0, out: [...out, 'doctor skipped: target is not a .claude folder'] };
-    // Exit 3 means some adapter is unknown, which is normal in a scratch target; exit 4 means only liveness or the start context
-    // failed (components not live yet, or sessions that start over budget), which the doctor lines report and a fresh install
-    // cannot fix. Exit 5 (a required external tool is absent) is kept only when the tool layer ran; a scratch or project install
-    // cannot fix it.
+    // Exit 3 means some adapter is unknown, which is normal in a scratch target; exit 4 means only liveness, the start context,
+    // the schedule or the project store failed (components not live yet, sessions that start over budget, a function not run, or
+    // a store that is not in order), which the doctor lines report and a fresh install cannot fix. Exit 5 (a required external
+    // tool is absent) is kept only when the tool layer ran; a scratch or project install cannot fix it.
     const d = spawnSync(process.execPath, [`${KAIZEN}/checks/doctor.mjs`, '--home', path.dirname(t), '--kaizen', KAIZEN, ...doctorScopes(path.dirname(t), tools)], { encoding: 'utf8' });
     // A doctor that could not start has no output and no status.
     const stdout = d.stdout ?? '';

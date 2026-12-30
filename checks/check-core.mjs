@@ -85,7 +85,9 @@ const required = {
     "show the evidence", "Show the task table at every task transition"],
   Learning: ["No new lesson goes into this file", "becomes a skill first", "it becomes a script", "a hook runs it",
     "a probe on the same task with the same model", "`lessons/`", "The improvement loop runs only on a signal",
-    "an owner correction", "a CONFIRMED finding"],
+    "an owner correction", "a CONFIRMED finding",
+    "One that must be a skill, script or hook goes, with the owner's OK, into the store of this machine (`tools/project`), never into a repository.",
+    "inside one project also something that repeats there, for that project only"],
 };
 const bodies = { Header: lines.slice(0, found[0] ? found[0].i : lines.length) };
 for (const h of headings) bodies[h] = section(h);
