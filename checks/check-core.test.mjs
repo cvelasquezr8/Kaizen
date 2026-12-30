@@ -175,3 +175,11 @@ test('a copy with another target in one of the split file rows fails rule 4 and 
     assertOnlyRule4Fails(r, new RegExp(`21 rows, mismatching rows \\[${17 + i}\\]`));
   });
 });
+
+test('a copy without the store of project skills, scripts and hooks fails rule 3', () => {
+  failsRule3('- A project lesson goes', (l) => l.replace(/ One that must be a skill.*$/, ''), 'One that must be a skill, script or hook goes');
+});
+
+test('a copy without repetition inside one project as a signal fails rule 3', () => {
+  failsRule3('- The improvement loop runs only on a signal', (l) => l.replace(/; inside one project also[^.]*/, ''), 'inside one project also something that repeats there');
+});

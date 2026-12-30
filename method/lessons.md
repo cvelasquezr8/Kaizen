@@ -1,12 +1,12 @@
 # Lessons
 Read when: Recording, placing or retiring a lesson
-Core rule: CORE.md, Learning. The loop: `method/improve-loop.md`; its three signals are in the Signals section.
+Core rule: CORE.md, Learning. The loop: `method/improve-loop.md`; its signals are in the Signals section.
 
 ## Library
-`lessons/` in Kaizen keeps method lessons only, one file per lesson, mirrored to memory (`method/brain.md`). Routing: a method lesson goes here and climbs the ladder below (skill, script, hook), never into CORE.md; a project lesson goes to that project's own rules (`.kaizen/overrides.md` in its root, else the item folder), not here. Every `Lesson:` line of an item Log gets a routing row; `node checks/check-lessons.mjs <item>` proves it (`lessons/README.md`). At most one lesson per loop round is adopted; dropped and deferred ideas get entries too. Core fields: cue, lesson (Change), evidence (Probe result), confidence. Entry format:
+`lessons/` in Kaizen keeps method lessons only, one file per lesson, mirrored to memory (`method/brain.md`). Routing: a method lesson goes here and climbs the ladder below (skill, script, hook), never into CORE.md; a project lesson goes to that project's own rules (`.kaizen/overrides.md` in its root, else the item folder) or, when it must be a skill, script or hook, with the owner's OK into the store of this machine (Ladder), not here. Every `Lesson:` line of an item Log gets a routing row; `node checks/check-lessons.mjs <item>` proves it (`lessons/README.md`). At most one lesson per loop round is adopted; dropped and deferred ideas get entries too. Core fields: cue, lesson (Change), evidence (Probe result), confidence. Entry format:
 - Date.
-- Cue: the transcript moment that shows the failure (session, turn or quoted line). A lesson with no cited transcript moment is speculation: log it, do not adopt it. A retirement cites its review data instead (see Retire).
-- Signal (which of the three, with a pointer to the task).
+- Cue: the transcript moment that shows the failure, or the moments that show the repetition (session, turn or quoted line). A lesson with no cited transcript moment is speculation: log it, do not adopt it. A retirement cites its review data instead (see Retire).
+- Signal (which one, with a pointer to the task).
 - Evidence: what the cue shows (log lines, outputs), before any probe.
 - Change (what was edited, and where).
 - Probe result: before and after evidence (validator results, findings, fixes needed), same task and model. Score numbers stay in the score file, never in a lesson or in memory.
@@ -17,7 +17,7 @@ Core rule: CORE.md, Learning. The loop: `method/improve-loop.md`; its three sign
 - Decision: adopted, dropped or deferred.
 - Why: so nobody retries the same idea in two months without the evidence.
 
-Each task records what it taught in its item ledger, as a `lesson` row (`task`, `note`): `none`, `kaizen:<file>`, `project:<file>` or `dropped:<reason>`. `none` after a signal is refused by the close check, which shows the gap with the command that records the row. For this row a signal is a confirmed finding, any `correction` row or any `owner-correction` row, which is wider than what starts the improvement loop. `metrics report` shows the coverage.
+Each task records what it taught in its item ledger, as a `lesson` row (`task`, `note`): `none`, `kaizen:<file>`, `project:<file>` or `dropped:<reason>`. `none` after a signal is refused by the close check, which shows the gap with the command that records the row. For this row a signal is a confirmed finding, any `correction` row or any `owner-correction` row, which is not the list of what starts the improvement loop. `metrics report` shows the coverage.
 
 A new rule of the owner, also one saved in memory, gets an `owner-correction` row with the task it came from. The Stop hook asks for the row when a message starts with the fixed word `corrección`; the orchestrator still records a correction without the word.
 
@@ -30,6 +30,8 @@ Read the library before proposing a change; a dropped idea needs new evidence to
 3. Hook: the harness runs the script. Example: the script was forgotten, so a hook on task close runs it.
 
 Text can be ignored. A hook cannot, because it runs in the loop, not in the model. Keep a hook small and safe.
+
+The same three steps hold inside one project, for that project only: once `link` has registered its folder, each step is written with `node tools/project/project.mjs add` and the owner's words, and `remove` retires it. Limits: the store is on this machine only, has no backup, and its skills and scripts are listed at the start of a session, not in the `/` menu.
 
 ## Retire
 Rules, skills, hooks and checks only pile up unless something takes them out. Principle now, mechanism later: no tool runs this review yet; the first one ran on the owner's order: `lessons/2026-12-15-rule-retirement-review.md`.

@@ -84,8 +84,8 @@ const PHRASES = {
   'templates/plan.md': ['--verdicts'],
   'templates/plan-judge.md': ['cuts:', 'Proof is sized to the deliverable', '--verdicts'],
   'skills/systematic-debugging/SKILL.md': ['production failure', 'templates/postmortem.md'],
-  'method/improve-loop.md': ['KEEP_BASE'],
-  'method/lessons.md': ['method lessons only', 'Principle now, mechanism later', 'Retiring needs evidence and the owner\'s OK', 'never retired for finding nothing', 'it never retires on its own', 'A lesson with no cited transcript moment is speculation', 'helped, hurt, no-effect or confounded', 'Default confounded', 'At most one lesson per loop round', 'cue, lesson (Change), evidence (Probe result), confidence', 'never into CORE.md', 'a frozen case where the rule must not fire', 'accept, narrow, refine, keep_old or postpone', 'UNKNOWN, never zero'],
+  'method/improve-loop.md': ['KEEP_BASE', 'something that repeats inside one project, for that project only: Kaizen proposes a skill, a script or a hook of that project, and adds it only with the owner\'s OK.'],
+  'method/lessons.md': ['method lessons only', 'Principle now, mechanism later', 'Retiring needs evidence and the owner\'s OK', 'never retired for finding nothing', 'it never retires on its own', 'A lesson with no cited transcript moment is speculation', 'helped, hurt, no-effect or confounded', 'Default confounded', 'At most one lesson per loop round', 'cue, lesson (Change), evidence (Probe result), confidence', 'never into CORE.md', 'a frozen case where the rule must not fire', 'accept, narrow, refine, keep_old or postpone', 'UNKNOWN, never zero', 'The same three steps hold inside one project, for that project only'],
 };
 const NO_LINE2 = (f) => f.startsWith('evidence/');
 // The plan method is split in two files; the lower cap keeps room in both for the next rule.

@@ -89,6 +89,7 @@ Each case has a new folder under the system temp folder, removed when the case e
 - `HOME`, `USERPROFILE` (on Windows also `HOMEDRIVE`, `HOMEPATH`), `APPDATA`, `LOCALAPPDATA`, `TEMP`, `TMP`, `TMPDIR`, `CLAUDE_CONFIG_DIR` and `KAIZEN_GUARD_HOME` point into that folder.
 - Every `KAIZEN_*`, `CLAUDE*`, `GIT_*`, `XDG_*`, `ENGRAM_*`, `CODEX_*`, `ANTHROPIC_*` and `OneDrive*` variable of the caller is removed, so are `NODE_OPTIONS` and every variable whose name holds `PASS`, `PWD`, `SECRET`, `TOKEN`, `KEY` or `CREDENTIAL`, all in any letter case. The other variables, `PATH` among them, are kept.
 - The runner sets `KAIZEN_GUARD_TEST=1` and `KAIZEN_MEMCHECK_FAKE_FREE_GB=32`, so no case waits for real memory. It sets `KAIZEN_TEST_SKIP_RULE` only in the skipped case of a command.
+- `CLAUDE_PROJECT_DIR` is the scratch repository, as for a session started there. A case may not change it.
 - The scratch repository has no remote. git gets an empty global and system config and does not look for a repository above the case folder.
 - `hooks/guards.default.json` is the `guards.json` of the scratch guard home. A case that changes it is refused.
 - A case may set only `KAIZEN_ITEMS_ROOT`, `KAIZEN_ROOT`, `KAIZEN_RAMQUEUE_USER_HOME`, `KAIZEN_RAMQUEUE_OWNER_PID`, `KAIZEN_WATCHDOG_STALL`, `KAIZEN_WATCHDOG_EVERY` and `KAIZEN_WATCHDOG_WAIT`. The first three are paths and must stay inside the case folder, also through `..` and links.
@@ -107,6 +108,7 @@ This is a guard against mistakes, not a sandbox: a case file is code of this rep
 - Outside Windows the process group of a hook or command also ends when it does. A process that left the group is not reached. Nor, on Windows, is a child whose parent had already ended: when it does not hold the case folder, it passes unnoticed and stays alive.
 - The removal of a case folder is tried for about 10 s. A folder that stays fails the case with `a process still holds the scratch folder`, after the reason the case already had, if any. Windows keeps a folder a process runs in; elsewhere the folder goes and such a process lives on unnoticed.
 - Interrupting the runner does not end what it started or remove its folders.
+- The cases of F08 need a system temp folder with no `.git` in any folder above it: the project store refuses a folder inside a git tree, and the three cases fail with that reason.
 
 ## Tests
 ```

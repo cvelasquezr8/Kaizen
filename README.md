@@ -92,7 +92,7 @@ flowchart LR
 | Risk tier | Computes how much review a change needs. | Guided |
 | Evidence packet | Gives every auditor the same file with the specs, the command output and the diff. | Guided |
 | Independent audits | Runs the validator, the second model (Codex, or a Claude critic when Codex is unavailable) and the risk panel. | Guided |
-| Close check | When a session stops, reports a closed task that lacks its audit reports or its memory save. | Active |
+| Close check | When a session stops, reports a closed task that lacks its audit reports or its memory save, and sends the session back when a done task it worked on lacks its estimate, audit, lesson or measure. | Active |
 | Finding verification | Confirms or refutes serious findings, then allows a limited round of corrections and a recheck. | Guided |
 | Hidden tests | Scores a worker against tests it is not meant to see. | Guided |
 | Full suite | Runs every check and test of the repository and tells a flaky test from a broken one. Two full runs normally go one after the other. | Guided |
@@ -129,7 +129,7 @@ The guards catch common mistakes of a cooperative agent. They are not a sandbox:
 | Save reminder | Warns before context is lost while board changes are not saved to memory. | Active |
 | Persistent memory | Keeps decisions and findings between sessions, through [Engram](catalog/mcp.md). | Guided |
 | Session handoff and archive | Passes a task to a new session with its exact resume point. | Guided |
-| Memory backup and fallback | Backs up the memory store and checks that it restores. A file-based fallback exists but is not proven in real use. | Guided |
+| Memory backup and fallback | Backs up the memory store and checks that it restores, once a day from the first session, when you set a backup folder (`KAIZEN_ENGRAM_BACKUP_DIR`). A file-based fallback exists but is not proven in real use. | Active |
 | Topic docs | Writes one technical and one business document per topic. | Guided |
 
 ### Measurement and learning
@@ -141,15 +141,15 @@ The guards catch common mistakes of a cooperative agent. They are not a sandbox:
 | Lessons | Keeps what went wrong and the evidence that the fix helps, in [`lessons/`](lessons/README.md). | Guided |
 | Skill evaluation | Compares results with and without a skill. It makes paid model calls. | Guided |
 | Rule retirement | Reviews old rules on a schedule and retires the ones that no longer help. | Planned |
-| Project hooks and skills | Creates hooks and skills that stay local to one project. | Planned |
+| Project hooks and skills | Keeps hooks, scripts and skills local to one project: once you add one ([`tools/project`](tools/project/README.md)), its hooks run by themselves there and its scripts and skills are listed to the session. | Active |
 
 ### Installation and control
 | Function | What it does | Status |
 | --- | --- | --- |
 | Installer | Shows its plan first, backs up your files, and can uninstall. | Guided |
 | Private overlay | Adds your own private rules to an install without putting them in this repository. | Guided |
-| Doctor | Checks each installed part and names what is broken or missing. Runs at the end of an install, then when you ask. | Guided |
-| Liveness check | Finds installed parts that failed or left no trace of use in the last days. | Guided |
+| Doctor | Checks each installed part and names what is broken or missing. Runs at the end of an install, once a day from the first session, and when you ask. | Active |
+| Liveness check | Finds installed parts that failed or left no trace of use in the last days. Runs once a day from the first session, and when you ask. | Active |
 | Progress row | Shows the progress of the current work item above the prompt (needs the folder of your work items). | Active |
 | Codex and OpenCode support | Brings the method to other coding agents. | Planned |
 
@@ -189,7 +189,7 @@ Then start a new Claude Code session and ask for something. The first line of th
 | `CORE.md` | The always-on core. The last table says which method doc to read for what. |
 | `method/` | Method detail, read on demand. |
 | `skills/` | Skills, one folder each with a `SKILL.md`. A folder with `.claude-plugin/plugin.json` and no `SKILL.md` is a mod (a plugin with a hooks module): `item-tasks` shows the progress of the current work item from its `STATUS.md`, with no run record yet (not yet practiced); `edit-collision` asks before editing a file another open session changed in the last 30 minutes. |
-| `hooks/` | Claude Code hooks. Guards: `danger-guard`, `sensitive-path-guard`, `commit-guard`, `install-gate`, `codex-guard`, `publish-guard`, `surface-guard`. Advisory: `memcheck-hook`, `memcheck-release`, `watchdog-auto-start`, `task-close-check`, `judge-tripwire`, `worker-report`, `item-context`, `instructions-log`, `precompact-nudge`, `quota-guard`, `daily-start`. See `hooks/README.md`. |
+| `hooks/` | Claude Code hooks. Guards: `danger-guard`, `sensitive-path-guard`, `commit-guard`, `install-gate`, `codex-guard`, `publish-guard`, `surface-guard`. Advisory: `memcheck-hook`, `memcheck-release`, `watchdog-auto-start`, `task-close-check`, `judge-tripwire`, `worker-report`, `item-context`, `instructions-log`, `precompact-nudge`, `quota-guard`, `daily-start`, `project-hooks`. See `hooks/README.md`. |
 | `tools/` | Helper tools: `memcheck`, `watchdog`, `codex-audit`, `memory-fallback` (not yet practiced), `approve-work`, `audit-packet`, `compliance`, `daily`, `engram-backup`, `factory-report`, `function-tests`, `hub`, `judge`, `metrics`, `plan-lint`, `risk-tier`, `run-validator`, `scratch-ledger`, `session-archive`, `skill-eval`, `skill-scan`, `suite`, `surprise-audit`, `waves`, and the installer (`tools/install`). |
 | `catalog/` | What is kept, replaced or excluded from the setup, and why. |
 | `templates/`, `evidence/`, `lessons/` | Templates, usage evidence and improvement-loop lessons. |
@@ -267,9 +267,9 @@ node checks/doctor.mjs; echo "doctor exit $?"
 node checks/liveness.mjs; echo "liveness exit $?"
 ```
 
-For a project-scope install add `--home "<project>"` to both commands; without it they check `~/.claude`.
+For a project-scope install add `--home "<project>"` to both commands; without it they check `~/.claude`. Add `--user-home "$HOME"` to the doctor command only: the store of your project hooks is in your home folder, not in the project.
 
-- Doctor: healthy is every item `OK`, with `MISSING` only for adapters you did not install (each line names its fallback; see Adapters). Exit 0 is healthy. Exit 5 means a required external tool is missing or broken (its `BROKEN` line names it; run step 5 again). Exit 4 means the only `BROKEN` items are `liveness` or `start-context`, and it also hides any `UNKNOWN` item, so read every line: the install is fine only when no item is `UNKNOWN` and, if `liveness` is `BROKEN`, every liveness component is `DORMANT` (a fresh machine has no session transcripts yet). A `start-context` line over its budget is not fixed by an install step: see what loads with `/context` and take out what is not needed. `instructions-core` is `UNKNOWN` until a session has started with the core, so run the doctor again in the new session below. Exit 3 means an item is `UNKNOWN` (a file or the Claude Code version could not be read). Exit 1 means an item is `BROKEN`: run step 5 again and read the line.
+- Doctor: healthy is every item `OK`, with `MISSING` only for adapters you did not install (each line names its fallback; see Adapters). Exit 0 is healthy. Exit 5 means a required external tool is missing or broken (its `BROKEN` line names it; run step 5 again). Exit 4 means the only `BROKEN` items are `liveness`, `start-context`, `schedule` or `project-store`, and it also hides any `UNKNOWN` item, so read every line: the install is fine only when no item is `UNKNOWN` and, if `liveness` is `BROKEN`, every liveness component is `DORMANT` (a fresh machine has no session transcripts yet). A `start-context` line over its budget is not fixed by an install step: see what loads with `/context` and take out what is not needed. `instructions-core` is `UNKNOWN` until a session has started with the core, so run the doctor again in the new session below. Exit 3 means an item is `UNKNOWN` (a file or the Claude Code version could not be read). Exit 1 means an item is `BROKEN`: run step 5 again and read the line.
 - Liveness: on a fresh machine most components are `DORMANT` (no run recorded yet) and it exits 1. They turn `OK` once sessions use them. `BROKEN` (a hook that failed, timed out or is not wired) needs a fix; `DORMANT` only needs use.
 - Start a new session in the folder where Kaizen should be active. `MSYS_NO_PATHCONV=1 claude -p "/context"` must list your `CLAUDE.md` (with the core block) and the Kaizen skills.
 
@@ -351,7 +351,7 @@ done
 ```
 
 ### 3. Hooks
-The hooks import the tools by relative path, so `hooks/` and `tools/` are copied side by side into `$TARGET/kaizen`. `$TARGET/settings.json` is backed up (unless it already holds the Kaizen hooks) and the hook entries of `hooks/settings.snippet.json` are merged in: the eleven advisory hooks (among them the `judge-tripwire` SubagentStop, the `instructions-log` InstructionsLoaded, the `quota-guard` agent launch and the `daily-start` SessionStart ones) and the seven guards (`danger-guard`, `sensitive-path-guard` with the judge rules, `commit-guard`, `install-gate`, `codex-guard`, whose one rule is critical and denies in every mode, `publish-guard` and `surface-guard`; each runs with `onFailure: "block"`, which needs Claude Code 2.1.295 or newer). The guards read `$TARGET/kaizen/guards.json` (every guard in `log` mode, where some rules of `danger-guard`, `commit-guard` and `install-gate` are set to `enforce`; `codex-guard` and `publish-guard` ship as `enforce`, which for `publish-guard` is what makes it deny, except its rule `local-merge`, which ships in `log`; a `guards.json` you edited keeps your text, so add that entry by hand right after the install, see `hooks/README.md`) and `commit-guard` reads `$TARGET/kaizen/private-terms.txt` when it exists. Everything else in the file is kept; the file is rewritten as formatted JSON. Known defect (2026-12-15): under memory load the guards have timed out and, with `onFailure: "block"`, blocked the call; three crash fixes are in the clone but not installed yet.
+The hooks import the tools by relative path, so `hooks/` and `tools/` are copied side by side into `$TARGET/kaizen`. `$TARGET/settings.json` is backed up (unless it already holds the Kaizen hooks) and the hook entries of `hooks/settings.snippet.json` are merged in: the twelve advisory hooks (among them the `judge-tripwire` SubagentStop, the `instructions-log` InstructionsLoaded, the `quota-guard` agent launch and the `daily-start` SessionStart ones) and the seven guards (`danger-guard`, `sensitive-path-guard` with the judge rules, `commit-guard`, `install-gate`, `codex-guard`, whose one rule is critical and denies in every mode, `publish-guard` and `surface-guard`; each runs with `onFailure: "block"`, which needs Claude Code 2.1.295 or newer). The guards read `$TARGET/kaizen/guards.json` (every guard in `log` mode, where some rules of `danger-guard`, `commit-guard` and `install-gate` are set to `enforce`; `codex-guard` and `publish-guard` ship as `enforce`, which for `publish-guard` is what makes it deny, except its rule `local-merge`, which ships in `log`; a `guards.json` you edited keeps your text, so add that entry by hand right after the install, see `hooks/README.md`) and `commit-guard` reads `$TARGET/kaizen/private-terms.txt` when it exists. Everything else in the file is kept; the file is rewritten as formatted JSON. Known defect (2026-12-15): under memory load the guards have timed out and, with `onFailure: "block"`, blocked the call; three crash fixes are in the clone but not installed yet.
 
 ```bash
 mkdir -p "$TARGET/kaizen" && cp -r "$KAIZEN_ROOT/hooks" "$KAIZEN_ROOT/tools" "$TARGET/kaizen/"
@@ -406,10 +406,10 @@ Start a new Claude Code session. After changing hooks, restart the session.
 Run the doctor at the end of the install. It only reads, never writes: core block current, skills and agents equal to Kaizen, the Kaizen hooks in `settings.json`, one line per guard (`OK guard-<name>: <mode>`, and whether it passes a harmless input and the Claude Code version honors `onFailure`), `OK guard-judge: enforce` for the judge rules, `OK hook-tripwire: advisory` for the SubagentStop tripwire, `instructions-core` (the core block is in the latest session's recorded instruction loads; UNKNOWN until a session has been recorded), the tools present, and the adapters (Engram, Codex, rtk, the context7 and chrome-qa MCP servers, ponytail) with the fallback for any that is missing. For ponytail it says whether the plugin is enabled.
 
 ```bash
-node "$KAIZEN_ROOT/checks/doctor.mjs"                     # user scope; for project scope add --home "<project>"
+node "$KAIZEN_ROOT/checks/doctor.mjs"                     # user scope; for project scope add --home "<project>" --user-home "$HOME"
 ```
 
-One line per item: `OK`, `BROKEN` (fix it by running that install step again; a `start-context` line over its budget is not fixed by an install step: see what loads with `/context` and take out what is not needed), `UNKNOWN` (the file could not be read or parsed) or `MISSING` (an adapter that is absent, with its fallback; never an error). Exit `0` when nothing is BROKEN or UNKNOWN, `1` when any item is BROKEN, `4` when `liveness` or `start-context` are the only BROKEN items, `3` when none is BROKEN but any is UNKNOWN. `--home <dir>` is the folder that holds `.claude` and `.claude.json` (default: your home folder); `--kaizen <dir>` is the clone to compare with (default: this one); `--project <dir>` also reads `<dir>/.mcp.json` for the MCP servers (a project entry overrides the user entry of the same name). `node --test checks/doctor.test.mjs` runs it against scratch profiles.
+One line per item: `OK`, `BROKEN` (fix it by running that install step again; a `start-context` line over its budget is not fixed by an install step: see what loads with `/context` and take out what is not needed; under a `project-store` line each problem says what to do), `UNKNOWN` (the file could not be read or parsed) or `MISSING` (an adapter that is absent, with its fallback; never an error). Exit `0` when nothing is BROKEN or UNKNOWN, `1` when any item is BROKEN, `4` when `liveness` or `start-context` or `schedule` or `project-store` are the only BROKEN items, `3` when none is BROKEN but any is UNKNOWN. `--home <dir>` is the folder that holds `.claude` and `.claude.json` (default: your home folder); `--kaizen <dir>` is the clone to compare with (default: this one); `--project <dir>` also reads `<dir>/.mcp.json` for the MCP servers (a project entry overrides the user entry of the same name). `node --test checks/doctor.test.mjs` runs it against scratch profiles.
 
 ## macOS
 Not walked through on macOS yet. The steps should be the same with the macOS paths, but treat them as untested.
@@ -448,9 +448,9 @@ MSYS_NO_PATHCONV=1 claude -p "/context"
 To test a project-scope install in isolation, run `claude -p` with `--setting-sources project` from a folder outside your home folder. Claude Code also reads `CLAUDE.md` files in parent folders, so a test folder under your home folder picks up `~/.claude/CLAUDE.md`.
 
 ## Uninstall
-If you installed with the installer, use `node tools/install/install.mjs --uninstall --yes` instead (add the `--target` you installed with, if any). The script below is only for the manual install: it deletes the `kaizen` folder, where the installer keeps its backups.
+If you installed with the installer, use `node tools/install/install.mjs --uninstall --yes` instead (add the `--target` you installed with, if any). The script below is only for the manual install: it deletes what is in the `kaizen` folder, where the installer keeps its backups, but never `kaizen/projects`, the store of your project hooks, scripts and skills.
 
-Use the same `KAIZEN_ROOT` and `TARGET` as the install. For `CLAUDE.md` and `settings.json`, the newest install backup is restored when one exists. Without a backup (the file did not exist before the install), the core block and the Kaizen hook entries are removed and the rest is kept. Kaizen skill folders are removed (and `skills/` itself when it is left empty), your backed-up skills are put back, and `$TARGET/kaizen` is deleted.
+Use the same `KAIZEN_ROOT` and `TARGET` as the install. For `CLAUDE.md` and `settings.json`, the newest install backup is restored when one exists. Without a backup (the file did not exist before the install), the core block and the Kaizen hook entries are removed and the rest is kept. Kaizen skill folders are removed (and `skills/` itself when it is left empty), your backed-up skills are put back, and `$TARGET/kaizen` is deleted. When `$TARGET/kaizen/projects` is there, it stays (a link stays as it is and is not followed), everything else in `$TARGET/kaizen` is deleted, and the last line says so. When `$TARGET/kaizen` is itself a link, only the link goes and nothing in the folder it leads to is touched.
 
 ```bash
 node -e '
@@ -477,8 +477,11 @@ for (const n of fs.readdirSync(path.join(root, "skills"))) fs.rmSync(path.join(t
 const sb = newest("skills");
 if (sb) for (const n of fs.readdirSync(path.join(t, sb))) fs.cpSync(path.join(t, sb, n), path.join(t, "skills", n), { recursive: true });
 const sd = path.join(t, "skills"); if (fs.existsSync(sd) && !fs.readdirSync(sd).length) fs.rmdirSync(sd);
-fs.rmSync(path.join(t, "kaizen"), { recursive: true, force: true });
-console.log("Kaizen removed from " + t);' "$KAIZEN_ROOT" "$TARGET"
+const k = path.join(t, "kaizen"), store = path.join(k, "projects");
+const kept = !fs.lstatSync(k, { throwIfNoEntry: false })?.isSymbolicLink() && fs.lstatSync(store, { throwIfNoEntry: false });
+if (kept) for (const n of fs.readdirSync(k)) { if (n.toLowerCase() !== "projects") fs.rmSync(path.join(k, n), { recursive: true, force: true }); }
+else fs.rmSync(k, { recursive: true, force: true });
+console.log("Kaizen removed from " + t + (kept ? "; " + store + " stays: it holds your project hooks, scripts and skills" : ""));' "$KAIZEN_ROOT" "$TARGET"
 ```
 
 The backups stay in place; delete them yourself once you are happy.
