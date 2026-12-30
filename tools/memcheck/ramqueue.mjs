@@ -592,7 +592,7 @@ export function view({ dir = queueDir(), now = Date.now, isAlive = pidAlive } = 
   const at = now();
   const live = readTickets(dir).filter((t) => !expiryOf(t, at, isAlive));
   const turns = turnsOf(dir, at);
-  return { time: at, held: heldOf(live), waiting: waitingOf(live, turns, at), suite: suiteTurn(live, turns, at), lastAdmittedAt: readMeta(dir, at).lastAdmittedAt, reservedGb: reservedGb(live, at) };
+  return { time: at, turns, held: heldOf(live), waiting: waitingOf(live, turns, at), suite: suiteTurn(live, turns, at), lastAdmittedAt: readMeta(dir, at).lastAdmittedAt, reservedGb: reservedGb(live, at) };
 }
 
 // ---- status ---------------------------------------------------------------------------------------------------------

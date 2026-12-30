@@ -35,7 +35,7 @@ const UNLISTED_RANK = 1;
 export const clip = (s, n) => String(s ?? '').replace(/[\r\n]+/g, ' ').slice(0, n);
 // Names and reasons are free text that ends up in messages an agent reads: one line, with no control, invisible or direction
 // characters. A value that is not text is no text: turning an object into one can throw.
-export const clean = (s) => (typeof s === 'string' ? clip(s.replace(/[\u2028\u2029]/g, '\n').replace(/(?![\r\n])[\p{Cc}\p{Cf}]/gu, ''), TEXT_MAX) : '');
+export const clean = (s, max = TEXT_MAX) => (typeof s === 'string' ? clip(s.replace(/[\u2028\u2029]/g, '\n').replace(/(?![\r\n])[\p{Cc}\p{Cf}]/gu, ''), max) : '');
 
 // A process is alive unless the system says it does not exist; EPERM means it exists but belongs to someone else.
 export function pidAlive(pid) {
@@ -240,7 +240,7 @@ const quotedId = (id) => JSON.stringify(clean(id));
 function findSession(id, records) {
   const found = records.filter((r) => r.sessionId === id || r.hostSessionId === id);
   const sessions = [...new Set(found.map((r) => r.sessionId))];
-  if (sessions.length > 1) stop(`ambiguous session id ${quotedId(id)}: it names ${sessions.map(clean).join(', ')}`, 1, 'target');
+  if (sessions.length > 1) stop(`ambiguous session id ${quotedId(id)}: it names ${sessions.map((s) => clean(s)).join(', ')}`, 1, 'target');
   return found[0] ?? null;
 }
 
