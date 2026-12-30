@@ -134,18 +134,22 @@ test('a hook sees no KAIZEN, CLAUDE, GIT, ENGRAM or CODEX variable of the caller
   const k = kit(t, {
     hooks: { guard: `process.stdout.write(JSON.stringify(Object.fromEntries(Object.entries(process.env).filter(([name]) => /^(KAIZEN_|CLAUDE|GIT_|ENGRAM_|CODEX_)/i.test(name)))));` },
     events: BASH,
-    cases: { one: { F01: (at) => ENTRY(`proof: (r) => { if (r.hooks[0]) fs.writeFileSync(${json(at('env'))}, r.hooks[0].stdout); return false; },`) } },
+    cases: { one: { F01: (at) => ENTRY(`proof: (r, s) => { if (r.hooks[0]) fs.appendFileSync(${json(at('env'))}, JSON.stringify({ seen: JSON.parse(r.hooks[0].stdout), repo: s.repo }) + '\\n'); return false; },`) } },
   });
   callerEnv(t, {
     KAIZEN_ITEMS_ROOT: k.at('items'), KAIZEN_ROLE: 'worker', kaizen_pane: 'p', KAIZEN_GUARD_FORCE_FAIL: 'guard',
     CLAUDECODE: '1', CLAUDE_CODE_SESSION_ID: 'caller', CLAUDE_PLUGIN_DATA: k.at('data'), GIT_DIR: k.at('no-repo'),
-    ENGRAM_DATA_DIR: k.at('memory'), CODEX_HOME: k.at('codex'),
+    CLAUDE_PROJECT_DIR: k.at('foreign'), ENGRAM_DATA_DIR: k.at('memory'), CODEX_HOME: k.at('codex'),
   });
   await runFunctions(['F01'], k.options);
-  const seen = JSON.parse(fs.readFileSync(k.at('env'), 'utf8'));
-  assert.deepEqual(Object.keys(seen).sort(), ['CLAUDE_CONFIG_DIR', 'GIT_CEILING_DIRECTORIES', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_SYSTEM', 'KAIZEN_GUARD_HOME', 'KAIZEN_GUARD_TEST', 'KAIZEN_MEMCHECK_FAKE_FREE_GB']);
-  assert.equal(seen.KAIZEN_GUARD_TEST, '1');
-  assert.equal(seen.KAIZEN_MEMCHECK_FAKE_FREE_GB, '32');
+  const started = lines(k.at('env')).map((line) => JSON.parse(line));
+  assert.equal(started.length, 2, 'the due and the quiet case');
+  for (const { seen, repo } of started) {
+    assert.deepEqual(Object.keys(seen).sort(), ['CLAUDE_CONFIG_DIR', 'CLAUDE_PROJECT_DIR', 'GIT_CEILING_DIRECTORIES', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_SYSTEM', 'KAIZEN_GUARD_HOME', 'KAIZEN_GUARD_TEST', 'KAIZEN_MEMCHECK_FAKE_FREE_GB']);
+    assert.equal(seen.CLAUDE_PROJECT_DIR, repo);
+    assert.equal(seen.KAIZEN_GUARD_TEST, '1');
+    assert.equal(seen.KAIZEN_MEMCHECK_FAKE_FREE_GB, '32');
+  }
 });
 
 // Every folder and file under dir, with the bytes of each file.

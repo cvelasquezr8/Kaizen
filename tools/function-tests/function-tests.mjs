@@ -113,7 +113,7 @@ function inside(root, value) {
 }
 
 // The environment of what a case starts: the caller's without its Kaizen, Claude Code, git, XDG, Engram and Codex variables,
-// and with every folder a program may take for the user's own inside the scratch folder.
+// and with every folder a program may take for the user's own inside the scratch folder. The project is the scratch repository.
 function scratchEnv(s, gitConfig) {
   const set = {
     HOME: s.home,
@@ -126,6 +126,7 @@ function scratchEnv(s, gitConfig) {
     TMP: s.temp,
     TMPDIR: s.temp,
     CLAUDE_CONFIG_DIR: path.join(s.home, '.claude'),
+    CLAUDE_PROJECT_DIR: s.repo, // the folder a real session started in
     KAIZEN_GUARD_HOME: s.guardHome,
     KAIZEN_GUARD_TEST: '1',
     KAIZEN_MEMCHECK_FAKE_FREE_GB: '32',

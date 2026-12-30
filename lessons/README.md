@@ -4,9 +4,9 @@ Method lessons of Kaizen, one file per lesson. Entry fields and rules: `method/l
 ## Routing
 Owner rule: a Kaizen lesson goes into Kaizen; a project lesson (a page down because of the project's cache server, say) is a rule or lesson of that project, not of Kaizen.
 - Method lesson (how the agent, the tools or the method worked): a file here.
-- Project lesson (business rules, environments, services, data of one project): the project's own rules, `.kaizen/overrides.md` in the project root; when the project has none, the item folder.
+- Project lesson (business rules, environments, services, data of one project): the project's own rules, `.kaizen/overrides.md` in the project root; when the project has none, the item folder. One that must be a skill, script or hook goes, with the owner's OK, into the store of `tools/project`.
 - Dropped: not a lesson, or already written where it is followed (name that file in Reason).
-- Each task also has a ledger row of kind `lesson` (`task`, `note`): `none`, `kaizen:<file>`, `project:<file>` or `dropped:<reason>`. `none` after a signal is refused by the close check. For this row a signal is a confirmed finding, any `correction` row or any `owner-correction` row, which is wider than what starts the improvement loop. The gap is shown; in log mode it is only written to the compliance log; `metrics report` shows the coverage.
+- Each task also has a ledger row of kind `lesson` (`task`, `note`): `none`, `kaizen:<file>`, `project:<file>` or `dropped:<reason>`. `none` after a signal is refused by the close check. For this row a signal is a confirmed finding, any `correction` row or any `owner-correction` row, which is not the list of what starts the improvement loop. The gap is shown; in log mode it is only written to the compliance log; `metrics report` shows the coverage.
 
 Every item whose `TODO.md` has `Lesson:` (or `Lesson for <x>:`) lines, on any line of the file, keeps `LESSONS.md` in the item folder with one routing row per lesson:
 
@@ -16,7 +16,7 @@ Every item whose `TODO.md` has `Lesson:` (or `Lesson for <x>:`) lines, on any li
 
 - One row routes one lesson. Date: the date of the Log line. Lesson: at least 10 characters, a prefix of the lesson text in the Log (spaces collapsed).
 - Route `kaizen`: Where is a file under `lessons/` that has `- Cue:`, `- Evidence:` and `- Probe result:` lines.
-- Route `project`: Where is an existing file other than `LESSONS.md`, relative to the item folder or absolute, that contains the row's Lesson text (the project's `.kaizen/overrides.md`, or a `PROJECT-LESSONS.md` in the item folder).
+- Route `project`: Where is an existing file other than `LESSONS.md`, relative to the item folder or absolute, that contains the row's Lesson text (the project's `.kaizen/overrides.md`, or a `PROJECT-LESSONS.md` in the item folder). Where may also be a file in the store of `tools/project`, such as the `SKILL.md` of a project skill, as an absolute path. The words must be in the source before `add`: an edit in the store turns the item off. Before the item is removed or loses the words, copy them to `PROJECT-LESSONS.md` and point the row there.
 - Route `dropped`: Reason is required.
 - Check: `node checks/check-lessons.mjs <item-dir> [--kaizen-root <dir>]` prints `LESSONS OK n/n routed`, else names each unrouted lesson, orphan or bad row and exits 1.
 

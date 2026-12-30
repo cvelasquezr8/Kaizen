@@ -14,16 +14,18 @@ Recording, placing and retiring a lesson, and the control outcomes: `method/less
 (not yet practiced) Run the loop only on one of these:
 - an owner correction;
 - a CONFIRMED finding (see `method/judges.md`);
-- a task that needed more than one fix.
+- a task that needed more than one fix;
+- something that repeats inside one project, for that project only: Kaizen proposes a skill, a script or a hook of that project, and adds it only with the owner's OK.
 
 No signal, no loop. Do not run it for taste or for fun.
 
 ## Trace
-(not yet practiced) The orchestrator keeps the trail of the worker run that failed. Record:
+(not yet practiced) The orchestrator keeps the trail of the worker run that failed, or of the runs that repeat the same work. Record:
 - commands that failed;
 - files opened that were not needed, and files that should have been opened and were not;
 - documentation read but not applied (item folder docs, or brain pages when one exists);
-- retries and rework, and where the defect was found (worker, validator, auditor, owner).
+- retries and rework, and where the defect was found (worker, validator, auditor, owner);
+- for a repetition: each time the work was done, and what it cost, also when nothing failed.
 
 Had the worker done these right the first time, the result would have been better. Today nobody reads this trail; the loop does.
 
@@ -33,8 +35,8 @@ Had the worker done these right the first time, the result would have been bette
 - Domain editor: business logic and its docs in the item folder or the brain (a missing rule, a wrong doc, a gap that should have been registered).
 - Both are blind to the hidden score and to the judge's tests (`method/hidden-judge.md`). They are never given the orchestrator-only score file.
 - Editors never receive the final diff or any file that contains the judge's tests; give them the trace and the brief only.
-- They propose harness edits only: a skill text, a script, a hook, a doc in the item folder or a brain page. They never edit product code and never decide.
-- Each proposal states the failure it fixes and the evidence from the trace.
+- They propose harness edits only: a skill text, a script, a hook, a doc in the item folder or a brain page. A proposal may be a skill, script or hook of one project (`tools/project`). They never edit product code and never decide.
+- Each proposal states the failure it fixes, or the repetition it ends, and the evidence from the trace.
 
 ## Probe
 Test each proposal before it is kept.

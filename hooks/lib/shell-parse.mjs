@@ -35,7 +35,8 @@
 // like the rest, as is one inside `name=( )` or another `(` glued to a word, right after it, inside `[[ ]]` or inside `${ }`.
 // Past MAX_DEPTH definitions inside one another, or where the body is `for x do cmd`, the body is not read and the line is unknown.
 // shortcut: variables are never expanded (a word keeps its raw text, `$HOME` included), `$'..'` quoting and PowerShell
-// here-strings outside a group are read as plain words, and `bash <<EOF` is the only stdin-fed shell; upgrade when a corpus case needs it.
+// here-strings outside a group are read as plain words, and a shell is fed from stdin only by a heredoc or a here-string of its own line
+// (behind `wsl --exec`, only by a heredoc); upgrade when a corpus case needs it.
 import { parseHatch } from './guard-core.mjs';
 
 const MAX_DEPTH = 4;
@@ -579,7 +580,7 @@ function split(input, shell, groups, inGroup) {
 const fail = (out, why) => { out.unknown ??= why; return []; };
 
 // What a command runs besides itself: [{ text, shell }] to parse next.
-function unwrap({ argv, name, heredocs }, out) {
+function unwrap({ argv, name, heredocs, redirects }, out) {
   const args = argv.slice(1);
   if (SHELLS.has(name)) {
     let i = 0;
@@ -587,7 +588,9 @@ function unwrap({ argv, name, heredocs }, out) {
       if (/^-[a-zA-Z]*c[a-zA-Z]*$/.test(args[i])) return args[i + 1] === undefined ? fail(out, `${name} -c has no script`) : [{ text: args[i + 1], shell: 'sh' }];
       if (/^[-+]o$|^--(rcfile|init-file)$/.test(args[i])) i++;
     }
-    return i >= args.length ? heredocs.map((text) => ({ text, shell: 'sh' })) : []; // no script file: stdin is the script
+    if (i < args.length) return [];
+    // no script file: stdin is the script, a heredoc or a here-string
+    return [...heredocs, ...redirects.filter((r) => r.op === '<<<').map((r) => r.target)].map((text) => ({ text, shell: 'sh' }));
   }
   if (name === 'eval') return [{ text: args.join(' '), shell: 'sh' }];
   if (name === 'powershell' || name === 'pwsh') {
@@ -605,7 +608,7 @@ function unwrap({ argv, name, heredocs }, out) {
     return [];
   }
   if (name === 'cmd') {
-    const i = args.findIndex((a) => /^\/[ck]$/i.test(a));
+    const i = args.findIndex((a) => /^\/{1,2}[ck]$/i.test(a)); // Git Bash writes //c, since it rewrites a single /c as a path
     return i < 0 ? [] : [{ text: args.slice(i + 1).join(' '), shell: 'cmd' }];
   }
   if (name === 'find') {

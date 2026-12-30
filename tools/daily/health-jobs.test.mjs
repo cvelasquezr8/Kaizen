@@ -147,6 +147,10 @@ test('a soft line that says its module is missing or cannot be loaded is broken,
   }
 });
 
+test('a project store that is not in order, alone, is found and named', () => {
+  assert.deepEqual(doctorResult({ code: 4, stdout: 'OK core: x\nBROKEN project-store: 1 problem(s)\n' }).named, ['project-store']);
+});
+
 test('only a line feed ends a line: what follows a line or paragraph separator is not read as a line, nor the line dropped', () => {
   for (const separator of ['\u2028', '\u2029']) {
     const doctor = `OK core: a${separator}BROKEN My-private-text: b\nBROKEN hooks: c${separator}d\r\nBROKEN liveness: e${separator}checks/liveness.mjs cannot be loaded\n`;
