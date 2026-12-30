@@ -566,10 +566,10 @@ test('lessons.md without the ladder of one project fails the decision phrases ch
 // that record while they do not ship in enforce.
 test('plan and launch text: a README without one of the rules fails', () => {
   const readme = 'hooks/quota-guard/README.md';
-  failsOnly(run(root((d) => edit(d, readme, (t) => t.replaceAll('`packet`', 'packet')))), `FAIL ${readme} | rule \`packet\` | not named`);
+  failsOnly(run(root((d) => edit(d, readme, (t) => t.replaceAll('`packet`', 'packet')))), `FAIL ${readme} | rule \`packet\` | has no row`);
   // the rules of approve-work come from the list of the hooks, so a new one is asked for with no change of the check
   const added = run(root((d) => edit(d, 'hooks/lib/hook-rules.json', (t) => t.replace('"mode"]', '"mode", "teach-back"]'))));
-  failsOnly(added, 'FAIL tools/approve-work/README.md | rule `teach-back` | not named');
+  failsOnly(added, 'FAIL tools/approve-work/README.md | rule `teach-back` | has no row');
 });
 
 test('plan and launch text: a rule that only records and is said to block fails', () => {
@@ -586,4 +586,30 @@ test('plan and launch text: a rule that only records and is said to block fails'
   const silent = 'hooks/commit-guard/README.md';
   const r = run(root((d) => edit(d, silent, (t) => t.replace(/^\| `lane` \|.*$/m, '| `lane` | a commit of the main thread with no lane line |'))));
   failsOnly(r, `FAIL ${silent} | rule \`lane\` | only records, and its README does not say so`);
+});
+
+test('plan and launch text: no word beside the rule excuses a claim that it blocks, or stands for its row', () => {
+  const approve = 'tools/approve-work/README.md', surface = 'hooks/surface-guard/README.md', publish = 'hooks/publish-guard/README.md';
+  const says = (rule, words) => (t) => t.replace(new RegExp(`^(\\| \`${rule}\` \\|.*) \\|`, 'm'), `$1${words} |`);
+  // the row of gate holds the noun "record", the one of judge the heading of the Log
+  for (const rule of ['gate', 'judge']) for (const words of ['; without it the approval is blocked', '; else it is refused']) {
+    failsOnly(run(root((d) => edit(d, approve, says(rule, words)))), `FAIL ${approve} | rule \`${rule}\` | only records, and its README says that it blocks`);
+  }
+  // the record of a plan has a key of the same name
+  const gone = (t) => t.replace(/^\| `gate` \|.*\r?\n/m, '');
+  failsOnly(run(root((d) => edit(d, approve, gone))), `FAIL ${approve} | rule \`gate\` | has no row`);
+  const launch = 'hooks/quota-guard/README.md';
+  failsOnly(run(root((d) => edit(d, launch, (t) => t.replace(/^\| `packet` \|.*\|/m, '<!-- $& -->')))), `FAIL ${launch} | rule \`packet\` | has no row`);
+  // true words, and a row with no padding, pass
+  const fine = run(root((d) => {
+    edit(d, surface, says('lane', '. It does not block, it writes a would-deny line'));
+    edit(d, publish, (t) => t.replace('| `suite` |', '|`suite`|'));
+  }));
+  assert.equal(fine.code, 0, fine.out);
+});
+
+test('plan and launch text: a rule in enforce that is said to record, and an entry with no rules, fail', () => {
+  const publish = 'hooks/publish-guard/README.md';
+  failsOnly(run(root((d) => edit(d, 'hooks/guards.default.json', (t) => t.replace('"suite": "log"', '"suite": "enforce"')))), `FAIL ${publish} | rule \`suite\` | ships in enforce, and its README says that it only records`);
+  failsOnly(run(root((d) => edit(d, 'hooks/lib/hook-rules.json', (t) => t.replace(/"approve-work": \[.*\]/, '"approve-work": []')))), 'FAIL tools/approve-work/README.md | rules of approve-work in hooks/lib/hook-rules.json');
 });

@@ -26,9 +26,9 @@ The orchestrator sends every finding with `cuts:` to `finding-verifier`, then ta
 ## Plan recheck brief
 For the one recheck after the fixes. Run it with a model that did not write the plan, blind and read-only like the judge.
 
-Input: the fixed plan, its digest as candidate and the confirmed findings (none: an empty list), each with its where and fix. No score, no verifier rulings. A later edit gets a recheck of that edit alone.
+Input: the fixed plan, its digest as candidate and the confirmed findings (none: an empty list), each with its where and fix. No score, no verifier rulings. A later edit gets a recheck of that edit alone: the brief quotes it as the one finding, `edit`.
 
-Question: is each fix in place in the plan text?
+Question: is each fix in place in the plan text? For `edit`: does the plan still pass every gate and row?
 
 Output:
 1. One line per finding: `<id> RESOLVED`, `PARTIAL` or `NOT RESOLVED`, with the plan line that shows it.

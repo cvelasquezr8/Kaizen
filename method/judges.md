@@ -22,7 +22,7 @@ Review follows the risk tier of the commit, computed by `tools/risk-tier` (comma
 - The auditors get one packet per task and round (`tools/audit-packet`, command in `skills/requesting-code-review` step 1), kept outside the worktree: quoted specs, each validator's output with its exit code, changed files and diff (untracked files included, no secrets). Over its size cap, narrow `--sections` or split the task.
 - Policy: the packet quotes the repo's `.kaizen/overrides.md` or each `--policy <file>`; a breach counts like an unmet spec
 - Each brief names the owner's request quoted verbatim, the packet path, the baseline commit and the candidate.
-- The launch of an auditor looks for the packet, named by the brief or by a file the brief names (`quota-guard`, rule `packet`, records only today). A push to main looks for the result of the whole suite on that commit (`publish-guard`, rule `suite`, records only today).
+- The launch of a tagged auditor looks for the packet, named by its absolute path in the brief or in a `.md` or `.txt` file the brief names (`quota-guard`, rule `packet`, records only today). A push of code to main looks for a green result of the whole suite on that commit (`publish-guard`, rule `suite`, records only today).
 - One report per auditor per task, schema and gate per `checks/check-auditor-prompts.mjs`, to the orchestrator, who rules and logs why. Auditors report any scratch folder they made; the orchestrator removes it.
 
 ## Finding verifier

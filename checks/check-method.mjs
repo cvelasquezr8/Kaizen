@@ -65,7 +65,7 @@ const TABLES = {
 // Decisions that must stay written down (substring, case-sensitive).
 const PHRASES = {
   'templates/plain-report.md': ['| Regla | Ejemplo con números reales | Fuente |', 'does a reader with no context understand it?'],
-  'method/planning.md': ['## Risks', '## Final review', 'Detail: `S#; worker; depends on Tn; risk <flag>; commit or RED/GREEN evidence`', 'STATUS.md', 'squash commit per repo', 'Files already in the item keep their path', 'PLAIN-REPORT.md', '`templates/plain-report.md`', 'separate delivery branch', '`method/plan-judge.md`'],
+  'method/planning.md': ['## Risks', '## Final review', 'Detail: `S#; worker; depends on Tn; risk <flag>; est <n> min; commit or RED/GREEN evidence`', 'STATUS.md', 'squash commit per repo', 'Files already in the item keep their path', 'PLAIN-REPORT.md', '`templates/plain-report.md`', 'separate delivery branch', '`method/plan-judge.md`'],
   'method/plan-judge.md': ['Hard gates', 'codex-audit', 'At most 2 rescore rounds', 'Full / half / zero', '(f) Every task has a risk flag', '(g) Each confirmed risk of a high task', 'cite evidence, environment and date', 'Only CONFIRMED findings fail a gate or cut a row', 'Proof is sized to the deliverable', 'A plan is judged only when the work it depends on is on origin main', 'No plan judge when every task of the plan corrects a finding that a finding verifier already CONFIRMED', 'or when the plan\'s risk tier is low', '`plan-lint --gate` stays mandatory for every plan', 'plan judge skipped: <which of the two reasons>', 'Nothing else skips it'],
   'method/judges.md': ['Plan judge findings go to the verifier the same way', 'codex-audit.mjs', 'results, not task states'],
   'method/hidden-judge.md': ['node tools/judge/judge.mjs test <item> <task>', '~/.kaizen/scores/<project>.md', 'not by file permissions', 'passed hidden assertions / total hidden assertions x 100', 'test-writer'],
@@ -381,8 +381,9 @@ rec(stray.length === 0, 'context limit', 'no context threshold outside the limit
 rec(limitLines === 1, LIMIT_FILE, 'exactly one "Context limit:" line', limitLines === 1 ? '' : `${limitLines} lines`);
 
 // ---- the rules that ask a plan, a launch, an edit or a push for its proof ----
-// Each one is in the README of its guard. While it does not ship in enforce, that README says it records, and the row
-// of the rule never says only that it blocks. A table row is read with the header of its table.
+// Each one has its own table row in the README of its guard. While it does not ship in enforce, that README says in one of
+// the fixed forms below that it records, and its row never says that it blocks; once it does, neither its row nor a
+// paragraph that starts with Today says that it records. A row is read with the header of its table.
 const PROOF_RULES = [
   // entry of guards.default.json, its README, its rules (null: hooks/lib/hook-rules.json names them)
   ['approve-work', 'tools/approve-work/README.md', null],
@@ -391,14 +392,16 @@ const PROOF_RULES = [
   ['commit-guard', 'hooks/commit-guard/README.md', ['lane']],
   ['publish-guard', 'hooks/publish-guard/README.md', ['suite']],
 ];
-const RECORDS = /\b(?:records?|recorded|logs?|logged)\b/i;
-const BLOCKS = /\b(?:den(?:y|ies|ied)|block(?:s|ed)?|stop(?:s|ped)?)\b/i;
+const RECORDS = /\b(?:only (?:records|logs?)|records (?:first|an edit)|recorded when|log mode)\b/i;
+const BLOCKS = /(?<!\b(?:not|never|would)[ -])\b(?:den(?:y|ies|ied)|block(?:s|ed)?|stop(?:s|ped)?|refus(?:e|es|ed|al))\b/i;
+// A name in code ticks claims nothing, nor does the noun after it, as in a `kaizen-gate` block.
+const claims = (body) => body.replace(/`[^`]*`(?: block\b)?/g, '');
 
 // The table rows, list items and paragraphs of a README.
 function units(text) {
   const found = [];
   let head = null, open = null;
-  for (const l of text.split(/\r?\n/)) {
+  for (const l of text.replace(/<!--[\s\S]*?-->/g, '').split(/\r?\n/)) {
     if (l.startsWith('|')) {
       open = null;
       if (head === null) head = l;
@@ -423,19 +426,21 @@ const shipped = readJson('hooks/guards.default.json').guards ?? {};
 const listed = readJson('hooks/lib/hook-rules.json');
 for (const [entry, file, rules] of PROOF_RULES) {
   const found = units(readText(file));
-  for (const rule of rules ?? listed[entry] ?? []) {
+  const names = rules ?? listed[entry] ?? [];
+  if (!names.length) rec(false, file, `rules of ${entry} in hooks/lib/hook-rules.json`);
+  for (const rule of names) {
     const tick = `\`${rule}\``;
     // A rule of a guard records first, so only its own entry counts; a listed rule with none takes the mode of the entry.
     const mode = shipped[entry]?.rules?.[rule] ?? (rules ? undefined : shipped[entry]?.mode) ?? 'log';
     const naming = found.filter((u) => u.body.includes(tick));
-    const rows = naming.filter((u) => u.body.startsWith(`| ${tick} |`));
+    const rows = naming.filter((u) => u.body.split('|')[1]?.trim() === tick);
+    const records = (u) => RECORDS.test(claims(`${u.head} ${u.body}`));
     let miss = '';
-    if (!naming.length) miss = 'not named';
-    else if (mode !== 'enforce') {
-      // A word in code ticks is a name, such as the column of a table, and claims nothing.
-      if ((rows.length ? rows : naming).some((u) => BLOCKS.test(u.body.replace(/`[^`]*`/g, '')) && !RECORDS.test(u.body))) miss = 'only records, and its README says that it blocks';
-      else if (!naming.some((u) => RECORDS.test(`${u.head} ${u.body}`))) miss = 'only records, and its README does not say so';
-    }
+    if (!rows.length) miss = 'has no row';
+    else if (mode === 'enforce') {
+      if (naming.some((u) => (rows.includes(u) || u.body.startsWith('Today')) && records(u))) miss = 'ships in enforce, and its README says that it only records';
+    } else if (rows.some((u) => BLOCKS.test(claims(u.body)))) miss = 'only records, and its README says that it blocks';
+    else if (!naming.some(records)) miss = 'only records, and its README does not say so';
     rec(!miss, file, `rule ${tick}`, miss);
   }
 }
