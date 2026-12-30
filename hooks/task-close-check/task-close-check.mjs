@@ -123,7 +123,7 @@ let lastSave = -1;
 let sessionRules, sessionRead, sessionLost;
 if (process.env.KAIZEN_COMPLIANCE !== 'off' && process.env.KAIZEN_ROLE !== 'worker' && input.stop_hook_active !== true) {
   try { sessionRules = await import('./session-rules.mjs'); sessionRead = sessionRules.sessionFacts(input); }
-  catch (e) { sessionLost = `task-close-check: session rules not loaded: ${String(e.message).replace(/\s+/g, ' ')}`; }
+  catch (e) { sessionLost = `task-close-check: session rules not loaded: ${String(e?.message ?? 'no reason given').replace(/\s+/g, ' ')}`; }
 }
 // For the close rules: the launches of workers, by call, and the memory calls with those that answered.
 const launches = new Map();

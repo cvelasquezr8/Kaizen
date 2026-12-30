@@ -23,9 +23,9 @@ fs.writeFileSync(copied, `import fs from 'node:fs';
 import path from 'node:path';
 import { RULES, sessionFacts as shipped } from './session-rules.shipped.mjs';
 export * from './session-rules.shipped.mjs';
-if (process.env.TEST_UNLOADABLE) throw new Error('cannot be read');
+if (process.env.TEST_UNLOADABLE) throw process.env.TEST_UNLOADABLE === 'null' ? null : new Error('cannot be read');
 // Every entry the collector takes is kept, so that a case can read what the loop of the hook handed over.
-export const sessionFacts = (input) => shipped(input, (seen, entry, line) => {
+export const sessionFacts = (input) => process.env.TEST_EMPTY ? shipped(input) : shipped(input, (seen, entry, line) => {
   if (process.env.TEST_BAD_READER) throw new Error('bad entry');
   (seen.read ??= []).push(line + ':' + (entry.uuid ?? '-'));
 });
@@ -48,6 +48,7 @@ RULES.splice(0, RULES.length,
   madeUp('lesson-ladder', 'F04'),
   madeUp('handoff', 'F61'),
 );
+if (process.env.TEST_EMPTY) RULES.length = 0;
 `);
 const hook = path.join(copy, 'hooks', 'task-close-check', 'task-close-check.mjs');
 const shipped = path.join(repo, 'hooks', 'task-close-check', 'session-rules.mjs');
@@ -144,6 +145,12 @@ test('session rules: in enforce mode a missing proof is the exact refusal line, 
   assert.equal(r.stdout, '');
   assert.deepEqual(stderrLines(r), [refusal('F04', 'k1')]);
   assert.deepEqual(w.made(), [`deny lesson-ladder ${ALPHA} k1`]);
+  assert.equal(w.decisions()[0].reason, `F04 in ${ALPHA}: the proof of k1`);
+  useHome(t, w.home);
+  const broken = { ...asked, missing: () => 'a\nb', command: () => 'c\u2028d\u001be' };
+  const told = askSession({ rules: [broken], facts: { items: [{ dir: w.dir }] }, session: 'sess-2' });
+  assert.deepEqual(told, { refusals: [`task-close-check: F04 in ${ALPHA}: a b: c d e`], lines: [] });
+  assert.equal(w.decisions()[1].reason, `F04 in ${ALPHA}: a b`);
 
   // A name a shell reads is written as data, and a decision line that cannot be written keeps the refusal.
   w.due('lesson-ladder', 'k2 k3', w.item('002 - Be$ta'));
@@ -154,6 +161,17 @@ test('session rules: in enforce mode a missing proof is the exact refusal line, 
   const [notice, ...refusals] = stderrLines(unlogged);
   assert.ok(notice.startsWith('task-close-check: session rules: decision lines of this Stop were not written: cannot write the guard log: '), unlogged.stderr);
   assert.deepEqual(refusals, ['k2', 'k3'].map((key) => refusal('F04', key, "'002 - Be\\x24ta'")));
+  assert.ok(notice.endsWith(`: ${['k2', 'k3'].map((key) => `lesson-ladder in '002 - Be\\x24ta' (${key})`).join(', ')}`), notice);
+
+  // The notice names each decision line that was lost, and only those.
+  const lossy = world(t);
+  lossy.due('lesson-ladder', 'k1');
+  lossy.due('handoff', 'k1');
+  const once = lossy.preload("const append = fs.appendFileSync;\nlet failed = false;\nfs.appendFileSync = (file, data, ...rest) => { if (!failed && String(data).includes('\"session-check\"')) { failed = true; throw new Error('full'); } return append(file, data, ...rest); };");
+  const partly = lossy.stop({ preload: once });
+  ran(partly, 2);
+  assert.deepEqual(stderrLines(partly), [`task-close-check: session rules: decision lines of this Stop were not written: cannot write the guard log: full: lesson-ladder in ${ALPHA} (k1)`, refusal('F04', 'k1')]);
+  assert.deepEqual(lossy.made(), [`would-deny handoff ${ALPHA} k1`]);
 });
 
 test('session rules: the same cause at a later Stop is silent in both modes, and another cause, item or session is told', (t) => {
@@ -184,6 +202,23 @@ test('session rules: the same cause at a later Stop is silent in both modes, and
   const odd = w.stop({ extra: { session_id: '../s 2' } });
   ran(odd, 2);
   assert.ok(fs.existsSync(w.state('___s_2')), fs.readdirSync(w.stateDir).join(', '));
+  useHome(t, w.home);
+  const keeps = { ...asked, name: 'archive', due: (facts) => {
+    fs.writeFileSync(w.state(), JSON.stringify({ ...after, since: 'new' }));
+    return asked.due(facts);
+  } };
+  askSession({ rules: [keeps], facts: { items: [{ dir: w.dir }] }, session: 'sess-1' });
+  const both = JSON.parse(fs.readFileSync(w.state(), 'utf8'));
+  assert.deepEqual([both.since, Object.keys(both.said).at(-1)], ['new', `archive ${ALPHA} k1`]);
+  askSession({ rules: [asked], facts: { items: [{ dir: w.dir }] } });
+  assert.ok(fs.existsSync(w.state('unknown')));
+
+  // Causes whose item and key read the same in one line have their own keys; a plain key keeps its form.
+  const causes = [[w.dir, 'Beta k1'], [path.join(w.root, `${ALPHA} Beta`), 'k1'], [w.dir, 'Beta%20k1']];
+  const pairs = { ...asked, due: () => causes.map(([item, key]) => ({ item, key })) };
+  assert.equal(askSession({ rules: [pairs], facts: { items: [{ dir: w.dir }] }, session: 'sess-3' }).refusals.length, 3);
+  assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(w.state('sess-3'), 'utf8')).said),
+    [`lesson-ladder ${ALPHA} Beta%20k1`, `lesson-ladder ${ALPHA} Beta k1`, `lesson-ladder ${ALPHA} Beta%2520k1`]);
 });
 
 test('session rules: a session with no item is asked nothing', (t) => {
@@ -192,6 +227,8 @@ test('session rules: a session with no item is asked nothing', (t) => {
   silent(w.stop({ session: 'sess-9' }));
   assert.deepEqual(w.decisions(), []);
   assert.ok(!fs.existsSync(w.stateDir));
+  // Nor is it told of a collector that fails: nothing would have been asked.
+  silent(w.stop({ session: 'sess-9', env: { TEST_BAD_READER: '1' } }));
   useHome(t, w.home);
   const throwing = { ...asked, due: () => { throw new Error('asked'); } };
   assert.deepEqual(askSession({ rules: [throwing], facts: { items: [] }, home: w.home, session: 'sess-9' }), { refusals: [], lines: [] });
@@ -221,6 +258,7 @@ test('session rules: a worker pane, the compliance step off, stop_hook_active an
     silent(w.stop({ env: { ...env, TEST_UNLOADABLE: '1' } }));
   }
   silent(w.stop({ extra: { stop_hook_active: true }, env: { TEST_UNLOADABLE: '1' } }));
+  silent(w.stop({ extra: { stop_hook_active: true }, env: { TEST_BAD_READER: '1' } }));
   const unread = w.stop({ extra: { transcript_path: w.base } });
   ran(unread);
   assert.deepEqual(stderrLines(unread).map((l) => l.startsWith('task-close-check: cannot read the transcript: ')), [true], unread.stderr);
@@ -242,6 +280,11 @@ test('session rules: a rule, a collector or a module that fails is one line, cha
   const refused = w.stop();
   ran(refused, 2);
   assert.deepEqual(stderrLines(refused), [failed, refusal('F04', 'k1')]);
+  for (const [thrown, text] of [[null, 'null'], ['plain', 'plain'], [new Error('bad\u001b[31m\nline'), 'bad [31m line'], [Object.create(null), 'a value that cannot be printed']]) {
+    const rules = [{ ...asked, due: () => { throw thrown; } }];
+    const told = askSession({ rules, facts: { items: [{ dir: w.dir }] }, modes: { modeOf: () => 'enforce', unknown: [] }, home: w.home });
+    assert.deepEqual(told, { refusals: [], lines: [`task-close-check: session rule lesson-ladder failed: ${text}`] });
+  }
 
   fs.rmSync(w.state());
   const unloaded = w.stop({ env: { TEST_UNLOADABLE: '1' } });
@@ -259,6 +302,34 @@ test('session rules: a rule, a collector or a module that fails is one line, cha
   assert.ok(gap.endsWith('no mcp__engram__mem_save call after the last STATUS.md edit'), unread.stderr);
   assert.ok(!unread.stderr.includes('prove k1'), unread.stderr);
   assert.equal(w.decisions().length, 2);
+
+  // A module that throws a value with no message is told too, and the other refusal of the Stop stays.
+  const nulled = w.stop({ env: { TEST_UNLOADABLE: 'null' }, lines: [edit] });
+  ran(nulled, 2);
+  // Node may print a trace of its own for a thrown value that is no Error, so the two lines are looked up.
+  const both = stderrLines(nulled);
+  assert.ok(both.includes('task-close-check: session rules not loaded: no reason given'), nulled.stderr);
+  assert.ok(both.some((l) => l.endsWith('no mcp__engram__mem_save call after the last STATUS.md edit')), nulled.stderr);
+
+  useHome(t, w.home);
+  const ask = (rule, dirs = [w.dir], mode = 'enforce') => askSession({ rules: [rule], facts: { items: dirs.map((dir) => ({ dir })) }, modes: { modeOf: () => mode, unknown: [] }, home: w.home, session: 'sess-2' });
+  // A cause that throws leaves the later causes of its rule asked, and the rule has one line.
+  const [beta, gamma] = ['002 - Beta', '003 - Gamma'].map((name) => path.join(w.root, name));
+  const half = { ...asked, missing: ({ item }) => { if (item === beta) return 'the proof of k1'; throw new Error('locked'); } };
+  const alpha = 'task-close-check: session rule lesson-ladder failed in 001 - Alpha: locked';
+  assert.deepEqual(ask(half, [w.dir, beta]), { refusals: [refusal('F04', 'k1', '002 - Beta')], lines: [alpha] });
+  assert.deepEqual(ask(half, [w.dir, beta, gamma]), { refusals: [], lines: [`${alpha}, and 1 more`] });
+
+  // A command that throws, or gives no text, fails its cause in both modes: told, not logged and not kept as said.
+  const count = w.decisions().length;
+  const commands = [[() => { throw new Error('locked'); }, 'locked'], [() => undefined, 'it gives no command'], [() => '', 'it gives no command']];
+  for (const mode of ['log', 'enforce']) {
+    for (const [command, reason] of commands) {
+      assert.deepEqual(ask({ ...asked, name: 'handoff', command }, [w.dir], mode), { refusals: [], lines: [`task-close-check: session rule handoff failed in ${ALPHA}: ${reason}`] });
+    }
+  }
+  assert.equal(w.decisions().length, count);
+  assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(w.state('sess-2'), 'utf8')).said), ['lesson-ladder 002 - Beta k1']);
 });
 
 test('session rules: an unreadable guards.json refuses nobody, is one line and runs no rule', (t) => {
@@ -273,6 +344,7 @@ test('session rules: an unreadable guards.json refuses nobody, is one line and r
   assert.deepEqual(others, []);
   assert.deepEqual(w.decisions(), []);
   assert.ok(!fs.existsSync(w.stateDir));
+  silent(w.stop({ env: { TEST_EMPTY: '1' } }));
 });
 
 test('session rules: a state file that cannot be read or written asks nothing and is one line', (t) => {
@@ -292,6 +364,10 @@ test('session rules: a state file that cannot be read or written asks nothing an
     askedNothing(w.stop());
     assert.equal(fs.readFileSync(w.state(), 'utf8'), damaged);
   }
+  fs.writeFileSync(w.state(), '{"said":{},"since":"kept"}');
+  const busy = w.preload("const read = fs.readFileSync;\nfs.readFileSync = (file, ...rest) => { if (/session-check.sess-1\\.json$/.test(String(file))) throw Object.assign(new Error('busy'), { code: 'EBUSY' }); return read(file, ...rest); };");
+  askedNothing(w.stop({ preload: busy }));
+  assert.equal(fs.readFileSync(w.state(), 'utf8'), '{"said":{},"since":"kept"}');
   fs.rmSync(w.state());
   const noRename = w.preload("const rename = fs.renameSync;\nfs.renameSync = (from, to) => { if (String(to).includes('session-check')) throw new Error('no rename'); return rename(from, to); };");
   askedNothing(w.stop({ preload: noRename }));
@@ -309,6 +385,7 @@ test('session rules: with no entry each rule has its default, a rule an entry le
   const names = Object.keys(MODES);
   assert.deepEqual(modesOf(names), MODES);
   w.guards(undefined);
+  assert.equal(sessionModes().modeOf('no-such-rule'), 'log');
   assert.deepEqual(modesOf(names), MODES);
   w.guards({ mode: 'log', rules: { handoff: 'enforce' } });
   assert.deepEqual(modesOf(names), { ...Object.fromEntries(names.map((name) => [name, 'log'])), handoff: 'enforce' });
@@ -316,16 +393,21 @@ test('session rules: with no entry each rule has its default, a rule an entry le
   assert.deepEqual(modesOf(names), Object.fromEntries(names.map((name) => [name, 'enforce'])));
 
   w.due('lesson-ladder', 'k1');
-  w.guards({ mode: 'log', rules: { 'no-such-rule': 'enforce' } });
+  w.guards({ mode: 'log', rules: { 'no-such-rule': 'enforce', 'a$b': 'log' } });
   const r = w.stop();
   ran(r);
-  assert.deepEqual(stderrLines(r), ['task-close-check: guards.json names no rule of session-check: no-such-rule; ignored']);
+  assert.deepEqual(stderrLines(r), ["task-close-check: guards.json names no rule of session-check: no-such-rule, 'a\\x24b'; ignored"]);
   assert.deepEqual(w.made(), [`would-deny lesson-ladder ${ALPHA} k1`]);
 });
 
 test('session rules: --modes prints the mode of each rule of each home, and MODES OK only when every entry names all five', (t) => {
   const w = world(t);
-  const modes = (...args) => spawnSync(process.execPath, [shipped, ...args], { encoding: 'utf8' });
+  // The user home of every run is scratch, and its default guard home names all five: what an empty home would fall back to.
+  const env = { ...process.env, HOME: w.base, USERPROFILE: w.base, KAIZEN_GUARD_HOME: '' };
+  const fallback = path.join(w.base, '.claude', 'kaizen');
+  fs.mkdirSync(fallback, { recursive: true });
+  fs.copyFileSync(path.join(repo, 'hooks', 'guards.default.json'), path.join(fallback, 'guards.json'));
+  const modes = (...args) => spawnSync(process.execPath, [shipped, ...args], { encoding: 'utf8', env });
   const home = (name, entry) => {
     const at = path.join(w.base, name);
     fs.mkdirSync(at);
@@ -339,6 +421,10 @@ test('session rules: --modes prints the mode of each rule of each home, and MODE
   const ok = modes('--modes', own, worker);
   ran(ok);
   assert.deepEqual(ok.stdout.trimEnd().split('\n'), [`${own}: ${DEFAULT_LINE}`, `${worker}: ${DEFAULT_LINE}`, 'MODES OK 2: 6 enforce, 4 log']);
+  const linked = path.join(w.base, 'linked');
+  fs.symlinkSync(path.dirname(copied), linked, 'junction');
+  const through = spawnSync(process.execPath, [path.join(linked, 'session-rules.shipped.mjs'), '--modes', own, worker], { encoding: 'utf8', env });
+  assert.deepEqual([through.status, through.stdout], [0, ok.stdout], through.stderr);
   const listed = JSON.parse(fs.readFileSync(path.join(repo, 'hooks', 'lib', 'hook-rules.json'), 'utf8'))['session-check'];
   assert.deepEqual(listed, Object.keys(MODES));
 
@@ -355,7 +441,7 @@ test('session rules: --modes prints the mode of each rule of each home, and MODE
   assert.equal(unread.status, 1);
   assert.ok(verdict(unread)[1].startsWith(`MODES FAIL ${broken}: cannot read guards.json: `), unread.stdout);
   assert.ok(verdict(unread)[1].endsWith(`; ${short}: leaves out archive`), unread.stdout);
-  for (const args of [['--modes'], [own], []]) {
+  for (const args of [['--modes'], [own], [], ['--modes', own, '']]) {
     const usage = modes(...args);
     assert.deepEqual([usage.status, usage.stdout, usage.stderr], [1, '', 'usage: node session-rules.mjs --modes <guard home>...\n'], args.join(' '));
   }

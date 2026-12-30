@@ -6,7 +6,8 @@
 //   due      the list of causes, each { item, key, ... }: the folder of the item it is about, and a short stable text that names
 //            the cause, never free text of the transcript
 //   missing  null when the proof is there, else the text of what is missing
-//   command  the command or skill that leaves the proof
+//   command  the command or skill that leaves the proof: asked in both modes, and one that is no text or an empty one is a
+//            failure of the cause
 // What missing and command answer is printed, and that of missing logged too: fixed text plus ids, never a command the session
 // ran, a path a shell would read or a secret. A value from outside, a name or a path, goes through shellWord first.
 // A missing proof is said once for each session, rule, item and cause key, in both modes: one decision line (guard
@@ -27,7 +28,14 @@ const ENTRY = 'session-check';
 const DEFAULTS = { 'lesson-ladder': 'enforce', handoff: 'log', archive: 'log', 'memory-fallback': 'enforce', 'skill-eval': 'enforce' };
 
 const printable = (text) => text.replace(/[\p{Cc}\u2028\u2029]+/gu, ' ');
-const whyOf = (err) => (err instanceof Error ? errorText(err) : String(err));
+// A thrown value may be anything at all.
+function whyOf(err) {
+  try {
+    return err instanceof Error ? errorText(err) : String(err);
+  } catch {
+    return 'a value that cannot be printed';
+  }
+}
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 
 // What one entry of this session tells the rules, kept in seen: a rule that needs something of the transcript reads it here.
@@ -35,10 +43,10 @@ function readEntry() {}
 
 // The collector of one Stop: entry(entry, line) for each entry of the transcript, with its line number, then facts(found) with
 // what the hook found, as { items }. An entry that names another session is a copy of it and is not read. A read that throws is
-// one line, and then no facts are told.
+// one line, printed when the facts are asked, which is only for a session with an item; no facts are told then.
 export function sessionFacts(input, read = readEntry) {
   const seen = {};
-  let lost = false;
+  let lost;
   return {
     entry(entry, line) {
       if (lost) return;
@@ -46,11 +54,13 @@ export function sessionFacts(input, read = readEntry) {
         if (typeof entry?.sessionId === 'string' && typeof input.session_id === 'string' && entry.sessionId !== input.session_id) return;
         read(seen, entry, line);
       } catch (err) {
-        lost = true;
-        console.error(printable(`task-close-check: session rules not asked: transcript line ${line} cannot be taken: ${whyOf(err)}`));
+        lost = printable(`task-close-check: session rules not asked: transcript line ${line} cannot be taken: ${whyOf(err)}`);
       }
     },
-    facts: (found) => (lost ? undefined : { ...seen, ...found }),
+    facts(found) {
+      if (!lost) return { ...seen, ...found };
+      console.error(lost);
+    },
   };
 }
 
@@ -93,7 +103,8 @@ function markSaid(file, found) {
 }
 
 // facts: what the collector tells, with items: [{ dir, name }] of the session. modes: as sessionModes answers. home: the guard
-// home that keeps what was said. Returns { refusals, lines }: the lines of the refusal, and one for each thing that failed.
+// home that keeps what was said. Returns { refusals, lines }: the lines of the refusal, and one for each thing that failed, one
+// at most for a rule.
 // Nothing is asked, and nothing read, with no rule or no item.
 export function askSession({ rules = RULES, facts, modes, home = guardHome(), session = '' }) {
   const refusals = [];
@@ -109,18 +120,27 @@ export function askSession({ rules = RULES, facts, modes, home = guardHome(), se
   if (modes.unknown.length) say(`guards.json names no rule of ${ENTRY}: ${modes.unknown.map(shellWord).join(', ')}; ignored`);
   const found = [];
   for (const rule of rules) {
+    let failure;
+    let others = 0;
+    const fails = (where, err) => { if (failure) others += 1; else failure = `${where}: ${whyOf(err)}`; };
     try {
-      for (const cause of rule.due(facts)) {
+      for (const cause of rule.due(facts)) try {
         const what = rule.missing(cause, facts);
         if (!what) continue;
         const item = path.basename(cause.item);
+        // Asked in log mode too: a trial in that mode shows a command that fails.
+        const command = rule.command(cause, facts);
+        if (typeof command !== 'string' || !command) throw new Error('it gives no command');
         const reason = `${rule.serves} in ${shellWord(item)}: ${what}`;
-        const refusal = modes.modeOf(rule.name) === 'enforce' ? printable(`task-close-check: ${reason}: ${rule.command(cause, facts)}`) : undefined;
-        found.push({ key: `${rule.name} ${item} ${cause.key}`, rule, item, cause: cause.key, reason: printable(reason), refusal });
+        const refusal = modes.modeOf(rule.name) === 'enforce' ? printable(`task-close-check: ${reason}: ${command}`) : undefined;
+        found.push({ key: `${rule.name} ${item} ${String(cause.key).replace(/[\s%]/g, (c) => encodeURIComponent(c))}`, rule, item, cause: cause.key, reason: printable(reason), refusal });
+      } catch (err) {
+        fails(` in ${shellWord(path.basename(String(cause?.item)))}`, err);
       }
     } catch (err) {
-      say(`session rule ${rule.name} failed: ${whyOf(err)}`);
+      fails('', err);
     }
+    if (failure) say(`session rule ${rule.name} failed${failure}${others ? `, and ${others} more` : ''}`);
   }
   if (!found.length) return { refusals, lines };
   let fresh;
@@ -130,23 +150,25 @@ export function askSession({ rules = RULES, facts, modes, home = guardHome(), se
     say(`session rules: nothing asked, the state of the session cannot be kept: ${whyOf(err)}`);
     return { refusals, lines };
   }
-  let unwritten;
+  const unwritten = [];
+  let why;
   for (const { rule, item, cause, reason, refusal } of fresh) {
     if (refusal) refusals.push(refusal);
     try {
       logDecision({ guard: ENTRY, rule: rule.name, verdict: refusal ? 'deny' : 'would-deny', reason, session, item, serves: rule.serves, cause });
     } catch (err) {
-      unwritten ??= whyOf(err);
+      why ??= whyOf(err);
+      unwritten.push(`${rule.name} in ${shellWord(item)} (${cause})`);
     }
   }
-  if (unwritten) say(`session rules: decision lines of this Stop were not written: ${unwritten}`);
+  if (unwritten.length) say(`session rules: decision lines of this Stop were not written: ${why}: ${unwritten.join(', ')}`);
   return { refusals, lines };
 }
 
 // One line for each home with the mode of each rule, then the verdict: OK when the entry of every home names every rule of
 // DEFAULTS and no other. Returns the exit code.
 function main([flag, ...homes]) {
-  if (flag !== '--modes' || !homes.length) {
+  if (flag !== '--modes' || !homes.length || homes.includes('')) {
     console.error('usage: node session-rules.mjs --modes <guard home>...');
     return 1;
   }
