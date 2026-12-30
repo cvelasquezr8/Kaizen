@@ -35,8 +35,9 @@
 // worked on the row exits 2 with the command that writes each missing row, and in closer mode only the session that closed the
 // task does; in log mode each gap is one log line and nothing is printed.
 // When all that such a session's row lacks is its measure, or that measure is older than the last rework or than the done rows,
-// the hook measures by itself, in every mode but off: a measure can outlast the Stop, so it takes one marker for the row and
-// starts self-measure.mjs, which it does not wait for. The row is not refused while that measure may still be running.
+// and the row has the close row the measure needs, the hook measures by itself, in every mode but off: a measure can outlast
+// the Stop, so it takes one marker for the row and starts self-measure.mjs, which it does not wait for. The row is not refused
+// while that measure may still be running.
 // After every rule come the close steps (see closeStepLines): for each task this session closed, the validator run and the
 // skills that left no trace, one line each. A plan whose estimate the session recorded with no trace of its approval gets one
 // more line (see approvalStepLines). Alone they are Stop context on stdout with exit 0; with a refusal they follow it on stderr.
@@ -567,7 +568,8 @@ const enforce = compliance === 'enforce';
 if (compliance && !['log', 'off'].includes(compliance) && !enforce) console.error(`task-close-check: unknown KAIZEN_COMPLIANCE value "${compliance}", using log mode`);
 const hookRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 // Same rule as guardHome in hooks/lib/guard-core.mjs.
-const guardHome = process.env.KAIZEN_GUARD_HOME || (fs.existsSync(path.join(hookRoot, 'manifest.json')) ? hookRoot : path.join(os.homedir(), '.claude', 'kaizen'));
+// Absolute, as the measure it starts runs in another folder.
+const guardHome = path.resolve(process.env.KAIZEN_GUARD_HOME || (fs.existsSync(path.join(hookRoot, 'manifest.json')) ? hookRoot : path.join(os.homedir(), '.claude', 'kaizen')));
 const logFile = path.join(guardHome, 'logs', 'compliance.jsonl');
 const enforceGaps = [];
 // Refusals of the close gate of items switched to enforce: they exit 2 on their own.
@@ -801,8 +803,10 @@ async function metricsStep() {
           if (!transcriptError && closer) owned = steps.closedBySession({ id, word: wordOf(id), ledger, start: startedAt, turned, commands }) ? 'closed' : 'none';
           else if (!transcriptError) owned = turned.has(id) ? 'edit' : namedIn(named, id) ? 'named' : 'none';
           const refused = gate.mode !== 'log' && owned !== 'none' && owned !== 'unknown';
-          // A row the session is asked about that lacks its measure alone is measured by the hook.
-          const key = gaps.length === 1 && owned !== 'none' && owned !== 'unknown' ? staleMeasure(id, { ledger, doneRows, reopened }) : undefined;
+          // A row the session is asked about that lacks its measure alone is measured by the hook. Without its close row it
+          // lacks more: the measure cannot be taken.
+          const alone = gaps.length === 1 && owned !== 'none' && owned !== 'unknown' && ledger.some((x) => x.kind === 'close' && x.task === id);
+          const key = alone ? staleMeasure(id, { ledger, doneRows, reopened }) : undefined;
           const measure = key ? await claimMeasure(dir, id, key, readAt) : undefined;
           for (const gap of gaps) {
             const message = `task-close-check: metrics of ${shellWord(id)} in ${shellWord(name)} missing: ${gap}`;
@@ -819,12 +823,15 @@ async function metricsStep() {
     }
     // One process measures every task of this Stop, in turn.
     if (starting.length) {
-      const tasks = starting.map(({ name, dir, id, marker }) => ({ item: name, dir, id, marker }));
-      const started = selfMeasure.startMeasures({ log: logFile, mode: gate.mode, tool, tasks }, hookRoot);
+      const tasks = starting.map(({ name, dir, id, marker }) => ({ item: name, dir: path.resolve(dir), id, marker }));
+      const failure = await selfMeasure.startMeasures({ log: logFile, mode: gate.mode, tool, tasks }, hookRoot);
       for (const found of starting) {
-        // With no process the next Stop asks at once.
-        if (!started) try { selfMeasure.endMarker(found.marker, 'failed'); } catch { /* the marker ages out */ }
-        judge({ ...found, refused: found.refused && !started });
+        if (failure) {
+          // With no process the next Stop asks at once, and the log says why none ran.
+          try { selfMeasure.endMarker(found.marker, 'failed'); } catch { /* the marker ages out */ }
+          logLine(gate.mode, found.name, found.id, 'self-measure', `the process did not start: ${failure}`);
+        }
+        judge({ ...found, refused: found.refused && Boolean(failure) });
       }
     }
   } catch (err) {

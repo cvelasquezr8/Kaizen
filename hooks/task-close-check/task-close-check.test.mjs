@@ -9,7 +9,7 @@ import { findBash } from '../../tools/audit-packet/audit-packet.mjs';
 import { staleMeasure } from '../../tools/compliance/compliance.mjs';
 import { doneCounts } from '../../tools/metrics/baseline.mjs';
 import { readLedger } from '../../tools/metrics/ledger.mjs';
-import { LIMIT_MS, markerFile } from './self-measure.mjs';
+import { LIMIT_MS, holds, markerFile } from './self-measure.mjs';
 
 const script = fileURLToPath(new URL('./task-close-check.mjs', import.meta.url));
 // Every spawn of the hook runs with a temp guard home and the compliance step off, so no case writes to the real home.
@@ -2107,13 +2107,13 @@ const patchedEdit = (w, old, text, changed) => [
 // gate: the KAIZEN_METRICS_GATE value, null for unset.
 // traced: the transcript also calls the three skills, so that the close steps add no line to a case about another rule.
 const TRACED = ['verification-before-completion', 'table-tasks', 'docs'].map((skill) => toolUse('Skill', { skill }));
-function runMetrics(w, calls = [named('T1')], { gate = 'enforce', env = {}, hook = script, preload, extra = {}, input, traced = true } = {}) {
+function runMetrics(w, calls = [named('T1')], { gate = 'enforce', env = {}, hook = script, preload, extra = {}, input, traced = true, cwd } = {}) {
   const base = { ...process.env, ...homed, KAIZEN_ITEMS_ROOT: w.root, KAIZEN_GUARD_HOME: w.home, KAIZEN_ROOT: w.kaizenRoot, KAIZEN_METRICS_GATE: gate };
   delete base.KAIZEN_COMPLIANCE;
   delete base.KAIZEN_ROLE;
   if (gate === null) delete base.KAIZEN_METRICS_GATE;
   const load = preload ? ['--import', pathToFileURL(preload).href] : [];
-  return spawnSync(process.execPath, [...load, hook], { input: JSON.stringify(input ?? w.input(traced ? [...TRACED, ...calls] : calls, extra)), encoding: 'utf8', env: { ...base, ...env } });
+  return spawnSync(process.execPath, [...load, hook], { input: JSON.stringify(input ?? w.input(traced ? [...TRACED, ...calls] : calls, extra)), encoding: 'utf8', cwd, env: { ...base, ...env } });
 }
 const metricsLog = (w) => complianceLog(w).filter((x) => x.check === 'metrics').map(({ time, ...rest }) => rest);
 // refused: whether that Stop refused the session for the row; a row of no task refuses nobody.
@@ -4509,11 +4509,11 @@ const selfFailures = (file) => jsonLines(file).filter((x) => x.check === 'self-m
 
 // A world whose done tasks lack their measure alone: every other row, the close row of their end and no Codex report, which
 // would make the measure ask for a codex row. held: a measure waits until finished() lets it go.
-function selfWorld(t, { ids = ['T1'], ledger = [], codex = false, held = false } = {}) {
+function selfWorld(t, { ids = ['T1'], ledger = [], codex = false, held = false, closed = true } = {}) {
   let finished;
   // Registered before the folders of the world, so that it runs while they are still there.
   t.after(() => finished?.());
-  const all = ids.flatMap((id) => [taskEntry(id), auditEntry(id), at(AFTER, ledgerRow('lesson', id, { note: 'dropped:a one-off slip' })), ledgerRow('close', id)]);
+  const all = ids.flatMap((id) => [taskEntry(id), auditEntry(id), at(AFTER, ledgerRow('lesson', id, { note: 'dropped:a one-off slip' })), ...(closed ? [ledgerRow('close', id)] : [])]);
   const w = metricsWorld(t, { rows: ids.map((id) => mrow(id, 'done')), lessons: false, measures: false, ledger: [...all, ...ledger] });
   if (!codex) for (const id of ['T1', 'T2']) fs.rmSync(path.join(w.dir, 'audits', `${id}-codex.md`));
   const runs = path.join(w.base, 'runs.jsonl');
@@ -4534,16 +4534,56 @@ function selfWorld(t, { ids = ['T1'], ledger = [], codex = false, held = false }
 }
 
 // The script run by itself, on a tool that stands for the metrics tool.
-function measureRun(t, toolText, { ids = ['T1'], limitMs, log } = {}) {
+function measureRun(t, toolText, { ids = ['T1'], limitMs, log, started = minutesAgo(0), preload } = {}) {
   const dir = emptyDir(t);
   const tool = path.join(dir, 'tool.mjs');
   fs.writeFileSync(tool, toolText);
   const tasks = ids.map((id) => ({ item: ALPHA, dir, id, marker: path.join(dir, `${id}.marker`) }));
-  for (const task of tasks) fs.writeFileSync(task.marker, `${JSON.stringify({ started: minutesAgo(0) })}\n`);
+  for (const task of tasks) fs.writeFileSync(task.marker, `${JSON.stringify({ started })}\n`);
   const job = { log: log ?? path.join(dir, 'compliance.jsonl'), mode: 'log', tool, limitMs, tasks };
-  const r = spawnSync(process.execPath, [SELF, JSON.stringify(job)], { cwd: dir, encoding: 'utf8', timeout: 60000, env: { ...process.env, ...isolated } });
+  const load = preload ? ['--import', pathToFileURL(preload).href] : [];
+  const r = spawnSync(process.execPath, [...load, SELF, JSON.stringify(job)], { cwd: dir, encoding: 'utf8', timeout: 60000, env: { ...process.env, ...isolated } });
   return { r, dir, log: job.log, ends: tasks.map((task) => jsonLines(task.marker).at(-1).end) };
 }
+
+// A preload for the script run by itself: no process runs, and each run notes its time limit, takes a moment and gets the next
+// of these answers.
+function stubbedRuns(t, answers) {
+  const dir = emptyDir(t);
+  const [limits, preload] = ['limits', 'stub.mjs'].map((n) => path.join(dir, n));
+  fs.writeFileSync(preload, `import cp from 'node:child_process';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+const answers = ${JSON.stringify(answers)};
+cp.spawnSync = (program, args, options) => {
+  fs.appendFileSync(${JSON.stringify(limits)}, options.timeout + '\\n');
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+  return answers.shift() ?? { status: 0 };
+};
+syncBuiltinESMExports();
+`);
+  return { preload, limits: () => fs.readFileSync(limits, 'utf8').split('\n').filter(Boolean).map(Number) };
+}
+const CHANGED_ANSWER = { status: 2, stderr: 'measure: the ledger changed while measuring T1: run the command again\n' };
+// Loaded in a run of the measure alone: just before it takes the ledger lock another session adds its row, the first time or
+// every time.
+const otherSession = (w, { always }) => {
+  const file = path.join(w.base, `other-session-${always}.mjs`);
+  fs.writeFileSync(file, `import fs from 'node:fs';
+import path from 'node:path';
+if (process.argv[2] === 'measure') {
+  const open = fs.openSync;
+  fs.openSync = (file, flag, ...rest) => {
+    if (flag === 'wx' && String(file).endsWith('ledger.lock') && (${always} || !fs.existsSync(${JSON.stringify(`${file}.done`)}))) {
+      fs.writeFileSync(${JSON.stringify(`${file}.done`)}, '');
+      fs.appendFileSync(path.join(path.dirname(file), 'ledger.jsonl'), JSON.stringify({ kind: 'session', time: new Date().toISOString(), id: 'sess-2' }) + '\\n');
+    }
+    return open(file, flag, ...rest);
+  };
+}
+`);
+  return { NODE_OPTIONS: `${w.env.NODE_OPTIONS} --import ${pathToFileURL(file).href}` };
+};
 
 test('self measure: a closed task that lacks only its measure is not refused, nothing is printed, and its measure row appears after the Stop', async (t) => {
   // In enforce and in log mode, and also at the Stop that follows a refusal.
@@ -4559,6 +4599,26 @@ test('self measure: a closed task that lacks only its measure is not refused, no
     assert.deepEqual(selfFailures(w.log), []);
     silent(w.stop());
   }
+
+  // A row this session itself turned done, which the closer mode asks for too.
+  for (const gate of ['enforce', 'closer']) {
+    const w = selfWorld(t, { codex: true, ledger: [codexEntry()] });
+    silent(w.stop([closedBy(w), saved], { gate }));
+    await w.finished();
+    assert.equal(measuresOf(w).length, 1, gate);
+  }
+
+  // Both folders given relative to where the hook runs. The hook is a copy in a folder of the world, so that a path read
+  // from the folder of the copy stays among the temp folders.
+  const w = selfWorld(t);
+  const copy = path.join(w.base, 'tree');
+  const repo = path.join(path.dirname(script), '..', '..');
+  for (const part of ['hooks', 'tools']) fs.cpSync(path.join(repo, part), path.join(copy, part), { recursive: true, filter: (from) => !from.endsWith('.test.mjs') });
+  const env = { KAIZEN_ITEMS_ROOT: path.basename(w.root), KAIZEN_GUARD_HOME: path.relative(w.base, w.home) };
+  silent(w.stop(undefined, { env, cwd: w.base, hook: path.join(copy, 'hooks', 'task-close-check', 'task-close-check.mjs') }));
+  await w.finished();
+  assert.equal(measuresOf(w).length, 1);
+  assert.deepEqual(endsOf(w), ['done']);
 });
 
 test('self measure: a measure older than the last audit row is taken again, and a second Stop meanwhile starts no second one', async (t) => {
@@ -4577,13 +4637,34 @@ test('self measure: a measure older than the last audit row is taken again, and 
   await w.finished();
   assert.equal(measuresOf(w).length, 3);
   assert.equal(markerNames(w).length, 2);
+  // So does a second done row under the same id, as the latest measure was taken before it.
+  writeBoard(w, mrow('T1', 'done'), mrow('T1', 'done', 'second'));
+  silent(w.stop());
+  await w.finished();
+  assert.equal(measuresOf(w).length, 4);
+  assert.equal(markerNames(w).length, 3);
+  // The name of a marker is of one item: the same folder reached through a link, and no other folder.
+  const [link, other] = ['link', '002 - Beta'].map((name) => path.join(w.base, name));
+  fs.symlinkSync(w.dir, link, 'junction');
+  fs.mkdirSync(other);
+  assert.equal(markerFile(w.home, link, 'T1', []), markerFile(w.home, w.dir, 'T1', []));
+  assert.notEqual(markerFile(w.home, other, 'T1', []), markerFile(w.home, w.dir, 'T1', []));
 });
 
-test('self measure: a task that lacks another row too is refused with both lines and starts nothing', (t) => {
+test('self measure: a task that lacks another row too is refused with both lines and starts nothing', async (t) => {
   const w = metricsWorld(t, { lessons: false, measures: false, ledger: [taskEntry(), at(AFTER, ledgerRow('lesson', 'T1', { note: 'dropped:a one-off slip' }))] });
   refusedWith(runMetrics(w), [noAudit(w), noMeasure(w), METRICS_LAST]);
   // A marker is made before a measure starts, so with none there is no process.
   assert.deepEqual(markerNames(w), []);
+
+  // With no close row the measure is not all the task lacks: it cannot be taken before that row is there.
+  const open = selfWorld(t, { closed: false });
+  refusedWith(open.stop(), [noMeasure(open), METRICS_LAST]);
+  assert.deepEqual(markerNames(open), []);
+  appendLedger(open, ledgerRow('close', 'T1'));
+  silent(open.stop());
+  await open.finished();
+  assert.equal(measuresOf(open).length, 1);
 });
 
 test('self measure: a marker younger than 5 minutes holds the refusal, an older one brings it back with the command', (t) => {
@@ -4610,6 +4691,16 @@ test('self measure: a marker younger than 5 minutes holds the refusal, an older 
   // Made a moment ago by another Stop and not written yet.
   fs.writeFileSync(marker, '');
   silent(w.stop());
+  // Empty for too long, it was never written.
+  fs.utimesSync(marker, new Date(minutesAgo(6)), new Date(minutesAgo(6)));
+  refused();
+  // A start ahead of the clock, as after a clock set back, holds no further than one behind it.
+  write({ started: minutesAgo(-4) });
+  silent(w.stop());
+  write({ started: minutesAgo(-6) });
+  refused();
+  // An id the ledger does not accept has no measure to take.
+  for (const id of ['untagged', 'T 1']) assert.equal(staleMeasure(id, { ledger: [], doneRows: 1 }), undefined, id);
   // No marker is taken a second time: nothing ran and no other one was made.
   assert.deepEqual(w.seen(), []);
   assert.deepEqual(markerNames(w), [path.basename(marker)]);
@@ -4625,6 +4716,31 @@ test('self measure: a measure that fails leaves its error in the compliance log 
   assert.deepEqual(selfFailures(w.log), [{ mode: 'enforce', item: ALPHA, task: 'T1', check: 'self-measure', detail: 'measure: no reason for null codexTokens: give --reason <field>=<text> for each' }]);
   refusedWith(w.stop(), [noMeasure(w), METRICS_LAST]);
   assert.equal(w.seen().filter((r) => r.what === 'start').length, 1);
+  // A warning printed before the error does not take its place.
+  const warned = selfWorld(t, { codex: true });
+  fs.appendFileSync(ledgerFile(warned.dir), '{"kind":"tdd","ti\n');
+  silent(warned.stop());
+  await warned.finished();
+  assert.deepEqual(selfFailures(warned.log).map((x) => x.detail), ['measure: no reason for null codexTokens: give --reason <field>=<text> for each']);
+  const crash = (...printed) => `for (const line of ${JSON.stringify(printed)}) console.error(line);\nprocess.exit(1);\n`;
+  for (const error of ['TypeError: boom', 'Error [ERR_MODULE_NOT_FOUND]: Cannot find a module']) {
+    const run = measureRun(t, crash('measure: 1 damaged ledger line(s), not counted', 'node:internal/x:1', '  throw err;', error, '    at main'));
+    assert.deepEqual(selfFailures(run.log).map((x) => x.detail), [error]);
+  }
+
+  // Another session that writes a row while the real tool measures: it measures once more, and tells the second failure.
+  const once = selfWorld(t);
+  silent(once.stop(undefined, { env: otherSession(once, { always: false }) }));
+  await once.finished();
+  assert.deepEqual([endsOf(once), measuresOf(once).length, selfFailures(once.log)], [['done'], 1, []]);
+  assert.equal(once.seen().filter((r) => r.what === 'start').length, 2);
+  const busy = selfWorld(t);
+  silent(busy.stop(undefined, { env: otherSession(busy, { always: true }) }));
+  await busy.finished();
+  assert.deepEqual([endsOf(busy), measuresOf(busy).length], [['failed'], 0]);
+  assert.deepEqual(selfFailures(busy.log).map((x) => x.detail), ['measure: the ledger changed while measuring T1: run the command again']);
+  assert.equal(busy.seen().filter((r) => r.what === 'start').length, 2);
+
   // A long first line is cut and the lines after it are left out.
   const loud = "console.error('x'.repeat(500)); console.error('second line'); process.exit(1);\n";
   const cut = measureRun(t, loud);
@@ -4637,11 +4753,11 @@ test('self measure: a measure that fails leaves its error in the compliance log 
 
 test('self measure: a measure that hangs is ended at the limit and leaves no process', (t) => {
   const hang = "import fs from 'node:fs';\nfs.writeFileSync(`${process.argv[3]}/pid-${process.argv[5]}`, String(process.pid));\nsetInterval(() => {}, 1000);\n";
-  const run = measureRun(t, hang, { ids: ['T1', 'T2'], limitMs: 3000 });
+  const run = measureRun(t, hang, { ids: ['T1', 'T2'], limitMs: 10000 });
   assert.equal(run.r.status, 0, run.r.stderr);
   assert.deepEqual(run.ends, ['failed', 'failed']);
   for (const id of ['T1', 'T2']) assert.equal(alive(Number(fs.readFileSync(path.join(run.dir, `pid-${id}`), 'utf8'))), false, id);
-  assert.deepEqual(selfFailures(run.log), ['T1', 'T2'].map((task) => ({ mode: 'log', item: ALPHA, task, check: 'self-measure', detail: 'ran over the limit of 3 s and was ended' })));
+  assert.deepEqual(selfFailures(run.log), ['T1', 'T2'].map((task) => ({ mode: 'log', item: ALPHA, task, check: 'self-measure', detail: 'ran over the limit of 10 s and was ended' })));
   // No file is left beside those of the case, the markers and the log.
   assert.deepEqual(fs.readdirSync(run.dir).sort(), ['T1.marker', 'T2.marker', 'compliance.jsonl', 'pid-T1', 'pid-T2', 'tool.mjs']);
   // A job it cannot read ends it at once.
@@ -4650,6 +4766,17 @@ test('self measure: a measure that hangs is ended at the limit and leaves no pro
     assert.deepEqual([r.status, r.stdout + r.stderr], [0, ''], String(job));
   }
   assert.equal(LIMIT_MS, 5 * 60 * 1000);
+  // A job with no limit gets it, and a second run only what the first one left of it.
+  const stub = stubbedRuns(t, [CHANGED_ANSWER, { status: 2, stderr: 'measure: the second failure\n' }]);
+  const twice = measureRun(t, '', { preload: stub.preload });
+  const [first, second, ...more] = stub.limits();
+  assert.deepEqual([first, more], [LIMIT_MS, []]);
+  assert.ok(second > 0 && second < LIMIT_MS, String(second));
+  assert.deepEqual(selfFailures(twice.log).map((x) => x.detail), ['measure: the second failure']);
+  // With nothing left there is no second run.
+  const spent = stubbedRuns(t, [CHANGED_ANSWER]);
+  const only = measureRun(t, '', { preload: spent.preload, limitMs: 50 });
+  assert.deepEqual([spent.limits(), only.ends], [[50], ['failed']]);
 });
 
 test('self measure: two tasks of one Stop are measured in turn by one process, and two Stops at the same time start one measure of a task', async (t) => {
@@ -4660,6 +4787,13 @@ test('self measure: two tasks of one Stop are measured in turn by one process, a
   assert.deepEqual(runs.map((r) => `${r.what} ${r.task}`), ['start T1', 'end T1', 'start T2', 'end T2']);
   assert.equal(new Set(runs.map((r) => r.parent)).size, 1);
   assert.equal(measuresOf(two).length, 2);
+
+  // A queued task counts its limit from the start of its own measure, not from the Stop that took its marker.
+  const keep = "import fs from 'node:fs';\nfs.copyFileSync(`${process.argv[3]}/${process.argv[5]}.marker`, `${process.argv[3]}/during-${process.argv[5]}`);\n";
+  const queued = measureRun(t, keep, { ids: ['T1', 'T2'], started: minutesAgo(10) });
+  const during = (id) => path.join(queued.dir, `during-${id}`);
+  assert.deepEqual(['T1', 'T2'].map((id) => holds(during(id), Date.now())), [true, true]);
+  assert.ok(Date.parse(jsonLines(during('T2')).at(-1).started) >= Date.parse(jsonLines(path.join(queued.dir, 'T1.marker')).at(-1).ended));
 
   // A whole second Stop runs after this one found the gap and before it takes the marker.
   const w = selfWorld(t, { held: true });
@@ -4701,12 +4835,20 @@ test('self measure: a session that did not work on the row, a worker pane, the r
   assert.deepEqual(metricsLog(blocked), [metricsRow('enforce', noMeasure(blocked), 'T1', true, 'named')]);
   assert.deepEqual(blocked.seen(), []);
 
-  // A process that does not start is refused at once, and its marker keeps the next Stop from waiting.
-  const stuck = selfWorld(t);
-  const preload = path.join(stuck.base, 'no-process.mjs');
-  fs.writeFileSync(preload, "import cp from 'node:child_process';\nimport { syncBuiltinESMExports } from 'node:module';\ncp.spawn = () => ({ on() {}, unref() {} });\nsyncBuiltinESMExports();\n");
-  refusedWith(runMetrics(stuck, undefined, { preload, env: stuck.env }), [noMeasure(stuck), METRICS_LAST]);
-  assert.deepEqual(endsOf(stuck), ['failed']);
-  refusedWith(stuck.stop(), [noMeasure(stuck), METRICS_LAST]);
-  assert.deepEqual(stuck.seen(), []);
+  // A process that does not start is refused at once and the log says why; its marker keeps the next Stop from waiting. The
+  // system says so by an exception or by an event right after the call.
+  const stubs = {
+    ENAMETOOLONG: "cp.spawn = () => { throw Object.assign(new Error('too long'), { code: 'ENAMETOOLONG' }); };",
+    EAGAIN: "cp.spawn = () => {\n  const child = new EventEmitter();\n  child.unref = () => {};\n  process.nextTick(() => child.emit('error', Object.assign(new Error('no resources'), { code: 'EAGAIN' })));\n  return child;\n};",
+  };
+  for (const [code, stub] of Object.entries(stubs)) {
+    const stuck = selfWorld(t);
+    const preload = path.join(stuck.base, 'no-process.mjs');
+    fs.writeFileSync(preload, `import cp from 'node:child_process';\nimport { EventEmitter } from 'node:events';\nimport { syncBuiltinESMExports } from 'node:module';\n${stub}\nsyncBuiltinESMExports();\n`);
+    refusedWith(runMetrics(stuck, undefined, { preload, env: stuck.env }), [noMeasure(stuck), METRICS_LAST]);
+    assert.deepEqual(endsOf(stuck), ['failed'], code);
+    assert.deepEqual(selfFailures(stuck.log), [{ mode: 'enforce', item: ALPHA, task: 'T1', check: 'self-measure', detail: `the process did not start: ${code}` }]);
+    refusedWith(stuck.stop(), [noMeasure(stuck), METRICS_LAST]);
+    assert.deepEqual(stuck.seen(), []);
+  }
 });
