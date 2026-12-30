@@ -10,13 +10,15 @@
 // What missing and command answer is printed, and that of missing logged too: fixed text plus ids, never a command the session
 // ran, a path a shell would read or a secret. A value from outside, a name or a path, goes through shellWord first. All that
 // is done here for a rule is to turn line ends and other control characters into a blank.
-// The task a rule gets: { id, dir, name, cells, cols, ledger, states, session, gaps }: the cells of its board row and the
+// The task a rule gets: { id, dir, name, cells, cols, ledger, states, session, kept, gaps }: the cells of its board row and the
 // columns of the board, the ledger rows of the item, the states of all rows, and for a task this session closed its compliance
-// gaps. session (see sessionFacts) holds only what this session did, with no call copied from another one: { skillsUsed,
-// shellRuns, startedAt, workerStarts: [{ id, at }], memoryReads: [{ tool, at }], gitFolders }. A folder where git ran inside
-// WSL (`wsl ... --exec git`) is not in gitFolders.
+// gaps. kept: { get(key), set(key, value) } keeps what a rule found for the next Stops of the session. session (see
+// sessionFacts) holds only what this session did, with no call copied from another one: { skillsUsed, shellRuns, startedAt,
+// workerStarts: [{ id, at }], memoryReads: [{ tool, at }], gitFolders }. A folder where git ran inside WSL
+// (`wsl ... --exec git`) is not in gitFolders.
 // A missing proof is one line in the decision log (guard close-check), once per session, item, task and rule; in enforce mode
 // it is also a refusal, which comes back at every Stop while the proof is missing.
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -24,7 +26,10 @@ import { fileURLToPath } from 'node:url';
 import { findColumns, plain } from '../lib/board-rows.mjs';
 import { hookRules, logDecision, withState } from '../lib/guard-core.mjs';
 import { gitArgs, parse } from '../lib/shell-parse.mjs';
-import { errorText, shellWord, taskGaps } from '../../tools/compliance/compliance.mjs';
+import {
+  auditFiles, contradicts, deliveredIn, errorText, isLensReport, isLinked, kindReports, legacyReports, lensReports, mustRead, readFindings,
+  readReport, RECHECK, reportNames, sameWork, shellWord, taskGaps, there, tierOf, verdictRound,
+} from '../../tools/compliance/compliance.mjs';
 import { lessonProblems } from '../../tools/compliance/lesson-file.mjs';
 import { boardId } from '../../tools/metrics/baseline.mjs';
 import { normalize } from '../../tools/metrics/ledger.mjs';
@@ -69,17 +74,236 @@ function lessonOf(task) {
   return readings.get(task);
 }
 
-// The command that records the tdd row, built and quoted as the metrics rule builds its commands.
-function tddCommand({ id, dir }) {
+// The item folder and a script of this checkout as a command writes them, or why none is printed: built and quoted as the
+// metrics rule builds its commands.
+function commandPaths({ id, dir }, tool) {
   try {
     normalize('close', { task: id });
   } catch {
-    return 'no task id the ledger accepts: fix the id in its Task cell first';
+    return { refused: 'no task id the ledger accepts: fix the id in its Task cell first' };
   }
-  const [item, script] = [dir, fileURLToPath(new URL('../../tools/metrics/metrics.mjs', import.meta.url))].map((p) => p.split(path.sep).join('/'));
+  const [item, script] = [dir, fileURLToPath(new URL(tool, import.meta.url))].map((p) => p.split(path.sep).join('/'));
   const unsafe = [item, script].find((p) => shellWord(p) !== p);
-  if (unsafe) return `no command is printed, first fix the folder name in ${shellWord(unsafe)}, which holds a character a shell reads`;
+  if (unsafe) return { refused: `no command is printed, first fix the folder name in ${shellWord(unsafe)}, which holds a character a shell reads` };
+  return { item, script };
+}
+
+// The command that records the tdd row.
+function tddCommand(task) {
+  const { refused, item, script } = commandPaths(task, '../../tools/metrics/metrics.mjs');
+  if (refused) return refused;
+  const { id } = task;
   return `run node '${script}' record '${item}' tdd task='${id}' red=<yes|no> green=<yes|no> tests_added=<n>`;
+}
+
+// The task types whose delivery needs documents, and the documents, as the skill docs names them.
+const DELIVERY_TYPES = ['product feature', 'migration'];
+const DOCUMENTS = ['technical.md', 'business.md'];
+
+// Whether the task is a delivery, by the type of its latest task row, so that a corrected type counts both ways.
+const isDelivery = (ledger, id) => DELIVERY_TYPES.includes(ledger.findLast((x) => x.kind === 'task' && x.task === id)?.type);
+
+// When the task started: the time of its own first task row that was not written at its end; undefined with no such row.
+function startOf(ledger, id) {
+  const first = ledger.find((x) => x.kind === 'task' && x.task === id && !x.backfilled);
+  return first && Date.parse(first.time);
+}
+
+// Whether the task was the last open one of its board: the latest row among the close rows not written afterwards and the
+// baseline rows that still saw open tasks names it; with no such row it is taken to be. Two limits are accepted: tasks closed
+// at one Stop with no close row are all taken for it, and when the last row ends dropped after a Stop saw it open, none is.
+function wasLastOpen(ledger, id) {
+  const tells = (x) => (x.kind === 'close' && !x.backfilled) || (x.kind === 'baseline' && Object.keys(x.open).length > 0);
+  const last = ledger.filter(tells).reduce((a, b) => (a && Date.parse(a.time) > Date.parse(b.time) ? a : b), undefined);
+  return !last || (last.kind === 'close' ? last.task === id : Object.hasOwn(last.open, id));
+}
+
+// The time of the latest pair of documents in the folder or at any depth in it, -Infinity with no pair: a pair is a folder
+// that holds both, as old as the older of the two. A link is listed as neither a folder nor a file, so none is followed.
+function latestPair(folder) {
+  const entries = fs.readdirSync(folder, { withFileTypes: true });
+  const both = DOCUMENTS.every((name) => entries.some((e) => e.name === name && e.isFile()));
+  const here = both ? Math.min(...DOCUMENTS.map((name) => fs.statSync(path.join(folder, name)).mtimeMs)) : -Infinity;
+  return entries.reduce((latest, e) => (e.isDirectory() ? Math.max(latest, latestPair(path.join(folder, e.name))) : latest), here);
+}
+
+// One walk of docs/ for each item of a Stop, however many tasks ask: kept by the columns of its board, read anew each Stop.
+const pairs = new WeakMap();
+function latestPairOf({ dir, cols }) {
+  if (!pairs.has(cols)) {
+    const docs = fs.readdirSync(dir, { withFileTypes: true }).some((e) => e.name === 'docs' && e.isDirectory());
+    pairs.set(cols, docs ? latestPair(path.join(dir, 'docs')) : -Infinity);
+  }
+  return pairs.get(cols);
+}
+
+// What more than one rule of the audits reads of a task, each computed once in a Stop.
+const audited = new WeakMap();
+function factsOf(task) {
+  if (!audited.has(task)) audited.set(task, { gates: new Map() });
+  return audited.get(task);
+}
+
+const rowText = ({ cells }) => cells.join(' ');
+const deliveredOf = (task) => (factsOf(task).delivered ??= deliveredIn(rowText(task)));
+const reviewOf = (task) => (factsOf(task).review ??= tierOf(task.dir, task.id, rowText(task), task.ledger));
+
+// What read gives, or none when what it reads cannot be read: such a report counts as not there.
+function readOr(none, read) {
+  try {
+    return read();
+  } catch {
+    return none;
+  }
+}
+
+// The reports of an item, listed once for each item of a Stop and kept by the columns of its board: the files of audits/ and
+// the old reports at its root.
+const listings = new WeakMap();
+function listingOf({ dir, cols }) {
+  if (!listings.has(cols)) listings.set(cols, { ...readOr({ files: [] }, () => auditFiles(dir)), legacy: readOr([], () => legacyReports(dir)) });
+  return listings.get(cols);
+}
+const namesOf = (task) => reportNames(listingOf(task).files, task.id);
+const reportOfName = (task, name) => `audits/${task.id}-${name}.md`;
+
+// The gate block of a report, undefined for a link, a file that cannot be read and a block that is not well formed.
+function gateOf(task, rel) {
+  const { gates } = factsOf(task);
+  if (!gates.has(rel)) gates.set(rel, readOr(undefined, () => (isLinked(task.dir, rel) ? undefined : readReport(task.dir, rel).fields)));
+  return gates.get(rel);
+}
+
+// A gate block that can stand as a proof: a well-formed one that does not contradict itself.
+function proofOf(task, rel) {
+  const gate = gateOf(task, rel);
+  return gate && !contradicts(gate) ? gate : undefined;
+}
+
+// The reports of the first round, those the close gate collects.
+function firstReportsOf(task) {
+  const { linkedFolder, legacy } = listingOf(task);
+  const kinds = ['validator', 'codex'].flatMap((kind) => readOr([], () => kindReports(task.dir, task.id, kind, linkedFolder, legacy)));
+  return [...kinds, ...lensReports(task.id, namesOf(task))];
+}
+
+const hasFindings = (task, rel) => readOr(false, () => !isLinked(task.dir, rel)
+  && mustRead(task.dir, rel, () => Boolean(readFindings(fs.readFileSync(path.join(task.dir, rel), 'utf8')).findings)));
+
+// The time all runs of the risk tier of one Stop share: the process is one Stop. Only the time of the runs counts.
+const TIER_LIMIT = 5000;
+let spent = 0;
+
+const NO_FOLDER = 'no folder of the session with both commits';
+const NO_TIME = 'the time was over';
+// What the risk tier says of a folder that does not hold the change: another folder may.
+const NOT_HERE = /^(?:unknown (?:base|head):|not a git repository:|repository not found:)/;
+
+const tierFileOf = ({ dir, id }) => path.join(dir, 'audits', `${id}-tier.txt`);
+const baseOf = ({ ledger, id }) => ledger.find((x) => x.kind === 'task' && x.task === id && x.base)?.base;
+
+// The one delivered commit of the row; undefined with no value, more than one or a digest.
+function commitOf(task) {
+  const named = deliveredOf(task);
+  return named.length === 1 && named[0].length <= 40 ? named[0] : undefined;
+}
+
+// A share is left out by its name, before any process or file call: Windows git never runs on one.
+const isLocalFolder = (folder) => !/^(?:\/\/|\\\\)|\p{Cc}/u.test(folder) && readOr(false, () => fs.statSync(folder).isDirectory());
+
+// One run of the risk tier in a folder: { text }, what the tier file would hold, or { why } it gave none, '' when the folder
+// does not hold the change.
+function runTier(folder, { base, commit, raise }, limit) {
+  const script = fileURLToPath(new URL('../../tools/risk-tier/risk-tier.mjs', import.meta.url));
+  const args = [script, '--repo', folder, '--base', base, '--head', commit, ...(raise ? ['--raise', 'high'] : [])];
+  // It never fetches a missing commit from a remote, and never waits for a password.
+  const env = { ...process.env, GIT_NO_LAZY_FETCH: '1', GIT_TERMINAL_PROMPT: '0' };
+  const run = spawnSync(process.execPath, args, { encoding: 'utf8', timeout: limit, maxBuffer: 1 << 24, env });
+  if (run.error?.code === 'ETIMEDOUT') return { why: NO_TIME };
+  if (run.status !== 0) {
+    const said = run.stderr?.split('\n')[0].trim() || (run.error?.code ?? run.signal ?? `exit ${run.status}`);
+    return { why: NOT_HERE.test(said) ? '' : `the risk tier says ${shellWord(said.slice(0, 120))}` };
+  }
+  // A branch or a tag may be named like a short commit: the output counts only when it is about the delivered one.
+  if (!/^TIER \w+ candidate (\w+)/.exec(run.stdout)?.[1].startsWith(commit)) return { why: '' };
+  return { text: `${run.stdout}repo ${folder} base ${base}\n` };
+}
+
+// Writes a file that is not there yet. One that is there stands, and a write that fails half way leaves none.
+function writeNew(file, text) {
+  let fd;
+  try {
+    fd = fs.openSync(file, 'wx');
+  } catch (err) {
+    if (err.code === 'EEXIST') return;
+    throw err;
+  }
+  try {
+    try {
+      fs.writeFileSync(fd, text);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch (err) {
+    readOr(undefined, () => fs.rmSync(file, { force: true }));
+    throw err;
+  }
+}
+
+// Writes the tier file from the first folder of the session where the risk tier of the commit can be computed. Answers
+// what kept it from being written: nothing when it is there, or when the compliance step would reject the low it claims.
+function writeTier(task) {
+  const base = baseOf(task);
+  if (!base) return 'no recorded base';
+  const audits = path.join(task.dir, 'audits');
+  const linked = () => there(audits) && isLinked(task.dir, 'audits');
+  if (linked()) return 'audits/ is a link';
+  const asked = { base, commit: commitOf(task), raise: reviewOf(task).tier === 'high' };
+  let reason = '';
+  for (const folder of task.session.gitFolders) {
+    if (!isLocalFolder(folder)) continue;
+    // A run that left nothing to write is kept by the session and not started again.
+    const key = JSON.stringify([asked.base, asked.commit, asked.raise, folder]);
+    let tried = task.kept.get(key);
+    let limit;
+    if (!tried) {
+      limit = Math.ceil(TIER_LIMIT - spent);
+      if (limit <= 0) return NO_TIME;
+      const from = performance.now();
+      tried = runTier(folder, asked, limit);
+      spent += performance.now() - from;
+    }
+    // A low that the compliance step would reject is not written; it is judged again at the next Stop, with what is there then.
+    const rejected = tried.text !== undefined && Boolean(tierOf(task.dir, task.id, rowText(task), task.ledger, tried.text).gap);
+    // A run cut short by the time other runs took says nothing of its folder.
+    const answered = tried.text === undefined ? tried.why !== NO_TIME || limit === TIER_LIMIT : rejected;
+    if (limit && answered) task.kept.set(key, tried);
+    if (rejected) return '';
+    if (tried.text !== undefined) {
+      if (linked()) return 'audits/ is a link';
+      fs.mkdirSync(audits, { recursive: true });
+      writeNew(tierFileOf(task), tried.text);
+      // The other rules judge the tier with the file.
+      delete factsOf(task).review;
+      return '';
+    }
+    if (tried.why === NO_TIME || !reason) reason = tried.why;
+  }
+  return reason || NO_FOLDER;
+}
+
+function tierCommand(task) {
+  const { refused, item, script } = commandPaths(task, '../../tools/risk-tier/risk-tier.mjs');
+  if (refused) return refused;
+  const base = baseOf(task) ?? '<base>';
+  const raise = reviewOf(task).tier === 'high' ? ' --raise high' : '';
+  return `run node '${script}' --repo <repo> --base ${base} --head ${commitOf(task)}${raise} and save its output in '${item}/audits/${task.id}-tier.txt' with one more line: repo <repo> base ${base}`;
+}
+
+function hasPanel(task) {
+  const names = namesOf(task);
+  const gated = (name) => proofOf(task, reportOfName(task, name));
+  return (names.includes('panel') && gated('panel')) || names.filter((name) => name.startsWith('panel-') && isLensReport(name)).filter(gated).length >= 3;
 }
 
 export const RULES = [
@@ -117,6 +341,85 @@ export const RULES = [
     due: (task) => task.gaps.some((gap) => gap.check === 'ledger' && gap.detail === 'no tdd row'),
     missing: () => 'the tdd row',
     command: tddCommand,
+  },
+  {
+    name: 'board-start',
+    serves: 'F26',
+    scope: 'started',
+    due: () => true,
+    missing: ({ cols, cells }) => stateOf(cols, cells) === 'pending' && 'the row in progress',
+    command: () => 'set its row to in progress, with the skill table-tasks',
+  },
+  {
+    name: 'memory-search',
+    serves: 'F59',
+    due: () => true,
+    missing: ({ session }) => !session.memoryReads.length && 'a memory search',
+    command: () => 'call mem_search or mem_context for the item, or run the search command of tools/memory-fallback when the memory server is missing',
+  },
+  {
+    name: 'docs-pair',
+    serves: 'F65',
+    // A delivery task, or the task that ended the last open row of a board that has delivered one.
+    due: ({ id, ledger, states }) => isDelivery(ledger, id)
+      || (states.every((state) => state === 'done' || state === 'dropped') && wasLastOpen(ledger, id)
+        && ledger.some((x) => x.kind === 'task' && isDelivery(ledger, x.task))),
+    missing: (task) => {
+      const what = 'a technical.md with its business.md under docs/, changed since the task started';
+      const latest = latestPairOf(task);
+      if (latest === -Infinity) return what;
+      // With no start known, a pair that is there is enough.
+      const since = startOf(task.ledger, task.id);
+      return since !== undefined && latest < since && `${what} at ${new Date(since).toISOString()}: the latest pair is of ${new Date(latest).toISOString()}`;
+    },
+    command: () => 'use the skill docs',
+  },
+  // Before the other rules of the audits: they read the file it writes.
+  {
+    name: 'tier-file',
+    serves: 'F33',
+    due: (task) => Boolean(commitOf(task)) && !readOr(false, () => there(tierFileOf(task))),
+    missing: (task) => {
+      const why = writeTier(task);
+      return why && `the tier file audits/${shellWord(task.id)}-tier.txt, not written: ${why}`;
+    },
+    command: tierCommand,
+  },
+  {
+    name: 'panel',
+    serves: 'F36',
+    due: (task) => reviewOf(task).tier === 'high',
+    missing: (task) => {
+      const id = shellWord(task.id);
+      return !hasPanel(task) && `a panel report with a gate block: audits/${id}-panel.md, or three audits/${id}-panel-<lens>.md`;
+    },
+    command: (task) => `run the risk panel with the critic agent, as the skill requesting-code-review says, and save its report as audits/${shellWord(task.id)}-panel.md`,
+  },
+  {
+    name: 'verdicts',
+    serves: 'F37',
+    due: (task) => firstReportsOf(task).some((rel) => {
+      const gate = gateOf(task, rel);
+      return gate?.status === 'FAIL' || gate?.blocking === 'yes';
+    }),
+    missing: (task) => !namesOf(task).some((name) => verdictRound(`${name}.md`) && hasFindings(task, reportOfName(task, name)))
+      && `a verdicts file with a findings block: audits/${shellWord(task.id)}-verdicts-r<n>.md`,
+    command: (task) => `send the findings to the finding-verifier agent, as the skill requesting-code-review says, and write audits/${shellWord(task.id)}-verdicts-r<n>.md with its findings block`,
+  },
+  {
+    name: 'recheck',
+    serves: 'F38',
+    due: ({ id, ledger }) => ledger.some((x) => x.kind === 'correction' && x.task === id),
+    missing: (task) => {
+      const delivered = deliveredOf(task);
+      const rechecked = namesOf(task).filter((name) => RECHECK.test(name)).some((name) => {
+        const gate = proofOf(task, reportOfName(task, name));
+        return gate && (!delivered.length || delivered.some((value) => sameWork(gate.candidate, value)));
+      });
+      const what = delivered.length ? `of the delivered ${delivered.join(' or ')}` : 'with a gate block';
+      return !rechecked && `a recheck report ${what}: audits/${shellWord(task.id)}-recheck.md`;
+    },
+    command: (task) => `have the correction checked by the review-validator agent, as the skill requesting-code-review says, and save its report as audits/${shellWord(task.id)}-recheck.md`,
   },
 ];
 
@@ -202,12 +505,13 @@ function gitFoldersOf(runs, cwd) {
   return [...found];
 }
 
-// Whether the line ran a search of the memory fallback: a node command, not a text that only names one.
+// Whether the line ran a search of the memory fallback: a node command, not a text that only names one, and not one right
+// behind `||`, which may never have run.
 function searchesMemory({ command, tool }) {
   try {
-    return parse(command, shellOf(tool)).commands.some(({ name, argv }) => {
+    return parse(command, shellOf(tool)).commands.some(({ name, argv }, nth, all) => {
       const at = argv.findIndex((word, i) => i > 0 && !word.startsWith('-'));
-      return name === 'node' && at > 0 && /(?:^|[\\/])memory-fallback\.mjs$/.test(argv[at]) && argv[at + 1] === 'search';
+      return all[nth - 1]?.op !== '||' && name === 'node' && at > 0 && /(?:^|[\\/])memory-fallback\.mjs$/.test(argv[at]) && argv[at + 1] === 'search';
     });
   } catch {
     return false;
@@ -274,12 +578,12 @@ function idsOn(item) {
 }
 
 // The facts of one task. The row is its done one when it has one.
-function taskOf({ dir, name, cols, ledger }, id, session, closed) {
+function taskOf({ dir, name, cols, ledger }, id, session, closed, kept) {
   const rows = cols.rows.filter((row) => idOf(cols, row) === id);
   const cells = rows.find((row) => stateOf(cols, row) === 'done') ?? rows[0];
   let gaps;
   return {
-    id, dir, name, cells, cols, ledger, session,
+    id, dir, name, cells, cols, ledger, session, kept,
     states: cols.rows.map((row) => stateOf(cols, row)),
     // Read only when a rule asks: it is computed from the files of the item.
     get gaps() {
@@ -300,15 +604,35 @@ function whyOf(err) {
 
 // items: the items of the session, { dir, name }, those that were judged also with cols, ledger and closed (the ids this
 // session closed). refusing: false on a Stop that cannot refuse, where an enforce rule prints its line and records nothing.
-// Returns { refusals, lines }: the lines of the refusal, one line for each rule that failed, and one when decision lines
-// could not be written. It throws when the modes cannot be read.
+// Returns { refusals, refused, lines }: the lines of the refusal, the { dir, id, rule } of each of them, one line for each
+// rule that failed, and one when decision lines could not be written. It throws when the modes cannot be read.
 export function askRules({ rules = RULES, items, session, sessionId = '', refusing = true, modes = hookRules(ENTRY) }) {
   const refusals = [];
+  const refused = [];
   const failures = new Map();
   const state = `${ENTRY}-${sessionId}`;
   let stateLost = false;
   let unwritten;
   let stuck;
+  // What a rule keeps for the next Stops, in the state of the session. A state that fails keeps nothing and is not asked again.
+  let entries;
+  let forgetful = false;
+  const onState = (change) => {
+    if (forgetful || stateLost) return undefined;
+    try {
+      return withState(state, change);
+    } catch {
+      forgetful = true;
+      return undefined;
+    }
+  };
+  const kept = {
+    get: (key) => (entries ??= onState((now) => now.kept ?? {}) ?? {})[key],
+    set: (key, value) => {
+      if (entries) entries[key] = value;
+      onState((now) => { now.kept = { ...now.kept, [key]: value }; });
+    },
+  };
   // A tag names no item, so an id that two boards hold names no task.
   const held = items.map(idsOn);
   const launched = [...new Set(session.workerStarts.map((start) => start.id))];
@@ -319,7 +643,7 @@ export function askRules({ rules = RULES, items, session, sessionId = '', refusi
       started: launched.filter((id) => held[at].has(id) && held.filter((ids) => ids.has(id)).length === 1),
     };
     for (const id of new Set([...scopes.closed, ...scopes.started])) {
-      const task = taskOf(item, id, session, scopes.closed.includes(id));
+      const task = taskOf(item, id, session, scopes.closed.includes(id), kept);
       const where = `${shellWord(id)} in ${shellWord(item.name)}`;
       for (const rule of rules) {
         let found;
@@ -340,6 +664,7 @@ export function askRules({ rules = RULES, items, session, sessionId = '', refusi
         }
         if (found.refusal) {
           refusals.push(found.refusal);
+          refused.push({ dir: item.dir, id, rule: rule.name });
           if (!refusing) continue;
         }
         // A state that failed once would make every other line wait for its lock again.
@@ -378,5 +703,5 @@ export function askRules({ rules = RULES, items, session, sessionId = '', refusi
     ...[...failures].map(([rule, { where, why, others }]) => `task-close-check: close rule ${rule.name} failed for ${where}${others ? ` and ${others} other task${others > 1 ? 's' : ''}` : ''}: ${why}`),
     ...(unwritten ? [`${unwritten}${stuck ? `; the mark of ${stuck} could not be taken back, so its decision will not be written later` : ''}`] : []),
   ];
-  return { refusals, lines: lines.map(printable) };
+  return { refusals, refused, lines: lines.map(printable) };
 }

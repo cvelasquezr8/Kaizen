@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-import { FIELDS, STATUSES, parseReport } from '../hooks/worker-report/parse-report.mjs';
+import { FIELDS, OPTIONAL, STATUSES, parseReport } from '../hooks/worker-report/parse-report.mjs';
 
 // The parser lives in the hook that uses it; the tests below keep running against it.
 export { FIELDS, STATUSES, parseReport } from '../hooks/worker-report/parse-report.mjs';
@@ -138,8 +138,9 @@ const template = () => {
   return m[1].split(/\r?\n/);
 };
 
-test('worker.md template field names, in order, equal FIELDS', () => {
-  assert.deepEqual(template().map((l) => l.match(/^([a-z_]+):/)?.[1]), FIELDS);
+test('worker.md template field names, in order, equal FIELDS with the optional lines after tdd_evidence', () => {
+  const order = FIELDS.flatMap((n) => (n === 'tdd_evidence' ? [n, ...OPTIONAL] : [n]));
+  assert.deepEqual(template().map((l) => l.match(/^([a-z_]+):/)?.[1]), order);
 });
 test('worker.md template status line lists exactly STATUSES', () => {
   const line = template().find((l) => l.startsWith('status:'));
@@ -175,6 +176,32 @@ for (const [id, line] of Object.entries(S5)) {
     assert.ok(workerLines.includes(line), `line missing: ${line}`);
   });
 }
+
+test('build lines: the worker brief names the Task type line and the report takes cause and simplify at their place only', () => {
+  const brief = readFileSync(new URL('../method/worker-brief.md', import.meta.url), 'utf8');
+  assert.match(brief, /^- .*`Task type: <type>`/m);
+
+  // the ten fields with lines put in after the field named
+  const putAfter = (field, ...extra) => wrap(lines().flatMap((l) => (l.startsWith(`${field}:`) ? [l, ...extra] : [l])));
+  const cause = 'cause: src/a.js:3 the sum starts at one';
+  const simplify = 'simplify: nothing to change';
+
+  const both = parseReport(putAfter('tdd_evidence', cause, simplify));
+  assert.deepEqual(both.errors, []);
+  assert.deepEqual([both.fields.cause, both.fields.simplify], ['src/a.js:3 the sum starts at one', 'nothing to change']);
+  for (const one of [cause, simplify]) assert.deepEqual(parseReport(putAfter('tdd_evidence', one)).errors, [], one);
+
+  const refused = [
+    [putAfter('handoff', cause), 'fields out of order'],
+    [putAfter('validation', simplify), 'fields out of order'],
+    [putAfter('tdd_evidence', simplify, cause), 'fields out of order'],
+    [putAfter('tdd_evidence', cause, cause), 'repeated field cause'],
+    [putAfter('tdd_evidence', simplify, simplify), 'repeated field simplify'],
+    [putAfter('tdd_evidence', 'cause:'), 'empty value for cause'],
+    [putAfter('tdd_evidence', 'simplify:  '), 'empty value for simplify'],
+  ];
+  for (const [text, error] of refused) assert.deepEqual(parseReport(text).errors, [error]);
+});
 
 test('WORKER_REPORT_FILE report parses', { skip: !process.env.WORKER_REPORT_FILE }, () => {
   const r = parseReport(readFileSync(process.env.WORKER_REPORT_FILE, 'utf8'));

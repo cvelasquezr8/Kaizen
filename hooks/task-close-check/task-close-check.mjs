@@ -34,6 +34,10 @@
 // its item says it was done before the rule started (see tools/metrics/baseline.mjs). It ships in enforce mode: a session that
 // worked on the row exits 2 with the command that writes each missing row, and in closer mode only the session that closed the
 // task does; in log mode each gap is one log line and nothing is printed.
+// When all that such a session's row lacks is its measure, or that measure is older than the last rework or than the done rows,
+// and the row has the close row the measure needs, the hook measures by itself, in every mode but off: a measure can outlast
+// the Stop, so it takes one marker for the row and starts self-measure.mjs, which it does not wait for. The row is not refused
+// while that measure may still be running.
 // After every rule come the close steps (see closeStepLines): for each task this session closed, the validator run and the
 // skills that left no trace, one line each. A plan whose estimate the session recorded with no trace of its approval gets one
 // more line (see approvalStepLines). Alone they are Stop context on stdout with exit 0; with a refusal they follow it on stderr.
@@ -49,6 +53,8 @@ const MEM_SAVE = 'mcp__engram__mem_save';
 const EDIT_TOOLS = ['Edit', 'MultiEdit', 'Write'];
 // For the close rules: the calls that start a session, as a launch of a worker does, and those that read the memory.
 const START_SESSION = /(^|__)start_session$/;
+// The agent types that only read: a launch of one starts no task.
+const READING_AGENTS = new Set(['Explore', 'Plan', 'local-docs-explorer', 'web-researcher', 'web-fetch']);
 const MEM_READS = ['mcp__engram__mem_search', 'mcp__engram__mem_context'];
 const TASK_ID = /^[A-Za-z]+\d+[A-Za-z0-9-]*$/;
 
@@ -117,6 +123,12 @@ const shellResults = [];
 const statusEdits = new Map();
 const lastEditAt = new Map();
 let lastSave = -1;
+// The session rules, asked below of a session with an item; not loaded where they ask nothing.
+let sessionRules, sessionRead, sessionLost;
+if (process.env.KAIZEN_COMPLIANCE !== 'off' && process.env.KAIZEN_ROLE !== 'worker' && input.stop_hook_active !== true) {
+  try { sessionRules = await import('./session-rules.mjs'); sessionRead = sessionRules.sessionFacts(input); }
+  catch (e) { sessionLost = `task-close-check: session rules not loaded: ${String(e?.message ?? 'no reason given').replace(/\s+/g, ' ')}`; }
+}
 // For the close rules: the launches of workers, by call, and the memory calls with those that answered.
 const launches = new Map();
 const memoryCalls = new Map();
@@ -139,6 +151,7 @@ try {
     // An `api-request-blob` entry keeps what was sent to the model: earlier calls and results again, on a later line and with
     // no working folder. Read as entries of their own, they would be second calls and second results.
     if (entry?.type === 'api-request-blob') return;
+    sessionRead?.entry(entry, i + 1);
     startedAt ??= Date.parse(entry?.timestamp) || undefined;
     if (entry?.type === 'system' && entry.subtype === 'stop_hook_summary') { newRuns = []; newEdits = new Set(); }
     if (entry?.attachment?.type === 'hook_additional_context' && (entry.attachment.hookEvent ?? 'Stop') === 'Stop') hookTexts.push(...[entry.attachment.content].flat().filter((t) => typeof t === 'string'));
@@ -189,7 +202,8 @@ try {
         if (item.id && !foreign) shellCalls.set(item.id, i);
       }
       if (!foreign) {
-        if (item.name === 'Agent' || item.name === 'Task' || START_SESSION.test(item.name)) launches.set(item.id || pos, { texts: [item.input?.description, item.input?.title], at: pos });
+        const worker = item.name === 'Agent' || item.name === 'Task' ? !READING_AGENTS.has(item.input?.subagent_type) : START_SESSION.test(item.name);
+        if (worker) launches.set(item.id || pos, { texts: [item.input?.description, item.input?.title], at: pos });
         if (item.id && (MEM_READS.includes(item.name) || shell?.includes('memory-fallback'))) memoryCalls.set(item.id, { tool: item.name, at: pos, command: shell });
       }
       // An input nested too deep to walk only leaves this call out: the checks of the transcript go on.
@@ -554,7 +568,9 @@ const enforce = compliance === 'enforce';
 if (compliance && !['log', 'off'].includes(compliance) && !enforce) console.error(`task-close-check: unknown KAIZEN_COMPLIANCE value "${compliance}", using log mode`);
 const hookRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 // Same rule as guardHome in hooks/lib/guard-core.mjs.
-const logFile = path.join(process.env.KAIZEN_GUARD_HOME || (fs.existsSync(path.join(hookRoot, 'manifest.json')) ? hookRoot : path.join(os.homedir(), '.claude', 'kaizen')), 'logs', 'compliance.jsonl');
+// Absolute, as the measure it starts runs in another folder.
+const guardHome = path.resolve(process.env.KAIZEN_GUARD_HOME || (fs.existsSync(path.join(hookRoot, 'manifest.json')) ? hookRoot : path.join(os.homedir(), '.claude', 'kaizen')));
+const logFile = path.join(guardHome, 'logs', 'compliance.jsonl');
 const enforceGaps = [];
 // Refusals of the close gate of items switched to enforce: they exit 2 on their own.
 const refusals = [];
@@ -699,6 +715,24 @@ let metricsOn = false;
 const metricsRefusals = [];
 // The mode the metrics rule read, which the correction rule follows; null when it is off or the pane is a worker.
 let gateRead = null;
+// The measure the hook starts by itself (self-measure.mjs), loaded only when a row needs it.
+let selfMeasure;
+let unmarked = false;
+// Who measures the stale row that key tells: { marker } when this Stop takes it, 'held' while the measure of an earlier one
+// keeps the row from being refused, else undefined. readAt: when the ledger was read.
+async function claimMeasure(dir, id, key, readAt) {
+  try {
+    selfMeasure ??= await import('./self-measure.mjs');
+    const marker = selfMeasure.markerFile(guardHome, dir, id, key);
+    if (selfMeasure.takeMarker(marker)) return { marker };
+    return selfMeasure.holds(marker, readAt) ? 'held' : undefined;
+  } catch (err) {
+    if (!unmarked) console.error(`task-close-check: self measure not started, no marker could be made (${err.code ?? err.name})`);
+    unmarked = true;
+    return undefined;
+  }
+}
+
 // The metrics rule. Every done row of an item of this session that its baseline does not exempt is judged by the state of
 // the board, after the close rows, which may have added the audit rows of a task. A gap is one log line; in enforce mode it also refuses the Stop of a
 // session that worked on the row, in closer mode only of the session that closed the task (see closedBySession). A worker pane is exempt, and any failure of the step is one line and no refusal.
@@ -709,12 +743,19 @@ async function metricsStep() {
   metricsOn = gate !== null;
   if (!gate || !sessionItems.length) return;
   try {
-    const { errorText, metricsGaps, shellWord } = await import('../../tools/compliance/compliance.mjs');
+    const { errorText, metricsGaps, shellWord, staleMeasure } = await import('../../tools/compliance/compliance.mjs');
     const { boardId, boardIds, inScope, stopBaseline } = await import('../../tools/metrics/baseline.mjs');
     const tool = path.join(hookRoot, 'tools', 'metrics', 'metrics.mjs');
     const steps = await import('../../tools/compliance/close-steps.mjs');
     const closer = gate.mode === 'closer';
     const work = boardCalls.filter((call) => !READ_TOOLS.includes(call.tool) && !(call.shell !== undefined && steps.readsOnly(call.shell)));
+    // The log row of a gap, and its line of the refusal when the row is refused.
+    const judge = ({ name, id, message, refused, owned }) => {
+      logRefusal(gate.mode, name, id, 'metrics', message, { ...judgedAs(refused), owned });
+      if (refused) metricsRefusals.push(message);
+    };
+    // The rows whose measure this Stop starts, judged once it is known whether the process started.
+    const starting = [];
     for (const place of sessionItems) {
       const { dir, name, real } = place;
       try {
@@ -722,6 +763,7 @@ async function metricsStep() {
         let found;
         try { found = readBoard(); } catch (err) { if (err.code === 'ENOENT') continue; throw err; }
         if (!findColumns(found)) continue;
+        const readAt = Date.now();
         // Even with no done row the board goes into the baseline: a task reopened now is seen only now.
         const { board, ledger, baseline, ignored, damaged, damagedMeasure, unsaved } = stopBaseline(dir, { readBoard, since: gate.since });
         // The code of a system error says enough; a refusal of the ledger is told by its text.
@@ -761,16 +803,35 @@ async function metricsStep() {
           if (!transcriptError && closer) owned = steps.closedBySession({ id, word: wordOf(id), ledger, start: startedAt, turned, commands }) ? 'closed' : 'none';
           else if (!transcriptError) owned = turned.has(id) ? 'edit' : namedIn(named, id) ? 'named' : 'none';
           const refused = gate.mode !== 'log' && owned !== 'none' && owned !== 'unknown';
+          // A row the session is asked about that lacks its measure alone is measured by the hook. Without its close row it
+          // lacks more: the measure cannot be taken.
+          const alone = gaps.length === 1 && owned !== 'none' && owned !== 'unknown' && ledger.some((x) => x.kind === 'close' && x.task === id);
+          const key = alone ? staleMeasure(id, { ledger, doneRows, reopened }) : undefined;
+          const measure = key ? await claimMeasure(dir, id, key, readAt) : undefined;
           for (const gap of gaps) {
             const message = `task-close-check: metrics of ${shellWord(id)} in ${shellWord(name)} missing: ${gap}`;
-            logRefusal(gate.mode, name, id, 'metrics', message, { ...judgedAs(refused), owned });
-            if (refused) metricsRefusals.push(message);
+            const found = { name, id, message, refused: refused && measure !== 'held', owned };
+            if (measure?.marker) starting.push({ ...found, dir, marker: measure.marker });
+            else judge(found);
           }
         }
       } catch (err) {
         const line = `task-close-check: metrics of ${shellWord(name)} not checked: ${errorText(err)}`;
         console.error(line);
         if (err.baseline) logRefusal(gate.mode, name, '-', 'metrics', line, judgedAs(false));
+      }
+    }
+    // One process measures every task of this Stop, in turn.
+    if (starting.length) {
+      const tasks = starting.map(({ name, dir, id, marker }) => ({ item: name, dir: path.resolve(dir), id, marker }));
+      const failure = await selfMeasure.startMeasures({ log: logFile, mode: gate.mode, tool, tasks }, hookRoot);
+      for (const found of starting) {
+        if (failure) {
+          // With no process the next Stop asks at once, and the log says why none ran.
+          try { selfMeasure.endMarker(found.marker, 'failed'); } catch { /* the marker ages out */ }
+          logLine(gate.mode, found.name, found.id, 'self-measure', `the process did not start: ${failure}`);
+        }
+        judge({ ...found, refused: found.refused && Boolean(failure) });
       }
     }
   } catch (err) {
@@ -843,6 +904,8 @@ function closesOf(ledger, id, after) {
 // The close rules (close-rules.mjs) on the items the metrics rule judged: none with the compliance step off, in a worker pane
 // or with the metrics rule off. A failure of the step is one line and no refusal.
 const ruleRefusals = [];
+// Which task each of them refused, and by which rule.
+const refusedByRule = [];
 async function rulesStep() {
   if (transcriptError || !judged.length) return;
   try {
@@ -858,9 +921,10 @@ async function rulesStep() {
       skillsUsed: ownSkills, startedAt: ownStartedAt, launches: [...launches.values()], memoryAnswers, cwd: input.cwd,
       shellRuns: shellRuns.filter((run) => !run.foreign).map(({ command, cwd, tool }) => ({ command, cwd, tool })),
     });
-    const { refusals: found, lines } = askRules({ items, session, sessionId: judgedAs(false).session, refusing: input.stop_hook_active !== true });
+    const { refusals: found, refused, lines } = askRules({ items, session, sessionId: judgedAs(false).session, refusing: input.stop_hook_active !== true });
     for (const line of lines) console.error(line);
     ruleRefusals.push(...found);
+    refusedByRule.push(...refused);
   } catch (err) {
     console.error(`task-close-check: close rules not run: ${oneLine(err.message)}`);
   }
@@ -891,7 +955,9 @@ async function closeStepLines() {
       const plansOf = (id) => (plans ??= findPlans(dir, fresh)).get(id);
       for (const id of closed) {
         const file = fresh.includes(id) ? planOfItem(dir, id, plansOf).file : undefined;
-        tasks.push({ id, dir, validate: file !== undefined && !steps.passed(runRecords(file)), docs: steps.docsDue(states, ledger, id) });
+        // The rule of the documents refuses with the same command, so the step would say it twice.
+        const refusedDocs = refusedByRule.some((r) => r.rule === 'docs-pair' && r.dir === dir && r.id === id);
+        tasks.push({ id, dir, validate: file !== undefined && !steps.passed(runRecords(file)), docs: !refusedDocs && steps.docsDue(states, ledger, id) });
       }
     }
     return steps.closeLines({ tasks, tool, used: skillsUsed, said: steps.hookLines(hookTexts) });
@@ -943,6 +1009,13 @@ if (transcriptError) {
 }
 // Named after every other rule: context for one more turn when nothing is refused, else lines after the refusal.
 const steps = [...await closeStepLines(), ...await approvalStepLines()];
+// The session rules: their refusal blocks with the others.
+if (sessionItems.length && sessionLost) console.error(sessionLost);
+if (sessionItems.length && sessionRead) {
+  const asked = sessionRules.askSession({ facts: sessionRead.facts({ items: sessionItems }), session: judgedAs(false).session });
+  for (const line of asked.lines) console.error(line);
+  blocked.push(...asked.refusals);
+}
 const tell = () => {
   if (steps.length) console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'Stop', additionalContext: steps.join('\n') } }));
 };

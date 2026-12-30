@@ -44,6 +44,16 @@
     },
     "quota-guard": {
       "mode": "log"
+    },
+    "session-check": {
+      "mode": "log",
+      "rules": {
+        "lesson-ladder": "enforce",
+        "handoff": "log",
+        "archive": "log",
+        "memory-fallback": "enforce",
+        "skill-eval": "enforce"
+      }
     }
   },
   "allow": []

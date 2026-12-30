@@ -36,6 +36,9 @@ class TierError extends Error {
 const STRIPPED_ENV = ['GIT_OPTIONAL_LOCKS', 'GIT_LITERAL_PATHSPECS', 'GIT_GLOB_PATHSPECS', 'GIT_NOGLOB_PATHSPECS', 'GIT_ICASE_PATHSPECS', 'GIT_INDEX_FILE', 'GIT_DIR', 'GIT_WORK_TREE', 'GIT_NO_REPLACE_OBJECTS'];
 
 function runGit(repo, args, { env = {}, input, plain = false } = {}) {
+  // Windows looks for a program in the working folder of the child before PATH, so a git.exe in a repository would run. The
+  // process that starts it says not to: the environment of the child is not asked.
+  if (process.platform === 'win32') process.env.NoDefaultCurrentDirectoryInExePath = '1';
   // Names are matched without case: the Windows environment is case-insensitive, so `git_literal_pathspecs` counts too.
   const base = {};
   for (const [key, value] of Object.entries(process.env)) if (!STRIPPED_ENV.includes(key.toUpperCase())) base[key] = value;
