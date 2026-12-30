@@ -21,7 +21,7 @@ Every item whose `TODO.md` has `Lesson:` (or `Lesson for <x>:`) lines, on any li
 - Check: `node checks/check-lessons.mjs <item-dir> [--kaizen-root <dir>]` prints `LESSONS OK n/n routed`, else names each unrouted lesson, orphan or bad row and exits 1.
 
 ## Cue keys
-Every lesson file also has these lines, and the check reads them over the whole library:
+A lesson file is named `YYYY-MM-DD-<name>.md`: `--library`, `--keys` and the session rule `lesson-ladder` read no other file. It also has these lines:
 - Cue key: one slug that names the failure (lowercase letters, digits and `-`), the same in every lesson about it.
 - Next step: needed from the second lesson of a key, in the order of the file names: `script:`, `hook:` or `none:` followed by a path, `to build` or a reason.
 - `node checks/check-lessons.mjs --library [--kaizen-root <dir>]` prints `LIBRARY OK <n> lessons, <k> keys`, else one `FAIL` line for each wrong file and `LIBRARY FAIL <bad>/<n>`, exit 1.

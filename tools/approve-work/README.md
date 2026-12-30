@@ -3,10 +3,12 @@
 Writes the approved-work list that `commit-guard` reads, so a commit made under a plan the owner approved is not reported as `unapproved-work`, and then keeps, beside an approved plan file, the record of what was approved. A plan file is also asked for the proof of the step before its approval (The rules of a plan). Node 20+, no dependencies.
 
 ```bash
-node tools/approve-work/approve-work.mjs add --repo <dir> [--wsl <distro>] [--also <dir>]... --plan <path or title> --quote "<owner words>" [--days n] [--mode single|hub-worker|hub-paralelo|hub-orquestador]
-node tools/approve-work/approve-work.mjs remove --repo <path> --branch <name>
-node tools/approve-work/approve-work.mjs list [--records [<plan>]]
+node "$HOME/.claude/kaizen/tools/approve-work/approve-work.mjs" add --repo <dir> [--wsl <distro>] [--also <dir>]... --plan <path or title> --quote "<owner words>" [--days n] [--mode single|hub-worker|hub-paralelo|hub-orquestador]
+node "$HOME/.claude/kaizen/tools/approve-work/approve-work.mjs" remove --repo <path> --branch <name>
+node "$HOME/.claude/kaizen/tools/approve-work/approve-work.mjs" list [--records [<plan>]]
 ```
+
+Run the installed copy, as above, not the one of a checkout or a branch.
 
 Run `add` right after the owner approves a plan, once per repository or worktree that will take its commits, and `remove` when the branch lands or the last task on it closes. `metrics estimate --record ... --quote` runs `add` itself (`tools/metrics/README.md`), and the `task-close-check` hook names a plan recorded without it.
 
