@@ -18,7 +18,7 @@ const git = (s, ...args) => execFileSync('git', args, { cwd: s.repo, env: s.env,
 function commit(s, file, text) {
   s.write(path.join(s.repo, file), text);
   git(s, 'add', '--', file);
-  git(s, '-c', 'user.name=Example', '-c', 'user.email=example@example.invalid', 'commit', '-q', '-m', `add ${file}`);
+  git(s, '-c', 'user.name=Example', '-c', 'user.email=t@t', 'commit', '-q', '-m', `add ${file}`);
   return git(s, 'rev-parse', 'HEAD');
 }
 
