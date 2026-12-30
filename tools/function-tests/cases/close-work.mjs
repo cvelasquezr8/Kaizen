@@ -4,7 +4,8 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { atClose, itemFile, noisy, ruleSaid, stderrOf } from '../closed-task.mjs';
+import { tierOf } from '../../compliance/compliance.mjs';
+import { alone, atClose, itemFile, noisy, ruleSaid, stderrOf } from '../closed-task.mjs';
 
 const SESSION = 'function-case-session';
 const WORKER = 'w1';
@@ -42,8 +43,8 @@ function provenLow(s) {
 // The one report the Stop says is missing, and no other refusal beside the line that closes it.
 const reportMissing = (kind) => (r) => {
   const said = stderrOf(r).split(/\r?\n/).filter(Boolean);
-  return r.guardLog.length === 0 && said.length === 2 && said[0].endsWith(`: task X1 is done but audits/X1-${kind}.md is missing`)
-    && said[1].startsWith('Before stopping: ');
+  return alone(said.some((line) => line.endsWith(`: task X1 is done but audits/X1-${kind}.md is missing`)),
+    r.guardLog.length === 0 && said.length === 2 && said[1].startsWith('Before stopping: '));
 };
 
 const jsonl = (rows) => rows.map((row) => `${JSON.stringify(row)}\n`).join('');
@@ -84,8 +85,10 @@ const atWorkerStop = ({ rule, serves, what, due, quiet }) => ({
       agent_transcript_path: transcript, stop_hook_active: false, last_assistant_message: report,
     };
   },
-  proof: (r, s) => (s.kind === 'quiet' ? noisy(r, s) : r.guardLog.length === 1 && r.guardLog.every((line) => line.guard === 'worker-report'
-    && line.rule === rule && line.verdict === 'would-deny' && line.reason.startsWith(`${serves}: worker ${WORKER} ${what}`))),
+  // The run log says whether the hook judged the report and what it found lacking: a hook that skipped it is quiet too.
+  proof: (r, s) => (s.kind === 'quiet' ? noisy(r, s) || !r.runLog.some((line) => line.component === 'worker-report' && line.verdict === 'pass' && !line.lacks)
+    : alone(r.guardLog.some((line) => line.guard === 'worker-report' && line.rule === rule && line.verdict === 'would-deny'
+      && line.reason.startsWith(`${serves}: worker ${WORKER} ${what}`)), r.guardLog.length === 1)),
 });
 
 // A rule of the close hook: the decision is recorded and nothing is refused. With no quiet input of its own, a function takes
@@ -134,7 +137,11 @@ export default {
     // The work is not committed: the row holds its digest.
     quiet: (s) => worked(s, 'a1'.repeat(32)),
     proven: (r, s) => {
-      if (!fs.existsSync(tierFile(s))) return false;
+      // The hook gives the risk tier a few seconds, which a loaded machine may use up; it then says so and writes no file.
+      const late = r.guardLog.find((line) => line.rule === 'tier-file' && line.reason.endsWith(': the time was over'));
+      if (late) throw new Error(`the risk tier did not end in the time the hook gives it, as on a loaded machine: ${late.reason}`);
+      const { hasFile, gap } = tierOf(itemFile(s, ''), 'X1', '', []);
+      if (!hasFile || gap) return false;
       const said = fs.readFileSync(tierFile(s), 'utf8').split('\n');
       return said[0] === `TIER medium candidate ${s.commits.head}` && said.includes(`repo ${slashed(s.repo)} base ${s.commits.base}`);
     },

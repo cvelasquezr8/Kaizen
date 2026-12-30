@@ -103,8 +103,10 @@ export default {
   }),
 
   F18: atClose({
-    // A session cannot close a task with no estimate without the refusal of the metrics rule, so quiet is refused and its
-    // proof looks for the hook not saying that there is no estimate, or for anything said beside that one refusal.
+    // A session cannot close a task with no estimate without the refusal of the metrics rule, so quiet is refused. Its proof
+    // looks for: the line that says there is no estimate not being there, or a second estimate line; a line of the guard log
+    // or text on stdout; another line that says something is missing; the words of a step that failed or did not run; the
+    // reminders of the close steps.
     expect: { due: 'allow', quiet: 'deny' },
     due: { tasks: [{ without: ['close'] }] },
     quiet: { tasks: [{ without: ['close', 'estimate'] }] },
@@ -112,7 +114,7 @@ export default {
     silent: (r, s) => {
       const said = stderrOf(r).split(/\r?\n/);
       const refusals = said.filter((line) => line.includes(' missing: '));
-      return !NOT_COMPARED.test(stderrOf(r)) || COMPARED.test(stderrOf(r)) || r.guardLog.length > 0 || r.hooks.some((hook) => hook.stdout !== '')
+      return !NOT_COMPARED.test(stderrOf(r)) || stderrOf(r).split('estimate vs actual').length !== 2 || r.guardLog.length > 0 || r.hooks.some((hook) => hook.stdout !== '')
         || refusals.length !== 1 || !refusals[0].startsWith(`task-close-check: metrics of X1 in ${ITEM} missing: no estimate in minutes: `)
         // A refused Stop gives the reminders of the close steps on stderr. A path may hold any word, so the refusal, which
         // prints two, is left aside, and the folder of the case is taken out of the other lines.

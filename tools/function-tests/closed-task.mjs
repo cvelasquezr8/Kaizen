@@ -147,6 +147,13 @@ export const atClose = ({ due, quiet, proven, silent = noisy, env = () => ({}), 
   ...rest,
 });
 
+// Whether a proof is there. One that is not alone fails the case by an error: when the case is run without its hook, the
+// answer that there is no proof would pass it.
+export const alone = (there, only) => {
+  if (there && !only) throw new Error('the proof is there, but not alone');
+  return there;
+};
+
 // The one line a close rule in log mode leaves for the task, which names the function, and no line of another rule.
-export const ruleSaid = (rule, serves, what) => (r) => r.guardLog.length === 1 && r.guardLog.every((line) => line.guard === 'close-check' && line.rule === rule
-  && line.verdict === 'would-deny' && line.task === 'X1' && line.serves === serves && line.reason.startsWith(`${serves} of X1 in ${ITEM} missing: ${what}`));
+export const ruleSaid = (rule, serves, what) => (r) => alone(r.guardLog.some((line) => line.guard === 'close-check' && line.rule === rule
+  && line.verdict === 'would-deny' && line.task === 'X1' && line.serves === serves && line.reason.startsWith(`${serves} of X1 in ${ITEM} missing: ${what}`)), r.guardLog.length === 1);
