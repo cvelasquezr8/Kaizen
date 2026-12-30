@@ -1,39 +1,46 @@
 // Cases of the functions whose proof is a record of a closed task. Each due leaves out the one proof its function asks for,
 // and the proof names what only that function leaves: its line in a log, its row in the ledger or its text. A quiet input
-// holds every other proof, so any line of a log and any refusal fails it.
+// holds every other proof, so anything said fails it: a line of a log, a refusal or a reminder. F12 allows the lines that
+// its input has to leave, and F18, whose quiet input is refused for its missing estimate, asks what is said beside that.
 import fs from 'node:fs';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { readLedger } from '../../metrics/ledger.mjs';
 import { closedTask, ITEM, itemFile, itemsRoot } from '../closed-task.mjs';
 
 // The folder of the case that stands for the Kaizen checkout.
 const KAIZEN_FOLDER = 'kaizen';
 const LONG_AGO = '2000-01-01';
-// A measure takes about a second here; the case has a minute.
-const MEASURE_LIMIT_MS = 30_000;
+// A measure takes about a second here; the case has a minute, and what comes before the wait takes some seconds of it.
+const MEASURE_LIMIT_MS = 50_000;
 
 const lines = (file) => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line)) : []);
 const complianceOf = (s) => lines(path.join(s.guardHome, 'logs', 'compliance.jsonl'));
 const stderrOf = (r) => r.hooks.map((hook) => hook.stderr).join('\n');
 
-// Anything said: a line of a log, a refusal, or any text on stderr, as of a step of the hook that did not run.
+// Anything said: a line of a log, a refusal, a reminder on stdout, or any text on stderr, as of a step of the hook that did
+// not run.
 const noisy = (r, s, allowed = () => false) => r.guardLog.length > 0 || complianceOf(s).some((line) => !allowed(line))
-  || r.hooks.some((hook) => hook.exit !== 0 || hook.stderr !== '');
+  || r.hooks.some((hook) => hook.exit !== 0 || hook.stdout !== '' || hook.stderr !== '');
 
+// By the reader of the ledger, which drops a row that is not whole.
 const measuredAfterAudit = (s) => {
-  const mine = lines(itemFile(s, path.join('metrics', 'ledger.jsonl'))).filter((row) => row.task === 'X1');
+  const mine = readLedger(itemFile(s, '')).rows.filter((row) => row.task === 'X1');
   const [audit, measure] = ['audit', 'measure'].map((kind) => mine.findLast((row) => row.kind === kind));
   return Boolean(measure) && Date.parse(measure.time) > Date.parse(audit.time);
 };
 const markers = (s) => path.join(s.guardHome, 'state', 'self-measure');
-const ended = (s) => fs.readdirSync(markers(s)).every((name) => /"end":/.test(fs.readFileSync(path.join(markers(s), name), 'utf8')));
+// Whether every measure the hook started says that it ended, or how; true when it started none.
+const ended = (s, how = '"end":') => !fs.existsSync(markers(s))
+  || fs.readdirSync(markers(s)).every((name) => fs.readFileSync(path.join(markers(s), name), 'utf8').includes(how));
 
 // A measure the hook starts outlives the Stop, and is marked before the hook ends. Every case waits for it, so that no
-// process stays and none writes into the folder of the case after it is gone. True when the hook started one and it ended.
-async function measureEnded(r, s) {
-  if (!r.hooks.some((hook) => hook.name === 'task-close-check') || !fs.existsSync(markers(s))) return false;
-  for (const limit = Date.now() + MEASURE_LIMIT_MS; !ended(s) && Date.now() < limit;) await sleep(100);
-  return ended(s);
+// process stays and none writes into the folder of the case after it is gone. One that outlasts the wait fails the case,
+// whatever it is about; the measure then ends by its own limit.
+async function measureEnded(s) {
+  for (const limit = Date.now() + MEASURE_LIMIT_MS; !ended(s); await sleep(100)) {
+    if (Date.now() >= limit) throw new Error(`a measure the hook started still runs after ${MEASURE_LIMIT_MS / 1000} s`);
+  }
 }
 
 // A function of the close: what closedTask makes for each kind, and what proves the function when due.
@@ -46,7 +53,7 @@ const atClose = ({ due, quiet, proven, silent = noisy, env = () => ({}), ...rest
     return closedTask(s, kind === 'due' ? due : quiet);
   },
   proof: async (r, s) => {
-    await measureEnded(r, s);
+    await measureEnded(s);
     return s.kind === 'quiet' ? silent(r, s) : proven(r, s);
   },
   ...rest,
@@ -60,9 +67,9 @@ const refusedFor = (...whats) => (r, s) => whats.every((what) => complianceOf(s)
 const damagedMeasure = (s) => complianceOf(s).some((line) => line.check === 'metrics'
   && line.detail.startsWith(`task-close-check: metrics of ${ITEM}: measure row damaged at ledger line `));
 
-// The one line a close rule in log mode leaves for the task.
-const ruleSaid = (rule, what) => (r) => r.guardLog.some((line) => line.guard === 'close-check' && line.rule === rule && line.verdict === 'would-deny'
-  && line.task === 'X1' && line.reason.includes(what));
+// The one line a close rule in log mode leaves for the task, which names the function, and no line of another rule.
+const ruleSaid = (rule, serves, what) => (r) => r.guardLog.length === 1 && r.guardLog.every((line) => line.guard === 'close-check' && line.rule === rule
+  && line.verdict === 'would-deny' && line.task === 'X1' && line.serves === serves && line.reason.startsWith(`${serves} of X1 in ${ITEM} missing: ${what}`));
 
 const lesson = (decision, probe) => ['# Lesson', '', '- Cue: a total is shown', '- Evidence: the total test',
   `- Decision: ${decision}`, `- Probe result: ${probe}`, '- Control: the same task without the lesson, the total was wrong', ''].join('\n');
@@ -73,6 +80,8 @@ const NO_RECORDS = ['estimate', 'audit', 'lesson', 'measure'];
 // The comparison of a close, as the hook prints it after the line of the close.
 const COMPARED = /estimate vs actual X1: estimate \d+ min wall, actual \d+ min wall, error -?\d+%/;
 const NOT_COMPARED = /estimate vs actual X1: no estimate, actual \d+ min wall\r?$/m;
+// The words of a line that says a step of the hook failed or did not run.
+const NOT_RUN = /\b(failed|skipped|not (run|checked|loaded|asked))\b/;
 
 export default {
   F01: atClose({
@@ -88,7 +97,7 @@ export default {
     files: (s) => writeLesson(s, 'other.md', lesson('deferred', 'unprobed')),
     due: { tasks: [{ lesson: 'kaizen:missing.md' }] },
     quiet: { tasks: [{}, { id: 'X2', lesson: 'project:notes.md' }] },
-    proven: ruleSaid('lesson-file', 'the lesson file lessons/missing.md'),
+    proven: ruleSaid('lesson-file', 'F02', 'the lesson file lessons/missing.md'),
   }),
 
   F03: atClose({
@@ -101,7 +110,7 @@ export default {
     },
     due: { tasks: [{ lesson: 'kaizen:adopted.md' }] },
     quiet: { tasks: [{ lesson: 'kaizen:deferred.md' }] },
-    proven: ruleSaid('lesson-probe', 'lessons/adopted.md is adopted without a probe result'),
+    proven: ruleSaid('lesson-probe', 'F03', 'lessons/adopted.md is adopted without a probe result'),
   }),
 
   F05: atClose({
@@ -124,7 +133,8 @@ export default {
     expect: { due: 'allow' },
     due: { tasks: [{ without: ['measure'] }] },
     quiet: { tasks: [{ state: 'in progress', without: ['close', 'measure'] }] },
-    proven: async (r, s) => await measureEnded(r, s) && measuredAfterAudit(s),
+    // Asked of the ledger also without the hook: a row that something else left is then seen.
+    proven: (r, s) => measuredAfterAudit(s) && ended(s, '"end":"done"'),
     silent: (r, s) => noisy(r, s) || fs.existsSync(markers(s))
       || lines(itemFile(s, path.join('metrics', 'ledger.jsonl'))).some((row) => row.kind === 'measure'),
   }),
@@ -140,11 +150,18 @@ export default {
 
   F18: atClose({
     // A session cannot close a task with no estimate without the refusal of the metrics rule, so quiet is refused and its
-    // proof looks for the comparison, or for the hook not saying that there is none.
+    // proof looks for the hook not saying that there is no estimate, or for anything said beside that one refusal.
     expect: { due: 'allow', quiet: 'deny' },
     due: { tasks: [{ without: ['close'] }] },
     quiet: { tasks: [{ without: ['close', 'estimate'] }] },
     proven: (r) => COMPARED.test(stderrOf(r)),
-    silent: (r) => COMPARED.test(stderrOf(r)) || !NOT_COMPARED.test(stderrOf(r)),
+    silent: (r) => {
+      const said = stderrOf(r).split(/\r?\n/);
+      const refusals = said.filter((line) => line.includes(' missing: '));
+      return !NOT_COMPARED.test(stderrOf(r)) || r.guardLog.length > 0 || r.hooks.some((hook) => hook.stdout !== '')
+        || refusals.length !== 1 || !refusals[0].startsWith(`task-close-check: metrics of X1 in ${ITEM} missing: no estimate in minutes: `)
+        // A refused Stop gives the reminders of the close steps on stderr.
+        || said.some((line) => NOT_RUN.test(line) || line.startsWith('close steps: '));
+    },
   }),
 };

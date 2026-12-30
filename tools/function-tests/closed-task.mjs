@@ -12,8 +12,8 @@ export const itemsRoot = (s) => path.join(s.home, 'items');
 export const itemFile = (s, name) => path.join(itemsRoot(s), ITEM, name);
 
 const pad = (n) => String(n).padStart(2, '0');
-const today = (ahead = 0) => {
-  const d = new Date();
+const dateOf = (now, ahead = 0) => {
+  const d = new Date(now);
   d.setDate(d.getDate() + ahead);
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 };
@@ -55,15 +55,17 @@ export function closedTask(s, { tasks = [{}], baseline = false } = {}) {
   const ledger = [{ kind: 'session', time: ago(50), id: SESSION }];
   const edits = [];
   const done = {};
-  for (const { id = 'X1', state = 'done', updated = today(), edited = true, without = [], lesson = 'none', measure = {}, extra = [] } of tasks) {
+  const now = new Date(); // read once: midnight may pass between two readings
+  for (const { id = 'X1', state = 'done', updated = dateOf(now), edited = true, without = [], lesson = 'none', measure = {}, extra = [] } of tasks) {
     const mine = row(id, state, updated);
     // The Stop writes the close of a done row dated today that has none. A second row dated tomorrow keeps one of the two
     // dated today when midnight passes before the Stop.
-    const rows = [mine, ...(state === 'done' && updated === today() && without.includes('close') ? [row(id, state, today(1))] : [])];
+    const rows = [mine, ...(state === 'done' && updated === dateOf(now) && without.includes('close') ? [row(id, state, dateOf(now, 1))] : [])];
     board.push(...rows);
     if (state === 'done') done[id] = rows.length;
     ledger.push(...rowsOf({ id, without, lesson, measure, extra, doneRows: rows.length }));
-    if (edited) edits.push(used('Edit', { file_path: itemFile(s, 'STATUS.md'), old_string: row(id, 'pending', updated), new_string: mine }));
+    // Relative to the repository: a part of the temp folder named like a task would make the edit name that task.
+    if (edited) edits.push(used('Edit', { file_path: path.relative(s.repo, itemFile(s, 'STATUS.md')), old_string: row(id, 'pending', updated), new_string: mine }));
     for (const kind of ['validator', 'codex']) s.write(itemFile(s, path.join('audits', `${id}-${kind}.md`)), REPORT);
   }
   if (baseline) {
