@@ -374,13 +374,14 @@
       "name": "Tablero de tareas",
       "area": "Planificación",
       "kind": "C",
-      "state": "extend",
+      "state": "records",
       "wave": 2,
       "due": "a task starts or ends",
       "quiet": "a Change (it has no board)",
       "proof": "its row changed today",
       "forcedBy": "the close hook names the skill",
       "components": [
+        "hook:task-close-check",
         "skill:table-tasks",
         "skill:table-audit"
       ]
@@ -421,13 +422,14 @@
       "name": "Prueba primero",
       "area": "Construcción",
       "kind": "C",
-      "state": "extend",
+      "state": "records",
       "wave": 2,
       "due": "a task with a runnable test turns done",
       "quiet": "a docs task",
       "proof": "a tdd row with the RED and the GREEN run",
       "forcedBy": "the close hook asks for the row",
       "components": [
+        "hook:task-close-check",
         "skill:tdd"
       ]
     },
@@ -435,13 +437,14 @@
       "name": "Búsqueda de la causa",
       "area": "Construcción",
       "kind": "C",
-      "state": "build",
+      "state": "records",
       "wave": 2,
       "due": "a task of type bugfix turns done",
       "quiet": "any other type",
       "proof": "a cause line with file:line in the worker report",
       "forcedBy": "worker-report hook",
       "components": [
+        "hook:worker-report",
         "skill:systematic-debugging"
       ]
     },
@@ -449,13 +452,14 @@
       "name": "Simplificación",
       "area": "Construcción",
       "kind": "C",
-      "state": "build",
+      "state": "records",
       "wave": 2,
       "due": "a medium or high code task turns done",
       "quiet": "a low task",
       "proof": "a simplify line: changed, or nothing to change",
       "forcedBy": "worker-report hook",
       "components": [
+        "hook:worker-report",
         "skill:simplify"
       ]
     },
@@ -477,13 +481,14 @@
       "name": "Riesgo calculado",
       "area": "Auditoría",
       "kind": "H",
-      "state": "extend",
+      "state": "acts",
       "wave": 2,
       "due": "the commit of a task exists",
       "quiet": "uncommitted work (counts as medium)",
       "proof": "the tier file",
       "forcedBy": "the close hook computes it when it is missing",
       "components": [
+        "hook:task-close-check",
         "tool:risk-tier",
         "check:check-review-tiers"
       ]
@@ -499,6 +504,7 @@
       "proof": "validator report with its gate block",
       "forcedBy": "close hook",
       "components": [
+        "hook:task-close-check",
         "agent:validator",
         "tool:run-validator",
         "skill:requesting-code-review",
@@ -517,6 +523,7 @@
       "proof": "second report with its gate block",
       "forcedBy": "close hook",
       "components": [
+        "hook:task-close-check",
         "tool:codex-audit",
         "agent:critic",
         "skill:judgment-day"
@@ -526,13 +533,14 @@
       "name": "Panel de riesgo",
       "area": "Auditoría",
       "kind": "C",
-      "state": "extend",
+      "state": "records",
       "wave": 2,
       "due": "a high task turns done",
       "quiet": "a medium task",
       "proof": "panel report with its three lenses",
       "forcedBy": "close hook asks for it at high tier",
       "components": [
+        "hook:task-close-check",
         "agent:critic"
       ]
     },
@@ -540,13 +548,14 @@
       "name": "Verificador de hallazgos",
       "area": "Auditoría",
       "kind": "C",
-      "state": "extend",
+      "state": "records",
       "wave": 2,
       "due": "an auditor reports a serious finding",
       "quiet": "zero serious findings",
       "proof": "verdicts file with its findings block",
       "forcedBy": "close gate",
       "components": [
+        "hook:task-close-check",
         "agent:finding-verifier"
       ]
     },
@@ -561,6 +570,7 @@
       "proof": "a recheck that names that commit",
       "forcedBy": "close gate set to enforce",
       "components": [
+        "hook:task-close-check",
         "agent:review-validator"
       ]
     },
@@ -873,13 +883,15 @@
       "name": "Memoria entre sesiones",
       "area": "Memoria y continuidad",
       "kind": "C",
-      "state": "extend",
+      "state": "records",
       "wave": 2,
       "due": "a session works on an item",
       "quiet": "a session with no item",
       "proof": "a memory search at the start and a save at the close",
       "forcedBy": "close hook (the save exists, the search is new)",
-      "components": []
+      "components": [
+        "hook:task-close-check"
+      ]
     },
     "F60": {
       "name": "Recordatorio de guardado",
@@ -957,13 +969,14 @@
       "name": "Documentación",
       "area": "Memoria y continuidad",
       "kind": "C",
-      "state": "extend",
+      "state": "records",
       "wave": 2,
       "due": "an item with business rules closes",
       "quiet": "a Kaizen tool task",
       "proof": "the technical and the business doc",
       "forcedBy": "close hook",
       "components": [
+        "hook:task-close-check",
         "skill:docs"
       ]
     },

@@ -4,24 +4,12 @@
 // its input has to leave, and F18, whose quiet input is refused for its missing estimate, asks what is said beside that.
 import fs from 'node:fs';
 import path from 'node:path';
-import { setTimeout as sleep } from 'node:timers/promises';
 import { readLedger } from '../../metrics/ledger.mjs';
-import { closedTask, ITEM, itemFile, itemsRoot } from '../closed-task.mjs';
+import { atClose, complianceOf, ended, ITEM, itemFile, lines, markers, noisy, ruleSaid, stderrOf } from '../closed-task.mjs';
 
 // The folder of the case that stands for the Kaizen checkout.
 const KAIZEN_FOLDER = 'kaizen';
 const LONG_AGO = '2000-01-01';
-// A measure takes about a second here; the case has a minute, and what comes before the wait takes some seconds of it.
-const MEASURE_LIMIT_MS = 50_000;
-
-const lines = (file) => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line)) : []);
-const complianceOf = (s) => lines(path.join(s.guardHome, 'logs', 'compliance.jsonl'));
-const stderrOf = (r) => r.hooks.map((hook) => hook.stderr).join('\n');
-
-// Anything said: a line of a log, a refusal, a reminder on stdout, or any text on stderr, as of a step of the hook that did
-// not run.
-const noisy = (r, s, allowed = () => false) => r.guardLog.length > 0 || complianceOf(s).some((line) => !allowed(line))
-  || r.hooks.some((hook) => hook.exit !== 0 || hook.stdout !== '' || hook.stderr !== '');
 
 // By the reader of the ledger, which drops a row that is not whole.
 const measuredAfterAudit = (s) => {
@@ -29,36 +17,6 @@ const measuredAfterAudit = (s) => {
   const [audit, measure] = ['audit', 'measure'].map((kind) => mine.findLast((row) => row.kind === kind));
   return Boolean(measure) && Date.parse(measure.time) > Date.parse(audit.time);
 };
-const markers = (s) => path.join(s.guardHome, 'state', 'self-measure');
-// Whether every measure the hook started says that it ended, or how; true when it started none.
-const ended = (s, how = '"end":') => !fs.existsSync(markers(s))
-  || fs.readdirSync(markers(s)).every((name) => fs.readFileSync(path.join(markers(s), name), 'utf8').includes(how));
-
-// A measure the hook starts outlives the Stop, and is marked before the hook ends. Every case waits for it, so that no
-// process stays and none writes into the folder of the case after it is gone. One that outlasts the wait fails the case,
-// whatever it is about; the measure then ends by its own limit.
-async function measureEnded(s) {
-  for (const limit = Date.now() + MEASURE_LIMIT_MS; !ended(s); await sleep(100)) {
-    if (Date.now() >= limit) throw new Error(`a measure the hook started still runs after ${MEASURE_LIMIT_MS / 1000} s`);
-  }
-}
-
-// A function of the close: what closedTask makes for each kind, and what proves the function when due.
-const atClose = ({ due, quiet, proven, silent = noisy, env = () => ({}), ...rest }) => ({
-  event: 'Stop',
-  removes: 'task-close-check',
-  env: (s) => ({ KAIZEN_ITEMS_ROOT: itemsRoot(s), ...env(s) }),
-  input: (kind, s) => {
-    s.kind = kind;
-    return closedTask(s, kind === 'due' ? due : quiet);
-  },
-  proof: async (r, s) => {
-    await measureEnded(s);
-    return s.kind === 'quiet' ? silent(r, s) : proven(r, s);
-  },
-  ...rest,
-});
-
 // The metrics rule refused the closed task for each of these.
 const refusedFor = (...whats) => (r, s) => whats.every((what) => complianceOf(s).some((line) => line.check === 'metrics' && line.refused
   && line.detail.startsWith(`task-close-check: metrics of X1 in ${ITEM} missing: ${what}`)));
@@ -66,10 +24,6 @@ const refusedFor = (...whats) => (r, s) => whats.every((what) => complianceOf(s)
 // The hook read a measure row of the item that it cannot take.
 const damagedMeasure = (s) => complianceOf(s).some((line) => line.check === 'metrics'
   && line.detail.startsWith(`task-close-check: metrics of ${ITEM}: measure row damaged at ledger line `));
-
-// The one line a close rule in log mode leaves for the task, which names the function, and no line of another rule.
-const ruleSaid = (rule, serves, what) => (r) => r.guardLog.length === 1 && r.guardLog.every((line) => line.guard === 'close-check' && line.rule === rule
-  && line.verdict === 'would-deny' && line.task === 'X1' && line.serves === serves && line.reason.startsWith(`${serves} of X1 in ${ITEM} missing: ${what}`));
 
 const lesson = (decision, probe) => ['# Lesson', '', '- Cue: a total is shown', '- Evidence: the total test',
   `- Decision: ${decision}`, `- Probe result: ${probe}`, '- Control: the same task without the lesson, the total was wrong', ''].join('\n');
@@ -155,13 +109,14 @@ export default {
     due: { tasks: [{ without: ['close'] }] },
     quiet: { tasks: [{ without: ['close', 'estimate'] }] },
     proven: (r) => COMPARED.test(stderrOf(r)),
-    silent: (r) => {
+    silent: (r, s) => {
       const said = stderrOf(r).split(/\r?\n/);
       const refusals = said.filter((line) => line.includes(' missing: '));
-      return !NOT_COMPARED.test(stderrOf(r)) || r.guardLog.length > 0 || r.hooks.some((hook) => hook.stdout !== '')
+      return !NOT_COMPARED.test(stderrOf(r)) || COMPARED.test(stderrOf(r)) || r.guardLog.length > 0 || r.hooks.some((hook) => hook.stdout !== '')
         || refusals.length !== 1 || !refusals[0].startsWith(`task-close-check: metrics of X1 in ${ITEM} missing: no estimate in minutes: `)
-        // A refused Stop gives the reminders of the close steps on stderr.
-        || said.some((line) => NOT_RUN.test(line) || line.startsWith('close steps: '));
+        // A refused Stop gives the reminders of the close steps on stderr. A path may hold any word, so the refusal, which
+        // prints two, is left aside, and the folder of the case is taken out of the other lines.
+        || said.some((line) => (line !== refusals[0] && NOT_RUN.test(line.replaceAll(s.home, ''))) || line.startsWith('close steps: '));
     },
   }),
 };
