@@ -535,6 +535,37 @@ test('ledger:close with ledger:audit: each closed task needs an audit row with i
   assert.match(lineOf(missing, 'tool:metrics'), new RegExp(`^DORMANT liveness-tool:metrics: trigger y at ${dateOf(hours(2))} has no run`));
 });
 
+// Task ids repeat from one item to the next, so a close is answered only by an audit row of its own item.
+const AUDIT = (task, ago) => ({ kind: 'audit', time: iso(ago), task });
+const paired = async (items) => lineOf(await run(world({ comps: ['tool:metrics'], triggers: { 'tool:metrics': { trigger: 'ledger:close', evidence: 'ledger:audit', maxAgeDays: 7 } }, items })), 'tool:metrics');
+const pairedLive = (ago) => `OK liveness-tool:metrics: live (last ${dateOf(ago)})`;
+const unpaired = (ago, item) => `DORMANT liveness-tool:metrics: trigger x at ${dateOf(ago)} has no run (item ${item}) (owner: none)`;
+
+test('ledger pairing: the same id closed in two items, each with its audit row, is live', async () => {
+  const line = await paired({ 'item-a': [CLOSE('x', days(3)), AUDIT('x', days(3))], 'item-b': [CLOSE('x', days(1)), AUDIT('x', days(1))] });
+  assert.equal(line, pairedLive(days(1)));
+});
+
+test('ledger pairing: only the item that closed last has its audit row, the other close is named', async () => {
+  const line = await paired({ 'item-a': [CLOSE('x', days(3))], 'item-b': [CLOSE('x', days(1)), AUDIT('x', days(1))] });
+  assert.equal(line, unpaired(days(3), 'item-a'));
+});
+
+test('ledger pairing: only the item that closed first has its audit row, the last close is named', async () => {
+  const line = await paired({ 'item-a': [CLOSE('x', days(3)), AUDIT('x', days(3))], 'item-b': [CLOSE('x', days(1))] });
+  assert.equal(line, unpaired(days(1), 'item-b'));
+});
+
+test('ledger pairing: an audit row older than the window covers a close inside it', async () => {
+  const line = await paired({ 'item-a': [AUDIT('x', days(10)), CLOSE('x', days(1))] });
+  assert.equal(line, pairedLive(days(10)));
+});
+
+test('ledger pairing: an audit row of another item, older than the window, covers nothing', async () => {
+  const line = await paired({ 'item-a': [CLOSE('x', days(1))], 'item-b': [AUDIT('x', days(10))] });
+  assert.equal(line, unpaired(days(1), 'item-a'));
+});
+
 test('a failed transcript scan makes the self-evidence components UNKNOWN, not live', async () => {
   const w = world({ comps: ['check:liveness-scan'], triggers: { 'check:liveness-scan': { trigger: 'none', evidence: 'self', maxAgeDays: 7 } } });
   assert.equal(state(await run(w), 'check:liveness-scan'), 'OK');

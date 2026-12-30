@@ -55,7 +55,9 @@
 //   request:<regex> (case-insensitive; each owner prompt that matches is an event, id = the prompt, covered by a run in the
 //   same session at or after it and before that session's next request, like runs-session evidence) |
 //   ledger:close (each close row of the item ledgers is an event, id = its task; evidence is matched per event in time
-//   order and consumed once: ledger evidence by the same task id, any other evidence by time at or after the close).
+//   order and consumed once. Ledger evidence: a row of the same item folder with the same task id, since ids repeat from
+//   one item to the next, looked for in the whole ledger, so a row older than the window covers a close inside it. Any
+//   other evidence: by time at or after the close).
 // shortcut: hook:task-close-check uses trigger none + ledger:close evidence, because tools/metrics also writes close
 //   rows, so that evidence cannot prove the hook ran; upgrade when the hook leaves its own run line.
 // Evidence kinds: runs[:<component>] | runs-session | instructions | tripwire | ledger:<kind> | mod-heartbeat |
@@ -291,10 +293,12 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
   const lenient = (file, i = 0) => sourceOf(i, `readable:${file}`, () => { const bad = []; return { rows: readJsonl(file, bad), bad }; });
   const tripwireFile = path.join(home, '.kaizen', 'runs', 'tripwire.jsonl');
   const tripwire = () => win(source('tripwire', () => readJsonl(tripwireFile)));
-  const ledger = () => win(source('ledger', () => {
+  // Every row of every item ledger, each with the folder of its item.
+  const wholeLedger = () => source('ledger', () => {
     if (!items) throw new Error('no items root (set KAIZEN_ITEMS_ROOT or pass --items)');
-    return listDir(items).flatMap((d) => readJsonl(path.join(items, d, 'metrics', 'ledger.jsonl')));
-  }));
+    return listDir(items).flatMap((d) => readJsonl(path.join(items, d, 'metrics', 'ledger.jsonl')).map((r) => ({ ...r, _item: d })));
+  });
+  const ledger = () => win(wholeLedger());
   // $.store keeps one JSON file per mod install under plugins/store, a key per entry: heartbeat:<session> -> { time }.
   const heartbeats = (mod) => homes.flatMap((dir, i) => win(sourceOf(i, `hb:${i}:${mod}`, () => listDir(path.join(dir, 'plugins', 'store')).filter((f) => f.startsWith(`${mod}_`) && f.endsWith('.json')).flatMap((f) => (
     Object.entries(readJson(path.join(dir, 'plugins', 'store', f))).filter(([k]) => k.startsWith('heartbeat:')).map(([k, v]) => {
@@ -347,7 +351,7 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
   const triggerEvents = (id, spec) => {
     const [kind, arg] = split(spec.trigger);
     if (kind === 'none') return [];
-    if (kind === 'ledger') return ledger().filter((r) => r.kind === arg && !(r.kind === 'close' && r.backfilled)).map((r) => ({ _t: r._t, id: r.task }));
+    if (kind === 'ledger') return ledger().filter((r) => r.kind === arg && !(r.kind === 'close' && r.backfilled)).map((r) => ({ _t: r._t, id: r.task, item: r._item }));
     if (kind === 'prompt') return events().filter((e) => e.type === 'prompt');
     if (kind === 'session') { // one trigger per session that has a prompt, id = the session
       const first = new Map();
@@ -458,14 +462,16 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
   };
 
   // R1: the triggers without their own run, oldest first. Run lines are consumed once, so one run never covers two triggers.
-  const uncovered = (spec, trig, rows) => {
+  // The evidence rows that answer a ledger trigger go into used: one older than the window still dates the component.
+  const uncovered = (spec, trig, rows, used) => {
     const missing = [];
     if (split(spec.trigger)[0] === 'ledger') {
-      const byTask = spec.evidence.startsWith('ledger:'); // ledger rows carry the task id; run events carry none, so time order correlates
-      const pool = [...rows].sort((a, b) => a._t - b._t);
+      const [evidenceType, rowKind] = split(spec.evidence);
+      const byTask = evidenceType === 'ledger'; // ledger rows carry the item and the task id; run events carry neither, so time order correlates
+      const pool = (byTask ? wholeLedger().filter((r) => r.kind === rowKind) : [...rows]).sort((a, b) => a._t - b._t);
       for (const t of [...trig].sort((a, b) => a._t - b._t)) {
-        const i = pool.findIndex((r) => (byTask ? r.task === t.id : r._t >= t._t));
-        if (i < 0) missing.push(t); else pool.splice(i, 1);
+        const i = pool.findIndex((r) => (byTask ? r._item === t.item && r.task === t.id : r._t >= t._t));
+        if (i < 0) missing.push(t); else used.push(...pool.splice(i, 1));
       }
     } else if (spec.evidence === 'runs-session' || split(spec.trigger)[0] === 'request') {
       const bySession = new Map();
@@ -517,8 +523,9 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
     const trig = attempt(() => refine(spec, triggerEvents(id, spec), since));
     const latest = (list) => list.reduce((m, r) => Math.max(m, r._t), -Infinity);
     const isRecent = (t) => t !== -Infinity && Math.floor((now - t) / DAY) <= spec.maxAgeDays;
-    const last = latest(rows);
-    const missing = trig.length ? uncovered(spec, trig, rows) : [];
+    const used = [];
+    const missing = trig.length ? uncovered(spec, trig, rows, used) : [];
+    const last = latest([...rows, ...used]);
     // D4: a trigger before the first kept run line cannot be judged, its run line may have rotated away. Each profile's
     // log rotates on its own, so a trigger is held against the log of the profile that produced it. One of a session in
     // both profiles is judged when either log can judge it, and a profile without a run log judges every trigger.
@@ -543,7 +550,8 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
     if (designed) return rows.length ? live() : { state: 'IDLE-BY-DESIGN', text: spec.reason.trim().replace(/\s+/g, ' ') };
     const request = split(spec.trigger)[0] === 'request';
     const newest = judged.at(-1);
-    if (newest) return { state: 'DORMANT', text: `${request ? 'request' : 'trigger'} ${newest.id} at ${ymd(newest._t)} has no run${newest.ambiguous ? AMBIGUOUS : ''}` };
+    const itemNote = newest?.item === undefined ? '' : ` (item ${newest.item})`; // only a ledger trigger has an item
+    if (newest) return { state: 'DORMANT', text: `${request ? 'request' : 'trigger'} ${newest.id} at ${ymd(newest._t)} has no run${itemNote}${newest.ambiguous ? AMBIGUOUS : ''}` };
     const recent = isRecent(last);
     // Anything still uncovered is older than the log: a recent run drops it, without one it is reported and passes. For
     // a session in both profiles each log needs its own recent run, as either profile alone would report it otherwise.
