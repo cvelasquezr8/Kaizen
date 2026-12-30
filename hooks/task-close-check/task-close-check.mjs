@@ -34,6 +34,9 @@
 // its item says it was done before the rule started (see tools/metrics/baseline.mjs). It ships in enforce mode: a session that
 // worked on the row exits 2 with the command that writes each missing row, and in closer mode only the session that closed the
 // task does; in log mode each gap is one log line and nothing is printed.
+// When all that such a session's row lacks is its measure, or that measure is older than the last rework or than the done rows,
+// the hook measures by itself, in every mode but off: a measure can outlast the Stop, so it takes one marker for the row and
+// starts self-measure.mjs, which it does not wait for. The row is not refused while that measure may still be running.
 // After every rule come the close steps (see closeStepLines): for each task this session closed, the validator run and the
 // skills that left no trace, one line each. A plan whose estimate the session recorded with no trace of its approval gets one
 // more line (see approvalStepLines). Alone they are Stop context on stdout with exit 0; with a refusal they follow it on stderr.
@@ -564,7 +567,8 @@ const enforce = compliance === 'enforce';
 if (compliance && !['log', 'off'].includes(compliance) && !enforce) console.error(`task-close-check: unknown KAIZEN_COMPLIANCE value "${compliance}", using log mode`);
 const hookRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 // Same rule as guardHome in hooks/lib/guard-core.mjs.
-const logFile = path.join(process.env.KAIZEN_GUARD_HOME || (fs.existsSync(path.join(hookRoot, 'manifest.json')) ? hookRoot : path.join(os.homedir(), '.claude', 'kaizen')), 'logs', 'compliance.jsonl');
+const guardHome = process.env.KAIZEN_GUARD_HOME || (fs.existsSync(path.join(hookRoot, 'manifest.json')) ? hookRoot : path.join(os.homedir(), '.claude', 'kaizen'));
+const logFile = path.join(guardHome, 'logs', 'compliance.jsonl');
 const enforceGaps = [];
 // Refusals of the close gate of items switched to enforce: they exit 2 on their own.
 const refusals = [];
@@ -709,6 +713,24 @@ let metricsOn = false;
 const metricsRefusals = [];
 // The mode the metrics rule read, which the correction rule follows; null when it is off or the pane is a worker.
 let gateRead = null;
+// The measure the hook starts by itself (self-measure.mjs), loaded only when a row needs it.
+let selfMeasure;
+let unmarked = false;
+// Who measures the stale row that key tells: { marker } when this Stop takes it, 'held' while the measure of an earlier one
+// keeps the row from being refused, else undefined. readAt: when the ledger was read.
+async function claimMeasure(dir, id, key, readAt) {
+  try {
+    selfMeasure ??= await import('./self-measure.mjs');
+    const marker = selfMeasure.markerFile(guardHome, dir, id, key);
+    if (selfMeasure.takeMarker(marker)) return { marker };
+    return selfMeasure.holds(marker, readAt) ? 'held' : undefined;
+  } catch (err) {
+    if (!unmarked) console.error(`task-close-check: self measure not started, no marker could be made (${err.code ?? err.name})`);
+    unmarked = true;
+    return undefined;
+  }
+}
+
 // The metrics rule. Every done row of an item of this session that its baseline does not exempt is judged by the state of
 // the board, after the close rows, which may have added the audit rows of a task. A gap is one log line; in enforce mode it also refuses the Stop of a
 // session that worked on the row, in closer mode only of the session that closed the task (see closedBySession). A worker pane is exempt, and any failure of the step is one line and no refusal.
@@ -719,12 +741,19 @@ async function metricsStep() {
   metricsOn = gate !== null;
   if (!gate || !sessionItems.length) return;
   try {
-    const { errorText, metricsGaps, shellWord } = await import('../../tools/compliance/compliance.mjs');
+    const { errorText, metricsGaps, shellWord, staleMeasure } = await import('../../tools/compliance/compliance.mjs');
     const { boardId, boardIds, inScope, stopBaseline } = await import('../../tools/metrics/baseline.mjs');
     const tool = path.join(hookRoot, 'tools', 'metrics', 'metrics.mjs');
     const steps = await import('../../tools/compliance/close-steps.mjs');
     const closer = gate.mode === 'closer';
     const work = boardCalls.filter((call) => !READ_TOOLS.includes(call.tool) && !(call.shell !== undefined && steps.readsOnly(call.shell)));
+    // The log row of a gap, and its line of the refusal when the row is refused.
+    const judge = ({ name, id, message, refused, owned }) => {
+      logRefusal(gate.mode, name, id, 'metrics', message, { ...judgedAs(refused), owned });
+      if (refused) metricsRefusals.push(message);
+    };
+    // The rows whose measure this Stop starts, judged once it is known whether the process started.
+    const starting = [];
     for (const place of sessionItems) {
       const { dir, name, real } = place;
       try {
@@ -732,6 +761,7 @@ async function metricsStep() {
         let found;
         try { found = readBoard(); } catch (err) { if (err.code === 'ENOENT') continue; throw err; }
         if (!findColumns(found)) continue;
+        const readAt = Date.now();
         // Even with no done row the board goes into the baseline: a task reopened now is seen only now.
         const { board, ledger, baseline, ignored, damaged, damagedMeasure, unsaved } = stopBaseline(dir, { readBoard, since: gate.since });
         // The code of a system error says enough; a refusal of the ledger is told by its text.
@@ -771,16 +801,30 @@ async function metricsStep() {
           if (!transcriptError && closer) owned = steps.closedBySession({ id, word: wordOf(id), ledger, start: startedAt, turned, commands }) ? 'closed' : 'none';
           else if (!transcriptError) owned = turned.has(id) ? 'edit' : namedIn(named, id) ? 'named' : 'none';
           const refused = gate.mode !== 'log' && owned !== 'none' && owned !== 'unknown';
+          // A row the session is asked about that lacks its measure alone is measured by the hook.
+          const key = gaps.length === 1 && owned !== 'none' && owned !== 'unknown' ? staleMeasure(id, { ledger, doneRows, reopened }) : undefined;
+          const measure = key ? await claimMeasure(dir, id, key, readAt) : undefined;
           for (const gap of gaps) {
             const message = `task-close-check: metrics of ${shellWord(id)} in ${shellWord(name)} missing: ${gap}`;
-            logRefusal(gate.mode, name, id, 'metrics', message, { ...judgedAs(refused), owned });
-            if (refused) metricsRefusals.push(message);
+            const found = { name, id, message, refused: refused && measure !== 'held', owned };
+            if (measure?.marker) starting.push({ ...found, dir, marker: measure.marker });
+            else judge(found);
           }
         }
       } catch (err) {
         const line = `task-close-check: metrics of ${shellWord(name)} not checked: ${errorText(err)}`;
         console.error(line);
         if (err.baseline) logRefusal(gate.mode, name, '-', 'metrics', line, judgedAs(false));
+      }
+    }
+    // One process measures every task of this Stop, in turn.
+    if (starting.length) {
+      const tasks = starting.map(({ name, dir, id, marker }) => ({ item: name, dir, id, marker }));
+      const started = selfMeasure.startMeasures({ log: logFile, mode: gate.mode, tool, tasks }, hookRoot);
+      for (const found of starting) {
+        // With no process the next Stop asks at once.
+        if (!started) try { selfMeasure.endMarker(found.marker, 'failed'); } catch { /* the marker ages out */ }
+        judge({ ...found, refused: found.refused && !started });
       }
     }
   } catch (err) {

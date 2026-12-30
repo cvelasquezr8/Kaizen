@@ -502,20 +502,47 @@ export function signalsOf(ledger, id) {
 // A task row that holds its estimate in minutes; 0 counts. A later row may add it to a row recorded without one.
 const hasEstimate = (x) => x.kind === 'task' && typeof x.estimate?.wallMs === 'number';
 
-// Why the latest measure row of a task does not stand, or undefined. mine: the rows of the task in ledger order. A rework row
-// later than the measure makes it stale; a close row only records the end of the work. Times are compared, and the place in
-// the ledger when two are equal. since: what follows the text for a missing row.
-function measureGap(mine, measure, doneRows, since) {
-  if (!measure) return `no measure row${since}`;
+// Whether the ledger's own rule takes an id for a task: the measure command refuses the word for no tag too.
+function acceptedId(id) {
+  if (id === 'untagged') return false;
+  try { normalize('close', { task: id }); return true; } catch { return false; }
+}
+
+// Whether a row counts for the delivery of a task: every row, or for one that opened again only those written later.
+const countsSince = (reopened) => (row) => reopened === undefined || Date.parse(row.time) > Date.parse(reopened);
+const latestMeasure = (mine, counts) => mine.findLast((x) => x.kind === 'measure' && counts(x));
+
+// Times are compared, and the place in the ledger when two are equal.
+function isAfter(mine, a, b) {
   const time = (row) => Date.parse(row.time);
-  const after = (a, b) => time(a) > time(b) || (time(a) === time(b) && mine.indexOf(a) > mine.indexOf(b));
-  const rework = mine.filter((x) => REWORK.includes(x.kind)).reduce((last, x) => (!last || after(x, last) ? x : last), undefined);
-  if (rework && after(rework, measure)) return `the measure row is older than the last ${rework.kind} row`;
+  return time(a) > time(b) || (time(a) === time(b) && mine.indexOf(a) > mine.indexOf(b));
+}
+const latestRework = (mine) => mine.filter((x) => REWORK.includes(x.kind)).reduce((last, x) => (!last || isAfter(mine, x, last) ? x : last), undefined);
+
+// Why the latest measure row of a task does not stand, as { text, curable }, or undefined. mine: the rows of the task in ledger
+// order. A rework row later than the measure makes it stale; a close row only records the end of the work. curable: a new
+// measure would clear it. since: what follows the text for a missing row.
+function measureGap(mine, measure, doneRows, since) {
+  const curable = (text) => ({ text, curable: true });
+  if (!measure) return curable(`no measure row${since}`);
+  const rework = latestRework(mine);
+  if (rework && isAfter(mine, rework, measure)) return curable(`the measure row is older than the last ${rework.kind} row`);
   // A null count carries its reason, checked next.
-  if (measure.doneRows !== null && measure.doneRows < doneRows) return 'the measure row was taken before the row was done';
+  if (measure.doneRows !== null && measure.doneRows < doneRows) return curable('the measure row was taken before the row was done');
   const bare = MEASURE_FIELDS.find((f) => measure[f] === null && !Object.hasOwn(measure.reasons, f));
-  if (bare) return `the measure row has no reason for null ${bare}`;
+  if (bare) return { text: `the measure row has no reason for null ${bare}` };
   return undefined;
+}
+
+// For a measure gap that a new measure would clear, what tells the stale row apart: the kind and time of the latest rework
+// row, the done rows of the board and the time the task opened again. Otherwise undefined. The close hook measures by itself
+// once for each such key.
+export function staleMeasure(id, { ledger, doneRows, reopened }) {
+  if (!acceptedId(id)) return undefined;
+  const mine = ledger.filter((x) => x.task === id);
+  if (!measureGap(mine, latestMeasure(mine, countsSince(reopened)), doneRows, '')?.curable) return undefined;
+  const rework = latestRework(mine);
+  return [rework?.kind ?? null, rework?.time ?? null, doneRows ?? null, reopened ?? null];
 }
 
 // The one owner rule of a Codex report or row: the owner is the longest board id that the name starts with, whole or followed
@@ -539,10 +566,8 @@ export function codexOwner(name, boardIds) {
 // name to fix in place of the command. Paths are written with forward slashes, which Node reads on every system.
 export function metricsGaps(dir, id, { ledger, tool, doneRows, reopened, boardIds }) {
   const noId = ['no task id the ledger accepts: fix the id in its Task cell first'];
-  // The word for no tag, which the measure command refuses as an id.
-  if (id === 'untagged') return noId;
-  // The ledger's own rule for a task id; an id it accepts holds nothing a shell acts on.
-  try { normalize('close', { task: id }); } catch { return noId; }
+  // An id the ledger accepts holds nothing a shell acts on.
+  if (!acceptedId(id)) return noId;
   const [item, script] = [dir, tool].map((p) => p.split(path.sep).join('/'));
   const unsafe = [item, script].find((p) => UNSAFE.test(p));
   const run = (args) => (unsafe
@@ -550,7 +575,7 @@ export function metricsGaps(dir, id, { ledger, tool, doneRows, reopened, boardId
     : `run node '${script}' ${args}`);
   const record = (rest) => run(`record '${item}' ${rest}`);
   const mine = ledger.filter((x) => x.task === id);
-  const counts = (row) => reopened === undefined || Date.parse(row.time) > Date.parse(reopened);
+  const counts = countsSince(reopened);
   const audits = mine.filter((x) => x.kind === 'audit' && counts(x));
   const since = reopened === undefined ? '' : ` since the task was reopened at ${reopened}`;
   const round = 1 + mine.reduce((n, x) => (x.kind === 'audit' ? Math.max(n, x.round) : n), 0);
@@ -568,8 +593,8 @@ export function metricsGaps(dir, id, { ledger, tool, doneRows, reopened, boardId
   const signals = !lesson || lesson.note === 'none' ? signalsOf(ledger, id) : [];
   if (!lesson) gaps.push(`no lesson row${since}: ${note(signals.length ? kept : `none, ${kept}`)}`);
   else if (signals.length) gaps.push(`the lesson is none but the task has a signal (${signals.join(', ')}): ${note(kept)}`);
-  const unmeasured = measureGap(mine, mine.findLast((x) => x.kind === 'measure' && counts(x)), doneRows, since);
-  if (unmeasured) gaps.push(`${unmeasured}: ${run(`measure '${item}' --task '${id}'`)}`);
+  const unmeasured = measureGap(mine, latestMeasure(mine, counts), doneRows, since);
+  if (unmeasured) gaps.push(`${unmeasured.text}: ${run(`measure '${item}' --task '${id}'`)}`);
   return gaps;
 }
 
