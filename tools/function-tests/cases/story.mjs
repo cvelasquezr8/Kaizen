@@ -59,16 +59,24 @@ function args(kind, s) {
 // Due: the one line of the log is the would-deny of the gate, and the record beside the plan holds exactly the two findings of
 // what the plan lacks, in any order: a gate that fails for another reason is no proof. The third criterion is only in the
 // story file, so its finding shows that the file was read. Quiet: any line counts.
+// The line of a gate that ran and did not pass, on a plan of item 999: one that could not run or be read has other words.
+const SAYS = 'F24 the plan gate does not pass (999 ';
 const LACKS = [/: criterion-no-validator: AC2\b/, /: story-no-criteria: AC3\b/];
 
 function proof(r, s) {
   if (s.kind === 'quiet') return r.guardLog.length > 0;
-  // A second line must not read as "no proof", on which the case without the rule would pass.
+  // Only an empty log is "no proof", on which the case without the rule passes: any other line than that of due throws.
   if (r.guardLog.length > 1) throw new Error(`more than one line in the log: ${r.guardLog.map((line) => line.rule).join(', ')}`);
   const [line] = r.guardLog;
-  if (line?.guard !== 'approve-work' || line.rule !== 'gate' || line.verdict !== 'would-deny') return false;
+  if (!line) return false;
+  if (line.guard !== 'approve-work' || line.rule !== 'gate' || line.verdict !== 'would-deny' || !line.reason.startsWith(SAYS)) {
+    throw new Error(`another line in the log: ${line.guard} ${line.rule} ${line.verdict}: ${line.reason}`);
+  }
   const { findings } = JSON.parse(fs.readFileSync(path.join(itemFolder(s), 'PLAN.approval.json'), 'utf8')).gate;
-  return findings.length === LACKS.length && LACKS.every((lack) => findings.some((finding) => lack.test(finding)));
+  if (findings.length !== LACKS.length || !LACKS.every((lack) => findings.some((finding) => lack.test(finding)))) {
+    throw new Error(`other findings than the two of the plan: ${findings.join('; ')}`);
+  }
+  return true;
 }
 
 export default {

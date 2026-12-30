@@ -388,8 +388,8 @@
       "state": "records",
       "wave": 6,
       "due": "a plan that names a story is approved",
-      "quiet": "a plan of an own request, with no story",
-      "proof": "every criterion of the story is in the plan, sourced, confirmed and covered by a live task",
+      "quiet": "a plan of an own request, with no story and no criterion line",
+      "proof": "every criterion of the story is in the plan, sourced, confirmed and covered by a live task with a validator",
       "forcedBy": "approve-work runs the plan gate, which reads the story",
       "components": [
         "tool:plan-lint",
