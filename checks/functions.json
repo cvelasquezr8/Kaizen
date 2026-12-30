@@ -219,7 +219,7 @@
       "name": "Estimación por historial",
       "area": "Estimación",
       "kind": "B",
-      "state": "extend",
+      "state": "records",
       "wave": 3,
       "due": "a plan is approved",
       "quiet": "a Change (short plan)",
@@ -262,13 +262,14 @@
       "name": "Orden de las tareas",
       "area": "Estimación",
       "kind": "B",
-      "state": "build",
+      "state": "records",
       "wave": 3,
       "due": "a plan with three or more open tasks is approved",
       "quiet": "a plan with one or two tasks",
       "proof": "the waves output saved beside the plan",
       "forcedBy": "approve-work runs it and saves it",
       "components": [
+        "tool:approve-work",
         "tool:waves"
       ]
     },
@@ -290,13 +291,14 @@
       "name": "Investigación previa",
       "area": "Planificación",
       "kind": "B",
-      "state": "extend",
+      "state": "records",
       "wave": 3,
       "due": "an Item plan is approved",
       "quiet": "a Change",
       "proof": "brief and gap register, with no open blocking gap",
       "forcedBy": "plan-lint gate inside approve-work",
       "components": [
+        "tool:approve-work",
         "skill:discovery",
         "tool:plan-lint",
         "agent:web-researcher",
@@ -307,13 +309,14 @@
       "name": "Entrevista de planificación",
       "area": "Planificación",
       "kind": "B",
-      "state": "extend",
+      "state": "records",
       "wave": 3,
       "due": "an Item plan is approved",
       "quiet": "a Change",
       "proof": "the owner answers quoted in the plan",
       "forcedBy": "plan-lint gate inside approve-work",
       "components": [
+        "tool:approve-work",
         "skill:grilling"
       ]
     },
@@ -321,13 +324,14 @@
       "name": "Juez del plan",
       "area": "Planificación",
       "kind": "B",
-      "state": "extend",
+      "state": "records",
       "wave": 3,
       "due": "a medium or high plan is approved",
       "quiet": "a low plan",
       "proof": "the judge record and its recheck",
       "forcedBy": "plan-lint gate inside approve-work",
       "components": [
+        "tool:approve-work",
         "tool:plan-lint"
       ]
     },
@@ -335,7 +339,7 @@
       "name": "Revisión del plan",
       "area": "Planificación",
       "kind": "B",
-      "state": "extend",
+      "state": "records",
       "wave": 3,
       "due": "any plan is approved",
       "quiet": "a note that is not a plan",
@@ -571,13 +575,14 @@
       "name": "Pruebas ocultas",
       "area": "Auditoría",
       "kind": "B",
-      "state": "extend",
+      "state": "records",
       "wave": 3,
       "due": "a high task with a runnable test is approved",
       "quiet": "a task that is not high",
       "proof": "a hidden test stored, or a written reason",
       "forcedBy": "plan-lint gate inside approve-work",
       "components": [
+        "tool:approve-work",
         "tool:judge",
         "hook:judge-tripwire"
       ]
@@ -753,13 +758,14 @@
       "name": "Varios agentes a la vez",
       "area": "Trabajo en paralelo",
       "kind": "B",
-      "state": "extend",
+      "state": "records",
       "wave": 3,
       "due": "the waves output shows two or more tasks that can run together",
       "quiet": "a plan with one task at a time",
       "proof": "the chosen mode on record",
       "forcedBy": "approve-work proposes the mode to the owner",
       "components": [
+        "tool:approve-work",
         "skill:hub-worker",
         "skill:hub-paralelo",
         "skill:hub-orquestador",
