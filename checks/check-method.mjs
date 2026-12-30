@@ -380,13 +380,15 @@ for (const abs of ['method', 'skills', 'catalog', 'checks'].flatMap((d) => walk(
 rec(stray.length === 0, 'context limit', 'no context threshold outside the limit line', stray.slice(0, 3).join(' || '));
 rec(limitLines === 1, LIMIT_FILE, 'exactly one "Context limit:" line', limitLines === 1 ? '' : `${limitLines} lines`);
 
-// ---- the rules that ask a plan, a launch, an edit or a push for its proof ----
+// ---- the rules that ask a plan, a launch, an edit, a push, the close of a task or the worker report for its proof ----
 // Each one has its own table row in the README of its guard. While it does not ship in enforce, that README says in one of
 // the fixed forms below that it records, and its row never says that it blocks; once it does, neither its row nor a
 // paragraph that starts with Today says that it records. A row is read with the header of its table.
 const PROOF_RULES = [
-  // entry of guards.default.json, its README, its rules (null: hooks/lib/hook-rules.json names them)
+  // entry of guards.json, its README, its rules (null: hooks/lib/hook-rules.json names them)
   ['approve-work', 'tools/approve-work/README.md', null],
+  ['close-check', 'hooks/task-close-check/README.md', null],
+  ['worker-report', 'hooks/worker-report/README.md', null],
   ['quota-guard', 'hooks/quota-guard/README.md', ['task-row', 'challenge', 'packet']],
   ['surface-guard', 'hooks/surface-guard/README.md', ['lane', 'main-code']],
   ['commit-guard', 'hooks/commit-guard/README.md', ['lane']],
