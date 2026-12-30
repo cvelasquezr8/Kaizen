@@ -41,13 +41,14 @@ export default {
       return { hook_event_name: 'SubagentStart', session_id: 'function-case-session', cwd: s.repo, agent_id: 'w1', agent_type: 'worker' };
     },
     proof: (r, s) => {
-      const stdout = r.hooks.find((hook) => hook.name === 'project-hooks')?.stdout;
-      const context = stdout ? JSON.parse(stdout).hookSpecificOutput?.additionalContext ?? '' : '';
+      // In another project any word of a hook is a leak.
+      if (s.kind === 'quiet') return r.hooks.some(({ stdout }) => stdout !== '');
+      // Every hook counts: the skipped case must see the same proof left by another one.
+      const context = r.hooks.filter(({ stdout }) => stdout).map(({ stdout }) => JSON.parse(stdout).hookSpecificOutput?.additionalContext ?? '').join('\n');
       const file = path.join(itemDir(storeDir(s.home), PROJECT, { type: 'skill', name: SKILL }), 'SKILL.md').replaceAll('\\', '/');
       const hook = context.includes(`[project hook ${HOOK}] ${TEXT}`);
       const skill = context.includes(`skill ${SKILL}: ${ABOUT} - ${file}`);
-      // Half of it in another project is a leak too.
-      return s.kind === 'quiet' ? hook || skill : hook && skill;
+      return hook && skill;
     },
   },
 };

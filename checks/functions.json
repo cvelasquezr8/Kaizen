@@ -104,9 +104,9 @@
       "kind": "H",
       "state": "acts",
       "wave": 6,
-      "due": "a session or a subagent starts, or a tool is called, in a registered project with items of its own",
+      "due": "a session or a subagent starts, a prompt is sent, a tool is called or a turn ends, in a registered project with items of its own",
       "quiet": "another project",
-      "proof": "the text of the project hook and the listed skill",
+      "proof": "the text of the project hook; at a start also the listed skill",
       "forcedBy": "project-hooks",
       "components": [
         "tool:project",

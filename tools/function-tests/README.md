@@ -84,6 +84,7 @@ This is a guard against mistakes, not a sandbox: a case file is code of this rep
 - Outside Windows the process group of a hook also ends when the hook does. A process that left the group is not reached. Nor, on Windows, is a child whose parent had already ended: when it does not hold the case folder, it passes unnoticed and stays alive.
 - The removal of a case folder is tried for about 10 s. A folder that stays fails the case with `a process still holds the scratch folder`, after the reason the case already had, if any. Windows keeps a folder a process runs in; elsewhere the folder goes and such a process lives on unnoticed.
 - Interrupting the runner does not end what it started or remove its folders.
+- The cases of F08 need a system temp folder with no `.git` in any folder above it: the project store refuses a folder inside a git tree, and the three cases fail with that reason.
 
 ## Tests
 ```
