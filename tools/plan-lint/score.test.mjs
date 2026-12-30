@@ -516,7 +516,7 @@ const section = (name) => template.split(/^## /m).find((s) => s.startsWith(name)
 test('the recheck brief lists in its input the candidate its gate block asks for', () => {
   const recheck = section('Plan recheck brief');
   assert.match(recheck, /^candidate: <the candidate the brief names>$/m);
-  assert.match(recheck.split('\n').find((l) => l.startsWith('Input:')), /the candidate \(commit sha, or sha256 of the plan file\)/);
+  assert.match(recheck.split('\n').find((l) => l.startsWith('Input:')), /the fixed plan, its digest as candidate/);
 });
 
 test('the judge brief asks for the where and fix the recheck is given, and new findings carry an id', () => {

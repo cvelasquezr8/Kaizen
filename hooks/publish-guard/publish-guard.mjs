@@ -3,13 +3,14 @@
 // denied unless the main thread starts the command with the hatch line `# kaizen-allow <rule>: "<the owner's words>"`
 // (the quote is required, and a force push needs the words to say force; a subagent never has a hatch). The rules are
 // not critical: the mode in guards.json applies. A local `git merge` or `git pull` that brings another branch into main, master,
-// develop or developer is held too (rule local-merge). It parses the command and never runs it; for an allowlist candidate (a plain
-// push of one folder to origin) and for a line with a merge or a pull it also runs read-only git queries. See README.md in this folder.
+// develop or developer is held too (rule local-merge). A push that takes code to main asks for the green result of the whole suite for
+// that commit (rule suite, which only records). It parses the command and never runs it; for an allowlist candidate (a plain push of
+// one folder to origin), for a line with a merge or a pull and for a push to main it also runs read-only git queries. See README.md in this folder.
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { runGuard, ownerQuote } from '../lib/guard-core.mjs';
+import { runGuard, ownerQuote, guardHome } from '../lib/guard-core.mjs';
 import { parse, gitArgs } from '../lib/shell-parse.mjs';
 import { workerPane, workerCheck, workerFinding } from '../lib/worker-role.mjs';
 import { normalizePath } from '../lib/path-policy.mjs';
@@ -164,15 +165,20 @@ function pushSubject(parsed, command, shell, cwd, deadline) {
   return { state, ...(tail === undefined ? {} : { subject: `${folder} -> ${tail}` }) };
 }
 
+// The values of each `-c alias.<x>=<value naming push>` ahead of the subcommand at `at`: any later word can then be a push.
+function pushAliases(c, at) {
+  const aliases = [];
+  for (let i = 1; i < at; i++) if (c.argv[i] === '-c' && /^alias\.[^=]*=.*push/i.test(c.argv[i + 1] ?? '')) aliases.push(c.argv[i + 1].replace(/^[^=]*=/, ''));
+  return aliases;
+}
+
 function gitHits(c, hits) {
   const { sub, rest } = gitArgs(c.argv);
   if (sub === undefined) return;
   const at = c.argv.length - rest.length - 1;
   // a control character in a global option or the subcommand (PowerShell may read a vertical tab or form feed as a space) hides the word
   if (!readable(c, at) || c.argv.slice(0, at + 1).some((w) => CONTROL_CHAR.test(w))) return void hits.add('unreadable');
-  // `-c alias.<x>=<value naming push>` turns any later word into a push
-  const aliases = [];
-  for (let i = 1; i < at; i++) if (c.argv[i] === '-c' && /^alias\.[^=]*=.*push/i.test(c.argv[i + 1] ?? '')) aliases.push(c.argv[i + 1].replace(/^[^=]*=/, ''));
+  const aliases = pushAliases(c, at);
   if (sub === 'push' || (sub === 'subtree' && rest[0] === 'push') || aliases.length) {
     const force = rest.concat(aliases.flatMap((a) => a.split(/\s+/))).some((a) => FORCE.test(a));
     hits.add(force ? 'force-push' : 'push');
@@ -435,6 +441,17 @@ function shellStates(start) {
   };
 }
 
+// Where a `cd` of the line leaves its shell; `lost` when only the shell knows. A cd inside Linux, or one that moves nothing, is left out.
+function followCd(c, state, moves) {
+  const to = c.wsl || !moves ? undefined : c.argv[1]; // a cd inside Linux does not move the Windows folder
+  if (!to) return;
+  if (!readable(c, 1) || /[$%`]/.test(to)) state.lost = true;
+  else try {
+    state.folder = normalizePath(to, { cwd: state.folder });
+    if (ABSOLUTE.test(to)) state.lost = false;
+  } catch { state.lost = true; }
+}
+
 // The verdict of one reading of the line: 'deny' over 'ask' over null. Nothing here throws, and no git process starts for a line
 // that merges and pulls nothing.
 function mergeLine(parsed, cwd, end) {
@@ -445,13 +462,7 @@ function mergeLine(parsed, cwd, end) {
   for (const c of parsed.commands) {
     const { state, moves } = shellOf(c);
     if (CHDIR.has(c.name)) {
-      const to = c.wsl || !moves ? undefined : c.argv[1]; // a cd inside Linux does not move the Windows folder
-      if (!to) continue;
-      if (!readable(c, 1) || /[$%`]/.test(to)) state.lost = true;
-      else try {
-        state.folder = normalizePath(to, { cwd: state.folder });
-        if (ABSOLUTE.test(to)) state.lost = false;
-      } catch { state.lost = true; }
+      followCd(c, state, moves);
       continue;
     }
     if (c.name !== 'git') continue;
@@ -493,6 +504,194 @@ function localMerge(readings, cwd, deadline) {
   return verdict;
 }
 
+
+// ---- suite: what a push takes to main has the green result of the whole suite ----
+const SUITE_REASON = 'This push takes code to main, and the commit it takes has no green result of the whole suite.';
+const SUITE_COMMAND = '`node tools/suite/suite.mjs --jobs 6`';
+const SUITE_FILE = 'tools/suite/suite.mjs'; // only a commit that holds it has a suite to run
+const SUITE_CAP_MS = 3000; // every git read of the rule shares this time
+// A test of the verdicts raises it, so that a loaded machine rarely turns one into an info line (one read still ends at the limit of git()).
+const suiteCapMs = () => (process.env.KAIZEN_GUARD_TEST === '1' && Number(process.env.KAIZEN_PUBLISH_SUITE_MS) >= 1 ? Number(process.env.KAIZEN_PUBLISH_SUITE_MS) : SUITE_CAP_MS);
+const MAIN_REFS = new Set(['main', 'heads/main', 'refs/heads/main']);
+const PUSH_VALUES = { long: new Set(['--push-option', '--repo', '--receive-pack', '--exec', '--recurse-submodules']), short: 'o' };
+const MOVES = new Set(['commit', 'merge', 'pull', 'rebase', 'reset', 'cherry-pick', 'revert', 'am', 'update-ref']); // they can change what a later push takes
+// Why the rule cannot ask: fixed text, one info line.
+const UNREAD = {
+  push: 'the push of this line cannot be read, so its suite result is not asked',
+  all: 'this push takes more branches than it names, so its suite result is not asked',
+  wsl: 'a push inside WSL, whose suite result is not asked',
+  folder: 'the folder of this push cannot be read, so its suite result is not asked',
+  source: 'what this push takes cannot be read as a commit, so its suite result is not asked',
+  moved: 'this line moves the commit before it pushes it, so its suite result is not asked',
+  base: 'no copy of main of that remote is here, so the files of this push cannot be read',
+  git: 'git did not answer in time or answered with an error, so the suite result of this push is not asked',
+  error: 'the rule itself failed, so the suite result of this push is not asked',
+};
+class Unread extends Error {
+  constructor(why) {
+    super(why);
+    this.why = why;
+  }
+}
+
+// What the push whose subcommand is at `at` takes to main, or null when nothing of it goes there (a delete, a dry run, a call for help):
+// { remote (undefined for the default one), sources (the words that go to main), current (it also pushes the current branch) }.
+function toMain(c, at) {
+  const options = [];
+  const words = operands(c, at, PUSH_VALUES, options);
+  if (words.some((i) => !plain(c, i))) throw new Unread('push');
+  // git also takes the start of a long option for the whole of it
+  if (options.some((o) => /^(?:--(?:d|he)|-[^-o]*[dnh])/.test(o))) return null; // --delete, --dry-run, --help
+  if (options.some((o) => /^--(?:al|b|m)/.test(o))) throw new Unread('all'); // --all, --branches, --mirror
+  if (options.some((o) => /^--repo(=|$)/.test(o))) throw new Unread('push'); // the remote is then not the first word
+  const [remote, ...refs] = words.map((i) => c.argv[i]);
+  if (!refs.length) return options.includes('--tags') ? null : { remote, sources: [], current: true };
+  const sources = [];
+  let current = false;
+  for (let i = 0; i < refs.length; i++) {
+    if (refs[i] === 'tag') { i++; continue; } // `tag <name>`
+    const spec = refs[i].replace(/^\+/, '');
+    if (spec === ':' || spec.includes('*')) throw new Unread('all');
+    const colon = spec.lastIndexOf(':');
+    if (colon === 0) continue; // a delete
+    if (spec === 'HEAD' || spec === '@') current = true; // it goes to the branch of the same name
+    else if (MAIN_REFS.has(spec.slice(colon + 1))) sources.push(colon < 0 ? spec : spec.slice(0, colon));
+  }
+  return sources.length || current ? { remote, sources, current } : null;
+}
+
+// The result of the suite for `commit`, from the guard home, else from the home of a checkout, where a run of the suite writes it:
+// a result is a fact about a commit and not about a profile. True when the first one there ran a test file and has no failed file and
+// no failed check.
+function proven(commit) {
+  for (const home of [guardHome(), path.join(os.homedir(), '.claude', 'kaizen')]) {
+    let text;
+    try { text = fs.readFileSync(path.join(home, 'state', 'suite', `${commit}.json`), 'utf8'); } catch (e) {
+      if (e.code === 'ENOENT') continue;
+      return false;
+    }
+    try {
+      const result = JSON.parse(text);
+      return result.commit === commit && result.files > 0 && Array.isArray(result.fail) && !result.fail.length && result.checks.fail === 0;
+    } catch { return false; }
+  }
+  return false;
+}
+
+// The first commit this push takes to main that has no proof, or null. Git runs in the folder of the push; it throws Unread when
+// the folder, what is pushed or the files it brings cannot be read. `line` is what the line did before this command.
+function unproven(c, at, state, target, line, end, isDocsOrConfig) {
+  let repo;
+  try { repo = repository(c, at, state.folder, state.lost); } catch {
+    // a hook input with no folder says nothing about the branch of a push with no refspec
+    if (!line.cwd && !target.sources.length) return null;
+    throw new Unread('folder');
+  }
+  // Only a folder on a drive: one on another host, a pipe or a device path (`//host/x`, `/??/UNC/host/x`) could hang the hook or reach
+  // out to the network.
+  const local = process.platform === 'win32' ? /^[a-z]:\//i : /^\/(?!\/)/;
+  if (![repo.dir, ...Object.values(repo.env)].every((p) => local.test(p))) throw new Unread('folder');
+  // In a partial clone git would fetch an object it lacks, by the ssh command the repository names; a replaced commit is not the one pushed.
+  const env = { ...repo.env, GIT_NO_LAZY_FETCH: '1', GIT_NO_REPLACE_OBJECTS: '1' };
+  const program = findGit();
+  const ask = (answers, args) => {
+    if (!program || Date.now() >= end) throw new Unread('git');
+    return git(repo.dir, env, args, answers, null, end, { program }).stdout;
+  };
+  const run = (...args) => ask([0, 1], args); // exit 1 is how a `-q` question says no
+  const resolve = (ref) => run('rev-parse', '-q', '--verify', ref).trim();
+  // ls-tree and not rev-parse, which gives the same answer for a file that is not there and a tree a partial clone lacks. Exit 1 is such
+  // a tree here, so only exit 0 is an answer.
+  const holdsSuite = (commit) => / blob /.test(ask([0], ['ls-tree', '--full-tree', commit, '--', SUITE_FILE]));
+
+  // what a repository with no suite pushes is never asked, so it is silent here too
+  const movedFirst = () => {
+    if (holdsSuite('HEAD')) throw new Unread('moved');
+    return null;
+  };
+  // after a switch, only the shell knows where HEAD and the current branch are
+  if (line.switched && (target.current || target.sources.some((s) => /^(HEAD|@)/.test(s)))) return movedFirst();
+  const sources = [...target.sources];
+  let { remote } = target;
+  if (target.current && run('symbolic-ref', '-q', 'HEAD').trim() === 'refs/heads/main') {
+    sources.push('refs/heads/main');
+    remote ??= run('for-each-ref', '--format=%(push:remotename)', 'refs/heads/main').trim() || 'origin';
+  }
+  if (line.moved && sources.length) return movedFirst();
+  for (const source of sources) {
+    const commit = source.startsWith('-') ? '' : resolve(`${source}^{commit}`);
+    if (!/^[0-9a-f]{40,64}$/.test(commit)) throw new Unread('source');
+    if (!holdsSuite(commit)) continue;
+    const base = resolve(`refs/remotes/${remote}/main^{commit}`);
+    if (!base) throw new Unread('base');
+    const files = run('diff', '--name-only', '--no-renames', '--no-relative', '-z', base, commit, '--').split('\0').filter(Boolean);
+    if (!files.every(isDocsOrConfig) && !proven(commit)) return commit;
+  }
+  return null;
+}
+
+// One reading of the line: { commit } for the first push to main with no proof, { why } when a push cannot be read, else null.
+function suiteReading(parsed, cwd, end, isDocsOrConfig) {
+  // with no folder in the hook input, only an absolute one named by the line is known
+  const shellOf = shellStates({ folder: normalizePath(cwd || os.tmpdir()), lost: !cwd });
+  const line = { cwd, moved: false, switched: false };
+  let why;
+  for (const c of parsed.commands) {
+    const { state, moves } = shellOf(c);
+    if (CHDIR.has(c.name)) {
+      followCd(c, state, moves);
+      continue;
+    }
+    try {
+      if (c.unreadable && mentions(c.argv) && c.argv.some((a) => /\bpush\b/.test(a))) throw new Unread('push');
+      if (c.name !== 'git') continue;
+      const { sub, rest } = gitArgs(c.argv);
+      if (sub === undefined) continue;
+      const at = c.argv.length - rest.length - 1;
+      if (!readable(c, at) || pushAliases(c, at).length) throw new Unread('push');
+      if (MOVES.has(sub)) line.moved = true;
+      else if ((sub === 'checkout' || sub === 'switch') && switchedTo(c, at) !== undefined) line.switched = true;
+      if (sub !== 'push') continue;
+      if (c.wsl) throw new Unread('wsl');
+      const target = toMain(c, at);
+      const commit = target && unproven(c, at, state, target, line, end, isDocsOrConfig);
+      if (commit) return { commit };
+    } catch (e) { why ??= e instanceof Unread ? e.why : 'git'; }
+  }
+  return why ? { why } : null;
+}
+
+const unread = (why) => ({ verdict: 'info', reason: UNREAD[why] });
+
+// Every reading of the line: a deny for a commit with no proof, over an info line, over null. Nothing leaves it: an error that
+// reached the core would block the push, and this rule only records.
+async function suiteFinding(ctx) {
+  try {
+    if (workerDecision(ctx)?.check.decision === 'deny') return null;
+    const { hits, readings, state } = read(ctx);
+    if (!['push', 'force-push', 'unreadable'].some((rule) => hits.has(rule))) return null;
+    const { isDocsOrConfig } = await import('../../tools/risk-tier/risk-tier.mjs'); // loaded here, so that a failure stays in this rule
+    const { cwd } = ctx.input;
+    // a push state check that ran out of time already showed that git does not answer here
+    const end = state === 'timeout' ? 0 : Math.min(Date.now() + suiteCapMs(), ctx.deadline - 1000);
+    let why;
+    for (const parsed of readings) {
+      const found = suiteReading(parsed, typeof cwd === 'string' ? cwd : '', end, isDocsOrConfig);
+      if (found?.commit) {
+        return {
+          verdict: 'deny',
+          reason: SUITE_REASON,
+          once: found.commit,
+          recover: ctx.isMain
+            ? `run ${SUITE_COMMAND} on a clean tree at the commit you push; or ask the owner, and with their agreement the main thread may start the command with the line # kaizen-allow suite: "<the owner's words>", their own words in quotes.`
+            : `a subagent never publishes: ask the orchestrator, who runs ${SUITE_COMMAND} and pushes.`,
+        };
+      }
+      why ??= found?.why;
+    }
+    return why ? unread(why) : null;
+  } catch { return unread('error'); }
+}
 
 // Worker panes (see hooks/lib/worker-role.mjs) may run only one read-only git or gh command per line. The rule is critical: it denies
 // before the allowlist and the hatch, in every mode, for every caller, and logs every decision. It never grants anything: a line it
@@ -540,7 +739,10 @@ const localMergeRule = {
   },
 };
 
-const rules = [workerRule, ...Object.entries(REASONS).map(([name, reason]) => ({
+// Before the rule push in the list, so that it is judged also when that one stops the line.
+const suiteRule = { name: 'suite', recordsFirst: true, hatchValid: ownerQuote, check: suiteFinding };
+
+const rules = [workerRule, suiteRule, ...Object.entries(REASONS).map(([name, reason]) => ({
   name,
   hatchValid: HATCH[name] ?? ownerQuote,
   check: (ctx) => unlessDenied(ctx, () => {

@@ -38,7 +38,8 @@
     "publish-guard": {
       "mode": "enforce",
       "rules": {
-        "local-merge": "log"
+        "local-merge": "log",
+        "suite": "log"
       }
     },
     "quota-guard": {

@@ -823,3 +823,360 @@ test('S8 the info verdicts stay as they are for a file inside the scratch folder
   info(call({ scratch, file, brief: B('Surface root: some/relative', 'Surface: f.txt') }), /ambiguous Surface root/);
   info(call({ scratch, toolInput: {}, brief: briefWith(repo, 'in.txt') }), /could not check/);
 });
+
+// ---- rules of an edit of the main thread ----
+
+for (const k of ['KAIZEN_ROLE', 'KAIZEN_PANE', 'CLAUDE_CONFIG_DIR']) delete process.env[k]; // a test run inside a worker pane must not turn these rules off
+
+const row = (type, content) => JSON.stringify({ type, message: { role: type, content } });
+const typed = (text) => row('user', text);
+const say = (text) => row('assistant', [{ type: 'text', text }]);
+const called = (file, name = 'Edit') => row('assistant', [{ type: 'tool_use', id: `t${++n}`, name, input: { file_path: file } }]);
+const edited = (file, name) => { const use = called(file, name); return [use, row('user', [{ type: 'tool_result', tool_use_id: JSON.parse(use).message.content[0].id, content: 'ok' }])]; };
+const repository = () => { const d = folder('git'); fs.mkdirSync(path.join(d, '.git')); return d; };
+// Whether a folder above the temp folder holds .git: then no fixture folder of this file is outside a repository.
+const tempInRepo = (() => {
+  for (let dir = root; ; dir = path.dirname(dir)) {
+    if (fs.existsSync(path.join(dir, '.git'))) return true;
+    if (path.dirname(dir) === dir) return false;
+  }
+})();
+
+// Preloaded in a guard process: the clock stands still and jumps CLOCK_JUMP ms once session.held.jsonl has been read.
+const clock = path.join(root, 'clock.cjs');
+put(clock, `const fs = require('node:fs');
+const base = Date.now();
+let jump = 0;
+Date.now = () => base + jump;
+performance.now = () => 0;
+const read = fs.readFileSync;
+fs.readFileSync = function (file, ...rest) {
+  const out = read.call(this, file, ...rest);
+  if (typeof file === 'string' && file.endsWith('session.held.jsonl')) jump = Number(process.env.CLOCK_JUMP);
+  return out;
+};
+`);
+
+// Preloaded in a guard process: a file-system call on a path of another host, a pipe or a device, or on a path named
+// never-opened, is written to STUB_LOG and answered ENOENT without being made.
+const stub = path.join(root, 'stub.cjs');
+put(stub, String.raw`const fs = require('node:fs');
+const append = fs.appendFileSync;
+const held = (p) => typeof p === 'string' && (p.includes('never-opened') || (/^[\\/]{2}/.test(p) && !/^[\\/]{2}wsl(\.localhost|\$)[\\/](?!pipe)/i.test(p)));
+const wrap = (of, name) => {
+  const real = of[name];
+  of[name] = Object.assign(function (p, ...rest) {
+    if (!held(p)) return real.call(this, p, ...rest);
+    append(process.env.STUB_LOG, name + ' ' + p + '\n');
+    if (name === 'existsSync') return false;
+    throw Object.assign(new Error('stub'), { code: 'ENOENT' });
+  }, real);
+};
+wrap(fs.realpathSync, 'native');
+const { native } = fs.realpathSync;
+for (const name of ['realpathSync', 'statSync', 'lstatSync', 'readlinkSync', 'openSync', 'readFileSync', 'existsSync']) wrap(fs, name);
+fs.realpathSync.native = native;
+`);
+
+// One edit of the main thread. `lines` is what its transcript holds so far; a fresh guard home and session unless given.
+function mainEdit({ file, lines = [], session = `m${++n}`, home, transcript, items, scratch, env, extra, script = guard } = {}) {
+  home ??= fs.mkdtempSync(path.join(root, 'home-'));
+  const main = transcript ?? path.join(folder('proj'), `${session}.jsonl`);
+  if (transcript === undefined) put(main, `${lines.flat(Infinity).join('\n')}\n`);
+  const input = { hook_event_name: 'PreToolUse', session_id: session, transcript_path: main, cwd: root, tool_name: 'Edit', tool_input: { file_path: file }, ...(scratch ? { scratchpad_dir: scratch } : {}), ...extra };
+  const r = spawnSync(process.execPath, [script], { input: JSON.stringify(input), encoding: 'utf8', env: { ...process.env, KAIZEN_ITEMS_ROOT: items ?? path.join(root, 'no-items'), KAIZEN_GUARD_HOME: home, ...env } });
+  return { ...r, home, log: readLog(home), decision: r.stdout ? JSON.parse(r.stdout).hookSpecificOutput : null };
+}
+// The decision lines of an edit that was let go.
+const lines = (r) => { ok(r); assert.equal(r.stdout, ''); return r.log.map((l) => `${l.rule} ${l.verdict}`); };
+
+test('main thread: an edit in a repository with no lane line, or after Answer, is recorded as lane once per session', () => {
+  const repo = repository();
+  const file = path.join(repo, 'src', 'a.js');
+  const earlier = edited(path.join(repo, 'notes.md'));
+  const home = fs.mkdtempSync(path.join(root, 'home-'));
+  const first = mainEdit({ home, session: 'once', file, lines: [typed('fix it'), earlier] });
+  assert.deepEqual(lines(first), ['lane would-deny']);
+  assert.match(first.log[0].reason, /no lane line/);
+  assert.equal(first.log[0].guard, 'surface-guard');
+  assert.deepEqual(lines(mainEdit({ home, session: 'once', file, lines: [typed('fix it'), earlier] })), ['lane would-deny'], 'no second line');
+  const answer = mainEdit({ file, lines: [say('Kaizen: Change'), say('Kaizen: Answer'), earlier] });
+  assert.deepEqual(lines(answer), ['lane would-deny']);
+  assert.match(answer.log[0].reason, /says Answer/);
+});
+
+test('main thread: a Change or Item line, a first edit and an edit older than the lane line are not asked for a lane', () => {
+  const repo = repository();
+  const file = path.join(repo, 'notes.md');
+  const earlier = edited(path.join(repo, 'other.md'));
+  for (const [label, held] of [
+    ['Change', [say('Kaizen: Change'), earlier]],
+    ['Item', [say('Kaizen: Item'), earlier]],
+    ['the first edit of the session', [typed('fix it')]],
+    ['an earlier edit with no result yet', [called(path.join(repo, 'other.md'))]],
+    ['only a read before it', [edited(path.join(repo, 'other.md'), 'Read')]],
+    ['the only edit is older than the Answer line', [earlier, say('Kaizen: Answer')]],
+  ]) assert.deepEqual(lines(mainEdit({ file, lines: held })), [], label);
+});
+
+test('main thread: lane judges a file of a repository or of an item, never another file or one of the scratch folder', () => {
+  const items = folder('items');
+  const item = path.join(items, '001 - Sample');
+  const worktree = folder('tree');
+  put(path.join(worktree, '.git'), 'gitdir: elsewhere\n');
+  const held = [edited(path.join(item, 'TODO.md'))];
+  assert.deepEqual(lines(mainEdit({ items, file: path.join(item, 'notes.md'), lines: held })), ['lane would-deny'], 'an item');
+  assert.deepEqual(lines(mainEdit({ file: path.join(worktree, 'deep', 'a.md'), lines: held })), ['lane would-deny'], 'a .git file');
+  if (!tempInRepo) assert.deepEqual(lines(mainEdit({ items, file: path.join(folder('plain'), 'notes.md'), lines: held })), [], 'neither');
+  const scratch = repository();
+  assert.deepEqual(lines(mainEdit({ scratch, file: path.join(scratch, 'x.js'), lines: held })), [], 'scratch');
+});
+
+test('main thread: in the Item lane a code edit after an earlier code edit is recorded as main-code once per session', () => {
+  const repo = repository();
+  const home = fs.mkdtempSync(path.join(root, 'home-'));
+  const held = [typed('build it'), say('Kaizen: Item'), edited(path.join(repo, 'src', 'a.js'), 'Write')];
+  const file = path.join(repo, 'src', 'b.js');
+  const first = mainEdit({ home, session: 'item', file, lines: held });
+  assert.deepEqual(lines(first), ['main-code would-deny']);
+  assert.match(first.log[0].reason, /worker/);
+  assert.deepEqual(lines(mainEdit({ home, session: 'item', file, lines: held })), ['main-code would-deny'], 'no second line');
+  const plain = folder('plain');
+  if (!tempInRepo) assert.deepEqual(lines(mainEdit({ file: path.join(plain, 'b.mjs'), lines: [say('Kaizen: Item'), edited(path.join(plain, 'a.mjs'))] })), [], 'code outside a repository');
+});
+
+test('main thread: main-code is quiet for docs, config, the scratch folder, a first code edit and another lane', () => {
+  const repo = repository();
+  const scratch = folder('scratch');
+  const code = path.join(repo, 'a.js');
+  const item = [say('Kaizen: Item'), edited(code)];
+  for (const [label, file, held] of [
+    ['a board', path.join(repo, 'STATUS.md'), item],
+    ['a config file', path.join(repo, 'settings.json'), item],
+    ['a scratch file', path.join(scratch, 'probe.js'), item],
+    ['the earlier edits were docs', code, [say('Kaizen: Item'), edited(path.join(repo, 'TODO.md'))]],
+    ['the earlier edit was in the scratch folder', code, [say('Kaizen: Item'), edited(path.join(scratch, 'probe.js'))]],
+    ['the first edit', code, [say('Kaizen: Item')]],
+    ['the Change lane', code, [say('Kaizen: Change'), edited(code)]],
+  ]) assert.deepEqual(lines(mainEdit({ scratch, file, lines: held })), [], label);
+});
+
+test('main thread: a subagent and a worker pane are not judged, and a session launched as a worker is not asked main-code', () => {
+  const repo = repository();
+  const file = path.join(repo, 'b.js');
+  const noLane = [edited(path.join(repo, 'a.js'))];
+  const item = [say('Kaizen: Item'), edited(path.join(repo, 'a.js'))];
+  for (const held of [noLane, item]) {
+    assert.deepEqual(lines(mainEdit({ file, lines: held, extra: { agent_id: 'a1', agent_type: 'general-purpose' } })), [], 'a subagent');
+    assert.deepEqual(lines(mainEdit({ file, lines: held, env: { KAIZEN_ROLE: 'worker' } })), [], 'a worker pane');
+  }
+  const brief = typed('<system-reminder>rules</system-reminder>\nYou are the worker; I am the hub.');
+  assert.deepEqual(lines(mainEdit({ file, lines: [brief, item] })), [], 'main-code of a sub chat');
+  assert.deepEqual(lines(mainEdit({ file, lines: [brief, noLane] })), [], 'lane of a sub chat');
+  assert.deepEqual(lines(mainEdit({ file, lines: [typed('tell me what "You are the worker" means'), item] })), ['main-code would-deny']);
+});
+
+test('main thread: a transcript that cannot be read is one info line and the edit goes on', () => {
+  const repo = repository();
+  for (const transcript of [folder('not-a-file'), path.join(root, 'no-such.jsonl')]) {
+    const r = mainEdit({ file: path.join(repo, 'a.js'), transcript });
+    assert.deepEqual(lines(r), ['lane info']);
+    assert.equal(r.log[0].reason, 'the rules of an edit of the main thread do not judge this one: transcript');
+  }
+});
+
+test('main thread: an entry that sets a rule to enforce blocks the edit and says what to do', () => {
+  const repo = repository();
+  const file = path.join(repo, 'b.js');
+  const enforced = (rule, held) => {
+    const home = fs.mkdtempSync(path.join(root, 'home-'));
+    put(path.join(home, 'guards.json'), JSON.stringify({ guards: { 'surface-guard': { mode: 'log', rules: { [rule]: 'enforce' } } } }));
+    const r = mainEdit({ home, file, lines: held });
+    ok(r);
+    assert.equal(r.decision?.permissionDecision, 'deny', rule);
+    return r.decision.permissionDecisionReason;
+  };
+  assert.match(enforced('lane', [edited(path.join(repo, 'a.js'))]), /Recover: say `Kaizen: Change` or `Kaizen: Item` before the edit\./);
+  assert.match(enforced('main-code', [say('Kaizen: Item'), edited(path.join(repo, 'a.js'))]), /Recover: brief a worker/);
+  assert.match(enforced('lane', [edited(path.join(repo, 'a.js'))]), /in a message before the one that edits/);
+});
+
+test('main thread: code outside a repository and an item is not asked by either rule, nor is a folder beside the items root', { skip: tempInRepo }, () => {
+  const plain = folder('plain');
+  const held = edited(path.join(plain, 'a.js'));
+  assert.deepEqual(lines(mainEdit({ file: path.join(plain, 'b.js'), lines: [held] })), [], 'lane');
+  assert.deepEqual(lines(mainEdit({ file: path.join(plain, 'b.mjs'), lines: [say('Kaizen: Item'), held] })), [], 'main-code');
+  const items = folder('items');
+  assert.deepEqual(lines(mainEdit({ items, file: path.join(`${items}-old`, 'b.js'), lines: [held] })), [], 'sibling');
+});
+
+test('main thread: main-code asks only in the Item lane, not with no lane or after Answer', () => {
+  const repo = repository();
+  const held = edited(path.join(repo, 'a.js'));
+  for (const said of [[], [say('Kaizen: Answer')]]) assert.deepEqual(lines(mainEdit({ file: path.join(repo, 'b.js'), lines: [said, held] })), ['lane would-deny']);
+});
+
+test('main thread: one earlier code edit among docs edits is enough for main-code', () => {
+  const repo = repository();
+  const [doc, code] = [path.join(repo, 'TODO.md'), path.join(repo, 'a.js')];
+  for (const order of [[doc, code], [code, doc]]) assert.deepEqual(lines(mainEdit({ file: code, lines: [say('Kaizen: Item'), order.map((f) => edited(f))] })), ['main-code would-deny']);
+});
+
+test('main thread: package.json is code', () => {
+  const repo = repository();
+  assert.deepEqual(lines(mainEdit({ file: path.join(repo, 'package.json'), lines: [say('Kaizen: Item'), edited(path.join(repo, 'a.js'))] })), ['main-code would-deny']);
+});
+
+test('main thread: a notebook is judged by its notebook_path', () => {
+  const repo = repository();
+  const use = row('assistant', [{ type: 'tool_use', id: 'nb', name: 'NotebookEdit', input: { notebook_path: path.join(repo, 'a.ipynb') } }]);
+  const held = [use, row('user', [{ type: 'tool_result', tool_use_id: 'nb', content: 'ok' }])];
+  const extra = { tool_name: 'NotebookEdit', tool_input: { notebook_path: path.join(repo, 'b.ipynb') } };
+  assert.deepEqual(lines(mainEdit({ lines: held, extra })), ['lane would-deny']);
+  assert.deepEqual(lines(mainEdit({ lines: [say('Kaizen: Item'), held], extra })), ['main-code would-deny']);
+});
+
+test('main thread: a relative path and a linked folder lead to the repository they are in', () => {
+  const repo = repository();
+  assert.deepEqual(lines(mainEdit({ lines: [edited('a.js')], extra: { cwd: repo, tool_input: { file_path: 'b.js' } } })), ['lane would-deny'], 'relative');
+  const link = path.join(folder('links'), 'l');
+  put(path.join(repo, 'src', 'a.js'), '');
+  fs.symlinkSync(path.join(repo, 'src'), link, 'junction'); // the folders above the link hold no .git
+  assert.deepEqual(lines(mainEdit({ file: path.join(link, 'b.js'), lines: [edited(path.join(repo, 'a.js'))] })), ['lane would-deny'], 'link');
+});
+
+test('main thread: another tool, a call with no path and one with no transcript are not judged', () => {
+  const repo = repository();
+  const file = path.join(repo, 'b.js');
+  const held = [edited(path.join(repo, 'a.js'))];
+  for (const [label, extra] of [['Read', { tool_name: 'Read' }], ['no path', { tool_input: {} }], ['no transcript', { transcript_path: undefined }]]) {
+    assert.deepEqual(lines(mainEdit({ file, lines: held, extra })), [], label);
+  }
+});
+
+test('main thread: entries copied from another session are not read', () => {
+  const repo = repository();
+  const file = path.join(repo, 'b.js');
+  const alien = (rows) => rows.flat(Infinity).map((l) => JSON.stringify({ ...JSON.parse(l), sessionId: 'another' }));
+  assert.deepEqual(lines(mainEdit({ file, lines: alien([edited(path.join(repo, 'a.js'))]) })), []);
+  assert.deepEqual(lines(mainEdit({ file, lines: [alien([say('Kaizen: Item')]), edited(path.join(repo, 'a.js'))] })), ['lane would-deny']);
+});
+
+test('main thread: a note outside a repository needs no transcript, so an unreadable one says nothing', { skip: tempInRepo }, () => {
+  assert.deepEqual(lines(mainEdit({ file: path.join(folder('plain'), 'notes.md'), transcript: root })), []);
+});
+
+test('main thread: an allowlist entry matches the real path of the edited file, for each rule', () => {
+  const repo = repository();
+  for (const [rule, said] of [['lane', []], ['main-code', [say('Kaizen: Item')]]]) {
+    const home = fs.mkdtempSync(path.join(root, 'home-'));
+    put(path.join(home, 'guards.json'), JSON.stringify({ guards: {}, allow: [{ guard: 'surface-guard', rule, match: 'generated\\.js$', reason: 'made by a tool' }] }));
+    assert.deepEqual(lines(mainEdit({ home, file: path.join(repo, 'generated.js'), lines: [said, edited(path.join(repo, 'a.js'))] })), [`${rule} allow`]);
+  }
+});
+
+test('main thread: a read past its 2 s, or past a second before the budget, is one info line that says time', () => {
+  const repo = repository();
+  const file = path.join(repo, 'b.js');
+  const transcript = path.join(folder('slow'), 'session.held.jsonl');
+  put(transcript, `${edited(path.join(repo, 'a.js')).join('\n')}\n`);
+  const env = (jump, more = {}) => ({ NODE_OPTIONS: `--require "${fwd(clock)}"`, CLOCK_JUMP: String(jump), ...more });
+  assert.deepEqual(lines(mainEdit({ file, transcript, env: env(1000) })), ['lane would-deny'], 'in time');
+  for (const [label, held] of [['over 2 s', env(2500)], ['near the budget', env(1950, { KAIZEN_GUARD_TEST: '1', KAIZEN_GUARD_BUDGET_MS: '2900' })]]) {
+    const r = mainEdit({ file, transcript, env: held });
+    assert.deepEqual(lines(r), ['lane info'], label);
+    assert.match(r.log[0].reason, /: time$/, label);
+  }
+});
+
+test('main thread: an enforce mode of the guard leaves both rules in log', () => {
+  const repo = repository();
+  for (const [rule, said] of [['lane', []], ['main-code', [say('Kaizen: Item')]]]) {
+    const home = fs.mkdtempSync(path.join(root, 'home-'));
+    put(path.join(home, 'guards.json'), JSON.stringify({ guards: { 'surface-guard': { mode: 'enforce' } } }));
+    assert.deepEqual(lines(mainEdit({ home, file: path.join(repo, 'b.js'), lines: [said, edited(path.join(repo, 'a.js'))] })), [`${rule} would-deny`]);
+  }
+});
+
+// One edit of the main thread under the stub: `opened` is what the guard tried to open of the paths the stub holds.
+const watched = (opts) => {
+  const log = path.join(folder('stub'), 'opened.txt');
+  const r = mainEdit({ ...opts, env: { NODE_OPTIONS: `--require "${fwd(stub)}"`, STUB_LOG: log } });
+  return { r, opened: fs.existsSync(log) ? fs.readFileSync(log, 'utf8') : '' };
+};
+const HOST = '\\\\203.0.113.9\\share\\x.js';
+const PIPE = '\\\\.\\pipe\\kz-none';
+
+test('main thread: an earlier edit is judged by the text of its path and never opened', { skip: process.platform !== 'win32' }, () => {
+  const repo = repository();
+  const held = [say('Kaizen: Item'), edited(path.join(repo, 'never-opened.md')), edited(PIPE), edited(HOST)];
+  const { r, opened } = watched({ file: path.join(repo, 'b.js'), lines: held });
+  assert.equal(opened, '');
+  assert.deepEqual(lines(r), ['main-code would-deny']);
+});
+
+test('main thread: an edit on another host, a pipe or a device opens nothing and is one info line', { skip: process.platform !== 'win32' }, () => {
+  for (const file of [HOST, fwd(HOST), PIPE, '\\\\?\\C:\\x.js']) {
+    const { r, opened } = watched({ file, lines: [edited('C:\\a.js')] });
+    assert.equal(opened, '', file);
+    assert.deepEqual(lines(r), ['lane info'], file);
+    assert.match(r.log[0].reason, /: path$/, file);
+  }
+  const repo = repository();
+  const scratch = folder('scratch');
+  const away = '\\\\203.0.113.9\\share\\work';
+  for (const [label, extra] of [['cwd', { cwd: away, scratchpad_dir: scratch }], ['cwd that is a pipe', { cwd: PIPE, scratchpad_dir: scratch }], ['scratch folder', { scratchpad_dir: away }]]) {
+    const { r, opened } = watched({ file: path.join(repo, 'b.js'), lines: [edited(path.join(repo, 'a.js'))], extra });
+    assert.equal(opened, '', label);
+    assert.deepEqual(lines(r), ['lane info'], label);
+    assert.match(r.log[0].reason, /: path$/, label);
+  }
+});
+
+test('main thread: a transcript on another host or a pipe is not opened', { skip: process.platform !== 'win32' }, () => {
+  const file = path.join(repository(), 'a.js');
+  for (const transcript of ['\\\\203.0.113.9\\share\\t.jsonl', PIPE]) {
+    const { r, opened } = watched({ file, transcript });
+    assert.equal(opened, '', transcript);
+    assert.deepEqual(lines(r), ['lane info'], transcript);
+    assert.match(r.log[0].reason, /: transcript$/, transcript);
+  }
+});
+
+test('main thread: the items root is not opened for a file of another place', { skip: process.platform !== 'win32' }, () => {
+  const { r, opened } = watched({ file: path.join(folder('plain'), 'a.js'), items: '\\\\203.0.113.9\\items' });
+  assert.equal(opened, '');
+  assert.deepEqual(lines(r), []);
+});
+
+test('main thread: when the risk tier cannot be loaded the info line says so', () => {
+  const hooks = path.join(folder('no-tools'), 'hooks');
+  for (const name of ['lib', 'surface-guard']) fs.cpSync(path.join(path.dirname(guard), '..', name), path.join(hooks, name), { recursive: true });
+  const repo = repository();
+  const script = path.join(hooks, 'surface-guard', 'surface-guard.mjs');
+  const r = mainEdit({ script, file: path.join(repo, 'b.js'), lines: [say('Kaizen: Item'), edited(path.join(repo, 'a.js'))] });
+  assert.deepEqual(lines(r), ['lane info']);
+  assert.match(r.log[0].reason, /: risk tier$/);
+});
+
+test('main thread: an edit of the scratch folder, or one that failed, is no earlier edit', () => {
+  const repo = repository();
+  const scratch = folder('scratch');
+  const file = path.join(repo, 'b.js');
+  const use = called(path.join(repo, 'a.js'));
+  const failed = [use, row('user', [{ type: 'tool_result', tool_use_id: JSON.parse(use).message.content[0].id, is_error: true, content: 'no' }])];
+  for (const held of [edited(path.join(scratch, 'p.js')), failed]) {
+    assert.deepEqual(lines(mainEdit({ scratch, file, lines: [held] })), []);
+    assert.deepEqual(lines(mainEdit({ scratch, file, lines: [say('Kaizen: Item'), held] })), []);
+  }
+});
+
+test('main thread: a session whose brief names it a worker is judged by neither rule, and a quoted phrase is no brief', () => {
+  const repo = repository();
+  const file = path.join(repo, 'b.js');
+  const held = edited(path.join(repo, 'a.js'));
+  for (const text of ['Task 7. You are the worker; report to the hub.', 'Task: you are a worker session', 'The hub orchestrates; you are a worker sub chat.']) {
+    for (const said of [[], [say('Kaizen: Item')]]) assert.deepEqual(lines(mainEdit({ file, lines: [typed(text), said, held] })), [], text);
+  }
+  assert.deepEqual(lines(mainEdit({ file, lines: [typed('explain `You are a worker` to me'), held] })), ['lane would-deny']);
+});

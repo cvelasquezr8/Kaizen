@@ -219,7 +219,7 @@
       "name": "Estimación por historial",
       "area": "Estimación",
       "kind": "B",
-      "state": "extend",
+      "state": "records",
       "wave": 3,
       "due": "a plan is approved",
       "quiet": "a Change (short plan)",
@@ -234,13 +234,15 @@
       "name": "Estimación del plan",
       "area": "Estimación",
       "kind": "B",
-      "state": "build",
+      "state": "records",
       "wave": 3,
       "due": "the first worker of a task starts",
       "quiet": "an agent with no task tag",
       "proof": "a task row with minutes in the ledger",
       "forcedBy": "the Agent hook reads the [Tn] tag and denies",
-      "components": []
+      "components": [
+        "hook:quota-guard"
+      ]
     },
     "F18": {
       "name": "Estimado contra real",
@@ -260,13 +262,14 @@
       "name": "Orden de las tareas",
       "area": "Estimación",
       "kind": "B",
-      "state": "build",
+      "state": "records",
       "wave": 3,
       "due": "a plan with three or more open tasks is approved",
       "quiet": "a plan with one or two tasks",
       "proof": "the waves output saved beside the plan",
       "forcedBy": "approve-work runs it and saves it",
       "components": [
+        "tool:approve-work",
         "tool:waves"
       ]
     },
@@ -274,25 +277,28 @@
       "name": "Tres carriles",
       "area": "Planificación",
       "kind": "B",
-      "state": "build",
+      "state": "records",
       "wave": 3,
       "due": "the first file edit or commit of a session",
       "quiet": "a session that only reads",
       "proof": "a `Kaizen: <lane>` line before it",
       "forcedBy": "edit hook names the missing line",
-      "components": []
+      "components": [
+        "hook:surface-guard"
+      ]
     },
     "F21": {
       "name": "Investigación previa",
       "area": "Planificación",
       "kind": "B",
-      "state": "extend",
+      "state": "records",
       "wave": 3,
       "due": "an Item plan is approved",
       "quiet": "a Change",
       "proof": "brief and gap register, with no open blocking gap",
       "forcedBy": "plan-lint gate inside approve-work",
       "components": [
+        "tool:approve-work",
         "skill:discovery",
         "tool:plan-lint",
         "agent:web-researcher",
@@ -303,13 +309,14 @@
       "name": "Entrevista de planificación",
       "area": "Planificación",
       "kind": "B",
-      "state": "extend",
+      "state": "records",
       "wave": 3,
       "due": "an Item plan is approved",
       "quiet": "a Change",
       "proof": "the owner answers quoted in the plan",
       "forcedBy": "plan-lint gate inside approve-work",
       "components": [
+        "tool:approve-work",
         "skill:grilling"
       ]
     },
@@ -317,13 +324,14 @@
       "name": "Juez del plan",
       "area": "Planificación",
       "kind": "B",
-      "state": "extend",
+      "state": "records",
       "wave": 3,
       "due": "a medium or high plan is approved",
       "quiet": "a low plan",
       "proof": "the judge record and its recheck",
       "forcedBy": "plan-lint gate inside approve-work",
       "components": [
+        "tool:approve-work",
         "tool:plan-lint"
       ]
     },
@@ -331,7 +339,7 @@
       "name": "Revisión del plan",
       "area": "Planificación",
       "kind": "B",
-      "state": "extend",
+      "state": "records",
       "wave": 3,
       "due": "any plan is approved",
       "quiet": "a note that is not a plan",
@@ -347,13 +355,14 @@
       "name": "Desafío de decisiones",
       "area": "Planificación",
       "kind": "B",
-      "state": "extend",
+      "state": "records",
       "wave": 3,
       "due": "a task is flagged irreversible or an enforce switch",
       "quiet": "a reversible task",
       "proof": "challenge record that ends in PROCEED",
       "forcedBy": "the Agent hook denies the worker of that task",
       "components": [
+        "hook:quota-guard",
         "skill:decision-challenge"
       ]
     },
@@ -388,15 +397,15 @@
       "name": "Agente que programa aparte",
       "area": "Construcción",
       "kind": "H",
-      "state": "extend",
+      "state": "records",
       "wave": 3,
       "due": "the main thread edits code in an Item",
       "quiet": "docs, boards and notes",
       "proof": "the edit comes from a worker",
       "forcedBy": "surface-guard also judges the main thread",
       "components": [
-        "agent:worker",
         "hook:surface-guard",
+        "agent:worker",
         "skill:executing-plans"
       ]
     },
@@ -551,13 +560,14 @@
       "name": "Paquete de evidencia",
       "area": "Auditoría",
       "kind": "B",
-      "state": "build",
+      "state": "records",
       "wave": 3,
       "due": "an auditor is about to start",
       "quiet": "a worker or a researcher",
       "proof": "its brief names a packet that exists",
       "forcedBy": "the Agent hook denies the auditor",
       "components": [
+        "hook:quota-guard",
         "tool:audit-packet"
       ]
     },
@@ -565,13 +575,14 @@
       "name": "Pruebas ocultas",
       "area": "Auditoría",
       "kind": "B",
-      "state": "extend",
+      "state": "records",
       "wave": 3,
       "due": "a high task with a runnable test is approved",
       "quiet": "a task that is not high",
       "proof": "a hidden test stored, or a written reason",
       "forcedBy": "plan-lint gate inside approve-work",
       "components": [
+        "tool:approve-work",
         "tool:judge",
         "hook:judge-tripwire"
       ]
@@ -609,13 +620,14 @@
       "name": "Suite completa",
       "area": "Auditoría",
       "kind": "B",
-      "state": "build",
+      "state": "records",
       "wave": 3,
       "due": "a push to main is about to run",
       "quiet": "a push of docs only",
       "proof": "a clean suite result for that exact commit",
       "forcedBy": "publish-guard reads the result",
       "components": [
+        "hook:publish-guard",
         "tool:suite",
         "check:check-brain-agnostic",
         "check:check-catalog",
@@ -746,13 +758,14 @@
       "name": "Varios agentes a la vez",
       "area": "Trabajo en paralelo",
       "kind": "B",
-      "state": "extend",
+      "state": "records",
       "wave": 3,
       "due": "the waves output shows two or more tasks that can run together",
       "quiet": "a plan with one task at a time",
       "proof": "the chosen mode on record",
       "forcedBy": "approve-work proposes the mode to the owner",
       "components": [
+        "tool:approve-work",
         "skill:hub-worker",
         "skill:hub-paralelo",
         "skill:hub-orquestador",

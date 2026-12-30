@@ -8,6 +8,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { findColumns } from '../lib/board-rows.mjs';
 import { readiness } from '../lib/guard-report.mjs';
 import { sensitiveKind } from '../lib/path-policy.mjs';
+import { RULES as PLAN_RULES } from '../../tools/approve-work/plan-rules.mjs';
 import { shellWord, tierOf } from '../../tools/compliance/compliance.mjs';
 import { readLedger } from '../../tools/metrics/ledger.mjs';
 import { askRules, RULES } from './close-rules.mjs';
@@ -429,7 +430,8 @@ test('close rules: with the compliance step off, in a worker pane and with stop_
 test('close rules: an unknown rule name is ignored and named, and the list of close-check equals the names of the table', (t) => {
   const listed = JSON.parse(fs.readFileSync(path.join(repo, 'hooks', 'lib', 'hook-rules.json'), 'utf8'));
   assert.deepEqual(listed['close-check'], RULES.map((rule) => rule.name));
-  assert.deepEqual(Object.keys(listed), ['close-check', 'worker-report']);
+  assert.deepEqual(Object.keys(listed), ['close-check', 'worker-report', 'approve-work']);
+  assert.deepEqual(listed['approve-work'], PLAN_RULES.map((rule) => rule.name));
 
   const w = world(t);
   w.guards({ mode: 'log', rules: { 'no-such-rule': 'enforce' } });

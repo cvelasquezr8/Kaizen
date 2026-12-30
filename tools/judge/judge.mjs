@@ -96,6 +96,23 @@ export function storeInfo() {
   return { root, markers: fs.existsSync(f) ? fs.readFileSync(f, 'utf8').match(TOKEN) ?? [] : [] };
 }
 
+// Whether the store holds a hidden test for the task: yes or no and nothing else, so a caller never learns where it is.
+export function hasTest(item, task) {
+  try {
+    checkName('item', item);
+    checkName('task', task);
+  } catch {
+    return false; // a name that can never be put has no test
+  }
+  try {
+    const root = readRoot();
+    return root !== null && fs.readdirSync(path.join(root, item, task), { withFileTypes: true }).some((d) => d.isFile() && HIDDEN_FILE.test(d.name) && NAME.test(d.name));
+  } catch (e) {
+    if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return false;
+    throw new Refused(`the judge store cannot be read (${e.code ?? 'bad record'})`);
+  }
+}
+
 function init() {
   const existing = readRoot();
   if (existing && fs.existsSync(existing)) return console.log('already initialized; store unchanged');

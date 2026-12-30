@@ -85,7 +85,7 @@ function splitZ(buf) {
 }
 const isSensitive = (p) => sensitiveKind(p, { cwd: '/', real: false }) !== null;
 
-function isDocsOrConfig(p) {
+export function isDocsOrConfig(p) {
   const name = p.split('/').pop().toLowerCase();
   if (name === 'package.json' || name === 'package-lock.json' || name.endsWith('.lock') || /^tsconfig.*\.json$/.test(name)) return false;
   return DOC_EXTENSIONS.has(path.extname(name));

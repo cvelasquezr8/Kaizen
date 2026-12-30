@@ -6,11 +6,12 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { cells, plain, findColumns } from '../../hooks/lib/board-rows.mjs';
+import { planDigest } from './digest.mjs';
 import { gateText, proofsText } from './gate.mjs';
 import { scoreText, scoreVerdicts } from './score.mjs';
 
 const TASKS = /^##\s+(?:Tasks|Task table)\b/i;
-const USAGE = 'usage: node tools/plan-lint/plan-lint.mjs <file>... [--repo <dir>]... [--gate] [--proofs]\n       node tools/plan-lint/plan-lint.mjs --score <report> [--verdicts <verifier report>]\n       node tools/plan-lint/plan-lint.mjs --prove <out> --mutant "<what is broken>" -- "<command>"';
+const USAGE = 'usage: node tools/plan-lint/plan-lint.mjs <file>... [--repo <dir>]... [--gate] [--proofs]\n       node tools/plan-lint/plan-lint.mjs --digest <plan>\n       node tools/plan-lint/plan-lint.mjs --score <report> [--verdicts <verifier report>]\n       node tools/plan-lint/plan-lint.mjs --prove <out> --mutant "<what is broken>" -- "<command>"';
 
 // ---- text scanning ------------------------------------------------------------------------------------------------
 
@@ -361,14 +362,9 @@ function kindOf(text) {
   return findColumns(text) ? 'board' : 'notes';
 }
 
-function report(file, explicit, out, { gate, proofs }) {
-  let text;
-  try {
-    text = fs.readFileSync(file, 'utf8');
-  } catch {
-    out.push(`${file}: COULD NOT CHECK (missing; 0 findings; claims 0 holds, 0 stale, 0 unverifiable)`);
-    return 'COULD NOT CHECK';
-  }
+// What the command answers for the text of one file: { kind, status, why, lines, findings, claims }; `lines` are the finding and
+// stale-claim lines as printed, `findings` their count without the claims. With no `repos`, the repository of the file is read.
+export function checkText(text, file, { repos: explicit = [], gate = false, proofs = false } = {}) {
   const kind = kindOf(text);
   const repos = explicit.length ? explicit : [run(path.dirname(path.resolve(file)), ['rev-parse', '--show-toplevel'])?.trim()].filter(Boolean);
   const planOnly = kind === 'plan' ? [...(gate ? gateText(text, { file, repos }) : []), ...(proofs ? proofsText(text, { file, repos }) : [])] : [];
@@ -383,11 +379,37 @@ function report(file, explicit, out, { gate, proofs }) {
   const lines = [
     ...findings.map((f) => [f.line, `${file}:${f.line}: ${f.rule}: ${f.message}`]),
     ...stale.map((c) => [c.line, `${file}:${c.line}: stale: ${c.claim}: ${c.why}`]),
-  ].sort((a, b) => a[0] - b[0]);
-  for (const l of lines) out.push(l[1]);
+  ].sort((a, b) => a[0] - b[0]).map((l) => l[1]);
+  return { kind, status, why, lines, findings: findings.length, claims: { holds: count('holds'), stale: stale.length, unverifiable: count('unverifiable') } };
+}
+
+function report(file, explicit, out, { gate, proofs }) {
+  let text;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch {
+    out.push(`${file}: COULD NOT CHECK (missing; 0 findings; claims 0 holds, 0 stale, 0 unverifiable)`);
+    return 'COULD NOT CHECK';
+  }
+  const { kind, status, why, lines, findings, claims } = checkText(text, file, { repos: explicit, gate, proofs });
+  for (const l of lines) out.push(l); // a spread of a very long list overflows the stack
   if (status === 'COULD NOT CHECK') out.push(`${file}: could not check: ${why}`);
-  out.push(`${file}: ${status} (${kind}; ${findings.length} findings; claims ${count('holds')} holds, ${stale.length} stale, ${count('unverifiable')} unverifiable)`);
+  out.push(`${file}: ${status} (${kind}; ${findings} findings; claims ${claims.holds} holds, ${claims.stale} stale, ${claims.unverifiable} unverifiable)`);
   return status;
+}
+
+// Digest mode: the 64 hex digits of one plan and nothing else.
+function printDigest(file) {
+  let text;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch (e) {
+    console.error(`plan-lint: ${file}: cannot be read (${e.code ?? e.message})`);
+    return 3;
+  }
+  if (!parsePlan(text).table) { console.error(`plan-lint: ${file}: no task table, so it is no plan`); return 2; }
+  console.log(planDigest(text));
+  return 0;
 }
 
 // Score mode: one judge report and, optionally, the verifier report on its findings. Prints the plan-score lines and returns the score exit code.
@@ -441,16 +463,22 @@ export function main(argv) {
   const repos = [];
   let gate = false;
   let proofs = false;
+  let digest = false;
   let score = null;
   let verdicts = null;
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--repo' && argv[i + 1]) repos.push(argv[++i]);
     else if (argv[i] === '--gate') gate = true;
     else if (argv[i] === '--proofs') proofs = true;
+    else if (argv[i] === '--digest') digest = true;
     else if (argv[i] === '--score' && score === null && argv[i + 1] && !argv[i + 1].startsWith('--')) score = argv[++i];
     else if (argv[i] === '--verdicts' && verdicts === null && argv[i + 1] && !argv[i + 1].startsWith('--')) verdicts = argv[++i];
     else if (argv[i].startsWith('--')) { console.error(USAGE); return 2; }
     else files.push(argv[i]);
+  }
+  if (digest) {
+    if (argv.length !== 2 || files.length !== 1) { console.error(USAGE); return 2; } // one file and no other option
+    return printDigest(files[0]);
   }
   if (verdicts !== null && score === null) { console.error(USAGE); return 2; }
   if (score !== null) {
