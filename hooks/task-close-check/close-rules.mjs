@@ -86,21 +86,41 @@ function tddCommand({ id, dir }) {
 const DELIVERY_TYPES = ['product feature', 'migration'];
 const DOCUMENTS = ['technical.md', 'business.md'];
 
-// When each delivery task of the ledger began: the time of its first task row.
-function deliveryStarts(ledger) {
-  const starts = new Map();
-  for (const x of ledger) {
-    if (x.kind === 'task' && DELIVERY_TYPES.includes(x.type) && !starts.has(x.task)) starts.set(x.task, Date.parse(x.time));
-  }
-  return starts;
+// Whether the task is a delivery, by the type of its latest task row, so that a corrected type counts both ways.
+const isDelivery = (ledger, id) => DELIVERY_TYPES.includes(ledger.findLast((x) => x.kind === 'task' && x.task === id)?.type);
+
+// When the task started: the time of its own first task row that was not written at its end; undefined with no such row.
+function startOf(ledger, id) {
+  const first = ledger.find((x) => x.kind === 'task' && x.task === id && !x.backfilled);
+  return first && Date.parse(first.time);
 }
 
-// Whether the folder, or one at any depth in it, holds both documents, each changed since then. A link is listed as neither
-// a folder nor a file, so none is followed.
-function holdsDocuments(folder, since) {
+// Whether the task was the last open one of its board: the latest row among the close rows not written afterwards and the
+// baseline rows that still saw open tasks names it; with no such row it is taken to be. Two limits are accepted: tasks closed
+// at one Stop with no close row are all taken for it, and when the last row ends dropped after a Stop saw it open, none is.
+function wasLastOpen(ledger, id) {
+  const tells = (x) => (x.kind === 'close' && !x.backfilled) || (x.kind === 'baseline' && Object.keys(x.open).length > 0);
+  const last = ledger.filter(tells).reduce((a, b) => (a && Date.parse(a.time) > Date.parse(b.time) ? a : b), undefined);
+  return !last || (last.kind === 'close' ? last.task === id : Object.hasOwn(last.open, id));
+}
+
+// The time of the latest pair of documents in the folder or at any depth in it, -Infinity with no pair: a pair is a folder
+// that holds both, as old as the older of the two. A link is listed as neither a folder nor a file, so none is followed.
+function latestPair(folder) {
   const entries = fs.readdirSync(folder, { withFileTypes: true });
-  return DOCUMENTS.every((name) => entries.some((e) => e.name === name && e.isFile() && fs.statSync(path.join(folder, name)).mtimeMs >= since))
-    || entries.some((e) => e.isDirectory() && holdsDocuments(path.join(folder, e.name), since));
+  const both = DOCUMENTS.every((name) => entries.some((e) => e.name === name && e.isFile()));
+  const here = both ? Math.min(...DOCUMENTS.map((name) => fs.statSync(path.join(folder, name)).mtimeMs)) : -Infinity;
+  return entries.reduce((latest, e) => (e.isDirectory() ? Math.max(latest, latestPair(path.join(folder, e.name))) : latest), here);
+}
+
+// One walk of docs/ for each item of a Stop, however many tasks ask: kept by the columns of its board, read anew each Stop.
+const pairs = new WeakMap();
+function latestPairOf({ dir, cols }) {
+  if (!pairs.has(cols)) {
+    const docs = fs.readdirSync(dir, { withFileTypes: true }).some((e) => e.name === 'docs' && e.isDirectory());
+    pairs.set(cols, docs ? latestPair(path.join(dir, 'docs')) : -Infinity);
+  }
+  return pairs.get(cols);
 }
 
 export const RULES = [
@@ -158,16 +178,16 @@ export const RULES = [
     name: 'docs-pair',
     serves: 'F65',
     // A delivery task, or the task that ended the last open row of a board that has delivered one.
-    due: ({ id, ledger, states }) => {
-      const starts = deliveryStarts(ledger);
-      return starts.has(id) || (starts.size > 0 && states.every((state) => state === 'done' || state === 'dropped'));
-    },
-    missing: ({ id, dir, ledger }) => {
-      const starts = deliveryStarts(ledger);
-      // The task that ended the board without a delivery of its own answers for the latest one.
-      const since = starts.get(id) ?? Math.max(...starts.values());
-      const docs = fs.readdirSync(dir, { withFileTypes: true }).some((e) => e.name === 'docs' && e.isDirectory());
-      return !(docs && holdsDocuments(path.join(dir, 'docs'), since)) && 'a technical.md with its business.md under docs/, changed since the task started';
+    due: ({ id, ledger, states }) => isDelivery(ledger, id)
+      || (states.every((state) => state === 'done' || state === 'dropped') && wasLastOpen(ledger, id)
+        && ledger.some((x) => x.kind === 'task' && isDelivery(ledger, x.task))),
+    missing: (task) => {
+      const what = 'a technical.md with its business.md under docs/, changed since the task started';
+      const latest = latestPairOf(task);
+      if (latest === -Infinity) return what;
+      // With no start known, a pair that is there is enough.
+      const since = startOf(task.ledger, task.id);
+      return since !== undefined && latest < since && `${what} at ${new Date(since).toISOString()}: the latest pair is of ${new Date(latest).toISOString()}`;
     },
     command: () => 'use the skill docs',
   },
@@ -255,12 +275,13 @@ function gitFoldersOf(runs, cwd) {
   return [...found];
 }
 
-// Whether the line ran a search of the memory fallback: a node command, not a text that only names one.
+// Whether the line ran a search of the memory fallback: a node command, not a text that only names one, and not one right
+// behind `||`, which may never have run.
 function searchesMemory({ command, tool }) {
   try {
-    return parse(command, shellOf(tool)).commands.some(({ name, argv }) => {
+    return parse(command, shellOf(tool)).commands.some(({ name, argv }, nth, all) => {
       const at = argv.findIndex((word, i) => i > 0 && !word.startsWith('-'));
-      return name === 'node' && at > 0 && /(?:^|[\\/])memory-fallback\.mjs$/.test(argv[at]) && argv[at + 1] === 'search';
+      return all[nth - 1]?.op !== '||' && name === 'node' && at > 0 && /(?:^|[\\/])memory-fallback\.mjs$/.test(argv[at]) && argv[at + 1] === 'search';
     });
   } catch {
     return false;

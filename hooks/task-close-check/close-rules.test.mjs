@@ -951,31 +951,42 @@ test('upkeep: board-start is quiet for a launch that only reads, one of another 
 });
 
 const SEARCH_COMMAND = 'call mem_search or mem_context for the item, or run the search command of tools/memory-fallback when the memory server is missing';
-const fallbackRun = (sub, tool = 'Bash') => answered(tool, { command: `node tools/memory-fallback/memory-fallback.mjs ${sub} --query export` });
+const searchLine = `task-close-check: ${reasonOf('F59', 'T1', 'a memory search')}: ${SEARCH_COMMAND}`;
+// Calls the tool accepts.
+const FALLBACK = 'node tools/memory-fallback/memory-fallback.mjs';
+const SEARCH = `${FALLBACK} search --project demo export`;
+const SAVE = `${FALLBACK} save --project demo --title export --type decision --content "the export"`;
+const shellRun = (command, tool = 'Bash') => answered(tool, { command });
 
 test('upkeep: memory-search names a task closed by a session with no memory search that answered', (t) => {
   const missing = named('memory-search', 'F59', 'a memory search');
-  // A save is no search, and neither is a search that ended in an error or one of another session.
+  // A save is no search, and neither is a search that ended in an error, one of another session or one that a shell only runs
+  // when the command before it fails.
   const others = [
     [],
     answered('mcp__engram__mem_search', { query: 'export' }, { failed: true }),
     answered('mcp__engram__mem_context', {}, { failed: true }),
-    fallbackRun('save'),
+    shellRun(SAVE),
+    shellRun(`true || ${SEARCH}`),
+    shellRun(`true || (${SEARCH})`),
     [toolUse('mcp__engram__mem_search', { query: 'export' }, { id: 'copy', ...COPIED }), toolResult('copy')],
   ];
   for (const calls of others) {
     const w = upkeep(t);
     assert.deepEqual(heard(w, 'memory-search', { calls: [...calls, ...w.closing(['T1'])] }), missing, calls.join());
   }
-  refusesWith(upkeep(t), 'memory-search', [`task-close-check: ${reasonOf('F59', 'T1', 'a memory search')}: ${SEARCH_COMMAND}`]);
+  refusesWith(upkeep(t), 'memory-search', [searchLine]);
 });
 
 test('upkeep: memory-search asks nothing after a search, a context call or a search of the memory fallback that answered', (t) => {
   const calls = [
     answered('mcp__engram__mem_search', { query: 'export' }),
     answered('mcp__engram__mem_context', {}),
-    fallbackRun('search'),
-    fallbackRun('search', 'PowerShell'),
+    shellRun(SEARCH),
+    shellRun(SEARCH, 'PowerShell'),
+    shellRun(`cd . && ${SEARCH}`),
+    shellRun(`${SEARCH} || true`),
+    shellRun(`${SEARCH} | head -5`),
   ];
   for (const search of calls) {
     const w = upkeep(t);
@@ -989,12 +1000,17 @@ test('upkeep: memory-search is quiet for a session that closed nothing', (t) => 
 });
 
 const delivery = (task = 'T1', time = '2020-06-01T00:00:00.000Z', type = 'product feature') => ({ kind: 'task', time, task, type });
+const toolTask = (task, time) => delivery(task, time, 'tool');
+// A row written at the end of a task: its time says nothing of the start.
+const late = (task, time) => ({ ...delivery(task, time), backfilled: 'yes' });
+const closeRow = (task, time, extra) => ({ kind: 'close', time, task, ...extra });
 const BEFORE = new Date('2019-06-01T00:00:00.000Z');
 const BETWEEN = new Date('2020-01-01T00:00:00.000Z');
 const AFTER = new Date('2021-01-01T00:00:00.000Z');
 const NO_PAIR = 'a technical.md with its business.md under docs/, changed since the task started';
-const noPair = named('docs-pair', 'F65', NO_PAIR);
-const docsRefusal = `task-close-check: ${reasonOf('F65', 'T1', NO_PAIR)}: use the skill docs`;
+const oldPair = (pair, start = delivery().time) => `${NO_PAIR} at ${start}: the latest pair is of ${pair.toISOString()}`;
+const asked = (what = NO_PAIR, task = 'T1') => [`docs-pair ${reasonOf('F65', task, what)}`];
+const docsRefusal = (what = NO_PAIR, task = 'T1') => `task-close-check: ${reasonOf('F65', task, what)}: use the skill docs`;
 const docsStep = (ids) => `close steps: ${ids}: docs: use the skill docs to write the technical and the business document of the topic.`;
 const WITHOUT_DOCS = SKILLS.filter((skill) => skill !== 'docs');
 // The documents of one folder of an item, each last changed at the time given.
@@ -1006,7 +1022,7 @@ function papers(dir, folder, changed = AFTER, names = ['technical.md', 'business
   }
 }
 
-test('upkeep: docs-pair names a delivery with no pair of documents, and the step docs is then not printed for that task', async (t) => {
+test('upkeep: docs-pair names a delivery and the last open task with no current pair, and leaves out the step docs only for a task it refuses', async (t) => {
   // In log mode the step is printed.
   const logged = upkeep(t, { rows: [row('T1'), row('T2')], ledger: [delivery(), delivery('T2', '2019-01-01T00:00:00.000Z', 'migration')] });
   papers(logged.dir, 'docs/auto/acme', BETWEEN);
@@ -1015,21 +1031,42 @@ test('upkeep: docs-pair names a delivery with no pair of documents, and the step
   ran(r);
   assert.equal(r.stderr, '');
   assert.deepEqual(JSON.parse(r.stdout).hookSpecificOutput.additionalContext.split('\n'), [docsStep('T1, T2')]);
-  assert.deepEqual(saidBy(logged, ['docs-pair']), noPair);
+  assert.deepEqual(saidBy(logged, ['docs-pair']), asked(oldPair(BETWEEN)));
 
   // In enforce mode the refusal stands for the step of its task, and T2, whose pair is there, keeps its step.
-  refusesWith(logged, 'docs-pair', [docsRefusal, docsStep('T2')], { calls: both, skills: WITHOUT_DOCS });
+  refusesWith(logged, 'docs-pair', [docsRefusal(oldPair(BETWEEN)), docsStep('T2')], { calls: both, skills: WITHOUT_DOCS });
 
   // The same id on the board of another item is another task, with its own step.
   const two = upkeep(t, { ledger: [delivery()] });
   const beta = two.item('002 - Beta', [row('T1')], [delivery()]);
   papers(beta, 'docs');
-  refusesWith(two, 'docs-pair', [docsRefusal, docsStep('T1')], { calls: [...two.closing(['T1']), ...two.closing(['T1'], beta)], skills: WITHOUT_DOCS });
+  refusesWith(two, 'docs-pair', [docsRefusal(), docsStep('T1')], { calls: [...two.closing(['T1']), ...two.closing(['T1'], beta)], skills: WITHOUT_DOCS });
 
-  // A migration is a delivery too, and so is the last open row of a board that has delivered one.
-  assert.deepEqual(heard(upkeep(t, { ledger: [delivery('T1', undefined, 'migration')] }), 'docs-pair'), noPair);
-  const last = upkeep(t, { rows: [row('T1'), row('T2', 'dropped')], ledger: [delivery('T1', undefined, 'tool'), delivery('T2')] });
-  assert.deepEqual(heard(last, 'docs-pair'), noPair);
+  // The refusal of another rule leaves the step.
+  refusesWith(upkeep(t, { ledger: [delivery()] }), 'memory-search', [searchLine, docsStep('T1')], { skills: WITHOUT_DOCS });
+
+  // A migration is a delivery too, also while another row is open, and so is a type that a later row corrected.
+  assert.deepEqual(heard(upkeep(t, { ledger: [delivery('T1', undefined, 'migration')] }), 'docs-pair'), asked());
+  assert.deepEqual(heard(upkeep(t, { rows: [row('T1'), row('T2', 'pending')], ledger: [delivery()] }), 'docs-pair'), asked());
+  assert.deepEqual(heard(upkeep(t, { rows: [row('T1'), row('T2', 'pending')], ledger: [toolTask('T1'), late('T1', '2021-01-01T00:00:00.000Z')] }), 'docs-pair'), asked());
+
+  // So is the last open row of a board that has delivered one.
+  assert.deepEqual(heard(upkeep(t, { rows: [row('T1'), row('T2', 'dropped')], ledger: [toolTask('T1'), delivery('T2')] }), 'docs-pair'), asked());
+
+  // Of several tasks closed, the latest close row names that one. A row written afterwards says nothing of when it closed.
+  const three = () => [row('T1'), row('T2'), row('T3')];
+  const closes = [closeRow('T2', '2020-08-01T00:00:00.000Z'), closeRow('T1', '2020-07-01T00:00:00.000Z'), closeRow('T3', '2020-09-01T00:00:00.000Z', { backfilled: 'yes' })];
+  const rows = upkeep(t, { rows: three(), ledger: [toolTask('T1'), toolTask('T2'), delivery('T3'), ...closes] });
+  assert.deepEqual(heard(rows, 'docs-pair', { calls: rows.closing(['T1', 'T2']) }), asked(NO_PAIR, 'T2'));
+
+  // With no close row the Stops tell it: each one saves which rows it saw open.
+  const stops = upkeep(t, { rows: [row('T1'), row('T2', 'pending')], ledger: [toolTask('T1'), toolTask('T2'), delivery('T3')] });
+  mute(stops, 'docs-pair');
+  boardFile(stops.dir, [row('T1'), row('T2')]);
+  const ended = { calls: stops.closing(['T1', 'T2']) };
+  refusesWith(stops, 'docs-pair', [docsRefusal(NO_PAIR, 'T2')], ended);
+  // The next Stop reads the row of the one before, which saw nothing open.
+  refusesWith(stops, 'docs-pair', [docsRefusal(NO_PAIR, 'T2')], ended);
 
   // The refusals are told apart from their lines, also on a Stop that cannot refuse.
   const w = upkeep(t, { ledger: [delivery()] });
@@ -1038,19 +1075,26 @@ test('upkeep: docs-pair names a delivery with no pair of documents, and the step
   assert.deepEqual(refused, [{ dir: w.dir, id: 'T1', rule: 'docs-pair' }]);
 });
 
-test('upkeep: docs-pair asks nothing of a delivery whose two documents were changed in one folder since it started', (t) => {
+test('upkeep: docs-pair asks nothing when a pair is as new as the start of the task, or when that start is not known and a pair exists', (t) => {
   const made = (write, options) => {
     const w = upkeep(t, { ledger: [delivery()], ...options });
     write(w.dir, w);
     return w;
   };
-  // Right under docs/, two folders down, and changed at the very start.
+  // Right under docs/, two folders down, changed at the very start, and beside an old pair.
   for (const folder of ['docs', 'docs/auto/acme']) mute(made((dir) => papers(dir, folder)), 'docs-pair');
   mute(made((dir) => papers(dir, 'docs/auto', new Date(delivery().time))), 'docs-pair');
+  mute(made((dir) => { papers(dir, 'docs/auto', BEFORE); papers(dir, 'docs/home'); }), 'docs-pair');
 
-  const missing = (write) => assert.deepEqual(heard(made(write), 'docs-pair'), noPair, String(write));
-  missing((dir) => papers(dir, 'docs/auto', BEFORE));
-  missing((dir) => { papers(dir, 'docs/auto', AFTER, ['technical.md']); papers(dir, 'docs/auto', BEFORE, ['business.md']); });
+  const missing = (write, what, options) => assert.deepEqual(heard(made(write, options), 'docs-pair'), asked(what), String(write));
+  missing((dir) => papers(dir, 'docs/auto', BEFORE), oldPair(BEFORE));
+  missing((dir) => { papers(dir, 'docs/auto', AFTER, ['technical.md']); papers(dir, 'docs/auto', BEFORE, ['business.md']); }, oldPair(BEFORE));
+  // The time told is that of the latest pair, and a pair is as old as the older of its two files.
+  missing((dir) => {
+    papers(dir, 'docs/auto', AFTER, ['technical.md']);
+    papers(dir, 'docs/auto', BEFORE, ['business.md']);
+    papers(dir, 'docs/home', BETWEEN);
+  }, oldPair(BETWEEN));
   missing((dir) => { papers(dir, 'docs/auto', AFTER, ['technical.md']); papers(dir, 'docs/home', AFTER, ['business.md']); });
   missing((dir) => papers(dir, 'docs', AFTER, ['technical.md']));
   // The names are those the skill docs writes, and both are files in docs/ of the item.
@@ -1061,20 +1105,68 @@ test('upkeep: docs-pair asks nothing of a delivery whose two documents were chan
   missing((dir) => { papers(dir, 'elsewhere'); fs.mkdirSync(path.join(dir, 'docs')); fs.symlinkSync(path.join(dir, 'elsewhere'), path.join(dir, 'docs', 'linked'), 'junction'); });
   missing((dir) => { papers(dir, 'elsewhere'); fs.symlinkSync(path.join(dir, 'elsewhere'), path.join(dir, 'docs'), 'junction'); });
 
-  // The start of a task is that of its first delivery row.
+  // The start of a task is that of its first task row written before its end.
   const again = { ledger: [delivery('T1', '2019-01-01T00:00:00.000Z'), delivery('T1', '2020-06-01T00:00:00.000Z')] };
   mute(made((dir) => papers(dir, 'docs', BETWEEN), again), 'docs-pair');
+  const corrected = { ledger: [toolTask('T1', '2019-01-01T00:00:00.000Z'), late('T1', '2021-01-01T00:00:00.000Z')] };
+  mute(made((dir) => papers(dir, 'docs', BETWEEN), corrected), 'docs-pair');
+  mute(made((dir) => papers(dir, 'docs', BEFORE), { ledger: [late('T1', '2021-01-01T00:00:00.000Z')] }), 'docs-pair');
+  missing(() => {}, NO_PAIR, { ledger: [late('T1', '2021-01-01T00:00:00.000Z')] });
 
-  // The last open row has no delivery of its own: it takes the latest start of those that have one.
-  const lastRow = () => ({ rows: [row('T1'), row('T2'), row('T3')], ledger: [delivery('T2', '2019-01-01T00:00:00.000Z'), delivery('T3')] });
-  mute(made((dir) => papers(dir, 'docs'), lastRow()), 'docs-pair');
-  assert.deepEqual(heard(made((dir) => papers(dir, 'docs', BETWEEN), lastRow()), 'docs-pair'), noPair);
+  // The last open row has its own start, also when it is no delivery: those of the deliveries say nothing of it.
+  const lastRow = (...own) => ({ rows: [row('T1'), row('T2'), row('T3')], ledger: [...own, delivery('T2', '2018-01-01T00:00:00.000Z'), delivery('T3', '2019-01-01T00:00:00.000Z')] });
+  missing((dir) => papers(dir, 'docs', BETWEEN), oldPair(BETWEEN), lastRow(toolTask('T1')));
+  const later = { rows: [row('T1'), row('T2')], ledger: [toolTask('T1', '2019-01-01T00:00:00.000Z'), delivery('T2')] };
+  mute(made((dir) => papers(dir, 'docs', BETWEEN), later), 'docs-pair');
+  mute(made((dir) => papers(dir, 'docs', BEFORE), lastRow()), 'docs-pair');
+  missing(() => {}, NO_PAIR, lastRow());
+
+  // One walk of docs/ serves every task of an item, and each item has its own.
+  const w = made((dir) => papers(dir, 'docs/auto', BEFORE), { rows: [row('T1'), row('T2')], ledger: [delivery(), delivery('T2')] });
+  const beta = w.item('002 - Beta', [row('T1')], [delivery()]);
+  papers(beta, 'docs');
+  const walks = path.join(w.base, 'walks.txt');
+  const spy = path.join(w.base, 'spy.mjs');
+  fs.writeFileSync(spy, `import fs from 'node:fs';
+const own = fs.readdirSync;
+fs.readdirSync = (folder, ...rest) => {
+  if (String(folder).endsWith('docs') && new Error().stack.includes('close-rules.mjs')) fs.appendFileSync(${JSON.stringify(walks)}, 'walk ');
+  return own(folder, ...rest);
+};
+`);
+  silent(w.stop({ calls: [...w.closing(['T1', 'T2']), ...w.closing(['T1'], beta)], preload: spy }));
+  assert.deepEqual(saidBy(w, ['docs-pair']), [...asked(oldPair(BEFORE)), ...asked(oldPair(BEFORE), 'T2')]);
+  assert.equal(fs.readFileSync(walks, 'utf8'), 'walk walk ');
 });
 
-test('upkeep: docs-pair is quiet for a task that is no delivery while rows are open, and for a board that delivered none', (t) => {
-  const tool = delivery('T1', undefined, 'tool');
-  mute(upkeep(t, { rows: [row('T1'), row('T2', 'pending')], ledger: [tool, delivery('T2')] }), 'docs-pair');
-  mute(upkeep(t, { rows: [row('T1'), row('T2', 'pending validation')], ledger: [tool, delivery('T2')] }), 'docs-pair');
-  mute(upkeep(t, { rows: [row('T1'), row('T2', 'dropped')], ledger: [tool] }), 'docs-pair');
+test('upkeep: docs-pair is quiet for a task that is no delivery and did not end the board, and no rule of these asks an item with no board', (t) => {
+  const open = (state, ledger = [toolTask('T1'), delivery('T2')]) => upkeep(t, { rows: [row('T1'), row('T2', state)], ledger });
+  for (const state of ['pending', 'pending validation', 'blocked', 'partial']) mute(open(state), 'docs-pair');
+  mute(upkeep(t, { rows: [row('T1'), row('T2', 'dropped')], ledger: [toolTask('T1')] }), 'docs-pair');
   mute(upkeep(t, { ledger: [delivery()] }), 'docs-pair', { calls: [] });
+
+  // A type corrected away from a delivery no longer counts, for the task or for the board.
+  const corrected = [delivery(), toolTask('T1', '2020-07-01T00:00:00.000Z')];
+  mute(open('pending', corrected), 'docs-pair');
+  mute(open('done', [toolTask('T1'), delivery('T2'), toolTask('T2', '2020-07-01T00:00:00.000Z')]), 'docs-pair');
+
+  // A task closed before the last one of the board did not end it.
+  const earlier = [toolTask('T1'), delivery('T3'), closeRow('T1', '2020-07-01T00:00:00.000Z'), closeRow('T2', '2020-08-01T00:00:00.000Z')];
+  mute(open('done', earlier), 'docs-pair');
+
+  // A Change has no board: alone, and beside an item that has one.
+  const rules = ['board-start', 'memory-search', 'docs-pair'];
+  const alone = upkeep(t, { ledger: [delivery()] });
+  fs.rmSync(path.join(alone.dir, 'STATUS.md'));
+  enforce(alone, rules);
+  silent(alone.stop({ calls: [tagged()] }));
+  assert.deepEqual(saidBy(alone, rules), []);
+
+  const beside = upkeep(t, { rows: [row('T1'), row('T2', 'pending')], ledger: [delivery()] });
+  const change = beside.item('002 - Beta', [row('T1')], [delivery()]);
+  fs.rmSync(path.join(change, 'STATUS.md'));
+  enforce(beside, rules);
+  const r = beside.stop({ calls: [...beside.closing(['T1']), launch('[T2] build the import')] });
+  ran(r, 2);
+  assert.deepEqual(stderrLines(r), [searchLine, docsRefusal(), `task-close-check: ${reasonOf('F26', 'T2', 'the row in progress')}: set its row to in progress, with the skill table-tasks`]);
 });
