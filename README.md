@@ -267,7 +267,7 @@ node checks/doctor.mjs; echo "doctor exit $?"
 node checks/liveness.mjs; echo "liveness exit $?"
 ```
 
-For a project-scope install add `--home "<project>"` to both commands; without it they check `~/.claude`.
+For a project-scope install add `--home "<project>"` to both commands; without it they check `~/.claude`. Add `--user-home "$HOME"` to the doctor command only: the store of your project hooks is in your home folder, not in the project.
 
 - Doctor: healthy is every item `OK`, with `MISSING` only for adapters you did not install (each line names its fallback; see Adapters). Exit 0 is healthy. Exit 5 means a required external tool is missing or broken (its `BROKEN` line names it; run step 5 again). Exit 4 means the only `BROKEN` items are `liveness`, `start-context`, `schedule` or `project-store`, and it also hides any `UNKNOWN` item, so read every line: the install is fine only when no item is `UNKNOWN` and, if `liveness` is `BROKEN`, every liveness component is `DORMANT` (a fresh machine has no session transcripts yet). A `start-context` line over its budget is not fixed by an install step: see what loads with `/context` and take out what is not needed. `instructions-core` is `UNKNOWN` until a session has started with the core, so run the doctor again in the new session below. Exit 3 means an item is `UNKNOWN` (a file or the Claude Code version could not be read). Exit 1 means an item is `BROKEN`: run step 5 again and read the line.
 - Liveness: on a fresh machine most components are `DORMANT` (no run recorded yet) and it exits 1. They turn `OK` once sessions use them. `BROKEN` (a hook that failed, timed out or is not wired) needs a fix; `DORMANT` only needs use.
@@ -406,7 +406,7 @@ Start a new Claude Code session. After changing hooks, restart the session.
 Run the doctor at the end of the install. It only reads, never writes: core block current, skills and agents equal to Kaizen, the Kaizen hooks in `settings.json`, one line per guard (`OK guard-<name>: <mode>`, and whether it passes a harmless input and the Claude Code version honors `onFailure`), `OK guard-judge: enforce` for the judge rules, `OK hook-tripwire: advisory` for the SubagentStop tripwire, `instructions-core` (the core block is in the latest session's recorded instruction loads; UNKNOWN until a session has been recorded), the tools present, and the adapters (Engram, Codex, rtk, the context7 and chrome-qa MCP servers, ponytail) with the fallback for any that is missing. For ponytail it says whether the plugin is enabled.
 
 ```bash
-node "$KAIZEN_ROOT/checks/doctor.mjs"                     # user scope; for project scope add --home "<project>"
+node "$KAIZEN_ROOT/checks/doctor.mjs"                     # user scope; for project scope add --home "<project>" --user-home "$HOME"
 ```
 
 One line per item: `OK`, `BROKEN` (fix it by running that install step again; a `start-context` line over its budget is not fixed by an install step: see what loads with `/context` and take out what is not needed; under a `project-store` line each problem says what to do), `UNKNOWN` (the file could not be read or parsed) or `MISSING` (an adapter that is absent, with its fallback; never an error). Exit `0` when nothing is BROKEN or UNKNOWN, `1` when any item is BROKEN, `4` when `liveness` or `start-context` or `schedule` or `project-store` are the only BROKEN items, `3` when none is BROKEN but any is UNKNOWN. `--home <dir>` is the folder that holds `.claude` and `.claude.json` (default: your home folder); `--kaizen <dir>` is the clone to compare with (default: this one); `--project <dir>` also reads `<dir>/.mcp.json` for the MCP servers (a project entry overrides the user entry of the same name). `node --test checks/doctor.test.mjs` runs it against scratch profiles.
@@ -479,7 +479,7 @@ if (sb) for (const n of fs.readdirSync(path.join(t, sb))) fs.cpSync(path.join(t,
 const sd = path.join(t, "skills"); if (fs.existsSync(sd) && !fs.readdirSync(sd).length) fs.rmdirSync(sd);
 const k = path.join(t, "kaizen"), store = path.join(k, "projects");
 const kept = !fs.lstatSync(k, { throwIfNoEntry: false })?.isSymbolicLink() && fs.lstatSync(store, { throwIfNoEntry: false });
-if (kept) for (const n of fs.readdirSync(k)) { if (n !== "projects") fs.rmSync(path.join(k, n), { recursive: true, force: true }); }
+if (kept) for (const n of fs.readdirSync(k)) { if (n.toLowerCase() !== "projects") fs.rmSync(path.join(k, n), { recursive: true, force: true }); }
 else fs.rmSync(k, { recursive: true, force: true });
 console.log("Kaizen removed from " + t + (kept ? "; " + store + " stays: it holds your project hooks, scripts and skills" : ""));' "$KAIZEN_ROOT" "$TARGET"
 ```

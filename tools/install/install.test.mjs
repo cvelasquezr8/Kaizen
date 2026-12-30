@@ -575,6 +575,19 @@ test('the manual uninstall of the README deletes the kaizen folder but the proje
   assert.deepEqual(snap(`${kaizen}/projects`, true), before);
 });
 
+test('the manual uninstall of the README keeps a store whose name is written in another case, where the disk takes the two for one', (t) => {
+  const home = tmp();
+  const kaizen = `${home}/.claude/kaizen`;
+  installedBits(kaizen);
+  storeIn(`${kaizen}/moving`);
+  fs.renameSync(`${kaizen}/moving`, `${kaizen}/Projects`);
+  if (!fs.existsSync(`${kaizen}/projects`)) return t.skip('this disk keeps the two names apart');
+  const before = snap(`${kaizen}/Projects`, true);
+  assert.match(manualUninstall(home), /kaizen[\\/]projects stays/);
+  assert.deepEqual(fs.readdirSync(kaizen), ['Projects']);
+  assert.deepEqual(snap(`${kaizen}/Projects`, true), before);
+});
+
 test('the manual uninstall of the README deletes the whole kaizen folder when there is no project store', () => {
   const home = tmp();
   installedBits(`${home}/.claude/kaizen`);

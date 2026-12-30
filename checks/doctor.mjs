@@ -18,8 +18,9 @@
 // Usage: node checks/doctor.mjs [--home <dir>] [--kaizen <dir>] [--project <dir>] [--user-home <dir>]   (default: the home folder and the repo root)
 //        --project <dir>: MCP servers also count from <dir>/.mcp.json (a project entry overrides the user entry of the same name).
 //        --user-home <dir>: MCP servers also count from <dir>/.claude.json, at the lowest precedence, and each tool line of a
-//        configured server names the file it came from. No default: without it no other home is read. A server found there
-//        counts for presence only: its command is not looked up, so it is never BROKEN.
+//        configured server names the file it came from. A server found there counts for presence only: its command is not
+//        looked up, so it is never BROKEN. The project store is then read from <dir> and not from --home. No default: without it
+//        no other home is read.
 // `mcp-servers` is informational: the names (never a value) of the servers in those files, sorted. Plugin servers are not listed.
 // No printed line holds a control character: names come from config files, and each one is replaced by `?`.
 // `liveness` runs checks/liveness.mjs from the Kaizen folder (7-day window): OK when no component is broken, dormant or
@@ -32,10 +33,12 @@
 // `schedule` runs checks/schedule.mjs from the Kaizen folder on the home: OK when every built scheduled function is in order,
 // BROKEN with one line per function that is not, UNKNOWN when its table cannot be read, BROKEN when the file is missing or
 // cannot be loaded (a broken install).
-// `project-store` reads the store of the hooks, scripts and skills that belong to one project (<home>/.claude/kaizen/projects):
-// OK with the counts, or with none on this machine; BROKEN with one line per problem and what to do: a registry with a
-// problem or lost, a store inside a git tree, an item that is not as recorded, an entry nobody recorded, what a stopped write
-// left. It prints ids, types, names and states, never a path of a project, a quote or a file's content.
+// `project-store` reads the store of the hooks, scripts and skills that belong to one project (<dir>/.claude/kaizen/projects,
+// <dir> being --user-home when given, else --home): OK with the counts, or with none in this home; BROKEN with one line per
+// problem and what to do: a store link that leads nowhere, a registry with a problem or lost, a store inside a git tree or
+// holding a git folder, an item that is not as recorded, an entry nobody recorded, what a stopped write left. While a write
+// runs, what it can cause is left out. It prints ids, types, names and states, never a path of a project, a quote or a file's
+// content.
 // Exit:  1 any item BROKEN, else 5 when only required external tools are missing (besides liveness, start-context, schedule and
 //        project-store), else 4 when liveness, start-context, schedule or project-store are the only BROKEN items (components
 //        not live, sessions starting over budget, scheduled functions not in order, or a project store that is not in order: the
@@ -50,7 +53,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { resolveBin } from '../tools/codex-audit/codex-audit.mjs';
 import { loadManifest, meets, versionOf } from '../tools/install/deps.mjs';
 import { startContext } from './start-context.mjs';
-import { TYPES, gitAbove, itemState, readRegistry, storeDir } from '../hooks/lib/project-store.mjs';
+import { TYPES, gitAbove, itemState, readRegistry, realPath, storeDir } from '../hooks/lib/project-store.mjs';
 
 // Run from a git hook, the variables of that repository would send the git of the smoke runs there, and they commit. The
 // settings (GIT_CONFIG...) choose no repository and stay.
@@ -475,17 +478,42 @@ check('pi', () => {
 // git folder may lie on a share that does not answer. No link below the store is followed. BROKEN is no broken install.
 const WRITE_MAY_RUN_MS = 10 * 60 * 1000;
 check('project-store', () => {
-  const store = storeDir(home);
-  const none = ['OK', 'no project hooks, scripts or skills on this machine'];
-  if (!fs.statSync(store, { throwIfNoEntry: false })) return none;
-  const entries = (...parts) => fs.readdirSync(path.join(store, ...parts), { withFileTypes: true });
+  // The store is one per user, whatever folder holds the install.
+  const store = storeDir(userHome ?? home);
+  const none = ['OK', 'no project hooks, scripts or skills in this home'];
+  // A link that leads nowhere is not "no store": no hook of a project runs then.
+  if (!fs.statSync(store, { throwIfNoEntry: false })) {
+    return realPath(store) ? none : ['BROKEN', 'the store .claude/kaizen/projects is a link that leads nowhere, or lies behind one; repair the link', [], true];
+  }
+  // Every name the store records is in lower case. `key` is that name for an entry written in another case, where the disk takes
+  // the two for one; where it keeps them apart, the entry is not the recorded one.
+  const entries = (...parts) => {
+    const dir = path.join(store, ...parts);
+    const found = fs.readdirSync(dir, { withFileTypes: true });
+    for (const e of found) {
+      const lower = e.name.toLowerCase();
+      e.key = !found.some((x) => x.name === lower) && fs.lstatSync(path.join(dir, lower), { throwIfNoEntry: false }) ? lower : e.name;
+    }
+    return found;
+  };
   const top = entries();
-  if (top.every((e) => e.name === '.work' && e.isDirectory() && !entries(e.name).length)) return none;
+  if (top.every((e) => e.key === '.work' && e.isDirectory() && !entries(e.name).length)) return none;
+  // While a write runs, its own steps look like an item gone or changed, a leftover or a folder nobody recorded. Its lock is
+  // looked at before the registry is read and again after the walk, never through a link in the place of .work.
+  const seen = (...parts) => fs.lstatSync(path.join(store, ...parts), { throwIfNoEntry: false });
+  const writing = () => Boolean(seen('.work')?.isDirectory()) && Date.now() - (seen('.work', 'queue.lock')?.mtimeMs ?? 0) < WRITE_MAY_RUN_MS;
+  const wasWriting = writing();
   const problems = [];
+  const passing = new Set(); // the problems a running write can cause
+  const tell = (line, canPass) => {
+    problems.push(line);
+    if (canPass) passing.add(line);
+  };
   const { projects = [], missing, problem } = readRegistry(store);
   // Without a registry the folders of items cannot be told from stray ones, and calling them unknown would advise deleting them.
-  const lost = missing && top.some((p) => p.isDirectory() && p.name !== '.work'
-    && entries(p.name).some((t) => t.isDirectory() && TYPES.some((type) => `${type}s` === t.name) && entries(p.name, t.name).length));
+  // A link in the place of a type folder counts too: what it leads to is not looked at.
+  const lost = missing && top.some((p) => p.isDirectory() && p.key !== '.work'
+    && entries(p.name).some((t) => TYPES.some((type) => `${type}s` === t.key) && (t.isSymbolicLink() || (t.isDirectory() && entries(p.name, t.name).length))));
   if (problem) problems.push(`registry: ${problem}; repair or move registry.json in the store by hand`);
   if (lost) problems.push('registry: registry.json is missing while the store holds items; put it back, or move the store away and add each item again');
   // The .git may be the owner's own repository, so nobody is told to take it away.
@@ -494,32 +522,38 @@ check('project-store', () => {
   for (const { id, items } of projects) {
     for (const item of items) {
       const state = itemState(store, id, item);
+      // Adding or removing a changed item deletes what was edited in the store.
       const advice = state === 'link' ? 'delete the link in the store by hand, then add it again'
-        : `add it again, or remove it: node tools/project/project.mjs remove --id ${id} --name ${item.name}`;
-      if (state !== 'ok') problems.push(`item ${id} ${item.type} ${item.name}: ${state}; ${advice}`);
+        : `${state === 'changed' ? 'copy out any edit worth keeping, then ' : ''}add it again, or remove it: node tools/project/project.mjs remove --id ${id} --name ${item.name}`;
+      if (state !== 'ok') tell(`item ${id} ${item.type} ${item.name}: ${state}; ${advice}`, state !== 'link');
     }
   }
-  const unknown = (rel, e) => problems.push(`unknown ${rel} (${e.isSymbolicLink() ? 'link' : e.isDirectory() ? 'folder' : 'file'}): not recorded; move it out of the store, or delete it`);
+  const unknown = (rel, e) => {
+    // A repository somebody started in the store: deleting it would lose its history.
+    if (e.key === '.git') return tell(`git: the store holds a git folder at ${rel}; its history is yours to move`);
+    tell(`unknown ${rel} (${e.isSymbolicLink() ? 'link' : e.isDirectory() ? 'folder' : 'file'}): not recorded; move it out of the store, or delete it`, e.isDirectory());
+  };
   // A write that is running has such an entry too, so only an old one is told. It may be gone again by now.
   const leftover = (...parts) => {
     const stat = fs.lstatSync(path.join(store, ...parts), { throwIfNoEntry: false });
-    if (stat && Date.now() - stat.mtimeMs >= WRITE_MAY_RUN_MS) problems.push(`leftover ${parts.join('/')}: a write stopped here; keep any old version you need from it, then delete it`);
+    if (stat && Date.now() - stat.mtimeMs >= WRITE_MAY_RUN_MS) tell(`leftover ${parts.join('/')}: a write stopped here; keep any old version you need from it, then delete it`, parts.length > 1);
   };
   for (const e of top) {
-    if (e.name === 'registry.json') continue;
-    if (e.name === '.work' && e.isDirectory()) { for (const w of entries(e.name)) leftover(e.name, w.name); continue; }
+    if (e.key === 'registry.json' || e.key === '.git') continue; // a .git here is told above
+    if (e.key === '.work' && e.isDirectory()) { for (const w of entries(e.name)) leftover(e.name, w.name); continue; }
     if (/^registry\.json\.\d+\.tmp$/.test(e.name) && e.isFile()) { leftover(e.name); continue; }
     if (problem || lost) continue;
-    const project = projects.find((p) => p.id === e.name);
+    const project = projects.find((p) => p.id === e.key);
     if (!project || !e.isDirectory()) { unknown(e.name, e); continue; }
     for (const t of entries(e.name)) {
-      const type = TYPES.find((x) => `${x}s` === t.name);
+      const type = TYPES.find((x) => `${x}s` === t.key);
       if (!type || !t.isDirectory()) { unknown(`${e.name}/${t.name}`, t); continue; }
       // A recorded item is judged above, whatever stands in its place.
-      for (const i of entries(e.name, t.name)) if (!project.items.some((x) => x.type === type && x.name === i.name)) unknown(`${e.name}/${t.name}/${i.name}`, i);
+      for (const i of entries(e.name, t.name)) if (!project.items.some((x) => x.type === type && x.name === i.key)) unknown(`${e.name}/${t.name}/${i.name}`, i);
     }
   }
-  if (problems.length) return ['BROKEN', `${problems.length} problem(s) in .claude/kaizen/projects, each line below says what to do`, problems, true];
+  const told = wasWriting || writing() ? problems.filter((p) => !passing.has(p)) : problems;
+  if (told.length) return ['BROKEN', `${told.length} problem(s) in .claude/kaizen/projects, each line below says what to do`, told, true];
   return ['OK', `${projects.length} projects, ${projects.reduce((n, p) => n + p.items.length, 0)} items`];
 });
 
