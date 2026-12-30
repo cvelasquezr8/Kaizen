@@ -380,13 +380,15 @@ for (const abs of ['method', 'skills', 'catalog', 'checks'].flatMap((d) => walk(
 rec(stray.length === 0, 'context limit', 'no context threshold outside the limit line', stray.slice(0, 3).join(' || '));
 rec(limitLines === 1, LIMIT_FILE, 'exactly one "Context limit:" line', limitLines === 1 ? '' : `${limitLines} lines`);
 
-// ---- the rules that ask a plan, a launch, an edit or a push for its proof ----
+// ---- the rules that ask a plan, a launch, an edit, a push, the close of a task or the worker report for its proof ----
 // Each one has its own table row in the README of its guard. While it does not ship in enforce, that README says in one of
 // the fixed forms below that it records, and its row never says that it blocks; once it does, neither its row nor a
 // paragraph that starts with Today says that it records. A row is read with the header of its table.
 const PROOF_RULES = [
-  // entry of guards.default.json, its README, its rules (null: hooks/lib/hook-rules.json names them)
+  // entry of guards.json, its README, its rules (null: hooks/lib/hook-rules.json names them)
   ['approve-work', 'tools/approve-work/README.md', null],
+  ['close-check', 'hooks/task-close-check/README.md', null],
+  ['worker-report', 'hooks/worker-report/README.md', null],
   ['quota-guard', 'hooks/quota-guard/README.md', ['task-row', 'challenge', 'packet']],
   ['surface-guard', 'hooks/surface-guard/README.md', ['lane', 'main-code']],
   ['commit-guard', 'hooks/commit-guard/README.md', ['lane']],
@@ -435,11 +437,13 @@ for (const [entry, file, rules] of PROOF_RULES) {
     const naming = found.filter((u) => u.body.includes(tick));
     const rows = naming.filter((u) => u.body.split('|')[1]?.trim() === tick);
     const records = (u) => RECORDS.test(claims(`${u.head} ${u.body}`));
+    // Only a sentence with the word today claims what a rule does now: a wider rule trips true sentences about enforce mode.
+    const blocksToday = (u) => u.body.split(/(?<=\.)\s+/).some((s) => s.includes(tick) && /\btoday\b/i.test(s) && BLOCKS.test(claims(s)));
     let miss = '';
     if (!rows.length) miss = 'has no row';
     else if (mode === 'enforce') {
       if (naming.some((u) => (rows.includes(u) || u.body.startsWith('Today')) && records(u))) miss = 'ships in enforce, and its README says that it only records';
-    } else if (rows.some((u) => BLOCKS.test(claims(u.body)))) miss = 'only records, and its README says that it blocks';
+    } else if (rows.some((u) => BLOCKS.test(claims(u.body))) || naming.some(blocksToday)) miss = 'only records, and its README says that it blocks';
     else if (!naming.some(records)) miss = 'only records, and its README does not say so';
     rec(!miss, file, `rule ${tick}`, miss);
   }

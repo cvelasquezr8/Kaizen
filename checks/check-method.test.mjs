@@ -613,3 +613,30 @@ test('plan and launch text: a rule in enforce that is said to record, and an ent
   failsOnly(run(root((d) => edit(d, 'hooks/guards.default.json', (t) => t.replace('"suite": "log"', '"suite": "enforce"')))), `FAIL ${publish} | rule \`suite\` | ships in enforce, and its README says that it only records`);
   failsOnly(run(root((d) => edit(d, 'hooks/lib/hook-rules.json', (t) => t.replace(/"approve-work": \[.*\]/, '"approve-work": []')))), 'FAIL tools/approve-work/README.md | rules of approve-work in hooks/lib/hook-rules.json');
 });
+
+// The rules of the close and of the worker report are told in the README of their hook, by the same check.
+const CLOSE_README = 'hooks/task-close-check/README.md', REPORT_README = 'hooks/worker-report/README.md';
+
+test('close rules text: a README without one of its rules fails', () => {
+  for (const [readme, rule] of [[CLOSE_README, 'recheck'], [REPORT_README, 'simplify']]) {
+    failsOnly(run(root((d) => edit(d, readme, (t) => t.replaceAll(`\`${rule}\``, rule)))), `FAIL ${readme} | rule \`${rule}\` | has no row`);
+  }
+  // the rules of both hooks come from their list, so a new one is asked for with no change of the check
+  for (const [readme, last] of [[CLOSE_README, 'recheck'], [REPORT_README, 'simplify']]) {
+    const added = run(root((d) => edit(d, 'hooks/lib/hook-rules.json', (t) => t.replace(`"${last}"]`, `"${last}", "later-rule"]`))));
+    failsOnly(added, `FAIL ${readme} | rule \`later-rule\` | has no row`);
+  }
+});
+
+test('close rules text: a rule that only records and is said to block fails', () => {
+  for (const [readme, rule] of [[CLOSE_README, 'tdd-row'], [REPORT_README, 'cause']]) {
+    const blocks = (t) => t.replace(new RegExp(`^(\\| \`${rule}\` \\|.*) \\|`, 'm'), '$1; without it the close is refused |');
+    failsOnly(run(root((d) => edit(d, readme, blocks))), `FAIL ${readme} | rule \`${rule}\` | only records, and its README says that it blocks`);
+  }
+  // a sentence with the word today claims it too, outside every row: one of one rule, and one that two rules share
+  const claim = (rule) => `FAIL ${rule === 'panel' ? CLOSE_README : REPORT_README} | rule \`${rule}\` | only records, and its README says that it blocks`;
+  failsOnly(run(root((d) => edit(d, CLOSE_README, (t) => `${t}\r\nThe rule \`panel\` refuses the close today.\r\n`))), claim('panel'));
+  const r = run(root((d) => edit(d, REPORT_README, (t) => t.replace('Today every rule of this table only records: `cause` and `simplify`.', 'Today `cause` blocks and `simplify` only records.'))));
+  assert.equal(r.code, 1, r.out);
+  for (const rule of ['cause', 'simplify']) assert.match(r.out, new RegExp(`^${esc(claim(rule))}$`, 'm'));
+});

@@ -13,7 +13,7 @@ const HEAD = 'worker-report: your report failed the contract in agents/worker.md
 const TAIL = 'Fix only the report: return the full worker-report fence again as the last thing in your reply, and do no other work. This is your only retry.';
 const NO_FENCE = 'I did the work. Everything is fine and nothing else needs to be said.';
 
-const gitIn = (dir, ...args) => spawnSync('git', ['-c', 'core.fsmonitor=false', '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd: dir, encoding: 'utf8' });
+const gitIn = (dir, ...args) => spawnSync('git', ['-c', 'core.fsmonitor=false', '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd: dir, encoding: 'utf8', env: { ...process.env, HOME: dir, USERPROFILE: dir, XDG_CONFIG_HOME: dir } });
 function makeRepo(dir, name) {
   const r = path.join(dir, name);
   fs.mkdirSync(r);
@@ -641,4 +641,256 @@ test('two repos on the share that differ only in letter case are both attested',
   const [upper, lower] = files.map((f) => `${fwd(f)} - x`);
   assert.deepEqual(s.attest([upper, lower], { cwd: share('Proj'), files, env }), PASS);
   assert.deepEqual(s.attest(upper, { cwd: share('Proj'), files, env }), blocked(NOT_LISTED('a.txt')));
+});
+
+// ---- the two lines asked only when the task calls for them: cause and simplify
+
+const BUGFIX = 'Task type: bugfix\n\nDo the task.';
+
+// The hook with no folder of this machine in its environment, the lines of the decision log and one run for each agent.
+function buildSetup(t) {
+  const s = setup(t);
+  for (const k of Object.keys(s.env)) if (k.startsWith('KAIZEN_') && k !== 'KAIZEN_GUARD_HOME') delete s.env[k];
+  const logFile = path.join(s.home, 'logs', 'guards.jsonl');
+  const decisions = () => (fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []);
+  const guards = (text) => { fs.mkdirSync(s.home, { recursive: true }); fs.writeFileSync(path.join(s.home, 'guards.json'), typeof text === 'string' ? text : JSON.stringify({ guards: { 'worker-report': text } })); };
+  const ask = ({ agent = 'a1', brief = 'Do the task.', files = [], over = {}, extra = {}, active = false } = {}) => s.run(s.input({
+    agent_id: agent,
+    stop_hook_active: active,
+    agent_transcript_path: s.transcript({ brief, files, name: `${agent}.jsonl` }),
+    // the two lines go to their place, after tdd_evidence
+    last_assistant_message: report(over).replace(/^tdd_evidence: .*$/m, (line) => [line, ...Object.entries(extra).map(([k, v]) => `${k}: ${v}`)].join('\n')),
+  }));
+  const named = () => decisions().map((d) => `${d.caller} ${d.rule} ${d.verdict}`);
+  return { ...s, logFile, decisions, guards, ask, named };
+}
+const silentRun = (r, note) => { assert.deepEqual([r.status, r.stdout, r.stderr], [0, '', ''], note); };
+// A claim of one code file of the repo; a test that uses it writes the file first.
+const CODE = { files_changed: 'src/tool.mjs - added' };
+
+test('build lines: a bugfix report with no cause passes in log mode, prints nothing and leaves one would-deny line, no second one for the same agent', (t) => {
+  const s = buildSetup(t);
+  silentRun(s.ask({ brief: BUGFIX }));
+  assert.deepEqual([s.last().verdict, s.last().errors, s.last().lacks], ['pass', 0, ['cause']]);
+  const [line, ...more] = s.decisions();
+  assert.deepEqual(more, []);
+  assert.deepEqual([line.guard, line.rule, line.verdict, line.session, line.caller], ['worker-report', 'cause', 'would-deny', 's1', 'worker:a1']);
+  assert.match(line.reason, /^F30: .*\ba1\b/);
+  silentRun(s.ask({ brief: BUGFIX }));
+  assert.deepEqual(s.named(), ['worker:a1 cause would-deny']);
+  silentRun(s.ask({ brief: BUGFIX, agent: 'a2' }));
+  assert.deepEqual(s.named(), ['worker:a1 cause would-deny', 'worker:a2 cause would-deny']);
+
+  put(path.join(s.repo, 'src', 'tool.mjs'));
+  silentRun(s.ask({ brief: BUGFIX, agent: 'a3', over: CODE }));
+  assert.deepEqual(s.named().slice(2), ['worker:a3 cause would-deny', 'worker:a3 simplify would-deny']);
+  assert.deepEqual(s.last().lacks, ['cause', 'simplify']);
+
+  const other = s.ask({ brief: BUGFIX, agent: 'a4', over: { questions: 'Which one?' } });
+  assert.equal(numbered(other.out).length, 1, other.stdout);
+  assert.deepEqual(s.named().slice(4), ['worker:a4 cause would-deny']);
+});
+
+test('build lines: in enforce mode a missing cause is an error of the one block, deny, and after the retry nothing blocks', (t) => {
+  const s = buildSetup(t);
+  s.guards({ mode: 'log', rules: { cause: 'enforce' } });
+  const first = s.ask({ brief: BUGFIX, over: { questions: 'Which one?' } });
+  assert.equal(first.out.decision, 'block', first.stderr);
+  assert.equal(numbered(first.out).length, 2);
+  assert.equal(numbered(first.out)[1], '2. the brief says Task type: bugfix: add "cause: <path>:<line> <why the bug happens there, in words>" after tdd_evidence');
+  assert.equal(s.last().errors, 2);
+  assert.deepEqual(s.named(), ['worker:a1 cause deny']);
+
+  const again = s.ask({ brief: BUGFIX, active: true });
+  assert.ok(!('decision' in again.out), again.stdout);
+  assert.match(again.out.systemMessage, /cause: <path>:<line>/);
+  assert.deepEqual(s.named(), ['worker:a1 cause deny']);
+
+  // A block that could not be sent only records what it would have done.
+  const spent = s.ask({ brief: BUGFIX, agent: 'a2', active: true });
+  assert.ok(!('decision' in spent.out), spent.stdout);
+  assert.deepEqual(s.named(), ['worker:a1 cause deny', 'worker:a2 cause would-deny']);
+
+  // The run line of the retry says which line still lacked.
+  s.guards({ mode: 'enforce' });
+  put(path.join(s.repo, 'src', 'tool.mjs'));
+  const cases = [['b1', { cause: 'src/a.js:3 the sum starts at one' }, 'simplify'], ['b2', { simplify: 'nothing to change' }, 'cause']];
+  for (const [agent, extra, still] of cases) {
+    const blocked = s.ask({ brief: BUGFIX, agent, over: CODE });
+    assert.equal(numbered(blocked.out).length, 2, blocked.stdout);
+    assert.deepEqual(s.last().lacks, ['cause', 'simplify']);
+    s.ask({ brief: BUGFIX, agent, over: CODE, extra, active: true });
+    assert.deepEqual([s.last().verdict, s.last().lacks], ['fail-after-retry', [still]]);
+  }
+});
+
+test('build lines: a cause with no path and line does not count, one with a place and a reason does', (t) => {
+  const s = buildSetup(t);
+  const bad = ['at 10:30 it broke', '10:30 it broke', 'src/a.js the total skipped a row', 'src/a.js:12', '`src/a.js:12`', 'src/a.js:12 - ', 'line:12 the total', 'src/a.js:12abc broke', 'src/a.js:12 src/b.js:34', '`src/a.js:12` `src/b.js:34`', '`src/a.js`:12', 'src/a.js:12-14', 'src/a.js:12,34 src/b.js:5'];
+  bad.forEach((cause, i) => silentRun(s.ask({ brief: BUGFIX, agent: `bad${i}`, extra: { cause } }), cause));
+  assert.deepEqual(s.named(), bad.map((_, i) => `worker:bad${i} cause would-deny`));
+
+  const good = ['src/a.js:12 the total skipped a row', 'total.js:3: the sum starts at one', '`src/a.js:12` the total skipped a row', '`C:\\work\\my app\\a.js:3`: the sum starts at one', 'C:/work/a.js:3 - the sum starts at one', 'C:\\work\\a.js:3 the sum starts at one', 'the total in src/a.js:12 skipped a row', '`src/a.js`:12 the sum starts at one', '`src/a.js:12-14` the sum starts at one', 'src/a.js:12-14 the sum starts at one', 'src/my app/a.js:12 the sum starts at one', 'a.js:1 and b.js:2', 'src/a.mjs:12,34 the sum starts at one', 'src/a.mjs:12\u201314 the sum starts at one', '`src/a.mjs:12/34` the sum starts at one', 'src/a.mjs:12-14,20 the sum starts at one'];
+  good.forEach((cause, i) => silentRun(s.ask({ brief: BUGFIX, agent: `good${i}`, extra: { cause } }), cause));
+  assert.equal(s.decisions().length, bad.length);
+});
+
+test('build lines: no Task type line, another type or a report that is not done asks for no cause', (t) => {
+  const s = buildSetup(t);
+  const briefs = ['Do the task.', 'Task type: tool\n', 'The Task type: bugfix rows are apart.', 'Task type: bugfix and more\n', 'Rows with Task type: bugfix\n'];
+  briefs.forEach((brief, i) => silentRun(s.ask({ brief, agent: `b${i}` }), brief));
+  const notDone = [
+    { status: 'PARTIAL', handoff: 'done one; pending two; checks `npm test`: ok' },
+    { status: 'BLOCKED', questions: 'Which one?' },
+    { status: 'NEEDS_CONTEXT', questions: 'Which one?' },
+  ];
+  notDone.forEach((over, i) => silentRun(s.ask({ brief: BUGFIX, agent: `n${i}`, over }), over.status));
+  assert.deepEqual(s.decisions(), []);
+
+  // The line counts in any letter case, with a final dot, among CRLF lines.
+  silentRun(s.ask({ brief: 'Intro\r\ntask TYPE: BugFix.\r\nMore', agent: 'c1' }));
+  silentRun(s.ask({ brief: BUGFIX, agent: 'c2', over: { status: 'DONE_WITH_CONCERNS', risks: 'none checked' } }));
+  silentRun(s.ask({ brief: 'Task type: bugfix  \nMore', agent: 'c3' }));
+  assert.deepEqual(s.named(), ['worker:c1 cause would-deny', 'worker:c2 cause would-deny', 'worker:c3 cause would-deny']);
+});
+
+test('build lines: a changed code file with no simplify line is named, also when only a folder is claimed', (t) => {
+  const s = buildSetup(t);
+  put(path.join(s.repo, 'src', 'tool.mjs'));
+  for (const [agent, claim] of [['a1', 'src/tool.mjs - added'], ['a2', 'src/ - added']]) silentRun(s.ask({ agent, over: { files_changed: claim } }), claim);
+  assert.deepEqual(s.named(), ['worker:a1 simplify would-deny', 'worker:a2 simplify would-deny']);
+  assert.match(s.decisions()[0].reason, /^F31: .*\ba1\b/);
+
+  // A report with another error is not attested: its claims count as written, a folder among them does not.
+  s.guards({ mode: 'enforce' });
+  const written = s.ask({ agent: 'a3', over: { files_changed: '`src/tool.mjs` - added', questions: 'Which one?' } });
+  assert.equal(numbered(written.out).length, 2, written.stdout);
+  assert.match(numbered(written.out)[1], /simplify: /);
+  const folder = s.ask({ agent: 'a4', over: { files_changed: 'src/ - added', questions: 'Which one?' } });
+  assert.equal(numbered(folder.out).length, 1, folder.stdout);
+  assert.deepEqual(s.named().slice(2), ['worker:a3 simplify deny']);
+
+  // A code file the worker wrote and left out is asked in the same block.
+  const left = s.ask({ agent: 'a5', files: [path.join(s.repo, 'src', 'tool.mjs')] });
+  assert.equal(numbered(left.out).length, 2, left.stdout);
+  assert.match(numbered(left.out)[1], /simplify: /);
+  // A claim git shows unchanged is read as written.
+  const gone = s.ask({ agent: 'a6', over: { files_changed: 'src/gone.mjs - x' } });
+  assert.equal(numbered(gone.out).length, 2, gone.stdout);
+
+  // Code among docs, under one folder, a manifest, outside every repository and with " - " in its folder.
+  s.guards({ mode: 'log' });
+  for (const f of ['a.md', 'package.json', 'z.mjs']) put(path.join(s.repo, 'mix', f));
+  put(path.join(s.repo, '000 - Notes', 'tool.mjs'));
+  const before = s.decisions().length;
+  const asked = [
+    ['c1', { files_changed: ['mix/a.md - x', 'mix/z.mjs - x'] }],
+    ['c2', { files_changed: 'mix/ - x' }],
+    ['c3', { files_changed: 'mix/package.json - x' }],
+    ['c4', { files_changed: `${fwd(path.join(s.dir, 'out', 'x.mjs'))} - x` }],
+    ['c5', { files_changed: '000 - Notes/tool.mjs - x', questions: 'Which one?' }],
+  ];
+  for (const [agent, over] of asked) s.ask({ agent, over });
+  assert.deepEqual(s.named().slice(before), asked.map(([agent]) => `worker:${agent} simplify would-deny`));
+  // With git not asked in time, the claims count as written.
+  s.run(s.input({ agent_id: 'c6', last_assistant_message: report(CODE) }), { KAIZEN_GUARD_TEST: '1', KAIZEN_WORKER_REPORT_BUDGET_MS: '1' });
+  assert.equal(s.last().attest, 'could-not-check');
+  assert.equal(s.named().at(-1), 'worker:c6 simplify would-deny');
+});
+
+test('build lines: any simplify value, nothing to change too, leaves no line', (t) => {
+  const s = buildSetup(t);
+  s.guards({ mode: 'enforce' });
+  put(path.join(s.repo, 'src', 'tool.mjs'));
+  for (const [agent, simplify] of [['a1', 'nothing to change'], ['a2', 'merged two helpers']]) silentRun(s.ask({ agent, over: { files_changed: 'src/tool.mjs - added' }, extra: { simplify } }), simplify);
+  assert.deepEqual(s.decisions(), []);
+
+  // An empty value is no value: the parser refuses it and the line is still owed.
+  const empty = s.ask({ agent: 'a3', brief: BUGFIX, over: CODE, extra: { cause: '', simplify: '' } });
+  assert.equal(numbered(empty.out).length, 4, empty.stdout);
+  assert.deepEqual(s.named(), ['worker:a3 cause deny', 'worker:a3 simplify deny']);
+});
+
+test('build lines: a report that changed only docs or config, and a brief of no type, leave no line and pass as before', (t) => {
+  const s = buildSetup(t);
+  s.guards({ mode: 'enforce' });
+  fs.appendFileSync(path.join(s.repo, 'a.txt'), 'more\n');
+  for (const f of ['docs/notes.md', 'settings/app.json']) put(path.join(s.repo, f));
+  silentRun(s.ask({ over: { files_changed: ['a.txt - edited', 'docs/ - added', 'settings/app.json - added'] } }));
+  silentRun(s.ask({ agent: 'a2' }));
+  assert.deepEqual(s.decisions(), []);
+  assert.deepEqual(s.lines().map((l) => [l.verdict, l.attest, l.errors]), [['pass', 'ok', 0], ['pass', 'ok', 0]]);
+  assert.ok(!fs.existsSync(path.join(s.home, 'state')), 'a pass touches no counter');
+  assert.ok(s.lines().every((l) => !('lacks' in l)), 'a report that owes neither line has the run line it had');
+
+  // Outside every repository, or a folder nobody changed.
+  s.guards({ mode: 'log' });
+  const out = fwd(path.join(s.dir, 'out'));
+  put(path.join(s.dir, 'out', 'a.md'));
+  for (const [agent, claim] of [['b1', `${out}/ - wrote`], ['b2', `${out}/items/015 - Name/STATUS.md - wrote`]]) silentRun(s.ask({ agent, over: { files_changed: claim } }), claim);
+  const unchanged = s.ask({ agent: 'b3', over: { files_changed: 'sub/ - wrote' } });
+  assert.equal(numbered(unchanged.out).length, 1, unchanged.stdout);
+  assert.deepEqual(s.decisions(), []);
+  // With git not asked, beside another error.
+  const written = ['docs - x', '. - x', '000 - Notes/a.md - x', '`docs/a.md` - x', 'notes/ - added a.mjs - then this'];
+  written.forEach((claim, i) => {
+    s.ask({ agent: `w${i}`, over: { files_changed: claim, questions: 'Which one?' } });
+    assert.deepEqual(s.decisions(), [], claim);
+  });
+});
+
+test('build lines: an unreadable guards.json asks nothing, an unknown rule name or an unwritable decision log is one line, and the report is still judged', (t) => {
+  const s = buildSetup(t);
+  const oneLine = (r, form) => assert.match(r.stderr, new RegExp(`^worker-report: [^\\n]*${form}[^\\n]*\\n$`));
+  s.guards('{not json');
+  const passed = s.ask({ brief: BUGFIX });
+  assert.deepEqual([passed.status, passed.stdout], [0, '']);
+  oneLine(passed, 'guards\\.json');
+  const judged = s.ask({ brief: BUGFIX, agent: 'a2', over: { files_changed: 'a.txt - edited' } });
+  assert.deepEqual(numbered(judged.out), ['1. files_changed lists a.txt but git shows no change in it']);
+  oneLine(judged, 'guards\\.json');
+  assert.deepEqual(s.decisions(), []);
+
+  s.guards({ mode: 'log', rules: { 'no-such-rule': 'enforce' } });
+  const unknown = s.ask({ brief: BUGFIX, agent: 'a3' });
+  assert.deepEqual([unknown.status, unknown.stdout], [0, '']);
+  oneLine(unknown, 'no-such-rule');
+  assert.deepEqual(s.named(), ['worker:a3 cause would-deny']);
+
+  s.guards({ mode: 'log' });
+  fs.rmSync(s.logFile);
+  fs.mkdirSync(s.logFile);
+  const unwritten = s.ask({ brief: BUGFIX, agent: 'a4' });
+  assert.deepEqual([unwritten.status, unwritten.stdout], [0, '']);
+  oneLine(unwritten, 'decision line');
+  assert.deepEqual([s.last().verdict, s.last().lacks], ['pass', ['cause']]);
+  fs.rmdirSync(s.logFile);
+
+  // An odd rule name and an odd agent id are quoted as data.
+  s.guards({ mode: 'log', rules: { 'x\ny; rm': 'enforce' } });
+  const odd = s.ask({ brief: BUGFIX, agent: 'a5' });
+  assert.ok(odd.stderr.includes(String.raw`'x\x0ay\x3b rm'`), odd.stderr);
+  s.run(s.input({ agent_id: 'evil\nid', agent_transcript_path: s.transcript({ brief: BUGFIX, name: 'odd.jsonl' }) }));
+  assert.ok(s.decisions().at(-1).reason.includes(String.raw`'evil\x0aid'`), s.decisions().at(-1).reason);
+
+  // A state that another hook holds is waited for briefly, once, and gives one line for both rules.
+  s.guards({ mode: 'log' });
+  put(path.join(s.repo, 'src', 'tool.mjs'));
+  const stateFile = path.join(s.home, 'state', 'guards-s1.json');
+  const marked = s.decisions().length;
+  fs.writeFileSync(`${stateFile}.lock`, 'another hook');
+  const held = s.ask({ brief: BUGFIX, agent: 'a6', over: CODE });
+  fs.rmSync(`${stateFile}.lock`);
+  assert.deepEqual([held.status, held.stdout], [0, '']);
+  oneLine(held, 'marked');
+  assert.ok(held.elapsed < 3000, `elapsed ${held.elapsed}`);
+  assert.equal(s.decisions().length, marked);
+
+  // Marks that cannot be saved give no line, so none is written twice.
+  if (process.platform === 'win32') {
+    fs.chmodSync(stateFile, 0o444);
+    for (let i = 0; i < 2; i++) oneLine(s.ask({ brief: BUGFIX, agent: 'a7' }), 'marked');
+    fs.chmodSync(stateFile, 0o666);
+    assert.equal(s.decisions().length, marked);
+  }
 });
