@@ -1,5 +1,5 @@
 // Runs the runner of the function cases on stand-in hooks, commands, wiring, contract and case files, each set in a folder of its own.
-// No Kaizen hook runs here, and nothing outside those folders is written.
+// Kaizen hooks run only in the tests of the shipped cases of cases/rare.mjs, and nothing outside those folders is written.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -1627,4 +1627,111 @@ if (${BOOM}) { ${own()} }`,
   assert.deepEqual(snapshot(real), before);
   assert.equal(lines(k.at('F01')).length, 3);
   assert.equal(lines(k.at('F02')).length, 4, 'the due case of a named rule is asked twice');
+});
+
+const REPO = fileURLToPath(new URL('../../', import.meta.url));
+
+test('rare: a case sets the free memory and the early stop time of the memory queue, and its hooks get them', async (t) => {
+  const k = kit(t, {
+    hooks: { guard: `if (${BOOM}) process.stdout.write(process.env.KAIZEN_MEMCHECK_FAKE_FREE_GB + ' ' + process.env.KAIZEN_MEMCHECK_EARLY_STOP_MS);` },
+    events: BASH,
+    cases: { one: { F01: ENTRY(`env: () => ({ KAIZEN_MEMCHECK_FAKE_FREE_GB: '1.5', KAIZEN_MEMCHECK_EARLY_STOP_MS: 0 }), expect: {}, proof: (r) => r.hooks[0]?.stdout === '1.5 0',`) } },
+  });
+  assert.deepEqual((await runFunctions(['F01'], k.options)).lines, [...three('F01'), 'CASES 3/3']);
+});
+
+test('rare: a value of the free memory or the early stop time that is no plain number is refused before any hook starts, and named', async (t) => {
+  const FREE = 'KAIZEN_MEMCHECK_FAKE_FREE_GB';
+  const STOP = 'KAIZEN_MEMCHECK_EARLY_STOP_MS';
+  // `error` is a word the queue itself takes. It reads whole milliseconds, and would silently wait its own 120 s for the others.
+  const refused = {
+    F01: [FREE, 'error'], F02: [FREE, '-1'], F03: [FREE, 'C:/free.txt'], F04: [FREE, ''],
+    F05: [STOP, '1.5'], F06: [STOP, '1e3'], F07: [STOP, '0\n'],
+  };
+  const ids = Object.keys(refused);
+  const k = kit(t, {
+    hooks: { guard: (at) => `fs.writeFileSync(${json(at('started'))}, 'x');` },
+    events: BASH,
+    cases: { one: Object.fromEntries(ids.map((id) => [id, ENTRY(`env: () => (${json({ [refused[id][0]]: refused[id][1] })}),`)])) },
+  });
+  assert.deepEqual((await runFunctions(ids, k.options)).lines, [
+    ...ids.flatMap((id) => failed(id, `refused: ${refused[id][0]} is not a plain number`)),
+    `CASES 0/${ids.length * 3}`,
+  ]);
+  assert.equal(fs.existsSync(k.at('started')), false, 'a hook started');
+});
+
+test('rare: a case may declare a list of decisions, and a decision outside the list fails with all of them named', async (t) => {
+  const listed = (hook, decisions) => ENTRY(`tool: '${hook}', removes: '${hook}', expect: { due: ${json(decisions)} }, proof: (r) => r.guardLog.length > 0 || r.hooks.some((h) => h.stdout.includes('deny')),`);
+  const k = kit(t, {
+    hooks: { logs: `if (${BOOM}) { ${own()} }`, denies: GUARD },
+    events: oneEach('logs', 'denies'),
+    cases: { one: { F01: listed('logs', ['would-deny', 'deny']), F02: listed('denies', ['would-deny', 'deny']), F03: listed('denies', ['ask', 'would-ask']) } },
+    contract: served({ F01: 'hook:logs', F02: 'hook:denies', F03: 'hook:denies' }),
+  });
+  assert.deepEqual((await runFunctions(['F01', 'F02', 'F03'], k.options)).lines, [
+    ...three('F01'), ...three('F02'),
+    'FAIL F03 due: decision deny, expected ask or would-ask', 'ok F03 quiet', 'ok F03 skipped',
+    'CASES 8/9',
+  ]);
+});
+
+test('rare: the shipped set passes its cases on the shipped hooks, and the folder that stands for the real home does not change', async (t) => {
+  const real = realHome(t, kit(t));
+  const before = snapshot(real);
+  assert.deepEqual((await main(['--set', 'rare'])).lines, [...['F04', 'F07', 'F56', 'F61', 'F62', 'F64'].flatMap(three), 'CASES 18/18']);
+  assert.deepEqual(snapshot(real), before);
+});
+
+// A copy of the shipped hooks and of the tools they load, for a test that changes one of them.
+function checkoutCopy(t) {
+  const k = kit(t);
+  for (const folder of ['hooks', 'tools']) fs.cpSync(path.join(REPO, folder), k.at(folder), { recursive: true });
+  return k;
+}
+
+test('rare: env is handed the kind of the case as input is, and a case whose env takes one argument runs as before', async (t) => {
+  const noted = (file) => `env: (s, kind) => { fs.appendFileSync(${json(file)}, kind + '\\n'); return {}; },`;
+  const k = kit(t, {
+    hooks: { guard: GUARD },
+    scripts: { [SCRIPT]: RULE },
+    events: BASH,
+    cases: {
+      one: {
+        F01: (at) => ENTRY(noted(at('hook-kinds'))),
+        F02: (at) => CALL(noted(at('command-kinds'))),
+        F03: ENTRY(`env: (s) => ({ KAIZEN_ITEMS_ROOT: s.repo }),`),
+      },
+    },
+    contract: called('F02'),
+  });
+  assert.deepEqual((await runFunctions(['F01', 'F02', 'F03'], k.options)).lines, [...three('F01'), ...three('F02'), ...three('F03'), 'CASES 9/9']);
+  // The skipped case runs the due input, and so its variables.
+  assert.deepEqual(lines(k.at('hook-kinds')), ['due', 'quiet', 'due']);
+  assert.deepEqual(lines(k.at('command-kinds')), ['due', 'quiet', 'due']);
+});
+
+test('rare: F56 with no wait order asked fails', async (t) => {
+  const k = checkoutCopy(t);
+  const hook = k.at('hooks/memcheck-hook/memcheck-hook.mjs');
+  const source = fs.readFileSync(hook, 'utf8');
+  const order = 'run the \\`coordinador\\` skill now, without asking the owner';
+  assert.ok(source.includes(order), 'the hook no longer words the order so');
+  fs.writeFileSync(hook, source.replace(order, 'tell the owner'));
+  assert.deepEqual((await runFunctions(['F56'], { hooksRoot: k.at('hooks') })).lines, ['FAIL F56 due: no proof (decision deny)', 'ok F56 quiet', 'ok F56 skipped', 'CASES 2/3']);
+});
+
+test('rare: the cases of the handoff and of the archive pass unchanged once their rules are in enforce mode', async (t) => {
+  // Those two rules switched.
+  const k = checkoutCopy(t);
+  const guards = k.at('hooks/guards.default.json');
+  const config = JSON.parse(fs.readFileSync(guards, 'utf8'));
+  for (const rule of ['handoff', 'archive']) config.guards['session-check'].rules[rule] = 'enforce';
+  fs.writeFileSync(guards, json(config));
+  const both = [...three('F61'), ...three('F62'), 'CASES 6/6'];
+  assert.deepEqual((await runFunctions(['F61', 'F62'], { hooksRoot: k.at('hooks') })).lines, both);
+  // The same cases asking for a refusal only: the rules of the copy do refuse, so the run above was not one in log mode.
+  const shipped = json(new URL('./cases/rare.mjs', import.meta.url).href);
+  write(k.root, 'refuses/only.mjs', `import rare from ${shipped};\nexport default Object.fromEntries(['F61', 'F62'].map((id) => [id, { ...rare[id], expect: { due: 'deny' } }]));\n`);
+  assert.deepEqual((await runFunctions(['F61', 'F62'], { hooksRoot: k.at('hooks'), casesDir: k.at('refuses') })).lines, both);
 });

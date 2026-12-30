@@ -49,13 +49,14 @@
       "name": "Escalera de lecciones",
       "area": "Autoaprendizaje",
       "kind": "C",
-      "state": "build",
+      "state": "acts",
       "wave": 5,
       "due": "the same cue shows up in a second lesson",
       "quiet": "a cue seen for the first time",
-      "proof": "the new lesson names the next step (script or hook)",
+      "proof": "the new lesson names the next step (script:, hook: or none:, with a text)",
       "forcedBy": "check-lessons compares cues",
       "components": [
+        "hook:task-close-check",
         "check:check-lessons"
       ]
     },
@@ -90,13 +91,14 @@
       "name": "Evaluación de skills",
       "area": "Autoaprendizaje",
       "kind": "B",
-      "state": "extend",
+      "state": "acts",
       "wave": 5,
       "due": "the text of a skill changes in a commit",
       "quiet": "a change that touches no skill",
       "proof": "a scored result, or his no on record",
       "forcedBy": "the close hook asks the owner with the cost; it runs on his yes",
       "components": [
+        "hook:task-close-check",
         "tool:skill-eval"
       ]
     },
@@ -840,13 +842,14 @@
       "name": "Orden de sesiones",
       "area": "Trabajo en paralelo",
       "kind": "H",
-      "state": "extend",
+      "state": "acts",
       "wave": 5,
-      "due": "memory is low and two or more sessions wait",
-      "quiet": "one session alone",
+      "due": "memory is low and a session waits for it past the early stop",
+      "quiet": "a session that has enough memory",
       "proof": "a turns file with an order",
       "forcedBy": "the queue message names the skill",
       "components": [
+        "hook:memcheck-hook",
         "skill:coordinador",
         "tool:memcheck"
       ]
@@ -911,13 +914,14 @@
       "name": "Relevo de sesión",
       "area": "Memoria y continuidad",
       "kind": "H",
-      "state": "extend",
+      "state": "records",
       "wave": 5,
       "due": "the context or the quota passes its limit",
       "quiet": "a session under the limit",
       "proof": "a handoff file newer than the crossing",
-      "forcedBy": "Stop hook names the skill",
+      "forcedBy": "Stop hook records it, and names the skill once its rule is in enforce mode",
       "components": [
+        "hook:task-close-check",
         "skill:task-rollover"
       ]
     },
@@ -925,13 +929,14 @@
       "name": "Archivo de sesiones",
       "area": "Memoria y continuidad",
       "kind": "C",
-      "state": "extend",
+      "state": "records",
       "wave": 5,
       "due": "an item session hands off",
       "quiet": "a session with no item",
-      "proof": "a row in the archive index",
+      "proof": "a folder of the item archive that holds the transcript of the session",
       "forcedBy": "the handoff step asks for it",
       "components": [
+        "hook:task-close-check",
         "tool:session-archive"
       ]
     },
@@ -955,13 +960,14 @@
       "name": "Memoria de emergencia",
       "area": "Memoria y continuidad",
       "kind": "H",
-      "state": "extend",
+      "state": "acts",
       "wave": 5,
-      "due": "Engram fails or is missing",
-      "quiet": "Engram answers",
-      "proof": "a note in the fallback file",
+      "due": "Engram does not answer or is missing, or the fallback holds notes that Engram lacks",
+      "quiet": "Engram answers and lacks no note of the fallback",
+      "proof": "a note in the fallback file, or for a note that Engram lacks, the note carried over",
       "forcedBy": "the close hook names it when the save fails",
       "components": [
+        "hook:task-close-check",
         "tool:memory-fallback"
       ]
     },

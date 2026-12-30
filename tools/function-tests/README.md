@@ -10,7 +10,7 @@ node tools/function-tests/function-tests.mjs --set <name> | --wave <n> | --funct
 - Exit `0`: every case passed. `1`: a case failed or a chosen function has no cases. `2`: usage, an unknown set, wave or function (named), an id in two case files, a file that cannot be read or loaded, a contract with no `functions` object or a wiring with no `hooks` object (the file is named). The list of rules, `hooks/lib/hook-rules.json`, is the exception: one that is missing, cannot be read or is not JSON refuses each case that names a rule, with the file and the cause, and exits `1`.
 
 ## The three cases
-- `due`: the hooks the wiring names are started on the due input. It passes when the proof is there, and the decision is `expect.due` when the case declares one.
+- `due`: the hooks the wiring names are started on the due input. It passes when the proof is there, and the decision is `expect.due` when the case declares one. A list there passes with any one of its decisions, as for a rule that records in log mode and refuses in enforce mode.
 - `quiet`: the same on the quiet input. It passes when the proof is absent and the decision is `expect.quiet`, `allow` unless the case says `deny`.
 - `skipped`: the due input again, without the hook named in `removes`. It passes when that hook was wired for the call, was not started, and the proof is absent. A crash or a timeout fails it, as it fails any case.
 
@@ -40,10 +40,10 @@ export default {
     event: 'PreToolUse',            // the wiring event
     tool: 'Bash',                   // the name the matchers are tried against when the input has no tool_name
     removes: 'danger-guard',        // the hook the skipped case leaves out: its script name without .mjs
-    expect: { due: 'deny' },        // optional; quiet is 'allow' unless it says 'deny'
+    expect: { due: 'deny' },        // optional, due may be a list; quiet is 'allow' unless it says 'deny'
     rule: '<entry>/<rule>',         // optional: the rule that has to make the proof
     files: (s) => {},               // optional, before the hooks
-    env: (s) => ({}),               // optional, only the variables listed under Isolation
+    env: (s, kind) => ({}),         // optional, only the variables listed under Isolation; kind as for input
     input: (kind, s) => ({}),       // the hook input; kind is 'due' or 'quiet'
     proof: (r, s) => false,         // true when the proof is there
   },
@@ -88,11 +88,11 @@ The matcher rule is the whole name, `^(?:<matcher>)$`; no matcher or `*` takes e
 Each case has a new folder under the system temp folder, removed when the case ends, also after a failure.
 - `HOME`, `USERPROFILE` (on Windows also `HOMEDRIVE`, `HOMEPATH`), `APPDATA`, `LOCALAPPDATA`, `TEMP`, `TMP`, `TMPDIR`, `CLAUDE_CONFIG_DIR` and `KAIZEN_GUARD_HOME` point into that folder.
 - Every `KAIZEN_*`, `CLAUDE*`, `GIT_*`, `XDG_*`, `ENGRAM_*`, `CODEX_*`, `ANTHROPIC_*` and `OneDrive*` variable of the caller is removed, so are `NODE_OPTIONS` and every variable whose name holds `PASS`, `PWD`, `SECRET`, `TOKEN`, `KEY` or `CREDENTIAL`, all in any letter case. The other variables, `PATH` among them, are kept.
-- The runner sets `KAIZEN_GUARD_TEST=1` and `KAIZEN_MEMCHECK_FAKE_FREE_GB=32`, so no case waits for real memory. It sets `KAIZEN_TEST_SKIP_RULE` only in the skipped case of a command.
+- The runner sets `KAIZEN_GUARD_TEST=1` and `KAIZEN_MEMCHECK_FAKE_FREE_GB=32`, so no case waits for real memory. A case may set another free memory, and the early stop time of the memory queue. It sets `KAIZEN_TEST_SKIP_RULE` only in the skipped case of a command.
 - `CLAUDE_PROJECT_DIR` is the scratch repository, as for a session started there. A case may not change it.
 - The scratch repository has no remote. git gets an empty global and system config and does not look for a repository above the case folder.
 - `hooks/guards.default.json` is the `guards.json` of the scratch guard home. A case that changes it is refused.
-- A case may set only `KAIZEN_ITEMS_ROOT`, `KAIZEN_ROOT`, `KAIZEN_RAMQUEUE_USER_HOME`, `KAIZEN_RAMQUEUE_OWNER_PID`, `KAIZEN_WATCHDOG_STALL`, `KAIZEN_WATCHDOG_EVERY` and `KAIZEN_WATCHDOG_WAIT`. The first three are paths and must stay inside the case folder, also through `..` and links.
+- A case may set only `KAIZEN_ITEMS_ROOT`, `KAIZEN_ROOT`, `KAIZEN_RAMQUEUE_USER_HOME`, `KAIZEN_RAMQUEUE_OWNER_PID`, `KAIZEN_WATCHDOG_STALL`, `KAIZEN_WATCHDOG_EVERY`, `KAIZEN_WATCHDOG_WAIT`, `KAIZEN_MEMCHECK_FAKE_FREE_GB` and `KAIZEN_MEMCHECK_EARLY_STOP_MS`. The first three are paths and must stay inside the case folder, also through `..` and links. The last two are plain numbers, the first in GB (`1`, `0.5`) and the second in whole milliseconds; a value of another shape is refused.
 - A hook input's `hook_event_name`, when present, must be the case's `event`, and its `session_id`, when present, may hold only letters, digits, `_` and `-`.
 - `cwd`, `transcript_path` and `agent_transcript_path` of a hook input, when present and not empty, must be absolute paths inside the case folder.
 - The `logs` folder of the scratch guard home, and `guards.jsonl` and `runs.jsonl` in it, must not lead outside the case folder, for a hook case and a command case. A hard link there is not seen.
@@ -114,7 +114,7 @@ This is a guard against mistakes, not a sandbox: a case file is code of this rep
 ```
 node --test --test-reporter=tap tools/function-tests/function-tests.test.mjs
 ```
-They use stand-in hooks, wiring, contract, case files and mods. One test of a mod needs `claude`; the others put a stand-in for it first on the `PATH`. Tests replace `casesDir`, `wiringFile`, `contractFile`, `hooksRoot` and `timeoutMs` through `runFunctions(ids, options)`.
+They use stand-in hooks, wiring, contract, case files and mods; two run the cases of `cases/rare.mjs`, on the shipped hooks and on a copy of them. One test of a mod needs `claude`; the others put a stand-in for it first on the `PATH`. Tests replace `casesDir`, `wiringFile`, `contractFile`, `hooksRoot` and `timeoutMs` through `runFunctions(ids, options)`.
 
 ## Switching a rule to enforce
 `switch-rule.mjs` turns one rule of one guard home from `log` to `enforce`, only when its count says READY. A rule that blocks by mistake stops valid work in every session of that home.
