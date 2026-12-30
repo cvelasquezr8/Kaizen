@@ -4,24 +4,21 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { writeResult } from '../../checks/schedule.mjs';
-import { main as factoryReport } from '../factory-report/factory-report.mjs';
-import { loadConfig } from '../metrics/session.mjs';
-import { fileDate, main as weeklyReport, weekWindow } from '../metrics/week.mjs';
 
-// Never throws: a result that cannot be written does not change how the command ends.
-function leave(id, status, summary, now, { named = [], artifact = null } = {}) {
+// Every module of the repository is loaded where it is used: one that is missing or broken stops only what needs it.
+
+// Never throws: a schedule module that cannot be loaded, or a result that cannot be written, does not change the command.
+async function leave(id, status, summary, now, { named = [], artifact = null } = {}) {
   try {
+    const { writeResult } = await import('../../checks/schedule.mjs');
     writeResult(os.homedir(), { schema: 1, id, at: new Date(now).toISOString(), status, summary, named, artifact });
   } catch (e) {
     console.error(`schedule result ${id} not written: ${e.code ?? 'error'}`);
   }
 }
 
-const NOT_GENERAL = 'the general report could not be made';
-
 // The general report beside the weekly one, over the same week. Never throws: the weekly report was written.
-async function general(options, { from, to }, date, now) {
+async function general(options, { from, to, date, file }, now) {
   const failed = (summary) => leave('F14', 'failed', summary, now);
   try {
     const root = options['--root'] ?? process.env.KAIZEN_ITEMS_ROOT;
@@ -33,49 +30,40 @@ async function general(options, { from, to }, date, now) {
       return failed('no item folder was found');
     }
     const name = `GENERAL-REPORT-${date}.md`;
-    const out = path.join(options['--out'], name);
+    const out = path.join(path.dirname(file), name);
     const config = options['--config'] === undefined ? [] : ['--config', options['--config']];
-    const args = ['--root', root, ...items.flatMap((i) => ['--item', i]), '--as-of', to, '--split', from, ...config, '--out', out];
+    const args = ['--root', root, ...items.flatMap((i) => ['--item', i]), '--as-of', new Date(to).toISOString(), '--split', new Date(from).toISOString(), ...config, '--out', out];
+    const { main: factoryReport } = await import('../factory-report/factory-report.mjs');
     const code = await factoryReport(args, { now: () => +now });
     if (code !== 0) return failed(`the general report ended with exit ${code}`);
-    leave('F14', 'ok', `wrote ${name}`, now, { artifact: path.resolve(out) });
+    await leave('F14', 'ok', `wrote ${name}`, now, { artifact: path.resolve(out) });
   } catch (e) {
     console.error(`general report: ${e.message}`);
-    failed(NOT_GENERAL);
+    await failed('the general report could not be made');
   }
 }
 
 // `metrics week`. A run with a window of its own is not the scheduled one. The exit and the output of the weekly report
 // stay as they are; a run that ended with 0 also makes the general report.
-export async function weekly(args, { now = new Date(), run = weeklyReport } = {}) {
-  if (args.some((a) => ['--from', '--to', '--split'].includes(a))) return run(args, { now });
-  const failed = (exit) => {
-    leave('F13', 'failed', `the weekly report ended with exit ${exit}`, now);
-    leave('F14', 'failed', 'the weekly report failed, so this one was not made', now);
+export async function weekly(args, { now = new Date(), run } = {}) {
+  // What the run that wrote the weekly file says of it: its window, its date and its path.
+  let made;
+  const report = async () => (run ?? (await import('../metrics/week.mjs')).main)(args, { now, wrote: (w) => { made = w; } });
+  if (args.some((a) => ['--from', '--to', '--split'].includes(a))) return report();
+  const failed = async (exit) => {
+    await leave('F13', 'failed', `the weekly report ended with exit ${exit}`, now);
+    await leave('F14', 'failed', 'the weekly report failed, so this one was not made', now);
   };
   let code;
-  try { code = await run(args, { now }); } catch (e) { failed(1); throw e; }
+  try { code = await report(); } catch (e) { await failed(1); throw e; }
   if (code !== 0) {
-    failed(code);
+    await failed(code);
     return code;
   }
   // The run ended with 0, so the arguments are pairs of an option and its value.
   const options = Object.fromEntries(args.flatMap((a, i) => (i % 2 ? [] : [[a, args[i + 1]]])));
-  let window;
-  let date;
-  try {
-    const config = loadConfig(options['--config']);
-    window = weekWindow(now, config);
-    date = fileDate(Date.parse(window.to), config);
-  } catch (e) {
-    console.error(`weekly report: its window cannot be read: ${e.message}`);
-    leave('F13', 'failed', 'the weekly report was written, but its window could not be read', now);
-    leave('F14', 'failed', NOT_GENERAL, now);
-    return code;
-  }
-  const name = `WEEKLY-REPORT-${date}.md`;
-  leave('F13', 'ok', `wrote ${name}`, now, { artifact: path.resolve(options['--out'], name) });
-  await general(options, window, date, now);
+  await leave('F13', 'ok', `wrote ${path.basename(made.file)}`, now, { artifact: path.resolve(made.file) });
+  await general(options, made, now);
   return code;
 }
 
@@ -87,10 +75,10 @@ export async function audit(o, run, { now = new Date() } = {}) {
   if (['item', 'dry-run', 'replay', 'date'].some((k) => o[k] !== undefined)) return run(facts);
   const failed = (exit) => leave('F42', 'failed', `the surprise audit ended with exit ${exit}`, now);
   let code;
-  try { code = await run(facts); } catch (e) { failed(e.exit ?? 1); throw e; }
-  if (code === 4) leave('F42', 'found', `promises under their threshold: ${facts.low.length}`, now, { named: facts.low, artifact: path.resolve(facts.report) });
-  else if (code !== 0) failed(code);
-  else if (facts.report === undefined) leave('F42', 'ok', `nothing to sample: ${facts.drawable} closed tasks to draw from`, now);
-  else leave('F42', 'ok', 'every promise is at its threshold', now, { artifact: path.resolve(facts.report) });
+  try { code = await run(facts); } catch (e) { await failed(e.exit ?? 1); throw e; }
+  if (code === 4) await leave('F42', 'found', `promises under their threshold: ${facts.low.length}`, now, { named: facts.low, artifact: path.resolve(facts.report) });
+  else if (code !== 0) await failed(code);
+  else if (facts.report === undefined) await leave('F42', 'ok', `nothing to sample: ${facts.drawable} closed tasks to draw from`, now);
+  else await leave('F42', 'ok', 'every promise asked is at its threshold', now, { artifact: path.resolve(facts.report) });
   return code;
 }

@@ -185,14 +185,31 @@ for (const [what, name, ends] of [
   });
 }
 
-test('when the window of a written weekly report cannot be read, both are failed and the exit stays 0', () => {
+// Changes the config while the run works: right after it wrote the weekly file.
+const changeOnWrite = (config, changed) => ['--import', `data:text/javascript,${encodeURIComponent(`import fs from 'node:fs'; import { syncBuiltinESMExports } from 'node:module';
+const real = fs.writeFileSync;
+fs.writeFileSync = (p, ...rest) => {
+  const done = real(p, ...rest);
+  if (String(p).includes('WEEKLY-REPORT-') && String(p).endsWith('.md')) real(${JSON.stringify(config)}, ${JSON.stringify(changed)});
+  return done;
+};
+syncBuiltinESMExports();`)}`];
+
+test('a config whose week start changes during the run leaves the path and the window of the weekly report that was written', () => {
   const w = world();
-  const file = put(path.join(w.dir, 'config.json'), fs.readFileSync(path.join(REPO, 'tools', 'metrics', 'config.json'), 'utf8'));
-  const r = week(w, ['--config', file], { nodeArgs: breakFs('readFileSync', 'config.json') });
+  const text = fs.readFileSync(path.join(REPO, 'tools', 'metrics', 'config.json'), 'utf8');
+  const changed = JSON.parse(text);
+  changed.weekly = { ...changed.weekly, weekStartDay: (changed.weekly.weekStartDay + 2) % 7 };
+  const file = put(path.join(w.dir, 'config.json'), text);
+  const r = week(w, ['--config', file], { nodeArgs: changeOnWrite(file, JSON.stringify(changed)) });
   assert.equal(r.status, 0, r.stderr);
-  assert.match(r.stderr, /^weekly report: its window cannot be read: injected$/m);
-  assert.deepEqual(said(w, 'F13'), failed('the weekly report was written, but its window could not be read'));
-  assert.deepEqual(said(w, 'F14'), failed('the general report could not be made'));
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).weekly.weekStartDay, changed.weekly.weekStartDay, 'the config changed during the run');
+  const [weekly] = outFiles(w, 'WEEKLY-REPORT-');
+  assert.deepEqual(said(w, 'F13'), ['ok', `wrote ${weekly}`, [], path.join(w.out, weekly)]);
+  const { from, to } = weeklyData(w);
+  const general = path.join(w.out, weekly.replace('WEEKLY', 'GENERAL'));
+  assert.equal(result(w, 'F14').artifact, general);
+  assert.deepEqual(header(general).slice(0, 2), [to, from]);
 });
 
 test('a weekly run with a window of its own writes no result and no general report', () => {
@@ -259,7 +276,7 @@ test('a surprise audit with every promise kept is ok with its report', () => {
   const w = sampleWorld(12, true);
   const r = node(w, [AUDIT, 'sample', '--items-root', 'items', '--since', 'auto', '--seed', '5']);
   assert.equal(r.status, 0, r.stdout + r.stderr);
-  assert.deepEqual(said(w, 'F42'), ['ok', 'every promise is at its threshold', [], spot(w)]);
+  assert.deepEqual(said(w, 'F42'), ['ok', 'every promise asked is at its threshold', [], spot(w)]);
 });
 
 test('a surprise audit with a promise under its threshold is found with its id', () => {
@@ -344,4 +361,95 @@ test('a result folder that cannot be written is one line per result and changes 
   assert.equal(weekly.status, 0, weekly.stderr);
   assert.match(weekly.stderr, /^schedule result F13 not written: \w+\nschedule result F14 not written: \w+\n$/);
   assert.equal(outFiles(w, 'GENERAL-REPORT-').length, 1);
+});
+
+// ---- modules that are missing or cannot be loaded ----
+
+const copies = new Map();
+// A copy of the checkout in which each of `broken` is removed or left with a syntax error; made once per case.
+function checkout(how, ...broken) {
+  const key = [how, ...broken].join();
+  if (!copies.has(key)) {
+    const copy = path.join(ROOT, `copy${copies.size + 1}`);
+    for (const folder of ['tools', 'hooks', 'checks']) fs.cpSync(path.join(REPO, folder), path.join(copy, folder), { recursive: true });
+    for (const file of broken) {
+      if (how === 'missing') fs.rmSync(path.join(copy, file));
+      else fs.writeFileSync(path.join(copy, file), 'export const {;\n');
+    }
+    copies.set(key, copy);
+  }
+  return copies.get(key);
+}
+
+const COMMANDS = [
+  ['week', ['F13', 'F14'], (w) => ['tools/metrics/metrics.mjs', 'week', '--out', w.out, '--root', w.root]],
+  ['week --to', [], (w) => ['tools/metrics/metrics.mjs', 'week', '--out', w.out, '--root', w.root, '--to', '2026-12-07T15:00:00-05:00']],
+  ['sample', ['F42'], (w) => ['tools/surprise-audit/surprise-audit.mjs', 'sample', '--items-root', w.root, '--seed', '5']],
+  ['sample --dry-run', [], (w) => ['tools/surprise-audit/surprise-audit.mjs', 'sample', '--items-root', w.root, '--seed', '5', '--dry-run']],
+];
+// The exit, the output and the reports of one command of a checkout, with what differs between two runs taken out.
+function outcome(copy, args) {
+  const w = sampleWorld(12, false);
+  const [script, ...rest] = args(w);
+  const r = node(w, [path.join(copy, script), ...rest]);
+  const plain = (text) => text.replaceAll(w.dir, '<w>').replace(/\d{4}-\d{2}-\d{2}/g, '<date>');
+  const files = [w.out, path.join(w.item, 'audits', 'surprise')].flatMap((d) => (fs.existsSync(d) ? fs.readdirSync(d) : [])).map(plain).sort();
+  return { seen: { status: r.status, stdout: plain(r.stdout), files }, stderr: r.stderr, w };
+}
+
+let unchanged;
+for (const how of ['missing', 'with a syntax error']) {
+  test(`with the schedule module ${how}, every command makes its report and ends as before, and a counting run says one line per result`, () => {
+    unchanged ??= COMMANDS.map(([, , args]) => outcome(REPO, args).seen);
+    const copy = checkout(how, path.join('checks', 'schedule.mjs'));
+    COMMANDS.forEach(([name, ids, args], i) => {
+      const { seen, stderr, w } = outcome(copy, args);
+      assert.deepEqual(seen, unchanged[i], `${name}: ${stderr}`);
+      assert.match(stderr, new RegExp(`^${ids.map((id) => `schedule result ${id} not written: \\w+\n`).join('')}$`), name);
+      nothingLeft(w);
+    });
+  });
+
+  test(`with the general report module ${how}, the weekly one is ok and the general one failed`, () => {
+    const copy = checkout(how, path.join('tools', 'factory-report', 'factory-report.mjs'));
+    const w = world();
+    const r = node(w, [path.join(copy, 'tools', 'metrics', 'metrics.mjs'), 'week', '--out', w.out, '--root', w.root]);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stderr, /^general report: /);
+    assert.equal(result(w, 'F13').status, 'ok');
+    assert.deepEqual(said(w, 'F14'), failed('the general report could not be made'));
+  });
+}
+
+test('the surprise audit needs neither report module for its result', () => {
+  const copy = checkout('missing', path.join('tools', 'metrics', 'week.mjs'), path.join('tools', 'factory-report', 'factory-report.mjs'));
+  const w = sampleWorld(12, false);
+  const r = node(w, [path.join(copy, 'tools', 'surprise-audit', 'surprise-audit.mjs'), 'sample', '--items-root', w.root, '--seed', '5']);
+  assert.equal(r.status, 4, r.stdout + r.stderr);
+  assert.equal(r.stderr, '');
+  assert.equal(result(w, 'F42').status, 'found');
+});
+
+test('a weekly report module that cannot be loaded is failed for both reports and ends with an error', () => {
+  const copy = checkout('with a syntax error', path.join('tools', 'metrics', 'week.mjs'));
+  const w = world();
+  const r = node(w, [path.join(copy, 'tools', 'metrics', 'metrics.mjs'), 'week', '--out', w.out, '--root', w.root]);
+  assert.equal(r.status, 1, r.stderr);
+  assert.match(r.stderr, /SyntaxError/);
+  assert.deepEqual(said(w, 'F13'), failed('the weekly report ended with exit 1'));
+  assert.deepEqual(said(w, 'F14'), failed(NOT_MADE));
+});
+
+test('a run that is not the scheduled one leaves an earlier result as it was, byte for byte', () => {
+  const w = sampleWorld(12, false);
+  assert.equal(week(w).status, 0);
+  assert.equal(audit(w).status, 4);
+  const stored = () => ['F13', 'F14', 'F42'].map((id) => fs.readFileSync(path.join(stateDir(w.home), `${id}.json`), 'utf8'));
+  const before = stored();
+  week(w, ['--to', new Date().toISOString()]);
+  week(w, ['--split', 'nonsense']);
+  audit(w, ['--dry-run']);
+  audit(w, ['--item', path.join(w.dir, 'gone')]);
+  audit(w, ['--bogus']);
+  assert.deepEqual(stored(), before);
 });

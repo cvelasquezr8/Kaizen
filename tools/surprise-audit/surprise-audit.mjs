@@ -655,7 +655,7 @@ async function main(argv) {
   const cmd = o._[0];
   if (cmd === 'sample') {
     // The installed copy has no checks/: there the sample leaves no schedule result.
-    if (!fs.existsSync(path.join(KAIZEN, 'checks', 'schedule.mjs'))) return sample(o);
+    if (!fs.existsSync(path.join(KAIZEN, 'checks'))) return sample(o);
     return (await import('../daily/report-results.mjs')).audit(o, (facts) => sample(o, facts));
   }
   if (cmd === 'window') {

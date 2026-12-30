@@ -120,8 +120,8 @@ Only the scheduled run writes: `week` with none of `--from`, `--to`, `--split`; 
 - A run that ends with an error, or throws, is `failed` and the summary holds only its exit number (for the audit, an exit other than 0 and 4). The output and the exit of the command do not change. An option the audit does not know is found before its command, so it writes nothing; `week` with one is a weekly run that ended with exit 1.
 - Weekly report: `ok` names the `.md` file.
 - General report: a weekly run that ended with 0 also runs `factory-report` over each folder of the items root that is named `NNN - Name` and has a `STATUS.md`, with `--as-of` the end of the weekly window, `--split` its start and `--config` when given, into `GENERAL-REPORT-<date>.md` beside the weekly file. It reads the session history of the default Claude home, whatever `--claude-home` said. With no such folder, or a report that fails, `F14` is `failed`, the error goes to stderr and the exit of `week` stays 0. When the weekly run failed, `F14` is `failed` too.
-- Surprise audit: `ok` for exit 0, also with nothing to sample (the summary has the number of closed tasks); `found` for exit 4, with the ids of the promises under their threshold and the path of the report.
-- A result that cannot be written is one line on stderr, `schedule result <id> not written: <code>`, and changes no exit.
+- Surprise audit: `ok` for exit 0, also with nothing to sample (the summary has the number of closed tasks); `found` for exit 4, with the ids of the promises under their threshold and the path of the report. A later audit with nothing to sample is `ok` and clears an earlier `found`; the report of that one stays.
+- A result that cannot be written is one line on stderr, `schedule result <id> not written: <code>`, and changes no exit. The same holds when `checks/schedule.mjs` is missing or cannot be loaded: the report is made as usual.
 
 Test: `node --test tools/daily/report-results.test.mjs` (real commands, scratch homes and made-up items).
 

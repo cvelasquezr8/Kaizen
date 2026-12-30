@@ -926,9 +926,7 @@ function isoMs(s) {
   return same ? Date.parse(s) : NaN;
 }
 
-export const fileDate = (to, config) => new Date(to + offsetMs(weeklyOf(config).utcOffset)).toISOString().slice(0, 10);
-
-export async function main(argv, { now = new Date() } = {}) {
+export async function main(argv, { now = new Date(), wrote } = {}) {
   const usage = () => { console.error(WEEK_USAGE); return 1; };
   const a = parseArgs(argv);
   const root = a?.root ?? process.env.KAIZEN_ITEMS_ROOT;
@@ -947,11 +945,12 @@ export async function main(argv, { now = new Date() } = {}) {
     j.notes = notes;
     j.sources.command = ['node tools/metrics/metrics.mjs week', ...argv.map((x) => (/[\s"]/.test(x) ? JSON.stringify(x) : x))].join(' ');
     // The file date is the end of the window on the configured wall clock.
-    const date = fileDate(to, config);
+    const date = new Date(to + offsetMs(weeklyOf(config).utcOffset)).toISOString().slice(0, 10);
     const files = ['md', 'json'].map((ext) => path.join(a.out, `WEEKLY-REPORT-${date}.${ext}`));
     fs.writeFileSync(files[0], renderWeek(j));
     fs.writeFileSync(files[1], `${JSON.stringify(j, null, 2)}\n`);
     for (const f of files) console.log(`wrote ${f}`);
+    wrote?.({ from, to, date, file: files[0] });
     return 0;
   } catch (e) { console.error(e.message); return 1; }
 }
